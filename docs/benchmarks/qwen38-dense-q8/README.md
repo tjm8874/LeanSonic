@@ -93,3 +93,14 @@ All rates are tokens/s. All 2,048 generated IDs across 16 requests match. Both r
 For a direct kernel comparison, compile the baseline and candidate cubins from their respective revisions with `nvcc -std=c++17 -O3 -arch=sm_120a -Ikernels --cubin kernels/qwen38_sm120.cu`. Build `bench_reconstruct.cpp` with the CUDA driver library and run `./bench baseline.cubin candidate.cubin tiled`. For the direct scalar ABI, the exact-size `check_gemv.cpp` driver also exercises multi-token grids. That check caught a missing token stride in the initial experiment, fixed in `44eb356`.
 
 The stride fix passed the direct scalar ABI reference on both RTX 5070 Ti and RTX 5060 Ti for 28 row/column/batch combinations, and the four-token tile passed all 40 exact-size combinations on each card. Both devices also repeated all 18 alternating kernel benchmarks with bit-identical results. On RTX PRO 4500, compute-sanitizer ran with 65,536 bytes of padding: all valid projection and fused MoE runs returned 0, and each one-short planted fault returned 77. [Final alternating kernel measurements](b4-fixed-events.json.gz) · [25 memory-check exit codes](b4-memcheck.txt)
+
+The counterbalanced repeat used one binary (`7a47e73`) with baseline and candidate cubins, four fresh processes in baseline/candidate/candidate/baseline order, and the same 45-layer placement cap. Each process actually placed **44 fully resident layers and 23,040 of 24,576 experts** in VRAM. All four recorded the same peak of **73,033,318,400 bytes**. The 16 corresponding requests matched in prompt and all 128 output IDs across all four processes. For each prompt, taking the geometric mean of its two warm per-run medians per arm gave the following improvements:
+
+| Prompt tokens | Prefill | Decode |
+|---:|---:|---:|
+| 33 | +16.08% | +1.76% |
+| 30 | +13.08% | +1.37% |
+| 23 | +13.06% | +1.54% |
+| 43 | +16.41% | +1.70% |
+
+The earlier default-placement comparison had 24,077 hot experts and different absolute rates. [Counterbalanced request timings, generated IDs and sampled peaks](b4-abba.json.gz)
