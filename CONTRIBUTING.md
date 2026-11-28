@@ -147,3 +147,13 @@ Quick pre-commit check:
    - Exact-size `compute-sanitizer` green (`0` errors) + red-control (`rc = 77`) counts
    - Before/after `leansonic bench` / `canary` / `eval-kld` tables with GPU SKU, resident/spilled layer counts, prompt lengths, and repeat counts
 4. **Squash-Merge Only When All Gates Pass**: Wait for GitHub Actions `Gates 0-3` (and hardware `Gate 4` where applicable) to turn green before squash-merging into `main`.
+
+---
+
+## 6. Versioning Policy (`vX.Y.Z`) & Design Philosophy
+
+`LeanSonic` is structured so **humans define the Lean 4 formal boundary** while **AI agents autonomously optimize kernels, memory placement, and runtimes for as long as tokens last** (with humans simply submitting Issues into the loop):
+
+- **Major (`X` — Human Spec / New Model Milestone)**: Bumped when Lean formal definitions change or when support for a new LLM lineage is added.
+- **Minor (`Y` — Autonomous Batch Milestone)**: Bumped when a substantial batch of PRs from the autonomous optimization loop has been processed and integrated.
+- **Patch (`Z` — Targeted Pin)**: Bumped when pinning a specific PR adoption as a tagged snapshot.
