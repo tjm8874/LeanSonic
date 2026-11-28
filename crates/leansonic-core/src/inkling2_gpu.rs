@@ -3494,12 +3494,28 @@ impl Inkling2GpuEngine {
                     return self.recapture_cuda_graphs();
                 }
                 Err(e) if e.starts_with("CUDA error 2 in `cuMemAlloc_v2`") => {
-                    width /= 2;
+                    // A failed resize leaves the original workspace and KV rings intact.
+                    // Reclaim optional prefill copies before reducing the requested width.
+                    if let Some(il) = Self::gate_cache_priority()
+                        .rev()
+                        .find(|&il| self.gate_stage_cache[il].is_some())
+                    {
+                        self.ctx.sync_compute()?;
+                        self.gate_stage_cache[il] = None;
+                        eprintln!("[LeanSonic GPU] Released gate/up cache for layer {il} to retry {width}-row prefill");
+                    } else {
+                        width /= 2;
+                    }
                 }
                 Err(e) => return Err(e),
             }
         }
         Ok(())
+    }
+
+    fn gate_cache_priority() -> impl DoubleEndedIterator<Item = usize> {
+        // Recurrent layers get three visits per prompt.
+        (6..18).chain(0..6).chain(18..NVFP4_LAYERS)
     }
 
     fn cache_gate_weights(&mut self, reserve: usize) -> Result<(), String> {
@@ -3528,8 +3544,7 @@ impl Inkling2GpuEngine {
         let mut cached = 0;
         // Complete any queued weight decoding before the independent startup pack launches.
         self.ctx.sync_compute()?;
-        // Recurrent layers get three visits per prompt.
-        for il in (6..18).chain(0..6).chain(18..NVFP4_LAYERS) {
+        for il in Self::gate_cache_priority() {
             if budget < BYTES {
                 break;
             }
@@ -11872,6 +11887,70 @@ impl Inkling2GpuEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an idle Blackwell GPU, official Inkling weights and a 6480 MiB gate cache"]
+    fn gate_cache_yields_to_real_prefill_allocation_pressure() -> Result<(), String> {
+        let model = std::env::var("INKLING_TEST_MODEL").map_err(|e| e.to_string())?;
+        let fixture = include_str!(
+            "../../../docs/benchmarks/inkling-gate-stage-cache/inkling-readme1024.ids"
+        );
+        let tokens: Vec<u32> = fixture
+            .trim()
+            .split(',')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|e: std::num::ParseIntError| e.to_string())?;
+        let run = |pressured: bool| -> Result<Vec<(u32, Vec<f32>)>, String> {
+            let mut engine = Inkling2GpuEngine::load_from_dir_with_spec(&model, 2048, true, 0)?;
+            assert_eq!(engine.prefill.capacity, EXPERT_PAGE);
+            assert!(engine.gate_stage_cache.iter().all(Option::is_some));
+            let hold = if pressured {
+                let (free, _) = engine.ctx.mem_info()?;
+                Some(DeviceBuf::alloc_uninit(
+                    &engine.ctx,
+                    free.checked_sub(128 << 20)
+                        .ok_or("not enough free VRAM to run the pressure test")?,
+                )?)
+            } else {
+                None
+            };
+            let (mut next, _) = engine.prefill_tokens(&tokens)?;
+            assert_eq!(engine.prefill.capacity, tokens.len());
+            let cached = engine
+                .gate_stage_cache
+                .iter()
+                .filter(|p| p.is_some())
+                .count();
+            assert_eq!(cached < NVFP4_LAYERS, pressured);
+            assert!(Inkling2GpuEngine::gate_cache_priority()
+                .take(cached)
+                .all(|il| engine.gate_stage_cache[il].is_some()));
+            eprintln!(
+                "pressure={pressured} width={} cache_planes={cached}",
+                engine.prefill.capacity
+            );
+            let mut output = vec![(next, engine.read_last_logits()?)];
+            for _ in 0..4 {
+                next = engine.forward_greedy_token(next)?;
+                output.push((next, engine.read_last_logits()?));
+            }
+            drop(hold);
+            Ok(output)
+        };
+        let reference = run(false)?;
+        let under_pressure = run(true)?;
+        for ((a, x), (b, y)) in reference.iter().zip(&under_pressure) {
+            assert_eq!(a, b);
+            assert_eq!(x.len(), VOCAB);
+            assert_eq!(x.len(), y.len());
+            assert!(x
+                .iter()
+                .zip(y)
+                .all(|(u, v)| u.is_finite() && u.to_bits() == v.to_bits()));
+        }
+        Ok(())
+    }
 
     #[test]
     fn conv4_pair_args_match_the_kernel_struct() {

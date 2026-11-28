@@ -71,3 +71,15 @@ compute-sanitizer --error-exitcode 88 --tool memcheck ./check_pack trial.cubin
 For the control set `LEANSONIC_CUBIN_PATH` to the stock cubin and unset `LEANSONIC_GATE_CACHE_MIB`. Write the control parity output to a separate file, compare with `cmp`, and alternate fresh replay processes as described above. For the corpus checks use `leansonic eval-kld --weights "$MODEL" --ref "$ORACLE" --start-chunk 69 --chunks 1` and repeat with start chunk 29. Kernel and fixture digests are in both native data files.
 
 Run `python sglang_replay.py "$MODEL"` from this benchmark directory in the pinned SGLang environment for its phase counters. The recorded public session also exercised four independent prompts before the timing warmup. Use the same GPU and an idle server for separate fresh-process comparisons.
+
+## Reclaiming cache planes under pressure
+
+If growing the prefill workspace or sliding-window KV rings fails with CUDA allocation error 2, the engine synchronizes the compute stream, releases the lowest-priority cached plane, and retries the same width. It can reduce chunk width once all cached planes have been released. The existing workspace and rings remain valid until the replacement allocations succeed.
+
+On both PRO 4500 and PRO 5000, the regression test loaded 20 cache planes, then temporarily held device memory until only 128 MiB was free. The pre-change PRO 4500 control processed the 1,024-token fixture at width 64. The new path on both cards released layers 19 and 18 (679,477,248 bytes), reached width 1,024 and retained all 12 recurrent planes. For prefill and four greedy decode steps, each next-token ID and all 1,000,290 FP32 logits matched the unpressured control on the same GPU.
+
+Run on an idle GPU with the official model and candidate cubin. Set `INKLING_TEST_MODEL` to the model directory, `LEANSONIC_GATE_CACHE_MIB=6480`, `LEANSONIC_SEQS=1`, `LEANSONIC_KV=fp16`, `LEANSONIC_G1_ATTN=1`, `LEANSONIC_PDL=1` and `LEANSONIC_PDL_ALL=1`. Leave prefill chunk width automatic.
+
+```sh
+cargo test --release -p leansonic-core --lib gate_cache_yields_to_real_prefill_allocation_pressure -- --ignored --nocapture
+```
