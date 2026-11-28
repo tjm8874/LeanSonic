@@ -462,6 +462,7 @@ struct ExpertKernels {
     mxfp8_verify_up_situ: Option<CUfunction>,
     mxfp8_verify_down: Option<CUfunction>,
     nvfp4_tc_up_situ: Option<CUfunction>,
+    nvfp4_tc_up_stage: Option<CUfunction>,
     nvfp4_tc_down: Option<CUfunction>,
     nvfp4_tc_up_situ_t160: Option<CUfunction>,
     nvfp4_tc_down_t160: Option<CUfunction>,
@@ -602,6 +603,7 @@ impl<'a> ExpertScaleSource<'a> {
 }
 
 struct KernelFns {
+    pack_nvfp4_gate_stages: Option<CUfunction>,
     _module: CUmodule,
     experts: ExpertKernels,
     packed_experts: Option<ExpertKernels>,
@@ -990,6 +992,7 @@ pub struct Inkling2GpuEngine {
     d_all_msg_queries: DeviceBuf,
     layers: Vec<LayerGpu>,
     expert_weights: Vec<[TierBuf; 2]>,
+    gate_stage_cache: [Option<DeviceBuf>; NVFP4_LAYERS],
     ternary_up_scratch: Option<DeviceBuf>,
     ternary_down_scratch: Option<DeviceBuf>,
     ternary_down_layers: [bool; NVFP4_LAYERS],
@@ -3039,6 +3042,7 @@ impl Inkling2GpuEngine {
             layers,
             slots,
             expert_weights: Vec::with_capacity(N_LAYER),
+            gate_stage_cache: std::array::from_fn(|_| None),
             direct_device_tc,
             direct_device_up: direct_all
                 || (device_u4 && std::env::var("LEANSONIC_MXFP8_LOOKUP_UP").as_deref() == Ok("1")),
@@ -3309,6 +3313,7 @@ impl Inkling2GpuEngine {
         }
 
         drop(device_codebooks);
+        eng.cache_gate_weights(placement_reserve)?;
         eng.stage_host_up = eng.select_host_up_staging()?;
         if eng.stage_host_up {
             eprintln!("[LeanSonic GPU] Staging selected host-backed NVFP4 gate/up weights");
@@ -3497,6 +3502,77 @@ impl Inkling2GpuEngine {
         Ok(())
     }
 
+    fn cache_gate_weights(&mut self, reserve: usize) -> Result<(), String> {
+        let Ok(setting) = std::env::var("LEANSONIC_GATE_CACHE_MIB") else {
+            return Ok(());
+        };
+        let mib = setting
+            .parse::<usize>()
+            .map_err(|_| "LEANSONIC_GATE_CACHE_MIB must be a nonnegative integer")?;
+        let Some(pack) = self.fns.pack_nvfp4_gate_stages else {
+            return Ok(());
+        };
+        if mib == 0 || self.spilled_expert_layers != 0 {
+            return Ok(());
+        }
+        let growth = if self.max_prefill_chunk > self.prefill.capacity {
+            self.prefill_resize_bytes(self.max_prefill_chunk)
+        } else {
+            0
+        };
+        let (free, _) = self.ctx.mem_info()?;
+        let mut budget = mib
+            .saturating_mul(1 << 20)
+            .min(free.saturating_sub(reserve.saturating_add(growth)));
+        const BYTES: usize = N_EXP * FF * D;
+        let mut cached = 0;
+        // Complete any queued weight decoding before the independent startup pack launches.
+        self.ctx.sync_compute()?;
+        // Recurrent layers get three visits per prompt.
+        for il in (6..18).chain(0..6).chain(18..NVFP4_LAYERS) {
+            if budget < BYTES {
+                break;
+            }
+            let ExpertScales::Nvfp4 { s13, .. } = &self.layers[il].expert_scales else {
+                continue;
+            };
+            let TierBuf::Vram(raw) = &self.expert_weights[il][0] else {
+                continue;
+            };
+            if s13.kernels.nvfp4_tc_up_stage.is_none() || raw.byte_len != BYTES {
+                continue;
+            }
+            let buf = match DeviceBuf::alloc_uninit(&self.ctx, BYTES) {
+                Ok(buf) => buf,
+                Err(e) if e.starts_with("CUDA error 2 in `cuMemAlloc_v2`") => break,
+                Err(e) => return Err(e),
+            };
+            let (mut src, mut dst) = (raw.ptr, buf.ptr);
+            let mut args = [
+                (&mut src as *mut _) as *mut c_void,
+                (&mut dst as *mut _) as *mut c_void,
+            ];
+            self.launch(
+                self.ctx.compute_stream,
+                pack,
+                (((2 * FF / 256) * (D / 64)) as u32, N_EXP as u32),
+                512,
+                &mut args,
+            )?;
+            self.gate_stage_cache[il] = Some(buf);
+            budget -= BYTES;
+            cached += 1;
+        }
+        if cached != 0 {
+            self.ctx.sync_compute()?;
+            eprintln!(
+                "[LeanSonic GPU] Cached {cached} stage-major NVFP4 gate/up planes ({} bytes)",
+                cached * BYTES
+            );
+        }
+        Ok(())
+    }
+
     fn prefill_resize_bytes(&self, capacity: usize) -> usize {
         // For a single sequence the split-KV workspace is fixed or linear.
         // This upper bound also covers the minimum-sized controller buffers.
@@ -3646,6 +3722,7 @@ impl Inkling2GpuEngine {
                 nvfp4_dp4a_verify_down: load("nvfp4_dp4a_verify_down").ok(),
                 mxfp8_verify_up_situ: load_scalar("verify_up_situ").ok(),
                 mxfp8_verify_down: load_scalar("verify_down").ok(),
+                nvfp4_tc_up_stage: set_dyn_smem(load("nvfp4_tc_up_stage").ok(), 62_976)?,
                 nvfp4_tc_up_situ: set_dyn_smem(load("nvfp4_tc_up_situ").ok(), 62_976)?,
                 nvfp4_tc_down: set_dyn_smem(load("nvfp4_tc_down").ok(), 62_976)?,
                 nvfp4_tc_up_situ_t160: set_dyn_smem(load("nvfp4_tc_up_situ_t160").ok(), 58_112)?,
@@ -3673,6 +3750,7 @@ impl Inkling2GpuEngine {
         let flash_attn_tc_split80_b =
             set_dyn_smem(get_fn("ink2_flash_attn_tc_split80_b").ok(), 100_352)?;
         Ok(KernelFns {
+            pack_nvfp4_gate_stages: get_fn("ink2_pack_nvfp4_gate_stages").ok(),
             _module: module,
             experts: expert_kernels("")?,
             packed_experts,
@@ -10568,7 +10646,15 @@ impl Inkling2GpuEngine {
                         } else {
                             s13.kernels.ternary_tc_up
                         };
-                        let (f_up, mut pw13) = if let Some(kernel) = direct {
+                        let cached = self
+                            .gate_stage_cache
+                            .get(il)
+                            .and_then(Option::as_ref)
+                            .filter(|_| nvfp4_tile_toks == 128)
+                            .zip(s13.kernels.nvfp4_tc_up_stage);
+                        let (f_up, mut pw13) = if let Some((buf, kernel)) = cached {
+                            (kernel, buf.ptr)
+                        } else if let Some(kernel) = direct {
                             (kernel, w13.ptr())
                         } else {
                             (f_up, self.raw_nvfp4_up(stream, w13)?)

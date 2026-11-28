@@ -11965,7 +11965,7 @@ __device__ __forceinline__ void stage_nvfp4_weight(
     }
 }
 
-template <bool GateUp, bool PackedScales, bool Ternary = false>
+template <bool GateUp, bool PackedScales, bool Ternary = false, bool StageMajor = false>
 __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     const uint4* __restrict__ weight_data,
     const uint32_t* __restrict__ weight_scales_u32,
@@ -12050,9 +12050,13 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     const uint64_t evict_pol = Ternary ? 0ull : make_l2_evict_first_policy();
 
     auto issue_stage = [&](int st, int ks64) {
+        // The cached plane stores the 512 uint4 loads of a K stage consecutively.
+        const size_t weight_group = StageMajor
+            ? ((size_t(local_exp) * (2 * kFf / 256) + blockIdx.x) * kStages64 + ks64) * 512 + tid
+            : grow_wr * kWRowU128 + ks64 * 2 + wq2;
         stage_nvfp4_weight<Ternary>(
             &s->sm_w[st][wr_r][wq2 ^ ((wr_r >> 2) & 1)],
-            weight_data, grow_wr * kWRowU128 + ks64 * 2 + wq2,
+            weight_data, weight_group,
             is_last_tile, evict_pol);
         cp_async16_cg_pred(
             &s->sm_x[st][xr][xq4 ^ ((xr >> 1) & 3)],
@@ -12274,6 +12278,39 @@ extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_nvfp4_tc_up_situ_p
     grouped_nvfp4_tc_impl<true, true>(
         w13_u128, s13_u32, a13, sorted_x_codes_u128, sorted_x_sc_u64, sorted_x_gs,
         exp_counts, exp_pairs, exp_begin, exp_end, act_out);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_nvfp4_tc_up_stage_packed_scales(
+    const uint4* __restrict__ w13_u128,
+    const uint32_t* __restrict__ s13_u32,
+    const float* __restrict__ a13,
+    const uint4* __restrict__ sorted_x_codes_u128,
+    const uint2* __restrict__ sorted_x_sc_u64,
+    const float* __restrict__ sorted_x_gs,
+    const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_toks,
+    const int32_t* __restrict__ exp_pairs,
+    int32_t exp_begin,
+    int32_t exp_end,
+    float* __restrict__ act_out) {
+    pdl_wait();
+    (void)exp_toks;
+    grouped_nvfp4_tc_impl<true, true, false, true>(
+        w13_u128, s13_u32, a13, sorted_x_codes_u128, sorted_x_sc_u64, sorted_x_gs,
+        exp_counts, exp_pairs, exp_begin, exp_end, act_out);
+}
+
+// A block writes one K=64 stage for one expert and 256 gate/up weight rows.
+// Source and destination contain exactly the same uint4 vectors.
+extern "C" __global__ __launch_bounds__(512, 1) void ink2_pack_nvfp4_gate_stages(
+    const uint4* __restrict__ source, uint4* __restrict__ target) {
+    const unsigned stage = blockIdx.x % (kD / 64);
+    const unsigned tile = blockIdx.x / (kD / 64);
+    const unsigned sr = threadIdx.x / 2;
+    const unsigned physical_row = (sr / 16) * 16 + (sr % 8) * 2 + ((sr / 8) & 1);
+    const unsigned row = (blockIdx.y * (2 * kFf) + tile * 256 + physical_row);
+    target[(blockIdx.y * gridDim.x + blockIdx.x) * 512 + threadIdx.x] =
+        source[row * (kD / 32) + stage * 2 + (threadIdx.x & 1)];
 }
 
 extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_ternary_tc_up_situ_packed_scales(
