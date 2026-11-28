@@ -39,3 +39,19 @@ python3 "$d/packed_teacher.py" "$Q8_OFFICIAL_NORMS" "$FIXTURES" "$OUTPUT"
 ```
 
 Reloading the physical seventeen-shard replacement through the upstream packed teacher gave the same full-vocabulary FP32 logits as the mixed-source simulation at every original (49) and new (233) position. The independent 494-position set scored mean/worst KL 0.02345/0.25815, 461/494 top-1 matches and PPL 11.3706 (BF16 11.3821). [Stored checkpoint results and common public-engine protocol](official-norms-packed.json)
+
+### Lossless signed Q8 storage
+
+The optional format stores the 726 signed code planes and their 726 BF16 scale planes as checksummed Zstandard frames. A scale plane places all low bytes before all high bytes prior to compression. The loader restores the original byte order before creating the ordinary pinned embedding and device projections. It reads the rest of the checkpoint through the existing loaders.
+
+Each stored plane uses Safetensors dtype U8 and a one-dimensional physical shape. It begins with an eight-byte tag (`Q8ZC0001` for codes or `Q8ZS0001` for scales), followed by little-endian 32-bit logical row count, logical column count and compressed frame length. The frame follows, with zero padding up to an eight-byte boundary. Allocation size comes from the expected model tensor shape. The loader checks the header, padding, checksum and decoded byte count.
+
+Create a destination on the source filesystem so unmodified shards can be hard-linked. Build the native runtime with the existing `q38-zstd-weights` feature and libzstd. Install Python's `zstandard` package for conversion and audit.
+
+```sh
+python pack_lossless.py "$RAW_Q8" "$PACKED_Q8"
+python audit_lossless.py "$RAW_Q8" "$PACKED_Q8"
+cargo build --release --features q38-zstd-weights -p leansonic-cli
+```
+
+The 16 GB cross-device fixture keeps the Q4 expert/Engram checkpoint and the same 726 Q8 matrices and official norms from #277. Its supplemental shard fell from 5,189,662,472 to 4,810,531,512 bytes (379,130,960 bytes saved, including headers). On RTX 5070 Ti, 233 held-out positions produced identical full-vocabulary FP32 logits, row metadata and eight-token continuations to the native uncompressed Q8 control. The logit file SHA-256 was `e43a38a76e84901d8d74a8e12cb133817759e5897db4ee96cd835ad875f47d9e`. On that fixture native Q8 vs BF16 had mean/worst KL 0.034525/0.789893, 215/233 top-1, and PPL 18.49915. The supplemental shard and standalone distribution have different layouts. [Q8 reference scores](../../qwen38-dense-q8/full-native.json)
