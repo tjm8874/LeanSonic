@@ -40,7 +40,7 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 | `crates/leansonic-core/src/qwen38_mtp.rs` — `spec_decode_tokens_auto`, the hybrid suffix + MTP draft/verify loop behind `--spec auto` | Basalt, Strata | Implemented (#297, part C) |
 | `crates/leansonic-core/src/qwen38_engram.rs` & `kernels/qwen38_engram_sm120.cu` — Tiered GPU VRAM + CUDA Pinned/Locked Host RAM (`DEVICEMAP`) Engram placement, direct GPU `Q38TILE4`/`Planes` gather (~6.8x lower PCIe traffic, 0 B from VRAM), and dedicated `ple_stream` Layer-0 asynchronous fork-join overlap (captured natively in CUDA Graphs & zero-stall chunked prefill) | Basalt, Strata | Implemented (#298) |
 | Wide prompt projection, grouped Z24 experts and four-stream Hyper-Connection (prefill) | Basalt, Strata | #296 Wave 1 |
-| Fused HC and cross-half residual folding (part A) | Basalt | Not yet implemented |
+| Fused HC and cross-half residual folding in B=1 decode | Basalt | Implemented (#305) |
 | Compact-vocabulary / 2-bit proxy MTP head with context rows (part B) | Basalt, Strata | Not yet implemented |
 | Multi-row Tensor Core verify for `T = 2..8` and fused QSA decode (part D) | Basalt | Not yet implemented |
 
