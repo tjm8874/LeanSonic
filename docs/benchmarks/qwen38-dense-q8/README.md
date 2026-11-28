@@ -170,3 +170,5 @@ cargo build --release -p leansonic-core --features q38-zstd-weights --example gd
 target/release/examples/gdn_requests "$MODEL" "$FIXTURES/mtp-four.ids" 4
 target/release/examples/gdn_requests "$MODEL" "$FIXTURES/mtp-parity20.ids" 1
 ```
+
+The standalone tiled CLI and the integrated verifier CLI then passed the default 16K canary on the PRO 5000. Both returned Tokyo with matching K=1 greedy IDs and retrieved RAVEN-731 with zero non-finite logits in the sampled vocabulary rows. In the release CLI `bench --tokens synth:512 --gen 64 --repeat 3`, the two warm standalone runs gave 419.9/420.6 prefill and 96.5/96.5 decode tokens/s; the integrated runs gave 420.7/420.9 and 100.8/100.8. On PRO 4500 the standalone short benchmark finished, but its 16K canary required the separate KV growth fix in #282. [Canary JSON, all three benchmark repetitions, placement and output IDs](tiled-cli.json)
