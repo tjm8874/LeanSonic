@@ -188,6 +188,7 @@ Both Gate 4 runs passed. The throughput gains are 14.85% and 1.57%, respectively
 
 ```sh
 D=docs/benchmarks/qwen38-dense-q8
+OUT=$(mktemp -d)
 python3 "$D/gate_b4.py" "$D/b4-five-rounds.json.gz" "$OUT"
 python3 ci/abba_stat_gate.py --json "$OUT/prefill_to_first_ms.json" --min-speedup-pct 1
 python3 ci/abba_stat_gate.py --json "$OUT/decode_ms.json" --min-speedup-pct 0
