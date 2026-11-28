@@ -276,6 +276,7 @@ python3 ci/check_lean_axioms.py
 - **`v0.10.0`**: [日本語](./docs/releases/v0.10.0_report.ja.md) | [English](./docs/releases/v0.10.0_report.md) — `16 GB` Spilled 機向け適応型 `spec_k` ガバナ ＆ `DFlash 2` 標準化
 - **`v0.11.0`（`Inkling-2-Mini` 完成版）**: [日本語](./docs/releases/v0.11.0_report.ja.md) | [English](./docs/releases/v0.11.0_report.md) — `16g` 高速パック（`10,222 tok/s` Prefill / `235.9 tok/s` Spec・Spill `0`）＆ `32g` 精度追求パック（`15,057 tok/s` Prefill / `313.9 tok/s` Spec / `mean_kld = 0.002989`）二階層完成
 - **`v1.0.0`（正式版 GA — `Qwen3.8-Flash-Next` & `Inkling-2-Mini` 統合完成）**: [日本語](./docs/releases/v1.0.0_report.ja.md) | [English](./docs/releases/v1.0.0_report.md) — `106 GB` `Qwen3.8-Flash-Next` 完全対応（`48/48` `Z24` VRAM 常駐・`7.9 秒` 起動・`504.4 tok/s` Prefill・`179.6〜200.8 tok/s` VRAM 常駐 `MTP` `--spec 1`・`PRO 4500` `CalibratedMixed` `68.7 tok/s`・Lean 4 `212` 定理）
+- **`v1.1.0`（自律改善バッチ統合版 — `Qwen3.8` 品質・MTP・Engram ＆ `Inkling` 無損失パック強化）**: [日本語](./docs/releases/v1.1.0_report.ja.md) | [English](./docs/releases/v1.1.0_report.md) — 新規 `20` PR 統合：Folded RMSNorm 補正（KL `-55.6%`・コード MTP 受理率 `93.9%` `191.1〜201.9 tok/s`）・Dense `Q8/Q4`（KL `0.02293`）・`Resident Engram`（`2.06 秒` 常駐）・`16K` 動的 `Mixed` KV 退避・`Inkling` Stage-Major Prefill（`+10.3〜11.5%`）・Lean 4 `223` 定理
 
 ---
 
