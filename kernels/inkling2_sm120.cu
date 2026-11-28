@@ -2693,7 +2693,9 @@ __device__ __forceinline__ void fused_gate_up_q8(
     }
     auto scale_word = [&](unsigned u) {
         if constexpr (StageScales) {
-            return s13_u32[gate_stage_offset(row, u) / 2];
+            const unsigned tile = static_cast<unsigned>(ex) * 9 + (static_cast<unsigned>(blk16) >> 3);
+            const unsigned sr = (static_cast<unsigned>(blk16) & 7) * 32 + physical_row;
+            return s13_u32[(tile * 36 + (u >> 1)) * 256 + sr];
         } else {
             return expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u >> 1));
         }
