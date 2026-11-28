@@ -2514,11 +2514,21 @@ __device__ __forceinline__ float accum_nvfp4_dp4a_u128_step(
     int u16,
     const uint4* xq16,
     const float* xsc16) {
-    const int sh = (u16 & 1) * 16;
-    const unsigned first = PackedPair ? (64u | (sc4 & 63u)) : ((sc4 >> sh) & 255u);
-    const unsigned second = PackedPair ? (64u | ((sc4 >> 6) & 63u)) : ((sc4 >> (sh + 8)) & 255u);
-    float s0 = __fmul_rn(e4m3_byte_to_f32(first) * 0.5f, xsc16[u16 * 2]);
-    float s1 = __fmul_rn(e4m3_byte_to_f32(second) * 0.5f, xsc16[u16 * 2 + 1]);
+    float half0, half1;
+    if constexpr (PackedPair) {
+        // Codes 64..127 map to normalized positive floats. With the E2M1
+        // factor of 1/2 applied, code 64 is 1.0 and each increment advances
+        // the IEEE mantissa by 1<<20 (carrying into the exponent).
+        const unsigned one = 127u << 23;
+        half0 = __uint_as_float(one + ((sc4 & 63u) << 20));
+        half1 = __uint_as_float(one + (((sc4 >> 6) & 63u) << 20));
+    } else {
+        const int sh = (u16 & 1) * 16;
+        half0 = e4m3_byte_to_f32((sc4 >> sh) & 0xFFu) * 0.5f;
+        half1 = e4m3_byte_to_f32((sc4 >> (sh + 8)) & 0xFFu) * 0.5f;
+    }
+    float s0 = __fmul_rn(half0, xsc16[u16 * 2]);
+    float s1 = __fmul_rn(half1, xsc16[u16 * 2 + 1]);
     uint4 xq0 = xq16[u16 * 2];
     uint4 xq1 = xq16[u16 * 2 + 1];
     int d0, d1;
