@@ -37,11 +37,15 @@ A subsequent **five-round matched comparison** on PRO 5000 confirmed the 12-laye
 
 The four fixed histories contain 26,407,656 finite FP32 logits per run. Cache off and on returned byte-identical files on both PRO cards (24/24 resident layers). On both 16 GB cards the 6,480 MiB request correctly skipped the cache and kept 21/24 resident layers with three mixed layers. Their files were byte-identical to their respective stock controls. The PRO outputs hashed to `5fa27af7846e2b1e86645f9d00753ddbaf3537d13b078f05623ad177f4a3c493`; the GeForce files hashed to `c94102655deda83f5d243db7cbb49096a0098858eecf3cfb4cee04faccc5e675`. Setting only `LEANSONIC_ATTN_Q8_16=0` on stock v1.0.0 on PRO 4500 reproduced the GeForce hash. This separates the release's hardware-dependent attention precision default from the effect of the cache.
 
+The full **100-chunk, 25,500-position WikiText-2 test split** gave identical baseline and 20-plane results in all ten batches of ten chunks on RTX PRO 4500. Mean BF16 KL was **0.0029888**, worst KL **0.499890** (chunk 36, position 375), top-1 agreement **24,909/25,500 (97.682%)** and PPL **7.069446**. Both arms read the original reconstructed BF16 test oracle. The result file includes each ten-chunk score; equality here is equality of every reported batch metric. [Full test corpus results](bf16-test.json)
+
 On PRO 4500 the official-weight control and cached engine had identical BF16-oracle scores on the two WikiText-2 test chunks identified in issue #35. Across 510 positions, mean KL was 0.00387607, worst KL 0.18659934, BF16 top-1 agreement 500/510 (98.04%) and PPL 7.70575. [Per-chunk scores and worst positions](bf16-chunks.json)
 
 On the two GeForce cards the same 512-token corpus check used 22 resident and two mixed layers with no cache. Both cards gave identical test results: on chunk 29, mean/worst KL 0.004889/0.203306 and top-1 250/255; on chunk 69, 0.005268/0.608355 and top-1 252/255. [GeForce BF16 scores](bf16-geforce-chunks.json)
 
 The permutation test checked 84,934,656 distinct 32-bit values across an entire gate/up plane on PRO 4500 with exact-size source and target allocations. Compute Sanitizer memcheck, initcheck, racecheck and synccheck each reported zero errors and zero race hazards. The Lean proof verifies the row permutation's inverse on all 256 rows and the resource limits of both CUDA kernels. The packed projection uses 125 registers per thread, the one-time pack uses 16, and both have zero stack and local memory in the measured cubin.
+
+The earlier compact research target plus tokenizer (13,407,193,392 bytes, weights SHA-256 `240faa710451b1d311f3648cd5cc22b2952ae47a569c41b77037f0718b76e20c`) also ran on both 16 GB cards. At the 1,024-token prompt length all 24 expert layers fit. Requesting 6,480 MiB actually cached **one plane on each card**, respecting remaining workspace headroom. Each card's cache-off/on run agreed on all 33 predictions. These are capacity and output checks on different research weights; the SGLang comparison above uses the official distribution. [Compact-package smoke results](compact-smoke.json.gz)
 
 ## Reproduce
 
