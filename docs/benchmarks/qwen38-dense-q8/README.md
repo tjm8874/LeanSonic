@@ -75,6 +75,30 @@ At 72 GB, full Q8 increased prefill speed relative to both Basalt configurations
 
 All eight modified fused MoE kernel entry points passed the independent shared-expert numerical and exact-allocation memory checks. In each entry point, shortening the Q8 weight plane by one 32-code group produced an invalid read in compute-sanitizer and exit 77. [Per-kernel outcomes](fused-memcheck.txt) · [Scalar reference driver](check_shared_moe.cpp)
 
+### Fixed-history Nsight Systems baseline
+
+On RTX PRO 5000 72GB, both corrected Q4 and the complete Q8 model ran with a 45-layer residency cap. Each capture ran a warmup before measuring either the fixed 33-token prefill or eight decode steps fed the same continuation IDs. Sums below count CUDA kernel activity in the captured region. They exclude CPU work and do not measure end-to-end latency.
+
+| Captured work | Q4 total kernel time | Q8 total kernel time | Main Q8 kernels |
+|---|---:|---:|---|
+| 33-token prefill | 98.03 ms | 112.96 ms | grouped MoE up 37.79 ms, dense Q8 GEMV 33.31 ms, grouped MoE down 23.77 ms |
+| 8-token decode | 60.44 ms | 84.98 ms | dense Q8 GEMV 26.94 ms, MoE up 14.36 ms, HC down 13.94 ms |
+
+Dense Q8 accounts for 29.5% of the captured prefill kernel time and 31.7% of decode. The tile experiment prioritizes reusing dense weight loads across prefill tokens and reducing BF16 reconstruction cost for the HC and shared-expert paths. [Kernel totals and call counts](baseline-profile.json)
+
+To repeat, build `profile.rs` as the `q38_precision_profile` release example with `q38-zstd-weights`, set `LEANSONIC_MAX_RESIDENT_LAYERS=45` and `LEANSONIC_QWEN38_CUBIN_PATH` to the baseline cubin, then capture each checkpoint and phase:
+
+```sh
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --cuda-graph-trace=node \
+  --capture-range=cudaProfilerApi --capture-range-end=stop --output="$OUT" \
+  "$BIN" "$MODEL" docs/benchmarks/qwen38-dense-q8/profile.ids "$PHASE"
+nsys stats --report cuda_gpu_kern_sum "$OUT.nsys-rep"
+```
+
+### Speculative generation on the Q8 target
+
+The separate integrated runtime `d7bf60d` includes the GDN/HC verifier rounding changes from #271 and the MTP norm fix from #276. On RTX PRO 5000 72GB, target-only, one-token drafting and two-token drafting produced identical 128-token greedy continuations on every request in the four-prompt, four-cycle run and the independent twenty-prompt run. The latter produced 2,560 target tokens per setting. Dividing 2,540 post-first tokens by the summed elapsed time after reported prefill gives 90.03 tokens/s at K=0, 112.98 at K=1 and 105.64 at K=2. Accepted/drafted counts were 1,076/1,473 and 1,397/2,293. These are measurements of the integrated baseline before four-token dense tiling. [All requests, generation IDs and divergence checks](full-spec.json.gz)
+
 ### Four-token dense Q8 and paired BF16 reconstruction
 
 The precision and file format are identical to the Q8 baseline. During prefill, four adjacent tokens share a load of each row's packed codes and scales. Each token uses the same order of FP32 accumulation as before. Shared-expert and hyper-connection projections unpack signed bytes in pairs. The scalar entry remains available for single-token decoding and older supplied cubins.
