@@ -187,19 +187,70 @@ impl MixedPlacementPlan {
     }
 }
 
+enum HotExpertSlab {
+    Vram(DeviceBuf),
+    HostPinned { _backing: PinnedHostBuf },
+}
+
 pub(super) struct MixedExperts {
-    _hot: DeviceBuf,
+    hot: HotExpertSlab,
     _cold: PinnedHostBuf,
     pointers: DeviceBuf,
     bases: Z24LayerBases,
 }
 
 impl MixedExperts {
+    /// Move this layer's hot experts to pinned RAM without changing Z24 bytes or expert IDs.
+    /// The caller has synchronized both streams and released graphs using the old table.
+    pub(super) fn pin_hot_experts(
+        &mut self,
+        ctx: &Arc<CudaContextHandle>,
+    ) -> Result<usize, String> {
+        let HotExpertSlab::Vram(hot) = &self.hot else {
+            return Ok(0);
+        };
+        let count = hot.byte_len / (3 * EXPERT_BYTES);
+        if count == 0 {
+            return Ok(0);
+        }
+        let pinned = PinnedHostBuf::alloc_uninit(ctx, hot.byte_len)?;
+        let mut table = vec![0u8; self.pointers.byte_len];
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(pinned.host_ptr.cast(), hot.ptr, hot.byte_len),
+                "DtoH(mixed experts for KV growth)",
+            )?;
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(
+                    table.as_mut_ptr().cast(),
+                    self.pointers.ptr,
+                    table.len(),
+                ),
+                "DtoH(mixed expert table)",
+            )?;
+        }
+        let end = hot.ptr + hot.byte_len as u64;
+        for entry in table.as_chunks_mut::<8>().0 {
+            let address = u64::from_ne_bytes(*entry);
+            if (hot.ptr..end).contains(&address) {
+                *entry = (pinned.dev_ptr + (address - hot.ptr)).to_ne_bytes();
+            }
+        }
+        // Publish both replacements only after every fallible allocation and copy succeeds.
+        let pointers = DeviceBuf::from_host_bytes(ctx, &table)?;
+        // The pageable upload can return after staging on the legacy stream.
+        // Finish it before exposing the replacement to the non-blocking compute stream.
+        ctx.sync_stream(core::ptr::null_mut())?;
+        self.pointers = pointers;
+        self.hot = HotExpertSlab::HostPinned { _backing: pinned };
+        Ok(count)
+    }
+
     pub(super) fn load(
         ctx: &Arc<CudaContextHandle>,
         selected: &[bool],
         layer: usize,
-        projections: [[&[u8]; 3]; 3],
+        projections: [(ExpertWeight, ExpertParameter, ExpertParameter); 3],
         low: &mut [u32],
         high: &mut [u32],
     ) -> Result<Self, String> {
@@ -216,12 +267,19 @@ impl MixedExperts {
                 cold.byte_len,
             )
         };
-        for (proj, [weights, scales, biases]) in projections.into_iter().enumerate() {
-            let (sc, bi) = pack_z24_sb_slice(scales, biases, low, high).ok_or_else(|| {
+        for (proj, (weights, scales, biases)) in projections.into_iter().enumerate() {
+            let weights = weights.whole()?;
+            let scales = scales.bytes(0, SW_GROUPS_PER_PROJ * 2)?;
+            let biases = biases.bytes(0, SW_GROUPS_PER_PROJ * 2)?;
+            let (sc, bi) = pack_z24_sb_slice(&scales, &biases, low, high).ok_or_else(|| {
                 format!("layer {layer}, projection {proj} exceeds Z24 exponent span")
             })?;
             bases[proj] = u32::from(sc) | (u32::from(bi) << 8);
-            let planes = [weights, u32_slice_bytes(low), u32_slice_bytes(high)];
+            let planes = [
+                weights.as_ref(),
+                u32_slice_bytes(low),
+                u32_slice_bytes(high),
+            ];
             let sizes = [
                 EX_W_BYTES,
                 SW_Z24_LO_BYTES / Q38_EXP,
@@ -258,7 +316,7 @@ impl MixedExperts {
             }
         }
         Ok(Self {
-            _hot: hot,
+            hot: HotExpertSlab::Vram(hot),
             _cold: cold,
             pointers: DeviceBuf::from_host_bytes(ctx, &pointers)?,
             bases: Z24LayerBases {

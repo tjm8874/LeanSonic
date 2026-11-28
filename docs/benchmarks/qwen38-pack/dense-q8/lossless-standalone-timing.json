@@ -1,0 +1,125 @@
+{
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "reader": "afb38a3",
+  "order": [
+    "raw",
+    "packed",
+    "packed2",
+    "raw2"
+  ],
+  "prompt_lengths": [
+    33,
+    30,
+    23,
+    43
+  ],
+  "generated": 128,
+  "context": 256,
+  "metadata": "Four fresh processes, same device and filesystem, page cache retained. Cycle zero excluded from throughput. All prompt and output IDs matched across all four processes.",
+  "runs": {
+    "raw": {
+      "token_rates": {
+        "0": [
+          394.8106754796704,
+          107.01651532878401
+        ],
+        "1": [
+          371.9260221289536,
+          100.56991744789596
+        ],
+        "2": [
+          347.8067938703982,
+          102.00447704717787
+        ],
+        "3": [
+          398.17267632236644,
+          105.94357822082993
+        ]
+      },
+      "sampled_peak_vram_bytes": 76055314432,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram",
+      "launch_to_ready_ms": 18142.064329
+    },
+    "packed": {
+      "token_rates": {
+        "0": [
+          393.8313503407691,
+          106.95461764741944
+        ],
+        "1": [
+          371.1499088956876,
+          100.51096577644034
+        ],
+        "2": [
+          346.6082640783649,
+          101.96354416476932
+        ],
+        "3": [
+          396.9105369926344,
+          105.88975421810753
+        ]
+      },
+      "sampled_peak_vram_bytes": 76055314432,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram",
+      "launch_to_ready_ms": 19648.981347
+    },
+    "packed2": {
+      "token_rates": {
+        "0": [
+          393.2716699244656,
+          106.93988118849524
+        ],
+        "1": [
+          370.4023118536827,
+          100.52680454513155
+        ],
+        "2": [
+          346.6426685444853,
+          101.91515696875777
+        ],
+        "3": [
+          396.18248508006707,
+          105.85544035992383
+        ]
+      },
+      "sampled_peak_vram_bytes": 76055314432,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram",
+      "launch_to_ready_ms": 19623.741704
+    },
+    "raw2": {
+      "token_rates": {
+        "0": [
+          393.25994872295445,
+          106.94538657669305
+        ],
+        "1": [
+          370.04034919967677,
+          100.5144573695519
+        ],
+        "2": [
+          346.06990973293034,
+          101.95254840521757
+        ],
+        "3": [
+          395.718997767832,
+          105.82582913560114
+        ]
+      },
+      "sampled_peak_vram_bytes": 76055314432,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram",
+      "launch_to_ready_ms": 16777.941609
+    }
+  },
+  "aggregate": {
+    "raw": {
+      "mean_launch_to_ready_ms": 17460.002969,
+      "warm_prefill_prompt_tokens_per_ttft_s": 380.227286441067,
+      "warm_decode_tokens_per_s": 103.77433087905855
+    },
+    "packed": {
+      "mean_launch_to_ready_ms": 19636.3615255,
+      "warm_prefill_prompt_tokens_per_ttft_s": 379.87083227550676,
+      "warm_decode_tokens_per_s": 103.7498697119654
+    }
+  }
+}
