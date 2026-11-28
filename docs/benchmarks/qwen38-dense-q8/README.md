@@ -143,3 +143,30 @@ On the same PRO 5000 72GB, the four prompts, 128 generated tokens, greedy mode, 
 | Basalt adaptive, UD-Q4_K_XL | 138.45–139.13 | 138.20–138.81 | 115,307,561,176 | 75,608,621,056 |
 
 On corresponding prompts, default tiled Q8 delivered 2.50–2.85× the adaptive Basalt prefill rate and 22.90–27.23% lower decode throughput. Capping expert placement saved 3,021,996,032 sampled GPU bytes relative to default tiled Q8 and reduced throughput on all four prompts. The BF16 comparisons above also show remaining quality differences. [Default tiled requests](b4-native.json.gz) · [Capped requests](b4-abba.json.gz) · [Basalt requests](full-matched.json.gz)
+
+#### Four-token tile with the integrated speculative verifier
+
+On PRO 5000 72GB the tiled integrated build `6d9d1b7` and the scalar integrated build `d7bf60d` produced identical 128-token generations at K=0, K=1 and K=2 for all four prompts across four cycles and all twenty prompts in the separate single-cycle set (108 requests per build). Within each build both speculative depths also matched target-only on every request. Both integrated builds include the verifier and MTP fixes from #271 and #276. The tiled runs started with 44 fully resident layers, four mixed layers and 23,456 hot experts.
+
+| Fixture and build | K=0 | K=1 | K=2 |
+|---|---:|---:|---:|
+| Four prompts, scalar | 94.17 | 115.58 | 109.67 |
+| Four prompts, tiled | 95.89 | 119.12 | 122.42 |
+| Twenty prompts, scalar | 90.03 | 112.98 | 105.64 |
+| Twenty prompts, tiled | 91.34 | 116.34 | 117.77 |
+
+Aggregate tokens/s after reported prefill, calculated as 127 tokens per request divided by summed post-prefill elapsed time. The four-prompt rates exclude the first cycle. K=2 was faster than K=1 on both aggregate tiled fixtures. The runs use fixed K order and were recorded separately from the Basalt streaming protocol. [Candidate requests, IDs, timings and acceptance counts](tiled-spec.json.gz) · [Scalar requests](full-spec.json.gz)
+
+To reproduce, set `FIXTURES` to this directory containing the `mtp-*.ids` files, and `MODEL` to the complete native Q8 package. In a scratch checkout of each integrated revision:
+
+```sh
+mkdir -p crates/leansonic-core/examples
+cp "$FIXTURES/mtp-requests.rs" crates/leansonic-core/examples/gdn_requests.rs
+nvcc -std=c++17 -O3 -arch=sm_120a -Ikernels --cubin kernels/qwen38_sm120.cu -o q8.cubin
+nvcc -std=c++17 -O3 -arch=sm_120a -Ikernels --cubin kernels/qwen38_mtp_sm120.cu -o mtp.cubin
+export LEANSONIC_QWEN38_CUBIN_PATH="$PWD/q8.cubin"
+export LEANSONIC_QWEN38_MTP_CUBIN_PATH="$PWD/mtp.cubin"
+cargo build --release -p leansonic-core --features q38-zstd-weights --example gdn_requests
+target/release/examples/gdn_requests "$MODEL" "$FIXTURES/mtp-four.ids" 4
+target/release/examples/gdn_requests "$MODEL" "$FIXTURES/mtp-parity20.ids" 1
+```
