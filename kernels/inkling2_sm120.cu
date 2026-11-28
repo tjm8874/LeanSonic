@@ -2670,7 +2670,8 @@ __device__ __forceinline__ void fused_gate_up_q8(
     const size_t row = (static_cast<size_t>(ex) * kFf + channel) * 2 + (row_in_block & 1);
     auto weight = [&](unsigned u) {
         if constexpr (StageMajor) {
-            return w13_u128[gate_stage_offset(row, u)];
+            // Keep the coalesced expert stream in L2 while scales and activations use L1.
+            return __ldcg(w13_u128 + gate_stage_offset(row, u));
         } else {
             return w13_u128[row * 72u + u];
         }
