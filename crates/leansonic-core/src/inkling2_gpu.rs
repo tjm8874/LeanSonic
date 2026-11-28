@@ -602,7 +602,16 @@ impl<'a> ExpertScaleSource<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SingleGateKernels {
+    decode: CUfunction,
+    verify: CUfunction,
+    grouped: CUfunction,
+    wide: CUfunction,
+}
+
 struct KernelFns {
+    single_gate: Option<SingleGateKernels>,
     pack_nvfp4_gate_stages: Option<CUfunction>,
     _module: CUmodule,
     experts: ExpertKernels,
@@ -3313,7 +3322,11 @@ impl Inkling2GpuEngine {
         }
 
         drop(device_codebooks);
-        eng.cache_gate_weights(placement_reserve)?;
+        if std::env::var("LEANSONIC_GATE_SINGLE_LAYOUT").is_ok_and(|setting| setting == "1") {
+            eng.reorder_resident_gates()?;
+        } else {
+            eng.cache_gate_weights(placement_reserve)?;
+        }
         eng.stage_host_up = eng.select_host_up_staging()?;
         if eng.stage_host_up {
             eprintln!("[LeanSonic GPU] Staging selected host-backed NVFP4 gate/up weights");
@@ -3516,6 +3529,75 @@ impl Inkling2GpuEngine {
     fn gate_cache_priority() -> impl DoubleEndedIterator<Item = usize> {
         // Recurrent layers get three visits per prompt.
         (6..18).chain(0..6).chain(18..NVFP4_LAYERS)
+    }
+
+    /// Replace the resident row-major bytes in place before capturing any graphs.
+    /// The scale plane owns its kernel table, so host-backed layers keep their original readers.
+    fn reorder_resident_gates(&mut self) -> Result<(), String> {
+        let (Some(pack), Some(readers)) = (self.fns.pack_nvfp4_gate_stages, self.fns.single_gate)
+        else {
+            return Ok(());
+        };
+        if !self.use_moe_dp4a || self.ternary_up_scratch.is_some() {
+            return Ok(());
+        }
+        const EXPERT_BYTES: usize = D * FF;
+        let scratch = &self.prefill.layer_workspace.pair_output;
+        let batch = (scratch.byte_len / EXPERT_BYTES).min(N_EXP);
+        if batch == 0 {
+            return Ok(());
+        }
+        let scratch_ptr = scratch.ptr;
+        let stream = self.ctx.compute_stream;
+        let mut reordered = 0;
+        self.ctx.sync_compute()?;
+        for il in 0..NVFP4_LAYERS {
+            let ExpertScales::Nvfp4 { s13, .. } = &self.layers[il].expert_scales else {
+                continue;
+            };
+            let Some(prefill) = s13.kernels.nvfp4_tc_up_stage else {
+                continue;
+            };
+            let TierBuf::Vram(buf) = &self.expert_weights[il][0] else {
+                continue;
+            };
+            if buf.byte_len != N_EXP * EXPERT_BYTES {
+                continue;
+            }
+            for first in (0..N_EXP).step_by(batch) {
+                let count = batch.min(N_EXP - first);
+                let mut src = buf.ptr + (first * EXPERT_BYTES) as u64;
+                let mut dst = scratch_ptr;
+                let mut args = [
+                    (&mut src as *mut _) as *mut c_void,
+                    (&mut dst as *mut _) as *mut c_void,
+                ];
+                self.launch(
+                    stream,
+                    pack,
+                    (((2 * FF / 256) * (D / 64)) as u32, count as u32),
+                    512,
+                    &mut args,
+                )?;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(src, dst, count * EXPERT_BYTES, stream),
+                        "cuMemcpyDtoDAsync_v2(stage-major resident gate)",
+                    )?;
+                }
+            }
+            if let ExpertScales::Nvfp4 { s13, .. } = &mut self.layers[il].expert_scales {
+                s13.kernels.nvfp4_tc_up_situ = Some(prefill);
+                s13.kernels.nvfp4_tc_up_situ_t160 = Some(readers.wide);
+                s13.kernels.nvfp4_dp4a_up_half_q8 = Some(readers.decode);
+                s13.kernels.nvfp4_dp4a_verify_up_half_q8 = Some(readers.verify);
+                s13.kernels.nvfp4_dp4a_grouped_up_situ = readers.grouped;
+            }
+            reordered += 1;
+        }
+        self.ctx.sync_compute()?;
+        eprintln!("[LeanSonic GPU] Reordered {reordered} resident gate/up planes in place");
+        Ok(())
     }
 
     fn cache_gate_weights(&mut self, reserve: usize) -> Result<(), String> {
@@ -3764,7 +3846,20 @@ impl Inkling2GpuEngine {
             set_dyn_smem(get_fn("ink2_flash_attn_tc_split_b_i8").ok(), 64_512)?;
         let flash_attn_tc_split80_b =
             set_dyn_smem(get_fn("ink2_flash_attn_tc_split80_b").ok(), 100_352)?;
+        let wide = set_dyn_smem(
+            get_fn("ink2_moe_nvfp4_tc_up_stage_t160_packed_scales").ok(),
+            58_112,
+        )?;
+        let single_gate = (|| {
+            Some(SingleGateKernels {
+                decode: get_fn("ink2_moe_nvfp4_dp4a_up_stage_q8_packed_scales").ok()?,
+                verify: get_fn("ink2_moe_nvfp4_dp4a_verify_up_stage_q8_packed_scales").ok()?,
+                grouped: get_fn("ink2_moe_nvfp4_dp4a_grouped_up_stage_packed_scales").ok()?,
+                wide: wide?,
+            })
+        })();
         Ok(KernelFns {
+            single_gate,
             pack_nvfp4_gate_stages: get_fn("ink2_pack_nvfp4_gate_stages").ok(),
             _module: module,
             experts: expert_kernels("")?,
