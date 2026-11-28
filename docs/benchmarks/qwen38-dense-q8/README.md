@@ -94,3 +94,7 @@ nsys profile --sample=none --cpuctxsw=none --trace=cuda --cuda-graph-trace=node 
   "$BIN" "$MODEL" docs/benchmarks/qwen38-dense-q8/profile.ids "$PHASE"
 nsys stats --report cuda_gpu_kern_sum "$OUT.nsys-rep"
 ```
+
+### Speculative generation on the Q8 target
+
+The separate integrated runtime `d7bf60d` includes the GDN/HC verifier rounding changes from #271 and the MTP norm fix from #276. On RTX PRO 5000 72GB, target-only, one-token drafting and two-token drafting produced identical 128-token greedy continuations on every request in the four-prompt, four-cycle run and the independent twenty-prompt run. The latter produced 2,560 target tokens per setting. Dividing 2,540 post-first tokens by the summed elapsed time after reported prefill gives 90.03 tokens/s at K=0, 112.98 at K=1 and 105.64 at K=2. Accepted/drafted counts were 1,076/1,473 and 1,397/2,293. These are measurements of the integrated baseline before four-token dense tiling. [All requests, generation IDs and divergence checks](full-spec.json.gz)
