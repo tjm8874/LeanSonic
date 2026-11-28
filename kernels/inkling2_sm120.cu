@@ -2506,7 +2506,7 @@ __device__ __forceinline__ int ternary_block_dp4a(unsigned codes, uint4 activati
     return __dp4a(static_cast<int>(ternary_four_s8(hi >> 16)), static_cast<int>(activation.w), dot);
 }
 
-template<class Weight>
+template<bool PackedPair = false, class Weight>
 __device__ __forceinline__ float accum_nvfp4_dp4a_u128_step(
     float acc,
     Weight pk16,
@@ -2514,9 +2514,11 @@ __device__ __forceinline__ float accum_nvfp4_dp4a_u128_step(
     int u16,
     const uint4* xq16,
     const float* xsc16) {
-    int sh = (u16 & 1) * 16;
-    float s0 = __fmul_rn(e4m3_byte_to_f32((sc4 >> sh) & 0xFFu) * 0.5f, xsc16[u16 * 2]);
-    float s1 = __fmul_rn(e4m3_byte_to_f32((sc4 >> (sh + 8)) & 0xFFu) * 0.5f, xsc16[u16 * 2 + 1]);
+    const int sh = (u16 & 1) * 16;
+    const unsigned first = PackedPair ? (64u | (sc4 & 63u)) : ((sc4 >> sh) & 255u);
+    const unsigned second = PackedPair ? (64u | ((sc4 >> 6) & 63u)) : ((sc4 >> (sh + 8)) & 255u);
+    float s0 = __fmul_rn(e4m3_byte_to_f32(first) * 0.5f, xsc16[u16 * 2]);
+    float s1 = __fmul_rn(e4m3_byte_to_f32(second) * 0.5f, xsc16[u16 * 2 + 1]);
     uint4 xq0 = xq16[u16 * 2];
     uint4 xq1 = xq16[u16 * 2 + 1];
     int d0, d1;
@@ -2691,24 +2693,34 @@ __device__ __forceinline__ void fused_gate_up_q8(
     if (has4) {
         pk4 = weight(u4);
     }
-    const uint32_t sc0 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u0 >> 1));
-    const uint32_t sc1 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u1 >> 1));
-    const uint32_t sc2 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u2 >> 1));
-    const uint32_t sc3 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u3 >> 1));
+    auto scales = [&](unsigned u) {
+        if constexpr (StageMajor && PackedScales) {
+            // Each uint4 of NVFP4 weights consumes two consecutive six-bit scales.
+            const unsigned bit = sc_off * 24u + u * 12u;
+            const unsigned word = bit >> 5;
+            return __funnelshift_r(s13_u32[word], s13_u32[word + 1], bit & 31);
+        } else {
+            return expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u >> 1));
+        }
+    };
+    const uint32_t sc0 = scales(u0);
+    const uint32_t sc1 = scales(u1);
+    const uint32_t sc2 = scales(u2);
+    const uint32_t sc3 = scales(u3);
     uint32_t sc4 = 0u;
     if (has4) {
-        sc4 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u4 >> 1));
+        sc4 = scales(u4);
     }
 
     __syncthreads();
 
-    float lo = accum_nvfp4_dp4a_u128_step(0.0f, pk0, sc0, u0, smem_xq, smem_xsc);
-    lo = accum_nvfp4_dp4a_u128_step(lo, pk2, sc2, u2, smem_xq, smem_xsc);
+    float lo = accum_nvfp4_dp4a_u128_step<StageMajor && PackedScales>(0.0f, pk0, sc0, u0, smem_xq, smem_xsc);
+    lo = accum_nvfp4_dp4a_u128_step<StageMajor && PackedScales>(lo, pk2, sc2, u2, smem_xq, smem_xsc);
     if (has4) {
-        lo = accum_nvfp4_dp4a_u128_step(lo, pk4, sc4, u4, smem_xq, smem_xsc);
+        lo = accum_nvfp4_dp4a_u128_step<StageMajor && PackedScales>(lo, pk4, sc4, u4, smem_xq, smem_xsc);
     }
-    float hi = accum_nvfp4_dp4a_u128_step(0.0f, pk1, sc1, u1, smem_xq, smem_xsc);
-    hi = accum_nvfp4_dp4a_u128_step(hi, pk3, sc3, u3, smem_xq, smem_xsc);
+    float hi = accum_nvfp4_dp4a_u128_step<StageMajor && PackedScales>(0.0f, pk1, sc1, u1, smem_xq, smem_xsc);
+    hi = accum_nvfp4_dp4a_u128_step<StageMajor && PackedScales>(hi, pk3, sc3, u3, smem_xq, smem_xsc);
 
     float dot = lo + hi;
     if constexpr (StageMajor) {
