@@ -1,0 +1,38 @@
+{
+  "RTX PRO 4500": {
+    "rows": 494,
+    "vocabulary": 248320,
+    "mean_kl": 0.029429670112561243,
+    "max_kl": 0.31571706532215155,
+    "worst_case_position": [
+      9,
+      8
+    ],
+    "top1_matches": 455,
+    "byte_equal_rows": 0,
+    "reference_ppl": 11.382111666671216,
+    "candidate_ppl": 11.602271777687019,
+    "reference_sha256": "299386483e806dbfca5afea48dd7542f26727c653b8622ae94395cba8c5a59db",
+    "candidate_sha256": "3a36430044ac16e2779dd3acc4c9646a947178713977e83f64b65e1b4cb209b8",
+    "canary_cases": 16,
+    "matching_canaries": 3
+  },
+  "RTX 5070 Ti": {
+    "rows": 233,
+    "vocabulary": 248320,
+    "mean_kl": 0.04179557832218828,
+    "max_kl": 0.5847047421109867,
+    "worst_case_position": [
+      7,
+      23
+    ],
+    "top1_matches": 212,
+    "byte_equal_rows": 0,
+    "reference_ppl": 18.588504580741304,
+    "candidate_ppl": 18.275395000976353,
+    "reference_sha256": "1cca711252d0578fa8200c84df316a2f86df8304e590fe450f47dc8cbce2e342",
+    "candidate_sha256": "360a50d0cde3984e46f7f82d40d34854a070f8ca975ef41f63f0152753fb31bb",
+    "canary_cases": 8,
+    "matching_canaries": 1
+  }
+}

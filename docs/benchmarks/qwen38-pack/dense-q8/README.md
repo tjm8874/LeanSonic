@@ -64,3 +64,18 @@ Using the upstream PyTorch teacher to read each complete package on an RTX PRO 5
 | 494 | Q6 | 0.03090 | 0.33570 | 456/494 | 11.5541 |
 
 The shorter 233-position set shows the trade-off particularly clearly. Q6 improves the single worst KL, while Q8 stays closer to BF16 on 163 of 233 positions. In the independent 494-position set Q8 has lower mean KL on all 16 prompts. The physical Q6 pack reproduced the simulated Q6 full logits and greedy canaries exactly on both the 49- and 233-position sets. [Scores and output hashes](q6-packed-quality.json) · [Per-position data](q6-worst-rows.json.gz). Each row in the per-position file contains the position, Q8 KL, Q6 KL, Q8 top-1 agreement and Q6 top-1 agreement. Native Rust/CUDA measurements are tracked separately in issue #272.
+
+### Native CUDA replay
+
+The loader at `37fbee4` expands signed Q6 to I8 once while loading. The RTX PRO 4500 (32 GB) replay used the same 33-, 30-, 23- and 43-token prompts as the Q8 benchmark, greedy target-only generation, 128 generated IDs per request and four cycles. The table shows each prompt's median over the last three cycles. Prefill includes the first token. Decode measures the remaining 127 tokens.
+
+| Prompt tokens | Q8 prefill | Q6 prefill | Q8 decode | Q6 decode |
+|---:|---:|---:|---:|---:|
+| 33 | 100.69 | 101.13 | 41.02 | 42.52 |
+| 30 | 64.33 | 72.58 | 24.33 | 25.18 |
+| 23 | 62.83 | 69.51 | 24.73 | 24.60 |
+| 43 | 90.80 | 97.62 | 32.64 | 31.93 |
+
+All rates are tokens/s. Both runs reached **33,390,854,144 bytes** of sampled process VRAM. The four prompts produced different greedy continuations between precisions, so changes in expert routing can contribute to the decode timings. The runs were taken at different times. [All request IDs, timings and peak readings](q6-native-pro4500.json.gz)
+
+For the native Q6 engine, the 494-position set on the PRO 4500 scored mean/worst full-vocabulary BF16 KL **0.02943/0.31572**, top-1 **455/494** and PPL **11.6023**. The separate 233-position set on the RTX 5070 Ti scored **0.04180/0.58470**, **212/233**, PPL **18.2754**. [Scores, reference identities and logit hashes](q6-native-quality.json)
