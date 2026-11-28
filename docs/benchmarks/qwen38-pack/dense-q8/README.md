@@ -87,3 +87,12 @@ The full packed loader showed a mean 2.18 s startup cost on the PRO 5000 above. 
 | Output head | 470.61 ms | 473.18 ms | 136.07 ms | 43,361 B |
 
 Run `python3 screen_block_decode.py /path/to/q8-projections.safetensors` on the native signed Q8 supplemental shard. This measures CPU decompression only. The byte deltas exclude any outer block index and depend on the Zstd build. [All samples including a smaller attention projection](block-decode-i5.jsonl)
+
+The optional follow-up stores only the two large code planes (embedding and output head) in independent blocks. A plane has the 20-byte outer header used above with tag `Q8BC0001`. Its payload begins with one little-endian u32 frame length for every 4 MiB of logical codes, rounding the count up. The checksummed frames follow in logical order. The loader validates the index and frame bounds and decodes contiguous destination slices with up to four CPU workers. Scale planes use the existing layout.
+
+```sh
+python pack_lossless.py --block-large-codes "$PACKED_Q8" "$BLOCKED_Q8"
+python audit_lossless.py "$RAW_Q8" "$BLOCKED_Q8"
+```
+
+The standalone package occupies **105,317,647,515 bytes**, 473,206 fewer bytes than the one-frame package and 374,478,996 fewer than raw Q8. The independent reader verified 726 signed code planes, 726 scale planes, 1,313 other tensors and the ancillary files against raw Q8. The SHA-256 fingerprint of the named logical tensor digests matches the one-frame distribution. [Standalone audit](blocked-standalone-audit.json)
