@@ -130,3 +130,15 @@ The counterbalanced repeat used one binary (`7a47e73`) with baseline and candida
 The earlier default-placement comparison had 24,077 hot experts and different absolute rates. [Counterbalanced request timings, generated IDs and sampled peaks](b4-abba.json.gz)
 
 Using the same fixed 33-token prompt and eight supplied decode IDs in Nsight, summed prefill kernel time fell from 112.96 to 98.05 ms. The old dense projection kernels consumed 33.31 ms; the four-token kernels plus the scalar final head took 18.93 + 0.56 ms. Summed decode kernel time fell from 84.98 to 83.39 ms. The dense projection alone stayed at 26.94 ms in both decode captures. [Per-kernel totals and launch counts](b4-profile.json)
+
+#### Scalar dense projection loop specialization
+
+Expose the frequent 2,560 and 6,144 column counts to the compiler and unroll the scalar Q8 weight loop by four, keeping the accumulation order. The cubin used 40 registers with zero spill loads/stores for the scalar projection. All four GPUs reproduced the baseline output bits. The driver rotated the baseline and candidate in ten rounds, including a 256 MiB or larger working set.
+
+| Batch 1, rotating matrices | PRO 5000 baseline → candidate, µs | PRO 4500 | 5070 Ti | 5060 Ti |
+|---|---:|---:|---:|---:|
+| 16,480 × 2,560 fused GDN input | 40.04 → 39.85 | 56.97 → 56.75 | 54.55 → 54.55 | 107.51 → 107.45 |
+| 2,560 × 6,144 output projection | 18.30 → 18.09 | 24.12 → 24.05 | 23.37 → 23.31 | 42.96 → 42.82 |
+| 248,320 × 2,560 vocabulary head | 550.77 → 550.66 | 821.89 → 821.63 | 794.24 → 794.24 | 1,586.18 → 1,585.95 |
+
+A synthetic 2,560 × 10,240 scalar projection improved 4.39–7.87%. The checkpoint uses that column width for the dedicated HC down/inject kernels (320 or four rows). The profiled fused GDN input gained at most 0.46%, so this scalar specialization stays experimental. To repeat, build the baseline and candidate cubins from `44eb356` and `4eb6922` with the SM120a command above. Compile `bench_scalar_columns.cpp` with the CUDA driver library and run `./bench baseline.cubin candidate.cubin`. [1,280 CUDA event measurements](scalar-column-events.tsv.gz)
