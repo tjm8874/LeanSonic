@@ -31,11 +31,15 @@ A separate screening series ran each budget twice in reverse order. The 323 MiB 
 
 [Per-process phase times and peaks](partial-budgets.json)
 
+A subsequent **five-round matched comparison** on PRO 5000 confirmed the 12-layer setting. Stock versus 12 layers was **11,514.08 → 12,571.26 tok/s** prefill, **139.239 → 139.158 tok/s** decode and **18,528,337,920 → 22,529,703,936 bytes** peak. Prefill latency fell 8.4095% (95% interval 8.3996–8.4226%) and decode latency grew 0.0586% (0.0225–0.0961%). All four full-logit fixtures and every replay prediction matched the control. Against the public SGLang run this setting improved prefill throughput by 3.73%, improved decode throughput by 6.76% and used 1,482,686,464 fewer peak bytes. [Raw timings, gate, IDs and hashes](recurrent-pro5000.json.gz)
+
 ## Quality and safety checks
 
 The four fixed histories contain 26,407,656 finite FP32 logits per run. Cache off and on returned byte-identical files on both PRO cards (24/24 resident layers). On both 16 GB cards the 6,480 MiB request correctly skipped the cache and kept 21/24 resident layers with three mixed layers. Their files were byte-identical to their respective stock controls. The PRO outputs hashed to `5fa27af7846e2b1e86645f9d00753ddbaf3537d13b078f05623ad177f4a3c493`; the GeForce files hashed to `c94102655deda83f5d243db7cbb49096a0098858eecf3cfb4cee04faccc5e675`. Setting only `LEANSONIC_ATTN_Q8_16=0` on stock v1.0.0 on PRO 4500 reproduced the GeForce hash. This separates the release's hardware-dependent attention precision default from the effect of the cache.
 
 On PRO 4500 the official-weight control and cached engine had identical BF16-oracle scores on the two WikiText-2 test chunks identified in issue #35. Across 510 positions, mean KL was 0.00387607, worst KL 0.18659934, BF16 top-1 agreement 500/510 (98.04%) and PPL 7.70575. [Per-chunk scores and worst positions](bf16-chunks.json)
+
+On the two GeForce cards the same 512-token corpus check used 22 resident and two mixed layers with no cache. Both cards gave identical test results: on chunk 29, mean/worst KL 0.004889/0.203306 and top-1 250/255; on chunk 69, 0.005268/0.608355 and top-1 252/255. [GeForce BF16 scores](bf16-geforce-chunks.json)
 
 The permutation test checked 84,934,656 distinct 32-bit values across an entire gate/up plane on PRO 4500 with exact-size source and target allocations. Compute Sanitizer memcheck, initcheck, racecheck and synccheck each reported zero errors and zero race hazards. The Lean proof verifies the row permutation's inverse on all 256 rows and the resource limits of both CUDA kernels. The packed projection uses 125 registers per thread, the one-time pack uses 16, and both have zero stack and local memory in the measured cubin.
 
@@ -61,3 +65,5 @@ compute-sanitizer --error-exitcode 88 --tool memcheck ./check_pack trial.cubin
 ```
 
 For the control set `LEANSONIC_CUBIN_PATH` to the stock cubin and unset `LEANSONIC_GATE_CACHE_MIB`. Write the control parity output to a separate file, compare with `cmp`, and alternate fresh replay processes as described above. For the corpus checks use `leansonic eval-kld --weights "$MODEL" --ref "$ORACLE" --start-chunk 69 --chunks 1` and repeat with start chunk 29. Kernel and fixture digests are in both native data files.
+
+Run `python sglang_replay.py "$MODEL"` from this benchmark directory in the pinned SGLang environment for its phase counters. The recorded public session also exercised four independent prompts before the timing warmup. Use the same GPU and an idle server for separate fresh-process comparisons.
