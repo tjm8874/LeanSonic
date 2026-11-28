@@ -51,7 +51,7 @@ Create a destination on the source filesystem so unmodified shards can be hard-l
 ```sh
 python pack_lossless.py "$RAW_Q8" "$PACKED_Q8"
 python audit_lossless.py "$RAW_Q8" "$PACKED_Q8"
-cargo build --release --features q38-zstd-weights -p leansonic-cli
+cargo build --release -p leansonic-cli --features leansonic-core/q38-zstd-weights
 ```
 
 The 16 GB cross-device fixture keeps the Q4 expert/Engram checkpoint and the same 726 Q8 matrices and official norms from #277. Its supplemental shard fell from 5,189,662,472 to 4,810,531,512 bytes (379,130,960 bytes saved, including headers). On RTX 5070 Ti, 233 held-out positions produced identical full-vocabulary FP32 logits, row metadata and eight-token continuations to the native uncompressed Q8 control. The logit file SHA-256 was `e43a38a76e84901d8d74a8e12cb133817759e5897db4ee96cd835ad875f47d9e`. On that fixture native Q8 vs BF16 had mean/worst KL 0.034525/0.789893, 215/233 top-1, and PPL 18.49915. The supplemental shard and standalone distribution have different layouts. [Q8 reference scores](../../qwen38-dense-q8/full-native.json)
