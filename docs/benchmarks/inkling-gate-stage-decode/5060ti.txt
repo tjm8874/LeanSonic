@@ -1,0 +1,27 @@
+name, driver_version
+NVIDIA GeForce RTX 5060 Ti, 595.99.02
+matched 147456 packed output words and 36864 finite scales
+round 0 0 0 3.579072
+round 0 1 1 3.627104
+round 0 2 1 3.616288
+round 0 3 0 3.572192
+round 1 0 1 3.621024
+round 1 1 0 3.577888
+round 1 2 0 3.575776
+round 1 3 1 3.622336
+round 2 0 0 3.579616
+round 2 1 1 3.624640
+round 2 2 1 3.622688
+round 2 3 0 3.573664
+round 3 0 1 3.631200
+round 3 1 0 3.569536
+round 3 2 0 3.576032
+round 3 3 1 3.623168
+round 4 0 0 3.570144
+round 4 1 1 3.629440
+round 4 2 1 3.622880
+round 4 3 0 3.579936
+round 5 0 1 3.622528
+round 5 1 0 3.579776
+round 5 2 0 3.583040
+round 5 3 1 3.620992

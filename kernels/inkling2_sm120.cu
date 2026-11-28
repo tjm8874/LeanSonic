@@ -2620,7 +2620,7 @@ INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_up_half, (
 // Stages `x_q8_u128`/`x_sc16` (`2,880 B` SMEM, `2 * (2,944 + 1,024) = 7,936 B <= 8 KiB` -> `120 KiB` L1!)
 // concurrently with all 5 `uint4` GDDR7 weight fetches (`pk0..pk4`) + 5 scale words BEFORE `__syncthreads()`,
 // eliminating sequential `__dp4a` load stalls while preserving exact `0-ULP` arithmetic!
-template<bool PackedScales, class Weight>
+template<bool PackedScales, bool StageMajor = false, class Weight>
 __device__ __forceinline__ void fused_gate_up_q8(
     const Weight* __restrict__ w13_u128,    // [128, 2304, 72]
     const uint32_t* __restrict__ s13_u32,  // [128, 2304, 36]
@@ -2655,7 +2655,15 @@ __device__ __forceinline__ void fused_gate_up_q8(
     const int ex = sel_ids[k];
     const float alpha = a13[ex];
     const size_t row = (static_cast<size_t>(ex) * kFf + channel) * 2 + (lane >> 4);
-    const Weight* weights = w13_u128 + row * 72u;
+    auto weight = [&](unsigned u) {
+        if constexpr (StageMajor) {
+            unsigned r = static_cast<unsigned>(row) & 255;
+            unsigned sr = (r / 16) * 16 + (r % 2) * 8 + (r % 16) / 2;
+            return w13_u128[((row / 256 * 36 + u / 2) * 256 + sr) * 2 + u % 2];
+        } else {
+            return w13_u128[row * 72u + u];
+        }
+    };
     const unsigned sc_off = static_cast<unsigned>(row * 36u);
 
     const int u0 = index;
@@ -2664,13 +2672,13 @@ __device__ __forceinline__ void fused_gate_up_q8(
     const int u3 = index + 48;
     const int u4 = index + 64;
 
-    const Weight pk0 = weights[u0];
-    const Weight pk1 = weights[u1];
-    const Weight pk2 = weights[u2];
-    const Weight pk3 = weights[u3];
+    const Weight pk0 = weight(u0);
+    const Weight pk1 = weight(u1);
+    const Weight pk2 = weight(u2);
+    const Weight pk3 = weight(u3);
     Weight pk4{};
     if (has4) {
-        pk4 = weights[u4];
+        pk4 = weight(u4);
     }
     const uint32_t sc0 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u0 >> 1));
     const uint32_t sc1 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u1 >> 1));
@@ -2743,6 +2751,19 @@ INK2_SCALE_KERNEL_LB(ink2_moe_nvfp4_dp4a_up_half_q8, 512, 2, (
     float* __restrict__ out_sc16),         // [8, 72]
     (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, sel_ids, out_q8_u32, out_sc16)) {
     fused_gate_up_q8<PackedScales>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, sel_ids, out_q8_u32, out_sc16);
+}
+
+INK2_SCALE_KERNEL_LB(ink2_moe_nvfp4_dp4a_up_stage_q8, 512, 2, (
+    const uint4* __restrict__ w13_u128,    // [128, 2304, 72]
+    const uint32_t* __restrict__ s13_u32,  // [128, 2304, 36]
+    const float* __restrict__ a13,         // [128]
+    const uint4* __restrict__ x_q8_u128,   // [144]
+    const float* __restrict__ x_sc16,      // [144]
+    const int32_t* __restrict__ sel_ids,   // [8]
+    uint32_t* __restrict__ out_q8_u32,     // [8, 288]
+    float* __restrict__ out_sc16),         // [8, 72]
+    (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, sel_ids, out_q8_u32, out_sc16)) {
+    fused_gate_up_q8<PackedScales, true>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, sel_ids, out_q8_u32, out_sc16);
 }
 
 INK2_SCALE_KERNEL_LB(ink2_moe_ternary_dp4a_up_half_q8, 512, 2, (
