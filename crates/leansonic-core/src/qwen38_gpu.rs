@@ -4262,6 +4262,51 @@ impl Qwen38GpuEngine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires a mixed-placement CUDA device and LEANSONIC_Q38_MODEL"]
+    fn mixed_kv_growth_preserves_live_logits() -> Result<(), String> {
+        use super::*;
+        let model = std::env::var("LEANSONIC_Q38_MODEL").map_err(|e| e.to_string())?;
+        let mut target = Qwen38GpuEngine::load_from_dir_with_opts(model, 16_384, true)?;
+        assert_eq!(target.resident_expert_layers, 0);
+        assert_eq!(target.mixed_expert_layers, Q38_LAYERS);
+        let prompt: Vec<_> = (0..33).map(|i| 100 + 7 * i).collect();
+        let suffix = [1206, 803, 314, 411, 1654, 30, 271, 198];
+        let mut reference = Vec::new();
+        for grow in [false, true] {
+            target.reset()?;
+            target.prefill_tokens(&prompt)?;
+            if grow {
+                let before = (target.current_pos(), target.ple_tail_state());
+                let hot = target.hot_resident_experts;
+                let (free, _) = target.ctx.mem_info()?;
+                let guard = DeviceBuf::alloc_uninit(&target.ctx, free.saturating_sub(128 << 20))?;
+                target.ensure_kv_capacity(16_384)?;
+                assert_eq!(before, (target.current_pos(), target.ple_tail_state()));
+                assert!(target.hot_resident_experts < hot);
+                let after = target.hot_resident_experts;
+                target.ensure_kv_capacity(16_384)?;
+                assert_eq!(after, target.hot_resident_experts);
+                eprintln!("hot experts {hot} -> {after}, live position {}", before.0);
+                drop(guard);
+            }
+            for (step, token) in suffix.iter().enumerate() {
+                let top = target.forward_greedy_token(*token)?;
+                let values = target.read_last_logits()?;
+                assert!(values.iter().all(|v| v.is_finite()));
+                let bits: Vec<_> = values.iter().map(|v| v.to_bits()).collect();
+                if grow {
+                    let (old_top, old_bits) = &reference[step];
+                    assert_eq!(*old_top, top, "top token at step {step}");
+                    assert!(*old_bits == bits, "full logits at step {step}");
+                } else {
+                    reference.push((top, bits));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Exact-size `compute-sanitizer --tool memcheck --padding 65536` harness for every
     /// `kernels/qwen38_sm120.cu` kernel (#179, #248, #249): each launch gets buffers of exactly
     /// the documented shape, with indices at the last row / expert / position, so any over-read or
