@@ -115,6 +115,9 @@ macro_rules! kargs {
     };
 }
 
+#[path = "qwen38_prefill.rs"]
+pub(crate) mod prefill;
+
 #[inline]
 fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
@@ -987,6 +990,17 @@ struct Qwen38KernelFns {
     qsa_attn_batch: CUfunction,
     bf16_router_512_b4: CUfunction,
     softmax_topk10_batch: CUfunction,
+    gr_prefill: Option<prefill::GrKernels>,
+    prefill_gemm: Option<CUfunction>,
+    prefill_unpack: Option<CUfunction>,
+    prefill_pack: Option<CUfunction>,
+    prefill_router: Option<CUfunction>,
+    prefill_up: Option<CUfunction>,
+    prefill_down: Option<CUfunction>,
+    prefill_q4: Option<CUfunction>,
+    prefill_q8: Option<CUfunction>,
+    wide_plan: Option<CUfunction>,
+    wide_conv: Option<CUfunction>,
     moe_build_plan_b64: CUfunction,
     moe_up_grouped_z24: CUfunction,
     moe_down_grouped_z24: CUfunction,
@@ -1039,8 +1053,7 @@ struct Qwen38BatchBuffers {
 }
 
 impl Qwen38BatchBuffers {
-    fn alloc(ctx: &Arc<CudaContextHandle>, mask_stride: usize) -> Result<Self, String> {
-        let b = Q38_MAX_BATCH;
+    fn alloc(ctx: &Arc<CudaContextHandle>, mask_stride: usize, b: usize) -> Result<Self, String> {
         Ok(Self {
             mask_stride,
             d_b_tokens: DeviceBuf::alloc_zeroed(ctx, b * 4)?,
@@ -1214,6 +1227,7 @@ pub struct Qwen38GpuEngine {
     d_sel_wts11: DeviceBuf,
     d_moe_act11: DeviceBuf,
     d_logits: DeviceBuf,
+    wide_prefill: Option<prefill::PrefillWorkspace>,
     batch_bufs: Option<Qwen38BatchBuffers>,
     verify_ckpt: Option<Qwen38VerifyRowCkpt>,
     host_pos: usize,
@@ -1286,6 +1300,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         let header_nvrtc = CUDA_HEADER_SRC.replace("#include <stdint.h>", "");
         let inlined =
             CUDA_QWEN38_SRC.replace("#include \"include/leansonic_verified.cuh\"", &header_nvrtc);
+        let inlined = prefill::inline_cuda(&inlined);
         compile_cuda_to_ptx_nvrtc(&inlined, "compute_120a")?
     };
 
@@ -1340,6 +1355,17 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         qsa_attn_batch: get_fn("q38_qsa_attn_batch")?,
         bf16_router_512_b4: get_fn("q38_bf16_router_512_b4")?,
         softmax_topk10_batch: get_fn("q38_softmax_topk10_batch")?,
+        gr_prefill: prefill::GrKernels::load(ctx, module)?,
+        prefill_gemm: optional_module_function(ctx, module, "q38_prefill_packed_gemm")?,
+        prefill_unpack: optional_module_function(ctx, module, "q38_prefill_unpack_weights")?,
+        prefill_pack: optional_module_function(ctx, module, "q38_prefill_pack_fp16")?,
+        prefill_router: optional_module_function(ctx, module, "q38_prefill_router_tc")?,
+        prefill_up: optional_module_function(ctx, module, "q38_moe_prefill_tc_z24_up")?,
+        prefill_down: optional_module_function(ctx, module, "q38_moe_prefill_tc_z24_down")?,
+        prefill_q4: optional_module_function(ctx, module, "q38_prefill_dense_tc_q4")?,
+        prefill_q8: optional_module_function(ctx, module, "q38_prefill_dense_tc_q8")?,
+        wide_plan: optional_module_function(ctx, module, "q38_moe_build_plan_wide")?,
+        wide_conv: optional_module_function(ctx, module, "q38_gdn_conv_silu_wide")?,
         moe_build_plan_b64: get_fn("q38_moe_build_plan_b64")?,
         moe_up_grouped_z24: get_fn("q38_moe_up_grouped_z24")?,
         moe_down_grouped_z24: get_fn("q38_moe_down_grouped_z24")?,
@@ -2202,6 +2228,7 @@ impl Qwen38GpuEngine {
             d_sel_wts11,
             d_moe_act11,
             d_logits,
+            wide_prefill: None,
             batch_bufs: None,
             verify_ckpt: None,
             host_pos: 0,
@@ -2363,7 +2390,7 @@ impl Qwen38GpuEngine {
             };
             let gpu_engram = GpuEngramEngine::new(
                 &self.ctx,
-                Q38_MAX_BATCH,
+                prefill::MAX_PROMPT_ROWS,
                 &meta,
                 descs,
                 &dict_pool,
@@ -2456,6 +2483,10 @@ impl Qwen38GpuEngine {
         }
         self.decode_graph = None;
         self.prefill_graph = None;
+
+        // Wide score/mask strides depend on kv_cap. Release the obsolete
+        // scratch before deciding whether KV growth must evict any experts.
+        self.wide_prefill = None;
 
         let mut new_cap = self.kv_cap.max(4096);
         while new_cap < needed_tokens {
@@ -2910,7 +2941,11 @@ impl Qwen38GpuEngine {
     fn ensure_batch_buffers(&mut self) -> Result<(), String> {
         if self.batch_bufs.is_none() {
             let mask_stride = (self.kv_cap / 4) + 16;
-            self.batch_bufs = Some(Qwen38BatchBuffers::alloc(&self.ctx, mask_stride)?);
+            self.batch_bufs = Some(Qwen38BatchBuffers::alloc(
+                &self.ctx,
+                mask_stride,
+                Q38_MAX_BATCH,
+            )?);
         }
         Ok(())
     }
@@ -3131,9 +3166,10 @@ impl Qwen38GpuEngine {
         let t0 = Instant::now();
         if use_batched {
             let n = prompt_ids.len();
+            let width = self.prefill_width(n)?;
             let mut cursor = 0usize;
             while cursor < n {
-                let end = (cursor + Q38_MAX_BATCH).min(n);
+                let end = (cursor + width).min(n);
                 let slice = &prompt_ids[cursor..end];
                 if end < n {
                     let _ = self.forward_batch_chunk(slice, BatchLogitMode::NoLogits)?;
@@ -3324,6 +3360,12 @@ impl Qwen38GpuEngine {
         tok: u32,
         ring_slot: usize,
     ) -> Result<*const u8, String> {
+        assert!(ring_slot < PLE_RING_SLOTS);
+        let slot_ptr = unsafe { self.ple_stage_ring.host_ptr.add(ring_slot * Q38_D * 4) };
+        self.decode_ple_at(tok, slot_ptr)
+    }
+
+    fn decode_ple_at(&mut self, tok: u32, slot_ptr: *mut u8) -> Result<*const u8, String> {
         let (s0, s1, s2) = self.advance_ple_trigram(tok);
 
         let ple = self.layers[1]
@@ -3331,7 +3373,6 @@ impl Qwen38GpuEngine {
             .as_ref()
             .expect("layer 1 must carry PLE metadata");
         let m = ple.multipliers;
-        let slot_ptr = unsafe { self.ple_stage_ring.host_ptr.add(ring_slot * Q38_D * 4) };
         let dst_f32 = unsafe { core::slice::from_raw_parts_mut(slot_ptr.cast::<f32>(), Q38_D) };
 
         for h in 0..16usize {
@@ -3372,6 +3413,11 @@ impl Qwen38GpuEngine {
         mut output: CUdeviceptr,
         batch: usize,
     ) -> Result<(), String> {
+        if batch > Q38_MAX_BATCH
+            && self.launch_prefill_dense(stream, matrix, input, output, batch)?
+        {
+            return Ok(());
+        }
         match matrix {
             DenseProjection::Q4(linear) => {
                 self.launch_q4_gemm_b8(stream, linear, input, output, batch, 0)
@@ -4138,7 +4184,11 @@ impl Qwen38GpuEngine {
         hc: &HyperConnGpu,
         bb: &Qwen38BatchBuffers,
         b_count: usize,
+        refresh_norm: bool,
     ) -> Result<(), String> {
+        if let Some(kernels) = self.fns.gr_prefill.filter(|_| b_count > Q38_MAX_BATCH) {
+            return self.launch_prefill_gr(stream, hc, bb, b_count, refresh_norm, kernels);
+        }
         let b_u32 = b_count as u32;
         let (mut hc_in, mut gam, mut normed) =
             (bb.d_b_hc.ptr, hc.hc_norm.ptr, bb.d_b_hc_normed.ptr);
@@ -4330,6 +4380,18 @@ impl Qwen38GpuEngine {
     ) -> Result<(), String> {
         let (mut hc_io, mut br, mut inj4) =
             (bb.d_b_hc.ptr, bb.d_b_branch_out.ptr, bb.d_b_hc_inj4.ptr);
+        if let Some(k) = self.fns.gr_prefill.filter(|_| b_count > Q38_MAX_BATCH) {
+            let mut rs = self.wide_prefill.as_ref().unwrap().rs.ptr;
+            let mut args = kargs![hc_io, br, inj4, rs];
+            return self.launch_kern(
+                stream,
+                k.write,
+                (4, b_count as u32),
+                256,
+                &mut args,
+                "q38_gr_write_norm_rs_batch",
+            );
+        }
         let mut p = kargs![hc_io, br, inj4];
         self.launch_kern(
             stream,
@@ -4451,7 +4513,13 @@ impl Qwen38GpuEngine {
                 }
             }
 
-            self.launch_hc_pre_batch(stream, &layer.attn_hc, bb, b_count)?;
+            self.launch_hc_pre_batch(
+                stream,
+                &layer.attn_hc,
+                bb,
+                b_count,
+                l_idx == 0 || layer.ple.is_some(),
+            )?;
 
             match &layer.attn {
                 AttentionBranchGpu::Gdn {
@@ -4515,15 +4583,39 @@ impl Qwen38GpuEngine {
                             "q38_gdn_recurrent_step_ckpt_b8",
                         )?;
                     } else {
-                        let mut p_conv = kargs![gin, cw, ch3, qkv_c, bc];
-                        self.launch_kern(
-                            stream,
-                            self.fns.gdn_conv_silu_seq_b,
-                            (40, 1),
-                            256,
-                            &mut p_conv,
-                            "q38_gdn_conv_silu_seq_b",
-                        )?;
+                        if b_count > Q38_MAX_BATCH {
+                            let mut next = self.wide_prefill.as_ref().unwrap().conv_history.ptr;
+                            let mut args = kargs![gin, cw, ch3, qkv_c, next, bc];
+                            self.launch_kern(
+                                stream,
+                                self.fns.wide_conv.unwrap(),
+                                (40, b_u32.div_ceil(8)),
+                                256,
+                                &mut args,
+                                "q38_gdn_conv_silu_wide",
+                            )?;
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        ch3,
+                                        next,
+                                        3 * Q38_HC_D * 4,
+                                        stream,
+                                    ),
+                                    "update wide GDN convolution history",
+                                )?;
+                            }
+                        } else {
+                            let mut p_conv = kargs![gin, cw, ch3, qkv_c, bc];
+                            self.launch_kern(
+                                stream,
+                                self.fns.gdn_conv_silu_seq_b,
+                                (40, 1),
+                                256,
+                                &mut p_conv,
+                                "q38_gdn_conv_silu_seq_b",
+                            )?;
+                        }
                         let mut p_rec = kargs![qkv_c, gin, al, dtb, nw, sig_gate, bc, st_p, gout];
                         self.launch_kern(
                             stream,
@@ -4647,7 +4739,7 @@ impl Qwen38GpuEngine {
             }
 
             self.launch_hc_post_batch(stream, bb, b_count)?;
-            self.launch_hc_pre_batch(stream, &layer.mlp_hc, bb, b_count)?;
+            self.launch_hc_pre_batch(stream, &layer.mlp_hc, bb, b_count, false)?;
 
             let (mut rw, mut mx, mut rlog, mut sids, mut swts) = (
                 layer.router_bf16.ptr,
@@ -4656,7 +4748,28 @@ impl Qwen38GpuEngine {
                 bb.d_b_sel_ids10.ptr,
                 bb.d_b_sel_wts11.ptr,
             );
-            if b_count == 1 {
+            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                let xp = self.pack_prefill_input(stream, bb, mx, b_count * Q38_D, 0, 0)?;
+                self.project_packed(
+                    stream,
+                    bb,
+                    (rw, 0, 0),
+                    xp,
+                    rlog,
+                    (Q38_EXP, Q38_D, b_count),
+                    false,
+                )?;
+            } else if let Some(tc) = self.fns.prefill_router.filter(|_| b_count > Q38_MAX_BATCH) {
+                let mut args = kargs![rw, mx, rlog, bc];
+                self.launch_kern(
+                    stream,
+                    tc,
+                    (8, b_u32.div_ceil(32)),
+                    128,
+                    &mut args,
+                    "q38_prefill_router_tc",
+                )?;
+            } else if b_count == 1 {
                 let mut p_rt = kargs![rw, mx, rlog];
                 self.launch_kern(
                     stream,
@@ -4734,38 +4847,72 @@ impl Qwen38GpuEngine {
                 let mut p_plan = kargs![sids, bc, eoff, epairs];
                 self.launch_kern(
                     stream,
-                    self.fns.moe_build_plan_b64,
+                    if b_count > Q38_MAX_BATCH {
+                        self.fns.wide_plan.unwrap()
+                    } else {
+                        self.fns.moe_build_plan_b64
+                    },
                     (1, 1),
                     512,
                     &mut p_plan,
                     "q38_moe_build_plan_b64",
                 )?;
 
+                let mut up_input = self.prefill_moe_input(stream, bb, mx, b_count, Q38_D)?;
                 let mut p_up = kargs![
                     gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc, sh_gu_bi,
-                    mx, eoff, epairs, bc, swts, act11
+                    up_input, eoff, epairs, bc, swts, act11
                 ];
-                self.launch_kern(
-                    stream,
-                    self.fns.moe_up_grouped_z24,
-                    (80, 513),
-                    512,
-                    &mut p_up,
-                    "q38_moe_up_grouped_z24",
-                )?;
+                if let Some(tc) = self.fns.prefill_up.filter(|_| b_count > Q38_MAX_BATCH) {
+                    self.launch_kern(
+                        stream,
+                        tc,
+                        (20, 512 + b_u32.div_ceil(16)),
+                        128,
+                        &mut p_up,
+                        "q38_moe_prefill_tc_z24_up",
+                    )?;
+                } else {
+                    self.launch_kern(
+                        stream,
+                        self.fns.moe_up_grouped_z24,
+                        (80, 513),
+                        512,
+                        &mut p_up,
+                        "q38_moe_up_grouped_z24",
+                    )?;
+                }
 
-                let mut p_dn = kargs![
-                    dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, act11, eoff, epairs, swts,
-                    bc, dpart
-                ];
-                self.launch_kern(
+                let mut down_input = self.prefill_moe_input(
                     stream,
-                    self.fns.moe_down_grouped_z24,
-                    (40, 513),
-                    256,
-                    &mut p_dn,
-                    "q38_moe_down_grouped_z24",
+                    bb,
+                    act11,
+                    b_count,
+                    (Q38_TOP_K + 1) * Q38_MOE_FF,
                 )?;
+                let mut p_dn = kargs![
+                    dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, down_input, eoff, epairs,
+                    swts, bc, dpart
+                ];
+                if let Some(tc) = self.fns.prefill_down.filter(|_| b_count > Q38_MAX_BATCH) {
+                    self.launch_kern(
+                        stream,
+                        tc,
+                        (80, 512 + b_u32.div_ceil(16)),
+                        128,
+                        &mut p_dn,
+                        "q38_moe_prefill_tc_z24_down",
+                    )?;
+                } else {
+                    self.launch_kern(
+                        stream,
+                        self.fns.moe_down_grouped_z24,
+                        (40, 513),
+                        256,
+                        &mut p_dn,
+                        "q38_moe_down_grouped_z24",
+                    )?;
+                }
 
                 let mut p_cmb = kargs![dpart, mout];
                 self.launch_kern(
@@ -4789,7 +4936,14 @@ impl Qwen38GpuEngine {
         mode: BatchLogitMode,
     ) -> Result<Vec<u32>, String> {
         let b_count = tokens.len();
-        assert!((1..=Q38_MAX_BATCH).contains(&b_count));
+        let wide = b_count > Q38_MAX_BATCH;
+        if wide
+            && (self.wide_prefill.as_ref().is_none_or(|w| b_count > w.rows)
+                || mode == BatchLogitMode::AllVerifyLogits)
+        {
+            return Err("invalid wide prompt extent".into());
+        }
+        assert!(b_count > 0);
         let pos0 = self.host_pos;
         let stream = self.ctx.compute_stream;
         let mut tails = [(Q38_PLE_EOS_ID, Q38_PLE_EOS_ID); Q38_MAX_VERIFY_BATCH];
@@ -4806,7 +4960,7 @@ impl Qwen38GpuEngine {
                     .unwrap()
                     .batch_trigram_ring
                     .host_ptr
-                    .add(slot * Q38_MAX_BATCH * 16)
+                    .add(slot * prefill::MAX_PROMPT_ROWS * 16)
             };
             let tok_host_base = unsafe {
                 self.engram_gpu
@@ -4814,7 +4968,7 @@ impl Qwen38GpuEngine {
                     .unwrap()
                     .batch_tok_ring
                     .host_ptr
-                    .add(slot * Q38_MAX_BATCH * 4)
+                    .add(slot * prefill::MAX_PROMPT_ROWS * 4)
             };
             for (idx, &tok) in tokens.iter().enumerate() {
                 let (s0, s1, s2) = self.advance_ple_trigram(tok);
@@ -4837,7 +4991,7 @@ impl Qwen38GpuEngine {
             }
             let d_b_tri_ptr = self.engram_gpu.as_ref().unwrap().d_b_trigrams.ptr;
             self.engram_gpu.as_mut().unwrap().batch_seq = seq + 1;
-            let bb = self.batch_bufs.as_ref().expect("batch_bufs initialized");
+            let bb = self.prefill_batch_buffers(wide);
             unsafe {
                 check_cu(
                     (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -4859,39 +5013,67 @@ impl Qwen38GpuEngine {
                 )?;
             }
         } else {
-            // Host fallback (`Mapped` / `Resident` without GPU descriptors): decode into `ple_stage_ring`.
+            // Mapped/resident fallback stages decoded rows in pinned host memory.
             self.ctx.sync_compute()?;
+            let (embedding_host, token_host, token_stride) = if wide {
+                let (emb, tok) = self
+                    .wide_prefill
+                    .as_ref()
+                    .unwrap()
+                    .host_staging
+                    .as_ref()
+                    .expect("host Engram staging");
+                (emb.host_ptr, tok.host_ptr, 4)
+            } else {
+                (
+                    self.ple_stage_ring.host_ptr,
+                    self.tok_stage_ring.host_ptr,
+                    16,
+                )
+            };
             for (idx, &tok) in tokens.iter().enumerate() {
-                let _ = self.decode_ple_into_ring_slot(tok, idx)?;
+                let _ = self.decode_ple_at(tok, unsafe { embedding_host.add(idx * Q38_D * 4) })?;
                 if idx < Q38_MAX_VERIFY_BATCH {
                     tails[idx] = (self.ple_prev2, self.ple_prev1);
                 }
-                let tok_ptr = unsafe { self.tok_stage_ring.host_ptr.add(idx * 16) };
+                let tok_ptr = unsafe { token_host.add(idx * token_stride) };
                 unsafe {
                     core::ptr::copy_nonoverlapping((tok as i32).to_le_bytes().as_ptr(), tok_ptr, 4);
                 }
             }
-            let bb = self.batch_bufs.as_ref().expect("batch_bufs initialized");
+            let bb = self.prefill_batch_buffers(wide);
             unsafe {
                 check_cu(
                     (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                         bb.d_b_ple_emb.ptr,
-                        self.ple_stage_ring.host_ptr.cast(),
+                        embedding_host.cast(),
                         b_count * Q38_D * 4,
                         stream,
                     ),
                     "HtoD(d_b_ple_emb)",
                 )?;
-                for idx in 0..b_count {
+                if wide {
                     check_cu(
                         (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                            bb.d_b_tokens.ptr + (idx * 4) as u64,
-                            self.tok_stage_ring.host_ptr.add(idx * 16).cast(),
-                            4,
+                            bb.d_b_tokens.ptr,
+                            token_host.cast(),
+                            b_count * 4,
                             stream,
                         ),
-                        "HtoD(d_b_tokens fallback)",
+                        "HtoD(wide tokens)",
                     )?;
+                } else {
+                    for idx in 0..b_count {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                bb.d_b_tokens.ptr + (idx * 4) as u64,
+                                token_host.add(idx * token_stride).cast(),
+                                4,
+                                stream,
+                            ),
+                            "HtoD(d_b_tokens fallback)",
+                        )?;
+                    }
                 }
             }
         }
@@ -4904,7 +5086,7 @@ impl Qwen38GpuEngine {
             }
         }
 
-        let bb = self.batch_bufs.as_ref().expect("batch_bufs initialized");
+        let bb = self.prefill_batch_buffers(wide);
 
         let ckpt_ref = if mode == BatchLogitMode::AllVerifyLogits {
             self.verify_ckpt.as_ref()
@@ -4986,7 +5168,7 @@ impl Qwen38GpuEngine {
                 out_ids.push(out_i32 as u32);
             }
             BatchLogitMode::AllVerifyLogits => {
-                self.launch_hc_pre_batch(stream, &self.final_hc, bb, b_count)?;
+                self.launch_hc_pre_batch(stream, &self.final_hc, bb, b_count, true)?;
                 self.launch_dense_projection(
                     stream,
                     &self.lm_head,
@@ -5450,7 +5632,7 @@ mod tests {
             } else {
                 let header_nvrtc = CUDA_HEADER_SRC.replace("#include <stdint.h>", "");
                 compile_cuda_to_ptx_nvrtc(
-                    &CUDA_QWEN38_SRC
+                    &prefill::inline_cuda(CUDA_QWEN38_SRC)
                         .replace("#include \"include/leansonic_verified.cuh\"", &header_nvrtc),
                     "compute_120a",
                 )?
@@ -5629,10 +5811,16 @@ mod tests {
             Ok(())
         }
 
+        include!("qwen38_prefill_exact.rs");
+
         fn cases(short: bool) -> Result<(), String> {
             let ctx = CudaContextHandle::init(0)?;
             let ctx = &ctx;
             let m = module(ctx)?;
+            wide_cases(ctx, m, short)?;
+            if only().is_some_and(|k| WIDE_KERNELS.contains(&k.as_str())) {
+                return Ok(());
+            }
             let mut rng = Lcg(41);
             let rng = &mut rng;
             let s = usize::from(short);

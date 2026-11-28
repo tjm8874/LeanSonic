@@ -247,6 +247,7 @@ LEANSONIC_CTX=36864 LEANSONIC_BENCH_DECODE_AT=32768 \
 | :--- | :--- | :--- |
 | `CUDA_DEVICE_ORDER=PCI_BUS_ID` | All GPU runs | Ensures `CUDA_VISIBLE_DEVICES` matches `nvidia-smi` PCIe indices on multi-GPU hosts. |
 | `LEANSONIC_CTX=<tokens>` | Inkling & Qwen3.8 | Sets maximum KV/QSA context capacity (auto-grows on Qwen3.8 up to `LEANSONIC_CTX`). |
+| `Q38_PREFILL_CHUNK=<tokens>` | Qwen3.8 | Wide prompt chunk limit (512–1024, default 1024). Set 64 for the legacy path. Smaller prompts use their actual length. On allocation pressure the engine halves the chunk size until it fits or returns to 64. Verification remains capped at 8 tokens. |
 | `LEANSONIC_BENCH_DECODE_AT=<pos>` | `bench` | Jumps decode position to `<pos>` after prefill to benchmark long-context decode latency directly. |
 | `LEANSONIC_EVAL_DUMP=<file.f32>` | `bench` | Writes raw full-vocabulary FP32 logits (`[1 + forced.len(), vocab]`) for offline KLD / `0-ULP` parity audits (pair with `LEANSONIC_EVAL_FORCE=id1,id2,...`). |
 | `LEANSONIC_PREFILL_CHUNK=<64..1024>` | Inkling | Caps or forces the batched prefill chunk width. |
@@ -329,6 +330,8 @@ LeanSonic's Qwen3.8 decode, speculative-decoding, and asynchronous Layer-0 side-
 - **Strata** — [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors). We learned from its compact multilingual + code MTP draft vocabulary and its hybrid `SuffixDrafter` + `MTP` + `DraftPolicy` speculative-decoding design.
 
 For Qwen3.8 Engram placement, `LEANSONIC_Q38_ENGRAM=auto` (default) prioritizes leftover GPU VRAM first and CUDA page-locked `DEVICEMAP` Host RAM (`mlock`) second (`6 GiB` default OS headroom via `LEANSONIC_Q38_ENGRAM_HEADROOM_GIB`, `3584 MiB` default VRAM reserve via `LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB`), eliminating SSD page-fault fallbacks on `64 GB+` hosts while gathering `Q38TILE4`/`Planes` rows directly on GPU. Explicit overrides: `vram`, `pinned`, `resident`, or `mmap`.
+
+The Qwen3.8 wide prefill path (#296) also draws on the two projects’ grouped expert and Hyper-Connection designs.
 
 No code was copied. [`CREDITS.md`](./CREDITS.md) lists which LeanSonic subsystems each project inspired and what the Lean 4 proofs cover.
 
