@@ -74,3 +74,23 @@ Four identical prompts, batch one, context 256, 128 outputs each, greedy generat
 At 72 GB, full Q8 increased prefill speed relative to both Basalt configurations, but decode was slower on every prompt. Q8 used 9,615,434,665 fewer model bytes and 446,693,376 more peak GPU bytes than Basalt. Keep the full Q8 profile experimental. [All IDs, per-request timings, quality metrics and cross-GPU hashes](full-matched.json.gz)
 
 All eight modified fused MoE kernel entry points passed the independent shared-expert numerical and exact-allocation memory checks. In each entry point, shortening the Q8 weight plane by one 32-code group produced an invalid read in compute-sanitizer and exit 77. [Per-kernel outcomes](fused-memcheck.txt) · [Scalar reference driver](check_shared_moe.cpp)
+
+### Fixed-history Nsight Systems baseline
+
+On RTX PRO 5000 72GB, both corrected Q4 and the complete Q8 model ran with a 45-layer residency cap. Each capture ran a warmup before measuring either the fixed 33-token prefill or eight decode steps fed the same continuation IDs. Sums below count CUDA kernel activity in the captured region. They exclude CPU work and do not measure end-to-end latency.
+
+| Captured work | Q4 total kernel time | Q8 total kernel time | Main Q8 kernels |
+|---|---:|---:|---|
+| 33-token prefill | 98.03 ms | 112.96 ms | grouped MoE up 37.79 ms, dense Q8 GEMV 33.31 ms, grouped MoE down 23.77 ms |
+| 8-token decode | 60.44 ms | 84.98 ms | dense Q8 GEMV 26.94 ms, MoE up 14.36 ms, HC down 13.94 ms |
+
+Dense Q8 accounts for 29.5% of the captured prefill kernel time and 31.7% of decode. The tile experiment prioritizes reusing dense weight loads across prefill tokens and reducing BF16 reconstruction cost for the HC and shared-expert paths. [Kernel totals and call counts](baseline-profile.json)
+
+To repeat, build `profile.rs` as the `q38_precision_profile` release example with `q38-zstd-weights`, set `LEANSONIC_MAX_RESIDENT_LAYERS=45` and `LEANSONIC_QWEN38_CUBIN_PATH` to the baseline cubin, then capture each checkpoint and phase:
+
+```sh
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --cuda-graph-trace=node \
+  --capture-range=cudaProfilerApi --capture-range-end=stop --output="$OUT" \
+  "$BIN" "$MODEL" docs/benchmarks/qwen38-dense-q8/profile.ids "$PHASE"
+nsys stats --report cuda_gpu_kern_sum "$OUT.nsys-rep"
+```
