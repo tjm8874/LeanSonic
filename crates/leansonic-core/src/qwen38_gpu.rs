@@ -2140,6 +2140,10 @@ impl Qwen38GpuEngine {
         self.decode_graph = None;
         self.prefill_graph = None;
 
+        // Wide score/mask strides depend on kv_cap. Release the obsolete
+        // scratch before deciding whether KV growth must evict any experts.
+        self.wide_prefill = None;
+
         let mut new_cap = self.kv_cap.max(4096);
         while new_cap < needed_tokens {
             new_cap = (new_cap * 2).min(self.max_ctx);

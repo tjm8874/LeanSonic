@@ -391,7 +391,7 @@ mod tests {
     #[ignore = "requires a CUDA device and LEANSONIC_Q38_MODEL"]
     fn serial_and_wide_prompt_logits() -> Result<(), String> {
         let dir = std::env::var("LEANSONIC_Q38_MODEL").map_err(|e| e.to_string())?;
-        let mut engine = Qwen38GpuEngine::load_from_dir_for_spec(dir, 2048, true, false)?;
+        let mut engine = Qwen38GpuEngine::load_from_dir_for_spec(dir, 8192, true, false)?;
         let tokens: Vec<_> = (0..512).map(|i| (i * 7 + 100) % 50000).collect();
         engine.reset()?;
         for token in &tokens[..tokens.len() - 1] {
@@ -433,6 +433,11 @@ mod tests {
             .fold(0., f32::max);
         eprintln!("serial_id={expected} wide_id={actual} max_abs={max_abs} kl_serial_wide={kl:.8}");
         assert_eq!(actual, expected);
+        let position = engine.current_pos();
+        engine.ensure_kv_capacity(8192)?;
+        assert!(engine.wide_prefill.is_none());
+        assert_eq!(engine.current_pos(), position);
+        assert_eq!(engine.read_last_logits()?, logits);
         Ok(())
     }
 }
