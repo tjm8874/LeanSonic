@@ -957,6 +957,7 @@ struct Qwen38KernelFns {
     q4_gemv_10k: CUfunction,
     ple_inject: CUfunction,
     hc_norm4: CUfunction,
+    hc_inject_and_norm4: Option<CUfunction>,
     hc_down_inj_10k: CUfunction,
     hc_up_mix4: CUfunction,
     hc_inject4_vec: CUfunction,
@@ -1322,6 +1323,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         q4_gemv_10k: get_fn("q38_q4_gemv_10k")?,
         ple_inject: get_fn("q38_ple_inject")?,
         hc_norm4: get_fn("q38_hc_norm4")?,
+        hc_inject_and_norm4: optional_module_function(ctx, module, "q38_hc_inject_and_norm4")?,
         hc_down_inj_10k: get_fn("q38_hc_down_inj_10k")?,
         hc_up_mix4: get_fn("q38_hc_up_mix4")?,
         hc_inject4_vec: get_fn("q38_hc_inject4_vec")?,
@@ -2650,6 +2652,12 @@ impl Qwen38GpuEngine {
                 }
             }
         }
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                "sync(reset memset)",
+            )?;
+        }
         Ok(())
     }
 
@@ -3503,18 +3511,37 @@ impl Qwen38GpuEngine {
         }
     }
 
-    fn launch_hc_pre(&self, stream: CUstream, hc: &HyperConnGpu) -> Result<(), String> {
+    fn launch_hc_pre(
+        &self,
+        stream: CUstream,
+        hc: &HyperConnGpu,
+        inject: bool,
+    ) -> Result<(), String> {
         let (mut hc_in, mut gam, mut normed) =
             (self.d_hc.ptr, hc.hc_norm.ptr, self.d_hc_normed.ptr);
-        let mut p_norm = kargs![hc_in, gam, normed];
-        self.launch_kern(
-            stream,
-            self.fns.hc_norm4,
-            (4, 1),
-            256,
-            &mut p_norm,
-            "q38_hc_norm4",
-        )?;
+        if let Some(fused) = self.fns.hc_inject_and_norm4.filter(|_| inject) {
+            let (mut branch, mut weights) = (self.d_branch_out.ptr, self.d_hc_inj4.ptr);
+            self.launch_kern(
+                stream,
+                fused,
+                (4, 1),
+                256,
+                &mut kargs![hc_in, branch, weights, gam, normed],
+                "q38_hc_inject_and_norm4",
+            )?;
+        } else {
+            if inject {
+                self.launch_hc_post(stream)?;
+            }
+            self.launch_kern(
+                stream,
+                self.fns.hc_norm4,
+                (4, 1),
+                256,
+                &mut kargs![hc_in, gam, normed],
+                "q38_hc_norm4",
+            )?;
+        }
 
         self.launch_hc_projections(
             stream,
@@ -3727,6 +3754,10 @@ impl Qwen38GpuEngine {
         for l_idx in 0..Q38_LAYERS {
             let layer = &self.layers[l_idx];
             if let Some(ple) = &layer.ple {
+                // PLE reads and updates HC before the attention normalization.
+                if l_idx > 0 {
+                    self.launch_hc_post(stream)?;
+                }
                 if wait_ple_event_at_layer1 && !all_vram_engram {
                     unsafe {
                         check_cu(
@@ -3766,7 +3797,7 @@ impl Qwen38GpuEngine {
                 )?;
             }
 
-            self.launch_hc_pre(stream, &layer.attn_hc)?;
+            self.launch_hc_pre(stream, &layer.attn_hc, l_idx > 0 && layer.ple.is_none())?;
 
             match &layer.attn {
                 AttentionBranchGpu::Gdn {
@@ -3923,8 +3954,7 @@ impl Qwen38GpuEngine {
                 }
             }
 
-            self.launch_hc_post(stream)?;
-            self.launch_hc_pre(stream, &layer.mlp_hc)?;
+            self.launch_hc_pre(stream, &layer.mlp_hc, true)?;
 
             {
                 let (mut rw, mut mx, mut rlog, mut sids, mut swts) = (
@@ -4074,12 +4104,12 @@ impl Qwen38GpuEngine {
                     "q38_moe_down_combine11",
                 )?;
             }
-
+        }
+        if !compute_logits {
             self.launch_hc_post(stream)?;
         }
-
         if compute_logits {
-            self.launch_hc_pre(stream, &self.final_hc)?;
+            self.launch_hc_pre(stream, &self.final_hc, true)?;
             self.launch_dense_projection(
                 stream,
                 &self.lm_head,
@@ -5134,7 +5164,7 @@ impl Qwen38GpuEngine {
                         "q38_add_pos(last-1)",
                     )?;
                 }
-                self.launch_hc_pre(stream, &self.final_hc)?;
+                self.launch_hc_pre(stream, &self.final_hc, false)?;
                 self.launch_dense_projection(
                     stream,
                     &self.lm_head,
@@ -5944,6 +5974,15 @@ mod tests {
                     &mut kargs![ph, pbr, pi],
                 )?;
 
+                run(
+                    ctx,
+                    m,
+                    "q38_hc_inject_and_norm4",
+                    (4, 1),
+                    256,
+                    &mut kargs![ph, pbr, pi, pg, pn],
+                )?;
+
                 let kv = floats(ctx, rng, 5 * d)?;
                 let (nk, nq, nc) = (
                     floats(ctx, rng, 4 * d)?,
@@ -6093,6 +6132,32 @@ mod tests {
                     256,
                     &mut kargs![plg, pid, pwt],
                 )?;
+
+                // The winning lists span several warps. Underflowed zeros must
+                // still win ties in expert-ID order once the four peaks are gone.
+                if !short && only().is_none_or(|k| k == "q38_softmax_topk10") {
+                    let mut tied = [-200.0f32; Q38_EXP];
+                    for id in [63, 64, 128, 511] {
+                        tied[id] = 0.0;
+                    }
+                    let input = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&tied))?;
+                    let mut ptr = input.ptr;
+                    run(
+                        ctx,
+                        m,
+                        "q38_softmax_topk10",
+                        (1, 1),
+                        256,
+                        &mut kargs![ptr, pid, pwt],
+                    )?;
+                    let mut ids = [0f32; 10];
+                    ids_out.copy_to_host_f32(&mut ids)?;
+                    assert_eq!(ids.map(f32::to_bits), [63, 64, 128, 511, 0, 1, 2, 3, 4, 5]);
+                    let mut weights = [0f32; 11];
+                    wts.copy_to_host_f32(&mut weights)?;
+                    assert_eq!(&weights[..4], &[0.25; 4]);
+                    assert_eq!(&weights[4..10], &[0.0; 6]);
+                }
 
                 let sel = ints(ctx, &[511, 0, 7, 300, 511, 64, 2, 499, 128, 510])?;
                 let sh_gu = noise(ctx, rng, 1281 * 80 * 16)?;
