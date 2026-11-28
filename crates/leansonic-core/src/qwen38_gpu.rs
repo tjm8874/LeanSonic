@@ -366,8 +366,8 @@ fn signed_dense_codes<'a>(
         return Err("invalid group-32 Q6/Q8 code plane".into());
     }
     let mut out = Vec::with_capacity(count);
-    for bytes in tensor.data.chunks_exact(3) {
-        let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+    for &[lo, mid, hi] in tensor.data.as_chunks::<3>().0 {
+        let word = u32::from_le_bytes([lo, mid, hi, 0]);
         for shift in [0, 6, 12, 18] {
             let field = ((word >> shift) & 63) as u8;
             out.push((field ^ 32).wrapping_sub(32));
