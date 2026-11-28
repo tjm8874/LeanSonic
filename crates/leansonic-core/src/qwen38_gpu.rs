@@ -518,11 +518,15 @@ impl DenseProjection {
         if weights.len() != items.len() {
             return Err("mixed Q4/Q8 in one fused projection".into());
         }
+        let upload = |planes: &[std::borrow::Cow<'_, [u8]>]| match planes {
+            [one] => DeviceBuf::from_host_bytes(ctx, one),
+            many => DeviceBuf::from_host_bytes(ctx, &many.concat()),
+        };
         Ok(Self::Q8 {
             kernel: module_function(ctx, module, "q38_dense_q8_gemv")?,
             batch_kernel: optional_module_function(ctx, module, "q38_dense_q8_gemm_b4")?,
-            weights: DeviceBuf::from_host_bytes(ctx, &weights.concat())?,
-            scales: DeviceBuf::from_host_bytes(ctx, &scales.concat())?,
+            weights: upload(&weights)?,
+            scales: upload(&scales)?,
             rows: items.iter().map(|(_, rows)| *rows).sum::<usize>() as i32,
             cols: cols as i32,
         })
