@@ -3441,18 +3441,53 @@ impl Qwen38GpuEngine {
                 "q38_hc_up_mix4_b2",
             );
         }
-        let grid_di = if has_inj == 1 { 41u32 } else { 40u32 };
-        let grid_b4 = b_u32.div_ceil(4);
-        let mut p_di =
-            kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, normed, low_p, inj4_p, bc, has_inj];
-        self.launch_kern(
-            stream,
-            self.fns.hc_down_inj_10k_b4,
-            (grid_di, grid_b4),
-            256,
-            &mut p_di,
-            "q38_hc_down_inj_10k_b4",
-        )?;
+        if b_count <= 4 {
+            // `B = 3, 4`: rows in pairs with the `81`-CTA `b2` kernel (plus one scalar row for
+            // `B = 3`) instead of the `41`-CTA `b4` kernel. On RTX PRO 5000 a whole verify drops
+            // from 11.66 to 10.75 ms (`B = 3`) and 13.47 to 12.40 ms (`B = 4`). Both kernels
+            // match the scalar decode kernel bit for bit.
+            let grid_di = if has_inj == 1 { 81u32 } else { 80u32 };
+            for r0 in (0..b_count).step_by(2) {
+                let (mut nx, mut lo, mut i4) = (
+                    normed + (r0 * Q38_HC_D * 4) as u64,
+                    low_p + (r0 * 320 * 4) as u64,
+                    inj4_p + (r0 * 4 * 4) as u64,
+                );
+                let mut p_di = kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, nx, lo, i4, has_inj];
+                if r0 + 1 < b_count {
+                    self.launch_kern(
+                        stream,
+                        self.fns.hc_down_inj_10k_b2,
+                        (grid_di, 1),
+                        256,
+                        &mut p_di,
+                        "q38_hc_down_inj_10k_b2",
+                    )?;
+                } else {
+                    self.launch_kern(
+                        stream,
+                        self.fns.hc_down_inj_10k,
+                        (grid_di, 1),
+                        256,
+                        &mut p_di,
+                        "q38_hc_down_inj_10k",
+                    )?;
+                }
+            }
+        } else {
+            let grid_di = if has_inj == 1 { 41u32 } else { 40u32 };
+            let grid_b4 = b_u32.div_ceil(4);
+            let mut p_di =
+                kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, normed, low_p, inj4_p, bc, has_inj];
+            self.launch_kern(
+                stream,
+                self.fns.hc_down_inj_10k_b4,
+                (grid_di, grid_b4),
+                256,
+                &mut p_di,
+                "q38_hc_down_inj_10k_b4",
+            )?;
+        }
 
         let (mut uw_p, mut usc_p, mut ubi_p, mut mixed) =
             (hc.up.w.ptr, hc.up.sc.ptr, hc.up.bi.ptr, bb.d_b_mixed.ptr);
