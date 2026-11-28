@@ -117,3 +117,16 @@ A fresh RTX PRO 5000 72GB run used the same 1,024 input IDs and 32 subsequent SG
 The train-calibrated pack decoded 7.9% faster than SGLang here and processed the prompt 37.5% more slowly. SGLang uses its reported prefill latency and decode throughput. Native measurements use the release's phase boundary. Native packs have two independent launches each, SGLang one. SGLang's peak covers the bilingual suite and the timing fixture in the same process. All six native launches placed 24/24 expert layers on the GPU. The candidate's 19,353,438,454 B count includes its target shard and tokenizer. SGLang's 20,191,643,333 B includes every file in the pinned snapshot, including an unused 635,801,416 B drafter.
 
 Use the [public SGLang commands and pinned inputs](../inkling-sglang/README.md#reproduce), compiling the existing replay example against `aa4d429`. Add `LEANSONIC_G1_ATTN=1 LEANSONIC_PDL_ALL=1 LEANSONIC_PREFILL_CHUNK=512` to the native command and keep its same cubin for all native packs. [All request phases, predicted IDs, placement-independent peak samples and engine revisions](palette-matched-public.json).
+
+### Automatic prefill on the official Inkling release
+
+The 512-token native setting above also sets the maximum chunk width for a 1,024-token prompt. On the *unchanged official weights* and the same 1,024 + 32 replay, five interleaved rounds of 512 versus 1,024 completed on PRO 5000. Each of the 20 fresh processes ran one warmup and seven timed requests. The 1,024-wide setting improved prompt throughput from 7,566.94 to 11,489.44 tok/s (+51.84%). Prefill latency fell 34.1401% (paired whole-round 95% interval 34.1094–34.1735%). Decode was 140.77 and 140.89 tok/s. Sampled peak VRAM rose 123,731,968 B, from 17,572,036,608 to 17,695,768,576. All corresponding 33 predictions matched across widths. [Five rounds, all times, IDs and statistical gate](official-prefill-width.json.gz)
+
+In a second check, automatic mode started with a 64-token workspace and allowed growth up to 2,048 on both GPUs. The table gives medians over seven warm requests per process. Each card ran auto/512/1024/auto, with 24/24 resident expert layers. The two auto runs contribute 14 warm requests per card.
+
+| GPU | Prefill with width 512 | Prefill with width 1,024 | Automatic prefill | Automatic decode | Sampled automatic peak VRAM, bytes (min–max) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 4500 | 6,099.16 | 8,822.97 | 8,834.96 | 122.24 | 17,922,260,992–17,943,232,512 |
+| RTX PRO 5000 | 7,578.84 | 11,520.52 | 11,532.05 | 141.00 | 17,884,512,256–17,964,204,032 |
+
+Rates are tokens/s. On PRO 5000, public SGLang reached 12,100.65 prefill and 130.36 decode. The automatic release still trails SGLang in prefill and leads in decode on this input. Leave `LEANSONIC_PREFILL_CHUNK` unset for the ordinary release path. The explicit 512 setting remains relevant when reproducing the BF16 quality measurement. [Per-process peaks, all output IDs and phase durations](official-prefill-auto.json)
