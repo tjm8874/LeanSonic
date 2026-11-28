@@ -1,0 +1,158 @@
+{
+  "launches": 1324,
+  "span_ms": 89.449582,
+  "kernel_busy_ms": 89.437107,
+  "uncovered_ms": 0.012475,
+  "kernels": [
+    {
+      "name": "ink2_moe_nvfp4_tc_up_situ_packed_scales",
+      "count": 44,
+      "total_ms": 33.069974
+    },
+    {
+      "name": "ink2_moe_nvfp4_tc_down_packed_scales",
+      "count": 44,
+      "total_ms": 13.271688
+    },
+    {
+      "name": "ink2_q8_tc_gemm_b",
+      "count": 68,
+      "total_ms": 8.484299
+    },
+    {
+      "name": "ink2_q8_tc_qkv3_gemm_b",
+      "count": 28,
+      "total_ms": 5.704067
+    },
+    {
+      "name": "ink2_flash_attn_tc_q8_b",
+      "count": 48,
+      "total_ms": 5.48833
+    },
+    {
+      "name": "ink2_bf16_tc_gemm_b",
+      "count": 96,
+      "total_ms": 4.323205
+    },
+    {
+      "name": "ink2_depth_mix_multi_ctrl_norm_bf16_b",
+      "count": 48,
+      "total_ms": 3.205967
+    },
+    {
+      "name": "ink2_moe_mxfp8_tc_up_situ_packed_scales",
+      "count": 4,
+      "total_ms": 2.683374
+    },
+    {
+      "name": "ink2_short_conv4_save_par_b",
+      "count": 192,
+      "total_ms": 2.394334
+    },
+    {
+      "name": "ink2_ctrl_apply_tc_b",
+      "count": 48,
+      "total_ms": 1.838344
+    },
+    {
+      "name": "ink2_moe_mxfp8_tc_down_packed_scales",
+      "count": 4,
+      "total_ms": 1.429224
+    },
+    {
+      "name": "ink2_quant_nvfp4_2term_1p_b",
+      "count": 88,
+      "total_ms": 1.089464
+    },
+    {
+      "name": "ink2_depth_mix_multi_b",
+      "count": 24,
+      "total_ms": 0.898755
+    },
+    {
+      "name": "ink2_gather_nvfp4_sorted_b",
+      "count": 44,
+      "total_ms": 0.776895
+    },
+    {
+      "name": "ink2_depth_mix_rmsnorm_quant_q8_64_b",
+      "count": 24,
+      "total_ms": 0.682565
+    },
+    {
+      "name": "ink2_prep_qkv_and_cache_b",
+      "count": 48,
+      "total_ms": 0.608834
+    },
+    {
+      "name": "ink2_rmsnorm_quant_q8_64_b",
+      "count": 25,
+      "total_ms": 0.607651
+    },
+    {
+      "name": "ink2_depth_mix_rmsnorm_d_quant_q8_16_b",
+      "count": 24,
+      "total_ms": 0.566018
+    },
+    {
+      "name": "ink2_router_topk8_par_b",
+      "count": 48,
+      "total_ms": 0.526563
+    },
+    {
+      "name": "ink2_moe_combine_top8_f16_b",
+      "count": 48,
+      "total_ms": 0.446337
+    },
+    {
+      "name": "ink2_q8_dp4a_gemv_c2304",
+      "count": 1,
+      "total_ms": 0.412931
+    },
+    {
+      "name": "ink2_embed_rmsnorm_b",
+      "count": 1,
+      "total_ms": 0.411938
+    },
+    {
+      "name": "ink2_build_expert_groups_par_b",
+      "count": 48,
+      "total_ms": 0.356989
+    },
+    {
+      "name": "ink2_f32_to_bf16_b",
+      "count": 48,
+      "total_ms": 0.298239
+    },
+    {
+      "name": "ink2_short_conv4_commit_hist_b",
+      "count": 192,
+      "total_ms": 0.256418
+    },
+    {
+      "name": "ink2_rmsnorm_d_b",
+      "count": 24,
+      "total_ms": 0.201056
+    },
+    {
+      "name": "ink2_quant_mxfp8_b",
+      "count": 8,
+      "total_ms": 0.191778
+    },
+    {
+      "name": "ink2_loop_pass_setup_b",
+      "count": 3,
+      "total_ms": 0.096097
+    },
+    {
+      "name": "ink2_argmax_b",
+      "count": 1,
+      "total_ms": 0.015392
+    },
+    {
+      "name": "ink2_inc_pos_by",
+      "count": 1,
+      "total_ms": 0.014816
+    }
+  ]
+}
