@@ -1,6 +1,6 @@
 # LeanSonic
 
-**Lean 4-Verified Minimalist NVIDIA Blackwell Inference Engine & Zero-Human-Review Autonomous Optimization Pipeline** for next-generation Looped & Hybrid Linear/Sparse MoE LLMs (`Inkling-2-mini` → `Inkling-2-Mid` and `Qwen3.8-Flash-Next` → `Qwen4`).
+**Lean 4-Verified Minimalist NVIDIA Blackwell Inference Engine & Zero-Human-Review Autonomous Optimization Pipeline** for next-generation Looped & Hybrid Linear/Sparse MoE LLMs (`Inkling-2-mini` → `Future Inkling-2-Flash??` and `Qwen3.8-Flash-Next` → `Future Qwen4`).
 
 [English](./README.md) | **[日本語ドキュメント](./README.ja.md)**
 
@@ -16,9 +16,15 @@ Conventional LLM inference engines struggle with two opposing failure modes:
 
 * **Target Hardware**: Exclusively **NVIDIA Blackwell (`sm_120` / `sm_100`)** — zero legacy architecture baggage.
 * **Target Model Lineage**:
-  * **`Inkling-2-mini` → `Inkling-2-Mid`**: `24` physical layers executed across `48` looped visits (`6` Prelude + `3 × 12` Loop Core + `6` Coda), `12` Global Full Attention + `36` Sliding-Window Attention (`window = 1024`), `128` experts (`top-8`), `NVFP4` / `MXFP8` / `Q8` Planar SoA, `W = 16` hybrid speculative verification.
-  * **`Qwen3.8-Flash-Next` → `Qwen4`**: `3:1` macro-blocks (`3×` **Gated DeltaNet** linear recurrent layers + `1×` **Qwen Sparse Attention** block-selected layer), **4-Branch Gated Residual (GR)**, `512` routed experts (`top-10`) + shared expert, and **51B `Engram` host N-gram table** asynchronous PCIe prefetching.
+  * **`Inkling-2-mini` → `Future Inkling-2-Flash??`**: `24` physical layers executed across `48` looped visits (`6` Prelude + `3 × 12` Loop Core + `6` Coda), `12` Global Full Attention + `36` Sliding-Window Attention (`window = 1024`), `128` experts (`top-8`), `NVFP4` / `MXFP8` / `Q8` Planar SoA, `W = 16` hybrid speculative verification.
+  * **`Qwen3.8-Flash-Next` → `Future Qwen4`**: `3:1` macro-blocks (`3×` **Gated DeltaNet** linear recurrent layers + `1×` **Qwen Sparse Attention** block-selected layer), **4-Branch Gated Residual (GR)**, `512` routed experts (`top-10`) + shared expert, and **51B `Engram` host N-gram table** asynchronous PCIe prefetching.
 * **Zero Third-Party Rust Dependencies**: Pure Rust standard library workspace (`leansonic-core`, `leansonic-tuner`, `leansonic-cli`)—sub-second incremental builds and minimal supply-chain surface.
+
+### Why Start From Lean? (Author's Motivation)
+
+> *"I designed this architecture so humans only participate in defining the Lean specification (Major releases), while AI agents automatically improve everything else (Minor releases)—continuously optimizing for as long as tokens last. All I wanted as a human was to toss Issues into that autonomous improvement loop."*
+>
+> Starting from machine-checked Lean 4 definitions is not merely an exercise in formal methods: by locking human intent into the **Immutable Trust Core**, AI agents can run an unattended `Issue → PR → Gate → Merge` loop indefinitely without human code review, reward hacking, or silent numerical drift.
 
 ---
 
@@ -285,6 +291,16 @@ python3 ci/check_lean_axioms.py
 Contributions from both human engineers and autonomous coding agents follow the 5-Gate Immutable Trust Core workflow:
 - **[CONTRIBUTING.md](./CONTRIBUTING.md)**: Full guide to the 5 Machine Gates (`Gates 0–4`), SM120 discrete resource laws, mandatory exact-size `compute-sanitizer --padding 65536` + planted-fault red controls, shared GPU `flock` etiquette, and public-repo privacy rules.
 - **[`.agents/skills/leansonic_contribute/SKILL.md`](./.agents/skills/leansonic_contribute/SKILL.md)** (`leansonic_contribute`): Ready-to-use workspace skill for Antigravity, Claude Code, and Codex.
+
+---
+
+## Versioning Policy (`vX.Y.Z`)
+
+`LeanSonic` release numbers (`vX.Y.Z`) directly mirror the division of labor between human specification and autonomous AI optimization:
+
+- **Major (`X`)**: Incremented when **Lean formal definitions / Trust Core specifications change**, or when **support for a new LLM family is added**.
+- **Minor (`Y`)**: Incremented when **a substantial batch of autonomous improvement PRs** has been processed and integrated.
+- **Patch (`Z`)**: Incremented whenever we want to **pin a release snapshot at the adoption of a specific PR**.
 
 ---
 
