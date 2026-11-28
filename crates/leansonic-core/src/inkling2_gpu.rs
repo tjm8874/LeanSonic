@@ -436,6 +436,7 @@ struct ExpertKernels {
     nvfp4_dp4a_up_situ: CUfunction,
     nvfp4_dp4a_up_half: Option<CUfunction>,
     nvfp4_dp4a_up_half_q8: Option<CUfunction>,
+    nvfp4_dp4a_up_stage_q8: Option<CUfunction>,
     nvfp4_staged_up: Option<(CUfunction, CUfunction)>,
     nvfp4_dp4a_down: CUfunction,
     /// Expert-parallel decode MoE down (bit-identical to `nvfp4_dp4a_down`).
@@ -3696,6 +3697,7 @@ impl Inkling2GpuEngine {
                 nvfp4_dp4a_up_situ: load("nvfp4_dp4a_up_situ")?,
                 nvfp4_dp4a_up_half: load("nvfp4_dp4a_up_half").ok(),
                 nvfp4_dp4a_up_half_q8: load("nvfp4_dp4a_up_half_q8").ok(),
+                nvfp4_dp4a_up_stage_q8: load("nvfp4_dp4a_up_stage_q8").ok(),
                 nvfp4_staged_up: get_fn("ink2_gather_nvfp4_up_192")
                     .ok()
                     .zip(load("nvfp4_dp4a_up_half_staged").ok()),
@@ -5032,14 +5034,20 @@ impl Inkling2GpuEngine {
         s13: &ExpertScalePlane,
         a13: &DeviceBuf,
         use_staging: bool,
+        cached: Option<&DeviceBuf>,
     ) -> Result<bool, String> {
         let ternary = self.ternary_up_scratch.is_some() && matches!(w13, TierBuf::Vram(_));
-        let fused = if ternary {
+        let staged = cached.zip(s13.kernels.nvfp4_dp4a_up_stage_q8);
+        let fused = if let Some((_, kernel)) = staged {
+            Some(kernel)
+        } else if ternary {
             s13.kernels.ternary_up
         } else {
             s13.kernels.nvfp4_dp4a_up_half_q8
         };
-        let mut pw13 = if ternary && fused.is_none() {
+        let mut pw13 = if let Some((buf, _)) = staged {
+            buf.ptr
+        } else if ternary && fused.is_none() {
             self.raw_nvfp4_up(stream, w13)?
         } else {
             w13.ptr()
@@ -5165,11 +5173,11 @@ impl Inkling2GpuEngine {
                 .collect();
             self.d_sel_ids.copy_from_host_at(0, &ids)?;
             for mode in order {
-                let _ = self.enqueue_nvfp4_up(stream, w, scales, alpha, mode)?;
+                let _ = self.enqueue_nvfp4_up(stream, w, scales, alpha, mode, None)?;
                 self.ctx.sync_compute()?;
                 let start = Instant::now();
                 for _ in 0..2 {
-                    let _ = self.enqueue_nvfp4_up(stream, w, scales, alpha, mode)?;
+                    let _ = self.enqueue_nvfp4_up(stream, w, scales, alpha, mode, None)?;
                 }
                 self.ctx.sync_compute()?;
                 times[mode as usize] += start.elapsed();
@@ -6205,8 +6213,14 @@ impl Inkling2GpuEngine {
                     if !mlp_q8_16_ready {
                         self.enqueue_quant_q8_16(stream, self.d_mlp_h.ptr, 1, D)?;
                     }
-                    let q8_fused =
-                        self.enqueue_nvfp4_up(stream, w13, s13, a13, self.stage_host_up)?;
+                    let q8_fused = self.enqueue_nvfp4_up(
+                        stream,
+                        w13,
+                        s13,
+                        a13,
+                        self.stage_host_up,
+                        self.gate_stage_cache.get(il).and_then(Option::as_ref),
+                    )?;
                     let (mut pxq, mut pxs) = if q8_fused {
                         (self.d_moe_q8_16.ptr, self.d_moe_sc_16.ptr)
                     } else {
