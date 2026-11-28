@@ -41,7 +41,8 @@ impl Plane {
             Self::Codes => b"Q8ZC0001",
             Self::Scales => b"Q8ZS0001",
         };
-        if data.len() < 20 || data[..8] != tag[..] || !data.len().is_multiple_of(8) {
+        let blocked = matches!(self, Self::Codes) && data.starts_with(b"Q8BC0001");
+        if data.len() < 20 || (!blocked && data[..8] != tag[..]) || !data.len().is_multiple_of(8) {
             return Err("invalid compressed Q8 header".into());
         }
         let number = |i| u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as usize;
@@ -57,7 +58,10 @@ impl Plane {
             return Err("invalid compressed Q8 shape, length or padding".into());
         }
         let frame = &data[20..end];
-        if frame[..4] != [0x28, 0xb5, 0x2f, 0xfd] || frame[4] & 4 == 0 {
+        if blocked {
+            return unpack_blocks(frame, size, 4 << 20);
+        }
+        if !checksummed_frame(frame) {
             return Err("expected a checksummed Zstandard Q8 frame".into());
         }
         let mut decoded = vec![0; size];
@@ -76,6 +80,62 @@ impl Plane {
             }
         }
     }
+}
+
+#[cfg(feature = "q38-zstd-weights")]
+fn checksummed_frame(frame: &[u8]) -> bool {
+    frame.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) && frame.get(4).is_some_and(|b| b & 4 != 0)
+}
+
+#[cfg(feature = "q38-zstd-weights")]
+fn unpack_blocks(payload: &[u8], size: usize, block: usize) -> Result<Vec<u8>, String> {
+    let count = size.div_ceil(block);
+    let index_size = count.checked_mul(4).ok_or("Q8 block index too large")?;
+    let (index, mut rest) = payload
+        .split_at_checked(index_size)
+        .ok_or("short Q8 block index")?;
+    if count == 0 {
+        return Err("empty blocked Q8 plane".into());
+    }
+    let mut frames = Vec::with_capacity(count);
+    for word in index.chunks_exact(4) {
+        let n = u32::from_le_bytes(word.try_into().unwrap()) as usize;
+        let (frame, tail) = rest.split_at_checked(n).ok_or("short Q8 block")?;
+        if !checksummed_frame(frame) {
+            return Err("expected a checksummed Q8 block".into());
+        }
+        frames.push(frame);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err("trailing bytes after Q8 blocks".into());
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    let per_worker = count.div_ceil(workers);
+    let mut decoded = vec![0; size];
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for (source, target) in frames
+            .chunks(per_worker)
+            .zip(decoded.chunks_mut(per_worker * block))
+        {
+            jobs.push(scope.spawn(move || {
+                source
+                    .iter()
+                    .zip(target.chunks_mut(block))
+                    .all(|(frame, out)| super::expert_weight::decompress_zstd(frame, out))
+            }));
+        }
+        for job in jobs {
+            if !job.join().map_err(|_| "Q8 block worker failed")? {
+                return Err("invalid Q8 block size or checksum");
+            }
+        }
+        Ok(())
+    })?;
+    Ok(decoded)
 }
 
 #[cfg(all(test, feature = "q38-zstd-weights"))]
@@ -110,6 +170,26 @@ mod tests {
             Plane::Scales.unpack(&scales, 1, 8, 16).unwrap(),
             [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15]
         );
+    }
+
+    #[test]
+    fn block_index_and_checksums_cover_the_entire_plane() {
+        let mut payload = (FRAME.len() as u32).to_le_bytes().repeat(5);
+        payload.extend(FRAME.repeat(5));
+        assert_eq!(
+            unpack_blocks(&payload, 80, 16).unwrap(),
+            (0..16).collect::<Vec<_>>().repeat(5)
+        );
+        assert!(unpack_blocks(&payload, 79, 16).is_err());
+        assert!(unpack_blocks(&payload[..19], 80, 16).is_err());
+        let mut short = payload.clone();
+        short[0] += 1;
+        assert!(unpack_blocks(&short, 80, 16).is_err());
+        let mut extra = payload.clone();
+        extra.push(0);
+        assert!(unpack_blocks(&extra, 80, 16).is_err());
+        *payload.last_mut().unwrap() ^= 2;
+        assert!(unpack_blocks(&payload, 80, 16).is_err());
     }
 
     #[test]
