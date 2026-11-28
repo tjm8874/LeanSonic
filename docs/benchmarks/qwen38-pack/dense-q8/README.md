@@ -76,3 +76,14 @@ cargo build --release -p leansonic-core --features q38-zstd-weights --example q3
 python3 docs/benchmarks/qwen38-engine-comparison/compare_stream.py --held-out-routing --generation-length 128 \
   "$d/lossless-stream.ids" "$LOG" "$RESULT" target/release/examples/q38_stream "$WEIGHTS" 256
 ```
+
+### Parallel startup probe for the two largest Q8 matrices
+
+The full packed loader showed a mean 2.18 s startup cost on the PRO 5000 above. A separate CPU-only probe used the 16 GB fixture's real 635,699,200-byte embedding and output head on an i5-14400. The input and output buffers were already in host memory. Both matrices were encoded at Zstandard level 3 with checksums, first as one frame and then as independent 4 MiB frames. The latter were decoded into disjoint slices of one preallocated destination. Every timed iteration was followed by a full SHA-256 check. Medians exclude warmup and use five repetitions, alternating the arm order.
+
+| Plane | Single frame | 4 MiB frames, one worker | 4 MiB frames, four workers | Extra compressed payload |
+| --- | ---: | ---: | ---: | ---: |
+| Embedding | 470.58 ms | 474.24 ms | 137.37 ms | 3,619 B |
+| Output head | 470.61 ms | 473.18 ms | 136.07 ms | 43,361 B |
+
+Run `python3 screen_block_decode.py /path/to/q8-projections.safetensors` on the native signed Q8 supplemental shard. This measures CPU decompression only. The byte deltas exclude any outer block index and depend on the Zstd build. [All samples including a smaller attention projection](block-decode-i5.jsonl)
