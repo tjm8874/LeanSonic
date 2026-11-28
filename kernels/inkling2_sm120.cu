@@ -2643,9 +2643,15 @@ __device__ __forceinline__ void fused_gate_up_q8(
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;          // 0..15
     const int lane = tid & 31;             // 0..31
-    const int index = lane & 15;           // 0..15
+    // A warp fetches one 512-byte slab of 16 consecutive physical rows.
+    // Keep pairs of uint4 words together and distribute K over eight warps.
+    const int physical_row = (warp_id & 8) * 2 + (lane >> 1);
+    const int row_in_block = StageMajor
+        ? (physical_row & 16) + ((physical_row & 7) << 1) + ((physical_row >> 3) & 1)
+        : warp_id * 2 + (lane >> 4);
+    const int index = StageMajor ? (warp_id & 7) * 2 + (lane & 1) : (lane & 15);
     const int blk16 = blockIdx.x;          // 0..71
-    const int channel = blk16 * 16 + warp_id;
+    const int channel = blk16 * 16 + (row_in_block >> 1);
     const int k = blockIdx.y;              // 0..7
     const bool has4 = (index < 8);
 
@@ -2661,7 +2667,7 @@ __device__ __forceinline__ void fused_gate_up_q8(
 
     const int ex = sel_ids[k];
     const float alpha = a13[ex];
-    const size_t row = (static_cast<size_t>(ex) * kFf + channel) * 2 + (lane >> 4);
+    const size_t row = (static_cast<size_t>(ex) * kFf + channel) * 2 + (row_in_block & 1);
     auto weight = [&](unsigned u) {
         if constexpr (StageMajor) {
             return w13_u128[gate_stage_offset(row, u)];
@@ -2705,6 +2711,14 @@ __device__ __forceinline__ void fused_gate_up_q8(
     hi = accum_nvfp4_dp4a_u128_step(hi, pk3, sc3, u3, smem_xq, smem_xsc);
 
     float dot = lo + hi;
+    if constexpr (StageMajor) {
+        // Transpose only the partial sums. The original XOR tree below then
+        // reduces the same sixteen summands in exactly the same order.
+        __shared__ float partial[32][17];
+        partial[row_in_block][index] = dot;
+        __syncthreads();
+        dot = partial[warp_id * 2 + (lane >> 4)][lane & 15];
+    }
     #pragma unroll
     for (int mask = 8; mask; mask >>= 1) {
         dot += __shfl_xor_sync(0xffffffffu, dot, mask);
