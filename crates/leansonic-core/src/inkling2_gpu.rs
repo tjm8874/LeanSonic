@@ -3609,7 +3609,7 @@ impl Inkling2GpuEngine {
                 if s13.buffer.byte_len != bytes {
                     return Err("unexpected packed gate scale extent".into());
                 }
-                let cached = DeviceBuf::alloc_zeroed(&self.ctx, bytes)?;
+                let cached = DeviceBuf::alloc_zeroed(&self.ctx, RECORDS * 4)?;
                 let mut source = s13.buffer.ptr;
                 let mut dest = cached.ptr;
                 let mut args = [
@@ -3910,9 +3910,9 @@ impl Inkling2GpuEngine {
         })();
         Ok(KernelFns {
             single_gate,
-            singleton_scale_cache: get_fn("ink2_pack_gate_decode_scales")
+            singleton_scale_cache: get_fn("ink2_pack_gate_decode_scale_words")
                 .ok()
-                .zip(get_fn("ink2_moe_nvfp4_decode_stage_scales").ok()),
+                .zip(get_fn("ink2_moe_nvfp4_decode_stage_scale_words").ok()),
             pack_nvfp4_gate_stages: get_fn("ink2_pack_nvfp4_gate_stages").ok(),
             _module: module,
             experts: expert_kernels("")?,
