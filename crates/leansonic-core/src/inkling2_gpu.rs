@@ -473,7 +473,7 @@ struct ExpertKernels {
 }
 
 struct ExpertScalePlane {
-    singleton_cache: Option<(DeviceBuf, CUfunction)>,
+    singleton_cache: Option<DeviceBuf>,
     buffer: DeviceBuf,
     kernels: ExpertKernels,
 }
@@ -618,7 +618,7 @@ struct SingleGateKernels {
 
 struct KernelFns {
     single_gate: Option<SingleGateKernels>,
-    singleton_scale_cache: Option<(CUfunction, CUfunction)>,
+    singleton_scale_cache: Option<CUfunction>,
     prefill_scale_words: Option<(CUfunction, CUfunction)>,
     pack_nvfp4_gate_stages: Option<CUfunction>,
     _module: CUmodule,
@@ -3604,7 +3604,7 @@ impl Inkling2GpuEngine {
                     )?;
                 }
             }
-            let singleton_cache = if let Some((pack_scales, reader)) = cache_kernels {
+            let singleton_cache = if let Some(pack_scales) = cache_kernels {
                 const RECORDS: usize = N_EXP * 2 * FF * (D / 64);
                 let bytes = RECORDS * 3 + 4;
                 if s13.buffer.byte_len != bytes {
@@ -3624,7 +3624,7 @@ impl Inkling2GpuEngine {
                     256,
                     &mut args,
                 )?;
-                Some((cached, reader))
+                Some(cached)
             } else {
                 None
             };
@@ -3919,9 +3919,7 @@ impl Inkling2GpuEngine {
                 get_fn("ink2_moe_nvfp4_tc_up_stage_t160_scale_words").ok(),
                 58_112,
             )?),
-            singleton_scale_cache: get_fn("ink2_pack_gate_decode_scale_words")
-                .ok()
-                .zip(get_fn("ink2_moe_nvfp4_decode_stage_scale_words").ok()),
+            singleton_scale_cache: get_fn("ink2_pack_gate_decode_scale_words").ok(),
             pack_nvfp4_gate_stages: get_fn("ink2_pack_nvfp4_gate_stages").ok(),
             _module: module,
             experts: expert_kernels("")?,
@@ -10835,7 +10833,7 @@ impl Inkling2GpuEngine {
                         } else {
                             (f_up, self.raw_nvfp4_up(stream, w13)?)
                         };
-                        let f_up = if let Some((scales, _)) = &s13.singleton_cache {
+                        let f_up = if let Some(scales) = &s13.singleton_cache {
                             let (normal, wide) = self
                                 .fns
                                 .prefill_scale_words

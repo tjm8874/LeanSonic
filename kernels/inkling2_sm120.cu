@@ -2795,12 +2795,7 @@ extern "C" __global__ void ink2_pack_gate_decode_scale_words(
     }
 }
 
-extern "C" __global__ __launch_bounds__(512, 2) void ink2_moe_nvfp4_decode_stage_scale_words(
-    const uint4* weights, const unsigned* scales, const float* alpha,
-    const uint4* x, const float* xs, const int* ids, unsigned* output, float* output_scales) {
-    pdl_wait();
-    fused_gate_up_q8<true, true, true>(weights, scales, alpha, x, xs, ids, output, output_scales);
-}
+
 
 INK2_SCALE_KERNEL_LB(ink2_moe_nvfp4_dp4a_up_stage_q8, 512, 2, (
     const uint4* __restrict__ w13_u128,    // [128, 2304, 72]
