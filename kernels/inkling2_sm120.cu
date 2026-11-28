@@ -2675,7 +2675,22 @@ __device__ __forceinline__ void fused_gate_up_q8(
             return w13_u128[row * 72u + u];
         }
     };
-    const unsigned sc_off = static_cast<unsigned>(row * 36u);
+    // 32 adjacent rows each have 144 six-bit scale codes (27 aligned words).
+    // Reuse the scale tile for the partial sums once every warp has read it.
+    union StageScratch {
+        unsigned scale[32 * 27 + 1];
+        float partial[32][17];
+    };
+    __shared__ StageScratch stage;
+    const unsigned sc_off = StageMajor && PackedScales
+        ? static_cast<unsigned>(row_in_block) * 36u : static_cast<unsigned>(row * 36u);
+    if constexpr (StageMajor && PackedScales) {
+        const unsigned* block_scales = s13_u32 + (row - row_in_block) * 27;
+        stage.scale[tid] = block_scales[tid];
+        if (tid < 32 * 27 - 512) stage.scale[512 + tid] = block_scales[512 + tid];
+        // The last field ends on the last bit of the tile.
+        if (tid == 0) stage.scale[32 * 27] = 0;
+    }
 
     const int u0 = index;
     const int u1 = index + 16;
@@ -2691,6 +2706,10 @@ __device__ __forceinline__ void fused_gate_up_q8(
     if (has4) {
         pk4 = weight(u4);
     }
+    if constexpr (StageMajor && PackedScales) {
+        __syncthreads();
+        s13_u32 = stage.scale;
+    }
     const uint32_t sc0 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u0 >> 1));
     const uint32_t sc1 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u1 >> 1));
     const uint32_t sc2 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u2 >> 1));
@@ -2700,7 +2719,7 @@ __device__ __forceinline__ void fused_gate_up_q8(
         sc4 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u4 >> 1));
     }
 
-    __syncthreads();
+    if constexpr (!(StageMajor && PackedScales)) __syncthreads();
 
     float lo = accum_nvfp4_dp4a_u128_step(0.0f, pk0, sc0, u0, smem_xq, smem_xsc);
     lo = accum_nvfp4_dp4a_u128_step(lo, pk2, sc2, u2, smem_xq, smem_xsc);
@@ -2714,10 +2733,17 @@ __device__ __forceinline__ void fused_gate_up_q8(
     if constexpr (StageMajor) {
         // Transpose only the partial sums. The original XOR tree below then
         // reduces the same sixteen summands in exactly the same order.
-        __shared__ float partial[32][17];
-        partial[row_in_block][index] = dot;
-        __syncthreads();
-        dot = partial[warp_id * 2 + (lane >> 4)][lane & 15];
+        if constexpr (PackedScales) {
+            __syncthreads();
+            stage.partial[row_in_block][index] = dot;
+            __syncthreads();
+            dot = stage.partial[warp_id * 2 + (lane >> 4)][lane & 15];
+        } else {
+            __shared__ float partial[32][17];
+            partial[row_in_block][index] = dot;
+            __syncthreads();
+            dot = partial[warp_id * 2 + (lane >> 4)][lane & 15];
+        }
     }
     #pragma unroll
     for (int mask = 8; mask; mask >>= 1) {
