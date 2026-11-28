@@ -12,6 +12,9 @@
 //!   dequantized (`16` heads = `10 KiB`) into a 256-slot pinned host ring, and streamed via `cuMemcpyHtoDAsync_v2`.
 //! - Programmatic Dependent Launch (`PDL`) + 48-Layer `CUDA Graph` capture (`decode_graph` + `prefill_graph`).
 
+#[path = "qwen38_dense_plane.rs"]
+mod dense_plane;
+use dense_plane::Plane;
 #[path = "qwen38_expert_weight.rs"]
 mod expert_weight;
 use expert_weight::ExpertWeight;
@@ -366,13 +369,8 @@ impl MappedEmbedding {
     ) -> Result<Self, String> {
         let key = format!("{prefix}.weight");
         let tensor = st.get(&key).ok_or_else(|| format!("missing {key}"))?;
-        let q8 = tensor.dtype == "I8";
-        let expected = if q8 { [rows, cols] } else { [rows, cols / 8] };
-        let expected_bytes = if q8 { rows * cols } else { rows * cols / 2 };
-        if !matches!(tensor.dtype, "I8" | "U32")
-            || tensor.shape != expected
-            || tensor.data.len() != expected_bytes
-        {
+        let q8 = tensor.dtype != "U32";
+        if !q8 && (tensor.shape != [rows, cols / 8] || tensor.data.len() != rows * cols / 2) {
             return Err(format!("invalid embedding tensor {key}"));
         }
         let pin = |data: &[u8]| -> Result<PinnedHostBuf, String> {
@@ -380,10 +378,16 @@ impl MappedEmbedding {
             parallel_copy_into_pinned(buffer.host_ptr, &[(0, data)]);
             Ok(buffer)
         };
-        let w = pin(tensor.data)?;
-        let sc = pin(st
-            .require(&format!("{prefix}.scales"), "BF16", &[rows, cols / 32])
-            .data)?;
+        let w = if q8 {
+            pin(Plane::Codes.read(tensor, rows, cols)?.as_ref())?
+        } else {
+            pin(tensor.data)?
+        };
+        let scale_key = format!("{prefix}.scales");
+        let scales = st
+            .get(&scale_key)
+            .ok_or_else(|| format!("missing {scale_key}"))?;
+        let sc = pin(Plane::Scales.read(scales, rows, cols / 32)?.as_ref())?;
         let bi = if q8 {
             None
         } else {
@@ -497,18 +501,11 @@ impl DenseProjection {
             }
             let skey = format!("{prefix}.scales");
             let sc = st.get(&skey).ok_or_else(|| format!("missing {skey}"))?;
-            if w.dtype != "I8"
-                || w.shape != [rows, cols]
-                || w.data.len() != rows * cols
-                || sc.dtype != "BF16"
-                || sc.shape != [rows, cols / 32]
-                || sc.data.len() != rows * cols / 16
-                || !cols.is_multiple_of(32)
-            {
-                return Err(format!("invalid Q8 projection {prefix}"));
+            if !cols.is_multiple_of(32) {
+                return Err(format!("invalid group width for Q8 projection {prefix}"));
             }
-            weights.push(w.data);
-            scales.push(sc.data);
+            weights.push(Plane::Codes.read(w, rows, cols)?);
+            scales.push(Plane::Scales.read(sc, rows, cols / 32)?);
         }
         if weights.is_empty() {
             let linear = if let [(prefix, rows)] = items {
@@ -524,8 +521,8 @@ impl DenseProjection {
         Ok(Self::Q8 {
             kernel: module_function(ctx, module, "q38_dense_q8_gemv")?,
             batch_kernel: optional_module_function(ctx, module, "q38_dense_q8_gemm_b4")?,
-            weights: DeviceBuf::from_host_bytes(ctx, &concat_bytes(&weights))?,
-            scales: DeviceBuf::from_host_bytes(ctx, &concat_bytes(&scales))?,
+            weights: DeviceBuf::from_host_bytes(ctx, &weights.concat())?,
+            scales: DeviceBuf::from_host_bytes(ctx, &scales.concat())?,
             rows: items.iter().map(|(_, rows)| *rows).sum::<usize>() as i32,
             cols: cols as i32,
         })
@@ -1180,7 +1177,7 @@ fn load_hyper_conn(
     let inject_name = format!("{prefix}.block_inject_weight");
     if st
         .get(&format!("{down_name}.weight"))
-        .is_some_and(|t| t.dtype == "I8")
+        .is_some_and(|t| matches!(t.dtype, "I8" | "U8"))
     {
         let mut lower = vec![(down_name.as_str(), Q38_HC_LOW)];
         if has_inject {

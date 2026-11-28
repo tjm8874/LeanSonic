@@ -131,25 +131,25 @@ impl<'a> Records<'a> {
         if src.len() == EX_W_BYTES {
             out.copy_from_slice(src);
         } else {
-            #[link(name = "zstd")]
-            unsafe extern "C" {
-                fn ZSTD_decompress(
-                    dst: *mut u8,
-                    dst_size: usize,
-                    src: *const u8,
-                    src_size: usize,
-                ) -> usize;
-            }
-            // Both slices remain alive for this synchronous call. libzstd checks the
-            // frame checksum and returns the decoded length or a size_t error code.
-            let n =
-                unsafe { ZSTD_decompress(out.as_mut_ptr(), out.len(), src.as_ptr(), src.len()) };
-            if n != out.len() {
+            if !decompress_zstd(src, out) {
                 return Err(format!("invalid Zstandard expert weight record {i}"));
             }
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "q38-zstd-weights")]
+pub(super) fn decompress_zstd(src: &[u8], out: &mut [u8]) -> bool {
+    #[link(name = "zstd")]
+    unsafe extern "C" {
+        fn ZSTD_decompress(dst: *mut u8, dst_size: usize, src: *const u8, src_size: usize)
+            -> usize;
+    }
+    // The input/output slices remain valid for the synchronous call. An invalid
+    // frame, failed checksum or insufficient buffer produces an error-sized result.
+    let n = unsafe { ZSTD_decompress(out.as_mut_ptr(), out.len(), src.as_ptr(), src.len()) };
+    n == out.len()
 }
 
 #[cfg(all(test, feature = "q38-zstd-weights"))]
