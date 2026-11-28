@@ -431,9 +431,9 @@ struct Q8GroupKernel {
 
 #[derive(Clone, Copy)]
 struct ExpertKernels {
-    nvfp4_up_situ: CUfunction,
+    nvfp4_up_situ: Option<CUfunction>,
     nvfp4_down: CUfunction,
-    nvfp4_dp4a_up_situ: CUfunction,
+    nvfp4_dp4a_up_situ: Option<CUfunction>,
     nvfp4_dp4a_up_half: Option<CUfunction>,
     nvfp4_dp4a_up_half_q8: Option<CUfunction>,
     nvfp4_staged_up: Option<(CUfunction, CUfunction)>,
@@ -3587,6 +3587,11 @@ impl Inkling2GpuEngine {
                 }
             }
             if let ExpertScales::Nvfp4 { s13, .. } = &mut self.layers[il].expert_scales {
+                // After overwriting the original bytes, no row-major fallback is valid.
+                s13.kernels.nvfp4_up_situ = None;
+                s13.kernels.nvfp4_dp4a_up_situ = None;
+                s13.kernels.nvfp4_dp4a_up_half = None;
+                s13.kernels.nvfp4_staged_up = None;
                 s13.kernels.nvfp4_tc_up_situ = Some(prefill);
                 s13.kernels.nvfp4_tc_up_situ_t160 = Some(readers.wide);
                 s13.kernels.nvfp4_dp4a_up_half_q8 = Some(readers.decode);
@@ -3788,9 +3793,9 @@ impl Inkling2GpuEngine {
                 set_dyn_smem(kernel.ok(), bytes)
             };
             Ok(ExpertKernels {
-                nvfp4_up_situ: load("nvfp4_up_situ")?,
+                nvfp4_up_situ: Some(load("nvfp4_up_situ")?),
                 nvfp4_down: load("nvfp4_down")?,
-                nvfp4_dp4a_up_situ: load("nvfp4_dp4a_up_situ")?,
+                nvfp4_dp4a_up_situ: Some(load("nvfp4_dp4a_up_situ")?),
                 nvfp4_dp4a_up_half: load("nvfp4_dp4a_up_half").ok(),
                 nvfp4_dp4a_up_half_q8: load("nvfp4_dp4a_up_half_q8").ok(),
                 nvfp4_staged_up: get_fn("ink2_gather_nvfp4_up_192")
@@ -5229,7 +5234,9 @@ impl Inkling2GpuEngine {
         } else {
             self.launch(
                 stream,
-                s13.kernels.nvfp4_dp4a_up_situ,
+                s13.kernels
+                    .nvfp4_dp4a_up_situ
+                    .ok_or("row-major NVFP4 gate reader unavailable for these weights")?,
                 (288, 8),
                 256,
                 &mut up_args,
@@ -6411,7 +6418,9 @@ impl Inkling2GpuEngine {
                     ];
                     self.launch(
                         stream,
-                        s13.kernels.nvfp4_up_situ,
+                        s13.kernels
+                            .nvfp4_up_situ
+                            .ok_or("row-major NVFP4 gate reader unavailable for these weights")?,
                         (288, 8),
                         256,
                         &mut up_args,
@@ -12043,6 +12052,33 @@ mod tests {
                 .iter()
                 .zip(y)
                 .all(|(u, v)| u.is_finite() && u.to_bits() == v.to_bits()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a resident official model, matching cubin and LEANSONIC_GATE_SINGLE_LAYOUT=1"]
+    fn reordered_gate_rejects_row_major_decode_fallbacks() -> Result<(), String> {
+        let model = std::env::var("INKLING_TEST_MODEL").map_err(|e| e.to_string())?;
+        for dp4a in [true, false] {
+            // Disable graph capture so the test actually exercises host dispatch.
+            let mut engine = Inkling2GpuEngine::load_from_dir_with_spec(&model, 512, false, 0)?;
+            let ExpertScales::Nvfp4 { s13, .. } = &mut engine.layers[0].expert_scales else {
+                return Err("test requires NVFP4 layer 0".into());
+            };
+            assert!(s13.kernels.nvfp4_dp4a_up_half_q8.is_some());
+            assert!(s13.kernels.nvfp4_up_situ.is_none());
+            assert!(s13.kernels.nvfp4_dp4a_up_situ.is_none());
+            assert!(s13.kernels.nvfp4_dp4a_up_half.is_none());
+            assert!(s13.kernels.nvfp4_staged_up.is_none());
+            s13.kernels.nvfp4_dp4a_up_half_q8 = None;
+            engine.use_moe_dp4a = dp4a;
+            let error = engine.forward_greedy_token(2).unwrap_err();
+            assert_eq!(
+                error,
+                "row-major NVFP4 gate reader unavailable for these weights"
+            );
+            engine.ctx.sync_compute()?;
         }
         Ok(())
     }
