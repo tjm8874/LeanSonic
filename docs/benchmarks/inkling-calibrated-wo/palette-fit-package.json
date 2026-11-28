@@ -1,0 +1,19 @@
+{
+  "parent_shard_plus_tokenizer_bytes": 19529405662,
+  "package_bytes": 19353438454,
+  "files": {
+    "model-00001-of-00001.safetensors": {
+      "bytes": 19350051960,
+      "sha256": "ef55423427b79348064323d0c9dfd4dc8bf2ea9c1995dbbe4305ad8640c6736d"
+    },
+    "tiktoken/tokenizer.model": {
+      "bytes": 3386494,
+      "sha256": "f170372dd655728909228220d77cf6b8104a59f38a91262a7d2c4027906ec0d8"
+    }
+  },
+  "unchanged_tensor_count": 1220,
+  "changed_w_o_planes": 24,
+  "fitted_codes_changed": 4689933,
+  "train_loss_ratio": 0.9442893419179134,
+  "heldout_train_loss_ratio": 0.9589733136525395
+}
