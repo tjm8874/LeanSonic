@@ -1,0 +1,16 @@
+{
+  "files": {
+    "model-00001-of-00001.safetensors": {
+      "bytes": 13403807650,
+      "sha256": "fb17dbef4604baae896e971067d023bb0f8eed7fe272ece4593f845be184d621"
+    },
+    "tiktoken/tokenizer.model": {
+      "bytes": 3386494,
+      "sha256": "f170372dd655728909228220d77cf6b8104a59f38a91262a7d2c4027906ec0d8"
+    }
+  },
+  "size": 13407194144,
+  "retained_tensors": 951,
+  "changed_codes": 24,
+  "identical_scale_frames": 0
+}
