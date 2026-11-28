@@ -1,0 +1,138 @@
+{
+  "host_cpu": "AMD Ryzen 9 9900X",
+  "gpu": "RTX PRO 5000 72GB",
+  "comparison": "fba276c Q8 loader, same sm_120a cubin and runtime. OS page cache retained; exclude one recorded warmup per format (round 0). Each of five mirrored rounds has four fresh processes. Stop clock at READY 256, then quit.",
+  "means_seconds": {
+    "single": 19.99710869,
+    "blocked": 19.3930809256
+  },
+  "paired_gate": {
+    "mean_speedup_pct": 3.015,
+    "ci95_lo_pct": 2.2577,
+    "ci95_hi_pct": 4.1625,
+    "rounds": 5.0
+  },
+  "passed_1pct_gate": true,
+  "rounds": [
+    {
+      "a1_ms": 19843.888175,
+      "a2_ms": 19987.365459,
+      "b1_ms": 19482.762996,
+      "b2_ms": 19407.951867
+    },
+    {
+      "a1_ms": 20046.965076,
+      "a2_ms": 20006.372245,
+      "b1_ms": 19481.497969,
+      "b2_ms": 19613.375128
+    },
+    {
+      "a1_ms": 20248.262981,
+      "a2_ms": 20027.148606,
+      "b1_ms": 19619.120591,
+      "b2_ms": 19446.740347
+    },
+    {
+      "a1_ms": 19891.823223,
+      "a2_ms": 20382.375527,
+      "b1_ms": 18993.938774,
+      "b2_ms": 19167.456145
+    },
+    {
+      "a1_ms": 19725.429736,
+      "a2_ms": 19811.455872,
+      "b1_ms": 19318.2465,
+      "b2_ms": 19399.718939
+    }
+  ],
+  "samples": {
+    "0-0-single": {
+      "launch_to_ready_ms": 19721.72056,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "0-1-blocked": {
+      "launch_to_ready_ms": 19022.633501,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "1-0-single": {
+      "launch_to_ready_ms": 19843.888175,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "1-1-blocked": {
+      "launch_to_ready_ms": 19482.762996,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "1-2-blocked": {
+      "launch_to_ready_ms": 19407.951867,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "1-3-single": {
+      "launch_to_ready_ms": 19987.365459,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "2-0-blocked": {
+      "launch_to_ready_ms": 19481.497969,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "2-1-single": {
+      "launch_to_ready_ms": 20046.965076,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "2-2-single": {
+      "launch_to_ready_ms": 20006.372245,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "2-3-blocked": {
+      "launch_to_ready_ms": 19613.375128,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "3-0-single": {
+      "launch_to_ready_ms": 20248.262981,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "3-1-blocked": {
+      "launch_to_ready_ms": 19619.120591,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "3-2-blocked": {
+      "launch_to_ready_ms": 19446.740347,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "3-3-single": {
+      "launch_to_ready_ms": 20027.148606,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "4-0-blocked": {
+      "launch_to_ready_ms": 18993.938774,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "4-1-single": {
+      "launch_to_ready_ms": 19891.823223,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "4-2-single": {
+      "launch_to_ready_ms": 20382.375527,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "4-3-blocked": {
+      "launch_to_ready_ms": 19167.456145,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "5-0-single": {
+      "launch_to_ready_ms": 19725.429736,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "5-1-blocked": {
+      "launch_to_ready_ms": 19318.2465,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "5-2-blocked": {
+      "launch_to_ready_ms": 19399.718939,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "5-3-single": {
+      "launch_to_ready_ms": 19811.455872,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    }
+  }
+}
