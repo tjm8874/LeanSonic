@@ -244,6 +244,7 @@ LEANSONIC_CTX=36864 LEANSONIC_BENCH_DECODE_AT=32768 \
 | `LEANSONIC_BENCH_DECODE_AT=<pos>` | `bench` | Jumps decode position to `<pos>` after prefill to benchmark long-context decode latency directly. |
 | `LEANSONIC_EVAL_DUMP=<file.f32>` | `bench` | Writes raw full-vocabulary FP32 logits (`[1 + forced.len(), vocab]`) for offline KLD / `0-ULP` parity audits (pair with `LEANSONIC_EVAL_FORCE=id1,id2,...`). |
 | `LEANSONIC_PREFILL_CHUNK=<64..1024>` | Inkling | Caps or forces the batched prefill chunk width. |
+| `LEANSONIC_GATE_CACHE_MIB=<MiB>` | Inkling | VRAM budget for a second NVFP4 gate/up layout for faster prefill. Default 0. Each plane uses 324 MiB. [Measured trade-offs](docs/benchmarks/inkling-gate-stage-cache/README.md) |
 | `LEANSONIC_KV=<fp16\|int8\|int8-all>` | Inkling | Selects KV cache precision (`int8` auto-activates above `8K` context on `<= 16.5 GiB` GPUs). |
 | `LEANSONIC_DFLASH2_DIR=<dir>` | Inkling `--spec` | Explicit path to the 5-layer `DFlash 2` block-diffusion drafter directory. |
 | `LEANSONIC_CUBIN_PATH` / `LEANSONIC_QWEN38_CUBIN_PATH` | Inkling / Qwen3.8 | Overrides automatic `.cubin` discovery next to the `leansonic` binary. |
@@ -257,13 +258,15 @@ leansonic bench-matrix --weights "$MODEL_DIR" --gpus all --n 5 --out host_result
 # Multi-sequence continuous batching & C=1 == C=N state-isolation verification (Inkling-2-Mini)
 leansonic multiseq --weights "$INKLING_DIR" --tokens synth:256 --seqs 16 --gen 64
 
-# Deterministic factual ("Tokyo") + 16K needle-in-a-haystack ("RAVEN-731") + --spec 0 == --spec 7 0-ULP gate
+# Check Tokyo, 16K retrieval and greedy token IDs with drafting (Inkling K=7, Qwen3.8 K=1)
 leansonic canary --weights "$MODEL_DIR"
 leansonic canary --weights "$INKLING_DIR" --long   # Adds 128K ("MARSH-527" / "CORAL-841") retrieval gate
 
 # Teacher-forced 100-chunk KL-divergence & Perplexity audit against BF16 reference
 leansonic eval-kld --weights "$MODEL_DIR" --ref "$REF_KLD"
 ```
+
+The short canary reports the tested draft depth in `spec_k` and exact greedy token-ID agreement in `spec_token_ids_match`. Both are null if the check was skipped. The legacy `spec7_0ulp` field mirrors the token-ID result.
 
 ### 4. Re-Verify Layer 1 Lean 4 Proofs & Regenerate Headers
 

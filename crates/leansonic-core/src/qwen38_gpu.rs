@@ -12,6 +12,16 @@
 //!   dequantized (`16` heads = `10 KiB`) into a 256-slot pinned host ring, and streamed via `cuMemcpyHtoDAsync_v2`.
 //! - Programmatic Dependent Launch (`PDL`) + 48-Layer `CUDA Graph` capture (`decode_graph` + `prefill_graph`).
 
+#[path = "qwen38_dense_plane.rs"]
+mod dense_plane;
+use dense_plane::Plane;
+#[path = "qwen38_expert_weight.rs"]
+mod expert_weight;
+use expert_weight::ExpertWeight;
+#[path = "qwen38_expert_parameter.rs"]
+mod expert_parameter;
+use expert_parameter::ExpertParameter;
+
 use core::ffi::c_void;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -23,7 +33,8 @@ use crate::cuda_ffi::{
     CUlaunchConfig, CUmodule, CUstream, CapturedGraphExec, CudaContextHandle, DeviceBuf,
     PinnedHostBuf, CU_EVENT_DISABLE_TIMING,
 };
-use crate::safetensors::{MappedTensorRange, ShardedSafeTensors};
+use crate::qwen38_engram::{make_resident, EngramBytes, EngramPolicy};
+use crate::safetensors::ShardedSafeTensors;
 
 const CUDA_HEADER_SRC: &str = include_str!("../../../kernels/include/leansonic_verified.cuh");
 const CUDA_QWEN38_SRC: &str = include_str!("../../../kernels/qwen38_sm120.cu");
@@ -339,13 +350,17 @@ fn advise_willneed_slice(bytes: &[u8]) {
 #[cfg(not(target_os = "linux"))]
 fn advise_willneed_slice(_bytes: &[u8]) {}
 
-struct Q4LinearHostMapped {
+struct MappedEmbedding {
     w: PinnedHostBuf,
     sc: PinnedHostBuf,
-    bi: PinnedHostBuf,
+    bi: Option<PinnedHostBuf>,
 }
 
-impl Q4LinearHostMapped {
+impl MappedEmbedding {
+    fn bias_ptr(&self) -> CUdeviceptr {
+        self.bi.as_ref().map_or(0, |bias| bias.dev_ptr)
+    }
+
     fn from_sharded(
         ctx: &Arc<CudaContextHandle>,
         st: &ShardedSafeTensors,
@@ -353,15 +368,34 @@ impl Q4LinearHostMapped {
         rows: usize,
         cols: usize,
     ) -> Result<Self, String> {
-        let w_tv = st.require(&format!("{prefix}.weight"), "U32", &[rows, cols / 8]);
-        let sc_tv = st.require(&format!("{prefix}.scales"), "BF16", &[rows, cols / 32]);
-        let bi_tv = st.require(&format!("{prefix}.biases"), "BF16", &[rows, cols / 32]);
-        let w = PinnedHostBuf::alloc_uninit(ctx, w_tv.data.len())?;
-        let sc = PinnedHostBuf::alloc_uninit(ctx, sc_tv.data.len())?;
-        let bi = PinnedHostBuf::alloc_uninit(ctx, bi_tv.data.len())?;
-        parallel_copy_into_pinned(w.host_ptr, &[(0, w_tv.data)]);
-        parallel_copy_into_pinned(sc.host_ptr, &[(0, sc_tv.data)]);
-        parallel_copy_into_pinned(bi.host_ptr, &[(0, bi_tv.data)]);
+        let key = format!("{prefix}.weight");
+        let tensor = st.get(&key).ok_or_else(|| format!("missing {key}"))?;
+        let q8 = tensor.dtype != "U32";
+        if !q8 && (tensor.shape != [rows, cols / 8] || tensor.data.len() != rows * cols / 2) {
+            return Err(format!("invalid embedding tensor {key}"));
+        }
+        let pin = |data: &[u8]| -> Result<PinnedHostBuf, String> {
+            let buffer = PinnedHostBuf::alloc_uninit(ctx, data.len())?;
+            parallel_copy_into_pinned(buffer.host_ptr, &[(0, data)]);
+            Ok(buffer)
+        };
+        let w = if q8 {
+            pin(Plane::Codes.read(tensor, rows, cols)?.as_ref())?
+        } else {
+            pin(tensor.data)?
+        };
+        let scale_key = format!("{prefix}.scales");
+        let scales = st
+            .get(&scale_key)
+            .ok_or_else(|| format!("missing {scale_key}"))?;
+        let sc = pin(Plane::Scales.read(scales, rows, cols / 32)?.as_ref())?;
+        let bi = if q8 {
+            None
+        } else {
+            Some(pin(st
+                .require(&format!("{prefix}.biases"), "BF16", &[rows, cols / 32])
+                .data)?)
+        };
         Ok(Self { w, sc, bi })
     }
 }
@@ -429,17 +463,103 @@ impl Q4LinearGpu {
     }
 }
 
+enum DenseProjection {
+    Q4(Q4LinearGpu),
+    Q8 {
+        weights: DeviceBuf,
+        scales: DeviceBuf,
+        rows: i32,
+        cols: i32,
+        kernel: CUfunction,
+        batch_kernel: Option<CUfunction>,
+    },
+}
+
+impl DenseProjection {
+    fn planes(&self) -> (CUdeviceptr, CUdeviceptr, CUdeviceptr) {
+        match self {
+            Self::Q4(m) => (m.w.ptr, m.sc.ptr, m.bi.ptr),
+            Self::Q8 {
+                weights, scales, ..
+            } => (weights.ptr, scales.ptr, 0),
+        }
+    }
+
+    fn load(
+        ctx: &Arc<CudaContextHandle>,
+        st: &ShardedSafeTensors,
+        module: CUmodule,
+        items: &[(&str, usize)],
+        cols: usize,
+    ) -> Result<Self, String> {
+        let mut weights = Vec::with_capacity(items.len());
+        let mut scales = Vec::with_capacity(items.len());
+        for &(prefix, rows) in items {
+            let key = format!("{prefix}.weight");
+            let w = st.get(&key).ok_or_else(|| format!("missing {key}"))?;
+            if w.dtype == "U32" {
+                continue;
+            }
+            let skey = format!("{prefix}.scales");
+            let sc = st.get(&skey).ok_or_else(|| format!("missing {skey}"))?;
+            if !cols.is_multiple_of(32) {
+                return Err(format!("invalid group width for Q8 projection {prefix}"));
+            }
+            weights.push(Plane::Codes.read(w, rows, cols)?);
+            scales.push(Plane::Scales.read(sc, rows, cols / 32)?);
+        }
+        if weights.is_empty() {
+            let linear = if let [(prefix, rows)] = items {
+                Q4LinearGpu::from_sharded(ctx, st, prefix, *rows, cols)?
+            } else {
+                Q4LinearGpu::from_sharded_concat(ctx, st, items, cols)?
+            };
+            return Ok(Self::Q4(linear));
+        }
+        if weights.len() != items.len() {
+            return Err("mixed Q4/Q8 in one fused projection".into());
+        }
+        let upload = |planes: &[std::borrow::Cow<'_, [u8]>]| match planes {
+            [one] => DeviceBuf::from_host_bytes(ctx, one),
+            many => DeviceBuf::from_host_bytes(ctx, &many.concat()),
+        };
+        Ok(Self::Q8 {
+            kernel: module_function(ctx, module, "q38_dense_q8_gemv")?,
+            batch_kernel: optional_module_function(ctx, module, "q38_dense_q8_gemm_b4")?,
+            weights: upload(&weights)?,
+            scales: upload(&scales)?,
+            rows: items.iter().map(|(_, rows)| *rows).sum::<usize>() as i32,
+            cols: cols as i32,
+        })
+    }
+}
+
 struct HyperConnGpu {
     hc_norm: DeviceBuf,
-    down: Q4LinearGpu,
-    up: Q4LinearGpu,
-    inject: Option<Q4LinearGpu>,
+    projections: HyperProjections,
+}
+
+enum HyperProjections {
+    Q4 {
+        down: Q4LinearGpu,
+        up: Q4LinearGpu,
+        inject: Option<Q4LinearGpu>,
+    },
+    Q8 {
+        down_weights: DeviceBuf,
+        down_scales: DeviceBuf,
+        up_weights: DeviceBuf,
+        up_scales: DeviceBuf,
+        rows: i32,
+        down_kernel: CUfunction,
+        up_kernel: CUfunction,
+    },
 }
 
 enum AttentionBranchGpu {
     Gdn {
-        in_all: Q4LinearGpu,
-        out_proj: Q4LinearGpu,
+        in_all: DenseProjection,
+        out_proj: DenseProjection,
         conv_w4: DeviceBuf,
         a_log: DeviceBuf,
         dt_bias: DeviceBuf,
@@ -448,8 +568,8 @@ enum AttentionBranchGpu {
         state_f32: DeviceBuf,
     },
     Qsa {
-        qkv_idx: Q4LinearGpu,
-        o_proj: Q4LinearGpu,
+        qkv_idx: DenseProjection,
+        o_proj: DenseProjection,
         q_norm_w: DeviceBuf,
         k_norm_w: DeviceBuf,
         idx_q_norm_w: DeviceBuf,
@@ -487,7 +607,7 @@ enum SwitchMlpTier {
 }
 
 struct PleParameter {
-    bytes: MappedTensorRange,
+    bytes: EngramBytes,
     dictionary: bool,
 }
 
@@ -516,15 +636,16 @@ impl PleParameter {
             advise_willneed_slice(t.data);
         }
         Ok(Self {
-            bytes: st
-                .tensor_range(name)
-                .ok_or_else(|| format!("missing Engram parameter {name}"))?,
+            bytes: EngramBytes::Mapped(
+                st.tensor_range(name)
+                    .ok_or_else(|| format!("missing Engram parameter {name}"))?,
+            ),
             dictionary,
         })
     }
 
     fn row(&self, st: &ShardedSafeTensors, row: usize) -> Result<[u16; 5], String> {
-        let data = st.bytes_at(&self.bytes);
+        let data = self.bytes.get(st);
         if self.dictionary {
             return crate::qwen38_pack::Frame::open(data, Q38_PLE_SHARD_ROWS as usize * 5)
                 .and_then(|f| f.row5(row))
@@ -541,14 +662,74 @@ impl PleParameter {
     }
 }
 
-struct PleShard {
-    weights: MappedTensorRange,
-    scales: PleParameter,
-    biases: PleParameter,
+#[path = "qwen38_engram_tile.rs"]
+mod engram_tile;
+
+enum PleShard {
+    Planes {
+        weights: EngramBytes,
+        scales: PleParameter,
+        biases: PleParameter,
+    },
+    Tiled(engram_tile::TiledShard),
+}
+
+impl PleShard {
+    fn bytes(&self, st: &ShardedSafeTensors) -> usize {
+        match self {
+            Self::Planes {
+                weights,
+                scales,
+                biases,
+            } => [weights, &scales.bytes, &biases.bytes]
+                .iter()
+                .map(|r| r.get(st).len())
+                .sum(),
+            Self::Tiled(shard) => shard.bytes(st).len(),
+        }
+    }
+
+    fn push_entries<'a>(&'a mut self, out: &mut Vec<&'a mut EngramBytes>) {
+        match self {
+            Self::Planes {
+                weights,
+                scales,
+                biases,
+            } => {
+                out.push(weights);
+                out.push(&mut scales.bytes);
+                out.push(&mut biases.bytes);
+            }
+            Self::Tiled(shard) => out.push(&mut shard.bytes),
+        }
+    }
+
+    fn row<'a>(
+        &'a self,
+        st: &'a ShardedSafeTensors,
+        row: usize,
+    ) -> Result<engram_tile::EngramRow<'a>, String> {
+        match self {
+            Self::Tiled(shard) => shard.row(st, row),
+            Self::Planes {
+                weights,
+                scales,
+                biases,
+            } => {
+                let w = weights
+                    .get(st)
+                    .as_chunks::<80>()
+                    .0
+                    .get(row)
+                    .ok_or_else(|| format!("invalid Engram weight row {row}"))?;
+                Ok((w, scales.row(st, row)?, biases.row(st, row)?))
+            }
+        }
+    }
 }
 
 struct PleGpu {
-    kv_proj: Q4LinearGpu,
+    kv_proj: DenseProjection,
     norm_key: DeviceBuf,
     norm_query: DeviceBuf,
     norm_conv: DeviceBuf,
@@ -566,8 +747,8 @@ struct Qwen38LayerGpu {
     attn: AttentionBranchGpu,
     mlp_hc: HyperConnGpu,
     router_bf16: DeviceBuf,
-    sh_gu_gate: Q4LinearGpu,
-    sh_down: Q4LinearGpu,
+    sh_gu_gate: DenseProjection,
+    sh_down: DenseProjection,
     switch_mlp: SwitchMlpTier,
 }
 
@@ -791,9 +972,9 @@ pub struct Qwen38GpuEngine {
     zero_centered: bool,
     all_layers_z24: bool,
     sharded_mmap: ShardedSafeTensors,
-    embed: Q4LinearHostMapped,
+    embed: MappedEmbedding,
     final_hc: HyperConnGpu,
-    lm_head: Q4LinearGpu,
+    lm_head: DenseProjection,
     inv_freq32: DeviceBuf,
     layers: Vec<Qwen38LayerGpu>,
     pub resident_expert_layers: usize,
@@ -875,6 +1056,31 @@ fn discover_qwen38_cubin() -> Option<PathBuf> {
     None
 }
 
+fn optional_module_function(
+    ctx: &CudaContextHandle,
+    module: CUmodule,
+    name: &str,
+) -> Result<Option<CUfunction>, String> {
+    const CUDA_ERROR_NOT_FOUND: i32 = 500;
+    let symbol = CString::new(name).unwrap();
+    let mut function = core::ptr::null_mut();
+    let status = unsafe { (ctx.api.cuModuleGetFunction)(&mut function, module, symbol.as_ptr()) };
+    if status == CUDA_ERROR_NOT_FOUND {
+        return Ok(None);
+    }
+    check_cu(status, name)?;
+    Ok(Some(function))
+}
+
+fn module_function(
+    ctx: &CudaContextHandle,
+    module: CUmodule,
+    name: &str,
+) -> Result<CUfunction, String> {
+    optional_module_function(ctx, module, name)?
+        .ok_or_else(|| format!("missing CUDA kernel {name}"))
+}
+
 fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, String> {
     let module_image: Vec<u8> = if let Some(cubin_path) = discover_qwen38_cubin() {
         let mut raw = std::fs::read(&cubin_path)
@@ -896,17 +1102,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         )?;
     }
 
-    let get_fn = |name: &str| -> Result<CUfunction, String> {
-        let c = CString::new(name).unwrap();
-        let mut f: CUfunction = core::ptr::null_mut();
-        unsafe {
-            check_cu(
-                (ctx.api.cuModuleGetFunction)(&mut f, module, c.as_ptr()),
-                name,
-            )?;
-        }
-        Ok(f)
-    };
+    let get_fn = |name| module_function(ctx, module, name);
 
     Ok(Qwen38KernelFns {
         _module: module,
@@ -975,8 +1171,9 @@ fn load_bf16_as_f32_buf(
     expected_shape: &[usize],
     add_one: bool,
 ) -> Result<DeviceBuf, String> {
-    let u16s = st.require(name, "BF16", expected_shape).to_u16_vec();
-    let offset = if add_one { 1.0f32 } else { 0.0f32 };
+    let tensor = st.require(name, "BF16", expected_shape);
+    let offset = crate::qwen38_norm::offset(name, tensor.data, add_one);
+    let u16s = tensor.to_u16_vec();
     let f32s: Vec<f32> = u16s.into_iter().map(|u| offset + bf16_to_f32(u)).collect();
     DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&f32s))
 }
@@ -984,6 +1181,7 @@ fn load_bf16_as_f32_buf(
 fn load_hyper_conn(
     ctx: &Arc<CudaContextHandle>,
     st: &ShardedSafeTensors,
+    module: CUmodule,
     prefix: &str,
     zero_centered: bool,
     has_inject: bool,
@@ -995,25 +1193,56 @@ fn load_hyper_conn(
         &[Q38_HC_D],
         zero_centered,
     )?;
-    let down = Q4LinearGpu::from_sharded(
-        ctx,
-        st,
-        &format!("{prefix}.input_mix_weight_down"),
-        Q38_HC_LOW,
-        Q38_HC_D,
-    )?;
-    let up = Q4LinearGpu::from_sharded(
-        ctx,
-        st,
-        &format!("{prefix}.input_mix_weight_up"),
-        Q38_HC_D,
-        Q38_HC_LOW,
-    )?;
+    let down_name = format!("{prefix}.input_mix_weight_down");
+    let up_name = format!("{prefix}.input_mix_weight_up");
+    let inject_name = format!("{prefix}.block_inject_weight");
+    if st
+        .get(&format!("{down_name}.weight"))
+        .is_some_and(|t| matches!(t.dtype, "I8" | "U8"))
+    {
+        let mut lower = vec![(down_name.as_str(), Q38_HC_LOW)];
+        if has_inject {
+            lower.push((inject_name.as_str(), Q38_HC));
+        }
+        let DenseProjection::Q8 {
+            weights: down_weights,
+            scales: down_scales,
+            rows,
+            ..
+        } = DenseProjection::load(ctx, st, module, &lower, Q38_HC_D)?
+        else {
+            return Err(format!(
+                "expected Q8 down and injection matrices for {prefix}"
+            ));
+        };
+        let DenseProjection::Q8 {
+            weights: up_weights,
+            scales: up_scales,
+            ..
+        } = DenseProjection::load(ctx, st, module, &[(&up_name, Q38_HC_D)], Q38_HC_LOW)?
+        else {
+            return Err(format!("expected Q8 up matrix for {prefix}"));
+        };
+        return Ok(HyperConnGpu {
+            hc_norm,
+            projections: HyperProjections::Q8 {
+                down_weights,
+                down_scales,
+                up_weights,
+                up_scales,
+                rows,
+                down_kernel: module_function(ctx, module, "q38_hc_q8_down_inject")?,
+                up_kernel: module_function(ctx, module, "q38_hc_q8_up_mix")?,
+            },
+        });
+    }
+    let down = Q4LinearGpu::from_sharded(ctx, st, &down_name, Q38_HC_LOW, Q38_HC_D)?;
+    let up = Q4LinearGpu::from_sharded(ctx, st, &up_name, Q38_HC_D, Q38_HC_LOW)?;
     let inject = if has_inject {
         Some(Q4LinearGpu::from_sharded(
             ctx,
             st,
-            &format!("{prefix}.block_inject_weight"),
+            &inject_name,
             Q38_HC,
             Q38_HC_D,
         )?)
@@ -1022,9 +1251,7 @@ fn load_hyper_conn(
     };
     Ok(HyperConnGpu {
         hc_norm,
-        down,
-        up,
-        inject,
+        projections: HyperProjections::Q4 { down, up, inject },
     })
 }
 
@@ -1053,7 +1280,7 @@ impl Qwen38GpuEngine {
         let t0 = Instant::now();
         let ctx = CudaContextHandle::init(0)?;
         ctx.bind_current()?;
-        let fns = load_kernel_fns(&ctx)?;
+        let mut fns = load_kernel_fns(&ctx)?;
         let pdl = ctx.api.cuLaunchKernelEx.is_some()
             && std::env::var("LEANSONIC_NO_PDL")
                 .map(|v| v != "1")
@@ -1081,22 +1308,33 @@ impl Qwen38GpuEngine {
 
         // Place `496.6 MiB` `embed_tokens` in GPU-mapped `PinnedHostBuf` (only `1,600 B` read/token!),
         // saving `0.49 GiB` of GDDR7 VRAM so all `48/48` `switch_mlp` slabs fit on `RTX PRO 5000 72GB`!
-        let embed = Q4LinearHostMapped::from_sharded(
+        let embed = MappedEmbedding::from_sharded(
             &ctx,
             &st,
             "language_model.model.embed_tokens",
             Q38_VOCAB,
             Q38_D,
         )?;
+        if embed.bi.is_none() {
+            let kernel = module_function(&ctx, fns._module, "q38_embed_q8_hc4")?;
+            fns.embed_init_hc4 = kernel;
+            fns.embed_init_hc4_batch = kernel;
+        }
         let final_hc = load_hyper_conn(
             &ctx,
             &st,
+            fns._module,
             "language_model.model.hyper_connection_mixer",
             zero_centered,
             false,
         )?;
-        let lm_head =
-            Q4LinearGpu::from_sharded(&ctx, &st, "language_model.lm_head", Q38_VOCAB, Q38_D)?;
+        let lm_head = DenseProjection::load(
+            &ctx,
+            &st,
+            fns._module,
+            &[("language_model.lm_head", Q38_VOCAB)],
+            Q38_D,
+        )?;
 
         let inv_f: Vec<f32> = (0..32)
             .map(|i| 10_000_000.0_f64.powf(-(2.0 * (i as f64)) / 64.0) as f32)
@@ -1150,8 +1388,8 @@ impl Qwen38GpuEngine {
             attn: AttentionBranchGpu,
             mlp_hc: HyperConnGpu,
             router_bf16: DeviceBuf,
-            sh_gu_gate: Q4LinearGpu,
-            sh_down: Q4LinearGpu,
+            sh_gu_gate: DenseProjection,
+            sh_down: DenseProjection,
         }
         let mut partials = Vec::with_capacity(Q38_LAYERS);
         let warm_engram = available_host_ram_bytes() > 40 * 1024 * 1024 * 1024;
@@ -1160,9 +1398,10 @@ impl Qwen38GpuEngine {
             let lp = format!("language_model.model.layers.{l}");
             let ple = if l == 1 {
                 let pp = format!("{lp}.ple");
-                let kv_proj = Q4LinearGpu::from_sharded_concat(
+                let kv_proj = DenseProjection::load(
                     &ctx,
                     &st,
+                    fns._module,
                     &[
                         (&format!("{pp}.key_proj"), Q38_HC_D),
                         (&format!("{pp}.value_proj"), Q38_D),
@@ -1229,15 +1468,40 @@ impl Qwen38GpuEngine {
                 let mut shards = Vec::with_capacity(Q38_PLE_SHARDS);
                 for s in 0..Q38_PLE_SHARDS {
                     let sp = format!("{pp}.ple_embedding.ngram_embedding.shard_{s}");
+                    let tiled = format!("{sp}.q38tile4");
+                    if st.get(&tiled).is_some() {
+                        for suffix in [
+                            "weight",
+                            "scales",
+                            "biases",
+                            "scales.q38dict1",
+                            "biases.q38dict1",
+                        ] {
+                            if st.get(&format!("{sp}.{suffix}")).is_some() {
+                                return Err(format!("ambiguous Engram layout: {sp}"));
+                            }
+                        }
+                        let shard = engram_tile::TiledShard::open(
+                            &st,
+                            &tiled,
+                            Q38_PLE_SHARD_ROWS as usize,
+                        )?;
+                        if warm_engram {
+                            advise_willneed_slice(shard.bytes(&st));
+                        }
+                        shards.push(PleShard::Tiled(shard));
+                        continue;
+                    }
                     let key = format!("{sp}.weight");
                     let w_tv = st.require(&key, "U32", &[2_500_012, 20]);
                     if warm_engram {
                         advise_willneed_slice(w_tv.data);
                     }
-                    shards.push(PleShard {
-                        weights: st
-                            .tensor_range(&key)
-                            .ok_or_else(|| format!("missing Engram weights {key}"))?,
+                    shards.push(PleShard::Planes {
+                        weights: EngramBytes::Mapped(
+                            st.tensor_range(&key)
+                                .ok_or_else(|| format!("missing Engram weights {key}"))?,
+                        ),
                         scales: PleParameter::open(&st, &format!("{sp}.scales"), warm_engram)?,
                         biases: PleParameter::open(&st, &format!("{sp}.biases"), warm_engram)?,
                     });
@@ -1261,6 +1525,7 @@ impl Qwen38GpuEngine {
             let attn_hc = load_hyper_conn(
                 &ctx,
                 &st,
+                fns._module,
                 &format!("{lp}.attn_hyper_connection"),
                 zero_centered,
                 true,
@@ -1268,6 +1533,7 @@ impl Qwen38GpuEngine {
             let mlp_hc = load_hyper_conn(
                 &ctx,
                 &st,
+                fns._module,
                 &format!("{lp}.mlp_hyper_connection"),
                 zero_centered,
                 true,
@@ -1275,9 +1541,10 @@ impl Qwen38GpuEngine {
 
             let attn = if (l + 1) % 4 != 0 {
                 let ap = format!("{lp}.linear_attn");
-                let in_all = Q4LinearGpu::from_sharded_concat(
+                let in_all = DenseProjection::load(
                     &ctx,
                     &st,
+                    fns._module,
                     &[
                         (&format!("{ap}.in_proj_qkv"), 10_240),
                         (&format!("{ap}.in_proj_z"), 6_144),
@@ -1286,8 +1553,13 @@ impl Qwen38GpuEngine {
                     ],
                     Q38_D,
                 )?;
-                let out_proj =
-                    Q4LinearGpu::from_sharded(&ctx, &st, &format!("{ap}.out_proj"), Q38_D, 6_144)?;
+                let out_proj = DenseProjection::load(
+                    &ctx,
+                    &st,
+                    fns._module,
+                    &[(&format!("{ap}.out_proj"), Q38_D)],
+                    6_144,
+                )?;
                 let conv_w4 = load_bf16_as_f32_buf(
                     &ctx,
                     &st,
@@ -1314,9 +1586,10 @@ impl Qwen38GpuEngine {
                 }
             } else {
                 let sp = format!("{lp}.self_attn");
-                let qkv_idx = Q4LinearGpu::from_sharded_concat(
+                let qkv_idx = DenseProjection::load(
                     &ctx,
                     &st,
+                    fns._module,
                     &[
                         (&format!("{sp}.q_proj"), 12_288),
                         (&format!("{sp}.k_proj"), 512),
@@ -1325,8 +1598,13 @@ impl Qwen38GpuEngine {
                     ],
                     Q38_D,
                 )?;
-                let o_proj =
-                    Q4LinearGpu::from_sharded(&ctx, &st, &format!("{sp}.o_proj"), Q38_D, 6_144)?;
+                let o_proj = DenseProjection::load(
+                    &ctx,
+                    &st,
+                    fns._module,
+                    &[(&format!("{sp}.o_proj"), Q38_D)],
+                    6_144,
+                )?;
                 let q_norm_w = load_bf16_as_f32_buf(
                     &ctx,
                     &st,
@@ -1375,9 +1653,10 @@ impl Qwen38GpuEngine {
 
             let router_tv = st.require(&format!("{lp}.mlp.gate.weight"), "BF16", &[Q38_EXP, Q38_D]);
             let router_bf16 = DeviceBuf::from_host_bytes(&ctx, router_tv.data)?;
-            let sh_gu_gate = Q4LinearGpu::from_sharded_concat(
+            let sh_gu_gate = DenseProjection::load(
                 &ctx,
                 &st,
+                fns._module,
                 &[
                     (&format!("{lp}.mlp.shared_expert.gate_proj"), Q38_MOE_FF),
                     (&format!("{lp}.mlp.shared_expert.up_proj"), Q38_MOE_FF),
@@ -1385,14 +1664,19 @@ impl Qwen38GpuEngine {
                 ],
                 Q38_D,
             )?;
-            let sh_down = Q4LinearGpu::from_sharded(
+            let sh_down = DenseProjection::load(
                 &ctx,
                 &st,
-                &format!("{lp}.mlp.shared_expert.down_proj"),
-                Q38_D,
+                fns._module,
+                &[(&format!("{lp}.mlp.shared_expert.down_proj"), Q38_D)],
                 Q38_MOE_FF,
             )?;
 
+            if matches!(sh_gu_gate, DenseProjection::Q8 { .. })
+                || matches!(sh_down, DenseProjection::Q8 { .. })
+            {
+                module_function(&ctx, fns._module, "q38_shared_q8_projection")?;
+            }
             partials.push(PartialLayer {
                 ple,
                 attn_hc,
@@ -1447,15 +1731,21 @@ impl Qwen38GpuEngine {
 
         for (l, part) in partials.into_iter().enumerate() {
             let swp = format!("language_model.model.layers.{l}.mlp.switch_mlp");
-            let gw = st.require(&format!("{swp}.gate_proj.weight"), "U32", &[512, 640, 320]);
-            let gsc = st.require(&format!("{swp}.gate_proj.scales"), "BF16", &[512, 640, 80]);
-            let gbi = st.require(&format!("{swp}.gate_proj.biases"), "BF16", &[512, 640, 80]);
-            let uw = st.require(&format!("{swp}.up_proj.weight"), "U32", &[512, 640, 320]);
-            let usc = st.require(&format!("{swp}.up_proj.scales"), "BF16", &[512, 640, 80]);
-            let ubi = st.require(&format!("{swp}.up_proj.biases"), "BF16", &[512, 640, 80]);
-            let dw = st.require(&format!("{swp}.down_proj.weight"), "U32", &[512, 2560, 80]);
-            let dsc = st.require(&format!("{swp}.down_proj.scales"), "BF16", &[512, 2560, 20]);
-            let dbi = st.require(&format!("{swp}.down_proj.biases"), "BF16", &[512, 2560, 20]);
+            let gw = ExpertWeight::open(&st, &format!("{swp}.gate_proj.weight"), &[512, 640, 320])?;
+            let gsc =
+                ExpertParameter::open(&st, &format!("{swp}.gate_proj.scales"), &[512, 640, 80])?;
+            let gbi =
+                ExpertParameter::open(&st, &format!("{swp}.gate_proj.biases"), &[512, 640, 80])?;
+            let uw = ExpertWeight::open(&st, &format!("{swp}.up_proj.weight"), &[512, 640, 320])?;
+            let usc =
+                ExpertParameter::open(&st, &format!("{swp}.up_proj.scales"), &[512, 640, 80])?;
+            let ubi =
+                ExpertParameter::open(&st, &format!("{swp}.up_proj.biases"), &[512, 640, 80])?;
+            let dw = ExpertWeight::open(&st, &format!("{swp}.down_proj.weight"), &[512, 2560, 80])?;
+            let dsc =
+                ExpertParameter::open(&st, &format!("{swp}.down_proj.scales"), &[512, 2560, 20])?;
+            let dbi =
+                ExpertParameter::open(&st, &format!("{swp}.down_proj.biases"), &[512, 2560, 20])?;
 
             if let Some(LayerExpertPlan::Mixed(mask)) = mixed_plan.as_ref().map(|mp| &mp.layers[l])
             {
@@ -1464,11 +1754,7 @@ impl Qwen38GpuEngine {
                     &ctx,
                     mask,
                     l,
-                    [
-                        [gw.data, gsc.data, gbi.data],
-                        [uw.data, usc.data, ubi.data],
-                        [dw.data, dsc.data, dbi.data],
-                    ],
+                    [(gw, gsc, gbi), (uw, usc, ubi), (dw, dsc, dbi)],
                     &mut z24_lo_scratch,
                     &mut z24_hi_scratch,
                 )?;
@@ -1497,9 +1783,15 @@ impl Qwen38GpuEngine {
                     > host_ram_reserve_bytes.saturating_add(SW_Z24_LAYER_BYTES);
 
             let switch_mlp = if want_vram || want_pinned {
+                let gsc = gsc.bytes(0, SW_GROUPS_PER_PROJ * 2)?;
+                let gbi = gbi.bytes(0, SW_GROUPS_PER_PROJ * 2)?;
+                let usc = usc.bytes(0, SW_GROUPS_PER_PROJ * 2)?;
+                let ubi = ubi.bytes(0, SW_GROUPS_PER_PROJ * 2)?;
+                let dsc = dsc.bytes(0, SW_GROUPS_PER_PROJ * 2)?;
+                let dbi = dbi.bytes(0, SW_GROUPS_PER_PROJ * 2)?;
                 // Attempt `0-ULP` lossless `24-bit` (`Z24`) packing first (`1,425 MiB` vs `1,500 MiB`).
                 let z24_gate = if !disable_z24 {
-                    pack_z24_sb_slice(gsc.data, gbi.data, &mut z24_lo_scratch, &mut z24_hi_scratch)
+                    pack_z24_sb_slice(&gsc, &gbi, &mut z24_lo_scratch, &mut z24_hi_scratch)
                 } else {
                     None
                 };
@@ -1507,29 +1799,25 @@ impl Qwen38GpuEngine {
                 if let Some((g_sc_m1, g_bi_m1)) = z24_gate {
                     if want_vram {
                         let slab = DeviceBuf::alloc_uninit(&ctx, SW_Z24_LAYER_BYTES)?;
-                        slab.copy_from_host_at(ZOFF_GATE_W, gw.data)?;
+                        slab.copy_from_host_at(ZOFF_GATE_W, &gw.whole()?)?;
                         slab.copy_from_host_at(ZOFF_GATE_LO, u32_slice_bytes(&z24_lo_scratch))?;
                         slab.copy_from_host_at(ZOFF_GATE_HI, u32_slice_bytes(&z24_hi_scratch))?;
 
-                        let (u_sc_m1, u_bi_m1) = pack_z24_sb_slice(
-                            usc.data,
-                            ubi.data,
-                            &mut z24_lo_scratch,
-                            &mut z24_hi_scratch,
-                        )
-                        .ok_or_else(|| format!("layer {l} up_proj exceeded Z24 exponent span"))?;
-                        slab.copy_from_host_at(ZOFF_UP_W, uw.data)?;
+                        let (u_sc_m1, u_bi_m1) =
+                            pack_z24_sb_slice(&usc, &ubi, &mut z24_lo_scratch, &mut z24_hi_scratch)
+                                .ok_or_else(|| {
+                                    format!("layer {l} up_proj exceeded Z24 exponent span")
+                                })?;
+                        slab.copy_from_host_at(ZOFF_UP_W, &uw.whole()?)?;
                         slab.copy_from_host_at(ZOFF_UP_LO, u32_slice_bytes(&z24_lo_scratch))?;
                         slab.copy_from_host_at(ZOFF_UP_HI, u32_slice_bytes(&z24_hi_scratch))?;
 
-                        let (d_sc_m1, d_bi_m1) = pack_z24_sb_slice(
-                            dsc.data,
-                            dbi.data,
-                            &mut z24_lo_scratch,
-                            &mut z24_hi_scratch,
-                        )
-                        .ok_or_else(|| format!("layer {l} down_proj exceeded Z24 exponent span"))?;
-                        slab.copy_from_host_at(ZOFF_DOWN_W, dw.data)?;
+                        let (d_sc_m1, d_bi_m1) =
+                            pack_z24_sb_slice(&dsc, &dbi, &mut z24_lo_scratch, &mut z24_hi_scratch)
+                                .ok_or_else(|| {
+                                    format!("layer {l} down_proj exceeded Z24 exponent span")
+                                })?;
+                        slab.copy_from_host_at(ZOFF_DOWN_W, &dw.whole()?)?;
                         slab.copy_from_host_at(ZOFF_DOWN_LO, u32_slice_bytes(&z24_lo_scratch))?;
                         slab.copy_from_host_at(ZOFF_DOWN_HI, u32_slice_bytes(&z24_hi_scratch))?;
 
@@ -1551,37 +1839,33 @@ impl Qwen38GpuEngine {
                         parallel_copy_into_pinned(
                             slab.host_ptr,
                             &[
-                                (ZOFF_GATE_W, gw.data),
+                                (ZOFF_GATE_W, &gw.whole()?),
                                 (ZOFF_GATE_LO, u32_slice_bytes(&z24_lo_scratch)),
                                 (ZOFF_GATE_HI, u32_slice_bytes(&z24_hi_scratch)),
                             ],
                         );
-                        let (u_sc_m1, u_bi_m1) = pack_z24_sb_slice(
-                            usc.data,
-                            ubi.data,
-                            &mut z24_lo_scratch,
-                            &mut z24_hi_scratch,
-                        )
-                        .ok_or_else(|| format!("layer {l} up_proj exceeded Z24 exponent span"))?;
+                        let (u_sc_m1, u_bi_m1) =
+                            pack_z24_sb_slice(&usc, &ubi, &mut z24_lo_scratch, &mut z24_hi_scratch)
+                                .ok_or_else(|| {
+                                    format!("layer {l} up_proj exceeded Z24 exponent span")
+                                })?;
                         parallel_copy_into_pinned(
                             slab.host_ptr,
                             &[
-                                (ZOFF_UP_W, uw.data),
+                                (ZOFF_UP_W, &uw.whole()?),
                                 (ZOFF_UP_LO, u32_slice_bytes(&z24_lo_scratch)),
                                 (ZOFF_UP_HI, u32_slice_bytes(&z24_hi_scratch)),
                             ],
                         );
-                        let (d_sc_m1, d_bi_m1) = pack_z24_sb_slice(
-                            dsc.data,
-                            dbi.data,
-                            &mut z24_lo_scratch,
-                            &mut z24_hi_scratch,
-                        )
-                        .ok_or_else(|| format!("layer {l} down_proj exceeded Z24 exponent span"))?;
+                        let (d_sc_m1, d_bi_m1) =
+                            pack_z24_sb_slice(&dsc, &dbi, &mut z24_lo_scratch, &mut z24_hi_scratch)
+                                .ok_or_else(|| {
+                                    format!("layer {l} down_proj exceeded Z24 exponent span")
+                                })?;
                         parallel_copy_into_pinned(
                             slab.host_ptr,
                             &[
-                                (ZOFF_DOWN_W, dw.data),
+                                (ZOFF_DOWN_W, &dw.whole()?),
                                 (ZOFF_DOWN_LO, u32_slice_bytes(&z24_lo_scratch)),
                                 (ZOFF_DOWN_HI, u32_slice_bytes(&z24_hi_scratch)),
                             ],
@@ -1602,15 +1886,15 @@ impl Qwen38GpuEngine {
                     }
                 } else {
                     let slices: [(usize, &[u8]); 9] = [
-                        (OFF_GATE_W, gw.data),
-                        (OFF_GATE_SC, gsc.data),
-                        (OFF_GATE_BI, gbi.data),
-                        (OFF_UP_W, uw.data),
-                        (OFF_UP_SC, usc.data),
-                        (OFF_UP_BI, ubi.data),
-                        (OFF_DOWN_W, dw.data),
-                        (OFF_DOWN_SC, dsc.data),
-                        (OFF_DOWN_BI, dbi.data),
+                        (OFF_GATE_W, &gw.whole()?),
+                        (OFF_GATE_SC, &gsc),
+                        (OFF_GATE_BI, &gbi),
+                        (OFF_UP_W, &uw.whole()?),
+                        (OFF_UP_SC, &usc),
+                        (OFF_UP_BI, &ubi),
+                        (OFF_DOWN_W, &dw.whole()?),
+                        (OFF_DOWN_SC, &dsc),
+                        (OFF_DOWN_BI, &dbi),
                     ];
                     if resident_expert_layers < max_vram_layers
                         && free_vram > vram_reserve_bytes.saturating_add(SW_LAYER_BYTES)
@@ -1736,13 +2020,46 @@ impl Qwen38GpuEngine {
             .iter()
             .filter_map(|layer| layer.ple.as_ref())
             .flat_map(|ple| &ple.shards)
-            .flat_map(|s| [&s.weights, &s.scales.bytes, &s.biases.bytes])
-            .map(|range| engine.sharded_mmap.bytes_at(range).len())
+            .map(|s| s.bytes(&engine.sharded_mmap))
             .sum();
+        let engram_policy = EngramPolicy::choose(
+            std::env::var("LEANSONIC_Q38_ENGRAM").ok().as_deref(),
+            engram_bytes,
+            available_host_ram_bytes(),
+        );
+        if engram_policy == EngramPolicy::Resident {
+            let t_copy = Instant::now();
+            let Qwen38GpuEngine {
+                layers,
+                sharded_mmap,
+                ..
+            } = &mut engine;
+            let mut entries: Vec<&mut EngramBytes> = Vec::new();
+            for shard in layers
+                .iter_mut()
+                .filter_map(|layer| layer.ple.as_mut())
+                .flat_map(|ple| ple.shards.iter_mut())
+            {
+                shard.push_entries(&mut entries);
+            }
+            let threads = std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .min(16);
+            make_resident(sharded_mmap, &mut entries, threads);
+            eprintln!(
+                "[Qwen38GpuEngine] Engram copied to host memory in {:.2}s (LEANSONIC_Q38_ENGRAM=mmap keeps the file mapping)",
+                t_copy.elapsed().as_secs_f64()
+            );
+        }
+        let engram_kind = if engram_policy == EngramPolicy::Resident {
+            "Resident"
+        } else {
+            "Async"
+        };
         let engram_gib = engram_bytes as f64 / (1u64 << 30) as f64;
         let load_s = t0.elapsed().as_secs_f64();
         eprintln!(
-            "[Qwen38GpuEngine] Loaded {} ({} shards, zero_norm={}, pdl={}, z24={}/48, graph={}) on {} in {:.2}s | Experts: {}/48 VRAM + {}/48 CalibratedMixed ({}/24576 hot VRAM) + {}/48 HostPinned + {}/48 MmapCompact + {engram_gib:.1}GiB Async Engram",
+            "[Qwen38GpuEngine] Loaded {} ({} shards, zero_norm={}, pdl={}, z24={}/48, graph={}) on {} in {:.2}s | Experts: {}/48 VRAM + {}/48 CalibratedMixed ({}/24576 hot VRAM) + {}/48 HostPinned + {}/48 MmapCompact + {engram_gib:.1}GiB {engram_kind} Engram",
             dir.display(),
             engine.sharded_mmap.num_shards(),
             zero_centered,
@@ -1777,8 +2094,8 @@ impl Qwen38GpuEngine {
     }
 
     /// Elastically expands QSA KV caches when sequence length crosses `self.kv_cap`.
-    /// If VRAM is tight at `32K–128K` context, automatically demotes trailing `Vram` expert slabs
-    /// to `HostPinned` so ultra-long contexts never OOM.
+    /// Under pressure, move fully resident expert layers and then hot mixed-layer slabs
+    /// into mapped host memory to make room for the larger cache.
     fn ensure_kv_capacity(&mut self, needed_tokens: usize) -> Result<(), String> {
         if needed_tokens <= self.kv_cap {
             return Ok(());
@@ -1813,29 +2130,21 @@ impl Qwen38GpuEngine {
             else {
                 break;
             };
-            let old_tier = core::mem::replace(
-                &mut self.layers[demote_idx].switch_mlp,
-                SwitchMlpTier::MmapCompact {
-                    layer_idx: demote_idx,
-                },
-            );
-            if let SwitchMlpTier::Vram { buf, z24 } = old_tier {
-                let pinned = PinnedHostBuf::alloc_uninit(&self.ctx, buf.byte_len)?;
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoH_v2)(
-                            pinned.host_ptr.cast(),
-                            buf.ptr,
-                            buf.byte_len,
-                        ),
-                        "DtoH(demote switch_mlp)",
-                    )?;
+            self.pin_full_expert_layer(demote_idx)?;
+            (free_vram, _) = self.ctx.mem_info()?;
+        }
+        if free_vram < extra_vram_needed {
+            for layer in self.layers.iter_mut().rev() {
+                if let SwitchMlpTier::Mixed(mixed) = &mut layer.switch_mlp {
+                    let moved = mixed.pin_hot_experts(&self.ctx)?;
+                    if moved > 0 {
+                        self.hot_resident_experts -= moved;
+                        (free_vram, _) = self.ctx.mem_info()?;
+                        if free_vram >= extra_vram_needed {
+                            break;
+                        }
+                    }
                 }
-                drop(buf);
-                self.layers[demote_idx].switch_mlp = SwitchMlpTier::HostPinned { buf: pinned, z24 };
-                self.resident_expert_layers -= 1;
-                self.pinned_expert_layers += 1;
-                (free_vram, _) = self.ctx.mem_info()?;
             }
         }
 
@@ -1966,7 +2275,8 @@ impl Qwen38GpuEngine {
         self.ensure_kv_capacity(target_cap)?;
         self.host_pos = pos;
         let pos_i32 = pos as i32;
-        self.d_pos.copy_from_host_bytes(&pos_i32.to_le_bytes())
+        self.d_pos
+            .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())
     }
 
     // ------------------------------------------------------------------------
@@ -2025,26 +2335,21 @@ impl Qwen38GpuEngine {
         }
     }
 
-    /// Shared Q4 embedding table device pointers `(w_u128, sc_u32, bi_u32)` (`[248320, 2560]`).
+    /// Embedding planes. A zero bias denotes signed Q8 codes and group-32 BF16 scales.
     #[inline]
     pub fn embed_ptrs(&self) -> (CUdeviceptr, CUdeviceptr, CUdeviceptr) {
         (
             self.embed.w.dev_ptr,
             self.embed.sc.dev_ptr,
-            self.embed.bi.dev_ptr,
+            self.embed.bias_ptr(),
         )
     }
 
-    /// Shared Q4 `lm_head` device pointers `(w_u128, sc_u32, bi_u32, rows, cols)` (`[248320, 2560]`).
+    /// Head planes and shape. A zero bias denotes signed Q8 codes and group-32 BF16 scales.
     #[inline]
     pub fn lm_head_ptrs(&self) -> (CUdeviceptr, CUdeviceptr, CUdeviceptr, i32, i32) {
-        (
-            self.lm_head.w.ptr,
-            self.lm_head.sc.ptr,
-            self.lm_head.bi.ptr,
-            self.lm_head.rows,
-            self.lm_head.cols,
-        )
+        let (w, sc, bi) = self.lm_head.planes();
+        (w, sc, bi, Q38_VOCAB as i32, Q38_D as i32)
     }
 
     #[inline]
@@ -2055,6 +2360,30 @@ impl Qwen38GpuEngine {
     #[inline]
     pub fn ple_tail_state(&self) -> (i64, i64) {
         (self.ple_prev2, self.ple_prev1)
+    }
+
+    fn pin_full_expert_layer(&mut self, index: usize) -> Result<(), String> {
+        let tier = &mut self.layers[index].switch_mlp;
+        let SwitchMlpTier::Vram { buf, z24 } = tier else {
+            return Err(format!("expert layer {index} is not fully resident"));
+        };
+        let pinned = PinnedHostBuf::alloc_uninit(&self.ctx, buf.byte_len)?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(pinned.host_ptr.cast(), buf.ptr, buf.byte_len),
+                "DtoH(demote full expert layer)",
+            )?;
+        }
+        if z24.is_some() {
+            self.hot_resident_experts -= Q38_EXP;
+        }
+        *tier = SwitchMlpTier::HostPinned {
+            buf: pinned,
+            z24: *z24,
+        };
+        self.resident_expert_layers -= 1;
+        self.pinned_expert_layers += 1;
+        Ok(())
     }
 
     /// Frees ~`1,425 MiB` of GDDR7 VRAM by demoting one trailing `Vram` expert slab to `HostPinned`,
@@ -2076,25 +2405,7 @@ impl Qwen38GpuEngine {
         self.decode_graph = None;
         self.prefill_graph = None;
 
-        let old_tier = core::mem::replace(
-            &mut self.layers[demote_idx].switch_mlp,
-            SwitchMlpTier::MmapCompact {
-                layer_idx: demote_idx,
-            },
-        );
-        if let SwitchMlpTier::Vram { buf, z24 } = old_tier {
-            let pinned = PinnedHostBuf::alloc_uninit(&self.ctx, buf.byte_len)?;
-            unsafe {
-                check_cu(
-                    (self.ctx.api.cuMemcpyDtoH_v2)(pinned.host_ptr.cast(), buf.ptr, buf.byte_len),
-                    "DtoH(demote layer for MTP)",
-                )?;
-            }
-            drop(buf);
-            self.layers[demote_idx].switch_mlp = SwitchMlpTier::HostPinned { buf: pinned, z24 };
-            self.resident_expert_layers -= 1;
-            self.pinned_expert_layers += 1;
-        }
+        self.pin_full_expert_layer(demote_idx)?;
         if self.enable_cuda_graph && self.compact_expert_layers == 0 {
             self.decode_graph = Some(CapturedGraphExec::capture(&self.ctx, |stream| {
                 self.enqueue_all_48_layers(stream, true, false)
@@ -2238,7 +2549,8 @@ impl Qwen38GpuEngine {
                 }
             }
         }
-        self.d_pos.copy_from_host_bytes(&pos_i32.to_le_bytes())
+        self.d_pos
+            .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())
     }
 
     fn ensure_batch_buffers(&mut self) -> Result<(), String> {
@@ -2364,7 +2676,8 @@ impl Qwen38GpuEngine {
         self.ple_prev2 = p2;
         self.ple_prev1 = p1;
         let pos_i32 = new_pos as i32;
-        self.d_pos.copy_from_host_bytes(&pos_i32.to_le_bytes())
+        self.d_pos
+            .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())
     }
 
     #[inline]
@@ -2624,15 +2937,7 @@ impl Qwen38GpuEngine {
             let shard_idx = (gid / Q38_PLE_SHARD_ROWS) as usize;
             let row_idx = (gid % Q38_PLE_SHARD_ROWS) as usize;
             let sp = &ple.shards[shard_idx];
-            let w_row = self
-                .sharded_mmap
-                .bytes_at(&sp.weights)
-                .as_chunks::<80>()
-                .0
-                .get(row_idx)
-                .ok_or_else(|| format!("invalid Engram weight row {row_idx}"))?;
-            let scales = sp.scales.row(&self.sharded_mmap, row_idx)?;
-            let biases = sp.biases.row(&self.sharded_mmap, row_idx)?;
+            let (w_row, scales, biases) = sp.row(&self.sharded_mmap, row_idx)?;
             let out_h = &mut dst_f32[h * 160..(h + 1) * 160];
 
             for g in 0..5usize {
@@ -2650,6 +2955,53 @@ impl Qwen38GpuEngine {
             }
         }
         Ok(slot_ptr.cast_const())
+    }
+
+    fn launch_dense_projection(
+        &self,
+        stream: CUstream,
+        matrix: &DenseProjection,
+        mut input: CUdeviceptr,
+        mut output: CUdeviceptr,
+        batch: usize,
+    ) -> Result<(), String> {
+        match matrix {
+            DenseProjection::Q4(linear) => {
+                self.launch_q4_gemm_b8(stream, linear, input, output, batch, 0)
+            }
+            DenseProjection::Q8 {
+                weights,
+                scales,
+                rows,
+                cols,
+                kernel,
+                batch_kernel,
+            } => {
+                let (mut wp, mut sp, mut nr, mut nc) = (weights.ptr, scales.ptr, *rows, *cols);
+                // Older Q8 cubins use the single-token kernel across the grid.
+                if let (2.., Some(batch_kernel)) = (batch, batch_kernel) {
+                    let mut count = batch as i32;
+                    let mut args = kargs![wp, sp, input, output, nr, nc, count];
+                    return self.launch_kern(
+                        stream,
+                        *batch_kernel,
+                        ((nr as u32).div_ceil(8), (batch as u32).div_ceil(4)),
+                        256,
+                        &mut args,
+                        "q38_dense_q8_gemm_b4",
+                    );
+                }
+                let mut args = kargs![wp, sp, input, output, nr, nc];
+                self.launch_kern(
+                    stream,
+                    *kernel,
+                    ((nr as u32).div_ceil(8), batch as u32),
+                    256,
+                    &mut args,
+                    "q38_dense_q8_gemv",
+                )
+            }
+        }
     }
 
     fn launch_q4_gemv(
@@ -2711,35 +3063,14 @@ impl Qwen38GpuEngine {
             "q38_hc_norm4",
         )?;
 
-        let (mut dw_p, mut dsc_p, mut dbi_p) = (hc.down.w.ptr, hc.down.sc.ptr, hc.down.bi.ptr);
-        let (mut iw_p, mut isc_p, mut ibi_p, mut has_inj) = if let Some(inj) = &hc.inject {
-            (inj.w.ptr, inj.sc.ptr, inj.bi.ptr, 1i32)
-        } else {
-            (0u64, 0u64, 0u64, 0i32)
-        };
-        let (mut low_p, mut inj4_p) = (self.d_hc_low.ptr, self.d_hc_inj4.ptr);
-        let grid_di = if has_inj == 1 { 81u32 } else { 80u32 };
-        let mut p_di =
-            kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, normed, low_p, inj4_p, has_inj];
-        self.launch_kern(
+        self.launch_hc_projections(
             stream,
-            self.fns.hc_down_inj_10k,
-            (grid_di, 1),
-            256,
-            &mut p_di,
-            "q38_hc_down_inj_10k",
-        )?;
-
-        let (mut uw_p, mut usc_p, mut ubi_p, mut mixed) =
-            (hc.up.w.ptr, hc.up.sc.ptr, hc.up.bi.ptr, self.d_mixed.ptr);
-        let mut p_um = kargs![uw_p, usc_p, ubi_p, low_p, normed, mixed];
-        self.launch_kern(
-            stream,
-            self.fns.hc_up_mix4,
-            (320, 1),
-            256,
-            &mut p_um,
-            "q38_hc_up_mix4",
+            hc,
+            normed,
+            self.d_hc_low.ptr,
+            self.d_hc_inj4.ptr,
+            self.d_mixed.ptr,
+            1,
         )
     }
 
@@ -2781,98 +3112,107 @@ impl Qwen38GpuEngine {
         }
 
         let swp = format!("language_model.model.layers.{layer_idx}.mlp.switch_mlp");
-        let gw = self
-            .sharded_mmap
-            .get(&format!("{swp}.gate_proj.weight"))
-            .unwrap()
-            .data;
-        let gsc = self
-            .sharded_mmap
-            .get(&format!("{swp}.gate_proj.scales"))
-            .unwrap()
-            .data;
-        let gbi = self
-            .sharded_mmap
-            .get(&format!("{swp}.gate_proj.biases"))
-            .unwrap()
-            .data;
-        let uw = self
-            .sharded_mmap
-            .get(&format!("{swp}.up_proj.weight"))
-            .unwrap()
-            .data;
-        let usc = self
-            .sharded_mmap
-            .get(&format!("{swp}.up_proj.scales"))
-            .unwrap()
-            .data;
-        let ubi = self
-            .sharded_mmap
-            .get(&format!("{swp}.up_proj.biases"))
-            .unwrap()
-            .data;
-        let dw = self
-            .sharded_mmap
-            .get(&format!("{swp}.down_proj.weight"))
-            .unwrap()
-            .data;
-        let dsc = self
-            .sharded_mmap
-            .get(&format!("{swp}.down_proj.scales"))
-            .unwrap()
-            .data;
-        let dbi = self
-            .sharded_mmap
-            .get(&format!("{swp}.down_proj.biases"))
-            .unwrap()
-            .data;
+        let gw = ExpertWeight::open(
+            &self.sharded_mmap,
+            &format!("{swp}.gate_proj.weight"),
+            &[512, 640, 320],
+        )?;
+        let gsc = ExpertParameter::open(
+            &self.sharded_mmap,
+            &format!("{swp}.gate_proj.scales"),
+            &[512, 640, 80],
+        )?;
+        let gbi = ExpertParameter::open(
+            &self.sharded_mmap,
+            &format!("{swp}.gate_proj.biases"),
+            &[512, 640, 80],
+        )?;
+        let uw = ExpertWeight::open(
+            &self.sharded_mmap,
+            &format!("{swp}.up_proj.weight"),
+            &[512, 640, 320],
+        )?;
+        let usc = ExpertParameter::open(
+            &self.sharded_mmap,
+            &format!("{swp}.up_proj.scales"),
+            &[512, 640, 80],
+        )?;
+        let ubi = ExpertParameter::open(
+            &self.sharded_mmap,
+            &format!("{swp}.up_proj.biases"),
+            &[512, 640, 80],
+        )?;
+        let dw = ExpertWeight::open(
+            &self.sharded_mmap,
+            &format!("{swp}.down_proj.weight"),
+            &[512, 2560, 80],
+        )?;
+        let dsc = ExpertParameter::open(
+            &self.sharded_mmap,
+            &format!("{swp}.down_proj.scales"),
+            &[512, 2560, 20],
+        )?;
+        let dbi = ExpertParameter::open(
+            &self.sharded_mmap,
+            &format!("{swp}.down_proj.biases"),
+            &[512, 2560, 20],
+        )?;
 
         unsafe {
             let dst = host_stage.host_ptr;
             for (k, &ex_i32) in sel.iter().enumerate() {
                 let ex = ex_i32 as usize;
+                if ex >= Q38_EXP {
+                    return Err("router returned an out-of-range compact expert".into());
+                }
+                gw.copy_record(
+                    ex,
+                    core::slice::from_raw_parts_mut(
+                        dst.add(COFF_GATE_W + k * EX_W_BYTES),
+                        EX_W_BYTES,
+                    ),
+                )?;
                 core::ptr::copy_nonoverlapping(
-                    gw.as_ptr().add(ex * EX_W_BYTES),
-                    dst.add(COFF_GATE_W + k * EX_W_BYTES),
-                    EX_W_BYTES,
-                );
-                core::ptr::copy_nonoverlapping(
-                    gsc.as_ptr().add(ex * EX_SB_BYTES),
+                    gsc.bytes(ex * EX_SB_BYTES, EX_SB_BYTES)?.as_ptr(),
                     dst.add(COFF_GATE_SC + k * EX_SB_BYTES),
                     EX_SB_BYTES,
                 );
                 core::ptr::copy_nonoverlapping(
-                    gbi.as_ptr().add(ex * EX_SB_BYTES),
+                    gbi.bytes(ex * EX_SB_BYTES, EX_SB_BYTES)?.as_ptr(),
                     dst.add(COFF_GATE_BI + k * EX_SB_BYTES),
                     EX_SB_BYTES,
                 );
+                uw.copy_record(
+                    ex,
+                    core::slice::from_raw_parts_mut(
+                        dst.add(COFF_UP_W + k * EX_W_BYTES),
+                        EX_W_BYTES,
+                    ),
+                )?;
                 core::ptr::copy_nonoverlapping(
-                    uw.as_ptr().add(ex * EX_W_BYTES),
-                    dst.add(COFF_UP_W + k * EX_W_BYTES),
-                    EX_W_BYTES,
-                );
-                core::ptr::copy_nonoverlapping(
-                    usc.as_ptr().add(ex * EX_SB_BYTES),
+                    usc.bytes(ex * EX_SB_BYTES, EX_SB_BYTES)?.as_ptr(),
                     dst.add(COFF_UP_SC + k * EX_SB_BYTES),
                     EX_SB_BYTES,
                 );
                 core::ptr::copy_nonoverlapping(
-                    ubi.as_ptr().add(ex * EX_SB_BYTES),
+                    ubi.bytes(ex * EX_SB_BYTES, EX_SB_BYTES)?.as_ptr(),
                     dst.add(COFF_UP_BI + k * EX_SB_BYTES),
                     EX_SB_BYTES,
                 );
+                dw.copy_record(
+                    ex,
+                    core::slice::from_raw_parts_mut(
+                        dst.add(COFF_DOWN_W + k * EX_W_BYTES),
+                        EX_W_BYTES,
+                    ),
+                )?;
                 core::ptr::copy_nonoverlapping(
-                    dw.as_ptr().add(ex * EX_W_BYTES),
-                    dst.add(COFF_DOWN_W + k * EX_W_BYTES),
-                    EX_W_BYTES,
-                );
-                core::ptr::copy_nonoverlapping(
-                    dsc.as_ptr().add(ex * EX_SB_BYTES),
+                    dsc.bytes(ex * EX_SB_BYTES, EX_SB_BYTES)?.as_ptr(),
                     dst.add(COFF_DOWN_SC + k * EX_SB_BYTES),
                     EX_SB_BYTES,
                 );
                 core::ptr::copy_nonoverlapping(
-                    dbi.as_ptr().add(ex * EX_SB_BYTES),
+                    dbi.bytes(ex * EX_SB_BYTES, EX_SB_BYTES)?.as_ptr(),
                     dst.add(COFF_DOWN_BI + k * EX_SB_BYTES),
                     EX_SB_BYTES,
                 );
@@ -2900,7 +3240,7 @@ impl Qwen38GpuEngine {
             let (mut ew, mut esc, mut ebi, mut tin, mut dhc) = (
                 self.embed.w.dev_ptr,
                 self.embed.sc.dev_ptr,
-                self.embed.bi.dev_ptr,
+                self.embed.bias_ptr(),
                 self.d_token_in.ptr,
                 self.d_hc.ptr,
             );
@@ -2926,12 +3266,12 @@ impl Qwen38GpuEngine {
                         )?;
                     }
                 }
-                self.launch_q4_gemv(
+                self.launch_dense_projection(
                     stream,
                     &ple.kv_proj,
                     self.d_ple_emb.ptr,
                     self.d_ple_kv.ptr,
-                    0,
+                    1,
                 )?;
                 let (mut hc_io, mut k_raw, mut v_raw) = (
                     self.d_hc.ptr,
@@ -2970,7 +3310,13 @@ impl Qwen38GpuEngine {
                     conv_hist3,
                     state_f32,
                 } => {
-                    self.launch_q4_gemv(stream, in_all, self.d_mixed.ptr, self.d_gdn_in.ptr, 0)?;
+                    self.launch_dense_projection(
+                        stream,
+                        in_all,
+                        self.d_mixed.ptr,
+                        self.d_gdn_in.ptr,
+                        1,
+                    )?;
                     let (mut qkv_r, mut cw, mut ch3, mut qkv_c) = (
                         self.d_gdn_in.ptr,
                         conv_w4.ptr,
@@ -3004,12 +3350,12 @@ impl Qwen38GpuEngine {
                         &mut p_rec,
                         "q38_gdn_recurrent_step",
                     )?;
-                    self.launch_q4_gemv(
+                    self.launch_dense_projection(
                         stream,
                         out_proj,
                         self.d_gdn_out.ptr,
                         self.d_branch_out.ptr,
-                        0,
+                        1,
                     )?;
                 }
                 AttentionBranchGpu::Qsa {
@@ -3024,7 +3370,13 @@ impl Qwen38GpuEngine {
                     idx_raw_k_cache,
                     idx_block_k_cache,
                 } => {
-                    self.launch_q4_gemv(stream, qkv_idx, self.d_mixed.ptr, self.d_qsa_proj.ptr, 0)?;
+                    self.launch_dense_projection(
+                        stream,
+                        qkv_idx,
+                        self.d_mixed.ptr,
+                        self.d_qsa_proj.ptr,
+                        1,
+                    )?;
                     let (mut qp, mut qnw, mut knw, mut iqnw, mut iknw, mut invf, mut pos_p) = (
                         self.d_qsa_proj.ptr,
                         q_norm_w.ptr,
@@ -3092,12 +3444,12 @@ impl Qwen38GpuEngine {
                         &mut p_attn,
                         "q38_qsa_attn",
                     )?;
-                    self.launch_q4_gemv(
+                    self.launch_dense_projection(
                         stream,
                         o_proj,
                         self.d_attn_out.ptr,
                         self.d_branch_out.ptr,
-                        0,
+                        1,
                     )?;
                 }
             }
@@ -3133,16 +3485,8 @@ impl Qwen38GpuEngine {
                 )?;
             }
 
-            let (mut sh_gu_w, mut sh_gu_sc, mut sh_gu_bi) = (
-                layer.sh_gu_gate.w.ptr,
-                layer.sh_gu_gate.sc.ptr,
-                layer.sh_gu_gate.bi.ptr,
-            );
-            let (mut sh_dw, mut sh_dsc, mut sh_dbi) = (
-                layer.sh_down.w.ptr,
-                layer.sh_down.sc.ptr,
-                layer.sh_down.bi.ptr,
-            );
+            let (mut sh_gu_w, mut sh_gu_sc, mut sh_gu_bi) = layer.sh_gu_gate.planes();
+            let (mut sh_dw, mut sh_dsc, mut sh_dbi) = layer.sh_down.planes();
             let (mut mx, mut sids, mut swts, mut act11, mut mout) = (
                 self.d_mixed.ptr,
                 self.d_sel_ids10.ptr,
@@ -3267,12 +3611,12 @@ impl Qwen38GpuEngine {
 
         if compute_logits {
             self.launch_hc_pre(stream, &self.final_hc)?;
-            self.launch_q4_gemv(
+            self.launch_dense_projection(
                 stream,
                 &self.lm_head,
                 self.d_mixed.ptr,
                 self.d_logits.ptr,
-                0,
+                1,
             )?;
             let (mut log_p, mut out_p, mut pos_p) =
                 (self.d_logits.ptr, self.d_token_out.ptr, self.d_pos.ptr);
@@ -3373,7 +3717,6 @@ impl Qwen38GpuEngine {
         b_count: usize,
     ) -> Result<(), String> {
         let b_u32 = b_count as u32;
-        let mut bc = b_count as i32;
         let (mut hc_in, mut gam, mut normed) =
             (bb.d_b_hc.ptr, hc.hc_norm.ptr, bb.d_b_hc_normed.ptr);
         let mut p_norm = kargs![hc_in, gam, normed];
@@ -3386,13 +3729,69 @@ impl Qwen38GpuEngine {
             "q38_hc_norm4_batch",
         )?;
 
-        let (mut dw_p, mut dsc_p, mut dbi_p) = (hc.down.w.ptr, hc.down.sc.ptr, hc.down.bi.ptr);
-        let (mut iw_p, mut isc_p, mut ibi_p, mut has_inj) = if let Some(inj) = &hc.inject {
+        self.launch_hc_projections(
+            stream,
+            hc,
+            normed,
+            bb.d_b_hc_low.ptr,
+            bb.d_b_hc_inj4.ptr,
+            bb.d_b_mixed.ptr,
+            b_count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_hc_projections(
+        &self,
+        stream: CUstream,
+        hc: &HyperConnGpu,
+        mut normed: CUdeviceptr,
+        mut low_p: CUdeviceptr,
+        mut inj4_p: CUdeviceptr,
+        mut mixed: CUdeviceptr,
+        b_count: usize,
+    ) -> Result<(), String> {
+        let b_u32 = b_count as u32;
+        let mut bc = b_count as i32;
+        let (down, up, inject) = match &hc.projections {
+            HyperProjections::Q4 { down, up, inject } => (down, up, inject),
+            HyperProjections::Q8 {
+                down_weights,
+                down_scales,
+                up_weights,
+                up_scales,
+                rows,
+                down_kernel,
+                up_kernel,
+            } => {
+                let (mut dw, mut ds, mut nr) = (down_weights.ptr, down_scales.ptr, *rows);
+                let mut args = kargs![dw, ds, normed, low_p, inj4_p, nr];
+                self.launch_kern(
+                    stream,
+                    *down_kernel,
+                    ((nr as u32).div_ceil(8), b_u32),
+                    256,
+                    &mut args,
+                    "q38_hc_q8_down_inject",
+                )?;
+                let (mut uw, mut us) = (up_weights.ptr, up_scales.ptr);
+                let mut args = kargs![uw, us, low_p, normed, mixed];
+                return self.launch_kern(
+                    stream,
+                    *up_kernel,
+                    ((Q38_D as u32).div_ceil(8), b_u32),
+                    256,
+                    &mut args,
+                    "q38_hc_q8_up_mix",
+                );
+            }
+        };
+        let (mut dw_p, mut dsc_p, mut dbi_p) = (down.w.ptr, down.sc.ptr, down.bi.ptr);
+        let (mut iw_p, mut isc_p, mut ibi_p, mut has_inj) = if let Some(inj) = inject {
             (inj.w.ptr, inj.sc.ptr, inj.bi.ptr, 1i32)
         } else {
             (0u64, 0u64, 0u64, 0i32)
         };
-        let (mut low_p, mut inj4_p) = (bb.d_b_hc_low.ptr, bb.d_b_hc_inj4.ptr);
         if b_count == 1 {
             let grid_di = if has_inj == 1 { 81u32 } else { 80u32 };
             let mut p_di =
@@ -3405,8 +3804,7 @@ impl Qwen38GpuEngine {
                 &mut p_di,
                 "q38_hc_down_inj_10k",
             )?;
-            let (mut uw_p, mut usc_p, mut ubi_p, mut mixed) =
-                (hc.up.w.ptr, hc.up.sc.ptr, hc.up.bi.ptr, bb.d_b_mixed.ptr);
+            let (mut uw_p, mut usc_p, mut ubi_p) = (up.w.ptr, up.sc.ptr, up.bi.ptr);
             let mut p_um = kargs![uw_p, usc_p, ubi_p, low_p, normed, mixed];
             return self.launch_kern(
                 stream,
@@ -3429,8 +3827,7 @@ impl Qwen38GpuEngine {
                 &mut p_di,
                 "q38_hc_down_inj_10k_b2",
             )?;
-            let (mut uw_p, mut usc_p, mut ubi_p, mut mixed) =
-                (hc.up.w.ptr, hc.up.sc.ptr, hc.up.bi.ptr, bb.d_b_mixed.ptr);
+            let (mut uw_p, mut usc_p, mut ubi_p) = (up.w.ptr, up.sc.ptr, up.bi.ptr);
             let mut p_um = kargs![uw_p, usc_p, ubi_p, low_p, normed, mixed];
             return self.launch_kern(
                 stream,
@@ -3441,21 +3838,55 @@ impl Qwen38GpuEngine {
                 "q38_hc_up_mix4_b2",
             );
         }
-        let grid_di = if has_inj == 1 { 41u32 } else { 40u32 };
-        let grid_b4 = b_u32.div_ceil(4);
-        let mut p_di =
-            kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, normed, low_p, inj4_p, bc, has_inj];
-        self.launch_kern(
-            stream,
-            self.fns.hc_down_inj_10k_b4,
-            (grid_di, grid_b4),
-            256,
-            &mut p_di,
-            "q38_hc_down_inj_10k_b4",
-        )?;
+        if b_count <= 4 {
+            // `B = 3, 4`: rows in pairs with the `81`-CTA `b2` kernel (plus one scalar row for
+            // `B = 3`) instead of the `41`-CTA `b4` kernel. On RTX PRO 5000 a whole verify drops
+            // from 11.66 to 10.75 ms (`B = 3`) and 13.47 to 12.40 ms (`B = 4`). Both kernels
+            // match the scalar decode kernel bit for bit.
+            let grid_di = if has_inj == 1 { 81u32 } else { 80u32 };
+            for r0 in (0..b_count).step_by(2) {
+                let (mut nx, mut lo, mut i4) = (
+                    normed + (r0 * Q38_HC_D * 4) as u64,
+                    low_p + (r0 * 320 * 4) as u64,
+                    inj4_p + (r0 * 4 * 4) as u64,
+                );
+                let mut p_di = kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, nx, lo, i4, has_inj];
+                if r0 + 1 < b_count {
+                    self.launch_kern(
+                        stream,
+                        self.fns.hc_down_inj_10k_b2,
+                        (grid_di, 1),
+                        256,
+                        &mut p_di,
+                        "q38_hc_down_inj_10k_b2",
+                    )?;
+                } else {
+                    self.launch_kern(
+                        stream,
+                        self.fns.hc_down_inj_10k,
+                        (grid_di, 1),
+                        256,
+                        &mut p_di,
+                        "q38_hc_down_inj_10k",
+                    )?;
+                }
+            }
+        } else {
+            let grid_di = if has_inj == 1 { 41u32 } else { 40u32 };
+            let grid_b4 = b_u32.div_ceil(4);
+            let mut p_di =
+                kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, normed, low_p, inj4_p, bc, has_inj];
+            self.launch_kern(
+                stream,
+                self.fns.hc_down_inj_10k_b4,
+                (grid_di, grid_b4),
+                256,
+                &mut p_di,
+                "q38_hc_down_inj_10k_b4",
+            )?;
+        }
 
-        let (mut uw_p, mut usc_p, mut ubi_p, mut mixed) =
-            (hc.up.w.ptr, hc.up.sc.ptr, hc.up.bi.ptr, bb.d_b_mixed.ptr);
+        let (mut uw_p, mut usc_p, mut ubi_p) = (up.w.ptr, up.sc.ptr, up.bi.ptr);
         let grid_b8 = b_u32.div_ceil(8);
         let mut p_um = kargs![uw_p, usc_p, ubi_p, low_p, normed, mixed, bc];
         self.launch_kern(
@@ -3501,7 +3932,7 @@ impl Qwen38GpuEngine {
             let (mut ew, mut esc, mut ebi, mut tin, mut dhc) = (
                 self.embed.w.dev_ptr,
                 self.embed.sc.dev_ptr,
-                self.embed.bi.dev_ptr,
+                self.embed.bias_ptr(),
                 bb.d_b_tokens.ptr,
                 bb.d_b_hc.ptr,
             );
@@ -3520,13 +3951,12 @@ impl Qwen38GpuEngine {
         for l_idx in 0..Q38_LAYERS {
             let layer = &self.layers[l_idx];
             if let Some(ple) = &layer.ple {
-                self.launch_q4_gemm_b8(
+                self.launch_dense_projection(
                     stream,
                     &ple.kv_proj,
                     bb.d_b_ple_emb.ptr,
                     bb.d_b_ple_kv.ptr,
                     b_count,
-                    0,
                 )?;
                 let (mut hc_io, mut kv_b) = (bb.d_b_hc.ptr, bb.d_b_ple_kv.ptr);
                 let (mut nk, mut nq, mut nc, mut cw, mut h9, mut pos_p) = (
@@ -3577,13 +4007,12 @@ impl Qwen38GpuEngine {
                     conv_hist3,
                     state_f32,
                 } => {
-                    self.launch_q4_gemm_b8(
+                    self.launch_dense_projection(
                         stream,
                         in_all,
                         bb.d_b_mixed.ptr,
                         bb.d_b_gdn_in.ptr,
                         b_count,
-                        0,
                     )?;
                     let (mut gin, mut cw, mut ch3, mut qkv_c) = (
                         bb.d_b_gdn_in.ptr,
@@ -3649,13 +4078,12 @@ impl Qwen38GpuEngine {
                         )?;
                     }
                     gdn_idx += 1;
-                    self.launch_q4_gemm_b8(
+                    self.launch_dense_projection(
                         stream,
                         out_proj,
                         bb.d_b_gdn_out.ptr,
                         bb.d_b_branch_out.ptr,
                         b_count,
-                        0,
                     )?;
                 }
                 AttentionBranchGpu::Qsa {
@@ -3670,13 +4098,12 @@ impl Qwen38GpuEngine {
                     idx_raw_k_cache,
                     idx_block_k_cache,
                 } => {
-                    self.launch_q4_gemm_b8(
+                    self.launch_dense_projection(
                         stream,
                         qkv_idx,
                         bb.d_b_mixed.ptr,
                         bb.d_b_gdn_in.ptr,
                         b_count,
-                        0,
                     )?;
                     let (mut qp, mut qnw, mut knw, mut iqnw, mut invf, mut pos_p) = (
                         bb.d_b_gdn_in.ptr,
@@ -3752,13 +4179,12 @@ impl Qwen38GpuEngine {
                         &mut p_attn,
                         "q38_qsa_attn_batch",
                     )?;
-                    self.launch_q4_gemm_b8(
+                    self.launch_dense_projection(
                         stream,
                         o_proj,
                         bb.d_b_gdn_out.ptr,
                         bb.d_b_branch_out.ptr,
                         b_count,
-                        0,
                     )?;
                 }
             }
@@ -3813,16 +4239,8 @@ impl Qwen38GpuEngine {
                 .ok_or("batched MoE requires Z24 Vram/Mixed/HostPinned tiers")?;
             let mut up_bases = z24_bases.up_packed_m1;
             let mut dn_bases = z24_bases.down_packed_m1;
-            let (mut sh_gu_w, mut sh_gu_sc, mut sh_gu_bi) = (
-                layer.sh_gu_gate.w.ptr,
-                layer.sh_gu_gate.sc.ptr,
-                layer.sh_gu_gate.bi.ptr,
-            );
-            let (mut sh_dw, mut sh_dsc, mut sh_dbi) = (
-                layer.sh_down.w.ptr,
-                layer.sh_down.sc.ptr,
-                layer.sh_down.bi.ptr,
-            );
+            let (mut sh_gu_w, mut sh_gu_sc, mut sh_gu_bi) = layer.sh_gu_gate.planes();
+            let (mut sh_dw, mut sh_dsc, mut sh_dbi) = layer.sh_down.planes();
             let (mut act11, mut mout) = (bb.d_b_moe_act11.ptr, bb.d_b_branch_out.ptr);
 
             if is_small_verify {
@@ -4008,12 +4426,12 @@ impl Qwen38GpuEngine {
                     )?;
                 }
                 self.launch_hc_pre(stream, &self.final_hc)?;
-                self.launch_q4_gemv(
+                self.launch_dense_projection(
                     stream,
                     &self.lm_head,
                     self.d_mixed.ptr,
                     self.d_logits.ptr,
-                    0,
+                    1,
                 )?;
                 let (mut log_p, mut out_p, mut pos_p) =
                     (self.d_logits.ptr, self.d_token_out.ptr, self.d_pos.ptr);
@@ -4042,13 +4460,12 @@ impl Qwen38GpuEngine {
             }
             BatchLogitMode::AllVerifyLogits => {
                 self.launch_hc_pre_batch(stream, &self.final_hc, bb, b_count)?;
-                self.launch_q4_gemm_b8(
+                self.launch_dense_projection(
                     stream,
                     &self.lm_head,
                     bb.d_b_mixed.ptr,
                     bb.d_b_logits.ptr,
                     b_count,
-                    0,
                 )?;
                 let (mut log_p, mut out_p, mut pos_p, mut bc) = (
                     bb.d_b_logits.ptr,
@@ -4238,20 +4655,7 @@ impl Qwen38GpuEngine {
         crate::qwen38_mtp::Q4Ref,
         &ShardedSafeTensors,
     ) {
-        let embed = crate::qwen38_mtp::Q4Ref {
-            w: self.embed.w.dev_ptr,
-            sc: self.embed.sc.dev_ptr,
-            bi: self.embed.bi.dev_ptr,
-            rows: Q38_VOCAB as i32,
-            cols: Q38_D as i32,
-        };
-        let lm_head = crate::qwen38_mtp::Q4Ref {
-            w: self.lm_head.w.ptr,
-            sc: self.lm_head.sc.ptr,
-            bi: self.lm_head.bi.ptr,
-            rows: self.lm_head.rows,
-            cols: self.lm_head.cols,
-        };
+        let (embed, lm_head) = crate::qwen38_mtp::Qwen38MtpDrafter::target_q4_refs(self);
         (
             Arc::clone(&self.ctx),
             self.d_hc.ptr,
@@ -4264,6 +4668,51 @@ impl Qwen38GpuEngine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires a mixed-placement CUDA device and LEANSONIC_Q38_MODEL"]
+    fn mixed_kv_growth_preserves_live_logits() -> Result<(), String> {
+        use super::*;
+        let model = std::env::var("LEANSONIC_Q38_MODEL").map_err(|e| e.to_string())?;
+        let mut target = Qwen38GpuEngine::load_from_dir_with_opts(model, 16_384, true)?;
+        assert_eq!(target.resident_expert_layers, 0);
+        assert_eq!(target.mixed_expert_layers, Q38_LAYERS);
+        let prompt: Vec<_> = (0..33).map(|i| 100 + 7 * i).collect();
+        let suffix = [1206, 803, 314, 411, 1654, 30, 271, 198];
+        let mut reference = Vec::new();
+        for grow in [false, true] {
+            target.reset()?;
+            target.prefill_tokens(&prompt)?;
+            if grow {
+                let before = (target.current_pos(), target.ple_tail_state());
+                let hot = target.hot_resident_experts;
+                let (free, _) = target.ctx.mem_info()?;
+                let guard = DeviceBuf::alloc_uninit(&target.ctx, free.saturating_sub(128 << 20))?;
+                target.ensure_kv_capacity(16_384)?;
+                assert_eq!(before, (target.current_pos(), target.ple_tail_state()));
+                assert!(target.hot_resident_experts < hot);
+                let after = target.hot_resident_experts;
+                target.ensure_kv_capacity(16_384)?;
+                assert_eq!(after, target.hot_resident_experts);
+                eprintln!("hot experts {hot} -> {after}, live position {}", before.0);
+                drop(guard);
+            }
+            for (step, token) in suffix.iter().enumerate() {
+                let top = target.forward_greedy_token(*token)?;
+                let values = target.read_last_logits()?;
+                assert!(values.iter().all(|v| v.is_finite()));
+                let bits: Vec<_> = values.iter().map(|v| v.to_bits()).collect();
+                if grow {
+                    let (old_top, old_bits) = &reference[step];
+                    assert_eq!(*old_top, top, "top token at step {step}");
+                    assert!(*old_bits == bits, "full logits at step {step}");
+                } else {
+                    reference.push((top, bits));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Exact-size `compute-sanitizer --tool memcheck --padding 65536` harness for every
     /// `kernels/qwen38_sm120.cu` kernel (#179, #248, #249): each launch gets buffers of exactly
     /// the documented shape, with indices at the last row / expert / position, so any over-read or

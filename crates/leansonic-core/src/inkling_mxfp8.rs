@@ -731,6 +731,75 @@ impl<'a> Matrix<'a> {
         Ok(())
     }
 
+    /// Stream large context-coded planes into resident GPU memory. Workers
+    /// reuse their own four-tile buffer. The caller uploads on its bound CUDA
+    /// context while other workers decode subsequent blocks.
+    pub(crate) fn stream_context_plane(
+        &self,
+        emit: impl FnMut(usize, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        const BLOCK: usize = 4 * TILE;
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(24));
+        if self.count < 16 << 20 || workers == 1 {
+            return self.for_each_chunk(emit);
+        }
+        self.stream_blocks(BLOCK, workers, emit)
+    }
+
+    fn stream_blocks(
+        &self,
+        block: usize,
+        workers: usize,
+        mut emit: impl FnMut(usize, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use std::sync::mpsc::sync_channel;
+        std::thread::scope(|scope| {
+            let mut slots = Vec::new();
+            for worker in 0..workers {
+                let (ready, decoded) = sync_channel(1);
+                let (recycle, reusable) = sync_channel(1);
+                scope.spawn(move || {
+                    let mut buffer = vec![0; block];
+                    for offset in (worker * block..self.count).step_by(workers * block) {
+                        let len = block.min(self.count - offset);
+                        let bytes = &mut buffer[..len];
+                        // The vector is initialized. Publish it only after all
+                        // tiles have decoded and validated their terminal state.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), len)
+                        };
+                        for (i, tile) in dst.chunks_mut(TILE).enumerate() {
+                            let first = offset + i * TILE;
+                            if let Err(error) =
+                                self.decode_tile(first, self.frames[first / TILE], tile)
+                            {
+                                let _ = ready.send(Err(error));
+                                return;
+                            }
+                        }
+                        if ready.send(Ok(buffer)).is_err() {
+                            return;
+                        }
+                        let Ok(next) = reusable.recv() else { return };
+                        buffer = next;
+                    }
+                });
+                slots.push((decoded, recycle));
+            }
+            for (i, offset) in (0..self.count).step_by(block).enumerate() {
+                let (decoded, recycle) = &slots[i % workers];
+                let buffer = decoded
+                    .recv()
+                    .map_err(|_| "NVFP4 decode worker stopped")??;
+                emit(offset, &buffer[..block.min(self.count - offset)])?;
+                recycle
+                    .send(buffer)
+                    .map_err(|_| "NVFP4 decode worker stopped")?;
+            }
+            Ok(())
+        })
+    }
+
     /// The output covers complete tiles except for the last tile of the matrix.
     pub(crate) fn decode_at(
         &self,
@@ -778,6 +847,44 @@ impl<'a> Matrix<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streaming_context_tiles_preserve_order_and_propagate_errors() {
+        let raw: Vec<_> = (0..6 * TILE + 32)
+            .map(|i| (i ^ (i >> 7) ^ (i >> 17)) as u8)
+            .collect();
+        let mut frame = Vec::new();
+        pack_nvfp4_context(&raw, &mut frame).unwrap();
+        let matrix = Matrix::parse_nvfp4(&frame, raw.len()).unwrap();
+        let mut written = 0;
+        matrix
+            .stream_blocks(TILE, 2, |offset, bytes| {
+                assert_eq!(offset, written);
+                assert_eq!(bytes, &raw[offset..offset + bytes.len()]);
+                written += bytes.len();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(written, raw.len());
+        let err = matrix
+            .stream_blocks(TILE, 2, |_, _| Err("upload failed".into()))
+            .unwrap_err();
+        assert_eq!(err, "upload failed");
+
+        // Invalidate the interleaved state in a later worker's final block.
+        let bad = matrix.frames[5].as_ptr() as usize - frame.as_ptr() as usize;
+        frame[bad..bad + 4].fill(0);
+        let matrix = Matrix::parse_nvfp4(&frame, raw.len()).unwrap();
+        let mut received = 0;
+        let err = matrix
+            .stream_blocks(TILE, 2, |_, _| {
+                received += 1;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err, "invalid MXFP8 rANS state");
+        assert_eq!(received, 5);
+    }
+
     #[test]
     fn scale_direct_roundtrip_crosses_tile_and_expert_boundaries() {
         let raw: Vec<_> = (0..TILE + 1024).map(|i| (i * 13 + i / 7) as u8).collect();

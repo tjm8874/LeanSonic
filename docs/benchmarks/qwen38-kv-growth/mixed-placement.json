@@ -1,0 +1,126 @@
+{
+  "Q8_PRO4500_control": {
+    "exit_code": 1,
+    "placement": "0/48 VRAM + 48/48 CalibratedMixed (8818/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram",
+    "allocation_error": "[ERROR] cuMemAlloc_v2 status=2 bytes=16777216 memory=Ok((12189696, 33687470080)) caller=crates/leansonic-core/src/qwen38_gpu.rs:2123:30"
+  },
+  "Q8_PRO4500_fixed": {
+    "exit_code": 0,
+    "placement": "0/48 VRAM + 48/48 CalibratedMixed (8818/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram",
+    "canary": {
+      "canary_pass": true,
+      "passed": 2,
+      "total": 2,
+      "cases": [
+        {
+          "id": "short_tokyo",
+          "input_tokens": 26,
+          "expected": "Tokyo",
+          "answer": "Tokyo",
+          "nonfinite_logits": 0,
+          "spec7_0ulp": true,
+          "elapsed_ms": 816.3,
+          "pass": true
+        },
+        {
+          "id": "needle_16k_50",
+          "input_tokens": 16384,
+          "expected": "RAVEN-731",
+          "answer": "RAVEN-731",
+          "nonfinite_logits": 0,
+          "spec7_0ulp": null,
+          "elapsed_ms": 268831.84,
+          "pass": true
+        }
+      ]
+    }
+  },
+  "Q8_5070Ti_control": {
+    "exit_code": 1,
+    "placement": "0/48 VRAM + 48/48 CalibratedMixed (2978/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram",
+    "allocation_error": "[ERROR] cuMemAlloc_v2 status=2 bytes=16777216 memory=Ok((8912896, 16611278848)) caller=crates/leansonic-core/src/qwen38_gpu.rs:2123:30"
+  },
+  "Q8_5070Ti_fixed": {
+    "exit_code": 0,
+    "placement": "0/48 VRAM + 48/48 CalibratedMixed (2978/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram",
+    "canary": {
+      "canary_pass": true,
+      "passed": 2,
+      "total": 2,
+      "cases": [
+        {
+          "id": "short_tokyo",
+          "input_tokens": 26,
+          "expected": "Tokyo",
+          "answer": "Tokyo",
+          "nonfinite_logits": 0,
+          "spec7_0ulp": true,
+          "elapsed_ms": 3482.3,
+          "pass": true
+        },
+        {
+          "id": "needle_16k_50",
+          "input_tokens": 16384,
+          "expected": "RAVEN-731",
+          "answer": "RAVEN-731",
+          "nonfinite_logits": 0,
+          "spec7_0ulp": null,
+          "elapsed_ms": 621162.6,
+          "pass": true
+        }
+      ]
+    }
+  },
+  "Q4_PRO4500_live_control": {
+    "exit_code": 101,
+    "placement": "0/48 VRAM + 48/48 CalibratedMixed (10132/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 29.8GiB Async Engram",
+    "allocation_error": "Error: \"CUDA error 2 in `cuMemAlloc_v2`\""
+  },
+  "Q4_PRO4500_live_fixed": {
+    "placement": "0/48 VRAM + 48/48 CalibratedMixed (10132/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 29.8GiB Async Engram",
+    "live_migration": "hot experts 10132 -> 9921, live position 33",
+    "matched_full_logits_at_eight_positions": true
+  },
+  "Q4_PRO4500_canary_fixed": {
+    "exit_code": 0,
+    "placement": "0/48 VRAM + 48/48 CalibratedMixed (9511/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 29.8GiB Async Engram",
+    "canary": {
+      "canary_pass": true,
+      "passed": 2,
+      "total": 2,
+      "cases": [
+        {
+          "id": "short_tokyo",
+          "input_tokens": 26,
+          "expected": "Tokyo",
+          "answer": "Tokyo",
+          "nonfinite_logits": 0,
+          "spec7_0ulp": true,
+          "elapsed_ms": 1300.3,
+          "pass": true
+        },
+        {
+          "id": "needle_16k_50",
+          "input_tokens": 16384,
+          "expected": "RAVEN-731",
+          "answer": "RAVEN-731",
+          "nonfinite_logits": 0,
+          "spec7_0ulp": null,
+          "elapsed_ms": 240408.32,
+          "pass": true
+        }
+      ]
+    }
+  },
+  "Q4_5060Ti_live_control": {
+    "exit_code": 101,
+    "placement": "0/48 VRAM + 48/48 CalibratedMixed (4329/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 29.8GiB Async Engram",
+    "allocation_error": "Error: \"CUDA error 2 in `cuMemAlloc_v2`\""
+  },
+  "Q4_5060Ti_live_fixed": {
+    "exit_code": 0,
+    "placement": "0/48 VRAM + 48/48 CalibratedMixed (4329/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 29.8GiB Async Engram",
+    "live_migration": "hot experts 4329 -> 4149, live position 33",
+    "matched_full_logits_at_eight_positions": true
+  }
+}

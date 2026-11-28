@@ -290,29 +290,28 @@ fn load_attention_matrix(
     want_q16: bool,
 ) -> Result<PlanarQ8Gpu, String> {
     let total_rows = parts.iter().map(|(_, rows)| rows).sum();
+    let has_bf16 = |name: &str| {
+        st.get(name).is_some()
+            || st.get(&format!("{name}.bf16planes_v1")).is_some()
+            || st.get(&format!("{name}.bf16fields_v1")).is_some()
+    };
     let with_q16 = want_q16
-        && parts.iter().all(|&(suffix, rows)| {
-            st.get(&format!("{prefix}attn.{suffix}")).is_some_and(|w| {
-                w.dtype == "BF16" && w.shape == [rows, cols] && w.data.len() == rows * cols * 2
-            })
-        });
+        && parts
+            .iter()
+            .all(|&(suffix, _)| has_bf16(&format!("{prefix}attn.{suffix}")));
     let result = allocate_planar_q8_with_q16(ctx, total_rows, cols, with_q16)?;
     let scale_stride = cols / 64 * 4;
     let mut row = 0;
     for &(suffix, rows) in parts {
         let name = format!("{prefix}attn.{suffix}");
-        let dense = st.get(&name);
         let codes = NativeQ8Codes::lookup(st, &format!("{name}.q8_64.codes"), rows, cols)?;
         let scales = native_q8_scales(st, &format!("{name}.q8_64.scales"), rows, cols)?;
-        match (dense, codes, scales) {
-            (Some(w), None, None)
-                if w.dtype == "BF16"
-                    && w.shape == [rows, cols]
-                    && w.data.len() == rows * cols * 2 =>
-            {
-                upload_bf16_rows(&result, w.data, row, rows, cols)?;
+        match (has_bf16(&name), codes, scales) {
+            (true, None, None) => {
+                let weight = read_bf16_weight(st, &name, &[rows, cols])?;
+                upload_bf16_rows(&result, &weight, row, rows, cols)?;
             }
-            (None, Some(c), Some(s)) => {
+            (false, Some(c), Some(s)) => {
                 c.upload(&result.codes, row * cols)?;
                 result.scales64.copy_from_host_at(row * scale_stride, &s)?;
             }
@@ -431,9 +430,9 @@ struct Q8GroupKernel {
 
 #[derive(Clone, Copy)]
 struct ExpertKernels {
-    nvfp4_up_situ: CUfunction,
+    nvfp4_up_situ: Option<CUfunction>,
     nvfp4_down: CUfunction,
-    nvfp4_dp4a_up_situ: CUfunction,
+    nvfp4_dp4a_up_situ: Option<CUfunction>,
     nvfp4_dp4a_up_half: Option<CUfunction>,
     nvfp4_dp4a_up_half_q8: Option<CUfunction>,
     nvfp4_staged_up: Option<(CUfunction, CUfunction)>,
@@ -462,6 +461,7 @@ struct ExpertKernels {
     mxfp8_verify_up_situ: Option<CUfunction>,
     mxfp8_verify_down: Option<CUfunction>,
     nvfp4_tc_up_situ: Option<CUfunction>,
+    nvfp4_tc_up_stage: Option<CUfunction>,
     nvfp4_tc_down: Option<CUfunction>,
     nvfp4_tc_up_situ_t160: Option<CUfunction>,
     nvfp4_tc_down_t160: Option<CUfunction>,
@@ -601,7 +601,17 @@ impl<'a> ExpertScaleSource<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SingleGateKernels {
+    decode: CUfunction,
+    verify: CUfunction,
+    grouped: CUfunction,
+    wide: CUfunction,
+}
+
 struct KernelFns {
+    single_gate: Option<SingleGateKernels>,
+    pack_nvfp4_gate_stages: Option<CUfunction>,
     _module: CUmodule,
     experts: ExpertKernels,
     packed_experts: Option<ExpertKernels>,
@@ -990,6 +1000,7 @@ pub struct Inkling2GpuEngine {
     d_all_msg_queries: DeviceBuf,
     layers: Vec<LayerGpu>,
     expert_weights: Vec<[TierBuf; 2]>,
+    gate_stage_cache: [Option<DeviceBuf>; NVFP4_LAYERS],
     ternary_up_scratch: Option<DeviceBuf>,
     ternary_down_scratch: Option<DeviceBuf>,
     ternary_down_layers: [bool; NVFP4_LAYERS],
@@ -1167,12 +1178,23 @@ pub(crate) fn read_bf16_weight<'a>(
     shape: &[usize],
 ) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     let count = shape.iter().product::<usize>();
-    match (st.get(name), st.get(&format!("{name}.bf16planes_v1"))) {
-        (Some(t), None) if t.dtype == "BF16" && t.shape == shape && t.data.len() == count * 2 => {
+    match (
+        st.get(name),
+        st.get(&format!("{name}.bf16planes_v1")),
+        st.get(&format!("{name}.bf16fields_v1")),
+    ) {
+        (Some(t), None, None)
+            if t.dtype == "BF16" && t.shape == shape && t.data.len() == count * 2 =>
+        {
             Ok(std::borrow::Cow::Borrowed(t.data))
         }
-        (None, Some(t)) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+        (None, Some(t), None) if t.dtype == "U8" && t.shape == [t.data.len()] => {
             crate::inkling_bf16_planes::unpack(t.data, count)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|e| format!("{name}: {e}"))
+        }
+        (None, None, Some(t)) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+            crate::inkling_bf16_planes::unpack_fields(t.data, count)
                 .map(std::borrow::Cow::Owned)
                 .map_err(|e| format!("{name}: {e}"))
         }
@@ -1763,7 +1785,18 @@ impl<'a> ExpertMatrix<'a> {
         if on_device {
             match DeviceBuf::alloc_zeroed(ctx, count) {
                 Ok(buf) => {
-                    matrix.for_each_chunk(|offset, bytes| buf.copy_from_host_at(offset, bytes))?;
+                    let copy = |offset, bytes: &[u8]| buf.copy_from_host_at(offset, bytes);
+                    if matches!(
+                        self,
+                        Self::Packed {
+                            coding: ExpertCoding::Nvfp4 | ExpertCoding::Nvfp4Trim,
+                            ..
+                        }
+                    ) {
+                        matrix.stream_context_plane(copy)?;
+                    } else {
+                        matrix.for_each_chunk(copy)?;
+                    }
                     return Ok(TierBuf::Vram(buf));
                 }
                 Err(e) if e.starts_with("CUDA error 2 in `cuMemAlloc_v2`") => {}
@@ -3039,6 +3072,7 @@ impl Inkling2GpuEngine {
             layers,
             slots,
             expert_weights: Vec::with_capacity(N_LAYER),
+            gate_stage_cache: std::array::from_fn(|_| None),
             direct_device_tc,
             direct_device_up: direct_all
                 || (device_u4 && std::env::var("LEANSONIC_MXFP8_LOOKUP_UP").as_deref() == Ok("1")),
@@ -3309,6 +3343,11 @@ impl Inkling2GpuEngine {
         }
 
         drop(device_codebooks);
+        if std::env::var("LEANSONIC_GATE_SINGLE_LAYOUT").is_ok_and(|setting| setting == "1") {
+            eng.reorder_resident_gates()?;
+        } else {
+            eng.cache_gate_weights(placement_reserve)?;
+        }
         eng.stage_host_up = eng.select_host_up_staging()?;
         if eng.stage_host_up {
             eprintln!("[LeanSonic GPU] Staging selected host-backed NVFP4 gate/up weights");
@@ -3489,10 +3528,170 @@ impl Inkling2GpuEngine {
                     return self.recapture_cuda_graphs();
                 }
                 Err(e) if e.starts_with("CUDA error 2 in `cuMemAlloc_v2`") => {
-                    width /= 2;
+                    // A failed resize leaves the original workspace and KV rings intact.
+                    // Reclaim optional prefill copies before reducing the requested width.
+                    if let Some(il) = Self::gate_cache_priority()
+                        .rev()
+                        .find(|&il| self.gate_stage_cache[il].is_some())
+                    {
+                        self.ctx.sync_compute()?;
+                        self.gate_stage_cache[il] = None;
+                        eprintln!("[LeanSonic GPU] Released gate/up cache for layer {il} to retry {width}-row prefill");
+                    } else {
+                        width /= 2;
+                    }
                 }
                 Err(e) => return Err(e),
             }
+        }
+        Ok(())
+    }
+
+    fn gate_cache_priority() -> impl DoubleEndedIterator<Item = usize> {
+        // Recurrent layers get three visits per prompt.
+        (6..18).chain(0..6).chain(18..NVFP4_LAYERS)
+    }
+
+    /// Replace the resident row-major bytes in place before capturing any graphs.
+    /// The scale plane owns its kernel table, so host-backed layers keep their original readers.
+    fn reorder_resident_gates(&mut self) -> Result<(), String> {
+        let (Some(pack), Some(readers)) = (self.fns.pack_nvfp4_gate_stages, self.fns.single_gate)
+        else {
+            return Ok(());
+        };
+        if !self.use_moe_dp4a || self.ternary_up_scratch.is_some() {
+            return Ok(());
+        }
+        const EXPERT_BYTES: usize = D * FF;
+        let scratch = &self.prefill.layer_workspace.pair_output;
+        let batch = (scratch.byte_len / EXPERT_BYTES).min(N_EXP);
+        if batch == 0 {
+            return Ok(());
+        }
+        let scratch_ptr = scratch.ptr;
+        let stream = self.ctx.compute_stream;
+        let mut reordered = 0;
+        self.ctx.sync_compute()?;
+        for il in 0..NVFP4_LAYERS {
+            let ExpertScales::Nvfp4 { s13, .. } = &self.layers[il].expert_scales else {
+                continue;
+            };
+            let Some(prefill) = s13.kernels.nvfp4_tc_up_stage else {
+                continue;
+            };
+            let TierBuf::Vram(buf) = &self.expert_weights[il][0] else {
+                continue;
+            };
+            if buf.byte_len != N_EXP * EXPERT_BYTES {
+                continue;
+            }
+            for first in (0..N_EXP).step_by(batch) {
+                let count = batch.min(N_EXP - first);
+                let mut src = buf.ptr + (first * EXPERT_BYTES) as u64;
+                let mut dst = scratch_ptr;
+                let mut args = [
+                    (&mut src as *mut _) as *mut c_void,
+                    (&mut dst as *mut _) as *mut c_void,
+                ];
+                self.launch(
+                    stream,
+                    pack,
+                    (((2 * FF / 256) * (D / 64)) as u32, count as u32),
+                    512,
+                    &mut args,
+                )?;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(src, dst, count * EXPERT_BYTES, stream),
+                        "cuMemcpyDtoDAsync_v2(stage-major resident gate)",
+                    )?;
+                }
+            }
+            if let ExpertScales::Nvfp4 { s13, .. } = &mut self.layers[il].expert_scales {
+                // After overwriting the original bytes, no row-major fallback is valid.
+                s13.kernels.nvfp4_up_situ = None;
+                s13.kernels.nvfp4_dp4a_up_situ = None;
+                s13.kernels.nvfp4_dp4a_up_half = None;
+                s13.kernels.nvfp4_staged_up = None;
+                s13.kernels.nvfp4_tc_up_situ = Some(prefill);
+                s13.kernels.nvfp4_tc_up_situ_t160 = Some(readers.wide);
+                s13.kernels.nvfp4_dp4a_up_half_q8 = Some(readers.decode);
+                s13.kernels.nvfp4_dp4a_verify_up_half_q8 = Some(readers.verify);
+                s13.kernels.nvfp4_dp4a_grouped_up_situ = readers.grouped;
+            }
+            reordered += 1;
+        }
+        self.ctx.sync_compute()?;
+        eprintln!("[LeanSonic GPU] Reordered {reordered} resident gate/up planes in place");
+        Ok(())
+    }
+
+    fn cache_gate_weights(&mut self, reserve: usize) -> Result<(), String> {
+        let Ok(setting) = std::env::var("LEANSONIC_GATE_CACHE_MIB") else {
+            return Ok(());
+        };
+        let mib = setting
+            .parse::<usize>()
+            .map_err(|_| "LEANSONIC_GATE_CACHE_MIB must be a nonnegative integer")?;
+        let Some(pack) = self.fns.pack_nvfp4_gate_stages else {
+            return Ok(());
+        };
+        if mib == 0 || self.spilled_expert_layers != 0 {
+            return Ok(());
+        }
+        let growth = if self.max_prefill_chunk > self.prefill.capacity {
+            self.prefill_resize_bytes(self.max_prefill_chunk)
+        } else {
+            0
+        };
+        let (free, _) = self.ctx.mem_info()?;
+        let mut budget = mib
+            .saturating_mul(1 << 20)
+            .min(free.saturating_sub(reserve.saturating_add(growth)));
+        const BYTES: usize = N_EXP * FF * D;
+        let mut cached = 0;
+        // Complete any queued weight decoding before the independent startup pack launches.
+        self.ctx.sync_compute()?;
+        for il in Self::gate_cache_priority() {
+            if budget < BYTES {
+                break;
+            }
+            let ExpertScales::Nvfp4 { s13, .. } = &self.layers[il].expert_scales else {
+                continue;
+            };
+            let TierBuf::Vram(raw) = &self.expert_weights[il][0] else {
+                continue;
+            };
+            if s13.kernels.nvfp4_tc_up_stage.is_none() || raw.byte_len != BYTES {
+                continue;
+            }
+            let buf = match DeviceBuf::alloc_uninit(&self.ctx, BYTES) {
+                Ok(buf) => buf,
+                Err(e) if e.starts_with("CUDA error 2 in `cuMemAlloc_v2`") => break,
+                Err(e) => return Err(e),
+            };
+            let (mut src, mut dst) = (raw.ptr, buf.ptr);
+            let mut args = [
+                (&mut src as *mut _) as *mut c_void,
+                (&mut dst as *mut _) as *mut c_void,
+            ];
+            self.launch(
+                self.ctx.compute_stream,
+                pack,
+                (((2 * FF / 256) * (D / 64)) as u32, N_EXP as u32),
+                512,
+                &mut args,
+            )?;
+            self.gate_stage_cache[il] = Some(buf);
+            budget -= BYTES;
+            cached += 1;
+        }
+        if cached != 0 {
+            self.ctx.sync_compute()?;
+            eprintln!(
+                "[LeanSonic GPU] Cached {cached} stage-major NVFP4 gate/up planes ({} bytes)",
+                cached * BYTES
+            );
         }
         Ok(())
     }
@@ -3615,9 +3814,9 @@ impl Inkling2GpuEngine {
                 set_dyn_smem(kernel.ok(), bytes)
             };
             Ok(ExpertKernels {
-                nvfp4_up_situ: load("nvfp4_up_situ")?,
+                nvfp4_up_situ: Some(load("nvfp4_up_situ")?),
                 nvfp4_down: load("nvfp4_down")?,
-                nvfp4_dp4a_up_situ: load("nvfp4_dp4a_up_situ")?,
+                nvfp4_dp4a_up_situ: Some(load("nvfp4_dp4a_up_situ")?),
                 nvfp4_dp4a_up_half: load("nvfp4_dp4a_up_half").ok(),
                 nvfp4_dp4a_up_half_q8: load("nvfp4_dp4a_up_half_q8").ok(),
                 nvfp4_staged_up: get_fn("ink2_gather_nvfp4_up_192")
@@ -3646,6 +3845,7 @@ impl Inkling2GpuEngine {
                 nvfp4_dp4a_verify_down: load("nvfp4_dp4a_verify_down").ok(),
                 mxfp8_verify_up_situ: load_scalar("verify_up_situ").ok(),
                 mxfp8_verify_down: load_scalar("verify_down").ok(),
+                nvfp4_tc_up_stage: set_dyn_smem(load("nvfp4_tc_up_stage").ok(), 62_976)?,
                 nvfp4_tc_up_situ: set_dyn_smem(load("nvfp4_tc_up_situ").ok(), 62_976)?,
                 nvfp4_tc_down: set_dyn_smem(load("nvfp4_tc_down").ok(), 62_976)?,
                 nvfp4_tc_up_situ_t160: set_dyn_smem(load("nvfp4_tc_up_situ_t160").ok(), 58_112)?,
@@ -3672,7 +3872,21 @@ impl Inkling2GpuEngine {
             set_dyn_smem(get_fn("ink2_flash_attn_tc_split_b_i8").ok(), 64_512)?;
         let flash_attn_tc_split80_b =
             set_dyn_smem(get_fn("ink2_flash_attn_tc_split80_b").ok(), 100_352)?;
+        let wide = set_dyn_smem(
+            get_fn("ink2_moe_nvfp4_tc_up_stage_t160_packed_scales").ok(),
+            58_112,
+        )?;
+        let single_gate = (|| {
+            Some(SingleGateKernels {
+                decode: get_fn("ink2_moe_nvfp4_dp4a_up_stage_q8_packed_scales").ok()?,
+                verify: get_fn("ink2_moe_nvfp4_dp4a_verify_up_stage_q8_packed_scales").ok()?,
+                grouped: get_fn("ink2_moe_nvfp4_dp4a_grouped_up_stage_packed_scales").ok()?,
+                wide: wide?,
+            })
+        })();
         Ok(KernelFns {
+            single_gate,
+            pack_nvfp4_gate_stages: get_fn("ink2_pack_nvfp4_gate_stages").ok(),
             _module: module,
             experts: expert_kernels("")?,
             packed_experts,
@@ -5041,7 +5255,9 @@ impl Inkling2GpuEngine {
         } else {
             self.launch(
                 stream,
-                s13.kernels.nvfp4_dp4a_up_situ,
+                s13.kernels
+                    .nvfp4_dp4a_up_situ
+                    .ok_or("row-major NVFP4 gate reader unavailable for these weights")?,
                 (288, 8),
                 256,
                 &mut up_args,
@@ -6223,7 +6439,9 @@ impl Inkling2GpuEngine {
                     ];
                     self.launch(
                         stream,
-                        s13.kernels.nvfp4_up_situ,
+                        s13.kernels
+                            .nvfp4_up_situ
+                            .ok_or("row-major NVFP4 gate reader unavailable for these weights")?,
                         (288, 8),
                         256,
                         &mut up_args,
@@ -10568,7 +10786,15 @@ impl Inkling2GpuEngine {
                         } else {
                             s13.kernels.ternary_tc_up
                         };
-                        let (f_up, mut pw13) = if let Some(kernel) = direct {
+                        let cached = self
+                            .gate_stage_cache
+                            .get(il)
+                            .and_then(Option::as_ref)
+                            .filter(|_| nvfp4_tile_toks == 128)
+                            .zip(s13.kernels.nvfp4_tc_up_stage);
+                        let (f_up, mut pw13) = if let Some((buf, kernel)) = cached {
+                            (kernel, buf.ptr)
+                        } else if let Some(kernel) = direct {
                             (kernel, w13.ptr())
                         } else {
                             (f_up, self.raw_nvfp4_up(stream, w13)?)
@@ -11786,6 +12012,138 @@ impl Inkling2GpuEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires official and packed Inkling-2-Mini target shards"]
+    fn packed_attention_restores_all_publisher_projections() {
+        let model = |key| {
+            let path = std::env::var(key).expect("expected a model directory");
+            MappedSafeTensors::open(
+                std::path::Path::new(&path).join("model-00001-of-00001.safetensors"),
+            )
+            .unwrap()
+        };
+        let source = model("INKLING_OFFICIAL_MODEL");
+        let packed = model("INKLING_PACKED_MODEL");
+        let mut tensors = 0;
+        for layer in 0..N_LAYER {
+            for suffix in [
+                "wq_du.weight",
+                "wr_du.weight",
+                "gate_attn.weight",
+                "attn_sink_proj.weight",
+                "wk_dv.weight",
+                "wv_dv.weight",
+                "wo_ud.weight",
+                "k_sconv.weight_proj",
+                "v_sconv.weight_proj",
+            ] {
+                let name = format!("model.llm.layers.{layer}.attn.{suffix}");
+                let Some(raw) = source.get(&name) else {
+                    continue;
+                };
+                assert_eq!(raw.dtype, "BF16");
+                let restored = read_bf16_weight(&packed, &name, raw.shape).unwrap();
+                assert!(
+                    restored.as_ref() == raw.data,
+                    "BF16 payload mismatch: {name}"
+                );
+                tensors += 1;
+            }
+        }
+        assert_eq!(tensors, 176);
+    }
+
+    #[test]
+    #[ignore = "requires an idle Blackwell GPU, official Inkling weights and a 6480 MiB gate cache"]
+    fn gate_cache_yields_to_real_prefill_allocation_pressure() -> Result<(), String> {
+        let model = std::env::var("INKLING_TEST_MODEL").map_err(|e| e.to_string())?;
+        let fixture = include_str!(
+            "../../../docs/benchmarks/inkling-gate-stage-cache/inkling-readme1024.ids"
+        );
+        let tokens: Vec<u32> = fixture
+            .trim()
+            .split(',')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|e: std::num::ParseIntError| e.to_string())?;
+        let run = |pressured: bool| -> Result<Vec<(u32, Vec<f32>)>, String> {
+            let mut engine = Inkling2GpuEngine::load_from_dir_with_spec(&model, 2048, true, 0)?;
+            assert_eq!(engine.prefill.capacity, EXPERT_PAGE);
+            assert!(engine.gate_stage_cache.iter().all(Option::is_some));
+            let hold = if pressured {
+                let (free, _) = engine.ctx.mem_info()?;
+                Some(DeviceBuf::alloc_uninit(
+                    &engine.ctx,
+                    free.checked_sub(128 << 20)
+                        .ok_or("not enough free VRAM to run the pressure test")?,
+                )?)
+            } else {
+                None
+            };
+            let (mut next, _) = engine.prefill_tokens(&tokens)?;
+            assert_eq!(engine.prefill.capacity, tokens.len());
+            let cached = engine
+                .gate_stage_cache
+                .iter()
+                .filter(|p| p.is_some())
+                .count();
+            assert_eq!(cached < NVFP4_LAYERS, pressured);
+            assert!(Inkling2GpuEngine::gate_cache_priority()
+                .take(cached)
+                .all(|il| engine.gate_stage_cache[il].is_some()));
+            eprintln!(
+                "pressure={pressured} width={} cache_planes={cached}",
+                engine.prefill.capacity
+            );
+            let mut output = vec![(next, engine.read_last_logits()?)];
+            for _ in 0..4 {
+                next = engine.forward_greedy_token(next)?;
+                output.push((next, engine.read_last_logits()?));
+            }
+            drop(hold);
+            Ok(output)
+        };
+        let reference = run(false)?;
+        let under_pressure = run(true)?;
+        for ((a, x), (b, y)) in reference.iter().zip(&under_pressure) {
+            assert_eq!(a, b);
+            assert_eq!(x.len(), VOCAB);
+            assert_eq!(x.len(), y.len());
+            assert!(x
+                .iter()
+                .zip(y)
+                .all(|(u, v)| u.is_finite() && u.to_bits() == v.to_bits()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a resident official model, matching cubin and LEANSONIC_GATE_SINGLE_LAYOUT=1"]
+    fn reordered_gate_rejects_row_major_decode_fallbacks() -> Result<(), String> {
+        let model = std::env::var("INKLING_TEST_MODEL").map_err(|e| e.to_string())?;
+        for dp4a in [true, false] {
+            // Disable graph capture so the test actually exercises host dispatch.
+            let mut engine = Inkling2GpuEngine::load_from_dir_with_spec(&model, 512, false, 0)?;
+            let ExpertScales::Nvfp4 { s13, .. } = &mut engine.layers[0].expert_scales else {
+                return Err("test requires NVFP4 layer 0".into());
+            };
+            assert!(s13.kernels.nvfp4_dp4a_up_half_q8.is_some());
+            assert!(s13.kernels.nvfp4_up_situ.is_none());
+            assert!(s13.kernels.nvfp4_dp4a_up_situ.is_none());
+            assert!(s13.kernels.nvfp4_dp4a_up_half.is_none());
+            assert!(s13.kernels.nvfp4_staged_up.is_none());
+            s13.kernels.nvfp4_dp4a_up_half_q8 = None;
+            engine.use_moe_dp4a = dp4a;
+            let error = engine.forward_greedy_token(2).unwrap_err();
+            assert_eq!(
+                error,
+                "row-major NVFP4 gate reader unavailable for these weights"
+            );
+            engine.ctx.sync_compute()?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn conv4_pair_args_match_the_kernel_struct() {

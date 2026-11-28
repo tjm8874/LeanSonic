@@ -232,6 +232,75 @@ __device__ __forceinline__ float warp_dot_q4_row_smem9(
     return warp_sum(acc);
 }
 
+// A BF16 in [128,255] carries its integer offset directly in its fraction.
+// Subtract 128 for nonnegative codes and 256 for negative two's-complement codes.
+template<unsigned Select>
+__device__ __forceinline__ uint32_t q38_scaled_q8_pair(uint32_t word, uint32_t scales) {
+    const uint32_t lanes = __byte_perm(word, 0x43434343u, Select);
+    const uint32_t biased = lanes & 0xff7fff7fu;
+    const uint32_t zero = (lanes & 0x00800080u) | 0x43004300u;
+    uint32_t codes, values;
+    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(codes) : "r"(biased), "r"(zero));
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(values) : "r"(codes), "r"(scales));
+    return values;
+}
+
+__device__ __forceinline__ float4 q38_scaled_q8_word(uint32_t word, uint16_t scale) {
+    const uint32_t scales = static_cast<uint32_t>(scale) * 0x10001u;
+    const uint32_t lo = q38_scaled_q8_pair<0x4140>(word, scales);
+    const uint32_t hi = q38_scaled_q8_pair<0x4342>(word, scales);
+    return make_float4(__uint_as_float(lo << 16), __uint_as_float(lo & 0xffff0000u),
+                       __uint_as_float(hi << 16), __uint_as_float(hi & 0xffff0000u));
+}
+
+// Q4 has a bias plane. Symmetric Q8 stores two signed-code vectors per group
+// and rounds each scaled code to BF16 before the FP32 dot.
+__device__ __forceinline__ float shared_group_dot(
+    const uint4* weights, const uint32_t* scales, const uint32_t* biases,
+    size_t group, const float4* x) {
+    if (biases) return dot_q4_group32_smem9(weights[group], load_bf16_from_u32_array(scales, group),
+                                           load_bf16_from_u32_array(biases, group), x);
+    const uint32_t* codes = reinterpret_cast<const uint32_t*>(weights) + 8 * group;
+    const uint16_t scale = reinterpret_cast<const uint16_t*>(scales)[group];
+    float accum[4] = {};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float4 w = q38_scaled_q8_word(codes[i], scale);
+        const float4 v = x[i];
+        accum[0] = __fmaf_rn(w.x, v.x, accum[0]);
+        accum[1] = __fmaf_rn(w.y, v.y, accum[1]);
+        accum[2] = __fmaf_rn(w.z, v.z, accum[2]);
+        accum[3] = __fmaf_rn(w.w, v.w, accum[3]);
+    }
+    return (accum[0] + accum[1]) + (accum[2] + accum[3]);
+}
+
+__device__ __forceinline__ float shared_warp_dot(
+    const uint4* weights, const uint32_t* scales, const uint32_t* biases,
+    size_t row, int groups, const float4* x, int lane) {
+    float acc = 0.0f;
+    for (int g = lane; g < groups; g += 32)
+        acc += shared_group_dot(weights, scales, biases, row * groups + g, x + g * 9);
+    return warp_sum(acc);
+}
+
+// Standalone entry for numerical and memory tests of the shared-expert inner loop.
+extern "C" __global__ void q38_shared_q8_projection(
+    const uint4* weights, const uint32_t* scales, const float4* input,
+    float* output, int rows, int cols) {
+    extern __shared__ float4 staged[];
+    const int groups = cols / 32;
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    pdl_wait();
+    stage_x_groups_smem9(input + static_cast<size_t>(blockIdx.y) * (cols / 4), staged, groups, threadIdx.x);
+    __syncthreads();
+    if (row < rows) {
+        const float sum = shared_warp_dot(weights, scales, nullptr, row, groups, staged, threadIdx.x & 31);
+        if ((threadIdx.x & 31) == 0) output[static_cast<size_t>(blockIdx.y) * rows + row] = sum;
+    }
+    pdl_trigger();
+}
+
 __device__ __forceinline__ float warp_dot_q4_row_z24_smem9(
     const uint4* __restrict__ row_w,
     const uint32_t* __restrict__ sb_lo_base,
@@ -796,6 +865,12 @@ extern "C" __global__ void q38_gdn_conv_silu(
     pdl_trigger();
 }
 
+// Both the serial and batched loops must round the key update before the FMA.
+// nvcc can contract the other product when the recurrent state lives in registers.
+__device__ __forceinline__ float gdn_update_value(float previous, float decay, float key, float delta) {
+    return __fmaf_rn(previous, decay, __fmul_rn(key, delta));
+}
+
 // Grid: `(48, 1)`, Block: `128` (`1` CTA per V-head `vh = 0..47`, `1` thread per `dv = 0..127`!)
 extern "C" __global__ void q38_gdn_recurrent_step(
     const float* qkv_conv,                // [10240]: `Q[2048], K[2048], V[6144]`
@@ -862,7 +937,7 @@ extern "C" __global__ void q38_gdn_recurrent_step(
     float out_v = 0.0f;
     #pragma unroll 4
     for (int dk = 0; dk < 128; ++dk) {
-        float s_new = S_vh[dk * 128 + dv] * decay + smem_k[dk] * delta;
+        float s_new = gdn_update_value(S_vh[dk * 128 + dv], decay, smem_k[dk], delta);
         S_vh[dk * 128 + dv] = s_new;
         out_v += s_new * smem_q[dk];
     }
@@ -1401,23 +1476,11 @@ extern "C" __global__ void q38_moe_up_swiglu11(
         if (lane == 0) smem_gu[warp_id] = dot;
     } else {
         const size_t row = static_cast<size_t>(is_up * kMoeFf + m);
-        float dot = warp_dot_q4_row_smem9(
-            sh_gu_gate_w + row * 80u,
-            sh_gu_sc + row * 40u,
-            sh_gu_bi + row * 40u,
-            smem_x9,
-            80,
-            lane);
+        float dot = shared_warp_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, row, 80, smem_x9, lane);
         if (lane == 0) smem_gu[warp_id] = dot;
 
         if (blockIdx.x == 0 && warp_id == 0) {
-            float sg = warp_dot_q4_row_smem9(
-                sh_gu_gate_w + 1280u * 80u,
-                sh_gu_sc + 1280u * 40u,
-                sh_gu_bi + 1280u * 40u,
-                smem_x9,
-                80,
-                lane);
+            float sg = shared_warp_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, 1280u, 80, smem_x9, lane);
             if (lane == 0) sel_wts11[10] = ptx_sigmoid(sg);
         }
     }
@@ -1507,23 +1570,11 @@ extern "C" __global__ void q38_moe_up_swiglu11_z24(
         if (lane == 0) smem_gu[warp_id] = dot;
     } else {
         const size_t row = static_cast<size_t>(is_up * kMoeFf + m);
-        float dot = warp_dot_q4_row_smem9(
-            sh_gu_gate_w + row * 80u,
-            sh_gu_sc + row * 40u,
-            sh_gu_bi + row * 40u,
-            smem_x9,
-            80,
-            lane);
+        float dot = shared_warp_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, row, 80, smem_x9, lane);
         if (lane == 0) smem_gu[warp_id] = dot;
 
         if (blockIdx.x == 0 && warp_id == 0) {
-            float sg = warp_dot_q4_row_smem9(
-                sh_gu_gate_w + 1280u * 80u,
-                sh_gu_sc + 1280u * 40u,
-                sh_gu_bi + 1280u * 40u,
-                smem_x9,
-                80,
-                lane);
+            float sg = shared_warp_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, 1280u, 80, smem_x9, lane);
             if (lane == 0) sel_wts11[10] = ptx_sigmoid(sg);
         }
     }
@@ -1575,13 +1626,7 @@ extern "C" __global__ void q38_moe_down_combine11(
             sum_y += dot * sel_wts11[k];
         }
         {
-            float sh_dot = warp_dot_q4_row_smem9(
-                sh_down_w + static_cast<size_t>(row) * 20u,
-                sh_down_sc + static_cast<size_t>(row) * 10u,
-                sh_down_bi + static_cast<size_t>(row) * 10u,
-                smem_a9 + 10 * 20 * 9,
-                20,
-                lane);
+            float sh_dot = shared_warp_dot(sh_down_w, sh_down_sc, sh_down_bi, row, 20, smem_a9 + 10 * 20 * 9, lane);
             sum_y += sh_dot * sel_wts11[10];
         }
         if (lane == 0) {
@@ -1658,18 +1703,12 @@ extern "C" __global__ void q38_moe_down_combine11_z24(
             sum_y += dot * wt;
         }
         if (is_odd) {
-            const uint4* sh_rw = sh_down_w + static_cast<size_t>(row) * 20u;
-            const uint32_t* sh_rsc = sh_down_sc + static_cast<size_t>(row) * 10u;
-            const uint32_t* sh_rbi = sh_down_bi + static_cast<size_t>(row) * 10u;
             const float4* a_sh = smem_a9 + 10 * 20 * 9;
             float sh_dot = 0.0f;
             #pragma unroll
             for (int it = 0; it < 5; ++it) {
                 const int g = it * 4 + sub_lane;
-                uint4 pk = sh_rw[g];
-                float sc = load_bf16_from_u32_array(sh_rsc, g);
-                float bi = load_bf16_from_u32_array(sh_rbi, g);
-                sh_dot += dot_q4_group32_smem9(pk, sc, bi, a_sh + g * 9);
+                sh_dot += shared_group_dot(sh_down_w, sh_down_sc, sh_down_bi, row * 20u + g, a_sh + g * 9);
             }
             sh_dot += __shfl_xor_sync(lane4_mask, sh_dot, 2);
             sh_dot += __shfl_xor_sync(lane4_mask, sh_dot, 1);
@@ -2233,7 +2272,8 @@ extern "C" __global__ void q38_hc_down_inj_10k_b4(
             uint4 pk = rw[g];
             float sc = load_bf16_from_u32_array(rsc, g);
             float bi = load_bf16_from_u32_array(rbi, g);
-            if (g_base < 160) {
+            // The scalar kernel assigns alternating 32-group tiles to its two warps.
+            if ((g_base / 32) % 2 == 0) {
                 accum_q4_group32_tk33_multi<4>(pk, sc, bi, smem_x, n_b, lane, part_lo);
             } else {
                 accum_q4_group32_tk33_multi<4>(pk, sc, bi, smem_x, n_b, lane, part_hi);
@@ -2486,13 +2526,13 @@ extern "C" __global__ void q38_gdn_recurrent_step_seq_b(
         float out_v = 0.0f;
         #pragma unroll 8
         for (int dk = 0; dk < 64; ++dk) {
-            float s_new = smem_S[dk][dv] * decay + smem_k[dk] * delta;
+            float s_new = gdn_update_value(smem_S[dk][dv], decay, smem_k[dk], delta);
             smem_S[dk][dv] = s_new;
             out_v += s_new * smem_q[dk];
         }
         #pragma unroll
         for (int dk = 0; dk < 64; ++dk) {
-            float s_new = s_hi[dk] * decay + smem_k[64 + dk] * delta;
+            float s_new = gdn_update_value(s_hi[dk], decay, smem_k[64 + dk], delta);
             s_hi[dk] = s_new;
             out_v += s_new * smem_q[64 + dk];
         }
@@ -3205,33 +3245,21 @@ extern "C" __global__ void q38_moe_up_grouped_z24(
             }
         } else {
             const size_t row = static_cast<size_t>(is_up * kMoeFf + m);
-            const uint4* w_ptr = sh_gu_gate_w + row * 80u;
-            const uint32_t* sc_ptr = sh_gu_sc + row * 40u;
-            const uint32_t* bi_ptr = sh_gu_bi + row * 40u;
             for (int g = lane; g < 80; g += 32) {
-                uint4 pk = w_ptr[g];
-                float sc = load_bf16_from_u32_array(sc_ptr, g);
-                float bi = load_bf16_from_u32_array(bi_ptr, g);
                 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
                     if (t < n_sub) {
-                        acc[t] += dot_q4_group32_smem9(pk, sc, bi, smem_x9 + (t * 80 + g) * 9);
+                        acc[t] += shared_group_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, row * 80u + g, smem_x9 + (t * 80 + g) * 9);
                     }
                 }
             }
             if (blockIdx.x == 0 && warp_id == 0) {
                 float sg_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                const uint4* sg_w = sh_gu_gate_w + 1280u * 80u;
-                const uint32_t* sg_sc = sh_gu_sc + 1280u * 40u;
-                const uint32_t* sg_bi = sh_gu_bi + 1280u * 40u;
                 for (int g = lane; g < 80; g += 32) {
-                    uint4 pk = sg_w[g];
-                    float sc = load_bf16_from_u32_array(sg_sc, g);
-                    float bi = load_bf16_from_u32_array(sg_bi, g);
                     #pragma unroll
                     for (int t = 0; t < 4; ++t) {
                         if (t < n_sub) {
-                            sg_acc[t] += dot_q4_group32_smem9(pk, sc, bi, smem_x9 + (t * 80 + g) * 9);
+                            sg_acc[t] += shared_group_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, 1280u * 80u + g, smem_x9 + (t * 80 + g) * 9);
                         }
                     }
                 }
@@ -3348,19 +3376,13 @@ extern "C" __global__ void q38_moe_down_grouped_z24(
                     }
                 }
             } else {
-                const uint4* sh_rw = sh_down_w + static_cast<size_t>(row) * 20u;
-                const uint32_t* sh_rsc = sh_down_sc + static_cast<size_t>(row) * 10u;
-                const uint32_t* sh_rbi = sh_down_bi + static_cast<size_t>(row) * 10u;
                 #pragma unroll
                 for (int it = 0; it < 5; ++it) {
                     const int g = it * 4 + sub_lane;
-                    uint4 pk = sh_rw[g];
-                    float sc = load_bf16_from_u32_array(sh_rsc, g);
-                    float bi = load_bf16_from_u32_array(sh_rbi, g);
                     #pragma unroll
                     for (int t = 0; t < 8; ++t) {
                         if (t < n_sub) {
-                            dot[t] += dot_q4_group32_smem9(pk, sc, bi, smem_a9 + (t * 20 + g) * 9);
+                            dot[t] += shared_group_dot(sh_down_w, sh_down_sc, sh_down_bi, row * 20u + g, smem_a9 + (t * 20 + g) * 9);
                         }
                     }
                 }
@@ -3716,19 +3738,11 @@ extern "C" __global__ void q38_moe_up_swiglu11_z24_bn(
         if (lane == 0) smem_gu[warp_id] = dot;
     } else {
         const size_t row = static_cast<size_t>(is_up * kMoeFf + m);
-        float dot = warp_dot_q4_row_smem9(
-            sh_gu_gate_w + row * 80u,
-            sh_gu_sc + row * 40u,
-            sh_gu_bi + row * 40u,
-            smem_x9, 80, lane);
+        float dot = shared_warp_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, row, 80, smem_x9, lane);
         if (lane == 0) smem_gu[warp_id] = dot;
 
         if (blockIdx.x == 0 && warp_id == 0) {
-            float sg = warp_dot_q4_row_smem9(
-                sh_gu_gate_w + 1280u * 80u,
-                sh_gu_sc + 1280u * 40u,
-                sh_gu_bi + 1280u * 40u,
-                smem_x9, 80, lane);
+            float sg = shared_warp_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, 1280u, 80, smem_x9, lane);
             if (lane == 0) sel_wts11_batch[static_cast<size_t>(b) * 11u + 10u] = ptx_sigmoid(sg);
         }
     }
@@ -3805,18 +3819,12 @@ extern "C" __global__ void q38_moe_down_combine11_z24_bn(
             sum_y += dot * wt;
         }
         if (is_odd) {
-            const uint4* sh_rw = sh_down_w + static_cast<size_t>(row) * 20u;
-            const uint32_t* sh_rsc = sh_down_sc + static_cast<size_t>(row) * 10u;
-            const uint32_t* sh_rbi = sh_down_bi + static_cast<size_t>(row) * 10u;
             const float4* a_sh = smem_a9 + 10 * 20 * 9;
             float sh_dot = 0.0f;
             #pragma unroll
             for (int it = 0; it < 5; ++it) {
                 const int g = it * 4 + sub_lane;
-                uint4 pk = sh_rw[g];
-                float sc = load_bf16_from_u32_array(sh_rsc, g);
-                float bi = load_bf16_from_u32_array(sh_rbi, g);
-                sh_dot += dot_q4_group32_smem9(pk, sc, bi, a_sh + g * 9);
+                sh_dot += shared_group_dot(sh_down_w, sh_down_sc, sh_down_bi, row * 20u + g, a_sh + g * 9);
             }
             sh_dot += __shfl_xor_sync(lane4_mask, sh_dot, 2);
             sh_dot += __shfl_xor_sync(lane4_mask, sh_dot, 1);
@@ -4091,7 +4099,7 @@ extern "C" __global__ void q38_gdn_recurrent_step_ckpt_b8(
         float out_v = 0.0f;
         #pragma unroll 8
         for (int dk = 0; dk < 64; ++dk) {
-            float s_new = smem_S[dk][dv] * decay + smem_k[dk] * delta;
+            float s_new = gdn_update_value(smem_S[dk][dv], decay, smem_k[dk], delta);
             smem_S[dk][dv] = s_new;
             if (ck_vh != nullptr) {
                 ck_vh[dk * 128 + dv] = s_new;
@@ -4100,7 +4108,7 @@ extern "C" __global__ void q38_gdn_recurrent_step_ckpt_b8(
         }
         #pragma unroll
         for (int dk = 0; dk < 64; ++dk) {
-            float s_new = s_hi[dk] * decay + smem_k[64 + dk] * delta;
+            float s_new = gdn_update_value(s_hi[dk], decay, smem_k[64 + dk], delta);
             s_hi[dk] = s_new;
             if (ck_vh != nullptr) {
                 ck_vh[(64 + dk) * 128 + dv] = s_new;
@@ -4385,6 +4393,159 @@ extern "C" __global__ void q38_hc_up_mix4_b2(
                 mixed_out_batch[static_cast<size_t>(t) * kD + d] = weighted * 0.25f;
             }
         }
+    }
+    pdl_trigger();
+}
+
+// All lanes of one warp evaluate a stored Q8 row. Reconstruct the BF16
+// weight before the FP32 dot to match the independent packed-weight teacher.
+__device__ __forceinline__ float q38_q8_row_dot(
+    const uint32_t* weights, const uint16_t* scales, const float4* input,
+    int row, int cols) {
+    const int lane = threadIdx.x & 31;
+    const int words = cols / 4;
+    const uint32_t* w = weights + static_cast<size_t>(row) * words;
+    const uint16_t* sc = scales + static_cast<size_t>(row) * (cols / 32);
+    float acc = 0.0f;
+    for (int i = lane; i < words; i += 32) {
+        const float4 weights4 = q38_scaled_q8_word(w[i], sc[i / 8]);
+        const float4 v = input[i];
+        acc = fmaf(weights4.x, v.x, acc);
+        acc = fmaf(weights4.y, v.y, acc);
+        acc = fmaf(weights4.z, v.z, acc);
+        acc = fmaf(weights4.w, v.w, acc);
+    }
+    return warp_sum(acc);
+}
+
+extern "C" __global__ void q38_dense_q8_gemv(
+    const uint32_t* weights, const uint16_t* scales,
+    const float4* input, float* output, int rows, int cols) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    pdl_wait();
+    if (row < rows) {
+        const int lane = threadIdx.x & 31;
+        const int words = cols / 4;
+        const uint32_t* w = weights + static_cast<size_t>(row) * words;
+        const uint16_t* sc = scales + static_cast<size_t>(row) * (cols / 32);
+        const float4* x = input + static_cast<size_t>(blockIdx.y) * words;
+        float acc = 0.0f;
+        for (int i = lane; i < words; i += 32) {
+            const uint32_t codes = w[i];
+            const float scale = bf16_to_f32(sc[i / 8]);
+            const float4 v = x[i];
+            const float elements[] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int code = static_cast<int8_t>(codes >> (8 * j));
+                uint16_t rounded;
+                asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(rounded) : "f"(code * scale));
+                acc = fmaf(bf16_to_f32(rounded), elements[j], acc);
+            }
+        }
+        const float sum = warp_sum(acc);
+        if ((threadIdx.x & 31) == 0) output[static_cast<size_t>(blockIdx.y) * rows + row] = sum;
+    }
+    pdl_trigger();
+}
+
+// Four adjacent token rows share one group's codes, scales and reconstructed
+// weights. Each token keeps the scalar lane-local and warp accumulation order.
+extern "C" __global__ void q38_dense_q8_gemm_b4(
+    const uint32_t* weights, const uint16_t* scales, const float4* input,
+    float* output, int rows, int cols, int batch) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int token = blockIdx.y * 4;
+    const int lane = threadIdx.x & 31;
+    pdl_wait();
+    if (row < rows) {
+        const int words = cols / 4;
+        const uint32_t* w = weights + static_cast<size_t>(row) * words;
+        const uint16_t* sc = scales + static_cast<size_t>(row) * (cols / 32);
+        float sums[4] = {};
+        for (int i = lane; i < words; i += 32) {
+            const float4 val = q38_scaled_q8_word(w[i], sc[i / 8]);
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (token + t < batch) {
+                    const float4 v = input[static_cast<size_t>(token + t) * words + i];
+                    float a = fmaf(val.x, v.x, sums[t]);
+                    a = fmaf(val.y, v.y, a);
+                    a = fmaf(val.z, v.z, a);
+                    sums[t] = fmaf(val.w, v.w, a);
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (token + t < batch) {
+                const float v = warp_sum(sums[t]);
+                if (lane == 0) output[static_cast<size_t>(token + t) * rows + row] = v;
+            }
+        }
+    }
+    pdl_trigger();
+}
+
+// The final mixer has 320 rows. Intermediate mixers append four linear injection rows.
+extern "C" __global__ void q38_hc_q8_down_inject(
+    const uint32_t* weights, const uint16_t* scales, const float4* normed,
+    float* low, float* inject, int rows) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int token = blockIdx.y;
+    pdl_wait();
+    if (row < rows) {
+        const float sum = q38_q8_row_dot(weights, scales, normed + token * kD, row, 4 * kD);
+        if ((threadIdx.x & 31) == 0) {
+            if (row < 320) low[token * 320 + row] = ptx_silu(0.25f * sum);
+            else inject[token * 4 + row - 320] = sum;
+        }
+    }
+    pdl_trigger();
+}
+
+extern "C" __global__ void q38_hc_q8_up_mix(
+    const uint32_t* weights, const uint16_t* scales, const float4* low,
+    const float* normed, float* mixed) {
+    const int d = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int token = blockIdx.y;
+    pdl_wait();
+    if (d < kD) {
+        float contributions[4];
+        #pragma unroll
+        for (int stream = 0; stream < 4; ++stream) {
+            const int row = stream * kD + d;
+            float dot = q38_q8_row_dot(weights, scales, low + token * 80, row, 320);
+            if ((threadIdx.x & 31) == 0)
+                contributions[stream] = ptx_sigmoid(dot) * normed[token * 4 * kD + row];
+        }
+        if ((threadIdx.x & 31) == 0) {
+            const float a = contributions[0] + contributions[2];
+            const float b = contributions[1] + contributions[3];
+            mixed[token * kD + d] = 0.25f * (a + b);
+        }
+    }
+    pdl_trigger();
+}
+
+// Same grid and argument order as the scalar/batched Q4 embedding. The unused
+// bias pointer allows a typed loader to choose the entry when it loads the table.
+extern "C" __global__ void q38_embed_q8_hc4(
+    const uint32_t* weights, const uint16_t* scales, const void*,
+    const int32_t* tokens, float* out) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    pdl_wait();
+    if (d < kD) {
+        const size_t offset = static_cast<size_t>(tokens[b]) * kD + d;
+        const uint32_t word = weights[offset / 4];
+        const int code = static_cast<int8_t>(word >> (8 * (d & 3)));
+        const float value = static_cast<float>(code) * bf16_to_f32(scales[offset / 32]);
+        uint16_t rounded;
+        asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(rounded) : "f"(value));
+        #pragma unroll
+        for (int stream = 0; stream < 4; ++stream)
+            out[(static_cast<size_t>(b) * 4 + stream) * kD + d] = bf16_to_f32(rounded);
     }
     pdl_trigger();
 }

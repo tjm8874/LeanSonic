@@ -1,0 +1,36 @@
+{
+  "69": {
+    "chunks": 1,
+    "context": 512,
+    "rows": 255,
+    "ppl": 9.57900215944542,
+    "ref_ppl": 9.62360620351704,
+    "mean_kld": 0.00308651396965569,
+    "median_kld": 0.0012099822896635692,
+    "p99_kld": 0.02109301627569058,
+    "max_kld": 0.10530932377167848,
+    "start_chunk": 69,
+    "max_kld_chunk": 69,
+    "max_kld_position": 395,
+    "ref_floor_targets": 0,
+    "top1_matches": 249,
+    "top1_agreement": 0.9764705882352941
+  },
+  "29": {
+    "chunks": 1,
+    "context": 512,
+    "rows": 255,
+    "ppl": 6.198827928500432,
+    "ref_ppl": 6.15338205852975,
+    "mean_kld": 0.004665619758539244,
+    "median_kld": 0.0018628623543109962,
+    "p99_kld": 0.031354589565971716,
+    "max_kld": 0.1865993352715164,
+    "start_chunk": 29,
+    "max_kld_chunk": 29,
+    "max_kld_position": 443,
+    "ref_floor_targets": 0,
+    "top1_matches": 251,
+    "top1_agreement": 0.984313725490196
+  }
+}

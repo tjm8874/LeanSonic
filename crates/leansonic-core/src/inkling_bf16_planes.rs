@@ -5,6 +5,15 @@ use std::io;
 pub mod row_exponents;
 
 pub fn pack(raw: &[u8]) -> io::Result<Vec<u8>> {
+    encode_planes(raw, false)
+}
+
+/// Store the sign and seven fraction bits together, with all exponent bits in the second plane.
+pub fn pack_fields(raw: &[u8]) -> io::Result<Vec<u8>> {
+    encode_planes(raw, true)
+}
+
+fn encode_planes(raw: &[u8], fields: bool) -> io::Result<Vec<u8>> {
     if raw.is_empty() || !raw.len().is_multiple_of(2) {
         return Err(io::Error::other("invalid BF16 plane size"));
     }
@@ -12,7 +21,12 @@ pub fn pack(raw: &[u8]) -> io::Result<Vec<u8>> {
     let mut plane = vec![0; raw.len() / 2];
     for byte in 0..2 {
         for (dst, word) in plane.iter_mut().zip(raw.as_chunks::<2>().0) {
-            *dst = word[byte];
+            let [lo, hi] = *word;
+            *dst = match (fields, byte) {
+                (false, _) => word[byte],
+                (true, 0) => (lo & 0x7f) | (hi & 0x80),
+                (true, _) => (hi << 1) | (lo >> 7),
+            };
         }
         let length = inkling_mxfp8::pack(&plane, &mut packed)?;
         if byte == 0 {
@@ -48,6 +62,18 @@ pub(crate) fn unpack(data: &[u8], count: usize) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
+pub(crate) fn unpack_fields(data: &[u8], count: usize) -> Result<Vec<u8>, String> {
+    let mut raw = unpack(data, count)?;
+    for word in raw.as_chunks_mut::<2>().0 {
+        let [fraction, exponent] = *word;
+        *word = [
+            (fraction & 0x7f) | (exponent << 7),
+            (fraction & 0x80) | (exponent >> 1),
+        ];
+    }
+    Ok(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +84,9 @@ mod tests {
             .take(2 * inkling_mxfp8::TILE + 3)
             .flat_map(u16::to_le_bytes)
             .collect();
+        let fields = pack_fields(&raw).unwrap();
+        assert_eq!(unpack_fields(&fields, raw.len() / 2).unwrap(), raw);
+        assert!(unpack_fields(&fields[..fields.len() - 8], raw.len() / 2).is_err());
         let mut frame = pack(&raw).unwrap();
         assert_eq!(unpack(&frame, raw.len() / 2).unwrap(), raw);
         assert!(unpack(&frame[..frame.len() - 8], raw.len() / 2).is_err());
