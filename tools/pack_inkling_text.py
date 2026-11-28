@@ -154,12 +154,16 @@ def pack(source: Path, destination: Path, *, prepack_head: bool = False, prepack
                 raise ValueError(f"missing or conflicting source expert scales for {name}")
         scale_mode, scale_suffix = ("rans", ".rans_v1") if (entropy_scales or neighbor_scales or averaged_scales) else ("scale", ".range_v1")
         lossless = {name: (dtype, shape, scale_mode, scale_suffix) for name, (dtype, shape) in scales.items()}
-        for name, (_, _, _, prefix) in attention_matrices().items():
-            encoded = header.get(name + ".bf16planes_v1")
-            if encoded is None:
+        attention = attention_matrices()
+        encoded_attention = set()
+        for name, (_, _, _, prefix) in attention.items():
+            variants = [header[name + ext] for ext in (".bf16planes_v1", ".bf16fields_v1") if name + ext in header]
+            if not variants:
                 continue
-            if name in header or any(prefix + suffix in header for suffix in native_suffixes):
+            if len(variants) != 1 or name in header or any(prefix + suffix in header for suffix in native_suffixes):
                 raise ValueError(f"conflicting BF16 attention projection {name}")
+            encoded = variants[0]
+            encoded_attention.add(name)
             shape = encoded.get("shape") if isinstance(encoded, dict) else None
             if (not isinstance(shape, list) or len(shape) != 1 or type(shape[0]) is not int
                     or shape[0] <= 0 or shape[0] % 8 or encoded.get("dtype") != "U8"):
@@ -168,7 +172,7 @@ def pack(source: Path, destination: Path, *, prepack_head: bool = False, prepack
             if prepack_attention:
                 raise ValueError("choose either native Q8 or lossless BF16 attention")
             for name, (rows, _, cols, prefix) in attention_matrices().items():
-                if name + ".bf16planes_v1" in header:
+                if name in encoded_attention:
                     continue
                 if name not in header or any(prefix + suffix in header for suffix in native_suffixes):
                     raise ValueError(f"missing or conflicting BF16 attention projection {name}")
@@ -304,6 +308,10 @@ def pack(source: Path, destination: Path, *, prepack_head: bool = False, prepack
                 output_name, extra = nvfp4_inputs.get(name, (name + suffix, []))
                 arguments = [length, *extra]
                 size = encoded_size(mode, arguments)
+                if compact_bf16_attention and name in attention:
+                    fields_size = encoded_size("bf16fields", arguments)
+                    if fields_size < size:
+                        size, mode, output_name = fields_size, "bf16fields", name + ".bf16fields_v1"
                 if (neighbor_scales or averaged_scales) and name in scales:
                     neighbor_args = [length, str(expected_shape[-1])]
                     predictors = [("neighbor", ".neighbor_v1")]

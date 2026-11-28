@@ -290,8 +290,11 @@ fn load_attention_matrix(
     want_q16: bool,
 ) -> Result<PlanarQ8Gpu, String> {
     let total_rows = parts.iter().map(|(_, rows)| rows).sum();
-    let has_bf16 =
-        |name: &str| st.get(name).is_some() || st.get(&format!("{name}.bf16planes_v1")).is_some();
+    let has_bf16 = |name: &str| {
+        st.get(name).is_some()
+            || st.get(&format!("{name}.bf16planes_v1")).is_some()
+            || st.get(&format!("{name}.bf16fields_v1")).is_some()
+    };
     let with_q16 = want_q16
         && parts
             .iter()
@@ -1175,12 +1178,23 @@ pub(crate) fn read_bf16_weight<'a>(
     shape: &[usize],
 ) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     let count = shape.iter().product::<usize>();
-    match (st.get(name), st.get(&format!("{name}.bf16planes_v1"))) {
-        (Some(t), None) if t.dtype == "BF16" && t.shape == shape && t.data.len() == count * 2 => {
+    match (
+        st.get(name),
+        st.get(&format!("{name}.bf16planes_v1")),
+        st.get(&format!("{name}.bf16fields_v1")),
+    ) {
+        (Some(t), None, None)
+            if t.dtype == "BF16" && t.shape == shape && t.data.len() == count * 2 =>
+        {
             Ok(std::borrow::Cow::Borrowed(t.data))
         }
-        (None, Some(t)) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+        (None, Some(t), None) if t.dtype == "U8" && t.shape == [t.data.len()] => {
             crate::inkling_bf16_planes::unpack(t.data, count)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|e| format!("{name}: {e}"))
+        }
+        (None, None, Some(t)) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+            crate::inkling_bf16_planes::unpack_fields(t.data, count)
                 .map(std::borrow::Cow::Owned)
                 .map_err(|e| format!("{name}: {e}"))
         }
