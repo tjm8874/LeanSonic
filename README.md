@@ -203,7 +203,7 @@ leansonic bench \
   --tokens <synth:N | chat:<text> | chat:@prompt.txt | id1,id2,... | @ids.csv> \
   [--gen N] \
   [--repeat R] \
-  [--spec 0..7] \
+  [--spec 0..7|auto] \
   [--no-graph]
 ```
 
@@ -213,7 +213,7 @@ leansonic bench \
 | `-t`, `--tokens <spec>` | *(required)* | Prompt input specification (see the 4 formats below). |
 | `-g`, `--gen <N>` | `32` | Number of greedy completion tokens to generate (`0` = prefill + first-step logits only). |
 | `-r`, `--repeat <R>` | `1` | Repeat `reset() -> prefill -> decode` `R` times in the same process (`run 0` includes cold graph/buffer warmup; `run >= 1` measures warm steady-state). |
-| `--spec <K>` | `0` | Speculative draft depth (`0` = Solo Decode; `1..7` = `0-ULP` verified speculative decode via `DFlash 2` / `DSpark` / `Qwen3.8 MTP`). |
+| `--spec <K\|auto>` | `0` | Speculative draft depth (`0` = Solo Decode; `1..7` = `0-ULP` verified speculative decode via `DFlash 2` / `DSpark` / `Qwen3.8 MTP`). `auto` (Qwen3.8 only): each verify cycle picks either a zero-weight suffix draft of up to 7 tokens copied from the prompt/history or an MTP draft of depth `1..3`, using online acceptance and cycle-time estimates. The output is still the Solo greedy sequence. |
 | `--no-graph` | *(enabled)* | Disable CUDA Graph replay for single-step decode debugging / `nsys` kernel profiling. |
 
 #### `--tokens` Input Formats
@@ -318,6 +318,17 @@ Detailed engineering & hardware verification reports are published in **both Eng
 - **`v0.11.0` (`Inkling-2-Mini` Final Edition)**: [English](./docs/releases/v0.11.0_report.md) | [日本語](./docs/releases/v0.11.0_report.ja.md) — Two-Tier `16g` Speed (`10,222 tok/s` Prefill / `235.9 tok/s` Spec, `0` Spill) & `32g` Precision (`15,057 tok/s` Prefill / `313.9 tok/s` Spec / `mean_kld = 0.002989`) Packs
 - **`v1.0.0` (General Availability — `Qwen3.8-Flash-Next` & `Inkling-2-Mini`)**: [English](./docs/releases/v1.0.0_report.md) | [日本語](./docs/releases/v1.0.0_report.ja.md) — Full `106 GB` `Qwen3.8-Flash-Next` (`48/48` `Z24` VRAM, `7.9s` Load, `504.4 tok/s` Batched Prefill, `179.6–200.8 tok/s` Full-VRAM `MTP` `--spec 1`, `68.7 tok/s` `PRO 4500` `CalibratedMixed`, `212` Lean 4 Theorems)
 - **`v1.1.0` (Autonomous Batch Optimization — `Qwen3.8` Quality/MTP/Engram & `Inkling` Pack Polish)**: [English](./docs/releases/v1.1.0_report.md) | [日本語](./docs/releases/v1.1.0_report.ja.md) — 20-PR Integration: Folded RMSNorm Fix (`KL -55.6%`, `93.9%` Code MTP Acceptance `191.1–201.9 tok/s`), Native Dense `Q8/Q4` (`KL 0.02293`), `Resident Engram` (`2.06s`), `16K` Elastic `Mixed` KV, Stage-Major `Inkling` Prefill (`+10.3–11.5%`) & `223` Lean 4 Theorems
+
+---
+
+## Acknowledgments & Credits
+
+LeanSonic's Qwen3.8 decode and speculative-decoding work (Issue #297) is a clean-room reimplementation that learned from two MIT-licensed open-source projects. Thank you to their authors:
+
+- **Basalt** — [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (MIT License, Copyright (c) jesdga95 and contributors). We learned from its fused Hyper-Connection and cross-half residual folding, multi-row speculative verify, 2-bit proxy and context-row draft-head screening, and `SuffixDrafter` with an adaptive `DraftPolicy`.
+- **Strata** — [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors). We learned from its compact multilingual + code MTP draft vocabulary and its hybrid `SuffixDrafter` + `MTP` + `DraftPolicy` speculative-decoding design.
+
+No code was copied. [`CREDITS.md`](./CREDITS.md) lists which LeanSonic subsystems each project inspired and what the Lean 4 proofs cover.
 
 ---
 

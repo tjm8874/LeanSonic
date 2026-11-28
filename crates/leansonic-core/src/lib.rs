@@ -25,6 +25,7 @@ pub mod qwen38_gpu;
 pub mod qwen38_mtp;
 mod qwen38_norm;
 pub mod qwen38_pack;
+pub mod qwen38_suffix_drafter;
 pub mod qwen_bpe;
 pub mod safetensors;
 pub mod serving;
