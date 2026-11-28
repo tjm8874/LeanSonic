@@ -2620,7 +2620,14 @@ INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_up_half, (
 // Stages `x_q8_u128`/`x_sc16` (`2,880 B` SMEM, `2 * (2,944 + 1,024) = 7,936 B <= 8 KiB` -> `120 KiB` L1!)
 // concurrently with all 5 `uint4` GDDR7 weight fetches (`pk0..pk4`) + 5 scale words BEFORE `__syncthreads()`,
 // eliminating sequential `__dp4a` load stalls while preserving exact `0-ULP` arithmetic!
-template<bool PackedScales, class Weight>
+// Address of a logical row-major gate/up uint4 in a 256-row stage-major tile.
+__device__ __forceinline__ size_t gate_stage_offset(size_t row, unsigned group) {
+    const unsigned r = static_cast<unsigned>(row) & 255;
+    const unsigned lane_row = (r / 16) * 16 + (r % 2) * 8 + (r % 16) / 2;
+    return ((row / 256 * (kD / 64) + group / 2) * 256 + lane_row) * 2 + group % 2;
+}
+
+template<bool PackedScales, bool StageMajor = false, class Weight>
 __device__ __forceinline__ void fused_gate_up_q8(
     const Weight* __restrict__ w13_u128,    // [128, 2304, 72]
     const uint32_t* __restrict__ s13_u32,  // [128, 2304, 36]
@@ -2655,7 +2662,13 @@ __device__ __forceinline__ void fused_gate_up_q8(
     const int ex = sel_ids[k];
     const float alpha = a13[ex];
     const size_t row = (static_cast<size_t>(ex) * kFf + channel) * 2 + (lane >> 4);
-    const Weight* weights = w13_u128 + row * 72u;
+    auto weight = [&](unsigned u) {
+        if constexpr (StageMajor) {
+            return w13_u128[gate_stage_offset(row, u)];
+        } else {
+            return w13_u128[row * 72u + u];
+        }
+    };
     const unsigned sc_off = static_cast<unsigned>(row * 36u);
 
     const int u0 = index;
@@ -2664,13 +2677,13 @@ __device__ __forceinline__ void fused_gate_up_q8(
     const int u3 = index + 48;
     const int u4 = index + 64;
 
-    const Weight pk0 = weights[u0];
-    const Weight pk1 = weights[u1];
-    const Weight pk2 = weights[u2];
-    const Weight pk3 = weights[u3];
+    const Weight pk0 = weight(u0);
+    const Weight pk1 = weight(u1);
+    const Weight pk2 = weight(u2);
+    const Weight pk3 = weight(u3);
     Weight pk4{};
     if (has4) {
-        pk4 = weights[u4];
+        pk4 = weight(u4);
     }
     const uint32_t sc0 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u0 >> 1));
     const uint32_t sc1 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u1 >> 1));
@@ -2743,6 +2756,19 @@ INK2_SCALE_KERNEL_LB(ink2_moe_nvfp4_dp4a_up_half_q8, 512, 2, (
     float* __restrict__ out_sc16),         // [8, 72]
     (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, sel_ids, out_q8_u32, out_sc16)) {
     fused_gate_up_q8<PackedScales>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, sel_ids, out_q8_u32, out_sc16);
+}
+
+INK2_SCALE_KERNEL_LB(ink2_moe_nvfp4_dp4a_up_stage_q8, 512, 2, (
+    const uint4* __restrict__ w13_u128,    // [128, 2304, 72]
+    const uint32_t* __restrict__ s13_u32,  // [128, 2304, 36]
+    const float* __restrict__ a13,         // [128]
+    const uint4* __restrict__ x_q8_u128,   // [144]
+    const float* __restrict__ x_sc16,      // [144]
+    const int32_t* __restrict__ sel_ids,   // [8]
+    uint32_t* __restrict__ out_q8_u32,     // [8, 288]
+    float* __restrict__ out_sc16),         // [8, 72]
+    (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, sel_ids, out_q8_u32, out_sc16)) {
+    fused_gate_up_q8<PackedScales, true>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, sel_ids, out_q8_u32, out_sc16);
 }
 
 INK2_SCALE_KERNEL_LB(ink2_moe_ternary_dp4a_up_half_q8, 512, 2, (
@@ -4935,7 +4961,7 @@ extern "C" __global__ void ink2_build_expert_groups_par_b(
 // 16 rows x 8 tokens x 16 input values, the width of one NVFP4 scale group.
 // The gate/up projection consumes token rows and fuses SITU. The down
 // projection reads and writes the routed pair rows.
-template <bool GateUp, bool PackedScales>
+template <bool GateUp, bool PackedScales, bool StageMajor = false>
 __device__ __forceinline__ void grouped_nvfp4_mma(
     const uint4* weight_data, const uint32_t* weight_scales, const float* amax,
     const uint4* x_q8, const float* x_scales, const int32_t* exp_counts,
@@ -4966,7 +4992,8 @@ __device__ __forceinline__ void grouped_nvfp4_mma(
         const int first_row = blockIdx.x * 32 + tile * rows;
         const int offset = expert * (GateUp ? 2 * kFf : kD) + first_row;
         for (int i = tid; i < rows * (groups / 2); i += 256) {
-            weights[i / (groups / 2)][i % (groups / 2)] = weight_data[offset * (groups / 2) + i];
+            const int r = i / (groups / 2), u = i % (groups / 2);
+            weights[r][u] = weight_data[StageMajor ? gate_stage_offset(offset + r, u) : offset * (groups / 2) + i];
         }
         for (int i = tid; i < rows * (groups / 4); i += 256) {
             const uint32_t packed = expert_scale_word<PackedScales, 6, 64>(weight_scales, offset * (groups / 4) + i);
@@ -5080,6 +5107,20 @@ INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_grouped_up_situ, (
     float* __restrict__ act_out),
     (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, exp_counts, exp_toks, exp_pairs, act_out)) {
     grouped_nvfp4_mma<true, PackedScales>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, exp_counts, exp_toks, exp_pairs, act_out);
+}
+
+INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_grouped_up_stage, (
+    const uint4* __restrict__ w13_u128,
+    const uint32_t* __restrict__ s13_u32,
+    const float* __restrict__ a13,
+    const uint4* __restrict__ x_q8_u128,
+    const float* __restrict__ x_sc16,
+    const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_toks,
+    const int32_t* __restrict__ exp_pairs,
+    float* __restrict__ act_out),
+    (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, exp_counts, exp_toks, exp_pairs, act_out)) {
+    grouped_nvfp4_mma<true, PackedScales, true>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, exp_counts, exp_toks, exp_pairs, act_out);
 }
 
 INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_grouped_down, (
@@ -10632,7 +10673,8 @@ extern "C" __global__ void __launch_bounds__(1024, 1) ink2_router_topk8_groups_p
 // `Grid: (72, min(128, B * 8))`, `Block: 512` (`2` CTAs/SM = `32` warps/SM, `544 B` SMEM, `120 KiB` L1!).
 // Loads `w13` weights ONCE into registers per active expert and reuses across all `t = 0 .. cnt - 1` tokens,
 // matching `nvfp4_half_warp_situ` + `ink2_quant_q8_16_packed` to `0.0000-ULP`!
-INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_verify_up_half_q8, (
+template<bool PackedScales, bool StageMajor>
+__device__ __forceinline__ void verify_gate_up_q8(
     const uint4* __restrict__ w13_u128,        // [128, 2304, 72]
     const uint32_t* __restrict__ s13_u32,      // [128, 2304, 36]
     const float* __restrict__ a13,             // [128]
@@ -10643,8 +10685,7 @@ INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_verify_up_half_q8, (
     const int32_t* __restrict__ exp_toks,      // [128, 64]
     const int32_t* __restrict__ exp_pairs,     // [128, 64]
     uint32_t* __restrict__ out_q8_u32,         // [B * 8, 288]
-    float* __restrict__ out_sc16),             // [B * 8, 72]
-    (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, active_exps, exp_counts, exp_toks, exp_pairs, out_q8_u32, out_sc16)) {
+    float* __restrict__ out_sc16) {
     pdl_trigger();
     const int ex = active_exps[blockIdx.y];
     if (ex < 0) return;
@@ -10661,15 +10702,17 @@ INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_verify_up_half_q8, (
     const int index = lane & 15;            // 0..15
     const bool tail8 = (index < 8);
     const size_t row = (static_cast<size_t>(ex) * kFf + channel) * 2u + (lane >> 4);
-    const uint4* row_u128 = w13_u128 + row * 72u;
+    auto weight = [&](unsigned u) {
+        return w13_u128[StageMajor ? gate_stage_offset(row, u) : row * 72u + u];
+    };
     const unsigned sc_start = static_cast<unsigned>(row * 36u);
     const float alpha_scaled = a13[ex] * (1.0f / 2688.0f);
 
-    const uint4 pk0 = row_u128[index];
-    const uint4 pk1 = row_u128[index + 16];
-    const uint4 pk2 = row_u128[index + 32];
-    const uint4 pk3 = row_u128[index + 48];
-    const uint4 pk4 = tail8 ? row_u128[index + 64] : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 pk0 = weight(index);
+    const uint4 pk1 = weight(index + 16);
+    const uint4 pk2 = weight(index + 32);
+    const uint4 pk3 = weight(index + 48);
+    const uint4 pk4 = tail8 ? weight(index + 64) : make_uint4(0u, 0u, 0u, 0u);
     const uint32_t sc0 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_start + (index >> 1));
     const uint32_t sc1 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_start + ((index + 16) >> 1));
     const uint32_t sc2 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_start + ((index + 32) >> 1));
@@ -10754,6 +10797,38 @@ INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_verify_up_half_q8, (
             }
         }
     }
+}
+
+INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_verify_up_half_q8, (
+    const uint4* __restrict__ w13_u128,        // [128, 2304, 72]
+    const uint32_t* __restrict__ s13_u32,      // [128, 2304, 36]
+    const float* __restrict__ a13,             // [128]
+    const uint4* __restrict__ x_q8_u128,       // [B, 144]
+    const float* __restrict__ x_sc16,          // [B, 144]
+    const int32_t* __restrict__ active_exps,   // [128]
+    const int32_t* __restrict__ exp_counts,    // [128]
+    const int32_t* __restrict__ exp_toks,      // [128, 64]
+    const int32_t* __restrict__ exp_pairs,     // [128, 64]
+    uint32_t* __restrict__ out_q8_u32,         // [B * 8, 288]
+    float* __restrict__ out_sc16),             // [B * 8, 72]
+    (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, active_exps, exp_counts, exp_toks, exp_pairs, out_q8_u32, out_sc16)) {
+    verify_gate_up_q8<PackedScales, false>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, active_exps, exp_counts, exp_toks, exp_pairs, out_q8_u32, out_sc16);
+}
+
+INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_verify_up_stage_q8, (
+    const uint4* __restrict__ w13_u128,        // [128, 2304, 72]
+    const uint32_t* __restrict__ s13_u32,      // [128, 2304, 36]
+    const float* __restrict__ a13,             // [128]
+    const uint4* __restrict__ x_q8_u128,       // [B, 144]
+    const float* __restrict__ x_sc16,          // [B, 144]
+    const int32_t* __restrict__ active_exps,   // [128]
+    const int32_t* __restrict__ exp_counts,    // [128]
+    const int32_t* __restrict__ exp_toks,      // [128, 64]
+    const int32_t* __restrict__ exp_pairs,     // [128, 64]
+    uint32_t* __restrict__ out_q8_u32,         // [B * 8, 288]
+    float* __restrict__ out_sc16),             // [B * 8, 72]
+    (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, active_exps, exp_counts, exp_toks, exp_pairs, out_q8_u32, out_sc16)) {
+    verify_gate_up_q8<PackedScales, true>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, active_exps, exp_counts, exp_toks, exp_pairs, out_q8_u32, out_sc16);
 }
 
 // Active-Expert Register-Cached NVFP4 MoE Down (`Grid: (288, min(128, B * 8))`, `Block: 256`, `0 B` SMEM!):
@@ -12402,7 +12477,7 @@ struct Nvfp4TcSmem192x160_3Stage {
     int32_t sm_row_off[129];   //    516 B
 }; // Total = 57,608 B (`+ 32 B + 1,024 B sys <= 64 KiB` carveout -> `64 KiB` full L1 preserved!)
 
-template <bool GateUp, bool PackedScales, bool Ternary = false>
+template <bool GateUp, bool PackedScales, bool Ternary = false, bool StageMajor = false>
 __device__ __forceinline__ void grouped_nvfp4_tc_t160_impl(
     const uint4* __restrict__ weight_data,
     const uint32_t* __restrict__ weight_scales_u32,
@@ -12485,7 +12560,7 @@ __device__ __forceinline__ void grouped_nvfp4_tc_t160_impl(
     auto issue_stage = [&](int st, int ks64) {
         stage_nvfp4_weight<Ternary>(
             &s->sm_w[st][wr_r][wq2 ^ ((wr_r >> 2) & 1)],
-            weight_data, grow_wr * kWRowU128 + ks64 * 2 + wq2,
+            weight_data, StageMajor ? gate_stage_offset(grow_wr, ks64 * 2 + wq2) : grow_wr * kWRowU128 + ks64 * 2 + wq2,
             is_last_tile, evict_pol);
         #pragma unroll
         for (int p = 0; p < 2; ++p) {
@@ -12703,6 +12778,26 @@ extern "C" __global__ __launch_bounds__(384, 1) void ink2_moe_nvfp4_tc_up_situ_t
     pdl_wait();
     (void)exp_toks;
     grouped_nvfp4_tc_t160_impl<true, true>(
+        w13_u128, s13_u32, a13, sorted_x_codes_u128, sorted_x_sc_u64, sorted_x_gs,
+        exp_counts, exp_pairs, exp_begin, exp_end, act_out);
+}
+
+extern "C" __global__ __launch_bounds__(384, 1) void ink2_moe_nvfp4_tc_up_stage_t160_packed_scales(
+    const uint4* __restrict__ w13_u128,
+    const uint32_t* __restrict__ s13_u32,
+    const float* __restrict__ a13,
+    const uint4* __restrict__ sorted_x_codes_u128,
+    const uint2* __restrict__ sorted_x_sc_u64,
+    const float* __restrict__ sorted_x_gs,
+    const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_toks,
+    const int32_t* __restrict__ exp_pairs,
+    int32_t exp_begin,
+    int32_t exp_end,
+    float* __restrict__ act_out) {
+    pdl_wait();
+    (void)exp_toks;
+    grouped_nvfp4_tc_t160_impl<true, true, false, true>(
         w13_u128, s13_u32, a13, sorted_x_codes_u128, sorted_x_sc_u64, sorted_x_gs,
         exp_counts, exp_pairs, exp_begin, exp_end, act_out);
 }

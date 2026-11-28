@@ -3096,4 +3096,28 @@ theorem attn_q8_16_vram_fits_within_704mib :
     fullBytes = 727087104 ∧ fullBytes < 704 * 1024 * 1024 ∧
     defaultBytes = 424548864 ∧ defaultBytes < 416 * 1024 * 1024 := by decide
 
+def kInk2GateStageDecode : KernelResourceSpec :=
+  { kInk2MoeNvfp4Dp4aUpHalfQ8 with
+    name := "ink2_moe_nvfp4_dp4a_up_stage_q8_packed_scales"
+    rawRegsPerThread := 64 }
+
+def kInk2GateStageVerify : KernelResourceSpec :=
+  { kInk2MoeNvfp4Dp4aVerifyUpHalfQ8 with
+    name := "ink2_moe_nvfp4_dp4a_verify_up_stage_q8_packed_scales"
+    rawRegsPerThread := 80 }
+
+def kInk2GateStageGrouped : KernelResourceSpec :=
+  { kInk2MoeNvfp4GroupedUpSitu with
+    name := "ink2_moe_nvfp4_dp4a_grouped_up_stage_packed_scales"
+    rawRegsPerThread := 48 }
+
+def kInk2GateStageWide : KernelResourceSpec :=
+  { kInk2MoeNvfp4TcUpSituT160 with
+    name := "ink2_moe_nvfp4_tc_up_stage_t160_packed_scales"
+    rawRegsPerThread := 160 }
+
+theorem ink2_single_layout_readers_valid :
+    ([kInk2GateStageDecode, kInk2GateStageVerify, kInk2GateStageGrouped,
+      kInk2GateStageWide].all checkSm120Kernel) = true := by decide
+
 end LeanSonic.Proofs
