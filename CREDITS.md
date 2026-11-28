@@ -1,0 +1,63 @@
+# Credits
+
+LeanSonic is an independent, clean-room implementation. Its Qwen3.8 decode and
+speculative-decoding work (Issue #297) learned a great deal from the public
+implementations and documentation of the two MIT-licensed projects below. We are grateful
+to their authors.
+
+**No source code, kernels, weights or data files were copied** from either project. Every
+LeanSonic component listed here was written from scratch against LeanSonic's own engine,
+and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests).
+
+## Basalt
+
+- **Project:** Basalt
+- **URL:** https://github.com/jesdga95/basalt
+- **License:** MIT License — Copyright (c) jesdga95 and contributors
+- **Ideas we learned from:**
+  - fused Hyper-Connection and cross-half residual folding
+  - multi-row speculative verify
+  - 2-bit proxy and context-row (`kDraftCtxRows`) draft-head screening
+  - the zero-weight `SuffixDrafter` together with an adaptive `DraftPolicy`
+  - side-stream overlap
+
+## Strata
+
+- **Project:** Strata
+- **URL:** https://github.com/Niko1221/Strata
+- **License:** MIT License — Copyright (c) 2026 Niko1221 and the Strata contributors
+- **Ideas we learned from:**
+  - a compact multilingual + code MTP draft-vocabulary design
+  - documentation and architecture of multi-step hybrid speculative decoding
+    (`SuffixDrafter` + `MTP K=3` + `DraftPolicy`)
+
+## Where the ideas landed in LeanSonic
+
+| LeanSonic component | Inspired by | Status |
+| :--- | :--- | :--- |
+| `crates/leansonic-core/src/qwen38_suffix_drafter.rs` — `SuffixDrafter`. It uses pure Rust `std` with no VRAM: hash indices for 8-, 4- and 3-grams over the prompt and history, rejects collisions by comparing tokens, and drafts up to 7 tokens. | Basalt, Strata | Implemented (#297, part C) |
+| `crates/leansonic-core/src/qwen38_suffix_drafter.rs` — `DraftPolicy`. Each cycle it picks the draft source (suffix vs MTP, depth `1..3`) and length to maximise expected tokens per millisecond, using online EMAs of acceptance and measured cycle time. | Basalt, Strata | Implemented (#297, part C) |
+| `crates/leansonic-core/src/qwen38_mtp.rs` — `spec_decode_tokens_auto`, the hybrid suffix + MTP draft/verify loop behind `--spec auto` | Basalt, Strata | Implemented (#297, part C) |
+| Fused HC and cross-half residual folding (part A) | Basalt | Not yet implemented |
+| Compact-vocabulary / 2-bit proxy MTP head with context rows (part B) | Basalt, Strata | Not yet implemented |
+| Multi-row Tensor Core verify for `T = 2..8` and fused QSA decode (part D) | Basalt | Not yet implemented |
+
+## Clean-room and formal-verification scope
+
+- **Clean-room code.** All code was written independently for LeanSonic. The projects
+  above are credited for the ideas and designs we learned from; LeanSonic adds no
+  third-party crates for these features.
+- **What is formally verified.** `spec/LeanSonic/Proofs/SpecVerify.lean` (0 `sorry`,
+  axioms audited by `ci/check_lean_axioms.py`) proves the property every drafter relies
+  on. For **any** drafter (any function from history to a proposed token list), the
+  following procedure emits exactly the target model's Solo greedy sequence:
+  1. Verify the draft with the target model's greedy argmax.
+  2. Accept the longest agreeing prefix.
+  3. Append the target's own token at the first mismatch.
+
+  Drafter quality therefore changes speed only, never output.
+- **What is tested, not proven.** The Rust and CUDA implementations are checked against
+  that statement on real hardware with 0-ULP token-equality tests (Solo vs `--spec 1..3`
+  vs `--spec auto`, on English, Japanese and JSON/code prompts) and `leansonic canary`.
+  CUDA kernels are not modelled in Lean beyond their `KernelResourceSpec` resource
+  bounds.

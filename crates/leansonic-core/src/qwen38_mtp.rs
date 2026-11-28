@@ -16,6 +16,16 @@
 //! C ABI; only the input fusion lives in `kernels/qwen38_mtp_sm120.cu`. The drafter keeps its own
 //! KV cache and position, and borrows the target's embedding table and LM head (`Q4Ref`), which
 //! must live in the same CUDA context.
+//!
+//! `spec_decode_tokens_auto` (`--spec auto`, #297) mixes this drafter with the zero-weight
+//! [`crate::qwen38_suffix_drafter::SuffixDrafter`] under an online
+//! [`crate::qwen38_suffix_drafter::DraftPolicy`].
+//!
+//! Attribution: the hybrid suffix + MTP draft/verify design is a clean-room reimplementation
+//! of ideas learned from Basalt (<https://github.com/jesdga95/basalt>, MIT License,
+//! Copyright (c) jesdga95 and contributors) and Strata (<https://github.com/Niko1221/Strata>,
+//! MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors). No code was copied;
+//! see `CREDITS.md`.
 
 use core::ffi::c_void;
 use std::ffi::CString;
@@ -1159,6 +1169,11 @@ pub struct SpecStats {
     pub accept_hist: Vec<usize>,
     /// Wall time of the prompt phase (s).
     pub prompt_s: f64,
+    /// `--spec auto`: cycles that verified a suffix draft instead of MTP drafts.
+    pub suffix_cycles: usize,
+    /// `--spec auto`: suffix drafts proposed / accepted.
+    pub suffix_drafted: usize,
+    pub suffix_accepted: usize,
 }
 
 /// Greedy speculative decode with the built-in MTP drafter: `k` (`1..=7`) chained drafts per
@@ -1315,6 +1330,144 @@ pub fn spec_decode_tokens(
             mtp.step_kv_only(row(eng, r)?, seq[r + 1], embed, lm_head)?;
         }
         draft = mtp.step(row(eng, a)?, next, embed, lm_head)?;
+        cur = next;
+    }
+    Ok(out)
+}
+
+/// `--spec auto`: like [`spec_decode_tokens`], but each cycle's drafts come from the
+/// [`DraftPolicy`](crate::qwen38_suffix_drafter::DraftPolicy): a zero-weight suffix draft of up
+/// to 7 tokens when the context recurs, else MTP at depth `1..=k_max`. `history` is the prompt;
+/// the emitted tokens are appended as they are produced. The output equals plain greedy decode for
+/// any choice, because the target's verify decides every token.
+#[allow(clippy::too_many_arguments)]
+pub fn spec_decode_tokens_auto(
+    eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
+    mtp: &mut Qwen38MtpDrafter,
+    (embed, lm_head): (Q4Ref, Q4Ref),
+    history: &[u32],
+    first_tok: u32,
+    first_draft: u32,
+    max_new_tokens: usize,
+    k_max: usize,
+    stop_tokens: &[u32],
+    stats: &mut SpecStats,
+    mut on_token: impl FnMut(u32),
+) -> Result<Vec<u32>, String> {
+    use crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH;
+    use crate::qwen38_suffix_drafter::{DraftPlan, DraftPolicy, SuffixDrafter};
+    if !(1..Q38_MAX_VERIFY_BATCH).contains(&k_max) {
+        return Err(format!("spec k must be 1..={}", Q38_MAX_VERIFY_BATCH - 1));
+    }
+    if !eng.supports_batched_verify() {
+        return Err("speculative decode requires Z24 batched verify engine".into());
+    }
+    if max_new_tokens == 0 || stop_tokens.contains(&first_tok) {
+        return Ok(Vec::new());
+    }
+    let row = |eng: &crate::qwen38_gpu::Qwen38GpuEngine, r: usize| {
+        eng.hc_batch_row_ptr(r)
+            .ok_or_else(|| "speculative decode needs the batched verify path (Z24)".to_string())
+    };
+    let mut suffix = SuffixDrafter::with_history(history);
+    let mut policy = DraftPolicy::new(k_max.min(3));
+    let mut cur = first_tok;
+    let mut draft = first_draft;
+    let mut out = Vec::with_capacity(max_new_tokens + Q38_MAX_VERIFY_BATCH);
+    let mut seq = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
+    let push_emit = |out: &mut Vec<u32>, tok: u32, on_token: &mut dyn FnMut(u32)| -> bool {
+        if out.len() >= max_new_tokens || stop_tokens.contains(&tok) {
+            return true;
+        }
+        out.push(tok);
+        on_token(tok);
+        out.len() >= max_new_tokens
+    };
+    // `cur` is known but not yet emitted; the suffix context includes it.
+    suffix.push(cur);
+    let mut plan = DraftPlan::Mtp(1);
+
+    while out.len() < max_new_tokens {
+        if stop_tokens.contains(&cur) {
+            break;
+        }
+        if out.len() + 1 == max_new_tokens {
+            let _ = push_emit(&mut out, cur, &mut on_token);
+            break;
+        }
+        let t_cycle = std::time::Instant::now();
+        stats.cycles += 1;
+        let cap = (max_new_tokens - out.len() - 1).min(Q38_MAX_VERIFY_BATCH - 1);
+        let q0 = mtp.position();
+        seq.clear();
+        seq.push(cur);
+        match &mut plan {
+            DraftPlan::Mtp(k) => {
+                *k = (*k).min(cap).max(1);
+                seq.push(draft);
+                for _ in 1..*k {
+                    let d = mtp.step(mtp.hc_out(), *seq.last().unwrap(), embed, lm_head)?;
+                    seq.push(d);
+                }
+            }
+            DraftPlan::Suffix { tokens, .. } => {
+                tokens.truncate(cap.max(1));
+                seq.extend_from_slice(tokens);
+                stats.suffix_cycles += 1;
+                stats.suffix_drafted += tokens.len();
+            }
+        }
+        stats.drafted += seq.len() - 1;
+        let ver = eng.forward_verify_tokens(&seq)?;
+        let mut a = 0usize;
+        while a + 1 < seq.len() && ver[a] == seq[a + 1] {
+            a += 1;
+        }
+        stats.accepted += a;
+        if matches!(plan, DraftPlan::Suffix { .. }) {
+            stats.suffix_accepted += a;
+        }
+        if stats.accept_hist.len() <= a {
+            stats.accept_hist.resize(a + 1, 0);
+        }
+        stats.accept_hist[a] += 1;
+
+        let mut stopped = false;
+        for &tok in &seq[..=a] {
+            if push_emit(&mut out, tok, &mut on_token) {
+                stopped = true;
+                break;
+            }
+        }
+        let next = ver[a];
+        if a + 1 < seq.len() {
+            stats.rollbacks += 1;
+        }
+        eng.commit_or_rollback_verify_row(a)?;
+        if stopped || stop_tokens.contains(&next) {
+            break;
+        }
+        // Context for the next cycle: accepted drafts, then `next`.
+        suffix.extend(&seq[1..=a]);
+        suffix.push(next);
+        let remaining = max_new_tokens - out.len();
+        let proposal = suffix.propose(remaining.saturating_sub(1).min(Q38_MAX_VERIFY_BATCH - 1));
+        let next_plan = policy.choose(proposal.as_ref(), remaining.saturating_sub(1).max(1));
+        // Draft extend: KV rows for the accepted positions; a full step at `a` only when the next
+        // cycle drafts with MTP.
+        if matches!(plan, DraftPlan::Mtp(_)) {
+            mtp.rewind(q0);
+        }
+        for r in 0..a {
+            mtp.step_kv_only(row(eng, r)?, seq[r + 1], embed, lm_head)?;
+        }
+        if matches!(next_plan, DraftPlan::Mtp(_)) {
+            draft = mtp.step(row(eng, a)?, next, embed, lm_head)?;
+        } else {
+            mtp.step_kv_only(row(eng, a)?, next, embed, lm_head)?;
+        }
+        policy.observe(&plan, a, t_cycle.elapsed().as_secs_f64() * 1e3);
+        plan = next_plan;
         cur = next;
     }
     Ok(out)
@@ -1665,6 +1818,43 @@ mod tests {
                 stats.accept_hist,
                 n as f64 / spec_s,
                 stats.prompt_s * 1e3
+            );
+        }
+        // `--spec auto` (#297): SuffixDrafter + MTP under DraftPolicy must equal greedy too.
+        if std::env::var("LEANSONIC_Q38_SPEC_AUTO").as_deref() != Ok("0") {
+            eng.reset()?;
+            mtp.reset();
+            let mut stats = SpecStats::default();
+            let t0 = std::time::Instant::now();
+            let (cur, draft, prefill_ms) =
+                spec_prefill_prompt(&mut eng, &mut mtp, (embed, lm_head), &prompt, true)?;
+            let got = spec_decode_tokens_auto(
+                &mut eng,
+                &mut mtp,
+                (embed, lm_head),
+                &prompt,
+                cur,
+                draft,
+                n,
+                3,
+                &[],
+                &mut stats,
+                |_| {},
+            )?;
+            let spec_s = t0.elapsed().as_secs_f64() - prefill_ms / 1000.0;
+            let first_diff = got.iter().zip(&reference).position(|(a, b)| a != b);
+            let same = got == reference;
+            ok &= same;
+            eprintln!(
+                "spec auto: equal {same} (first diff {first_diff:?}), {} cycles, accepted {}/{} drafts, {:.2} tokens/cycle, suffix cycles {} accepted {}/{}, decode {:.2} tok/s",
+                stats.cycles,
+                stats.accepted,
+                stats.drafted,
+                n as f64 / stats.cycles.max(1) as f64,
+                stats.suffix_cycles,
+                stats.suffix_accepted,
+                stats.suffix_drafted,
+                n as f64 / spec_s,
             );
         }
         if !ok {

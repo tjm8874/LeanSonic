@@ -25,8 +25,9 @@ use leansonic_core::generated_spec::{
 use leansonic_core::inkling2_gpu::Inkling2GpuEngine;
 use leansonic_core::qwen38_gpu::Qwen38GpuEngine;
 use leansonic_core::qwen38_mtp::{
-    spec_decode_tokens as q38_spec_decode_tokens, spec_prefill_prompt as q38_spec_prefill_prompt,
-    Qwen38MtpDrafter, SpecStats as Q38SpecStats,
+    spec_decode_tokens as q38_spec_decode_tokens,
+    spec_decode_tokens_auto as q38_spec_decode_tokens_auto,
+    spec_prefill_prompt as q38_spec_prefill_prompt, Qwen38MtpDrafter, SpecStats as Q38SpecStats,
 };
 use leansonic_core::qwen_bpe::{
     QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
@@ -63,9 +64,9 @@ fn print_help() {
     println!();
     println!("USAGE:");
     println!(
-        "  leansonic -p \"<prompt>\" [--weights <dir>] [--spec 0..7] [--effort none|low|high] [--max-tokens N] [--show-thinking] [--json]"
+        "  leansonic -p \"<prompt>\" [--weights <dir>] [--spec 0..7|auto] [--effort none|low|high] [--max-tokens N] [--show-thinking] [--json]"
     );
-    println!("  leansonic bench --weights <dir> --tokens <id1,id2|@file|synth:N|chat:@file.txt> [--spec 0..7] [--gen N] [--repeat R] [--no-graph]");
+    println!("  leansonic bench --weights <dir> --tokens <id1,id2|@file|synth:N|chat:@file.txt> [--spec 0..7|auto] [--gen N] [--repeat R] [--no-graph]");
     println!("  leansonic multiseq --weights <dir> --slots <C> --tokens <spec> [--gen N] [--spec K] [--ctx N] [--repeat R]");
     println!("  leansonic bench-matrix --weights <dir> [--gpus all|0,1] [--n 5] [--ctx 20480] [--spec-prompts <dir>] [--quick] [--out <json>]");
     println!("  leansonic bench-matrix --merge <a.json> <b.json> ...   Combine per-host results into one 4-GPU table");
@@ -73,7 +74,7 @@ fn print_help() {
     println!(
         "  leansonic canary --weights <dir> [--short-only] [--long] [--long-only] [--no-spec]"
     );
-    println!("  leansonic serve [--weights <dir>] [--spec 0..7] [--effort none|low|high] [--host 127.0.0.1] [--port 8080] [--model inkling-2-mini]");
+    println!("  leansonic serve [--weights <dir>] [--spec 0..7|auto] [--effort none|low|high] [--host 127.0.0.1] [--port 8080] [--model inkling-2-mini]");
     println!(
         "  leansonic info            Print Lean-verified SM120, Hybrid Pool & Offload constants"
     );
@@ -313,6 +314,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     let mut emit_json = false;
     let mut show_thinking = false;
     let mut spec_opt: Option<usize> = None;
+    let mut spec_auto = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -353,10 +355,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             "--spec" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --spec")?;
-                spec_opt = Some(
-                    raw.parse::<usize>()
-                        .map_err(|_| format!("invalid --spec: {raw}"))?,
-                );
+                (spec_opt, spec_auto) = parse_spec_flag(raw)?;
             }
             other if prompt.is_none() && !other.starts_with('-') => {
                 prompt = Some(other.to_string());
@@ -443,18 +442,34 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 }
             };
             let generated = if let Some(mtp) = mtp_opt.as_mut() {
-                q38_spec_decode_tokens(
-                    &mut gpu,
-                    mtp,
-                    refs,
-                    next,
-                    first_draft,
-                    max_tokens,
-                    spec_k,
-                    &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
-                    &mut spec_stats,
-                    &mut on_tok,
-                )?
+                if spec_auto {
+                    q38_spec_decode_tokens_auto(
+                        &mut gpu,
+                        mtp,
+                        refs,
+                        &prompt_ids,
+                        next,
+                        first_draft,
+                        max_tokens,
+                        spec_k,
+                        &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+                        &mut spec_stats,
+                        &mut on_tok,
+                    )?
+                } else {
+                    q38_spec_decode_tokens(
+                        &mut gpu,
+                        mtp,
+                        refs,
+                        next,
+                        first_draft,
+                        max_tokens,
+                        spec_k,
+                        &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+                        &mut spec_stats,
+                        &mut on_tok,
+                    )?
+                }
             } else {
                 gpu.generate_greedy_tokens(
                     next,
@@ -508,6 +523,9 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
 
+        if spec_auto {
+            return Err("--spec auto is Qwen3.8-only (use --spec <K> for Inkling)".to_string());
+        }
         let tok = TiktokenBpe::from_model_dir(dir)
             .map_err(|e| format!("load tiktoken from {}: {e}", dir.display()))?;
         let prompt_ids = tok.format_inkling2_chat(&prompt_text, &effort);
@@ -672,6 +690,17 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `--spec <K>` (`0..=7`, MTP depth) or `--spec auto` (Qwen3.8: per-cycle choice between a
+/// suffix draft of up to 7 tokens and MTP at depth `1..=3`, #297).
+fn parse_spec_flag(raw: &str) -> Result<(Option<usize>, bool), String> {
+    if raw == "auto" {
+        return Ok((Some(3), true));
+    }
+    raw.parse::<usize>()
+        .map(|k| (Some(k), false))
+        .map_err(|_| format!("invalid --spec: {raw} (expected 0..=7 or `auto`)"))
+}
+
 fn parse_bench_tokens(spec: &str) -> Result<Vec<u32>, String> {
     if let Some(n_str) = spec.strip_prefix("synth:") {
         let n: usize = n_str
@@ -701,6 +730,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut repeat = 1usize;
     let mut use_graph = true;
     let mut spec_opt: Option<usize> = None;
+    let mut spec_auto = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -731,12 +761,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             "--spec" => {
                 i += 1;
-                spec_opt = Some(
-                    args.get(i)
-                        .ok_or("missing value after --spec")?
-                        .parse()
-                        .map_err(|_| "bad --spec")?,
-                );
+                (spec_opt, spec_auto) =
+                    parse_spec_flag(args.get(i).ok_or("missing value after --spec")?)?;
             }
             "--no-graph" => {
                 use_graph = false;
@@ -749,6 +775,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let dir = weights_dir.ok_or("missing --weights <model_dir>")?;
     let dir_path = Path::new(&dir);
     let is_qwen = is_qwen38_weights_dir(dir_path, "");
+    if spec_auto && !is_qwen {
+        return Err("--spec auto is Qwen3.8-only (use --spec <K> for Inkling)".to_string());
+    }
     let tspec = tokens_spec.ok_or("missing --tokens <csv|@file|synth:N|chat:@file.txt>")?;
     let prompt_ids = if let Some(chat) = tspec.strip_prefix("chat:") {
         // `chat:@file.txt` / `chat:<text>`: one user turn through the checkpoint's own tokenizer
@@ -874,18 +903,34 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 let t_dec = Instant::now();
                 let mut spec_stats = Q38SpecStats::default();
                 let out_ids = if let Some(mtp) = mtp_opt.as_mut() {
-                    q38_spec_decode_tokens(
-                        &mut gpu,
-                        mtp,
-                        refs,
-                        next,
-                        first_draft,
-                        n_gen,
-                        spec_k,
-                        &[],
-                        &mut spec_stats,
-                        |_| {},
-                    )?
+                    if spec_auto {
+                        q38_spec_decode_tokens_auto(
+                            &mut gpu,
+                            mtp,
+                            refs,
+                            &prompt_ids,
+                            next,
+                            first_draft,
+                            n_gen,
+                            spec_k,
+                            &[],
+                            &mut spec_stats,
+                            |_| {},
+                        )?
+                    } else {
+                        q38_spec_decode_tokens(
+                            &mut gpu,
+                            mtp,
+                            refs,
+                            next,
+                            first_draft,
+                            n_gen,
+                            spec_k,
+                            &[],
+                            &mut spec_stats,
+                            |_| {},
+                        )?
+                    }
                 } else {
                     gpu.generate_greedy_tokens(next, n_gen, &[], |_| {})?
                 };
@@ -895,8 +940,23 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     let acc_pct =
                         100.0 * (spec_stats.accepted as f64) / (spec_stats.drafted.max(1) as f64);
                     let tok_per_win = (out_ids.len() as f64) / (spec_stats.cycles as f64);
+                    let spec_label = if spec_auto {
+                        "auto".to_string()
+                    } else {
+                        spec_k.to_string()
+                    };
+                    let suffix_note = if spec_auto {
+                        format!(
+                            " | suffix cycles={} accepted={}/{}",
+                            spec_stats.suffix_cycles,
+                            spec_stats.suffix_accepted,
+                            spec_stats.suffix_drafted
+                        )
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "[run {run_idx}] generated {} tokens (MTP spec={spec_k}): {:.2} ms ({:.2} ms/tok, {:.1} tok/s) | steps={} accepted={}/{} ({acc_pct:.1}%, {tok_per_win:.2} tok/win, hist={:?})",
+                        "[run {run_idx}] generated {} tokens (MTP spec={spec_label}): {:.2} ms ({:.2} ms/tok, {:.1} tok/s) | steps={} accepted={}/{} ({acc_pct:.1}%, {tok_per_win:.2} tok/win, hist={:?}){suffix_note}",
                         out_ids.len(),
                         dec_ms,
                         dec_ms / (out_ids.len().max(1) as f64),
@@ -1149,14 +1209,21 @@ struct QwenGpuServingBackend {
     tok: QwenBpeTokenizer,
     device_name: String,
     spec_k: usize,
+    /// `--spec auto` (#297): per-cycle suffix-vs-MTP choice, `spec_k` = MTP depth cap.
+    spec_auto: bool,
     default_effort: String,
 }
 
 impl ServingBackend for QwenGpuServingBackend {
     fn backend_label(&self) -> String {
+        let spec = if self.spec_auto && self.spec_k > 0 {
+            "auto".to_string()
+        } else {
+            self.spec_k.to_string()
+        };
         format!(
-            "blackwell-gpu:{} (qwen3.8-flash-next, 22-shard, spec={})",
-            self.device_name, self.spec_k
+            "blackwell-gpu:{} (qwen3.8-flash-next, 22-shard, spec={spec})",
+            self.device_name
         )
     }
 
@@ -1224,18 +1291,34 @@ impl ServingBackend for QwenGpuServingBackend {
             }
         };
         let generated = if let Some(mtp) = mtp_opt.as_mut() {
-            q38_spec_decode_tokens(
-                gpu,
-                mtp,
-                refs,
-                next,
-                first_draft,
-                max_new,
-                self.spec_k,
-                &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
-                &mut spec_stats,
-                &mut on_tok,
-            )?
+            if self.spec_auto {
+                q38_spec_decode_tokens_auto(
+                    gpu,
+                    mtp,
+                    refs,
+                    &prompt_ids,
+                    next,
+                    first_draft,
+                    max_new,
+                    self.spec_k,
+                    &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+                    &mut spec_stats,
+                    &mut on_tok,
+                )?
+            } else {
+                q38_spec_decode_tokens(
+                    gpu,
+                    mtp,
+                    refs,
+                    next,
+                    first_draft,
+                    max_new,
+                    self.spec_k,
+                    &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+                    &mut spec_stats,
+                    &mut on_tok,
+                )?
+            }
         } else {
             gpu.generate_greedy_tokens(
                 next,
@@ -1278,6 +1361,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut weights_dir: Option<String> = None;
     let mut effort = "none".to_string();
     let mut spec_opt: Option<usize> = None;
+    let mut spec_auto = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1312,10 +1396,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--spec" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --spec")?;
-                spec_opt = Some(
-                    raw.parse::<usize>()
-                        .map_err(|_| format!("invalid --spec: {raw}"))?,
-                );
+                (spec_opt, spec_auto) = parse_spec_flag(raw)?;
             }
             other => return Err(format!("unrecognized `serve` option `{other}`")),
         }
@@ -1355,12 +1436,16 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 tok,
                 device_name,
                 spec_k: active_spec,
+                spec_auto,
                 default_effort: effort,
             });
             return serve_openai_http_with_backend(&host, port, "qwen3.8-flash-next", backend)
                 .map_err(|e| format!("server I/O error: {e}"));
         }
 
+        if spec_auto {
+            return Err("--spec auto is Qwen3.8-only (use --spec <K> for Inkling)".to_string());
+        }
         let tok = TiktokenBpe::from_model_dir(dir)
             .map_err(|e| format!("load tiktoken from {}: {e}", dir.display()))?;
         let max_ctx = env::var("LEANSONIC_CTX")
