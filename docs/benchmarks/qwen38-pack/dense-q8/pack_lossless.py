@@ -12,6 +12,9 @@ from pack import INDEX, projections, read_header
 FRAME = struct.Struct("<8sIII")
 CODES = b"Q8ZC0001"
 SCALES = b"Q8ZS0001"
+BLOCKED = b"Q8BC0001"
+BLOCK_BYTES = 4 << 20
+LARGE_CODES = {"language_model.model.embed_tokens.weight", "language_model.lm_head.weight"}
 
 
 def encode(raw, shape, kind, encoder):
@@ -19,6 +22,23 @@ def encode(raw, shape, kind, encoder):
     frame = encoder.compress(data)
     head = FRAME.pack(kind, *shape, len(frame))
     return head + frame + bytes(-(len(head) + len(frame)) % 8)
+
+
+def block_existing_plane(stored, encoder):
+    import zstandard
+
+    tag, rows, cols, length = FRAME.unpack_from(stored)
+    frame = stored[FRAME.size:FRAME.size + length]
+    if (tag != CODES or len(stored) != (FRAME.size + length + 7) // 8 * 8
+        or any(stored[FRAME.size + length:]) or not zstandard.get_frame_parameters(frame).has_checksum
+        or zstandard.frame_content_size(frame) != rows * cols):
+        raise ValueError("invalid source Q8 frame")
+    data = zstandard.ZstdDecompressor().decompress(frame, allow_extra_data=False)
+    blocks = [encoder.compress(memoryview(data)[i:i + BLOCK_BYTES]) for i in range(0, len(data), BLOCK_BYTES)]
+    index = b"".join(struct.pack("<I", len(b)) for b in blocks)
+    size = len(index) + sum(map(len, blocks))
+    header = FRAME.pack(BLOCKED, rows, cols, size)
+    return b"".join([header, index, *blocks, bytes(-(len(header) + size) % 8)])
 
 
 def copy_span(source, target, size):
@@ -44,14 +64,19 @@ def rewrite_shard(source, dest, selected, work, encoder):
             dtype, shape = info["dtype"], info["shape"]
             if key in selected:
                 kind = selected[key]
-                width = 1 if kind == CODES else 2
-                if dtype != ("I8" if kind == CODES else "BF16") or len(shape) != 2 or size != width * shape[0] * shape[1]:
-                    raise ValueError(f"invalid input plane {key}")
                 src.seek(start + lo)
                 raw = src.read(size)
                 if len(raw) != size:
                     raise EOFError(key)
-                packed = encode(raw, shape, kind, encoder)
+                if kind == BLOCKED:
+                    if dtype != "U8" or shape != [size]:
+                        raise ValueError(f"expected a packed plane for {key}")
+                    packed = block_existing_plane(raw, encoder)
+                else:
+                    width = 1 if kind == CODES else 2
+                    if dtype != ("I8" if kind == CODES else "BF16") or len(shape) != 2 or size != width * shape[0] * shape[1]:
+                        raise ValueError(f"invalid input plane {key}")
+                    packed = encode(raw, shape, kind, encoder)
                 del raw
                 scratch[key] = work / key
                 scratch[key].write_bytes(packed)
@@ -81,19 +106,24 @@ def rewrite_shard(source, dest, selected, work, encoder):
         return offset - sum(hi - lo for lo, hi in (v["data_offsets"] for v in header.values()))
 
 
-def pack(base, dest):
+def pack(base, dest, block_large_codes=False):
     import zstandard
 
     manifest = json.loads((base / INDEX).read_bytes())
-    if manifest["metadata"].get("leansonic_dense_format") != "symmetric-q8-group32-bf16":
-        raise ValueError("expected a native signed Q8 package")
+    source_format = "lossless-q8-zstd-v1" if block_large_codes else "symmetric-q8-group32-bf16"
+    if manifest["metadata"].get("leansonic_dense_format") != source_format:
+        raise ValueError(f"expected input format {source_format}")
     if dest.exists() or dest.resolve().is_relative_to(base.resolve()):
         raise ValueError("choose a new sibling destination")
     by_shard = {}
-    for prefix in sorted(projections(manifest["weight_map"])):
-        for suffix, kind in [(".weight", CODES), (".scales", SCALES)]:
-            key = prefix + suffix
-            by_shard.setdefault(manifest["weight_map"][key], {})[key] = kind
+    if block_large_codes:
+        for key in LARGE_CODES:
+            by_shard.setdefault(manifest["weight_map"][key], {})[key] = BLOCKED
+    else:
+        for prefix in sorted(projections(manifest["weight_map"])):
+            for suffix, kind in [(".weight", CODES), (".scales", SCALES)]:
+                key = prefix + suffix
+                by_shard.setdefault(manifest["weight_map"][key], {})[key] = kind
     delta = 0
     encoder = zstandard.ZstdCompressor(level=3, write_checksum=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
@@ -108,10 +138,10 @@ def pack(base, dest):
             else:
                 os.link(f, model / f.name)
         manifest["metadata"]["total_size"] += delta
-        manifest["metadata"]["leansonic_dense_format"] = "lossless-q8-zstd-v1"
+        manifest["metadata"]["leansonic_dense_format"] = ("lossless-q8-blocks-v1" if block_large_codes else "lossless-q8-zstd-v1")
         (model / INDEX).write_text(json.dumps(manifest, indent=2) + "\n")
         model.rename(dest)
-    return dict(matrices=sum(map(len, by_shard.values())) // 2,
+    return dict(matrices=len(LARGE_CODES) if block_large_codes else sum(map(len, by_shard.values())) // 2,
                 tensor_payload_delta=delta, distribution_bytes=sum(f.stat().st_size for f in dest.iterdir()))
 
 
@@ -119,5 +149,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", type=Path)
     parser.add_argument("dest", type=Path)
+    parser.add_argument("--block-large-codes", action="store_true", help="repack the embedding and LM head of an existing lossless Q8 directory")
     args = parser.parse_args()
-    print(json.dumps(pack(args.base, args.dest), indent=2))
+    print(json.dumps(pack(args.base, args.dest, args.block_large_codes), indent=2))

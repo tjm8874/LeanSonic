@@ -21,11 +21,33 @@ def digest_span(stream, size):
     return digest.digest()
 
 
+def decode_codes_or_scales(frame, expected, blocked, decoder):
+    if blocked:
+        block_size = 4 << 20
+        chunks = (expected + block_size - 1) // block_size
+        offset = 4 * chunks
+        if len(frame) < offset or not chunks:
+            raise ValueError("short block index")
+        output = bytearray()
+        for (length,) in struct.iter_unpack("<I", frame[:offset]):
+            block = frame[offset:offset+length]
+            count = min(block_size, expected-len(output))
+            output.extend(decode_codes_or_scales(block, count, False, decoder))
+            offset += length
+        if offset != len(frame) or len(output) != expected:
+            raise ValueError("invalid block boundaries")
+        return output
+    params = zstandard.get_frame_parameters(frame)
+    if not params.has_checksum or params.content_size != expected:
+        raise ValueError("invalid frame metadata")
+    return decoder.decompress(frame, max_output_size=expected, allow_extra_data=False)
+
+
 def audit(base, packed):
     original = json.loads((base / INDEX).read_bytes())
     candidate = json.loads((packed / INDEX).read_bytes())
     mapping = original["weight_map"]
-    if original["metadata"]["leansonic_dense_format"] != "symmetric-q8-group32-bf16" or candidate["metadata"]["leansonic_dense_format"] != "lossless-q8-zstd-v1":
+    if original["metadata"]["leansonic_dense_format"] != "symmetric-q8-group32-bf16" or candidate["metadata"]["leansonic_dense_format"] not in ("lossless-q8-zstd-v1", "lossless-q8-blocks-v1"):
         raise ValueError("unexpected format metadata")
     if candidate["weight_map"] != mapping or {p.name for p in base.iterdir()} != {p.name for p in packed.iterdir()}:
         raise ValueError("checkpoint filenames or index differ")
@@ -57,16 +79,15 @@ def audit(base, packed):
                     data=dst.read(H-L)
                     tag,rows,cols,length=struct.unpack_from("<8sIII",data)
                     is_scale=key in scales
-                    if (tag != (b"Q8ZS0001" if is_scale else b"Q8ZC0001") or [rows,cols] != a["shape"]
+                    blocked = candidate["metadata"]["leansonic_dense_format"] == "lossless-q8-blocks-v1" and key in ("language_model.lm_head.weight", "language_model.model.embed_tokens.weight")
+                    expected_tag = b"Q8BC0001" if blocked else (b"Q8ZS0001" if is_scale else b"Q8ZC0001")
+                    if (tag != expected_tag or [rows,cols] != a["shape"]
                         or b["shape"] != [H-L] or b["dtype"] != "U8" or len(data) != H-L):
                         raise ValueError(f"wrong stored plane at {key}")
                     if H-L != (20+length+7)//8*8 or any(data[20+length:]):
                         raise ValueError(f"invalid frame boundary at {key}")
                     frame=memoryview(data)[20:20+length]
-                    params=zstandard.get_frame_parameters(frame)
-                    if not params.has_checksum or params.content_size!=h-l:
-                        raise ValueError(f"invalid frame metadata at {key}")
-                    decoded=decoder.decompress(frame,max_output_size=h-l,allow_extra_data=False)
+                    decoded=decode_codes_or_scales(frame,h-l,blocked,decoder)
                     if is_scale:
                         restored=bytearray(h-l)
                         restored[::2]=decoded[:len(decoded)//2]
