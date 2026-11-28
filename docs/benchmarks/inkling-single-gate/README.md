@@ -2,7 +2,9 @@
 
 Setting `LEANSONIC_GATE_SINGLE_LAYOUT=1` lets prefill and decode share the same physical NVFP4 gate/up weights. The loader reorders a few experts at a time in existing prefill scratch, copies them back into their original device allocation, then selects the matching readers before graph capture. Each eligible layer still holds a single 339,738,624-byte weight plane. There is no new device allocation for the permutation. The flag takes precedence over the optional duplicate gate cache. Unsupported cubins, raw scales, scalar decode, ternary up weights and host-backed gate weights keep the original layout. The default remains off.
 
-## Four-card measurements
+The [updated four-GPU measurements](row-lanes/README.md) cover the current reader and fallback guards. The current reader passes the decode timing gate on three cards. The original measurements below identify the regression that prompted the change.
+
+## Four-card measurements of the original reader
 
 The official target, identical host executable per A/B pair, v1.0.0 control cubin (`6ea4d68`) and single-layout kernels (`2e992f0`) ran on two Blackwell workstations with driver 595.99.02. Each request prefills 1,024 fixed IDs and advances 32 decode steps on a fixed public-engine continuation. One sequence, context 2,048, FP16 KV, automatic chunk width, G1, PDL and PDL_ALL enabled, speculation off. Each card ran five alternating ABBA/BAAB rounds, four fresh processes per round. Each process contributes its median latency from seven requests after one warmup. Throughputs use the mean of those process medians. Peaks are the largest sampled per-process GPU memory measurements across ten processes per arm.
 
