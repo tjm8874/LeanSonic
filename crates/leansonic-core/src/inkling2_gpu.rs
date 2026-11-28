@@ -9518,7 +9518,7 @@ impl Inkling2GpuEngine {
                         f_sp_i8,
                         (8, b_u32.div_ceil(64), long_splits),
                         384,
-                        63_872,
+                        63_984,
                         &mut s_args,
                     )?;
                 } else if let (true, Some(f_sp80)) =
@@ -9563,7 +9563,7 @@ impl Inkling2GpuEngine {
                         f_sp,
                         (8, b_u32.div_ceil(64), long_splits),
                         384,
-                        64_384,
+                        64_496,
                         &mut s_args,
                     )?;
                 }
@@ -9617,7 +9617,7 @@ impl Inkling2GpuEngine {
                         f_flash_i8,
                         (8, b_u32.div_ceil(64)),
                         384,
-                        63_872,
+                        63_984,
                         &mut args,
                     )?;
                     attn_done = true;
@@ -9652,7 +9652,7 @@ impl Inkling2GpuEngine {
                     f_flash_tc,
                     (8, b_u32.div_ceil(64)),
                     384,
-                    64_384,
+                    64_496,
                     &mut args,
                 )?;
                 attn_done = true;
@@ -13523,8 +13523,9 @@ mod tests {
                 buf.copy_to_host_f32(&mut v)?;
                 Ok(v)
             };
-            let mut reference: Option<(Vec<f32>, Vec<f32>)> = None;
-            for (global, base) in [(true, 200usize), (false, 3000)] {
+            for (global, base) in [(true, 200usize), (true, 1600), (false, 3000)] {
+                let mut reference: Option<(Vec<f32>, Vec<f32>)> = None;
+                let mut split0_far_ref: Option<(Vec<u32>, Vec<u32>)> = None;
                 let cap = if global {
                     base + b
                 } else {
@@ -13548,7 +13549,7 @@ mod tests {
                     "ink2_flash_attn_tc_q8_b",
                     (8, tiles, 1),
                     384,
-                    64_384,
+                    64_496,
                     64_512,
                     &mut args![pq, qstride, pr, pk, pv, pp, pcap, pig, bi, po, psc],
                 )
@@ -13563,7 +13564,7 @@ mod tests {
                     "ink2_flash_attn_tc_q8_b_i8",
                     (8, tiles, 1),
                     384,
-                    63_872,
+                    63_984,
                     64_512,
                     &mut args![pq, qstride, pr, pk8, pv8, pks, pvs, pp, pcap, pig, bi, po, psc],
                 )
@@ -13588,7 +13589,7 @@ mod tests {
                             name,
                             (8, tiles, splits as u32),
                             384,
-                            64_384,
+                            64_496,
                             64_512,
                             &mut args![pq, qstride, pr, pk, pv, pp, pcap, pig, bi, ppo, pml],
                         ),
@@ -13608,7 +13609,7 @@ mod tests {
                             name,
                             (8, tiles, splits as u32),
                             384,
-                            63_872,
+                            63_984,
                             64_512,
                             &mut args![
                                 pq, qstride, pr, pk8, pv8, pks, pvs, pp, pcap, pig, bi, ppo, pml
@@ -13616,6 +13617,25 @@ mod tests {
                         ),
                     }
                     .map_err(|e| format!("{name}: {e}"))?;
+                    if base == 1600 && short == 0 && only().is_none() && !name.ends_with("_i8") {
+                        // Split `0` (`k_first = 0, k_end = 544 <= base - 1024 = 576`) runs 100% inside the
+                        // 3-stage `K` + `s_lo/s_hi` far loop in both `split_b` and `split80_b` -> must match `0-ULP`!
+                        let po_bits: Vec<u32> = read_out(b * N_HEAD * 64, &part_o)?
+                            .into_iter()
+                            .map(f32::to_bits)
+                            .collect();
+                        let ml_bits: Vec<u32> = read_out(b * N_HEAD * 2, &part_ml)?
+                            .into_iter()
+                            .map(f32::to_bits)
+                            .collect();
+                        if let Some((ref want_po, ref want_ml)) = split0_far_ref {
+                            if &po_bits != want_po || &ml_bits != want_ml {
+                                return Err(format!("{name}: split0 0-ULP far-loop mismatch"));
+                            }
+                        } else {
+                            split0_far_ref = Some((po_bits, ml_bits));
+                        }
+                    }
                     let mut n_sp = splits as i32;
                     run_smem(
                         ctx,
