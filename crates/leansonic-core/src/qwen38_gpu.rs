@@ -1966,7 +1966,8 @@ impl Qwen38GpuEngine {
         self.ensure_kv_capacity(target_cap)?;
         self.host_pos = pos;
         let pos_i32 = pos as i32;
-        self.d_pos.copy_from_host_bytes(&pos_i32.to_le_bytes())
+        self.d_pos
+            .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())
     }
 
     // ------------------------------------------------------------------------
@@ -2238,7 +2239,8 @@ impl Qwen38GpuEngine {
                 }
             }
         }
-        self.d_pos.copy_from_host_bytes(&pos_i32.to_le_bytes())
+        self.d_pos
+            .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())
     }
 
     fn ensure_batch_buffers(&mut self) -> Result<(), String> {
@@ -2364,7 +2366,8 @@ impl Qwen38GpuEngine {
         self.ple_prev2 = p2;
         self.ple_prev1 = p1;
         let pos_i32 = new_pos as i32;
-        self.d_pos.copy_from_host_bytes(&pos_i32.to_le_bytes())
+        self.d_pos
+            .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())
     }
 
     #[inline]
