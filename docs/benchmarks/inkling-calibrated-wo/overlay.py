@@ -1,9 +1,9 @@
 """Replace native W_o codes in a compact pack and optionally update their fitted scales."""
 
+import argparse
 import json
 import shutil
 import struct
-import sys
 from pathlib import Path
 
 from io_utils import SHARD, manifest, read_header, transfer
@@ -24,13 +24,18 @@ with (parent / SHARD).open("rb") as source:
     new = {"__metadata__": header["__metadata__"]} if "__metadata__" in header else {}
     position = 0
     replacements = {}
+    identical_scales = 0
     for i in range(24):
         name = f"model.llm.layers.{i}.attn.wo_ud.weight.q8_64"
         a, b = header[name + ".scales.dict_v1"]["data_offsets"]
         source.seek(base + a)
-        assert source.read(b - a) == (frames / f"{i}.dict").read_bytes(), (
-            f"scale mismatch at {i}"
-        )
+        scale_file = frames / f"{i}.dict"
+        if source.read(b - a) == scale_file.read_bytes():
+            identical_scales += 1
+        elif args.replace_scales:
+            replacements[name + ".scales.dict_v1"] = scale_file
+        else:
+            raise ValueError(f"scale mismatch at {i}")
         replacements[name + ".codes.rans_v1"] = frames / f"{i}.rans"
     for k in keys:
         t = header[k]
@@ -75,9 +80,9 @@ print(
         {
             "files": files,
             "size": sum(v["bytes"] for v in files.values()),
-            "retained_tensors": len(keys) - 24,
+            "retained_tensors": len(keys) - len(replacements),
             "changed_codes": 24,
-            "identical_scale_frames": 24,
+            "identical_scale_frames": identical_scales,
         },
         indent=2,
     )
