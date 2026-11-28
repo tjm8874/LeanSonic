@@ -2664,7 +2664,13 @@ __device__ __forceinline__ void fused_gate_up_q8(
     const size_t row = (static_cast<size_t>(ex) * kFf + channel) * 2 + (lane >> 4);
     auto weight = [&](unsigned u) {
         if constexpr (StageMajor) {
-            return w13_u128[gate_stage_offset(row, u)];
+            // A full gate plane fits within 32 bits even in byte coordinates.
+            static_assert(size_t(128) * 2 * kFf * kD / 2 < (size_t(1) << 32));
+            const unsigned row32 = static_cast<unsigned>(row);
+            const unsigned row_in_tile = row32 & 255;
+            const unsigned lane_row = (row_in_tile & ~15u) + (row_in_tile & 1) * 8 + ((row_in_tile & 15) >> 1);
+            const unsigned index32 = (((row32 >> 8) * (kD / 64) + (u >> 1)) * 256 + lane_row) * 2 + (u & 1);
+            return w13_u128[index32];
         } else {
             return w13_u128[row * 72u + u];
         }
