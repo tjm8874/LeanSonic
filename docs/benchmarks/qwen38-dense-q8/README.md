@@ -74,3 +74,20 @@ Four identical prompts, batch one, context 256, 128 outputs each, greedy generat
 At 72 GB, full Q8 increased prefill speed relative to both Basalt configurations, but decode was slower on every prompt. Q8 used 9,615,434,665 fewer model bytes and 446,693,376 more peak GPU bytes than Basalt. Keep the full Q8 profile experimental. [All IDs, per-request timings, quality metrics and cross-GPU hashes](full-matched.json.gz)
 
 All eight modified fused MoE kernel entry points passed the independent shared-expert numerical and exact-allocation memory checks. In each entry point, shortening the Q8 weight plane by one 32-code group produced an invalid read in compute-sanitizer and exit 77. [Per-kernel outcomes](fused-memcheck.txt) · [Scalar reference driver](check_shared_moe.cpp)
+
+### Four-token dense Q8 and paired BF16 reconstruction
+
+The precision and file format are identical to the Q8 baseline. During prefill, four adjacent tokens share a load of each row's packed codes and scales. Each token uses the same order of FP32 accumulation as before. Shared-expert and hyper-connection projections unpack signed bytes in pairs. The scalar entry remains available for single-token decoding and older supplied cubins.
+
+We ran both engines with the 105,692,126,511-byte package, identical 46/48 fully resident expert-layer placement on RTX PRO 5000 72GB and the same four greedy 128-token requests. Each figure is the median of cycles 1–3 after one warmup. These two runs were measured at different times.
+
+| Input tokens | Baseline prefill | Candidate prefill | Baseline decode | Candidate decode |
+|---:|---:|---:|---:|---:|
+| 33 | 331.03 | 393.42 | 104.89 | 107.02 |
+| 30 | 312.96 | 370.86 | 98.73 | 100.57 |
+| 23 | 295.46 | 346.72 | 100.09 | 102.01 |
+| 43 | 329.39 | 396.25 | 103.87 | 105.95 |
+
+All rates are tokens/s. All 2,048 generated IDs across 16 requests match. Both runs reached 76,055,314,432 bytes sampled process VRAM. The two independent teacher-forced fixtures (233 and 494 positions) produced the same FP32 logits, row metadata and eight-token canaries byte-for-byte. The measured candidate used CUDA source `44eb356` and Rust dispatch `c792380`. A later Rust compatibility change accepts baseline Q8 cubins without the new batched symbol. [Requests and SHA-256 receipts](b4-native.json.gz) · [Alternating CUDA events for the isolated kernels](b4-events.json.gz)
+
+For a direct kernel comparison, compile the baseline and candidate cubins from their respective revisions with `nvcc -std=c++17 -O3 -arch=sm_120a -Ikernels --cubin kernels/qwen38_sm120.cu`. Build `bench_reconstruct.cpp` with the CUDA driver library and run `./bench baseline.cubin candidate.cubin tiled`. For the direct scalar ABI, the exact-size `check_gemv.cpp` driver also exercises multi-token grids. That check caught a missing token stride in the initial experiment, fixed in `44eb356`.
