@@ -1,0 +1,606 @@
+{
+  "precision-test": {
+    "trial": {
+      "chunks": 100,
+      "context": 512,
+      "rows": 25500,
+      "ppl": 7.07430673108309,
+      "ref_ppl": 7.064408191101908,
+      "mean_kld": 0.003205544679340696,
+      "median_kld": 0.0012362808305884602,
+      "p99_kld": 0.031942846728220085,
+      "max_kld": 0.48425707818485786,
+      "start_chunk": 0,
+      "max_kld_chunk": 55,
+      "max_kld_position": 390,
+      "ref_floor_targets": 14,
+      "top1_matches": 24915,
+      "top1_agreement": 0.9770588235294118
+    },
+    "comparisons": {
+      "official": {
+        "parent_rows_sha256": "ae918413773daa0c56abe9095233e87596b560ea13dbc118110eeed9ae7ba6ef",
+        "trial_rows_sha256": "bca928044e69ed2851681cd666f2d68d054f1f7fdc0226f8dd286867f831a23f",
+        "chunks_with_lower_mean_kl": 54,
+        "chunks_with_higher_mean_kl": 46,
+        "paired_chunk_effects": {
+          "mean_kl_delta": {
+            "trial_vs_parent": 1.4306392723136909e-06,
+            "percentile_95": [
+              -0.00016778669074847067,
+              0.00015890265890380393
+            ]
+          },
+          "relative_ppl_change": {
+            "trial_vs_parent": 0.0005076007210872862,
+            "percentile_95": [
+              -0.0006250824103574205,
+              0.0016674271544983976
+            ]
+          },
+          "top1_fraction_delta": {
+            "trial_vs_parent": 0.0007450980392156863,
+            "percentile_95": [
+              -0.0012941176470588236,
+              0.0027058823529411765
+            ]
+          }
+        },
+        "parent_worst": {
+          "chunk": 36,
+          "position": 375,
+          "kl": [
+            0.676307863325,
+            0.150847977222
+          ],
+          "top1": [
+            220,
+            150299
+          ]
+        },
+        "trial_worst": {
+          "chunk": 55,
+          "position": 390,
+          "kl": [
+            0.012421972533,
+            0.484257078185
+          ],
+          "top1": [
+            17,
+            17
+          ]
+        },
+        "same_top1": 24921,
+        "identical_fingerprints": 0
+      },
+      "fixed_scale_fit": {
+        "parent_rows_sha256": "3e4f8a14d35c860305fb1cad7fda4884473b6193c782692a45660e0a23c8025a",
+        "trial_rows_sha256": "bca928044e69ed2851681cd666f2d68d054f1f7fdc0226f8dd286867f831a23f",
+        "chunks_with_lower_mean_kl": 46,
+        "chunks_with_higher_mean_kl": 54,
+        "paired_chunk_effects": {
+          "mean_kl_delta": {
+            "trial_vs_parent": 7.96754643179608e-05,
+            "percentile_95": [
+              -9.257486775168623e-05,
+              0.00024440790842027453
+            ]
+          },
+          "relative_ppl_change": {
+            "trial_vs_parent": 0.00019809805483799462,
+            "percentile_95": [
+              -0.0011397525109013535,
+              0.0015232936755650154
+            ]
+          },
+          "top1_fraction_delta": {
+            "trial_vs_parent": 0.0002745098039215686,
+            "percentile_95": [
+              -0.0017254901960784314,
+              0.0022745098039215687
+            ]
+          }
+        },
+        "parent_worst": {
+          "chunk": 69,
+          "position": 353,
+          "kl": [
+            0.659475297216,
+            0.025189032445
+          ],
+          "top1": [
+            1057,
+            1057
+          ]
+        },
+        "trial_worst": {
+          "chunk": 55,
+          "position": 390,
+          "kl": [
+            0.004873678512,
+            0.484257078185
+          ],
+          "top1": [
+            17,
+            17
+          ]
+        },
+        "same_top1": 24929,
+        "identical_fingerprints": 0
+      }
+    },
+    "gpu": "RTX PRO 4500",
+    "issue35_test_positions": {
+      "official": {
+        "69/353": {
+          "kl": 0.608355299862,
+          "predicted_token": 1057,
+          "agrees_with_bf16": false
+        },
+        "29/443": {
+          "kl": 0.203306371568,
+          "predicted_token": 149918,
+          "agrees_with_bf16": true
+        }
+      },
+      "fixed_scale_fit": {
+        "69/353": {
+          "kl": 0.659475297216,
+          "predicted_token": 1057,
+          "agrees_with_bf16": false
+        },
+        "29/443": {
+          "kl": 0.195639929974,
+          "predicted_token": 149918,
+          "agrees_with_bf16": true
+        }
+      },
+      "palette": {
+        "69/353": {
+          "kl": 0.025189032445,
+          "predicted_token": 1057,
+          "agrees_with_bf16": false
+        },
+        "29/443": {
+          "kl": 0.213031460034,
+          "predicted_token": 149918,
+          "agrees_with_bf16": true
+        }
+      }
+    }
+  },
+  "precision-valid": {
+    "trial": {
+      "chunks": 100,
+      "context": 512,
+      "rows": 25500,
+      "ppl": 6.50781040970752,
+      "ref_ppl": 6.498588819010602,
+      "mean_kld": 0.0027136439061825877,
+      "median_kld": 0.001003694056057252,
+      "p99_kld": 0.02722482760576983,
+      "max_kld": 0.555164258672323,
+      "start_chunk": 0,
+      "max_kld_chunk": 74,
+      "max_kld_position": 307,
+      "ref_floor_targets": 10,
+      "top1_matches": 24955,
+      "top1_agreement": 0.9786274509803922
+    },
+    "comparisons": {
+      "official": {
+        "parent_rows_sha256": "5238663e2bbc28d576cd7325b4b44bde61f9a622f1d1de767bab57d083be5f94",
+        "trial_rows_sha256": "839e9a425e26f488c947e8269eccdf746f4645ec1a5c8c53ad0157c1f173adb5",
+        "chunks_with_lower_mean_kl": 54,
+        "chunks_with_higher_mean_kl": 46,
+        "paired_chunk_effects": {
+          "mean_kl_delta": {
+            "trial_vs_parent": 6.546775901176295e-07,
+            "percentile_95": [
+              -0.00013231252955231377,
+              0.00013512578683301957
+            ]
+          },
+          "relative_ppl_change": {
+            "trial_vs_parent": 0.00044906664890967087,
+            "percentile_95": [
+              -0.0006217733174008262,
+              0.0015712648721479664
+            ]
+          },
+          "top1_fraction_delta": {
+            "trial_vs_parent": -7.843137254901961e-05,
+            "percentile_95": [
+              -0.00207843137254902,
+              0.0019215686274509803
+            ]
+          }
+        },
+        "parent_worst": {
+          "chunk": 76,
+          "position": 501,
+          "kl": [
+            0.445360823064,
+            0.08536669805
+          ],
+          "top1": [
+            386,
+            386
+          ]
+        },
+        "trial_worst": {
+          "chunk": 74,
+          "position": 307,
+          "kl": [
+            0.080820308123,
+            0.555164258672
+          ],
+          "top1": [
+            149881,
+            149922
+          ]
+        },
+        "same_top1": 24963,
+        "identical_fingerprints": 0
+      },
+      "fixed_scale_fit": {
+        "parent_rows_sha256": "77242ab0a365b911f085901cce4b4706f2e21e147491d742923039253b5bec70",
+        "trial_rows_sha256": "839e9a425e26f488c947e8269eccdf746f4645ec1a5c8c53ad0157c1f173adb5",
+        "chunks_with_lower_mean_kl": 54,
+        "chunks_with_higher_mean_kl": 46,
+        "paired_chunk_effects": {
+          "mean_kl_delta": {
+            "trial_vs_parent": -4.674984636529409e-05,
+            "percentile_95": [
+              -0.00016588494638090188,
+              6.965601612772548e-05
+            ]
+          },
+          "relative_ppl_change": {
+            "trial_vs_parent": -7.3125328765551625e-06,
+            "percentile_95": [
+              -0.0011553312926642462,
+              0.0011763006637895402
+            ]
+          },
+          "top1_fraction_delta": {
+            "trial_vs_parent": -0.0008235294117647059,
+            "percentile_95": [
+              -0.0025490196078431374,
+              0.0008627450980392157
+            ]
+          }
+        },
+        "parent_worst": {
+          "chunk": 74,
+          "position": 307,
+          "kl": [
+            0.44543834179,
+            0.555164258672
+          ],
+          "top1": [
+            149922,
+            149922
+          ]
+        },
+        "trial_worst": {
+          "chunk": 74,
+          "position": 307,
+          "kl": [
+            0.44543834179,
+            0.555164258672
+          ],
+          "top1": [
+            149922,
+            149922
+          ]
+        },
+        "same_top1": 24978,
+        "identical_fingerprints": 0
+      }
+    },
+    "gpu": "RTX PRO 5000"
+  },
+  "compact-test": {
+    "trial": {
+      "chunks": 100,
+      "context": 512,
+      "rows": 25500,
+      "ppl": 7.084059595446833,
+      "ref_ppl": 7.064408191101908,
+      "mean_kld": 0.007653723781015893,
+      "median_kld": 0.0034889876817507035,
+      "p99_kld": 0.0671174576639807,
+      "max_kld": 1.3665221110039556,
+      "start_chunk": 0,
+      "max_kld_chunk": 36,
+      "max_kld_position": 319,
+      "ref_floor_targets": 14,
+      "top1_matches": 24497,
+      "top1_agreement": 0.9606666666666667
+    },
+    "comparisons": {
+      "compact_parent": {
+        "parent_rows_sha256": "0c3988db54e5ddfc5e86d83b8df3d91ecdb6b4663c8e219ba2351eed27da118b",
+        "trial_rows_sha256": "b5a5d985de261492f74c837b7fe4e9f02a7c41e599930052e115a209348627ce",
+        "chunks_with_lower_mean_kl": 54,
+        "chunks_with_higher_mean_kl": 46,
+        "paired_chunk_effects": {
+          "mean_kl_delta": {
+            "trial_vs_parent": -9.441067805039215e-05,
+            "percentile_95": [
+              -0.00027350575651156867,
+              8.04297643813333e-05
+            ]
+          },
+          "relative_ppl_change": {
+            "trial_vs_parent": 4.637934440732318e-05,
+            "percentile_95": [
+              -0.0011166801628909896,
+              0.0012141375949201003
+            ]
+          },
+          "top1_fraction_delta": {
+            "trial_vs_parent": -0.001568627450980392,
+            "percentile_95": [
+              -0.0034509803921568627,
+              0.00023529411764705883
+            ]
+          }
+        },
+        "parent_worst": {
+          "chunk": 36,
+          "position": 319,
+          "kl": [
+            1.462040354451,
+            1.366522111004
+          ],
+          "top1": [
+            149876,
+            149876
+          ]
+        },
+        "trial_worst": {
+          "chunk": 36,
+          "position": 319,
+          "kl": [
+            1.462040354451,
+            1.366522111004
+          ],
+          "top1": [
+            149876,
+            149876
+          ]
+        },
+        "same_top1": 24874,
+        "identical_fingerprints": 0
+      },
+      "fixed_scale_fit": {
+        "parent_rows_sha256": "294719723c76c3a167f2a67565e0d840adff22d21a5f6e9b07063cbff269ea1f",
+        "trial_rows_sha256": "b5a5d985de261492f74c837b7fe4e9f02a7c41e599930052e115a209348627ce",
+        "chunks_with_lower_mean_kl": 47,
+        "chunks_with_higher_mean_kl": 53,
+        "paired_chunk_effects": {
+          "mean_kl_delta": {
+            "trial_vs_parent": -3.0816598113411735e-05,
+            "percentile_95": [
+              -0.0001983033952350195,
+              0.00013407995310039218
+            ]
+          },
+          "relative_ppl_change": {
+            "trial_vs_parent": -0.0003969787560723378,
+            "percentile_95": [
+              -0.001593227646360649,
+              0.0007630375352976829
+            ]
+          },
+          "top1_fraction_delta": {
+            "trial_vs_parent": -0.0010980392156862745,
+            "percentile_95": [
+              -0.002784313725490196,
+              0.0005098039215686275
+            ]
+          }
+        },
+        "parent_worst": {
+          "chunk": 36,
+          "position": 319,
+          "kl": [
+            1.598130133022,
+            1.366522111004
+          ],
+          "top1": [
+            149876,
+            149876
+          ]
+        },
+        "trial_worst": {
+          "chunk": 36,
+          "position": 319,
+          "kl": [
+            1.598130133022,
+            1.366522111004
+          ],
+          "top1": [
+            149876,
+            149876
+          ]
+        },
+        "same_top1": 24930,
+        "identical_fingerprints": 0
+      }
+    },
+    "gpu": "RTX 5070 Ti",
+    "issue35_test_positions": {
+      "compact_parent": {
+        "69/353": {
+          "kl": 0.915735182142,
+          "predicted_token": 1057,
+          "agrees_with_bf16": false
+        },
+        "29/443": {
+          "kl": 0.202091343837,
+          "predicted_token": 149918,
+          "agrees_with_bf16": true
+        }
+      },
+      "fixed_scale_fit": {
+        "69/353": {
+          "kl": 0.986205754692,
+          "predicted_token": 1057,
+          "agrees_with_bf16": false
+        },
+        "29/443": {
+          "kl": 0.181279404312,
+          "predicted_token": 149918,
+          "agrees_with_bf16": true
+        }
+      },
+      "palette": {
+        "69/353": {
+          "kl": 0.999990610637,
+          "predicted_token": 1057,
+          "agrees_with_bf16": false
+        },
+        "29/443": {
+          "kl": 0.179953178416,
+          "predicted_token": 149918,
+          "agrees_with_bf16": true
+        }
+      }
+    }
+  },
+  "compact-valid": {
+    "trial": {
+      "chunks": 100,
+      "context": 512,
+      "rows": 25500,
+      "ppl": 6.536111105997402,
+      "ref_ppl": 6.498588819010602,
+      "mean_kld": 0.006947368061730544,
+      "median_kld": 0.003007395488245631,
+      "p99_kld": 0.06535133081947048,
+      "max_kld": 0.7331409516443546,
+      "start_chunk": 0,
+      "max_kld_chunk": 12,
+      "max_kld_position": 317,
+      "ref_floor_targets": 10,
+      "top1_matches": 24634,
+      "top1_agreement": 0.9660392156862745
+    },
+    "comparisons": {
+      "compact_parent": {
+        "parent_rows_sha256": "e50fcf6be3c338ecbf6eada5b698d8943547d032f1356f92783472fb0245f757",
+        "trial_rows_sha256": "bd8c151e04f074bf139ac5aa7be929953b60f8bacb0528ab75faa3cb87fb8d7c",
+        "chunks_with_lower_mean_kl": 53,
+        "chunks_with_higher_mean_kl": 47,
+        "paired_chunk_effects": {
+          "mean_kl_delta": {
+            "trial_vs_parent": -5.380131922901961e-06,
+            "percentile_95": [
+              -0.00016691798066984314,
+              0.00015985597152007842
+            ]
+          },
+          "relative_ppl_change": {
+            "trial_vs_parent": 0.000813770122943602,
+            "percentile_95": [
+              -0.0002810969321557398,
+              0.0019256276350314962
+            ]
+          },
+          "top1_fraction_delta": {
+            "trial_vs_parent": -0.00043137254901960784,
+            "percentile_95": [
+              -0.002235294117647059,
+              0.001411764705882353
+            ]
+          }
+        },
+        "parent_worst": {
+          "chunk": 12,
+          "position": 317,
+          "kl": [
+            0.744671434448,
+            0.733140951644
+          ],
+          "top1": [
+            197045,
+            197045
+          ]
+        },
+        "trial_worst": {
+          "chunk": 12,
+          "position": 317,
+          "kl": [
+            0.744671434448,
+            0.733140951644
+          ],
+          "top1": [
+            197045,
+            197045
+          ]
+        },
+        "same_top1": 24974,
+        "identical_fingerprints": 0
+      },
+      "fixed_scale_fit": {
+        "parent_rows_sha256": "d5aa8752a333208a3593c96a9b0c0735076bd9551722fc87b9971153bd89b786",
+        "trial_rows_sha256": "bd8c151e04f074bf139ac5aa7be929953b60f8bacb0528ab75faa3cb87fb8d7c",
+        "chunks_with_lower_mean_kl": 50,
+        "chunks_with_higher_mean_kl": 50,
+        "paired_chunk_effects": {
+          "mean_kl_delta": {
+            "trial_vs_parent": 5.003009335164702e-05,
+            "percentile_95": [
+              -9.664184031694127e-05,
+              0.00020035785593643134
+            ]
+          },
+          "relative_ppl_change": {
+            "trial_vs_parent": 4.533918224883397e-06,
+            "percentile_95": [
+              -0.0011406594577053244,
+              0.0010988452441532605
+            ]
+          },
+          "top1_fraction_delta": {
+            "trial_vs_parent": -0.0006274509803921569,
+            "percentile_95": [
+              -0.002235294117647059,
+              0.001019607843137255
+            ]
+          }
+        },
+        "parent_worst": {
+          "chunk": 12,
+          "position": 317,
+          "kl": [
+            1.625773596596,
+            0.733140951644
+          ],
+          "top1": [
+            197045,
+            197045
+          ]
+        },
+        "trial_worst": {
+          "chunk": 12,
+          "position": 317,
+          "kl": [
+            1.625773596596,
+            0.733140951644
+          ],
+          "top1": [
+            197045,
+            197045
+          ]
+        },
+        "same_top1": 24984,
+        "identical_fingerprints": 0
+      }
+    },
+    "gpu": "RTX 5060 Ti"
+  }
+}

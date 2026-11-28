@@ -85,3 +85,20 @@ Run `python fit_palette.py ORIGINAL_BF16_SHARD COVARIANCE_DIRECTORY FIXED_SCALE_
 The packed shard and tokenizer occupy 19,353,438,454 bytes, 752 bytes more than the fixed-scale fit and 175,967,208 bytes less than the original BF16 distribution. All 1,220 other tensor payloads were re-read and verified. Across 24 layers the candidate changed 30,536 scale entries and 4,689,933 codes. Covariance-weighted projection error fell 5.57% on the fitting windows and 4.10% on the eight held-out training windows. All 24 layers improved the held-out projection error. These measurements describe the output projection in isolation. Full-model KL and PPL are evaluated separately. [Per-layer losses and SHA-256 digests](palette-fit-layers.json) · [Package sizes and hashes](palette-fit-package.json)
 
 Applying the fitted scale and code frames to the 16 GB package with `overlay.py PARENT FRAMES DEST --replace-scales` produced a 13,407,194,144-byte shard and tokenizer, 752 bytes above the compact fixed-scale fit. All 951 remaining payloads were re-read and verified. The two GPU classes use separate packages and their BF16 scores are compared within each class. [Compact file sizes and hashes](palette-fit-compact.json)
+
+### BF16 corpus results for the train-calibrated scale dictionary
+
+Both the test and validation splits contain 25,500 predictions from 100 disjoint 512-token chunks. Each candidate and its controls use the same GPU, oracle, input histories, FP16 KV and release kernels within that row. The earlier fixed-scale controls are in the tables above. The two positions originally reported in #35 are shown separately for test.
+
+| Package and split | GPU | Mean KL | Worst KL (chunk / position) | BF16 top-1 / 25,500 | PPL |
+| --- | --- | ---: | ---: | ---: | ---: |
+| precision test | RTX PRO 4500 | 0.0032055 | 0.484257 (55 / 390) | 24,915 | 7.074307 |
+| precision valid | RTX PRO 5000 | 0.0027136 | 0.555164 (74 / 307) | 24,955 | 6.507810 |
+| compact test | RTX 5070 Ti | 0.0076537 | 1.366522 (36 / 319) | 24,497 | 7.084060 |
+| compact valid | RTX 5060 Ti | 0.0069474 | 0.733141 (12 / 317) | 24,634 | 6.536111 |
+
+On the precision test split the earlier release's worst row (36/375) fell from KL 0.676308 to 0.150848. The candidate's worst row moved to 55/390, where KL rose from 0.012422 to 0.484257. At the historical #35 probe 69/353, KL fell from 0.608355 to 0.025189, but the predicted token remained 1057 instead of BF16's 2952. At 29/443 the candidate kept the correct prediction and KL rose from 0.203306 to 0.213031. These numbers use the same release and corpus oracle for both arms.
+
+Keep this pack experimental. Precision validation worst KL worsened from 0.445361 to 0.555164 and the test mean exceeded the 0.0030 target. Compact test top-1 fell by 40 matches compared with #236 (96.067% versus 96.224%), below the 96.5% target. The 4.10% reduction in held-out projection error did not predict improvement across the two full-model splits.
+
+[Summary, paired whole-chunk bootstrap intervals, worst rows and #35 probes](palette-bf16-splits.json). Gzipped CSVs contain the 25,500 aligned rows of each arm, in the original DIAG_ROWS format: [precision test](palette-precision-test.rows.gz), [precision validation](palette-precision-valid.rows.gz), [compact test](palette-compact-test.rows.gz), [compact validation](palette-compact-valid.rows.gz).
