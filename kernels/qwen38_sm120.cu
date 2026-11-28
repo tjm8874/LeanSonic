@@ -4484,7 +4484,7 @@ extern "C" __global__ void q38_dense_q8_gemm_b4(
 extern "C" __global__ void q38_hc_q8_down_inject(
     const uint32_t* weights, const uint16_t* scales, const float4* normed,
     float* low, float* inject, int rows) {
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int token = blockIdx.y;
     pdl_wait();
     if (row < rows) {
