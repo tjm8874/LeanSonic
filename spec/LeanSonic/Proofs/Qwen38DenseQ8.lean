@@ -11,9 +11,10 @@ private def launch (name : String) (threads regs shared ctas l1 : Nat) : KernelR
 
 def kernels : List KernelResourceSpec := [
   launch "q38_dense_q8_gemm_b4" 256 40 0 6 120,
-  launch "q38_dense_q8_gemv" 256 38 0 6 120,
-  launch "q38_hc_q8_down_inject" 256 39 0 6 120,
-  launch "q38_hc_q8_up_mix" 256 42 0 5 120,
+  launch "q38_dense_q8_gemv" 256 40 10240 5 64,
+  launch "q38_dense_q8_gemv_long" 256 40 40960 2 28,
+  launch "q38_hc_q8_down_inject" 256 39 40960 2 28,
+  launch "q38_hc_q8_up_mix" 256 39 1280 6 112,
   launch "q38_embed_q8_hc4" 256 14 0 6 120,
   -- Dynamic shared memory for the largest supported shared-expert width, 2,560.
   launch "q38_shared_q8_projection" 256 40 11520 5 64,

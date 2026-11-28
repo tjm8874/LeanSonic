@@ -529,8 +529,16 @@ impl DenseProjection {
             [one] => DeviceBuf::from_host_bytes(ctx, one),
             many => DeviceBuf::from_host_bytes(ctx, &many.concat()),
         };
+        let long_kernel = if matches!(cols, 6144 | 10240) {
+            optional_module_function(ctx, module, "q38_dense_q8_gemv_long")?
+        } else {
+            None
+        };
         Ok(Self::Q8 {
-            kernel: module_function(ctx, module, "q38_dense_q8_gemv")?,
+            kernel: match long_kernel {
+                Some(kernel) => kernel,
+                None => module_function(ctx, module, "q38_dense_q8_gemv")?,
+            },
             batch_kernel: optional_module_function(ctx, module, "q38_dense_q8_gemm_b4")?,
             weights: upload(&weights)?,
             scales: upload(&scales)?,

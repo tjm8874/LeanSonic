@@ -4416,54 +4416,103 @@ extern "C" __global__ void q38_hc_up_mix4_b2(
 
 // All lanes of one warp evaluate a stored Q8 row. Reconstruct the BF16
 // weight before the FP32 dot to match the independent packed-weight teacher.
-__device__ __forceinline__ float q38_q8_row_dot(
-    const uint32_t* weights, const uint16_t* scales, const float4* input,
-    int row, int cols) {
-    const int lane = threadIdx.x & 31;
-    const int words = cols / 4;
-    const uint32_t* w = weights + static_cast<size_t>(row) * words;
-    const uint16_t* sc = scales + static_cast<size_t>(row) * (cols / 32);
-    float acc = 0.0f;
-    for (int i = lane; i < words; i += 32) {
-        const float4 weights4 = q38_scaled_q8_word(w[i], sc[i / 8]);
-        const float4 v = input[i];
-        acc = fmaf(weights4.x, v.x, acc);
-        acc = fmaf(weights4.y, v.y, acc);
-        acc = fmaf(weights4.z, v.z, acc);
-        acc = fmaf(weights4.w, v.w, acc);
+// Eight lanes own a row. Each lane loads four adjacent code words, and
+// keeps the four original FP32 accumulation chains separate until reduction.
+__device__ __forceinline__ void q38_q8_row_dot(const uint4* w, const uint16_t* sc,
+    const float4* x, int words, float (&acc)[4]) {
+    for (int i = (threadIdx.x & 7) * 4; i < words; i += 32) {
+        const uint4 codes = w[i / 4];
+        const uint32_t parts[4] = {codes.x, codes.y, codes.z, codes.w};
+        const uint16_t scale = sc[i / 8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float4 q = q38_scaled_q8_word(parts[j], scale);
+            const float4 v = x[i + j];
+            acc[j] = fmaf(q.x, v.x, acc[j]);
+            acc[j] = fmaf(q.y, v.y, acc[j]);
+            acc[j] = fmaf(q.z, v.z, acc[j]);
+            acc[j] = fmaf(q.w, v.w, acc[j]);
+        }
     }
-    return warp_sum(acc);
 }
 
-extern "C" __global__ void q38_dense_q8_gemv(
-    const uint32_t* weights, const uint16_t* scales,
-    const float4* input, float* output, int rows, int cols) {
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+__device__ __forceinline__ float q38_q8_reduce_row(float (&acc)[4]) {
+#pragma unroll
+    for (int mask = 4; mask; mask >>= 1) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[j] += __shfl_xor_sync(__activemask(), acc[j], mask, 8);
+    }
+    return (acc[0] + acc[2]) + (acc[1] + acc[3]);
+}
+
+// Each warp owns a row. Transpose uint2 loads inside the warp to retain the
+// original sequence of FP32 FMAs in each lane, including the final partial tile.
+template<bool HC, int Width = 0, int Tile = 640>
+__device__ __forceinline__ void q38_q8_project(const uint32_t* weights,
+    const uint16_t* scales, const float4* input, float* output, float* inject, int rows, int cols, float4* x) {
+    constexpr int tile = Tile;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + threadIdx.x / 32;
+    const int words = (Width ? Width : cols) / 4;
     pdl_wait();
-    if (row < rows) {
-        const int lane = threadIdx.x & 31;
-        const int words = cols / 4;
-        const uint32_t* w = weights + static_cast<size_t>(row) * words;
-        const uint16_t* sc = scales + static_cast<size_t>(row) * (cols / 32);
-        const float4* x = input + static_cast<size_t>(blockIdx.y) * words;
-        float acc = 0.0f;
-        for (int i = lane; i < words; i += 32) {
-            const uint32_t codes = w[i];
-            const float scale = bf16_to_f32(sc[i / 8]);
-            const float4 v = x[i];
-            const float elements[] = {v.x, v.y, v.z, v.w};
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int code = static_cast<int8_t>(codes >> (8 * j));
-                uint16_t rounded;
-                asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(rounded) : "f"(code * scale));
-                acc = fmaf(bf16_to_f32(rounded), elements[j], acc);
+    float acc = 0.f;
+    for (int base = 0; base < words; base += tile) {
+        const int n = min(tile, words - base);
+        for (int i = threadIdx.x; i < n; i += 256)
+            x[i] = input[static_cast<size_t>(blockIdx.y) * words + base + i];
+        __syncthreads();
+        if (row < rows) {
+            const size_t offset = static_cast<size_t>(row) * words + base;
+            const uint2* w = reinterpret_cast<const uint2*>(weights + offset);
+            const uint16_t* sc = scales + offset / 8;
+            for (int start = 0; start < n; start += 64) {
+                const uint2 pair = start + 2 * lane < n ? w[start / 2 + lane] : make_uint2(0, 0);
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int i = start + 32 * h + lane;
+                    const int src = 16 * h + lane / 2;
+                    const unsigned even = __shfl_sync(0xffffffffu, pair.x, src);
+                    const unsigned odd = __shfl_sync(0xffffffffu, pair.y, src);
+                    if (i < n) {
+                        const float4 q = q38_scaled_q8_word((lane & 1) ? odd : even, sc[i / 8]);
+                        const float4 v = x[i];
+                        acc = fmaf(q.x, v.x, acc);
+                        acc = fmaf(q.y, v.y, acc);
+                        acc = fmaf(q.z, v.z, acc);
+                        acc = fmaf(q.w, v.w, acc);
+                    }
+                }
             }
         }
-        const float sum = warp_sum(acc);
-        if ((threadIdx.x & 31) == 0) output[static_cast<size_t>(blockIdx.y) * rows + row] = sum;
+        if (base + n < words) __syncthreads();
+    }
+    const float v = warp_sum(acc);
+    if (row < rows && lane == 0) {
+        if constexpr (HC) {
+            if (row < 320) output[blockIdx.y * 320 + row] = ptx_silu(0.25f * v);
+            else inject[blockIdx.y * 4 + row - 320] = v;
+        } else output[static_cast<size_t>(blockIdx.y) * rows + row] = v;
     }
     pdl_trigger();
+}
+
+extern "C" __global__ void q38_dense_q8_gemv(const uint32_t* weights, const uint16_t* scales,
+    const float4* input, float* output, int rows, int cols) {
+    __shared__ float4 x[640];
+    if (cols == 2560) q38_q8_project<false, 2560>(weights, scales, input, output, nullptr, rows, cols, x);
+    else q38_q8_project<false>(weights, scales, input, output, nullptr, rows, cols, x);
+}
+
+// Keep the short-vector head's shared allocation small. Long projections
+// can stage the entire activation without multiple CTA barriers.
+extern "C" __global__ void q38_dense_q8_gemv_long(const uint32_t* weights, const uint16_t* scales,
+    const float4* input, float* output, int rows, int cols) {
+    __shared__ float4 x[2560];
+    if (cols == 6144)
+        q38_q8_project<false, 6144, 2560>(weights, scales, input, output, nullptr, rows, cols, x);
+    else
+        q38_q8_project<false, 10240, 2560>(weights, scales, input, output, nullptr, rows, cols, x);
 }
 
 // Four adjacent token rows share one group's codes, scales and reconstructed
@@ -4508,39 +4557,29 @@ extern "C" __global__ void q38_dense_q8_gemm_b4(
 extern "C" __global__ void q38_hc_q8_down_inject(
     const uint32_t* weights, const uint16_t* scales, const float4* normed,
     float* low, float* inject, int rows) {
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int token = blockIdx.y;
-    pdl_wait();
-    if (row < rows) {
-        const float sum = q38_q8_row_dot(weights, scales, normed + token * kD, row, 4 * kD);
-        if ((threadIdx.x & 31) == 0) {
-            if (row < 320) low[token * 320 + row] = ptx_silu(0.25f * sum);
-            else inject[token * 4 + row - 320] = sum;
-        }
-    }
-    pdl_trigger();
+    __shared__ float4 x[2560];
+    q38_q8_project<true, 4 * kD, 2560>(weights, scales, normed, low, inject, rows, 4 * kD, x);
 }
 
 extern "C" __global__ void q38_hc_q8_up_mix(
     const uint32_t* weights, const uint16_t* scales, const float4* low,
     const float* normed, float* mixed) {
-    const int d = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int token = blockIdx.y;
+    __shared__ float4 x[80];
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int d = blockIdx.x * 8 + tid / 32;
     pdl_wait();
+    if (tid < 80) x[tid] = low[blockIdx.y * 80 + tid];
+    __syncthreads();
     if (d < kD) {
-        float contributions[4];
-        #pragma unroll
-        for (int stream = 0; stream < 4; ++stream) {
-            const int row = stream * kD + d;
-            float dot = q38_q8_row_dot(weights, scales, low + token * 80, row, 320);
-            if ((threadIdx.x & 31) == 0)
-                contributions[stream] = ptx_sigmoid(dot) * normed[token * 4 * kD + row];
-        }
-        if ((threadIdx.x & 31) == 0) {
-            const float a = contributions[0] + contributions[2];
-            const float b = contributions[1] + contributions[3];
-            mixed[token * kD + d] = 0.25f * (a + b);
-        }
+        const int row = (lane / 8) * kD + d;
+        float acc[4] = {};
+        q38_q8_row_dot(reinterpret_cast<const uint4*>(weights) + row * 20,
+                       scales + row * 10, x, 80, acc);
+        const float dot = q38_q8_reduce_row(acc);
+        float v = (lane & 7) == 0 ? ptx_sigmoid(dot) * normed[blockIdx.y * 4 * kD + row] : 0.f;
+        v += __shfl_down_sync(0xffffffffu, v, 16);
+        v += __shfl_down_sync(0xffffffffu, v, 8);
+        if (lane == 0) mixed[blockIdx.y * kD + d] = 0.25f * v;
     }
     pdl_trigger();
 }
