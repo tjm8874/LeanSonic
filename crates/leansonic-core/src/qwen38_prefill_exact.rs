@@ -35,7 +35,7 @@ fn wide_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Result<
         if !short {
             let mut bits = vec![0.0; n * 2];
             output.copy_to_host_f32(&mut bits)?;
-            for pair in bits.chunks_exact(2) {
+            for pair in bits.as_chunks::<2>().0 {
                 assert_eq!(
                     [pair[0].to_bits(), pair[1].to_bits()],
                     [0xc0003c00, 0xb4003800]
@@ -61,7 +61,9 @@ fn wide_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Result<
                 .collect();
             let bytes: Vec<u8> = match bits {
                 4 => vals
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|z| (z[0] | (z[1] << 4)) as u8)
                     .collect(),
                 8 => vals.iter().map(|&z| z as u8).collect(),
