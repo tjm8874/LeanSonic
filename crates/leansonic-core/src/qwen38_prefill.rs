@@ -7,9 +7,14 @@ pub(super) const WEIGHT_TILE_MIN_ROWS: usize = 256;
 pub(super) const MAX_PROMPT_ROWS: usize = 1024;
 
 pub(crate) fn inline_cuda(source: &str) -> String {
-    source.replace(
-        "#ifndef __CUDACC_RTC__\n#include \"qwen38_prefill_sm120.cu\"\n#endif",
+    let extra = format!(
+        "{}\n{}",
         include_str!("../../../kernels/qwen38_prefill_sm120.cu"),
+        include_str!("../../../kernels/qwen38_qsa_sm120.cu"),
+    );
+    source.replace(
+        "#ifndef __CUDACC_RTC__\n#include \"qwen38_prefill_sm120.cu\"\n#include \"qwen38_qsa_sm120.cu\"\n#endif",
+        &extra,
     )
 }
 

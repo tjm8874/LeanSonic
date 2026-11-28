@@ -207,6 +207,7 @@ LEANSONIC_CTX=36864 LEANSONIC_BENCH_DECODE_AT=32768 \
 | `CUDA_DEVICE_ORDER=PCI_BUS_ID` | 全GPU実行 | マルチGPU環境で `CUDA_VISIBLE_DEVICES` を `nvidia-smi` の物理 PCIe 番号と一致させる。 |
 | `LEANSONIC_CTX=<tokens>` | Inkling / Qwen3.8 | 最大 KV・QSA 文脈長を指定（Qwen3.8 は必要に応じて上限まで自動拡張）。 |
 | `Q38_PREFILL_CHUNK=<tokens>` | Qwen3.8 | 長いプロンプトを一度に処理するトークン数の上限（512〜1024、既定は1024）。64を指定すると従来の経路を使います。VRAM が足りない場合はチャンクを半分ずつ縮め、最小で従来の64に戻します。投機検証の上限は8トークンです。 |
+| `LEANSONIC_Q38_KV=int8\|fp16` | Qwen3.8 | QSA KV キャッシュ形式（既定 `int8`：32要素単位アフィン 8-bit + FP16 `(scale, min)` で QSA KV の VRAM・帯域を約44%削減；従来の FP16 キャッシュは `fp16` を指定）。 |
 | `LEANSONIC_BENCH_DECODE_AT=<pos>` | `bench` | Prefill 後にデコード位置を `<pos>` へ移動し、長文脈時の Decode 速度のみを高速測定。 |
 | `LEANSONIC_EVAL_DUMP=<file.f32>` | `bench` | 全語彙 FP32 ロジットをバイナリ出力（`LEANSONIC_EVAL_FORCE=id1,id2,...` と併用し KLD / `0-ULP` 検証に使用）。 |
 | `LEANSONIC_PREFILL_CHUNK=<64..1024>` | Inkling | Batched Prefill のチャンク幅を固定または上限設定。 |
