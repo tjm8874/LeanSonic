@@ -1,0 +1,8 @@
+2304 packed outputs and 576 group scales: match
+========= ERROR SUMMARY: 0 errors
+2304 packed outputs and 576 group scales: match
+========= ERROR SUMMARY: 0 errors
+2304 packed outputs and 576 group scales: match
+========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+2304 packed outputs and 576 group scales: match
+========= ERROR SUMMARY: 0 errors

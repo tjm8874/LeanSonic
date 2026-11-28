@@ -1,0 +1,23 @@
+{
+  "stock": {
+    "kernel": "ink2_moe_nvfp4_dp4a_up_half_q8_packed_scales",
+    "launches": 44,
+    "sum_us": 1003.654,
+    "min_us": 22.464,
+    "max_us": 23.296
+  },
+  "base": {
+    "kernel": "ink2_moe_nvfp4_dp4a_up_stage_q8_packed_scales",
+    "launches": 44,
+    "sum_us": 1019.527,
+    "min_us": 22.368,
+    "max_us": 23.904
+  },
+  "trial": {
+    "kernel": "ink2_moe_nvfp4_dp4a_up_stage_q8_packed_scales",
+    "launches": 44,
+    "sum_us": 1043.941,
+    "min_us": 23.168,
+    "max_us": 24.288
+  }
+}
