@@ -317,6 +317,7 @@ Detailed engineering & hardware verification reports are published in **both Eng
 - **`v0.10.0`**: [English](./docs/releases/v0.10.0_report.md) | [日本語](./docs/releases/v0.10.0_report.ja.md) — Adaptive Spilled `spec_k` Governor & Unified `DFlash 2` Default Drafter
 - **`v0.11.0` (`Inkling-2-Mini` Final Edition)**: [English](./docs/releases/v0.11.0_report.md) | [日本語](./docs/releases/v0.11.0_report.ja.md) — Two-Tier `16g` Speed (`10,222 tok/s` Prefill / `235.9 tok/s` Spec, `0` Spill) & `32g` Precision (`15,057 tok/s` Prefill / `313.9 tok/s` Spec / `mean_kld = 0.002989`) Packs
 - **`v1.0.0` (General Availability — `Qwen3.8-Flash-Next` & `Inkling-2-Mini`)**: [English](./docs/releases/v1.0.0_report.md) | [日本語](./docs/releases/v1.0.0_report.ja.md) — Full `106 GB` `Qwen3.8-Flash-Next` (`48/48` `Z24` VRAM, `7.9s` Load, `504.4 tok/s` Batched Prefill, `179.6–200.8 tok/s` Full-VRAM `MTP` `--spec 1`, `68.7 tok/s` `PRO 4500` `CalibratedMixed`, `212` Lean 4 Theorems)
+- **`v1.1.0` (Autonomous Batch Optimization — `Qwen3.8` Quality/MTP/Engram & `Inkling` Pack Polish)**: [English](./docs/releases/v1.1.0_report.md) | [日本語](./docs/releases/v1.1.0_report.ja.md) — 20-PR Integration: Folded RMSNorm Fix (`KL -55.6%`, `93.9%` Code MTP Acceptance `191.1–201.9 tok/s`), Native Dense `Q8/Q4` (`KL 0.02293`), `Resident Engram` (`2.06s`), `16K` Elastic `Mixed` KV, Stage-Major `Inkling` Prefill (`+10.3–11.5%`) & `223` Lean 4 Theorems
 
 ---
 
