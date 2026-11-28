@@ -334,6 +334,43 @@ class PackInklingTextTest(unittest.TestCase):
                 self.assertEqual(prefix + "scales.dict_v1" in tensors, use_dict)
                 self.assertEqual(prefix + "scales" in tensors, not use_dict)
 
+    def test_compact_attention_preserves_bf16_and_rejects_mixed_representations(self):
+        name = "model.llm.layers.0.attn.wq_du.weight"
+        prefix = name + ".q8_64."
+        with tempfile.TemporaryDirectory() as tmp, patch("pack_inkling_text.attention_matrices",
+                return_value={name: (2, 2, 2304, prefix)}):
+            folder = Path(tmp)
+            source, output = folder / "source", folder / "output"
+            raw = b"\x80\x3f" * 4608
+            header = {
+                "model.llm.embed.weight": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]},
+                "model.llm.unembed.weight": {"dtype": "BF16", "shape": [1], "data_offsets": [2, 4]},
+                name: {"dtype": "BF16", "shape": [2, 2304], "data_offsets": [4, 4 + len(raw)]},
+            }
+
+            def write(payload):
+                encoded = json.dumps(header).encode()
+                source.write_bytes(struct.pack("<Q", len(encoded)) + encoded + payload)
+
+            write(b"EEHH" + raw)
+            pack(source, output, compact_bf16_attention=True)
+            with output.open("rb") as f:
+                encoded = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+            self.assertNotIn(name, encoded)
+            self.assertIn(name + ".bf16planes_v1", encoded)
+            self.assertNotIn(prefix + "codes", encoded)
+            self.assertLess(output.stat().st_size, source.stat().st_size)
+            repeat = folder / "repeat"
+            pack(output, repeat, compact_bf16_attention=True)
+            self.assertEqual(output.read_bytes(), repeat.read_bytes())
+            with self.assertRaisesRegex(ValueError, "choose either"):
+                pack(source, folder / "mixed", compact_bf16_attention=True, prepack_attention=True)
+            header[name + ".bf16planes_v1"] = {"dtype": "U8", "shape": [8],
+                                              "data_offsets": [4 + len(raw), 12 + len(raw)]}
+            write(b"EEHH" + raw + bytes(8))
+            with self.assertRaisesRegex(ValueError, "conflicting BF16 attention"):
+                pack(source, folder / "conflict", compact_bf16_attention=True)
+
     def test_entropy_q8_codes_and_scale_dictionary_compose_in_either_order(self):
         name = "projection.weight"
         prefix = name + ".q8_64."
