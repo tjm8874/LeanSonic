@@ -1129,6 +1129,32 @@ def kInk2MoeNvfp4TcUpSituPackedScales : KernelResourceSpec :=
     hasStackSpill := false
     hasHotLoopLibmCall := false }
 
+/-- Physical gate/up rows interleave the two 8-row halves of each 16-row group. -/
+private def gatePhysicalRow (r : Nat) := r / 16 * 16 + r % 8 * 2 + r / 8 % 2
+
+set_option maxRecDepth 4096 in
+theorem gate_stage_row_roundtrip (r : Fin 256) :
+    gatePhysicalRow r.val < 256 ∧
+    (gatePhysicalRow r.val / 16 * 16 + gatePhysicalRow r.val % 2 * 8 +
+      gatePhysicalRow r.val % 16 / 2) = r.val := by
+  revert r
+  decide
+
+def kInk2MoeNvfp4TcUpStage : KernelResourceSpec :=
+  { kInk2MoeNvfp4TcUpSituPackedScales with
+    name := "ink2_moe_nvfp4_tc_up_stage_packed_scales"
+    rawRegsPerThread := 125
+    userSmemPerCtaBytes := 62480 + 32 }
+
+def kInk2PackNvfp4GateStages : KernelResourceSpec :=
+  { kInk2MoeNvfp4TcUpStage with
+    name := "ink2_pack_nvfp4_gate_stages"
+    rawRegsPerThread := 16
+    userSmemPerCtaBytes := 0 }
+
+theorem ink2_moe_nvfp4_tc_up_stage_valid : ValidSm120Kernel kInk2MoeNvfp4TcUpStage := by decide
+theorem ink2_pack_nvfp4_gate_stages_valid : ValidSm120Kernel kInk2PackNvfp4GateStages := by decide
+
 def kInk2MoeNvfp4TcDownPackedScales : KernelResourceSpec :=
   { name := "ink2_moe_nvfp4_tc_down_packed_scales"
     threadsPerCta := 512
