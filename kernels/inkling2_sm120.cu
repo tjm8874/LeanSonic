@@ -10961,6 +10961,13 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     const int lane = tid & 31;
     const int wr = warp_id >> 1; // 0..7 (`8` row-warps x `32` rows = `256` weight rows!)
     const int wt = warp_id & 1;  // 0..1 (`2` token-warps x `64` tokens = `128` tokens!)
+    // Striping the warp pair across rows lets both warps compute even when
+    // an expert has fewer than 65 tokens. The CTA still owns 256 x 128.
+    constexpr bool RowWarps = GateUp && PackedScales && !Ternary;
+    constexpr int RowGroups = RowWarps ? 1 : 2;
+    constexpr int TokenGroups = RowWarps ? 16 : 8;
+    const int row_base = wr * 32 + (RowWarps ? wt * 16 : 0);
+    const int token_base = RowWarps ? 0 : wt * 64;
     const int g = lane >> 2;     // 0..7
     const int t = lane & 3;      // 0..3
     const int sfa_row = ((lane & 1) << 3) | (lane >> 2);
@@ -11025,7 +11032,7 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
         cp_async_commit_grp();
     };
 
-    float acc[2][8][4] = {};
+    float acc[RowGroups][TokenGroups][4] = {};
     // Packed-scale producers already read through registers. Sanitize once before
     // sharing each word. Raw-scale producers copy directly to shared memory.
     auto finite_packed_scale = [&](unsigned index) {
@@ -11074,19 +11081,19 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
         }
 
         const int wsc_st = PackedScales ? (ks64 & 7) : st;
-        if (wt * 64 < live) {
-            unsigned wa[2][4];
-            unsigned wsfa[2];
-            const uint32_t* w0_lo_sw[2];
-            const uint32_t* w0_hi_sw[2];
-            const uint32_t* w1_lo_sw[2];
-            const uint32_t* w1_hi_sw[2];
-            uint32_t sfa_r0_sw[2];
-            uint32_t sfa_r1_sw[2];
+        if (token_base < live) {
+            unsigned wa[RowGroups][4];
+            unsigned wsfa[RowGroups];
+            const uint32_t* w0_lo_sw[RowGroups];
+            const uint32_t* w0_hi_sw[RowGroups];
+            const uint32_t* w1_lo_sw[RowGroups];
+            const uint32_t* w1_hi_sw[RowGroups];
+            uint32_t sfa_r0_sw[RowGroups];
+            uint32_t sfa_r1_sw[RowGroups];
 
             #pragma unroll
-            for (int rm = 0; rm < 2; ++rm) {
-                const int r0 = wr * 32 + rm * 16 + g;
+            for (int rm = 0; rm < RowGroups; ++rm) {
+                const int r0 = row_base + rm * 16 + g;
                 const int r1 = r0 + 8;
                 const uint32_t* w0_lo = reinterpret_cast<const uint32_t*>(&s->sm_w[st][r0][0 ^ ((r0 >> 2) & 1)]);
                 const uint32_t* w0_hi = reinterpret_cast<const uint32_t*>(&s->sm_w[st][r0][1 ^ ((r0 >> 2) & 1)]);
@@ -11096,7 +11103,7 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
                 wa[rm][1] = interleave_nvfp4_sub_sel(w1_lo[sub01], w1_lo[sub01 + 1], prmt_sel);
                 wa[rm][2] = interleave_nvfp4_sub_sel(w0_hi[sub01], w0_hi[sub01 + 1], prmt_sel);
                 wa[rm][3] = interleave_nvfp4_sub_sel(w1_hi[sub01], w1_hi[sub01 + 1], prmt_sel);
-                wsfa[rm] = shared_scale(wsc_st, wr * 32 + rm * 16 + sfa_row);
+                wsfa[rm] = shared_scale(wsc_st, row_base + rm * 16 + sfa_row);
                 w0_lo_sw[rm] = w0_lo;
                 w0_hi_sw[rm] = w0_hi;
                 w1_lo_sw[rm] = w1_lo;
@@ -11106,10 +11113,10 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
             }
 
             #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                if (wt * 64 + nt * 8 < live) {
-                    const int tok_row = wt * 64 + nt * 8 + g;
-                    const int tc0 = wt * 64 + nt * 8 + 2 * t;
+            for (int nt = 0; nt < TokenGroups; ++nt) {
+                if (token_base + nt * 8 < live) {
+                    const int tok_row = token_base + nt * 8 + g;
+                    const int tc0 = token_base + nt * 8 + 2 * t;
                     const int tc1 = tc0 + 1;
                     const uint2 xsc2 = s->sm_xsc[st][tok_row];
                     const uint2 xsc_c0 = s->sm_xsc[st][tc0];
@@ -11130,7 +11137,7 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
                         const uint32_t* xb_c1_hi = reinterpret_cast<const uint32_t*>(&s->sm_x[st][tc1][(2 * u + 1) ^ ((tc1 >> 1) & 3)]);
 
                         #pragma unroll
-                        for (int rm = 0; rm < 2; ++rm) {
+                        for (int rm = 0; rm < RowGroups; ++rm) {
                             mma_nvfp4_m16n8k64(
                                 acc[rm][nt], wa[rm][0], wa[rm][1], wa[rm][2], wa[rm][3],
                                 b0, b1, wsfa[rm], sfb,
@@ -11154,14 +11161,14 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
         st = st_next;
     }
 
-    if (wt * 64 < live) {
+    if (token_base < live) {
         #pragma unroll
-        for (int rm = 0; rm < 2; ++rm) {
+        for (int rm = 0; rm < RowGroups; ++rm) {
             #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
+            for (int nt = 0; nt < TokenGroups; ++nt) {
                 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
-                    const int tok_local = wt * 64 + nt * 8 + 2 * t + c;
+                    const int tok_local = token_base + nt * 8 + 2 * t + c;
                     const float tot_scale = (tok_local < live) ? (expert_scale * s->sm_xgs[tok_local]) : 0.0f;
                     if constexpr (GateUp) {
                         if (tok_local < live) {
@@ -11171,7 +11178,7 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
                             const float uv = acc[rm][nt][2 + c] * tot_scale;
                             const float situ =
                                 4.0f * ptx_tanh(gv * 0.25f) * ptx_sigmoid(gv) * 25.0f * ptx_tanh(uv * 0.04f);
-                            const int m = blockIdx.x * 128 + wr * 16 + rm * 8 + g;
+                            const int m = blockIdx.x * 128 + (row_base >> 1) + rm * 8 + g;
                             output[dst_seq * kFf + m] = situ;
                         }
                     } else {
@@ -11182,7 +11189,7 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
                         if (tok_local < live && (g & 1) == 0) {
                             uint32_t* out_f16x2 = static_cast<uint32_t*>(output_raw);
                             const size_t dst_pair = static_cast<size_t>(s->sm_out_pairs[tok_local]);
-                            const int r0 = blockIdx.x * 256 + wr * 32 + rm * 16 + g;
+                            const int r0 = blockIdx.x * 256 + row_base + rm * 16 + g;
                             out_f16x2[(dst_pair * kD + r0) >> 1] = pack_f16x2_rn(v0, v0_odd);
                             out_f16x2[(dst_pair * kD + r0 + 8) >> 1] = pack_f16x2_rn(v1, v1_odd);
                         }
