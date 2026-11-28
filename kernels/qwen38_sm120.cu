@@ -3035,6 +3035,8 @@ extern "C" __global__ void q38_softmax_topk10_batch(
     }
     __syncthreads();
     const float max_l = smem_red[0];
+    // Every warp must read the maximum before warp 0 reuses the slot for its sum.
+    __syncthreads();
 
     float e0 = ptx_exp(v0 - max_l);
     float e1 = ptx_exp(v1 - max_l);
