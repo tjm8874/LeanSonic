@@ -2714,10 +2714,12 @@ __device__ __forceinline__ void fused_gate_up_q8(
     if constexpr (StageMajor) {
         // Transpose only the partial sums. The original XOR tree below then
         // reduces the same sixteen summands in exactly the same order.
-        __shared__ float partial[32][17];
-        partial[row_in_block][index] = dot;
+        // Each logical row uses 16 words. XOR the three channel bits into
+        // the K pair so both the producer and consumer use 32 unique banks.
+        __shared__ float partial[32][16];
+        partial[row_in_block][index ^ (row_in_block & 14)] = dot;
         __syncthreads();
-        dot = partial[warp_id * 2 + (lane >> 4)][lane & 15];
+        dot = partial[warp_id * 2 + (lane >> 4)][(lane & 15) ^ ((warp_id & 7) * 2)];
     }
     #pragma unroll
     for (int mask = 8; mask; mask >>= 1) {
