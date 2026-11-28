@@ -10929,10 +10929,10 @@ __device__ __forceinline__ int4 nvfp4_tile_128(const int32_t* counts) {
     if (threadIdx.x < 32) {
         const int lane = threadIdx.x;
         const int4 c = reinterpret_cast<const int4*>(counts)[lane];
-        const int n[4] = {c.x, c.y, c.z, c.w};
-        const int tiles[4] = {(c.x + 127) / 128, (c.y + 127) / 128,
-                              (c.z + 127) / 128, (c.w + 127) / 128};
-        const int group_tiles = tiles[0] + tiles[1] + tiles[2] + tiles[3];
+        const int tx = (c.x + 127) / 128;
+        const int ty = (c.y + 127) / 128;
+        const int tz = (c.z + 127) / 128;
+        const int group_tiles = tx + ty + tz + (c.w + 127) / 128;
         const int group_rows = c.x + c.y + c.z + c.w;
         int tile_end = group_tiles;
         int row_end = group_rows;
@@ -10949,16 +10949,28 @@ __device__ __forceinline__ int4 nvfp4_tile_128(const int32_t* counts) {
         int tile = y - (tile_end - group_tiles);
         if (tile >= 0 && y < tile_end) {
             int row = row_end - group_rows;
-            #pragma unroll
-            for (int expert = 0; expert < 4; ++expert) {
-                if (tile < tiles[expert]) {
-                    const int first = tile * 128;
-                    selected = make_int4(4 * lane + expert, first, n[expert], row + first);
-                    break;
+            int expert = 4 * lane;
+            int count = c.x;
+            if (tile >= tx) {
+                tile -= tx;
+                row += c.x;
+                ++expert;
+                count = c.y;
+                if (tile >= ty) {
+                    tile -= ty;
+                    row += c.y;
+                    ++expert;
+                    count = c.z;
+                    if (tile >= tz) {
+                        tile -= tz;
+                        row += c.z;
+                        ++expert;
+                        count = c.w;
+                    }
                 }
-                tile -= tiles[expert];
-                row += n[expert];
             }
+            const int first = tile * 128;
+            selected = make_int4(expert, first, count, row + first);
         } else if (lane == 31 && y >= tile_end) {
             selected = make_int4(-1, 0, 0, 0);
         }
