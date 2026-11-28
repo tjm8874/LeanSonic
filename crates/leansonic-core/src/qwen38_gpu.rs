@@ -1777,8 +1777,8 @@ impl Qwen38GpuEngine {
     }
 
     /// Elastically expands QSA KV caches when sequence length crosses `self.kv_cap`.
-    /// If VRAM is tight at `32K–128K` context, automatically demotes trailing `Vram` expert slabs
-    /// to `HostPinned` so ultra-long contexts never OOM.
+    /// Under pressure, move fully resident expert layers and then hot mixed-layer slabs
+    /// into mapped host memory to make room for the larger cache.
     fn ensure_kv_capacity(&mut self, needed_tokens: usize) -> Result<(), String> {
         if needed_tokens <= self.kv_cap {
             return Ok(());
