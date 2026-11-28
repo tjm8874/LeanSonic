@@ -7,8 +7,6 @@ import shutil
 import struct
 import tempfile
 
-import zstandard
-
 from pack import INDEX, projections, read_header
 
 FRAME = struct.Struct("<8sIII")
@@ -84,6 +82,8 @@ def rewrite_shard(source, dest, selected, work, encoder):
 
 
 def pack(base, dest):
+    import zstandard
+
     manifest = json.loads((base / INDEX).read_bytes())
     if manifest["metadata"].get("leansonic_dense_format") != "symmetric-q8-group32-bf16":
         raise ValueError("expected a native signed Q8 package")
