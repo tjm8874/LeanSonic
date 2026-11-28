@@ -4411,32 +4411,48 @@ __device__ __forceinline__ float q38_q8_row_dot(
     return warp_sum(acc);
 }
 
+// Keep scalar FP32 accumulation order while exposing frequent row widths to the compiler.
+template<int FixedCols>
+__device__ __forceinline__ float q38_scalar_q8_dot(
+    const uint32_t* weights, const uint16_t* scales, const float4* input,
+    int row, int runtime_cols) {
+    const int cols = FixedCols ? FixedCols : runtime_cols;
+    const int lane = threadIdx.x & 31;
+    const int words = cols / 4;
+    const uint32_t* w = weights + static_cast<size_t>(row) * words;
+    const uint16_t* sc = scales + static_cast<size_t>(row) * (cols / 32);
+    const float4* x = input + static_cast<size_t>(blockIdx.y) * words;
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int i = lane; i < words; i += 32) {
+        const uint32_t codes = w[i];
+        const float scale = bf16_to_f32(sc[i / 8]);
+        const float4 v = x[i];
+        const float elements[] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int code = static_cast<int8_t>(codes >> (8 * j));
+            uint16_t rounded;
+            asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(rounded) : "f"(code * scale));
+            acc = fmaf(bf16_to_f32(rounded), elements[j], acc);
+        }
+    }
+    return warp_sum(acc);
+}
+
 extern "C" __global__ void q38_dense_q8_gemv(
     const uint32_t* weights, const uint16_t* scales,
     const float4* input, float* output, int rows, int cols) {
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     pdl_wait();
     if (row < rows) {
-        const int lane = threadIdx.x & 31;
-        const int words = cols / 4;
-        const uint32_t* w = weights + static_cast<size_t>(row) * words;
-        const uint16_t* sc = scales + static_cast<size_t>(row) * (cols / 32);
-        const float4* x = input + static_cast<size_t>(blockIdx.y) * words;
-        float acc = 0.0f;
-        for (int i = lane; i < words; i += 32) {
-            const uint32_t codes = w[i];
-            const float scale = bf16_to_f32(sc[i / 8]);
-            const float4 v = x[i];
-            const float elements[] = {v.x, v.y, v.z, v.w};
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int code = static_cast<int8_t>(codes >> (8 * j));
-                uint16_t rounded;
-                asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(rounded) : "f"(code * scale));
-                acc = fmaf(bf16_to_f32(rounded), elements[j], acc);
-            }
-        }
-        const float sum = warp_sum(acc);
+        float sum;
+        if (cols == 2560)
+            sum = q38_scalar_q8_dot<2560>(weights, scales, input, row, cols);
+        else if (cols == 6144)
+            sum = q38_scalar_q8_dot<6144>(weights, scales, input, row, cols);
+        else
+            sum = q38_scalar_q8_dot<0>(weights, scales, input, row, cols);
         if ((threadIdx.x & 31) == 0) output[static_cast<size_t>(blockIdx.y) * rows + row] = sum;
     }
     pdl_trigger();
