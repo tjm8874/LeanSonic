@@ -172,3 +172,23 @@ target/release/examples/gdn_requests "$MODEL" "$FIXTURES/mtp-parity20.ids" 1
 ```
 
 The standalone tiled CLI and the integrated verifier CLI then passed the default 16K canary on the PRO 5000. Both returned Tokyo with matching K=1 greedy IDs and retrieved RAVEN-731 with zero non-finite logits in the sampled vocabulary rows. In the release CLI `bench --tokens synth:512 --gen 64 --repeat 3`, the two warm standalone runs gave 419.9/420.6 prefill and 96.5/96.5 decode tokens/s; the integrated runs gave 420.7/420.9 and 100.8/100.8. On PRO 4500 the standalone short benchmark finished, but its 16K canary required the separate KV growth fix in #282. [Canary JSON, all three benchmark repetitions, placement and output IDs](tiled-cli.json)
+
+#### Five complete ABBA rounds
+
+Five consecutive rounds on PRO 5000 72GB each ran four fresh processes in baseline/candidate/candidate/baseline order. All 20 placed 23,040 hot experts in VRAM and reached the same sampled 73,033,318,400-byte peak. Every corresponding prompt and 128-token continuation matched across all processes (320 requests including warmups).
+
+Each process contributed one latency per phase: for each of four prompts take its median of three timed requests, then sum the four medians. The repository gate bootstraps the five independent round-level latency reductions. The aggregate rate below divides 129 input or 508 post-first output tokens by the mean sum of medians per arm.
+
+| Phase | Baseline → tiled per four prompts | Aggregate tokens/s | Mean latency reduction (paired 95% interval) |
+|---|---:|---:|---:|
+| Input to first token | 491.29 → 427.78 ms | 262.57 → 301.56 | 12.9283% (12.8774–12.9828%) |
+| Subsequent 127 tokens per prompt | 5,941.18 → 5,849.20 ms | 85.50 → 86.85 | 1.5483% (1.5314–1.5671%) |
+
+Both Gate 4 runs passed. The throughput gains are 14.85% and 1.57%, respectively. [All twenty processes, timings, IDs and peaks](b4-five-rounds.json.gz)
+
+```sh
+D=docs/benchmarks/qwen38-dense-q8
+python3 "$D/gate_b4.py" "$D/b4-five-rounds.json.gz" "$OUT"
+python3 ci/abba_stat_gate.py --json "$OUT/prefill_to_first_ms.json" --min-speedup-pct 1
+python3 ci/abba_stat_gate.py --json "$OUT/decode_ms.json" --min-speedup-pct 0
+```
