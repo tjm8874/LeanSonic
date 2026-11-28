@@ -129,5 +129,29 @@
     "extended/logits.f32": "415149b5736f30d825e5349702dff147978383417d1eac1a6752850ef4d6c044",
     "extended/rows.tsv": "cbfd11259c6387620f579b3906c79d4468e12725668adbc8442c5af2f5d810d1",
     "extended/canaries.txt": "009d10d629ed9b542c5ea17e6c09963e4e55ce3666b6ce8900afd43942696bb0"
+  },
+  "consumer_supplemental_fixture": {
+    "new": {
+      "gpu": "RTX 5070 Ti 16GB",
+      "positions": 233,
+      "full_vocab": 248320,
+      "reader": "fba276c",
+      "matched_raw_q8": {
+        "logits.f32": "e43a38a76e84901d8d74a8e12cb133817759e5897db4ee96cd835ad875f47d9e",
+        "rows.tsv": "0b1e10fd3828d1ee21bf227846687c07c6f69d1a2cb314a3be59ef67f1b9f363",
+        "canaries.txt": "c99616b7254ca9558104b77aa7981f4ea07aa2107ba2133cc52387a053f6f63e"
+      }
+    },
+    "extended": {
+      "gpu": "RTX 5060 Ti 16GB",
+      "positions": 494,
+      "full_vocab": 248320,
+      "reader": "fba276c",
+      "matched_raw_q8": {
+        "logits.f32": "415149b5736f30d825e5349702dff147978383417d1eac1a6752850ef4d6c044",
+        "rows.tsv": "cbfd11259c6387620f579b3906c79d4468e12725668adbc8442c5af2f5d810d1",
+        "canaries.txt": "009d10d629ed9b542c5ea17e6c09963e4e55ce3666b6ce8900afd43942696bb0"
+      }
+    }
   }
 }
