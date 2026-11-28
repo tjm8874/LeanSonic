@@ -241,10 +241,9 @@ impl Qwen38GpuEngine {
                     return Ok(rows);
                 }
                 Err(e) if e.starts_with("CUDA error 2 in") => {
-                    if rows <= 512 {
-                        break;
-                    }
-                    rows = 512;
+                    // Mixed placement can leave enough room for a partial wide
+                    // chunk even when the requested 512 or 1024 rows do not fit.
+                    rows /= 2;
                 }
                 Err(e) => return Err(e),
             }
