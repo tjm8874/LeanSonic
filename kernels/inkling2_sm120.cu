@@ -2627,7 +2627,7 @@ __device__ __forceinline__ size_t gate_stage_offset(size_t row, unsigned group) 
     return ((row / 256 * (kD / 64) + group / 2) * 256 + lane_row) * 2 + group % 2;
 }
 
-template<bool PackedScales, bool StageMajor = false, class Weight>
+template<bool PackedScales, bool StageMajor = false, bool StageScales = false, class Weight>
 __device__ __forceinline__ void fused_gate_up_q8(
     const Weight* __restrict__ w13_u128,    // [128, 2304, 72]
     const uint32_t* __restrict__ s13_u32,  // [128, 2304, 36]
@@ -2691,13 +2691,18 @@ __device__ __forceinline__ void fused_gate_up_q8(
     if (has4) {
         pk4 = weight(u4);
     }
-    const uint32_t sc0 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u0 >> 1));
-    const uint32_t sc1 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u1 >> 1));
-    const uint32_t sc2 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u2 >> 1));
-    const uint32_t sc3 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u3 >> 1));
+    auto scale_word = [&](unsigned u) {
+        const unsigned i = StageScales
+            ? static_cast<unsigned>(gate_stage_offset(row, u) / 2) : sc_off + (u >> 1);
+        return expert_scale_word<PackedScales, 6, 64>(s13_u32, i);
+    };
+    const uint32_t sc0 = scale_word(u0);
+    const uint32_t sc1 = scale_word(u1);
+    const uint32_t sc2 = scale_word(u2);
+    const uint32_t sc3 = scale_word(u3);
     uint32_t sc4 = 0u;
     if (has4) {
-        sc4 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u4 >> 1));
+        sc4 = scale_word(u4);
     }
 
     __syncthreads();
@@ -2770,6 +2775,34 @@ INK2_SCALE_KERNEL_LB(ink2_moe_nvfp4_dp4a_up_half_q8, 512, 2, (
     float* __restrict__ out_sc16),         // [8, 72]
     (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, sel_ids, out_q8_u32, out_sc16)) {
     fused_gate_up_q8<PackedScales>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, sel_ids, out_q8_u32, out_sc16);
+}
+
+// Each logical 64-weight stage has four six-bit scales. Store its 24-bit
+// record in the same physical row order as the two corresponding uint4s.
+extern "C" __global__ void ink2_pack_gate_decode_scales(
+    const unsigned* __restrict__ source, unsigned* __restrict__ dest) {
+    const unsigned group = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned first = group * 4;
+    const unsigned tile = first / (256 * 36);
+    const unsigned stage = (first / 256) % 36;
+    unsigned fields[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned sr = (first + j) & 255;
+        const unsigned row = tile * 256 + (sr & ~15u) + (sr % 8) * 2 + ((sr / 8) & 1);
+        const unsigned bit = (row * 36 + stage) * 24;
+        fields[j] = __funnelshift_r(source[bit / 32], source[bit / 32 + 1], bit & 31) & 0xffffff;
+    }
+    dest[3 * group] = fields[0] | (fields[1] << 24);
+    dest[3 * group + 1] = (fields[1] >> 8) | (fields[2] << 16);
+    dest[3 * group + 2] = (fields[2] >> 16) | (fields[3] << 8);
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void ink2_moe_nvfp4_decode_stage_scales(
+    const uint4* weights, const unsigned* scales, const float* alpha,
+    const uint4* x, const float* xs, const int* ids, unsigned* output, float* output_scales) {
+    pdl_wait();
+    fused_gate_up_q8<true, true, true>(weights, scales, alpha, x, xs, ids, output, output_scales);
 }
 
 INK2_SCALE_KERNEL_LB(ink2_moe_nvfp4_dp4a_up_stage_q8, 512, 2, (

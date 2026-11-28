@@ -473,6 +473,7 @@ struct ExpertKernels {
 }
 
 struct ExpertScalePlane {
+    singleton_cache: Option<(DeviceBuf, CUfunction)>,
     buffer: DeviceBuf,
     kernels: ExpertKernels,
 }
@@ -582,7 +583,11 @@ impl<'a> ExpertScaleSource<'a> {
                 Ok(())
             })?;
             if fits {
-                return Ok(ExpertScalePlane { buffer, kernels });
+                return Ok(ExpertScalePlane {
+                    buffer,
+                    kernels,
+                    singleton_cache: None,
+                });
             }
         }
         let buffer = match self {
@@ -596,6 +601,7 @@ impl<'a> ExpertScaleSource<'a> {
             }
         };
         Ok(ExpertScalePlane {
+            singleton_cache: None,
             buffer,
             kernels: fns.experts,
         })
@@ -612,6 +618,7 @@ struct SingleGateKernels {
 
 struct KernelFns {
     single_gate: Option<SingleGateKernels>,
+    singleton_scale_cache: Option<(CUfunction, CUfunction)>,
     pack_nvfp4_gate_stages: Option<CUfunction>,
     _module: CUmodule,
     experts: ExpertKernels,
@@ -3549,6 +3556,16 @@ impl Inkling2GpuEngine {
         }
         let scratch_ptr = scratch.ptr;
         let stream = self.ctx.compute_stream;
+        let cache_kernels =
+            if std::env::var("LEANSONIC_GATE_DECODE_SCALE_CACHE").as_deref() == Ok("1") {
+                Some(
+                    self.fns
+                        .singleton_scale_cache
+                        .ok_or("decode scale cache kernels missing")?,
+                )
+            } else {
+                None
+            };
         let mut reordered = 0;
         self.ctx.sync_compute()?;
         for il in 0..NVFP4_LAYERS {
@@ -3586,7 +3603,32 @@ impl Inkling2GpuEngine {
                     )?;
                 }
             }
+            let singleton_cache = if let Some((pack_scales, reader)) = cache_kernels {
+                const RECORDS: usize = N_EXP * 2 * FF * (D / 64);
+                let bytes = RECORDS * 3 + 4;
+                if s13.buffer.byte_len != bytes {
+                    return Err("unexpected packed gate scale extent".into());
+                }
+                let cached = DeviceBuf::alloc_zeroed(&self.ctx, bytes)?;
+                let mut source = s13.buffer.ptr;
+                let mut dest = cached.ptr;
+                let mut args = [
+                    (&mut source as *mut _) as *mut c_void,
+                    (&mut dest as *mut _) as *mut c_void,
+                ];
+                self.launch(
+                    stream,
+                    pack_scales,
+                    ((RECORDS / (4 * 256)) as u32, 1),
+                    256,
+                    &mut args,
+                )?;
+                Some((cached, reader))
+            } else {
+                None
+            };
             if let ExpertScales::Nvfp4 { s13, .. } = &mut self.layers[il].expert_scales {
+                s13.singleton_cache = singleton_cache;
                 // After overwriting the original bytes, no row-major fallback is valid.
                 s13.kernels.nvfp4_up_situ = None;
                 s13.kernels.nvfp4_dp4a_up_situ = None;
@@ -3601,6 +3643,9 @@ impl Inkling2GpuEngine {
             reordered += 1;
         }
         self.ctx.sync_compute()?;
+        if cache_kernels.is_some() {
+            eprintln!("[LeanSonic GPU] Cached {reordered} singleton scale planes");
+        }
         eprintln!("[LeanSonic GPU] Reordered {reordered} resident gate/up planes in place");
         Ok(())
     }
@@ -3865,6 +3910,9 @@ impl Inkling2GpuEngine {
         })();
         Ok(KernelFns {
             single_gate,
+            singleton_scale_cache: get_fn("ink2_pack_gate_decode_scales")
+                .ok()
+                .zip(get_fn("ink2_moe_nvfp4_decode_stage_scales").ok()),
             pack_nvfp4_gate_stages: get_fn("ink2_pack_nvfp4_gate_stages").ok(),
             _module: module,
             experts: expert_kernels("")?,
@@ -5165,6 +5213,12 @@ impl Inkling2GpuEngine {
         let mut pxs = self.d_act_sc_16.ptr;
         let mut pids = self.d_sel_ids.ptr;
         if let (TierBuf::Vram(_), Some(f_q8)) = (w13, fused) {
+            let f_q8 = if let Some((cached, reader)) = &s13.singleton_cache {
+                ps13 = cached.ptr;
+                *reader
+            } else {
+                f_q8
+            };
             let mut poq = self.d_moe_q8_16.ptr;
             let mut pos = self.d_moe_sc_16.ptr;
             let mut q8_args: [*mut c_void; 8] = [
