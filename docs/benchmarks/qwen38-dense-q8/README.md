@@ -104,3 +104,5 @@ The counterbalanced repeat used one binary (`7a47e73`) with baseline and candida
 | 43 | +16.41% | +1.70% |
 
 The earlier default-placement comparison had 24,077 hot experts and different absolute rates. [Counterbalanced request timings, generated IDs and sampled peaks](b4-abba.json.gz)
+
+Using the same fixed 33-token prompt and eight supplied decode IDs in Nsight, summed prefill kernel time fell from 112.96 to 98.05 ms. The old dense projection kernels consumed 33.31 ms; the four-token kernels plus the scalar final head took 18.93 + 0.56 ms. Summed decode kernel time fell from 84.98 to 83.39 ms. The dense projection alone stayed at 26.94 ms in both decode captures. [Per-kernel totals and launch counts](b4-profile.json)
