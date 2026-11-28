@@ -1,14 +1,14 @@
 # Qwen3.8 wide prefill on Blackwell
 
-Wave 1 of #296 compares main `7fca109` (A) with `eeb45d3` (B), using the same Qwen3.8-Flash-Next model pack and Engram GPU gather implementation. All 48 expert layers fit in VRAM on the RTX PRO 5000 72 GB in the throughput runs. The 128 Engram shards used 27.6 GiB of pinned host memory. The timing harness disables the MTP drafter.
+Wave 1 of #296 compares main `7fca109` (A) with `564cf0c` (B), using the same Qwen3.8-Flash-Next model pack and Engram GPU gather implementation. All 48 expert layers fit in VRAM on the RTX PRO 5000 72 GB in the throughput runs. The 128 Engram shards used 27.6 GiB of pinned host memory. The timing harness disables the MTP drafter.
 
 ## Prefill throughput
 
 | Input tokens | A ms | B ms | A tok/s | B tok/s | Throughput ratio | Paired time reduction (95% CI) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 1,090.6 | 267.3 | 469.5 | 1,915.1 | 4.08× | 75.49% (+75.45% to +75.52%) |
-| 1,024 | 2,194.9 | 515.5 | 466.5 | 1,986.2 | 4.26× | 76.51% (+76.49% to +76.55%) |
-| 2,048 | 4,448.4 | 1,079.4 | 460.4 | 1,897.3 | 4.12× | 75.73% (+75.70% to +75.77%) |
+| 512 | 1,091.0 | 267.5 | 469.3 | 1,914.1 | 4.08× | 75.48% (+75.45% to +75.52%) |
+| 1,024 | 2,195.5 | 516.0 | 466.4 | 1,984.5 | 4.25× | 76.50% (+76.46% to +76.54%) |
+| 2,048 | 4,449.5 | 1,081.2 | 460.3 | 1,894.3 | 4.12× | 75.70% (+75.68% to +75.73%) |
 
 ## Decode after prefill
 
@@ -16,11 +16,13 @@ All arms consumed the same 32 continuation tokens. Positive percentages indicate
 
 | Input tokens | A ms / 32 tokens | B ms / 32 tokens | Paired time reduction (95% CI) |
 | ---: | ---: | ---: | ---: |
-| 512 | 218.22 | 218.13 | 0.04% (+0.01% to +0.08%) |
-| 1,024 | 240.35 | 240.18 | 0.07% (+0.04% to +0.11%) |
-| 2,048 | 358.19 | 357.36 | 0.23% (+0.09% to +0.48%) |
+| 512 | 218.14 | 218.13 | 0.00% (-0.01% to +0.02%) |
+| 1,024 | 240.30 | 240.60 | -0.13% (-0.52% to +0.07%) |
+| 2,048 | 357.76 | 357.35 | 0.11% (+0.08% to +0.15%) |
 
-At 512 and 2,048 tokens the first greedy IDs matched across all measured runs. At 1,024 the baseline first picked 2354 in 20/20 warm measurements. The candidate picked 2354 in 18/20, 523 once and 278 once. The final ID was 248046 throughout. The first prediction can vary on repeated runs of the same prompt. [Raw warm timings for all 20 arms](abba.json).
+After the 1,024-token prefill, 32 decode steps took 0.31 ms longer on average (0.13%). Its paired time-reduction interval crossed zero and its lower end was below the repository threshold of −0.50%. The separate decode diagnostic therefore failed at this length. All three prefill comparisons passed.
+
+The first greedy ID at 1,024 tokens was 2354 in 20/20 baseline and 20/20 candidate warm runs. In a separate candidate process, 120/120 resets with the same prompt produced 2354. [Raw warm timings for all 20 arms](abba.json).
 
 ## BF16 reference and hardware canaries
 
@@ -35,11 +37,12 @@ Each long-context row covers the same 510 scored token positions. Lower KL diver
 
 Mean and p99 KL fell on both GPUs. Maximum KL rose, and top-1 agreement fell on both GPUs. On the four short fixtures (16 scored positions), the baseline and candidate metrics were identical on each card.
 
-The PRO 5000 returned `Tokyo` with speculative token-ID parity and found `RAVEN-731` midway through the 16,384-token prompt. Both builds returned zero nonfinite logits. The needle case took 49.21 s in A and 14.37 s in B. These are single canary runs.
+The PRO 5000 returned `Tokyo` with speculative token-ID parity and found `RAVEN-731` midway through the 16,384-token prompt. Both builds returned zero nonfinite logits. The needle case took 49.15 s in A and 13.12 s in B. These are single canary runs.
 
 ## Resource and correctness checks
 
-- The Qwen cubin grew from 1,473,504 to 1,676,216 bytes. The highest GPU memory readings from two-second hardware samples during timing were 72,112 MiB (A) and 72,614 MiB (B). These samples can miss short allocation peaks.
+- Compute Sanitizer Racecheck reported a read/write race in the batched router softmax before the fix (28 read/write hazards grouped into one error). A CTA barrier now separates the shared maximum read from reuse of the reduction slot. Racecheck on the same compiled-kernel fixture reported zero errors and zero warnings after the fix.
+- The Qwen cubin grew from 1,473,504 to 1,676,232 bytes. The highest GPU memory readings from two-second hardware samples during timing were 72,112 MiB (A) and 72,614 MiB (B). These samples can miss short allocation peaks.
 - Lean checked the new resource, indexing, and chunk bounds. The immutable-core and axiom checks, Rust formatting, Clippy, workspace tests, and four portable 0-ULP invariants passed.
 - The compiled Qwen and Engram cubins passed the SASS audit. The 14 new kernels had zero stack bytes and spill traffic. The three-stage packed GEMM had 6 LDGSTS, 12 LDSM and 16 HMMA instructions in the compiled image.
 - On the RTX PRO 4500 32 GB, Compute Sanitizer reported zero errors for all 14 exact-size cases and returned the expected 77 for all 14 deliberately undersized controls. The RTX 5070 Ti and RTX 5060 Ti (16 GB each) passed all 14 positive kernel cases. Full-model results here cover the PRO cards only.
@@ -47,7 +50,17 @@ The PRO 5000 returned `Tokyo` with speculative token-ID parity and found `RAVEN-
 
 ## CLI benchmark
 
-The standard `bench --tokens synth:512 --gen 64 --repeat 3` command gave warm mean prefill 1089.80 → 268.88 ms and greedy decode 430.92 → 430.88 ms for 64 output tokens. The first 33 generated IDs matched. Output first diverged at token 34 (47739 vs 4055). The throughput table uses fixed histories to keep the measured decode workload comparable.
+The standard `bench --tokens synth:512 --gen 64 --repeat 3` command gave warm mean prefill 1090.00 → 266.03 ms and greedy decode 430.94 → 430.69 ms for 64 output tokens. The first 33 generated IDs matched. Output first diverged at token 34 (47739 vs 4055). The throughput table uses fixed histories to keep the measured decode workload comparable.
+
+## Router repeatability check
+
+For the repeatability run, use the same release-mode harness and model as the ABBA comparison. Set the input-length loop to `[1024]` and the repeat loop to `0..120`. Reset before each prompt and record the first greedy token. The pre-fix candidate produced three different first IDs in an independent 30-run check.
+
+To check the shared-memory fix independently, build the CUDA-enabled release test binary for `leansonic-core`, select the matching Qwen cubin and run the batched softmax fixture under the physical GPU lock. Set `TEST_BIN` to the executable printed by `cargo test --release -p leansonic-core --lib --no-run`.
+
+```sh
+LEANSONIC_EXACT_ONLY=q38_softmax_topk10_batch compute-sanitizer --tool racecheck --racecheck-report analysis --error-exitcode 77 "$TEST_BIN" qwen38_gpu::tests::exact_size::exact_size_qwen38_kernels --exact --ignored --nocapture
+```
 
 ## Measurement method
 
