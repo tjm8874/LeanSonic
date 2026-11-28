@@ -20,6 +20,7 @@ mod json_string;
 pub mod kernels;
 pub mod offload;
 mod qwen38_batch_parity;
+mod qwen38_engram;
 pub mod qwen38_gpu;
 pub mod qwen38_mtp;
 mod qwen38_norm;
