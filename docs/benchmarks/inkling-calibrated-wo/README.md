@@ -75,3 +75,9 @@ A [128-column calibration comparison](paired-groups.md) tested whether a lower p
 On NVIDIA RTX PRO 4500 Blackwell, the paired fitted/current decode speed ratio was 1.000318, with a 95% whole-cycle interval from 0.999684 to 1.000885.
 
 The default canary passed both cases for both packs on PRO 4500: Tokyo on the short prompt and RAVEN-731 in a 16,384-token context. There were zero nonfinite logits. The stock directory also supplied its DSpark file, while the fitted distribution contained only the target and tokenizer, so the original short speculative identity check ran only for the stock arm. A separate long-canary run attaches that same DSpark checkpoint to both packs. [Per-case output and coverage](default-canary-pro4500.json).
+
+### Train-calibrated scale dictionary experiment
+
+Starting from the fixed-scale fitted codes, hold each layer's existing scale dictionary fixed and allow individual groups to select a different dictionary entry. For each row and 64-column group, compute the covariance-weighted least-squares scale for the current codes using the training covariances and the same diagonal damping as the fixed-scale fit. Choose the nearer of the adjacent dictionary entries, retaining the current scale on ties, then refine the signed codes in a forward and reverse coordinate sweep. The eight held-out training windows only measure proxy error. Test and validation texts are excluded from fitting.
+
+Run `python fit_palette.py ORIGINAL_BF16_SHARD COVARIANCE_DIRECTORY FIXED_SCALE_FIT_DIRECTORY NEW_FIT_DIRECTORY` before the regular assembly step. The input fit directory comes from `fit.py` above. The candidate writes the per-layer code and scale files expected by `assemble.py` and records their SHA-256 digests. End-to-end comparisons use 25,500 BF16 positions per split, including per-position tails.
