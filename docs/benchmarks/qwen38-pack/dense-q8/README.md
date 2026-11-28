@@ -57,3 +57,22 @@ cargo build --release -p leansonic-cli --features leansonic-core/q38-zstd-weight
 The 16 GB cross-device fixture keeps the Q4 expert/Engram checkpoint and the same 726 Q8 matrices and official norms from #277. Its supplemental shard fell from 5,189,662,472 to 4,810,531,512 bytes (379,130,960 bytes saved, including headers). On RTX 5070 Ti, 233 held-out positions produced identical full-vocabulary FP32 logits, row metadata and eight-token continuations to the native uncompressed Q8 control. The logit file SHA-256 was `e43a38a76e84901d8d74a8e12cb133817759e5897db4ee96cd835ad875f47d9e`. On that fixture native Q8 vs BF16 had mean/worst KL 0.034525/0.789893, 215/233 top-1, and PPL 18.49915. The supplemental shard and standalone distribution have different layouts. [Q8 reference scores](../../qwen38-dense-q8/full-native.json)
 
 The complete 22-shard package occupies **105,318,120,721 bytes** versus **105,692,126,511 bytes** for raw Q8: **374,005,790 bytes saved** (0.354%). Counts include all top-level shard, index, tokenizer, config and ancillary file bytes. In the supplemental-shard fixture, RTX 5060 Ti also reproduced all 494 full-vocabulary rows, row metadata and greedy canaries byte for byte. These rows score mean/worst KL 0.02293/0.32195 against BF16, with 458/494 top-1 and PPL 11.4317. [Physical byte counts and raw/packed-matching SHA-256 digests on both consumer cards](lossless-q8.json)
+
+The 22-shard standalone model reproduced the same two logit, row and canary hashes on RTX PRO 5000 72GB (727 positions, 248,320 logits each). Using reader `afb38a3`, a single raw/packed/packed/raw cycle ran four fresh processes on the same filesystem with OS page cache retained. Each process generated 128 greedy tokens for each of four prompts (33, 30, 23, 43 input tokens), once for warmup and three times for timing. All 64 requests returned the same IDs as their corresponding controls. Each process placed 24,077 hot experts on the GPU, with two mixed layers.
+
+| 22-shard package | Launch to ready, seconds (both launches) | Warm prompt tokens/s through first token | Warm decode tokens/s | Sampled peak process VRAM, bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Raw Q8 | 18.142, 16.778 | 380.23 | 103.77 | 76,055,314,432 |
+| Lossless Q8 | 19.649, 19.624 | 379.87 | 103.75 | 76,055,314,432 |
+
+Packing saved 374,005,790 distribution bytes at the cost of 2.18 seconds of mean launch time in this run. The phase rates pool tokens and elapsed phase times from the 24 warm requests per format. Decode counts the 127 intervals after the first token. One cycle measures this workload and does not establish a speed ranking. [Per-launch results](lossless-standalone-timing.json) · [Every prompt, output ID and phase timing](lossless-standalone-requests.json.gz)
+
+Build the stream example from the ordinary CUDA comparison instructions with the feature enabled, then replay each format twice in the order above. Select the same sm_120a cubin and physical GPU UUID for all four processes. Use a new log and result file for each invocation.
+
+```sh
+d=docs/benchmarks/qwen38-pack/dense-q8
+cp docs/benchmarks/qwen38-engine-comparison/q38_stream.rs crates/leansonic-core/examples/
+cargo build --release -p leansonic-core --features q38-zstd-weights --example q38_stream
+python3 docs/benchmarks/qwen38-engine-comparison/compare_stream.py --held-out-routing --generation-length 128 \
+  "$d/lossless-stream.ids" "$LOG" "$RESULT" target/release/examples/q38_stream "$WEIGHTS" 256
+```
