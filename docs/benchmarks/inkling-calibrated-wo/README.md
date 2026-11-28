@@ -102,3 +102,18 @@ On the precision test split the earlier release's worst row (36/375) fell from K
 Keep this pack experimental. Precision validation worst KL worsened from 0.445361 to 0.555164 and the test mean exceeded the 0.0030 target. Compact test top-1 fell by 40 matches compared with #236 (96.067% versus 96.224%), below the 96.5% target. The 4.10% reduction in held-out projection error did not predict improvement across the two full-model splits.
 
 [Summary, paired whole-chunk bootstrap intervals, worst rows and #35 probes](palette-bf16-splits.json). Gzipped CSVs contain the 25,500 aligned rows of each arm, in the original DIAG_ROWS format: [precision test](palette-precision-test.rows.gz), [precision validation](palette-precision-valid.rows.gz), [compact test](palette-compact-test.rows.gz), [compact validation](palette-compact-valid.rows.gz).
+
+### Same-history replay against the public SGLang engine
+
+A fresh RTX PRO 5000 72GB run used the same 1,024 input IDs and 32 subsequent SGLang-generated IDs for every native arm. All engines processed one sequence, context 2,048, without speculation. Native release `aa4d429` used FP16 KV, G1 attention, PDL and 512-token prefill chunks. SGLang `9c64454` used the original publisher's checkpoint `b85c3cf`, BF16 KV, FA4 and no radix cache. The public process repeated each prediction on all eight requests. Each native pack used two fresh processes in mirrored order, again with one warmup per process. Rates divide token counts by median warm-phase duration.
+
+| Runtime and package | Prefill tok/s | Decode tok/s | Sampled peak VRAM bytes | Matches on 33 SGLang predictions |
+| --- | ---: | ---: | ---: | ---: |
+| SGLang, pinned public checkpoint | 12,100.65 | 130.36 | 24,012,390,400 | 33 |
+| LeanSonic, official weights | 7,556.75 | 140.70 | 17,572,036,608 | 32 |
+| LeanSonic, fixed codes / scales fit (#240) | 7,558.58 | 140.67 | 17,572,036,608 | 32 |
+| LeanSonic, train-calibrated scale dictionary | 7,560.11 | 140.61 | 17,572,036,608 | 31 |
+
+The train-calibrated pack decoded 7.9% faster than SGLang here and processed the prompt 37.5% more slowly. SGLang uses its reported prefill latency and decode throughput. Native measurements use the release's phase boundary. Native packs have two independent launches each, SGLang one. SGLang's peak covers the bilingual suite and the timing fixture in the same process. All six native launches placed 24/24 expert layers on the GPU. The candidate's 19,353,438,454 B count includes its target shard and tokenizer. SGLang's 20,191,643,333 B includes every file in the pinned snapshot, including an unused 635,801,416 B drafter.
+
+Use the [public SGLang commands and pinned inputs](../inkling-sglang/README.md#reproduce), compiling the existing replay example against `aa4d429`. Add `LEANSONIC_G1_ATTN=1 LEANSONIC_PDL_ALL=1 LEANSONIC_PREFILL_CHUNK=512` to the native command and keep its same cubin for all native packs. [All request phases, predicted IDs, placement-independent peak samples and engine revisions](palette-matched-public.json).
