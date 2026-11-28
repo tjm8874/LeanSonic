@@ -10922,6 +10922,23 @@ __device__ __forceinline__ void stage_nvfp4_weight(
     }
 }
 
+// Eight six-bit scales occupy six bytes. For an even index the two
+// adjacent groups always fit in two consecutive aligned 32-bit loads.
+__device__ __forceinline__ uint2 nvfp4_gate_scale_pair(const uint32_t* packed, unsigned index) {
+    const unsigned word = (index * 3u) >> 2;
+    const unsigned lo = packed[word];
+    const unsigned hi = packed[word + 1];
+    const bool upper = (index & 2u) != 0;
+    const unsigned first = upper ? __funnelshift_r(lo, hi, 16) : lo;
+    const unsigned second = upper ? (hi >> 8) : __funnelshift_r(lo, hi, 24);
+    auto expand = [](unsigned fields) {
+        const unsigned bytes = 0x40404040u | (fields & 63u) | ((fields << 2) & 0x3f00u)
+            | ((fields << 4) & 0x3f0000u) | ((fields << 6) & 0x3f000000u);
+        return sanitize_ue4m3x4(bytes);
+    };
+    return make_uint2(expand(first), expand(second));
+}
+
 template <bool GateUp, bool PackedScales, bool Ternary = false>
 __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     const uint4* __restrict__ weight_data,
@@ -11041,8 +11058,14 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     issue_stage(1, 1);
     if constexpr (PackedScales) {
         const int k_init = wq2 * 2;
-        s->sm_wsc[k_init][wr_r] = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_init));
-        s->sm_wsc[k_init + 1][wr_r] = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_init + 1));
+        if constexpr (GateUp && !Ternary) {
+            const uint2 pair = nvfp4_gate_scale_pair(weight_scales_u32, grow_sc_wr * kWScRowU32 + k_init);
+            s->sm_wsc[k_init][wr_r] = pair.x;
+            s->sm_wsc[k_init + 1][wr_r] = pair.y;
+        } else {
+            s->sm_wsc[k_init][wr_r] = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_init));
+            s->sm_wsc[k_init + 1][wr_r] = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_init + 1));
+        }
     }
 
     int st = 0;
@@ -11064,11 +11087,18 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
         if constexpr (PackedScales) {
             if (((ks64 & 3) == 3) && (ks64 + 1 < kStages64)) {
                 const int k_next = ks64 + 1 + wq2 * 2;
-                if (k_next < kStages64) {
-                    next_wsc0 = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_next));
-                }
-                if (k_next + 1 < kStages64) {
-                    next_wsc1 = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_next + 1));
+                if constexpr (GateUp && !Ternary) {
+                    static_assert(kStages64 % 4 == 0);
+                    const uint2 pair = nvfp4_gate_scale_pair(weight_scales_u32, grow_sc_wr * kWScRowU32 + k_next);
+                    next_wsc0 = pair.x;
+                    next_wsc1 = pair.y;
+                } else {
+                    if (k_next < kStages64) {
+                        next_wsc0 = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_next));
+                    }
+                    if (k_next + 1 < kStages64) {
+                        next_wsc1 = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_next + 1));
+                    }
                 }
             }
         }
