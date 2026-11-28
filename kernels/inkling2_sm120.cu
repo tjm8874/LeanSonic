@@ -10848,7 +10848,8 @@ extern "C" __global__ void ink2_quant_nvfp4_2term_1p_b(
 
 // Pre-gather `[B, D]` 2-term NVFP4 activations ONCE into contiguous `sorted_base` order inside `pair_output`!
 // Grid: `(1, max_tiles_128)`, Block: `256` (`TileTokens = 128` matches `128x128` `2` CTAs/SM MoE tiles!)
-extern "C" __global__ void ink2_gather_nvfp4_sorted_b(
+template <bool WriteTiles>
+__device__ __forceinline__ void gather_nvfp4_sorted(
     const uint4* __restrict__ src_codes_u128, // [B, 144]
     const uint4* __restrict__ src_sc_u128,    // [B, 18] (`36` `uint2`s)
     const float* __restrict__ src_gs,         // [B]
@@ -10856,8 +10857,8 @@ extern "C" __global__ void ink2_gather_nvfp4_sorted_b(
     const int32_t* __restrict__ exp_toks,
     uint4* __restrict__ dst_codes_u128,       // [B * 8, 144]
     uint4* __restrict__ dst_sc_u128,          // [B * 8, 18]
-    float* __restrict__ dst_gs) {             // [B * 8]
-    pdl_wait();
+    float* __restrict__ dst_gs, int4* tiles) {
+
     __shared__ int32_t sm_blk_off[129];
     __shared__ int32_t sm_row_off[129];
     __shared__ int32_t sm_toks[128];
@@ -10866,9 +10867,13 @@ extern "C" __global__ void ink2_gather_nvfp4_sorted_b(
     int first = 0;
     int count = 0;
     size_t sorted_base = 0;
-    if (!resolve_flat_expert_tile<128>(exp_counts, sm_blk_off, sm_row_off, expert, first, count, sorted_base)) {
-        return;
+    const bool valid = resolve_flat_expert_tile<128>(exp_counts, sm_blk_off, sm_row_off, expert, first, count, sorted_base);
+    if constexpr (WriteTiles) {
+        if (threadIdx.x == 0) {
+            tiles[blockIdx.y] = make_int4(valid ? expert : -1, first, count, static_cast<int>(sorted_base));
+        }
     }
+    if (!valid) return;
     const int tid = threadIdx.x;
     const int live = min(128, count - first);
     if (tid < live) {
@@ -10893,6 +10898,34 @@ extern "C" __global__ void ink2_gather_nvfp4_sorted_b(
             dst_sc_u128[dst * 18u + lane] = src_sc_u128[src * 18u + lane];
         }
     }
+}
+
+extern "C" __global__ void ink2_gather_nvfp4_sorted_b(
+    const uint4* __restrict__ src_codes_u128, // [B, 144]
+    const uint4* __restrict__ src_sc_u128,    // [B, 18] (`36` `uint2`s)
+    const float* __restrict__ src_gs,         // [B]
+    const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_toks,
+    uint4* __restrict__ dst_codes_u128,       // [B * 8, 144]
+    uint4* __restrict__ dst_sc_u128,          // [B * 8, 18]
+    float* __restrict__ dst_gs) {
+    pdl_wait();
+    gather_nvfp4_sorted<false>(src_codes_u128, src_sc_u128, src_gs, exp_counts, exp_toks, dst_codes_u128, dst_sc_u128, dst_gs, nullptr);
+}
+
+extern "C" __global__ void ink2_gather_nvfp4_sorted_tiles_b(
+    const uint4* __restrict__ src_codes_u128, // [B, 144]
+    const uint4* __restrict__ src_sc_u128,    // [B, 18] (`36` `uint2`s)
+    const float* __restrict__ src_gs,         // [B]
+    int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_toks,
+    uint4* __restrict__ dst_codes_u128,       // [B * 8, 144]
+    uint4* __restrict__ dst_sc_u128,          // [B * 8, 18]
+    float* __restrict__ dst_gs) {
+    pdl_wait();
+    // The host extends this allocation by one int4 per launched tile.
+    auto* tiles = reinterpret_cast<int4*>(exp_counts + 128);
+    gather_nvfp4_sorted<true>(src_codes_u128, src_sc_u128, src_gs, exp_counts, exp_toks, dst_codes_u128, dst_sc_u128, dst_gs, tiles);
 }
 
 // Grid: `(9, max_tiles_128)`, Block: `512` (`256 weight rows x 128 tokens`, 3-Stage `K_STAGE=64`, XOR-Swizzled `57,352` B SMEM!)
@@ -10922,7 +10955,7 @@ __device__ __forceinline__ void stage_nvfp4_weight(
     }
 }
 
-template <bool GateUp, bool PackedScales, bool Ternary = false>
+template <bool GateUp, bool PackedScales, bool Ternary = false, bool GatheredTiles = false>
 __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     const uint4* __restrict__ weight_data,
     const uint32_t* __restrict__ weight_scales_u32,
@@ -10949,7 +10982,13 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     int first = 0;
     int count = 0;
     size_t sorted_base = 0;
-    if (!resolve_flat_expert_tile<128>(exp_counts, s->sm_blk_off, s->sm_row_off, expert, first, count, sorted_base)) {
+    if constexpr (GatheredTiles) {
+        const int4 tile = reinterpret_cast<const int4*>(exp_counts + 128)[blockIdx.y];
+        expert = tile.x;
+        first = tile.y;
+        count = tile.z;
+        sorted_base = tile.w;
+    } else if (!resolve_flat_expert_tile<128>(exp_counts, s->sm_blk_off, s->sm_row_off, expert, first, count, sorted_base)) {
         return;
     }
     if (expert < exp_begin || expert >= exp_end) {
@@ -11233,6 +11272,26 @@ extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_nvfp4_tc_up_situ_p
         exp_counts, exp_pairs, exp_begin, exp_end, act_out);
 }
 
+extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_nvfp4_tc_up_situ_tiles_packed_scales(
+    const uint4* __restrict__ w13_u128,
+    const uint32_t* __restrict__ s13_u32,
+    const float* __restrict__ a13,
+    const uint4* __restrict__ sorted_x_codes_u128,
+    const uint2* __restrict__ sorted_x_sc_u64,
+    const float* __restrict__ sorted_x_gs,
+    const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_toks,
+    const int32_t* __restrict__ exp_pairs,
+    int32_t exp_begin,
+    int32_t exp_end,
+    float* __restrict__ act_out) {
+    pdl_wait();
+    (void)exp_toks;
+    grouped_nvfp4_tc_impl<true, true, false, true>(
+        w13_u128, s13_u32, a13, sorted_x_codes_u128, sorted_x_sc_u64, sorted_x_gs,
+        exp_counts, exp_pairs, exp_begin, exp_end, act_out);
+}
+
 extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_ternary_tc_up_situ_packed_scales(
     const uint4* __restrict__ w13_u128,
     const uint32_t* __restrict__ s13_u32,
@@ -11285,6 +11344,24 @@ extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_nvfp4_tc_down_pack
     void* __restrict__ pair_y_f16) {
     pdl_wait();
     grouped_nvfp4_tc_impl<false, true>(
+        w2_u128, s2_u32, a2, act_codes_u128, act_sc_u64, act_gs,
+        exp_counts, exp_pairs, exp_begin, exp_end, pair_y_f16);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_nvfp4_tc_down_tiles_packed_scales(
+    const uint4* __restrict__ w2_u128,
+    const uint32_t* __restrict__ s2_u32,
+    const float* __restrict__ a2,
+    const uint4* __restrict__ act_codes_u128,
+    const uint2* __restrict__ act_sc_u64,
+    const float* __restrict__ act_gs,
+    const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_pairs,
+    int32_t exp_begin,
+    int32_t exp_end,
+    void* __restrict__ pair_y_f16) {
+    pdl_wait();
+    grouped_nvfp4_tc_impl<false, true, false, true>(
         w2_u128, s2_u32, a2, act_codes_u128, act_sc_u64, act_gs,
         exp_counts, exp_pairs, exp_begin, exp_end, pair_y_f16);
 }

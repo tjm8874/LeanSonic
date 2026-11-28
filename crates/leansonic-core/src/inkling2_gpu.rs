@@ -452,7 +452,9 @@ struct ExpertKernels {
     mxfp8_verify_up_situ: Option<CUfunction>,
     mxfp8_verify_down: Option<CUfunction>,
     nvfp4_tc_up_situ: Option<CUfunction>,
+    nvfp4_tc_up_situ_tiles: Option<CUfunction>,
     nvfp4_tc_down: Option<CUfunction>,
+    nvfp4_tc_down_tiles: Option<CUfunction>,
     nvfp4_tc_up_situ_t160: Option<CUfunction>,
     nvfp4_tc_down_t160: Option<CUfunction>,
     mxfp8_tc_up_situ: Option<CUfunction>,
@@ -661,6 +663,7 @@ struct KernelFns {
     q8_tc_qkv3_gemm_b: Option<CUfunction>,
     quant_nvfp4_2term_b: Option<CUfunction>,
     gather_nvfp4_sorted_b: Option<CUfunction>,
+    gather_nvfp4_sorted_tiles_b: Option<CUfunction>,
     expand_mxfp8_indices: Option<CUfunction>,
     expand_ternary_nibbles: Option<CUfunction>,
     quant_mxfp8_b: Option<CUfunction>,
@@ -2494,6 +2497,12 @@ impl Inkling2GpuEngine {
             None
         };
 
+        // The optional gather writes one int4 per launched y tile immediately after the counts.
+        let tile_bytes = if fns.gather_nvfp4_sorted_tiles_b.is_some() {
+            ((MAX_BATCH_TOKENS * TOP_K).div_ceil(128) + N_EXP) * 16
+        } else {
+            0
+        };
         let mut eng = Self {
             d_token_in: DeviceBuf::alloc_zeroed(&ctx, 4)?,
             d_prefill_tokens: DeviceBuf::alloc_zeroed(&ctx, max_ctx * 4)?,
@@ -2550,7 +2559,7 @@ impl Inkling2GpuEngine {
                 has_flash_tc,
                 drafter.is_some() || dflash2.is_some(),
             )?,
-            d_b_exp_counts: DeviceBuf::alloc_zeroed(&ctx, N_EXP * 4)?,
+            d_b_exp_counts: DeviceBuf::alloc_zeroed(&ctx, N_EXP * 4 + tile_bytes)?,
             d_b_active_exps: DeviceBuf::alloc_zeroed(&ctx, N_EXP * 4)?,
             d_spec_logits: DeviceBuf::alloc_zeroed(&ctx, dec_rows * VOCAB * 4)?,
             d_spec_tokens_out: DeviceBuf::alloc_zeroed(&ctx, dec_rows * 4)?,
@@ -3186,7 +3195,9 @@ impl Inkling2GpuEngine {
                 mxfp8_verify_up_situ: load_scalar("verify_up_situ").ok(),
                 mxfp8_verify_down: load_scalar("verify_down").ok(),
                 nvfp4_tc_up_situ: set_dyn_smem(load("nvfp4_tc_up_situ").ok(), 62_976)?,
+                nvfp4_tc_up_situ_tiles: set_dyn_smem(load("nvfp4_tc_up_situ_tiles").ok(), 62_976)?,
                 nvfp4_tc_down: set_dyn_smem(load("nvfp4_tc_down").ok(), 62_976)?,
+                nvfp4_tc_down_tiles: set_dyn_smem(load("nvfp4_tc_down_tiles").ok(), 62_976)?,
                 nvfp4_tc_up_situ_t160: set_dyn_smem(load("nvfp4_tc_up_situ_t160").ok(), 58_112)?,
                 nvfp4_tc_down_t160: set_dyn_smem(load("nvfp4_tc_down_t160").ok(), 58_112)?,
                 mxfp8_tc_up_situ: load_mxfp8_tc("up_situ", 78_336)?,
@@ -3331,6 +3342,7 @@ impl Inkling2GpuEngine {
             q8_tc_qkv3_gemm_b,
             quant_nvfp4_2term_b: get_fn("ink2_quant_nvfp4_2term_b").ok(),
             gather_nvfp4_sorted_b: get_fn("ink2_gather_nvfp4_sorted_b").ok(),
+            gather_nvfp4_sorted_tiles_b: get_fn("ink2_gather_nvfp4_sorted_tiles_b").ok(),
             expand_ternary_nibbles: get_fn("ink2_expand_ternary_pair_selectors").ok(),
             expand_mxfp8_indices: get_fn("ink2_expand_mxfp8_indices").ok(),
             quant_mxfp8_b: get_fn("ink2_quant_mxfp8_b").ok(),
@@ -9213,6 +9225,15 @@ impl Inkling2GpuEngine {
                     opt_up,
                     opt_dn,
                 ) {
+                    let (f_gather, f_up, f_dn) = match (
+                        nvfp4_tile_toks,
+                        self.fns.gather_nvfp4_sorted_tiles_b,
+                        s13.kernels.nvfp4_tc_up_situ_tiles,
+                        s2.kernels.nvfp4_tc_down_tiles,
+                    ) {
+                        (128, Some(gather), Some(up), Some(down)) => (gather, up, down),
+                        _ => (f_gather, f_up, f_dn),
+                    };
                     // Quantize `mlp_hidden` (`[b_len, D]`) into 2-term `(codes, ue4m3_scales, gs)` inside `(d_b_act_codes, d_b_act_scales)`
                     let gs_up_ptr = self.prefill.d_b_act_scales.ptr + (b_len * (D / 8)) as u64;
                     {
