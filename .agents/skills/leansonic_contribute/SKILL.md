@@ -57,7 +57,7 @@ git diff --exit-code crates/leansonic-core/src/generated_spec.rs kernels/include
 ### Step B — Gate 2 (CUDA `ptxas` + SASS Audit + Rust Clippy)
 ```bash
 # Compile target cubin(s) with -Xptxas -v and audit SASS:
-nvcc -O3 -arch=sm_120a -Xptxas -v -I kernels -cubin kernels/leansonic_sm120.cu -o target/release/leansonic_sm120a.cubin
+nvcc -O3 -arch=sm_120a -Xptxas -v -I kernels -cubin kernels/inkling2_sm120.cu -o target/release/leansonic_sm120a.cubin
 python3 ci/audit_sass.py --cubin target/release/leansonic_sm120a.cubin
 
 nvcc -O3 -arch=sm_120a -Xptxas -v -I kernels -cubin kernels/qwen38_sm120.cu -o target/release/qwen38_sm120a.cubin
@@ -121,3 +121,11 @@ cargo build --release --workspace --bins --tests
    ```bash
    ! git diff --cached | grep -E "Users/|192\.168\.|10\.[0-9]+\.|172\.(1[6-9]|2[0-9]|3[01])\.|GPU-[0-9a-fA-F-]{8,}"
    ```
+
+---
+
+## 5. Versioning Policy (`vX.Y.Z`)
+
+- **Major (`X`)**: Bumped when Lean formal definitions change or when support for a new LLM lineage is added.
+- **Minor (`Y`)**: Bumped when a substantial batch of PRs from the autonomous improvement loop is processed and integrated.
+- **Patch (`Z`)**: Bumped when pinning a release snapshot at the adoption of a specific PR.

@@ -1,6 +1,6 @@
 # LeanSonic
 
-次世代ハイブリッドMoE LLM（**`Inkling-2-mini` → `Inkling-2-Mid`** および **`Qwen3.8-Flash-Next` → `Qwen4`**）を対象とした、**Lean 4形式検証済み・NVIDIA Blackwell専用ミニマムRust推論エンジン ＆ 人間レビュー不要の自律最適化パイプライン**。
+次世代ハイブリッドMoE LLM（**`Inkling-2-mini` → `Future Inkling-2-Flash??`** および **`Qwen3.8-Flash-Next` → `Future Qwen4`**）を対象とした、**Lean 4形式検証済み・NVIDIA Blackwell専用ミニマムRust推論エンジン ＆ 人間レビュー不要の自律最適化パイプライン**。
 
 **[English](./README.md)** | [日本語ドキュメント](./README.ja.md)
 
@@ -16,9 +16,15 @@
 
 * **対象GPU**: **NVIDIA Blackwell（`sm_120` / `sm_100`）専用**（旧世代互換の分岐コードを完全排除）。
 * **対象LLM系統（次世代本命の2系統を5つの共通プリミティブに統合）**:
-  * **`Inkling-2-mini` → `Inkling-2-Mid`**: 物理 `24` 層の重みを `48` 回訪問する **Looped Transformer**（Prelude `6` + Loop Core `12×3` + Coda `6`）、`12` Full Attention + `36` SWA（`window = 1024`）、`128` experts（`top-8`）、`NVFP4` / `MXFP8` / `Q8` Planar SoA、`W = 16` ハイブリッド投機デコード。
-  * **`Qwen3.8-Flash-Next` → `Qwen4`**: `3:1` マクロブロック（`3×` **Gated DeltaNet** 線形リカレント層 + `1×` **Qwen Sparse Attention** マイクロブロック選択層）、**4分岐 Gated Residual (GR)**、`512` experts（`top-10`）+ Shared Expert、および **51B `Engram`（N-gram埋め込みテーブル）**のHost RAM非同期プリフェッチ。
+  * **`Inkling-2-mini` → `Future Inkling-2-Flash??`**: 物理 `24` 層の重みを `48` 回訪問する **Looped Transformer**（Prelude `6` + Loop Core `12×3` + Coda `6`）、`12` Full Attention + `36` SWA（`window = 1024`）、`128` experts（`top-8`）、`NVFP4` / `MXFP8` / `Q8` Planar SoA、`W = 16` ハイブリッド投機デコード。
+  * **`Qwen3.8-Flash-Next` → `Future Qwen4`**: `3:1` マクロブロック（`3×` **Gated DeltaNet** 線形リカレント層 + `1×` **Qwen Sparse Attention** マイクロブロック選択層）、**4分岐 Gated Residual (GR)**、`512` experts（`top-10`）+ Shared Expert、および **51B `Engram`（N-gram埋め込みテーブル）**のHost RAM非同期プリフェッチ。
 * **サードパーティ依存ゼロのミニマムRust構成**: `leansonic-core`・`leansonic-tuner`・`leansonic-cli` はすべてRust標準ライブラリのみで実装されており、ビルドが高速でサプライチェーン攻撃面も最小化されています。
+
+### なぜ Lean の定義から始まる構成なのか（設計者の動機・欲望）
+
+> **「人間は Lean の定義だけ（メジャーリリース番号相当）参加し、あとは AI が自動で改善する（マイナーリリース番号相当）形態にしました。トークンの続く限り自動で改善できるように。人間はこの改善ループに Issue を投げ込むだけにしたかった。」**
+>
+> すべての起点に Lean 4 の形式仕様（凍結信頼コア）を置いている理由は、単なる安全性の追求だけではありません。人間がコードレビューや細かい退行確認から解放され、**「やりたいことの Issue を投げ込めば、あとは AI エージェント群がトークンの続く限り勝手に高速化・検証・マージを回し続ける」** という理想の自律開発ループを実現するために、人間が握るべき境界線を Lean の定義だけに絞り込んでいます。
 
 ---
 
@@ -244,6 +250,16 @@ python3 ci/check_lean_axioms.py
 人間開発者・自律AIエージェント（Antigravity / Claude Code / Codex）ともに、共通の5段階ゲートと凍結信頼コア規則に従って開発を行います。
 - **[CONTRIBUTING.md](./CONTRIBUTING.md)**: Gate 0〜4 のローカル検証手順、`sm_120` 離散資源則、必須の Exact-Size `compute-sanitizer --padding 65536` ＋ Planted-Fault Red Control、共有GPUの `flock` 排他ロック規約、公開リポジトリのプライバシー保護規則を記載しています。
 - **[`.agents/skills/leansonic_contribute/SKILL.md`](./.agents/skills/leansonic_contribute/SKILL.md)** (`leansonic_contribute`): AIコーディングエージェントが自動で読み込めるワークスペーススキルです。
+
+---
+
+## バージョン番号のポリシー（`vX.Y.Z`）
+
+`LeanSonic` のリリース番号 `vX.Y.Z` は、上記の人間（仕様定義）と AI（自律改善）の役割分担に対応した以下のポリシーで運用しています。
+
+- **先頭（メジャーバージョン `X`）**: **Lean の定義（形式仕様・信頼コア）が変更された場合**、または **新規 LLM 系統のサポートを追加・完成した場合**。
+- **中間（マイナーバージョン `Y`）**: AI 自律改善ループにより、**まとまった規模の PR 群を処理・統合した時**。
+- **末尾（パッチバージョン `Z`）**: **特定の PR 採用時点でピンを打ちたくなった時**（個別修正や特定機能のスナップショットを残したい時）。
 
 ---
 
