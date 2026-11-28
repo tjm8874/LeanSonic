@@ -3096,10 +3096,38 @@ theorem attn_q8_16_vram_fits_within_704mib :
     fullBytes = 727087104 ∧ fullBytes < 704 * 1024 * 1024 ∧
     defaultBytes = 424548864 ∧ defaultBytes < 416 * 1024 * 1024 := by decide
 
+/-- Logical gate/up row and K lane computed by one physical loader thread. -/
+private def gateDecodePartial (tid : Nat) : Nat × Nat :=
+  let warp := tid / 32
+  let lane := tid % 32
+  let physicalRow := warp / 8 * 16 + lane / 2
+  (gatePhysicalRow physicalRow, warp % 8 * 2 + lane % 2)
+
+/-- A unique thread writes each cell subsequently consumed by the original XOR tree. -/
+private def gateDecodeWriter (row k : Nat) : Nat :=
+  let physicalRow := row / 16 * 16 + row % 2 * 8 + row % 16 / 2
+  (physicalRow / 16 * 8 + k / 2) * 32 + physicalRow % 16 * 2 + k % 2
+
+set_option maxRecDepth 8192 in
+theorem gate_decode_partial_writer_roundtrip (tid : Fin 512) :
+    let cell := gateDecodePartial tid.val
+    cell.1 < 32 ∧ cell.2 < 16 ∧ gateDecodeWriter cell.1 cell.2 = tid.val := by
+  revert tid
+  decide
+
+set_option maxRecDepth 8192 in
+theorem gate_decode_partial_reader_roundtrip (row : Fin 32) (k : Fin 16) :
+    gateDecodeWriter row.val k.val < 512 ∧
+      gateDecodePartial (gateDecodeWriter row.val k.val) = (row.val, k.val) := by
+  revert row k
+  decide
+
 def kInk2GateStageDecode : KernelResourceSpec :=
   { kInk2MoeNvfp4Dp4aUpHalfQ8 with
     name := "ink2_moe_nvfp4_dp4a_up_stage_q8_packed_scales"
-    rawRegsPerThread := 64 }
+    rawRegsPerThread := 64
+    userSmemPerCtaBytes := 2944 + 32 * 17 * 4
+    minRequiredL1KiB := 112 }
 
 def kInk2GateStageVerify : KernelResourceSpec :=
   { kInk2MoeNvfp4Dp4aVerifyUpHalfQ8 with
