@@ -797,6 +797,7 @@ struct Qwen38KernelFns {
     bf16_router_512_b4: CUfunction,
     softmax_topk10_batch: CUfunction,
     gr_prefill: Option<prefill::GrKernels>,
+    prefill_pack: Option<CUfunction>,
     prefill_router: Option<CUfunction>,
     prefill_up: Option<CUfunction>,
     prefill_down: Option<CUfunction>,
@@ -1158,6 +1159,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         bf16_router_512_b4: get_fn("q38_bf16_router_512_b4")?,
         softmax_topk10_batch: get_fn("q38_softmax_topk10_batch")?,
         gr_prefill: prefill::GrKernels::load(ctx, module)?,
+        prefill_pack: optional_module_function(ctx, module, "q38_prefill_pack_fp16")?,
         prefill_router: optional_module_function(ctx, module, "q38_prefill_router_tc")?,
         prefill_up: optional_module_function(ctx, module, "q38_moe_prefill_tc_z24_up")?,
         prefill_down: optional_module_function(ctx, module, "q38_moe_prefill_tc_z24_down")?,
@@ -4380,9 +4382,10 @@ impl Qwen38GpuEngine {
                     "q38_moe_build_plan_b64",
                 )?;
 
+                let mut up_input = self.prefill_moe_input(stream, bb, mx, b_count, Q38_D)?;
                 let mut p_up = kargs![
                     gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc, sh_gu_bi,
-                    mx, eoff, epairs, bc, swts, act11
+                    up_input, eoff, epairs, bc, swts, act11
                 ];
                 if let Some(tc) = self.fns.prefill_up.filter(|_| b_count > Q38_MAX_BATCH) {
                     self.launch_kern(
@@ -4404,9 +4407,16 @@ impl Qwen38GpuEngine {
                     )?;
                 }
 
+                let mut down_input = self.prefill_moe_input(
+                    stream,
+                    bb,
+                    act11,
+                    b_count,
+                    (Q38_TOP_K + 1) * Q38_MOE_FF,
+                )?;
                 let mut p_dn = kargs![
-                    dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, act11, eoff, epairs, swts,
-                    bc, dpart
+                    dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, down_input, eoff, epairs,
+                    swts, bc, dpart
                 ];
                 if let Some(tc) = self.fns.prefill_down.filter(|_| b_count > Q38_MAX_BATCH) {
                     self.launch_kern(

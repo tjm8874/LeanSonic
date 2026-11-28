@@ -32,6 +32,31 @@ impl PrefillWorkspace {
 }
 
 impl Qwen38GpuEngine {
+    pub(super) fn prefill_moe_input(
+        &self,
+        stream: CUstream,
+        bb: &Qwen38BatchBuffers,
+        mut input: CUdeviceptr,
+        rows: usize,
+        cols: usize,
+    ) -> Result<CUdeviceptr, String> {
+        if rows <= Q38_MAX_BATCH {
+            return Ok(input);
+        }
+        let mut packed = bb.d_b_hc_normed.ptr;
+        let mut vectors = (rows * cols / 4) as i32;
+        let mut args = kargs![input, packed, vectors];
+        self.launch_kern(
+            stream,
+            self.fns.prefill_pack.unwrap(),
+            ((vectors as u32).div_ceil(256), 1),
+            256,
+            &mut args,
+            "q38_prefill_pack_fp16",
+        )?;
+        Ok(packed)
+    }
+
     pub(super) fn launch_prefill_dense(
         &self,
         stream: CUstream,
@@ -84,7 +109,13 @@ impl Qwen38GpuEngine {
     }
 
     pub(super) fn prefill_width(&mut self, prompt: usize) -> Result<usize, String> {
-        if prompt <= Q38_MAX_BATCH || self.fns.wide_plan.is_none() || self.fns.wide_conv.is_none() {
+        if prompt <= Q38_MAX_BATCH
+            || self.fns.wide_plan.is_none()
+            || self.fns.wide_conv.is_none()
+            || self.fns.prefill_pack.is_none()
+            || self.fns.prefill_up.is_none()
+            || self.fns.prefill_down.is_none()
+        {
             return Ok(Q38_MAX_BATCH);
         }
         let limit = match std::env::var("Q38_PREFILL_CHUNK") {

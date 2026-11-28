@@ -16,8 +16,9 @@ def kernels : List KernelResourceSpec := [
   launch "q38_prefill_dense_tc_q4" 128 100 21888 2 64,
   launch "q38_prefill_dense_tc_q8" 128 102 24960 2 64,
   launch "q38_prefill_router_tc" 128 70 31104 2 64,
-  launch "q38_moe_prefill_tc_z24_up" 128 56 0 6 120,
-  launch "q38_moe_prefill_tc_z24_down" 128 72 0 6 120,
+  launch "q38_prefill_pack_fp16" 256 14 0 6 120,
+  launch "q38_moe_prefill_tc_z24_up" 128 72 0 6 120,
+  launch "q38_moe_prefill_tc_z24_down" 128 40 0 6 120,
   launch "q38_gr_norm_rs_batch" 256 16 32 6 120,
   launch "q38_gr_write_norm_rs_batch" 256 26 32 6 120,
   launch "q38_gr_down_inj_tc" 128 100 46848 1 64,
@@ -47,6 +48,12 @@ theorem pair_slot (token : Fin 2048) (route : Fin 10) :
   have := token.isLt
   have := route.isLt
   omega
+
+/-- The packed MoE up and down inputs both fit in the inactive four-stream
+HC normalization buffer. Counts are in bytes per token. -/
+theorem expert_input_fits (rows : Nat) :
+    rows * (11 * 640 * 2) ≤ rows * (4 * 2560 * 4) ∧
+    rows * (2560 * 2) ≤ rows * (4 * 2560 * 4) := by omega
 
 theorem pipeline_distinct (g : Nat) : g % 3 ≠ (g + 2) % 3 := by omega
 

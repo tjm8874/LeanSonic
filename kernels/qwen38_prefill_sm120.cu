@@ -8,8 +8,9 @@
 // One CTA builds the histogram and scatters into disjoint expert ranges.
 // Pair order within a range is immaterial: expert outputs use the original
 // (token, top-k slot), and the combine kernel sums those slots in fixed order.
-extern "C" __global__ __launch_bounds__(512)
-void q38_moe_build_plan_wide(const int* ids, int rows, int* offsets, int* pairs) {
+extern "C" __global__ __launch_bounds__(512) void q38_moe_build_plan_wide(const int *ids, int rows,
+                                                                          int *offsets,
+                                                                          int *pairs) {
     __shared__ int cursor[512];
     __shared__ int warp_counts[16];
     const int tid = threadIdx.x;
@@ -23,26 +24,31 @@ void q38_moe_build_plan_wide(const int* ids, int rows, int* offsets, int* pairs)
     __syncthreads();
     const int count = cursor[tid];
     int sum = count;
-    #pragma unroll
+#pragma unroll
     for (int delta = 1; delta < 32; delta *= 2) {
         int other = __shfl_up_sync(0xffffffff, sum, delta);
-        if (lane >= delta) sum += other;
+        if (lane >= delta)
+            sum += other;
     }
-    if (lane == 31) warp_counts[warp] = sum;
+    if (lane == 31)
+        warp_counts[warp] = sum;
     __syncthreads();
     if (warp == 0) {
         int subtotal = lane < 16 ? warp_counts[lane] : 0;
-        #pragma unroll
+#pragma unroll
         for (int delta = 1; delta < 16; delta *= 2) {
             int other = __shfl_up_sync(0xffffffff, subtotal, delta);
-            if (lane >= delta) subtotal += other;
+            if (lane >= delta)
+                subtotal += other;
         }
-        if (lane < 16) warp_counts[lane] = subtotal;
+        if (lane < 16)
+            warp_counts[lane] = subtotal;
     }
     __syncthreads();
-    const int begin = sum - count + (warp == 0 ? 0 : warp_counts[warp-1]);
+    const int begin = sum - count + (warp == 0 ? 0 : warp_counts[warp - 1]);
     offsets[tid] = cursor[tid] = begin;
-    if (tid == 511) offsets[512] = begin + count;
+    if (tid == 511)
+        offsets[512] = begin + count;
     __syncthreads();
     for (int i = tid; i < rows * kTopK; i += 512) {
         int dst = atomicAdd(&cursor[ids[i]], 1);
@@ -53,21 +59,26 @@ void q38_moe_build_plan_wide(const int* ids, int rows, int* offsets, int* pairs)
 
 // All tiles read the same immutable incoming history. The last three rows
 // publish the next history into separate storage to avoid inter-CTA races.
-extern "C" __global__ __launch_bounds__(256)
-void q38_gdn_conv_silu_wide(const float* input, const float4* weights,
-                            const float* history, float* output, float* next, int rows) {
+extern "C" __global__ __launch_bounds__(256) void q38_gdn_conv_silu_wide(const float *input,
+                                                                         const float4 *weights,
+                                                                         const float *history,
+                                                                         float *output, float *next,
+                                                                         int rows) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int first = blockIdx.y * 8;
     pdl_wait();
     const float4 w = weights[c];
-    float a = first < 3 ? history[c * 3] : input[(first-3) * 16480 + c];
-    float b = first < 3 ? history[c * 3 + 1] : input[(first-2) * 16480 + c];
-    float d = first < 3 ? history[c * 3 + 2] : input[(first-1) * 16480 + c];
+    float a = first < 3 ? history[c * 3] : input[(first - 3) * 16480 + c];
+    float b = first < 3 ? history[c * 3 + 1] : input[(first - 2) * 16480 + c];
+    float d = first < 3 ? history[c * 3 + 2] : input[(first - 1) * 16480 + c];
     for (int row = first; row < first + 8 && row < rows; ++row) {
         float x = input[row * 16480 + c];
-        output[row * 10240 + c] = ptx_silu(w.x*a + w.y*b + w.z*d + w.w*x);
-        if (row >= rows-3) next[3*c + row-(rows-3)] = x;
-        a = b; b = d; d = x;
+        output[row * 10240 + c] = ptx_silu(w.x * a + w.y * b + w.z * d + w.w * x);
+        if (row >= rows - 3)
+            next[3 * c + row - (rows - 3)] = x;
+        a = b;
+        b = d;
+        d = x;
     }
     pdl_trigger();
 }
@@ -79,53 +90,54 @@ __device__ __forceinline__ unsigned half_pair(float lo, float hi) {
     return result;
 }
 
-__device__ __forceinline__ void copy16(void* dst, const void* src, bool valid) {
+__device__ __forceinline__ void copy16(void *dst, const void *src, bool valid) {
     const unsigned shared = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
-                 :: "r"(shared), "l"(src), "r"(valid ? 16 : 0) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(shared), "l"(src),
+                 "r"(valid ? 16 : 0)
+                 : "memory");
 }
 
 // Three independently committed K groups, each covering 32 input channels.
 // A CTA accumulates 32 token rows by 64 output features in four warps.
-template<int Bits>
-struct DenseTile {
+template <int Bits> struct DenseTile {
     float input[32][32];
     unsigned weight[64][Bits];
 };
 
-template<int Bits>
-__device__ __forceinline__ void fetch(DenseTile<Bits>& dst, const float* x,
-        const unsigned* w, int group, int groups, int tokens, int rows) {
+template <int Bits>
+__device__ __forceinline__ void fetch(DenseTile<Bits> &dst, const float *x, const unsigned *w,
+                                      int group, int groups, int tokens, int rows) {
     int tid = threadIdx.x;
-    #pragma unroll
+#pragma unroll
     for (int v = tid; v < 256; v += 128) {
         int row = blockIdx.y * 32 + v / 8;
         bool valid = row < tokens && group < groups;
         int start = valid ? (row * groups + group) * 32 + (v % 8) * 4 : 0;
-        copy16(&dst.input[v/8][(v%8)*4], x + start, valid);
+        copy16(&dst.input[v / 8][(v % 8) * 4], x + start, valid);
     }
     constexpr int vectors = Bits / 4;
     for (int i = tid; i < 64 * vectors; i += 128) {
         int row = blockIdx.x * 64 + i / vectors;
         bool valid = row < rows && group < groups;
-        int start = valid ? ((row * groups + group) * vectors + i%vectors)*4 : 0;
-        copy16(&dst.weight[i/vectors][(i%vectors)*4], w + start, valid);
+        int start = valid ? ((row * groups + group) * vectors + i % vectors) * 4 : 0;
+        copy16(&dst.weight[i / vectors][(i % vectors) * 4], w + start, valid);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-__device__ __forceinline__ void mma(float (&d)[4], const unsigned (&a)[4],
-                                    unsigned b0, unsigned b1) {
+__device__ __forceinline__ void mma(float (&d)[4], const unsigned (&a)[4], unsigned b0,
+                                    unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-template<int Bits, bool Gr = false>
-__device__ __forceinline__ void dense(const unsigned* w, const unsigned* scales,
-        const unsigned* biases, const float* x, float* y, int rows, int cols, int tokens,
-        const float* rs=nullptr,const float* gamma=nullptr,bool activation=false) {
+template <int Bits, bool Gr = false>
+__device__ __forceinline__ void dense(const unsigned *w, const unsigned *scales,
+                                      const unsigned *biases, const float *x, float *y, int rows,
+                                      int cols, int tokens, const float *rs = nullptr,
+                                      const float *gamma = nullptr, bool activation = false) {
     __shared__ DenseTile<Bits> ring[3];
     __shared__ unsigned a16[32][17];
     __shared__ unsigned b16[64][17];
@@ -136,195 +148,284 @@ __device__ __forceinline__ void dense(const unsigned* w, const unsigned* scales,
     fetch(ring[0], x, w, 0, groups, tokens, rows);
     fetch(ring[1], x, w, 1, groups, tokens, rows);
     for (int g = 0; g < groups; ++g) {
-        fetch(ring[(g+2)%3], x, w, g+2, groups, tokens, rows);
+        fetch(ring[(g + 2) % 3], x, w, g + 2, groups, tokens, rows);
         asm volatile("cp.async.wait_group 2;" ::: "memory");
         __syncthreads();
-        const auto& tile = ring[g%3];
-        #pragma unroll
+        const auto &tile = ring[g % 3];
+#pragma unroll
         for (int i = tid; i < 512; i += 128) {
-            const float* pair = &tile.input[i/16][(i%16)*2];
-            float lo=pair[0],hi=pair[1];
-            if constexpr(Gr) {
-                int token=blockIdx.y*32+i/16, col=g*32+(i%16)*2;
-                float inv=token<tokens ? rs[token*4+col/kD] : 0.f;
-                lo=lo*inv*gamma[col]; hi=hi*inv*gamma[col+1];
+            const float *pair = &tile.input[i / 16][(i % 16) * 2];
+            float lo = pair[0], hi = pair[1];
+            if constexpr (Gr) {
+                int token = blockIdx.y * 32 + i / 16, col = g * 32 + (i % 16) * 2;
+                float inv = token < tokens ? rs[token * 4 + col / kD] : 0.f;
+                lo = lo * inv * gamma[col];
+                hi = hi * inv * gamma[col + 1];
             }
-            a16[i/16][i%16] = half_pair(lo,hi);
+            a16[i / 16][i % 16] = half_pair(lo, hi);
         }
-        #pragma unroll
+#pragma unroll
         for (int i = tid; i < 1024; i += 128) {
-            int r = i/16, pair = i%16;
-            int row = blockIdx.x*64 + r;
-            float scale = Bits != 16 && row < rows ? load_bf16_from_u32_array(scales, row*groups+g) : 0.f;
+            int r = i / 16, pair = i % 16;
+            int row = blockIdx.x * 64 + r;
+            float scale =
+                Bits != 16 && row < rows ? load_bf16_from_u32_array(scales, row * groups + g) : 0.f;
             float lo, hi;
             if constexpr (Bits == 16) {
                 unsigned bits = tile.weight[r][pair];
                 lo = __uint_as_float(bits << 16);
                 hi = __uint_as_float(bits & 0xffff0000u);
             } else if constexpr (Bits == 8) {
-                unsigned bits = tile.weight[r][pair/2] >> ((pair%2)*16);
-                unsigned bf = q38_scaled_q8_pair<0x4140>(bits, (__float_as_uint(scale)>>16)*0x10001u);
+                unsigned bits = tile.weight[r][pair / 2] >> ((pair % 2) * 16);
+                unsigned bf =
+                    q38_scaled_q8_pair<0x4140>(bits, (__float_as_uint(scale) >> 16) * 0x10001u);
                 lo = __uint_as_float(bf << 16);
                 hi = __uint_as_float(bf & 0xffff0000u);
             } else {
-                unsigned bits = tile.weight[r][pair/4] >> ((pair%4)*8);
-                float bias = row < rows ? load_bf16_from_u32_array(biases, row*groups+g) : 0.f;
-                lo = fmaf(float(bits&15),scale,bias);
-                hi = fmaf(float((bits>>4)&15),scale,bias);
+                unsigned bits = tile.weight[r][pair / 4] >> ((pair % 4) * 8);
+                float bias = row < rows ? load_bf16_from_u32_array(biases, row * groups + g) : 0.f;
+                lo = fmaf(float(bits & 15), scale, bias);
+                hi = fmaf(float((bits >> 4) & 15), scale, bias);
             }
-            b16[r][pair] = half_pair(lo,hi);
+            b16[r][pair] = half_pair(lo, hi);
         }
         __syncthreads();
-        #pragma unroll
+#pragma unroll
         for (int half = 0; half < 2; ++half) {
-            int ar = (warp/2)*16 + lane/4, k = 8*half + lane%4;
-            unsigned a[4] = {a16[ar][k],a16[ar+8][k],a16[ar][k+4],a16[ar+8][k+4]};
-            #pragma unroll
-            for (int n=0; n<4; ++n) {
-                int br=(warp%2)*32+n*8+lane/4;
-                mma(acc[n],a,b16[br][k],b16[br][k+4]);
+            int ar = (warp / 2) * 16 + lane / 4, k = 8 * half + lane % 4;
+            unsigned a[4] = {a16[ar][k], a16[ar + 8][k], a16[ar][k + 4], a16[ar + 8][k + 4]};
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                int br = (warp % 2) * 32 + n * 8 + lane / 4;
+                mma(acc[n], a, b16[br][k], b16[br][k + 4]);
             }
         }
         __syncthreads();
     }
     asm volatile("cp.async.wait_all;" ::: "memory");
-    #pragma unroll
-    for (int n=0; n<4; ++n) {
-        #pragma unroll
-        for (int v=0; v<4; ++v) {
-            int row=blockIdx.y*32+(warp/2)*16+lane/4+(v/2)*8;
-            int col=blockIdx.x*64+(warp%2)*32+n*8+(lane%4)*2+v%2;
-            if (row<tokens && col<rows) y[row*rows+col]=Gr && activation ?
-                ptx_silu(acc[n][v]*0.25f) : acc[n][v];
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            int row = blockIdx.y * 32 + (warp / 2) * 16 + lane / 4 + (v / 2) * 8;
+            int col = blockIdx.x * 64 + (warp % 2) * 32 + n * 8 + (lane % 4) * 2 + v % 2;
+            if (row < tokens && col < rows)
+                y[row * rows + col] = Gr && activation ? ptx_silu(acc[n][v] * 0.25f) : acc[n][v];
         }
     }
     pdl_trigger();
 }
 } // namespace q38_prefill
 
-extern "C" __global__ __launch_bounds__(128) void q38_prefill_dense_tc_q4(
-    const unsigned* w, const unsigned* sc, const unsigned* bi, const float* x,
-    float* y, int rows, int cols, int tokens) {
-    q38_prefill::dense<4>(w,sc,bi,x,y,rows,cols,tokens);
+extern "C" __global__
+__launch_bounds__(128) void q38_prefill_dense_tc_q4(const unsigned *w, const unsigned *sc,
+                                                    const unsigned *bi, const float *x, float *y,
+                                                    int rows, int cols, int tokens) {
+    q38_prefill::dense<4>(w, sc, bi, x, y, rows, cols, tokens);
 }
 
-extern "C" __global__ __launch_bounds__(128) void q38_prefill_dense_tc_q8(
-    const unsigned* w, const unsigned* sc, const float* x, float* y,
-    int rows, int cols, int tokens) {
-    q38_prefill::dense<8>(w,sc,nullptr,x,y,rows,cols,tokens);
+extern "C" __global__ __launch_bounds__(128) void q38_prefill_dense_tc_q8(const unsigned *w,
+                                                                          const unsigned *sc,
+                                                                          const float *x, float *y,
+                                                                          int rows, int cols,
+                                                                          int tokens) {
+    q38_prefill::dense<8>(w, sc, nullptr, x, y, rows, cols, tokens);
 }
 
-extern "C" __global__ __launch_bounds__(128) void q38_prefill_router_tc(
-    const unsigned* w, const float* x, float* y, int tokens) {
-    q38_prefill::dense<16>(w,nullptr,nullptr,x,y,512,kD,tokens);
+extern "C" __global__ __launch_bounds__(128) void q38_prefill_router_tc(const unsigned *w,
+                                                                        const float *x, float *y,
+                                                                        int tokens) {
+    q38_prefill::dense<16>(w, nullptr, nullptr, x, y, 512, kD, tokens);
+}
+
+// The MoE up and down GEMMs consume the same row many times. Pack it once
+// into the inactive HC-normalization buffer before dispatching the experts.
+extern "C" __global__
+__launch_bounds__(256) void q38_prefill_pack_fp16(const float4 *input, uint2 *packed, int vectors) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    pdl_wait();
+    if (i < vectors) {
+        float4 v = input[i];
+        packed[i] = make_uint2(q38_prefill::half_pair(v.x, v.y), q38_prefill::half_pair(v.z, v.w));
+    }
+    pdl_trigger();
 }
 
 namespace q38_prefill {
 // Per-expert view. The existing resolver also accepts a table of device or
 // mapped host addresses. Shared experts have ordinary affine Q4 or symmetric Q8.
 struct Expert {
-    const unsigned* codes;
-    const unsigned* lo;
-    const unsigned* hi;
+    const unsigned *codes;
+    const unsigned *lo;
+    const unsigned *hi;
     size_t row;
     unsigned bases;
     bool z24;
 };
-__device__ __forceinline__ Expert routed(const uint4* w,const unsigned* lo,const unsigned* hi,
-        int ex,int rows,int row,unsigned bases) {
-    auto p=resolve_z24_expert_proj(w,lo,hi,ex,rows,row);
-    return {reinterpret_cast<const unsigned*>(p.w),p.sb_lo,p.sb_hi,p.row_offset,bases,true};
+__device__ __forceinline__ Expert routed(const uint4 *w, const unsigned *lo, const unsigned *hi,
+                                         int ex, int rows, int row, unsigned bases) {
+    auto p = resolve_z24_expert_proj(w, lo, hi, ex, rows, row);
+    return {reinterpret_cast<const unsigned *>(p.w), p.sb_lo, p.sb_hi, p.row_offset, bases, true};
 }
-__device__ __forceinline__ Expert shared(const uint4* w,const unsigned* sc,const unsigned* bi,int row) {
-    return {reinterpret_cast<const unsigned*>(w),sc,bi,static_cast<size_t>(row),0,false};
+__device__ __forceinline__ Expert shared(const uint4 *w, const unsigned *sc, const unsigned *bi,
+                                         int row) {
+    return {reinterpret_cast<const unsigned *>(w), sc, bi, static_cast<size_t>(row), 0, false};
 }
-__device__ __forceinline__ unsigned expert_pair(const Expert& p,size_t group,int pair,float sc,float bi) {
+__device__ __forceinline__ unsigned expert_pair(const Expert &p, size_t group, int pair, float sc,
+                                                float bi) {
     if (!p.z24 && !p.hi) {
-        unsigned bits=p.codes[group*8+pair/2] >> ((pair%2)*16);
-        unsigned bf=q38_scaled_q8_pair<0x4140>(bits,(__float_as_uint(sc)>>16)*0x10001u);
-        return half_pair(__uint_as_float(bf<<16),__uint_as_float(bf&0xffff0000u));
+        unsigned bits = p.codes[group * 8 + pair / 2] >> ((pair % 2) * 16);
+        unsigned bf = q38_scaled_q8_pair<0x4140>(bits, (__float_as_uint(sc) >> 16) * 0x10001u);
+        return half_pair(__uint_as_float(bf << 16), __uint_as_float(bf & 0xffff0000u));
     }
-    unsigned bits=p.codes[group*4+pair/4] >> ((pair%4)*8);
-    return half_pair(fmaf(float(bits&15),sc,bi),fmaf(float((bits>>4)&15),sc,bi));
+    unsigned bits = p.codes[group * 4 + pair / 4] >> ((pair % 4) * 8);
+    return half_pair(fmaf(float(bits & 15), sc, bi), fmaf(float((bits >> 4) & 15), sc, bi));
 }
-__device__ __forceinline__ void expert_fragment(const Expert& p,int groups,int g,unsigned (&b)[4]) {
-    size_t idx=p.row*groups+g;
-    float scale, bias=0;
+__device__ __forceinline__ void expert_fragment(const Expert &p, int groups, int g,
+                                                unsigned (&b)[4]) {
+    size_t idx = p.row * groups + g;
+    float scale, bias = 0;
     if (p.z24)
-        load_z24_sb_pair(p.lo,p.hi,idx,p.bases&255,(p.bases>>8)&255,&scale,&bias);
+        load_z24_sb_pair(p.lo, p.hi, idx, p.bases & 255, (p.bases >> 8) & 255, &scale, &bias);
     else {
-        scale=load_bf16_from_u32_array(p.lo,idx);
-        if(p.hi) bias=load_bf16_from_u32_array(p.hi,idx);
+        scale = load_bf16_from_u32_array(p.lo, idx);
+        if (p.hi)
+            bias = load_bf16_from_u32_array(p.hi, idx);
     }
-    #pragma unroll
-    for(int j=0;j<4;++j) b[j]=expert_pair(p,idx,(threadIdx.x%4)+4*j,scale,bias);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        b[j] = expert_pair(p, idx, (threadIdx.x % 4) + 4 * j, scale, bias);
 }
-__device__ __forceinline__ int pair_at(int i,int end,bool is_shared,const int* pairs) {
-    return i>=end ? -1 : (is_shared ? ((i<<8)|10) : pairs[i]);
+__device__ __forceinline__ int pair_at(int i, int end, bool is_shared, const int *pairs) {
+    return i >= end ? -1 : (is_shared ? ((i << 8) | 10) : pairs[i]);
 }
-template<bool Down>
-__device__ __forceinline__ void grouped(const uint4* w,const unsigned* lo,const unsigned* hi,
-        const uint4* uw,const unsigned* ulo,const unsigned* uhi,unsigned bases,
-        const uint4* sw,const unsigned* sc,const unsigned* bi,const float* x,
-        const int* offsets,const int* pairs,float* route,int rows,float* y) {
-    const int lane=threadIdx.x%32;
-    const int row0=blockIdx.x*32+(threadIdx.x/32)*8;
-    const int weight_row=row0+lane/4;
-    const int ex=blockIdx.y;
-    const bool sh=ex>=kExp;
-    constexpr int groups=Down ? kMoeFf/32 : kD/32;
-    constexpr int outputs=Down ? kD : kMoeFf;
+template <bool Down>
+__device__ __forceinline__ void grouped(const uint4 *w, const unsigned *lo, const unsigned *hi,
+                                        const uint4 *uw, const unsigned *ulo, const unsigned *uhi,
+                                        unsigned bases, const uint4 *sw, const unsigned *sc,
+                                        const unsigned *bi, const unsigned *x, const int *offsets,
+                                        const int *pairs, float *route, int rows, float *y) {
+    const int lane = threadIdx.x % 32;
+    const int row0 = blockIdx.x * 32 + (threadIdx.x / 32) * 8;
+    const int weight_row = row0 + lane / 4;
+    const int ex = blockIdx.y;
+    const bool sh = ex >= kExp;
+    constexpr int groups = Down ? kMoeFf / 32 : kD / 32;
+    constexpr int outputs = Down ? kD : kMoeFf;
     pdl_wait();
-    int start=sh ? (ex-kExp)*16 : offsets[ex];
-    int end=sh ? min(start+16,rows) : offsets[ex+1];
-    if(start>=end) {pdl_trigger();return;}
-    auto gate=sh ? shared(sw,sc,bi,weight_row) : routed(w,lo,hi,ex,outputs,weight_row,bases);
-    Expert up=gate;
-    if constexpr (!Down) up=sh ? shared(sw,sc,bi,weight_row+kMoeFf) :
-                              routed(uw,ulo,uhi,ex,kMoeFf,weight_row,bases>>16);
+    int start = sh ? (ex - kExp) * 16 : offsets[ex];
+    int end = sh ? min(start + 16, rows) : offsets[ex + 1];
+    if (start >= end) {
+        pdl_trigger();
+        return;
+    }
+    auto gate =
+        sh ? shared(sw, sc, bi, weight_row) : routed(w, lo, hi, ex, outputs, weight_row, bases);
+    Expert up = gate;
+    if constexpr (!Down)
+        up = sh ? shared(sw, sc, bi, weight_row + kMoeFf)
+                : routed(uw, ulo, uhi, ex, kMoeFf, weight_row, bases >> 16);
     // The shared gating scalar is an additional row of the gate/up matrix.
-    auto scalar=shared(sw,sc,bi,2*kMoeFf);
-    for(int t=start;t<end;t+=16) {
-        int ids[2]={pair_at(t+lane/4,end,sh,pairs),pair_at(t+lane/4+8,end,sh,pairs)};
-        const float2* in[2];
-        #pragma unroll
-        for(int h=0;h<2;++h) {
-            int id=max(0,ids[h]), token=id>>8, slot=token*11+(id&255);
-            in[h]=reinterpret_cast<const float2*>(x)+(Down ? slot : token)*groups*16;
+    auto scalar = shared(sw, sc, bi, 2 * kMoeFf);
+    for (int t = start; t < end; t += 16) {
+        int ids[2] = {pair_at(t + lane / 4, end, sh, pairs),
+                      pair_at(t + lane / 4 + 8, end, sh, pairs)};
+        const unsigned *in[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            int id = max(0, ids[h]), token = id >> 8, slot = token * 11 + (id & 255);
+            in[h] = x + (Down ? slot : token) * groups * 16;
         }
-        float ga[4]={}, ua[4]={}, sa[4]={};
-        for(int g=0;g<groups;++g) {
-            unsigned bg[4],bu[4],bs[4];
-            expert_fragment(gate,groups,g,bg);
-            if constexpr (!Down) {
-                expert_fragment(up,groups,g,bu);
-                if(sh && row0==0) expert_fragment(scalar,groups,g,bs);
-            }
-            #pragma unroll
-            for(int h=0;h<2;++h) {
-                unsigned a[4];
-                #pragma unroll
-                for(int j=0;j<4;++j) {
-                    float2 z=in[j%2][g*16+h*8+(j/2)*4+lane%4];
-                    a[j]=half_pair(z.x,z.y);
-                }
-                mma(ga,a,bg[h*2],bg[h*2+1]);
+        float ga[4] = {}, ua[4] = {}, sa[4] = {};
+
+        if (!sh) {
+            // Each four-lane group reads four adjacent K groups (64 contiguous
+            // bytes). Broadcast scales, biases and packed Q4 row fragments
+            // inside the group. Both MMA inputs retain their original order.
+            for (int base = 0; base < groups; base += 4) {
+                int local = base + lane % 4;
+                uint4 gc = reinterpret_cast<const uint4 *>(gate.codes)[gate.row * groups + local];
+                float gs, gb, us = 0, ub = 0;
+                load_z24_sb_pair(gate.lo, gate.hi, gate.row * groups + local, gate.bases & 255,
+                                 (gate.bases >> 8) & 255, &gs, &gb);
+                uint4 uc = {};
                 if constexpr (!Down) {
-                    mma(ua,a,bu[h*2],bu[h*2+1]);
-                    if(sh && row0==0) mma(sa,a,bs[h*2],bs[h*2+1]);
+                    uc = reinterpret_cast<const uint4 *>(up.codes)[up.row * groups + local];
+                    load_z24_sb_pair(up.lo, up.hi, up.row * groups + local, up.bases & 255,
+                                     (up.bases >> 8) & 255, &us, &ub);
+                }
+                const unsigned gate_words[4] = {gc.x, gc.y, gc.z, gc.w};
+                const unsigned up_words[4] = {uc.x, uc.y, uc.z, uc.w};
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    float gsc = __shfl_sync(0xffffffff, gs, l, 4),
+                          gbi = __shfl_sync(0xffffffff, gb, l, 4);
+                    float usc = __shfl_sync(0xffffffff, us, l, 4),
+                          ubi = __shfl_sync(0xffffffff, ub, l, 4);
+                    unsigned bg[4], bu[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        unsigned gw =
+                            __shfl_sync(0xffffffff, gate_words[j], l, 4) >> ((lane % 4) * 8);
+                        bg[j] = half_pair(fmaf(float(gw & 15), gsc, gbi),
+                                          fmaf(float((gw >> 4) & 15), gsc, gbi));
+                        if constexpr (!Down) {
+                            unsigned uw =
+                                __shfl_sync(0xffffffff, up_words[j], l, 4) >> ((lane % 4) * 8);
+                            bu[j] = half_pair(fmaf(float(uw & 15), usc, ubi),
+                                              fmaf(float((uw >> 4) & 15), usc, ubi));
+                        }
+                    }
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        unsigned a[4];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            a[j] = in[j % 2][(base + l) * 16 + h * 8 + (j / 2) * 4 + lane % 4];
+                        }
+                        mma(ga, a, bg[h * 2], bg[h * 2 + 1]);
+                        if constexpr (!Down)
+                            mma(ua, a, bu[h * 2], bu[h * 2 + 1]);
+                    }
                 }
             }
-        }
-        #pragma unroll
-        for(int j=0;j<4;++j) {
-            int id=ids[j/2];
-            if(id<0) continue;
-            int slot=(id>>8)*11+(id&255);
-            int feature=row0+(lane%4)*2+j%2;
-            if constexpr (Down) y[slot*kD+feature]=ga[j]*route[slot];
+        } else
+            for (int g = 0; g < groups; ++g) {
+                unsigned bg[4], bu[4], bs[4];
+                expert_fragment(gate, groups, g, bg);
+                if constexpr (!Down) {
+                    expert_fragment(up, groups, g, bu);
+                    if (sh && row0 == 0)
+                        expert_fragment(scalar, groups, g, bs);
+                }
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    unsigned a[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        a[j] = in[j % 2][g * 16 + h * 8 + (j / 2) * 4 + lane % 4];
+                    }
+                    mma(ga, a, bg[h * 2], bg[h * 2 + 1]);
+                    if constexpr (!Down) {
+                        mma(ua, a, bu[h * 2], bu[h * 2 + 1]);
+                        if (sh && row0 == 0)
+                            mma(sa, a, bs[h * 2], bs[h * 2 + 1]);
+                    }
+                }
+            }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int id = ids[j / 2];
+            if (id < 0)
+                continue;
+            int slot = (id >> 8) * 11 + (id & 255);
+            int feature = row0 + (lane % 4) * 2 + j % 2;
+            if constexpr (Down)
+                y[slot * kD + feature] = ga[j] * route[slot];
             else {
-                y[slot*kMoeFf+feature]=ptx_silu(ga[j])*ua[j];
-                if(sh && feature==0) route[slot]=ptx_sigmoid(sa[j]);
+                y[slot * kMoeFf + feature] = ptx_silu(ga[j]) * ua[j];
+                if (sh && feature == 0)
+                    route[slot] = ptx_sigmoid(sa[j]);
             }
         }
     }
@@ -333,98 +434,119 @@ __device__ __forceinline__ void grouped(const uint4* w,const unsigned* lo,const 
 } // namespace q38_prefill
 
 extern "C" __global__ __launch_bounds__(128) void q38_moe_prefill_tc_z24_up(
-    const uint4* gate,const unsigned* glo,const unsigned* ghi,const uint4* up,
-    const unsigned* ulo,const unsigned* uhi,unsigned bases,const uint4* shared,
-    const unsigned* sc,const unsigned* bi,const float* x,const int* offsets,
-    const int* pairs,int rows,float* route,float* y) {
-    q38_prefill::grouped<false>(gate,glo,ghi,up,ulo,uhi,bases,shared,sc,bi,x,offsets,pairs,route,rows,y);
+    const uint4 *gate, const unsigned *glo, const unsigned *ghi, const uint4 *up,
+    const unsigned *ulo, const unsigned *uhi, unsigned bases, const uint4 *shared,
+    const unsigned *sc, const unsigned *bi, const unsigned *x, const int *offsets, const int *pairs,
+    int rows, float *route, float *y) {
+    q38_prefill::grouped<false>(gate, glo, ghi, up, ulo, uhi, bases, shared, sc, bi, x, offsets,
+                                pairs, route, rows, y);
 }
 
 extern "C" __global__ __launch_bounds__(128) void q38_moe_prefill_tc_z24_down(
-    const uint4* w,const unsigned* lo,const unsigned* hi,unsigned bases,const uint4* shared,
-    const unsigned* sc,const unsigned* bi,const float* x,const int* offsets,const int* pairs,
-    float* route,int rows,float* y) {
-    q38_prefill::grouped<true>(w,lo,hi,nullptr,nullptr,nullptr,bases,shared,sc,bi,x,offsets,pairs,route,rows,y);
+    const uint4 *w, const unsigned *lo, const unsigned *hi, unsigned bases, const uint4 *shared,
+    const unsigned *sc, const unsigned *bi, const unsigned *x, const int *offsets, const int *pairs,
+    float *route, int rows, float *y) {
+    q38_prefill::grouped<true>(w, lo, hi, nullptr, nullptr, nullptr, bases, shared, sc, bi, x,
+                               offsets, pairs, route, rows, y);
 }
 
 namespace q38_prefill {
-template<bool Write>
-__device__ __forceinline__ void gr_rs(float* hc,const float* branch,const float* inj,float* rs) {
-    const int tid=threadIdx.x, stream=blockIdx.x, t=blockIdx.y;
+template <bool Write>
+__device__ __forceinline__ void gr_rs(float *hc, const float *branch, const float *inj, float *rs) {
+    const int tid = threadIdx.x, stream = blockIdx.x, t = blockIdx.y;
     __shared__ float warp_sum_sq[8];
-    float4* dst=reinterpret_cast<float4*>(hc)+(t*4+stream)*640;
+    float4 *dst = reinterpret_cast<float4 *>(hc) + (t * 4 + stream) * 640;
     pdl_wait();
-    float factor=0.f;
-    if constexpr(Write) factor=2.f*ptx_sigmoid(inj[t*4+stream]*0.25f);
-    float sq=0.f;
-    #pragma unroll
-    for(int v=tid;v<640;v+=256) {
-        float4 x=dst[v];
-        if constexpr(Write) {
-            float4 b=reinterpret_cast<const float4*>(branch)[t*640+v];
-            x=make_float4(x.x+b.x*factor,x.y+b.y*factor,x.z+b.z*factor,x.w+b.w*factor);
-            dst[v]=x;
+    float factor = 0.f;
+    if constexpr (Write)
+        factor = 2.f * ptx_sigmoid(inj[t * 4 + stream] * 0.25f);
+    float sq = 0.f;
+#pragma unroll
+    for (int v = tid; v < 640; v += 256) {
+        float4 x = dst[v];
+        if constexpr (Write) {
+            float4 b = reinterpret_cast<const float4 *>(branch)[t * 640 + v];
+            x = make_float4(x.x + b.x * factor, x.y + b.y * factor, x.z + b.z * factor,
+                            x.w + b.w * factor);
+            dst[v] = x;
         }
-        sq+=(x.x*x.x+x.y*x.y);
-        sq+=(x.z*x.z+x.w*x.w);
+        sq += (x.x * x.x + x.y * x.y);
+        sq += (x.z * x.z + x.w * x.w);
     }
-    sq=warp_sum(sq);
-    if(tid%32==0) warp_sum_sq[tid/32]=sq;
+    sq = warp_sum(sq);
+    if (tid % 32 == 0)
+        warp_sum_sq[tid / 32] = sq;
     __syncthreads();
-    if(tid<32) {
-        float total=warp_sum(tid<8 ? warp_sum_sq[tid] : 0.f);
-        if(tid==0) rs[t*4+stream]=ptx_rsqrt(total*(1.f/2560.f)+1.e-6f);
+    if (tid < 32) {
+        float total = warp_sum(tid < 8 ? warp_sum_sq[tid] : 0.f);
+        if (tid == 0)
+            rs[t * 4 + stream] = ptx_rsqrt(total * (1.f / 2560.f) + 1.e-6f);
     }
     pdl_trigger();
 }
 } // namespace q38_prefill
 
-extern "C" __global__ __launch_bounds__(256) void q38_gr_norm_rs_batch(float* hc,float* rs) {
-    q38_prefill::gr_rs<false>(hc,nullptr,nullptr,rs);
+extern "C" __global__ __launch_bounds__(256) void q38_gr_norm_rs_batch(float *hc, float *rs) {
+    q38_prefill::gr_rs<false>(hc, nullptr, nullptr, rs);
 }
-extern "C" __global__ __launch_bounds__(256) void q38_gr_write_norm_rs_batch(
-    float* hc,const float* branch,const float* inj,float* rs) {
-    q38_prefill::gr_rs<true>(hc,branch,inj,rs);
+extern "C" __global__ __launch_bounds__(256) void q38_gr_write_norm_rs_batch(float *hc,
+                                                                             const float *branch,
+                                                                             const float *inj,
+                                                                             float *rs) {
+    q38_prefill::gr_rs<true>(hc, branch, inj, rs);
 }
-extern "C" __global__ __launch_bounds__(128) void q38_gr_down_inj_tc(
-    const unsigned* w,const unsigned* sc,const unsigned* bi,const float* hc,
-    const float* rs,const float* gamma,float* y,int rows,int tokens) {
-    if(bi) q38_prefill::dense<4,true>(w,sc,bi,hc,y,rows,kHcD,tokens,rs,gamma,rows==320);
-    else q38_prefill::dense<8,true>(w,sc,nullptr,hc,y,rows,kHcD,tokens,rs,gamma,rows==320);
+extern "C" __global__
+__launch_bounds__(128) void q38_gr_down_inj_tc(const unsigned *w, const unsigned *sc,
+                                               const unsigned *bi, const float *hc, const float *rs,
+                                               const float *gamma, float *y, int rows, int tokens) {
+    if (bi)
+        q38_prefill::dense<4, true>(w, sc, bi, hc, y, rows, kHcD, tokens, rs, gamma, rows == 320);
+    else
+        q38_prefill::dense<8, true>(w, sc, nullptr, hc, y, rows, kHcD, tokens, rs, gamma,
+                                    rows == 320);
 }
 
 // One warp per residual stream. The CTA reduces the four projections directly
 // to a 16-token by eight-feature tile, reconstructing only the needed normed rows.
-extern "C" __global__ __launch_bounds__(128) void q38_gr_up_mix_tc(const uint4* w,
-    const unsigned* sc,const unsigned* bi,const float* low,const float* hc,
-    const float* rs,const float* gamma,float* mixed,int tokens) {
-    const int lane=threadIdx.x%32, stream=threadIdx.x/32, t0=blockIdx.y*16, col0=blockIdx.x*8;
+extern "C" __global__
+__launch_bounds__(128) void q38_gr_up_mix_tc(const uint4 *w, const unsigned *sc, const unsigned *bi,
+                                             const float *low, const float *hc, const float *rs,
+                                             const float *gamma, float *mixed, int tokens) {
+    const int lane = threadIdx.x % 32, stream = threadIdx.x / 32, t0 = blockIdx.y * 16,
+              col0 = blockIdx.x * 8;
     __shared__ float out[4][16][8];
-    auto weight=q38_prefill::shared(w,sc,bi,stream*kD+col0+lane/4);
-    float acc[4]={};
+    auto weight = q38_prefill::shared(w, sc, bi, stream * kD + col0 + lane / 4);
+    float acc[4] = {};
     pdl_wait();
-    for(int g=0;g<10;++g) {
-        unsigned b[4]; q38_prefill::expert_fragment(weight,10,g,b);
-        #pragma unroll
-        for(int h=0;h<2;++h) {
+    for (int g = 0; g < 10; ++g) {
+        unsigned b[4];
+        q38_prefill::expert_fragment(weight, 10, g, b);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
             unsigned a[4];
-            #pragma unroll
-            for(int j=0;j<4;++j) {
-                int t=t0+lane/4+(j%2)*8;
-                float2 z=t<tokens ? reinterpret_cast<const float2*>(low)[t*160+g*16+h*8+(j/2)*4+lane%4] : make_float2(0,0);
-                a[j]=q38_prefill::half_pair(z.x,z.y);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int t = t0 + lane / 4 + (j % 2) * 8;
+                float2 z = t < tokens ? reinterpret_cast<const float2 *>(
+                                            low)[t * 160 + g * 16 + h * 8 + (j / 2) * 4 + lane % 4]
+                                      : make_float2(0, 0);
+                a[j] = q38_prefill::half_pair(z.x, z.y);
             }
-            q38_prefill::mma(acc,a,b[h*2],b[h*2+1]);
+            q38_prefill::mma(acc, a, b[h * 2], b[h * 2 + 1]);
         }
     }
-    #pragma unroll
-    for(int v=0;v<4;++v) {
-        int r=lane/4+(v/2)*8, c=(lane%4)*2+v%2;
-        int t=t0+r, col=stream*kD+col0+c;
-        if(t<tokens) out[stream][r][c]=ptx_sigmoid(acc[v])*((hc[t*kHcD+col]*rs[t*4+stream])*gamma[col]);
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        int r = lane / 4 + (v / 2) * 8, c = (lane % 4) * 2 + v % 2;
+        int t = t0 + r, col = stream * kD + col0 + c;
+        if (t < tokens)
+            out[stream][r][c] =
+                ptx_sigmoid(acc[v]) * ((hc[t * kHcD + col] * rs[t * 4 + stream]) * gamma[col]);
     }
     __syncthreads();
-    int r=threadIdx.x/8,c=threadIdx.x%8;
-    if(t0+r<tokens) mixed[(t0+r)*kD+col0+c]=((out[0][r][c]+out[2][r][c])+(out[1][r][c]+out[3][r][c]))*0.25f;
+    int r = threadIdx.x / 8, c = threadIdx.x % 8;
+    if (t0 + r < tokens)
+        mixed[(t0 + r) * kD + col0 + c] =
+            ((out[0][r][c] + out[2][r][c]) + (out[1][r][c] + out[3][r][c])) * 0.25f;
     pdl_trigger();
 }

@@ -4,7 +4,7 @@ use std::{env, time::Instant};
 fn main() -> Result<(), String> {
     let model = env::args().nth(1).ok_or("supply MODEL")?;
     let mut engine = Qwen38GpuEngine::load_from_dir_for_spec(model, 4164, true, false)?;
-    for n in [512, 1024, 2048, 4096] {
+    for n in [512, 1024, 2048] {
         let ids: Vec<u32> = (0..n).map(|i| ((i * 7 + 100) % 50000) as u32).collect();
         for rep in 0..3 {
             engine.reset()?;
@@ -13,7 +13,7 @@ fn main() -> Result<(), String> {
             let wall_ms = before.elapsed().as_secs_f64() * 1000.;
             let decode = Instant::now();
             let mut next = first;
-            for id in [198, 248046, 198, 248045] {
+            for id in [198, 248046, 198, 248045].into_iter().cycle().take(32) {
                 next = engine.forward_greedy_token(id)?;
             }
             println!(

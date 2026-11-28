@@ -1,6 +1,7 @@
 // Test fixtures for the wide prompt kernels inspired by Basalt (jesdga95/basalt,
 // MIT) and Strata (Niko1221/Strata, MIT). Included in the exact-size harness.
 const WIDE_KERNELS: &[&str] = &[
+    "q38_prefill_pack_fp16",
     "q38_prefill_dense_tc_q4",
     "q38_prefill_dense_tc_q8",
     "q38_prefill_router_tc",
@@ -20,6 +21,24 @@ fn wide_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Result<
     let alloc = |bytes: usize| zeros(ctx, bytes);
     let upload = |values: &[f32]| DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(values));
     let s = usize::from(short);
+    let name = "q38_prefill_pack_fp16";
+    if use_case(name) {
+        let n = 259usize;
+        let input = upload(&[1.0, -2.0, 0.5, -0.25].repeat(n))?;
+        let output = alloc((n - s * 2) * 8)?;
+        let (mut x, mut y, mut nv) = (input.ptr, output.ptr, n as i32);
+        run(ctx, m, name, (2, 1), 256, &mut kargs![x, y, nv])?;
+        if !short {
+            let mut bits = vec![0.0; n * 2];
+            output.copy_to_host_f32(&mut bits)?;
+            for pair in bits.chunks_exact(2) {
+                assert_eq!(
+                    [pair[0].to_bits(), pair[1].to_bits()],
+                    [0xc0003c00, 0xb4003800]
+                );
+            }
+        }
+    }
     for (name, bits) in [
         ("q38_prefill_dense_tc_q4", 4),
         ("q38_prefill_dense_tc_q8", 8),
@@ -237,7 +256,7 @@ fn wide_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Result<
             ctx,
             &(0..t).map(|i| ((i << 8) | 9) as i32).collect::<Vec<_>>(),
         )?;
-        let x = alloc(t * if down { 11 * 640 } else { 2560 } * 4)?;
+        let x = alloc(t * if down { 11 * 640 } else { 2560 } * 2)?;
         let wts = alloc(t * 11 * 4)?;
         let out = alloc((t - s) * 11 * if down { 2560 } else { 640 } * 4)?;
         let shared_rows = if down { 2560 } else { 1281 };
