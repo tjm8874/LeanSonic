@@ -1,0 +1,1 @@
+{"tp_size": 1, "ep_size": 1, "attention_backend": "fa4", "dtype": "bfloat16", "page_size": 128, "grammar_backend": "xgrammar", "context_length": 2048, "max_total_tokens": 2048, "max_running_requests": 1, "mem_fraction_static": 0.85, "cuda_graph_max_bs_decode": 1, "disable_radix_cache": true, "enable_metrics": true}

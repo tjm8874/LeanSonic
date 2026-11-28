@@ -442,6 +442,7 @@ impl DsparkDrafterGpu {
         let w1_raw = if let Some(t) = st.get(&format!("{name}.row_exp_v1")) {
             if st.get(name).is_some()
                 || st.get(&format!("{name}.bf16planes_v1")).is_some()
+                || st.get(&format!("{name}.bf16fields_v1")).is_some()
                 || t.dtype != "U8"
                 || t.shape != [t.data.len()]
             {

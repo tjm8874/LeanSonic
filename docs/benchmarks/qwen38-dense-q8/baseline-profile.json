@@ -1,0 +1,409 @@
+{
+  "runtime": "070438c",
+  "gpu": "RTX PRO 5000 72GB",
+  "max_resident_layers": 45,
+  "input_ids": "profile.ids",
+  "prompt_tokens": 33,
+  "fixed_decode_tokens": 8,
+  "warmup": 1,
+  "captures": {
+    "q4-decode": [
+      {
+        "name": "q38_moe_up_swiglu11_z24",
+        "total_ns": 13759649,
+        "instances": 384
+      },
+      {
+        "name": "q38_q4_gemv_2560",
+        "total_ns": 11828414,
+        "instances": 400
+      },
+      {
+        "name": "q38_moe_down_combine11_z24",
+        "total_ns": 9135149,
+        "instances": 384
+      },
+      {
+        "name": "q38_gdn_recurrent_step",
+        "total_ns": 5617163,
+        "instances": 288
+      },
+      {
+        "name": "q38_q4_gemv",
+        "total_ns": 4373549,
+        "instances": 384
+      },
+      {
+        "name": "q38_hc_down_inj_10k",
+        "total_ns": 4194092,
+        "instances": 776
+      },
+      {
+        "name": "q38_hc_up_mix4",
+        "total_ns": 3256810,
+        "instances": 776
+      },
+      {
+        "name": "q38_bf16_router_512",
+        "total_ns": 2301670,
+        "instances": 384
+      },
+      {
+        "name": "q38_softmax_topk10",
+        "total_ns": 1751619,
+        "instances": 384
+      },
+      {
+        "name": "q38_hc_norm4",
+        "total_ns": 1420357,
+        "instances": 776
+      },
+      {
+        "name": "q38_hc_inject4_vec",
+        "total_ns": 1268040,
+        "instances": 768
+      },
+      {
+        "name": "q38_qsa_attn",
+        "total_ns": 597056,
+        "instances": 96
+      },
+      {
+        "name": "q38_gdn_conv_silu",
+        "total_ns": 468289,
+        "instances": 288
+      },
+      {
+        "name": "q38_qsa_prep_and_cache",
+        "total_ns": 201920,
+        "instances": 96
+      },
+      {
+        "name": "q38_argmax_fast",
+        "total_ns": 122048,
+        "instances": 8
+      },
+      {
+        "name": "q38_ple_inject",
+        "total_ns": 95840,
+        "instances": 8
+      },
+      {
+        "name": "q38_embed_init_hc4",
+        "total_ns": 52059,
+        "instances": 8
+      }
+    ],
+    "q726-decode": [
+      {
+        "name": "q38_dense_q8_gemv",
+        "total_ns": 26937479,
+        "instances": 784
+      },
+      {
+        "name": "q38_moe_up_swiglu11_z24",
+        "total_ns": 14362212,
+        "instances": 384
+      },
+      {
+        "name": "q38_hc_q8_down_inject",
+        "total_ns": 13943819,
+        "instances": 776
+      },
+      {
+        "name": "q38_moe_down_combine11_z24",
+        "total_ns": 9349848,
+        "instances": 384
+      },
+      {
+        "name": "q38_hc_q8_up_mix",
+        "total_ns": 5879367,
+        "instances": 776
+      },
+      {
+        "name": "q38_gdn_recurrent_step",
+        "total_ns": 5655568,
+        "instances": 288
+      },
+      {
+        "name": "q38_bf16_router_512",
+        "total_ns": 2221571,
+        "instances": 384
+      },
+      {
+        "name": "q38_hc_inject4_vec",
+        "total_ns": 1803331,
+        "instances": 768
+      },
+      {
+        "name": "q38_softmax_topk10",
+        "total_ns": 1706536,
+        "instances": 384
+      },
+      {
+        "name": "q38_hc_norm4",
+        "total_ns": 1426818,
+        "instances": 776
+      },
+      {
+        "name": "q38_qsa_attn",
+        "total_ns": 602594,
+        "instances": 96
+      },
+      {
+        "name": "q38_gdn_conv_silu",
+        "total_ns": 552003,
+        "instances": 288
+      },
+      {
+        "name": "q38_qsa_prep_and_cache",
+        "total_ns": 261344,
+        "instances": 96
+      },
+      {
+        "name": "q38_argmax_fast",
+        "total_ns": 127361,
+        "instances": 8
+      },
+      {
+        "name": "q38_ple_inject",
+        "total_ns": 101024,
+        "instances": 8
+      },
+      {
+        "name": "q38_embed_q8_hc4",
+        "total_ns": 46175,
+        "instances": 8
+      }
+    ],
+    "q4-prefill": [
+      {
+        "name": "q38_moe_up_grouped_z24",
+        "total_ns": 35567283,
+        "instances": 48
+      },
+      {
+        "name": "q38_q4_gemm_b8",
+        "total_ns": 26516398,
+        "instances": 97
+      },
+      {
+        "name": "q38_moe_down_grouped_z24",
+        "total_ns": 22061986,
+        "instances": 48
+      },
+      {
+        "name": "q38_gdn_recurrent_step_seq_b",
+        "total_ns": 3737644,
+        "instances": 36
+      },
+      {
+        "name": "q38_hc_up_mix4_b8",
+        "total_ns": 3663311,
+        "instances": 96
+      },
+      {
+        "name": "q38_hc_down_inj_10k_b4",
+        "total_ns": 3224865,
+        "instances": 96
+      },
+      {
+        "name": "q38_bf16_router_512_b4",
+        "total_ns": 993729,
+        "instances": 48
+      },
+      {
+        "name": "q38_moe_build_plan_b64",
+        "total_ns": 575107,
+        "instances": 48
+      },
+      {
+        "name": "q38_q4_gemv_2560",
+        "total_ns": 331521,
+        "instances": 1
+      },
+      {
+        "name": "q38_gdn_conv_silu_seq_b",
+        "total_ns": 260065,
+        "instances": 36
+      },
+      {
+        "name": "q38_hc_norm4_batch",
+        "total_ns": 211105,
+        "instances": 96
+      },
+      {
+        "name": "q38_softmax_topk10_batch",
+        "total_ns": 209946,
+        "instances": 48
+      },
+      {
+        "name": "q38_ple_inject_seq_b",
+        "total_ns": 204000,
+        "instances": 1
+      },
+      {
+        "name": "q38_hc_inject4_vec_batch",
+        "total_ns": 193440,
+        "instances": 96
+      },
+      {
+        "name": "q38_moe_combine11_batch",
+        "total_ns": 86560,
+        "instances": 48
+      },
+      {
+        "name": "q38_qsa_attn_batch",
+        "total_ns": 81655,
+        "instances": 12
+      },
+      {
+        "name": "q38_qsa_prep_batch",
+        "total_ns": 42880,
+        "instances": 12
+      },
+      {
+        "name": "q38_embed_init_hc4_batch",
+        "total_ns": 25184,
+        "instances": 1
+      },
+      {
+        "name": "q38_qsa_build_blocks_batch",
+        "total_ns": 19488,
+        "instances": 12
+      },
+      {
+        "name": "q38_argmax_fast",
+        "total_ns": 14944,
+        "instances": 1
+      },
+      {
+        "name": "q38_hc_down_inj_10k",
+        "total_ns": 5472,
+        "instances": 1
+      },
+      {
+        "name": "q38_hc_up_mix4",
+        "total_ns": 3871,
+        "instances": 1
+      },
+      {
+        "name": "q38_hc_norm4",
+        "total_ns": 1920,
+        "instances": 1
+      },
+      {
+        "name": "q38_add_pos",
+        "total_ns": 1696,
+        "instances": 1
+      }
+    ],
+    "q726-prefill": [
+      {
+        "name": "q38_moe_up_grouped_z24",
+        "total_ns": 37789232,
+        "instances": 48
+      },
+      {
+        "name": "q38_dense_q8_gemv",
+        "total_ns": 33310436,
+        "instances": 98
+      },
+      {
+        "name": "q38_moe_down_grouped_z24",
+        "total_ns": 23767697,
+        "instances": 48
+      },
+      {
+        "name": "q38_hc_q8_up_mix",
+        "total_ns": 6876298,
+        "instances": 97
+      },
+      {
+        "name": "q38_hc_q8_down_inject",
+        "total_ns": 4468460,
+        "instances": 97
+      },
+      {
+        "name": "q38_gdn_recurrent_step_seq_b",
+        "total_ns": 3760934,
+        "instances": 36
+      },
+      {
+        "name": "q38_bf16_router_512_b4",
+        "total_ns": 1021475,
+        "instances": 48
+      },
+      {
+        "name": "q38_moe_build_plan_b64",
+        "total_ns": 576929,
+        "instances": 48
+      },
+      {
+        "name": "q38_gdn_conv_silu_seq_b",
+        "total_ns": 274657,
+        "instances": 36
+      },
+      {
+        "name": "q38_hc_inject4_vec_batch",
+        "total_ns": 210976,
+        "instances": 96
+      },
+      {
+        "name": "q38_hc_norm4_batch",
+        "total_ns": 210080,
+        "instances": 96
+      },
+      {
+        "name": "q38_softmax_topk10_batch",
+        "total_ns": 209775,
+        "instances": 48
+      },
+      {
+        "name": "q38_ple_inject_seq_b",
+        "total_ns": 203904,
+        "instances": 1
+      },
+      {
+        "name": "q38_qsa_attn_batch",
+        "total_ns": 86392,
+        "instances": 12
+      },
+      {
+        "name": "q38_moe_combine11_batch",
+        "total_ns": 84833,
+        "instances": 48
+      },
+      {
+        "name": "q38_qsa_prep_batch",
+        "total_ns": 44544,
+        "instances": 12
+      },
+      {
+        "name": "q38_embed_q8_hc4",
+        "total_ns": 26848,
+        "instances": 1
+      },
+      {
+        "name": "q38_qsa_build_blocks_batch",
+        "total_ns": 20000,
+        "instances": 12
+      },
+      {
+        "name": "q38_argmax_fast",
+        "total_ns": 15296,
+        "instances": 1
+      },
+      {
+        "name": "q38_hc_norm4",
+        "total_ns": 2080,
+        "instances": 1
+      },
+      {
+        "name": "q38_add_pos",
+        "total_ns": 1728,
+        "instances": 1
+      }
+    ]
+  }
+}

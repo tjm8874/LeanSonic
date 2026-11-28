@@ -1,0 +1,64 @@
+{
+  "standalone": {
+    "raw_distribution_bytes": 105692126511,
+    "matrices": 726,
+    "tensor_payload_delta": -374002008,
+    "distribution_bytes": 105318120721,
+    "tensor_audit": {
+      "codes": 726,
+      "scales": 726,
+      "unchanged": 1313,
+      "code_bytes": 4882227200,
+      "scale_bytes": 305139200,
+      "unchanged_bytes": 100481057756,
+      "compressed_dense_bytes": 4813364392,
+      "original_distribution_bytes": 105692126511,
+      "distribution_bytes": 105318120721,
+      "named_tensor_sha256": "2fc5414994800afe85536e94c480245d411da6cc5e2408dcca855bba940d405b"
+    }
+  },
+  "consumer_overlay": {
+    "raw_supplemental_shard_bytes": 5189662472,
+    "matrices": 726,
+    "delta": -379127440,
+    "packed_shard_bytes": 4810531512
+  },
+  "checks": {
+    "new": {
+      "gpu": "RTX 5070 Ti",
+      "positions": 233,
+      "full_vocab": 248320,
+      "reader_revision": "9161ffe",
+      "matched_raw_q8": {
+        "logits.f32": "e43a38a76e84901d8d74a8e12cb133817759e5897db4ee96cd835ad875f47d9e",
+        "rows.tsv": "0b1e10fd3828d1ee21bf227846687c07c6f69d1a2cb314a3be59ef67f1b9f363",
+        "canaries.txt": "c99616b7254ca9558104b77aa7981f4ea07aa2107ba2133cc52387a053f6f63e"
+      },
+      "vs_bf16": {
+        "mean_kl": 0.03452485242199544,
+        "max_kl": 0.7898929364738739,
+        "top1_matches": 215,
+        "candidate_ppl": 18.49914990312429,
+        "reference_ppl": 18.588504580741304
+      }
+    },
+    "extended": {
+      "gpu": "RTX 5060 Ti",
+      "positions": 494,
+      "full_vocab": 248320,
+      "reader_revision": "9161ffe",
+      "matched_raw_q8": {
+        "logits.f32": "415149b5736f30d825e5349702dff147978383417d1eac1a6752850ef4d6c044",
+        "rows.tsv": "cbfd11259c6387620f579b3906c79d4468e12725668adbc8442c5af2f5d810d1",
+        "canaries.txt": "009d10d629ed9b542c5ea17e6c09963e4e55ce3666b6ce8900afd43942696bb0"
+      },
+      "vs_bf16": {
+        "mean_kl": 0.02293143072450358,
+        "max_kl": 0.3219458516584318,
+        "top1_matches": 458,
+        "candidate_ppl": 11.431656399341536,
+        "reference_ppl": 11.382111666671216
+      }
+    }
+  }
+}
