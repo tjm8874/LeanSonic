@@ -1231,7 +1231,7 @@ def kInk2FlashAttnTcQ8B : KernelResourceSpec :=
   { name := "ink2_flash_attn_tc_q8_b"
     threadsPerCta := 384
     rawRegsPerThread := 168
-    userSmemPerCtaBytes := 64384
+    userSmemPerCtaBytes := 64496
     smemAlignPadBytes := 0
     ctasPerSm := 1
     clusterCtas := 1
@@ -1243,7 +1243,7 @@ def kInk2FlashAttnTcQ8BI8 : KernelResourceSpec :=
   { name := "ink2_flash_attn_tc_q8_b_i8"
     threadsPerCta := 384
     rawRegsPerThread := 168
-    userSmemPerCtaBytes := 63872
+    userSmemPerCtaBytes := 63984
     smemAlignPadBytes := 0
     ctasPerSm := 1
     clusterCtas := 1
@@ -1430,13 +1430,27 @@ theorem cycle6_wide_tc_prefill_all_kernels_valid :
   decide
 
 def flashAttnTcSmemSlices : List SmemSlice :=
-  [ { name := "sm_kv_pingpong", offsetBytes := 0, sizeBytes := 34816, alignBytes := 16, liveStartStage := 0, liveEndStage := 2 }
-  , { name := "sm_band", offsetBytes := 34816, sizeBytes := 4608, alignBytes := 16, liveStartStage := 0, liveEndStage := 2 }
-  , { name := "sm_rf", offsetBytes := 39424, sizeBytes := 6144, alignBytes := 16, liveStartStage := 0, liveEndStage := 2 }
-  , { name := "sm_gx", offsetBytes := 45568, sizeBytes := 18816, alignBytes := 16, liveStartStage := 1, liveEndStage := 2 } ]
+  [ { name := "sm_kv_pingpong", offsetBytes := 0,     sizeBytes := 34816, alignBytes := 16, liveStartStage := 0, liveEndStage := 2 }
+  , { name := "sm_rf",          offsetBytes := 34816, sizeBytes := 6144,  alignBytes := 16, liveStartStage := 0, liveEndStage := 2 }
+  , { name := "sm_k_far2",      offsetBytes := 40960, sizeBytes := 8704,  alignBytes := 16, liveStartStage := 0, liveEndStage := 0 }
+  , { name := "sm_qf_hi_far",   offsetBytes := 49664, sizeBytes := 12288, alignBytes := 16, liveStartStage := 0, liveEndStage := 0 }
+  , { name := "sm_band",        offsetBytes := 40960, sizeBytes := 4608,  alignBytes := 16, liveStartStage := 1, liveEndStage := 2 }
+  , { name := "sm_gx",          offsetBytes := 45568, sizeBytes := 18816, alignBytes := 16, liveStartStage := 1, liveEndStage := 2 }
+  , { name := "sm_meta",        offsetBytes := 64384, sizeBytes := 112,   alignBytes := 16, liveStartStage := 0, liveEndStage := 2 } ]
 
 theorem flash_attn_tc_smem_union_safe :
-    SafeSmemLayout 64384 flashAttnTcSmemSlices := by decide
+    SafeSmemLayout 64496 flashAttnTcSmemSlices := by decide
+
+def flashAttnSplit80SmemSlices : List SmemSlice :=
+  [ { name := "sm_kv_pingpong", offsetBytes := 0,     sizeBytes := 34816, alignBytes := 16, liveStartStage := 0, liveEndStage := 2 }
+  , { name := "sm_qf_rest",     offsetBytes := 34816, sizeBytes := 53760, alignBytes := 16, liveStartStage := 0, liveEndStage := 2 }
+  , { name := "sm_k_far2",      offsetBytes := 88576, sizeBytes := 8704,  alignBytes := 16, liveStartStage := 0, liveEndStage := 0 }
+  , { name := "sm_band",        offsetBytes := 88576, sizeBytes := 3584,  alignBytes := 16, liveStartStage := 1, liveEndStage := 2 }
+  , { name := "sm_qf0_near",    offsetBytes := 92160, sizeBytes := 7680,  alignBytes := 16, liveStartStage := 1, liveEndStage := 2 }
+  , { name := "sm_meta",        offsetBytes := 99840, sizeBytes := 80,    alignBytes := 16, liveStartStage := 0, liveEndStage := 2 } ]
+
+theorem flash_attn_split80_smem_union_safe :
+    SafeSmemLayout 99920 flashAttnSplit80SmemSlices := by decide
 
 /-- Bitwise `spread4_nibbles` interleave bijection for `mxf4nvf4` sub-blocks (`(v[j+8] << 4) | v[j]`). -/
 def spread4Nibbles (x16 : UInt32) : UInt32 :=
@@ -1556,7 +1570,7 @@ def kInk2FlashAttnTcSplitB : KernelResourceSpec :=
   { name := "ink2_flash_attn_tc_split_b"
     threadsPerCta := 384
     rawRegsPerThread := 168
-    userSmemPerCtaBytes := 64384
+    userSmemPerCtaBytes := 64496
     smemAlignPadBytes := 0
     ctasPerSm := 1
     clusterCtas := 1
@@ -1568,7 +1582,7 @@ def kInk2FlashAttnTcSplitBI8 : KernelResourceSpec :=
   { name := "ink2_flash_attn_tc_split_b_i8"
     threadsPerCta := 384
     rawRegsPerThread := 168
-    userSmemPerCtaBytes := 63872
+    userSmemPerCtaBytes := 63984
     smemAlignPadBytes := 0
     ctasPerSm := 1
     clusterCtas := 1
