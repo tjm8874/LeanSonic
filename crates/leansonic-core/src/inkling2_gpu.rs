@@ -290,29 +290,25 @@ fn load_attention_matrix(
     want_q16: bool,
 ) -> Result<PlanarQ8Gpu, String> {
     let total_rows = parts.iter().map(|(_, rows)| rows).sum();
+    let has_bf16 =
+        |name: &str| st.get(name).is_some() || st.get(&format!("{name}.bf16planes_v1")).is_some();
     let with_q16 = want_q16
-        && parts.iter().all(|&(suffix, rows)| {
-            st.get(&format!("{prefix}attn.{suffix}")).is_some_and(|w| {
-                w.dtype == "BF16" && w.shape == [rows, cols] && w.data.len() == rows * cols * 2
-            })
-        });
+        && parts
+            .iter()
+            .all(|&(suffix, _)| has_bf16(&format!("{prefix}attn.{suffix}")));
     let result = allocate_planar_q8_with_q16(ctx, total_rows, cols, with_q16)?;
     let scale_stride = cols / 64 * 4;
     let mut row = 0;
     for &(suffix, rows) in parts {
         let name = format!("{prefix}attn.{suffix}");
-        let dense = st.get(&name);
         let codes = NativeQ8Codes::lookup(st, &format!("{name}.q8_64.codes"), rows, cols)?;
         let scales = native_q8_scales(st, &format!("{name}.q8_64.scales"), rows, cols)?;
-        match (dense, codes, scales) {
-            (Some(w), None, None)
-                if w.dtype == "BF16"
-                    && w.shape == [rows, cols]
-                    && w.data.len() == rows * cols * 2 =>
-            {
-                upload_bf16_rows(&result, w.data, row, rows, cols)?;
+        match (has_bf16(&name), codes, scales) {
+            (true, None, None) => {
+                let weight = read_bf16_weight(st, &name, &[rows, cols])?;
+                upload_bf16_rows(&result, &weight, row, rows, cols)?;
             }
-            (None, Some(c), Some(s)) => {
+            (false, Some(c), Some(s)) => {
                 c.upload(&result.codes, row * cols)?;
                 result.scales64.copy_from_host_at(row * scale_stride, &s)?;
             }
@@ -11991,6 +11987,47 @@ impl Inkling2GpuEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires official and packed Inkling-2-Mini target shards"]
+    fn packed_attention_restores_all_publisher_projections() {
+        let model = |key| {
+            let path = std::env::var(key).expect("expected a model directory");
+            MappedSafeTensors::open(
+                std::path::Path::new(&path).join("model-00001-of-00001.safetensors"),
+            )
+            .unwrap()
+        };
+        let source = model("INKLING_OFFICIAL_MODEL");
+        let packed = model("INKLING_PACKED_MODEL");
+        let mut tensors = 0;
+        for layer in 0..N_LAYER {
+            for suffix in [
+                "wq_du.weight",
+                "wr_du.weight",
+                "gate_attn.weight",
+                "attn_sink_proj.weight",
+                "wk_dv.weight",
+                "wv_dv.weight",
+                "wo_ud.weight",
+                "k_sconv.weight_proj",
+                "v_sconv.weight_proj",
+            ] {
+                let name = format!("model.llm.layers.{layer}.attn.{suffix}");
+                let Some(raw) = source.get(&name) else {
+                    continue;
+                };
+                assert_eq!(raw.dtype, "BF16");
+                let restored = read_bf16_weight(&packed, &name, raw.shape).unwrap();
+                assert!(
+                    restored.as_ref() == raw.data,
+                    "BF16 payload mismatch: {name}"
+                );
+                tensors += 1;
+            }
+        }
+        assert_eq!(tensors, 176);
+    }
 
     #[test]
     #[ignore = "requires an idle Blackwell GPU, official Inkling weights and a 6480 MiB gate cache"]

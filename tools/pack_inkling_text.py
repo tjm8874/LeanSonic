@@ -100,7 +100,7 @@ def q8_planes(header, prefix, rows, cols):
     return planes
 
 
-def pack(source: Path, destination: Path, *, prepack_head: bool = False, prepack_attention: bool = False,
+def pack(source: Path, destination: Path, *, prepack_head: bool = False, prepack_attention: bool = False, compact_bf16_attention: bool = False,
          prepack_scales: bool = False, prepack_embedding: bool = False, prepack_mxfp8: bool = False,
          prepack_nvfp4: bool = False, contextual_nvfp4: bool = False, canonical_nvfp4_zeros: bool = False, compact_controls: bool = False,
          entropy_scales: bool = False, neighbor_scales: bool = False, averaged_scales: bool = False, compact_q8_scales: bool = False, compact_q8_codes: bool = False) -> tuple[int, int]:
@@ -154,6 +154,25 @@ def pack(source: Path, destination: Path, *, prepack_head: bool = False, prepack
                 raise ValueError(f"missing or conflicting source expert scales for {name}")
         scale_mode, scale_suffix = ("rans", ".rans_v1") if (entropy_scales or neighbor_scales or averaged_scales) else ("scale", ".range_v1")
         lossless = {name: (dtype, shape, scale_mode, scale_suffix) for name, (dtype, shape) in scales.items()}
+        for name, (_, _, _, prefix) in attention_matrices().items():
+            encoded = header.get(name + ".bf16planes_v1")
+            if encoded is None:
+                continue
+            if name in header or any(prefix + suffix in header for suffix in native_suffixes):
+                raise ValueError(f"conflicting BF16 attention projection {name}")
+            shape = encoded.get("shape") if isinstance(encoded, dict) else None
+            if (not isinstance(shape, list) or len(shape) != 1 or type(shape[0]) is not int
+                    or shape[0] <= 0 or shape[0] % 8 or encoded.get("dtype") != "U8"):
+                raise ValueError(f"invalid packed BF16 attention projection {name}")
+        if compact_bf16_attention:
+            if prepack_attention:
+                raise ValueError("choose either native Q8 or lossless BF16 attention")
+            for name, (rows, _, cols, prefix) in attention_matrices().items():
+                if name + ".bf16planes_v1" in header:
+                    continue
+                if name not in header or any(prefix + suffix in header for suffix in native_suffixes):
+                    raise ValueError(f"missing or conflicting BF16 attention projection {name}")
+                lossless[name] = ("BF16", [rows, cols], "bf16planes", ".bf16planes_v1")
         if compact_controls:
             for name, shape in control_weight_shapes().items():
                 if name not in header or name + ".bf16planes_v1" in header:
@@ -309,7 +328,7 @@ def pack(source: Path, destination: Path, *, prepack_head: bool = False, prepack
                 spans.append((start, end, None))
         if old_end != total - 8 - header_len:
             raise ValueError("unexpected trailing payload bytes")
-        if not removed and not matrices and not lossless:
+        if not removed and not matrices and not lossless and not compact_bf16_attention:
             raise ValueError("expected an Inkling shard with vision tensors")
         encoded = json.dumps(output_header, separators=(",", ":"), ensure_ascii=False).encode()
         encoded += b" " * (-len(encoded) % 8)
@@ -359,9 +378,10 @@ def main() -> None:
     parser.add_argument("--prepack-nvfp4", action="store_true", help="losslessly rANS-code packed NVFP4 expert weights when smaller")
     parser.add_argument("--contextual-nvfp4", action="store_true", help="use block-context rANS for NVFP4 expert weights when smaller")
     parser.add_argument("--canonical-nvfp4-zeros", action="store_true", help="merge both E2M1 zero encodings in NVFP4 expert rANS planes when it reduces stored bytes")
+    parser.add_argument("--compact-bf16-attention", action="store_true", help="losslessly encode the original BF16 attention projections when smaller")
     args = parser.parse_args()
     try:
-        removed, saved = pack(args.source, args.destination, prepack_head=args.prepack_head, prepack_attention=args.prepack_attention,
+        removed, saved = pack(args.source, args.destination, prepack_head=args.prepack_head, prepack_attention=args.prepack_attention, compact_bf16_attention=args.compact_bf16_attention,
                               prepack_scales=args.prepack_scales, prepack_embedding=args.prepack_embedding, prepack_mxfp8=args.prepack_mxfp8, prepack_nvfp4=args.prepack_nvfp4, contextual_nvfp4=args.contextual_nvfp4, canonical_nvfp4_zeros=args.canonical_nvfp4_zeros, compact_controls=args.compact_controls,
                               entropy_scales=args.entropy_scales, neighbor_scales=args.neighbor_scales, averaged_scales=args.averaged_scales, compact_q8_scales=args.compact_q8_scales, compact_q8_codes=args.compact_q8_codes)
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as exc:
