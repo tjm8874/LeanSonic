@@ -43,3 +43,7 @@ done
 ## RTX 5060 Ti phase timing
 
 RTX 5060 Ti used the 13,407,173,808-byte distribution from #236 with all 24 layers resident. Five mirrored cycles, 70 warm 1,024+32-token requests per arm, gave **3,964.82 → 3,971.55 prefill tok/s** (+0.170%, paired 95% interval +0.124% to +0.219%). Decode was **82.328 → 82.319 tok/s** (95% ratio interval 0.999674–1.000101). All 33 forced and greedy IDs matched their respective baselines on every request. [Individual process and request samples](timing-5060.json).
+
+### RTX PRO 5000 replication
+
+Five mirrored four-process cycles on the RTX PRO 5000 72GB (350 W, driver 595.99.02) ran the same seven-bit 13,437,429,480-byte package, fixed 1,024+32 history, FP16 KV and explicit 1,024-token chunks. Both arms kept all 24 expert layers resident. Prefill rose from **11,416.84 to 11,450.83 tok/s**, a 0.298% improvement (paired 95% speed-ratio interval 1.002796–1.003159). Decode measured 141.689 and 141.699 tok/s (0.999832–1.000246). The four parity inputs again returned byte-identical files of 26,407,656 FP32 logits, SHA-256 `21fe3c0c7f49883193c7717e6c363800dc6becf871a205dbdb5ecea7feddb55e`. The measured gain is below 1%. [All phase samples, fixed and greedy IDs, and GPU settings](pro5000-timing.json)
