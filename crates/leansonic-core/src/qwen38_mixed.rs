@@ -238,6 +238,9 @@ impl MixedExperts {
         }
         // Publish both replacements only after every fallible allocation and copy succeeds.
         let pointers = DeviceBuf::from_host_bytes(ctx, &table)?;
+        // The pageable upload can return after staging on the legacy stream.
+        // Finish it before exposing the replacement to the non-blocking compute stream.
+        ctx.sync_stream(core::ptr::null_mut())?;
         self.pointers = pointers;
         self.hot = HotExpertSlab::HostPinned { _backing: pinned };
         Ok(count)
