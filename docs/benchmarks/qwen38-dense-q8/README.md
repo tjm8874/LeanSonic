@@ -93,3 +93,18 @@ All rates are tokens/s. All 2,048 generated IDs across 16 requests match. Both r
 For a direct kernel comparison, compile the baseline and candidate cubins from their respective revisions with `nvcc -std=c++17 -O3 -arch=sm_120a -Ikernels --cubin kernels/qwen38_sm120.cu`. Build `bench_reconstruct.cpp` with the CUDA driver library and run `./bench baseline.cubin candidate.cubin tiled`. For the direct scalar ABI, the exact-size `check_gemv.cpp` driver also exercises multi-token grids. That check caught a missing token stride in the initial experiment, fixed in `44eb356`.
 
 The stride fix passed the direct scalar ABI reference on both RTX 5070 Ti and RTX 5060 Ti for 28 row/column/batch combinations, and the four-token tile passed all 40 exact-size combinations on each card. Both devices also repeated all 18 alternating kernel benchmarks with bit-identical results. On RTX PRO 4500, compute-sanitizer ran with 65,536 bytes of padding: all valid projection and fused MoE runs returned 0, and each one-short planted fault returned 77. [Final alternating kernel measurements](b4-fixed-events.json.gz) · [25 memory-check exit codes](b4-memcheck.txt)
+
+#### HC down projection CTA width experiment
+
+The Q8 hyper-connection down kernel accounted for 13.0 ms in eight fixed-history decode steps. We tried assigning one, two, four or eight warps per CTA while retaining one warp per output row. Outputs matched the baseline bit for bit at 320 and 324 rows for batch 1, 2, 3, 4, 8 and 32. We measured both a repeatedly reused matrix and a round-robin set of 64 matrices (over 200 MB of codes and scales). Each width occupied every measurement position twice over ten rounds.
+
+| GPU | Single-token baseline → one warp, µs | 32-token baseline → one warp, µs |
+|---|---:|---:|
+| PRO 5000 72GB | 16.59 → 16.46 | 41.62 → 53.73 |
+| PRO 4500 32GB | 14.98 → 14.91 | 56.99 → 74.06 |
+| RTX 5070 Ti | 14.24 → 14.21 | 57.62 → 70.02 |
+| RTX 5060 Ti | 15.20 → 15.12 | 98.72 → 110.99 |
+
+Median CUDA event times on 324 rows with 64 rotating matrices. Reducing the width to one warp saved less than 1% for one token on every GPU, and slowed the 32-token case on all four. Retain eight warps for the production kernel. This experiment uses Q8 weights independently of the Q4 work in #278.
+
+To reproduce, compile the baseline cubin from `44eb356` and the experimental cubin from `6439009` with the SM120a command above. Build `bench_hc_width.cpp` with the CUDA driver library and run `./bench baseline.cubin candidate.cubin`. [4,800 timings with GPU, shape, matrix count, repetition and width](hc-width-events.tsv.gz)
