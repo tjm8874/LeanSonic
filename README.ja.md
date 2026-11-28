@@ -216,13 +216,15 @@ leansonic bench-matrix --weights "$MODEL_DIR" --gpus all --n 5 --out host_result
 # 複数スロット連続バッチ実行＆ C=1 == C=N 状態非干渉チェック（Inkling-2-Mini）
 leansonic multiseq --weights "$INKLING_DIR" --tokens synth:256 --seqs 16 --gen 64
 
-# 定数プロンプト ("Tokyo") + 16K Needle検索 ("RAVEN-731") + --spec 0 == --spec 7 完全一致ゲート
+# 短文と16K入力の検索を検証し、先読みの有無で生成トークンIDが一致するかを確認（Inkling は K=7、Qwen3.8 は K=1）
 leansonic canary --weights "$MODEL_DIR"
 leansonic canary --weights "$INKLING_DIR" --long   # 128K ("MARSH-527" / "CORAL-841") 長文脈検索も実行
 
 # BF16 参照ロジットに対する 100チャンク KL情報量（KLD）・Perplexity 品質監査
 leansonic eval-kld --weights "$MODEL_DIR" --ref "$REF_KLD"
 ```
+
+短文テストの結果には、実際に指定した先読みの長さ（`spec_k`）と、生成トークンIDがすべて一致したか（`spec_token_ids_match`）を記録します。照合を省略した場合はどちらも `null` です。従来の `spec7_0ulp` にも同じ照合結果が入ります。
 
 ### 4. 第1層 Lean 4 証明の再検証とヘッダ再生成
 

@@ -3,9 +3,8 @@
 //! Guards against silent numerical / attention / KV-cache regressions (such as FP16 Split-KV
 //! partial overflow at long contexts or speculative verify divergence) by asserting:
 //! 1. `short_tokyo` : Constant factual prompt (`"What is the capital of Japan?..."`) -> `"Tokyo"`,
-//!    `0` non-finite (`NaN`/`Inf`) vocabulary logits, and (when a GPU drafter is present:
-//!    `mtp.safetensors` or a DFlash 2 checkpoint, #103) `0-ULP` greedy token-sequence identity
-//!    between `--spec 0` and `--spec 7`.
+//!    finite vocabulary logits and, when a GPU drafter is present, the same greedy token IDs
+//!    with and without drafting (Qwen3.8 at K=1, Inkling at K=7).
 //! 2. `needle_16k`  : Deterministic `16,384`-token archive retrieval (`"RAVEN-731"` @ `50%` depth)
 //!    + `0` non-finite logits.
 //! 3. `needle_128k` : Deterministic `131,072`-token archive retrieval (`"MARSH-527"` @ `50%` depth
@@ -153,7 +152,7 @@ fn run_qwen_canaries(
             let logits = engine.read_last_logits()?;
             let nonfinite = count_nonfinite(&logits);
             let gen = engine.generate_greedy_tokens(first, SHORT_MAX_NEW, &stop_ids, |_| {})?;
-            let spec_0ulp = if let Some(mtp) = mtp_opt.as_mut() {
+            let spec = if let Some(mtp) = mtp_opt.as_mut() {
                 engine.reset()?;
                 mtp.reset();
                 let refs = Qwen38MtpDrafter::target_q4_refs(&engine);
@@ -164,12 +163,15 @@ fn run_qwen_canaries(
                     refs,
                     &ids,
                     SHORT_MAX_NEW,
-                    1,
+                    QWEN_CANARY_K,
                     &stop_ids,
                     &mut stats,
                     |_| {},
                 )?;
-                Some(spec_gen == gen)
+                Some(SpecCheck {
+                    k: QWEN_CANARY_K,
+                    ids_match: spec_gen == gen,
+                })
             } else {
                 None
             };
@@ -178,7 +180,7 @@ fn run_qwen_canaries(
                 full.push(QWEN_TOK_IM_END);
             }
             let (decoded, completed) = decode_qwen_visible(&tok, &full);
-            let spec_ok = spec_0ulp.unwrap_or(true);
+            let spec_ok = spec.as_ref().is_none_or(|result| result.ids_match);
             let exact = matches_expected_canary(&decoded, "Tokyo", true)
                 && completed
                 && nonfinite == 0
@@ -189,7 +191,7 @@ fn run_qwen_canaries(
                 expected: "Tokyo",
                 answer: decoded.trim().to_string(),
                 nonfinite_logits: nonfinite,
-                spec7_0ulp: spec_0ulp,
+                spec,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                 pass: exact,
             });
@@ -217,7 +219,7 @@ fn run_qwen_canaries(
                 expected: "RAVEN-731",
                 answer: decoded.trim().to_string(),
                 nonfinite_logits: nonfinite,
-                spec7_0ulp: None,
+                spec: None,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                 pass: exact,
             });
@@ -249,7 +251,7 @@ fn run_qwen_canaries(
                 expected: code,
                 answer: decoded.trim().to_string(),
                 nonfinite_logits: nonfinite,
-                spec7_0ulp: None,
+                spec: None,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                 pass: exact,
             });
@@ -259,8 +261,25 @@ fn run_qwen_canaries(
     Ok(())
 }
 
+const QWEN_CANARY_K: usize = 1;
+const INKLING_CANARY_K: usize = 7;
 const SHORT_MAX_NEW: usize = 64;
 const NEEDLE_MAX_NEW: usize = 1024;
+
+#[derive(Debug, Clone)]
+struct SpecCheck {
+    k: usize,
+    ids_match: bool,
+}
+
+fn spec_json_fields(result: Option<&SpecCheck>) -> String {
+    let (k, ids_match) = match result {
+        Some(check) => (check.k.to_string(), check.ids_match.to_string()),
+        None => ("null".to_owned(), "null".to_owned()),
+    };
+    // Preserve the original field for consumers of historical reports.
+    format!(r#""spec_k":{k},"spec_token_ids_match":{ids_match},"spec7_0ulp":{ids_match}"#)
+}
 
 #[derive(Debug, Clone)]
 pub struct CanaryCaseResult {
@@ -269,7 +288,7 @@ pub struct CanaryCaseResult {
     pub expected: &'static str,
     pub answer: String,
     pub nonfinite_logits: usize,
-    pub spec7_0ulp: Option<bool>,
+    spec: Option<SpecCheck>,
     pub elapsed_ms: f64,
     pub pass: bool,
 }
@@ -385,7 +404,7 @@ fn run_short_and_16k(
     let has_mtp = check_spec
         && (weights_dir.join("mtp.safetensors").exists()
             || leansonic_core::inkling2_dflash2::find_dflash2(weights_dir).is_some());
-    let init_spec = if has_mtp { 7 } else { 0 };
+    let init_spec = if has_mtp { INKLING_CANARY_K } else { 0 };
     let max_ctx = if short_only {
         1024
     } else {
@@ -394,7 +413,7 @@ fn run_short_and_16k(
     let mut engine =
         Inkling2GpuEngine::load_from_dir_with_spec(weights_dir, max_ctx, true, init_spec)?;
 
-    // 1. Constant short factual canary (`"Tokyo"`) + finite logits + `--spec 0 == --spec 7` `0-ULP`
+    // 1. Constant short factual canary (`"Tokyo"`) + finite logits + matching greedy IDs at K=0 and K=7
     {
         let t0 = Instant::now();
         let ids = tok.format_inkling2_chat(
@@ -416,9 +435,9 @@ fn run_short_and_16k(
         let decoded = tok.decode_tokens(&extract_visible_answer_tokens(&gen0));
         let completed = gen0.last() == Some(&TOK_END_MESSAGE) && gen0.len() < SHORT_MAX_NEW;
 
-        let spec7_0ulp = if has_mtp {
+        let spec = if has_mtp {
             engine.reset()?;
-            engine.spec_k = 7;
+            engine.spec_k = init_spec;
             let (first7, _) = engine.prefill_tokens(&ids)?;
             let (gen7, _) = engine.generate_greedy_tokens(
                 first7,
@@ -427,7 +446,10 @@ fn run_short_and_16k(
                 &ids,
                 |_| {},
             )?;
-            Some(first0 == first7 && gen0 == gen7)
+            Some(SpecCheck {
+                k: init_spec,
+                ids_match: first0 == first7 && gen0 == gen7,
+            })
         } else {
             None
         };
@@ -435,14 +457,14 @@ fn run_short_and_16k(
         let exact = matches_expected_canary(&decoded, "Tokyo", true)
             && completed
             && nonfinite == 0
-            && spec7_0ulp.unwrap_or(true);
+            && spec.as_ref().is_none_or(|result| result.ids_match);
         results.push(CanaryCaseResult {
             id: "short_tokyo",
             input_tokens: ids.len(),
             expected: "Tokyo",
             answer: decoded.trim().to_string(),
             nonfinite_logits: nonfinite,
-            spec7_0ulp,
+            spec,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
             pass: exact,
         });
@@ -475,7 +497,7 @@ fn run_short_and_16k(
             expected: "RAVEN-731",
             answer: decoded.trim().to_string(),
             nonfinite_logits: nonfinite,
-            spec7_0ulp: None,
+            spec: None,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
             pass: exact,
         });
@@ -519,7 +541,7 @@ fn run_long_128k(
             expected: code,
             answer: decoded.trim().to_string(),
             nonfinite_logits: nonfinite,
-            spec7_0ulp: None,
+            spec: None,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
             pass: exact,
         });
@@ -587,18 +609,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let all_pass = !results.is_empty() && results.iter().all(|r| r.pass);
     let mut cases_json = Vec::with_capacity(results.len());
     for r in &results {
-        let spec_field = match r.spec7_0ulp {
-            Some(b) => b.to_string(),
-            None => "null".to_string(),
-        };
         cases_json.push(format!(
-            "{{\"id\":\"{}\",\"input_tokens\":{},\"expected\":\"{}\",\"answer\":\"{}\",\"nonfinite_logits\":{},\"spec7_0ulp\":{},\"elapsed_ms\":{:.2},\"pass\":{}}}",
+            "{{\"id\":\"{}\",\"input_tokens\":{},\"expected\":\"{}\",\"answer\":\"{}\",\"nonfinite_logits\":{},{},\"elapsed_ms\":{:.2},\"pass\":{}}}",
             r.id,
             r.input_tokens,
             json_escape(r.expected),
             json_escape(&r.answer),
             r.nonfinite_logits,
-            spec_field,
+            spec_json_fields(r.spec.as_ref()),
             r.elapsed_ms,
             r.pass
         ));
@@ -621,6 +639,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     use leansonic_core::tiktoken::{TOK_CONTENT_THINKING, TOK_MSG_USER};
+
+    #[test]
+    fn spec_json_reports_tested_depth_and_preserves_legacy_result() {
+        assert_eq!(
+            spec_json_fields(None),
+            r#""spec_k":null,"spec_token_ids_match":null,"spec7_0ulp":null"#
+        );
+        assert_eq!(
+            spec_json_fields(Some(&SpecCheck {
+                k: QWEN_CANARY_K,
+                ids_match: true
+            })),
+            r#""spec_k":1,"spec_token_ids_match":true,"spec7_0ulp":true"#
+        );
+        assert_eq!(
+            spec_json_fields(Some(&SpecCheck {
+                k: INKLING_CANARY_K,
+                ids_match: false
+            })),
+            r#""spec_k":7,"spec_token_ids_match":false,"spec7_0ulp":false"#
+        );
+    }
 
     #[test]
     fn visible_answer_ignores_thinking_channel() {
