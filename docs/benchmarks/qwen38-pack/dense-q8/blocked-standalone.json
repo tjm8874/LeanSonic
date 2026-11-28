@@ -1,0 +1,133 @@
+{
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "reader": "fba276c",
+  "format": "Q8BC0001",
+  "raw_distribution": 105692126511,
+  "one_frame_distribution": 105318120721,
+  "blocked_audit": {
+    "codes": 726,
+    "scales": 726,
+    "unchanged": 1313,
+    "code_bytes": 4882227200,
+    "scale_bytes": 305139200,
+    "unchanged_bytes": 100481057756,
+    "compressed_dense_bytes": 4812891184,
+    "original_distribution_bytes": 105692126511,
+    "distribution_bytes": 105317647515,
+    "named_tensor_sha256": "2fc5414994800afe85536e94c480245d411da6cc5e2408dcca855bba940d405b"
+  },
+  "startup_and_requests": {
+    "packed": {
+      "token_rates": {
+        "0": [
+          394.9876356302259,
+          107.07606600766312
+        ],
+        "1": [
+          371.5184357231124,
+          100.61510091248984
+        ],
+        "2": [
+          347.16396848566245,
+          102.0374468608159
+        ],
+        "3": [
+          397.4038842662294,
+          105.98243056479488
+        ]
+      },
+      "sampled_peak_vram_bytes": 76055314432,
+      "ready_s": 29.713177762,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "blocked": {
+      "token_rates": {
+        "0": [
+          393.3241075389588,
+          106.9847760646812
+        ],
+        "1": [
+          370.6028481644208,
+          100.54678011980039
+        ],
+        "2": [
+          345.3480936109552,
+          101.95539300950858
+        ],
+        "3": [
+          396.33252682429236,
+          105.90568006277148
+        ]
+      },
+      "sampled_peak_vram_bytes": 76055314432,
+      "ready_s": 20.984167923,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "blocked2": {
+      "token_rates": {
+        "0": [
+          392.91656681029474,
+          106.943593739968
+        ],
+        "1": [
+          370.5181522215287,
+          100.51311072438801
+        ],
+        "2": [
+          345.997941101643,
+          101.94664706351982
+        ],
+        "3": [
+          396.1617965683194,
+          105.86648224625428
+        ]
+      },
+      "sampled_peak_vram_bytes": 76055314432,
+      "ready_s": 19.740964080999998,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    },
+    "packed2": {
+      "token_rates": {
+        "0": [
+          393.0147885748362,
+          107.0189768687338
+        ],
+        "1": [
+          370.1508206663198,
+          100.59203362181795
+        ],
+        "2": [
+          345.89227061913454,
+          102.00152058084117
+        ],
+        "3": [
+          395.6363664200377,
+          105.88919870975262
+        ]
+      },
+      "sampled_peak_vram_bytes": 76055314432,
+      "ready_s": 19.606458902,
+      "placement": "46/48 VRAM + 2/48 CalibratedMixed (24077/24576 hot VRAM) + 0/48 HostPinned + 0/48 MmapCompact + 27.6GiB Async Engram"
+    }
+  },
+  "warm_aggregate": {
+    "packed": {
+      "mean_ready_s": 24.659818332,
+      "prefill_tok_s": 379.97711290826976,
+      "decode_tok_s": 103.82556205514292
+    },
+    "blocked": {
+      "mean_ready_s": 20.362566002,
+      "prefill_tok_s": 379.37564963178505,
+      "decode_tok_s": 103.75798019556991
+    }
+  },
+  "matched_full_logits": {
+    "new/logits.f32": "e43a38a76e84901d8d74a8e12cb133817759e5897db4ee96cd835ad875f47d9e",
+    "new/rows.tsv": "0b1e10fd3828d1ee21bf227846687c07c6f69d1a2cb314a3be59ef67f1b9f363",
+    "new/canaries.txt": "c99616b7254ca9558104b77aa7981f4ea07aa2107ba2133cc52387a053f6f63e",
+    "extended/logits.f32": "415149b5736f30d825e5349702dff147978383417d1eac1a6752850ef4d6c044",
+    "extended/rows.tsv": "cbfd11259c6387620f579b3906c79d4468e12725668adbc8442c5af2f5d810d1",
+    "extended/canaries.txt": "009d10d629ed9b542c5ea17e6c09963e4e55ce3666b6ce8900afd43942696bb0"
+  }
+}
