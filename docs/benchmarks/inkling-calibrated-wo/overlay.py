@@ -1,4 +1,4 @@
-"""Replace the 24 native W_o code frames while checking every old scale frame."""
+"""Replace native W_o codes in a compact pack and optionally update their fitted scales."""
 
 import json
 import shutil
@@ -8,7 +8,12 @@ from pathlib import Path
 
 from io_utils import SHARD, manifest, read_header, transfer
 
-parent, frames, dest = map(Path, sys.argv[1:])
+parser = argparse.ArgumentParser(description=__doc__)
+for label in ("parent", "frames", "dest"):
+    parser.add_argument(label, type=Path)
+parser.add_argument("--replace-scales", action="store_true")
+args = parser.parse_args()
+parent, frames, dest = args.parent, args.frames, args.dest
 dest.mkdir()
 with (parent / SHARD).open("rb") as source:
     base, header = read_header(source)
