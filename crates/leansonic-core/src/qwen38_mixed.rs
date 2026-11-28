@@ -230,10 +230,10 @@ impl MixedExperts {
             )?;
         }
         let end = hot.ptr + hot.byte_len as u64;
-        for entry in table.chunks_exact_mut(8) {
-            let address = u64::from_ne_bytes(entry[..].try_into().unwrap());
+        for entry in table.as_chunks_mut::<8>().0 {
+            let address = u64::from_ne_bytes(*entry);
             if (hot.ptr..end).contains(&address) {
-                entry.copy_from_slice(&(pinned.dev_ptr + (address - hot.ptr)).to_ne_bytes());
+                *entry = (pinned.dev_ptr + (address - hot.ptr)).to_ne_bytes();
             }
         }
         // Publish both replacements only after every fallible allocation and copy succeeds.
