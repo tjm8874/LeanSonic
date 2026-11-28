@@ -3114,7 +3114,8 @@ def kInk2GateStageGrouped : KernelResourceSpec :=
 def kInk2GateStageWide : KernelResourceSpec :=
   { kInk2MoeNvfp4TcUpSituT160 with
     name := "ink2_moe_nvfp4_tc_up_stage_t160_packed_scales"
-    rawRegsPerThread := 160 }
+    rawRegsPerThread := 160
+    userSmemPerCtaBytes := 57648 }  -- 57,616 dynamic + 32 static
 
 theorem ink2_single_layout_readers_valid :
     ([kInk2GateStageDecode, kInk2GateStageVerify, kInk2GateStageGrouped,
