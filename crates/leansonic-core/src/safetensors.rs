@@ -264,6 +264,7 @@ pub struct ShardedSafeTensors {
 }
 
 /// Position of a tensor in this model's immutable shard mappings.
+#[derive(Clone)]
 pub(crate) struct MappedTensorRange {
     shard: usize,
     bytes: std::ops::Range<usize>,

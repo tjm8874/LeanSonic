@@ -99,6 +99,18 @@ impl TiledShard {
     ) -> Result<EngramRow<'a>, String> {
         self.layout.row(self.bytes(st), row)
     }
+
+    pub(super) fn gpu_parts<'a>(
+        &'a self,
+        st: &'a ShardedSafeTensors,
+    ) -> (&'a [u8], &'a [u8], usize) {
+        let data = self.bytes(st);
+        (
+            &data[16..self.layout.scale_end],
+            &data[self.layout.scale_end..self.layout.bias_end],
+            self.layout.bias_end,
+        )
+    }
 }
 
 #[cfg(test)]
