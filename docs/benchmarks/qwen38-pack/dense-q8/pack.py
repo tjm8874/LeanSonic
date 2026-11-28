@@ -8,8 +8,6 @@ import struct
 import sys
 import tempfile
 
-from safetensors import safe_open
-import torch
 
 INDEX = "model.safetensors.index.json"
 
@@ -37,6 +35,9 @@ def read_header(stream):
 
 
 def encode(official, index, prefix, scratch):
+    from safetensors import safe_open
+    import torch
+
     key = source_key(prefix)
     codes = scratch / (prefix + ".i8")
     scales = scratch / (prefix + ".bf16")
