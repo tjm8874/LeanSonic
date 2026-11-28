@@ -10922,6 +10922,51 @@ __device__ __forceinline__ void stage_nvfp4_weight(
     }
 }
 
+// Each lane scans four consecutive experts from the aligned 128-count buffer.
+// Only the lane owning this tile writes the expert and its sorted token offset.
+__device__ __forceinline__ int4 nvfp4_tile_128(const int32_t* counts) {
+    __shared__ int4 selected;
+    if (threadIdx.x < 32) {
+        const int lane = threadIdx.x;
+        const int4 c = reinterpret_cast<const int4*>(counts)[lane];
+        const int n[4] = {c.x, c.y, c.z, c.w};
+        const int tiles[4] = {(c.x + 127) / 128, (c.y + 127) / 128,
+                              (c.z + 127) / 128, (c.w + 127) / 128};
+        const int group_tiles = tiles[0] + tiles[1] + tiles[2] + tiles[3];
+        const int group_rows = c.x + c.y + c.z + c.w;
+        int tile_end = group_tiles;
+        int row_end = group_rows;
+        #pragma unroll
+        for (int step = 1; step < 32; step *= 2) {
+            const int previous_tiles = __shfl_up_sync(0xffffffffu, tile_end, step);
+            const int previous_rows = __shfl_up_sync(0xffffffffu, row_end, step);
+            if (lane >= step) {
+                tile_end += previous_tiles;
+                row_end += previous_rows;
+            }
+        }
+        const int y = blockIdx.y;
+        int tile = y - (tile_end - group_tiles);
+        if (tile >= 0 && y < tile_end) {
+            int row = row_end - group_rows;
+            #pragma unroll
+            for (int expert = 0; expert < 4; ++expert) {
+                if (tile < tiles[expert]) {
+                    const int first = tile * 128;
+                    selected = make_int4(4 * lane + expert, first, n[expert], row + first);
+                    break;
+                }
+                tile -= tiles[expert];
+                row += n[expert];
+            }
+        } else if (lane == 31 && y >= tile_end) {
+            selected = make_int4(-1, 0, 0, 0);
+        }
+    }
+    __syncthreads();
+    return selected;
+}
+
 template <bool GateUp, bool PackedScales, bool Ternary = false>
 __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     const uint4* __restrict__ weight_data,
@@ -10949,7 +10994,13 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     int first = 0;
     int count = 0;
     size_t sorted_base = 0;
-    if (!resolve_flat_expert_tile<128>(exp_counts, s->sm_blk_off, s->sm_row_off, expert, first, count, sorted_base)) {
+    if constexpr (PackedScales && !Ternary) {
+        const int4 tile = nvfp4_tile_128(exp_counts);
+        expert = tile.x;
+        first = tile.y;
+        count = tile.z;
+        sorted_base = tile.w;
+    } else if (!resolve_flat_expert_tile<128>(exp_counts, s->sm_blk_off, s->sm_row_off, expert, first, count, sorted_base)) {
         return;
     }
     if (expert < exp_begin || expert >= exp_end) {
