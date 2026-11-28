@@ -619,6 +619,7 @@ struct SingleGateKernels {
 struct KernelFns {
     single_gate: Option<SingleGateKernels>,
     singleton_scale_cache: Option<(CUfunction, CUfunction)>,
+    prefill_scale_words: Option<(CUfunction, CUfunction)>,
     pack_nvfp4_gate_stages: Option<CUfunction>,
     _module: CUmodule,
     experts: ExpertKernels,
@@ -3910,6 +3911,14 @@ impl Inkling2GpuEngine {
         })();
         Ok(KernelFns {
             single_gate,
+            prefill_scale_words: set_dyn_smem(
+                get_fn("ink2_moe_nvfp4_tc_up_stage_scale_words").ok(),
+                62_976,
+            )?
+            .zip(set_dyn_smem(
+                get_fn("ink2_moe_nvfp4_tc_up_stage_t160_scale_words").ok(),
+                58_112,
+            )?),
             singleton_scale_cache: get_fn("ink2_pack_gate_decode_scale_words")
                 .ok()
                 .zip(get_fn("ink2_moe_nvfp4_decode_stage_scale_words").ok()),
@@ -5213,12 +5222,6 @@ impl Inkling2GpuEngine {
         let mut pxs = self.d_act_sc_16.ptr;
         let mut pids = self.d_sel_ids.ptr;
         if let (TierBuf::Vram(_), Some(f_q8)) = (w13, fused) {
-            let f_q8 = if let Some((cached, reader)) = &s13.singleton_cache {
-                ps13 = cached.ptr;
-                *reader
-            } else {
-                f_q8
-            };
             let mut poq = self.d_moe_q8_16.ptr;
             let mut pos = self.d_moe_sc_16.ptr;
             let mut q8_args: [*mut c_void; 8] = [
@@ -10831,6 +10834,20 @@ impl Inkling2GpuEngine {
                             (kernel, w13.ptr())
                         } else {
                             (f_up, self.raw_nvfp4_up(stream, w13)?)
+                        };
+                        let f_up = if let Some((scales, _)) = &s13.singleton_cache {
+                            let (normal, wide) = self
+                                .fns
+                                .prefill_scale_words
+                                .ok_or("prefill scale-word kernels missing")?;
+                            ps13 = scales.ptr;
+                            if nvfp4_tile_toks == 160 {
+                                wide
+                            } else {
+                                normal
+                            }
+                        } else {
+                            f_up
                         };
                         let mut eb = 0i32;
                         let mut ee = N_EXP as i32;

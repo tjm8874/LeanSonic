@@ -12084,7 +12084,7 @@ __device__ __forceinline__ void stage_nvfp4_weight(
     }
 }
 
-template <bool GateUp, bool PackedScales, bool Ternary = false, bool StageMajor = false>
+template <bool GateUp, bool PackedScales, bool Ternary = false, bool StageMajor = false, bool StageScaleWords = false>
 __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     const uint4* __restrict__ weight_data,
     const uint32_t* __restrict__ weight_scales_u32,
@@ -12194,8 +12194,13 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     float acc[2][8][4] = {};
     // Packed-scale producers already read through registers. Sanitize once before
     // sharing each word. Raw-scale producers copy directly to shared memory.
-    auto finite_packed_scale = [&](unsigned index) {
-        return sanitize_ue4m3x4(expert_scale_word<true, 6, 64>(weight_scales_u32, index));
+    auto finite_packed_scale = [&](unsigned row, unsigned stage) {
+        if constexpr (StageScaleWords) {
+            return sanitize_ue4m3x4(weight_scales_u32[gate_stage_offset(row, 2 * stage) / 2]);
+        } else {
+            return sanitize_ue4m3x4(expert_scale_word<true, 6, 64>(
+                weight_scales_u32, row * kWScRowU32 + stage));
+        }
     };
     auto shared_scale = [&](int stage, int row) {
         const uint32_t word = s->sm_wsc[stage][row];
@@ -12207,8 +12212,8 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     issue_stage(1, 1);
     if constexpr (PackedScales) {
         const int k_init = wq2 * 2;
-        s->sm_wsc[k_init][wr_r] = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_init));
-        s->sm_wsc[k_init + 1][wr_r] = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_init + 1));
+        s->sm_wsc[k_init][wr_r] = finite_packed_scale(grow_sc_wr, k_init);
+        s->sm_wsc[k_init + 1][wr_r] = finite_packed_scale(grow_sc_wr, k_init + 1);
     }
 
     int st = 0;
@@ -12231,10 +12236,10 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
             if (((ks64 & 3) == 3) && (ks64 + 1 < kStages64)) {
                 const int k_next = ks64 + 1 + wq2 * 2;
                 if (k_next < kStages64) {
-                    next_wsc0 = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_next));
+                    next_wsc0 = finite_packed_scale(grow_sc_wr, k_next);
                 }
                 if (k_next + 1 < kStages64) {
-                    next_wsc1 = finite_packed_scale(static_cast<unsigned>(grow_sc_wr * kWScRowU32 + k_next + 1));
+                    next_wsc1 = finite_packed_scale(grow_sc_wr, k_next + 1);
                 }
             }
         }
@@ -12419,6 +12424,26 @@ extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_nvfp4_tc_up_stage_
         exp_counts, exp_pairs, exp_begin, exp_end, act_out);
 }
 
+extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_nvfp4_tc_up_stage_scale_words(
+    const uint4* __restrict__ w13_u128,
+    const uint32_t* __restrict__ s13_u32,
+    const float* __restrict__ a13,
+    const uint4* __restrict__ sorted_x_codes_u128,
+    const uint2* __restrict__ sorted_x_sc_u64,
+    const float* __restrict__ sorted_x_gs,
+    const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_toks,
+    const int32_t* __restrict__ exp_pairs,
+    int32_t exp_begin,
+    int32_t exp_end,
+    float* __restrict__ act_out) {
+    pdl_wait();
+    (void)exp_toks;
+    grouped_nvfp4_tc_impl<true, true, false, true, true>(
+        w13_u128, s13_u32, a13, sorted_x_codes_u128, sorted_x_sc_u64, sorted_x_gs,
+        exp_counts, exp_pairs, exp_begin, exp_end, act_out);
+}
+
 // A block writes one K=64 stage for one expert and 256 gate/up weight rows.
 // Source and destination contain exactly the same uint4 vectors.
 extern "C" __global__ __launch_bounds__(512, 1) void ink2_pack_nvfp4_gate_stages(
@@ -12521,7 +12546,7 @@ struct Nvfp4TcSmem192x160_3Stage {
     int32_t sm_row_off[129];   //    516 B
 }; // Total = 57,608 B (`+ 32 B + 1,024 B sys <= 64 KiB` carveout -> `64 KiB` full L1 preserved!)
 
-template <bool GateUp, bool PackedScales, bool Ternary = false, bool StageMajor = false>
+template <bool GateUp, bool PackedScales, bool Ternary = false, bool StageMajor = false, bool StageScaleWords = false>
 __device__ __forceinline__ void grouped_nvfp4_tc_t160_impl(
     const uint4* __restrict__ weight_data,
     const uint32_t* __restrict__ weight_scales_u32,
@@ -12630,8 +12655,13 @@ __device__ __forceinline__ void grouped_nvfp4_tc_t160_impl(
     };
 
     float acc[2][10][4] = {};
-    auto finite_packed_scale = [&](unsigned index) {
-        return sanitize_ue4m3x4(expert_scale_word<true, 6, 64>(weight_scales_u32, index));
+    auto finite_packed_scale = [&](unsigned row, unsigned stage) {
+        if constexpr (StageScaleWords) {
+            return sanitize_ue4m3x4(weight_scales_u32[gate_stage_offset(row, 2 * stage) / 2]);
+        } else {
+            return sanitize_ue4m3x4(expert_scale_word<true, 6, 64>(
+                weight_scales_u32, row * kWScRowU32 + stage));
+        }
     };
     auto shared_scale = [&](int stage, int row) {
         const uint32_t word = s->sm_wsc[stage][row];
@@ -12643,7 +12673,7 @@ __device__ __forceinline__ void grouped_nvfp4_tc_t160_impl(
     issue_stage(1, 1);
     if constexpr (PackedScales) {
         if (tid < 192) {
-            s->sm_wsc[0][tid] = finite_packed_scale(static_cast<unsigned>(grow_sc_tid192 * kWScRowU32 + 0));
+            s->sm_wsc[0][tid] = finite_packed_scale(grow_sc_tid192, 0);
         }
     }
 
@@ -12664,7 +12694,7 @@ __device__ __forceinline__ void grouped_nvfp4_tc_t160_impl(
         uint32_t next_wsc = 0u;
         if constexpr (PackedScales) {
             if ((ks64 + 1 < kStages64) && tid < 192) {
-                next_wsc = finite_packed_scale(static_cast<unsigned>(grow_sc_tid192 * kWScRowU32 + (ks64 + 1)));
+                next_wsc = finite_packed_scale(grow_sc_tid192, (ks64 + 1));
             }
         }
 
@@ -12842,6 +12872,26 @@ extern "C" __global__ __launch_bounds__(384, 1) void ink2_moe_nvfp4_tc_up_stage_
     pdl_wait();
     (void)exp_toks;
     grouped_nvfp4_tc_t160_impl<true, true, false, true>(
+        w13_u128, s13_u32, a13, sorted_x_codes_u128, sorted_x_sc_u64, sorted_x_gs,
+        exp_counts, exp_pairs, exp_begin, exp_end, act_out);
+}
+
+extern "C" __global__ __launch_bounds__(384, 1) void ink2_moe_nvfp4_tc_up_stage_t160_scale_words(
+    const uint4* __restrict__ w13_u128,
+    const uint32_t* __restrict__ s13_u32,
+    const float* __restrict__ a13,
+    const uint4* __restrict__ sorted_x_codes_u128,
+    const uint2* __restrict__ sorted_x_sc_u64,
+    const float* __restrict__ sorted_x_gs,
+    const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_toks,
+    const int32_t* __restrict__ exp_pairs,
+    int32_t exp_begin,
+    int32_t exp_end,
+    float* __restrict__ act_out) {
+    pdl_wait();
+    (void)exp_toks;
+    grouped_nvfp4_tc_t160_impl<true, true, false, true, true>(
         w13_u128, s13_u32, a13, sorted_x_codes_u128, sorted_x_sc_u64, sorted_x_gs,
         exp_counts, exp_pairs, exp_begin, exp_end, act_out);
 }
