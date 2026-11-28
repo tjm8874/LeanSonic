@@ -609,10 +609,14 @@ extern "C" __global__ void q38_ple_inject(
 // 4. 4-Stream Hyper-Connection Norm, Fused Down+Inject, Fused Up+Mix, and Inject
 // ----------------------------------------------------------------------------
 // Original ABI preserved (`Grid (4, 1)`, `Block 256`), upgraded with register-cached `float4`!
-extern "C" __global__ void q38_hc_norm4(
-    const float* hc_in,                   // [4, 2560]
-    const float* __restrict__ hc_gamma,   // [4, 2560]
-    float* hc_normed) {                   // [4, 2560]
+// Residual folding inspired by Basalt (jesdga95/basalt, MIT).
+__device__ __forceinline__ float4 q38_hc_add_branch(float4 h, float4 b, float w) {
+    return make_float4(h.x + b.x * w, h.y + b.y * w, h.z + b.z * w, h.w + b.w * w);
+}
+
+template <bool Inject>
+__device__ __forceinline__ void q38_hc_norm_rows(const float* hc_in, const float* hc_gamma,
+    float* hc_normed, float* hc_out, const float4* branch, const float* inj) {
     __shared__ float smem_sq[8];
     __shared__ float smem_inv;
 
@@ -630,6 +634,18 @@ extern "C" __global__ void q38_hc_norm4(
     float4 r1 = src4[tid + 256];
     float4 r2 = (tid < 128) ? src4[tid + 512] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
+    if constexpr (Inject) {
+        const float weight = 2.0f * ptx_sigmoid(inj[s] * 0.25f);
+        float4* updated = reinterpret_cast<float4*>(hc_out + s * kD);
+        r0 = q38_hc_add_branch(r0, branch[tid], weight);
+        r1 = q38_hc_add_branch(r1, branch[tid + 256], weight);
+        updated[tid] = r0;
+        updated[tid + 256] = r1;
+        if (tid < 128) {
+            r2 = q38_hc_add_branch(r2, branch[tid + 512], weight);
+            updated[tid + 512] = r2;
+        }
+    }
     float sq = (r0.x * r0.x + r0.y * r0.y) + (r0.z * r0.z + r0.w * r0.w)
              + (r1.x * r1.x + r1.y * r1.y) + (r1.z * r1.z + r1.w * r1.w)
              + (r2.x * r2.x + r2.y * r2.y) + (r2.z * r2.z + r2.w * r2.w);
@@ -655,6 +671,16 @@ extern "C" __global__ void q38_hc_norm4(
         }
     }
     pdl_trigger();
+}
+
+extern "C" __global__ void q38_hc_norm4(const float* hc_in, const float* hc_gamma,
+                                         float* hc_normed) {
+    q38_hc_norm_rows<false>(hc_in, hc_gamma, hc_normed, nullptr, nullptr, nullptr);
+}
+
+extern "C" __global__ void q38_hc_inject_and_norm4(float* hc_inout, const float4* branch,
+    const float* inj, const float* hc_gamma, float* hc_normed) {
+    q38_hc_norm_rows<true>(hc_inout, hc_gamma, hc_normed, hc_inout, branch, inj);
 }
 
 // Fused `hc.down [320, 10240]` (`silu(y*0.25)`) + optional `hc.inject [4, 10240]` (linear)
@@ -1341,9 +1367,10 @@ extern "C" __global__ void q38_softmax_topk10(
     const float* logits512,
     int32_t* sel_ids10,  // [10]
     float* sel_wts11) {  // [11]
-    __shared__ float smem_p[512];
+    __shared__ unsigned ranked[10][8];
+    __shared__ int ranked_id[10][8];
+    __shared__ float maximum;
     __shared__ float smem_red[8];
-    __shared__ int smem_idx[8];
     __shared__ float smem_topw[10];
 
     const int tid = threadIdx.x;
@@ -1366,10 +1393,10 @@ extern "C" __global__ void q38_softmax_topk10(
         for (int mask = 4; mask > 0; mask >>= 1) {
             bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, mask));
         }
-        if (lane == 0) smem_red[0] = bm;
+        if (lane == 0) maximum = bm;
     }
     __syncthreads();
-    const float max_l = smem_red[0];
+    const float max_l = maximum;
 
     float e0 = ptx_exp(v0 - max_l);
     float e1 = ptx_exp(v1 - max_l);
@@ -1383,55 +1410,43 @@ extern "C" __global__ void q38_softmax_topk10(
     }
     __syncthreads();
     const float inv_z = smem_red[0];
-    smem_p[tid * 2] = e0 * inv_z;
-    smem_p[tid * 2 + 1] = e1 * inv_z;
-    __syncthreads();
-
-    float sum_top = 0.0f;
+    // Probabilities are nonnegative. Reserve key zero for exhausted candidates
+    // so underflowed probabilities remain eligible in ascending expert order.
+    unsigned p0 = __float_as_uint(e0 * inv_z) + 1u;
+    unsigned p1 = __float_as_uint(e1 * inv_z) + 1u;
+#pragma unroll
     for (int k = 0; k < kTopK; ++k) {
-        float p0 = smem_p[tid * 2];
-        float p1 = smem_p[tid * 2 + 1];
-        float bw = p0;
-        int bi = tid * 2;
-        if (p1 > bw) {
-            bw = p1;
-            bi = tid * 2 + 1;
+        const unsigned local = max(p0, p1);
+        const unsigned best = __reduce_max_sync(0xffffffffu, local);
+        const int winner = __ffs(__ballot_sync(0xffffffffu, local == best)) - 1;
+        if (lane == winner) {
+            const bool second = p1 > p0;
+            ranked[k][warp_id] = best;
+            ranked_id[k][warp_id] = 2 * tid + int(second);
+            if (second) p1 = 0; else p0 = 0;
         }
-        #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
-            float ow = __shfl_xor_sync(0xFFFFFFFFu, bw, mask);
-            int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, mask);
-            if (ow > bw || (ow == bw && oi < bi)) {
-                bw = ow;
-                bi = oi;
-            }
-        }
-        if (lane == 0) {
-            smem_red[warp_id] = bw;
-            smem_idx[warp_id] = bi;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            float fw = smem_red[0];
-            int fi = smem_idx[0];
-            for (int w = 1; w < 8; ++w) {
-                if (smem_red[w] > fw || (smem_red[w] == fw && smem_idx[w] < fi)) {
-                    fw = smem_red[w];
-                    fi = smem_idx[w];
-                }
-            }
-            sel_ids10[k] = fi;
-            smem_topw[k] = fw;
-            smem_p[fi] = -1.0f;
-        }
-        __syncthreads();
-        sum_top += (tid == 0) ? smem_topw[k] : 0.0f;
     }
-    if (tid == 0) {
-        float inv_top = ptx_rcp(fmaxf(sum_top, 1e-20f));
+    __syncthreads();
+    // Merge eight sorted lists. Lower warp and lane indices break ties.
+    if (warp_id == 0) {
+        int cursor = 0;
+        float sum = 0.f;
+#pragma unroll
         for (int k = 0; k < kTopK; ++k) {
-            sel_wts11[k] = smem_topw[k] * inv_top;
+            const unsigned key = lane < 8 ? ranked[cursor][lane] : 0;
+            const unsigned best = __reduce_max_sync(0xffffffffu, key);
+            const int winner = __ffs(__ballot_sync(0xffffffffu, key == best)) - 1;
+            const float probability = __uint_as_float(best - 1u);
+            sum += probability;
+            if (lane == winner) {
+                sel_ids10[k] = ranked_id[cursor][lane];
+                smem_topw[k] = probability;
+                ++cursor;
+            }
         }
+        __syncwarp();
+        if (lane < kTopK)
+            sel_wts11[lane] = smem_topw[lane] * ptx_rcp(fmaxf(sum, 1e-20f));
     }
     pdl_trigger();
 }

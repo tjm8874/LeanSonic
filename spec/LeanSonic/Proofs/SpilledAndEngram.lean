@@ -221,9 +221,17 @@ def kQ38PleInject : KernelResourceSpec :=
     clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
 
 def kQ38HcNorm4 : KernelResourceSpec :=
-  { name := "q38_hc_norm4", threadsPerCta := 256, rawRegsPerThread := 36,
-    userSmemPerCtaBytes := 36, smemAlignPadBytes := 0, ctasPerSm := 6,
+  { name := "q38_hc_norm4", threadsPerCta := 256, rawRegsPerThread := 30,
+    userSmemPerCtaBytes := 36, smemAlignPadBytes := 12, ctasPerSm := 6,
     clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- Solo decode residual injection and normalization, compiled for sm_120a. -/
+def kQ38HcInjectAndNorm4 : KernelResourceSpec :=
+  { name := "q38_hc_inject_and_norm4", threadsPerCta := 256, rawRegsPerThread := 30,
+    userSmemPerCtaBytes := 36, smemAlignPadBytes := 12, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+theorem q38HcInjectAndNorm4_resources : checkSm120Kernel kQ38HcInjectAndNorm4 = true := by decide
 
 def kQ38HcMix4 : KernelResourceSpec :=
   { name := "q38_hc_mix4", threadsPerCta := 256, rawRegsPerThread := 20,
@@ -271,9 +279,9 @@ def kQ38Bf16Router512 : KernelResourceSpec :=
     clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
 
 def kQ38SoftmaxTopk10 : KernelResourceSpec :=
-  { name := "q38_softmax_topk10", threadsPerCta := 256, rawRegsPerThread := 29,
-    userSmemPerCtaBytes := 2152, smemAlignPadBytes := 0, ctasPerSm := 6,
-    clusterCtas := 1, minRequiredL1KiB := 96, hasStackSpill := false, hasHotLoopLibmCall := false }
+  { name := "q38_softmax_topk10", threadsPerCta := 256, rawRegsPerThread := 40,
+    userSmemPerCtaBytes := 716, smemAlignPadBytes := 4, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 112, hasStackSpill := false, hasHotLoopLibmCall := false }
 
 def kQ38MoeUpSwiglu11 : KernelResourceSpec :=
   { name := "q38_moe_up_swiglu11", threadsPerCta := 256, rawRegsPerThread := 39,
