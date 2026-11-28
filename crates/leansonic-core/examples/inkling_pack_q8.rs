@@ -84,7 +84,10 @@ fn main() -> io::Result<()> {
             io::stdout().lock().write_all(&frame)?;
             return Ok(());
         }
-        if matches!(mode.as_str(), "bf16planes-size" | "bf16planes-pack") {
+        if matches!(
+            mode.as_str(),
+            "bf16planes-size" | "bf16planes-pack" | "bf16fields-size" | "bf16fields-pack"
+        ) {
             let n: usize = size.parse().map_err(io::Error::other)?;
             // The largest target attention projection is 3072 by 2304.
             if n > 3072 * 2304 * 2 && n != 201_024 * 256 * 2 {
@@ -92,8 +95,12 @@ fn main() -> io::Result<()> {
             }
             let mut raw = vec![0; n];
             io::stdin().lock().read_exact(&mut raw)?;
-            let frame = leansonic_core::inkling_bf16_planes::pack(&raw)?;
-            if mode == "bf16planes-size" {
+            let frame = if mode.starts_with("bf16fields-") {
+                leansonic_core::inkling_bf16_planes::pack_fields(&raw)?
+            } else {
+                leansonic_core::inkling_bf16_planes::pack(&raw)?
+            };
+            if mode.ends_with("-size") {
                 println!("{}", frame.len());
             } else {
                 io::stdout().lock().write_all(&frame)?;

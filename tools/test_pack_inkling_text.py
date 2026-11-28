@@ -371,6 +371,34 @@ class PackInklingTextTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "conflicting BF16 attention"):
                 pack(source, folder / "conflict", compact_bf16_attention=True)
 
+    def test_existing_bf16_field_frame_is_preserved_and_ambiguous_frames_are_rejected(self):
+        name = "model.llm.layers.0.attn.wq_du.weight"
+        with tempfile.TemporaryDirectory() as tmp, patch("pack_inkling_text.attention_matrices",
+                return_value={name: (2, 2, 2304, name + ".q8_64.")}):
+            root = Path(tmp)
+            src = root / "src"
+            out = root / "out"
+            header = {
+                "model.llm.embed.weight": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]},
+                "model.llm.unembed.weight": {"dtype": "BF16", "shape": [1], "data_offsets": [2, 4]},
+                name + ".bf16fields_v1": {"dtype": "U8", "shape": [8], "data_offsets": [4, 12]},
+            }
+
+            def write(data):
+                encoded = json.dumps(header).encode()
+                src.write_bytes(struct.pack("<Q", len(encoded)) + encoded + data)
+
+            write(bytes(12))
+            pack(src, out, compact_bf16_attention=True)
+            with out.open("rb") as stream:
+                packed = json.loads(stream.read(struct.unpack("<Q", stream.read(8))[0]))
+                self.assertIn(name + ".bf16fields_v1", packed)
+                self.assertEqual(stream.read(), bytes(12))
+            header[name + ".bf16planes_v1"] = {"dtype": "U8", "shape": [8], "data_offsets": [12, 20]}
+            write(bytes(20))
+            with self.assertRaisesRegex(ValueError, "conflicting BF16 attention"):
+                pack(src, root / "conflict", compact_bf16_attention=True)
+
     def test_entropy_q8_codes_and_scale_dictionary_compose_in_either_order(self):
         name = "projection.weight"
         prefix = name + ".q8_64."
