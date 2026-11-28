@@ -16,7 +16,9 @@ def kernels : List KernelResourceSpec := [
   launch "q38_prefill_dense_tc_q4" 128 100 21888 2 64,
   launch "q38_prefill_dense_tc_q8" 128 102 24960 2 64,
   launch "q38_prefill_router_tc" 128 70 31104 2 64,
-  launch "q38_prefill_pack_fp16" 256 14 0 6 120,
+  launch "q38_prefill_unpack_weights" 256 19 0 6 120,
+  launch "q38_prefill_packed_gemm" 128 72 30720 2 64,
+  launch "q38_prefill_pack_fp16" 256 22 0 6 120,
   launch "q38_moe_prefill_tc_z24_up" 128 72 0 6 120,
   launch "q38_moe_prefill_tc_z24_down" 128 40 0 6 120,
   launch "q38_gr_norm_rs_batch" 256 16 32 6 120,
@@ -54,6 +56,12 @@ HC normalization buffer. Counts are in bytes per token. -/
 theorem expert_input_fits (rows : Nat) :
     rows * (11 * 640 * 2) ≤ rows * (4 * 2560 * 4) ∧
     rows * (2560 * 2) ≤ rows * (4 * 2560 * 4) := by omega
+
+theorem ldmatrix_offsets (lane : Fin 32) :
+    lane.val % 16 < 16 ∧ (lane.val / 16) * 8 + 7 < 16 ∧
+    lane.val % 8 < 8 ∧ ((lane.val / 8) % 2) * 8 + 7 < 16 := by
+  have := lane.isLt
+  omega
 
 theorem pipeline_distinct (g : Nat) : g % 3 ≠ (g + 2) % 3 := by omega
 

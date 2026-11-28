@@ -2,6 +2,9 @@
 //! Strata (Niko1221/Strata, MIT), using LeanSonic's device buffers and routing ABI.
 use super::*;
 
+/// Amortize one conversion per weight over at least four 64-row token tiles.
+pub(super) const WEIGHT_TILE_MIN_ROWS: usize = 256;
+
 pub(crate) fn inline_cuda(source: &str) -> String {
     source.replace(
         "#ifndef __CUDACC_RTC__\n#include \"qwen38_prefill_sm120.cu\"\n#endif",
@@ -36,16 +39,29 @@ impl Qwen38GpuEngine {
         &self,
         stream: CUstream,
         bb: &Qwen38BatchBuffers,
-        mut input: CUdeviceptr,
+        input: CUdeviceptr,
         rows: usize,
         cols: usize,
     ) -> Result<CUdeviceptr, String> {
         if rows <= Q38_MAX_BATCH {
             return Ok(input);
         }
+        self.pack_prefill_input(stream, bb, input, rows * cols, 0, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pack_prefill_input(
+        &self,
+        stream: CUstream,
+        bb: &Qwen38BatchBuffers,
+        mut input: CUdeviceptr,
+        elements: usize,
+        mut rs: CUdeviceptr,
+        mut gamma: CUdeviceptr,
+    ) -> Result<CUdeviceptr, String> {
         let mut packed = bb.d_b_hc_normed.ptr;
-        let mut vectors = (rows * cols / 4) as i32;
-        let mut args = kargs![input, packed, vectors];
+        let mut vectors = (elements / 4) as i32;
+        let mut args = kargs![input, packed, vectors, rs, gamma];
         self.launch_kern(
             stream,
             self.fns.prefill_pack.unwrap(),
@@ -57,6 +73,69 @@ impl Qwen38GpuEngine {
         Ok(packed)
     }
 
+    // Reuse the MoE down-partials slab between expert launches. The largest
+    // projection can span several slabs; output rows retain the full stride.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_packed(
+        &self,
+        stream: CUstream,
+        bb: &Qwen38BatchBuffers,
+        planes: (CUdeviceptr, CUdeviceptr, CUdeviceptr),
+        mut input: CUdeviceptr,
+        output: CUdeviceptr,
+        shape: (usize, usize, usize),
+        silu_quarter: bool,
+    ) -> Result<(), String> {
+        let (rows, cols, batch) = shape;
+        let mut packed = bb.d_b_down_part.ptr;
+        let slab_rows = (bb.d_b_down_part.byte_len / (2 * cols)) / 64 * 64;
+        if slab_rows == 0 {
+            return Err("prefill weight tile exceeds MoE scratch capacity".into());
+        }
+        let (w, sc, bi) = planes;
+        let bits = if sc == 0 {
+            16
+        } else if bi == 0 {
+            8
+        } else {
+            4
+        };
+        for start in (0..rows).step_by(slab_rows) {
+            let count = slab_rows.min(rows - start);
+            let offset = (start * cols) as u64;
+            let mut wp = w + offset * bits / 8;
+            let mut sp = if sc == 0 { 0 } else { sc + offset / 32 * 2 };
+            let mut bp = if bi == 0 { 0 } else { bi + offset / 32 * 2 };
+            let mut groups = (count * cols / 32) as i32;
+            let mut args = kargs![wp, sp, bp, packed, groups];
+            self.launch_kern(
+                stream,
+                self.fns.prefill_unpack.unwrap(),
+                ((groups as u32 * 4).div_ceil(256), 1),
+                256,
+                &mut args,
+                "q38_prefill_unpack_weights",
+            )?;
+            let (mut yp, mut nt, mut nr, mut nc, mut stride, mut post) = (
+                output + (start * 4) as u64,
+                batch as i32,
+                count as i32,
+                cols as i32,
+                rows as i32,
+                i32::from(silu_quarter),
+            );
+            let mut args = kargs![input, packed, yp, nt, nr, nc, stride, post];
+            self.launch_kern(
+                stream,
+                self.fns.prefill_gemm.unwrap(),
+                ((count as u32).div_ceil(64), (batch as u32).div_ceil(64)),
+                128,
+                &mut args,
+                "q38_prefill_packed_gemm",
+            )?;
+        }
+        Ok(())
+    }
     pub(super) fn launch_prefill_dense(
         &self,
         stream: CUstream,
@@ -65,6 +144,24 @@ impl Qwen38GpuEngine {
         mut output: CUdeviceptr,
         batch: usize,
     ) -> Result<bool, String> {
+        if batch >= WEIGHT_TILE_MIN_ROWS {
+            let bb = &self.wide_prefill.as_ref().unwrap().batch;
+            let (nr, nc) = match matrix {
+                DenseProjection::Q4(m) => (m.rows, m.cols),
+                DenseProjection::Q8 { rows, cols, .. } => (*rows, *cols),
+            };
+            let xp = self.pack_prefill_input(stream, bb, input, batch * nc as usize, 0, 0)?;
+            self.project_packed(
+                stream,
+                bb,
+                matrix.planes(),
+                xp,
+                output,
+                (nr as usize, nc as usize, batch),
+                false,
+            )?;
+            return Ok(true);
+        }
         let mut count = batch as i32;
         match matrix {
             DenseProjection::Q4(m) => {
@@ -112,6 +209,8 @@ impl Qwen38GpuEngine {
         if prompt <= Q38_MAX_BATCH
             || self.fns.wide_plan.is_none()
             || self.fns.wide_conv.is_none()
+            || self.fns.prefill_gemm.is_none()
+            || self.fns.prefill_unpack.is_none()
             || self.fns.prefill_pack.is_none()
             || self.fns.prefill_up.is_none()
             || self.fns.prefill_down.is_none()
@@ -211,11 +310,27 @@ impl Qwen38GpuEngine {
                 "q38_gr_norm_rs_batch",
             )?;
         }
+        let packed_input = if batch >= WEIGHT_TILE_MIN_ROWS {
+            Some(self.pack_prefill_input(stream, bb, input, batch * Q38_HC_D, rs, gamma)?)
+        } else {
+            None
+        };
         let project = |mut wp: CUdeviceptr,
                        mut scale: CUdeviceptr,
                        mut bias: CUdeviceptr,
                        mut out: CUdeviceptr,
                        mut rows: i32| {
+            if let Some(xp) = packed_input {
+                return self.project_packed(
+                    stream,
+                    bb,
+                    (wp, scale, bias),
+                    xp,
+                    out,
+                    (rows as usize, Q38_HC_D, batch),
+                    rows == 320,
+                );
+            }
             let (mut input, mut rs, mut gamma, mut count) = (input, rs, gamma, count);
             let mut args = kargs![wp, scale, bias, input, rs, gamma, out, rows, count];
             self.launch_kern(
@@ -266,5 +381,59 @@ impl Qwen38GpuEngine {
             &mut args,
             "q38_gr_up_mix_tc",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a CUDA device and LEANSONIC_Q38_MODEL"]
+    fn serial_and_wide_prompt_logits() -> Result<(), String> {
+        let dir = std::env::var("LEANSONIC_Q38_MODEL").map_err(|e| e.to_string())?;
+        let mut engine = Qwen38GpuEngine::load_from_dir_for_spec(dir, 2048, true, false)?;
+        let tokens: Vec<_> = (0..512).map(|i| (i * 7 + 100) % 50000).collect();
+        engine.reset()?;
+        for token in &tokens[..tokens.len() - 1] {
+            engine.forward_token_internal(*token, false)?;
+            engine.ctx.sync_compute()?;
+        }
+        let expected = engine.forward_greedy_token(*tokens.last().unwrap())?;
+        let reference = engine.read_last_logits()?;
+        engine.reset()?;
+        let (actual, _) = engine.prefill_tokens(&tokens)?;
+        assert!(
+            engine.wide_prefill.is_some(),
+            "wide prefill was not exercised"
+        );
+        let logits = engine.read_last_logits()?;
+        assert_eq!(reference.len(), logits.len());
+        assert!(logits.iter().chain(&reference).all(|v| v.is_finite()));
+        let logsum = |row: &[f32]| {
+            let max = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+            max + row
+                .iter()
+                .map(|&v| (f64::from(v) - max).exp())
+                .sum::<f64>()
+                .ln()
+        };
+        let (zref, zwide) = (logsum(&reference), logsum(&logits));
+        let kl: f64 = reference
+            .iter()
+            .zip(&logits)
+            .map(|(&a, &b)| {
+                let logp = f64::from(a) - zref;
+                logp.exp() * (logp - (f64::from(b) - zwide))
+            })
+            .sum();
+        let max_abs = reference
+            .iter()
+            .zip(&logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f32::max);
+        eprintln!("serial_id={expected} wide_id={actual} max_abs={max_abs} kl_serial_wide={kl:.8}");
+        assert_eq!(actual, expected);
+        Ok(())
     }
 }

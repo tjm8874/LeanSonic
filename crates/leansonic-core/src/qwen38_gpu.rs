@@ -797,6 +797,8 @@ struct Qwen38KernelFns {
     bf16_router_512_b4: CUfunction,
     softmax_topk10_batch: CUfunction,
     gr_prefill: Option<prefill::GrKernels>,
+    prefill_gemm: Option<CUfunction>,
+    prefill_unpack: Option<CUfunction>,
     prefill_pack: Option<CUfunction>,
     prefill_router: Option<CUfunction>,
     prefill_up: Option<CUfunction>,
@@ -1159,6 +1161,8 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         bf16_router_512_b4: get_fn("q38_bf16_router_512_b4")?,
         softmax_topk10_batch: get_fn("q38_softmax_topk10_batch")?,
         gr_prefill: prefill::GrKernels::load(ctx, module)?,
+        prefill_gemm: optional_module_function(ctx, module, "q38_prefill_packed_gemm")?,
+        prefill_unpack: optional_module_function(ctx, module, "q38_prefill_unpack_weights")?,
         prefill_pack: optional_module_function(ctx, module, "q38_prefill_pack_fp16")?,
         prefill_router: optional_module_function(ctx, module, "q38_prefill_router_tc")?,
         prefill_up: optional_module_function(ctx, module, "q38_moe_prefill_tc_z24_up")?,
@@ -4283,7 +4287,18 @@ impl Qwen38GpuEngine {
                 bb.d_b_sel_ids10.ptr,
                 bb.d_b_sel_wts11.ptr,
             );
-            if let Some(tc) = self.fns.prefill_router.filter(|_| b_count > Q38_MAX_BATCH) {
+            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                let xp = self.pack_prefill_input(stream, bb, mx, b_count * Q38_D, 0, 0)?;
+                self.project_packed(
+                    stream,
+                    bb,
+                    (rw, 0, 0),
+                    xp,
+                    rlog,
+                    (Q38_EXP, Q38_D, b_count),
+                    false,
+                )?;
+            } else if let Some(tc) = self.fns.prefill_router.filter(|_| b_count > Q38_MAX_BATCH) {
                 let mut args = kargs![rw, mx, rlog, bc];
                 self.launch_kern(
                     stream,

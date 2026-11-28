@@ -240,12 +240,19 @@ extern "C" __global__ __launch_bounds__(128) void q38_prefill_router_tc(const un
 
 // The MoE up and down GEMMs consume the same row many times. Pack it once
 // into the inactive HC-normalization buffer before dispatching the experts.
-extern "C" __global__
-__launch_bounds__(256) void q38_prefill_pack_fp16(const float4 *input, uint2 *packed, int vectors) {
+extern "C" __global__ __launch_bounds__(256) void q38_prefill_pack_fp16(const float4 *input,
+                                                                        uint2 *packed, int vectors,
+                                                                        const float *rs,
+                                                                        const float4 *gamma) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     pdl_wait();
     if (i < vectors) {
         float4 v = input[i];
+        if (rs) {
+            float inv = rs[i / (kD / 4)];
+            float4 g = gamma[i % (kHcD / 4)];
+            v = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w);
+        }
         packed[i] = make_uint2(q38_prefill::half_pair(v.x, v.y), q38_prefill::half_pair(v.z, v.w));
     }
     pdl_trigger();
@@ -548,5 +555,131 @@ __launch_bounds__(128) void q38_gr_up_mix_tc(const uint4 *w, const unsigned *sc,
     if (t0 + r < tokens)
         mixed[(t0 + r) * kD + col0 + c] =
             ((out[0][r][c] + out[2][r][c]) + (out[1][r][c] + out[3][r][c])) * 0.25f;
+    pdl_trigger();
+}
+
+namespace q38_prefill {
+struct PackedTile {
+    __align__(16) unsigned short a[64][40], b[64][40];
+};
+__device__ __forceinline__ void stage(PackedTile &tile, const unsigned short *x,
+                                      const unsigned short *w, int k, int depth, int rows,
+                                      int tokens) {
+    const int lane = threadIdx.x;
+    for (int i = lane; i < 256; i += 128) {
+        const int r = i >> 2, ofs = (i & 3) * 8;
+        const int t = blockIdx.y * 64 + r, n = blockIdx.x * 64 + r;
+        const bool ax = t < tokens && k < depth, bw = n < rows && k < depth;
+        copy16(&tile.a[r][ofs], x + (ax ? t * depth + k + ofs : 0), ax);
+        copy16(&tile.b[r][ofs], w + (bw ? n * depth + k + ofs : 0), bw);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+} // namespace q38_prefill
+extern "C" __global__ __launch_bounds__(128) void q38_prefill_packed_gemm(
+    const unsigned short *x, const unsigned short *w, float *y, int tokens, int rows, int depth,
+    int stride, int silu_quarter) {
+    using namespace q38_prefill;
+    __shared__ PackedTile tile[3];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    float acc[2][4][4] = {};
+    pdl_wait();
+    stage(tile[0], x, w, 0, depth, rows, tokens);
+    stage(tile[1], x, w, 32, depth, rows, tokens);
+    for (int k = 0; k < depth; k += 32) {
+        int slot = (k / 32) % 3;
+        stage(tile[(slot + 2) % 3], x, w, k + 64, depth, rows, tokens);
+        asm volatile("cp.async.wait_group 2;" ::: "memory");
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            unsigned a[2][4], b[4][2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                unsigned addr = __cvta_generic_to_shared(
+                    &tile[slot].a[(warp / 2) * 32 + i * 16 + lane % 16][h * 16 + (lane / 16) * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
+                             : "=r"(a[i][0]), "=r"(a[i][1]), "=r"(a[i][2]), "=r"(a[i][3])
+                             : "r"(addr));
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned addr = __cvta_generic_to_shared(
+                    &tile[slot]
+                         .b[(warp % 2) * 32 + j * 8 + lane % 8][h * 16 + ((lane / 8) % 2) * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
+                             : "=r"(b[j][0]), "=r"(b[j][1])
+                             : "r"(addr));
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    mma(acc[i][j], a[i], b[j][0], b[j][1]);
+            }
+        }
+        // All warps must finish reading the current tile before any warp
+        // issues the asynchronous copies that recycle it on the next iteration.
+        __syncthreads();
+    }
+    asm volatile("cp.async.wait_all;" ::: "memory");
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                int t = blockIdx.y * 64 + (warp / 2) * 32 + i * 16 + lane / 4 + (v / 2) * 8;
+                int n = blockIdx.x * 64 + (warp % 2) * 32 + j * 8 + (lane % 4) * 2 + v % 2;
+                if (t < tokens && n < rows)
+                    y[t * stride + n] =
+                        silu_quarter ? ptx_silu(acc[i][j][v] * 0.25f) : acc[i][j][v];
+            }
+        }
+    }
+    pdl_trigger();
+}
+
+extern "C" __global__ __launch_bounds__(256) void q38_prefill_unpack_weights(const unsigned *w,
+                                                                             const unsigned *scales,
+                                                                             const unsigned *biases,
+                                                                             unsigned *packed,
+                                                                             int groups) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    pdl_wait();
+    if (i < groups * 4) {
+        int g = i / 4;
+        float scale = scales ? load_bf16_from_u32_array(scales, g) : 0.f;
+        uint4 out;
+        unsigned words[4];
+        if (!scales) {
+            uint4 bf = reinterpret_cast<const uint4 *>(w)[i];
+            const unsigned value[4] = {bf.x, bf.y, bf.z, bf.w};
+#pragma unroll
+            for (int p = 0; p < 4; ++p)
+                words[p] = q38_prefill::half_pair(__uint_as_float(value[p] << 16),
+                                                  __uint_as_float(value[p] & 0xffff0000u));
+        } else if (biases) {
+            float bias = load_bf16_from_u32_array(biases, g);
+            unsigned q = w[i];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                words[p] =
+                    q38_prefill::half_pair(fmaf(float((q >> (8 * p)) & 15), scale, bias),
+                                           fmaf(float((q >> (8 * p + 4)) & 15), scale, bias));
+            }
+        } else {
+            uint2 q = reinterpret_cast<const uint2 *>(w)[i];
+            unsigned sc = (__float_as_uint(scale) >> 16) * 0x10001u;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                unsigned z = q38_scaled_q8_pair<0x4140>((p < 2 ? q.x : q.y) >> ((p % 2) * 16), sc);
+                words[p] = q38_prefill::half_pair(__uint_as_float(z << 16),
+                                                  __uint_as_float(z & 0xffff0000u));
+            }
+        }
+        out = make_uint4(words[0], words[1], words[2], words[3]);
+        reinterpret_cast<uint4 *>(packed)[i] = out;
+    }
     pdl_trigger();
 }

@@ -1,4 +1,5 @@
-//! Fixed-history phase timings, with a fresh engine for each interleaved arm.
+//! Fixed-history phase timings for the wide prefill work inspired by Basalt
+//! (jesdga95/basalt, MIT) and Strata (Niko1221/Strata, MIT).
 use leansonic_core::qwen38_gpu::Qwen38GpuEngine;
 use std::{env, time::Instant};
 fn main() -> Result<(), String> {

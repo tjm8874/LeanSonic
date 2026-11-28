@@ -2,6 +2,8 @@
 // MIT) and Strata (Niko1221/Strata, MIT). Included in the exact-size harness.
 const WIDE_KERNELS: &[&str] = &[
     "q38_prefill_pack_fp16",
+    "q38_prefill_unpack_weights",
+    "q38_prefill_packed_gemm",
     "q38_prefill_dense_tc_q4",
     "q38_prefill_dense_tc_q8",
     "q38_prefill_router_tc",
@@ -27,7 +29,9 @@ fn wide_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Result<
         let input = upload(&[1.0, -2.0, 0.5, -0.25].repeat(n))?;
         let output = alloc((n - s * 2) * 8)?;
         let (mut x, mut y, mut nv) = (input.ptr, output.ptr, n as i32);
-        run(ctx, m, name, (2, 1), 256, &mut kargs![x, y, nv])?;
+        let mut rs = 0u64;
+        let mut gamma = 0u64;
+        run(ctx, m, name, (2, 1), 256, &mut kargs![x, y, nv, rs, gamma])?;
         if !short {
             let mut bits = vec![0.0; n * 2];
             output.copy_to_host_f32(&mut bits)?;
@@ -36,6 +40,122 @@ fn wide_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Result<
                     [pair[0].to_bits(), pair[1].to_bits()],
                     [0xc0003c00, 0xb4003800]
                 );
+            }
+        }
+    }
+    // All fixture weights and inputs belong to this exact FP16 alphabet.
+    let half =
+        |v: i32| -> u16 { [0xc200, 0xc000, 0xbc00, 0, 0x3c00, 0x4000, 0x4200][(v + 3) as usize] };
+    let name = "q38_prefill_unpack_weights";
+    if use_case(name) {
+        let groups = 70usize;
+        for bits in [4, 8, 16] {
+            let vals: Vec<i32> = (0..groups * 32)
+                .map(|i| {
+                    if bits == 4 {
+                        (i % 4) as i32
+                    } else {
+                        (i % 7) as i32 - 3
+                    }
+                })
+                .collect();
+            let bytes: Vec<u8> = match bits {
+                4 => vals
+                    .chunks_exact(2)
+                    .map(|z| (z[0] | (z[1] << 4)) as u8)
+                    .collect(),
+                8 => vals.iter().map(|&z| z as u8).collect(),
+                _ => vals
+                    .iter()
+                    .flat_map(|&v| (((v as f32).to_bits() >> 16) as u16).to_le_bytes())
+                    .collect(),
+            };
+            let w = DeviceBuf::from_host_bytes(ctx, &bytes)?;
+            let scale = DeviceBuf::from_host_bytes(ctx, &0x3f80u16.to_le_bytes().repeat(groups))?;
+            let bias = alloc(groups * 2)?;
+            let dst = alloc((groups - s) * 32 * 2)?;
+            let (mut wp, mut sc, mut bi, mut out, mut count) = (
+                w.ptr,
+                if bits == 16 { 0 } else { scale.ptr },
+                if bits == 4 { bias.ptr } else { 0 },
+                dst.ptr,
+                groups as i32,
+            );
+            run(
+                ctx,
+                m,
+                name,
+                (2, 1),
+                256,
+                &mut kargs![wp, sc, bi, out, count],
+            )?;
+            if !short {
+                let mut words = vec![0.; groups * 16];
+                dst.copy_to_host_f32(&mut words)?;
+                for (i, word) in words.into_iter().enumerate() {
+                    assert_eq!(
+                        word.to_bits(),
+                        u32::from(half(vals[i * 2])) | u32::from(half(vals[i * 2 + 1])) << 16
+                    );
+                }
+            }
+        }
+    }
+    let name = "q38_prefill_packed_gemm";
+    if use_case(name) {
+        let (t, r, c, stride) = (67usize, 72usize, 96usize, 76usize);
+        let values = |n: usize, period: usize| {
+            (0..n)
+                .map(|i| ((i + i / period) % 7) as i32 - 3)
+                .collect::<Vec<_>>()
+        };
+        let xs = values(t * c, c);
+        let ws = values(r * c, c / 2);
+        let pack = |v: &[i32]| {
+            v.iter()
+                .flat_map(|&i| half(i).to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let x = DeviceBuf::from_host_bytes(ctx, &pack(&xs))?;
+        let w = DeviceBuf::from_host_bytes(ctx, &pack(&ws))?;
+        let y = alloc((t - s) * stride * 4)?;
+        for post in [0i32, 1] {
+            let (mut xp, mut wp, mut yp, mut nt, mut nr, mut nc, mut st, mut act) = (
+                x.ptr,
+                w.ptr,
+                y.ptr,
+                t as i32,
+                r as i32,
+                c as i32,
+                stride as i32,
+                post,
+            );
+            run(
+                ctx,
+                m,
+                name,
+                (2, 2),
+                128,
+                &mut kargs![xp, wp, yp, nt, nr, nc, st, act],
+            )?;
+            if !short {
+                let mut out = vec![0.; t * stride];
+                y.copy_to_host_f32(&mut out)?;
+                for i in 0..t {
+                    for j in 0..r {
+                        let dot = (0..c).map(|k| xs[i * c + k] * ws[j * c + k]).sum::<i32>() as f32;
+                        let z = dot * 0.25;
+                        let expected = if post == 0 {
+                            dot
+                        } else {
+                            z / (1. + (-z).exp())
+                        };
+                        assert!((out[i * stride + j] - expected).abs() < 1e-5);
+                    }
+                    assert!(out[i * stride + r..(i + 1) * stride]
+                        .iter()
+                        .all(|&v| v == 0.));
+                }
             }
         }
     }
