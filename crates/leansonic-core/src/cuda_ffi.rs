@@ -451,6 +451,21 @@ impl DeviceBuf {
         }
     }
 
+    /// [`Self::copy_from_host_bytes`] that also waits for the DMA to land.
+    ///
+    /// `cuMemcpyHtoD` from pageable memory may return once the bytes are staged, before the
+    /// device write completes, and kernels on the engines' non-blocking streams do not wait for
+    /// the legacy stream that carries it. Use this when a kernel reads the buffer next.
+    pub fn copy_from_host_bytes_fenced(&self, src: &[u8]) -> Result<(), String> {
+        self.copy_from_host_at(0, src)?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                "cuStreamSynchronize(legacy) after HtoD",
+            )
+        }
+    }
+
     pub fn copy_to_host_f32(&self, dst: &mut [f32]) -> Result<(), String> {
         let bytes = core::mem::size_of_val(dst);
         assert!(bytes <= self.byte_len);

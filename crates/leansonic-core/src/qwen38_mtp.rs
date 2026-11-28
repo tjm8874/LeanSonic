@@ -243,7 +243,7 @@ fn discover_cubin(env: &str, filename: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-fn load_module(
+pub(crate) fn load_module(
     ctx: &Arc<CudaContextHandle>,
     env: &str,
     filename: &str,
