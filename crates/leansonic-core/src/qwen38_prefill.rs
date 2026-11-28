@@ -4,6 +4,7 @@ use super::*;
 
 /// Amortize one conversion per weight over at least four 64-row token tiles.
 pub(super) const WEIGHT_TILE_MIN_ROWS: usize = 256;
+pub(super) const MAX_PROMPT_ROWS: usize = 1024;
 
 pub(crate) fn inline_cuda(source: &str) -> String {
     source.replace(
@@ -16,25 +17,43 @@ pub(super) struct PrefillWorkspace {
     pub(super) rs: DeviceBuf,
     pub(super) rows: usize,
     pub(super) batch: Qwen38BatchBuffers,
-    pub(super) embeddings: PinnedHostBuf,
-    pub(super) tokens: PinnedHostBuf,
+    pub(super) host_staging: Option<(PinnedHostBuf, PinnedHostBuf)>,
     pub(super) conv_history: DeviceBuf,
 }
 
 impl PrefillWorkspace {
-    fn alloc(ctx: &Arc<CudaContextHandle>, rows: usize, stride: usize) -> Result<Self, String> {
+    fn alloc(
+        ctx: &Arc<CudaContextHandle>,
+        rows: usize,
+        stride: usize,
+        host: bool,
+    ) -> Result<Self, String> {
         Ok(Self {
             rs: DeviceBuf::alloc_uninit(ctx, rows * 4 * 4)?,
             rows,
             batch: Qwen38BatchBuffers::alloc(ctx, stride, rows)?,
-            embeddings: PinnedHostBuf::alloc_uninit(ctx, rows * Q38_D * 4)?,
-            tokens: PinnedHostBuf::alloc_uninit(ctx, rows * 4)?,
+            host_staging: if host {
+                Some((
+                    PinnedHostBuf::alloc_uninit(ctx, rows * Q38_D * 4)?,
+                    PinnedHostBuf::alloc_uninit(ctx, rows * 4)?,
+                ))
+            } else {
+                None
+            },
             conv_history: DeviceBuf::alloc_uninit(ctx, 3 * Q38_HC_D * 4)?,
         })
     }
 }
 
 impl Qwen38GpuEngine {
+    pub(super) fn prefill_batch_buffers(&self, wide: bool) -> &Qwen38BatchBuffers {
+        if wide {
+            &self.wide_prefill.as_ref().unwrap().batch
+        } else {
+            self.batch_bufs.as_ref().expect("batch buffers initialized")
+        }
+    }
+
     pub(super) fn prefill_moe_input(
         &self,
         stream: CUstream,
@@ -221,9 +240,9 @@ impl Qwen38GpuEngine {
             Ok(value) => value
                 .parse::<usize>()
                 .ok()
-                .filter(|n| *n == Q38_MAX_BATCH || (512..=1024).contains(n))
+                .filter(|n| *n == Q38_MAX_BATCH || (512..=MAX_PROMPT_ROWS).contains(n))
                 .ok_or("Q38_PREFILL_CHUNK must be 64 or 512..=1024")?,
-            Err(_) => 1024,
+            Err(_) => MAX_PROMPT_ROWS,
         };
         let mut rows = limit.min(prompt);
         let stride = self.kv_cap / 4 + 16;
@@ -235,7 +254,7 @@ impl Qwen38GpuEngine {
         self.ctx.sync_compute()?;
         self.wide_prefill = None;
         while rows > Q38_MAX_BATCH {
-            match PrefillWorkspace::alloc(&self.ctx, rows, stride) {
+            match PrefillWorkspace::alloc(&self.ctx, rows, stride, self.engram_gpu.is_none()) {
                 Ok(w) => {
                     self.wide_prefill = Some(w);
                     return Ok(rows);

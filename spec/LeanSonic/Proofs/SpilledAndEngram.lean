@@ -550,4 +550,107 @@ theorem v100_qwen38_verify_7_kernels_valid :
     (v100Qwen38VerifyKernelSuite.all checkSm120Kernel) = true := by
   decide
 
+/-! ## 6. Tiered VRAM / Host-Pinned GPU Engram Gather (`#298`) Formal Proofs -/
+
+/-- Measured `ptxas -arch=sm_120a` resource spec for `q38_engram_gather_gpu` (`kernels/qwen38_engram_sm120.cu`):
+    `256` threads (`8` warps = `8` Engram heads/CTA), `30` regs, `0` B SMEM -> `6` CTAs/SM (`1,536` threads/SM)
+    with full `128 KiB` L1 cache, `0` stack spills, and `0` `CALL.REL.NOINC`. -/
+def kQ38EngramGatherGpu : KernelResourceSpec :=
+  { name := "q38_engram_gather_gpu"
+    threadsPerCta := 256
+    rawRegsPerThread := 30
+    userSmemPerCtaBytes := 0
+    smemAlignPadBytes := 0
+    ctasPerSm := 6
+    clusterCtas := 1
+    minRequiredL1KiB := 120
+    hasStackSpill := false
+    hasHotLoopLibmCall := false }
+
+theorem q38_engram_gather_gpu_valid : ValidSm120Kernel kQ38EngramGatherGpu := by
+  decide
+
+/-- Measured `ptxas -arch=sm_120a` resource spec for `q38_engram_unpack_compact16_gpu`
+    (`1,792 B` compact Q4+BF16 16-head VRAM unpacker, `28` regs, `0` B SMEM -> `6` CTAs/SM). -/
+def kQ38EngramUnpackCompact16Gpu : KernelResourceSpec :=
+  { name := "q38_engram_unpack_compact16_gpu"
+    threadsPerCta := 256
+    rawRegsPerThread := 28
+    userSmemPerCtaBytes := 0
+    smemAlignPadBytes := 0
+    ctasPerSm := 6
+    clusterCtas := 1
+    minRequiredL1KiB := 120
+    hasStackSpill := false
+    hasHotLoopLibmCall := false }
+
+theorem q38_engram_unpack_compact16_gpu_valid : ValidSm120Kernel kQ38EngramUnpackCompact16Gpu := by
+  decide
+
+/-- Checks that for a `370`-byte `Q38TILE4` tile starting at even byte offset `tileParity ∈ {0, 2}`:
+    (1) Every `uint32_t` weight load (`lane < 20` or `lane == 20 && unaligned2`) reads strictly inside
+        the `370`-byte tile (`endByte <= tileParity + 370`), and
+    (2) Every `uint16_t` 10-bit dictionary index load (`h_idx` and conditional `h_idx + 1` when `shift > 6`)
+        for both `scales` (`+320`) and `biases` (`+345`, odd!) reads strictly inside `[0, tileParity + 370)`. -/
+def checkQ38Tile4GpuBounds : Bool :=
+  let parities := [0, 2]
+  let slots := List.range 4
+  let wLanes := List.range 21
+  let pLanes := List.range 10
+  parities.all fun par =>
+    let tileLimit := par + 370
+    slots.all fun slot =>
+      let wByteOff := par + slot * 80
+      let unaligned2 := decide (wByteOff % 4 == 2)
+      let u32Base := wByteOff / 4
+      let wOk := wLanes.all fun lane =>
+        if lane < 20 || (lane == 20 && unaligned2) then
+          let endByte := (u32Base + lane) * 4 + 4
+          decide (endByte ≤ tileLimit)
+        else
+          true
+      let pOk := pLanes.all fun lane =>
+        let isBias := decide (lane ≥ 5)
+        let gIdx := if isBias then lane - 5 else lane
+        let planeOff := par + (if isBias then 345 else 320)
+        let totalBit := planeOff * 8 + (slot * 5 + gIdx) * 10
+        let hIdx := totalBit / 16
+        let shift := totalBit % 16
+        let maxEndByte := if shift > 6 then (hIdx + 1) * 2 + 2 else hIdx * 2 + 2
+        decide (maxEndByte ≤ tileLimit)
+      wOk && pOk
+
+theorem q38_tile4_gpu_gather_bounds_safe : checkQ38Tile4GpuBounds = true := by
+  decide
+
+/-- `EOS`-aware trigram scanner matching `Qwen38GpuEngine::advance_ple_trigram`:
+    emits `(tok, tok, prev1, prev2)` for `q38_engram_gather_gpu` and resets `(prev2, prev1)`
+    to `(eosId, eosId)` whenever `tok == eosId`. -/
+def scanEosTrigramsWithTail (eosId p2 p1 : Nat) :
+    List Nat → List (Nat × Nat × Nat × Nat) × (Nat × Nat)
+  | [] => ([], (p2, p1))
+  | tok :: rest =>
+    let nextTail := if tok == eosId then (eosId, eosId) else (p1, tok)
+    let sub := scanEosTrigramsWithTail eosId nextTail.1 nextTail.2 rest
+    ((tok, tok, p1, p2) :: sub.1, sub.2)
+
+/-- Universal Inductive `EOS`-Aware GPU Batch Trigram Split Theorem:
+    Splitting ANY token sequence `xs ++ ys` across chunked GPU prefill (`B = 64`),
+    multi-row verify (`B <= 8`), or single-token CUDA Graph decode produces the
+    exact same `(tok, s0, s1, s2)` input tuples and final `(prev2, prev1)` tail state
+    as monolithic execution, even across arbitrary `EOS` boundary resets! -/
+theorem scanEosTrigrams_append_exact (eosId p2 p1 : Nat) (xs ys : List Nat) :
+    scanEosTrigramsWithTail eosId p2 p1 (xs ++ ys) =
+      let resX := scanEosTrigramsWithTail eosId p2 p1 xs
+      let resY := scanEosTrigramsWithTail eosId resX.2.1 resX.2.2 ys
+      (resX.1 ++ resY.1, resY.2) := by
+  induction xs generalizing p2 p1 with
+  | nil =>
+    simp [scanEosTrigramsWithTail]
+  | cons tok rest ih =>
+    simp only [List.cons_append, scanEosTrigramsWithTail]
+    split
+    · rw [ih eosId eosId]
+    · rw [ih p1 tok]
+
 end LeanSonic.Proofs

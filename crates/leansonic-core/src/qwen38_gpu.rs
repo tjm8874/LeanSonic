@@ -33,7 +33,10 @@ use crate::cuda_ffi::{
     CUlaunchConfig, CUmodule, CUstream, CapturedGraphExec, CudaContextHandle, DeviceBuf,
     PinnedHostBuf, CU_EVENT_DISABLE_TIMING,
 };
-use crate::qwen38_engram::{make_resident, EngramBytes, EngramPolicy};
+use crate::qwen38_engram::{
+    make_pinned, make_resident, EngramBytes, EngramPolicy, GpuEngramEngine, Q38PleMetaGpu,
+    Q38ShardGpuDesc, COMPACT16_PLE_BYTES, PLE_BATCH_RING_SLOTS,
+};
 use crate::safetensors::ShardedSafeTensors;
 
 const CUDA_HEADER_SRC: &str = include_str!("../../../kernels/include/leansonic_verified.cuh");
@@ -707,6 +710,197 @@ impl PleShard {
         }
     }
 
+    fn is_vram(&self) -> bool {
+        match self {
+            Self::Planes {
+                weights,
+                scales,
+                biases,
+            } => weights.is_vram() && scales.bytes.is_vram() && biases.bytes.is_vram(),
+            Self::Tiled(shard) => shard.bytes.is_vram(),
+        }
+    }
+
+    fn is_pinned(&self) -> bool {
+        match self {
+            Self::Planes {
+                weights,
+                scales,
+                biases,
+            } => weights.is_pinned() && scales.bytes.is_pinned() && biases.bytes.is_pinned(),
+            Self::Tiled(shard) => shard.bytes.is_pinned(),
+        }
+    }
+
+    fn upload_to_vram(
+        &mut self,
+        ctx: &Arc<CudaContextHandle>,
+        st: &ShardedSafeTensors,
+    ) -> Result<bool, String> {
+        let upload_one = |eb: &mut EngramBytes| -> Result<bool, String> {
+            let EngramBytes::Mapped(range) = eb else {
+                return Ok(false);
+            };
+            let range_copy = range.clone();
+            let dev = DeviceBuf::from_host_bytes(ctx, st.bytes_at(&range_copy))?;
+            *eb = EngramBytes::Vram {
+                dev,
+                range: range_copy,
+            };
+            Ok(true)
+        };
+        match self {
+            Self::Tiled(shard) => upload_one(&mut shard.bytes),
+            Self::Planes {
+                weights,
+                scales,
+                biases,
+            } => {
+                let w_ok = upload_one(weights)?;
+                let s_ok = upload_one(&mut scales.bytes)?;
+                let b_ok = upload_one(&mut biases.bytes)?;
+                Ok(w_ok && s_ok && b_ok)
+            }
+        }
+    }
+
+    fn demote_vram_to_pinned(
+        &mut self,
+        ctx: &Arc<CudaContextHandle>,
+        st: &ShardedSafeTensors,
+        desc: &mut Q38ShardGpuDesc,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Tiled(shard) => {
+                if !shard.bytes.demote_vram_to_pinned(ctx, st)? {
+                    return Ok(false);
+                }
+                desc.w_ptr = shard
+                    .bytes
+                    .dev_ptr()
+                    .ok_or_else(|| "missing pinned ptr after Tiled demotion".to_string())?;
+                Ok(true)
+            }
+            Self::Planes {
+                weights,
+                scales,
+                biases,
+            } => {
+                let w_dem = weights.demote_vram_to_pinned(ctx, st)?;
+                let s_dem = scales.bytes.demote_vram_to_pinned(ctx, st)?;
+                let b_dem = biases.bytes.demote_vram_to_pinned(ctx, st)?;
+                if !(w_dem || s_dem || b_dem) {
+                    return Ok(false);
+                }
+                desc.w_ptr = weights
+                    .dev_ptr()
+                    .ok_or_else(|| "missing pinned weight ptr".to_string())?;
+                let sc_off = if scales.dictionary {
+                    (20 + (desc.sc_dict_len as usize) * 2) as u64
+                } else {
+                    0
+                };
+                let bi_off = if biases.dictionary {
+                    (20 + (desc.bi_dict_len as usize) * 2) as u64
+                } else {
+                    0
+                };
+                desc.sc_ptr = scales
+                    .bytes
+                    .dev_ptr()
+                    .ok_or_else(|| "missing pinned scale ptr".to_string())?
+                    + sc_off;
+                desc.bi_ptr = biases
+                    .bytes
+                    .dev_ptr()
+                    .ok_or_else(|| "missing pinned bias ptr".to_string())?
+                    + bi_off;
+                Ok(true)
+            }
+        }
+    }
+
+    fn build_gpu_desc(
+        &self,
+        st: &ShardedSafeTensors,
+        shard_rows: usize,
+        dict_pool: &mut Vec<u8>,
+    ) -> Result<Option<Q38ShardGpuDesc>, String> {
+        match self {
+            Self::Tiled(shard) => {
+                let Some(w_ptr) = shard.bytes.dev_ptr() else {
+                    return Ok(None);
+                };
+                let (sc_dict, bi_dict, bias_end) = shard.gpu_parts(st);
+                let sc_dict_off = (dict_pool.len() / 2) as u32;
+                let sc_dict_len = (sc_dict.len() / 2) as u32;
+                dict_pool.extend_from_slice(sc_dict);
+                let bi_dict_off = (dict_pool.len() / 2) as u32;
+                let bi_dict_len = (bi_dict.len() / 2) as u32;
+                dict_pool.extend_from_slice(bi_dict);
+                Ok(Some(Q38ShardGpuDesc {
+                    w_ptr,
+                    sc_ptr: 0,
+                    bi_ptr: 0,
+                    tile_off: bias_end as u32,
+                    mode_packed: 0,
+                    sc_dict_off,
+                    bi_dict_off,
+                    sc_dict_len,
+                    bi_dict_len,
+                    _pad0: 0,
+                    _pad1: 0,
+                }))
+            }
+            Self::Planes {
+                weights,
+                scales,
+                biases,
+            } => {
+                let (Some(w_ptr), Some(sc_base), Some(bi_base)) = (
+                    weights.dev_ptr(),
+                    scales.bytes.dev_ptr(),
+                    biases.bytes.dev_ptr(),
+                ) else {
+                    return Ok(None);
+                };
+                let encode_param = |p: &PleParameter,
+                                    base: u64,
+                                    pool: &mut Vec<u8>|
+                 -> Result<(u64, u32, u32, u32), String> {
+                    if !p.dictionary {
+                        return Ok((base, 255u32, 0, 0));
+                    }
+                    let frame = crate::qwen38_pack::Frame::open(p.bytes.get(st), shard_rows * 5)
+                        .map_err(|e| format!("open Engram q38dict1 frame: {e}"))?;
+                    let (dict_bytes, payload_off, bits) = frame.gpu_parts();
+                    let dict_off = (pool.len() / 2) as u32;
+                    let dict_len = (dict_bytes.len() / 2) as u32;
+                    pool.extend_from_slice(dict_bytes);
+                    Ok((base + (payload_off as u64), bits as u32, dict_off, dict_len))
+                };
+                let (sc_ptr, sc_bits, sc_dict_off, sc_dict_len) =
+                    encode_param(scales, sc_base, dict_pool)?;
+                let (bi_ptr, bi_bits, bi_dict_off, bi_dict_len) =
+                    encode_param(biases, bi_base, dict_pool)?;
+                let mode_packed = 1u32 | (sc_bits << 8) | (bi_bits << 16);
+                Ok(Some(Q38ShardGpuDesc {
+                    w_ptr,
+                    sc_ptr,
+                    bi_ptr,
+                    tile_off: 0,
+                    mode_packed,
+                    sc_dict_off,
+                    bi_dict_off,
+                    sc_dict_len,
+                    bi_dict_len,
+                    _pad0: 0,
+                    _pad1: 0,
+                }))
+            }
+        }
+    }
+
     fn row<'a>(
         &'a self,
         st: &'a ShardedSafeTensors,
@@ -1006,6 +1200,7 @@ pub struct Qwen38GpuEngine {
     ple_ready_event: CUevent,
     ple_prev2: i64,
     ple_prev1: i64,
+    engram_gpu: Option<GpuEngramEngine>,
     compact_host_stage: Option<PinnedHostBuf>,
     compact_dev_stage: Option<DeviceBuf>,
     d_token_in: DeviceBuf,
@@ -1368,7 +1563,7 @@ impl Qwen38GpuEngine {
         let inv_freq32 = DeviceBuf::from_host_bytes(&ctx, f32_slice_bytes(&inv_f))?;
 
         let ple_stage_ring = PinnedHostBuf::alloc_zeroed(&ctx, PLE_RING_SLOTS * Q38_D * 4)?;
-        let tok_stage_ring = PinnedHostBuf::alloc_zeroed(&ctx, PLE_RING_SLOTS * 4)?;
+        let tok_stage_ring = PinnedHostBuf::alloc_zeroed(&ctx, PLE_RING_SLOTS * 16)?;
         let d_ple_emb = DeviceBuf::alloc_zeroed(&ctx, Q38_D * 4)?;
         let d_ple_kv = DeviceBuf::alloc_zeroed(&ctx, (Q38_HC_D + Q38_D) * 4)?;
         let mut ple_ready_event: CUevent = core::ptr::null_mut();
@@ -2006,6 +2201,7 @@ impl Qwen38GpuEngine {
             ple_ready_event,
             ple_prev2: Q38_PLE_EOS_ID,
             ple_prev1: Q38_PLE_EOS_ID,
+            engram_gpu: None,
             compact_host_stage,
             compact_dev_stage,
             d_token_in,
@@ -2040,8 +2236,6 @@ impl Qwen38GpuEngine {
             prefill_graph: None,
         };
 
-        engine.rebuild_graphs_if_enabled()?;
-
         let engram_bytes: usize = engine
             .layers
             .iter()
@@ -2049,40 +2243,31 @@ impl Qwen38GpuEngine {
             .flat_map(|ple| &ple.shards)
             .map(|s| s.bytes(&engine.sharded_mmap))
             .sum();
-        let engram_policy = EngramPolicy::choose(
+        let (free_vram_before_engram, _) = engine.ctx.mem_info()?;
+        let headroom_bytes = EngramPolicy::parse_headroom_bytes(
+            std::env::var("LEANSONIC_Q38_ENGRAM_HEADROOM_GIB")
+                .ok()
+                .as_deref(),
+        );
+        let vram_reserve_bytes = EngramPolicy::parse_vram_reserve_bytes(
+            std::env::var("LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB")
+                .ok()
+                .as_deref(),
+        );
+        let engram_policy = EngramPolicy::choose_tiered(
             std::env::var("LEANSONIC_Q38_ENGRAM").ok().as_deref(),
+            headroom_bytes,
             engram_bytes,
+            free_vram_before_engram,
+            vram_reserve_bytes,
             available_host_ram_bytes(),
         );
-        if engram_policy == EngramPolicy::Resident {
-            let t_copy = Instant::now();
-            let Qwen38GpuEngine {
-                layers,
-                sharded_mmap,
-                ..
-            } = &mut engine;
-            let mut entries: Vec<&mut EngramBytes> = Vec::new();
-            for shard in layers
-                .iter_mut()
-                .filter_map(|layer| layer.ple.as_mut())
-                .flat_map(|ple| ple.shards.iter_mut())
-            {
-                shard.push_entries(&mut entries);
-            }
-            let threads = std::thread::available_parallelism()
-                .map_or(4, usize::from)
-                .min(16);
-            make_resident(sharded_mmap, &mut entries, threads);
-            eprintln!(
-                "[Qwen38GpuEngine] Engram copied to host memory in {:.2}s (LEANSONIC_Q38_ENGRAM=mmap keeps the file mapping)",
-                t_copy.elapsed().as_secs_f64()
-            );
-        }
-        let engram_kind = if engram_policy == EngramPolicy::Resident {
-            "Resident"
-        } else {
-            "Async"
-        };
+        let engram_kind = engine.init_engram_tiering(engram_policy, vram_reserve_bytes)?;
+
+        // Capture CUDA graphs AFTER `init_engram_tiering` so `decode_graph` and `prefill_graph`
+        // natively capture `ple_stream` fork-join + `q38_engram_gather_gpu` behind Layer 0!
+        engine.rebuild_graphs_if_enabled()?;
+
         let engram_gib = engram_bytes as f64 / (1u64 << 30) as f64;
         let load_s = t0.elapsed().as_secs_f64();
         eprintln!(
@@ -2103,6 +2288,162 @@ impl Qwen38GpuEngine {
         );
 
         Ok(engine)
+    }
+
+    fn init_engram_tiering(
+        &mut self,
+        policy: EngramPolicy,
+        vram_reserve_bytes: usize,
+    ) -> Result<String, String> {
+        let Some(ple) = self.layers.get_mut(1).and_then(|ly| ly.ple.as_mut()) else {
+            return Ok("None".into());
+        };
+        let threads = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(16);
+
+        if policy == EngramPolicy::Mapped {
+            return Ok("Mmap".into());
+        }
+        if policy == EngramPolicy::Resident {
+            let t_copy = Instant::now();
+            let mut entries: Vec<&mut EngramBytes> = Vec::new();
+            for shard in &mut ple.shards {
+                shard.push_entries(&mut entries);
+            }
+            make_resident(&self.sharded_mmap, &mut entries, threads);
+            eprintln!(
+                "[Qwen38GpuEngine] Engram locked/resident in host RAM in {:.2}s",
+                t_copy.elapsed().as_secs_f64()
+            );
+            return Ok("Resident".into());
+        }
+
+        let t_copy = Instant::now();
+        let (free_vram, _) = self.ctx.mem_info()?;
+        let mut rem_vram = if policy == EngramPolicy::Vram {
+            free_vram.saturating_sub(512 << 20)
+        } else {
+            free_vram.saturating_sub(vram_reserve_bytes)
+        };
+
+        // Round-robin `1` shard per Engram head (`s = (i % 16) * 8 + (i / 16)`) so leftover VRAM
+        // distributes cache hits evenly across all 16 bigram/trigram heads.
+        let mut vram_shards = 0usize;
+        for i in 0..ple.shards.len() {
+            let s = (i % 16) * 8 + (i / 16);
+            if s >= ple.shards.len() {
+                continue;
+            }
+            let sz = ple.shards[s].bytes(&self.sharded_mmap);
+            if sz <= rem_vram && ple.shards[s].upload_to_vram(&self.ctx, &self.sharded_mmap)? {
+                rem_vram = rem_vram.saturating_sub(sz);
+                vram_shards += 1;
+            }
+        }
+
+        let mut remaining_entries: Vec<&mut EngramBytes> = Vec::new();
+        for shard in &mut ple.shards {
+            if !shard.is_vram() {
+                shard.push_entries(&mut remaining_entries);
+            }
+        }
+        if !remaining_entries.is_empty() {
+            make_pinned(
+                &self.ctx,
+                &self.sharded_mmap,
+                &mut remaining_entries,
+                threads,
+            );
+        }
+
+        let pinned_shards = ple.shards.iter().filter(|s| s.is_pinned()).count();
+        let mut dict_pool: Vec<u8> = Vec::new();
+        let mut descs: Vec<Q38ShardGpuDesc> = Vec::with_capacity(ple.shards.len());
+        let mut all_mapped_to_gpu = true;
+        for shard in &ple.shards {
+            if let Some(d) = shard.build_gpu_desc(
+                &self.sharded_mmap,
+                Q38_PLE_SHARD_ROWS as usize,
+                &mut dict_pool,
+            )? {
+                descs.push(d);
+            } else {
+                all_mapped_to_gpu = false;
+                break;
+            }
+        }
+
+        if all_mapped_to_gpu {
+            let meta = Q38PleMetaGpu {
+                multipliers: [
+                    ple.multipliers[0],
+                    ple.multipliers[1],
+                    ple.multipliers[2],
+                    0,
+                ],
+                head_sizes: ple.head_sizes,
+                head_offsets: ple.head_offsets,
+                shard_rows: Q38_PLE_SHARD_ROWS,
+                num_shards: ple.shards.len() as u32,
+                _pad: 0,
+            };
+            let gpu_engram = GpuEngramEngine::new(
+                &self.ctx,
+                prefill::MAX_PROMPT_ROWS,
+                &meta,
+                descs,
+                &dict_pool,
+                vram_shards,
+                pinned_shards,
+            )?;
+            eprintln!(
+                "[Qwen38GpuEngine] Engram GPU gather active in {:.2}s ({}/{} VRAM + {}/{} HostPinned, dict={:.1}KiB VRAM, 0B SSD)",
+                t_copy.elapsed().as_secs_f64(),
+                vram_shards,
+                ple.shards.len(),
+                pinned_shards,
+                ple.shards.len(),
+                (dict_pool.len() as f64) / 1024.0,
+            );
+            self.engram_gpu = Some(gpu_engram);
+            Ok(format!(
+                "GPU({vram_shards}/{}VRAM+{pinned_shards}Pinned)",
+                ple.shards.len()
+            ))
+        } else {
+            eprintln!(
+                "[Qwen38GpuEngine] Engram partially resident in {:.2}s ({vram_shards} VRAM + {pinned_shards} Pinned; host fallback active)",
+                t_copy.elapsed().as_secs_f64()
+            );
+            Ok("Resident".into())
+        }
+    }
+
+    fn demote_one_vram_engram_shard(&mut self) -> Result<bool, String> {
+        let Some(eg) = self.engram_gpu.as_mut() else {
+            return Ok(false);
+        };
+        if eg.vram_shards == 0 {
+            return Ok(false);
+        }
+        let Some(ple) = self.layers.get_mut(1).and_then(|ly| ly.ple.as_mut()) else {
+            return Ok(false);
+        };
+        let Some(idx) = ple.shards.iter().rposition(|s| s.is_vram()) else {
+            return Ok(false);
+        };
+        if !ple.shards[idx].demote_vram_to_pinned(
+            &self.ctx,
+            &self.sharded_mmap,
+            &mut eg.host_descs[idx],
+        )? {
+            return Ok(false);
+        }
+        eg.vram_shards -= 1;
+        eg.pinned_shards += 1;
+        eg.refresh_descs()?;
+        Ok(true)
     }
 
     fn rebuild_graphs_if_enabled(&mut self) -> Result<(), String> {
@@ -2137,6 +2478,9 @@ impl Qwen38GpuEngine {
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;
         self.ctx.sync_h2d()?;
+        if let Some(eg) = &self.engram_gpu {
+            eg.sync_ple_stream()?;
+        }
         self.decode_graph = None;
         self.prefill_graph = None;
 
@@ -2152,6 +2496,12 @@ impl Qwen38GpuEngine {
         // 12 QSA layers × (`1024 B` K + `1024 B` V + `512 B` idx_raw_k + `128 B` idx_block_k) = `32,256 B/tok`
         let extra_vram_needed = delta_tokens * 32_256 + 192 * 1024 * 1024;
         let (mut free_vram, _) = self.ctx.mem_info()?;
+
+        // Reclaim VRAM from cold Engram shards (~1.5 KiB/tok PCIe cost) BEFORE demoting hot
+        // 1.4 GiB MoE expert layers (~25 MiB/tok PCIe cost).
+        while free_vram < extra_vram_needed && self.demote_one_vram_engram_shard()? {
+            (free_vram, _) = self.ctx.mem_info()?;
+        }
 
         while free_vram < extra_vram_needed && self.resident_expert_layers > 0 {
             let Some(demote_idx) = self
@@ -2264,6 +2614,10 @@ impl Qwen38GpuEngine {
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;
         self.ctx.sync_h2d()?;
+        if let Some(eg) = &mut self.engram_gpu {
+            eg.sync_ple_stream()?;
+            eg.batch_seq = 0;
+        }
         self.host_pos = 0;
         self.ple_prev2 = Q38_PLE_EOS_ID;
         self.ple_prev1 = Q38_PLE_EOS_ID;
@@ -2939,17 +3293,8 @@ impl Qwen38GpuEngine {
         }
     }
 
-    fn decode_ple_into_ring_slot(
-        &mut self,
-        tok: u32,
-        ring_slot: usize,
-    ) -> Result<*const u8, String> {
-        assert!(ring_slot < PLE_RING_SLOTS);
-        let dst = unsafe { self.ple_stage_ring.host_ptr.add(ring_slot * Q38_D * 4) };
-        self.decode_ple_at(tok, dst)
-    }
-
-    fn decode_ple_at(&mut self, tok: u32, slot_ptr: *mut u8) -> Result<*const u8, String> {
+    #[inline]
+    fn advance_ple_trigram(&mut self, tok: u32) -> (i64, i64, i64) {
         let s0 = tok as i64;
         let s1 = self.ple_prev1;
         let s2 = self.ple_prev2;
@@ -2960,6 +3305,68 @@ impl Qwen38GpuEngine {
             self.ple_prev2 = self.ple_prev1;
             self.ple_prev1 = s0;
         }
+        (s0, s1, s2)
+    }
+
+    fn stage_compact16_ple_into_ring_slot(
+        &mut self,
+        tok: u32,
+        ring_slot: usize,
+    ) -> Result<*const u8, String> {
+        let (s0, s1, s2) = self.advance_ple_trigram(tok);
+        let ple = self.layers[1]
+            .ple
+            .as_ref()
+            .expect("layer 1 must carry PLE metadata");
+        let m = ple.multipliers;
+        let slot_ptr = unsafe {
+            self.ple_stage_ring
+                .host_ptr
+                .add(ring_slot * COMPACT16_PLE_BYTES)
+        };
+
+        for h in 0..16usize {
+            let mixed = if h < 8 {
+                s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
+            } else {
+                s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2])
+            };
+            let gid = mixed.rem_euclid(ple.head_sizes[h]) + ple.head_offsets[h];
+            let shard_idx = (gid / Q38_PLE_SHARD_ROWS) as usize;
+            let row_idx = (gid % Q38_PLE_SHARD_ROWS) as usize;
+            let (w_row, scales, biases) = ple.shards[shard_idx].row(&self.sharded_mmap, row_idx)?;
+            unsafe {
+                let head_dst = slot_ptr.add(h * 112);
+                core::ptr::copy_nonoverlapping(w_row.as_ptr(), head_dst, 80);
+                for g in 0..5usize {
+                    core::ptr::copy_nonoverlapping(
+                        scales[g].to_le_bytes().as_ptr(),
+                        head_dst.add(80 + 2 * g),
+                        2,
+                    );
+                    core::ptr::copy_nonoverlapping(
+                        biases[g].to_le_bytes().as_ptr(),
+                        head_dst.add(90 + 2 * g),
+                        2,
+                    );
+                }
+            }
+        }
+        Ok(slot_ptr.cast_const())
+    }
+
+    fn decode_ple_into_ring_slot(
+        &mut self,
+        tok: u32,
+        ring_slot: usize,
+    ) -> Result<*const u8, String> {
+        assert!(ring_slot < PLE_RING_SLOTS);
+        let slot_ptr = unsafe { self.ple_stage_ring.host_ptr.add(ring_slot * Q38_D * 4) };
+        self.decode_ple_at(tok, slot_ptr)
+    }
+
+    fn decode_ple_at(&mut self, tok: u32, slot_ptr: *mut u8) -> Result<*const u8, String> {
+        let (s0, s1, s2) = self.advance_ple_trigram(tok);
 
         let ple = self.layers[1]
             .ple
@@ -3282,6 +3689,22 @@ impl Qwen38GpuEngine {
         compute_logits: bool,
         wait_ple_event_at_layer1: bool,
     ) -> Result<(), String> {
+        let all_vram_engram = self
+            .engram_gpu
+            .as_ref()
+            .is_some_and(|eg| eg.all_shards_in_vram());
+        if all_vram_engram {
+            let eg = self.engram_gpu.as_ref().unwrap();
+            eg.launch_gather(
+                stream,
+                self.pdl,
+                true,
+                self.d_token_in.ptr,
+                1,
+                self.d_ple_emb.ptr,
+            )?;
+        }
+
         {
             let (mut ew, mut esc, mut ebi, mut tin, mut dhc) = (
                 self.embed.w.dev_ptr,
@@ -3304,7 +3727,7 @@ impl Qwen38GpuEngine {
         for l_idx in 0..Q38_LAYERS {
             let layer = &self.layers[l_idx];
             if let Some(ple) = &layer.ple {
-                if wait_ple_event_at_layer1 {
+                if wait_ple_event_at_layer1 && !all_vram_engram {
                     unsafe {
                         check_cu(
                             (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
@@ -3990,6 +4413,32 @@ impl Qwen38GpuEngine {
         let b_u32 = b_count as u32;
         let mut bc = b_count as i32;
         let is_small_verify = b_count <= Q38_MAX_VERIFY_BATCH;
+        if let Some(eg) = &self.engram_gpu {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuEventRecord)(eg.fork_event, stream),
+                    "cuEventRecord(ple_fork batch)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuStreamWaitEvent)(eg.ple_stream, eg.fork_event, 0),
+                    "cuStreamWaitEvent(ple_fork batch)",
+                )?;
+            }
+            eg.launch_gather(
+                eg.ple_stream,
+                self.pdl,
+                false,
+                eg.d_b_trigrams.ptr,
+                b_count,
+                bb.d_b_ple_emb.ptr,
+            )?;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuEventRecord)(self.ple_ready_event, eg.ple_stream),
+                    "cuEventRecord(ple_ready batch)",
+                )?;
+            }
+        }
         {
             let (mut ew, mut esc, mut ebi, mut tin, mut dhc) = (
                 self.embed.w.dev_ptr,
@@ -4013,6 +4462,14 @@ impl Qwen38GpuEngine {
         for l_idx in 0..Q38_LAYERS {
             let layer = &self.layers[l_idx];
             if let Some(ple) = &layer.ple {
+                if self.engram_gpu.is_some() {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
+                            "cuStreamWaitEvent(ple_ready batch)",
+                        )?;
+                    }
+                }
                 self.launch_dense_projection(
                     stream,
                     &ple.kv_proj,
@@ -4480,34 +4937,147 @@ impl Qwen38GpuEngine {
     ) -> Result<Vec<u32>, String> {
         let b_count = tokens.len();
         let wide = b_count > Q38_MAX_BATCH;
-        let (embedding_host, token_host) = if wide {
-            let w = self
-                .wide_prefill
-                .as_ref()
-                .ok_or("missing wide prompt buffers")?;
-            if b_count > w.rows || mode == BatchLogitMode::AllVerifyLogits {
-                return Err("invalid wide prompt extent".into());
-            }
-            (w.embeddings.host_ptr, w.tokens.host_ptr)
-        } else {
-            (self.ple_stage_ring.host_ptr, self.tok_stage_ring.host_ptr)
-        };
+        if wide
+            && (self.wide_prefill.as_ref().is_none_or(|w| b_count > w.rows)
+                || mode == BatchLogitMode::AllVerifyLogits)
+        {
+            return Err("invalid wide prompt extent".into());
+        }
         assert!(b_count > 0);
         let pos0 = self.host_pos;
-
-        // Decode `b_count` PLE rows into slots `0..b_count` of `ple_stage_ring` (syncing first if previous chunk was async).
-        self.ctx.sync_compute()?;
+        let stream = self.ctx.compute_stream;
         let mut tails = [(Q38_PLE_EOS_ID, Q38_PLE_EOS_ID); Q38_MAX_VERIFY_BATCH];
-        for (idx, &tok) in tokens.iter().enumerate() {
-            let _ = self.decode_ple_at(tok, unsafe { embedding_host.add(idx * Q38_D * 4) })?;
-            if idx < Q38_MAX_VERIFY_BATCH {
-                tails[idx] = (self.ple_prev2, self.ple_prev1);
+
+        if self.engram_gpu.is_some() {
+            let seq = self.engram_gpu.as_ref().unwrap().batch_seq;
+            if seq > 0 && seq.is_multiple_of(PLE_BATCH_RING_SLOTS) {
+                self.ctx.sync_compute()?;
             }
-            let tok_ptr = unsafe { token_host.add(idx * 4) };
+            let slot = seq % PLE_BATCH_RING_SLOTS;
+            let tri_host_base = unsafe {
+                self.engram_gpu
+                    .as_ref()
+                    .unwrap()
+                    .batch_trigram_ring
+                    .host_ptr
+                    .add(slot * prefill::MAX_PROMPT_ROWS * 16)
+            };
+            let tok_host_base = unsafe {
+                self.engram_gpu
+                    .as_ref()
+                    .unwrap()
+                    .batch_tok_ring
+                    .host_ptr
+                    .add(slot * prefill::MAX_PROMPT_ROWS * 4)
+            };
+            for (idx, &tok) in tokens.iter().enumerate() {
+                let (s0, s1, s2) = self.advance_ple_trigram(tok);
+                if idx < Q38_MAX_VERIFY_BATCH {
+                    tails[idx] = (self.ple_prev2, self.ple_prev1);
+                }
+                let tri_i32 = [tok as i32, s0 as i32, s1 as i32, s2 as i32];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        tri_i32.as_ptr().cast::<u8>(),
+                        tri_host_base.add(idx * 16),
+                        16,
+                    );
+                    core::ptr::copy_nonoverlapping(
+                        (tok as i32).to_le_bytes().as_ptr(),
+                        tok_host_base.add(idx * 4),
+                        4,
+                    );
+                }
+            }
+            let d_b_tri_ptr = self.engram_gpu.as_ref().unwrap().d_b_trigrams.ptr;
+            self.engram_gpu.as_mut().unwrap().batch_seq = seq + 1;
+            let bb = self.prefill_batch_buffers(wide);
             unsafe {
-                core::ptr::copy_nonoverlapping((tok as i32).to_le_bytes().as_ptr(), tok_ptr, 4);
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        d_b_tri_ptr,
+                        tri_host_base.cast(),
+                        b_count * 16,
+                        stream,
+                    ),
+                    "HtoD(d_b_trigrams)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        bb.d_b_tokens.ptr,
+                        tok_host_base.cast(),
+                        b_count * 4,
+                        stream,
+                    ),
+                    "HtoD(d_b_tokens)",
+                )?;
+            }
+        } else {
+            // Mapped/resident fallback stages decoded rows in pinned host memory.
+            self.ctx.sync_compute()?;
+            let (embedding_host, token_host, token_stride) = if wide {
+                let (emb, tok) = self
+                    .wide_prefill
+                    .as_ref()
+                    .unwrap()
+                    .host_staging
+                    .as_ref()
+                    .expect("host Engram staging");
+                (emb.host_ptr, tok.host_ptr, 4)
+            } else {
+                (
+                    self.ple_stage_ring.host_ptr,
+                    self.tok_stage_ring.host_ptr,
+                    16,
+                )
+            };
+            for (idx, &tok) in tokens.iter().enumerate() {
+                let _ = self.decode_ple_at(tok, unsafe { embedding_host.add(idx * Q38_D * 4) })?;
+                if idx < Q38_MAX_VERIFY_BATCH {
+                    tails[idx] = (self.ple_prev2, self.ple_prev1);
+                }
+                let tok_ptr = unsafe { token_host.add(idx * token_stride) };
+                unsafe {
+                    core::ptr::copy_nonoverlapping((tok as i32).to_le_bytes().as_ptr(), tok_ptr, 4);
+                }
+            }
+            let bb = self.prefill_batch_buffers(wide);
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        bb.d_b_ple_emb.ptr,
+                        embedding_host.cast(),
+                        b_count * Q38_D * 4,
+                        stream,
+                    ),
+                    "HtoD(d_b_ple_emb)",
+                )?;
+                if wide {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            bb.d_b_tokens.ptr,
+                            token_host.cast(),
+                            b_count * 4,
+                            stream,
+                        ),
+                        "HtoD(wide tokens)",
+                    )?;
+                } else {
+                    for idx in 0..b_count {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                bb.d_b_tokens.ptr + (idx * 4) as u64,
+                                token_host.add(idx * token_stride).cast(),
+                                4,
+                                stream,
+                            ),
+                            "HtoD(d_b_tokens fallback)",
+                        )?;
+                    }
+                }
             }
         }
+
         if mode == BatchLogitMode::AllVerifyLogits {
             if let Some(ckpt) = self.verify_ckpt.as_mut() {
                 ckpt.last_pos0 = pos0;
@@ -4516,32 +5086,7 @@ impl Qwen38GpuEngine {
             }
         }
 
-        let stream = self.ctx.compute_stream;
-        let bb = if wide {
-            &self.wide_prefill.as_ref().unwrap().batch
-        } else {
-            self.batch_bufs.as_ref().expect("batch_bufs initialized")
-        };
-        unsafe {
-            check_cu(
-                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                    bb.d_b_ple_emb.ptr,
-                    embedding_host.cast(),
-                    b_count * Q38_D * 4,
-                    stream,
-                ),
-                "HtoD(d_b_ple_emb)",
-            )?;
-            check_cu(
-                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                    bb.d_b_tokens.ptr,
-                    token_host.cast(),
-                    b_count * 4,
-                    stream,
-                ),
-                "HtoD(d_b_tokens)",
-            )?;
-        }
+        let bb = self.prefill_batch_buffers(wide);
 
         let ckpt_ref = if mode == BatchLogitMode::AllVerifyLogits {
             self.verify_ckpt.as_ref()
@@ -4668,37 +5213,148 @@ impl Qwen38GpuEngine {
 
     fn forward_token_internal(&mut self, tok: u32, compute_logits: bool) -> Result<u32, String> {
         let ring_slot = self.host_pos % PLE_RING_SLOTS;
-        let ple_src = self.decode_ple_into_ring_slot(tok, ring_slot)?;
-        let tok_slot_ptr = unsafe { self.tok_stage_ring.host_ptr.add(ring_slot * 4) };
-        unsafe {
-            core::ptr::copy_nonoverlapping((tok as i32).to_le_bytes().as_ptr(), tok_slot_ptr, 4);
-        }
-
+        let tok_slot_ptr = unsafe { self.tok_stage_ring.host_ptr.add(ring_slot * 16) };
         let stream = self.ctx.compute_stream;
         let can_use_graph = self.enable_cuda_graph
             && self.compact_expert_layers == 0
             && (self.host_pos + 1) <= 2051
             && self.decode_graph.is_some();
 
-        if can_use_graph {
-            if compute_logits {
+        let all_vram_engram = self
+            .engram_gpu
+            .as_ref()
+            .is_some_and(|eg| eg.all_shards_in_vram());
+
+        if all_vram_engram {
+            let (s0, s1, s2) = self.advance_ple_trigram(tok);
+            let tri_i32 = [tok as i32, s0 as i32, s1 as i32, s2 as i32];
+            unsafe {
+                core::ptr::copy_nonoverlapping(tri_i32.as_ptr().cast::<u8>(), tok_slot_ptr, 16);
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        self.d_token_in.ptr,
+                        tok_slot_ptr.cast(),
+                        16,
+                        stream,
+                    ),
+                    "HtoD(token_and_trigram_in)",
+                )?;
+            }
+            if can_use_graph {
+                if compute_logits {
+                    self.decode_graph.as_ref().unwrap().replay()?;
+                } else {
+                    self.prefill_graph.as_ref().unwrap().replay()?;
+                }
+            } else {
+                self.enqueue_all_48_layers(stream, compute_logits, false)?;
+            }
+        } else if self.engram_gpu.is_some() {
+            // Host Pinned / Hybrid (`B = 1`): stage `1.75 KiB` (`5.71x` < `10.24 KiB`) raw Q4+BF16
+            // rows on CPU (0 FP32 ops, 0 `27.6 GiB` GPU IOMMU walks!) and unpack in VRAM on `ple_stream`.
+            let compact_src = self.stage_compact16_ple_into_ring_slot(tok, ring_slot)?;
+            let eg = self.engram_gpu.as_ref().unwrap();
+            let d_compact_ptr = eg.d_single_compact16.ptr;
+            let ple_stream = eg.ple_stream;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (tok as i32).to_le_bytes().as_ptr(),
+                    tok_slot_ptr,
+                    4,
+                );
+            }
+            if can_use_graph {
+                if compute_logits {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                d_compact_ptr,
+                                compact_src.cast(),
+                                COMPACT16_PLE_BYTES,
+                                ple_stream,
+                            ),
+                            "HtoD(compact16 ple_stream)",
+                        )?;
+                    }
+                    eg.launch_unpack_compact16(
+                        ple_stream,
+                        self.pdl,
+                        d_compact_ptr,
+                        self.d_ple_emb.ptr,
+                    )?;
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuEventRecord)(self.ple_ready_event, ple_stream),
+                            "cuEventRecord(ple_ready compact16)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
+                            "cuStreamWaitEvent(ple_ready compact16)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                self.d_token_in.ptr,
+                                tok_slot_ptr.cast(),
+                                4,
+                                stream,
+                            ),
+                            "HtoD(token_in)",
+                        )?;
+                    }
+                    self.decode_graph.as_ref().unwrap().replay()?;
+                } else {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                d_compact_ptr,
+                                compact_src.cast(),
+                                COMPACT16_PLE_BYTES,
+                                stream,
+                            ),
+                            "HtoD(compact16 prefill)",
+                        )?;
+                    }
+                    eg.launch_unpack_compact16(
+                        stream,
+                        self.pdl,
+                        d_compact_ptr,
+                        self.d_ple_emb.ptr,
+                    )?;
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                self.d_token_in.ptr,
+                                tok_slot_ptr.cast(),
+                                4,
+                                stream,
+                            ),
+                            "HtoD(token_in)",
+                        )?;
+                    }
+                    self.prefill_graph.as_ref().unwrap().replay()?;
+                }
+            } else if compute_logits {
                 unsafe {
                     check_cu(
                         (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                            self.d_ple_emb.ptr,
-                            ple_src.cast(),
-                            Q38_D * 4,
-                            self.ctx.h2d_stream,
+                            d_compact_ptr,
+                            compact_src.cast(),
+                            COMPACT16_PLE_BYTES,
+                            ple_stream,
                         ),
-                        "HtoD(ple_emb h2d)",
+                        "HtoD(compact16 non-graph)",
                     )?;
+                }
+                eg.launch_unpack_compact16(
+                    ple_stream,
+                    self.pdl,
+                    d_compact_ptr,
+                    self.d_ple_emb.ptr,
+                )?;
+                unsafe {
                     check_cu(
-                        (self.ctx.api.cuEventRecord)(self.ple_ready_event, self.ctx.h2d_stream),
-                        "cuEventRecord(ple_ready)",
-                    )?;
-                    check_cu(
-                        (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
-                        "cuStreamWaitEvent(ple_ready)",
+                        (self.ctx.api.cuEventRecord)(self.ple_ready_event, ple_stream),
+                        "cuEventRecord(ple_ready non-graph)",
                     )?;
                     check_cu(
                         (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -4710,7 +5366,122 @@ impl Qwen38GpuEngine {
                         "HtoD(token_in)",
                     )?;
                 }
-                self.decode_graph.as_ref().unwrap().replay()?;
+                self.enqueue_all_48_layers(stream, true, true)?;
+            } else {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            d_compact_ptr,
+                            compact_src.cast(),
+                            COMPACT16_PLE_BYTES,
+                            stream,
+                        ),
+                        "HtoD(compact16 fifo)",
+                    )?;
+                }
+                eg.launch_unpack_compact16(stream, self.pdl, d_compact_ptr, self.d_ple_emb.ptr)?;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            self.d_token_in.ptr,
+                            tok_slot_ptr.cast(),
+                            4,
+                            stream,
+                        ),
+                        "HtoD(token_in)",
+                    )?;
+                }
+                self.enqueue_all_48_layers(stream, false, false)?;
+            }
+        } else {
+            let ple_src = self.decode_ple_into_ring_slot(tok, ring_slot)?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (tok as i32).to_le_bytes().as_ptr(),
+                    tok_slot_ptr,
+                    4,
+                );
+            }
+            if can_use_graph {
+                if compute_logits {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                self.d_ple_emb.ptr,
+                                ple_src.cast(),
+                                Q38_D * 4,
+                                self.ctx.h2d_stream,
+                            ),
+                            "HtoD(ple_emb h2d)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuEventRecord)(self.ple_ready_event, self.ctx.h2d_stream),
+                            "cuEventRecord(ple_ready)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
+                            "cuStreamWaitEvent(ple_ready)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                self.d_token_in.ptr,
+                                tok_slot_ptr.cast(),
+                                4,
+                                stream,
+                            ),
+                            "HtoD(token_in)",
+                        )?;
+                    }
+                    self.decode_graph.as_ref().unwrap().replay()?;
+                } else {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                self.d_ple_emb.ptr,
+                                ple_src.cast(),
+                                Q38_D * 4,
+                                stream,
+                            ),
+                            "HtoD(ple_emb prefill)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                self.d_token_in.ptr,
+                                tok_slot_ptr.cast(),
+                                4,
+                                stream,
+                            ),
+                            "HtoD(token_in)",
+                        )?;
+                    }
+                    self.prefill_graph.as_ref().unwrap().replay()?;
+                }
+            } else if compute_logits {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            self.d_ple_emb.ptr,
+                            ple_src.cast(),
+                            Q38_D * 4,
+                            self.ctx.h2d_stream,
+                        ),
+                        "HtoD(ple_emb)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(self.ple_ready_event, self.ctx.h2d_stream),
+                        "cuEventRecord(ple_ready)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            self.d_token_in.ptr,
+                            tok_slot_ptr.cast(),
+                            4,
+                            stream,
+                        ),
+                        "HtoD(token_in)",
+                    )?;
+                }
+                self.enqueue_all_48_layers(stream, true, true)?;
             } else {
                 unsafe {
                     check_cu(
@@ -4720,7 +5491,7 @@ impl Qwen38GpuEngine {
                             Q38_D * 4,
                             stream,
                         ),
-                        "HtoD(ple_emb prefill)",
+                        "HtoD(ple_emb fifo)",
                     )?;
                     check_cu(
                         (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -4732,56 +5503,8 @@ impl Qwen38GpuEngine {
                         "HtoD(token_in)",
                     )?;
                 }
-                self.prefill_graph.as_ref().unwrap().replay()?;
+                self.enqueue_all_48_layers(stream, false, false)?;
             }
-        } else if compute_logits {
-            unsafe {
-                check_cu(
-                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                        self.d_ple_emb.ptr,
-                        ple_src.cast(),
-                        Q38_D * 4,
-                        self.ctx.h2d_stream,
-                    ),
-                    "HtoD(ple_emb)",
-                )?;
-                check_cu(
-                    (self.ctx.api.cuEventRecord)(self.ple_ready_event, self.ctx.h2d_stream),
-                    "cuEventRecord(ple_ready)",
-                )?;
-                check_cu(
-                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                        self.d_token_in.ptr,
-                        tok_slot_ptr.cast(),
-                        4,
-                        stream,
-                    ),
-                    "HtoD(token_in)",
-                )?;
-            }
-            self.enqueue_all_48_layers(stream, true, true)?;
-        } else {
-            unsafe {
-                check_cu(
-                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                        self.d_ple_emb.ptr,
-                        ple_src.cast(),
-                        Q38_D * 4,
-                        stream,
-                    ),
-                    "HtoD(ple_emb fifo)",
-                )?;
-                check_cu(
-                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                        self.d_token_in.ptr,
-                        tok_slot_ptr.cast(),
-                        4,
-                        stream,
-                    ),
-                    "HtoD(token_in)",
-                )?;
-            }
-            self.enqueue_all_48_layers(stream, false, false)?;
         }
 
         let mut next_tok = 0u32;
@@ -6220,5 +6943,515 @@ mod direct_engram_tests {
         assert!(PleParameter::open(&st, "missing", false).is_err());
         drop(st);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn build_q38tile4_blob(rows: usize, sc_dict: &[u16], bi_dict: &[u16], seed: u64) -> Vec<u8> {
+        assert!(rows > 0 && rows.is_multiple_of(4));
+        let mut out = Vec::from(*b"Q38TILE4");
+        out.extend_from_slice(&(rows as u32).to_le_bytes());
+        out.extend_from_slice(&(sc_dict.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(bi_dict.len() as u16).to_le_bytes());
+        for &w in sc_dict {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &w in bi_dict {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut next_u32 = || -> u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u32
+        };
+        for _tile in 0..(rows / 4) {
+            for _ in 0..320 {
+                out.push((next_u32() & 0xff) as u8);
+            }
+            let pack_codes = |codes: &[usize; 20]| -> [u8; 25] {
+                let mut plane = [0u8; 25];
+                for (i, &c) in codes.iter().enumerate() {
+                    let bit = i * 10;
+                    let off = bit / 8;
+                    let sh = bit % 8;
+                    let cur = u32::from_le_bytes([
+                        plane[off],
+                        plane[off + 1],
+                        *plane.get(off + 2).unwrap_or(&0),
+                        0,
+                    ]) | (((c as u32) & 0x3ff) << sh);
+                    let bytes = cur.to_le_bytes();
+                    plane[off] = bytes[0];
+                    plane[off + 1] = bytes[1];
+                    if off + 2 < 25 {
+                        plane[off + 2] = bytes[2];
+                    }
+                }
+                plane
+            };
+            let sc_codes: [usize; 20] =
+                std::array::from_fn(|_| (next_u32() as usize) % sc_dict.len());
+            let bi_codes: [usize; 20] =
+                std::array::from_fn(|_| (next_u32() as usize) % bi_dict.len());
+            out.extend_from_slice(&pack_codes(&sc_codes));
+            out.extend_from_slice(&pack_codes(&bi_codes));
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    fn run_engram_gpu_0ulp_and_exact_size(fault: bool) -> Result<(), String> {
+        let ctx = CudaContextHandle::init(0)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic-engram-gpu-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+
+        let rows = 8usize; // 2 tiles -> covers both even and odd 370B tile alignments
+        let n_shards = 16usize;
+        // Include normal, negative, zero, and subnormal BF16 words to verify non-FTZ `fma.rn.f32`!
+        let odd_sc_dict = [0x3c00u16, 0xbc00, 0x0001]; // 3 entries -> scale_end % 4 != 0
+        let even_sc_dict = [0x3f80u16, 0xbf80, 0x007f, 0x8001]; // 4 entries -> bias_end % 4 == 0
+        let bi_dict = [0x0000u16, 0x3800, 0xb800, 0x0002, 0x8002];
+
+        let mut raw_blobs: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
+        for s in 0..n_shards {
+            match s % 4 {
+                0 | 1 => {
+                    let sc = if s % 2 == 0 {
+                        &odd_sc_dict[..]
+                    } else {
+                        &even_sc_dict[..]
+                    };
+                    let blob = build_q38tile4_blob(rows, sc, &bi_dict, (s as u64) + 1);
+                    let len = blob.len();
+                    raw_blobs.push((format!("s{s}.q38tile4"), "U8".into(), vec![len], blob));
+                }
+                2 => {
+                    // Raw BF16 `Planes`
+                    let w: Vec<u8> = (0..rows * 80)
+                        .map(|i| ((i * 37 + s * 13) & 0xff) as u8)
+                        .collect();
+                    let mut sc = Vec::with_capacity(rows * 10);
+                    let mut bi = Vec::with_capacity(rows * 10);
+                    for i in 0..(rows * 5) {
+                        sc.extend_from_slice(
+                            &even_sc_dict[(i + s) % even_sc_dict.len()].to_le_bytes(),
+                        );
+                        bi.extend_from_slice(&bi_dict[(i * 3 + s) % bi_dict.len()].to_le_bytes());
+                    }
+                    raw_blobs.push((format!("s{s}.weight"), "U32".into(), vec![rows, 20], w));
+                    raw_blobs.push((format!("s{s}.scales"), "BF16".into(), vec![rows, 5], sc));
+                    raw_blobs.push((format!("s{s}.biases"), "BF16".into(), vec![rows, 5], bi));
+                }
+                _ => {
+                    // `Q38DICT1` `Planes` (both multi-entry `bits > 0` and 1-entry `bits == 0`)
+                    let w: Vec<u8> = (0..rows * 80)
+                        .map(|i| ((i * 53 + s * 7) & 0xff) as u8)
+                        .collect();
+                    let mut raw_sc = Vec::with_capacity(rows * 10);
+                    for i in 0..(rows * 5) {
+                        raw_sc.extend_from_slice(&odd_sc_dict[i % odd_sc_dict.len()].to_le_bytes());
+                    }
+                    let raw_bi: Vec<u8> = [0x3c00u16; 40]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect();
+                    let sc_frame = crate::qwen38_pack::encode(&raw_sc).unwrap();
+                    let bi_frame = crate::qwen38_pack::encode(&raw_bi).unwrap();
+                    raw_blobs.push((format!("s{s}.weight"), "U32".into(), vec![rows, 20], w));
+                    raw_blobs.push((
+                        format!("s{s}.scales.q38dict1"),
+                        "U8".into(),
+                        vec![sc_frame.len()],
+                        sc_frame,
+                    ));
+                    raw_blobs.push((
+                        format!("s{s}.biases.q38dict1"),
+                        "U8".into(),
+                        vec![bi_frame.len()],
+                        bi_frame,
+                    ));
+                }
+            }
+        }
+
+        let mut cur_off = 0usize;
+        let mut header_entries = Vec::new();
+        for (name, dtype, shape, data) in &raw_blobs {
+            let next_off = cur_off + data.len();
+            let shape_str: Vec<String> = shape.iter().map(usize::to_string).collect();
+            header_entries.push(format!(
+                "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{cur_off},{next_off}]}}",
+                shape_str.join(",")
+            ));
+            cur_off = next_off;
+        }
+        let header = format!("{{{}}}", header_entries.join(","));
+        let mut f =
+            std::fs::File::create(dir.join("model.safetensors")).map_err(|e| e.to_string())?;
+        f.write_all(&(header.len() as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        f.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
+        for (_, _, _, data) in &raw_blobs {
+            f.write_all(data).map_err(|e| e.to_string())?;
+        }
+        drop(f);
+
+        let st = ShardedSafeTensors::open_dir(&dir).map_err(|e| e.to_string())?;
+        let mut shards: Vec<PleShard> = Vec::with_capacity(n_shards);
+        for s in 0..n_shards {
+            match s % 4 {
+                0 | 1 => {
+                    shards.push(PleShard::Tiled(engram_tile::TiledShard::open(
+                        &st,
+                        &format!("s{s}.q38tile4"),
+                        rows,
+                    )?));
+                }
+                2 => {
+                    shards.push(PleShard::Planes {
+                        weights: EngramBytes::Mapped(
+                            st.tensor_range(&format!("s{s}.weight")).unwrap(),
+                        ),
+                        scales: PleParameter {
+                            bytes: EngramBytes::Mapped(
+                                st.tensor_range(&format!("s{s}.scales")).unwrap(),
+                            ),
+                            dictionary: false,
+                        },
+                        biases: PleParameter {
+                            bytes: EngramBytes::Mapped(
+                                st.tensor_range(&format!("s{s}.biases")).unwrap(),
+                            ),
+                            dictionary: false,
+                        },
+                    });
+                }
+                _ => {
+                    shards.push(PleShard::Planes {
+                        weights: EngramBytes::Mapped(
+                            st.tensor_range(&format!("s{s}.weight")).unwrap(),
+                        ),
+                        scales: PleParameter {
+                            bytes: EngramBytes::Mapped(
+                                st.tensor_range(&format!("s{s}.scales.q38dict1")).unwrap(),
+                            ),
+                            dictionary: true,
+                        },
+                        biases: PleParameter {
+                            bytes: EngramBytes::Mapped(
+                                st.tensor_range(&format!("s{s}.biases.q38dict1")).unwrap(),
+                            ),
+                            dictionary: true,
+                        },
+                    });
+                }
+            }
+        }
+
+        // Place even shards in VRAM and odd shards in CUDA Pinned Host RAM (`DEVICEMAP`).
+        for (s, shard) in shards.iter_mut().enumerate() {
+            if s % 2 == 0 {
+                assert!(shard.upload_to_vram(&ctx, &st)?);
+            }
+        }
+        let mut rem_entries: Vec<&mut EngramBytes> = Vec::new();
+        for shard in &mut shards {
+            if !shard.is_vram() {
+                shard.push_entries(&mut rem_entries);
+            }
+        }
+        make_pinned(&ctx, &st, &mut rem_entries, 4);
+
+        let mut dict_pool = Vec::new();
+        let mut descs = Vec::with_capacity(n_shards);
+        for shard in &shards {
+            descs.push(shard.build_gpu_desc(&st, rows, &mut dict_pool)?.unwrap());
+        }
+
+        // Planted-Fault Red Control: shrink shard 0's exact-size VRAM buffer by 80 bytes and query its last row!
+        let mut undersized_guard: Option<DeviceBuf> = None;
+        if fault {
+            let full_bytes = shards[0].bytes(&st);
+            let short = DeviceBuf::from_host_bytes(
+                &ctx,
+                &st.get("s0.q38tile4").unwrap().data[..full_bytes - 80],
+            )?;
+            descs[0].w_ptr = short.ptr;
+            undersized_guard = Some(short);
+        }
+
+        let multipliers = [
+            -6_364_136_223_846_793_005i64,
+            1_442_695_040_888_963_407,
+            -2_266_404_186_210_603_139,
+        ];
+        let head_sizes: [i64; 16] = std::array::from_fn(|_| rows as i64);
+        let head_offsets: [i64; 16] = std::array::from_fn(|h| (h * rows) as i64);
+        let meta = Q38PleMetaGpu {
+            multipliers: [
+                if fault { 0 } else { multipliers[0] },
+                if fault { 0 } else { multipliers[1] },
+                if fault { 0 } else { multipliers[2] },
+                0,
+            ],
+            head_sizes,
+            head_offsets: if fault {
+                let mut offs = head_offsets;
+                offs[0] = (rows - 1) as i64; // Deterministically hits the missing 80B tail of shard 0!
+                offs
+            } else {
+                head_offsets
+            },
+            shard_rows: rows as i64,
+            num_shards: n_shards as u32,
+            _pad: 0,
+        };
+
+        let tokens: [u32; 8] = [
+            17,
+            999,
+            Q38_PLE_EOS_ID as u32,
+            42,
+            0,
+            Q38_PLE_EOS_ID as u32,
+            Q38_PLE_EOS_ID as u32,
+            123_456,
+        ];
+        let b_count = tokens.len();
+        let mut eg = GpuEngramEngine::new(&ctx, b_count, &meta, descs, &dict_pool, 8, 8)?;
+
+        let mut p2 = Q38_PLE_EOS_ID;
+        let mut p1 = Q38_PLE_EOS_ID;
+        let mut host_tri_bytes = Vec::with_capacity(b_count * 16);
+        let mut cpu_ref = vec![0.0f32; b_count * Q38_D];
+
+        for (b, &tok) in tokens.iter().enumerate() {
+            let s0 = tok as i64;
+            let s1 = p1;
+            let s2 = p2;
+            if s0 == Q38_PLE_EOS_ID {
+                p2 = Q38_PLE_EOS_ID;
+                p1 = Q38_PLE_EOS_ID;
+            } else {
+                p2 = p1;
+                p1 = s0;
+            }
+            for v in [tok as i32, s0 as i32, s1 as i32, s2 as i32] {
+                host_tri_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            if !fault {
+                for h in 0..16usize {
+                    let mixed = if h < 8 {
+                        s0.wrapping_mul(multipliers[0]) ^ s1.wrapping_mul(multipliers[1])
+                    } else {
+                        s0.wrapping_mul(multipliers[0])
+                            ^ s1.wrapping_mul(multipliers[1])
+                            ^ s2.wrapping_mul(multipliers[2])
+                    };
+                    let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
+                    let s_idx = (gid / (rows as i64)) as usize;
+                    let r_idx = (gid % (rows as i64)) as usize;
+                    let (w_row, scales, biases) = match &shards[s_idx] {
+                        PleShard::Tiled(ts) => ts.row(&st, r_idx)?,
+                        PleShard::Planes {
+                            weights,
+                            scales,
+                            biases,
+                        } => {
+                            let w = weights.get(&st).as_chunks::<80>().0.get(r_idx).unwrap();
+                            let decode_p = |p: &PleParameter| -> [u16; 5] {
+                                let d = p.bytes.get(&st);
+                                if p.dictionary {
+                                    let f = crate::qwen38_pack::Frame::open(d, rows * 5).unwrap();
+                                    std::array::from_fn(|g| f.word(r_idx * 5 + g).unwrap())
+                                } else {
+                                    let c = d.as_chunks::<10>().0.get(r_idx).unwrap();
+                                    std::array::from_fn(|g| {
+                                        u16::from_le_bytes([c[2 * g], c[2 * g + 1]])
+                                    })
+                                }
+                            };
+                            (w, decode_p(scales), decode_p(biases))
+                        }
+                    };
+                    let out_h = &mut cpu_ref[b * Q38_D + h * 160..b * Q38_D + (h + 1) * 160];
+                    for g in 0..5usize {
+                        let sc = bf16_to_f32(scales[g]);
+                        let bi = bf16_to_f32(biases[g]);
+                        for wi in 0..4usize {
+                            let off = (g * 4 + wi) * 4;
+                            let word = u32::from_le_bytes(w_row[off..off + 4].try_into().unwrap());
+                            let base = g * 32 + wi * 8;
+                            for j in 0..8usize {
+                                let nib = ((word >> (4 * j)) & 0xf) as f32;
+                                out_h[base + j] = nib.mul_add(sc, bi);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let d_tri = DeviceBuf::from_host_bytes(&ctx, &host_tri_bytes)?;
+        let d_out = DeviceBuf::alloc_zeroed(&ctx, b_count * Q38_D * 4)?;
+        unsafe {
+            check_cu(
+                (ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                "sync before engram gather test",
+            )?;
+        }
+        eg.launch_gather(eg.ple_stream, false, false, d_tri.ptr, b_count, d_out.ptr)?;
+        eg.sync_ple_stream()?;
+
+        if !fault {
+            let mut gpu_out = vec![0.0f32; b_count * Q38_D];
+            d_out.copy_to_host_f32(&mut gpu_out)?;
+            for (idx, (&g, &r)) in gpu_out.iter().zip(&cpu_ref).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    r.to_bits(),
+                    "0-ULP mismatch at idx={idx} (tok={}, h={}, ch={}): gpu={g} ({:#010x}) vs cpu={r} ({:#010x})",
+                    idx / Q38_D,
+                    (idx % Q38_D) / 160,
+                    idx % 160,
+                    g.to_bits(),
+                    r.to_bits(),
+                );
+            }
+
+            // Also verify live VRAM -> Pinned demotion preserves 0-ULP bitwise identity!
+            for (s, shard) in shards.iter_mut().enumerate() {
+                if shard.is_vram() {
+                    assert!(shard.demote_vram_to_pinned(&ctx, &st, &mut eg.host_descs[s])?);
+                }
+            }
+            eg.refresh_descs()?;
+            let d_out2 = DeviceBuf::alloc_zeroed(&ctx, b_count * Q38_D * 4)?;
+            eg.launch_gather(eg.ple_stream, true, false, d_tri.ptr, b_count, d_out2.ptr)?;
+            eg.sync_ple_stream()?;
+            let mut gpu_out2 = vec![0.0f32; b_count * Q38_D];
+            d_out2.copy_to_host_f32(&mut gpu_out2)?;
+            for (idx, (&g, &r)) in gpu_out2.iter().zip(&cpu_ref).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    r.to_bits(),
+                    "post-demotion 0-ULP mismatch at idx={idx}"
+                );
+            }
+        }
+
+        drop(undersized_guard);
+        drop(eg);
+        drop(shards);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires an sm_120 CUDA device; run under compute-sanitizer --tool memcheck --padding 65536"]
+    fn exact_size_qwen38_engram_gather_0ulp() -> Result<(), String> {
+        run_engram_gpu_0ulp_and_exact_size(false)?;
+        run_engram_unpack_compact16_0ulp_and_exact_size(false)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "planted fault: memcheck --padding 65536 must report an out-of-bounds access"]
+    fn exact_size_qwen38_engram_red_control() -> Result<(), String> {
+        let _ = run_engram_gpu_0ulp_and_exact_size(true);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "planted fault: memcheck --padding 65536 must report an out-of-bounds access"]
+    fn exact_size_qwen38_engram_unpack_red_control() -> Result<(), String> {
+        let _ = run_engram_unpack_compact16_0ulp_and_exact_size(true);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn run_engram_unpack_compact16_0ulp_and_exact_size(fault: bool) -> Result<(), String> {
+        let ctx = CudaContextHandle::init(0)?;
+        let meta = Q38PleMetaGpu {
+            multipliers: [1, 1, 1, 0],
+            head_sizes: [4; 16],
+            head_offsets: [0; 16],
+            shard_rows: 4,
+            num_shards: 1,
+            _pad: 0,
+        };
+        let eg = GpuEngramEngine::new(
+            &ctx,
+            1,
+            &meta,
+            vec![Q38ShardGpuDesc::default()],
+            &[0u8; 16],
+            0,
+            1,
+        )?;
+        let mut compact = vec![0u8; COMPACT16_PLE_BYTES];
+        let mut cpu_ref = vec![0.0f32; Q38_D];
+        let sample_bf16 = [0x3c00u16, 0xbc00, 0x0001, 0x8002, 0x3f80];
+        for h in 0..16usize {
+            let base = h * 112;
+            for i in 0..80usize {
+                compact[base + i] = ((h * 31 + i * 17) & 0xff) as u8;
+            }
+            let mut sc = [0u16; 5];
+            let mut bi = [0u16; 5];
+            for g in 0..5usize {
+                sc[g] = sample_bf16[(h + g) % 5];
+                bi[g] = sample_bf16[(h * 2 + g + 1) % 5];
+                compact[base + 80 + 2 * g..base + 82 + 2 * g].copy_from_slice(&sc[g].to_le_bytes());
+                compact[base + 90 + 2 * g..base + 92 + 2 * g].copy_from_slice(&bi[g].to_le_bytes());
+                let sc_f = bf16_to_f32(sc[g]);
+                let bi_f = bf16_to_f32(bi[g]);
+                for wi in 0..4usize {
+                    let off = base + (g * 4 + wi) * 4;
+                    let word = u32::from_le_bytes(compact[off..off + 4].try_into().unwrap());
+                    for j in 0..8usize {
+                        let nib = ((word >> (4 * j)) & 0xf) as f32;
+                        cpu_ref[h * 160 + g * 32 + wi * 8 + j] = nib.mul_add(sc_f, bi_f);
+                    }
+                }
+            }
+        }
+        let in_len = if fault {
+            COMPACT16_PLE_BYTES - 32
+        } else {
+            COMPACT16_PLE_BYTES
+        };
+        let d_in = DeviceBuf::from_host_bytes(&ctx, &compact[..in_len])?;
+        let d_out = DeviceBuf::alloc_zeroed(&ctx, Q38_D * 4)?;
+        unsafe {
+            check_cu(
+                (ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                "sync before unpack_compact16",
+            )?;
+        }
+        eg.launch_unpack_compact16(eg.ple_stream, true, d_in.ptr, d_out.ptr)?;
+        eg.sync_ple_stream()?;
+        if !fault {
+            let mut gpu_out = vec![0.0f32; Q38_D];
+            d_out.copy_to_host_f32(&mut gpu_out)?;
+            for (idx, (&g, &r)) in gpu_out.iter().zip(&cpu_ref).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    r.to_bits(),
+                    "unpack_compact16 0-ULP mismatch at {idx}"
+                );
+            }
+        }
+        Ok(())
     }
 }

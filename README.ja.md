@@ -283,10 +283,12 @@ python3 ci/check_lean_axioms.py
 
 ## 謝辞・クレジット
 
-LeanSonic の Qwen3.8 デコード・投機デコードの改良（Issue #297）は、MIT ライセンスの次の2つのオープンソースプロジェクトから学んだ知見をもとに、クリーンルームで再実装したものです。作者の皆さまに感謝します。
+LeanSonic の Qwen3.8 デコード・投機デコード・Layer-0 裏サイドストリーム Engram 非同期オーバーラップ（Issue #297, #298）は、MIT ライセンスの次の2つのオープンソースプロジェクトから学んだ知見をもとに、クリーンルームで再実装したものです。作者の皆さまに感謝します。
 
-- **Basalt** — [`jesdga95/basalt`](https://github.com/jesdga95/basalt)（MIT License, Copyright (c) jesdga95 and contributors）。参考にした知見：Hyper-Connection の融合と半層間の残差畳み込み、複数行の投機検証、2-bit Proxy とコンテキスト行によるドラフトヘッドの絞り込み、`SuffixDrafter` と適応的な `DraftPolicy`。
+- **Basalt** — [`jesdga95/basalt`](https://github.com/jesdga95/basalt)（MIT License, Copyright (c) jesdga95 and contributors）。参考にした知見：Hyper-Connection の融合と半層間の残差畳み込み、複数行の投機検証、2-bit Proxy とコンテキスト行によるドラフトヘッドの絞り込み、Layer-0 裏での PLE/Engram サイドストリームオーバーラップ、`SuffixDrafter` と適応的な `DraftPolicy`。
 - **Strata** — [`Niko1221/Strata`](https://github.com/Niko1221/Strata)（MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors）。参考にした知見：多言語＋コード向けの省語彙 MTP ドラフト語彙、`SuffixDrafter` ＋ `MTP` ＋ `DraftPolicy` のハイブリッド投機デコード設計。
+
+Qwen3.8 の Engram 配置（`LEANSONIC_Q38_ENGRAM=auto` 既定）は「① 空き GPU VRAM → ② CUDA Pinned/Locked 主メモリ（`DEVICEMAP` + `mlock`、OS 安全マージン既定 `6 GiB`: `LEANSONIC_Q38_ENGRAM_HEADROOM_GIB`、VRAM 予約既定 `3584 MiB`: `LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB`）」を優先し、64 GB 以上の主メモリ環境での SSD `mmap` フォールバックを排除しつつ GPU 上で `Q38TILE4` / `Planes` を直接展開します（明示指定: `vram` / `pinned` / `resident` / `mmap`）。
 
 Qwen3.8 の prefill 改良（#296）でも、両プロジェクトのエキスパート処理と Hyper-Connection の設計を参考にしました。
 
