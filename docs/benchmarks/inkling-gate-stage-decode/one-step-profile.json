@@ -1,0 +1,155 @@
+{
+  "kernel_span_us": 7249.939,
+  "kernel_rows": [
+    {
+      "kernel": "ink2_q8_16_2t_gemv_c3072_r1",
+      "calls": 28,
+      "total_us": 1859.075
+    },
+    {
+      "kernel": "ink2_gqa_attn_g1_q8_16_2t_decode",
+      "calls": 28,
+      "total_us": 1662.563
+    },
+    {
+      "kernel": "ink2_q8_dp4a_gemv_c3072_r1",
+      "calls": 20,
+      "total_us": 1305.188
+    },
+    {
+      "kernel": "ink2_gqa_attn_g1_q8_decode",
+      "calls": 20,
+      "total_us": 1296.644
+    },
+    {
+      "kernel": "ink2_moe_nvfp4_dp4a_up_stage_q8_packed_scales",
+      "calls": 44,
+      "total_us": 1052.099
+    },
+    {
+      "kernel": "ink2_moe_nvfp4_dp4a_down_xw_conv_packed_scales",
+      "calls": 44,
+      "total_us": 608.355
+    },
+    {
+      "kernel": "ink2_q8_dp4a_gemv_c2304",
+      "calls": 1,
+      "total_us": 399.489
+    },
+    {
+      "kernel": "ink2_q8_16_2t_qkv3_gemv_r1",
+      "calls": 16,
+      "total_us": 350.112
+    },
+    {
+      "kernel": "ink2_ctrl_down_r4_fast",
+      "calls": 48,
+      "total_us": 267.296
+    },
+    {
+      "kernel": "ink2_q8_16_2t_gemv_c2304_r1",
+      "calls": 12,
+      "total_us": 244.0
+    },
+    {
+      "kernel": "ink2_q8_dp4a_qkv3_gemv_r1",
+      "calls": 12,
+      "total_us": 234.689
+    },
+    {
+      "kernel": "ink2_bf16_gemv",
+      "calls": 48,
+      "total_us": 230.945
+    },
+    {
+      "kernel": "ink2_depth_mix_inv",
+      "calls": 50,
+      "total_us": 209.536
+    },
+    {
+      "kernel": "ink2_ctrl_apply_coalesced_b",
+      "calls": 48,
+      "total_us": 180.832
+    },
+    {
+      "kernel": "ink2_moe_mxfp8_up_situ_packed_scales",
+      "calls": 4,
+      "total_us": 161.889
+    },
+    {
+      "kernel": "ink2_rmsnorm_quant_q8_16_2t_b",
+      "calls": 14,
+      "total_us": 154.944
+    },
+    {
+      "kernel": "ink2_q8_dp4a_gemv_c2304_r1",
+      "calls": 8,
+      "total_us": 151.712
+    },
+    {
+      "kernel": "ink2_router_topk8_par",
+      "calls": 48,
+      "total_us": 141.345
+    },
+    {
+      "kernel": "ink2_rmsnorm_quant_q8_64",
+      "calls": 11,
+      "total_us": 111.201
+    },
+    {
+      "kernel": "ink2_depth_mix_rmsnorm_quant_q8_64_b",
+      "calls": 10,
+      "total_us": 108.512
+    },
+    {
+      "kernel": "ink2_depth_mix_rmsnorm_d_quant_q8_16_b",
+      "calls": 24,
+      "total_us": 107.905
+    },
+    {
+      "kernel": "ink2_depth_mix_rmsnorm_quant_q8_16_2t_b",
+      "calls": 14,
+      "total_us": 104.352
+    },
+    {
+      "kernel": "ink2_moe_mxfp8_down_xw_conv_packed_scales",
+      "calls": 4,
+      "total_us": 93.792
+    },
+    {
+      "kernel": "ink2_prep_qkv_and_cache",
+      "calls": 48,
+      "total_us": 90.624
+    },
+    {
+      "kernel": "ink2_rmsnorm_d_quant_q8_16_b",
+      "calls": 24,
+      "total_us": 84.608
+    },
+    {
+      "kernel": "ink2_short_conv4_save",
+      "calls": 48,
+      "total_us": 68.16
+    },
+    {
+      "kernel": "ink2_short_conv4_kv2",
+      "calls": 48,
+      "total_us": 66.048
+    },
+    {
+      "kernel": "ink2_loop_pass_setup_b",
+      "calls": 3,
+      "total_us": 9.824
+    },
+    {
+      "kernel": "ink2_embed_rmsnorm",
+      "calls": 1,
+      "total_us": 5.345
+    },
+    {
+      "kernel": "ink2_argmax_par_and_inc_pos",
+      "calls": 1,
+      "total_us": 5.248
+    }
+  ]
+}
