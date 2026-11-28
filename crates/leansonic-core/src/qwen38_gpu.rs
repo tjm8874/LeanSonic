@@ -1813,29 +1813,21 @@ impl Qwen38GpuEngine {
             else {
                 break;
             };
-            let old_tier = core::mem::replace(
-                &mut self.layers[demote_idx].switch_mlp,
-                SwitchMlpTier::MmapCompact {
-                    layer_idx: demote_idx,
-                },
-            );
-            if let SwitchMlpTier::Vram { buf, z24 } = old_tier {
-                let pinned = PinnedHostBuf::alloc_uninit(&self.ctx, buf.byte_len)?;
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoH_v2)(
-                            pinned.host_ptr.cast(),
-                            buf.ptr,
-                            buf.byte_len,
-                        ),
-                        "DtoH(demote switch_mlp)",
-                    )?;
+            self.pin_full_expert_layer(demote_idx)?;
+            (free_vram, _) = self.ctx.mem_info()?;
+        }
+        if free_vram < extra_vram_needed {
+            for layer in self.layers.iter_mut().rev() {
+                if let SwitchMlpTier::Mixed(mixed) = &mut layer.switch_mlp {
+                    let moved = mixed.pin_hot_experts(&self.ctx)?;
+                    if moved > 0 {
+                        self.hot_resident_experts -= moved;
+                        (free_vram, _) = self.ctx.mem_info()?;
+                        if free_vram >= extra_vram_needed {
+                            break;
+                        }
+                    }
                 }
-                drop(buf);
-                self.layers[demote_idx].switch_mlp = SwitchMlpTier::HostPinned { buf: pinned, z24 };
-                self.resident_expert_layers -= 1;
-                self.pinned_expert_layers += 1;
-                (free_vram, _) = self.ctx.mem_info()?;
             }
         }
 
@@ -2057,6 +2049,30 @@ impl Qwen38GpuEngine {
         (self.ple_prev2, self.ple_prev1)
     }
 
+    fn pin_full_expert_layer(&mut self, index: usize) -> Result<(), String> {
+        let tier = &mut self.layers[index].switch_mlp;
+        let SwitchMlpTier::Vram { buf, z24 } = tier else {
+            return Err(format!("expert layer {index} is not fully resident"));
+        };
+        let pinned = PinnedHostBuf::alloc_uninit(&self.ctx, buf.byte_len)?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(pinned.host_ptr.cast(), buf.ptr, buf.byte_len),
+                "DtoH(demote full expert layer)",
+            )?;
+        }
+        if z24.is_some() {
+            self.hot_resident_experts -= Q38_EXP;
+        }
+        *tier = SwitchMlpTier::HostPinned {
+            buf: pinned,
+            z24: *z24,
+        };
+        self.resident_expert_layers -= 1;
+        self.pinned_expert_layers += 1;
+        Ok(())
+    }
+
     /// Frees ~`1,425 MiB` of GDDR7 VRAM by demoting one trailing `Vram` expert slab to `HostPinned`,
     /// making room for `language_model.mtp`'s 1-layer MoE slab on `RTX PRO 5000 72GB`.
     pub fn demote_one_expert_layer_for_drafter(&mut self) -> Result<bool, String> {
@@ -2076,25 +2092,7 @@ impl Qwen38GpuEngine {
         self.decode_graph = None;
         self.prefill_graph = None;
 
-        let old_tier = core::mem::replace(
-            &mut self.layers[demote_idx].switch_mlp,
-            SwitchMlpTier::MmapCompact {
-                layer_idx: demote_idx,
-            },
-        );
-        if let SwitchMlpTier::Vram { buf, z24 } = old_tier {
-            let pinned = PinnedHostBuf::alloc_uninit(&self.ctx, buf.byte_len)?;
-            unsafe {
-                check_cu(
-                    (self.ctx.api.cuMemcpyDtoH_v2)(pinned.host_ptr.cast(), buf.ptr, buf.byte_len),
-                    "DtoH(demote layer for MTP)",
-                )?;
-            }
-            drop(buf);
-            self.layers[demote_idx].switch_mlp = SwitchMlpTier::HostPinned { buf: pinned, z24 };
-            self.resident_expert_layers -= 1;
-            self.pinned_expert_layers += 1;
-        }
+        self.pin_full_expert_layer(demote_idx)?;
         if self.enable_cuda_graph && self.compact_expert_layers == 0 {
             self.decode_graph = Some(CapturedGraphExec::capture(&self.ctx, |stream| {
                 self.enqueue_all_48_layers(stream, true, false)
