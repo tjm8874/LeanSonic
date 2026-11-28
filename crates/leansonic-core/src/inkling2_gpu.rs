@@ -1771,7 +1771,18 @@ impl<'a> ExpertMatrix<'a> {
         if on_device {
             match DeviceBuf::alloc_zeroed(ctx, count) {
                 Ok(buf) => {
-                    matrix.for_each_chunk(|offset, bytes| buf.copy_from_host_at(offset, bytes))?;
+                    let copy = |offset, bytes: &[u8]| buf.copy_from_host_at(offset, bytes);
+                    if matches!(
+                        self,
+                        Self::Packed {
+                            coding: ExpertCoding::Nvfp4 | ExpertCoding::Nvfp4Trim,
+                            ..
+                        }
+                    ) {
+                        matrix.stream_context_plane(copy)?;
+                    } else {
+                        matrix.for_each_chunk(copy)?;
+                    }
                     return Ok(TierBuf::Vram(buf));
                 }
                 Err(e) if e.starts_with("CUDA error 2 in `cuMemAlloc_v2`") => {}
