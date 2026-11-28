@@ -130,3 +130,16 @@ The counterbalanced repeat used one binary (`7a47e73`) with baseline and candida
 The earlier default-placement comparison had 24,077 hot experts and different absolute rates. [Counterbalanced request timings, generated IDs and sampled peaks](b4-abba.json.gz)
 
 Using the same fixed 33-token prompt and eight supplied decode IDs in Nsight, summed prefill kernel time fell from 112.96 to 98.05 ms. The old dense projection kernels consumed 33.31 ms; the four-token kernels plus the scalar final head took 18.93 + 0.56 ms. Summed decode kernel time fell from 84.98 to 83.39 ms. The dense projection alone stayed at 26.94 ms in both decode captures. [Per-kernel totals and launch counts](b4-profile.json)
+
+#### Tiled Q8 against the public Basalt run
+
+On the same PRO 5000 72GB, the four prompts, 128 generated tokens, greedy mode, context 256 and streaming timing boundaries match the Basalt v0.5.7 runs above. Each cell spans the four warm per-prompt medians. The tiled cap-45 row combines its two candidate processes by geometric mean for each prompt. These comparisons use measurements from separate sessions and different quantized weights.
+
+| Setting | Prefill tok/s | Decode tok/s | Model bytes | Sampled peak VRAM bytes |
+|---|---:|---:|---:|---:|
+| LeanSonic tiled Q8, default (24,077 hot experts) | 346.72–396.25 | 100.57–107.02 | 105,692,126,511 | 76,055,314,432 |
+| LeanSonic tiled Q8, cap 45 (23,040 hot experts) | 266.00–340.22 | 75.60–97.41 | 105,692,126,511 | 73,033,318,400 |
+| Basalt fixed, UD-Q4_K_XL | 104.05–135.09 | 106.93–134.85 | 115,307,561,176 | 75,608,621,056 |
+| Basalt adaptive, UD-Q4_K_XL | 138.45–139.13 | 138.20–138.81 | 115,307,561,176 | 75,608,621,056 |
+
+On corresponding prompts, default tiled Q8 delivered 2.50–2.85× the adaptive Basalt prefill rate and 22.90–27.23% lower decode throughput. Capping expert placement saved 3,021,996,032 sampled GPU bytes relative to default tiled Q8 and reduced throughput on all four prompts. The BF16 comparisons above also show remaining quality differences. [Default tiled requests](b4-native.json.gz) · [Capped requests](b4-abba.json.gz) · [Basalt requests](full-matched.json.gz)
