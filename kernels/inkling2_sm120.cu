@@ -12304,6 +12304,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void ink2_moe_nvfp4_tc_up_stage_
 // Source and destination contain exactly the same uint4 vectors.
 extern "C" __global__ __launch_bounds__(512, 1) void ink2_pack_nvfp4_gate_stages(
     const uint4* __restrict__ source, uint4* __restrict__ target) {
+    pdl_wait();
     const unsigned stage = blockIdx.x % (kD / 64);
     const unsigned tile = blockIdx.x / (kD / 64);
     const unsigned sr = threadIdx.x / 2;
