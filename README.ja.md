@@ -203,6 +203,7 @@ LEANSONIC_CTX=36864 LEANSONIC_BENCH_DECODE_AT=32768 \
 | `LEANSONIC_BENCH_DECODE_AT=<pos>` | `bench` | Prefill 後にデコード位置を `<pos>` へ移動し、長文脈時の Decode 速度のみを高速測定。 |
 | `LEANSONIC_EVAL_DUMP=<file.f32>` | `bench` | 全語彙 FP32 ロジットをバイナリ出力（`LEANSONIC_EVAL_FORCE=id1,id2,...` と併用し KLD / `0-ULP` 検証に使用）。 |
 | `LEANSONIC_PREFILL_CHUNK=<64..1024>` | Inkling | Batched Prefill のチャンク幅を固定または上限設定。 |
+| `LEANSONIC_GATE_CACHE_MIB=<MiB>` | Inkling | prefill用に並べ替えたNVFP4 gate/up重みに使うVRAMの上限。既定は0で、1層あたり324 MiB。[速度とVRAMの実測値](docs/benchmarks/inkling-gate-stage-cache/README.md) |
 | `LEANSONIC_KV=<fp16\|int8\|int8-all>` | Inkling | KV キャッシュ精度切替（`<= 16.5 GiB` GPU で `> 8K` 文脈時は `int8` が自動選択）。 |
 | `LEANSONIC_DFLASH2_DIR=<dir>` | Inkling `--spec` | 5層 `DFlash 2` ブロック拡散ドラフタのディレクトリを明示指定。 |
 | `LEANSONIC_CUBIN_PATH` / `LEANSONIC_QWEN38_CUBIN_PATH` | Inkling / Qwen3.8 | 実行バイナリ横の `.cubin` 自動探索を上書き指定。 |
