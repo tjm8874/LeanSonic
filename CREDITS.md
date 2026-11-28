@@ -38,6 +38,7 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 | `crates/leansonic-core/src/qwen38_suffix_drafter.rs` — `SuffixDrafter`. It uses pure Rust `std` with no VRAM: hash indices for 8-, 4- and 3-grams over the prompt and history, rejects collisions by comparing tokens, and drafts up to 7 tokens. | Basalt, Strata | Implemented (#297, part C) |
 | `crates/leansonic-core/src/qwen38_suffix_drafter.rs` — `DraftPolicy`. Each cycle it picks the draft source (suffix vs MTP, depth `1..3`) and length to maximise expected tokens per millisecond, using online EMAs of acceptance and measured cycle time. | Basalt, Strata | Implemented (#297, part C) |
 | `crates/leansonic-core/src/qwen38_mtp.rs` — `spec_decode_tokens_auto`, the hybrid suffix + MTP draft/verify loop behind `--spec auto` | Basalt, Strata | Implemented (#297, part C) |
+| Wide prompt projection, grouped Z24 experts and four-stream Hyper-Connection (prefill) | Basalt, Strata | #296 Wave 1 |
 | Fused HC and cross-half residual folding (part A) | Basalt | Not yet implemented |
 | Compact-vocabulary / 2-bit proxy MTP head with context rows (part B) | Basalt, Strata | Not yet implemented |
 | Multi-row Tensor Core verify for `T = 2..8` and fused QSA decode (part D) | Basalt | Not yet implemented |

@@ -4549,3 +4549,7 @@ extern "C" __global__ void q38_embed_q8_hc4(
     }
     pdl_trigger();
 }
+
+#ifndef __CUDACC_RTC__
+#include "qwen38_prefill_sm120.cu"
+#endif

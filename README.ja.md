@@ -287,6 +287,8 @@ LeanSonic の Qwen3.8 デコード・投機デコードの改良（Issue #297）
 - **Basalt** — [`jesdga95/basalt`](https://github.com/jesdga95/basalt)（MIT License, Copyright (c) jesdga95 and contributors）。参考にした知見：Hyper-Connection の融合と半層間の残差畳み込み、複数行の投機検証、2-bit Proxy とコンテキスト行によるドラフトヘッドの絞り込み、`SuffixDrafter` と適応的な `DraftPolicy`。
 - **Strata** — [`Niko1221/Strata`](https://github.com/Niko1221/Strata)（MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors）。参考にした知見：多言語＋コード向けの省語彙 MTP ドラフト語彙、`SuffixDrafter` ＋ `MTP` ＋ `DraftPolicy` のハイブリッド投機デコード設計。
 
+Qwen3.8 の prefill 改良（#296）でも、両プロジェクトのエキスパート処理と Hyper-Connection の設計を参考にしました。
+
 コードはコピーしていません。各プロジェクトがどのサブシステムの着想元になったか、また Lean 4 証明がどこまでをカバーするかは [`CREDITS.md`](./CREDITS.md) に記載しています。
 
 ---

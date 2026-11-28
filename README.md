@@ -328,6 +328,8 @@ LeanSonic's Qwen3.8 decode and speculative-decoding work (Issue #297) is a clean
 - **Basalt** — [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (MIT License, Copyright (c) jesdga95 and contributors). We learned from its fused Hyper-Connection and cross-half residual folding, multi-row speculative verify, 2-bit proxy and context-row draft-head screening, and `SuffixDrafter` with an adaptive `DraftPolicy`.
 - **Strata** — [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors). We learned from its compact multilingual + code MTP draft vocabulary and its hybrid `SuffixDrafter` + `MTP` + `DraftPolicy` speculative-decoding design.
 
+The Qwen3.8 wide prefill path (#296) also draws on the two projects’ grouped expert and Hyper-Connection designs.
+
 No code was copied. [`CREDITS.md`](./CREDITS.md) lists which LeanSonic subsystems each project inspired and what the Lean 4 proofs cover.
 
 ---
