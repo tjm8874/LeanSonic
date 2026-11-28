@@ -162,7 +162,7 @@ leansonic bench \
   --tokens <synth:N | chat:<text> | chat:@prompt.txt | id1,id2,... | @ids.csv> \
   [--gen N] \
   [--repeat R] \
-  [--spec 0..7] \
+  [--spec 0..7|auto] \
   [--no-graph]
 ```
 
@@ -172,7 +172,7 @@ leansonic bench \
 | `-t`, `--tokens <spec>` | *(必須)* | 入力トークン指定（下記4形式に対応）。 |
 | `-g`, `--gen <N>` | `32` | Greedy 生成するトークン数（`0` を指定すると Prefill と先頭ロジット検証のみ実行）。 |
 | `-r`, `--repeat <R>` | `1` | 同一プロセス内で `reset() -> prefill -> decode` を `R` 回反復（`run 0` は初回確保・ウォームアップ、`run >= 1` がウォーム定常速度）。 |
-| `--spec <K>` | `0` | 投機デコード深さ（`0` = Solo Decode、`1..7` = `DFlash 2` / `DSpark` / `Qwen3.8 MTP` による `0-ULP` 検証付き投機デコード）。 |
+| `--spec <K\|auto>` | `0` | 投機デコード深さ（`0` = Solo Decode、`1..7` = `DFlash 2` / `DSpark` / `Qwen3.8 MTP` による `0-ULP` 検証付き投機デコード）。`auto`（Qwen3.8 専用）は検証サイクルごとに、プロンプト・履歴からコピーする重みなしのサフィックス草案（最大7トークン）と深さ `1..3` の MTP 草案のどちらかを、受理率とサイクル時間のオンライン推定で選びます。出力は Solo の貪欲デコードと同じトークン列です。 |
 | `--no-graph` | *(有効)* | CUDA Graph リプレイを無効化（単発デバッグや `nsys` カーネル別プロファイル取得時に使用）。 |
 
 #### `--tokens` の4つの指定形式
@@ -277,6 +277,17 @@ python3 ci/check_lean_axioms.py
 - **`v0.11.0`（`Inkling-2-Mini` 完成版）**: [日本語](./docs/releases/v0.11.0_report.ja.md) | [English](./docs/releases/v0.11.0_report.md) — `16g` 高速パック（`10,222 tok/s` Prefill / `235.9 tok/s` Spec・Spill `0`）＆ `32g` 精度追求パック（`15,057 tok/s` Prefill / `313.9 tok/s` Spec / `mean_kld = 0.002989`）二階層完成
 - **`v1.0.0`（正式版 GA — `Qwen3.8-Flash-Next` & `Inkling-2-Mini` 統合完成）**: [日本語](./docs/releases/v1.0.0_report.ja.md) | [English](./docs/releases/v1.0.0_report.md) — `106 GB` `Qwen3.8-Flash-Next` 完全対応（`48/48` `Z24` VRAM 常駐・`7.9 秒` 起動・`504.4 tok/s` Prefill・`179.6〜200.8 tok/s` VRAM 常駐 `MTP` `--spec 1`・`PRO 4500` `CalibratedMixed` `68.7 tok/s`・Lean 4 `212` 定理）
 - **`v1.1.0`（自律改善バッチ統合版 — `Qwen3.8` 品質・MTP・Engram ＆ `Inkling` 無損失パック強化）**: [日本語](./docs/releases/v1.1.0_report.ja.md) | [English](./docs/releases/v1.1.0_report.md) — 新規 `20` PR 統合：Folded RMSNorm 補正（KL `-55.6%`・コード MTP 受理率 `93.9%` `191.1〜201.9 tok/s`）・Dense `Q8/Q4`（KL `0.02293`）・`Resident Engram`（`2.06 秒` 常駐）・`16K` 動的 `Mixed` KV 退避・`Inkling` Stage-Major Prefill（`+10.3〜11.5%`）・Lean 4 `223` 定理
+
+---
+
+## 謝辞・クレジット
+
+LeanSonic の Qwen3.8 デコード・投機デコードの改良（Issue #297）は、MIT ライセンスの次の2つのオープンソースプロジェクトから学んだ知見をもとに、クリーンルームで再実装したものです。作者の皆さまに感謝します。
+
+- **Basalt** — [`jesdga95/basalt`](https://github.com/jesdga95/basalt)（MIT License, Copyright (c) jesdga95 and contributors）。参考にした知見：Hyper-Connection の融合と半層間の残差畳み込み、複数行の投機検証、2-bit Proxy とコンテキスト行によるドラフトヘッドの絞り込み、`SuffixDrafter` と適応的な `DraftPolicy`。
+- **Strata** — [`Niko1221/Strata`](https://github.com/Niko1221/Strata)（MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors）。参考にした知見：多言語＋コード向けの省語彙 MTP ドラフト語彙、`SuffixDrafter` ＋ `MTP` ＋ `DraftPolicy` のハイブリッド投機デコード設計。
+
+コードはコピーしていません。各プロジェクトがどのサブシステムの着想元になったか、また Lean 4 証明がどこまでをカバーするかは [`CREDITS.md`](./CREDITS.md) に記載しています。
 
 ---
 
