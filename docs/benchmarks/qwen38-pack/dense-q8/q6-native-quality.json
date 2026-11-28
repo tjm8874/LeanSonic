@@ -163,6 +163,29 @@
       "360a50d0cde3984e46f7f82d40d34854a070f8ca975ef41f63f0152753fb31bb  logits.f32",
       "6ad1bc1782dcccf5dc4a95632047fdf8a02c62f64228297058fc89752f7f1cb2  rows.tsv",
       "451dfba5fe5b546fa94b786f9620614f9f4a08b062b0897213a1dcfdfed28138  canaries.txt"
+    ],
+    "5060Ti-494": [
+      "3a36430044ac16e2779dd3acc4c9646a947178713977e83f64b65e1b4cb209b8  logits.f32",
+      "0fac7b9a93c6319bbc595923fe31d88c788f5824d61bce5b8909196ecd9c3bf0  rows.tsv",
+      "c8a8e455bbf4430d2960e630c4257c75c4fc05edca612fde9b26b507783e8cab  canaries.txt"
     ]
+  },
+  "RTX 5060 Ti": {
+    "rows": 494,
+    "vocabulary": 248320,
+    "mean_kl": 0.029429670112561243,
+    "max_kl": 0.31571706532215155,
+    "worst_case_position": [
+      9,
+      8
+    ],
+    "top1_matches": 455,
+    "byte_equal_rows": 0,
+    "reference_ppl": 11.382111666671216,
+    "candidate_ppl": 11.602271777687019,
+    "reference_sha256": "299386483e806dbfca5afea48dd7542f26727c653b8622ae94395cba8c5a59db",
+    "candidate_sha256": "3a36430044ac16e2779dd3acc4c9646a947178713977e83f64b65e1b4cb209b8",
+    "canary_cases": 16,
+    "matching_canaries": 3
   }
 }

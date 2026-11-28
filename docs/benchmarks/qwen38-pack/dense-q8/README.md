@@ -83,3 +83,5 @@ For the native Q6 engine, the 494-position set on the PRO 4500 scored mean/worst
 The same matched benchmark on RTX PRO 5000 72GB had 46 full expert layers and 24,077 of 24,576 experts resident in both precisions. Across the four prompt medians, Q8 prefill/decode reached 295.46–331.03 / 98.73–104.89 tokens/s and Q6 reached 298.16–331.35 / 99.28–105.06 tokens/s. Both reached **76,055,314,432 bytes** sampled process VRAM. The peak savings are zero on both tested capacities. Each of the four prompts generated different 128-token continuations between precisions. [Complete PRO 5000 requests](q6-native-pro5000.json.gz)
 
 On PRO 5000 the earlier compact Q4 loader control remains bit-exact at all 233 positions. For Q6, the 233-position logits, row records and eight-token continuations matched RTX 5070 Ti byte-for-byte, while the 494-position files matched PRO 4500. The separate 49-position native Q6 fixture scored mean/worst KL 0.03359/0.31407, top-1 42/49 and PPL 28.7016.
+
+RTX 5060 Ti independently reproduced the same 494-position native Q6 logits, row records and canaries as both RTX PRO cards. The three-file hashes are included in the quality receipt above.
