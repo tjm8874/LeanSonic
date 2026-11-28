@@ -257,13 +257,15 @@ leansonic bench-matrix --weights "$MODEL_DIR" --gpus all --n 5 --out host_result
 # Multi-sequence continuous batching & C=1 == C=N state-isolation verification (Inkling-2-Mini)
 leansonic multiseq --weights "$INKLING_DIR" --tokens synth:256 --seqs 16 --gen 64
 
-# Deterministic factual ("Tokyo") + 16K needle-in-a-haystack ("RAVEN-731") + --spec 0 == --spec 7 0-ULP gate
+# Check Tokyo, 16K retrieval and greedy token IDs with drafting (Inkling K=7, Qwen3.8 K=1)
 leansonic canary --weights "$MODEL_DIR"
 leansonic canary --weights "$INKLING_DIR" --long   # Adds 128K ("MARSH-527" / "CORAL-841") retrieval gate
 
 # Teacher-forced 100-chunk KL-divergence & Perplexity audit against BF16 reference
 leansonic eval-kld --weights "$MODEL_DIR" --ref "$REF_KLD"
 ```
+
+The short canary reports the tested draft depth in `spec_k` and exact greedy token-ID agreement in `spec_token_ids_match`. Both are null if the check was skipped. The legacy `spec7_0ulp` field mirrors the token-ID result.
 
 ### 4. Re-Verify Layer 1 Lean 4 Proofs & Regenerate Headers
 
