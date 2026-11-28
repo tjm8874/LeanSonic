@@ -323,10 +323,12 @@ Detailed engineering & hardware verification reports are published in **both Eng
 
 ## Acknowledgments & Credits
 
-LeanSonic's Qwen3.8 decode and speculative-decoding work (Issue #297) is a clean-room reimplementation that learned from two MIT-licensed open-source projects. Thank you to their authors:
+LeanSonic's Qwen3.8 decode, speculative-decoding, and asynchronous Layer-0 side-stream Engram overlap work (Issues #297, #298) is a clean-room reimplementation that learned from two MIT-licensed open-source projects. Thank you to their authors:
 
-- **Basalt** — [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (MIT License, Copyright (c) jesdga95 and contributors). We learned from its fused Hyper-Connection and cross-half residual folding, multi-row speculative verify, 2-bit proxy and context-row draft-head screening, and `SuffixDrafter` with an adaptive `DraftPolicy`.
+- **Basalt** — [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (MIT License, Copyright (c) jesdga95 and contributors). We learned from its fused Hyper-Connection and cross-half residual folding, multi-row speculative verify, 2-bit proxy and context-row draft-head screening, Layer-0 side-stream PLE/Engram overlap, and `SuffixDrafter` with an adaptive `DraftPolicy`.
 - **Strata** — [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors). We learned from its compact multilingual + code MTP draft vocabulary and its hybrid `SuffixDrafter` + `MTP` + `DraftPolicy` speculative-decoding design.
+
+For Qwen3.8 Engram placement, `LEANSONIC_Q38_ENGRAM=auto` (default) prioritizes leftover GPU VRAM first and CUDA page-locked `DEVICEMAP` Host RAM (`mlock`) second (`6 GiB` default OS headroom via `LEANSONIC_Q38_ENGRAM_HEADROOM_GIB`, `3584 MiB` default VRAM reserve via `LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB`), eliminating SSD page-fault fallbacks on `64 GB+` hosts while gathering `Q38TILE4`/`Planes` rows directly on GPU. Explicit overrides: `vram`, `pinned`, `resident`, or `mmap`.
 
 No code was copied. [`CREDITS.md`](./CREDITS.md) lists which LeanSonic subsystems each project inspired and what the Lean 4 proofs cover.
 

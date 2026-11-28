@@ -91,6 +91,11 @@ impl<'a> Frame<'a> {
             bits,
         })
     }
+
+    /// Returns `(dictionary_bytes, payload_byte_offset, index_bitwidth)` for GPU descriptor setup.
+    pub(crate) fn gpu_parts(&self) -> (&'a [u8], usize, usize) {
+        (self.dictionary, HEADER + self.dictionary.len(), self.bits)
+    }
     pub fn word(&self, i: usize) -> Result<u16, &'static str> {
         if i >= self.words {
             return Err("word out of bounds");
