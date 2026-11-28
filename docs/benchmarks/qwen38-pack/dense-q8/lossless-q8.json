@@ -3,7 +3,19 @@
     "raw_distribution_bytes": 105692126511,
     "matrices": 726,
     "tensor_payload_delta": -374002008,
-    "distribution_bytes": 105318120721
+    "distribution_bytes": 105318120721,
+    "tensor_audit": {
+      "codes": 726,
+      "scales": 726,
+      "unchanged": 1313,
+      "code_bytes": 4882227200,
+      "scale_bytes": 305139200,
+      "unchanged_bytes": 100481057756,
+      "compressed_dense_bytes": 4813364392,
+      "original_distribution_bytes": 105692126511,
+      "distribution_bytes": 105318120721,
+      "named_tensor_sha256": "2fc5414994800afe85536e94c480245d411da6cc5e2408dcca855bba940d405b"
+    }
   },
   "consumer_overlay": {
     "raw_supplemental_shard_bytes": 5189662472,
