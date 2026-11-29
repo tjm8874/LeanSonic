@@ -950,11 +950,48 @@ impl Drop for SpilledPrefetchBuf {
 unsafe impl Send for SpilledPrefetchBuf {}
 unsafe impl Sync for SpilledPrefetchBuf {}
 
+#[derive(Clone, Copy, Debug)]
+struct ArenaSlice {
+    ptr: CUdeviceptr,
+    byte_len: usize,
+}
+
+#[inline]
+const fn align128_bytes(n: usize) -> usize {
+    (n + 127) & !127
+}
+
+#[derive(Clone, Debug)]
+struct PrefillArenaPlan {
+    total_bytes: usize,
+    bytes_per_row: usize,
+    off_taps: Option<(usize, usize)>,
+    off_pb0: (usize, usize),
+    off_px: (usize, usize),
+    off_cur: (usize, usize),
+    off_blocks: (usize, usize),
+    off_bank: (usize, usize),
+    off_msgs_small: (usize, usize),
+    off_msgs_wide: (usize, usize),
+    off_act_codes: (usize, usize),
+    off_act_scales: (usize, usize),
+    off_layer_ws: (usize, usize),
+    off_ctrl_g: (usize, usize),
+    off_part_ml: (usize, usize),
+    off_part_o: (usize, usize),
+    off_acts: (usize, usize),
+    off_sel_wts: (usize, usize),
+    off_sel_ids: (usize, usize),
+    off_exp_toks: (usize, usize),
+    off_exp_pairs: (usize, usize),
+}
+
 // One compute stream uses this memory in order: attention, MLP hidden +
 // router logits, then expert down-projection output. Each phase's simultaneous
 // inputs/outputs have disjoint ranges.
 struct LayerWorkspace {
-    pair_output: DeviceBuf,
+    pair_output: ArenaSlice,
+    attn_x_in: CUdeviceptr,
     mlp_hidden: CUdeviceptr,
     router_logits: CUdeviceptr,
     qrgs: CUdeviceptr,
@@ -967,9 +1004,14 @@ struct LayerWorkspace {
 }
 
 impl LayerWorkspace {
-    fn new(pair_output: DeviceBuf, capacity: usize) -> Self {
+    fn new(pair_output: ArenaSlice, capacity: usize) -> Self {
         const ATTENTION_FLOATS: usize = SWA_ALL_ROWS + 2 * 1056 + 2 * N_KV * HD + N_HEAD * HD + D;
         const { assert!(ATTENTION_FLOATS <= TOP_K * D && D + N_EXP <= TOP_K * D) };
+        const {
+            assert!(
+                (D + N_EXP) * 4 + 3 * (2 * D) * 2 <= 38_912 && 38_912 + 3 * D * 4 <= TOP_K * D * 4
+            )
+        };
         let mut next = pair_output.ptr;
         let mut slice = |cols: usize| {
             let ptr = next;
@@ -977,6 +1019,7 @@ impl LayerWorkspace {
             debug_assert!(next - pair_output.ptr <= pair_output.byte_len as u64);
             ptr
         };
+        let attn_x_in = pair_output.ptr + (align128_bytes(capacity * 38_912)) as u64;
         Self {
             qrgs: slice(SWA_ALL_ROWS),
             k_raw: slice(1056),
@@ -985,6 +1028,7 @@ impl LayerWorkspace {
             v_conv: slice(N_KV * HD),
             attn_out: slice(N_HEAD * HD),
             wo_out: slice(D),
+            attn_x_in,
             mlp_hidden: pair_output.ptr,
             router_logits: pair_output.ptr + (capacity * D * size_of::<f32>()) as u64,
             pair_output,
@@ -992,56 +1036,46 @@ impl LayerWorkspace {
     }
 }
 
-// All these buffers scale linearly with the prefill width. A multiple of 64
-// also accommodates every page of the expert occurrence tables.
+// Unified 128B-aligned `PrefillScratch` arena (`#328`, formally verified non-interfering in
+// `spec/LeanSonic/Proofs/Ink2PrefillArena.lean`).
 struct PrefillBuffers {
+    _arena: DeviceBuf,
     capacity: usize,
     allocated_bytes: usize,
     bytes_per_row: usize,
-    d_taps: Option<DeviceBuf>,
-    d_attn_part_ml: DeviceBuf,
-    d_attn_part_o: DeviceBuf,
-    d_b_cur: DeviceBuf,
-    d_b_prelude_x: DeviceBuf,
-    d_b_blocks: DeviceBuf,
-    d_b_prelude_block0: DeviceBuf,
-    d_b_bank: DeviceBuf,
-    d_b_msgs: DeviceBuf,
-    d_b_ctrl_g: DeviceBuf,
-    d_b_sel_ids: DeviceBuf,
-    d_b_sel_wts: DeviceBuf,
-    d_b_exp_toks: DeviceBuf,
-    d_b_exp_pairs: DeviceBuf,
-    // Controller inputs, expert up-projection output, then combined MoE output.
-    // The down projection has finished reading its input before combine writes.
-    d_b_activations: DeviceBuf,
+    aliased_arena: bool,
+    d_taps: Option<ArenaSlice>,
+    d_attn_part_ml: ArenaSlice,
+    d_attn_part_o: ArenaSlice,
+    d_b_cur: ArenaSlice,
+    d_b_prelude_x: ArenaSlice,
+    d_b_blocks: ArenaSlice,
+    d_b_prelude_block0: ArenaSlice,
+    d_b_bank: ArenaSlice,
+    d_b_msgs: ArenaSlice,
+    d_b_msgs_wide: ArenaSlice,
+    d_b_ctrl_g: ArenaSlice,
+    d_b_sel_ids: ArenaSlice,
+    d_b_sel_wts: ArenaSlice,
+    d_b_exp_toks: ArenaSlice,
+    d_b_exp_pairs: ArenaSlice,
+    d_b_activations: ArenaSlice,
     layer_workspace: LayerWorkspace,
-    // Attention and the output head use groups of 64. Experts use groups of 16.
-    // Each quantization replaces both planes before the corresponding GEMM.
-    d_b_act_codes: DeviceBuf,
-    d_b_act_scales: DeviceBuf,
+    d_b_act_codes: ArenaSlice,
+    d_b_act_scales: ArenaSlice,
 }
 
 impl PrefillBuffers {
-    fn new(
-        ctx: &Arc<CudaContextHandle>,
+    fn plan_layout(
         capacity: usize,
         splits: usize,
         has_flash_tc: bool,
         has_drafter: bool,
-    ) -> Result<Self, String> {
-        let mut bytes = 0;
-        let mut allocate = |size| {
-            bytes += size;
-            DeviceBuf::alloc_zeroed(ctx, size)
-        };
-        // Multi-sequence rounds (#107) run up to `MAX_MS_ROWS` decode-style rows per pass: every
-        // row may take the split-KV path and precomputes all 48 control messages.
-        let multi_seq = std::env::var("LEANSONIC_SEQS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .is_some_and(|n| n > 1);
-        let msg_rows = if multi_seq {
+        multi_seq: bool,
+        aliased: bool,
+    ) -> PrefillArenaPlan {
+        let bd_bytes = align128_bytes(capacity * D * 4);
+        let msg_small_rows = if multi_seq {
             48 * MAX_MS_ROWS.min(capacity).max(MAX_SPEC_TOKENS)
         } else {
             48 * MAX_SPEC_TOKENS
@@ -1051,48 +1085,226 @@ impl PrefillBuffers {
         } else {
             capacity
         };
-        let part_ml_bytes = (split_rows * N_HEAD * splits * 2 * 4).max(4);
-        let part_o_bytes = (split_rows * N_HEAD * splits * HD * 4).max(4);
-        let fixed_part_bytes = if has_flash_tc && !multi_seq {
-            part_ml_bytes + part_o_bytes
+        let part_ml_bytes = align128_bytes((split_rows * N_HEAD * splits * 2 * 4).max(4));
+        let part_o_bytes = align128_bytes((split_rows * N_HEAD * splits * HD * 4).max(4));
+        let act_codes_bytes = align128_bytes(
+            (capacity * (TOP_K * FF).max(3 * N_HEAD * HD))
+                .max(3 * MAX_SPEC_TOKENS * 2 * N_HEAD * HD),
+        );
+        let act_scales_bytes = align128_bytes(
+            (capacity * (TOP_K * (FF / 16)).max(3 * N_HEAD * HD / 64) * 4)
+                .max(3 * MAX_SPEC_TOKENS * 2 * (N_HEAD * HD / 16) * 4),
+        );
+        let layer_ws_bytes = align128_bytes(capacity * TOP_K * D * 4);
+        let msgs_wide_bytes = align128_bytes(4 * capacity * D * 4);
+        let ctrl_g_bytes = align128_bytes(3 * capacity * RANK * 4);
+        let acts_bytes = align128_bytes(capacity * TOP_K * FF * 4);
+        let sel_ids_bytes = align128_bytes(capacity * TOP_K * 4);
+        let sel_wts_bytes = align128_bytes(capacity * TOP_K * 4);
+        let exp_toks_bytes = align128_bytes(N_EXP * capacity * 4);
+        let exp_pairs_bytes = align128_bytes(N_EXP * capacity * 4);
+
+        if !aliased {
+            let mut cur = 0usize;
+            let mut next = |len: usize| {
+                let off = cur;
+                cur += align128_bytes(len);
+                (off, len)
+            };
+            let off_taps = has_drafter.then(|| next(4 * bd_bytes));
+            let off_part_ml = next(part_ml_bytes);
+            let off_part_o = next(part_o_bytes);
+            let off_cur = next(bd_bytes);
+            let off_px = next(bd_bytes);
+            let off_blocks = next(4 * bd_bytes);
+            let off_pb0 = next(bd_bytes);
+            let off_bank = next(2 * bd_bytes);
+            let msgs_unaliased = next(align128_bytes(msg_small_rows.max(4 * capacity) * D * 4));
+            let off_ctrl_g = next(ctrl_g_bytes);
+            let off_sel_ids = next(sel_ids_bytes);
+            let off_sel_wts = next(sel_wts_bytes);
+            let off_exp_toks = next(exp_toks_bytes);
+            let off_exp_pairs = next(exp_pairs_bytes);
+            let off_acts = next(acts_bytes);
+            let off_layer_ws = next(layer_ws_bytes);
+            let off_act_codes = next(act_codes_bytes);
+            let off_act_scales = next(act_scales_bytes);
+            let fixed_part = if has_flash_tc && !multi_seq {
+                part_ml_bytes + part_o_bytes
+            } else {
+                0
+            };
+            let fixed_msg = align128_bytes(msg_small_rows.saturating_sub(4 * capacity) * D * 4);
+            let bytes_per_row = cur.saturating_sub(fixed_part + fixed_msg) / capacity;
+            return PrefillArenaPlan {
+                total_bytes: cur,
+                bytes_per_row,
+                off_taps,
+                off_pb0,
+                off_px,
+                off_cur,
+                off_blocks,
+                off_bank,
+                off_msgs_small: msgs_unaliased,
+                off_msgs_wide: msgs_unaliased,
+                off_act_codes,
+                off_act_scales,
+                off_layer_ws,
+                off_ctrl_g,
+                off_part_ml,
+                off_part_o,
+                off_acts,
+                off_sel_wts,
+                off_sel_ids,
+                off_exp_toks,
+                off_exp_pairs,
+            };
+        }
+
+        // Exact layout verified in `spec/LeanSonic/Proofs/Ink2PrefillArena.lean` (`buildInk2PrefillArena`):
+        let off_taps0 = 0usize;
+        let off_pb0_start = if has_drafter {
+            off_taps0 + 2 * bd_bytes
         } else {
             0
         };
+        let off_px_start = off_pb0_start + bd_bytes;
+        let after_taps_prelude = off_px_start + bd_bytes;
+
+        let off_cur_start = after_taps_prelude;
+        let off_blocks_start = off_cur_start + bd_bytes;
+        let off_bank_start = off_blocks_start + 4 * bd_bytes;
+        let msg_small_bytes = align128_bytes(msg_small_rows * D * 4);
+        let off_msg_small_start = off_bank_start + 2 * bd_bytes;
+
+        let off_act_codes_start = off_msg_small_start + msg_small_bytes;
+        let off_act_scales_start = off_act_codes_start + act_codes_bytes;
+        let off_layer_ws_start = off_act_scales_start + act_scales_bytes;
+
+        let off_pool_d = off_layer_ws_start + layer_ws_bytes;
+        let off_msgs_wide_start = off_pool_d;
+        let off_half1_sub = off_msgs_wide_start + msgs_wide_bytes;
+        let off_ctrl_g_start = off_half1_sub;
+        let off_part_ml_start = off_half1_sub;
+        let off_part_o_start = off_part_ml_start + part_ml_bytes;
+        let half1_bytes = msgs_wide_bytes + ctrl_g_bytes.max(part_ml_bytes + part_o_bytes);
+
+        let off_acts_start = off_pool_d;
+        let off_sel_wts_start = off_acts_start + acts_bytes;
+        let off_sel_ids_start = off_sel_wts_start + sel_wts_bytes;
+        let off_exp_toks_start = off_sel_ids_start + sel_ids_bytes;
+        let off_exp_pairs_start = off_exp_toks_start + exp_toks_bytes;
+        let half2_bytes =
+            acts_bytes + sel_wts_bytes + sel_ids_bytes + exp_toks_bytes + exp_pairs_bytes;
+
+        let total_bytes = off_pool_d + half1_bytes.max(half2_bytes);
+        // Exact asymptotic row slope (`capacity >= 2048`): Regions A..C + max(Half1_linear, Half2_linear)
+        let taps_prelude_row = if has_drafter { 4 * D * 4 } else { 2 * D * 4 };
+        let pool_d_row = if has_flash_tc && !multi_seq {
+            (4 * D * 4 + 3 * RANK * 4).max(TOP_K * FF * 4 + 2 * TOP_K * 4 + 2 * N_EXP * 4)
+        } else {
+            (4 * D * 4 + N_HEAD * splits * (2 + HD) * 4)
+                .max(TOP_K * FF * 4 + 2 * TOP_K * 4 + 2 * N_EXP * 4)
+        };
+        let bytes_per_row = taps_prelude_row
+            + (1 + 4 + 2) * D * 4
+            + TOP_K * FF
+            + TOP_K * (FF / 16) * 4
+            + TOP_K * D * 4
+            + pool_d_row;
+
+        PrefillArenaPlan {
+            total_bytes,
+            bytes_per_row,
+            off_taps: has_drafter.then_some((off_taps0, 4 * bd_bytes)),
+            off_pb0: (off_pb0_start, bd_bytes),
+            off_px: (off_px_start, bd_bytes),
+            off_cur: (off_cur_start, bd_bytes),
+            off_blocks: (off_blocks_start, 4 * bd_bytes),
+            off_bank: (off_bank_start, 2 * bd_bytes),
+            off_msgs_small: (off_msg_small_start, msg_small_bytes),
+            off_msgs_wide: (off_msgs_wide_start, msgs_wide_bytes),
+            off_act_codes: (off_act_codes_start, act_codes_bytes),
+            off_act_scales: (off_act_scales_start, act_scales_bytes),
+            off_layer_ws: (off_layer_ws_start, layer_ws_bytes),
+            off_ctrl_g: (off_ctrl_g_start, ctrl_g_bytes),
+            off_part_ml: (off_part_ml_start, part_ml_bytes),
+            off_part_o: (off_part_o_start, part_o_bytes),
+            off_acts: (off_acts_start, acts_bytes),
+            off_sel_wts: (off_sel_wts_start, sel_wts_bytes),
+            off_sel_ids: (off_sel_ids_start, sel_ids_bytes),
+            off_exp_toks: (off_exp_toks_start, exp_toks_bytes),
+            off_exp_pairs: (off_exp_pairs_start, exp_pairs_bytes),
+        }
+    }
+
+    fn new(
+        ctx: &Arc<CudaContextHandle>,
+        capacity: usize,
+        splits: usize,
+        has_flash_tc: bool,
+        has_drafter: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_red_shrink(ctx, capacity, splits, has_flash_tc, has_drafter, 0)
+    }
+
+    fn new_with_red_shrink(
+        ctx: &Arc<CudaContextHandle>,
+        capacity: usize,
+        splits: usize,
+        has_flash_tc: bool,
+        has_drafter: bool,
+        red_shrink_bytes: usize,
+    ) -> Result<Self, String> {
+        // Multi-sequence rounds (#107) run up to `MAX_MS_ROWS` decode-style rows per pass: every
+        // row may take the split-KV path and precomputes all 48 control messages.
+        let multi_seq = std::env::var("LEANSONIC_SEQS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|n| n > 1);
+        let aliased = std::env::var("LEANSONIC_PREFILL_ARENA")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let plan = Self::plan_layout(
+            capacity,
+            splits,
+            has_flash_tc,
+            has_drafter,
+            multi_seq,
+            aliased,
+        );
+        let alloc_bytes = plan.total_bytes.saturating_sub(red_shrink_bytes).max(128);
+        let arena = DeviceBuf::alloc_zeroed(ctx, alloc_bytes)?;
+        let base = arena.ptr;
+        let sl = |(off, len): (usize, usize)| ArenaSlice {
+            ptr: base + off as u64,
+            byte_len: len,
+        };
         Ok(Self {
             capacity,
-            d_taps: if has_drafter {
-                Some(allocate(capacity * 4 * D * 4)?)
-            } else {
-                None
-            },
-            d_attn_part_ml: allocate(part_ml_bytes)?,
-            d_attn_part_o: allocate(part_o_bytes)?,
-            d_b_cur: allocate(capacity * D * 4)?,
-            d_b_prelude_x: allocate(capacity * D * 4)?,
-            d_b_blocks: allocate(4 * capacity * D * 4)?,
-            d_b_prelude_block0: allocate(capacity * D * 4)?,
-            d_b_bank: allocate(2 * capacity * D * 4)?,
-            d_b_msgs: allocate(msg_rows.max(4 * capacity) * D * 4)?,
-            d_b_ctrl_g: allocate(3 * capacity * RANK * 4)?,
-            d_b_sel_ids: allocate(capacity * TOP_K * 4)?,
-            d_b_sel_wts: allocate(capacity * TOP_K * 4)?,
-            d_b_exp_toks: allocate(N_EXP * capacity * 4)?,
-            d_b_exp_pairs: allocate(N_EXP * capacity * 4)?,
-            d_b_activations: allocate(capacity * (TOP_K * FF).max(3 * D) * 4)?,
-            layer_workspace: LayerWorkspace::new(allocate(capacity * TOP_K * D * 4)?, capacity),
-            d_b_act_codes: allocate(
-                (capacity * (TOP_K * FF).max(3 * N_HEAD * HD))
-                    .max(3 * MAX_SPEC_TOKENS * 2 * N_HEAD * HD),
-            )?,
-            d_b_act_scales: allocate(
-                (capacity * (TOP_K * (FF / 16)).max(3 * N_HEAD * HD / 64) * 4)
-                    .max(3 * MAX_SPEC_TOKENS * 2 * (N_HEAD * HD / 16) * 4),
-            )?,
-            allocated_bytes: bytes,
-            bytes_per_row: (bytes
-                - fixed_part_bytes
-                - msg_rows.saturating_sub(4 * capacity) * D * 4)
-                / capacity,
+            allocated_bytes: plan.total_bytes,
+            bytes_per_row: plan.bytes_per_row,
+            aliased_arena: aliased,
+            d_taps: plan.off_taps.map(sl),
+            d_attn_part_ml: sl(plan.off_part_ml),
+            d_attn_part_o: sl(plan.off_part_o),
+            d_b_cur: sl(plan.off_cur),
+            d_b_prelude_x: sl(plan.off_px),
+            d_b_blocks: sl(plan.off_blocks),
+            d_b_prelude_block0: sl(plan.off_pb0),
+            d_b_bank: sl(plan.off_bank),
+            d_b_msgs: sl(plan.off_msgs_small),
+            d_b_msgs_wide: sl(plan.off_msgs_wide),
+            d_b_ctrl_g: sl(plan.off_ctrl_g),
+            d_b_sel_ids: sl(plan.off_sel_ids),
+            d_b_sel_wts: sl(plan.off_sel_wts),
+            d_b_exp_toks: sl(plan.off_exp_toks),
+            d_b_exp_pairs: sl(plan.off_exp_pairs),
+            d_b_activations: sl(plan.off_acts),
+            layer_workspace: LayerWorkspace::new(sl(plan.off_layer_ws), capacity),
+            d_b_act_codes: sl(plan.off_act_codes),
+            d_b_act_scales: sl(plan.off_act_scales),
+            _arena: arena,
         })
     }
 }
@@ -3354,7 +3566,12 @@ impl Inkling2GpuEngine {
             eng.dflash2 = None;
             eng.drafter = None;
             if eng.prefill.d_taps.take().is_some() {
-                eng.prefill.bytes_per_row = eng.prefill.bytes_per_row.saturating_sub(4 * D * 4);
+                let saved_per_row = if eng.prefill.aliased_arena {
+                    2 * D * 4
+                } else {
+                    4 * D * 4
+                };
+                eng.prefill.bytes_per_row = eng.prefill.bytes_per_row.saturating_sub(saved_per_row);
             }
             let (now_free, _) = eng.ctx.mem_info()?;
             budget = now_free.saturating_sub(placement_reserve);
@@ -3682,6 +3899,7 @@ impl Inkling2GpuEngine {
             return Ok(());
         }
         let mut width = target;
+        let mut released_cache = false;
         while width > self.prefill.capacity {
             match self.resize_prefill(width) {
                 Ok(()) => {
@@ -3696,6 +3914,7 @@ impl Inkling2GpuEngine {
                     {
                         self.ctx.sync_compute()?;
                         self.gate_stage_cache[il] = None;
+                        released_cache = true;
                         eprintln!("[LeanSonic GPU] Released gate/up cache for layer {il} to retry {width}-row prefill");
                     } else {
                         width /= 2;
@@ -3704,7 +3923,11 @@ impl Inkling2GpuEngine {
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        if released_cache {
+            self.recapture_cuda_graphs()
+        } else {
+            Ok(())
+        }
     }
 
     fn gate_cache_priority() -> impl DoubleEndedIterator<Item = usize> {
@@ -3857,22 +4080,41 @@ impl Inkling2GpuEngine {
     }
 
     fn prefill_resize_bytes(&self, capacity: usize) -> usize {
-        // For a single sequence the split-KV workspace is fixed or linear.
-        // This upper bound also covers the minimum-sized controller buffers.
-        let workspace = self.prefill.allocated_bytes
-            + (capacity - self.prefill.capacity) * self.prefill.bytes_per_row;
+        let kv_int8 = self.slots.iter().any(|st| st.k_scale.is_some());
+        let has_flash_tc = self.tc_attn
+            && self.fns.flash_attn_tc_q8_b.is_some()
+            && (!kv_int8 || self.fns.flash_attn_tc_q8_b_i8.is_some());
+        let multi_seq = self.n_seqs > 1;
+        let new_arena = PrefillBuffers::plan_layout(
+            capacity,
+            self.attn_split_g,
+            has_flash_tc,
+            self.has_neural_drafter(),
+            multi_seq,
+            self.prefill.aliased_arena,
+        )
+        .total_bytes;
+        let arena_delta = new_arena.saturating_sub(self.prefill.allocated_bytes);
         let cap = self.max_ctx.min(EXTENT + capacity);
-        let rings: usize = self
-            .slots
-            .iter()
-            .filter(|slot| !slot.is_global && slot.kv_cap != cap)
-            .map(|slot| {
-                let bytes_per_token =
-                    (slot.seq_kv_bytes + slot.seq_scale_bytes) as usize / slot.kv_cap;
-                2 * cap * bytes_per_token
-            })
-            .sum();
-        workspace + rings
+        let mut ring_delta = 0usize;
+        let mut single_slot_peak = 0usize;
+        for slot in &self.slots {
+            if slot.is_global || slot.kv_cap == cap {
+                continue;
+            }
+            let int8 = slot.k_scale.is_some();
+            let bpt_kv = N_KV * HD * if int8 { 1 } else { 2 };
+            let bpt_sc = if int8 { N_KV * 4 } else { 0 };
+            let bpt_total = self.n_seqs * 2 * (bpt_kv + bpt_sc);
+            let old_bytes = slot.kv_cap * bpt_total;
+            let new_bytes = cap * bpt_total;
+            ring_delta += new_bytes.saturating_sub(old_bytes);
+            single_slot_peak = single_slot_peak.max(new_bytes);
+        }
+        // Peak 1: `new_arena` allocated while `old_arena` is still alive (`extra = new_arena`).
+        // Peak 2: `old_arena` dropped (`extra = arena_delta`), then SWA slots resized 1-by-1
+        // (`extra <= arena_delta + ring_delta + single_slot_peak`).
+        new_arena.max(arena_delta + ring_delta + single_slot_peak)
     }
 
     fn resize_prefill(&mut self, capacity: usize) -> Result<(), String> {
@@ -3880,6 +4122,7 @@ impl Inkling2GpuEngine {
         let has_flash_tc = self.tc_attn
             && self.fns.flash_attn_tc_q8_b.is_some()
             && (!kv_int8 || self.fns.flash_attn_tc_q8_b_i8.is_some());
+        let old_prefill_cap = self.prefill.capacity;
         let buffers = PrefillBuffers::new(
             &self.ctx,
             capacity,
@@ -3887,39 +4130,75 @@ impl Inkling2GpuEngine {
             has_flash_tc,
             self.has_neural_drafter(),
         )?;
-        let mut replacements = Vec::new();
+        // Drop old `self.prefill` immediately before resizing SWA rings one-by-one so the two
+        // arenas and all 36 SWA rings never double-stack in GDDR7! If any SWA slot fails to
+        // allocate, restore `old_prefill_cap` and all previously widened SWA slots cleanly.
+        self.prefill = buffers;
+
+        type SlotAlloc = (DeviceBuf, DeviceBuf, Option<(DeviceBuf, DeviceBuf)>);
         let cap = self.max_ctx.min(EXTENT + capacity);
-        for (index, slot) in self.slots.iter().enumerate() {
-            // Global slots always retain the full context.
-            if slot.is_global || slot.kv_cap == cap {
-                continue;
-            }
-            let int8 = slot.k_scale.is_some();
-            let bytes = cap * N_KV * HD * if int8 { 1 } else { 2 };
+        let mut updated_slots: Vec<(usize, usize)> = Vec::new();
+        let alloc_slot = |slot_cap: usize, int8: bool| -> Result<SlotAlloc, String> {
+            let bytes = slot_cap * N_KV * HD * if int8 { 1 } else { 2 };
             let k = DeviceBuf::alloc_zeroed(&self.ctx, self.n_seqs * bytes)?;
             let v = DeviceBuf::alloc_zeroed(&self.ctx, self.n_seqs * bytes)?;
             let scales = if int8 {
                 Some((
-                    DeviceBuf::alloc_zeroed(&self.ctx, self.n_seqs * cap * N_KV * 4)?,
-                    DeviceBuf::alloc_zeroed(&self.ctx, self.n_seqs * cap * N_KV * 4)?,
+                    DeviceBuf::alloc_zeroed(&self.ctx, self.n_seqs * slot_cap * N_KV * 4)?,
+                    DeviceBuf::alloc_zeroed(&self.ctx, self.n_seqs * slot_cap * N_KV * 4)?,
                 ))
             } else {
                 None
             };
-            replacements.push((index, k, v, scales));
-        }
-        // No token has run yet. Commit only after every allocation succeeds.
-        self.prefill = buffers;
-        for (i, k, v, scales) in replacements {
-            self.slots[i].kv_cap = cap;
-            let int8 = scales.is_some();
-            self.slots[i].seq_kv_bytes = (cap * N_KV * HD * if int8 { 1 } else { 2 }) as u64;
-            self.slots[i].seq_scale_bytes = (cap * N_KV * 4) as u64;
-            self.slots[i].k_cache = k;
-            self.slots[i].v_cache = v;
-            if let Some((ks, vs)) = scales {
-                self.slots[i].k_scale = Some(ks);
-                self.slots[i].v_scale = Some(vs);
+            Ok((k, v, scales))
+        };
+
+        for index in 0..self.slots.len() {
+            if self.slots[index].is_global || self.slots[index].kv_cap == cap {
+                continue;
+            }
+            let old_kv_cap = self.slots[index].kv_cap;
+            let int8 = self.slots[index].k_scale.is_some();
+            match alloc_slot(cap, int8) {
+                Ok((k, v, scales)) => {
+                    self.slots[index].kv_cap = cap;
+                    self.slots[index].seq_kv_bytes =
+                        (cap * N_KV * HD * if int8 { 1 } else { 2 }) as u64;
+                    self.slots[index].seq_scale_bytes = (cap * N_KV * 4) as u64;
+                    self.slots[index].k_cache = k;
+                    self.slots[index].v_cache = v;
+                    if let Some((ks, vs)) = scales {
+                        self.slots[index].k_scale = Some(ks);
+                        self.slots[index].v_scale = Some(vs);
+                    }
+                    updated_slots.push((index, old_kv_cap));
+                }
+                Err(err) => {
+                    // Roll back `self.prefill` first (frees `(capacity - old_prefill_cap)` bytes!)
+                    // and then restore every widened SWA slot back to `old_kv_cap`.
+                    self.prefill = PrefillBuffers::new(
+                        &self.ctx,
+                        old_prefill_cap,
+                        self.attn_split_g,
+                        has_flash_tc,
+                        self.has_neural_drafter(),
+                    )?;
+                    for (prev_i, prev_cap) in updated_slots.into_iter().rev() {
+                        let p_int8 = self.slots[prev_i].k_scale.is_some();
+                        let (rk, rv, rsc) = alloc_slot(prev_cap, p_int8)?;
+                        self.slots[prev_i].kv_cap = prev_cap;
+                        self.slots[prev_i].seq_kv_bytes =
+                            (prev_cap * N_KV * HD * if p_int8 { 1 } else { 2 }) as u64;
+                        self.slots[prev_i].seq_scale_bytes = (prev_cap * N_KV * 4) as u64;
+                        self.slots[prev_i].k_cache = rk;
+                        self.slots[prev_i].v_cache = rv;
+                        if let Some((ks, vs)) = rsc {
+                            self.slots[prev_i].k_scale = Some(ks);
+                            self.slots[prev_i].v_scale = Some(vs);
+                        }
+                    }
+                    return Err(err);
+                }
             }
         }
         Ok(())
@@ -7392,12 +7671,13 @@ impl Inkling2GpuEngine {
 
         let mut offset = 0usize;
         let mut next_tok = 0u32;
+        let eff_cap = self.prefill.capacity.min(self.max_prefill_chunk);
         while offset < tokens.len() {
             let rem = tokens.len() - offset;
-            let chunk_len = if rem > 1 && rem <= self.prefill.capacity && rem % EXPERT_PAGE == 1 {
+            let chunk_len = if rem > 1 && rem <= eff_cap && rem % EXPERT_PAGE == 1 {
                 rem - 1
             } else {
-                rem.min(self.prefill.capacity)
+                rem.min(eff_cap)
             };
             let is_last = offset + chunk_len == tokens.len();
 
@@ -9250,7 +9530,7 @@ impl Inkling2GpuEngine {
                     let mut pc = self.prefill.d_b_cur.ptr;
                     let mut ac = 1i32;
                     let mut pq = aq.ptr;
-                    let mut pout = self.prefill.d_b_activations.ptr;
+                    let mut pout = self.prefill.layer_workspace.attn_x_in;
                     let mut b3 = 0i32;
                     let mut args: [*mut c_void; 10] = [
                         (&mut pb as *mut _) as *mut c_void,
@@ -9296,7 +9576,7 @@ impl Inkling2GpuEngine {
                     if use_attn_q8_16 {
                         self.enqueue_rmsnorm_quant_q8_16_2t_b(
                             stream,
-                            self.prefill.d_b_activations.ptr,
+                            self.prefill.layer_workspace.attn_x_in,
                             l.norms_packed.ptr,
                             self.prefill.d_b_act_codes.ptr,
                             self.prefill.d_b_act_scales.ptr,
@@ -9307,7 +9587,7 @@ impl Inkling2GpuEngine {
                     } else {
                         self.enqueue_rmsnorm_quant_q8_64_b(
                             stream,
-                            self.prefill.d_b_activations.ptr,
+                            self.prefill.layer_workspace.attn_x_in,
                             l.norms_packed.ptr,
                             norm_count,
                             b_len,
@@ -9349,7 +9629,7 @@ impl Inkling2GpuEngine {
             let mut pc = self.prefill.d_b_cur.ptr;
             let mut ac = 1i32;
             let mut pq = aq.ptr;
-            let mut pout = self.prefill.d_b_activations.ptr;
+            let mut pout = self.prefill.layer_workspace.attn_x_in;
             let mut b3 = i32::from(!l.global);
             let mut args: [*mut c_void; 10] = [
                 (&mut pb as *mut _) as *mut c_void,
@@ -9417,7 +9697,7 @@ impl Inkling2GpuEngine {
             }
             self.enqueue_ctrl_n_b_inner(
                 stream,
-                self.prefill.d_b_activations.ptr,
+                self.prefill.layer_workspace.attn_x_in,
                 msg_base_ptr,
                 l.ctrl3.as_ref().unwrap(),
                 3,
@@ -9427,7 +9707,7 @@ impl Inkling2GpuEngine {
             if use_attn_q8_16 {
                 self.enqueue_rmsnorm_quant_q8_16_2t_b(
                     stream,
-                    self.prefill.d_b_activations.ptr,
+                    self.prefill.layer_workspace.attn_x_in,
                     l.norms_packed.ptr,
                     self.prefill.d_b_act_codes.ptr,
                     self.prefill.d_b_act_scales.ptr,
@@ -9438,7 +9718,7 @@ impl Inkling2GpuEngine {
             } else {
                 self.enqueue_rmsnorm_quant_q8_64_b(
                     stream,
-                    self.prefill.d_b_activations.ptr,
+                    self.prefill.layer_workspace.attn_x_in,
                     l.norms_packed.ptr,
                     norm_count,
                     b_len,
@@ -12057,7 +12337,7 @@ impl Inkling2GpuEngine {
                     let mut pc: CUdeviceptr = 0;
                     let mut ac = 0i32;
                     let mut pq = mq.ptr;
-                    let mut pout = self.prefill.d_b_msgs.ptr;
+                    let mut pout = self.prefill.d_b_msgs_wide.ptr;
                     let mut b3 = 0i32;
                     let mut args: [*mut c_void; 10] = [
                         (&mut pb as *mut _) as *mut c_void,
@@ -12090,7 +12370,7 @@ impl Inkling2GpuEngine {
                     } else {
                         self.launch(stream, self.fns.depth_mix_b, (4, b_u32), 256, &mut args)?;
                     }
-                    self.prefill.d_b_msgs.ptr
+                    self.prefill.d_b_msgs_wide.ptr
                 };
                 self.enqueue_batch_visit(
                     stream,
@@ -14992,5 +15272,300 @@ mod tests {
             let _ = gemm_case(&ctx, f, "red-control", 17, 2304, 1, None, (3, 1), 256, 33);
             Ok(())
         }
+
+        fn prefill_arena_sanitizer_case(
+            ctx: &Arc<CudaContextHandle>,
+            red_shrink_bytes: usize,
+        ) -> Result<(), String> {
+            let m = module(ctx)?;
+            let f_copy = func(ctx, m, "ink2_copy_d")?;
+            let f_grp = func(ctx, m, "ink2_build_expert_groups_par_b")?;
+            let cap = 64usize;
+            // Use `has_flash_tc = false` (`splits = 0`) so Half 2 (`b_exp_pairs` at arena tail)
+            // sits flush against the exact arena end, AND also test `has_flash_tc = true` (`splits = 16`)
+            // where Half 1 (`d_attn_part_o` at arena tail) sits flush against the exact arena end!
+            for &(splits, flash_tc) in &[(0usize, false), (16usize, true)] {
+                let pb = PrefillBuffers::new_with_red_shrink(
+                    ctx,
+                    cap,
+                    splits,
+                    flash_tc,
+                    true,
+                    red_shrink_bytes,
+                )?;
+                let src_f32 = DeviceBuf::from_host_bytes(
+                    ctx,
+                    &(0..(cap * D))
+                        .flat_map(|i| ((i as f32) * 0.001 + 1.0).to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )?;
+                // 1. Touch `taps[0..4]`, `d_b_prelude_block0` (`== taps[2]`), `d_b_prelude_x` (`== taps[3]`),
+                //    `layer_workspace.attn_x_in`, `d_b_msgs_wide`, and `d_b_activations` via `ink2_copy_d`
+                for &(dst, n_floats) in &[
+                    (pb.d_b_prelude_block0.ptr, cap * D),
+                    (pb.d_b_prelude_x.ptr, cap * D),
+                    (pb.layer_workspace.attn_x_in, cap * D),
+                    (pb.d_b_msgs_wide.ptr, cap * D),
+                    (pb.d_b_activations.ptr, cap * D),
+                ] {
+                    let (mut ps, mut pd, mut n) = (src_f32.ptr, dst, n_floats as i32);
+                    run(
+                        ctx,
+                        f_copy,
+                        ((n_floats as u32).div_ceil(256), 1),
+                        256,
+                        &mut args![ps, pd, n],
+                    )?;
+                }
+                if flash_tc {
+                    // Touch exact last floats of `d_attn_part_o` at Half 1 arena tail:
+                    let part_o_floats = pb.d_attn_part_o.byte_len / 4;
+                    let tail_n = part_o_floats.min(cap * D);
+                    let tail_dst = pb.d_attn_part_o.ptr + ((part_o_floats - tail_n) * 4) as u64;
+                    let (mut ps, mut pd, mut n) = (src_f32.ptr, tail_dst, tail_n as i32);
+                    run(
+                        ctx,
+                        f_copy,
+                        ((tail_n as u32).div_ceil(256), 1),
+                        256,
+                        &mut args![ps, pd, n],
+                    )?;
+                } else {
+                    // Touch exact `d_b_exp_toks` + `d_b_exp_pairs` up to Half 2 arena tail:
+                    let sel_ids: Vec<u8> = (0..(cap * TOP_K))
+                        .flat_map(|i| (((i * 17) % N_EXP) as i32).to_le_bytes())
+                        .collect();
+                    unsafe {
+                        check_cu(
+                            (ctx.api.cuMemcpyHtoD_v2)(
+                                pb.d_b_sel_ids.ptr,
+                                sel_ids.as_ptr().cast(),
+                                sel_ids.len(),
+                            ),
+                            "HtoD(sel_ids)",
+                        )?;
+                    }
+                    let d_cnt = DeviceBuf::alloc_zeroed(ctx, N_EXP * 4)?;
+                    let (mut pids, mut pcnt, mut ptok, mut ppair, mut bi) = (
+                        pb.d_b_sel_ids.ptr,
+                        d_cnt.ptr,
+                        pb.d_b_exp_toks.ptr,
+                        pb.d_b_exp_pairs.ptr,
+                        cap as i32,
+                    );
+                    run(
+                        ctx,
+                        f_grp,
+                        (N_EXP as u32, 1),
+                        256,
+                        &mut args![pids, pcnt, ptok, ppair, bi],
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires a CUDA device; run under compute-sanitizer --tool memcheck --padding 65536"]
+        fn exact_size_prefill_arena_bounds() -> Result<(), String> {
+            let ctx = CudaContextHandle::init(0)?;
+            prefill_arena_sanitizer_case(&ctx, 0)
+        }
+
+        #[test]
+        #[ignore = "planted fault: memcheck --padding 65536 must report an out-of-bounds write"]
+        fn exact_size_prefill_arena_red_control_overrun() -> Result<(), String> {
+            let ctx = CudaContextHandle::init(0)?;
+            let _ = prefill_arena_sanitizer_case(&ctx, 256);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn prefill_arena_layout_matches_lean4_spec() {
+        for &(cap, has_drafter, multi_seq) in &[
+            (64usize, true, false),
+            (512, true, false),
+            (1024, true, false),
+            (2048, true, false),
+            (4096, true, false),
+            (1024, false, false),
+            (64, true, true),
+        ] {
+            let p = PrefillBuffers::plan_layout(cap, 16, true, has_drafter, multi_seq, true);
+            let old = PrefillBuffers::plan_layout(cap, 16, true, has_drafter, multi_seq, false);
+            for &(off, len) in &[
+                p.off_pb0,
+                p.off_px,
+                p.off_cur,
+                p.off_blocks,
+                p.off_bank,
+                p.off_msgs_small,
+                p.off_msgs_wide,
+                p.off_act_codes,
+                p.off_act_scales,
+                p.off_layer_ws,
+                p.off_ctrl_g,
+                p.off_part_ml,
+                p.off_part_o,
+                p.off_acts,
+                p.off_sel_wts,
+                p.off_sel_ids,
+                p.off_exp_toks,
+                p.off_exp_pairs,
+            ] {
+                assert_eq!(off % 128, 0, "unaligned offset {off} at cap={cap}");
+                assert!(
+                    off + len <= p.total_bytes,
+                    "slice out of bounds at cap={cap}"
+                );
+            }
+            if let Some((toff, tlen)) = p.off_taps {
+                assert_eq!(toff % 128, 0);
+                assert!(toff + tlen <= p.total_bytes);
+                assert_eq!(p.off_pb0.0, toff + 2 * align128_bytes(cap * D * 4));
+                assert_eq!(p.off_px.0, toff + 3 * align128_bytes(cap * D * 4));
+            }
+            assert!(p.total_bytes < old.total_bytes);
+        }
+        let p1024 = PrefillBuffers::plan_layout(1024, 16, true, true, false, true);
+        let o1024 = PrefillBuffers::plan_layout(1024, 16, true, true, false, false);
+        assert!(p1024.total_bytes + (50 << 20) <= o1024.total_bytes);
+
+        let p2048 = PrefillBuffers::plan_layout(2048, 16, true, true, false, true);
+        let o2048 = PrefillBuffers::plan_layout(2048, 16, true, true, false, false);
+        assert!(p2048.total_bytes + (108 << 20) <= o2048.total_bytes);
+        assert!(p2048.total_bytes <= 563 << 20);
+    }
+
+    #[test]
+    #[ignore = "real-model 16GB PrefillScratch arena ABBAx5 + chunk parity gate (set LEANSONIC_BENCH_INK2_DIR)"]
+    fn e2e_prefill_arena_16gb_abba5_and_parity() {
+        let ink_dir = std::env::var("LEANSONIC_BENCH_INK2_DIR").expect("LEANSONIC_BENCH_INK2_DIR");
+        let dir = Path::new(&ink_dir);
+        let tok = crate::tiktoken::TiktokenBpe::from_model_dir(dir).expect("load tiktoken");
+        let base_text = "Explain how NVIDIA Blackwell sm_120 discrete shared-memory carveouts, 2-term NVFP4 block scaling, and LoopLM recurrent depth passes interact during long-context prefill and speculative decoding. ";
+        let mut long_body = String::with_capacity(64_000);
+        for idx in 0..400 {
+            long_body.push_str(&format!("[Section {idx}] {base_text}"));
+        }
+        let full_ids = tok.format_inkling2_chat(&long_body, "none");
+        assert!(
+            full_ids.len() >= 8192,
+            "expected >= 8192 prompt tokens, got {}",
+            full_ids.len()
+        );
+
+        // 1. Check auto-selected prefill chunk width under Legacy (`LEANSONIC_PREFILL_ARENA=0`) vs
+        //    Unified Arena (`LEANSONIC_PREFILL_ARENA=1`) at `max_ctx = 8192` + `DFlash 2 (spec = 7)`:
+        std::env::set_var("LEANSONIC_PREFILL_ARENA", "0");
+        let eng_old =
+            Inkling2GpuEngine::load_from_dir_with_spec(dir, 8192, true, 7).expect("load legacy");
+        assert_eq!(
+            eng_old.spilled_expert_layers, 0,
+            "must keep 24/24 resident layers"
+        );
+        // Under legacy `prefill_resize_bytes` (which double-counted all 36 SWA rings:
+        // `old_arena + (width - 64) * old_bpr + 36 * 2 * (1024 + width) * 2048`), compute what
+        // legacy load-time gating permitted vs new arena gating:
+        let (free_at_64, _) = eng_old.ctx.mem_info().unwrap();
+        let legacy_peak_1024 = eng_old.prefill.allocated_bytes
+            + (1024 - EXPERT_PAGE) * eng_old.prefill.bytes_per_row
+            + 36 * 2 * (EXTENT + 1024) * N_KV * HD * 2;
+        let legacy_chunk_8k = if legacy_peak_1024 <= free_at_64 {
+            1024usize
+        } else {
+            512usize
+        };
+        drop(eng_old);
+
+        std::env::set_var("LEANSONIC_PREFILL_ARENA", "1");
+        let mut eng =
+            Inkling2GpuEngine::load_from_dir_with_spec(dir, 8192, true, 7).expect("load arena");
+        assert_eq!(
+            eng.spilled_expert_layers, 0,
+            "must keep 24/24 resident layers"
+        );
+        let arena_chunk_8k = eng.max_prefill_chunk;
+        eprintln!(
+            "[PrefillArena 8K+DF2] legacy_chunk={legacy_chunk_8k} -> arena_chunk={arena_chunk_8k} (resident={}/24)",
+            eng.resident_expert_layers
+        );
+        assert!(
+            arena_chunk_8k >= 1024,
+            "Expected arena max_prefill_chunk >= 1024 on 16GB 8K+DF2, got {arena_chunk_8k}"
+        );
+
+        // 2. Verify greedy token parity across `chunk = 64, 512, 1024` on `2048`-token prompt:
+        let ids_2k = &full_ids[..2048];
+        let mut ref_gen = Vec::new();
+        for &ch in &[64usize, 512, 1024] {
+            if ch > arena_chunk_8k {
+                continue;
+            }
+            eng.reset().unwrap();
+            eng.resize_prefill(ch).unwrap();
+            eng.max_prefill_chunk = ch;
+            let (first, _) = eng.prefill_tokens(ids_2k).unwrap();
+            let (gen, _) = eng
+                .generate_greedy_tokens(first, 32, None, ids_2k, |_| {})
+                .unwrap();
+            if ref_gen.is_empty() {
+                ref_gen = gen;
+            } else {
+                assert_eq!(
+                    gen, ref_gen,
+                    "Greedy output diverged between chunk=64 and chunk={ch}!"
+                );
+            }
+        }
+
+        // 3. Interleaved `ABBA x 5` at `@2048` and `@8192` comparing `chunk = 512` (legacy 16GB cap)
+        //    vs `chunk = arena_chunk_8k` (`1024`/`2048` unlocked by `PrefillScratch` arena!):
+        let base_chunk = legacy_chunk_8k.min(512);
+        let cand_chunk = arena_chunk_8k;
+        eng.resize_prefill(cand_chunk).unwrap();
+        for &(tag, n_toks) in &[("Prefill@2K", 2048usize), ("Prefill@8K", 8192usize)] {
+            let p_slice = &full_ids[..n_toks];
+            let mut run_prefill = |chunk_cap: usize| -> (u32, f64) {
+                eng.max_prefill_chunk = chunk_cap;
+                eng.reset().unwrap();
+                let (tok0, ms) = eng.prefill_tokens(p_slice).unwrap();
+                (tok0, (n_toks as f64) / (ms * 1.0e-3))
+            };
+            let (ta0, _) = run_prefill(base_chunk);
+            let (tb0, _) = run_prefill(cand_chunk);
+            assert_eq!(
+                ta0, tb0,
+                "{tag}: first greedy token mismatch ({ta0} vs {tb0})"
+            );
+
+            let mut cycles = Vec::with_capacity(5);
+            let mut a_all = Vec::with_capacity(10);
+            let mut b_all = Vec::with_capacity(10);
+            for c in 0..5 {
+                let (ga1, a1) = run_prefill(base_chunk);
+                let (gb1, b1) = run_prefill(cand_chunk);
+                let (gb2, b2) = run_prefill(cand_chunk);
+                let (ga2, a2) = run_prefill(base_chunk);
+                assert_eq!(ga1, ta0, "{tag} cycle {c} A1 mismatch");
+                assert_eq!(gb1, ta0, "{tag} cycle {c} B1 mismatch");
+                assert_eq!(gb2, ta0, "{tag} cycle {c} B2 mismatch");
+                assert_eq!(ga2, ta0, "{tag} cycle {c} A2 mismatch");
+                cycles.push(format!("{a1:.1},{b1:.1},{b2:.1},{a2:.1}"));
+                a_all.extend([a1, a2]);
+                b_all.extend([b1, b2]);
+            }
+            a_all.sort_by(|x, y| x.total_cmp(y));
+            b_all.sort_by(|x, y| x.total_cmp(y));
+            let med_a = 0.5 * (a_all[4] + a_all[5]);
+            let med_b = 0.5 * (b_all[4] + b_all[5]);
+            eprintln!(
+                "[ABBAx5 #328] {tag} (chunk {base_chunk} -> {cand_chunk}): base={med_a:.1} tok/s | arena={med_b:.1} tok/s | gain={:+.2}% | cycles={}",
+                (med_b / med_a - 1.0) * 100.0,
+                cycles.join(";")
+            );
+        }
+        eng.prefill.capacity = cand_chunk;
     }
 }
