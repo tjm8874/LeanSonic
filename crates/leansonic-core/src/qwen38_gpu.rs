@@ -3766,6 +3766,7 @@ impl Qwen38GpuEngine {
         if self.verify_ckpt.is_some() {
             self.ctx.sync_compute()?;
             self.verify_ckpt = None;
+            self.verify_graphs = core::array::from_fn(|_| None);
         }
         Ok(())
     }
