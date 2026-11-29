@@ -45,6 +45,7 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 | Wide prompt projection, grouped Z24 experts and four-stream Hyper-Connection (prefill) | Basalt, Strata | #296 Wave 1 |
 | Fused HC and cross-half residual folding in B=1 decode | Basalt | Implemented (#305) |
 | `crates/leansonic-core/src/qwen38_qsa.rs` & `kernels/qwen38_qsa_sm120.cu` — Group-32 affine INT8 QSA KV cache, fixed-grid CUDA-Graph-safe 4-pass Radix Top-512 block selector, and `12:1` GQA FP16 Tensor Core `16`-Split-KV decode & Sparse FlashAttention with 0-extra-register `s_lo`/`s_hi` score reuse | Basalt, Strata | Implemented (#303) |
+| `crates/leansonic-core/src/qwen38_mtp.rs` — the MTP drafter's MoE in pinned host RAM in per-expert record layout, with a VRAM hot-expert cache (LRU, at most two admissions per step, filled asynchronously on its own stream) behind the existing record-table mode of the Z24 MoE kernels; all target layers stay in VRAM during `--spec` | Basalt, Strata | Implemented (#306, Step 2) |
 | Compact-vocabulary / 2-bit proxy MTP head with context rows (part B) | Basalt, Strata | Not yet implemented (#306 Step 2) |
 | Multi-row Tensor Core verify for `T = 2..8` and fused QSA decode (part D) | Basalt | Not yet implemented |
 
