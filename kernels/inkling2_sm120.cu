@@ -9,6 +9,11 @@
 //   - `STACK: 0` (zero local-memory spills)
 //   - Zero `CALL.REL.NOINC` (inline PTX `tanh.approx.f32`, `ex2.approx.ftz.f32`)
 //   - Zero 8-bit scalar `LDG.E.[U/S]8` (all byte/nibble tables read as 32/64/128-bit words)
+//
+// Clean-room design note (Issue #316): Decode/Verify MoE `L1::no_allocate` + `L2::evict_first`
+// streaming weight cache hints, `Pre-pdl_wait` immutable weight prefetch ordering, and zero-atomic
+// `M = 1..8` fused `W2 + Top-8 + short_conv4` verify epilogue draw inspiration from
+// `Alexintosh/Frankengine` (Apache-2.0 License); see `CREDITS.md`.
 
 #ifndef __CUDACC_RTC__
 #include <stdint.h>
@@ -150,6 +155,74 @@ __device__ __forceinline__ int32_t ld_ca_i32(const int32_t* p) {
 #else
     return *p;
 #endif
+}
+
+// Streaming L2 `evict_first` cache policy + `L1::no_allocate` vector loads (`Issue #316`):
+// 1. Prevents ~570 MiB/step of single-use routed expert weights from evicting activations,
+//    SWA KV rings, and constant tables out of Blackwell's L1 and 32-48 MiB L2 caches.
+// 2. Uses `asm volatile` so `ptxas` cannot sink pre-`pdl_wait()` weight loads past `ACQBULK`
+//    (`griddepcontrol.wait;`), guaranteeing true hardware PDL overlap during `moe_up`'s tail.
+__device__ __forceinline__ uint64_t make_l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_stream_ef_u128(const uint4* p, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint4 v;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p), "l"(policy)
+        : "memory");
+    return v;
+#else
+    (void)policy;
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint2 ld_stream_ef_u64(const uint2* p, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint2 v;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0, %1}, [%2], %3;"
+        : "=r"(v.x), "=r"(v.y)
+        : "l"(p), "l"(policy)
+        : "memory");
+    return v;
+#else
+    (void)policy;
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint32_t ld_nc_ef_u32(const uint32_t* p, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t v;
+    asm volatile(
+        "ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;"
+        : "=r"(v)
+        : "l"(p), "l"(policy));
+    return v;
+#else
+    (void)policy;
+    return *p;
+#endif
+}
+
+template <class Weight>
+__device__ __forceinline__ Weight ld_stream_ef_weight(const Weight* p, uint64_t policy) {
+    if constexpr (sizeof(Weight) == sizeof(uint2)) {
+        return ld_stream_ef_u64(p, policy);
+    } else {
+        return ld_stream_ef_u128(p, policy);
+    }
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -1465,6 +1538,15 @@ __device__ __forceinline__ unsigned expert_scale_word(const unsigned* scales, un
         | (((fields >> (3 * Bits)) & mask) << 24);
 }
 
+template<bool PackedScales, int Bits, unsigned Base>
+__device__ __forceinline__ unsigned expert_scale_word_ef(
+    const unsigned* scales,
+    unsigned index,
+    uint64_t policy) {
+    (void)policy;
+    return expert_scale_word<PackedScales, Bits, Base>(scales, index);
+}
+
 template<bool PackedScales>
 __device__ __forceinline__ float warp_dot_nvfp4_row(
     const uint2* __restrict__ row_packed_u64,  // [n_blocks16] (8 bytes = 16 nibbles/blk)
@@ -1633,6 +1715,16 @@ __device__ __forceinline__ uint4 load_indexed_mxfp8(const uint4* plane, uint4 ta
                       expand_four_indices(table, packed.y), expand_four_indices(table, packed.y >> 16));
 }
 
+__device__ __forceinline__ uint4 load_indexed_mxfp8_ef(
+    const uint4* plane,
+    uint4 table,
+    size_t index,
+    uint64_t policy) {
+    const uint2 packed = ld_stream_ef_u64(reinterpret_cast<const uint2*>(plane + 1) + index, policy);
+    return make_uint4(expand_four_indices(table, packed.x), expand_four_indices(table, packed.x >> 16),
+                      expand_four_indices(table, packed.y), expand_four_indices(table, packed.y >> 16));
+}
+
 // The remaining MXFP8 paths use the same logical 16-weight vector offsets for
 // either storage format. In the indexed specialization only the payload is halved.
 template<bool Indexed>
@@ -1647,6 +1739,23 @@ struct Mxfp8Row {
     __device__ __forceinline__ uint4 operator[](unsigned column) const {
         if constexpr (Indexed) return load_indexed_mxfp8(plane, table, base + column);
         return plane[base + column];
+    }
+};
+
+template<bool Indexed>
+struct Mxfp8RowEf {
+    const uint4* plane;
+    size_t base;
+    uint4 table;
+    uint64_t policy;
+
+    __device__ Mxfp8RowEf(const uint4* weights, size_t offset, uint64_t evict_pol)
+        : plane(weights), base(offset), policy(evict_pol) {
+        if constexpr (Indexed) table = weights[0];
+    }
+    __device__ __forceinline__ uint4 operator[](unsigned column) const {
+        if constexpr (Indexed) return load_indexed_mxfp8_ef(plane, table, base + column, policy);
+        return ld_stream_ef_u128(plane + base + column, policy);
     }
 };
 
@@ -1687,16 +1796,8 @@ __device__ __forceinline__ void mxfp8_up_situ_body(
     }
     const int ex = sel_ids[k];
     const size_t row_idx = static_cast<size_t>(ex) * (2u * kFf) + r;
-    uint4 table;
-    if constexpr (Indexed) table = w13_u128[0];
-    auto load_weight = [&](unsigned column) -> uint4 {
-        const size_t idx = row_idx * 144u + column;
-        if constexpr (Indexed) {
-            return load_indexed_mxfp8(w13_u128, table, idx);
-        } else {
-            return w13_u128[idx];
-        }
-    };
+    const uint64_t evict_pol = make_l2_evict_first_policy();
+    const Mxfp8RowEf<Indexed> row_fp8(w13_u128, row_idx * 144u, evict_pol);
     const unsigned sc_start = static_cast<unsigned>(row_idx * 18u);
 
     uint4 wp[4];
@@ -1704,18 +1805,18 @@ __device__ __forceinline__ void mxfp8_up_situ_body(
     #pragma unroll
     for (int it = 0; it < 4; ++it) {
         const int u16 = lane + 32 * it;
-        wp[it] = load_weight(u16);
+        wp[it] = row_fp8[u16];
         const int blk32 = u16 >> 1;
-        uint32_t s4 = expert_scale_word<PackedScales, 3, 112>(s13_u32, sc_start + (blk32 >> 2));
+        uint32_t s4 = expert_scale_word_ef<PackedScales, 3, 112>(s13_u32, sc_start + (blk32 >> 2), evict_pol);
         esc[it] = __uint_as_float(((s4 >> ((blk32 & 3) * 8)) & 0xFFu) << 23);
     }
     uint4 wp4 = make_uint4(0u, 0u, 0u, 0u);
     float esc4 = 0.0f;
     if (lane < 16) {
         const int u16 = lane + 128;
-        wp4 = load_weight(u16);
+        wp4 = row_fp8[u16];
         const int blk32 = u16 >> 1;
-        uint32_t s4 = expert_scale_word<PackedScales, 3, 112>(s13_u32, sc_start + (blk32 >> 2));
+        uint32_t s4 = expert_scale_word_ef<PackedScales, 3, 112>(s13_u32, sc_start + (blk32 >> 2), evict_pol);
         esc4 = __uint_as_float(((s4 >> ((blk32 & 3) * 8)) & 0xFFu) << 23);
     }
     __syncthreads();
@@ -1816,24 +1917,25 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_down_xw, , (
     uint4 wp_tail[kRows];
     float esc[kRows][2];
     float esc_tail[kRows];
+    const uint64_t evict_pol = make_l2_evict_first_policy();
     #pragma unroll
     for (int r = 0; r < kRows; ++r) {
         const size_t r_idx = static_cast<size_t>(ex) * kD + (row0 + r);
-        const Mxfp8Row<Indexed> row_fp8(w2_u128, r_idx * 72u);
+        const Mxfp8RowEf<Indexed> row_fp8(w2_u128, r_idx * 72u, evict_pol);
         const unsigned sc_start = static_cast<unsigned>(r_idx * 9u);
         #pragma unroll
         for (int it = 0; it < 2; ++it) {
             const int u16 = lane + 32 * it;
             wp[r][it] = row_fp8[u16];
             const int blk32 = u16 >> 1;
-            uint32_t s4 = expert_scale_word<PackedScales, 3, 112>(s2_u32, sc_start + (blk32 >> 2));
+            uint32_t s4 = expert_scale_word_ef<PackedScales, 3, 112>(s2_u32, sc_start + (blk32 >> 2), evict_pol);
             esc[r][it] = __uint_as_float(((s4 >> ((blk32 & 3) * 8)) & 0xFFu) << 23);
         }
         if (tail) {
             const int u16 = lane + 64;
             wp_tail[r] = row_fp8[u16];
             const int blk32 = u16 >> 1;
-            uint32_t s4 = expert_scale_word<PackedScales, 3, 112>(s2_u32, sc_start + (blk32 >> 2));
+            uint32_t s4 = expert_scale_word_ef<PackedScales, 3, 112>(s2_u32, sc_start + (blk32 >> 2), evict_pol);
             esc_tail[r] = __uint_as_float(((s4 >> ((blk32 & 3) * 8)) & 0xFFu) << 23);
         }
     }
@@ -2667,12 +2769,13 @@ __device__ __forceinline__ void fused_gate_up_q8(
 
     const int ex = sel_ids[k];
     const float alpha = a13[ex];
+    const uint64_t evict_pol = make_l2_evict_first_policy();
     const size_t row = (static_cast<size_t>(ex) * kFf + channel) * 2 + (row_in_block & 1);
     auto weight = [&](unsigned u) {
         if constexpr (StageMajor) {
-            return w13_u128[gate_stage_offset(row, u)];
+            return ld_stream_ef_weight(w13_u128 + gate_stage_offset(row, u), evict_pol);
         } else {
-            return w13_u128[row * 72u + u];
+            return ld_stream_ef_weight(w13_u128 + (row * 72u + u), evict_pol);
         }
     };
     const unsigned sc_off = static_cast<unsigned>(row * 36u);
@@ -2691,13 +2794,13 @@ __device__ __forceinline__ void fused_gate_up_q8(
     if (has4) {
         pk4 = weight(u4);
     }
-    const uint32_t sc0 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u0 >> 1));
-    const uint32_t sc1 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u1 >> 1));
-    const uint32_t sc2 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u2 >> 1));
-    const uint32_t sc3 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u3 >> 1));
+    const uint32_t sc0 = expert_scale_word_ef<PackedScales, 6, 64>(s13_u32, sc_off + (u0 >> 1), evict_pol);
+    const uint32_t sc1 = expert_scale_word_ef<PackedScales, 6, 64>(s13_u32, sc_off + (u1 >> 1), evict_pol);
+    const uint32_t sc2 = expert_scale_word_ef<PackedScales, 6, 64>(s13_u32, sc_off + (u2 >> 1), evict_pol);
+    const uint32_t sc3 = expert_scale_word_ef<PackedScales, 6, 64>(s13_u32, sc_off + (u3 >> 1), evict_pol);
     uint32_t sc4 = 0u;
     if (has4) {
-        sc4 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_off + (u4 >> 1));
+        sc4 = expert_scale_word_ef<PackedScales, 6, 64>(s13_u32, sc_off + (u4 >> 1), evict_pol);
     }
 
     __syncthreads();
@@ -2936,22 +3039,25 @@ template<bool PackedScales, class Weight> __device__ __forceinline__ void ink2_m
     const int row0 = blockIdx.x * kRows;
     const bool tail = lane < 4;
 
-    Weight pk_a[kRows], pk_b[kRows];
-    uint32_t sc_a[kRows], sc_b[kRows];
-    #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-        const size_t r_idx = static_cast<size_t>(ex) * kD + (row0 + r);
-        const Weight* row = weights + r_idx * 36u;
-        const size_t sc_start = r_idx * 18u;
-        pk_a[r] = row[lane];
-        sc_a[r] = expert_scale_word<PackedScales, 6, 64>(s2_u32, sc_start + (lane >> 1));
-        if (tail) {
-            const int u16_b = lane + 32;
-            pk_b[r] = row[u16_b];
-            sc_b[r] = expert_scale_word<PackedScales, 6, 64>(s2_u32, sc_start + (u16_b >> 1));
-        } else {
-            pk_b[r] = {};
-            sc_b[r] = 0u;
+    Weight pk_a[kRows] = {}, pk_b[kRows] = {};
+    uint32_t sc_a[kRows] = {}, sc_b[kRows] = {};
+    const uint64_t evict_pol = make_l2_evict_first_policy();
+    // Runtime-opaque guard (`ex` is `0..127`) forms a CFG diamond that prevents `ptxas`'s SASS
+    // scheduler from hoisting `ACQBULK` (`pdl_wait()`) above the in-flight `LDG.E.NA.LTC256B` loads
+    // without introducing a `DEPBAR` stall before `ACQBULK`!
+    if ((ex & 0x40000000) == 0) {
+        #pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const size_t r_idx = static_cast<size_t>(ex) * kD + (row0 + r);
+            const Weight* row = weights + r_idx * 36u;
+            const size_t sc_start = r_idx * 18u;
+            pk_a[r] = ld_stream_ef_weight(row + lane, evict_pol);
+            sc_a[r] = expert_scale_word_ef<PackedScales, 6, 64>(s2_u32, sc_start + (lane >> 1), evict_pol);
+            if (tail) {
+                const int u16_b = lane + 32;
+                pk_b[r] = ld_stream_ef_weight(row + u16_b, evict_pol);
+                sc_b[r] = expert_scale_word_ef<PackedScales, 6, 64>(s2_u32, sc_start + (u16_b >> 1), evict_pol);
+            }
         }
     }
 
@@ -5179,6 +5285,18 @@ template<bool PackedScales>
 __device__ __forceinline__ float load_e8m0_scale(const uint32_t* __restrict__ row_e8m0_u32, unsigned scale_start, int u16_idx) {
     const int blk32 = u16_idx >> 1;
     uint32_t s4 = expert_scale_word<PackedScales, 3, 112>(row_e8m0_u32, scale_start + (blk32 >> 2));
+    uint32_t s_e8m0 = (s4 >> ((blk32 & 3) * 8)) & 0xFFu;
+    return __uint_as_float(s_e8m0 << 23);
+}
+
+template<bool PackedScales>
+__device__ __forceinline__ float load_e8m0_scale_ef(
+    const uint32_t* __restrict__ row_e8m0_u32,
+    unsigned scale_start,
+    int u16_idx,
+    uint64_t evict_pol) {
+    const int blk32 = u16_idx >> 1;
+    uint32_t s4 = expert_scale_word_ef<PackedScales, 3, 112>(row_e8m0_u32, scale_start + (blk32 >> 2), evict_pol);
     uint32_t s_e8m0 = (s4 >> ((blk32 & 3) * 8)) & 0xFFu;
     return __uint_as_float(s_e8m0 << 23);
 }
@@ -10008,22 +10126,22 @@ template<bool PackedScales, class Weight> __device__ __forceinline__ void ink2_m
     const int row0 = blockIdx.x * kRows;
     const bool tail = lane < 4;
 
-    Weight pk_a[kRows], pk_b[kRows];
-    uint32_t sc_a[kRows], sc_b[kRows];
-    #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-        const size_t r_idx = static_cast<size_t>(ex) * kD + (row0 + r);
-        const Weight* row_u128 = weights + r_idx * 36u;
-        const size_t sc_start = r_idx * 18u;
-        pk_a[r] = row_u128[lane];
-        sc_a[r] = expert_scale_word<PackedScales, 6, 64>(s2_u32, sc_start + (lane >> 1));
-        if (tail) {
-            const int u16_b = lane + 32;
-            pk_b[r] = row_u128[u16_b];
-            sc_b[r] = expert_scale_word<PackedScales, 6, 64>(s2_u32, sc_start + (u16_b >> 1));
-        } else {
-            pk_b[r] = {};
-            sc_b[r] = 0u;
+    Weight pk_a[kRows] = {}, pk_b[kRows] = {};
+    uint32_t sc_a[kRows] = {}, sc_b[kRows] = {};
+    const uint64_t evict_pol = make_l2_evict_first_policy();
+    if ((ex & 0x40000000) == 0) {
+        #pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const size_t r_idx = static_cast<size_t>(ex) * kD + (row0 + r);
+            const Weight* row_u128 = weights + r_idx * 36u;
+            const size_t sc_start = r_idx * 18u;
+            pk_a[r] = ld_stream_ef_weight(row_u128 + lane, evict_pol);
+            sc_a[r] = expert_scale_word_ef<PackedScales, 6, 64>(s2_u32, sc_start + (lane >> 1), evict_pol);
+            if (tail) {
+                const int u16_b = lane + 32;
+                pk_b[r] = ld_stream_ef_weight(row_u128 + u16_b, evict_pol);
+                sc_b[r] = expert_scale_word_ef<PackedScales, 6, 64>(s2_u32, sc_start + (u16_b >> 1), evict_pol);
+            }
         }
     }
 
@@ -10126,24 +10244,25 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_down_xw_conv, , (
     uint4 wp_tail[kRows];
     float esc[kRows][2];
     float esc_tail[kRows];
+    const uint64_t evict_pol = make_l2_evict_first_policy();
     #pragma unroll
     for (int r = 0; r < kRows; ++r) {
         const size_t r_idx = static_cast<size_t>(ex) * kD + (row0 + r);
-        const Mxfp8Row<Indexed> row_fp8(w2_u128, r_idx * 72u);
+        const Mxfp8RowEf<Indexed> row_fp8(w2_u128, r_idx * 72u, evict_pol);
         const unsigned sc_start = static_cast<unsigned>(r_idx * 9u);
         #pragma unroll
         for (int it = 0; it < 2; ++it) {
             const int u16 = lane + 32 * it;
             wp[r][it] = row_fp8[u16];
             const int blk32 = u16 >> 1;
-            uint32_t s4 = expert_scale_word<PackedScales, 3, 112>(s2_u32, sc_start + (blk32 >> 2));
+            uint32_t s4 = expert_scale_word_ef<PackedScales, 3, 112>(s2_u32, sc_start + (blk32 >> 2), evict_pol);
             esc[r][it] = __uint_as_float(((s4 >> ((blk32 & 3) * 8)) & 0xFFu) << 23);
         }
         if (tail) {
             const int u16 = lane + 64;
             wp_tail[r] = row_fp8[u16];
             const int blk32 = u16 >> 1;
-            uint32_t s4 = expert_scale_word<PackedScales, 3, 112>(s2_u32, sc_start + (blk32 >> 2));
+            uint32_t s4 = expert_scale_word_ef<PackedScales, 3, 112>(s2_u32, sc_start + (blk32 >> 2), evict_pol);
             esc_tail[r] = __uint_as_float(((s4 >> ((blk32 & 3) * 8)) & 0xFFu) << 23);
         }
     }
@@ -10683,13 +10802,15 @@ extern "C" __global__ void __launch_bounds__(1024, 1) ink2_router_topk8_groups_p
     }
 }
 
-// Active-Expert Register-Cached Half-Warp NVFP4 Gate/Up + Fused `Q8_16` Epilogue (`1 <= B <= 8`):
-// `Grid: (72, min(128, B * 8))`, `Block: 512` (`2` CTAs/SM = `32` warps/SM, `544 B` SMEM, `120 KiB` L1!).
-// Loads `w13` weights ONCE into registers per active expert and reuses across all `t = 0 .. cnt - 1` tokens,
-// matching `nvfp4_half_warp_situ` + `ink2_quant_q8_16_packed` to `0.0000-ULP`!
-template<bool PackedScales, bool StageMajor>
+// Active-Expert Register-Cached Half-Warp NVFP4 / 2-Bit Ternary Gate/Up + Fused `Q8_16` Epilogue (`1 <= B <= 8`):
+// `Grid: (72, min(128, B * 8))`, `Block: 512`, `__launch_bounds__(512, 2)` (`2` CTAs/SM = `32` warps/SM, `<= 8,976 B` SMEM, `96-120 KiB` L1!).
+// - Uses `StageMajor` `512B` contiguous slab coalescing (`physical_row` / `index` + `partial` transpose) so `w13`
+//   never scatters across `8 KiB` strides, plus `L1::no_allocate` + `L2::evict_first` streaming weight loads.
+// - Supports both 4-bit `NVFP4` (`uint4`) and direct 2-bit `Ternary` (`uint2`, zero scratch expansion!),
+//   matching `fused_gate_up_q8` (`M = 1`) bit-for-bit (`0.0000-ULP`).
+template<bool PackedScales, bool StageMajor = false, class Weight = uint4>
 __device__ __forceinline__ void verify_gate_up_q8(
-    const uint4* __restrict__ w13_u128,        // [128, 2304, 72]
+    const Weight* __restrict__ w13_u128,       // [128, 2304, 72]
     const uint32_t* __restrict__ s13_u32,      // [128, 2304, 36]
     const float* __restrict__ a13,             // [128]
     const uint4* __restrict__ x_q8_u128,       // [B, 144]
@@ -10706,81 +10827,133 @@ __device__ __forceinline__ void verify_gate_up_q8(
     const int cnt = exp_counts[ex];
     if (cnt <= 0) return;
 
-    __shared__ float smem_ch[8][16];
-    __shared__ int32_t smem_pairs[8];
+    constexpr int kTileT = StageMajor ? 4 : 8;
+    __shared__ float smem_ch[kTileT][16];
+    __shared__ int32_t smem_pairs[kTileT];
 
     const int warp_id = threadIdx.x >> 5;   // 0..15
     const int lane = threadIdx.x & 31;      // 0..31
+    const int physical_row = (warp_id & 8) * 2 + (lane >> 1);
+    const int row_in_block = StageMajor
+        ? (physical_row & 16) + ((physical_row & 7) << 1) + ((physical_row >> 3) & 1)
+        : warp_id * 2 + (lane >> 4);
+    const int index = StageMajor ? (warp_id & 7) * 2 + (lane & 1) : (lane & 15);
     const int blk16 = blockIdx.x;           // 0..71
-    const int channel = blk16 * 16 + warp_id;
-    const int index = lane & 15;            // 0..15
+    const int channel = blk16 * 16 + (row_in_block >> 1);
     const bool tail8 = (index < 8);
-    const size_t row = (static_cast<size_t>(ex) * kFf + channel) * 2u + (lane >> 4);
+    const size_t row = (static_cast<size_t>(ex) * kFf + channel) * 2u + (row_in_block & 1);
+    const uint64_t evict_pol = make_l2_evict_first_policy();
     auto weight = [&](unsigned u) {
-        return w13_u128[StageMajor ? gate_stage_offset(row, u) : row * 72u + u];
+        if constexpr (StageMajor) {
+            return ld_stream_ef_weight(w13_u128 + gate_stage_offset(row, u), evict_pol);
+        } else {
+            return ld_stream_ef_weight(w13_u128 + (row * 72u + u), evict_pol);
+        }
     };
     const unsigned sc_start = static_cast<unsigned>(row * 36u);
     const float alpha_scaled = a13[ex] * (1.0f / 2688.0f);
 
-    const uint4 pk0 = weight(index);
-    const uint4 pk1 = weight(index + 16);
-    const uint4 pk2 = weight(index + 32);
-    const uint4 pk3 = weight(index + 48);
-    const uint4 pk4 = tail8 ? weight(index + 64) : make_uint4(0u, 0u, 0u, 0u);
-    const uint32_t sc0 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_start + (index >> 1));
-    const uint32_t sc1 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_start + ((index + 16) >> 1));
-    const uint32_t sc2 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_start + ((index + 32) >> 1));
-    const uint32_t sc3 = expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_start + ((index + 48) >> 1));
-    const uint32_t sc4 = tail8 ? expert_scale_word<PackedScales, 6, 64>(s13_u32, sc_start + ((index + 64) >> 1)) : 0u;
+    const Weight pk0 = weight(index);
+    const Weight pk1 = weight(index + 16);
+    const Weight pk2 = weight(index + 32);
+    const Weight pk3 = weight(index + 48);
+    Weight pk4{};
+    if (tail8) {
+        pk4 = weight(index + 64);
+    }
+    const uint32_t sc0 = expert_scale_word_ef<PackedScales, 6, 64>(s13_u32, sc_start + (index >> 1), evict_pol);
+    const uint32_t sc1 = expert_scale_word_ef<PackedScales, 6, 64>(s13_u32, sc_start + ((index + 16) >> 1), evict_pol);
+    const uint32_t sc2 = expert_scale_word_ef<PackedScales, 6, 64>(s13_u32, sc_start + ((index + 32) >> 1), evict_pol);
+    const uint32_t sc3 = expert_scale_word_ef<PackedScales, 6, 64>(s13_u32, sc_start + ((index + 48) >> 1), evict_pol);
+    const uint32_t sc4 = tail8 ? expert_scale_word_ef<PackedScales, 6, 64>(s13_u32, sc_start + ((index + 64) >> 1), evict_pol) : 0u;
 
-    auto step_u16 = [](float acc, int u16, const uint4& pk16, uint32_t sc_word,
+    auto step_u16 = [](float acc, int u16, const Weight& pk16, uint32_t sc_word,
                        const uint4* xq16, const float* xsc16) {
         const int sh = (u16 & 1) * 16;
         const float s0 = __fmul_rn(e4m3_byte_to_f32((sc_word >> sh) & 0xFFu) * 0.5f, xsc16[u16 * 2]);
         const float s1 = __fmul_rn(e4m3_byte_to_f32((sc_word >> (sh + 8)) & 0xFFu) * 0.5f, xsc16[u16 * 2 + 1]);
         const uint4 xq0 = xq16[u16 * 2];
         const uint4 xq1 = xq16[u16 * 2 + 1];
-        int d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.x & 0xFFFFu)), static_cast<int>(xq0.x), 0);
-        d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.x >> 16)), static_cast<int>(xq0.y), d0);
-        d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.y & 0xFFFFu)), static_cast<int>(xq0.z), d0);
-        d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.y >> 16)), static_cast<int>(xq0.w), d0);
-        int d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.z & 0xFFFFu)), static_cast<int>(xq1.x), 0);
-        d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.z >> 16)), static_cast<int>(xq1.y), d1);
-        d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.w & 0xFFFFu)), static_cast<int>(xq1.z), d1);
-        d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.w >> 16)), static_cast<int>(xq1.w), d1);
+        int d0, d1;
+        if constexpr (sizeof(Weight) == sizeof(uint2)) {
+            d0 = ternary_block_dp4a(pk16.x, xq0);
+            d1 = ternary_block_dp4a(pk16.y, xq1);
+        } else {
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.x & 0xFFFFu)), static_cast<int>(xq0.x), 0);
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.x >> 16)), static_cast<int>(xq0.y), d0);
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.y & 0xFFFFu)), static_cast<int>(xq0.z), d0);
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.y >> 16)), static_cast<int>(xq0.w), d0);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.z & 0xFFFFu)), static_cast<int>(xq1.x), 0);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.z >> 16)), static_cast<int>(xq1.y), d1);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.w & 0xFFFFu)), static_cast<int>(xq1.z), d1);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.w >> 16)), static_cast<int>(xq1.w), d1);
+        }
         return __fmaf_rn(static_cast<float>(d1), s1, __fmaf_rn(static_cast<float>(d0), s0, acc));
     };
 
-    for (int t_base = 0; t_base < cnt; t_base += 8) {
+    for (int t_base = 0; t_base < cnt; t_base += kTileT) {
         if (t_base > 0) __syncthreads();
-        const int tile_t = min(8, cnt - t_base);
+        const int tile_t = min(kTileT, cnt - t_base);
         if (threadIdx.x < tile_t) {
             smem_pairs[threadIdx.x] = exp_pairs[ex * 64 + t_base + threadIdx.x];
         }
-        for (int t = 0; t < tile_t; ++t) {
-            const int tok = exp_toks[ex * 64 + t_base + t];
-            const uint4* xq_tok = x_q8_u128 + static_cast<size_t>(tok) * 144u;
-            const float* xs_tok = x_sc16 + static_cast<size_t>(tok) * 144u;
+        if constexpr (StageMajor) {
+            __shared__ float partial[kTileT][32][17];
+            for (int t = 0; t < tile_t; ++t) {
+                const int tok = exp_toks[ex * 64 + t_base + t];
+                const uint4* xq_tok = x_q8_u128 + static_cast<size_t>(tok) * 144u;
+                const float* xs_tok = x_sc16 + static_cast<size_t>(tok) * 144u;
 
-            float lo = step_u16(0.0f, index, pk0, sc0, xq_tok, xs_tok);
-            lo = step_u16(lo, index + 32, pk2, sc2, xq_tok, xs_tok);
-            if (tail8) {
-                lo = step_u16(lo, index + 64, pk4, sc4, xq_tok, xs_tok);
+                float lo = step_u16(0.0f, index, pk0, sc0, xq_tok, xs_tok);
+                lo = step_u16(lo, index + 32, pk2, sc2, xq_tok, xs_tok);
+                if (tail8) {
+                    lo = step_u16(lo, index + 64, pk4, sc4, xq_tok, xs_tok);
+                }
+                float hi = step_u16(0.0f, index + 16, pk1, sc1, xq_tok, xs_tok);
+                hi = step_u16(hi, index + 48, pk3, sc3, xq_tok, xs_tok);
+                partial[t][row_in_block][index] = __fadd_rn(lo, hi);
             }
-            float hi = step_u16(0.0f, index + 16, pk1, sc1, xq_tok, xs_tok);
-            hi = step_u16(hi, index + 48, pk3, sc3, xq_tok, xs_tok);
+            __syncthreads();
+            for (int t = 0; t < tile_t; ++t) {
+                float dot = partial[t][warp_id * 2 + (lane >> 4)][lane & 15];
+                #pragma unroll
+                for (int mask = 8; mask > 0; mask >>= 1) {
+                    dot = __fadd_rn(dot, __shfl_xor_sync(0xffffffffu, dot, mask));
+                }
+                dot = __fmul_rn(dot, alpha_scaled);
+                const float u = __shfl_sync(0xffffffffu, dot, 16);
+                if (lane == 0) {
+                    const float g = dot;
+                    smem_ch[t][warp_id] =
+                        4.0f * ptx_tanh(g * 0.25f) * ptx_sigmoid(g) * 25.0f * ptx_tanh(u * 0.04f);
+                }
+            }
+        } else {
+            for (int t = 0; t < tile_t; ++t) {
+                const int tok = exp_toks[ex * 64 + t_base + t];
+                const uint4* xq_tok = x_q8_u128 + static_cast<size_t>(tok) * 144u;
+                const float* xs_tok = x_sc16 + static_cast<size_t>(tok) * 144u;
 
-            float dot = __fadd_rn(lo, hi);
-            #pragma unroll
-            for (int mask = 8; mask > 0; mask >>= 1) {
-                dot = __fadd_rn(dot, __shfl_xor_sync(0xffffffffu, dot, mask));
-            }
-            dot = __fmul_rn(dot, alpha_scaled);
-            const float u = __shfl_sync(0xffffffffu, dot, 16);
-            if (lane == 0) {
-                const float g = dot;
-                smem_ch[t][warp_id] =
-                    4.0f * ptx_tanh(g * 0.25f) * ptx_sigmoid(g) * 25.0f * ptx_tanh(u * 0.04f);
+                float lo = step_u16(0.0f, index, pk0, sc0, xq_tok, xs_tok);
+                lo = step_u16(lo, index + 32, pk2, sc2, xq_tok, xs_tok);
+                if (tail8) {
+                    lo = step_u16(lo, index + 64, pk4, sc4, xq_tok, xs_tok);
+                }
+                float hi = step_u16(0.0f, index + 16, pk1, sc1, xq_tok, xs_tok);
+                hi = step_u16(hi, index + 48, pk3, sc3, xq_tok, xs_tok);
+
+                float dot = __fadd_rn(lo, hi);
+                #pragma unroll
+                for (int mask = 8; mask > 0; mask >>= 1) {
+                    dot = __fadd_rn(dot, __shfl_xor_sync(0xffffffffu, dot, mask));
+                }
+                dot = __fmul_rn(dot, alpha_scaled);
+                const float u = __shfl_sync(0xffffffffu, dot, 16);
+                if (lane == 0) {
+                    const float g = dot;
+                    smem_ch[t][warp_id] =
+                        4.0f * ptx_tanh(g * 0.25f) * ptx_sigmoid(g) * 25.0f * ptx_tanh(u * 0.04f);
+                }
             }
         }
         __syncthreads();
@@ -10845,10 +11018,26 @@ INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_verify_up_stage_q8, (
     verify_gate_up_q8<PackedScales, true>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, active_exps, exp_counts, exp_toks, exp_pairs, out_q8_u32, out_sc16);
 }
 
-// Active-Expert Register-Cached NVFP4 MoE Down (`Grid: (288, min(128, B * 8))`, `Block: 256`, `0 B` SMEM!):
-// `6` CTAs/SM = `48` warps/SM (`100%` occupancy, `120 KiB` L1), `0` barriers, `0.0000-ULP` exact!
-template<bool PackedScales> __device__ __forceinline__ void ink2_moe_nvfp4_dp4a_verify_down_impl(
-    const uint4* __restrict__ w2_u128, const uint32_t* __restrict__ s2_u32, const float* __restrict__ a2,
+INK2_SCALE_KERNEL_LB(ink2_moe_ternary_dp4a_verify_up_half_q8, 512, 2, (
+    const uint2* __restrict__ w13_u128,        // [128, 2304, 72]
+    const uint32_t* __restrict__ s13_u32,      // [128, 2304, 36]
+    const float* __restrict__ a13,             // [128]
+    const uint4* __restrict__ x_q8_u128,       // [B, 144]
+    const float* __restrict__ x_sc16,          // [B, 144]
+    const int32_t* __restrict__ active_exps,   // [128]
+    const int32_t* __restrict__ exp_counts,    // [128]
+    const int32_t* __restrict__ exp_toks,      // [128, 64]
+    const int32_t* __restrict__ exp_pairs,     // [128, 64]
+    uint32_t* __restrict__ out_q8_u32,         // [B * 8, 288]
+    float* __restrict__ out_sc16),             // [B * 8, 72]
+    (w13_u128, s13_u32, a13, x_q8_u128, x_sc16, active_exps, exp_counts, exp_toks, exp_pairs, out_q8_u32, out_sc16)) {
+    verify_gate_up_q8<PackedScales, false>(w13_u128, s13_u32, a13, x_q8_u128, x_sc16, active_exps, exp_counts, exp_toks, exp_pairs, out_q8_u32, out_sc16);
+}
+
+// Active-Expert Register-Cached NVFP4 / 2-Bit Ternary MoE Down (`Grid: (288, min(128, B * 8))`, `Block: 256`):
+// Kept for multi-sequence (`ms_rows != 0`) verify rounds; upgraded with `Pre-pdl_wait` `L1::no_allocate` + `L2::evict_first`.
+template<bool PackedScales, class Weight = uint4> __device__ __forceinline__ void ink2_moe_nvfp4_dp4a_verify_down_impl(
+    const Weight* __restrict__ w2_u128, const uint32_t* __restrict__ s2_u32, const float* __restrict__ a2,
     const uint4* __restrict__ act_q8_u128, const float* __restrict__ act_sc16,
     const int32_t* __restrict__ active_exps, const int32_t* __restrict__ exp_counts,
     const int32_t* __restrict__ exp_pairs, float* __restrict__ pair_y);
@@ -10868,8 +11057,16 @@ extern "C" __global__ void ink2_moe_nvfp4_dp4a_verify_down_packed_scales(
     // Executes `pdl_wait()` inside `_impl` after prefetching `w2` weights.
     ink2_moe_nvfp4_dp4a_verify_down_impl<true>(w2_u128, s2_u32, a2, act_q8_u128, act_sc16, active_exps, exp_counts, exp_pairs, pair_y);
 }
-template<bool PackedScales> __device__ __forceinline__ void ink2_moe_nvfp4_dp4a_verify_down_impl(
-    const uint4* __restrict__ w2_u128,         // [128, 2304, 36]
+extern "C" __global__ void ink2_moe_ternary_dp4a_verify_down_packed_scales(
+    const uint2* __restrict__ w2_u128, const uint32_t* __restrict__ s2_u32, const float* __restrict__ a2,
+    const uint4* __restrict__ act_q8_u128, const float* __restrict__ act_sc16,
+    const int32_t* __restrict__ active_exps, const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_pairs, float* __restrict__ pair_y) {
+    // Executes `pdl_wait()` inside `_impl` after prefetching `w2` weights.
+    ink2_moe_nvfp4_dp4a_verify_down_impl<true>(w2_u128, s2_u32, a2, act_q8_u128, act_sc16, active_exps, exp_counts, exp_pairs, pair_y);
+}
+template<bool PackedScales, class Weight> __device__ __forceinline__ void ink2_moe_nvfp4_dp4a_verify_down_impl(
+    const Weight* __restrict__ w2_u128,        // [128, 2304, 36]
     const uint32_t* __restrict__ s2_u32,       // [128, 2304, 18]
     const float* __restrict__ a2,              // [128]
     const uint4* __restrict__ act_q8_u128,     // [B * 8, 72]
@@ -10896,14 +11093,21 @@ template<bool PackedScales> __device__ __forceinline__ void ink2_moe_nvfp4_dp4a_
     const int row = blockIdx.x * 8 + warp_id; // 288 * 8 = 2304 exact
     const bool tail = (lane < 4);
     const size_t r_idx = static_cast<size_t>(ex) * kD + row;
-    const uint4* row_u128 = w2_u128 + r_idx * 36u;
+    const Weight* row_u128 = w2_u128 + r_idx * 36u;
     const size_t sc_start = r_idx * 18u;
     const float expert_scale = a2[ex] * (1.0f / 2688.0f);
+    const uint64_t evict_pol = make_l2_evict_first_policy();
 
-    const uint4 pk_a = row_u128[lane];
-    const uint32_t sc_a = expert_scale_word<PackedScales, 6, 64>(s2_u32, sc_start + (lane >> 1));
-    const uint4 pk_b = tail ? row_u128[lane + 32] : make_uint4(0u, 0u, 0u, 0u);
-    const uint32_t sc_b = tail ? expert_scale_word<PackedScales, 6, 64>(s2_u32, sc_start + ((lane + 32) >> 1)) : 0u;
+    Weight pk_a{}, pk_b{};
+    uint32_t sc_a = 0u, sc_b = 0u;
+    if ((ex & 0x40000000) == 0) {
+        pk_a = ld_stream_ef_weight(row_u128 + lane, evict_pol);
+        sc_a = expert_scale_word_ef<PackedScales, 6, 64>(s2_u32, sc_start + (lane >> 1), evict_pol);
+        if (tail) {
+            pk_b = ld_stream_ef_weight(row_u128 + lane + 32, evict_pol);
+            sc_b = expert_scale_word_ef<PackedScales, 6, 64>(s2_u32, sc_start + ((lane + 32) >> 1), evict_pol);
+        }
+    }
 
     pdl_wait();
     pdl_trigger();
@@ -10911,21 +11115,27 @@ template<bool PackedScales> __device__ __forceinline__ void ink2_moe_nvfp4_dp4a_
     act_sc16 = pdl_in(act_sc16);
     exp_pairs = pdl_in(exp_pairs);
 
-    auto step_hoisted = [](float acc, int u16, const uint4& pk16, uint32_t sc4,
+    auto step_hoisted = [](float acc, int u16, const Weight& pk16, uint32_t sc4,
                            const uint4* aq, const float* asc) {
         const int sh = (u16 & 1) * 16;
         const float s0 = __fmul_rn(e4m3_byte_to_f32((sc4 >> sh) & 0xFFu) * 0.5f, asc[u16 * 2]);
         const float s1 = __fmul_rn(e4m3_byte_to_f32((sc4 >> (sh + 8)) & 0xFFu) * 0.5f, asc[u16 * 2 + 1]);
         const uint4 xq0 = aq[u16 * 2];
         const uint4 xq1 = aq[u16 * 2 + 1];
-        int d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.x & 0xFFFFu)), static_cast<int>(xq0.x), 0);
-        d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.x >> 16)), static_cast<int>(xq0.y), d0);
-        d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.y & 0xFFFFu)), static_cast<int>(xq0.z), d0);
-        d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.y >> 16)), static_cast<int>(xq0.w), d0);
-        int d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.z & 0xFFFFu)), static_cast<int>(xq1.x), 0);
-        d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.z >> 16)), static_cast<int>(xq1.y), d1);
-        d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.w & 0xFFFFu)), static_cast<int>(xq1.z), d1);
-        d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.w >> 16)), static_cast<int>(xq1.w), d1);
+        int d0, d1;
+        if constexpr (sizeof(Weight) == sizeof(uint2)) {
+            d0 = ternary_block_dp4a(pk16.x, xq0);
+            d1 = ternary_block_dp4a(pk16.y, xq1);
+        } else {
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.x & 0xFFFFu)), static_cast<int>(xq0.x), 0);
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.x >> 16)), static_cast<int>(xq0.y), d0);
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.y & 0xFFFFu)), static_cast<int>(xq0.z), d0);
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.y >> 16)), static_cast<int>(xq0.w), d0);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.z & 0xFFFFu)), static_cast<int>(xq1.x), 0);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.z >> 16)), static_cast<int>(xq1.y), d1);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.w & 0xFFFFu)), static_cast<int>(xq1.z), d1);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.w >> 16)), static_cast<int>(xq1.w), d1);
+        }
         return __fmaf_rn(static_cast<float>(d1), s1, __fmaf_rn(static_cast<float>(d0), s0, acc));
     };
 
@@ -10940,6 +11150,237 @@ template<bool PackedScales> __device__ __forceinline__ void ink2_moe_nvfp4_dp4a_
         const float dot = warp_sum(acc);
         if (lane == 0) {
             pair_y[static_cast<size_t>(pair) * kD + row] = __fmul_rn(dot, expert_scale);
+        }
+    }
+}
+
+// Zero-`pair_y` Fused Active-Expert NVFP4 / 2-Bit Ternary Verify Down + Top-8 Combine + `short_conv4` + Residual (`Issue #316`):
+// `Grid: (1152, 1)`, `Block: 256` (`8` warps, `kRows = 2` channels/CTA, `576 B` SMEM -> `120 KiB` L1, `0` atomics!).
+// - Preloads Wave 0 (`active_exps[0..7]`) `w2` + `s2` with `asm volatile` `L1::no_allocate` + `L2::evict_first` BEFORE `pdl_wait()`.
+// - Loads each unique active expert's `w2` rows EXACTLY ONCE across all `B = 1..8` verify tokens, writing `smem_pair_y[64][2]`.
+// - Folds `k = 0..7` in fixed IEEE-754 FMA order and steps `eval_conv4_step` across `b = 0..B-1` (`0.0000-ULP` batch invariant!).
+template<bool PackedScales, class Weight = uint4> __device__ __forceinline__ void ink2_moe_nvfp4_dp4a_verify_down_conv_impl(
+    const Weight* __restrict__ weights, const uint32_t* __restrict__ s2_u32, const float* __restrict__ a2,
+    const uint4* __restrict__ act_q8_u128, const float* __restrict__ act_sc16,
+    const int32_t* __restrict__ active_exps, const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_pairs, const float* __restrict__ sel_wts,
+    const float4* __restrict__ w_conv4, float* __restrict__ hist3,
+    float* __restrict__ cur_inout, float* __restrict__ seq_out, int32_t B);
+extern "C" __global__ __launch_bounds__(256, 3) void ink2_moe_nvfp4_dp4a_verify_down_conv(
+    const uint4* __restrict__ w2_u128, const uint32_t* __restrict__ s2_u32, const float* __restrict__ a2,
+    const uint4* __restrict__ act_q8_u128, const float* __restrict__ act_sc16,
+    const int32_t* __restrict__ active_exps, const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_pairs, const float* __restrict__ sel_wts,
+    const float4* __restrict__ w_conv4, float* __restrict__ hist3,
+    float* __restrict__ cur_inout, float* __restrict__ seq_out, int32_t B) {
+    // Executes `pdl_wait()` inside `_impl` after prefetching Wave-0 `w2` weights.
+    ink2_moe_nvfp4_dp4a_verify_down_conv_impl<false>(
+        w2_u128, s2_u32, a2, act_q8_u128, act_sc16, active_exps, exp_counts,
+        exp_pairs, sel_wts, w_conv4, hist3, cur_inout, seq_out, B);
+}
+extern "C" __global__ __launch_bounds__(256, 3) void ink2_moe_nvfp4_dp4a_verify_down_conv_packed_scales(
+    const uint4* __restrict__ w2_u128, const uint32_t* __restrict__ s2_u32, const float* __restrict__ a2,
+    const uint4* __restrict__ act_q8_u128, const float* __restrict__ act_sc16,
+    const int32_t* __restrict__ active_exps, const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_pairs, const float* __restrict__ sel_wts,
+    const float4* __restrict__ w_conv4, float* __restrict__ hist3,
+    float* __restrict__ cur_inout, float* __restrict__ seq_out, int32_t B) {
+    // Executes `pdl_wait()` inside `_impl` after prefetching Wave-0 `w2` weights.
+    ink2_moe_nvfp4_dp4a_verify_down_conv_impl<true>(
+        w2_u128, s2_u32, a2, act_q8_u128, act_sc16, active_exps, exp_counts,
+        exp_pairs, sel_wts, w_conv4, hist3, cur_inout, seq_out, B);
+}
+extern "C" __global__ __launch_bounds__(256, 5) void ink2_moe_ternary_dp4a_verify_down_conv_packed_scales(
+    const uint2* __restrict__ w2_u128, const uint32_t* __restrict__ s2_u32, const float* __restrict__ a2,
+    const uint4* __restrict__ act_q8_u128, const float* __restrict__ act_sc16,
+    const int32_t* __restrict__ active_exps, const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_pairs, const float* __restrict__ sel_wts,
+    const float4* __restrict__ w_conv4, float* __restrict__ hist3,
+    float* __restrict__ cur_inout, float* __restrict__ seq_out, int32_t B) {
+    // Executes `pdl_wait()` inside `_impl` after prefetching Wave-0 `w2` weights.
+    ink2_moe_nvfp4_dp4a_verify_down_conv_impl<true>(
+        w2_u128, s2_u32, a2, act_q8_u128, act_sc16, active_exps, exp_counts,
+        exp_pairs, sel_wts, w_conv4, hist3, cur_inout, seq_out, B);
+}
+template<bool PackedScales, class Weight> __device__ __forceinline__ void ink2_moe_nvfp4_dp4a_verify_down_conv_impl(
+    const Weight* __restrict__ weights,        // [128, 2304, 36]
+    const uint32_t* __restrict__ s2_u32,       // [128, 2304, 18]
+    const float* __restrict__ a2,              // [128]
+    const uint4* __restrict__ act_q8_u128,     // [B * 8, 72]
+    const float* __restrict__ act_sc16,        // [B * 8, 72]
+    const int32_t* __restrict__ active_exps,   // [128]
+    const int32_t* __restrict__ exp_counts,    // [128]
+    const int32_t* __restrict__ exp_pairs,     // [128, 64]
+    const float* __restrict__ sel_wts,         // [B * 8]
+    const float4* __restrict__ w_conv4,        // [2304]
+    float* __restrict__ hist3,                 // [2304 * 3]
+    float* __restrict__ cur_inout,             // [B, 2304]
+    float* __restrict__ seq_out,               // nullable ([3 + B, 2304])
+    int32_t B) {
+    constexpr int kRows = 2;
+    __shared__ float smem_pair_y[64][kRows];   // 512 B
+    __shared__ float smem_x[8][kRows];         //  64 B -> 576 B total user SMEM
+
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;                    // 0..7 (8 warps = 8 unique experts/wave)
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * kRows;
+    const bool tail = (lane < 4);
+    const int max_active = min(128, B * 8);
+    const uint64_t evict_pol = make_l2_evict_first_policy();
+
+    // Pre-`pdl_wait()` Wave-0 weight preload: `router_topk8_groups_*` completed prior to `verify_up`'s
+    // `pdl_wait()`, so `active_exps` and `exp_counts` are guaranteed committed on entry!
+    const int ex0 = (w < max_active) ? ld_ca_i32(active_exps + w) : -1;
+    const int cnt0 = (ex0 >= 0) ? ld_ca_i32(exp_counts + ex0) : 0;
+    Weight pk_a[kRows], pk_b[kRows];
+    uint32_t sc_a[kRows], sc_b[kRows];
+    float alpha0 = 0.0f;
+    if (cnt0 > 0) {
+        alpha0 = a2[ex0] * (1.0f / 2688.0f);
+        #pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const size_t r_idx = static_cast<size_t>(ex0) * kD + (row0 + r);
+            const Weight* row_ptr = weights + r_idx * 36u;
+            const size_t sc_start = r_idx * 18u;
+            pk_a[r] = ld_stream_ef_weight(row_ptr + lane, evict_pol);
+            sc_a[r] = expert_scale_word_ef<PackedScales, 6, 64>(s2_u32, sc_start + (lane >> 1), evict_pol);
+            if (tail) {
+                pk_b[r] = ld_stream_ef_weight(row_ptr + lane + 32, evict_pol);
+                sc_b[r] = expert_scale_word_ef<PackedScales, 6, 64>(s2_u32, sc_start + ((lane + 32) >> 1), evict_pol);
+            } else {
+                pk_b[r] = {};
+                sc_b[r] = 0u;
+            }
+        }
+    }
+
+    pdl_wait();
+    pdl_trigger();
+    act_q8_u128 = pdl_in(act_q8_u128);
+    act_sc16 = pdl_in(act_sc16);
+    exp_pairs = pdl_in(exp_pairs);
+    sel_wts = pdl_in(sel_wts);
+    hist3 = pdl_in_mut(hist3);
+    cur_inout = pdl_in_mut(cur_inout);
+    seq_out = pdl_in_mut(seq_out);
+
+    auto step_hoisted = [](float acc, int u16, const Weight& pk16, uint32_t sc4,
+                           const uint4* aq, const float* asc) {
+        const int sh = (u16 & 1) * 16;
+        const float s0 = __fmul_rn(e4m3_byte_to_f32((sc4 >> sh) & 0xFFu) * 0.5f, asc[u16 * 2]);
+        const float s1 = __fmul_rn(e4m3_byte_to_f32((sc4 >> (sh + 8)) & 0xFFu) * 0.5f, asc[u16 * 2 + 1]);
+        const uint4 xq0 = aq[u16 * 2];
+        const uint4 xq1 = aq[u16 * 2 + 1];
+        int d0, d1;
+        if constexpr (sizeof(Weight) == sizeof(uint2)) {
+            d0 = ternary_block_dp4a(pk16.x, xq0);
+            d1 = ternary_block_dp4a(pk16.y, xq1);
+        } else {
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.x & 0xFFFFu)), static_cast<int>(xq0.x), 0);
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.x >> 16)), static_cast<int>(xq0.y), d0);
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.y & 0xFFFFu)), static_cast<int>(xq0.z), d0);
+            d0 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.y >> 16)), static_cast<int>(xq0.w), d0);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.z & 0xFFFFu)), static_cast<int>(xq1.x), 0);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.z >> 16)), static_cast<int>(xq1.y), d1);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.w & 0xFFFFu)), static_cast<int>(xq1.z), d1);
+            d1 = __dp4a(static_cast<int>(decode_4x_e2m1_nibbles16_to_2x_s8(pk16.w >> 16)), static_cast<int>(xq1.w), d1);
+        }
+        return __fmaf_rn(static_cast<float>(d1), s1, __fmaf_rn(static_cast<float>(d0), s0, acc));
+    };
+
+    if (cnt0 > 0) {
+        for (int t = 0; t < cnt0; ++t) {
+            const int pair = exp_pairs[ex0 * 64 + t];
+            const uint4* aq = act_q8_u128 + static_cast<size_t>(pair) * 72u;
+            const float* asc = act_sc16 + static_cast<size_t>(pair) * 72u;
+            #pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                float acc = step_hoisted(0.0f, lane, pk_a[r], sc_a[r], aq, asc);
+                if (tail) acc = step_hoisted(acc, lane + 32, pk_b[r], sc_b[r], aq, asc);
+                const float dot = warp_sum(acc);
+                if (lane == 0) {
+                    smem_pair_y[pair][r] = __fmul_rn(dot, alpha0);
+                }
+            }
+        }
+    }
+
+    for (int u_base = 8; u_base < max_active; u_base += 8) {
+        const int ex_head = ld_ca_i32(active_exps + u_base);
+        if (ex_head < 0) break;
+        const int u = u_base + w;
+        const int ex = (u < max_active) ? ((w == 0) ? ex_head : ld_ca_i32(active_exps + u)) : -1;
+        const int cnt = (ex >= 0) ? ld_ca_i32(exp_counts + ex) : 0;
+        if (cnt > 0) {
+            const float alpha = a2[ex] * (1.0f / 2688.0f);
+            #pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                const size_t r_idx = static_cast<size_t>(ex) * kD + (row0 + r);
+                const Weight* row_ptr = weights + r_idx * 36u;
+                const size_t sc_start = r_idx * 18u;
+                pk_a[r] = ld_stream_ef_weight(row_ptr + lane, evict_pol);
+                sc_a[r] = expert_scale_word_ef<PackedScales, 6, 64>(s2_u32, sc_start + (lane >> 1), evict_pol);
+                if (tail) {
+                    pk_b[r] = ld_stream_ef_weight(row_ptr + lane + 32, evict_pol);
+                    sc_b[r] = expert_scale_word_ef<PackedScales, 6, 64>(s2_u32, sc_start + ((lane + 32) >> 1), evict_pol);
+                }
+            }
+            for (int t = 0; t < cnt; ++t) {
+                const int pair = exp_pairs[ex * 64 + t];
+                const uint4* aq = act_q8_u128 + static_cast<size_t>(pair) * 72u;
+                const float* asc = act_sc16 + static_cast<size_t>(pair) * 72u;
+                #pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    float acc = step_hoisted(0.0f, lane, pk_a[r], sc_a[r], aq, asc);
+                    if (tail) acc = step_hoisted(acc, lane + 32, pk_b[r], sc_b[r], aq, asc);
+                    const float dot = warp_sum(acc);
+                    if (lane == 0) {
+                        smem_pair_y[pair][r] = __fmul_rn(dot, alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tid < 32) {
+        if (tid < B * kRows) {
+            const int b = tid >> 1;
+            const int r = tid & 1;
+            float x = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                x = __fmaf_rn(smem_pair_y[b * 8 + k][r], sel_wts[b * 8 + k], x);
+            }
+            smem_x[b][r] = x;
+        }
+        __syncwarp();
+        if (tid < kRows) {
+            const int c = row0 + tid;
+            const float4 wc = w_conv4[c];
+            float* h = hist3 + c * 3;
+            float h0 = h[0], h1 = h[1], h2 = h[2];
+            if (seq_out != nullptr) {
+                seq_out[c] = h0;
+                seq_out[kD + c] = h1;
+                seq_out[2 * kD + c] = h2;
+            }
+            const float4 no_dyn = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int b = 0; b < B; ++b) {
+                const float x = smem_x[b][tid];
+                if (seq_out != nullptr) {
+                    seq_out[static_cast<size_t>(3 + b) * kD + c] = x;
+                }
+                const float res = cur_inout[static_cast<size_t>(b) * kD + c];
+                cur_inout[static_cast<size_t>(b) * kD + c] = eval_conv4_step(wc, h0, h1, h2, x, 0, no_dyn, 1, res);
+                h0 = h1;
+                h1 = h2;
+                h2 = x;
+            }
+            h[0] = h0;
+            h[1] = h1;
+            h[2] = h2;
         }
     }
 }
@@ -10973,7 +11414,8 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_verify_up_situ, __launch_bounds__(256, 2), (
     const int is_up = warp_id & 1;
     const int r = m * 2 + is_up;
     const size_t row_idx = static_cast<size_t>(ex) * (2u * kFf) + r;
-    const Mxfp8Row<Indexed> row_fp8(w13_u128, row_idx * 144u);
+    const uint64_t evict_pol = make_l2_evict_first_policy();
+    const Mxfp8RowEf<Indexed> row_fp8(w13_u128, row_idx * 144u, evict_pol);
     const unsigned sc_start = static_cast<unsigned>(row_idx * 18u);
 
     uint4 wp[4];
@@ -10982,11 +11424,11 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_verify_up_situ, __launch_bounds__(256, 2), (
     for (int it = 0; it < 4; ++it) {
         const int u16 = lane + 32 * it;
         wp[it] = row_fp8[u16];
-        esc[it] = load_e8m0_scale<PackedScales>(s13_u32, sc_start, u16);
+        esc[it] = load_e8m0_scale_ef<PackedScales>(s13_u32, sc_start, u16, evict_pol);
     }
     const bool tail16 = (lane < 16);
     const uint4 wp4 = tail16 ? row_fp8[lane + 128] : make_uint4(0u, 0u, 0u, 0u);
-    const float esc4 = tail16 ? load_e8m0_scale<PackedScales>(s13_u32, sc_start, lane + 128) : 0.0f;
+    const float esc4 = tail16 ? load_e8m0_scale_ef<PackedScales>(s13_u32, sc_start, lane + 128, evict_pol) : 0.0f;
 
     for (int t_base = 0; t_base < cnt; t_base += 8) {
         if (t_base > 0) __syncthreads();
@@ -11021,7 +11463,7 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_verify_up_situ, __launch_bounds__(256, 2), (
 }
 
 // Active-Expert Register-Cached MXFP8 Down (`Grid: (288, min(128, B * 8))`, `Block: 256`, `0 B` SMEM!):
-// `4` CTAs/SM = `32` warps/SM, `0` barriers, `0.0000-ULP` exact!
+// Kept for multi-sequence (`ms_rows != 0`) verify rounds; upgraded with `Pre-pdl_wait` `L1::no_allocate` + `L2::evict_first`.
 INK2_INDEXED_KERNEL(ink2_moe_mxfp8_verify_down, , (
     const uint4* __restrict__ w2_u128,         // [128, 2304, 72]
     const uint32_t* __restrict__ s2_u32,       // [128, 2304, 9]
@@ -11049,7 +11491,8 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_verify_down, , (
     const int row = blockIdx.x * 8 + warp_id; // 288 * 8 = 2304 exact
     const bool tail8 = (lane < 8);
     const size_t r_idx = static_cast<size_t>(ex) * kD + row;
-    const Mxfp8Row<Indexed> row_fp8(w2_u128, r_idx * 72u);
+    const uint64_t evict_pol = make_l2_evict_first_policy();
+    const Mxfp8RowEf<Indexed> row_fp8(w2_u128, r_idx * 72u, evict_pol);
     const unsigned sc_start = static_cast<unsigned>(r_idx * 9u);
 
     uint4 wp[2];
@@ -11058,10 +11501,10 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_verify_down, , (
     for (int it = 0; it < 2; ++it) {
         const int u16 = lane + 32 * it;
         wp[it] = row_fp8[u16];
-        esc[it] = load_e8m0_scale<PackedScales>(s2_u32, sc_start, u16);
+        esc[it] = load_e8m0_scale_ef<PackedScales>(s2_u32, sc_start, u16, evict_pol);
     }
     const uint4 wp_tail = tail8 ? row_fp8[lane + 64] : make_uint4(0u, 0u, 0u, 0u);
-    const float esc_tail = tail8 ? load_e8m0_scale<PackedScales>(s2_u32, sc_start, lane + 64) : 0.0f;
+    const float esc_tail = tail8 ? load_e8m0_scale_ef<PackedScales>(s2_u32, sc_start, lane + 64, evict_pol) : 0.0f;
 
     pdl_wait();
     pdl_trigger();
@@ -11080,6 +11523,176 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_verify_down, , (
         const float dot = warp_sum(acc);
         if (lane == 0) {
             pair_y[static_cast<size_t>(pair) * kD + row] = dot;
+        }
+    }
+}
+
+// Zero-`pair_y` Fused Active-Expert MXFP8 Verify Down + Top-8 Combine + `short_conv4` + Residual (`Issue #316`):
+// `Grid: (1152, 1)`, `Block: 256` (`8` warps, `kRows = 2` channels/CTA, `576 B` SMEM -> `120 KiB` L1, `0` atomics!).
+INK2_INDEXED_KERNEL(ink2_moe_mxfp8_verify_down_conv, __launch_bounds__(256, 2), (
+    const uint4* __restrict__ w2_u128,         // [128, 2304, 72]
+    const uint32_t* __restrict__ s2_u32,       // [128, 2304, 9]
+    const float4* __restrict__ act4_base,      // [B * 8, 288]
+    const int32_t* __restrict__ active_exps,   // [128]
+    const int32_t* __restrict__ exp_counts,    // [128]
+    const int32_t* __restrict__ exp_pairs,     // [128, 64]
+    const float* __restrict__ sel_wts,         // [B * 8]
+    const float4* __restrict__ w_conv4,        // [2304]
+    float* __restrict__ hist3,                 // [2304 * 3]
+    float* __restrict__ cur_inout,             // [B, 2304]
+    float* __restrict__ seq_out,               // nullable ([3 + B, 2304])
+    int32_t B),
+    (w2_u128, s2_u32, act4_base, active_exps, exp_counts, exp_pairs, sel_wts, w_conv4, hist3, cur_inout, seq_out, B)) {
+    constexpr int kRows = 2;
+    __shared__ float smem_pair_y[64][kRows];
+    __shared__ float smem_x[8][kRows];
+
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * kRows;
+    const bool tail8 = (lane < 8);
+    const int max_active = min(128, B * 8);
+    const uint64_t evict_pol = make_l2_evict_first_policy();
+
+    const int ex0 = (w < max_active) ? ld_ca_i32(active_exps + w) : -1;
+    const int cnt0 = (ex0 >= 0) ? ld_ca_i32(exp_counts + ex0) : 0;
+    uint4 wp[kRows][2];
+    uint4 wp_tail[kRows];
+    float esc[kRows][2];
+    float esc_tail[kRows];
+    if (cnt0 > 0) {
+        #pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const size_t r_idx = static_cast<size_t>(ex0) * kD + (row0 + r);
+            const Mxfp8RowEf<Indexed> row_fp8(w2_u128, r_idx * 72u, evict_pol);
+            const unsigned sc_start = static_cast<unsigned>(r_idx * 9u);
+            #pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int u16 = lane + 32 * it;
+                wp[r][it] = row_fp8[u16];
+                esc[r][it] = load_e8m0_scale_ef<PackedScales>(s2_u32, sc_start, u16, evict_pol);
+            }
+            if (tail8) {
+                wp_tail[r] = row_fp8[lane + 64];
+                esc_tail[r] = load_e8m0_scale_ef<PackedScales>(s2_u32, sc_start, lane + 64, evict_pol);
+            } else {
+                wp_tail[r] = make_uint4(0u, 0u, 0u, 0u);
+                esc_tail[r] = 0.0f;
+            }
+        }
+    }
+
+    pdl_wait();
+    pdl_trigger();
+    act4_base = pdl_in(act4_base);
+    exp_pairs = pdl_in(exp_pairs);
+    sel_wts = pdl_in(sel_wts);
+    hist3 = pdl_in_mut(hist3);
+    cur_inout = pdl_in_mut(cur_inout);
+    seq_out = pdl_in_mut(seq_out);
+
+    if (cnt0 > 0) {
+        for (int t = 0; t < cnt0; ++t) {
+            const int pair = exp_pairs[ex0 * 64 + t];
+            const float4* ak = act4_base + static_cast<size_t>(pair) * 288u;
+            #pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                float acc = 0.0f;
+                acc = __fmaf_rn(dot_mxfp8_u128_exact(wp[r][0], ak + lane * 4), esc[r][0], acc);
+                acc = __fmaf_rn(dot_mxfp8_u128_exact(wp[r][1], ak + (lane + 32) * 4), esc[r][1], acc);
+                if (tail8) {
+                    acc = __fmaf_rn(dot_mxfp8_u128_exact(wp_tail[r], ak + (lane + 64) * 4), esc_tail[r], acc);
+                }
+                const float dot = warp_sum(acc);
+                if (lane == 0) {
+                    smem_pair_y[pair][r] = dot;
+                }
+            }
+        }
+    }
+
+    for (int u_base = 8; u_base < max_active; u_base += 8) {
+        const int ex_head = ld_ca_i32(active_exps + u_base);
+        if (ex_head < 0) break;
+        const int u = u_base + w;
+        const int ex = (u < max_active) ? ((w == 0) ? ex_head : ld_ca_i32(active_exps + u)) : -1;
+        const int cnt = (ex >= 0) ? ld_ca_i32(exp_counts + ex) : 0;
+        if (cnt > 0) {
+            #pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                const size_t r_idx = static_cast<size_t>(ex) * kD + (row0 + r);
+                const Mxfp8RowEf<Indexed> row_fp8(w2_u128, r_idx * 72u, evict_pol);
+                const unsigned sc_start = static_cast<unsigned>(r_idx * 9u);
+                #pragma unroll
+                for (int it = 0; it < 2; ++it) {
+                    const int u16 = lane + 32 * it;
+                    wp[r][it] = row_fp8[u16];
+                    esc[r][it] = load_e8m0_scale_ef<PackedScales>(s2_u32, sc_start, u16, evict_pol);
+                }
+                if (tail8) {
+                    wp_tail[r] = row_fp8[lane + 64];
+                    esc_tail[r] = load_e8m0_scale_ef<PackedScales>(s2_u32, sc_start, lane + 64, evict_pol);
+                }
+            }
+            for (int t = 0; t < cnt; ++t) {
+                const int pair = exp_pairs[ex * 64 + t];
+                const float4* ak = act4_base + static_cast<size_t>(pair) * 288u;
+                #pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    float acc = 0.0f;
+                    acc = __fmaf_rn(dot_mxfp8_u128_exact(wp[r][0], ak + lane * 4), esc[r][0], acc);
+                    acc = __fmaf_rn(dot_mxfp8_u128_exact(wp[r][1], ak + (lane + 32) * 4), esc[r][1], acc);
+                    if (tail8) {
+                        acc = __fmaf_rn(dot_mxfp8_u128_exact(wp_tail[r], ak + (lane + 64) * 4), esc_tail[r], acc);
+                    }
+                    const float dot = warp_sum(acc);
+                    if (lane == 0) {
+                        smem_pair_y[pair][r] = dot;
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tid < 32) {
+        if (tid < B * kRows) {
+            const int b = tid >> 1;
+            const int r = tid & 1;
+            float x = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                x = __fmaf_rn(smem_pair_y[b * 8 + k][r], sel_wts[b * 8 + k], x);
+            }
+            smem_x[b][r] = x;
+        }
+        __syncwarp();
+        if (tid < kRows) {
+            const int c = row0 + tid;
+            const float4 wc = w_conv4[c];
+            float* h = hist3 + c * 3;
+            float h0 = h[0], h1 = h[1], h2 = h[2];
+            if (seq_out != nullptr) {
+                seq_out[c] = h0;
+                seq_out[kD + c] = h1;
+                seq_out[2 * kD + c] = h2;
+            }
+            const float4 no_dyn = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int b = 0; b < B; ++b) {
+                const float x = smem_x[b][tid];
+                if (seq_out != nullptr) {
+                    seq_out[static_cast<size_t>(3 + b) * kD + c] = x;
+                }
+                const float res = cur_inout[static_cast<size_t>(b) * kD + c];
+                cur_inout[static_cast<size_t>(b) * kD + c] = eval_conv4_step(wc, h0, h1, h2, x, 0, no_dyn, 1, res);
+                h0 = h1;
+                h1 = h2;
+                h2 = x;
+            }
+            h[0] = h0;
+            h[1] = h1;
+            h[2] = h2;
         }
     }
 }
@@ -11158,12 +11771,6 @@ __device__ __forceinline__ float warp_max(float v) {
 
 __device__ __forceinline__ void cp_async16_cg(void* smem_dst, const void* gmem_src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32_ptr(smem_dst)), "l"(gmem_src) : "memory");
-}
-
-__device__ __forceinline__ uint64_t make_l2_evict_first_policy() {
-    uint64_t policy;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
-    return policy;
 }
 
 __device__ __forceinline__ void cp_async16_cg_evict_last_tile(

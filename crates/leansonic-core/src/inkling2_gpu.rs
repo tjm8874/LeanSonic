@@ -566,8 +566,13 @@ struct ExpertKernels {
     mxfp8_grouped_down: CUfunction,
     nvfp4_dp4a_verify_up_half_q8: Option<CUfunction>,
     nvfp4_dp4a_verify_down: Option<CUfunction>,
+    nvfp4_dp4a_verify_down_conv: Option<CUfunction>,
+    ternary_verify_up: Option<CUfunction>,
+    ternary_verify_down: Option<CUfunction>,
+    ternary_verify_down_conv: Option<CUfunction>,
     mxfp8_verify_up_situ: Option<CUfunction>,
     mxfp8_verify_down: Option<CUfunction>,
+    mxfp8_verify_down_conv: Option<CUfunction>,
     nvfp4_tc_up_situ: Option<CUfunction>,
     nvfp4_tc_up_stage: Option<CUfunction>,
     nvfp4_tc_down: Option<CUfunction>,
@@ -4282,8 +4287,13 @@ impl Inkling2GpuEngine {
                 mxfp8_grouped_down: load_scalar("grouped_down")?,
                 nvfp4_dp4a_verify_up_half_q8: load("nvfp4_dp4a_verify_up_half_q8").ok(),
                 nvfp4_dp4a_verify_down: load("nvfp4_dp4a_verify_down").ok(),
+                nvfp4_dp4a_verify_down_conv: load("nvfp4_dp4a_verify_down_conv").ok(),
+                ternary_verify_up: load("ternary_dp4a_verify_up_half_q8").ok(),
+                ternary_verify_down: load("ternary_dp4a_verify_down").ok(),
+                ternary_verify_down_conv: load("ternary_dp4a_verify_down_conv").ok(),
                 mxfp8_verify_up_situ: load_scalar("verify_up_situ").ok(),
                 mxfp8_verify_down: load_scalar("verify_down").ok(),
+                mxfp8_verify_down_conv: load_scalar("verify_down_conv").ok(),
                 nvfp4_tc_up_stage: set_dyn_smem(load("nvfp4_tc_up_stage").ok(), 62_976)?,
                 nvfp4_tc_up_situ: set_dyn_smem(load("nvfp4_tc_up_situ").ok(), 62_976)?,
                 nvfp4_tc_down: set_dyn_smem(load("nvfp4_tc_down").ok(), 62_976)?,
@@ -11174,6 +11184,15 @@ impl Inkling2GpuEngine {
         }
 
         let mut moe_wrote_f16 = false;
+        let mut moe_fused_conv_done = false;
+        let allow_verify_down_conv = self.ms_rows.get() == 0
+            && b_len <= MAX_SPEC_TOKENS
+            && std::env::var("LEANSONIC_VERIFY_DOWN_CONV").map_or(b_len == 1, |v| v != "0");
+        let mlp_seq_ptr = if record_seq {
+            slot_seq_base + (4352 * CONV_SEQ_STEPS * 4) as u64
+        } else {
+            0
+        };
         match &l.expert_scales {
             ExpertScales::Nvfp4 { s13, a13, s2, a2 } => {
                 let (opt_up, opt_dn, nvfp4_grid_x, nvfp4_block, nvfp4_tile_toks, nvfp4_smem) =
@@ -11630,63 +11649,201 @@ impl Inkling2GpuEngine {
                         )?;
                     }
                     moe_wrote_f16 = true;
-                } else if let (true, Some(f_vup), Some(f_vdn)) = (
-                    active_groups_ready && b_len <= MAX_SPEC_TOKENS,
-                    s13.kernels.nvfp4_dp4a_verify_up_half_q8,
-                    s2.kernels.nvfp4_dp4a_verify_down,
-                ) {
-                    if !mlp_q8_16_ready {
+                } else if active_groups_ready && b_len <= MAX_SPEC_TOKENS {
+                    let ternary_up =
+                        self.ternary_up_scratch.is_some() && matches!(w13, TierBuf::Vram(_));
+                    let stage_cached = self
+                        .gate_stage_cache
+                        .get(il)
+                        .and_then(Option::as_ref)
+                        .filter(|_| !ternary_up)
+                        .zip(self.fns.single_gate);
+                    let opt_vup = if ternary_up && s13.kernels.ternary_verify_up.is_some() {
+                        s13.kernels.ternary_verify_up
+                    } else if let Some((_, sg)) = stage_cached {
+                        Some(sg.verify)
+                    } else {
+                        s13.kernels.nvfp4_dp4a_verify_up_half_q8
+                    };
+                    let ternary_dn = self.ternary_down_layers[il];
+                    let opt_vdn_conv = if !allow_verify_down_conv {
+                        None
+                    } else if ternary_dn {
+                        s2.kernels.ternary_verify_down_conv
+                    } else {
+                        s2.kernels.nvfp4_dp4a_verify_down_conv
+                    };
+                    let opt_vdn_pair = if ternary_dn && s2.kernels.ternary_verify_down.is_some() {
+                        s2.kernels.ternary_verify_down
+                    } else {
+                        s2.kernels.nvfp4_dp4a_verify_down
+                    };
+                    if let (Some(f_vup), true) =
+                        (opt_vup, opt_vdn_conv.is_some() || opt_vdn_pair.is_some())
+                    {
+                        if !mlp_q8_16_ready {
+                            self.enqueue_quant_q8_16_b(
+                                stream,
+                                self.prefill.layer_workspace.mlp_hidden,
+                                b_len,
+                                D,
+                            )?;
+                        }
+                        let max_active = (b_len * TOP_K).min(N_EXP) as u32;
+                        let mut pw13 = if ternary_up && s13.kernels.ternary_verify_up.is_some() {
+                            w13.ptr()
+                        } else if let Some((buf, _)) = stage_cached {
+                            buf.ptr
+                        } else {
+                            self.raw_nvfp4_up(stream, w13)?
+                        };
+                        let mut ps13 = s13.buffer.ptr;
+                        let mut pa13 = a13.ptr;
+                        let mut pxq = self.prefill.d_b_act_codes.ptr;
+                        let mut pxs = self.prefill.d_b_act_scales.ptr;
+                        let mut pact_exps = self.d_b_active_exps.ptr;
+                        let mut pcnt = self.d_b_exp_counts.ptr;
+                        let mut ptok = self.prefill.d_b_exp_toks.ptr;
+                        let mut ppair = self.prefill.d_b_exp_pairs.ptr;
+                        // Stage quantized intermediate `[B * 8, FF]` inside disjoint `d_b_activations` (`>= 2.25 MiB`)!
+                        let mut pout_q8 = self.prefill.d_b_activations.ptr;
+                        let mut pout_sc = pout_q8 + (MAX_SPEC_TOKENS * TOP_K * FF) as u64;
+                        let mut up_args: [*mut c_void; 11] = [
+                            (&mut pw13 as *mut _) as *mut c_void,
+                            (&mut ps13 as *mut _) as *mut c_void,
+                            (&mut pa13 as *mut _) as *mut c_void,
+                            (&mut pxq as *mut _) as *mut c_void,
+                            (&mut pxs as *mut _) as *mut c_void,
+                            (&mut pact_exps as *mut _) as *mut c_void,
+                            (&mut pcnt as *mut _) as *mut c_void,
+                            (&mut ptok as *mut _) as *mut c_void,
+                            (&mut ppair as *mut _) as *mut c_void,
+                            (&mut pout_q8 as *mut _) as *mut c_void,
+                            (&mut pout_sc as *mut _) as *mut c_void,
+                        ];
+                        self.launch(stream, f_vup, (72, max_active), 512, &mut up_args)?;
+
+                        let mut ps2 = s2.buffer.ptr;
+                        let mut pa2 = a2.ptr;
+                        if let Some(f_vdn_c) = opt_vdn_conv {
+                            let mut pw2 = w2.ptr();
+                            let mut pwts = self.prefill.d_b_sel_wts.ptr;
+                            let mut pwc = l.mlp_conv4.ptr;
+                            let mut phist = st.hist_mlp_at(self.cur_seq);
+                            let mut pcur = self.prefill.d_b_cur.ptr;
+                            let mut pseq = mlp_seq_ptr;
+                            let mut bi = b_i32;
+                            let mut dn_conv_args: [*mut c_void; 14] = [
+                                (&mut pw2 as *mut _) as *mut c_void,
+                                (&mut ps2 as *mut _) as *mut c_void,
+                                (&mut pa2 as *mut _) as *mut c_void,
+                                (&mut pout_q8 as *mut _) as *mut c_void,
+                                (&mut pout_sc as *mut _) as *mut c_void,
+                                (&mut pact_exps as *mut _) as *mut c_void,
+                                (&mut pcnt as *mut _) as *mut c_void,
+                                (&mut ppair as *mut _) as *mut c_void,
+                                (&mut pwts as *mut _) as *mut c_void,
+                                (&mut pwc as *mut _) as *mut c_void,
+                                (&mut phist as *mut _) as *mut c_void,
+                                (&mut pcur as *mut _) as *mut c_void,
+                                (&mut pseq as *mut _) as *mut c_void,
+                                (&mut bi as *mut _) as *mut c_void,
+                            ];
+                            self.launch(
+                                stream,
+                                f_vdn_c,
+                                ((D / 2) as u32, 1),
+                                256,
+                                &mut dn_conv_args,
+                            )?;
+                            moe_fused_conv_done = true;
+                        } else {
+                            let f_vdn = opt_vdn_pair.unwrap();
+                            let mut pw2 = if ternary_dn && s2.kernels.ternary_verify_down.is_some()
+                            {
+                                w2.ptr()
+                            } else {
+                                self.raw_nvfp4_down(il, stream, w2)?
+                            };
+                            let mut ppy = self.prefill.layer_workspace.pair_output.ptr;
+                            let mut dn_args: [*mut c_void; 9] = [
+                                (&mut pw2 as *mut _) as *mut c_void,
+                                (&mut ps2 as *mut _) as *mut c_void,
+                                (&mut pa2 as *mut _) as *mut c_void,
+                                (&mut pout_q8 as *mut _) as *mut c_void,
+                                (&mut pout_sc as *mut _) as *mut c_void,
+                                (&mut pact_exps as *mut _) as *mut c_void,
+                                (&mut pcnt as *mut _) as *mut c_void,
+                                (&mut ppair as *mut _) as *mut c_void,
+                                (&mut ppy as *mut _) as *mut c_void,
+                            ];
+                            self.launch(stream, f_vdn, (288, max_active), 256, &mut dn_args)?;
+                        }
+                    } else {
+                        if !mlp_q8_16_ready {
+                            self.enqueue_quant_q8_16_b(
+                                stream,
+                                self.prefill.layer_workspace.mlp_hidden,
+                                b_len,
+                                D,
+                            )?;
+                        }
+                        let mut pw13 = self.raw_nvfp4_up(stream, w13)?;
+                        let mut ps13 = s13.buffer.ptr;
+                        let mut pa13 = a13.ptr;
+                        let mut pxq = self.prefill.d_b_act_codes.ptr;
+                        let mut pxs = self.prefill.d_b_act_scales.ptr;
+                        let mut pcnt = self.d_b_exp_counts.ptr;
+                        let mut ptok = self.prefill.d_b_exp_toks.ptr;
+                        let mut ppair = self.prefill.d_b_exp_pairs.ptr;
+                        let mut pact = self.prefill.d_b_activations.ptr;
+                        let mut up_args: [*mut c_void; 9] = [
+                            (&mut pw13 as *mut _) as *mut c_void,
+                            (&mut ps13 as *mut _) as *mut c_void,
+                            (&mut pa13 as *mut _) as *mut c_void,
+                            (&mut pxq as *mut _) as *mut c_void,
+                            (&mut pxs as *mut _) as *mut c_void,
+                            (&mut pcnt as *mut _) as *mut c_void,
+                            (&mut ptok as *mut _) as *mut c_void,
+                            (&mut ppair as *mut _) as *mut c_void,
+                            (&mut pact as *mut _) as *mut c_void,
+                        ];
+                        self.launch(
+                            stream,
+                            s13.kernels.nvfp4_dp4a_grouped_up_situ,
+                            (72, 128),
+                            256,
+                            &mut up_args,
+                        )?;
+
                         self.enqueue_quant_q8_16_b(
                             stream,
-                            self.prefill.layer_workspace.mlp_hidden,
-                            b_len,
-                            D,
+                            self.prefill.d_b_activations.ptr,
+                            b_len * TOP_K,
+                            FF,
+                        )?;
+                        let mut pw2 = self.raw_nvfp4_down(il, stream, w2)?;
+                        let mut ps2 = s2.buffer.ptr;
+                        let mut pa2 = a2.ptr;
+                        let mut ppy = self.prefill.layer_workspace.pair_output.ptr;
+                        let mut dn_args: [*mut c_void; 8] = [
+                            (&mut pw2 as *mut _) as *mut c_void,
+                            (&mut ps2 as *mut _) as *mut c_void,
+                            (&mut pa2 as *mut _) as *mut c_void,
+                            (&mut pxq as *mut _) as *mut c_void,
+                            (&mut pxs as *mut _) as *mut c_void,
+                            (&mut pcnt as *mut _) as *mut c_void,
+                            (&mut ppair as *mut _) as *mut c_void,
+                            (&mut ppy as *mut _) as *mut c_void,
+                        ];
+                        self.launch(
+                            stream,
+                            s2.kernels.nvfp4_dp4a_grouped_down,
+                            (72, 128),
+                            256,
+                            &mut dn_args,
                         )?;
                     }
-                    let max_active = (b_len * TOP_K).min(N_EXP) as u32;
-                    let mut pw13 = self.raw_nvfp4_up(stream, w13)?;
-                    let mut ps13 = s13.buffer.ptr;
-                    let mut pa13 = a13.ptr;
-                    let mut pxq = self.prefill.d_b_act_codes.ptr;
-                    let mut pxs = self.prefill.d_b_act_scales.ptr;
-                    let mut pact_exps = self.d_b_active_exps.ptr;
-                    let mut pcnt = self.d_b_exp_counts.ptr;
-                    let mut ptok = self.prefill.d_b_exp_toks.ptr;
-                    let mut ppair = self.prefill.d_b_exp_pairs.ptr;
-                    // Stage quantized intermediate `[B * 8, FF]` inside disjoint `d_b_activations` (`>= 2.25 MiB`)!
-                    let mut pout_q8 = self.prefill.d_b_activations.ptr;
-                    let mut pout_sc = pout_q8 + (MAX_SPEC_TOKENS * TOP_K * FF) as u64;
-                    let mut up_args: [*mut c_void; 11] = [
-                        (&mut pw13 as *mut _) as *mut c_void,
-                        (&mut ps13 as *mut _) as *mut c_void,
-                        (&mut pa13 as *mut _) as *mut c_void,
-                        (&mut pxq as *mut _) as *mut c_void,
-                        (&mut pxs as *mut _) as *mut c_void,
-                        (&mut pact_exps as *mut _) as *mut c_void,
-                        (&mut pcnt as *mut _) as *mut c_void,
-                        (&mut ptok as *mut _) as *mut c_void,
-                        (&mut ppair as *mut _) as *mut c_void,
-                        (&mut pout_q8 as *mut _) as *mut c_void,
-                        (&mut pout_sc as *mut _) as *mut c_void,
-                    ];
-                    self.launch(stream, f_vup, (72, max_active), 512, &mut up_args)?;
-
-                    let mut pw2 = self.raw_nvfp4_down(il, stream, w2)?;
-                    let mut ps2 = s2.buffer.ptr;
-                    let mut pa2 = a2.ptr;
-                    let mut ppy = self.prefill.layer_workspace.pair_output.ptr;
-                    let mut dn_args: [*mut c_void; 9] = [
-                        (&mut pw2 as *mut _) as *mut c_void,
-                        (&mut ps2 as *mut _) as *mut c_void,
-                        (&mut pa2 as *mut _) as *mut c_void,
-                        (&mut pout_q8 as *mut _) as *mut c_void,
-                        (&mut pout_sc as *mut _) as *mut c_void,
-                        (&mut pact_exps as *mut _) as *mut c_void,
-                        (&mut pcnt as *mut _) as *mut c_void,
-                        (&mut ppair as *mut _) as *mut c_void,
-                        (&mut ppy as *mut _) as *mut c_void,
-                    ];
-                    self.launch(stream, f_vdn, (288, max_active), 256, &mut dn_args)?;
                 } else {
                     if !mlp_q8_16_ready {
                         self.enqueue_quant_q8_16_b(
@@ -11899,17 +12056,44 @@ impl Inkling2GpuEngine {
 
                     let mut pw2 = self.mxfp8_weight_ptr(stream, w2, FF * D, false)?;
                     let mut ps2 = s2.buffer.ptr;
-                    let mut ppy = self.prefill.layer_workspace.pair_output.ptr;
-                    let mut dn_args: [*mut c_void; 7] = [
-                        (&mut pw2 as *mut _) as *mut c_void,
-                        (&mut ps2 as *mut _) as *mut c_void,
-                        (&mut pact as *mut _) as *mut c_void,
-                        (&mut pact_exps as *mut _) as *mut c_void,
-                        (&mut pcnt as *mut _) as *mut c_void,
-                        (&mut ppair as *mut _) as *mut c_void,
-                        (&mut ppy as *mut _) as *mut c_void,
-                    ];
-                    self.launch(stream, f_vdn, (288, max_active), 256, &mut dn_args)?;
+                    if let (true, Some(f_vdn_c)) =
+                        (allow_verify_down_conv, s2.kernels.mxfp8_verify_down_conv)
+                    {
+                        let mut pwts = self.prefill.d_b_sel_wts.ptr;
+                        let mut pwc = l.mlp_conv4.ptr;
+                        let mut phist = st.hist_mlp_at(self.cur_seq);
+                        let mut pcur = self.prefill.d_b_cur.ptr;
+                        let mut pseq = mlp_seq_ptr;
+                        let mut bi = b_i32;
+                        let mut dn_conv_args: [*mut c_void; 12] = [
+                            (&mut pw2 as *mut _) as *mut c_void,
+                            (&mut ps2 as *mut _) as *mut c_void,
+                            (&mut pact as *mut _) as *mut c_void,
+                            (&mut pact_exps as *mut _) as *mut c_void,
+                            (&mut pcnt as *mut _) as *mut c_void,
+                            (&mut ppair as *mut _) as *mut c_void,
+                            (&mut pwts as *mut _) as *mut c_void,
+                            (&mut pwc as *mut _) as *mut c_void,
+                            (&mut phist as *mut _) as *mut c_void,
+                            (&mut pcur as *mut _) as *mut c_void,
+                            (&mut pseq as *mut _) as *mut c_void,
+                            (&mut bi as *mut _) as *mut c_void,
+                        ];
+                        self.launch(stream, f_vdn_c, ((D / 2) as u32, 1), 256, &mut dn_conv_args)?;
+                        moe_fused_conv_done = true;
+                    } else {
+                        let mut ppy = self.prefill.layer_workspace.pair_output.ptr;
+                        let mut dn_args: [*mut c_void; 7] = [
+                            (&mut pw2 as *mut _) as *mut c_void,
+                            (&mut ps2 as *mut _) as *mut c_void,
+                            (&mut pact as *mut _) as *mut c_void,
+                            (&mut pact_exps as *mut _) as *mut c_void,
+                            (&mut pcnt as *mut _) as *mut c_void,
+                            (&mut ppair as *mut _) as *mut c_void,
+                            (&mut ppy as *mut _) as *mut c_void,
+                        ];
+                        self.launch(stream, f_vdn, (288, max_active), 256, &mut dn_args)?;
+                    }
                 } else {
                     let mut pw13 = self.mxfp8_weight_ptr(stream, w13, 2 * FF * D, false)?;
                     let mut ps13 = s13.buffer.ptr;
@@ -11957,19 +12141,25 @@ impl Inkling2GpuEngine {
             }
         }
 
-        // Speculative verify: top-8 combine + MLP conv in one launch.
-        let combine_conv = match self.fns.moe_combine_conv4_b {
-            Some(f)
-                if !moe_wrote_f16
-                    && self.ms_rows.get() == 0
-                    && b_len <= MAX_SPEC_TOKENS
-                    && std::env::var("LEANSONIC_COMBINE_CONV").map_or(true, |v| v != "0") =>
-            {
+        // Speculative verify: top-8 combine + MLP conv in one launch (unless already fused inside `verify_down_conv`).
+        let combine_conv = if moe_fused_conv_done {
+            None
+        } else {
+            match self.fns.moe_combine_conv4_b {
                 Some(f)
+                    if !moe_wrote_f16
+                        && self.ms_rows.get() == 0
+                        && b_len <= MAX_SPEC_TOKENS
+                        && std::env::var("LEANSONIC_COMBINE_CONV").map_or(true, |v| v != "0") =>
+                {
+                    Some(f)
+                }
+                _ => None,
             }
-            _ => None,
         };
-        if let Some(f_cc) = combine_conv {
+        if moe_fused_conv_done {
+            // Zero-`pair_y` `verify_down_conv` already completed `W2 + Top-8 + mlp_sconv + residual`.
+        } else if let Some(f_cc) = combine_conv {
             let mut ppy = self.prefill.layer_workspace.pair_output.ptr;
             let mut pwts = self.prefill.d_b_sel_wts.ptr;
             let mut pout: CUdeviceptr = 0;
@@ -12024,8 +12214,8 @@ impl Inkling2GpuEngine {
         }
 
         // 10. `mlp_sconv` + Residual Add into `d_b_cur`
-        if combine_conv.is_some() {
-            // Done by `ink2_moe_combine_conv4_b` above.
+        if moe_fused_conv_done || combine_conv.is_some() {
+            // Done by `verify_down_conv` or `ink2_moe_combine_conv4_b` above.
         } else if self.ms_rows.get() != 0 {
             self.enqueue_short_conv4_ms(
                 stream,
@@ -12960,8 +13150,25 @@ mod tests {
         if !missing.is_empty() {
             return Err(format!("kernels without pdl_wait(): {missing:?}"));
         }
-        // These wrappers forward directly to an inlined template. Three down kernels
-        // prefetch persistent weights before waiting for predecessor-produced activations.
+        let check_pre_wait = |name: &str, body: &str, inputs: &[&str]| -> Result<(), String> {
+            let (prefetch, _) = body
+                .split_once("\n    pdl_wait();")
+                .ok_or_else(|| format!("{name} never waits"))?;
+            if let Some(input) = inputs.iter().find(|input| prefetch.contains(*input)) {
+                return Err(format!("{name} reads {input} before waiting"));
+            }
+            for (branch, _) in prefetch.match_indices("return;") {
+                if !prefetch[..branch]
+                    .trim_end()
+                    .ends_with("pdl_wait();\n        pdl_trigger();")
+                {
+                    return Err(format!("{name} returns before waiting"));
+                }
+            }
+            Ok(())
+        };
+        // These wrappers forward directly to an inlined template. Down kernels may prefetch
+        // router-committed IDs and immutable weights before waiting for predecessor activations.
         let mut indexed = 0;
         for definition in src.split("\nINK2_INDEXED_KERNEL(").skip(1) {
             let (signature, rest) = definition
@@ -12974,6 +13181,14 @@ mod tests {
                 "ink2_moe_mxfp8_down_xw" => &["act4", "sel_wts"],
                 "ink2_moe_mxfp8_down_xw_conv" => &["act4", "sel_wts", "hist3", "cur_inout"],
                 "ink2_moe_mxfp8_verify_down" => &["act4_base", "exp_pairs"],
+                "ink2_moe_mxfp8_verify_down_conv" => &[
+                    "act4_base",
+                    "exp_pairs",
+                    "sel_wts",
+                    "hist3",
+                    "cur_inout",
+                    "seq_out",
+                ],
                 _ => &[],
             };
             if inputs.is_empty() {
@@ -12981,22 +13196,50 @@ mod tests {
                     return Err(format!("{name} does not start with pdl_wait()"));
                 }
             } else {
-                let (prefetch, _) = body
-                    .split_once("\n    pdl_wait();")
-                    .ok_or_else(|| format!("{name} never waits"))?;
-                if let Some(input) = inputs.iter().find(|input| prefetch.contains(*input)) {
-                    return Err(format!("{name} reads {input} before waiting"));
-                }
-                for (branch, _) in prefetch.match_indices("return;") {
-                    if !prefetch[..branch]
-                        .trim_end()
-                        .ends_with("pdl_wait();\n        pdl_trigger();")
-                    {
-                        return Err(format!("{name} returns before waiting"));
-                    }
-                }
+                check_pre_wait(name, body, inputs)?;
             }
             indexed += 1;
+        }
+        // Also audit standalone `_impl` templates that prefetch immutable weights before `pdl_wait()`.
+        for (impl_name, inputs) in [
+            (
+                "ink2_moe_nvfp4_dp4a_down_xw_impl",
+                &["act_q8_u128", "act_sc16", "sel_wts"][..],
+            ),
+            (
+                "ink2_moe_nvfp4_dp4a_down_xw_conv_impl",
+                &["act_q8_u128", "act_sc16", "sel_wts", "hist3", "cur_inout"][..],
+            ),
+            (
+                "ink2_moe_nvfp4_dp4a_verify_down_impl",
+                &["act_q8_u128", "act_sc16", "exp_pairs"][..],
+            ),
+            (
+                "ink2_moe_nvfp4_dp4a_verify_down_conv_impl",
+                &[
+                    "act_q8_u128",
+                    "act_sc16",
+                    "exp_pairs",
+                    "sel_wts",
+                    "hist3",
+                    "cur_inout",
+                    "seq_out",
+                ][..],
+            ),
+        ] {
+            let marker = format!("void {impl_name}(");
+            for (pos, _) in src.match_indices(&marker) {
+                let Some(semi_or_brace) = src[pos..].find([';', '{']) else {
+                    continue;
+                };
+                if src.as_bytes()[pos + semi_or_brace] == b';' {
+                    continue; // forward declaration
+                }
+                let open = pos + semi_or_brace;
+                let rest = &src[open + 1..];
+                let body = rest.split_once("\n}").map_or(rest, |b| b.0);
+                check_pre_wait(impl_name, body, inputs)?;
+            }
         }
         Ok(PdlCounts {
             kernels,
@@ -13152,6 +13395,13 @@ mod tests {
             "if (!weights) return;\n    const float w = weights[0];",
         );
         assert!(pdl_audit(&early_return).unwrap_err().contains("returns"));
+        // 5. A standalone `_impl` down kernel touching predecessor `act_q8_u128` before `pdl_wait()`.
+        let bad_impl = format!(
+            "{good}\ntemplate<bool P> __device__ void ink2_moe_nvfp4_dp4a_verify_down_conv_impl(const uint4* act_q8_u128) {{\n    uint4 x = act_q8_u128[0];\n    pdl_wait();\n    use(x);\n}}\n"
+        );
+        assert!(pdl_audit(&bad_impl)
+            .unwrap_err()
+            .contains("reads act_q8_u128"));
     }
 
     #[test]
@@ -15377,6 +15627,452 @@ mod tests {
         fn exact_size_prefill_arena_red_control_overrun() -> Result<(), String> {
             let ctx = CudaContextHandle::init(0)?;
             let _ = prefill_arena_sanitizer_case(&ctx, 256);
+            Ok(())
+        }
+
+        fn verify_moe_316_case(
+            ctx: &Arc<CudaContextHandle>,
+            red_shrink_cur_floats: usize,
+        ) -> Result<(), String> {
+            let m = module(ctx)?;
+            let mut rng = Lcg(0x3160_2026);
+            let f_grp_active = func(ctx, m, "ink2_build_expert_groups_active_b")?;
+            let f_pack_stage = func(ctx, m, "ink2_pack_nvfp4_gate_stages")?;
+
+            // Use `n_exp_alloc = 16` exact-sized expert planes (`sel_ids` strictly in `0..16`) so
+            // the test allocates ~90 MiB total and runs in <0.5s under `memcheck` AND `racecheck`!
+            let n_exp_alloc = 16usize;
+            let w13_raw = noise(ctx, &mut rng, n_exp_alloc * D * FF)?;
+            let w13_stage = DeviceBuf::alloc_zeroed(ctx, n_exp_alloc * D * FF)?;
+            {
+                let (mut ps, mut pd) = (w13_raw.ptr, w13_stage.ptr);
+                run(
+                    ctx,
+                    f_pack_stage,
+                    (((2 * FF / 256) * (D / 64)) as u32, n_exp_alloc as u32),
+                    512,
+                    &mut args![ps, pd],
+                )?;
+            }
+            let w13_tern = noise(ctx, &mut rng, n_exp_alloc * D * FF / 2)?;
+            let s13_pk = noise(
+                ctx,
+                &mut rng,
+                packed_scale_bytes(n_exp_alloc * 2 * FF * (D / 16), 6),
+            )?;
+            let a13 = f32s(
+                ctx,
+                &(0..N_EXP)
+                    .map(|i| 0.5 + (i as f32) * 0.01)
+                    .collect::<Vec<_>>(),
+            )?;
+
+            let w2_nv = noise(ctx, &mut rng, n_exp_alloc * D * (FF / 2))?;
+            let w2_tern = noise(ctx, &mut rng, n_exp_alloc * D * (FF / 4))?;
+            let s2_nv_pk = noise(
+                ctx,
+                &mut rng,
+                packed_scale_bytes(n_exp_alloc * D * (FF / 16), 6),
+            )?;
+            let a2 = f32s(
+                ctx,
+                &(0..N_EXP)
+                    .map(|i| 0.4 + (i as f32) * 0.008)
+                    .collect::<Vec<_>>(),
+            )?;
+
+            let w2_mx = noise(ctx, &mut rng, n_exp_alloc * D * FF)?;
+            let w2_mx_u4 = noise(ctx, &mut rng, 16 + n_exp_alloc * D * (FF / 2))?;
+            let s2_mx_pk = noise(
+                ctx,
+                &mut rng,
+                packed_scale_bytes(n_exp_alloc * D * (FF / 32), 3),
+            )?;
+            let w_conv4 = f32s(
+                ctx,
+                &(0..D * 4)
+                    .map(|_| (rng.unit() - 0.5) * 0.25)
+                    .collect::<Vec<_>>(),
+            )?;
+
+            for b in if red_shrink_cur_floats > 0 {
+                vec![3usize]
+            } else {
+                vec![1usize, 3, 8]
+            } {
+                let pairs = b * TOP_K;
+                let max_active = pairs.min(N_EXP) as u32;
+                let mut sel_ids_h = Vec::with_capacity(pairs);
+                let mut sel_wts_h = Vec::with_capacity(pairs);
+                for bi in 0..b {
+                    for k in 0..TOP_K {
+                        // Distinct top-8 experts per token in `0..n_exp_alloc`, with realistic cross-token overlap!
+                        sel_ids_h.push(((bi * 3 + k * 2 + (k / 4)) % n_exp_alloc) as i32);
+                        sel_wts_h.push(0.05 + 0.03 * ((bi + k) as f32));
+                    }
+                }
+                let d_sel_ids = i32s(ctx, &sel_ids_h)?;
+                let d_sel_wts = f32s(ctx, &sel_wts_h)?;
+                let d_exp_counts = DeviceBuf::alloc_zeroed(ctx, N_EXP * 4)?;
+                let d_exp_toks = DeviceBuf::alloc_zeroed(ctx, N_EXP * 64 * 4)?;
+                let d_exp_pairs = DeviceBuf::alloc_zeroed(ctx, N_EXP * 64 * 4)?;
+                let d_active_exps = DeviceBuf::alloc_zeroed(ctx, N_EXP * 4)?;
+                {
+                    let (mut pids, mut pcnt, mut ptok, mut ppair, mut pact, mut bi) = (
+                        d_sel_ids.ptr,
+                        d_exp_counts.ptr,
+                        d_exp_toks.ptr,
+                        d_exp_pairs.ptr,
+                        d_active_exps.ptr,
+                        b as i32,
+                    );
+                    run(
+                        ctx,
+                        f_grp_active,
+                        (1, 1),
+                        128,
+                        &mut args![pids, pcnt, ptok, ppair, pact, bi],
+                    )?;
+                }
+
+                let x_q8 = noise(ctx, &mut rng, b * D)?;
+                let x_sc16 = f32s(
+                    ctx,
+                    &(0..b * (D / 16))
+                        .map(|_| 0.005 + rng.unit() * 0.02)
+                        .collect::<Vec<_>>(),
+                )?;
+
+                if red_shrink_cur_floats == 0 {
+                    // 1. `0-ULP` parity of `StageMajor` `verify_up_stage_q8` & direct `ternary_verify_up` vs `M = 1` Solo:
+                    for (solo_name, ver_name, pw) in [
+                        (
+                            "ink2_moe_nvfp4_dp4a_up_stage_q8_packed_scales",
+                            "ink2_moe_nvfp4_dp4a_verify_up_stage_q8_packed_scales",
+                            w13_stage.ptr,
+                        ),
+                        (
+                            "ink2_moe_ternary_dp4a_up_half_q8_packed_scales",
+                            "ink2_moe_ternary_dp4a_verify_up_half_q8_packed_scales",
+                            w13_tern.ptr,
+                        ),
+                    ] {
+                        let f_solo_up = func(ctx, m, solo_name)?;
+                        let f_ver_up = func(ctx, m, ver_name)?;
+                        let solo_q8 = DeviceBuf::alloc_zeroed(ctx, pairs * FF)?;
+                        let solo_sc = DeviceBuf::alloc_zeroed(ctx, pairs * (FF / 16) * 4)?;
+                        for bi in 0..b {
+                            let mut p_w = pw;
+                            let mut p_s = s13_pk.ptr;
+                            let mut p_a = a13.ptr;
+                            let mut p_xq = x_q8.ptr + (bi * D) as u64;
+                            let mut p_xs = x_sc16.ptr + (bi * (D / 16) * 4) as u64;
+                            let mut p_id = d_sel_ids.ptr + (bi * TOP_K * 4) as u64;
+                            let mut p_oq = solo_q8.ptr + (bi * TOP_K * FF) as u64;
+                            let mut p_os = solo_sc.ptr + (bi * TOP_K * (FF / 16) * 4) as u64;
+                            run(
+                                ctx,
+                                f_solo_up,
+                                (72, 8),
+                                512,
+                                &mut args![p_w, p_s, p_a, p_xq, p_xs, p_id, p_oq, p_os],
+                            )?;
+                        }
+                        let ver_q8 = DeviceBuf::alloc_zeroed(ctx, pairs * FF)?;
+                        let ver_sc = DeviceBuf::alloc_zeroed(ctx, pairs * (FF / 16) * 4)?;
+                        {
+                            let (mut p_w, mut p_s, mut p_a) = (pw, s13_pk.ptr, a13.ptr);
+                            let (mut p_xq, mut p_xs) = (x_q8.ptr, x_sc16.ptr);
+                            let (mut p_ae, mut p_cnt, mut p_tok, mut p_pair) = (
+                                d_active_exps.ptr,
+                                d_exp_counts.ptr,
+                                d_exp_toks.ptr,
+                                d_exp_pairs.ptr,
+                            );
+                            let (mut p_oq, mut p_os) = (ver_q8.ptr, ver_sc.ptr);
+                            run(
+                                ctx,
+                                f_ver_up,
+                                (72, max_active),
+                                512,
+                                &mut args![
+                                    p_w, p_s, p_a, p_xq, p_xs, p_ae, p_cnt, p_tok, p_pair, p_oq,
+                                    p_os
+                                ],
+                            )?;
+                        }
+                        let mut h_sq8 = vec![0u8; pairs * FF];
+                        let mut h_vq8 = vec![0u8; pairs * FF];
+                        unsafe {
+                            check_cu(
+                                (ctx.api.cuMemcpyDtoH_v2)(
+                                    h_sq8.as_mut_ptr().cast(),
+                                    solo_q8.ptr,
+                                    h_sq8.len(),
+                                ),
+                                "DtoH(solo_q8)",
+                            )?;
+                            check_cu(
+                                (ctx.api.cuMemcpyDtoH_v2)(
+                                    h_vq8.as_mut_ptr().cast(),
+                                    ver_q8.ptr,
+                                    h_vq8.len(),
+                                ),
+                                "DtoH(ver_q8)",
+                            )?;
+                        }
+                        if h_sq8 != h_vq8 {
+                            return Err(format!(
+                                "{ver_name} B={b}: Q8_16 codes diverged from Solo!"
+                            ));
+                        }
+                        let mut h_ssc = vec![0f32; pairs * (FF / 16)];
+                        let mut h_vsc = vec![0f32; pairs * (FF / 16)];
+                        solo_sc.copy_to_host_f32(&mut h_ssc)?;
+                        ver_sc.copy_to_host_f32(&mut h_vsc)?;
+                        for (idx, (x, y)) in h_ssc.iter().zip(&h_vsc).enumerate() {
+                            if x.to_bits() != y.to_bits() {
+                                return Err(format!(
+                                    "{ver_name} B={b}: Q8_16 scale 0-ULP mismatch at {idx}: {x} vs {y}"
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // 2. `0-ULP` parity + exact-size bounds of fused `verify_down_conv` (`NVFP4`, `Ternary`, `MXFP8`, `MXFP8 u4`):
+                let act_q8 = noise(ctx, &mut rng, pairs * FF)?;
+                let act_sc16 = f32s(
+                    ctx,
+                    &(0..pairs * (FF / 16))
+                        .map(|_| 0.004 + rng.unit() * 0.015)
+                        .collect::<Vec<_>>(),
+                )?;
+                let hist_init: Vec<f32> = (0..D * 3).map(|_| (rng.unit() - 0.5) * 0.3).collect();
+                let cur_init: Vec<f32> = (0..b * D).map(|_| (rng.unit() - 0.5) * 0.5).collect();
+
+                if red_shrink_cur_floats > 0 {
+                    // Planted Red Control: shrink `cur_inout` by `red_shrink_cur_floats` so `b = B - 1` overruns!
+                    let f_ver_dn =
+                        func(ctx, m, "ink2_moe_nvfp4_dp4a_verify_down_conv_packed_scales")?;
+                    let d_hist = f32s(ctx, &hist_init)?;
+                    let d_cur_short = f32s(ctx, &cur_init[..b * D - red_shrink_cur_floats])?;
+                    let (mut pw, mut ps, mut pa) = (w2_nv.ptr, s2_nv_pk.ptr, a2.ptr);
+                    let (mut pq, mut pqs) = (act_q8.ptr, act_sc16.ptr);
+                    let (mut pae, mut pcnt, mut ppair, mut pwts) = (
+                        d_active_exps.ptr,
+                        d_exp_counts.ptr,
+                        d_exp_pairs.ptr,
+                        d_sel_wts.ptr,
+                    );
+                    let (mut pwc, mut phist, mut pcur, mut pseq, mut bi) =
+                        (w_conv4.ptr, d_hist.ptr, d_cur_short.ptr, 0u64, b as i32);
+                    let _ = run(
+                        ctx,
+                        f_ver_dn,
+                        ((D / 2) as u32, 1),
+                        256,
+                        &mut args![
+                            pw, ps, pa, pq, pqs, pae, pcnt, ppair, pwts, pwc, phist, pcur, pseq, bi
+                        ],
+                    );
+                    return Ok(());
+                }
+
+                for (solo_dn_name, ver_dn_name, pw) in [
+                    (
+                        "ink2_moe_nvfp4_dp4a_down_xw_conv_packed_scales",
+                        "ink2_moe_nvfp4_dp4a_verify_down_conv_packed_scales",
+                        w2_nv.ptr,
+                    ),
+                    (
+                        "ink2_moe_ternary_dp4a_down_xw_conv_packed_scales",
+                        "ink2_moe_ternary_dp4a_verify_down_conv_packed_scales",
+                        w2_tern.ptr,
+                    ),
+                ] {
+                    let f_solo = func(ctx, m, solo_dn_name)?;
+                    let f_ver = func(ctx, m, ver_dn_name)?;
+                    let d_hist_s = f32s(ctx, &hist_init)?;
+                    let d_cur_s = f32s(ctx, &cur_init)?;
+                    for bi in 0..b {
+                        let (mut p_w, mut p_s, mut p_a) = (pw, s2_nv_pk.ptr, a2.ptr);
+                        let mut p_aq = act_q8.ptr + (bi * TOP_K * FF) as u64;
+                        let mut p_as = act_sc16.ptr + (bi * TOP_K * (FF / 16) * 4) as u64;
+                        let mut p_id = d_sel_ids.ptr + (bi * TOP_K * 4) as u64;
+                        let mut p_wt = d_sel_wts.ptr + (bi * TOP_K * 4) as u64;
+                        let mut p_wc = w_conv4.ptr;
+                        let mut p_hi = d_hist_s.ptr;
+                        let mut p_cu = d_cur_s.ptr + (bi * D * 4) as u64;
+                        run(
+                            ctx,
+                            f_solo,
+                            ((D / 2) as u32, 1),
+                            256,
+                            &mut args![p_w, p_s, p_a, p_aq, p_as, p_id, p_wt, p_wc, p_hi, p_cu],
+                        )?;
+                    }
+                    let d_hist_v = f32s(ctx, &hist_init)?;
+                    let d_cur_v = f32s(ctx, &cur_init)?;
+                    let d_seq_v = DeviceBuf::alloc_zeroed(ctx, (3 + b) * D * 4)?;
+                    {
+                        let (mut p_w, mut p_s, mut p_a) = (pw, s2_nv_pk.ptr, a2.ptr);
+                        let (mut p_aq, mut p_as) = (act_q8.ptr, act_sc16.ptr);
+                        let (mut p_ae, mut p_cnt, mut p_pair, mut p_wt) = (
+                            d_active_exps.ptr,
+                            d_exp_counts.ptr,
+                            d_exp_pairs.ptr,
+                            d_sel_wts.ptr,
+                        );
+                        let (mut p_wc, mut p_hi, mut p_cu, mut p_sq, mut bi) = (
+                            w_conv4.ptr,
+                            d_hist_v.ptr,
+                            d_cur_v.ptr,
+                            d_seq_v.ptr,
+                            b as i32,
+                        );
+                        run(
+                            ctx,
+                            f_ver,
+                            ((D / 2) as u32, 1),
+                            256,
+                            &mut args![
+                                p_w, p_s, p_a, p_aq, p_as, p_ae, p_cnt, p_pair, p_wt, p_wc, p_hi,
+                                p_cu, p_sq, bi
+                            ],
+                        )?;
+                    }
+                    let mut hs_cur = vec![0f32; b * D];
+                    let mut hv_cur = vec![0f32; b * D];
+                    d_cur_s.copy_to_host_f32(&mut hs_cur)?;
+                    d_cur_v.copy_to_host_f32(&mut hv_cur)?;
+                    for (i, (x, y)) in hs_cur.iter().zip(&hv_cur).enumerate() {
+                        if x.to_bits() != y.to_bits() {
+                            return Err(format!(
+                                "{ver_dn_name} B={b}: cur 0-ULP mismatch at {i}: {x} vs {y}"
+                            ));
+                        }
+                    }
+                    let mut hs_h = vec![0f32; D * 3];
+                    let mut hv_h = vec![0f32; D * 3];
+                    d_hist_s.copy_to_host_f32(&mut hs_h)?;
+                    d_hist_v.copy_to_host_f32(&mut hv_h)?;
+                    for (i, (x, y)) in hs_h.iter().zip(&hv_h).enumerate() {
+                        if x.to_bits() != y.to_bits() {
+                            return Err(format!(
+                                "{ver_dn_name} B={b}: hist3 0-ULP mismatch at {i}: {x} vs {y}"
+                            ));
+                        }
+                    }
+                }
+
+                // 3. `MXFP8` & `MXFP8 u4` fused `verify_down_conv` vs `M = 1` Solo `mxfp8_down_xw_conv`:
+                let act4_f32 = f32s(
+                    ctx,
+                    &(0..pairs * FF)
+                        .map(|_| (rng.unit() - 0.5) * 0.1)
+                        .collect::<Vec<_>>(),
+                )?;
+                for (solo_mx_name, ver_mx_name, pw) in [
+                    (
+                        "ink2_moe_mxfp8_down_xw_conv_packed_scales",
+                        "ink2_moe_mxfp8_verify_down_conv_packed_scales",
+                        w2_mx.ptr,
+                    ),
+                    (
+                        "ink2_moe_mxfp8_down_xw_conv_u4_packed_scales",
+                        "ink2_moe_mxfp8_verify_down_conv_u4_packed_scales",
+                        w2_mx_u4.ptr,
+                    ),
+                ] {
+                    let f_solo = func(ctx, m, solo_mx_name)?;
+                    let f_ver = func(ctx, m, ver_mx_name)?;
+                    let d_hist_s = f32s(ctx, &hist_init)?;
+                    let d_cur_s = f32s(ctx, &cur_init)?;
+                    for bi in 0..b {
+                        let (mut p_w, mut p_s) = (pw, s2_mx_pk.ptr);
+                        let mut p_act = act4_f32.ptr + (bi * TOP_K * FF * 4) as u64;
+                        let mut p_id = d_sel_ids.ptr + (bi * TOP_K * 4) as u64;
+                        let mut p_wt = d_sel_wts.ptr + (bi * TOP_K * 4) as u64;
+                        let mut p_wc = w_conv4.ptr;
+                        let mut p_hi = d_hist_s.ptr;
+                        let mut p_cu = d_cur_s.ptr + (bi * D * 4) as u64;
+                        run(
+                            ctx,
+                            f_solo,
+                            ((D / 2) as u32, 1),
+                            256,
+                            &mut args![p_w, p_s, p_act, p_id, p_wt, p_wc, p_hi, p_cu],
+                        )?;
+                    }
+                    let d_hist_v = f32s(ctx, &hist_init)?;
+                    let d_cur_v = f32s(ctx, &cur_init)?;
+                    let d_seq_v = DeviceBuf::alloc_zeroed(ctx, (3 + b) * D * 4)?;
+                    {
+                        let (mut p_w, mut p_s, mut p_act) = (pw, s2_mx_pk.ptr, act4_f32.ptr);
+                        let (mut p_ae, mut p_cnt, mut p_pair, mut p_wt) = (
+                            d_active_exps.ptr,
+                            d_exp_counts.ptr,
+                            d_exp_pairs.ptr,
+                            d_sel_wts.ptr,
+                        );
+                        let (mut p_wc, mut p_hi, mut p_cu, mut p_sq, mut bi) = (
+                            w_conv4.ptr,
+                            d_hist_v.ptr,
+                            d_cur_v.ptr,
+                            d_seq_v.ptr,
+                            b as i32,
+                        );
+                        run(
+                            ctx,
+                            f_ver,
+                            ((D / 2) as u32, 1),
+                            256,
+                            &mut args![
+                                p_w, p_s, p_act, p_ae, p_cnt, p_pair, p_wt, p_wc, p_hi, p_cu, p_sq,
+                                bi
+                            ],
+                        )?;
+                    }
+                    let mut hs_cur = vec![0f32; b * D];
+                    let mut hv_cur = vec![0f32; b * D];
+                    d_cur_s.copy_to_host_f32(&mut hs_cur)?;
+                    d_cur_v.copy_to_host_f32(&mut hv_cur)?;
+                    for (i, (x, y)) in hs_cur.iter().zip(&hv_cur).enumerate() {
+                        if x.to_bits() != y.to_bits() {
+                            return Err(format!(
+                                "{ver_mx_name} B={b}: cur 0-ULP mismatch at {i}: {x} vs {y}"
+                            ));
+                        }
+                    }
+                    let mut hs_h = vec![0f32; D * 3];
+                    let mut hv_h = vec![0f32; D * 3];
+                    d_hist_s.copy_to_host_f32(&mut hs_h)?;
+                    d_hist_v.copy_to_host_f32(&mut hv_h)?;
+                    for (i, (x, y)) in hs_h.iter().zip(&hv_h).enumerate() {
+                        if x.to_bits() != y.to_bits() {
+                            return Err(format!(
+                                "{ver_mx_name} B={b}: hist3 0-ULP mismatch at {i}: {x} vs {y}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires a CUDA device; run under compute-sanitizer --tool memcheck --padding 65536"]
+        fn verify_moe_316_0ulp_and_exact_size_bounds() -> Result<(), String> {
+            let ctx = CudaContextHandle::init(0)?;
+            verify_moe_316_case(&ctx, 0)
+        }
+
+        #[test]
+        #[ignore = "planted fault: memcheck --padding 65536 must report an out-of-bounds write"]
+        fn exact_size_verify_down_conv_red_control_overrun() -> Result<(), String> {
+            let ctx = CudaContextHandle::init(0)?;
+            let _ = verify_moe_316_case(&ctx, D);
             Ok(())
         }
     }
