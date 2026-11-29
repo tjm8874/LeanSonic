@@ -32,8 +32,8 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use crate::cuda_ffi::{
-    check_cu, CUdeviceptr, CUfunction, CUmodule, CUstream, CudaContextHandle, DeviceBuf,
-    PinnedHostBuf,
+    check_cu, CUdeviceptr, CUevent, CUfunction, CUmodule, CUstream, CudaContextHandle, DeviceBuf,
+    PinnedHostBuf, CU_STREAM_NON_BLOCKING,
 };
 use crate::qwen38_gpu::{
     Q38_D, Q38_EXP, Q38_HC, Q38_HC_D, Q38_HC_LOW, Q38_MOE_FF, Q38_TOP_K, Q38_VOCAB,
@@ -249,6 +249,197 @@ struct RowFns {
     add_bcast4: CUfunction,
 }
 
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Default VRAM for the drafter's hot-expert cache when its MoE is pinned.
+const DEFAULT_EXPERT_CACHE_MIB: usize = 128;
+
+/// One expert's record in the drafter's pinned MoE slab (`[w | lo | hi]` of one projection).
+const MTP_EXPERT_RECORD: usize = (SW_W + SW_Z24_LO + SW_Z24_HI) / Q38_EXP; // 972,800 B
+/// Pointer table of one projection (`512` record addresses).
+const MTP_TABLE_BYTES: usize = Q38_EXP * 8;
+
+/// VRAM cache of the drafter's most used MoE experts (#306) when its Z24 slab lives in pinned
+/// host memory: the MoE kernels read experts through a pointer table (record mode), whose
+/// entries point into VRAM slots for cached experts and into the pinned slab otherwise. After
+/// each drafting step a selected expert that is not cached is copied into the least recently
+/// used slot (at most two per step, so the copies stay off the next verify's PCIe traffic;
+/// `LEANSONIC_Q38_MTP_CACHE_SEEN` / `_ADMIT` tune both). Drafts are unchanged by the cache:
+/// the same bytes are read from either place.
+struct ExpertCache {
+    slots: DeviceBuf,
+    n_slots: usize,
+    table: DeviceBuf,
+    host_table: Vec<u64>,
+    host_base: CUdeviceptr,
+    host_ptr: *const u8,
+    slot_of: Vec<Option<usize>>,
+    owner: Vec<Option<usize>>,
+    last_use: Vec<u64>,
+    seen: Vec<u8>,
+    clock: u64,
+    pub hits: usize,
+    pub lookups: usize,
+    /// Admissions copy on their own stream, overlapping the next verify; the next MoE waits
+    /// for `copied` (recorded after the last admission) when `pending`.
+    copy_stream: CUstream,
+    copied: CUevent,
+    pending: bool,
+    /// Admission policy: uses before an expert is copied in, and copies per step.
+    admit_after: u8,
+    admit_per_step: usize,
+}
+
+impl ExpertCache {
+    fn new(
+        ctx: &Arc<CudaContextHandle>,
+        pinned: &PinnedHostBuf,
+        n_slots: usize,
+    ) -> Result<Self, String> {
+        let slots = DeviceBuf::alloc_uninit(ctx, (3 * n_slots * MTP_EXPERT_RECORD).max(16))?;
+        let host_table: Vec<u64> = (0..3 * Q38_EXP)
+            .map(|i| pinned.dev_ptr + (i * MTP_EXPERT_RECORD) as u64)
+            .collect();
+        let bytes: Vec<u8> = host_table.iter().flat_map(|a| a.to_ne_bytes()).collect();
+        let mut copy_stream: CUstream = core::ptr::null_mut();
+        let mut copied: CUevent = core::ptr::null_mut();
+        if n_slots > 0 {
+            unsafe {
+                check_cu(
+                    (ctx.api.cuStreamCreate)(&mut copy_stream, CU_STREAM_NON_BLOCKING),
+                    "cuStreamCreate(mtp expert cache)",
+                )?;
+                // `CU_EVENT_DISABLE_TIMING`.
+                check_cu(
+                    (ctx.api.cuEventCreate)(&mut copied, 2),
+                    "cuEventCreate(mtp expert cache)",
+                )?;
+            }
+        }
+        Ok(Self {
+            slots,
+            n_slots,
+            table: DeviceBuf::from_host_bytes(ctx, &bytes)?,
+            host_table,
+            host_base: pinned.dev_ptr,
+            host_ptr: pinned.host_ptr.cast_const(),
+            slot_of: vec![None; Q38_EXP],
+            owner: vec![None; n_slots],
+            last_use: vec![0; n_slots],
+            seen: vec![0; Q38_EXP],
+            clock: 0,
+            hits: 0,
+            lookups: 0,
+            copy_stream,
+            copied,
+            pending: false,
+            admit_after: env_usize("LEANSONIC_Q38_MTP_CACHE_SEEN", 1).clamp(1, 255) as u8,
+            admit_per_step: env_usize("LEANSONIC_Q38_MTP_CACHE_ADMIT", 2),
+        })
+    }
+
+    /// Accounts the experts one drafting step selected and admits repeat visitors; call while
+    /// no kernel reading the table is in flight (after the step's sync).
+    fn observe(&mut self, ctx: &CudaContextHandle, ids: &[i32]) -> Result<(), String> {
+        let s = self.copy_stream;
+        self.clock += 1;
+        let mut admitted = 0;
+        for &e in ids {
+            let Some(e) = usize::try_from(e).ok().filter(|&e| e < Q38_EXP) else {
+                continue;
+            };
+            self.lookups += 1;
+            if let Some(slot) = self.slot_of[e] {
+                self.hits += 1;
+                self.last_use[slot] = self.clock;
+                continue;
+            }
+            self.seen[e] = self.seen[e].saturating_add(1);
+            if self.n_slots == 0
+                || self.seen[e] < self.admit_after
+                || admitted >= self.admit_per_step
+            {
+                continue;
+            }
+            // Least recently used slot (empty slots have `last_use == 0`).
+            let slot = (0..self.n_slots).min_by_key(|&i| self.last_use[i]).unwrap();
+            if let Some(old) = self.owner[slot].take() {
+                self.slot_of[old] = None;
+                self.seen[old] = 0;
+                for p in 0..3 {
+                    self.host_table[p * Q38_EXP + old] =
+                        self.host_base + ((p * Q38_EXP + old) * MTP_EXPERT_RECORD) as u64;
+                }
+                self.write_table(ctx, old)?;
+            }
+            for p in 0..3 {
+                let dst = self.slots.ptr + ((p * self.n_slots + slot) * MTP_EXPERT_RECORD) as u64;
+                let src = unsafe { self.host_ptr.add((p * Q38_EXP + e) * MTP_EXPERT_RECORD) };
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoDAsync_v2)(dst, src.cast(), MTP_EXPERT_RECORD, s),
+                        "HtoD(mtp expert cache)",
+                    )?;
+                }
+                self.host_table[p * Q38_EXP + e] = dst;
+            }
+            // The next MoE waits for the copy (`wait_copies`) before reading this entry.
+            self.write_table(ctx, e)?;
+            self.owner[slot] = Some(e);
+            self.slot_of[e] = Some(slot);
+            self.last_use[slot] = self.clock;
+            admitted += 1;
+        }
+        if admitted > 0 {
+            unsafe {
+                check_cu(
+                    (ctx.api.cuEventRecord)(self.copied, s),
+                    "cuEventRecord(mtp expert cache)",
+                )?;
+            }
+            self.pending = true;
+        }
+        Ok(())
+    }
+
+    /// Orders the admissions before the next MoE kernels on `s`.
+    fn wait_copies(&mut self, ctx: &CudaContextHandle, s: CUstream) -> Result<(), String> {
+        if self.pending {
+            unsafe {
+                check_cu(
+                    (ctx.api.cuStreamWaitEvent)(s, self.copied, 0),
+                    "cuStreamWaitEvent(mtp expert cache)",
+                )?;
+            }
+            self.pending = false;
+        }
+        Ok(())
+    }
+
+    /// Publishes expert `e`'s three table entries (synchronous: no MoE kernel is in flight).
+    fn write_table(&self, ctx: &CudaContextHandle, e: usize) -> Result<(), String> {
+        for p in 0..3 {
+            let i = p * Q38_EXP + e;
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyHtoD_v2)(
+                        self.table.ptr + (i * 8) as u64,
+                        (&self.host_table[i] as *const u64).cast(),
+                        8,
+                    ),
+                    "HtoD(mtp expert table)",
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Rows per batched MTP KV warm-up launch.
 const MTP_WARM_ROWS: usize = 64;
 
@@ -368,6 +559,8 @@ pub struct Qwen38MtpDrafter {
     last_conf: f32,
     /// Batched warm-up scratch (#306), allocated on the first batched prompt.
     rows_scratch: Option<RowScratch>,
+    /// VRAM cache of hot MoE experts when the Z24 slab is pinned in record layout (#306).
+    expert_cache: Option<ExpertCache>,
     // Input fusion.
     norm_emb: DeviceBuf,
     norm_hid: DeviceBuf,
@@ -457,17 +650,24 @@ impl Qwen38MtpDrafter {
 
     /// Convenience constructor loading `language_model.mtp.*` directly from a loaded [`crate::qwen38_gpu::Qwen38GpuEngine`].
     pub fn load_for_engine(eng: &crate::qwen38_gpu::Qwen38GpuEngine) -> Result<Self, String> {
-        let mtp = Self::load(
+        let mut mtp = Self::load(
             eng.cuda_ctx(),
             eng.sharded_safetensors(),
             eng.max_ctx,
             eng.zero_centered_norms(),
             128 << 20,
         )?;
+        // Hot-expert VRAM cache for a pinned MoE slab (#306): `LEANSONIC_Q38_MTP_CACHE_MIB`.
+        let cache_mib: usize = std::env::var("LEANSONIC_Q38_MTP_CACHE_MIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
+        mtp.enable_expert_cache(cache_mib << 20)?;
         eprintln!(
-            "[Qwen38MtpDrafter] Loaded 1-layer QSA+MoE MTP drafter (z24={}, moe_in_vram={})",
+            "[Qwen38MtpDrafter] Loaded 1-layer QSA+MoE MTP drafter (z24={}, moe_in_vram={}, expert cache {} slots)",
             mtp.z24_bases.is_some(),
-            mtp.moe_in_vram
+            mtp.moe_in_vram,
+            mtp.expert_cache_stats().map_or(0, |c| c.2)
         );
         Ok(mtp)
     }
@@ -597,6 +797,9 @@ impl Qwen38MtpDrafter {
                 } else {
                     Slab::Pinned(PinnedHostBuf::alloc_uninit(ctx, SW_Z24_LAYER)?)
                 };
+                // Pinned slabs use per-expert records (`[w | lo | hi]`, #306) so a VRAM expert cache
+                // can swap individual experts in through the kernels' record-table mode.
+                let records = !in_vram;
                 let u32_bytes = |s: &[u32]| unsafe {
                     core::slice::from_raw_parts(s.as_ptr().cast::<u8>(), s.len() * 4)
                 };
@@ -609,6 +812,26 @@ impl Qwen38MtpDrafter {
                 .enumerate()
                 {
                     let base = proj_i * SW_Z24_PROJ;
+                    if records {
+                        let Slab::Pinned(b) = &slab else {
+                            unreachable!("record slabs are pinned")
+                        };
+                        let sizes = [SW_W / Q38_EXP, SW_Z24_LO / Q38_EXP, SW_Z24_HI / Q38_EXP];
+                        for e in 0..Q38_EXP {
+                            let mut off = (proj_i * Q38_EXP + e) * MTP_EXPERT_RECORD;
+                            for (plane, size) in [w, lo, hi].into_iter().zip(sizes) {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        plane[e * size..(e + 1) * size].as_ptr(),
+                                        b.host_ptr.add(off),
+                                        size,
+                                    )
+                                };
+                                off += size;
+                            }
+                        }
+                        continue;
+                    }
                     for (off, bytes) in
                         [(base, w), (base + SW_W, lo), (base + SW_W + SW_Z24_LO, hi)]
                     {
@@ -757,7 +980,37 @@ impl Qwen38MtpDrafter {
             pos: 0,
             last_conf: f32::NAN,
             rows_scratch: None,
+            expert_cache: None,
         })
+        .and_then(|mut m: Self| {
+            // A pinned Z24 slab is in record layout: the MoE kernels need the pointer table.
+            if let (Slab::Pinned(b), Some(_)) = (&m.switch, m.z24_bases) {
+                m.expert_cache = Some(ExpertCache::new(ctx, b, 0)?);
+            }
+            Ok(m)
+        })
+    }
+
+    /// Gives the pinned-MoE drafter a VRAM cache of up to `bytes` for its hot experts (#306).
+    /// No-op when the MoE slab is already in VRAM.
+    pub fn enable_expert_cache(&mut self, bytes: usize) -> Result<(), String> {
+        let Slab::Pinned(b) = &self.switch else {
+            return Ok(());
+        };
+        if self.z24_bases.is_none() {
+            return Ok(());
+        }
+        let slots = (bytes / (3 * MTP_EXPERT_RECORD)).min(Q38_EXP);
+        self.ctx.sync_compute()?;
+        self.expert_cache = Some(ExpertCache::new(&self.ctx, b, slots)?);
+        Ok(())
+    }
+
+    /// `(hits, lookups, slots)` of the expert cache, if any.
+    pub fn expert_cache_stats(&self) -> Option<(usize, usize, usize)> {
+        self.expert_cache
+            .as_ref()
+            .map(|c| (c.hits, c.lookups, c.n_slots))
     }
 
     /// The drafter's own `[4, 2560]` HC output of the last `step` (before its mixer). Passing it
@@ -1367,6 +1620,16 @@ impl Qwen38MtpDrafter {
             let (mut uw, mut ulo, mut uhi) = (u, u + SW_W as u64, u + (SW_W + SW_Z24_LO) as u64);
             let d = b + 2 * SW_Z24_PROJ as u64;
             let (mut dw, mut dlo, mut dhi) = (d, d + SW_W as u64, d + (SW_W + SW_Z24_LO) as u64);
+            if let Some(c) = self.expert_cache.as_mut() {
+                c.wait_copies(&self.ctx, s)?;
+            }
+            if let Some(c) = &self.expert_cache {
+                // Record-table mode: `lo == hi == null`, `w` = the projection's pointer table.
+                let t = c.table.ptr;
+                (gw, glo, ghi) = (t, 0, 0);
+                (uw, ulo, uhi) = (t + MTP_TABLE_BYTES as u64, 0, 0);
+                (dw, dlo, dhi) = (t + 2 * MTP_TABLE_BYTES as u64, 0, 0);
+            }
             self.launch(
                 s,
                 self.fns.moe_up_z24,
@@ -1465,6 +1728,21 @@ impl Qwen38MtpDrafter {
             f32::NAN
         };
         self.pos += 1;
+        if self.expert_cache.as_ref().is_some_and(|c| c.n_slots > 0) {
+            let mut ids = [0i32; Q38_TOP_K];
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        ids.as_mut_ptr().cast(),
+                        self.d_sel_ids.ptr,
+                        Q38_TOP_K * 4,
+                    ),
+                    "DtoH(mtp expert ids)",
+                )?;
+            }
+            let ctx = Arc::clone(&self.ctx);
+            self.expert_cache.as_mut().unwrap().observe(&ctx, &ids)?;
+        }
         Ok(draft as u32)
     }
 
@@ -2376,7 +2654,16 @@ mod tests {
             / (Q38_HC_D as f32)
             < 0.5;
         let mut mtp = Qwen38MtpDrafter::load(&ctx, st, max_ctx, zero_centered, 512 << 20)?;
-        eprintln!("MTP MoE in VRAM: {}", mtp.moe_in_vram);
+        let cache_mib: usize = std::env::var("LEANSONIC_Q38_MTP_CACHE_MIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
+        mtp.enable_expert_cache(cache_mib << 20)?;
+        eprintln!(
+            "MTP MoE in VRAM: {}, expert cache {:?}",
+            mtp.moe_in_vram,
+            mtp.expert_cache_stats()
+        );
         let mut ok = true;
         for &k in &ks {
             eng.reset()?;
@@ -2454,6 +2741,10 @@ mod tests {
                 stats.accept_hist,
             );
         }
+        eprintln!(
+            "expert cache (hits, lookups, slots): {:?}",
+            mtp.expert_cache_stats()
+        );
         if !ok {
             return Err("speculative output differs from greedy".into());
         }

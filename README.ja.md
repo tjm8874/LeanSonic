@@ -291,6 +291,8 @@ LeanSonic の Qwen3.8 デコード・投機デコード・Layer-0 裏サイド�
 
 Qwen3.8 の Engram 配置（`LEANSONIC_Q38_ENGRAM=auto` 既定）は「① 空き GPU VRAM → ② CUDA Pinned/Locked 主メモリ（`DEVICEMAP` + `mlock`、OS 安全マージン既定 `6 GiB`: `LEANSONIC_Q38_ENGRAM_HEADROOM_GIB`、VRAM 予約既定 `3584 MiB`: `LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB`）」を優先し、64 GB 以上の主メモリ環境での SSD `mmap` フォールバックを排除しつつ GPU 上で `Q38TILE4` / `Planes` を直接展開します（明示指定: `vram` / `pinned` / `resident` / `mmap`）。
 
+Qwen3.8 の投機デコード（`--spec`）では、ターゲットは `--spec 0` と同じく全層を VRAM に置き、MTP ドラフタの MoE（`1,425 MiB`）はエキスパート単位のレコード配置で Pinned 主メモリに置きます。その手前に、よく使うエキスパートの VRAM キャッシュ（既定 `128 MiB`、`LEANSONIC_Q38_MTP_CACHE_MIB`）を置き、専用ストリームで非同期に詰め替えます。`LEANSONIC_Q38_MTP_MOE=vram` を指定すると、従来どおり `2 GiB` を予約してドラフタの MoE 全体を VRAM に置きます（その分、ターゲットの一部の層が Mixed 層になります）。
+
 Qwen3.8 の prefill 改良（#296）でも、両プロジェクトのエキスパート処理と Hyper-Connection の設計を参考にしました。
 
 コードはコピーしていません。各プロジェクトがどのサブシステムの着想元になったか、また Lean 4 証明がどこまでをカバーするかは [`CREDITS.md`](./CREDITS.md) に記載しています。
