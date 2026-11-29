@@ -190,6 +190,15 @@ impl Q8View {
         }
     }
 
+    fn of_ptrs(codes: CUdeviceptr, scales: CUdeviceptr, cols: i32, rows: usize) -> Self {
+        Self {
+            codes,
+            scales,
+            rows,
+            cols: cols as usize,
+        }
+    }
+
     fn rows(self, r0: usize, rows: usize) -> Self {
         Self {
             codes: self.codes + (r0 * self.cols) as u64,
@@ -1006,7 +1015,7 @@ impl Dflash2DrafterGpu {
         stream: CUstream,
         embed_ptr: CUdeviceptr,
         embed_norm_ptr: CUdeviceptr,
-        unembed_q8: &PlanarQ8Gpu,
+        unembed_ptrs: (CUdeviceptr, CUdeviceptr, i32),
         next_tok: u32,
         max_k: usize,
     ) -> Result<Vec<u32>, String> {
@@ -1094,7 +1103,7 @@ impl Dflash2DrafterGpu {
         } else {
             self.gemm(
                 stream,
-                Q8View::of(unembed_q8, VOCAB),
+                Q8View::of_ptrs(unembed_ptrs.0, unembed_ptrs.1, unembed_ptrs.2, VOCAB),
                 n,
                 s.logits.ptr,
                 VOCAB,

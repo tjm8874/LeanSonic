@@ -231,12 +231,10 @@ pub fn run(args: &[String]) -> Result<()> {
                     reference.ctx,
                 )?))
             } else {
-                LogitsSource::Inkling(Box::new(Inkling2GpuEngine::load_from_dir_with_spec(
-                    path,
-                    reference.ctx,
-                    true,
-                    0,
-                )?))
+                let mut eng =
+                    Inkling2GpuEngine::load_from_dir_with_spec(path, reference.ctx, true, 0)?;
+                eng.disable_cert_head_for_dense_logits()?;
+                LogitsSource::Inkling(Box::new(eng))
             }
         }
         (None, Some(path)) => {

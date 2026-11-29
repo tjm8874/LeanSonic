@@ -979,7 +979,7 @@ impl DsparkDrafterGpu {
         stream: CUstream,
         embed_ptr: CUdeviceptr,
         embed_norm_ptr: CUdeviceptr,
-        unembed_q8: &PlanarQ8Gpu,
+        unembed_ptrs: (CUdeviceptr, CUdeviceptr),
         next_tok: u32,
         max_k: usize,
     ) -> Result<Vec<u32>, String> {
@@ -987,7 +987,7 @@ impl DsparkDrafterGpu {
             stream,
             embed_ptr,
             embed_norm_ptr,
-            unembed_q8,
+            unembed_ptrs,
             next_tok,
             max_k,
         )?;
@@ -1005,7 +1005,7 @@ impl DsparkDrafterGpu {
         stream: CUstream,
         embed_ptr: CUdeviceptr,
         embed_norm_ptr: CUdeviceptr,
-        unembed_q8: &PlanarQ8Gpu,
+        unembed_ptrs: (CUdeviceptr, CUdeviceptr),
         next_tok: u32,
         max_k: usize,
     ) -> Result<(usize, f32), String> {
@@ -1013,7 +1013,7 @@ impl DsparkDrafterGpu {
             stream,
             embed_ptr,
             embed_norm_ptr,
-            Some(unembed_q8),
+            Some(unembed_ptrs),
             next_tok,
             max_k,
             None,
@@ -1030,7 +1030,7 @@ impl DsparkDrafterGpu {
         stream: CUstream,
         embed_ptr: CUdeviceptr,
         embed_norm_ptr: CUdeviceptr,
-        unembed_q8: Option<&PlanarQ8Gpu>,
+        unembed_ptrs: Option<(CUdeviceptr, CUdeviceptr)>,
         next_tok: u32,
         max_k: usize,
         batched: Option<(CUdeviceptr, CUdeviceptr)>,
@@ -1207,9 +1207,9 @@ impl DsparkDrafterGpu {
         } else {
             self.enqueue_quant_q8(stream, hidden_1_7, D, 7)?;
         }
-        if let (None, Some(unembed_q8)) = (batched, unembed_q8) {
-            let mut pw = unembed_q8.codes.ptr;
-            let mut pws = unembed_q8.scales64.ptr;
+        if let (None, Some((pw_in, pws_in))) = (batched, unembed_ptrs) {
+            let mut pw = pw_in;
+            let mut pws = pws_in;
             let mut px = self.scr.d_q8.ptr;
             let mut pxs = self.scr.d_sc64.ptr;
             let mut py = self.scr.d_base.ptr;
