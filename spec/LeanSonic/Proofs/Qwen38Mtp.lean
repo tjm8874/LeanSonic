@@ -42,8 +42,22 @@ def kQ38MtpAddBcast4Rows : KernelResourceSpec :=
     userSmemPerCtaBytes := 0, smemAlignPadBytes := 0, ctasPerSm := 6,
     clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
 
+/-- Compact draft vocabulary head (#306 Step 2): logits of the selected `lm_head` rows, one warp
+per row (`Grid: (ceil(n / 8), 1)`, `Block: 256`, `11,520` B static smem for `x` staged at a bank-conflict-free stride of 9 `float4`s per group). -/
+def kQ38MtpQ4GemvRows : KernelResourceSpec :=
+  { name := "q38_mtp_q4_gemv_rows", threadsPerCta := 256, rawRegsPerThread := 37,
+    userSmemPerCtaBytes := 11520, smemAlignPadBytes := 0, ctasPerSm := 4,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- Argmax and top-1 probability over the compact logits (`Grid: (1, 1)`, `Block: 1024`). -/
+def kQ38MtpArgmaxConfRows : KernelResourceSpec :=
+  { name := "q38_mtp_argmax_conf_rows", threadsPerCta := 1024, rawRegsPerThread := 32,
+    userSmemPerCtaBytes := 384, smemAlignPadBytes := 0, ctasPerSm := 1,
+    clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
+
 def qwen38MtpKernelSuite : List KernelResourceSpec :=
-  [kQ38MtpRmsnorm, kQ38MtpAddBcast4, kQ38MtpArgmaxConf, kQ38MtpRmsnormRows, kQ38MtpAddBcast4Rows]
+  [kQ38MtpRmsnorm, kQ38MtpAddBcast4, kQ38MtpArgmaxConf, kQ38MtpRmsnormRows, kQ38MtpAddBcast4Rows,
+   kQ38MtpQ4GemvRows, kQ38MtpArgmaxConfRows]
 
 theorem qwen38_mtp_kernels_valid :
     (qwen38MtpKernelSuite.all checkSm120Kernel) = true := by

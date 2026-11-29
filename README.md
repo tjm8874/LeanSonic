@@ -334,6 +334,8 @@ For Qwen3.8 Engram placement, `LEANSONIC_Q38_ENGRAM=auto` (default) prioritizes 
 
 For Qwen3.8 speculative decode (`--spec`), the target keeps the same all-layer VRAM placement as `--spec 0`, and the MTP drafter's MoE slab (`1,425 MiB`) lives in pinned host RAM in per-expert record layout. A VRAM cache of the drafter's most used experts sits in front of it: `128 MiB` by default via `LEANSONIC_Q38_MTP_CACHE_MIB`, filled asynchronously on its own stream. `LEANSONIC_Q38_MTP_MOE=vram` restores the old behaviour of reserving `2 GiB` so the whole drafter MoE is in VRAM, which moves some target layers to the mixed tier.
 
+`LEANSONIC_Q38_MTP_VOCAB=32768` makes the MTP drafter score a compact head: the `32,768` ids that carry the most target probability over a fixed profiling set (`crates/leansonic-core/data/qwen38_draft_vocab_32k.bin`, built from the prompts listed next to it), plus up to `32,768` tokens already seen in the context. When the drafter’s top-1 probability on that head is below `0.5` (`LEANSONIC_Q38_MTP_VOCAB_FALLBACK`), it scores the full `248,320`-row head instead, and `LEANSONIC_Q38_MTP_VOCAB_FILE` supplies another ranking. This changes only which tokens are drafted; the output is still the Solo greedy sequence. It cuts the head from about `0.35 ms` to `0.06 ms` per drafter step and speeds up `--spec 1` by up to `3%`, but it is off by default: about one prose draft in eight is a token outside the compact rows, and on the `--spec auto` benchmarks it did not beat the full head.
+
 The Qwen3.8 wide prefill path (#296) also draws on the two projects’ grouped expert and Hyper-Connection designs.
 
 No code was copied. [`CREDITS.md`](./CREDITS.md) lists which LeanSonic subsystems each project inspired and what the Lean 4 proofs cover.

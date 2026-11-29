@@ -1,0 +1,30 @@
+Write a detailed technical blog post about how garbage collectors work in managed runtimes.
+Summarize the history of the Roman Empire in five paragraphs.
+Explain the difference between TCP and UDP with examples.
+Write a short mystery story set in a lighthouse during a storm.
+Give step-by-step instructions to bake sourdough bread at home.
+日本の四季と年中行事について、詳しく説明してください。
+東京で一週間滞在する旅行プランを、日ごとに提案してください。
+機械学習の勾配降下法を初心者向けにわかりやすく説明してください。
+次のメールを丁寧なビジネス日本語に書き直してください：明日の会議は無理です、来週にしてください。
+请详细介绍一下中国古代的四大发明及其影响。
+用简单的语言解释量子计算的基本原理。
+한국의 전통 음식과 그 역사에 대해 설명해 주세요.
+Erkläre die Funktionsweise einer Wärmepumpe ausführlich.
+Explique en détail le fonctionnement du système immunitaire humain.
+Explica cómo funciona la fotosíntesis paso a paso.
+Write a Python function that parses a CSV file and computes per-column statistics, with docstrings and tests.
+Implement a thread-safe LRU cache in Rust with generics and unit tests.
+Write a React component in TypeScript for a paginated, sortable data table.
+Write SQL queries to find the top 10 customers by revenue per region, using window functions.
+Write a C++ class implementing a lock-free single-producer single-consumer ring buffer.
+Write a Bash script that backs up a directory to a tarball with rotation of old backups.
+Convert this description into a JSON schema and an example object: a library book has an id, title, authors list, ISBN, publication year, and availability status.
+Produce a YAML Kubernetes deployment and service for a web app with 3 replicas, health checks and resource limits.
+Write a Markdown README for an open-source command-line tool, with installation, usage and FAQ sections.
+Solve step by step: a train leaves at 9:00 at 80 km/h and another at 10:00 at 100 km/h from the same station; when does the second catch up?
+Prove that the square root of 2 is irrational, explaining each step.
+Write a Go HTTP server with JSON endpoints for creating and listing todo items.
+Refactor this Java code to use streams and explain the changes: a loop that filters even numbers and sums their squares.
+Explain the CAP theorem and give real database examples for each trade-off.
+Write a product description and a list of FAQs for a smart home thermostat.

@@ -231,6 +231,9 @@ struct Fns {
     argmax_conf: Option<CUfunction>,
     /// Batched prompt warm-up (#306); `None` in older cubins (per-row warm-up then).
     rows: Option<RowFns>,
+    /// Compact draft vocabulary head (#306 Step 2): `(q38_mtp_q4_gemv_rows,
+    /// q38_mtp_argmax_conf_rows)`; `None` in older cubins.
+    compact: Option<(CUfunction, CUfunction)>,
     rmsnorm: CUfunction,
     add_bcast4: CUfunction,
 }
@@ -440,6 +443,115 @@ impl ExpertCache {
     }
 }
 
+/// Compact draft vocabulary (#306 Step 2): the first `base` token ids (BPE merge order, roughly
+/// by frequency) plus every token the drafter has seen in this context, up to `cap` rows. The
+/// MTP head then reads `~1/7` of the `248,320`-row `lm_head`. A draft outside it is simply
+/// rejected by the target's verify (speed only).
+struct CompactHead {
+    ids: DeviceBuf,
+    logits: DeviceBuf,
+    cap: usize,
+    base: usize,
+    /// Rows on the device.
+    n: usize,
+    seen: Vec<u64>,
+    /// `seen` of the base rows alone (restored by `reset`).
+    base_seen: Vec<u64>,
+    pending: Vec<i32>,
+    /// Compact drafts below this top-1 probability are redone with the full head.
+    fallback: f32,
+}
+
+impl CompactHead {
+    /// `ranked`: base rows (most frequent first); context tokens are added on top, up to `cap`.
+    fn new(ctx: &Arc<CudaContextHandle>, ranked: &[u32], cap: usize) -> Result<Self, String> {
+        let mut base_ids: Vec<i32> = Vec::with_capacity(ranked.len().min(cap));
+        let mut seen = vec![0u64; Q38_VOCAB.div_ceil(64)];
+        for &t in ranked {
+            let t = t as usize;
+            if base_ids.len() >= cap || t >= Q38_VOCAB || seen[t / 64] & (1 << (t % 64)) != 0 {
+                continue;
+            }
+            seen[t / 64] |= 1 << (t % 64);
+            base_ids.push(t as i32);
+        }
+        let base = base_ids.len();
+        // Ascending ids keep the gathered `lm_head` rows in address order.
+        base_ids.sort_unstable();
+        let dev = DeviceBuf::alloc_zeroed(ctx, cap * 4)?;
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyHtoD_v2)(dev.ptr, base_ids.as_ptr().cast(), base * 4),
+                "HtoD(compact vocab)",
+            )?;
+        }
+        let base_seen = seen.clone();
+        Ok(Self {
+            ids: dev,
+            logits: DeviceBuf::alloc_zeroed(ctx, cap * 4)?,
+            cap,
+            base,
+            n: base,
+            seen,
+            base_seen,
+            pending: Vec::new(),
+            fallback: std::env::var("LEANSONIC_Q38_MTP_VOCAB_FALLBACK")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.5),
+        })
+    }
+
+    fn note(&mut self, tok: u32) {
+        let t = tok as usize;
+        if t >= Q38_VOCAB || self.n + self.pending.len() >= self.cap {
+            return;
+        }
+        let (w, b) = (t / 64, 1u64 << (t % 64));
+        if self.seen[w] & b == 0 {
+            self.seen[w] |= b;
+            self.pending.push(tok as i32);
+        }
+    }
+
+    /// Drops the context tokens (a new conversation), keeping the base rows.
+    fn reset(&mut self) {
+        self.seen.copy_from_slice(&self.base_seen);
+        self.n = self.base;
+        self.pending.clear();
+    }
+
+    fn flush(&mut self, ctx: &CudaContextHandle, s: CUstream) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.ids.ptr + (self.n * 4) as u64,
+                    self.pending.as_ptr().cast(),
+                    self.pending.len() * 4,
+                    s,
+                ),
+                "HtoD(compact vocab rows)",
+            )?;
+        }
+        self.n += self.pending.len();
+        self.pending.clear();
+        Ok(())
+    }
+}
+
+/// Base rows of the compact draft vocabulary (`0`: full head by default; see the README for why
+/// `--spec auto` keeps it off), and room for context tokens on top.
+const DEFAULT_COMPACT_BASE: usize = 0;
+/// Built-in draft ranking (#306 Step 2b): the 32,768 ids with the highest target softmax mass
+/// over the prompts in `data/qwen38_draft_vocab_prompts.txt` (`mtp_vocab_profile` test),
+/// little-endian `u32`, most probable first. It only picks which rows the drafter scores;
+/// acceptance stays target-greedy.
+static DRAFT_VOCAB_RANKING: &[u8] = include_bytes!("../data/qwen38_draft_vocab_32k.bin");
+const COMPACT_EXTRA: usize = 32_768;
+
 /// Rows per batched MTP KV warm-up launch.
 const MTP_WARM_ROWS: usize = 64;
 
@@ -561,6 +673,10 @@ pub struct Qwen38MtpDrafter {
     rows_scratch: Option<RowScratch>,
     /// VRAM cache of hot MoE experts when the Z24 slab is pinned in record layout (#306).
     expert_cache: Option<ExpertCache>,
+    /// Compact draft vocabulary head (#306 Step 2), `None` for the full head.
+    compact: Option<CompactHead>,
+    /// Compact drafts redone with the full head (low confidence).
+    pub compact_fallbacks: usize,
     // Input fusion.
     norm_emb: DeviceBuf,
     norm_hid: DeviceBuf,
@@ -669,6 +785,10 @@ impl Qwen38MtpDrafter {
             mtp.moe_in_vram,
             mtp.expert_cache_stats().map_or(0, |c| c.2)
         );
+        mtp.set_compact_vocab_from_env()?;
+        if let Some(n) = mtp.compact_vocab_rows() {
+            eprintln!("[Qwen38MtpDrafter] compact draft vocabulary: {n} rows");
+        }
         Ok(mtp)
     }
 
@@ -734,6 +854,9 @@ impl Qwen38MtpDrafter {
                 })
             })()
             .ok(),
+            compact: get(ctx, mtp, "q38_mtp_q4_gemv_rows")
+                .and_then(|g| Ok((g, get(ctx, mtp, "q38_mtp_argmax_conf_rows")?)))
+                .ok(),
             _q38: q38,
             _mtp: mtp,
         };
@@ -981,6 +1104,8 @@ impl Qwen38MtpDrafter {
             last_conf: f32::NAN,
             rows_scratch: None,
             expert_cache: None,
+            compact: None,
+            compact_fallbacks: 0,
         })
         .and_then(|mut m: Self| {
             // A pinned Z24 slab is in record layout: the MoE kernels need the pointer table.
@@ -1034,6 +1159,68 @@ impl Qwen38MtpDrafter {
     /// are re-fed).
     pub fn reset(&mut self) {
         self.pos = 0;
+        if let Some(c) = self.compact.as_mut() {
+            c.reset();
+        }
+    }
+
+    /// Switches the head to the compact draft vocabulary (#306 Step 2): the first `base` ids of
+    /// `ranked` (most frequent first) plus every token seen in the context, up to `base + extra`
+    /// rows. `base == 0` restores the full `248,320`-row head. No-op when the MTP cubin predates
+    /// the compact kernels.
+    pub fn set_compact_vocab(
+        &mut self,
+        ranked: &[u32],
+        base: usize,
+        extra: usize,
+    ) -> Result<(), String> {
+        self.compact = None;
+        if base > 0 && self.fns.compact.is_some() {
+            let base = base.min(ranked.len());
+            self.compact = Some(CompactHead::new(&self.ctx, &ranked[..base], base + extra)?);
+        }
+        Ok(())
+    }
+
+    /// [`Self::set_compact_vocab`] from the environment: `LEANSONIC_Q38_MTP_VOCAB=<base>` rows
+    /// (default `0` = full head; `32768` = the built-in ranking) of the ranking in `LEANSONIC_Q38_MTP_VOCAB_FILE`
+    /// (little-endian `u32` ids, most frequent first), else of the built-in ranking.
+    pub fn set_compact_vocab_from_env(&mut self) -> Result<(), String> {
+        let base = std::env::var("LEANSONIC_Q38_MTP_VOCAB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_COMPACT_BASE);
+        if base == 0 {
+            return self.set_compact_vocab(&[], 0, 0);
+        }
+        let ranked: Vec<u32> = match std::env::var("LEANSONIC_Q38_MTP_VOCAB_FILE") {
+            Ok(path) => {
+                let bytes = std::fs::read(&path).map_err(|e| format!("read {path}: {e}"))?;
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes)
+                    .collect()
+            }
+            Err(_) => DRAFT_VOCAB_RANKING
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect(),
+        };
+        if ranked.iter().any(|&t| t as usize >= Q38_VOCAB) {
+            return Err("draft vocabulary ranking has an out-of-range id".into());
+        }
+        self.set_compact_vocab(&ranked, base, COMPACT_EXTRA)
+    }
+
+    /// Rows of the compact draft vocabulary (`None`: full head).
+    pub fn compact_vocab_rows(&self) -> Option<usize> {
+        self.compact.as_ref().map(|c| c.n + c.pending.len())
     }
 
     /// Rewinds to `pos` (`<= position()`): later KV rows are simply rewritten.
@@ -1231,6 +1418,11 @@ impl Qwen38MtpDrafter {
         toks: &[u32],
         embed: Q4Ref,
     ) -> Result<(), String> {
+        if let Some(c) = self.compact.as_mut() {
+            for &t in toks {
+                c.note(t);
+            }
+        }
         let b = self.rows_scratch.as_ref().expect("warm-up scratch");
         let n = toks.len();
         let rows = n as u32;
@@ -1418,6 +1610,9 @@ impl Qwen38MtpDrafter {
         let s = self.ctx.compute_stream;
         let tok = next_tok as i32;
         let pos = self.pos as i32;
+        if let Some(c) = self.compact.as_mut() {
+            c.note(next_tok);
+        }
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -1674,6 +1869,43 @@ impl Qwen38MtpDrafter {
 
         // Output: own mixer, shared LM head, greedy.
         self.hc_pre(s, &self.mixer)?;
+        if let (Some((gemv_rows, argmax_rows)), true) = (self.fns.compact, lm_head.bi != 0) {
+            if let Some(c) = self.compact.as_mut() {
+                let fallback = c.fallback;
+                c.flush(&self.ctx, s)?;
+                let (mut w, mut sc, mut bi, mut x) =
+                    (lm_head.w, lm_head.sc, lm_head.bi, self.d_mixed.ptr);
+                let (mut ids, mut nr, mut y) = (c.ids.ptr, c.n as i32, c.logits.ptr);
+                let grid = (c.n as u32).div_ceil(8);
+                let (mut ot, mut oc, mut pp2) =
+                    (self.d_out_tok.ptr, self.d_out_tok.ptr + 4, self.d_pos.ptr);
+                self.launch(
+                    s,
+                    gemv_rows,
+                    (grid, 1),
+                    256,
+                    &mut kargs![w, sc, bi, x, ids, nr, y],
+                    "q38_mtp_q4_gemv_rows",
+                )?;
+                self.launch(
+                    s,
+                    argmax_rows,
+                    (1, 1),
+                    1024,
+                    &mut kargs![y, ids, nr, ot, oc, pp2],
+                    "q38_mtp_argmax_conf_rows",
+                )?;
+                let draft = self.finish_draft(true)?;
+                // An unsure compact draft may belong outside the compact vocabulary: redo the
+                // head over the full vocabulary (same position).
+                if self.last_conf.is_nan() || self.last_conf >= fallback {
+                    return Ok(draft);
+                }
+                // `step_impl` re-uploads `d_pos` every step, so only the host position rewinds.
+                self.pos -= 1;
+                self.compact_fallbacks += 1;
+            }
+        }
         if lm_head.bi == 0 {
             let (mut w, mut sc, mut rows, mut cols) =
                 (lm_head.w, lm_head.sc, lm_head.rows, lm_head.cols);
@@ -1713,6 +1945,11 @@ impl Qwen38MtpDrafter {
                 "q38_argmax_fast",
             )?;
         }
+        self.finish_draft(self.fns.argmax_conf.is_some())
+    }
+
+    /// Reads back `[draft id, top-1 probability]` from `d_out_tok` and advances the position.
+    fn finish_draft(&mut self, has_conf: bool) -> Result<u32, String> {
         self.ctx.sync_compute()?;
         let mut out = [0u8; 8];
         unsafe {
@@ -1722,7 +1959,7 @@ impl Qwen38MtpDrafter {
             )?;
         }
         let draft = i32::from_le_bytes([out[0], out[1], out[2], out[3]]);
-        self.last_conf = if self.fns.argmax_conf.is_some() {
+        self.last_conf = if has_conf {
             f32::from_le_bytes([out[4], out[5], out[6], out[7]])
         } else {
             f32::NAN
@@ -2373,6 +2610,127 @@ mod tests {
         let (mut ph, mut pe) = (hc.ptr, e.ptr);
         run_rows("q38_mtp_add_bcast4_rows", 40, &mut kargs![ph, pe])?;
 
+        // Compact head (#306 Step 2): a `64`-row toy vocabulary, `n = 40` selected rows.
+        if only
+            .as_deref()
+            .is_none_or(|k| k == "q38_mtp_q4_gemv_rows" || k == "q38_mtp_argmax_conf_rows")
+        {
+            let (vocab, n) = (64usize, 40usize);
+            let bf16 = |v: f32| (v.to_bits() >> 16) as u16;
+            let w: Vec<u8> = (0..vocab * 80 * 16)
+                .map(|i| ((i * 37 + 11) % 251) as u8)
+                .collect();
+            let sc: Vec<u16> = (0..vocab * 80)
+                .map(|i| bf16(0.01 + (i % 13) as f32 * 0.002))
+                .collect();
+            let bi: Vec<u16> = (0..vocab * 80)
+                .map(|i| bf16(-0.05 + (i % 7) as f32 * 0.01))
+                .collect();
+            let x: Vec<f32> = (0..Q38_D)
+                .map(|i| ((i % 29) as f32 - 14.0) * 0.03)
+                .collect();
+            let ids: Vec<i32> = (0..n as i32).map(|j| (j * 7 + 3) % vocab as i32).collect();
+            let bytes16 = |v: &[u16]| v.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>();
+            let (dw, dsc, dbi) = (
+                DeviceBuf::from_host_bytes(&ctx, &w)?,
+                DeviceBuf::from_host_bytes(&ctx, &bytes16(&sc))?,
+                DeviceBuf::from_host_bytes(&ctx, &bytes16(&bi))?,
+            );
+            let dx = DeviceBuf::from_host_bytes(
+                &ctx,
+                &x[..Q38_D - 4 * short]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )?;
+            let dids = DeviceBuf::from_host_bytes(
+                &ctx,
+                &ids.iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )?;
+            let dy = DeviceBuf::alloc_zeroed(&ctx, (n - 4 * short) * 4)?;
+            let launch = |name: &str, grid: u32, block: u32, args: &mut [*mut c_void]| {
+                let f = get(&ctx, m, name)?;
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            f,
+                            grid,
+                            1,
+                            1,
+                            block,
+                            1,
+                            1,
+                            0,
+                            ctx.compute_stream,
+                            args.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        name,
+                    )?;
+                }
+                ctx.sync_compute()
+            };
+            if only.as_deref() != Some("q38_mtp_argmax_conf_rows") {
+                // The red control shortens `x`; `y` keeps its full size here.
+                let dy_full = DeviceBuf::alloc_zeroed(&ctx, n * 4)?;
+                let (mut pw, mut ps, mut pb, mut px, mut pi, mut nr) =
+                    (dw.ptr, dsc.ptr, dbi.ptr, dx.ptr, dids.ptr, n as i32);
+                let mut py = if short == 0 { dy.ptr } else { dy_full.ptr };
+                launch(
+                    "q38_mtp_q4_gemv_rows",
+                    (n as u32).div_ceil(8),
+                    256,
+                    &mut kargs![pw, ps, pb, px, pi, nr, py],
+                )?;
+                if short == 0 {
+                    let mut got = vec![0.0f32; n];
+                    dy.copy_to_host_f32(&mut got)?;
+                    let f32_of = |u: u16| f32::from_bits(u32::from(u) << 16);
+                    for (j, &r) in ids.iter().enumerate() {
+                        let r = r as usize;
+                        let mut want = 0.0f64;
+                        for g in 0..80 {
+                            let (mut dot, mut gs) = (0.0f64, 0.0f64);
+                            for k in 0..32 {
+                                let byte = w[(r * 80 + g) * 16 + k / 2];
+                                let nib = if k % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                                let xv = f64::from(x[g * 32 + k]);
+                                dot += f64::from(nib) * xv;
+                                gs += xv;
+                            }
+                            want += dot * f64::from(f32_of(sc[r * 80 + g]))
+                                + gs * f64::from(f32_of(bi[r * 80 + g]));
+                        }
+                        if (f64::from(got[j]) - want).abs() > 1e-3 * (1.0 + want.abs()) {
+                            return Err(format!(
+                                "q38_mtp_q4_gemv_rows row {j}: {} vs {want}",
+                                got[j]
+                            ));
+                        }
+                    }
+                    eprintln!("q38_mtp_q4_gemv_rows: {n} rows match the host");
+                }
+            }
+            if only.as_deref() != Some("q38_mtp_q4_gemv_rows") {
+                let (tok, conf, pos) = (
+                    DeviceBuf::alloc_zeroed(&ctx, 4)?,
+                    DeviceBuf::alloc_zeroed(&ctx, 4)?,
+                    DeviceBuf::alloc_zeroed(&ctx, 4)?,
+                );
+                // `y` holds `n - 4 short` floats; the kernel reads `n` (the planted fault).
+                let (mut py, mut pi, mut nr, mut pt, mut pc, mut pp) =
+                    (dy.ptr, dids.ptr, n as i32, tok.ptr, conf.ptr, pos.ptr);
+                launch(
+                    "q38_mtp_argmax_conf_rows",
+                    1,
+                    1024,
+                    &mut kargs![py, pi, nr, pt, pc, pp],
+                )?;
+            }
+        }
+
         // `q38_mtp_argmax_conf` (#306, `Block: 1024`): logits of exactly `248,320` floats
         // (`short` drops the last float4: a 16-byte planted fault), checked against the host.
         if only.as_deref().is_some_and(|k| k != "q38_mtp_argmax_conf") {
@@ -2533,6 +2891,73 @@ mod tests {
         Ok(())
     }
 
+    /// Ranks the vocabulary for the compact draft head (#306 Step 2): greedy-decodes every
+    /// prompt of `LEANSONIC_Q38_PROFILE_PROMPTS` (one comma-separated id list per line) for
+    /// `LEANSONIC_Q38_MTP_TOKENS` tokens, sums the target's softmax mass per token over all
+    /// positions (plus one per prompt or generated occurrence), and writes the ids by mass to
+    /// `LEANSONIC_Q38_PROFILE_OUT` (little-endian `u32`).
+    #[test]
+    #[ignore = "needs a Qwen3.8 model (LEANSONIC_Q38_MODEL) and an SM120 GPU"]
+    fn mtp_vocab_profile() -> Result<(), String> {
+        let dir = std::env::var("LEANSONIC_Q38_MODEL").map_err(|_| "set LEANSONIC_Q38_MODEL")?;
+        let list = std::env::var("LEANSONIC_Q38_PROFILE_PROMPTS")
+            .map_err(|_| "set LEANSONIC_Q38_PROFILE_PROMPTS")?;
+        let out = std::env::var("LEANSONIC_Q38_PROFILE_OUT")
+            .map_err(|_| "set LEANSONIC_Q38_PROFILE_OUT")?;
+        let n: usize = std::env::var("LEANSONIC_Q38_MTP_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256);
+        let prompts: Vec<Vec<u32>> = std::fs::read_to_string(&list)
+            .map_err(|e| format!("read {list}: {e}"))?
+            .lines()
+            .map(|l| {
+                l.split(',')
+                    .filter_map(|t| t.trim().parse().ok())
+                    .collect::<Vec<u32>>()
+            })
+            .filter(|p| !p.is_empty())
+            .collect();
+        let max_len = prompts.iter().map(Vec::len).max().unwrap_or(0);
+        let mut eng = Qwen38GpuEngine::load_from_dir_with_opts(&dir, max_len + n + 64, true)?;
+        let mut mass = vec![0f64; Q38_VOCAB];
+        let mut positions = 0usize;
+        for (i, prompt) in prompts.iter().enumerate() {
+            eng.reset()?;
+            for &t in prompt {
+                mass[t as usize] += 1.0;
+            }
+            let (mut cur, _) = eng.prefill_tokens(prompt)?;
+            for _ in 0..n {
+                let logits = eng.read_last_logits()?;
+                let m = logits.iter().cloned().fold(f32::MIN, f32::max);
+                let z: f64 = logits.iter().map(|&v| f64::from(v - m).exp()).sum();
+                for (j, &v) in logits.iter().enumerate() {
+                    let p = f64::from(v - m).exp() / z;
+                    if p > 1e-6 {
+                        mass[j] += p;
+                    }
+                }
+                mass[cur as usize] += 1.0;
+                positions += 1;
+                cur = eng.forward_greedy_token(cur)?;
+            }
+            eprintln!("profiled prompt {}/{}", i + 1, prompts.len());
+        }
+        let mut ids: Vec<u32> = (0..Q38_VOCAB as u32)
+            .filter(|&t| mass[t as usize] > 0.0)
+            .collect();
+        ids.sort_by(|&a, &b| {
+            mass[b as usize]
+                .total_cmp(&mass[a as usize])
+                .then(a.cmp(&b))
+        });
+        let bytes: Vec<u8> = ids.iter().flat_map(|t| t.to_le_bytes()).collect();
+        std::fs::write(&out, bytes).map_err(|e| format!("write {out}: {e}"))?;
+        eprintln!("{positions} positions, {} ranked ids -> {out}", ids.len());
+        Ok(())
+    }
+
     fn env_prompt() -> Vec<u32> {
         std::env::var("LEANSONIC_Q38_MTP_PROMPT")
             .ok()
@@ -2664,6 +3089,8 @@ mod tests {
             mtp.moe_in_vram,
             mtp.expert_cache_stats()
         );
+        mtp.set_compact_vocab_from_env()?;
+        eprintln!("MTP head compact rows {:?}", mtp.compact_vocab_rows());
         let mut ok = true;
         for &k in &ks {
             eng.reset()?;
@@ -2744,6 +3171,11 @@ mod tests {
         eprintln!(
             "expert cache (hits, lookups, slots): {:?}",
             mtp.expert_cache_stats()
+        );
+        eprintln!(
+            "compact head: rows {:?}, full-head fallbacks {}",
+            mtp.compact_vocab_rows(),
+            mtp.compact_fallbacks
         );
         if !ok {
             return Err("speculative output differs from greedy".into());
