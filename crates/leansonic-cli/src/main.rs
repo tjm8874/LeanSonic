@@ -27,7 +27,8 @@ use leansonic_core::qwen38_gpu::Qwen38GpuEngine;
 use leansonic_core::qwen38_mtp::{
     spec_decode_tokens as q38_spec_decode_tokens,
     spec_decode_tokens_auto as q38_spec_decode_tokens_auto,
-    spec_prefill_prompt as q38_spec_prefill_prompt, Qwen38MtpDrafter, SpecStats as Q38SpecStats,
+    spec_prefill_prompt as q38_spec_prefill_prompt, spec_reserve_verify as q38_spec_reserve_verify,
+    Qwen38MtpDrafter, SpecStats as Q38SpecStats,
 };
 use leansonic_core::qwen_bpe::{
     QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
@@ -379,7 +380,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(4096)
                 .max(prompt_ids.len() + max_tokens + 64);
-            let spec_k = spec_opt
+            let mut spec_k = spec_opt
                 .or_else(|| {
                     env::var("LEANSONIC_SPEC_K")
                         .ok()
@@ -398,7 +399,13 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             };
             let refs = Qwen38MtpDrafter::target_q4_refs(&gpu);
             let (next, first_draft, prefill_ms) = if let Some(mtp) = mtp_opt.as_mut() {
-                q38_spec_prefill_prompt(&mut gpu, mtp, refs, &prompt_ids, max_tokens > 0)?
+                let r = q38_spec_prefill_prompt(&mut gpu, mtp, refs, &prompt_ids, max_tokens > 0)?;
+                // Verify checkpoints after the prompt; `auto` drafts as deep as they fit (#306).
+                let k_vram = q38_spec_reserve_verify(&mut gpu, spec_k, spec_auto)?;
+                if spec_auto {
+                    spec_k = k_vram;
+                }
+                r
             } else {
                 let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
                 (n0, 0, p_ms)
@@ -691,10 +698,11 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
 }
 
 /// `--spec <K>` (`0..=7`, MTP depth) or `--spec auto` (Qwen3.8: per-cycle choice between a
-/// suffix draft of up to 7 tokens and MTP at depth `1..=3`, #297).
+/// suffix draft of up to 7 tokens and confidence-gated MTP at depth `1..=7`, #297/#306).
 fn parse_spec_flag(raw: &str) -> Result<(Option<usize>, bool), String> {
     if raw == "auto" {
-        return Ok((Some(3), true));
+        // MTP depth cap for `auto`: the whole `W = 8` verify window (#306).
+        return Ok((Some(7), true));
     }
     raw.parse::<usize>()
         .map(|k| (Some(k), false))
@@ -810,7 +818,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(4096)
             .max(prompt_ids.len() + n_gen + 64);
-        let spec_k = spec_opt
+        let mut spec_k = spec_opt
             .or_else(|| {
                 env::var("LEANSONIC_SPEC_K")
                     .ok()
@@ -835,7 +843,13 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 mtp.reset();
             }
             let (next, first_draft, prefill_ms) = if let Some(mtp) = mtp_opt.as_mut() {
-                q38_spec_prefill_prompt(&mut gpu, mtp, refs, &prompt_ids, n_gen > 0)?
+                let r = q38_spec_prefill_prompt(&mut gpu, mtp, refs, &prompt_ids, n_gen > 0)?;
+                // Verify checkpoints after the prompt; `auto` drafts as deep as they fit (#306).
+                let k_vram = q38_spec_reserve_verify(&mut gpu, spec_k, spec_auto)?;
+                if spec_auto {
+                    spec_k = k_vram;
+                }
+                r
             } else {
                 let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
                 (n0, 0, p_ms)
@@ -955,8 +969,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     } else {
                         String::new()
                     };
+                    let verify_note = format!(" | verify B:n@ms {}", spec_stats.verify_summary());
                     println!(
-                        "[run {run_idx}] generated {} tokens (MTP spec={spec_label}): {:.2} ms ({:.2} ms/tok, {:.1} tok/s) | steps={} accepted={}/{} ({acc_pct:.1}%, {tok_per_win:.2} tok/win, hist={:?}){suffix_note}",
+                        "[run {run_idx}] generated {} tokens (MTP spec={spec_label}): {:.2} ms ({:.2} ms/tok, {:.1} tok/s) | steps={} accepted={}/{} ({acc_pct:.1}%, {tok_per_win:.2} tok/win, hist={:?}){suffix_note}{verify_note}",
                         out_ids.len(),
                         dec_ms,
                         dec_ms / (out_ids.len().max(1) as f64),
@@ -1263,8 +1278,15 @@ impl ServingBackend for QwenGpuServingBackend {
         }
 
         let refs = Qwen38MtpDrafter::target_q4_refs(gpu);
+        let mut spec_k_auto = self.spec_k;
         let (next, first_draft, _prefill_ms) = if let Some(mtp) = mtp_opt.as_mut() {
-            q38_spec_prefill_prompt(gpu, mtp, refs, &prompt_ids, max_new > 0)?
+            let r = q38_spec_prefill_prompt(gpu, mtp, refs, &prompt_ids, max_new > 0)?;
+            // Verify checkpoints after the prompt; `auto` drafts as deep as they fit (#306).
+            let k_vram = q38_spec_reserve_verify(gpu, self.spec_k, self.spec_auto)?;
+            if self.spec_auto {
+                spec_k_auto = k_vram;
+            }
+            r
         } else {
             let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
             (n0, 0, p_ms)
@@ -1300,7 +1322,7 @@ impl ServingBackend for QwenGpuServingBackend {
                     next,
                     first_draft,
                     max_new,
-                    self.spec_k,
+                    spec_k_auto,
                     &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
                     &mut spec_stats,
                     &mut on_tok,

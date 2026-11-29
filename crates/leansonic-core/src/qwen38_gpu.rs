@@ -3084,17 +3084,114 @@ impl Qwen38GpuEngine {
         self.zero_centered
     }
 
-    /// Runs one `<= Q38_MAX_BATCH` (`64`) prefill chunk for MTP KV warm-up, leaving all
-    /// `slice.len()` post-Layer-47 HC rows in `d_b_hc[0..slice.len()]` (`NoLogits` for earlier
-    /// chunks, `LastLogitOnly` for the final chunk)!
+    /// Prompt chunk width for the speculative prefill of `prompt` tokens (#306): the same
+    /// width [`Self::prefill_tokens`] uses (wide Tensor Core chunks of up to `1024` rows, #302),
+    /// so `--spec` prompts are processed exactly like `--spec 0` prompts. Reserves the KV cache
+    /// for the whole prompt first, as `prefill_tokens` does.
+    pub fn mtp_prefill_width(&mut self, prompt: usize) -> Result<usize, String> {
+        self.ensure_kv_capacity(self.host_pos + prompt)?;
+        self.ctx.bind_current()?;
+        self.ensure_batch_buffers()?;
+        self.prefill_width(prompt)
+    }
+
+    /// Allocates the per-row verify checkpoints for `rows` drafts up front (#306) and reports
+    /// whether they all landed in VRAM. They fall back to mapped host memory when VRAM is short,
+    /// which costs `~5.6 ms` per verify cycle on RTX PRO 5000 (`--spec 3`: `196 -> 149 tok/s`),
+    /// so a speculative prompt reserves them *before* the wide prompt workspace takes its share.
+    /// Rows already reserved are kept; ask for more to grow them.
+    pub fn reserve_verify_rows(&mut self, rows: usize) -> Result<bool, String> {
+        self.ctx.bind_current()?;
+        self.ensure_batch_buffers()?;
+        self.ensure_verify_row_ckpt(rows.clamp(1, Q38_MAX_VERIFY_BATCH - 1))?;
+        Ok(self.verify_rows_in_vram())
+    }
+
+    /// VRAM bytes one verify checkpoint row takes (PLE history plus every GDN layer's
+    /// convolution history and recurrent state).
+    pub fn verify_row_bytes(&self) -> usize {
+        let gdn: usize = self
+            .layers
+            .iter()
+            .map(|l| match &l.attn {
+                AttentionBranchGpu::Gdn {
+                    conv_hist3,
+                    state_f32,
+                    ..
+                } => conv_hist3.byte_len + state_f32.byte_len,
+                _ => 0,
+            })
+            .sum();
+        9 * Q38_HC_D * 4 + gdn
+    }
+
+    /// Whether the verify checkpoints reserved so far all live in VRAM.
+    pub fn verify_rows_in_vram(&self) -> bool {
+        self.verify_ckpt.as_ref().is_some_and(|c| {
+            let vram = |s: &VerifyCkptSlab| matches!(s, VerifyCkptSlab::Vram(_));
+            vram(&c.ple_hist9_rows)
+                && c.gdn_conv_rows.iter().all(vram)
+                && c.gdn_state_rows.iter().all(vram)
+        })
+    }
+
+    /// Frees the wide prompt workspace (#306): before a speculative prompt when tight VRAM must
+    /// go to the verify checkpoints first, and after it because decode only uses the `B <= 8`
+    /// verify buffers. The next wide prompt allocates it again.
+    pub fn release_prefill_workspace(&mut self) -> Result<(), String> {
+        if self.wide_prefill.is_some() {
+            self.ctx.sync_compute()?;
+            self.wide_prefill = None;
+        }
+        Ok(())
+    }
+
+    /// Rows the reserved verify checkpoints cover (`0` before the first reservation or verify).
+    pub fn reserved_verify_rows(&self) -> usize {
+        self.verify_ckpt.as_ref().map_or(0, |c| c.cap_rows)
+    }
+
+    /// Frees the verify checkpoints so a smaller reservation can take VRAM instead (#306).
+    pub fn release_verify_rows(&mut self) -> Result<(), String> {
+        if self.verify_ckpt.is_some() {
+            self.ctx.sync_compute()?;
+            self.verify_ckpt = None;
+        }
+        Ok(())
+    }
+
+    /// Device pointer to row `row_idx` of the post-Layer-47 HC rows left by the last
+    /// [`Self::prefill_chunk_for_mtp`] call of `chunk_len` tokens (wide chunks keep their rows in
+    /// the wide prompt workspace).
+    pub fn mtp_prefill_hc_row_ptr(&self, chunk_len: usize, row_idx: usize) -> Option<CUdeviceptr> {
+        if row_idx >= chunk_len {
+            return None;
+        }
+        if chunk_len > Q38_MAX_BATCH {
+            self.wide_prefill
+                .as_ref()
+                .filter(|w| chunk_len <= w.rows)
+                .map(|w| w.batch.d_b_hc.ptr + ((row_idx * Q38_HC_D * 4) as u64))
+        } else {
+            self.hc_batch_row_ptr(row_idx)
+        }
+    }
+
+    /// Runs one prefill chunk for MTP KV warm-up, leaving all `slice.len()` post-Layer-47 HC
+    /// rows where [`Self::mtp_prefill_hc_row_ptr`] finds them (`NoLogits` for earlier chunks,
+    /// `LastLogitOnly` for the final chunk). Chunks of up to `Q38_MAX_BATCH` (`64`) tokens use
+    /// the batched verify buffers; wider chunks (up to [`Self::mtp_prefill_width`]) use the wide
+    /// Tensor Core prompt path (#302, #306).
     pub fn prefill_chunk_for_mtp(
         &mut self,
         slice: &[u32],
         is_last_chunk: bool,
     ) -> Result<Option<u32>, String> {
-        if slice.is_empty() || slice.len() > Q38_MAX_BATCH {
+        let wide_rows = self.wide_prefill.as_ref().map_or(0, |w| w.rows);
+        if slice.is_empty() || slice.len() > Q38_MAX_BATCH.max(wide_rows) {
             return Err(format!(
-                "prefill_chunk_for_mtp requires 1..={Q38_MAX_BATCH} tokens, got {}",
+                "prefill_chunk_for_mtp requires 1..={} tokens, got {}",
+                Q38_MAX_BATCH.max(wide_rows),
                 slice.len()
             ));
         }
