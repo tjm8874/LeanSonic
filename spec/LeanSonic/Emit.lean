@@ -13,9 +13,11 @@ import LeanSonic.Proofs.Inkling2Mini
 import LeanSonic.Proofs.ServingAndPrompt
 import LeanSonic.Proofs.SpilledAndEngram
 import LeanSonic.Proofs.RooflineLaws
+import LeanSonic.Proofs.CertifiedHead
 
 open LeanSonic
 open LeanSonic.Proofs
+open LeanSonic.Proofs.CertifiedHead
 
 def renderIntList (xs : List Int) : String :=
   String.intercalate ", " (xs.map toString)
@@ -69,6 +71,11 @@ def emitRustSpec : String :=
     , "pub const ENGRAM_PREFETCH_ISSUE_VISIT: usize = " ++ toString eg.prefetchIssueVisit ++ ";"
     , "pub const ENGRAM_RESIDUAL_INJECT_VISIT: usize = " ++ toString eg.residualInjectVisit ++ ";"
     , ""
+    , "pub const CERT_HEAD_TILE_M: usize = " ++ toString certHeadTileM ++ ";"
+    , "pub const CERT_HEAD_TILE_K: usize = " ++ toString certHeadTileK ++ ";"
+    , "pub const CERT_HEAD_SEED_ROWS: usize = " ++ toString certHeadSeedRows ++ ";"
+    , "pub const CERT_HEAD_MAX_SUSPECT_ROWS: usize = " ++ toString certHeadMaxSuspectRows ++ ";"
+    , ""
     , "/// Exact doubled (`2x`) NVFP4 `E2M1` lookup table verified in Lean 4 over all 16 4-bit codes."
     , "pub const E2M1_DOUBLED_INT8_LUT: [i8; 16] ="
     , "    [" ++ renderIntList lut ++ "];"
@@ -96,6 +103,10 @@ def emitCudaHeader : String :=
     , "static constexpr uint32_t kSwaRingCapacityTokens  = " ++ toString p.swaRingCapacityTokens ++ "u;"
     , "static constexpr uint32_t kRecurrentStateSlots    = " ++ toString p.recurrentStateSlots ++ "u;"
     , "static constexpr uint32_t kMoeGroupedMmaMinPairs  = " ++ toString moeGroupedMmaMinPairs ++ "u;"
+    , "static constexpr uint32_t kCertHeadTileM          = " ++ toString certHeadTileM ++ "u;"
+    , "static constexpr uint32_t kCertHeadTileK          = " ++ toString certHeadTileK ++ "u;"
+    , "static constexpr uint32_t kCertHeadSeedRows       = " ++ toString certHeadSeedRows ++ "u;"
+    , "static constexpr uint32_t kCertHeadMaxSuspectRows = " ++ toString certHeadMaxSuspectRows ++ "u;"
     , ""
     , "// `attn_blocklist_tc` verified SMEM slice offsets (30,720 B total, 128B aligned, stage-disjoint)"
     , "static constexpr uint32_t kAttnThreadsPerCta      = " ++ toString kAttnBlocklistTc.threadsPerCta ++ "u;"

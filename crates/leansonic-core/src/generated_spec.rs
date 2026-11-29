@@ -40,6 +40,11 @@ pub const ENGRAM_SLOT_TAIL_TOKENS: usize = 2;
 pub const ENGRAM_PREFETCH_ISSUE_VISIT: usize = 0;
 pub const ENGRAM_RESIDUAL_INJECT_VISIT: usize = 2;
 
+pub const CERT_HEAD_TILE_M: usize = 16;
+pub const CERT_HEAD_TILE_K: usize = 64;
+pub const CERT_HEAD_SEED_ROWS: usize = 8;
+pub const CERT_HEAD_MAX_SUSPECT_ROWS: usize = 16384;
+
 /// Exact doubled (`2x`) NVFP4 `E2M1` lookup table verified in Lean 4 over all 16 4-bit codes.
 pub const E2M1_DOUBLED_INT8_LUT: [i8; 16] =
     [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];

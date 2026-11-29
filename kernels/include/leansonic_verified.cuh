@@ -15,6 +15,10 @@ static constexpr uint32_t kSwaWindowTokens        = 1024u;
 static constexpr uint32_t kSwaRingCapacityTokens  = 1088u;
 static constexpr uint32_t kRecurrentStateSlots    = 1088u;
 static constexpr uint32_t kMoeGroupedMmaMinPairs  = 128u;
+static constexpr uint32_t kCertHeadTileM          = 16u;
+static constexpr uint32_t kCertHeadTileK          = 64u;
+static constexpr uint32_t kCertHeadSeedRows       = 8u;
+static constexpr uint32_t kCertHeadMaxSuspectRows = 16384u;
 
 // `attn_blocklist_tc` verified SMEM slice offsets (30,720 B total, 128B aligned, stage-disjoint)
 static constexpr uint32_t kAttnThreadsPerCta      = 128u;

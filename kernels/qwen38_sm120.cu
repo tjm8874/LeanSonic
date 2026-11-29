@@ -4611,3 +4611,141 @@ extern "C" __global__ void q38_embed_q8_hc4(
 #include "qwen38_qsa_sm120.cu"
 #include "qwen38_gdn_wy_sm120.cu"
 #endif
+
+// ============================================================================
+// Issue #315: Certified Proxy Greedy LM Head (`cert_head_*` entry points)
+// ============================================================================
+#include "include/certified_head_sm120.cuh"
+
+extern "C" __global__ __launch_bounds__(256, 2) void cert_head_calibrate_nvfp4(
+    int32_t mode,
+    const void* w_ptr,
+    const void* w_sc_ptr,
+    const void* w_bi_ptr,
+    const float* chan_scale,
+    uint4* out_proxy_w_u128,
+    uint32_t* out_proxy_sc_u32,
+    float* out_row_scale,
+    float2* out_bounds,
+    int32_t vocab,
+    int32_t cols,
+    int32_t fault_mode) {
+    pdl_wait();
+    leansonic::cert_head::cert_head_calibrate_nvfp4_impl(
+        mode, w_ptr, w_sc_ptr, w_bi_ptr, chan_scale,
+        out_proxy_w_u128, out_proxy_sc_u32, out_row_scale, out_bounds,
+        vocab, cols, fault_mode);
+    pdl_trigger();
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void cert_head_prep_act_nvfp4(
+    int32_t act_mode,
+    const void* x_ptr,
+    const void* x_sc_ptr,
+    const float* inv_chan_scale,
+    uint2* out_x_codes_u64,
+    uint2* out_x_sc_u64,
+    float* out_x_gs,
+    float2* out_nu_delta,
+    uint64_t* proxy_best_u64,
+    int32_t* suspect_count,
+    int32_t* retired_ctas,
+    int32_t M,
+    int32_t cols,
+    int32_t fault_mode) {
+    pdl_wait();
+    leansonic::cert_head::cert_head_prep_act_nvfp4_impl(
+        act_mode, x_ptr, x_sc_ptr, inv_chan_scale,
+        out_x_codes_u64, out_x_sc_u64, out_x_gs, out_nu_delta,
+        proxy_best_u64, suspect_count, retired_ctas, M, cols, fault_mode);
+    pdl_trigger();
+}
+
+extern "C" __global__ __launch_bounds__(256, 5) void cert_head_proxy_scan_mxf4(
+    const uint4* proxy_w_u128,
+    const uint32_t* proxy_sc_u32,
+    const float* row_scale,
+    const uint2* x_codes_u64,
+    const uint2* x_sc_u64,
+    const float* x_gs,
+    float* out_hat_d,
+    uint64_t* proxy_best_u64,
+    int32_t vocab,
+    int32_t vocab_stride,
+    int32_t cols,
+    int32_t M,
+    int32_t fault_mode) {
+    pdl_wait();
+    leansonic::cert_head::cert_head_proxy_scan_mxf4_impl(
+        proxy_w_u128, proxy_sc_u32, row_scale,
+        x_codes_u64, x_sc_u64, x_gs, out_hat_d, proxy_best_u64,
+        vocab, vocab_stride, cols, M, fault_mode);
+    pdl_trigger();
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void cert_head_seed_cutoff(
+    int32_t mode,
+    const void* w_ptr,
+    const void* w_sc_ptr,
+    const void* w_bi_ptr,
+    const void* x_ptr,
+    const void* x_sc_ptr,
+    const uint64_t* proxy_best_u64,
+    int32_t* out_seed_base,
+    float* out_tau,
+    uint64_t* out_final_best_u64,
+    int32_t vocab,
+    int32_t cols,
+    float softcap,
+    int32_t fault_mode) {
+    pdl_wait();
+    leansonic::cert_head::cert_head_seed_cutoff_impl(
+        mode, w_ptr, w_sc_ptr, w_bi_ptr, x_ptr, x_sc_ptr,
+        proxy_best_u64, out_seed_base, out_tau, out_final_best_u64,
+        vocab, cols, softcap, fault_mode);
+    pdl_trigger();
+}
+
+extern "C" __global__ __launch_bounds__(256, 6) void cert_head_prune_ballot(
+    const float* hat_d_buf,
+    const float2* bounds,
+    const float2* nu_delta,
+    const float* tau_buf,
+    const int32_t* seed_base,
+    int32_t* suspect_rows,
+    int32_t* suspect_count,
+    int32_t vocab,
+    int32_t vocab_stride,
+    int32_t fault_mode) {
+    pdl_wait();
+    leansonic::cert_head::cert_head_prune_ballot_impl(
+        hat_d_buf, bounds, nu_delta, tau_buf, seed_base,
+        suspect_rows, suspect_count, vocab, vocab_stride, fault_mode);
+    pdl_trigger();
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void cert_head_exact_verify(
+    int32_t mode,
+    const void* w_ptr,
+    const void* w_sc_ptr,
+    const void* w_bi_ptr,
+    const void* x_ptr,
+    const void* x_sc_ptr,
+    const int32_t* suspect_rows,
+    const int32_t* suspect_count,
+    uint64_t* final_best_u64,
+    int32_t* retired_ctas,
+    int32_t* out_tokens,
+    int32_t* pos_ptr,
+    int32_t pos_delta,
+    int32_t vocab,
+    int32_t cols,
+    float softcap,
+    int32_t fault_mode) {
+    pdl_wait();
+    leansonic::cert_head::cert_head_exact_verify_impl(
+        mode, w_ptr, w_sc_ptr, w_bi_ptr, x_ptr, x_sc_ptr,
+        suspect_rows, suspect_count, final_best_u64, retired_ctas,
+        out_tokens, pos_ptr, pos_delta, vocab, cols, softcap, fault_mode);
+    pdl_trigger();
+}
