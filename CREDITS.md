@@ -1,9 +1,9 @@
 # Credits
 
-LeanSonic is an independent, clean-room implementation. Its Qwen3.8 decode and
-speculative-decoding work (Issue #297) learned a great deal from the public
-implementations and documentation of the two MIT-licensed projects below. We are grateful
-to their authors.
+LeanSonic is an independent, clean-room implementation. Its Qwen3.8 and Inkling-2 decode,
+speculative-decoding, and certified LM-head work (Issues #297, #315) learned from the public
+implementations and documentation of the open-source projects below. We are grateful to their
+authors.
 
 **No source code, kernels, weights or data files were copied** from either project. Every
 LeanSonic component listed here was written from scratch against LeanSonic's own engine,
@@ -31,6 +31,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - documentation and architecture of multi-step hybrid speculative decoding
     (`SuffixDrafter` + `MTP K=3` + `DraftPolicy`)
 
+## Frankengine
+
+- **Project:** Frankengine
+- **URL:** https://github.com/Alexintosh/Frankengine
+- **License:** Apache License 2.0
+- **Ideas we learned from:**
+  - outward-rounded Cauchy-Schwarz certified proxy greedy LM head (`CERT_HEAD`): screening the
+    full vocabulary with a lower-bit Tensor Core proxy dot product, seeding an exact cutoff
+    around the proxy winner, and verifying only the surviving suspect rows so greedy `(score,
+    token_id)` output matches the exact head bit-for-bit (`0-ULP`)
+
 ## Where the ideas landed in LeanSonic
 
 | LeanSonic component | Inspired by | Status |
@@ -50,6 +61,7 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 | `crates/leansonic-core/src/qwen38_mtp.rs`, `kernels/qwen38_mtp_sm120.cu` — compact MTP draft head: 32,768 frequency-ranked ids (`data/qwen38_draft_vocab_32k.bin`, profiled from target softmax mass over `data/qwen38_draft_vocab_prompts.txt`) plus up to 32,768 context-token rows, scored by `q38_mtp_q4_gemv_rows` / `q38_mtp_argmax_conf_rows`; the full 248,320-row head runs when the compact confidence is below 0.5. Opt-in via `LEANSONIC_Q38_MTP_VOCAB=32768` | Basalt, Strata | Implemented, off by default (#306, Step 2b) |
 | 2-bit proxy MTP head | Basalt | Not yet implemented |
 | Multi-row Tensor Core verify for `T = 2..8` and fused QSA decode (part D) | Basalt | Implemented (#303, #304) |
+| `crates/leansonic-core/src/certified_head.rs`, `kernels/include/certified_head_sm120.cuh`, `spec/LeanSonic/Proofs/CertifiedHead.lean` — 4-stage `NVFP4` (`mxf4nvf4.m16n8k64`) + outward-rounded Cauchy-Schwarz certified proxy greedy LM head across `Inkling-2-Mini` (`Planar Q8_64`, `softcap = 30`) and `Qwen3.8-Flash-Next` (`Q4_32` & `Q8_32`), with power-of-two channel equilibration, row-exact `__ballot_sync` compaction, CUDA-Graph-safe overflow fallback, and Lean 4 `0-ULP` lowest-index tie-break proofs | Frankengine | Implemented (#315) |
 
 ## Clean-room and formal-verification scope
 

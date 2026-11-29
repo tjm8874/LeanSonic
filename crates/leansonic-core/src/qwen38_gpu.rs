@@ -1602,7 +1602,7 @@ enum VerifyCkptSlab {
 
 impl VerifyCkptSlab {
     fn alloc(ctx: &Arc<CudaContextHandle>, byte_len: usize) -> Result<Self, String> {
-        let reserve = 64 * 1024 * 1024;
+        let reserve = 16 * 1024 * 1024;
         if let Ok((free_vram, _)) = ctx.mem_info() {
             if free_vram > byte_len.saturating_add(reserve) {
                 if let Ok(buf) = DeviceBuf::alloc_uninit(ctx, byte_len) {
@@ -1742,6 +1742,8 @@ pub struct Qwen38GpuEngine {
     d_sel_wts11: DeviceBuf,
     d_moe_act11: DeviceBuf,
     d_logits: DeviceBuf,
+    cert_head: Option<crate::certified_head::CertifiedHeadGpu>,
+    logits_dirty: std::cell::Cell<bool>,
     wide_prefill: Option<prefill::PrefillWorkspace>,
     batch_bufs: Option<Qwen38BatchBuffers>,
     verify_ckpt: Option<Qwen38VerifyRowCkpt>,
@@ -1817,6 +1819,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         let inlined =
             CUDA_QWEN38_SRC.replace("#include \"include/leansonic_verified.cuh\"", &header_nvrtc);
         let inlined = prefill::inline_cuda(&inlined);
+        let inlined = crate::certified_head::inline_cuda(&inlined);
         compile_cuda_to_ptx_nvrtc(&inlined, "compute_120a")?
     };
 
@@ -2773,6 +2776,8 @@ impl Qwen38GpuEngine {
             d_sel_wts11,
             d_moe_act11,
             d_logits,
+            cert_head: None,
+            logits_dirty: std::cell::Cell::new(false),
             wide_prefill: None,
             batch_bufs: None,
             verify_ckpt: None,
@@ -2781,6 +2786,8 @@ impl Qwen38GpuEngine {
             prefill_graph: None,
             verify_graphs: core::array::from_fn(|_| None),
         };
+
+        engine.init_cert_head()?;
 
         let engram_bytes: usize = engine
             .layers
@@ -3057,6 +3064,18 @@ impl Qwen38GpuEngine {
             (free_vram, _) = self.ctx.mem_info()?;
         }
 
+        // Reclaim optional Certified Proxy LM Head (~352 MiB) BEFORE demoting any
+        // 1.4 GiB MoE expert layer when QSA KV expands to long contexts.
+        if free_vram < extra_vram_needed
+            && self
+                .cert_head
+                .as_ref()
+                .is_some_and(|ch| ch.policy() != crate::certified_head::CertHeadPolicy::ForceAllM)
+        {
+            self.cert_head = None;
+            (free_vram, _) = self.ctx.mem_info()?;
+        }
+
         while free_vram < extra_vram_needed && self.resident_expert_layers > 0 {
             let Some(demote_idx) = self
                 .layers
@@ -3190,6 +3209,7 @@ impl Qwen38GpuEngine {
             eg.batch_seq = 0;
         }
         self.host_pos = 0;
+        self.logits_dirty.set(false);
         self.ple_prev2 = Q38_PLE_EOS_ID;
         self.ple_prev1 = Q38_PLE_EOS_ID;
         unsafe {
@@ -3966,10 +3986,84 @@ impl Qwen38GpuEngine {
     }
 
     pub fn read_last_logits(&self) -> Result<Vec<f32>, String> {
+        if self.logits_dirty.replace(false) {
+            self.launch_dense_projection(
+                self.ctx.compute_stream,
+                &self.lm_head,
+                self.d_mixed.ptr,
+                self.d_logits.ptr,
+                1,
+            )?;
+        }
         self.ctx.sync_compute()?;
         let mut out = vec![0.0f32; Q38_VOCAB];
         self.d_logits.copy_to_host_f32(&mut out)?;
         Ok(out)
+    }
+
+    pub fn cert_head_active(&self) -> bool {
+        self.cert_head.is_some()
+    }
+
+    pub fn set_cert_head_policy(
+        &mut self,
+        policy: crate::certified_head::CertHeadPolicy,
+    ) -> Result<(), String> {
+        if let Some(ref mut ch) = self.cert_head {
+            ch.set_policy(policy);
+        }
+        self.verify_graphs = core::array::from_fn(|_| None);
+        self.rebuild_graphs_if_enabled()
+    }
+
+    fn init_cert_head(&mut self) -> Result<(), String> {
+        let (mode, (w_p, sc_p, bi_p)) = match &self.lm_head {
+            DenseProjection::Q4(_) => (
+                crate::certified_head::CertHeadMode::Qwen38Q4,
+                self.lm_head.planes(),
+            ),
+            DenseProjection::Q8 { .. } => (
+                crate::certified_head::CertHeadMode::Qwen38Q8,
+                self.lm_head.planes(),
+            ),
+        };
+        let mut hc_gam = vec![0.0f32; 4 * Q38_D];
+        let gamma_hint = if self.final_hc.hc_norm.copy_to_host_f32(&mut hc_gam).is_ok() {
+            let mut rms_col = vec![1.0f32; Q38_D];
+            for d in 0..Q38_D {
+                let mut sq = 0.0f64;
+                for s in 0..4 {
+                    let v = hc_gam[s * Q38_D + d] as f64;
+                    sq += v * v;
+                }
+                rms_col[d] = (sq * 0.25).sqrt() as f32;
+            }
+            Some(rms_col)
+        } else {
+            None
+        };
+        let spilled = Q38_LAYERS.saturating_sub(self.resident_expert_layers);
+        // Reserve `544 MiB` in `auto` mode (`128 MiB` MTP dense/KV + `128 MiB` 45-slot MTP
+        // hot-expert cache + `40 MiB` `batch_bufs` + `205 MiB` 36-GDN K=7 verify checkpoints
+        // + `43 MiB` CUDA Graph headroom) so `auto` never evicts MTP hot-expert cache slots on
+        // tight 72 GB VRAM while activating automatically on >= 80-96 GB GPUs (or when
+        // explicitly requested via `LEANSONIC_CERT_HEAD=1`).
+        self.cert_head = crate::certified_head::CertifiedHeadGpu::try_new(
+            &self.ctx,
+            self.fns._module,
+            mode,
+            w_p,
+            sc_p,
+            bi_p,
+            gamma_hint.as_deref(),
+            Q38_VOCAB,
+            Q38_D,
+            Q38_MAX_VERIFY_BATCH,
+            0.0,
+            spilled,
+            544 << 20,
+        )?;
+        Ok(())
     }
 
     fn launch_kern(
@@ -4902,24 +4996,44 @@ impl Qwen38GpuEngine {
         }
         if compute_logits {
             self.launch_hc_pre(stream, &self.final_hc, true)?;
-            self.launch_dense_projection(
-                stream,
-                &self.lm_head,
-                self.d_mixed.ptr,
-                self.d_logits.ptr,
-                1,
-            )?;
-            let (mut log_p, mut out_p, mut pos_p) =
-                (self.d_logits.ptr, self.d_token_out.ptr, self.d_pos.ptr);
-            let mut p_arg = kargs![log_p, out_p, pos_p];
-            self.launch_kern(
-                stream,
-                self.fns.argmax_fast,
-                (1, 1),
-                1024,
-                &mut p_arg,
-                "q38_argmax_fast",
-            )?;
+            if let Some(ch) = self.cert_head.as_ref().filter(|ch| ch.should_dispatch(1)) {
+                let (w_p, sc_p, bi_p) = self.lm_head.planes();
+                ch.enqueue_greedy(
+                    &self.ctx,
+                    stream,
+                    self.pdl,
+                    w_p,
+                    sc_p,
+                    bi_p,
+                    self.d_mixed.ptr,
+                    0,
+                    1,
+                    self.d_token_out.ptr,
+                    self.d_pos.ptr,
+                    1,
+                )?;
+                self.logits_dirty.set(true);
+            } else {
+                self.launch_dense_projection(
+                    stream,
+                    &self.lm_head,
+                    self.d_mixed.ptr,
+                    self.d_logits.ptr,
+                    1,
+                )?;
+                self.logits_dirty.set(false);
+                let (mut log_p, mut out_p, mut pos_p) =
+                    (self.d_logits.ptr, self.d_token_out.ptr, self.d_pos.ptr);
+                let mut p_arg = kargs![log_p, out_p, pos_p];
+                self.launch_kern(
+                    stream,
+                    self.fns.argmax_fast,
+                    (1, 1),
+                    1024,
+                    &mut p_arg,
+                    "q38_argmax_fast",
+                )?;
+            }
         } else {
             let mut pos_p = self.d_pos.ptr;
             let mut p_inc = kargs![pos_p];
@@ -6904,24 +7018,44 @@ impl Qwen38GpuEngine {
                     )?;
                 }
                 self.launch_hc_pre(stream, &self.final_hc, false)?;
-                self.launch_dense_projection(
-                    stream,
-                    &self.lm_head,
-                    self.d_mixed.ptr,
-                    self.d_logits.ptr,
-                    1,
-                )?;
-                let (mut log_p, mut out_p, mut pos_p) =
-                    (self.d_logits.ptr, self.d_token_out.ptr, self.d_pos.ptr);
-                let mut p_arg = kargs![log_p, out_p, pos_p];
-                self.launch_kern(
-                    stream,
-                    self.fns.argmax_fast,
-                    (1, 1),
-                    1024,
-                    &mut p_arg,
-                    "q38_argmax_fast",
-                )?;
+                if let Some(ch) = self.cert_head.as_ref().filter(|ch| ch.should_dispatch(1)) {
+                    let (w_p, sc_p, bi_p) = self.lm_head.planes();
+                    ch.enqueue_greedy(
+                        &self.ctx,
+                        stream,
+                        self.pdl,
+                        w_p,
+                        sc_p,
+                        bi_p,
+                        self.d_mixed.ptr,
+                        0,
+                        1,
+                        self.d_token_out.ptr,
+                        self.d_pos.ptr,
+                        1,
+                    )?;
+                    self.logits_dirty.set(true);
+                } else {
+                    self.launch_dense_projection(
+                        stream,
+                        &self.lm_head,
+                        self.d_mixed.ptr,
+                        self.d_logits.ptr,
+                        1,
+                    )?;
+                    self.logits_dirty.set(false);
+                    let (mut log_p, mut out_p, mut pos_p) =
+                        (self.d_logits.ptr, self.d_token_out.ptr, self.d_pos.ptr);
+                    let mut p_arg = kargs![log_p, out_p, pos_p];
+                    self.launch_kern(
+                        stream,
+                        self.fns.argmax_fast,
+                        (1, 1),
+                        1024,
+                        &mut p_arg,
+                        "q38_argmax_fast",
+                    )?;
+                }
                 self.ctx.sync_compute()?;
                 let mut out_i32 = 0i32;
                 unsafe {
@@ -6965,6 +7099,27 @@ impl Qwen38GpuEngine {
         b_count: usize,
     ) -> Result<(), String> {
         self.launch_hc_pre_batch(stream, &self.final_hc, bb, b_count, true, false)?;
+        if let Some(ch) = self
+            .cert_head
+            .as_ref()
+            .filter(|ch| ch.should_dispatch(b_count))
+        {
+            let (w_p, sc_p, bi_p) = self.lm_head.planes();
+            return ch.enqueue_greedy(
+                &self.ctx,
+                stream,
+                self.pdl,
+                w_p,
+                sc_p,
+                bi_p,
+                bb.mixed_ptr(b_count),
+                0,
+                b_count,
+                bb.d_b_token_out.ptr,
+                self.d_pos.ptr,
+                b_count as i32,
+            );
+        }
         self.launch_dense_projection(
             stream,
             &self.lm_head,
@@ -7021,6 +7176,11 @@ impl Qwen38GpuEngine {
             if can_use_graph {
                 if compute_logits {
                     self.decode_graph.as_ref().unwrap().replay()?;
+                    self.logits_dirty.set(
+                        self.cert_head
+                            .as_ref()
+                            .is_some_and(|ch| ch.should_dispatch(1)),
+                    );
                 } else {
                     self.prefill_graph.as_ref().unwrap().replay()?;
                 }
@@ -7080,6 +7240,11 @@ impl Qwen38GpuEngine {
                         )?;
                     }
                     self.decode_graph.as_ref().unwrap().replay()?;
+                    self.logits_dirty.set(
+                        self.cert_head
+                            .as_ref()
+                            .is_some_and(|ch| ch.should_dispatch(1)),
+                    );
                 } else {
                     unsafe {
                         check_cu(

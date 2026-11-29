@@ -774,10 +774,21 @@ impl Qwen38MtpDrafter {
             128 << 20,
         )?;
         // Hot-expert VRAM cache for a pinned MoE slab (#306): `LEANSONIC_Q38_MTP_CACHE_MIB`.
-        let cache_mib: usize = std::env::var("LEANSONIC_Q38_MTP_CACHE_MIB")
+        // When unset, leave >= 292 MiB free so all 36 GDN speculative verify checkpoints
+        // (`~205 MiB` + `16 MiB` VerifyCkptSlab reserve) and `batch_bufs` (`~40 MiB`) stay 100% in VRAM.
+        let cache_mib: usize = match std::env::var("LEANSONIC_Q38_MTP_CACHE_MIB")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
+        {
+            Some(explicit) => explicit,
+            None => eng
+                .cuda_ctx()
+                .mem_info()
+                .map(|(free, _)| {
+                    (free.saturating_sub(292 << 20) >> 20).min(DEFAULT_EXPERT_CACHE_MIB)
+                })
+                .unwrap_or(DEFAULT_EXPERT_CACHE_MIB),
+        };
         mtp.enable_expert_cache(cache_mib << 20)?;
         eprintln!(
             "[Qwen38MtpDrafter] Loaded 1-layer QSA+MoE MTP drafter (z24={}, moe_in_vram={}, expert cache {} slots)",
@@ -2068,8 +2079,8 @@ pub fn spec_reserve_verify(
     k_max: usize,
     adaptive: bool,
 ) -> Result<usize, String> {
-    // `VerifyCkptSlab` keeps 96 MiB free per slab; a little more for the slabs themselves.
-    const MARGIN: usize = 100 << 20;
+    // `VerifyCkptSlab` keeps 16 MiB free per slab; keep >= 32 MiB headroom overall.
+    const MARGIN: usize = 32 << 20;
     let k_max = k_max.clamp(1, crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH - 1);
     // `LEANSONIC_Q38_SPEC_RESERVE=any`: keep `k_max` even when its rows only fit in host memory.
     let adaptive = adaptive && std::env::var("LEANSONIC_Q38_SPEC_RESERVE").as_deref() != Ok("any");

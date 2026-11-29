@@ -1155,6 +1155,8 @@ pub struct Inkling2GpuEngine {
     prefill_graph: Option<CapturedGraphExec>,
     stage_events: StageEvents,
     d_w13_prefetch: Option<SpilledPrefetchBuf>,
+    cert_head: Option<crate::certified_head::CertifiedHeadGpu>,
+    logits_dirty: std::cell::Cell<bool>,
     pub enable_cuda_graph: bool,
 }
 
@@ -2036,7 +2038,10 @@ impl Inkling2GpuEngine {
         let module_image = if let Ok(cubin_path) = std::env::var("LEANSONIC_CUBIN_PATH") {
             std::fs::read(&cubin_path).map_err(|e| format!("read {cubin_path}: {e}"))?
         } else {
-            compile_cuda_to_ptx_nvrtc(CUDA_KERNEL_SRC, "compute_120")?
+            compile_cuda_to_ptx_nvrtc(
+                &crate::certified_head::inline_cuda(CUDA_KERNEL_SRC),
+                "compute_120",
+            )?
         };
 
         let pack_gpu_scales = match std::env::var("LEANSONIC_GPU_SCALES").as_deref() {
@@ -2209,10 +2214,13 @@ impl Inkling2GpuEngine {
             &ctx,
             st.require("model.llm.embed_norm.weight", "BF16", &[D]).data,
         )?;
-        let final_norm = DeviceBuf::from_host_bytes(
-            &ctx,
-            st.require("model.llm.norm.weight", "BF16", &[D]).data,
-        )?;
+        let final_norm_t = st.require("model.llm.norm.weight", "BF16", &[D]);
+        let final_norm_hint: Vec<f32> = final_norm_t
+            .as_u16_slice()
+            .iter()
+            .map(|&b| bf16_to_f32(b))
+            .collect();
+        let final_norm = DeviceBuf::from_host_bytes(&ctx, final_norm_t.data)?;
         let unembed_q8 = load_output_head(&ctx, &st)?;
         let output_query = DeviceBuf::from_host_bytes(
             &ctx,
@@ -3156,6 +3164,8 @@ impl Inkling2GpuEngine {
             prefill_graph: None,
             stage_events,
             d_w13_prefetch: None,
+            cert_head: None,
+            logits_dirty: std::cell::Cell::new(false),
             enable_cuda_graph,
         };
 
@@ -3352,6 +3362,7 @@ impl Inkling2GpuEngine {
         if eng.stage_host_up {
             eprintln!("[LeanSonic GPU] Staging selected host-backed NVFP4 gate/up weights");
         }
+        eng.init_cert_head(Some(&final_norm_hint), placement_reserve)?;
         if enable_cuda_graph {
             eng.recapture_cuda_graphs()?;
         }
@@ -4080,6 +4091,7 @@ impl Inkling2GpuEngine {
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;
         self.host_pos = 0;
+        self.logits_dirty.set(false);
         self.spec_drafted_total = 0;
         self.spec_accepted_total = 0;
         self.spec_copy_rounds = 0;
@@ -6858,41 +6870,60 @@ impl Inkling2GpuEngine {
             }
             self.enqueue_rmsnorm_quant_q8_64(stream, self.d_mlp_h.ptr, self.final_norm.ptr, 1)?;
         }
-        self.enqueue_q8_gemv_slice_at(
-            stream,
-            &self.unembed_q8,
-            0,
-            VOCAB as i32,
-            0,
-            self.d_logits.ptr,
-            30.0,
-        )?;
-        if let (true, Some(f_par_am)) = (self.par_argmax, self.fns.argmax_par_and_inc_pos) {
-            let mut pl = self.d_logits.ptr;
-            let mut pval = self.d_sync_counters.ptr + 2304;
-            let mut pidx = self.d_sync_counters.ptr + 2560;
-            let mut pdone = self.d_sync_counters.ptr + 2048;
-            let mut pt = self.d_token_in.ptr;
-            let mut pp = self.d_pos.ptr;
-            let mut args: [*mut c_void; 6] = [
-                (&mut pl as *mut _) as *mut c_void,
-                (&mut pval as *mut _) as *mut c_void,
-                (&mut pidx as *mut _) as *mut c_void,
-                (&mut pdone as *mut _) as *mut c_void,
-                (&mut pt as *mut _) as *mut c_void,
-                (&mut pp as *mut _) as *mut c_void,
-            ];
-            self.launch_pdl(stream, f_par_am, (32, 1), 256, &mut args)?;
+        if let Some(ch) = self.cert_head.as_ref().filter(|ch| ch.should_dispatch(1)) {
+            ch.enqueue_greedy(
+                &self.ctx,
+                stream,
+                self.pdl_all,
+                self.unembed_q8.codes.ptr,
+                self.unembed_q8.scales64.ptr,
+                0,
+                self.d_act_q8_64.ptr,
+                self.d_act_sc_64.ptr,
+                1,
+                self.d_token_in.ptr,
+                self.d_pos.ptr,
+                1,
+            )?;
+            self.logits_dirty.set(true);
         } else {
-            let mut pl = self.d_logits.ptr;
-            let mut pt = self.d_token_in.ptr;
-            let mut pp = self.d_pos.ptr;
-            let mut args: [*mut c_void; 3] = [
-                (&mut pl as *mut _) as *mut c_void,
-                (&mut pt as *mut _) as *mut c_void,
-                (&mut pp as *mut _) as *mut c_void,
-            ];
-            self.launch_pdl(stream, self.fns.argmax_and_inc_pos, (1, 1), 256, &mut args)?;
+            self.enqueue_q8_gemv_slice_at(
+                stream,
+                &self.unembed_q8,
+                0,
+                VOCAB as i32,
+                0,
+                self.d_logits.ptr,
+                30.0,
+            )?;
+            self.logits_dirty.set(false);
+            if let (true, Some(f_par_am)) = (self.par_argmax, self.fns.argmax_par_and_inc_pos) {
+                let mut pl = self.d_logits.ptr;
+                let mut pval = self.d_sync_counters.ptr + 2304;
+                let mut pidx = self.d_sync_counters.ptr + 2560;
+                let mut pdone = self.d_sync_counters.ptr + 2048;
+                let mut pt = self.d_token_in.ptr;
+                let mut pp = self.d_pos.ptr;
+                let mut args: [*mut c_void; 6] = [
+                    (&mut pl as *mut _) as *mut c_void,
+                    (&mut pval as *mut _) as *mut c_void,
+                    (&mut pidx as *mut _) as *mut c_void,
+                    (&mut pdone as *mut _) as *mut c_void,
+                    (&mut pt as *mut _) as *mut c_void,
+                    (&mut pp as *mut _) as *mut c_void,
+                ];
+                self.launch_pdl(stream, f_par_am, (32, 1), 256, &mut args)?;
+            } else {
+                let mut pl = self.d_logits.ptr;
+                let mut pt = self.d_token_in.ptr;
+                let mut pp = self.d_pos.ptr;
+                let mut args: [*mut c_void; 3] = [
+                    (&mut pl as *mut _) as *mut c_void,
+                    (&mut pt as *mut _) as *mut c_void,
+                    (&mut pp as *mut _) as *mut c_void,
+                ];
+                self.launch_pdl(stream, self.fns.argmax_and_inc_pos, (1, 1), 256, &mut args)?;
+            }
         }
 
         Ok(())
@@ -6959,6 +6990,11 @@ impl Inkling2GpuEngine {
         } else {
             self.enqueue_step_impl(self.ctx.compute_stream, false, false)?;
         }
+        self.logits_dirty.set(
+            self.cert_head
+                .as_ref()
+                .is_some_and(|ch| ch.should_dispatch(1)),
+        );
         self.enqueue_drafter_context(1)?;
         unsafe {
             check_cu(
@@ -6979,10 +7015,61 @@ impl Inkling2GpuEngine {
     }
 
     pub fn read_last_logits(&self) -> Result<Vec<f32>, String> {
+        if self.logits_dirty.replace(false) {
+            self.enqueue_q8_gemv_slice_at(
+                self.ctx.compute_stream,
+                &self.unembed_q8,
+                0,
+                VOCAB as i32,
+                0,
+                self.d_logits.ptr,
+                30.0,
+            )?;
+        }
         self.ctx.sync_compute()?;
         let mut host = vec![0.0f32; VOCAB];
         self.d_logits.copy_to_host_f32(&mut host)?;
         Ok(host)
+    }
+
+    pub fn cert_head_active(&self) -> bool {
+        self.cert_head.is_some()
+    }
+
+    pub fn set_cert_head_policy(
+        &mut self,
+        policy: crate::certified_head::CertHeadPolicy,
+    ) -> Result<(), String> {
+        if let Some(ref mut ch) = self.cert_head {
+            ch.set_policy(policy);
+        }
+        if self.enable_cuda_graph {
+            self.recapture_cuda_graphs()?;
+        }
+        Ok(())
+    }
+
+    fn init_cert_head(
+        &mut self,
+        gamma_hint: Option<&[f32]>,
+        extra_vram_reserve_bytes: usize,
+    ) -> Result<(), String> {
+        self.cert_head = crate::certified_head::CertifiedHeadGpu::try_new(
+            &self.ctx,
+            self.fns._module,
+            crate::certified_head::CertHeadMode::Ink2PlanarQ8,
+            self.unembed_q8.codes.ptr,
+            self.unembed_q8.scales64.ptr,
+            0,
+            gamma_hint,
+            VOCAB,
+            D,
+            crate::certified_head::CERT_HEAD_MAX_M,
+            30.0,
+            self.spilled_expert_layers,
+            extra_vram_reserve_bytes.saturating_add(192 << 20),
+        )?;
+        Ok(())
     }
 
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(u32, f64), String> {
@@ -8189,16 +8276,45 @@ impl Inkling2GpuEngine {
         // last committed row once so read_last_logits() observes it even
         // after a rejected draft or an EOS exit. Scalar steps write d_logits.
         if let Some(row) = last_verify_row {
-            unsafe {
-                check_cu(
-                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                        self.d_logits.ptr,
-                        self.d_spec_logits.ptr + (row * VOCAB * 4) as u64,
-                        VOCAB * 4,
-                        self.ctx.compute_stream,
-                    ),
-                    "copy committed speculative logits",
-                )?;
+            if self
+                .cert_head
+                .as_ref()
+                .is_some_and(|ch| ch.should_dispatch(1))
+            {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.d_act_q8_64.ptr,
+                            self.prefill.d_b_act_codes.ptr + (row * D) as u64,
+                            D,
+                            self.ctx.compute_stream,
+                        ),
+                        "copy committed speculative act_q8",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.d_act_sc_64.ptr,
+                            self.prefill.d_b_act_scales.ptr + (row * (D / 64) * 4) as u64,
+                            (D / 64) * 4,
+                            self.ctx.compute_stream,
+                        ),
+                        "copy committed speculative act_sc",
+                    )?;
+                }
+                self.logits_dirty.set(true);
+            } else {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.d_logits.ptr,
+                            self.d_spec_logits.ptr + (row * VOCAB * 4) as u64,
+                            VOCAB * 4,
+                            self.ctx.compute_stream,
+                        ),
+                        "copy committed speculative logits",
+                    )?;
+                }
+                self.logits_dirty.set(false);
             }
         }
 
@@ -11848,22 +11964,41 @@ impl Inkling2GpuEngine {
                         1,
                     )?;
                 }
-                self.enqueue_q8_gemv_slice_at(
-                    stream,
-                    &self.unembed_q8,
-                    0,
-                    VOCAB as i32,
-                    0,
-                    self.d_logits.ptr,
-                    30.0,
-                )?;
-                let mut pl = self.d_logits.ptr;
-                let mut pt = self.d_token_out.ptr;
-                let mut am_args: [*mut c_void; 2] = [
-                    (&mut pl as *mut _) as *mut c_void,
-                    (&mut pt as *mut _) as *mut c_void,
-                ];
-                self.launch(stream, self.fns.argmax_b, (1, 1), 256, &mut am_args)?;
+                if let Some(ch) = self.cert_head.as_ref().filter(|ch| ch.should_dispatch(1)) {
+                    ch.enqueue_greedy(
+                        &self.ctx,
+                        stream,
+                        self.pdl_all,
+                        self.unembed_q8.codes.ptr,
+                        self.unembed_q8.scales64.ptr,
+                        0,
+                        self.d_act_q8_64.ptr,
+                        self.d_act_sc_64.ptr,
+                        1,
+                        self.d_token_out.ptr,
+                        0,
+                        0,
+                    )?;
+                    self.logits_dirty.set(true);
+                } else {
+                    self.enqueue_q8_gemv_slice_at(
+                        stream,
+                        &self.unembed_q8,
+                        0,
+                        VOCAB as i32,
+                        0,
+                        self.d_logits.ptr,
+                        30.0,
+                    )?;
+                    self.logits_dirty.set(false);
+                    let mut pl = self.d_logits.ptr;
+                    let mut pt = self.d_token_out.ptr;
+                    let mut am_args: [*mut c_void; 2] = [
+                        (&mut pl as *mut _) as *mut c_void,
+                        (&mut pt as *mut _) as *mut c_void,
+                    ];
+                    self.launch(stream, self.fns.argmax_b, (1, 1), 256, &mut am_args)?;
+                }
             }
             BatchHeadMode::AllHeads => {
                 if let (true, Some(taps), Some(f_f32_q8)) = (
@@ -11956,41 +12091,62 @@ impl Inkling2GpuEngine {
                         b_len,
                     )?;
                 }
-                self.enqueue_q8_gemm_slice_at(
-                    stream,
-                    &self.unembed_q8,
-                    0,
-                    VOCAB as i32,
-                    0,
-                    b_len,
-                    self.d_spec_logits.ptr,
-                    VOCAB as i32,
-                    30.0,
-                )?;
-                if let (true, Some(f_par_am_b)) =
-                    (self.par_argmax && b_len <= 64, self.fns.argmax_par_b)
+                if let Some(ch) = self
+                    .cert_head
+                    .as_ref()
+                    .filter(|ch| ch.should_dispatch(b_len))
                 {
-                    let mut pl = self.d_spec_logits.ptr;
-                    let mut pval = self.d_sync_counters.ptr + 4352;
-                    let mut pidx = self.d_sync_counters.ptr + 12544;
-                    let mut pdone = self.d_sync_counters.ptr + 4096;
-                    let mut pt = self.d_spec_tokens_out.ptr;
-                    let mut am_args: [*mut c_void; 5] = [
-                        (&mut pl as *mut _) as *mut c_void,
-                        (&mut pval as *mut _) as *mut c_void,
-                        (&mut pidx as *mut _) as *mut c_void,
-                        (&mut pdone as *mut _) as *mut c_void,
-                        (&mut pt as *mut _) as *mut c_void,
-                    ];
-                    self.launch(stream, f_par_am_b, (32, b_u32), 256, &mut am_args)?;
+                    ch.enqueue_greedy(
+                        &self.ctx,
+                        stream,
+                        self.pdl_all,
+                        self.unembed_q8.codes.ptr,
+                        self.unembed_q8.scales64.ptr,
+                        0,
+                        self.prefill.d_b_act_codes.ptr,
+                        self.prefill.d_b_act_scales.ptr,
+                        b_len,
+                        self.d_spec_tokens_out.ptr,
+                        0,
+                        0,
+                    )?;
                 } else {
-                    let mut pl = self.d_spec_logits.ptr;
-                    let mut pt = self.d_spec_tokens_out.ptr;
-                    let mut am_args: [*mut c_void; 2] = [
-                        (&mut pl as *mut _) as *mut c_void,
-                        (&mut pt as *mut _) as *mut c_void,
-                    ];
-                    self.launch(stream, self.fns.argmax_b, (b_u32, 1), 256, &mut am_args)?;
+                    self.enqueue_q8_gemm_slice_at(
+                        stream,
+                        &self.unembed_q8,
+                        0,
+                        VOCAB as i32,
+                        0,
+                        b_len,
+                        self.d_spec_logits.ptr,
+                        VOCAB as i32,
+                        30.0,
+                    )?;
+                    if let (true, Some(f_par_am_b)) =
+                        (self.par_argmax && b_len <= 64, self.fns.argmax_par_b)
+                    {
+                        let mut pl = self.d_spec_logits.ptr;
+                        let mut pval = self.d_sync_counters.ptr + 4352;
+                        let mut pidx = self.d_sync_counters.ptr + 12544;
+                        let mut pdone = self.d_sync_counters.ptr + 4096;
+                        let mut pt = self.d_spec_tokens_out.ptr;
+                        let mut am_args: [*mut c_void; 5] = [
+                            (&mut pl as *mut _) as *mut c_void,
+                            (&mut pval as *mut _) as *mut c_void,
+                            (&mut pidx as *mut _) as *mut c_void,
+                            (&mut pdone as *mut _) as *mut c_void,
+                            (&mut pt as *mut _) as *mut c_void,
+                        ];
+                        self.launch(stream, f_par_am_b, (32, b_u32), 256, &mut am_args)?;
+                    } else {
+                        let mut pl = self.d_spec_logits.ptr;
+                        let mut pt = self.d_spec_tokens_out.ptr;
+                        let mut am_args: [*mut c_void; 2] = [
+                            (&mut pl as *mut _) as *mut c_void,
+                            (&mut pt as *mut _) as *mut c_void,
+                        ];
+                        self.launch(stream, self.fns.argmax_b, (b_u32, 1), 256, &mut am_args)?;
+                    }
                 }
             }
         }
@@ -12684,7 +12840,10 @@ mod tests {
         fn module(ctx: &Arc<CudaContextHandle>) -> Result<CUmodule, String> {
             let image = match std::env::var("LEANSONIC_CUBIN_PATH") {
                 Ok(p) => std::fs::read(&p).map_err(|e| format!("read {p}: {e}"))?,
-                Err(_) => compile_cuda_to_ptx_nvrtc(CUDA_KERNEL_SRC, "compute_120")?,
+                Err(_) => compile_cuda_to_ptx_nvrtc(
+                    &crate::certified_head::inline_cuda(CUDA_KERNEL_SRC),
+                    "compute_120",
+                )?,
             };
             let mut m: CUmodule = core::ptr::null_mut();
             unsafe {
