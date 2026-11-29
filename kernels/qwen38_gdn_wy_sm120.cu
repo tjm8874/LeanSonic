@@ -2295,7 +2295,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_gr_up_mix_packed64(
         __syncthreads();
     }
 
-    if (mixed_f32 == nullptr && ((tokens & 1) == 0 || t0 + 64 <= tokens)) {
+    if (mixed_f32 == nullptr) {
         float* smem_ep = reinterpret_cast<float*>(&tile[0]); // [32][132] (`16,896 B <= 24,576 B`)
         const int ep_r_base = tid >> 5;       // 0..7
         const int ep_gsub = (tid >> 4) & 1;   // 0..1
