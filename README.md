@@ -332,6 +332,8 @@ LeanSonic's Qwen3.8 decode, speculative-decoding, and asynchronous Layer-0 side-
 
 For Qwen3.8 Engram placement, `LEANSONIC_Q38_ENGRAM=auto` (default) prioritizes leftover GPU VRAM first and CUDA page-locked `DEVICEMAP` Host RAM (`mlock`) second (`6 GiB` default OS headroom via `LEANSONIC_Q38_ENGRAM_HEADROOM_GIB`, `3584 MiB` default VRAM reserve via `LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB`), eliminating SSD page-fault fallbacks on `64 GB+` hosts while gathering `Q38TILE4`/`Planes` rows directly on GPU. Explicit overrides: `vram`, `pinned`, `resident`, or `mmap`.
 
+For Qwen3.8 speculative decode (`--spec`), the target keeps the same all-layer VRAM placement as `--spec 0`, and the MTP drafter's MoE slab (`1,425 MiB`) lives in pinned host RAM in per-expert record layout. A VRAM cache of the drafter's most used experts sits in front of it: `128 MiB` by default via `LEANSONIC_Q38_MTP_CACHE_MIB`, filled asynchronously on its own stream. `LEANSONIC_Q38_MTP_MOE=vram` restores the old behaviour of reserving `2 GiB` so the whole drafter MoE is in VRAM, which moves some target layers to the mixed tier.
+
 The Qwen3.8 wide prefill path (#296) also draws on the two projects’ grouped expert and Hyper-Connection designs.
 
 No code was copied. [`CREDITS.md`](./CREDITS.md) lists which LeanSonic subsystems each project inspired and what the Lean 4 proofs cover.

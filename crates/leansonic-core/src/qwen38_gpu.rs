@@ -1507,8 +1507,10 @@ impl Qwen38GpuEngine {
         Self::load_from_dir_for_spec(dir, max_ctx, enable_cuda_graph, false)
     }
 
-    /// Loads `Qwen3.8-Flash-Next`; when `reserve_for_mtp == true` (`--spec K`, `K >= 1`), reserves
-    /// `2,048 MiB` of GDDR7 VRAM on `72 GB` GPUs so `Qwen38MtpDrafter`'s Z24 MoE slab lives 100% in VRAM!
+    /// Loads `Qwen3.8-Flash-Next` for speculative decode. Since #306 the target keeps the same
+    /// placement as `--spec 0` and the MTP drafter's MoE goes to pinned host memory; with
+    /// `LEANSONIC_Q38_MTP_MOE=vram` and `reserve_for_mtp == true` it reserves `2,048 MiB` of VRAM
+    /// so the drafter's Z24 MoE slab lives in VRAM instead.
     pub fn load_from_dir_for_spec(
         dir: impl AsRef<Path>,
         max_ctx: usize,
@@ -1944,9 +1946,16 @@ impl Qwen38GpuEngine {
 
         // Pass 2: Place `48` `switch_mlp` slabs (`1,425 MiB`/layer lossless Z24):
         //   - `72 GB` (`--spec 0`): `48/48` contiguous `Vram` (`0` PCIe spill).
-        //   - `72 GB` (`--spec K`): `45/48` contiguous `Vram` + `3/48` calibrated `Mixed`, leaving `2 GiB` VRAM for `100%` VRAM MTP!
+        //   - `72 GB` (`--spec K`, `LEANSONIC_Q38_MTP_MOE=vram`): calibrated `Mixed` layers leave `2 GiB` VRAM for the MTP MoE.
         //   - `32 GB` / `16 GB`: `48/48` calibrated `Mixed` (`~9,728` hot experts on `PRO 4500 32GB`, `3.15x` Solo Decode!).
-        let vram_reserve_bytes: usize = if reserve_for_mtp {
+        // #306: keep all 48 target layers resident and let the MTP drafter's MoE slab live in
+        // pinned host memory (`LEANSONIC_Q38_MTP_MOE=vram` restores the 2 GiB MTP reserve).
+        // Every verify reads the target's experts, while the drafter reads only 10 of its 512
+        // per step: on RTX PRO 5000 `--spec auto` went `194 -> 221 tok/s` (code edit) and
+        // `206 -> 218` (JSON), `180 -> 175` (prose), with `K = 3` instead of `K = 2` verify
+        // checkpoints in VRAM.
+        let mtp_moe_vram = std::env::var("LEANSONIC_Q38_MTP_MOE").as_deref() == Ok("vram");
+        let vram_reserve_bytes: usize = if reserve_for_mtp && mtp_moe_vram {
             2_048 * 1024 * 1024
         } else {
             320 * 1024 * 1024
