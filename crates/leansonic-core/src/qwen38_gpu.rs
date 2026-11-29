@@ -115,6 +115,8 @@ macro_rules! kargs {
     };
 }
 
+#[path = "qwen38_gdn_wy.rs"]
+pub(crate) mod gdn_wy;
 #[path = "qwen38_prefill.rs"]
 pub(crate) mod prefill;
 #[path = "qwen38_qsa.rs"]
@@ -531,7 +533,9 @@ impl DenseProjection {
             [one] => DeviceBuf::from_host_bytes(ctx, one),
             many => DeviceBuf::from_host_bytes(ctx, &many.concat()),
         };
-        let long_kernel = if matches!(cols, 6144 | 10240) {
+        // Only `cols == 10240` benefits from `40 KiB` full-input SMEM staging; `cols == 6144`
+        // stays faster on `q38_dense_q8_gemv` (`Tile = 640`, `10 KiB` SMEM -> `64 KiB` L1!).
+        let long_kernel = if cols == 10240 {
             optional_module_function(ctx, module, "q38_dense_q8_gemv_long")?
         } else {
             None
@@ -1005,6 +1009,7 @@ struct Qwen38KernelFns {
     softmax_topk10_batch: CUfunction,
     gr_prefill: Option<prefill::GrKernels>,
     qsa_fast: Option<qsa::QsaFastKernels>,
+    gdn_wy: Option<gdn_wy::GdnWyKernels>,
     prefill_gemm: Option<CUfunction>,
     prefill_unpack: Option<CUfunction>,
     prefill_pack: Option<CUfunction>,
@@ -1038,6 +1043,10 @@ unsafe impl Sync for Qwen38KernelFns {}
 
 struct Qwen38BatchBuffers {
     mask_stride: usize,
+    alias_wide: bool,
+    wide_cap_rows: usize,
+    wide_sub_cap_rows: usize,
+    wide_gdn_sub_cap_rows: usize,
     d_b_tokens: DeviceBuf,
     d_b_token_out: DeviceBuf,
     d_b_ple_emb: DeviceBuf,
@@ -1068,8 +1077,13 @@ struct Qwen38BatchBuffers {
 
 impl Qwen38BatchBuffers {
     fn alloc(ctx: &Arc<CudaContextHandle>, mask_stride: usize, b: usize) -> Result<Self, String> {
+        let exp_meta_words = Q38_EXP + 1 + (Q38_MAX_VERIFY_BATCH * Q38_TOP_K + 1);
         Ok(Self {
             mask_stride,
+            alias_wide: false,
+            wide_cap_rows: 0,
+            wide_sub_cap_rows: 0,
+            wide_gdn_sub_cap_rows: 0,
             d_b_tokens: DeviceBuf::alloc_zeroed(ctx, b * 4)?,
             d_b_token_out: DeviceBuf::alloc_zeroed(ctx, Q38_MAX_VERIFY_BATCH * 4)?,
             d_b_ple_emb: DeviceBuf::alloc_zeroed(ctx, b * Q38_D * 4)?,
@@ -1089,16 +1103,484 @@ impl Qwen38BatchBuffers {
             d_b_q_gate: DeviceBuf::alloc_zeroed(ctx, b * 6_144 * 4)?,
             d_b_idx_q: DeviceBuf::alloc_zeroed(ctx, b * 512 * 4)?,
             d_b_qsa_scores: DeviceBuf::alloc_zeroed(ctx, b * mask_stride * 4)?,
-            d_b_qsa_mask: DeviceBuf::alloc_zeroed(ctx, b * mask_stride * 4)?,
+            d_b_qsa_mask: DeviceBuf::alloc_zeroed(ctx, b * mask_stride.max(512) * 4)?,
             d_b_router_logits: DeviceBuf::alloc_zeroed(ctx, b * Q38_EXP * 4)?,
             d_b_sel_ids10: DeviceBuf::alloc_zeroed(ctx, b * Q38_TOP_K * 4)?,
             d_b_sel_wts11: DeviceBuf::alloc_zeroed(ctx, b * (Q38_TOP_K + 1) * 4)?,
-            d_b_exp_offsets: DeviceBuf::alloc_zeroed(ctx, (Q38_EXP + 1) * 4)?,
+            d_b_exp_offsets: DeviceBuf::alloc_zeroed(ctx, exp_meta_words * 4)?,
             d_b_exp_pairs: DeviceBuf::alloc_zeroed(ctx, b * Q38_TOP_K * 4)?,
             d_b_moe_act11: DeviceBuf::alloc_zeroed(ctx, b * (Q38_TOP_K + 1) * Q38_MOE_FF * 4)?,
             d_b_down_part: DeviceBuf::alloc_zeroed(ctx, b * (Q38_TOP_K + 1) * Q38_D * 4)?,
             d_b_logits: DeviceBuf::alloc_zeroed(ctx, Q38_MAX_VERIFY_BATCH * Q38_VOCAB * 4)?,
         })
+    }
+
+    /// Memory-aliased workspace for wide prompt chunks (`512..=4096` rows), overlaying
+    /// temporally disjoint GR/PLE/GDN/QSA/MoE lifetimes inside one unified `d_b_down_part` arena
+    /// so `b = 4096` fits in `~387 MiB` total VRAM even at `16K+` context alongside `48/48` VRAM MoE!
+    pub(super) fn alloc_wide(
+        ctx: &Arc<CudaContextHandle>,
+        mask_stride: usize,
+        b: usize,
+        gdn_sc_req: usize,
+        sc_req: usize,
+        _host_ple: bool,
+    ) -> Result<Self, String> {
+        let align256 = |n: usize| (n + 255) & !255;
+        let weight_tile_reserve = 45 * 1024 * 1024;
+        let gr_weight_reserve = 6_815_744; // 6.50 MiB (>= 324 * 10240 * 2 = 6.33 MiB)
+        let sc = b.min(sc_req);
+        let gdn_sc = b.min(gdn_sc_req);
+        let sc_stride = (b + 3) & !3;
+
+        let branch_cap = align256(b * Q38_D * 4);
+        let mixed_f32_cap = align256(b.min(256) * Q38_D * 4);
+        let packed_mixed_cap = align256(b * Q38_D * 2);
+        let mixed_i8_cap = align256(b * Q38_D) + align256(sc_stride * (Q38_D / 64) * 4);
+        let work_off = branch_cap + mixed_f32_cap + packed_mixed_cap + mixed_i8_cap;
+
+        let hc_i8_cap = align256(b * Q38_HC_D) + align256(sc_stride * (Q38_HC_D / 64) * 4);
+        let low_fp16_cap = align256(b * Q38_HC_LOW * 2);
+        let xp_off = (work_off + low_fp16_cap).max(branch_cap + hc_i8_cap);
+        let gr_arena_bytes = xp_off + align256(b * Q38_HC_D * 2) + gr_weight_reserve;
+
+        let ple_sc = sc.min(512);
+        let ple_kv_bytes = align256(ple_sc * 12_800 * 4);
+        let ple_work = ple_kv_bytes
+            + (2 * align256(ple_sc * Q38_HC_D * 4)).max(
+                align256(ple_sc * Q38_D * 4) + align256(ple_sc * Q38_D * 2) + weight_tile_reserve,
+            );
+
+        let gdn_in_bytes = align256(gdn_sc * 16_480 * 4);
+        let qkv_bytes = align256(gdn_sc * Q38_HC_D * 4);
+        let wy_chunks = gdn_sc.min(256).div_ceil(64);
+        let wy_bytes = wy_chunks * (48 * (4 * 4096 + 2048) * 4 + 256);
+        let gdn_work = gdn_in_bytes + (qkv_bytes + wy_bytes).max(weight_tile_reserve);
+
+        let qsa_proj_bytes = align256(sc * 13_952 * 4);
+        let qsa_meta_bytes = align256(sc * 6_144 * 4) * 2
+            + align256(sc * 512 * 4)
+            + align256(sc * mask_stride * 4)
+            + align256(sc * mask_stride.max(512) * 4);
+        let qsa_work = qsa_proj_bytes + qsa_meta_bytes.max(weight_tile_reserve);
+
+        let force_half_dpart = std::env::var("LEANSONIC_MOE_DOWN_SLICES").is_ok_and(|v| v == "2");
+        let dpart_cols = if b >= 2048 && !force_half_dpart {
+            Q38_D / 4
+        } else {
+            Q38_D / 2
+        };
+        let moe_routed_work = align256(b * Q38_TOP_K * Q38_MOE_FF)
+            + align256(b * Q38_TOP_K * (Q38_MOE_FF / 64) * 4)
+            + align256(b * Q38_TOP_K * dpart_cols * 2);
+        let moe_shared_work =
+            align256(b * 1_281 * 4) + align256(b * Q38_MOE_FF * 2) + weight_tile_reserve;
+        let moe_work = moe_routed_work.max(moe_shared_work);
+
+        let arena_bytes =
+            gr_arena_bytes.max(work_off + ple_work.max(gdn_work).max(qsa_work).max(moe_work));
+        let max_wide_tiles = 512 + (Q38_TOP_K * b).div_ceil(64);
+        let fixed_bytes = b * 4
+            + b * Q38_HC_D * 4
+            + b * 16
+            + b * Q38_TOP_K * 4
+            + b * (Q38_TOP_K + 1) * 4
+            + (516 + 4 * max_wide_tiles) * 4
+            + b * Q38_TOP_K * 4;
+        let (free_vram, _) = ctx.mem_info()?;
+        if arena_bytes + fixed_bytes + (2 << 20) > free_vram {
+            return Err("CUDA error 2 in alloc_wide precheck".into());
+        }
+        let d_b_down_part = DeviceBuf::alloc_uninit(ctx, arena_bytes)?;
+        Ok(Self {
+            mask_stride,
+            alias_wide: true,
+            wide_cap_rows: b,
+            wide_sub_cap_rows: sc,
+            wide_gdn_sub_cap_rows: gdn_sc,
+            d_b_tokens: DeviceBuf::alloc_uninit(ctx, b * 4)?,
+            d_b_token_out: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_ple_emb: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_ple_kv: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_hc: DeviceBuf::alloc_uninit(ctx, b * Q38_HC_D * 4)?,
+            d_b_hc_normed: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_hc_low: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_hc_inj4: DeviceBuf::alloc_uninit(ctx, b * 4 * 4)?,
+            d_b_mixed: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_branch_out: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_gdn_in: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_qkv_conv: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_gdn_out: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_q_rot: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_q_gate: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_idx_q: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_qsa_scores: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_qsa_mask: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_router_logits: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_sel_ids10: DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 4)?,
+            d_b_sel_wts11: DeviceBuf::alloc_uninit(ctx, b * (Q38_TOP_K + 1) * 4)?,
+            d_b_exp_offsets: DeviceBuf::alloc_uninit(ctx, (516 + 4 * max_wide_tiles) * 4)?,
+            d_b_exp_pairs: DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 4)?,
+            d_b_moe_act11: DeviceBuf::alloc_zeroed(ctx, 0)?,
+            d_b_down_part,
+            d_b_logits: DeviceBuf::alloc_zeroed(ctx, 0)?,
+        })
+    }
+
+    #[inline]
+    pub(super) fn wide_sub_cap(&self) -> usize {
+        self.wide_sub_cap_rows
+    }
+
+    #[inline]
+    pub(super) fn wide_gdn_sub_cap(&self) -> usize {
+        self.wide_gdn_sub_cap_rows
+    }
+
+    #[inline]
+    pub(super) fn wide_i8_sc_stride(&self) -> usize {
+        (self.wide_cap_rows + 3) & !3
+    }
+
+    #[inline]
+    fn wide_mixed_f32_cap(&self) -> usize {
+        (self.wide_cap_rows.min(256) * Q38_D * 4 + 255) & !255
+    }
+
+    #[inline]
+    fn wide_packed_mixed_cap(&self) -> usize {
+        (self.wide_cap_rows * Q38_D * 2 + 255) & !255
+    }
+
+    #[inline]
+    fn wide_mixed_i8_data_cap(&self) -> usize {
+        (self.wide_cap_rows * Q38_D + 255) & !255
+    }
+
+    #[inline]
+    fn wide_mixed_i8_cap(&self) -> usize {
+        self.wide_mixed_i8_data_cap() + ((self.wide_i8_sc_stride() * (Q38_D / 64) * 4 + 255) & !255)
+    }
+
+    #[inline]
+    fn wide_branch_cap(&self) -> usize {
+        (self.wide_cap_rows * Q38_D * 4 + 255) & !255
+    }
+
+    #[inline]
+    fn wide_work_off(&self) -> usize {
+        self.wide_branch_cap()
+            + self.wide_mixed_f32_cap()
+            + self.wide_packed_mixed_cap()
+            + self.wide_mixed_i8_cap()
+    }
+
+    #[inline]
+    pub(super) fn work_base_ptr(&self) -> CUdeviceptr {
+        debug_assert!(self.alias_wide);
+        self.d_b_down_part.ptr + self.wide_work_off() as u64
+    }
+
+    #[inline]
+    pub(super) fn router_logits_ptr(&self) -> CUdeviceptr {
+        if self.alias_wide {
+            self.work_base_ptr()
+        } else {
+            self.d_b_router_logits.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_packed_mixed(&self) -> bool {
+        self.alias_wide
+    }
+
+    #[inline]
+    pub(super) fn mixed_ptr(&self, _b_count: usize) -> CUdeviceptr {
+        if self.alias_wide {
+            self.d_b_down_part.ptr + self.wide_branch_cap() as u64
+        } else {
+            self.d_b_mixed.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn packed_mixed_ptr(&self, _b_count: usize) -> CUdeviceptr {
+        debug_assert!(self.alias_wide);
+        self.d_b_down_part.ptr + (self.wide_branch_cap() + self.wide_mixed_f32_cap()) as u64
+    }
+
+    #[inline]
+    pub(super) fn mixed_i8_base_ptr(&self) -> CUdeviceptr {
+        debug_assert!(self.alias_wide);
+        self.d_b_down_part.ptr
+            + (self.wide_branch_cap() + self.wide_mixed_f32_cap() + self.wide_packed_mixed_cap())
+                as u64
+    }
+
+    #[inline]
+    pub(super) fn mixed_i8_slice_ptrs(&self, s_off: usize) -> (CUdeviceptr, CUdeviceptr, i32) {
+        let base = self.mixed_i8_base_ptr();
+        let sc_base = base + self.wide_mixed_i8_data_cap() as u64;
+        (
+            base + (s_off * Q38_D) as u64,
+            sc_base + (s_off * 4) as u64,
+            self.wide_i8_sc_stride() as i32,
+        )
+    }
+
+    #[inline]
+    pub(super) fn hc_low_ptr(&self) -> CUdeviceptr {
+        if self.alias_wide {
+            self.d_b_down_part.ptr
+        } else {
+            self.d_b_hc_low.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn branch_out_ptr(&self, _b_count: usize) -> CUdeviceptr {
+        if self.alias_wide {
+            self.d_b_down_part.ptr
+        } else {
+            self.d_b_branch_out.ptr
+        }
+    }
+
+    #[inline]
+    fn wide_xp_off(&self) -> usize {
+        let hc_i8_cap = ((self.wide_cap_rows * Q38_HC_D + 255) & !255)
+            + ((self.wide_i8_sc_stride() * (Q38_HC_D / 64) * 4 + 255) & !255);
+        let low_fp16_cap = (self.wide_cap_rows * Q38_HC_LOW * 2 + 255) & !255;
+        (self.wide_work_off() + low_fp16_cap).max(self.wide_branch_cap() + hc_i8_cap)
+    }
+
+    #[inline]
+    pub(super) fn pack_input_dst_ptr(&self, _input: CUdeviceptr) -> CUdeviceptr {
+        if self.alias_wide {
+            self.d_b_down_part.ptr + self.wide_xp_off() as u64
+        } else {
+            self.d_b_hc_normed.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn gr_low_fp16_ptr(&self, _b_count: usize) -> CUdeviceptr {
+        self.work_base_ptr()
+    }
+
+    #[inline]
+    pub(super) fn gr_hc_i8_base_ptr(&self) -> CUdeviceptr {
+        self.d_b_down_part.ptr + self.wide_branch_cap() as u64
+    }
+
+    #[inline]
+    pub(super) fn gr_hc_i8_ptrs(&self) -> (CUdeviceptr, CUdeviceptr, i32) {
+        let base = self.gr_hc_i8_base_ptr();
+        let sc = base + ((self.wide_cap_rows * Q38_HC_D + 255) & !255) as u64;
+        (base, sc, self.wide_i8_sc_stride() as i32)
+    }
+
+    #[inline]
+    pub(super) fn gr_weight_tile_region(&self) -> (CUdeviceptr, usize) {
+        if self.alias_wide {
+            let xp_bytes = (self.wide_cap_rows * Q38_HC_D * 2 + 255) & !255;
+            let cap = 6_815_744;
+            (
+                self.d_b_down_part.ptr + (self.wide_xp_off() + xp_bytes) as u64,
+                cap,
+            )
+        } else {
+            (self.d_b_down_part.ptr, self.d_b_down_part.byte_len)
+        }
+    }
+
+    #[inline]
+    pub(super) fn weight_tile_region(&self, _b_count: usize) -> (CUdeviceptr, usize) {
+        if self.alias_wide {
+            let cap = (45 * 1024 * 1024).min(self.d_b_down_part.byte_len);
+            let off = self.d_b_down_part.byte_len - cap;
+            (self.d_b_down_part.ptr + off as u64, cap)
+        } else {
+            (self.d_b_down_part.ptr, self.d_b_down_part.byte_len)
+        }
+    }
+
+    #[inline]
+    pub(super) fn gdn_in_ptr(&self) -> CUdeviceptr {
+        if self.alias_wide {
+            self.work_base_ptr()
+        } else {
+            self.d_b_gdn_in.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn ple_kv_ptr(&self) -> CUdeviceptr {
+        if self.alias_wide {
+            self.work_base_ptr()
+        } else {
+            self.d_b_ple_kv.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn wide_ple_sub_cap(&self) -> usize {
+        self.wide_sub_cap_rows.min(512)
+    }
+
+    #[inline]
+    pub(super) fn ple_emb_ptr(&self, _b_count: usize) -> CUdeviceptr {
+        if self.alias_wide && self.d_b_ple_emb.byte_len == 0 {
+            let ple_kv_bytes = (self.wide_ple_sub_cap() * 12_800 * 4 + 255) & !255;
+            self.work_base_ptr() + ple_kv_bytes as u64
+        } else {
+            self.d_b_ple_emb.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn ple_emb_pack_ptr(&self) -> CUdeviceptr {
+        let sc = self.wide_ple_sub_cap();
+        let ple_kv_bytes = (sc * 12_800 * 4 + 255) & !255;
+        let ple_emb_bytes = (sc * Q38_D * 4 + 255) & !255;
+        self.work_base_ptr() + (ple_kv_bytes + ple_emb_bytes) as u64
+    }
+
+    #[inline]
+    pub(super) fn ple_gv_tmp_ptr(&self, _b_count: usize) -> CUdeviceptr {
+        let ple_kv_bytes = (self.wide_ple_sub_cap() * 12_800 * 4 + 255) & !255;
+        self.work_base_ptr() + ple_kv_bytes as u64
+    }
+
+    #[inline]
+    pub(super) fn sh_gu_out_ptr(&self, _b_count: usize) -> CUdeviceptr {
+        self.work_base_ptr()
+    }
+
+    #[inline]
+    pub(super) fn sh_act_fp16_ptr(&self) -> CUdeviceptr {
+        let sh_gu_bytes = (self.wide_cap_rows * 1_281 * 4 + 255) & !255;
+        self.work_base_ptr() + sh_gu_bytes as u64
+    }
+
+    #[inline]
+    pub(super) fn moe_act11_ptr(&self) -> CUdeviceptr {
+        if self.alias_wide {
+            self.work_base_ptr()
+        } else {
+            self.d_b_moe_act11.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn down_part10_ptr(&self, _b_count: usize) -> CUdeviceptr {
+        let act10_bytes = (self.wide_cap_rows * Q38_TOP_K * Q38_MOE_FF * 2 + 255) & !255;
+        self.work_base_ptr() + act10_bytes as u64
+    }
+
+    #[inline]
+    pub(super) fn moe_routed_i8_ptrs(&self) -> (CUdeviceptr, CUdeviceptr, CUdeviceptr) {
+        let act_i8 = self.work_base_ptr();
+        let act_i8_bytes = (self.wide_cap_rows * Q38_TOP_K * Q38_MOE_FF + 255) & !255;
+        let act_sc = act_i8 + act_i8_bytes as u64;
+        let act_sc_bytes = (self.wide_cap_rows * Q38_TOP_K * (Q38_MOE_FF / 64) * 4 + 255) & !255;
+        let dpart10 = act_sc + act_sc_bytes as u64;
+        (act_i8, act_sc, dpart10)
+    }
+
+    #[inline]
+    pub(super) fn active_experts_ptr(&self) -> CUdeviceptr {
+        self.d_b_exp_offsets.ptr + ((Q38_EXP + 1) * 4) as u64
+    }
+
+    #[inline]
+    pub(super) fn wide_tiles_ptr(&self) -> CUdeviceptr {
+        self.d_b_exp_offsets.ptr + (516 * 4) as u64
+    }
+
+    #[inline]
+    pub(super) fn qkv_conv_ptr(&self, _b_count: usize) -> CUdeviceptr {
+        if self.alias_wide {
+            let gdn_in_bytes = (self.wide_gdn_sub_cap() * 16_480 * 4 + 255) & !255;
+            self.work_base_ptr() + gdn_in_bytes as u64
+        } else {
+            self.d_b_qkv_conv.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn wy_base_ptr(&self, b_count: usize) -> CUdeviceptr {
+        if self.alias_wide {
+            let qkv_bytes = (self.wide_gdn_sub_cap() * Q38_HC_D * 4 + 255) & !255;
+            self.qkv_conv_ptr(b_count) + qkv_bytes as u64
+        } else {
+            self.d_b_down_part.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn wy_cap_bytes(&self, b_count: usize) -> usize {
+        if self.alias_wide {
+            let end = self.d_b_down_part.ptr + self.d_b_down_part.byte_len as u64;
+            end.saturating_sub(self.wy_base_ptr(b_count)) as usize
+        } else {
+            self.d_b_down_part.byte_len
+        }
+    }
+
+    #[inline]
+    pub(super) fn gdn_out_ptr(&self, b_count: usize, _wy_used: bool) -> CUdeviceptr {
+        if self.alias_wide {
+            self.qkv_conv_ptr(b_count)
+        } else {
+            self.d_b_gdn_out.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn qsa_out_ptr(&self) -> CUdeviceptr {
+        if self.alias_wide {
+            let pack_o_in_bytes = (self.wide_sub_cap() * 6_144 * 2 + 255) & !255;
+            self.work_base_ptr() + pack_o_in_bytes as u64
+        } else {
+            self.d_b_gdn_out.ptr
+        }
+    }
+
+    #[inline]
+    pub(super) fn qsa_ptrs(
+        &self,
+        _b_count: usize,
+    ) -> (
+        CUdeviceptr,
+        CUdeviceptr,
+        CUdeviceptr,
+        CUdeviceptr,
+        CUdeviceptr,
+    ) {
+        if self.alias_wide {
+            let sc = self.wide_sub_cap();
+            let qsa_proj_bytes = (sc * 13_952 * 4 + 255) & !255;
+            let qrot_bytes = (sc * 6_144 * 4 + 255) & !255;
+            let qgate_bytes = (sc * 6_144 * 4 + 255) & !255;
+            let idxq_bytes = (sc * 512 * 4 + 255) & !255;
+            let sc_bytes = (sc * self.mask_stride * 4 + 255) & !255;
+            let qrot = self.work_base_ptr() + qsa_proj_bytes as u64;
+            let qgate = qrot + qrot_bytes as u64;
+            let iq = qgate + qgate_bytes as u64;
+            let scores = iq + idxq_bytes as u64;
+            let mask = scores + sc_bytes as u64;
+            (qrot, qgate, iq, scores, mask)
+        } else {
+            (
+                self.d_b_q_rot.ptr,
+                self.d_b_q_gate.ptr,
+                self.d_b_idx_q.ptr,
+                self.d_b_qsa_scores.ptr,
+                self.d_b_qsa_mask.ptr,
+            )
+        }
     }
 }
 
@@ -1120,7 +1602,7 @@ enum VerifyCkptSlab {
 
 impl VerifyCkptSlab {
     fn alloc(ctx: &Arc<CudaContextHandle>, byte_len: usize) -> Result<Self, String> {
-        let reserve = 96 * 1024 * 1024;
+        let reserve = 64 * 1024 * 1024;
         if let Ok((free_vram, _)) = ctx.mem_info() {
             if free_vram > byte_len.saturating_add(reserve) {
                 if let Ok(buf) = DeviceBuf::alloc_uninit(ctx, byte_len) {
@@ -1139,6 +1621,20 @@ impl VerifyCkptSlab {
             Self::Vram(b) => b.ptr,
             Self::HostMapped(b) => b.dev_ptr,
         }
+    }
+
+    unsafe fn copy_from_dev_async(
+        &self,
+        ctx: &CudaContextHandle,
+        src_ptr: CUdeviceptr,
+        byte_len: usize,
+        stream: CUstream,
+        op_name: &str,
+    ) -> Result<(), String> {
+        check_cu(
+            (ctx.api.cuMemcpyDtoDAsync_v2)(self.dev_ptr(), src_ptr, byte_len, stream),
+            op_name,
+        )
     }
 
     unsafe fn copy_row_to_dev_async(
@@ -1169,11 +1665,14 @@ impl VerifyCkptSlab {
     }
 }
 
+const GDN_VERIFY_REPLAY_FLOATS: usize = 8_288;
+
 struct Qwen38VerifyRowCkpt {
     cap_rows: usize,
     ple_hist9_rows: VerifyCkptSlab,
     gdn_conv_rows: Vec<VerifyCkptSlab>,
-    gdn_state_rows: Vec<VerifyCkptSlab>,
+    gdn_state_snap: Vec<VerifyCkptSlab>,
+    gdn_replay_rows: Vec<VerifyCkptSlab>,
     last_pos0: usize,
     last_b_count: usize,
     ple_tails_after_row: [(i64, i64); Q38_MAX_VERIFY_BATCH],
@@ -1249,6 +1748,7 @@ pub struct Qwen38GpuEngine {
     host_pos: usize,
     decode_graph: Option<CapturedGraphExec>,
     prefill_graph: Option<CapturedGraphExec>,
+    verify_graphs: [Option<CapturedGraphExec>; Q38_MAX_VERIFY_BATCH + 1],
 }
 
 unsafe impl Send for Qwen38GpuEngine {}
@@ -1374,6 +1874,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         softmax_topk10_batch: get_fn("q38_softmax_topk10_batch")?,
         gr_prefill: prefill::GrKernels::load(ctx, module)?,
         qsa_fast: qsa::QsaFastKernels::load(ctx, module)?,
+        gdn_wy: gdn_wy::GdnWyKernels::load(ctx, module)?,
         prefill_gemm: optional_module_function(ctx, module, "q38_prefill_packed_gemm")?,
         prefill_unpack: optional_module_function(ctx, module, "q38_prefill_unpack_weights")?,
         prefill_pack: optional_module_function(ctx, module, "q38_prefill_pack_fp16")?,
@@ -2278,6 +2779,7 @@ impl Qwen38GpuEngine {
             host_pos: 0,
             decode_graph: None,
             prefill_graph: None,
+            verify_graphs: core::array::from_fn(|_| None),
         };
 
         let engram_bytes: usize = engine
@@ -2493,6 +2995,7 @@ impl Qwen38GpuEngine {
     fn rebuild_graphs_if_enabled(&mut self) -> Result<(), String> {
         self.decode_graph = None;
         self.prefill_graph = None;
+        self.verify_graphs = core::array::from_fn(|_| None);
         if self.enable_cuda_graph && self.compact_expert_layers == 0 {
             self.decode_graph = Some(CapturedGraphExec::capture(&self.ctx, |stream| {
                 self.enqueue_all_48_layers(stream, true, false)
@@ -2527,6 +3030,7 @@ impl Qwen38GpuEngine {
         }
         self.decode_graph = None;
         self.prefill_graph = None;
+        self.verify_graphs = core::array::from_fn(|_| None);
 
         // Wide score/mask strides depend on kv_cap. Release the obsolete
         // scratch before deciding whether KV growth must evict any experts.
@@ -2653,7 +3157,7 @@ impl Qwen38GpuEngine {
                 bb.d_b_qsa_scores =
                     DeviceBuf::alloc_zeroed(&self.ctx, Q38_MAX_BATCH * new_blocks * 4)?;
                 bb.d_b_qsa_mask =
-                    DeviceBuf::alloc_zeroed(&self.ctx, Q38_MAX_BATCH * new_blocks * 4)?;
+                    DeviceBuf::alloc_zeroed(&self.ctx, Q38_MAX_BATCH * new_blocks.max(512) * 4)?;
                 bb.mask_stride = new_blocks;
             }
         }
@@ -3027,15 +3531,19 @@ impl Qwen38GpuEngine {
         if needed_rows == 0 {
             return Ok(());
         }
+        let target_rows = needed_rows.max(Q38_MAX_VERIFY_BATCH - 1);
         let cur_cap = self.verify_ckpt.as_ref().map(|c| c.cap_rows).unwrap_or(0);
-        if cur_cap >= needed_rows {
+        if cur_cap >= target_rows {
             return Ok(());
         }
         self.ctx.sync_compute()?;
         self.verify_ckpt = None;
-        let ple_hist9_rows = VerifyCkptSlab::alloc(&self.ctx, needed_rows * 9 * Q38_HC_D * 4)?;
+        self.verify_graphs = core::array::from_fn(|_| None);
+        let ple_hist9_rows = VerifyCkptSlab::alloc(&self.ctx, target_rows * 9 * Q38_HC_D * 4)?;
         let mut gdn_conv_rows = Vec::with_capacity(36);
-        let mut gdn_state_rows = Vec::with_capacity(36);
+        let mut gdn_state_snap = Vec::with_capacity(36);
+        let mut gdn_replay_rows = Vec::with_capacity(36);
+        let replay_row_bytes = GDN_VERIFY_REPLAY_FLOATS * 4;
         for l in &self.layers {
             if let AttentionBranchGpu::Gdn {
                 conv_hist3,
@@ -3045,19 +3553,21 @@ impl Qwen38GpuEngine {
             {
                 gdn_conv_rows.push(VerifyCkptSlab::alloc(
                     &self.ctx,
-                    needed_rows * conv_hist3.byte_len,
+                    target_rows * conv_hist3.byte_len,
                 )?);
-                gdn_state_rows.push(VerifyCkptSlab::alloc(
+                gdn_state_snap.push(VerifyCkptSlab::alloc(&self.ctx, state_f32.byte_len)?);
+                gdn_replay_rows.push(VerifyCkptSlab::alloc(
                     &self.ctx,
-                    needed_rows * state_f32.byte_len,
+                    target_rows * replay_row_bytes,
                 )?);
             }
         }
         self.verify_ckpt = Some(Qwen38VerifyRowCkpt {
-            cap_rows: needed_rows,
+            cap_rows: target_rows,
             ple_hist9_rows,
             gdn_conv_rows,
-            gdn_state_rows,
+            gdn_state_snap,
+            gdn_replay_rows,
             last_pos0: 0,
             last_b_count: 0,
             ple_tails_after_row: [(Q38_PLE_EOS_ID, Q38_PLE_EOS_ID); Q38_MAX_VERIFY_BATCH],
@@ -3068,8 +3578,8 @@ impl Qwen38GpuEngine {
     /// Commits or rolls back the engine after `forward_verify_tokens(&cand)` (`B = cand.len()`, `0 <= accepted_row < B`):
     /// - Sets `self.d_hc` to `d_b_hc[accepted_row]` (`[4, 2560]` HC state right after `cand[accepted_row]`).
     /// - If `accepted_row + 1 == B` (all draft tokens accepted), recurrent states & `host_pos` are already at `pos0 + B` (`< 5 µs`!).
-    /// - If `accepted_row + 1 < B`, restores `ple.hist9`, `36` GDN `(conv_hist3, state_f32)`, `(ple_prev2, ple_prev1)`,
-    ///   and `(host_pos, d_pos) = pos0 + accepted_row + 1` in `~0.09 ms` `DtoDAsync` — ZERO pre-snapshot & ZERO mismatch re-forward!
+    /// - If `accepted_row + 1 < B`, restores `ple.hist9`, `36` GDN `conv_hist3`, restores `state_f32` at `pos0` from the
+    ///   single `113 MiB` snapshot, and replays `accepted_row + 1` compact `(k_conv, v_conv, b_raw, a_raw)` steps (`0 ULP`!).
     pub fn commit_or_rollback_verify_row(&mut self, accepted_row: usize) -> Result<(), String> {
         self.ctx.bind_current()?;
         self.copy_batch_hc_row_to_main(accepted_row)?;
@@ -3093,10 +3603,15 @@ impl Qwen38GpuEngine {
         let (p2, p1) = ckpt.ple_tails_after_row[accepted_row];
         let stream = self.ctx.compute_stream;
         let ple_row_bytes = 9 * Q38_HC_D * 4;
+        let mut replay_steps = (accepted_row + 1) as i32;
+        let gk = self
+            .fns
+            .gdn_wy
+            .ok_or("q38_gdn_replay_state_r32 kernel required for compact verify rollback")?;
         let mut gdn_idx = 0usize;
-        unsafe {
-            for l in &self.layers {
-                if let Some(ple) = &l.ple {
+        for l in &self.layers {
+            if let Some(ple) = &l.ple {
+                unsafe {
                     ckpt.ple_hist9_rows.copy_row_to_dev_async(
                         &self.ctx,
                         ple.hist9.ptr,
@@ -3106,14 +3621,18 @@ impl Qwen38GpuEngine {
                         "rollback verify ple.hist9",
                     )?;
                 }
-                if let AttentionBranchGpu::Gdn {
-                    conv_hist3,
-                    state_f32,
-                    ..
-                } = &l.attn
-                {
-                    let c_bytes = conv_hist3.byte_len;
-                    let s_bytes = state_f32.byte_len;
+            }
+            if let AttentionBranchGpu::Gdn {
+                a_log,
+                dt_bias,
+                conv_hist3,
+                state_f32,
+                ..
+            } = &l.attn
+            {
+                let c_bytes = conv_hist3.byte_len;
+                let s_bytes = state_f32.byte_len;
+                unsafe {
                     ckpt.gdn_conv_rows[gdn_idx].copy_row_to_dev_async(
                         &self.ctx,
                         conv_hist3.ptr,
@@ -3122,16 +3641,31 @@ impl Qwen38GpuEngine {
                         stream,
                         "rollback verify gdn.conv_hist3",
                     )?;
-                    ckpt.gdn_state_rows[gdn_idx].copy_row_to_dev_async(
+                    ckpt.gdn_state_snap[gdn_idx].copy_row_to_dev_async(
                         &self.ctx,
                         state_f32.ptr,
-                        accepted_row,
+                        0,
                         s_bytes,
                         stream,
-                        "rollback verify gdn.state_f32",
+                        "rollback verify gdn.state_snap",
                     )?;
-                    gdn_idx += 1;
                 }
+                let (mut rep_p, mut al_p, mut dt_p, mut st_p) = (
+                    ckpt.gdn_replay_rows[gdn_idx].dev_ptr(),
+                    a_log.ptr,
+                    dt_bias.ptr,
+                    state_f32.ptr,
+                );
+                let mut args = kargs![rep_p, al_p, dt_p, replay_steps, st_p];
+                self.launch_kern(
+                    stream,
+                    gk.replay_state_r32,
+                    (48, 1),
+                    512,
+                    &mut args,
+                    "q38_gdn_replay_state_r32",
+                )?;
+                gdn_idx += 1;
             }
         }
         self.host_pos = new_pos;
@@ -3169,10 +3703,7 @@ impl Qwen38GpuEngine {
     }
 
     /// Allocates the per-row verify checkpoints for `rows` drafts up front (#306) and reports
-    /// whether they all landed in VRAM. They fall back to mapped host memory when VRAM is short,
-    /// which costs `~5.6 ms` per verify cycle on RTX PRO 5000 (`--spec 3`: `196 -> 149 tok/s`),
-    /// so a speculative prompt reserves them *before* the wide prompt workspace takes its share.
-    /// Rows already reserved are kept; ask for more to grow them.
+    /// whether they all landed in VRAM.
     pub fn reserve_verify_rows(&mut self, rows: usize) -> Result<bool, String> {
         self.ctx.bind_current()?;
         self.ensure_batch_buffers()?;
@@ -3180,9 +3711,10 @@ impl Qwen38GpuEngine {
         Ok(self.verify_rows_in_vram())
     }
 
-    /// VRAM bytes one verify checkpoint row takes (PLE history plus every GDN layer's
-    /// convolution history and recurrent state).
+    /// Marginal VRAM bytes per verify checkpoint row (PLE history plus every GDN layer's
+    /// convolution history and compact replay record, plus amortized single pre-verify snapshot).
     pub fn verify_row_bytes(&self) -> usize {
+        let max_rows = (Q38_MAX_VERIFY_BATCH - 1).max(1);
         let gdn: usize = self
             .layers
             .iter()
@@ -3191,7 +3723,11 @@ impl Qwen38GpuEngine {
                     conv_hist3,
                     state_f32,
                     ..
-                } => conv_hist3.byte_len + state_f32.byte_len,
+                } => {
+                    conv_hist3.byte_len
+                        + GDN_VERIFY_REPLAY_FLOATS * 4
+                        + state_f32.byte_len.div_ceil(max_rows)
+                }
                 _ => 0,
             })
             .sum();
@@ -3204,7 +3740,8 @@ impl Qwen38GpuEngine {
             let vram = |s: &VerifyCkptSlab| matches!(s, VerifyCkptSlab::Vram(_));
             vram(&c.ple_hist9_rows)
                 && c.gdn_conv_rows.iter().all(vram)
-                && c.gdn_state_rows.iter().all(vram)
+                && c.gdn_state_snap.iter().all(vram)
+                && c.gdn_replay_rows.iter().all(vram)
         })
     }
 
@@ -3307,7 +3844,25 @@ impl Qwen38GpuEngine {
         }
         self.ensure_batch_buffers()?;
         if tokens.len() >= 2 {
-            self.ensure_verify_row_ckpt(tokens.len() - 1)?;
+            // Allocate full `Q38_MAX_VERIFY_BATCH - 1` (`7`) checkpoint rows once so device
+            // pointers remain static across `T = 2..8` CUDA Graph captures!
+            self.ensure_verify_row_ckpt(Q38_MAX_VERIFY_BATCH - 1)?;
+            let b = tokens.len();
+            if self.enable_cuda_graph
+                && self.compact_expert_layers == 0
+                && self.fns.qsa_fast.is_some()
+                && self.engram_gpu.is_some()
+                && self.verify_graphs[b].is_none()
+            {
+                self.ctx.sync_compute()?;
+                let g = CapturedGraphExec::capture(&self.ctx, |stream| {
+                    let bb = self.batch_bufs.as_ref().unwrap();
+                    let ckpt_ref = self.verify_ckpt.as_ref();
+                    self.enqueue_batch_48_layers(stream, bb, ckpt_ref, b)?;
+                    self.enqueue_verify_logits_tail(stream, bb, b)
+                })?;
+                self.verify_graphs[b] = Some(g);
+            }
         }
         self.forward_batch_chunk(tokens, BatchLogitMode::AllVerifyLogits)
     }
@@ -3329,14 +3884,21 @@ impl Qwen38GpuEngine {
             && prompt_ids.len() > 1
             && self.all_layers_z24
             && self.compact_expert_layers == 0;
-        if use_batched {
-            self.ensure_batch_buffers()?;
-        }
+        let width = if use_batched {
+            let n = prompt_ids.len();
+            let w = self.prefill_width(n)?;
+            let tail = n % w;
+            if w <= Q38_MAX_BATCH || (tail > 0 && tail <= Q38_MAX_BATCH) {
+                self.ensure_batch_buffers()?;
+            }
+            w
+        } else {
+            0
+        };
 
         let t0 = Instant::now();
         if use_batched {
             let n = prompt_ids.len();
-            let width = self.prefill_width(n)?;
             let mut cursor = 0usize;
             while cursor < n {
                 let end = (cursor + width).min(n);
@@ -3418,6 +3980,20 @@ impl Qwen38GpuEngine {
         params: &mut [*mut c_void],
         op_name: &str,
     ) -> Result<(), String> {
+        self.launch_kern_smem(stream, func, grid, block, 0, params, op_name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_kern_smem(
+        &self,
+        stream: CUstream,
+        func: CUfunction,
+        grid: (u32, u32),
+        block: u32,
+        smem_bytes: u32,
+        params: &mut [*mut c_void],
+        op_name: &str,
+    ) -> Result<(), String> {
         if self.pdl {
             if let Some(launch_ex) = self.ctx.api.cuLaunchKernelEx {
                 let mut attr = CUlaunchAttribute::programmatic_stream_serialization();
@@ -3428,7 +4004,7 @@ impl Qwen38GpuEngine {
                     blockDimX: block,
                     blockDimY: 1,
                     blockDimZ: 1,
-                    sharedMemBytes: 0,
+                    sharedMemBytes: smem_bytes,
                     _pad0: 0,
                     hStream: stream,
                     attrs: &mut attr,
@@ -3453,7 +4029,7 @@ impl Qwen38GpuEngine {
                     block,
                     1,
                     1,
-                    0,
+                    smem_bytes,
                     stream,
                     params.as_mut_ptr(),
                     core::ptr::null_mut(),
@@ -3652,14 +4228,25 @@ impl Qwen38GpuEngine {
             )
         } else if cols == (Q38_D as i32) {
             let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, mode];
-            self.launch_kern(
-                stream,
-                self.fns.q4_gemv_2560,
-                (grid_x, 1),
-                256,
-                &mut p,
-                "q38_q4_gemv_2560",
-            )
+            if let Some(gk) = &self.fns.gdn_wy {
+                self.launch_kern(
+                    stream,
+                    gk.q4_gemv_2560_r2,
+                    ((rows as u32).div_ceil(16), 1),
+                    256,
+                    &mut p,
+                    "q38_q4_gemv_2560_r2",
+                )
+            } else {
+                self.launch_kern(
+                    stream,
+                    self.fns.q4_gemv_2560,
+                    (grid_x, 1),
+                    256,
+                    &mut p,
+                    "q38_q4_gemv_2560",
+                )
+            }
         } else {
             let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, mode];
             self.launch_kern(
@@ -4004,14 +4591,25 @@ impl Qwen38GpuEngine {
                         self.d_gdn_out.ptr,
                     );
                     let mut p_rec = kargs![qkv_c, zba, al, dtb, nw, sig_gate, st_p, gout];
-                    self.launch_kern(
-                        stream,
-                        self.fns.gdn_recurrent_step,
-                        (48, 1),
-                        128,
-                        &mut p_rec,
-                        "q38_gdn_recurrent_step",
-                    )?;
+                    if let Some(gk) = &self.fns.gdn_wy {
+                        self.launch_kern(
+                            stream,
+                            gk.step_r32,
+                            (48, 1),
+                            512,
+                            &mut p_rec,
+                            "q38_gdn_recurrent_step_r32",
+                        )?;
+                    } else {
+                        self.launch_kern(
+                            stream,
+                            self.fns.gdn_recurrent_step,
+                            (48, 1),
+                            128,
+                            &mut p_rec,
+                            "q38_gdn_recurrent_step",
+                        )?;
+                    }
                     self.launch_dense_projection(
                         stream,
                         out_proj,
@@ -4148,14 +4746,25 @@ impl Qwen38GpuEngine {
                 );
                 let mut p_rt = kargs![rw, mx, rlog];
                 let mut p_tk = kargs![rlog, sids, swts];
-                self.launch_kern(
-                    stream,
-                    self.fns.bf16_router_512,
-                    (64, 1),
-                    256,
-                    &mut p_rt,
-                    "q38_bf16_router_512",
-                )?;
+                if let Some(gk) = &self.fns.gdn_wy {
+                    self.launch_kern(
+                        stream,
+                        gk.router_fast,
+                        (128, 1),
+                        128,
+                        &mut p_rt,
+                        "q38_bf16_router_512_fast",
+                    )?;
+                } else {
+                    self.launch_kern(
+                        stream,
+                        self.fns.bf16_router_512,
+                        (64, 1),
+                        256,
+                        &mut p_rt,
+                        "q38_bf16_router_512",
+                    )?;
+                }
                 self.launch_kern(
                     stream,
                     self.fns.softmax_topk10,
@@ -4397,9 +5006,18 @@ impl Qwen38GpuEngine {
         bb: &Qwen38BatchBuffers,
         b_count: usize,
         refresh_norm: bool,
+        prepacked_hc: bool,
     ) -> Result<(), String> {
         if let Some(kernels) = self.fns.gr_prefill.filter(|_| b_count > Q38_MAX_BATCH) {
-            return self.launch_prefill_gr(stream, hc, bb, b_count, refresh_norm, kernels);
+            return self.launch_prefill_gr(
+                stream,
+                hc,
+                bb,
+                b_count,
+                refresh_norm,
+                prepacked_hc,
+                kernels,
+            );
         }
         let b_u32 = b_count as u32;
         let (mut hc_in, mut gam, mut normed) =
@@ -4418,9 +5036,9 @@ impl Qwen38GpuEngine {
             stream,
             hc,
             normed,
-            bb.d_b_hc_low.ptr,
+            bb.hc_low_ptr(),
             bb.d_b_hc_inj4.ptr,
-            bb.d_b_mixed.ptr,
+            bb.mixed_ptr(b_count),
             b_count,
         )
     }
@@ -4478,17 +5096,29 @@ impl Qwen38GpuEngine {
             (0u64, 0u64, 0u64, 0i32)
         };
         if b_count == 1 {
-            let grid_di = if has_inj == 1 { 81u32 } else { 80u32 };
             let mut p_di =
                 kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, normed, low_p, inj4_p, has_inj];
-            self.launch_kern(
-                stream,
-                self.fns.hc_down_inj_10k,
-                (grid_di, 1),
-                256,
-                &mut p_di,
-                "q38_hc_down_inj_10k",
-            )?;
+            if let Some(gk) = &self.fns.gdn_wy {
+                let grid_di = if has_inj == 1 { 324u32 } else { 320u32 };
+                self.launch_kern(
+                    stream,
+                    gk.hc_down_fast,
+                    (grid_di, 1),
+                    320,
+                    &mut p_di,
+                    "q38_hc_down_inj_10k_fast",
+                )?;
+            } else {
+                let grid_di = if has_inj == 1 { 81u32 } else { 80u32 };
+                self.launch_kern(
+                    stream,
+                    self.fns.hc_down_inj_10k,
+                    (grid_di, 1),
+                    256,
+                    &mut p_di,
+                    "q38_hc_down_inj_10k",
+                )?;
+            }
             let (mut uw_p, mut usc_p, mut ubi_p) = (up.w.ptr, up.sc.ptr, up.bi.ptr);
             let mut p_um = kargs![uw_p, usc_p, ubi_p, low_p, normed, mixed];
             return self.launch_kern(
@@ -4545,6 +5175,16 @@ impl Qwen38GpuEngine {
                         &mut p_di,
                         "q38_hc_down_inj_10k_b2",
                     )?;
+                } else if let Some(gk) = &self.fns.gdn_wy {
+                    let grid_fast = if has_inj == 1 { 324u32 } else { 320u32 };
+                    self.launch_kern(
+                        stream,
+                        gk.hc_down_fast,
+                        (grid_fast, 1),
+                        320,
+                        &mut p_di,
+                        "q38_hc_down_inj_10k_fast",
+                    )?;
                 } else {
                     self.launch_kern(
                         stream,
@@ -4589,20 +5229,49 @@ impl Qwen38GpuEngine {
         stream: CUstream,
         bb: &Qwen38BatchBuffers,
         b_count: usize,
-    ) -> Result<(), String> {
-        let (mut hc_io, mut br, mut inj4) =
-            (bb.d_b_hc.ptr, bb.d_b_branch_out.ptr, bb.d_b_hc_inj4.ptr);
+        next_gamma: Option<CUdeviceptr>,
+    ) -> Result<bool, String> {
+        let (mut hc_io, mut br, mut inj4) = (
+            bb.d_b_hc.ptr,
+            bb.branch_out_ptr(b_count),
+            bb.d_b_hc_inj4.ptr,
+        );
         if let Some(k) = self.fns.gr_prefill.filter(|_| b_count > Q38_MAX_BATCH) {
             let mut rs = self.wide_prefill.as_ref().unwrap().rs.ptr;
+            if let Some(gk) = self.fns.gdn_wy.as_ref() {
+                let do_pack = b_count >= prefill::WEIGHT_TILE_MIN_ROWS && next_gamma.is_some();
+                let do_i8 = do_pack
+                    && bb.has_packed_mixed()
+                    && !std::env::var("LEANSONIC_NO_HC_I8").is_ok_and(|v| v == "1");
+                let mut gam = next_gamma.unwrap_or(0);
+                let mut pk = if do_pack {
+                    bb.pack_input_dst_ptr(hc_io)
+                } else {
+                    0
+                };
+                let (mut pi8, mut psc, mut psc_st) =
+                    if do_i8 { bb.gr_hc_i8_ptrs() } else { (0, 0, 0) };
+                let mut args = kargs![hc_io, br, inj4, rs, gam, pk, pi8, psc, psc_st];
+                self.launch_kern(
+                    stream,
+                    gk.gr_write_norm_pack,
+                    (4, b_count as u32),
+                    320,
+                    &mut args,
+                    "q38_gr_write_norm_pack_batch",
+                )?;
+                return Ok(do_pack);
+            }
             let mut args = kargs![hc_io, br, inj4, rs];
-            return self.launch_kern(
+            self.launch_kern(
                 stream,
                 k.write,
                 (4, b_count as u32),
                 256,
                 &mut args,
                 "q38_gr_write_norm_rs_batch",
-            );
+            )?;
+            return Ok(false);
         }
         let mut p = kargs![hc_io, br, inj4];
         self.launch_kern(
@@ -4612,7 +5281,8 @@ impl Qwen38GpuEngine {
             256,
             &mut p,
             "q38_hc_inject4_vec_batch",
-        )
+        )?;
+        Ok(false)
     }
 
     fn enqueue_batch_48_layers(
@@ -4625,7 +5295,8 @@ impl Qwen38GpuEngine {
         let b_u32 = b_count as u32;
         let mut bc = b_count as i32;
         let is_small_verify = b_count <= Q38_MAX_VERIFY_BATCH;
-        if let Some(eg) = &self.engram_gpu {
+        let wide_ple_inline = b_count > Q38_MAX_BATCH && bb.d_b_ple_emb.byte_len == 0;
+        if let Some(eg) = self.engram_gpu.as_ref().filter(|_| !wide_ple_inline) {
             unsafe {
                 check_cu(
                     (self.ctx.api.cuEventRecord)(eg.fork_event, stream),
@@ -4642,7 +5313,7 @@ impl Qwen38GpuEngine {
                 false,
                 eg.d_b_trigrams.ptr,
                 b_count,
-                bb.d_b_ple_emb.ptr,
+                bb.ple_emb_ptr(b_count),
             )?;
             unsafe {
                 check_cu(
@@ -4671,66 +5342,224 @@ impl Qwen38GpuEngine {
         }
 
         let mut gdn_idx = 0usize;
+        let mut hc_prepacked = false;
         for l_idx in 0..Q38_LAYERS {
             let layer = &self.layers[l_idx];
             if let Some(ple) = &layer.ple {
-                if self.engram_gpu.is_some() {
+                if bb.alias_wide && b_count > Q38_MAX_BATCH {
+                    if !wide_ple_inline && self.engram_gpu.is_some() {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
+                                "cuStreamWaitEvent(ple_ready batch)",
+                            )?;
+                        }
+                    }
+                    let sub_cap = bb.wide_ple_sub_cap();
+                    let wp = self.wide_prefill.as_ref().unwrap();
+                    let mut sub_pos_p = wp.sub_pos.ptr;
                     unsafe {
                         check_cu(
-                            (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
-                            "cuStreamWaitEvent(ple_ready batch)",
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                sub_pos_p,
+                                self.d_pos.ptr,
+                                4,
+                                stream,
+                            ),
+                            "init wide PLE sub_pos",
+                        )?;
+                    }
+                    let (mut nk, mut nq, mut nc, mut cw, mut h9) = (
+                        ple.norm_key.ptr,
+                        ple.norm_query.ptr,
+                        ple.norm_conv.ptr,
+                        ple.conv_w4.ptr,
+                        ple.hist9.ptr,
+                    );
+                    let mut next_h9 = wp.ple_history.ptr;
+                    let ple_kv_ptr = bb.ple_kv_ptr();
+                    for s_off in (0..b_count).step_by(sub_cap) {
+                        let s_len = (b_count - s_off).min(sub_cap);
+                        let s_u32 = s_len as u32;
+                        let mut s_bc = s_len as i32;
+                        let ple_emb_sub = if wide_ple_inline {
+                            let dst = bb.ple_emb_ptr(s_len);
+                            if let Some(eg) = self.engram_gpu.as_ref() {
+                                eg.launch_gather(
+                                    stream,
+                                    self.pdl,
+                                    false,
+                                    eg.d_b_trigrams.ptr + (s_off * 16) as u64,
+                                    s_len,
+                                    dst,
+                                )?;
+                            } else if let Some((emb_host, _)) = wp.host_staging.as_ref() {
+                                unsafe {
+                                    check_cu(
+                                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                            dst,
+                                            emb_host.host_ptr.add(s_off * Q38_D * 4).cast(),
+                                            s_len * Q38_D * 4,
+                                            stream,
+                                        ),
+                                        "HtoD(wide inline ple_emb)",
+                                    )?;
+                                }
+                            }
+                            dst
+                        } else {
+                            bb.ple_emb_ptr(b_count) + (s_off * Q38_D * 4) as u64
+                        };
+                        if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                            let xp_ple = self.pack_prefill_input_to(
+                                stream,
+                                ple_emb_sub,
+                                bb.ple_emb_pack_ptr(),
+                                s_len * Q38_D,
+                                0,
+                                0,
+                            )?;
+                            self.project_packed(
+                                stream,
+                                bb,
+                                ple.kv_proj.planes(),
+                                xp_ple,
+                                ple_kv_ptr,
+                                (Q38_HC_D + Q38_D, Q38_D, s_len),
+                                false,
+                            )?;
+                        } else {
+                            self.launch_dense_projection(
+                                stream,
+                                &ple.kv_proj,
+                                ple_emb_sub,
+                                ple_kv_ptr,
+                                s_len,
+                            )?;
+                        }
+                        let mut hc_sub = bb.d_b_hc.ptr + (s_off * Q38_HC_D * 4) as u64;
+                        let mut kv_b = ple_kv_ptr;
+                        if let Some(gk) = self.fns.gdn_wy.as_ref() {
+                            let slab_bytes = ((sub_cap * Q38_HC_D * 4 + 255) & !255) as u64;
+                            let mut gv_tmp = bb.ple_gv_tmp_ptr(s_len);
+                            let mut gvn_tmp = gv_tmp + slab_bytes;
+                            let mut p_prep = kargs![hc_sub, kv_b, nk, nq, nc, gv_tmp, gvn_tmp];
+                            self.launch_kern(
+                                stream,
+                                gk.ple_prep_wide,
+                                (4, s_u32),
+                                256,
+                                &mut p_prep,
+                                "q38_ple_prep_wide",
+                            )?;
+                            let mut p_conv =
+                                kargs![hc_sub, gv_tmp, gvn_tmp, cw, h9, next_h9, sub_pos_p, s_bc];
+                            self.launch_kern(
+                                stream,
+                                gk.ple_conv_wide,
+                                (40, s_u32.div_ceil(8)),
+                                256,
+                                &mut p_conv,
+                                "q38_ple_conv_wide",
+                            )?;
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        h9,
+                                        next_h9,
+                                        9 * Q38_HC_D * 4,
+                                        stream,
+                                    ),
+                                    "update wide PLE conv history",
+                                )?;
+                            }
+                        } else {
+                            let mut p_ple =
+                                kargs![hc_sub, kv_b, nk, nq, nc, cw, h9, sub_pos_p, s_bc];
+                            self.launch_kern(
+                                stream,
+                                self.fns.ple_inject_seq_b,
+                                (4, 1),
+                                256,
+                                &mut p_ple,
+                                "q38_ple_inject_seq_b",
+                            )?;
+                        }
+                        if s_off + s_len < b_count {
+                            let mut p_add = kargs![sub_pos_p, s_bc];
+                            self.launch_kern(
+                                stream,
+                                self.fns.add_pos,
+                                (1, 1),
+                                1,
+                                &mut p_add,
+                                "q38_add_pos",
+                            )?;
+                        }
+                    }
+                } else {
+                    let ple_emb = bb.ple_emb_ptr(b_count);
+                    if self.engram_gpu.is_some() {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
+                                "cuStreamWaitEvent(ple_ready batch)",
+                            )?;
+                        }
+                    }
+                    let ple_kv_ptr = bb.ple_kv_ptr();
+                    self.launch_dense_projection(
+                        stream,
+                        &ple.kv_proj,
+                        ple_emb,
+                        ple_kv_ptr,
+                        b_count,
+                    )?;
+                    let (mut hc_io, mut kv_b) = (bb.d_b_hc.ptr, ple_kv_ptr);
+                    let (mut nk, mut nq, mut nc, mut cw, mut h9, mut pos_p) = (
+                        ple.norm_key.ptr,
+                        ple.norm_query.ptr,
+                        ple.norm_conv.ptr,
+                        ple.conv_w4.ptr,
+                        ple.hist9.ptr,
+                        self.d_pos.ptr,
+                    );
+                    if is_small_verify {
+                        let mut p_ckpt: CUdeviceptr = ckpt
+                            .filter(|_| b_count >= 2)
+                            .map(|c| c.ple_hist9_rows.dev_ptr())
+                            .unwrap_or(0);
+                        let mut p_ple = kargs![hc_io, kv_b, nk, nq, nc, cw, h9, p_ckpt, pos_p, bc];
+                        self.launch_kern(
+                            stream,
+                            self.fns.ple_inject_ckpt_b8,
+                            (4, 1),
+                            256,
+                            &mut p_ple,
+                            "q38_ple_inject_ckpt_b8",
+                        )?;
+                    } else {
+                        let mut p_ple = kargs![hc_io, kv_b, nk, nq, nc, cw, h9, pos_p, bc];
+                        self.launch_kern(
+                            stream,
+                            self.fns.ple_inject_seq_b,
+                            (4, 1),
+                            256,
+                            &mut p_ple,
+                            "q38_ple_inject_seq_b",
                         )?;
                     }
                 }
-                self.launch_dense_projection(
-                    stream,
-                    &ple.kv_proj,
-                    bb.d_b_ple_emb.ptr,
-                    bb.d_b_ple_kv.ptr,
-                    b_count,
-                )?;
-                let (mut hc_io, mut kv_b) = (bb.d_b_hc.ptr, bb.d_b_ple_kv.ptr);
-                let (mut nk, mut nq, mut nc, mut cw, mut h9, mut pos_p) = (
-                    ple.norm_key.ptr,
-                    ple.norm_query.ptr,
-                    ple.norm_conv.ptr,
-                    ple.conv_w4.ptr,
-                    ple.hist9.ptr,
-                    self.d_pos.ptr,
-                );
-                if is_small_verify {
-                    let mut p_ckpt: CUdeviceptr = ckpt
-                        .filter(|_| b_count >= 2)
-                        .map(|c| c.ple_hist9_rows.dev_ptr())
-                        .unwrap_or(0);
-                    let mut p_ple = kargs![hc_io, kv_b, nk, nq, nc, cw, h9, p_ckpt, pos_p, bc];
-                    self.launch_kern(
-                        stream,
-                        self.fns.ple_inject_ckpt_b8,
-                        (4, 1),
-                        256,
-                        &mut p_ple,
-                        "q38_ple_inject_ckpt_b8",
-                    )?;
-                } else {
-                    let mut p_ple = kargs![hc_io, kv_b, nk, nq, nc, cw, h9, pos_p, bc];
-                    self.launch_kern(
-                        stream,
-                        self.fns.ple_inject_seq_b,
-                        (4, 1),
-                        256,
-                        &mut p_ple,
-                        "q38_ple_inject_seq_b",
-                    )?;
-                }
             }
 
+            let refresh_attn = l_idx == 0 || layer.ple.is_some();
             self.launch_hc_pre_batch(
                 stream,
                 &layer.attn_hc,
                 bb,
                 b_count,
-                l_idx == 0 || layer.ple.is_some(),
+                refresh_attn,
+                hc_prepacked && !refresh_attn,
             )?;
 
             match &layer.attn {
@@ -4744,64 +5573,77 @@ impl Qwen38GpuEngine {
                     conv_hist3,
                     state_f32,
                 } => {
-                    self.launch_dense_projection(
-                        stream,
-                        in_all,
-                        bb.d_b_mixed.ptr,
-                        bb.d_b_gdn_in.ptr,
-                        b_count,
-                    )?;
-                    let (mut gin, mut cw, mut ch3, mut qkv_c) = (
-                        bb.d_b_gdn_in.ptr,
-                        conv_w4.ptr,
-                        conv_hist3.ptr,
-                        bb.d_b_qkv_conv.ptr,
-                    );
-                    let (mut al, mut dtb, mut nw, mut sig_gate, mut st_p, mut gout) = (
-                        a_log.ptr,
-                        dt_bias.ptr,
-                        norm_w.ptr,
-                        self.use_gdn_sigmoid_gate,
-                        state_f32.ptr,
-                        bb.d_b_gdn_out.ptr,
-                    );
-                    if is_small_verify {
-                        let (mut c_ckpt, mut s_ckpt) = ckpt
-                            .filter(|_| b_count >= 2)
-                            .map(|c| {
-                                (
-                                    c.gdn_conv_rows[gdn_idx].dev_ptr(),
-                                    c.gdn_state_rows[gdn_idx].dev_ptr(),
-                                )
-                            })
-                            .unwrap_or((0, 0));
-                        let mut p_conv = kargs![gin, cw, ch3, c_ckpt, qkv_c, bc];
-                        self.launch_kern(
-                            stream,
-                            self.fns.gdn_conv_silu_ckpt_b8,
-                            (40, 1),
-                            256,
-                            &mut p_conv,
-                            "q38_gdn_conv_silu_ckpt_b8",
-                        )?;
-                        let mut p_rec =
-                            kargs![qkv_c, gin, al, dtb, nw, sig_gate, bc, st_p, s_ckpt, gout];
-                        self.launch_kern(
-                            stream,
-                            self.fns.gdn_recurrent_step_ckpt_b8,
-                            (48, 1),
-                            128,
-                            &mut p_rec,
-                            "q38_gdn_recurrent_step_ckpt_b8",
-                        )?;
-                    } else {
-                        if b_count > Q38_MAX_BATCH {
-                            let mut next = self.wide_prefill.as_ref().unwrap().conv_history.ptr;
-                            let mut args = kargs![gin, cw, ch3, qkv_c, next, bc];
+                    if bb.alias_wide && b_count > Q38_MAX_BATCH {
+                        let sub_cap = bb.wide_gdn_sub_cap();
+                        let gin_ptr = bb.gdn_in_ptr();
+                        let qkv_c_base = bb.qkv_conv_ptr(sub_cap);
+                        let next_ch3 = self.wide_prefill.as_ref().unwrap().conv_history.ptr;
+                        let use_wy_cfg =
+                            !std::env::var("LEANSONIC_NO_GDN_WY").is_ok_and(|v| v == "1");
+                        for s_off in (0..b_count).step_by(sub_cap) {
+                            let s_len = (b_count - s_off).min(sub_cap);
+                            let s_u32 = s_len as u32;
+                            let mut s_bc = s_len as i32;
+                            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS && self.fns.gdn_wy.is_some()
+                            {
+                                // `Q, K, V, Z` (`16,384` rows) in `581.8 TOP/s` Block-32 `INT8`;
+                                // `B[48], A[48]` recurrence decay/beta gates (`96` rows) in FP16!
+                                let (w, sc, bi) = in_all.planes();
+                                let bits: u64 = if bi == 0 { 8 } else { 4 };
+                                let elem_off = (16_384 * Q38_D) as u64;
+                                self.project_packed_i8_strided(
+                                    stream,
+                                    bb,
+                                    (w, sc, bi),
+                                    bb.mixed_i8_slice_ptrs(s_off),
+                                    gin_ptr,
+                                    (16_384, Q38_D, s_len),
+                                    16_480,
+                                )?;
+                                let xp_in =
+                                    bb.packed_mixed_ptr(b_count) + (s_off * Q38_D * 2) as u64;
+                                self.project_packed_strided(
+                                    stream,
+                                    bb,
+                                    (
+                                        w + elem_off * bits / 8,
+                                        sc + elem_off / 32 * 2,
+                                        if bi == 0 { 0 } else { bi + elem_off / 32 * 2 },
+                                    ),
+                                    xp_in,
+                                    gin_ptr + (16_384 * 4) as u64,
+                                    (96, Q38_D, s_len),
+                                    16_480,
+                                    false,
+                                )?;
+                            } else if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                                let xp_in =
+                                    bb.packed_mixed_ptr(b_count) + (s_off * Q38_D * 2) as u64;
+                                self.project_packed(
+                                    stream,
+                                    bb,
+                                    in_all.planes(),
+                                    xp_in,
+                                    gin_ptr,
+                                    (16_480, Q38_D, s_len),
+                                    false,
+                                )?;
+                            } else {
+                                self.launch_dense_projection(
+                                    stream,
+                                    in_all,
+                                    bb.mixed_ptr(b_count) + (s_off * Q38_D * 4) as u64,
+                                    gin_ptr,
+                                    s_len,
+                                )?;
+                            }
+                            let (mut gin, mut cw, mut ch3, mut qkv_c, mut next) =
+                                (gin_ptr, conv_w4.ptr, conv_hist3.ptr, qkv_c_base, next_ch3);
+                            let mut args = kargs![gin, cw, ch3, qkv_c, next, s_bc];
                             self.launch_kern(
                                 stream,
                                 self.fns.wide_conv.unwrap(),
-                                (40, b_u32.div_ceil(8)),
+                                (40, s_u32.div_ceil(8)),
                                 256,
                                 &mut args,
                                 "q38_gdn_conv_silu_wide",
@@ -4817,6 +5659,154 @@ impl Qwen38GpuEngine {
                                     "update wide GDN convolution history",
                                 )?;
                             }
+                            let use_wy = use_wy_cfg && s_len >= 16;
+                            let launched_wy =
+                                if let Some(gk) = self.fns.gdn_wy.as_ref().filter(|_| use_wy) {
+                                    self.launch_gdn_wy_prefill(
+                                        stream, gk, bb, s_len, gin_ptr, qkv_c_base, a_log, dt_bias,
+                                        norm_w, state_f32,
+                                    )?
+                                } else {
+                                    false
+                                };
+                            let mut gout = bb.gdn_out_ptr(s_len, launched_wy);
+                            if !launched_wy {
+                                let (mut al, mut dtb, mut nw, mut sig_gate, mut st_p) = (
+                                    a_log.ptr,
+                                    dt_bias.ptr,
+                                    norm_w.ptr,
+                                    self.use_gdn_sigmoid_gate,
+                                    state_f32.ptr,
+                                );
+                                let mut p_rec =
+                                    kargs![qkv_c, gin, al, dtb, nw, sig_gate, s_bc, st_p, gout];
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.gdn_recurrent_step_seq_b,
+                                    (48, 1),
+                                    128,
+                                    &mut p_rec,
+                                    "q38_gdn_recurrent_step_seq_b",
+                                )?;
+                            }
+                            let out_dst = bb.branch_out_ptr(b_count) + (s_off * Q38_D * 4) as u64;
+                            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS
+                                && self.fns.gdn_wy.is_some()
+                                && !std::env::var("LEANSONIC_NO_GDNOUT_I8").is_ok_and(|v| v == "1")
+                            {
+                                let gout_i8 = self.quant_prefill_i8_to(
+                                    stream,
+                                    gout,
+                                    0,
+                                    s_len,
+                                    6_144,
+                                    (s_len + 3) & !3,
+                                    bb.work_base_ptr(),
+                                )?;
+                                self.project_packed_i8(
+                                    stream,
+                                    bb,
+                                    out_proj.planes(),
+                                    gout_i8,
+                                    out_dst,
+                                    (Q38_D, 6_144, s_len),
+                                )?;
+                            } else if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                                let xp_out =
+                                    self.pack_prefill_input(stream, bb, gout, s_len * 6_144, 0, 0)?;
+                                self.project_packed(
+                                    stream,
+                                    bb,
+                                    out_proj.planes(),
+                                    xp_out,
+                                    out_dst,
+                                    (Q38_D, 6_144, s_len),
+                                    false,
+                                )?;
+                            } else {
+                                self.launch_dense_projection(
+                                    stream, out_proj, gout, out_dst, s_len,
+                                )?;
+                            }
+                        }
+                        gdn_idx += 1;
+                    } else {
+                        let gin_ptr = bb.gdn_in_ptr();
+                        self.launch_dense_projection(
+                            stream,
+                            in_all,
+                            bb.mixed_ptr(b_count),
+                            gin_ptr,
+                            b_count,
+                        )?;
+                        let (mut gin, mut cw, mut ch3, mut qkv_c) = (
+                            gin_ptr,
+                            conv_w4.ptr,
+                            conv_hist3.ptr,
+                            bb.qkv_conv_ptr(b_count),
+                        );
+                        let (mut al, mut dtb, mut nw, mut sig_gate, mut st_p) = (
+                            a_log.ptr,
+                            dt_bias.ptr,
+                            norm_w.ptr,
+                            self.use_gdn_sigmoid_gate,
+                            state_f32.ptr,
+                        );
+                        let gdn_out_dev_ptr = if is_small_verify {
+                            let mut gout = bb.gdn_out_ptr(b_count, false);
+                            let (mut c_ckpt, mut rep_ckpt) =
+                                if let Some(c) = ckpt.filter(|_| b_count >= 2) {
+                                    unsafe {
+                                        c.gdn_state_snap[gdn_idx].copy_from_dev_async(
+                                            &self.ctx,
+                                            state_f32.ptr,
+                                            state_f32.byte_len,
+                                            stream,
+                                            "snapshot verify gdn.state_f32",
+                                        )?;
+                                    }
+                                    (
+                                        c.gdn_conv_rows[gdn_idx].dev_ptr(),
+                                        c.gdn_replay_rows[gdn_idx].dev_ptr(),
+                                    )
+                                } else {
+                                    (0, 0)
+                                };
+                            let mut p_conv = kargs![gin, cw, ch3, c_ckpt, qkv_c, bc];
+                            self.launch_kern(
+                                stream,
+                                self.fns.gdn_conv_silu_ckpt_b8,
+                                (40, 1),
+                                256,
+                                &mut p_conv,
+                                "q38_gdn_conv_silu_ckpt_b8",
+                            )?;
+                            let mut p_rec =
+                                kargs![qkv_c, gin, al, dtb, nw, sig_gate, bc, st_p, rep_ckpt, gout];
+                            if let Some(gk) = &self.fns.gdn_wy {
+                                self.launch_kern(
+                                    stream,
+                                    gk.step_ckpt_r32,
+                                    (48, 1),
+                                    512,
+                                    &mut p_rec,
+                                    "q38_gdn_recurrent_step_ckpt_b8_r32",
+                                )?;
+                            } else {
+                                let mut zero_ckpt = 0u64;
+                                let mut p_rec_legacy = kargs![
+                                    qkv_c, gin, al, dtb, nw, sig_gate, bc, st_p, zero_ckpt, gout
+                                ];
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.gdn_recurrent_step_ckpt_b8,
+                                    (48, 1),
+                                    128,
+                                    &mut p_rec_legacy,
+                                    "q38_gdn_recurrent_step_ckpt_b8",
+                                )?;
+                            }
+                            gout
                         } else {
                             let mut p_conv = kargs![gin, cw, ch3, qkv_c, bc];
                             self.launch_kern(
@@ -4827,25 +5817,41 @@ impl Qwen38GpuEngine {
                                 &mut p_conv,
                                 "q38_gdn_conv_silu_seq_b",
                             )?;
-                        }
-                        let mut p_rec = kargs![qkv_c, gin, al, dtb, nw, sig_gate, bc, st_p, gout];
-                        self.launch_kern(
+                            let use_wy = b_count >= 16
+                                && !std::env::var("LEANSONIC_NO_GDN_WY").is_ok_and(|v| v == "1");
+                            let launched_wy =
+                                if let Some(gk) = self.fns.gdn_wy.as_ref().filter(|_| use_wy) {
+                                    self.launch_gdn_wy_prefill(
+                                        stream, gk, bb, b_count, gin_ptr, qkv_c, a_log, dt_bias,
+                                        norm_w, state_f32,
+                                    )?
+                                } else {
+                                    false
+                                };
+                            let mut gout = bb.gdn_out_ptr(b_count, launched_wy);
+                            if !launched_wy {
+                                let mut p_rec =
+                                    kargs![qkv_c, gin, al, dtb, nw, sig_gate, bc, st_p, gout];
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.gdn_recurrent_step_seq_b,
+                                    (48, 1),
+                                    128,
+                                    &mut p_rec,
+                                    "q38_gdn_recurrent_step_seq_b",
+                                )?;
+                            }
+                            gout
+                        };
+                        gdn_idx += 1;
+                        self.launch_dense_projection(
                             stream,
-                            self.fns.gdn_recurrent_step_seq_b,
-                            (48, 1),
-                            128,
-                            &mut p_rec,
-                            "q38_gdn_recurrent_step_seq_b",
+                            out_proj,
+                            gdn_out_dev_ptr,
+                            bb.branch_out_ptr(b_count),
+                            b_count,
                         )?;
                     }
-                    gdn_idx += 1;
-                    self.launch_dense_projection(
-                        stream,
-                        out_proj,
-                        bb.d_b_gdn_out.ptr,
-                        bb.d_b_branch_out.ptr,
-                        b_count,
-                    )?;
                 }
                 AttentionBranchGpu::Qsa {
                     qkv_idx,
@@ -4861,128 +5867,362 @@ impl Qwen38GpuEngine {
                     idx_raw_k_cache,
                     idx_block_k_cache,
                 } => {
-                    self.launch_dense_projection(
-                        stream,
-                        qkv_idx,
-                        bb.d_b_mixed.ptr,
-                        bb.d_b_gdn_in.ptr,
-                        b_count,
-                    )?;
-                    if let Some(qk) = &self.fns.qsa_fast {
-                        self.launch_qsa_batch_fast(
-                            stream,
-                            qk,
-                            bb,
-                            b_count,
-                            q_norm_w,
-                            k_norm_w,
-                            idx_q_norm_w,
-                            idx_k_norm_w,
-                            k_cache_fp16,
-                            v_cache_fp16,
-                            k_scales_f16.as_ref(),
-                            v_scales_f16.as_ref(),
-                            idx_raw_k_cache,
-                            idx_block_k_cache,
-                        )?;
-                    } else {
-                        let (mut qp, mut qnw, mut knw, mut iqnw, mut invf, mut pos_p) = (
-                            bb.d_b_gdn_in.ptr,
-                            q_norm_w.ptr,
-                            k_norm_w.ptr,
-                            idx_q_norm_w.ptr,
-                            self.inv_freq32.ptr,
-                            self.d_pos.ptr,
-                        );
-                        let (mut qrot, mut qgate, mut kc, mut vc, mut iq, mut irk) = (
-                            bb.d_b_q_rot.ptr,
-                            bb.d_b_q_gate.ptr,
-                            k_cache_fp16.ptr,
-                            v_cache_fp16.ptr,
-                            bb.d_b_idx_q.ptr,
-                            idx_raw_k_cache.ptr,
-                        );
-                        let mut p_prep =
-                            kargs![qp, qnw, knw, iqnw, invf, pos_p, qrot, qgate, kc, vc, iq, irk];
-                        self.launch_kern(
-                            stream,
-                            self.fns.qsa_prep_batch,
-                            (31, b_u32),
-                            256,
-                            &mut p_prep,
-                            "q38_qsa_prep_batch",
-                        )?;
-
-                        let (mut iknw, mut ibk) = (idx_k_norm_w.ptr, idx_block_k_cache.ptr);
-                        let mut p_blk = kargs![irk, iknw, invf, pos_p, ibk];
-                        self.launch_kern(
-                            stream,
-                            self.fns.qsa_build_blocks_batch,
-                            (b_u32, 1),
-                            128,
-                            &mut p_blk,
-                            "q38_qsa_build_blocks_batch",
-                        )?;
-
-                        let max_seq_in_chunk = self.host_pos + b_count;
-                        let max_blocks = (max_seq_in_chunk / 4) as u32;
-                        let mut mstride = bb.mask_stride as i32;
-                        let (mut sc_b, mut mask_b) = (bb.d_b_qsa_scores.ptr, bb.d_b_qsa_mask.ptr);
-                        if max_blocks > 512 {
-                            let grid_sb = max_blocks.div_ceil(8);
-                            let mut p_sc = kargs![iq, ibk, pos_p, mstride, sc_b];
-                            let mut p_sel = kargs![sc_b, pos_p, mstride, mask_b];
-                            self.launch_kern(
-                                stream,
-                                self.fns.qsa_score_blocks_batch,
-                                (grid_sb, b_u32),
-                                256,
-                                &mut p_sc,
-                                "q38_qsa_score_blocks_batch",
-                            )?;
-                            self.launch_kern(
-                                stream,
-                                self.fns.qsa_select_top512_batch,
-                                (1, b_u32),
-                                256,
-                                &mut p_sel,
-                                "q38_qsa_select_top512_batch",
+                    if bb.alias_wide && b_count > Q38_MAX_BATCH {
+                        let sub_cap = bb.wide_sub_cap();
+                        let mut sub_pos_p = self.wide_prefill.as_ref().unwrap().sub_pos.ptr;
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                    sub_pos_p,
+                                    self.d_pos.ptr,
+                                    4,
+                                    stream,
+                                ),
+                                "init wide QSA sub_pos",
                             )?;
                         }
-
-                        let mut aout = bb.d_b_gdn_out.ptr;
-                        let mut p_attn = kargs![qrot, qgate, kc, vc, mask_b, pos_p, mstride, aout];
-                        self.launch_kern(
+                        let qsa_proj_ptr = bb.gdn_in_ptr();
+                        for s_off in (0..b_count).step_by(sub_cap) {
+                            let s_len = (b_count - s_off).min(sub_cap);
+                            let s_u32 = s_len as u32;
+                            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS
+                                && self.fns.gdn_wy.is_some()
+                                && !std::env::var("LEANSONIC_NO_QSA_I8").is_ok_and(|v| v == "1")
+                            {
+                                // `Q + Q_gate + K + V` (`13,312` rows) in Group-64 `INT8`;
+                                // `idx_q + idx_k` (`640` rows) in FP16 for exact sparse block selection!
+                                let (w, sc, bi) = qkv_idx.planes();
+                                let bits: u64 = if bi == 0 { 8 } else { 4 };
+                                let elem_off = (13_312 * Q38_D) as u64;
+                                self.project_packed_i8_strided(
+                                    stream,
+                                    bb,
+                                    (w, sc, bi),
+                                    bb.mixed_i8_slice_ptrs(s_off),
+                                    qsa_proj_ptr,
+                                    (13_312, Q38_D, s_len),
+                                    13_952,
+                                )?;
+                                let xp_in =
+                                    bb.packed_mixed_ptr(b_count) + (s_off * Q38_D * 2) as u64;
+                                self.project_packed_strided(
+                                    stream,
+                                    bb,
+                                    (
+                                        w + elem_off * bits / 8,
+                                        sc + elem_off / 32 * 2,
+                                        if bi == 0 { 0 } else { bi + elem_off / 32 * 2 },
+                                    ),
+                                    xp_in,
+                                    qsa_proj_ptr + (13_312 * 4) as u64,
+                                    (640, Q38_D, s_len),
+                                    13_952,
+                                    false,
+                                )?;
+                            } else if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                                let xp_in =
+                                    bb.packed_mixed_ptr(b_count) + (s_off * Q38_D * 2) as u64;
+                                self.project_packed(
+                                    stream,
+                                    bb,
+                                    qkv_idx.planes(),
+                                    xp_in,
+                                    qsa_proj_ptr,
+                                    (13_952, Q38_D, s_len),
+                                    false,
+                                )?;
+                            } else {
+                                self.launch_dense_projection(
+                                    stream,
+                                    qkv_idx,
+                                    bb.mixed_ptr(b_count) + (s_off * Q38_D * 4) as u64,
+                                    qsa_proj_ptr,
+                                    s_len,
+                                )?;
+                            }
+                            if let Some(qk) = &self.fns.qsa_fast {
+                                self.launch_qsa_batch_fast(
+                                    stream,
+                                    qk,
+                                    bb,
+                                    s_len,
+                                    sub_pos_p,
+                                    self.host_pos + s_off,
+                                    q_norm_w,
+                                    k_norm_w,
+                                    idx_q_norm_w,
+                                    idx_k_norm_w,
+                                    k_cache_fp16,
+                                    v_cache_fp16,
+                                    k_scales_f16.as_ref(),
+                                    v_scales_f16.as_ref(),
+                                    idx_raw_k_cache,
+                                    idx_block_k_cache,
+                                )?;
+                            } else {
+                                let (mut qp, mut qnw, mut knw, mut iqnw, mut invf, mut pos_p) = (
+                                    qsa_proj_ptr,
+                                    q_norm_w.ptr,
+                                    k_norm_w.ptr,
+                                    idx_q_norm_w.ptr,
+                                    self.inv_freq32.ptr,
+                                    sub_pos_p,
+                                );
+                                let (mut qrot, mut qgate, mut iq, mut sc_b, mut mask_b) =
+                                    bb.qsa_ptrs(s_len);
+                                let (mut kc, mut vc, mut irk) =
+                                    (k_cache_fp16.ptr, v_cache_fp16.ptr, idx_raw_k_cache.ptr);
+                                let mut p_prep = kargs![
+                                    qp, qnw, knw, iqnw, invf, pos_p, qrot, qgate, kc, vc, iq, irk
+                                ];
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.qsa_prep_batch,
+                                    (31, s_u32),
+                                    256,
+                                    &mut p_prep,
+                                    "q38_qsa_prep_batch",
+                                )?;
+                                let (mut iknw, mut ibk) = (idx_k_norm_w.ptr, idx_block_k_cache.ptr);
+                                let mut p_blk = kargs![irk, iknw, invf, pos_p, ibk];
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.qsa_build_blocks_batch,
+                                    (s_u32, 1),
+                                    128,
+                                    &mut p_blk,
+                                    "q38_qsa_build_blocks_batch",
+                                )?;
+                                let max_seq_in_chunk = self.host_pos + s_off + s_len;
+                                let max_blocks = (max_seq_in_chunk / 4) as u32;
+                                let mut mstride = bb.mask_stride as i32;
+                                if max_blocks > 512 {
+                                    let grid_sb = max_blocks.div_ceil(8);
+                                    let mut p_sc = kargs![iq, ibk, pos_p, mstride, sc_b];
+                                    let mut p_sel = kargs![sc_b, pos_p, mstride, mask_b];
+                                    self.launch_kern(
+                                        stream,
+                                        self.fns.qsa_score_blocks_batch,
+                                        (grid_sb, s_u32),
+                                        256,
+                                        &mut p_sc,
+                                        "q38_qsa_score_blocks_batch",
+                                    )?;
+                                    self.launch_kern(
+                                        stream,
+                                        self.fns.qsa_select_top512_batch,
+                                        (1, s_u32),
+                                        256,
+                                        &mut p_sel,
+                                        "q38_qsa_select_top512_batch",
+                                    )?;
+                                }
+                                let mut aout = bb.qsa_out_ptr();
+                                let mut p_attn =
+                                    kargs![qrot, qgate, kc, vc, mask_b, pos_p, mstride, aout];
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.qsa_attn_batch,
+                                    (24, s_u32),
+                                    256,
+                                    &mut p_attn,
+                                    "q38_qsa_attn_batch",
+                                )?;
+                            }
+                            let aout_ptr = bb.qsa_out_ptr();
+                            let out_dst = bb.branch_out_ptr(b_count) + (s_off * Q38_D * 4) as u64;
+                            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS
+                                && self.fns.gdn_wy.is_some()
+                                && !std::env::var("LEANSONIC_NO_OPROJ_I8").is_ok_and(|v| v == "1")
+                            {
+                                let aout_i8 = self.quant_prefill_i8_to(
+                                    stream,
+                                    aout_ptr,
+                                    0,
+                                    s_len,
+                                    6_144,
+                                    (s_len + 3) & !3,
+                                    bb.work_base_ptr(),
+                                )?;
+                                self.project_packed_i8(
+                                    stream,
+                                    bb,
+                                    o_proj.planes(),
+                                    aout_i8,
+                                    out_dst,
+                                    (Q38_D, 6_144, s_len),
+                                )?;
+                            } else if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                                let xp_o = self.pack_prefill_input(
+                                    stream,
+                                    bb,
+                                    aout_ptr,
+                                    s_len * 6_144,
+                                    0,
+                                    0,
+                                )?;
+                                self.project_packed(
+                                    stream,
+                                    bb,
+                                    o_proj.planes(),
+                                    xp_o,
+                                    out_dst,
+                                    (Q38_D, 6_144, s_len),
+                                    false,
+                                )?;
+                            } else {
+                                self.launch_dense_projection(
+                                    stream, o_proj, aout_ptr, out_dst, s_len,
+                                )?;
+                            }
+                            if s_off + s_len < b_count {
+                                let mut s_bc = s_len as i32;
+                                let mut p_add = kargs![sub_pos_p, s_bc];
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.add_pos,
+                                    (1, 1),
+                                    1,
+                                    &mut p_add,
+                                    "q38_add_pos",
+                                )?;
+                            }
+                        }
+                    } else {
+                        let qsa_proj_ptr = bb.gdn_in_ptr();
+                        self.launch_dense_projection(
                             stream,
-                            self.fns.qsa_attn_batch,
-                            (24, b_u32),
-                            256,
-                            &mut p_attn,
-                            "q38_qsa_attn_batch",
+                            qkv_idx,
+                            bb.mixed_ptr(b_count),
+                            qsa_proj_ptr,
+                            b_count,
+                        )?;
+                        if let Some(qk) = &self.fns.qsa_fast {
+                            self.launch_qsa_batch_fast(
+                                stream,
+                                qk,
+                                bb,
+                                b_count,
+                                self.d_pos.ptr,
+                                self.host_pos,
+                                q_norm_w,
+                                k_norm_w,
+                                idx_q_norm_w,
+                                idx_k_norm_w,
+                                k_cache_fp16,
+                                v_cache_fp16,
+                                k_scales_f16.as_ref(),
+                                v_scales_f16.as_ref(),
+                                idx_raw_k_cache,
+                                idx_block_k_cache,
+                            )?;
+                        } else {
+                            let (mut qp, mut qnw, mut knw, mut iqnw, mut invf, mut pos_p) = (
+                                qsa_proj_ptr,
+                                q_norm_w.ptr,
+                                k_norm_w.ptr,
+                                idx_q_norm_w.ptr,
+                                self.inv_freq32.ptr,
+                                self.d_pos.ptr,
+                            );
+                            let (mut qrot, mut qgate, mut kc, mut vc, mut iq, mut irk) = (
+                                bb.d_b_q_rot.ptr,
+                                bb.d_b_q_gate.ptr,
+                                k_cache_fp16.ptr,
+                                v_cache_fp16.ptr,
+                                bb.d_b_idx_q.ptr,
+                                idx_raw_k_cache.ptr,
+                            );
+                            let mut p_prep = kargs![
+                                qp, qnw, knw, iqnw, invf, pos_p, qrot, qgate, kc, vc, iq, irk
+                            ];
+                            self.launch_kern(
+                                stream,
+                                self.fns.qsa_prep_batch,
+                                (31, b_u32),
+                                256,
+                                &mut p_prep,
+                                "q38_qsa_prep_batch",
+                            )?;
+
+                            let (mut iknw, mut ibk) = (idx_k_norm_w.ptr, idx_block_k_cache.ptr);
+                            let mut p_blk = kargs![irk, iknw, invf, pos_p, ibk];
+                            self.launch_kern(
+                                stream,
+                                self.fns.qsa_build_blocks_batch,
+                                (b_u32, 1),
+                                128,
+                                &mut p_blk,
+                                "q38_qsa_build_blocks_batch",
+                            )?;
+
+                            let max_seq_in_chunk = self.host_pos + b_count;
+                            let max_blocks = (max_seq_in_chunk / 4) as u32;
+                            let mut mstride = bb.mask_stride as i32;
+                            let (mut sc_b, mut mask_b) =
+                                (bb.d_b_qsa_scores.ptr, bb.d_b_qsa_mask.ptr);
+                            if max_blocks > 512 {
+                                let grid_sb = max_blocks.div_ceil(8);
+                                let mut p_sc = kargs![iq, ibk, pos_p, mstride, sc_b];
+                                let mut p_sel = kargs![sc_b, pos_p, mstride, mask_b];
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.qsa_score_blocks_batch,
+                                    (grid_sb, b_u32),
+                                    256,
+                                    &mut p_sc,
+                                    "q38_qsa_score_blocks_batch",
+                                )?;
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.qsa_select_top512_batch,
+                                    (1, b_u32),
+                                    256,
+                                    &mut p_sel,
+                                    "q38_qsa_select_top512_batch",
+                                )?;
+                            }
+
+                            let mut aout = bb.qsa_out_ptr();
+                            let mut p_attn =
+                                kargs![qrot, qgate, kc, vc, mask_b, pos_p, mstride, aout];
+                            self.launch_kern(
+                                stream,
+                                self.fns.qsa_attn_batch,
+                                (24, b_u32),
+                                256,
+                                &mut p_attn,
+                                "q38_qsa_attn_batch",
+                            )?;
+                        }
+                        self.launch_dense_projection(
+                            stream,
+                            o_proj,
+                            bb.qsa_out_ptr(),
+                            bb.branch_out_ptr(b_count),
+                            b_count,
                         )?;
                     }
-                    self.launch_dense_projection(
-                        stream,
-                        o_proj,
-                        bb.d_b_gdn_out.ptr,
-                        bb.d_b_branch_out.ptr,
-                        b_count,
-                    )?;
                 }
             }
 
-            self.launch_hc_post_batch(stream, bb, b_count)?;
-            self.launch_hc_pre_batch(stream, &layer.mlp_hc, bb, b_count, false)?;
+            let mlp_packed =
+                self.launch_hc_post_batch(stream, bb, b_count, Some(layer.mlp_hc.hc_norm.ptr))?;
+            self.launch_hc_pre_batch(stream, &layer.mlp_hc, bb, b_count, false, mlp_packed)?;
 
             let (mut rw, mut mx, mut rlog, mut sids, mut swts) = (
                 layer.router_bf16.ptr,
-                bb.d_b_mixed.ptr,
-                bb.d_b_router_logits.ptr,
+                bb.mixed_ptr(b_count),
+                bb.router_logits_ptr(),
                 bb.d_b_sel_ids10.ptr,
                 bb.d_b_sel_wts11.ptr,
             );
             if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
-                let xp = self.pack_prefill_input(stream, bb, mx, b_count * Q38_D, 0, 0)?;
+                let xp = if bb.has_packed_mixed() {
+                    bb.packed_mixed_ptr(b_count)
+                } else {
+                    self.pack_prefill_input(stream, bb, mx, b_count * Q38_D, 0, 0)?
+                };
                 self.project_packed(
                     stream,
                     bb,
@@ -5044,39 +6284,91 @@ impl Qwen38GpuEngine {
             let mut dn_bases = z24_bases.down_packed_m1;
             let (mut sh_gu_w, mut sh_gu_sc, mut sh_gu_bi) = layer.sh_gu_gate.planes();
             let (mut sh_dw, mut sh_dsc, mut sh_dbi) = layer.sh_down.planes();
-            let (mut act11, mut mout) = (bb.d_b_moe_act11.ptr, bb.d_b_branch_out.ptr);
+            let (mut act11, mut mout) = (bb.moe_act11_ptr(), bb.branch_out_ptr(b_count));
 
             if is_small_verify {
-                let mut p_up = kargs![
-                    gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc, sh_gu_bi,
-                    mx, sids, swts, act11
-                ];
-                self.launch_kern(
-                    stream,
-                    self.fns.moe_up_swiglu11_z24_bn,
-                    (160, 11 * b_u32),
-                    256,
-                    &mut p_up,
-                    "q38_moe_up_swiglu11_z24_bn",
-                )?;
+                if let Some(gk) = self.fns.gdn_wy.as_ref().filter(|_| b_count >= 2) {
+                    let (mut eoff, mut epairs, mut eact, mut dpart) = (
+                        bb.d_b_exp_offsets.ptr,
+                        bb.d_b_exp_pairs.ptr,
+                        bb.active_experts_ptr(),
+                        bb.d_b_down_part.ptr,
+                    );
+                    let grid_act_y = 10 * b_u32 + 1;
+                    let mut p_plan = kargs![sids, bc, eoff, epairs, eact];
+                    self.launch_kern(
+                        stream,
+                        gk.moe_build_active_b8,
+                        (1, 1),
+                        512,
+                        &mut p_plan,
+                        "q38_moe_build_active_b8",
+                    )?;
 
-                let mut p_dn = kargs![
-                    dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, act11, sids, swts, mout
-                ];
-                self.launch_kern(
-                    stream,
-                    self.fns.moe_down_combine11_z24_bn,
-                    (80, b_u32),
-                    256,
-                    &mut p_dn,
-                    "q38_moe_down_combine11_z24_bn",
-                )?;
+                    let mut p_up = kargs![
+                        gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc,
+                        sh_gu_bi, mx, eoff, epairs, eact, bc, swts, act11
+                    ];
+                    self.launch_kern(
+                        stream,
+                        gk.moe_verify_up81,
+                        (80, grid_act_y),
+                        512,
+                        &mut p_up,
+                        "q38_moe_verify_grouped_z24_up81",
+                    )?;
+
+                    let mut p_dn = kargs![
+                        dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, act11, eoff, epairs,
+                        eact, swts, bc, dpart
+                    ];
+                    self.launch_kern(
+                        stream,
+                        gk.moe_verify_down81,
+                        (40, grid_act_y),
+                        256,
+                        &mut p_dn,
+                        "q38_moe_verify_grouped_z24_down81",
+                    )?;
+
+                    let mut p_cmb = kargs![dpart, mout];
+                    self.launch_kern(
+                        stream,
+                        self.fns.moe_combine11_batch,
+                        (10, b_u32),
+                        256,
+                        &mut p_cmb,
+                        "q38_moe_combine11_batch",
+                    )?;
+                } else {
+                    let mut p_up = kargs![
+                        gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc,
+                        sh_gu_bi, mx, sids, swts, act11
+                    ];
+                    self.launch_kern(
+                        stream,
+                        self.fns.moe_up_swiglu11_z24_bn,
+                        (160, 11 * b_u32),
+                        256,
+                        &mut p_up,
+                        "q38_moe_up_swiglu11_z24_bn",
+                    )?;
+
+                    let mut p_dn = kargs![
+                        dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, act11, sids, swts,
+                        mout
+                    ];
+                    self.launch_kern(
+                        stream,
+                        self.fns.moe_down_combine11_z24_bn,
+                        (80, b_u32),
+                        256,
+                        &mut p_dn,
+                        "q38_moe_down_combine11_z24_bn",
+                    )?;
+                }
             } else {
-                let (mut eoff, mut epairs, mut dpart) = (
-                    bb.d_b_exp_offsets.ptr,
-                    bb.d_b_exp_pairs.ptr,
-                    bb.d_b_down_part.ptr,
-                );
+                let (mut eoff, mut epairs) = (bb.d_b_exp_offsets.ptr, bb.d_b_exp_pairs.ptr);
                 let mut p_plan = kargs![sids, bc, eoff, epairs];
                 self.launch_kern(
                     stream,
@@ -5091,74 +6383,295 @@ impl Qwen38GpuEngine {
                     "q38_moe_build_plan_b64",
                 )?;
 
-                let mut up_input = self.prefill_moe_input(stream, bb, mx, b_count, Q38_D)?;
-                let mut p_up = kargs![
-                    gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc, sh_gu_bi,
-                    up_input, eoff, epairs, bc, swts, act11
-                ];
-                if let Some(tc) = self.fns.prefill_up.filter(|_| b_count > Q38_MAX_BATCH) {
-                    self.launch_kern(
-                        stream,
-                        tc,
-                        (20, 512 + b_u32.div_ceil(16)),
-                        128,
-                        &mut p_up,
-                        "q38_moe_prefill_tc_z24_up",
-                    )?;
-                } else {
-                    self.launch_kern(
-                        stream,
-                        self.fns.moe_up_grouped_z24,
-                        (80, 513),
-                        512,
-                        &mut p_up,
-                        "q38_moe_up_grouped_z24",
-                    )?;
-                }
+                if let Some(gk) = self.fns.gdn_wy.as_ref().filter(|_| b_count > Q38_MAX_BATCH) {
+                    let mut xp_mixed =
+                        if b_count >= prefill::WEIGHT_TILE_MIN_ROWS && bb.has_packed_mixed() {
+                            bb.packed_mixed_ptr(b_count)
+                        } else {
+                            self.pack_prefill_input_to(
+                                stream,
+                                mx,
+                                bb.packed_mixed_ptr(b_count),
+                                b_count * Q38_D,
+                                0,
+                                0,
+                            )?
+                        };
 
-                let mut down_input = self.prefill_moe_input(
-                    stream,
-                    bb,
-                    act11,
-                    b_count,
-                    (Q38_TOP_K + 1) * Q38_MOE_FF,
-                )?;
-                let mut p_dn = kargs![
-                    dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, down_input, eoff, epairs,
-                    swts, bc, dpart
-                ];
-                if let Some(tc) = self.fns.prefill_down.filter(|_| b_count > Q38_MAX_BATCH) {
+                    // 1. Dense shared expert (`sh_gu_gate` + SwiGLU/scalar + `sh_down` -> `mout`)
+                    let mut sh_gu_out = bb.sh_gu_out_ptr(b_count);
+                    if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                        self.project_packed_i8(
+                            stream,
+                            bb,
+                            (sh_gu_w, sh_gu_sc, sh_gu_bi),
+                            bb.mixed_i8_slice_ptrs(0),
+                            sh_gu_out,
+                            (2 * Q38_MOE_FF + 1, Q38_D, b_count),
+                        )?;
+                    } else {
+                        self.project_packed(
+                            stream,
+                            bb,
+                            (sh_gu_w, sh_gu_sc, sh_gu_bi),
+                            xp_mixed,
+                            sh_gu_out,
+                            (2 * Q38_MOE_FF + 1, Q38_D, b_count),
+                            false,
+                        )?;
+                    }
+                    let mut sh_act_fp16 = bb.sh_act_fp16_ptr();
+                    let mut p_sh_sw = kargs![sh_gu_out, bc, sh_act_fp16, swts];
                     self.launch_kern(
                         stream,
-                        tc,
-                        (80, 512 + b_u32.div_ceil(16)),
-                        128,
-                        &mut p_dn,
-                        "q38_moe_prefill_tc_z24_down",
-                    )?;
-                } else {
-                    self.launch_kern(
-                        stream,
-                        self.fns.moe_down_grouped_z24,
-                        (40, 513),
+                        gk.moe_sh_swiglu_pack,
+                        ((b_u32 * 320).div_ceil(256), 1),
                         256,
-                        &mut p_dn,
-                        "q38_moe_down_grouped_z24",
+                        &mut p_sh_sw,
+                        "q38_moe_sh_swiglu_pack",
+                    )?;
+                    if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                        let sh_i8_pair = self.quant_prefill_i8_to(
+                            stream,
+                            0,
+                            sh_act_fp16,
+                            b_count,
+                            Q38_MOE_FF,
+                            (b_count + 3) & !3,
+                            bb.work_base_ptr(),
+                        )?;
+                        self.project_packed_i8(
+                            stream,
+                            bb,
+                            (sh_dw, sh_dsc, sh_dbi),
+                            sh_i8_pair,
+                            mout,
+                            (Q38_D, Q38_MOE_FF, b_count),
+                        )?;
+                    } else {
+                        self.project_packed(
+                            stream,
+                            bb,
+                            (sh_dw, sh_dsc, sh_dbi),
+                            sh_act_fp16,
+                            mout,
+                            (Q38_D, Q38_MOE_FF, b_count),
+                            false,
+                        )?;
+                    }
+
+                    // 2. Routed experts (`INT8 x Z24` `Block 512` `16-warp_n` `N=128, Tile=112` at `b >= 1024`, `tile64` for `b <= 512`)
+                    let moe_i8_min_rows = std::env::var("LEANSONIC_MOE_I8_MIN_ROWS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1024);
+                    let use_i8_tile96 = b_count >= moe_i8_min_rows
+                        && !std::env::var("LEANSONIC_NO_MOE_I8").is_ok_and(|v| v == "1");
+                    let mut tile_tokens: i32 = if use_i8_tile96 { 112 } else { 64 };
+                    let mut tiles_ptr = bb.wide_tiles_ptr();
+                    let mut max_tiles = (512 + (10 * b_u32).div_ceil(tile_tokens as u32)) as i32;
+                    let mut p_tiles = kargs![eoff, tile_tokens, max_tiles, tiles_ptr];
+                    self.launch_kern(
+                        stream,
+                        gk.moe_build_tiles_wide,
+                        (1, 1),
+                        512,
+                        &mut p_tiles,
+                        "q38_moe_build_tiles_wide",
+                    )?;
+
+                    if use_i8_tile96 {
+                        let (mut x_i8, mut x_sc, mut x_sc_st) = bb.mixed_i8_slice_ptrs(0);
+                        let (mut act10_i8, mut act10_sc, mut dpart10) = bb.moe_routed_i8_ptrs();
+                        let mut p_up = kargs![
+                            gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, x_i8, x_sc, x_sc_st,
+                            tiles_ptr, epairs, act10_i8, act10_sc
+                        ];
+                        self.launch_kern_smem(
+                            stream,
+                            gk.moe_prefill_i8_up_tile96,
+                            (5, max_tiles as u32),
+                            512,
+                            50_944,
+                            &mut p_up,
+                            "q38_moe_prefill_i8_z24_up_tile96",
+                        )?;
+
+                        // Quarter (`640` cols = `50 MiB` FP16 inside `96 MiB` L2 at `b=4096`) or half (`1,280` cols) slices
+                        let n_slices: i32 = std::env::var("LEANSONIC_MOE_DOWN_SLICES")
+                            .ok()
+                            .and_then(|v| v.parse::<i32>().ok())
+                            .filter(|&n| n == 2 || n == 4)
+                            .unwrap_or(if b_count >= 2048 { 4 } else { 2 });
+                        let mut slice_stride = (Q38_D as i32) / n_slices;
+                        let mut slice_cols4 = slice_stride / 4;
+                        let blk128_per_slice = slice_stride / 128;
+                        for sl in 0..n_slices {
+                            let mut col_blk128_off = sl * blk128_per_slice;
+                            let mut col4_off = sl * slice_cols4;
+                            let mut p_dn = kargs![
+                                dw_p,
+                                dlo_p,
+                                dhi_p,
+                                dn_bases,
+                                act10_i8,
+                                act10_sc,
+                                tiles_ptr,
+                                epairs,
+                                swts,
+                                col_blk128_off,
+                                slice_stride,
+                                dpart10
+                            ];
+                            self.launch_kern(
+                                stream,
+                                gk.moe_prefill_i8_down_tile96,
+                                (blk128_per_slice as u32, max_tiles as u32),
+                                512,
+                                &mut p_dn,
+                                "q38_moe_prefill_i8_z24_down_tile96",
+                            )?;
+
+                            let mut p_cmb = kargs![dpart10, swts, mout, col4_off, slice_cols4];
+                            self.launch_kern(
+                                stream,
+                                gk.moe_combine10_sh,
+                                ((slice_cols4 as u32).div_ceil(256), b_u32),
+                                256,
+                                &mut p_cmb,
+                                "q38_moe_combine10_sh_batch",
+                            )?;
+                        }
+                    } else {
+                        let mut act10_fp16 = bb.moe_act11_ptr();
+                        let mut p_up = kargs![
+                            gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, xp_mixed, tiles_ptr,
+                            epairs, act10_fp16
+                        ];
+                        self.launch_kern(
+                            stream,
+                            gk.moe_prefill_up_tile64,
+                            (20, max_tiles as u32),
+                            128,
+                            &mut p_up,
+                            "q38_moe_prefill_tc_z24_up_tile64",
+                        )?;
+
+                        let mut dpart10 = bb.down_part10_ptr(b_count);
+                        let mut half_stride = (Q38_D / 2) as i32;
+                        let mut half_cols4 = (Q38_D / 8) as i32;
+                        for half in 0..2i32 {
+                            let mut col_blk_off = half * 40;
+                            let mut col4_off = half * half_cols4;
+                            let mut p_dn = kargs![
+                                dw_p,
+                                dlo_p,
+                                dhi_p,
+                                dn_bases,
+                                act10_fp16,
+                                tiles_ptr,
+                                epairs,
+                                swts,
+                                col_blk_off,
+                                half_stride,
+                                dpart10
+                            ];
+                            self.launch_kern(
+                                stream,
+                                gk.moe_prefill_down_tile64,
+                                (40, max_tiles as u32),
+                                128,
+                                &mut p_dn,
+                                "q38_moe_prefill_tc_z24_down_tile64",
+                            )?;
+
+                            let mut p_cmb = kargs![dpart10, swts, mout, col4_off, half_cols4];
+                            self.launch_kern(
+                                stream,
+                                gk.moe_combine10_sh,
+                                (2, b_u32),
+                                256,
+                                &mut p_cmb,
+                                "q38_moe_combine10_sh_batch",
+                            )?;
+                        }
+                    }
+                } else {
+                    let mut dpart = bb.d_b_down_part.ptr;
+                    let mut up_input = self.prefill_moe_input(stream, bb, mx, b_count, Q38_D)?;
+                    let mut p_up = kargs![
+                        gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc,
+                        sh_gu_bi, up_input, eoff, epairs, bc, swts, act11
+                    ];
+                    if let Some(tc) = self.fns.prefill_up.filter(|_| b_count > Q38_MAX_BATCH) {
+                        self.launch_kern(
+                            stream,
+                            tc,
+                            (20, 512 + b_u32.div_ceil(16)),
+                            128,
+                            &mut p_up,
+                            "q38_moe_prefill_tc_z24_up",
+                        )?;
+                    } else {
+                        self.launch_kern(
+                            stream,
+                            self.fns.moe_up_grouped_z24,
+                            (80, 513),
+                            512,
+                            &mut p_up,
+                            "q38_moe_up_grouped_z24",
+                        )?;
+                    }
+
+                    let mut down_input = self.prefill_moe_input(
+                        stream,
+                        bb,
+                        act11,
+                        b_count,
+                        (Q38_TOP_K + 1) * Q38_MOE_FF,
+                    )?;
+                    let mut p_dn = kargs![
+                        dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, down_input, eoff,
+                        epairs, swts, bc, dpart
+                    ];
+                    if let Some(tc) = self.fns.prefill_down.filter(|_| b_count > Q38_MAX_BATCH) {
+                        self.launch_kern(
+                            stream,
+                            tc,
+                            (80, 512 + b_u32.div_ceil(16)),
+                            128,
+                            &mut p_dn,
+                            "q38_moe_prefill_tc_z24_down",
+                        )?;
+                    } else {
+                        self.launch_kern(
+                            stream,
+                            self.fns.moe_down_grouped_z24,
+                            (40, 513),
+                            256,
+                            &mut p_dn,
+                            "q38_moe_down_grouped_z24",
+                        )?;
+                    }
+
+                    let mut p_cmb = kargs![dpart, mout];
+                    self.launch_kern(
+                        stream,
+                        self.fns.moe_combine11_batch,
+                        (10, b_u32),
+                        256,
+                        &mut p_cmb,
+                        "q38_moe_combine11_batch",
                     )?;
                 }
-
-                let mut p_cmb = kargs![dpart, mout];
-                self.launch_kern(
-                    stream,
-                    self.fns.moe_combine11_batch,
-                    (10, b_u32),
-                    256,
-                    &mut p_cmb,
-                    "q38_moe_combine11_batch",
-                )?;
             }
 
-            self.launch_hc_post_batch(stream, bb, b_count)?;
+            let next_attn_gamma = self
+                .layers
+                .get(l_idx + 1)
+                .filter(|nl| nl.ple.is_none())
+                .map(|nl| nl.attn_hc.hc_norm.ptr);
+            hc_prepacked = self.launch_hc_post_batch(stream, bb, b_count, next_attn_gamma)?;
         }
         Ok(())
     }
@@ -5276,15 +6789,17 @@ impl Qwen38GpuEngine {
             }
             let bb = self.prefill_batch_buffers(wide);
             unsafe {
-                check_cu(
-                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                        bb.d_b_ple_emb.ptr,
-                        embedding_host.cast(),
-                        b_count * Q38_D * 4,
-                        stream,
-                    ),
-                    "HtoD(d_b_ple_emb)",
-                )?;
+                if bb.d_b_ple_emb.byte_len > 0 {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            bb.d_b_ple_emb.ptr,
+                            embedding_host.cast(),
+                            b_count * Q38_D * 4,
+                            stream,
+                        ),
+                        "HtoD(d_b_ple_emb)",
+                    )?;
+                }
                 if wide {
                     check_cu(
                         (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -5316,6 +6831,26 @@ impl Qwen38GpuEngine {
                 ckpt.last_pos0 = pos0;
                 ckpt.last_b_count = b_count;
                 ckpt.ple_tails_after_row = tails;
+            }
+            if b_count <= Q38_MAX_VERIFY_BATCH {
+                if let Some(g) = &self.verify_graphs[b_count] {
+                    g.replay()?;
+                    self.ctx.sync_compute()?;
+                    let bb = self.batch_bufs.as_ref().unwrap();
+                    let mut raw_ids = vec![0i32; b_count];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoH_v2)(
+                                raw_ids.as_mut_ptr().cast(),
+                                bb.d_b_token_out.ptr,
+                                b_count * 4,
+                            ),
+                            "DtoH(d_b_token_out)",
+                        )?;
+                    }
+                    self.host_pos += b_count;
+                    return Ok(raw_ids.into_iter().map(|v| v as u32).collect());
+                }
             }
         }
 
@@ -5401,29 +6936,7 @@ impl Qwen38GpuEngine {
                 out_ids.push(out_i32 as u32);
             }
             BatchLogitMode::AllVerifyLogits => {
-                self.launch_hc_pre_batch(stream, &self.final_hc, bb, b_count, true)?;
-                self.launch_dense_projection(
-                    stream,
-                    &self.lm_head,
-                    bb.d_b_mixed.ptr,
-                    bb.d_b_logits.ptr,
-                    b_count,
-                )?;
-                let (mut log_p, mut out_p, mut pos_p, mut bc) = (
-                    bb.d_b_logits.ptr,
-                    bb.d_b_token_out.ptr,
-                    self.d_pos.ptr,
-                    b_count as i32,
-                );
-                let mut p_arg = kargs![log_p, out_p, pos_p, bc];
-                self.launch_kern(
-                    stream,
-                    self.fns.argmax_fast_batch,
-                    (b_count as u32, 1),
-                    1024,
-                    &mut p_arg,
-                    "q38_argmax_fast_batch",
-                )?;
+                self.enqueue_verify_logits_tail(stream, bb, b_count)?;
                 self.ctx.sync_compute()?;
                 let mut raw_ids = vec![0i32; b_count];
                 unsafe {
@@ -5442,6 +6955,37 @@ impl Qwen38GpuEngine {
 
         self.host_pos += b_count;
         Ok(out_ids)
+    }
+
+    fn enqueue_verify_logits_tail(
+        &self,
+        stream: CUstream,
+        bb: &Qwen38BatchBuffers,
+        b_count: usize,
+    ) -> Result<(), String> {
+        self.launch_hc_pre_batch(stream, &self.final_hc, bb, b_count, true, false)?;
+        self.launch_dense_projection(
+            stream,
+            &self.lm_head,
+            bb.mixed_ptr(b_count),
+            bb.d_b_logits.ptr,
+            b_count,
+        )?;
+        let (mut log_p, mut out_p, mut pos_p, mut bc) = (
+            bb.d_b_logits.ptr,
+            bb.d_b_token_out.ptr,
+            self.d_pos.ptr,
+            b_count as i32,
+        );
+        let mut p_arg = kargs![log_p, out_p, pos_p, bc];
+        self.launch_kern(
+            stream,
+            self.fns.argmax_fast_batch,
+            (b_count as u32, 1),
+            1024,
+            &mut p_arg,
+            "q38_argmax_fast_batch",
+        )
     }
 
     fn forward_token_internal(&mut self, tok: u32, compute_logits: bool) -> Result<u32, String> {
@@ -5888,6 +7432,18 @@ mod tests {
             block: u32,
             args: &mut [*mut c_void],
         ) -> Result<(), String> {
+            run_smem(ctx, m, name, grid, block, 0, args)
+        }
+
+        fn run_smem(
+            ctx: &Arc<CudaContextHandle>,
+            m: CUmodule,
+            name: &str,
+            grid: (u32, u32),
+            block: u32,
+            smem: u32,
+            args: &mut [*mut c_void],
+        ) -> Result<(), String> {
             if only().is_some_and(|k| k != name) {
                 return Ok(());
             }
@@ -5895,6 +7451,12 @@ mod tests {
             let mut f: CUfunction = core::ptr::null_mut();
             unsafe {
                 check_cu((ctx.api.cuModuleGetFunction)(&mut f, m, c.as_ptr()), name)?;
+                if smem > 0 {
+                    check_cu(
+                        (ctx.api.cuFuncSetAttribute)(f, 8, smem as core::ffi::c_int),
+                        name,
+                    )?;
+                }
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
                         f,
@@ -5904,7 +7466,7 @@ mod tests {
                         block,
                         1,
                         1,
-                        0,
+                        smem,
                         ctx.compute_stream,
                         args.as_mut_ptr(),
                         core::ptr::null_mut(),
@@ -6046,6 +7608,7 @@ mod tests {
 
         include!("qwen38_prefill_exact.rs");
         include!("qwen38_qsa_exact.rs");
+        include!("qwen38_gdn_wy_exact.rs");
 
         fn cases(short: bool) -> Result<(), String> {
             let ctx = CudaContextHandle::init(0)?;
@@ -6057,6 +7620,10 @@ mod tests {
             }
             qsa_fast_cases(ctx, m, short)?;
             if only().is_some_and(|k| QSA_FAST_KERNELS.contains(&k.as_str())) {
+                return Ok(());
+            }
+            gdn_wy_cases(ctx, m, short)?;
+            if only().is_some_and(|k| GDN_WY_KERNELS.contains(&k.as_str())) {
                 return Ok(());
             }
             let mut rng = Lcg(41);
