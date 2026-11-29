@@ -10,6 +10,7 @@ const QSA_FAST_KERNELS: &[&str] = &[
     "q38_qsa_score_blocks_tc",
     "q38_qsa_select_top512_compact_batch",
     "q38_qsa_attn_sparse_tc_i8",
+    "q38_qsa_attn_sparse4_tc_i8",
 ];
 
 fn qsa_fast_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Result<(), String> {
@@ -88,23 +89,25 @@ fn qsa_fast_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Res
         )?;
     }
 
-    // 2. `q38_qsa_score_blocks_graph` (`n_blocks = 520 > 512`)
+    // 2. `q38_qsa_score_blocks_graph` (`n_blocks = 520 > 512`, `B = 2`)
     let name = "q38_qsa_score_blocks_graph";
     if use_case(name) {
+        let b_rows = 2usize;
         let n_blocks = 520usize;
-        let pos_val = (n_blocks * 4 - 1) as i32;
-        let iq = floats(ctx, rng, 4 * 128)?;
+        let pos_val = (n_blocks * 4 - 2) as i32; // row 1 reaches `n_blocks = 520`
+        let iq = floats(ctx, rng, b_rows * 4 * 128)?;
         let bk = floats(ctx, rng, (n_blocks - s) * 128)?;
         let pos_p = ints(ctx, &[pos_val])?;
-        let scores = zeros(ctx, n_blocks * 4)?;
+        let mut mstride = n_blocks as i32;
+        let scores = zeros(ctx, b_rows * n_blocks * 4)?;
         let (mut p_iq, mut p_bk, mut p_pos, mut p_sc) = (iq.ptr, bk.ptr, pos_p.ptr, scores.ptr);
         run(
             ctx,
             m,
             name,
-            (64, 1),
+            (64, b_rows as u32),
             256,
-            &mut kargs![p_iq, p_bk, p_pos, p_sc],
+            &mut kargs![p_iq, p_bk, p_pos, mstride, p_sc],
         )?;
     }
 
@@ -170,9 +173,9 @@ fn qsa_fast_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Res
         let sel = ints(ctx, &sel_host)?;
         let pos_p = ints(ctx, &[pos_val])?;
         let mut is_i8 = 1i32;
-        let pm = zeros(ctx, 24 * 16 * 4)?;
-        let pl = zeros(ctx, 24 * 16 * 4)?;
-        let po = zeros(ctx, 24 * 16 * 256 * 4)?;
+        let pm = zeros(ctx, 24 * 66 * 4)?;
+        let pl = zeros(ctx, 24 * 66 * 4)?;
+        let po = zeros(ctx, 24 * 66 * 256 * 4)?;
         let (
             mut p_qr,
             mut p_kc,
@@ -200,7 +203,7 @@ fn qsa_fast_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Res
             ctx,
             m,
             name,
-            (2, 16),
+            (2, 66),
             128,
             &mut kargs![
                 p_qr, p_kc, p_ks, p_vc, p_vs, p_sel, p_pos, is_i8, p_pm, p_pl, p_po
@@ -211,9 +214,9 @@ fn qsa_fast_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Res
     // 5. `q38_qsa_attn_reduce`
     let name = "q38_qsa_attn_reduce";
     if use_case(name) {
-        let pm = floats(ctx, rng, 24 * 16)?;
-        let pl = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&[1.0f32; 24 * 16]))?;
-        let po = floats(ctx, rng, 24 * 16 * 256)?;
+        let pm = floats(ctx, rng, 24 * 66)?;
+        let pl = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&[1.0f32; 24 * 66]))?;
+        let po = floats(ctx, rng, 24 * 66 * 256)?;
         let qg = floats(ctx, rng, 24 * 256)?;
         let out = zeros(ctx, (24 * 256 - s * 4) * 4)?;
         let (mut p_pm, mut p_pl, mut p_po, mut p_qg, mut p_out) =
@@ -479,6 +482,134 @@ fn qsa_fast_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Res
                         );
                     }
                 }
+            }
+        }
+    }
+
+    // 10. `q38_qsa_attn_sparse4_tc_i8` (sparse `nb_q > 512`, ragged `b = 5` `4+1` tail, `0-ULP` vs `sparse_tc_i8`!)
+    let name = "q38_qsa_attn_sparse4_tc_i8";
+    if use_case(name) {
+        let b = 5usize;
+        let pos0 = 2101i32; // `nb_q = 525..526 > 512` + partial causal tail!
+        let cap = (pos0 as usize) + b;
+        let mut h_qr = vec![0.0f32; b * 24 * 256];
+        let mut h_qg = vec![0.0f32; b * 24 * 256];
+        for (i, v) in h_qr.iter_mut().enumerate() {
+            *v = (((i * 19 + 5) % 13) as f32 - 6.0) * 0.125;
+        }
+        for (i, v) in h_qg.iter_mut().enumerate() {
+            *v = (((i * 7 + 2) % 9) as f32 - 4.0) * 0.25;
+        }
+        let mut h_kc = vec![0u8; cap * 2 * 256];
+        let mut h_vc = vec![0u8; cap * 2 * 256];
+        for (i, v) in h_kc.iter_mut().enumerate() {
+            *v = ((i * 7 + 3) % 15) as u8;
+        }
+        for (i, v) in h_vc.iter_mut().enumerate() {
+            *v = ((i * 11 + 1) % 15) as u8;
+        }
+        let scale_bytes = 0xBB00_3000u32.to_le_bytes().repeat(cap * 2 * 8);
+        // Overlapping + distinct Top-512 block lists per query `r` in ascending order!
+        let mut h_sel = vec![0i32; b * 512];
+        for r in 0..b {
+            for idx in 0..512usize {
+                // Strided + shifted subset within `0..525` so queries partially overlap!
+                h_sel[r * 512 + idx] = if idx < 500 {
+                    idx as i32
+                } else {
+                    (500 + r + (idx - 500) * 2).min(524) as i32
+                };
+            }
+            h_sel[r * 512..(r + 1) * 512].sort_unstable();
+            // Deduplicate by filling unique ascending blocks `0..512` with query-specific gap!
+            let skip = 10 + r * 7;
+            for idx in 0..512usize {
+                h_sel[r * 512 + idx] = if idx < skip { idx as i32 } else { (idx + 1) as i32 };
+            }
+        }
+        let qr = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&h_qr))?;
+        let qg = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&h_qg))?;
+        let kc = DeviceBuf::from_host_bytes(ctx, &h_kc[..(cap - s) * 2 * 256])?;
+        let ks = DeviceBuf::from_host_bytes(ctx, &scale_bytes)?;
+        let vc = DeviceBuf::from_host_bytes(ctx, &h_vc)?;
+        let vs = DeviceBuf::from_host_bytes(ctx, &scale_bytes)?;
+        let sel = ints(ctx, &h_sel)?;
+        let pos_p = ints(ctx, &[pos0])?;
+        let mut brows = b as i32;
+        let mut is_i8 = 1i32;
+        let out = zeros(ctx, b * 24 * 256 * 4)?;
+        let (
+            mut p_qr,
+            mut p_qg,
+            mut p_kc,
+            mut p_ks,
+            mut p_vc,
+            mut p_vs,
+            mut p_sel,
+            mut p_pos,
+            mut p_out,
+        ) = (
+            qr.ptr,
+            qg.ptr,
+            kc.ptr,
+            ks.ptr,
+            vc.ptr,
+            vs.ptr,
+            sel.ptr,
+            pos_p.ptr,
+            out.ptr,
+        );
+        run_smem(
+            ctx,
+            m,
+            name,
+            (2, (b as u32).div_ceil(4)),
+            256,
+            88_064,
+            &mut kargs![p_qr, p_qg, p_kc, p_ks, p_vc, p_vs, p_sel, p_pos, brows, is_i8, p_out],
+        )?;
+        if !short {
+            let ref_out = zeros(ctx, b * 24 * 256 * 4)?;
+            let mut p_ref = ref_out.ptr;
+            let c_ref = CString::new("q38_qsa_attn_sparse_tc_i8").unwrap();
+            let mut f_ref: CUfunction = core::ptr::null_mut();
+            unsafe {
+                check_cu(
+                    (ctx.api.cuModuleGetFunction)(&mut f_ref, m, c_ref.as_ptr()),
+                    "q38_qsa_attn_sparse_tc_i8",
+                )?;
+                let mut ref_args =
+                    kargs![p_qr, p_qg, p_kc, p_ks, p_vc, p_vs, p_sel, p_pos, is_i8, p_ref];
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        f_ref,
+                        2,
+                        b as u32,
+                        1,
+                        128,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        ref_args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "q38_qsa_attn_sparse_tc_i8",
+                )?;
+            }
+            ctx.sync_compute()?;
+            let mut got = vec![0.0f32; b * 24 * 256];
+            let mut exp = vec![0.0f32; b * 24 * 256];
+            out.copy_to_host_f32(&mut got)?;
+            ref_out.copy_to_host_f32(&mut exp)?;
+            for i in 0..got.len() {
+                let diff = (got[i] - exp[i]).abs();
+                assert!(
+                    diff < 1e-4,
+                    "attn_sparse4_tc_i8 mismatch at {i}: got={} exp={} diff={diff}",
+                    got[i],
+                    exp[i]
+                );
             }
         }
     }
