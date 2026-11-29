@@ -41,6 +41,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     full vocabulary with a lower-bit Tensor Core proxy dot product, seeding an exact cutoff
     around the proxy winner, and verifying only the surviving suspect rows so greedy `(score,
     token_id)` output matches the exact head bit-for-bit (`0-ULP`)
+  - routed MoE decode and `M = 1..8` speculative-verify bandwidth hygiene: streaming expert weight
+    loads with `L1::no_allocate` + `L2::evict_first` cache policies, `Pre-pdl_wait` (`ACQBULK`)
+    immutable weight prefetching from router-committed expert IDs, and zero-atomic fused
+    `W2 + Top-8 + short_conv4` verify epilogues (`0 B` `pair_y` DRAM round-trips, `0-ULP` batch
+    invariant)
 
 ## Where the ideas landed in LeanSonic
 
@@ -61,7 +66,8 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 | `crates/leansonic-core/src/qwen38_mtp.rs`, `kernels/qwen38_mtp_sm120.cu` — compact MTP draft head: 32,768 frequency-ranked ids (`data/qwen38_draft_vocab_32k.bin`, profiled from target softmax mass over `data/qwen38_draft_vocab_prompts.txt`) plus up to 32,768 context-token rows, scored by `q38_mtp_q4_gemv_rows` / `q38_mtp_argmax_conf_rows`; the full 248,320-row head runs when the compact confidence is below 0.5. Opt-in via `LEANSONIC_Q38_MTP_VOCAB=32768` | Basalt, Strata | Implemented, off by default (#306, Step 2b) |
 | 2-bit proxy MTP head | Basalt | Not yet implemented |
 | Multi-row Tensor Core verify for `T = 2..8` and fused QSA decode (part D) | Basalt | Implemented (#303, #304) |
-| `crates/leansonic-core/src/certified_head.rs`, `kernels/include/certified_head_sm120.cuh`, `spec/LeanSonic/Proofs/CertifiedHead.lean` — 4-stage `NVFP4` (`mxf4nvf4.m16n8k64`) + outward-rounded Cauchy-Schwarz certified proxy greedy LM head across `Inkling-2-Mini` (`Planar Q8_64`, `softcap = 30`) and `Qwen3.8-Flash-Next` (`Q4_32` & `Q8_32`), with power-of-two channel equilibration, row-exact `__ballot_sync` compaction, CUDA-Graph-safe overflow fallback, and Lean 4 `0-ULP` lowest-index tie-break proofs | Frankengine | Implemented (#315) |
+| `crates/leansonic-core/src/certified_head.rs`, `kernels/include/certified_head_sm120.cuh`, `spec/LeanSonic/Proofs/CertifiedHead.lean` — 4-stage `NVFP4` (`mxf4nvf4.m16n8k64`) + outward-rounded Cauchy-Schwarz certified proxy greedy LM head across `Inkling-2-Mini` (`Planar Q8_64`, `softcap = 30`) and `Qwen3.8-Flash-Next` (`Q4_32` & `Q8_32`), with power-of-two channel equilibration, row-exact `__ballot_sync` compaction, CUDA-Graph-safe overflow fallback, and Lean 4 `0-ULP` lowest-index tie-break proofs | Frankengine | Implemented (#315, #329) |
+| `crates/leansonic-core/src/inkling2_gpu.rs`, `kernels/inkling2_sm120.cu`, `spec/LeanSonic/Proofs/Ink2MoeDecodeVerify.lean` — Decode & `M = 1..8` Speculative Verify MoE optimization: `L1::no_allocate` + `L2::evict_first` streaming weight loads, `StageMajor` `512B`-coalesced `2-CTA/SM` `verify_gate_up_q8` + direct 2-bit ternary verify, SASS-pinned `Pre-pdl_wait` expert weight preload, and zero-`pair_y` fused `verify_down_conv` (`W2 + Top-8 + short_conv4 + residual`, `0` atomics, `0-ULP` batch invariant) | Frankengine | Implemented (#316) |
 
 ## Clean-room and formal-verification scope
 
