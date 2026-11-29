@@ -14,6 +14,7 @@ import LeanSonic.Proofs.ServingAndPrompt
 import LeanSonic.Proofs.SpilledAndEngram
 import LeanSonic.Proofs.RooflineLaws
 import LeanSonic.Proofs.CertifiedHead
+import LeanSonic.Proofs.Ink2PrefillArena
 
 open LeanSonic
 open LeanSonic.Proofs
