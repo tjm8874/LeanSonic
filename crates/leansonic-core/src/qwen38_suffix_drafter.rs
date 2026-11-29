@@ -103,16 +103,35 @@ impl SuffixDrafter {
     /// Up to `max_len` tokens that followed the latest earlier occurrence of the longest
     /// matching suffix (orders 8, 4, 3), or `None` when no suffix of length 3 recurs.
     pub fn propose(&self, max_len: usize) -> Option<SuffixProposal> {
+        self.propose_after(&[], max_len)
+    }
+
+    /// Like [`Self::propose`], for the context `history ++ extra` without recording `extra`
+    /// (the lookup chain of #306: continue an MTP draft `extra` with copied tokens). Matches and
+    /// continuations come from the recorded history only.
+    pub fn propose_after(&self, extra: &[u32], max_len: usize) -> Option<SuffixProposal> {
         let len = self.history.len();
+        let total = len + extra.len();
+        let at = |i: usize| -> u32 {
+            if i < len {
+                self.history[i]
+            } else {
+                extra[i - len]
+            }
+        };
         let max_len = max_len.min(MAX_SUFFIX_DRAFT);
         if max_len == 0 {
             return None;
         }
+        let mut tail = [0u32; 8];
         for (o, &n) in ORDERS.iter().enumerate() {
-            if len < n {
+            if total < n {
                 continue;
             }
-            let tail = &self.history[len - n..];
+            for (j, t) in tail[..n].iter_mut().enumerate() {
+                *t = at(total - n + j);
+            }
+            let tail = &tail[..n];
             let Some(&end) = self.index[o].get(&ngram_hash(tail)) else {
                 continue;
             };
@@ -122,7 +141,10 @@ impl SuffixDrafter {
             }
             // Measure the real match length backwards (for confidence).
             let mut m = n;
-            while m < MAX_MATCH && m < end && self.history[end - m - 1] == self.history[len - m - 1]
+            while m < MAX_MATCH
+                && m < end
+                && m < total
+                && self.history[end - m - 1] == at(total - m - 1)
             {
                 m += 1;
             }
@@ -136,28 +158,10 @@ impl SuffixDrafter {
     }
 }
 
-/// The source of one verify cycle's drafts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DraftPlan {
-    /// Chain the MTP drafter `k` times.
-    Mtp(usize),
-    /// Verify these suffix tokens.
-    Suffix { tokens: Vec<u32>, tier: usize },
-}
-
-impl DraftPlan {
-    pub fn drafts(&self) -> usize {
-        match self {
-            Self::Mtp(k) => *k,
-            Self::Suffix { tokens, .. } => tokens.len(),
-        }
-    }
-}
-
 /// Suffix confidence tiers by match length: `3..=4`, `5..=7`, `8..=15`, `16+`.
 const SUFFIX_TIERS: usize = 4;
 
-fn suffix_tier(match_len: usize) -> usize {
+pub fn suffix_tier(match_len: usize) -> usize {
     match match_len {
         0..=4 => 0,
         5..=7 => 1,
@@ -166,24 +170,71 @@ fn suffix_tier(match_len: usize) -> usize {
     }
 }
 
+/// MTP confidence buckets (top-1 softmax probability of the drafter).
+const CONF_EDGES: [f32; 7] = [0.3, 0.5, 0.7, 0.85, 0.95, 0.99, 0.999];
+const CONF_BUCKETS: usize = CONF_EDGES.len() + 1;
+const _: () = assert!(CONF_BUCKETS == 8);
+
+fn conf_bucket(conf: f32) -> Option<usize> {
+    if conf.is_nan() {
+        return None;
+    }
+    Some(CONF_EDGES.iter().take_while(|&&e| conf >= e).count())
+}
+
 /// Relative cost of verifying `B = 1..=8` rows, from `forward_verify_tokens` on RTX PRO 5000
-/// (5.9, 7.8, 10.75, 12.4, 17.0, 24.1, 29.5, 36.8 ms). Only a prior: measured cycle times replace it.
+/// (5.9, 7.8, 10.75, 12.4, 17.0, 24.1, 29.5, 36.8 ms). Only a prior: measured cycle times replace
+/// it, so a cheaper multi-row verify (#304) is picked up online.
 const VERIFY_REL: [f64; 8] = [1.0, 1.32, 1.82, 2.10, 2.88, 4.07, 5.0, 6.2];
 
-/// Picks the draft source and depth per cycle by expected tokens per millisecond.
+/// What one verify cycle drafted, for [`DraftPolicy::observe`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CycleDrafts {
+    /// Top-1 probability of each MTP draft, in order (`NaN` when the cubin cannot report it).
+    pub mtp_confs: Vec<f32>,
+    /// Match-length tier and count of the copied tokens that follow the MTP drafts.
+    pub suffix: Option<(usize, usize)>,
+}
+
+impl CycleDrafts {
+    pub fn drafts(&self) -> usize {
+        self.mtp_confs.len() + self.suffix.map_or(0, |(_, n)| n)
+    }
+
+    /// `0` = MTP-led cycle, `1` = pure suffix copy (their cycle times differ: MTP chains pay
+    /// one drafter step per extra draft).
+    fn source(&self) -> usize {
+        usize::from(self.mtp_confs.is_empty())
+    }
+}
+
+/// Decides each verify cycle's drafts to maximise expected emitted tokens per millisecond
+/// (#297 part C, #306):
 ///
-/// * MTP at depth `k` yields `1 + p1 + p1 p2 + ..` tokens, `pd` being the running conditional
-///   acceptance of draft `d`.
-/// * A suffix draft of `L` tokens yields `1 + q + q^2 + .. + q^L`, `q` being the running
-///   per-token acceptance of its match-length tier.
-/// * Cycle time is the running mean measured for that source and verify width, else the nearest
+/// * a pure suffix copy of `L` tokens yields `1 + q + .. + q^L` (`q`: running per-token
+///   acceptance of its match-length tier);
+/// * MTP drafts are added one at a time while each extra draft raises the rate; a draft's
+///   acceptance is the running hit rate of its confidence bucket (the drafter's top-1
+///   probability, the `min_p` gate), so a confident drafter runs up to `K = 7` (`W = 8`) and an
+///   unsure one stops at once;
+/// * after the MTP drafts, copied tokens that continue the same context (the lookup chain) are
+///   appended while they raise the rate;
+/// * cycle time is the running mean measured for that source and verify width, else the nearest
 ///   measured width scaled by [`VERIFY_REL`].
+///
+/// Only speed depends on these choices: the target's verify decides every token (`SpecVerify.lean`).
 #[derive(Debug, Clone)]
 pub struct DraftPolicy {
     k_max: usize,
-    mtp_accept: Vec<f64>,
+    /// Per-depth fallback acceptance when no confidence is reported.
+    mtp_depth: Vec<f64>,
+    /// Per-confidence-bucket conditional acceptance of an MTP draft.
+    mtp_conf: [f64; CONF_BUCKETS],
+    /// Running acceptance of the first MTP draft (its confidence is only known after a full
+    /// drafter step, which is skipped before a pure suffix cycle).
+    mtp_first: f64,
     suffix_accept: [f64; SUFFIX_TIERS],
-    /// `[source][B - 1]`: running cycle ms (`source 0` = MTP, `1` = suffix).
+    /// `[source][B - 1]`: running cycle ms (`source 0` = MTP-led, `1` = suffix copy).
     cycle_ms: [[Option<f64>; 8]; 2],
 }
 
@@ -193,11 +244,16 @@ impl DraftPolicy {
 
     pub fn new(k_max: usize) -> Self {
         let k_max = k_max.clamp(1, MAX_SUFFIX_DRAFT);
+        // Prior: near each bucket's midpoint (the drafter is roughly calibrated); the first draft
+        // keeps it calibrated even when gated off (see `observe_first`).
+        let mtp_conf = [0.2, 0.45, 0.62, 0.8, 0.9, 0.97, 0.99, 0.998];
         Self {
             k_max,
-            mtp_accept: (0..k_max)
+            mtp_depth: (0..k_max)
                 .map(|d| (0.8 - 0.1 * d as f64).max(0.3))
                 .collect(),
+            mtp_conf,
+            mtp_first: 0.7,
             suffix_accept: [0.55, 0.7, 0.85, 0.92],
             cycle_ms: [[None; 8]; 2],
         }
@@ -212,28 +268,37 @@ impl DraftPolicy {
         if let Some(t) = self.cycle_ms[source][b - 1] {
             return t;
         }
-        // Anchor on any measured width (same source first), scaled by the verify prior.
-        let anchor = self.cycle_ms[source]
-            .iter()
-            .enumerate()
-            .chain(self.cycle_ms[1 - source].iter().enumerate())
-            .find_map(|(i, t)| t.map(|t| t / VERIFY_REL[i]))
-            .unwrap_or(6.0);
-        anchor * VERIFY_REL[b - 1]
+        // Anchor on the nearest measured width (same source first), scaled by the verify prior.
+        let nearest = |src: usize| {
+            (0..8)
+                .filter_map(|i| {
+                    self.cycle_ms[src][i].map(|t| (i.abs_diff(b - 1), t / VERIFY_REL[i]))
+                })
+                .min_by(|x, y| x.0.cmp(&y.0))
+                .map(|(_, t)| t)
+        };
+        nearest(source)
+            .or_else(|| nearest(1 - source))
+            .unwrap_or(6.0)
+            * VERIFY_REL[b - 1]
     }
 
-    fn mtp_tokens(&self, k: usize) -> f64 {
-        let (mut e, mut run) = (1.0, 1.0);
-        for &p in &self.mtp_accept[..k.min(self.mtp_accept.len())] {
-            run *= p.clamp(0.0, 1.0);
-            e += run;
+    /// Expected tokens per ms of a cycle that emits `tokens` in expectation with `drafts` drafts.
+    pub fn rate(&self, source: usize, tokens: f64, drafts: usize) -> f64 {
+        tokens / self.time_ms(source, drafts + 1)
+    }
+
+    /// Acceptance estimate of an MTP draft at `depth` (`0`-based) with drafter confidence `conf`.
+    pub fn mtp_p(&self, depth: usize, conf: f32) -> f64 {
+        match conf_bucket(conf) {
+            Some(b) => self.mtp_conf[b],
+            None => self.mtp_depth[depth.min(self.mtp_depth.len() - 1)],
         }
-        e
     }
 
-    fn suffix_tokens(&self, tier: usize, len: usize) -> f64 {
+    fn suffix_tokens(&self, tier: usize, len: usize, lead: f64) -> f64 {
         let q = self.suffix_accept[tier].clamp(0.0, 1.0);
-        let (mut e, mut run) = (1.0, 1.0);
+        let (mut e, mut run) = (0.0, lead);
         for _ in 0..len {
             run *= q;
             e += run;
@@ -241,61 +306,102 @@ impl DraftPolicy {
         e
     }
 
-    /// The plan for the next cycle, at most `cap` drafts (`>= 1`).
-    pub fn choose(&self, suffix: Option<&SuffixProposal>, cap: usize) -> DraftPlan {
-        let cap = cap.clamp(1, MAX_SUFFIX_DRAFT);
-        let mut best = DraftPlan::Mtp(1);
-        let mut best_rate = self.mtp_tokens(1) / self.time_ms(0, 2);
-        for k in 2..=self.k_max.min(cap) {
-            let r = self.mtp_tokens(k) / self.time_ms(0, k + 1);
+    /// Whether the next cycle should skip MTP and verify a pure suffix copy, decided before the
+    /// first MTP draft exists: the best copy length beats one MTP draft at its running rate.
+    pub fn prefer_suffix(&self, proposal: Option<&SuffixProposal>, cap: usize) -> Option<usize> {
+        let p = proposal?;
+        let tier = suffix_tier(p.match_len);
+        let mtp_rate = self.rate(0, 1.0 + self.mtp_first, 1);
+        let mut best = None;
+        let mut best_rate = mtp_rate;
+        for l in 1..=p.tokens.len().min(cap).min(MAX_SUFFIX_DRAFT) {
+            let r = self.rate(1, 1.0 + self.suffix_tokens(tier, l, 1.0), l);
             if r > best_rate {
                 best_rate = r;
-                best = DraftPlan::Mtp(k);
-            }
-        }
-        if let Some(p) = suffix {
-            let tier = suffix_tier(p.match_len);
-            for l in 1..=p.tokens.len().min(cap) {
-                let r = self.suffix_tokens(tier, l) / self.time_ms(1, l + 1);
-                if r > best_rate {
-                    best_rate = r;
-                    best = DraftPlan::Suffix {
-                        tokens: p.tokens[..l].to_vec(),
-                        tier,
-                    };
-                }
+                best = Some(l);
             }
         }
         best
     }
 
-    /// Records a verify of `plan` that accepted `accepted` drafts in `ms` milliseconds.
-    pub fn observe(&mut self, plan: &DraftPlan, accepted: usize, ms: f64) {
-        let drafts = plan.drafts();
-        match plan {
-            DraftPlan::Mtp(_) => {
-                for d in 0..drafts.min(self.mtp_accept.len()) {
-                    if d > accepted {
-                        break;
-                    }
-                    let hit = if d < accepted { 1.0 } else { 0.0 };
-                    self.mtp_accept[d] += Self::ALPHA * (hit - self.mtp_accept[d]);
-                }
+    /// Whether to keep MTP draft number `k` (`1`-based, all earlier drafts kept): `tokens_before`
+    /// is the expected yield of the first `k - 1` drafts (including the target's own token) and
+    /// `p_all` the probability that all `k` drafts are accepted.
+    pub fn keep_mtp_draft(&self, k: usize, tokens_before: f64, p_all: f64) -> bool {
+        k <= self.k_max
+            && self.rate(0, tokens_before + p_all, k) > self.rate(0, tokens_before, k - 1)
+    }
+
+    /// How many of a lookup-chain proposal's copied tokens to append after `drafts` MTP drafts,
+    /// given their expected yield `tokens_before` and all-accepted probability `p_all`.
+    pub fn chain_len(
+        &self,
+        proposal: &SuffixProposal,
+        drafts: usize,
+        room: usize,
+        tokens_before: f64,
+        p_all: f64,
+    ) -> usize {
+        let tier = suffix_tier(proposal.match_len);
+        let mut best = 0;
+        let mut best_rate = self.rate(0, tokens_before, drafts);
+        for l in 1..=proposal.tokens.len().min(room) {
+            let r = self.rate(
+                0,
+                tokens_before + self.suffix_tokens(tier, l, p_all),
+                drafts + l,
+            );
+            if r > best_rate {
+                best_rate = r;
+                best = l;
             }
-            DraftPlan::Suffix { tier, .. } => {
-                for d in 0..drafts {
-                    if d > accepted {
-                        break;
+        }
+        best
+    }
+
+    /// Records whether a first MTP draft that was *not* verified (gated off) matched the target's
+    /// next token anyway, so its confidence bucket keeps learning.
+    pub fn observe_first(&mut self, conf: f32, hit: bool) {
+        let hit = if hit { 1.0 } else { 0.0 };
+        self.mtp_first += Self::ALPHA * (hit - self.mtp_first);
+        match conf_bucket(conf) {
+            Some(b) => self.mtp_conf[b] += Self::ALPHA * (hit - self.mtp_conf[b]),
+            None => self.mtp_depth[0] += Self::ALPHA * (hit - self.mtp_depth[0]),
+        }
+    }
+
+    /// Records a verify of `drafts` that accepted the first `accepted` of them in `ms`.
+    pub fn observe(&mut self, drafts: &CycleDrafts, accepted: usize, ms: f64) {
+        for (d, &c) in drafts.mtp_confs.iter().enumerate() {
+            if d > accepted {
+                break;
+            }
+            let hit = if d < accepted { 1.0 } else { 0.0 };
+            if d == 0 {
+                self.mtp_first += Self::ALPHA * (hit - self.mtp_first);
+            }
+            match conf_bucket(c) {
+                Some(b) => self.mtp_conf[b] += Self::ALPHA * (hit - self.mtp_conf[b]),
+                None => {
+                    if let Some(p) = self.mtp_depth.get_mut(d) {
+                        *p += Self::ALPHA * (hit - *p);
                     }
-                    let hit = if d < accepted { 1.0 } else { 0.0 };
-                    let q = &mut self.suffix_accept[*tier];
-                    *q += Self::ALPHA * (hit - *q);
                 }
             }
         }
-        let source = usize::from(matches!(plan, DraftPlan::Suffix { .. }));
-        let b = (drafts + 1).clamp(1, 8);
-        let t = &mut self.cycle_ms[source][b - 1];
+        if let Some((tier, n)) = drafts.suffix {
+            let m = drafts.mtp_confs.len();
+            for d in m..m + n {
+                if d > accepted {
+                    break;
+                }
+                let hit = if d < accepted { 1.0 } else { 0.0 };
+                let q = &mut self.suffix_accept[tier];
+                *q += Self::ALPHA * (hit - *q);
+            }
+        }
+        let b = (drafts.drafts() + 1).clamp(1, 8);
+        let t = &mut self.cycle_ms[drafts.source()][b - 1];
         *t = Some(t.map_or(ms, |old| old + Self::TIME_ALPHA * (ms - old)));
     }
 }
@@ -357,60 +463,139 @@ mod tests {
         }
     }
 
+    /// Cycle times as measured on RTX PRO 5000 (`forward_verify_tokens` + drafting).
+    fn learn_times(p: &mut DraftPolicy) {
+        for _ in 0..20 {
+            for (b, ms) in [
+                (2, 9.0),
+                (3, 12.0),
+                (4, 13.5),
+                (5, 18.5),
+                (6, 25.5),
+                (7, 31.0),
+                (8, 38.5),
+            ] {
+                let d = CycleDrafts {
+                    mtp_confs: vec![],
+                    suffix: Some((3, b - 1)),
+                };
+                // Timing only: keep acceptance neutral by re-observing on a scratch policy.
+                let mut scratch = p.clone();
+                scratch.observe(&d, b - 1, ms);
+                p.cycle_ms = scratch.cycle_ms;
+                let d = CycleDrafts {
+                    mtp_confs: vec![0.5; b - 1],
+                    suffix: None,
+                };
+                let mut scratch = p.clone();
+                scratch.observe(&d, 0, ms + 0.6 * (b - 2) as f64);
+                p.cycle_ms = scratch.cycle_ms;
+            }
+        }
+    }
+
     #[test]
     fn policy_prefers_long_suffix_drafts_once_they_are_accepted() {
-        let mut p = DraftPolicy::new(3);
+        let mut p = DraftPolicy::new(7);
+        learn_times(&mut p);
         let prop = SuffixProposal {
             tokens: vec![1, 2, 3, 4, 5, 6, 7],
             match_len: 20,
         };
-        // Learn real costs: MTP K=1 9 ms, suffix widths as measured on PRO 5000.
-        for _ in 0..30 {
-            p.observe(&DraftPlan::Mtp(1), 1, 9.0);
+        for _ in 0..40 {
             p.observe(
-                &DraftPlan::Suffix {
-                    tokens: vec![0; 3],
-                    tier: 3,
+                &CycleDrafts {
+                    mtp_confs: vec![],
+                    suffix: Some((3, 3)),
                 },
                 3,
-                11.5,
+                13.5,
+            );
+            p.observe(
+                &CycleDrafts {
+                    mtp_confs: vec![0.6],
+                    suffix: None,
+                },
+                0,
+                9.0,
             );
         }
-        match p.choose(Some(&prop), 7) {
-            DraftPlan::Suffix { tokens, tier } => {
-                assert_eq!(tier, 3);
-                assert!(tokens.len() >= 3, "{tokens:?}");
-            }
-            other => panic!("expected a suffix draft, got {other:?}"),
-        }
+        let l = p.prefer_suffix(Some(&prop), 7).expect("suffix copy");
+        assert!(l >= 3, "{l}");
         // A suffix tier that keeps failing falls back to MTP.
         for _ in 0..60 {
             p.observe(
-                &DraftPlan::Suffix {
-                    tokens: vec![0; 3],
-                    tier: 3,
+                &CycleDrafts {
+                    mtp_confs: vec![],
+                    suffix: Some((3, 3)),
                 },
                 0,
-                11.5,
+                13.5,
             );
         }
-        assert_eq!(p.choose(Some(&prop), 7), DraftPlan::Mtp(1));
+        assert_eq!(p.prefer_suffix(Some(&prop), 7), None);
     }
 
     #[test]
-    fn policy_respects_the_cap_and_the_mtp_depth_limit() {
-        let mut p = DraftPolicy::new(2);
-        for _ in 0..50 {
-            p.observe(&DraftPlan::Mtp(2), 2, 10.0);
-            p.observe(&DraftPlan::Mtp(1), 1, 9.0);
+    fn confident_mtp_drafts_run_deep_and_unsure_ones_stop() {
+        let mut p = DraftPolicy::new(7);
+        learn_times(&mut p);
+        // Confident drafts (>= 0.999) are always accepted, unsure ones (< 0.3) never.
+        for _ in 0..60 {
+            p.observe(
+                &CycleDrafts {
+                    mtp_confs: vec![0.9995; 3],
+                    suffix: None,
+                },
+                3,
+                13.5,
+            );
+            p.observe(
+                &CycleDrafts {
+                    mtp_confs: vec![0.1],
+                    suffix: None,
+                },
+                0,
+                9.0,
+            );
         }
-        let plan = p.choose(None, 7);
-        assert!(matches!(plan, DraftPlan::Mtp(k) if (1..=2).contains(&k)));
-        let prop = SuffixProposal {
-            tokens: vec![1, 2, 3, 4, 5],
-            match_len: 30,
-        };
-        assert!(p.choose(Some(&prop), 1).drafts() <= 1);
-        assert_eq!(p.choose(None, 1), DraftPlan::Mtp(1));
+        let (mut tokens, mut p_all, mut k) = (1.0, 1.0, 0);
+        while k < 7 {
+            let q = p.mtp_p(k, 0.9995);
+            if !p.keep_mtp_draft(k + 1, tokens, p_all * q) {
+                break;
+            }
+            p_all *= q;
+            tokens += p_all;
+            k += 1;
+        }
+        assert!(k >= 3, "confident chain stopped at {k}");
+        assert!(!p.keep_mtp_draft(1, 1.0, p.mtp_p(0, 0.1)));
+        assert!(!p.keep_mtp_draft(8, 1.0, 1.0), "W = 8 caps the chain");
+    }
+
+    #[test]
+    fn lookup_chain_extends_an_mtp_draft_with_copied_tokens() {
+        let h = [10, 11, 12, 13, 14, 15, 16, 17, 18, 50, 51, 10, 11, 12, 13];
+        let d = SuffixDrafter::with_history(&h);
+        // The context continues with an MTP draft `14`: `.. 12 13 14` recurs, `15 16 ..` follows.
+        let prop = d.propose_after(&[14], 7).expect("chain proposal");
+        assert_eq!(prop.tokens, vec![15, 16, 17, 18, 50, 51, 10]);
+        assert!(prop.match_len >= 5);
+        assert_eq!(d.propose_after(&[], 2).unwrap().tokens, vec![14, 15]);
+        assert!(d.propose_after(&[99], 3).is_none());
+        let mut p = DraftPolicy::new(7);
+        learn_times(&mut p);
+        for _ in 0..40 {
+            p.observe(
+                &CycleDrafts {
+                    mtp_confs: vec![0.99],
+                    suffix: Some((2, 3)),
+                },
+                4,
+                13.5,
+            );
+        }
+        assert!(p.chain_len(&prop, 1, 6, 1.0 + 0.99, 0.99) >= 2);
     }
 }

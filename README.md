@@ -213,7 +213,7 @@ leansonic bench \
 | `-t`, `--tokens <spec>` | *(required)* | Prompt input specification (see the 4 formats below). |
 | `-g`, `--gen <N>` | `32` | Number of greedy completion tokens to generate (`0` = prefill + first-step logits only). |
 | `-r`, `--repeat <R>` | `1` | Repeat `reset() -> prefill -> decode` `R` times in the same process (`run 0` includes cold graph/buffer warmup; `run >= 1` measures warm steady-state). |
-| `--spec <K\|auto>` | `0` | Speculative draft depth (`0` = Solo Decode; `1..7` = `0-ULP` verified speculative decode via `DFlash 2` / `DSpark` / `Qwen3.8 MTP`). `auto` (Qwen3.8 only): each verify cycle picks either a zero-weight suffix draft of up to 7 tokens copied from the prompt/history or an MTP draft of depth `1..3`, using online acceptance and cycle-time estimates. The output is still the Solo greedy sequence. |
+| `--spec <K\|auto>` | `0` | Speculative draft depth (`0` = Solo Decode; `1..7` = `0-ULP` verified speculative decode via `DFlash 2` / `DSpark` / `Qwen3.8 MTP`). `auto` (Qwen3.8 only): each verify cycle picks either a zero-weight suffix draft of up to 7 tokens copied from the prompt/history or MTP drafts added one at a time while the drafter's top-1 probability says they will pay, up to the full `W = 8` window, followed by copied tokens that continue the drafted context. The choices use online acceptance and cycle-time estimates, and the drafting depth is capped by how many verify checkpoints fit in VRAM. The output is still the Solo greedy sequence. |
 | `--no-graph` | *(enabled)* | Disable CUDA Graph replay for single-step decode debugging / `nsys` kernel profiling. |
 
 #### `--tokens` Input Formats

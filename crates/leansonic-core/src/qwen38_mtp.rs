@@ -227,8 +227,69 @@ struct Fns {
     moe_down: CUfunction,
     moe_down_z24: CUfunction,
     argmax: CUfunction,
+    /// `q38_mtp_argmax_conf` (#306): argmax plus top-1 probability; absent in older cubins.
+    argmax_conf: Option<CUfunction>,
+    /// Batched prompt warm-up (#306); `None` in older cubins (per-row warm-up then).
+    rows: Option<RowFns>,
     rmsnorm: CUfunction,
     add_bcast4: CUfunction,
+}
+
+/// Kernels of the batched MTP KV warm-up ([`Qwen38MtpDrafter::step_kv_only_rows`]).
+#[derive(Clone, Copy)]
+struct RowFns {
+    embed: CUfunction,
+    gemm: CUfunction,
+    hc_norm4: CUfunction,
+    hc_down_b4: CUfunction,
+    hc_up_b8: CUfunction,
+    qsa_prep: CUfunction,
+    qsa_blocks: CUfunction,
+    rmsnorm: CUfunction,
+    add_bcast4: CUfunction,
+}
+
+/// Rows per batched MTP KV warm-up launch.
+const MTP_WARM_ROWS: usize = 64;
+
+/// Scratch of the batched warm-up, `MTP_WARM_ROWS` rows (allocated on first use).
+struct RowScratch {
+    tok: DeviceBuf,
+    ehc: DeviceBuf,
+    e: DeviceBuf,
+    eproj: DeviceBuf,
+    h: DeviceBuf,
+    hc: DeviceBuf,
+    normed: DeviceBuf,
+    low: DeviceBuf,
+    inj4: DeviceBuf,
+    mixed: DeviceBuf,
+    proj: DeviceBuf,
+    qrot: DeviceBuf,
+    qgate: DeviceBuf,
+    iq: DeviceBuf,
+}
+
+impl RowScratch {
+    fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        let z = |floats: usize| DeviceBuf::alloc_zeroed(ctx, MTP_WARM_ROWS * floats * 4);
+        Ok(Self {
+            tok: z(1)?,
+            ehc: z(Q38_HC_D)?,
+            e: z(Q38_D)?,
+            eproj: z(Q38_D)?,
+            h: z(Q38_HC_D)?,
+            hc: z(Q38_HC_D)?,
+            normed: z(Q38_HC_D)?,
+            low: z(Q38_HC_LOW)?,
+            inj4: z(4)?,
+            mixed: z(Q38_D)?,
+            proj: z(13_952)?,
+            qrot: z(6_144)?,
+            qgate: z(6_144)?,
+            iq: z(512)?,
+        })
+    }
 }
 
 fn discover_cubin(env: &str, filename: &str) -> Option<std::path::PathBuf> {
@@ -303,6 +364,10 @@ pub struct Qwen38MtpDrafter {
     fns: Fns,
     max_ctx: usize,
     pos: usize,
+    /// Top-1 softmax probability of the last full `step`'s draft (`NaN` when unknown).
+    last_conf: f32,
+    /// Batched warm-up scratch (#306), allocated on the first batched prompt.
+    rows_scratch: Option<RowScratch>,
     // Input fusion.
     norm_emb: DeviceBuf,
     norm_hid: DeviceBuf,
@@ -454,6 +519,21 @@ impl Qwen38MtpDrafter {
             argmax: get(ctx, q38, "q38_argmax_fast")?,
             rmsnorm: get(ctx, mtp, "q38_mtp_rmsnorm")?,
             add_bcast4: get(ctx, mtp, "q38_mtp_add_bcast4")?,
+            argmax_conf: get(ctx, mtp, "q38_mtp_argmax_conf").ok(),
+            rows: (|| -> Result<RowFns, String> {
+                Ok(RowFns {
+                    embed: get(ctx, q38, "q38_embed_init_hc4_batch")?,
+                    gemm: get(ctx, q38, "q38_q4_gemm_b8")?,
+                    hc_norm4: get(ctx, q38, "q38_hc_norm4_batch")?,
+                    hc_down_b4: get(ctx, q38, "q38_hc_down_inj_10k_b4")?,
+                    hc_up_b8: get(ctx, q38, "q38_hc_up_mix4_b8")?,
+                    qsa_prep: get(ctx, q38, "q38_qsa_prep_batch")?,
+                    qsa_blocks: get(ctx, q38, "q38_qsa_build_blocks_batch")?,
+                    rmsnorm: get(ctx, mtp, "q38_mtp_rmsnorm_rows")?,
+                    add_bcast4: get(ctx, mtp, "q38_mtp_add_bcast4_rows")?,
+                })
+            })()
+            .ok(),
             _q38: q38,
             _mtp: mtp,
         };
@@ -675,6 +755,8 @@ impl Qwen38MtpDrafter {
             fns,
             max_ctx,
             pos: 0,
+            last_conf: f32::NAN,
+            rows_scratch: None,
         })
     }
 
@@ -682,6 +764,12 @@ impl Qwen38MtpDrafter {
     /// back as `hc_hidden` chains the drafter for `K > 1`.
     pub fn hc_out(&self) -> CUdeviceptr {
         self.d_hc.ptr
+    }
+
+    /// Top-1 softmax probability the drafter gave its last full-`step` draft (`NaN` if the
+    /// MTP cubin predates `q38_mtp_argmax_conf`). It steers the draft length only (#306).
+    pub fn last_conf(&self) -> f32 {
+        self.last_conf
     }
 
     /// MTP positions consumed so far (one per `step`).
@@ -831,6 +919,222 @@ impl Qwen38MtpDrafter {
         lm_head: Q4Ref,
     ) -> Result<u32, String> {
         self.step_impl(hc_hidden, next_tok, embed, lm_head, false)
+    }
+
+    /// Frees the batched warm-up scratch (`~19 MiB`) after a prompt, leaving the VRAM to the
+    /// verify checkpoints (#306); the next prompt allocates it again.
+    pub fn release_warm_scratch(&mut self) -> Result<(), String> {
+        if self.rows_scratch.is_some() {
+            self.ctx.sync_compute()?;
+            self.rows_scratch = None;
+        }
+        Ok(())
+    }
+
+    /// Batched [`Self::step_kv_only`] for prompt warm-up (#306): writes the drafter's KV rows
+    /// for `toks[r]` at positions `position() + r`, with the target's post-Layer-47 HC rows
+    /// `hc_rows[r]` (`[toks.len(), 4, 2560]` contiguous), in launches of up to `64` rows. Falls
+    /// back to per-row steps when the cubins predate it, the embedding is Q8, or its scratch
+    /// does not fit. Drafts only steer speed; the target's verify decides every token.
+    pub fn step_kv_only_rows(
+        &mut self,
+        hc_rows: CUdeviceptr,
+        toks: &[u32],
+        embed: Q4Ref,
+        lm_head: Q4Ref,
+    ) -> Result<(), String> {
+        let per_row = |me: &mut Self| -> Result<(), String> {
+            for (r, &t) in toks.iter().enumerate() {
+                me.step_kv_only(hc_rows + (r * Q38_HC_D * 4) as u64, t, embed, lm_head)?;
+            }
+            Ok(())
+        };
+        let Some(f) = self.fns.rows.filter(|_| embed.bi != 0 && !toks.is_empty()) else {
+            return per_row(self);
+        };
+        if self.pos + toks.len() > self.max_ctx {
+            return Err(format!("MTP drafter reached max_ctx {}", self.max_ctx));
+        }
+        if self.rows_scratch.is_none() {
+            match RowScratch::alloc(&self.ctx) {
+                Ok(b) => self.rows_scratch = Some(b),
+                Err(_) => return per_row(self),
+            }
+        }
+        self.ctx.bind_current()?;
+        let s = self.ctx.compute_stream;
+        for (c, chunk) in toks.chunks(MTP_WARM_ROWS).enumerate() {
+            let hc_in = hc_rows + (c * MTP_WARM_ROWS * Q38_HC_D * 4) as u64;
+            self.kv_rows_chunk(s, f, hc_in, chunk, embed)?;
+        }
+        Ok(())
+    }
+
+    fn kv_rows_chunk(
+        &mut self,
+        s: CUstream,
+        f: RowFns,
+        hc_in: CUdeviceptr,
+        toks: &[u32],
+        embed: Q4Ref,
+    ) -> Result<(), String> {
+        let b = self.rows_scratch.as_ref().expect("warm-up scratch");
+        let n = toks.len();
+        let rows = n as u32;
+        let ids: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+        let pos = self.pos as i32;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(b.tok.ptr, ids.as_ptr().cast(), n * 4, s),
+                "HtoD(mtp warm toks)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.d_pos.ptr,
+                    (&pos as *const i32).cast(),
+                    4,
+                    s,
+                ),
+                "HtoD(mtp warm pos)",
+            )?;
+        }
+        let gemm = |me: &Self, m: Q4Ref, x: CUdeviceptr, y: CUdeviceptr, bc: usize| {
+            let (mut w, mut sc, mut bi, mut px, mut py) = (m.w, m.sc, m.bi, x, y);
+            let (mut r, mut cl, mut bcount, mut md) = (m.rows, m.cols, bc as i32, 0i32);
+            me.launch(
+                s,
+                f.gemm,
+                ((m.rows as u32).div_ceil(32), (bc as u32).div_ceil(8)),
+                512,
+                &mut kargs![w, sc, bi, px, py, r, cl, bcount, md],
+                "q38_q4_gemm_b8(mtp warm)",
+            )
+        };
+        // Input fusion: `fc_embedding(norm(embed(tok))) + fc_hidden(norm(hc))` per stream.
+        let (mut ew, mut esc, mut ebi, mut ptok, mut pehc) =
+            (embed.w, embed.sc, embed.bi, b.tok.ptr, b.ehc.ptr);
+        self.launch(
+            s,
+            f.embed,
+            (10, rows),
+            256,
+            &mut kargs![ew, esc, ebi, ptok, pehc],
+            "q38_embed_init_hc4_batch(mtp warm)",
+        )?;
+        let (mut x, mut w, mut nn, mut st, mut out) = (
+            b.ehc.ptr,
+            self.norm_emb.ptr,
+            Q38_D as i32,
+            Q38_HC_D as i32,
+            b.e.ptr,
+        );
+        self.launch(
+            s,
+            f.rmsnorm,
+            (1, rows),
+            256,
+            &mut kargs![x, w, nn, st, out],
+            "q38_mtp_rmsnorm_rows(emb)",
+        )?;
+        gemm(self, self.fc_emb.r(), b.e.ptr, b.eproj.ptr, n)?;
+        let (mut x, mut w, mut nn, mut st, mut out) = (
+            hc_in,
+            self.norm_hid.ptr,
+            Q38_HC_D as i32,
+            Q38_HC_D as i32,
+            b.h.ptr,
+        );
+        self.launch(
+            s,
+            f.rmsnorm,
+            (1, rows),
+            256,
+            &mut kargs![x, w, nn, st, out],
+            "q38_mtp_rmsnorm_rows(hid)",
+        )?;
+        // `[n, 4, 2560]` as `4 n` rows of `2560`.
+        gemm(self, self.fc_hid.r(), b.h.ptr, b.hc.ptr, 4 * n)?;
+        let (mut hc, mut e) = (b.hc.ptr, b.eproj.ptr);
+        self.launch(
+            s,
+            f.add_bcast4,
+            (40, rows),
+            256,
+            &mut kargs![hc, e],
+            "q38_mtp_add_bcast4_rows",
+        )?;
+        // Attention HC mixer, as the target's batched verify path.
+        let hcp = &self.attn_hc;
+        let (mut hin, mut gam, mut nrm) = (b.hc.ptr, hcp.norm.ptr, b.normed.ptr);
+        self.launch(
+            s,
+            f.hc_norm4,
+            (4, rows),
+            256,
+            &mut kargs![hin, gam, nrm],
+            "q38_hc_norm4_batch(mtp warm)",
+        )?;
+        let (mut dw, mut dsc, mut dbi) = (hcp.down.w.ptr, hcp.down.sc.ptr, hcp.down.bi.ptr);
+        let (mut iw, mut isc, mut ibi, mut has_inj) = if let Some(inj) = &hcp.inject {
+            (inj.w.ptr, inj.sc.ptr, inj.bi.ptr, 1i32)
+        } else {
+            (0u64, 0u64, 0u64, 0i32)
+        };
+        let (mut low, mut inj4, mut bc) = (b.low.ptr, b.inj4.ptr, n as i32);
+        self.launch(
+            s,
+            f.hc_down_b4,
+            (if has_inj == 1 { 41 } else { 40 }, rows.div_ceil(4)),
+            256,
+            &mut kargs![dw, dsc, dbi, iw, isc, ibi, nrm, low, inj4, bc, has_inj],
+            "q38_hc_down_inj_10k_b4(mtp warm)",
+        )?;
+        let (mut uw, mut usc, mut ubi, mut mixed) =
+            (hcp.up.w.ptr, hcp.up.sc.ptr, hcp.up.bi.ptr, b.mixed.ptr);
+        self.launch(
+            s,
+            f.hc_up_b8,
+            (320, rows.div_ceil(8)),
+            256,
+            &mut kargs![uw, usc, ubi, low, nrm, mixed, bc],
+            "q38_hc_up_mix4_b8(mtp warm)",
+        )?;
+        gemm(self, self.qkv_idx.r(), b.mixed.ptr, b.proj.ptr, n)?;
+        let (mut qp, mut qn, mut kn, mut iqn, mut invf, mut pp) = (
+            b.proj.ptr,
+            self.q_norm.ptr,
+            self.k_norm.ptr,
+            self.iq_norm.ptr,
+            self.inv_freq32.ptr,
+            self.d_pos.ptr,
+        );
+        let (mut qr, mut qg, mut kc, mut vc, mut iq, mut irk) = (
+            b.qrot.ptr,
+            b.qgate.ptr,
+            self.k_cache.ptr,
+            self.v_cache.ptr,
+            b.iq.ptr,
+            self.idx_raw_k.ptr,
+        );
+        self.launch(
+            s,
+            f.qsa_prep,
+            (31, rows),
+            256,
+            &mut kargs![qp, qn, kn, iqn, invf, pp, qr, qg, kc, vc, iq, irk],
+            "q38_qsa_prep_batch(mtp warm)",
+        )?;
+        let (mut ikn, mut ibk) = (self.ik_norm.ptr, self.idx_block_k.ptr);
+        self.launch(
+            s,
+            f.qsa_blocks,
+            (rows, 1),
+            128,
+            &mut kargs![irk, ikn, invf, pp, ibk],
+            "q38_qsa_build_blocks_batch(mtp warm)",
+        )?;
+        self.pos += n;
+        Ok(())
     }
 
     /// Like [`Self::step`], but only writes this position's KV / indexer rows and returns no
@@ -1125,26 +1429,41 @@ impl Qwen38MtpDrafter {
             self.q4(s, lm_head, self.d_mixed.ptr, self.d_logits.ptr, 0)?;
         }
         let (mut lg, mut ot, mut pp2) = (self.d_logits.ptr, self.d_out_tok.ptr, self.d_pos.ptr);
-        self.launch(
-            s,
-            self.fns.argmax,
-            (1, 1),
-            1024,
-            &mut kargs![lg, ot, pp2],
-            "q38_argmax_fast",
-        )?;
+        // `d_out_tok` (16 B): `[draft id (i32), top-1 probability (f32)]`.
+        let mut oc = self.d_out_tok.ptr + 4;
+        if let Some(f) = self.fns.argmax_conf {
+            self.launch(
+                s,
+                f,
+                (1, 1),
+                1024,
+                &mut kargs![lg, ot, oc, pp2],
+                "q38_mtp_argmax_conf",
+            )?;
+        } else {
+            self.launch(
+                s,
+                self.fns.argmax,
+                (1, 1),
+                1024,
+                &mut kargs![lg, ot, pp2],
+                "q38_argmax_fast",
+            )?;
+        }
         self.ctx.sync_compute()?;
-        let mut draft = 0i32;
+        let mut out = [0u8; 8];
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemcpyDtoH_v2)(
-                    (&mut draft as *mut i32).cast(),
-                    self.d_out_tok.ptr,
-                    4,
-                ),
+                (self.ctx.api.cuMemcpyDtoH_v2)(out.as_mut_ptr().cast(), self.d_out_tok.ptr, 8),
                 "DtoH(mtp draft)",
             )?;
         }
+        let draft = i32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+        self.last_conf = if self.fns.argmax_conf.is_some() {
+            f32::from_le_bytes([out[4], out[5], out[6], out[7]])
+        } else {
+            f32::NAN
+        };
         self.pos += 1;
         Ok(draft as u32)
     }
@@ -1174,6 +1493,30 @@ pub struct SpecStats {
     /// `--spec auto`: suffix drafts proposed / accepted.
     pub suffix_drafted: usize,
     pub suffix_accepted: usize,
+    /// `verify_by_width[b - 1]`: `(cycles, total ms)` of `forward_verify_tokens` with `b` rows.
+    pub verify_by_width: [(usize, f64); 8],
+    /// Drafter time inside cycles (chained MTP steps), and draft-extend time after verify (ms).
+    pub draft_ms: f64,
+    pub extend_ms: f64,
+}
+
+impl SpecStats {
+    fn record_verify(&mut self, b: usize, ms: f64) {
+        let e = &mut self.verify_by_width[b.clamp(1, 8) - 1];
+        e.0 += 1;
+        e.1 += ms;
+    }
+
+    /// `B:cycles@mean_ms` for every verify width used, e.g. `2:120@7.8 4:30@12.4`.
+    pub fn verify_summary(&self) -> String {
+        self.verify_by_width
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.0 > 0)
+            .map(|(i, e)| format!("{}:{}@{:.1}", i + 1, e.0, e.1 / e.0 as f64))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 /// Greedy speculative decode with the built-in MTP drafter: `k` (`1..=7`) chained drafts per
@@ -1195,7 +1538,65 @@ pub fn spec_generate(
     spec_generate_streaming(eng, mtp, refs, prompt, n, k, &[], stats, |_| {})
 }
 
-/// Runs `B = 64` batched prompt chunks + MTP KV warm-up, returning `(first_tok, first_draft, prefill_ms)`.
+/// Reserves VRAM verify checkpoints for up to `k_max` drafts per cycle after a speculative
+/// prompt (#306) and returns the depth they support in VRAM.
+///
+/// The checkpoints fall back to mapped host memory when VRAM is short, which slows every
+/// verify (`B = 2`: `9.9 -> 12.2 ms` on RTX PRO 5000), and they compete for VRAM with the wide
+/// prompt workspace (#302): reserved before the prompt they left it `256` rows instead of
+/// `1024` (`2048`-token prompt: `1270` vs `1900` tok/s). So [`spec_prefill_prompt`] frees them
+/// and its workspace, and this runs between the prompt and decode (freeing the workspace too,
+/// if a caller still holds it). With `adaptive` (`--spec auto`) the depth shrinks to `3, 2, 1`
+/// until the rows fit in VRAM; fixed-depth callers keep `k_max` even in host memory.
+pub fn spec_reserve_verify(
+    eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
+    k_max: usize,
+    adaptive: bool,
+) -> Result<usize, String> {
+    // `VerifyCkptSlab` keeps 96 MiB free per slab; a little more for the slabs themselves.
+    const MARGIN: usize = 100 << 20;
+    let k_max = k_max.clamp(1, crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH - 1);
+    // `LEANSONIC_Q38_SPEC_RESERVE=any`: keep `k_max` even when its rows only fit in host memory.
+    let adaptive = adaptive && std::env::var("LEANSONIC_Q38_SPEC_RESERVE").as_deref() != Ok("any");
+    if eng.reserved_verify_rows() >= k_max && eng.verify_rows_in_vram() {
+        return Ok(k_max);
+    }
+    let debug = std::env::var("LEANSONIC_Q38_SPEC_DEBUG").as_deref() == Ok("1");
+    let row = eng.verify_row_bytes();
+    eng.release_verify_rows()?;
+    let free =
+        |eng: &crate::qwen38_gpu::Qwen38GpuEngine| eng.cuda_ctx().mem_info().map_or(0, |(f, _)| f);
+    let mut depths = vec![k_max];
+    if adaptive {
+        depths.extend([3, 2, 1].into_iter().filter(|&k| k < k_max));
+    }
+    for &k in &depths {
+        if free(eng) < k * row + MARGIN {
+            eng.release_prefill_workspace()?;
+        }
+        if free(eng) >= k * row + MARGIN && eng.reserve_verify_rows(k)? {
+            if debug {
+                eprintln!(
+                    "[spec] verify checkpoints for K={k} in VRAM ({} MiB free after)",
+                    free(eng) >> 20
+                );
+            }
+            return Ok(k);
+        }
+        eng.release_verify_rows()?;
+    }
+    // Nothing fits in VRAM: mapped host memory (as before #306), one row for `auto`.
+    let k = if adaptive { 1 } else { k_max };
+    eng.reserve_verify_rows(k)?;
+    if debug {
+        eprintln!("[spec] verify checkpoints for K={k} in host-mapped memory");
+    }
+    Ok(k)
+}
+
+/// Runs the prompt through the target in the same chunks as [`crate::qwen38_gpu::Qwen38GpuEngine::prefill_tokens`]
+/// (wide Tensor Core chunks of up to `1024` rows, #302/#306), warming the MTP KV cache from each
+/// chunk's post-Layer-47 HC rows, and returns `(first_tok, first_draft, prefill_ms)`.
 /// Also populates `eng.read_last_logits()` from the final prompt token.
 pub fn spec_prefill_prompt(
     eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
@@ -1204,37 +1605,62 @@ pub fn spec_prefill_prompt(
     prompt: &[u32],
     need_initial_draft: bool,
 ) -> Result<(u32, u32, f64), String> {
-    use crate::qwen38_gpu::Q38_MAX_BATCH;
     if prompt.is_empty() {
         return Err("spec_prefill_prompt requires at least 1 token".into());
     }
     if !eng.supports_batched_verify() {
         return Err("speculative decode requires Z24 batched verify engine".into());
     }
-    let row = |eng: &crate::qwen38_gpu::Qwen38GpuEngine, r: usize| {
-        eng.hc_batch_row_ptr(r)
-            .ok_or_else(|| "speculative decode needs the batched verify path (Z24)".to_string())
-    };
     let t0 = std::time::Instant::now();
-    let num_chunks = prompt.len().div_ceil(Q38_MAX_BATCH);
+    // The prompt workspace takes the VRAM first (wide chunks), the verify checkpoints get it
+    // back afterwards (`spec_reserve_verify`): both are freed when not in use.
+    eng.release_verify_rows()?;
+    let width = eng.mtp_prefill_width(prompt.len())?;
+    let num_chunks = prompt.len().div_ceil(width);
+    if std::env::var("LEANSONIC_Q38_SPEC_DEBUG").as_deref() == Ok("1") {
+        eprintln!(
+            "[spec] prefill {} tokens in {num_chunks} chunk(s) of {width} rows ({} MiB free)",
+            prompt.len(),
+            eng.cuda_ctx().mem_info().map_or(0, |(f, _)| f >> 20)
+        );
+    }
+    let serial_warm = std::env::var("LEANSONIC_Q38_MTP_WARM").as_deref() == Ok("serial");
     let mut cur = 0u32;
     let mut draft = 0u32;
-    for (c, chunk) in prompt.chunks(Q38_MAX_BATCH).enumerate() {
+    for (c, chunk) in prompt.chunks(width).enumerate() {
         let is_last = c + 1 == num_chunks;
         let last_out = eng.prefill_chunk_for_mtp(chunk, is_last)?;
-        for r in 0..chunk.len() {
-            let i = c * Q38_MAX_BATCH + r;
-            match prompt.get(i + 1) {
-                Some(&next) => mtp.step_kv_only(row(eng, r)?, next, embed, lm_head)?,
-                None => {
-                    cur = last_out.expect("last chunk returns first greedy token");
-                    if need_initial_draft {
-                        draft = mtp.step(row(eng, r)?, cur, embed, lm_head)?;
-                    }
+        let row = |eng: &crate::qwen38_gpu::Qwen38GpuEngine, r: usize| {
+            eng.mtp_prefill_hc_row_ptr(chunk.len(), r)
+                .ok_or_else(|| "speculative prefill lost its HC rows".to_string())
+        };
+        // Rows whose next prompt token is known only write the drafter's KV (batched, #306);
+        // the prompt's last row also drafts the first token.
+        let start = c * width;
+        let kv_rows = chunk.len() - usize::from(is_last);
+        if kv_rows > 0 {
+            let next = &prompt[start + 1..start + 1 + kv_rows];
+            if serial_warm {
+                for (r, &t) in next.iter().enumerate() {
+                    mtp.step_kv_only(row(eng, r)?, t, embed, lm_head)?;
                 }
+            } else {
+                mtp.step_kv_only_rows(row(eng, 0)?, next, embed, lm_head)?;
+            }
+        }
+        if is_last {
+            cur = last_out.expect("last chunk returns first greedy token");
+            if need_initial_draft {
+                draft = mtp.step(row(eng, chunk.len() - 1)?, cur, embed, lm_head)?;
             }
         }
     }
+    // Decode only needs the `B <= 8` verify buffers. Holding the wide prompt workspace while
+    // decoding slowed every verify width on RTX PRO 5000 (`--spec auto` on the code prompt:
+    // `B = 2` `12.0 -> 9.9 ms`, `150 -> 194 tok/s`, interleaved runs), and re-allocating it for
+    // the next prompt did not show in the prefill time (`207 ms` either way).
+    eng.release_prefill_workspace()?;
+    mtp.release_warm_scratch()?;
     Ok((cur, draft, t0.elapsed().as_secs_f64() * 1000.0))
 }
 
@@ -1289,6 +1715,7 @@ pub fn spec_decode_tokens(
             break;
         }
         stats.cycles += 1;
+        let t_cycle = std::time::Instant::now();
         let q0 = mtp.position();
         seq.clear();
         seq.push(cur);
@@ -1299,7 +1726,11 @@ pub fn spec_decode_tokens(
             seq.push(d);
         }
         stats.drafted += seq.len() - 1;
+        let t_verify = std::time::Instant::now();
+        stats.draft_ms += (t_verify - t_cycle).as_secs_f64() * 1e3;
         let ver = eng.forward_verify_tokens(&seq)?;
+        let t_extend = std::time::Instant::now();
+        stats.record_verify(seq.len(), (t_extend - t_verify).as_secs_f64() * 1e3);
         let mut a = 0usize;
         while a + 1 < seq.len() && ver[a] == seq[a + 1] {
             a += 1;
@@ -1330,16 +1761,22 @@ pub fn spec_decode_tokens(
             mtp.step_kv_only(row(eng, r)?, seq[r + 1], embed, lm_head)?;
         }
         draft = mtp.step(row(eng, a)?, next, embed, lm_head)?;
+        stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
         cur = next;
     }
     Ok(out)
 }
 
-/// `--spec auto`: like [`spec_decode_tokens`], but each cycle's drafts come from the
-/// [`DraftPolicy`](crate::qwen38_suffix_drafter::DraftPolicy): a zero-weight suffix draft of up
-/// to 7 tokens when the context recurs, else MTP at depth `1..=k_max`. `history` is the prompt;
-/// the emitted tokens are appended as they are produced. The output equals plain greedy decode for
-/// any choice, because the target's verify decides every token.
+/// `--spec auto`: like [`spec_decode_tokens`], but each cycle's drafts are chosen online by the
+/// [`DraftPolicy`](crate::qwen38_suffix_drafter::DraftPolicy) (#297 part C, #306):
+///
+/// * a pure suffix copy of up to 7 tokens when the context recurs strongly enough;
+/// * otherwise MTP drafts added one at a time while the drafter's top-1 probability (its
+///   confidence bucket's running hit rate) makes each extra draft pay, up to `k_max` (`<= 7`,
+///   `W = 8`), followed by copied tokens that continue the drafted context (lookup chain).
+///
+/// `history` is the prompt; emitted tokens are appended as they are produced. The output equals
+/// plain greedy decode for any choice, because the target's verify decides every token.
 #[allow(clippy::too_many_arguments)]
 pub fn spec_decode_tokens_auto(
     eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
@@ -1355,7 +1792,7 @@ pub fn spec_decode_tokens_auto(
     mut on_token: impl FnMut(u32),
 ) -> Result<Vec<u32>, String> {
     use crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH;
-    use crate::qwen38_suffix_drafter::{DraftPlan, DraftPolicy, SuffixDrafter};
+    use crate::qwen38_suffix_drafter::{suffix_tier, CycleDrafts, DraftPolicy, SuffixDrafter};
     if !(1..Q38_MAX_VERIFY_BATCH).contains(&k_max) {
         return Err(format!("spec k must be 1..={}", Q38_MAX_VERIFY_BATCH - 1));
     }
@@ -1370,9 +1807,18 @@ pub fn spec_decode_tokens_auto(
             .ok_or_else(|| "speculative decode needs the batched verify path (Z24)".to_string())
     };
     let mut suffix = SuffixDrafter::with_history(history);
-    let mut policy = DraftPolicy::new(k_max.min(3));
+    let mut policy = DraftPolicy::new(k_max);
+    // Every verify stays within the checkpoint rows `spec_reserve_verify` placed (growing them
+    // later re-allocates all rows, possibly into host memory), so `k_max` caps copied drafts too.
+    let window = k_max
+        .max(eng.reserved_verify_rows())
+        .min(Q38_MAX_VERIFY_BATCH - 1);
     let mut cur = first_tok;
-    let mut draft = first_draft;
+    // The drafter's first draft for `cur` and its confidence (`None`: the next cycle is a pure
+    // suffix copy, so the drafter only wrote its KV row).
+    let mut first: Option<(u32, f32)> = Some((first_draft, mtp.last_conf()));
+    let mut copy: Vec<u32> = Vec::new();
+    let mut copy_tier = 0usize;
     let mut out = Vec::with_capacity(max_new_tokens + Q38_MAX_VERIFY_BATCH);
     let mut seq = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
     let push_emit = |out: &mut Vec<u32>, tok: u32, on_token: &mut dyn FnMut(u32)| -> bool {
@@ -1385,7 +1831,6 @@ pub fn spec_decode_tokens_auto(
     };
     // `cur` is known but not yet emitted; the suffix context includes it.
     suffix.push(cur);
-    let mut plan = DraftPlan::Mtp(1);
 
     while out.len() < max_new_tokens {
         if stop_tokens.contains(&cur) {
@@ -1397,35 +1842,67 @@ pub fn spec_decode_tokens_auto(
         }
         let t_cycle = std::time::Instant::now();
         stats.cycles += 1;
-        let cap = (max_new_tokens - out.len() - 1).min(Q38_MAX_VERIFY_BATCH - 1);
+        let cap = (max_new_tokens - out.len() - 1).min(window);
         let q0 = mtp.position();
         seq.clear();
         seq.push(cur);
-        match &mut plan {
-            DraftPlan::Mtp(k) => {
-                *k = (*k).min(cap).max(1);
-                seq.push(draft);
-                for _ in 1..*k {
-                    let d = mtp.step(mtp.hc_out(), *seq.last().unwrap(), embed, lm_head)?;
-                    seq.push(d);
+        let mut drafts = CycleDrafts::default();
+        let mtp_led = first.is_some();
+        if let Some((d1, c1)) = first {
+            // MTP drafts, one at a time while each raises the expected rate.
+            let (mut tokens, mut p_all) = (1.0f64, 1.0f64);
+            let (mut d, mut c) = (d1, c1);
+            loop {
+                let k = drafts.mtp_confs.len() + 1;
+                let p = policy.mtp_p(k - 1, c);
+                if k > cap || !policy.keep_mtp_draft(k, tokens, p_all * p) {
+                    break;
+                }
+                p_all *= p;
+                tokens += p_all;
+                seq.push(d);
+                drafts.mtp_confs.push(c);
+                // Only pay for the next drafter step if a draft as confident as this one would
+                // still be kept.
+                if k + 1 > cap || !policy.keep_mtp_draft(k + 1, tokens, p_all * p) {
+                    break;
+                }
+                d = mtp.step(mtp.hc_out(), d, embed, lm_head)?;
+                c = mtp.last_conf();
+            }
+            // Lookup chain: copied tokens that continue `.. cur, d1..dk`.
+            let room = cap - drafts.mtp_confs.len();
+            if room > 0 {
+                if let Some(prop) = suffix.propose_after(&seq[1..], room) {
+                    let l = policy.chain_len(&prop, drafts.mtp_confs.len(), room, tokens, p_all);
+                    if l > 0 {
+                        seq.extend_from_slice(&prop.tokens[..l]);
+                        drafts.suffix = Some((suffix_tier(prop.match_len), l));
+                        stats.suffix_drafted += l;
+                    }
                 }
             }
-            DraftPlan::Suffix { tokens, .. } => {
-                tokens.truncate(cap.max(1));
-                seq.extend_from_slice(tokens);
-                stats.suffix_cycles += 1;
-                stats.suffix_drafted += tokens.len();
-            }
+        } else {
+            copy.truncate(cap.max(1));
+            seq.extend_from_slice(&copy);
+            drafts.suffix = Some((copy_tier, copy.len()));
+            stats.suffix_cycles += 1;
+            stats.suffix_drafted += copy.len();
         }
         stats.drafted += seq.len() - 1;
+        let t_verify = std::time::Instant::now();
+        stats.draft_ms += (t_verify - t_cycle).as_secs_f64() * 1e3;
         let ver = eng.forward_verify_tokens(&seq)?;
+        let t_extend = std::time::Instant::now();
+        stats.record_verify(seq.len(), (t_extend - t_verify).as_secs_f64() * 1e3);
         let mut a = 0usize;
         while a + 1 < seq.len() && ver[a] == seq[a + 1] {
             a += 1;
         }
         stats.accepted += a;
-        if matches!(plan, DraftPlan::Suffix { .. }) {
-            stats.suffix_accepted += a;
+        stats.suffix_accepted += a.saturating_sub(drafts.mtp_confs.len());
+        if let (Some((d1, c1)), true) = (first, drafts.mtp_confs.is_empty()) {
+            policy.observe_first(c1, ver[0] == d1);
         }
         if stats.accept_hist.len() <= a {
             stats.accept_hist.resize(a + 1, 0);
@@ -1451,23 +1928,32 @@ pub fn spec_decode_tokens_auto(
         suffix.extend(&seq[1..=a]);
         suffix.push(next);
         let remaining = max_new_tokens - out.len();
-        let proposal = suffix.propose(remaining.saturating_sub(1).min(Q38_MAX_VERIFY_BATCH - 1));
-        let next_plan = policy.choose(proposal.as_ref(), remaining.saturating_sub(1).max(1));
+        let next_cap = remaining.saturating_sub(1).min(window);
+        let proposal = suffix.propose(next_cap);
+        let copy_len = policy.prefer_suffix(proposal.as_ref(), next_cap.max(1));
         // Draft extend: KV rows for the accepted positions; a full step at `a` only when the next
         // cycle drafts with MTP.
-        if matches!(plan, DraftPlan::Mtp(_)) {
+        if mtp_led {
             mtp.rewind(q0);
         }
         for r in 0..a {
             mtp.step_kv_only(row(eng, r)?, seq[r + 1], embed, lm_head)?;
         }
-        if matches!(next_plan, DraftPlan::Mtp(_)) {
-            draft = mtp.step(row(eng, a)?, next, embed, lm_head)?;
-        } else {
-            mtp.step_kv_only(row(eng, a)?, next, embed, lm_head)?;
+        match (copy_len, proposal) {
+            (Some(l), Some(p)) => {
+                mtp.step_kv_only(row(eng, a)?, next, embed, lm_head)?;
+                copy.clear();
+                copy.extend_from_slice(&p.tokens[..l]);
+                copy_tier = suffix_tier(p.match_len);
+                first = None;
+            }
+            _ => {
+                let d = mtp.step(row(eng, a)?, next, embed, lm_head)?;
+                first = Some((d, mtp.last_conf()));
+            }
         }
-        policy.observe(&plan, a, t_cycle.elapsed().as_secs_f64() * 1e3);
-        plan = next_plan;
+        stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
+        policy.observe(&drafts, a, t_cycle.elapsed().as_secs_f64() * 1e3);
         cur = next;
     }
     Ok(out)
@@ -1489,6 +1975,7 @@ pub fn spec_generate_streaming(
         return Ok(Vec::new());
     }
     let (cur, draft, prefill_ms) = spec_prefill_prompt(eng, mtp, refs, prompt, true)?;
+    spec_reserve_verify(eng, k, false)?;
     stats.prompt_s = prefill_ms / 1000.0;
     spec_decode_tokens(
         eng,
@@ -1564,7 +2051,109 @@ mod tests {
         }
         let (hc, e) = (fl(Q38_HC_D - short)?, fl(Q38_D)?);
         let (mut ph, mut pe) = (hc.ptr, e.ptr);
-        run("q38_mtp_add_bcast4", 40, &mut kargs![ph, pe])
+        run("q38_mtp_add_bcast4", 40, &mut kargs![ph, pe])?;
+
+        // Batched warm-up kernels (#306), `3` rows, `Grid: (_, 3)`: inputs of exactly the
+        // extent they read (`short` drops the last element of the strided / row inputs).
+        let rows = 3usize;
+        let run_rows = |name: &str, grid: u32, args: &mut [*mut c_void]| -> Result<(), String> {
+            if only.as_deref().is_some_and(|k| k != name) {
+                return Ok(());
+            }
+            let f = get(&ctx, m, name)?;
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        f,
+                        grid,
+                        rows as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "launch rows",
+                )?;
+            }
+            ctx.sync_compute()
+        };
+        for (n, stride) in [(Q38_D, Q38_HC_D), (Q38_HC_D, Q38_HC_D)] {
+            let (x, w, out) = (
+                fl((rows - 1) * stride + n - short)?,
+                fl(n)?,
+                DeviceBuf::alloc_zeroed(&ctx, rows * n * 4)?,
+            );
+            let (mut px, mut pw, mut nn, mut ps, mut po) =
+                (x.ptr, w.ptr, n as i32, stride as i32, out.ptr);
+            run_rows("q38_mtp_rmsnorm_rows", 1, &mut kargs![px, pw, nn, ps, po])?;
+        }
+        let (hc, e) = (fl(rows * Q38_HC_D)?, fl(rows * Q38_D - short)?);
+        let (mut ph, mut pe) = (hc.ptr, e.ptr);
+        run_rows("q38_mtp_add_bcast4_rows", 40, &mut kargs![ph, pe])?;
+
+        // `q38_mtp_argmax_conf` (#306, `Block: 1024`): logits of exactly `248,320` floats
+        // (`short` drops the last float4: a 16-byte planted fault), checked against the host.
+        if only.as_deref().is_some_and(|k| k != "q38_mtp_argmax_conf") {
+            return Ok(());
+        }
+        let logits: Vec<f32> = (0..Q38_VOCAB)
+            .map(|i| ((i * 7919) % 1009) as f32 * 0.01 - 5.0 + if i == 123_457 { 4.0 } else { 0.0 })
+            .collect();
+        let lg = DeviceBuf::from_host_bytes(
+            &ctx,
+            &logits[..Q38_VOCAB - 4 * short]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )?;
+        let (tok, conf, pos) = (
+            DeviceBuf::alloc_zeroed(&ctx, 4)?,
+            DeviceBuf::alloc_zeroed(&ctx, 4)?,
+            DeviceBuf::alloc_zeroed(&ctx, 4)?,
+        );
+        let f = get(&ctx, m, "q38_mtp_argmax_conf")?;
+        let (mut pl, mut pt, mut pc, mut pp) = (lg.ptr, tok.ptr, conf.ptr, pos.ptr);
+        let mut args = kargs![pl, pt, pc, pp];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    f,
+                    1,
+                    1,
+                    1,
+                    1024,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "launch q38_mtp_argmax_conf",
+            )?;
+        }
+        ctx.sync_compute()?;
+        if short == 0 {
+            let mut got = [0.0f32; 3];
+            tok.copy_to_host_f32(&mut got[..1])?;
+            conf.copy_to_host_f32(&mut got[1..2])?;
+            pos.copy_to_host_f32(&mut got[2..3])?;
+            let (t, c, p) = (got[0].to_bits() as i32, got[1], got[2].to_bits() as i32);
+            let m = logits.iter().cloned().fold(f32::MIN, f32::max);
+            let want_t = logits.iter().position(|&v| v == m).unwrap() as i32;
+            let want_c = 1.0 / logits.iter().map(|&v| ((v - m) as f64).exp()).sum::<f64>();
+            if t != want_t || (f64::from(c) - want_c).abs() > 1e-3 * want_c || p != 1 {
+                return Err(format!(
+                    "q38_mtp_argmax_conf: tok {t} conf {c} pos {p}, want {want_t} {want_c:.6} 1"
+                ));
+            }
+            eprintln!("q38_mtp_argmax_conf: tok {t} conf {c:.6} (host {want_c:.6})");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1808,7 +2397,7 @@ mod tests {
             let same = got == reference;
             ok &= same;
             eprintln!(
-                "spec {k}: equal {same} (first diff {first_diff:?}), {} cycles, accepted {}/{} drafts ({:.1}%), {:.2} tokens/cycle, rollbacks {}, accepted-count histogram {:?}, decode {:.2} tok/s (prompt {:.0} ms)",
+                "spec {k}: equal {same} (first diff {first_diff:?}), {} cycles, accepted {}/{} drafts ({:.1}%), {:.2} tokens/cycle, rollbacks {}, accepted-count histogram {:?}, decode {:.2} tok/s (prompt {:.0} ms) | verify {} | draft {:.0} ms extend {:.0} ms",
                 stats.cycles,
                 stats.accepted,
                 stats.drafted,
@@ -1817,7 +2406,10 @@ mod tests {
                 stats.rollbacks,
                 stats.accept_hist,
                 n as f64 / spec_s,
-                stats.prompt_s * 1e3
+                stats.prompt_s * 1e3,
+                stats.verify_summary(),
+                stats.draft_ms,
+                stats.extend_ms
             );
         }
         // `--spec auto` (#297): SuffixDrafter + MTP under DraftPolicy must equal greedy too.
@@ -1828,6 +2420,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let (cur, draft, prefill_ms) =
                 spec_prefill_prompt(&mut eng, &mut mtp, (embed, lm_head), &prompt, true)?;
+            let k_auto = spec_reserve_verify(&mut eng, 7, true)?;
             let got = spec_decode_tokens_auto(
                 &mut eng,
                 &mut mtp,
@@ -1836,7 +2429,7 @@ mod tests {
                 cur,
                 draft,
                 n,
-                3,
+                k_auto,
                 &[],
                 &mut stats,
                 |_| {},
@@ -1846,7 +2439,7 @@ mod tests {
             let same = got == reference;
             ok &= same;
             eprintln!(
-                "spec auto: equal {same} (first diff {first_diff:?}), {} cycles, accepted {}/{} drafts, {:.2} tokens/cycle, suffix cycles {} accepted {}/{}, decode {:.2} tok/s",
+                "spec auto: equal {same} (first diff {first_diff:?}), {} cycles, accepted {}/{} drafts, {:.2} tokens/cycle, suffix cycles {} accepted {}/{}, decode {:.2} tok/s (prompt {prefill_ms:.0} ms) | verify {} | draft {:.0} ms extend {:.0} ms | hist {:?}",
                 stats.cycles,
                 stats.accepted,
                 stats.drafted,
@@ -1855,6 +2448,10 @@ mod tests {
                 stats.suffix_accepted,
                 stats.suffix_drafted,
                 n as f64 / spec_s,
+                stats.verify_summary(),
+                stats.draft_ms,
+                stats.extend_ms,
+                stats.accept_hist,
             );
         }
         if !ok {

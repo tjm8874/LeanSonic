@@ -36,13 +36,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 | LeanSonic component | Inspired by | Status |
 | :--- | :--- | :--- |
 | `crates/leansonic-core/src/qwen38_suffix_drafter.rs` — `SuffixDrafter`. It uses pure Rust `std` with no VRAM: hash indices for 8-, 4- and 3-grams over the prompt and history, rejects collisions by comparing tokens, and drafts up to 7 tokens. | Basalt, Strata | Implemented (#297, part C) |
-| `crates/leansonic-core/src/qwen38_suffix_drafter.rs` — `DraftPolicy`. Each cycle it picks the draft source (suffix vs MTP, depth `1..3`) and length to maximise expected tokens per millisecond, using online EMAs of acceptance and measured cycle time. | Basalt, Strata | Implemented (#297, part C) |
+| `crates/leansonic-core/src/qwen38_suffix_drafter.rs` — `DraftPolicy`. Each cycle it picks the draft source (suffix vs MTP, depth `1..7` since #306) and length to maximise expected tokens per millisecond, using online EMAs of acceptance and measured cycle time. | Basalt, Strata | Implemented (#297 part C, #306) |
 | `crates/leansonic-core/src/qwen38_mtp.rs` — `spec_decode_tokens_auto`, the hybrid suffix + MTP draft/verify loop behind `--spec auto` | Basalt, Strata | Implemented (#297, part C) |
+| `kernels/qwen38_mtp_sm120.cu` `q38_mtp_argmax_conf` + `DraftPolicy` confidence gate — the MTP draft's top-1 softmax probability (one online-softmax pass) decides, through running per-confidence-bucket hit rates, whether each further MTP draft is worth verifying (a `min_p`-style early stop), letting confident chains run to the full `W = 8` window | Basalt, Strata | Implemented (#306, Step 1) |
+| `SuffixDrafter::propose_after` lookup chain — copied tokens that continue an MTP draft are appended to the same verify window while they raise the expected rate | Basalt, Strata | Implemented (#306, Step 1) |
+| `spec_prefill_prompt` on the wide Tensor Core prompt path (#302) with verify checkpoints reserved first, so `--spec` prompts are processed in the same chunks as `--spec 0` | Basalt, Strata | Implemented (#306, Step 1) |
 | `crates/leansonic-core/src/qwen38_engram.rs` & `kernels/qwen38_engram_sm120.cu` — Tiered GPU VRAM + CUDA Pinned/Locked Host RAM (`DEVICEMAP`) Engram placement, direct GPU `Q38TILE4`/`Planes` gather (~6.8x lower PCIe traffic, 0 B from VRAM), and dedicated `ple_stream` Layer-0 asynchronous fork-join overlap (captured natively in CUDA Graphs & zero-stall chunked prefill) | Basalt, Strata | Implemented (#298) |
 | Wide prompt projection, grouped Z24 experts and four-stream Hyper-Connection (prefill) | Basalt, Strata | #296 Wave 1 |
 | Fused HC and cross-half residual folding in B=1 decode | Basalt | Implemented (#305) |
 | `crates/leansonic-core/src/qwen38_qsa.rs` & `kernels/qwen38_qsa_sm120.cu` — Group-32 affine INT8 QSA KV cache, fixed-grid CUDA-Graph-safe 4-pass Radix Top-512 block selector, and `12:1` GQA FP16 Tensor Core `16`-Split-KV decode & Sparse FlashAttention with 0-extra-register `s_lo`/`s_hi` score reuse | Basalt, Strata | Implemented (#303) |
-| Compact-vocabulary / 2-bit proxy MTP head with context rows (part B) | Basalt, Strata | Not yet implemented |
+| Compact-vocabulary / 2-bit proxy MTP head with context rows (part B) | Basalt, Strata | Not yet implemented (#306 Step 2) |
 | Multi-row Tensor Core verify for `T = 2..8` and fused QSA decode (part D) | Basalt | Not yet implemented |
 
 ## Clean-room and formal-verification scope
@@ -58,9 +61,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   2. Accept the longest agreeing prefix.
   3. Append the target's own token at the first mismatch.
 
-  Drafter quality therefore changes speed only, never output.
+  Drafter quality therefore changes speed only, never output. Since #306 the same holds for
+  any *sequence* of drafters, one per verify cycle (`specDecodeSeq_eq_soloGreedy`,
+  `spec_stateful_drafter_eq_solo_greedy`, `spec_window8_eq_solo_greedy`), which covers
+  `--spec auto`'s stateful policy: its drafts depend on measured cycle times, confidence
+  gates and lookup chains, not on the token history alone.
 - **What is tested, not proven.** The Rust and CUDA implementations are checked against
-  that statement on real hardware with 0-ULP token-equality tests (Solo vs `--spec 1..3`
-  vs `--spec auto`, on English, Japanese and JSON/code prompts) and `leansonic canary`.
+  that statement on real hardware with 0-ULP token-equality tests (Solo vs `--spec 1..7`
+  vs `--spec auto`, on English, Japanese, technical-prose and JSON/code prompts) and
+  `leansonic canary`.
   CUDA kernels are not modelled in Lean beyond their `KernelResourceSpec` resource
   bounds.

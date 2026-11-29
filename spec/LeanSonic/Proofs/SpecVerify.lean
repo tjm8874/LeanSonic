@@ -151,4 +151,62 @@ theorem spec_any_drafter_length (f : List Nat → Nat) (g : List Nat → List Na
     (specDecode f g h n n).length = n := by
   rw [spec_any_drafter_eq_solo_greedy, soloGreedy_length]
 
+/-! ### Drafters with hidden state (#306)
+
+`--spec auto` decides each cycle's drafts with an online policy whose state includes measured
+wall-clock cycle times, so its drafts are not a function of the token history alone. We model
+that as an arbitrary *sequence* of drafters `gs : Nat → List Nat → List Nat`, cycle `i` using
+`gs i` (which may therefore encode any timing, confidence gate, suffix copy or lookup chain), and
+show the output is still the Solo greedy sequence. -/
+
+/-- Speculative decode where cycle `i` drafts with `gs i`. -/
+def specDecodeSeq (f : List Nat → Nat) :
+    (Nat → List Nat → List Nat) → List Nat → Nat → Nat → List Nat
+  | _, _, 0, _ => []
+  | _, _, _ + 1, 0 => []
+  | gs, h, fuel + 1, r + 1 =>
+    let e := verifyEmit f h ((gs 0 h).take r)
+    e ++ specDecodeSeq f (fun i => gs (i + 1)) (h ++ e) fuel (r + 1 - e.length)
+
+theorem specDecodeSeq_eq_soloGreedy (f : List Nat → Nat) :
+    ∀ (fuel : Nat) (gs : Nat → List Nat → List Nat) (h : List Nat) (r : Nat), r ≤ fuel →
+      specDecodeSeq f gs h fuel r = soloGreedy f h r := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro gs h r hr
+    have : r = 0 := by omega
+    subst this
+    simp [specDecodeSeq, soloGreedy]
+  | succ fuel ih =>
+    intro gs h r hr
+    cases r with
+    | zero => simp [specDecodeSeq, soloGreedy]
+    | succ r =>
+      simp only [specDecodeSeq]
+      have hpos := verifyEmit_length_pos f h ((gs 0 h).take r)
+      have hle := verifyEmit_length_le f h ((gs 0 h).take r)
+      have htake : ((gs 0 h).take r).length ≤ r := List.length_take_le r (gs 0 h)
+      have heq := verifyEmit_eq_soloGreedy f h ((gs 0 h).take r)
+      generalize hk : (verifyEmit f h ((gs 0 h).take r)).length = k at hpos hle heq
+      rw [ih (fun i => gs (i + 1)) (h ++ verifyEmit f h ((gs 0 h).take r)) (r + 1 - k)
+        (by omega), heq]
+      rw [← soloGreedy_add]
+      congr 1
+      omega
+
+/-- Any per-cycle drafter sequence (stateful policy, timing, confidence gate, lookup chain, up
+to the `W = 8` window) emits exactly the Solo greedy tokens. -/
+theorem spec_stateful_drafter_eq_solo_greedy (f : List Nat → Nat)
+    (gs : Nat → List Nat → List Nat) (h : List Nat) (n : Nat) :
+    specDecodeSeq f gs h n n = soloGreedy f h n :=
+  specDecodeSeq_eq_soloGreedy f n gs h n (Nat.le_refl n)
+
+/-- The window cap is harmless: truncating every draft to `7` tokens (`W = 8`) is just another
+drafter sequence. -/
+theorem spec_window8_eq_solo_greedy (f : List Nat → Nat)
+    (gs : Nat → List Nat → List Nat) (h : List Nat) (n : Nat) :
+    specDecodeSeq f (fun i hist => (gs i hist).take 7) h n n = soloGreedy f h n :=
+  spec_stateful_drafter_eq_solo_greedy f _ h n
+
 end LeanSonic.Proofs
