@@ -4609,4 +4609,5 @@ extern "C" __global__ void q38_embed_q8_hc4(
 #ifndef __CUDACC_RTC__
 #include "qwen38_prefill_sm120.cu"
 #include "qwen38_qsa_sm120.cu"
+#include "qwen38_gdn_wy_sm120.cu"
 #endif

@@ -25,6 +25,7 @@ pub(super) struct QsaFastKernels {
     pub(super) score_tc: CUfunction,
     pub(super) select_compact_batch: CUfunction,
     pub(super) attn_sparse_tc_i8: CUfunction,
+    pub(super) attn_sparse4_tc_i8: CUfunction,
 }
 
 impl QsaFastKernels {
@@ -41,6 +42,7 @@ impl QsaFastKernels {
                 get("q38_qsa_score_blocks_tc")?,
                 get("q38_qsa_select_top512_compact_batch")?,
                 get("q38_qsa_attn_sparse_tc_i8")?,
+                get("q38_qsa_attn_sparse4_tc_i8")?,
             ) {
                 (
                     Some(prep_i8),
@@ -52,37 +54,53 @@ impl QsaFastKernels {
                     Some(score_tc),
                     Some(select_compact_batch),
                     Some(attn_sparse_tc_i8),
-                ) => Some(Self {
-                    prep_i8,
-                    score_graph,
-                    select_compact,
-                    attn_split_i8,
-                    attn_reduce,
-                    prep_batch_i8,
-                    score_tc,
-                    select_compact_batch,
-                    attn_sparse_tc_i8,
-                }),
+                    Some(attn_sparse4_tc_i8),
+                ) => {
+                    unsafe {
+                        // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8 (`88 KiB` for `QsaSparse4Smem`)
+                        check_cu(
+                            (ctx.api.cuFuncSetAttribute)(attn_sparse4_tc_i8, 8, 90_112),
+                            "cuFuncSetAttribute(q38_qsa_attn_sparse4_tc_i8, 90112)",
+                        )?;
+                    }
+                    Some(Self {
+                        prep_i8,
+                        score_graph,
+                        select_compact,
+                        attn_split_i8,
+                        attn_reduce,
+                        prep_batch_i8,
+                        score_tc,
+                        select_compact_batch,
+                        attn_sparse_tc_i8,
+                        attn_sparse4_tc_i8,
+                    })
+                }
                 _ => None,
             },
         )
     }
 }
 
+pub(super) const QSA_ATTN_SPLITS: usize = 66;
+
 pub(super) struct QsaDecodeScratch {
     pub(super) sel_blocks: DeviceBuf, // [512] i32
-    pub(super) part_m: DeviceBuf,     // [24 * 16] f32
-    pub(super) part_l: DeviceBuf,     // [24 * 16] f32
-    pub(super) part_o: DeviceBuf,     // [24 * 16 * 256] f32
+    pub(super) part_m: DeviceBuf,     // [24 * 66] f32
+    pub(super) part_l: DeviceBuf,     // [24 * 66] f32
+    pub(super) part_o: DeviceBuf,     // [24 * 66 * 256] f32
 }
 
 impl QsaDecodeScratch {
     pub(super) fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
         Ok(Self {
             sel_blocks: DeviceBuf::alloc_zeroed(ctx, 512 * 4)?,
-            part_m: DeviceBuf::alloc_zeroed(ctx, 24 * 16 * 4)?,
-            part_l: DeviceBuf::alloc_zeroed(ctx, 24 * 16 * 4)?,
-            part_o: DeviceBuf::alloc_zeroed(ctx, 24 * 16 * 256 * 4)?,
+            part_m: DeviceBuf::alloc_zeroed(ctx, Q38_MAX_VERIFY_BATCH * 24 * QSA_ATTN_SPLITS * 4)?,
+            part_l: DeviceBuf::alloc_zeroed(ctx, Q38_MAX_VERIFY_BATCH * 24 * QSA_ATTN_SPLITS * 4)?,
+            part_o: DeviceBuf::alloc_zeroed(
+                ctx,
+                Q38_MAX_VERIFY_BATCH * 24 * QSA_ATTN_SPLITS * 256 * 4,
+            )?,
         })
     }
 }
@@ -153,13 +171,14 @@ impl Qwen38GpuEngine {
             )?;
         }
 
-        // Fixed-grid CUDA-Graph-safe scorer + 4-pass radix Top-512 compact selector
+        // Fixed-grid CUDA-Graph-safe scorer + single-read radix Top-512 compact selector
         let (mut sc_buf, mut sel_buf) = (self.d_qsa_scores.ptr, scratch.sel_blocks.ptr);
-        let mut p_sc = kargs![iq, ibk, pos_p, sc_buf];
+        let mut zero_stride: i32 = 0;
+        let mut p_sc = kargs![iq, ibk, pos_p, zero_stride, sc_buf];
         self.launch_kern(
             stream,
             qk.score_graph,
-            (64, 1),
+            (110, 1),
             256,
             &mut p_sc,
             "q38_qsa_score_blocks_graph",
@@ -185,7 +204,7 @@ impl Qwen38GpuEngine {
         self.launch_kern(
             stream,
             qk.attn_split_i8,
-            (2, 16),
+            (2, QSA_ATTN_SPLITS as u32),
             128,
             &mut p_split,
             "q38_qsa_attn_split_i8",
@@ -209,6 +228,8 @@ impl Qwen38GpuEngine {
         qk: &QsaFastKernels,
         bb: &Qwen38BatchBuffers,
         b_count: usize,
+        pos_dev_ptr: CUdeviceptr,
+        host_pos_base: usize,
         q_norm_w: &DeviceBuf,
         k_norm_w: &DeviceBuf,
         idx_q_norm_w: &DeviceBuf,
@@ -222,21 +243,15 @@ impl Qwen38GpuEngine {
     ) -> Result<(), String> {
         let b_u32 = b_count as u32;
         let (mut qp, mut qnw, mut knw, mut iqnw, mut invf, mut pos_p) = (
-            bb.d_b_gdn_in.ptr,
+            bb.gdn_in_ptr(),
             q_norm_w.ptr,
             k_norm_w.ptr,
             idx_q_norm_w.ptr,
             self.inv_freq32.ptr,
-            self.d_pos.ptr,
+            pos_dev_ptr,
         );
-        let (mut qrot, mut qgate, mut kc, mut vc, mut iq, mut irk) = (
-            bb.d_b_q_rot.ptr,
-            bb.d_b_q_gate.ptr,
-            k_cache.ptr,
-            v_cache.ptr,
-            bb.d_b_idx_q.ptr,
-            idx_raw_k_cache.ptr,
-        );
+        let (mut qrot, mut qgate, mut iq, mut sc_b, mut sel_b) = bb.qsa_ptrs(b_count);
+        let (mut kc, mut vc, mut irk) = (k_cache.ptr, v_cache.ptr, idx_raw_k_cache.ptr);
         let mut ks_p = k_scales.map_or(0u64, |b| b.ptr);
         let mut vs_p = v_scales.map_or(0u64, |b| b.ptr);
         let mut is_i8: i32 = i32::from(k_scales.is_some());
@@ -275,12 +290,58 @@ impl Qwen38GpuEngine {
             "q38_qsa_build_blocks_batch",
         )?;
 
-        let max_seq_in_chunk = self.host_pos + b_count;
-        let max_blocks = (max_seq_in_chunk / 4) as u32;
         let mut mstride = bb.mask_stride as i32;
         let mut brows = b_count as i32;
-        let (mut sc_b, mut sel_b) = (bb.d_b_qsa_scores.ptr, bb.d_b_qsa_mask.ptr);
+        let mut aout = bb.qsa_out_ptr();
 
+        if !bb.alias_wide && b_count <= Q38_MAX_VERIFY_BATCH {
+            // `0-ULP` Solo-identical CUDA-Graph-safe path for `T = 1..8` speculative verify!
+            let mut p_sc = kargs![iq, ibk, pos_p, mstride, sc_b];
+            self.launch_kern(
+                stream,
+                qk.score_graph,
+                (110, b_u32),
+                256,
+                &mut p_sc,
+                "q38_qsa_score_blocks_graph",
+            )?;
+
+            let mut p_sel = kargs![sc_b, pos_p, mstride, sel_b];
+            self.launch_kern(
+                stream,
+                qk.select_compact_batch,
+                (1, b_u32),
+                256,
+                &mut p_sel,
+                "q38_qsa_select_top512_compact_batch",
+            )?;
+
+            let scratch = &self.qsa_scratch;
+            let (mut pm, mut pl, mut po) =
+                (scratch.part_m.ptr, scratch.part_l.ptr, scratch.part_o.ptr);
+            let mut p_split = kargs![qrot, kc, ks_p, vc, vs_p, sel_b, pos_p, is_i8, pm, pl, po];
+            self.launch_kern(
+                stream,
+                qk.attn_split_i8,
+                (2, (QSA_ATTN_SPLITS * b_count) as u32),
+                128,
+                &mut p_split,
+                "q38_qsa_attn_split_i8",
+            )?;
+
+            let mut p_red = kargs![pm, pl, po, qgate, aout];
+            return self.launch_kern(
+                stream,
+                qk.attn_reduce,
+                (24, b_u32),
+                256,
+                &mut p_red,
+                "q38_qsa_attn_reduce",
+            );
+        }
+
+        let max_seq_in_chunk = host_pos_base + b_count;
+        let max_blocks = (max_seq_in_chunk / 4) as u32;
         if max_blocks > 512 {
             let grid_x = max_blocks.div_ceil(32);
             let grid_y = b_u32.div_ceil(4);
@@ -293,19 +354,44 @@ impl Qwen38GpuEngine {
                 &mut p_sc,
                 "q38_qsa_score_blocks_tc",
             )?;
+
+            let mut p_sel = kargs![sc_b, pos_p, mstride, sel_b];
+            self.launch_kern(
+                stream,
+                qk.select_compact_batch,
+                (1, b_u32),
+                256,
+                &mut p_sel,
+                "q38_qsa_select_top512_compact_batch",
+            )?;
         }
 
-        let mut p_sel = kargs![sc_b, pos_p, mstride, sel_b];
-        self.launch_kern(
-            stream,
-            qk.select_compact_batch,
-            (1, b_u32),
-            256,
-            &mut p_sel,
-            "q38_qsa_select_top512_compact_batch",
-        )?;
+        if max_blocks <= 512 && b_count >= 4 {
+            let mut p_attn4 =
+                kargs![qrot, qgate, kc, ks_p, vc, vs_p, sel_b, pos_p, brows, is_i8, aout];
+            return self.launch_kern_smem(
+                stream,
+                qk.attn_sparse4_tc_i8,
+                (2, b_u32.div_ceil(4)),
+                256,
+                88_064,
+                &mut p_attn4,
+                "q38_qsa_attn_sparse4_tc_i8",
+            );
+        }
 
-        let mut aout = bb.d_b_gdn_out.ptr;
+        if max_blocks <= 512 {
+            let mut p_sel = kargs![sc_b, pos_p, mstride, sel_b];
+            self.launch_kern(
+                stream,
+                qk.select_compact_batch,
+                (1, b_u32),
+                256,
+                &mut p_sel,
+                "q38_qsa_select_top512_compact_batch",
+            )?;
+        }
+
         let mut p_attn = kargs![qrot, qgate, kc, ks_p, vc, vs_p, sel_b, pos_p, is_i8, aout];
         self.launch_kern(
             stream,

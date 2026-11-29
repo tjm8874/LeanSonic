@@ -11,3 +11,4 @@ import LeanSonic.Proofs.SpecVerify
 import LeanSonic.Emit
 import LeanSonic.Proofs.Qwen38PrefillTc
 import LeanSonic.Proofs.Qwen38QsaTc
+import LeanSonic.Proofs.Qwen38GdnWy
