@@ -117,6 +117,8 @@ macro_rules! kargs {
 
 #[path = "qwen38_prefill.rs"]
 pub(crate) mod prefill;
+#[path = "qwen38_qsa.rs"]
+pub(crate) mod qsa;
 
 #[inline]
 fn bf16_to_f32(b: u16) -> f32 {
@@ -582,6 +584,8 @@ enum AttentionBranchGpu {
         idx_k_norm_w: DeviceBuf,
         k_cache_fp16: DeviceBuf,
         v_cache_fp16: DeviceBuf,
+        k_scales_f16: Option<DeviceBuf>,
+        v_scales_f16: Option<DeviceBuf>,
         idx_raw_k_cache: DeviceBuf,
         idx_block_k_cache: DeviceBuf,
     },
@@ -992,6 +996,7 @@ struct Qwen38KernelFns {
     bf16_router_512_b4: CUfunction,
     softmax_topk10_batch: CUfunction,
     gr_prefill: Option<prefill::GrKernels>,
+    qsa_fast: Option<qsa::QsaFastKernels>,
     prefill_gemm: Option<CUfunction>,
     prefill_unpack: Option<CUfunction>,
     prefill_pack: Option<CUfunction>,
@@ -1222,6 +1227,8 @@ pub struct Qwen38GpuEngine {
     d_idx_q: DeviceBuf,
     d_qsa_scores: DeviceBuf,
     d_qsa_mask: DeviceBuf,
+    qsa_scratch: qsa::QsaDecodeScratch,
+    qsa_kv_int8: bool,
     d_attn_out: DeviceBuf,
     d_router_logits: DeviceBuf,
     d_sel_ids10: DeviceBuf,
@@ -1358,6 +1365,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         bf16_router_512_b4: get_fn("q38_bf16_router_512_b4")?,
         softmax_topk10_batch: get_fn("q38_softmax_topk10_batch")?,
         gr_prefill: prefill::GrKernels::load(ctx, module)?,
+        qsa_fast: qsa::QsaFastKernels::load(ctx, module)?,
         prefill_gemm: optional_module_function(ctx, module, "q38_prefill_packed_gemm")?,
         prefill_unpack: optional_module_function(ctx, module, "q38_prefill_unpack_weights")?,
         prefill_pack: optional_module_function(ctx, module, "q38_prefill_pack_fp16")?,
@@ -1598,6 +1606,8 @@ impl Qwen38GpuEngine {
         let d_idx_q = DeviceBuf::alloc_zeroed(&ctx, 512 * 4)?;
         let d_qsa_scores = DeviceBuf::alloc_zeroed(&ctx, init_blocks * 4)?;
         let d_qsa_mask = DeviceBuf::alloc_zeroed(&ctx, init_blocks * 4)?;
+        let qsa_scratch = qsa::QsaDecodeScratch::alloc(&ctx)?;
+        let qsa_kv_int8 = fns.qsa_fast.is_some() && qsa::kv_int8_requested();
         let d_attn_out = DeviceBuf::alloc_zeroed(&ctx, 6_144 * 4)?;
         let d_router_logits = DeviceBuf::alloc_zeroed(&ctx, Q38_EXP * 4)?;
         let d_sel_ids10 = DeviceBuf::alloc_zeroed(&ctx, Q38_TOP_K * 4)?;
@@ -1856,8 +1866,19 @@ impl Qwen38GpuEngine {
                     &[128],
                     zero_centered,
                 )?;
-                let k_cache_fp16 = DeviceBuf::alloc_zeroed(&ctx, kv_cap * 512 * 2)?;
-                let v_cache_fp16 = DeviceBuf::alloc_zeroed(&ctx, kv_cap * 512 * 2)?;
+                let kv_elem_bytes = if qsa_kv_int8 { 1usize } else { 2usize };
+                let k_cache_fp16 = DeviceBuf::alloc_zeroed(&ctx, kv_cap * 512 * kv_elem_bytes)?;
+                let v_cache_fp16 = DeviceBuf::alloc_zeroed(&ctx, kv_cap * 512 * kv_elem_bytes)?;
+                let k_scales_f16 = if qsa_kv_int8 {
+                    Some(DeviceBuf::alloc_zeroed(&ctx, kv_cap * 64)?)
+                } else {
+                    None
+                };
+                let v_scales_f16 = if qsa_kv_int8 {
+                    Some(DeviceBuf::alloc_zeroed(&ctx, kv_cap * 64)?)
+                } else {
+                    None
+                };
                 let idx_raw_k_cache = DeviceBuf::alloc_zeroed(&ctx, kv_cap * 128 * 4)?;
                 let idx_block_k_cache = DeviceBuf::alloc_zeroed(&ctx, init_blocks * 128 * 4)?;
                 AttentionBranchGpu::Qsa {
@@ -1869,6 +1890,8 @@ impl Qwen38GpuEngine {
                     idx_k_norm_w,
                     k_cache_fp16,
                     v_cache_fp16,
+                    k_scales_f16,
+                    v_scales_f16,
                     idx_raw_k_cache,
                     idx_block_k_cache,
                 }
@@ -2224,6 +2247,8 @@ impl Qwen38GpuEngine {
             d_idx_q,
             d_qsa_scores,
             d_qsa_mask,
+            qsa_scratch,
+            qsa_kv_int8,
             d_attn_out,
             d_router_logits,
             d_sel_ids10,
@@ -2490,13 +2515,19 @@ impl Qwen38GpuEngine {
         // scratch before deciding whether KV growth must evict any experts.
         self.wide_prefill = None;
 
+        // Release temporary wide-prefill scratch (~450 MiB) before checking `free_vram`
+        // so transient prefill workspace never triggers unnecessary MoE layer demotion!
+        self.wide_prefill = None;
+
         let mut new_cap = self.kv_cap.max(4096);
         while new_cap < needed_tokens {
             new_cap = (new_cap * 2).min(self.max_ctx);
         }
         let delta_tokens = new_cap.saturating_sub(self.kv_cap);
-        // 12 QSA layers × (`1024 B` K + `1024 B` V + `512 B` idx_raw_k + `128 B` idx_block_k) = `32,256 B/tok`
-        let extra_vram_needed = delta_tokens * 32_256 + 192 * 1024 * 1024;
+        // 12 QSA layers: Group-32 Affine INT8 (`576 B` K + `576 B` V + `512 B` idx_raw + `128 B` idx_blk
+        // = `21,504 B/tok`) vs FP16 (`32,256 B/tok`).
+        let qsa_bytes_per_tok = if self.qsa_kv_int8 { 21_504 } else { 32_256 };
+        let extra_vram_needed = delta_tokens * qsa_bytes_per_tok + 128 * 1024 * 1024;
         let (mut free_vram, _) = self.ctx.mem_info()?;
 
         // Reclaim VRAM from cold Engram shards (~1.5 KiB/tok PCIe cost) BEFORE demoting hot
@@ -2539,6 +2570,8 @@ impl Qwen38GpuEngine {
             if let AttentionBranchGpu::Qsa {
                 k_cache_fp16,
                 v_cache_fp16,
+                k_scales_f16,
+                v_scales_f16,
                 idx_raw_k_cache,
                 idx_block_k_cache,
                 ..
@@ -2566,10 +2599,25 @@ impl Qwen38GpuEngine {
                     Ok(nb)
                 };
 
-                let nk = grow_buf(k_cache_fp16, new_cap * 512 * 2, valid_toks * 512 * 2)?;
+                let kv_elem_bytes = if self.qsa_kv_int8 { 1usize } else { 2usize };
+                let nk = grow_buf(
+                    k_cache_fp16,
+                    new_cap * 512 * kv_elem_bytes,
+                    valid_toks * 512 * kv_elem_bytes,
+                )?;
                 *k_cache_fp16 = nk;
-                let nv = grow_buf(v_cache_fp16, new_cap * 512 * 2, valid_toks * 512 * 2)?;
+                let nv = grow_buf(
+                    v_cache_fp16,
+                    new_cap * 512 * kv_elem_bytes,
+                    valid_toks * 512 * kv_elem_bytes,
+                )?;
                 *v_cache_fp16 = nv;
+                if let Some(ks) = k_scales_f16 {
+                    *ks = grow_buf(ks, new_cap * 64, valid_toks * 64)?;
+                }
+                if let Some(vs) = v_scales_f16 {
+                    *vs = grow_buf(vs, new_cap * 64, valid_toks * 64)?;
+                }
                 let nraw = grow_buf(idx_raw_k_cache, new_cap * 128 * 4, valid_toks * 128 * 4)?;
                 *idx_raw_k_cache = nraw;
                 let nblk = grow_buf(
@@ -3867,6 +3915,8 @@ impl Qwen38GpuEngine {
                     idx_k_norm_w,
                     k_cache_fp16,
                     v_cache_fp16,
+                    k_scales_f16,
+                    v_scales_f16,
                     idx_raw_k_cache,
                     idx_block_k_cache,
                 } => {
@@ -3877,73 +3927,91 @@ impl Qwen38GpuEngine {
                         self.d_qsa_proj.ptr,
                         1,
                     )?;
-                    let (mut qp, mut qnw, mut knw, mut iqnw, mut iknw, mut invf, mut pos_p) = (
-                        self.d_qsa_proj.ptr,
-                        q_norm_w.ptr,
-                        k_norm_w.ptr,
-                        idx_q_norm_w.ptr,
-                        idx_k_norm_w.ptr,
-                        self.inv_freq32.ptr,
-                        self.d_pos.ptr,
-                    );
-                    let (mut qrot, mut qgate, mut kc, mut vc, mut iq, mut irk, mut ibk) = (
-                        self.d_q_rot.ptr,
-                        self.d_q_gate.ptr,
-                        k_cache_fp16.ptr,
-                        v_cache_fp16.ptr,
-                        self.d_idx_q.ptr,
-                        idx_raw_k_cache.ptr,
-                        idx_block_k_cache.ptr,
-                    );
-                    let mut p_prep = kargs![
-                        qp, qnw, knw, iqnw, iknw, invf, pos_p, qrot, qgate, kc, vc, iq, irk, ibk
-                    ];
-                    self.launch_kern(
-                        stream,
-                        self.fns.qsa_prep_and_cache,
-                        (31, 1),
-                        256,
-                        &mut p_prep,
-                        "q38_qsa_prep_and_cache",
-                    )?;
-
-                    let seq_len = self.host_pos + 1;
-                    let n_blocks = (seq_len / 4) as i32;
-                    let mut use_mask: i32 = if n_blocks > 512 { 1 } else { 0 };
-                    if use_mask == 1 {
-                        let (mut nb, mut sc_buf, mut mask_buf) =
-                            (n_blocks, self.d_qsa_scores.ptr, self.d_qsa_mask.ptr);
-                        let grid_sb = (n_blocks as u32).div_ceil(8);
-                        let mut p_sc = kargs![iq, ibk, nb, sc_buf];
-                        let mut p_sel = kargs![sc_buf, nb, mask_buf];
-                        self.launch_kern(
+                    if let Some(qk) = &self.fns.qsa_fast {
+                        self.launch_qsa_decode_fast(
                             stream,
-                            self.fns.qsa_score_blocks,
-                            (grid_sb, 1),
-                            256,
-                            &mut p_sc,
-                            "q38_qsa_score_blocks",
+                            qk,
+                            q_norm_w,
+                            k_norm_w,
+                            idx_q_norm_w,
+                            idx_k_norm_w,
+                            k_cache_fp16,
+                            v_cache_fp16,
+                            k_scales_f16.as_ref(),
+                            v_scales_f16.as_ref(),
+                            idx_raw_k_cache,
+                            idx_block_k_cache,
                         )?;
+                    } else {
+                        let (mut qp, mut qnw, mut knw, mut iqnw, mut iknw, mut invf, mut pos_p) = (
+                            self.d_qsa_proj.ptr,
+                            q_norm_w.ptr,
+                            k_norm_w.ptr,
+                            idx_q_norm_w.ptr,
+                            idx_k_norm_w.ptr,
+                            self.inv_freq32.ptr,
+                            self.d_pos.ptr,
+                        );
+                        let (mut qrot, mut qgate, mut kc, mut vc, mut iq, mut irk, mut ibk) = (
+                            self.d_q_rot.ptr,
+                            self.d_q_gate.ptr,
+                            k_cache_fp16.ptr,
+                            v_cache_fp16.ptr,
+                            self.d_idx_q.ptr,
+                            idx_raw_k_cache.ptr,
+                            idx_block_k_cache.ptr,
+                        );
+                        let mut p_prep = kargs![
+                            qp, qnw, knw, iqnw, iknw, invf, pos_p, qrot, qgate, kc, vc, iq, irk,
+                            ibk
+                        ];
                         self.launch_kern(
                             stream,
-                            self.fns.qsa_select_top512,
-                            (1, 1),
+                            self.fns.qsa_prep_and_cache,
+                            (31, 1),
                             256,
-                            &mut p_sel,
-                            "q38_qsa_select_top512",
+                            &mut p_prep,
+                            "q38_qsa_prep_and_cache",
+                        )?;
+
+                        let seq_len = self.host_pos + 1;
+                        let n_blocks = (seq_len / 4) as i32;
+                        let mut use_mask: i32 = if n_blocks > 512 { 1 } else { 0 };
+                        if use_mask == 1 {
+                            let (mut nb, mut sc_buf, mut mask_buf) =
+                                (n_blocks, self.d_qsa_scores.ptr, self.d_qsa_mask.ptr);
+                            let grid_sb = (n_blocks as u32).div_ceil(8);
+                            let mut p_sc = kargs![iq, ibk, nb, sc_buf];
+                            let mut p_sel = kargs![sc_buf, nb, mask_buf];
+                            self.launch_kern(
+                                stream,
+                                self.fns.qsa_score_blocks,
+                                (grid_sb, 1),
+                                256,
+                                &mut p_sc,
+                                "q38_qsa_score_blocks",
+                            )?;
+                            self.launch_kern(
+                                stream,
+                                self.fns.qsa_select_top512,
+                                (1, 1),
+                                256,
+                                &mut p_sel,
+                                "q38_qsa_select_top512",
+                            )?;
+                        }
+
+                        let (mut mask_p, mut aout) = (self.d_qsa_mask.ptr, self.d_attn_out.ptr);
+                        let mut p_attn = kargs![qrot, qgate, kc, vc, mask_p, pos_p, use_mask, aout];
+                        self.launch_kern(
+                            stream,
+                            self.fns.qsa_attn,
+                            (24, 1),
+                            256,
+                            &mut p_attn,
+                            "q38_qsa_attn",
                         )?;
                     }
-
-                    let (mut mask_p, mut aout) = (self.d_qsa_mask.ptr, self.d_attn_out.ptr);
-                    let mut p_attn = kargs![qrot, qgate, kc, vc, mask_p, pos_p, use_mask, aout];
-                    self.launch_kern(
-                        stream,
-                        self.fns.qsa_attn,
-                        (24, 1),
-                        256,
-                        &mut p_attn,
-                        "q38_qsa_attn",
-                    )?;
                     self.launch_dense_projection(
                         stream,
                         o_proj,
@@ -4674,6 +4742,8 @@ impl Qwen38GpuEngine {
                     idx_k_norm_w,
                     k_cache_fp16,
                     v_cache_fp16,
+                    k_scales_f16,
+                    v_scales_f16,
                     idx_raw_k_cache,
                     idx_block_k_cache,
                 } => {
@@ -4684,80 +4754,99 @@ impl Qwen38GpuEngine {
                         bb.d_b_gdn_in.ptr,
                         b_count,
                     )?;
-                    let (mut qp, mut qnw, mut knw, mut iqnw, mut invf, mut pos_p) = (
-                        bb.d_b_gdn_in.ptr,
-                        q_norm_w.ptr,
-                        k_norm_w.ptr,
-                        idx_q_norm_w.ptr,
-                        self.inv_freq32.ptr,
-                        self.d_pos.ptr,
-                    );
-                    let (mut qrot, mut qgate, mut kc, mut vc, mut iq, mut irk) = (
-                        bb.d_b_q_rot.ptr,
-                        bb.d_b_q_gate.ptr,
-                        k_cache_fp16.ptr,
-                        v_cache_fp16.ptr,
-                        bb.d_b_idx_q.ptr,
-                        idx_raw_k_cache.ptr,
-                    );
-                    let mut p_prep =
-                        kargs![qp, qnw, knw, iqnw, invf, pos_p, qrot, qgate, kc, vc, iq, irk];
-                    self.launch_kern(
-                        stream,
-                        self.fns.qsa_prep_batch,
-                        (31, b_u32),
-                        256,
-                        &mut p_prep,
-                        "q38_qsa_prep_batch",
-                    )?;
-
-                    let (mut iknw, mut ibk) = (idx_k_norm_w.ptr, idx_block_k_cache.ptr);
-                    let mut p_blk = kargs![irk, iknw, invf, pos_p, ibk];
-                    self.launch_kern(
-                        stream,
-                        self.fns.qsa_build_blocks_batch,
-                        (b_u32, 1),
-                        128,
-                        &mut p_blk,
-                        "q38_qsa_build_blocks_batch",
-                    )?;
-
-                    let max_seq_in_chunk = self.host_pos + b_count;
-                    let max_blocks = (max_seq_in_chunk / 4) as u32;
-                    let mut mstride = bb.mask_stride as i32;
-                    let (mut sc_b, mut mask_b) = (bb.d_b_qsa_scores.ptr, bb.d_b_qsa_mask.ptr);
-                    if max_blocks > 512 {
-                        let grid_sb = max_blocks.div_ceil(8);
-                        let mut p_sc = kargs![iq, ibk, pos_p, mstride, sc_b];
-                        let mut p_sel = kargs![sc_b, pos_p, mstride, mask_b];
-                        self.launch_kern(
+                    if let Some(qk) = &self.fns.qsa_fast {
+                        self.launch_qsa_batch_fast(
                             stream,
-                            self.fns.qsa_score_blocks_batch,
-                            (grid_sb, b_u32),
-                            256,
-                            &mut p_sc,
-                            "q38_qsa_score_blocks_batch",
+                            qk,
+                            bb,
+                            b_count,
+                            q_norm_w,
+                            k_norm_w,
+                            idx_q_norm_w,
+                            idx_k_norm_w,
+                            k_cache_fp16,
+                            v_cache_fp16,
+                            k_scales_f16.as_ref(),
+                            v_scales_f16.as_ref(),
+                            idx_raw_k_cache,
+                            idx_block_k_cache,
                         )?;
+                    } else {
+                        let (mut qp, mut qnw, mut knw, mut iqnw, mut invf, mut pos_p) = (
+                            bb.d_b_gdn_in.ptr,
+                            q_norm_w.ptr,
+                            k_norm_w.ptr,
+                            idx_q_norm_w.ptr,
+                            self.inv_freq32.ptr,
+                            self.d_pos.ptr,
+                        );
+                        let (mut qrot, mut qgate, mut kc, mut vc, mut iq, mut irk) = (
+                            bb.d_b_q_rot.ptr,
+                            bb.d_b_q_gate.ptr,
+                            k_cache_fp16.ptr,
+                            v_cache_fp16.ptr,
+                            bb.d_b_idx_q.ptr,
+                            idx_raw_k_cache.ptr,
+                        );
+                        let mut p_prep =
+                            kargs![qp, qnw, knw, iqnw, invf, pos_p, qrot, qgate, kc, vc, iq, irk];
                         self.launch_kern(
                             stream,
-                            self.fns.qsa_select_top512_batch,
-                            (1, b_u32),
+                            self.fns.qsa_prep_batch,
+                            (31, b_u32),
                             256,
-                            &mut p_sel,
-                            "q38_qsa_select_top512_batch",
+                            &mut p_prep,
+                            "q38_qsa_prep_batch",
+                        )?;
+
+                        let (mut iknw, mut ibk) = (idx_k_norm_w.ptr, idx_block_k_cache.ptr);
+                        let mut p_blk = kargs![irk, iknw, invf, pos_p, ibk];
+                        self.launch_kern(
+                            stream,
+                            self.fns.qsa_build_blocks_batch,
+                            (b_u32, 1),
+                            128,
+                            &mut p_blk,
+                            "q38_qsa_build_blocks_batch",
+                        )?;
+
+                        let max_seq_in_chunk = self.host_pos + b_count;
+                        let max_blocks = (max_seq_in_chunk / 4) as u32;
+                        let mut mstride = bb.mask_stride as i32;
+                        let (mut sc_b, mut mask_b) = (bb.d_b_qsa_scores.ptr, bb.d_b_qsa_mask.ptr);
+                        if max_blocks > 512 {
+                            let grid_sb = max_blocks.div_ceil(8);
+                            let mut p_sc = kargs![iq, ibk, pos_p, mstride, sc_b];
+                            let mut p_sel = kargs![sc_b, pos_p, mstride, mask_b];
+                            self.launch_kern(
+                                stream,
+                                self.fns.qsa_score_blocks_batch,
+                                (grid_sb, b_u32),
+                                256,
+                                &mut p_sc,
+                                "q38_qsa_score_blocks_batch",
+                            )?;
+                            self.launch_kern(
+                                stream,
+                                self.fns.qsa_select_top512_batch,
+                                (1, b_u32),
+                                256,
+                                &mut p_sel,
+                                "q38_qsa_select_top512_batch",
+                            )?;
+                        }
+
+                        let mut aout = bb.d_b_gdn_out.ptr;
+                        let mut p_attn = kargs![qrot, qgate, kc, vc, mask_b, pos_p, mstride, aout];
+                        self.launch_kern(
+                            stream,
+                            self.fns.qsa_attn_batch,
+                            (24, b_u32),
+                            256,
+                            &mut p_attn,
+                            "q38_qsa_attn_batch",
                         )?;
                     }
-
-                    let mut aout = bb.d_b_gdn_out.ptr;
-                    let mut p_attn = kargs![qrot, qgate, kc, vc, mask_b, pos_p, mstride, aout];
-                    self.launch_kern(
-                        stream,
-                        self.fns.qsa_attn_batch,
-                        (24, b_u32),
-                        256,
-                        &mut p_attn,
-                        "q38_qsa_attn_batch",
-                    )?;
                     self.launch_dense_projection(
                         stream,
                         o_proj,
@@ -5247,7 +5336,7 @@ impl Qwen38GpuEngine {
         let stream = self.ctx.compute_stream;
         let can_use_graph = self.enable_cuda_graph
             && self.compact_expert_layers == 0
-            && (self.host_pos + 1) <= 2051
+            && (self.fns.qsa_fast.is_some() || (self.host_pos + 1) <= 2051)
             && self.decode_graph.is_some();
 
         let all_vram_engram = self
@@ -5842,6 +5931,7 @@ mod tests {
         }
 
         include!("qwen38_prefill_exact.rs");
+        include!("qwen38_qsa_exact.rs");
 
         fn cases(short: bool) -> Result<(), String> {
             let ctx = CudaContextHandle::init(0)?;
@@ -5849,6 +5939,10 @@ mod tests {
             let m = module(ctx)?;
             wide_cases(ctx, m, short)?;
             if only().is_some_and(|k| WIDE_KERNELS.contains(&k.as_str())) {
+                return Ok(());
+            }
+            qsa_fast_cases(ctx, m, short)?;
+            if only().is_some_and(|k| QSA_FAST_KERNELS.contains(&k.as_str())) {
                 return Ok(());
             }
             let mut rng = Lcg(41);
