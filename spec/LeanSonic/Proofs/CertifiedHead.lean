@@ -577,4 +577,133 @@ theorem certified_head_proxy_gddr7_bound :
       checkDecodeGddr7Bound certHeadQ38ProxyBandwidthSpec = true := by
   decide
 
+-- ============================================================================
+-- 6. 16GB Consumer Blackwell Tiered `CertHead` VRAM Net-Saving & `0-ULP` Proofs (#329)
+-- ============================================================================
+
+/-- Reference SM120 Consumer `16GB` SKUs (`RTX 5070 Ti` `70 SM` & `RTX 5060 Ti` `36 SM`). -/
+def rtx5070TiSm120Hw : Sm120RooflineHw :=
+  { smCount := 70
+    peakGddr7GBps := 896
+    sustainedGddr7GBps := 805
+    sustainedL2GBps := 4100
+    sustainedSmemGBps := 22400
+    peakTensorFp16GOps := 107000
+    peakTensorInt8GOps := 428000
+    peakTensorNvfp4GOps := 856000
+    peakSimtFp32GOps := 22400
+    peakXuConvertGOps := 2800
+    gddr7LatencyNs := 380 }
+
+def rtx5060TiSm120Hw : Sm120RooflineHw :=
+  { smCount := 36
+    peakGddr7GBps := 448
+    sustainedGddr7GBps := 402
+    sustainedL2GBps := 2400
+    sustainedSmemGBps := 11520
+    peakTensorFp16GOps := 55000
+    peakTensorInt8GOps := 220000
+    peakTensorNvfp4GOps := 440000
+    peakSimtFp32GOps := 11520
+    peakXuConvertGOps := 1440
+    gddr7LatencyNs := 380 }
+
+def certHeadInk2Rtx5070TiBandwidthSpec : DecodeBandwidthSpec :=
+  { certHeadInk2ProxyBandwidthSpec with hw := rtx5070TiSm120Hw }
+
+def certHeadInk2Rtx5060TiBandwidthSpec : DecodeBandwidthSpec :=
+  { certHeadInk2ProxyBandwidthSpec with hw := rtx5060TiSm120Hw }
+
+theorem certified_head_16gb_gddr7_bound :
+    checkDecodeGddr7Bound certHeadInk2Rtx5070TiBandwidthSpec = true ∧
+      checkDecodeGddr7Bound certHeadInk2Rtx5060TiBandwidthSpec = true := by
+  decide
+
+/-- Exact GDDR7 byte footprint of `Inkling-2-Mini`'s Planar `Q8_64` `unembed` (`codes + scales64`). -/
+def ink2ExactUnembedBytes (vocab cols : Nat) : Nat :=
+  vocab * cols + vocab * (cols / 64) * 4
+
+/-- Exact GDDR7 byte footprint of `CertifiedHeadGpu` (`NVFP4` proxy + row bounds + `maxM` scratch). -/
+def ink2CertHeadVramBytes (vocab cols maxM maxSuspects : Nat) : Nat :=
+  let vTiles16 := (vocab + 15) / 16
+  let vocabStride := vTiles16 * 16
+  let n64 := cols / 64
+  let nb16 := cols / 16
+  let proxyWBytes := vTiles16 * n64 * 32 * 16
+  let proxyScBytes := vTiles16 * n64 * 16 * 4
+  let rowMetaBytes := vocab * 4 + vocab * 8 + cols * 8
+  let scratchBytes :=
+    maxM * (2 * nb16 * 8 + n64 * 8 + 4 + 8 + vocabStride * 4 + 32) + maxM * maxSuspects * 4
+  proxyWBytes + proxyScBytes + rowMetaBytes + scratchBytes
+
+/--
+  Theorem 6A (Tiered `CertHead` Strictly Reduces 16GB GDDR7 Footprint by `> 200 MiB`):
+  Demoting cold `unembed_q8_64` (`489,742,008 B` ≈ `467.05 MiB`) to Zero-Copy `DEVICEMAP`
+  host memory while keeping the calibrated `NVFP4` proxy + scratch in GDDR7 reduces net
+  GDDR7 consumption by `> 200 MiB` (`210.02 MiB` at `maxM = 9`, `204.17 MiB` at `maxM = 16`).
+-/
+theorem tiered_cert_head_saves_vram :
+    ink2CertHeadVramBytes 200058 2304 9 certHeadMaxSuspectRows + 200 * 1024 * 1024 <
+        ink2ExactUnembedBytes 200058 2304 ∧
+      ink2CertHeadVramBytes 200058 2304 certHeadTileM certHeadMaxSuspectRows + 200 * 1024 * 1024 <
+        ink2ExactUnembedBytes 200058 2304 := by
+  decide
+
+inductive ExactTableTier where
+  | vram
+  | hostPinnedDevicemap
+  deriving Repr, DecidableEq
+
+def evalTieredRow
+    (tier : ExactTableTier)
+    (vramEval pinnedEval : Nat → ScoredToken)
+    (v : Nat) : ScoredToken :=
+  match tier with
+  | .vram => vramEval v
+  | .hostPinnedDevicemap => pinnedEval v
+
+theorem foldBest_congr_on_list
+    (f g : Nat → ScoredToken)
+    (acc : ScoredToken)
+    (vs : List Nat)
+    (hEq : ∀ v ∈ vs, f v = g v) :
+    foldBest f acc vs = foldBest g acc vs := by
+  induction vs generalizing acc with
+  | nil => rfl
+  | cons v rest ih =>
+    simp only [foldBest]
+    have hv : f v = g v := hEq v (List.Mem.head rest)
+    rw [hv]
+    exact ih (pickBest acc (g v)) (fun u hu => hEq u (List.Mem.tail v hu))
+
+/--
+  Theorem 6B (Memory-Tier Invariance of Stage 4 Exact Verification — `0-ULP` Equivalence):
+  Whenever the Zero-Copy `DEVICEMAP` host-pinned `Q8_64` planes hold bit-identical bytes to
+  the original GDDR7 `Q8_64` planes (`∀ v ∈ fullVocab, pinnedEval v = vramEval v`), executing
+  Stage 4 (`stage4Execute`, including its Graph-safe overflow fallback) against `DEVICEMAP`
+  produces the exact same `0-ULP` lowest-ID winner as full-VRAM dense evaluation!
+-/
+theorem tiered_exact_verify_0ulp_equiv
+    (vramEval pinnedEval : Nat → ScoredToken)
+    (fullVocab suspects : List Nat)
+    (vStar maxSuspectCap : Nat)
+    (hSeedMem : vStar ∈ fullVocab)
+    (hSub : ∀ v ∈ suspects, v ∈ fullVocab)
+    (hBitEq : ∀ v ∈ fullVocab, pinnedEval v = vramEval v)
+    (hSoundKeep : ∀ v ∈ fullVocab, (vramEval v).score ≥ (vramEval vStar).score → v ∈ suspects) :
+    let evalPinned := evalTieredRow .hostPinnedDevicemap vramEval pinnedEval
+    stage4Execute evalPinned (evalPinned vStar) fullVocab suspects maxSuspectCap =
+      foldBest vramEval (vramEval vStar) fullVocab := by
+  intro evalPinned
+  have hEqSeed : evalPinned vStar = vramEval vStar := hBitEq vStar hSeedMem
+  unfold stage4Execute
+  split
+  · rw [hEqSeed]
+    rw [foldBest_congr_on_list evalPinned vramEval (vramEval vStar) suspects
+      (fun v hv => hBitEq v (hSub v hv))]
+    exact certified_lex_argmax_eq_full_exact vramEval fullVocab suspects vStar
+      hSeedMem hSub hSoundKeep
+  · rw [hEqSeed]
+    exact foldBest_congr_on_list evalPinned vramEval (vramEval vStar) fullVocab hBitEq
+
 end LeanSonic.Proofs.CertifiedHead

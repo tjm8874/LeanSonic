@@ -46,6 +46,7 @@ pub enum CertHeadMode {
 pub enum CertHeadPolicy {
     Off,
     Auto,
+    Tiered,
     ForceAllM,
 }
 
@@ -57,6 +58,7 @@ impl CertHeadPolicy {
             .map(str::trim)
         {
             Some("0" | "off" | "OFF" | "false" | "FALSE") => Self::Off,
+            Some("tiered" | "TIERED") => Self::Tiered,
             Some("1" | "on" | "ON" | "true" | "TRUE" | "force" | "force_m1") => Self::ForceAllM,
             _ => Self::Auto,
         }
@@ -212,10 +214,12 @@ impl CertifiedHeadGpu {
         {
             return Ok(None);
         }
-        // Constrained-VRAM Protection Policy (`Issue #315`): never allocate proxy weights when
-        // target MoE layers are spilled to PCIe, or when free VRAM cannot cover both the proxy
-        // and downstream speculative verify checkpoints + safety margin.
-        if spilled_expert_layers > 0 && policy != CertHeadPolicy::ForceAllM {
+        // Constrained-VRAM Protection Policy (`Issue #315` & `#329`): never allocate extra proxy
+        // weights when target MoE layers are spilled to PCIe (unless `ForceAllM` or `Tiered`, where
+        // `Tiered` replaces the `467 MiB` GDDR7 exact table with a `257 MiB` proxy, saving `-210 MiB`!).
+        if spilled_expert_layers > 0
+            && !matches!(policy, CertHeadPolicy::ForceAllM | CertHeadPolicy::Tiered)
+        {
             if std::env::var("LEANSONIC_CERT_HEAD_DEBUG").as_deref() == Ok("1") {
                 eprintln!(
                     "[CertHead] Skipped NVFP4 proxy (spilled_expert_layers = {spilled_expert_layers} > 0)"
@@ -228,10 +232,10 @@ impl CertifiedHeadGpu {
         };
 
         let needed = Self::required_vram_bytes(vocab, cols, max_m);
-        let safety_margin = if policy == CertHeadPolicy::ForceAllM {
-            96 << 20
-        } else {
-            extra_vram_reserve_bytes
+        let safety_margin = match policy {
+            CertHeadPolicy::Tiered => 32 << 20,
+            CertHeadPolicy::ForceAllM => 96 << 20,
+            CertHeadPolicy::Auto | CertHeadPolicy::Off => extra_vram_reserve_bytes,
         };
         if let Ok((free_vram, _)) = ctx.mem_info() {
             if free_vram < needed.saturating_add(safety_margin) {
@@ -373,7 +377,7 @@ impl CertifiedHeadGpu {
         }
         match self.policy {
             CertHeadPolicy::Off => false,
-            CertHeadPolicy::ForceAllM => true,
+            CertHeadPolicy::ForceAllM | CertHeadPolicy::Tiered => true,
             CertHeadPolicy::Auto => match self.mode {
                 // `Q8` heads (`454–636 MiB`) cut DRAM bytes by `~1.85x` even at `M = 1` Solo,
                 // and `3.5x–6.5x` at `M = 2..16` Verify!
@@ -1126,6 +1130,54 @@ extern "C" __global__ void ref_exact_argmax_only(
                     );
                     assert_eq!(got[1], 240, "1-step near-tie must pick row 240 over 13");
                 }
+
+                // 3-Way Tiered `DEVICEMAP` (`#329`) `0-ULP` bitwise parity check:
+                let h_w =
+                    crate::cuda_ffi::PinnedHostBuf::alloc_uninit(&ctx, w_codes.len()).unwrap();
+                let h_wsc =
+                    crate::cuda_ffi::PinnedHostBuf::alloc_uninit(&ctx, w_sc.len() * 4).unwrap();
+                unsafe {
+                    core::ptr::copy_nonoverlapping(w_codes.as_ptr(), h_w.host_ptr, w_codes.len());
+                    core::ptr::copy_nonoverlapping(
+                        f32_slice_bytes(&w_sc).as_ptr(),
+                        h_wsc.host_ptr,
+                        w_sc.len() * 4,
+                    );
+                }
+                let d_out_tiered = DeviceBuf::alloc_zeroed(&ctx, m * 4).unwrap();
+                let d_pos_tiered = DeviceBuf::alloc_zeroed(&ctx, 4).unwrap();
+                ch.enqueue_greedy(
+                    &ctx,
+                    ctx.compute_stream,
+                    true,
+                    h_w.dev_ptr,
+                    h_wsc.dev_ptr,
+                    0,
+                    d_x.ptr,
+                    d_xsc.ptr,
+                    m,
+                    d_out_tiered.ptr,
+                    d_pos_tiered.ptr,
+                    m as i32,
+                )
+                .unwrap();
+                ctx.sync_compute().unwrap();
+                let mut got_tiered = vec![0i32; m];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuMemcpyDtoH_v2)(
+                            got_tiered.as_mut_ptr().cast(),
+                            d_out_tiered.ptr,
+                            m * 4,
+                        ),
+                        "DtoH(got_tiered)",
+                    )
+                    .unwrap();
+                }
+                assert_eq!(
+                    got_tiered, want,
+                    "Ink2 Tiered DEVICEMAP mismatch vs Exact VRAM at M={m}"
+                );
             }
         }
 
@@ -2148,17 +2200,32 @@ extern "C" __global__ void ref_exact_argmax_only(
                 ("Inkling2-Solo(spec=0)", 0usize),
                 ("Inkling2-DFlash2(spec=7)", 7usize),
             ] {
-                let mut eng = crate::inkling2_gpu::Inkling2GpuEngine::load_from_dir_with_spec(
-                    dir, 4096, true, spec_k,
+                let mut eng = crate::inkling2_gpu::Inkling2GpuEngine::load_for_prompt(
+                    dir,
+                    4096,
+                    true,
+                    spec_k,
+                    prompt.len(),
                 )
                 .expect("load Inkling2GpuEngine");
                 assert!(
                     eng.cert_head_active(),
                     "Expected CertifiedHeadGpu active on resident Inkling-2-Mini"
                 );
+                let cand_pol = if eng.unembed_is_vram() {
+                    CertHeadPolicy::Auto
+                } else {
+                    CertHeadPolicy::Tiered
+                };
 
                 let mut run_once = |pol: CertHeadPolicy| -> (Vec<u32>, f64) {
                     eng.set_cert_head_policy(pol).unwrap();
+                    if pol == CertHeadPolicy::Off {
+                        assert!(
+                            eng.unembed_is_vram(),
+                            "{label}: Baseline Off arm must hold unembed_q8 in GDDR7 VRAM"
+                        );
+                    }
                     eng.reset().unwrap();
                     let (first, _) = eng.prefill_tokens(&prompt).unwrap();
                     let t0 = std::time::Instant::now();
@@ -2172,7 +2239,7 @@ extern "C" __global__ void ref_exact_argmax_only(
 
                 // Warmup + `0-ULP` exact token sequence verification:
                 let (ids_a0, _) = run_once(CertHeadPolicy::Off);
-                let (ids_b0, _) = run_once(CertHeadPolicy::Auto);
+                let (ids_b0, _) = run_once(cand_pol);
                 assert_eq!(ids_a0, ids_b0, "{label}: 0-ULP greedy token mismatch!");
 
                 let mut cycles = Vec::with_capacity(5);
@@ -2180,8 +2247,8 @@ extern "C" __global__ void ref_exact_argmax_only(
                 let mut b_all = Vec::with_capacity(10);
                 for c in 0..5 {
                     let (ga1, a1) = run_once(CertHeadPolicy::Off);
-                    let (gb1, b1) = run_once(CertHeadPolicy::Auto);
-                    let (gb2, b2) = run_once(CertHeadPolicy::Auto);
+                    let (gb1, b1) = run_once(cand_pol);
+                    let (gb2, b2) = run_once(cand_pol);
                     let (ga2, a2) = run_once(CertHeadPolicy::Off);
                     assert_eq!(ga1, ids_a0, "{label} cycle {c} A1 mismatch");
                     assert_eq!(gb1, ids_a0, "{label} cycle {c} B1 mismatch");
