@@ -164,6 +164,114 @@ pub struct PlanarQ8Gpu {
     pub cols: i32,
 }
 
+/// Tiered output vocabulary head (`Issue #329`): keeps exact `PlanarQ8Gpu` in GDDR7 on `32GB+`
+/// GPUs, or demotes it to Zero-Copy `CU_MEMHOSTALLOC_DEVICEMAP` host memory on `16GB` GPUs once
+/// the `257 MiB` `NVFP4` `CertifiedHeadGpu` proxy is calibrated (`-210 MiB` net GDDR7 saved).
+pub enum TieredUnembedQ8 {
+    Vram(PlanarQ8Gpu),
+    HostPinned {
+        codes: PinnedHostBuf,
+        scales64: PinnedHostBuf,
+        cols: i32,
+    },
+}
+
+impl TieredUnembedQ8 {
+    #[inline]
+    pub fn codes_ptr(&self) -> CUdeviceptr {
+        match self {
+            Self::Vram(m) => m.codes.ptr,
+            Self::HostPinned { codes, .. } => codes.dev_ptr,
+        }
+    }
+
+    #[inline]
+    pub fn scales64_ptr(&self) -> CUdeviceptr {
+        match self {
+            Self::Vram(m) => m.scales64.ptr,
+            Self::HostPinned { scales64, .. } => scales64.dev_ptr,
+        }
+    }
+
+    #[inline]
+    pub fn cols(&self) -> i32 {
+        match self {
+            Self::Vram(m) => m.cols,
+            Self::HostPinned { cols, .. } => *cols,
+        }
+    }
+
+    #[inline]
+    pub fn is_vram(&self) -> bool {
+        matches!(self, Self::Vram(_))
+    }
+
+    #[inline]
+    pub fn ptrs_2(&self) -> (CUdeviceptr, CUdeviceptr) {
+        (self.codes_ptr(), self.scales64_ptr())
+    }
+
+    #[inline]
+    pub fn ptrs_3(&self) -> (CUdeviceptr, CUdeviceptr, i32) {
+        (self.codes_ptr(), self.scales64_ptr(), self.cols())
+    }
+
+    pub fn demote_to_host_pinned(&mut self, ctx: &Arc<CudaContextHandle>) -> Result<bool, String> {
+        let Self::Vram(m) = self else {
+            return Ok(false);
+        };
+        ctx.sync_compute()?;
+        let h_codes = PinnedHostBuf::alloc_uninit(ctx, m.codes.byte_len)?;
+        let h_scales = PinnedHostBuf::alloc_uninit(ctx, m.scales64.byte_len)?;
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(h_codes.host_ptr.cast(), m.codes.ptr, m.codes.byte_len),
+                "DtoH(demote unembed_q8.codes)",
+            )?;
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(
+                    h_scales.host_ptr.cast(),
+                    m.scales64.ptr,
+                    m.scales64.byte_len,
+                ),
+                "DtoH(demote unembed_q8.scales64)",
+            )?;
+        }
+        let cols = m.cols;
+        *self = Self::HostPinned {
+            codes: h_codes,
+            scales64: h_scales,
+            cols,
+        };
+        Ok(true)
+    }
+
+    pub fn promote_to_vram(&mut self, ctx: &Arc<CudaContextHandle>) -> Result<bool, String> {
+        let Self::HostPinned {
+            codes,
+            scales64,
+            cols,
+        } = self
+        else {
+            return Ok(false);
+        };
+        ctx.sync_compute()?;
+        let codes_slice = unsafe { core::slice::from_raw_parts(codes.host_ptr, codes.byte_len) };
+        let scales_slice =
+            unsafe { core::slice::from_raw_parts(scales64.host_ptr, scales64.byte_len) };
+        let d_codes = DeviceBuf::from_host_bytes(ctx, codes_slice)?;
+        let d_scales = DeviceBuf::from_host_bytes(ctx, scales_slice)?;
+        let c = *cols;
+        *self = Self::Vram(PlanarQ8Gpu {
+            codes: d_codes,
+            scales64: d_scales,
+            q16: None,
+            cols: c,
+        });
+        Ok(true)
+    }
+}
+
 enum NativeQ8Codes<'a> {
     Raw(&'a [u8]),
     Encoded(crate::inkling_mxfp8::Matrix<'a>),
@@ -995,7 +1103,7 @@ pub struct Inkling2GpuEngine {
     embed: TierBuf,
     embed_norm: DeviceBuf,
     final_norm: DeviceBuf,
-    unembed_q8: PlanarQ8Gpu,
+    unembed_q8: TieredUnembedQ8,
     output_query: DeviceBuf,
     d_all_msg_queries: DeviceBuf,
     layers: Vec<LayerGpu>,
@@ -1155,6 +1263,7 @@ pub struct Inkling2GpuEngine {
     prefill_graph: Option<CapturedGraphExec>,
     stage_events: StageEvents,
     d_w13_prefetch: Option<SpilledPrefetchBuf>,
+    final_norm_hint: Vec<f32>,
     cert_head: Option<crate::certified_head::CertifiedHeadGpu>,
     logits_dirty: std::cell::Cell<bool>,
     pub enable_cuda_graph: bool,
@@ -2442,6 +2551,40 @@ impl Inkling2GpuEngine {
             }
             None => None,
         };
+        let mut unembed_q8 = TieredUnembedQ8::Vram(unembed_q8);
+        let ch_policy = crate::certified_head::CertHeadPolicy::from_env();
+        let cert_max_m = (MAX_SPEC_TOKENS + 1).min(crate::certified_head::CERT_HEAD_MAX_M);
+        let mut early_cert_head = None;
+        if n_seqs == 1
+            && drafter.is_none()
+            && (ch_policy == crate::certified_head::CertHeadPolicy::Tiered
+                || (ch_policy == crate::certified_head::CertHeadPolicy::Auto
+                    && total_vram_at_load <= AUTO_INT8_KV_MAX_VRAM))
+        {
+            early_cert_head = crate::certified_head::CertifiedHeadGpu::try_new(
+                &ctx,
+                fns._module,
+                crate::certified_head::CertHeadMode::Ink2PlanarQ8,
+                unembed_q8.codes_ptr(),
+                unembed_q8.scales64_ptr(),
+                0,
+                Some(&final_norm_hint),
+                VOCAB,
+                D,
+                cert_max_m,
+                30.0,
+                0,
+                32 << 20,
+            )?;
+            if early_cert_head.is_some() {
+                unembed_q8.demote_to_host_pinned(&ctx)?;
+                if std::env::var("LEANSONIC_CERT_HEAD_DEBUG").as_deref() == Ok("1") {
+                    eprintln!(
+                        "[CertHead] Demoted exact unembed_q8_64 (467.0 MiB) to Zero-Copy DEVICEMAP (-210.0 MiB net GDDR7)"
+                    );
+                }
+            }
+        }
 
         let cross_q = st
             .require("model.llm.middle_cycle_cross_pass_queries", "F32", &[24, D])
@@ -3164,7 +3307,8 @@ impl Inkling2GpuEngine {
             prefill_graph: None,
             stage_events,
             d_w13_prefetch: None,
-            cert_head: None,
+            final_norm_hint,
+            cert_head: early_cert_head,
             logits_dirty: std::cell::Cell::new(false),
             enable_cuda_graph,
         };
@@ -3187,7 +3331,10 @@ impl Inkling2GpuEngine {
         // target's Q8 head, which costs far less than a spilled MoE layer (5070 Ti, 32K ctx:
         // 23/24 -> 24/24, conv / struct 160 / 199 -> 204 / 262 tok/s). An explicit
         // `LEANSONIC_DF2_HEAD=q4` keeps the copy.
-        if !all_experts_resident && eng.dflash2.as_mut().is_some_and(|d| d.release_q4_head()) {
+        if !all_experts_resident
+            && eng.unembed_q8.is_vram()
+            && eng.dflash2.as_mut().is_some_and(|d| d.release_q4_head())
+        {
             let (now_free, _) = eng.ctx.mem_info()?;
             budget = now_free.saturating_sub(placement_reserve);
             resident = plan_expert_placement(&expert_views, budget);
@@ -3353,6 +3500,9 @@ impl Inkling2GpuEngine {
         }
 
         drop(device_codebooks);
+        if eng.cert_head.is_none() {
+            eng.init_cert_head(placement_reserve)?;
+        }
         if std::env::var("LEANSONIC_GATE_SINGLE_LAYOUT").is_ok_and(|setting| setting == "1") {
             eng.reorder_resident_gates()?;
         } else {
@@ -3362,7 +3512,6 @@ impl Inkling2GpuEngine {
         if eng.stage_host_up {
             eprintln!("[LeanSonic GPU] Staging selected host-backed NVFP4 gate/up weights");
         }
-        eng.init_cert_head(Some(&final_norm_hint), placement_reserve)?;
         if enable_cuda_graph {
             eng.recapture_cuda_graphs()?;
         }
@@ -4568,18 +4717,44 @@ impl Inkling2GpuEngine {
         y_ptr: CUdeviceptr,
         softcap: f32,
     ) -> Result<(), String> {
-        let cols = w.cols as usize;
+        self.enqueue_q8_gemv_ptrs(
+            stream,
+            w.codes.ptr,
+            w.scales64.ptr,
+            w.cols,
+            row_offset,
+            rows,
+            act_slot,
+            y_ptr,
+            softcap,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_q8_gemv_ptrs(
+        &self,
+        stream: CUstream,
+        w_codes_ptr: CUdeviceptr,
+        w_scales_ptr: CUdeviceptr,
+        w_cols: i32,
+        row_offset: usize,
+        rows: i32,
+        act_slot: usize,
+        y_ptr: CUdeviceptr,
+        softcap: f32,
+    ) -> Result<(), String> {
+        let cols = w_cols as usize;
         assert!(
             cols > 0 && cols.is_multiple_of(64) && cols <= 3072,
             "ink2_q8_dp4a_gemv requires cols in 64..=3072 (multiple of 64), got {cols}"
         );
-        let mut pw = w.codes.ptr + (row_offset * cols) as u64;
-        let mut pws = w.scales64.ptr + (row_offset * (cols / 64) * 4) as u64;
+        let mut pw = w_codes_ptr + (row_offset * cols) as u64;
+        let mut pws = w_scales_ptr + (row_offset * (cols / 64) * 4) as u64;
         let mut px = self.d_act_q8_64.ptr + (act_slot * cols) as u64;
         let mut pxs = self.d_act_sc_64.ptr + (act_slot * (cols / 64) * 4) as u64;
         let mut py = y_ptr;
         let mut r = rows;
-        let mut c = w.cols;
+        let mut c = w_cols;
         let mut sc = softcap;
         let mut args: [*mut c_void; 8] = [
             (&mut pw as *mut _) as *mut c_void,
@@ -6875,8 +7050,8 @@ impl Inkling2GpuEngine {
                 &self.ctx,
                 stream,
                 self.pdl_all,
-                self.unembed_q8.codes.ptr,
-                self.unembed_q8.scales64.ptr,
+                self.unembed_q8.codes_ptr(),
+                self.unembed_q8.scales64_ptr(),
                 0,
                 self.d_act_q8_64.ptr,
                 self.d_act_sc_64.ptr,
@@ -6887,9 +7062,11 @@ impl Inkling2GpuEngine {
             )?;
             self.logits_dirty.set(true);
         } else {
-            self.enqueue_q8_gemv_slice_at(
+            self.enqueue_q8_gemv_ptrs(
                 stream,
-                &self.unembed_q8,
+                self.unembed_q8.codes_ptr(),
+                self.unembed_q8.scales64_ptr(),
+                self.unembed_q8.cols(),
                 0,
                 VOCAB as i32,
                 0,
@@ -7016,9 +7193,11 @@ impl Inkling2GpuEngine {
 
     pub fn read_last_logits(&self) -> Result<Vec<f32>, String> {
         if self.logits_dirty.replace(false) {
-            self.enqueue_q8_gemv_slice_at(
+            self.enqueue_q8_gemv_ptrs(
                 self.ctx.compute_stream,
-                &self.unembed_q8,
+                self.unembed_q8.codes_ptr(),
+                self.unembed_q8.scales64_ptr(),
+                self.unembed_q8.cols(),
                 0,
                 VOCAB as i32,
                 0,
@@ -7036,10 +7215,63 @@ impl Inkling2GpuEngine {
         self.cert_head.is_some()
     }
 
+    pub fn unembed_is_vram(&self) -> bool {
+        self.unembed_q8.is_vram()
+    }
+
+    /// Used by `eval-kld` (which materializes full `200,058`-vocab FP32 logits on 100% of tokens):
+    /// drops `CertHead` and promotes `unembed_q8` back to GDDR7 so full-logit evaluation runs at
+    /// native GDDR7 bandwidth with zero redundant greedy proxy work.
+    pub fn disable_cert_head_for_dense_logits(&mut self) -> Result<(), String> {
+        self.cert_head = None;
+        if !self.unembed_q8.is_vram() {
+            if let Ok((free_vram, _)) = self.ctx.mem_info() {
+                if free_vram < 500 << 20 && self.prefill.capacity > 512 {
+                    let _ = self.resize_prefill(512);
+                }
+            }
+            if let Ok((free_vram, _)) = self.ctx.mem_info() {
+                if free_vram >= 472 << 20 {
+                    let _ = self.unembed_q8.promote_to_vram(&self.ctx);
+                }
+            }
+        }
+        if self.enable_cuda_graph {
+            self.recapture_cuda_graphs()?;
+        }
+        Ok(())
+    }
+
     pub fn set_cert_head_policy(
         &mut self,
         policy: crate::certified_head::CertHeadPolicy,
     ) -> Result<(), String> {
+        // Keep same-session `ABBA` honest (`#329`): if `unembed_q8` was demoted to `HostPinned`,
+        // promote it back to GDDR7 when benchmarking `Off` so Baseline A never incurs an artificial
+        // PCIe penalty. On tight `16GB + DFlash 2` configs where `unembed_q8` (467 MiB) and
+        // `CertHead` (257 MiB) cannot both fit simultaneously, drop `cert_head` first before
+        // promoting `unembed_q8`, and recreate `cert_head` after demoting back to `Tiered`.
+        if policy == crate::certified_head::CertHeadPolicy::Off && !self.unembed_q8.is_vram() {
+            let mut free_vram = self.ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
+            if free_vram < 472 << 20 && self.prefill.capacity > 512 {
+                let _ = self.resize_prefill(512);
+                free_vram = self.ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
+            }
+            if free_vram < 472 << 20 && self.cert_head.is_some() {
+                self.cert_head = None;
+                free_vram = self.ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
+            }
+            if free_vram >= 472 << 20 {
+                self.unembed_q8.promote_to_vram(&self.ctx)?;
+            }
+        } else if policy == crate::certified_head::CertHeadPolicy::Tiered {
+            if self.unembed_q8.is_vram() {
+                self.unembed_q8.demote_to_host_pinned(&self.ctx)?;
+            }
+            if self.cert_head.is_none() {
+                self.init_cert_head(0)?;
+            }
+        }
         if let Some(ref mut ch) = self.cert_head {
             ch.set_policy(policy);
         }
@@ -7049,26 +7281,54 @@ impl Inkling2GpuEngine {
         Ok(())
     }
 
-    fn init_cert_head(
-        &mut self,
-        gamma_hint: Option<&[f32]>,
-        extra_vram_reserve_bytes: usize,
-    ) -> Result<(), String> {
+    fn init_cert_head(&mut self, extra_vram_reserve_bytes: usize) -> Result<(), String> {
+        let cert_max_m = (MAX_SPEC_TOKENS + 1).min(crate::certified_head::CERT_HEAD_MAX_M);
         self.cert_head = crate::certified_head::CertifiedHeadGpu::try_new(
             &self.ctx,
             self.fns._module,
             crate::certified_head::CertHeadMode::Ink2PlanarQ8,
-            self.unembed_q8.codes.ptr,
-            self.unembed_q8.scales64.ptr,
+            self.unembed_q8.codes_ptr(),
+            self.unembed_q8.scales64_ptr(),
             0,
-            gamma_hint,
+            Some(&self.final_norm_hint),
             VOCAB,
             D,
-            crate::certified_head::CERT_HEAD_MAX_M,
+            cert_max_m,
             30.0,
             self.spilled_expert_layers,
-            extra_vram_reserve_bytes.saturating_add(192 << 20),
+            extra_vram_reserve_bytes.saturating_add(32 << 20),
         )?;
+        // Fallback (`#329`): if free VRAM was too tight to hold BOTH `unembed_q8` (`467 MiB`) and
+        // `CertHead` (`257 MiB`) simultaneously (e.g. `32GB` GPU at `128K` context), demoting
+        // `unembed_q8` to `DEVICEMAP` first frees `+467 MiB` so `CertHead` fits with `-210 MiB` net!
+        let pol = crate::certified_head::CertHeadPolicy::from_env();
+        if self.cert_head.is_none()
+            && pol != crate::certified_head::CertHeadPolicy::Off
+            && self.spilled_expert_layers == 0
+            && self.n_seqs == 1
+            && self.drafter.is_none()
+            && self.unembed_q8.is_vram()
+        {
+            self.unembed_q8.demote_to_host_pinned(&self.ctx)?;
+            self.cert_head = crate::certified_head::CertifiedHeadGpu::try_new(
+                &self.ctx,
+                self.fns._module,
+                crate::certified_head::CertHeadMode::Ink2PlanarQ8,
+                self.unembed_q8.codes_ptr(),
+                self.unembed_q8.scales64_ptr(),
+                0,
+                Some(&self.final_norm_hint),
+                VOCAB,
+                D,
+                cert_max_m,
+                30.0,
+                0,
+                extra_vram_reserve_bytes.saturating_add(32 << 20),
+            )?;
+            if self.cert_head.is_none() {
+                self.unembed_q8.promote_to_vram(&self.ctx)?;
+            }
+        }
         Ok(())
     }
 
@@ -7699,7 +7959,7 @@ impl Inkling2GpuEngine {
                 stream,
                 self.embed.ptr(),
                 self.embed_norm.ptr,
-                &self.unembed_q8,
+                self.unembed_q8.ptrs_2(),
                 tok,
                 max_k,
             )?);
@@ -7742,7 +8002,7 @@ impl Inkling2GpuEngine {
                 self.ctx.compute_stream,
                 self.embed.ptr(),
                 self.embed_norm.ptr,
-                &self.unembed_q8,
+                self.unembed_q8.ptrs_3(),
                 tok,
                 max_k,
             )?);
@@ -7848,8 +8108,8 @@ impl Inkling2GpuEngine {
                 }
             }
             let rows = 7 * slot;
-            let mut pw = self.unembed_q8.codes.ptr;
-            let mut pws = self.unembed_q8.scales64.ptr;
+            let mut pw = self.unembed_q8.codes_ptr();
+            let mut pws = self.unembed_q8.scales64_ptr();
             let mut px = x_q8;
             let mut pxs = x_sc;
             let mut py = base;
@@ -7944,7 +8204,7 @@ impl Inkling2GpuEngine {
             self.ctx.compute_stream,
             self.embed.ptr(),
             self.embed_norm.ptr,
-            &self.unembed_q8,
+            self.unembed_q8.ptrs_2(),
             next_tok,
             max_k,
         );
@@ -8138,7 +8398,7 @@ impl Inkling2GpuEngine {
                     self.ctx.compute_stream,
                     self.embed.ptr(),
                     self.embed_norm.ptr,
-                    &self.unembed_q8,
+                    self.unembed_q8.ptrs_3(),
                     cur_tok,
                     max_draft,
                 )?
@@ -8147,7 +8407,7 @@ impl Inkling2GpuEngine {
                     self.ctx.compute_stream,
                     self.embed.ptr(),
                     self.embed_norm.ptr,
-                    &self.unembed_q8,
+                    self.unembed_q8.ptrs_2(),
                     cur_tok,
                     max_draft,
                 )?
@@ -8556,18 +8816,48 @@ impl Inkling2GpuEngine {
         y_stride: i32,
         softcap: f32,
     ) -> Result<(), String> {
-        let cols = w.cols as usize;
+        self.enqueue_q8_gemm_ptrs(
+            stream,
+            w.codes.ptr,
+            w.scales64.ptr,
+            w.cols,
+            row_offset,
+            rows,
+            act_slot,
+            b_len,
+            y_ptr,
+            y_stride,
+            softcap,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_q8_gemm_ptrs(
+        &self,
+        stream: CUstream,
+        w_codes_ptr: CUdeviceptr,
+        w_scales_ptr: CUdeviceptr,
+        w_cols: i32,
+        row_offset: usize,
+        rows: i32,
+        act_slot: usize,
+        b_len: usize,
+        y_ptr: CUdeviceptr,
+        y_stride: i32,
+        softcap: f32,
+    ) -> Result<(), String> {
+        let cols = w_cols as usize;
         assert!(
             cols > 0 && cols.is_multiple_of(64),
             "ink2_q8_dp4a_gemm_b requires positive cols divisible by 64, got {cols}"
         );
-        let mut pw = w.codes.ptr + (row_offset * cols) as u64;
-        let mut pws = w.scales64.ptr + (row_offset * (cols / 64) * 4) as u64;
+        let mut pw = w_codes_ptr + (row_offset * cols) as u64;
+        let mut pws = w_scales_ptr + (row_offset * (cols / 64) * 4) as u64;
         let mut px = self.prefill.d_b_act_codes.ptr + (act_slot * b_len * cols) as u64;
         let mut pxs = self.prefill.d_b_act_scales.ptr + (act_slot * b_len * (cols / 64) * 4) as u64;
         let mut py = y_ptr;
         let mut r = rows;
-        let mut c = w.cols;
+        let mut c = w_cols;
         let mut b_i32 = b_len as i32;
         let mut ys = y_stride;
         let mut sc = softcap;
@@ -11969,8 +12259,8 @@ impl Inkling2GpuEngine {
                         &self.ctx,
                         stream,
                         self.pdl_all,
-                        self.unembed_q8.codes.ptr,
-                        self.unembed_q8.scales64.ptr,
+                        self.unembed_q8.codes_ptr(),
+                        self.unembed_q8.scales64_ptr(),
                         0,
                         self.d_act_q8_64.ptr,
                         self.d_act_sc_64.ptr,
@@ -11981,9 +12271,11 @@ impl Inkling2GpuEngine {
                     )?;
                     self.logits_dirty.set(true);
                 } else {
-                    self.enqueue_q8_gemv_slice_at(
+                    self.enqueue_q8_gemv_ptrs(
                         stream,
-                        &self.unembed_q8,
+                        self.unembed_q8.codes_ptr(),
+                        self.unembed_q8.scales64_ptr(),
+                        self.unembed_q8.cols(),
                         0,
                         VOCAB as i32,
                         0,
@@ -12100,8 +12392,8 @@ impl Inkling2GpuEngine {
                         &self.ctx,
                         stream,
                         self.pdl_all,
-                        self.unembed_q8.codes.ptr,
-                        self.unembed_q8.scales64.ptr,
+                        self.unembed_q8.codes_ptr(),
+                        self.unembed_q8.scales64_ptr(),
                         0,
                         self.prefill.d_b_act_codes.ptr,
                         self.prefill.d_b_act_scales.ptr,
@@ -12111,9 +12403,11 @@ impl Inkling2GpuEngine {
                         0,
                     )?;
                 } else {
-                    self.enqueue_q8_gemm_slice_at(
+                    self.enqueue_q8_gemm_ptrs(
                         stream,
-                        &self.unembed_q8,
+                        self.unembed_q8.codes_ptr(),
+                        self.unembed_q8.scales64_ptr(),
+                        self.unembed_q8.cols(),
                         0,
                         VOCAB as i32,
                         0,
