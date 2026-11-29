@@ -248,6 +248,7 @@ LEANSONIC_CTX=36864 LEANSONIC_BENCH_DECODE_AT=32768 \
 | `CUDA_DEVICE_ORDER=PCI_BUS_ID` | All GPU runs | Ensures `CUDA_VISIBLE_DEVICES` matches `nvidia-smi` PCIe indices on multi-GPU hosts. |
 | `LEANSONIC_CTX=<tokens>` | Inkling & Qwen3.8 | Sets maximum KV/QSA context capacity (auto-grows on Qwen3.8 up to `LEANSONIC_CTX`). |
 | `Q38_PREFILL_CHUNK=<tokens>` | Qwen3.8 | Wide prompt chunk limit (512–1024, default 1024). Set 64 for the legacy path. Smaller prompts use their actual length. On allocation pressure the engine halves the chunk size until it fits or returns to 64. Verification remains capped at 8 tokens. |
+| `LEANSONIC_Q38_KV=int8\|fp16` | Qwen3.8 | QSA KV cache format (default `int8`: group-32 affine 8-bit + FP16 `(scale, min)`, ~44% lower QSA KV VRAM and bandwidth; set `fp16` for FP16 QSA KV). |
 | `LEANSONIC_BENCH_DECODE_AT=<pos>` | `bench` | Jumps decode position to `<pos>` after prefill to benchmark long-context decode latency directly. |
 | `LEANSONIC_EVAL_DUMP=<file.f32>` | `bench` | Writes raw full-vocabulary FP32 logits (`[1 + forced.len(), vocab]`) for offline KLD / `0-ULP` parity audits (pair with `LEANSONIC_EVAL_FORCE=id1,id2,...`). |
 | `LEANSONIC_PREFILL_CHUNK=<64..1024>` | Inkling | Caps or forces the batched prefill chunk width. |

@@ -41,6 +41,7 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 | `crates/leansonic-core/src/qwen38_engram.rs` & `kernels/qwen38_engram_sm120.cu` — Tiered GPU VRAM + CUDA Pinned/Locked Host RAM (`DEVICEMAP`) Engram placement, direct GPU `Q38TILE4`/`Planes` gather (~6.8x lower PCIe traffic, 0 B from VRAM), and dedicated `ple_stream` Layer-0 asynchronous fork-join overlap (captured natively in CUDA Graphs & zero-stall chunked prefill) | Basalt, Strata | Implemented (#298) |
 | Wide prompt projection, grouped Z24 experts and four-stream Hyper-Connection (prefill) | Basalt, Strata | #296 Wave 1 |
 | Fused HC and cross-half residual folding in B=1 decode | Basalt | Implemented (#305) |
+| `crates/leansonic-core/src/qwen38_qsa.rs` & `kernels/qwen38_qsa_sm120.cu` — Group-32 affine INT8 QSA KV cache, fixed-grid CUDA-Graph-safe 4-pass Radix Top-512 block selector, and `12:1` GQA FP16 Tensor Core `16`-Split-KV decode & Sparse FlashAttention with 0-extra-register `s_lo`/`s_hi` score reuse | Basalt, Strata | Implemented (#303) |
 | Compact-vocabulary / 2-bit proxy MTP head with context rows (part B) | Basalt, Strata | Not yet implemented |
 | Multi-row Tensor Core verify for `T = 2..8` and fused QSA decode (part D) | Basalt | Not yet implemented |
 
