@@ -1,5 +1,6 @@
-// Wide prompt kernels. Algorithmic inspiration: Basalt (jesdga95/basalt, MIT)
-// and Strata (Niko1221/Strata, MIT). Included after the common Qwen primitives.
+// Wide prompt kernels. Algorithmic inspiration: Basalt (jesdga95/basalt, MIT),
+// Strata (Niko1221/Strata, MIT), and TensorFold (ashhart/TensorFold, MIT — PR #5602 by @shantanugoel).
+// Included after the common Qwen primitives.
 
 #ifndef __CUDACC_RTC__
 #include "include/leansonic_verified.cuh"
@@ -455,6 +456,309 @@ extern "C" __global__ __launch_bounds__(128) void q38_moe_prefill_tc_z24_down(
     float *route, int rows, float *y) {
     q38_prefill::grouped<true>(w, lo, hi, nullptr, nullptr, nullptr, bases, shared, sc, bi, x,
                                offsets, pairs, route, rows, y);
+}
+
+// Track 1 (#314): LPT Work-Item Planner (`q38_moe_build_items_wide`).
+// Splits routed experts + Shared Expert (`ex = 512`) into `R_tc`-row work items
+// (`R_tc = 32` when `rows * 10 >= 512 * 32`, else `16`), scheduling multi-tile hot items first
+// and writing exact `*out_item_count` so `blockIdx.y >= *item_count` exits immediately.
+extern "C" __global__ __launch_bounds__(512) void q38_moe_build_items_wide(
+    const int32_t *offsets,
+    int32_t rows,
+    int32_t max_items,
+    int4 *out_items,
+    int32_t *out_item_count) {
+    __shared__ int32_t smem_hot_w[16];
+    __shared__ int32_t smem_cold_w[16];
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const bool r32 = (rows * 10 >= 512 * 32);
+    const int r_tc = r32 ? 32 : 16;
+    const int sh_items = r32 ? ((rows + 31) >> 5) : ((rows + 15) >> 4);
+
+    pdl_wait();
+    for (int k = tid; k < sh_items; k += 512) {
+        const int s0 = k * r_tc;
+        const int c = ((rows - s0) < r_tc) ? (rows - s0) : r_tc;
+        if (k < max_items) {
+            out_items[k] = make_int4(kExp, s0, c, 0);
+        }
+    }
+
+    const int start = offsets[tid];
+    const int end = offsets[tid + 1];
+    const int cnt = end - start;
+    const int n_items = r32 ? ((cnt + 31) >> 5) : ((cnt + 15) >> 4);
+    const int hot_cnt = (n_items > 1) ? n_items : 0;
+    const int cold_cnt = (n_items == 1) ? 1 : 0;
+
+    int hot_pref = hot_cnt;
+    int cold_pref = cold_cnt;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int nh = __shfl_up_sync(0xFFFFFFFFu, hot_pref, off);
+        int nc = __shfl_up_sync(0xFFFFFFFFu, cold_pref, off);
+        if (lane >= off) {
+            hot_pref += nh;
+            cold_pref += nc;
+        }
+    }
+    if (lane == 31) {
+        smem_hot_w[warp_id] = hot_pref;
+        smem_cold_w[warp_id] = cold_pref;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        int wh = (lane < 16) ? smem_hot_w[lane] : 0;
+        int wc = (lane < 16) ? smem_cold_w[lane] : 0;
+        #pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            int nh = __shfl_up_sync(0xFFFFFFFFu, wh, off);
+            int nc = __shfl_up_sync(0xFFFFFFFFu, wc, off);
+            if (lane >= off) {
+                wh += nh;
+                wc += nc;
+            }
+        }
+        if (lane < 16) {
+            smem_hot_w[lane] = wh;
+            smem_cold_w[lane] = wc;
+        }
+    }
+    __syncthreads();
+
+    const int hot_excl = ((warp_id > 0) ? smem_hot_w[warp_id - 1] : 0) + hot_pref - hot_cnt;
+    const int cold_excl = ((warp_id > 0) ? smem_cold_w[warp_id - 1] : 0) + cold_pref - cold_cnt;
+    const int total_hot = smem_hot_w[15];
+    const int total_cold = smem_cold_w[15];
+    const int total_all = sh_items + total_hot + total_cold;
+
+    if (hot_cnt > 0) {
+        for (int k = 0; k < hot_cnt; ++k) {
+            const int s0 = start + k * r_tc;
+            const int c = ((end - s0) < r_tc) ? (end - s0) : r_tc;
+            const int dst = sh_items + hot_excl + k;
+            if (dst < max_items) {
+                out_items[dst] = make_int4(tid, s0, c, 0);
+            }
+        }
+    } else if (cold_cnt == 1) {
+        const int dst = sh_items + total_hot + cold_excl;
+        if (dst < max_items) {
+            out_items[dst] = make_int4(tid, start, cnt, 0);
+        }
+    }
+
+    if (tid == 0) {
+        *out_item_count = (total_all < max_items) ? total_all : max_items;
+    }
+    pdl_trigger();
+}
+
+namespace q38_prefill {
+// Track 1 (#314): 32-Row Weight-Sharing Tensor Core MoE (`threads = 128`, `0 B` SMEM, `4 CTAs/SM`).
+// When `count > 16`, shares decoded Z24 weight registers `bg[4]` / `bu[4]` across two `m16n8k16` tiles!
+template <bool Down>
+__device__ __forceinline__ void grouped_items(
+    const uint4 *w, const unsigned *lo, const unsigned *hi,
+    const uint4 *uw, const unsigned *ulo, const unsigned *uhi,
+    unsigned bases, const uint4 *sw, const unsigned *sc,
+    const unsigned *bi, const unsigned *x, const int4 *items,
+    const int32_t *item_count, const int *pairs, float *route, float *y) {
+    pdl_wait();
+    if (static_cast<int>(blockIdx.y) >= *item_count) {
+        pdl_trigger();
+        return;
+    }
+    const int4 item = items[blockIdx.y];
+    const int ex = item.x;
+    const int start = item.y;
+    const int count = item.z;
+    const int end = start + count;
+    if (ex < 0 || count <= 0) {
+        pdl_trigger();
+        return;
+    }
+
+    const int lane = threadIdx.x % 32;
+    const int row0 = blockIdx.x * 32 + (threadIdx.x / 32) * 8;
+    const int weight_row = row0 + lane / 4;
+    const bool sh = (ex >= kExp);
+    const bool two_tiles = (count > 16);
+    constexpr int groups = Down ? kMoeFf / 32 : kD / 32;
+    constexpr int outputs = Down ? kD : kMoeFf;
+
+    auto gate =
+        sh ? shared(sw, sc, bi, weight_row) : routed(w, lo, hi, ex, outputs, weight_row, bases);
+    Expert up = gate;
+    if constexpr (!Down) {
+        up = sh ? shared(sw, sc, bi, weight_row + kMoeFf)
+                : routed(uw, ulo, uhi, ex, kMoeFf, weight_row, bases >> 16);
+    }
+    auto scalar = shared(sw, sc, bi, 2 * kMoeFf);
+
+    int ids0[2] = {pair_at(start + lane / 4, end, sh, pairs),
+                   pair_at(start + lane / 4 + 8, end, sh, pairs)};
+    int ids1[2] = {two_tiles ? pair_at(start + 16 + lane / 4, end, sh, pairs) : -1,
+                   two_tiles ? pair_at(start + 24 + lane / 4, end, sh, pairs) : -1};
+    const unsigned *in0[2], *in1[2];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        int id0 = max(0, ids0[h]);
+        int tok0 = id0 >> 8, slot0 = tok0 * 11 + (id0 & 255);
+        in0[h] = x + static_cast<size_t>(Down ? slot0 : tok0) * (groups * 16u);
+
+        int id1 = max(0, ids1[h]);
+        int tok1 = id1 >> 8, slot1 = tok1 * 11 + (id1 & 255);
+        in1[h] = x + static_cast<size_t>(Down ? slot1 : tok1) * (groups * 16u);
+    }
+
+    float ga0[4] = {}, ua0[4] = {}, sa0[4] = {};
+    float ga1[4] = {}, ua1[4] = {}, sa1[4] = {};
+
+    if (!sh) {
+        for (int base = 0; base < groups; base += 4) {
+            int local = base + lane % 4;
+            uint4 gc = reinterpret_cast<const uint4 *>(gate.codes)[gate.row * groups + local];
+            float gs, gb, us = 0, ub = 0;
+            load_z24_sb_pair(gate.lo, gate.hi, gate.row * groups + local, gate.bases & 255,
+                             (gate.bases >> 8) & 255, &gs, &gb);
+            uint4 uc = {};
+            if constexpr (!Down) {
+                uc = reinterpret_cast<const uint4 *>(up.codes)[up.row * groups + local];
+                load_z24_sb_pair(up.lo, up.hi, up.row * groups + local, up.bases & 255,
+                                 (up.bases >> 8) & 255, &us, &ub);
+            }
+            const unsigned gate_words[4] = {gc.x, gc.y, gc.z, gc.w};
+            const unsigned up_words[4] = {uc.x, uc.y, uc.z, uc.w};
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                float gsc = __shfl_sync(0xffffffff, gs, l, 4),
+                      gbi = __shfl_sync(0xffffffff, gb, l, 4);
+                float usc = __shfl_sync(0xffffffff, us, l, 4),
+                      ubi = __shfl_sync(0xffffffff, ub, l, 4);
+                unsigned bg[4], bu[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    unsigned gw =
+                        __shfl_sync(0xffffffff, gate_words[j], l, 4) >> ((lane % 4) * 8);
+                    bg[j] = half_pair(fmaf(float(gw & 15), gsc, gbi),
+                                      fmaf(float((gw >> 4) & 15), gsc, gbi));
+                    if constexpr (!Down) {
+                        unsigned uw_w =
+                            __shfl_sync(0xffffffff, up_words[j], l, 4) >> ((lane % 4) * 8);
+                        bu[j] = half_pair(fmaf(float(uw_w & 15), usc, ubi),
+                                          fmaf(float((uw_w >> 4) & 15), usc, ubi));
+                    }
+                }
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    unsigned a0[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        a0[j] = in0[j % 2][(base + l) * 16 + h * 8 + (j / 2) * 4 + lane % 4];
+                    }
+                    mma(ga0, a0, bg[h * 2], bg[h * 2 + 1]);
+                    if constexpr (!Down)
+                        mma(ua0, a0, bu[h * 2], bu[h * 2 + 1]);
+
+                    if (two_tiles) {
+                        unsigned a1[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            a1[j] = in1[j % 2][(base + l) * 16 + h * 8 + (j / 2) * 4 + lane % 4];
+                        }
+                        mma(ga1, a1, bg[h * 2], bg[h * 2 + 1]);
+                        if constexpr (!Down)
+                            mma(ua1, a1, bu[h * 2], bu[h * 2 + 1]);
+                    }
+                }
+            }
+        }
+    } else {
+        for (int g = 0; g < groups; ++g) {
+            unsigned bg[4], bu[4], bs[4];
+            expert_fragment(gate, groups, g, bg);
+            if constexpr (!Down) {
+                expert_fragment(up, groups, g, bu);
+                if (row0 == 0)
+                    expert_fragment(scalar, groups, g, bs);
+            }
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                unsigned a0[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    a0[j] = in0[j % 2][g * 16 + h * 8 + (j / 2) * 4 + lane % 4];
+                }
+                mma(ga0, a0, bg[h * 2], bg[h * 2 + 1]);
+                if constexpr (!Down) {
+                    mma(ua0, a0, bu[h * 2], bu[h * 2 + 1]);
+                    if (row0 == 0)
+                        mma(sa0, a0, bs[h * 2], bs[h * 2 + 1]);
+                }
+
+                if (two_tiles) {
+                    unsigned a1[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        a1[j] = in1[j % 2][g * 16 + h * 8 + (j / 2) * 4 + lane % 4];
+                    }
+                    mma(ga1, a1, bg[h * 2], bg[h * 2 + 1]);
+                    if constexpr (!Down) {
+                        mma(ua1, a1, bu[h * 2], bu[h * 2 + 1]);
+                        if (row0 == 0)
+                            mma(sa1, a1, bs[h * 2], bs[h * 2 + 1]);
+                    }
+                }
+            }
+        }
+    }
+
+    auto write_tile = [&](const int (&ids_t)[2], const float (&ga_t)[4], const float (&ua_t)[4],
+                          const float (&sa_t)[4]) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int id = ids_t[j / 2];
+            if (id < 0)
+                continue;
+            size_t slot = static_cast<size_t>(id >> 8) * 11u + static_cast<size_t>(id & 255);
+            int feature = row0 + (lane % 4) * 2 + j % 2;
+            if constexpr (Down) {
+                y[slot * kD + feature] = ga_t[j] * route[slot];
+            } else {
+                y[slot * kMoeFf + feature] = ptx_silu(ga_t[j]) * ua_t[j];
+                if (sh && feature == 0)
+                    route[slot] = ptx_sigmoid(sa_t[j]);
+            }
+        }
+    };
+    write_tile(ids0, ga0, ua0, sa0);
+    if (two_tiles) {
+        write_tile(ids1, ga1, ua1, sa1);
+    }
+    pdl_trigger();
+}
+} // namespace q38_prefill
+
+extern "C" __global__ __launch_bounds__(128, 5) void q38_moe_prefill_tc_z24_up_items(
+    const uint4 *gate, const unsigned *glo, const unsigned *ghi, const uint4 *up,
+    const unsigned *ulo, const unsigned *uhi, unsigned bases, const uint4 *shared,
+    const unsigned *sc, const unsigned *bi, const unsigned *x, const int4 *items,
+    const int32_t *item_count, const int *pairs, float *route, float *y) {
+    q38_prefill::grouped_items<false>(gate, glo, ghi, up, ulo, uhi, bases, shared, sc, bi, x,
+                                      items, item_count, pairs, route, y);
+}
+
+extern "C" __global__ __launch_bounds__(128, 5) void q38_moe_prefill_tc_z24_down_items(
+    const uint4 *w, const unsigned *lo, const unsigned *hi, unsigned bases, const uint4 *shared,
+    const unsigned *sc, const unsigned *bi, const unsigned *x, const int4 *items,
+    const int32_t *item_count, const int *pairs, float *route, float *y) {
+    q38_prefill::grouped_items<true>(w, lo, hi, nullptr, nullptr, nullptr, bases, shared, sc, bi, x,
+                                     items, item_count, pairs, route, y);
 }
 
 namespace q38_prefill {

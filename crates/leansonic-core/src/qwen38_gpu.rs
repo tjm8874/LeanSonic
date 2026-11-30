@@ -11,6 +11,8 @@
 //!   table mapped zero-copy via POSIX `mmap` with pre-resolved shard slices (`0` HashMap lookups/step),
 //!   dequantized (`16` heads = `10 KiB`) into a 256-slot pinned host ring, and streamed via `cuMemcpyHtoDAsync_v2`.
 //! - Programmatic Dependent Launch (`PDL`) + 48-Layer `CUDA Graph` capture (`decode_graph` + `prefill_graph`).
+//! - Grouped Z24 MoE work-item scheduling, single-PCIe-read spilled MoE, and `2-CTA/SM` XOR-swizzled
+//!   K-sliced `0-ULP` grouped MoE (`#314`, inspired by TensorFold `ashhart/TensorFold`, MIT — PR #5602 by `@shantanugoel`).
 
 #[path = "qwen38_dense_plane.rs"]
 mod dense_plane;
@@ -628,6 +630,21 @@ enum SwitchMlpTier {
     },
 }
 
+impl SwitchMlpTier {
+    #[inline]
+    fn spilled_info(&self) -> Option<(u64, u64, u64)> {
+        match self {
+            Self::Vram { .. } => None,
+            Self::Mixed(m) => {
+                let (lo, hi) = m.hot_vram_range();
+                Some((m.pointers_ptr(), lo, hi))
+            }
+            Self::HostPinned { .. } => Some((0, 0, 0)),
+            Self::MmapCompact { .. } => None,
+        }
+    }
+}
+
 struct PleParameter {
     bytes: EngramBytes,
     dictionary: bool,
@@ -1016,6 +1033,9 @@ struct Qwen38KernelFns {
     prefill_router: Option<CUfunction>,
     prefill_up: Option<CUfunction>,
     prefill_down: Option<CUfunction>,
+    wide_items: Option<CUfunction>,
+    prefill_up_items: Option<CUfunction>,
+    prefill_down_items: Option<CUfunction>,
     prefill_q4: Option<CUfunction>,
     prefill_q8: Option<CUfunction>,
     wide_plan: Option<CUfunction>,
@@ -1173,19 +1193,23 @@ impl Qwen38BatchBuffers {
         let moe_routed_work = align256(b * Q38_TOP_K * Q38_MOE_FF)
             + align256(b * Q38_TOP_K * (Q38_MOE_FF / 64) * 4)
             + align256(b * Q38_TOP_K * dpart_cols * 2);
+        let moe_routed_fp16 =
+            align256(b * Q38_TOP_K * Q38_MOE_FF * 2) + align256(b * Q38_TOP_K * dpart_cols * 2);
         let moe_shared_work =
             align256(b * 1_281 * 4) + align256(b * Q38_MOE_FF * 2) + weight_tile_reserve;
-        let moe_work = moe_routed_work.max(moe_shared_work);
+        let moe_work = moe_routed_work.max(moe_routed_fp16).max(moe_shared_work);
 
         let arena_bytes =
             gr_arena_bytes.max(work_off + ple_work.max(gdn_work).max(qsa_work).max(moe_work));
-        let max_wide_tiles = 512 + (Q38_TOP_K * b).div_ceil(64);
+        let max_wide_tiles = 512 + (Q38_TOP_K * b).div_ceil(16) + b.div_ceil(16);
+        let max_spilled_items = 512 + (Q38_TOP_K * b).div_ceil(64);
+        let exp_meta_u32 = 516 + 4 * max_wide_tiles + 4 * max_spilled_items + 3072 + 24;
         let fixed_bytes = b * 4
             + b * Q38_HC_D * 4
             + b * 16
             + b * Q38_TOP_K * 4
             + b * (Q38_TOP_K + 1) * 4
-            + (516 + 4 * max_wide_tiles) * 4
+            + exp_meta_u32 * 4
             + b * Q38_TOP_K * 4;
         let (free_vram, _) = ctx.mem_info()?;
         if arena_bytes + fixed_bytes + (2 << 20) > free_vram {
@@ -1219,7 +1243,7 @@ impl Qwen38BatchBuffers {
             d_b_router_logits: DeviceBuf::alloc_zeroed(ctx, 0)?,
             d_b_sel_ids10: DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 4)?,
             d_b_sel_wts11: DeviceBuf::alloc_uninit(ctx, b * (Q38_TOP_K + 1) * 4)?,
-            d_b_exp_offsets: DeviceBuf::alloc_uninit(ctx, (516 + 4 * max_wide_tiles) * 4)?,
+            d_b_exp_offsets: DeviceBuf::alloc_uninit(ctx, exp_meta_u32 * 4)?,
             d_b_exp_pairs: DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 4)?,
             d_b_moe_act11: DeviceBuf::alloc_zeroed(ctx, 0)?,
             d_b_down_part,
@@ -1497,6 +1521,55 @@ impl Qwen38BatchBuffers {
     #[inline]
     pub(super) fn wide_tiles_ptr(&self) -> CUdeviceptr {
         self.d_b_exp_offsets.ptr + (516 * 4) as u64
+    }
+
+    #[inline]
+    pub(super) fn wide_items_cap(&self) -> usize {
+        512 + (Q38_TOP_K * self.wide_cap_rows).div_ceil(16) + self.wide_cap_rows.div_ceil(16)
+    }
+
+    #[inline]
+    pub(super) fn wide_spilled_items_cap(&self) -> usize {
+        512 + (Q38_TOP_K * self.wide_cap_rows).div_ceil(64)
+    }
+
+    #[inline]
+    pub(super) fn wide_spilled_items_ptr(&self) -> CUdeviceptr {
+        self.wide_tiles_ptr() + (self.wide_items_cap() * 16) as u64
+    }
+
+    #[inline]
+    pub(super) fn wide_override_ptrs_ptr(&self) -> CUdeviceptr {
+        self.wide_spilled_items_ptr() + (self.wide_spilled_items_cap() * 16) as u64
+    }
+
+    #[inline]
+    pub(super) fn wide_stage_list_ptr(&self) -> CUdeviceptr {
+        self.wide_override_ptrs_ptr() + (3 * Q38_EXP * 8) as u64
+    }
+
+    #[inline]
+    pub(super) fn wide_counts3_ptr(&self) -> CUdeviceptr {
+        self.wide_stage_list_ptr() + (16 * 4) as u64
+    }
+
+    #[inline]
+    pub(super) fn spilled_stage_region(
+        &self,
+        b_count: usize,
+        dpart_cols: usize,
+    ) -> (CUdeviceptr, i32) {
+        let act10_bytes = (self.wide_cap_rows * Q38_TOP_K * Q38_MOE_FF * 2 + 255) & !255;
+        let dpart_bytes = (b_count * Q38_TOP_K * dpart_cols * 2 + 255) & !255;
+        let used = act10_bytes + dpart_bytes;
+        let avail = self
+            .d_b_down_part
+            .byte_len
+            .saturating_sub(self.wide_work_off());
+        let free = avail.saturating_sub(used + 4096);
+        let one_exp = 3 * (SW_Z24_PROJ_BYTES / Q38_EXP);
+        let max_stage = (free / one_exp).min(15) as i32;
+        (self.work_base_ptr() + used as u64, max_stage)
     }
 
     #[inline]
@@ -1884,6 +1957,13 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         prefill_router: optional_module_function(ctx, module, "q38_prefill_router_tc")?,
         prefill_up: optional_module_function(ctx, module, "q38_moe_prefill_tc_z24_up")?,
         prefill_down: optional_module_function(ctx, module, "q38_moe_prefill_tc_z24_down")?,
+        wide_items: optional_module_function(ctx, module, "q38_moe_build_items_wide")?,
+        prefill_up_items: optional_module_function(ctx, module, "q38_moe_prefill_tc_z24_up_items")?,
+        prefill_down_items: optional_module_function(
+            ctx,
+            module,
+            "q38_moe_prefill_tc_z24_down_items",
+        )?,
         prefill_q4: optional_module_function(ctx, module, "q38_prefill_dense_tc_q4")?,
         prefill_q8: optional_module_function(ctx, module, "q38_prefill_dense_tc_q8")?,
         wide_plan: optional_module_function(ctx, module, "q38_moe_build_plan_wide")?,
@@ -2459,8 +2539,11 @@ impl Qwen38GpuEngine {
         // `206 -> 218` (JSON), `180 -> 175` (prose), with `K = 3` instead of `K = 2` verify
         // checkpoints in VRAM.
         let mtp_moe_vram = std::env::var("LEANSONIC_Q38_MTP_MOE").as_deref() == Ok("vram");
+        let (init_free_vram, _) = ctx.mem_info()?;
         let vram_reserve_bytes: usize = if reserve_for_mtp && mtp_moe_vram {
             2_048 * 1024 * 1024
+        } else if init_free_vram < (68usize << 30) {
+            432 * 1024 * 1024
         } else {
             320 * 1024 * 1024
         };
@@ -3791,6 +3874,16 @@ impl Qwen38GpuEngine {
         Ok(())
     }
 
+    #[inline]
+    pub(super) fn uses_wide_workspace(&self, chunk_len: usize) -> bool {
+        let has_spilled = self.mixed_expert_layers > 0 || self.pinned_expert_layers > 0;
+        chunk_len >= prefill::wide_min_rows(has_spilled)
+            && self
+                .wide_prefill
+                .as_ref()
+                .is_some_and(|w| chunk_len <= w.rows)
+    }
+
     /// Device pointer to row `row_idx` of the post-Layer-47 HC rows left by the last
     /// [`Self::prefill_chunk_for_mtp`] call of `chunk_len` tokens (wide chunks keep their rows in
     /// the wide prompt workspace).
@@ -3798,10 +3891,9 @@ impl Qwen38GpuEngine {
         if row_idx >= chunk_len {
             return None;
         }
-        if chunk_len > Q38_MAX_BATCH {
+        if self.uses_wide_workspace(chunk_len) {
             self.wide_prefill
                 .as_ref()
-                .filter(|w| chunk_len <= w.rows)
                 .map(|w| w.batch.d_b_hc.ptr + ((row_idx * Q38_HC_D * 4) as u64))
         } else {
             self.hc_batch_row_ptr(row_idx)
@@ -3909,7 +4001,7 @@ impl Qwen38GpuEngine {
             let n = prompt_ids.len();
             let w = self.prefill_width(n)?;
             let tail = n % w;
-            if w <= Q38_MAX_BATCH || (tail > 0 && tail <= Q38_MAX_BATCH) {
+            if !self.uses_wide_workspace(w) || (tail > 0 && !self.uses_wide_workspace(tail)) {
                 self.ensure_batch_buffers()?;
             }
             w
@@ -4254,7 +4346,7 @@ impl Qwen38GpuEngine {
         mut output: CUdeviceptr,
         batch: usize,
     ) -> Result<(), String> {
-        if batch > Q38_MAX_BATCH
+        if self.uses_wide_workspace(batch)
             && self.launch_prefill_dense(stream, matrix, input, output, batch)?
         {
             return Ok(());
@@ -5123,7 +5215,7 @@ impl Qwen38GpuEngine {
         refresh_norm: bool,
         prepacked_hc: bool,
     ) -> Result<(), String> {
-        if let Some(kernels) = self.fns.gr_prefill.filter(|_| b_count > Q38_MAX_BATCH) {
+        if let Some(kernels) = self.fns.gr_prefill.filter(|_| bb.alias_wide) {
             return self.launch_prefill_gr(
                 stream,
                 hc,
@@ -5351,11 +5443,12 @@ impl Qwen38GpuEngine {
             bb.branch_out_ptr(b_count),
             bb.d_b_hc_inj4.ptr,
         );
-        if let Some(k) = self.fns.gr_prefill.filter(|_| b_count > Q38_MAX_BATCH) {
+        if let Some(k) = self.fns.gr_prefill.filter(|_| bb.alias_wide) {
             let mut rs = self.wide_prefill.as_ref().unwrap().rs.ptr;
             if let Some(gk) = self.fns.gdn_wy.as_ref() {
                 let do_pack = b_count >= prefill::WEIGHT_TILE_MIN_ROWS && next_gamma.is_some();
                 let do_i8 = do_pack
+                    && b_count >= prefill::I8_TILE_MIN_ROWS
                     && bb.has_packed_mixed()
                     && !std::env::var("LEANSONIC_NO_HC_I8").is_ok_and(|v| v == "1");
                 let mut gam = next_gamma.unwrap_or(0);
@@ -5410,7 +5503,7 @@ impl Qwen38GpuEngine {
         let b_u32 = b_count as u32;
         let mut bc = b_count as i32;
         let is_small_verify = b_count <= Q38_MAX_VERIFY_BATCH;
-        let wide_ple_inline = b_count > Q38_MAX_BATCH && bb.d_b_ple_emb.byte_len == 0;
+        let wide_ple_inline = bb.alias_wide && bb.d_b_ple_emb.byte_len == 0;
         if let Some(eg) = self.engram_gpu.as_ref().filter(|_| !wide_ple_inline) {
             unsafe {
                 check_cu(
@@ -5461,7 +5554,7 @@ impl Qwen38GpuEngine {
         for l_idx in 0..Q38_LAYERS {
             let layer = &self.layers[l_idx];
             if let Some(ple) = &layer.ple {
-                if bb.alias_wide && b_count > Q38_MAX_BATCH {
+                if bb.alias_wide {
                     if !wide_ple_inline && self.engram_gpu.is_some() {
                         unsafe {
                             check_cu(
@@ -5688,7 +5781,7 @@ impl Qwen38GpuEngine {
                     conv_hist3,
                     state_f32,
                 } => {
-                    if bb.alias_wide && b_count > Q38_MAX_BATCH {
+                    if bb.alias_wide {
                         let sub_cap = bb.wide_gdn_sub_cap();
                         let gin_ptr = bb.gdn_in_ptr();
                         let qkv_c_base = bb.qkv_conv_ptr(sub_cap);
@@ -5699,8 +5792,7 @@ impl Qwen38GpuEngine {
                             let s_len = (b_count - s_off).min(sub_cap);
                             let s_u32 = s_len as u32;
                             let mut s_bc = s_len as i32;
-                            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS && self.fns.gdn_wy.is_some()
-                            {
+                            if b_count >= prefill::I8_TILE_MIN_ROWS && self.fns.gdn_wy.is_some() {
                                 // `Q, K, V, Z` (`16,384` rows) in `581.8 TOP/s` Block-32 `INT8`;
                                 // `B[48], A[48]` recurrence decay/beta gates (`96` rows) in FP16!
                                 let (w, sc, bi) = in_all.planes();
@@ -5805,7 +5897,7 @@ impl Qwen38GpuEngine {
                                 )?;
                             }
                             let out_dst = bb.branch_out_ptr(b_count) + (s_off * Q38_D * 4) as u64;
-                            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS
+                            if b_count >= prefill::I8_TILE_MIN_ROWS
                                 && self.fns.gdn_wy.is_some()
                                 && !std::env::var("LEANSONIC_NO_GDNOUT_I8").is_ok_and(|v| v == "1")
                             {
@@ -5982,7 +6074,7 @@ impl Qwen38GpuEngine {
                     idx_raw_k_cache,
                     idx_block_k_cache,
                 } => {
-                    if bb.alias_wide && b_count > Q38_MAX_BATCH {
+                    if bb.alias_wide {
                         let sub_cap = bb.wide_sub_cap();
                         let mut sub_pos_p = self.wide_prefill.as_ref().unwrap().sub_pos.ptr;
                         unsafe {
@@ -6000,7 +6092,7 @@ impl Qwen38GpuEngine {
                         for s_off in (0..b_count).step_by(sub_cap) {
                             let s_len = (b_count - s_off).min(sub_cap);
                             let s_u32 = s_len as u32;
-                            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS
+                            if b_count >= prefill::I8_TILE_MIN_ROWS
                                 && self.fns.gdn_wy.is_some()
                                 && !std::env::var("LEANSONIC_NO_QSA_I8").is_ok_and(|v| v == "1")
                             {
@@ -6146,7 +6238,7 @@ impl Qwen38GpuEngine {
                             }
                             let aout_ptr = bb.qsa_out_ptr();
                             let out_dst = bb.branch_out_ptr(b_count) + (s_off * Q38_D * 4) as u64;
-                            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS
+                            if b_count >= prefill::I8_TILE_MIN_ROWS
                                 && self.fns.gdn_wy.is_some()
                                 && !std::env::var("LEANSONIC_NO_OPROJ_I8").is_ok_and(|v| v == "1")
                             {
@@ -6332,7 +6424,7 @@ impl Qwen38GpuEngine {
                 bb.d_b_sel_ids10.ptr,
                 bb.d_b_sel_wts11.ptr,
             );
-            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+            if bb.alias_wide && b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
                 let xp = if bb.has_packed_mixed() {
                     bb.packed_mixed_ptr(b_count)
                 } else {
@@ -6347,7 +6439,7 @@ impl Qwen38GpuEngine {
                     (Q38_EXP, Q38_D, b_count),
                     false,
                 )?;
-            } else if let Some(tc) = self.fns.prefill_router.filter(|_| b_count > Q38_MAX_BATCH) {
+            } else if let Some(tc) = self.fns.prefill_router.filter(|_| bb.alias_wide) {
                 let mut args = kargs![rw, mx, rlog, bc];
                 self.launch_kern(
                     stream,
@@ -6487,7 +6579,7 @@ impl Qwen38GpuEngine {
                 let mut p_plan = kargs![sids, bc, eoff, epairs];
                 self.launch_kern(
                     stream,
-                    if b_count > Q38_MAX_BATCH {
+                    if bb.alias_wide || b_count > Q38_MAX_BATCH {
                         self.fns.wide_plan.unwrap()
                     } else {
                         self.fns.moe_build_plan_b64
@@ -6498,7 +6590,7 @@ impl Qwen38GpuEngine {
                     "q38_moe_build_plan_b64",
                 )?;
 
-                if let Some(gk) = self.fns.gdn_wy.as_ref().filter(|_| b_count > Q38_MAX_BATCH) {
+                if let Some(gk) = self.fns.gdn_wy.as_ref().filter(|_| bb.alias_wide) {
                     let mut xp_mixed =
                         if b_count >= prefill::WEIGHT_TILE_MIN_ROWS && bb.has_packed_mixed() {
                             bb.packed_mixed_ptr(b_count)
@@ -6515,7 +6607,7 @@ impl Qwen38GpuEngine {
 
                     // 1. Dense shared expert (`sh_gu_gate` + SwiGLU/scalar + `sh_down` -> `mout`)
                     let mut sh_gu_out = bb.sh_gu_out_ptr(b_count);
-                    if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                    if b_count >= prefill::I8_TILE_MIN_ROWS {
                         self.project_packed_i8(
                             stream,
                             bb,
@@ -6545,7 +6637,7 @@ impl Qwen38GpuEngine {
                         &mut p_sh_sw,
                         "q38_moe_sh_swiglu_pack",
                     )?;
-                    if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                    if b_count >= prefill::I8_TILE_MIN_ROWS {
                         let sh_i8_pair = self.quant_prefill_i8_to(
                             stream,
                             0,
@@ -6575,76 +6667,187 @@ impl Qwen38GpuEngine {
                         )?;
                     }
 
-                    // 2. Routed experts (`INT8 x Z24` `Block 512` `16-warp_n` `N=128, Tile=112` at `b >= 1024`, `tile64` for `b <= 512`)
-                    let moe_i8_min_rows = std::env::var("LEANSONIC_MOE_I8_MIN_ROWS")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(1024);
-                    let use_i8_tile96 = b_count >= moe_i8_min_rows
-                        && !std::env::var("LEANSONIC_NO_MOE_I8").is_ok_and(|v| v == "1");
-                    let mut tile_tokens: i32 = if use_i8_tile96 { 112 } else { 64 };
-                    let mut tiles_ptr = bb.wide_tiles_ptr();
-                    let mut max_tiles = (512 + (10 * b_u32).div_ceil(tile_tokens as u32)) as i32;
-                    let mut p_tiles = kargs![eoff, tile_tokens, max_tiles, tiles_ptr];
-                    self.launch_kern(
-                        stream,
-                        gk.moe_build_tiles_wide,
-                        (1, 1),
-                        512,
-                        &mut p_tiles,
-                        "q38_moe_build_tiles_wide",
-                    )?;
-
-                    if use_i8_tile96 {
-                        let (mut x_i8, mut x_sc, mut x_sc_st) = bb.mixed_i8_slice_ptrs(0);
-                        let (mut act10_i8, mut act10_sc, mut dpart10) = bb.moe_routed_i8_ptrs();
-                        let mut p_up = kargs![
-                            gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, x_i8, x_sc, x_sc_st,
-                            tiles_ptr, epairs, act10_i8, act10_sc
-                        ];
-                        self.launch_kern_smem(
-                            stream,
-                            gk.moe_prefill_i8_up_tile96,
-                            (5, max_tiles as u32),
-                            512,
-                            50_944,
-                            &mut p_up,
-                            "q38_moe_prefill_i8_z24_up_tile96",
-                        )?;
-
-                        // Quarter (`640` cols = `50 MiB` FP16 inside `96 MiB` L2 at `b=4096`) or half (`1,280` cols) slices
+                    // 2. Routed experts:
+                    //    - Spilled (`Mixed` / `HostPinned`, Track 2 #314): split into Resident `tile64` +
+                    //      single-PCIe-read `R_spill = 64` `spilled` items + VRAM staging for `cnt > 64` cold experts!
+                    //    - Resident (`Vram`): `INT8 x Z24` `tile96` (`b >= 1024`) or `tile64` (`b < 1024`).
+                    if let Some((mut src_ptr_table, mut hot_lo, mut hot_hi)) =
+                        layer.switch_mlp.spilled_info()
+                    {
                         let n_slices: i32 = std::env::var("LEANSONIC_MOE_DOWN_SLICES")
                             .ok()
                             .and_then(|v| v.parse::<i32>().ok())
                             .filter(|&n| n == 2 || n == 4)
                             .unwrap_or(if b_count >= 2048 { 4 } else { 2 });
-                        let mut slice_stride = (Q38_D as i32) / n_slices;
+                        let dpart_cols = Q38_D / (n_slices as usize);
+                        let (mut stage_vram_base, mut max_stage) =
+                            bb.spilled_stage_region(b_count, dpart_cols);
+                        let mut max_res_tiles = (512 + (10 * b_u32).div_ceil(64))
+                            .min(bb.wide_items_cap() as u32)
+                            as i32;
+                        let mut max_spilled_items = bb.wide_spilled_items_cap() as i32;
+                        let mut res_tiles_ptr = bb.wide_tiles_ptr();
+                        let mut spilled_items_ptr = bb.wide_spilled_items_ptr();
+                        let mut override_ptrs = bb.wide_override_ptrs_ptr();
+                        let mut stage_list_ptr = bb.wide_stage_list_ptr();
+                        let mut counts3_ptr = bb.wide_counts3_ptr();
+
+                        let mut p_sp_plan = kargs![
+                            eoff,
+                            src_ptr_table,
+                            hot_lo,
+                            hot_hi,
+                            max_res_tiles,
+                            max_spilled_items,
+                            max_stage,
+                            stage_vram_base,
+                            override_ptrs,
+                            res_tiles_ptr,
+                            spilled_items_ptr,
+                            stage_list_ptr,
+                            counts3_ptr
+                        ];
+                        self.launch_kern(
+                            stream,
+                            gk.moe_build_spilled_plan_wide,
+                            (1, 1),
+                            512,
+                            &mut p_sp_plan,
+                            "q38_moe_build_spilled_plan_wide",
+                        )?;
+
+                        if max_stage > 0 {
+                            let mut p_stg = kargs![
+                                src_ptr_table,
+                                gw_p,
+                                glo_p,
+                                ghi_p,
+                                uw_p,
+                                ulo_p,
+                                uhi_p,
+                                dw_p,
+                                dlo_p,
+                                dhi_p,
+                                stage_list_ptr,
+                                counts3_ptr,
+                                stage_vram_base
+                            ];
+                            self.launch_kern(
+                                stream,
+                                gk.moe_stage_spilled_experts,
+                                (713, max_stage as u32),
+                                256,
+                                &mut p_stg,
+                                "q38_moe_stage_spilled_experts",
+                            )?;
+                        }
+
+                        let has_res_or_stage = hot_hi > hot_lo || max_stage > 0;
+                        let mut act10_fp16 = bb.moe_act11_ptr();
+                        let mut ovr_gate = override_ptrs;
+                        let mut ovr_up = override_ptrs + (Q38_EXP * 8) as u64;
+                        let mut ovr_down = override_ptrs + (2 * Q38_EXP * 8) as u64;
+                        let mut zero_u64 = 0u64;
+
+                        if has_res_or_stage {
+                            let mut p_up_res = kargs![
+                                ovr_gate,
+                                zero_u64,
+                                zero_u64,
+                                ovr_up,
+                                zero_u64,
+                                zero_u64,
+                                up_bases,
+                                xp_mixed,
+                                res_tiles_ptr,
+                                epairs,
+                                act10_fp16
+                            ];
+                            self.launch_kern(
+                                stream,
+                                gk.moe_prefill_up_tile64,
+                                (20, max_res_tiles as u32),
+                                128,
+                                &mut p_up_res,
+                                "q38_moe_prefill_tc_z24_up_tile64",
+                            )?;
+                        }
+
+                        let mut p_up_sp = kargs![
+                            gw_p,
+                            glo_p,
+                            ghi_p,
+                            uw_p,
+                            ulo_p,
+                            uhi_p,
+                            up_bases,
+                            xp_mixed,
+                            spilled_items_ptr,
+                            counts3_ptr,
+                            epairs,
+                            act10_fp16
+                        ];
+                        self.launch_kern(
+                            stream,
+                            gk.moe_prefill_up_spilled,
+                            (20, max_spilled_items as u32),
+                            128,
+                            &mut p_up_sp,
+                            "q38_moe_prefill_tc_z24_up_spilled",
+                        )?;
+
+                        let mut dpart10 = bb.down_part10_ptr(b_count);
+                        let mut slice_stride = dpart_cols as i32;
                         let mut slice_cols4 = slice_stride / 4;
-                        let blk128_per_slice = slice_stride / 128;
+                        let blk32_per_slice = slice_stride / 32;
                         for sl in 0..n_slices {
-                            let mut col_blk128_off = sl * blk128_per_slice;
+                            let mut col_blk_off = sl * blk32_per_slice;
                             let mut col4_off = sl * slice_cols4;
-                            let mut p_dn = kargs![
+                            if has_res_or_stage {
+                                let mut p_dn_res = kargs![
+                                    ovr_down,
+                                    zero_u64,
+                                    zero_u64,
+                                    dn_bases,
+                                    act10_fp16,
+                                    res_tiles_ptr,
+                                    epairs,
+                                    swts,
+                                    col_blk_off,
+                                    slice_stride,
+                                    dpart10
+                                ];
+                                self.launch_kern(
+                                    stream,
+                                    gk.moe_prefill_down_tile64,
+                                    (blk32_per_slice as u32, max_res_tiles as u32),
+                                    128,
+                                    &mut p_dn_res,
+                                    "q38_moe_prefill_tc_z24_down_tile64",
+                                )?;
+                            }
+
+                            let mut p_dn_sp = kargs![
                                 dw_p,
                                 dlo_p,
                                 dhi_p,
                                 dn_bases,
-                                act10_i8,
-                                act10_sc,
-                                tiles_ptr,
+                                act10_fp16,
+                                spilled_items_ptr,
+                                counts3_ptr,
                                 epairs,
                                 swts,
-                                col_blk128_off,
+                                col_blk_off,
                                 slice_stride,
                                 dpart10
                             ];
                             self.launch_kern(
                                 stream,
-                                gk.moe_prefill_i8_down_tile96,
-                                (blk128_per_slice as u32, max_tiles as u32),
-                                512,
-                                &mut p_dn,
-                                "q38_moe_prefill_i8_z24_down_tile96",
+                                gk.moe_prefill_down_spilled,
+                                (blk32_per_slice as u32, max_spilled_items as u32),
+                                128,
+                                &mut p_dn_sp,
+                                "q38_moe_prefill_tc_z24_down_spilled",
                             )?;
 
                             let mut p_cmb = kargs![dpart10, swts, mout, col4_off, slice_cols4];
@@ -6658,115 +6861,313 @@ impl Qwen38GpuEngine {
                             )?;
                         }
                     } else {
-                        let mut act10_fp16 = bb.moe_act11_ptr();
-                        let mut p_up = kargs![
-                            gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, xp_mixed, tiles_ptr,
-                            epairs, act10_fp16
-                        ];
+                        let moe_i8_min_rows = std::env::var("LEANSONIC_MOE_I8_MIN_ROWS")
+                            .ok()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(1024);
+                        let use_i8_tile96 = b_count >= moe_i8_min_rows
+                            && b_count >= prefill::I8_TILE_MIN_ROWS
+                            && !std::env::var("LEANSONIC_NO_MOE_I8").is_ok_and(|v| v == "1");
+                        let mut tile_tokens: i32 = if use_i8_tile96 { 112 } else { 64 };
+                        let mut tiles_ptr = bb.wide_tiles_ptr();
+                        let mut max_tiles =
+                            (512 + (10 * b_u32).div_ceil(tile_tokens as u32)) as i32;
+                        let mut p_tiles = kargs![eoff, tile_tokens, max_tiles, tiles_ptr];
                         self.launch_kern(
                             stream,
-                            gk.moe_prefill_up_tile64,
-                            (20, max_tiles as u32),
-                            128,
-                            &mut p_up,
-                            "q38_moe_prefill_tc_z24_up_tile64",
+                            gk.moe_build_tiles_wide,
+                            (1, 1),
+                            512,
+                            &mut p_tiles,
+                            "q38_moe_build_tiles_wide",
                         )?;
 
-                        let mut dpart10 = bb.down_part10_ptr(b_count);
-                        let mut half_stride = (Q38_D / 2) as i32;
-                        let mut half_cols4 = (Q38_D / 8) as i32;
-                        for half in 0..2i32 {
-                            let mut col_blk_off = half * 40;
-                            let mut col4_off = half * half_cols4;
-                            let mut p_dn = kargs![
-                                dw_p,
-                                dlo_p,
-                                dhi_p,
-                                dn_bases,
-                                act10_fp16,
-                                tiles_ptr,
-                                epairs,
-                                swts,
-                                col_blk_off,
-                                half_stride,
-                                dpart10
+                        if use_i8_tile96 {
+                            let (mut x_i8, mut x_sc, mut x_sc_st) = bb.mixed_i8_slice_ptrs(0);
+                            let (mut act10_i8, mut act10_sc, mut dpart10) = bb.moe_routed_i8_ptrs();
+                            let mut p_up = kargs![
+                                gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, x_i8, x_sc,
+                                x_sc_st, tiles_ptr, epairs, act10_i8, act10_sc
+                            ];
+                            self.launch_kern_smem(
+                                stream,
+                                gk.moe_prefill_i8_up_tile96,
+                                (5, max_tiles as u32),
+                                512,
+                                50_944,
+                                &mut p_up,
+                                "q38_moe_prefill_i8_z24_up_tile96",
+                            )?;
+
+                            // Quarter (`640` cols = `50 MiB` FP16 inside `96 MiB` L2 at `b=4096`) or half (`1,280` cols) slices
+                            let n_slices: i32 = std::env::var("LEANSONIC_MOE_DOWN_SLICES")
+                                .ok()
+                                .and_then(|v| v.parse::<i32>().ok())
+                                .filter(|&n| n == 2 || n == 4)
+                                .unwrap_or(if b_count >= 2048 { 4 } else { 2 });
+                            let mut slice_stride = (Q38_D as i32) / n_slices;
+                            let mut slice_cols4 = slice_stride / 4;
+                            let blk128_per_slice = slice_stride / 128;
+                            for sl in 0..n_slices {
+                                let mut col_blk128_off = sl * blk128_per_slice;
+                                let mut col4_off = sl * slice_cols4;
+                                let mut p_dn = kargs![
+                                    dw_p,
+                                    dlo_p,
+                                    dhi_p,
+                                    dn_bases,
+                                    act10_i8,
+                                    act10_sc,
+                                    tiles_ptr,
+                                    epairs,
+                                    swts,
+                                    col_blk128_off,
+                                    slice_stride,
+                                    dpart10
+                                ];
+                                self.launch_kern(
+                                    stream,
+                                    gk.moe_prefill_i8_down_tile96,
+                                    (blk128_per_slice as u32, max_tiles as u32),
+                                    512,
+                                    &mut p_dn,
+                                    "q38_moe_prefill_i8_z24_down_tile96",
+                                )?;
+
+                                let mut p_cmb = kargs![dpart10, swts, mout, col4_off, slice_cols4];
+                                self.launch_kern(
+                                    stream,
+                                    gk.moe_combine10_sh,
+                                    ((slice_cols4 as u32).div_ceil(256), b_u32),
+                                    256,
+                                    &mut p_cmb,
+                                    "q38_moe_combine10_sh_batch",
+                                )?;
+                            }
+                        } else {
+                            let mut act10_fp16 = bb.moe_act11_ptr();
+                            let mut p_up = kargs![
+                                gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, xp_mixed,
+                                tiles_ptr, epairs, act10_fp16
                             ];
                             self.launch_kern(
                                 stream,
-                                gk.moe_prefill_down_tile64,
-                                (40, max_tiles as u32),
+                                gk.moe_prefill_up_tile64,
+                                (20, max_tiles as u32),
                                 128,
-                                &mut p_dn,
-                                "q38_moe_prefill_tc_z24_down_tile64",
+                                &mut p_up,
+                                "q38_moe_prefill_tc_z24_up_tile64",
                             )?;
 
-                            let mut p_cmb = kargs![dpart10, swts, mout, col4_off, half_cols4];
-                            self.launch_kern(
-                                stream,
-                                gk.moe_combine10_sh,
-                                (2, b_u32),
-                                256,
-                                &mut p_cmb,
-                                "q38_moe_combine10_sh_batch",
-                            )?;
+                            let mut dpart10 = bb.down_part10_ptr(b_count);
+                            let mut half_stride = (Q38_D / 2) as i32;
+                            let mut half_cols4 = (Q38_D / 8) as i32;
+                            for half in 0..2i32 {
+                                let mut col_blk_off = half * 40;
+                                let mut col4_off = half * half_cols4;
+                                let mut p_dn = kargs![
+                                    dw_p,
+                                    dlo_p,
+                                    dhi_p,
+                                    dn_bases,
+                                    act10_fp16,
+                                    tiles_ptr,
+                                    epairs,
+                                    swts,
+                                    col_blk_off,
+                                    half_stride,
+                                    dpart10
+                                ];
+                                self.launch_kern(
+                                    stream,
+                                    gk.moe_prefill_down_tile64,
+                                    (40, max_tiles as u32),
+                                    128,
+                                    &mut p_dn,
+                                    "q38_moe_prefill_tc_z24_down_tile64",
+                                )?;
+
+                                let mut p_cmb = kargs![dpart10, swts, mout, col4_off, half_cols4];
+                                self.launch_kern(
+                                    stream,
+                                    gk.moe_combine10_sh,
+                                    (2, b_u32),
+                                    256,
+                                    &mut p_cmb,
+                                    "q38_moe_combine10_sh_batch",
+                                )?;
+                            }
                         }
                     }
                 } else {
                     let mut dpart = bb.d_b_down_part.ptr;
                     let mut up_input = self.prefill_moe_input(stream, bb, mx, b_count, Q38_D)?;
-                    let mut p_up = kargs![
-                        gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc,
-                        sh_gu_bi, up_input, eoff, epairs, bc, swts, act11
-                    ];
-                    if let Some(tc) = self.fns.prefill_up.filter(|_| b_count > Q38_MAX_BATCH) {
-                        self.launch_kern(
-                            stream,
-                            tc,
-                            (20, 512 + b_u32.div_ceil(16)),
-                            128,
-                            &mut p_up,
-                            "q38_moe_prefill_tc_z24_up",
-                        )?;
+                    if let (Some(build_items), Some(tc_up), Some(tc_dn)) = (
+                        self.fns.wide_items,
+                        self.fns.prefill_up_items,
+                        self.fns.prefill_down_items,
+                    ) {
+                        if bb.alias_wide {
+                            let r_tc = if b_count * 10 >= 512 * 32 { 32 } else { 16 };
+                            let mut items_ptr = bb.wide_tiles_ptr();
+                            let mut item_cnt_ptr = bb.wide_counts3_ptr();
+                            let mut max_items =
+                                (512 + (10 * b_count).div_ceil(r_tc) + b_count.div_ceil(r_tc))
+                                    .min(bb.wide_items_cap())
+                                    as i32;
+                            let mut p_it = kargs![eoff, bc, max_items, items_ptr, item_cnt_ptr];
+                            self.launch_kern(
+                                stream,
+                                build_items,
+                                (1, 1),
+                                512,
+                                &mut p_it,
+                                "q38_moe_build_items_wide",
+                            )?;
+                            let mut p_up_it = kargs![
+                                gw_p,
+                                glo_p,
+                                ghi_p,
+                                uw_p,
+                                ulo_p,
+                                uhi_p,
+                                up_bases,
+                                sh_gu_w,
+                                sh_gu_sc,
+                                sh_gu_bi,
+                                up_input,
+                                items_ptr,
+                                item_cnt_ptr,
+                                epairs,
+                                swts,
+                                act11
+                            ];
+                            self.launch_kern(
+                                stream,
+                                tc_up,
+                                (20, max_items as u32),
+                                128,
+                                &mut p_up_it,
+                                "q38_moe_prefill_tc_z24_up_items",
+                            )?;
+                            let mut down_input = self.prefill_moe_input(
+                                stream,
+                                bb,
+                                act11,
+                                b_count,
+                                (Q38_TOP_K + 1) * Q38_MOE_FF,
+                            )?;
+                            let mut p_dn_it = kargs![
+                                dw_p,
+                                dlo_p,
+                                dhi_p,
+                                dn_bases,
+                                sh_dw,
+                                sh_dsc,
+                                sh_dbi,
+                                down_input,
+                                items_ptr,
+                                item_cnt_ptr,
+                                epairs,
+                                swts,
+                                dpart
+                            ];
+                            self.launch_kern(
+                                stream,
+                                tc_dn,
+                                (80, max_items as u32),
+                                128,
+                                &mut p_dn_it,
+                                "q38_moe_prefill_tc_z24_down_items",
+                            )?;
+                        } else {
+                            let mut p_up = kargs![
+                                gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w,
+                                sh_gu_sc, sh_gu_bi, up_input, eoff, epairs, bc, swts, act11
+                            ];
+                            self.launch_kern(
+                                stream,
+                                self.fns.moe_up_grouped_z24,
+                                (80, 513),
+                                512,
+                                &mut p_up,
+                                "q38_moe_up_grouped_z24",
+                            )?;
+                            let mut down_input = self.prefill_moe_input(
+                                stream,
+                                bb,
+                                act11,
+                                b_count,
+                                (Q38_TOP_K + 1) * Q38_MOE_FF,
+                            )?;
+                            let mut p_dn = kargs![
+                                dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, down_input,
+                                eoff, epairs, swts, bc, dpart
+                            ];
+                            self.launch_kern(
+                                stream,
+                                self.fns.moe_down_grouped_z24,
+                                (40, 513),
+                                256,
+                                &mut p_dn,
+                                "q38_moe_down_grouped_z24",
+                            )?;
+                        }
                     } else {
-                        self.launch_kern(
-                            stream,
-                            self.fns.moe_up_grouped_z24,
-                            (80, 513),
-                            512,
-                            &mut p_up,
-                            "q38_moe_up_grouped_z24",
-                        )?;
-                    }
+                        let mut p_up = kargs![
+                            gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc,
+                            sh_gu_bi, up_input, eoff, epairs, bc, swts, act11
+                        ];
+                        if let Some(tc) = self.fns.prefill_up.filter(|_| bb.alias_wide) {
+                            self.launch_kern(
+                                stream,
+                                tc,
+                                (20, 512 + b_u32.div_ceil(16)),
+                                128,
+                                &mut p_up,
+                                "q38_moe_prefill_tc_z24_up",
+                            )?;
+                        } else {
+                            self.launch_kern(
+                                stream,
+                                self.fns.moe_up_grouped_z24,
+                                (80, 513),
+                                512,
+                                &mut p_up,
+                                "q38_moe_up_grouped_z24",
+                            )?;
+                        }
 
-                    let mut down_input = self.prefill_moe_input(
-                        stream,
-                        bb,
-                        act11,
-                        b_count,
-                        (Q38_TOP_K + 1) * Q38_MOE_FF,
-                    )?;
-                    let mut p_dn = kargs![
-                        dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, down_input, eoff,
-                        epairs, swts, bc, dpart
-                    ];
-                    if let Some(tc) = self.fns.prefill_down.filter(|_| b_count > Q38_MAX_BATCH) {
-                        self.launch_kern(
+                        let mut down_input = self.prefill_moe_input(
                             stream,
-                            tc,
-                            (80, 512 + b_u32.div_ceil(16)),
-                            128,
-                            &mut p_dn,
-                            "q38_moe_prefill_tc_z24_down",
+                            bb,
+                            act11,
+                            b_count,
+                            (Q38_TOP_K + 1) * Q38_MOE_FF,
                         )?;
-                    } else {
-                        self.launch_kern(
-                            stream,
-                            self.fns.moe_down_grouped_z24,
-                            (40, 513),
-                            256,
-                            &mut p_dn,
-                            "q38_moe_down_grouped_z24",
-                        )?;
+                        let mut p_dn = kargs![
+                            dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, down_input, eoff,
+                            epairs, swts, bc, dpart
+                        ];
+                        if let Some(tc) = self.fns.prefill_down.filter(|_| bb.alias_wide) {
+                            self.launch_kern(
+                                stream,
+                                tc,
+                                (80, 512 + b_u32.div_ceil(16)),
+                                128,
+                                &mut p_dn,
+                                "q38_moe_prefill_tc_z24_down",
+                            )?;
+                        } else {
+                            self.launch_kern(
+                                stream,
+                                self.fns.moe_down_grouped_z24,
+                                (40, 513),
+                                256,
+                                &mut p_dn,
+                                "q38_moe_down_grouped_z24",
+                            )?;
+                        }
                     }
 
                     let mut p_cmb = kargs![dpart, mout];
@@ -6797,11 +7198,8 @@ impl Qwen38GpuEngine {
         mode: BatchLogitMode,
     ) -> Result<Vec<u32>, String> {
         let b_count = tokens.len();
-        let wide = b_count > Q38_MAX_BATCH;
-        if wide
-            && (self.wide_prefill.as_ref().is_none_or(|w| b_count > w.rows)
-                || mode == BatchLogitMode::AllVerifyLogits)
-        {
+        let wide = mode != BatchLogitMode::AllVerifyLogits && self.uses_wide_workspace(b_count);
+        if b_count > Q38_MAX_BATCH && (!wide || mode == BatchLogitMode::AllVerifyLogits) {
             return Err("invalid wide prompt extent".into());
         }
         assert!(b_count > 0);

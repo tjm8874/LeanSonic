@@ -51,12 +51,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 
 - **Project:** TensorFold
 - **URL:** https://github.com/ashhart/TensorFold
-- **License:** Apache License 2.0
+- **License:** MIT License / Apache License 2.0 (PR `#5602` by `@shantanugoel`, PR `#5640`)
 - **Ideas we learned from:**
   - long-context speculative-verify GQA attention (`PR #5640`): staging each KV split tile once
     with `cp.async` across all `B = 2..8` speculative verify rows while keeping per-warp online
     softmax statistics `(m, l, o)` inside registers (`0` inner-loop SMEM softmax exchanges, `2
     CTAs/SM`, `0-ULP` parity with solo decode)
+  - work-item grouped MoE prefill and K-sliced SMEM weight amortization (`PR #5602` by
+    `@shantanugoel`): decomposing active expert ranges into flat work-items, running outer K-slices
+    over shared-memory input tiles so cold/spilled expert weights are decoded once across up to 64
+    routed rows (`1x` PCIe read), and preserving `0-ULP` parity with solo decode via K-sliced SMEM
 
 ## Where the ideas landed in LeanSonic
 
@@ -80,6 +84,7 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 | `crates/leansonic-core/src/certified_head.rs`, `kernels/include/certified_head_sm120.cuh`, `spec/LeanSonic/Proofs/CertifiedHead.lean` — 4-stage `NVFP4` (`mxf4nvf4.m16n8k64`) + outward-rounded Cauchy-Schwarz certified proxy greedy LM head across `Inkling-2-Mini` (`Planar Q8_64`, `softcap = 30`) and `Qwen3.8-Flash-Next` (`Q4_32` & `Q8_32`), with power-of-two channel equilibration, row-exact `__ballot_sync` compaction, CUDA-Graph-safe overflow fallback, and Lean 4 `0-ULP` lowest-index tie-break proofs | Frankengine | Implemented (#315, #329) |
 | `crates/leansonic-core/src/inkling2_gpu.rs`, `kernels/inkling2_sm120.cu`, `spec/LeanSonic/Proofs/Ink2MoeDecodeVerify.lean` — Decode & `M = 1..8` Speculative Verify MoE optimization: `L1::no_allocate` + `L2::evict_first` streaming weight loads, `StageMajor` `512B`-coalesced `2-CTA/SM` `verify_gate_up_q8` + direct 2-bit ternary verify, SASS-pinned `Pre-pdl_wait` expert weight preload, and zero-`pair_y` fused `verify_down_conv` (`W2 + Top-8 + short_conv4 + residual`, `0` atomics, `0-ULP` batch invariant) | Frankengine | Implemented (#316) |
 | `crates/leansonic-core/src/inkling2_gpu.rs`, `kernels/inkling2_sm120.cu`, `spec/LeanSonic/Proofs/Ink2GqaSingleSweep.lean` — Long-context single-KV-sweep Speculative Verify Global GQA Attention (`ink2_gqa_attn_split_fused_q8_verify`, `_16_2t_verify`, `_verify_i8`): `Grid: (8, fused_g)` double-buffered `cp.async` `1×` KV sweep shared across `B = 2..8` verify tokens, warp-packed register `(m, l)` softmax (`0` inner-loop SMEM softmax exchanges), `2 CTAs/SM` (`<= 64 KiB` SMEM, `64 KiB` L1 preserved), and Lean 4 `0-ULP` ragged-chunk equivalence proofs | TensorFold | Implemented (#325) |
+| `crates/leansonic-core/src/{qwen38_gpu.rs,qwen38_prefill.rs,qwen38_mixed.rs,qwen38_gdn_wy.rs}`, `kernels/{qwen38_sm120.cu,qwen38_prefill_sm120.cu,qwen38_gdn_wy_sm120.cu}`, `spec/LeanSonic/Proofs/{Qwen38PrefillTc.lean,Qwen38MixedExperts.lean}` — Qwen3.8 Grouped Z24 MoE optimization: 32-row weight-sharing work-item TC prefill (`q38_moe_build_items_wide`, `q38_moe_prefill_tc_z24_{up,down}_items`), HostPinned single-PCIe-read K-outer spilled MoE + multi-tile cold-expert VRAM staging (`q38_moe_build_spilled_plan_wide`, `q38_moe_stage_spilled_experts`, `q38_moe_prefill_tc_z24_{up,down}_spilled`), `2-CTA/SM` XOR-swizzled K-sliced `0-ULP` grouped SIMT MoE (`q38_moe_{up,down}_grouped_z24`), and `32`-row wide prefill threshold | TensorFold (`@shantanugoel`, PR #5602) | Implemented (#314) |
 
 ## Clean-room and formal-verification scope
 

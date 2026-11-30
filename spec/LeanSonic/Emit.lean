@@ -17,6 +17,9 @@ import LeanSonic.Proofs.CertifiedHead
 import LeanSonic.Proofs.Ink2PrefillArena
 import LeanSonic.Proofs.Ink2MoeDecodeVerify
 import LeanSonic.Proofs.Ink2GqaSingleSweep
+import LeanSonic.Proofs.Qwen38PrefillTc
+import LeanSonic.Proofs.Qwen38MixedExperts
+import LeanSonic.Proofs.Qwen38GdnWy
 
 open LeanSonic
 open LeanSonic.Proofs
