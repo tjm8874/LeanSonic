@@ -13,8 +13,11 @@
 //! Attribution: the ideas of a suffix (n-gram) drafter combined with an adaptive draft policy are
 //! credited to Basalt (<https://github.com/jesdga95/basalt>, MIT License, Copyright (c) jesdga95
 //! and contributors) and Strata (<https://github.com/Niko1221/Strata>, MIT License, Copyright (c)
-//! 2026 Niko1221 and the Strata contributors). This file is a clean-room implementation; no code
-//! was copied. See `CREDITS.md`.
+//! 2026 Niko1221 and the Strata contributors). The single parametric cycle-time model and `0.4%`
+//! exploration probe (#321) are clean-room distillations credited to fngine
+//! (<https://github.com/satellitedown/fngine>, Apache-2.0 License, commit `eb18deb`), and
+//! structured-mode hysteresis is credited to tessera (<https://github.com/kindlingai/tessera>,
+//! MIT License, PRs `#1230` & `#1260`). No code was copied. See `CREDITS.md`.
 
 use std::collections::HashMap;
 
@@ -182,11 +185,6 @@ fn conf_bucket(conf: f32) -> Option<usize> {
     Some(CONF_EDGES.iter().take_while(|&&e| conf >= e).count())
 }
 
-/// Relative cost of verifying `B = 1..=8` rows, from `forward_verify_tokens` on RTX PRO 5000
-/// (5.9, 7.8, 10.75, 12.4, 17.0, 24.1, 29.5, 36.8 ms). Only a prior: measured cycle times replace
-/// it, so a cheaper multi-row verify (#304) is picked up online.
-const VERIFY_REL: [f64; 8] = [1.0, 1.32, 1.82, 2.10, 2.88, 4.07, 5.0, 6.2];
-
 /// What one verify cycle drafted, for [`DraftPolicy::observe`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CycleDrafts {
@@ -200,27 +198,131 @@ impl CycleDrafts {
     pub fn drafts(&self) -> usize {
         self.mtp_confs.len() + self.suffix.map_or(0, |(_, n)| n)
     }
+}
 
-    /// `0` = MTP-led cycle, `1` = pure suffix copy (their cycle times differ: MTP chains pay
-    /// one drafter step per extra draft).
-    fn source(&self) -> usize {
-        usize::from(self.mtp_confs.is_empty())
+/// Single monotone parametric cycle-time model (#321):
+/// `T(source, B) = t_base + d_mtp(source, B) * t_draft + phi(B) * t_verify`
+/// where `phi(B) = VERIFY_REL[B - 1] - 1.0` is strictly increasing in verify width `B = 1..=8`,
+/// and `d_mtp = B - 1` for MTP-led cycles (`source == 0`) or `0` for pure suffix copies (`source == 1`).
+///
+/// Updated online from every observed cycle `(source, B, ms)` with Huber outlier damping, so a
+/// transient latency spike (clock ramp or Pinned-MTP LRU miss) on a wide width `B >= 5` decays
+/// away automatically instead of permanently locking the policy into narrow widths.
+#[derive(Debug, Clone)]
+pub struct ParametricTimeModel {
+    pub t_base: f64,
+    pub t_draft: f64,
+    pub t_verify: f64,
+    pub obs_count: u64,
+}
+
+impl Default for ParametricTimeModel {
+    fn default() -> Self {
+        Self {
+            t_base: 6.0,
+            t_draft: 0.6,
+            t_verify: 2.2,
+            obs_count: 0,
+        }
     }
 }
 
+impl ParametricTimeModel {
+    /// Strictly increasing Blackwell verify-width shape curve (`B = 1..=8`):
+    /// flatter at `B = 2..4` (L2/register resident) and steeper at `B = 5..8`.
+    const PHI_TABLE: [f64; 8] = [0.0, 0.35, 0.85, 1.25, 2.0, 3.0, 4.0, 5.1];
+
+    #[inline]
+    pub fn phi(b: usize) -> f64 {
+        Self::PHI_TABLE[b.clamp(1, 8) - 1]
+    }
+
+    #[inline]
+    pub fn predict_split(&self, mtp_drafts: usize, b: usize) -> f64 {
+        let b = b.clamp(1, 8);
+        // The first MTP draft is produced during the prior cycle's extend; extra MTP drafts
+        // beyond the first pay `t_draft` each (`mtp_drafts.saturating_sub(1)`). Copied suffix
+        // tokens pay zero drafter steps.
+        let d_mtp = mtp_drafts.saturating_sub(1) as f64;
+        (self.t_base + d_mtp * self.t_draft + Self::phi(b) * self.t_verify).max(0.25)
+    }
+
+    #[inline]
+    pub fn predict(&self, source: usize, b: usize) -> f64 {
+        let mtp_drafts = if source == 0 {
+            b.clamp(1, 8).saturating_sub(1)
+        } else {
+            0
+        };
+        self.predict_split(mtp_drafts, b)
+    }
+
+    /// Online damped stochastic-gradient update from any observed `(mtp_drafts, b, ms)` cycle.
+    /// Applies Huber clipping (`±0.6 × pred`) so one cold spike never corrupts the global curve.
+    pub fn observe_split(&mut self, mtp_drafts: usize, b: usize, ms: f64) {
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        let b = b.clamp(1, 8);
+        let d_mtp = mtp_drafts.saturating_sub(1) as f64;
+        let phi = Self::phi(b);
+        if self.obs_count == 0 {
+            if phi <= 0.4 {
+                let prior = self.predict_split(mtp_drafts, b);
+                let scale = (ms / prior).clamp(0.1, 10.0);
+                self.t_base = (self.t_base * scale).clamp(2.0, 200.0);
+                self.t_draft = (self.t_draft * scale).clamp(0.05, 50.0);
+                self.t_verify = (self.t_verify * scale).clamp(0.05, 200.0);
+            } else {
+                self.t_base = self.t_base.min(ms * 0.75).clamp(2.0, 200.0);
+                let rem = (ms - self.t_base - d_mtp * self.t_draft).max(0.05 * phi);
+                self.t_verify = (rem / phi).clamp(0.05, 200.0);
+            }
+            self.obs_count = 1;
+            return;
+        }
+        let pred = self.predict_split(mtp_drafts, b);
+        let cap = pred * 0.6;
+        let err = (ms - pred).clamp(-cap, cap);
+        let norm2 = 1.0 + d_mtp * d_mtp + phi * phi;
+        let lr = if self.obs_count < 8 { 0.35 } else { 0.22 };
+        let step = (lr * err) / norm2;
+        // Leverage-weighted intercept update: low-B cycles anchor `t_base`, high-B cycles anchor `t_verify`.
+        self.t_base = (self.t_base + step / (1.0 + phi)).clamp(2.0, 200.0);
+        self.t_draft = (self.t_draft + step * d_mtp).clamp(0.05, 50.0);
+        self.t_verify = (self.t_verify + step * phi).clamp(0.05, 200.0);
+        self.obs_count = self.obs_count.saturating_add(1);
+    }
+
+    pub fn observe(&mut self, source: usize, b: usize, ms: f64) {
+        let mtp_drafts = if source == 0 {
+            b.clamp(1, 8).saturating_sub(1)
+        } else {
+            0
+        };
+        self.observe_split(mtp_drafts, b, ms);
+    }
+}
+
+/// Generation context mode for drafter-switch hysteresis (#321, tessera#1230).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextMode {
+    #[default]
+    Prose,
+    Structured,
+}
+
 /// Decides each verify cycle's drafts to maximise expected emitted tokens per millisecond
-/// (#297 part C, #306):
+/// (#297 part C, #306, #321):
 ///
-/// * a pure suffix copy of `L` tokens yields `1 + q + .. + q^L` (`q`: running per-token
-///   acceptance of its match-length tier);
-/// * MTP drafts are added one at a time while each extra draft raises the rate; a draft's
-///   acceptance is the running hit rate of its confidence bucket (the drafter's top-1
-///   probability, the `min_p` gate), so a confident drafter runs up to `K = 7` (`W = 8`) and an
-///   unsure one stops at once;
+/// * a pure suffix copy of `L` tokens yields `1 + q + .. + q^L` (`q`: recency-weighted running
+///   per-token acceptance of its match-length tier);
+/// * MTP drafts are added one at a time while each extra draft raises the rate (or falls within
+///   the `0.4%` throughput-budget `+1` exploration probe);
 /// * after the MTP drafts, copied tokens that continue the same context (the lookup chain) are
 ///   appended while they raise the rate;
-/// * cycle time is the running mean measured for that source and verify width, else the nearest
-///   measured width scaled by [`VERIFY_REL`].
+/// * cycle time is predicted by [`ParametricTimeModel`] updated online from every cycle,
+///   eliminating independent per-width censored-bandit lock-in.
 ///
 /// Only speed depends on these choices: the target's verify decides every token (`SpecVerify.lean`).
 #[derive(Debug, Clone)]
@@ -234,13 +336,24 @@ pub struct DraftPolicy {
     /// drafter step, which is skipped before a pure suffix cycle).
     mtp_first: f64,
     suffix_accept: [f64; SUFFIX_TIERS],
-    /// `[source][B - 1]`: running cycle ms (`source 0` = MTP-led, `1` = suffix copy).
-    cycle_ms: [[Option<f64>; 8]; 2],
+    /// Single monotone parametric cycle-time model shared across all widths `B = 1..=8`.
+    time_model: ParametricTimeModel,
+    /// Total observed cycles (drives the `0.4%` `+1` exploration probe cadence).
+    cycles_seen: u64,
+    /// Last cycle index at which a `+1` exploration probe was granted.
+    last_probe_cycle: u64,
+    /// Current generation context mode (Prose vs Structured code/JSON) with dwell hysteresis.
+    mode: ContextMode,
+    mode_dwell: u32,
 }
 
 impl DraftPolicy {
-    const ALPHA: f64 = 0.1;
-    const TIME_ALPHA: f64 = 0.2;
+    /// Recency-weighted acceptance EWMA alpha (`0.14` for fast `<think>` -> code phase shifts).
+    const ALPHA: f64 = 0.14;
+    /// Maximum throughput regression budget (`0.4%`) allowed for `+1` depth exploration probes.
+    pub const PROBE_BUDGET: f64 = 0.004;
+    /// Minimum cycles between `+1` exploration probes.
+    const PROBE_COOLDOWN: u64 = 8;
 
     pub fn new(k_max: usize) -> Self {
         let k_max = k_max.clamp(1, MAX_SUFFIX_DRAFT);
@@ -255,7 +368,11 @@ impl DraftPolicy {
             mtp_conf,
             mtp_first: 0.7,
             suffix_accept: [0.55, 0.7, 0.85, 0.92],
-            cycle_ms: [[None; 8]; 2],
+            time_model: ParametricTimeModel::default(),
+            cycles_seen: 0,
+            last_probe_cycle: 0,
+            mode: ContextMode::Prose,
+            mode_dwell: 0,
         }
     }
 
@@ -263,24 +380,40 @@ impl DraftPolicy {
         self.k_max
     }
 
-    fn time_ms(&self, source: usize, b: usize) -> f64 {
-        let b = b.clamp(1, 8);
-        if let Some(t) = self.cycle_ms[source][b - 1] {
-            return t;
-        }
-        // Anchor on the nearest measured width (same source first), scaled by the verify prior.
-        let nearest = |src: usize| {
-            (0..8)
-                .filter_map(|i| {
-                    self.cycle_ms[src][i].map(|t| (i.abs_diff(b - 1), t / VERIFY_REL[i]))
-                })
-                .min_by(|x, y| x.0.cmp(&y.0))
-                .map(|(_, t)| t)
+    pub fn time_model(&self) -> &ParametricTimeModel {
+        &self.time_model
+    }
+
+    pub fn mode(&self) -> ContextMode {
+        self.mode
+    }
+
+    /// Updates structured-context hysteresis (Prose <-> Code/JSON).
+    /// Requires `2` consecutive structured hints to enter `Structured`, and `4` consecutive prose
+    /// hints to exit, preventing drafter-switch chatter inside code fences / JSON tool calls.
+    pub fn observe_context_hint(&mut self, is_structured: bool) {
+        let target = if is_structured {
+            ContextMode::Structured
+        } else {
+            ContextMode::Prose
         };
-        nearest(source)
-            .or_else(|| nearest(1 - source))
-            .unwrap_or(6.0)
-            * VERIFY_REL[b - 1]
+        if target == self.mode {
+            self.mode_dwell = 0;
+        } else {
+            self.mode_dwell = self.mode_dwell.saturating_add(1);
+            let needed = match self.mode {
+                ContextMode::Prose => 2,
+                ContextMode::Structured => 4,
+            };
+            if self.mode_dwell >= needed {
+                self.mode = target;
+                self.mode_dwell = 0;
+            }
+        }
+    }
+
+    pub fn time_ms(&self, source: usize, b: usize) -> f64 {
+        self.time_model.predict(source, b)
     }
 
     /// Expected tokens per ms of a cycle that emits `tokens` in expectation with `drafts` drafts.
@@ -307,13 +440,19 @@ impl DraftPolicy {
     }
 
     /// Whether the next cycle should skip MTP and verify a pure suffix copy, decided before the
-    /// first MTP draft exists: the best copy length beats one MTP draft at its running rate.
+    /// first MTP draft exists: the best copy length beats one MTP draft at its running rate
+    /// (with structured-mode hysteresis margin to suppress chatter).
     pub fn prefer_suffix(&self, proposal: Option<&SuffixProposal>, cap: usize) -> Option<usize> {
         let p = proposal?;
         let tier = suffix_tier(p.match_len);
         let mtp_rate = self.rate(0, 1.0 + self.mtp_first, 1);
+        // In Structured mode, require only 98% of MTP rate to hold suffix copies; in Prose, 100%.
+        let margin = match self.mode {
+            ContextMode::Prose => 1.0,
+            ContextMode::Structured => 0.98,
+        };
         let mut best = None;
-        let mut best_rate = mtp_rate;
+        let mut best_rate = mtp_rate * margin;
         for l in 1..=p.tokens.len().min(cap).min(MAX_SUFFIX_DRAFT) {
             let r = self.rate(1, 1.0 + self.suffix_tokens(tier, l, 1.0), l);
             if r > best_rate {
@@ -324,12 +463,25 @@ impl DraftPolicy {
         best
     }
 
+    /// Whether a `+1` exploration probe is currently eligible within the `0.4%` rate budget.
+    fn probe_eligible(&self, candidate_rate: f64, current_rate: f64) -> bool {
+        self.cycles_seen >= self.last_probe_cycle + Self::PROBE_COOLDOWN
+            && candidate_rate >= current_rate * (1.0 - Self::PROBE_BUDGET)
+    }
+
     /// Whether to keep MTP draft number `k` (`1`-based, all earlier drafts kept): `tokens_before`
     /// is the expected yield of the first `k - 1` drafts (including the target's own token) and
     /// `p_all` the probability that all `k` drafts are accepted.
+    ///
+    /// Grants a `+1` exploration probe when `rate(k)` is within `0.4%` of `rate(k - 1)` and the
+    /// probe cooldown has elapsed, keeping deep draft positions calibrated.
     pub fn keep_mtp_draft(&self, k: usize, tokens_before: f64, p_all: f64) -> bool {
-        k <= self.k_max
-            && self.rate(0, tokens_before + p_all, k) > self.rate(0, tokens_before, k - 1)
+        if k > self.k_max {
+            return false;
+        }
+        let r_cur = self.rate(0, tokens_before, k - 1);
+        let r_next = self.rate(0, tokens_before + p_all, k);
+        r_next > r_cur || self.probe_eligible(r_next, r_cur)
     }
 
     /// How many of a lookup-chain proposal's copied tokens to append after `drafts` MTP drafts,
@@ -343,17 +495,23 @@ impl DraftPolicy {
         p_all: f64,
     ) -> usize {
         let tier = suffix_tier(proposal.match_len);
+        let max_l = proposal.tokens.len().min(room);
         let mut best = 0;
-        let mut best_rate = self.rate(0, tokens_before, drafts);
-        for l in 1..=proposal.tokens.len().min(room) {
-            let r = self.rate(
-                0,
-                tokens_before + self.suffix_tokens(tier, l, p_all),
-                drafts + l,
-            );
+        let mut best_rate = tokens_before / self.time_model.predict_split(drafts, drafts + 1);
+        for l in 1..=max_l {
+            let r = (tokens_before + self.suffix_tokens(tier, l, p_all))
+                / self.time_model.predict_split(drafts, drafts + l + 1);
             if r > best_rate {
                 best_rate = r;
                 best = l;
+            }
+        }
+        // 0.4% throughput-budget +1 exploration probe on lookup-chain length
+        if best < max_l {
+            let r_probe = (tokens_before + self.suffix_tokens(tier, best + 1, p_all))
+                / self.time_model.predict_split(drafts, drafts + best + 2);
+            if self.probe_eligible(r_probe, best_rate) {
+                best += 1;
             }
         }
         best
@@ -401,8 +559,12 @@ impl DraftPolicy {
             }
         }
         let b = (drafts.drafts() + 1).clamp(1, 8);
-        let t = &mut self.cycle_ms[drafts.source()][b - 1];
-        *t = Some(t.map_or(ms, |old| old + Self::TIME_ALPHA * (ms - old)));
+        self.time_model.observe_split(drafts.mtp_confs.len(), b, ms);
+        self.cycles_seen = self.cycles_seen.saturating_add(1);
+        if self.cycles_seen >= self.last_probe_cycle + Self::PROBE_COOLDOWN && drafts.drafts() >= 2
+        {
+            self.last_probe_cycle = self.cycles_seen;
+        }
     }
 }
 
@@ -482,14 +644,14 @@ mod tests {
                 // Timing only: keep acceptance neutral by re-observing on a scratch policy.
                 let mut scratch = p.clone();
                 scratch.observe(&d, b - 1, ms);
-                p.cycle_ms = scratch.cycle_ms;
+                p.time_model = scratch.time_model;
                 let d = CycleDrafts {
                     mtp_confs: vec![0.5; b - 1],
                     suffix: None,
                 };
                 let mut scratch = p.clone();
                 scratch.observe(&d, 0, ms + 0.6 * (b - 2) as f64);
-                p.cycle_ms = scratch.cycle_ms;
+                p.time_model = scratch.time_model;
             }
         }
     }
@@ -597,5 +759,111 @@ mod tests {
             );
         }
         assert!(p.chain_len(&prop, 1, 6, 1.0 + 0.99, 0.99) >= 2);
+    }
+
+    #[test]
+    fn censored_bandit_spike_recovers_to_wide_k_ge_5() {
+        let mut p = DraftPolicy::new(7);
+        // Simulate a fast, flat verify curve where wide K >= 5 is optimal (e.g. resident GPU)
+        for _ in 0..8 {
+            p.observe(
+                &CycleDrafts {
+                    mtp_confs: vec![0.9995; 5],
+                    suffix: None,
+                },
+                5,
+                8.0,
+            );
+        }
+        // Inject a severe 6x transient latency spike at B = 6 (clock ramp / LRU cold miss)
+        p.observe(
+            &CycleDrafts {
+                mtp_confs: vec![0.9995; 5],
+                suffix: None,
+            },
+            5,
+            48.0,
+        );
+        // Now run only narrow cycles (B = 2, 3) at normal fast latency — under independent
+        // per-width averages B = 6 would remain permanently poisoned; under ParametricTimeModel
+        // the shared curve recovers within a few cycles and re-enables K >= 5!
+        for _ in 0..10 {
+            p.observe(
+                &CycleDrafts {
+                    mtp_confs: vec![0.9995; 1],
+                    suffix: None,
+                },
+                1,
+                6.2,
+            );
+            p.observe(
+                &CycleDrafts {
+                    mtp_confs: vec![0.9995; 2],
+                    suffix: None,
+                },
+                2,
+                6.8,
+            );
+        }
+        let (mut tokens, mut p_all, mut k) = (1.0, 1.0, 0);
+        while k < 7 {
+            let q = p.mtp_p(k, 0.9995);
+            if !p.keep_mtp_draft(k + 1, tokens, p_all * q) {
+                break;
+            }
+            p_all *= q;
+            tokens += p_all;
+            k += 1;
+        }
+        assert!(
+            k >= 5,
+            "ParametricTimeModel must recover from cold spike to K >= 5, got K = {k} (model={:?})",
+            p.time_model()
+        );
+    }
+
+    #[test]
+    fn parametric_time_model_is_monotone() {
+        let mut p = DraftPolicy::new(7);
+        for (i, ms) in [6.0, 40.0, 7.5, 9.0, 11.0, 8.2, 13.0]
+            .into_iter()
+            .enumerate()
+        {
+            p.observe(
+                &CycleDrafts {
+                    mtp_confs: vec![0.9; (i % 5) + 1],
+                    suffix: None,
+                },
+                1,
+                ms,
+            );
+        }
+        for src in 0..2 {
+            for b in 1..8 {
+                assert!(
+                    p.time_ms(src, b) <= p.time_ms(src, b + 1) + 1e-9,
+                    "non-monotone time_ms at src={src}, b={b}: {} > {}",
+                    p.time_ms(src, b),
+                    p.time_ms(src, b + 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mode_hysteresis_suppresses_chatter() {
+        let mut p = DraftPolicy::new(7);
+        assert_eq!(p.mode(), ContextMode::Prose);
+        p.observe_context_hint(true);
+        assert_eq!(p.mode(), ContextMode::Prose);
+        p.observe_context_hint(true);
+        assert_eq!(p.mode(), ContextMode::Structured);
+        // Single prose token inside a code block must NOT flip mode back.
+        p.observe_context_hint(false);
+        p.observe_context_hint(false);
+        p.observe_context_hint(false);
+        assert_eq!(p.mode(), ContextMode::Structured);
+        p.observe_context_hint(false);
+        assert_eq!(p.mode(), ContextMode::Prose);
     }
 }

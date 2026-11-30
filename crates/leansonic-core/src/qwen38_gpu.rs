@@ -3998,6 +3998,43 @@ impl Qwen38GpuEngine {
         self.forward_batch_chunk(tokens, BatchLogitMode::AllVerifyLogits)
     }
 
+    /// Copies the FP32 logits for verify row `row` (`0 <= row < B`) produced by the most recent
+    /// `forward_verify_tokens` call into `out` (`out.len() == Q38_VOCAB`).
+    pub fn copy_verify_logits_row(&self, row: usize, out: &mut [f32]) -> Result<(), String> {
+        if out.len() != Q38_VOCAB {
+            return Err(format!(
+                "copy_verify_logits_row expects {} floats, got {}",
+                Q38_VOCAB,
+                out.len()
+            ));
+        }
+        let bb = self.batch_bufs.as_ref().ok_or_else(|| {
+            "copy_verify_logits_row called before forward_verify_tokens".to_string()
+        })?;
+        let byte_off = row
+            .checked_mul(Q38_VOCAB * 4)
+            .ok_or_else(|| "verify logit row offset overflow".to_string())?;
+        let bytes = Q38_VOCAB * 4;
+        if byte_off + bytes > bb.d_b_logits.byte_len {
+            return Err(format!(
+                "copy_verify_logits_row row {row} out of bounds (buf={} B)",
+                bb.d_b_logits.byte_len
+            ));
+        }
+        self.ctx.bind_current()?;
+        self.ctx.sync_compute()?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(
+                    out.as_mut_ptr().cast(),
+                    bb.d_b_logits.ptr + byte_off as u64,
+                    bytes,
+                ),
+                "DtoH(verify_logits_row)",
+            )
+        }
+    }
+
     #[allow(clippy::manual_is_multiple_of)]
     pub fn prefill_tokens(&mut self, prompt_ids: &[u32]) -> Result<(u32, f64), String> {
         if prompt_ids.is_empty() {

@@ -62,6 +62,27 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     over shared-memory input tiles so cold/spilled expert weights are decoded once across up to 64
     routed rows (`1x` PCIe read), and preserving `0-ULP` parity with solo decode via K-sliced SMEM
 
+## fngine
+
+- **Project:** fngine
+- **URL:** https://github.com/satellitedown/fngine
+- **License:** Apache License 2.0 (commit `eb18deb`)
+- **Ideas we learned from:**
+  - temperature-sampling probabilistic MTP drafting (`d ~ q`) paired with exact Leviathan
+    rejection verification (`u * q(d) < p(d)`) and residual resampling `max(0, p - q)`
+  - replacing independent per-width cycle-time averages with a single monotone parametric
+    cycle-time model + `0.4%` throughput-budget `+1` depth exploration probe to eliminate
+    censored-bandit narrow-width lock-in
+
+## tessera
+
+- **Project:** tessera
+- **URL:** https://github.com/kindlingai/tessera
+- **License:** MIT License (PRs `#1230`, `#1260`)
+- **Ideas we learned from:**
+  - generation-context mode hysteresis (`Prose` vs `Structured` code/JSON) to suppress drafter
+    switching chatter in agentic tool-calling and code-generation workloads
+
 ## Where the ideas landed in LeanSonic
 
 | LeanSonic component | Inspired by | Status |
