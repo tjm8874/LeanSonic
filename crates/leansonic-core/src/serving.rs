@@ -505,7 +505,11 @@ pub fn parse_openai_generation_request(
         .or_else(|| extract_json_usize(body, "max_tokens"))
         .unwrap_or(SERVE_DEFAULT_MAX_NEW_TOKENS);
     let stream = extract_json_bool(body, "stream").unwrap_or(false);
-    let reasoning_effort = extract_json_string(body, "reasoning_effort");
+    let enable_thinking = extract_json_bool(body, "enable_thinking");
+    let reasoning_effort = match enable_thinking {
+        Some(false) => Some("none".to_string()),
+        _ => extract_json_string(body, "reasoning_effort"),
+    };
 
     if let Some(raw_prompt) = extract_json_string(body, "prompt") {
         return Ok(GenerationRequest {
@@ -1004,6 +1008,30 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn enable_thinking_false_normalizes_effort_to_none() {
+        let req1 = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"enable_thinking":false}"#,
+            "inkling-2-mini",
+        )
+        .unwrap();
+        assert_eq!(req1.reasoning_effort.as_deref(), Some("none"));
+
+        let req2 = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}}"#,
+            "qwen3.8-flash-next",
+        )
+        .unwrap();
+        assert_eq!(req2.reasoning_effort.as_deref(), Some("none"));
+
+        let req3 = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","enable_thinking":false}"#,
+            "inkling-2-mini",
+        )
+        .unwrap();
+        assert_eq!(req3.reasoning_effort.as_deref(), Some("none"));
     }
 
     #[test]

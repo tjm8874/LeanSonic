@@ -162,16 +162,24 @@ struct InklingChannelDecoder {
     in_model_msg: bool,
     channel: ActiveChannel,
     pub answer_complete: bool,
+    pub forbid_thinking: bool,
+    pub thinking_violated: bool,
     pub text_bytes: Vec<u8>,
     pub reasoning_bytes: Vec<u8>,
 }
 
 impl InklingChannelDecoder {
     fn new() -> Self {
+        Self::new_for_effort("low")
+    }
+
+    pub(crate) fn new_for_effort(effort: &str) -> Self {
         Self {
             in_model_msg: false,
             channel: ActiveChannel::None,
             answer_complete: false,
+            forbid_thinking: effort.eq_ignore_ascii_case("none"),
+            thinking_violated: false,
             text_bytes: Vec::new(),
             reasoning_bytes: Vec::new(),
         }
@@ -194,17 +202,24 @@ impl InklingChannelDecoder {
                 ActiveChannel::None
             }
             TOK_CONTENT_THINKING => {
-                self.channel = if self.in_model_msg {
-                    ActiveChannel::Thinking
+                if self.answer_complete {
+                    self.channel = ActiveChannel::None;
+                } else if self.forbid_thinking {
+                    self.thinking_violated = true;
+                    self.channel = ActiveChannel::None;
+                } else if self.in_model_msg {
+                    self.channel = ActiveChannel::Thinking;
                 } else {
-                    ActiveChannel::None
-                };
+                    self.channel = ActiveChannel::None;
+                }
                 ActiveChannel::None
             }
             TOK_CONTENT_TEXT => {
-                if self.in_model_msg {
+                if self.answer_complete {
+                    // Issue #333: at-most-one completed visible block prevents silent `{...}{...}` concatenation.
+                    self.channel = ActiveChannel::None;
+                } else if self.in_model_msg {
                     self.channel = ActiveChannel::VisibleText;
-                    self.answer_complete = false;
                 } else {
                     self.channel = ActiveChannel::None;
                 }
@@ -1167,7 +1182,7 @@ impl ServingBackend for InklingGpuServingBackend {
         }
 
         let (next, _prefill_ms) = gpu.prefill_tokens(&prompt_ids)?;
-        let mut dec = InklingChannelDecoder::new();
+        let mut dec = InklingChannelDecoder::new_for_effort(effort);
         let mut vis_cursor = 0usize;
         let (generated, terminal_tok) = gpu.generate_greedy_tokens(
             next,
@@ -1927,5 +1942,59 @@ mod prompt_text_tests {
         assert_eq!(qc.reasoning_bytes, b"maybe ");
         assert_eq!(qc.text_bytes, b"RAVEN-731");
         assert!(qc.answer_complete);
+    }
+
+    #[test]
+    fn inkling_channel_blocks_double_json_concatenation_and_forbid_thinking() {
+        let json_vocab = |id: u32| -> &'static [u8] {
+            match id {
+                10 => b"{\"ok\":1}",
+                11 => b"secret thought",
+                12 => b"{\"ok\":2}",
+                _ => b"",
+            }
+        };
+        // Issue #333: once `<|content_text|>{"ok":1}<|end_message|>` completes, a subsequent
+        // `<|message_model|><|content_thinking|>...<|content_text|>{"ok":2}` MUST NOT concatenate.
+        let mut dec = InklingChannelDecoder::new_for_effort("low");
+        for tok in [
+            TOK_MSG_MODEL,
+            TOK_CONTENT_TEXT,
+            10,
+            TOK_END_MESSAGE,
+            TOK_MSG_MODEL,
+            TOK_CONTENT_THINKING,
+            11,
+            TOK_END_MESSAGE,
+            TOK_MSG_MODEL,
+            TOK_CONTENT_TEXT,
+            12,
+            TOK_END_MESSAGE,
+            TOK_END_SAMPLING,
+        ] {
+            dec.push_token_with(tok, json_vocab);
+        }
+        assert_eq!(dec.text_bytes, b"{\"ok\":1}");
+        assert!(dec.reasoning_bytes.is_empty());
+        assert!(dec.answer_complete);
+
+        // Issue #333: `effort == "none"` (`enable_thinking: false`) fail-closed thinking guard.
+        let mut no_think = InklingChannelDecoder::new_for_effort("none");
+        for tok in [
+            TOK_MSG_MODEL,
+            TOK_CONTENT_THINKING,
+            11,
+            TOK_END_MESSAGE,
+            TOK_MSG_MODEL,
+            TOK_CONTENT_TEXT,
+            10,
+            TOK_END_MESSAGE,
+            TOK_END_SAMPLING,
+        ] {
+            no_think.push_token_with(tok, json_vocab);
+        }
+        assert!(no_think.thinking_violated);
+        assert!(no_think.reasoning_bytes.is_empty());
+        assert_eq!(no_think.text_bytes, b"{\"ok\":1}");
     }
 }
