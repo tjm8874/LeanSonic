@@ -20,6 +20,7 @@ import LeanSonic.Proofs.Ink2GqaSingleSweep
 import LeanSonic.Proofs.Qwen38PrefillTc
 import LeanSonic.Proofs.Qwen38MixedExperts
 import LeanSonic.Proofs.Qwen38GdnWy
+import LeanSonic.Proofs.CpuAvxMoe
 
 open LeanSonic
 open LeanSonic.Proofs

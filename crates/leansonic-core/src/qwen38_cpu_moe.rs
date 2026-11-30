@@ -1,0 +1,806 @@
+//! Zero-external-crate 4-Way `0-ULP` (`AVX-512 == AVX2 == Scalar == Blackwell`)
+//! CPU `Z24` Group-32 `u4 × i8 → i32` MoE engine for hybrid Spilled Prefill (Issue #338).
+//!
+//! Formal invariants proved in `spec/LeanSonic/Proofs/CpuAvxMoe.lean`:
+//! - `vnni_group32_and_row2560_no_i32_overflow` & `avx2_maddubs_no_i16_overflow`
+//! - `vnni_affine_dequant_identity`
+//! - `four_way_dot_0ulp_eq` (`Avx512Vnni == Avx2Vnni == Avx2Fma == Scalar == BlackwellMmaS8`)
+//! - `z24_nibble_unpack_bijective`, `avx_z24_load_in_bounds`, `avx512_z24_pair_load_in_bounds`
+//! - `selected_tier_supported_by_host` (zero `SIGILL` across AMD AVX-512 and Intel AVX2)
+//! - `hybrid_split_invariant_0ulp` (any `cpu_share ∈ [0, 1]` matches `100% GPU` bit-for-bit!)
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub const Z24_RECORD_BYTES: usize = 972_800;
+pub const Z24_NIBBLE_BYTES: usize = 819_200;
+pub const Z24_LO16_BYTES: usize = 102_400;
+pub const Q38_D: usize = 2_560;
+pub const Q38_MOE_FF: usize = 640;
+pub const Q38_TOP_K: usize = 10;
+pub const Q38_GROUPS32_UP: usize = Q38_D / 32; // 80
+pub const Q38_GROUPS32_DN: usize = Q38_MOE_FF / 32; // 20
+
+/// Runtime-detected x86-64 ISA tier matching `CpuIsaTier` in `CpuAvxMoe.lean`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuIsaTier {
+    Scalar,
+    Avx2Fma,
+    Avx512Vnni,
+}
+
+impl CpuIsaTier {
+    #[inline]
+    pub fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                return Self::Avx512Vnni;
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                return Self::Avx2Fma;
+            }
+        }
+        Self::Scalar
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Avx512Vnni => "AVX-512 VNNI",
+            Self::Avx2Fma => "AVX2+FMA",
+            Self::Scalar => "Scalar",
+        }
+    }
+}
+
+/// Exact IEEE-754 binary16 -> binary32 conversion (matching Blackwell `__half2float`).
+#[inline]
+pub fn f16_to_f32_0ulp(bits: u16) -> f32 {
+    let sign = ((bits as u32) & 0x8000) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = 127i32 - 14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        return f32::from_bits(sign | ((e as u32) << 23) | (m << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+/// Exact IEEE-754 binary32 -> binary16 round-to-nearest-even conversion
+/// (bit-for-bit identical to Blackwell `__float2half_rn` and x86 `F16C`).
+#[inline]
+pub fn f32_to_f16_0ulp(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs_bits = bits & 0x7FFF_FFFF;
+    if abs_bits >= 0x4780_0000 {
+        if abs_bits > 0x7F80_0000 {
+            let payload = ((abs_bits >> 13) & 0x03FF) as u16;
+            return sign | 0x7E00 | payload;
+        }
+        return sign | 0x7C00;
+    }
+    if abs_bits < 0x3880_0000 {
+        if abs_bits < 0x3300_0000 {
+            return sign;
+        }
+        let exp = (abs_bits >> 23) as i32;
+        let shift = (113 - exp) as u32;
+        let mant = (abs_bits & 0x007F_FFFF) | 0x0080_0000;
+        let round_bit = 1u32 << (shift + 12);
+        let sticky = (mant & (round_bit - 1)) != 0;
+        let mut h = mant >> (shift + 13);
+        if (mant & round_bit) != 0 && (sticky || (h & 1) != 0) {
+            h += 1;
+        }
+        return sign | (h as u16);
+    }
+    let exp = ((abs_bits >> 23) - 112) << 10;
+    let mant = (abs_bits & 0x007F_FFFF) >> 13;
+    let rem = abs_bits & 0x1FFF;
+    let mut h = (exp | mant) as u16;
+    if rem > 0x1000 || (rem == 0x1000 && (h & 1) != 0) {
+        h += 1;
+    }
+    sign | h
+}
+
+/// Pure IEEE-754 bitwise-seed + 3-step `fmaf` Newton-Raphson reciprocal (`1.0 / d` for `d > 0`).
+/// Achieves full FP32 precision with ZERO `div.rn` / `MUFU.RCP` hardware divergence —
+/// `0-ULP` bit-for-bit identical across `AVX-512`, `AVX2`, `Scalar`, and `Blackwell sm_120a`.
+#[inline]
+pub fn rcp_0ulp(d: f32) -> f32 {
+    let mut y = f32::from_bits(0x7EF3_11C3_u32.wrapping_sub(d.to_bits()));
+    y = y.mul_add((-d).mul_add(y, 1.0_f32), y);
+    y = y.mul_add((-d).mul_add(y, 1.0_f32), y);
+    y = y.mul_add((-d).mul_add(y, 1.0_f32), y);
+    y
+}
+
+/// Pure IEEE-754 `mul_add` (`fmaf`) SiLU (`0-ULP` identical across x86-64, Scalar, and Blackwell).
+#[inline]
+pub fn silu_0ulp(x: f32) -> f32 {
+    let neg_x = (-x).clamp(-88.0, 88.0);
+    let t = neg_x * core::f32::consts::LOG2_E;
+    let n = t.floor();
+    let f = t - n;
+    let p = 0.001_877_576_7_f32
+        .mul_add(f, 0.008_989_34_f32)
+        .mul_add(f, 0.055_826_318_f32)
+        .mul_add(f, 0.240_153_62_f32)
+        .mul_add(f, 0.693_153_1_f32)
+        .mul_add(f, 1.0_f32);
+    let ni = n as i32;
+    let exp_neg = if ni >= -126 {
+        f32::from_bits(((ni + 127) as u32) << 23) * p
+    } else {
+        0.0_f32
+    };
+    x * rcp_0ulp(1.0_f32 + exp_neg)
+}
+
+/// Exact Z24 Group-32 `(scale, bias)` decode matching Blackwell `store_z24_group128_both_fx16_smem`.
+#[inline]
+pub fn z24_decode_sc_bi(lo16: u16, hi8: u8, sc_b: u32, bi_b: u32) -> (f32, f32) {
+    let lo = lo16 as u32;
+    let hi = hi8 as u32;
+    let sc_sm = lo & 0xFF;
+    let sc_c = hi & 0x0F;
+    let sc_exp = if sc_c == 0 { 0 } else { sc_b + sc_c };
+    let sc = f32::from_bits(((sc_sm & 0x80) << 24) | (sc_exp << 23) | ((sc_sm & 0x7F) << 16));
+
+    let bi_sm = lo >> 8;
+    let bi_c = hi >> 4;
+    let bi_exp = if bi_c == 0 { 0 } else { bi_b + bi_c };
+    let bi = f32::from_bits(((bi_sm & 0x80) << 24) | (bi_exp << 23) | ((bi_sm & 0x7F) << 16));
+    (sc, bi)
+}
+
+/// Exact Group-32 symmetric `INT8` quantization matching Blackwell `q38_quantize_x_g32_i8`.
+pub fn quantize_row_g32_i8_f32(
+    src_f32: &[f32],
+    out_i8: &mut [i8],
+    out_sc: &mut [f32],
+    out_sum: &mut [i32],
+) {
+    let groups = src_f32.len() / 32;
+    for g in 0..groups {
+        let base = g * 32;
+        let mut amax = 0.0_f32;
+        for j in 0..32 {
+            let a = src_f32[base + j].abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let sa = amax * (1.0_f32 / 127.0_f32);
+        let inv = if amax > 0.0_f32 {
+            127.0_f32 * rcp_0ulp(amax)
+        } else {
+            0.0_f32
+        };
+        let mut sum_a = 0i32;
+        for j in 0..32 {
+            let q = (src_f32[base + j] * inv)
+                .round_ties_even()
+                .clamp(-127.0_f32, 127.0_f32) as i32;
+            out_i8[base + j] = q as i8;
+            sum_a += q;
+        }
+        out_sc[g] = sa;
+        out_sum[g] = sum_a;
+    }
+}
+
+/// Scalar `0-ULP` reference Group-32 `u4 × i8 → i32` dot product.
+#[inline]
+pub fn dot_g32_scalar(w16: &[u8], a32: &[i8]) -> i32 {
+    let mut acc = 0i32;
+    for k in 0..16 {
+        let b = w16[k];
+        let lo = (b & 0x0F) as i32;
+        let hi = (b >> 4) as i32;
+        acc += lo * (a32[k * 2] as i32);
+        acc += hi * (a32[k * 2 + 1] as i32);
+    }
+    acc
+}
+
+/// AVX2+FMA `0-ULP` Group-32 `u4 × i8 → i32` dot product
+/// (zero `i16` overflow proved in `CpuAvxMoe.lean::avx2_maddubs_no_i16_overflow`).
+///
+/// # Safety
+/// Caller must ensure `avx2` is supported on the current CPU, `w16` is valid for reading 16 bytes,
+/// and `a32` is valid for reading 32 `i8` elements.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub unsafe fn dot_g32_avx2(w16: *const u8, a32: *const i8) -> i32 {
+    use std::arch::x86_64::*;
+    let v = _mm_loadu_si128(w16 as *const __m128i);
+    let mask = _mm_set1_epi8(0x0F);
+    let lo = _mm_and_si128(v, mask);
+    let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+    let u8_lo = _mm_unpacklo_epi8(lo, hi);
+    let u8_hi = _mm_unpackhi_epi8(lo, hi);
+    let w_u8 = _mm256_inserti128_si256(_mm256_castsi128_si256(u8_lo), u8_hi, 1);
+    let a_i8 = _mm256_loadu_si256(a32 as *const __m256i);
+    let prod16 = _mm256_maddubs_epi16(w_u8, a_i8);
+    let ones = _mm256_set1_epi16(1);
+    let prod32 = _mm256_madd_epi16(prod16, ones);
+    let hi128 = _mm256_extracti128_si256(prod32, 1);
+    let sum128 = _mm_add_epi32(_mm256_castsi256_si128(prod32), hi128);
+    let shuf = _mm_shuffle_epi32(sum128, 0x4E);
+    let sum2 = _mm_add_epi32(sum128, shuf);
+    let shuf2 = _mm_shuffle_epi32(sum2, 0xB1);
+    _mm_cvtsi128_si32(_mm_add_epi32(sum2, shuf2))
+}
+
+/// AVX-512 VNNI `0-ULP` dual Group-32 (`64`-element) `u4 × i8 → (i32, i32)` dot product
+/// via single `_mm512_dpbusd_epi32` (exact equivalence proved in `CpuAvxMoe.lean::four_way_dot_0ulp_eq`).
+///
+/// # Safety
+/// Caller must ensure `avx512f`, `avx512bw`, `avx512vl`, and `avx512vnni` are supported on the
+/// current CPU, `w32` is valid for reading 32 bytes, and `a64` is valid for reading 64 `i8` elements.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[inline]
+pub unsafe fn dot_g64_pair_avx512_vnni(w32: *const u8, a64: *const i8) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    let v = _mm256_loadu_si256(w32 as *const __m256i);
+    let mask = _mm256_set1_epi8(0x0F);
+    let lo = _mm256_and_si256(v, mask);
+    let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+    let unp_lo = _mm256_unpacklo_epi8(lo, hi);
+    let unp_hi = _mm256_unpackhi_epi8(lo, hi);
+    let g0 = _mm256_permute2x128_si256(unp_lo, unp_hi, 0x20);
+    let g1 = _mm256_permute2x128_si256(unp_lo, unp_hi, 0x31);
+    let w_u8 = _mm512_inserti64x4(_mm512_castsi256_si512(g0), g1, 1);
+    let a_i8 = _mm512_loadu_si512(a64 as *const __m512i);
+    let acc512 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u8, a_i8);
+    let low256 = _mm512_castsi512_si256(acc512);
+    let high256 = _mm512_extracti64x4_epi64(acc512, 1);
+    let hsum256 = |x: __m256i| -> i32 {
+        let h = _mm256_extracti128_si256(x, 1);
+        let s = _mm_add_epi32(_mm256_castsi256_si128(x), h);
+        let s2 = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+        _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0xB1)))
+    };
+    (hsum256(low256), hsum256(high256))
+}
+
+/// Evaluate one full Z24 matrix-vector projection (`rows × (groups32 * 32)`) across `r_cnt` rows
+/// (`out[r * rows + row]`) using exact Group-32 `fmaf` order (`AVX-512 == AVX2 == Scalar == Blackwell`).
+#[allow(clippy::too_many_arguments)]
+pub fn z24_proj_rows_0ulp(
+    tier: CpuIsaTier,
+    rec: &[u8],
+    sc_b: u32,
+    bi_b: u32,
+    rows: usize,
+    groups32: usize,
+    x_i8_rows: &[&[i8]],
+    x_sc_rows: &[&[f32]],
+    x_sum_rows: &[&[i32]],
+    out_rows: &mut [&mut [f32]],
+) {
+    debug_assert!(rec.len() >= Z24_RECORD_BYTES);
+    let r_cnt = x_i8_rows.len();
+    #[cfg(target_arch = "x86_64")]
+    let nib_base = rec.as_ptr();
+    let lo16_base = unsafe { rec.as_ptr().add(Z24_NIBBLE_BYTES) as *const u16 };
+    let hi8_base = unsafe { rec.as_ptr().add(Z24_NIBBLE_BYTES + Z24_LO16_BYTES) };
+
+    match tier {
+        #[cfg(target_arch = "x86_64")]
+        CpuIsaTier::Avx512Vnni => unsafe {
+            z24_proj_rows_avx512(
+                nib_base, lo16_base, hi8_base, sc_b, bi_b, rows, groups32, x_i8_rows, x_sc_rows,
+                x_sum_rows, out_rows,
+            );
+        },
+        #[cfg(target_arch = "x86_64")]
+        CpuIsaTier::Avx2Fma => unsafe {
+            z24_proj_rows_avx2(
+                nib_base, lo16_base, hi8_base, sc_b, bi_b, rows, groups32, x_i8_rows, x_sc_rows,
+                x_sum_rows, out_rows,
+            );
+        },
+        _ =>
+        {
+            #[allow(clippy::needless_range_loop)]
+            for row in 0..rows {
+                let g_off = row * groups32;
+                let mut acc = [0.0_f32; 8];
+                let mut r0 = 0;
+                while r0 < r_cnt {
+                    let blk = (r_cnt - r0).min(8);
+                    for v in acc.iter_mut().take(blk) {
+                        *v = 0.0_f32;
+                    }
+                    for g in 0..groups32 {
+                        let gi = g_off + g;
+                        let w16 = &rec[gi * 16..gi * 16 + 16];
+                        let lo16 = unsafe { *lo16_base.add(gi) };
+                        let hi8 = unsafe { *hi8_base.add(gi) };
+                        let (sw, bw) = z24_decode_sc_bi(lo16, hi8, sc_b, bi_b);
+                        for (b, acc_b) in acc.iter_mut().enumerate().take(blk) {
+                            let ri = r0 + b;
+                            let d = dot_g32_scalar(w16, &x_i8_rows[ri][g * 32..g * 32 + 32]);
+                            let sa = x_sc_rows[ri][g];
+                            let sum_a = x_sum_rows[ri][g];
+                            let a0 = (d as f32).mul_add(sw * sa, *acc_b);
+                            *acc_b = (sum_a as f32).mul_add(bw * sa, a0);
+                        }
+                    }
+                    for (b, &acc_b) in acc.iter().enumerate().take(blk) {
+                        out_rows[r0 + b][row] = acc_b;
+                    }
+                    r0 += blk;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn z24_proj_rows_avx2(
+    nib_base: *const u8,
+    lo16_base: *const u16,
+    hi8_base: *const u8,
+    sc_b: u32,
+    bi_b: u32,
+    rows: usize,
+    groups32: usize,
+    x_i8_rows: &[&[i8]],
+    x_sc_rows: &[&[f32]],
+    x_sum_rows: &[&[i32]],
+    out_rows: &mut [&mut [f32]],
+) {
+    use std::arch::x86_64::*;
+    let r_cnt = x_i8_rows.len();
+    let mask = _mm_set1_epi8(0x0F);
+    let ones = _mm256_set1_epi16(1);
+    for row in 0..rows {
+        let g_off = row * groups32;
+        let mut r0 = 0;
+        while r0 < r_cnt {
+            let blk = (r_cnt - r0).min(8);
+            let mut acc = [0.0_f32; 8];
+            for g in 0..groups32 {
+                let gi = g_off + g;
+                let v = _mm_loadu_si128(nib_base.add(gi * 16) as *const __m128i);
+                let lo = _mm_and_si128(v, mask);
+                let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+                let w_u8 = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_unpacklo_epi8(lo, hi)),
+                    _mm_unpackhi_epi8(lo, hi),
+                    1,
+                );
+                let (sw, bw) = z24_decode_sc_bi(*lo16_base.add(gi), *hi8_base.add(gi), sc_b, bi_b);
+                for (b, acc_b) in acc.iter_mut().enumerate().take(blk) {
+                    let ri = r0 + b;
+                    let a_i8 =
+                        _mm256_loadu_si256(x_i8_rows[ri].as_ptr().add(g * 32) as *const __m256i);
+                    let prod32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u8, a_i8), ones);
+                    let sum128 = _mm_add_epi32(
+                        _mm256_castsi256_si128(prod32),
+                        _mm256_extracti128_si256(prod32, 1),
+                    );
+                    let sum2 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, 0x4E));
+                    let d = _mm_cvtsi128_si32(_mm_add_epi32(sum2, _mm_shuffle_epi32(sum2, 0xB1)));
+                    let sa = *x_sc_rows[ri].get_unchecked(g);
+                    let sum_a = *x_sum_rows[ri].get_unchecked(g);
+                    let a0 = (d as f32).mul_add(sw * sa, *acc_b);
+                    *acc_b = (sum_a as f32).mul_add(bw * sa, a0);
+                }
+            }
+            for b in 0..blk {
+                *out_rows[r0 + b].get_unchecked_mut(row) = acc[b];
+            }
+            r0 += blk;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn z24_proj_rows_avx512(
+    nib_base: *const u8,
+    lo16_base: *const u16,
+    hi8_base: *const u8,
+    sc_b: u32,
+    bi_b: u32,
+    rows: usize,
+    groups32: usize,
+    x_i8_rows: &[&[i8]],
+    x_sc_rows: &[&[f32]],
+    x_sum_rows: &[&[i32]],
+    out_rows: &mut [&mut [f32]],
+) {
+    use std::arch::x86_64::*;
+    let r_cnt = x_i8_rows.len();
+    let mask = _mm256_set1_epi8(0x0F);
+    let zero512 = _mm512_setzero_si512();
+    let hsum256 = |x: __m256i| -> i32 {
+        let s = _mm_add_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1));
+        let s2 = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+        _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0xB1)))
+    };
+    for row in 0..rows {
+        let g_off = row * groups32;
+        let mut r0 = 0;
+        while r0 < r_cnt {
+            let blk = (r_cnt - r0).min(8);
+            let mut acc = [0.0_f32; 8];
+            let mut g = 0;
+            while g + 1 < groups32 {
+                let gi0 = g_off + g;
+                let gi1 = gi0 + 1;
+                let v = _mm256_loadu_si256(nib_base.add(gi0 * 16) as *const __m256i);
+                let lo = _mm256_and_si256(v, mask);
+                let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+                let unp_lo = _mm256_unpacklo_epi8(lo, hi);
+                let unp_hi = _mm256_unpackhi_epi8(lo, hi);
+                let g0 = _mm256_permute2x128_si256(unp_lo, unp_hi, 0x20);
+                let g1 = _mm256_permute2x128_si256(unp_lo, unp_hi, 0x31);
+                let w_u8 = _mm512_inserti64x4(_mm512_castsi256_si512(g0), g1, 1);
+                let (sw0, bw0) =
+                    z24_decode_sc_bi(*lo16_base.add(gi0), *hi8_base.add(gi0), sc_b, bi_b);
+                let (sw1, bw1) =
+                    z24_decode_sc_bi(*lo16_base.add(gi1), *hi8_base.add(gi1), sc_b, bi_b);
+                for (b, acc_b) in acc.iter_mut().enumerate().take(blk) {
+                    let ri = r0 + b;
+                    let a_i8 =
+                        _mm512_loadu_si512(x_i8_rows[ri].as_ptr().add(g * 32) as *const __m512i);
+                    let acc512 = _mm512_dpbusd_epi32(zero512, w_u8, a_i8);
+                    let d0 = hsum256(_mm512_castsi512_si256(acc512));
+                    let d1 = hsum256(_mm512_extracti64x4_epi64(acc512, 1));
+                    let sa0 = *x_sc_rows[ri].get_unchecked(g);
+                    let sum0 = *x_sum_rows[ri].get_unchecked(g);
+                    let a0 = (d0 as f32).mul_add(sw0 * sa0, *acc_b);
+                    let a1 = (sum0 as f32).mul_add(bw0 * sa0, a0);
+                    let sa1 = *x_sc_rows[ri].get_unchecked(g + 1);
+                    let sum1 = *x_sum_rows[ri].get_unchecked(g + 1);
+                    let a2 = (d1 as f32).mul_add(sw1 * sa1, a1);
+                    *acc_b = (sum1 as f32).mul_add(bw1 * sa1, a2);
+                }
+                g += 2;
+            }
+            for b in 0..blk {
+                *out_rows[r0 + b].get_unchecked_mut(row) = acc[b];
+            }
+            r0 += blk;
+        }
+    }
+}
+
+/// One cold expert's host-memory pointers (`gate`, `up`, `down`, each `972,800 B` Z24 record),
+/// its routed token-slot slice `[start..end]` inside `exp_pairs`, and compact output offset `compact_off`.
+#[derive(Clone, Copy)]
+pub struct CpuExpertJob {
+    pub gate_ptr: *const u8,
+    pub up_ptr: *const u8,
+    pub down_ptr: *const u8,
+    pub start: usize,
+    pub end: usize,
+    pub compact_off: usize,
+}
+
+unsafe impl Send for CpuExpertJob {}
+unsafe impl Sync for CpuExpertJob {}
+
+/// Execute a batch of cold experts in parallel across host CPU threads using `std::thread::scope`.
+/// If `compact_slot10_ptr == 0`, writes directly to `out_f16_ptr[slot10 * 2560]`;
+/// otherwise writes compactly to `out_f16_ptr[(compact_off + local_row) * 2560]` and records
+/// `slot10` in `compact_slot10_ptr[compact_off + local_row]` for minimal PCIe scatter upload!
+#[allow(clippy::too_many_arguments)]
+pub fn run_cpu_experts_parallel_0ulp(
+    tier: CpuIsaTier,
+    jobs: &[CpuExpertJob],
+    up_bases: u32,
+    dn_bases: u32,
+    exp_pairs: &[i32],
+    x_i8_all: &[i8],           // [b_count, 2560]
+    x_sc_all: &[f32],          // [b_count, 80]
+    x_sum_all: &[i32],         // [b_count, 80]
+    sel_wts11: &[f32],         // [b_count, 11]
+    out_f16_ptr: usize,        // *mut u16
+    compact_slot10_ptr: usize, // 0 = direct slot10 index, non-zero = *mut i32 compact scatter
+    num_threads: usize,
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    let g_sc_b = up_bases & 0xFF;
+    let g_bi_b = (up_bases >> 8) & 0xFF;
+    let u_sc_b = (up_bases >> 16) & 0xFF;
+    let u_bi_b = (up_bases >> 24) & 0xFF;
+    let d_sc_b = dn_bases & 0xFF;
+    let d_bi_b = (dn_bases >> 8) & 0xFF;
+
+    let n_workers = num_threads.max(1).min(jobs.len());
+    let next_idx = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..n_workers {
+            scope.spawn(|| {
+                let mut gate_buf = vec![0.0_f32; 8 * Q38_MOE_FF];
+                let mut up_buf = vec![0.0_f32; 8 * Q38_MOE_FF];
+                let mut act_f32 = vec![0.0_f32; Q38_MOE_FF];
+                let mut act_i8 = vec![0i8; 8 * Q38_MOE_FF];
+                let mut act_sc = vec![0.0_f32; 8 * Q38_GROUPS32_DN];
+                let mut act_sum = vec![0i32; 8 * Q38_GROUPS32_DN];
+                let mut dn_buf = vec![0.0_f32; 8 * Q38_D];
+
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs.len() {
+                        break;
+                    }
+                    let job = jobs[idx];
+                    let gate_rec =
+                        unsafe { std::slice::from_raw_parts(job.gate_ptr, Z24_RECORD_BYTES) };
+                    let up_rec =
+                        unsafe { std::slice::from_raw_parts(job.up_ptr, Z24_RECORD_BYTES) };
+                    let down_rec =
+                        unsafe { std::slice::from_raw_parts(job.down_ptr, Z24_RECORD_BYTES) };
+                    let dpart_base = out_f16_ptr as *mut u16;
+                    let slot_base = compact_slot10_ptr as *mut i32;
+
+                    let mut pos = job.start;
+                    while pos < job.end {
+                        let blk = (job.end - pos).min(8);
+                        let mut x_i8_ptrs: [&[i8]; 8] = [&[]; 8];
+                        let mut x_sc_ptrs: [&[f32]; 8] = [&[]; 8];
+                        let mut x_sum_ptrs: [&[i32]; 8] = [&[]; 8];
+                        let mut toks = [0usize; 8];
+                        let mut ks = [0usize; 8];
+
+                        for b in 0..blk {
+                            let pair = exp_pairs[pos + b];
+                            let tok = (pair >> 8) as usize;
+                            let k = (pair & 255) as usize;
+                            toks[b] = tok;
+                            ks[b] = k;
+                            x_i8_ptrs[b] = &x_i8_all[tok * Q38_D..(tok + 1) * Q38_D];
+                            x_sc_ptrs[b] =
+                                &x_sc_all[tok * Q38_GROUPS32_UP..(tok + 1) * Q38_GROUPS32_UP];
+                            x_sum_ptrs[b] =
+                                &x_sum_all[tok * Q38_GROUPS32_UP..(tok + 1) * Q38_GROUPS32_UP];
+                        }
+
+                        {
+                            let mut g_slices: Vec<&mut [f32]> = gate_buf[..blk * Q38_MOE_FF]
+                                .as_chunks_mut::<Q38_MOE_FF>()
+                                .0
+                                .iter_mut()
+                                .map(|c| c.as_mut_slice())
+                                .collect();
+                            z24_proj_rows_0ulp(
+                                tier,
+                                gate_rec,
+                                g_sc_b,
+                                g_bi_b,
+                                Q38_MOE_FF,
+                                Q38_GROUPS32_UP,
+                                &x_i8_ptrs[..blk],
+                                &x_sc_ptrs[..blk],
+                                &x_sum_ptrs[..blk],
+                                &mut g_slices,
+                            );
+                        }
+                        {
+                            let mut u_slices: Vec<&mut [f32]> = up_buf[..blk * Q38_MOE_FF]
+                                .as_chunks_mut::<Q38_MOE_FF>()
+                                .0
+                                .iter_mut()
+                                .map(|c| c.as_mut_slice())
+                                .collect();
+                            z24_proj_rows_0ulp(
+                                tier,
+                                up_rec,
+                                u_sc_b,
+                                u_bi_b,
+                                Q38_MOE_FF,
+                                Q38_GROUPS32_UP,
+                                &x_i8_ptrs[..blk],
+                                &x_sc_ptrs[..blk],
+                                &x_sum_ptrs[..blk],
+                                &mut u_slices,
+                            );
+                        }
+
+                        for b in 0..blk {
+                            let goff = b * Q38_MOE_FF;
+                            for c in 0..Q38_MOE_FF {
+                                act_f32[c] = silu_0ulp(gate_buf[goff + c]) * up_buf[goff + c];
+                            }
+                            quantize_row_g32_i8_f32(
+                                &act_f32,
+                                &mut act_i8[b * Q38_MOE_FF..(b + 1) * Q38_MOE_FF],
+                                &mut act_sc[b * Q38_GROUPS32_DN..(b + 1) * Q38_GROUPS32_DN],
+                                &mut act_sum[b * Q38_GROUPS32_DN..(b + 1) * Q38_GROUPS32_DN],
+                            );
+                        }
+
+                        let mut a_i8_ptrs: [&[i8]; 8] = [&[]; 8];
+                        let mut a_sc_ptrs: [&[f32]; 8] = [&[]; 8];
+                        let mut a_sum_ptrs: [&[i32]; 8] = [&[]; 8];
+                        for b in 0..blk {
+                            a_i8_ptrs[b] = &act_i8[b * Q38_MOE_FF..(b + 1) * Q38_MOE_FF];
+                            a_sc_ptrs[b] = &act_sc[b * Q38_GROUPS32_DN..(b + 1) * Q38_GROUPS32_DN];
+                            a_sum_ptrs[b] =
+                                &act_sum[b * Q38_GROUPS32_DN..(b + 1) * Q38_GROUPS32_DN];
+                        }
+
+                        {
+                            let mut d_slices: Vec<&mut [f32]> = dn_buf[..blk * Q38_D]
+                                .as_chunks_mut::<Q38_D>()
+                                .0
+                                .iter_mut()
+                                .map(|c| c.as_mut_slice())
+                                .collect();
+                            z24_proj_rows_0ulp(
+                                tier,
+                                down_rec,
+                                d_sc_b,
+                                d_bi_b,
+                                Q38_D,
+                                Q38_GROUPS32_DN,
+                                &a_i8_ptrs[..blk],
+                                &a_sc_ptrs[..blk],
+                                &a_sum_ptrs[..blk],
+                                &mut d_slices,
+                            );
+                        }
+
+                        for b in 0..blk {
+                            let w_rt = sel_wts11[toks[b] * 11 + ks[b]];
+                            let slot10 = toks[b] * Q38_TOP_K + ks[b];
+                            let dst_row = if compact_slot10_ptr != 0 {
+                                let ci = job.compact_off + (pos - job.start) + b;
+                                unsafe {
+                                    *slot_base.add(ci) = slot10 as i32;
+                                }
+                                ci
+                            } else {
+                                slot10
+                            };
+                            let dst = unsafe { dpart_base.add(dst_row * Q38_D) };
+                            let src = &dn_buf[b * Q38_D..(b + 1) * Q38_D];
+                            for (c, &val) in src.iter().enumerate().take(Q38_D) {
+                                unsafe {
+                                    *dst.add(c) = f32_to_f16_0ulp(val * w_rt);
+                                }
+                            }
+                        }
+
+                        pos += blk;
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_tiers_0ulp_parity_and_primitives() {
+        // Test f16 round-trip & silu_0ulp finite/monotonic
+        for &x in &[-10.0_f32, -1.5, -0.01, 0.0, 0.01, 1.5, 10.0] {
+            let s = silu_0ulp(x);
+            let exact = x / (1.0_f32 + (-x).exp());
+            assert!((s - exact).abs() < 1e-5, "silu_0ulp({x})={s} vs {exact}");
+            let h = f32_to_f16_0ulp(x);
+            let back = f16_to_f32_0ulp(h);
+            assert!((back - x).abs() <= 0.01);
+        }
+
+        // Build deterministic Z24 record & Group-32 INT8 inputs
+        let mut rec = vec![0u8; Z24_RECORD_BYTES];
+        let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        let mut next_u8 = || -> u8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 56) as u8
+        };
+        for b in rec.iter_mut() {
+            *b = next_u8();
+        }
+        let mut x_f32 = vec![0.0_f32; Q38_D];
+        for (i, v) in x_f32.iter_mut().enumerate() {
+            *v = ((i as f32 * 0.37).sin()) * 2.5;
+        }
+        let mut x_i8 = vec![0i8; Q38_D];
+        let mut x_sc = vec![0.0_f32; Q38_GROUPS32_UP];
+        let mut x_sum = vec![0i32; Q38_GROUPS32_UP];
+        quantize_row_g32_i8_f32(&x_f32, &mut x_i8, &mut x_sc, &mut x_sum);
+
+        let mut out_scalar = vec![0.0_f32; 32];
+        z24_proj_rows_0ulp(
+            CpuIsaTier::Scalar,
+            &rec,
+            115,
+            115,
+            32,
+            Q38_GROUPS32_UP,
+            &[&x_i8],
+            &[&x_sc],
+            &[&x_sum],
+            &mut [&mut out_scalar],
+        );
+
+        let detected = CpuIsaTier::detect();
+        let mut out_det = vec![0.0_f32; 32];
+        z24_proj_rows_0ulp(
+            detected,
+            &rec,
+            115,
+            115,
+            32,
+            Q38_GROUPS32_UP,
+            &[&x_i8],
+            &[&x_sc],
+            &[&x_sum],
+            &mut [&mut out_det],
+        );
+        for c in 0..32 {
+            assert_eq!(
+                out_scalar[c].to_bits(),
+                out_det[c].to_bits(),
+                "0-ULP mismatch at col {c} between Scalar and {detected:?}"
+            );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            let mut out_avx2 = vec![0.0_f32; 32];
+            z24_proj_rows_0ulp(
+                CpuIsaTier::Avx2Fma,
+                &rec,
+                115,
+                115,
+                32,
+                Q38_GROUPS32_UP,
+                &[&x_i8],
+                &[&x_sc],
+                &[&x_sum],
+                &mut [&mut out_avx2],
+            );
+            for c in 0..32 {
+                assert_eq!(
+                    out_scalar[c].to_bits(),
+                    out_avx2[c].to_bits(),
+                    "0-ULP mismatch at col {c} between Scalar and AVX2"
+                );
+            }
+        }
+    }
+}
