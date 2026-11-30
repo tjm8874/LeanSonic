@@ -10,7 +10,8 @@
 //   - Layer 1 (`ple_layer_ids = [2]`) 3-Gram Host `Engram`/`PLE` Async HtoD + Dilated-3 Conv4
 //   - 36-Layer Gated DeltaNet (`linear_attn`: `16` K-heads, `48` V-heads, `128` dim, FP32 state)
 //   - 12-Layer QSA (`self_attn` + `indexer`: `24` Q-heads, `2` KV-heads, `256` dim, Top-512 blocks)
-//   - 512-Expert `Top-10` + Gated Shared Expert (`k = 0..10` unified SwiGLU MoE, Z24 `0-ULP` & raw BF16)
+//   - 512-Expert `Top-10` + Gated Shared Expert (`k = 0..10` unified SwiGLU MoE, Z24 `0-ULP` & raw BF16;
+//     XOR-swizzled K-sliced `2-CTA/SM` grouped Z24 MoE inspired by TensorFold `ashhart/TensorFold` MIT PR #5602 by `@shantanugoel`)
 //
 // Obeys all Gate 2 static SASS rules (`ci/audit_sass.py`):
 //   - `STACK: 0` (zero local-memory spills)
@@ -215,6 +216,34 @@ __device__ __forceinline__ float dot_q4_group32_smem9(
     return __fmaf_rn(dot_nx, sc, bi * smem_grp9[8].x);
 }
 
+// Bank-conflict-free XOR-swizzled (`i_phys = i ^ (g_local & 7)`) 4-chain factored FP32 group-32 dot product
+// (`0 B` SMEM padding, `0-ULP` bit-for-bit identical to `dot_q4_group32_smem9`).
+__device__ __forceinline__ float dot_q4_group32_swz8(
+    uint4 pk,
+    float sc,
+    float bi,
+    const float4* smem_grp8,
+    int swz,
+    float grp_sum) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    #pragma unroll
+    for (int w_idx = 0; w_idx < 4; ++w_idx) {
+        uint32_t w = (w_idx == 0) ? pk.x : ((w_idx == 1) ? pk.y : ((w_idx == 2) ? pk.z : pk.w));
+        float4 x0 = smem_grp8[(w_idx * 2) ^ swz];
+        float4 x1 = smem_grp8[(w_idx * 2 + 1) ^ swz];
+        a0 = __fmaf_rn(static_cast<float>(w & 0xFu), x0.x, a0);
+        a1 = __fmaf_rn(static_cast<float>((w >> 4) & 0xFu), x0.y, a1);
+        a2 = __fmaf_rn(static_cast<float>((w >> 8) & 0xFu), x0.z, a2);
+        a3 = __fmaf_rn(static_cast<float>((w >> 12) & 0xFu), x0.w, a3);
+        a0 = __fmaf_rn(static_cast<float>((w >> 16) & 0xFu), x1.x, a0);
+        a1 = __fmaf_rn(static_cast<float>((w >> 20) & 0xFu), x1.y, a1);
+        a2 = __fmaf_rn(static_cast<float>((w >> 24) & 0xFu), x1.z, a2);
+        a3 = __fmaf_rn(static_cast<float>((w >> 28) & 0xFu), x1.w, a3);
+    }
+    float dot_nx = (a0 + a1) + (a2 + a3);
+    return __fmaf_rn(dot_nx, sc, bi * grp_sum);
+}
+
 __device__ __forceinline__ float warp_dot_q4_row_smem9(
     const uint4* __restrict__ row_w,
     const uint32_t* __restrict__ row_sc_u32,
@@ -267,6 +296,38 @@ __device__ __forceinline__ float shared_group_dot(
     for (int i = 0; i < 8; ++i) {
         const float4 w = q38_scaled_q8_word(codes[i], scale);
         const float4 v = x[i];
+        accum[0] = __fmaf_rn(w.x, v.x, accum[0]);
+        accum[1] = __fmaf_rn(w.y, v.y, accum[1]);
+        accum[2] = __fmaf_rn(w.z, v.z, accum[2]);
+        accum[3] = __fmaf_rn(w.w, v.w, accum[3]);
+    }
+    return (accum[0] + accum[1]) + (accum[2] + accum[3]);
+}
+
+__device__ __forceinline__ float shared_group_dot_swz8(
+    const uint4* weights,
+    const uint32_t* scales,
+    const uint32_t* biases,
+    size_t group,
+    const float4* x_swz8,
+    int swz,
+    float grp_sum) {
+    if (biases) {
+        return dot_q4_group32_swz8(
+            weights[group],
+            load_bf16_from_u32_array(scales, group),
+            load_bf16_from_u32_array(biases, group),
+            x_swz8,
+            swz,
+            grp_sum);
+    }
+    const uint32_t* codes = reinterpret_cast<const uint32_t*>(weights) + 8 * group;
+    const uint16_t scale = reinterpret_cast<const uint16_t*>(scales)[group];
+    float accum[4] = {};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float4 w = q38_scaled_q8_word(codes[i], scale);
+        const float4 v = x_swz8[i ^ swz];
         accum[0] = __fmaf_rn(w.x, v.x, accum[0]);
         accum[1] = __fmaf_rn(w.y, v.y, accum[1]);
         accum[2] = __fmaf_rn(w.z, v.z, accum[2]);
@@ -3186,9 +3247,10 @@ extern "C" __global__ void q38_moe_build_plan_b64(
     pdl_trigger();
 }
 
-// `0-ULP` Grouped Active-Expert Z24 `moe_up_swiglu` (`Grid (80, 513)`, `Block 512` = `16` warps/CTA = `8` rows/CTA, `46,336` B SMEM!)
-// `blockIdx.y ∈ 0..511`: routed expert `ex` (exits in `< 50 ns` if `cnt == 0`!); `blockIdx.y == 512`: Shared Expert (`b = 0..b_count-1`).
-extern "C" __global__ void q38_moe_up_grouped_z24(
+// `0-ULP` XOR-Swizzled K-Sliced Grouped Active-Expert Z24 `moe_up_swiglu` (`Grid (80, 513)`, `Block 512`,
+// `2` CTAs/SM = `32` warps/SM, `R = 7` rows × `32`-group K-slices, `30,976 B` SMEM -> full `64 KiB` L1!).
+// `blockIdx.y ∈ 0..511`: routed expert `ex`; `blockIdx.y == 512`: Shared Expert (`b = 0..b_count-1`).
+extern "C" __global__ __launch_bounds__(512, 2) void q38_moe_up_grouped_z24(
     const uint4* __restrict__ sw_gate_w,
     const uint32_t* __restrict__ sw_gate_sb_lo,
     const uint32_t* __restrict__ sw_gate_sb_hi,
@@ -3205,8 +3267,11 @@ extern "C" __global__ void q38_moe_up_grouped_z24(
     int32_t b_count,
     float* sel_wts11_batch,                // [b_count, 11]
     float* act11_batch) {                  // [b_count, 11, 640]
-    __shared__ float4 smem_x9[4 * 80 * 9]; // `46,080` B SMEM
-    __shared__ float smem_gu[4][16];
+    __shared__ float4 smem_x8[7][32][8];   // `28,672 B` XOR-swizzled (`0 B` padding!)
+    __shared__ float smem_sum[7][33];      // `924 B`
+    __shared__ float smem_gu[7][16];       // `448 B`
+    __shared__ float smem_sg[7][32];       // `896 B` (`0` extra scalar-gate regs!)
+    __shared__ int smem_pairs[8];          // `32 B` -> `30,976 B` total (`<= 31,744 B`, `2` CTAs/SM!)
 
     const int ex = blockIdx.y;
     pdl_wait();
@@ -3223,78 +3288,116 @@ extern "C" __global__ void q38_moe_up_grouped_z24(
     const int m = blockIdx.x * 8 + (warp_id >> 1);
     const int is_up = warp_id & 1;
 
-    for (int base_i = start; base_i < end; base_i += 4) {
-        const int n_sub = ((end - base_i) < 4) ? (end - base_i) : 4;
-        int pairs_t[4] = {0, 0, 0, 0};
-        #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            if (t < n_sub) {
-                int pr = (ex < kExp) ? expert_pairs[base_i + t] : (((base_i + t) << 8) | 10);
-                pairs_t[t] = pr;
-                int b_t = pr >> 8;
-                const float4* src_x = x4_batch + static_cast<size_t>(b_t) * 640u;
-                stage_x_groups_smem9(src_x, smem_x9 + t * 80 * 9, 80, tid, 512);
+    for (int base_i = start; base_i < end; base_i += 7) {
+        const int n_sub = ((end - base_i) < 7) ? (end - base_i) : 7;
+        if (tid < 7) {
+            smem_pairs[tid] = (tid < n_sub)
+                ? ((ex < kExp) ? expert_pairs[base_i + tid] : (((base_i + tid) << 8) | 10))
+                : 0;
+        }
+        if (ex >= kExp && blockIdx.x == 0 && warp_id == 0) {
+            #pragma unroll
+            for (int t = 0; t < 7; ++t) {
+                smem_sg[t][lane] = 0.0f;
             }
         }
         __syncthreads();
 
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (ex < kExp) {
-            const Z24ExpertProj p = resolve_z24_expert_proj(
-                is_up ? sw_up_w : sw_gate_w,
-                is_up ? sw_up_sb_lo : sw_gate_sb_lo,
-                is_up ? sw_up_sb_hi : sw_gate_sb_hi,
-                ex, kMoeFf, m);
-            const uint4* w_ptr = p.w + p.row_offset * 80u;
-            const uint32_t base_sc_m1 = is_up ? ((packed_bases_m1 >> 16) & 0xFFu) : (packed_bases_m1 & 0xFFu);
-            const uint32_t base_bi_m1 = is_up ? ((packed_bases_m1 >> 24) & 0xFFu) : ((packed_bases_m1 >> 8) & 0xFFu);
+        float acc[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-            for (int g = lane; g < 80; g += 32) {
-                uint4 pk = w_ptr[g];
-                float sc, bi;
-                load_z24_sb_pair(p.sb_lo, p.sb_hi, p.row_offset * 80u + static_cast<size_t>(g), base_sc_m1, base_bi_m1, &sc, &bi);
-                #pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    if (t < n_sub) {
-                        acc[t] += dot_q4_group32_smem9(pk, sc, bi, smem_x9 + (t * 80 + g) * 9);
-                    }
+        // 3 K-slices of `32, 32, 16` groups visit exact `g = lane, 32 + lane, 64 + lane` (`0-ULP` invariant!).
+        for (int s = 0; s < 3; ++s) {
+            const int g_base = s * 32;
+            const int slice_groups = (s < 2) ? 32 : 16;
+            const int row_sub = tid >> 8;        // 0..1 (`512` threads stage `2` rows per step!)
+            const int g_loc = (tid >> 3) & 31;   // 0..31
+            const int sub = tid & 7;             // 0..7
+
+            #pragma unroll
+            for (int t_pair = 0; t_pair < 7; t_pair += 2) {
+                const int t = t_pair + row_sub;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const bool valid = (t < n_sub) && (g_loc < slice_groups);
+                if (valid) {
+                    const int b_t = smem_pairs[t] >> 8;
+                    v = x4_batch[static_cast<size_t>(b_t) * 640u + static_cast<size_t>(g_base + g_loc) * 8u + sub];
+                    smem_x8[t][g_loc][sub ^ (g_loc & 7)] = v;
+                }
+                float s_val = (v.x + v.y) + (v.z + v.w);
+                s_val += __shfl_xor_sync(0xFFFFFFFFu, s_val, 4);
+                s_val += __shfl_xor_sync(0xFFFFFFFFu, s_val, 2);
+                s_val += __shfl_xor_sync(0xFFFFFFFFu, s_val, 1);
+                if (valid && sub == 0) {
+                    smem_sum[t][g_loc] = s_val;
                 }
             }
-        } else {
-            const size_t row = static_cast<size_t>(is_up * kMoeFf + m);
-            for (int g = lane; g < 80; g += 32) {
-                #pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    if (t < n_sub) {
-                        acc[t] += shared_group_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, row * 80u + g, smem_x9 + (t * 80 + g) * 9);
-                    }
-                }
-            }
-            if (blockIdx.x == 0 && warp_id == 0) {
-                float sg_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int g = lane; g < 80; g += 32) {
+            __syncthreads();
+
+            const int g = g_base + lane;
+            const int swz = lane & 7;
+            if (g < 80) {
+                if (ex < kExp) {
+                    const Z24ExpertProj p_routed = resolve_z24_expert_proj(
+                        is_up ? sw_up_w : sw_gate_w,
+                        is_up ? sw_up_sb_lo : sw_gate_sb_lo,
+                        is_up ? sw_up_sb_hi : sw_gate_sb_hi,
+                        ex, kMoeFf, m);
+                    const uint32_t base_sc_m1 = is_up ? ((packed_bases_m1 >> 16) & 0xFFu) : (packed_bases_m1 & 0xFFu);
+                    const uint32_t base_bi_m1 = is_up ? ((packed_bases_m1 >> 24) & 0xFFu) : ((packed_bases_m1 >> 8) & 0xFFu);
+                    const uint4 pk = p_routed.w[p_routed.row_offset * 80u + static_cast<size_t>(g)];
+                    float sc, bi;
+                    load_z24_sb_pair(
+                        p_routed.sb_lo, p_routed.sb_hi,
+                        p_routed.row_offset * 80u + static_cast<size_t>(g),
+                        base_sc_m1, base_bi_m1, &sc, &bi);
                     #pragma unroll
-                    for (int t = 0; t < 4; ++t) {
+                    for (int t = 0; t < 7; ++t) {
                         if (t < n_sub) {
-                            sg_acc[t] += shared_group_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, 1280u * 80u + g, smem_x9 + (t * 80 + g) * 9);
+                            acc[t] += dot_q4_group32_swz8(pk, sc, bi, smem_x8[t][lane], swz, smem_sum[t][lane]);
+                        }
+                    }
+                } else {
+                    const size_t sh_row = static_cast<size_t>(is_up * kMoeFf + m);
+                    #pragma unroll
+                    for (int t = 0; t < 7; ++t) {
+                        if (t < n_sub) {
+                            acc[t] += shared_group_dot_swz8(
+                                sh_gu_gate_w, sh_gu_sc, sh_gu_bi,
+                                sh_row * 80u + static_cast<size_t>(g),
+                                smem_x8[t][lane], swz, smem_sum[t][lane]);
+                        }
+                    }
+                    if (blockIdx.x == 0 && warp_id == 0) {
+                        #pragma unroll
+                        for (int t = 0; t < 7; ++t) {
+                            if (t < n_sub) {
+                                smem_sg[t][lane] += shared_group_dot_swz8(
+                                    sh_gu_gate_w, sh_gu_sc, sh_gu_bi,
+                                    1280u * 80u + static_cast<size_t>(g),
+                                    smem_x8[t][lane], swz, smem_sum[t][lane]);
+                            }
                         }
                     }
                 }
-                #pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    if (t < n_sub) {
-                        float sg = warp_sum(sg_acc[t]);
-                        if (lane == 0) {
-                            int b_t = pairs_t[t] >> 8;
-                            sel_wts11_batch[static_cast<size_t>(b_t) * 11u + 10u] = ptx_sigmoid(sg);
-                        }
+            }
+            __syncthreads();
+        }
+
+        if (ex >= kExp && blockIdx.x == 0 && warp_id == 0) {
+            #pragma unroll
+            for (int t = 0; t < 7; ++t) {
+                if (t < n_sub) {
+                    float sg = warp_sum(smem_sg[t][lane]);
+                    if (lane == 0) {
+                        int b_t = smem_pairs[t] >> 8;
+                        sel_wts11_batch[static_cast<size_t>(b_t) * 11u + 10u] = ptx_sigmoid(sg);
                     }
                 }
             }
         }
 
         #pragma unroll
-        for (int t = 0; t < 4; ++t) {
+        for (int t = 0; t < 7; ++t) {
             if (t < n_sub) {
                 float dot = warp_sum(acc[t]);
                 if (lane == 0) smem_gu[t][warp_id] = dot;
@@ -3304,10 +3407,11 @@ extern "C" __global__ void q38_moe_up_grouped_z24(
 
         if (lane == 0 && is_up == 0) {
             #pragma unroll
-            for (int t = 0; t < 4; ++t) {
+            for (int t = 0; t < 7; ++t) {
                 if (t < n_sub) {
-                    int b_t = pairs_t[t] >> 8;
-                    int k_t = pairs_t[t] & 0xFF;
+                    int pr = smem_pairs[t];
+                    int b_t = pr >> 8;
+                    int k_t = pr & 0xFF;
                     float g = smem_gu[t][warp_id];
                     float u = smem_gu[t][warp_id + 1];
                     act11_batch[(static_cast<size_t>(b_t) * 11u + k_t) * kMoeFf + m] = ptx_silu(g) * u;
@@ -3319,9 +3423,10 @@ extern "C" __global__ void q38_moe_up_grouped_z24(
     pdl_trigger();
 }
 
-// `0-ULP` Grouped Active-Expert Z24 `moe_down` (`Grid (40, 513)`, `Block 256`, `8` tokens/tile = `23,040` B SMEM -> `2` CTAs/SM!)
+// `0-ULP` XOR-Swizzled Grouped Active-Expert Z24 `moe_down` (`Grid (40, 513)`, `Block 256`,
+// `R = 12` tokens/tile = `31,728 B` SMEM <= `31,744 B` -> `2` CTAs/SM & `64 KiB` L1!).
 // Writes exact weighted partial `dot * wt` into `down_part [b_count, 11, 2560]` (`7.03 MiB` in L2 cache!).
-extern "C" __global__ void q38_moe_down_grouped_z24(
+extern "C" __global__ __launch_bounds__(256, 2) void q38_moe_down_grouped_z24(
     const uint4* __restrict__ sw_down_w,
     const uint32_t* __restrict__ sw_down_sb_lo,
     const uint32_t* __restrict__ sw_down_sb_hi,
@@ -3335,7 +3440,9 @@ extern "C" __global__ void q38_moe_down_grouped_z24(
     const float* sel_wts11_batch,          // [b_count, 11]
     int32_t b_count,
     float* down_part_out) {                // [b_count, 11, 2560]
-    __shared__ float4 smem_a9[8 * 20 * 9]; // `23,040` B SMEM (`<= 31,744 B` -> `2` CTAs/SM under 64 KiB carveout!)
+    __shared__ float4 smem_a8[12][20][8];  // `30,720 B` XOR-swizzled (`0 B` padding!)
+    __shared__ float smem_asum[12][20];    // `960 B`
+    __shared__ int smem_pairs[12];         // `48 B` -> `31,728 B` total (`<= 31,744 B`, `2` CTAs/SM!)
 
     const int ex = blockIdx.y;
     pdl_wait();
@@ -3346,7 +3453,7 @@ extern "C" __global__ void q38_moe_down_grouped_z24(
         return;
     }
 
-    const int tid = threadIdx.x;
+    const int tid = threadIdx.x;           // 0..255 (`32` groups/step = `20` groups in `1` step!)
     const int warp_id = tid >> 5;          // 0..7
     const int lane = tid & 31;
     const int sub_row = lane >> 2;         // 0..7
@@ -3356,39 +3463,62 @@ extern "C" __global__ void q38_moe_down_grouped_z24(
     const uint32_t base_sc_m1 = down_bases_m1 & 0xFFu;
     const uint32_t base_bi_m1 = (down_bases_m1 >> 8) & 0xFFu;
 
-    for (int base_i = start; base_i < end; base_i += 8) {
-        const int n_sub = ((end - base_i) < 8) ? (end - base_i) : 8;
-        int pairs_t[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    Z24ExpertProj p_down = {};
+    if (ex < kExp && row < kD) {
+        p_down = resolve_z24_expert_proj(sw_down_w, sw_down_sb_lo, sw_down_sb_hi, ex, kD, row);
+    }
+
+    const int g_stage = tid >> 3;          // 0..31 (`< 20` stages all `20` groups in 1 pass per row!)
+    const int sub_stage = tid & 7;
+
+    for (int base_i = start; base_i < end; base_i += 12) {
+        const int n_sub = ((end - base_i) < 12) ? (end - base_i) : 12;
+        if (tid < 12) {
+            smem_pairs[tid] = (tid < n_sub)
+                ? ((ex < kExp) ? expert_pairs[base_i + tid] : (((base_i + tid) << 8) | 10))
+                : 0;
+        }
+        __syncthreads();
+
         #pragma unroll
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < 12; ++t) {
             if (t < n_sub) {
-                int pr = (ex < kExp) ? expert_pairs[base_i + t] : (((base_i + t) << 8) | 10);
-                pairs_t[t] = pr;
-                int b_t = pr >> 8;
-                int k_t = pr & 0xFF;
-                const float4* src_a = act11_4_batch + (static_cast<size_t>(b_t) * 11u + k_t) * 160u;
-                stage_x_groups_smem9(src_a, smem_a9 + t * 20 * 9, 20, tid);
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (g_stage < 20) {
+                    int pr = smem_pairs[t];
+                    int b_t = pr >> 8;
+                    int k_t = pr & 0xFF;
+                    const float4* src_a = act11_4_batch + (static_cast<size_t>(b_t) * 11u + k_t) * 160u;
+                    v = src_a[g_stage * 8 + sub_stage];
+                    smem_a8[t][g_stage][sub_stage ^ (g_stage & 7)] = v;
+                }
+                float s_val = (v.x + v.y) + (v.z + v.w);
+                s_val += __shfl_xor_sync(0xFFFFFFFFu, s_val, 4);
+                s_val += __shfl_xor_sync(0xFFFFFFFFu, s_val, 2);
+                s_val += __shfl_xor_sync(0xFFFFFFFFu, s_val, 1);
+                if (g_stage < 20 && sub_stage == 0) {
+                    smem_asum[t][g_stage] = s_val;
+                }
             }
         }
         __syncthreads();
 
         if (row < kD) {
-            float dot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float dot[12] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             if (ex < kExp) {
-                const Z24ExpertProj p = resolve_z24_expert_proj(
-                    sw_down_w, sw_down_sb_lo, sw_down_sb_hi, ex, kD, row);
-                const uint4* rw = p.w + p.row_offset * 20u;
-                const size_t g_base = p.row_offset * 20u;
+                const uint4* rw = p_down.w + p_down.row_offset * 20u;
+                const size_t g_base = p_down.row_offset * 20u;
                 #pragma unroll
                 for (int it = 0; it < 5; ++it) {
                     const int g = it * 4 + sub_lane;
+                    const int swz = g & 7;
                     uint4 pk = rw[g];
                     float sc, bi;
-                    load_z24_sb_pair(p.sb_lo, p.sb_hi, g_base + static_cast<size_t>(g), base_sc_m1, base_bi_m1, &sc, &bi);
+                    load_z24_sb_pair(p_down.sb_lo, p_down.sb_hi, g_base + static_cast<size_t>(g), base_sc_m1, base_bi_m1, &sc, &bi);
                     #pragma unroll
-                    for (int t = 0; t < 8; ++t) {
+                    for (int t = 0; t < 12; ++t) {
                         if (t < n_sub) {
-                            dot[t] += dot_q4_group32_smem9(pk, sc, bi, smem_a9 + (t * 20 + g) * 9);
+                            dot[t] += dot_q4_group32_swz8(pk, sc, bi, smem_a8[t][g], swz, smem_asum[t][g]);
                         }
                     }
                 }
@@ -3396,24 +3526,29 @@ extern "C" __global__ void q38_moe_down_grouped_z24(
                 #pragma unroll
                 for (int it = 0; it < 5; ++it) {
                     const int g = it * 4 + sub_lane;
+                    const int swz = g & 7;
                     #pragma unroll
-                    for (int t = 0; t < 8; ++t) {
+                    for (int t = 0; t < 12; ++t) {
                         if (t < n_sub) {
-                            dot[t] += shared_group_dot(sh_down_w, sh_down_sc, sh_down_bi, row * 20u + g, smem_a9 + (t * 20 + g) * 9);
+                            dot[t] += shared_group_dot_swz8(
+                                sh_down_w, sh_down_sc, sh_down_bi,
+                                static_cast<size_t>(row) * 20u + static_cast<size_t>(g),
+                                smem_a8[t][g], swz, smem_asum[t][g]);
                         }
                     }
                 }
             }
 
             #pragma unroll
-            for (int t = 0; t < 8; ++t) {
+            for (int t = 0; t < 12; ++t) {
                 if (t < n_sub) {
                     float d_val = dot[t];
                     d_val += __shfl_xor_sync(lane4_mask, d_val, 2);
                     d_val += __shfl_xor_sync(lane4_mask, d_val, 1);
                     if (sub_lane == 0) {
-                        int b_t = pairs_t[t] >> 8;
-                        int k_t = pairs_t[t] & 0xFF;
+                        int pr = smem_pairs[t];
+                        int b_t = pr >> 8;
+                        int k_t = pr & 0xFF;
                         size_t slot = static_cast<size_t>(b_t) * 11u + k_t;
                         down_part_out[slot * kD + row] = d_val * sel_wts11_batch[slot];
                     }

@@ -35,6 +35,13 @@ const GDN_WY_KERNELS: &[&str] = &[
     "q38_ple_prep_wide",
     "q38_ple_conv_wide",
     "q38_q4_gemv_2560_r2",
+    "q38_moe_build_items_wide",
+    "q38_moe_prefill_tc_z24_up_items",
+    "q38_moe_prefill_tc_z24_down_items",
+    "q38_moe_build_spilled_plan_wide",
+    "q38_moe_stage_spilled_experts",
+    "q38_moe_prefill_tc_z24_up_spilled",
+    "q38_moe_prefill_tc_z24_down_spilled",
 ];
 
 fn run_unfiltered(
@@ -1331,6 +1338,603 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                     a, zlo, zhi, uw, ulo, uhi, bases, pxi8, pxsc, x_sc_st, pt, pp, pyi8, pysc
                 ],
             )?;
+        }
+    }
+
+    // 25–27. Track 1 (#314): `q38_moe_build_items_wide` & `q38_moe_prefill_tc_z24_{up,down}_items`
+    if use_case("q38_moe_build_items_wide")
+        || use_case("q38_moe_prefill_tc_z24_up_items")
+        || use_case("q38_moe_prefill_tc_z24_down_items")
+    {
+        // Use `rows = 1650` (`rows * 10 >= 512 * 32` -> `R_tc = 32`!) with skewed hot expert `0` (`29` rows -> 2 sub-tiles `16 + 13`!)
+        let rows_it = 1650usize;
+        let r_tc = 32usize;
+        let hot_pairs = 29i32;
+        let offsets = ints(
+            ctx,
+            &(0..=512)
+                .map(|i| if i == 0 { 0 } else { hot_pairs })
+                .collect::<Vec<_>>(),
+        )?;
+        // Exact active items: `ceil(1650 / 32) = 52` shared items + `1` (`29 <= 32`) routed item = `53` items!
+        let exact_items = rows_it.div_ceil(r_tc) + 1;
+        if use_case("q38_moe_build_items_wide") {
+            let items = zeros(ctx, (exact_items - s) * 16)?;
+            let item_cnt = zeros(ctx, 4)?;
+            let (mut po, mut nr, mut mi, mut pi, mut pc) = (
+                offsets.ptr,
+                rows_it as i32,
+                exact_items as i32,
+                items.ptr,
+                item_cnt.ptr,
+            );
+            run(
+                ctx,
+                m,
+                "q38_moe_build_items_wide",
+                (1, 1),
+                512,
+                &mut kargs![po, nr, mi, pi, pc],
+            )?;
+        }
+
+        for name in [
+            "q38_moe_prefill_tc_z24_up_items",
+            "q38_moe_prefill_tc_z24_down_items",
+        ] {
+            if !use_case(name) {
+                continue;
+            }
+            let down = name.contains("_down_");
+            let max_items = 512 + (10 * rows_it).div_ceil(r_tc) + rows_it.div_ceil(r_tc);
+            let items = zeros(ctx, exact_items * 16)?;
+            let item_cnt = zeros(ctx, 4)?;
+            let (mut po, mut nr, mut mi, mut pi, mut pc) = (
+                offsets.ptr,
+                rows_it as i32,
+                exact_items as i32,
+                items.ptr,
+                item_cnt.ptr,
+            );
+            run_unfiltered(
+                ctx,
+                m,
+                "q38_moe_build_items_wide",
+                (1, 1),
+                512,
+                &mut kargs![po, nr, mi, pi, pc],
+            )?;
+
+            let rec = SW_Z24_PROJ_BYTES / Q38_EXP;
+            let gpu_w = noise(ctx, rng, rec)?;
+            let table = DeviceBuf::from_host_bytes(ctx, &gpu_w.ptr.to_le_bytes().repeat(512))?;
+            let pairs = ints(
+                ctx,
+                &(0..hot_pairs as usize)
+                    .map(|i| (((rows_it - hot_pairs as usize + i) << 8) | 9) as i32)
+                    .collect::<Vec<_>>(),
+            )?;
+            let sh_rows = if down { Q38_D } else { 2 * Q38_MOE_FF + 1 };
+            let sh_cols = if down { Q38_MOE_FF } else { Q38_D };
+            let sh_w = noise(ctx, rng, sh_rows * (sh_cols / 32) * 16)?;
+            let sh_sc = DeviceBuf::from_host_bytes(
+                ctx,
+                &0x3A00_3A00u32
+                    .to_le_bytes()
+                    .repeat(sh_rows * (sh_cols / 64)),
+            )?;
+            let sh_bi = DeviceBuf::from_host_bytes(
+                ctx,
+                &0x3800_B800u32
+                    .to_le_bytes()
+                    .repeat(sh_rows * (sh_cols / 64)),
+            )?;
+            let x_fp16 = DeviceBuf::from_host_bytes(
+                ctx,
+                &0x3800_3600u32
+                    .to_le_bytes()
+                    .repeat(rows_it * if down { 11 * (Q38_MOE_FF / 2) } else { Q38_D / 2 }),
+            )?;
+            let wts = floats(ctx, rng, rows_it * 11)?;
+            let out_cols = if down { Q38_D } else { Q38_MOE_FF };
+            let out = zeros(ctx, (rows_it * 11 * out_cols - s * out_cols) * 4)?;
+            let (mut a, mut zlo, mut zhi, mut uw, mut ulo, mut uhi, mut bases) =
+                (table.ptr, 0u64, 0u64, table.ptr, 0u64, 0u64, 0x7672_7672u32);
+            let (mut psw, mut pss, mut psb, mut px, mut pp, mut pw, mut py) = (
+                sh_w.ptr,
+                sh_sc.ptr,
+                sh_bi.ptr,
+                x_fp16.ptr,
+                pairs.ptr,
+                wts.ptr,
+                out.ptr,
+            );
+            if down {
+                run(
+                    ctx,
+                    m,
+                    name,
+                    (80, max_items as u32),
+                    128,
+                    &mut kargs![a, zlo, zhi, bases, psw, pss, psb, px, pi, pc, pp, pw, py],
+                )?;
+            } else {
+                run(
+                    ctx,
+                    m,
+                    name,
+                    (20, max_items as u32),
+                    128,
+                    &mut kargs![
+                        a, zlo, zhi, uw, ulo, uhi, bases, psw, pss, psb, px, pi, pc, pp, pw, py
+                    ],
+                )?;
+            }
+            if !short {
+                let mut wts_host = vec![0.0f32; rows_it * 11];
+                wts.copy_to_host_f32(&mut wts_host)?;
+                let wts_ref = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&wts_host))?;
+                let out_ref = zeros(ctx, rows_it * 11 * out_cols * 4)?;
+                let (mut pw_r, mut py_r) = (wts_ref.ptr, out_ref.ptr);
+                if down {
+                    run_unfiltered(
+                        ctx,
+                        m,
+                        "q38_moe_prefill_tc_z24_down",
+                        (80, 512 + (rows_it as u32).div_ceil(16)),
+                        128,
+                        &mut kargs![a, zlo, zhi, bases, psw, pss, psb, px, po, pp, pw_r, nr, py_r],
+                    )?;
+                } else {
+                    run_unfiltered(
+                        ctx,
+                        m,
+                        "q38_moe_prefill_tc_z24_up",
+                        (20, 512 + (rows_it as u32).div_ceil(16)),
+                        128,
+                        &mut kargs![
+                            a, zlo, zhi, uw, ulo, uhi, bases, psw, pss, psb, px, po, pp, nr, pw_r,
+                            py_r
+                        ],
+                    )?;
+                }
+                let mut got = vec![0.0f32; rows_it * 11 * out_cols];
+                let mut exp = vec![0.0f32; rows_it * 11 * out_cols];
+                out.copy_to_host_f32(&mut got)?;
+                out_ref.copy_to_host_f32(&mut exp)?;
+                for idx in (rows_it - 3) * 11 * out_cols..rows_it * 11 * out_cols {
+                    assert_eq!(
+                        got[idx].to_bits(),
+                        exp[idx].to_bits(),
+                        "{name} 0-ULP mismatch at {idx}: {} vs {}",
+                        got[idx],
+                        exp[idx]
+                    );
+                }
+            }
+        }
+    }
+
+    // 28–31. Track 2 (#314): `q38_moe_build_spilled_plan_wide`, `q38_moe_stage_spilled_experts`,
+    // and `q38_moe_prefill_tc_z24_{up,down}_spilled`
+    if use_case("q38_moe_build_spilled_plan_wide")
+        || use_case("q38_moe_stage_spilled_experts")
+        || use_case("q38_moe_prefill_tc_z24_up_spilled")
+        || use_case("q38_moe_prefill_tc_z24_down_spilled")
+    {
+        let rec = SW_Z24_PROJ_BYTES / Q38_EXP;
+        let hot_buf = noise(ctx, rng, 3 * rec)?;
+        let cold_buf = PinnedHostBuf::alloc_zeroed(ctx, 3 * rec)?;
+        let mut ptr_bytes = Vec::with_capacity(3 * 512 * 8);
+        for p in 0..3usize {
+            let h_addr = hot_buf.ptr + (p * rec) as u64;
+            let c_addr = cold_buf.dev_ptr + (p * rec) as u64;
+            for ex in 0..512usize {
+                let addr = if ex == 0 { h_addr } else { c_addr };
+                ptr_bytes.extend_from_slice(&addr.to_le_bytes());
+            }
+        }
+        let src_table = DeviceBuf::from_host_bytes(ctx, &ptr_bytes)?;
+        // Expert 0 (hot): 20 rows; Expert 1 (cold > 64 -> staged!): 70 rows; Expert 2 & 3 (cold <= 64 -> 2 spilled items!): 45 + 19 rows = 154 total!
+        let total_p = 154usize;
+        let offsets = ints(
+            ctx,
+            &(0..=512)
+                .map(|i| match i {
+                    0 => 0,
+                    1 => 20,
+                    2 => 90,
+                    3 => 135,
+                    _ => total_p as i32,
+                })
+                .collect::<Vec<_>>(),
+        )?;
+
+        if use_case("q38_moe_build_spilled_plan_wide") {
+            let max_res = 6usize;
+            let exact_sp = 2usize; // Expert 2 (`45`) + Expert 3 (`19`) = 2 spilled items!
+            let res_tiles = zeros(ctx, max_res * 16)?;
+            let sp_items = zeros(ctx, (exact_sp - s) * 16)?;
+            let ovr = zeros(ctx, 3 * 512 * 8)?;
+            let stg_list = zeros(ctx, 4 * 4)?;
+            let counts3 = zeros(ctx, 3 * 4)?;
+            let (mut po, mut psr, mut hlo, mut hhi) = (
+                offsets.ptr,
+                src_table.ptr,
+                hot_buf.ptr,
+                hot_buf.ptr + hot_buf.byte_len as u64,
+            );
+            let (mut mr, mut msp, mut mstg, mut sbase) =
+                (max_res as i32, exact_sp as i32, 1i32, 0x1000_0000u64);
+            let (mut povr, mut prt, mut pspi, mut pstg, mut pcnt) = (
+                ovr.ptr,
+                res_tiles.ptr,
+                sp_items.ptr,
+                stg_list.ptr,
+                counts3.ptr,
+            );
+            run(
+                ctx,
+                m,
+                "q38_moe_build_spilled_plan_wide",
+                (1, 1),
+                512,
+                &mut kargs![
+                    po, psr, hlo, hhi, mr, msp, mstg, sbase, povr, prt, pspi, pstg, pcnt
+                ],
+            )?;
+        }
+
+        if use_case("q38_moe_stage_spilled_experts") {
+            let stg_list = ints(ctx, &[1, 2])?;
+            let counts3 = ints(ctx, &[0, 0, 2])?;
+            let stage_vram = zeros(ctx, 2 * 3 * rec - s * 16)?;
+            let (mut psr, mut z0) = (src_table.ptr, 0u64);
+            let (mut psl, mut pcnt, mut pdst) = (stg_list.ptr, counts3.ptr, stage_vram.ptr);
+            run(
+                ctx,
+                m,
+                "q38_moe_stage_spilled_experts",
+                (713, 3),
+                256,
+                &mut kargs![psr, z0, z0, z0, z0, z0, z0, z0, z0, z0, psl, pcnt, pdst],
+            )?;
+        }
+
+        for name in [
+            "q38_moe_prefill_tc_z24_up_spilled",
+            "q38_moe_prefill_tc_z24_down_spilled",
+        ] {
+            if !use_case(name) {
+                continue;
+            }
+            let down = name.contains("_down_");
+            let sp_rows = 51usize;
+            // Use `hot_buf` values inside `src_table` so weights are non-zero random Z24 records!
+            let table_nz = DeviceBuf::from_host_bytes(ctx, &hot_buf.ptr.to_le_bytes().repeat(1536))?;
+            let sp_items = ints(ctx, &[2, 0, sp_rows as i32, 1])?;
+            let counts3 = ints(ctx, &[0, 1, 0])?;
+            let pairs = ints(
+                ctx,
+                &(0..sp_rows).map(|i| ((i << 8) | 9) as i32).collect::<Vec<_>>(),
+            )?;
+            let x_fp16 = DeviceBuf::from_host_bytes(
+                ctx,
+                &0x3900_3500u32
+                    .to_le_bytes()
+                    .repeat(sp_rows * if down { 10 * 320 } else { 1280 }),
+            )?;
+            let wts = floats(ctx, rng, sp_rows * 11)?;
+            let out_cols = if down { 1280usize } else { 640usize };
+            let out = zeros(ctx, (sp_rows - s) * 10 * out_cols * 2)?;
+            let (mut a, mut zlo, mut zhi, mut uw, mut ulo, mut uhi, mut bases) = (
+                table_nz.ptr,
+                0u64,
+                0u64,
+                table_nz.ptr,
+                0u64,
+                0u64,
+                0x7672_7672u32,
+            );
+            let (mut px, mut pspi, mut pcnt, mut pp, mut pw, mut py) = (
+                x_fp16.ptr,
+                sp_items.ptr,
+                counts3.ptr,
+                pairs.ptr,
+                wts.ptr,
+                out.ptr,
+            );
+            if down {
+                let mut col_blk_off = 0i32;
+                let mut out_stride = 1280i32;
+                run(
+                    ctx,
+                    m,
+                    name,
+                    (40, 4),
+                    128,
+                    &mut kargs![
+                        a,
+                        zlo,
+                        zhi,
+                        bases,
+                        px,
+                        pspi,
+                        pcnt,
+                        pp,
+                        pw,
+                        col_blk_off,
+                        out_stride,
+                        py
+                    ],
+                )?;
+            } else {
+                run(
+                    ctx,
+                    m,
+                    name,
+                    (20, 4),
+                    128,
+                    &mut kargs![a, zlo, zhi, uw, ulo, uhi, bases, px, pspi, pcnt, pp, py],
+                )?;
+            }
+
+            if !short {
+                let tiles_ref = ints(ctx, &[2, 0, sp_rows as i32, 0])?;
+                let out_ref = zeros(ctx, sp_rows * 10 * out_cols * 2)?;
+                let (mut ptr_r, mut py_r) = (tiles_ref.ptr, out_ref.ptr);
+                if down {
+                    let mut col_blk_off = 0i32;
+                    let mut out_stride = 1280i32;
+                    run_unfiltered(
+                        ctx,
+                        m,
+                        "q38_moe_prefill_tc_z24_down_tile64",
+                        (40, 1),
+                        128,
+                        &mut kargs![
+                            a,
+                            zlo,
+                            zhi,
+                            bases,
+                            px,
+                            ptr_r,
+                            pp,
+                            pw,
+                            col_blk_off,
+                            out_stride,
+                            py_r
+                        ],
+                    )?;
+                } else {
+                    run_unfiltered(
+                        ctx,
+                        m,
+                        "q38_moe_prefill_tc_z24_up_tile64",
+                        (20, 1),
+                        128,
+                        &mut kargs![a, zlo, zhi, uw, ulo, uhi, bases, px, ptr_r, pp, py_r],
+                    )?;
+                }
+                let words = sp_rows * 10 * (out_cols / 2);
+                let mut got_u32 = vec![0u8; words * 4];
+                let mut exp_u32 = vec![0u8; words * 4];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuMemcpyDtoH_v2)(got_u32.as_mut_ptr().cast(), out.ptr, words * 4),
+                        "DtoH(spilled out)",
+                    )?;
+                    check_cu(
+                        (ctx.api.cuMemcpyDtoH_v2)(
+                            exp_u32.as_mut_ptr().cast(),
+                            out_ref.ptr,
+                            words * 4,
+                        ),
+                        "DtoH(tile64 ref)",
+                    )?;
+                }
+                assert_eq!(got_u32, exp_u32, "{name} 0-ULP mismatch against tile64!");
+            }
+        }
+    }
+
+    // 32. Track 3 (#314): `0-ULP` parity of `q38_moe_{up,down}_grouped_z24` (`R=7` K-sliced & `R=12`)
+    // against `B = 1` solo decode (`q38_moe_up_swiglu11_z24` + `q38_moe_down_combine11_z24`) across
+    // skewed multi-tile routing (`B = 19`, expert 0 gets `17` rows = `7+7+3`, expert 511 gets `15` rows = `12+3`)!
+    if !short && only().is_none() {
+        let b_cnt = 19usize;
+        let d = Q38_D;
+        let gw = noise(ctx, rng, Q38_EXP * 640 * 80 * 16)?;
+        let uw = noise(ctx, rng, Q38_EXP * 640 * 80 * 16)?;
+        let glo = noise(ctx, rng, Q38_EXP * 640 * 40 * 4)?;
+        let ghi = noise(ctx, rng, Q38_EXP * 640 * 20 * 4)?;
+        let ulo = noise(ctx, rng, Q38_EXP * 640 * 40 * 4)?;
+        let uhi = noise(ctx, rng, Q38_EXP * 640 * 20 * 4)?;
+        let dw = noise(ctx, rng, Q38_EXP * d * 20 * 16)?;
+        let dlo = noise(ctx, rng, Q38_EXP * d * 10 * 4)?;
+        let dhi = noise(ctx, rng, Q38_EXP * d * 5 * 4)?;
+        let sh_gu = noise(ctx, rng, 1281 * 80 * 16)?;
+        let sh_sc = DeviceBuf::from_host_bytes(ctx, &0x3A00_3A00u32.to_le_bytes().repeat(1281 * 40))?;
+        let sh_bi = DeviceBuf::from_host_bytes(ctx, &0x3800_B800u32.to_le_bytes().repeat(1281 * 40))?;
+        let sh_dw = noise(ctx, rng, d * 20 * 16)?;
+        let sh_dsc = DeviceBuf::from_host_bytes(ctx, &0x3A00_3A00u32.to_le_bytes().repeat(d * 10))?;
+        let sh_dbi = DeviceBuf::from_host_bytes(ctx, &0x3800_B800u32.to_le_bytes().repeat(d * 10))?;
+
+        let x_b = floats(ctx, rng, b_cnt * d)?;
+        let mut sel_ids = Vec::with_capacity(b_cnt * 10);
+        for b_i in 0..b_cnt {
+            for k_i in 0..10usize {
+                let ex = if k_i == 0 && b_i < 17 {
+                    0
+                } else if k_i == 1 && b_i < 15 {
+                    511
+                } else {
+                    ((b_i * 13 + k_i * 37 + 3) % 510 + 1) as i32
+                };
+                sel_ids.push(ex);
+            }
+        }
+        let sids_dev = ints(ctx, &sel_ids)?;
+        let mut wts_init = vec![0.0f32; b_cnt * 11];
+        for (i, w) in wts_init.iter_mut().enumerate() {
+            *w = 0.05 + ((i % 7) as f32) * 0.02;
+        }
+        let swts_grp = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&wts_init))?;
+        let eoff_dev = zeros(ctx, 513 * 4)?;
+        let epairs_dev = zeros(ctx, b_cnt * 10 * 4)?;
+        let act11_grp = zeros(ctx, b_cnt * 11 * 640 * 4)?;
+        let dpart_grp = zeros(ctx, b_cnt * 11 * d * 4)?;
+        let mout_grp = zeros(ctx, b_cnt * d * 4)?;
+
+        let (mut psids, mut bc, mut peoff, mut pep) =
+            (sids_dev.ptr, b_cnt as i32, eoff_dev.ptr, epairs_dev.ptr);
+        run_unfiltered(
+            ctx,
+            m,
+            "q38_moe_build_plan_b64",
+            (1, 1),
+            512,
+            &mut kargs![psids, bc, peoff, pep],
+        )?;
+
+        let (mut pgw, mut pglo, mut pghi, mut puw, mut pulo, mut puhi) =
+            (gw.ptr, glo.ptr, ghi.ptr, uw.ptr, ulo.ptr, uhi.ptr);
+        let (mut psw, mut pss, mut psb) = (sh_gu.ptr, sh_sc.ptr, sh_bi.ptr);
+        let (mut pxb, mut pswts, mut pact) = (x_b.ptr, swts_grp.ptr, act11_grp.ptr);
+        let mut up_bases = 0x7672_7672u32;
+        run_unfiltered(
+            ctx,
+            m,
+            "q38_moe_up_grouped_z24",
+            (80, 513),
+            512,
+            &mut kargs![
+                pgw, pglo, pghi, puw, pulo, puhi, up_bases, psw, pss, psb, pxb, peoff, pep, bc,
+                pswts, pact
+            ],
+        )?;
+
+        let (mut pdw, mut pdlo, mut pdhi, mut phd, mut phds, mut phdb) =
+            (dw.ptr, dlo.ptr, dhi.ptr, sh_dw.ptr, sh_dsc.ptr, sh_dbi.ptr);
+        let (mut pdpart, mut pmout) = (dpart_grp.ptr, mout_grp.ptr);
+        let mut dn_bases = 0x7672u32;
+        run_unfiltered(
+            ctx,
+            m,
+            "q38_moe_down_grouped_z24",
+            (40, 513),
+            256,
+            &mut kargs![
+                pdw, pdlo, pdhi, dn_bases, phd, phds, phdb, pact, peoff, pep, pswts, bc, pdpart
+            ],
+        )?;
+        run_unfiltered(
+            ctx,
+            m,
+            "q38_moe_combine11_batch",
+            (10, b_cnt as u32),
+            256,
+            &mut kargs![pdpart, pmout],
+        )?;
+
+        let mut got_wts = vec![0.0f32; b_cnt * 11];
+        let mut got_act = vec![0.0f32; b_cnt * 11 * 640];
+        let mut got_out = vec![0.0f32; b_cnt * d];
+        swts_grp.copy_to_host_f32(&mut got_wts)?;
+        act11_grp.copy_to_host_f32(&mut got_act)?;
+        mout_grp.copy_to_host_f32(&mut got_out)?;
+
+        for b_i in 0..b_cnt {
+            // 1) Verify `q38_moe_up_grouped_z24` (`R=7` 3-slice XOR-swizzled) matches `B = 1` solo
+            //    `q38_moe_up_swiglu11_z24` at `0-ULP` across all `11 * 640` activations + shared gate!
+            let swts_1 = DeviceBuf::from_host_bytes(
+                ctx,
+                f32_slice_bytes(&wts_init[b_i * 11..(b_i + 1) * 11]),
+            )?;
+            let act_1 = zeros(ctx, 11 * 640 * 4)?;
+            let mut px1 = x_b.ptr + (b_i * d * 4) as u64;
+            let mut ps1 = sids_dev.ptr + (b_i * 10 * 4) as u64;
+            let (mut pw1, mut pa1) = (swts_1.ptr, act_1.ptr);
+            run_unfiltered(
+                ctx,
+                m,
+                "q38_moe_up_swiglu11_z24",
+                (160, 11),
+                256,
+                &mut kargs![
+                    pgw, pglo, pghi, puw, pulo, puhi, up_bases, psw, pss, psb, px1, ps1, pw1, pa1
+                ],
+            )?;
+            let mut exp_wts = vec![0.0f32; 11];
+            let mut exp_act = vec![0.0f32; 11 * 640];
+            swts_1.copy_to_host_f32(&mut exp_wts)?;
+            act_1.copy_to_host_f32(&mut exp_act)?;
+            assert_eq!(
+                got_wts[b_i * 11 + 10].to_bits(),
+                exp_wts[10].to_bits(),
+                "Track 3 shared gate weight 0-ULP mismatch at row={b_i}"
+            );
+            for idx in 0..(11 * 640) {
+                assert_eq!(
+                    got_act[b_i * 11 * 640 + idx].to_bits(),
+                    exp_act[idx].to_bits(),
+                    "Track 3 up_grouped_z24 vs B=1 up_swiglu11_z24 0-ULP mismatch at row={b_i} idx={idx}"
+                );
+            }
+
+            // 2) Verify `q38_moe_down_grouped_z24` (`R=12` XOR-swizzled) matches `B = 1` `smem_a9`
+            //    `q38_moe_verify_grouped_z24_down81` + `q38_moe_combine11_batch` at `0-ULP`!
+            let eoff_1 = zeros(ctx, 513 * 4)?;
+            let epairs_1 = zeros(ctx, 10 * 4)?;
+            let active_1 = zeros(ctx, 11 * 4)?;
+            let dpart_1 = zeros(ctx, 11 * d * 4)?;
+            let mout_1 = zeros(ctx, d * 4)?;
+            let mut b1 = 1i32;
+            let (mut peo1, mut pep1, mut pac1, mut pdp1, mut pm1) = (
+                eoff_1.ptr,
+                epairs_1.ptr,
+                active_1.ptr,
+                dpart_1.ptr,
+                mout_1.ptr,
+            );
+            run_unfiltered(
+                ctx,
+                m,
+                "q38_moe_build_active_b8",
+                (1, 1),
+                512,
+                &mut kargs![ps1, b1, peo1, pep1, pac1],
+            )?;
+            run_unfiltered(
+                ctx,
+                m,
+                "q38_moe_verify_grouped_z24_down81",
+                (40, 11),
+                256,
+                &mut kargs![
+                    pdw, pdlo, pdhi, dn_bases, phd, phds, phdb, pa1, peo1, pep1, pac1, pw1, b1,
+                    pdp1
+                ],
+            )?;
+            run_unfiltered(
+                ctx,
+                m,
+                "q38_moe_combine11_batch",
+                (10, 1),
+                256,
+                &mut kargs![pdp1, pm1],
+            )?;
+            let mut exp_row = vec![0.0f32; d];
+            mout_1.copy_to_host_f32(&mut exp_row)?;
+            for col in 0..d {
+                assert_eq!(
+                    got_out[b_i * d + col].to_bits(),
+                    exp_row[col].to_bits(),
+                    "Track 3 down_grouped_z24 vs B=1 down81 0-ULP mismatch at row={b_i} col={col}: {} vs {}",
+                    got_out[b_i * d + col],
+                    exp_row[col]
+                );
+            }
         }
     }
 

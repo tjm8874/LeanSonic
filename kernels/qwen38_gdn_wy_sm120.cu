@@ -2,9 +2,10 @@
 // LeanSonic — Qwen3.8 Register-Cached Single-Read GDN (`B=1` & `T=2..8` 0-ULP),
 // Chunkwise-64 WY Tensor Core GDN Prefill, Wide-64 MoE Prefill, Grouped Verify
 // MoE & SM120 Occupancy-Tuned Solo Decode (`Issue #304`)
-// Algorithmic inspiration for chunkwise WY linear-attention & decode scheduling:
+// Algorithmic inspiration for chunkwise WY linear-attention, decode scheduling & spilled MoE:
 //   - Basalt (`jesdga95/basalt`, MIT)
 //   - Strata (`Niko1221/Strata`, MIT)
+//   - TensorFold (`ashhart/TensorFold`, MIT — PR #5602 by `@shantanugoel`)
 // Included at the end of `kernels/qwen38_sm120.cu` (shares `leansonic::qwen38`
 // and `q38_prefill` helpers).
 // ============================================================================
@@ -3304,6 +3305,435 @@ extern "C" __global__ __launch_bounds__(128, 3) void q38_moe_prefill_tc_z24_down
     uint32_t* y_down10_fp16) {
     q38_gdn_wy::grouped_tile64<true>(
         w, lo, hi, nullptr, nullptr, nullptr, bases, x_act10_fp16, tiles, pairs,
+        route_wts11, col_block_off, out_stride, y_down10_fp16);
+}
+
+// ----------------------------------------------------------------------------
+// Track 2 (#314): HostPinned Spilled Single-PCIe-Read Routing, Staging & K-Outer MoE
+// Inspired by TensorFold (`ashhart/TensorFold`, MIT — PR #5602 by `@shantanugoel`).
+// 1) `q38_moe_build_spilled_plan_wide` partitions active experts into:
+//    - Resident `tile64` items (VRAM hot experts + up to `max_stage` multi-tile `cnt > 64`
+//      cold experts staged once into GDDR7 scratch via `override_ptrs`), and
+//    - Spilled `R_spill = 64` items (`1 <= cnt <= 64` cold HostPinned experts, never split at 16!).
+// 2) `q38_moe_stage_spilled_experts` copies any `cnt > 64` cold expert once over PCIe into VRAM.
+// 3) `q38_moe_prefill_tc_z24_{up,down}_spilled` (`Block 128`, `3 CTAs/SM`, `16,384 B` SMEM,
+//    `64 KiB` L1) runs K-outer (`4` groups = `128` FP16s/slice) so PCIe Z24 weights are read
+//    strictly ONCE across up to `64` routed rows!
+// ----------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(512, 2) void q38_moe_build_spilled_plan_wide(
+    const int32_t* offsets,                // [513]
+    const uint64_t* src_ptr_table,         // `[3, 512]` for Mixed, or `nullptr` for pure HostPinned
+    uint64_t hot_vram_lo,
+    uint64_t hot_vram_hi,
+    int32_t max_res_tiles,
+    int32_t max_spilled_items,
+    int32_t max_stage,
+    uint64_t stage_vram_base,
+    uint64_t* override_ptrs,               // `[3, 512]` (`nullptr` if `max_stage == 0 && src_ptr_table != nullptr`)
+    int4* out_res_tiles,                   // `[max_res_tiles]`
+    int4* out_spilled_items,               // `[max_spilled_items]`
+    int32_t* out_stage_list,               // `[max(1, max_stage)]`
+    int32_t* out_counts3) {                // `[3]` = `{res_count, spilled_count, stage_count}`
+    __shared__ int32_t smem_res_hot[16];
+    __shared__ int32_t smem_res_cold[16];
+    __shared__ int32_t smem_spilled[16];
+    __shared__ int32_t smem_stage_cnt;
+
+    const int tid = threadIdx.x;           // 0..511 (`1` thread per expert!)
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    q38_gdn_wy::pdl_wait();
+    if (tid == 0) {
+        smem_stage_cnt = 0;
+    }
+    if (override_ptrs != nullptr) {
+        if (src_ptr_table != nullptr) {
+            override_ptrs[tid] = src_ptr_table[tid];
+            override_ptrs[512 + tid] = src_ptr_table[512 + tid];
+            override_ptrs[1024 + tid] = src_ptr_table[1024 + tid];
+        } else {
+            override_ptrs[tid] = 0ull;
+            override_ptrs[512 + tid] = 0ull;
+            override_ptrs[1024 + tid] = 0ull;
+        }
+    }
+    __syncthreads();
+
+    const int start = offsets[tid];
+    const int end = offsets[tid + 1];
+    const int cnt = end - start;
+
+    bool is_res = false;
+    if ((hot_vram_hi > hot_vram_lo) && (src_ptr_table != nullptr)) {
+        const uint64_t p = src_ptr_table[tid];
+        is_res = (p >= hot_vram_lo) && (p < hot_vram_hi);
+    }
+
+    if (!is_res && cnt > 64 && max_stage > 0 && override_ptrs != nullptr && out_stage_list != nullptr) {
+        const int slot = atomicAdd(&smem_stage_cnt, 1);
+        if (slot < max_stage) {
+            out_stage_list[slot] = tid;
+            const uint64_t rec_base = stage_vram_base + static_cast<uint64_t>(slot) * (3ull * 972800ull);
+            override_ptrs[tid] = rec_base;
+            override_ptrs[512 + tid] = rec_base + 972800ull;
+            override_ptrs[1024 + tid] = rec_base + 2ull * 972800ull;
+            is_res = true;
+        }
+    }
+    __syncthreads();
+
+    const int n_tiles64 = (cnt + 63) >> 6;
+    const int r_hot = (is_res && n_tiles64 > 1) ? n_tiles64 : 0;
+    const int r_cold = (is_res && n_tiles64 == 1) ? 1 : 0;
+    const int sp_cnt = (!is_res && cnt > 0) ? n_tiles64 : 0;
+
+    int rh_p = r_hot, rc_p = r_cold, sp_p = sp_cnt;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int nh = __shfl_up_sync(0xFFFFFFFFu, rh_p, off);
+        int nc = __shfl_up_sync(0xFFFFFFFFu, rc_p, off);
+        int ns = __shfl_up_sync(0xFFFFFFFFu, sp_p, off);
+        if (lane >= off) {
+            rh_p += nh;
+            rc_p += nc;
+            sp_p += ns;
+        }
+    }
+    if (lane == 31) {
+        smem_res_hot[warp_id] = rh_p;
+        smem_res_cold[warp_id] = rc_p;
+        smem_spilled[warp_id] = sp_p;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        int wh = (lane < 16) ? smem_res_hot[lane] : 0;
+        int wc = (lane < 16) ? smem_res_cold[lane] : 0;
+        int ws = (lane < 16) ? smem_spilled[lane] : 0;
+        #pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            int nh = __shfl_up_sync(0xFFFFFFFFu, wh, off);
+            int nc = __shfl_up_sync(0xFFFFFFFFu, wc, off);
+            int ns = __shfl_up_sync(0xFFFFFFFFu, ws, off);
+            if (lane >= off) {
+                wh += nh;
+                wc += nc;
+                ws += ns;
+            }
+        }
+        if (lane < 16) {
+            smem_res_hot[lane] = wh;
+            smem_res_cold[lane] = wc;
+            smem_spilled[lane] = ws;
+        }
+    }
+    __syncthreads();
+
+    const int rh_excl = ((warp_id > 0) ? smem_res_hot[warp_id - 1] : 0) + rh_p - r_hot;
+    const int rc_excl = ((warp_id > 0) ? smem_res_cold[warp_id - 1] : 0) + rc_p - r_cold;
+    const int sp_excl = ((warp_id > 0) ? smem_spilled[warp_id - 1] : 0) + sp_p - sp_cnt;
+    const int tot_rh = smem_res_hot[15];
+    const int tot_rc = smem_res_cold[15];
+    const int tot_res = tot_rh + tot_rc;
+    const int tot_sp = smem_spilled[15];
+
+    if (r_hot > 0) {
+        for (int k = 0; k < r_hot; ++k) {
+            const int s0 = start + k * 64;
+            const int s1 = (s0 + 64 < end) ? (s0 + 64) : end;
+            const int dst = rh_excl + k;
+            if (dst < max_res_tiles) {
+                out_res_tiles[dst] = make_int4(tid, s0, s1, 0);
+            }
+        }
+    } else if (r_cold == 1) {
+        const int dst = tot_rh + rc_excl;
+        if (dst < max_res_tiles) {
+            out_res_tiles[dst] = make_int4(tid, start, end, 0);
+        }
+    } else if (sp_cnt > 0) {
+        for (int k = 0; k < sp_cnt; ++k) {
+            const int s0 = start + k * 64;
+            const int c = ((end - s0) < 64) ? (end - s0) : 64;
+            const int dst = sp_excl + k;
+            if (dst < max_spilled_items) {
+                out_spilled_items[dst] = make_int4(tid, s0, c, 1);
+            }
+        }
+    }
+
+    for (int idx = tot_res + tid; idx < max_res_tiles; idx += 512) {
+        out_res_tiles[idx] = make_int4(-1, 0, 0, 0);
+    }
+
+    if (tid == 0) {
+        int stg = smem_stage_cnt;
+        if (stg > max_stage) stg = max_stage;
+        out_counts3[0] = (tot_res < max_res_tiles) ? tot_res : max_res_tiles;
+        out_counts3[1] = (tot_sp < max_spilled_items) ? tot_sp : max_spilled_items;
+        out_counts3[2] = stg;
+    }
+    q38_gdn_wy::pdl_trigger();
+}
+
+// Coalesced single-PCIe-read staging of multi-tile (`cnt > 64`) cold HostPinned experts into GDDR7 VRAM.
+// Each expert record is `3 * 972,800 B = 182,400 uint4`s (`Grid (713, max_stage)`, `Block 256`).
+extern "C" __global__ __launch_bounds__(256, 6) void q38_moe_stage_spilled_experts(
+    const uint64_t* src_ptr_table,
+    const uint4* gw_contig, const uint32_t* glo_contig, const uint32_t* ghi_contig,
+    const uint4* uw_contig, const uint32_t* ulo_contig, const uint32_t* uhi_contig,
+    const uint4* dw_contig, const uint32_t* dlo_contig, const uint32_t* dhi_contig,
+    const int32_t* stage_list,
+    const int32_t* counts3,
+    uint4* stage_vram_base) {
+    const int slot = blockIdx.y;
+    q38_gdn_wy::pdl_wait();
+    if (slot >= counts3[2]) {
+        q38_gdn_wy::pdl_trigger();
+        return;
+    }
+    const int ex = stage_list[slot];
+    const int vec_idx = blockIdx.x * 256 + threadIdx.x;
+    if (ex >= 0 && ex < q38_gdn_wy::kExp && vec_idx < 182400) {
+        const int proj = vec_idx / 60800;
+        const int off = vec_idx - proj * 60800; // 0..60799 (`0..51199` w, `51200..57599` lo, `57600..60799` hi)
+        uint4 val;
+        if (src_ptr_table != nullptr) {
+            const uint4* rec = reinterpret_cast<const uint4*>(src_ptr_table[proj * 512 + ex]);
+            val = rec[off];
+        } else {
+            const uint4* w_base = (proj == 0) ? gw_contig : ((proj == 1) ? uw_contig : dw_contig);
+            const uint4* lo_base = reinterpret_cast<const uint4*>(
+                (proj == 0) ? glo_contig : ((proj == 1) ? ulo_contig : dlo_contig));
+            const uint4* hi_base = reinterpret_cast<const uint4*>(
+                (proj == 0) ? ghi_contig : ((proj == 1) ? uhi_contig : dhi_contig));
+            if (off < 51200) {
+                val = w_base[static_cast<size_t>(ex) * 51200u + static_cast<size_t>(off)];
+            } else if (off < 57600) {
+                val = lo_base[static_cast<size_t>(ex) * 6400u + static_cast<size_t>(off - 51200)];
+            } else {
+                val = hi_base[static_cast<size_t>(ex) * 3200u + static_cast<size_t>(off - 57600)];
+            }
+        }
+        stage_vram_base[static_cast<size_t>(slot) * 182400u + static_cast<size_t>(vec_idx)] = val;
+    }
+    q38_gdn_wy::pdl_trigger();
+}
+
+namespace q38_gdn_wy {
+
+template <bool Down>
+__device__ __forceinline__ void grouped_spilled64(
+    const uint4* w,
+    const unsigned* lo,
+    const unsigned* hi,
+    const uint4* uw,
+    const unsigned* ulo,
+    const unsigned* uhi,
+    unsigned bases,
+    const unsigned* x,
+    const int4* items,
+    const int32_t* counts3,
+    const int* pairs,
+    const float* route,
+    int col_block_off,
+    int out_stride,
+    void* y_out) {
+    __shared__ __align__(16) uint2 smem_x_fp16[64][32]; // `16,384 B` exact (`3 CTAs/SM`, `64 KiB` L1!)
+
+    q38_gdn_wy::pdl_wait();
+    if (static_cast<int>(blockIdx.y) >= counts3[1]) {
+        q38_gdn_wy::pdl_trigger();
+        return;
+    }
+    const int4 item = items[blockIdx.y];
+    const int ex = item.x;
+    const int start = item.y;
+    const int count = item.z;
+    if (ex < 0 || ex >= kExp || count <= 0) {
+        q38_gdn_wy::pdl_trigger();
+        return;
+    }
+
+    const int tid = threadIdx.x;        // 0..127 (`4` warps)
+    const int lane = tid & 31;
+    const int ar = lane >> 2;
+    const int kp = lane & 3;
+    const int local_row0 = blockIdx.x * 32 + (tid >> 5) * 8;
+    const int row0 = (col_block_off + static_cast<int>(blockIdx.x)) * 32 + (tid >> 5) * 8;
+    const int weight_row = row0 + ar;
+    constexpr int groups = Down ? (kMoeFf / 32) : (kD / 32); // `20` or `80`
+    constexpr int outputs = Down ? kD : kMoeFf;
+
+    auto gate = q38_prefill::routed(w, lo, hi, ex, outputs, weight_row, bases);
+    q38_prefill::Expert up = gate;
+    if constexpr (!Down) {
+        up = q38_prefill::routed(uw, ulo, uhi, ex, kMoeFf, weight_row, bases >> 16);
+    }
+    const uint4* x4 = reinterpret_cast<const uint4*>(x);
+    uint4* smem_x4 = reinterpret_cast<uint4*>(&smem_x_fp16[0][0]);
+
+    const int n_valid = (count < 64) ? count : 64;
+    const int n_tiles = (n_valid + 15) >> 4;
+    const int padded_rows = n_tiles * 16;
+
+    float ga[4][4] = {};
+    float ua[4][4] = {};
+
+    // Outer K-slice loop (`4` groups = `128` FP16s): reads HostPinned Z24 weights over PCIe ONCE!
+    for (int base4 = 0; base4 < groups; base4 += 4) {
+        for (int idx = tid; idx < padded_rows * 16; idx += 128) {
+            const int r = idx >> 4;
+            const int c16 = idx & 15;
+            const bool valid = (r < n_valid);
+            int in_r = 0;
+            if (valid) {
+                int id = pairs[start + r];
+                int safe_id = (id < 0) ? 0 : id;
+                int tok = safe_id >> 8;
+                in_r = Down ? (tok * 10 + (safe_id & 255)) : tok;
+            }
+            const uint4* src = x4 + (valid
+                ? (static_cast<size_t>(in_r) * (groups * 4u) + static_cast<size_t>(base4 * 4 + c16))
+                : 0u);
+            q38_prefill::copy16(&smem_x4[r * 16 + (c16 ^ (r & 7))], src, valid);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+
+        const int local_g = base4 + kp;
+        const uint4 gc = reinterpret_cast<const uint4*>(gate.codes)[gate.row * groups + local_g];
+        float gs = 0.0f, gb = 0.0f;
+        load_z24_sb_pair(
+            gate.lo, gate.hi, gate.row * groups + local_g,
+            gate.bases & 255u, (gate.bases >> 8) & 255u, &gs, &gb);
+        uint4 uc = {};
+        float us = 0.0f, ub = 0.0f;
+        if constexpr (!Down) {
+            uc = reinterpret_cast<const uint4*>(up.codes)[up.row * groups + local_g];
+            load_z24_sb_pair(
+                up.lo, up.hi, up.row * groups + local_g,
+                up.bases & 255u, (up.bases >> 8) & 255u, &us, &ub);
+        }
+
+        asm volatile("cp.async.wait_all;" ::: "memory");
+        __syncthreads();
+
+        const unsigned gate_words[4] = {gc.x, gc.y, gc.z, gc.w};
+        const unsigned up_words[4] = {uc.x, uc.y, uc.z, uc.w};
+
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            float gsc = __shfl_sync(0xFFFFFFFFu, gs, l, 4);
+            float gbi = __shfl_sync(0xFFFFFFFFu, gb, l, 4);
+            float usc = __shfl_sync(0xFFFFFFFFu, us, l, 4);
+            float ubi = __shfl_sync(0xFFFFFFFFu, ub, l, 4);
+            unsigned bg[4], bu[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned gw = __shfl_sync(0xFFFFFFFFu, gate_words[j], l, 4) >> (kp * 8);
+                bg[j] = q38_prefill::half_pair(
+                    fmaf(static_cast<float>(gw & 15u), gsc, gbi),
+                    fmaf(static_cast<float>((gw >> 4) & 15u), gsc, gbi));
+                if constexpr (!Down) {
+                    unsigned uw_bits = __shfl_sync(0xFFFFFFFFu, up_words[j], l, 4) >> (kp * 8);
+                    bu[j] = q38_prefill::half_pair(
+                        fmaf(static_cast<float>(uw_bits & 15u), usc, ubi),
+                        fmaf(static_cast<float>((uw_bits >> 4) & 15u), usc, ubi));
+                }
+            }
+
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                if (nt < n_tiles) {
+                    const int ra = nt * 16 + (lane & 15);
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int c16_m = (l * 4 + h * 2 + (lane >> 4)) ^ (ra & 7);
+                        unsigned addr = static_cast<unsigned>(
+                            __cvta_generic_to_shared(&smem_x4[ra * 16 + c16_m]));
+                        unsigned a[4];
+                        asm volatile(
+                            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
+                            : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+                            : "r"(addr));
+                        q38_prefill::mma(ga[nt], a, bg[h * 2], bg[h * 2 + 1]);
+                        if constexpr (!Down) {
+                            q38_prefill::mma(ua[nt], a, bu[h * 2], bu[h * 2 + 1]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int local_feat0 = local_row0 + kp * 2;
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        if (nt < n_tiles) {
+            const int r0 = nt * 16 + ar;
+            const int id0 = (r0 < n_valid) ? pairs[start + r0] : -1;
+            const int id1 = (r0 + 8 < n_valid) ? pairs[start + r0 + 8] : -1;
+            const int ids_pair[2] = {id0, id1};
+            #pragma unroll
+            for (int r_sub = 0; r_sub < 2; ++r_sub) {
+                int id = ids_pair[r_sub];
+                if (id < 0) continue;
+                size_t tok = static_cast<size_t>(id >> 8);
+                size_t slot10 = tok * 10u + static_cast<size_t>(id & 255);
+                uint32_t* y_f16x2 = reinterpret_cast<uint32_t*>(y_out);
+                if constexpr (Down) {
+                    float w_rt = route[tok * 11u + static_cast<size_t>(id & 255)];
+                    y_f16x2[(slot10 * static_cast<size_t>(out_stride) + local_feat0) >> 1] = pack_f16x2(
+                        ga[nt][r_sub * 2 + 0] * w_rt,
+                        ga[nt][r_sub * 2 + 1] * w_rt);
+                } else {
+                    float o0 = ptx_silu(ga[nt][r_sub * 2 + 0]) * ua[nt][r_sub * 2 + 0];
+                    float o1 = ptx_silu(ga[nt][r_sub * 2 + 1]) * ua[nt][r_sub * 2 + 1];
+                    y_f16x2[(slot10 * kMoeFf + local_feat0) >> 1] = pack_f16x2(o0, o1);
+                }
+            }
+        }
+    }
+    pdl_trigger();
+}
+
+} // namespace q38_gdn_wy
+
+extern "C" __global__ __launch_bounds__(128, 5) void q38_moe_prefill_tc_z24_up_spilled(
+    const uint4* gate,
+    const unsigned* glo,
+    const unsigned* ghi,
+    const uint4* up,
+    const unsigned* ulo,
+    const unsigned* uhi,
+    unsigned bases,
+    const unsigned* x,
+    const int4* items,
+    const int32_t* counts3,
+    const int* pairs,
+    uint32_t* y_act10_fp16) {
+    q38_gdn_wy::grouped_spilled64<false>(
+        gate, glo, ghi, up, ulo, uhi, bases, x, items, counts3, pairs,
+        nullptr, 0, q38_gdn_wy::kMoeFf, y_act10_fp16);
+}
+
+extern "C" __global__ __launch_bounds__(128, 5) void q38_moe_prefill_tc_z24_down_spilled(
+    const uint4* w,
+    const unsigned* lo,
+    const unsigned* hi,
+    unsigned bases,
+    const unsigned* x_act10_fp16,
+    const int4* items,
+    const int32_t* counts3,
+    const int* pairs,
+    const float* route_wts11,
+    int32_t col_block_off,
+    int32_t out_stride,
+    uint32_t* y_down10_fp16) {
+    q38_gdn_wy::grouped_spilled64<true>(
+        w, lo, hi, nullptr, nullptr, nullptr, bases, x_act10_fp16, items, counts3, pairs,
         route_wts11, col_block_off, out_stride, y_down10_fp16);
 }
 
