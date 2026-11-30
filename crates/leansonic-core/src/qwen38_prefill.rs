@@ -194,6 +194,11 @@ impl Qwen38GpuEngine {
         )
     }
 
+    #[inline]
+    pub(super) fn use_mxfp8_dense_prefill() -> bool {
+        !std::env::var("LEANSONIC_MXFP8_PREFILL").is_ok_and(|v| v == "0")
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn quant_prefill_i8_to(
         &self,
@@ -209,7 +214,7 @@ impl Qwen38GpuEngine {
             .fns
             .gdn_wy
             .as_ref()
-            .ok_or("INT8 prefill requires gdn_wy")?;
+            .ok_or("INT8/MXFP8 prefill requires gdn_wy")?;
         let elements = tokens * cols;
         let k_groups64 = cols / 64;
         let groups64 = tokens * k_groups64;
@@ -219,13 +224,22 @@ impl Qwen38GpuEngine {
         let mut out_i8 = dst_base;
         let mut out_sc = dst_base + ((elements + 255) & !255) as u64;
         let mut args = kargs![x_f32, x_f16, g_i32, kg_i32, sc_st_i32, out_i8, out_sc];
+        let use_fp8 = Self::use_mxfp8_dense_prefill();
         self.launch_kern(
             stream,
-            gk.prefill_quant_i8,
+            if use_fp8 {
+                gk.prefill_quant_e4m3
+            } else {
+                gk.prefill_quant_i8
+            },
             ((groups64 as u32).div_ceil(16), 1),
             256,
             &mut args,
-            "q38_prefill_quant_i8",
+            if use_fp8 {
+                "q38_prefill_quant_e4m3"
+            } else {
+                "q38_prefill_quant_i8"
+            },
         )?;
         Ok((out_i8, out_sc, sc_st_i32))
     }
@@ -276,13 +290,22 @@ impl Qwen38GpuEngine {
             let mut w_i8 = packed_base;
             let mut w_sc = packed_base + ((count * cols + 255) & !255) as u64;
             let mut u_args = kargs![wp, sp, bp, grp_i32, kg_i32, w_sc_st, w_i8, w_sc];
+            let use_fp8 = Self::use_mxfp8_dense_prefill();
             self.launch_kern(
                 stream,
-                gk.prefill_unpack_w_i8,
+                if use_fp8 {
+                    gk.prefill_unpack_w_e4m3
+                } else {
+                    gk.prefill_unpack_w_i8
+                },
                 ((groups64 as u32).div_ceil(16), 1),
                 256,
                 &mut u_args,
-                "q38_prefill_unpack_w_i8",
+                if use_fp8 {
+                    "q38_prefill_unpack_w_e4m3"
+                } else {
+                    "q38_prefill_unpack_w_i8"
+                },
             )?;
 
             let (mut yp, mut zero_inj, mut nt, mut nr, mut nc, mut stride, mut post) = (
@@ -301,21 +324,37 @@ impl Qwen38GpuEngine {
             if batch >= 128 && tiles128 >= 64 {
                 self.launch_kern_smem(
                     stream,
-                    gk.prefill_i8_gemm128,
+                    if use_fp8 {
+                        gk.prefill_mxfp8_gemm128
+                    } else {
+                        gk.prefill_i8_gemm128
+                    },
                     ((count as u32).div_ceil(128), (batch as u32).div_ceil(128)),
                     512,
                     52_224,
                     &mut g_args,
-                    "q38_prefill_i8_gemm_128",
+                    if use_fp8 {
+                        "q38_prefill_mxfp8_gemm_128"
+                    } else {
+                        "q38_prefill_i8_gemm_128"
+                    },
                 )?;
             } else {
                 self.launch_kern(
                     stream,
-                    gk.prefill_i8_gemm64x128,
+                    if use_fp8 {
+                        gk.prefill_mxfp8_gemm64x128
+                    } else {
+                        gk.prefill_i8_gemm64x128
+                    },
                     ((count as u32).div_ceil(128), (batch as u32).div_ceil(64)),
                     256,
                     &mut g_args,
-                    "q38_prefill_i8_gemm_64x128",
+                    if use_fp8 {
+                        "q38_prefill_mxfp8_gemm_64x128"
+                    } else {
+                        "q38_prefill_i8_gemm_64x128"
+                    },
                 )?;
             }
         }

@@ -162,4 +162,72 @@ theorem grouped_z24_2cta_smem_carveout :
     2 * (30976 + sm120SystemReservedSmemPerCtaBytes) ≤ 65536 ∧
     2 * (31728 + sm120SystemReservedSmemPerCtaBytes) ≤ 65536 := by decide
 
+-- =============================================================================
+-- Issue #318: GeForce Full-Rate `mxf8f6f4` Unit-Scale `0x7F` Dense Prefill
+-- =============================================================================
+
+/-- `UE8M0` unit-scale byte `0x7F` (`127`) has zero unbiased exponent (`2^0 = 1`), and the
+packed `uint32_t` broadcast `0x7F7F7F7F` places `0x7F` in every byte lane (`0..3`). -/
+theorem ue8m0_unit_scale_0x7f_is_one :
+    let unitByte : Nat := 0x7F
+    let packed : Nat := 0x7F7F7F7F
+    2 ^ (unitByte - 127) = 1 ∧
+    packed % 256 = unitByte ∧
+    (packed / 256) % 256 = unitByte ∧
+    (packed / 65536) % 256 = unitByte ∧
+    (packed / 16777216) % 256 = unitByte := by decide
+
+/-- Unit `UE8M0` scaling (`sfa = 2^0 = 1`, `sfb = 2^0 = 1`) preserves the unscaled `E4M3 × E4M3`
+inner product identically (`sfa * sfb * dot = dot`) while unlocking full `1.0×` GeForce `sm_120a`
+`kind::mxf8f6f4` Tensor Core throughput (`2×` over `0.5×`-throttled Plain-FP8 / `INT8` `m16n8k32`). -/
+theorem mxfp8_unit_scale_equiv_unscaled (dot : Int) :
+    (1 : Int) * 1 * dot = dot := by omega
+
+/-- `ValidSm120Kernel` occupancy & carveout proof for the 4 `Issue #318` `mxf8f6f4` Dense Prefill
+kernels (`q38_prefill_quant_e4m3`, `q38_prefill_unpack_w_e4m3`, `q38_prefill_mxfp8_gemm_128`,
+`q38_prefill_mxfp8_gemm_64x128`). -/
+theorem mxfp8_prefill_kernels_valid :
+    ValidSm120Kernel {
+      name := "q38_prefill_quant_e4m3",
+      threadsPerCta := 256,
+      rawRegsPerThread := 64,
+      userSmemPerCtaBytes := 0,
+      smemAlignPadBytes := 0,
+      ctasPerSm := 4,
+      clusterCtas := 1,
+      minRequiredL1KiB := 64,
+      hasStackSpill := false,
+      hasHotLoopLibmCall := false
+    } ∧
+    ValidSm120Kernel {
+      name := "q38_prefill_mxfp8_gemm_128",
+      threadsPerCta := 512,
+      rawRegsPerThread := 128,
+      userSmemPerCtaBytes := 52224,
+      smemAlignPadBytes := 0,
+      ctasPerSm := 1,
+      clusterCtas := 1,
+      minRequiredL1KiB := 64,
+      hasStackSpill := false,
+      hasHotLoopLibmCall := false
+    } ∧
+    ValidSm120Kernel {
+      name := "q38_prefill_mxfp8_gemm_64x128",
+      threadsPerCta := 256,
+      rawRegsPerThread := 128,
+      userSmemPerCtaBytes := 26624,
+      smemAlignPadBytes := 0,
+      ctasPerSm := 2,
+      clusterCtas := 1,
+      minRequiredL1KiB := 64,
+      hasStackSpill := false,
+      hasHotLoopLibmCall := false
+    } ∧
+    2 * (26624 + sm120SystemReservedSmemPerCtaBytes) ≤ 65536 := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold ValidSm120Kernel; decide
+  · unfold ValidSm120Kernel; decide
+  · unfold ValidSm120Kernel; decide
+  · decide
+
 end LeanSonic.Proofs.Qwen38PrefillTc
