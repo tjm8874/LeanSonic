@@ -269,8 +269,17 @@ __device__ __forceinline__ uint32_t q38_scaled_q8_pair(uint32_t word, uint32_t s
     const uint32_t biased = lanes & 0xff7fff7fu;
     const uint32_t zero = (lanes & 0x00800080u) | 0x43004300u;
     uint32_t codes, values;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(codes) : "r"(biased), "r"(zero));
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(values) : "r"(codes), "r"(scales));
+#else
+    (void)codes;
+    const float c0 = __uint_as_float(biased << 16) - __uint_as_float(zero << 16);
+    const float c1 = __uint_as_float(biased & 0xffff0000u) - __uint_as_float(zero & 0xffff0000u);
+    const float s0 = __uint_as_float(scales << 16);
+    const float s1 = __uint_as_float(scales & 0xffff0000u);
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(values) : "f"(c0 * s0), "f"(c1 * s1));
+#endif
     return values;
 }
 

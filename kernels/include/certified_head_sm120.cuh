@@ -224,10 +224,36 @@ __device__ __forceinline__ float ch_ue4m3_to_f32(uint32_t b) {
 
 __device__ __forceinline__ uint8_t ch_f32_to_ue4m3_clamped(float x) {
     if (!(x > 0.0f)) return 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     uint16_t pair;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(pair) : "f"(x), "f"(0.0f));
     const uint32_t raw = static_cast<uint32_t>(pair & 0x7Fu);
     return static_cast<uint8_t>(raw > 0x7Eu ? 0x7Eu : raw);
+#else
+    if (x >= 448.0f) return 0x7Eu;
+    const uint32_t bits = __float_as_uint(x);
+    const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (exp < -6) {
+        // Subnormal UE4M3: step = 2^-9
+        const float scaled = x * 512.0f;
+        const uint32_t q = static_cast<uint32_t>(rintf(scaled));
+        return static_cast<uint8_t>(q > 7u ? 8u : q);
+    }
+    const uint32_t round_bit = (mant >> 19) & 1u;
+    const uint32_t sticky = (mant & 0x7FFFFu) != 0u ? 1u : 0u;
+    uint32_t m3 = mant >> 20;
+    uint32_t e4 = static_cast<uint32_t>(exp + 7);
+    if (round_bit && (sticky || (m3 & 1u))) {
+        m3 += 1u;
+        if (m3 == 8u) {
+            m3 = 0u;
+            e4 += 1u;
+        }
+    }
+    const uint32_t raw = (e4 << 3) | m3;
+    return static_cast<uint8_t>(raw > 0x7Eu ? 0x7Eu : raw);
+#endif
 }
 
 __device__ __forceinline__ float ch_e2m1_to_f32(uint32_t c) {
@@ -367,8 +393,17 @@ __device__ __forceinline__ uint32_t ch_q38_scaled_q8_pair(uint32_t word, uint32_
     const uint32_t biased = lanes & 0xff7fff7fu;
     const uint32_t zero = (lanes & 0x00800080u) | 0x43004300u;
     uint32_t codes, values;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(codes) : "r"(biased), "r"(zero));
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(values) : "r"(codes), "r"(scales));
+#else
+    (void)codes;
+    const float c0 = __uint_as_float(biased << 16) - __uint_as_float(zero << 16);
+    const float c1 = __uint_as_float(biased & 0xffff0000u) - __uint_as_float(zero & 0xffff0000u);
+    const float s0 = __uint_as_float(scales << 16);
+    const float s1 = __uint_as_float(scales & 0xffff0000u);
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(values) : "f"(c0 * s0), "f"(c1 * s1));
+#endif
     return values;
 }
 
