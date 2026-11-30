@@ -314,7 +314,7 @@ impl Qwen38GpuEngine {
             }
         }
         // Sort cold experts by descending routed rows: heavy experts -> Async DMA GPU, light experts -> CPU AVX!
-        cold_active.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+        cold_active.sort_unstable_by_key(|a| std::cmp::Reverse(a.2 - a.1));
         let n_cold = cold_active.len();
         let n_cpu = ((n_cold as f64) * ws.cpu_share).round() as usize;
         let n_cpu = n_cpu.min(n_cold);

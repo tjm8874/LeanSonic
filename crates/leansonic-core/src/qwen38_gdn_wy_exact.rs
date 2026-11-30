@@ -1992,8 +1992,10 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             let mut gpu_xsum_b = vec![0u8; b * g_up * 4];
             d_x_sum.copy_to_host_bytes(&mut gpu_xsum_b)?;
             let gpu_xsum: Vec<i32> = gpu_xsum_b
-                .chunks_exact(4)
-                .map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_ne_bytes(*c))
                 .collect();
 
             let mut cpu_xi8 = vec![0i8; b * d];
@@ -2149,8 +2151,10 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 let mut gpu_dpart_b = vec![0u8; b * 10 * d * 2];
                 d_dpart10.copy_to_host_bytes(&mut gpu_dpart_b)?;
                 let gpu_dpart: Vec<u16> = gpu_dpart_b
-                    .chunks_exact(2)
-                    .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_ne_bytes(*c))
                     .collect();
 
                 let jobs = [

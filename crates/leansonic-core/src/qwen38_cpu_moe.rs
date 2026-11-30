@@ -228,6 +228,10 @@ pub fn dot_g32_scalar(w16: &[u8], a32: &[i8]) -> i32 {
 
 /// AVX2+FMA `0-ULP` Group-32 `u4 × i8 → i32` dot product
 /// (zero `i16` overflow proved in `CpuAvxMoe.lean::avx2_maddubs_no_i16_overflow`).
+///
+/// # Safety
+/// Caller must ensure `avx2` is supported on the current CPU, `w16` is valid for reading 16 bytes,
+/// and `a32` is valid for reading 32 `i8` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -254,6 +258,10 @@ pub unsafe fn dot_g32_avx2(w16: *const u8, a32: *const i8) -> i32 {
 
 /// AVX-512 VNNI `0-ULP` dual Group-32 (`64`-element) `u4 × i8 → (i32, i32)` dot product
 /// via single `_mm512_dpbusd_epi32` (exact equivalence proved in `CpuAvxMoe.lean::four_way_dot_0ulp_eq`).
+///
+/// # Safety
+/// Caller must ensure `avx512f`, `avx512bw`, `avx512vl`, and `avx512vnni` are supported on the
+/// current CPU, `w32` is valid for reading 32 bytes, and `a64` is valid for reading 64 `i8` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 #[inline]
@@ -392,7 +400,7 @@ unsafe fn z24_proj_rows_avx2(
                     1,
                 );
                 let (sw, bw) = z24_decode_sc_bi(*lo16_base.add(gi), *hi8_base.add(gi), sc_b, bi_b);
-                for b in 0..blk {
+                for (b, acc_b) in acc.iter_mut().enumerate().take(blk) {
                     let ri = r0 + b;
                     let a_i8 =
                         _mm256_loadu_si256(x_i8_rows[ri].as_ptr().add(g * 32) as *const __m256i);
@@ -405,8 +413,8 @@ unsafe fn z24_proj_rows_avx2(
                     let d = _mm_cvtsi128_si32(_mm_add_epi32(sum2, _mm_shuffle_epi32(sum2, 0xB1)));
                     let sa = *x_sc_rows[ri].get_unchecked(g);
                     let sum_a = *x_sum_rows[ri].get_unchecked(g);
-                    let a0 = (d as f32).mul_add(sw * sa, acc[b]);
-                    acc[b] = (sum_a as f32).mul_add(bw * sa, a0);
+                    let a0 = (d as f32).mul_add(sw * sa, *acc_b);
+                    *acc_b = (sum_a as f32).mul_add(bw * sa, a0);
                 }
             }
             for b in 0..blk {
@@ -464,7 +472,7 @@ unsafe fn z24_proj_rows_avx512(
                     z24_decode_sc_bi(*lo16_base.add(gi0), *hi8_base.add(gi0), sc_b, bi_b);
                 let (sw1, bw1) =
                     z24_decode_sc_bi(*lo16_base.add(gi1), *hi8_base.add(gi1), sc_b, bi_b);
-                for b in 0..blk {
+                for (b, acc_b) in acc.iter_mut().enumerate().take(blk) {
                     let ri = r0 + b;
                     let a_i8 =
                         _mm512_loadu_si512(x_i8_rows[ri].as_ptr().add(g * 32) as *const __m512i);
@@ -473,12 +481,12 @@ unsafe fn z24_proj_rows_avx512(
                     let d1 = hsum256(_mm512_extracti64x4_epi64(acc512, 1));
                     let sa0 = *x_sc_rows[ri].get_unchecked(g);
                     let sum0 = *x_sum_rows[ri].get_unchecked(g);
-                    let a0 = (d0 as f32).mul_add(sw0 * sa0, acc[b]);
+                    let a0 = (d0 as f32).mul_add(sw0 * sa0, *acc_b);
                     let a1 = (sum0 as f32).mul_add(bw0 * sa0, a0);
                     let sa1 = *x_sc_rows[ri].get_unchecked(g + 1);
                     let sum1 = *x_sum_rows[ri].get_unchecked(g + 1);
                     let a2 = (d1 as f32).mul_add(sw1 * sa1, a1);
-                    acc[b] = (sum1 as f32).mul_add(bw1 * sa1, a2);
+                    *acc_b = (sum1 as f32).mul_add(bw1 * sa1, a2);
                 }
                 g += 2;
             }
@@ -587,7 +595,10 @@ pub fn run_cpu_experts_parallel_0ulp(
 
                         {
                             let mut g_slices: Vec<&mut [f32]> = gate_buf[..blk * Q38_MOE_FF]
-                                .chunks_exact_mut(Q38_MOE_FF)
+                                .as_chunks_mut::<Q38_MOE_FF>()
+                                .0
+                                .iter_mut()
+                                .map(|c| c.as_mut_slice())
                                 .collect();
                             z24_proj_rows_0ulp(
                                 tier,
@@ -604,7 +615,10 @@ pub fn run_cpu_experts_parallel_0ulp(
                         }
                         {
                             let mut u_slices: Vec<&mut [f32]> = up_buf[..blk * Q38_MOE_FF]
-                                .chunks_exact_mut(Q38_MOE_FF)
+                                .as_chunks_mut::<Q38_MOE_FF>()
+                                .0
+                                .iter_mut()
+                                .map(|c| c.as_mut_slice())
                                 .collect();
                             z24_proj_rows_0ulp(
                                 tier,
@@ -644,8 +658,12 @@ pub fn run_cpu_experts_parallel_0ulp(
                         }
 
                         {
-                            let mut d_slices: Vec<&mut [f32]> =
-                                dn_buf[..blk * Q38_D].chunks_exact_mut(Q38_D).collect();
+                            let mut d_slices: Vec<&mut [f32]> = dn_buf[..blk * Q38_D]
+                                .as_chunks_mut::<Q38_D>()
+                                .0
+                                .iter_mut()
+                                .map(|c| c.as_mut_slice())
+                                .collect();
                             z24_proj_rows_0ulp(
                                 tier,
                                 down_rec,
