@@ -227,10 +227,30 @@ leansonic multiseq --weights "$INKLING_DIR" --tokens synth:256 --seqs 16 --gen 6
 
 # 短文と16K入力の検索を検証し、先読みの有無で生成トークンIDが一致するかを確認（Inkling は K=7、Qwen3.8 は K=1）
 leansonic canary --weights "$MODEL_DIR"
-leansonic canary --weights "$INKLING_DIR" --long   # 128K ("MARSH-527" / "CORAL-841") 長文脈検索も実行
+leansonic canary --weights "$INKLING_DIR" --robust70k  # 72K 非崩壊 ＋ 72K spec7 0-ULP ＋ 8-gram ループ検知 (#363)
+leansonic canary --weights "$INKLING_DIR" --long       # 128K ("MARSH-527" / "CORAL-841") 長文脈検索も実行
 
 # BF16 参照ロジットに対する 100チャンク KL情報量（KLD）・Perplexity 品質監査
 leansonic eval-kld --weights "$MODEL_DIR" --ref "$REF_KLD"
+```
+
+#### Official BF16 / Orcarouter BF16 から FLIST `Inkling-2-Mini`（`13 GB`・16 GB ゼロスピル）を生成する方法
+
+未量子化の **BF16** `Inkling-2-Mini`（公式 BF16 または `orcarouter/Inkling-2-Mini-abliterated`、`53.49 GB`）を、外部依存ゼロの `leansonic quantize-flist` で決定的 SHA-256 付きの単一 **`13 GB` FLIST `3.0 bpw`** パックへ変換できます（MoE `8.65 GiB` ＋ 無改変の `422` 本 `model.visual.*` Vision テンソル `607 MiB` を内包し、`RTX 5070 Ti 16GB` / `RTX 5060 Ti 16GB eGPU` で **24/24 層ゼロスピル**・空き VRAM `4.4〜5.0 GiB`）：
+
+```bash
+# 1. 未量子化の BF16 チェックポイントを取得（※事前量子化済みの 19 GB NVFP4 版は不可）
+hf download orcarouter/Inkling-2-Mini-abliterated --local-dir ./Inkling-2-Mini-BF16
+
+# 2. BF16 -> 3.0 bpw FLIST 単一パックへ変換（CPU で約 18 分・決定的 SHA-256）
+leansonic quantize-flist \
+  --input  ./Inkling-2-Mini-BF16 \
+  --output ./inkling2-flist-3.0bpw \
+  --bpw 3.0 --beam 8
+
+# 3. そのまま推論実行（FLIST v1 自動検出）＆ 72K〜128K 非崩壊検証
+leansonic --weights ./inkling2-flist-3.0bpw -p "日本の首都はどこですか？" -n 64
+leansonic canary --weights ./inkling2-flist-3.0bpw --robust70k
 ```
 
 短文テストの結果には、実際に指定した先読みの長さ（`spec_k`）と、生成トークンIDがすべて一致したか（`spec_token_ids_match`）を記録します。照合を省略した場合はどちらも `null` です。従来の `spec7_0ulp` にも同じ照合結果が入ります。
@@ -280,6 +300,7 @@ python3 ci/check_lean_axioms.py
 - **`v1.0.0`（正式版 GA — `Qwen3.8-Flash-Next` & `Inkling-2-Mini` 統合完成）**: [日本語](./docs/releases/v1.0.0_report.ja.md) | [English](./docs/releases/v1.0.0_report.md) — `106 GB` `Qwen3.8-Flash-Next` 完全対応（`48/48` `Z24` VRAM 常駐・`7.9 秒` 起動・`504.4 tok/s` Prefill・`179.6〜200.8 tok/s` VRAM 常駐 `MTP` `--spec 1`・`PRO 4500` `CalibratedMixed` `68.7 tok/s`・Lean 4 `212` 定理）
 - **`v1.1.0`（自律改善バッチ統合版 — `Qwen3.8` 品質・MTP・Engram ＆ `Inkling` 無損失パック強化）**: [日本語](./docs/releases/v1.1.0_report.ja.md) | [English](./docs/releases/v1.1.0_report.md) — 新規 `20` PR 統合：Folded RMSNorm 補正（KL `-55.6%`・コード MTP 受理率 `93.9%` `191.1〜201.9 tok/s`）・Dense `Q8/Q4`（KL `0.02293`）・`Resident Engram`（`2.06 秒` 常駐）・`16K` 動的 `Mixed` KV 退避・`Inkling` Stage-Major Prefill（`+10.3〜11.5%`）・Lean 4 `223` 定理
 - **`v1.2.0`（Wide Tensor Core Prefill・WY GDN・`INT8` QSA・ハイブリッド `--spec auto` 統合版）**: [日本語](./docs/releases/v1.2.0_report.ja.md) | [English](./docs/releases/v1.2.0_report.md) — 新規 `12` PR 統合：`Qwen3.8` Prefill `16.8×` 高速化（`@4K` `8,489 tok/s`・`@16K` `8,050 tok/s`）・Solo Decode `175.0 tok/s`（`r32` GDN + `INT8` QSA Radix Top-512）・`--spec auto`（`SuffixDrafter` + `DraftPolicy` + Pinned MTP Hot-Expert キャッシュ + `3,400+ tok/s` Spec Prefill）・GPU `Q38TILE4` Engram ＆ Lean 4 `261` 定理
+- **`v1.7.1`（FLIST `Inkling-2-Mini` 生成ガイド・72K〜128K 非崩壊実証 `#363` ＆ Blackwell 4 カードベンチマーク）**: [日本語](./docs/releases/v1.7.1_report.ja.md) | [English](./docs/releases/v1.7.1_report.md) — Official/Orcarouter BF16 → `13 GB` FLIST `3.0 bpw` 生成手順、`flist_moe_grouped_i8_dp4a`（Prefill `+73%`）、`leansonic canary --robust70k`（`8-gram` ループ検知 ＋ **`72K` 上での `spec7_0ulp: true`**）、**`RTX 5070 Ti 16GB` @ `72K` ゼロスピル（`11.58 GiB`, `2/2 PASS`）**、**`128K` `FP16` KV（`15.41 GiB`, `2/2 PASS`）**、英語インフォグラフィック 2 枚（[非崩壊実証](./docs/releases/assets/v1.7.1_robustness_infographic.jpg) / [4 カードベンチ](./docs/releases/assets/v1.7.1_4gpu_flist_bench.jpg)）。
 - **`v1.7.0`（FLIST 量子化 `#342`：16 GB Blackwell VRAM で `Inkling-2-Mini` 全 24/24 層ゼロスピル常駐）**: [日本語](./docs/releases/v1.7.0_report.ja.md) | [English](./docs/releases/v1.7.0_report.md) — `#342` 単独リリース（Lean 4 `396` 定理, `+8`）：`FWHT-128` × LDLQ × Weyl 黄金角（`0x61C88647u`）16-bit Open-Start `INT8` トレリス × Shifter（`span <= 3`、`s32` 非オーバーフロー証明）＋ `0.5 bpw` 混合ビット配分（`leansonic quantize-flist`、`53.49 GB` BF16 → `13 GB` / MoE `8.65 GiB`, SNR `15.674 dB`, `mean_kld = 0.1201`）＋ Blackwell `sm_120a` `dp4a` 5 カーネル（`STACK: 0`, `SMEM <= 4,480 B`, `6 CTAs/SM`）。**RTX 5070 Ti 16GB**（`10.58 GiB` / `91.8 tok/s`）＆ **RTX 5060 Ti 16GB Gen4×4 eGPU**（`10.49 GiB` / `47.8 tok/s`）で **24/24 層ゼロスピル**（公式 NVFP4 比 VRAM **`-31.4〜-32.6%`**）・全 4 GPU `spec7_0ulp: true` 実証。
 - **`v1.6.0`（7 Issue 総括：ゼロバッファ Shortlist 棄却・DFlash 2 GQA `4×8`・マルチスロット本番配信）**: [日本語](./docs/releases/v1.6.0_report.ja.md) | [English](./docs/releases/v1.6.0_report.md) — `5` PR 統合（Lean 4 `388` 定理, `+18`、`#354`, `#352`, `#348`, `#326`, `#347`, `#317`, `#322` クローズ）。
 - **`v1.5.0`（5 経路 `0-ULP` ハイブリッド Spilled MoE Decode・GeForce フルレート `mxf8f6f4` `0x7F` Prefill・4 行 CPU `AVX-VNNI`）**: [日本語](./docs/releases/v1.5.0_report.ja.md) | [English](./docs/releases/v1.5.0_report.md) — `5` PR 統合（Lean 4 `370` 定理, `+12`）。
