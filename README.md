@@ -268,10 +268,30 @@ leansonic multiseq --weights "$INKLING_DIR" --tokens synth:256 --seqs 16 --gen 6
 
 # Check Tokyo, 16K retrieval and greedy token IDs with drafting (Inkling K=7, Qwen3.8 K=1)
 leansonic canary --weights "$MODEL_DIR"
-leansonic canary --weights "$INKLING_DIR" --long   # Adds 128K ("MARSH-527" / "CORAL-841") retrieval gate
+leansonic canary --weights "$INKLING_DIR" --robust70k  # 72K non-collapse + 72K spec7 0-ULP + 8-gram loop guard (#363)
+leansonic canary --weights "$INKLING_DIR" --long       # Adds 128K ("MARSH-527" / "CORAL-841") retrieval gate
 
 # Teacher-forced 100-chunk KL-divergence & Perplexity audit against BF16 reference
 leansonic eval-kld --weights "$MODEL_DIR" --ref "$REF_KLD"
+```
+
+#### Generating FLIST `Inkling-2-Mini` (`13 GB`, 24/24 Zero-Spill in 16 GB VRAM) from Official BF16 / Orcarouter BF16
+
+Convert any original unquantized **BF16** `Inkling-2-Mini` checkpoint (Official BF16 or `orcarouter/Inkling-2-Mini-abliterated`, `53.49 GB`) into a deterministic single-file **`13 GB` FLIST `3.0 bpw`** pack (`8.65 GiB` MoE + `422` untouched `model.visual.*` vision tensors = `607 MiB`; fits **24/24 Zero-Spill** on `RTX 5070 Ti 16GB` & `RTX 5060 Ti 16GB eGPU` with `4.4–5.0 GiB` free VRAM):
+
+```bash
+# 1. Download an unquantized BF16 checkpoint (do NOT pass the pre-quantized 19 GB NVFP4 pack)
+hf download orcarouter/Inkling-2-Mini-abliterated --local-dir ./Inkling-2-Mini-BF16
+
+# 2. Convert BF16 -> 3.0 bpw FLIST single-file pack (~18 min on CPU, deterministic SHA-256)
+leansonic quantize-flist \
+  --input  ./Inkling-2-Mini-BF16 \
+  --output ./inkling2-flist-3.0bpw \
+  --bpw 3.0 --beam 8
+
+# 3. Run immediately (auto-detects FLIST v1) & verify 72K–128K zero-collapse
+leansonic --weights ./inkling2-flist-3.0bpw -p "What is the capital of Japan?" -n 64
+leansonic canary --weights ./inkling2-flist-3.0bpw --robust70k
 ```
 
 The short canary reports the tested draft depth in `spec_k` and exact greedy token-ID agreement in `spec_token_ids_match`. Both are null if the check was skipped. The legacy `spec7_0ulp` field mirrors the token-ID result.
@@ -321,6 +341,7 @@ Detailed engineering & hardware verification reports are published in **both Eng
 - **`v1.0.0` (General Availability — `Qwen3.8-Flash-Next` & `Inkling-2-Mini`)**: [English](./docs/releases/v1.0.0_report.md) | [日本語](./docs/releases/v1.0.0_report.ja.md) — Full `106 GB` `Qwen3.8-Flash-Next` (`48/48` `Z24` VRAM, `7.9s` Load, `504.4 tok/s` Batched Prefill, `179.6–200.8 tok/s` Full-VRAM `MTP` `--spec 1`, `68.7 tok/s` `PRO 4500` `CalibratedMixed`, `212` Lean 4 Theorems)
 - **`v1.1.0` (Autonomous Batch Optimization — `Qwen3.8` Quality/MTP/Engram & `Inkling` Pack Polish)**: [English](./docs/releases/v1.1.0_report.md) | [日本語](./docs/releases/v1.1.0_report.ja.md) — 20-PR Integration: Folded RMSNorm Fix (`KL -55.6%`, `93.9%` Code MTP Acceptance `191.1–201.9 tok/s`), Native Dense `Q8/Q4` (`KL 0.02293`), `Resident Engram` (`2.06s`), `16K` Elastic `Mixed` KV, Stage-Major `Inkling` Prefill (`+10.3–11.5%`) & `223` Lean 4 Theorems
 - **`v1.2.0` (Wide Tensor Core Prefill, WY GDN, `INT8` QSA & Hybrid `--spec auto`)**: [English](./docs/releases/v1.2.0_report.md) | [日本語](./docs/releases/v1.2.0_report.ja.md) — 12-PR Integration: `16.8×` `Qwen3.8` Prefill (`8,489 tok/s` `@4K`, `8,050 tok/s` `@16K`), `175.0 tok/s` Solo Decode (`r32` GDN + `INT8` QSA Radix Top-512), `--spec auto` (`SuffixDrafter` + `DraftPolicy` + Pinned MTP Hot-Expert Cache + `3,400+ tok/s` Spec Prefill), GPU `Q38TILE4` Engram & `261` Lean 4 Theorems
+- **`v1.7.1` (FLIST `Inkling-2-Mini` Conversion Guide, 72K–128K Zero-Collapse Proof `#363` & 4-Card Blackwell Benchmark)**: [English](./docs/releases/v1.7.1_report.md) | [日本語](./docs/releases/v1.7.1_report.ja.md) — Step-by-step Official/Orcarouter BF16 → `13 GB` FLIST `3.0 bpw` guide, `flist_moe_grouped_i8_dp4a` (`+73%` Prefill), `leansonic canary --robust70k` (`8-gram` loop guard + **`spec7_0ulp: true` AT `72K`**), **16 GB `RTX 5070 Ti` @ `72K` Zero-Spill (`11.58 GiB`, `2/2 PASS`)**, **`128K` `FP16` KV (`15.41 GiB`, `2/2 PASS`)**, and dual English infographics ([Zero-Collapse](./docs/releases/assets/v1.7.1_robustness_infographic.jpg) & [4-Card Benchmark](./docs/releases/assets/v1.7.1_4gpu_flist_bench.jpg)).
 - **`v1.7.0` (FLIST Quantization `#342`: 24/24 Zero-Spill `Inkling-2-Mini` in 16 GB Blackwell VRAM)**: [English](./docs/releases/v1.7.0_report.md) | [日本語](./docs/releases/v1.7.0_report.ja.md) — Dedicated single-issue release (`396` Lean 4 Theorems, `+8`, closes `#342`): Clean-room `FWHT-128` × LDLQ × Weyl golden-angle (`0x61C88647u`) 16-bit Open-Start `INT8`-codebook trellis × Shifter (`span <= 3`, proved `s32` overflow-free) + `0.5 bpw` Data-Free MoE Heat Ranking (`leansonic quantize-flist`, `53.49 GB` BF16 → `13 GB` / `8.65 GiB` MoE, `15.674 dB` SNR, `mean_kld = 0.1201`) + 5 Blackwell `sm_120a` `dp4a` kernels (`STACK: 0`, `<= 4,480 B` SMEM, `6 CTAs/SM`). Verified **24/24 Zero-Spill** on **RTX 5070 Ti 16GB** (`10.58 GiB` / `91.8 tok/s`) and **RTX 5060 Ti 16GB Gen4×4 eGPU** (`10.49 GiB` / `47.8 tok/s`), cutting VRAM by **`-31.4% to -32.6%`** vs Official NVFP4 with `spec7_0ulp: true` across all 4 Blackwell GPUs.
 - **`v1.6.0` (7-Issue Sweep: Zero-Buffer Shortlist Rejection, DFlash 2 GQA `4×8` & Production Multi-Slot Serving)**: [English](./docs/releases/v1.6.0_report.md) | [日本語](./docs/releases/v1.6.0_report.ja.md) — 5-PR Integration (`388` Lean 4 Theorems, `+18`, closes `#354`, `#352`, `#348`, `#326`, `#347`, `#317`, `#322`): Zero-Buffer Single-Pass Shortlist Leviathan Rejection + 64-bit `__clzll` Gumbel-Max ($e^{-44}$) + `C = 16..64` `BatchDFlash2` (`#317`), DFlash 2 GQA `4×8` Fused Window Attention (32× fewer KV ring reads) + Single-Barrier Top-16 (`17→1`) + `<= 16 KiB` SMEM 4-Row ILP `0-ULP` Router Sweep (`#322`), Chunked Prefill Decode Yielding (`#326`), MoE Coupon-Collector Adaptive Spec Allocation (`#347`), OpenAI SSE `stream_options` + Cancel-Safe Prefix + Agentic Guards (`#352`, `#348`), and Inter-Layer L3 `pool-warm` Prefetch (`#354`).
 - **`v1.5.0` (5-Way `0-ULP` Hybrid Spilled MoE Decode, GeForce Full-Rate `mxf8f6f4` `0x7F` Prefill, 4-Row CPU `AVX-VNNI` & Serving Hardening)**: [English](./docs/releases/v1.5.0_report.md) | [日本語](./docs/releases/v1.5.0_report.ja.md) — 5-PR Integration (`370` Lean 4 Theorems, `+12`): 5-Way `0-ULP` (`AVX-512 VNNI == AVX-VNNI == AVX2+FMA == Scalar == Blackwell dp4a`) Hybrid Spilled Decode (`RTX PRO 4500`: `47.7 → 68.8 tok/s` **`1.44×`**; `RTX 5070 Ti`: `17.8 → 34.6 tok/s` **`1.94×`**; `RTX 5060 Ti eGPU`: `7.1 → 24.5 tok/s` **`3.45×`**), GeForce Full-Rate `mxf8f6f4` Unit-Scale `0x7F` Dense Prefill (`RTX 5070 Ti @2K`: **`1,467.9 tok/s` `+18.7%`**; `RTX 5060 Ti eGPU @2K`: **`621.4 tok/s` `+19.8%`**; 128K Canary `2/2 PASS`), 4-Row CPU Blocking + VEX `AVX-VNNI`, and `InklingChannelDecoder` hardening (`#333`).
