@@ -106,6 +106,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   Top-3 predicted cold-expert prefetching with `4 KiB`-granularity Doorbell immediate abort
 - **Academic background:** ProMoE / Pre-gated MoE / MoE-Infinity / SP-MoE
 
+## Issues #352 & #348 (OpenAI SSE `stream_options`, Cancel Checkpoint, Reasoning Budget & `tool_choice: "none"`)
+
+- **Frankengine (`Alexintosh/Frankengine`, Apache-2.0 — Issue `#4`):**
+  OpenAI SSE `stream_options` (`include_usage` / `continuous_usage_stats`) accurate token accounting under multi-token speculative chunks
+- **Basalt (`jesdga95/basalt`, MIT License — PR `#1020`, PR `#443`):**
+  cancel-safe partial Prefill checkpoint retention into `IdleCached` Sticky Slots (`#1020`) and graceful reasoning-budget closing to suppress runaway tool calls (`#443`)
+- **Strata (`Niko1221/Strata`, MIT License — PR `#7546`):**
+  prefix-cache-preserving `tool_choice: "none"` by keeping `tools` in the prompt and masking tool-call opener tokens at sampling/argmax
+
 ## Where the ideas landed in LeanSonic
 
 | LeanSonic component | Inspired by | Status |

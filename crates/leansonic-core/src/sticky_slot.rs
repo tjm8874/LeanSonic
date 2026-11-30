@@ -158,6 +158,28 @@ impl StickySlotTable {
         debug_assert!(slot_id < self.slots.len());
         self.slots[slot_id] = StickySlotState::Free;
     }
+
+    /// Issue #352 Track 2: Cancel-safe partial Prefill checkpoint publication.
+    /// When a long-context Prefill is cancelled after `completed_chunks` full chunks of size
+    /// `chunk_size`, safely truncates `prompt_tokens` to `min(completed_chunks * chunk_size, prompt.len())`
+    /// and publishes `IdleCached` so a subsequent retry reuses all completed chunks (`0` wasted work!).
+    pub fn release_cancelled_prefix_checkpoint(
+        &mut self,
+        slot_id: usize,
+        prompt_tokens: &[u32],
+        completed_chunks: usize,
+        chunk_size: usize,
+    ) -> usize {
+        let committed_len = completed_chunks
+            .saturating_mul(chunk_size)
+            .min(prompt_tokens.len());
+        if committed_len == 0 {
+            self.release_free(slot_id);
+        } else {
+            self.release_cached(slot_id, prompt_tokens[..committed_len].to_vec());
+        }
+        committed_len
+    }
 }
 
 #[cfg(test)]
@@ -208,5 +230,23 @@ mod tests {
         assert_eq!(exact_same.reuse_len, 0);
         // Evicted LRU slot s0 (`last_used = 1 < 2`)
         assert_eq!(exact_same.slot_id, s0.slot_id);
+    }
+
+    #[test]
+    fn cancelled_long_prefill_preserves_completed_chunks_for_retry() {
+        let mut tbl = StickySlotTable::new(2);
+        let prompt: Vec<u32> = (1..=5000).collect();
+        let acq1 = tbl.acquire(&prompt).unwrap();
+        assert_eq!(acq1.reuse_len, 0);
+        let committed = tbl.release_cancelled_prefix_checkpoint(acq1.slot_id, &prompt, 2, 2048);
+        assert_eq!(committed, 4096);
+
+        let acq2 = tbl.acquire(&prompt).unwrap();
+        assert_eq!(acq2.slot_id, acq1.slot_id);
+        assert_eq!(acq2.reuse_len, 4096);
+
+        let committed0 = tbl.release_cancelled_prefix_checkpoint(acq2.slot_id, &prompt, 0, 2048);
+        assert_eq!(committed0, 0);
+        assert_eq!(tbl.counts(), (2, 0, 0));
     }
 }

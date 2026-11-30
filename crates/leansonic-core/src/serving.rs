@@ -92,6 +92,7 @@ pub enum SseFrameKind {
     RoleHeader,
     ContentDelta,
     FinishChunk(FinishReason),
+    UsageChunk,
     DoneSentinel,
 }
 
@@ -122,6 +123,9 @@ impl SseProtocolGuard {
                 SseAutomatonState::StreamingDeltas
             }
             (SseAutomatonState::StreamingDeltas, SseFrameKind::FinishChunk(_)) => {
+                SseAutomatonState::AwaitingDone
+            }
+            (SseAutomatonState::AwaitingDone, SseFrameKind::UsageChunk) => {
                 SseAutomatonState::AwaitingDone
             }
             (SseAutomatonState::AwaitingDone, SseFrameKind::DoneSentinel) => {
@@ -155,6 +159,80 @@ impl OpenAiUsage {
     }
 }
 
+/// OpenAI `tool_choice` directive (`Issue #348`): `None` preserves the `tools` prompt prefix
+/// for 100% Sticky-Slot Prefix Cache retention while masking tool-call opener tokens at argmax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+}
+
+/// Deterministic `0-ULP` (`spec 0 == spec K`) reasoning-budget guard (`Issue #348`).
+/// Tracks thinking tokens emitted and gracefully triggers closing transition at exact `budget`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReasoningBudgetGuard {
+    budget: Option<usize>,
+    emitted: usize,
+    closed: bool,
+}
+
+impl ReasoningBudgetGuard {
+    pub fn new(budget: Option<usize>) -> Self {
+        Self {
+            budget,
+            emitted: 0,
+            closed: false,
+        }
+    }
+
+    /// Returns how many thinking tokens from a speculative batch of size `batch_len` may be
+    /// accepted before hitting `budget`, and whether a graceful close must be injected immediately.
+    pub fn accept_thinking_batch(&mut self, batch_len: usize) -> (usize, bool) {
+        let Some(limit) = self.budget else {
+            self.emitted = self.emitted.saturating_add(batch_len);
+            return (batch_len, false);
+        };
+        if self.closed {
+            return (0, false);
+        }
+        let rem = limit.saturating_sub(self.emitted);
+        let take = batch_len.min(rem);
+        self.emitted += take;
+        if self.emitted >= limit {
+            self.closed = true;
+            (take, true)
+        } else {
+            (take, false)
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn emitted_thinking_tokens(&self) -> usize {
+        self.emitted
+    }
+}
+
+/// Mask model-specific tool-call opener token IDs to `-inf` when `tool_choice == Some(ToolChoice::None)`,
+/// suppressing tool invocations without stripping `tools` from the cached prompt prefix (`Issue #348`).
+pub fn mask_logits_for_tool_choice_none(
+    logits: &mut [f32],
+    tool_choice: Option<ToolChoice>,
+    opener_token_ids: &[usize],
+) {
+    if tool_choice != Some(ToolChoice::None) {
+        return;
+    }
+    for &tid in opener_token_ids {
+        if tid < logits.len() {
+            logits[tid] = f32::NEG_INFINITY;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GenerationRequest {
     pub model: String,
@@ -162,6 +240,10 @@ pub struct GenerationRequest {
     pub max_tokens: usize,
     pub stream: bool,
     pub reasoning_effort: Option<String>,
+    pub include_usage: bool,
+    pub continuous_usage_stats: bool,
+    pub reasoning_budget_tokens: Option<usize>,
+    pub tool_choice: Option<ToolChoice>,
 }
 
 #[derive(Debug, Clone)]
@@ -510,6 +592,24 @@ pub fn parse_openai_generation_request(
         Some(false) => Some("none".to_string()),
         _ => extract_json_string(body, "reasoning_effort"),
     };
+    let (include_usage, continuous_usage_stats) =
+        if let Some(so_pos) = find_json_key_value_start(body, "stream_options") {
+            let so_slice = &body[so_pos..];
+            let inc = extract_json_bool(so_slice, "include_usage").unwrap_or(false);
+            let cont = extract_json_bool(so_slice, "continuous_usage_stats").unwrap_or(false);
+            (inc || cont, cont)
+        } else {
+            (false, false)
+        };
+    let reasoning_budget_tokens = extract_json_usize(body, "reasoning_budget_tokens");
+    let tool_choice = extract_json_string(body, "tool_choice").and_then(|s| {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(ToolChoice::None),
+            "auto" => Some(ToolChoice::Auto),
+            "required" => Some(ToolChoice::Required),
+            _ => None,
+        }
+    });
 
     if let Some(raw_prompt) = extract_json_string(body, "prompt") {
         return Ok(GenerationRequest {
@@ -518,6 +618,10 @@ pub fn parse_openai_generation_request(
             max_tokens,
             stream,
             reasoning_effort,
+            include_usage,
+            continuous_usage_stats,
+            reasoning_budget_tokens,
+            tool_choice,
         });
     }
 
@@ -552,6 +656,10 @@ pub fn parse_openai_generation_request(
         max_tokens,
         stream,
         reasoning_effort,
+        include_usage,
+        continuous_usage_stats,
+        reasoning_budget_tokens,
+        tool_choice,
     })
 }
 
@@ -789,6 +897,8 @@ fn handle_http_connection(
                 let _ = stream.flush();
 
                 let mut write_failed = false;
+                let prompt_tokens_est = tokenize_prompt(&req.prompt).len();
+                let mut streamed_chunks = 0usize;
                 let gen_res = backend.generate(&req, lease.slot_id, &mut |piece| {
                     if write_failed || piece.is_empty() {
                         return;
@@ -796,14 +906,23 @@ fn handle_http_connection(
                     guard
                         .transition(SseFrameKind::ContentDelta)
                         .expect("valid SSE content delta transition");
+                    streamed_chunks += 1;
                     let escaped = json_escape(piece);
+                    let cont_usage = if req.continuous_usage_stats {
+                        let tot = prompt_tokens_est + streamed_chunks;
+                        format!(
+                            ",\"usage\":{{\"prompt_tokens\":{prompt_tokens_est},\"completion_tokens\":{streamed_chunks},\"total_tokens\":{tot}}}"
+                        )
+                    } else {
+                        String::new()
+                    };
                     let chunk = if is_chat {
                         format!(
-                            "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{escaped}\"}},\"finish_reason\":null}}]}}\n\n"
+                            "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{escaped}\"}},\"finish_reason\":null}}]{cont_usage}}}\n\n"
                         )
                     } else {
                         format!(
-                            "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"text\":\"{escaped}\",\"finish_reason\":null}}]}}\n\n"
+                            "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"text\":\"{escaped}\",\"finish_reason\":null}}]{cont_usage}}}\n\n"
                         )
                     };
                     if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
@@ -819,11 +938,8 @@ fn handle_http_connection(
                         let fin_str = out.finish_reason.as_openai_str();
                         let finish_frame = if is_chat {
                             format!(
-                                "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{fin_str}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
-                                out.model,
-                                out.usage.prompt_tokens,
-                                out.usage.completion_tokens,
-                                out.usage.total_tokens
+                                "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{fin_str}\"}}]}}\n\n",
+                                out.model
                             )
                         } else {
                             format!(
@@ -832,6 +948,25 @@ fn handle_http_connection(
                             )
                         };
                         let _ = stream.write_all(finish_frame.as_bytes());
+
+                        if req.include_usage {
+                            guard
+                                .transition(SseFrameKind::UsageChunk)
+                                .expect("valid SSE usage chunk transition");
+                            let obj = if is_chat {
+                                "chat.completion.chunk"
+                            } else {
+                                "text_completion"
+                            };
+                            let usage_frame = format!(
+                                "data: {{\"id\":\"{req_id}\",\"object\":\"{obj}\",\"created\":{created},\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+                                out.model,
+                                out.usage.prompt_tokens,
+                                out.usage.completion_tokens,
+                                out.usage.total_tokens
+                            );
+                            let _ = stream.write_all(usage_frame.as_bytes());
+                        }
 
                         guard
                             .transition(SseFrameKind::DoneSentinel)
@@ -1051,6 +1186,43 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_budget_and_tool_choice_none_invariants() {
+        // Issue #348 Track 1: `spec = 0` (batch=1) and `spec = 4` (batch=4) stop at exact budget=5!
+        let mut g_solo = ReasoningBudgetGuard::new(Some(5));
+        let mut solo_total = 0;
+        let mut solo_closed = false;
+        while !solo_closed {
+            let (take, close) = g_solo.accept_thinking_batch(1);
+            solo_total += take;
+            solo_closed = close;
+        }
+        assert_eq!(solo_total, 5);
+        assert!(g_solo.is_closed());
+
+        let mut g_spec = ReasoningBudgetGuard::new(Some(5));
+        let (t1, c1) = g_spec.accept_thinking_batch(4);
+        assert_eq!((t1, c1), (4, false));
+        let (t2, c2) = g_spec.accept_thinking_batch(4);
+        assert_eq!((t2, c2), (1, true));
+        assert_eq!(g_spec.emitted_thinking_tokens(), solo_total);
+
+        // Issue #348 Track 2: `tool_choice: "none"` parses cleanly & masks opener logits to -inf
+        let req = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"call tool?"}],"tool_choice":"none","reasoning_budget_tokens":64}"#,
+            "inkling-2-mini",
+        )
+        .unwrap();
+        assert_eq!(req.tool_choice, Some(ToolChoice::None));
+        assert_eq!(req.reasoning_budget_tokens, Some(64));
+
+        let mut logits = [1.0_f32, 9.5, 2.0, 8.0];
+        mask_logits_for_tool_choice_none(&mut logits, req.tool_choice, &[1, 3]);
+        assert!(logits[1].is_infinite() && logits[1].is_sign_negative());
+        assert!(logits[3].is_infinite() && logits[3].is_sign_negative());
+        assert_eq!(logits[2], 2.0);
+    }
+
+    #[test]
     fn single_prompt_minus_p_and_openai_serve_http_sse_are_0ulp_identical() {
         let prompt_text = "Explain Looped MoE on Blackwell sm_120";
         let solo_out = run_single_prompt(
@@ -1060,6 +1232,10 @@ mod tests {
                 max_tokens: 6,
                 stream: false,
                 reasoning_effort: None,
+                include_usage: false,
+                continuous_usage_stats: false,
+                reasoning_budget_tokens: None,
+                tool_choice: None,
             },
             |_, _| {},
         );
@@ -1077,6 +1253,10 @@ mod tests {
                 max_tokens: 6,
                 stream: false,
                 reasoning_effort: None,
+                include_usage: false,
+                continuous_usage_stats: false,
+                reasoning_budget_tokens: None,
+                tool_choice: None,
             },
             37,
             |_, _| {},
@@ -1128,6 +1308,25 @@ mod tests {
         assert!(sse_resp.contains("Content-Type: text/event-stream"));
         assert!(sse_resp.contains("\"finish_reason\":\"length\""));
         assert!(sse_resp.ends_with("data: [DONE]\n\n"));
+
+        // 2b. Streaming SSE with `stream_options: {"include_usage": true, "continuous_usage_stats": true}` (#352)
+        let sse_usage_body = format!(
+            "{{\"model\":\"inkling-2-mini\",\"messages\":[{{\"role\":\"user\",\"content\":\"{prompt_text}\"}}],\"max_tokens\":6,\"stream\":true,\"stream_options\":{{\"include_usage\":true,\"continuous_usage_stats\":true}}}}"
+        );
+        let sse_usage_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sse_usage_body}",
+            sse_usage_body.len()
+        );
+        let mut sse_u_client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sse_u_client.write_all(sse_usage_req.as_bytes()).unwrap();
+        let mut sse_u_resp = String::new();
+        sse_u_client.read_to_string(&mut sse_u_resp).unwrap();
+        assert!(sse_u_resp.contains("\"choices\":[],\"usage\":{"));
+        assert!(sse_u_resp.contains(&format!(
+            "\"completion_tokens\":{}",
+            solo_out.usage.completion_tokens
+        )));
+        assert!(sse_u_resp.ends_with("data: [DONE]\n\n"));
 
         // Reconstruct streamed SSE `content` deltas and assert exact match with `-p`!
         let mut streamed_text = String::new();
