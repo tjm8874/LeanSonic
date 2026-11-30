@@ -76,6 +76,7 @@ fn print_help() {
         "  leansonic canary --weights <dir> [--short-only] [--long] [--long-only] [--no-spec]"
     );
     println!("  leansonic serve [--weights <dir>] [--spec 0..7|auto] [--effort none|low|high] [--host 127.0.0.1] [--port 8080] [--model inkling-2-mini]");
+    println!("  leansonic quantize-flist --input <bf16_dir> --output <out_dir> [--bpw 2.5|3.0|3.5] [--beam 8] [--max-layers N] [--threads N]");
     println!(
         "  leansonic info            Print Lean-verified SM120, Hybrid Pool & Offload constants"
     );
@@ -1780,6 +1781,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("quantize-flist") => match cmd_quantize_flist(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("info") => {
             cmd_info();
             ExitCode::SUCCESS
@@ -1822,6 +1830,77 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
+    use leansonic_core::flist_quant::{quantize_inkling2_bf16_to_flist, FlistQuantConfig};
+
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut cfg = FlistQuantConfig::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => {
+                i += 1;
+                input = args.get(i).cloned();
+            }
+            "--output" | "-o" => {
+                i += 1;
+                output = args.get(i).cloned();
+            }
+            "--bpw" => {
+                i += 1;
+                cfg.target_bpw = args
+                    .get(i)
+                    .ok_or("missing --bpw value")?
+                    .parse::<f64>()
+                    .map_err(|_| "invalid --bpw float")?;
+            }
+            "--beam" => {
+                i += 1;
+                cfg.beam_width = args
+                    .get(i)
+                    .ok_or("missing --beam value")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --beam integer")?;
+            }
+            "--max-layers" => {
+                i += 1;
+                cfg.max_layers = Some(
+                    args.get(i)
+                        .ok_or("missing --max-layers value")?
+                        .parse::<usize>()
+                        .map_err(|_| "invalid --max-layers integer")?,
+                );
+            }
+            "--threads" => {
+                i += 1;
+                cfg.threads = args
+                    .get(i)
+                    .ok_or("missing --threads value")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --threads integer")?;
+            }
+            other => return Err(format!("unknown quantize-flist argument `{other}`")),
+        }
+        i += 1;
+    }
+
+    let in_dir = input.ok_or("missing required --input <bf16_dir>")?;
+    let out_dir = output.ok_or("missing required --output <out_dir>")?;
+    let report = quantize_inkling2_bf16_to_flist(Path::new(&in_dir), Path::new(&out_dir), &cfg)?;
+    println!(
+        "{{\"format\":\"flist_v1\",\"layers\":{},\"avg_bpw\":{:.4},\"moe_gib\":{:.3},\"snr_db\":{:.3},\"sha256\":\"{}\",\"elapsed_s\":{:.2}}}",
+        report.layers_quantized,
+        report.avg_bpw,
+        report.total_moe_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        report.snr_db,
+        report.output_sha256,
+        report.elapsed_secs
+    );
+    Ok(())
 }
 
 #[cfg(test)]
