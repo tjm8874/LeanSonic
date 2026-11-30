@@ -17,13 +17,14 @@ use crate::safetensors::MappedSafeTensors;
 
 pub const FLIST_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_flist_sm120.cu");
 
-pub const FLIST_KERNEL_NAMES: [&str; 6] = [
+pub const FLIST_KERNEL_NAMES: [&str; 7] = [
     "flist_fwht128_quant_i8",
     "flist_gemv_i8_dp4a",
     "flist_moe_top8_gemv_i8_dp4a",
     "flist_situ_fwht128_quant_i8",
     "flist_moe_weighted_sum",
     "flist_moe_grouped_i8_dp4a",
+    "flist_moe_verify_tc_i8",
 ];
 
 #[derive(Clone, Copy)]
@@ -34,6 +35,7 @@ pub struct FlistModuleFns {
     pub situ_fwht128_quant_i8: CUfunction,
     pub moe_weighted_sum: CUfunction,
     pub moe_grouped_i8_dp4a: CUfunction,
+    pub moe_verify_tc_i8: CUfunction,
 }
 
 unsafe impl Send for FlistModuleFns {}
@@ -52,7 +54,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
             "cuModuleLoadData(flist)",
         )?;
     }
-    let mut f: [CUfunction; 6] = [core::ptr::null_mut(); 6];
+    let mut f: [CUfunction; 7] = [core::ptr::null_mut(); 7];
     for (h, name) in f.iter_mut().zip(FLIST_KERNEL_NAMES) {
         let c = std::ffi::CString::new(name).unwrap();
         unsafe {
@@ -66,6 +68,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
         situ_fwht128_quant_i8: f[3],
         moe_weighted_sum: f[4],
         moe_grouped_i8_dp4a: f[5],
+        moe_verify_tc_i8: f[6],
     })
 }
 
@@ -239,14 +242,15 @@ pub fn launch_flist_moe_top8_gemv(
         (&mut psx as *mut _) as *mut c_void,
         (&mut py as *mut _) as *mut c_void,
     ];
+    let rows_per_cta = (288 / n_groups).max(1);
     unsafe {
         check_cu(
             (ctx.api.cuLaunchKernel)(
                 fns.moe_top8_gemv_i8_dp4a,
-                (mat.rows as u32).div_ceil(8),
+                (mat.rows as u32).div_ceil(rows_per_cta as u32),
                 top_k as u32,
                 batch as u32,
-                256,
+                288,
                 1,
                 1,
                 0,
@@ -272,6 +276,7 @@ pub fn launch_flist_moe_grouped(
     exp_cnt_ptr: u64,
     exp_pairs_ptr: u64,
     top_k: usize,
+    batch: usize,
     per_slot_x: bool,
     y_out_ptr: u64,
 ) -> Result<(), String> {
@@ -309,23 +314,45 @@ pub fn launch_flist_moe_grouped(
         (&mut ng as *mut _) as *mut c_void,
         (&mut py as *mut _) as *mut c_void,
     ];
-    unsafe {
-        check_cu(
-            (ctx.api.cuLaunchKernel)(
-                fns.moe_grouped_i8_dp4a,
-                (mat.rows as u32).div_ceil(8),
-                mat.n_exp as u32,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                args.as_mut_ptr(),
-                core::ptr::null_mut(),
-            ),
-            "flist_moe_grouped_i8_dp4a",
-        )
+    if batch <= 16 {
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.moe_verify_tc_i8,
+                    (mat.rows as u32).div_ceil(128),
+                    mat.n_exp as u32,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "flist_moe_verify_tc_i8",
+            )
+        }
+    } else {
+        let m_splits = (batch.div_ceil(64) as u32).clamp(1, 8);
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.moe_grouped_i8_dp4a,
+                    (mat.rows as u32).div_ceil(128),
+                    mat.n_exp as u32,
+                    m_splits,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "flist_moe_grouped_i8_dp4a",
+            )
+        }
     }
 }
 
@@ -560,6 +587,7 @@ impl FlistRuntime {
             exp_cnt_ptr,
             exp_pairs_ptr,
             top_k,
+            batch,
             false,
             self.gu_out.ptr,
         )?;
@@ -610,6 +638,7 @@ impl FlistRuntime {
             exp_cnt_ptr,
             exp_pairs_ptr,
             top_k,
+            batch,
             true,
             self.down_out.ptr,
         )?;
