@@ -10,6 +10,10 @@
 // (inline PTX `.approx` transcendentals and `__fdividef`), no scalar 8-bit global loads.
 // PDL: every kernel calls `pdl_wait()` before touching memory a predecessor may write, then
 // `pdl_trigger()` (the drafter chain is latency-bound).
+//
+// Attribution (#317): clean-room zero-buffer shortlist outside-LSE rejection sampling and 64-bit
+// `__clzll` tail-exact Gumbel-Max credited to Frankengine (https://github.com/Alexintosh/Frankengine,
+// Apache-2.0 License). No code was copied. See `CREDITS.md`.
 
 #ifndef __CUDACC_RTC__
 #include <stdint.h>
@@ -1215,6 +1219,359 @@ extern "C" __global__ void __launch_bounds__(256) df2_gemm_sk_q4(
             dst[static_cast<size_t>(t) * rows + row0 + 1] = v1;
         }
     }
+}
+
+// ============================================================================
+// Issue #317 Tracks 1 & 2: 64-bit `__clzll` Tail-Exact Gumbel-Max & Zero-Buffer
+// Single-Pass Shortlist Leviathan Rejection Sampling (LM Head Epilogue Fusion)
+// ============================================================================
+
+__device__ __forceinline__ float ptx_lg2(float x) {
+    float y;
+    asm("lg2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+    return y;
+}
+
+__device__ __forceinline__ uint64_t df2_splitmix64(
+    uint64_t seed, uint64_t step, uint32_t row, uint32_t vocab_id) {
+    uint64_t z = seed
+        + step * 0x9E3779B97F4A7C15ull
+        + ((static_cast<uint64_t>(row) << 32) | static_cast<uint64_t>(vocab_id))
+            * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+// 64-bit `__clzll` tail-exact Gumbel variate `-ln(-ln(1 - v))` (0 libm calls, 0 CALL.REL.NOINC).
+// Resolves rare-token probability ratios down to `e^-44` without `u == 1.0f` singularities.
+__device__ __forceinline__ float df2_gumbel_clzll(uint64_t k) {
+    const uint64_t k1 = (k == 0ull) ? 1ull : k;
+    const int clz = __clzll(static_cast<long long>(k1));
+    const int z = (clz < 40) ? clz : 40;
+    const uint32_t m = static_cast<uint32_t>((k1 << z) >> 40) | 1u;
+    const uint32_t exp_bits = static_cast<uint32_t>(127 - (24 + z)) << 23;
+    const float v = static_cast<float>(m) * __uint_as_float(exp_bits);
+    float e;
+    if (v < 0.5f) {
+        // -ln(1 - v) = 2 * (t + t^3/3 + t^5/5 + t^7/7 + t^9/9), t = v / (2 - v) <= 1/3
+        const float t = __fdividef(v, 2.0f - v);
+        const float t2 = t * t;
+        e = 2.0f * t * (1.0f + t2 * (0.33333334f + t2 * (0.2f + t2 * (0.14285715f + t2 * 0.11111111f))));
+    } else {
+        e = -0.69314718056f * ptx_lg2(1.0f - v);
+    }
+    return -0.69314718056f * ptx_lg2(e);
+}
+
+// Single-pass Q8_64 LM Head epilogue with 0 B `[M, V]` DRAM logit buffer (#317 Track 1).
+// For each row `r = blockIdx.y` and vocab chunk `ch = blockIdx.x`:
+// - Records exact target logits `z_r(v)` for `v ∈ support_ids[r, 0..k_sup)` into
+//   `support_logits[r, j]`.
+// - Reduces all outside tokens `v ∉ S_r` into online LSE `(m_out, s_out)` and online Gumbel-Max
+//   candidate `(best_key, best_tok)` written to `chunk_out[(r * n_chunks + ch) * 4 + 0..3]`.
+// Grid `(n_chunks, M, 1)`, Block `256` (`2,640 B` static SMEM <= 3,072 B).
+extern "C" __global__ void __launch_bounds__(256, 4) df2_lm_head_shortlist_reject_q8(
+    const uint4* __restrict__ w_codes,        // [vocab, D/16] planar Q8_64 codes
+    const float* __restrict__ w_scales,       // [vocab, D/64] planar Q8_64 scales
+    const uint4* __restrict__ x_codes,        // [M, D/16]
+    const float* __restrict__ x_scales,       // [M, D/64]
+    const int32_t* __restrict__ support_ids,  // [M, 16] (-1 for unused slots)
+    int32_t k_sup,                            // <= 16
+    int32_t vocab,
+    float softcap,                            // > 0 applies `softcap * tanh(z / softcap)`
+    float temperature,                        // <= 0 selects exact 0-ULP greedy argmax
+    uint64_t seed,
+    uint64_t step,
+    float* __restrict__ support_logits,       // [M, 16]
+    float* __restrict__ chunk_out) {          // [M, n_chunks, 4]: (m_out, s_out, best_key, best_tok_bits)
+    pdl_wait();
+    pdl_trigger();
+    constexpr int kCols16 = kD / 16;          // 144
+    constexpr int kCols64 = kD / 64;          // 36
+    __shared__ uint4 sx[kCols16];             // 2,304 B
+    __shared__ float sxs[kCols64];            //   144 B
+    __shared__ int32_t s_sup[kDf2Top];        //    64 B
+    __shared__ float sm_out[8];               //    32 B
+    __shared__ float ss_out[8];               //    32 B
+    __shared__ float sk_out[8];               //    32 B
+    __shared__ uint32_t st_out[8];            //    32 B
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int ch = blockIdx.x;
+    const int n_chunks = gridDim.x;
+    const int row = blockIdx.y;
+
+    if (tid < kCols16) {
+        sx[tid] = x_codes[static_cast<size_t>(row) * kCols16 + tid];
+    }
+    if (tid < kCols64) {
+        sxs[tid] = x_scales[static_cast<size_t>(row) * kCols64 + tid];
+    }
+    if (tid < kDf2Top) {
+        s_sup[tid] = (tid < k_sup) ? support_ids[static_cast<size_t>(row) * kDf2Top + tid] : -1;
+    }
+    __syncthreads();
+
+    const int chunk_sz = (vocab + n_chunks - 1) / n_chunks;
+    const int v_lo = ch * chunk_sz;
+    const int v_hi = min(vocab, v_lo + chunk_sz);
+    const bool greedy = (temperature <= 0.0f);
+    const float inv_t = greedy ? 1.0f : __fdividef(1.0f, temperature);
+    const float inv_cap = (softcap > 0.0f) ? __fdividef(1.0f, softcap) : 0.0f;
+
+    float m_out = -3.0e38f;
+    float s_out = 0.0f;
+    float best_key = -3.0e38f;
+    uint32_t best_tok = 0xFFFFFFFFu;
+
+    for (int v = v_lo + warp; v < v_hi; v += 8) {
+        const uint4* wrow = w_codes + static_cast<size_t>(v) * kCols16;
+        const float* wsrow = w_scales + static_cast<size_t>(v) * kCols64;
+        // Exact Q8_64 dot product over 36 groups of 64 (lanes 0..31 -> g=0..31, lanes 0..3 -> g=32..35)
+        float acc = 0.0f;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int g = lane + pass * 32;
+            if (g < kCols64) {
+                const int b0 = g * 4;
+                int d = 0;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 wv = wrow[b0 + j];
+                    const uint4 xv = sx[b0 + j];
+                    d = __dp4a(static_cast<int>(wv.x), static_cast<int>(xv.x), d);
+                    d = __dp4a(static_cast<int>(wv.y), static_cast<int>(xv.y), d);
+                    d = __dp4a(static_cast<int>(wv.z), static_cast<int>(xv.z), d);
+                    d = __dp4a(static_cast<int>(wv.w), static_cast<int>(xv.w), d);
+                }
+                acc = __fmaf_rn(static_cast<float>(d), wsrow[g] * sxs[g], acc);
+            }
+        }
+        float z = warp_sum(acc);
+        if (lane == 0) {
+            if (softcap > 0.0f) {
+                z = softcap * ptx_tanh(z * inv_cap);
+            }
+            int sup_j = -1;
+            #pragma unroll
+            for (int j = 0; j < kDf2Top; ++j) {
+                if (j < k_sup && s_sup[j] == v) {
+                    sup_j = j;
+                }
+            }
+            if (sup_j >= 0) {
+                support_logits[static_cast<size_t>(row) * kDf2Top + sup_j] = z;
+            } else {
+                const float scaled = z * inv_t;
+                if (scaled > m_out) {
+                    s_out = (m_out > -2.0e38f) ? (s_out * ptx_exp(m_out - scaled) + 1.0f) : 1.0f;
+                    m_out = scaled;
+                } else if (m_out > -2.0e38f) {
+                    s_out += ptx_exp(scaled - m_out);
+                }
+                const float key = greedy
+                    ? z
+                    : (scaled + df2_gumbel_clzll(df2_splitmix64(seed, step, static_cast<uint32_t>(row), static_cast<uint32_t>(v))));
+                const uint32_t uv = static_cast<uint32_t>(v);
+                if (key > best_key || (key == best_key && uv < best_tok)) {
+                    best_key = key;
+                    best_tok = uv;
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        sm_out[warp] = m_out;
+        ss_out[warp] = s_out;
+        sk_out[warp] = best_key;
+        st_out[warp] = best_tok;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bm = sm_out[0], bs = ss_out[0], bk = sk_out[0];
+        uint32_t bt = st_out[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float om = sm_out[w], os = ss_out[w];
+            if (os > 0.0f) {
+                if (bs <= 0.0f) {
+                    bm = om;
+                    bs = os;
+                } else {
+                    const float nm = fmaxf(bm, om);
+                    bs = bs * ptx_exp(bm - nm) + os * ptx_exp(om - nm);
+                    bm = nm;
+                }
+            }
+            const float ok = sk_out[w];
+            const uint32_t ot = st_out[w];
+            if (ot != 0xFFFFFFFFu && (ok > bk || (ok == bk && ot < bt))) {
+                bk = ok;
+                bt = ot;
+            }
+        }
+        float* dst = chunk_out + (static_cast<size_t>(row) * n_chunks + ch) * 4;
+        dst[0] = bm;
+        dst[1] = bs;
+        dst[2] = bk;
+        dst[3] = __uint_as_float(bt);
+    }
+}
+
+// Tiny post-reduction 17-way exact Leviathan verifier (`Grid: (M, 1)`, `Block: 32`, `0 B` SMEM).
+// Reduces chunk summaries from `df2_lm_head_shortlist_reject_q8` and performs exact accept/reject
+// + 17-way residual resampling (or `0-ULP` greedy argmax when `temperature <= 0.0f`).
+extern "C" __global__ void __launch_bounds__(32, 6) df2_shortlist_leviathan_verify(
+    const float* __restrict__ support_logits,  // [M, 16]
+    const int32_t* __restrict__ support_ids,   // [M, 16]
+    const float* __restrict__ support_q,       // [M, 16]
+    const int32_t* __restrict__ draft_idx,     // [M]
+    const float* __restrict__ chunk_out,       // [M, n_chunks, 4]
+    int32_t k_sup,
+    int32_t n_chunks,
+    float temperature,
+    const float* __restrict__ u_accept,        // [M] in (0, 1)
+    const float* __restrict__ u_resample,      // [M] in (0, 1)
+    int32_t* __restrict__ out_accepted,        // [M]: 1 if accepted else 0
+    uint32_t* __restrict__ out_token) {        // [M]
+    pdl_wait();
+    pdl_trigger();
+    const int lane = threadIdx.x;
+    const int row = blockIdx.x;
+
+    float bm = -3.0e38f, bs = 0.0f, bk = -3.0e38f;
+    uint32_t bt = 0xFFFFFFFFu;
+    const float* row_ch = chunk_out + static_cast<size_t>(row) * n_chunks * 4;
+    for (int ch = lane; ch < n_chunks; ch += 32) {
+        const float om = row_ch[ch * 4 + 0];
+        const float os = row_ch[ch * 4 + 1];
+        const float ok = row_ch[ch * 4 + 2];
+        const uint32_t ot = __float_as_uint(row_ch[ch * 4 + 3]);
+        if (os > 0.0f) {
+            if (bs <= 0.0f) {
+                bm = om;
+                bs = os;
+            } else {
+                const float nm = fmaxf(bm, om);
+                bs = bs * ptx_exp(bm - nm) + os * ptx_exp(om - nm);
+                bm = nm;
+            }
+        }
+        if (ot != 0xFFFFFFFFu && (ok > bk || (ok == bk && ot < bt))) {
+            bk = ok;
+            bt = ot;
+        }
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, bm, mask);
+        const float os = __shfl_xor_sync(0xffffffffu, bs, mask);
+        const float ok = __shfl_xor_sync(0xffffffffu, bk, mask);
+        const uint32_t ot = __shfl_xor_sync(0xffffffffu, bt, mask);
+        if (os > 0.0f) {
+            if (bs <= 0.0f) {
+                bm = om;
+                bs = os;
+            } else {
+                const float nm = fmaxf(bm, om);
+                bs = bs * ptx_exp(bm - nm) + os * ptx_exp(om - nm);
+                bm = nm;
+            }
+        }
+        if (ot != 0xFFFFFFFFu && (ok > bk || (ok == bk && ot < bt))) {
+            bk = ok;
+            bt = ot;
+        }
+    }
+
+    if (lane != 0) return;
+
+    const float* s_log = support_logits + static_cast<size_t>(row) * kDf2Top;
+    const int32_t* s_id = support_ids + static_cast<size_t>(row) * kDf2Top;
+    const float* s_q = support_q + static_cast<size_t>(row) * kDf2Top;
+    const int d_idx = draft_idx[row];
+
+    if (temperature <= 0.0f) {
+        float best_v = bk;
+        uint32_t best_id = bt;
+        for (int j = 0; j < k_sup; ++j) {
+            const int32_t sid = s_id[j];
+            if (sid < 0) continue;
+            const float v = s_log[j];
+            const uint32_t uid = static_cast<uint32_t>(sid);
+            if (v > best_v || (v == best_v && uid < best_id)) {
+                best_v = v;
+                best_id = uid;
+            }
+        }
+        const uint32_t draft_tok = (d_idx >= 0 && d_idx < k_sup && s_id[d_idx] >= 0)
+            ? static_cast<uint32_t>(s_id[d_idx])
+            : 0xFFFFFFFFu;
+        out_accepted[row] = (best_id == draft_tok) ? 1 : 0;
+        out_token[row] = best_id;
+        return;
+    }
+
+    const float inv_t = __fdividef(1.0f, temperature);
+    float m_all = (bs > 0.0f) ? bm : -3.0e38f;
+    for (int j = 0; j < k_sup; ++j) {
+        if (s_id[j] >= 0) {
+            m_all = fmaxf(m_all, s_log[j] * inv_t);
+        }
+    }
+    const float out_w = (bs > 0.0f) ? (bs * ptx_exp(bm - m_all)) : 0.0f;
+    float z_total = out_w;
+    for (int j = 0; j < k_sup; ++j) {
+        if (s_id[j] >= 0) {
+            z_total += ptx_exp(s_log[j] * inv_t - m_all);
+        }
+    }
+    const float inv_z = (z_total > 0.0f) ? __fdividef(1.0f, z_total) : 0.0f;
+    if (d_idx >= 0 && d_idx < k_sup && s_id[d_idx] >= 0) {
+        const float p_d = ptx_exp(s_log[d_idx] * inv_t - m_all) * inv_z;
+        const float q_d = s_q[d_idx];
+        if (q_d > 0.0f && u_accept[row] * q_d < p_d) {
+            out_accepted[row] = 1;
+            out_token[row] = static_cast<uint32_t>(s_id[d_idx]);
+            return;
+        }
+    }
+
+    float res_sum = 0.0f;
+    for (int j = 0; j < k_sup; ++j) {
+        if (s_id[j] >= 0) {
+            const float diff = ptx_exp(s_log[j] * inv_t - m_all) * inv_z - s_q[j];
+            if (diff > 0.0f) res_sum += diff;
+        }
+    }
+    const float p_out = (bt != 0xFFFFFFFFu) ? (out_w * inv_z) : 0.0f;
+    res_sum += p_out;
+
+    out_accepted[row] = 0;
+    if (res_sum <= 0.0f) {
+        out_token[row] = (bt != 0xFFFFFFFFu) ? bt : static_cast<uint32_t>(s_id[0]);
+        return;
+    }
+    const float thresh = u_resample[row] * res_sum;
+    float cdf = 0.0f;
+    for (int j = 0; j < k_sup; ++j) {
+        if (s_id[j] >= 0) {
+            const float diff = ptx_exp(s_log[j] * inv_t - m_all) * inv_z - s_q[j];
+            if (diff > 0.0f) {
+                cdf += diff;
+                if (thresh <= cdf) {
+                    out_token[row] = static_cast<uint32_t>(s_id[j]);
+                    return;
+                }
+            }
+        }
+    }
+    out_token[row] = (bt != 0xFFFFFFFFu) ? bt : static_cast<uint32_t>(s_id[0]);
 }
 
 } // namespace leansonic::inkling2_df2

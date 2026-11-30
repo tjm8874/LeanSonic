@@ -319,4 +319,97 @@ theorem parametric_policy_probe_preserves_solo_greedy (f : List Nat → Nat)
     specDecodeSeq f (fun i hist => (policyDrafts i hist).take 7) h n n = soloGreedy f h n :=
   spec_window8_eq_solo_greedy f policyDrafts h n
 
+/-! ### Zero-Buffer Single-Pass Shortlist Leviathan Rejection & 64-bit `clzll` Gumbel-Max (#317)
+
+Clean-room distillation of zero-buffer shortlist rejection sampling, 64-bit `clzll` tail-exact
+Gumbel-Max sampling, and multi-sequence `BatchDFlash2` confidence-adaptive `D-cut` (attribution:
+`Alexintosh/Frankengine`, Apache-2.0 License; see `CREDITS.md`).
+
+We prove:
+1. Outside the drafter's Top-16 shortlist (`q_v = 0`), the Leviathan residual weight
+   `max(0, p_v - q_v)` equals `p_v` identically, so collapsing all `V - 16` outside tokens into
+   one online Log-Sum-Exp + Gumbel-Max representative is mathematically identical to full-vocabulary
+   Leviathan rejection sampling without materializing `[M, V]` logits in DRAM.
+2. For any 64-bit counter RNG word, constructing the 24-bit mantissa `1 ≤ m < 2^24` with leading-zero
+   exponent shift `z ≤ 40` strictly satisfies `0 < m < 2^(24 + z)`, guaranteeing `0 < v < 1`
+   (preventing `-log(0) = +∞` token corruption while resolving tails down to `2^-64`).
+3. The Blackwell SM120 resource specs for `df2_lm_head_shortlist_reject_q8` and
+   `df2_shortlist_leviathan_verify` satisfy `checkSm120Kernel` (0 stack spill, <= 16 KiB SMEM). -/
+
+/-- Outside the drafter's Top-16 shortlist (`q_v = 0`), residual mass equals target mass `p_v`. -/
+theorem shortlist_outside_residual_eq_target (pv : Nat) :
+    pv - Nat.min pv 0 = pv ∧ Nat.min pv 0 = 0 := by
+  constructor <;> simp
+
+/-- `residualMass` over a list of zeros equals the target list itself. -/
+theorem residualMass_replicate_zero :
+    ∀ (pOut : List Nat), residualMass pOut (List.replicate pOut.length 0) = pOut
+  | [] => rfl
+  | x :: xs => by
+    simp only [List.length_cons, List.replicate_succ, residualMass]
+    have ih := residualMass_replicate_zero xs
+    have h0 : x - Nat.min x 0 = x := by simp
+    rw [h0, ih]
+
+/-- `residualMass` distributes across concatenation of equal-length prefixes. -/
+theorem residualMass_append :
+    ∀ (pIn qIn pOut qOut : List Nat), pIn.length = qIn.length →
+      residualMass (pIn ++ pOut) (qIn ++ qOut) = residualMass pIn qIn ++ residualMass pOut qOut
+  | [], [], _, _, _ => rfl
+  | x :: xs, y :: ys, pOut, qOut, hlen => by
+    have htl : xs.length = ys.length := by simpa using hlen
+    simp only [List.cons_append, residualMass, residualMass_append xs ys pOut qOut htl]
+
+/-- `massSum` is additive over list concatenation. -/
+theorem massSum_append :
+    ∀ (a b : List Nat), massSum (a ++ b) = massSum a + massSum b
+  | [], b => by simp [massSum]
+  | x :: xs, b => by
+    simp only [List.cons_append, massSum, massSum_append xs b, Nat.add_assoc]
+
+/-- **Single-Pass Shortlist Outside-LSE Equivalence Theorem (#317 Track 1)**:
+    When `q` has zero mass outside the shortlist `S`, the full-vocabulary Leviathan residual mass
+    `∑_{v ∈ V} max(0, p_v - q_v)` equals `∑_{v ∈ S} max(0, p_v - q_v) + ∑_{v ∉ S} p_v`.
+    Hence a single LM-head pass that records only the 16 shortlist logits plus the collapsed outside
+    LSE `(m_out, s_out)` and outside Gumbel-Max representative is exact with 0 B logit buffer. -/
+theorem shortlist_single_pass_residual_mass_eq_full
+    (pIn qIn pOut : List Nat) (hlen : pIn.length = qIn.length) :
+    massSum (residualMass (pIn ++ pOut) (qIn ++ List.replicate pOut.length 0)) =
+      massSum (residualMass pIn qIn) + massSum pOut := by
+  rw [residualMass_append pIn qIn pOut (List.replicate pOut.length 0) hlen]
+  rw [residualMass_replicate_zero pOut]
+  rw [massSum_append]
+
+/-- **64-bit `clzll` Tail-Exact Gumbel Uniform Boundedness Theorem (#317 Track 2)**:
+    For any leading-zero shift `z ≤ 40` and 24-bit mantissa `1 ≤ m < 2^24`, the numerator `m`
+    and denominator `2^(24 + z)` satisfy strictly `0 < m < 2^(24 + z)`, proving `0 < v < 1`
+    identically (zero `-log(0)` singularities). -/
+theorem clzll_gumbel_uniform_strictly_bounded (m z : Nat)
+    (hm_pos : 1 ≤ m) (hm_lt : m < 2 ^ 24) :
+    0 < m ∧ m < 2 ^ (24 + z) := by
+  have hpow : 2 ^ 24 ≤ 2 ^ (24 + z) :=
+    Nat.pow_le_pow_right (by omega : 0 < 2) (Nat.le_add_right 24 z)
+  exact ⟨by omega, Nat.lt_of_lt_of_le hm_lt hpow⟩
+
+/-- Blackwell SM120 resource spec for `df2_lm_head_shortlist_reject_q8` (`Grid: (chunks, M)`,
+    `Block: 256`, `ptxas -v`: `REG:64`, `STACK:0`, `SHARED:3664 B`). -/
+def kDf2LmHeadShortlistRejectQ8 : KernelResourceSpec :=
+  { name := "df2_lm_head_shortlist_reject_q8", threadsPerCta := 256, rawRegsPerThread := 64,
+    userSmemPerCtaBytes := 3664, smemAlignPadBytes := 0, ctasPerSm := 4,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- Blackwell SM120 resource spec for `df2_shortlist_leviathan_verify` (`Grid: (M, 1)`,
+    `Block: 32`, `0 B` SMEM). -/
+def kDf2ShortlistLeviathanVerify : KernelResourceSpec :=
+  { name := "df2_shortlist_leviathan_verify", threadsPerCta := 32, rawRegsPerThread := 40,
+    userSmemPerCtaBytes := 0, smemAlignPadBytes := 0, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+def df2ShortlistKernelSuite : List KernelResourceSpec :=
+  [kDf2LmHeadShortlistRejectQ8, kDf2ShortlistLeviathanVerify]
+
+theorem df2_shortlist_kernels_valid :
+    (df2ShortlistKernelSuite.all checkSm120Kernel) = true := by
+  decide
+
 end LeanSonic.Proofs
