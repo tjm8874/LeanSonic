@@ -39,7 +39,10 @@ fn arch_gated_ptx_instructions_have_preprocessor_guards() {
     let mut files = Vec::new();
     collect_cuda_sources(&kernels_dir, &mut files);
     files.sort();
-    assert!(!files.is_empty(), "expected CUDA kernel sources in kernels/");
+    assert!(
+        !files.is_empty(),
+        "expected CUDA kernel sources in kernels/"
+    );
 
     let mut violations = Vec::new();
     for path in files {
