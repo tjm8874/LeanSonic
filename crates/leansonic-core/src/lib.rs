@@ -11,6 +11,7 @@ pub mod engine;
 pub mod flist_quant;
 pub mod generated_spec;
 pub mod inkling2_dflash2;
+pub mod inkling2_flist;
 pub mod inkling2_gpu;
 pub mod inkling2_mtp;
 pub mod inkling_bf16_planes;

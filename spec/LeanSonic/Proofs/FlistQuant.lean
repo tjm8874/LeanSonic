@@ -93,4 +93,42 @@ theorem flist_inkling2_16gb_zero_spill_budget :
     moeBytes35 + metaBytes + fixedBytes < vram16GiB := by
   decide
 
+/-- Blackwell SM120 resource spec for `flist_fwht128_quant_i8` (`ptxas -v`: `REG:20`, `STACK:0`, `SHARED:0 B`). -/
+def kFlistFwht128QuantI8 : KernelResourceSpec :=
+  { name := "flist_fwht128_quant_i8", threadsPerCta := 32, rawRegsPerThread := 20,
+    userSmemPerCtaBytes := 0, smemAlignPadBytes := 0, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- Blackwell SM120 resource spec for `flist_gemv_i8_dp4a` (`ptxas -v`: `REG:40`, `STACK:0`, `SHARED:5504 B`). -/
+def kFlistGemvI8Dp4a : KernelResourceSpec :=
+  { name := "flist_gemv_i8_dp4a", threadsPerCta := 256, rawRegsPerThread := 40,
+    userSmemPerCtaBytes := 5504, smemAlignPadBytes := 0, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- Blackwell SM120 resource spec for `flist_moe_top8_gemv_i8_dp4a` (`ptxas -v`: `REG:40`, `STACK:0`, `SHARED:5504 B`). -/
+def kFlistMoeTop8GemvI8Dp4a : KernelResourceSpec :=
+  { name := "flist_moe_top8_gemv_i8_dp4a", threadsPerCta := 256, rawRegsPerThread := 40,
+    userSmemPerCtaBytes := 5504, smemAlignPadBytes := 0, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- Blackwell SM120 resource spec for `flist_situ_fwht128_quant_i8` (`ptxas -v`: `REG:19`, `STACK:0`, `SHARED:0 B`). -/
+def kFlistSituFwht128QuantI8 : KernelResourceSpec :=
+  { name := "flist_situ_fwht128_quant_i8", threadsPerCta := 32, rawRegsPerThread := 19,
+    userSmemPerCtaBytes := 0, smemAlignPadBytes := 0, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- Blackwell SM120 resource spec for `flist_moe_weighted_sum` (`ptxas -v`: `REG:40`, `STACK:0`, `SHARED:0 B`). -/
+def kFlistMoeWeightedSum : KernelResourceSpec :=
+  { name := "flist_moe_weighted_sum", threadsPerCta := 256, rawRegsPerThread := 40,
+    userSmemPerCtaBytes := 0, smemAlignPadBytes := 0, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+def flistSm120KernelSuite : List KernelResourceSpec :=
+  [kFlistFwht128QuantI8, kFlistGemvI8Dp4a, kFlistMoeTop8GemvI8Dp4a,
+   kFlistSituFwht128QuantI8, kFlistMoeWeightedSum]
+
+theorem flist_sm120_kernels_valid :
+    (flistSm120KernelSuite.all checkSm120Kernel) = true := by
+  decide
+
 end LeanSonic.Proofs

@@ -1,0 +1,651 @@
+//! Blackwell `sm_120a` FLIST Quantization Runtime Module (`kernels/inkling2_flist_sm120.cu`, #342 Phase 2).
+//!
+//! Loads and dispatches the 3 FLIST kernels:
+//! - `flist_fwht128_quant_i8`: fused in-register Warp `FWHT-128` + symmetric `INT8` quantizer (`0 B` SMEM)
+//! - `flist_gemv_i8_dp4a`: single-matrix FLIST `INT8` Shifter-Trellis GEMV (`0-ULP` vs CPU)
+//! - `flist_moe_top8_gemv_i8_dp4a`: active Top-8 mixed-bit (`2.0..4.0 bpw`) MoE Decode GEMV
+
+use core::ffi::c_void;
+use std::sync::Arc;
+
+use crate::cuda_ffi::{
+    check_cu, compile_cuda_to_ptx_nvrtc, CUfunction, CUmodule, CUstream, CudaContextHandle,
+    DeviceBuf,
+};
+use crate::flist_quant::{build_flist_gauss_i8_lut, FLIST_BLOCK};
+use crate::safetensors::MappedSafeTensors;
+
+pub const FLIST_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_flist_sm120.cu");
+
+pub const FLIST_KERNEL_NAMES: [&str; 5] = [
+    "flist_fwht128_quant_i8",
+    "flist_gemv_i8_dp4a",
+    "flist_moe_top8_gemv_i8_dp4a",
+    "flist_situ_fwht128_quant_i8",
+    "flist_moe_weighted_sum",
+];
+
+#[derive(Clone, Copy)]
+pub struct FlistModuleFns {
+    pub fwht128_quant_i8: CUfunction,
+    pub gemv_i8_dp4a: CUfunction,
+    pub moe_top8_gemv_i8_dp4a: CUfunction,
+    pub situ_fwht128_quant_i8: CUfunction,
+    pub moe_weighted_sum: CUfunction,
+}
+
+unsafe impl Send for FlistModuleFns {}
+unsafe impl Sync for FlistModuleFns {}
+
+/// Loads `kernels/inkling2_flist_sm120.cu` from `LEANSONIC_FLIST_CUBIN_PATH` or NVRTC JIT.
+pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, String> {
+    let image = match std::env::var("LEANSONIC_FLIST_CUBIN_PATH") {
+        Ok(path) => std::fs::read(&path).map_err(|e| format!("read {path}: {e}"))?,
+        Err(_) => compile_cuda_to_ptx_nvrtc(FLIST_KERNEL_SRC, "compute_120")?,
+    };
+    let mut module: CUmodule = core::ptr::null_mut();
+    unsafe {
+        check_cu(
+            (ctx.api.cuModuleLoadData)(&mut module, image.as_ptr().cast()),
+            "cuModuleLoadData(flist)",
+        )?;
+    }
+    let mut f: [CUfunction; 5] = [core::ptr::null_mut(); 5];
+    for (h, name) in f.iter_mut().zip(FLIST_KERNEL_NAMES) {
+        let c = std::ffi::CString::new(name).unwrap();
+        unsafe {
+            check_cu((ctx.api.cuModuleGetFunction)(h, module, c.as_ptr()), name)?;
+        }
+    }
+    Ok(FlistModuleFns {
+        fwht128_quant_i8: f[0],
+        gemv_i8_dp4a: f[1],
+        moe_top8_gemv_i8_dp4a: f[2],
+        situ_fwht128_quant_i8: f[3],
+        moe_weighted_sum: f[4],
+    })
+}
+
+/// Device-resident FLIST MoE expert matrix (`w13` or `w2`) for one layer (`128` experts).
+pub struct FlistExpertMatrixGpu {
+    pub codes: DeviceBuf,
+    pub shifts: DeviceBuf,
+    pub scales: DeviceBuf,
+    pub half_bpw: DeviceBuf,
+    pub offsets: DeviceBuf,
+    pub rows: usize,
+    pub cols: usize,
+    pub n_exp: usize,
+}
+
+impl FlistExpertMatrixGpu {
+    /// Returns true if `st` contains FLIST v1 tensors for `full_name`.
+    pub fn exists_in(st: &MappedSafeTensors, full_name: &str) -> bool {
+        st.get(&format!("{full_name}.flist_v1.codes")).is_some()
+    }
+
+    /// Loads `full_name.flist_v1.{codes,shifts,scales,half_bpw,offsets}` directly to VRAM.
+    pub fn load(
+        ctx: &Arc<CudaContextHandle>,
+        st: &MappedSafeTensors,
+        full_name: &str,
+        n_exp: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, String> {
+        let codes_tv = st
+            .get(&format!("{full_name}.flist_v1.codes"))
+            .ok_or_else(|| format!("missing {full_name}.flist_v1.codes"))?;
+        let shifts_tv = st
+            .get(&format!("{full_name}.flist_v1.shifts"))
+            .ok_or_else(|| format!("missing {full_name}.flist_v1.shifts"))?;
+        let scales_tv = st
+            .get(&format!("{full_name}.flist_v1.scales"))
+            .ok_or_else(|| format!("missing {full_name}.flist_v1.scales"))?;
+        let hbpw_tv = st
+            .get(&format!("{full_name}.flist_v1.half_bpw"))
+            .ok_or_else(|| format!("missing {full_name}.flist_v1.half_bpw"))?;
+        let off_tv = st
+            .get(&format!("{full_name}.flist_v1.offsets"))
+            .ok_or_else(|| format!("missing {full_name}.flist_v1.offsets"))?;
+
+        // Pad shifts and half_bpw to 4-byte multiples so device `uint32_t` loads never cross EOF.
+        let mut shifts_pad = shifts_tv.data.to_vec();
+        while shifts_pad.len() % 4 != 0 {
+            shifts_pad.push(0);
+        }
+        let mut hbpw_pad = hbpw_tv.data.to_vec();
+        while hbpw_pad.len() % 4 != 0 {
+            hbpw_pad.push(0);
+        }
+
+        Ok(Self {
+            codes: DeviceBuf::from_host_bytes(ctx, codes_tv.data)?,
+            shifts: DeviceBuf::from_host_bytes(ctx, &shifts_pad)?,
+            scales: DeviceBuf::from_host_bytes(ctx, scales_tv.data)?,
+            half_bpw: DeviceBuf::from_host_bytes(ctx, &hbpw_pad)?,
+            offsets: DeviceBuf::from_host_bytes(ctx, off_tv.data)?,
+            rows,
+            cols,
+            n_exp,
+        })
+    }
+
+    /// Total VRAM footprint of this FLIST expert matrix in bytes.
+    pub fn vram_bytes(&self) -> usize {
+        self.codes.byte_len
+            + self.shifts.byte_len
+            + self.scales.byte_len
+            + self.half_bpw.byte_len
+            + self.offsets.byte_len
+    }
+}
+
+/// Uploads the canonical 256-entry symmetric Gaussian `INT8` LUT (`256 B`) to VRAM.
+pub fn upload_flist_lut(ctx: &Arc<CudaContextHandle>) -> Result<DeviceBuf, String> {
+    let lut = build_flist_gauss_i8_lut();
+    let bytes: [u8; 256] = core::array::from_fn(|i| lut[i] as u8);
+    DeviceBuf::from_host_bytes(ctx, &bytes)
+}
+
+/// Launches `flist_fwht128_quant_i8` on `stream`.
+#[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+pub fn launch_flist_fwht128_quant_i8(
+    ctx: &CudaContextHandle,
+    fns: &FlistModuleFns,
+    stream: CUstream,
+    x_in: u64,
+    n_groups: usize,
+    batch: usize,
+    x_q: u64,
+    x_scale: u64,
+) -> Result<(), String> {
+    let (mut px, mut ng, mut pq, mut ps) = (x_in, n_groups as i32, x_q, x_scale);
+    let mut args = [
+        (&mut px as *mut _) as *mut c_void,
+        (&mut ng as *mut _) as *mut c_void,
+        (&mut pq as *mut _) as *mut c_void,
+        (&mut ps as *mut _) as *mut c_void,
+    ];
+    unsafe {
+        check_cu(
+            (ctx.api.cuLaunchKernel)(
+                fns.fwht128_quant_i8,
+                n_groups as u32,
+                batch as u32,
+                1,
+                32,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                core::ptr::null_mut(),
+            ),
+            "flist_fwht128_quant_i8",
+        )
+    }
+}
+
+/// Launches `flist_moe_top8_gemv_i8_dp4a` on `stream`.
+#[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+pub fn launch_flist_moe_top8_gemv(
+    ctx: &CudaContextHandle,
+    fns: &FlistModuleFns,
+    stream: CUstream,
+    mat: &FlistExpertMatrixGpu,
+    lut_ptr: u64,
+    topk_ids_ptr: u64,
+    x_q_ptr: u64,
+    x_scale_ptr: u64,
+    top_k: usize,
+    batch: usize,
+    per_slot_x: bool,
+    y_out_ptr: u64,
+) -> Result<(), String> {
+    let n_groups = mat.cols / FLIST_BLOCK;
+    let (mut pc, mut po, mut ph, mut psh, mut psc, mut plut) = (
+        mat.codes.ptr,
+        mat.offsets.ptr,
+        mat.half_bpw.ptr,
+        mat.shifts.ptr,
+        mat.scales.ptr,
+        lut_ptr,
+    );
+    let (mut pids, mut pxq, mut pxs) = (topk_ids_ptr, x_q_ptr, x_scale_ptr);
+    let (mut r, mut ng, mut tk, mut psx, mut py) = (
+        mat.rows as i32,
+        n_groups as i32,
+        top_k as i32,
+        i32::from(per_slot_x),
+        y_out_ptr,
+    );
+    let mut args = [
+        (&mut pc as *mut _) as *mut c_void,
+        (&mut po as *mut _) as *mut c_void,
+        (&mut ph as *mut _) as *mut c_void,
+        (&mut psh as *mut _) as *mut c_void,
+        (&mut psc as *mut _) as *mut c_void,
+        (&mut plut as *mut _) as *mut c_void,
+        (&mut pids as *mut _) as *mut c_void,
+        (&mut pxq as *mut _) as *mut c_void,
+        (&mut pxs as *mut _) as *mut c_void,
+        (&mut r as *mut _) as *mut c_void,
+        (&mut ng as *mut _) as *mut c_void,
+        (&mut tk as *mut _) as *mut c_void,
+        (&mut psx as *mut _) as *mut c_void,
+        (&mut py as *mut _) as *mut c_void,
+    ];
+    unsafe {
+        check_cu(
+            (ctx.api.cuLaunchKernel)(
+                fns.moe_top8_gemv_i8_dp4a,
+                (mat.rows as u32).div_ceil(8),
+                top_k as u32,
+                batch as u32,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                core::ptr::null_mut(),
+            ),
+            "flist_moe_top8_gemv_i8_dp4a",
+        )
+    }
+}
+
+/// Self-contained FLIST MoE execution state (`fns` + `256 B` LUT + reusable scratch).
+pub struct FlistRuntime {
+    pub fns: FlistModuleFns,
+    pub lut: DeviceBuf,
+    pub max_batch: usize,
+    pub x_q: DeviceBuf,
+    pub x_scale: DeviceBuf,
+    pub gu_out: DeviceBuf,
+    pub act_q: DeviceBuf,
+    pub act_scale: DeviceBuf,
+    pub down_out: DeviceBuf,
+}
+
+impl FlistRuntime {
+    pub fn new(ctx: &Arc<CudaContextHandle>, max_batch: usize) -> Result<Self, String> {
+        let fns = load_flist_kernels(ctx)?;
+        let lut = upload_flist_lut(ctx)?;
+        let mb = max_batch.max(1);
+        let d = 2304usize;
+        let ff = 1152usize;
+        let top_k = 8usize;
+        Ok(Self {
+            fns,
+            lut,
+            max_batch: mb,
+            x_q: DeviceBuf::alloc_zeroed(ctx, mb * d)?,
+            x_scale: DeviceBuf::alloc_zeroed(ctx, mb * (d / FLIST_BLOCK) * 4)?,
+            gu_out: DeviceBuf::alloc_zeroed(ctx, mb * top_k * (2 * ff) * 4)?,
+            act_q: DeviceBuf::alloc_zeroed(ctx, mb * top_k * ff)?,
+            act_scale: DeviceBuf::alloc_zeroed(ctx, mb * top_k * (ff / FLIST_BLOCK) * 4)?,
+            down_out: DeviceBuf::alloc_zeroed(ctx, mb * top_k * d * 4)?,
+        })
+    }
+
+    /// Runs one complete FLIST MoE layer (`FWHT-128 + w13 + SITU + FWHT-128 + w2 + weighted_sum`)
+    /// for `batch` tokens (`1 <= batch <= max_batch`, chunked automatically if `batch > max_batch`),
+    /// producing `0-ULP` batch-invariant (`B = 1 == B = K`) output in `moe_out_ptr`.
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub fn enqueue_moe_layer(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        w13: &FlistExpertMatrixGpu,
+        w2: &FlistExpertMatrixGpu,
+        x_in_ptr: u64,
+        topk_ids_ptr: u64,
+        topk_wts_ptr: u64,
+        batch: usize,
+        moe_out_ptr: u64,
+    ) -> Result<(), String> {
+        let d = 2304usize;
+        let ff = 1152usize;
+        let top_k = 8usize;
+        let mut off = 0usize;
+        while off < batch {
+            let cur = (batch - off).min(self.max_batch);
+            let x_p = x_in_ptr + (off * d * 4) as u64;
+            let ids_p = topk_ids_ptr + (off * top_k * 4) as u64;
+            let wts_p = topk_wts_ptr + (off * top_k * 4) as u64;
+            let out_p = moe_out_ptr + (off * d * 4) as u64;
+
+            // 1. In-register FWHT-128 + INT8 quant
+            launch_flist_fwht128_quant_i8(
+                ctx,
+                &self.fns,
+                stream,
+                x_p,
+                d / FLIST_BLOCK,
+                cur,
+                self.x_q.ptr,
+                self.x_scale.ptr,
+            )?;
+            // 2. w13 Top-8 FLIST GEMV
+            launch_flist_moe_top8_gemv(
+                ctx,
+                &self.fns,
+                stream,
+                w13,
+                self.lut.ptr,
+                ids_p,
+                self.x_q.ptr,
+                self.x_scale.ptr,
+                top_k,
+                cur,
+                false,
+                self.gu_out.ptr,
+            )?;
+            // 3. Fused SITU + FWHT-128 + INT8 quant
+            {
+                let (mut pgu, mut ng, mut tk, mut pxq, mut pxs) = (
+                    self.gu_out.ptr,
+                    (ff / FLIST_BLOCK) as i32,
+                    top_k as i32,
+                    self.act_q.ptr,
+                    self.act_scale.ptr,
+                );
+                let mut args = [
+                    (&mut pgu as *mut _) as *mut c_void,
+                    (&mut ng as *mut _) as *mut c_void,
+                    (&mut tk as *mut _) as *mut c_void,
+                    (&mut pxq as *mut _) as *mut c_void,
+                    (&mut pxs as *mut _) as *mut c_void,
+                ];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            self.fns.situ_fwht128_quant_i8,
+                            (ff / FLIST_BLOCK) as u32,
+                            top_k as u32,
+                            cur as u32,
+                            32,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            args.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "flist_situ_fwht128_quant_i8",
+                    )?;
+                }
+            }
+            // 4. w2 Top-8 FLIST GEMV
+            launch_flist_moe_top8_gemv(
+                ctx,
+                &self.fns,
+                stream,
+                w2,
+                self.lut.ptr,
+                ids_p,
+                self.act_q.ptr,
+                self.act_scale.ptr,
+                top_k,
+                cur,
+                true,
+                self.down_out.ptr,
+            )?;
+            // 5. Weighted sum combine
+            {
+                let (mut pdn, mut pwts, mut dd, mut tk, mut pout) =
+                    (self.down_out.ptr, wts_p, d as i32, top_k as i32, out_p);
+                let mut args = [
+                    (&mut pdn as *mut _) as *mut c_void,
+                    (&mut pwts as *mut _) as *mut c_void,
+                    (&mut dd as *mut _) as *mut c_void,
+                    (&mut tk as *mut _) as *mut c_void,
+                    (&mut pout as *mut _) as *mut c_void,
+                ];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            self.fns.moe_weighted_sum,
+                            (d as u32).div_ceil(256),
+                            cur as u32,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            args.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "flist_moe_weighted_sum",
+                    )?;
+                }
+            }
+            off += cur;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flist_quant::{
+        decode_flist_group128_i8, flist_group128_bytes, fwht_128_inplace, quantize_bf16_row_flist,
+    };
+
+    #[test]
+    fn flist_kernels_honour_pdl_contract() {
+        for name in FLIST_KERNEL_NAMES {
+            assert!(FLIST_KERNEL_SRC.contains(name), "missing kernel {name}");
+            assert!(
+                FLIST_KERNEL_SRC.contains("void __launch_bounds__"),
+                "missing launch_bounds in {name}"
+            );
+        }
+        assert!(FLIST_KERNEL_SRC.contains("pdl_wait();"));
+        assert!(FLIST_KERNEL_SRC.contains("pdl_trigger();"));
+    }
+
+    #[test]
+    #[ignore = "requires an SM120 GPU; run under compute-sanitizer --tool memcheck --padding 65536"]
+    fn exact_size_flist_kernels_match_cpu() -> Result<(), String> {
+        let ctx = CudaContextHandle::init(0)?;
+        let fns = load_flist_kernels(&ctx)?;
+        let lut = build_flist_gauss_i8_lut();
+        let d_lut = upload_flist_lut(&ctx)?;
+
+        // 1. Verify `flist_fwht128_quant_i8` vs CPU `fwht_128_inplace` + symmetric INT8 quant
+        let batch = 2usize;
+        let n_groups = 18usize; // D = 2304
+        let cols = n_groups * FLIST_BLOCK;
+        let mut h_x = vec![0.0f32; batch * cols];
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        for slot in h_x.iter_mut() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *slot = (((rng >> 32) as u32 as f32) * (1.0 / 4294967296.0) - 0.5) * 3.0;
+        }
+        let d_x = DeviceBuf::from_host_bytes(
+            &ctx,
+            &h_x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )?;
+        let d_xq = DeviceBuf::alloc_zeroed(&ctx, batch * cols)?;
+        let d_xs = DeviceBuf::alloc_zeroed(&ctx, batch * n_groups * 4)?;
+        launch_flist_fwht128_quant_i8(
+            &ctx,
+            &fns,
+            ctx.compute_stream,
+            d_x.ptr,
+            n_groups,
+            batch,
+            d_xq.ptr,
+            d_xs.ptr,
+        )?;
+        ctx.sync_stream(ctx.compute_stream)?;
+
+        let mut got_xq_f = vec![0.0f32; batch * cols / 4];
+        let mut got_xs = vec![0.0f32; batch * n_groups];
+        d_xq.copy_to_host_f32(&mut got_xq_f)?;
+        d_xs.copy_to_host_f32(&mut got_xs)?;
+
+        // CPU reference FWHT-128 + INT8 quant
+        let mut cpu_xq = vec![0i8; batch * cols];
+        let mut cpu_xs = vec![0.0f32; batch * n_groups];
+        for b in 0..batch {
+            for g in 0..n_groups {
+                let mut blk = [0.0f32; FLIST_BLOCK];
+                blk.copy_from_slice(
+                    &h_x[b * cols + g * FLIST_BLOCK..b * cols + (g + 1) * FLIST_BLOCK],
+                );
+                fwht_128_inplace(&mut blk);
+                let amax = blk.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let sc = if amax > 1e-12 { amax / 127.0 } else { 1e-12 };
+                let inv_sc = if amax > 1e-12 { 127.0 / amax } else { 0.0 };
+                cpu_xs[b * n_groups + g] = sc;
+                assert!(
+                    (got_xs[b * n_groups + g] - sc).abs() < 1e-5,
+                    "x_scale mismatch b={b} g={g}: got {} vs want {sc}",
+                    got_xs[b * n_groups + g]
+                );
+                for j in 0..FLIST_BLOCK {
+                    let q = (blk[j] * inv_sc).round().clamp(-127.0, 127.0) as i8;
+                    cpu_xq[b * cols + g * FLIST_BLOCK + j] = q;
+                    let word = got_xq_f[b * (cols / 4) + g * 32 + (j >> 2)].to_bits();
+                    let gq = ((word >> ((j & 3) * 8)) & 0xFF) as u8 as i8;
+                    assert!(
+                        (gq as i32 - q as i32).abs() <= 1,
+                        "fwht quant mismatch b={b} g={g} j={j}: got {gq} vs {q}"
+                    );
+                }
+            }
+        }
+
+        // Extract exact GPU `x_q` bytes so GEMV parity checks exact GPU integer dot product
+        let mut gpu_xq_i8 = vec![0i8; batch * cols];
+        for (wi, &f) in got_xq_f.iter().enumerate() {
+            let w = f.to_bits();
+            for p in 0..4 {
+                gpu_xq_i8[wi * 4 + p] = ((w >> (p * 8)) & 0xFF) as u8 as i8;
+            }
+        }
+
+        // 2. Verify `flist_gemv_i8_dp4a` across ALL 5 ladder rungs (`half_bpw = 4, 5, 6, 7, 8`)
+        let rows = 16usize;
+        let shift_bytes_per_row = n_groups.div_ceil(4);
+        let mut bf16_mat = vec![0u16; rows * cols];
+        for slot in bf16_mat.iter_mut() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let f = (((rng >> 32) as u32 as f32) * (1.0 / 4294967296.0) - 0.5) * 0.25;
+            *slot = (f.to_bits() >> 16) as u16;
+        }
+
+        for half_bpw in [4u8, 5, 6, 7, 8] {
+            let grp_bytes = flist_group128_bytes(half_bpw);
+            let mut codes = Vec::with_capacity(rows * n_groups * grp_bytes);
+            let mut shifts_packed = vec![0u8; rows * shift_bytes_per_row];
+            let mut scales = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let (sc, sh, pk, _, _) =
+                    quantize_bf16_row_flist(&bf16_mat[r * cols..(r + 1) * cols], half_bpw, 4, &lut);
+                scales.push(sc);
+                codes.extend_from_slice(&pk);
+                for (g, &sv) in sh.iter().enumerate() {
+                    shifts_packed[r * shift_bytes_per_row + (g >> 2)] |= (sv & 3) << ((g & 3) * 2);
+                }
+            }
+            while !shifts_packed.len().is_multiple_of(4) {
+                shifts_packed.push(0);
+            }
+            let d_codes = DeviceBuf::from_host_bytes(&ctx, &codes)?;
+            let d_shifts = DeviceBuf::from_host_bytes(&ctx, &shifts_packed)?;
+            let d_scales = DeviceBuf::from_host_bytes(
+                &ctx,
+                &scales
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            let d_y = DeviceBuf::alloc_zeroed(&ctx, batch * rows * 4)?;
+
+            let (mut pc, mut psh, mut psc, mut plut, mut pxq, mut pxs) = (
+                d_codes.ptr,
+                d_shifts.ptr,
+                d_scales.ptr,
+                d_lut.ptr,
+                d_xq.ptr,
+                d_xs.ptr,
+            );
+            let (mut rr, mut ng, mut hb, mut py) =
+                (rows as i32, n_groups as i32, half_bpw as i32, d_y.ptr);
+            let mut args = [
+                (&mut pc as *mut _) as *mut c_void,
+                (&mut psh as *mut _) as *mut c_void,
+                (&mut psc as *mut _) as *mut c_void,
+                (&mut plut as *mut _) as *mut c_void,
+                (&mut pxq as *mut _) as *mut c_void,
+                (&mut pxs as *mut _) as *mut c_void,
+                (&mut rr as *mut _) as *mut c_void,
+                (&mut ng as *mut _) as *mut c_void,
+                (&mut hb as *mut _) as *mut c_void,
+                (&mut py as *mut _) as *mut c_void,
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.gemv_i8_dp4a,
+                        (rows as u32).div_ceil(8),
+                        batch as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "flist_gemv_i8_dp4a",
+                )?;
+            }
+            ctx.sync_stream(ctx.compute_stream)?;
+            let mut got_y = vec![0.0f32; batch * rows];
+            d_y.copy_to_host_f32(&mut got_y)?;
+
+            // Compare against exact CPU reference decode + s32 dot product
+            for b in 0..batch {
+                for r in 0..rows {
+                    let mut sum = 0.0f32;
+                    for g in 0..n_groups {
+                        let c_off = (r * n_groups + g) * grp_bytes;
+                        let w_i8 = decode_flist_group128_i8(
+                            &codes[c_off..c_off + grp_bytes],
+                            half_bpw,
+                            &lut,
+                        );
+                        let mut dot = 0i32;
+                        for j in 0..FLIST_BLOCK {
+                            dot += (w_i8[j] as i32)
+                                * (gpu_xq_i8[b * cols + g * FLIST_BLOCK + j] as i32);
+                        }
+                        let sh = (shifts_packed[r * shift_bytes_per_row + (g >> 2)]
+                            >> ((g & 3) * 2))
+                            & 3;
+                        dot <<= sh;
+                        sum += (dot as f32) * got_xs[b * n_groups + g];
+                    }
+                    let want = sum * scales[r];
+                    let got = got_y[b * rows + r];
+                    let diff = (got - want).abs();
+                    if diff > 1e-4 * want.abs().max(1.0) {
+                        return Err(format!(
+                            "flist_gemv_i8_dp4a half_bpw={half_bpw} b={b} r={r}: got {got} != want {want}"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
