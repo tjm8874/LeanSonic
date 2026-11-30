@@ -412,4 +412,41 @@ theorem df2_shortlist_kernels_valid :
     (df2ShortlistKernelSuite.all checkSm120Kernel) = true := by
   decide
 
+/-! ### DFlash 2 GQA 4×8 Window Attention & Register-`x` 0-ULP Router Sweep (#322)
+
+Clean-room distillation of Basalt (`jesdga95/basalt`, MIT — PR `#974` by `@xyehya`, PR `#970` by
+`@HyacinthLo`) and TensorFold (`ashhart/TensorFold`, Apache-2.0 — PR `#5626` by `@joshuaswarren`).
+All four kernels satisfy SM120 occupancy bounds with `<= 16 KiB` SMEM and `STACK: 0`. -/
+
+/-- `df2_attn_q8_gqa4x8_split`: `Grid: (8, 8)`, `Block: 512`, `ptxas -v`: `REG:55`, `STACK:0`, `SHARED:9216 B`. -/
+def kDf2AttnQ8Gqa4x8Split : KernelResourceSpec :=
+  { name := "df2_attn_q8_gqa4x8_split", threadsPerCta := 512, rawRegsPerThread := 55,
+    userSmemPerCtaBytes := 9216, smemAlignPadBytes := 0, ctasPerSm := 2,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- `df2_attn_q8_gqa4x8_merge`: `Grid: (32, 8)`, `Block: 128`, `ptxas -v`: `REG:40`, `STACK:0`, `SHARED:1536 B`. -/
+def kDf2AttnQ8Gqa4x8Merge : KernelResourceSpec :=
+  { name := "df2_attn_q8_gqa4x8_merge", threadsPerCta := 128, rawRegsPerThread := 40,
+    userSmemPerCtaBytes := 1536, smemAlignPadBytes := 0, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- `ink2_bf16_router_regx_b`: `Grid: (2, B)`, `Block: 256`, `ptxas -v`: `REG:54`, `STACK:0`, `SHARED:10240 B`. -/
+def kInk2Bf16RouterRegxB : KernelResourceSpec :=
+  { name := "ink2_bf16_router_regx_b", threadsPerCta := 256, rawRegsPerThread := 54,
+    userSmemPerCtaBytes := 10240, smemAlignPadBytes := 0, ctasPerSm := 4,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- `q38_bf16_router_512_regx`: `Grid: (4, B)`, `Block: 256`, `ptxas -v`: `REG:58`, `STACK:0`, `SHARED:12544 B`. -/
+def kQ38Bf16Router512Regx : KernelResourceSpec :=
+  { name := "q38_bf16_router_512_regx", threadsPerCta := 256, rawRegsPerThread := 58,
+    userSmemPerCtaBytes := 12544, smemAlignPadBytes := 0, ctasPerSm := 4,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+def issue322KernelSuite : List KernelResourceSpec :=
+  [kDf2AttnQ8Gqa4x8Split, kDf2AttnQ8Gqa4x8Merge, kInk2Bf16RouterRegxB, kQ38Bf16Router512Regx]
+
+theorem issue322_kernels_valid :
+    (issue322KernelSuite.all checkSm120Kernel) = true := by
+  decide
+
 end LeanSonic.Proofs

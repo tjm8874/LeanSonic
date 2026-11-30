@@ -14,6 +14,10 @@
 // Attribution (#317): clean-room zero-buffer shortlist outside-LSE rejection sampling and 64-bit
 // `__clzll` tail-exact Gumbel-Max credited to Frankengine (https://github.com/Alexintosh/Frankengine,
 // Apache-2.0 License). No code was copied. See `CREDITS.md`.
+// Attribution (#322): clean-room GQA 4x8 fused window attention (`df2_attn_q8_gqa4x8_{split,merge}`),
+// single-barrier warp-sorted Top-16 (`df2_top16_part`), and empty-slot guard (`df2_select`) credited
+// to Basalt (https://github.com/jesdga95/basalt, MIT License — PR #974 by @xyehya). No code was
+// copied. See `CREDITS.md`.
 
 #ifndef __CUDACC_RTC__
 #include <stdint.h>
@@ -626,6 +630,177 @@ extern "C" __global__ void __launch_bounds__(512) df2_attn_q8(
     }
 }
 
+// Issue #322 Track 1a: GQA 4x8 Fused Window Attention (Stage 1: Fixed-Split KV Sweep).
+// One CTA per `(kvh, split)` sweeps `k_ring` / `v_ring` ONCE for all 4 GQA query heads × 8 draft
+// rows = 32 queries (32x fewer global KV ring loads!). Fixed `kSplits = 8` (ring-capacity-based,
+// independent of active length `hi - lo`) preserves consistent depth-invariant rounding.
+// Grid `(8, 8)`, Block `512` (16 warps; each warp handles 2 draft rows `t0` and `t0 + 4` for its
+// GQA head `qh = warp & 3`; `8,192 B` SMEM <= `16 KiB`, `STACK: 0`).
+extern "C" __global__ void __launch_bounds__(512, 2) df2_attn_q8_gqa4x8_split(
+    const float* __restrict__ q,        // [8, 4096]
+    const void* __restrict__ k_ring,    // [cap, 1024] FP32 or BF16
+    const void* __restrict__ v_ring,    // [cap, 1024] FP32 or BF16
+    int32_t lo,
+    int32_t hi,
+    int32_t cap,
+    int32_t kv_bf16,
+    float* __restrict__ split_out) {    // [8, 8, 32, 130]: [split, t, h, (m, l, o[128])]
+    pdl_wait();
+    pdl_trigger();
+    constexpr int kSplits = 8;
+    constexpr int kTile = 8;
+    __shared__ float4 s_k[kTile][32];   // 4,096 B
+    __shared__ float4 s_v[kTile][32];   // 4,096 B
+
+    const int kvh = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int qh = warp & 3;
+    const int t0 = warp >> 2;           // 0..3
+    const int t1 = t0 + 4;              // 4..7
+    const int h = kvh * 4 + qh;
+
+    const float4 q0 = reinterpret_cast<const float4*>(q + static_cast<size_t>(t0) * kDf2Q + h * 128)[lane];
+    const float4 q1 = reinterpret_cast<const float4*>(q + static_cast<size_t>(t1) * kDf2Q + h * 128)[lane];
+    const float scale = 0.08838834764831845f;
+
+    float m0 = -1e30f, l0 = 0.0f;
+    float o0x = 0.0f, o0y = 0.0f, o0z = 0.0f, o0w = 0.0f;
+    float m1 = -1e30f, l1 = 0.0f;
+    float o1x = 0.0f, o1y = 0.0f, o1z = 0.0f, o1w = 0.0f;
+
+    const int total = hi - lo;
+    const int chunk = (total + kSplits - 1) / kSplits;
+    const int p_lo = lo + sp * chunk;
+    const int p_hi = min(hi, p_lo + chunk);
+
+    for (int base = p_lo; base < p_hi; base += kTile) {
+        const int n_cur = min(kTile, p_hi - base);
+        // 512 threads cooperatively load up to `kTile = 8` K and V vectors (256 float4s each).
+        if (tid < n_cur * 32) {
+            const int j = tid >> 5;
+            const int l = tid & 31;
+            const size_t cell = static_cast<size_t>((base + j) % cap) * kDf2Kv + kvh * 128;
+            if (kv_bf16) {
+                const uint2 ku = reinterpret_cast<const uint2*>(k_ring)[(cell >> 2) + l];
+                s_k[j][l] = make_float4(
+                    bf16_to_f32(static_cast<uint16_t>(ku.x & 0xFFFFu)),
+                    bf16_to_f32(static_cast<uint16_t>(ku.x >> 16)),
+                    bf16_to_f32(static_cast<uint16_t>(ku.y & 0xFFFFu)),
+                    bf16_to_f32(static_cast<uint16_t>(ku.y >> 16)));
+            } else {
+                s_k[j][l] = reinterpret_cast<const float4*>(static_cast<const float*>(k_ring) + cell)[l];
+            }
+        } else if (tid >= 256 && (tid - 256) < n_cur * 32) {
+            const int idx = tid - 256;
+            const int j = idx >> 5;
+            const int l = idx & 31;
+            const size_t cell = static_cast<size_t>((base + j) % cap) * kDf2Kv + kvh * 128;
+            if (kv_bf16) {
+                const uint2 vu = reinterpret_cast<const uint2*>(v_ring)[(cell >> 2) + l];
+                s_v[j][l] = make_float4(
+                    bf16_to_f32(static_cast<uint16_t>(vu.x & 0xFFFFu)),
+                    bf16_to_f32(static_cast<uint16_t>(vu.x >> 16)),
+                    bf16_to_f32(static_cast<uint16_t>(vu.y & 0xFFFFu)),
+                    bf16_to_f32(static_cast<uint16_t>(vu.y >> 16)));
+            } else {
+                s_v[j][l] = reinterpret_cast<const float4*>(static_cast<const float*>(v_ring) + cell)[l];
+            }
+        }
+        __syncthreads();
+
+        for (int j = 0; j < n_cur; ++j) {
+            const float4 k4 = s_k[j][lane];
+            const float4 v4 = s_v[j][lane];
+            const float d0 = warp_sum(q0.x * k4.x + q0.y * k4.y + q0.z * k4.z + q0.w * k4.w) * scale;
+            const float mn0 = fmaxf(m0, d0);
+            const float a0 = ptx_exp(m0 - mn0);
+            const float pr0 = ptx_exp(d0 - mn0);
+            l0 = l0 * a0 + pr0;
+            m0 = mn0;
+            o0x = o0x * a0 + pr0 * v4.x;
+            o0y = o0y * a0 + pr0 * v4.y;
+            o0z = o0z * a0 + pr0 * v4.z;
+            o0w = o0w * a0 + pr0 * v4.w;
+
+            const float d1 = warp_sum(q1.x * k4.x + q1.y * k4.y + q1.z * k4.z + q1.w * k4.w) * scale;
+            const float mn1 = fmaxf(m1, d1);
+            const float a1 = ptx_exp(m1 - mn1);
+            const float pr1 = ptx_exp(d1 - mn1);
+            l1 = l1 * a1 + pr1;
+            m1 = mn1;
+            o1x = o1x * a1 + pr1 * v4.x;
+            o1y = o1y * a1 + pr1 * v4.y;
+            o1z = o1z * a1 + pr1 * v4.z;
+            o1w = o1w * a1 + pr1 * v4.w;
+        }
+        __syncthreads();
+    }
+
+    float* dst0 = split_out + ((static_cast<size_t>(sp) * 8 + t0) * 32 + h) * 130;
+    float* dst1 = split_out + ((static_cast<size_t>(sp) * 8 + t1) * 32 + h) * 130;
+    if (lane == 0) {
+        dst0[0] = m0;
+        dst0[1] = l0;
+        dst1[0] = m1;
+        dst1[1] = l1;
+    }
+    dst0[2 + lane * 4 + 0] = o0x;
+    dst0[2 + lane * 4 + 1] = o0y;
+    dst0[2 + lane * 4 + 2] = o0z;
+    dst0[2 + lane * 4 + 3] = o0w;
+    dst1[2 + lane * 4 + 0] = o1x;
+    dst1[2 + lane * 4 + 1] = o1y;
+    dst1[2 + lane * 4 + 2] = o1z;
+    dst1[2 + lane * 4 + 3] = o1w;
+}
+
+// Issue #322 Track 1a (Stage 2): Merges the 8 fixed KV splits from `df2_attn_q8_gqa4x8_split`
+// and quantizes the 128 head outputs into two Q8_64 groups.
+// Grid `(32, 8)`, Block `128` (`512 B` SMEM, `STACK: 0`).
+extern "C" __global__ void __launch_bounds__(128, 6) df2_attn_q8_gqa4x8_merge(
+    const float* __restrict__ split_out, // [8, 8, 32, 130]
+    uint32_t* __restrict__ xq,           // [8, 4096 / 4]
+    float* __restrict__ xs) {            // [8, 4096 / 64]
+    pdl_wait();
+    pdl_trigger();
+    constexpr int kSplits = 8;
+    __shared__ float smem_out[128];      // 512 B
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float m_max = -1e30f;
+    #pragma unroll
+    for (int sp = 0; sp < kSplits; ++sp) {
+        const float* src = split_out + ((static_cast<size_t>(sp) * 8 + t) * 32 + h) * 130;
+        if (src[1] > 0.0f) {
+            m_max = fmaxf(m_max, src[0]);
+        }
+    }
+    float den = 0.0f, num = 0.0f;
+    #pragma unroll
+    for (int sp = 0; sp < kSplits; ++sp) {
+        const float* src = split_out + ((static_cast<size_t>(sp) * 8 + t) * 32 + h) * 130;
+        const float sl = src[1];
+        if (sl > 0.0f) {
+            const float s = ptx_exp(src[0] - m_max);
+            den += sl * s;
+            num += src[2 + tid] * s;
+        }
+    }
+    smem_out[tid] = num * ptx_rcp(fmaxf(den, 1e-20f));
+    __syncthreads();
+    if (warp < 2) {
+        df2_quant_group(smem_out[warp * 64 + lane * 2], smem_out[warp * 64 + lane * 2 + 1], lane,
+                        xq + static_cast<size_t>(t) * (kDf2Q / 4), xs + t * (kDf2Q / 64), h * 2 + warp);
+    }
+}
+
 // act = silu(gate) * up of the eight block rows (`gu` = sum of `nsplit` partials of `[8, 2 *
 // ff]`, gate first) straight into Q8_64. Grid `8 * ff / 512` (8 warps = 8 groups each),
 // Block `256`.
@@ -679,6 +854,8 @@ extern "C" __global__ void df2_tap_quant(
 }
 
 __device__ __forceinline__ bool df2_before(float va, int ia, float vb, int ib) {
+    if (ib == 0x7fffffff) return ia != 0x7fffffff;
+    if (ia == 0x7fffffff) return false;
     return va > vb || (va == vb && ia < ib);
 }
 
@@ -727,8 +904,10 @@ extern "C" __global__ void __launch_bounds__(256) df2_top16_part(
     pdl_trigger();
     const float inv_cap = __fdividef(1.0f, cap); // fast reciprocal: no IEEE-division call
     constexpr int kPer = 20;                     // 20 * 256 = 5,120 >= ceil(200064 / 40) = 5,002
-    __shared__ float red_v[2][8];
-    __shared__ int red_i[2][8];
+    __shared__ float red_m[8];                   //   32 B
+    __shared__ float red_l[8];                   //   32 B
+    __shared__ float sw_v[8][kDf2Top];           //  512 B
+    __shared__ int sw_i[8][kDf2Top];             //  512 B
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -769,22 +948,11 @@ extern "C" __global__ void __launch_bounds__(256) df2_top16_part(
         m = nm;
     }
     if (lane == 0) {
-        red_v[1][warp] = m;
-        red_i[1][warp] = __float_as_int(l);
+        red_m[warp] = m;
+        red_l[warp] = l;
     }
-    __syncthreads();
-    float* out = part + (static_cast<size_t>(r) * kDf2Chunks + ch) * 34;
-    if (tid == 0) {
-        float bm = red_v[1][0], bl = __int_as_float(red_i[1][0]);
-        for (int w = 1; w < 8; ++w) {
-            const float om = red_v[1][w], ol = __int_as_float(red_i[1][w]);
-            const float nm = fmaxf(bm, om);
-            bl = bl * ptx_exp(bm - nm) + ol * ptx_exp(om - nm);
-            bm = nm;
-        }
-        out[32] = bm;
-        out[33] = bl;
-    }
+    // Issue #322 Track 1b: Each warp extracts its own Top-16 with pure warp shuffles (0 block
+    // barriers!), then a SINGLE `__syncthreads()` hands 8*16 = 128 candidates to warp 0.
     for (int k = 0; k < kDf2Top; ++k) {
         float bv = rv[0];
         int bi = ri[0];
@@ -795,18 +963,80 @@ extern "C" __global__ void __launch_bounds__(256) df2_top16_part(
                 bi = ri[u];
             }
         }
-        float win_v;
-        int win_i;
-        df2_reduce_pick8(bv, bi, warp, lane, red_v[k & 1], red_i[k & 1], win_v, win_i);
-        if (tid == 0) {
-            out[k] = win_v;
-            out[16 + k] = __int_as_float(win_i);
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, mask);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, mask);
+            if (df2_before(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            sw_v[warp][k] = bv;
+            sw_i[warp][k] = bi;
         }
         #pragma unroll
         for (int u = 0; u < kPer; ++u) {
-            if (ri[u] == win_i) {
+            if (ri[u] == bi) {
                 rv[u] = -3.0e38f;
                 ri[u] = 0x7fffffff;
+            }
+        }
+    }
+    __syncthreads();
+    if (warp != 0) return;
+
+    float* out = part + (static_cast<size_t>(r) * kDf2Chunks + ch) * 34;
+    if (lane == 0) {
+        float bm = red_m[0], bl = red_l[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float om = red_m[w], ol = red_l[w];
+            const float nm = fmaxf(bm, om);
+            bl = bl * ptx_exp(bm - nm) + ol * ptx_exp(om - nm);
+            bm = nm;
+        }
+        out[32] = bm;
+        out[33] = bl;
+    }
+    // Warp 0 merges 8 * 16 = 128 candidates (4 per lane) into exact sorted Top-16 (0-ULP).
+    float mv[4];
+    int mi[4];
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int idx = lane + u * 32;
+        mv[u] = sw_v[idx >> 4][idx & 15];
+        mi[u] = sw_i[idx >> 4][idx & 15];
+    }
+    for (int k = 0; k < kDf2Top; ++k) {
+        float bv = mv[0];
+        int bi = mi[0];
+        #pragma unroll
+        for (int u = 1; u < 4; ++u) {
+            if (df2_before(mv[u], mi[u], bv, bi)) {
+                bv = mv[u];
+                bi = mi[u];
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, mask);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, mask);
+            if (df2_before(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            out[k] = bv;
+            out[16 + k] = __int_as_float(bi);
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            if (mi[u] == bi) {
+                mv[u] = -3.0e38f;
+                mi[u] = 0x7fffffff;
             }
         }
     }
@@ -907,10 +1137,12 @@ extern "C" __global__ void __launch_bounds__(512) df2_select(
     pdl_wait();
     pdl_trigger();
     const float inv_cap = __fdividef(1.0f, cap); // fast reciprocal: no IEEE-division call
+    constexpr int kDf2Vocab = 200058;
     __shared__ float sg[8][kDf2Rank];            // 8,192 B
     __shared__ float s_sc[kDf2Top];
     __shared__ int s_id[kDf2Top];
     __shared__ int s_prev;
+    __shared__ int s_stop;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     for (int idx = threadIdx.x; idx < n * kDf2Rank; idx += 512) {
@@ -920,29 +1152,43 @@ extern "C" __global__ void __launch_bounds__(512) df2_select(
         }
         sg[idx >> 8][idx & 255] = v;
     }
-    if (threadIdx.x == 0) s_prev = anchor;
+    if (threadIdx.x == 0) {
+        s_prev = anchor;
+        s_stop = (anchor < 0 || anchor >= kDf2Vocab) ? 1 : 0;
+    }
     __syncthreads();
     for (int d = 0; d < n; ++d) {
+        if (s_stop) {
+            if (threadIdx.x == 0) {
+                ids[d] = -1;
+                conf[d] = 0.0f;
+            }
+            __syncthreads();
+            continue;
+        }
         const int prev = s_prev;
         const int cid = cand[d * 32 + warp];
-        const float raw = __int_as_float(cand[d * 32 + 16 + warp]);
+        const bool valid_c = (cid >= 0 && cid < kDf2Vocab);
+        const float raw = valid_c ? __int_as_float(cand[d * 32 + 16 + warp]) : -3.0e38f;
         float acc = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int pi = lane * 4 + j;  // pair index 0..127
-            const uint32_t pp = pred[static_cast<size_t>(prev) * 128 + pi];
-            const uint32_t sp = succ[static_cast<size_t>(cid) * 128 + pi];
-            const float g0 = sg[d][2 * pi];
-            const float g1 = sg[d][2 * pi + 1];
-            acc += (bf16_to_f32(static_cast<uint16_t>(pp & 0xFFFFu)) * g0) *
-                   bf16_to_f32(static_cast<uint16_t>(sp & 0xFFFFu));
-            acc += (bf16_to_f32(static_cast<uint16_t>(pp >> 16)) * g1) *
-                   bf16_to_f32(static_cast<uint16_t>(sp >> 16));
+        if (valid_c) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int pi = lane * 4 + j;  // pair index 0..127
+                const uint32_t pp = pred[static_cast<size_t>(prev) * 128 + pi];
+                const uint32_t sp = succ[static_cast<size_t>(cid) * 128 + pi];
+                const float g0 = sg[d][2 * pi];
+                const float g1 = sg[d][2 * pi + 1];
+                acc += (bf16_to_f32(static_cast<uint16_t>(pp & 0xFFFFu)) * g0) *
+                       bf16_to_f32(static_cast<uint16_t>(sp & 0xFFFFu));
+                acc += (bf16_to_f32(static_cast<uint16_t>(pp >> 16)) * g1) *
+                       bf16_to_f32(static_cast<uint16_t>(sp >> 16));
+            }
+            acc = warp_sum(acc);
         }
-        acc = warp_sum(acc);
         if (lane == 0) {
-            s_sc[warp] = raw + acc;
-            s_id[warp] = cid;
+            s_sc[warp] = valid_c ? (raw + acc) : -3.0e38f;
+            s_id[warp] = valid_c ? cid : 0x7fffffff;
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -950,21 +1196,29 @@ extern "C" __global__ void __launch_bounds__(512) df2_select(
             for (int c = 1; c < kDf2Top; ++c) {
                 if (df2_before(s_sc[c], s_id[c], s_sc[best], s_id[best])) best = c;
             }
-            // `tail = (m, l)` over the full vocabulary: swap the 16 candidates' target-only terms
-            // for their corrected ones.
-            const float top = cap * ptx_tanh(s_sc[best] * inv_cap);
-            const float m_t = tail[d * 2], l_t = tail[d * 2 + 1];
-            const float m_ref = fmaxf(top, m_t);
-            float z = l_t * ptx_exp(m_t - m_ref);
-            for (int c = 0; c < kDf2Top; ++c) {
-                const float raw_c = __int_as_float(cand[d * 32 + 16 + c]);
-                z += ptx_exp(cap * ptx_tanh(s_sc[c] * inv_cap) - m_ref) -
-                     ptx_exp(cap * ptx_tanh(raw_c * inv_cap) - m_ref);
+            if (s_id[best] < 0 || s_id[best] >= kDf2Vocab) {
+                ids[d] = -1;
+                conf[d] = 0.0f;
+                s_stop = 1;
+            } else {
+                // `tail = (m, l)` over the full vocabulary: swap valid candidates' target-only
+                // terms for their corrected ones.
+                const float top = cap * ptx_tanh(s_sc[best] * inv_cap);
+                const float m_t = tail[d * 2], l_t = tail[d * 2 + 1];
+                const float m_ref = fmaxf(top, m_t);
+                float z = l_t * ptx_exp(m_t - m_ref);
+                for (int c = 0; c < kDf2Top; ++c) {
+                    if (s_id[c] >= 0 && s_id[c] < kDf2Vocab) {
+                        const float raw_c = __int_as_float(cand[d * 32 + 16 + c]);
+                        z += ptx_exp(cap * ptx_tanh(s_sc[c] * inv_cap) - m_ref) -
+                             ptx_exp(cap * ptx_tanh(raw_c * inv_cap) - m_ref);
+                    }
+                }
+                z = fmaxf(z, ptx_exp(top - m_ref));
+                ids[d] = s_id[best];
+                conf[d] = __fdividef(ptx_exp(top - m_ref), z);
+                s_prev = s_id[best];
             }
-            z = fmaxf(z, ptx_exp(top - m_ref));
-            ids[d] = s_id[best];
-            conf[d] = __fdividef(ptx_exp(top - m_ref), z);
-            s_prev = s_id[best];
         }
         __syncthreads();
     }

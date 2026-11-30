@@ -1025,6 +1025,7 @@ struct Qwen38KernelFns {
     qsa_select_top512_batch: CUfunction,
     qsa_attn_batch: CUfunction,
     bf16_router_512_b4: CUfunction,
+    bf16_router_512_regx: Option<CUfunction>,
     softmax_topk10_batch: CUfunction,
     gr_prefill: Option<prefill::GrKernels>,
     qsa_fast: Option<qsa::QsaFastKernels>,
@@ -1965,6 +1966,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         qsa_select_top512_batch: get_fn("q38_qsa_select_top512_batch")?,
         qsa_attn_batch: get_fn("q38_qsa_attn_batch")?,
         bf16_router_512_b4: get_fn("q38_bf16_router_512_b4")?,
+        bf16_router_512_regx: optional_module_function(ctx, module, "q38_bf16_router_512_regx")?,
         softmax_topk10_batch: get_fn("q38_softmax_topk10_batch")?,
         gr_prefill: prefill::GrKernels::load(ctx, module)?,
         qsa_fast: qsa::QsaFastKernels::load(ctx, module)?,
@@ -6577,6 +6579,18 @@ impl Qwen38GpuEngine {
                     256,
                     &mut p_rt,
                     "q38_bf16_router_512",
+                )?;
+            } else if let Some(f_regx) = self.fns.bf16_router_512_regx.filter(|_| {
+                b_u32 >= 4 && std::env::var("LEANSONIC_ROUTER_REGX").map_or(true, |v| v != "0")
+            }) {
+                let mut p_rt = kargs![rw, mx, rlog, bc];
+                self.launch_kern(
+                    stream,
+                    f_regx,
+                    (4, b_u32),
+                    256,
+                    &mut p_rt,
+                    "q38_bf16_router_512_regx",
                 )?;
             } else {
                 let mut p_rt = kargs![rw, mx, rlog, bc];

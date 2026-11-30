@@ -4844,6 +4844,64 @@ extern "C" __global__ void ink2_bf16_gemm_router_b(
     }
 }
 
+// Issue #322 Track 2: 0-ULP Register-x Cached 4-Row ILP BF16 Router Sweep (`[128, 2304] x [B, 2304]^T`).
+// Attribution: clean-room distillation of Basalt (jesdga95/basalt, MIT, PR #970 by @HyacinthLo)
+// & TensorFold (ashhart/TensorFold, Apache-2.0, PR #5626 by @joshuaswarren). No code copied.
+// Cuts SMEM from 36,864 B -> 9,216 B (<= 16 KiB, 4 CTAs/SM), cuts redundant global `x` loads by
+// 8x (`16` CTAs -> `2` CTAs per token), and holds `COLS = 4` expert rows in flight per warp while
+// preserving the EXACT `accum_bf16_8` + `warp_sum` FMA order (`0-ULP` bit-identical to `B = 1`).
+// Grid: `(2, B)`, Block: `256` (8 warps × 8 rows/warp = 64 rows/CTA; 2 sweeps of 4 rows).
+extern "C" __global__ void __launch_bounds__(256, 4) ink2_bf16_router_regx_b(
+    const uint4* __restrict__ w_bf16_u128, // [128, 288]
+    const float4* __restrict__ x4_base,    // [B, 576]
+    float* __restrict__ y_base,            // [B, 128]
+    int32_t B) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float4 smem_x[576];         // 9,216 B (<= 16 KiB)
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int b = blockIdx.y;
+    if (b >= B) return;
+
+    const float4* src = x4_base + static_cast<size_t>(b) * 576u;
+    for (int i = tid; i < 576; i += 256) {
+        smem_x[i] = src[i];
+    }
+    __syncthreads();
+
+    const int row_base = blockIdx.x * 64 + warp_id * 8;
+    #pragma unroll
+    for (int grp = 0; grp < 2; ++grp) {
+        const int r0 = row_base + grp * 4;
+        const uint4* w0 = w_bf16_u128 + static_cast<size_t>(r0 + 0) * 288u;
+        const uint4* w1 = w_bf16_u128 + static_cast<size_t>(r0 + 1) * 288u;
+        const uint4* w2 = w_bf16_u128 + static_cast<size_t>(r0 + 2) * 288u;
+        const uint4* w3 = w_bf16_u128 + static_cast<size_t>(r0 + 3) * 288u;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int c8 = lane; c8 < 288; c8 += 32) {
+            const float4 x0 = smem_x[c8 * 2];
+            const float4 x1 = smem_x[c8 * 2 + 1];
+            a0 = accum_bf16_8(a0, w0[c8], x0, x1);
+            a1 = accum_bf16_8(a1, w1[c8], x0, x1);
+            a2 = accum_bf16_8(a2, w2[c8], x0, x1);
+            a3 = accum_bf16_8(a3, w3[c8], x0, x1);
+        }
+        a0 = warp_sum(a0);
+        a1 = warp_sum(a1);
+        a2 = warp_sum(a2);
+        a3 = warp_sum(a3);
+        if (lane == 0) {
+            float* dst = y_base + static_cast<size_t>(b) * kExp + r0;
+            dst[0] = a0;
+            dst[1] = a1;
+            dst[2] = a2;
+            dst[3] = a3;
+        }
+    }
+}
+
 // Grid: `(128, ceil(B / 4))`, Block: `32`. One warp per expert row; the row's 9 weight
 // vectors are loaded before `pdl_wait()` so they overlap the preceding kernel. Each lane
 // accumulates `c8 = lane, lane + 32, ...` and `warp_sum` reduces, exactly as
