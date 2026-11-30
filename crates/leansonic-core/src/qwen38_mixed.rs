@@ -198,6 +198,8 @@ pub(super) struct MixedExperts {
     _cold: PinnedHostBuf,
     pointers: DeviceBuf,
     bases: Z24LayerBases,
+    /// Per-expert `(gate_host_ptr, up_host_ptr, down_host_ptr)` for host-pinned experts; `(0, 0, 0)` for VRAM hot experts.
+    cold_host_ptrs: Box<[(u64, u64, u64); Q38_EXP]>,
 }
 
 impl MixedExperts {
@@ -212,6 +214,11 @@ impl MixedExperts {
     #[inline]
     pub(super) fn pointers_ptr(&self) -> u64 {
         self.pointers.ptr
+    }
+
+    #[inline]
+    pub(super) fn cold_host_ptrs(&self) -> &[(u64, u64, u64); Q38_EXP] {
+        &self.cold_host_ptrs
     }
 
     /// Move this layer's hot experts to pinned RAM without changing Z24 bytes or expert IDs.
@@ -244,10 +251,21 @@ impl MixedExperts {
             )?;
         }
         let end = hot.ptr + hot.byte_len as u64;
-        for entry in table.as_chunks_mut::<8>().0 {
+        let mut new_cold_host = self.cold_host_ptrs.clone();
+        for (idx, entry) in table.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let address = u64::from_ne_bytes(*entry);
             if (hot.ptr..end).contains(&address) {
-                *entry = (pinned.dev_ptr + (address - hot.ptr)).to_ne_bytes();
+                let off = address - hot.ptr;
+                *entry = (pinned.dev_ptr + off).to_ne_bytes();
+                let proj = idx / Q38_EXP;
+                let ex = idx % Q38_EXP;
+                let hptr = pinned.host_ptr as u64 + off;
+                match proj {
+                    0 => new_cold_host[ex].0 = hptr,
+                    1 => new_cold_host[ex].1 = hptr,
+                    2 => new_cold_host[ex].2 = hptr,
+                    _ => {}
+                }
             }
         }
         // Publish both replacements only after every fallible allocation and copy succeeds.
@@ -256,6 +274,7 @@ impl MixedExperts {
         // Finish it before exposing the replacement to the non-blocking compute stream.
         ctx.sync_stream(core::ptr::null_mut())?;
         self.pointers = pointers;
+        self.cold_host_ptrs = new_cold_host;
         self.hot = HotExpertSlab::HostPinned { _backing: pinned };
         Ok(count)
     }
@@ -329,6 +348,24 @@ impl MixedExperts {
                 hot.copy_from_host_at(proj * staging.len(), &staging)?;
             }
         }
+        let mut cold_host_ptrs = Box::new([(0u64, 0u64, 0u64); Q38_EXP]);
+        {
+            let mut cold_idx = 0usize;
+            for (expert, &is_hot) in selected.iter().enumerate() {
+                if !is_hot {
+                    let hbase = cold.host_ptr as u64;
+                    let g_off = cold_idx * EXPERT_BYTES;
+                    let u_off = (cold_count + cold_idx) * EXPERT_BYTES;
+                    let d_off = (2 * cold_count + cold_idx) * EXPERT_BYTES;
+                    cold_host_ptrs[expert] = (
+                        hbase + g_off as u64,
+                        hbase + u_off as u64,
+                        hbase + d_off as u64,
+                    );
+                    cold_idx += 1;
+                }
+            }
+        }
         Ok(Self {
             hot: HotExpertSlab::Vram(hot),
             _cold: cold,
@@ -337,6 +374,7 @@ impl MixedExperts {
                 up_packed_m1: bases[0] | (bases[1] << 16),
                 down_packed_m1: bases[2],
             },
+            cold_host_ptrs,
         })
     }
 }
@@ -380,5 +418,12 @@ impl SwitchMlpTier {
             .map(|offset| ptr + offset as u64),
             bases,
         ))
+    }
+
+    pub(super) fn spilled_host_ptrs(&self) -> Option<&[(u64, u64, u64); Q38_EXP]> {
+        match self {
+            Self::Mixed(m) => Some(m.cold_host_ptrs()),
+            _ => None,
+        }
     }
 }
