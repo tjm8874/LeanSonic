@@ -256,6 +256,7 @@ theorem chunked_prefill_yield_progress_and_bound (cursor chunkLen total : Nat)
 theorem coupon_collector_batch_k_bounded (c maxRows : Nat) (hc : 0 < c) (hle : c ≤ maxRows) :
     let kMax := (maxRows - c) / c
     c * (1 + kMax) ≤ maxRows := by
+  dsimp only
   have h1 : c * ((maxRows - c) / c) ≤ maxRows - c := Nat.mul_div_le (maxRows - c) c
   rw [Nat.mul_add, Nat.mul_one]
   omega
