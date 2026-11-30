@@ -2509,8 +2509,8 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 d_x_sc.copy_to_host_f32(&mut g_sc)?;
                 let mut g_sum_b = vec![0u8; (Q38_D / 32) * 4];
                 d_x_sum.copy_to_host_bytes(&mut g_sum_b)?;
-                for (i, c) in g_sum_b.chunks_exact(4).enumerate() {
-                    g_sum[i] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                for (i, c) in g_sum_b.as_chunks::<4>().0.iter().enumerate() {
+                    g_sum[i] = i32::from_le_bytes(*c);
                 }
                 let mut r_i8 = vec![0i8; Q38_D];
                 let mut r_sc = vec![0.0f32; Q38_D / 32];
@@ -2691,8 +2691,8 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                     let mut gpu_b = vec![0u8; 10 * Q38_D * 2];
                     d_dpart10.copy_to_host_bytes(&mut gpu_b)?;
                     let mut gpu_f16 = vec![0u16; 10 * Q38_D];
-                    for (i, c) in gpu_b.chunks_exact(2).enumerate() {
-                        gpu_f16[i] = u16::from_le_bytes([c[0], c[1]]);
+                    for (i, c) in gpu_b.as_chunks::<2>().0.iter().enumerate() {
+                        gpu_f16[i] = u16::from_le_bytes(*c);
                     }
                     let mut r_i8 = vec![0i8; Q38_D];
                     let mut r_sc = vec![0.0f32; Q38_D / 32];
