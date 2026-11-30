@@ -23,6 +23,7 @@ use crate::cuda_ffi::{
 use crate::inkling2_dflash2::{
     find_dflash2, load_dflash2_kernels, Dflash2DrafterGpu, Dflash2KernelFns,
 };
+use crate::inkling2_flist::{FlistExpertMatrixGpu, FlistRuntime};
 use crate::inkling2_mtp::{
     spec_copy_match, ContextCopyIndex, DsparkDrafterGpu, MtpKernelFns, SuffixDrafter,
 };
@@ -466,6 +467,11 @@ enum ExpertScales {
     Mxfp8 {
         s13: ExpertScalePlane,
         s2: ExpertScalePlane,
+    },
+    /// Issue #342: FLIST Quantization (`FWHT-128` × Weyl `INT8` Trellis × Shifter `span <= 3`).
+    Flist {
+        w13: FlistExpertMatrixGpu,
+        w2: FlistExpertMatrixGpu,
     },
 }
 
@@ -1487,6 +1493,7 @@ pub struct Inkling2GpuEngine {
     pub drafter: Option<DsparkDrafterGpu>,
     /// DFlash 2 block drafter (#103), preferred over DSpark for solo speculative rounds.
     pub dflash2: Option<Dflash2DrafterGpu>,
+    pub flist_rt: Option<FlistRuntime>,
     /// Per-sequence drafter choice when both drafters are loaded (multi-sequence engines).
     draft_sel: Vec<DraftSel>,
     pub spec_k: usize,
@@ -1536,6 +1543,23 @@ pub(crate) fn read_bf16_weight<'a>(
             if t.dtype == "BF16" && t.shape == shape && t.data.len() == count * 2 =>
         {
             Ok(std::borrow::Cow::Borrowed(t.data))
+        }
+        (Some(t), None, None)
+            if t.dtype == "F32" && t.shape == shape && t.data.len() == count * 4 =>
+        {
+            let mut out = Vec::with_capacity(count * 2);
+            for chunk in t.data.chunks_exact(4) {
+                let bits = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let bf = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+                    ((bits >> 16) as u16) | 0x0040
+                } else {
+                    let lsb = (bits >> 16) & 1;
+                    let rounded = bits.wrapping_add(0x7fff + lsb);
+                    (rounded >> 16) as u16
+                };
+                out.extend_from_slice(&bf.to_le_bytes());
+            }
+            Ok(std::borrow::Cow::Owned(out))
         }
         (None, Some(t), None) if t.dtype == "U8" && t.shape == [t.data.len()] => {
             crate::inkling_bf16_planes::unpack(t.data, count)
@@ -2995,19 +3019,42 @@ impl Inkling2GpuEngine {
             )?;
 
             let conv_to_f32_bytes = |name: &str, ch: usize| -> Vec<u8> {
-                let u16s = st.require(name, "BF16", &[ch, 1, 4]).as_u16_slice();
-                let mut out = Vec::with_capacity(ch * 16);
-                for &u in u16s {
-                    out.extend_from_slice(&bf16_to_f32(u).to_le_bytes());
+                let tv = st
+                    .get(name)
+                    .unwrap_or_else(|| panic!("missing required tensor `{name}`"));
+                assert_eq!(tv.shape, [ch, 1, 4], "tensor `{name}` shape mismatch");
+                if tv.dtype == "F32" {
+                    tv.data.to_vec()
+                } else {
+                    assert_eq!(tv.dtype, "BF16", "tensor `{name}` dtype mismatch");
+                    let u16s = tv.as_u16_slice();
+                    let mut out = Vec::with_capacity(ch * 16);
+                    for &u in u16s {
+                        out.extend_from_slice(&bf16_to_f32(u).to_le_bytes());
+                    }
+                    out
                 }
-                out
             };
             let static_conv_to_f32_bytes = |name: &str, ch: usize| -> Vec<u8> {
-                let u16s = st.require(name, "BF16", &[4, ch]).as_u16_slice();
+                let tv = st
+                    .get(name)
+                    .unwrap_or_else(|| panic!("missing required tensor `{name}`"));
+                assert_eq!(tv.shape, [4, ch], "tensor `{name}` shape mismatch");
                 let mut out = Vec::with_capacity(ch * 16);
-                for c in 0..ch {
-                    for &lag in &[3usize, 2, 1, 0] {
-                        out.extend_from_slice(&bf16_to_f32(u16s[lag * ch + c]).to_le_bytes());
+                if tv.dtype == "F32" {
+                    for c in 0..ch {
+                        for &lag in &[3usize, 2, 1, 0] {
+                            let off = (lag * ch + c) * 4;
+                            out.extend_from_slice(&tv.data[off..off + 4]);
+                        }
+                    }
+                } else {
+                    assert_eq!(tv.dtype, "BF16", "tensor `{name}` dtype mismatch");
+                    let u16s = tv.as_u16_slice();
+                    for c in 0..ch {
+                        for &lag in &[3usize, 2, 1, 0] {
+                            out.extend_from_slice(&bf16_to_f32(u16s[lag * ch + c]).to_le_bytes());
+                        }
                     }
                 }
                 out
@@ -3123,64 +3170,70 @@ impl Inkling2GpuEngine {
                     .upload(&ctx, count, il < NVFP4_LAYERS, &fns)
                     .map_err(|e| format!("{name}: {e}"))
             };
-            let (dtype, codes_per_byte) = if il < NVFP4_LAYERS {
-                ("U8", 2)
-            } else {
-                ("F8_E4M3", 1)
-            };
-            expert_views.push([
-                ExpertMatrix::read(
-                    &st,
-                    &format!("{pfx}mlp.experts.w13_weight"),
-                    dtype,
-                    &[N_EXP, 2 * FF, D / codes_per_byte],
-                )?,
-                ExpertMatrix::read(
-                    &st,
-                    &format!("{pfx}mlp.experts.w2_weight"),
-                    dtype,
-                    &[N_EXP, D, FF / codes_per_byte],
-                )?,
-            ]);
-            let expert_scales = if il < NVFP4_LAYERS {
-                ExpertScales::Nvfp4 {
-                    s13: load_scale(
-                        &format!("{pfx}mlp.experts.w13_weight_scale"),
-                        "F8_E4M3",
-                        &[N_EXP, 2 * FF, D / 16],
-                    )?,
-                    a13: DeviceBuf::from_host_bytes(
-                        &ctx,
-                        st.require(
-                            &format!("{pfx}mlp.experts.w13_weight_amax"),
-                            "F32",
-                            &[N_EXP],
-                        )
-                        .data,
-                    )?,
-                    s2: load_scale(
-                        &format!("{pfx}mlp.experts.w2_weight_scale"),
-                        "F8_E4M3",
-                        &[N_EXP, D, FF / 16],
-                    )?,
-                    a2: DeviceBuf::from_host_bytes(
-                        &ctx,
-                        st.require(&format!("{pfx}mlp.experts.w2_weight_amax"), "F32", &[N_EXP])
-                            .data,
-                    )?,
+            let w13_key = format!("{pfx}mlp.experts.w13_weight");
+            let w2_key = format!("{pfx}mlp.experts.w2_weight");
+            let expert_scales = if FlistExpertMatrixGpu::exists_in(&st, &w13_key)
+                && FlistExpertMatrixGpu::exists_in(&st, &w2_key)
+            {
+                expert_views.push([ExpertMatrix::Raw(&[]), ExpertMatrix::Raw(&[])]);
+                ExpertScales::Flist {
+                    w13: FlistExpertMatrixGpu::load(&ctx, &st, &w13_key, N_EXP, 2 * FF, D)?,
+                    w2: FlistExpertMatrixGpu::load(&ctx, &st, &w2_key, N_EXP, D, FF)?,
                 }
             } else {
-                ExpertScales::Mxfp8 {
-                    s13: load_scale(
-                        &format!("{pfx}mlp.experts.w13_weight_scale"),
-                        "U8",
-                        &[N_EXP, 2 * FF, D / 32],
-                    )?,
-                    s2: load_scale(
-                        &format!("{pfx}mlp.experts.w2_weight_scale"),
-                        "U8",
-                        &[N_EXP, D, FF / 32],
-                    )?,
+                let (dtype, codes_per_byte) = if il < NVFP4_LAYERS {
+                    ("U8", 2)
+                } else {
+                    ("F8_E4M3", 1)
+                };
+                expert_views.push([
+                    ExpertMatrix::read(&st, &w13_key, dtype, &[N_EXP, 2 * FF, D / codes_per_byte])?,
+                    ExpertMatrix::read(&st, &w2_key, dtype, &[N_EXP, D, FF / codes_per_byte])?,
+                ]);
+                if il < NVFP4_LAYERS {
+                    ExpertScales::Nvfp4 {
+                        s13: load_scale(
+                            &format!("{pfx}mlp.experts.w13_weight_scale"),
+                            "F8_E4M3",
+                            &[N_EXP, 2 * FF, D / 16],
+                        )?,
+                        a13: DeviceBuf::from_host_bytes(
+                            &ctx,
+                            st.require(
+                                &format!("{pfx}mlp.experts.w13_weight_amax"),
+                                "F32",
+                                &[N_EXP],
+                            )
+                            .data,
+                        )?,
+                        s2: load_scale(
+                            &format!("{pfx}mlp.experts.w2_weight_scale"),
+                            "F8_E4M3",
+                            &[N_EXP, D, FF / 16],
+                        )?,
+                        a2: DeviceBuf::from_host_bytes(
+                            &ctx,
+                            st.require(
+                                &format!("{pfx}mlp.experts.w2_weight_amax"),
+                                "F32",
+                                &[N_EXP],
+                            )
+                            .data,
+                        )?,
+                    }
+                } else {
+                    ExpertScales::Mxfp8 {
+                        s13: load_scale(
+                            &format!("{pfx}mlp.experts.w13_weight_scale"),
+                            "U8",
+                            &[N_EXP, 2 * FF, D / 32],
+                        )?,
+                        s2: load_scale(
+                            &format!("{pfx}mlp.experts.w2_weight_scale"),
+                            "U8",
+                            &[N_EXP, D, FF / 32],
+                        )?,
+                    }
                 }
             };
 
@@ -3217,6 +3270,7 @@ impl Inkling2GpuEngine {
                 let (up, down, group) = match &layer.expert_scales {
                     ExpertScales::Nvfp4 { s13, s2, .. } => (s13, s2, 16),
                     ExpertScales::Mxfp8 { s13, s2 } => (s13, s2, 32),
+                    ExpertScales::Flist { .. } => continue,
                 };
                 for (plane, raw_bytes) in [
                     (up, 2 * N_EXP * D * FF / group),
@@ -3433,6 +3487,14 @@ impl Inkling2GpuEngine {
             d_conv_hist_ptrs,
             drafter,
             dflash2,
+            flist_rt: if layers
+                .iter()
+                .any(|l| matches!(l.expert_scales, ExpertScales::Flist { .. }))
+            {
+                Some(FlistRuntime::new(&ctx, 64)?)
+            } else {
+                None
+            },
             draft_sel: vec![DraftSel::default(); n_seqs],
             spec_k,
             spec_drafted_total: 0,
@@ -7101,6 +7163,23 @@ impl Inkling2GpuEngine {
                         self.launch(stream, s2.kernels.mxfp8_down, (288, 1), 256, &mut dn_args)?;
                     }
                 }
+            }
+            ExpertScales::Flist { w13, w2 } => {
+                let rt = self
+                    .flist_rt
+                    .as_ref()
+                    .ok_or("FLIST layer loaded without FlistRuntime")?;
+                rt.enqueue_moe_layer(
+                    &self.ctx,
+                    stream,
+                    w13,
+                    w2,
+                    self.d_mlp_h.ptr,
+                    self.d_sel_ids.ptr,
+                    self.d_sel_wts.ptr,
+                    1,
+                    self.d_moe_y.ptr,
+                )?;
             }
         }
 
@@ -10841,7 +10920,7 @@ impl Inkling2GpuEngine {
                 ExpertScales::Nvfp4 { s13, s2, .. } => {
                     s13.kernels.nvfp4_tc_up_situ.is_some() && s2.kernels.nvfp4_tc_down.is_some()
                 }
-                ExpertScales::Mxfp8 { .. } => false,
+                ExpertScales::Mxfp8 { .. } | ExpertScales::Flist { .. } => false,
             };
         let [w13, w2] = &self.expert_weights[il];
         const EXP_W13_BYTES: usize = 2 * FF * (D / 2);
@@ -11298,6 +11377,7 @@ impl Inkling2GpuEngine {
         } else {
             0
         };
+        let mut moe_flist_combined = false;
         match &l.expert_scales {
             ExpertScales::Nvfp4 { s13, a13, s2, a2 } => {
                 let (opt_up, opt_dn, nvfp4_grid_x, nvfp4_block, nvfp4_tile_toks, nvfp4_smem) =
@@ -12244,10 +12324,28 @@ impl Inkling2GpuEngine {
                     )?;
                 }
             }
+            ExpertScales::Flist { w13, w2 } => {
+                let rt = self
+                    .flist_rt
+                    .as_ref()
+                    .ok_or("FLIST layer loaded without FlistRuntime")?;
+                rt.enqueue_moe_layer(
+                    &self.ctx,
+                    stream,
+                    w13,
+                    w2,
+                    self.prefill.layer_workspace.mlp_hidden,
+                    self.prefill.d_b_sel_ids.ptr,
+                    self.prefill.d_b_sel_wts.ptr,
+                    b_len,
+                    self.prefill.d_b_activations.ptr,
+                )?;
+                moe_flist_combined = true;
+            }
         }
 
         // Speculative verify: top-8 combine + MLP conv in one launch (unless already fused inside `verify_down_conv`).
-        let combine_conv = if moe_fused_conv_done {
+        let combine_conv = if moe_fused_conv_done || moe_flist_combined {
             None
         } else {
             match self.fns.moe_combine_conv4_b {
@@ -12262,7 +12360,7 @@ impl Inkling2GpuEngine {
                 _ => None,
             }
         };
-        if moe_fused_conv_done {
+        if moe_fused_conv_done || moe_flist_combined {
             // Zero-`pair_y` `verify_down_conv` already completed `W2 + Top-8 + mlp_sconv + residual`.
         } else if let Some(f_cc) = combine_conv {
             let mut ppy = self.prefill.layer_workspace.pair_output.ptr;
