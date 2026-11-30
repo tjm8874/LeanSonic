@@ -1220,7 +1220,11 @@ impl ServingBackend for InklingGpuServingBackend {
 }
 
 struct QwenGpuServingBackend {
-    gpu: Mutex<(Qwen38GpuEngine, Option<Qwen38MtpDrafter>)>,
+    gpu: Mutex<(
+        Qwen38GpuEngine,
+        Option<Qwen38MtpDrafter>,
+        leansonic_core::sticky_slot::StickySlotTable,
+    )>,
     tok: QwenBpeTokenizer,
     device_name: String,
     spec_k: usize,
@@ -1264,31 +1268,66 @@ impl ServingBackend for QwenGpuServingBackend {
             .gpu
             .lock()
             .map_err(|_| "GPU engine mutex poisoned".to_string())?;
-        let (gpu, mtp_opt) = &mut *guard;
-        gpu.reset()?;
-        if let Some(mtp) = mtp_opt.as_mut() {
-            mtp.reset();
-        }
+        let (gpu, mtp_opt, slots) = &mut *guard;
+        let acq =
+            slots
+                .acquire(&prompt_ids)
+                .unwrap_or(leansonic_core::sticky_slot::SlotAcquisition {
+                    slot_id: 0,
+                    reuse_len: 0,
+                });
+        let mtp_synced = mtp_opt
+            .as_ref()
+            .is_none_or(|m| m.position() == acq.reuse_len);
+        let reuse_len = if acq.reuse_len > 0 && gpu.current_pos() == acq.reuse_len && mtp_synced {
+            acq.reuse_len
+        } else {
+            gpu.reset()?;
+            if let Some(mtp) = mtp_opt.as_mut() {
+                mtp.reset();
+            }
+            0
+        };
         if prompt_ids.len() + max_new > gpu.max_ctx {
+            slots.release_free(0);
             return Err(format!(
                 "prompt_tokens ({}) + max_tokens ({max_new}) exceeds server max_ctx ({})",
                 prompt_ids.len(),
                 gpu.max_ctx
             ));
         }
+        let delta_prompt = &prompt_ids[reuse_len..];
 
         let refs = Qwen38MtpDrafter::target_q4_refs(gpu);
         let mut spec_k_auto = self.spec_k;
         let (next, first_draft, _prefill_ms) = if let Some(mtp) = mtp_opt.as_mut() {
-            let r = q38_spec_prefill_prompt(gpu, mtp, refs, &prompt_ids, max_new > 0)?;
+            let r = match q38_spec_prefill_prompt(gpu, mtp, refs, delta_prompt, max_new > 0) {
+                Ok(v) => v,
+                Err(e) => {
+                    slots.release_free(0);
+                    return Err(e);
+                }
+            };
             // Verify checkpoints after the prompt; `auto` drafts as deep as they fit (#306).
-            let k_vram = q38_spec_reserve_verify(gpu, self.spec_k, self.spec_auto)?;
+            let k_vram = match q38_spec_reserve_verify(gpu, self.spec_k, self.spec_auto) {
+                Ok(v) => v,
+                Err(e) => {
+                    slots.release_free(0);
+                    return Err(e);
+                }
+            };
             if self.spec_auto {
                 spec_k_auto = k_vram;
             }
             r
         } else {
-            let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
+            let (n0, p_ms) = match gpu.prefill_tokens(delta_prompt) {
+                Ok(v) => v,
+                Err(e) => {
+                    slots.release_free(0);
+                    return Err(e);
+                }
+            };
             (n0, 0, p_ms)
         };
         let mut dec = QwenChannelDecoder::new(effort != "none");
@@ -1354,6 +1393,14 @@ impl ServingBackend for QwenGpuServingBackend {
             on_delta(&tail);
         }
 
+        // Record exact committed prefix in VRAM (KV + GDN + ShortConv + PLE 9-tok window)
+        // for zero-copy in-place multi-turn sticky-slot reuse (#334).
+        let mut committed = Vec::with_capacity(prompt_ids.len() + generated.len());
+        committed.extend_from_slice(&prompt_ids);
+        committed.extend_from_slice(&generated);
+        committed.truncate(gpu.current_pos());
+        slots.release_cached(0, committed);
+
         let hit_stop = max_new > 0 && generated.len() < max_new;
         dec.finish(hit_stop);
         let finish_reason = if hit_stop {
@@ -1368,7 +1415,7 @@ impl ServingBackend for QwenGpuServingBackend {
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
-            prefill_chunks_executed: prompt_ids.len().div_ceil(PREFILL_CHUNK_TOKENS),
+            prefill_chunks_executed: delta_prompt.len().div_ceil(PREFILL_CHUNK_TOKENS),
             finish_reason,
             usage,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -1454,7 +1501,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             let active_spec = if mtp_opt.is_some() { spec_k } else { 0 };
             let device_name = gpu.ctx.device_name.clone();
             let backend: Arc<dyn ServingBackend> = Arc::new(QwenGpuServingBackend {
-                gpu: Mutex::new((gpu, mtp_opt)),
+                gpu: Mutex::new((
+                    gpu,
+                    mtp_opt,
+                    leansonic_core::sticky_slot::StickySlotTable::new(1),
+                )),
                 tok,
                 device_name,
                 spec_k: active_spec,
