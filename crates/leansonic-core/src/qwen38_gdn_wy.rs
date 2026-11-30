@@ -43,6 +43,10 @@ pub(super) struct GdnWyKernels {
     pub(super) ple_prep_wide: CUfunction,
     pub(super) ple_conv_wide: CUfunction,
     pub(super) q4_gemv_2560_r2: CUfunction,
+    pub(super) quantize_x_g32_i8: CUfunction,
+    pub(super) moe_prefill_i8g32_up_tile64: CUfunction,
+    pub(super) moe_prefill_i8g32_down_tile64: CUfunction,
+    pub(super) scatter_dpart10_f16: CUfunction,
 }
 
 impl GdnWyKernels {
@@ -173,6 +177,19 @@ impl GdnWyKernels {
         let Some(q4_gemv_2560_r2) = get("q38_q4_gemv_2560_r2")? else {
             return Ok(None);
         };
+        let Some(quantize_x_g32_i8) = get("q38_quantize_x_g32_i8")? else {
+            return Ok(None);
+        };
+        let Some(moe_prefill_i8g32_up_tile64) = get("q38_moe_prefill_i8g32_z24_up_tile64")? else {
+            return Ok(None);
+        };
+        let Some(moe_prefill_i8g32_down_tile64) = get("q38_moe_prefill_i8g32_z24_down_tile64")?
+        else {
+            return Ok(None);
+        };
+        let Some(scatter_dpart10_f16) = get("q38_scatter_dpart10_f16")? else {
+            return Ok(None);
+        };
         Ok(Some(Self {
             step_r32,
             step_ckpt_r32,
@@ -209,6 +226,10 @@ impl GdnWyKernels {
             ple_prep_wide,
             ple_conv_wide,
             q4_gemv_2560_r2,
+            quantize_x_g32_i8,
+            moe_prefill_i8g32_up_tile64,
+            moe_prefill_i8g32_down_tile64,
+            scatter_dpart10_f16,
         }))
     }
 }

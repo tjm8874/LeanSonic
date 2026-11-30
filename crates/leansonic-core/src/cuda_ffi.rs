@@ -196,6 +196,7 @@ pub struct CudaApi {
     pub cuStreamSynchronize: unsafe extern "C" fn(CUstream) -> CUresult,
     pub cuEventCreate: unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult,
     pub cuEventRecord: unsafe extern "C" fn(CUevent, CUstream) -> CUresult,
+    pub cuEventSynchronize: unsafe extern "C" fn(CUevent) -> CUresult,
     pub cuEventDestroy_v2: unsafe extern "C" fn(CUevent) -> CUresult,
     pub cuStreamWaitEvent: unsafe extern "C" fn(CUstream, CUevent, c_uint) -> CUresult,
     pub cuStreamBeginCapture_v2: unsafe extern "C" fn(CUstream, c_int) -> CUresult,
@@ -274,6 +275,7 @@ impl CudaContextHandle {
                 cuStreamSynchronize: load_sym(lib, "cuStreamSynchronize")?,
                 cuEventCreate: load_sym(lib, "cuEventCreate")?,
                 cuEventRecord: load_sym(lib, "cuEventRecord")?,
+                cuEventSynchronize: load_sym(lib, "cuEventSynchronize")?,
                 cuEventDestroy_v2: load_sym(lib, "cuEventDestroy_v2")?,
                 cuStreamWaitEvent: load_sym(lib, "cuStreamWaitEvent")?,
                 cuStreamBeginCapture_v2: load_sym(lib, "cuStreamBeginCapture_v2")?,
@@ -490,6 +492,16 @@ impl DeviceBuf {
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), self.ptr, bytes),
+                "cuMemcpyDtoH_v2",
+            )
+        }
+    }
+
+    pub fn copy_to_host_bytes(&self, dst: &mut [u8]) -> Result<(), String> {
+        assert!(dst.len() <= self.byte_len);
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), self.ptr, dst.len()),
                 "cuMemcpyDtoH_v2",
             )
         }

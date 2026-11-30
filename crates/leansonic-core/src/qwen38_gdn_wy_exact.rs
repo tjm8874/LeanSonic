@@ -1938,5 +1938,413 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         }
     }
 
+    // Issue #338: 4-Way `0-ULP` (`AVX-512 == AVX2 == Scalar == Blackwell`) Group-32 `S8 x U8 -> S32`
+    if use_case("q38_quantize_x_g32_i8")
+        || use_case("q38_moe_prefill_i8g32_z24_up_tile64")
+        || use_case("q38_moe_prefill_i8g32_z24_down_tile64")
+    {
+        use crate::qwen38_cpu_moe::{
+            f16_to_f32_0ulp, quantize_row_g32_i8_f32, run_cpu_experts_parallel_0ulp, CpuExpertJob,
+            CpuIsaTier, Z24_RECORD_BYTES,
+        };
+        let b = 20usize;
+        let d = Q38_D;
+        let ff = Q38_MOE_FF;
+        let g_up = d / 32; // 80
+        let g_dn = ff / 32; // 20
+
+        // Build deterministic FP16 inputs `[b, d]`
+        let x_f16_host: Vec<u16> = (0..(b * d))
+            .map(|i| {
+                let v = (((i * 17 + 3) % 2001) as f32 - 1000.0) * 0.002;
+                crate::qwen38_cpu_moe::f32_to_f16_0ulp(v)
+            })
+            .collect();
+        let x_f16_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(x_f16_host.as_ptr().cast(), x_f16_host.len() * 2)
+        };
+        let d_x_f16 = DeviceBuf::from_host_bytes(ctx, x_f16_bytes)?;
+        let s_q = if use_case("q38_quantize_x_g32_i8") {
+            s
+        } else {
+            0
+        };
+        let d_x_i8 = zeros(ctx, b * d - s_q)?;
+        let d_x_sc = zeros(ctx, b * g_up * 4)?;
+        let d_x_sum = zeros(ctx, b * g_up * 4)?;
+        let (mut pxf, mut pxi, mut pxsc, mut pxsm) =
+            (d_x_f16.ptr, d_x_i8.ptr, d_x_sc.ptr, d_x_sum.ptr);
+        run_unfiltered(
+            ctx,
+            m,
+            "q38_quantize_x_g32_i8",
+            (10, b as u32),
+            256,
+            &mut kargs![pxf, pxi, pxsc, pxsm],
+        )?;
+
+        if !short {
+            // Verify `q38_quantize_x_g32_i8` matches CPU `quantize_row_g32_i8_f32` bit-for-bit!
+            let mut gpu_xi8 = vec![0u8; b * d];
+            d_x_i8.copy_to_host_bytes(&mut gpu_xi8)?;
+            let mut gpu_xsc = vec![0.0f32; b * g_up];
+            d_x_sc.copy_to_host_f32(&mut gpu_xsc)?;
+            let mut gpu_xsum_b = vec![0u8; b * g_up * 4];
+            d_x_sum.copy_to_host_bytes(&mut gpu_xsum_b)?;
+            let gpu_xsum: Vec<i32> = gpu_xsum_b
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_ne_bytes(*c))
+                .collect();
+
+            let mut cpu_xi8 = vec![0i8; b * d];
+            let mut cpu_xsc = vec![0.0f32; b * g_up];
+            let mut cpu_xsum = vec![0i32; b * g_up];
+            let mut row_f32 = vec![0.0f32; d];
+            for t in 0..b {
+                for c in 0..d {
+                    row_f32[c] = f16_to_f32_0ulp(x_f16_host[t * d + c]);
+                }
+                quantize_row_g32_i8_f32(
+                    &row_f32,
+                    &mut cpu_xi8[t * d..(t + 1) * d],
+                    &mut cpu_xsc[t * g_up..(t + 1) * g_up],
+                    &mut cpu_xsum[t * g_up..(t + 1) * g_up],
+                );
+            }
+            for i in 0..(b * d) {
+                assert_eq!(
+                    gpu_xi8[i] as i8, cpu_xi8[i],
+                    "quantize_x_g32_i8 0-ULP mismatch at i={i}"
+                );
+            }
+            for i in 0..(b * g_up) {
+                assert_eq!(
+                    gpu_xsc[i].to_bits(),
+                    cpu_xsc[i].to_bits(),
+                    "quantize_x_g32_i8 scale mismatch at g={i}"
+                );
+                assert_eq!(
+                    gpu_xsum[i], cpu_xsum[i],
+                    "quantize_x_g32_i8 sum mismatch at g={i}"
+                );
+            }
+
+            if use_case("q38_moe_prefill_i8g32_z24_up_tile64")
+                || use_case("q38_moe_prefill_i8g32_z24_down_tile64")
+            {
+                // Build 2 synthetic Z24 experts (`ex = 0, 1`) in host memory + GPU device memory
+                let mk_z24_rec = |seed: u64| -> Vec<u8> {
+                    let mut v = vec![0u8; Z24_RECORD_BYTES];
+                    let mut st = seed;
+                    for byte in v.iter_mut() {
+                        st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        *byte = (st >> 56) as u8;
+                    }
+                    v
+                };
+                let g0 = mk_z24_rec(101);
+                let u0 = mk_z24_rec(202);
+                let d0 = mk_z24_rec(303);
+                let g1 = mk_z24_rec(404);
+                let u1 = mk_z24_rec(505);
+                let d1 = mk_z24_rec(606);
+
+                let d_g0 = DeviceBuf::from_host_bytes(ctx, &g0)?;
+                let d_u0 = DeviceBuf::from_host_bytes(ctx, &u0)?;
+                let d_d0 = DeviceBuf::from_host_bytes(ctx, &d0)?;
+                let d_g1 = DeviceBuf::from_host_bytes(ctx, &g1)?;
+                let d_u1 = DeviceBuf::from_host_bytes(ctx, &u1)?;
+                let d_d1 = DeviceBuf::from_host_bytes(ctx, &d1)?;
+
+                let mut ptr_tbl = vec![0u64; 3 * Q38_EXP];
+                ptr_tbl[0] = d_g0.ptr;
+                ptr_tbl[1] = d_g1.ptr;
+                ptr_tbl[Q38_EXP] = d_u0.ptr;
+                ptr_tbl[Q38_EXP + 1] = d_u1.ptr;
+                ptr_tbl[2 * Q38_EXP] = d_d0.ptr;
+                ptr_tbl[2 * Q38_EXP + 1] = d_d1.ptr;
+                let ptr_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(ptr_tbl.as_ptr().cast(), ptr_tbl.len() * 8)
+                };
+                let d_ptrs = DeviceBuf::from_host_bytes(ctx, ptr_bytes)?;
+
+                // Route all `b` tokens' slot 0 -> ex 0 (`17` rows) and slot 1 -> ex 1 (`19` rows)
+                let mut pairs_h = Vec::new();
+                for t in 0..17usize {
+                    pairs_h.push((t as i32) << 8);
+                }
+                for t in 0..19usize {
+                    pairs_h.push(((t as i32) << 8) | 1);
+                }
+                let tiles_h: Vec<[i32; 4]> = vec![[0, 0, 17, 0], [1, 17, 36, 0]];
+                let d_pairs = DeviceBuf::from_host_bytes(ctx, unsafe {
+                    std::slice::from_raw_parts(pairs_h.as_ptr().cast(), pairs_h.len() * 4)
+                })?;
+                let d_tiles = DeviceBuf::from_host_bytes(ctx, unsafe {
+                    std::slice::from_raw_parts(tiles_h.as_ptr().cast(), tiles_h.len() * 16)
+                })?;
+
+                let mut wts11_h = vec![0.0f32; b * 11];
+                for t in 0..b {
+                    wts11_h[t * 11] = 0.35 + 0.01 * (t as f32);
+                    wts11_h[t * 11 + 1] = 0.25 + 0.007 * (t as f32);
+                }
+                let d_wts11 = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&wts11_h))?;
+
+                let d_act_i8 = zeros(ctx, b * 10 * ff)?;
+                let d_act_sc = zeros(ctx, b * 10 * g_dn * 4)?;
+                let d_act_sum = zeros(ctx, b * 10 * g_dn * 4)?;
+                let d_dpart10 = zeros(ctx, b * 10 * d * 2)?;
+
+                let mut pg = d_ptrs.ptr;
+                let mut pu = d_ptrs.ptr + (Q38_EXP * 8) as u64;
+                let mut pd = d_ptrs.ptr + (2 * Q38_EXP * 8) as u64;
+                let mut z0 = 0u64;
+                let mut up_bases: u32 = 115 | (115 << 8) | (115 << 16) | (115 << 24);
+                let mut dn_bases: u32 = 115 | (115 << 8);
+                let (mut pt, mut pp, mut pai, mut pasc, mut pasm) = (
+                    d_tiles.ptr,
+                    d_pairs.ptr,
+                    d_act_i8.ptr,
+                    d_act_sc.ptr,
+                    d_act_sum.ptr,
+                );
+                run_unfiltered(
+                    ctx,
+                    m,
+                    "q38_moe_prefill_i8g32_z24_up_tile64",
+                    (20, 2),
+                    128,
+                    &mut kargs![
+                        pg, z0, z0, pu, z0, z0, up_bases, pxi, pxsc, pxsm, pt, pp, pai, pasc, pasm
+                    ],
+                )?;
+
+                let (mut pw, mut pdp) = (d_wts11.ptr, d_dpart10.ptr);
+                let mut col_blk_off = 0i32;
+                let mut out_stride = d as i32;
+                run_unfiltered(
+                    ctx,
+                    m,
+                    "q38_moe_prefill_i8g32_z24_down_tile64",
+                    (80, 2),
+                    128,
+                    &mut kargs![
+                        pd,
+                        z0,
+                        z0,
+                        dn_bases,
+                        pai,
+                        pasc,
+                        pasm,
+                        pt,
+                        pp,
+                        pw,
+                        col_blk_off,
+                        out_stride,
+                        pdp
+                    ],
+                )?;
+
+                let mut gpu_dpart_b = vec![0u8; b * 10 * d * 2];
+                d_dpart10.copy_to_host_bytes(&mut gpu_dpart_b)?;
+                let gpu_dpart: Vec<u16> = gpu_dpart_b
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_ne_bytes(*c))
+                    .collect();
+
+                let jobs = [
+                    CpuExpertJob {
+                        gate_ptr: g0.as_ptr(),
+                        up_ptr: u0.as_ptr(),
+                        down_ptr: d0.as_ptr(),
+                        start: 0,
+                        end: 17,
+                        compact_off: 0,
+                    },
+                    CpuExpertJob {
+                        gate_ptr: g1.as_ptr(),
+                        up_ptr: u1.as_ptr(),
+                        down_ptr: d1.as_ptr(),
+                        start: 17,
+                        end: 36,
+                        compact_off: 17,
+                    },
+                ];
+
+                // Test ALL available CPU ISA tiers (`Scalar`, `Avx2Fma`, `Avx512Vnni`) against Blackwell!
+                let mut tiers = vec![CpuIsaTier::Scalar];
+                let det = CpuIsaTier::detect();
+                if det != CpuIsaTier::Scalar {
+                    tiers.push(det);
+                }
+                #[cfg(target_arch = "x86_64")]
+                if det == CpuIsaTier::Avx512Vnni {
+                    tiers.push(CpuIsaTier::Avx2Fma);
+                }
+
+                for tier in tiers {
+                    let mut cpu_dpart = vec![0u16; b * 10 * d];
+                    run_cpu_experts_parallel_0ulp(
+                        tier,
+                        &jobs,
+                        up_bases,
+                        dn_bases,
+                        &pairs_h,
+                        &cpu_xi8,
+                        &cpu_xsc,
+                        &cpu_xsum,
+                        &wts11_h,
+                        cpu_dpart.as_mut_ptr() as usize,
+                        0,
+                        2,
+                    );
+                    for i in 0..cpu_dpart.len() {
+                        assert_eq!(
+                            cpu_dpart[i], gpu_dpart[i],
+                            "4-Way 0-ULP mismatch ({tier:?} vs Blackwell) at idx={i}: cpu=0x{:04x} gpu=0x{:04x}",
+                            cpu_dpart[i], gpu_dpart[i]
+                        );
+                    }
+                    eprintln!(
+                        "[PASS] 4-Way 0-ULP Verified: {tier:?} == Blackwell sm_120a ({} f16 outputs exact!)",
+                        cpu_dpart.len()
+                    );
+                }
+            }
+        } else if use_case("q38_moe_prefill_i8g32_z24_up_tile64")
+            || use_case("q38_moe_prefill_i8g32_z24_down_tile64")
+        {
+            // Planted-fault Red Control (`short = true`): shrink output buffer by 1 byte!
+            let rec = zeros(ctx, Z24_RECORD_BYTES)?;
+            let mut ptr_tbl = vec![0u64; 3 * Q38_EXP];
+            ptr_tbl[0] = rec.ptr;
+            ptr_tbl[Q38_EXP] = rec.ptr;
+            ptr_tbl[2 * Q38_EXP] = rec.ptr;
+            let d_ptrs = DeviceBuf::from_host_bytes(ctx, unsafe {
+                std::slice::from_raw_parts(ptr_tbl.as_ptr().cast(), ptr_tbl.len() * 8)
+            })?;
+            let pairs_h: Vec<i32> = (0..b as i32).map(|t| (t << 8) | 9).collect();
+            let tiles_h: Vec<[i32; 4]> = vec![[0, 0, b as i32, 0]];
+            let d_pairs = DeviceBuf::from_host_bytes(ctx, unsafe {
+                std::slice::from_raw_parts(pairs_h.as_ptr().cast(), pairs_h.len() * 4)
+            })?;
+            let d_tiles = DeviceBuf::from_host_bytes(ctx, unsafe {
+                std::slice::from_raw_parts(tiles_h.as_ptr().cast(), tiles_h.len() * 16)
+            })?;
+            let d_wts11 = zeros(ctx, b * 11 * 4)?;
+            let s_up = if use_case("q38_moe_prefill_i8g32_z24_up_tile64") {
+                1
+            } else {
+                0
+            };
+            let s_dn = if use_case("q38_moe_prefill_i8g32_z24_down_tile64") {
+                2
+            } else {
+                0
+            };
+            let d_act_i8 = zeros(ctx, b * 10 * ff - s_up)?;
+            let d_act_sc = zeros(ctx, b * 10 * g_dn * 4)?;
+            let d_act_sum = zeros(ctx, b * 10 * g_dn * 4)?;
+            let d_dpart10 = zeros(ctx, b * 10 * d * 2 - s_dn)?;
+            let mut pg = d_ptrs.ptr;
+            let mut pu = d_ptrs.ptr + (Q38_EXP * 8) as u64;
+            let mut pd = d_ptrs.ptr + (2 * Q38_EXP * 8) as u64;
+            let mut z0 = 0u64;
+            let mut up_bases: u32 = 115 | (115 << 8) | (115 << 16) | (115 << 24);
+            let mut dn_bases: u32 = 115 | (115 << 8);
+            let (mut pt, mut pp, mut pai, mut pasc, mut pasm, mut pw, mut pdp) = (
+                d_tiles.ptr,
+                d_pairs.ptr,
+                d_act_i8.ptr,
+                d_act_sc.ptr,
+                d_act_sum.ptr,
+                d_wts11.ptr,
+                d_dpart10.ptr,
+            );
+            if use_case("q38_moe_prefill_i8g32_z24_up_tile64") {
+                run_unfiltered(
+                    ctx,
+                    m,
+                    "q38_moe_prefill_i8g32_z24_up_tile64",
+                    (20, 1),
+                    128,
+                    &mut kargs![
+                        pg, z0, z0, pu, z0, z0, up_bases, pxi, pxsc, pxsm, pt, pp, pai, pasc, pasm
+                    ],
+                )?;
+            } else {
+                let mut col_blk_off = 0i32;
+                let mut out_stride = d as i32;
+                run_unfiltered(
+                    ctx,
+                    m,
+                    "q38_moe_prefill_i8g32_z24_down_tile64",
+                    (80, 1),
+                    128,
+                    &mut kargs![
+                        pd,
+                        z0,
+                        z0,
+                        dn_bases,
+                        pai,
+                        pasc,
+                        pasm,
+                        pt,
+                        pp,
+                        pw,
+                        col_blk_off,
+                        out_stride,
+                        pdp
+                    ],
+                )?;
+            }
+        }
+    }
+
+    // 32. `q38_scatter_dpart10_f16` (Issue #338 compact CPU->GPU scatter)
+    if use_case("q38_scatter_dpart10_f16") {
+        let count = 7usize;
+        let max_slot10 = 16usize;
+        let src_h: Vec<u16> = (0..count * 2560).map(|i| ((i * 7 + 3) & 0x3FFF) as u16).collect();
+        let slots_h: Vec<u32> = vec![0, 3, 5, 7, 9, 12, 15];
+        let d_src = DeviceBuf::from_host_bytes(ctx, unsafe {
+            std::slice::from_raw_parts(src_h.as_ptr().cast(), src_h.len() * 2)
+        })?;
+        let d_slots = DeviceBuf::from_host_bytes(ctx, unsafe {
+            std::slice::from_raw_parts(slots_h.as_ptr().cast(), slots_h.len() * 4)
+        })?;
+        let d_dst = zeros(ctx, max_slot10 * 2560 * 2 - s * 16)?;
+        let (mut psrc, mut pslots, mut pdst, mut cnt) =
+            (d_src.ptr, d_slots.ptr, d_dst.ptr, count as i32);
+        run(
+            ctx,
+            m,
+            "q38_scatter_dpart10_f16",
+            (count as u32, 1),
+            320,
+            &mut kargs![psrc, pslots, pdst, cnt],
+        )?;
+        if !short {
+            let mut got = vec![0u16; max_slot10 * 2560];
+            d_dst.copy_to_host_bytes(unsafe {
+                std::slice::from_raw_parts_mut(got.as_mut_ptr().cast(), got.len() * 2)
+            })?;
+            for (k, &slot) in slots_h.iter().enumerate() {
+                for j in 0..2560 {
+                    assert_eq!(
+                        got[slot as usize * 2560 + j],
+                        src_h[k * 2560 + j],
+                        "q38_scatter_dpart10_f16 mismatch at k={k} j={j}"
+                    );
+                }
+            }
+        }
+    }
+
     Ok(())
 }

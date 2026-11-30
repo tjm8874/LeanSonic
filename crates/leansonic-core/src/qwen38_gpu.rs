@@ -119,6 +119,8 @@ macro_rules! kargs {
 
 #[path = "qwen38_gdn_wy.rs"]
 pub(crate) mod gdn_wy;
+#[path = "qwen38_hybrid_spilled.rs"]
+mod hybrid_spilled;
 #[path = "qwen38_prefill.rs"]
 pub(crate) mod prefill;
 #[path = "qwen38_qsa.rs"]
@@ -1197,7 +1199,21 @@ impl Qwen38BatchBuffers {
             align256(b * Q38_TOP_K * Q38_MOE_FF * 2) + align256(b * Q38_TOP_K * dpart_cols * 2);
         let moe_shared_work =
             align256(b * 1_281 * 4) + align256(b * Q38_MOE_FF * 2) + weight_tile_reserve;
-        let moe_work = moe_routed_work.max(moe_routed_fp16).max(moe_shared_work);
+        let hybrid_ring_work = if b <= 2048 {
+            let ring_k = if b <= 1024 { 4 } else { 2 };
+            align256(b * Q38_D)
+                + align256(b * (Q38_D / 32) * 4) * 2
+                + align256(b * Q38_TOP_K * Q38_MOE_FF)
+                + align256(b * Q38_TOP_K * (Q38_MOE_FF / 32) * 4) * 2
+                + align256(b * Q38_TOP_K * Q38_D * 2)
+                + 2 * ring_k * (3 * crate::qwen38_cpu_moe::Z24_RECORD_BYTES)
+        } else {
+            0
+        };
+        let moe_work = moe_routed_work
+            .max(moe_routed_fp16)
+            .max(moe_shared_work)
+            .max(hybrid_ring_work);
 
         let arena_bytes =
             gr_arena_bytes.max(work_off + ple_work.max(gdn_work).max(qsa_work).max(moe_work));
@@ -1818,6 +1834,7 @@ pub struct Qwen38GpuEngine {
     cert_head: Option<crate::certified_head::CertifiedHeadGpu>,
     logits_dirty: std::cell::Cell<bool>,
     wide_prefill: Option<prefill::PrefillWorkspace>,
+    hybrid_spilled: std::cell::RefCell<Option<hybrid_spilled::HybridSpilledWorkspace>>,
     batch_bufs: Option<Qwen38BatchBuffers>,
     verify_ckpt: Option<Qwen38VerifyRowCkpt>,
     host_pos: usize,
@@ -2862,6 +2879,7 @@ impl Qwen38GpuEngine {
             cert_head: None,
             logits_dirty: std::cell::Cell::new(false),
             wide_prefill: None,
+            hybrid_spilled: std::cell::RefCell::new(None),
             batch_bufs: None,
             verify_ckpt: None,
             host_pos: 0,
@@ -6674,143 +6692,188 @@ impl Qwen38GpuEngine {
                     if let Some((mut src_ptr_table, mut hot_lo, mut hot_hi)) =
                         layer.switch_mlp.spilled_info()
                     {
-                        let n_slices: i32 = std::env::var("LEANSONIC_MOE_DOWN_SLICES")
-                            .ok()
-                            .and_then(|v| v.parse::<i32>().ok())
-                            .filter(|&n| n == 2 || n == 4)
-                            .unwrap_or(if b_count >= 2048 { 4 } else { 2 });
-                        let dpart_cols = Q38_D / (n_slices as usize);
-                        let (mut stage_vram_base, mut max_stage) =
-                            bb.spilled_stage_region(b_count, dpart_cols);
-                        let mut max_res_tiles = (512 + (10 * b_u32).div_ceil(64))
-                            .min(bb.wide_items_cap() as u32)
-                            as i32;
-                        let mut max_spilled_items = bb.wide_spilled_items_cap() as i32;
-                        let mut res_tiles_ptr = bb.wide_tiles_ptr();
-                        let mut spilled_items_ptr = bb.wide_spilled_items_ptr();
-                        let mut override_ptrs = bb.wide_override_ptrs_ptr();
-                        let mut stage_list_ptr = bb.wide_stage_list_ptr();
-                        let mut counts3_ptr = bb.wide_counts3_ptr();
+                        let hybrid_ran =
+                            if let Some(cold_host_ptrs) = layer.switch_mlp.spilled_host_ptrs() {
+                                self.try_run_hybrid_spilled_moe_i8g32(
+                                    stream,
+                                    bb,
+                                    gk,
+                                    cold_host_ptrs,
+                                    b_count,
+                                    xp_mixed,
+                                    eoff,
+                                    epairs,
+                                    swts,
+                                    mout,
+                                    src_ptr_table,
+                                    up_bases,
+                                    dn_bases,
+                                )?
+                            } else {
+                                false
+                            };
+                        if !hybrid_ran {
+                            let n_slices: i32 = std::env::var("LEANSONIC_MOE_DOWN_SLICES")
+                                .ok()
+                                .and_then(|v| v.parse::<i32>().ok())
+                                .filter(|&n| n == 2 || n == 4)
+                                .unwrap_or(if b_count >= 2048 { 4 } else { 2 });
+                            let dpart_cols = Q38_D / (n_slices as usize);
+                            let (mut stage_vram_base, mut max_stage) =
+                                bb.spilled_stage_region(b_count, dpart_cols);
+                            let mut max_res_tiles = (512 + (10 * b_u32).div_ceil(64))
+                                .min(bb.wide_items_cap() as u32)
+                                as i32;
+                            let mut max_spilled_items = bb.wide_spilled_items_cap() as i32;
+                            let mut res_tiles_ptr = bb.wide_tiles_ptr();
+                            let mut spilled_items_ptr = bb.wide_spilled_items_ptr();
+                            let mut override_ptrs = bb.wide_override_ptrs_ptr();
+                            let mut stage_list_ptr = bb.wide_stage_list_ptr();
+                            let mut counts3_ptr = bb.wide_counts3_ptr();
 
-                        let mut p_sp_plan = kargs![
-                            eoff,
-                            src_ptr_table,
-                            hot_lo,
-                            hot_hi,
-                            max_res_tiles,
-                            max_spilled_items,
-                            max_stage,
-                            stage_vram_base,
-                            override_ptrs,
-                            res_tiles_ptr,
-                            spilled_items_ptr,
-                            stage_list_ptr,
-                            counts3_ptr
-                        ];
-                        self.launch_kern(
-                            stream,
-                            gk.moe_build_spilled_plan_wide,
-                            (1, 1),
-                            512,
-                            &mut p_sp_plan,
-                            "q38_moe_build_spilled_plan_wide",
-                        )?;
-
-                        if max_stage > 0 {
-                            let mut p_stg = kargs![
+                            let mut p_sp_plan = kargs![
+                                eoff,
                                 src_ptr_table,
+                                hot_lo,
+                                hot_hi,
+                                max_res_tiles,
+                                max_spilled_items,
+                                max_stage,
+                                stage_vram_base,
+                                override_ptrs,
+                                res_tiles_ptr,
+                                spilled_items_ptr,
+                                stage_list_ptr,
+                                counts3_ptr
+                            ];
+                            self.launch_kern(
+                                stream,
+                                gk.moe_build_spilled_plan_wide,
+                                (1, 1),
+                                512,
+                                &mut p_sp_plan,
+                                "q38_moe_build_spilled_plan_wide",
+                            )?;
+
+                            if max_stage > 0 {
+                                let mut p_stg = kargs![
+                                    src_ptr_table,
+                                    gw_p,
+                                    glo_p,
+                                    ghi_p,
+                                    uw_p,
+                                    ulo_p,
+                                    uhi_p,
+                                    dw_p,
+                                    dlo_p,
+                                    dhi_p,
+                                    stage_list_ptr,
+                                    counts3_ptr,
+                                    stage_vram_base
+                                ];
+                                self.launch_kern(
+                                    stream,
+                                    gk.moe_stage_spilled_experts,
+                                    (713, max_stage as u32),
+                                    256,
+                                    &mut p_stg,
+                                    "q38_moe_stage_spilled_experts",
+                                )?;
+                            }
+
+                            let has_res_or_stage = hot_hi > hot_lo || max_stage > 0;
+                            let mut act10_fp16 = bb.moe_act11_ptr();
+                            let mut ovr_gate = override_ptrs;
+                            let mut ovr_up = override_ptrs + (Q38_EXP * 8) as u64;
+                            let mut ovr_down = override_ptrs + (2 * Q38_EXP * 8) as u64;
+                            let mut zero_u64 = 0u64;
+
+                            if has_res_or_stage {
+                                let mut p_up_res = kargs![
+                                    ovr_gate,
+                                    zero_u64,
+                                    zero_u64,
+                                    ovr_up,
+                                    zero_u64,
+                                    zero_u64,
+                                    up_bases,
+                                    xp_mixed,
+                                    res_tiles_ptr,
+                                    epairs,
+                                    act10_fp16
+                                ];
+                                self.launch_kern(
+                                    stream,
+                                    gk.moe_prefill_up_tile64,
+                                    (20, max_res_tiles as u32),
+                                    128,
+                                    &mut p_up_res,
+                                    "q38_moe_prefill_tc_z24_up_tile64",
+                                )?;
+                            }
+
+                            let mut p_up_sp = kargs![
                                 gw_p,
                                 glo_p,
                                 ghi_p,
                                 uw_p,
                                 ulo_p,
                                 uhi_p,
-                                dw_p,
-                                dlo_p,
-                                dhi_p,
-                                stage_list_ptr,
-                                counts3_ptr,
-                                stage_vram_base
-                            ];
-                            self.launch_kern(
-                                stream,
-                                gk.moe_stage_spilled_experts,
-                                (713, max_stage as u32),
-                                256,
-                                &mut p_stg,
-                                "q38_moe_stage_spilled_experts",
-                            )?;
-                        }
-
-                        let has_res_or_stage = hot_hi > hot_lo || max_stage > 0;
-                        let mut act10_fp16 = bb.moe_act11_ptr();
-                        let mut ovr_gate = override_ptrs;
-                        let mut ovr_up = override_ptrs + (Q38_EXP * 8) as u64;
-                        let mut ovr_down = override_ptrs + (2 * Q38_EXP * 8) as u64;
-                        let mut zero_u64 = 0u64;
-
-                        if has_res_or_stage {
-                            let mut p_up_res = kargs![
-                                ovr_gate,
-                                zero_u64,
-                                zero_u64,
-                                ovr_up,
-                                zero_u64,
-                                zero_u64,
                                 up_bases,
                                 xp_mixed,
-                                res_tiles_ptr,
+                                spilled_items_ptr,
+                                counts3_ptr,
                                 epairs,
                                 act10_fp16
                             ];
                             self.launch_kern(
                                 stream,
-                                gk.moe_prefill_up_tile64,
-                                (20, max_res_tiles as u32),
+                                gk.moe_prefill_up_spilled,
+                                (20, max_spilled_items as u32),
                                 128,
-                                &mut p_up_res,
-                                "q38_moe_prefill_tc_z24_up_tile64",
+                                &mut p_up_sp,
+                                "q38_moe_prefill_tc_z24_up_spilled",
                             )?;
-                        }
 
-                        let mut p_up_sp = kargs![
-                            gw_p,
-                            glo_p,
-                            ghi_p,
-                            uw_p,
-                            ulo_p,
-                            uhi_p,
-                            up_bases,
-                            xp_mixed,
-                            spilled_items_ptr,
-                            counts3_ptr,
-                            epairs,
-                            act10_fp16
-                        ];
-                        self.launch_kern(
-                            stream,
-                            gk.moe_prefill_up_spilled,
-                            (20, max_spilled_items as u32),
-                            128,
-                            &mut p_up_sp,
-                            "q38_moe_prefill_tc_z24_up_spilled",
-                        )?;
+                            let mut dpart10 = bb.down_part10_ptr(b_count);
+                            let mut slice_stride = dpart_cols as i32;
+                            let mut slice_cols4 = slice_stride / 4;
+                            let blk32_per_slice = slice_stride / 32;
+                            for sl in 0..n_slices {
+                                let mut col_blk_off = sl * blk32_per_slice;
+                                let mut col4_off = sl * slice_cols4;
+                                if has_res_or_stage {
+                                    let mut p_dn_res = kargs![
+                                        ovr_down,
+                                        zero_u64,
+                                        zero_u64,
+                                        dn_bases,
+                                        act10_fp16,
+                                        res_tiles_ptr,
+                                        epairs,
+                                        swts,
+                                        col_blk_off,
+                                        slice_stride,
+                                        dpart10
+                                    ];
+                                    self.launch_kern(
+                                        stream,
+                                        gk.moe_prefill_down_tile64,
+                                        (blk32_per_slice as u32, max_res_tiles as u32),
+                                        128,
+                                        &mut p_dn_res,
+                                        "q38_moe_prefill_tc_z24_down_tile64",
+                                    )?;
+                                }
 
-                        let mut dpart10 = bb.down_part10_ptr(b_count);
-                        let mut slice_stride = dpart_cols as i32;
-                        let mut slice_cols4 = slice_stride / 4;
-                        let blk32_per_slice = slice_stride / 32;
-                        for sl in 0..n_slices {
-                            let mut col_blk_off = sl * blk32_per_slice;
-                            let mut col4_off = sl * slice_cols4;
-                            if has_res_or_stage {
-                                let mut p_dn_res = kargs![
-                                    ovr_down,
-                                    zero_u64,
-                                    zero_u64,
+                                let mut p_dn_sp = kargs![
+                                    dw_p,
+                                    dlo_p,
+                                    dhi_p,
                                     dn_bases,
                                     act10_fp16,
-                                    res_tiles_ptr,
+                                    spilled_items_ptr,
+                                    counts3_ptr,
                                     epairs,
                                     swts,
                                     col_blk_off,
@@ -6819,46 +6882,23 @@ impl Qwen38GpuEngine {
                                 ];
                                 self.launch_kern(
                                     stream,
-                                    gk.moe_prefill_down_tile64,
-                                    (blk32_per_slice as u32, max_res_tiles as u32),
+                                    gk.moe_prefill_down_spilled,
+                                    (blk32_per_slice as u32, max_spilled_items as u32),
                                     128,
-                                    &mut p_dn_res,
-                                    "q38_moe_prefill_tc_z24_down_tile64",
+                                    &mut p_dn_sp,
+                                    "q38_moe_prefill_tc_z24_down_spilled",
+                                )?;
+
+                                let mut p_cmb = kargs![dpart10, swts, mout, col4_off, slice_cols4];
+                                self.launch_kern(
+                                    stream,
+                                    gk.moe_combine10_sh,
+                                    ((slice_cols4 as u32).div_ceil(256), b_u32),
+                                    256,
+                                    &mut p_cmb,
+                                    "q38_moe_combine10_sh_batch",
                                 )?;
                             }
-
-                            let mut p_dn_sp = kargs![
-                                dw_p,
-                                dlo_p,
-                                dhi_p,
-                                dn_bases,
-                                act10_fp16,
-                                spilled_items_ptr,
-                                counts3_ptr,
-                                epairs,
-                                swts,
-                                col_blk_off,
-                                slice_stride,
-                                dpart10
-                            ];
-                            self.launch_kern(
-                                stream,
-                                gk.moe_prefill_down_spilled,
-                                (blk32_per_slice as u32, max_spilled_items as u32),
-                                128,
-                                &mut p_dn_sp,
-                                "q38_moe_prefill_tc_z24_down_spilled",
-                            )?;
-
-                            let mut p_cmb = kargs![dpart10, swts, mout, col4_off, slice_cols4];
-                            self.launch_kern(
-                                stream,
-                                gk.moe_combine10_sh,
-                                ((slice_cols4 as u32).div_ceil(256), b_u32),
-                                256,
-                                &mut p_cmb,
-                                "q38_moe_combine10_sh_batch",
-                            )?;
                         }
                     } else {
                         let moe_i8_min_rows = std::env::var("LEANSONIC_MOE_I8_MIN_ROWS")
