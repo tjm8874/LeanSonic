@@ -2463,5 +2463,309 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         }
     }
 
+    // 34. Issue #344: 5-Way `0-ULP` Hybrid B=1 Decode MoE kernels
+    // (`q38_quantize_x_f32_g32_i8`, `q38_moe_decode_i8g32_z24_up`,
+    //  `q38_quantize_act10_g32_i8`, `q38_moe_decode_i8g32_z24_down`, `q38_moe_sh_swiglu_f32`)
+    if use_case("q38_quantize_x_f32_g32_i8")
+        || use_case("q38_moe_decode_i8g32_z24_up")
+        || use_case("q38_quantize_act10_g32_i8")
+        || use_case("q38_moe_decode_i8g32_z24_down")
+        || use_case("q38_moe_sh_swiglu_f32")
+    {
+        use crate::qwen38_cpu_moe::{
+            quantize_row_g32_i8_f32, CpuDecodeExpertJob, CpuIsaTier, CpuMoePool, Q38_D, Q38_MOE_FF,
+            Z24_RECORD_BYTES,
+        };
+        let mut x_f32_h = vec![0.0f32; Q38_D];
+        for (i, v) in x_f32_h.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.23).sin() * 2.1;
+        }
+        let d_x_f32 = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&x_f32_h))?;
+        let s_qx = if use_case("q38_quantize_x_f32_g32_i8") {
+            s
+        } else {
+            0
+        };
+        let d_x_i8 = zeros(ctx, Q38_D - s_qx)?;
+        let d_x_sc = zeros(ctx, (Q38_D / 32) * 4)?;
+        let d_x_sum = zeros(ctx, (Q38_D / 32) * 4)?;
+
+        if use_case("q38_quantize_x_f32_g32_i8") {
+            let (mut px, mut pi8, mut psc, mut psum) =
+                (d_x_f32.ptr, d_x_i8.ptr, d_x_sc.ptr, d_x_sum.ptr);
+            run(
+                ctx,
+                m,
+                "q38_quantize_x_f32_g32_i8",
+                (10, 1),
+                256,
+                &mut kargs![px, pi8, psc, psum],
+            )?;
+            if !short {
+                let mut g_i8 = vec![0u8; Q38_D];
+                let mut g_sc = vec![0.0f32; Q38_D / 32];
+                let mut g_sum = vec![0i32; Q38_D / 32];
+                d_x_i8.copy_to_host_bytes(&mut g_i8)?;
+                d_x_sc.copy_to_host_f32(&mut g_sc)?;
+                let mut g_sum_b = vec![0u8; (Q38_D / 32) * 4];
+                d_x_sum.copy_to_host_bytes(&mut g_sum_b)?;
+                for (i, c) in g_sum_b.as_chunks::<4>().0.iter().enumerate() {
+                    g_sum[i] = i32::from_le_bytes(*c);
+                }
+                let mut r_i8 = vec![0i8; Q38_D];
+                let mut r_sc = vec![0.0f32; Q38_D / 32];
+                let mut r_sum = vec![0i32; Q38_D / 32];
+                quantize_row_g32_i8_f32(&x_f32_h, &mut r_i8, &mut r_sc, &mut r_sum);
+                for i in 0..Q38_D {
+                    assert_eq!(g_i8[i] as i8, r_i8[i], "quantize_x_f32 i8 mismatch at {i}");
+                }
+                for g in 0..(Q38_D / 32) {
+                    assert_eq!(g_sc[g].to_bits(), r_sc[g].to_bits(), "quantize_x_f32 sc mismatch at {g}");
+                    assert_eq!(g_sum[g], r_sum[g], "quantize_x_f32 sum mismatch at {g}");
+                }
+            }
+        }
+
+        if use_case("q38_moe_decode_i8g32_z24_up")
+            || use_case("q38_quantize_act10_g32_i8")
+            || use_case("q38_moe_decode_i8g32_z24_down")
+        {
+            // Quantize x first without short fault
+            let d_x_i8_ok = zeros(ctx, Q38_D)?;
+            let d_x_sc_ok = zeros(ctx, (Q38_D / 32) * 4)?;
+            let d_x_sum_ok = zeros(ctx, (Q38_D / 32) * 4)?;
+            {
+                let (mut px, mut pi8, mut psc, mut psum) =
+                    (d_x_f32.ptr, d_x_i8_ok.ptr, d_x_sc_ok.ptr, d_x_sum_ok.ptr);
+                run_unfiltered(
+                    ctx,
+                    m,
+                    "q38_quantize_x_f32_g32_i8",
+                    (10, 1),
+                    256,
+                    &mut kargs![px, pi8, psc, psum],
+                )?;
+            }
+
+            // Build 2 deterministic Z24 records (expert 0 and expert 3) and 512-entry ptr tables
+            let mut rec_g = vec![0u8; Z24_RECORD_BYTES];
+            let mut rec_u = vec![0u8; Z24_RECORD_BYTES];
+            let mut rec_d = vec![0u8; Z24_RECORD_BYTES];
+            for (i, b) in rec_g.iter_mut().enumerate() {
+                *b = ((i * 7 + 3) & 0xFF) as u8;
+            }
+            for (i, b) in rec_u.iter_mut().enumerate() {
+                *b = ((i * 11 + 5) & 0xFF) as u8;
+            }
+            for (i, b) in rec_d.iter_mut().enumerate() {
+                *b = ((i * 13 + 7) & 0xFF) as u8;
+            }
+            let d_rec_g = DeviceBuf::from_host_bytes(ctx, &rec_g)?;
+            let d_rec_u = DeviceBuf::from_host_bytes(ctx, &rec_u)?;
+            let d_rec_d = DeviceBuf::from_host_bytes(ctx, &rec_d)?;
+            let mut tbl_g = vec![0u64; 512];
+            let mut tbl_u = vec![0u64; 512];
+            let mut tbl_d = vec![0u64; 512];
+            tbl_g[0] = d_rec_g.ptr;
+            tbl_u[0] = d_rec_u.ptr;
+            tbl_d[0] = d_rec_d.ptr;
+            tbl_g[3] = d_rec_g.ptr;
+            tbl_u[3] = d_rec_u.ptr;
+            tbl_d[3] = d_rec_d.ptr;
+            let tbl_to_bytes = |t: &[u64]| -> Vec<u8> {
+                let mut out = Vec::with_capacity(t.len() * 8);
+                for &v in t {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out
+            };
+            let d_tbl_g = DeviceBuf::from_host_bytes(ctx, &tbl_to_bytes(&tbl_g))?;
+            let d_tbl_u = DeviceBuf::from_host_bytes(ctx, &tbl_to_bytes(&tbl_u))?;
+            let d_tbl_d = DeviceBuf::from_host_bytes(ctx, &tbl_to_bytes(&tbl_d))?;
+
+            // Slots 0 and 9 active on GPU (so slot 9 hits the tail of the exact-size output buffer for Red Control!)
+            let sel_ids_h = [0i32, -1, -1, 3, -1, -1, -1, -1, -1, 3];
+            let d_sids = ints(ctx, &sel_ids_h)?;
+            let wts_h = [0.25f32, 0.1, 0.1, 0.35, 0.1, 0.1, 0.1, 0.1, 0.1, 0.40, 0.5];
+            let d_wts = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&wts_h))?;
+
+            let s_up = if use_case("q38_moe_decode_i8g32_z24_up") {
+                s * 4
+            } else {
+                0
+            };
+            let s_qa = if use_case("q38_quantize_act10_g32_i8") {
+                s
+            } else {
+                0
+            };
+            let s_dn = if use_case("q38_moe_decode_i8g32_z24_down") {
+                s * 2
+            } else {
+                0
+            };
+            let d_act_f32 = zeros(ctx, 10 * Q38_MOE_FF * 4 - s_up)?;
+            let d_act_i8 = zeros(ctx, 10 * Q38_MOE_FF - s_qa)?;
+            let d_act_sc = zeros(ctx, 10 * (Q38_MOE_FF / 32) * 4)?;
+            let d_act_sum = zeros(ctx, 10 * (Q38_MOE_FF / 32) * 4)?;
+            let d_dpart10 = zeros(ctx, 10 * Q38_D * 2 - s_dn)?;
+
+            let mut zero_u64 = 0u64;
+            let mut up_b: u32 = 115 | (115 << 8) | (115 << 16) | (115 << 24);
+            let mut dn_b: u32 = 115 | (115 << 8);
+            let (mut ptg, mut ptu, mut ptd) = (d_tbl_g.ptr, d_tbl_u.ptr, d_tbl_d.ptr);
+            let (mut pxi8, mut pxsc, mut pxsum, mut psids, mut pwts) = (
+                d_x_i8_ok.ptr,
+                d_x_sc_ok.ptr,
+                d_x_sum_ok.ptr,
+                d_sids.ptr,
+                d_wts.ptr,
+            );
+            let (mut paf32, mut pai8, mut pasc, mut pasum, mut pdp) = (
+                d_act_f32.ptr,
+                d_act_i8.ptr,
+                d_act_sc.ptr,
+                d_act_sum.ptr,
+                d_dpart10.ptr,
+            );
+
+            if use_case("q38_moe_decode_i8g32_z24_up") {
+                run(
+                    ctx,
+                    m,
+                    "q38_moe_decode_i8g32_z24_up",
+                    (80, 10),
+                    256,
+                    &mut kargs![
+                        ptg, zero_u64, zero_u64, ptu, zero_u64, zero_u64, up_b, pxi8, pxsc,
+                        pxsum, psids, paf32
+                    ],
+                )?;
+            } else {
+                run_unfiltered(
+                    ctx,
+                    m,
+                    "q38_moe_decode_i8g32_z24_up",
+                    (80, 10),
+                    256,
+                    &mut kargs![
+                        ptg, zero_u64, zero_u64, ptu, zero_u64, zero_u64, up_b, pxi8, pxsc,
+                        pxsum, psids, paf32
+                    ],
+                )?;
+            }
+
+            if use_case("q38_quantize_act10_g32_i8") {
+                run(
+                    ctx,
+                    m,
+                    "q38_quantize_act10_g32_i8",
+                    (10, 1),
+                    256,
+                    &mut kargs![paf32, psids, pai8, pasc, pasum],
+                )?;
+            } else if use_case("q38_moe_decode_i8g32_z24_down") {
+                run_unfiltered(
+                    ctx,
+                    m,
+                    "q38_quantize_act10_g32_i8",
+                    (10, 1),
+                    256,
+                    &mut kargs![paf32, psids, pai8, pasc, pasum],
+                )?;
+            }
+
+            if use_case("q38_moe_decode_i8g32_z24_down") {
+                run(
+                    ctx,
+                    m,
+                    "q38_moe_decode_i8g32_z24_down",
+                    (320, 10),
+                    256,
+                    &mut kargs![
+                        ptd, zero_u64, zero_u64, dn_b, pai8, pasc, pasum, psids, pwts, pdp
+                    ],
+                )?;
+                if !short {
+                    // 5-Way `0-ULP` hardware parity check: GPU Blackwell dp4a == CPU CpuMoePool!
+                    let mut gpu_b = vec![0u8; 10 * Q38_D * 2];
+                    d_dpart10.copy_to_host_bytes(&mut gpu_b)?;
+                    let mut gpu_f16 = vec![0u16; 10 * Q38_D];
+                    for (i, c) in gpu_b.as_chunks::<2>().0.iter().enumerate() {
+                        gpu_f16[i] = u16::from_le_bytes(*c);
+                    }
+                    let mut r_i8 = vec![0i8; Q38_D];
+                    let mut r_sc = vec![0.0f32; Q38_D / 32];
+                    let mut r_sum = vec![0i32; Q38_D / 32];
+                    quantize_row_g32_i8_f32(&x_f32_h, &mut r_i8, &mut r_sc, &mut r_sum);
+
+                    let jobs = [
+                        CpuDecodeExpertJob {
+                            gate_ptr: rec_g.as_ptr(),
+                            up_ptr: rec_u.as_ptr(),
+                            down_ptr: rec_d.as_ptr(),
+                            slot10: 0,
+                            w_rt: wts_h[0],
+                        },
+                        CpuDecodeExpertJob {
+                            gate_ptr: rec_g.as_ptr(),
+                            up_ptr: rec_u.as_ptr(),
+                            down_ptr: rec_d.as_ptr(),
+                            slot10: 3,
+                            w_rt: wts_h[3],
+                        },
+                        CpuDecodeExpertJob {
+                            gate_ptr: rec_g.as_ptr(),
+                            up_ptr: rec_u.as_ptr(),
+                            down_ptr: rec_d.as_ptr(),
+                            slot10: 9,
+                            w_rt: wts_h[9],
+                        },
+                    ];
+                    let mut pool = CpuMoePool::new(4);
+                    let mut cpu_f16 = vec![0u16; 3 * Q38_D];
+                    let mut cpu_slots = vec![0i32; 3];
+                    unsafe {
+                        pool.run_decode_b1_experts_0ulp(
+                            CpuIsaTier::detect(),
+                            &jobs,
+                            up_b,
+                            dn_b,
+                            &r_i8,
+                            &r_sc,
+                            &r_sum,
+                            cpu_f16.as_mut_ptr(),
+                            cpu_slots.as_mut_ptr(),
+                        );
+                    }
+                    for (ji, &slot) in [0usize, 3, 9].iter().enumerate() {
+                        for j in 0..Q38_D {
+                            assert_eq!(
+                                gpu_f16[slot * Q38_D + j],
+                                cpu_f16[ji * Q38_D + j],
+                                "5-Way 0-ULP decode mismatch at slot={slot} j={j}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if use_case("q38_moe_sh_swiglu_f32") {
+            let d_gu = floats(ctx, rng, 1281)?;
+            let d_act = zeros(ctx, (640 - s) * 4)?;
+            let d_wts = zeros(ctx, 11 * 4)?;
+            let (mut pgu, mut pact, mut pwts) = (d_gu.ptr, d_act.ptr, d_wts.ptr);
+            run(
+                ctx,
+                m,
+                "q38_moe_sh_swiglu_f32",
+                (3, 1),
+                256,
+                &mut kargs![pgu, pact, pwts],
+            )?;
+        }
+    }
+
     Ok(())
 }

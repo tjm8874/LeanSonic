@@ -47,6 +47,11 @@ pub(super) struct GdnWyKernels {
     pub(super) moe_prefill_i8g32_up_tile64: CUfunction,
     pub(super) moe_prefill_i8g32_down_tile64: CUfunction,
     pub(super) scatter_dpart10_f16: CUfunction,
+    pub(super) quantize_x_f32_g32_i8: CUfunction,
+    pub(super) moe_decode_i8g32_up: CUfunction,
+    pub(super) quantize_act10_g32_i8: CUfunction,
+    pub(super) moe_decode_i8g32_down: CUfunction,
+    pub(super) moe_sh_swiglu_f32: CUfunction,
 }
 
 impl GdnWyKernels {
@@ -190,6 +195,21 @@ impl GdnWyKernels {
         let Some(scatter_dpart10_f16) = get("q38_scatter_dpart10_f16")? else {
             return Ok(None);
         };
+        let Some(quantize_x_f32_g32_i8) = get("q38_quantize_x_f32_g32_i8")? else {
+            return Ok(None);
+        };
+        let Some(moe_decode_i8g32_up) = get("q38_moe_decode_i8g32_z24_up")? else {
+            return Ok(None);
+        };
+        let Some(quantize_act10_g32_i8) = get("q38_quantize_act10_g32_i8")? else {
+            return Ok(None);
+        };
+        let Some(moe_decode_i8g32_down) = get("q38_moe_decode_i8g32_z24_down")? else {
+            return Ok(None);
+        };
+        let Some(moe_sh_swiglu_f32) = get("q38_moe_sh_swiglu_f32")? else {
+            return Ok(None);
+        };
         Ok(Some(Self {
             step_r32,
             step_ckpt_r32,
@@ -230,6 +250,11 @@ impl GdnWyKernels {
             moe_prefill_i8g32_up_tile64,
             moe_prefill_i8g32_down_tile64,
             scatter_dpart10_f16,
+            quantize_x_f32_g32_i8,
+            moe_decode_i8g32_up,
+            quantize_act10_g32_i8,
+            moe_decode_i8g32_down,
+            moe_sh_swiglu_f32,
         }))
     }
 }

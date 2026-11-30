@@ -350,4 +350,40 @@ theorem four_row_blocked_proj_0ulp_eq {α : Type}
     simp only [fold4Rows, foldRow]
     exact ih (s0 a0 g) (s1 a1 g) (s2 a2 g) (s3 a3 g)
 
+-- ============================================================================
+-- 8. Issue #344: B=1 Hybrid CPU (DDR5) + GPU (PCIe) Spilled MoE Decode
+-- ============================================================================
+
+/-- **B=1 Hybrid Spilled Decode `0-ULP` Invariance Theorem**:
+    Given 5-way `0-ULP` identical per-slot evaluation (`evalCpu k = evalGpu k` for all `k ∈ Fin 10`)
+    and fixed-order `k = 0..9` reduction (`reduce10`), any arbitrary CPU/GPU split `onCpu : Fin 10 → Bool`
+    produces the exact same output as `100% GPU` (`cpu_share = 0.0 == 0.65 == 1.0`). -/
+theorem decode_b1_hybrid_partition_0ulp {α β : Type}
+    (reduce10 : (Fin 10 → α) → β)
+    (evalGpu evalCpu : Fin 10 → α)
+    (h0ulp : ∀ k, evalCpu k = evalGpu k)
+    (onCpu : Fin 10 → Bool) :
+    reduce10 (fun k => if onCpu k then evalCpu k else evalGpu k) = reduce10 evalGpu := by
+  congr 1
+  funext k
+  cases onCpu k
+  · rfl
+  · exact h0ulp k
+
+/-- **B=1 Spilled Decode PCIe + DDR5 Combined Bandwidth Dominance**:
+    Splitting cold decode experts across PCIe (`bPcie > 0`) and Host DDR5 (`bDdr5 > 0`) in
+    parallel strictly exceeds both PCIe-only and DDR5-only decode bandwidth. -/
+theorem decode_b1_pcie_ddr5_dominance (bPcie bDdr5 : Nat)
+    (hp : 0 < bPcie) (hd : 0 < bDdr5) :
+    bPcie < bPcie + bDdr5 ∧ bDdr5 < bPcie + bDdr5 := by
+  omega
+
+def hybridDecodeB1Kernels : List KernelResourceSpec := [
+  mkSpec "q38_moe_decode_i8g32_z24_up"   256 48 0 4 120,
+  mkSpec "q38_quantize_act10_g32_i8"     256 24 0 4 120,
+  mkSpec "q38_moe_decode_i8g32_z24_down" 256 48 0 4 120]
+
+theorem hybrid_decode_b1_kernels_valid :
+    hybridDecodeB1Kernels.all checkSm120Kernel = true := by decide
+
 end LeanSonic.Proofs.CpuAvxMoe
