@@ -29,6 +29,7 @@ pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
 pub const CU_STREAM_CAPTURE_MODE_GLOBAL: c_int = 0;
 pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = 6;
+pub const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = 38;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -147,6 +148,7 @@ pub struct CudaApi {
     pub cuInit: unsafe extern "C" fn(c_uint) -> CUresult,
     pub cuDeviceGet: unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult,
     pub cuDeviceGetName: unsafe extern "C" fn(*mut c_char, c_int, CUdevice) -> CUresult,
+    pub cuDeviceGetAttribute: Option<unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult>,
     pub cuDeviceGetUuid: Option<unsafe extern "C" fn(*mut CUuuid, CUdevice) -> CUresult>,
     pub cuCtxCreate_v2: unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUresult,
     pub cuCtxDestroy_v2: unsafe extern "C" fn(CUcontext) -> CUresult,
@@ -222,6 +224,7 @@ pub struct CudaContextHandle {
     pub ctx: CUcontext,
     pub device_name: String,
     pub device_uuid: String,
+    pub l2_cache_bytes: usize,
     pub compute_stream: CUstream,
     pub h2d_stream: CUstream,
 }
@@ -246,6 +249,7 @@ impl CudaContextHandle {
                 cuInit: load_sym(lib, "cuInit")?,
                 cuDeviceGet: load_sym(lib, "cuDeviceGet")?,
                 cuDeviceGetName: load_sym(lib, "cuDeviceGetName")?,
+                cuDeviceGetAttribute: load_sym(lib, "cuDeviceGetAttribute").ok(),
                 cuDeviceGetUuid: get_uuid,
                 cuCtxCreate_v2: load_sym(lib, "cuCtxCreate_v2")?,
                 cuCtxDestroy_v2: load_sym(lib, "cuCtxDestroy_v2")?,
@@ -303,6 +307,19 @@ impl CudaContextHandle {
                 String::new()
             };
 
+            let l2_cache_bytes = if let Some(attr_fn) = api.cuDeviceGetAttribute {
+                let mut l2_raw: c_int = 0;
+                if attr_fn(&mut l2_raw, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev) == CUDA_SUCCESS
+                    && l2_raw > 0
+                {
+                    l2_raw as usize
+                } else {
+                    48 << 20
+                }
+            } else {
+                48 << 20
+            };
+
             let mut ctx: CUcontext = core::ptr::null_mut();
             check_cu((api.cuCtxCreate_v2)(&mut ctx, 0, dev), "cuCtxCreate_v2")?;
             let mut handle = Self {
@@ -311,6 +328,7 @@ impl CudaContextHandle {
                 ctx,
                 device_name,
                 device_uuid,
+                l2_cache_bytes,
                 compute_stream: core::ptr::null_mut(),
                 h2d_stream: core::ptr::null_mut(),
             };
