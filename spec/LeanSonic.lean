@@ -16,3 +16,4 @@ import LeanSonic.Proofs.RooflineLaws
 import LeanSonic.Proofs.CertifiedHead
 import LeanSonic.Proofs.Ink2PrefillArena
 import LeanSonic.Proofs.Ink2MoeDecodeVerify
+import LeanSonic.Proofs.Ink2GqaSingleSweep

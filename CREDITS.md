@@ -47,6 +47,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `W2 + Top-8 + short_conv4` verify epilogues (`0 B` `pair_y` DRAM round-trips, `0-ULP` batch
     invariant)
 
+## TensorFold
+
+- **Project:** TensorFold
+- **URL:** https://github.com/ashhart/TensorFold
+- **License:** Apache License 2.0
+- **Ideas we learned from:**
+  - long-context speculative-verify GQA attention (`PR #5640`): staging each KV split tile once
+    with `cp.async` across all `B = 2..8` speculative verify rows while keeping per-warp online
+    softmax statistics `(m, l, o)` inside registers (`0` inner-loop SMEM softmax exchanges, `2
+    CTAs/SM`, `0-ULP` parity with solo decode)
+
 ## Where the ideas landed in LeanSonic
 
 | LeanSonic component | Inspired by | Status |
@@ -68,6 +79,7 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 | Multi-row Tensor Core verify for `T = 2..8` and fused QSA decode (part D) | Basalt | Implemented (#303, #304) |
 | `crates/leansonic-core/src/certified_head.rs`, `kernels/include/certified_head_sm120.cuh`, `spec/LeanSonic/Proofs/CertifiedHead.lean` — 4-stage `NVFP4` (`mxf4nvf4.m16n8k64`) + outward-rounded Cauchy-Schwarz certified proxy greedy LM head across `Inkling-2-Mini` (`Planar Q8_64`, `softcap = 30`) and `Qwen3.8-Flash-Next` (`Q4_32` & `Q8_32`), with power-of-two channel equilibration, row-exact `__ballot_sync` compaction, CUDA-Graph-safe overflow fallback, and Lean 4 `0-ULP` lowest-index tie-break proofs | Frankengine | Implemented (#315, #329) |
 | `crates/leansonic-core/src/inkling2_gpu.rs`, `kernels/inkling2_sm120.cu`, `spec/LeanSonic/Proofs/Ink2MoeDecodeVerify.lean` — Decode & `M = 1..8` Speculative Verify MoE optimization: `L1::no_allocate` + `L2::evict_first` streaming weight loads, `StageMajor` `512B`-coalesced `2-CTA/SM` `verify_gate_up_q8` + direct 2-bit ternary verify, SASS-pinned `Pre-pdl_wait` expert weight preload, and zero-`pair_y` fused `verify_down_conv` (`W2 + Top-8 + short_conv4 + residual`, `0` atomics, `0-ULP` batch invariant) | Frankengine | Implemented (#316) |
+| `crates/leansonic-core/src/inkling2_gpu.rs`, `kernels/inkling2_sm120.cu`, `spec/LeanSonic/Proofs/Ink2GqaSingleSweep.lean` — Long-context single-KV-sweep Speculative Verify Global GQA Attention (`ink2_gqa_attn_split_fused_q8_verify`, `_16_2t_verify`, `_verify_i8`): `Grid: (8, fused_g)` double-buffered `cp.async` `1×` KV sweep shared across `B = 2..8` verify tokens, warp-packed register `(m, l)` softmax (`0` inner-loop SMEM softmax exchanges), `2 CTAs/SM` (`<= 64 KiB` SMEM, `64 KiB` L1 preserved), and Lean 4 `0-ULP` ragged-chunk equivalence proofs | TensorFold | Implemented (#325) |
 
 ## Clean-room and formal-verification scope
 
