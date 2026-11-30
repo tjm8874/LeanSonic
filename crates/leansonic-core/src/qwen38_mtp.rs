@@ -635,14 +635,16 @@ pub(crate) fn load_module(
             raw.push(0);
             raw
         }
-        None => crate::cuda_ffi::compile_cuda_to_ptx_nvrtc(
-            &src.replace(
+        None => {
+            let stdint_defs = "typedef signed char int8_t; typedef unsigned char uint8_t; typedef short int16_t; typedef unsigned short uint16_t; typedef int int32_t; typedef unsigned int uint32_t; typedef long long int64_t; typedef unsigned long long uint64_t;";
+            let inlined = src.replace("#include <stdint.h>", stdint_defs).replace(
                 "#include \"include/leansonic_verified.cuh\"",
                 &include_str!("../../../kernels/include/leansonic_verified.cuh")
                     .replace("#include <stdint.h>", ""),
-            ),
-            "compute_120a",
-        )?,
+            );
+            let inlined = crate::certified_head::inline_cuda(&inlined);
+            crate::cuda_ffi::compile_cuda_to_ptx_nvrtc(&inlined, "compute_120a")?
+        }
     };
     let mut m: CUmodule = core::ptr::null_mut();
     unsafe {
@@ -1839,7 +1841,7 @@ impl Qwen38MtpDrafter {
             self.launch(
                 s,
                 self.fns.moe_up_z24,
-                (160, 11),
+                (80, 11),
                 256,
                 &mut kargs![gw, glo, ghi, uw, ulo, uhi, up_m1, shw, shs, shb, mx, ids, wts, act],
                 "q38_moe_up_swiglu11_z24",
@@ -1847,8 +1849,8 @@ impl Qwen38MtpDrafter {
             self.launch(
                 s,
                 self.fns.moe_down_z24,
-                (80, 1),
-                256,
+                (320, 1),
+                128,
                 &mut kargs![dw, dlo, dhi, dn_m1, sdw, sds, sdb, act, ids, wts, out],
                 "q38_moe_down_combine11_z24",
             )?;

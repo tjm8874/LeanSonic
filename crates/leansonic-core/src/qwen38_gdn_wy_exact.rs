@@ -44,12 +44,13 @@ const GDN_WY_KERNELS: &[&str] = &[
     "q38_moe_prefill_tc_z24_down_spilled",
 ];
 
-fn run_unfiltered(
+fn run_unfiltered_smem(
     ctx: &Arc<CudaContextHandle>,
     m: CUmodule,
     name: &str,
     grid: (u32, u32),
     block: u32,
+    smem: u32,
     args: &mut [*mut c_void],
 ) -> Result<(), String> {
     let f = module_function(ctx, m, name)?;
@@ -63,7 +64,7 @@ fn run_unfiltered(
                 block,
                 1,
                 1,
-                0,
+                smem,
                 ctx.compute_stream,
                 args.as_mut_ptr(),
                 core::ptr::null_mut(),
@@ -72,6 +73,17 @@ fn run_unfiltered(
         )?;
     }
     ctx.sync_compute()
+}
+
+fn run_unfiltered(
+    ctx: &Arc<CudaContextHandle>,
+    m: CUmodule,
+    name: &str,
+    grid: (u32, u32),
+    block: u32,
+    args: &mut [*mut c_void],
+) -> Result<(), String> {
+    run_unfiltered_smem(ctx, m, name, grid, block, 0, args)
 }
 
 fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Result<(), String> {
@@ -447,7 +459,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             ctx,
             m,
             name,
-            (324, 1),
+            (162, 1),
             320,
             &mut kargs![pdw, pdsc, pdbi, piw, pisc, pibi, px, plo, pinj, has_inj],
         )?;
@@ -635,12 +647,13 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             let wts = floats(ctx, rng, b * 11)?;
             let dpart = zeros(ctx, (b * 11 * 2560 - s * 4) * 4)?;
             let (mut px, mut pw, mut py) = (act11.ptr, wts.ptr, dpart.ptr);
-            run(
+            run_unfiltered_smem(
                 ctx,
                 m,
                 name,
                 (40, grid_y),
                 256,
+                (b.min(8) * 20 * 9 * 16) as u32,
                 &mut kargs![a, zlo, zhi, bases, psw, psc, pbi, px, po, pp, pa, pw, bc, py],
             )?;
         } else {
@@ -648,12 +661,13 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             let wts = zeros(ctx, b * 11 * 4)?;
             let act11 = zeros(ctx, (b * 11 * 640 - s * 4) * 4)?;
             let (mut px, mut pw, mut py) = (x.ptr, wts.ptr, act11.ptr);
-            run(
+            run_unfiltered_smem(
                 ctx,
                 m,
                 name,
                 (80, grid_y),
                 512,
+                (b.min(4) * 80 * 9 * 16) as u32,
                 &mut kargs![
                     a, zlo, zhi, uw, ulo, uhi, bases, psw, psc, pbi, px, po, pp, pa, bc, pw, py
                 ],
@@ -1859,7 +1873,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 ctx,
                 m,
                 "q38_moe_up_swiglu11_z24",
-                (160, 11),
+                (80, 11),
                 256,
                 &mut kargs![
                     pgw, pglo, pghi, puw, pulo, puhi, up_bases, psw, pss, psb, px1, ps1, pw1, pa1
@@ -1905,12 +1919,13 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 512,
                 &mut kargs![ps1, b1, peo1, pep1, pac1],
             )?;
-            run_unfiltered(
+            run_unfiltered_smem(
                 ctx,
                 m,
                 "q38_moe_verify_grouped_z24_down81",
                 (40, 11),
                 256,
+                (20 * 9 * 16) as u32,
                 &mut kargs![
                     pdw, pdlo, pdhi, dn_bases, phd, phds, phdb, pa1, peo1, pep1, pac1, pw1, b1,
                     pdp1
