@@ -5895,7 +5895,7 @@ impl Qwen38GpuEngine {
                                         s_len,
                                         Q38_D,
                                         (s_len + 3) & !3,
-                                        bb.work_base_ptr(),
+                                        bb.mixed_i8_base_ptr(),
                                     )?
                                 } else {
                                     bb.mixed_i8_slice_ptrs(s_off)
@@ -6211,7 +6211,7 @@ impl Qwen38GpuEngine {
                                         s_len,
                                         Q38_D,
                                         (s_len + 3) & !3,
-                                        bb.work_base_ptr(),
+                                        bb.mixed_i8_base_ptr(),
                                     )?
                                 } else {
                                     bb.mixed_i8_slice_ptrs(s_off)
@@ -6729,7 +6729,7 @@ impl Qwen38GpuEngine {
                                 b_count,
                                 Q38_D,
                                 (b_count + 3) & !3,
-                                bb.work_base_ptr(),
+                                bb.sh_act_fp16_ptr(),
                             )?
                         } else {
                             bb.mixed_i8_slice_ptrs(0)
