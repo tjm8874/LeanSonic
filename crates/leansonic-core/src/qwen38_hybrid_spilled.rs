@@ -816,8 +816,8 @@ impl InterLayerExpertPredictor {
         }
         // Score from next layer's previous-token temporal locality
         let nr = self.recent_len[next_layer] as usize;
-        for i in 0..nr {
-            add_cand(self.recent_cold[next_layer][i], 3);
+        for &ex in self.recent_cold[next_layer].iter().take(nr) {
+            add_cand(ex, 3);
         }
 
         // Select top `pool_warm` candidates by descending score
