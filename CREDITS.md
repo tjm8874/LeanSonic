@@ -98,6 +98,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   problem-identification insight for `enable_thinking=false` prompt contradiction and multi-block
   `<|content_text|>` silent `{...}{...}` concatenation edge cases
 
+## Issue #354 (Inter-Layer Router Branch Prediction & CPU L2/L3 `pool-warm` Prefetch)
+
+- **Strata (`Niko1221/Strata`, MIT License — PR `#3907` / Issue `#5711`):**
+  next-layer expert prediction and PCIe-contention-free CPU worker-pool L2/L3 cache warm-up (`--pool-warm`)
+- **Basalt (`jesdga95/basalt`, MIT License — PR `#101`):**
+  Top-3 predicted cold-expert prefetching with `4 KiB`-granularity Doorbell immediate abort
+- **Academic background:** ProMoE / Pre-gated MoE / MoE-Infinity / SP-MoE
+
 ## Where the ideas landed in LeanSonic
 
 | LeanSonic component | Inspired by | Status |

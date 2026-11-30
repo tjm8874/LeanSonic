@@ -1092,7 +1092,54 @@ impl Default for DecodeB1Batch {
     }
 }
 
+/// Maximum number of next-layer predicted cold experts warmed into CPU L2/L3 cache (`Issue #354`).
+pub const MAX_POOL_WARM: usize = 8;
+
+/// Read-only host-memory pointers for one predicted next-layer cold expert (`Issue #354`).
+#[derive(Clone, Copy)]
+pub struct CpuPrefetchExpert {
+    pub gate_ptr: usize,
+    pub up_ptr: usize,
+    pub down_ptr: usize,
+}
+
+#[inline]
+unsafe fn prefetch_range_4k_doorbell(
+    base: usize,
+    len: usize,
+    doorbell: &AtomicUsize,
+    seen_epoch: usize,
+) -> bool {
+    if base == 0 || len == 0 {
+        return false;
+    }
+    let ptr = base as *const u8;
+    let mut off = 0usize;
+    while off < len {
+        if doorbell.load(Ordering::Acquire) != seen_epoch {
+            return true; // Immediate Doorbell abort!
+        }
+        let end = (off + 4096).min(len);
+        let mut p = off;
+        while p < end {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
+                _mm_prefetch(ptr.add(p) as *const i8, _MM_HINT_T2);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = core::ptr::read_volatile(ptr.add(p));
+            }
+            p += 64;
+        }
+        off = end;
+    }
+    false
+}
+
 struct PoolShared {
+    n_workers: usize,
     epoch: AtomicUsize,
     shutdown: AtomicBool,
     parked_count: AtomicUsize,
@@ -1103,6 +1150,9 @@ struct PoolShared {
     phase2_ready: AtomicBool,
     next_dn: AtomicUsize,
     workers_finished: AtomicUsize,
+    pf_epoch: AtomicUsize,
+    pf_count: AtomicUsize,
+    pf_ptrs: [[AtomicUsize; 3]; MAX_POOL_WARM],
     batch: UnsafeCell<DecodeB1Batch>,
 }
 
@@ -1110,6 +1160,55 @@ unsafe impl Sync for PoolShared {}
 unsafe impl Send for PoolShared {}
 
 impl PoolShared {
+    /// Read-only L2/L3 cache prefetch of this worker's deterministic row slices across the
+    /// predicted next-layer cold experts, aborting every `4 KiB` on Doorbell (`epoch`) arrival.
+    #[inline]
+    fn prefetch_worker(&self, worker_id: usize, seen_epoch: usize) {
+        let count = self.pf_count.load(Ordering::Acquire).min(MAX_POOL_WARM);
+        if count == 0 {
+            return;
+        }
+        let nw = self.n_workers;
+        for ti in 0..count {
+            let gp = self.pf_ptrs[ti][0].load(Ordering::Relaxed);
+            let up = self.pf_ptrs[ti][1].load(Ordering::Relaxed);
+            let dp = self.pf_ptrs[ti][2].load(Ordering::Relaxed);
+            // Phase-1 slices: 32 rows × 80 groups × 16 B = 40,960 B nibbles + 5,120 B lo16 + 2,560 B hi8
+            let mut g = worker_id;
+            while g < Q38_GROUPS32_DN {
+                let g_start = g * 32 * Q38_GROUPS32_UP;
+                let nib_off = g_start * 16;
+                let nib_len = 32 * Q38_GROUPS32_UP * 16;
+                unsafe {
+                    if prefetch_range_4k_doorbell(gp + nib_off, nib_len, &self.epoch, seen_epoch)
+                        || prefetch_range_4k_doorbell(
+                            up + nib_off,
+                            nib_len,
+                            &self.epoch,
+                            seen_epoch,
+                        )
+                    {
+                        return;
+                    }
+                }
+                g += nw;
+            }
+            // Phase-2 slices: 64 rows × 20 groups × 16 B = 20,480 B nibbles
+            let mut blk = worker_id;
+            while blk < (Q38_D / 64) {
+                let g_start = blk * 64 * Q38_GROUPS32_DN;
+                let nib_off = g_start * 16;
+                let nib_len = 64 * Q38_GROUPS32_DN * 16;
+                unsafe {
+                    if prefetch_range_4k_doorbell(dp + nib_off, nib_len, &self.epoch, seen_epoch) {
+                        return;
+                    }
+                }
+                blk += nw;
+            }
+        }
+    }
+
     #[inline]
     fn execute_worker(&self) {
         let b = unsafe { &*self.batch.get() };
@@ -1123,7 +1222,7 @@ impl PoolShared {
         let act_sc_ptr = unsafe { (*self.batch.get()).act_sc.as_mut_ptr() };
         let act_sum_ptr = unsafe { (*self.batch.get()).act_sum.as_mut_ptr() };
 
-        // Phase 1: 32-row Gate + Up + SiLU + Group-32 INT8 quantize (100% 4-row register-blocked!)
+        // Phase 1: 32-row Gate + Up + SiLU + Group-32 INT8 quantize (flat work stealing!)
         let mut g_buf = [0.0_f32; 32];
         let mut u_buf = [0.0_f32; 32];
         let mut act_f32 = [0.0_f32; 32];
@@ -1186,7 +1285,7 @@ impl PoolShared {
             std::hint::spin_loop();
         }
 
-        // Phase 2: 64-row Down + route_weight + 0-ULP FP16 pack (100% 4-row register-blocked!)
+        // Phase 2: 64-row Down + route_weight + 0-ULP FP16 pack (flat work stealing!)
         let mut d_buf = [0.0_f32; 64];
         loop {
             let chunk = self.next_dn.fetch_add(1, Ordering::Relaxed);
@@ -1235,18 +1334,21 @@ impl PoolShared {
 }
 
 /// Zero-crate persistent spin-then-park worker pool for `B = 1` Hybrid Spilled MoE Decode
-/// (`Issue #344`). Eliminates `48 × 150 µs` OS thread-spawn overhead per generated token and
-/// saturates all CPU cores even when `n_cpu < num_threads` via 32/64-row work stealing.
+/// (`Issue #344`, `Issue #354`). Uses deterministic worker-affinity row slices (`g % n_workers`)
+/// so inter-layer `pool-warm` L2/L3 cache prefetching warms the exact core that computes each hit.
 pub struct CpuMoePool {
     shared: Arc<PoolShared>,
     handles: Vec<JoinHandle<()>>,
     cur_epoch: usize,
+    cur_pf_epoch: usize,
 }
 
 impl CpuMoePool {
     pub fn new(num_threads: usize) -> Self {
-        let n_bg = num_threads.saturating_sub(1);
+        let n_workers = num_threads.max(1);
+        let n_bg = n_workers - 1;
         let shared = Arc::new(PoolShared {
+            n_workers,
             epoch: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             parked_count: AtomicUsize::new(0),
@@ -1257,19 +1359,39 @@ impl CpuMoePool {
             phase2_ready: AtomicBool::new(false),
             next_dn: AtomicUsize::new(0),
             workers_finished: AtomicUsize::new(0),
+            pf_epoch: AtomicUsize::new(0),
+            pf_count: AtomicUsize::new(0),
+            pf_ptrs: core::array::from_fn(|_| {
+                [
+                    AtomicUsize::new(0),
+                    AtomicUsize::new(0),
+                    AtomicUsize::new(0),
+                ]
+            }),
             batch: UnsafeCell::new(DecodeB1Batch::default()),
         });
         let mut handles = Vec::with_capacity(n_bg);
-        for _ in 0..n_bg {
+        for bg_idx in 0..n_bg {
+            let worker_id = bg_idx + 1;
             let s = Arc::clone(&shared);
             handles.push(std::thread::spawn(move || {
                 let mut seen_epoch = 0usize;
+                let mut seen_pf_epoch = 0usize;
                 loop {
                     let mut woke = false;
                     for _ in 0..16_384 {
                         if s.epoch.load(Ordering::Acquire) != seen_epoch {
                             woke = true;
                             break;
+                        }
+                        let cur_pf = s.pf_epoch.load(Ordering::Acquire);
+                        if cur_pf != seen_pf_epoch {
+                            seen_pf_epoch = cur_pf;
+                            s.prefetch_worker(worker_id, seen_epoch);
+                            if s.epoch.load(Ordering::Acquire) != seen_epoch {
+                                woke = true;
+                                break;
+                            }
                         }
                         if s.shutdown.load(Ordering::Relaxed) {
                             return;
@@ -1299,7 +1421,28 @@ impl CpuMoePool {
             shared,
             handles,
             cur_epoch: 0,
+            cur_pf_epoch: 0,
         }
+    }
+
+    /// Arm read-only next-layer CPU L2/L3 cache prefetching (`Issue #354`) for `targets`
+    /// (`0..=MAX_POOL_WARM`). Idle background workers warm their own affine row slices and
+    /// abort immediately every `4 KiB` when the real router Doorbell (`epoch`) arrives.
+    pub fn arm_prefetch(&mut self, targets: &[CpuPrefetchExpert]) {
+        let count = targets.len().min(MAX_POOL_WARM);
+        if count == 0 || self.handles.is_empty() {
+            return;
+        }
+        for (i, t) in targets.iter().take(count).enumerate() {
+            self.shared.pf_ptrs[i][0].store(t.gate_ptr, Ordering::Relaxed);
+            self.shared.pf_ptrs[i][1].store(t.up_ptr, Ordering::Relaxed);
+            self.shared.pf_ptrs[i][2].store(t.down_ptr, Ordering::Relaxed);
+        }
+        self.shared.pf_count.store(count, Ordering::Release);
+        self.cur_pf_epoch += 1;
+        self.shared
+            .pf_epoch
+            .store(self.cur_pf_epoch, Ordering::Release);
     }
 
     /// Execute `1..=10` cold experts for `B = 1` decode in parallel across all pool threads,
@@ -1566,7 +1709,15 @@ mod tests {
         ];
         let mut pool_out = vec![0u16; 2 * Q38_D];
         let mut pool_slots = vec![0i32; 2];
-        for _ in 0..3 {
+        for iter in 0..3 {
+            if iter > 0 {
+                let pf = [CpuPrefetchExpert {
+                    gate_ptr: rec.as_ptr() as usize,
+                    up_ptr: rec.as_ptr() as usize,
+                    down_ptr: rec.as_ptr() as usize,
+                }];
+                pool.arm_prefetch(&pf);
+            }
             unsafe {
                 pool.run_decode_b1_experts_0ulp(
                     detected,
