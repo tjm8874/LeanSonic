@@ -84,6 +84,9 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     switching chatter in agentic tool-calling and code-generation workloads
   - PLE / Engram `9`-token boundary history seeding (`PR #1247`) for `0-ULP` multi-turn prefix
     cache reuse on stateful PLE models
+  - cross-architecture PTX guard self-audit trigger (`Issue #1396`, MIT License): guarding
+    `sm_89+` `cvt.rn.satfinite.e4m3x2.f32`, `sm_90+` `bf16x2` arithmetic, and `sm_120a`
+    `mxf8f6f4` instructions so Ampere (`sm_86`) and Ada (`sm_89`) NVRTC/nvcc builds succeed cleanly
 
 ## Issue #334 (Hadamard NVFP4 KV & Multi-Turn Sticky Slots)
 
