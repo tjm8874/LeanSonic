@@ -1,10 +1,22 @@
-//! Wide prompt processing inspired by Basalt (jesdga95/basalt, MIT) and
-//! Strata (Niko1221/Strata, MIT), using LeanSonic's device buffers and routing ABI.
+//! Wide prompt processing inspired by Basalt (jesdga95/basalt, MIT),
+//! Strata (Niko1221/Strata, MIT), and TensorFold (ashhart/TensorFold, MIT — PR #5602 by @shantanugoel),
+//! using LeanSonic's device buffers and routing ABI.
 use super::*;
 
-/// Amortize one conversion per weight over at least four 64-row token tiles.
-pub(super) const WEIGHT_TILE_MIN_ROWS: usize = 256;
+/// Amortize FP16 weight unpacking across `>= 32`-row wide prompt chunks (`#314`).
+pub(super) const WEIGHT_TILE_MIN_ROWS: usize = 32;
+/// Group-64 symmetric `INT8` dense projections run at `>= 256` rows to preserve exact KLD.
+pub(super) const I8_TILE_MIN_ROWS: usize = 256;
 pub(super) const MAX_PROMPT_ROWS: usize = 4096;
+
+#[inline]
+pub(super) fn wide_min_rows(has_spilled: bool) -> usize {
+    std::env::var("LEANSONIC_Q38_WIDE_MIN_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.max(16))
+        .unwrap_or(if has_spilled { Q38_MAX_BATCH + 1 } else { 32 })
+}
 
 pub(crate) fn inline_cuda(source: &str) -> String {
     let extra = format!(
@@ -42,8 +54,14 @@ impl PrefillWorkspace {
             (2048, 1024),
             (1024, 1024),
             (1024, 512),
+            (1024, 256),
             (768, 512),
             (512, 512),
+            (512, 256),
+            (256, 256),
+            (128, 128),
+            (64, 64),
+            (32, 32),
         ];
         let mut last_err = String::from("CUDA error 2 in alloc_wide");
         let mut batch_opt = None;
@@ -105,7 +123,7 @@ impl Qwen38GpuEngine {
         rows: usize,
         cols: usize,
     ) -> Result<CUdeviceptr, String> {
-        if rows <= Q38_MAX_BATCH {
+        if !bb.alias_wide {
             return Ok(input);
         }
         self.pack_prefill_input(stream, bb, input, rows * cols, 0, 0)
@@ -501,7 +519,8 @@ impl Qwen38GpuEngine {
     }
 
     pub(super) fn prefill_width(&mut self, prompt: usize) -> Result<usize, String> {
-        if prompt <= Q38_MAX_BATCH
+        let min_wide = wide_min_rows(self.mixed_expert_layers > 0 || self.pinned_expert_layers > 0);
+        if prompt < min_wide
             || self.fns.gr_prefill.is_none()
             || self.fns.wide_plan.is_none()
             || self.fns.wide_conv.is_none()
@@ -517,8 +536,8 @@ impl Qwen38GpuEngine {
             Ok(value) => value
                 .parse::<usize>()
                 .ok()
-                .filter(|n| *n == Q38_MAX_BATCH || (512..=MAX_PROMPT_ROWS).contains(n))
-                .ok_or("Q38_PREFILL_CHUNK must be 64 or 512..=4096")?,
+                .filter(|n| *n == Q38_MAX_BATCH || (32..=MAX_PROMPT_ROWS).contains(n))
+                .ok_or("Q38_PREFILL_CHUNK must be 64 or 32..=4096")?,
             Err(_) => MAX_PROMPT_ROWS,
         };
         let mut rows = limit.min(prompt);
@@ -534,7 +553,7 @@ impl Qwen38GpuEngine {
         if free_vram < (520 << 20) && self.prefill_graph.is_some() {
             self.prefill_graph = None;
         }
-        while rows > Q38_MAX_BATCH {
+        while rows >= min_wide {
             match PrefillWorkspace::alloc(&self.ctx, rows, stride, self.engram_gpu.is_none()) {
                 Ok(w) => {
                     self.wide_prefill = Some(w);
@@ -601,7 +620,7 @@ impl Qwen38GpuEngine {
             batch as i32,
         );
         let use_hc_i8 = bb.has_packed_mixed()
-            && batch >= WEIGHT_TILE_MIN_ROWS
+            && batch >= I8_TILE_MIN_ROWS
             && !std::env::var("LEANSONIC_NO_HC_I8").is_ok_and(|v| v == "1");
         let mut hc_i8_ready = false;
         let packed_input = if refresh && batch >= WEIGHT_TILE_MIN_ROWS {
@@ -954,7 +973,7 @@ impl Qwen38GpuEngine {
                     bb.mixed_ptr(batch)
                 };
                 let mut out_fp16 = bb.packed_mixed_ptr(batch);
-                let (mut mi8, mut msc, mut msc_st) = if batch >= WEIGHT_TILE_MIN_ROWS {
+                let (mut mi8, mut msc, mut msc_st) = if batch >= I8_TILE_MIN_ROWS {
                     bb.mixed_i8_slice_ptrs(0)
                 } else {
                     (0, 0, 0)

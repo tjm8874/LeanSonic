@@ -1,7 +1,8 @@
 //! Qwen3.8 Single-Read Register-Cached GDN (`B=1` & `T=2..8` 0-ULP),
-//! Chunkwise-64 WY Tensor Core GDN Prefill, Wide-64 MoE Prefill, Grouped Verify MoE,
-//! and SM120 Occupancy-Tuned Solo Decode (`Issue #304`).
-//! Algorithmic inspiration: Basalt (`jesdga95/basalt`, MIT) and Strata (`Niko1221/Strata`, MIT).
+//! Chunkwise-64 WY Tensor Core GDN Prefill, Wide-64 / Spilled MoE Prefill, Grouped Verify MoE,
+//! and SM120 Occupancy-Tuned Solo Decode (`Issue #304`, `Issue #314`).
+//! Algorithmic inspiration: Basalt (`jesdga95/basalt`, MIT), Strata (`Niko1221/Strata`, MIT),
+//! and TensorFold (`ashhart/TensorFold`, MIT — PR #5602 by `@shantanugoel`).
 
 use super::*;
 
@@ -18,6 +19,10 @@ pub(super) struct GdnWyKernels {
     pub(super) moe_build_tiles_wide: CUfunction,
     pub(super) moe_prefill_up_tile64: CUfunction,
     pub(super) moe_prefill_down_tile64: CUfunction,
+    pub(super) moe_build_spilled_plan_wide: CUfunction,
+    pub(super) moe_stage_spilled_experts: CUfunction,
+    pub(super) moe_prefill_up_spilled: CUfunction,
+    pub(super) moe_prefill_down_spilled: CUfunction,
     pub(super) moe_sh_swiglu_pack: CUfunction,
     pub(super) moe_combine10_sh: CUfunction,
     pub(super) moe_build_active_b8: CUfunction,
@@ -74,6 +79,18 @@ impl GdnWyKernels {
             return Ok(None);
         };
         let Some(moe_prefill_down_tile64) = get("q38_moe_prefill_tc_z24_down_tile64")? else {
+            return Ok(None);
+        };
+        let Some(moe_build_spilled_plan_wide) = get("q38_moe_build_spilled_plan_wide")? else {
+            return Ok(None);
+        };
+        let Some(moe_stage_spilled_experts) = get("q38_moe_stage_spilled_experts")? else {
+            return Ok(None);
+        };
+        let Some(moe_prefill_up_spilled) = get("q38_moe_prefill_tc_z24_up_spilled")? else {
+            return Ok(None);
+        };
+        let Some(moe_prefill_down_spilled) = get("q38_moe_prefill_tc_z24_down_spilled")? else {
             return Ok(None);
         };
         let Some(moe_sh_swiglu_pack) = get("q38_moe_sh_swiglu_pack")? else {
@@ -168,6 +185,10 @@ impl GdnWyKernels {
             moe_build_tiles_wide,
             moe_prefill_up_tile64,
             moe_prefill_down_tile64,
+            moe_build_spilled_plan_wide,
+            moe_stage_spilled_experts,
+            moe_prefill_up_spilled,
+            moe_prefill_down_spilled,
             moe_sh_swiglu_pack,
             moe_combine10_sh,
             moe_build_active_b8,

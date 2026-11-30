@@ -1,4 +1,5 @@
-//! Profile-guided per-expert Z24 placement across GDDR7 VRAM and pinned host memory (`#248`, `#262`).
+//! Profile-guided per-expert Z24 placement across GDDR7 VRAM and pinned host memory (`#248`, `#262`, `#314`).
+//! Spilled single-PCIe-read routing inspired by TensorFold (`ashhart/TensorFold`, MIT — PR #5602 by `@shantanugoel`).
 use super::*;
 
 const EMBEDDED_CALIBRATED_19L: &str = include_str!("../profiles/q38_calibrated_19layers.txt");
@@ -200,6 +201,19 @@ pub(super) struct MixedExperts {
 }
 
 impl MixedExperts {
+    #[inline]
+    pub(super) fn hot_vram_range(&self) -> (u64, u64) {
+        match &self.hot {
+            HotExpertSlab::Vram(hot) => (hot.ptr, hot.ptr + hot.byte_len as u64),
+            HotExpertSlab::HostPinned { .. } => (0, 0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn pointers_ptr(&self) -> u64 {
+        self.pointers.ptr
+    }
+
     /// Move this layer's hot experts to pinned RAM without changing Z24 bytes or expert IDs.
     /// The caller has synchronized both streams and released graphs using the old table.
     pub(super) fn pin_hot_experts(
