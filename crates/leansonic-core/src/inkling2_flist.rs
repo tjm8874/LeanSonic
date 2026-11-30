@@ -17,12 +17,13 @@ use crate::safetensors::MappedSafeTensors;
 
 pub const FLIST_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_flist_sm120.cu");
 
-pub const FLIST_KERNEL_NAMES: [&str; 5] = [
+pub const FLIST_KERNEL_NAMES: [&str; 6] = [
     "flist_fwht128_quant_i8",
     "flist_gemv_i8_dp4a",
     "flist_moe_top8_gemv_i8_dp4a",
     "flist_situ_fwht128_quant_i8",
     "flist_moe_weighted_sum",
+    "flist_moe_grouped_i8_dp4a",
 ];
 
 #[derive(Clone, Copy)]
@@ -32,6 +33,7 @@ pub struct FlistModuleFns {
     pub moe_top8_gemv_i8_dp4a: CUfunction,
     pub situ_fwht128_quant_i8: CUfunction,
     pub moe_weighted_sum: CUfunction,
+    pub moe_grouped_i8_dp4a: CUfunction,
 }
 
 unsafe impl Send for FlistModuleFns {}
@@ -50,7 +52,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
             "cuModuleLoadData(flist)",
         )?;
     }
-    let mut f: [CUfunction; 5] = [core::ptr::null_mut(); 5];
+    let mut f: [CUfunction; 6] = [core::ptr::null_mut(); 6];
     for (h, name) in f.iter_mut().zip(FLIST_KERNEL_NAMES) {
         let c = std::ffi::CString::new(name).unwrap();
         unsafe {
@@ -63,6 +65,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
         moe_top8_gemv_i8_dp4a: f[2],
         situ_fwht128_quant_i8: f[3],
         moe_weighted_sum: f[4],
+        moe_grouped_i8_dp4a: f[5],
     })
 }
 
@@ -256,6 +259,76 @@ pub fn launch_flist_moe_top8_gemv(
     }
 }
 
+/// Launches `flist_moe_grouped_i8_dp4a` on `stream` (`T_TILE = 8` expert-grouped, `0-ULP`).
+#[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+pub fn launch_flist_moe_grouped(
+    ctx: &CudaContextHandle,
+    fns: &FlistModuleFns,
+    stream: CUstream,
+    mat: &FlistExpertMatrixGpu,
+    lut_ptr: u64,
+    x_q_ptr: u64,
+    x_scale_ptr: u64,
+    exp_cnt_ptr: u64,
+    exp_pairs_ptr: u64,
+    top_k: usize,
+    per_slot_x: bool,
+    y_out_ptr: u64,
+) -> Result<(), String> {
+    let n_groups = mat.cols / FLIST_BLOCK;
+    let (mut pc, mut po, mut ph, mut psh, mut psc, mut plut) = (
+        mat.codes.ptr,
+        mat.offsets.ptr,
+        mat.half_bpw.ptr,
+        mat.shifts.ptr,
+        mat.scales.ptr,
+        lut_ptr,
+    );
+    let (mut pxq, mut pxs, mut pec, mut pep) = (x_q_ptr, x_scale_ptr, exp_cnt_ptr, exp_pairs_ptr);
+    let (mut tk, mut psx, mut r, mut ng, mut py) = (
+        top_k as i32,
+        i32::from(per_slot_x),
+        mat.rows as i32,
+        n_groups as i32,
+        y_out_ptr,
+    );
+    let mut args = [
+        (&mut pc as *mut _) as *mut c_void,
+        (&mut po as *mut _) as *mut c_void,
+        (&mut ph as *mut _) as *mut c_void,
+        (&mut psh as *mut _) as *mut c_void,
+        (&mut psc as *mut _) as *mut c_void,
+        (&mut plut as *mut _) as *mut c_void,
+        (&mut pxq as *mut _) as *mut c_void,
+        (&mut pxs as *mut _) as *mut c_void,
+        (&mut pec as *mut _) as *mut c_void,
+        (&mut pep as *mut _) as *mut c_void,
+        (&mut tk as *mut _) as *mut c_void,
+        (&mut psx as *mut _) as *mut c_void,
+        (&mut r as *mut _) as *mut c_void,
+        (&mut ng as *mut _) as *mut c_void,
+        (&mut py as *mut _) as *mut c_void,
+    ];
+    unsafe {
+        check_cu(
+            (ctx.api.cuLaunchKernel)(
+                fns.moe_grouped_i8_dp4a,
+                (mat.rows as u32).div_ceil(8),
+                mat.n_exp as u32,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                core::ptr::null_mut(),
+            ),
+            "flist_moe_grouped_i8_dp4a",
+        )
+    }
+}
+
 /// Self-contained FLIST MoE execution state (`fns` + `256 B` LUT + reusable scratch).
 pub struct FlistRuntime {
     pub fns: FlistModuleFns,
@@ -424,6 +497,156 @@ impl FlistRuntime {
                 }
             }
             off += cur;
+        }
+        Ok(())
+    }
+
+    /// Expert-grouped `0-ULP` FLIST MoE layer for batched prefill / speculative verify (`B >= 4`).
+    /// Uses the precomputed `(exp_cnt, exp_pairs)` from `ink2_build_expert_groups_b` to amortize
+    /// FLIST weight loads & Weyl decodes across up to `8` tokens per expert. Falls back seamlessly
+    /// to `enqueue_moe_layer` when `batch < 4` or `batch > self.max_batch`.
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub fn enqueue_moe_layer_grouped(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        w13: &FlistExpertMatrixGpu,
+        w2: &FlistExpertMatrixGpu,
+        x_in_ptr: u64,
+        topk_ids_ptr: u64,
+        topk_wts_ptr: u64,
+        exp_cnt_ptr: u64,
+        exp_pairs_ptr: u64,
+        batch: usize,
+        moe_out_ptr: u64,
+    ) -> Result<(), String> {
+        if batch < 4 || batch > self.max_batch {
+            return self.enqueue_moe_layer(
+                ctx,
+                stream,
+                w13,
+                w2,
+                x_in_ptr,
+                topk_ids_ptr,
+                topk_wts_ptr,
+                batch,
+                moe_out_ptr,
+            );
+        }
+        let d = 2304usize;
+        let ff = 1152usize;
+        let top_k = 8usize;
+
+        // 1. In-register FWHT-128 + INT8 quant
+        launch_flist_fwht128_quant_i8(
+            ctx,
+            &self.fns,
+            stream,
+            x_in_ptr,
+            d / FLIST_BLOCK,
+            batch,
+            self.x_q.ptr,
+            self.x_scale.ptr,
+        )?;
+        // 2. w13 Expert-Grouped FLIST (`T_TILE = 8`, `0-ULP`)
+        launch_flist_moe_grouped(
+            ctx,
+            &self.fns,
+            stream,
+            w13,
+            self.lut.ptr,
+            self.x_q.ptr,
+            self.x_scale.ptr,
+            exp_cnt_ptr,
+            exp_pairs_ptr,
+            top_k,
+            false,
+            self.gu_out.ptr,
+        )?;
+        // 3. Fused SITU + FWHT-128 + INT8 quant
+        {
+            let (mut pgu, mut ng, mut tk, mut pxq, mut pxs) = (
+                self.gu_out.ptr,
+                (ff / FLIST_BLOCK) as i32,
+                top_k as i32,
+                self.act_q.ptr,
+                self.act_scale.ptr,
+            );
+            let mut args = [
+                (&mut pgu as *mut _) as *mut c_void,
+                (&mut ng as *mut _) as *mut c_void,
+                (&mut tk as *mut _) as *mut c_void,
+                (&mut pxq as *mut _) as *mut c_void,
+                (&mut pxs as *mut _) as *mut c_void,
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        self.fns.situ_fwht128_quant_i8,
+                        (ff / FLIST_BLOCK) as u32,
+                        top_k as u32,
+                        batch as u32,
+                        32,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "flist_situ_fwht128_quant_i8",
+                )?;
+            }
+        }
+        // 4. w2 Expert-Grouped FLIST (`T_TILE = 8`, `0-ULP`)
+        launch_flist_moe_grouped(
+            ctx,
+            &self.fns,
+            stream,
+            w2,
+            self.lut.ptr,
+            self.act_q.ptr,
+            self.act_scale.ptr,
+            exp_cnt_ptr,
+            exp_pairs_ptr,
+            top_k,
+            true,
+            self.down_out.ptr,
+        )?;
+        // 5. Weighted sum combine
+        {
+            let (mut pdn, mut pwts, mut dd, mut tk, mut pout) = (
+                self.down_out.ptr,
+                topk_wts_ptr,
+                d as i32,
+                top_k as i32,
+                moe_out_ptr,
+            );
+            let mut args = [
+                (&mut pdn as *mut _) as *mut c_void,
+                (&mut pwts as *mut _) as *mut c_void,
+                (&mut dd as *mut _) as *mut c_void,
+                (&mut tk as *mut _) as *mut c_void,
+                (&mut pout as *mut _) as *mut c_void,
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        self.fns.moe_weighted_sum,
+                        (d as u32).div_ceil(256),
+                        batch as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "flist_moe_weighted_sum",
+                )?;
+            }
         }
         Ok(())
     }

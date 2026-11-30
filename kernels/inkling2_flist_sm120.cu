@@ -461,4 +461,161 @@ extern "C" __global__ void __launch_bounds__(256, 6) flist_moe_weighted_sum(
     moe_out[static_cast<size_t>(b) * d_dim + d] = sum;
 }
 
+// ============================================================================
+// Kernel 6: Expert-Grouped Batched FLIST MoE Prefill/Verify (`T_TILE = 8`, `0-ULP`)
+// ============================================================================
+// Grid: `(ceil(rows / 8), N_EXP, 1)`, Block: `256` (8 warps = 8 output rows/CTA).
+// Uses the precomputed `(exp_cnt, exp_off, pair_idx)` from `build_expert_groups_b`:
+//   - Early-exits empty experts (`cnt == 0`) immediately.
+//   - Amortizes every FLIST weight load & Weyl golden-angle decode across up to `8` tokens
+//     routed to the same expert (`8×` fewer weight loads & decodes during prefill/verify!).
+//   - Exact `0-ULP` bitwise identical to `flist_moe_top8_gemv_i8_dp4a`: identical `dp4a`
+//     accumulation order, identical `dot << sh`, identical `warp_sum`, identical `sum * r_sc`.
+// Static SMEM: `256 B` LUT + `8 * 576 * 4 B` `sx_q` + `8 * 18 * 4 B` `sx_sc` + `32 B` pairs
+//              = `19,296 B` (`<= 32 KiB`, `3 CTAs/SM`, `64 KiB` L1 preserved, `STACK: 0`).
+extern "C" __global__ void __launch_bounds__(256, 3) flist_moe_grouped_i8_dp4a(
+    const uint32_t* __restrict__ all_codes_u32,
+    const uint64_t* __restrict__ expert_offsets,
+    const uint32_t* __restrict__ expert_half_bpw,
+    const uint32_t* __restrict__ all_shifts_u32,
+    const float* __restrict__ all_row_scales,
+    const int32_t* __restrict__ lut_i8_u32,
+    const int32_t* __restrict__ x_q,         // [B, n_groups*32] or [B*top_k, n_groups*32]
+    const float* __restrict__ x_scale,       // [B, n_groups] or [B*top_k, n_groups]
+    const int32_t* __restrict__ exp_cnt,     // [N_EXP]
+    const int32_t* __restrict__ exp_pairs,   // ink2 expert_map_offset(exp, occ) layout
+    int32_t top_k,
+    int32_t x_is_per_slot,                   // 0 for w13 (index=b), 1 for w2 (index=pair)
+    int32_t rows,
+    int32_t n_groups,                        // <= 18 (`Inkling-2`: 18 for w13, 9 for w2)
+    float* __restrict__ y_out) {             // [B * top_k, rows]
+    pdl_wait();
+    pdl_trigger();
+    const int exp_id = blockIdx.y;
+    const int cnt = exp_cnt[exp_id];
+    if (cnt <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 8 + warp_id;
+
+    __shared__ int8_t s_lut[256];
+    __shared__ int32_t sx_q[8][576];   // up to 18 groups × 32 int32s
+    __shared__ float sx_sc[8][18];
+    __shared__ int32_t s_pairs[8];
+
+    if (tid < 64) {
+        reinterpret_cast<int32_t*>(s_lut)[tid] = lut_i8_u32[tid];
+    }
+
+    const uint32_t hb_word = expert_half_bpw[exp_id >> 2];
+    const int32_t half_bpw = static_cast<int32_t>((hb_word >> ((exp_id & 3) * 8)) & 0xFFu);
+    const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
+    const size_t exp_word_base = static_cast<size_t>(expert_offsets[exp_id] >> 2);
+    const size_t shift_bytes_per_row = (static_cast<size_t>(n_groups) + 3u) >> 2;
+    const size_t exp_shift_byte_base =
+        static_cast<size_t>(exp_id) * rows * shift_bytes_per_row;
+    const int total_x_words = n_groups * 32;
+
+    const int k_even = half_bpw >> 1;
+    const int k_odd = half_bpw - k_even;
+    const uint32_t mask_even = (1u << k_even) - 1u;
+    const uint32_t mask_odd = (1u << k_odd) - 1u;
+
+    const bool active_lane = (row < rows) && (lane < n_groups);
+    const uint32_t* grp_codes =
+        active_lane
+            ? (all_codes_u32 + exp_word_base + (static_cast<size_t>(row) * n_groups + lane) * grp_words)
+            : nullptr;
+    const int32_t sh =
+        active_lane
+            ? read_shift_2bit_u32(
+                  all_shifts_u32,
+                  exp_shift_byte_base + static_cast<size_t>(row) * shift_bytes_per_row + (lane >> 2),
+                  lane & 3)
+            : 0;
+    const float r_sc =
+        (row < rows && lane == 0)
+            ? all_row_scales[static_cast<size_t>(exp_id) * rows + row]
+            : 0.0f;
+
+    for (int t0 = 0; t0 < cnt; t0 += 8) {
+        const int t_len = (cnt - t0 < 8) ? (cnt - t0) : 8;
+        if (tid < t_len) {
+            const int occ = t0 + tid;
+            const int map_off = ((occ >> 6) * 128 + exp_id) * 64 + (occ & 63);
+            s_pairs[tid] = exp_pairs[map_off];
+        }
+        __syncthreads();
+
+        for (int t = 0; t < t_len; ++t) {
+            const int p = s_pairs[t];
+            const size_t x_row =
+                (x_is_per_slot != 0) ? static_cast<size_t>(p) : static_cast<size_t>(p / top_k);
+            const size_t x_q_base = x_row * total_x_words;
+            for (int i = tid; i < total_x_words; i += 256) {
+                sx_q[t][i] = x_q[x_q_base + i];
+            }
+            if (tid < n_groups) {
+                sx_sc[t][tid] = x_scale[x_row * n_groups + tid];
+            }
+        }
+        __syncthreads();
+
+        if (row < rows) {
+            int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (active_lane) {
+                int32_t word_idx = 0;
+                uint32_t cur_w = grp_codes[0];
+                uint32_t next_w = grp_codes[1];
+                int32_t bit_in_word = 0;
+                uint32_t state = 0u;
+                const int x_grp_off = lane * 32;
+
+                for (int j = 0; j < 32; ++j) {
+                    uint32_t w4 = 0u;
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const int k = ((p & 1) == 0) ? k_even : k_odd;
+                        const uint32_t m = ((p & 1) == 0) ? mask_even : mask_odd;
+                        uint32_t sym = (cur_w >> bit_in_word);
+                        if (bit_in_word + k > 32) {
+                            sym |= (next_w << (32 - bit_in_word));
+                        }
+                        sym &= m;
+                        bit_in_word += k;
+                        if (bit_in_word >= 32) {
+                            bit_in_word -= 32;
+                            word_idx += 1;
+                            cur_w = next_w;
+                            next_w = (word_idx + 1 < half_bpw * 2) ? grp_codes[word_idx + 1] : 0u;
+                        }
+                        state = ((state << k) | sym) & 0xFFFFu;
+                        const uint32_t idx = (state * kWeylMult) >> 24;
+                        const uint32_t q_byte = static_cast<uint8_t>(s_lut[idx]);
+                        w4 |= (q_byte << (p * 8));
+                    }
+                    const int32_t w_pack = static_cast<int32_t>(w4);
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t < t_len) {
+                            acc[t] = __dp4a(w_pack, sx_q[t][x_grp_off + j], acc[t]);
+                        }
+                    }
+                }
+            }
+            for (int t = 0; t < t_len; ++t) {
+                const float partial =
+                    active_lane ? (static_cast<float>(acc[t] << sh) * sx_sc[t][lane]) : 0.0f;
+                const float sum = warp_sum(partial);
+                if (lane == 0) {
+                    y_out[static_cast<size_t>(s_pairs[t]) * rows + row] = sum * r_sc;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace leansonic::inkling2_flist
