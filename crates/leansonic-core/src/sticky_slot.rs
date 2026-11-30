@@ -247,6 +247,7 @@ mod tests {
 
         let committed0 = tbl.release_cancelled_prefix_checkpoint(acq2.slot_id, &prompt, 0, 2048);
         assert_eq!(committed0, 0);
-        assert_eq!(tbl.counts(), (2, 0, 0));
+        let acq3 = tbl.acquire(&prompt).unwrap();
+        assert_eq!(acq3.reuse_len, 0);
     }
 }
