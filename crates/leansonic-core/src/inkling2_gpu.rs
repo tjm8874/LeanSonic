@@ -788,6 +788,7 @@ struct KernelFns {
     prep_qkv_and_cache_b: CUfunction,
     gqa_rel_sink_attn_b: CUfunction,
     bf16_gemm_router_b: CUfunction,
+    bf16_router_regx_b: Option<CUfunction>,
     bf16_gemv_router_b: Option<CUfunction>,
     router_topk8_b: CUfunction,
     build_expert_groups_b: CUfunction,
@@ -4426,6 +4427,7 @@ impl Inkling2GpuEngine {
             prep_qkv_and_cache_b: get_fn("ink2_prep_qkv_and_cache_b")?,
             gqa_rel_sink_attn_b: get_fn("ink2_gqa_rel_sink_attn_b")?,
             bf16_gemm_router_b: get_fn("ink2_bf16_gemm_router_b")?,
+            bf16_router_regx_b: get_fn("ink2_bf16_router_regx_b").ok(),
             bf16_gemv_router_b: get_fn("ink2_bf16_gemv_router_b").ok(),
             router_topk8_b: get_fn("ink2_router_topk8_b")?,
             build_expert_groups_b: get_fn("ink2_build_expert_groups_b")?,
@@ -11145,9 +11147,22 @@ impl Inkling2GpuEngine {
                     self.launch(stream, f8, (N_EXP as u32, 1), 32, &mut args)?
                 }
                 (_, Some(f))
-                    if std::env::var("LEANSONIC_ROUTER_GEMV").map_or(true, |v| v != "0") =>
+                    if b_len < 16
+                        && std::env::var("LEANSONIC_ROUTER_GEMV").map_or(true, |v| v != "0") =>
                 {
                     self.launch(stream, f, (N_EXP as u32, b_u32.div_ceil(4)), 32, &mut args)?
+                }
+                _ if b_len >= 16
+                    && self.fns.bf16_router_regx_b.is_some()
+                    && std::env::var("LEANSONIC_ROUTER_REGX").map_or(true, |v| v != "0") =>
+                {
+                    self.launch(
+                        stream,
+                        self.fns.bf16_router_regx_b.unwrap(),
+                        (2, b_u32),
+                        256,
+                        &mut args,
+                    )?
                 }
                 _ => self.launch(
                     stream,
@@ -14436,6 +14451,109 @@ mod tests {
                                 "df2_shortlist_leviathan_verify temp=0.8 row={r}: out-of-range token {got}"
                             ));
                         }
+                    }
+                }
+            }
+
+            // Issue #322 Track 1a: Exact-size `df2_attn_q8_gqa4x8_{split,merge}` vs `df2_attn_q8`
+            // over a 128-token KV window (`lo = 12, hi = 140, cap = 2112`).
+            {
+                let cap = 2112usize;
+                let lo = 12i32;
+                let hi = 140i32;
+                let h_q: Vec<f32> = (0..8 * 4096)
+                    .map(|_| ((rng.next() as i32 % 128) as f32) * 0.015625)
+                    .collect();
+                let h_k: Vec<f32> = (0..cap * 1024)
+                    .map(|_| ((rng.next() as i32 % 128) as f32) * 0.015625)
+                    .collect();
+                let h_v: Vec<f32> = (0..cap * 1024)
+                    .map(|_| ((rng.next() as i32 % 128) as f32) * 0.015625)
+                    .collect();
+                let d_q = f32s(&ctx, &h_q)?;
+                let d_k = f32s(&ctx, &h_k)?;
+                let d_v = f32s(&ctx, &h_v)?;
+                let d_split = DeviceBuf::alloc_zeroed(&ctx, 8 * 8 * 32 * 130 * 4)?;
+                let d_xq_ref = DeviceBuf::alloc_zeroed(&ctx, 8 * 4096)?;
+                let d_xs_ref = DeviceBuf::alloc_zeroed(&ctx, 8 * (4096 / 64) * 4)?;
+                let d_xq_new = DeviceBuf::alloc_zeroed(&ctx, 8 * 4096)?;
+                let d_xs_new = DeviceBuf::alloc_zeroed(&ctx, 8 * (4096 / 64) * 4)?;
+                let (mut pq, mut pk, mut pv) = (d_q.ptr, d_k.ptr, d_v.ptr);
+                let (mut plo, mut phi, mut pcap, mut kb) = (lo, hi, cap as i32, 0i32);
+                let (mut pxq0, mut pxs0) = (d_xq_ref.ptr, d_xs_ref.ptr);
+                run(
+                    &ctx,
+                    k.attn_q8,
+                    (32, 8),
+                    512,
+                    &mut args![pq, pk, pv, plo, phi, pcap, pxq0, pxs0, kb],
+                )?;
+                let mut psp = d_split.ptr;
+                run(
+                    &ctx,
+                    k.attn_q8_gqa4x8_split,
+                    (8, 8),
+                    512,
+                    &mut args![pq, pk, pv, plo, phi, pcap, kb, psp],
+                )?;
+                let (mut pxq1, mut pxs1) = (d_xq_new.ptr, d_xs_new.ptr);
+                run(
+                    &ctx,
+                    k.attn_q8_gqa4x8_merge,
+                    (32, 8),
+                    128,
+                    &mut args![psp, pxq1, pxs1],
+                )?;
+                let mut ref_s = vec![0f32; 8 * 64];
+                let mut new_s = vec![0f32; 8 * 64];
+                d_xs_ref.copy_to_host_f32(&mut ref_s)?;
+                d_xs_new.copy_to_host_f32(&mut new_s)?;
+                for (i, (&a, &b)) in ref_s.iter().zip(&new_s).enumerate() {
+                    if (a - b).abs() > 1e-4 {
+                        return Err(format!("df2_attn_q8_gqa4x8 scale[{i}]: got {b} vs ref {a}"));
+                    }
+                }
+            }
+
+            // Issue #322 Track 1b: Single-barrier `df2_top16_part` + `df2_top16_merge` edge case
+            // (`vocab = 9 < 16`, ties, and `-inf` must match CPU sort 0-ULP).
+            {
+                let v_small = 9usize;
+                let h_small = [
+                    1.5f32,
+                    f32::NEG_INFINITY,
+                    2.5,
+                    2.5,
+                    -1.0,
+                    0.0,
+                    2.5,
+                    -3.0,
+                    1.5,
+                ];
+                let d_l = f32s(&ctx, &h_small)?;
+                let d_p = DeviceBuf::alloc_zeroed(&ctx, 40 * 34 * 4)?;
+                let d_c = DeviceBuf::alloc_zeroed(&ctx, 32 * 4)?;
+                let d_t = DeviceBuf::alloc_zeroed(&ctx, 2 * 4)?;
+                let (mut pl, mut vv, mut cap, mut pp) = (d_l.ptr, v_small as i32, 30.0f32, d_p.ptr);
+                run(
+                    &ctx,
+                    k.top16_part,
+                    (1, 40),
+                    256,
+                    &mut args![pl, vv, cap, pp],
+                )?;
+                let (mut pp, mut pc, mut pt) = (d_p.ptr, d_c.ptr, d_t.ptr);
+                run(&ctx, k.top16_merge, (1, 1), 32, &mut args![pp, pc, pt])?;
+                let mut got = vec![0f32; 32];
+                d_c.copy_to_host_f32(&mut got)?;
+                // Expected order: (2, 2.5), (3, 2.5), (6, 2.5), (0, 1.5), (8, 1.5), (5, 0.0), (4, -1.0), (7, -3.0), (1, -inf), then 0x7fffffff
+                let want_ids = [2u32, 3, 6, 0, 8, 5, 4, 7, 1, 0x7fff_ffff];
+                for (idx, &wid) in want_ids.iter().enumerate() {
+                    let gid = got[idx].to_bits();
+                    if gid != wid {
+                        return Err(format!(
+                            "df2_top16 small-vocab k={idx}: got id {gid:#x} != want {wid:#x}"
+                        ));
                     }
                 }
             }

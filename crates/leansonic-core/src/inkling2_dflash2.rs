@@ -54,7 +54,7 @@ const DF2_CHUNKS: usize = 40;
 pub const DF2_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_dflash2_sm120.cu");
 
 /// Entry points of [`DF2_KERNEL_SRC`], in [`Df2ModuleFns`] field order.
-pub const DF2_KERNEL_NAMES: [&str; 18] = [
+pub const DF2_KERNEL_NAMES: [&str; 20] = [
     "df2_block_init",
     "df2_norm_quant8",
     "df2_rmsnorm_quant",
@@ -73,6 +73,8 @@ pub const DF2_KERNEL_NAMES: [&str; 18] = [
     "df2_gemm_sk_q4",
     "df2_lm_head_shortlist_reject_q8",
     "df2_shortlist_leviathan_verify",
+    "df2_attn_q8_gqa4x8_split",
+    "df2_attn_q8_gqa4x8_merge",
 ];
 
 /// Handles of the drafter module's [`DF2_KERNEL_NAMES`].
@@ -96,6 +98,8 @@ pub struct Df2ModuleFns {
     pub gemm_sk_q4: CUfunction,
     pub lm_head_shortlist_reject_q8: CUfunction,
     pub shortlist_leviathan_verify: CUfunction,
+    pub attn_q8_gqa4x8_split: CUfunction,
+    pub attn_q8_gqa4x8_merge: CUfunction,
 }
 
 /// Loads the drafter module from `LEANSONIC_DF2_CUBIN_PATH`, or compiles [`DF2_KERNEL_SRC`] with
@@ -112,7 +116,7 @@ pub fn load_dflash2_kernels(ctx: &CudaContextHandle) -> Result<Df2ModuleFns, Str
             "cuModuleLoadData(dflash2)",
         )?;
     }
-    let mut f: [CUfunction; 18] = [core::ptr::null_mut(); 18];
+    let mut f: [CUfunction; 20] = [core::ptr::null_mut(); 20];
     for (h, name) in f.iter_mut().zip(DF2_KERNEL_NAMES) {
         let c = std::ffi::CString::new(name).unwrap();
         unsafe {
@@ -138,6 +142,8 @@ pub fn load_dflash2_kernels(ctx: &CudaContextHandle) -> Result<Df2ModuleFns, Str
         gemm_sk_q4: f[15],
         lm_head_shortlist_reject_q8: f[16],
         shortlist_leviathan_verify: f[17],
+        attn_q8_gqa4x8_split: f[18],
+        attn_q8_gqa4x8_merge: f[19],
     })
 }
 
@@ -277,6 +283,7 @@ struct Df2Scratch {
     part: DeviceBuf,
     cand: DeviceBuf,
     tail: DeviceBuf,
+    attn_split: DeviceBuf,
     xq: DeviceBuf,
     xs: DeviceBuf,
 }
@@ -301,6 +308,7 @@ impl Df2Scratch {
             part: f(rows * DF2_CHUNKS * 34)?,
             cand: f(rows * 32)?,
             tail: f(rows * 2)?,
+            attn_split: f(8 * rows * 32 * 130)?,
             xq: DeviceBuf::alloc_zeroed(ctx, rows * DF2_TAPS * D)?,
             xs: f(rows * DF2_TAPS * D / 64)?,
         })
@@ -1097,17 +1105,39 @@ impl Dflash2DrafterGpu {
                 let mut pq = s.q.ptr;
                 let mut kr = self.k_ring_all.ptr + self.ring_layer(li);
                 let mut vr = self.v_ring_all.ptr + self.ring_layer(li);
-                let (mut plo, mut phi, mut cap) =
-                    (lo as i32, (pos + DF2_BLOCK) as i32, DF2_RING as i32);
+                let hi = pos + DF2_BLOCK;
+                let (mut plo, mut phi, mut cap) = (lo as i32, hi as i32, DF2_RING as i32);
                 let (mut pxq, mut pxs, mut kb) = (s.xq.ptr, s.xs.ptr, self.kv_bf16 as i32);
-                let mut a = args![pq, kr, vr, plo, phi, cap, pxq, pxs, kb];
-                self.launch(
-                    stream,
-                    self.fns.m.attn_q8,
-                    (32, DF2_BLOCK as u32, 1),
-                    512,
-                    &mut a,
-                )?;
+                let use_gqa4x8 = hi.saturating_sub(lo) >= 64
+                    && std::env::var("LEANSONIC_DF2_GQA4X8").map_or(true, |v| v != "0");
+                if use_gqa4x8 {
+                    let mut psp = s.attn_split.ptr;
+                    let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp];
+                    self.launch(
+                        stream,
+                        self.fns.m.attn_q8_gqa4x8_split,
+                        (8, 8, 1),
+                        512,
+                        &mut a1,
+                    )?;
+                    let mut a2 = args![psp, pxq, pxs];
+                    self.launch(
+                        stream,
+                        self.fns.m.attn_q8_gqa4x8_merge,
+                        (32, DF2_BLOCK as u32, 1),
+                        128,
+                        &mut a2,
+                    )?;
+                } else {
+                    let mut a = args![pq, kr, vr, plo, phi, cap, pxq, pxs, kb];
+                    self.launch(
+                        stream,
+                        self.fns.m.attn_q8,
+                        (32, DF2_BLOCK as u32, 1),
+                        512,
+                        &mut a,
+                    )?;
+                }
             }
             self.gemm_sk_w(stream, &l.wo, DF2_SK_WO, s.skp.ptr)?;
             self.conv2_post(stream, DF2_SK_WO, &l.base_a)?;

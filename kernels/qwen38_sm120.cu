@@ -3072,6 +3072,109 @@ extern "C" __global__ void q38_bf16_router_512_b4(
     pdl_trigger();
 }
 
+// Issue #322 Track 2: 0-ULP Register-x Cached 4-Row ILP BF16 Router Sweep (`[512, 2560] x [B, 2560]^T`).
+// Attribution: clean-room distillation of Basalt (jesdga95/basalt, MIT, PR #970 by @HyacinthLo)
+// & TensorFold (ashhart/TensorFold, Apache-2.0, PR #5626 by @joshuaswarren). No code copied.
+// Cuts SMEM from 46,080 B -> 11,520 B (<= 16 KiB, 4 CTAs/SM), cuts redundant global `x` loads by
+// 16x (`64` CTAs -> `4` CTAs per token), and holds `COLS = 4` L2-resident gate rows in flight per
+// warp while preserving the EXACT `a0`/`a1` FMA order + `warp_sum(a0 + a1)` (`0-ULP` vs `B = 1`).
+// Grid: `(4, b_count)`, Block: `256` (8 warps × 16 rows/warp = 128 rows/CTA; 4 sweeps of 4 rows).
+extern "C" __global__ void __launch_bounds__(256, 4) q38_bf16_router_512_regx(
+    const uint4* __restrict__ w_bf16_u128, // [512, 320]
+    const float4* __restrict__ x4_batch,   // [b_count, 640]
+    float* __restrict__ logits512_batch,   // [b_count, 512]
+    int32_t b_count) {
+    __shared__ float4 smem_x9[80 * 9];     // 11,520 B (<= 16 KiB)
+    const int tid = threadIdx.x;
+    const int b = blockIdx.y;
+    if (b >= b_count) return;
+
+    pdl_wait();
+    const float4* src = x4_batch + static_cast<size_t>(b) * 640u;
+    for (int i = tid; i < 640; i += 256) {
+        smem_x9[(i >> 3) * 9 + (i & 7)] = src[i];
+    }
+    __syncthreads();
+
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int row_base = blockIdx.x * 128 + warp_id * 16;
+
+    for (int grp = 0; grp < 4; ++grp) {
+        const int r0 = row_base + grp * 4;
+        const uint4* w0 = w_bf16_u128 + static_cast<size_t>(r0 + 0) * 320u;
+        const uint4* w1 = w_bf16_u128 + static_cast<size_t>(r0 + 1) * 320u;
+        const uint4* w2 = w_bf16_u128 + static_cast<size_t>(r0 + 2) * 320u;
+        const uint4* w3 = w_bf16_u128 + static_cast<size_t>(r0 + 3) * 320u;
+        float e0 = 0.0f, o0 = 0.0f;
+        float e1 = 0.0f, o1 = 0.0f;
+        float e2 = 0.0f, o2 = 0.0f;
+        float e3 = 0.0f, o3 = 0.0f;
+        for (int c8 = lane; c8 < 320; c8 += 32) {
+            const int idx4 = c8 * 2;
+            const int base9 = (idx4 >> 3) * 9 + (idx4 & 7);
+            const float4 u = smem_x9[base9];
+            const float4 v = smem_x9[base9 + 1];
+            {
+                const uint4 pk = w0[c8];
+                e0 += bf16_to_f32(static_cast<uint16_t>(pk.x & 0xFFFFu)) * u.x
+                    + bf16_to_f32(static_cast<uint16_t>(pk.y & 0xFFFFu)) * u.z
+                    + bf16_to_f32(static_cast<uint16_t>(pk.z & 0xFFFFu)) * v.x
+                    + bf16_to_f32(static_cast<uint16_t>(pk.w & 0xFFFFu)) * v.z;
+                o0 += bf16_to_f32(static_cast<uint16_t>(pk.x >> 16)) * u.y
+                    + bf16_to_f32(static_cast<uint16_t>(pk.y >> 16)) * u.w
+                    + bf16_to_f32(static_cast<uint16_t>(pk.z >> 16)) * v.y
+                    + bf16_to_f32(static_cast<uint16_t>(pk.w >> 16)) * v.w;
+            }
+            {
+                const uint4 pk = w1[c8];
+                e1 += bf16_to_f32(static_cast<uint16_t>(pk.x & 0xFFFFu)) * u.x
+                    + bf16_to_f32(static_cast<uint16_t>(pk.y & 0xFFFFu)) * u.z
+                    + bf16_to_f32(static_cast<uint16_t>(pk.z & 0xFFFFu)) * v.x
+                    + bf16_to_f32(static_cast<uint16_t>(pk.w & 0xFFFFu)) * v.z;
+                o1 += bf16_to_f32(static_cast<uint16_t>(pk.x >> 16)) * u.y
+                    + bf16_to_f32(static_cast<uint16_t>(pk.y >> 16)) * u.w
+                    + bf16_to_f32(static_cast<uint16_t>(pk.z >> 16)) * v.y
+                    + bf16_to_f32(static_cast<uint16_t>(pk.w >> 16)) * v.w;
+            }
+            {
+                const uint4 pk = w2[c8];
+                e2 += bf16_to_f32(static_cast<uint16_t>(pk.x & 0xFFFFu)) * u.x
+                    + bf16_to_f32(static_cast<uint16_t>(pk.y & 0xFFFFu)) * u.z
+                    + bf16_to_f32(static_cast<uint16_t>(pk.z & 0xFFFFu)) * v.x
+                    + bf16_to_f32(static_cast<uint16_t>(pk.w & 0xFFFFu)) * v.z;
+                o2 += bf16_to_f32(static_cast<uint16_t>(pk.x >> 16)) * u.y
+                    + bf16_to_f32(static_cast<uint16_t>(pk.y >> 16)) * u.w
+                    + bf16_to_f32(static_cast<uint16_t>(pk.z >> 16)) * v.y
+                    + bf16_to_f32(static_cast<uint16_t>(pk.w >> 16)) * v.w;
+            }
+            {
+                const uint4 pk = w3[c8];
+                e3 += bf16_to_f32(static_cast<uint16_t>(pk.x & 0xFFFFu)) * u.x
+                    + bf16_to_f32(static_cast<uint16_t>(pk.y & 0xFFFFu)) * u.z
+                    + bf16_to_f32(static_cast<uint16_t>(pk.z & 0xFFFFu)) * v.x
+                    + bf16_to_f32(static_cast<uint16_t>(pk.w & 0xFFFFu)) * v.z;
+                o3 += bf16_to_f32(static_cast<uint16_t>(pk.x >> 16)) * u.y
+                    + bf16_to_f32(static_cast<uint16_t>(pk.y >> 16)) * u.w
+                    + bf16_to_f32(static_cast<uint16_t>(pk.z >> 16)) * v.y
+                    + bf16_to_f32(static_cast<uint16_t>(pk.w >> 16)) * v.w;
+            }
+        }
+        const float acc0 = warp_sum(e0 + o0);
+        const float acc1 = warp_sum(e1 + o1);
+        const float acc2 = warp_sum(e2 + o2);
+        const float acc3 = warp_sum(e3 + o3);
+        if (lane == 0) {
+            float* dst = logits512_batch + static_cast<size_t>(b) * kExp + r0;
+            dst[0] = acc0;
+            dst[1] = acc1;
+            dst[2] = acc2;
+            dst[3] = acc3;
+        }
+    }
+    pdl_trigger();
+}
+
 // Batched Softmax Top-10 (`Grid (1, B)`, `Block 256`)
 extern "C" __global__ void q38_softmax_topk10_batch(
     const float* logits512_batch,          // [B, 512]
