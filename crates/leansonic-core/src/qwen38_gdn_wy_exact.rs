@@ -2346,5 +2346,122 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         }
     }
 
+    // 33. `q38_qsa_kv_nvfp4_pack_256` & `q38_qsa_kv_nvfp4_unpack_256` (Issue #334 Track 1)
+    if use_case("q38_qsa_kv_nvfp4_pack_256") || use_case("q38_qsa_kv_nvfp4_unpack_256") {
+        use crate::qwen38_nvfp4_kv::{
+            pack_hadamard_nvfp4_256, unpack_hadamard_nvfp4_256, NVFP4_DATA_BYTES,
+            NVFP4_SCALE_BYTES, QSA_HEAD_DIM,
+        };
+        let num_heads = 6usize;
+        let mut src_h = vec![0.0f32; num_heads * QSA_HEAD_DIM];
+        for h in 0..num_heads {
+            for j in 0..QSA_HEAD_DIM {
+                let mut v = ((h * 31 + j) as f32 * 0.19).sin() * 0.5;
+                if j == 13 {
+                    v = 14.0 - h as f32;
+                }
+                src_h[h * QSA_HEAD_DIM + j] = v;
+            }
+        }
+        let d_src = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&src_h))?;
+        let s_pack = if use_case("q38_qsa_kv_nvfp4_pack_256") {
+            s * 4
+        } else {
+            0
+        };
+        let s_unp = if use_case("q38_qsa_kv_nvfp4_unpack_256") {
+            s * 4
+        } else {
+            0
+        };
+        let d_data = zeros(ctx, num_heads * NVFP4_DATA_BYTES - s_pack)?;
+        let d_scales = zeros(ctx, num_heads * NVFP4_SCALE_BYTES)?;
+        let d_dst = zeros(ctx, num_heads * QSA_HEAD_DIM * 4 - s_unp)?;
+        let (mut psrc, mut pdata, mut psc, mut pdst, mut nh) = (
+            d_src.ptr,
+            d_data.ptr,
+            d_scales.ptr,
+            d_dst.ptr,
+            num_heads as i32,
+        );
+        if use_case("q38_qsa_kv_nvfp4_pack_256") {
+            run(
+                ctx,
+                m,
+                "q38_qsa_kv_nvfp4_pack_256",
+                (num_heads as u32, 1),
+                256,
+                &mut kargs![psrc, pdata, psc, nh],
+            )?;
+            if !short {
+                let mut got_data = vec![0u8; num_heads * NVFP4_DATA_BYTES];
+                let mut got_sc = vec![0u8; num_heads * NVFP4_SCALE_BYTES];
+                d_data.copy_to_host_bytes(&mut got_data)?;
+                d_scales.copy_to_host_bytes(&mut got_sc)?;
+                for h in 0..num_heads {
+                    let mut arr = [0.0f32; QSA_HEAD_DIM];
+                    arr.copy_from_slice(&src_h[h * QSA_HEAD_DIM..(h + 1) * QSA_HEAD_DIM]);
+                    let mut ref_d = [0u8; NVFP4_DATA_BYTES];
+                    let mut ref_s = [0u8; NVFP4_SCALE_BYTES];
+                    pack_hadamard_nvfp4_256(&arr, &mut ref_d, &mut ref_s);
+                    assert_eq!(
+                        &got_sc[h * NVFP4_SCALE_BYTES..(h + 1) * NVFP4_SCALE_BYTES],
+                        &ref_s[..],
+                        "q38_qsa_kv_nvfp4_pack_256 E4M3 scale mismatch at head {h}"
+                    );
+                    assert_eq!(
+                        &got_data[h * NVFP4_DATA_BYTES..(h + 1) * NVFP4_DATA_BYTES],
+                        &ref_d[..],
+                        "q38_qsa_kv_nvfp4_pack_256 E2M1 data mismatch at head {h}"
+                    );
+                }
+            }
+        }
+        if use_case("q38_qsa_kv_nvfp4_unpack_256") {
+            if !short {
+                // Pack first so unpack has realistic non-zero codes
+                run_unfiltered(
+                    ctx,
+                    m,
+                    "q38_qsa_kv_nvfp4_pack_256",
+                    (num_heads as u32, 1),
+                    256,
+                    &mut kargs![psrc, pdata, psc, nh],
+                )?;
+            }
+            run(
+                ctx,
+                m,
+                "q38_qsa_kv_nvfp4_unpack_256",
+                (num_heads as u32, 1),
+                256,
+                &mut kargs![pdata, psc, pdst, nh],
+            )?;
+            if !short {
+                let mut got_data = vec![0u8; num_heads * NVFP4_DATA_BYTES];
+                let mut got_sc = vec![0u8; num_heads * NVFP4_SCALE_BYTES];
+                let mut got_f32 = vec![0.0f32; num_heads * QSA_HEAD_DIM];
+                d_data.copy_to_host_bytes(&mut got_data)?;
+                d_scales.copy_to_host_bytes(&mut got_sc)?;
+                d_dst.copy_to_host_f32(&mut got_f32)?;
+                for h in 0..num_heads {
+                    let mut rd = [0u8; NVFP4_DATA_BYTES];
+                    let mut rs = [0u8; NVFP4_SCALE_BYTES];
+                    rd.copy_from_slice(&got_data[h * NVFP4_DATA_BYTES..(h + 1) * NVFP4_DATA_BYTES]);
+                    rs.copy_from_slice(&got_sc[h * NVFP4_SCALE_BYTES..(h + 1) * NVFP4_SCALE_BYTES]);
+                    let mut ref_out = [0.0f32; QSA_HEAD_DIM];
+                    unpack_hadamard_nvfp4_256(&rd, &rs, &mut ref_out);
+                    for j in 0..QSA_HEAD_DIM {
+                        let diff = (got_f32[h * QSA_HEAD_DIM + j] - ref_out[j]).abs();
+                        assert!(
+                            diff < 1e-5,
+                            "q38_qsa_kv_nvfp4_unpack_256 mismatch at h={h} j={j}: diff={diff}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }

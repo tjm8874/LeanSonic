@@ -82,6 +82,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Ideas we learned from:**
   - generation-context mode hysteresis (`Prose` vs `Structured` code/JSON) to suppress drafter
     switching chatter in agentic tool-calling and code-generation workloads
+  - PLE / Engram `9`-token boundary history seeding (`PR #1247`) for `0-ULP` multi-turn prefix
+    cache reuse on stateful PLE models
+
+## Issue #334 (Hadamard NVFP4 KV & Multi-Turn Sticky Slots)
+
+- **Basalt (`PR #675`, MIT):** 256-point Walsh-Hadamard rotated `NVFP4` (`E2M1 + E4M3/16`) QSA KV
+  cache (`576 B/tok`, `-45.5%` VRAM vs Group-32 INT8)
+- **Strata (`Issue #4450`, MIT) & TensorFold (`PR #5681`, Apache-2.0):** zero-copy in-place
+  `IdleCached` sticky-slot LRU pinning avoiding host KV copy thrashing across alternating sessions
 
 ## Where the ideas landed in LeanSonic
 

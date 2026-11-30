@@ -11,7 +11,6 @@
 //! drafter context (`verify_round` / `commit_verify_round`, #107 stage 3); the emitted tokens
 //! are still exactly the greedy tokens.
 
-use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,6 +21,7 @@ use leansonic_core::inkling2_mtp::{spec_copy_match, ContextCopyIndex};
 use leansonic_core::serving::{
     FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend,
 };
+use leansonic_core::sticky_slot::StickySlotTable;
 use leansonic_core::tiktoken::{TiktokenBpe, TOK_END_SAMPLING};
 
 use crate::{write_utf8_prefix, ActiveChannel, InklingChannelDecoder, PREFILL_CHUNK_TOKENS};
@@ -110,17 +110,17 @@ fn emit(a: &mut Active) -> bool {
 fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
     let n_seqs = gpu.n_seqs;
     let copy_match = spec_copy_match();
-    let mut free: VecDeque<usize> = (0..n_seqs).collect();
+    let mut slots = StickySlotTable::new(n_seqs);
     let mut active: Vec<Active> = Vec::new();
     loop {
-        // Admit waiting requests into free slots (block only when nothing is running).
+        // Admit waiting requests into sticky/free slots (block only when nothing is running).
         loop {
             let job = if active.is_empty() {
                 match rx.recv() {
                     Ok(j) => j,
                     Err(_) => return,
                 }
-            } else if !free.is_empty() {
+            } else if slots.has_available() {
                 match rx.try_recv() {
                     Ok(j) => j,
                     Err(_) => break,
@@ -128,11 +128,19 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             } else {
                 break;
             };
-            let seq = free.pop_front().expect("free slot");
-            let first = gpu
-                .select_seq(seq)
-                .and_then(|_| gpu.reset())
-                .and_then(|_| gpu.prefill_tokens(&job.prompt).map(|(t, _)| t));
+            let acq = slots.acquire(&job.prompt).expect("available slot");
+            let seq = acq.slot_id;
+            let first = if acq.reuse_len > 0 {
+                // Multi-turn sticky-slot hit (#334): skip `reset()` and prefill only the suffix!
+                gpu.select_seq(seq).and_then(|_| {
+                    gpu.prefill_tokens(&job.prompt[acq.reuse_len..])
+                        .map(|(t, _)| t)
+                })
+            } else {
+                gpu.select_seq(seq)
+                    .and_then(|_| gpu.reset())
+                    .and_then(|_| gpu.prefill_tokens(&job.prompt).map(|(t, _)| t))
+            };
             match first {
                 Ok(t) => {
                     let mut a = Active {
@@ -147,12 +155,12 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                     if emit(&mut a) {
                         active.push(a);
                     } else {
-                        free.push_back(seq);
+                        slots.release_cached(seq, a.hist);
                     }
                 }
                 Err(e) => {
                     let _ = job.events.send(Event::Error(e));
-                    free.push_back(seq);
+                    slots.release_free(seq);
                 }
             }
         }
@@ -160,10 +168,10 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             continue;
         }
         if spec_k > 0 && gpu.has_neural_drafter() {
-            if let Err(e) = spec_round(&mut gpu, &mut active, &mut free, spec_k) {
+            if let Err(e) = spec_round(&mut gpu, &mut active, &mut slots, spec_k) {
                 for a in active.drain(..) {
                     let _ = a.events.send(Event::Error(e.clone()));
-                    free.push_back(a.seq);
+                    slots.release_free(a.seq);
                 }
             }
             continue;
@@ -186,7 +194,7 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
         if let Some(e) = failed {
             for a in active.drain(..) {
                 let _ = a.events.send(Event::Error(e.clone()));
-                free.push_back(a.seq);
+                slots.release_free(a.seq);
             }
             continue;
         }
@@ -196,7 +204,7 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             if emit(&mut a) {
                 still.push(a);
             } else {
-                free.push_back(a.seq);
+                slots.release_cached(a.seq, a.hist);
             }
         }
         active = still;
@@ -212,7 +220,7 @@ pub(crate) const BUSY_COPY_MIN_ROWS: usize = 2;
 fn spec_round(
     gpu: &mut Inkling2GpuEngine,
     active: &mut Vec<Active>,
-    free: &mut VecDeque<usize>,
+    slots: &mut StickySlotTable,
     spec_k: usize,
 ) -> Result<(), String> {
     let n = active.len().min(MAX_MS_ROWS);
@@ -283,15 +291,15 @@ fn spec_round(
         }
     }
     gpu.commit_verify_round(&keep)?;
-    let mut i = 0;
-    active.retain(|a| {
-        let d = i < n && done[i];
-        i += 1;
-        if d {
-            free.push_back(a.seq);
+    let mut still = Vec::with_capacity(active.len());
+    for (i, a) in active.drain(..).enumerate() {
+        if i < n && done[i] {
+            slots.release_cached(a.seq, a.hist);
+        } else {
+            still.push(a);
         }
-        !d
-    });
+    }
+    *active = still;
     // More than `MAX_MS_ROWS` sequences: let the others go first next round.
     if active.len() > n {
         let served = n - done.iter().filter(|&&d| d).count();
