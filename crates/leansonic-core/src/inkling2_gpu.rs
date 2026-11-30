@@ -3492,7 +3492,7 @@ impl Inkling2GpuEngine {
                 .iter()
                 .any(|l| matches!(l.expert_scales, ExpertScales::Flist { .. }))
             {
-                Some(FlistRuntime::new(&ctx, 256)?)
+                Some(FlistRuntime::new(&ctx, 1024)?)
             } else {
                 None
             },
