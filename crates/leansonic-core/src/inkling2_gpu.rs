@@ -1548,8 +1548,9 @@ pub(crate) fn read_bf16_weight<'a>(
             if t.dtype == "F32" && t.shape == shape && t.data.len() == count * 4 =>
         {
             let mut out = Vec::with_capacity(count * 2);
-            for chunk in t.data.chunks_exact(4) {
-                let bits = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let (chunks, _) = t.data.as_chunks::<4>();
+            for &chunk in chunks {
+                let bits = u32::from_le_bytes(chunk);
                 let bf = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
                     ((bits >> 16) as u16) | 0x0040
                 } else {
