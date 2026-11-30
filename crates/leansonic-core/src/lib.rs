@@ -8,6 +8,7 @@ pub mod bytecode;
 pub mod certified_head;
 pub mod cuda_ffi;
 pub mod engine;
+pub mod flist_quant;
 pub mod generated_spec;
 pub mod inkling2_dflash2;
 pub mod inkling2_gpu;
