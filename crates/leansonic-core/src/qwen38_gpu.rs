@@ -1835,6 +1835,7 @@ pub struct Qwen38GpuEngine {
     logits_dirty: std::cell::Cell<bool>,
     wide_prefill: Option<prefill::PrefillWorkspace>,
     hybrid_spilled: std::cell::RefCell<Option<hybrid_spilled::HybridSpilledWorkspace>>,
+    hybrid_decode_b1: std::cell::RefCell<Option<hybrid_spilled::HybridDecodeB1Workspace>>,
     batch_bufs: Option<Qwen38BatchBuffers>,
     verify_ckpt: Option<Qwen38VerifyRowCkpt>,
     host_pos: usize,
@@ -2880,6 +2881,7 @@ impl Qwen38GpuEngine {
             logits_dirty: std::cell::Cell::new(false),
             wide_prefill: None,
             hybrid_spilled: std::cell::RefCell::new(None),
+            hybrid_decode_b1: std::cell::RefCell::new(None),
             batch_bufs: None,
             verify_ckpt: None,
             host_pos: 0,
@@ -3104,7 +3106,10 @@ impl Qwen38GpuEngine {
         self.decode_graph = None;
         self.prefill_graph = None;
         self.verify_graphs = core::array::from_fn(|_| None);
-        if self.enable_cuda_graph && self.compact_expert_layers == 0 {
+        if self.enable_cuda_graph
+            && self.compact_expert_layers == 0
+            && !self.hybrid_decode_b1_enabled()
+        {
             self.decode_graph = Some(CapturedGraphExec::capture(&self.ctx, |stream| {
                 self.enqueue_all_48_layers(stream, true, false)
             })?);
@@ -3283,7 +3288,10 @@ impl Qwen38GpuEngine {
         }
         self.kv_cap = new_cap;
 
-        if self.enable_cuda_graph && self.compact_expert_layers == 0 {
+        if self.enable_cuda_graph
+            && self.compact_expert_layers == 0
+            && !self.hybrid_decode_b1_enabled()
+        {
             // Re-capture graphs against the new KV cache pointers WITHOUT resetting live `host_pos`/states!
             let saved_pos = self.host_pos;
             let saved_p1 = self.ple_prev1;
@@ -3489,7 +3497,10 @@ impl Qwen38GpuEngine {
         self.prefill_graph = None;
 
         self.pin_full_expert_layer(demote_idx)?;
-        if self.enable_cuda_graph && self.compact_expert_layers == 0 {
+        if self.enable_cuda_graph
+            && self.compact_expert_layers == 0
+            && !self.hybrid_decode_b1_enabled()
+        {
             self.decode_graph = Some(CapturedGraphExec::capture(&self.ctx, |stream| {
                 self.enqueue_all_48_layers(stream, true, false)
             })?);
@@ -5027,37 +5038,58 @@ impl Qwen38GpuEngine {
                 self.d_branch_out.ptr,
             );
 
-            if let Some((
-                [mut gw_p, mut glo_p, mut ghi_p, mut uw_p, mut ulo_p, mut uhi_p, mut dw_p, mut dlo_p, mut dhi_p],
-                z24_bases,
-            )) = layer.switch_mlp.z24_parts()
-            {
+            if let Some((z24_ptrs, z24_bases)) = layer.switch_mlp.z24_parts() {
                 let mut up_bases = z24_bases.up_packed_m1;
                 let mut dn_bases = z24_bases.down_packed_m1;
 
-                let mut p_up = kargs![
-                    gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc, sh_gu_bi,
-                    mx, sids, swts, act11
-                ];
-                let mut p_dn = kargs![
-                    dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, act11, sids, swts, mout
-                ];
-                self.launch_kern(
-                    stream,
-                    self.fns.moe_up_swiglu11_z24,
-                    (160, 11),
-                    256,
-                    &mut p_up,
-                    "q38_moe_up_swiglu11_z24",
-                )?;
-                self.launch_kern(
-                    stream,
-                    self.fns.moe_down_combine11_z24,
-                    (80, 1),
-                    256,
-                    &mut p_dn,
-                    "q38_moe_down_combine11_z24",
-                )?;
+                let hybrid_b1_ran = if let (Some(gk), Some(cold_host_ptrs)) =
+                    (&self.fns.gdn_wy, layer.switch_mlp.spilled_host_ptrs())
+                {
+                    self.try_run_hybrid_spilled_decode_b1(
+                        stream,
+                        layer,
+                        gk,
+                        z24_ptrs,
+                        up_bases,
+                        dn_bases,
+                        cold_host_ptrs,
+                        mx,
+                        sids,
+                        swts,
+                        mout,
+                    )?
+                } else {
+                    false
+                };
+
+                if !hybrid_b1_ran {
+                    let [mut gw_p, mut glo_p, mut ghi_p, mut uw_p, mut ulo_p, mut uhi_p, mut dw_p, mut dlo_p, mut dhi_p] =
+                        z24_ptrs;
+                    let mut p_up = kargs![
+                        gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc,
+                        sh_gu_bi, mx, sids, swts, act11
+                    ];
+                    let mut p_dn = kargs![
+                        dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, act11, sids, swts,
+                        mout
+                    ];
+                    self.launch_kern(
+                        stream,
+                        self.fns.moe_up_swiglu11_z24,
+                        (160, 11),
+                        256,
+                        &mut p_up,
+                        "q38_moe_up_swiglu11_z24",
+                    )?;
+                    self.launch_kern(
+                        stream,
+                        self.fns.moe_down_combine11_z24,
+                        (80, 1),
+                        256,
+                        &mut p_dn,
+                        "q38_moe_down_combine11_z24",
+                    )?;
+                }
             } else {
                 let (
                     mut gw_p,

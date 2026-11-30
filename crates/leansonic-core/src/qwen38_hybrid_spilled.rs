@@ -8,7 +8,8 @@
 
 use super::*;
 use crate::qwen38_cpu_moe::{
-    run_cpu_experts_parallel_0ulp, CpuExpertJob, CpuIsaTier, Z24_RECORD_BYTES,
+    run_cpu_experts_parallel_0ulp, CpuDecodeExpertJob, CpuExpertJob, CpuIsaTier, CpuMoePool,
+    Z24_RECORD_BYTES,
 };
 
 const EXPERT_TOTAL_BYTES: usize = 3 * Z24_RECORD_BYTES; // 2,918,400 B
@@ -689,6 +690,413 @@ impl Qwen38GpuEngine {
                 "launch(q38_moe_combine10_sh_batch)",
             )?;
         }
+
+        Ok(true)
+    }
+}
+
+/// Persistent workspace for `B = 1` 5-Way `0-ULP` Hybrid CPU (DDR5) + GPU (PCIe) Spilled MoE Decode
+/// (`Issue #344`). Total footprint is ~110 KiB VRAM + ~60 KiB pinned host RAM.
+pub(super) struct HybridDecodeB1Workspace {
+    isa_tier: CpuIsaTier,
+    decode_cpu_share: f64,
+    pool: CpuMoePool,
+    d_x_i8: DeviceBuf,
+    d_x_sc: DeviceBuf,
+    d_x_sum: DeviceBuf,
+    d_sel_ids10_gpu: DeviceBuf,
+    d_act10_f32: DeviceBuf,
+    d_act10_i8: DeviceBuf,
+    d_act10_sc: DeviceBuf,
+    d_act10_sum: DeviceBuf,
+    d_dpart10_f16: DeviceBuf,
+    d_sh_gu_out: DeviceBuf,
+    d_sh_act_f32: DeviceBuf,
+    h_sel_ids10: PinnedHostBuf,
+    h_sel_ids10_gpu: PinnedHostBuf,
+    h_sel_wts11: PinnedHostBuf,
+    h_x_i8: PinnedHostBuf,
+    h_x_sc: PinnedHostBuf,
+    h_x_sum: PinnedHostBuf,
+    h_cpu_out: PinnedHostBuf,
+    h_cpu_slot10: PinnedHostBuf,
+}
+
+impl HybridDecodeB1Workspace {
+    pub(super) fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        let isa_tier = CpuIsaTier::detect();
+        let num_workers = std::env::var("LEANSONIC_CPU_MOE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().saturating_sub(1).clamp(1, 16))
+                    .unwrap_or(4)
+            });
+
+        let decode_cpu_share = if let Ok(v) = std::env::var("LEANSONIC_HYBRID_DECODE_CPU_SHARE") {
+            v.parse::<f64>().unwrap_or(0.65).clamp(0.0, 1.0)
+        } else {
+            let probe_bytes = 4 * 1024 * 1024;
+            let h_probe = PinnedHostBuf::alloc_uninit(ctx, probe_bytes)?;
+            let d_probe = DeviceBuf::alloc_uninit(ctx, probe_bytes)?;
+            let t0 = Instant::now();
+            unsafe {
+                for _ in 0..4 {
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoDAsync_v2)(
+                            d_probe.ptr,
+                            h_probe.host_ptr.cast(),
+                            probe_bytes,
+                            ctx.h2d_stream,
+                        ),
+                        "HtoD(decode pcie probe)",
+                    )?;
+                }
+            }
+            ctx.sync_stream(ctx.h2d_stream)?;
+            let dt = t0.elapsed().as_secs_f64().max(1e-6);
+            let pcie_gbs = (4.0 * probe_bytes as f64) / dt / 1e9;
+            // Roofline proportional split for B=1 decode:
+            // Gen4 x4 eGPU (~7 GB/s) -> 0.85 (8-9/10 CPU), Gen4/5 x16 (~25-29 GB/s) -> 0.75 (7-8/10 CPU)
+            if pcie_gbs < 14.0 {
+                0.85
+            } else {
+                0.75
+            }
+        };
+
+        Ok(Self {
+            isa_tier,
+            decode_cpu_share,
+            pool: CpuMoePool::new(num_workers),
+            d_x_i8: DeviceBuf::alloc_uninit(ctx, Q38_D)?,
+            d_x_sc: DeviceBuf::alloc_uninit(ctx, (Q38_D / 32) * 4)?,
+            d_x_sum: DeviceBuf::alloc_uninit(ctx, (Q38_D / 32) * 4)?,
+            d_sel_ids10_gpu: DeviceBuf::alloc_uninit(ctx, Q38_TOP_K * 4)?,
+            d_act10_f32: DeviceBuf::alloc_uninit(ctx, Q38_TOP_K * Q38_MOE_FF * 4)?,
+            d_act10_i8: DeviceBuf::alloc_uninit(ctx, Q38_TOP_K * Q38_MOE_FF)?,
+            d_act10_sc: DeviceBuf::alloc_uninit(ctx, Q38_TOP_K * (Q38_MOE_FF / 32) * 4)?,
+            d_act10_sum: DeviceBuf::alloc_uninit(ctx, Q38_TOP_K * (Q38_MOE_FF / 32) * 4)?,
+            d_dpart10_f16: DeviceBuf::alloc_uninit(ctx, Q38_TOP_K * Q38_D * 2)?,
+            d_sh_gu_out: DeviceBuf::alloc_uninit(ctx, (2 * Q38_MOE_FF + 1) * 4)?,
+            d_sh_act_f32: DeviceBuf::alloc_uninit(ctx, Q38_MOE_FF * 4)?,
+            h_sel_ids10: PinnedHostBuf::alloc_uninit(ctx, Q38_TOP_K * 4)?,
+            h_sel_ids10_gpu: PinnedHostBuf::alloc_uninit(ctx, Q38_TOP_K * 4)?,
+            h_sel_wts11: PinnedHostBuf::alloc_uninit(ctx, (Q38_TOP_K + 1) * 4)?,
+            h_x_i8: PinnedHostBuf::alloc_uninit(ctx, Q38_D)?,
+            h_x_sc: PinnedHostBuf::alloc_uninit(ctx, (Q38_D / 32) * 4)?,
+            h_x_sum: PinnedHostBuf::alloc_uninit(ctx, (Q38_D / 32) * 4)?,
+            h_cpu_out: PinnedHostBuf::alloc_uninit(ctx, Q38_TOP_K * Q38_D * 2)?,
+            h_cpu_slot10: PinnedHostBuf::alloc_uninit(ctx, Q38_TOP_K * 4)?,
+        })
+    }
+}
+
+impl Qwen38GpuEngine {
+    #[inline]
+    pub(super) fn hybrid_decode_b1_enabled(&self) -> bool {
+        self.mixed_expert_layers > 0
+            && self.fns.gdn_wy.is_some()
+            && !std::env::var("LEANSONIC_HYBRID_DECODE").is_ok_and(|v| v == "0")
+    }
+
+    /// Execute a `B = 1` spilled `Mixed` MoE decode layer using 5-Way `0-ULP`
+    /// (`AVX-512 VNNI == AVX-VNNI == AVX2+FMA == Scalar == Blackwell dp4a`)
+    /// Hybrid CPU (DDR5) + GPU (VRAM + PCIe) execution (`Issue #344`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_run_hybrid_spilled_decode_b1(
+        &self,
+        stream: CUstream,
+        layer: &Qwen38LayerGpu,
+        gk: &gdn_wy::GdnWyKernels,
+        z24_ptrs: [u64; 9],
+        up_bases: u32,
+        dn_bases: u32,
+        cold_host_ptrs: &[(u64, u64, u64); Q38_EXP],
+        mx: u64,
+        sids: u64,
+        swts: u64,
+        mout: u64,
+    ) -> Result<bool, String> {
+        if !self.hybrid_decode_b1_enabled() {
+            return Ok(false);
+        }
+
+        // Lazily initialize tiny (~170 KiB) B=1 hybrid workspace + persistent spin-then-park pool
+        {
+            let mut slot = self.hybrid_decode_b1.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(HybridDecodeB1Workspace::alloc(&self.ctx)?);
+            }
+        }
+        let mut ws_guard = self.hybrid_decode_b1.borrow_mut();
+        let ws = ws_guard.as_mut().unwrap();
+
+        // Step 1: Quantize `mx` [2560] FP32 -> Group-32 INT8 `(d_x_i8, d_x_sc, d_x_sum)` on GPU
+        let mut mx_in = mx;
+        let mut d_x_i8 = ws.d_x_i8.ptr;
+        let mut d_x_sc = ws.d_x_sc.ptr;
+        let mut d_x_sum = ws.d_x_sum.ptr;
+        let mut p_q = kargs![mx_in, d_x_i8, d_x_sc, d_x_sum];
+        self.launch_kern(
+            stream,
+            gk.quantize_x_f32_g32_i8,
+            (10, 1),
+            256,
+            &mut p_q,
+            "q38_quantize_x_f32_g32_i8",
+        )?;
+
+        // Sync `stream`, then D2H `3,284 B` (routing IDs/weights + quantized x)
+        self.ctx.sync_stream(stream)?;
+        unsafe {
+            let d2h = self.ctx.api.cuMemcpyDtoH_v2;
+            check_cu(
+                d2h(ws.h_sel_ids10.host_ptr.cast(), sids, Q38_TOP_K * 4),
+                "DtoH(sel_ids10)",
+            )?;
+            check_cu(
+                d2h(ws.h_sel_wts11.host_ptr.cast(), swts, (Q38_TOP_K + 1) * 4),
+                "DtoH(sel_wts11)",
+            )?;
+            check_cu(
+                d2h(ws.h_x_i8.host_ptr.cast(), d_x_i8, Q38_D),
+                "DtoH(x_i8_b1)",
+            )?;
+            check_cu(
+                d2h(ws.h_x_sc.host_ptr.cast(), d_x_sc, (Q38_D / 32) * 4),
+                "DtoH(x_sc_b1)",
+            )?;
+            check_cu(
+                d2h(ws.h_x_sum.host_ptr.cast(), d_x_sum, (Q38_D / 32) * 4),
+                "DtoH(x_sum_b1)",
+            )?;
+        }
+
+        // Step 2: Partition the 10 active slots into Hot-VRAM (GPU), Cold-GPU (PCIe), and Cold-CPU (DDR5)
+        let sel_ids: &[i32] =
+            unsafe { core::slice::from_raw_parts(ws.h_sel_ids10.host_ptr.cast(), Q38_TOP_K) };
+        let sel_wts: &[f32] =
+            unsafe { core::slice::from_raw_parts(ws.h_sel_wts11.host_ptr.cast(), Q38_TOP_K + 1) };
+        let sel_ids_gpu_h: &mut [i32] = unsafe {
+            core::slice::from_raw_parts_mut(ws.h_sel_ids10_gpu.host_ptr.cast(), Q38_TOP_K)
+        };
+
+        let mut cold_slots: [(usize, usize); Q38_TOP_K] = [(0, 0); Q38_TOP_K];
+        let mut n_cold = 0usize;
+        let mut n_gpu = 0usize;
+        for k in 0..Q38_TOP_K {
+            let ex = sel_ids[k] as usize;
+            if cold_host_ptrs[ex].0 == 0 {
+                sel_ids_gpu_h[k] = ex as i32;
+                n_gpu += 1;
+            } else {
+                cold_slots[n_cold] = (k, ex);
+                n_cold += 1;
+            }
+        }
+        let n_cpu = ((n_cold as f64) * ws.decode_cpu_share).round() as usize;
+        let n_cpu = n_cpu.min(n_cold);
+        let mut cpu_jobs: [CpuDecodeExpertJob; Q38_TOP_K] = [CpuDecodeExpertJob {
+            gate_ptr: core::ptr::null(),
+            up_ptr: core::ptr::null(),
+            down_ptr: core::ptr::null(),
+            slot10: 0,
+            w_rt: 0.0,
+        }; Q38_TOP_K];
+        for i in 0..n_cold {
+            let (k, ex) = cold_slots[i];
+            if i < n_cpu {
+                sel_ids_gpu_h[k] = -1;
+                let (gp, up, dp) = cold_host_ptrs[ex];
+                cpu_jobs[i] = CpuDecodeExpertJob {
+                    gate_ptr: gp as *const u8,
+                    up_ptr: up as *const u8,
+                    down_ptr: dp as *const u8,
+                    slot10: k,
+                    w_rt: sel_wts[k],
+                };
+            } else {
+                sel_ids_gpu_h[k] = ex as i32;
+                n_gpu += 1;
+            }
+        }
+
+        // Step 3: Enqueue GPU work (Shared Expert + GPU-assigned routed slots) asynchronously!
+        let mut d_sids_gpu = ws.d_sel_ids10_gpu.ptr;
+        if n_gpu > 0 {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        d_sids_gpu,
+                        ws.h_sel_ids10_gpu.host_ptr.cast(),
+                        Q38_TOP_K * 4,
+                        stream,
+                    ),
+                    "HtoD(sel_ids10_gpu)",
+                )?;
+            }
+        }
+
+        // Shared expert: `sh_gu_gate` -> `q38_moe_sh_swiglu_f32` -> `sh_down` into `mout`
+        let (mut sh_gu_w, mut sh_gu_sc, mut sh_gu_bi) = layer.sh_gu_gate.planes();
+        let (mut sh_dw, mut sh_dsc, mut sh_dbi) = layer.sh_down.planes();
+        let mut d_sh_gu = ws.d_sh_gu_out.ptr;
+        let mut d_sh_act = ws.d_sh_act_f32.ptr;
+        let mut swts_p = swts;
+        let mut mout_p = mout;
+        let mut sh_gu_rows = (2 * Q38_MOE_FF + 1) as i32;
+        let mut sh_dn_rows = Q38_D as i32;
+        let mut sh_dn_cols = Q38_MOE_FF as i32;
+        let mut mode0 = 0i32;
+        let mut p_sh_gu = kargs![sh_gu_w, sh_gu_sc, sh_gu_bi, mx_in, d_sh_gu, sh_gu_rows, mode0];
+        self.launch_kern(
+            stream,
+            gk.q4_gemv_2560_r2,
+            ((sh_gu_rows as u32).div_ceil(16), 1),
+            256,
+            &mut p_sh_gu,
+            "q38_q4_gemv_2560_r2(sh_gu)",
+        )?;
+        let mut p_sh_sw = kargs![d_sh_gu, d_sh_act, swts_p];
+        self.launch_kern(
+            stream,
+            gk.moe_sh_swiglu_f32,
+            (3, 1),
+            256,
+            &mut p_sh_sw,
+            "q38_moe_sh_swiglu_f32",
+        )?;
+        let mut p_sh_dn =
+            kargs![sh_dw, sh_dsc, sh_dbi, d_sh_act, mout_p, sh_dn_rows, sh_dn_cols, mode0];
+        self.launch_kern(
+            stream,
+            self.fns.q4_gemv,
+            ((sh_dn_rows as u32).div_ceil(8), 1),
+            256,
+            &mut p_sh_dn,
+            "q38_q4_gemv(sh_down)",
+        )?;
+
+        let mut d_dpart10 = ws.d_dpart10_f16.ptr;
+        if n_gpu > 0 {
+            let [mut gw_p, mut glo_p, mut ghi_p, mut uw_p, mut ulo_p, mut uhi_p, mut dw_p, mut dlo_p, mut dhi_p] =
+                z24_ptrs;
+            let mut up_b = up_bases;
+            let mut dn_b = dn_bases;
+            let mut d_act10_f32 = ws.d_act10_f32.ptr;
+            let mut d_act10_i8 = ws.d_act10_i8.ptr;
+            let mut d_act10_sc = ws.d_act10_sc.ptr;
+            let mut d_act10_sum = ws.d_act10_sum.ptr;
+
+            let mut p_up = kargs![
+                gw_p,
+                glo_p,
+                ghi_p,
+                uw_p,
+                ulo_p,
+                uhi_p,
+                up_b,
+                d_x_i8,
+                d_x_sc,
+                d_x_sum,
+                d_sids_gpu,
+                d_act10_f32
+            ];
+            self.launch_kern(
+                stream,
+                gk.moe_decode_i8g32_up,
+                (80, Q38_TOP_K as u32),
+                256,
+                &mut p_up,
+                "q38_moe_decode_i8g32_z24_up",
+            )?;
+
+            let mut p_qa = kargs![d_act10_f32, d_sids_gpu, d_act10_i8, d_act10_sc, d_act10_sum];
+            self.launch_kern(
+                stream,
+                gk.quantize_act10_g32_i8,
+                (Q38_TOP_K as u32, 1),
+                256,
+                &mut p_qa,
+                "q38_quantize_act10_g32_i8",
+            )?;
+
+            let mut p_dn = kargs![
+                dw_p,
+                dlo_p,
+                dhi_p,
+                dn_b,
+                d_act10_i8,
+                d_act10_sc,
+                d_act10_sum,
+                d_sids_gpu,
+                swts_p,
+                d_dpart10
+            ];
+            self.launch_kern(
+                stream,
+                gk.moe_decode_i8g32_down,
+                (320, Q38_TOP_K as u32),
+                256,
+                &mut p_dn,
+                "q38_moe_decode_i8g32_z24_down",
+            )?;
+        }
+
+        // Step 4: Execute CPU-assigned cold experts in parallel on DDR5 (OVERLAPPED with Step 3 GPU!)
+        if n_cpu > 0 {
+            let x_i8_h: &[i8] =
+                unsafe { core::slice::from_raw_parts(ws.h_x_i8.host_ptr.cast(), Q38_D) };
+            let x_sc_h: &[f32] =
+                unsafe { core::slice::from_raw_parts(ws.h_x_sc.host_ptr.cast(), Q38_D / 32) };
+            let x_sum_h: &[i32] =
+                unsafe { core::slice::from_raw_parts(ws.h_x_sum.host_ptr.cast(), Q38_D / 32) };
+            let tier = ws.isa_tier;
+            let out_f16 = ws.h_cpu_out.host_ptr as *mut u16;
+            let out_slot10 = ws.h_cpu_slot10.host_ptr as *mut i32;
+            unsafe {
+                ws.pool.run_decode_b1_experts_0ulp(
+                    tier,
+                    &cpu_jobs[..n_cpu],
+                    up_bases,
+                    dn_bases,
+                    x_i8_h,
+                    x_sc_h,
+                    x_sum_h,
+                    out_f16,
+                    out_slot10,
+                );
+            }
+
+            // Step 5a: Scatter CPU-computed FP16 slots from DEVICEMAP pinned RAM into `d_dpart10`
+            let mut src_c = ws.h_cpu_out.dev_ptr;
+            let mut slot_ids = ws.h_cpu_slot10.dev_ptr;
+            let mut p_sc = kargs![src_c, slot_ids, d_dpart10];
+            self.launch_kern(
+                stream,
+                gk.scatter_dpart10_f16,
+                (n_cpu as u32, 1),
+                320,
+                &mut p_sc,
+                "q38_scatter_dpart10_f16",
+            )?;
+        }
+
+        // Step 5b: Fixed `k = 0..9` order combine + weighted shared expert (`0-ULP` cpu_share-invariant!)
+        let mut col4_off = 0i32;
+        let mut cols4 = (Q38_D / 4) as i32;
+        let mut mout_dev = mout;
+        let mut p_cmb = kargs![d_dpart10, swts_p, mout_dev, col4_off, cols4];
+        self.launch_kern(
+            stream,
+            gk.moe_combine10_sh,
+            ((cols4 as u32).div_ceil(256), 1),
+            256,
+            &mut p_cmb,
+            "q38_moe_combine10_sh_batch",
+        )?;
 
         Ok(true)
     }

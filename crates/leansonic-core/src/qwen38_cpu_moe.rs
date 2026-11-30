@@ -9,7 +9,10 @@
 //! - `selected_tier_supported_by_host` (zero `SIGILL` across AMD AVX-512 and Intel AVX2)
 //! - `hybrid_split_invariant_0ulp` (any `cpu_share ∈ [0, 1]` matches `100% GPU` bit-for-bit!)
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 pub const Z24_RECORD_BYTES: usize = 972_800;
 pub const Z24_NIBBLE_BYTES: usize = 819_200;
@@ -298,14 +301,15 @@ pub unsafe fn dot_g64_pair_avx512_vnni(w32: *const u8, a64: *const i8) -> (i32, 
     (hsum256(low256), hsum256(high256))
 }
 
-/// Evaluate one full Z24 matrix-vector projection (`rows × (groups32 * 32)`) across `r_cnt` rows
-/// (`out[r * rows + row]`) using exact Group-32 `fmaf` order (`AVX-512 == AVX2 == Scalar == Blackwell`).
+/// Evaluate a contiguous row slice `[row_start .. row_start + rows)` of a Z24 projection
+/// (`out[r][0..rows]`) using exact Group-32 `fmaf` order (`5-Way 0-ULP`).
 #[allow(clippy::too_many_arguments)]
-pub fn z24_proj_rows_0ulp(
+pub fn z24_proj_row_range_0ulp(
     tier: CpuIsaTier,
     rec: &[u8],
     sc_b: u32,
     bi_b: u32,
+    row_start: usize,
     rows: usize,
     groups32: usize,
     x_i8_rows: &[&[i8]],
@@ -315,10 +319,13 @@ pub fn z24_proj_rows_0ulp(
 ) {
     debug_assert!(rec.len() >= Z24_RECORD_BYTES);
     let r_cnt = x_i8_rows.len();
-    #[cfg(target_arch = "x86_64")]
-    let nib_base = rec.as_ptr();
-    let lo16_base = unsafe { rec.as_ptr().add(Z24_NIBBLE_BYTES) as *const u16 };
-    let hi8_base = unsafe { rec.as_ptr().add(Z24_NIBBLE_BYTES + Z24_LO16_BYTES) };
+    let g_start = row_start * groups32;
+    let nib_base = unsafe { rec.as_ptr().add(g_start * 16) };
+    let lo16_base = unsafe { (rec.as_ptr().add(Z24_NIBBLE_BYTES) as *const u16).add(g_start) };
+    let hi8_base = unsafe {
+        rec.as_ptr()
+            .add(Z24_NIBBLE_BYTES + Z24_LO16_BYTES + g_start)
+    };
 
     match tier {
         #[cfg(target_arch = "x86_64")]
@@ -356,7 +363,7 @@ pub fn z24_proj_rows_0ulp(
                     }
                     for g in 0..groups32 {
                         let gi = g_off + g;
-                        let w16 = &rec[gi * 16..gi * 16 + 16];
+                        let w16 = unsafe { std::slice::from_raw_parts(nib_base.add(gi * 16), 16) };
                         let lo16 = unsafe { *lo16_base.add(gi) };
                         let hi8 = unsafe { *hi8_base.add(gi) };
                         let (sw, bw) = z24_decode_sc_bi(lo16, hi8, sc_b, bi_b);
@@ -377,6 +384,26 @@ pub fn z24_proj_rows_0ulp(
             }
         }
     }
+}
+
+/// Evaluate one full Z24 matrix-vector projection (`rows × (groups32 * 32)`) across `r_cnt` rows
+/// (`out[r * rows + row]`) using exact Group-32 `fmaf` order (`AVX-512 == AVX2 == Scalar == Blackwell`).
+#[allow(clippy::too_many_arguments)]
+pub fn z24_proj_rows_0ulp(
+    tier: CpuIsaTier,
+    rec: &[u8],
+    sc_b: u32,
+    bi_b: u32,
+    rows: usize,
+    groups32: usize,
+    x_i8_rows: &[&[i8]],
+    x_sc_rows: &[&[f32]],
+    x_sum_rows: &[&[i32]],
+    out_rows: &mut [&mut [f32]],
+) {
+    z24_proj_row_range_0ulp(
+        tier, rec, sc_b, bi_b, 0, rows, groups32, x_i8_rows, x_sc_rows, x_sum_rows, out_rows,
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1002,6 +1029,362 @@ pub fn run_cpu_experts_parallel_0ulp(
     });
 }
 
+/// One cold expert job for `B = 1` Hybrid CPU+GPU Decode (`Issue #344`).
+#[derive(Clone, Copy)]
+pub struct CpuDecodeExpertJob {
+    pub gate_ptr: *const u8,
+    pub up_ptr: *const u8,
+    pub down_ptr: *const u8,
+    pub slot10: usize,
+    pub w_rt: f32,
+}
+
+unsafe impl Send for CpuDecodeExpertJob {}
+unsafe impl Sync for CpuDecodeExpertJob {}
+
+struct DecodeB1Batch {
+    tier: CpuIsaTier,
+    n_cpu: usize,
+    jobs: [CpuDecodeExpertJob; Q38_TOP_K],
+    g_sc_b: u32,
+    g_bi_b: u32,
+    u_sc_b: u32,
+    u_bi_b: u32,
+    d_sc_b: u32,
+    d_bi_b: u32,
+    x_i8: *const i8,
+    x_sc: *const f32,
+    x_sum: *const i32,
+    out_f16: *mut u16,
+    out_slot10: *mut i32,
+    act_i8: [i8; Q38_TOP_K * Q38_MOE_FF],
+    act_sc: [f32; Q38_TOP_K * Q38_GROUPS32_DN],
+    act_sum: [i32; Q38_TOP_K * Q38_GROUPS32_DN],
+}
+
+impl Default for DecodeB1Batch {
+    fn default() -> Self {
+        Self {
+            tier: CpuIsaTier::Scalar,
+            n_cpu: 0,
+            jobs: [CpuDecodeExpertJob {
+                gate_ptr: core::ptr::null(),
+                up_ptr: core::ptr::null(),
+                down_ptr: core::ptr::null(),
+                slot10: 0,
+                w_rt: 0.0,
+            }; Q38_TOP_K],
+            g_sc_b: 0,
+            g_bi_b: 0,
+            u_sc_b: 0,
+            u_bi_b: 0,
+            d_sc_b: 0,
+            d_bi_b: 0,
+            x_i8: core::ptr::null(),
+            x_sc: core::ptr::null(),
+            x_sum: core::ptr::null(),
+            out_f16: core::ptr::null_mut(),
+            out_slot10: core::ptr::null_mut(),
+            act_i8: [0; Q38_TOP_K * Q38_MOE_FF],
+            act_sc: [0.0; Q38_TOP_K * Q38_GROUPS32_DN],
+            act_sum: [0; Q38_TOP_K * Q38_GROUPS32_DN],
+        }
+    }
+}
+
+struct PoolShared {
+    epoch: AtomicUsize,
+    shutdown: AtomicBool,
+    parked_count: AtomicUsize,
+    park_mu: Mutex<usize>,
+    park_cv: Condvar,
+    next_up: AtomicUsize,
+    up_done: AtomicUsize,
+    phase2_ready: AtomicBool,
+    next_dn: AtomicUsize,
+    workers_finished: AtomicUsize,
+    batch: UnsafeCell<DecodeB1Batch>,
+}
+
+unsafe impl Sync for PoolShared {}
+unsafe impl Send for PoolShared {}
+
+impl PoolShared {
+    #[inline]
+    fn execute_worker(&self) {
+        let b = unsafe { &*self.batch.get() };
+        let n_cpu = b.n_cpu;
+        let total_up = n_cpu * Q38_GROUPS32_DN; // 20 chunks of 32 rows per expert
+        let total_dn = n_cpu * (Q38_D / 64); // 40 chunks of 64 rows per expert
+        let x_i8 = unsafe { std::slice::from_raw_parts(b.x_i8, Q38_D) };
+        let x_sc = unsafe { std::slice::from_raw_parts(b.x_sc, Q38_GROUPS32_UP) };
+        let x_sum = unsafe { std::slice::from_raw_parts(b.x_sum, Q38_GROUPS32_UP) };
+        let act_i8_ptr = unsafe { (*self.batch.get()).act_i8.as_mut_ptr() };
+        let act_sc_ptr = unsafe { (*self.batch.get()).act_sc.as_mut_ptr() };
+        let act_sum_ptr = unsafe { (*self.batch.get()).act_sum.as_mut_ptr() };
+
+        // Phase 1: 32-row Gate + Up + SiLU + Group-32 INT8 quantize (100% 4-row register-blocked!)
+        let mut g_buf = [0.0_f32; 32];
+        let mut u_buf = [0.0_f32; 32];
+        let mut act_f32 = [0.0_f32; 32];
+        loop {
+            let chunk = self.next_up.fetch_add(1, Ordering::Relaxed);
+            if chunk >= total_up {
+                break;
+            }
+            let ei = chunk / Q38_GROUPS32_DN;
+            let g = chunk % Q38_GROUPS32_DN;
+            let row_start = g * 32;
+            let job = b.jobs[ei];
+            let gate_rec = unsafe { std::slice::from_raw_parts(job.gate_ptr, Z24_RECORD_BYTES) };
+            let up_rec = unsafe { std::slice::from_raw_parts(job.up_ptr, Z24_RECORD_BYTES) };
+            z24_proj_row_range_0ulp(
+                b.tier,
+                gate_rec,
+                b.g_sc_b,
+                b.g_bi_b,
+                row_start,
+                32,
+                Q38_GROUPS32_UP,
+                &[x_i8],
+                &[x_sc],
+                &[x_sum],
+                &mut [&mut g_buf[..]],
+            );
+            z24_proj_row_range_0ulp(
+                b.tier,
+                up_rec,
+                b.u_sc_b,
+                b.u_bi_b,
+                row_start,
+                32,
+                Q38_GROUPS32_UP,
+                &[x_i8],
+                &[x_sc],
+                &[x_sum],
+                &mut [&mut u_buf[..]],
+            );
+            for c in 0..32 {
+                act_f32[c] = silu_0ulp(g_buf[c]) * u_buf[c];
+            }
+            let dst_i8 = unsafe {
+                std::slice::from_raw_parts_mut(act_i8_ptr.add(ei * Q38_MOE_FF + row_start), 32)
+            };
+            let dst_sc = unsafe {
+                std::slice::from_raw_parts_mut(act_sc_ptr.add(ei * Q38_GROUPS32_DN + g), 1)
+            };
+            let dst_sum = unsafe {
+                std::slice::from_raw_parts_mut(act_sum_ptr.add(ei * Q38_GROUPS32_DN + g), 1)
+            };
+            quantize_row_g32_i8_f32(&act_f32, dst_i8, dst_sc, dst_sum);
+            if self.up_done.fetch_add(1, Ordering::AcqRel) + 1 == total_up {
+                self.phase2_ready.store(true, Ordering::Release);
+            }
+        }
+
+        while !self.phase2_ready.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+
+        // Phase 2: 64-row Down + route_weight + 0-ULP FP16 pack (100% 4-row register-blocked!)
+        let mut d_buf = [0.0_f32; 64];
+        loop {
+            let chunk = self.next_dn.fetch_add(1, Ordering::Relaxed);
+            if chunk >= total_dn {
+                break;
+            }
+            let ei = chunk / (Q38_D / 64);
+            let blk = chunk % (Q38_D / 64);
+            let row_start = blk * 64;
+            let job = b.jobs[ei];
+            let down_rec = unsafe { std::slice::from_raw_parts(job.down_ptr, Z24_RECORD_BYTES) };
+            let a_i8 =
+                unsafe { std::slice::from_raw_parts(act_i8_ptr.add(ei * Q38_MOE_FF), Q38_MOE_FF) };
+            let a_sc = unsafe {
+                std::slice::from_raw_parts(act_sc_ptr.add(ei * Q38_GROUPS32_DN), Q38_GROUPS32_DN)
+            };
+            let a_sum = unsafe {
+                std::slice::from_raw_parts(act_sum_ptr.add(ei * Q38_GROUPS32_DN), Q38_GROUPS32_DN)
+            };
+            z24_proj_row_range_0ulp(
+                b.tier,
+                down_rec,
+                b.d_sc_b,
+                b.d_bi_b,
+                row_start,
+                64,
+                Q38_GROUPS32_DN,
+                &[a_i8],
+                &[a_sc],
+                &[a_sum],
+                &mut [&mut d_buf[..]],
+            );
+            let dst = unsafe { b.out_f16.add(ei * Q38_D + row_start) };
+            for (c, &val) in d_buf.iter().enumerate() {
+                unsafe {
+                    *dst.add(c) = f32_to_f16_0ulp(val * job.w_rt);
+                }
+            }
+            if blk == 0 {
+                unsafe {
+                    *b.out_slot10.add(ei) = job.slot10 as i32;
+                }
+            }
+        }
+    }
+}
+
+/// Zero-crate persistent spin-then-park worker pool for `B = 1` Hybrid Spilled MoE Decode
+/// (`Issue #344`). Eliminates `48 × 150 µs` OS thread-spawn overhead per generated token and
+/// saturates all CPU cores even when `n_cpu < num_threads` via 32/64-row work stealing.
+pub struct CpuMoePool {
+    shared: Arc<PoolShared>,
+    handles: Vec<JoinHandle<()>>,
+    cur_epoch: usize,
+}
+
+impl CpuMoePool {
+    pub fn new(num_threads: usize) -> Self {
+        let n_bg = num_threads.saturating_sub(1);
+        let shared = Arc::new(PoolShared {
+            epoch: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            parked_count: AtomicUsize::new(0),
+            park_mu: Mutex::new(0),
+            park_cv: Condvar::new(),
+            next_up: AtomicUsize::new(0),
+            up_done: AtomicUsize::new(0),
+            phase2_ready: AtomicBool::new(false),
+            next_dn: AtomicUsize::new(0),
+            workers_finished: AtomicUsize::new(0),
+            batch: UnsafeCell::new(DecodeB1Batch::default()),
+        });
+        let mut handles = Vec::with_capacity(n_bg);
+        for _ in 0..n_bg {
+            let s = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                let mut seen_epoch = 0usize;
+                loop {
+                    let mut woke = false;
+                    for _ in 0..16_384 {
+                        if s.epoch.load(Ordering::Acquire) != seen_epoch {
+                            woke = true;
+                            break;
+                        }
+                        if s.shutdown.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    if !woke {
+                        let mut guard = s.park_mu.lock().unwrap();
+                        s.parked_count.fetch_add(1, Ordering::SeqCst);
+                        while s.epoch.load(Ordering::SeqCst) == seen_epoch
+                            && !s.shutdown.load(Ordering::SeqCst)
+                        {
+                            guard = s.park_cv.wait(guard).unwrap();
+                        }
+                        s.parked_count.fetch_sub(1, Ordering::SeqCst);
+                        if s.shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                    }
+                    seen_epoch = s.epoch.load(Ordering::Acquire);
+                    s.execute_worker();
+                    s.workers_finished.fetch_add(1, Ordering::Release);
+                }
+            }));
+        }
+        Self {
+            shared,
+            handles,
+            cur_epoch: 0,
+        }
+    }
+
+    /// Execute `1..=10` cold experts for `B = 1` decode in parallel across all pool threads,
+    /// writing compact FP16 outputs `[n_cpu, 2560]` to `out_f16` and slot indices to `out_slot10`.
+    ///
+    /// # Safety
+    /// Caller must ensure `out_f16` has room for `jobs.len() * 2560` `u16` elements, `out_slot10`
+    /// has room for `jobs.len()` `i32` elements, and all expert pointers in `jobs` remain valid
+    /// for the duration of the call.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_decode_b1_experts_0ulp(
+        &mut self,
+        tier: CpuIsaTier,
+        jobs: &[CpuDecodeExpertJob],
+        up_bases: u32,
+        dn_bases: u32,
+        x_i8: &[i8],
+        x_sc: &[f32],
+        x_sum: &[i32],
+        out_f16: *mut u16,
+        out_slot10: *mut i32,
+    ) {
+        let n_cpu = jobs.len();
+        if n_cpu == 0 {
+            return;
+        }
+        debug_assert!(n_cpu <= Q38_TOP_K);
+        debug_assert_eq!(x_i8.len(), Q38_D);
+        debug_assert_eq!(x_sc.len(), Q38_GROUPS32_UP);
+        debug_assert_eq!(x_sum.len(), Q38_GROUPS32_UP);
+
+        {
+            let b = &mut *self.shared.batch.get();
+            b.tier = tier;
+            b.n_cpu = n_cpu;
+            b.jobs[..n_cpu].copy_from_slice(jobs);
+            b.g_sc_b = up_bases & 0xFF;
+            b.g_bi_b = (up_bases >> 8) & 0xFF;
+            b.u_sc_b = (up_bases >> 16) & 0xFF;
+            b.u_bi_b = (up_bases >> 24) & 0xFF;
+            b.d_sc_b = dn_bases & 0xFF;
+            b.d_bi_b = (dn_bases >> 8) & 0xFF;
+            b.x_i8 = x_i8.as_ptr();
+            b.x_sc = x_sc.as_ptr();
+            b.x_sum = x_sum.as_ptr();
+            b.out_f16 = out_f16;
+            b.out_slot10 = out_slot10;
+        }
+
+        self.shared.next_up.store(0, Ordering::Relaxed);
+        self.shared.up_done.store(0, Ordering::Relaxed);
+        self.shared.phase2_ready.store(false, Ordering::Relaxed);
+        self.shared.next_dn.store(0, Ordering::Relaxed);
+        self.shared.workers_finished.store(0, Ordering::Relaxed);
+
+        self.cur_epoch += 1;
+        self.shared.epoch.store(self.cur_epoch, Ordering::SeqCst);
+        if self.shared.parked_count.load(Ordering::SeqCst) > 0 {
+            let mut guard = self.shared.park_mu.lock().unwrap();
+            *guard = self.cur_epoch;
+            self.shared.park_cv.notify_all();
+        }
+
+        self.shared.execute_worker();
+
+        let n_bg = self.handles.len();
+        while self.shared.workers_finished.load(Ordering::Acquire) < n_bg {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for CpuMoePool {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _guard = self.shared.park_mu.lock().unwrap();
+            self.shared.park_cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,6 +1505,83 @@ mod tests {
                     "0-ULP mismatch at col {c} between Scalar and AVX-VNNI"
                 );
             }
+        }
+
+        // Verify persistent CpuMoePool B=1 row-sliced execution matches run_cpu_experts_parallel_0ulp 0-ULP!
+        let mut pool = CpuMoePool::new(4);
+        let jobs_batch = [
+            CpuExpertJob {
+                gate_ptr: rec.as_ptr(),
+                up_ptr: rec.as_ptr(),
+                down_ptr: rec.as_ptr(),
+                start: 0,
+                end: 1,
+                compact_off: 0,
+            },
+            CpuExpertJob {
+                gate_ptr: rec.as_ptr(),
+                up_ptr: rec.as_ptr(),
+                down_ptr: rec.as_ptr(),
+                start: 1,
+                end: 2,
+                compact_off: 1,
+            },
+        ];
+        let exp_pairs = [2i32, 7i32]; // tok=0, slot=2 and tok=0, slot=7
+        let mut sel_wts11 = [0.1_f32; 11];
+        sel_wts11[2] = 0.27;
+        sel_wts11[7] = 0.43;
+        let mut ref_out = vec![0u16; 2 * Q38_D];
+        let mut ref_slots = vec![0i32; 2];
+        run_cpu_experts_parallel_0ulp(
+            detected,
+            &jobs_batch,
+            115 | (115 << 8) | (115 << 16) | (115 << 24),
+            115 | (115 << 8),
+            &exp_pairs,
+            &x_i8,
+            &x_sc,
+            &x_sum,
+            &sel_wts11,
+            ref_out.as_mut_ptr() as usize,
+            ref_slots.as_mut_ptr() as usize,
+            2,
+        );
+
+        let dec_jobs = [
+            CpuDecodeExpertJob {
+                gate_ptr: rec.as_ptr(),
+                up_ptr: rec.as_ptr(),
+                down_ptr: rec.as_ptr(),
+                slot10: 2,
+                w_rt: 0.27,
+            },
+            CpuDecodeExpertJob {
+                gate_ptr: rec.as_ptr(),
+                up_ptr: rec.as_ptr(),
+                down_ptr: rec.as_ptr(),
+                slot10: 7,
+                w_rt: 0.43,
+            },
+        ];
+        let mut pool_out = vec![0u16; 2 * Q38_D];
+        let mut pool_slots = vec![0i32; 2];
+        for _ in 0..3 {
+            unsafe {
+                pool.run_decode_b1_experts_0ulp(
+                    detected,
+                    &dec_jobs,
+                    115 | (115 << 8) | (115 << 16) | (115 << 24),
+                    115 | (115 << 8),
+                    &x_i8,
+                    &x_sc,
+                    &x_sum,
+                    pool_out.as_mut_ptr(),
+                    pool_slots.as_mut_ptr(),
+                );
+            }
+            assert_eq!(pool_slots, ref_slots);
+            assert_eq!(pool_out, ref_out, "CpuMoePool B=1 must be 0-ULP identical!");
         }
     }
 }

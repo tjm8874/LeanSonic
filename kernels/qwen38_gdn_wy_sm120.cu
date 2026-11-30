@@ -5672,3 +5672,258 @@ extern "C" __global__ __launch_bounds__(320, 4) void q38_scatter_dpart10_f16(
     }
     q38_gdn_wy::pdl_trigger();
 }
+
+// ============================================================================
+// Issue #344: B=1 5-Way 0-ULP (`AVX-512 == AVX-VNNI == AVX2 == Scalar == dp4a`)
+// Hybrid Spilled MoE Decode Kernels (`sel_ids10_gpu[slot] < 0` skips CPU slots!)
+// ============================================================================
+namespace q38_gdn_wy {
+
+__device__ __forceinline__ int dp4a_z24_g32(uint4 w16, uint4 a_lo, uint4 a_hi) {
+    int acc = 0;
+    acc = __dp4a(static_cast<int>(unpack_4nibbles_u8x4(w16.x & 0xFFFFu)), static_cast<int>(a_lo.x), acc);
+    acc = __dp4a(static_cast<int>(unpack_4nibbles_u8x4(w16.x >> 16)),     static_cast<int>(a_lo.y), acc);
+    acc = __dp4a(static_cast<int>(unpack_4nibbles_u8x4(w16.y & 0xFFFFu)), static_cast<int>(a_lo.z), acc);
+    acc = __dp4a(static_cast<int>(unpack_4nibbles_u8x4(w16.y >> 16)),     static_cast<int>(a_lo.w), acc);
+    acc = __dp4a(static_cast<int>(unpack_4nibbles_u8x4(w16.z & 0xFFFFu)), static_cast<int>(a_hi.x), acc);
+    acc = __dp4a(static_cast<int>(unpack_4nibbles_u8x4(w16.z >> 16)),     static_cast<int>(a_hi.y), acc);
+    acc = __dp4a(static_cast<int>(unpack_4nibbles_u8x4(w16.w & 0xFFFFu)), static_cast<int>(a_hi.z), acc);
+    acc = __dp4a(static_cast<int>(unpack_4nibbles_u8x4(w16.w >> 16)),     static_cast<int>(a_hi.w), acc);
+    return acc;
+}
+
+} // namespace q38_gdn_wy
+
+// 41. Single-row FP32 -> Group-32 INT8 quantizer (`Grid: (10, 1)`, `Block: 256`)
+// Bit-for-bit `0-ULP` identical to CPU `quantize_row_g32_i8_f32`.
+extern "C" __global__ __launch_bounds__(256, 4) void q38_quantize_x_f32_g32_i8(
+    const float* x_f32,          // [2560]
+    int8_t* out_i8,              // [2560]
+    float* out_sc,               // [80]
+    int32_t* out_sum) {          // [80]
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = blockIdx.x * 8 + warp; // 0..79
+    q38_gdn_wy::pdl_wait();
+    const float x = x_f32[g * 32 + lane];
+    float amax = fabsf(x);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    const float sa = __fmul_rn(amax, 1.0f / 127.0f);
+    const float inv = (amax > 0.0f) ? __fmul_rn(127.0f, q38_gdn_wy::rcp_0ulp_dev(amax)) : 0.0f;
+    int q = __float2int_rn(__fmul_rn(x, inv));
+    if (q < -127) q = -127;
+    if (q > 127) q = 127;
+    out_i8[g * 32 + lane] = static_cast<int8_t>(q);
+    int sum_a = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_a += __shfl_xor_sync(0xFFFFFFFFu, sum_a, off);
+    }
+    if (lane == 0) {
+        out_sc[g] = sa;
+        out_sum[g] = sum_a;
+    }
+    q38_gdn_wy::pdl_trigger();
+}
+
+// 42. B=1 5-Way `0-ULP` `dp4a` Z24 MoE Gate+Up + `silu_0ulp` (`Grid: (80, 10)`, `Block: 256`)
+// Skips CPU-assigned slots (`sel_ids10_gpu[slot] < 0`) with zero PCIe reads!
+extern "C" __global__ __launch_bounds__(256, 4) void q38_moe_decode_i8g32_z24_up(
+    const uint4* gate_w,
+    const unsigned* glo,
+    const unsigned* ghi,
+    const uint4* up_w,
+    const unsigned* ulo,
+    const unsigned* uhi,
+    unsigned bases,
+    const uint4* x_i8_16,        // [160] uint4 (`2560` i8)
+    const float* x_sc,           // [80]
+    const int32_t* x_sum,        // [80]
+    const int32_t* sel_ids10_gpu,// [10] (`-1` = computed on CPU!)
+    float* y_act10_f32) {        // [10, 640]
+    q38_gdn_wy::pdl_wait();
+    const int slot = blockIdx.y;
+    const int ex = sel_ids10_gpu[slot];
+    if (ex < 0 || ex >= q38_gdn_wy::kExp) {
+        q38_gdn_wy::pdl_trigger();
+        return;
+    }
+    const int warp = threadIdx.x >> 5;   // 0..7 (`8` rows/CTA)
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp; // 0..639
+    constexpr int groups32 = 80;
+
+    const Z24ExpertProj gp0 = resolve_z24_expert_proj(gate_w, glo, ghi, ex, q38_gdn_wy::kMoeFf, row);
+    const Z24ExpertProj up0 = resolve_z24_expert_proj(up_w, ulo, uhi, ex, q38_gdn_wy::kMoeFf, row);
+    const uint32_t g_sc_b = bases & 0xFFu, g_bi_b = (bases >> 8) & 0xFFu;
+    const uint32_t u_sc_b = (bases >> 16) & 0xFFu, u_bi_b = (bases >> 24) & 0xFFu;
+    const size_t g_rbase = gp0.row_offset * groups32;
+    const size_t u_rbase = up0.row_offset * groups32;
+
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+    #pragma unroll
+    for (int g_base = 0; g_base < 80; g_base += 32) {
+        const int g = g_base + lane;
+        int dg = 0, du = 0;
+        float gsc = 0.0f, gbi = 0.0f, usc = 0.0f, ubi = 0.0f, sa = 0.0f, sum_f = 0.0f;
+        if (g < 80) {
+            const uint4 a_lo = x_i8_16[g * 2 + 0];
+            const uint4 a_hi = x_i8_16[g * 2 + 1];
+            const size_t gi_g = g_rbase + static_cast<size_t>(g);
+            const size_t gi_u = u_rbase + static_cast<size_t>(g);
+            dg = q38_gdn_wy::dp4a_z24_g32(gp0.w[gi_g], a_lo, a_hi);
+            du = q38_gdn_wy::dp4a_z24_g32(up0.w[gi_u], a_lo, a_hi);
+            q38_gdn_wy::decode_z24_g32_sc_bi(gp0, gi_g, g_sc_b, g_bi_b, gsc, gbi);
+            q38_gdn_wy::decode_z24_g32_sc_bi(up0, gi_u, u_sc_b, u_bi_b, usc, ubi);
+            sa = x_sc[g];
+            sum_f = static_cast<float>(x_sum[g]);
+        }
+        const int cnt = ((80 - g_base) < 32) ? (80 - g_base) : 32;
+        const float dg_f = static_cast<float>(dg);
+        const float du_f = static_cast<float>(du);
+        const float g_sw_sa = __fmul_rn(gsc, sa);
+        const float g_bw_sa = __fmul_rn(gbi, sa);
+        const float u_sw_sa = __fmul_rn(usc, sa);
+        const float u_bw_sa = __fmul_rn(ubi, sa);
+        for (int l = 0; l < cnt; ++l) {
+            const float l_dg = __shfl_sync(0xFFFFFFFFu, dg_f, l);
+            const float l_du = __shfl_sync(0xFFFFFFFFu, du_f, l);
+            const float l_sum = __shfl_sync(0xFFFFFFFFu, sum_f, l);
+            const float l_gsw = __shfl_sync(0xFFFFFFFFu, g_sw_sa, l);
+            const float l_gbw = __shfl_sync(0xFFFFFFFFu, g_bw_sa, l);
+            const float l_usw = __shfl_sync(0xFFFFFFFFu, u_sw_sa, l);
+            const float l_ubw = __shfl_sync(0xFFFFFFFFu, u_bw_sa, l);
+            if (lane == 0) {
+                g_acc = fmaf(l_sum, l_gbw, fmaf(l_dg, l_gsw, g_acc));
+                u_acc = fmaf(l_sum, l_ubw, fmaf(l_du, l_usw, u_acc));
+            }
+        }
+    }
+    if (lane == 0) {
+        y_act10_f32[slot * 640 + row] = __fmul_rn(q38_gdn_wy::silu_0ulp_dev(g_acc), u_acc);
+    }
+    q38_gdn_wy::pdl_trigger();
+}
+
+// 43. B=1 Group-32 INT8 quantizer for GPU-computed `y_act10_f32` (`Grid: (10, 1)`, `Block: 256`)
+extern "C" __global__ __launch_bounds__(256, 4) void q38_quantize_act10_g32_i8(
+    const float* act10_f32,      // [10, 640]
+    const int32_t* sel_ids10_gpu,// [10]
+    int8_t* out_i8,              // [10, 640]
+    float* out_sc,               // [10, 20]
+    int32_t* out_sum) {          // [10, 20]
+    q38_gdn_wy::pdl_wait();
+    const int slot = blockIdx.x;
+    if (sel_ids10_gpu[slot] < 0) {
+        q38_gdn_wy::pdl_trigger();
+        return;
+    }
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    for (int g = warp; g < 20; g += 8) {
+        const size_t base = static_cast<size_t>(slot) * 640u + static_cast<size_t>(g) * 32u;
+        const float x = act10_f32[base + static_cast<size_t>(lane)];
+        float amax = fabsf(x);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        }
+        const float sa = __fmul_rn(amax, 1.0f / 127.0f);
+        const float inv = (amax > 0.0f) ? __fmul_rn(127.0f, q38_gdn_wy::rcp_0ulp_dev(amax)) : 0.0f;
+        int q = __float2int_rn(__fmul_rn(x, inv));
+        if (q < -127) q = -127;
+        if (q > 127) q = 127;
+        out_i8[base + static_cast<size_t>(lane)] = static_cast<int8_t>(q);
+        int sum_a = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_a += __shfl_xor_sync(0xFFFFFFFFu, sum_a, off);
+        }
+        if (lane == 0) {
+            const size_t gi = static_cast<size_t>(slot) * 20u + static_cast<size_t>(g);
+            out_sc[gi] = sa;
+            out_sum[gi] = sum_a;
+        }
+    }
+    q38_gdn_wy::pdl_trigger();
+}
+
+// 44. B=1 5-Way `0-ULP` `dp4a` Z24 MoE Down -> `dpart10[slot, 2560]` FP16 (`Grid: (320, 10)`, `Block: 256`)
+extern "C" __global__ __launch_bounds__(256, 4) void q38_moe_decode_i8g32_z24_down(
+    const uint4* down_w,
+    const unsigned* dlo,
+    const unsigned* dhi,
+    unsigned bases,
+    const uint4* act10_i8_16,    // [10, 40] uint4 (`640` i8/slot)
+    const float* act10_sc,       // [10, 20]
+    const int32_t* act10_sum,    // [10, 20]
+    const int32_t* sel_ids10_gpu,// [10] (`-1` = computed on CPU!)
+    const float* route_wts11,    // [11]
+    uint16_t* y_dpart10_f16) {   // [10, 2560]
+    q38_gdn_wy::pdl_wait();
+    const int slot = blockIdx.y;
+    const int ex = sel_ids10_gpu[slot];
+    if (ex < 0 || ex >= q38_gdn_wy::kExp) {
+        q38_gdn_wy::pdl_trigger();
+        return;
+    }
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp; // 0..2559
+    constexpr int groups32 = 20;
+
+    const Z24ExpertProj dp0 = resolve_z24_expert_proj(down_w, dlo, dhi, ex, q38_gdn_wy::kD, row);
+    const uint32_t sc_b = bases & 0xFFu, bi_b = (bases >> 8) & 0xFFu;
+    const size_t rbase = dp0.row_offset * groups32;
+
+    int dd = 0;
+    float sc = 0.0f, bi = 0.0f, sa = 0.0f, sum_f = 0.0f;
+    if (lane < 20) {
+        const size_t a_off = static_cast<size_t>(slot) * 40u + static_cast<size_t>(lane) * 2u;
+        dd = q38_gdn_wy::dp4a_z24_g32(dp0.w[rbase + static_cast<size_t>(lane)], act10_i8_16[a_off], act10_i8_16[a_off + 1u]);
+        q38_gdn_wy::decode_z24_g32_sc_bi(dp0, rbase + static_cast<size_t>(lane), sc_b, bi_b, sc, bi);
+        const size_t gi = static_cast<size_t>(slot) * 20u + static_cast<size_t>(lane);
+        sa = act10_sc[gi];
+        sum_f = static_cast<float>(act10_sum[gi]);
+    }
+    const float dd_f = static_cast<float>(dd);
+    const float sw_sa = __fmul_rn(sc, sa);
+    const float bw_sa = __fmul_rn(bi, sa);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int l = 0; l < 20; ++l) {
+        const float l_dd = __shfl_sync(0xFFFFFFFFu, dd_f, l);
+        const float l_sum = __shfl_sync(0xFFFFFFFFu, sum_f, l);
+        const float l_sw = __shfl_sync(0xFFFFFFFFu, sw_sa, l);
+        const float l_bw = __shfl_sync(0xFFFFFFFFu, bw_sa, l);
+        if (lane == 0) {
+            acc = fmaf(l_sum, l_bw, fmaf(l_dd, l_sw, acc));
+        }
+    }
+    if (lane == 0) {
+        const float w_rt = route_wts11[slot];
+        y_dpart10_f16[static_cast<size_t>(slot) * 2560u + static_cast<size_t>(row)] =
+            static_cast<uint16_t>(q38_gdn_wy::pack_f16x2(__fmul_rn(acc, w_rt), 0.0f) & 0xFFFFu);
+    }
+    q38_gdn_wy::pdl_trigger();
+}
+
+// 45. B=1 Shared-Expert SwiGLU + Scalar Gate Sigmoid -> FP32 (`Grid: (3, 1)`, `Block: 256`)
+extern "C" __global__ __launch_bounds__(256) void q38_moe_sh_swiglu_f32(
+    const float* sh_gu_out,      // [1281] (`gate[640], up[640], sg[1]`)
+    float* sh_act_f32,           // [640]
+    float* sel_wts11) {          // [11] (writes slot 10)
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    q38_gdn_wy::pdl_wait();
+    if (idx < q38_gdn_wy::kMoeFf) {
+        sh_act_f32[idx] = q38_gdn_wy::ptx_silu(sh_gu_out[idx]) * sh_gu_out[q38_gdn_wy::kMoeFf + idx];
+        if (idx == 0) {
+            sel_wts11[10] = q38_gdn_wy::ptx_sigmoid(sh_gu_out[2 * q38_gdn_wy::kMoeFf]);
+        }
+    }
+    q38_gdn_wy::pdl_trigger();
+}
