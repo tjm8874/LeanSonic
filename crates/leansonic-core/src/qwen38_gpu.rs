@@ -5084,7 +5084,7 @@ impl Qwen38GpuEngine {
                     self.launch_kern(
                         stream,
                         self.fns.moe_up_swiglu11_z24,
-                        (160, 11),
+                        (80, 11),
                         256,
                         &mut p_up,
                         "q38_moe_up_swiglu11_z24",
@@ -5092,8 +5092,8 @@ impl Qwen38GpuEngine {
                     self.launch_kern(
                         stream,
                         self.fns.moe_down_combine11_z24,
-                        (80, 1),
-                        256,
+                        (320, 1),
+                        128,
                         &mut p_dn,
                         "q38_moe_down_combine11_z24",
                     )?;
@@ -5401,7 +5401,7 @@ impl Qwen38GpuEngine {
             let mut p_di =
                 kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, normed, low_p, inj4_p, has_inj];
             if let Some(gk) = &self.fns.gdn_wy {
-                let grid_di = if has_inj == 1 { 324u32 } else { 320u32 };
+                let grid_di = if has_inj == 1 { 162u32 } else { 160u32 };
                 self.launch_kern(
                     stream,
                     gk.hc_down_fast,
@@ -5478,7 +5478,7 @@ impl Qwen38GpuEngine {
                         "q38_hc_down_inj_10k_b2",
                     )?;
                 } else if let Some(gk) = &self.fns.gdn_wy {
-                    let grid_fast = if has_inj == 1 { 324u32 } else { 320u32 };
+                    let grid_fast = if has_inj == 1 { 162u32 } else { 160u32 };
                     self.launch_kern(
                         stream,
                         gk.hc_down_fast,
@@ -6649,11 +6649,13 @@ impl Qwen38GpuEngine {
                         gw_p, glo_p, ghi_p, uw_p, ulo_p, uhi_p, up_bases, sh_gu_w, sh_gu_sc,
                         sh_gu_bi, mx, eoff, epairs, eact, bc, swts, act11
                     ];
-                    self.launch_kern(
+                    let up81_smem = (b_count.min(4) * 80 * 9 * 16) as u32;
+                    self.launch_kern_smem(
                         stream,
                         gk.moe_verify_up81,
                         (80, grid_act_y),
                         512,
+                        up81_smem,
                         &mut p_up,
                         "q38_moe_verify_grouped_z24_up81",
                     )?;
@@ -6662,11 +6664,13 @@ impl Qwen38GpuEngine {
                         dw_p, dlo_p, dhi_p, dn_bases, sh_dw, sh_dsc, sh_dbi, act11, eoff, epairs,
                         eact, swts, bc, dpart
                     ];
-                    self.launch_kern(
+                    let down81_smem = (b_count.min(8) * 20 * 9 * 16) as u32;
+                    self.launch_kern_smem(
                         stream,
                         gk.moe_verify_down81,
                         (40, grid_act_y),
                         256,
+                        down81_smem,
                         &mut p_dn,
                         "q38_moe_verify_grouped_z24_down81",
                     )?;
@@ -8140,11 +8144,10 @@ mod tests {
                 raw
             } else {
                 let header_nvrtc = CUDA_HEADER_SRC.replace("#include <stdint.h>", "");
-                compile_cuda_to_ptx_nvrtc(
-                    &prefill::inline_cuda(CUDA_QWEN38_SRC)
-                        .replace("#include \"include/leansonic_verified.cuh\"", &header_nvrtc),
-                    "compute_120a",
-                )?
+                let inlined = prefill::inline_cuda(CUDA_QWEN38_SRC)
+                    .replace("#include \"include/leansonic_verified.cuh\"", &header_nvrtc);
+                let inlined = crate::certified_head::inline_cuda(&inlined);
+                compile_cuda_to_ptx_nvrtc(&inlined, "compute_120a")?
             };
             let mut m: CUmodule = core::ptr::null_mut();
             unsafe {
@@ -8711,7 +8714,7 @@ mod tests {
                             ctx,
                             m,
                             "q38_moe_up_swiglu11_z24",
-                            (160, 11),
+                            (80, 11),
                             256,
                             &mut kargs![
                                 pgw, pglo, pghi, puw, pulo, puhi, up_bases, psw, pss, psb, px2,
@@ -8743,8 +8746,8 @@ mod tests {
                             ctx,
                             m,
                             "q38_moe_down_combine11_z24",
-                            (80, 1),
-                            256,
+                            (320, 1),
+                            128,
                             &mut kargs![
                                 pdw, pdlo, pdhi, dn_bases, phw, phs, phb, pa, psel, pw2, po
                             ],

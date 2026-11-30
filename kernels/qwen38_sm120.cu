@@ -1594,8 +1594,10 @@ __device__ __forceinline__ Z24ExpertProj resolve_z24_expert_proj(
     return {w_or_table, sb_lo, sb_hi, static_cast<size_t>(ex) * rows_per_ex + static_cast<size_t>(row_in_ex)};
 }
 
-// `0-ULP` 24-bit `(scale, bias)` (`Z24`) `moe_up_swiglu11` (`Grid (160, 11)`, `Block 256`, `5` CTAs/SM!)
-extern "C" __global__ void q38_moe_up_swiglu11_z24(
+// `0-ULP` 24-bit `(scale, bias)` (`Z24`) `moe_up_swiglu11` — Fused `(gate, up)` per warp!
+// `Grid (80, 11)` (`880` CTAs), `Block 256` (`8` `(gate, up)` pairs/CTA, `5` CTAs/SM):
+// halves `smem_x9` reads, doubles weight-load ILP, eliminates `smem_gu` and 2nd `__syncthreads()`!
+extern "C" __global__ __launch_bounds__(256, 5) void q38_moe_up_swiglu11_z24(
     const uint4* __restrict__ sw_gate_w,         // [512, 640, 80]
     const uint32_t* __restrict__ sw_gate_sb_lo,  // [512 * 640 * 40]
     const uint32_t* __restrict__ sw_gate_sb_hi,  // [512 * 640 * 20]
@@ -1611,7 +1613,6 @@ extern "C" __global__ void q38_moe_up_swiglu11_z24(
     float* sel_wts11,                            // [11]
     float* act11_out) {                          // [11, 640]
     __shared__ float4 smem_x9[80 * 9];           // `11,520` B SMEM -> `5` CTAs/SM!
-    __shared__ float smem_gu[8];
 
     const int tid = threadIdx.x;
     pdl_wait();
@@ -1621,45 +1622,53 @@ extern "C" __global__ void q38_moe_up_swiglu11_z24(
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
     const int k = blockIdx.y;
-    const int m = blockIdx.x * 4 + (warp_id >> 1);
-    const int is_up = warp_id & 1;
+    const int m = blockIdx.x * 8 + warp_id;
 
     if (k < kTopK) {
         const int ex = sel_ids10[k];
-        const Z24ExpertProj p = resolve_z24_expert_proj(
-            is_up ? sw_up_w : sw_gate_w,
-            is_up ? sw_up_sb_lo : sw_gate_sb_lo,
-            is_up ? sw_up_sb_hi : sw_gate_sb_hi,
-            ex, kMoeFf, m);
-        const uint32_t base_sc_m1 = is_up ? ((packed_bases_m1 >> 16) & 0xFFu) : (packed_bases_m1 & 0xFFu);
-        const uint32_t base_bi_m1 = is_up ? ((packed_bases_m1 >> 24) & 0xFFu) : ((packed_bases_m1 >> 8) & 0xFFu);
-        float dot = warp_dot_q4_row_z24_smem9(
-            p.w + p.row_offset * 80u,
-            p.sb_lo,
-            p.sb_hi,
-            p.row_offset * 80u,
-            base_sc_m1,
-            base_bi_m1,
-            smem_x9,
-            80,
-            lane);
-        if (lane == 0) smem_gu[warp_id] = dot;
+        float vg;
+        {
+            const Z24ExpertProj pg = resolve_z24_expert_proj(
+                sw_gate_w, sw_gate_sb_lo, sw_gate_sb_hi, ex, kMoeFf, m);
+            vg = warp_dot_q4_row_z24_smem9(
+                pg.w + pg.row_offset * 80u,
+                pg.sb_lo,
+                pg.sb_hi,
+                pg.row_offset * 80u,
+                packed_bases_m1 & 0xFFu,
+                (packed_bases_m1 >> 8) & 0xFFu,
+                smem_x9,
+                80,
+                lane);
+        }
+        float vu;
+        {
+            const Z24ExpertProj pu = resolve_z24_expert_proj(
+                sw_up_w, sw_up_sb_lo, sw_up_sb_hi, ex, kMoeFf, m);
+            vu = warp_dot_q4_row_z24_smem9(
+                pu.w + pu.row_offset * 80u,
+                pu.sb_lo,
+                pu.sb_hi,
+                pu.row_offset * 80u,
+                (packed_bases_m1 >> 16) & 0xFFu,
+                (packed_bases_m1 >> 24) & 0xFFu,
+                smem_x9,
+                80,
+                lane);
+        }
+        if (lane == 0) {
+            act11_out[k * kMoeFf + m] = ptx_silu(vg) * vu;
+        }
     } else {
-        const size_t row = static_cast<size_t>(is_up * kMoeFf + m);
-        float dot = shared_warp_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, row, 80, smem_x9, lane);
-        if (lane == 0) smem_gu[warp_id] = dot;
-
+        float vg = shared_warp_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, static_cast<size_t>(m), 80, smem_x9, lane);
+        float vu = shared_warp_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, static_cast<size_t>(kMoeFf + m), 80, smem_x9, lane);
+        if (lane == 0) {
+            act11_out[k * kMoeFf + m] = ptx_silu(vg) * vu;
+        }
         if (blockIdx.x == 0 && warp_id == 0) {
             float sg = shared_warp_dot(sh_gu_gate_w, sh_gu_sc, sh_gu_bi, 1280u, 80, smem_x9, lane);
             if (lane == 0) sel_wts11[10] = ptx_sigmoid(sg);
         }
-    }
-    __syncthreads();
-
-    if (lane == 0 && is_up == 0) {
-        float g = smem_gu[warp_id];
-        float u = smem_gu[warp_id + 1];
-        act11_out[k * kMoeFf + m] = ptx_silu(g) * u;
     }
     pdl_trigger();
 }
@@ -1712,9 +1721,11 @@ extern "C" __global__ void q38_moe_down_combine11(
     pdl_trigger();
 }
 
-// `0-ULP` Z24 `moe_down_combine11` with `100%` lane utilization (`4` lanes/row × `8` rows/warp,
-// `2` warps split `k = 0..4` and `k = 5..10` -> `32` rows/CTA, `Grid = (80, 1)`, `Block = 256`!)
-extern "C" __global__ void q38_moe_down_combine11_z24(
+// `0-ULP` Z24 `moe_down_combine11` with `100%` SM saturation & `100%` lane utilization:
+// `4` lanes/row × `8` rows/warp, `4` warps split `k = 0..2`, `3..5`, `6..8`, `9..10` (`<= 3` experts/warp!)
+// -> `8` rows/CTA, `Grid = (320, 1)` (`2.91` CTAs/SM across `110` SMs, `0` idle SMs!), `Block = 128`,
+// `ld.global.cs.v4.u32` streaming loads, exact `(0..4) + (5..10)` `0-ULP` reduction order!
+extern "C" __global__ __launch_bounds__(128, 2) void q38_moe_down_combine11_z24(
     const uint4* __restrict__ sw_down_w,         // [512, 2560, 20]
     const uint32_t* __restrict__ sw_down_sb_lo,  // [512 * 2560 * 10]
     const uint32_t* __restrict__ sw_down_sb_hi,  // [512 * 2560 * 5]
@@ -1730,77 +1741,114 @@ extern "C" __global__ void q38_moe_down_combine11_z24(
 
     const int tid = threadIdx.x;
     pdl_wait();
-    stage_x_groups_smem9(act11_x4, smem_a9, 11 * 20, tid);
+    // 128-thread cooperative stage of `11 * 20 = 220` groups (`1,760` float4s)
+    for (int g = tid; g < 11 * 20; g += 128) {
+        const float4* src = act11_x4 + static_cast<size_t>(g) * 8u;
+        float4* dst = smem_a9 + static_cast<size_t>(g) * 9u;
+        float s0 = 0.0f, s1 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 v0 = src[i * 2];
+            float4 v1 = src[i * 2 + 1];
+            dst[i * 2] = v0;
+            dst[i * 2 + 1] = v1;
+            s0 += (v0.x + v0.y) + (v0.z + v0.w);
+            s1 += (v1.x + v1.y) + (v1.z + v1.w);
+        }
+        dst[8] = make_float4(s0 + s1, 0.0f, 0.0f, 0.0f);
+    }
     __syncthreads();
 
-    const int warp_id = tid >> 5;                // 0..7
+    const int warp_id = tid >> 5;                // 0..3
     const int lane = tid & 31;
-    const int sub_row = lane >> 2;               // 0..7 (`8` rows per warp-pair!)
-    const int sub_lane = lane & 3;               // 0..3 (`4` lanes per row -> `5` iters = `20` groups, `0` idle lanes!)
-    const int pair_id = warp_id >> 1;            // 0..3
-    const int is_odd = warp_id & 1;              // 0 (`k = 0..4`) or 1 (`k = 5..10`)
-    const int row = blockIdx.x * 32 + pair_id * 8 + sub_row;
+    const int sub_row = lane >> 2;               // 0..7 (`8` rows/CTA!)
+    const int sub_lane = lane & 3;               // 0..3 (`4` lanes/row -> `5` iters = `20` groups, `0` idle lanes!)
+    const int row = blockIdx.x * 8 + sub_row;
 
     const uint32_t base_sc_m1 = down_bases_m1 & 0xFFu;
     const uint32_t base_bi_m1 = (down_bases_m1 >> 8) & 0xFFu;
 
-    float sum_y = 0.0f;
+    // 4-warp balanced split: warp 0 -> k=0..2, warp 1 -> k=3..5, warp 2 -> k=6..8, warp 3 -> k=9..10
+    float k_vals[3] = {0.0f, 0.0f, 0.0f};
+    const int k_start = warp_id * 3;
+    const int k_cnt = (warp_id == 3) ? 2 : 3;
+
     if (row < kD) {
         const uint32_t lane4_mask = 0xFu << (sub_row * 4);
-        const int k_start = is_odd ? 5 : 0;
-        const int k_end = is_odd ? 10 : 5;
-        for (int k = k_start; k < k_end; ++k) {
-            const int ex = sel_ids10[k];
-            const float wt = sel_wts11[k];
-            const Z24ExpertProj p = resolve_z24_expert_proj(
-                sw_down_w, sw_down_sb_lo, sw_down_sb_hi, ex, kD, row);
-            const uint4* rw = p.w + p.row_offset * 20u;
-            const size_t g_base = p.row_offset * 20u;
-            const float4* a_k = smem_a9 + k * 20 * 9;
+        #pragma unroll
+        for (int ki = 0; ki < 3; ++ki) {
+            if (ki >= k_cnt) break;
+            const int k = k_start + ki;
+            if (k < kTopK) {
+                const int ex = sel_ids10[k];
+                const float wt = sel_wts11[k];
+                const Z24ExpertProj p = resolve_z24_expert_proj(
+                    sw_down_w, sw_down_sb_lo, sw_down_sb_hi, ex, kD, row);
+                const uint4* rw = p.w + p.row_offset * 20u;
+                const size_t g_base = p.row_offset * 20u;
+                const float4* a_k = smem_a9 + k * 20 * 9;
 
-            float dot = 0.0f;
-            #pragma unroll
-            for (int it = 0; it < 5; ++it) {
-                const int g = it * 4 + sub_lane;
-                uint4 pk = rw[g];
-                float sc, bi;
-                load_z24_sb_pair(
-                    p.sb_lo,
-                    p.sb_hi,
-                    g_base + static_cast<size_t>(g),
-                    base_sc_m1,
-                    base_bi_m1,
-                    &sc,
-                    &bi);
-                dot += dot_q4_group32_smem9(pk, sc, bi, a_k + g * 9);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const int g = it * 4 + sub_lane;
+                    uint4 pk;
+                    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                                 : "=r"(pk.x), "=r"(pk.y), "=r"(pk.z), "=r"(pk.w)
+                                 : "l"(rw + g));
+                    float sc, bi;
+                    load_z24_sb_pair(
+                        p.sb_lo,
+                        p.sb_hi,
+                        g_base + static_cast<size_t>(g),
+                        base_sc_m1,
+                        base_bi_m1,
+                        &sc,
+                        &bi);
+                    dot += dot_q4_group32_smem9(pk, sc, bi, a_k + g * 9);
+                }
+                dot += __shfl_xor_sync(lane4_mask, dot, 2);
+                dot += __shfl_xor_sync(lane4_mask, dot, 1);
+                k_vals[ki] = dot * wt;
+            } else {
+                const float4* a_sh = smem_a9 + 10 * 20 * 9;
+                float sh_dot = 0.0f;
+                #pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const int g = it * 4 + sub_lane;
+                    sh_dot += shared_group_dot(sh_down_w, sh_down_sc, sh_down_bi, row * 20u + g, a_sh + g * 9);
+                }
+                sh_dot += __shfl_xor_sync(lane4_mask, sh_dot, 2);
+                sh_dot += __shfl_xor_sync(lane4_mask, sh_dot, 1);
+                k_vals[ki] = sh_dot * sel_wts11[10];
             }
-            dot += __shfl_xor_sync(lane4_mask, dot, 2);
-            dot += __shfl_xor_sync(lane4_mask, dot, 1);
-            sum_y += dot * wt;
-        }
-        if (is_odd) {
-            const float4* a_sh = smem_a9 + 10 * 20 * 9;
-            float sh_dot = 0.0f;
-            #pragma unroll
-            for (int it = 0; it < 5; ++it) {
-                const int g = it * 4 + sub_lane;
-                sh_dot += shared_group_dot(sh_down_w, sh_down_sc, sh_down_bi, row * 20u + g, a_sh + g * 9);
-            }
-            sh_dot += __shfl_xor_sync(lane4_mask, sh_dot, 2);
-            sh_dot += __shfl_xor_sync(lane4_mask, sh_dot, 1);
-            sum_y += sh_dot * sel_wts11[10];
         }
     }
     __syncthreads();
 
-    float* smem_part = reinterpret_cast<float*>(smem_a9);
+    // Reuse `smem_a9` as `float smem_k[11][8]` (`352 B`) for exact `0-ULP` `(0..4) + (5..10)` sum!
+    float* smem_k = reinterpret_cast<float*>(smem_a9);
     if (sub_lane == 0 && row < kD) {
-        smem_part[warp_id * 8 + sub_row] = sum_y;
+        #pragma unroll
+        for (int ki = 0; ki < 3; ++ki) {
+            if (ki < k_cnt) {
+                smem_k[(k_start + ki) * 8 + sub_row] = k_vals[ki];
+            }
+        }
     }
     __syncthreads();
 
-    if (is_odd == 0 && sub_lane == 0 && row < kD) {
-        moe_out[row] = smem_part[warp_id * 8 + sub_row] + smem_part[(warp_id + 1) * 8 + sub_row];
+    if (warp_id == 0 && sub_lane == 0 && row < kD) {
+        float s0 = ((((smem_k[0 * 8 + sub_row] + smem_k[1 * 8 + sub_row])
+                    + smem_k[2 * 8 + sub_row])
+                    + smem_k[3 * 8 + sub_row])
+                    + smem_k[4 * 8 + sub_row]);
+        float s1 = (((((smem_k[5 * 8 + sub_row] + smem_k[6 * 8 + sub_row])
+                    + smem_k[7 * 8 + sub_row])
+                    + smem_k[8 * 8 + sub_row])
+                    + smem_k[9 * 8 + sub_row])
+                    + smem_k[10 * 8 + sub_row]);
+        moe_out[row] = s0 + s1;
     }
     pdl_trigger();
 }
@@ -3840,39 +3888,81 @@ extern "C" __global__ void q38_q4_gemv_2560_b2(
     const int row1 = row0 + 1;
 
     if (row0 < rows) {
-        float acc0[2];
-        warp_dot_q4_row_smem9_multi<2>(
-            w_u128 + static_cast<size_t>(row0) * 80u,
-            sc_u32 + static_cast<size_t>(row0) * 40u,
-            bi_u32 + static_cast<size_t>(row0) * 40u,
-            smem_x9, b_count, lane, acc0);
-        #pragma unroll
-        for (int t = 0; t < 2; ++t) {
-            if (t < b_count) {
-                float v = warp_sum(acc0[t]);
-                if (lane == 0) {
-                    if (post_mode == 1) v = ptx_silu(v * 0.25f);
-                    else if (post_mode == 2) v = ptx_sigmoid(v);
-                    y_batch[static_cast<size_t>(t) * rows + row0] = v;
+        const bool has_r1 = (row1 < rows);
+        const uint4* rw0 = w_u128 + static_cast<size_t>(row0) * 80u;
+        const uint32_t* rsc0 = sc_u32 + static_cast<size_t>(row0) * 40u;
+        const uint32_t* rbi0 = bi_u32 + static_cast<size_t>(row0) * 40u;
+        const uint4* rw1 = has_r1 ? (w_u128 + static_cast<size_t>(row1) * 80u) : rw0;
+        const uint32_t* rsc1 = has_r1 ? (sc_u32 + static_cast<size_t>(row1) * 40u) : rsc0;
+        const uint32_t* rbi1 = has_r1 ? (bi_u32 + static_cast<size_t>(row1) * 40u) : rbi0;
+
+        if (b_count == 2) {
+            float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+            #pragma unroll 1
+            for (int g = lane; g < 80; g += 32) {
+                const float4* sm0 = smem_x9 + g * 9;
+                const float4* sm1 = smem_x9 + (80 + g) * 9;
+                uint4 pk0 = rw0[g];
+                uint4 pk1 = rw1[g];
+                float sc0 = load_bf16_from_u32_array(rsc0, g);
+                float bi0 = load_bf16_from_u32_array(rbi0, g);
+                float sc1 = load_bf16_from_u32_array(rsc1, g);
+                float bi1 = load_bf16_from_u32_array(rbi1, g);
+                acc00 += dot_q4_group32_smem9(pk0, sc0, bi0, sm0);
+                acc10 += dot_q4_group32_smem9(pk1, sc1, bi1, sm0);
+                acc01 += dot_q4_group32_smem9(pk0, sc0, bi0, sm1);
+                acc11 += dot_q4_group32_smem9(pk1, sc1, bi1, sm1);
+            }
+            float v00 = warp_sum(acc00);
+            float v01 = warp_sum(acc01);
+            float v10 = warp_sum(acc10);
+            float v11 = warp_sum(acc11);
+            if (lane == 0) {
+                if (post_mode == 1) {
+                    v00 = ptx_silu(v00 * 0.25f);
+                    v01 = ptx_silu(v01 * 0.25f);
+                    v10 = ptx_silu(v10 * 0.25f);
+                    v11 = ptx_silu(v11 * 0.25f);
+                } else if (post_mode == 2) {
+                    v00 = ptx_sigmoid(v00);
+                    v01 = ptx_sigmoid(v01);
+                    v10 = ptx_sigmoid(v10);
+                    v11 = ptx_sigmoid(v11);
+                }
+                y_batch[row0] = v00;
+                y_batch[static_cast<size_t>(rows) + row0] = v01;
+                if (has_r1) {
+                    y_batch[row1] = v10;
+                    y_batch[static_cast<size_t>(rows) + row1] = v11;
                 }
             }
-        }
-    }
-    if (row1 < rows) {
-        float acc1[2];
-        warp_dot_q4_row_smem9_multi<2>(
-            w_u128 + static_cast<size_t>(row1) * 80u,
-            sc_u32 + static_cast<size_t>(row1) * 40u,
-            bi_u32 + static_cast<size_t>(row1) * 40u,
-            smem_x9, b_count, lane, acc1);
-        #pragma unroll
-        for (int t = 0; t < 2; ++t) {
-            if (t < b_count) {
-                float v = warp_sum(acc1[t]);
-                if (lane == 0) {
-                    if (post_mode == 1) v = ptx_silu(v * 0.25f);
-                    else if (post_mode == 2) v = ptx_sigmoid(v);
-                    y_batch[static_cast<size_t>(t) * rows + row1] = v;
+        } else {
+            float acc0[2];
+            warp_dot_q4_row_smem9_multi<2>(rw0, rsc0, rbi0, smem_x9, b_count, lane, acc0);
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                if (t < b_count) {
+                    float v = warp_sum(acc0[t]);
+                    if (lane == 0) {
+                        if (post_mode == 1) v = ptx_silu(v * 0.25f);
+                        else if (post_mode == 2) v = ptx_sigmoid(v);
+                        y_batch[static_cast<size_t>(t) * rows + row0] = v;
+                    }
+                }
+            }
+            if (has_r1) {
+                float acc1[2];
+                warp_dot_q4_row_smem9_multi<2>(rw1, rsc1, rbi1, smem_x9, b_count, lane, acc1);
+                #pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    if (t < b_count) {
+                        float v = warp_sum(acc1[t]);
+                        if (lane == 0) {
+                            if (post_mode == 1) v = ptx_silu(v * 0.25f);
+                            else if (post_mode == 2) v = ptx_sigmoid(v);
+                            y_batch[static_cast<size_t>(t) * rows + row1] = v;
+                        }
+                    }
                 }
             }
         }
