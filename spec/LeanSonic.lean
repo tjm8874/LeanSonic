@@ -19,3 +19,4 @@ import LeanSonic.Proofs.Ink2MoeDecodeVerify
 import LeanSonic.Proofs.Ink2GqaSingleSweep
 import LeanSonic.Proofs.CpuAvxMoe
 import LeanSonic.Proofs.HadamardKvStickySlot
+import LeanSonic.Proofs.FlistQuant

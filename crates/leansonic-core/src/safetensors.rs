@@ -254,6 +254,10 @@ impl MappedSafeTensors {
     pub fn is_empty(&self) -> bool {
         self.tensors.is_empty()
     }
+
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
 }
 
 /// Multi-shard zero-dependency `safetensors` directory reader (`model.safetensors.index.json`
