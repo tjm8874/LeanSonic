@@ -3492,7 +3492,7 @@ impl Inkling2GpuEngine {
                 .iter()
                 .any(|l| matches!(l.expert_scales, ExpertScales::Flist { .. }))
             {
-                Some(FlistRuntime::new(&ctx, 64)?)
+                Some(FlistRuntime::new(&ctx, 256)?)
             } else {
                 None
             },
@@ -3881,6 +3881,9 @@ impl Inkling2GpuEngine {
         } else {
             "off".to_string()
         };
+        if let Some(rt) = &eng.flist_rt {
+            eng.max_prefill_chunk = eng.max_prefill_chunk.min(rt.max_batch);
+        }
         let chunk_tag = if eng.max_prefill_chunk > eng.prefill.capacity {
             format!("{}..{}", eng.prefill.capacity, eng.max_prefill_chunk)
         } else {
@@ -12330,7 +12333,7 @@ impl Inkling2GpuEngine {
                     .flist_rt
                     .as_ref()
                     .ok_or("FLIST layer loaded without FlistRuntime")?;
-                rt.enqueue_moe_layer(
+                rt.enqueue_moe_layer_grouped(
                     &self.ctx,
                     stream,
                     w13,
@@ -12338,6 +12341,8 @@ impl Inkling2GpuEngine {
                     self.prefill.layer_workspace.mlp_hidden,
                     self.prefill.d_b_sel_ids.ptr,
                     self.prefill.d_b_sel_wts.ptr,
+                    self.d_b_exp_counts.ptr,
+                    self.prefill.d_b_exp_pairs.ptr,
                     b_len,
                     self.prefill.d_b_activations.ptr,
                 )?;

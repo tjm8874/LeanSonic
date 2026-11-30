@@ -123,9 +123,15 @@ def kFlistMoeWeightedSum : KernelResourceSpec :=
     userSmemPerCtaBytes := 0, smemAlignPadBytes := 0, ctasPerSm := 6,
     clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
 
+/-- Blackwell SM120 resource spec for `flist_moe_grouped_i8_dp4a` (`ptxas -v`: `REG:48`, `STACK:0`, `SHARED:19296 B`, `3 CTAs/SM`, `64 KiB` L1). -/
+def kFlistMoeGroupedI8Dp4a : KernelResourceSpec :=
+  { name := "flist_moe_grouped_i8_dp4a", threadsPerCta := 256, rawRegsPerThread := 48,
+    userSmemPerCtaBytes := 19296, smemAlignPadBytes := 0, ctasPerSm := 3,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
 def flistSm120KernelSuite : List KernelResourceSpec :=
   [kFlistFwht128QuantI8, kFlistGemvI8Dp4a, kFlistMoeTop8GemvI8Dp4a,
-   kFlistSituFwht128QuantI8, kFlistMoeWeightedSum]
+   kFlistSituFwht128QuantI8, kFlistMoeWeightedSum, kFlistMoeGroupedI8Dp4a]
 
 theorem flist_sm120_kernels_valid :
     (flistSm120KernelSuite.all checkSm120Kernel) = true := by
