@@ -2123,3 +2123,180 @@ extern "C" __global__ __launch_bounds__(256, 1) void q38_qsa_attn_sparse4_tc_i8(
     }
     q38_qsa::pdl_trigger();
 }
+
+// ============================================================================
+// 11. Issue #334 Track 1: 256-point Walsh-Hadamard Rotated NVFP4 (E2M1 + E4M3/16)
+//     QSA KV Cache Pack & Unpack Kernels (`576 B/tok`, `-45.5%` VRAM vs INT8 KV)
+// ============================================================================
+namespace q38_qsa {
+
+__device__ __forceinline__ void fwht_256_smem(float* sm, int tid) {
+    #pragma unroll
+    for (int len = 1; len < 256; len <<= 1) {
+        const int pair_idx = tid >> 1;
+        const int grp = pair_idx / len;
+        const int off = pair_idx - grp * len;
+        const int i0 = grp * (len << 1) + off;
+        const int i1 = i0 + len;
+        float a = sm[i0];
+        float b = sm[i1];
+        __syncthreads();
+        if ((tid & 1) == 0) {
+            sm[i0] = a + b;
+        } else {
+            sm[i1] = a - b;
+        }
+        __syncthreads();
+    }
+    sm[tid] *= 0.0625f;
+    __syncthreads();
+}
+
+__device__ __forceinline__ uint32_t f32_to_e4m3_pos_dev(float x) {
+    if (!(x > 0.0f)) return 0u;
+    float c = (x > 448.0f) ? 448.0f : x;
+    uint32_t bits = __float_as_uint(c);
+    int exp_f32 = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    uint32_t mant_f32 = bits & 0x7FFFFFu;
+    int exp_e4 = exp_f32 + 7;
+    if (exp_e4 <= 0) {
+        uint32_t s = static_cast<uint32_t>(__float2uint_rn(c * 512.0f));
+        return (s > 7u) ? 7u : s;
+    }
+    if (exp_e4 >= 15) return 0x7Eu;
+    uint32_t mr = (mant_f32 + (1u << 19)) >> 20;
+    if (mr >= 8u) {
+        uint32_t ne = static_cast<uint32_t>(exp_e4 + 1);
+        return (ne >= 15u) ? 0x7Eu : (ne << 3);
+    }
+    return (static_cast<uint32_t>(exp_e4) << 3) | mr;
+}
+
+__device__ __forceinline__ float e4m3_pos_to_f32_dev(uint32_t b) {
+    uint32_t u = b & 0x7Fu;
+    if (u == 0u) return 0.0f;
+    int exp = static_cast<int>(u >> 3);
+    uint32_t mant = u & 7u;
+    if (exp == 0) return static_cast<float>(mant) * (1.0f / 512.0f);
+    uint32_t f_bits = (static_cast<uint32_t>(exp - 7 + 127) << 23) | (mant << 20);
+    return __uint_as_float(f_bits);
+}
+
+__device__ __forceinline__ uint32_t f32_to_e2m1_dev(float x) {
+    uint32_t sign = (__float_as_uint(x) >> 28) & 0x8u;
+    float ax = fabsf(x);
+    uint32_t idx = (ax < 0.25f) ? 0u
+                 : (ax < 0.75f) ? 1u
+                 : (ax < 1.25f) ? 2u
+                 : (ax < 1.75f) ? 3u
+                 : (ax < 2.50f) ? 4u
+                 : (ax < 3.50f) ? 5u
+                 : (ax < 5.00f) ? 6u : 7u;
+    return sign | idx;
+}
+
+__device__ __forceinline__ float e2m1_to_f32_dev(uint32_t n) {
+    const uint32_t idx = n & 7u;
+    float mag = (idx == 0u) ? 0.0f
+              : (idx == 1u) ? 0.5f
+              : (idx == 2u) ? 1.0f
+              : (idx == 3u) ? 1.5f
+              : (idx == 4u) ? 2.0f
+              : (idx == 5u) ? 3.0f
+              : (idx == 6u) ? 4.0f : 6.0f;
+    return ((n & 8u) != 0u) ? -mag : mag;
+}
+
+} // namespace q38_qsa
+
+/// Packs `num_heads` 256-dim FP32 heads into Hadamard-rotated `NVFP4` (`128 B` data + `16 B` E4M3 scales).
+/// Grid: `(num_heads, 1, 1)`, Block: `256`. Uses 32-bit `uint32_t` stores (`0` narrow byte loads/stores).
+extern "C" __global__ __launch_bounds__(256, 4) void q38_qsa_kv_nvfp4_pack_256(
+    const float* __restrict__ src_f32,          // [num_heads, 256]
+    uint32_t* __restrict__ dst_data_u32,        // [num_heads, 32] (128 B/head)
+    uint32_t* __restrict__ dst_scales_u32,      // [num_heads, 4]  (16 B/head)
+    int32_t num_heads) {
+    __shared__ float sm[256];
+    __shared__ uint32_t sm_nib[256];
+    __shared__ uint32_t sm_sc[16];
+
+    const int h = blockIdx.x;
+    if (h >= num_heads) return;
+    const int tid = threadIdx.x;
+
+    sm[tid] = src_f32[static_cast<size_t>(h) * 256u + static_cast<size_t>(tid)];
+    __syncthreads();
+    q38_qsa::fwht_256_smem(sm, tid);
+
+    float v = sm[tid];
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 8; off >= 1; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    const int blk = tid >> 4;
+    const uint32_t sc_u8 = q38_qsa::f32_to_e4m3_pos_dev(amax * (1.0f / 6.0f));
+    if ((tid & 15) == 0) {
+        sm_sc[blk] = sc_u8;
+    }
+    const float sc = q38_qsa::e4m3_pos_to_f32_dev(sc_u8);
+    const float inv_sc = (sc > 0.0f) ? q38_qsa::ptx_rcp(sc) : 0.0f;
+    sm_nib[tid] = q38_qsa::f32_to_e2m1_dev(v * inv_sc);
+    __syncthreads();
+
+    if (tid < 32) {
+        const int base = tid * 8;
+        uint32_t word = (sm_nib[base + 0] & 0xFu)
+                      | ((sm_nib[base + 1] & 0xFu) << 4)
+                      | ((sm_nib[base + 2] & 0xFu) << 8)
+                      | ((sm_nib[base + 3] & 0xFu) << 12)
+                      | ((sm_nib[base + 4] & 0xFu) << 16)
+                      | ((sm_nib[base + 5] & 0xFu) << 20)
+                      | ((sm_nib[base + 6] & 0xFu) << 24)
+                      | ((sm_nib[base + 7] & 0xFu) << 28);
+        dst_data_u32[static_cast<size_t>(h) * 32u + static_cast<size_t>(tid)] = word;
+    }
+    if (tid < 4) {
+        const int sb = tid * 4;
+        uint32_t sword = (sm_sc[sb + 0] & 0xFFu)
+                       | ((sm_sc[sb + 1] & 0xFFu) << 8)
+                       | ((sm_sc[sb + 2] & 0xFFu) << 16)
+                       | ((sm_sc[sb + 3] & 0xFFu) << 24);
+        dst_scales_u32[static_cast<size_t>(h) * 4u + static_cast<size_t>(tid)] = sword;
+    }
+}
+
+/// Unpacks `num_heads` Hadamard-rotated `NVFP4` heads back to FP32 (`0` narrow `LDG.E.U8`).
+/// Grid: `(num_heads, 1, 1)`, Block: `256`.
+extern "C" __global__ __launch_bounds__(256, 4) void q38_qsa_kv_nvfp4_unpack_256(
+    const uint32_t* __restrict__ src_data_u32,   // [num_heads, 32]
+    const uint32_t* __restrict__ src_scales_u32, // [num_heads, 4]
+    float* __restrict__ dst_f32,                 // [num_heads, 256]
+    int32_t num_heads) {
+    __shared__ float sm[256];
+    __shared__ uint32_t sm_data[32];
+    __shared__ uint32_t sm_sc[4];
+
+    const int h = blockIdx.x;
+    if (h >= num_heads) return;
+    const int tid = threadIdx.x;
+
+    if (tid < 32) {
+        sm_data[tid] = src_data_u32[static_cast<size_t>(h) * 32u + static_cast<size_t>(tid)];
+    }
+    if (tid < 4) {
+        sm_sc[tid] = src_scales_u32[static_cast<size_t>(h) * 4u + static_cast<size_t>(tid)];
+    }
+    __syncthreads();
+
+    const uint32_t d_word = sm_data[tid >> 3];
+    const uint32_t nib = (d_word >> ((tid & 7) * 4)) & 0xFu;
+    const int blk = tid >> 4;
+    const uint32_t sc_u8 = (sm_sc[blk >> 2] >> ((blk & 3) * 8)) & 0xFFu;
+    const float sc = q38_qsa::e4m3_pos_to_f32_dev(sc_u8);
+    sm[tid] = q38_qsa::e2m1_to_f32_dev(nib) * sc;
+    __syncthreads();
+
+    q38_qsa::fwht_256_smem(sm, tid);
+    dst_f32[static_cast<size_t>(h) * 256u + static_cast<size_t>(tid)] = sm[tid];
+}

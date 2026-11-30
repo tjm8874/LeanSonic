@@ -21,6 +21,7 @@ import LeanSonic.Proofs.Qwen38PrefillTc
 import LeanSonic.Proofs.Qwen38MixedExperts
 import LeanSonic.Proofs.Qwen38GdnWy
 import LeanSonic.Proofs.CpuAvxMoe
+import LeanSonic.Proofs.HadamardKvStickySlot
 
 open LeanSonic
 open LeanSonic.Proofs
