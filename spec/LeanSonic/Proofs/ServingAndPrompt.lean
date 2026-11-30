@@ -117,4 +117,87 @@ theorem openai_usage_total_exact (promptToks completionToks : Nat) :
       (mkOpenAiUsage promptToks completionToks).completionTokens := by
   rfl
 
+/-! ## 6. Channel Boundary At-Most-One Visible Block & Forbid-Thinking Guard (#333) -/
+
+inductive ChanKind where
+  | none
+  | visibleText
+  | thinking
+deriving DecidableEq, Repr
+
+inductive ChanToken where
+  | endSampling
+  | msgModel
+  | contentThinking
+  | contentText
+  | endMessage
+  | normal
+deriving DecidableEq, Repr
+
+structure InklingChanState where
+  inModelMsg       : Bool
+  active           : ChanKind
+  answerComplete   : Bool
+  forbidThinking   : Bool
+  thinkingViolated : Bool
+deriving DecidableEq, Repr
+
+def stepInklingChan (st : InklingChanState) (tok : ChanToken) : InklingChanState :=
+  match tok with
+  | .endSampling =>
+    { st with inModelMsg := false, active := .none }
+  | .msgModel =>
+    { st with inModelMsg := true, active := .none }
+  | .contentThinking =>
+    if st.answerComplete then
+      { st with active := .none }
+    else if st.forbidThinking then
+      { st with active := .none, thinkingViolated := true }
+    else if st.inModelMsg then
+      { st with active := .thinking }
+    else
+      { st with active := .none }
+  | .contentText =>
+    if st.answerComplete then
+      { st with active := .none }
+    else if st.inModelMsg then
+      { st with active := .visibleText }
+    else
+      { st with active := .none }
+  | .endMessage =>
+    { st with
+      inModelMsg := false,
+      active := .none,
+      answerComplete := st.answerComplete || (st.active == .visibleText) }
+  | .normal => st
+
+/-- Once `answerComplete = true`, no token can ever reset `answerComplete` or reopen `visibleText`,
+    preventing silent `{...}{...}` multi-block JSON concatenation (#333). -/
+theorem completed_answer_blocks_subsequent_text (st : InklingChanState) (tok : ChanToken)
+    (hc : st.answerComplete = true) (ha : st.active = .none) :
+    (stepInklingChan st tok).answerComplete = true ∧
+    (stepInklingChan st tok).active = .none := by
+  cases tok <;> simp [stepInklingChan, hc, ha]
+
+/-- When `forbidThinking = true` and `active ≠ .thinking`, no token can ever transition into
+    `ChanKind.thinking` (fail-closed thinking suppression, #333). -/
+theorem forbid_thinking_never_enters_thinking (st : InklingChanState) (tok : ChanToken)
+    (hf : st.forbidThinking = true) (hne : st.active ≠ .thinking) :
+    (stepInklingChan st tok).active ≠ .thinking := by
+  cases st with
+  | mk im act ac ft tv =>
+    simp only at hf hne
+    subst hf
+    cases tok <;> cases ac <;> cases im <;> simp [stepInklingChan, hne]
+
+/-- Normalizing `enableThinking = some false` strictly forces `effort = "none"` regardless of
+    server default effort (#333). -/
+def normalizeReasoningEffort (reqEffort : Option String) (enableThinking : Option Bool) : Option String :=
+  match enableThinking with
+  | some false => some "none"
+  | _ => reqEffort
+
+theorem enable_thinking_false_forces_effort_none (reqEffort : Option String) :
+    normalizeReasoningEffort reqEffort (some false) = some "none" := rfl
+
 end LeanSonic.Proofs
