@@ -43,9 +43,25 @@ pub const TOP_K: usize = 8;
 pub const FF: usize = 1152;
 pub const RANK: usize = 64;
 pub const VOCAB: usize = 200_058;
-/// Largest engine (`LEANSONIC_SEQS`) that drafts with DFlash 2: each sequence keeps 86.5 MB of
-/// FP32 K / V rings, so larger engines draft with DSpark.
-pub const DF2_MAX_SEQS: usize = 8;
+/// Largest engine (`LEANSONIC_SEQS`) that drafts with DFlash 2 (#317 Track 3): with BF16 K/V
+/// rings (`43.2 MB/seq`), `>= 24 GiB` GPUs support up to `C = 64` concurrent sequences while
+/// `16 GiB` SKUs auto-cap at `8` to preserve target MoE VRAM residency (`df2_auto_max_seqs`).
+pub const DF2_MAX_SEQS: usize = 64;
+
+/// VRAM-aware automatic DFlash 2 concurrency cap (#317 Track 3).
+/// Returns `64` on `>= 24 GiB` SKUs, `8` on `< 24 GiB` SKUs, or `LEANSONIC_DF2_MAX_SEQS` if set.
+pub fn df2_auto_max_seqs(total_vram_bytes: usize) -> usize {
+    if let Ok(v) = std::env::var("LEANSONIC_DF2_MAX_SEQS") {
+        if let Ok(n) = v.parse::<usize>() {
+            return n.clamp(1, DF2_MAX_SEQS);
+        }
+    }
+    if total_vram_bytes >= (24usize << 30) {
+        DF2_MAX_SEQS
+    } else {
+        8
+    }
+}
 
 /// Online drafter choice for one sequence when DFlash 2 and DSpark are both loaded (#177):
 /// EMAs of each drafter's accepted tokens and verified draft rows per round estimate its
@@ -2703,28 +2719,30 @@ impl Inkling2GpuEngine {
                 "LEANSONIC_DRAFTER must be auto, dflash2, dspark or suffix, got {drafter_choice}"
             ));
         }
+        let df2_cap = df2_auto_max_seqs(total_vram_at_load);
         let df2_path = if spec_k > 0
             && !matches!(drafter_choice.as_str(), "dspark" | "suffix")
-            && n_seqs <= DF2_MAX_SEQS
+            && n_seqs <= df2_cap
         {
             find_dflash2(model_dir)
         } else {
             None
         };
         if spec_k > 0 && drafter_choice == "dflash2" && df2_path.is_none() {
-            return Err(if n_seqs > DF2_MAX_SEQS {
-                format!("LEANSONIC_DRAFTER=dflash2 drafts engines of at most {DF2_MAX_SEQS} sequences (LEANSONIC_SEQS)")
+            return Err(if n_seqs > df2_cap {
+                format!("LEANSONIC_DRAFTER=dflash2 drafts engines of at most {df2_cap} sequences on this VRAM tier (LEANSONIC_SEQS={n_seqs})")
             } else {
                 "LEANSONIC_DRAFTER=dflash2 but no DFlash 2 checkpoint was found".to_string()
             });
         }
-        // Multi-sequence engines with both checkpoints load both drafters and pick one per
-        // sequence online (`DraftSel`): DFlash 2 wins on chat turns, DSpark on long raw-code
-        // continuations.
+        // Multi-sequence engines (`2..=8`) with both checkpoints load both drafters and pick one
+        // per sequence online (`DraftSel`): DFlash 2 wins on chat turns, DSpark on long raw-code
+        // continuations. High-concurrency engines (`n_seqs > 8`, `C = 16..64`) run pure
+        // `BatchDFlash2` (#317 Track 3) to preserve VRAM and eliminate dual-drafter overhead.
         let drafter = if spec_k > 0
             && drafter_choice != "suffix"
             && mtp_path.exists()
-            && (df2_path.is_none() || (n_seqs > 1 && drafter_choice == "auto"))
+            && (df2_path.is_none() || (n_seqs > 1 && n_seqs <= 8 && drafter_choice == "auto"))
         {
             let mtp_fns = MtpKernelFns {
                 rmsnorm_d_b: fns.rmsnorm_d_b,
@@ -8344,32 +8362,31 @@ impl Inkling2GpuEngine {
         Ok(out)
     }
 
-    /// DFlash 2 drafts for several sequences: each sequence drafts from its own rings, one
-    /// after another on the compute stream (a draft reads the drafter's weights once and is
-    /// bandwidth-bound, so concurrent streams would not overlap).
+    /// Multi-sequence `BatchDFlash2` (#317 Track 3): enqueues all active slots asynchronously on
+    /// `compute_stream` with a SINGLE `sync_stream` barrier and confidence-adaptive `D-cut`.
     fn draft_for_seqs_dflash2(
         &mut self,
         reqs: &[(usize, u32, usize)],
     ) -> Result<Vec<Vec<u32>>, String> {
-        let mut out = Vec::with_capacity(reqs.len());
-        for &(seq, tok, max_k) in reqs {
-            let pos = if seq == self.cur_seq {
-                self.host_pos
-            } else {
-                self.seq_pos[seq]
-            };
-            let max_k = max_k.min(self.max_ctx.saturating_sub(pos + 1));
-            let d = self.dflash2.as_mut().unwrap();
-            d.select_seq(seq)?;
-            out.push(d.draft_tokens(
-                self.ctx.compute_stream,
-                self.embed.ptr(),
-                self.embed_norm.ptr,
-                self.unembed_q8.ptrs_3(),
-                tok,
-                max_k,
-            )?);
-        }
+        let clamped: Vec<(usize, u32, usize)> = reqs
+            .iter()
+            .map(|&(seq, tok, max_k)| {
+                let pos = if seq == self.cur_seq {
+                    self.host_pos
+                } else {
+                    self.seq_pos[seq]
+                };
+                (seq, tok, max_k.min(self.max_ctx.saturating_sub(pos + 1)))
+            })
+            .collect();
+        let d = self.dflash2.as_mut().unwrap();
+        let out = d.draft_tokens_batch(
+            self.ctx.compute_stream,
+            self.embed.ptr(),
+            self.embed_norm.ptr,
+            self.unembed_q8.ptrs_3(),
+            &clamped,
+        )?;
         let cur = self.cur_seq;
         self.dflash2.as_mut().unwrap().select_seq(cur)?;
         Ok(out)
@@ -14271,6 +14288,154 @@ mod tests {
                             "df2_top16 row={r} k={idx}: got ({got_id}, {got_bits:#x}) != want ({want_id}, {:#x})",
                             want_v.to_bits()
                         ));
+                    }
+                }
+            }
+
+            // Issue #317 Tracks 1 & 2: exact-size verification of
+            // `df2_lm_head_shortlist_reject_q8` + `df2_shortlist_leviathan_verify` (greedy 0-ULP
+            // argmax parity & temperature > 0 finite emission with 0 B `[M, V]` logit buffer).
+            {
+                let sl_m = 2usize;
+                let sl_v = 1024usize;
+                let sl_chunks = 8usize;
+                let sl_ksup = 16usize;
+                let w_codes_host: Vec<u8> =
+                    (0..sl_v * D).map(|_| (rng.next() & 0x7f) as u8).collect();
+                let w_scales_host: Vec<f32> = (0..sl_v * (D / 64))
+                    .map(|_| ((rng.next() % 16) as f32 + 1.0) * 0.001)
+                    .collect();
+                let x_codes_host: Vec<u8> =
+                    (0..sl_m * D).map(|_| (rng.next() & 0x7f) as u8).collect();
+                let x_scales_host: Vec<f32> = (0..sl_m * (D / 64))
+                    .map(|_| ((rng.next() % 16) as f32 + 1.0) * 0.001)
+                    .collect();
+                let mut sup_ids = vec![-1i32; sl_m * 16];
+                let mut sup_q = vec![0.0f32; sl_m * 16];
+                for r in 0..sl_m {
+                    for j in 0..sl_ksup {
+                        sup_ids[r * 16 + j] = (r * 37 + j * 13) as i32;
+                        sup_q[r * 16 + j] = 1.0 / (sl_ksup as f32);
+                    }
+                }
+                let d_wc = DeviceBuf::from_host_bytes(&ctx, &w_codes_host)?;
+                let d_ws = f32s(&ctx, &w_scales_host)?;
+                let d_xc = DeviceBuf::from_host_bytes(&ctx, &x_codes_host)?;
+                let d_xs = f32s(&ctx, &x_scales_host)?;
+                let d_sid = i32s(&ctx, &sup_ids)?;
+                let d_sq = f32s(&ctx, &sup_q)?;
+                let d_didx = i32s(&ctx, &[0i32; 2])?;
+                let d_slog = DeviceBuf::alloc_zeroed(&ctx, sl_m * 16 * 4)?;
+                let d_ch = DeviceBuf::alloc_zeroed(&ctx, sl_m * sl_chunks * 4 * 4)?;
+                let d_uacc = f32s(&ctx, &[0.5f32, 0.5f32])?;
+                let d_ures = f32s(&ctx, &[0.5f32, 0.5f32])?;
+                let d_oacc = DeviceBuf::alloc_zeroed(&ctx, sl_m * 4)?;
+                let d_otok = DeviceBuf::alloc_zeroed(&ctx, sl_m * 4)?;
+
+                // Reference exact CPU logits for greedy parity check
+                let mut want_argmax = vec![0u32; sl_m];
+                for r in 0..sl_m {
+                    let mut best_v = f32::NEG_INFINITY;
+                    let mut best_i = 0u32;
+                    for v in 0..sl_v {
+                        let mut acc = 0.0f32;
+                        for g in 0..(D / 64) {
+                            let mut dot = 0i32;
+                            for j in 0..64 {
+                                let wq = w_codes_host[v * D + g * 64 + j] as i8 as i32;
+                                let xq = x_codes_host[r * D + g * 64 + j] as i8 as i32;
+                                dot += wq * xq;
+                            }
+                            acc += (dot as f32)
+                                * (w_scales_host[v * (D / 64) + g]
+                                    * x_scales_host[r * (D / 64) + g]);
+                        }
+                        if acc > best_v {
+                            best_v = acc;
+                            best_i = v as u32;
+                        }
+                    }
+                    want_argmax[r] = best_i;
+                }
+
+                // 1) Greedy (`temperature = 0.0`) must match exact CPU argmax 100%
+                {
+                    let (mut pwc, mut pws, mut pxc, mut pxs, mut psid) =
+                        (d_wc.ptr, d_ws.ptr, d_xc.ptr, d_xs.ptr, d_sid.ptr);
+                    let (mut ks, mut vv, mut sc, mut temp, mut seed, mut step) =
+                        (sl_ksup as i32, sl_v as i32, 0.0f32, 0.0f32, 42u64, 0u64);
+                    let (mut pslog, mut pch) = (d_slog.ptr, d_ch.ptr);
+                    run(
+                        &ctx,
+                        k.lm_head_shortlist_reject_q8,
+                        (sl_chunks as u32, sl_m as u32),
+                        256,
+                        &mut args![
+                            pwc, pws, pxc, pxs, psid, ks, vv, sc, temp, seed, step, pslog, pch
+                        ],
+                    )?;
+                    let (mut pslog, mut psid, mut psq, mut pdidx, mut pch) =
+                        (d_slog.ptr, d_sid.ptr, d_sq.ptr, d_didx.ptr, d_ch.ptr);
+                    let (mut ks, mut nc, mut temp) = (sl_ksup as i32, sl_chunks as i32, 0.0f32);
+                    let (mut pu1, mut pu2, mut poa, mut pot) =
+                        (d_uacc.ptr, d_ures.ptr, d_oacc.ptr, d_otok.ptr);
+                    run(
+                        &ctx,
+                        k.shortlist_leviathan_verify,
+                        (sl_m as u32, 1),
+                        32,
+                        &mut args![pslog, psid, psq, pdidx, pch, ks, nc, temp, pu1, pu2, poa, pot],
+                    )?;
+                    let mut got_tok_f = vec![0f32; sl_m];
+                    d_otok.copy_to_host_f32(&mut got_tok_f)?;
+                    for r in 0..sl_m {
+                        let got = got_tok_f[r].to_bits();
+                        if got != want_argmax[r] {
+                            return Err(format!(
+                                "df2_shortlist_leviathan_verify greedy row={r}: got {got} != want {}",
+                                want_argmax[r]
+                            ));
+                        }
+                    }
+                }
+
+                // 2) Temperature > 0 (`0.8`) with 64-bit `clzll` Gumbel-Max: valid emission in `0..sl_v`
+                {
+                    let (mut pwc, mut pws, mut pxc, mut pxs, mut psid) =
+                        (d_wc.ptr, d_ws.ptr, d_xc.ptr, d_xs.ptr, d_sid.ptr);
+                    let (mut ks, mut vv, mut sc, mut temp, mut seed, mut step) =
+                        (sl_ksup as i32, sl_v as i32, 30.0f32, 0.8f32, 99u64, 7u64);
+                    let (mut pslog, mut pch) = (d_slog.ptr, d_ch.ptr);
+                    run(
+                        &ctx,
+                        k.lm_head_shortlist_reject_q8,
+                        (sl_chunks as u32, sl_m as u32),
+                        256,
+                        &mut args![
+                            pwc, pws, pxc, pxs, psid, ks, vv, sc, temp, seed, step, pslog, pch
+                        ],
+                    )?;
+                    let (mut pslog, mut psid, mut psq, mut pdidx, mut pch) =
+                        (d_slog.ptr, d_sid.ptr, d_sq.ptr, d_didx.ptr, d_ch.ptr);
+                    let (mut ks, mut nc, mut temp) = (sl_ksup as i32, sl_chunks as i32, 0.8f32);
+                    let (mut pu1, mut pu2, mut poa, mut pot) =
+                        (d_uacc.ptr, d_ures.ptr, d_oacc.ptr, d_otok.ptr);
+                    run(
+                        &ctx,
+                        k.shortlist_leviathan_verify,
+                        (sl_m as u32, 1),
+                        32,
+                        &mut args![pslog, psid, psq, pdidx, pch, ks, nc, temp, pu1, pu2, poa, pot],
+                    )?;
+                    let mut got_tok_f = vec![0f32; sl_m];
+                    d_otok.copy_to_host_f32(&mut got_tok_f)?;
+                    for (r, &f_bits) in got_tok_f.iter().enumerate().take(sl_m) {
+                        let got = f_bits.to_bits();
+                        if got as usize >= sl_v {
+                            return Err(format!(
+                                "df2_shortlist_leviathan_verify temp=0.8 row={r}: out-of-range token {got}"
+                            ));
+                        }
                     }
                 }
             }

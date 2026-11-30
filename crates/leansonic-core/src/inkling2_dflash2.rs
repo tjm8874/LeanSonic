@@ -14,6 +14,11 @@
 //!
 //! Drafts only propose tokens; the target verifies them, so the emitted IDs do not depend on this
 //! arithmetic.
+//!
+//! Attribution (#317): clean-room multi-sequence `BatchDFlash2` expansion (`C = 16..64`),
+//! confidence-adaptive `D-cut`, and zero-buffer shortlist rejection sampling kernels credited to
+//! Frankengine (<https://github.com/Alexintosh/Frankengine>, Apache-2.0 License). No code was
+//! copied. See `CREDITS.md`.
 
 use core::ffi::c_void;
 use std::path::Path;
@@ -49,7 +54,7 @@ const DF2_CHUNKS: usize = 40;
 pub const DF2_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_dflash2_sm120.cu");
 
 /// Entry points of [`DF2_KERNEL_SRC`], in [`Df2ModuleFns`] field order.
-pub const DF2_KERNEL_NAMES: [&str; 16] = [
+pub const DF2_KERNEL_NAMES: [&str; 18] = [
     "df2_block_init",
     "df2_norm_quant8",
     "df2_rmsnorm_quant",
@@ -66,6 +71,8 @@ pub const DF2_KERNEL_NAMES: [&str; 16] = [
     "df2_q8_to_q4",
     "df2_q4_head",
     "df2_gemm_sk_q4",
+    "df2_lm_head_shortlist_reject_q8",
+    "df2_shortlist_leviathan_verify",
 ];
 
 /// Handles of the drafter module's [`DF2_KERNEL_NAMES`].
@@ -87,6 +94,8 @@ pub struct Df2ModuleFns {
     pub q8_to_q4: CUfunction,
     pub q4_head: CUfunction,
     pub gemm_sk_q4: CUfunction,
+    pub lm_head_shortlist_reject_q8: CUfunction,
+    pub shortlist_leviathan_verify: CUfunction,
 }
 
 /// Loads the drafter module from `LEANSONIC_DF2_CUBIN_PATH`, or compiles [`DF2_KERNEL_SRC`] with
@@ -103,7 +112,7 @@ pub fn load_dflash2_kernels(ctx: &CudaContextHandle) -> Result<Df2ModuleFns, Str
             "cuModuleLoadData(dflash2)",
         )?;
     }
-    let mut f: [CUfunction; 16] = [core::ptr::null_mut(); 16];
+    let mut f: [CUfunction; 18] = [core::ptr::null_mut(); 18];
     for (h, name) in f.iter_mut().zip(DF2_KERNEL_NAMES) {
         let c = std::ffi::CString::new(name).unwrap();
         unsafe {
@@ -127,7 +136,34 @@ pub fn load_dflash2_kernels(ctx: &CudaContextHandle) -> Result<Df2ModuleFns, Str
         q8_to_q4: f[13],
         q4_head: f[14],
         gemm_sk_q4: f[15],
+        lm_head_shortlist_reject_q8: f[16],
+        shortlist_leviathan_verify: f[17],
     })
+}
+
+/// Confidence-adaptive `D-cut` cumulative confidence threshold (#317 Track 3).
+///
+/// Tightens the cumulative confidence cutoff at higher multi-sequence concurrency `active_seqs`
+/// (`C = 16..64`) so low-probability tail draft tokens are trimmed before target MoE verification.
+#[inline]
+pub fn dflash2_adaptive_d_cut_tau(base_tau: f32, active_seqs: usize) -> f32 {
+    if let Ok(v) = std::env::var("LEANSONIC_DF2_DCUT_TAU") {
+        if let Ok(parsed) = v.parse::<f32>() {
+            if parsed.is_finite() {
+                return parsed.clamp(0.0, 0.99);
+            }
+        }
+    }
+    let floor = if active_seqs <= 8 {
+        base_tau
+    } else if active_seqs <= 16 {
+        0.30
+    } else if active_seqs <= 32 {
+        0.40
+    } else {
+        0.50
+    };
+    base_tau.max(floor).clamp(0.0, 0.99)
 }
 
 /// Kernel handles for the drafter: the target module's planar Q8_64 GEMMs plus the drafter
@@ -528,7 +564,7 @@ impl Dflash2DrafterGpu {
             )?,
             inv_freq: DeviceBuf::from_host_bytes(ctx, &inv_freq)?,
             scr: Df2Scratch::alloc(ctx)?,
-            pinned_out: PinnedHostBuf::alloc_zeroed(ctx, 64)?,
+            pinned_out: PinnedHostBuf::alloc_zeroed(ctx, n_seqs.max(1) * 64)?,
             layers,
             ctx_end: 0,
             lo: 0,
@@ -1008,9 +1044,11 @@ impl Dflash2DrafterGpu {
         Ok(())
     }
 
-    /// Drafts up to `max_k` (<= 7) tokens after `next_tok` (the pending token at `ctx_end`) and
-    /// keeps the prefix whose cumulative calibrated confidence stays above `tau`.
-    pub fn draft_tokens(
+    /// Enqueues a single DFlash 2 draft for the currently selected sequence, writing `(ids, conf)`
+    /// directly into slot `out_slot` (`64 B` stride) of `self.pinned_out` without synchronizing.
+    /// Returns the number of drafted positions `n` (`0` if skipped).
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_draft_slot(
         &mut self,
         stream: CUstream,
         embed_ptr: CUdeviceptr,
@@ -1018,10 +1056,11 @@ impl Dflash2DrafterGpu {
         unembed_ptrs: (CUdeviceptr, CUdeviceptr, i32),
         next_tok: u32,
         max_k: usize,
-    ) -> Result<Vec<u32>, String> {
+        out_slot: usize,
+    ) -> Result<usize, String> {
         let n = max_k.min(DF2_BLOCK - 1);
         if n == 0 || self.ctx_end == 0 {
-            return Ok(Vec::new());
+            return Ok(0);
         }
         let pos = self.ctx_end;
         let s = &self.scr;
@@ -1127,31 +1166,115 @@ impl Dflash2DrafterGpu {
             self.launch(stream, self.fns.m.top16_merge, (n as u32, 1, 1), 32, &mut a)?;
         }
         {
+            let slot_byte_off = (out_slot * 64) as u64;
             let (mut an, mut pc, mut pt, mut pg) =
                 (next_tok as i32, s.cand.ptr, s.tail.ptr, s.g.ptr);
             let (mut gs, mut gss) = (DF2_SK_SEL as i32, (DF2_BLOCK * DF2_RANK) as i32);
             let (mut pp, mut ps, mut nn, mut cap) =
                 (self.pred.ptr, self.succ.ptr, n as i32, DF2_SOFTCAP);
-            let (mut pi, mut pcf) = (self.pinned_out.dev_ptr, self.pinned_out.dev_ptr + 32);
+            let (mut pi, mut pcf) = (
+                self.pinned_out.dev_ptr + slot_byte_off,
+                self.pinned_out.dev_ptr + slot_byte_off + 32,
+            );
             let mut a = args![an, pc, pt, pg, gs, gss, pp, ps, nn, cap, pi, pcf];
             self.launch(stream, self.fns.m.select, (1, 1, 1), 512, &mut a)?;
         }
-        self.ctx.sync_stream(stream)?;
         self.mask_ready = true;
+        Ok(n)
+    }
+
+    /// Reads the drafted tokens of `out_slot` after `sync_stream`, applying confidence-adaptive
+    /// cumulative `D-cut` cutoff `tau_eff`.
+    fn read_draft_slot(&self, out_slot: usize, n: usize, tau_eff: f32) -> Vec<u32> {
         let mut out = Vec::with_capacity(n);
+        if n == 0 {
+            return out;
+        }
         let mut cum = 1.0f32;
         unsafe {
-            let ids_ptr = self.pinned_out.host_ptr.cast::<i32>();
-            let conf_ptr = self.pinned_out.host_ptr.add(32).cast::<f32>();
+            let base = self.pinned_out.host_ptr.add(out_slot * 64);
+            let ids_ptr = base.cast::<i32>();
+            let conf_ptr = base.add(32).cast::<f32>();
             for i in 0..n {
                 let id = core::ptr::read_volatile(ids_ptr.add(i));
                 let cf = core::ptr::read_volatile(conf_ptr.add(i));
                 cum *= cf;
-                if cum < self.tau || !(0..VOCAB as i32).contains(&id) {
+                if cum < tau_eff || !(0..VOCAB as i32).contains(&id) {
                     break;
                 }
                 out.push(id as u32);
             }
+        }
+        out
+    }
+
+    /// Drafts up to `max_k` (<= 7) tokens after `next_tok` (the pending token at `ctx_end`) and
+    /// keeps the prefix whose cumulative calibrated confidence stays above `tau`.
+    pub fn draft_tokens(
+        &mut self,
+        stream: CUstream,
+        embed_ptr: CUdeviceptr,
+        embed_norm_ptr: CUdeviceptr,
+        unembed_ptrs: (CUdeviceptr, CUdeviceptr, i32),
+        next_tok: u32,
+        max_k: usize,
+    ) -> Result<Vec<u32>, String> {
+        let n = self.enqueue_draft_slot(
+            stream,
+            embed_ptr,
+            embed_norm_ptr,
+            unembed_ptrs,
+            next_tok,
+            max_k,
+            0,
+        )?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        self.ctx.sync_stream(stream)?;
+        Ok(self.read_draft_slot(0, n, self.tau))
+    }
+
+    /// Multi-sequence `BatchDFlash2` (#317 Track 3): enqueues all active slots asynchronously on
+    /// `stream` with a SINGLE `sync_stream` barrier and applies confidence-adaptive `D-cut`.
+    pub fn draft_tokens_batch(
+        &mut self,
+        stream: CUstream,
+        embed_ptr: CUdeviceptr,
+        embed_norm_ptr: CUdeviceptr,
+        unembed_ptrs: (CUdeviceptr, CUdeviceptr, i32),
+        reqs: &[(usize, u32, usize)],
+    ) -> Result<Vec<Vec<u32>>, String> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let saved_cur = self.cur;
+        let mut counts = Vec::with_capacity(reqs.len());
+        let mut any_enqueued = false;
+        for (slot_idx, &(seq, next_tok, max_k)) in reqs.iter().enumerate() {
+            self.select_seq(seq)?;
+            let n = self.enqueue_draft_slot(
+                stream,
+                embed_ptr,
+                embed_norm_ptr,
+                unembed_ptrs,
+                next_tok,
+                max_k,
+                slot_idx,
+            )?;
+            if n > 0 {
+                any_enqueued = true;
+            }
+            counts.push(n);
+        }
+        self.select_seq(saved_cur)?;
+        if any_enqueued {
+            self.ctx.sync_stream(stream)?;
+        }
+        let tau_eff = dflash2_adaptive_d_cut_tau(self.tau, reqs.len());
+        let mut out = Vec::with_capacity(reqs.len());
+        for (slot_idx, &n) in counts.iter().enumerate() {
+            out.push(self.read_draft_slot(slot_idx, n, tau_eff));
         }
         Ok(out)
     }
