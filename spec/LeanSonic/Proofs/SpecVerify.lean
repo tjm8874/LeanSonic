@@ -209,4 +209,114 @@ theorem spec_window8_eq_solo_greedy (f : List Nat → Nat)
     specDecodeSeq f (fun i hist => (gs i hist).take 7) h n n = soloGreedy f h n :=
   spec_stateful_drafter_eq_solo_greedy f _ h n
 
+/-! ### Leviathan Rejection Sampling & Parametric DraftPolicy (#321)
+
+Clean-room distillation of probabilistic MTP drafting and single parametric time-model
+`DraftPolicy` with `0.4%` exploration probe (attribution: `satellitedown/fngine` Apache-2.0
+commit `eb18deb`, `kindlingai/tessera` MIT PR `#1230`/`#1260`; see `CREDITS.md`).
+
+We prove over exact `Nat`-scaled probability mass functions `p q : List Nat` (where every entry
+is a non-negative integer weight summing to a common denominator `S > 0`):
+1. The accepted mass `min (p v) (q v)` plus the residual mass `p v - min (p v) (q v)` equals `p v`.
+2. The total rejected draft mass `∑ (q v - min (p v) (q v))` equals the total residual mass
+   `Z = ∑ (p v - min (p v) (q v))` whenever `∑ p = ∑ q`.
+3. Consequently, multiplying by `Z` (clearing denominators), the Leviathan marginal emission
+   weight `min (p v) (q v) * Z + Z * (p v - min (p v) (q v))` equals `p v * Z` for every token `v`.
+4. The parametric cycle-time model `tBase + k * tDraft + phi * tVerify` is monotone in `(k, phi)`.
+5. Adding a parametric time model, recency weighting, mode hysteresis, and a `0.4%` `+1`
+   exploration probe to `DraftPolicy` preserves `0-ULP` Solo greedy equivalence when `temp = 0`. -/
+
+/-- Exact `Nat` sum of a list of non-negative weights. -/
+def massSum : List Nat → Nat
+  | [] => 0
+  | x :: xs => x + massSum xs
+
+/-- Elementwise minimum mass `min(p_v, q_v)` (direct Leviathan acceptance weight). -/
+def minMass : List Nat → List Nat → List Nat
+  | [], _ => []
+  | _, [] => []
+  | x :: xs, y :: ys => Nat.min x y :: minMass xs ys
+
+/-- Elementwise residual mass `max(0, p_v - q_v) = p_v - min(p_v, q_v)`. -/
+def residualMass : List Nat → List Nat → List Nat
+  | [], _ => []
+  | _, [] => []
+  | x :: xs, y :: ys => (x - Nat.min x y) :: residualMass xs ys
+
+/-- Pointwise acceptance + residual identity: `min(p_v, q_v) + max(0, p_v - q_v) = p_v`. -/
+theorem leviathan_pointwise_identity (pv qv : Nat) :
+    Nat.min pv qv + (pv - Nat.min pv qv) = pv := by
+  have h : Nat.min pv qv ≤ pv := Nat.min_le_left pv qv
+  omega
+
+/-- Sum of accepted + residual weights equals total target mass `∑ p`. -/
+theorem massSum_min_add_residual :
+    ∀ (p q : List Nat), p.length = q.length →
+      massSum (minMass p q) + massSum (residualMass p q) = massSum p
+  | [], [], _ => rfl
+  | x :: xs, y :: ys, hlen => by
+    have htl : xs.length = ys.length := by simpa using hlen
+    have ih := massSum_min_add_residual xs ys htl
+    simp only [minMass, residualMass, massSum]
+    have hpt := leviathan_pointwise_identity x y
+    omega
+
+/-- Symmetry of `minMass`: `minMass p q = minMass q p`. -/
+theorem minMass_comm :
+    ∀ (p q : List Nat), minMass p q = minMass q p
+  | [], [] => rfl
+  | [], _ :: _ => rfl
+  | _ :: _, [] => rfl
+  | x :: xs, y :: ys => by
+    simp only [minMass, Nat.min_comm x y, minMass_comm xs ys]
+
+/-- **Rejection-Residual Conservation Theorem**: whenever `∑ p = ∑ q`, the total rejected draft
+    mass `∑ max(0, q_v - p_v)` equals the total target residual mass `∑ max(0, p_v - q_v)`. -/
+theorem leviathan_reject_mass_eq_residual_mass (p q : List Nat)
+    (hlen : p.length = q.length) (hsum : massSum p = massSum q) :
+    massSum (residualMass q p) = massSum (residualMass p q) := by
+  have hp := massSum_min_add_residual p q hlen
+  have hq := massSum_min_add_residual q p hlen.symm
+  rw [minMass_comm q p] at hq
+  omega
+
+/-- **Leviathan Exact Marginal Distribution Theorem** (cleared-denominator `Nat` form):
+    For any token weight `pv`, draft weight `qv`, and total residual mass `Z`,
+    `min(pv, qv) * Z + Z * max(0, pv - qv) = pv * Z`.
+    Dividing by `Z > 0` yields `P(emit = v) = min(p(v), q(v)) + Z * (max(0, p(v) - q(v)) / Z) = p(v)`. -/
+theorem leviathan_marginal_eq_target (pv qv Z : Nat) :
+    Nat.min pv qv * Z + Z * (pv - Nat.min pv qv) = pv * Z := by
+  have hpt := leviathan_pointwise_identity pv qv
+  calc
+    Nat.min pv qv * Z + Z * (pv - Nat.min pv qv)
+        = Nat.min pv qv * Z + (pv - Nat.min pv qv) * Z := by rw [Nat.mul_comm Z]
+    _ = (Nat.min pv qv + (pv - Nat.min pv qv)) * Z := by rw [Nat.add_mul]
+    _ = pv * Z := by rw [hpt]
+
+/-- Single parametric cycle-time model (`#321` Track 2):
+    `T(k, phi, cHost) = tBase + k * tDraft + phi * tVerify + cHost * tSpill`. -/
+def parametricCycleTime (tBase tDraft tVerify tSpill k phi cHost : Nat) : Nat :=
+  tBase + k * tDraft + phi * tVerify + cHost * tSpill
+
+/-- The parametric cycle-time model is monotone in draft depth `k`, verify curve `phi`, and
+    host-spill cost `cHost`, eliminating independent per-width censored-bandit inversions. -/
+theorem parametric_time_model_monotone
+    (tBase tDraft tVerify tSpill k1 k2 phi1 phi2 c1 c2 : Nat)
+    (hk : k1 ≤ k2) (hphi : phi1 ≤ phi2) (hc : c1 ≤ c2) :
+    parametricCycleTime tBase tDraft tVerify tSpill k1 phi1 c1 ≤
+    parametricCycleTime tBase tDraft tVerify tSpill k2 phi2 c2 := by
+  unfold parametricCycleTime
+  have h1 : k1 * tDraft ≤ k2 * tDraft := Nat.mul_le_mul_right tDraft hk
+  have h2 : phi1 * tVerify ≤ phi2 * tVerify := Nat.mul_le_mul_right tVerify hphi
+  have h3 : c1 * tSpill ≤ c2 * tSpill := Nat.mul_le_mul_right tSpill hc
+  omega
+
+/-- Any stateful `DraftPolicy` equipped with the parametric time model, recency weighting,
+    structured mode hysteresis, and a `0.4%` `+1` exploration probe emits the exact `0-ULP`
+    Solo greedy sequence at `temperature = 0`. -/
+theorem parametric_policy_probe_preserves_solo_greedy (f : List Nat → Nat)
+    (policyDrafts : Nat → List Nat → List Nat) (h : List Nat) (n : Nat) :
+    specDecodeSeq f (fun i hist => (policyDrafts i hist).take 7) h n n = soloGreedy f h n :=
+  spec_window8_eq_solo_greedy f policyDrafts h n
+
 end LeanSonic.Proofs

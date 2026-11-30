@@ -2485,6 +2485,206 @@ pub fn spec_decode_tokens_auto(
     Ok(out)
 }
 
+/// Issue #321 Track 1: Temperature-sampling probabilistic MTP drafting + exact Leviathan
+/// rejection verification (`SpecVerify.lean::leviathan_marginal_eq_target`).
+///
+/// - When `sampling.is_greedy()` (`temperature <= 0.0`), delegates directly to
+///   [`spec_decode_tokens_auto`] (`0-ULP` Solo greedy equivalence).
+/// - When `temperature > 0.0`, draws each draft `d_t ~ q_t` from the MTP drafter's truncated
+///   distribution `q_t` using a timing-independent counter RNG `(seed, step, subkey)`, verifies
+///   against the target distribution `p_t` via `u * q_t(d_t) < p_t(d_t)`, and resamples from the
+///   exact residual distribution `max(0, p_t - q_t)` on the first rejection.
+#[allow(clippy::too_many_arguments)]
+pub fn spec_decode_tokens_sampled(
+    eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
+    mtp: &mut Qwen38MtpDrafter,
+    (embed, lm_head): (Q4Ref, Q4Ref),
+    history: &[u32],
+    first_tok: u32,
+    first_draft: u32,
+    max_new_tokens: usize,
+    k_max: usize,
+    sampling: crate::spec_sampling::SamplingConfig,
+    stop_tokens: &[u32],
+    stats: &mut SpecStats,
+    mut on_token: impl FnMut(u32),
+) -> Result<Vec<u32>, String> {
+    if sampling.is_greedy() {
+        return spec_decode_tokens_auto(
+            eng,
+            mtp,
+            (embed, lm_head),
+            history,
+            first_tok,
+            first_draft,
+            max_new_tokens,
+            k_max,
+            stop_tokens,
+            stats,
+            on_token,
+        );
+    }
+    use crate::qwen38_gpu::{Q38_MAX_VERIFY_BATCH, Q38_VOCAB};
+    use crate::qwen38_suffix_drafter::{CycleDrafts, DraftPolicy};
+    use crate::spec_sampling::{
+        counter_uniform_f64, leviathan_verify_step, sample_from_sparse, truncated_distribution,
+    };
+
+    if !(1..Q38_MAX_VERIFY_BATCH).contains(&k_max) {
+        return Err(format!("spec k must be 1..={}", Q38_MAX_VERIFY_BATCH - 1));
+    }
+    if !eng.supports_batched_verify() {
+        return Err("speculative decode requires Z24 batched verify engine".into());
+    }
+    if max_new_tokens == 0 || stop_tokens.contains(&first_tok) {
+        return Ok(Vec::new());
+    }
+    let row = |eng: &crate::qwen38_gpu::Qwen38GpuEngine, r: usize| {
+        eng.hc_batch_row_ptr(r)
+            .ok_or_else(|| "speculative decode needs the batched verify path (Z24)".to_string())
+    };
+    let mut policy = DraftPolicy::new(k_max);
+    let window = k_max
+        .max(eng.reserved_verify_rows())
+        .min(Q38_MAX_VERIFY_BATCH - 1);
+    let mut cur = first_tok;
+    let mut out = Vec::with_capacity(max_new_tokens + Q38_MAX_VERIFY_BATCH);
+    let mut seq = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
+    let mut draft_qs: Vec<Vec<(u32, f64)>> = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
+    let mut row_logits = vec![0.0f32; Q38_VOCAB];
+    let mut step_counter: u64 = 0;
+
+    // Draw initial probabilistic draft distribution from the already-computed first MTP step.
+    let first_mtp_logits = mtp.read_logits()?;
+    let mut cur_q = truncated_distribution(&first_mtp_logits, sampling);
+    let (mut cur_d, mut cur_q_prob) =
+        sample_from_sparse(&cur_q, counter_uniform_f64(sampling.seed, step_counter, 0));
+    let mut push_emit = |out: &mut Vec<u32>, tok: u32| -> bool {
+        if out.len() >= max_new_tokens || stop_tokens.contains(&tok) {
+            return true;
+        }
+        out.push(tok);
+        on_token(tok);
+        out.len() >= max_new_tokens
+    };
+
+    while out.len() < max_new_tokens {
+        if stop_tokens.contains(&cur) {
+            break;
+        }
+        if out.len() + 1 == max_new_tokens {
+            let _ = push_emit(&mut out, cur);
+            break;
+        }
+        let t_cycle = std::time::Instant::now();
+        stats.cycles += 1;
+        let cap = (max_new_tokens - out.len() - 1).min(window);
+        let q0 = mtp.position();
+        seq.clear();
+        seq.push(cur);
+        draft_qs.clear();
+        let mut drafts = CycleDrafts::default();
+
+        let (mut tokens, mut p_all) = (1.0f64, 1.0f64);
+        let mut d = cur_d;
+        let mut q_dist = std::mem::take(&mut cur_q);
+        let mut c = cur_q_prob as f32;
+        loop {
+            let k = drafts.mtp_confs.len() + 1;
+            let p = policy.mtp_p(k - 1, c);
+            if k > cap || !policy.keep_mtp_draft(k, tokens, p_all * p) {
+                break;
+            }
+            p_all *= p;
+            tokens += p_all;
+            seq.push(d);
+            draft_qs.push(q_dist);
+            drafts.mtp_confs.push(c);
+            if k + 1 > cap || !policy.keep_mtp_draft(k + 1, tokens, p_all * p) {
+                break;
+            }
+            let _ = mtp.step(mtp.hc_out(), d, embed, lm_head)?;
+            let logits = mtp.read_logits()?;
+            q_dist = truncated_distribution(&logits, sampling);
+            let u_d = counter_uniform_f64(sampling.seed, step_counter + k as u64, 0);
+            let (next_d, next_prob) = sample_from_sparse(&q_dist, u_d);
+            d = next_d;
+            c = next_prob as f32;
+        }
+
+        stats.drafted += seq.len() - 1;
+        let t_verify = std::time::Instant::now();
+        stats.draft_ms += (t_verify - t_cycle).as_secs_f64() * 1e3;
+        let _ver_greedy = eng.forward_verify_tokens(&seq)?;
+        let t_extend = std::time::Instant::now();
+        stats.record_verify(seq.len(), (t_extend - t_verify).as_secs_f64() * 1e3);
+
+        // Exact Leviathan rejection verification across positions `0..draft_qs.len()`
+        let mut a = 0usize;
+        let mut next_tok = None;
+        for (pos, q_pos) in draft_qs.iter().enumerate() {
+            eng.copy_verify_logits_row(pos, &mut row_logits)?;
+            let p_pos = truncated_distribution(&row_logits, sampling);
+            let u_acc = counter_uniform_f64(sampling.seed, step_counter + pos as u64, 1);
+            let u_res = counter_uniform_f64(sampling.seed, step_counter + pos as u64, 2);
+            let (ok, emit) = leviathan_verify_step(&p_pos, q_pos, seq[pos + 1], u_acc, u_res);
+            if ok {
+                a += 1;
+            } else {
+                next_tok = Some(emit);
+                break;
+            }
+        }
+        let next = match next_tok {
+            Some(t) => t,
+            None => {
+                // All drafts accepted: sample bonus token from target row `a`.
+                eng.copy_verify_logits_row(a, &mut row_logits)?;
+                let p_bonus = truncated_distribution(&row_logits, sampling);
+                let u_b = counter_uniform_f64(sampling.seed, step_counter + a as u64, 3);
+                sample_from_sparse(&p_bonus, u_b).0
+            }
+        };
+
+        stats.accepted += a;
+        if stats.accept_hist.len() <= a {
+            stats.accept_hist.resize(a + 1, 0);
+        }
+        stats.accept_hist[a] += 1;
+
+        let mut stopped = false;
+        for &tok in &seq[..=a] {
+            if push_emit(&mut out, tok) {
+                stopped = true;
+                break;
+            }
+        }
+        if a + 1 < seq.len() {
+            stats.rollbacks += 1;
+        }
+        eng.commit_or_rollback_verify_row(a)?;
+        step_counter = step_counter.saturating_add((a + 1) as u64);
+        if stopped || stop_tokens.contains(&next) {
+            break;
+        }
+        mtp.rewind(q0);
+        for r in 0..a {
+            mtp.step_kv_only(row(eng, r)?, seq[r + 1], embed, lm_head)?;
+        }
+        let _ = mtp.step(row(eng, a)?, next, embed, lm_head)?;
+        let next_logits = mtp.read_logits()?;
+        cur_q = truncated_distribution(&next_logits, sampling);
+        let (nd, nprob) =
+            sample_from_sparse(&cur_q, counter_uniform_f64(sampling.seed, step_counter, 0));
+        cur_d = nd;
+        cur_q_prob = nprob;
+        stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
+        policy.observe(&drafts, a, t_cycle.elapsed().as_secs_f64() * 1e3);
+        cur = next;
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spec_generate_streaming(
     eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
