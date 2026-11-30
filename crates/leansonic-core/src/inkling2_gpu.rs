@@ -883,6 +883,8 @@ struct KernelFns {
     sc_save_depth_mix_inv: Option<CUfunction>,
     gqa_attn_split_fused_q8_dec: Option<CUfunction>,
     gqa_attn_split_fused_q8_dec_i8: Option<CUfunction>,
+    gqa_attn_split_fused_q8_verify: Option<CUfunction>,
+    gqa_attn_split_fused_q8_verify_i8: Option<CUfunction>,
     argmax_par_and_inc_pos: Option<CUfunction>,
     argmax_par_b: Option<CUfunction>,
     depth_mix_rmsnorm_f32_quant_q8_64_b: Option<CUfunction>,
@@ -900,6 +902,7 @@ struct KernelFns {
     wo_conv4_save_q8_16_2t_c3072_r8_b8: Option<CUfunction>,
     gqa_attn_g1_q8_16_2t_decode: Option<CUfunction>,
     gqa_attn_split_fused_q8_16_2t_dec: Option<CUfunction>,
+    gqa_attn_split_fused_q8_16_2t_verify: Option<CUfunction>,
 }
 
 impl KernelFns {
@@ -1394,6 +1397,7 @@ pub struct Inkling2GpuEngine {
     g1_attn: bool,
     short_unsplit_attn: bool,
     split_fused_attn: bool,
+    pub single_sweep_verify_gqa: bool,
     par_argmax: bool,
     ctrl_r1: bool,
     sc_save_fuse: bool,
@@ -2479,7 +2483,14 @@ impl Inkling2GpuEngine {
         } else {
             0
         };
-        let default_global_dec_split = if max_ctx > 16384 {
+        // `G = 26` (`8 * 26 = 208` CTAs for Solo `B=1` at `3 CTAs/SM`; `16 * 26 = 416` CTAs for
+        // Shared-KV Verify `B=8` at `2 CTAs/SM`) aligns wave counts across 36/70/84/110-SM
+        // Blackwell SKUs without straggler tail waves at ultra-long contexts (`max_ctx > 49152`,
+        // where global KV exceeds `2 * L2`), while keeping `G = 32` for `16K..48K` (`0-ULP`
+        // `spec 0 == spec K` preserved in every regime).
+        let default_global_dec_split = if max_ctx > 49152 {
+            attn_split_g_decode.max(26)
+        } else if max_ctx > 16384 {
             attn_split_g_decode.max(32)
         } else {
             attn_split_g_decode
@@ -2493,7 +2504,7 @@ impl Inkling2GpuEngine {
         } else {
             0
         };
-        let dec_split_max = attn_split_g_decode.max(attn_split_g_decode_global);
+        let dec_split_max = attn_split_g_decode.max(attn_split_g_decode_global).max(32);
         let dec_rows = if multi_seq {
             MAX_MS_ROWS.max(MAX_SPEC_TOKENS)
         } else {
@@ -3494,6 +3505,9 @@ impl Inkling2GpuEngine {
                     .map(|v| v == "1")
                     .unwrap_or(false),
             split_fused_attn: std::env::var("LEANSONIC_SPLIT_FUSED_ATTN")
+                .map(|v| v != "0")
+                .unwrap_or(true),
+            single_sweep_verify_gqa: std::env::var("LEANSONIC_SINGLE_SWEEP_VERIFY_GQA")
                 .map(|v| v != "0")
                 .unwrap_or(true),
             par_argmax: std::env::var("LEANSONIC_PAR_ARGMAX")
@@ -4502,6 +4516,9 @@ impl Inkling2GpuEngine {
             sc_save_depth_mix_inv: get_fn("ink2_sc_save_depth_mix_inv").ok(),
             gqa_attn_split_fused_q8_dec: get_fn("ink2_gqa_attn_split_fused_q8_dec").ok(),
             gqa_attn_split_fused_q8_dec_i8: get_fn("ink2_gqa_attn_split_fused_q8_dec_i8").ok(),
+            gqa_attn_split_fused_q8_verify: get_fn("ink2_gqa_attn_split_fused_q8_verify").ok(),
+            gqa_attn_split_fused_q8_verify_i8: get_fn("ink2_gqa_attn_split_fused_q8_verify_i8")
+                .ok(),
             argmax_par_and_inc_pos: get_fn("ink2_argmax_par_and_inc_pos").ok(),
             argmax_par_b: get_fn("ink2_argmax_par_b").ok(),
             depth_mix_rmsnorm_f32_quant_q8_64_b: get_fn("ink2_depth_mix_rmsnorm_f32_quant_q8_64_b")
@@ -4522,6 +4539,10 @@ impl Inkling2GpuEngine {
             gqa_attn_g1_q8_16_2t_decode: get_fn("ink2_gqa_attn_g1_q8_16_2t_decode").ok(),
             gqa_attn_split_fused_q8_16_2t_dec: get_fn("ink2_gqa_attn_split_fused_q8_16_2t_dec")
                 .ok(),
+            gqa_attn_split_fused_q8_16_2t_verify: get_fn(
+                "ink2_gqa_attn_split_fused_q8_16_2t_verify",
+            )
+            .ok(),
         })
     }
 
@@ -5490,6 +5511,69 @@ impl Inkling2GpuEngine {
             return self.launch(stream, f_comb, (24, b_len as u32), 128, &mut comb_args);
         }
         if b_len <= MAX_SPEC_TOKENS && self.split_fused_attn {
+            let fused_g = if b_len > 1 {
+                let max_n = self.host_pos + b_len;
+                let max_total = if is_global != 0 {
+                    max_n
+                } else {
+                    max_n.min(EXTENT)
+                };
+                g_u32.min(max_total.div_ceil(64).max(1) as u32)
+            } else {
+                g_u32
+            };
+            let max_n_verify = self.host_pos + b_len;
+            let kv_elem_bytes = if pks != 0 { 1usize } else { 2usize };
+            let global_kv_bytes = max_n_verify * N_KV * (2 * HD) * kv_elem_bytes;
+            let l2_thresh = 2 * self.ctx.l2_cache_bytes;
+            let l2_over_threshold = match std::env::var("LEANSONIC_SINGLE_SWEEP_MIN_CTX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                Some(min_ctx) => max_n_verify > min_ctx,
+                None => global_kv_bytes > l2_thresh,
+            };
+            if b_len > 1 && is_global != 0 && self.single_sweep_verify_gqa && l2_over_threshold {
+                let verify_fn = if use_q8_16_2t {
+                    self.fns.gqa_attn_split_fused_q8_16_2t_verify
+                } else if pks != 0 {
+                    self.fns.gqa_attn_split_fused_q8_verify_i8
+                } else {
+                    self.fns.gqa_attn_split_fused_q8_verify
+                };
+                if let Some(f_verify) = verify_fn {
+                    let mut blen_i32 = b_len as i32;
+                    let mut pdone = self.d_sync_counters.ptr;
+                    let mut pq8 = out_q8_ptr;
+                    let mut psc = out_sc64_ptr;
+                    let mut verify_args: [*mut c_void; 16] = [
+                        (&mut pqrgs as *mut _) as *mut c_void,
+                        (&mut qstride as *mut _) as *mut c_void,
+                        (&mut prp as *mut _) as *mut c_void,
+                        (&mut pkc as *mut _) as *mut c_void,
+                        (&mut pvc as *mut _) as *mut c_void,
+                        (&mut pks as *mut _) as *mut c_void,
+                        (&mut pvs as *mut _) as *mut c_void,
+                        (&mut ppos as *mut _) as *mut c_void,
+                        (&mut cap as *mut _) as *mut c_void,
+                        (&mut ig as *mut _) as *mut c_void,
+                        (&mut blen_i32 as *mut _) as *mut c_void,
+                        (&mut pml as *mut _) as *mut c_void,
+                        (&mut po as *mut _) as *mut c_void,
+                        (&mut pdone as *mut _) as *mut c_void,
+                        (&mut pq8 as *mut _) as *mut c_void,
+                        (&mut psc as *mut _) as *mut c_void,
+                    ];
+                    let b_groups = b_len.div_ceil(4) as u32;
+                    return self.launch_pdl(
+                        stream,
+                        f_verify,
+                        (8 * b_groups, fused_g),
+                        256,
+                        &mut verify_args,
+                    );
+                }
+            }
             let fused_fn = if use_q8_16_2t {
                 self.fns.gqa_attn_split_fused_q8_16_2t_dec
             } else if pks != 0 {
@@ -5518,17 +5602,6 @@ impl Inkling2GpuEngine {
                     (&mut pq8 as *mut _) as *mut c_void,
                     (&mut psc as *mut _) as *mut c_void,
                 ];
-                let fused_g = if b_len > 1 {
-                    let max_n = self.host_pos + b_len;
-                    let max_total = if is_global != 0 {
-                        max_n
-                    } else {
-                        max_n.min(EXTENT)
-                    };
-                    g_u32.min(max_total.div_ceil(64).max(1) as u32)
-                } else {
-                    g_u32
-                };
                 return self.launch_pdl(
                     stream,
                     f_fused,
@@ -16075,6 +16148,249 @@ mod tests {
             let _ = verify_moe_316_case(&ctx, D);
             Ok(())
         }
+
+        fn verify_gqa_single_sweep_325_case(
+            ctx: &Arc<CudaContextHandle>,
+            red_shrink_kv_rows: usize,
+        ) -> Result<(), String> {
+            let m = module(ctx)?;
+            let mut rng = Lcg(0x3250_2026);
+            let f_dec_f16 = func(ctx, m, "ink2_gqa_attn_split_fused_q8_dec")?;
+            let f_ver_f16 = func(ctx, m, "ink2_gqa_attn_split_fused_q8_verify")?;
+            let f_dec_q16 = func(ctx, m, "ink2_gqa_attn_split_fused_q8_16_2t_dec")?;
+            let f_ver_q16 = func(ctx, m, "ink2_gqa_attn_split_fused_q8_16_2t_verify")?;
+            let f_dec_i8 = func(ctx, m, "ink2_gqa_attn_split_fused_q8_dec_i8")?;
+            let f_ver_i8 = func(ctx, m, "ink2_gqa_attn_split_fused_q8_verify_i8")?;
+
+            let read_u32_vec = |buf: &DeviceBuf, count: usize| -> Result<Vec<u32>, String> {
+                let mut out = vec![0u32; count];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuMemcpyDtoH_v2)(
+                            out.as_mut_ptr().cast(),
+                            buf.ptr,
+                            count * core::mem::size_of::<u32>(),
+                        ),
+                        "DtoH(u32)",
+                    )?;
+                }
+                Ok(out)
+            };
+
+            let qrgs_stride = SWA_ALL_ROWS;
+            let rel_bytes: Vec<u8> = (0..16 * 1024)
+                .flat_map(|_| f32_to_bf16_rn((rng.unit() - 0.5) * 0.2).to_le_bytes())
+                .collect();
+            let d_rel = DeviceBuf::from_host_bytes(ctx, &rel_bytes)?;
+
+            if red_shrink_kv_rows > 0 {
+                let base_pos = 63usize;
+                let b_len = 8usize;
+                let kv_cap = base_pos + b_len;
+                let alloc_rows = kv_cap - red_shrink_kv_rows;
+                let qrgs_host: Vec<u8> = (0..(b_len * qrgs_stride))
+                    .flat_map(|_| ((rng.unit() - 0.5) * 0.5).to_le_bytes())
+                    .collect();
+                let d_qrgs = DeviceBuf::from_host_bytes(ctx, &qrgs_host)?;
+                let f16_bytes: Vec<u8> = (0..(alloc_rows * 1024))
+                    .flat_map(|_| (((rng.next() as u16) & 0x03FF) | 0x3800).to_le_bytes())
+                    .collect();
+                let d_kc = DeviceBuf::from_host_bytes(ctx, &f16_bytes)?;
+                let d_vc = DeviceBuf::from_host_bytes(ctx, &f16_bytes)?;
+                let d_pos = DeviceBuf::from_host_bytes(ctx, &(base_pos as i32).to_le_bytes())?;
+                let g_u32 = 2u32;
+                let d_pml = DeviceBuf::alloc_zeroed(ctx, b_len * 24 * (g_u32 as usize) * 2 * 4)?;
+                let d_po = DeviceBuf::alloc_zeroed(ctx, b_len * 24 * (g_u32 as usize) * 128 * 4)?;
+                let d_done = DeviceBuf::alloc_zeroed(ctx, b_len * 8 * 4)?;
+                let d_oq = DeviceBuf::alloc_zeroed(ctx, b_len * 768 * 4)?;
+                let d_os = DeviceBuf::alloc_zeroed(ctx, b_len * 48 * 4)?;
+                let (mut pqrgs, mut qst, mut prp, mut pkc, mut pvc) = (
+                    d_qrgs.ptr,
+                    qrgs_stride as i32,
+                    d_rel.ptr,
+                    d_kc.ptr,
+                    d_vc.ptr,
+                );
+                let (mut pks, mut pvs): (CUdeviceptr, CUdeviceptr) = (0, 0);
+                let (mut ppos, mut cap, mut ig, mut bl) =
+                    (d_pos.ptr, kv_cap as i32, 1i32, b_len as i32);
+                let (mut pml, mut po, mut pdone, mut pq8, mut psc) =
+                    (d_pml.ptr, d_po.ptr, d_done.ptr, d_oq.ptr, d_os.ptr);
+                run(
+                    ctx,
+                    f_ver_f16,
+                    ((8 * b_len.div_ceil(4)) as u32, g_u32),
+                    256,
+                    &mut args![
+                        pqrgs, qst, prp, pkc, pvc, pks, pvs, ppos, cap, ig, bl, pml, po, pdone,
+                        pq8, psc
+                    ],
+                )?;
+                return Ok(());
+            }
+
+            let max_cap = 4096 + 8 + 1;
+            let f16_all: Vec<u8> = (0..(max_cap * 1024))
+                .flat_map(|_| (((rng.next() as u16) & 0x03FF) | 0x3800).to_le_bytes())
+                .collect();
+            let i8_all: Vec<u8> = (0..(max_cap * 1024))
+                .map(|_| ((rng.next() & 0x7F) as i8).wrapping_sub(63) as u8)
+                .collect();
+            let sc_all: Vec<u8> = (0..(max_cap * 8))
+                .flat_map(|_| (0.01f32 + rng.unit() * 0.03).to_le_bytes())
+                .collect();
+
+            for &(base_pos, b_len, g_cfg) in &[
+                (63usize, 8usize, 32u32),
+                (64, 8, 32),
+                (65, 5, 32),
+                (1023, 8, 32),
+                (1024, 2, 16),
+                (4096, 8, 32),
+            ] {
+                let kv_cap = base_pos + b_len;
+                let fused_g = g_cfg.min(kv_cap.div_ceil(64).max(1) as u32);
+                let qrgs_host: Vec<u8> = (0..(b_len * qrgs_stride))
+                    .flat_map(|_| ((rng.unit() - 0.5) * 0.6).to_le_bytes())
+                    .collect();
+                let d_qrgs = DeviceBuf::from_host_bytes(ctx, &qrgs_host)?;
+                let d_kc_f16 = DeviceBuf::from_host_bytes(ctx, &f16_all[..(kv_cap * 1024 * 2)])?;
+                let d_vc_f16 =
+                    DeviceBuf::from_host_bytes(ctx, &f16_all[1024 * 2..((kv_cap + 1) * 1024 * 2)])?;
+                let d_kc_i8 = DeviceBuf::from_host_bytes(ctx, &i8_all[..(kv_cap * 1024)])?;
+                let d_vc_i8 =
+                    DeviceBuf::from_host_bytes(ctx, &i8_all[1024..((kv_cap + 1) * 1024)])?;
+                let d_ks = DeviceBuf::from_host_bytes(ctx, &sc_all[..(kv_cap * 8 * 4)])?;
+                let d_vs = DeviceBuf::from_host_bytes(ctx, &sc_all[8 * 4..((kv_cap + 1) * 8 * 4)])?;
+                let d_pos_base = DeviceBuf::from_host_bytes(ctx, &(base_pos as i32).to_le_bytes())?;
+
+                for &(mode_name, is_i8, is_q16, f_dec, f_ver) in &[
+                    ("fp16_q8_64", false, false, f_dec_f16, f_ver_f16),
+                    ("fp16_q8_16_2t", false, true, f_dec_q16, f_ver_q16),
+                    ("int8_q8_64", true, false, f_dec_i8, f_ver_i8),
+                ] {
+                    let q8_words_per_row = if is_q16 { 1536usize } else { 768usize };
+                    let sc_words_per_row = if is_q16 { 384usize } else { 48usize };
+                    let (pkc_base, pvc_base, pks_base, pvs_base) = if is_i8 {
+                        (d_kc_i8.ptr, d_vc_i8.ptr, d_ks.ptr, d_vs.ptr)
+                    } else {
+                        (d_kc_f16.ptr, d_vc_f16.ptr, 0u64, 0u64)
+                    };
+
+                    // 1. Solo `b_len = 1` reference per row `b = 0..b_len - 1` with full `g_cfg`:
+                    let d_oq_ref = DeviceBuf::alloc_zeroed(ctx, b_len * q8_words_per_row * 4)?;
+                    let d_os_ref = DeviceBuf::alloc_zeroed(ctx, b_len * sc_words_per_row * 4)?;
+                    let d_pml_ref = DeviceBuf::alloc_zeroed(ctx, 24 * (g_cfg as usize) * 2 * 4)?;
+                    let d_po_ref = DeviceBuf::alloc_zeroed(ctx, 24 * (g_cfg as usize) * 128 * 4)?;
+                    let d_done_ref = DeviceBuf::alloc_zeroed(ctx, 8 * 4)?;
+                    for b in 0..b_len {
+                        let d_pos_b = DeviceBuf::from_host_bytes(
+                            ctx,
+                            &((base_pos + b) as i32).to_le_bytes(),
+                        )?;
+                        let mut pqrgs = d_qrgs.ptr + (b * qrgs_stride * 4) as u64;
+                        let mut qst = qrgs_stride as i32;
+                        let mut prp = d_rel.ptr;
+                        let mut pkc = pkc_base;
+                        let mut pvc = pvc_base;
+                        let mut pks = pks_base;
+                        let mut pvs = pvs_base;
+                        let mut ppos = d_pos_b.ptr;
+                        let mut cap = kv_cap as i32;
+                        let mut ig = 1i32;
+                        let mut pml = d_pml_ref.ptr;
+                        let mut po = d_po_ref.ptr;
+                        let mut pdone = d_done_ref.ptr;
+                        let mut pq8 = d_oq_ref.ptr + (b * q8_words_per_row * 4) as u64;
+                        let mut psc = d_os_ref.ptr + (b * sc_words_per_row * 4) as u64;
+                        run(
+                            ctx,
+                            f_dec,
+                            (8, g_cfg),
+                            256,
+                            &mut args![
+                                pqrgs, qst, prp, pkc, pvc, pks, pvs, ppos, cap, ig, pml, po, pdone,
+                                pq8, psc
+                            ],
+                        )?;
+                    }
+
+                    // 2. Single-KV-Sweep Verify (`Grid: (8, fused_g)`) across all `b_len` rows at once:
+                    let d_oq_ver = DeviceBuf::alloc_zeroed(ctx, b_len * q8_words_per_row * 4)?;
+                    let d_os_ver = DeviceBuf::alloc_zeroed(ctx, b_len * sc_words_per_row * 4)?;
+                    let d_pml_ver =
+                        DeviceBuf::alloc_zeroed(ctx, b_len * 24 * (fused_g as usize) * 2 * 4)?;
+                    let d_po_ver =
+                        DeviceBuf::alloc_zeroed(ctx, b_len * 24 * (fused_g as usize) * 128 * 4)?;
+                    let d_done_ver = DeviceBuf::alloc_zeroed(ctx, b_len * 8 * 4)?;
+                    {
+                        let mut pqrgs = d_qrgs.ptr;
+                        let mut qst = qrgs_stride as i32;
+                        let mut prp = d_rel.ptr;
+                        let mut pkc = pkc_base;
+                        let mut pvc = pvc_base;
+                        let mut pks = pks_base;
+                        let mut pvs = pvs_base;
+                        let mut ppos = d_pos_base.ptr;
+                        let mut cap = kv_cap as i32;
+                        let mut ig = 1i32;
+                        let mut bl = b_len as i32;
+                        let mut pml = d_pml_ver.ptr;
+                        let mut po = d_po_ver.ptr;
+                        let mut pdone = d_done_ver.ptr;
+                        let mut pq8 = d_oq_ver.ptr;
+                        let mut psc = d_os_ver.ptr;
+                        run(
+                            ctx,
+                            f_ver,
+                            ((8 * b_len.div_ceil(4)) as u32, fused_g),
+                            256,
+                            &mut args![
+                                pqrgs, qst, prp, pkc, pvc, pks, pvs, ppos, cap, ig, bl, pml, po,
+                                pdone, pq8, psc
+                            ],
+                        )?;
+                    }
+
+                    let ref_q8 = read_u32_vec(&d_oq_ref, b_len * q8_words_per_row)?;
+                    let ver_q8 = read_u32_vec(&d_oq_ver, b_len * q8_words_per_row)?;
+                    let ref_sc = read_u32_vec(&d_os_ref, b_len * sc_words_per_row)?;
+                    let ver_sc = read_u32_vec(&d_os_ver, b_len * sc_words_per_row)?;
+                    for (idx, (&rq, &vq)) in ref_q8.iter().zip(&ver_q8).enumerate() {
+                        if rq != vq {
+                            return Err(format!(
+                                "{mode_name} pos={base_pos} B={b_len}: q8 0-ULP mismatch at word {idx}: {rq:#010x} vs {vq:#010x}"
+                            ));
+                        }
+                    }
+                    for (idx, (&rs, &vs)) in ref_sc.iter().zip(&ver_sc).enumerate() {
+                        if rs != vs {
+                            return Err(format!(
+                                "{mode_name} pos={base_pos} B={b_len}: sc 0-ULP mismatch at word {idx}: {:e} ({rs:#010x}) vs {:e} ({vs:#010x})",
+                                f32::from_bits(rs),
+                                f32::from_bits(vs),
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires a CUDA device; run under compute-sanitizer --tool memcheck --padding 65536"]
+        fn verify_gqa_single_sweep_325_0ulp_and_exact_size_bounds() -> Result<(), String> {
+            let ctx = CudaContextHandle::init(0)?;
+            verify_gqa_single_sweep_325_case(&ctx, 0)
+        }
+
+        #[test]
+        #[ignore = "planted fault: memcheck --padding 65536 must report an out-of-bounds KV read"]
+        fn exact_size_verify_gqa_single_sweep_red_control_overrun() -> Result<(), String> {
+            let ctx = CudaContextHandle::init(0)?;
+            let _ = verify_gqa_single_sweep_325_case(&ctx, 1);
+            Ok(())
+        }
     }
 
     #[test]
@@ -16263,5 +16579,120 @@ mod tests {
             );
         }
         eng.prefill.capacity = cand_chunk;
+    }
+
+    #[test]
+    #[ignore = "real-model long-context GQA single-KV-sweep Speculative Verify ABBAx5 gate (set LEANSONIC_BENCH_INK2_DIR)"]
+    fn e2e_gqa_single_sweep_325_abba5() {
+        let ink_dir = std::env::var("LEANSONIC_BENCH_INK2_DIR").expect("LEANSONIC_BENCH_INK2_DIR");
+        let dir = Path::new(&ink_dir);
+        let long_ctx: usize = std::env::var("LEANSONIC_BENCH_CTX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16384);
+        let n_gen: usize = std::env::var("LEANSONIC_BENCH_GEN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128);
+        let max_ctx = long_ctx + n_gen + 64;
+
+        let tok = crate::tiktoken::TiktokenBpe::from_model_dir(dir).expect("load tiktoken");
+        let para_a = "NVIDIA Blackwell sm_120 separates unified L1 and shared memory into discrete carveouts so keeping 2 CTAs per SM under 65536 bytes preserves the full 64 KiB L1 data cache during long-context speculative decoding. ";
+        let para_b = "In LoopLM architectures with 4 global attention layers executed twice per recurrent step, sharing a single asynchronous KV cache sweep across all 8 speculative verification rows eliminates 7x redundant GDDR7 reads while preserving exact 0-ULP online softmax reductions. ";
+        let mut body = String::with_capacity(long_ctx * 6);
+        let mut idx = 0usize;
+        while body.len() < long_ctx * 6 {
+            body.push_str(&format!(
+                "[Doc {idx}] {} {}\n",
+                if idx.is_multiple_of(2) {
+                    para_a
+                } else {
+                    para_b
+                },
+                if idx.is_multiple_of(3) {
+                    para_b
+                } else {
+                    para_a
+                }
+            ));
+            idx += 1;
+        }
+        let full_ids = tok.format_inkling2_chat(&body, "none");
+        assert!(
+            full_ids.len() >= long_ctx,
+            "expected >= {long_ctx} prompt tokens, got {}",
+            full_ids.len()
+        );
+
+        let mut eng = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, 7)
+            .expect("load inkling2 with spec=7");
+
+        for &(tag, p_len) in &[("Spec@512", 512usize), ("Spec@Long", long_ctx)] {
+            let p_slice = &full_ids[..p_len];
+            let cand_g = if max_ctx > 49152 { 26 } else { 32 };
+            let mut run_spec = |single_sweep: bool| -> (Vec<u32>, f64, f64, f64) {
+                eng.single_sweep_verify_gqa = single_sweep;
+                eng.attn_split_g_decode_global = if single_sweep { cand_g } else { 32 };
+                eng.reset().unwrap();
+                let (tok0, _) = eng.prefill_tokens(p_slice).unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let d0 = eng.spec_drafted_total;
+                let a0 = eng.spec_accepted_total;
+                let t0 = std::time::Instant::now();
+                let (gen, _) = eng
+                    .generate_greedy_tokens(tok0, n_gen, None, p_slice, |_| {})
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let dt_s = t0.elapsed().as_secs_f64();
+                let drafted = (eng.spec_drafted_total - d0) as f64;
+                let accepted = (eng.spec_accepted_total - a0) as f64;
+                let n_win = (drafted / 7.0).max(1.0);
+                let tok_s = (gen.len() as f64) / dt_s;
+                let ms_win = (dt_s * 1000.0) / n_win;
+                let acc_win = 1.0 + accepted / n_win;
+                (gen, tok_s, ms_win, acc_win)
+            };
+
+            // Warmup & 0-ULP greedy token parity check:
+            let (ref_gen, _, _, _) = run_spec(false);
+            let (cand_gen, _, _, _) = run_spec(true);
+            assert_eq!(cand_gen, ref_gen, "{tag}: single-sweep tokens != legacy!");
+
+            let mut cycles = Vec::with_capacity(5);
+            let mut a_tps = Vec::with_capacity(10);
+            let mut b_tps = Vec::with_capacity(10);
+            let mut a_msw = Vec::with_capacity(10);
+            let mut b_msw = Vec::with_capacity(10);
+            let mut acc_last = 0.0;
+            for c in 0..5 {
+                let (ga1, a1, ma1, _) = run_spec(false);
+                let (gb1, b1, mb1, accb) = run_spec(true);
+                let (gb2, b2, mb2, _) = run_spec(true);
+                let (ga2, a2, ma2, _) = run_spec(false);
+                assert_eq!(ga1, ref_gen, "{tag} c={c} A1 mismatch");
+                assert_eq!(gb1, ref_gen, "{tag} c={c} B1 mismatch");
+                assert_eq!(gb2, ref_gen, "{tag} c={c} B2 mismatch");
+                assert_eq!(ga2, ref_gen, "{tag} c={c} A2 mismatch");
+                cycles.push(format!("{a1:.2},{b1:.2},{b2:.2},{a2:.2}"));
+                a_tps.extend([a1, a2]);
+                b_tps.extend([b1, b2]);
+                a_msw.extend([ma1, ma2]);
+                b_msw.extend([mb1, mb2]);
+                acc_last = accb;
+            }
+            a_tps.sort_by(|x, y| x.total_cmp(y));
+            b_tps.sort_by(|x, y| x.total_cmp(y));
+            a_msw.sort_by(|x, y| x.total_cmp(y));
+            b_msw.sort_by(|x, y| x.total_cmp(y));
+            let med_a = 0.5 * (a_tps[4] + a_tps[5]);
+            let med_b = 0.5 * (b_tps[4] + b_tps[5]);
+            let med_ma = 0.5 * (a_msw[4] + a_msw[5]);
+            let med_mb = 0.5 * (b_msw[4] + b_msw[5]);
+            eprintln!(
+                "[ABBAx5 #325] {tag} (ctx={p_len}, gen={n_gen}): base={med_a:.2} tok/s ({med_ma:.2} ms/win) | single_sweep={med_b:.2} tok/s ({med_mb:.2} ms/win, {acc_last:.3} tok/win) | gain={:+.2}% | cycles={}",
+                (med_b / med_a - 1.0) * 100.0,
+                cycles.join(";")
+            );
+        }
     }
 }
