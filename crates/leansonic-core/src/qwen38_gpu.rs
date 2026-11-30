@@ -5045,14 +5045,20 @@ impl Qwen38GpuEngine {
                 let hybrid_b1_ran = if let (Some(gk), Some(cold_host_ptrs)) =
                     (&self.fns.gdn_wy, layer.switch_mlp.spilled_host_ptrs())
                 {
+                    let next_cold_host_ptrs = self
+                        .layers
+                        .get(l_idx + 1)
+                        .and_then(|nl| nl.switch_mlp.spilled_host_ptrs());
                     self.try_run_hybrid_spilled_decode_b1(
                         stream,
+                        l_idx,
                         layer,
                         gk,
                         z24_ptrs,
                         up_bases,
                         dn_bases,
                         cold_host_ptrs,
+                        next_cold_host_ptrs,
                         mx,
                         sids,
                         swts,

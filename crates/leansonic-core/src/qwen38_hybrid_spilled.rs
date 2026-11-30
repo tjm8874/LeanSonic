@@ -9,7 +9,7 @@
 use super::*;
 use crate::qwen38_cpu_moe::{
     run_cpu_experts_parallel_0ulp, CpuDecodeExpertJob, CpuExpertJob, CpuIsaTier, CpuMoePool,
-    Z24_RECORD_BYTES,
+    CpuPrefetchExpert, MAX_POOL_WARM, Z24_RECORD_BYTES,
 };
 
 const EXPERT_TOTAL_BYTES: usize = 3 * Z24_RECORD_BYTES; // 2,918,400 B
@@ -695,12 +695,160 @@ impl Qwen38GpuEngine {
     }
 }
 
+/// Zero-GPU-sync online inter-layer cold-expert predictor (`Issue #354`).
+/// Tracks per-layer recent cold experts + 2-slot `(layer, ex_l) -> ex_{l+1}` co-activation
+/// transitions in `O(1)` (`< 1 µs`) to select the top `pool_warm` next-layer cold experts.
+struct InterLayerExpertPredictor {
+    pool_warm: usize,
+    recent_cold: [[u16; Q38_TOP_K]; Q38_LAYERS],
+    recent_len: [u8; Q38_LAYERS],
+    // Compact 2-entry saturating transition table: for each (layer, ex_prev), top-2 next-layer cold experts
+    trans_ex: Vec<[u16; 2]>,
+    trans_cnt: Vec<[u16; 2]>,
+    prev_layer_sel: [u16; Q38_TOP_K],
+    prev_layer_idx: usize,
+}
+
+impl InterLayerExpertPredictor {
+    fn new() -> Self {
+        let pool_warm = std::env::var("LEANSONIC_POOL_WARM")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(MAX_POOL_WARM);
+        Self {
+            pool_warm,
+            recent_cold: [[0; Q38_TOP_K]; Q38_LAYERS],
+            recent_len: [0; Q38_LAYERS],
+            trans_ex: vec![[u16::MAX; 2]; Q38_LAYERS * Q38_EXP],
+            trans_cnt: vec![[0; 2]; Q38_LAYERS * Q38_EXP],
+            prev_layer_sel: [0; Q38_TOP_K],
+            prev_layer_idx: usize::MAX,
+        }
+    }
+
+    #[inline]
+    fn observe_and_predict(
+        &mut self,
+        layer_idx: usize,
+        sel_ids: &[i32],
+        cpu_experts: &[usize],
+        next_cold_host_ptrs: Option<&[(u64, u64, u64); Q38_EXP]>,
+        out: &mut [CpuPrefetchExpert; MAX_POOL_WARM],
+    ) -> usize {
+        if self.pool_warm == 0 || layer_idx >= Q38_LAYERS {
+            return 0;
+        }
+        // 1. Update transition table from previous layer -> current layer's CPU cold experts
+        if self.prev_layer_idx < Q38_LAYERS
+            && self.prev_layer_idx + 1 == layer_idx
+            && !cpu_experts.is_empty()
+        {
+            let top_cur = cpu_experts[0] as u16;
+            let row_base = self.prev_layer_idx * Q38_EXP;
+            for &pe in &self.prev_layer_sel {
+                let idx = row_base + (pe as usize);
+                if self.trans_ex[idx][0] == top_cur {
+                    self.trans_cnt[idx][0] = self.trans_cnt[idx][0].saturating_add(1);
+                } else if self.trans_ex[idx][1] == top_cur {
+                    self.trans_cnt[idx][1] = self.trans_cnt[idx][1].saturating_add(1);
+                    if self.trans_cnt[idx][1] > self.trans_cnt[idx][0] {
+                        self.trans_ex[idx].swap(0, 1);
+                        self.trans_cnt[idx].swap(0, 1);
+                    }
+                } else if self.trans_cnt[idx][1] <= 1 {
+                    self.trans_ex[idx][1] = top_cur;
+                    self.trans_cnt[idx][1] = 1;
+                } else {
+                    self.trans_cnt[idx][1] -= 1;
+                }
+            }
+        }
+        // Record current layer's recent cold experts and full sel_ids
+        let rlen = cpu_experts.len().min(Q38_TOP_K);
+        for (i, &ex) in cpu_experts.iter().take(rlen).enumerate() {
+            self.recent_cold[layer_idx][i] = ex as u16;
+        }
+        self.recent_len[layer_idx] = rlen as u8;
+        for (i, &id) in sel_ids.iter().take(Q38_TOP_K).enumerate() {
+            self.prev_layer_sel[i] = (id as usize).min(Q38_EXP - 1) as u16;
+        }
+        self.prev_layer_idx = layer_idx;
+
+        // 2. Predict top `pool_warm` cold experts for `layer_idx + 1`
+        let next_layer = layer_idx + 1;
+        let Some(next_ptrs) = next_cold_host_ptrs else {
+            return 0;
+        };
+        if next_layer >= Q38_LAYERS {
+            return 0;
+        }
+        let mut cands: [(u16, u32); 24] = [(0, 0); 24];
+        let mut n_cands = 0usize;
+        let mut add_cand = |ex: u16, score: u32| {
+            let ex_u = ex as usize;
+            if ex_u >= Q38_EXP || next_ptrs[ex_u].0 == 0 {
+                return;
+            }
+            for c in cands.iter_mut().take(n_cands) {
+                if c.0 == ex {
+                    c.1 = c.1.saturating_add(score);
+                    return;
+                }
+            }
+            if n_cands < cands.len() {
+                cands[n_cands] = (ex, score);
+                n_cands += 1;
+            }
+        };
+
+        // Score from online inter-layer transition table
+        let row_base = layer_idx * Q38_EXP;
+        for &pe in &self.prev_layer_sel {
+            let idx = row_base + (pe as usize);
+            for s in 0..2 {
+                let ex = self.trans_ex[idx][s];
+                let cnt = self.trans_cnt[idx][s] as u32;
+                if ex != u16::MAX && cnt > 0 {
+                    add_cand(ex, cnt * 2);
+                }
+            }
+        }
+        // Score from next layer's previous-token temporal locality
+        let nr = self.recent_len[next_layer] as usize;
+        for &ex in self.recent_cold[next_layer].iter().take(nr) {
+            add_cand(ex, 3);
+        }
+
+        // Select top `pool_warm` candidates by descending score
+        let want = self.pool_warm.min(n_cands);
+        for i in 0..want {
+            let mut best = i;
+            for j in (i + 1)..n_cands {
+                if cands[j].1 > cands[best].1 {
+                    best = j;
+                }
+            }
+            cands.swap(i, best);
+            let ex = cands[i].0 as usize;
+            let (gp, up, dp) = next_ptrs[ex];
+            out[i] = CpuPrefetchExpert {
+                gate_ptr: gp as usize,
+                up_ptr: up as usize,
+                down_ptr: dp as usize,
+            };
+        }
+        want
+    }
+}
+
 /// Persistent workspace for `B = 1` 5-Way `0-ULP` Hybrid CPU (DDR5) + GPU (PCIe) Spilled MoE Decode
-/// (`Issue #344`). Total footprint is ~110 KiB VRAM + ~60 KiB pinned host RAM.
+/// (`Issue #344`, `Issue #354`). Total footprint is ~110 KiB VRAM + ~60 KiB pinned host RAM.
 pub(super) struct HybridDecodeB1Workspace {
     isa_tier: CpuIsaTier,
     decode_cpu_share: f64,
     pool: CpuMoePool,
+    predictor: InterLayerExpertPredictor,
     d_x_i8: DeviceBuf,
     d_x_sc: DeviceBuf,
     d_x_sum: DeviceBuf,
@@ -770,6 +918,7 @@ impl HybridDecodeB1Workspace {
             isa_tier,
             decode_cpu_share,
             pool: CpuMoePool::new(num_workers),
+            predictor: InterLayerExpertPredictor::new(),
             d_x_i8: DeviceBuf::alloc_uninit(ctx, Q38_D)?,
             d_x_sc: DeviceBuf::alloc_uninit(ctx, (Q38_D / 32) * 4)?,
             d_x_sum: DeviceBuf::alloc_uninit(ctx, (Q38_D / 32) * 4)?,
@@ -808,12 +957,14 @@ impl Qwen38GpuEngine {
     pub(super) fn try_run_hybrid_spilled_decode_b1(
         &self,
         stream: CUstream,
+        layer_idx: usize,
         layer: &Qwen38LayerGpu,
         gk: &gdn_wy::GdnWyKernels,
         z24_ptrs: [u64; 9],
         up_bases: u32,
         dn_bases: u32,
         cold_host_ptrs: &[(u64, u64, u64); Q38_EXP],
+        next_cold_host_ptrs: Option<&[(u64, u64, u64); Q38_EXP]>,
         mx: u64,
         sids: u64,
         swts: u64,
@@ -905,10 +1056,12 @@ impl Qwen38GpuEngine {
             slot10: 0,
             w_rt: 0.0,
         }; Q38_TOP_K];
+        let mut cpu_ex_ids: [usize; Q38_TOP_K] = [0; Q38_TOP_K];
         for i in 0..n_cold {
             let (k, ex) = cold_slots[i];
             if i < n_cpu {
                 sel_ids_gpu_h[k] = -1;
+                cpu_ex_ids[i] = ex;
                 let (gp, up, dp) = cold_host_ptrs[ex];
                 cpu_jobs[i] = CpuDecodeExpertJob {
                     gate_ptr: gp as *const u8,
@@ -1097,6 +1250,24 @@ impl Qwen38GpuEngine {
             &mut p_cmb,
             "q38_moe_combine10_sh_batch",
         )?;
+
+        // Step 6 (Issue #354): Arm read-only next-layer CPU L2/L3 cache prefetching (`pool-warm`)
+        // during the inter-layer GPU GDN/QSA window (immediate 4 KiB Doorbell abort, 0-ULP invariant!)
+        let mut pf_targets = [CpuPrefetchExpert {
+            gate_ptr: 0,
+            up_ptr: 0,
+            down_ptr: 0,
+        }; MAX_POOL_WARM];
+        let n_pf = ws.predictor.observe_and_predict(
+            layer_idx,
+            sel_ids,
+            &cpu_ex_ids[..n_cpu],
+            next_cold_host_ptrs,
+            &mut pf_targets,
+        );
+        if n_pf > 0 {
+            ws.pool.arm_prefetch(&pf_targets[..n_pf]);
+        }
 
         Ok(true)
     }
