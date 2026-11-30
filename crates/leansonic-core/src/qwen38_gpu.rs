@@ -5885,17 +5885,30 @@ impl Qwen38GpuEngine {
                                 let (w, sc, bi) = in_all.planes();
                                 let bits: u64 = if bi == 0 { 8 } else { 4 };
                                 let elem_off = (16_384 * Q38_D) as u64;
+                                let xp_in =
+                                    bb.packed_mixed_ptr(b_count) + (s_off * Q38_D * 2) as u64;
+                                let x_in_q = if Self::use_mxfp8_dense_prefill() {
+                                    self.quant_prefill_i8_to(
+                                        stream,
+                                        0,
+                                        xp_in,
+                                        s_len,
+                                        Q38_D,
+                                        (s_len + 3) & !3,
+                                        bb.work_base_ptr(),
+                                    )?
+                                } else {
+                                    bb.mixed_i8_slice_ptrs(s_off)
+                                };
                                 self.project_packed_i8_strided(
                                     stream,
                                     bb,
                                     (w, sc, bi),
-                                    bb.mixed_i8_slice_ptrs(s_off),
+                                    x_in_q,
                                     gin_ptr,
                                     (16_384, Q38_D, s_len),
                                     16_480,
                                 )?;
-                                let xp_in =
-                                    bb.packed_mixed_ptr(b_count) + (s_off * Q38_D * 2) as u64;
                                 self.project_packed_strided(
                                     stream,
                                     bb,
@@ -6188,17 +6201,30 @@ impl Qwen38GpuEngine {
                                 let (w, sc, bi) = qkv_idx.planes();
                                 let bits: u64 = if bi == 0 { 8 } else { 4 };
                                 let elem_off = (13_312 * Q38_D) as u64;
+                                let xp_in =
+                                    bb.packed_mixed_ptr(b_count) + (s_off * Q38_D * 2) as u64;
+                                let x_in_q = if Self::use_mxfp8_dense_prefill() {
+                                    self.quant_prefill_i8_to(
+                                        stream,
+                                        0,
+                                        xp_in,
+                                        s_len,
+                                        Q38_D,
+                                        (s_len + 3) & !3,
+                                        bb.work_base_ptr(),
+                                    )?
+                                } else {
+                                    bb.mixed_i8_slice_ptrs(s_off)
+                                };
                                 self.project_packed_i8_strided(
                                     stream,
                                     bb,
                                     (w, sc, bi),
-                                    bb.mixed_i8_slice_ptrs(s_off),
+                                    x_in_q,
                                     qsa_proj_ptr,
                                     (13_312, Q38_D, s_len),
                                     13_952,
                                 )?;
-                                let xp_in =
-                                    bb.packed_mixed_ptr(b_count) + (s_off * Q38_D * 2) as u64;
                                 self.project_packed_strided(
                                     stream,
                                     bb,
@@ -6695,11 +6721,24 @@ impl Qwen38GpuEngine {
                     // 1. Dense shared expert (`sh_gu_gate` + SwiGLU/scalar + `sh_down` -> `mout`)
                     let mut sh_gu_out = bb.sh_gu_out_ptr(b_count);
                     if b_count >= prefill::I8_TILE_MIN_ROWS {
+                        let x_sh_q = if Self::use_mxfp8_dense_prefill() {
+                            self.quant_prefill_i8_to(
+                                stream,
+                                0,
+                                xp_mixed,
+                                b_count,
+                                Q38_D,
+                                (b_count + 3) & !3,
+                                bb.work_base_ptr(),
+                            )?
+                        } else {
+                            bb.mixed_i8_slice_ptrs(0)
+                        };
                         self.project_packed_i8(
                             stream,
                             bb,
                             (sh_gu_w, sh_gu_sc, sh_gu_bi),
-                            bb.mixed_i8_slice_ptrs(0),
+                            x_sh_q,
                             sh_gu_out,
                             (2 * Q38_MOE_FF + 1, Q38_D, b_count),
                         )?;
