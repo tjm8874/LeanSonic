@@ -351,7 +351,7 @@ impl ServingBackend for InklingBatchServingBackend {
             })
             .map_err(|_| "scheduler stopped".to_string())?;
 
-        let mut dec = InklingChannelDecoder::new();
+        let mut dec = InklingChannelDecoder::new_for_effort(effort);
         let mut vis_cursor = 0usize;
         let mut generated: Vec<u32> = Vec::new();
         let hit_stop = loop {

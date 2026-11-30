@@ -92,6 +92,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Strata (`Issue #4450`, MIT) & TensorFold (`PR #5681`, Apache-2.0):** zero-copy in-place
   `IdleCached` sticky-slot LRU pinning avoiding host KV copy thrashing across alternating sessions
 
+## Issue #333 (`leansonic serve` Channel Boundary & `enable_thinking=false` Hardening)
+
+- **ingine (`satellitedown/inkling-2-mini-abliterated-ingine`, Apache-2.0 — Issue `#4` / PRs `#5`, `#6`):**
+  problem-identification insight for `enable_thinking=false` prompt contradiction and multi-block
+  `<|content_text|>` silent `{...}{...}` concatenation edge cases
+
 ## Where the ideas landed in LeanSonic
 
 | LeanSonic component | Inspired by | Status |
