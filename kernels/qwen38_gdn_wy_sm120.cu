@@ -6005,14 +6005,21 @@ extern "C" __global__ __launch_bounds__(256) void q38_moe_sh_swiglu_f32(
 namespace q38_gdn_wy {
 
 __device__ __forceinline__ uint32_t pack_e4m3x4(float v0, float v1, float v2, float v3) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     uint16_t lo, hi;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(lo) : "f"(v0), "f"(v1));
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(hi) : "f"(v2), "f"(v3));
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+#else
+    (void)v0; (void)v1; (void)v2; (void)v3;
+    __trap();
+    return 0u;
+#endif
 }
 
 __device__ __forceinline__ void mma_mxfp8_unit_m16n8k32_acc(
     float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
     constexpr unsigned kUnitScale = 0x7F7F7F7Fu; // UE8M0 = 2^(127 - 127) = 1.0
     constexpr unsigned short kBid = 0;
     constexpr unsigned short kTid = 0;
@@ -6024,6 +6031,10 @@ __device__ __forceinline__ void mma_mxfp8_unit_m16n8k32_acc(
           "r"(b0), "r"(b1),
           "r"(kUnitScale), "h"(kBid), "h"(kTid),
           "r"(kUnitScale), "h"(kBid), "h"(kTid));
+#else
+    (void)d; (void)a; (void)b0; (void)b1;
+    __trap();
+#endif
 }
 
 } // namespace q38_gdn_wy

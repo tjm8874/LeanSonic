@@ -12002,9 +12002,33 @@ __device__ __forceinline__ float ue4m3_to_f32_exact(uint32_t b) {
 
 __device__ __forceinline__ uint8_t cvt_f32_to_ue4m3_byte(float x) {
     if (!(x > 0.0f)) return 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     uint16_t pair;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(pair) : "f"(x), "f"(0.0f));
     return static_cast<uint8_t>(pair & 0x7Fu);
+#else
+    if (x >= 448.0f) return 0x7Eu;
+    const uint32_t bits = __float_as_uint(x);
+    const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (exp < -6) {
+        const uint32_t q = static_cast<uint32_t>(rintf(x * 512.0f));
+        return static_cast<uint8_t>(q > 7u ? 8u : q);
+    }
+    const uint32_t round_bit = (mant >> 19) & 1u;
+    const uint32_t sticky = (mant & 0x7FFFFu) != 0u ? 1u : 0u;
+    uint32_t m3 = mant >> 20;
+    uint32_t e4 = static_cast<uint32_t>(exp + 7);
+    if (round_bit && (sticky || (m3 & 1u))) {
+        m3 += 1u;
+        if (m3 == 8u) {
+            m3 = 0u;
+            e4 += 1u;
+        }
+    }
+    const uint32_t raw = (e4 << 3) | m3;
+    return static_cast<uint8_t>(raw > 0x7Eu ? 0x7Eu : raw);
+#endif
 }
 
 __device__ __forceinline__ float e2m1_code_to_f32(uint32_t c) {
@@ -13596,13 +13620,18 @@ extern "C" __global__ void ink2_quant_mxfp8_b(
         }
     }
 
-    uint16_t q_lo, q_hi;
+    uint16_t q_lo = 0u, q_hi = 0u;
     const float sx0 = v.x * inv_scale;
     const float sx1 = v.y * inv_scale;
     const float sx2 = v.z * inv_scale;
     const float sx3 = v.w * inv_scale;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(q_lo) : "f"(sx0), "f"(sx1));
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(q_hi) : "f"(sx2), "f"(sx3));
+#else
+    (void)sx0; (void)sx1; (void)sx2; (void)sx3;
+    __trap();
+#endif
     const uint32_t q4 = static_cast<uint32_t>(q_lo) | (static_cast<uint32_t>(q_hi) << 16);
 
     const uint32_t q4_n1 = __shfl_sync(0xFFFFFFFFu, q4, lane + 1);
