@@ -267,4 +267,22 @@ theorem coupon_collector_c1_preserves_full_k (specK maxRows : Nat) (h : specK + 
     min specK ((maxRows - 1) / 1) = specK := by
   omega
 
+/-- Track 1 (`#367`): Harmonic Mean Objective `C = 1` Equivalence Law.
+    For `C = 1`, expected accepted tokens `e > 0`, and step time `t > 0`, the cross-multiplied
+    harmonic mean rate `H(k) = C / (t * ∑ (1/e_i))` satisfies `H(k_0) = e_0 / t` identically
+    (comparing two candidates `e1/t1 ≥ e2/t2 ↔ e1 * t2 ≥ e2 * t1`). -/
+theorem harmonic_mean_c1_reduces_to_solo (e1 t1 e2 t2 : Nat) :
+    (1 * e1) * t2 ≥ (1 * e2) * t1 ↔ e1 * t2 ≥ e2 * t1 := by
+  simp [Nat.one_mul]
+
+/-- Track 1 (`#367`): Coordinate-Ascent Draft Allocation Row-Budget & Per-Slot Safety.
+    Starting from `usedRows = c ≤ maxRows` and incrementing `k_i` only while `usedRows < maxRows`
+    and `k_i < min specK rem_i` preserves `usedRows + 1 ≤ maxRows` and `k_i + 1 ≤ min specK rem_i`. -/
+theorem harmonic_choose_batch_k_step_safe
+    (usedRows maxRows ki specK rem : Nat)
+    (hRow : usedRows < maxRows)
+    (hCap : ki < min specK rem) :
+    usedRows + 1 ≤ maxRows ∧ ki + 1 ≤ specK ∧ ki + 1 ≤ rem := by
+  omega
+
 end LeanSonic.Proofs

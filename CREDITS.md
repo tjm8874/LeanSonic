@@ -20,6 +20,9 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - 2-bit proxy and context-row (`kDraftCtxRows`) draft-head screening
   - the zero-weight `SuffixDrafter` together with an adaptive `DraftPolicy`
   - side-stream overlap
+  - cooperative host CPU governor (`PR #878`, MIT License — Issue `#367`): excluding `kswapd*` /
+    `kcompactd*` / `khugepaged` kernel reclaim threads and using 3-sample median hysteresis for
+    dynamic `--cpu-governor` worker yielding/recovery
 
 ## Strata
 
@@ -87,6 +90,9 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - cross-architecture PTX guard self-audit trigger (`Issue #1396`, MIT License): guarding
     `sm_89+` `cvt.rn.satfinite.e4m3x2.f32`, `sm_90+` `bf16x2` arithmetic, and `sm_120a`
     `mxf8f6f4` instructions so Ampere (`sm_86`) and Ada (`sm_89`) NVRTC/nvcc builds succeed cleanly
+  - harmonic-mean multi-slot speculative draft allocation (`PR #1393`, MIT License — Issue `#367`):
+    maximizing harmonic mean throughput `C / (T_step(M) * ∑ 1/e_i(k_i))` to prevent slow-stream
+    starvation in heterogeneous code+prose batches while remaining equivalent to solo at `C = 1`
 
 ## Issue #334 (Hadamard NVFP4 KV & Multi-Turn Sticky Slots)
 
