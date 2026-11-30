@@ -52,6 +52,10 @@ pub(super) struct GdnWyKernels {
     pub(super) quantize_act10_g32_i8: CUfunction,
     pub(super) moe_decode_i8g32_down: CUfunction,
     pub(super) moe_sh_swiglu_f32: CUfunction,
+    pub(super) prefill_quant_e4m3: CUfunction,
+    pub(super) prefill_unpack_w_e4m3: CUfunction,
+    pub(super) prefill_mxfp8_gemm128: CUfunction,
+    pub(super) prefill_mxfp8_gemm64x128: CUfunction,
 }
 
 impl GdnWyKernels {
@@ -210,6 +214,25 @@ impl GdnWyKernels {
         let Some(moe_sh_swiglu_f32) = get("q38_moe_sh_swiglu_f32")? else {
             return Ok(None);
         };
+        let Some(prefill_quant_e4m3) = get("q38_prefill_quant_e4m3")? else {
+            return Ok(None);
+        };
+        let Some(prefill_unpack_w_e4m3) = get("q38_prefill_unpack_w_e4m3")? else {
+            return Ok(None);
+        };
+        let Some(prefill_mxfp8_gemm128) = get("q38_prefill_mxfp8_gemm_128")? else {
+            return Ok(None);
+        };
+        unsafe {
+            // `3 * 17,408 = 52,224 B` (`51 KiB` + `1 KiB` reserved <= `64 KiB` carveout, `64 KiB` L1!)
+            check_cu(
+                (ctx.api.cuFuncSetAttribute)(prefill_mxfp8_gemm128, 8, 52_224),
+                "cuFuncSetAttribute(q38_prefill_mxfp8_gemm_128, 52224)",
+            )?;
+        }
+        let Some(prefill_mxfp8_gemm64x128) = get("q38_prefill_mxfp8_gemm_64x128")? else {
+            return Ok(None);
+        };
         Ok(Some(Self {
             step_r32,
             step_ckpt_r32,
@@ -255,6 +278,10 @@ impl GdnWyKernels {
             quantize_act10_g32_i8,
             moe_decode_i8g32_down,
             moe_sh_swiglu_f32,
+            prefill_quant_e4m3,
+            prefill_unpack_w_e4m3,
+            prefill_mxfp8_gemm128,
+            prefill_mxfp8_gemm64x128,
         }))
     }
 }

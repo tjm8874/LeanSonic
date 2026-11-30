@@ -2767,5 +2767,174 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         }
     }
 
+    // 35. Issue #318: GeForce Full-Rate `mxf8f6f4` Unit-Scale `0x7F` Dense Prefill kernels
+    // (`q38_prefill_quant_e4m3`, `q38_prefill_unpack_w_e4m3`,
+    //  `q38_prefill_mxfp8_gemm_128`, `q38_prefill_mxfp8_gemm_64x128`)
+    if use_case("q38_prefill_quant_e4m3") {
+        let tokens = 140usize;
+        let depth = 192usize;
+        let kg = depth / 64;
+        let groups64 = tokens * kg;
+        let x_f32 = floats(ctx, rng, tokens * depth)?;
+        let out_fp8 = zeros(ctx, tokens * depth - s * 4)?;
+        let out_sc = zeros(ctx, tokens * kg * 4)?;
+        let (mut px, mut zero_u64, mut g, mut kgi, mut st_sc, mut po, mut psc) = (
+            x_f32.ptr,
+            0u64,
+            groups64 as i32,
+            kg as i32,
+            tokens as i32,
+            out_fp8.ptr,
+            out_sc.ptr,
+        );
+        run(
+            ctx,
+            m,
+            "q38_prefill_quant_e4m3",
+            ((groups64 as u32).div_ceil(16), 1),
+            256,
+            &mut kargs![px, zero_u64, g, kgi, st_sc, po, psc],
+        )?;
+    }
+    if use_case("q38_prefill_unpack_w_e4m3") {
+        let rows = 160usize;
+        let depth = 192usize;
+        let kg = depth / 64;
+        let groups64 = rows * kg;
+        let w = zeros(ctx, rows * depth / 2)?;
+        let sc = zeros(ctx, rows * (depth / 32) * 2)?;
+        let bi = zeros(ctx, rows * (depth / 32) * 2)?;
+        let w_fp8 = zeros(ctx, rows * depth - s * 4)?;
+        let w_sc = zeros(ctx, rows * kg * 4)?;
+        let (mut pw, mut psc, mut pbi, mut g, mut kgi, mut st_sc, mut pwo, mut pwsc) = (
+            w.ptr,
+            sc.ptr,
+            bi.ptr,
+            groups64 as i32,
+            kg as i32,
+            rows as i32,
+            w_fp8.ptr,
+            w_sc.ptr,
+        );
+        run(
+            ctx,
+            m,
+            "q38_prefill_unpack_w_e4m3",
+            ((groups64 as u32).div_ceil(16), 1),
+            256,
+            &mut kargs![pw, psc, pbi, g, kgi, st_sc, pwo, pwsc],
+        )?;
+    }
+    for name in ["q38_prefill_mxfp8_gemm_128", "q38_prefill_mxfp8_gemm_64x128"] {
+        if !use_case(name) {
+            continue;
+        }
+        let is_64 = name.ends_with("64x128");
+        let tokens = 140usize;
+        let rows = 160usize;
+        let depth = 192usize;
+        let g64 = depth / 64;
+        // E4M3 `0x38` = `1.0`, `0x40` = `2.0`, `0xB8` = `-1.0`, `0x30` = `0.5`
+        let x_f32_h: Vec<f32> = (0..tokens * depth)
+            .map(|i| ((i as f32) * 0.13).sin() * 1.5)
+            .collect();
+        let w_f32_h: Vec<f32> = (0..rows * depth)
+            .map(|i| ((i as f32) * 0.17).cos() * 1.2)
+            .collect();
+        let d_x_f32 = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&x_f32_h))?;
+        let d_w_f32 = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&w_f32_h))?;
+        let xfp8 = zeros(ctx, tokens * depth)?;
+        let xsc = zeros(ctx, tokens * g64 * 4)?;
+        let wfp8 = zeros(ctx, rows * depth)?;
+        let wsc = zeros(ctx, rows * g64 * 4)?;
+        {
+            let (mut px, mut zero_u64, mut gx, mut kgi, mut xst, mut pox, mut pscx) = (
+                d_x_f32.ptr,
+                0u64,
+                (tokens * g64) as i32,
+                g64 as i32,
+                tokens as i32,
+                xfp8.ptr,
+                xsc.ptr,
+            );
+            run_unfiltered(
+                ctx,
+                m,
+                "q38_prefill_quant_e4m3",
+                (((tokens * g64) as u32).div_ceil(16), 1),
+                256,
+                &mut kargs![px, zero_u64, gx, kgi, xst, pox, pscx],
+            )?;
+            let (mut pw, mut gw, mut wst, mut pow, mut pscw) = (
+                d_w_f32.ptr,
+                (rows * g64) as i32,
+                rows as i32,
+                wfp8.ptr,
+                wsc.ptr,
+            );
+            run_unfiltered(
+                ctx,
+                m,
+                "q38_prefill_quant_e4m3",
+                (((rows * g64) as u32).div_ceil(16), 1),
+                256,
+                &mut kargs![pw, zero_u64, gw, kgi, wst, pow, pscw],
+            )?;
+        }
+
+        let y_out = zeros(ctx, (tokens * rows - s * 4) * 4)?;
+        let (mut pxf8, mut pxsc, mut pwf8, mut pwsc, mut py) =
+            (xfp8.ptr, xsc.ptr, wfp8.ptr, wsc.ptr, y_out.ptr);
+        let mut zero_inj = 0u64;
+        let (mut nt, mut nr, mut nc, mut st, mut post, mut xst, mut wst) = (
+            tokens as i32,
+            rows as i32,
+            depth as i32,
+            rows as i32,
+            0i32,
+            tokens as i32,
+            rows as i32,
+        );
+        let m_tile = if is_64 { 64 } else { 128 };
+        let blk = if is_64 { 256 } else { 512 };
+        let smem = if is_64 { 0 } else { 52_224 };
+        run_smem(
+            ctx,
+            m,
+            name,
+            ((rows as u32).div_ceil(128), (tokens as u32).div_ceil(m_tile)),
+            blk,
+            smem,
+            &mut kargs![pxf8, pxsc, pwf8, pwsc, py, zero_inj, nt, nr, nc, st, post, xst, wst],
+        )?;
+
+        if !short {
+            let mut got = vec![0.0f32; tokens * rows];
+            y_out.copy_to_host_f32(&mut got)?;
+            // Check against exact FP32 reference dot products (E4M3 quantization rel err < 3%)
+            let mut max_err = 0.0f32;
+            let mut max_ref = 0.0f32;
+            for t in (0..tokens).step_by(17) {
+                for r in (0..rows).step_by(19) {
+                    let mut ref_v = 0.0f32;
+                    for k in 0..depth {
+                        ref_v += x_f32_h[t * depth + k] * w_f32_h[r * depth + k];
+                    }
+                    let err = (got[t * rows + r] - ref_v).abs();
+                    if err > max_err {
+                        max_err = err;
+                    }
+                    if ref_v.abs() > max_ref {
+                        max_ref = ref_v.abs();
+                    }
+                }
+            }
+            assert!(
+                max_err < 0.05 * max_ref.max(1.0),
+                "{name} numerical mismatch: max_err={max_err} vs max_ref={max_ref}"
+            );
+        }
+    }
+
     Ok(())
 }
