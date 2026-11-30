@@ -473,6 +473,23 @@ fn router_topk_norm_inject_rows_match_scalar() -> Result<(), String> {
             256,
             &mut kargs![w, xp, lgp, bc],
         )?;
+        let lg_regx = g.zeros(8 * 512)?;
+        let mut lgr = lg_regx.ptr;
+        g.launch(
+            "q38_bf16_router_512_regx",
+            (4, bu),
+            256,
+            &mut kargs![w, xp, lgr, bc],
+        )?;
+        let regx_got = g.read(&lg_regx, b * 512)?;
+        for r in 0..b {
+            let m = mismatches(&regx_got[r * 512..(r + 1) * 512], &want[r][0]);
+            if m > 0 {
+                bad.push(format!(
+                    "q38_bf16_router_512_regx B={b} row {r}: {m}/512 differ"
+                ));
+            }
+        }
         // Top-10 from the scalar logits, so it is checked on its own.
         let ref_logits: Vec<f32> = want[..b]
             .iter()
