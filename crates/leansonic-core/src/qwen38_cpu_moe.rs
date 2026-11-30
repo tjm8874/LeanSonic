@@ -1140,6 +1140,8 @@ unsafe fn prefetch_range_4k_doorbell(
 
 struct PoolShared {
     n_workers: usize,
+    active_workers: Arc<AtomicUsize>,
+    cur_active: AtomicUsize,
     epoch: AtomicUsize,
     shutdown: AtomicBool,
     parked_count: AtomicUsize,
@@ -1339,6 +1341,7 @@ impl PoolShared {
 pub struct CpuMoePool {
     shared: Arc<PoolShared>,
     handles: Vec<JoinHandle<()>>,
+    _governor: crate::cpu_governor::CpuGovernor,
     cur_epoch: usize,
     cur_pf_epoch: usize,
 }
@@ -1347,8 +1350,14 @@ impl CpuMoePool {
     pub fn new(num_threads: usize) -> Self {
         let n_workers = num_threads.max(1);
         let n_bg = n_workers - 1;
+        let active_workers = Arc::new(AtomicUsize::new(n_workers));
+        let gov_cfg = crate::cpu_governor::CpuGovernorConfig::from_env(n_workers);
+        let governor =
+            crate::cpu_governor::CpuGovernor::start(gov_cfg, Arc::clone(&active_workers));
         let shared = Arc::new(PoolShared {
             n_workers,
+            active_workers,
+            cur_active: AtomicUsize::new(n_workers),
             epoch: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             parked_count: AtomicUsize::new(0),
@@ -1412,7 +1421,9 @@ impl CpuMoePool {
                         }
                     }
                     seen_epoch = s.epoch.load(Ordering::Acquire);
-                    s.execute_worker();
+                    if worker_id < s.cur_active.load(Ordering::Acquire) {
+                        s.execute_worker();
+                    }
                     s.workers_finished.fetch_add(1, Ordering::Release);
                 }
             }));
@@ -1420,9 +1431,25 @@ impl CpuMoePool {
         Self {
             shared,
             handles,
+            _governor: governor,
             cur_epoch: 0,
             cur_pf_epoch: 0,
         }
+    }
+
+    /// Dynamically updates the active worker count (`1..=n_workers`, lock-free, takes effect
+    /// at the start of the next layer while preserving `5-Way 0-ULP` bit-exactness).
+    pub fn set_active_workers(&self, n: usize) {
+        let clamped = n.clamp(1, self.shared.n_workers);
+        self.shared.active_workers.store(clamped, Ordering::Release);
+    }
+
+    /// Returns the currently targeted active worker count (`1..=n_workers`).
+    pub fn active_workers(&self) -> usize {
+        self.shared
+            .active_workers
+            .load(Ordering::Acquire)
+            .clamp(1, self.shared.n_workers)
     }
 
     /// Arm read-only next-layer CPU L2/L3 cache prefetching (`Issue #354`) for `targets`
@@ -1492,6 +1519,12 @@ impl CpuMoePool {
             b.out_slot10 = out_slot10;
         }
 
+        let aw = self
+            .shared
+            .active_workers
+            .load(Ordering::Acquire)
+            .clamp(1, self.shared.n_workers);
+        self.shared.cur_active.store(aw, Ordering::Release);
         self.shared.next_up.store(0, Ordering::Relaxed);
         self.shared.up_done.store(0, Ordering::Relaxed);
         self.shared.phase2_ready.store(false, Ordering::Relaxed);
@@ -1709,7 +1742,10 @@ mod tests {
         ];
         let mut pool_out = vec![0u16; 2 * Q38_D];
         let mut pool_slots = vec![0i32; 2];
-        for iter in 0..3 {
+        // Issue #367: verify 5-Way 0-ULP invariance while dynamically changing active_workers (4->1->3->2->4)
+        for (iter, &target_workers) in [4usize, 1, 3, 2, 4].iter().enumerate() {
+            pool.set_active_workers(target_workers);
+            assert_eq!(pool.active_workers(), target_workers.min(4));
             if iter > 0 {
                 let pf = [CpuPrefetchExpert {
                     gate_ptr: rec.as_ptr() as usize,
@@ -1732,7 +1768,10 @@ mod tests {
                 );
             }
             assert_eq!(pool_slots, ref_slots);
-            assert_eq!(pool_out, ref_out, "CpuMoePool B=1 must be 0-ULP identical!");
+            assert_eq!(
+                pool_out, ref_out,
+                "CpuMoePool B=1 must be 0-ULP identical for active_workers={target_workers}!"
+            );
         }
     }
 }

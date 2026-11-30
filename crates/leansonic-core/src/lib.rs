@@ -6,6 +6,7 @@
 
 pub mod bytecode;
 pub mod certified_head;
+pub mod cpu_governor;
 pub mod cuda_ffi;
 pub mod engine;
 pub mod flist_quant;

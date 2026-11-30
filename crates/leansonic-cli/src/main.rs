@@ -374,6 +374,9 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 let raw = args.get(i).ok_or("missing value after --spec")?;
                 (spec_opt, spec_auto) = parse_spec_flag(raw)?;
             }
+            "--cpu-governor" => {
+                env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
+            }
             other if prompt.is_none() && !other.starts_with('-') => {
                 prompt = Some(other.to_string());
             }
@@ -794,6 +797,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             "--no-graph" => {
                 use_graph = false;
+            }
+            "--cpu-governor" => {
+                env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
             }
             other => return Err(format!("unrecognized `bench` flag `{other}`")),
         }
@@ -1486,6 +1492,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --spec")?;
                 (spec_opt, spec_auto) = parse_spec_flag(raw)?;
+            }
+            "--cpu-governor" => {
+                env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
             }
             other => return Err(format!("unrecognized `serve` option `{other}`")),
         }

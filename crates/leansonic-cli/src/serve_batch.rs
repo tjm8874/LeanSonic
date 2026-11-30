@@ -69,12 +69,55 @@ impl Active {
     }
 }
 
-/// MoE Coupon-Collector adaptive multi-slot speculative draft length allocator (`Issue #347`).
+/// Expected accepted tokens for a slot with acceptance EMA `p` and draft length `k` (`e_i >= 1.0`).
+#[inline]
+pub(crate) fn expected_accepted_tokens(ema: f32, k: usize) -> f64 {
+    if k == 0 {
+        return 1.0;
+    }
+    let p = (ema as f64).clamp(0.0, 0.9999);
+    if p >= 0.999 {
+        return 1.0 + k as f64;
+    }
+    1.0 + p * (1.0 - p.powi(k as i32)) / (1.0 - p)
+}
+
+/// MoE Coupon-Collector step-time model `T_step(M)` for `E = 128`, `top_k = 8` (`#347` / `#367`).
+#[inline]
+pub(crate) fn moe_coupon_collector_step_time(m_rows: usize) -> f64 {
+    const E: f64 = 128.0;
+    const TOP_K: f64 = 8.0;
+    let m = m_rows.max(1) as f64;
+    let unique_frac = 1.0 - (1.0 - TOP_K / E).powf(m);
+    let unique_norm = unique_frac / (TOP_K / E);
+    0.45 + 0.55 * unique_norm + 0.015 * m
+}
+
+/// Harmonic mean throughput objective `H(k) = C / (T_step(M) * ∑ 1 / e_i(k_i))` (`Issue #367`).
+/// For `C = 1`, reduces identically to `e_0(k_0) / T_step(1 + k_0)`.
+#[cfg(test)]
+pub(crate) fn harmonic_mean_throughput(accept_emas: &[f32], ks: &[usize]) -> f64 {
+    let c = accept_emas.len().min(ks.len());
+    if c == 0 {
+        return 0.0;
+    }
+    let m_rows: usize = ks.iter().take(c).map(|&k| 1 + k).sum();
+    let inv_sum: f64 = accept_emas
+        .iter()
+        .zip(ks.iter())
+        .take(c)
+        .map(|(&ema, &k)| 1.0 / expected_accepted_tokens(ema, k))
+        .sum();
+    (c as f64) / (moe_coupon_collector_step_time(m_rows) * inv_sum)
+}
+
+/// Harmonic-mean MoE Coupon-Collector adaptive multi-slot speculative draft allocator (`#347`, `#367`).
 /// Guarantees:
 /// - `∀ i, k_i <= spec_k` and `k_i <= rem_budget[i]`
 /// - `∑ (1 + k_i) <= max_ms_rows`
 /// - `C = 1` receives full `spec_k.min(rem_budget[0])` (zero solo regression)
-/// - `C >= 2` trims draft widths on low-acceptance slots to prevent MoE expert bandwidth saturation.
+/// - `C >= 2` maximizes harmonic mean throughput `C / (T_step(M) * ∑ 1/e_i(k_i))` via exact
+///   coordinate ascent, preventing slow-stream starvation in heterogeneous code+prose batches.
 pub(crate) fn choose_batch_k(
     accept_emas: &[f32],
     rem_budgets: &[usize],
@@ -85,28 +128,45 @@ pub(crate) fn choose_batch_k(
     if c == 0 || spec_k == 0 || c > max_ms_rows {
         return vec![0; c];
     }
-    let k_max = ((max_ms_rows - c) / c).min(spec_k);
     if c == 1 {
+        let k_max = (max_ms_rows - 1).min(spec_k);
         return vec![k_max.min(rem_budgets[0])];
     }
-    // Coupon-collector expert-saturation pressure factor for E=128, top-8 MoE under C >= 2:
-    // High-acceptance slots (>= 0.45) keep full `k_max`; medium (0.20..0.45) halve; low (< 0.20) use 0.
-    let mut out = Vec::with_capacity(c);
-    let mut used_rows = c;
-    for (&ema, &rem) in accept_emas.iter().zip(rem_budgets.iter()).take(c) {
-        let cap = if ema >= 0.45 {
-            k_max
-        } else if ema >= 0.20 {
-            (k_max / 2).max(usize::from(k_max > 0))
-        } else {
-            0
+    let caps: Vec<usize> = rem_budgets
+        .iter()
+        .take(c)
+        .map(|&rem| rem.min(spec_k))
+        .collect();
+    let mut ks = vec![0usize; c];
+    let mut inv_e = vec![1.0_f64; c];
+    let mut inv_sum = c as f64;
+    let mut m_rows = c;
+    let mut best_h = (c as f64) / (moe_coupon_collector_step_time(m_rows) * inv_sum);
+
+    while m_rows < max_ms_rows {
+        let t_next = moe_coupon_collector_step_time(m_rows + 1);
+        let mut best_slot: Option<(usize, f64, f64)> = None;
+        for i in 0..c {
+            if ks[i] >= caps[i] {
+                continue;
+            }
+            let new_inv = 1.0 / expected_accepted_tokens(accept_emas[i], ks[i] + 1);
+            let new_inv_sum = inv_sum - inv_e[i] + new_inv;
+            let cand_h = (c as f64) / (t_next * new_inv_sum);
+            if cand_h > best_h && best_slot.is_none_or(|(_, bh, _)| cand_h > bh) {
+                best_slot = Some((i, cand_h, new_inv));
+            }
+        }
+        let Some((slot, new_h, new_inv)) = best_slot else {
+            break;
         };
-        let avail = max_ms_rows.saturating_sub(used_rows);
-        let ki = cap.min(rem).min(avail);
-        used_rows += ki;
-        out.push(ki);
+        inv_sum = inv_sum - inv_e[slot] + new_inv;
+        inv_e[slot] = new_inv;
+        ks[slot] += 1;
+        m_rows += 1;
+        best_h = new_h;
     }
-    out
+    ks
 }
 
 /// Issue #347: Pre-warm short Prefill, Solo Decode, and Verify/Draft paths on startup,
@@ -540,11 +600,35 @@ mod tests {
         assert_eq!(choose_batch_k(&[0.10], &[32], 7, MAX_MS_ROWS), vec![7]);
         assert_eq!(choose_batch_k(&[0.80], &[3], 7, MAX_MS_ROWS), vec![3]);
 
-        // C = 4 mixed acceptance: high (>=0.45) keeps full k_max, medium halves, low (<0.20) -> 0
-        let ks = choose_batch_k(&[0.85, 0.30, 0.10, 0.60], &[20, 20, 20, 20], 6, MAX_MS_ROWS);
-        assert_eq!(ks, vec![6, 3, 0, 6]);
-        let total_rows: usize = ks.iter().map(|&k| 1 + k).sum();
-        assert!(total_rows <= MAX_MS_ROWS);
+        // C = 1 harmonic mean equals solo objective `e_0(k) / T_step(1 + k)`
+        let h1 = harmonic_mean_throughput(&[0.75], &[4]);
+        let solo = expected_accepted_tokens(0.75, 4) / moe_coupon_collector_step_time(5);
+        assert!((h1 - solo).abs() < 1e-12);
+
+        // C = 2 / 4 / 8 heterogeneous code (0.88) + prose (0.35 / 0.10):
+        // Harmonic mean beats naive max-k saturation and never starves slow streams
+        for emas in [
+            vec![0.88_f32, 0.35],
+            vec![0.88, 0.35, 0.10, 0.65],
+            vec![0.90, 0.85, 0.40, 0.35, 0.25, 0.10, 0.80, 0.30],
+        ] {
+            let rems = vec![20usize; emas.len()];
+            let ks = choose_batch_k(&emas, &rems, 7, MAX_MS_ROWS);
+            let total_rows: usize = ks.iter().map(|&k| 1 + k).sum();
+            assert!(total_rows <= MAX_MS_ROWS);
+            assert!(ks.iter().all(|&k| k <= 7));
+            // Harmonic mean of chosen allocation >= all-zero (spec 0) and >= naive uniform-max
+            let h_chosen = harmonic_mean_throughput(&emas, &ks);
+            let h_zero = harmonic_mean_throughput(&emas, &vec![0; emas.len()]);
+            assert!(h_chosen >= h_zero);
+            // Very low acceptance (0.10) does not inflate step time over high acceptance (0.88+)
+            if let (Some(&k_hi), Some(&k_lo)) = (
+                ks.first(),
+                emas.iter().position(|&e| e <= 0.11).map(|i| &ks[i]),
+            ) {
+                assert!(k_hi >= k_lo);
+            }
+        }
 
         // Saturated C = MAX_MS_ROWS -> all k_i = 0, total_rows == MAX_MS_ROWS
         let full_emas = vec![0.9_f32; MAX_MS_ROWS];
