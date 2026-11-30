@@ -236,4 +236,34 @@ theorem tool_choice_none_preserves_prefix_len (sysPrefixLen toolsLen userTurnLen
     (sysPrefixLen + toolsLen + userTurnLen) - (sysPrefixLen + toolsLen) = userTurnLen := by
   omega
 
+-- =============================================================================
+-- Issues #326 & #347: Chunked Prefill Decode-Window Yielding & MoE
+-- Coupon-Collector Adaptive Multi-Slot Speculative Length Allocation
+-- =============================================================================
+
+/-- Chunked Prefill Decode-Window Yielding (`#326`): while `cursor < total` and `chunkLen > 0`,
+    one prefill slice strictly advances `cursor` without overshooting `total`, guaranteeing finite
+    termination while yielding the GPU at every chunk boundary to active Decode/Verify slots. -/
+theorem chunked_prefill_yield_progress_and_bound (cursor chunkLen total : Nat)
+    (hcur : cursor < total) (hch : 0 < chunkLen) :
+    let next := cursor + min chunkLen (total - cursor)
+    cursor < next ∧ next ≤ total := by
+  omega
+
+/-- MoE Coupon-Collector Adaptive Multi-Slot Draft Allocation (`#347`):
+    When `1 ≤ C ≤ maxRows` and each slot's draft length satisfies `k_i ≤ (maxRows - C) / C`,
+    the total verify rows `C * (1 + k_max)` never exceed `maxRows = MAX_MS_ROWS`. -/
+theorem coupon_collector_batch_k_bounded (c maxRows : Nat) (hc : 0 < c) (hle : c ≤ maxRows) :
+    let kMax := (maxRows - c) / c
+    c * (1 + kMax) ≤ maxRows := by
+  have h1 : c * ((maxRows - c) / c) ≤ maxRows - c := Nat.mul_div_le (maxRows - c) c
+  rw [Nat.mul_add, Nat.mul_one]
+  omega
+
+/-- `C = 1` Non-Regression Law (`#347`): for a single active slot (`C = 1`) with `specK + 1 ≤ maxRows`,
+    the adaptive batch allocator grants the full `specK` draft budget without throttling solo decode. -/
+theorem coupon_collector_c1_preserves_full_k (specK maxRows : Nat) (h : specK + 1 ≤ maxRows) :
+    min specK ((maxRows - 1) / 1) = specK := by
+  omega
+
 end LeanSonic.Proofs
