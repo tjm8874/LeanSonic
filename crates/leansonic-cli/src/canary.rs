@@ -506,6 +506,98 @@ fn run_short_and_16k(
     Ok(())
 }
 
+/// Counts distinct `n`-grams (`n = 8` for `#363`) appearing at least `min_repeats` times in
+/// `tokens`, flagging overthinking / repeat-loop collapse deterministically with zero external deps.
+pub fn count_ngram_repeat_loops(tokens: &[u32], n: usize, min_repeats: usize) -> usize {
+    if n == 0 || min_repeats <= 1 || tokens.len() < n * min_repeats {
+        return 0;
+    }
+    let mut counts: std::collections::HashMap<&[u32], usize> = std::collections::HashMap::new();
+    for win in tokens.windows(n) {
+        *counts.entry(win).or_insert(0) += 1;
+    }
+    counts.values().filter(|&&c| c >= min_repeats).count()
+}
+
+fn run_robust_72k(
+    weights_dir: &Path,
+    tok: &TiktokenBpe,
+    check_spec: bool,
+    results: &mut Vec<CanaryCaseResult>,
+) -> Result<(), String> {
+    let init_spec = if check_spec { INKLING_CANARY_K } else { 0 };
+    let mut engine = Inkling2GpuEngine::load_from_dir_with_spec(
+        weights_dir,
+        73_728 + NEEDLE_MAX_NEW,
+        true,
+        init_spec,
+    )?;
+
+    for (idx, (case_id, depth, code)) in [
+        ("needle_72k_50", 50usize, "CEDAR-614"),
+        ("needle_72k_90", 90usize, "BIRCH-902"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t0 = Instant::now();
+        let ids = build_needle_prompt(tok, 73_728, depth, code)?;
+        engine.reset()?;
+        engine.spec_k = 0;
+        let (first0, _) = engine.prefill_tokens(&ids)?;
+        let logits = engine.read_last_logits()?;
+        let nonfinite = count_nonfinite(&logits);
+        let (gen0, _) = engine.generate_greedy_tokens(
+            first0,
+            NEEDLE_MAX_NEW,
+            Some(TOK_END_SAMPLING),
+            &ids,
+            |_| {},
+        )?;
+        let repeat_loops = count_ngram_repeat_loops(&gen0, 8, 3);
+
+        // Verify exact `spec 0 == spec K` `0-ULP` token-ID identity AT 72K context on the first
+        // case (`#363` Suite B: rules out speculative verify drift / loop collapse like Basalt#1010).
+        let spec = if idx == 0 && check_spec && engine.has_neural_drafter() {
+            engine.reset()?;
+            engine.spec_k = init_spec;
+            let (first7, _) = engine.prefill_tokens(&ids)?;
+            let (gen7, _) = engine.generate_greedy_tokens(
+                first7,
+                NEEDLE_MAX_NEW,
+                Some(TOK_END_SAMPLING),
+                &ids,
+                |_| {},
+            )?;
+            Some(SpecCheck {
+                k: init_spec,
+                ids_match: first0 == first7 && gen0 == gen7,
+            })
+        } else {
+            None
+        };
+
+        let decoded = tok.decode_tokens(&extract_visible_answer_tokens(&gen0));
+        let completed = gen0.last() == Some(&TOK_END_MESSAGE) && gen0.len() < NEEDLE_MAX_NEW;
+        let exact = matches_expected_canary(&decoded, code, false)
+            && completed
+            && nonfinite == 0
+            && repeat_loops == 0
+            && spec.as_ref().is_none_or(|result| result.ids_match);
+        results.push(CanaryCaseResult {
+            id: case_id,
+            input_tokens: ids.len(),
+            expected: code,
+            answer: decoded.trim().to_string(),
+            nonfinite_logits: nonfinite,
+            spec,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+            pass: exact,
+        });
+    }
+    Ok(())
+}
+
 fn run_long_128k(
     weights_dir: &Path,
     tok: &TiktokenBpe,
@@ -534,7 +626,11 @@ fn run_long_128k(
         let decoded = tok.decode_tokens(&extract_visible_answer_tokens(&generated));
         let completed =
             generated.last() == Some(&TOK_END_MESSAGE) && generated.len() < NEEDLE_MAX_NEW;
-        let exact = matches_expected_canary(&decoded, code, false) && completed && nonfinite == 0;
+        let repeat_loops = count_ngram_repeat_loops(&generated, 8, 3);
+        let exact = matches_expected_canary(&decoded, code, false)
+            && completed
+            && nonfinite == 0
+            && repeat_loops == 0;
         results.push(CanaryCaseResult {
             id: case_id,
             input_tokens: ids.len(),
@@ -554,6 +650,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut short_only = false;
     let mut long = false;
     let mut long_only = false;
+    let mut robust70k = false;
     let mut check_spec = true;
 
     let mut i = 0;
@@ -572,6 +669,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 long = true;
                 long_only = true;
             }
+            "--robust70k" => {
+                robust70k = true;
+                long_only = true;
+            }
             "--no-spec" => check_spec = false,
             other => return Err(format!("unknown canary option `{other}`")),
         }
@@ -579,7 +680,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if weights.is_empty() {
         return Err(
-            "canary requires --weights <dir> [--short-only] [--long] [--long-only] [--no-spec]"
+            "canary requires --weights <dir> [--short-only] [--long] [--long-only] [--robust70k] [--no-spec]"
                 .into(),
         );
     }
@@ -600,6 +701,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let tok = TiktokenBpe::from_model_dir(weights_dir).map_err(|e| e.to_string())?;
         if !long_only {
             run_short_and_16k(weights_dir, &tok, short_only, check_spec, &mut results)?;
+        }
+        if robust70k {
+            run_robust_72k(weights_dir, &tok, check_spec, &mut results)?;
         }
         if long {
             run_long_128k(weights_dir, &tok, &mut results)?;
@@ -699,5 +803,16 @@ mod tests {
             count_nonfinite(&[0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
             3
         );
+    }
+
+    #[test]
+    fn ngram_repeat_loop_detector_catches_collapse_and_ignores_clean_text() {
+        let clean: Vec<u32> = (0..64).collect();
+        assert_eq!(count_ngram_repeat_loops(&clean, 8, 3), 0);
+        let mut loop_seq = vec![100, 101, 102];
+        for _ in 0..3 {
+            loop_seq.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+        assert!(count_ngram_repeat_loops(&loop_seq, 8, 3) >= 1);
     }
 }
