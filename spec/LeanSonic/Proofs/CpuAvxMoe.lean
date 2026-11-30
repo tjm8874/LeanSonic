@@ -316,4 +316,38 @@ def hybridI8G32Kernels : List KernelResourceSpec := [
 
 theorem hybrid_i8g32_kernels_valid : hybridI8G32Kernels.all checkSm120Kernel = true := by decide
 
+-- ============================================================================
+-- 7. Issue #345: 4-Row Register-Blocked Z24 Projection 0-ULP Equivalence
+-- ============================================================================
+
+/-- Both `Qwen3.8` MoE projection row counts (`640` Gate/Up and `2,560` Down) are exact
+    multiples of `4`, so 4-row register blocking has zero remainder rows. -/
+theorem rows_640_and_2560_divisible_by_4 :
+    640 % 4 = 0 ∧ 2560 % 4 = 0 := by
+  decide
+
+/-- **4-Row Register Blocking `0-ULP` Equivalence Theorem**:
+    Accumulating `4` independent output rows `(r0, r1, r2, r3)` simultaneously in a single
+    `g = 0..groups` pass (reusing the loaded activation vector `a_i8` 4x) yields the exact
+    same 4-tuple of outputs as computing each row independently (`0-ULP` exact). -/
+def foldRow {α : Type} (step : α → Nat → α) (init : α) : List Nat → α
+  | [] => init
+  | g :: gs => foldRow step (step init g) gs
+
+def fold4Rows {α : Type} (s0 s1 s2 s3 : α → Nat → α) (acc : α × α × α × α) :
+    List Nat → α × α × α × α
+  | [] => acc
+  | g :: gs =>
+    fold4Rows s0 s1 s2 s3 (s0 acc.1 g, s1 acc.2.1 g, s2 acc.2.2.1 g, s3 acc.2.2.2 g) gs
+
+theorem four_row_blocked_proj_0ulp_eq {α : Type}
+    (s0 s1 s2 s3 : α → Nat → α) (a0 a1 a2 a3 : α) (gs : List Nat) :
+    fold4Rows s0 s1 s2 s3 (a0, a1, a2, a3) gs =
+    (foldRow s0 a0 gs, foldRow s1 a1 gs, foldRow s2 a2 gs, foldRow s3 a3 gs) := by
+  induction gs generalizing a0 a1 a2 a3 with
+  | nil => rfl
+  | cons g gs ih =>
+    simp only [fold4Rows, foldRow]
+    exact ih (s0 a0 g) (s1 a1 g) (s2 a2 g) (s3 a3 g)
+
 end LeanSonic.Proofs.CpuAvxMoe

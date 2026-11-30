@@ -25,6 +25,7 @@ pub const Q38_GROUPS32_DN: usize = Q38_MOE_FF / 32; // 20
 pub enum CpuIsaTier {
     Scalar,
     Avx2Fma,
+    Avx2Vnni,
     Avx512Vnni,
 }
 
@@ -43,6 +44,13 @@ impl CpuIsaTier {
                 return Self::Avx512Vnni;
             }
             if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("avxvnni")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                return Self::Avx2Vnni;
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
                 && std::arch::is_x86_feature_detected!("f16c")
             {
@@ -55,6 +63,7 @@ impl CpuIsaTier {
     pub fn name(self) -> &'static str {
         match self {
             Self::Avx512Vnni => "AVX-512 VNNI",
+            Self::Avx2Vnni => "AVX-VNNI",
             Self::Avx2Fma => "AVX2+FMA",
             Self::Scalar => "Scalar",
         }
@@ -320,6 +329,13 @@ pub fn z24_proj_rows_0ulp(
             );
         },
         #[cfg(target_arch = "x86_64")]
+        CpuIsaTier::Avx2Vnni => unsafe {
+            z24_proj_rows_avx2_vnni(
+                nib_base, lo16_base, hi8_base, sc_b, bi_b, rows, groups32, x_i8_rows, x_sc_rows,
+                x_sum_rows, out_rows,
+            );
+        },
+        #[cfg(target_arch = "x86_64")]
         CpuIsaTier::Avx2Fma => unsafe {
             z24_proj_rows_avx2(
                 nib_base, lo16_base, hi8_base, sc_b, bi_b, rows, groups32, x_i8_rows, x_sc_rows,
@@ -365,7 +381,7 @@ pub fn z24_proj_rows_0ulp(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 unsafe fn z24_proj_rows_avx2(
     nib_base: *const u8,
     lo16_base: *const u16,
@@ -383,7 +399,84 @@ unsafe fn z24_proj_rows_avx2(
     let r_cnt = x_i8_rows.len();
     let mask = _mm_set1_epi8(0x0F);
     let ones = _mm256_set1_epi16(1);
-    for row in 0..rows {
+    let unpack_g32 = |gi: usize| -> __m256i {
+        let v = _mm_loadu_si128(nib_base.add(gi * 16) as *const __m128i);
+        let lo = _mm_and_si128(v, mask);
+        let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+        _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_unpacklo_epi8(lo, hi)),
+            _mm_unpackhi_epi8(lo, hi),
+            1,
+        )
+    };
+    let hsum256 = |prod32: __m256i| -> i32 {
+        let sum128 = _mm_add_epi32(
+            _mm256_castsi256_si128(prod32),
+            _mm256_extracti128_si256(prod32, 1),
+        );
+        let sum2 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, 0x4E));
+        _mm_cvtsi128_si32(_mm_add_epi32(sum2, _mm_shuffle_epi32(sum2, 0xB1)))
+    };
+
+    // 4-Row register-blocked main loop (Issue #345: 4x activation reuse, 0-ULP exact!)
+    let mut row = 0;
+    while row + 4 <= rows {
+        let g_off0 = row * groups32;
+        let g_off1 = g_off0 + groups32;
+        let g_off2 = g_off1 + groups32;
+        let g_off3 = g_off2 + groups32;
+        let mut r0 = 0;
+        while r0 < r_cnt {
+            let blk = (r_cnt - r0).min(8);
+            let mut acc0 = [0.0_f32; 8];
+            let mut acc1 = [0.0_f32; 8];
+            let mut acc2 = [0.0_f32; 8];
+            let mut acc3 = [0.0_f32; 8];
+            for g in 0..groups32 {
+                let gi0 = g_off0 + g;
+                let gi1 = g_off1 + g;
+                let gi2 = g_off2 + g;
+                let gi3 = g_off3 + g;
+                let w0 = unpack_g32(gi0);
+                let w1 = unpack_g32(gi1);
+                let w2 = unpack_g32(gi2);
+                let w3 = unpack_g32(gi3);
+                let (sw0, bw0) =
+                    z24_decode_sc_bi(*lo16_base.add(gi0), *hi8_base.add(gi0), sc_b, bi_b);
+                let (sw1, bw1) =
+                    z24_decode_sc_bi(*lo16_base.add(gi1), *hi8_base.add(gi1), sc_b, bi_b);
+                let (sw2, bw2) =
+                    z24_decode_sc_bi(*lo16_base.add(gi2), *hi8_base.add(gi2), sc_b, bi_b);
+                let (sw3, bw3) =
+                    z24_decode_sc_bi(*lo16_base.add(gi3), *hi8_base.add(gi3), sc_b, bi_b);
+                for b in 0..blk {
+                    let ri = r0 + b;
+                    let a_i8 =
+                        _mm256_loadu_si256(x_i8_rows[ri].as_ptr().add(g * 32) as *const __m256i);
+                    let sa = *x_sc_rows[ri].get_unchecked(g);
+                    let sum_a = *x_sum_rows[ri].get_unchecked(g) as f32;
+                    let d0 = hsum256(_mm256_madd_epi16(_mm256_maddubs_epi16(w0, a_i8), ones));
+                    let d1 = hsum256(_mm256_madd_epi16(_mm256_maddubs_epi16(w1, a_i8), ones));
+                    let d2 = hsum256(_mm256_madd_epi16(_mm256_maddubs_epi16(w2, a_i8), ones));
+                    let d3 = hsum256(_mm256_madd_epi16(_mm256_maddubs_epi16(w3, a_i8), ones));
+                    acc0[b] = sum_a.mul_add(bw0 * sa, (d0 as f32).mul_add(sw0 * sa, acc0[b]));
+                    acc1[b] = sum_a.mul_add(bw1 * sa, (d1 as f32).mul_add(sw1 * sa, acc1[b]));
+                    acc2[b] = sum_a.mul_add(bw2 * sa, (d2 as f32).mul_add(sw2 * sa, acc2[b]));
+                    acc3[b] = sum_a.mul_add(bw3 * sa, (d3 as f32).mul_add(sw3 * sa, acc3[b]));
+                }
+            }
+            for b in 0..blk {
+                let dst = out_rows[r0 + b].as_mut_ptr();
+                *dst.add(row) = acc0[b];
+                *dst.add(row + 1) = acc1[b];
+                *dst.add(row + 2) = acc2[b];
+                *dst.add(row + 3) = acc3[b];
+            }
+            r0 += blk;
+        }
+        row += 4;
+    }
+    while row < rows {
         let g_off = row * groups32;
         let mut r0 = 0;
         while r0 < r_cnt {
@@ -391,30 +484,16 @@ unsafe fn z24_proj_rows_avx2(
             let mut acc = [0.0_f32; 8];
             for g in 0..groups32 {
                 let gi = g_off + g;
-                let v = _mm_loadu_si128(nib_base.add(gi * 16) as *const __m128i);
-                let lo = _mm_and_si128(v, mask);
-                let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
-                let w_u8 = _mm256_inserti128_si256(
-                    _mm256_castsi128_si256(_mm_unpacklo_epi8(lo, hi)),
-                    _mm_unpackhi_epi8(lo, hi),
-                    1,
-                );
+                let w_u8 = unpack_g32(gi);
                 let (sw, bw) = z24_decode_sc_bi(*lo16_base.add(gi), *hi8_base.add(gi), sc_b, bi_b);
-                for (b, acc_b) in acc.iter_mut().enumerate().take(blk) {
+                for b in 0..blk {
                     let ri = r0 + b;
                     let a_i8 =
                         _mm256_loadu_si256(x_i8_rows[ri].as_ptr().add(g * 32) as *const __m256i);
-                    let prod32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u8, a_i8), ones);
-                    let sum128 = _mm_add_epi32(
-                        _mm256_castsi256_si128(prod32),
-                        _mm256_extracti128_si256(prod32, 1),
-                    );
-                    let sum2 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, 0x4E));
-                    let d = _mm_cvtsi128_si32(_mm_add_epi32(sum2, _mm_shuffle_epi32(sum2, 0xB1)));
+                    let d = hsum256(_mm256_madd_epi16(_mm256_maddubs_epi16(w_u8, a_i8), ones));
                     let sa = *x_sc_rows[ri].get_unchecked(g);
-                    let sum_a = *x_sum_rows[ri].get_unchecked(g);
-                    let a0 = (d as f32).mul_add(sw * sa, *acc_b);
-                    *acc_b = (sum_a as f32).mul_add(bw * sa, a0);
+                    let sum_a = *x_sum_rows[ri].get_unchecked(g) as f32;
+                    acc[b] = sum_a.mul_add(bw * sa, (d as f32).mul_add(sw * sa, acc[b]));
                 }
             }
             for b in 0..blk {
@@ -422,12 +501,139 @@ unsafe fn z24_proj_rows_avx2(
             }
             r0 += blk;
         }
+        row += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni,fma")]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+unsafe fn z24_proj_rows_avx2_vnni(
+    nib_base: *const u8,
+    lo16_base: *const u16,
+    hi8_base: *const u8,
+    sc_b: u32,
+    bi_b: u32,
+    rows: usize,
+    groups32: usize,
+    x_i8_rows: &[&[i8]],
+    x_sc_rows: &[&[f32]],
+    x_sum_rows: &[&[i32]],
+    out_rows: &mut [&mut [f32]],
+) {
+    use std::arch::x86_64::*;
+    let r_cnt = x_i8_rows.len();
+    let mask = _mm_set1_epi8(0x0F);
+    let zero256 = _mm256_setzero_si256();
+    let unpack_g32 = |gi: usize| -> __m256i {
+        let v = _mm_loadu_si128(nib_base.add(gi * 16) as *const __m128i);
+        let lo = _mm_and_si128(v, mask);
+        let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+        _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_unpacklo_epi8(lo, hi)),
+            _mm_unpackhi_epi8(lo, hi),
+            1,
+        )
+    };
+    let hsum256 = |prod32: __m256i| -> i32 {
+        let sum128 = _mm_add_epi32(
+            _mm256_castsi256_si128(prod32),
+            _mm256_extracti128_si256(prod32, 1),
+        );
+        let sum2 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, 0x4E));
+        _mm_cvtsi128_si32(_mm_add_epi32(sum2, _mm_shuffle_epi32(sum2, 0xB1)))
+    };
+
+    // 4-Row register-blocked 256-bit `vpdpbusd` loop (Issue #345: Intel AVX-VNNI 0-ULP exact!)
+    let mut row = 0;
+    while row + 4 <= rows {
+        let g_off0 = row * groups32;
+        let g_off1 = g_off0 + groups32;
+        let g_off2 = g_off1 + groups32;
+        let g_off3 = g_off2 + groups32;
+        let mut r0 = 0;
+        while r0 < r_cnt {
+            let blk = (r_cnt - r0).min(8);
+            let mut acc0 = [0.0_f32; 8];
+            let mut acc1 = [0.0_f32; 8];
+            let mut acc2 = [0.0_f32; 8];
+            let mut acc3 = [0.0_f32; 8];
+            for g in 0..groups32 {
+                let gi0 = g_off0 + g;
+                let gi1 = g_off1 + g;
+                let gi2 = g_off2 + g;
+                let gi3 = g_off3 + g;
+                let w0 = unpack_g32(gi0);
+                let w1 = unpack_g32(gi1);
+                let w2 = unpack_g32(gi2);
+                let w3 = unpack_g32(gi3);
+                let (sw0, bw0) =
+                    z24_decode_sc_bi(*lo16_base.add(gi0), *hi8_base.add(gi0), sc_b, bi_b);
+                let (sw1, bw1) =
+                    z24_decode_sc_bi(*lo16_base.add(gi1), *hi8_base.add(gi1), sc_b, bi_b);
+                let (sw2, bw2) =
+                    z24_decode_sc_bi(*lo16_base.add(gi2), *hi8_base.add(gi2), sc_b, bi_b);
+                let (sw3, bw3) =
+                    z24_decode_sc_bi(*lo16_base.add(gi3), *hi8_base.add(gi3), sc_b, bi_b);
+                for b in 0..blk {
+                    let ri = r0 + b;
+                    let a_i8 =
+                        _mm256_loadu_si256(x_i8_rows[ri].as_ptr().add(g * 32) as *const __m256i);
+                    let sa = *x_sc_rows[ri].get_unchecked(g);
+                    let sum_a = *x_sum_rows[ri].get_unchecked(g) as f32;
+                    let d0 = hsum256(_mm256_dpbusd_avx_epi32(zero256, w0, a_i8));
+                    let d1 = hsum256(_mm256_dpbusd_avx_epi32(zero256, w1, a_i8));
+                    let d2 = hsum256(_mm256_dpbusd_avx_epi32(zero256, w2, a_i8));
+                    let d3 = hsum256(_mm256_dpbusd_avx_epi32(zero256, w3, a_i8));
+                    acc0[b] = sum_a.mul_add(bw0 * sa, (d0 as f32).mul_add(sw0 * sa, acc0[b]));
+                    acc1[b] = sum_a.mul_add(bw1 * sa, (d1 as f32).mul_add(sw1 * sa, acc1[b]));
+                    acc2[b] = sum_a.mul_add(bw2 * sa, (d2 as f32).mul_add(sw2 * sa, acc2[b]));
+                    acc3[b] = sum_a.mul_add(bw3 * sa, (d3 as f32).mul_add(sw3 * sa, acc3[b]));
+                }
+            }
+            for b in 0..blk {
+                let dst = out_rows[r0 + b].as_mut_ptr();
+                *dst.add(row) = acc0[b];
+                *dst.add(row + 1) = acc1[b];
+                *dst.add(row + 2) = acc2[b];
+                *dst.add(row + 3) = acc3[b];
+            }
+            r0 += blk;
+        }
+        row += 4;
+    }
+    while row < rows {
+        let g_off = row * groups32;
+        let mut r0 = 0;
+        while r0 < r_cnt {
+            let blk = (r_cnt - r0).min(8);
+            let mut acc = [0.0_f32; 8];
+            for g in 0..groups32 {
+                let gi = g_off + g;
+                let w_u8 = unpack_g32(gi);
+                let (sw, bw) = z24_decode_sc_bi(*lo16_base.add(gi), *hi8_base.add(gi), sc_b, bi_b);
+                for b in 0..blk {
+                    let ri = r0 + b;
+                    let a_i8 =
+                        _mm256_loadu_si256(x_i8_rows[ri].as_ptr().add(g * 32) as *const __m256i);
+                    let d = hsum256(_mm256_dpbusd_avx_epi32(zero256, w_u8, a_i8));
+                    let sa = *x_sc_rows[ri].get_unchecked(g);
+                    let sum_a = *x_sum_rows[ri].get_unchecked(g) as f32;
+                    acc[b] = sum_a.mul_add(bw * sa, (d as f32).mul_add(sw * sa, acc[b]));
+                }
+            }
+            for b in 0..blk {
+                *out_rows[r0 + b].get_unchecked_mut(row) = acc[b];
+            }
+            r0 += blk;
+        }
+        row += 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma")]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 unsafe fn z24_proj_rows_avx512(
     nib_base: *const u8,
     lo16_base: *const u16,
@@ -445,12 +651,110 @@ unsafe fn z24_proj_rows_avx512(
     let r_cnt = x_i8_rows.len();
     let mask = _mm256_set1_epi8(0x0F);
     let zero512 = _mm512_setzero_si512();
+    let unpack_g64 = |gi0: usize| -> __m512i {
+        let v = _mm256_loadu_si256(nib_base.add(gi0 * 16) as *const __m256i);
+        let lo = _mm256_and_si256(v, mask);
+        let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+        let unp_lo = _mm256_unpacklo_epi8(lo, hi);
+        let unp_hi = _mm256_unpackhi_epi8(lo, hi);
+        let g0 = _mm256_permute2x128_si256(unp_lo, unp_hi, 0x20);
+        let g1 = _mm256_permute2x128_si256(unp_lo, unp_hi, 0x31);
+        _mm512_inserti64x4(_mm512_castsi256_si512(g0), g1, 1)
+    };
     let hsum256 = |x: __m256i| -> i32 {
         let s = _mm_add_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1));
         let s2 = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
         _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0xB1)))
     };
-    for row in 0..rows {
+
+    // 4-Row register-blocked AVX-512 VNNI loop (Issue #345: 4x activation reuse, 0-ULP exact!)
+    let mut row = 0;
+    while row + 4 <= rows {
+        let g_off0 = row * groups32;
+        let g_off1 = g_off0 + groups32;
+        let g_off2 = g_off1 + groups32;
+        let g_off3 = g_off2 + groups32;
+        let mut r0 = 0;
+        while r0 < r_cnt {
+            let blk = (r_cnt - r0).min(8);
+            let mut acc0 = [0.0_f32; 8];
+            let mut acc1 = [0.0_f32; 8];
+            let mut acc2 = [0.0_f32; 8];
+            let mut acc3 = [0.0_f32; 8];
+            let mut g = 0;
+            while g + 1 < groups32 {
+                let gi0 = g_off0 + g;
+                let gi1 = g_off1 + g;
+                let gi2 = g_off2 + g;
+                let gi3 = g_off3 + g;
+                let w0 = unpack_g64(gi0);
+                let w1 = unpack_g64(gi1);
+                let w2 = unpack_g64(gi2);
+                let w3 = unpack_g64(gi3);
+                let (sw00, bw00) =
+                    z24_decode_sc_bi(*lo16_base.add(gi0), *hi8_base.add(gi0), sc_b, bi_b);
+                let (sw01, bw01) =
+                    z24_decode_sc_bi(*lo16_base.add(gi0 + 1), *hi8_base.add(gi0 + 1), sc_b, bi_b);
+                let (sw10, bw10) =
+                    z24_decode_sc_bi(*lo16_base.add(gi1), *hi8_base.add(gi1), sc_b, bi_b);
+                let (sw11, bw11) =
+                    z24_decode_sc_bi(*lo16_base.add(gi1 + 1), *hi8_base.add(gi1 + 1), sc_b, bi_b);
+                let (sw20, bw20) =
+                    z24_decode_sc_bi(*lo16_base.add(gi2), *hi8_base.add(gi2), sc_b, bi_b);
+                let (sw21, bw21) =
+                    z24_decode_sc_bi(*lo16_base.add(gi2 + 1), *hi8_base.add(gi2 + 1), sc_b, bi_b);
+                let (sw30, bw30) =
+                    z24_decode_sc_bi(*lo16_base.add(gi3), *hi8_base.add(gi3), sc_b, bi_b);
+                let (sw31, bw31) =
+                    z24_decode_sc_bi(*lo16_base.add(gi3 + 1), *hi8_base.add(gi3 + 1), sc_b, bi_b);
+                for b in 0..blk {
+                    let ri = r0 + b;
+                    let a_i8 =
+                        _mm512_loadu_si512(x_i8_rows[ri].as_ptr().add(g * 32) as *const __m512i);
+                    let sa0 = *x_sc_rows[ri].get_unchecked(g);
+                    let sum0 = *x_sum_rows[ri].get_unchecked(g) as f32;
+                    let sa1 = *x_sc_rows[ri].get_unchecked(g + 1);
+                    let sum1 = *x_sum_rows[ri].get_unchecked(g + 1) as f32;
+
+                    let p0 = _mm512_dpbusd_epi32(zero512, w0, a_i8);
+                    let p1 = _mm512_dpbusd_epi32(zero512, w1, a_i8);
+                    let p2 = _mm512_dpbusd_epi32(zero512, w2, a_i8);
+                    let p3 = _mm512_dpbusd_epi32(zero512, w3, a_i8);
+
+                    let d00 = hsum256(_mm512_castsi512_si256(p0)) as f32;
+                    let d01 = hsum256(_mm512_extracti64x4_epi64(p0, 1)) as f32;
+                    let t0 = sum0.mul_add(bw00 * sa0, d00.mul_add(sw00 * sa0, acc0[b]));
+                    acc0[b] = sum1.mul_add(bw01 * sa1, d01.mul_add(sw01 * sa1, t0));
+
+                    let d10 = hsum256(_mm512_castsi512_si256(p1)) as f32;
+                    let d11 = hsum256(_mm512_extracti64x4_epi64(p1, 1)) as f32;
+                    let t1 = sum0.mul_add(bw10 * sa0, d10.mul_add(sw10 * sa0, acc1[b]));
+                    acc1[b] = sum1.mul_add(bw11 * sa1, d11.mul_add(sw11 * sa1, t1));
+
+                    let d20 = hsum256(_mm512_castsi512_si256(p2)) as f32;
+                    let d21 = hsum256(_mm512_extracti64x4_epi64(p2, 1)) as f32;
+                    let t2 = sum0.mul_add(bw20 * sa0, d20.mul_add(sw20 * sa0, acc2[b]));
+                    acc2[b] = sum1.mul_add(bw21 * sa1, d21.mul_add(sw21 * sa1, t2));
+
+                    let d30 = hsum256(_mm512_castsi512_si256(p3)) as f32;
+                    let d31 = hsum256(_mm512_extracti64x4_epi64(p3, 1)) as f32;
+                    let t3 = sum0.mul_add(bw30 * sa0, d30.mul_add(sw30 * sa0, acc3[b]));
+                    acc3[b] = sum1.mul_add(bw31 * sa1, d31.mul_add(sw31 * sa1, t3));
+                }
+                g += 2;
+            }
+            for b in 0..blk {
+                let dst = out_rows[r0 + b].as_mut_ptr();
+                *dst.add(row) = acc0[b];
+                *dst.add(row + 1) = acc1[b];
+                *dst.add(row + 2) = acc2[b];
+                *dst.add(row + 3) = acc3[b];
+            }
+            r0 += blk;
+        }
+        row += 4;
+    }
+    while row < rows {
         let g_off = row * groups32;
         let mut r0 = 0;
         while r0 < r_cnt {
@@ -459,34 +763,24 @@ unsafe fn z24_proj_rows_avx512(
             let mut g = 0;
             while g + 1 < groups32 {
                 let gi0 = g_off + g;
-                let gi1 = gi0 + 1;
-                let v = _mm256_loadu_si256(nib_base.add(gi0 * 16) as *const __m256i);
-                let lo = _mm256_and_si256(v, mask);
-                let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
-                let unp_lo = _mm256_unpacklo_epi8(lo, hi);
-                let unp_hi = _mm256_unpackhi_epi8(lo, hi);
-                let g0 = _mm256_permute2x128_si256(unp_lo, unp_hi, 0x20);
-                let g1 = _mm256_permute2x128_si256(unp_lo, unp_hi, 0x31);
-                let w_u8 = _mm512_inserti64x4(_mm512_castsi256_si512(g0), g1, 1);
+                let w_u8 = unpack_g64(gi0);
                 let (sw0, bw0) =
                     z24_decode_sc_bi(*lo16_base.add(gi0), *hi8_base.add(gi0), sc_b, bi_b);
                 let (sw1, bw1) =
-                    z24_decode_sc_bi(*lo16_base.add(gi1), *hi8_base.add(gi1), sc_b, bi_b);
-                for (b, acc_b) in acc.iter_mut().enumerate().take(blk) {
+                    z24_decode_sc_bi(*lo16_base.add(gi0 + 1), *hi8_base.add(gi0 + 1), sc_b, bi_b);
+                for b in 0..blk {
                     let ri = r0 + b;
                     let a_i8 =
                         _mm512_loadu_si512(x_i8_rows[ri].as_ptr().add(g * 32) as *const __m512i);
                     let acc512 = _mm512_dpbusd_epi32(zero512, w_u8, a_i8);
-                    let d0 = hsum256(_mm512_castsi512_si256(acc512));
-                    let d1 = hsum256(_mm512_extracti64x4_epi64(acc512, 1));
+                    let d0 = hsum256(_mm512_castsi512_si256(acc512)) as f32;
+                    let d1 = hsum256(_mm512_extracti64x4_epi64(acc512, 1)) as f32;
                     let sa0 = *x_sc_rows[ri].get_unchecked(g);
-                    let sum0 = *x_sum_rows[ri].get_unchecked(g);
-                    let a0 = (d0 as f32).mul_add(sw0 * sa0, *acc_b);
-                    let a1 = (sum0 as f32).mul_add(bw0 * sa0, a0);
+                    let sum0 = *x_sum_rows[ri].get_unchecked(g) as f32;
                     let sa1 = *x_sc_rows[ri].get_unchecked(g + 1);
-                    let sum1 = *x_sum_rows[ri].get_unchecked(g + 1);
-                    let a2 = (d1 as f32).mul_add(sw1 * sa1, a1);
-                    *acc_b = (sum1 as f32).mul_add(bw1 * sa1, a2);
+                    let sum1 = *x_sum_rows[ri].get_unchecked(g + 1) as f32;
+                    let t = sum0.mul_add(bw0 * sa0, d0.mul_add(sw0 * sa0, acc[b]));
+                    acc[b] = sum1.mul_add(bw1 * sa1, d1.mul_add(sw1 * sa1, t));
                 }
                 g += 2;
             }
@@ -495,6 +789,7 @@ unsafe fn z24_proj_rows_avx512(
             }
             r0 += blk;
         }
+        row += 1;
     }
 }
 
@@ -799,6 +1094,32 @@ mod tests {
                     out_scalar[c].to_bits(),
                     out_avx2[c].to_bits(),
                     "0-ULP mismatch at col {c} between Scalar and AVX2"
+                );
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("avxvnni")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            let mut out_vnni = vec![0.0_f32; 32];
+            z24_proj_rows_0ulp(
+                CpuIsaTier::Avx2Vnni,
+                &rec,
+                115,
+                115,
+                32,
+                Q38_GROUPS32_UP,
+                &[&x_i8],
+                &[&x_sc],
+                &[&x_sum],
+                &mut [&mut out_vnni],
+            );
+            for c in 0..32 {
+                assert_eq!(
+                    out_scalar[c].to_bits(),
+                    out_vnni[c].to_bits(),
+                    "0-ULP mismatch at col {c} between Scalar and AVX-VNNI"
                 );
             }
         }
