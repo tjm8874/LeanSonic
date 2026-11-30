@@ -39,6 +39,15 @@ struct Job {
     events: Sender<Event>,
 }
 
+struct PendingPrefill {
+    seq: usize,
+    prompt: Vec<u32>,
+    cursor: usize,
+    completed_chunks: usize,
+    max_new: usize,
+    events: Sender<Event>,
+}
+
 struct Active {
     seq: usize,
     cur: u32,
@@ -48,6 +57,8 @@ struct Active {
     /// Prompt and the tokens before `cur`, for the context copy (#177).
     hist: Vec<u32>,
     copy: ContextCopyIndex,
+    /// Online EMA of speculative acceptance rate for MoE Coupon-Collector `choose_batch_k` (#347).
+    accept_ema: f32,
 }
 
 impl Active {
@@ -56,6 +67,72 @@ impl Active {
         self.hist.push(self.cur);
         self.cur = next;
     }
+}
+
+/// MoE Coupon-Collector adaptive multi-slot speculative draft length allocator (`Issue #347`).
+/// Guarantees:
+/// - `∀ i, k_i <= spec_k` and `k_i <= rem_budget[i]`
+/// - `∑ (1 + k_i) <= max_ms_rows`
+/// - `C = 1` receives full `spec_k.min(rem_budget[0])` (zero solo regression)
+/// - `C >= 2` trims draft widths on low-acceptance slots to prevent MoE expert bandwidth saturation.
+pub(crate) fn choose_batch_k(
+    accept_emas: &[f32],
+    rem_budgets: &[usize],
+    spec_k: usize,
+    max_ms_rows: usize,
+) -> Vec<usize> {
+    let c = accept_emas.len().min(rem_budgets.len());
+    if c == 0 || spec_k == 0 || c > max_ms_rows {
+        return vec![0; c];
+    }
+    let k_max = ((max_ms_rows - c) / c).min(spec_k);
+    if c == 1 {
+        return vec![k_max.min(rem_budgets[0])];
+    }
+    // Coupon-collector expert-saturation pressure factor for E=128, top-8 MoE under C >= 2:
+    // High-acceptance slots (>= 0.45) keep full `k_max`; medium (0.20..0.45) halve; low (< 0.20) use 0.
+    let mut out = Vec::with_capacity(c);
+    let mut used_rows = c;
+    for (&ema, &rem) in accept_emas.iter().zip(rem_budgets.iter()).take(c) {
+        let cap = if ema >= 0.45 {
+            k_max
+        } else if ema >= 0.20 {
+            (k_max / 2).max(usize::from(k_max > 0))
+        } else {
+            0
+        };
+        let avail = max_ms_rows.saturating_sub(used_rows);
+        let ki = cap.min(rem).min(avail);
+        used_rows += ki;
+        out.push(ki);
+    }
+    out
+}
+
+/// Issue #347: Pre-warm short Prefill, Solo Decode, and Verify/Draft paths on startup,
+/// then strictly reset slot 0 so `0-ULP` state is completely clean before real traffic.
+fn warmup_serve_engine(gpu: &mut Inkling2GpuEngine, spec_k: usize) {
+    if std::env::var("LEANSONIC_NO_SERVE_WARMUP").is_ok_and(|v| v == "1") {
+        return;
+    }
+    let _ = (|| -> Result<(), String> {
+        gpu.select_seq(0)?;
+        gpu.reset()?;
+        let (t0, _) = gpu.prefill_tokens(&[1, 2, 3, 4])?;
+        let _ = gpu.decode_round(&[0], &[t0])?;
+        if spec_k > 0 && gpu.has_neural_drafter() {
+            let k = spec_k.min(4);
+            if let Ok(mut d) = gpu.draft_for_seqs(&[(0, t0, k)]) {
+                if let Some(mut run) = d.pop() {
+                    run.insert(0, t0);
+                    let _ = gpu.verify_round(&[(0, run.as_slice())]);
+                }
+            }
+        }
+        gpu.select_seq(0)?;
+        gpu.reset()?;
+        Ok(())
+    })();
 }
 
 pub struct InklingBatchServingBackend {
@@ -110,12 +187,15 @@ fn emit(a: &mut Active) -> bool {
 fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
     let n_seqs = gpu.n_seqs;
     let copy_match = spec_copy_match();
+    warmup_serve_engine(&mut gpu, spec_k);
     let mut slots = StickySlotTable::new(n_seqs);
     let mut active: Vec<Active> = Vec::new();
+    let mut pending: Vec<PendingPrefill> = Vec::new();
+    let chunk_len = PREFILL_CHUNK_TOKENS.max(1);
     loop {
         // Admit waiting requests into sticky/free slots (block only when nothing is running).
         loop {
-            let job = if active.is_empty() {
+            let job = if active.is_empty() && pending.is_empty() {
                 match rx.recv() {
                     Ok(j) => j,
                     Err(_) => return,
@@ -130,33 +210,22 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             };
             let acq = slots.acquire(&job.prompt).expect("available slot");
             let seq = acq.slot_id;
-            let first = if acq.reuse_len > 0 {
+            let init_res = if acq.reuse_len > 0 {
                 // Multi-turn sticky-slot hit (#334): skip `reset()` and prefill only the suffix!
-                gpu.select_seq(seq).and_then(|_| {
-                    gpu.prefill_tokens(&job.prompt[acq.reuse_len..])
-                        .map(|(t, _)| t)
-                })
-            } else {
                 gpu.select_seq(seq)
-                    .and_then(|_| gpu.reset())
-                    .and_then(|_| gpu.prefill_tokens(&job.prompt).map(|(t, _)| t))
+            } else {
+                gpu.select_seq(seq).and_then(|_| gpu.reset())
             };
-            match first {
-                Ok(t) => {
-                    let mut a = Active {
+            match init_res {
+                Ok(()) => {
+                    pending.push(PendingPrefill {
                         seq,
-                        cur: t,
-                        emitted: 0,
+                        prompt: job.prompt,
+                        cursor: acq.reuse_len,
+                        completed_chunks: acq.reuse_len / chunk_len,
                         max_new: job.max_new,
                         events: job.events,
-                        hist: job.prompt,
-                        copy: ContextCopyIndex::new(copy_match),
-                    };
-                    if emit(&mut a) {
-                        active.push(a);
-                    } else {
-                        slots.release_cached(seq, a.hist);
-                    }
+                    });
                 }
                 Err(e) => {
                     let _ = job.events.send(Event::Error(e));
@@ -164,6 +233,53 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                 }
             }
         }
+
+        // Issue #326: Execute at most ONE prefill chunk (`PREFILL_CHUNK_TOKENS`) then YIELD
+        // to active Decode/Verify slots so streaming clients never suffer multi-second ITL freezes!
+        if !pending.is_empty() {
+            let mut p = pending.remove(0);
+            let end = (p.cursor + chunk_len).min(p.prompt.len());
+            let slice = &p.prompt[p.cursor..end];
+            let step = gpu
+                .select_seq(p.seq)
+                .and_then(|_| gpu.prefill_tokens(slice).map(|(t, _)| t));
+            match step {
+                Ok(t) => {
+                    p.cursor = end;
+                    p.completed_chunks += 1;
+                    if p.cursor >= p.prompt.len() {
+                        let mut a = Active {
+                            seq: p.seq,
+                            cur: t,
+                            emitted: 0,
+                            max_new: p.max_new,
+                            events: p.events,
+                            hist: p.prompt,
+                            copy: ContextCopyIndex::new(copy_match),
+                            accept_ema: 0.65,
+                        };
+                        if emit(&mut a) {
+                            active.push(a);
+                        } else {
+                            slots.release_cached(p.seq, a.hist);
+                        }
+                    } else {
+                        // More chunks remain -> re-queue at front and yield GPU to `active`!
+                        pending.insert(0, p);
+                    }
+                }
+                Err(e) => {
+                    let _ = p.events.send(Event::Error(e));
+                    slots.release_cancelled_prefix_checkpoint(
+                        p.seq,
+                        &p.prompt,
+                        p.completed_chunks,
+                        chunk_len,
+                    );
+                }
+            }
+        }
+
         if active.is_empty() {
             continue;
         }
@@ -240,12 +356,20 @@ fn spec_round(
     } else {
         0
     };
-    // Never verify past a request's token budget. A sequence repeating its own context copies
-    // it (#177); the others draft concurrently.
-    let budget: Vec<usize> = active[..n]
+    // Never verify past a request's token budget; apply MoE Coupon-Collector adaptive `choose_batch_k`
+    // (#347) when drafting so low-acceptance slots don't saturate MoE expert bandwidth under C >= 2.
+    let rem_budgets: Vec<usize> = active[..n]
         .iter()
-        .map(|a| extra.min(a.max_new - a.emitted - 1))
+        .map(|a| a.max_new.saturating_sub(a.emitted + 1))
         .collect();
+    let budget: Vec<usize> = if extra == 0 {
+        vec![0; n]
+    } else if drafting {
+        let emas: Vec<f32> = active[..n].iter().map(|a| a.accept_ema).collect();
+        choose_batch_k(&emas, &rem_budgets, extra, MAX_MS_ROWS)
+    } else {
+        rem_budgets.iter().map(|&r| extra.min(r)).collect()
+    };
     let mut drafts: Vec<Vec<u32>> = active[..n]
         .iter_mut()
         .zip(&budget)
@@ -280,6 +404,10 @@ fn spec_round(
         let mut acc = 0;
         while acc + 1 < run.len() && p[acc] == run[acc + 1] {
             acc += 1;
+        }
+        if run.len() > 1 {
+            let rate = (acc as f32) / ((run.len() - 1) as f32);
+            active[i].accept_ema = 0.75 * active[i].accept_ema + 0.25 * rate;
         }
         keep.push(acc + 1);
         for &t in &p[..=acc] {
@@ -399,5 +527,30 @@ impl ServingBackend for InklingBatchServingBackend {
             usage,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coupon_collector_choose_batch_k_bounds_and_differentiation() {
+        // C = 1 preserves full spec_k (`coupon_collector_c1_preserves_full_k`)
+        assert_eq!(choose_batch_k(&[0.10], &[32], 7, MAX_MS_ROWS), vec![7]);
+        assert_eq!(choose_batch_k(&[0.80], &[3], 7, MAX_MS_ROWS), vec![3]);
+
+        // C = 4 mixed acceptance: high (>=0.45) keeps full k_max, medium halves, low (<0.20) -> 0
+        let ks = choose_batch_k(&[0.85, 0.30, 0.10, 0.60], &[20, 20, 20, 20], 6, MAX_MS_ROWS);
+        assert_eq!(ks, vec![6, 3, 0, 6]);
+        let total_rows: usize = ks.iter().map(|&k| 1 + k).sum();
+        assert!(total_rows <= MAX_MS_ROWS);
+
+        // Saturated C = MAX_MS_ROWS -> all k_i = 0, total_rows == MAX_MS_ROWS
+        let full_emas = vec![0.9_f32; MAX_MS_ROWS];
+        let full_rems = vec![16usize; MAX_MS_ROWS];
+        let ks_full = choose_batch_k(&full_emas, &full_rems, 7, MAX_MS_ROWS);
+        assert!(ks_full.iter().all(|&k| k == 0));
+        assert_eq!(ks_full.len(), MAX_MS_ROWS);
     }
 }

@@ -115,6 +115,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Strata (`Niko1221/Strata`, MIT License — PR `#7546`):**
   prefix-cache-preserving `tool_choice: "none"` by keeping `tools` in the prompt and masking tool-call opener tokens at sampling/argmax
 
+## Issues #326 & #347 (Chunked Prefill Decode-Window Yielding & MoE Coupon-Collector Adaptive Spec Allocation)
+
+- **Basalt (`jesdga95/basalt`, MIT License — PR `#992`):**
+  interleaving active Decode/Verify windows at Chunked Prefill boundaries to eliminate multi-second Head-of-Line ITL freezes (`0-ULP`)
+- **tessera (`kindlingai/tessera`, MIT License — PR `#1191`, PR `#1326`):**
+  MoE Coupon-Collector adaptive multi-slot speculative draft-length allocation (`C >= 2`) and startup Verify/Draft/Prefill warm-up
+
 ## Where the ideas landed in LeanSonic
 
 | LeanSonic component | Inspired by | Status |
