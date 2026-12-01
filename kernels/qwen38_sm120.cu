@@ -2097,7 +2097,7 @@ __device__ __forceinline__ void accum_q4_group32_tk33_multi(
 
 // `0-ULP` High-Throughput Batched Q4 GEMM (`Block = 512`, `32` rows/CTA = `2` rows/warp, `8` tokens/tile, `38,016` B SMEM!)
 // Unpacks Q4 nibbles ONCE per group and reuses across all `t = 0..7`!
-// Grid: `(ceil(rows / 32), ceil(b_count / 8))`, Block: `512`
+// Grid: `(ceil(rows / 32), ceil(b_count / 9))`, Block: `512`
 extern "C" __global__ void q38_q4_gemm_b8(
     const uint4* __restrict__ w_u128,      // [rows, cols / 32]
     const uint32_t* __restrict__ sc_u32,   // [rows, cols / 64]
@@ -2108,22 +2108,22 @@ extern "C" __global__ void q38_q4_gemm_b8(
     int32_t cols,
     int32_t b_count,
     int32_t post_mode) {
-    __shared__ float4 smem_x[8][9][33];    // `38,016` B SMEM (`0` write & `0` read bank conflicts, exact `0-ULP` `s`!)
+    __shared__ float4 smem_x[9][9][33];    // `42,768` B SMEM (`0` write & `0` read bank conflicts, single-pass `B <= 9`!)
 
     const int tid = threadIdx.x;           // 0..511
     const int warp_id = tid >> 5;          // 0..15
     const int lane = tid & 31;
     const int row0 = blockIdx.x * 32 + warp_id * 2;
     const int row1 = row0 + 1;
-    const int b_base = blockIdx.y * 8;
-    const int n_b = ((b_count - b_base) < 8) ? (b_count - b_base) : 8;
+    const int b_base = blockIdx.y * 9;
+    const int n_b = ((b_count - b_base) < 9) ? (b_count - b_base) : 9;
     const int n_groups = cols >> 5;
     const int cols4 = cols >> 2;
     const int sc_stride_u32 = cols >> 6;
 
     pdl_wait();
-    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc0[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     for (int g_base = 0; g_base < n_groups; g_base += 32) {
         const int tile_groups = ((n_groups - g_base) < 32) ? (n_groups - g_base) : 32;
@@ -2139,13 +2139,13 @@ extern "C" __global__ void q38_q4_gemm_b8(
                 const uint4 pk0 = w_u128[static_cast<size_t>(row0) * n_groups + g];
                 const float sc0 = load_bf16_from_u32_array(sc_u32 + static_cast<size_t>(row0) * sc_stride_u32, g);
                 const float bi0 = load_bf16_from_u32_array(bi_u32 + static_cast<size_t>(row0) * sc_stride_u32, g);
-                accum_q4_group32_tk33_multi<8>(pk0, sc0, bi0, smem_x, n_b, lane, acc0);
+                accum_q4_group32_tk33_multi<9>(pk0, sc0, bi0, smem_x, n_b, lane, acc0);
             }
             if (row1 < rows) {
                 const uint4 pk1 = w_u128[static_cast<size_t>(row1) * n_groups + g];
                 const float sc1 = load_bf16_from_u32_array(sc_u32 + static_cast<size_t>(row1) * sc_stride_u32, g);
                 const float bi1 = load_bf16_from_u32_array(bi_u32 + static_cast<size_t>(row1) * sc_stride_u32, g);
-                accum_q4_group32_tk33_multi<8>(pk1, sc1, bi1, smem_x, n_b, lane, acc1);
+                accum_q4_group32_tk33_multi<9>(pk1, sc1, bi1, smem_x, n_b, lane, acc1);
             }
         }
         __syncthreads();
@@ -2153,7 +2153,7 @@ extern "C" __global__ void q38_q4_gemm_b8(
 
     if (row0 < rows) {
         #pragma unroll
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < 9; ++t) {
             if (t < n_b) {
                 float v = warp_sum(acc0[t]);
                 if (lane == 0) {
@@ -2166,13 +2166,155 @@ extern "C" __global__ void q38_q4_gemm_b8(
     }
     if (row1 < rows) {
         #pragma unroll
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < 9; ++t) {
             if (t < n_b) {
                 float v = warp_sum(acc1[t]);
                 if (lane == 0) {
                     if (post_mode == 1) v = ptx_silu(v * 0.25f);
                     else if (post_mode == 2) v = ptx_sigmoid(v);
                     y_batch[static_cast<size_t>(b_base + t) * rows + row1] = v;
+                }
+            }
+        }
+    }
+    pdl_trigger();
+}
+
+__device__ __forceinline__ void stage_x_groups_tk17(
+    const float4* x4,
+    float4 (*smem_k)[17],
+    int n_groups,
+    int local_tid) {
+    const int g = local_tid >> 3;       // 0..15
+    const int sub = local_tid & 7;      // 0..7
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (g < n_groups) {
+        v = x4[local_tid];
+        smem_k[sub][g] = v;
+    }
+    float s = (v.x + v.y) + (v.z + v.w);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+    if (sub == 0) {
+        smem_k[8][g] = make_float4(s, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+template <int MAX_T>
+__device__ __forceinline__ void accum_q4_group32_tk17_multi(
+    uint4 pk,
+    float sc,
+    float bi,
+    const float4 (*smem_x)[9][17],
+    int n_b,
+    int h_lane,
+    float* acc) {
+    float a0[MAX_T], a1[MAX_T], a2[MAX_T], a3[MAX_T];
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        a0[t] = 0.0f;
+        a1[t] = 0.0f;
+        a2[t] = 0.0f;
+        a3[t] = 0.0f;
+    }
+    #pragma unroll
+    for (int w_idx = 0; w_idx < 4; ++w_idx) {
+        const uint32_t w = (w_idx == 0) ? pk.x : ((w_idx == 1) ? pk.y : ((w_idx == 2) ? pk.z : pk.w));
+        const float q0 = static_cast<float>(w & 0xFu);
+        const float q1 = static_cast<float>((w >> 4) & 0xFu);
+        const float q2 = static_cast<float>((w >> 8) & 0xFu);
+        const float q3 = static_cast<float>((w >> 12) & 0xFu);
+        const float q4 = static_cast<float>((w >> 16) & 0xFu);
+        const float q5 = static_cast<float>((w >> 20) & 0xFu);
+        const float q6 = static_cast<float>((w >> 24) & 0xFu);
+        const float q7 = static_cast<float>((w >> 28) & 0xFu);
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < n_b) {
+                const float4 x0 = smem_x[t][w_idx * 2][h_lane];
+                const float4 x1 = smem_x[t][w_idx * 2 + 1][h_lane];
+                a0[t] = __fmaf_rn(q0, x0.x, a0[t]);
+                a1[t] = __fmaf_rn(q1, x0.y, a1[t]);
+                a2[t] = __fmaf_rn(q2, x0.z, a2[t]);
+                a3[t] = __fmaf_rn(q3, x0.w, a3[t]);
+                a0[t] = __fmaf_rn(q4, x1.x, a0[t]);
+                a1[t] = __fmaf_rn(q5, x1.y, a1[t]);
+                a2[t] = __fmaf_rn(q6, x1.z, a2[t]);
+                a3[t] = __fmaf_rn(q7, x1.w, a3[t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t < n_b) {
+            const float dot_q = (a0[t] + a1[t]) + (a2[t] + a3[t]);
+            const float sum_x = smem_x[t][8][h_lane].x;
+            acc[t] = __fmaf_rn(dot_q, sc, __fmaf_rn(sum_x, bi, acc[t]));
+        }
+    }
+}
+
+// High-occupancy half-warp Q4 GEMM for `B = 5..9` verify (`22,032 B` SMEM -> `3-4 CTAs/SM`, `STACK: 0`).
+// Grid: `(ceil(rows / 16), ceil(b_count / 9))`, Block: `256` (16 half-warps = 16 rows/CTA).
+extern "C" __global__ void __launch_bounds__(256, 3) q38_q4_gemm_b9_hw(
+    const uint4* __restrict__ w_u128,      // [rows, cols / 32]
+    const uint32_t* __restrict__ sc_u32,   // [rows, cols / 64]
+    const uint32_t* __restrict__ bi_u32,   // [rows, cols / 64]
+    const float4* x4_batch,                // [b_count, cols / 4]
+    float* y_batch,                        // [b_count, rows]
+    int32_t rows,
+    int32_t cols,
+    int32_t b_count,
+    int32_t post_mode) {
+    __shared__ float4 smem_x[9][9][17];    // `22,032` B SMEM (`0` bank conflicts, `3-4 CTAs/SM`!)
+
+    const int tid = threadIdx.x;           // 0..255
+    const int hw_id = tid >> 4;            // 0..15 (row within CTA)
+    const int h_lane = tid & 15;           // 0..15 (group within 16-group tile)
+    const int row = blockIdx.x * 16 + hw_id;
+    const int b_base = blockIdx.y * 9;
+    const int n_b = ((b_count - b_base) < 9) ? (b_count - b_base) : 9;
+    const int n_groups = cols >> 5;
+    const int cols4 = cols >> 2;
+    const int sc_stride_u32 = cols >> 6;
+
+    pdl_wait();
+    float acc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int half_blk = tid >> 7;         // 0 or 1 (2 tokens staged in parallel!)
+    const int local_tid = tid & 127;       // 0..127
+    for (int g_base = 0; g_base < n_groups; g_base += 16) {
+        const int tile_groups = ((n_groups - g_base) < 16) ? (n_groups - g_base) : 16;
+        for (int t = half_blk; t < n_b; t += 2) {
+            const float4* src_t = x4_batch + static_cast<size_t>(b_base + t) * cols4 + g_base * 8;
+            stage_x_groups_tk17(src_t, smem_x[t], tile_groups, local_tid);
+        }
+        __syncthreads();
+
+        const int g = g_base + h_lane;
+        if (g < n_groups && row < rows) {
+            const uint4 pk = w_u128[static_cast<size_t>(row) * n_groups + g];
+            const float sc = load_bf16_from_u32_array(sc_u32 + static_cast<size_t>(row) * sc_stride_u32, g);
+            const float bi = load_bf16_from_u32_array(bi_u32 + static_cast<size_t>(row) * sc_stride_u32, g);
+            accum_q4_group32_tk17_multi<9>(pk, sc, bi, smem_x, n_b, h_lane, acc);
+        }
+        __syncthreads();
+    }
+
+    if (row < rows) {
+        #pragma unroll
+        for (int t = 0; t < 9; ++t) {
+            if (t < n_b) {
+                float v = acc[t];
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+                if (h_lane == 0) {
+                    if (post_mode == 1) v = ptx_silu(v * 0.25f);
+                    else if (post_mode == 2) v = ptx_sigmoid(v);
+                    y_batch[static_cast<size_t>(b_base + t) * rows + row] = v;
                 }
             }
         }

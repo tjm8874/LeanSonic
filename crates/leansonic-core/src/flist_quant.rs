@@ -1294,6 +1294,22 @@ pub fn quantize_qwen38_bf16_to_flist(
                     }
                 }
             }
+            // Per-layer mean-normalize router L2 norms so late layers (which naturally have
+            // smaller raw router norms than mid layers) are never starved, then apply a U-shape
+            // sensitivity prior protecting `L0..3` and `L42..47` (directly governing embeddings
+            // and final logits).
+            let layer_slice = &mut heats[il * n_exp..(il + 1) * n_exp];
+            let mean_h = (layer_slice.iter().sum::<f64>() / (n_exp as f64)).max(1e-6);
+            let layer_boost = if il < 4 {
+                1.25
+            } else if il >= n_layers.saturating_sub(6) {
+                1.30
+            } else {
+                1.0
+            };
+            for h in layer_slice.iter_mut() {
+                *h = (*h / mean_h) * layer_boost;
+            }
             // Keep cache small
             if shard_cache.len() > 8 {
                 shard_cache.clear();
@@ -1303,12 +1319,14 @@ pub fn quantize_qwen38_bf16_to_flist(
 
     let target_half_bpw =
         (cfg.target_bpw * 2.0).clamp(FLIST_MIN_HALF_BPW as f64, FLIST_MAX_HALF_BPW as f64);
-    let alloc = allocate_moe_half_bpw(
-        &heats,
-        target_half_bpw,
-        FLIST_MIN_HALF_BPW,
-        FLIST_MAX_HALF_BPW,
-    );
+    // Clamp Qwen3.8 mixed-bit rungs to `[2.5, 3.5]` bpw when targeting `3.0 bpw` (eliminating
+    // `2.0 bpw` SNR cliffs while keeping 100% of experts on the fast unrolled sm_120a decoders).
+    let (min_rung, max_rung) = if (target_half_bpw - 6.0).abs() <= 0.51 {
+        (5u8, 7u8)
+    } else {
+        (FLIST_MIN_HALF_BPW, FLIST_MAX_HALF_BPW)
+    };
+    let alloc = allocate_moe_half_bpw(&heats, target_half_bpw, min_rung, max_rung);
     let avg_bpw = alloc.iter().map(|&h| h as f64 * 0.5).sum::<f64>() / (alloc.len().max(1) as f64);
 
     let n_threads = if cfg.threads == 0 {

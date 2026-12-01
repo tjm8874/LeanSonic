@@ -1050,6 +1050,7 @@ struct Qwen38KernelFns {
     inc_pos: CUfunction,
     embed_init_hc4_batch: CUfunction,
     q4_gemm_b8: CUfunction,
+    q4_gemm_b9_hw: Option<CUfunction>,
     ple_inject_seq_b: CUfunction,
     hc_norm4_batch: CUfunction,
     hc_down_inj_10k_b4: CUfunction,
@@ -1195,7 +1196,7 @@ impl Qwen38BatchBuffers {
         let sc_stride = (b + 3) & !3;
 
         let branch_cap = align256(b * Q38_D * 4);
-        let mixed_f32_cap = align256(b.min(256) * Q38_D * 4);
+        let mixed_f32_cap = align256(b * Q38_D * 4);
         let packed_mixed_cap = align256(b * Q38_D * 2);
         let mixed_i8_cap = align256(b * Q38_D) + align256(sc_stride * (Q38_D / 64) * 4);
         let work_off = branch_cap + mixed_f32_cap + packed_mixed_cap + mixed_i8_cap;
@@ -1323,7 +1324,7 @@ impl Qwen38BatchBuffers {
 
     #[inline]
     fn wide_mixed_f32_cap(&self) -> usize {
-        (self.wide_cap_rows.min(256) * Q38_D * 4 + 255) & !255
+        (self.wide_cap_rows * Q38_D * 4 + 255) & !255
     }
 
     #[inline]
@@ -1994,6 +1995,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         inc_pos: get_fn("q38_inc_pos")?,
         embed_init_hc4_batch: get_fn("q38_embed_init_hc4_batch")?,
         q4_gemm_b8: get_fn("q38_q4_gemm_b8")?,
+        q4_gemm_b9_hw: optional_module_function(ctx, module, "q38_q4_gemm_b9_hw")?,
         ple_inject_seq_b: get_fn("q38_ple_inject_seq_b")?,
         hc_norm4_batch: get_fn("q38_hc_norm4_batch")?,
         hc_down_inj_10k_b4: get_fn("q38_hc_down_inj_10k_b4")?,
@@ -3916,6 +3918,18 @@ impl Qwen38GpuEngine {
     }
 
     #[inline]
+    pub fn has_verify_graph(&self, b: usize) -> bool {
+        if !self.enable_cuda_graph {
+            return true;
+        }
+        if b == 1 {
+            self.decode_graph.is_some()
+        } else {
+            self.verify_graphs.get(b).is_some_and(|slot| slot.is_some())
+        }
+    }
+
+    #[inline]
     pub fn sharded_safetensors(&self) -> &ShardedSafeTensors {
         &self.sharded_mmap
     }
@@ -5392,8 +5406,21 @@ impl Qwen38GpuEngine {
                 "q38_q4_gemv_b2",
             );
         }
+        if let Some(f_hw) = self.fns.q4_gemm_b9_hw {
+            let grid_x = (rows as u32).div_ceil(16);
+            let grid_y = (b_count as u32).div_ceil(9);
+            let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, bc, mode];
+            return self.launch_kern(
+                stream,
+                f_hw,
+                (grid_x, grid_y),
+                256,
+                &mut p,
+                "q38_q4_gemm_b9_hw",
+            );
+        }
         let grid_x = (rows as u32).div_ceil(32);
-        let grid_y = (b_count as u32).div_ceil(8);
+        let grid_y = (b_count as u32).div_ceil(9);
         let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, bc, mode];
         self.launch_kern(
             stream,
@@ -7721,14 +7748,18 @@ impl Qwen38GpuEngine {
                 .gdn_wy
                 .as_ref()
                 .ok_or("FLIST prefill requires GDN/WY module for shared expert")?;
-            let xp_mixed = self.pack_prefill_input_to(
-                stream,
-                mx,
-                bb.packed_mixed_ptr(b_count),
-                b_count * Q38_D,
-                0,
-                0,
-            )?;
+            let xp_mixed = if b_count >= prefill::WEIGHT_TILE_MIN_ROWS && bb.has_packed_mixed() {
+                bb.packed_mixed_ptr(b_count)
+            } else {
+                self.pack_prefill_input_to(
+                    stream,
+                    mx,
+                    bb.packed_mixed_ptr(b_count),
+                    b_count * Q38_D,
+                    0,
+                    0,
+                )?
+            };
             let mut sh_gu_out = bb.sh_gu_out_ptr(b_count);
             if b_count >= prefill::I8_TILE_MIN_ROWS {
                 let x_sh_q = self.quant_prefill_i8_to(
@@ -7833,7 +7864,47 @@ impl Qwen38GpuEngine {
             (1280i32, 2560i32, 5i32, 10i32, 0i32, 1i32);
         let (mut eoff, mut epairs) = (bb.d_b_exp_offsets.ptr, bb.d_b_exp_pairs.ptr);
 
-        if b_count <= Q38_MAX_VERIFY_BATCH {
+        let gemv_max_b: usize = std::env::var("LEANSONIC_FLIST_GEMV_MAX_B")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(Q38_MAX_VERIFY_BATCH);
+        if b_count <= gemv_max_b {
+            let mut p_w13 = kargs![
+                w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, sids, x_q, x_sc, r1280, ng20, tk10,
+                zero_i, gu_out
+            ];
+            self.launch_kern_3d(
+                stream,
+                f.q38_moe_gemv_i8_dp4a,
+                (80, 10, b_u32),
+                320,
+                &mut p_w13,
+                "flist_q38_moe_gemv_w13",
+            )?;
+
+            let mut p_act = kargs![gu_out, ng5, tk10, act_q, act_sc];
+            self.launch_kern_3d(
+                stream,
+                f.q38_swiglu_fwht128_quant_i8,
+                (5, 10, b_u32),
+                32,
+                &mut p_act,
+                "flist_q38_swiglu_fwht128_quant_i8",
+            )?;
+
+            let mut p_w2 = kargs![
+                w2_c, w2_o, w2_h, w2_sh, w2_sc, lut_p, sids, act_q, act_sc, r2560, ng5, tk10,
+                one_i, down_out
+            ];
+            self.launch_kern_3d(
+                stream,
+                f.q38_moe_gemv_i8_dp4a,
+                (40, 10, b_u32),
+                320,
+                &mut p_w2,
+                "flist_q38_moe_gemv_w2",
+            )?;
+        } else if b_count <= Q38_MAX_VERIFY_BATCH {
             let gk = self
                 .fns
                 .gdn_wy

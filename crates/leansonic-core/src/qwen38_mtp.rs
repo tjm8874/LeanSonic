@@ -1402,7 +1402,11 @@ impl Qwen38MtpDrafter {
             }
             Ok(())
         };
-        let Some(f) = self.fns.rows.filter(|_| embed.bi != 0 && !toks.is_empty()) else {
+        let Some(f) = self
+            .fns
+            .rows
+            .filter(|_| (embed.bi != 0 || self.fns.embed_q8.is_some()) && !toks.is_empty())
+        else {
             return per_row(self);
         };
         if self.pos + toks.len() > self.max_ctx {
@@ -1462,7 +1466,7 @@ impl Qwen38MtpDrafter {
             me.launch(
                 s,
                 f.gemm,
-                ((m.rows as u32).div_ceil(32), (bc as u32).div_ceil(8)),
+                ((m.rows as u32).div_ceil(32), (bc as u32).div_ceil(9)),
                 512,
                 &mut kargs![w, sc, bi, px, py, r, cl, bcount, md],
                 "q38_q4_gemm_b8(mtp warm)",
@@ -1471,9 +1475,14 @@ impl Qwen38MtpDrafter {
         // Input fusion: `fc_embedding(norm(embed(tok))) + fc_hidden(norm(hc))` per stream.
         let (mut ew, mut esc, mut ebi, mut ptok, mut pehc) =
             (embed.w, embed.sc, embed.bi, b.tok.ptr, b.ehc.ptr);
+        let embed_fn = if embed.bi == 0 {
+            self.fns.embed_q8.expect("checked in step_kv_only_rows")
+        } else {
+            f.embed
+        };
         self.launch(
             s,
-            f.embed,
+            embed_fn,
             (10, rows),
             256,
             &mut kargs![ew, esc, ebi, ptok, pehc],
@@ -2418,6 +2427,7 @@ pub fn spec_decode_tokens_auto(
             stats.suffix_drafted += copy.len();
         }
         stats.drafted += seq.len() - 1;
+        let verify_was_cold = !eng.has_verify_graph(seq.len());
         let t_verify = std::time::Instant::now();
         stats.draft_ms += (t_verify - t_cycle).as_secs_f64() * 1e3;
         let ver = eng.forward_verify_tokens(&seq)?;
@@ -2481,7 +2491,12 @@ pub fn spec_decode_tokens_auto(
             }
         }
         stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
-        policy.observe(&drafts, a, t_cycle.elapsed().as_secs_f64() * 1e3);
+        let cycle_ms = if verify_was_cold {
+            f64::NAN
+        } else {
+            t_cycle.elapsed().as_secs_f64() * 1e3
+        };
+        policy.observe(&drafts, a, cycle_ms);
         cur = next;
     }
     Ok(out)
@@ -2615,6 +2630,7 @@ pub fn spec_decode_tokens_sampled(
         }
 
         stats.drafted += seq.len() - 1;
+        let verify_was_cold = !eng.has_verify_graph(seq.len());
         let t_verify = std::time::Instant::now();
         stats.draft_ms += (t_verify - t_cycle).as_secs_f64() * 1e3;
         let _ver_greedy = eng.forward_verify_tokens(&seq)?;
@@ -2681,7 +2697,12 @@ pub fn spec_decode_tokens_sampled(
         cur_d = nd;
         cur_q_prob = nprob;
         stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
-        policy.observe(&drafts, a, t_cycle.elapsed().as_secs_f64() * 1e3);
+        let cycle_ms = if verify_was_cold {
+            f64::NAN
+        } else {
+            t_cycle.elapsed().as_secs_f64() * 1e3
+        };
+        policy.observe(&drafts, a, cycle_ms);
         cur = next;
     }
     Ok(out)
