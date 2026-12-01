@@ -11,6 +11,7 @@ pub mod cuda_ffi;
 pub mod elastic_slot_pool;
 pub mod engine;
 pub mod flist_quant;
+pub mod flist_quant_gpu;
 pub mod generated_spec;
 pub mod inkling2_dflash2;
 pub mod inkling2_flist;
