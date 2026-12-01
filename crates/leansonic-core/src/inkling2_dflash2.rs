@@ -382,11 +382,19 @@ fn q8(
     repack_bf16_to_planar_q8_64(ctx, &bytes, total, cols)
 }
 
-/// Locates the DFlash 2 checkpoint: `LEANSONIC_DFLASH2` (a directory or a `.safetensors` file),
-/// else `<model>/dflash2/model.safetensors` or `<model>/dflash2.safetensors`.
+/// Locates the DFlash 2 checkpoint: `LEANSONIC_DFLASH2_DIR` or `LEANSONIC_DFLASH2`
+/// (a directory or a `.safetensors` file), else `<model>/dflash2/model.safetensors`,
+/// `<model>/dflash2.safetensors`, or sibling `Inkling-2-Mini-DFlash2/model.safetensors`.
 pub fn find_dflash2(model_dir: &Path) -> Option<std::path::PathBuf> {
-    let candidates = std::env::var("LEANSONIC_DFLASH2")
+    let env_path = std::env::var("LEANSONIC_DFLASH2_DIR")
         .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("LEANSONIC_DFLASH2")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
+    let candidates = env_path
         .map(std::path::PathBuf::from)
         .map(|p| vec![p.join("model.safetensors"), p])
         .unwrap_or_else(|| {
@@ -394,14 +402,14 @@ pub fn find_dflash2(model_dir: &Path) -> Option<std::path::PathBuf> {
                 model_dir.join("dflash2").join("model.safetensors"),
                 model_dir.join("dflash2.safetensors"),
             ];
-            if matches!(
-                model_dir.file_name().and_then(|s| s.to_str()),
-                Some("16g" | "32g")
-            ) {
-                if let Some(parent) = model_dir.parent() {
-                    v.push(parent.join("dflash2").join("model.safetensors"));
-                    v.push(parent.join("dflash2.safetensors"));
-                }
+            if let Some(parent) = model_dir.parent() {
+                v.push(parent.join("dflash2").join("model.safetensors"));
+                v.push(parent.join("dflash2.safetensors"));
+                v.push(
+                    parent
+                        .join("Inkling-2-Mini-DFlash2")
+                        .join("model.safetensors"),
+                );
             }
             v
         });

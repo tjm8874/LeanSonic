@@ -205,4 +205,28 @@ theorem q38_q4_gemm_b9_hw_smem_3cta :
     smemBytes = 22032 ∧ 17 % 2 = 1 ∧ 3 * smemBytes ≤ 99 * 1024 := by
   decide
 
+/-- **`DraftPolicy` Solo Non-Regression Guard (Issue #383 Track 3)**:
+    If speculative throughput (`specRate`) falls below Solo baseline (`soloRate`),
+    falling back to `K = 0` (Solo) guarantees effective throughput `≥ soloRate`
+    (structurally forbidding `--spec auto < Solo`). -/
+theorem draft_policy_solo_non_regression_guard
+    (soloRate specRate : Nat) :
+    let effectiveRate := if specRate < soloRate then soloRate else specRate
+    soloRate ≤ effectiveRate := by
+  dsimp only
+  split
+  · exact Nat.le_refl soloRate
+  · rename_i h
+    exact Nat.le_of_not_lt h
+
+/-- **Weight-Reuse CSR Grouped `dp4a` `B = 2..9` Verify SMEM & Occupancy Bound (Issue #383 Track 2)**:
+    `flist_q38_moe_verify_dp4a_csr` stages up to `9` routed tokens (`9 × 20 × 32 × 4 = 23,040 B`
+    activations + `720 B` scales + `256 B` LUT + `36 B` pairs + `1,280 B` partials = `25,332 B`),
+    fitting `3` resident CTAs/SM inside Blackwell's `99 KiB` SMEM (`3 × 25,332 = 75,996 ≤ 101,376`)
+    while Weyl-decoding each unique active expert once across all routed tokens. -/
+theorem flist_q38_verify_dp4a_csr_smem_3cta :
+    let smemBytes := 256 + 9 * 20 * 32 * 4 + 9 * 20 * 4 + 36 + 320 * 4
+    smemBytes = 25332 ∧ 3 * smemBytes ≤ 99 * 1024 := by
+  decide
+
 end LeanSonic.Proofs

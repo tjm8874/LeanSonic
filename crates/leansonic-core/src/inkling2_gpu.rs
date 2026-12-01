@@ -2750,16 +2750,24 @@ impl Inkling2GpuEngine {
             && !matches!(drafter_choice.as_str(), "dspark" | "suffix")
             && n_seqs <= df2_cap
         {
-            find_dflash2(model_dir)
+            find_dflash2(model_dir).or_else(|| find_dflash2(orig_model_dir))
         } else {
             None
         };
-        if spec_k > 0 && drafter_choice == "dflash2" && df2_path.is_none() {
-            return Err(if n_seqs > df2_cap {
-                format!("LEANSONIC_DRAFTER=dflash2 drafts engines of at most {df2_cap} sequences on this VRAM tier (LEANSONIC_SEQS={n_seqs})")
-            } else {
-                "LEANSONIC_DRAFTER=dflash2 but no DFlash 2 checkpoint was found".to_string()
-            });
+        if spec_k > 0 && df2_path.is_none() {
+            if drafter_choice == "dflash2" {
+                return Err(if n_seqs > df2_cap {
+                    format!("LEANSONIC_DRAFTER=dflash2 drafts engines of at most {df2_cap} sequences on this VRAM tier (LEANSONIC_SEQS={n_seqs})")
+                } else {
+                    "LEANSONIC_DRAFTER=dflash2 but no DFlash 2 checkpoint was found (set LEANSONIC_DFLASH2_DIR=/path/to/Inkling-2-Mini-DFlash2)".to_string()
+                });
+            } else if std::env::var_os("LEANSONIC_DFLASH2_DIR").is_some()
+                || std::env::var_os("LEANSONIC_DFLASH2").is_some()
+            {
+                eprintln!(
+                    "[DFlash2] warning: LEANSONIC_DFLASH2_DIR / LEANSONIC_DFLASH2 was set, but no DFlash 2 safetensors checkpoint was found"
+                );
+            }
         }
         // Multi-sequence engines (`2..=8`) with both checkpoints load both drafters and pick one
         // per sequence online (`DraftSel`): DFlash 2 wins on chat turns, DSpark on long raw-code

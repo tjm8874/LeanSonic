@@ -345,6 +345,12 @@ pub struct DraftPolicy {
     /// Current generation context mode (Prose vs Structured code/JSON) with dwell hysteresis.
     mode: ContextMode,
     mode_dwell: u32,
+    /// Issue #383 Track 3: Solo non-regression guard (`--spec auto >= Solo`).
+    /// Tracks observed moving-average `tok/ms` for speculative (`B >= 2`) vs Solo (`B == 1`).
+    solo_rate_ewma: f64,
+    spec_rate_ewma: f64,
+    spec_cycles_seen: u64,
+    solo_guard_until: u64,
 }
 
 impl DraftPolicy {
@@ -373,7 +379,17 @@ impl DraftPolicy {
             last_probe_cycle: 0,
             mode: ContextMode::Prose,
             mode_dwell: 0,
+            solo_rate_ewma: 0.0,
+            spec_rate_ewma: 0.0,
+            spec_cycles_seen: 0,
+            solo_guard_until: 0,
         }
+    }
+
+    /// Issue #383 Track 3: Returns `true` when the Solo non-regression guard is active
+    /// (observed speculative `tok/ms` fell below Solo baseline, forcing `K = 0` until re-probe).
+    pub fn solo_guard_active(&self) -> bool {
+        self.cycles_seen < self.solo_guard_until
     }
 
     pub fn k_max(&self) -> usize {
@@ -443,6 +459,9 @@ impl DraftPolicy {
     /// first MTP draft exists: the best copy length beats one MTP draft at its running rate
     /// (with structured-mode hysteresis margin to suppress chatter).
     pub fn prefer_suffix(&self, proposal: Option<&SuffixProposal>, cap: usize) -> Option<usize> {
+        if self.solo_guard_active() {
+            return None;
+        }
         let p = proposal?;
         let tier = suffix_tier(p.match_len);
         let mtp_rate = self.rate(0, 1.0 + self.mtp_first, 1);
@@ -476,7 +495,7 @@ impl DraftPolicy {
     /// Grants a `+1` exploration probe when `rate(k)` is within `0.4%` of `rate(k - 1)` and the
     /// probe cooldown has elapsed, keeping deep draft positions calibrated.
     pub fn keep_mtp_draft(&self, k: usize, tokens_before: f64, p_all: f64) -> bool {
-        if k > self.k_max {
+        if k > self.k_max || self.solo_guard_active() {
             return false;
         }
         let r_cur = self.rate(0, tokens_before, k - 1);
@@ -561,6 +580,34 @@ impl DraftPolicy {
         let b = (drafts.drafts() + 1).clamp(1, 9);
         self.time_model.observe_split(drafts.mtp_confs.len(), b, ms);
         self.cycles_seen = self.cycles_seen.saturating_add(1);
+        if ms.is_finite() && ms > 0.0 {
+            let obs_rate = ((accepted + 1) as f64) / ms;
+            if b == 1 {
+                if self.solo_rate_ewma <= 0.0 {
+                    self.solo_rate_ewma = obs_rate;
+                } else {
+                    self.solo_rate_ewma += Self::ALPHA * (obs_rate - self.solo_rate_ewma);
+                }
+            } else {
+                self.spec_cycles_seen = self.spec_cycles_seen.saturating_add(1);
+                if self.spec_rate_ewma <= 0.0 {
+                    self.spec_rate_ewma = obs_rate;
+                } else {
+                    self.spec_rate_ewma += Self::ALPHA * (obs_rate - self.spec_rate_ewma);
+                }
+                // Issue #383 Track 3: Compare realized speculative tok/ms against Solo baseline
+                // (observed `B = 1` EWMA if available, else parametric `1 / t_base`).
+                let solo_ref = if self.solo_rate_ewma > 0.0 {
+                    self.solo_rate_ewma
+                } else {
+                    1.0 / self.time_model.t_base.max(0.25)
+                };
+                if self.spec_cycles_seen >= 8 && self.spec_rate_ewma < solo_ref * 0.99 {
+                    // Fall back to Solo (`K = 0`) for 32 cycles before re-probing.
+                    self.solo_guard_until = self.cycles_seen.saturating_add(32);
+                }
+            }
+        }
         if self.cycles_seen >= self.last_probe_cycle + Self::PROBE_COOLDOWN && drafts.drafts() >= 2
         {
             self.last_probe_cycle = self.cycles_seen;
@@ -571,6 +618,30 @@ impl DraftPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solo_non_regression_guard_falls_back_to_solo_when_spec_slower() {
+        let mut p = DraftPolicy::new(8);
+        // Establish Solo baseline at 6.0 ms/tok (`0.1667 tok/ms`)
+        let solo = CycleDrafts::default();
+        for _ in 0..4 {
+            p.observe(&solo, 0, 6.0);
+        }
+        assert!(!p.solo_guard_active());
+        // Feed 10 slow speculative cycles (`B = 2` taking 14 ms for 1.5 tokens = `0.107 tok/ms` < Solo!)
+        let spec = CycleDrafts {
+            mtp_confs: vec![0.9],
+            suffix: None,
+        };
+        for i in 0..10 {
+            p.observe(&spec, i % 2, 14.0);
+        }
+        assert!(
+            p.solo_guard_active(),
+            "guard must engage when realized spec rate < solo rate"
+        );
+        assert!(!p.keep_mtp_draft(1, 1.0, 0.95));
+    }
 
     #[test]
     fn proposes_the_continuation_of_the_latest_earlier_match() {
