@@ -844,6 +844,13 @@ impl PleShard {
         }
     }
 
+    fn is_thp_advised(&self) -> bool {
+        match self {
+            Self::Planes { weights, .. } => weights.is_thp_advised(),
+            Self::Tiled(shard) => shard.bytes.is_thp_advised(),
+        }
+    }
+
     fn upload_to_vram(
         &mut self,
         ctx: &Arc<CudaContextHandle>,
@@ -3200,12 +3207,21 @@ impl Qwen38GpuEngine {
                 vram_shards,
                 pinned_shards,
             )?;
+            let thp_shards = ple.shards.iter().filter(|sh| sh.is_thp_advised()).count();
+            let thp_tag = if thp_shards > 0 {
+                "MADV_HUGEPAGE"
+            } else {
+                "fallback"
+            };
             eprintln!(
-                "[Qwen38GpuEngine] Engram GPU gather active in {:.2}s ({}/{} VRAM + {}/{} HostPinned, dict={:.1}KiB VRAM, 0B SSD)",
+                "[Qwen38GpuEngine] Engram GPU gather active in {:.2}s ({}/{} VRAM + {}/{} HostPinned, thp={} ({}/{}), dict={:.1}KiB VRAM, 0B SSD)",
                 t_copy.elapsed().as_secs_f64(),
                 vram_shards,
                 ple.shards.len(),
                 pinned_shards,
+                ple.shards.len(),
+                thp_tag,
+                thp_shards,
                 ple.shards.len(),
                 (dict_pool.len() as f64) / 1024.0,
             );

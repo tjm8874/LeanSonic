@@ -1457,6 +1457,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut effort = "none".to_string();
     let mut spec_opt: Option<usize> = None;
     let mut spec_auto = false;
+    let mut prompt_park_gib: Option<usize> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1493,12 +1494,30 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 let raw = args.get(i).ok_or("missing value after --spec")?;
                 (spec_opt, spec_auto) = parse_spec_flag(raw)?;
             }
+            "--prompt-park-gib" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --prompt-park-gib")?;
+                prompt_park_gib = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| format!("invalid --prompt-park-gib: {raw}"))?,
+                );
+            }
             "--cpu-governor" => {
                 env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
             }
             other => return Err(format!("unrecognized `serve` option `{other}`")),
         }
         i += 1;
+    }
+
+    let park_budget_bytes =
+        leansonic_core::sticky_slot::resolve_prompt_park_budget_bytes(prompt_park_gib);
+    if park_budget_bytes > 0 {
+        eprintln!(
+            "[leansonic serve] Host-RAM Prompt/Recurrent State Parking enabled (budget={} GiB, min_tokens={})",
+            park_budget_bytes / (1024 * 1024 * 1024),
+            leansonic_core::sticky_slot::PROMPT_PARK_MIN_TOKENS,
+        );
     }
 
     if let Some(dir_str) = weights_dir {

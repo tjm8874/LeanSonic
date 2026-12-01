@@ -43,10 +43,63 @@ pub(crate) const AUTO_VRAM_RESERVE_DEFAULT: usize = 3584 << 20;
 /// covering `16,384` continuous prefill tokens without a single `ctx.sync_compute()` stall).
 pub(crate) const PLE_BATCH_RING_SLOTS: usize = 256;
 
+/// 2 MiB Transparent Huge Page size (`2,097,152 B`, Issue #397; matches Lean `thpPageBytes`).
+pub const THP_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Rounds `len` up to a 2 MiB THP boundary (`round_up_2m(n) >= n && round_up_2m(n) % 2MiB == 0`;
+/// matches Lean `roundUp2M_ge_and_aligned`).
+#[inline]
+pub const fn round_up_2m(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let rem = len % THP_PAGE_BYTES;
+    if rem == 0 {
+        len
+    } else {
+        len + (THP_PAGE_BYTES - rem)
+    }
+}
+
 #[cfg(unix)]
 unsafe extern "C" {
     fn mlock(addr: *const c_void, len: usize) -> core::ffi::c_int;
     fn munlock(addr: *const c_void, len: usize) -> core::ffi::c_int;
+    fn munmap(addr: *mut c_void, len: usize) -> core::ffi::c_int;
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: core::ffi::c_int,
+        flags: core::ffi::c_int,
+        fd: core::ffi::c_int,
+        offset: i64,
+    ) -> *mut c_void;
+    fn madvise(addr: *mut c_void, len: usize, advice: core::ffi::c_int) -> core::ffi::c_int;
+}
+
+#[cfg(target_os = "linux")]
+const PROT_READ_WRITE: core::ffi::c_int = 0x1 | 0x2;
+#[cfg(target_os = "linux")]
+const MAP_PRIVATE_ANON: core::ffi::c_int = 0x02 | 0x20;
+#[cfg(target_os = "linux")]
+const MADV_HUGEPAGE: core::ffi::c_int = 14;
+
+const CU_MEMHOSTREGISTER_PORTABLE: core::ffi::c_uint = 0x01;
+const CU_MEMHOSTREGISTER_DEVICEMAP: core::ffi::c_uint = 0x02;
+
+#[inline]
+fn thp_env_enabled() -> bool {
+    !matches!(
+        std::env::var("LEANSONIC_Q38_ENGRAM_THP")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "off" | "no")
+    )
 }
 
 #[cfg(unix)]
@@ -78,33 +131,214 @@ fn try_munlock(ptr: *const u8, len: usize) {
 #[inline]
 fn try_munlock(_ptr: *const u8, _len: usize) {}
 
-/// Owned host byte slice with best-effort `mlock` unpinning on drop.
-pub(crate) struct LockedBox {
-    bytes: Box<[u8]>,
+/// 2 MiB-aligned anonymous THP-staged host buffer (Issue #397).
+///
+/// Enforces the Lean-verified 4-stage lifecycle (`thp_lifecycle_order_valid`):
+/// `Alloc (2 MiB aligned anonymous mmap)` -> `AdviseHuge (MADV_HUGEPAGE)` ->
+/// `Populate (first-touch copy)` -> `Lock (best-effort mlock + optional CUDA DEVICEMAP)`.
+/// Safely falls back to a standard heap `Box<[u8]>` on non-Linux or if `mmap` fails.
+pub struct ThpAnonBuf {
+    raw_ptr: *mut u8,
+    raw_len: usize,
+    aligned_ptr: *mut u8,
+    aligned_len: usize,
+    data_len: usize,
+    fallback: Option<Box<[u8]>>,
+    thp_advised: bool,
     locked: bool,
+    cuda_ctx: Option<Arc<CudaContextHandle>>,
+    dev_ptr: Option<CUdeviceptr>,
 }
 
-impl LockedBox {
-    fn from_slice(src: &[u8]) -> Self {
-        let bytes: Box<[u8]> = src.into();
-        let locked = try_mlock(bytes.as_ptr(), bytes.len());
-        Self { bytes, locked }
+unsafe impl Send for ThpAnonBuf {}
+unsafe impl Sync for ThpAnonBuf {}
+
+impl ThpAnonBuf {
+    /// Stage 1 + Stage 2: Allocates 2 MiB-aligned anonymous memory and applies `MADV_HUGEPAGE`
+    /// BEFORE any page is touched (`thp_lifecycle_order_valid`).
+    pub fn alloc_uninit(data_len: usize) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            if data_len > 0 && thp_env_enabled() {
+                let aligned_len = round_up_2m(data_len);
+                let raw_len = aligned_len + THP_PAGE_BYTES;
+                let raw = unsafe {
+                    mmap(
+                        core::ptr::null_mut(),
+                        raw_len,
+                        PROT_READ_WRITE,
+                        MAP_PRIVATE_ANON,
+                        -1,
+                        0,
+                    )
+                };
+                if !raw.is_null() && raw != (!0usize as *mut c_void) {
+                    let raw_addr = raw as usize;
+                    let aligned_addr = (raw_addr + THP_PAGE_BYTES - 1) & !(THP_PAGE_BYTES - 1);
+                    let aligned_ptr = aligned_addr as *mut u8;
+                    // Stage 2: MADV_HUGEPAGE strictly BEFORE first-touch copy and mlock!
+                    let thp_advised = unsafe {
+                        madvise(aligned_ptr.cast::<c_void>(), aligned_len, MADV_HUGEPAGE) == 0
+                    };
+                    return Self {
+                        raw_ptr: raw.cast::<u8>(),
+                        raw_len,
+                        aligned_ptr,
+                        aligned_len,
+                        data_len,
+                        fallback: None,
+                        thp_advised,
+                        locked: false,
+                        cuda_ctx: None,
+                        dev_ptr: None,
+                    };
+                }
+            }
+        }
+        let mut v = vec![0u8; data_len].into_boxed_slice();
+        let ptr = v.as_mut_ptr();
+        Self {
+            raw_ptr: core::ptr::null_mut(),
+            raw_len: 0,
+            aligned_ptr: ptr,
+            aligned_len: data_len,
+            data_len,
+            fallback: Some(v),
+            thp_advised: false,
+            locked: false,
+            cuda_ctx: None,
+            dev_ptr: None,
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if let Some(ref b) = self.fallback {
+            b
+        } else {
+            unsafe { core::slice::from_raw_parts(self.aligned_ptr, self.data_len) }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.aligned_ptr
+    }
+
+    #[inline]
+    pub fn is_thp_advised(&self) -> bool {
+        self.thp_advised
+    }
+
+    #[inline]
+    pub fn dev_ptr(&self) -> Option<CUdeviceptr> {
+        self.dev_ptr
+    }
+
+    /// Stage 4a: Best-effort `mlock` AFTER first-touch copy (`thp_lifecycle_order_valid`).
+    pub fn lock_pages(&mut self) {
+        if self.data_len > 0 && !self.locked {
+            self.locked = try_mlock(self.aligned_ptr, self.aligned_len.max(self.data_len));
+        }
+    }
+
+    /// Stage 4b: Registers the already-populated THP anonymous region with CUDA `DEVICEMAP`
+    /// so Blackwell kernels read 2 MiB THP host memory directly over PCIe with 512× fewer PTEs.
+    pub fn register_cuda_devicemap(&mut self, ctx: &Arc<CudaContextHandle>) -> Result<(), String> {
+        if self.data_len == 0 {
+            return Err("zero-length THP buffer".into());
+        }
+        let Some(reg_fn) = ctx.api.cuMemHostRegister_v2 else {
+            return Err("cuMemHostRegister_v2 unavailable".into());
+        };
+        let _ = ctx.bind_current();
+        let reg_len = self.aligned_len.max(self.data_len);
+        let rc = unsafe {
+            reg_fn(
+                self.aligned_ptr.cast::<c_void>(),
+                reg_len,
+                CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("cuMemHostRegister_v2 failed (rc={rc})"));
+        }
+        let mut dptr: CUdeviceptr = 0;
+        let rc_dp = unsafe {
+            (ctx.api.cuMemHostGetDevicePointer_v2)(&mut dptr, self.aligned_ptr.cast::<c_void>(), 0)
+        };
+        if rc_dp != 0 {
+            if let Some(unreg_fn) = ctx.api.cuMemHostUnregister {
+                unsafe {
+                    let _ = unreg_fn(self.aligned_ptr.cast::<c_void>());
+                }
+            }
+            return Err(format!("cuMemHostGetDevicePointer_v2 failed (rc={rc_dp})"));
+        }
+        self.cuda_ctx = Some(Arc::clone(ctx));
+        self.dev_ptr = Some(dptr);
+        Ok(())
+    }
+
+    /// Convenience 4-stage builder: `Alloc -> AdviseHuge -> Populate -> Lock`.
+    pub fn from_slice(src: &[u8]) -> Self {
+        let mut buf = Self::alloc_uninit(src.len());
+        if !src.is_empty() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), buf.aligned_ptr, src.len());
+            }
+        }
+        buf.lock_pages();
+        buf
     }
 }
 
-impl Drop for LockedBox {
+impl Drop for ThpAnonBuf {
     fn drop(&mut self) {
+        if let (Some(ctx), Some(_)) = (self.cuda_ctx.as_ref(), self.dev_ptr) {
+            if let Some(unreg_fn) = ctx.api.cuMemHostUnregister {
+                unsafe {
+                    let _ = unreg_fn(self.aligned_ptr.cast::<c_void>());
+                }
+            }
+        }
         if self.locked {
-            try_munlock(self.bytes.as_ptr(), self.bytes.len());
+            try_munlock(self.aligned_ptr, self.aligned_len.max(self.data_len));
+        }
+        #[cfg(unix)]
+        if !self.raw_ptr.is_null() && self.raw_len > 0 {
+            unsafe {
+                let _ = munmap(self.raw_ptr.cast::<c_void>(), self.raw_len);
+            }
         }
     }
 }
 
-/// One Engram tensor plane: file-mapped, owned/locked RAM, CUDA Pinned `DEVICEMAP` RAM, or GPU VRAM.
+/// Owned host byte slice backed by 2 MiB THP anonymous staging + best-effort `mlock`.
+pub(crate) struct LockedBox {
+    inner: ThpAnonBuf,
+}
+
+impl LockedBox {
+    fn from_slice(src: &[u8]) -> Self {
+        Self {
+            inner: ThpAnonBuf::from_slice(src),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.inner.as_slice()
+    }
+}
+
+/// One Engram tensor plane: file-mapped, THP owned/locked RAM, CUDA Pinned `DEVICEMAP` RAM,
+/// THP-staged CUDA Pinned `DEVICEMAP` RAM, or GPU VRAM.
 pub(crate) enum EngramBytes {
     Mapped(MappedTensorRange),
     Owned(LockedBox),
     Pinned(PinnedHostBuf),
+    PinnedThp(ThpAnonBuf),
     Vram {
         dev: DeviceBuf,
         range: MappedTensorRange,
@@ -115,8 +349,9 @@ impl EngramBytes {
     pub(crate) fn get<'a>(&'a self, st: &'a ShardedSafeTensors) -> &'a [u8] {
         match self {
             Self::Mapped(range) | Self::Vram { range, .. } => st.bytes_at(range),
-            Self::Owned(locked) => &locked.bytes,
+            Self::Owned(locked) => locked.as_slice(),
             Self::Pinned(buf) => unsafe { core::slice::from_raw_parts(buf.host_ptr, buf.byte_len) },
+            Self::PinnedThp(buf) => buf.as_slice(),
         }
     }
 
@@ -125,6 +360,7 @@ impl EngramBytes {
         match self {
             Self::Vram { dev, .. } => Some(dev.ptr),
             Self::Pinned(buf) => Some(buf.dev_ptr),
+            Self::PinnedThp(buf) => buf.dev_ptr(),
             Self::Mapped(_) | Self::Owned(_) => None,
         }
     }
@@ -136,7 +372,16 @@ impl EngramBytes {
 
     #[inline]
     pub(crate) fn is_pinned(&self) -> bool {
-        matches!(self, Self::Pinned(_))
+        matches!(self, Self::Pinned(_) | Self::PinnedThp(_))
+    }
+
+    #[inline]
+    pub(crate) fn is_thp_advised(&self) -> bool {
+        match self {
+            Self::PinnedThp(buf) => buf.is_thp_advised(),
+            Self::Owned(locked) => locked.inner.is_thp_advised(),
+            _ => false,
+        }
     }
 
     /// Demotes a VRAM-resident Engram plane into CUDA Pinned `DEVICEMAP` host memory so elastic
@@ -260,9 +505,14 @@ pub(crate) fn make_resident(
     }
 }
 
-/// Copies mapped entries into pre-allocated CUDA `PinnedHostBuf` (`DEVICEMAP`) buffers in parallel
-/// across `threads` workers, applying best-effort `mlock` and gracefully falling back to `Owned`
-/// if `cuMemHostAlloc` hits an OS/driver limit.
+/// Copies mapped entries into 2 MiB THP-staged CUDA `DEVICEMAP` buffers (Issue #397) in parallel
+/// across `threads` workers:
+///   1. `Alloc`: 2 MiB-aligned anonymous `mmap` (`MAP_PRIVATE | MAP_ANONYMOUS`)
+///   2. `AdviseHuge`: `madvise(MADV_HUGEPAGE)` strictly BEFORE first-touch copy
+///   3. `Populate`: parallel copy across `threads` workers (first-touch 2 MiB THP materialization)
+///   4. `Lock`: best-effort `mlock` + `cuMemHostRegister_v2(PORTABLE | DEVICEMAP)`
+///
+/// Gracefully falls back to `PinnedHostBuf::alloc_uninit` or `Owned` if THP / registration fails.
 pub(crate) fn make_pinned(
     ctx: &Arc<CudaContextHandle>,
     st: &ShardedSafeTensors,
@@ -270,6 +520,66 @@ pub(crate) fn make_pinned(
     threads: usize,
 ) {
     let threads = threads.max(1);
+    let use_thp =
+        cfg!(target_os = "linux") && thp_env_enabled() && ctx.api.cuMemHostRegister_v2.is_some();
+
+    if use_thp {
+        let mut thp_jobs: Vec<(usize, usize, MappedTensorRange)> =
+            Vec::with_capacity(entries.len());
+        let mut reg_fallback_indices: Vec<usize> = Vec::new();
+
+        // Stage 1 + Stage 2: Allocate 2 MiB-aligned anonymous buffers + `MADV_HUGEPAGE`
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            let EngramBytes::Mapped(range) = &**entry else {
+                continue;
+            };
+            let range_copy = range.clone();
+            let byte_len = st.bytes_at(&range_copy).len();
+            let buf = ThpAnonBuf::alloc_uninit(byte_len);
+            let addr = buf.as_mut_ptr() as usize;
+            **entry = EngramBytes::PinnedThp(buf);
+            thp_jobs.push((idx, addr, range_copy));
+        }
+
+        // Stage 3: Parallel first-touch copy -> materializes 2 MiB `AnonHugePages`
+        let mut rest = thp_jobs.as_mut_slice();
+        while !rest.is_empty() {
+            let n = threads.min(rest.len());
+            let (batch, tail) = rest.split_at_mut(n);
+            std::thread::scope(|scope| {
+                for job in batch.iter_mut() {
+                    let dst_addr = job.1;
+                    let range_ref = &job.2;
+                    scope.spawn(move || {
+                        let src = st.bytes_at(range_ref);
+                        let dst_ptr = dst_addr as *mut u8;
+                        if !src.is_empty() {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len());
+                            }
+                        }
+                    });
+                }
+            });
+            rest = tail;
+        }
+
+        // Stage 4: Best-effort `mlock` + CUDA `DEVICEMAP` registration
+        for (idx, _, range_copy) in thp_jobs {
+            if let EngramBytes::PinnedThp(ref mut buf) = *entries[idx] {
+                buf.lock_pages();
+                if buf.register_cuda_devicemap(ctx).is_err() {
+                    *entries[idx] = EngramBytes::Mapped(range_copy);
+                    reg_fallback_indices.push(idx);
+                }
+            }
+        }
+
+        if reg_fallback_indices.is_empty() {
+            return;
+        }
+    }
+
     let mut jobs: Vec<(usize, MappedTensorRange)> = Vec::with_capacity(entries.len());
     let mut fallback_indices: Vec<usize> = Vec::new();
 
@@ -1279,5 +1589,29 @@ mod tests {
             .sqrt();
         let cos = dot / (na * nb);
         assert!(cos > 0.94, "expected 2-bit PLE cosine > 0.94, got {cos:.4}");
+    }
+
+    #[test]
+    fn thp_round_up_2m_and_alloc_drop_zero_leak() {
+        assert_eq!(round_up_2m(0), 0);
+        assert_eq!(round_up_2m(1), THP_PAGE_BYTES);
+        assert_eq!(round_up_2m(THP_PAGE_BYTES), THP_PAGE_BYTES);
+        assert_eq!(round_up_2m(THP_PAGE_BYTES + 1), 2 * THP_PAGE_BYTES);
+        for &n in &[1usize, 4096, 123_456, THP_PAGE_BYTES + 777] {
+            let r = round_up_2m(n);
+            assert!(r >= n && r.is_multiple_of(THP_PAGE_BYTES));
+        }
+
+        // Allocate, populate, lock, verify bit-exact contents, and drop repeatedly (0 munmap leak)
+        let payload: Vec<u8> = (0..(3 * 1024 * 1024 + 137))
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        for _ in 0..4 {
+            let buf = ThpAnonBuf::from_slice(&payload);
+            assert_eq!(buf.as_slice(), payload.as_slice());
+            #[cfg(target_os = "linux")]
+            assert_eq!((buf.as_mut_ptr() as usize) % THP_PAGE_BYTES, 0);
+            drop(buf);
+        }
     }
 }
