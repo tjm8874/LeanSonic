@@ -76,7 +76,7 @@ fn print_help() {
         "  leansonic canary --weights <dir> [--short-only] [--long] [--long-only] [--no-spec]"
     );
     println!("  leansonic serve [--weights <dir>] [--spec 0..7|auto] [--effort none|low|high] [--host 127.0.0.1] [--port 8080] [--model inkling-2-mini]");
-    println!("  leansonic quantize-flist --input <bf16_dir> --output <out_dir> [--bpw 2.5|3.0|3.5] [--beam 8] [--max-layers N] [--threads N]");
+    println!("  leansonic quantize-flist --input <bf16_dir> [--base <q38_dir>] --output <out_dir> [--bpw 2.5|3.0|3.5] [--beam 8] [--device auto|cuda|cpu] [--max-layers N] [--threads N]");
     println!(
         "  leansonic info            Print Lean-verified SM120, Hybrid Pool & Offload constants"
     );
@@ -1844,6 +1844,7 @@ fn main() -> ExitCode {
 fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
     use leansonic_core::flist_quant::{
         quantize_inkling2_bf16_to_flist, quantize_qwen38_bf16_to_flist, FlistQuantConfig,
+        FlistQuantDevice,
     };
 
     let mut input: Option<String> = None;
@@ -1898,6 +1899,23 @@ fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
                     .ok_or("missing --threads value")?
                     .parse::<usize>()
                     .map_err(|_| "invalid --threads integer")?;
+            }
+            "--device" => {
+                i += 1;
+                cfg.device = match args
+                    .get(i)
+                    .ok_or("missing --device value (auto|cuda|cpu)")?
+                    .as_str()
+                {
+                    "auto" => FlistQuantDevice::Auto,
+                    "cuda" | "gpu" => FlistQuantDevice::Cuda,
+                    "cpu" => FlistQuantDevice::Cpu,
+                    other => {
+                        return Err(format!(
+                            "invalid --device `{other}` (expected auto, cuda, or cpu)"
+                        ));
+                    }
+                };
             }
             other => return Err(format!("unknown quantize-flist argument `{other}`")),
         }
