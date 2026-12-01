@@ -1006,7 +1006,7 @@ impl Qwen38GpuEngine {
                 let mut low_fp16 = bb.gr_low_fp16_ptr(batch);
                 self.pack_prefill_input_to(stream, low, low_fp16, batch * Q38_HC_LOW, 0, 0)?;
                 self.unpack_weight_slice(stream, up_planes, packed_w, Q38_HC_D, Q38_HC_LOW)?;
-                let mut out_f32 = if batch >= WEIGHT_TILE_MIN_ROWS {
+                let mut out_f32 = if batch >= WEIGHT_TILE_MIN_ROWS && self.flist_fns.is_none() {
                     0u64
                 } else {
                     bb.mixed_ptr(batch)

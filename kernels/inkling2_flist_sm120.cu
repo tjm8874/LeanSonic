@@ -159,6 +159,39 @@ extern "C" __global__ void __launch_bounds__(32, 6) flist_fwht128_quant_i8(
     pdl_trigger();
 }
 
+// Fast branchless 2.5 bpw (`half_bpw == 5`, 2+3 bits/pair = 10 bits/quad, 10 uint32 words =
+// 2 × 5-word 160-bit chunks) and 3.5 bpw (`half_bpw == 7`, 3+4 bits/pair = 14 bits/quad, 14 uint32
+// words = 2 × 7-word 224-bit chunks) step macros. Zero arrays (`ws[]`), `__funnelshift_r` for
+// cross-word extraction -> guaranteed `STACK: 0` on Blackwell `sm_120a`.
+#define FLIST_STEP_BITS_U8(SYM, K_BITS, MASK, SHIFT)                         \
+    do {                                                                     \
+        state = ((state << (K_BITS)) | ((SYM) & (MASK))) & 0xFFFFu;          \
+        const uint32_t _idx = (state * kWeylMult) >> 24;                     \
+        w4 |= (static_cast<uint32_t>(s_lut_u8[_idx]) << (SHIFT));            \
+    } while (0)
+
+#define FLIST_BPW25_QUAD_EMIT(Q10, EMIT_EXPR)                                \
+    do {                                                                     \
+        const uint32_t _q = (Q10);                                           \
+        uint32_t w4 = 0u;                                                    \
+        FLIST_STEP_BITS_U8(_q,      2, 3u,  0);                              \
+        FLIST_STEP_BITS_U8(_q >> 2, 3, 7u,  8);                              \
+        FLIST_STEP_BITS_U8(_q >> 5, 2, 3u, 16);                              \
+        FLIST_STEP_BITS_U8(_q >> 7, 3, 7u, 24);                              \
+        EMIT_EXPR;                                                           \
+    } while (0)
+
+#define FLIST_BPW35_QUAD_EMIT(Q14, EMIT_EXPR)                                \
+    do {                                                                     \
+        const uint32_t _q = (Q14);                                           \
+        uint32_t w4 = 0u;                                                    \
+        FLIST_STEP_BITS_U8(_q,       3,  7u,  0);                            \
+        FLIST_STEP_BITS_U8(_q >> 3,  4, 15u,  8);                            \
+        FLIST_STEP_BITS_U8(_q >> 7,  3,  7u, 16);                            \
+        FLIST_STEP_BITS_U8(_q >> 10, 4, 15u, 24);                            \
+        EMIT_EXPR;                                                           \
+    } while (0)
+
 // Decodes 128 FLIST Weyl golden-angle `INT8` symbols from `grp_words` 32-bit words (`half_bpw * 2`)
 // and computes the exact `s32` `dp4a` dot product against `x_q_grp[0..31]` (`32` packed int32s).
 // Zero `LDG.E.U8`, zero branches on shift, `STACK: 0`.
@@ -167,6 +200,77 @@ __device__ __forceinline__ int32_t flist_decode_dp4a_group128(
     const int32_t* __restrict__ sx_q_grp,    // [32] SMEM packed 4×int8 activations
     const int8_t* __restrict__ s_lut256,     // [256] SMEM canonical Gaussian INT8 LUT
     int32_t half_bpw) {
+    const uint8_t* s_lut_u8 = reinterpret_cast<const uint8_t*>(s_lut256);
+    if (half_bpw == 5) {
+        uint32_t state = 0u;
+        int32_t acc = 0;
+        #define FLIST_DP4A_25(Q10, J_IDX) \
+            FLIST_BPW25_QUAD_EMIT((Q10), acc = __dp4a(static_cast<int32_t>(w4), sx_q_grp[(J_IDX)], acc))
+        #pragma unroll 1
+        for (int c = 0; c < 2; ++c) {
+            const uint32_t* p = grp_codes + c * 5;
+            const int j0 = c * 16;
+            const uint32_t w0 = __ldcs(p + 0);
+            FLIST_DP4A_25(w0,                              j0 +  0);
+            FLIST_DP4A_25(w0 >> 10,                        j0 +  1);
+            FLIST_DP4A_25(w0 >> 20,                        j0 +  2);
+            const uint32_t w1 = __ldcs(p + 1);
+            FLIST_DP4A_25(__funnelshift_r(w0, w1, 30),     j0 +  3);
+            FLIST_DP4A_25(w1 >> 8,                         j0 +  4);
+            FLIST_DP4A_25(w1 >> 18,                        j0 +  5);
+            const uint32_t w2 = __ldcs(p + 2);
+            FLIST_DP4A_25(__funnelshift_r(w1, w2, 28),     j0 +  6);
+            FLIST_DP4A_25(w2 >> 6,                         j0 +  7);
+            FLIST_DP4A_25(w2 >> 16,                        j0 +  8);
+            const uint32_t w3 = __ldcs(p + 3);
+            FLIST_DP4A_25(__funnelshift_r(w2, w3, 26),     j0 +  9);
+            FLIST_DP4A_25(w3 >> 4,                         j0 + 10);
+            FLIST_DP4A_25(w3 >> 14,                        j0 + 11);
+            const uint32_t w4w = __ldcs(p + 4);
+            FLIST_DP4A_25(__funnelshift_r(w3, w4w, 24),    j0 + 12);
+            FLIST_DP4A_25(w4w >> 2,                        j0 + 13);
+            FLIST_DP4A_25(w4w >> 12,                       j0 + 14);
+            FLIST_DP4A_25(w4w >> 22,                       j0 + 15);
+        }
+        #undef FLIST_DP4A_25
+        return acc;
+    }
+    if (half_bpw == 7) {
+        uint32_t state = 0u;
+        int32_t acc = 0;
+        #define FLIST_DP4A_35(Q14, J_IDX) \
+            FLIST_BPW35_QUAD_EMIT((Q14), acc = __dp4a(static_cast<int32_t>(w4), sx_q_grp[(J_IDX)], acc))
+        #pragma unroll 1
+        for (int c = 0; c < 2; ++c) {
+            const uint32_t* p = grp_codes + c * 7;
+            const int j0 = c * 16;
+            const uint32_t w0 = __ldcs(p + 0);
+            FLIST_DP4A_35(w0,                              j0 +  0);
+            FLIST_DP4A_35(w0 >> 14,                        j0 +  1);
+            const uint32_t w1 = __ldcs(p + 1);
+            FLIST_DP4A_35(__funnelshift_r(w0, w1, 28),     j0 +  2);
+            FLIST_DP4A_35(w1 >> 10,                        j0 +  3);
+            const uint32_t w2 = __ldcs(p + 2);
+            FLIST_DP4A_35(__funnelshift_r(w1, w2, 24),     j0 +  4);
+            FLIST_DP4A_35(w2 >> 6,                         j0 +  5);
+            const uint32_t w3 = __ldcs(p + 3);
+            FLIST_DP4A_35(__funnelshift_r(w2, w3, 20),     j0 +  6);
+            FLIST_DP4A_35(w3 >> 2,                         j0 +  7);
+            FLIST_DP4A_35(w3 >> 16,                        j0 +  8);
+            const uint32_t w4w = __ldcs(p + 4);
+            FLIST_DP4A_35(__funnelshift_r(w3, w4w, 30),    j0 +  9);
+            FLIST_DP4A_35(w4w >> 12,                       j0 + 10);
+            const uint32_t w5 = __ldcs(p + 5);
+            FLIST_DP4A_35(__funnelshift_r(w4w, w5, 26),    j0 + 11);
+            FLIST_DP4A_35(w5 >> 8,                         j0 + 12);
+            const uint32_t w6 = __ldcs(p + 6);
+            FLIST_DP4A_35(__funnelshift_r(w5, w6, 22),     j0 + 13);
+            FLIST_DP4A_35(w6 >> 4,                         j0 + 14);
+            FLIST_DP4A_35(w6 >> 18,                        j0 + 15);
+        }
+        #undef FLIST_DP4A_35
+        return acc;
+    }
     const int k_even = half_bpw >> 1;
     const int k_odd = half_bpw - k_even;
     const uint32_t mask_even = (1u << k_even) - 1u;
@@ -304,6 +408,74 @@ __device__ __forceinline__ void flist_decode_to_smem_group128(
             FLIST_STORE_QUAD_U8(w2 >> 20, w2 >> 23, w2 >> 26, w2 >> 29, j0 + 7);
         }
         #undef FLIST_STORE_QUAD_U8
+        return;
+    }
+    if (half_bpw == 5) {
+        uint32_t state = 0u;
+        #define FLIST_SMEM_25(Q10, J_IDX) \
+            FLIST_BPW25_QUAD_EMIT((Q10), dst_u32[(J_IDX)] = w4)
+        #pragma unroll 1
+        for (int c = 0; c < 2; ++c) {
+            const uint32_t* p = grp_codes + c * 5;
+            const uint32_t w0 = __ldcs(p + 0);
+            const uint32_t w1 = __ldcs(p + 1);
+            const uint32_t w2 = __ldcs(p + 2);
+            const uint32_t w3 = __ldcs(p + 3);
+            const uint32_t w4w = __ldcs(p + 4);
+            const int j0 = c * 16;
+            FLIST_SMEM_25(w0,                              j0 +  0);
+            FLIST_SMEM_25(w0 >> 10,                        j0 +  1);
+            FLIST_SMEM_25(w0 >> 20,                        j0 +  2);
+            FLIST_SMEM_25(__funnelshift_r(w0, w1, 30),     j0 +  3);
+            FLIST_SMEM_25(w1 >> 8,                         j0 +  4);
+            FLIST_SMEM_25(w1 >> 18,                        j0 +  5);
+            FLIST_SMEM_25(__funnelshift_r(w1, w2, 28),     j0 +  6);
+            FLIST_SMEM_25(w2 >> 6,                         j0 +  7);
+            FLIST_SMEM_25(w2 >> 16,                        j0 +  8);
+            FLIST_SMEM_25(__funnelshift_r(w2, w3, 26),     j0 +  9);
+            FLIST_SMEM_25(w3 >> 4,                         j0 + 10);
+            FLIST_SMEM_25(w3 >> 14,                        j0 + 11);
+            FLIST_SMEM_25(__funnelshift_r(w3, w4w, 24),    j0 + 12);
+            FLIST_SMEM_25(w4w >> 2,                        j0 + 13);
+            FLIST_SMEM_25(w4w >> 12,                       j0 + 14);
+            FLIST_SMEM_25(w4w >> 22,                       j0 + 15);
+        }
+        #undef FLIST_SMEM_25
+        return;
+    }
+    if (half_bpw == 7) {
+        uint32_t state = 0u;
+        #define FLIST_SMEM_35(Q14, J_IDX) \
+            FLIST_BPW35_QUAD_EMIT((Q14), dst_u32[(J_IDX)] = w4)
+        #pragma unroll 1
+        for (int c = 0; c < 2; ++c) {
+            const uint32_t* p = grp_codes + c * 7;
+            const uint32_t w0 = __ldcs(p + 0);
+            const uint32_t w1 = __ldcs(p + 1);
+            const uint32_t w2 = __ldcs(p + 2);
+            const uint32_t w3 = __ldcs(p + 3);
+            const uint32_t w4w = __ldcs(p + 4);
+            const uint32_t w5 = __ldcs(p + 5);
+            const uint32_t w6 = __ldcs(p + 6);
+            const int j0 = c * 16;
+            FLIST_SMEM_35(w0,                              j0 +  0);
+            FLIST_SMEM_35(w0 >> 14,                        j0 +  1);
+            FLIST_SMEM_35(__funnelshift_r(w0, w1, 28),     j0 +  2);
+            FLIST_SMEM_35(w1 >> 10,                        j0 +  3);
+            FLIST_SMEM_35(__funnelshift_r(w1, w2, 24),     j0 +  4);
+            FLIST_SMEM_35(w2 >> 6,                         j0 +  5);
+            FLIST_SMEM_35(__funnelshift_r(w2, w3, 20),     j0 +  6);
+            FLIST_SMEM_35(w3 >> 2,                         j0 +  7);
+            FLIST_SMEM_35(w3 >> 16,                        j0 +  8);
+            FLIST_SMEM_35(__funnelshift_r(w3, w4w, 30),    j0 +  9);
+            FLIST_SMEM_35(w4w >> 12,                       j0 + 10);
+            FLIST_SMEM_35(__funnelshift_r(w4w, w5, 26),    j0 + 11);
+            FLIST_SMEM_35(w5 >> 8,                         j0 + 12);
+            FLIST_SMEM_35(__funnelshift_r(w5, w6, 22),     j0 + 13);
+            FLIST_SMEM_35(w6 >> 4,                         j0 + 14);
+            FLIST_SMEM_35(w6 >> 18,                        j0 + 15);
+        }
+        #undef FLIST_SMEM_35
         return;
     }
     const int k_even = half_bpw >> 1;
@@ -1007,7 +1179,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_moe_verify_tc_i8(
 // Grid: `(ceil(rows / rows_per_cta), top_k, B)`, Block: `320` (10 warps).
 // `n_groups == 20` (`w13`, `rows = 1280`): `16` rows/CTA (`Grid.x = 80`).
 // `n_groups == 5`  (`w2`,  `rows = 2560`): `64` rows/CTA (`Grid.x = 40`).
-extern "C" __global__ void __launch_bounds__(320, 4) flist_q38_moe_gemv_i8_dp4a(
+extern "C" __global__ void __launch_bounds__(320, 3) flist_q38_moe_gemv_i8_dp4a(
     const uint32_t* __restrict__ all_codes_u32,
     const uint64_t* __restrict__ expert_offsets,
     const uint32_t* __restrict__ expert_half_bpw,
