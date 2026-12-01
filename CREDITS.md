@@ -93,6 +93,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - harmonic-mean multi-slot speculative draft allocation (`PR #1393`, MIT License — Issue `#367`):
     maximizing harmonic mean throughput `C / (T_step(M) * ∑ 1/e_i(k_i))` to prevent slow-stream
     starvation in heterogeneous code+prose batches while remaining equivalent to solo at `C = 1`
+  - CUDA 13 `ptxas` `cp.async.L2::cache_hint` odd Uniform Register (`desc[UR1]`) mis-allocation
+    hazard (`PR #1438`, MIT License — Issue `#378`): preventing `CUDA_ERROR_ILLEGAL_INSTRUCTION`
+    (`715`) on Hopper/Blackwell (`sm_90+`) by eliding `L2::cache_hint` on `cp.async` and adding
+    static SASS odd-UR verification
 
 ## Issue #334 (Hadamard NVFP4 KV & Multi-Turn Sticky Slots)
 
