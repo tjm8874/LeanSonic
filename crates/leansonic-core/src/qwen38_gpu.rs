@@ -7802,19 +7802,52 @@ impl Qwen38GpuEngine {
         let b_u32 = b_count as u32;
         let mut bc = b_count as i32;
 
-        // 1. Shared expert -> unweighted `mout [B, 2560]` + `swts[b, 10]`
+        // 1. Shared expert -> unweighted `mout [B, 2560]` + `swts[b, 10]`.
+        // For `B <= Q38_MAX_VERIFY_BATCH`, fork onto `sh_stream` so Shared Expert overlaps
+        // completely with Routed MoE (`fwht + w13 + swiglu + w2`) inside CUDA Graphs (`0-ULP`).
+        let sh_fork_handles = if b_count <= Q38_MAX_VERIFY_BATCH {
+            self.flist_scratch
+                .borrow()
+                .as_ref()
+                .map(|sc| (sc.aux_stream, sc.ev_fork, sc.ev_join))
+        } else {
+            None
+        };
         if b_count <= Q38_MAX_VERIFY_BATCH {
-            self.launch_dense_projection(stream, &layer.sh_gu_gate, mx, sh_gu_b1, b_count)?;
+            let sh_stream = if let Some((sh_s, fork_ev, _)) = sh_fork_handles {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(fork_ev, stream),
+                        "cuEventRecord(flist_sh_batch_fork)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuStreamWaitEvent)(sh_s, fork_ev, 0),
+                        "cuStreamWaitEvent(flist_sh_batch_fork)",
+                    )?;
+                }
+                sh_s
+            } else {
+                stream
+            };
+            self.launch_dense_projection(sh_stream, &layer.sh_gu_gate, mx, sh_gu_b1, b_count)?;
             let mut p_sh = kargs![sh_gu_b1, sh_act_b1, swts];
             self.launch_kern(
-                stream,
+                sh_stream,
                 f.q38_sh_swiglu_f32,
                 (3, b_u32),
                 256,
                 &mut p_sh,
                 "flist_q38_sh_swiglu_f32",
             )?;
-            self.launch_dense_projection(stream, &layer.sh_down, sh_act_b1, mout, b_count)?;
+            self.launch_dense_projection(sh_stream, &layer.sh_down, sh_act_b1, mout, b_count)?;
+            if let Some((sh_s, _, join_ev)) = sh_fork_handles {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(join_ev, sh_s),
+                        "cuEventRecord(flist_sh_batch_join)",
+                    )?;
+                }
+            }
         } else {
             let (sh_gu_w, sh_gu_sc, sh_gu_bi) = layer.sh_gu_gate.planes();
             let (sh_dw, sh_dsc, sh_dbi) = layer.sh_down.planes();
@@ -7942,7 +7975,7 @@ impl Qwen38GpuEngine {
         let gemv_max_b: usize = std::env::var("LEANSONIC_FLIST_GEMV_MAX_B")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(6);
+            .unwrap_or(Q38_MAX_VERIFY_BATCH);
         if b_count <= gemv_max_b {
             let mut p_w13 = kargs![
                 w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, sids, x_q, x_sc, r1280, ng20, tk10,
@@ -8081,6 +8114,16 @@ impl Qwen38GpuEngine {
                 &mut p_w2,
                 "flist_q38_moe_grouped_tc_w2",
             )?;
+        }
+
+        // Join parallel Shared Expert stream before `flist_q38_moe_weighted_add` reads `mout` & `swts[b, 10]`.
+        if let Some((_, _, join_ev)) = sh_fork_handles {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuStreamWaitEvent)(stream, join_ev, 0),
+                    "cuStreamWaitEvent(flist_sh_batch_join)",
+                )?;
+            }
         }
 
         // 4. Weighted combine: `mout = mout * swts[b, 10] + sum_{k=0..9} swts[b, k] * down_out[b, k]`

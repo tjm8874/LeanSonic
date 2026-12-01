@@ -214,6 +214,11 @@ pub struct ParametricTimeModel {
     pub t_draft: f64,
     pub t_verify: f64,
     pub obs_count: u64,
+    /// Per-width (`B = 1..=9`) empirical verify-time EWMA (excluding extra MTP draft steps),
+    /// blended smoothly with the parametric prior so non-linear verify slopes (e.g. `Z24`'s
+    /// cheap `B=2->3` vs steep `B=1->2`) never trap `DraftPolicy` at `B = 2`.
+    width_verify_ewma: [f64; 9],
+    width_verify_cnt: [u32; 9],
 }
 
 impl Default for ParametricTimeModel {
@@ -223,18 +228,41 @@ impl Default for ParametricTimeModel {
             t_draft: 0.6,
             t_verify: 2.2,
             obs_count: 0,
+            width_verify_ewma: [0.0; 9],
+            width_verify_cnt: [0; 9],
         }
     }
 }
 
 impl ParametricTimeModel {
-    /// Strictly increasing Blackwell verify-width shape curve (`B = 1..=9`):
-    /// flatter at `B = 2..4` (L2/register resident) and steeper at `B = 5..9`.
-    const PHI_TABLE: [f64; 9] = [0.0, 0.35, 0.85, 1.25, 2.0, 3.0, 4.0, 5.1, 6.2];
+    /// Strictly increasing Blackwell `sm_120a` verify-width shape curve (`B = 1..=9`),
+    /// calibrated to measured `q38_q4_gemm_b9_hw` + `dp4a`/`CSR` verify times (`B = 6..8`
+    /// amortize weight reads and stay sub-linear rather than doubling at `B = 8`).
+    const PHI_TABLE: [f64; 9] = [0.0, 0.35, 0.80, 1.25, 1.72, 2.12, 2.48, 2.80, 3.15];
 
     #[inline]
     pub fn phi(b: usize) -> f64 {
         Self::PHI_TABLE[b.clamp(1, 9) - 1]
+    }
+
+    #[inline]
+    fn predict_verify_only(&self, b: usize) -> f64 {
+        let b = b.clamp(1, 9);
+        let prior = (self.t_base + Self::phi(b) * self.t_verify).max(0.25);
+        let cnt = self.width_verify_cnt[b - 1];
+        let blended = if cnt == 0 {
+            prior
+        } else {
+            let emp = self.width_verify_ewma[b - 1].clamp(prior * 0.75, prior * 1.25);
+            let w = (cnt as f64) / (cnt as f64 + 3.0);
+            (1.0 - w) * prior + w * emp
+        };
+        if b == 1 {
+            blended.max(0.25)
+        } else {
+            let prev = self.predict_verify_only(b - 1);
+            blended.max(prev + 0.05)
+        }
     }
 
     #[inline]
@@ -244,7 +272,7 @@ impl ParametricTimeModel {
         // beyond the first pay `t_draft` each (`mtp_drafts.saturating_sub(1)`). Copied suffix
         // tokens pay zero drafter steps.
         let d_mtp = mtp_drafts.saturating_sub(1) as f64;
-        (self.t_base + d_mtp * self.t_draft + Self::phi(b) * self.t_verify).max(0.25)
+        (self.predict_verify_only(b) + d_mtp * self.t_draft).max(0.25)
     }
 
     #[inline]
@@ -292,6 +320,19 @@ impl ParametricTimeModel {
         self.t_draft = (self.t_draft + step * d_mtp).clamp(0.05, 50.0);
         self.t_verify = (self.t_verify + step * phi).clamp(0.05, 200.0);
         self.obs_count = self.obs_count.saturating_add(1);
+
+        // Update per-width empirical verify-time EWMA (Huber-clamped to reject cold spikes).
+        let v_obs = (ms - d_mtp * self.t_draft).max(0.25);
+        let idx = b - 1;
+        if self.width_verify_cnt[idx] == 0 {
+            self.width_verify_ewma[idx] = v_obs;
+            self.width_verify_cnt[idx] = 1;
+        } else {
+            let cur = self.width_verify_ewma[idx];
+            let clamped = v_obs.clamp(cur * 0.5, cur * 1.6);
+            self.width_verify_ewma[idx] = 0.75 * cur + 0.25 * clamped;
+            self.width_verify_cnt[idx] = self.width_verify_cnt[idx].saturating_add(1);
+        }
     }
 
     pub fn observe(&mut self, source: usize, b: usize, ms: f64) {
@@ -373,7 +414,7 @@ impl DraftPolicy {
                 .collect(),
             mtp_conf,
             mtp_first: 0.7,
-            suffix_accept: [0.55, 0.7, 0.85, 0.92],
+            suffix_accept: [0.60, 0.75, 0.88, 0.94],
             time_model: ParametricTimeModel::default(),
             cycles_seen: 0,
             last_probe_cycle: 0,
