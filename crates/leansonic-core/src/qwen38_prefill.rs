@@ -47,6 +47,7 @@ impl PrefillWorkspace {
         rows: usize,
         stride: usize,
         host: bool,
+        has_spilled: bool,
     ) -> Result<Self, String> {
         let tiers = [
             (4096usize, 2048usize),
@@ -72,7 +73,15 @@ impl PrefillWorkspace {
                 continue;
             }
             prev = pair;
-            match Qwen38BatchBuffers::alloc_wide(ctx, stride, rows, pair.0, pair.1, host) {
+            match Qwen38BatchBuffers::alloc_wide(
+                ctx,
+                stride,
+                rows,
+                pair.0,
+                pair.1,
+                host,
+                has_spilled,
+            ) {
                 Ok(bb) => {
                     batch_opt = Some(bb);
                     break;
@@ -635,8 +644,15 @@ impl Qwen38GpuEngine {
         if free_vram < (520 << 20) && self.prefill_graph.is_some() {
             self.prefill_graph = None;
         }
+        let has_spilled = self.mixed_expert_layers > 0 || self.pinned_expert_layers > 0;
         while rows >= min_wide {
-            match PrefillWorkspace::alloc(&self.ctx, rows, stride, self.engram_gpu.is_none()) {
+            match PrefillWorkspace::alloc(
+                &self.ctx,
+                rows,
+                stride,
+                self.engram_gpu.is_none(),
+                has_spilled,
+            ) {
                 Ok(w) => {
                     self.wide_prefill = Some(w);
                     return Ok(rows);

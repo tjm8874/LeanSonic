@@ -1235,6 +1235,7 @@ impl Qwen38BatchBuffers {
         gdn_sc_req: usize,
         sc_req: usize,
         _host_ple: bool,
+        has_spilled: bool,
     ) -> Result<Self, String> {
         let align256 = |n: usize| (n + 255) & !255;
         let weight_tile_reserve = 45 * 1024 * 1024;
@@ -1287,7 +1288,7 @@ impl Qwen38BatchBuffers {
             align256(b * Q38_TOP_K * Q38_MOE_FF * 2) + align256(b * Q38_TOP_K * dpart_cols * 2);
         let moe_shared_work =
             align256(b * 1_281 * 4) + align256(b * Q38_MOE_FF * 2) + weight_tile_reserve;
-        let hybrid_ring_work = if b <= 2048 {
+        let hybrid_ring_work = if has_spilled && b <= 2048 {
             let ring_k = if b <= 1024 { 4 } else { 2 };
             align256(b * Q38_D)
                 + align256(b * (Q38_D / 32) * 4) * 2
@@ -3320,10 +3321,17 @@ impl Qwen38GpuEngine {
         // so transient prefill workspace never triggers unnecessary MoE layer demotion!
         self.wide_prefill = None;
 
-        let mut new_cap = self.kv_cap.max(4096);
-        while new_cap < needed_tokens {
-            new_cap = (new_cap * 2).min(self.max_ctx);
-        }
+        let new_cap = if needed_tokens <= 16_384 {
+            let mut c = self.kv_cap.max(4096);
+            while c < needed_tokens {
+                c = (c * 2).min(self.max_ctx);
+            }
+            c
+        } else {
+            // Above 16K, grow in 4,096-token increments (+84 MiB) instead of doubling 16K -> 32K
+            // (+336 MiB), avoiding unnecessary 1.4 GiB MoE layer eviction during 16K -> 2K decode (#406).
+            ((needed_tokens + 2_047).next_multiple_of(4_096)).min(self.max_ctx)
+        };
         let delta_tokens = new_cap.saturating_sub(self.kv_cap);
         // 12 QSA layers: Group-32 Affine INT8 (`576 B` K + `576 B` V + `512 B` idx_raw + `128 B` idx_blk
         // = `21,504 B/tok`) vs FP16 (`32,256 B/tok`).
@@ -7828,7 +7836,7 @@ impl Qwen38GpuEngine {
         self.launch_kern(
             stream,
             f.q38_moe_weighted_add,
-            (10, 1),
+            (3, 1),
             256,
             &mut p_cmb,
             "flist_q38_moe_weighted_add",
@@ -8189,7 +8197,7 @@ impl Qwen38GpuEngine {
         self.launch_kern(
             stream,
             f.q38_moe_weighted_add,
-            (10, b_u32),
+            (3, b_u32),
             256,
             &mut p_cmb,
             "flist_q38_moe_weighted_add",

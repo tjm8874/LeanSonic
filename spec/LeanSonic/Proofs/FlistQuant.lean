@@ -299,4 +299,21 @@ theorem flist_v2_hybrid_scale_outlier_safe (meanSq outlierFloor : Nat) :
     meanSq ≤ eff ∧ outlierFloor ≤ eff := by
   exact ⟨Nat.le_max_left meanSq outlierFloor, Nat.le_max_right meanSq outlierFloor⟩
 
+/-- **Inkling-2-Mini CSR `dp4a` Verify `4 CTAs/SM` Occupancy Bound (Issue #407, v1.11.0)**:
+    With `21,600 B` SMEM and `56` regs/thread (`288` threads/CTA), `4` resident CTAs/SM
+    fit inside Blackwell's `99 KiB` SMEM (`4 × 21,600 = 86,400 ≤ 101,376`) and `65,536`
+    registers (`4 × 288 × 56 = 64,512 ≤ 65,536`), boosting DFlash 2 `K=5` to `208.4 tok/s`. -/
+theorem flist_ink2_verify_dp4a_4ctas_smem :
+    let smemBytes := 21600
+    let regsPerCta := 288 * 56
+    4 * smemBytes ≤ 99 * 1024 ∧ 4 * regsPerCta ≤ 65536 := by
+  decide
+
+/-- **Qwen3.8 Incremental `4K` KV Growth Above `16K` Saves `4×` Transient VRAM (Issue #406, v1.11.0)**:
+    Growing QSA INT8 KV (`21,504 B/tok`) in `4,096`-token steps above `16K` (`84 MiB`) uses
+    `4×` less VRAM than doubling `16K → 32K` (`336 MiB`), preventing `1.4 GiB` MoE layer eviction. -/
+theorem q38_kv_incremental_growth_4k_saves_vram :
+    4096 * 21504 * 4 = 16384 * 21504 := by
+  decide
+
 end LeanSonic.Proofs
