@@ -2,7 +2,7 @@
 
 > [English Guide](./FLIST_QUANTIZATION.md)
 
-**FLIST (`flist_v1`)** は、`FWHT-128` × LDLQ × 16-bit Open-Start Weyl 黄金角 (`0x61C88647u`) `INT8` コードブック格子 × グループシフタ（`span <= 3`、Lean 4 にて `s32` オーバーフロー不在を証明済み）およびエキスパート単位 `0.5 bpw` 混合ビット配分に基づく、LeanSonic 独自のデータフリー・決定論的 MoE 量子化形式です。
+**FLIST (`flist_v1` / `flist_v2`)** は、`FWHT-128` × LDLQ × 16-bit Open-Start Weyl 黄金角 (`0x61C88647u`) `INT8` コードブック格子 × Lean 4 にて `s32` オーバーフロー不在を証明済みの 128 要素グループスケーリング（`flist_v1` の 2-bit `shift2` または `flist_v2` の連続 `u8 ∈ 1..255`、ロード時自動判別）およびエキスパート単位 `0.5 bpw` 混合ビット配分に基づく、LeanSonic 独自のデータフリー・決定論的 MoE 量子化形式です。
 
 キャリブレーションデータ不要・外部クレートゼロで動作し、CPU バックエンドと **ビット完全一致 (`SHA-256` 同一)** の CUDA GPU バックエンド（`--device cuda`）に対応しています。
 
@@ -10,12 +10,13 @@
 
 ## 1. 推奨プロファイル一覧
 
-| モデル | 目標 BPW | Pack 容量 | MoE VRAM | 推奨 GPU | 特徴 |
-|---|---:|---:|---:|---|---|
-| **Inkling-2-Mini** | `3.0` | `13 GiB` | `8.65 GiB` | 16 GB VRAM (`RTX 5070 Ti` / `5060 Ti`) | Solo `11.27 GiB` / DFlash 2 込み `12.58 GiB`、`24/24` Zero-Spill |
-| **Inkling-2-Mini（ループ対応）** | **`3.5`** | **`15 GiB`** | `10.07 GiB` | **16 GB VRAM (`RTX 5070 Ti`)** | **4 回ループ層 `L8..15` を `4.0 bpw` 重点配分**・1 回通過層 `>= 3.0 bpw` 下限保証。Mean KLD `-18.1%`・Max KLD `-65.3%`・Top-1 `87.75%`、**DFlash 2 込み `14.01 GiB`（Spill `0`）** |
-| **Qwen3.8-Flash-Next** | `3.0` | `76 GiB` | `42.80 GiB` | 48–72 GB VRAM + 64 GB RAM | U 字配分 `[2.5, 3.5] bpw`、Engram 100% HostPinned RAM |
-| **Qwen3.8-Flash-Next** | **`3.5`** | **`83 GiB`** | `49.83 GiB` | **72 GB VRAM (`RTX PRO 5000`) + 64 GB RAM** | U 字配分 `[3.0, 4.0] bpw`（`L0..3`/`L42..47` を `4.0 bpw` 保護）、Top-1 **`87.50%`**（`IQ3_S` とタイ）、Weight + MTP 全量 VRAM・Engram 100% HostPinned RAM |
+| モデル | 目標 BPW | スケール | Pack 容量 | MoE VRAM | 推奨 GPU | 特徴 |
+|---|---:|---|---:|---:|---|---|
+| **Inkling-2-Mini** | `3.0` | `shift2` | `13 GiB` | `8.65 GiB` | 16 GB VRAM (`RTX 5070 Ti` / `5060 Ti`) | Solo `11.27 GiB` / DFlash 2 込み `12.58 GiB`、`24/24` Zero-Spill |
+| **Inkling-2-Mini（ループ対応）** | `3.5` | `shift2` | `15 GiB` | `10.07 GiB` | **16 GB VRAM (`RTX 5070 Ti`)** | 4 回ループ層 `L8..15` を `4.0 bpw` 重点配分・1 回通過層 `>= 3.0 bpw`。Mean KLD `0.1002`・Max KLD `1.858`・Top-1 `87.75%`、DFlash 2 込み `14.01 GiB`（Spill `0`） |
+| **Inkling-2-Mini（32 GB 高品質）** | **`4.0`** | **`u8` (`flist_v2`)** | **`16 GiB`** | `11.62 GiB` | **32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`)** | **全エキスパート 100% `4.0 bpw` + 連続 `u8` グループスケール**（`SNR 20.86 dB`）。Mean KLD **`0.0910`**・Max KLD **`1.462`**・Top-1 **`88.14%`**、`RTX PRO 4500 32GB` で **Solo `161.5 tok/s`**（Solo `14.65 GiB` / DFlash 2 込み `15.49 GiB`、128K KV 用に `~16 GiB` 空き） |
+| **Qwen3.8-Flash-Next** | `3.0` | `shift2` | `76 GiB` | `42.80 GiB` | 48–72 GB VRAM + 64 GB RAM | U 字配分 `[2.5, 3.5] bpw`、Engram 100% HostPinned RAM |
+| **Qwen3.8-Flash-Next** | **`3.5`** | **`shift2`** | **`83 GiB`** | `49.83 GiB` | **72 GB VRAM (`RTX PRO 5000`) + 64 GB RAM** | U 字配分 `[3.0, 4.0] bpw`（`L0..3`/`L42..47` を `4.0 bpw` 保護）、Top-1 **`87.50%`**、**`279.8 tok/s`**（`16K→2K`）、Weight + MTP 全量 VRAM・Engram 100% HostPinned RAM |
 
 ---
 
@@ -27,15 +28,22 @@
 # 1. 未量子化 BF16 モデルを取得
 hf download orcarouter/Inkling-2-Mini-abliterated --local-dir ./Inkling-2-Mini-BF16
 
-# 2. 推奨（16 GB VRAM 収容・最高品質）：ループ対応 FLIST 3.50 bpw
+# 2. 推奨（32 GB VRAM 高品質）：FLIST-v2 4.0 bpw + 連続 u8 グループスケール
+#    - 全エキスパート 100% 4.0 bpw、SNR 20.86 dB、Mean KLD 0.0910、Max KLD 1.462、Top-1 88.14%
+#    - CUDA GPU (`--device cuda`) で約 8.2 分、RTX PRO 4500 32GB で Solo 161.5 tok/s
+leansonic quantize-flist \
+  --input  ./Inkling-2-Mini-BF16 \
+  --output ./inkling2-flist-v2-4.0bpw \
+  --bpw 4.0 --scale-mode u8 --beam 8 --device cuda
+
+# 2b. 推奨（16 GB VRAM 収容）：ループ対応 FLIST 3.50 bpw
 #    - 4 回ループする中間層 (L8..15) に 1.60× 重点配分 -> 4.0 bpw
 #    - 入出力境界層 (L0, L23) に 1.25× 保護
 #    - 1 回通過層 (L1..7, L16..22) は >= 3.0 bpw 下限保証（2.5 bpw 外れ値を排除）
-#    - CUDA GPU (`--device cuda`) で約 9.5 分、CPU と SHA-256 ビット完全一致
 leansonic quantize-flist \
   --input  ./Inkling-2-Mini-BF16 \
   --output ./inkling2-flist-loop350 \
-  --bpw 3.5 --beam 8 --device cuda
+  --bpw 3.5 --scale-mode shift2 --beam 8 --device cuda
 
 # 2b. 軽量版（3.0 bpw、13 GiB パック）
 leansonic quantize-flist \
@@ -84,7 +92,8 @@ leansonic quantize-flist \
   --input  <bf16_dir> \
   [--base  <q38_q4_base_dir>] \
   --output <out_dir> \
-  [--bpw   2.5|3.0|3.25|3.5] \
+  [--bpw   2.5|3.0|3.25|3.5|4.0] \
+  [--scale-mode u8|shift2] \
   [--beam  8] \
   [--device auto|cuda|cpu] \
   [--max-layers N] \

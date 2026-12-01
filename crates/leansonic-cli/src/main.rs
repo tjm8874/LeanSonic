@@ -76,7 +76,7 @@ fn print_help() {
         "  leansonic canary --weights <dir> [--short-only] [--long] [--long-only] [--no-spec]"
     );
     println!("  leansonic serve [--weights <dir>] [--spec 0..7|auto] [--effort none|low|high] [--host 127.0.0.1] [--port 8080] [--model inkling-2-mini]");
-    println!("  leansonic quantize-flist --input <bf16_dir> [--base <q38_dir>] --output <out_dir> [--bpw 2.5|3.0|3.5] [--beam 8] [--device auto|cuda|cpu] [--max-layers N] [--threads N]");
+    println!("  leansonic quantize-flist --input <bf16_dir> [--base <q38_dir>] --output <out_dir> [--bpw 2.5|3.0|3.5|4.0] [--scale-mode u8|shift2] [--beam 8] [--device auto|cuda|cpu] [--max-layers N] [--threads N]");
     println!(
         "  leansonic info            Print Lean-verified SM120, Hybrid Pool & Offload constants"
     );
@@ -1917,6 +1917,22 @@ fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
                     }
                 };
             }
+            "--scale-mode" => {
+                i += 1;
+                cfg.u8_group_scales = match args
+                    .get(i)
+                    .ok_or("missing --scale-mode value (u8|shift2)")?
+                    .as_str()
+                {
+                    "u8" | "v2" => true,
+                    "shift2" | "v1" => false,
+                    other => {
+                        return Err(format!(
+                            "invalid --scale-mode `{other}` (expected u8 or shift2)"
+                        ));
+                    }
+                };
+            }
             other => return Err(format!("unknown quantize-flist argument `{other}`")),
         }
         i += 1;
@@ -1934,8 +1950,14 @@ fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
     } else {
         quantize_inkling2_bf16_to_flist(Path::new(&in_dir), Path::new(&out_dir), &cfg)?
     };
+    let fmt_tag = if cfg.u8_group_scales {
+        "flist_v2"
+    } else {
+        "flist_v1"
+    };
     println!(
-        "{{\"format\":\"flist_v1\",\"layers\":{},\"avg_bpw\":{:.4},\"moe_gib\":{:.3},\"snr_db\":{:.3},\"sha256\":\"{}\",\"elapsed_s\":{:.2}}}",
+        "{{\"format\":\"{}\",\"layers\":{},\"avg_bpw\":{:.4},\"moe_gib\":{:.3},\"snr_db\":{:.3},\"sha256\":\"{}\",\"elapsed_s\":{:.2}}}",
+        fmt_tag,
         report.layers_quantized,
         report.avg_bpw,
         report.total_moe_bytes as f64 / (1024.0 * 1024.0 * 1024.0),

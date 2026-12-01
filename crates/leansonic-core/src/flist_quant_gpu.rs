@@ -154,6 +154,18 @@ impl FlistGpuQuantizer {
         half_bpw: u8,
         beam_width: usize,
     ) -> Result<FlistMatrixQuantOut, String> {
+        self.quantize_bf16_matrix_with_scale_mode(bf16_mat, rows, cols, half_bpw, beam_width, false)
+    }
+
+    pub fn quantize_bf16_matrix_with_scale_mode(
+        &self,
+        bf16_mat: &[u16],
+        rows: usize,
+        cols: usize,
+        half_bpw: u8,
+        beam_width: usize,
+        u8_group_scales: bool,
+    ) -> Result<FlistMatrixQuantOut, String> {
         if rows == 0 || cols == 0 || !cols.is_multiple_of(FLIST_BLOCK) {
             return Err(format!("invalid FLIST matrix shape [{rows}, {cols}]"));
         }
@@ -200,7 +212,11 @@ impl FlistGpuQuantizer {
 
         let mut p_bf16 = sc.d_bf16.ptr;
         let mut p_rows = rows as i32;
-        let mut p_ng = n_groups as i32;
+        let mut p_ng = if u8_group_scales {
+            -(n_groups as i32)
+        } else {
+            n_groups as i32
+        };
         let mut p_fwht = sc.d_fwht.ptr;
         let mut p_gmax = sc.d_gmax.ptr;
         let mut p_energy = sc.d_energy.ptr;
@@ -259,42 +275,82 @@ impl FlistGpuQuantizer {
         let mut h_shifts_u32 = vec![0u32; total_groups];
         let mut h_eff_scales = vec![0.0f32; total_groups];
         let mut h_inv_effs = vec![0.0f32; total_groups];
-        let shift_bytes_per_row = n_groups.div_ceil(4);
+        let shift_bytes_per_row = if u8_group_scales {
+            n_groups
+        } else {
+            n_groups.div_ceil(4)
+        };
         let mut shifts_packed = Vec::with_capacity(rows * shift_bytes_per_row);
         let mut row_shifts_u8 = vec![0u8; n_groups];
 
+        let lut = crate::flist_quant::build_flist_gauss_i8_lut();
+        let lut_rms =
+            (lut.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / 256.0).sqrt() as f32;
+
         for r in 0..rows {
             let g_slice = &h_gmax[r * n_groups..(r + 1) * n_groups];
-            let row_amax = g_slice.iter().copied().fold(0.0f32, f32::max);
-            let rsc = if row_amax > 1e-12 {
-                row_amax / (127.0 * 8.0)
+            if u8_group_scales {
+                let mut g_rms = vec![0.0f32; n_groups];
+                let mut row_max_rms = 0.0f32;
+                for g in 0..n_groups {
+                    let rms = (g_slice[g].max(0.0) as f64).sqrt() as f32;
+                    g_rms[g] = rms;
+                    if rms > row_max_rms {
+                        row_max_rms = rms;
+                    }
+                }
+                let rsc = if row_max_rms > 1e-12 {
+                    row_max_rms / (lut_rms * 255.0)
+                } else {
+                    1e-10
+                };
+                row_scales[r] = rsc;
+                for g in 0..n_groups {
+                    let ratio = if row_max_rms > 1e-20 {
+                        255.0 * (g_rms[g] / row_max_rms)
+                    } else {
+                        1.0
+                    };
+                    let q_g = (ratio.round() as i32).clamp(1, 255) as u8;
+                    row_shifts_u8[g] = q_g;
+                    let gid = r * n_groups + g;
+                    h_shifts_u32[gid] = q_g as u32;
+                    let eff = rsc * (q_g as f32);
+                    h_eff_scales[gid] = eff;
+                    h_inv_effs[gid] = if eff > 1e-20 { 1.0f32 / eff } else { 0.0f32 };
+                }
             } else {
-                1e-8
-            };
-            row_scales[r] = rsc;
-            for g in 0..n_groups {
-                let ratio = if rsc > 1e-20 {
-                    g_slice[g] / (127.0 * rsc)
+                let row_amax = g_slice.iter().copied().fold(0.0f32, f32::max);
+                let rsc = if row_amax > 1e-12 {
+                    row_amax / (127.0 * 8.0)
                 } else {
-                    0.0
+                    1e-8
                 };
-                let sh: u8 = if ratio <= 1.0 {
-                    0
-                } else if ratio <= 2.0 {
-                    1
-                } else if ratio <= 4.0 {
-                    2
-                } else {
-                    3
-                };
-                row_shifts_u8[g] = sh;
-                let gid = r * n_groups + g;
-                h_shifts_u32[gid] = sh as u32;
-                let eff = rsc * ((1u32 << sh) as f32);
-                h_eff_scales[gid] = eff;
-                h_inv_effs[gid] = if eff > 1e-20 { 1.0f32 / eff } else { 0.0f32 };
+                row_scales[r] = rsc;
+                for g in 0..n_groups {
+                    let ratio = if rsc > 1e-20 {
+                        g_slice[g] / (127.0 * rsc)
+                    } else {
+                        0.0
+                    };
+                    let sh: u8 = if ratio <= 1.0 {
+                        0
+                    } else if ratio <= 2.0 {
+                        1
+                    } else if ratio <= 4.0 {
+                        2
+                    } else {
+                        3
+                    };
+                    row_shifts_u8[g] = sh;
+                    let gid = r * n_groups + g;
+                    h_shifts_u32[gid] = 1u32 << sh;
+                    let eff = rsc * ((1u32 << sh) as f32);
+                    h_eff_scales[gid] = eff;
+                    h_inv_effs[gid] = if eff > 1e-20 { 1.0f32 / eff } else { 0.0f32 };
+                }
+                shifts_packed.extend_from_slice(&pack_shifts_2bit(&row_shifts_u8));
             }
-            shifts_packed.extend_from_slice(&pack_shifts_2bit(&row_shifts_u8));
         }
 
         let shifts_bytes: &[u8] =
@@ -425,24 +481,135 @@ impl FlistGpuQuantizer {
 
         // Pass 1 -> CD Step 0 scale update
         let (rn1, rd1, _) = launch_pass(&h_eff_scales, &h_inv_effs)?;
-        for r in 0..rows {
-            if rd1[r] > 1e-20 && rn1[r] > 0.0 {
-                row_scales[r] = (rn1[r] / rd1[r]) as f32;
+        if u8_group_scales {
+            let mut h_gn = vec![0.0f64; total_groups];
+            let mut h_gd = vec![0.0f64; total_groups];
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        h_gn.as_mut_ptr().cast(),
+                        sc.d_g_num.ptr,
+                        total_groups * 8,
+                    ),
+                    "DtoH(g_num)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        h_gd.as_mut_ptr().cast(),
+                        sc.d_g_den.ptr,
+                        total_groups * 8,
+                    ),
+                    "DtoH(g_den)",
+                )?;
             }
-            let rsc = row_scales[r];
-            for g in 0..n_groups {
-                let gid = r * n_groups + g;
-                let eff = rsc * ((1u32 << h_shifts_u32[gid]) as f32);
-                h_eff_scales[gid] = eff;
-                h_inv_effs[gid] = if eff > 1e-20 { 1.0f32 / eff } else { 0.0f32 };
+            let mut eff_opt = vec![0.0f64; n_groups];
+            for (r, rsc_slot) in row_scales.iter_mut().enumerate().take(rows) {
+                let mut max_eff = 0.0f64;
+                for (g, eff_slot) in eff_opt.iter_mut().enumerate().take(n_groups) {
+                    let gid = r * n_groups + g;
+                    let mult = h_shifts_u32[gid] as f64;
+                    let e_g = if h_gd[gid] > 1e-20 && h_gn[gid] > 0.0 {
+                        (h_gn[gid] / h_gd[gid]) * mult
+                    } else {
+                        (*rsc_slot as f64) * mult
+                    };
+                    *eff_slot = e_g;
+                    if e_g > max_eff {
+                        max_eff = e_g;
+                    }
+                }
+                if max_eff > 1e-20 {
+                    let rsc = (max_eff / 255.0) as f32;
+                    *rsc_slot = rsc;
+                    let rsc_d = rsc as f64;
+                    for (g, &e_g) in eff_opt.iter().enumerate().take(n_groups) {
+                        let gid = r * n_groups + g;
+                        let q_g = ((e_g / rsc_d).round() as i32).clamp(1, 255) as u32;
+                        h_shifts_u32[gid] = q_g;
+                        let eff = rsc * (q_g as f32);
+                        h_eff_scales[gid] = eff;
+                        h_inv_effs[gid] = if eff > 1e-20 { 1.0f32 / eff } else { 0.0f32 };
+                    }
+                }
+            }
+            let shifts_bytes2: &[u8] = unsafe {
+                core::slice::from_raw_parts(h_shifts_u32.as_ptr().cast(), total_groups * 4)
+            };
+            sc.d_shifts.copy_from_host_bytes_fenced(shifts_bytes2)?;
+        } else {
+            for r in 0..rows {
+                if rd1[r] > 1e-20 && rn1[r] > 0.0 {
+                    row_scales[r] = (rn1[r] / rd1[r]) as f32;
+                }
+                let rsc = row_scales[r];
+                for g in 0..n_groups {
+                    let gid = r * n_groups + g;
+                    let eff = rsc * (h_shifts_u32[gid] as f32);
+                    h_eff_scales[gid] = eff;
+                    h_inv_effs[gid] = if eff > 1e-20 { 1.0f32 / eff } else { 0.0f32 };
+                }
             }
         }
 
         // Pass 2 -> CD Step 1 final scale update (matches CPU 2-step CD exactly!)
         let (rn2, rd2, rm2) = launch_pass(&h_eff_scales, &h_inv_effs)?;
-        for r in 0..rows {
-            if rd2[r] > 1e-20 && rn2[r] > 0.0 {
-                row_scales[r] = (rn2[r] / rd2[r]) as f32;
+        if u8_group_scales {
+            let mut h_gn = vec![0.0f64; total_groups];
+            let mut h_gd = vec![0.0f64; total_groups];
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        h_gn.as_mut_ptr().cast(),
+                        sc.d_g_num.ptr,
+                        total_groups * 8,
+                    ),
+                    "DtoH(g_num2)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        h_gd.as_mut_ptr().cast(),
+                        sc.d_g_den.ptr,
+                        total_groups * 8,
+                    ),
+                    "DtoH(g_den2)",
+                )?;
+            }
+            let mut eff_opt = vec![0.0f64; n_groups];
+            for (r, rsc_slot) in row_scales.iter_mut().enumerate().take(rows) {
+                let mut max_eff = 0.0f64;
+                for (g, eff_slot) in eff_opt.iter_mut().enumerate().take(n_groups) {
+                    let gid = r * n_groups + g;
+                    let mult = h_shifts_u32[gid] as f64;
+                    let e_g = if h_gd[gid] > 1e-20 && h_gn[gid] > 0.0 {
+                        (h_gn[gid] / h_gd[gid]) * mult
+                    } else {
+                        (*rsc_slot as f64) * mult
+                    };
+                    *eff_slot = e_g;
+                    if e_g > max_eff {
+                        max_eff = e_g;
+                    }
+                }
+                if max_eff > 1e-20 {
+                    let rsc = (max_eff / 255.0) as f32;
+                    *rsc_slot = rsc;
+                    let rsc_d = rsc as f64;
+                    for (g, &e_g) in eff_opt.iter().enumerate().take(n_groups) {
+                        let q_g = ((e_g / rsc_d).round() as i32).clamp(1, 255) as u8;
+                        row_shifts_u8[g] = q_g;
+                    }
+                } else {
+                    for (g, sh_slot) in row_shifts_u8.iter_mut().enumerate().take(n_groups) {
+                        *sh_slot = h_shifts_u32[r * n_groups + g] as u8;
+                    }
+                }
+                shifts_packed.extend_from_slice(&row_shifts_u8);
+            }
+        } else {
+            for r in 0..rows {
+                if rd2[r] > 1e-20 && rn2[r] > 0.0 {
+                    row_scales[r] = (rn2[r] / rd2[r]) as f32;
+                }
             }
         }
         let total_mse: f64 = rm2.iter().sum();

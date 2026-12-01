@@ -688,27 +688,61 @@ __device__ __forceinline__ int32_t read_shift_2bit_u32(
     return static_cast<int32_t>((w >> shift_bits) & 3u);
 }
 
+// Reads an 8-bit continuous group scale `q_g ∈ 1..=255` for `(row, g)` using ONLY 32-bit
+// aligned global loads (`0` `LDG.E.U8`!) from `shifts_u32` (packed byte stream `[rows, n_groups]`).
+__device__ __forceinline__ int32_t read_u8_scale_u32(
+    const uint32_t* __restrict__ shifts_u32,
+    size_t byte_offset) {
+    const uint32_t w = shifts_u32[byte_offset >> 2];
+    const int32_t shift_bits = static_cast<int32_t>((byte_offset & 3u) * 8u);
+    return static_cast<int32_t>((w >> shift_bits) & 0xFFu);
+}
+
+// Unified group multiplier loader:
+//   - `u8_scales == false` (`flist_v1`): returns `1 << sh` (`{1, 2, 4, 8}`)
+//   - `u8_scales == true`  (`flist_v2`): returns `q_g ∈ 1..=255`
+// Both guarantee `|dot| * mult <= 128 * 127 * 127 * 255 = 526,450,560 < 2^31` (Lean-proved
+// `flist_v2_u8_scale_s32_no_overflow`), so `dot * mult` is exact in `int32_t` with zero overflow.
+__device__ __forceinline__ int32_t flist_load_group_mult(
+    const uint32_t* __restrict__ shifts_u32,
+    size_t exp_shift_byte_base,
+    size_t shift_bytes_per_row,
+    int32_t row,
+    int32_t g,
+    bool u8_scales) {
+    if (u8_scales) {
+        const size_t byte_off =
+            exp_shift_byte_base + static_cast<size_t>(row) * shift_bytes_per_row + static_cast<size_t>(g);
+        return read_u8_scale_u32(shifts_u32, byte_off);
+    }
+    const size_t byte_off =
+        exp_shift_byte_base + static_cast<size_t>(row) * shift_bytes_per_row + static_cast<size_t>(g >> 2);
+    return 1 << read_shift_2bit_u32(shifts_u32, byte_off, g & 3);
+}
+
 // ============================================================================
 // Kernel 2: Single-Matrix FLIST `INT8` Shifter-Trellis GEMV (`0-ULP` vs CPU)
 // ============================================================================
 // Grid: `(ceil(rows / 8), B, 1)`, Block: `256` (8 warps = 8 output rows/CTA).
 // Each warp assigns lane `g` (`0 <= g < n_groups <= 32`) to decode and `dp4a`-dot group `g`
-// of its row in parallel, applies exact integer shift `<< sh` (`sh ∈ 0..=3`, zero `s32` overflow),
+// of its row in parallel, applies exact integer multiplier (`<< sh` for `v1`, `* q_g` for `v2`),
 // scales by `x_scale[b, g]`, and reduces via `warp_sum` × `row_scale[row]`.
 // Static SMEM: `256 B` LUT + `4,096 B` `x_q` (up to `K = 4096`) + `128 B` `x_scale` = `4,480 B`.
 extern "C" __global__ void __launch_bounds__(256, 4) flist_gemv_i8_dp4a(
     const uint32_t* __restrict__ codes_u32,   // [rows * n_groups * (half_bpw * 2)]
-    const uint32_t* __restrict__ shifts_u32,  // packed 2-bit shifts [rows, ceil(n_groups / 4)]
+    const uint32_t* __restrict__ shifts_u32,  // packed 2-bit shifts or u8 scales
     const float* __restrict__ row_scales,     // [rows]
     const int32_t* __restrict__ lut_i8_u32,   // [64] (256 canonical int8 LUT entries)
     const int32_t* __restrict__ x_q,          // [B, n_groups * 32]
     const float* __restrict__ x_scale,        // [B, n_groups]
     int32_t rows,
-    int32_t n_groups,                         // <= 32 (`Inkling-2`: 18 for w13, 9 for w2)
+    int32_t n_groups_arg,                     // < 0 => flist_v2 u8 scales; |arg| <= 32
     int32_t half_bpw,                         // 4..=8 (`2.0..=4.0 bpw`)
     float* __restrict__ y_out) {              // [B, rows]
     pdl_wait();
     pdl_trigger();
+    const bool u8_scales = (n_groups_arg < 0);
+    const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
     __shared__ int32_t s_lut_w[64];           //   256 B
     __shared__ int32_t sx_q[32 * 32];         // 4,096 B (up to 32 groups × 128 elems)
     __shared__ float sx_sc[32];               //   128 B
@@ -735,16 +769,16 @@ extern "C" __global__ void __launch_bounds__(256, 4) flist_gemv_i8_dp4a(
     if (row >= rows) return;
 
     const int8_t* s_lut = reinterpret_cast<const int8_t*>(s_lut_w);
-    const int shift_bytes_per_row = (n_groups + 3) >> 2;
+    const size_t shift_bytes_per_row =
+        u8_scales ? static_cast<size_t>(n_groups) : ((static_cast<size_t>(n_groups) + 3u) >> 2);
     float partial = 0.0f;
     if (lane < n_groups) {
         const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
         const size_t w_off = (static_cast<size_t>(row) * n_groups + lane) * grp_words;
         int32_t dot = flist_decode_dp4a_group128(codes_u32 + w_off, sx_q + lane * 32, s_lut, half_bpw);
-        const size_t sh_byte = static_cast<size_t>(row) * shift_bytes_per_row + (lane >> 2);
-        const int32_t sh = read_shift_2bit_u32(shifts_u32, sh_byte, lane & 3);
-        // Exact integer Shifter alignment (`span <= 3`, zero s32 overflow!)
-        dot <<= sh;
+        const int32_t mult =
+            flist_load_group_mult(shifts_u32, 0u, shift_bytes_per_row, row, lane, u8_scales);
+        dot *= mult;
         partial = static_cast<float>(dot) * sx_sc[lane];
     }
     const float sum = warp_sum(partial);
@@ -770,12 +804,14 @@ extern "C" __global__ void __launch_bounds__(288, 5) flist_moe_top8_gemv_i8_dp4a
     const int32_t* __restrict__ x_q,              // [B, n_groups * 32] (or [B, top_k, n_groups * 32] if per_slot_x != 0)
     const float* __restrict__ x_scale,            // [B, n_groups] (or [B, top_k, n_groups])
     int32_t rows,
-    int32_t n_groups,                             // 18 for w13 (16 rows/CTA), 9 for w2 (32 rows/CTA)
+    int32_t n_groups_arg,                         // < 0 => flist_v2 u8 scales; |arg| = 18 (w13) or 9 (w2)
     int32_t top_k,
     int32_t per_slot_x,                           // 0 for w13 (shared x), 1 for w2 (per-slot act)
     float* __restrict__ y_out) {                  // [B, top_k, rows]
     pdl_wait();
     pdl_trigger();
+    const bool u8_scales = (n_groups_arg < 0);
+    const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
     // Compact SMEM: 256 B LUT8 + 2,304 B sx_q + 72 B sx_sc + 2,304 B s_part
     //             = 4,936 B (<= 8 KiB -> 5 CTAs/SM = 45 warps/SM, 120 KiB L1, STACK: 0!).
     __shared__ alignas(256) int32_t s_lut_w[64];  //    256 B
@@ -812,24 +848,30 @@ extern "C" __global__ void __launch_bounds__(288, 5) flist_moe_top8_gemv_i8_dp4a
     const int g = tid - row_in_cta * n_groups;
     const int row = row0 + row_in_cta;
     if (row_in_cta < rows_per_cta && row < rows) {
-        const int shift_bytes_per_row = (n_groups + 3) >> 2;
+        const size_t shift_bytes_per_row =
+            u8_scales ? static_cast<size_t>(n_groups) : ((static_cast<size_t>(n_groups) + 3u) >> 2);
         const size_t exp_shift_byte_base =
             static_cast<size_t>(exp_id) * static_cast<size_t>(rows) * shift_bytes_per_row;
         int32_t dot;
+        const uint8_t* s_lut_u8 = reinterpret_cast<const uint8_t*>(s_lut_w);
         if (half_bpw == 6) {
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 12u;
-            const uint8_t* s_lut_u8 = reinterpret_cast<const uint8_t*>(s_lut_w);
             dot = flist_decode_dp4a_group128_bpw3(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
+        } else if (half_bpw == 8) {
+            const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 16u;
+            dot = flist_decode_dp4a_group128_bpw4(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
+        } else if (half_bpw == 7) {
+            const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 14u;
+            dot = flist_decode_dp4a_group128_bpw35(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
         } else {
             const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * grp_words;
             const int8_t* s_lut = reinterpret_cast<const int8_t*>(s_lut_w);
             dot = flist_decode_dp4a_group128(all_codes_u32 + w_off, sx_q + g * 32, s_lut, half_bpw);
         }
-        const size_t sh_byte =
-            exp_shift_byte_base + static_cast<size_t>(row) * shift_bytes_per_row + (g >> 2);
-        const int32_t sh = read_shift_2bit_u32(all_shifts_u32, sh_byte, g & 3);
-        dot <<= sh;
+        const int32_t mult = flist_load_group_mult(
+            all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, row, g, u8_scales);
+        dot *= mult;
         s_part[row_in_cta * 18 + g] = static_cast<float>(dot) * sx_sc[g];
     }
     __syncthreads();
@@ -986,10 +1028,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_moe_grouped_i8_dp4a(
     int32_t top_k,
     int32_t x_is_per_slot,                   // 0 for w13 (index=b), 1 for w2 (index=pair)
     int32_t rows,
-    int32_t n_groups,                        // 18 for w13, 9 for w2
+    int32_t n_groups_arg,                    // < 0 => flist_v2 u8 scales; |arg| = 18 (w13) or 9 (w2)
     float* __restrict__ y_out) {             // [B * top_k, rows]
     pdl_wait();
     pdl_trigger();
+    const bool u8_scales = (n_groups_arg < 0);
+    const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
     const int exp_id = blockIdx.y;
     const int cnt = exp_cnt[exp_id];
     const int t_start = static_cast<int>(blockIdx.z) * 64;
@@ -1021,7 +1065,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_moe_grouped_i8_dp4a(
     const int32_t half_bpw = static_cast<int32_t>((hb_word >> ((exp_id & 3) * 8)) & 0xFFu);
     const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
     const size_t exp_word_base = static_cast<size_t>(expert_offsets[exp_id] >> 2);
-    const size_t shift_bytes_per_row = (static_cast<size_t>(n_groups) + 3u) >> 2;
+    const size_t shift_bytes_per_row =
+        u8_scales ? static_cast<size_t>(n_groups) : ((static_cast<size_t>(n_groups) + 3u) >> 2);
     const size_t exp_shift_byte_base =
         static_cast<size_t>(exp_id) * rows * shift_bytes_per_row;
     const int total_x_words = n_groups * 32;
@@ -1057,9 +1102,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_moe_grouped_i8_dp4a(
                         exp_word_base + (static_cast<size_t>(my_row) * n_groups + g) * grp_words;
                     flist_decode_to_smem_group128(
                         all_codes_u32 + w_off, s_lut_u8, half_bpw, s_W[tid]);
-                    const size_t sh_byte =
-                        exp_shift_byte_base + static_cast<size_t>(my_row) * shift_bytes_per_row + (g >> 2);
-                    s_sh[tid] = read_shift_2bit_u32(all_shifts_u32, sh_byte, g & 3);
+                    s_sh[tid] = flist_load_group_mult(
+                        all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, my_row, g, u8_scales);
                 } else {
                     #pragma unroll
                     for (int j = 0; j < 32; ++j) s_W[tid][j] = 0u;
@@ -1129,16 +1173,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_moe_grouped_i8_dp4a(
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
                 const int r_local0 = n_warp_base + ni * 8 + tid4 * 2;
-                const int sh0 = s_sh[r_local0 + 0];
-                const int sh1 = s_sh[r_local0 + 1];
-                f_acc0[ni][0] += static_cast<float>(d0[ni][0] << sh0) * sca0;
-                f_acc0[ni][1] += static_cast<float>(d0[ni][1] << sh1) * sca0;
-                f_acc0[ni][2] += static_cast<float>(d0[ni][2] << sh0) * sca1;
-                f_acc0[ni][3] += static_cast<float>(d0[ni][3] << sh1) * sca1;
-                f_acc1[ni][0] += static_cast<float>(d1[ni][0] << sh0) * scb0;
-                f_acc1[ni][1] += static_cast<float>(d1[ni][1] << sh1) * scb0;
-                f_acc1[ni][2] += static_cast<float>(d1[ni][2] << sh0) * scb1;
-                f_acc1[ni][3] += static_cast<float>(d1[ni][3] << sh1) * scb1;
+                const int m0 = s_sh[r_local0 + 0];
+                const int m1 = s_sh[r_local0 + 1];
+                f_acc0[ni][0] += static_cast<float>(d0[ni][0] * m0) * sca0;
+                f_acc0[ni][1] += static_cast<float>(d0[ni][1] * m1) * sca0;
+                f_acc0[ni][2] += static_cast<float>(d0[ni][2] * m0) * sca1;
+                f_acc0[ni][3] += static_cast<float>(d0[ni][3] * m1) * sca1;
+                f_acc1[ni][0] += static_cast<float>(d1[ni][0] * m0) * scb0;
+                f_acc1[ni][1] += static_cast<float>(d1[ni][1] * m1) * scb0;
+                f_acc1[ni][2] += static_cast<float>(d1[ni][2] * m0) * scb1;
+                f_acc1[ni][3] += static_cast<float>(d1[ni][3] * m1) * scb1;
             }
             __syncthreads();
         }
@@ -1193,10 +1237,12 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_moe_verify_tc_i8(
     int32_t top_k,
     int32_t x_is_per_slot,
     int32_t rows,
-    int32_t n_groups,
+    int32_t n_groups_arg,
     float* __restrict__ y_out) {
     pdl_wait();
     pdl_trigger();
+    const bool u8_scales = (n_groups_arg < 0);
+    const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
     const int exp_id = blockIdx.y;
     const int cnt = exp_cnt[exp_id];
     if (cnt <= 0) return;
@@ -1223,7 +1269,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_moe_verify_tc_i8(
     const int32_t half_bpw = static_cast<int32_t>((hb_word >> ((exp_id & 3) * 8)) & 0xFFu);
     const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
     const size_t exp_word_base = static_cast<size_t>(expert_offsets[exp_id] >> 2);
-    const size_t shift_bytes_per_row = (static_cast<size_t>(n_groups) + 3u) >> 2;
+    const size_t shift_bytes_per_row =
+        u8_scales ? static_cast<size_t>(n_groups) : ((static_cast<size_t>(n_groups) + 3u) >> 2);
     const size_t exp_shift_byte_base = static_cast<size_t>(exp_id) * rows * shift_bytes_per_row;
     const int total_x_words = n_groups * 32;
 
@@ -1246,9 +1293,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_moe_verify_tc_i8(
                 const size_t w_off =
                     exp_word_base + (static_cast<size_t>(my_row) * n_groups + g) * grp_words;
                 flist_decode_to_smem_group128(all_codes_u32 + w_off, s_lut_u8, half_bpw, s_W[tid]);
-                const size_t sh_byte =
-                    exp_shift_byte_base + static_cast<size_t>(my_row) * shift_bytes_per_row + (g >> 2);
-                s_sh[tid] = read_shift_2bit_u32(all_shifts_u32, sh_byte, g & 3);
+                s_sh[tid] = flist_load_group_mult(
+                    all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, my_row, g, u8_scales);
             } else {
                 #pragma unroll
                 for (int j = 0; j < 32; ++j) s_W[tid][j] = 0u;
@@ -1301,12 +1347,12 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_moe_verify_tc_i8(
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
                 const int r_local0 = n_warp_base + ni * 8 + tid4 * 2;
-                const int sh0 = s_sh[r_local0 + 0];
-                const int sh1 = s_sh[r_local0 + 1];
-                f_acc[ni][0] = __fadd_rn(f_acc[ni][0], __fmul_rn(static_cast<float>(d[ni][0] << sh0), sc0));
-                f_acc[ni][1] = __fadd_rn(f_acc[ni][1], __fmul_rn(static_cast<float>(d[ni][1] << sh1), sc0));
-                f_acc[ni][2] = __fadd_rn(f_acc[ni][2], __fmul_rn(static_cast<float>(d[ni][2] << sh0), sc1));
-                f_acc[ni][3] = __fadd_rn(f_acc[ni][3], __fmul_rn(static_cast<float>(d[ni][3] << sh1), sc1));
+                const int m0 = s_sh[r_local0 + 0];
+                const int m1 = s_sh[r_local0 + 1];
+                f_acc[ni][0] = __fadd_rn(f_acc[ni][0], __fmul_rn(static_cast<float>(d[ni][0] * m0), sc0));
+                f_acc[ni][1] = __fadd_rn(f_acc[ni][1], __fmul_rn(static_cast<float>(d[ni][1] * m1), sc0));
+                f_acc[ni][2] = __fadd_rn(f_acc[ni][2], __fmul_rn(static_cast<float>(d[ni][2] * m0), sc1));
+                f_acc[ni][3] = __fadd_rn(f_acc[ni][3], __fmul_rn(static_cast<float>(d[ni][3] * m1), sc1));
             }
             __syncthreads();
         }
@@ -1354,11 +1400,13 @@ extern "C" __global__ void __launch_bounds__(320, 3) flist_q38_moe_gemv_i8_dp4a(
     const int32_t* __restrict__ x_q,              // [B, n_groups * 32] or [B*10, n_groups * 32]
     const float* __restrict__ x_scale,            // [B, n_groups] or [B*10, n_groups]
     int32_t rows,
-    int32_t n_groups,                             // 20 for w13, 5 for w2
+    int32_t n_groups_arg,                         // < 0 => flist_v2 u8 scales; |arg| = 20 (w13) or 5 (w2)
     int32_t top_k,                                // 10
     int32_t per_slot_x,                           // 0 for w13, 1 for w2
     float* __restrict__ y_out) {                  // [B, top_k, rows]
     pdl_wait();
+    const bool u8_scales = (n_groups_arg < 0);
+    const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
     __shared__ alignas(256) int32_t s_lut_w[64];  //   256 B
     __shared__ int32_t sx_q[20 * 32];             // 2,560 B
     __shared__ float sx_sc[20];                   //    80 B
@@ -1394,7 +1442,8 @@ extern "C" __global__ void __launch_bounds__(320, 3) flist_q38_moe_gemv_i8_dp4a(
     const int g = tid - row_in_cta * n_groups;
     const int row = row0 + row_in_cta;
     if (row_in_cta < rows_per_cta && row < rows) {
-        const int shift_bytes_per_row = (n_groups + 3) >> 2;
+        const size_t shift_bytes_per_row =
+            u8_scales ? static_cast<size_t>(n_groups) : ((static_cast<size_t>(n_groups) + 3u) >> 2);
         const size_t exp_shift_byte_base =
             static_cast<size_t>(exp_id) * static_cast<size_t>(rows) * shift_bytes_per_row;
         int32_t dot;
@@ -1418,10 +1467,9 @@ extern "C" __global__ void __launch_bounds__(320, 3) flist_q38_moe_gemv_i8_dp4a(
             const int8_t* s_lut = reinterpret_cast<const int8_t*>(s_lut_w);
             dot = flist_decode_dp4a_group128(all_codes_u32 + w_off, sx_q + g * 32, s_lut, half_bpw);
         }
-        const size_t sh_byte =
-            exp_shift_byte_base + static_cast<size_t>(row) * shift_bytes_per_row + (g >> 2);
-        const int32_t sh = read_shift_2bit_u32(all_shifts_u32, sh_byte, g & 3);
-        dot <<= sh;
+        const int32_t mult = flist_load_group_mult(
+            all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, row, g, u8_scales);
+        dot *= mult;
         s_part[row_in_cta * n_groups + g] = static_cast<float>(dot) * sx_sc[g];
     }
     __syncthreads();
@@ -1557,9 +1605,11 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_q38_moe_verify_tc_i8(
     const int32_t* __restrict__ active_experts,// [10 * B + 1] (`0..511`, `512` = shared, `-1` = end)
     int32_t x_is_per_slot,
     int32_t rows,
-    int32_t n_groups,
+    int32_t n_groups_arg,
     float* __restrict__ y_out) {
     pdl_wait();
+    const bool u8_scales = (n_groups_arg < 0);
+    const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
     const int exp_id = active_experts[blockIdx.y];
     if (exp_id < 0 || exp_id >= 512) { pdl_trigger(); return; }
     const int off0 = exp_off[exp_id];
@@ -1588,7 +1638,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_q38_moe_verify_tc_i8(
     const int32_t half_bpw = static_cast<int32_t>((hb_word >> ((exp_id & 3) * 8)) & 0xFFu);
     const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
     const size_t exp_word_base = static_cast<size_t>(expert_offsets[exp_id] >> 2);
-    const size_t shift_bytes_per_row = (static_cast<size_t>(n_groups) + 3u) >> 2;
+    const size_t shift_bytes_per_row =
+        u8_scales ? static_cast<size_t>(n_groups) : ((static_cast<size_t>(n_groups) + 3u) >> 2);
     const size_t exp_shift_byte_base = static_cast<size_t>(exp_id) * rows * shift_bytes_per_row;
     const int total_x_words = n_groups * 32;
 
@@ -1610,9 +1661,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_q38_moe_verify_tc_i8(
                 const size_t w_off =
                     exp_word_base + (static_cast<size_t>(my_row) * n_groups + g) * grp_words;
                 flist_decode_to_smem_group128(all_codes_u32 + w_off, s_lut_u8, half_bpw, s_W[tid]);
-                const size_t sh_byte =
-                    exp_shift_byte_base + static_cast<size_t>(my_row) * shift_bytes_per_row + (g >> 2);
-                s_sh[tid] = read_shift_2bit_u32(all_shifts_u32, sh_byte, g & 3);
+                s_sh[tid] = flist_load_group_mult(
+                    all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, my_row, g, u8_scales);
             } else {
                 #pragma unroll
                 for (int j = 0; j < 32; ++j) s_W[tid][j] = 0u;
@@ -1665,12 +1715,12 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_q38_moe_verify_tc_i8(
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
                 const int r_local0 = n_warp_base + ni * 8 + tid4 * 2;
-                const int sh0 = s_sh[r_local0 + 0];
-                const int sh1 = s_sh[r_local0 + 1];
-                f_acc[ni][0] = __fadd_rn(f_acc[ni][0], __fmul_rn(static_cast<float>(d[ni][0] << sh0), sc0));
-                f_acc[ni][1] = __fadd_rn(f_acc[ni][1], __fmul_rn(static_cast<float>(d[ni][1] << sh1), sc0));
-                f_acc[ni][2] = __fadd_rn(f_acc[ni][2], __fmul_rn(static_cast<float>(d[ni][2] << sh0), sc1));
-                f_acc[ni][3] = __fadd_rn(f_acc[ni][3], __fmul_rn(static_cast<float>(d[ni][3] << sh1), sc1));
+                const int m0 = s_sh[r_local0 + 0];
+                const int m1 = s_sh[r_local0 + 1];
+                f_acc[ni][0] = __fadd_rn(f_acc[ni][0], __fmul_rn(static_cast<float>(d[ni][0] * m0), sc0));
+                f_acc[ni][1] = __fadd_rn(f_acc[ni][1], __fmul_rn(static_cast<float>(d[ni][1] * m1), sc0));
+                f_acc[ni][2] = __fadd_rn(f_acc[ni][2], __fmul_rn(static_cast<float>(d[ni][2] * m0), sc1));
+                f_acc[ni][3] = __fadd_rn(f_acc[ni][3], __fmul_rn(static_cast<float>(d[ni][3] * m1), sc1));
             }
             __syncthreads();
         }
@@ -1713,9 +1763,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_q38_moe_grouped_tc_i8
     const int32_t* __restrict__ exp_pairs,     // [B * 10] pair = b * 10 + slot
     int32_t x_is_per_slot,
     int32_t rows,
-    int32_t n_groups,
+    int32_t n_groups_arg,
     float* __restrict__ y_out) {
     pdl_wait();
+    const bool u8_scales = (n_groups_arg < 0);
+    const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
     const int exp_id = blockIdx.y;
     const int off0 = exp_off[exp_id];
     const int cnt = exp_off[exp_id + 1] - off0;
@@ -1745,7 +1797,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_q38_moe_grouped_tc_i8
     const int32_t half_bpw = static_cast<int32_t>((hb_word >> ((exp_id & 3) * 8)) & 0xFFu);
     const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
     const size_t exp_word_base = static_cast<size_t>(expert_offsets[exp_id] >> 2);
-    const size_t shift_bytes_per_row = (static_cast<size_t>(n_groups) + 3u) >> 2;
+    const size_t shift_bytes_per_row =
+        u8_scales ? static_cast<size_t>(n_groups) : ((static_cast<size_t>(n_groups) + 3u) >> 2);
     const size_t exp_shift_byte_base = static_cast<size_t>(exp_id) * rows * shift_bytes_per_row;
     const int total_x_words = n_groups * 32;
     const int m_stride = static_cast<int>(gridDim.z) * 64;
@@ -1768,9 +1821,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_q38_moe_grouped_tc_i8
                         exp_word_base + (static_cast<size_t>(my_row) * n_groups + g) * grp_words;
                     flist_decode_to_smem_group128(
                         all_codes_u32 + w_off, s_lut_u8, half_bpw, s_W[tid]);
-                    const size_t sh_byte = exp_shift_byte_base +
-                        static_cast<size_t>(my_row) * shift_bytes_per_row + (g >> 2);
-                    s_sh[tid] = read_shift_2bit_u32(all_shifts_u32, sh_byte, g & 3);
+                    s_sh[tid] = flist_load_group_mult(
+                        all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, my_row, g, u8_scales);
                 } else {
                     #pragma unroll
                     for (int j = 0; j < 32; ++j) s_W[tid][j] = 0u;
@@ -1837,12 +1889,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_q38_moe_grouped_tc_i8
                 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
                     const int r_local0 = n_warp_base + ni * 8 + tid4 * 2;
-                    const int sh0 = s_sh[r_local0 + 0];
-                    const int sh1 = s_sh[r_local0 + 1];
-                    f_acc[mi][ni][0] = __fadd_rn(f_acc[mi][ni][0], __fmul_rn(static_cast<float>(d[mi][ni][0] << sh0), sc0));
-                    f_acc[mi][ni][1] = __fadd_rn(f_acc[mi][ni][1], __fmul_rn(static_cast<float>(d[mi][ni][1] << sh1), sc0));
-                    f_acc[mi][ni][2] = __fadd_rn(f_acc[mi][ni][2], __fmul_rn(static_cast<float>(d[mi][ni][2] << sh0), sc1));
-                    f_acc[mi][ni][3] = __fadd_rn(f_acc[mi][ni][3], __fmul_rn(static_cast<float>(d[mi][ni][3] << sh1), sc1));
+                    const int m0 = s_sh[r_local0 + 0];
+                    const int m1 = s_sh[r_local0 + 1];
+                    f_acc[mi][ni][0] = __fadd_rn(f_acc[mi][ni][0], __fmul_rn(static_cast<float>(d[mi][ni][0] * m0), sc0));
+                    f_acc[mi][ni][1] = __fadd_rn(f_acc[mi][ni][1], __fmul_rn(static_cast<float>(d[mi][ni][1] * m1), sc0));
+                    f_acc[mi][ni][2] = __fadd_rn(f_acc[mi][ni][2], __fmul_rn(static_cast<float>(d[mi][ni][2] * m0), sc1));
+                    f_acc[mi][ni][3] = __fadd_rn(f_acc[mi][ni][3], __fmul_rn(static_cast<float>(d[mi][ni][3] * m1), sc1));
                 }
             }
             __syncthreads();
@@ -1919,9 +1971,11 @@ extern "C" __global__ void __launch_bounds__(320, 3) flist_q38_moe_verify_dp4a_c
     const int32_t* __restrict__ active_experts,// [10 * B + 1] (`0..511`, `512` = shared, `-1` = end)
     int32_t x_is_per_slot,
     int32_t rows,
-    int32_t n_groups,                          // 20 for w13, 5 for w2
+    int32_t n_groups_arg,                      // < 0 => flist_v2 u8 scales; |arg| = 20 (w13) or 5 (w2)
     float* __restrict__ y_out) {
     pdl_wait();
+    const bool u8_scales = (n_groups_arg < 0);
+    const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
     const int exp_id = active_experts[blockIdx.y];
     if (exp_id < 0 || exp_id >= 512) { pdl_trigger(); return; }
     const int off0 = exp_off[exp_id];
@@ -1977,10 +2031,11 @@ extern "C" __global__ void __launch_bounds__(320, 3) flist_q38_moe_verify_dp4a_c
     const int g_off = g * 32;
 
     int32_t acc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-    int32_t sh = 0;
+    int32_t mult = 1;
 
     if (row_in_cta < rows_per_cta && row < rows) {
-        const int shift_bytes_per_row = (n_groups + 3) >> 2;
+        const size_t shift_bytes_per_row =
+            u8_scales ? static_cast<size_t>(n_groups) : ((static_cast<size_t>(n_groups) + 3u) >> 2);
         const size_t exp_shift_byte_base =
             static_cast<size_t>(exp_id) * static_cast<size_t>(rows) * shift_bytes_per_row;
         const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
@@ -2200,16 +2255,15 @@ extern "C" __global__ void __launch_bounds__(320, 3) flist_q38_moe_verify_dp4a_c
         }
         #undef FLIST_CSR_DP4A_EMIT
 
-        const size_t sh_byte =
-            exp_shift_byte_base + static_cast<size_t>(row) * shift_bytes_per_row + (g >> 2);
-        sh = read_shift_2bit_u32(all_shifts_u32, sh_byte, g & 3);
+        mult = flist_load_group_mult(
+            all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, row, g, u8_scales);
     }
 
     #pragma unroll
     for (int t = 0; t < 9; ++t) {
         if (t < n_tok) {
             if (row_in_cta < rows_per_cta && row < rows) {
-                s_part[row_in_cta * n_groups + g] = static_cast<float>(acc[t] << sh) * sx_sc[t][g];
+                s_part[row_in_cta * n_groups + g] = static_cast<float>(acc[t] * mult) * sx_sc[t][g];
             }
             __syncthreads();
             if (tid < rows_per_cta) {
