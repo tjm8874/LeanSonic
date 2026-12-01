@@ -11834,12 +11834,19 @@ __device__ __forceinline__ void cp_async16_cg(void* smem_dst, const void* gmem_s
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32_ptr(smem_dst)), "l"(gmem_src) : "memory");
 }
 
+// Issue #378: On Hopper / Blackwell (`__CUDA_ARCH__ >= 900`: `sm_90a`, `sm_100a`, `sm_120a`,
+// `sm_121a`), CUDA 13 `ptxas` can mis-allocate the 64-bit L2 cache policy descriptor for
+// `cp.async.cg.shared.global.L2::cache_hint` into an odd Uniform Register (`desc[UR1]`, etc.),
+// triggering `CUDA_ERROR_ILLEGAL_INSTRUCTION (715)` at runtime. Omitting the `L2::cache_hint`
+// modifier on `sm_90+` is a pure cache-policy elision that leaves loaded values, shared-memory
+// writes, and synchronization ordering strictly unchanged (`0-ULP` exact parity).
 __device__ __forceinline__ void cp_async16_cg_evict_last_tile(
     void* smem_dst,
     const void* gmem_src,
     bool is_last_tile,
     uint64_t evict_policy) {
     const uint32_t sa = smem_u32_ptr(smem_dst);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 900)
     if (is_last_tile) {
         asm volatile(
             "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
@@ -11847,6 +11854,11 @@ __device__ __forceinline__ void cp_async16_cg_evict_last_tile(
     } else {
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(gmem_src) : "memory");
     }
+#else
+    (void)is_last_tile;
+    (void)evict_policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(gmem_src) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async4_ca(void* smem_dst, const void* gmem_src) {
