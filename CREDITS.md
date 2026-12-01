@@ -23,6 +23,9 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - cooperative host CPU governor (`PR #878`, MIT License — Issue `#367`): excluding `kswapd*` /
     `kcompactd*` / `khugepaged` kernel reclaim threads and using 3-sample median hysteresis for
     dynamic `--cpu-governor` worker yielding/recovery
+  - elastic batch slot VRAM slab borrowing (`PR #1047`, MIT License — Issue `#379`): zero-byte
+    virtual slot reservation at `C = 1` with on-demand `ExpertCache` slab borrowing and immediate
+    return on completion/cancellation
 
 ## Strata
 
@@ -33,6 +36,8 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - a compact multilingual + code MTP draft-vocabulary design
   - documentation and architecture of multi-step hybrid speculative decoding
     (`SuffixDrafter` + `MTP K=3` + `DraftPolicy`)
+  - elastic batch slot VRAM slab borrowing (`PR #7180`, MIT License — Issue `#379`): preserving
+    `100%` `ExpertCache` residency at `C = 1` while dynamically borrowing slabs for `C = 2..12`
 
 ## Frankengine
 
