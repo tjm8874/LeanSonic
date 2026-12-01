@@ -723,9 +723,29 @@ fn read_bounded_http_line(
     }
 }
 
+fn parse_reserve_mib(body: &str) -> Result<usize, &'static str> {
+    let key = "\"reserve_mib\"";
+    let Some(pos) = body.find(key) else {
+        return Err("missing `reserve_mib` integer field");
+    };
+    let rest = body[pos + key.len()..].trim_start();
+    let Some(rest) = rest.strip_prefix(':') else {
+        return Err("malformed JSON around `reserve_mib`");
+    };
+    let rest = rest.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return Err("`reserve_mib` must be a non-negative integer");
+    }
+    digits
+        .parse::<usize>()
+        .map_err(|_| "`reserve_mib` integer overflow")
+}
+
 fn handle_http_connection(
     mut stream: TcpStream,
     leases: &SlotLeaseManager,
+    vram_ctrl: &crate::elastic_slot_pool::BPauseController,
     default_model: &str,
     backend: &dyn ServingBackend,
 ) {
@@ -1036,11 +1056,48 @@ fn handle_http_connection(
                 write_json_response(&mut stream, "200 OK", &resp);
             }
         }
+        ("GET", "/v1/vram") => {
+            let (st, reserved_mib, expert_cache_mib, resize_count) = vram_ctrl.status();
+            let state_str = match st {
+                crate::elastic_slot_pool::BPauseState::Running => "running",
+                crate::elastic_slot_pool::BPauseState::Pausing => "pausing",
+                crate::elastic_slot_pool::BPauseState::Resizing => "resizing",
+            };
+            let payload = format!(
+                "{{\"state\":\"{state_str}\",\"reserved_mib\":{reserved_mib},\"expert_cache_mib\":{expert_cache_mib},\"resize_count\":{resize_count}}}"
+            );
+            write_json_response(&mut stream, "200 OK", &payload);
+        }
+        ("POST", "/v1/vram") => match parse_reserve_mib(&body) {
+            Ok(reserve_mib) => match vram_ctrl.request_reserve_mib(reserve_mib) {
+                Ok(r) => {
+                    let payload = format!(
+                        "{{\"status\":\"ok\",\"reserved_mib\":{},\"expert_cache_mib\":{},\"pause_latency_us\":{},\"resize_count\":{}}}",
+                        r.reserved_mib, r.expert_cache_mib, r.pause_latency_us, r.resize_count
+                    );
+                    write_json_response(&mut stream, "200 OK", &payload);
+                }
+                Err(msg) => {
+                    let err = format!(
+                        "{{\"error\":{{\"message\":\"{}\",\"type\":\"vram_floor_exceeded\"}}}}",
+                        json_escape(&msg)
+                    );
+                    write_json_response(&mut stream, "409 Conflict", &err);
+                }
+            },
+            Err(msg) => {
+                let err = format!(
+                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}",
+                    json_escape(msg)
+                );
+                write_json_response(&mut stream, "400 Bad Request", &err);
+            }
+        },
         _ => {
             write_json_response(
                 &mut stream,
                 "404 Not Found",
-                "{\"error\":{\"message\":\"unknown endpoint; supported: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\"}}",
+                "{\"error\":{\"message\":\"unknown endpoint; supported: GET /health, GET /v1/models, GET/POST /v1/vram, POST /v1/chat/completions, POST /v1/completions\"}}",
             );
         }
     }
@@ -1054,6 +1111,19 @@ pub fn serve_openai_http_with_listener_and_backend(
     shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let leases = Arc::new(SlotLeaseManager::new());
+    let mib = 1024 * 1024;
+    let default_pool = crate::elastic_slot_pool::ElasticSlotPool::new(
+        16 * 1024 * mib,
+        10 * 1024 * mib,
+        512 * mib,
+        2 * 1024 * mib,
+        64 * mib,
+        12,
+    )
+    .expect("default elastic slot pool invariants");
+    let vram_ctrl = Arc::new(crate::elastic_slot_pool::BPauseController::new(
+        default_pool,
+    ));
     for incoming in listener.incoming() {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -1063,10 +1133,17 @@ pub fn serve_openai_http_with_listener_and_backend(
                 break;
             }
             let leases_ref = Arc::clone(&leases);
+            let vram_ref = Arc::clone(&vram_ctrl);
             let model_ref = default_model.clone();
             let backend_ref = Arc::clone(&backend);
             thread::spawn(move || {
-                handle_http_connection(stream, &leases_ref, &model_ref, backend_ref.as_ref());
+                handle_http_connection(
+                    stream,
+                    &leases_ref,
+                    &vram_ref,
+                    &model_ref,
+                    backend_ref.as_ref(),
+                );
             });
         }
     }
@@ -1351,6 +1428,46 @@ mod tests {
             let mut r = String::new();
             c.read_to_string(&mut r).unwrap();
             assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "got: {r}");
+        }
+
+        // 4. Cooperative VRAM resize endpoint `GET/POST /v1/vram` (Issue #391)
+        {
+            let body = r#"{"reserve_mib": 1024}"#;
+            let req = format!(
+                "POST /v1/vram HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.write_all(req.as_bytes()).unwrap();
+            let mut r = String::new();
+            c.read_to_string(&mut r).unwrap();
+            assert!(r.starts_with("HTTP/1.1 200 OK"), "got: {r}");
+            assert!(r.contains("\"reserved_mib\":1024"), "got: {r}");
+
+            // Exceeding V_min floor returns 409 Conflict cleanly (no OOM)
+            let oob_body = r#"{"reserve_mib": 12000}"#;
+            let oob_req = format!(
+                "POST /v1/vram HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{oob_body}",
+                oob_body.len()
+            );
+            let mut c2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c2.write_all(oob_req.as_bytes()).unwrap();
+            let mut r2 = String::new();
+            c2.read_to_string(&mut r2).unwrap();
+            assert!(r2.starts_with("HTTP/1.1 409 Conflict"), "got: {r2}");
+
+            // Release reservation back to 0 MiB
+            let rel_body = r#"{"reserve_mib": 0}"#;
+            let rel_req = format!(
+                "POST /v1/vram HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{rel_body}",
+                rel_body.len()
+            );
+            let mut c3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c3.write_all(rel_req.as_bytes()).unwrap();
+            let mut r3 = String::new();
+            c3.read_to_string(&mut r3).unwrap();
+            assert!(r3.starts_with("HTTP/1.1 200 OK"), "got: {r3}");
+            assert!(r3.contains("\"reserved_mib\":0"), "got: {r3}");
         }
 
         // 4. Oversized headers (`> 16 KiB`) must return `431 Request Header Fields Too Large` (Issue #15)
