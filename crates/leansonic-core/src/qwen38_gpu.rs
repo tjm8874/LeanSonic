@@ -7713,9 +7713,10 @@ impl Qwen38GpuEngine {
             w13.scales.ptr,
         );
         let (mut r1280, mut tk10, mut zero_i, mut one_i) = (1280i32, 10i32, 0i32, 1i32);
+        let mut ng20_w13: i32 = if w13.u8_group_scales { -20 } else { 20 };
         let mut p_w13 = kargs![
-            w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, sids, x_q, x_sc, r1280, ng20, tk10, zero_i,
-            gu_out
+            w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, sids, x_q, x_sc, r1280, ng20_w13, tk10,
+            zero_i, gu_out
         ];
         self.launch_kern_3d(
             stream,
@@ -7747,8 +7748,9 @@ impl Qwen38GpuEngine {
             w2.scales.ptr,
         );
         let mut r2560: i32 = 2560;
+        let mut ng5_w2: i32 = if w2.u8_group_scales { -5 } else { 5 };
         let mut p_w2 = kargs![
-            w2_c, w2_o, w2_h, w2_sh, w2_sc, lut_p, sids, act_q, act_sc, r2560, ng5, tk10, one_i,
+            w2_c, w2_o, w2_h, w2_sh, w2_sc, lut_p, sids, act_q, act_sc, r2560, ng5_w2, tk10, one_i,
             down_out
         ];
         self.launch_kern_3d(
@@ -7970,6 +7972,8 @@ impl Qwen38GpuEngine {
         );
         let (mut r1280, mut r2560, mut ng5, mut tk10, mut zero_i, mut one_i) =
             (1280i32, 2560i32, 5i32, 10i32, 0i32, 1i32);
+        let mut ng20_w13: i32 = if w13.u8_group_scales { -20 } else { 20 };
+        let mut ng5_w2: i32 = if w2.u8_group_scales { -5 } else { 5 };
         let (mut eoff, mut epairs) = (bb.d_b_exp_offsets.ptr, bb.d_b_exp_pairs.ptr);
 
         let gemv_max_b: usize = std::env::var("LEANSONIC_FLIST_GEMV_MAX_B")
@@ -7978,7 +7982,7 @@ impl Qwen38GpuEngine {
             .unwrap_or(Q38_MAX_VERIFY_BATCH);
         if b_count <= gemv_max_b {
             let mut p_w13 = kargs![
-                w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, sids, x_q, x_sc, r1280, ng20, tk10,
+                w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, sids, x_q, x_sc, r1280, ng20_w13, tk10,
                 zero_i, gu_out
             ];
             self.launch_kern_3d(
@@ -8001,7 +8005,7 @@ impl Qwen38GpuEngine {
             )?;
 
             let mut p_w2 = kargs![
-                w2_c, w2_o, w2_h, w2_sh, w2_sc, lut_p, sids, act_q, act_sc, r2560, ng5, tk10,
+                w2_c, w2_o, w2_h, w2_sh, w2_sc, lut_p, sids, act_q, act_sc, r2560, ng5_w2, tk10,
                 one_i, down_out
             ];
             self.launch_kern_3d(
@@ -8031,7 +8035,7 @@ impl Qwen38GpuEngine {
             let grid_act_y = 10 * b_u32 + 1;
             let mut p_w13 = kargs![
                 w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, x_q, x_sc, eoff, epairs, eact, zero_i,
-                r1280, ng20, gu_out
+                r1280, ng20_w13, gu_out
             ];
             self.launch_kern(
                 stream,
@@ -8054,7 +8058,7 @@ impl Qwen38GpuEngine {
 
             let mut p_w2 = kargs![
                 w2_c, w2_o, w2_h, w2_sh, w2_sc, lut_p, act_q, act_sc, eoff, epairs, eact, one_i,
-                r2560, ng5, down_out
+                r2560, ng5_w2, down_out
             ];
             self.launch_kern(
                 stream,
@@ -8081,7 +8085,7 @@ impl Qwen38GpuEngine {
             let m_splits = (b_count.div_ceil(64) as u32).clamp(1, 32);
             let mut p_w13 = kargs![
                 w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, x_q, x_sc, eoff, epairs, zero_i, r1280,
-                ng20, gu_out
+                ng20_w13, gu_out
             ];
             self.launch_kern_3d(
                 stream,
@@ -8104,7 +8108,7 @@ impl Qwen38GpuEngine {
 
             let mut p_w2 = kargs![
                 w2_c, w2_o, w2_h, w2_sh, w2_sc, lut_p, act_q, act_sc, eoff, epairs, one_i, r2560,
-                ng5, down_out
+                ng5_w2, down_out
             ];
             self.launch_kern_3d(
                 stream,

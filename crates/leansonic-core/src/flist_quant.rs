@@ -173,9 +173,22 @@ pub fn encode_flist_group128(
     out_bytes: &mut [u8],
 ) -> ([i8; FLIST_BLOCK], f64) {
     debug_assert!(shift <= FLIST_MAX_SHIFT);
+    let eff_scale = row_scale * ((1u32 << shift) as f32);
+    encode_flist_group128_with_eff(target, eff_scale, half_bpw, beam_width, lut, out_bytes)
+}
+
+/// Encodes one `128`-element FWHT-rotated group using Open-Start Weyl 16-bit trellis beam
+/// Viterbi search + LDLQ-style causal error diffusion with an arbitrary positive `eff_scale`.
+pub fn encode_flist_group128_with_eff(
+    target: &[f32; FLIST_BLOCK],
+    eff_scale: f32,
+    half_bpw: u8,
+    beam_width: usize,
+    lut: &[i8; 256],
+    out_bytes: &mut [u8],
+) -> ([i8; FLIST_BLOCK], f64) {
     debug_assert_eq!(out_bytes.len(), flist_group128_bytes(half_bpw));
     let (k_even, k_odd) = half_bpw_step_bits(half_bpw);
-    let eff_scale = row_scale * ((1u32 << shift) as f32);
     let inv_eff = if eff_scale > 1e-20 {
         1.0f32 / eff_scale
     } else {
@@ -494,6 +507,133 @@ pub fn quantize_bf16_row_flist(
     (row_scale, shifts, packed, final_mse, energy)
 }
 
+/// FLIST v2 (`v1.9.8`) row quantizer using continuous 8-bit per-128-group scales (`q_g ∈ 1..=255`,
+/// `-48 dB` dynamic range, `0.4%` precision, Lean-proved `s32` overflow-free `dot * q_g < 2^31`).
+/// Returns `(row_scale_stored, q_u8[cols/128], packed_codes, mse, energy)`.
+pub fn quantize_bf16_row_flist_u8(
+    bf16_row: &[u16],
+    half_bpw: u8,
+    beam_width: usize,
+    lut: &[i8; 256],
+) -> (f32, Vec<u8>, Vec<u8>, f64, f64) {
+    let cols = bf16_row.len();
+    debug_assert!(cols.is_multiple_of(FLIST_BLOCK));
+    let n_groups = cols / FLIST_BLOCK;
+    let grp_bytes = flist_group128_bytes(half_bpw);
+
+    let mut groups = vec![[0.0f32; FLIST_BLOCK]; n_groups];
+    let mut group_rms = vec![0.0f32; n_groups];
+    let mut energy = 0.0f64;
+
+    // Exact RMS of the canonical Gaussian INT8 LUT (`~40.66`).
+    let lut_rms = (lut.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / 256.0).sqrt() as f32;
+
+    for g in 0..n_groups {
+        let mut blk = [0.0f32; FLIST_BLOCK];
+        for j in 0..FLIST_BLOCK {
+            let v = f32::from_bits((bf16_row[g * FLIST_BLOCK + j] as u32) << 16);
+            blk[j] = v;
+            energy += (v as f64) * (v as f64);
+        }
+        fwht_128_inplace(&mut blk);
+        let mut sum_sq = 0.0f64;
+        for &v in &blk {
+            sum_sq += (v as f64) * (v as f64);
+        }
+        group_rms[g] = (sum_sq / (FLIST_BLOCK as f64)).sqrt() as f32;
+        groups[g] = blk;
+    }
+
+    let row_max_rms = group_rms.iter().copied().fold(0.0f32, f32::max);
+    let mut row_scale = if row_max_rms > 1e-12 {
+        row_max_rms / (lut_rms * 255.0)
+    } else {
+        1e-10
+    };
+
+    let mut q_scales = vec![1u8; n_groups];
+    for g in 0..n_groups {
+        let ratio = if row_max_rms > 1e-20 {
+            255.0 * (group_rms[g] / row_max_rms)
+        } else {
+            1.0
+        };
+        q_scales[g] = (ratio.round() as i32).clamp(1, 255) as u8;
+    }
+
+    let mut packed = vec![0u8; n_groups * grp_bytes];
+    let mut decoded_all = vec![[0i8; FLIST_BLOCK]; n_groups];
+
+    for g in 0..n_groups {
+        let eff = row_scale * (q_scales[g] as f32);
+        let (dec, _) = encode_flist_group128_with_eff(
+            &groups[g],
+            eff,
+            half_bpw,
+            beam_width,
+            lut,
+            &mut packed[g * grp_bytes..(g + 1) * grp_bytes],
+        );
+        decoded_all[g] = dec;
+    }
+
+    let mut final_mse = 0.0f64;
+    let mut eff_opt = vec![0.0f64; n_groups];
+    for cd_step in 0..2 {
+        let mut max_eff = 0.0f64;
+        for g in 0..n_groups {
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for j in 0..FLIST_BLOCK {
+                let q = decoded_all[g][j] as f64;
+                num += (groups[g][j] as f64) * q;
+                den += q * q;
+            }
+            let e_g = if den > 1e-20 && num > 0.0 {
+                num / den
+            } else {
+                (row_scale as f64) * (q_scales[g] as f64)
+            };
+            eff_opt[g] = e_g;
+            if e_g > max_eff {
+                max_eff = e_g;
+            }
+        }
+        if max_eff > 1e-20 {
+            let rsc = (max_eff / 255.0) as f32;
+            row_scale = rsc;
+            let rsc_d = rsc as f64;
+            for g in 0..n_groups {
+                q_scales[g] = ((eff_opt[g] / rsc_d).round() as i32).clamp(1, 255) as u8;
+            }
+        }
+        final_mse = 0.0;
+        for g in 0..n_groups {
+            let eff = row_scale * (q_scales[g] as f32);
+            if cd_step == 0 {
+                let (dec, mse_g) = encode_flist_group128_with_eff(
+                    &groups[g],
+                    eff,
+                    half_bpw,
+                    beam_width,
+                    lut,
+                    &mut packed[g * grp_bytes..(g + 1) * grp_bytes],
+                );
+                decoded_all[g] = dec;
+                final_mse += mse_g;
+            } else {
+                let eff_d = eff as f64;
+                for j in 0..FLIST_BLOCK {
+                    let d = (groups[g][j] as f64) - (decoded_all[g][j] as f64) * eff_d;
+                    final_mse += d * d;
+                }
+            }
+        }
+    }
+
+    (row_scale, q_scales, packed, final_mse, energy)
+}
+
 /// Data-Free MoE Heat Ranking + Pair-Coupled `(w13, w2)` `0.5 bpw` Mixed-Bit Allocation (#342).
 ///
 /// Ranks all `n_layers * n_exp` experts by `heat = ||router_row||_2 * expert_energy` and assigns
@@ -706,7 +846,7 @@ pub enum FlistQuantDevice {
 /// Configuration for `quantize_inkling2_bf16_to_flist` / `quantize_qwen38_bf16_to_flist`.
 #[derive(Debug, Clone)]
 pub struct FlistQuantConfig {
-    /// Target average bits per weight across Routed MoE (`2.5`, `3.0`, or `3.5`).
+    /// Target average bits per weight across Routed MoE (`2.5`, `3.0`, `3.5`, or `4.0`).
     pub target_bpw: f64,
     /// Beam width for Weyl 16-bit trellis Viterbi search (default `8`; higher = slower, better SNR).
     pub beam_width: usize,
@@ -716,6 +856,9 @@ pub struct FlistQuantConfig {
     pub threads: usize,
     /// Compute backend (`auto`, `cuda`, or `cpu`).
     pub device: FlistQuantDevice,
+    /// Use FLIST v2 continuous 8-bit per-128-group scales (`q_g ∈ 1..=255`, default `true`)
+    /// instead of legacy 2-bit power-of-2 shifts (`{1, 2, 4, 8}`).
+    pub u8_group_scales: bool,
 }
 
 impl Default for FlistQuantConfig {
@@ -726,6 +869,7 @@ impl Default for FlistQuantConfig {
             max_layers: None,
             threads: 0,
             device: FlistQuantDevice::Auto,
+            u8_group_scales: true,
         }
     }
 }
@@ -943,7 +1087,11 @@ pub fn quantize_inkling2_bf16_to_flist(
             }
             let bf16_all = tv.as_u16_slice();
             let n_groups = cols / FLIST_BLOCK;
-            let shift_bytes_per_row = n_groups.div_ceil(4); // 2 bits per group
+            let shift_bytes_per_row = if cfg.u8_group_scales {
+                n_groups // FLIST v2: 1 byte continuous u8 group scale per 128-group
+            } else {
+                n_groups.div_ceil(4) // FLIST v1: 2 bits power-of-2 shift per group
+            };
 
             // Per-expert output containers
             let mut exp_codes: Vec<Vec<u8>> = vec![Vec::new(); n_exp];
@@ -956,8 +1104,14 @@ pub fn quantize_inkling2_bf16_to_flist(
                 for e in 0..n_exp {
                     let half_bpw = alloc[il * n_exp + e];
                     let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
-                    let out =
-                        gpu.quantize_bf16_matrix(exp_slice, rows, cols, half_bpw, cfg.beam_width)?;
+                    let out = gpu.quantize_bf16_matrix_with_scale_mode(
+                        exp_slice,
+                        rows,
+                        cols,
+                        half_bpw,
+                        cfg.beam_width,
+                        cfg.u8_group_scales,
+                    )?;
                     exp_codes[e] = out.codes;
                     exp_shifts[e] = out.shifts_packed;
                     exp_scales[e] = out.row_scales;
@@ -966,6 +1120,7 @@ pub fn quantize_inkling2_bf16_to_flist(
                 }
             } else {
                 let next_exp = AtomicUsize::new(0);
+                let u8_scales = cfg.u8_group_scales;
                 std::thread::scope(|s| {
                     let ec_ptr = exp_codes.as_mut_ptr() as usize;
                     let esh_ptr = exp_shifts.as_mut_ptr() as usize;
@@ -990,17 +1145,32 @@ pub fn quantize_inkling2_bf16_to_flist(
                             let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
                             for r in 0..rows {
                                 let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
-                                let (sc, sh, pk, mse_r, eng_r) = quantize_bf16_row_flist(
-                                    row_bf16,
-                                    half_bpw,
-                                    cfg.beam_width,
-                                    &lut,
-                                );
+                                let (sc, sh, pk, mse_r, eng_r) = if u8_scales {
+                                    quantize_bf16_row_flist_u8(
+                                        row_bf16,
+                                        half_bpw,
+                                        cfg.beam_width,
+                                        &lut,
+                                    )
+                                } else {
+                                    quantize_bf16_row_flist(
+                                        row_bf16,
+                                        half_bpw,
+                                        cfg.beam_width,
+                                        &lut,
+                                    )
+                                };
                                 scales.push(sc);
                                 codes.extend_from_slice(&pk);
-                                for (g, &sv) in sh.iter().enumerate() {
-                                    shifts_packed[r * shift_bytes_per_row + (g >> 2)] |=
-                                        (sv & 0x3) << ((g & 3) * 2);
+                                if u8_scales {
+                                    shifts_packed
+                                        [r * shift_bytes_per_row..(r + 1) * shift_bytes_per_row]
+                                        .copy_from_slice(&sh);
+                                } else {
+                                    for (g, &sv) in sh.iter().enumerate() {
+                                        shifts_packed[r * shift_bytes_per_row + (g >> 2)] |=
+                                            (sv & 0x3) << ((g & 3) * 2);
+                                    }
                                 }
                                 mse_e += mse_r;
                                 eng_e += eng_r;
@@ -1203,9 +1373,14 @@ pub fn quantize_inkling2_bf16_to_flist(
     };
     let elapsed_secs = t0.elapsed().as_secs_f64();
 
+    let fmt_tag = if cfg.u8_group_scales {
+        "flist_v2"
+    } else {
+        "flist_v1"
+    };
     let manifest = format!(
-        "{{\n  \"format\": \"flist_v1\",\n  \"layers_quantized\": {},\n  \"avg_bpw\": {:.4},\n  \"beam_width\": {},\n  \"total_moe_bytes\": {},\n  \"snr_db\": {:.3},\n  \"sha256\": \"{}\"\n}}\n",
-        n_layers, avg_bpw, cfg.beam_width, total_moe_bytes, snr_db, output_sha256
+        "{{\n  \"format\": \"{}\",\n  \"layers_quantized\": {},\n  \"avg_bpw\": {:.4},\n  \"beam_width\": {},\n  \"total_moe_bytes\": {},\n  \"snr_db\": {:.3},\n  \"sha256\": \"{}\"\n}}\n",
+        fmt_tag, n_layers, avg_bpw, cfg.beam_width, total_moe_bytes, snr_db, output_sha256
     );
     fs::write(output_dir.join("flist_manifest.json"), manifest)
         .map_err(|e| format!("write manifest: {e}"))?;
@@ -1492,7 +1667,11 @@ pub fn quantize_qwen38_bf16_to_flist(
             }
             let bf16_all = tv.as_u16_slice();
             let n_groups = cols / FLIST_BLOCK;
-            let shift_bytes_per_row = n_groups.div_ceil(4);
+            let shift_bytes_per_row = if cfg.u8_group_scales {
+                n_groups
+            } else {
+                n_groups.div_ceil(4)
+            };
 
             let mut exp_codes: Vec<Vec<u8>> = vec![Vec::new(); n_exp];
             let mut exp_shifts: Vec<Vec<u8>> = vec![Vec::new(); n_exp];
@@ -1504,8 +1683,14 @@ pub fn quantize_qwen38_bf16_to_flist(
                 for e in 0..n_exp {
                     let half_bpw = alloc[il * n_exp + e];
                     let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
-                    let out =
-                        gpu.quantize_bf16_matrix(exp_slice, rows, cols, half_bpw, cfg.beam_width)?;
+                    let out = gpu.quantize_bf16_matrix_with_scale_mode(
+                        exp_slice,
+                        rows,
+                        cols,
+                        half_bpw,
+                        cfg.beam_width,
+                        cfg.u8_group_scales,
+                    )?;
                     exp_codes[e] = out.codes;
                     exp_shifts[e] = out.shifts_packed;
                     exp_scales[e] = out.row_scales;
@@ -1514,6 +1699,7 @@ pub fn quantize_qwen38_bf16_to_flist(
                 }
             } else {
                 let next_exp = AtomicUsize::new(0);
+                let u8_scales = cfg.u8_group_scales;
                 std::thread::scope(|s| {
                     let ec_ptr = exp_codes.as_mut_ptr() as usize;
                     let esh_ptr = exp_shifts.as_mut_ptr() as usize;
@@ -1538,17 +1724,32 @@ pub fn quantize_qwen38_bf16_to_flist(
                             let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
                             for r in 0..rows {
                                 let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
-                                let (sc, sh, pk, mse_r, eng_r) = quantize_bf16_row_flist(
-                                    row_bf16,
-                                    half_bpw,
-                                    cfg.beam_width,
-                                    &lut,
-                                );
+                                let (sc, sh, pk, mse_r, eng_r) = if u8_scales {
+                                    quantize_bf16_row_flist_u8(
+                                        row_bf16,
+                                        half_bpw,
+                                        cfg.beam_width,
+                                        &lut,
+                                    )
+                                } else {
+                                    quantize_bf16_row_flist(
+                                        row_bf16,
+                                        half_bpw,
+                                        cfg.beam_width,
+                                        &lut,
+                                    )
+                                };
                                 scales.push(sc);
                                 codes.extend_from_slice(&pk);
-                                for (g, &sv) in sh.iter().enumerate() {
-                                    shifts_packed[r * shift_bytes_per_row + (g >> 2)] |=
-                                        (sv & 0x3) << ((g & 3) * 2);
+                                if u8_scales {
+                                    shifts_packed
+                                        [r * shift_bytes_per_row..(r + 1) * shift_bytes_per_row]
+                                        .copy_from_slice(&sh);
+                                } else {
+                                    for (g, &sv) in sh.iter().enumerate() {
+                                        shifts_packed[r * shift_bytes_per_row + (g >> 2)] |=
+                                            (sv & 0x3) << ((g & 3) * 2);
+                                    }
                                 }
                                 mse_e += mse_r;
                                 eng_e += eng_r;
@@ -1731,9 +1932,14 @@ pub fn quantize_qwen38_bf16_to_flist(
     };
     let elapsed_secs = t0.elapsed().as_secs_f64();
 
+    let fmt_tag = if cfg.u8_group_scales {
+        "q38_flist_v2"
+    } else {
+        "q38_flist_v1"
+    };
     let manifest = format!(
-        "{{\n  \"format\": \"q38_flist_v1\",\n  \"layers_quantized\": {},\n  \"avg_bpw\": {:.4},\n  \"beam_width\": {},\n  \"total_moe_bytes\": {},\n  \"snr_db\": {:.3},\n  \"sha256\": \"{}\"\n}}\n",
-        n_layers, avg_bpw, cfg.beam_width, total_moe_bytes, snr_db, output_sha256
+        "{{\n  \"format\": \"{}\",\n  \"layers_quantized\": {},\n  \"avg_bpw\": {:.4},\n  \"beam_width\": {},\n  \"total_moe_bytes\": {},\n  \"snr_db\": {:.3},\n  \"sha256\": \"{}\"\n}}\n",
+        fmt_tag, n_layers, avg_bpw, cfg.beam_width, total_moe_bytes, snr_db, output_sha256
     );
     fs::write(output_dir.join("flist_manifest.json"), manifest)
         .map_err(|e| format!("write manifest: {e}"))?;
@@ -1816,6 +2022,37 @@ mod tests {
         }
         // At 4.0 bpw (half_bpw=8), SNR should exceed 18 dB
         assert!(prev_snr > 18.0, "4.0 bpw SNR too low: {prev_snr:.2} dB");
+    }
+
+    #[test]
+    fn flist_v2_u8_group_scales_beat_shift2_snr() {
+        let lut = build_flist_gauss_i8_lut();
+        // 4 groups (512 weights) with non-power-of-two group magnitude ratios (1.0, 0.62, 0.37, 0.14)
+        // where 2-bit power-of-2 shifts waste dynamic range and u8 scales excel.
+        let mut bf16_row = [0u16; 512];
+        let mut state = 0xCAFE_BABE_1234_5678u64;
+        let group_gains = [1.0f32, 0.62f32, 0.37f32, 0.14f32];
+        for (i, slot) in bf16_row.iter_mut().enumerate() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u1 = ((state >> 32) as u32 as f32) * (1.0 / 4294967296.0) - 0.5;
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u2 = ((state >> 32) as u32 as f32) * (1.0 / 4294967296.0) - 0.5;
+            let f = (u1 + u2) * 0.25 * group_gains[i / 128];
+            *slot = (f.to_bits() >> 16) as u16;
+        }
+        let (_, _, _, mse_v1, energy_v1) = quantize_bf16_row_flist(&bf16_row, 7, 8, &lut);
+        let (sc_v2, q_u8, packed_v2, mse_v2, energy_v2) =
+            quantize_bf16_row_flist_u8(&bf16_row, 7, 8, &lut);
+        assert!(sc_v2 > 0.0 && sc_v2.is_finite());
+        assert_eq!(q_u8.len(), 4);
+        assert!(q_u8.iter().all(|&q| q >= 1));
+        assert_eq!(packed_v2.len(), 4 * flist_group128_bytes(7));
+        let snr_v1 = 10.0 * (energy_v1 / mse_v1).log10();
+        let snr_v2 = 10.0 * (energy_v2 / mse_v2).log10();
+        assert!(
+            snr_v2 > snr_v1 + 0.3,
+            "expected flist_v2 u8 scales ({snr_v2:.2} dB) to beat flist_v1 shift2 ({snr_v1:.2} dB)"
+        );
     }
 
     #[test]

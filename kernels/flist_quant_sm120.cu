@@ -48,15 +48,18 @@ __device__ __forceinline__ float warp_max_f32(float v) {
 extern "C" __global__ void __launch_bounds__(32, 8) flist_quant_fwht128_prep(
     const uint32_t* __restrict__ bf16_u32,   // [rows, cols / 2] (packed 2×BF16 per u32)
     int32_t rows,
-    int32_t n_groups,                        // cols / 128
+    int32_t n_groups_arg,                    // > 0 => group_amax; < 0 => group_rms (flist_v2 u8)
     float* __restrict__ fwht_out,            // [rows, n_groups * 128]
-    float* __restrict__ group_amax_out,      // [rows, n_groups]
+    float* __restrict__ group_amax_out,      // [rows, n_groups] (amax or rms)
     double* __restrict__ row_energy) {       // [rows]
     const int row = blockIdx.x;
     if (row >= rows) return;
+    const bool want_rms = (n_groups_arg < 0);
+    const int32_t n_groups = want_rms ? -n_groups_arg : n_groups_arg;
     const int lane = threadIdx.x;            // 0..31
 
     __shared__ double s_e[32];
+    __shared__ double s_g[32];
 
     const size_t row_u32_base = static_cast<size_t>(row) * static_cast<size_t>(n_groups) * 64u;
     const size_t row_f32_base = static_cast<size_t>(row) * static_cast<size_t>(n_groups) * 128u;
@@ -115,13 +118,31 @@ extern "C" __global__ void __launch_bounds__(32, 8) flist_quant_fwht128_prep(
         fwht_out[f_off + 2] = v2;
         fwht_out[f_off + 3] = v3;
 
-        float am = fabsf(v0);
-        float a1 = fabsf(v1); if (a1 > am) am = a1;
-        float a2 = fabsf(v2); if (a2 > am) am = a2;
-        float a3 = fabsf(v3); if (a3 > am) am = a3;
-        am = warp_max_f32(am);
-        if (lane == 0) {
-            group_amax_out[static_cast<size_t>(row) * static_cast<size_t>(n_groups) + g] = am;
+        if (want_rms) {
+            double g_lane =
+                static_cast<double>(v0) * static_cast<double>(v0) +
+                static_cast<double>(v1) * static_cast<double>(v1) +
+                static_cast<double>(v2) * static_cast<double>(v2) +
+                static_cast<double>(v3) * static_cast<double>(v3);
+            s_g[lane] = g_lane;
+            __syncwarp();
+            if (lane == 0) {
+                double g_sq = 0.0;
+                for (int i = 0; i < 32; ++i) g_sq += s_g[i];
+                // Emit mean-square `f32` (host takes exact `f64::sqrt` -> 0 `CALL.REL.NOINC`, 0-ULP vs CPU!)
+                group_amax_out[static_cast<size_t>(row) * static_cast<size_t>(n_groups) + g] =
+                    static_cast<float>(g_sq * (1.0 / 128.0));
+            }
+            __syncwarp();
+        } else {
+            float am = fabsf(v0);
+            float a1 = fabsf(v1); if (a1 > am) am = a1;
+            float a2 = fabsf(v2); if (a2 > am) am = a2;
+            float a3 = fabsf(v3); if (a3 > am) am = a3;
+            am = warp_max_f32(am);
+            if (lane == 0) {
+                group_amax_out[static_cast<size_t>(row) * static_cast<size_t>(n_groups) + g] = am;
+            }
         }
     }
 
@@ -296,7 +317,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_quant_trellis_group12
         int word_i = 0;
         int bit_in_word = 0;
         uint32_t state = 0u;
-        const double mult = static_cast<double>(1u << shift);
+        const double mult = static_cast<double>(shift);
         const double eff_d = static_cast<double>(eff_scale);
         double num = 0.0;
         double den = 0.0;

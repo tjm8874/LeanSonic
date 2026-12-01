@@ -2,7 +2,7 @@
 
 > [日本語ガイドはこちら (Japanese Guide)](./FLIST_QUANTIZATION.ja.md)
 
-**FLIST (`flist_v1`)** is LeanSonic's data-free, deterministic MoE quantization format built on `FWHT-128` × LDLQ × 16-bit Open-Start Weyl golden-angle (`0x61C88647u`) `INT8`-codebook trellis × group shifter (`span <= 3`, Lean 4 proved `s32` overflow-free) with per-expert `0.5 bpw` mixed-bit allocation.
+**FLIST (`flist_v1` / `flist_v2`)** is LeanSonic's data-free, deterministic MoE quantization format built on `FWHT-128` × LDLQ × 16-bit Open-Start Weyl golden-angle (`0x61C88647u`) `INT8`-codebook trellis × Lean 4 proved `s32` overflow-free per-128-group scaling (`shift2` in `flist_v1` or continuous `u8 ∈ 1..255` in `flist_v2`, auto-detected at load time) with per-expert `0.5 bpw` mixed-bit allocation.
 
 Both CPU and CUDA GPU (`--device cuda`, bit-exact `SHA-256` identical to CPU) backends are supported with **zero external crates** and **zero calibration dataset required**.
 
@@ -10,12 +10,13 @@ Both CPU and CUDA GPU (`--device cuda`, bit-exact `SHA-256` identical to CPU) ba
 
 ## 1. Quick Reference: Recommended Profiles
 
-| Model | Target BPW | Pack Size | MoE VRAM | Recommended GPU | Key Properties |
-|---|---:|---:|---:|---|---|
-| **Inkling-2-Mini** | `3.0` | `13 GiB` | `8.65 GiB` | 16 GB VRAM (`RTX 5070 Ti` / `5060 Ti`) | `11.27 GiB` solo / `12.58 GiB` w/ DFlash 2, `24/24` Zero-Spill |
-| **Inkling-2-Mini (Loop-Aware)** | **`3.5`** | **`15 GiB`** | `10.07 GiB` | **16 GB VRAM (`RTX 5070 Ti`)** | **4× looped `L8..15` at `4.0 bpw`**, 1-pass `>= 3.0 bpw`; Mean KLD `-18.1%`, Max KLD `-65.3%`, Top-1 `87.75%`; **`14.01 GiB` w/ DFlash 2 (`0` spilled)** |
-| **Qwen3.8-Flash-Next** | `3.0` | `76 GiB` | `42.80 GiB` | 48–72 GB VRAM + 64 GB RAM | U-shape `[2.5, 3.5] bpw`, Engram 100% HostPinned RAM |
-| **Qwen3.8-Flash-Next** | **`3.5`** | **`83 GiB`** | `49.83 GiB` | **72 GB VRAM (`RTX PRO 5000`) + 64 GB RAM** | U-shape `[3.0, 4.0] bpw` (`L0..3`/`L42..47` at `4.0 bpw`), Top-1 **`87.50%`** (ties `IQ3_S`), Weight + MTP in VRAM, Engram 100% HostPinned RAM |
+| Model | Target BPW | Scale Mode | Pack Size | MoE VRAM | Recommended GPU | Key Properties |
+|---|---:|---|---:|---:|---|---|
+| **Inkling-2-Mini** | `3.0` | `shift2` | `13 GiB` | `8.65 GiB` | 16 GB VRAM (`RTX 5070 Ti` / `5060 Ti`) | `11.27 GiB` solo / `12.58 GiB` w/ DFlash 2, `24/24` Zero-Spill |
+| **Inkling-2-Mini (Loop-Aware)** | `3.5` | `shift2` | `15 GiB` | `10.07 GiB` | **16 GB VRAM (`RTX 5070 Ti`)** | 4× looped `L8..15` at `4.0 bpw`, 1-pass `>= 3.0 bpw`; Mean KLD `0.1002`, Max KLD `1.858`, Top-1 `87.75%`; `14.01 GiB` w/ DFlash 2 (`0` spilled) |
+| **Inkling-2-Mini (32 GB HQ)** | **`4.0`** | **`u8` (`flist_v2`)** | **`16 GiB`** | `11.62 GiB` | **32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`)** | **100% experts at `4.0 bpw` + continuous `u8` group scales** (`SNR 20.86 dB`); Mean KLD **`0.0910`**, Max KLD **`1.462`**, Top-1 **`88.14%`**; **`161.5 tok/s` Solo** on `RTX PRO 4500 32GB` (`14.65 GiB` solo / `15.49 GiB` w/ DFlash 2, `~16 GiB` free for 128K KV) |
+| **Qwen3.8-Flash-Next** | `3.0` | `shift2` | `76 GiB` | `42.80 GiB` | 48–72 GB VRAM + 64 GB RAM | U-shape `[2.5, 3.5] bpw`, Engram 100% HostPinned RAM |
+| **Qwen3.8-Flash-Next** | **`3.5`** | **`shift2`** | **`83 GiB`** | `49.83 GiB` | **72 GB VRAM (`RTX PRO 5000`) + 64 GB RAM** | U-shape `[3.0, 4.0] bpw` (`L0..3`/`L42..47` at `4.0 bpw`), Top-1 **`87.50%`**, **`279.8 tok/s`** (`16K→2K`), Weight + MTP in VRAM, Engram 100% HostPinned RAM |
 
 ---
 
@@ -27,15 +28,22 @@ Use any unquantized **BF16** checkpoint (e.g., `orcarouter/Inkling-2-Mini-ablite
 # 1. Download unquantized BF16 source
 hf download orcarouter/Inkling-2-Mini-abliterated --local-dir ./Inkling-2-Mini-BF16
 
-# 2. Recommended (16 GB VRAM fit, best quality): Loop-Aware FLIST 3.50 bpw
+# 2. Recommended (32 GB VRAM HQ): FLIST-v2 4.0 bpw + continuous u8 group scales
+#    - 100% experts at 4.0 bpw, SNR 20.86 dB, Mean KLD 0.0910, Max KLD 1.462, Top-1 88.14%
+#    - ~8.2 min on CUDA GPU (`--device cuda`), 161.5 tok/s Solo on RTX PRO 4500 32GB
+leansonic quantize-flist \
+  --input  ./Inkling-2-Mini-BF16 \
+  --output ./inkling2-flist-v2-4.0bpw \
+  --bpw 4.0 --scale-mode u8 --beam 8 --device cuda
+
+# 2b. Recommended (16 GB VRAM fit): Loop-Aware FLIST 3.50 bpw
 #    - 4× looped middle cycle (L8..15) boosted 1.60× -> 4.0 bpw
 #    - Entry/Exit boundaries (L0, L23) boosted 1.25×
 #    - 1-pass outer layers (L1..7, L16..22) clamped >= 3.0 bpw (zero 2.5 bpw outliers)
-#    - ~9.5 min on CUDA GPU (`--device cuda`), bit-exact SHA-256 with CPU
 leansonic quantize-flist \
   --input  ./Inkling-2-Mini-BF16 \
   --output ./inkling2-flist-loop350 \
-  --bpw 3.5 --beam 8 --device cuda
+  --bpw 3.5 --scale-mode shift2 --beam 8 --device cuda
 
 # 2b. Ultra-compact alternative (3.0 bpw, 13 GiB pack)
 leansonic quantize-flist \
@@ -84,7 +92,8 @@ leansonic quantize-flist \
   --input  <bf16_dir> \
   [--base  <q38_q4_base_dir>] \
   --output <out_dir> \
-  [--bpw   2.5|3.0|3.25|3.5] \
+  [--bpw   2.5|3.0|3.25|3.5|4.0] \
+  [--scale-mode u8|shift2] \
   [--beam  8] \
   [--device auto|cuda|cpu] \
   [--max-layers N] \
