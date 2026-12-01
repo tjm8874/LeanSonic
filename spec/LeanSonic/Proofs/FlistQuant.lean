@@ -73,10 +73,32 @@ theorem flist_shifter_s32_no_overflow :
     2304 * (127 * 2 ^ 3) * 127 < 2 ^ 31 := by
   decide
 
+/-- **FLIST v2 Continuous `u8` Per-Group Scale `s32` Non-Overflow Theorem (v1.9.8)**:
+    With `128`-element group dot product `|dot| ≤ 128 * 127 * 127 = 2,064,512` and
+    continuous 8-bit group scale multiplier `g_q ∈ 1..255`, the scaled integer group product
+    `dot * g_q` has magnitude `≤ 526,450,560 < 2^31 = 2,147,483,648`. Hence per-group
+    `int32` multiplication is exact with zero overflow and zero extra FP conversion cost. -/
+theorem flist_v2_u8_scale_s32_no_overflow :
+    128 * 127 * 127 * 255 < 2 ^ 31 := by
+  decide
+
 /-- Total `Inkling-2-Mini` Routed MoE parameter count (`24` layers × `128` experts ×
     `(2304*2304 + 2304*1152) = 24,441,028,608`). -/
 def flistInk2MoeParams : Nat :=
   24 * 128 * (2304 * 2304 + 2304 * 1152)
+
+/-- **32 GB High-Quality `4.0 bpw` `Inkling-2-Mini` VRAM Budget Theorem (v1.9.8)**:
+    At `4.0 bpw` (`halfBpw = 8`) across 100% of experts + `u8` group scales (`1 B / 128`),
+    plus non-MoE dense weights (`2.5 GiB`), DFlash 2 drafter (`1.0 GiB`), and `128K` KV
+    (`8.0 GiB`), total VRAM stays strictly inside `32 GiB` (`RTX PRO 4500 32GB`) with zero spill. -/
+theorem flist_inkling2_32gb_4bpw_hq_budget :
+    let moeBytes40 := flistInk2MoeParams * 8 / 16
+    let u8ScaleBytes := flistInk2MoeParams / 128
+    let denseAndDrafterAndKv := (2560 + 1024 + 8192) * (1024 * 1024)
+    let vram32GiB := 32 * (1024 * 1024 * 1024)
+    moeBytes40 + u8ScaleBytes + denseAndDrafterAndKv < vram32GiB := by
+  unfold flistInk2MoeParams
+  decide
 
 /-- **16 GB Zero-Spill VRAM Budget Theorem (#342)**:
     At `3.0 bpw` (`halfBpw = 6`) or `3.5 bpw` (`halfBpw = 7`) plus scale/metadata overhead

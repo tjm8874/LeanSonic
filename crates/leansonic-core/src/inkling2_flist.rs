@@ -103,6 +103,9 @@ pub struct FlistExpertMatrixGpu {
     pub rows: usize,
     pub cols: usize,
     pub n_exp: usize,
+    /// `true` for FLIST v2 continuous 8-bit per-128-group scales (`shifts` shape `[n_exp, rows, n_groups]`);
+    /// `false` for legacy FLIST v1 2-bit power-of-2 shifts (`shifts` shape `[n_exp, rows, ceil(n_groups / 4)]`).
+    pub u8_group_scales: bool,
 }
 
 impl FlistExpertMatrixGpu {
@@ -150,6 +153,8 @@ impl FlistExpertMatrixGpu {
             hbpw_pad.push(0);
         }
 
+        let n_groups = cols / FLIST_BLOCK;
+        let u8_group_scales = shifts_tv.shape.last().copied().unwrap_or(0) == n_groups;
         Ok(Self {
             codes: DeviceBuf::from_host_bytes(ctx, codes_tv.data)?,
             shifts: DeviceBuf::from_host_bytes(ctx, &shifts_pad)?,
@@ -159,6 +164,7 @@ impl FlistExpertMatrixGpu {
             rows,
             cols,
             n_exp,
+            u8_group_scales,
         })
     }
 
@@ -197,6 +203,8 @@ impl FlistExpertMatrixGpu {
             hbpw_pad.push(0);
         }
 
+        let n_groups = cols / FLIST_BLOCK;
+        let u8_group_scales = shifts_tv.shape.last().copied().unwrap_or(0) == n_groups;
         Ok(Self {
             codes: DeviceBuf::from_host_bytes(ctx, codes_tv.data)?,
             shifts: DeviceBuf::from_host_bytes(ctx, &shifts_pad)?,
@@ -206,6 +214,7 @@ impl FlistExpertMatrixGpu {
             rows,
             cols,
             n_exp,
+            u8_group_scales,
         })
     }
 
@@ -293,7 +302,11 @@ pub fn launch_flist_moe_top8_gemv(
     let (mut pids, mut pxq, mut pxs) = (topk_ids_ptr, x_q_ptr, x_scale_ptr);
     let (mut r, mut ng, mut tk, mut psx, mut py) = (
         mat.rows as i32,
-        n_groups as i32,
+        if mat.u8_group_scales {
+            -(n_groups as i32)
+        } else {
+            n_groups as i32
+        },
         top_k as i32,
         i32::from(per_slot_x),
         y_out_ptr,
@@ -366,7 +379,11 @@ pub fn launch_flist_moe_grouped(
         top_k as i32,
         i32::from(per_slot_x),
         mat.rows as i32,
-        n_groups as i32,
+        if mat.u8_group_scales {
+            -(n_groups as i32)
+        } else {
+            n_groups as i32
+        },
         y_out_ptr,
     );
     let mut args = [
