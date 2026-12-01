@@ -265,4 +265,38 @@ theorem flist_q38_verify_dp4a_csr_smem_3cta :
     smemBytes = 25332 ∧ 3 * smemBytes ≤ 99 * 1024 := by
   decide
 
+/-- **2-Group Parallel Decode `flist_q38_moe_grouped_tc_i8` SMEM & Occupancy Bound (Issue #401, v1.10.0)**:
+    Decoding two groups (`g`, `g+1`) in parallel across all `256` threads uses
+    `256 + 2 × 128 × 33 × 4 + 64 × 33 × 4 + 2 × 128 × 4 + 256 + 256 = 44,032 B` SMEM,
+    staying under the `48 KiB` static SMEM limit and fitting `2 CTAs/SM` inside Blackwell's `99 KiB` SMEM. -/
+theorem flist_q38_grouped_tc_2group_smem_2ctas :
+    let smemBytes := 256 + 2 * 128 * 33 * 4 + 64 * 33 * 4 + 2 * 128 * 4 + 256 + 256
+    smemBytes = 44032 ∧ smemBytes ≤ 48 * 1024 ∧ 2 * smemBytes ≤ 99 * 1024 := by
+  decide
+
+/-- **Inkling-2-Mini CSR Weight-Reuse `dp4a` Verify SMEM & Occupancy Bound (Issue #403, v1.10.0)**:
+    `flist_ink2_moe_verify_dp4a` stages `8` tokens × `18` groups (`21,600 B` SMEM total),
+    fitting `3 CTAs/SM` inside Blackwell's `99 KiB` SMEM (`3 × 21,600 = 64,800 ≤ 101,376`). -/
+theorem flist_ink2_verify_dp4a_smem_3ctas :
+    let smemBytes := 256 + 8 * 18 * 32 * 4 + 8 * 18 * 4 + 32 + 32 * 18 * 4
+    smemBytes = 21600 ∧ 3 * smemBytes ≤ 99 * 1024 := by
+  decide
+
+/-- **Blackwell BF16 Tensor Core `B <= 8` Q4 Verify GEMM SMEM & Occupancy Bound (Issue #403, v1.10.0)**:
+    `q38_q4_gemm_b8_tc_bf16` (`mma.sync.m16n8k16.f32.bf16.bf16.f32`) uses `6,304 B` SMEM
+    (`32 B` exact BF16 0..15 LUT + `2,048 B` `s_x` + `128 B` `s_xsum` + `4,096 B` `s_red`),
+    fitting `6 CTAs/SM` inside Blackwell's `99 KiB` SMEM with exact `N = 8` match for `B = 8` verify. -/
+theorem q38_q4_gemm_b8_tc_bf16_smem_6ctas :
+    let smemBytes := 32 + 4 * 8 * 16 * 4 + 4 * 8 * 4 + 4 * 32 * 8 * 4
+    smemBytes = 6304 ∧ 6 * smemBytes ≤ 99 * 1024 ∧ 8 % 8 = 0 := by
+  decide
+
+/-- **`FLIST-v2` Hybrid Outlier-Protected Scale Bound (Issue #402, v1.10.0)**:
+    Setting `eff_mean_sq = max(mean_sq, (amax * 41 / 127)^2)` guarantees that the chosen scale
+    never falls below the outlier-safe floor `(amax * 41 / 127)^2`, while remaining `≥ mean_sq`. -/
+theorem flist_v2_hybrid_scale_outlier_safe (meanSq outlierFloor : Nat) :
+    let eff := max meanSq outlierFloor
+    meanSq ≤ eff ∧ outlierFloor ≤ eff := by
+  exact ⟨Nat.le_max_left meanSq outlierFloor, Nat.le_max_right meanSq outlierFloor⟩
+
 end LeanSonic.Proofs

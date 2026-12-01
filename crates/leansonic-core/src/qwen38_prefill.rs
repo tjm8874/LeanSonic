@@ -374,6 +374,49 @@ impl Qwen38GpuEngine {
         self.project_packed_i8_strided(stream, bb, planes, x_i8_triple, output, shape, shape.0)
     }
 
+    /// Runs a dense Q4 projection `[rows, cols] × [batch, cols]^T -> [batch, rows]` using the
+    /// wide Tensor Core MXFP8/INT8 prefill path when `wide_prefill` is resident and `batch >= 32`.
+    /// Reuses the bottom of `wide_prefill`'s scratch arena (`work_base_ptr()`) for quantized `x`
+    /// and the top (`weight_tile_region()`) for unpacked weights — zero extra VRAM allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_project_f32_wide(
+        &self,
+        stream: CUstream,
+        planes: (CUdeviceptr, CUdeviceptr, CUdeviceptr),
+        x_f32: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+    ) -> Result<bool, String> {
+        let Some(wp) = self.wide_prefill.as_ref() else {
+            return Ok(false);
+        };
+        if self.fns.gdn_wy.is_none()
+            || batch < 32
+            || batch > wp.rows
+            || !cols.is_multiple_of(64)
+            || !rows.is_multiple_of(64)
+        {
+            return Ok(false);
+        }
+        let bb = &wp.batch;
+        if !bb.alias_wide {
+            return Ok(false);
+        }
+        let k_groups64 = cols / 64;
+        let x_bytes = ((batch * cols + 255) & !255) + batch * k_groups64 * 4 + 256;
+        let dst_base = bb.work_base_ptr();
+        let (wt_ptr, _) = bb.weight_tile_region(batch);
+        if dst_base + (x_bytes as u64) > wt_ptr {
+            return Ok(false);
+        }
+        let x_i8_triple =
+            self.quant_prefill_i8_to(stream, x_f32, 0, batch, cols, k_groups64, dst_base)?;
+        self.project_packed_i8(stream, bb, planes, x_i8_triple, y_f32, (rows, cols, batch))?;
+        Ok(true)
+    }
+
     // Reuse the top of the wide scratch arena for unpacked FP16 weight tiles;
     // output rows retain the full stride.
     #[allow(clippy::too_many_arguments)]

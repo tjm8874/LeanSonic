@@ -118,3 +118,24 @@ leansonic quantize-flist \
   leansonic eval-kld --weights <flist_dir> --ref <bf16_reference.kld>
   ```
 - **Determinism**: Every run emits `flist_manifest.json` with `avg_bpw`, `snr_db`, `total_moe_bytes`, and `sha256`. `--device cuda` and `--device cpu` produce identical bit-exact `SHA-256` digests.
+
+---
+
+## v1.10.0 Full-Sweep Benchmarks (RTX PRO 5000 72GB & RTX PRO 4500 32GB)
+
+### Qwen3.8-Flash-Next (`16K → 2K`, RTX PRO 5000 72GB, 100% HostPinned THP Engram)
+
+| Engine / Pack | Size / VRAM | 16K Prefill | 2K Decode (`--spec auto`) | Quality (16-row / 176-row Mean KLD & Top-1) |
+| :--- | :---: | :---: | :---: | :---: |
+| **LeanSonic `v1.10.0` `FLIST 3.5 bpw`** | `~36.9 GiB` VRAM | **`5,026.5 tok/s`** (`+591 tok/s`) | **`300.8 – 311.3 tok/s`** (`B=8: 24.1 ms`) | `0.1014` (`87.5%`) / `0.546` (`FLIST-v2` hybrid `u8`: `18.13 dB` SNR, `+1.2 dB` vs v1) |
+| **LeanSonic `v1.10.0` `Z24`** | `~56.7 GiB` VRAM | **`7,900.7 tok/s`** (solo) / `6,308 tok/s` (`spec`) | `173–221.7 tok/s` | **`0.0826` (`93.75%`) / `0.1209` (`87.50%`, `154/176`)** |
+| Basalt (`IQ3_S`) | `81 GiB` | `7,002 tok/s` | `276.5 tok/s` | `0.0885` (`87.50%`, 16-row) |
+| Strata (`IQ3_S`) | `~81 GiB` | `3,401 tok/s` | `141.3 tok/s` | — |
+
+### Inkling-2-Mini DFlash 2 (`K=7`) CSR Weight-Reuse `dp4a` Verify (`RTX PRO 4500 32GB`, `0-ULP`)
+
+| Pack | Solo Decode | DFlash 2 `K=7` (`v1.9.10`) | **DFlash 2 `K=7` (`v1.10.0`)** | Gain |
+| :--- | :---: | :---: | :---: | :---: |
+| `FLIST-v2 4.0 bpw` (32 GB HQ) | `161.5 tok/s` | `119.7 tok/s` | **`164.5 tok/s`** | **`+37.4%`** |
+| `FLIST-v2 6.0 bpw` (32 GB Near-Lossless) | `122.0 tok/s` | `109.4 tok/s` | **`135.8 tok/s`** | **`+24.1%`** |
+| `FLIST-v1 3.5 bpw` (Loop-Aware 16 GB) | `167.2 tok/s` | `146.3 tok/s` | **`172.6 tok/s`** | **`+18.0%`** |
