@@ -61,7 +61,7 @@ fn is_qwen38_weights_dir(dir: &Path, model_flag: &str) -> bool {
 }
 
 fn print_help() {
-    println!("LeanSonic v1.9.1 — Lean 4-Verified Blackwell Inference Engine & OpenAI Server");
+    println!("LeanSonic v1.9.2 — Lean 4-Verified Blackwell Inference Engine & OpenAI Server");
     println!();
     println!("USAGE:");
     println!(
@@ -406,7 +406,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                         .and_then(|s| s.parse().ok())
                 })
                 .unwrap_or(0)
-                .min(7);
+                .min(8);
             let mut gpu = Qwen38GpuEngine::load_from_dir_for_spec(dir, max_ctx, true, spec_k > 0)?;
             let mut mtp_opt = if spec_k > 0
                 && gpu.supports_batched_verify()
@@ -720,16 +720,16 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `--spec <K>` (`0..=7`, MTP depth) or `--spec auto` (Qwen3.8: per-cycle choice between a
-/// suffix draft of up to 7 tokens and confidence-gated MTP at depth `1..=7`, #297/#306).
+/// `--spec <K>` (`0..=8`, MTP depth) or `--spec auto` (Qwen3.8: per-cycle choice between a
+/// suffix draft of up to 8 tokens and confidence-gated MTP at depth `1..=8`, #297/#306/v1.9.2).
 fn parse_spec_flag(raw: &str) -> Result<(Option<usize>, bool), String> {
     if raw == "auto" {
         // MTP depth cap for `auto`: the whole `W = 8` verify window (#306).
-        return Ok((Some(7), true));
+        return Ok((Some(8), true));
     }
     raw.parse::<usize>()
         .map(|k| (Some(k), false))
-        .map_err(|_| format!("invalid --spec: {raw} (expected 0..=7 or `auto`)"))
+        .map_err(|_| format!("invalid --spec: {raw} (expected 0..=8 or `auto`)"))
 }
 
 fn parse_bench_tokens(spec: &str) -> Result<Vec<u32>, String> {
@@ -851,7 +851,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     .and_then(|s| s.parse().ok())
             })
             .unwrap_or(0)
-            .min(7);
+            .min(8);
         let mut gpu =
             Qwen38GpuEngine::load_from_dir_for_spec(dir_path, max_ctx, use_graph, spec_k > 0)?;
         let mut mtp_opt = if spec_k > 0
@@ -1842,9 +1842,12 @@ fn main() -> ExitCode {
 }
 
 fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
-    use leansonic_core::flist_quant::{quantize_inkling2_bf16_to_flist, FlistQuantConfig};
+    use leansonic_core::flist_quant::{
+        quantize_inkling2_bf16_to_flist, quantize_qwen38_bf16_to_flist, FlistQuantConfig,
+    };
 
     let mut input: Option<String> = None;
+    let mut base: Option<String> = None;
     let mut output: Option<String> = None;
     let mut cfg = FlistQuantConfig::default();
 
@@ -1854,6 +1857,10 @@ fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
             "--input" | "-i" => {
                 i += 1;
                 input = args.get(i).cloned();
+            }
+            "--base" => {
+                i += 1;
+                base = args.get(i).cloned();
             }
             "--output" | "-o" => {
                 i += 1;
@@ -1899,7 +1906,16 @@ fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
 
     let in_dir = input.ok_or("missing required --input <bf16_dir>")?;
     let out_dir = output.ok_or("missing required --output <out_dir>")?;
-    let report = quantize_inkling2_bf16_to_flist(Path::new(&in_dir), Path::new(&out_dir), &cfg)?;
+    let report = if let Some(base_dir) = base {
+        quantize_qwen38_bf16_to_flist(
+            Path::new(&in_dir),
+            Path::new(&base_dir),
+            Path::new(&out_dir),
+            &cfg,
+        )?
+    } else {
+        quantize_inkling2_bf16_to_flist(Path::new(&in_dir), Path::new(&out_dir), &cfg)?
+    };
     println!(
         "{{\"format\":\"flist_v1\",\"layers\":{},\"avg_bpw\":{:.4},\"moe_gib\":{:.3},\"snr_db\":{:.3},\"sha256\":\"{}\",\"elapsed_s\":{:.2}}}",
         report.layers_quantized,

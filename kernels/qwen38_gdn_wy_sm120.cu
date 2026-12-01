@@ -1593,7 +1593,7 @@ extern "C" __global__ __launch_bounds__(512) void q38_moe_build_active_b8(
     int32_t* expert_offsets,               // [513]
     int32_t* expert_pairs,                 // [b_count * 10]
     int32_t* active_experts) {             // [b_count * 10 + 1] (`512` = shared, `-1` = inactive)
-    __shared__ int32_t smem_sel[80];
+    __shared__ int32_t smem_sel[160];
     __shared__ int32_t smem_warp_tot[16];
     __shared__ int32_t smem_act_tot[16];
 

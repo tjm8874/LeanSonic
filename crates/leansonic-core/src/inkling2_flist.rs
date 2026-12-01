@@ -13,11 +13,11 @@ use crate::cuda_ffi::{
     DeviceBuf,
 };
 use crate::flist_quant::{build_flist_gauss_i8_lut, FLIST_BLOCK};
-use crate::safetensors::MappedSafeTensors;
+use crate::safetensors::{MappedSafeTensors, ShardedSafeTensors};
 
 pub const FLIST_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_flist_sm120.cu");
 
-pub const FLIST_KERNEL_NAMES: [&str; 7] = [
+pub const FLIST_KERNEL_NAMES: [&str; 13] = [
     "flist_fwht128_quant_i8",
     "flist_gemv_i8_dp4a",
     "flist_moe_top8_gemv_i8_dp4a",
@@ -25,6 +25,12 @@ pub const FLIST_KERNEL_NAMES: [&str; 7] = [
     "flist_moe_weighted_sum",
     "flist_moe_grouped_i8_dp4a",
     "flist_moe_verify_tc_i8",
+    "flist_q38_moe_gemv_i8_dp4a",
+    "flist_q38_swiglu_fwht128_quant_i8",
+    "flist_q38_moe_weighted_add",
+    "flist_q38_moe_verify_tc_i8",
+    "flist_q38_moe_grouped_tc_i8",
+    "flist_q38_sh_swiglu_f32",
 ];
 
 #[derive(Clone, Copy)]
@@ -36,6 +42,12 @@ pub struct FlistModuleFns {
     pub moe_weighted_sum: CUfunction,
     pub moe_grouped_i8_dp4a: CUfunction,
     pub moe_verify_tc_i8: CUfunction,
+    pub q38_moe_gemv_i8_dp4a: CUfunction,
+    pub q38_swiglu_fwht128_quant_i8: CUfunction,
+    pub q38_moe_weighted_add: CUfunction,
+    pub q38_moe_verify_tc_i8: CUfunction,
+    pub q38_moe_grouped_tc_i8: CUfunction,
+    pub q38_sh_swiglu_f32: CUfunction,
 }
 
 unsafe impl Send for FlistModuleFns {}
@@ -54,7 +66,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
             "cuModuleLoadData(flist)",
         )?;
     }
-    let mut f: [CUfunction; 7] = [core::ptr::null_mut(); 7];
+    let mut f: [CUfunction; 13] = [core::ptr::null_mut(); 13];
     for (h, name) in f.iter_mut().zip(FLIST_KERNEL_NAMES) {
         let c = std::ffi::CString::new(name).unwrap();
         unsafe {
@@ -69,6 +81,12 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
         moe_weighted_sum: f[4],
         moe_grouped_i8_dp4a: f[5],
         moe_verify_tc_i8: f[6],
+        q38_moe_gemv_i8_dp4a: f[7],
+        q38_swiglu_fwht128_quant_i8: f[8],
+        q38_moe_weighted_add: f[9],
+        q38_moe_verify_tc_i8: f[10],
+        q38_moe_grouped_tc_i8: f[11],
+        q38_sh_swiglu_f32: f[12],
     })
 }
 
@@ -88,6 +106,57 @@ impl FlistExpertMatrixGpu {
     /// Returns true if `st` contains FLIST v1 tensors for `full_name`.
     pub fn exists_in(st: &MappedSafeTensors, full_name: &str) -> bool {
         st.get(&format!("{full_name}.flist_v1.codes")).is_some()
+    }
+
+    /// Returns true if sharded `st` contains FLIST v1 tensors for `full_name`.
+    pub fn exists_in_sharded(st: &ShardedSafeTensors, full_name: &str) -> bool {
+        st.get(&format!("{full_name}.flist_v1.codes")).is_some()
+    }
+
+    /// Loads `full_name.flist_v1.{codes,shifts,scales,half_bpw,offsets}` from sharded safetensors to VRAM.
+    pub fn load_sharded(
+        ctx: &Arc<CudaContextHandle>,
+        st: &ShardedSafeTensors,
+        full_name: &str,
+        n_exp: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, String> {
+        let codes_tv = st
+            .get(&format!("{full_name}.flist_v1.codes"))
+            .ok_or_else(|| format!("missing {full_name}.flist_v1.codes"))?;
+        let shifts_tv = st
+            .get(&format!("{full_name}.flist_v1.shifts"))
+            .ok_or_else(|| format!("missing {full_name}.flist_v1.shifts"))?;
+        let scales_tv = st
+            .get(&format!("{full_name}.flist_v1.scales"))
+            .ok_or_else(|| format!("missing {full_name}.flist_v1.scales"))?;
+        let hbpw_tv = st
+            .get(&format!("{full_name}.flist_v1.half_bpw"))
+            .ok_or_else(|| format!("missing {full_name}.flist_v1.half_bpw"))?;
+        let off_tv = st
+            .get(&format!("{full_name}.flist_v1.offsets"))
+            .ok_or_else(|| format!("missing {full_name}.flist_v1.offsets"))?;
+
+        let mut shifts_pad = shifts_tv.data.to_vec();
+        while shifts_pad.len() % 4 != 0 {
+            shifts_pad.push(0);
+        }
+        let mut hbpw_pad = hbpw_tv.data.to_vec();
+        while hbpw_pad.len() % 4 != 0 {
+            hbpw_pad.push(0);
+        }
+
+        Ok(Self {
+            codes: DeviceBuf::from_host_bytes(ctx, codes_tv.data)?,
+            shifts: DeviceBuf::from_host_bytes(ctx, &shifts_pad)?,
+            scales: DeviceBuf::from_host_bytes(ctx, scales_tv.data)?,
+            half_bpw: DeviceBuf::from_host_bytes(ctx, &hbpw_pad)?,
+            offsets: DeviceBuf::from_host_bytes(ctx, off_tv.data)?,
+            rows,
+            cols,
+            n_exp,
+        })
     }
 
     /// Loads `full_name.flist_v1.{codes,shifts,scales,half_bpw,offsets}` directly to VRAM.
@@ -897,6 +966,317 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an SM120 GPU; run under compute-sanitizer --tool memcheck --padding 65536"]
+    fn exact_size_q38_flist_kernels_match_cpu() -> Result<(), String> {
+        let ctx = CudaContextHandle::init(0)?;
+        let fns = load_flist_kernels(&ctx)?;
+        let lut = build_flist_gauss_i8_lut();
+        let lut_u8: &[u8] =
+            unsafe { core::slice::from_raw_parts(lut.as_ptr().cast::<u8>(), lut.len()) };
+        let d_lut = DeviceBuf::from_host_bytes(&ctx, lut_u8)?;
+
+        // Qwen3.8 dimensions: `n_exp = 16`, `top_k = 10`, `B = 9` (Spec = 8!), `w13` `[1280, 2560]` (`n_groups = 20`)
+        let n_exp = 16usize;
+        let rows = 1280usize;
+        let cols = 2560usize;
+        let n_groups = cols / FLIST_BLOCK; // 20
+        let shift_bytes_per_row = n_groups.div_ceil(4); // 5
+        let batch = 9usize;
+        let top_k = 10usize;
+
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((rng >> 32) as u32 as f32) * (1.0 / 4294967296.0) - 0.5) * 0.5
+        };
+
+        let x_host: Vec<f32> = (0..batch * cols).map(|_| next_f32()).collect();
+        let d_x = DeviceBuf::from_host_bytes(
+            &ctx,
+            &x_host
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+        let d_xq = DeviceBuf::alloc_zeroed(&ctx, batch * n_groups * 32 * 4)?;
+        let d_xs = DeviceBuf::alloc_zeroed(&ctx, batch * n_groups * 4)?;
+        let (mut px, mut ng, mut pxq, mut pxs) = (d_x.ptr, n_groups as i32, d_xq.ptr, d_xs.ptr);
+        let mut args_fw = [
+            (&mut px as *mut _) as *mut c_void,
+            (&mut ng as *mut _) as *mut c_void,
+            (&mut pxq as *mut _) as *mut c_void,
+            (&mut pxs as *mut _) as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.fwht128_quant_i8,
+                    n_groups as u32,
+                    batch as u32,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    args_fw.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "flist_fwht128_quant_i8",
+            )?;
+        }
+        ctx.sync_stream(ctx.compute_stream)?;
+
+        let mut flat_codes = Vec::new();
+        let mut flat_shifts = Vec::new();
+        let mut flat_scales = Vec::new();
+        let mut half_bpws = Vec::new();
+        let mut offsets = Vec::new();
+        for e in 0..n_exp {
+            let hbpw = [5u8, 6, 7][e % 3];
+            while flat_codes.len() % 128 != 0 {
+                flat_codes.push(0);
+            }
+            offsets.push(flat_codes.len() as u64);
+            half_bpws.push(hbpw);
+            for _r in 0..rows {
+                let row_bf16: Vec<u16> = (0..cols)
+                    .map(|_| (next_f32().to_bits() >> 16) as u16)
+                    .collect();
+                let (sc, sh, pk, _, _) = quantize_bf16_row_flist(&row_bf16, hbpw, 4, &lut);
+                flat_scales.extend_from_slice(&sc.to_le_bytes());
+                flat_codes.extend_from_slice(&pk);
+                let mut sh_row = vec![0u8; shift_bytes_per_row];
+                for (g, &sv) in sh.iter().enumerate() {
+                    sh_row[g >> 2] |= (sv & 3) << ((g & 3) * 2);
+                }
+                flat_shifts.extend_from_slice(&sh_row);
+            }
+        }
+        while flat_codes.len() % 128 != 0 {
+            flat_codes.push(0);
+        }
+        offsets.push(flat_codes.len() as u64);
+        while flat_shifts.len() % 4 != 0 {
+            flat_shifts.push(0);
+        }
+        while half_bpws.len() % 4 != 0 {
+            half_bpws.push(0);
+        }
+        let offsets_bytes: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let d_codes = DeviceBuf::from_host_bytes(&ctx, &flat_codes)?;
+        let d_shifts = DeviceBuf::from_host_bytes(&ctx, &flat_shifts)?;
+        let d_scales = DeviceBuf::from_host_bytes(&ctx, &flat_scales)?;
+        let d_hbpw = DeviceBuf::from_host_bytes(&ctx, &half_bpws)?;
+        let d_off = DeviceBuf::from_host_bytes(&ctx, &offsets_bytes)?;
+
+        let mut topk_ids = vec![0i32; batch * top_k];
+        for b in 0..batch {
+            for k in 0..top_k {
+                topk_ids[b * top_k + k] = ((b * 3 + k) % n_exp) as i32;
+            }
+        }
+        let d_ids = DeviceBuf::from_host_bytes(
+            &ctx,
+            &topk_ids
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+
+        let mut exp_off = vec![0i32; 513];
+        let mut buckets: Vec<Vec<i32>> = vec![Vec::new(); 512];
+        for (p, &eid) in topk_ids.iter().enumerate() {
+            let b = p / top_k;
+            let k = p % top_k;
+            buckets[eid as usize].push(((b as i32) << 8) | (k as i32));
+        }
+        let mut exp_pairs = Vec::with_capacity(batch * top_k);
+        let mut active = Vec::new();
+        for (e, bkt) in buckets.iter().enumerate() {
+            exp_off[e] = exp_pairs.len() as i32;
+            if !bkt.is_empty() {
+                active.push(e as i32);
+                exp_pairs.extend_from_slice(bkt);
+            }
+        }
+        exp_off[512] = exp_pairs.len() as i32;
+        while active.len() < batch * top_k + 1 {
+            active.push(-1);
+        }
+        let d_eoff = DeviceBuf::from_host_bytes(
+            &ctx,
+            &exp_off
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+        let d_epairs = DeviceBuf::from_host_bytes(
+            &ctx,
+            &exp_pairs
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+        let d_eact = DeviceBuf::from_host_bytes(
+            &ctx,
+            &active
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+
+        let d_y_gemv = DeviceBuf::alloc_zeroed(&ctx, batch * top_k * rows * 4)?;
+        let d_y_ver = DeviceBuf::alloc_zeroed(&ctx, batch * top_k * rows * 4)?;
+        let d_y_grp = DeviceBuf::alloc_zeroed(&ctx, batch * top_k * rows * 4)?;
+
+        let (mut pc, mut po, mut ph, mut psh, mut psc, mut plut) = (
+            d_codes.ptr,
+            d_off.ptr,
+            d_hbpw.ptr,
+            d_shifts.ptr,
+            d_scales.ptr,
+            d_lut.ptr,
+        );
+        let (mut pids, mut peo, mut pep, mut pea) =
+            (d_ids.ptr, d_eoff.ptr, d_epairs.ptr, d_eact.ptr);
+        let (mut rr, mut tk, mut zero_i) = (rows as i32, top_k as i32, 0i32);
+        let (mut py_g, mut py_v, mut py_p) = (d_y_gemv.ptr, d_y_ver.ptr, d_y_grp.ptr);
+
+        let mut a1 = [
+            (&mut pc as *mut _) as *mut c_void,
+            (&mut po as *mut _) as *mut c_void,
+            (&mut ph as *mut _) as *mut c_void,
+            (&mut psh as *mut _) as *mut c_void,
+            (&mut psc as *mut _) as *mut c_void,
+            (&mut plut as *mut _) as *mut c_void,
+            (&mut pids as *mut _) as *mut c_void,
+            (&mut pxq as *mut _) as *mut c_void,
+            (&mut pxs as *mut _) as *mut c_void,
+            (&mut rr as *mut _) as *mut c_void,
+            (&mut ng as *mut _) as *mut c_void,
+            (&mut tk as *mut _) as *mut c_void,
+            (&mut zero_i as *mut _) as *mut c_void,
+            (&mut py_g as *mut _) as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.q38_moe_gemv_i8_dp4a,
+                    80,
+                    top_k as u32,
+                    batch as u32,
+                    320,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    a1.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "flist_q38_moe_gemv_i8_dp4a",
+            )?;
+        }
+
+        let mut a2 = [
+            (&mut pc as *mut _) as *mut c_void,
+            (&mut po as *mut _) as *mut c_void,
+            (&mut ph as *mut _) as *mut c_void,
+            (&mut psh as *mut _) as *mut c_void,
+            (&mut psc as *mut _) as *mut c_void,
+            (&mut plut as *mut _) as *mut c_void,
+            (&mut pxq as *mut _) as *mut c_void,
+            (&mut pxs as *mut _) as *mut c_void,
+            (&mut peo as *mut _) as *mut c_void,
+            (&mut pep as *mut _) as *mut c_void,
+            (&mut pea as *mut _) as *mut c_void,
+            (&mut zero_i as *mut _) as *mut c_void,
+            (&mut rr as *mut _) as *mut c_void,
+            (&mut ng as *mut _) as *mut c_void,
+            (&mut py_v as *mut _) as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.q38_moe_verify_tc_i8,
+                    10,
+                    (batch * top_k + 1) as u32,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    a2.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "flist_q38_moe_verify_tc_i8",
+            )?;
+        }
+
+        let mut a3 = [
+            (&mut pc as *mut _) as *mut c_void,
+            (&mut po as *mut _) as *mut c_void,
+            (&mut ph as *mut _) as *mut c_void,
+            (&mut psh as *mut _) as *mut c_void,
+            (&mut psc as *mut _) as *mut c_void,
+            (&mut plut as *mut _) as *mut c_void,
+            (&mut pxq as *mut _) as *mut c_void,
+            (&mut pxs as *mut _) as *mut c_void,
+            (&mut peo as *mut _) as *mut c_void,
+            (&mut pep as *mut _) as *mut c_void,
+            (&mut zero_i as *mut _) as *mut c_void,
+            (&mut rr as *mut _) as *mut c_void,
+            (&mut ng as *mut _) as *mut c_void,
+            (&mut py_p as *mut _) as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.q38_moe_grouped_tc_i8,
+                    10,
+                    512,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    a3.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "flist_q38_moe_grouped_tc_i8",
+            )?;
+        }
+        ctx.sync_stream(ctx.compute_stream)?;
+
+        let mut h_g = vec![0.0f32; batch * top_k * rows];
+        let mut h_v = vec![0.0f32; batch * top_k * rows];
+        let mut h_p = vec![0.0f32; batch * top_k * rows];
+        d_y_gemv.copy_to_host_f32(&mut h_g)?;
+        d_y_ver.copy_to_host_f32(&mut h_v)?;
+        d_y_grp.copy_to_host_f32(&mut h_p)?;
+        for i in 0..h_g.len() {
+            assert_eq!(
+                h_g[i].to_bits(),
+                h_v[i].to_bits(),
+                "0-ULP mismatch GEMV vs VerifyTC at idx={i}: gemv={} ver={}",
+                h_g[i],
+                h_v[i]
+            );
+            assert_eq!(
+                h_g[i].to_bits(),
+                h_p[i].to_bits(),
+                "0-ULP mismatch GEMV vs GroupedTC at idx={i}: gemv={} grp={}",
+                h_g[i],
+                h_p[i]
+            );
         }
         Ok(())
     }
