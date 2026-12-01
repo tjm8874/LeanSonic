@@ -36,9 +36,9 @@ pub const FLIST_WEYL_MULT: u32 = 0x61C8_8647u32;
 pub const FLIST_MAX_SHIFT: u8 = 3;
 
 /// Valid `0.5 bpw` ladder rungs (`half_bpw` = `2 * bpw`):
-/// `4 -> 2.0 bpw`, `5 -> 2.5 bpw`, `6 -> 3.0 bpw`, `7 -> 3.5 bpw`, `8 -> 4.0 bpw`.
+/// `4 -> 2.0 bpw`, `5 -> 2.5 bpw`, `6 -> 3.0 bpw`, `7 -> 3.5 bpw`, `8 -> 4.0 bpw`, ..., `12 -> 6.0 bpw`.
 pub const FLIST_MIN_HALF_BPW: u8 = 4;
-pub const FLIST_MAX_HALF_BPW: u8 = 8;
+pub const FLIST_MAX_HALF_BPW: u8 = 12;
 
 /// Canonical 256-entry symmetric Gaussian `INT8` codebook (`[-127, 127]`).
 ///
@@ -197,7 +197,9 @@ pub fn encode_flist_group128_with_eff(
 
     // Beam Viterbi search over 16-bit Open-Start states.
     // Fast zero-allocation stack path for `w <= 8` (default `--beam 8`), heap fallback otherwise.
-    let w = beam_width.clamp(4, 256);
+    let k_max = k_even.max(k_odd) as usize;
+    let max_w = 512usize >> k_max;
+    let w = beam_width.clamp(4, 256).min(max_w);
     #[derive(Clone, Copy)]
     struct BeamNode {
         state: u16,
@@ -222,7 +224,7 @@ pub fn encode_flist_group128_with_eff(
             sym: 0,
         };
         let mut cur_len = 1usize;
-        let mut next = [EMPTY_NODE; 128];
+        let mut next = [EMPTY_NODE; 512];
         let mut back_prev = [0u16; FLIST_BLOCK * 8];
         let mut back_sym = [0u8; FLIST_BLOCK * 8];
         let mut residual_bias = 0.0f32;
@@ -1036,15 +1038,19 @@ pub fn quantize_inkling2_bf16_to_flist(
     }
     let target_half_bpw =
         (cfg.target_bpw * 2.0).clamp(FLIST_MIN_HALF_BPW as f64, FLIST_MAX_HALF_BPW as f64);
-    // Avoid `2.0 bpw` SNR cliffs whenever targeting `>= 2.75 bpw`, and avoid `2.5 bpw` outliers
-    // whenever targeting `>= 3.45 bpw` (so 1-pass layers stay `>= 3.0 bpw` while 4× looped
-    // `L8..15` layers run at `4.0 bpw` inside the 16 GB VRAM budget).
-    let (min_rung, max_rung) = if target_half_bpw >= 6.9 {
-        (6u8, FLIST_MAX_HALF_BPW)
+    // Avoid `2.0 bpw` SNR cliffs whenever targeting `>= 2.75 bpw`, avoid `2.5 bpw` outliers
+    // whenever targeting `>= 3.45 bpw` (16 GB loop-aware), and support `4.0..=6.0 bpw`
+    // near-lossless 32 GB profiles (`target_bpw = 6.0` => 100% uniform `half_bpw = 12`).
+    let (min_rung, max_rung) = if target_half_bpw >= 11.8 {
+        (12u8, 12u8)
+    } else if target_half_bpw >= 8.1 {
+        (8u8, FLIST_MAX_HALF_BPW)
+    } else if target_half_bpw >= 6.9 {
+        (6u8, 8u8)
     } else if target_half_bpw >= 5.5 {
-        (5u8, FLIST_MAX_HALF_BPW)
+        (5u8, 8u8)
     } else {
-        (FLIST_MIN_HALF_BPW, FLIST_MAX_HALF_BPW)
+        (FLIST_MIN_HALF_BPW, 8u8)
     };
     let alloc = allocate_moe_half_bpw(&heats, target_half_bpw, min_rung, max_rung);
     let avg_bpw = alloc.iter().map(|&h| h as f64 * 0.5).sum::<f64>() / (alloc.len().max(1) as f64);
@@ -2052,6 +2058,16 @@ mod tests {
         assert!(
             snr_v2 > snr_v1 + 0.3,
             "expected flist_v2 u8 scales ({snr_v2:.2} dB) to beat flist_v1 shift2 ({snr_v1:.2} dB)"
+        );
+        // Verify 6.0 bpw (`half_bpw = 12`) near-lossless rung reaches > 26 dB SNR
+        let (sc_6, q_6, pk_6, mse_6, eng_6) = quantize_bf16_row_flist_u8(&bf16_row, 12, 8, &lut);
+        assert!(sc_6 > 0.0 && sc_6.is_finite());
+        assert_eq!(q_6.len(), 4);
+        assert_eq!(pk_6.len(), 4 * flist_group128_bytes(12));
+        let snr_6 = 10.0 * (eng_6 / mse_6).log10();
+        assert!(
+            snr_6 > 26.0,
+            "expected 6.0 bpw flist_v2 SNR > 26 dB, got {snr_6:.2} dB"
         );
     }
 
