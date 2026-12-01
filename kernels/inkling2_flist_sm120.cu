@@ -1628,27 +1628,40 @@ extern "C" __global__ void __launch_bounds__(32, 6) flist_q38_swiglu_fwht128_qua
     pdl_trigger();
 }
 
-// Kernel 10: Qwen3.8 Top-10 Routed + Weighted Shared Expert Combine (`0 B` SMEM, `STACK: 0`)
-// Grid: `(ceil(D / 256), B, 1)`, Block: `256`.
+// Kernel 10: Qwen3.8 Top-10 Routed + Weighted Shared Expert Combine (`float4` vectorized, `0 B` SMEM, `STACK: 0`)
+// Grid: `(ceil(D / 1024), B, 1)` (i.e. `(3, B, 1)` for `D = 2560`), Block: `256`.
 // Reads unweighted shared-expert output from `mout[b, d]`, multiplies by `sel_wts11[b, 10]`,
 // and adds `sum_{k=0..9} sel_wts11[b, k] * down_in[b, k, d]`.
 extern "C" __global__ void __launch_bounds__(256, 6) flist_q38_moe_weighted_add(
     const float* __restrict__ down_in,  // [B, 10, D]
     const float* __restrict__ sel_wts11,// [B, 11] (0..9 routed, 10 shared sigmoid gate)
-    int32_t d_dim,                      // 2560
+    int32_t d_dim,                      // 2560 (multiple of 4)
     float* __restrict__ mout) {         // in: unweighted shared down [B, D], out: combined [B, D]
     pdl_wait();
-    const int d = blockIdx.x * 256 + threadIdx.x;
+    const int d4 = blockIdx.x * 256 + threadIdx.x;
+    const int d_dim4 = d_dim >> 2;
     const int b = blockIdx.y;
-    if (d < d_dim) {
+    if (d4 < d_dim4) {
         const float* wts = sel_wts11 + static_cast<size_t>(b) * 11u;
-        const float* base = down_in + static_cast<size_t>(b) * 10u * d_dim + d;
-        float sum = mout[static_cast<size_t>(b) * d_dim + d] * wts[10];
+        const float4* base4 = reinterpret_cast<const float4*>(down_in)
+            + static_cast<size_t>(b) * 10u * d_dim4 + d4;
+        float4* mout4 = reinterpret_cast<float4*>(mout) + static_cast<size_t>(b) * d_dim4 + d4;
+        const float w10 = wts[10];
+        float4 acc = *mout4;
+        acc.x *= w10;
+        acc.y *= w10;
+        acc.z *= w10;
+        acc.w *= w10;
         #pragma unroll
         for (int k = 0; k < 10; ++k) {
-            sum = __fmaf_rn(base[static_cast<size_t>(k) * d_dim], wts[k], sum);
+            const float wk = wts[k];
+            const float4 v = base4[static_cast<size_t>(k) * d_dim4];
+            acc.x = __fmaf_rn(v.x, wk, acc.x);
+            acc.y = __fmaf_rn(v.y, wk, acc.y);
+            acc.z = __fmaf_rn(v.z, wk, acc.z);
+            acc.w = __fmaf_rn(v.w, wk, acc.w);
         }
-        mout[static_cast<size_t>(b) * d_dim + d] = sum;
+        *mout4 = acc;
     }
     pdl_trigger();
 }
@@ -1816,6 +1829,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_q38_moe_verify_tc_i8(
 
 // Kernel 12: Qwen3.8 Prefill `M64 × N128 × K128` Blackwell `INT8` TC FLIST (`25,856 B` SMEM, `2 CTAs/SM`)
 // Grid: `(ceil(rows / 128), 512, m_splits)`, Block: `256` (8 warps = 2 M-warps × 4 N-warps).
+// Kernel 12: Qwen3.8 Prefill `M64 × N128 × K128` 2-Group Parallel Decode Blackwell `INT8` TC (Issue #405)
+// Grid: `(ceil(rows / 128), 512, m_splits)`, Block: `256` (`44,032 B` SMEM, `2 CTAs/SM` with `100 KiB` carveout, `STACK: 0`).
 extern "C" __global__ void __launch_bounds__(256, 2) flist_q38_moe_grouped_tc_i8(
     const uint32_t* __restrict__ all_codes_u32,
     const uint64_t* __restrict__ expert_offsets,
@@ -1869,6 +1884,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_q38_moe_grouped_tc_i8
     const int total_x_words = n_groups * 32;
     const int m_stride = static_cast<int>(gridDim.z) * 64;
 
+    const int grp_slot = tid >> 7;
+    const int row_local = tid & 127;
+    const int my_row = row0 + row_local;
+    const int n_warp_base = warp_n * 32;
+    const int m_warp_base = warp_m * 32;
+
     for (int t0 = t_start; t0 < cnt; t0 += m_stride) {
         const int t_len = (cnt - t0 < 64) ? (cnt - t0) : 64;
         if (tid < t_len) {
@@ -1879,12 +1900,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_q38_moe_grouped_tc_i8
 
         float f_acc[2][4][4] = {};
 
-        const int grp_slot = tid >> 7;       // 0 for tid 0..127 (g), 1 for tid 128..255 (g+1)
-        const int row_local = tid & 127;
-        const int my_row = row0 + row_local;
-
         for (int g = 0; g < n_groups; g += 2) {
-            // All 256 threads decode 2 groups (g and g+1) in parallel (2x decode throughput!).
             const int my_g = g + grp_slot;
             if (my_g < n_groups) {
                 if (my_row < rows) {
@@ -1903,8 +1919,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_q38_moe_grouped_tc_i8
 
             const int n_sub = (g + 1 < n_groups) ? 2 : 1;
             const int total_load = t_len * 32;
-            const int n_warp_base = warp_n * 32;
-            const int m_warp_base = warp_m * 32;
 
             for (int sub = 0; sub < n_sub; ++sub) {
                 const int cur_g = g + sub;
@@ -1974,9 +1988,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) flist_q38_moe_grouped_tc_i8
                 __syncthreads();
             }
         }
-
-        const int n_warp_base = warp_n * 32;
-        const int m_warp_base = warp_m * 32;
 
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
@@ -2363,7 +2374,7 @@ extern "C" __global__ void __launch_bounds__(320, 3) flist_q38_moe_verify_dp4a_c
 // `21,600 B` SMEM -> `3 CTAs/SM`, `STACK: 0`, `0 LDG.E.U8`, `0-ULP` vs `flist_moe_top8_gemv_i8_dp4a`).
 // Decodes each active expert's weight group ONCE into registers across all `n_tok ∈ 1..=8` routed
 // tokens instead of wasting 14/16 of M16 Tensor Core lanes + SMEM weight staging!
-extern "C" __global__ void __launch_bounds__(288, 3) flist_ink2_moe_verify_dp4a(
+extern "C" __global__ void __launch_bounds__(288, 4) flist_ink2_moe_verify_dp4a(
     const uint32_t* __restrict__ all_codes_u32,
     const uint64_t* __restrict__ expert_offsets,
     const uint32_t* __restrict__ expert_half_bpw,
@@ -2462,13 +2473,40 @@ extern "C" __global__ void __launch_bounds__(288, 3) flist_ink2_moe_verify_dp4a(
             } while (0)
 
         if (half_bpw == 8) {
+            const uint4* g4 = reinterpret_cast<const uint4*>(grp_codes);
             uint32_t state = 0u;
-            #pragma unroll 1
-            for (int c = 0; c < 16; ++c) {
-                const uint32_t w = __ldcs(grp_codes + c);
-                const int j0 = c * 2;
-                FLIST_BPW4_QUAD_EMIT(w,       FLIST_INK2_DP4A_EMIT(j0 + 0));
-                FLIST_BPW4_QUAD_EMIT(w >> 16, FLIST_INK2_DP4A_EMIT(j0 + 1));
+            if (n_tok == 1) {
+                const int32_t* sx0 = sx_q[0] + g_off;
+                #define FLIST_INK2_DP4A_1(J_IDX) \
+                    acc[0] = __dp4a(static_cast<int32_t>(w4), sx0[(J_IDX)], acc[0])
+                #pragma unroll 1
+                for (int c = 0; c < 4; ++c) {
+                    const uint4 v = __ldg(g4 + c);
+                    const int j0 = c * 8;
+                    FLIST_BPW4_QUAD_EMIT(v.x,       FLIST_INK2_DP4A_1(j0 + 0));
+                    FLIST_BPW4_QUAD_EMIT(v.x >> 16, FLIST_INK2_DP4A_1(j0 + 1));
+                    FLIST_BPW4_QUAD_EMIT(v.y,       FLIST_INK2_DP4A_1(j0 + 2));
+                    FLIST_BPW4_QUAD_EMIT(v.y >> 16, FLIST_INK2_DP4A_1(j0 + 3));
+                    FLIST_BPW4_QUAD_EMIT(v.z,       FLIST_INK2_DP4A_1(j0 + 4));
+                    FLIST_BPW4_QUAD_EMIT(v.z >> 16, FLIST_INK2_DP4A_1(j0 + 5));
+                    FLIST_BPW4_QUAD_EMIT(v.w,       FLIST_INK2_DP4A_1(j0 + 6));
+                    FLIST_BPW4_QUAD_EMIT(v.w >> 16, FLIST_INK2_DP4A_1(j0 + 7));
+                }
+                #undef FLIST_INK2_DP4A_1
+            } else {
+                #pragma unroll 1
+                for (int c = 0; c < 4; ++c) {
+                    const uint4 v = __ldg(g4 + c);
+                    const int j0 = c * 8;
+                    FLIST_BPW4_QUAD_EMIT(v.x,       FLIST_INK2_DP4A_EMIT(j0 + 0));
+                    FLIST_BPW4_QUAD_EMIT(v.x >> 16, FLIST_INK2_DP4A_EMIT(j0 + 1));
+                    FLIST_BPW4_QUAD_EMIT(v.y,       FLIST_INK2_DP4A_EMIT(j0 + 2));
+                    FLIST_BPW4_QUAD_EMIT(v.y >> 16, FLIST_INK2_DP4A_EMIT(j0 + 3));
+                    FLIST_BPW4_QUAD_EMIT(v.z,       FLIST_INK2_DP4A_EMIT(j0 + 4));
+                    FLIST_BPW4_QUAD_EMIT(v.z >> 16, FLIST_INK2_DP4A_EMIT(j0 + 5));
+                    FLIST_BPW4_QUAD_EMIT(v.w,       FLIST_INK2_DP4A_EMIT(j0 + 6));
+                    FLIST_BPW4_QUAD_EMIT(v.w >> 16, FLIST_INK2_DP4A_EMIT(j0 + 7));
+                }
             }
         } else if (half_bpw == 12) {
             uint32_t state = 0u;

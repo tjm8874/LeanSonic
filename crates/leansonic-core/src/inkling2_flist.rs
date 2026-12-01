@@ -77,6 +77,12 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
             check_cu((ctx.api.cuModuleGetFunction)(h, module, c.as_ptr()), name)?;
         }
     }
+    // Request Blackwell's 100 KiB SMEM carveout (`CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9`)
+    // for `flist_q38_moe_grouped_tc_i8` (`48,512 B` SMEM) so `2 CTAs/SM` (`97,024 B <= 100 KiB`) are resident (#405).
+    unsafe {
+        let _ = (ctx.api.cuFuncSetAttribute)(f[11], 9, 100);
+    }
+
     Ok(FlistModuleFns {
         fwht128_quant_i8: f[0],
         gemv_i8_dp4a: f[1],
