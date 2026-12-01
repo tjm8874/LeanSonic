@@ -17,7 +17,7 @@ use crate::safetensors::{MappedSafeTensors, ShardedSafeTensors};
 
 pub const FLIST_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_flist_sm120.cu");
 
-pub const FLIST_KERNEL_NAMES: [&str; 13] = [
+pub const FLIST_KERNEL_NAMES: [&str; 14] = [
     "flist_fwht128_quant_i8",
     "flist_gemv_i8_dp4a",
     "flist_moe_top8_gemv_i8_dp4a",
@@ -31,6 +31,7 @@ pub const FLIST_KERNEL_NAMES: [&str; 13] = [
     "flist_q38_moe_verify_tc_i8",
     "flist_q38_moe_grouped_tc_i8",
     "flist_q38_sh_swiglu_f32",
+    "flist_q38_moe_verify_dp4a_csr",
 ];
 
 #[derive(Clone, Copy)]
@@ -48,6 +49,7 @@ pub struct FlistModuleFns {
     pub q38_moe_verify_tc_i8: CUfunction,
     pub q38_moe_grouped_tc_i8: CUfunction,
     pub q38_sh_swiglu_f32: CUfunction,
+    pub q38_moe_verify_dp4a_csr: CUfunction,
 }
 
 unsafe impl Send for FlistModuleFns {}
@@ -66,7 +68,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
             "cuModuleLoadData(flist)",
         )?;
     }
-    let mut f: [CUfunction; 13] = [core::ptr::null_mut(); 13];
+    let mut f: [CUfunction; 14] = [core::ptr::null_mut(); 14];
     for (h, name) in f.iter_mut().zip(FLIST_KERNEL_NAMES) {
         let c = std::ffi::CString::new(name).unwrap();
         unsafe {
@@ -87,6 +89,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
         q38_moe_verify_tc_i8: f[10],
         q38_moe_grouped_tc_i8: f[11],
         q38_sh_swiglu_f32: f[12],
+        q38_moe_verify_dp4a_csr: f[13],
     })
 }
 
@@ -1134,6 +1137,7 @@ mod tests {
 
         let d_y_gemv = DeviceBuf::alloc_zeroed(&ctx, batch * top_k * rows * 4)?;
         let d_y_ver = DeviceBuf::alloc_zeroed(&ctx, batch * top_k * rows * 4)?;
+        let d_y_csr = DeviceBuf::alloc_zeroed(&ctx, batch * top_k * rows * 4)?;
         let d_y_grp = DeviceBuf::alloc_zeroed(&ctx, batch * top_k * rows * 4)?;
 
         let (mut pc, mut po, mut ph, mut psh, mut psc, mut plut) = (
@@ -1147,7 +1151,8 @@ mod tests {
         let (mut pids, mut peo, mut pep, mut pea) =
             (d_ids.ptr, d_eoff.ptr, d_epairs.ptr, d_eact.ptr);
         let (mut rr, mut tk, mut zero_i) = (rows as i32, top_k as i32, 0i32);
-        let (mut py_g, mut py_v, mut py_p) = (d_y_gemv.ptr, d_y_ver.ptr, d_y_grp.ptr);
+        let (mut py_g, mut py_v, mut py_c, mut py_p) =
+            (d_y_gemv.ptr, d_y_ver.ptr, d_y_csr.ptr, d_y_grp.ptr);
 
         let mut a1 = [
             (&mut pc as *mut _) as *mut c_void,
@@ -1220,6 +1225,42 @@ mod tests {
             )?;
         }
 
+        let mut a2_csr = [
+            (&mut pc as *mut _) as *mut c_void,
+            (&mut po as *mut _) as *mut c_void,
+            (&mut ph as *mut _) as *mut c_void,
+            (&mut psh as *mut _) as *mut c_void,
+            (&mut psc as *mut _) as *mut c_void,
+            (&mut plut as *mut _) as *mut c_void,
+            (&mut pxq as *mut _) as *mut c_void,
+            (&mut pxs as *mut _) as *mut c_void,
+            (&mut peo as *mut _) as *mut c_void,
+            (&mut pep as *mut _) as *mut c_void,
+            (&mut pea as *mut _) as *mut c_void,
+            (&mut zero_i as *mut _) as *mut c_void,
+            (&mut rr as *mut _) as *mut c_void,
+            (&mut ng as *mut _) as *mut c_void,
+            (&mut py_c as *mut _) as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.q38_moe_verify_dp4a_csr,
+                    80,
+                    (batch * top_k + 1) as u32,
+                    1,
+                    320,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    a2_csr.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "flist_q38_moe_verify_dp4a_csr",
+            )?;
+        }
+
         let mut a3 = [
             (&mut pc as *mut _) as *mut c_void,
             (&mut po as *mut _) as *mut c_void,
@@ -1258,9 +1299,11 @@ mod tests {
 
         let mut h_g = vec![0.0f32; batch * top_k * rows];
         let mut h_v = vec![0.0f32; batch * top_k * rows];
+        let mut h_c = vec![0.0f32; batch * top_k * rows];
         let mut h_p = vec![0.0f32; batch * top_k * rows];
         d_y_gemv.copy_to_host_f32(&mut h_g)?;
         d_y_ver.copy_to_host_f32(&mut h_v)?;
+        d_y_csr.copy_to_host_f32(&mut h_c)?;
         d_y_grp.copy_to_host_f32(&mut h_p)?;
         for i in 0..h_g.len() {
             assert_eq!(
@@ -1269,6 +1312,13 @@ mod tests {
                 "0-ULP mismatch GEMV vs VerifyTC at idx={i}: gemv={} ver={}",
                 h_g[i],
                 h_v[i]
+            );
+            assert_eq!(
+                h_g[i].to_bits(),
+                h_c[i].to_bits(),
+                "0-ULP mismatch GEMV vs VerifyCSR at idx={i}: gemv={} csr={}",
+                h_g[i],
+                h_c[i]
             );
             assert_eq!(
                 h_g[i].to_bits(),
