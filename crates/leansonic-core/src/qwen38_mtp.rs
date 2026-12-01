@@ -557,6 +557,7 @@ const MTP_WARM_ROWS: usize = 64;
 
 /// Scratch of the batched warm-up, `MTP_WARM_ROWS` rows (allocated on first use).
 struct RowScratch {
+    cap_rows: usize,
     tok: DeviceBuf,
     ehc: DeviceBuf,
     e: DeviceBuf,
@@ -574,9 +575,10 @@ struct RowScratch {
 }
 
 impl RowScratch {
-    fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
-        let z = |floats: usize| DeviceBuf::alloc_zeroed(ctx, MTP_WARM_ROWS * floats * 4);
+    fn alloc_rows(ctx: &Arc<CudaContextHandle>, cap_rows: usize) -> Result<Self, String> {
+        let z = |floats: usize| DeviceBuf::alloc_zeroed(ctx, cap_rows * floats * 4);
         Ok(Self {
+            cap_rows,
             tok: z(1)?,
             ehc: z(Q38_HC_D)?,
             e: z(Q38_D)?,
@@ -592,6 +594,17 @@ impl RowScratch {
             qgate: z(6_144)?,
             iq: z(512)?,
         })
+    }
+
+    fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        let mut last_err = String::new();
+        for cap in [MTP_WARM_ROWS, 32, 16, 8] {
+            match Self::alloc_rows(ctx, cap) {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 }
 
@@ -1129,7 +1142,9 @@ impl Qwen38MtpDrafter {
         })
     }
 
-    /// Gives the pinned-MoE drafter a VRAM cache of up to `bytes` for its hot experts (#306).
+    /// Gives the pinned-MoE drafter a VRAM cache of up to `bytes` for its hot experts (#306),
+    /// reserving at least `192 MiB` of free VRAM so `verify checkpoints (K=8)` and batched MTP
+    /// prefill warm-up (`RowScratch(64)`) never spill to host-mapped PCIe or serial per-row warm-up.
     /// No-op when the MoE slab is already in VRAM.
     pub fn enable_expert_cache(&mut self, bytes: usize) -> Result<(), String> {
         let Slab::Pinned(b) = &self.switch else {
@@ -1138,7 +1153,12 @@ impl Qwen38MtpDrafter {
         if self.z24_bases.is_none() {
             return Ok(());
         }
-        let slots = (bytes / (3 * MTP_EXPERT_RECORD)).min(Q38_EXP);
+        // Reserve `640 MiB` for wide prefill workspace (~475 MiB) + batched MTP warm-up
+        // (`RowScratch(64)`, 20 MiB) + `verify checkpoints (K=8)` (80 MiB) + headroom.
+        const SPEC_VERIFY_RESERVE_BYTES: usize = 640 << 20;
+        let free_vram = self.ctx.mem_info().map_or(bytes, |(f, _)| f);
+        let budget = bytes.min(free_vram.saturating_sub(SPEC_VERIFY_RESERVE_BYTES));
+        let slots = (budget / (3 * MTP_EXPERT_RECORD)).min(Q38_EXP);
         self.ctx.sync_compute()?;
         self.expert_cache = Some(ExpertCache::new(&self.ctx, b, slots)?);
         Ok(())
@@ -1389,6 +1409,16 @@ impl Qwen38MtpDrafter {
     /// `hc_rows[r]` (`[toks.len(), 4, 2560]` contiguous), in launches of up to `64` rows. Falls
     /// back to per-row steps when the cubins predate it, the embedding is Q8, or its scratch
     /// does not fit. Drafts only steer speed; the target's verify decides every token.
+    /// Pre-allocate batched warm-up scratch (`<= 19.5 MiB`) before wide prefill workspace
+    /// allocation so `step_kv_only_rows` never falls back to token-by-token serial warm-up.
+    pub fn reserve_warm_scratch(&mut self) {
+        if self.rows_scratch.is_none() && self.fns.rows.is_some() {
+            if let Ok(b) = RowScratch::alloc(&self.ctx) {
+                self.rows_scratch = Some(b);
+            }
+        }
+    }
+
     pub fn step_kv_only_rows(
         &mut self,
         hc_rows: CUdeviceptr,
@@ -1407,6 +1437,14 @@ impl Qwen38MtpDrafter {
             .rows
             .filter(|_| (embed.bi != 0 || self.fns.embed_q8.is_some()) && !toks.is_empty())
         else {
+            if self.pos == 0 && std::env::var("LEANSONIC_Q38_SPEC_DEBUG").as_deref() == Ok("1") {
+                eprintln!(
+                    "[spec] mtp warm fallback: rows_fns={} embed_bi={} embed_q8={}",
+                    self.fns.rows.is_some(),
+                    embed.bi,
+                    self.fns.embed_q8.is_some()
+                );
+            }
             return per_row(self);
         };
         if self.pos + toks.len() > self.max_ctx {
@@ -1418,10 +1456,11 @@ impl Qwen38MtpDrafter {
                 Err(_) => return per_row(self),
             }
         }
+        let step_rows = self.rows_scratch.as_ref().unwrap().cap_rows;
         self.ctx.bind_current()?;
         let s = self.ctx.compute_stream;
-        for (c, chunk) in toks.chunks(MTP_WARM_ROWS).enumerate() {
-            let hc_in = hc_rows + (c * MTP_WARM_ROWS * Q38_HC_D * 4) as u64;
+        for (c, chunk) in toks.chunks(step_rows).enumerate() {
+            let hc_in = hc_rows + (c * step_rows * Q38_HC_D * 4) as u64;
             self.kv_rows_chunk(s, f, hc_in, chunk, embed)?;
         }
         Ok(())
@@ -2152,6 +2191,7 @@ pub fn spec_prefill_prompt(
     // The prompt workspace takes the VRAM first (wide chunks), the verify checkpoints get it
     // back afterwards (`spec_reserve_verify`): both are freed when not in use.
     eng.release_verify_rows()?;
+    mtp.reserve_warm_scratch();
     let width = eng.mtp_prefill_width(prompt.len())?;
     let num_chunks = prompt.len().div_ceil(width);
     if std::env::var("LEANSONIC_Q38_SPEC_DEBUG").as_deref() == Ok("1") {
