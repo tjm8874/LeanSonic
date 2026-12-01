@@ -73,6 +73,29 @@
 
 ---
 
+## モデルの準備方法
+
+VRAM 容量別の推奨パック・テキスト専用軽量化・FLIST `3.0 bpw` 量子化・ドラフター配置・トラブルシューティングの全手順は **[docs/MODEL_PREPARATION.ja.md](./docs/MODEL_PREPARATION.ja.md)**（[English Guide](./docs/MODEL_PREPARATION.md)）にまとめています。
+
+| モデル / ドラフター | 公式 Hugging Face URL | 形式 / 用途 | 推奨 VRAM |
+| :--- | :--- | :--- | :---: |
+| **Inkling-2-Mini（公式）** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16（`tiktoken/`・DSpark `mtp.safetensors` 同梱） | 24 〜 32 GB+ |
+| **Inkling-2-Mini（未量子化 BF16）** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | フル BF16（`leansonic quantize-flist` → `13 GB` FLIST 生成用） | 16 GB+（FLIST 後） |
+| **Inkling-2-Mini DFlash 2** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5 層ブロック拡散ドラフター（`LEANSONIC_DFLASH2_DIR`） | +1 GB |
+| **Qwen3.8-Flash-Next（公式）** | https://huggingface.co/Qwen/Qwen3.8-Flash-Next | フル BF16（`leansonic quantize-flist --base` → `76 GiB` FLIST 生成用） | 48 〜 72 GB+ |
+
+```bash
+# 最短手順: Inkling-2-Mini FLIST 3.0 bpw（16 GB ゼロスピル）
+hf download orcarouter/Inkling-2-Mini-abliterated --local-dir ./weights/Inkling-2-Mini-BF16
+leansonic quantize-flist --input ./weights/Inkling-2-Mini-BF16 --output ./weights/Inkling-2-Mini-flist-3.0bpw --bpw 3.0 --beam 8
+leansonic --weights ./weights/Inkling-2-Mini-flist-3.0bpw -p "What is the capital of Japan?" --max-tokens 64
+
+# 最短手順: Qwen3.8-Flash-Next FLIST 3.0 bpw（76 GiB・MoE 42.8 GiB VRAM）
+leansonic quantize-flist --input ./weights/Qwen3.8-Flash-Next-BF16 --base ./weights/Qwen3.8-Flash-Next-q4-base --output ./weights/qwen38-flist-3.0bpw --bpw 3.0
+```
+
+---
+
 ## クイックスタート
 
 ### 1. Rustミニマムエンジンのビルドと検証（外部クレート依存ゼロ）
