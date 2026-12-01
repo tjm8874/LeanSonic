@@ -38,6 +38,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     (`SuffixDrafter` + `MTP K=3` + `DraftPolicy`)
   - elastic batch slot VRAM slab borrowing (`PR #7180`, MIT License — Issue `#379`): preserving
     `100%` `ExpertCache` residency at `C = 1` while dynamically borrowing slabs for `C = 2..12`
+  - 2-bit lightweight PLE / Engram packing (`PR #6615`, MIT License — Issue `#390`): group-quantized
+    2-bit PLE table design cutting 28–30 GiB PLE storage below half for 64 GB RAM residency
+  - decode-boundary cooperative VRAM resize (`Issue #7615`, MIT License — Issue `#391`): sub-10ms
+    token-boundary pause/resize/resume (`BPAUSE`) avoiding multi-minute decode blocks during
+    `/v1/vram` cooperative VRAM shrinking and expansion
 
 ## Frankengine
 
@@ -54,6 +59,9 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     immutable weight prefetching from router-committed expert IDs, and zero-atomic fused
     `W2 + Top-8 + short_conv4` verify epilogues (`0 B` `pair_y` DRAM round-trips, `0-ULP` batch
     invariant)
+  - direct Solo-to-Batch prefix migration (`commit c56083f`, Apache License 2.0 — Issue `#391`):
+    transferring active `C = 1` KV/recurrent prefix state directly into a Batch slot with zero
+    re-prefill tail ITL spike
 
 ## TensorFold
 
@@ -63,6 +71,18 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Ideas we learned from:**
   - long-context speculative-verify GQA attention (`PR #5640`): staging each KV split tile once
     with `cp.async` across all `B = 2..8` speculative verify rows while keeping per-warp online
+  - bounded `256 MiB` Direct-I/O row cache (`PR #5783`, Apache License 2.0 — Issue `#390`):
+    fixed-budget LRU row cache preventing OS page-cache thrashing on low-RAM (`<= 32 GiB`) hosts
+
+## Tessera
+
+- **Project:** Tessera
+- **URL:** https://github.com/kindlingai/tessera
+- **License:** MIT License
+- **Ideas we learned from:**
+  - parallel `pread` Host PLE gather + double-buffered async next-chunk prefetch (`PR #1467`, MIT
+    License — Issue `#390`): lock-free multi-threaded `pread` / slice gathering overlapped with
+    GPU chunk execution and deterministic epoch cancellation safety (`0-ULP`)
     softmax statistics `(m, l, o)` inside registers (`0` inner-loop SMEM softmax exchanges, `2
     CTAs/SM`, `0-ULP` parity with solo decode)
   - work-item grouped MoE prefill and K-sliced SMEM weight amortization (`PR #5602` by

@@ -21,3 +21,4 @@ import LeanSonic.Proofs.CpuAvxMoe
 import LeanSonic.Proofs.HadamardKvStickySlot
 import LeanSonic.Proofs.FlistQuant
 import LeanSonic.Proofs.ElasticSlotBorrow
+import LeanSonic.Proofs.EngramPrefetch

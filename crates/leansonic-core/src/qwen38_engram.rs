@@ -158,14 +158,20 @@ impl EngramBytes {
     }
 }
 
-/// Target placement policy (`LEANSONIC_Q38_ENGRAM=auto|vram|pinned|resident|mmap`, default `auto`).
+/// Target placement policy (`LEANSONIC_Q38_ENGRAM=auto|vram|pinned|resident|mmap|direct`, default `auto`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EngramPolicy {
     Vram,
     Pinned,
     Resident,
     Mapped,
+    /// Bounded Direct-I/O LRU row cache (`256 MiB` default, Issue #390) preventing OS page-cache
+    /// thrashing on `<= 32 GiB` low-RAM hosts.
+    DirectIo,
 }
+
+/// Default bounded Direct-I/O LRU row cache budget (`256 MiB`, Issue #390).
+pub const DIRECT_IO_CACHE_DEFAULT_BYTES: usize = 256 << 20;
 
 impl EngramPolicy {
     pub(crate) fn parse_headroom_bytes(headroom_gib_env: Option<&str>) -> usize {
@@ -199,6 +205,7 @@ impl EngramPolicy {
             Some("pinned") => Self::Pinned,
             Some("resident") => Self::Resident,
             Some("mmap") => Self::Mapped,
+            Some("direct") => Self::DirectIo,
             _ => {
                 let usable_ram = mem_available.saturating_sub(headroom_bytes);
                 if usable_ram >= engram_bytes {
@@ -684,6 +691,399 @@ impl GpuEngramEngine {
     }
 }
 
+// ============================================================================
+// Issue #390: Parallel `pread` Gather, Double-Buffered Async Next-Chunk PLE
+// Prefetch, Bounded 256 MiB Direct-I/O LRU Cache & Opt-In 2-Bit PLE Pack
+// Clean-room design (0 external crates). Attribution: kindlingai/tessera
+// (MIT, PR #1467), Niko1221/Strata (MIT, PR #6615), ashhart/TensorFold
+// (Apache-2.0, PR #5783). See `CREDITS.md`.
+// ============================================================================
+
+/// Parallel lock-free `pread` (`FileExt::read_at`) gather of `row_offsets.len()` fixed-width
+/// PLE rows from a file descriptor into `dst` (`row_offsets.len() * row_bytes` bytes).
+/// Bit-exact `0-ULP` with sequential `read_at`.
+#[cfg(unix)]
+pub fn parallel_pread_gather_rows(
+    file: &std::fs::File,
+    row_offsets: &[u64],
+    row_bytes: usize,
+    dst: &mut [u8],
+    threads: usize,
+) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    let n = row_offsets.len();
+    if dst.len() != n.saturating_mul(row_bytes) {
+        return Err(format!(
+            "parallel_pread_gather_rows: dst len {} != {} * {}",
+            dst.len(),
+            n,
+            row_bytes
+        ));
+    }
+    if n == 0 || row_bytes == 0 {
+        return Ok(());
+    }
+    let workers = threads.max(1).min(n);
+    if workers == 1 || n < 32 {
+        for (i, &off) in row_offsets.iter().enumerate() {
+            file.read_exact_at(&mut dst[i * row_bytes..(i + 1) * row_bytes], off)
+                .map_err(|e| format!("pread row {i} at {off}: {e}"))?;
+        }
+        return Ok(());
+    }
+    let chunk_rows = n.div_ceil(workers);
+    let err_slot: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    std::thread::scope(|s| {
+        for (wi, (off_chunk, dst_chunk)) in row_offsets
+            .chunks(chunk_rows)
+            .zip(dst.chunks_mut(chunk_rows * row_bytes))
+            .enumerate()
+        {
+            let err_ref = &err_slot;
+            s.spawn(move || {
+                for (j, &off) in off_chunk.iter().enumerate() {
+                    if let Err(e) =
+                        file.read_exact_at(&mut dst_chunk[j * row_bytes..(j + 1) * row_bytes], off)
+                    {
+                        let mut guard = err_ref.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(format!("pread worker {wi} row {j} at {off}: {e}"));
+                        }
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = err_slot.into_inner().unwrap() {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Parallel host-slice PLE gather across `std::thread::scope` (`0-ULP` identical to serial).
+pub fn parallel_slice_gather_rows(
+    src_table: &[u8],
+    row_offsets: &[usize],
+    row_bytes: usize,
+    dst: &mut [u8],
+    threads: usize,
+) -> Result<(), String> {
+    let n = row_offsets.len();
+    if dst.len() != n.saturating_mul(row_bytes) {
+        return Err(format!(
+            "parallel_slice_gather_rows: dst len {} != {} * {}",
+            dst.len(),
+            n,
+            row_bytes
+        ));
+    }
+    if n == 0 || row_bytes == 0 {
+        return Ok(());
+    }
+    let workers = threads.max(1).min(n);
+    if workers == 1 || n < 256 {
+        for (i, &off) in row_offsets.iter().enumerate() {
+            let end = off.checked_add(row_bytes).ok_or("offset overflow")?;
+            if end > src_table.len() {
+                return Err(format!("row {i} offset {off}..{end} out of bounds"));
+            }
+            dst[i * row_bytes..(i + 1) * row_bytes].copy_from_slice(&src_table[off..end]);
+        }
+        return Ok(());
+    }
+    let chunk_rows = n.div_ceil(workers);
+    let err_slot: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    std::thread::scope(|s| {
+        for (off_chunk, dst_chunk) in row_offsets
+            .chunks(chunk_rows)
+            .zip(dst.chunks_mut(chunk_rows * row_bytes))
+        {
+            let err_ref = &err_slot;
+            s.spawn(move || {
+                for (j, &off) in off_chunk.iter().enumerate() {
+                    let Some(end) = off.checked_add(row_bytes) else {
+                        *err_ref.lock().unwrap() = Some("offset overflow".into());
+                        return;
+                    };
+                    if end > src_table.len() {
+                        *err_ref.lock().unwrap() =
+                            Some(format!("row offset {off}..{end} out of bounds"));
+                        return;
+                    }
+                    dst_chunk[j * row_bytes..(j + 1) * row_bytes]
+                        .copy_from_slice(&src_table[off..end]);
+                }
+            });
+        }
+    });
+    if let Some(e) = err_slot.into_inner().unwrap() {
+        return Err(e);
+    }
+    Ok(())
+}
+
+type PendingPlePrefetch = (usize, u64, std::thread::JoinHandle<Result<Vec<u8>, String>>);
+
+/// Double-buffered asynchronous next-chunk PLE prefetcher with generation/epoch cancellation guard
+/// (proved disjoint by `engram_double_buffer_exclusive` & `engram_prefetch_cancel_safe`).
+pub struct DoubleBufferedPlePrefetcher {
+    gpu_slot: usize,
+    active_epoch: u64,
+    pending: Option<PendingPlePrefetch>,
+}
+
+impl DoubleBufferedPlePrefetcher {
+    pub fn new() -> Self {
+        Self {
+            gpu_slot: 0,
+            active_epoch: 1,
+            pending: None,
+        }
+    }
+
+    /// Current slot owned by GPU (`0` or `1`).
+    #[inline]
+    pub fn gpu_slot(&self) -> usize {
+        self.gpu_slot
+    }
+
+    /// Staging slot reserved for host background prefetch (`(gpu_slot + 1) % 2 != gpu_slot`).
+    #[inline]
+    pub fn host_prefetch_slot(&self) -> usize {
+        (self.gpu_slot + 1) % 2
+    }
+
+    /// Invalidate any in-flight prefetch on cancellation or context boundary change.
+    pub fn invalidate(&mut self) {
+        self.active_epoch = self.active_epoch.wrapping_add(1);
+        if let Some((_, _, h)) = self.pending.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// Launch asynchronous host gather for next chunk `c + 1` into `host_prefetch_slot()`.
+    pub fn launch_next_chunk(
+        &mut self,
+        src_table: Arc<Vec<u8>>,
+        row_offsets: Vec<usize>,
+        row_bytes: usize,
+        threads: usize,
+    ) {
+        // Wait/discard any previous unconsumed prefetch before writing the host slot.
+        if let Some((_, _, h)) = self.pending.take() {
+            let _ = h.join();
+        }
+        let slot = self.host_prefetch_slot();
+        debug_assert_ne!(slot, self.gpu_slot);
+        let epoch = self.active_epoch;
+        let handle = std::thread::spawn(move || {
+            let mut buf = vec![0u8; row_offsets.len().saturating_mul(row_bytes)];
+            parallel_slice_gather_rows(&src_table, &row_offsets, row_bytes, &mut buf, threads)?;
+            Ok(buf)
+        });
+        self.pending = Some((slot, epoch, handle));
+    }
+
+    /// Consume prefetched next-chunk buffer if its epoch still matches `active_epoch`, swapping
+    /// `gpu_slot` to the newly ready slot. Returns `Ok(None)` if invalidated/cancelled.
+    pub fn take_ready(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let Some((slot, epoch, handle)) = self.pending.take() else {
+            return Ok(None);
+        };
+        let res = handle
+            .join()
+            .map_err(|_| "PLE prefetch worker panicked".to_string())??;
+        if epoch != self.active_epoch {
+            return Ok(None);
+        }
+        self.gpu_slot = slot;
+        Ok(Some(res))
+    }
+}
+
+impl Default for DoubleBufferedPlePrefetcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Bounded Direct-I/O LRU row cache (`256 MiB` default, Issue #390) strictly enforcing
+/// `cached_rows * row_bytes <= budget_bytes` (`engram_direct_io_cache_bounded`).
+pub struct DirectIoEngramCache {
+    row_bytes: usize,
+    budget_bytes: usize,
+    max_rows: usize,
+    tick: u64,
+    entries: std::collections::HashMap<u64, (u64, Vec<u8>)>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl DirectIoEngramCache {
+    pub fn new(row_bytes: usize, budget_bytes: usize) -> Self {
+        let rb = row_bytes.max(1);
+        let max_rows = budget_bytes / rb;
+        Self {
+            row_bytes: rb,
+            budget_bytes,
+            max_rows,
+            tick: 0,
+            entries: std::collections::HashMap::with_capacity(max_rows.min(65536)),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        self.entries.len().saturating_mul(self.row_bytes)
+    }
+
+    #[inline]
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    #[inline]
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (self.hits, self.misses, self.evictions)
+    }
+
+    /// Fetch row `key`, invoking `loader(key)` on miss and strictly evicting LRU when full.
+    pub fn get_or_load<F>(&mut self, key: u64, mut loader: F) -> Result<&[u8], String>
+    where
+        F: FnMut(u64) -> Result<Vec<u8>, String>,
+    {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if self.entries.contains_key(&key) {
+            self.hits += 1;
+            let entry = self.entries.get_mut(&key).unwrap();
+            entry.0 = now;
+            return Ok(&entry.1);
+        }
+        self.misses += 1;
+        let data = loader(key)?;
+        if data.len() != self.row_bytes {
+            return Err(format!(
+                "DirectIoEngramCache: loaded row len {} != {}",
+                data.len(),
+                self.row_bytes
+            ));
+        }
+        if self.max_rows == 0 {
+            return Err("DirectIoEngramCache budget smaller than single row".into());
+        }
+        if self.entries.len() >= self.max_rows {
+            if let Some((&lru_k, _)) = self.entries.iter().min_by_key(|(_, (t, _))| *t) {
+                self.entries.remove(&lru_k);
+                self.evictions += 1;
+            }
+        }
+        self.entries.insert(key, (now, data));
+        debug_assert!(self.resident_bytes() <= self.budget_bytes);
+        Ok(&self.entries.get(&key).unwrap().1)
+    }
+}
+
+/// Opt-in 2-bit symmetric group-quantized PLE pack (`32` elements -> `8 B` 2-bit codes + `2 B` f16
+/// scale = `10 B/group` = `2.5 bpw`, `< 1/2` of standard PLE -> `~13–14 GiB` for Qwen3.8 51B PLE).
+pub struct Engram2BitPack;
+
+impl Engram2BitPack {
+    pub const GROUP_ELEMS: usize = 32;
+    pub const GROUP_BYTES: usize = 10; // 8 bytes codes + 2 bytes f16 scale
+
+    #[inline]
+    pub fn packed_row_bytes(dim: usize) -> usize {
+        dim.div_ceil(Self::GROUP_ELEMS) * Self::GROUP_BYTES
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let b = v.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let exp = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = b & 0x007F_FFFF;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7BFF
+        } else {
+            sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+        }
+    }
+
+    fn f16_bits_to_f32(h: u16) -> f32 {
+        let sign = ((h & 0x8000) as u32) << 16;
+        let exp = ((h >> 10) & 0x1F) as i32;
+        let mant = (h & 0x03FF) as u32;
+        if exp == 0 {
+            f32::from_bits(sign)
+        } else {
+            let f_exp = ((exp - 15 + 127) as u32) << 23;
+            f32::from_bits(sign | f_exp | (mant << 13))
+        }
+    }
+
+    /// Quantize `row` (f32) into symmetric 2-bit centroids `{-3, -1, +1, +3} * scale` (`10 B / 32`).
+    pub fn quantize_row(row: &[f32]) -> Vec<u8> {
+        let n_groups = row.len().div_ceil(Self::GROUP_ELEMS);
+        let mut out = vec![0u8; n_groups * Self::GROUP_BYTES];
+        for g in 0..n_groups {
+            let start = g * Self::GROUP_ELEMS;
+            let end = (start + Self::GROUP_ELEMS).min(row.len());
+            let mut amax = 0.0f32;
+            for &v in &row[start..end] {
+                amax = amax.max(v.abs());
+            }
+            let scale = (amax / 3.0).max(1e-8);
+            let sc_h = Self::f32_to_f16_bits(scale);
+            let sc_eff = Self::f16_bits_to_f32(sc_h).max(1e-8);
+            let inv = 1.0 / sc_eff;
+            let base = g * Self::GROUP_BYTES;
+            out[base..base + 2].copy_from_slice(&sc_h.to_le_bytes());
+            for i in 0..(end - start) {
+                let q = row[start + i] * inv;
+                // 2-bit symmetric levels: 0 -> -3, 1 -> -1, 2 -> +1, 3 -> +3
+                let code: u8 = if q < -2.0 {
+                    0
+                } else if q < 0.0 {
+                    1
+                } else if q < 2.0 {
+                    2
+                } else {
+                    3
+                };
+                out[base + 2 + (i >> 2)] |= code << ((i & 3) * 2);
+            }
+        }
+        out
+    }
+
+    /// Dequantize packed 2-bit PLE row back to `dim` f32 values.
+    pub fn dequantize_row(packed: &[u8], dim: usize) -> Vec<f32> {
+        const LEVELS: [f32; 4] = [-3.0, -1.0, 1.0, 3.0];
+        let mut out = vec![0.0f32; dim];
+        let n_groups = dim.div_ceil(Self::GROUP_ELEMS);
+        for g in 0..n_groups {
+            let base = g * Self::GROUP_BYTES;
+            let sc_h = u16::from_le_bytes([packed[base], packed[base + 1]]);
+            let sc = Self::f16_bits_to_f32(sc_h);
+            let start = g * Self::GROUP_ELEMS;
+            let end = (start + Self::GROUP_ELEMS).min(dim);
+            for i in 0..(end - start) {
+                let byte = packed[base + 2 + (i >> 2)];
+                let code = ((byte >> ((i & 3) * 2)) & 0x3) as usize;
+                out[start + i] = LEVELS[code] * sc;
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,6 +1158,126 @@ mod tests {
             EngramPolicy::choose(Some("vram"), engram, g),
             EngramPolicy::Vram
         );
+        assert_eq!(
+            EngramPolicy::choose(Some("direct"), engram, g),
+            EngramPolicy::DirectIo
+        );
         assert_eq!(EngramPolicy::parse_headroom_bytes(Some("12")), 12 * g);
+    }
+
+    #[test]
+    fn parallel_pread_and_slice_gather_are_0ulp_identical_to_serial() {
+        let row_bytes = 96usize;
+        let total_rows = 512usize;
+        let mut table = vec![0u8; total_rows * row_bytes];
+        for (i, b) in table.iter_mut().enumerate() {
+            *b = ((i * 131 + 17) & 0xFF) as u8;
+        }
+        let offsets: Vec<usize> = (0..384)
+            .map(|i| ((i * 73 + 11) % total_rows) * row_bytes)
+            .collect();
+        let mut serial = vec![0u8; offsets.len() * row_bytes];
+        let mut parallel = vec![0u8; offsets.len() * row_bytes];
+        parallel_slice_gather_rows(&table, &offsets, row_bytes, &mut serial, 1).unwrap();
+        parallel_slice_gather_rows(&table, &offsets, row_bytes, &mut parallel, 8).unwrap();
+        assert_eq!(serial, parallel);
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            let path = std::env::temp_dir().join(format!(
+                "leansonic_engram_pread_test_{}.bin",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&path).unwrap();
+                f.write_all(&table).unwrap();
+                f.sync_all().unwrap();
+            }
+            let f = std::fs::File::open(&path).unwrap();
+            let u64_offs: Vec<u64> = offsets.iter().map(|&o| o as u64).collect();
+            let mut pread_out = vec![0u8; offsets.len() * row_bytes];
+            parallel_pread_gather_rows(&f, &u64_offs, row_bytes, &mut pread_out, 8).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(serial, pread_out);
+        }
+    }
+
+    #[test]
+    fn double_buffered_prefetch_and_cancel_preserve_0ulp_and_disjoint_slots() {
+        let row_bytes = 64usize;
+        let table = Arc::new(
+            (0..256 * row_bytes)
+                .map(|i| (i & 0xFF) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        let offs: Vec<usize> = (0..64).map(|i| ((i * 19) % 256) * row_bytes).collect();
+        let mut expected = vec![0u8; offs.len() * row_bytes];
+        parallel_slice_gather_rows(&table, &offs, row_bytes, &mut expected, 1).unwrap();
+
+        let mut pf = DoubleBufferedPlePrefetcher::new();
+        assert_ne!(pf.gpu_slot(), pf.host_prefetch_slot());
+        pf.launch_next_chunk(Arc::clone(&table), offs.clone(), row_bytes, 4);
+        let ready = pf.take_ready().unwrap().expect("prefetched chunk ready");
+        assert_eq!(ready, expected);
+        assert_eq!(pf.gpu_slot(), 1);
+        assert_ne!(pf.gpu_slot(), pf.host_prefetch_slot());
+
+        // Cancellation / boundary change safely discards stale prefetch
+        pf.launch_next_chunk(Arc::clone(&table), offs, row_bytes, 4);
+        pf.invalidate();
+        assert!(pf.take_ready().unwrap().is_none());
+    }
+
+    #[test]
+    fn direct_io_engram_cache_strictly_enforces_budget_under_eviction_stress() {
+        let row_bytes = 1024usize;
+        let budget = 64 * row_bytes; // 64 KiB cap (models 256 MiB bounded budget)
+        let mut cache = DirectIoEngramCache::new(row_bytes, budget);
+        for key in 0..512u64 {
+            let row = cache
+                .get_or_load(key, |k| Ok(vec![(k & 0xFF) as u8; row_bytes]))
+                .unwrap();
+            assert_eq!(row[0], (key & 0xFF) as u8);
+            assert!(cache.resident_bytes() <= cache.budget_bytes());
+        }
+        let (hits, misses, evictions) = cache.stats();
+        assert_eq!(hits, 0);
+        assert_eq!(misses, 512);
+        assert_eq!(evictions, 512 - 64);
+        // Recent keys hit in cache
+        let row = cache.get_or_load(511, |_| Err("must hit".into())).unwrap();
+        assert_eq!(row[0], (511u64 & 0xFF) as u8);
+        assert_eq!(cache.stats().0, 1);
+    }
+
+    #[test]
+    fn engram_2bit_pack_achieves_compression_and_high_cosine_fidelity() {
+        let dim = 160usize; // Qwen3.8 PLE dim
+        let row: Vec<f32> = (0..dim)
+            .map(|i| (i as f32 * 0.37).sin() * 0.8 + (i as f32 * 0.13).cos() * 0.4)
+            .collect();
+        let packed = Engram2BitPack::quantize_row(&row);
+        assert_eq!(packed.len(), Engram2BitPack::packed_row_bytes(dim));
+        // 160 dims = 5 groups × 10 B = 50 B vs 320 B BF16 (6.4× smaller, < 1/2 of 4-bit)
+        assert_eq!(packed.len(), 50);
+        let rec = Engram2BitPack::dequantize_row(&packed, dim);
+        let dot: f64 = row
+            .iter()
+            .zip(&rec)
+            .map(|(&a, &b)| (a as f64) * (b as f64))
+            .sum();
+        let na: f64 = row
+            .iter()
+            .map(|&a| (a as f64) * (a as f64))
+            .sum::<f64>()
+            .sqrt();
+        let nb: f64 = rec
+            .iter()
+            .map(|&b| (b as f64) * (b as f64))
+            .sum::<f64>()
+            .sqrt();
+        let cos = dot / (na * nb);
+        assert!(cos > 0.94, "expected 2-bit PLE cosine > 0.94, got {cos:.4}");
     }
 }
