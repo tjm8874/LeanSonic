@@ -26,6 +26,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - elastic batch slot VRAM slab borrowing (`PR #1047`, MIT License — Issue `#379`): zero-byte
     virtual slot reservation at `C = 1` with on-demand `ExpertCache` slab borrowing and immediate
     return on completion/cancellation
+  - Linux 2 MiB THP (`MADV_HUGEPAGE`) anonymous memory staging for Host Engram / PLE tables
+    (`Issue #1122`, MIT License — Issue `#397`): allocating 2 MiB-aligned anonymous memory and
+    calling `madvise(MADV_HUGEPAGE)` before first-touch copy and `mlock` to avoid Linux 4 KiB
+    page-table dTLB miss storms on 28–30 GiB Host Engram tables
 
 ## Strata
 
@@ -43,6 +47,9 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - decode-boundary cooperative VRAM resize (`Issue #7615`, MIT License — Issue `#391`): sub-10ms
     token-boundary pause/resize/resume (`BPAUSE`) avoiding multi-minute decode blocks during
     `/v1/vram` cooperative VRAM shrinking and expansion
+  - Host-RAM Prompt/Recurrent State Parking across compaction warm-up and interleaved requests
+    (`Issue #7620`, MIT License — Issue `#398`): bounded LRU Host-RAM snapshot parking with
+    PCIe-vs-prefill cost bypass and `0-ULP` state restoration on single-slot GPUs
 
 ## Frankengine
 

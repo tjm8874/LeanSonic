@@ -52,10 +52,22 @@ leansonic quantize-flist \
   --output ./inkling2-flist-3.0bpw \
   --bpw 3.0 --beam 8 --device cuda
 
-# 3. Run immediately (auto-detects flist_v1) & verify 72K–128K zero-collapse
+# 3. Run immediately (auto-detects flist_v1 / flist_v2) & verify 72K–128K zero-collapse
 leansonic --weights ./inkling2-flist-loop350 -p "What is the capital of Japan?" -n 64
 leansonic canary --weights ./inkling2-flist-loop350 --robust70k
 ```
+
+### Choosing Between `4.0 bpw` and `6.0 bpw` on 32 GB Cards (`RTX PRO 4500 32GB` / `RTX 5090`)
+
+When quantizing an unquantized / abliterated BF16 checkpoint derived from `Inkling-2-Mini` (`NVFP4 -> abliterated BF16 -> FLIST-v2`), measurements on **`RTX PRO 4500 Blackwell 32GB`** show:
+
+| Profile | MoE SNR | Pack Size | VRAM (Solo / DFlash 2) | Free VRAM (32 GB) | Mean KLD | Median KLD | Solo Speed (PRO 4500) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`FLIST-v2 4.0 bpw`** | `20.86 dB` | `16 GiB` | `14.65 / 15.49 GiB` | `~16 GiB` (128K KV) | `0.0910` | `0.0455` | **`154.0–161.5 tok/s`** |
+| **`FLIST-v2 6.0 bpw`** | **`29.61 dB`** | `22 GiB` | `20.37 / 21.21 GiB` | `~10 GiB` (64K–128K KV) | **`0.0896`** | **`0.0407`** | `117.6–122.0 tok/s` |
+
+- **Choose `6.0 bpw` (`--bpw 6.0 --scale-mode u8`)** when you want **near-lossless fidelity to the BF16 source** (`SNR 29.61 dB`, `< 0.1%` weight RMS error, `Median KLD 0.0407`, `22 GiB` pack) and still retain `~10 GiB` VRAM headroom for DFlash 2 + long-context KV.
+- **Choose `4.0 bpw` (`--bpw 4.0 --scale-mode u8`)** when you want **maximum decode speed (`161.5 tok/s` Solo, `+32%` faster)** and **maximum 128K KV / multi-slot headroom (`~16 GiB` free)** — it already sits within `0.0014` Mean KLD of the `6.0 bpw` near-lossless floor (`0.0910` vs `0.0896`).
 
 ---
 

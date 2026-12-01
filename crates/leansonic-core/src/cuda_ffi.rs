@@ -159,6 +159,8 @@ pub struct CudaApi {
     pub cuMemsetD8_v2: unsafe extern "C" fn(CUdeviceptr, u8, usize) -> CUresult,
     pub cuMemHostAlloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult,
     pub cuMemFreeHost: unsafe extern "C" fn(*mut c_void) -> CUresult,
+    pub cuMemHostRegister_v2: Option<unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CUresult>,
+    pub cuMemHostUnregister: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
     pub cuMemHostGetDevicePointer_v2:
         unsafe extern "C" fn(*mut CUdeviceptr, *mut c_void, c_uint) -> CUresult,
     pub cuMemcpyHtoD_v2: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult,
@@ -261,6 +263,8 @@ impl CudaContextHandle {
                 cuMemsetD8_v2: load_sym(lib, "cuMemsetD8_v2")?,
                 cuMemHostAlloc: load_sym(lib, "cuMemHostAlloc")?,
                 cuMemFreeHost: load_sym(lib, "cuMemFreeHost")?,
+                cuMemHostRegister_v2: load_sym(lib, "cuMemHostRegister_v2").ok(),
+                cuMemHostUnregister: load_sym(lib, "cuMemHostUnregister").ok(),
                 cuMemHostGetDevicePointer_v2: load_sym(lib, "cuMemHostGetDevicePointer_v2")?,
                 cuMemcpyHtoD_v2: load_sym(lib, "cuMemcpyHtoD_v2")?,
                 cuMemcpyDtoH_v2: load_sym(lib, "cuMemcpyDtoH_v2")?,
