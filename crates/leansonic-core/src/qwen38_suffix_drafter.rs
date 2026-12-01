@@ -488,9 +488,18 @@ impl DraftPolicy {
 
     fn suffix_tokens(&self, tier: usize, len: usize, lead: f64) -> f64 {
         let q = self.suffix_accept[tier].clamp(0.0, 1.0);
+        // Suffix copy matches are positively correlated (once token 1 of a long match agrees,
+        // continuation tokens agree with much higher probability than independent geometric q^l).
+        let q_cont = if tier >= 2 {
+            1.0 - (1.0 - q) * 0.35
+        } else if tier == 1 {
+            1.0 - (1.0 - q) * 0.65
+        } else {
+            q
+        };
         let (mut e, mut run) = (0.0, lead);
-        for _ in 0..len {
-            run *= q;
+        for i in 0..len {
+            run *= if i == 0 { q } else { q_cont };
             e += run;
         }
         e
@@ -511,13 +520,25 @@ impl DraftPolicy {
             ContextMode::Prose => 1.0,
             ContextMode::Structured => 0.98,
         };
+        let max_l = p.tokens.len().min(cap).min(MAX_SUFFIX_DRAFT);
         let mut best = None;
         let mut best_rate = mtp_rate * margin;
-        for l in 1..=p.tokens.len().min(cap).min(MAX_SUFFIX_DRAFT) {
+        for l in 1..=max_l {
             let r = self.rate(1, 1.0 + self.suffix_tokens(tier, l, 1.0), l);
             if r > best_rate {
                 best_rate = r;
                 best = Some(l);
+            }
+        }
+        // Prevent censored-bandit lock-in at narrow suffix widths (e.g. B=4 when B=8 is faster):
+        // grant a +1 (or jump-to-max_l) exploration probe within the 0.4% rate budget.
+        if let Some(b_l) = best {
+            if b_l < max_l {
+                let probe_l = (b_l + 1).min(max_l);
+                let r_probe = self.rate(1, 1.0 + self.suffix_tokens(tier, probe_l, 1.0), probe_l);
+                if self.probe_eligible(r_probe, best_rate) {
+                    best = Some(probe_l);
+                }
             }
         }
         best
