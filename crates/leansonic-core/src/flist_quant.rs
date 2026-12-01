@@ -236,7 +236,11 @@ pub fn encode_flist_group128(
             }
             let slice = &mut next[..next_len];
             if next_len > w {
-                slice.select_nth_unstable_by(w - 1, |a, b| a.cost.total_cmp(&b.cost));
+                slice.select_nth_unstable_by(w - 1, |a, b| {
+                    a.cost
+                        .total_cmp(&b.cost)
+                        .then_with(|| a.state.cmp(&b.state))
+                });
                 next_len = w;
             }
             let top = &mut next[..next_len];
@@ -291,7 +295,11 @@ pub fn encode_flist_group128(
                 }
             }
             if next.len() > w {
-                next.select_nth_unstable_by(w - 1, |a, b| a.cost.total_cmp(&b.cost));
+                next.select_nth_unstable_by(w - 1, |a, b| {
+                    a.cost
+                        .total_cmp(&b.cost)
+                        .then_with(|| a.state.cmp(&b.state))
+                });
                 next.truncate(w);
             }
             next.sort_unstable_by(|a, b| {
@@ -674,17 +682,40 @@ impl Default for Sha256 {
     }
 }
 
-/// Configuration for `quantize_inkling2_bf16_to_flist`.
+/// Packs per-group 2-bit Shifter exponents (`sh ∈ 0..=3`) LSB-first into bytes (`4` groups/byte).
+pub fn pack_shifts_2bit(shifts: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; shifts.len().div_ceil(4)];
+    for (g, &sv) in shifts.iter().enumerate() {
+        out[g >> 2] |= (sv & 0x3) << ((g & 3) * 2);
+    }
+    out
+}
+
+/// Execution device for `leansonic quantize-flist` (Issue #381).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlistQuantDevice {
+    /// Automatically use CUDA GPU when available (and `beam <= 32`), falling back to CPU.
+    #[default]
+    Auto,
+    /// Require CUDA GPU (returns an error if unavailable).
+    Cuda,
+    /// Force multi-threaded CPU execution.
+    Cpu,
+}
+
+/// Configuration for `quantize_inkling2_bf16_to_flist` / `quantize_qwen38_bf16_to_flist`.
 #[derive(Debug, Clone)]
 pub struct FlistQuantConfig {
     /// Target average bits per weight across Routed MoE (`2.5`, `3.0`, or `3.5`).
     pub target_bpw: f64,
     /// Beam width for Weyl 16-bit trellis Viterbi search (default `8`; higher = slower, better SNR).
     pub beam_width: usize,
-    /// Optional limit on layers to quantize (for fast smoke tests; `None` = all 24 layers).
+    /// Optional limit on layers to quantize (for fast smoke tests; `None` = all layers).
     pub max_layers: Option<usize>,
     /// Number of CPU worker threads (`0` = auto).
     pub threads: usize,
+    /// Compute backend (`auto`, `cuda`, or `cpu`).
+    pub device: FlistQuantDevice,
 }
 
 impl Default for FlistQuantConfig {
@@ -694,6 +725,45 @@ impl Default for FlistQuantConfig {
             beam_width: 8,
             max_layers: None,
             threads: 0,
+            device: FlistQuantDevice::Auto,
+        }
+    }
+}
+
+fn init_flist_gpu_quantizer(
+    device: FlistQuantDevice,
+    beam_width: usize,
+    lut: &[i8; 256],
+) -> Result<Option<crate::flist_quant_gpu::FlistGpuQuantizer>, String> {
+    match device {
+        FlistQuantDevice::Cpu => Ok(None),
+        FlistQuantDevice::Cuda => {
+            if beam_width > 32 {
+                return Err(format!(
+                    "CUDA FLIST quantizer supports --beam <= 32 (got {beam_width}); use --device cpu"
+                ));
+            }
+            let gpu = crate::flist_quant_gpu::FlistGpuQuantizer::try_new(lut)?;
+            eprintln!(
+                "[quantize-flist] Using CUDA GPU backend on {} (bit-exact CPU==GPU)",
+                gpu.device_name()
+            );
+            Ok(Some(gpu))
+        }
+        FlistQuantDevice::Auto => {
+            if beam_width > 32 {
+                return Ok(None);
+            }
+            match crate::flist_quant_gpu::FlistGpuQuantizer::try_new(lut) {
+                Ok(gpu) => {
+                    eprintln!(
+                        "[quantize-flist] Auto-selected CUDA GPU backend on {} (bit-exact CPU==GPU)",
+                        gpu.device_name()
+                    );
+                    Ok(Some(gpu))
+                }
+                Err(_) => Ok(None),
+            }
         }
     }
 }
@@ -770,6 +840,7 @@ pub fn quantize_inkling2_bf16_to_flist(
     }
 
     let lut = build_flist_gauss_i8_lut();
+    let gpu_quant = init_flist_gpu_quantizer(cfg.device, cfg.beam_width, &lut)?;
     let n_layers = cfg.max_layers.unwrap_or(24).min(24);
     let n_exp = 128usize;
 
@@ -856,52 +927,70 @@ pub fn quantize_inkling2_bf16_to_flist(
             let mut exp_mse = vec![0.0f64; n_exp];
             let mut exp_energy = vec![0.0f64; n_exp];
 
-            let next_exp = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                let ec_ptr = exp_codes.as_mut_ptr() as usize;
-                let esh_ptr = exp_shifts.as_mut_ptr() as usize;
-                let esc_ptr = exp_scales.as_mut_ptr() as usize;
-                let em_ptr = exp_mse.as_mut_ptr() as usize;
-                let ee_ptr = exp_energy.as_mut_ptr() as usize;
-                let next_ref = &next_exp;
-                let alloc_ref = &alloc;
-                for _ in 0..n_threads {
-                    s.spawn(move || loop {
-                        let e = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if e >= n_exp {
-                            break;
-                        }
-                        let half_bpw = alloc_ref[il * n_exp + e];
-                        let grp_bytes = flist_group128_bytes(half_bpw);
-                        let mut codes = Vec::with_capacity(rows * n_groups * grp_bytes);
-                        let mut shifts_packed = vec![0u8; rows * shift_bytes_per_row];
-                        let mut scales = Vec::with_capacity(rows);
-                        let mut mse_e = 0.0f64;
-                        let mut eng_e = 0.0f64;
-                        let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
-                        for r in 0..rows {
-                            let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
-                            let (sc, sh, pk, mse_r, eng_r) =
-                                quantize_bf16_row_flist(row_bf16, half_bpw, cfg.beam_width, &lut);
-                            scales.push(sc);
-                            codes.extend_from_slice(&pk);
-                            for (g, &sv) in sh.iter().enumerate() {
-                                shifts_packed[r * shift_bytes_per_row + (g >> 2)] |=
-                                    (sv & 0x3) << ((g & 3) * 2);
-                            }
-                            mse_e += mse_r;
-                            eng_e += eng_r;
-                        }
-                        unsafe {
-                            *(ec_ptr as *mut Vec<u8>).add(e) = codes;
-                            *(esh_ptr as *mut Vec<u8>).add(e) = shifts_packed;
-                            *(esc_ptr as *mut Vec<f32>).add(e) = scales;
-                            *(em_ptr as *mut f64).add(e) = mse_e;
-                            *(ee_ptr as *mut f64).add(e) = eng_e;
-                        }
-                    });
+            if let Some(gpu) = gpu_quant.as_ref() {
+                for e in 0..n_exp {
+                    let half_bpw = alloc[il * n_exp + e];
+                    let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
+                    let out =
+                        gpu.quantize_bf16_matrix(exp_slice, rows, cols, half_bpw, cfg.beam_width)?;
+                    exp_codes[e] = out.codes;
+                    exp_shifts[e] = out.shifts_packed;
+                    exp_scales[e] = out.row_scales;
+                    exp_mse[e] = out.mse;
+                    exp_energy[e] = out.energy;
                 }
-            });
+            } else {
+                let next_exp = AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    let ec_ptr = exp_codes.as_mut_ptr() as usize;
+                    let esh_ptr = exp_shifts.as_mut_ptr() as usize;
+                    let esc_ptr = exp_scales.as_mut_ptr() as usize;
+                    let em_ptr = exp_mse.as_mut_ptr() as usize;
+                    let ee_ptr = exp_energy.as_mut_ptr() as usize;
+                    let next_ref = &next_exp;
+                    let alloc_ref = &alloc;
+                    for _ in 0..n_threads {
+                        s.spawn(move || loop {
+                            let e = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if e >= n_exp {
+                                break;
+                            }
+                            let half_bpw = alloc_ref[il * n_exp + e];
+                            let grp_bytes = flist_group128_bytes(half_bpw);
+                            let mut codes = Vec::with_capacity(rows * n_groups * grp_bytes);
+                            let mut shifts_packed = vec![0u8; rows * shift_bytes_per_row];
+                            let mut scales = Vec::with_capacity(rows);
+                            let mut mse_e = 0.0f64;
+                            let mut eng_e = 0.0f64;
+                            let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
+                            for r in 0..rows {
+                                let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
+                                let (sc, sh, pk, mse_r, eng_r) = quantize_bf16_row_flist(
+                                    row_bf16,
+                                    half_bpw,
+                                    cfg.beam_width,
+                                    &lut,
+                                );
+                                scales.push(sc);
+                                codes.extend_from_slice(&pk);
+                                for (g, &sv) in sh.iter().enumerate() {
+                                    shifts_packed[r * shift_bytes_per_row + (g >> 2)] |=
+                                        (sv & 0x3) << ((g & 3) * 2);
+                                }
+                                mse_e += mse_r;
+                                eng_e += eng_r;
+                            }
+                            unsafe {
+                                *(ec_ptr as *mut Vec<u8>).add(e) = codes;
+                                *(esh_ptr as *mut Vec<u8>).add(e) = shifts_packed;
+                                *(esc_ptr as *mut Vec<f32>).add(e) = scales;
+                                *(em_ptr as *mut f64).add(e) = mse_e;
+                                *(ee_ptr as *mut f64).add(e) = eng_e;
+                            }
+                        });
+                    }
+                });
+            }
 
             // Pack into 128B-aligned Planar SoA buffers
             let mut offsets = Vec::with_capacity(n_exp + 1);
@@ -1337,6 +1426,8 @@ pub fn quantize_qwen38_bf16_to_flist(
         cfg.threads
     };
 
+    let gpu_quant = init_flist_gpu_quantizer(cfg.device, cfg.beam_width, &lut)?;
+
     // 2. Quantize each layer's 512 experts and stream directly to `q38-flist-moe-L{il:02}.safetensors`
     let mut index_entries: Vec<(String, String)> = Vec::new();
     let mut total_moe_bytes = 0usize;
@@ -1381,52 +1472,70 @@ pub fn quantize_qwen38_bf16_to_flist(
             let mut exp_mse = vec![0.0f64; n_exp];
             let mut exp_energy = vec![0.0f64; n_exp];
 
-            let next_exp = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                let ec_ptr = exp_codes.as_mut_ptr() as usize;
-                let esh_ptr = exp_shifts.as_mut_ptr() as usize;
-                let esc_ptr = exp_scales.as_mut_ptr() as usize;
-                let em_ptr = exp_mse.as_mut_ptr() as usize;
-                let ee_ptr = exp_energy.as_mut_ptr() as usize;
-                let next_ref = &next_exp;
-                let alloc_ref = &alloc;
-                for _ in 0..n_threads {
-                    s.spawn(move || loop {
-                        let e = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if e >= n_exp {
-                            break;
-                        }
-                        let half_bpw = alloc_ref[il * n_exp + e];
-                        let grp_bytes = flist_group128_bytes(half_bpw);
-                        let mut codes = Vec::with_capacity(rows * n_groups * grp_bytes);
-                        let mut shifts_packed = vec![0u8; rows * shift_bytes_per_row];
-                        let mut scales = Vec::with_capacity(rows);
-                        let mut mse_e = 0.0f64;
-                        let mut eng_e = 0.0f64;
-                        let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
-                        for r in 0..rows {
-                            let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
-                            let (sc, sh, pk, mse_r, eng_r) =
-                                quantize_bf16_row_flist(row_bf16, half_bpw, cfg.beam_width, &lut);
-                            scales.push(sc);
-                            codes.extend_from_slice(&pk);
-                            for (g, &sv) in sh.iter().enumerate() {
-                                shifts_packed[r * shift_bytes_per_row + (g >> 2)] |=
-                                    (sv & 0x3) << ((g & 3) * 2);
-                            }
-                            mse_e += mse_r;
-                            eng_e += eng_r;
-                        }
-                        unsafe {
-                            *(ec_ptr as *mut Vec<u8>).add(e) = codes;
-                            *(esh_ptr as *mut Vec<u8>).add(e) = shifts_packed;
-                            *(esc_ptr as *mut Vec<f32>).add(e) = scales;
-                            *(em_ptr as *mut f64).add(e) = mse_e;
-                            *(ee_ptr as *mut f64).add(e) = eng_e;
-                        }
-                    });
+            if let Some(gpu) = gpu_quant.as_ref() {
+                for e in 0..n_exp {
+                    let half_bpw = alloc[il * n_exp + e];
+                    let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
+                    let out =
+                        gpu.quantize_bf16_matrix(exp_slice, rows, cols, half_bpw, cfg.beam_width)?;
+                    exp_codes[e] = out.codes;
+                    exp_shifts[e] = out.shifts_packed;
+                    exp_scales[e] = out.row_scales;
+                    exp_mse[e] = out.mse;
+                    exp_energy[e] = out.energy;
                 }
-            });
+            } else {
+                let next_exp = AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    let ec_ptr = exp_codes.as_mut_ptr() as usize;
+                    let esh_ptr = exp_shifts.as_mut_ptr() as usize;
+                    let esc_ptr = exp_scales.as_mut_ptr() as usize;
+                    let em_ptr = exp_mse.as_mut_ptr() as usize;
+                    let ee_ptr = exp_energy.as_mut_ptr() as usize;
+                    let next_ref = &next_exp;
+                    let alloc_ref = &alloc;
+                    for _ in 0..n_threads {
+                        s.spawn(move || loop {
+                            let e = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if e >= n_exp {
+                                break;
+                            }
+                            let half_bpw = alloc_ref[il * n_exp + e];
+                            let grp_bytes = flist_group128_bytes(half_bpw);
+                            let mut codes = Vec::with_capacity(rows * n_groups * grp_bytes);
+                            let mut shifts_packed = vec![0u8; rows * shift_bytes_per_row];
+                            let mut scales = Vec::with_capacity(rows);
+                            let mut mse_e = 0.0f64;
+                            let mut eng_e = 0.0f64;
+                            let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
+                            for r in 0..rows {
+                                let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
+                                let (sc, sh, pk, mse_r, eng_r) = quantize_bf16_row_flist(
+                                    row_bf16,
+                                    half_bpw,
+                                    cfg.beam_width,
+                                    &lut,
+                                );
+                                scales.push(sc);
+                                codes.extend_from_slice(&pk);
+                                for (g, &sv) in sh.iter().enumerate() {
+                                    shifts_packed[r * shift_bytes_per_row + (g >> 2)] |=
+                                        (sv & 0x3) << ((g & 3) * 2);
+                                }
+                                mse_e += mse_r;
+                                eng_e += eng_r;
+                            }
+                            unsafe {
+                                *(ec_ptr as *mut Vec<u8>).add(e) = codes;
+                                *(esh_ptr as *mut Vec<u8>).add(e) = shifts_packed;
+                                *(esc_ptr as *mut Vec<f32>).add(e) = scales;
+                                *(em_ptr as *mut f64).add(e) = mse_e;
+                                *(ee_ptr as *mut f64).add(e) = eng_e;
+                            }
+                        });
+                    }
+                });
+            }
 
             let mut offsets = Vec::with_capacity(n_exp + 1);
             let mut flat_codes = Vec::new();
