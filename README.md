@@ -98,6 +98,29 @@ LeanSonic/
 
 ---
 
+## Model Preparation
+
+See the complete step-by-step guide in **[docs/MODEL_PREPARATION.md](./docs/MODEL_PREPARATION.md)** ([日本語ガイド](./docs/MODEL_PREPARATION.ja.md)) for VRAM-tiered recommendations, lossless text-only repacking, FLIST `3.0 bpw` quantization, drafter setup, and troubleshooting.
+
+| Model / Drafter | Official Hugging Face URL | Format | Recommended VRAM |
+| :--- | :--- | :--- | :---: |
+| **Inkling-2-Mini (Official)** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16 (incl. `tiktoken/` & DSpark `mtp.safetensors`) | 24 – 32 GB+ |
+| **Inkling-2-Mini (BF16 Source)** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | Unquantized BF16 (input for `leansonic quantize-flist` → `13 GB` FLIST) | 16 GB+ (after FLIST) |
+| **Inkling-2-Mini DFlash 2** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5-layer Block-Diffusion drafter (`LEANSONIC_DFLASH2_DIR`) | +1 GB |
+| **Qwen3.8-Flash-Next (Official)** | https://huggingface.co/Qwen/Qwen3.8-Flash-Next | Full BF16 (source for `leansonic quantize-flist --base` → `76 GiB` FLIST) | 48 – 72 GB+ |
+
+```bash
+# Shortest path: Inkling-2-Mini FLIST 3.0 bpw (16 GB zero-spill)
+hf download orcarouter/Inkling-2-Mini-abliterated --local-dir ./weights/Inkling-2-Mini-BF16
+leansonic quantize-flist --input ./weights/Inkling-2-Mini-BF16 --output ./weights/Inkling-2-Mini-flist-3.0bpw --bpw 3.0 --beam 8
+leansonic --weights ./weights/Inkling-2-Mini-flist-3.0bpw -p "What is the capital of Japan?" --max-tokens 64
+
+# Shortest path: Qwen3.8-Flash-Next FLIST 3.0 bpw (76 GiB, 42.8 GiB MoE VRAM)
+leansonic quantize-flist --input ./weights/Qwen3.8-Flash-Next-BF16 --base ./weights/Qwen3.8-Flash-Next-q4-base --output ./weights/qwen38-flist-3.0bpw --bpw 3.0
+```
+
+---
+
 ## Quick Start
 
 ### 1. Build & Run the Minimalist Rust Engine (Zero Dependencies)
