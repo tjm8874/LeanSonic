@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 
 /// The longest draft one verify can check (`Q38_MAX_VERIFY_BATCH - 1`).
-pub const MAX_SUFFIX_DRAFT: usize = 7;
+pub const MAX_SUFFIX_DRAFT: usize = 8;
 
 /// n-gram orders tried longest first.
 const ORDERS: [usize; 3] = [8, 4, 3];
@@ -228,18 +228,18 @@ impl Default for ParametricTimeModel {
 }
 
 impl ParametricTimeModel {
-    /// Strictly increasing Blackwell verify-width shape curve (`B = 1..=8`):
-    /// flatter at `B = 2..4` (L2/register resident) and steeper at `B = 5..8`.
-    const PHI_TABLE: [f64; 8] = [0.0, 0.35, 0.85, 1.25, 2.0, 3.0, 4.0, 5.1];
+    /// Strictly increasing Blackwell verify-width shape curve (`B = 1..=9`):
+    /// flatter at `B = 2..4` (L2/register resident) and steeper at `B = 5..9`.
+    const PHI_TABLE: [f64; 9] = [0.0, 0.35, 0.85, 1.25, 2.0, 3.0, 4.0, 5.1, 6.2];
 
     #[inline]
     pub fn phi(b: usize) -> f64 {
-        Self::PHI_TABLE[b.clamp(1, 8) - 1]
+        Self::PHI_TABLE[b.clamp(1, 9) - 1]
     }
 
     #[inline]
     pub fn predict_split(&self, mtp_drafts: usize, b: usize) -> f64 {
-        let b = b.clamp(1, 8);
+        let b = b.clamp(1, 9);
         // The first MTP draft is produced during the prior cycle's extend; extra MTP drafts
         // beyond the first pay `t_draft` each (`mtp_drafts.saturating_sub(1)`). Copied suffix
         // tokens pay zero drafter steps.
@@ -250,7 +250,7 @@ impl ParametricTimeModel {
     #[inline]
     pub fn predict(&self, source: usize, b: usize) -> f64 {
         let mtp_drafts = if source == 0 {
-            b.clamp(1, 8).saturating_sub(1)
+            b.clamp(1, 9).saturating_sub(1)
         } else {
             0
         };
@@ -263,7 +263,7 @@ impl ParametricTimeModel {
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
-        let b = b.clamp(1, 8);
+        let b = b.clamp(1, 9);
         let d_mtp = mtp_drafts.saturating_sub(1) as f64;
         let phi = Self::phi(b);
         if self.obs_count == 0 {
@@ -558,7 +558,7 @@ impl DraftPolicy {
                 *q += Self::ALPHA * (hit - *q);
             }
         }
-        let b = (drafts.drafts() + 1).clamp(1, 8);
+        let b = (drafts.drafts() + 1).clamp(1, 9);
         self.time_model.observe_split(drafts.mtp_confs.len(), b, ms);
         self.cycles_seen = self.cycles_seen.saturating_add(1);
         if self.cycles_seen >= self.last_probe_cycle + Self::PROBE_COOLDOWN && drafts.drafts() >= 2

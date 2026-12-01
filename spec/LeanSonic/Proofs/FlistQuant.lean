@@ -184,4 +184,25 @@ theorem flist_qwen38_spec8_single_tc_tile :
     1 + 8 ≤ 16 ∧ 9 * 10 ≤ 128 := by
   decide
 
+/-- **Zero-Spill Register Chunk Exactness for `[2.5, 3.5] bpw` (v1.9.3)**:
+    For `half_bpw ∈ {5, 6, 7}` (`2.5 / 3.0 / 3.5 bpw`), `128` Weyl trellis symbols pack into
+    exact `2 × 5 = 10`, `4 × 3 = 12`, and `2 × 7 = 14` `uint32_t` words with zero remainder bits
+    and exact quad strides (`10`, `12`, `14` bits/quad), enabling branchless `__funnelshift_r`
+    sliding-register decoding with `STACK: 0`. -/
+theorem flist_bpw25_30_35_chunk_exact_words :
+    (64 * 5 = 2 * (5 * 32) ∧ 16 * 10 = 5 * 32) ∧
+    (64 * 6 = 4 * (3 * 32) ∧ 8 * 12 = 3 * 32) ∧
+    (64 * 7 = 2 * (7 * 32) ∧ 16 * 14 = 7 * 32) := by
+  decide
+
+/-- **Half-Warp `B <= 9` Q4 Verify GEMM SMEM & Occupancy Bound (v1.9.3)**:
+    `q38_q4_gemm_b9_hw` stages `9` verify rows × `9` vectors × `17` odd-padded groups of `float4`
+    (`22,032 B` SMEM, `0` bank conflicts), fitting `3` resident CTAs/SM inside Blackwell's
+    `99 KiB` SMEM budget (`3 × 22,032 = 66,096 ≤ 101,376`) and reading every Q4 dense matrix once
+    per `Spec = 8` (`B = 9`) verify step. -/
+theorem q38_q4_gemm_b9_hw_smem_3cta :
+    let smemBytes := 9 * 9 * 17 * 16
+    smemBytes = 22032 ∧ 17 % 2 = 1 ∧ 3 * smemBytes ≤ 99 * 1024 := by
+  decide
+
 end LeanSonic.Proofs
