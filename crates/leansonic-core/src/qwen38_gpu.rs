@@ -7942,7 +7942,7 @@ impl Qwen38GpuEngine {
         let gemv_max_b: usize = std::env::var("LEANSONIC_FLIST_GEMV_MAX_B")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2);
+            .unwrap_or(4);
         if b_count <= gemv_max_b {
             let mut p_w13 = kargs![
                 w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, sids, x_q, x_sc, r1280, ng20, tk10,
