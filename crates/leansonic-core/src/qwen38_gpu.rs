@@ -7867,7 +7867,7 @@ impl Qwen38GpuEngine {
         let gemv_max_b: usize = std::env::var("LEANSONIC_FLIST_GEMV_MAX_B")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(Q38_MAX_VERIFY_BATCH);
+            .unwrap_or(2);
         if b_count <= gemv_max_b {
             let mut p_w13 = kargs![
                 w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, sids, x_q, x_sc, r1280, ng20, tk10,
@@ -7927,11 +7927,11 @@ impl Qwen38GpuEngine {
             ];
             self.launch_kern(
                 stream,
-                f.q38_moe_verify_tc_i8,
-                (10, grid_act_y),
-                128,
+                f.q38_moe_verify_dp4a_csr,
+                (80, grid_act_y),
+                320,
                 &mut p_w13,
-                "flist_q38_moe_verify_tc_w13",
+                "flist_q38_moe_verify_dp4a_csr_w13",
             )?;
 
             let mut p_act = kargs![gu_out, ng5, tk10, act_q, act_sc];
@@ -7950,11 +7950,11 @@ impl Qwen38GpuEngine {
             ];
             self.launch_kern(
                 stream,
-                f.q38_moe_verify_tc_i8,
-                (20, grid_act_y),
-                128,
+                f.q38_moe_verify_dp4a_csr,
+                (40, grid_act_y),
+                320,
                 &mut p_w2,
-                "flist_q38_moe_verify_tc_w2",
+                "flist_q38_moe_verify_dp4a_csr_w2",
             )?;
         } else {
             let mut p_plan = kargs![sids, bc, eoff, epairs];
