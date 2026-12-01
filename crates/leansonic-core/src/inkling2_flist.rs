@@ -17,7 +17,7 @@ use crate::safetensors::{MappedSafeTensors, ShardedSafeTensors};
 
 pub const FLIST_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_flist_sm120.cu");
 
-pub const FLIST_KERNEL_NAMES: [&str; 14] = [
+pub const FLIST_KERNEL_NAMES: [&str; 15] = [
     "flist_fwht128_quant_i8",
     "flist_gemv_i8_dp4a",
     "flist_moe_top8_gemv_i8_dp4a",
@@ -32,6 +32,7 @@ pub const FLIST_KERNEL_NAMES: [&str; 14] = [
     "flist_q38_moe_grouped_tc_i8",
     "flist_q38_sh_swiglu_f32",
     "flist_q38_moe_verify_dp4a_csr",
+    "flist_ink2_moe_verify_dp4a",
 ];
 
 #[derive(Clone, Copy)]
@@ -50,6 +51,7 @@ pub struct FlistModuleFns {
     pub q38_moe_grouped_tc_i8: CUfunction,
     pub q38_sh_swiglu_f32: CUfunction,
     pub q38_moe_verify_dp4a_csr: CUfunction,
+    pub ink2_moe_verify_dp4a: CUfunction,
 }
 
 unsafe impl Send for FlistModuleFns {}
@@ -68,7 +70,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
             "cuModuleLoadData(flist)",
         )?;
     }
-    let mut f: [CUfunction; 14] = [core::ptr::null_mut(); 14];
+    let mut f: [CUfunction; 15] = [core::ptr::null_mut(); 15];
     for (h, name) in f.iter_mut().zip(FLIST_KERNEL_NAMES) {
         let c = std::ffi::CString::new(name).unwrap();
         unsafe {
@@ -90,6 +92,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
         q38_moe_grouped_tc_i8: f[11],
         q38_sh_swiglu_f32: f[12],
         q38_moe_verify_dp4a_csr: f[13],
+        ink2_moe_verify_dp4a: f[14],
     })
 }
 
@@ -403,7 +406,32 @@ pub fn launch_flist_moe_grouped(
         (&mut ng as *mut _) as *mut c_void,
         (&mut py as *mut _) as *mut c_void,
     ];
-    if batch <= 16 {
+    if batch <= 8 {
+        let n_groups_abs = mat.cols / FLIST_BLOCK;
+        let rows_per_cta = if n_groups_abs == 18 {
+            16u32
+        } else {
+            (288 / n_groups_abs) as u32
+        };
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.ink2_moe_verify_dp4a,
+                    (mat.rows as u32).div_ceil(rows_per_cta),
+                    mat.n_exp as u32,
+                    1,
+                    288,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "flist_ink2_moe_verify_dp4a",
+            )
+        }
+    } else if batch <= 16 {
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(

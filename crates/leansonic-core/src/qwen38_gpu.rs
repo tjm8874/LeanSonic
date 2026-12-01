@@ -1097,11 +1097,13 @@ struct Qwen38KernelFns {
     embed_init_hc4_batch: CUfunction,
     q4_gemm_b8: CUfunction,
     q4_gemm_b9_hw: Option<CUfunction>,
+    q4_gemm_b8_tc_bf16: Option<CUfunction>,
     ple_inject_seq_b: CUfunction,
     hc_norm4_batch: CUfunction,
     hc_down_inj_10k_b4: CUfunction,
     hc_up_mix4_b8: CUfunction,
     hc_inject4_vec_batch: CUfunction,
+    hc_inject4_norm4_batch: CUfunction,
     gdn_conv_silu_seq_b: CUfunction,
     gdn_recurrent_step_seq_b: CUfunction,
     qsa_prep_batch: CUfunction,
@@ -2042,11 +2044,13 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         embed_init_hc4_batch: get_fn("q38_embed_init_hc4_batch")?,
         q4_gemm_b8: get_fn("q38_q4_gemm_b8")?,
         q4_gemm_b9_hw: optional_module_function(ctx, module, "q38_q4_gemm_b9_hw")?,
+        q4_gemm_b8_tc_bf16: optional_module_function(ctx, module, "q38_q4_gemm_b8_tc_bf16")?,
         ple_inject_seq_b: get_fn("q38_ple_inject_seq_b")?,
         hc_norm4_batch: get_fn("q38_hc_norm4_batch")?,
         hc_down_inj_10k_b4: get_fn("q38_hc_down_inj_10k_b4")?,
         hc_up_mix4_b8: get_fn("q38_hc_up_mix4_b8")?,
         hc_inject4_vec_batch: get_fn("q38_hc_inject4_vec_batch")?,
+        hc_inject4_norm4_batch: get_fn("q38_hc_inject4_norm4_batch")?,
         gdn_conv_silu_seq_b: get_fn("q38_gdn_conv_silu_seq_b")?,
         gdn_recurrent_step_seq_b: get_fn("q38_gdn_recurrent_step_seq_b")?,
         qsa_prep_batch: get_fn("q38_qsa_prep_batch")?,
@@ -5465,6 +5469,25 @@ impl Qwen38GpuEngine {
                 "q38_q4_gemv_b2",
             );
         }
+        let tc_min_b: usize = std::env::var("LEANSONIC_Q38_TC_B8_MIN_B")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        if b_count >= tc_min_b && (cols & 31) == 0 {
+            if let Some(f_tc) = self.fns.q4_gemm_b8_tc_bf16 {
+                let grid_x = (rows as u32).div_ceil(32);
+                let grid_y = (b_count as u32).div_ceil(8);
+                let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, bc, mode];
+                return self.launch_kern(
+                    stream,
+                    f_tc,
+                    (grid_x, grid_y),
+                    256,
+                    &mut p,
+                    "q38_q4_gemm_b8_tc_bf16",
+                );
+            }
+        }
         if let Some(f_hw) = self.fns.q4_gemm_b9_hw {
             let grid_x = (rows as u32).div_ceil(16);
             let grid_y = (b_count as u32).div_ceil(9);
@@ -5514,15 +5537,17 @@ impl Qwen38GpuEngine {
         let b_u32 = b_count as u32;
         let (mut hc_in, mut gam, mut normed) =
             (bb.d_b_hc.ptr, hc.hc_norm.ptr, bb.d_b_hc_normed.ptr);
-        let mut p_norm = kargs![hc_in, gam, normed];
-        self.launch_kern(
-            stream,
-            self.fns.hc_norm4_batch,
-            (4, b_u32),
-            256,
-            &mut p_norm,
-            "q38_hc_norm4_batch",
-        )?;
+        if !prepacked_hc {
+            let mut p_norm = kargs![hc_in, gam, normed];
+            self.launch_kern(
+                stream,
+                self.fns.hc_norm4_batch,
+                (4, b_u32),
+                256,
+                &mut p_norm,
+                "q38_hc_norm4_batch",
+            )?;
+        }
 
         self.launch_hc_projections(
             stream,
@@ -5765,6 +5790,19 @@ impl Qwen38GpuEngine {
                 "q38_gr_write_norm_rs_batch",
             )?;
             return Ok(false);
+        }
+        if let Some(mut gam) = next_gamma {
+            let mut normed = bb.d_b_hc_normed.ptr;
+            let mut p = kargs![hc_io, br, inj4, gam, normed];
+            self.launch_kern(
+                stream,
+                self.fns.hc_inject4_norm4_batch,
+                (4, b_count as u32),
+                256,
+                &mut p,
+                "q38_hc_inject4_norm4_batch",
+            )?;
+            return Ok(true);
         }
         let mut p = kargs![hc_io, br, inj4];
         self.launch_kern(
@@ -8098,7 +8136,7 @@ impl Qwen38GpuEngine {
                 &mut p_plan,
                 "q38_moe_build_plan",
             )?;
-            let m_splits = (b_count.div_ceil(64) as u32).clamp(1, 32);
+            let m_splits = ((b_count * 10).div_ceil(512 * 64) * 4).clamp(1, 16) as u32;
             let mut p_w13 = kargs![
                 w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, x_q, x_sc, eoff, epairs, zero_i, r1280,
                 ng20_w13, gu_out

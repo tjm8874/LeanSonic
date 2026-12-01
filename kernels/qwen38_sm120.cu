@@ -2322,6 +2322,166 @@ extern "C" __global__ void __launch_bounds__(256, 3) q38_q4_gemm_b9_hw(
     pdl_trigger();
 }
 
+// Blackwell BF16 Tensor Core (`mma.sync.m16n8k16.f32.bf16.bf16.f32`) Q4 GEMM for `B = 3..8` Verify
+// (Issue #403 Trophy Decode): replaces scalar FP32 `q38_q4_gemm_b9_hw` (`7.85 ms` at `B=8`) with
+// 2× `mma.sync.m16n8k16` per 32-element Q4 group (`q ∈ 0..15` is bit-exact in BF16; FP32 `sc`/`bi`
+// applied per group via `acc += d_q * sc + bi * sum_x`).
+// `M = 32` rows/CTA (`2` warp-rows × `4` K-warps = `256` threads), `6,304 B` SMEM -> `6 CTAs/SM`!
+// Grid: `(ceil(rows / 32), ceil(b_count / 8))`, Block: `256`
+extern "C" __global__ void __launch_bounds__(256, 4) q38_q4_gemm_b8_tc_bf16(
+    const uint4* __restrict__ w_u128,      // [rows, cols / 32]
+    const uint32_t* __restrict__ sc_u32,   // [rows, cols / 64]
+    const uint32_t* __restrict__ bi_u32,   // [rows, cols / 64]
+    const float4* x4_batch,                // [b_count, cols / 4]
+    float* y_batch,                        // [b_count, rows]
+    int32_t rows,
+    int32_t cols,
+    int32_t b_count,
+    int32_t post_mode) {
+    __shared__ uint16_t s_nib_bf16[16];    //    32 B exact BF16 LUT for 0..15
+    __shared__ uint32_t s_x[4][8][16];     // 2,048 B packed bf16x2 [k_grp][tok][k/2]
+    __shared__ float s_xsum[4][8];         //   128 B FP32 sum_x[k_grp][tok]
+    __shared__ float s_red[4][32][8];      // 4,096 B K-warp reduction (Total = 6,304 B!)
+
+    const int tid = threadIdx.x;           // 0..255
+    if (tid < 16) {
+        static constexpr uint16_t kNibBf16[16] = {
+            0x0000u, 0x3F80u, 0x4000u, 0x4040u,
+            0x4080u, 0x40A0u, 0x40C0u, 0x40E0u,
+            0x4100u, 0x4110u, 0x4120u, 0x4130u,
+            0x4140u, 0x4150u, 0x4160u, 0x4170u
+        };
+        s_nib_bf16[tid] = kNibBf16[tid];
+    }
+
+    const int warp_id = tid >> 5;          // 0..7
+    const int lane = tid & 31;             // 0..31
+    const int m_warp = warp_id >> 2;       // 0..1 (16 rows each)
+    const int k_warp = warp_id & 3;        // 0..3 (4 groups = 128 cols per iter)
+    const int gid = lane >> 2;             // 0..7
+    const int tid4 = lane & 3;             // 0..3
+    const int row_base = blockIdx.x * 32;
+    const int row0 = row_base + m_warp * 16 + gid;
+    const int row1 = row0 + 8;
+    const int b_base = blockIdx.y * 8;
+    const int n_b = ((b_count - b_base) < 8) ? (b_count - b_base) : 8;
+    const int n_groups = cols >> 5;
+    const int cols4 = cols >> 2;
+    const int sc_stride_u32 = cols >> 6;
+
+    const int st_t = tid >> 5;             // 0..7 token for staging
+    const int st_j4 = tid & 31;            // 0..31 float4 within 4-group tile
+    const int st_g = st_j4 >> 3;           // 0..3 group within tile
+    const int st_v = st_j4 & 7;            // 0..7 float4 within group
+
+    pdl_wait();
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    auto nib2_bf16 = [&](uint32_t bv) __attribute__((always_inline)) -> uint32_t {
+        return static_cast<uint32_t>(s_nib_bf16[bv & 0xFu])
+             | (static_cast<uint32_t>(s_nib_bf16[(bv >> 4) & 0xFu]) << 16);
+    };
+
+    const int sh_nib = tid4 * 8;
+    const int tok_lo = tid4 * 2;
+    const int tok_hi = tok_lo + 1;
+
+    for (int g_base = 0; g_base < n_groups; g_base += 4) {
+        if (st_t < n_b && (g_base + st_g) < n_groups) {
+            const float4 v = x4_batch[static_cast<size_t>(b_base + st_t) * cols4 + (g_base + st_g) * 8 + st_v];
+            uint32_t p0, p1;
+            asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(p0) : "f"(v.y), "f"(v.x));
+            asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(p1) : "f"(v.w), "f"(v.z));
+            s_x[st_g][st_t][st_v * 2]     = p0;
+            s_x[st_g][st_t][st_v * 2 + 1] = p1;
+            float psum = (v.x + v.y) + (v.z + v.w);
+            psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 4);
+            psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2);
+            psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1);
+            if (st_v == 0) s_xsum[st_g][st_t] = psum;
+        } else {
+            s_x[st_g][st_t][st_v * 2]     = 0u;
+            s_x[st_g][st_t][st_v * 2 + 1] = 0u;
+            if (st_v == 0) s_xsum[st_g][st_t] = 0.0f;
+        }
+        __syncthreads();
+
+        const int g = g_base + k_warp;
+        if (g < n_groups) {
+            uint4 pk0 = {0u, 0u, 0u, 0u};
+            uint4 pk1 = {0u, 0u, 0u, 0u};
+            float sc0 = 0.0f, bi0 = 0.0f, sc1 = 0.0f, bi1 = 0.0f;
+            if (row0 < rows) {
+                pk0 = w_u128[static_cast<size_t>(row0) * n_groups + g];
+                sc0 = load_bf16_from_u32_array(sc_u32 + static_cast<size_t>(row0) * sc_stride_u32, g);
+                bi0 = load_bf16_from_u32_array(bi_u32 + static_cast<size_t>(row0) * sc_stride_u32, g);
+            }
+            if (row1 < rows) {
+                pk1 = w_u128[static_cast<size_t>(row1) * n_groups + g];
+                sc1 = load_bf16_from_u32_array(sc_u32 + static_cast<size_t>(row1) * sc_stride_u32, g);
+                bi1 = load_bf16_from_u32_array(bi_u32 + static_cast<size_t>(row1) * sc_stride_u32, g);
+            }
+
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            {
+                const uint32_t a0 = nib2_bf16(pk0.x >> sh_nib);
+                const uint32_t a1 = nib2_bf16(pk1.x >> sh_nib);
+                const uint32_t a2 = nib2_bf16(pk0.y >> sh_nib);
+                const uint32_t a3 = nib2_bf16(pk1.y >> sh_nib);
+                const uint32_t b0 = s_x[k_warp][gid][tid4];
+                const uint32_t b1 = s_x[k_warp][gid][tid4 + 4];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+            }
+            {
+                const uint32_t a0 = nib2_bf16(pk0.z >> sh_nib);
+                const uint32_t a1 = nib2_bf16(pk1.z >> sh_nib);
+                const uint32_t a2 = nib2_bf16(pk0.w >> sh_nib);
+                const uint32_t a3 = nib2_bf16(pk1.w >> sh_nib);
+                const uint32_t b0 = s_x[k_warp][gid][tid4 + 8];
+                const uint32_t b1 = s_x[k_warp][gid][tid4 + 12];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+            }
+
+            const float sx0 = s_xsum[k_warp][tok_lo];
+            const float sx1 = s_xsum[k_warp][tok_hi];
+            acc0 = fmaf(d0, sc0, fmaf(bi0, sx0, acc0));
+            acc1 = fmaf(d1, sc0, fmaf(bi0, sx1, acc1));
+            acc2 = fmaf(d2, sc1, fmaf(bi1, sx0, acc2));
+            acc3 = fmaf(d3, sc1, fmaf(bi1, sx1, acc3));
+        }
+        __syncthreads();
+    }
+
+    const int rl0 = m_warp * 16 + gid;
+    s_red[k_warp][rl0][tok_lo]     = acc0;
+    s_red[k_warp][rl0][tok_hi]     = acc1;
+    s_red[k_warp][rl0 + 8][tok_lo] = acc2;
+    s_red[k_warp][rl0 + 8][tok_hi] = acc3;
+    __syncthreads();
+
+    const int out_rl = tid >> 3;           // 0..31
+    const int out_t = tid & 7;             // 0..7
+    const int out_row = row_base + out_rl;
+    if (out_row < rows && out_t < n_b) {
+        float v = (s_red[0][out_rl][out_t] + s_red[1][out_rl][out_t])
+                + (s_red[2][out_rl][out_t] + s_red[3][out_rl][out_t]);
+        if (post_mode == 1) v = ptx_silu(v * 0.25f);
+        else if (post_mode == 2) v = ptx_sigmoid(v);
+        y_batch[static_cast<size_t>(b_base + out_t) * rows + out_row] = v;
+    }
+    pdl_trigger();
+}
+
 // Layer 1 causal PLE inject across `b = 0..b_count-1` (`Grid (4, 1)`, `Block 256`)
 extern "C" __global__ void q38_ple_inject_seq_b(
     float* hc_batch,                          // [b_count, 10240]
@@ -2681,6 +2841,77 @@ extern "C" __global__ void q38_hc_inject4_vec_batch(
         hc[1280 + d4] = make_float4(h2.x + b.x * w2, h2.y + b.y * w2, h2.z + b.z * w2, h2.w + b.w * w2);
         float4 h3 = hc[1920 + d4];
         hc[1920 + d4] = make_float4(h3.x + b.x * w3, h3.y + b.y * w3, h3.z + b.z * w3, h3.w + b.w * w3);
+    }
+    pdl_trigger();
+}
+
+// Fused `0-ULP` `q38_hc_inject4_vec_batch` + next sub-layer `q38_hc_norm4_batch` (Issue #403).
+// Eliminates 95 kernel launches and ~31 MB of DRAM round-trips per decode/verify step!
+// Grid: `(4, B)`, Block: `256` (`0-ULP` bitwise identical to separate inject4 + norm4!)
+extern "C" __global__ void q38_hc_inject4_norm4_batch(
+    float4* hc_inout4_batch,              // [B, 4, 640]
+    const float4* branch_out4_batch,      // [B, 640]
+    const float* inj_raw_batch,           // [B, 4]
+    const float4* __restrict__ next_gam4, // [4, 640]
+    float4* hc_normed4_batch) {           // [B, 4, 640]
+    __shared__ float smem_sq[8];
+    __shared__ float smem_inv;
+
+    const int s = blockIdx.x;             // 0..3
+    const int b_idx = blockIdx.y;
+    const int tid = threadIdx.x;          // 0..255
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait();
+    const float ws = 2.0f * ptx_sigmoid(inj_raw_batch[static_cast<size_t>(b_idx) * 4u + s] * 0.25f);
+    const float4* br4 = branch_out4_batch + static_cast<size_t>(b_idx) * 640u;
+    const size_t off4 = static_cast<size_t>(b_idx) * 2560u + static_cast<size_t>(s) * 640u;
+    float4* hc4 = hc_inout4_batch + off4;
+    float4* dst4 = hc_normed4_batch + off4;
+    const float4* gam4 = next_gam4 + static_cast<size_t>(s) * 640u;
+
+    float4 h0 = hc4[tid];
+    float4 b0 = br4[tid];
+    float4 r0 = make_float4(h0.x + b0.x * ws, h0.y + b0.y * ws, h0.z + b0.z * ws, h0.w + b0.w * ws);
+    hc4[tid] = r0;
+
+    float4 h1 = hc4[tid + 256];
+    float4 b1 = br4[tid + 256];
+    float4 r1 = make_float4(h1.x + b1.x * ws, h1.y + b1.y * ws, h1.z + b1.z * ws, h1.w + b1.w * ws);
+    hc4[tid + 256] = r1;
+
+    float4 r2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tid < 128) {
+        float4 h2 = hc4[tid + 512];
+        float4 b2 = br4[tid + 512];
+        r2 = make_float4(h2.x + b2.x * ws, h2.y + b2.y * ws, h2.z + b2.z * ws, h2.w + b2.w * ws);
+        hc4[tid + 512] = r2;
+    }
+
+    float sq = (r0.x * r0.x + r0.y * r0.y) + (r0.z * r0.z + r0.w * r0.w)
+             + (r1.x * r1.x + r1.y * r1.y) + (r1.z * r1.z + r1.w * r1.w)
+             + (r2.x * r2.x + r2.y * r2.y) + (r2.z * r2.z + r2.w * r2.w);
+    sq = warp_sum(sq);
+    if (lane == 0) smem_sq[warp_id] = sq;
+    __syncthreads();
+    if (warp_id == 0) {
+        float tot = (lane < 8) ? smem_sq[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) smem_inv = ptx_rsqrt(tot * (1.0f / 2560.0f) + 1e-6f);
+    }
+    __syncthreads();
+
+    const float inv = smem_inv;
+    {
+        float4 g0 = gam4[tid];
+        dst4[tid] = make_float4(r0.x * inv * g0.x, r0.y * inv * g0.y, r0.z * inv * g0.z, r0.w * inv * g0.w);
+        float4 g1 = gam4[tid + 256];
+        dst4[tid + 256] = make_float4(r1.x * inv * g1.x, r1.y * inv * g1.y, r1.z * inv * g1.z, r1.w * inv * g1.w);
+        if (tid < 128) {
+            float4 g2 = gam4[tid + 512];
+            dst4[tid + 512] = make_float4(r2.x * inv * g2.x, r2.y * inv * g2.y, r2.z * inv * g2.z, r2.w * inv * g2.w);
+        }
     }
     pdl_trigger();
 }

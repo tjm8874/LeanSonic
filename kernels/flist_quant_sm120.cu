@@ -119,6 +119,11 @@ extern "C" __global__ void __launch_bounds__(32, 8) flist_quant_fwht128_prep(
         fwht_out[f_off + 3] = v3;
 
         if (want_rms) {
+            float am = fabsf(v0);
+            float a1 = fabsf(v1); if (a1 > am) am = a1;
+            float a2 = fabsf(v2); if (a2 > am) am = a2;
+            float a3 = fabsf(v3); if (a3 > am) am = a3;
+            am = warp_max_f32(am);
             double g_lane =
                 static_cast<double>(v0) * static_cast<double>(v0) +
                 static_cast<double>(v1) * static_cast<double>(v1) +
@@ -129,9 +134,14 @@ extern "C" __global__ void __launch_bounds__(32, 8) flist_quant_fwht128_prep(
             if (lane == 0) {
                 double g_sq = 0.0;
                 for (int i = 0; i < 32; ++i) g_sq += s_g[i];
-                // Emit mean-square `f32` (host takes exact `f64::sqrt` -> 0 `CALL.REL.NOINC`, 0-ULP vs CPU!)
+                // Hybrid outlier-protected mean-square (Issue #402):
+                // `max(mean_sq, (amax * 41 / 127)^2)` keeps optimal Gaussian RMS on normal blocks
+                // while preventing >3.1-sigma heavy-tail clipping on Qwen3.8 intermediate MoE layers.
+                double ms = g_sq * (1.0 / 128.0);
+                double am_d = static_cast<double>(am);
+                double guard_ms = am_d * am_d * 0.10422220844441689;
                 group_amax_out[static_cast<size_t>(row) * static_cast<size_t>(n_groups) + g] =
-                    static_cast<float>(g_sq * (1.0 / 128.0));
+                    static_cast<float>((guard_ms > ms) ? guard_ms : ms);
             }
             __syncwarp();
         } else {

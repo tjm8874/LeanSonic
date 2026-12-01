@@ -539,10 +539,15 @@ pub fn quantize_bf16_row_flist_u8(
         }
         fwht_128_inplace(&mut blk);
         let mut sum_sq = 0.0f64;
+        let mut amax = 0.0f32;
         for &v in &blk {
             sum_sq += (v as f64) * (v as f64);
+            amax = amax.max(v.abs());
         }
-        group_rms[g] = (sum_sq / (FLIST_BLOCK as f64)).sqrt() as f32;
+        let ms = sum_sq * (1.0 / (FLIST_BLOCK as f64));
+        let guard_ms = (amax as f64) * (amax as f64) * 0.10422220844441689;
+        let eff_ms = (if guard_ms > ms { guard_ms } else { ms }) as f32;
+        group_rms[g] = (eff_ms.max(0.0) as f64).sqrt() as f32;
         groups[g] = blk;
     }
 
