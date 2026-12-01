@@ -855,7 +855,15 @@ pub fn quantize_inkling2_bf16_to_flist(
             None
         };
 
-    // 1. Data-Free MoE Heat Ranking across all `n_layers * n_exp` experts
+    // 1. Data-Free Loop-Aware MoE Heat Ranking across all `n_layers * n_exp` experts.
+    // Inkling-2-Mini has 24 physical layers executed as 48 logical layers:
+    //   - `L0..7`   (1× entry pass; `L0` directly shapes input representations)
+    //   - `L8..15`  (4× looped middle cycle — quantization error compounds 4× per token!)
+    //   - `L16..23` (1× exit pass; `L23` directly shapes final logits)
+    // Per-layer mean-normalize router L2 norms so no layer is starved by raw norm scale, then
+    // apply a loop-aware sensitivity prior that concentrates higher-bit rungs (`3.5–4.0 bpw`) on
+    // the 4× looped `L8..15` core and boundary layers `L0`/`L23`, while keeping single-pass
+    // `L1..7`/`L16..22` compact (`2.5–3.0 bpw`) so the full model stays 100% resident in 16 GB.
     let mut heats = vec![1.0f64; n_layers * n_exp];
     for il in 0..n_layers {
         let gate_name = format!("model.llm.layers.{il}.mlp.gate.weight");
@@ -869,15 +877,32 @@ pub fn quantize_inkling2_bf16_to_flist(
                 }
             }
         }
+        let layer_slice = &mut heats[il * n_exp..(il + 1) * n_exp];
+        let mean_h = (layer_slice.iter().sum::<f64>() / (n_exp as f64)).max(1e-6);
+        let layer_boost = if (8..16).contains(&il) {
+            1.60 // 4× looped middle cycle
+        } else if il == 0 || il + 1 == n_layers {
+            1.25 // entry / exit boundary layers
+        } else {
+            1.00 // 1× pass outer layers
+        };
+        for h in layer_slice.iter_mut() {
+            *h = (*h / mean_h) * layer_boost;
+        }
     }
     let target_half_bpw =
         (cfg.target_bpw * 2.0).clamp(FLIST_MIN_HALF_BPW as f64, FLIST_MAX_HALF_BPW as f64);
-    let alloc = allocate_moe_half_bpw(
-        &heats,
-        target_half_bpw,
-        FLIST_MIN_HALF_BPW,
-        FLIST_MAX_HALF_BPW,
-    );
+    // Avoid `2.0 bpw` SNR cliffs whenever targeting `>= 2.75 bpw`, and avoid `2.5 bpw` outliers
+    // whenever targeting `>= 3.45 bpw` (so 1-pass layers stay `>= 3.0 bpw` while 4× looped
+    // `L8..15` layers run at `4.0 bpw` inside the 16 GB VRAM budget).
+    let (min_rung, max_rung) = if target_half_bpw >= 6.9 {
+        (6u8, FLIST_MAX_HALF_BPW)
+    } else if target_half_bpw >= 5.5 {
+        (5u8, FLIST_MAX_HALF_BPW)
+    } else {
+        (FLIST_MIN_HALF_BPW, FLIST_MAX_HALF_BPW)
+    };
+    let alloc = allocate_moe_half_bpw(&heats, target_half_bpw, min_rung, max_rung);
     let avg_bpw = alloc.iter().map(|&h| h as f64 * 0.5).sum::<f64>() / (alloc.len().max(1) as f64);
 
     // 2. Quantize MoE experts in parallel (`std::thread::scope`, 0 external crates!)
@@ -1408,10 +1433,13 @@ pub fn quantize_qwen38_bf16_to_flist(
 
     let target_half_bpw =
         (cfg.target_bpw * 2.0).clamp(FLIST_MIN_HALF_BPW as f64, FLIST_MAX_HALF_BPW as f64);
-    // Clamp Qwen3.8 mixed-bit rungs to `[2.5, 3.5]` bpw when targeting `3.0 bpw` (eliminating
-    // `2.0 bpw` SNR cliffs while keeping 100% of experts on the fast unrolled sm_120a decoders).
+    // Clamp Qwen3.8 mixed-bit rungs to `[2.5, 3.5]` bpw when targeting `3.0 bpw` and to
+    // `[3.0, 4.0]` bpw when targeting `3.5 bpw` (eliminating `2.0/2.5 bpw` SNR cliffs while
+    // keeping 100% of experts on the fast unrolled sm_120a decoders).
     let (min_rung, max_rung) = if (target_half_bpw - 6.0).abs() <= 0.51 {
         (5u8, 7u8)
+    } else if (target_half_bpw - 7.0).abs() <= 0.51 {
+        (6u8, 8u8)
     } else {
         (FLIST_MIN_HALF_BPW, FLIST_MAX_HALF_BPW)
     };
