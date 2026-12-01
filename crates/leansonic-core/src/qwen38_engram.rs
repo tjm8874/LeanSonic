@@ -182,9 +182,10 @@ impl EngramPolicy {
             .unwrap_or(AUTO_VRAM_RESERVE_DEFAULT)
     }
 
-    /// Tiered placement selector prioritizing GPU VRAM first, then Pinned/Locked Host RAM (`0` SSD
-    /// faults whenever `free_vram_usable + (mem_available - headroom) >= engram_bytes`), and falling
-    /// back to file `mmap` only on genuinely memory-constrained hosts.
+    /// Tiered placement selector prioritizing Pinned Host RAM (`0/128 VRAM + 128/128 HostPinned`)
+    /// so GPU VRAM stays wide open for KV cache, MTP drafter, and wide prefill chunks; falls back
+    /// to GPU VRAM if host RAM is smaller than Engram but VRAM can hold it, or `mmap` otherwise.
+    /// Explicit `LEANSONIC_Q38_ENGRAM=vram` opts into VRAM placement.
     pub(crate) fn choose_tiered(
         env: Option<&str>,
         headroom_bytes: usize,
@@ -199,13 +200,13 @@ impl EngramPolicy {
             Some("resident") => Self::Resident,
             Some("mmap") => Self::Mapped,
             _ => {
-                let usable_vram = free_vram_bytes.saturating_sub(vram_reserve_bytes);
-                if usable_vram >= engram_bytes {
-                    Self::Vram
+                let usable_ram = mem_available.saturating_sub(headroom_bytes);
+                if usable_ram >= engram_bytes {
+                    Self::Pinned
                 } else {
-                    let usable_ram = mem_available.saturating_sub(headroom_bytes);
-                    if usable_vram.saturating_add(usable_ram) >= engram_bytes {
-                        Self::Pinned
+                    let usable_vram = free_vram_bytes.saturating_sub(vram_reserve_bytes);
+                    if usable_vram >= engram_bytes {
+                        Self::Vram
                     } else {
                         Self::Mapped
                     }
@@ -696,11 +697,12 @@ mod tests {
     }
 
     #[test]
-    fn policy_prioritizes_vram_then_pinned_host_ram_and_avoids_64gb_ssd_fallback() {
+    fn policy_prioritizes_pinned_host_ram_to_preserve_vram_and_avoids_64gb_ssd_fallback() {
         let g = 1usize << 30;
         let engram = 28 * g; // ~27.5 GiB Q38TILE4
 
-        // 1. 96 GB GPU (~32 GiB free VRAM after Z24) -> Full VRAM (`128/128` shards in VRAM!)
+        // 1. Even with 32 GiB free VRAM, when host RAM fits Engram (`64 - 6 >= 28`), `auto`
+        // chooses `Pinned` (0/128 VRAM + 128/128 HostPinned) so VRAM stays wide open for KV/MTP.
         assert_eq!(
             EngramPolicy::choose_tiered(
                 None,
@@ -710,28 +712,27 @@ mod tests {
                 AUTO_VRAM_RESERVE_DEFAULT,
                 64 * g,
             ),
-            EngramPolicy::Vram
+            EngramPolicy::Pinned
         );
 
         // 2. 64 GB DDR5 workstation (`MemAvailable = 44 GiB`, `0` usable VRAM) -> `Pinned`!
-        // Previously fell back to SSD `Mapped` because of the 24 GiB headroom cliff (`28 + 24 = 52 > 44`).
         assert_eq!(
             EngramPolicy::choose(None, engram, 44 * g),
             EngramPolicy::Pinned
         );
 
-        // 3. Hybrid 72 GB GPU (`5 GiB` free VRAM -> `~1.5 GiB` usable VRAM + `33 GiB` MemAvailable):
-        // `1.5 GiB` VRAM + `(33 - 6) = 27 GiB` Host RAM = `28.5 GiB >= 28 GiB` -> `Pinned` (VRAM + HostPinned)!
+        // 3. Low-RAM host with ample free VRAM (`MemAvailable = 20 GiB`, `32 GiB` free VRAM)
+        // -> falls back to `Vram` so it still avoids SSD faults.
         assert_eq!(
             EngramPolicy::choose_tiered(
                 Some("auto"),
                 AUTO_HEADROOM_DEFAULT,
                 engram,
-                5 * g,
+                32 * g,
                 AUTO_VRAM_RESERVE_DEFAULT,
-                33 * g,
+                20 * g,
             ),
-            EngramPolicy::Pinned
+            EngramPolicy::Vram
         );
 
         // 4. Low-RAM host (`MemAvailable = 20 GiB`, `0` usable VRAM) -> graceful `Mapped` fallback.

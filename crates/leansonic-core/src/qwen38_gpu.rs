@@ -620,6 +620,7 @@ mod mixed;
 use mixed::{LayerExpertPlan, MixedExperts, MixedPlacementPlan};
 
 struct FlistQ38Scratch {
+    ctx: Arc<CudaContextHandle>,
     cap_b: usize,
     d_x_q: DeviceBuf,       // [cap_b, 20 * 32] i32
     d_x_sc: DeviceBuf,      // [cap_b, 20] f32
@@ -629,12 +630,34 @@ struct FlistQ38Scratch {
     d_down_out: DeviceBuf,  // [cap_b * 10, 2560] f32
     d_sh_gu_b1: DeviceBuf,  // [9, 1281] f32
     d_sh_act_b1: DeviceBuf, // [9, 640] f32
+    aux_stream: CUstream,
+    ev_fork: CUevent,
+    ev_join: CUevent,
 }
 
 impl FlistQ38Scratch {
     fn alloc(ctx: &Arc<CudaContextHandle>, cap_b: usize) -> Result<Self, String> {
         let b = cap_b.max(Q38_MAX_VERIFY_BATCH);
+        let mut aux_stream: CUstream = core::ptr::null_mut();
+        let mut ev_fork: CUevent = core::ptr::null_mut();
+        let mut ev_join: CUevent = core::ptr::null_mut();
+        unsafe {
+            // `CU_STREAM_NON_BLOCKING = 1`
+            check_cu(
+                (ctx.api.cuStreamCreate)(&mut aux_stream, 1),
+                "cuStreamCreate(flist_aux)",
+            )?;
+            check_cu(
+                (ctx.api.cuEventCreate)(&mut ev_fork, CU_EVENT_DISABLE_TIMING),
+                "cuEventCreate(flist_fork)",
+            )?;
+            check_cu(
+                (ctx.api.cuEventCreate)(&mut ev_join, CU_EVENT_DISABLE_TIMING),
+                "cuEventCreate(flist_join)",
+            )?;
+        }
         Ok(Self {
+            ctx: Arc::clone(ctx),
             cap_b: b,
             d_x_q: DeviceBuf::alloc_uninit(ctx, b * 20 * 32 * 4)?,
             d_x_sc: DeviceBuf::alloc_uninit(ctx, b * 20 * 4)?,
@@ -647,7 +670,23 @@ impl FlistQ38Scratch {
                 Q38_MAX_VERIFY_BATCH * (2 * Q38_MOE_FF + 1) * 4,
             )?,
             d_sh_act_b1: DeviceBuf::alloc_uninit(ctx, Q38_MAX_VERIFY_BATCH * Q38_MOE_FF * 4)?,
+            aux_stream,
+            ev_fork,
+            ev_join,
         })
+    }
+}
+
+impl Drop for FlistQ38Scratch {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ev_join.is_null() {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_join);
+            }
+            if !self.ev_fork.is_null() {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_fork);
+            }
+        }
     }
 }
 
@@ -3081,10 +3120,14 @@ impl Qwen38GpuEngine {
 
         let t_copy = Instant::now();
         let (free_vram, _) = self.ctx.mem_info()?;
+        // Host-pinned Engram (`EngramPolicy::Pinned`) keeps 100% of Engram shards in main
+        // memory (`0/128 VRAM + 128/128 HostPinned`) so GPU VRAM stays wide open for KV cache,
+        // MTP drafter, and wide prefill chunks. VRAM placement is opt-in via
+        // `LEANSONIC_Q38_ENGRAM=vram`.
         let mut rem_vram = if policy == EngramPolicy::Vram {
-            free_vram.saturating_sub(512 << 20)
+            free_vram.saturating_sub(vram_reserve_bytes.max(512 << 20))
         } else {
-            free_vram.saturating_sub(vram_reserve_bytes)
+            0
         };
 
         // Round-robin `1` shard per Engram head (`s = (i % 16) * 8 + (i / 16)`) so leftover VRAM
@@ -7592,6 +7635,12 @@ impl Qwen38GpuEngine {
         ])
     }
 
+    fn flist_aux_handles(&self) -> (CUstream, CUevent, CUevent) {
+        let cell = self.flist_scratch.borrow();
+        let sc = cell.as_ref().expect("flist_scratch initialized");
+        (sc.aux_stream, sc.ev_fork, sc.ev_join)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_flist_moe_b1(
         &self,
@@ -7610,19 +7659,38 @@ impl Qwen38GpuEngine {
         let mut lut_p = self.d_flist_lut.as_ref().ok_or("FLIST LUT not loaded")?.ptr;
         let [mut x_q, mut x_sc, mut gu_out, mut act_q, mut act_sc, mut down_out, mut sh_gu, mut sh_act] =
             self.ensure_flist_scratch_ptrs(1)?;
+        let (aux_stream, ev_fork, ev_join) = self.flist_aux_handles();
 
-        // 1. Shared expert -> unweighted `mout [1, 2560]` + `swts[10]`
-        self.launch_dense_projection(stream, &layer.sh_gu_gate, mx, sh_gu, 1)?;
+        // 1. Fork Shared Expert (`sh_gu_gate` -> `sh_swiglu` -> `sh_down`) onto `aux_stream`
+        //    in parallel with Routed FLIST MoE (`fwht` -> `w13` -> `swiglu_fwht` -> `w2`).
+        //    100% 0-ULP bit-exact and CUDA Graph capturable (parallel DAG branch).
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(ev_fork, stream),
+                "cuEventRecord(flist_fork)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(aux_stream, ev_fork, 0),
+                "cuStreamWaitEvent(flist_fork)",
+            )?;
+        }
+        self.launch_dense_projection(aux_stream, &layer.sh_gu_gate, mx, sh_gu, 1)?;
         let mut p_sh = kargs![sh_gu, sh_act, swts];
         self.launch_kern(
-            stream,
+            aux_stream,
             f.q38_sh_swiglu_f32,
             (3, 1),
             256,
             &mut p_sh,
             "flist_q38_sh_swiglu_f32",
         )?;
-        self.launch_dense_projection(stream, &layer.sh_down, sh_act, mout, 1)?;
+        self.launch_dense_projection(aux_stream, &layer.sh_down, sh_act, mout, 1)?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(ev_join, aux_stream),
+                "cuEventRecord(flist_join)",
+            )?;
+        }
 
         // 2. FWHT-128 + INT8 quant on `mx [1, 2560]` (`n_groups = 20`)
         let mut ng20: i32 = 20;
@@ -7692,7 +7760,14 @@ impl Qwen38GpuEngine {
             "flist_q38_moe_gemv_w2",
         )?;
 
-        // 6. Weighted combine: `mout = mout * swts[10] + sum_{k=0..9} swts[k] * down_out[k]`
+        // 6. Join Shared Expert branch, then weighted combine:
+        //    `mout = mout * swts[10] + sum_{k=0..9} swts[k] * down_out[k]`
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(stream, ev_join, 0),
+                "cuStreamWaitEvent(flist_join)",
+            )?;
+        }
         let mut p_cmb = kargs![down_out, swts, r2560, mout];
         self.launch_kern(
             stream,
