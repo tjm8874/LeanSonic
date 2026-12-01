@@ -105,3 +105,66 @@ fn arch_gated_ptx_instructions_have_preprocessor_guards() {
         violations.join("\n")
     );
 }
+
+/// Issue #378: `cp.async.*.L2::cache_hint` must never be emitted on `sm_90+` (`__CUDA_ARCH__ >= 900`),
+/// where CUDA 13 `ptxas` can mis-allocate its 64-bit cache descriptor into an odd Uniform Register
+/// (`desc[UR1]`, etc.) and crash with `CUDA_ERROR_ILLEGAL_INSTRUCTION (715)`.
+#[test]
+fn cp_async_l2_cache_hint_guarded_below_sm90() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let kernels_dir = manifest_dir.join("../../kernels");
+    let mut files = Vec::new();
+    collect_cuda_sources(&kernels_dir, &mut files);
+    files.sort();
+
+    let mut violations = Vec::new();
+    for path in files {
+        let content = std::fs::read_to_string(&path).expect("read CUDA source");
+        let mut sm8x_only_stack: Vec<bool> = Vec::new();
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.starts_with("#if") {
+                let is_below_sm90 = line.contains("__CUDA_ARCH__") && line.contains("< 900");
+                sm8x_only_stack.push(is_below_sm90);
+                continue;
+            }
+            if line.starts_with("#else") {
+                if let Some(top) = sm8x_only_stack.last_mut() {
+                    *top = false;
+                }
+                continue;
+            }
+            if line.starts_with("#elif") {
+                let is_below_sm90 = line.contains("__CUDA_ARCH__") && line.contains("< 900");
+                if let Some(top) = sm8x_only_stack.last_mut() {
+                    *top = is_below_sm90;
+                }
+                continue;
+            }
+            if line.starts_with("#endif") {
+                sm8x_only_stack.pop();
+                continue;
+            }
+            if line.starts_with("//") || line.starts_with('*') {
+                continue;
+            }
+            let code_part = line.split("//").next().unwrap_or("");
+            if code_part.contains("cp.async")
+                && code_part.contains("L2::cache_hint")
+                && !sm8x_only_stack.iter().any(|&g| g)
+            {
+                violations.push(format!(
+                    "{}:{}: `cp.async.*.L2::cache_hint` must be guarded by `__CUDA_ARCH__ < 900`",
+                    path.display(),
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Found sm_90+ reachable `cp.async.*.L2::cache_hint` (CUDA 13 odd-UR ptxas hazard, #378):\n{}",
+        violations.join("\n")
+    );
+}
