@@ -177,14 +177,18 @@ impl FlistGpuQuantizer {
             ));
         }
         if !(FLIST_MIN_HALF_BPW..=FLIST_MAX_HALF_BPW).contains(&half_bpw) {
-            return Err(format!("half_bpw {half_bpw} out of range 4..=8"));
+            return Err(format!(
+                "half_bpw {half_bpw} out of range {FLIST_MIN_HALF_BPW}..={FLIST_MAX_HALF_BPW}"
+            ));
         }
         let n_groups = cols / FLIST_BLOCK;
         let total_groups = rows * n_groups;
         let grp_bytes = flist_group128_bytes(half_bpw);
         let grp_words = grp_bytes / 4;
         let code_words = total_groups * grp_words;
-        let w = beam_width.clamp(4, 32);
+        let k_max = (half_bpw - half_bpw / 2) as usize;
+        let max_w = 512usize >> k_max;
+        let w = beam_width.clamp(4, 32).min(max_w);
 
         self.ctx.bind_current()?;
         let mut guard = self.scratch.borrow_mut();
