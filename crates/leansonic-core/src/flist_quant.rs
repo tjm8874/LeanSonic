@@ -183,7 +183,7 @@ pub fn encode_flist_group128(
     };
 
     // Beam Viterbi search over 16-bit Open-Start states.
-    // Beam width `W` (default 16 for fast 24.4B offline conversion; configurable up to 256).
+    // Fast zero-allocation stack path for `w <= 8` (default `--beam 8`), heap fallback otherwise.
     let w = beam_width.clamp(4, 256);
     #[derive(Clone, Copy)]
     struct BeamNode {
@@ -192,65 +192,127 @@ pub fn encode_flist_group128(
         prev_idx: u16,
         sym: u8,
     }
-    let mut cur: Vec<BeamNode> = vec![BeamNode {
+    const EMPTY_NODE: BeamNode = BeamNode {
         state: 0,
-        cost: 0.0,
+        cost: f32::INFINITY,
         prev_idx: 0,
         sym: 0,
-    }];
-    let mut next: Vec<BeamNode> = Vec::with_capacity(w * 16);
-    // Backpointer table `[128][w]`: `(prev_idx, sym)`
-    let mut back_prev = vec![0u16; FLIST_BLOCK * w];
-    let mut back_sym = vec![0u8; FLIST_BLOCK * w];
+    };
 
-    // Causal error-diffusion residual (LDLQ 1-step damping for diagonal-dominant FWHT Hessian)
-    let mut residual_bias = 0.0f32;
-
-    for (t, &wt) in target.iter().enumerate() {
-        let k = if (t & 1) == 0 { k_even } else { k_odd };
-        let n_sym = 1u16 << k;
-        let tgt_q = (wt + residual_bias) * inv_eff;
-        next.clear();
-        for (pi, node) in cur.iter().enumerate() {
-            let shifted = node.state << k;
-            for sym in 0..n_sym {
-                let ns = shifted | sym;
-                let qv = weyl_state_to_i8(ns, lut) as f32;
-                let diff = tgt_q - qv;
-                next.push(BeamNode {
-                    state: ns,
-                    cost: node.cost + diff * diff,
-                    prev_idx: pi as u16,
-                    sym: sym as u8,
-                });
-            }
-        }
-        if next.len() > w {
-            next.select_nth_unstable_by(w - 1, |a, b| a.cost.total_cmp(&b.cost));
-            next.truncate(w);
-        }
-        next.sort_unstable_by(|a, b| {
-            a.cost
-                .total_cmp(&b.cost)
-                .then_with(|| a.state.cmp(&b.state))
-        });
-        // Update mild causal diffusion from best frontier hypothesis
-        let best_q = weyl_state_to_i8(next[0].state, lut) as f32 * eff_scale;
-        residual_bias = 0.125 * (wt - best_q);
-
-        for (bi, node) in next.iter().enumerate() {
-            back_prev[t * w + bi] = node.prev_idx;
-            back_sym[t * w + bi] = node.sym;
-        }
-        std::mem::swap(&mut cur, &mut next);
-    }
-
-    // Backtrack optimal symbol sequence
     let mut syms = [0u8; FLIST_BLOCK];
-    let mut idx = 0usize; // `cur[0]` has minimum cost
-    for t in (0..FLIST_BLOCK).rev() {
-        syms[t] = back_sym[t * w + idx];
-        idx = back_prev[t * w + idx] as usize;
+    if w <= 8 {
+        let mut cur = [EMPTY_NODE; 8];
+        cur[0] = BeamNode {
+            state: 0,
+            cost: 0.0,
+            prev_idx: 0,
+            sym: 0,
+        };
+        let mut cur_len = 1usize;
+        let mut next = [EMPTY_NODE; 128];
+        let mut back_prev = [0u16; FLIST_BLOCK * 8];
+        let mut back_sym = [0u8; FLIST_BLOCK * 8];
+        let mut residual_bias = 0.0f32;
+
+        for (t, &wt) in target.iter().enumerate() {
+            let k = if (t & 1) == 0 { k_even } else { k_odd };
+            let n_sym = 1u16 << k;
+            let tgt_q = (wt + residual_bias) * inv_eff;
+            let mut next_len = 0usize;
+            for (pi, node) in cur[..cur_len].iter().enumerate() {
+                let shifted = node.state << k;
+                for sym in 0..n_sym {
+                    let ns = shifted | sym;
+                    let qv = weyl_state_to_i8(ns, lut) as f32;
+                    let diff = tgt_q - qv;
+                    next[next_len] = BeamNode {
+                        state: ns,
+                        cost: node.cost + diff * diff,
+                        prev_idx: pi as u16,
+                        sym: sym as u8,
+                    };
+                    next_len += 1;
+                }
+            }
+            let slice = &mut next[..next_len];
+            if next_len > w {
+                slice.select_nth_unstable_by(w - 1, |a, b| a.cost.total_cmp(&b.cost));
+                next_len = w;
+            }
+            let top = &mut next[..next_len];
+            top.sort_unstable_by(|a, b| {
+                a.cost
+                    .total_cmp(&b.cost)
+                    .then_with(|| a.state.cmp(&b.state))
+            });
+            let best_q = weyl_state_to_i8(top[0].state, lut) as f32 * eff_scale;
+            residual_bias = 0.125 * (wt - best_q);
+            for (bi, node) in top.iter().enumerate() {
+                back_prev[t * w + bi] = node.prev_idx;
+                back_sym[t * w + bi] = node.sym;
+                cur[bi] = *node;
+            }
+            cur_len = next_len;
+        }
+        let mut idx = 0usize;
+        for t in (0..FLIST_BLOCK).rev() {
+            syms[t] = back_sym[t * w + idx];
+            idx = back_prev[t * w + idx] as usize;
+        }
+    } else {
+        let mut cur: Vec<BeamNode> = vec![BeamNode {
+            state: 0,
+            cost: 0.0,
+            prev_idx: 0,
+            sym: 0,
+        }];
+        let mut next: Vec<BeamNode> = Vec::with_capacity(w * 16);
+        let mut back_prev = vec![0u16; FLIST_BLOCK * w];
+        let mut back_sym = vec![0u8; FLIST_BLOCK * w];
+        let mut residual_bias = 0.0f32;
+
+        for (t, &wt) in target.iter().enumerate() {
+            let k = if (t & 1) == 0 { k_even } else { k_odd };
+            let n_sym = 1u16 << k;
+            let tgt_q = (wt + residual_bias) * inv_eff;
+            next.clear();
+            for (pi, node) in cur.iter().enumerate() {
+                let shifted = node.state << k;
+                for sym in 0..n_sym {
+                    let ns = shifted | sym;
+                    let qv = weyl_state_to_i8(ns, lut) as f32;
+                    let diff = tgt_q - qv;
+                    next.push(BeamNode {
+                        state: ns,
+                        cost: node.cost + diff * diff,
+                        prev_idx: pi as u16,
+                        sym: sym as u8,
+                    });
+                }
+            }
+            if next.len() > w {
+                next.select_nth_unstable_by(w - 1, |a, b| a.cost.total_cmp(&b.cost));
+                next.truncate(w);
+            }
+            next.sort_unstable_by(|a, b| {
+                a.cost
+                    .total_cmp(&b.cost)
+                    .then_with(|| a.state.cmp(&b.state))
+            });
+            let best_q = weyl_state_to_i8(next[0].state, lut) as f32 * eff_scale;
+            residual_bias = 0.125 * (wt - best_q);
+
+            for (bi, node) in next.iter().enumerate() {
+                back_prev[t * w + bi] = node.prev_idx;
+                back_sym[t * w + bi] = node.sym;
+            }
+            std::mem::swap(&mut cur, &mut next);
+        }
+        let mut idx = 0usize;
+        for t in (0..FLIST_BLOCK).rev() {
+            syms[t] = back_sym[t * w + idx];
+            idx = back_prev[t * w + idx] as usize;
+        }
     }
 
     // Pack bitstream (LSB-first into `out_bytes`) and reconstruct exact `INT8` symbols
@@ -1029,6 +1091,493 @@ pub fn quantize_inkling2_bf16_to_flist(
 
     let manifest = format!(
         "{{\n  \"format\": \"flist_v1\",\n  \"layers_quantized\": {},\n  \"avg_bpw\": {:.4},\n  \"beam_width\": {},\n  \"total_moe_bytes\": {},\n  \"snr_db\": {:.3},\n  \"sha256\": \"{}\"\n}}\n",
+        n_layers, avg_bpw, cfg.beam_width, total_moe_bytes, snr_db, output_sha256
+    );
+    fs::write(output_dir.join("flist_manifest.json"), manifest)
+        .map_err(|e| format!("write manifest: {e}"))?;
+
+    Ok(FlistQuantReport {
+        layers_quantized: n_layers,
+        avg_bpw,
+        total_moe_bytes,
+        snr_db,
+        output_sha256,
+        elapsed_secs,
+    })
+}
+
+/// Write a single 128B-aligned Safetensors file from `(name, dtype, shape, data)` entries.
+fn write_safetensors_128b(
+    path: &Path,
+    meta_json: &str,
+    entries: &[(&str, &str, &[usize], &[u8])],
+) -> Result<String, String> {
+    let mut header_entries = Vec::with_capacity(entries.len());
+    let mut offsets = Vec::with_capacity(entries.len());
+    let mut cursor = 0usize;
+    let align128 = |x: usize| (x + 127) & !127;
+
+    for &(name, dtype, shape, data) in entries {
+        let start = align128(cursor);
+        let end = start + data.len();
+        cursor = end;
+        let shape_s = shape
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        header_entries.push(format!(
+            "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_s}],\"data_offsets\":[{start},{end}]}}"
+        ));
+        offsets.push(start);
+    }
+
+    let header_json = if meta_json.is_empty() {
+        format!("{{{}}}", header_entries.join(","))
+    } else if header_entries.is_empty() {
+        format!("{{\"__metadata__\":{{{meta_json}}}}}")
+    } else {
+        format!(
+            "{{\"__metadata__\":{{{meta_json}}},{}}}",
+            header_entries.join(",")
+        )
+    };
+    let mut header_bytes = header_json.into_bytes();
+    while (8 + header_bytes.len()) % 128 != 0 {
+        header_bytes.push(b' ');
+    }
+
+    let tmp_path = path.with_extension("safetensors.tmp");
+    let mut writer = BufWriter::with_capacity(
+        4 * 1024 * 1024,
+        File::create(&tmp_path).map_err(|e| format!("create {}: {e}", tmp_path.display()))?,
+    );
+    let mut hasher = Sha256::new();
+    let hdr_len_le = (header_bytes.len() as u64).to_le_bytes();
+    writer.write_all(&hdr_len_le).map_err(|e| e.to_string())?;
+    hasher.update(&hdr_len_le);
+    writer.write_all(&header_bytes).map_err(|e| e.to_string())?;
+    hasher.update(&header_bytes);
+
+    let zeros128 = [0u8; 128];
+    let mut written = 0usize;
+    for (i, &(_, _, _, data)) in entries.iter().enumerate() {
+        let start = offsets[i];
+        if start > written {
+            let pad = start - written;
+            writer
+                .write_all(&zeros128[..pad])
+                .map_err(|e| e.to_string())?;
+            hasher.update(&zeros128[..pad]);
+            written += pad;
+        }
+        writer.write_all(data).map_err(|e| e.to_string())?;
+        hasher.update(data);
+        written += data.len();
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    drop(writer);
+    fs::rename(&tmp_path, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(hasher.finalize_hex())
+}
+
+/// Minimal parser for `model.safetensors.index.json` `weight_map` (zero external crates).
+fn parse_weight_map_json(json: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let Some(pos) = json.find("\"weight_map\"") else {
+        return map;
+    };
+    let rest = &json[pos..];
+    let Some(open) = rest.find('{') else {
+        return map;
+    };
+    let body = &rest[open + 1..];
+    let Some(close) = body.find('}') else {
+        return map;
+    };
+    let inner = &body[..close];
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let parse_str = |idx: &mut usize| -> Option<String> {
+        while *idx < bytes.len() && bytes[*idx] != b'"' {
+            *idx += 1;
+        }
+        if *idx >= bytes.len() {
+            return None;
+        }
+        *idx += 1;
+        let start = *idx;
+        while *idx < bytes.len() && bytes[*idx] != b'"' {
+            *idx += 1;
+        }
+        if *idx >= bytes.len() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&bytes[start..*idx]).into_owned();
+        *idx += 1;
+        Some(s)
+    };
+    while i < bytes.len() {
+        let Some(k) = parse_str(&mut i) else {
+            break;
+        };
+        let Some(v) = parse_str(&mut i) else {
+            break;
+        };
+        map.insert(k, v);
+    }
+    map
+}
+
+/// Quantize `Qwen3.8-Flash-Next` Official BF16 MoE weights (`48` layers × `512` experts)
+/// into a self-contained `FLIST v1` (`3.0 bpw`) pack, combining non-MoE dense/Engram/MTP
+/// tensors from `base_q38_dir` with per-layer FLIST MoE shards (`q38-flist-moe-L{00..47}.safetensors`).
+pub fn quantize_qwen38_bf16_to_flist(
+    bf16_dir: &Path,
+    base_q38_dir: &Path,
+    output_dir: &Path,
+    cfg: &FlistQuantConfig,
+) -> Result<FlistQuantReport, String> {
+    let t0 = Instant::now();
+    fs::create_dir_all(output_dir).map_err(|e| format!("mkdir {}: {e}", output_dir.display()))?;
+
+    let bf16_index_path = bf16_dir.join("model.safetensors.index.json");
+    let bf16_index_str = fs::read_to_string(&bf16_index_path)
+        .map_err(|e| format!("read {}: {e}", bf16_index_path.display()))?;
+    let bf16_map = parse_weight_map_json(&bf16_index_str);
+    if bf16_map.is_empty() {
+        return Err(format!("empty weight_map in {}", bf16_index_path.display()));
+    }
+
+    let n_layers = cfg.max_layers.unwrap_or(48).min(48);
+    let n_exp = 512usize;
+    let hidden = 2560usize;
+    let lut = build_flist_gauss_i8_lut();
+
+    // 1. Data-Free MoE Heat Ranking across all `n_layers * 512` experts from BF16 router weights
+    let mut heats = vec![1.0f64; n_layers * n_exp];
+    {
+        let mut shard_cache: std::collections::HashMap<String, MappedSafeTensors> =
+            std::collections::HashMap::new();
+        for il in 0..n_layers {
+            let gate_key = format!("model.language_model.layers.{il}.mlp.gate.weight");
+            let Some(fname) = bf16_map.get(&gate_key) else {
+                continue;
+            };
+            if !shard_cache.contains_key(fname) {
+                let st = MappedSafeTensors::open(bf16_dir.join(fname))
+                    .map_err(|e| format!("open {fname}: {e}"))?;
+                shard_cache.insert(fname.clone(), st);
+            }
+            if let Some(gv) = shard_cache.get(fname).and_then(|s| s.get(&gate_key)) {
+                if gv.shape == [n_exp, hidden] {
+                    if gv.dtype == "F32" {
+                        let gf = gv.as_f32_slice();
+                        for e in 0..n_exp {
+                            let row = &gf[e * hidden..(e + 1) * hidden];
+                            let norm2: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
+                            heats[il * n_exp + e] = norm2.sqrt().max(1e-6);
+                        }
+                    } else if gv.dtype == "BF16" {
+                        let gb = gv.as_u16_slice();
+                        for e in 0..n_exp {
+                            let row = &gb[e * hidden..(e + 1) * hidden];
+                            let norm2: f64 = row
+                                .iter()
+                                .map(|&u| {
+                                    let v = f32::from_bits((u as u32) << 16) as f64;
+                                    v * v
+                                })
+                                .sum();
+                            heats[il * n_exp + e] = norm2.sqrt().max(1e-6);
+                        }
+                    }
+                }
+            }
+            // Keep cache small
+            if shard_cache.len() > 8 {
+                shard_cache.clear();
+            }
+        }
+    }
+
+    let target_half_bpw =
+        (cfg.target_bpw * 2.0).clamp(FLIST_MIN_HALF_BPW as f64, FLIST_MAX_HALF_BPW as f64);
+    let alloc = allocate_moe_half_bpw(
+        &heats,
+        target_half_bpw,
+        FLIST_MIN_HALF_BPW,
+        FLIST_MAX_HALF_BPW,
+    );
+    let avg_bpw = alloc.iter().map(|&h| h as f64 * 0.5).sum::<f64>() / (alloc.len().max(1) as f64);
+
+    let n_threads = if cfg.threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+    } else {
+        cfg.threads
+    };
+
+    // 2. Quantize each layer's 512 experts and stream directly to `q38-flist-moe-L{il:02}.safetensors`
+    let mut index_entries: Vec<(String, String)> = Vec::new();
+    let mut total_moe_bytes = 0usize;
+    let mut total_mse = 0.0f64;
+    let mut total_energy = 0.0f64;
+    let mut manifest_hasher = Sha256::new();
+
+    for il in 0..n_layers {
+        let shard_name = format!("q38-flist-moe-L{il:02}.safetensors");
+        let shard_path = output_dir.join(&shard_name);
+
+        let mut layer_tensors: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut layer_mse = 0.0f64;
+        let mut layer_eng = 0.0f64;
+
+        for (src_w, dst_w, rows, cols) in [
+            ("gate_up_proj", "w13_weight", 1280usize, 2560usize),
+            ("down_proj", "w2_weight", 2560usize, 640usize),
+        ] {
+            let src_key = format!("model.language_model.layers.{il}.mlp.experts.{src_w}");
+            let fname = bf16_map
+                .get(&src_key)
+                .ok_or_else(|| format!("missing {src_key} in BF16 index"))?;
+            let st = MappedSafeTensors::open(bf16_dir.join(fname))
+                .map_err(|e| format!("open {fname}: {e}"))?;
+            let tv = st
+                .get(&src_key)
+                .ok_or_else(|| format!("missing {src_key} in {fname}"))?;
+            if tv.dtype != "BF16" || tv.shape != [n_exp, rows, cols] {
+                return Err(format!(
+                    "expected BF16 [{n_exp}, {rows}, {cols}] for {src_key}, got {} {:?}",
+                    tv.dtype, tv.shape
+                ));
+            }
+            let bf16_all = tv.as_u16_slice();
+            let n_groups = cols / FLIST_BLOCK;
+            let shift_bytes_per_row = n_groups.div_ceil(4);
+
+            let mut exp_codes: Vec<Vec<u8>> = vec![Vec::new(); n_exp];
+            let mut exp_shifts: Vec<Vec<u8>> = vec![Vec::new(); n_exp];
+            let mut exp_scales: Vec<Vec<f32>> = vec![Vec::new(); n_exp];
+            let mut exp_mse = vec![0.0f64; n_exp];
+            let mut exp_energy = vec![0.0f64; n_exp];
+
+            let next_exp = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let ec_ptr = exp_codes.as_mut_ptr() as usize;
+                let esh_ptr = exp_shifts.as_mut_ptr() as usize;
+                let esc_ptr = exp_scales.as_mut_ptr() as usize;
+                let em_ptr = exp_mse.as_mut_ptr() as usize;
+                let ee_ptr = exp_energy.as_mut_ptr() as usize;
+                let next_ref = &next_exp;
+                let alloc_ref = &alloc;
+                for _ in 0..n_threads {
+                    s.spawn(move || loop {
+                        let e = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if e >= n_exp {
+                            break;
+                        }
+                        let half_bpw = alloc_ref[il * n_exp + e];
+                        let grp_bytes = flist_group128_bytes(half_bpw);
+                        let mut codes = Vec::with_capacity(rows * n_groups * grp_bytes);
+                        let mut shifts_packed = vec![0u8; rows * shift_bytes_per_row];
+                        let mut scales = Vec::with_capacity(rows);
+                        let mut mse_e = 0.0f64;
+                        let mut eng_e = 0.0f64;
+                        let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
+                        for r in 0..rows {
+                            let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
+                            let (sc, sh, pk, mse_r, eng_r) =
+                                quantize_bf16_row_flist(row_bf16, half_bpw, cfg.beam_width, &lut);
+                            scales.push(sc);
+                            codes.extend_from_slice(&pk);
+                            for (g, &sv) in sh.iter().enumerate() {
+                                shifts_packed[r * shift_bytes_per_row + (g >> 2)] |=
+                                    (sv & 0x3) << ((g & 3) * 2);
+                            }
+                            mse_e += mse_r;
+                            eng_e += eng_r;
+                        }
+                        unsafe {
+                            *(ec_ptr as *mut Vec<u8>).add(e) = codes;
+                            *(esh_ptr as *mut Vec<u8>).add(e) = shifts_packed;
+                            *(esc_ptr as *mut Vec<f32>).add(e) = scales;
+                            *(em_ptr as *mut f64).add(e) = mse_e;
+                            *(ee_ptr as *mut f64).add(e) = eng_e;
+                        }
+                    });
+                }
+            });
+
+            let mut offsets = Vec::with_capacity(n_exp + 1);
+            let mut flat_codes = Vec::new();
+            let mut flat_shifts = Vec::new();
+            let mut flat_scales = Vec::with_capacity(n_exp * rows * 4);
+            let mut half_bpws = Vec::with_capacity(n_exp);
+
+            for e in 0..n_exp {
+                while flat_codes.len() % 128 != 0 {
+                    flat_codes.push(0);
+                }
+                offsets.push(flat_codes.len() as u64);
+                flat_codes.extend_from_slice(&exp_codes[e]);
+                flat_shifts.extend_from_slice(&exp_shifts[e]);
+                for &sc in &exp_scales[e] {
+                    flat_scales.extend_from_slice(&sc.to_le_bytes());
+                }
+                half_bpws.push(alloc[il * n_exp + e]);
+                layer_mse += exp_mse[e];
+                layer_eng += exp_energy[e];
+            }
+            while flat_codes.len() % 128 != 0 {
+                flat_codes.push(0);
+            }
+            offsets.push(flat_codes.len() as u64);
+            let offsets_bytes: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+            total_moe_bytes += flat_codes.len()
+                + flat_shifts.len()
+                + flat_scales.len()
+                + half_bpws.len()
+                + offsets_bytes.len();
+
+            let dst_base = format!("language_model.model.layers.{il}.mlp.switch_mlp.{dst_w}");
+            for (suffix, dtype, shape, data) in [
+                ("codes", "U8", vec![flat_codes.len()], flat_codes),
+                (
+                    "shifts",
+                    "U8",
+                    vec![n_exp, rows, shift_bytes_per_row],
+                    flat_shifts,
+                ),
+                ("scales", "F32", vec![n_exp, rows], flat_scales),
+                ("half_bpw", "U8", vec![n_exp], half_bpws),
+                ("offsets", "U64", vec![n_exp + 1], offsets_bytes),
+            ] {
+                let k = format!("{dst_base}.flist_v1.{suffix}");
+                index_entries.push((k.clone(), shard_name.clone()));
+                layer_tensors.push((k, dtype.to_string(), shape, data));
+            }
+        }
+
+        let entry_refs: Vec<(&str, &str, &[usize], &[u8])> = layer_tensors
+            .iter()
+            .map(|(k, dt, sh, d)| (k.as_str(), dt.as_str(), sh.as_slice(), d.as_slice()))
+            .collect();
+        let meta =
+            format!("\"format\":\"q38_flist_v1\",\"layer\":\"{il}\",\"avg_bpw\":\"{avg_bpw:.3}\"");
+        let layer_sha = write_safetensors_128b(&shard_path, &meta, &entry_refs)?;
+        manifest_hasher.update(layer_sha.as_bytes());
+
+        total_mse += layer_mse;
+        total_energy += layer_eng;
+        let layer_snr = if layer_mse > 1e-20 && layer_eng > 0.0 {
+            10.0 * (layer_eng / layer_mse).log10()
+        } else {
+            99.0
+        };
+        eprintln!(
+            "[q38-flist-quant] layer {}/{} done ({:.1}s, layer SNR {:.2} dB, MoE {:.2} GiB)",
+            il + 1,
+            n_layers,
+            t0.elapsed().as_secs_f64(),
+            layer_snr,
+            total_moe_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
+
+    // 3. Copy metadata + non-`switch_mlp` dense/Engram/MTP shards from `base_q38_dir`
+    for entry in fs::read_dir(base_q38_dir).map_err(|e| format!("read_dir base: {e}"))? {
+        let src = entry.map_err(|e| e.to_string())?.path();
+        let name = src.file_name().unwrap().to_string_lossy().into_owned();
+        if !src.is_file() {
+            continue;
+        }
+        if name == "model.safetensors.index.json"
+            || (name.starts_with("model-") && name.ends_with(".safetensors"))
+            || name.ends_with(".safetensors.q38")
+            || name == "q38-pack-v1.json"
+        {
+            continue;
+        }
+        let _ = fs::copy(&src, output_dir.join(&name));
+    }
+
+    let mut base_shards = Vec::new();
+    for entry in fs::read_dir(base_q38_dir).map_err(|e| format!("read_dir base: {e}"))? {
+        let p = entry.map_err(|e| e.to_string())?.path();
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("model-") && name.ends_with(".safetensors") {
+            base_shards.push(p);
+        }
+    }
+    base_shards.sort();
+    for (si, sp) in base_shards.iter().enumerate() {
+        let st = MappedSafeTensors::open(sp).map_err(|e| format!("open {}: {e}", sp.display()))?;
+        let mut keep_keys: Vec<String> = st
+            .tensor_names()
+            .filter(|k| {
+                // Strip only routed layer switch_mlp (0..n_layers); KEEP mtp.layers.0.mlp.switch_mlp!
+                let is_routed_sw =
+                    k.starts_with("language_model.model.layers.") && k.contains(".mlp.switch_mlp.");
+                if !is_routed_sw {
+                    return true;
+                }
+                // If max_layers < 48, keep unquantized layers so partial packs remain valid
+                if let Some(rest) = k.strip_prefix("language_model.model.layers.") {
+                    if let Some(dot) = rest.find('.') {
+                        if let Ok(il) = rest[..dot].parse::<usize>() {
+                            return il >= n_layers;
+                        }
+                    }
+                }
+                false
+            })
+            .map(|s| s.to_string())
+            .collect();
+        keep_keys.sort();
+        if keep_keys.is_empty() {
+            continue;
+        }
+        let out_name = format!("q38-base-{si:02}.safetensors");
+        let mut kept_entries: Vec<(&str, &str, &[usize], &[u8])> =
+            Vec::with_capacity(keep_keys.len());
+        for k in &keep_keys {
+            let tv = st.get(k).unwrap();
+            kept_entries.push((k.as_str(), tv.dtype, tv.shape, tv.data));
+            index_entries.push((k.clone(), out_name.clone()));
+        }
+        write_safetensors_128b(
+            &output_dir.join(&out_name),
+            "\"format\":\"q38_base_passthrough\"",
+            &kept_entries,
+        )?;
+    }
+
+    // 4. Write deterministic `model.safetensors.index.json` + `flist_manifest.json`
+    index_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let map_body = index_entries
+        .iter()
+        .map(|(k, f)| format!("    \"{k}\": \"{f}\""))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let index_json = format!(
+        "{{\n  \"metadata\": {{\"format\": \"q38_flist_v1\", \"avg_bpw\": \"{avg_bpw:.4}\"}},\n  \"weight_map\": {{\n{map_body}\n  }}\n}}\n"
+    );
+    fs::write(output_dir.join("model.safetensors.index.json"), index_json)
+        .map_err(|e| format!("write index.json: {e}"))?;
+
+    let output_sha256 = manifest_hasher.finalize_hex();
+    let snr_db = if total_mse > 1e-20 && total_energy > 0.0 {
+        10.0 * (total_energy / total_mse).log10()
+    } else {
+        99.0
+    };
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+
+    let manifest = format!(
+        "{{\n  \"format\": \"q38_flist_v1\",\n  \"layers_quantized\": {},\n  \"avg_bpw\": {:.4},\n  \"beam_width\": {},\n  \"total_moe_bytes\": {},\n  \"snr_db\": {:.3},\n  \"sha256\": \"{}\"\n}}\n",
         n_layers, avg_bpw, cfg.beam_width, total_moe_bytes, snr_db, output_sha256
     );
     fs::write(output_dir.join("flist_manifest.json"), manifest)
