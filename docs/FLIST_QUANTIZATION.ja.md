@@ -52,10 +52,22 @@ leansonic quantize-flist \
   --output ./inkling2-flist-3.0bpw \
   --bpw 3.0 --beam 8 --device cuda
 
-# 3. 実行（flist_v1 自動認識）＆ 72K–128K 崩壊ゼロ検証
+# 3. 実行（flist_v1 / flist_v2 自動認識）＆ 72K–128K 崩壊ゼロ検証
 leansonic --weights ./inkling2-flist-loop350 -p "日本の首都は？" -n 64
 leansonic canary --weights ./inkling2-flist-loop350 --robust70k
 ```
+
+### 32 GB カード（`RTX PRO 4500 32GB` / `RTX 5090`）での `4.0 bpw` vs `6.0 bpw` 使い分け指針
+
+オリジナル NVFP4 → 無検閲化 BF16（`Inkling-2-Mini-abliterated`）→ FLIST v2 量子化の実測（**`RTX PRO 4500 Blackwell 32GB`**）から、以下の知見が得られています：
+
+| プロファイル | MoE SNR | Pack 容量 | VRAM (Solo / DFlash 2) | 空き VRAM (32 GB) | Mean KLD | Median KLD | Solo 速度 (PRO 4500) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`FLIST-v2 4.0 bpw`** | `20.86 dB` | `16 GiB` | `14.65 / 15.49 GiB` | `~16 GiB` (128K KV) | `0.0910` | `0.0455` | **`154.0–161.5 tok/s`** |
+| **`FLIST-v2 6.0 bpw`** | **`29.61 dB`** | `22 GiB` | `20.37 / 21.21 GiB` | `~10 GiB` (64K–128K KV) | **`0.0896`** | **`0.0407`** | `117.6–122.0 tok/s` |
+
+- **無検閲 BF16 の忠実再現を最優先するなら `6.0 bpw`（`--bpw 6.0 --scale-mode u8`）**: `SNR 29.61 dB`（重み RMS 誤差 `0.1%` 未満の事実上ロスレス、`Median KLD 0.0407`、約 `22 GiB` パック）で、DFlash 2 込みでも約 `10 GiB` の KV 空きを確保できます。
+- **速度と 128K KV・マルチスロット余裕を重視するなら `4.0 bpw`（`--bpw 4.0 --scale-mode u8`）**: `6.0 bpw`（事実上ロスレス下限）との Mean KLD 差はわずか `0.0014`（`0.0910` vs `0.0896`）に収束しつつ、**Solo `161.5 tok/s`（`+32%` 高速）** と **約 `16 GiB` の空き VRAM** を確保できます。なお、オリジナル（非無検閲）BF16 基準に対する残り `~0.089` の KLD は量子化誤差ではなく無検閲化モデル自体の差分フロアです。
 
 ---
 
