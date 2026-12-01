@@ -76,7 +76,7 @@ fn print_help() {
         "  leansonic canary --weights <dir> [--short-only] [--long] [--long-only] [--no-spec]"
     );
     println!("  leansonic serve [--weights <dir>] [--spec 0..7|auto] [--effort none|low|high] [--host 127.0.0.1] [--port 8080] [--model inkling-2-mini]");
-    println!("  leansonic quantize-flist --input <bf16_dir> [--base <q38_dir>] --output <out_dir> [--bpw 2.5|3.0|3.5|4.0] [--scale-mode u8|shift2] [--beam 8] [--device auto|cuda|cpu] [--max-layers N] [--threads N]");
+    println!("  leansonic quantize-flist --input <bf16_dir> [--base <q38_dir>] --output <out_dir> [--bpw 2.5|3.0|3.5|4.0|6.0] [--scale-mode u8|shift2] [--beam 8] [--device auto|cuda|cpu] [--max-layers N] [--threads N]");
     println!(
         "  leansonic info            Print Lean-verified SM120, Hybrid Pool & Offload constants"
     );

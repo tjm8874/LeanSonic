@@ -100,6 +100,20 @@ theorem flist_inkling2_32gb_4bpw_hq_budget :
   unfold flistInk2MoeParams
   decide
 
+/-- **32 GB Near-Lossless `6.0 bpw` `Inkling-2-Mini` VRAM Budget Theorem (v1.9.9)**:
+    At `6.0 bpw` (`halfBpw = 12`) across 100% of experts (`17.07 GiB`) + `u8` group scales
+    (`0.18 GiB`) + non-MoE dense weights (`2.7 GiB`) + DFlash 2 drafter (`1.0 GiB`) +
+    `64K` FP16 KV (`4.0 GiB`), total VRAM stays strictly inside `32 GiB` (`RTX PRO 4500 32GB`)
+    with zero spill (~25 GiB < 32 GiB). -/
+theorem flist_inkling2_32gb_6bpw_hq_budget :
+    let moeBytes60 := flistInk2MoeParams * 12 / 16
+    let u8ScaleBytes := flistInk2MoeParams / 128
+    let denseAndDrafterAndKv := (2765 + 1024 + 4096) * (1024 * 1024)
+    let vram32GiB := 32 * (1024 * 1024 * 1024)
+    moeBytes60 + u8ScaleBytes + denseAndDrafterAndKv < vram32GiB := by
+  unfold flistInk2MoeParams
+  decide
+
 /-- **16 GB Zero-Spill VRAM Budget Theorem (#342)**:
     At `3.0 bpw` (`halfBpw = 6`) or `3.5 bpw` (`halfBpw = 7`) plus scale/metadata overhead
     (`<= 0.125 bpw`), non-MoE resident weights (`2.0 GiB`), and KV/scratch (`1.5 GiB`),

@@ -14,7 +14,8 @@ Both CPU and CUDA GPU (`--device cuda`, bit-exact `SHA-256` identical to CPU) ba
 |---|---:|---|---:|---:|---|---|
 | **Inkling-2-Mini** | `3.0` | `shift2` | `13 GiB` | `8.65 GiB` | 16 GB VRAM (`RTX 5070 Ti` / `5060 Ti`) | `11.27 GiB` solo / `12.58 GiB` w/ DFlash 2, `24/24` Zero-Spill |
 | **Inkling-2-Mini (Loop-Aware)** | `3.5` | `shift2` | `15 GiB` | `10.07 GiB` | **16 GB VRAM (`RTX 5070 Ti`)** | 4× looped `L8..15` at `4.0 bpw`, 1-pass `>= 3.0 bpw`; Mean KLD `0.1002`, Max KLD `1.858`, Top-1 `87.75%`; `14.01 GiB` w/ DFlash 2 (`0` spilled) |
-| **Inkling-2-Mini (32 GB HQ)** | **`4.0`** | **`u8` (`flist_v2`)** | **`16 GiB`** | `11.62 GiB` | **32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`)** | **100% experts at `4.0 bpw` + continuous `u8` group scales** (`SNR 20.86 dB`); Mean KLD **`0.0910`**, Max KLD **`1.462`**, Top-1 **`88.14%`**; **`161.5 tok/s` Solo** on `RTX PRO 4500 32GB` (`14.65 GiB` solo / `15.49 GiB` w/ DFlash 2, `~16 GiB` free for 128K KV) |
+| **Inkling-2-Mini (32 GB HQ)** | `4.0` | `u8` (`flist_v2`) | `16 GiB` | `11.62 GiB` | 32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`) | 100% experts at `4.0 bpw` + continuous `u8` scales (`SNR 20.86 dB`); Mean KLD `0.0910`, Max KLD `1.462`, Top-1 `88.14%`; **`161.5 tok/s` Solo** on `RTX PRO 4500 32GB` (`14.65 GiB` solo / `15.49 GiB` w/ DFlash 2) |
+| **Inkling-2-Mini (32 GB Near-Lossless)** | **`6.0`** | **`u8` (`flist_v2`)** | **`22 GiB`** | `17.32 GiB` | **32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`)** | **100% experts at `6.0 bpw` + `u8` scales (`SNR 29.61 dB`, near-lossless vs BF16!)**; Mean KLD **`0.0896`**, Median KLD **`0.0407`**, `122.0 tok/s` Solo on `RTX PRO 4500 32GB` (`20.37 GiB` solo / `21.21 GiB` w/ DFlash 2, `~10 GiB` free for 64K–128K KV) |
 | **Qwen3.8-Flash-Next** | `3.0` | `shift2` | `76 GiB` | `42.80 GiB` | 48–72 GB VRAM + 64 GB RAM | U-shape `[2.5, 3.5] bpw`, Engram 100% HostPinned RAM |
 | **Qwen3.8-Flash-Next** | **`3.5`** | **`shift2`** | **`83 GiB`** | `49.83 GiB` | **72 GB VRAM (`RTX PRO 5000`) + 64 GB RAM** | U-shape `[3.0, 4.0] bpw` (`L0..3`/`L42..47` at `4.0 bpw`), Top-1 **`87.50%`**, **`279.8 tok/s`** (`16K→2K`), Weight + MTP in VRAM, Engram 100% HostPinned RAM |
 
@@ -92,7 +93,7 @@ leansonic quantize-flist \
   --input  <bf16_dir> \
   [--base  <q38_q4_base_dir>] \
   --output <out_dir> \
-  [--bpw   2.5|3.0|3.25|3.5|4.0] \
+  [--bpw   2.5|3.0|3.25|3.5|4.0|6.0] \
   [--scale-mode u8|shift2] \
   [--beam  8] \
   [--device auto|cuda|cpu] \

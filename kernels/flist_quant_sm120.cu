@@ -211,7 +211,10 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_quant_trellis_group12
     const int8_t* s_lut = reinterpret_cast<const int8_t*>(s_lut_w);
     const int k_even = half_bpw >> 1;
     const int k_odd = half_bpw - k_even;
-    const int w = (beam_width < 4) ? 4 : ((beam_width > 32) ? 32 : beam_width);
+    const int k_max = (k_even > k_odd) ? k_even : k_odd;
+    const int max_w = 512 >> k_max;
+    const int w_raw = (beam_width < 4) ? 4 : ((beam_width > 32) ? 32 : beam_width);
+    const int w = (w_raw < max_w) ? w_raw : max_w;
     const uint32_t shift = shifts_u32[gid];
     const float eff_scale = eff_scales[gid];
     const float inv_eff = inv_effs[gid];

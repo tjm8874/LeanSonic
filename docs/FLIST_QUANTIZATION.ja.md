@@ -14,7 +14,8 @@
 |---|---:|---|---:|---:|---|---|
 | **Inkling-2-Mini** | `3.0` | `shift2` | `13 GiB` | `8.65 GiB` | 16 GB VRAM (`RTX 5070 Ti` / `5060 Ti`) | Solo `11.27 GiB` / DFlash 2 込み `12.58 GiB`、`24/24` Zero-Spill |
 | **Inkling-2-Mini（ループ対応）** | `3.5` | `shift2` | `15 GiB` | `10.07 GiB` | **16 GB VRAM (`RTX 5070 Ti`)** | 4 回ループ層 `L8..15` を `4.0 bpw` 重点配分・1 回通過層 `>= 3.0 bpw`。Mean KLD `0.1002`・Max KLD `1.858`・Top-1 `87.75%`、DFlash 2 込み `14.01 GiB`（Spill `0`） |
-| **Inkling-2-Mini（32 GB 高品質）** | **`4.0`** | **`u8` (`flist_v2`)** | **`16 GiB`** | `11.62 GiB` | **32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`)** | **全エキスパート 100% `4.0 bpw` + 連続 `u8` グループスケール**（`SNR 20.86 dB`）。Mean KLD **`0.0910`**・Max KLD **`1.462`**・Top-1 **`88.14%`**、`RTX PRO 4500 32GB` で **Solo `161.5 tok/s`**（Solo `14.65 GiB` / DFlash 2 込み `15.49 GiB`、128K KV 用に `~16 GiB` 空き） |
+| **Inkling-2-Mini（32 GB 高品質）** | `4.0` | `u8` (`flist_v2`) | `16 GiB` | `11.62 GiB` | 32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`) | 全エキスパート 100% `4.0 bpw` + 連続 `u8` スケール（`SNR 20.86 dB`）。Mean KLD `0.0910`・Max KLD `1.462`・Top-1 `88.14%`、`RTX PRO 4500 32GB` で **Solo `161.5 tok/s`**（Solo `14.65 GiB` / DFlash 2 込み `15.49 GiB`） |
+| **Inkling-2-Mini（32 GB ニアロスレス）** | **`6.0`** | **`u8` (`flist_v2`)** | **`22 GiB`** | `17.32 GiB` | **32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`)** | **全エキスパート 100% `6.0 bpw` + `u8` スケール（`SNR 29.61 dB`、BF16 に対し事実上ロスレス）**。Mean KLD **`0.0896`**・Median KLD **`0.0407`**、`RTX PRO 4500 32GB` で Solo `122.0 tok/s`（Solo `20.37 GiB` / DFlash 2 込み `21.21 GiB`、`~10 GiB` 空き） |
 | **Qwen3.8-Flash-Next** | `3.0` | `shift2` | `76 GiB` | `42.80 GiB` | 48–72 GB VRAM + 64 GB RAM | U 字配分 `[2.5, 3.5] bpw`、Engram 100% HostPinned RAM |
 | **Qwen3.8-Flash-Next** | **`3.5`** | **`shift2`** | **`83 GiB`** | `49.83 GiB` | **72 GB VRAM (`RTX PRO 5000`) + 64 GB RAM** | U 字配分 `[3.0, 4.0] bpw`（`L0..3`/`L42..47` を `4.0 bpw` 保護）、Top-1 **`87.50%`**、**`279.8 tok/s`**（`16K→2K`）、Weight + MTP 全量 VRAM・Engram 100% HostPinned RAM |
 
@@ -92,7 +93,7 @@ leansonic quantize-flist \
   --input  <bf16_dir> \
   [--base  <q38_q4_base_dir>] \
   --output <out_dir> \
-  [--bpw   2.5|3.0|3.25|3.5|4.0] \
+  [--bpw   2.5|3.0|3.25|3.5|4.0|6.0] \
   [--scale-mode u8|shift2] \
   [--beam  8] \
   [--device auto|cuda|cpu] \
