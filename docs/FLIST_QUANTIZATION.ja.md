@@ -1,0 +1,98 @@
+# FLIST 量子化ガイド (`leansonic quantize-flist`)
+
+> [English Guide](./FLIST_QUANTIZATION.md)
+
+**FLIST (`flist_v1`)** は、`FWHT-128` × LDLQ × 16-bit Open-Start Weyl 黄金角 (`0x61C88647u`) `INT8` コードブック格子 × グループシフタ（`span <= 3`、Lean 4 にて `s32` オーバーフロー不在を証明済み）およびエキスパート単位 `0.5 bpw` 混合ビット配分に基づく、LeanSonic 独自のデータフリー・決定論的 MoE 量子化形式です。
+
+キャリブレーションデータ不要・外部クレートゼロで動作し、CPU バックエンドと **ビット完全一致 (`SHA-256` 同一)** の CUDA GPU バックエンド（`--device cuda`）に対応しています。
+
+---
+
+## 1. 推奨プロファイル一覧
+
+| モデル | 目標 BPW | Pack 容量 | MoE VRAM | 推奨 GPU | 特徴 |
+|---|---:|---:|---:|---|---|
+| **Inkling-2-Mini** | `3.0` | `13 GiB` | `8.65 GiB` | 16 GB VRAM (`RTX 5070 Ti` / `5060 Ti`) | Solo `11.27 GiB` / DFlash 2 込み `12.58 GiB`、`24/24` Zero-Spill |
+| **Inkling-2-Mini（ループ対応）** | **`3.5`** | **`15 GiB`** | `10.07 GiB` | **16 GB VRAM (`RTX 5070 Ti`)** | **4 回ループ層 `L8..15` を `4.0 bpw` 重点配分**・1 回通過層 `>= 3.0 bpw` 下限保証。Mean KLD `-18.1%`・Max KLD `-65.3%`・Top-1 `87.75%`、**DFlash 2 込み `14.01 GiB`（Spill `0`）** |
+| **Qwen3.8-Flash-Next** | `3.0` | `76 GiB` | `42.80 GiB` | 48–72 GB VRAM + 64 GB RAM | U 字配分 `[2.5, 3.5] bpw`、Engram 100% HostPinned RAM |
+| **Qwen3.8-Flash-Next** | **`3.5`** | **`83 GiB`** | `49.83 GiB` | **72 GB VRAM (`RTX PRO 5000`) + 64 GB RAM** | U 字配分 `[3.0, 4.0] bpw`（`L0..3`/`L42..47` を `4.0 bpw` 保護）、Top-1 **`87.50%`**（`IQ3_S` とタイ）、Weight + MTP 全量 VRAM・Engram 100% HostPinned RAM |
+
+---
+
+## 2. `Inkling-2-Mini` の FLIST 量子化（16 GB VRAM 全層常駐）
+
+未量子化の **BF16** チェックポイント（`orcarouter/Inkling-2-Mini-abliterated` 等、`53.49 GB`）を入力に指定してください（既量子化 19 GB NVFP4 パックは `--input` に渡さないでください）。
+
+```bash
+# 1. 未量子化 BF16 モデルを取得
+hf download orcarouter/Inkling-2-Mini-abliterated --local-dir ./Inkling-2-Mini-BF16
+
+# 2. 推奨（16 GB VRAM 収容・最高品質）：ループ対応 FLIST 3.50 bpw
+#    - 4 回ループする中間層 (L8..15) に 1.60× 重点配分 -> 4.0 bpw
+#    - 入出力境界層 (L0, L23) に 1.25× 保護
+#    - 1 回通過層 (L1..7, L16..22) は >= 3.0 bpw 下限保証（2.5 bpw 外れ値を排除）
+#    - CUDA GPU (`--device cuda`) で約 9.5 分、CPU と SHA-256 ビット完全一致
+leansonic quantize-flist \
+  --input  ./Inkling-2-Mini-BF16 \
+  --output ./inkling2-flist-loop350 \
+  --bpw 3.5 --beam 8 --device cuda
+
+# 2b. 軽量版（3.0 bpw、13 GiB パック）
+leansonic quantize-flist \
+  --input  ./Inkling-2-Mini-BF16 \
+  --output ./inkling2-flist-3.0bpw \
+  --bpw 3.0 --beam 8 --device cuda
+
+# 3. 実行（flist_v1 自動認識）＆ 72K–128K 崩壊ゼロ検証
+leansonic --weights ./inkling2-flist-loop350 -p "日本の首都は？" -n 64
+leansonic canary --weights ./inkling2-flist-loop350 --robust70k
+```
+
+---
+
+## 3. `Qwen3.8-Flash-Next` の FLIST 量子化（Weight+MTP VRAM / Engram 100% RAM）
+
+`Qwen3.8-Flash-Next` では、公式 BF16 ソース（`--input`）に加えて dense / attention / MTP / Engram 重みを引き継ぐベースディレクトリ（`--base`）を指定します。
+
+```bash
+# 1. 推奨（83 GiB パック、Top-1 87.50%、Weight+MTP VRAM + Engram HostPinned RAM）
+#    - U 字配分 [3.0, 3.5, 4.0] bpw（L0..3・L42..47 を 4.0 bpw 保護）
+#    - CUDA GPU (`--device cuda`) で約 49 分、CPU と SHA-256 ビット完全一致
+leansonic quantize-flist \
+  --input  ./Qwen3.8-Flash-Next-BF16 \
+  --base   ./Qwen3.8-Flash-Next-q4-base \
+  --output ./qwen38-flist-3.5bpw \
+  --bpw 3.5 --beam 8 --device cuda
+
+# 1b. 軽量版（76 GiB パック、MoE 42.80 GiB VRAM）
+leansonic quantize-flist \
+  --input  ./Qwen3.8-Flash-Next-BF16 \
+  --base   ./Qwen3.8-Flash-Next-q4-base \
+  --output ./qwen38-flist-3.0bpw \
+  --bpw 3.0 --beam 8 --device cuda
+
+# 2. Engram 100% HostPinned RAM（v1.9.4 以降の既定）＋ 投機的 MTP で実行
+leansonic --weights ./qwen38-flist-3.5bpw --spec auto -p "Blackwell Tensor Core について解説して" -n 256
+```
+
+---
+
+## 4. CLI オプションと品質検証
+
+```text
+leansonic quantize-flist \
+  --input  <bf16_dir> \
+  [--base  <q38_q4_base_dir>] \
+  --output <out_dir> \
+  [--bpw   2.5|3.0|3.25|3.5] \
+  [--beam  8] \
+  [--device auto|cuda|cpu] \
+  [--max-layers N] \
+  [--threads N]
+```
+
+- **KLD / Top-1 品質検証**:
+  ```bash
+  leansonic eval-kld --weights <flist_dir> --ref <bf16_reference.kld>
+  ```
+- **決定論性**: 量子化完了時に `avg_bpw`・`snr_db`・`total_moe_bytes`・`sha256` を記録した `flist_manifest.json` を出力します。`--device cuda` と `--device cpu` の出力は `SHA-256` レベルで完全に一致します。

@@ -100,7 +100,7 @@ LeanSonic/
 
 ## Model Preparation
 
-See the complete step-by-step guide in **[docs/MODEL_PREPARATION.md](./docs/MODEL_PREPARATION.md)** ([日本語ガイド](./docs/MODEL_PREPARATION.ja.md)) for VRAM-tiered recommendations, lossless text-only repacking, FLIST `3.0 bpw` quantization, drafter setup, and troubleshooting.
+See the complete step-by-step guide in **[docs/MODEL_PREPARATION.md](./docs/MODEL_PREPARATION.md)** ([日本語ガイド](./docs/MODEL_PREPARATION.ja.md)) for VRAM-tiered recommendations, lossless text-only repacking, and drafter setup, and **[docs/FLIST_QUANTIZATION.md](./docs/FLIST_QUANTIZATION.md)** ([日本語ガイド](./docs/FLIST_QUANTIZATION.ja.md)) for standalone FLIST (`3.0` / `3.5 bpw`, Loop-Aware 16 GB) quantization instructions.
 
 | Model / Drafter | Official Hugging Face URL | Format | Recommended VRAM |
 | :--- | :--- | :--- | :---: |
@@ -298,24 +298,9 @@ leansonic canary --weights "$INKLING_DIR" --long       # Adds 128K ("MARSH-527" 
 leansonic eval-kld --weights "$MODEL_DIR" --ref "$REF_KLD"
 ```
 
-#### Generating FLIST `Inkling-2-Mini` (`13 GB`, 24/24 Zero-Spill in 16 GB VRAM) from Official BF16 / Orcarouter BF16
+#### FLIST Quantization (`Inkling-2-Mini` 16 GB Loop-Aware & `Qwen3.8-Flash-Next` `3.0`/`3.5 bpw`)
 
-Convert any original unquantized **BF16** `Inkling-2-Mini` checkpoint (Official BF16 or `orcarouter/Inkling-2-Mini-abliterated`, `53.49 GB`) into a deterministic single-file **`13 GB` FLIST `3.0 bpw`** pack (`8.65 GiB` MoE + `422` untouched `model.visual.*` vision tensors = `607 MiB`; fits **24/24 Zero-Spill** on `RTX 5070 Ti 16GB` & `RTX 5060 Ti 16GB eGPU` with `4.4–5.0 GiB` free VRAM):
-
-```bash
-# 1. Download an unquantized BF16 checkpoint (do NOT pass the pre-quantized 19 GB NVFP4 pack)
-hf download orcarouter/Inkling-2-Mini-abliterated --local-dir ./Inkling-2-Mini-BF16
-
-# 2. Convert BF16 -> 3.0 bpw FLIST single-file pack (~18 min on CPU, deterministic SHA-256)
-leansonic quantize-flist \
-  --input  ./Inkling-2-Mini-BF16 \
-  --output ./inkling2-flist-3.0bpw \
-  --bpw 3.0 --beam 8
-
-# 3. Run immediately (auto-detects FLIST v1) & verify 72K–128K zero-collapse
-leansonic --weights ./inkling2-flist-3.0bpw -p "What is the capital of Japan?" -n 64
-leansonic canary --weights ./inkling2-flist-3.0bpw --robust70k
-```
+FLIST quantization workflows (`leansonic quantize-flist` on CUDA GPU / CPU, Loop-Aware 16 GB VRAM profiles, and `Qwen3.8` `3.5 bpw` conversion) have been moved to their own standalone guide: **[docs/FLIST_QUANTIZATION.md](./docs/FLIST_QUANTIZATION.md)** ([日本語ガイド](./docs/FLIST_QUANTIZATION.ja.md)).
 
 The short canary reports the tested draft depth in `spec_k` and exact greedy token-ID agreement in `spec_token_ids_match`. Both are null if the check was skipped. The legacy `spec7_0ulp` field mirrors the token-ID result.
 

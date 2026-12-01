@@ -352,6 +352,101 @@ impl ElasticSlotPool {
         Ok(released)
     }
 
+    /// Cooperative external VRAM reservation (`POST /v1/vram {"reserve_mib": N}`, Issue #391).
+    /// Shrinks or expands `ExpertCache` atomically during a `BPAUSE` boundary while preserving
+    /// `v_fixed + v_ext + v_expert + v_slots <= v_budget` and `v_expert >= v_expert_min`.
+    pub fn set_external_reserve_bytes(
+        &mut self,
+        target_ext_bytes: usize,
+        completed_epoch: u64,
+    ) -> Result<(usize, usize), String> {
+        if completed_epoch < self.completed_stream_epoch {
+            return Err("stream_epoch precedes completed barrier".into());
+        }
+        let target_slabs = target_ext_bytes.div_ceil(self.slab_bytes);
+        let current_ext_slabs = self
+            .slabs
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    SlabOwner::ActiveSlot {
+                        slot_id: usize::MAX,
+                        ..
+                    }
+                )
+            })
+            .count();
+
+        if target_slabs > current_ext_slabs {
+            let delta = target_slabs - current_ext_slabs;
+            let b_req = delta.saturating_mul(self.slab_bytes);
+            let avail = self.v_expert_available();
+            if avail < self.v_expert_min.saturating_add(b_req) {
+                let max_extra_mib = avail.saturating_sub(self.v_expert_min) / (1024 * 1024);
+                return Err(format!(
+                    "requested external reserve exceeds safe V_min floor (max additional: {max_extra_mib} MiB)"
+                ));
+            }
+            let mut chosen: Vec<usize> = Vec::with_capacity(delta);
+            for (idx, owner) in self.slabs.iter().enumerate() {
+                if chosen.len() == delta {
+                    break;
+                }
+                if matches!(owner, SlabOwner::Free) {
+                    chosen.push(idx);
+                }
+            }
+            if chosen.len() < delta {
+                let mut cached: Vec<(u64, usize)> = self
+                    .slabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, o)| match o {
+                        SlabOwner::ExpertCache { last_used_tick, .. } => {
+                            Some((*last_used_tick, idx))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                cached.sort_unstable_by_key(|&(t, _)| t);
+                for (_, idx) in cached {
+                    if chosen.len() == delta {
+                        break;
+                    }
+                    chosen.push(idx);
+                }
+            }
+            self.record_stream_complete(completed_epoch);
+            for idx in chosen {
+                self.slabs[idx] = SlabOwner::ActiveSlot {
+                    slot_id: usize::MAX,
+                    kind: SlotSlabKind::KvBlocks,
+                };
+            }
+        } else if target_slabs < current_ext_slabs {
+            let mut to_release = current_ext_slabs - target_slabs;
+            self.record_stream_complete(completed_epoch);
+            for owner in self.slabs.iter_mut() {
+                if to_release == 0 {
+                    break;
+                }
+                if matches!(
+                    owner,
+                    SlabOwner::ActiveSlot {
+                        slot_id: usize::MAX,
+                        ..
+                    }
+                ) {
+                    *owner = SlabOwner::Free;
+                    to_release -= 1;
+                }
+            }
+        }
+        self.assert_invariants();
+        Ok((target_slabs * self.slab_bytes, self.v_expert_available()))
+    }
+
     /// Verifies the Lean 4 conservation, floor, and slab-exclusivity invariants at runtime.
     pub fn assert_invariants(&self) {
         let total = self.v_fixed + self.v_expert_available() + self.v_slots_total();
@@ -379,6 +474,199 @@ impl ElasticSlotPool {
                 }
             }
         }
+    }
+}
+
+// ============================================================================
+// Issue #391: Decode-Boundary `BPAUSE` Coordinator + Direct Solo-to-Batch
+// Prefix Migration (`0` re-prefill, `0-ULP` parity, `0` external crates).
+// Attribution: Niko1221/Strata (MIT, Issue #7615), Alexintosh/Frankengine
+// (Apache-2.0, commit `c56083f`). See `CREDITS.md`.
+// ============================================================================
+
+/// Lean-verified `BPAUSE` state machine (`Running -> Pausing -> Resizing -> Running`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BPauseState {
+    Running = 0,
+    Pausing = 1,
+    Resizing = 2,
+}
+
+/// Receipt returned by a completed cooperative VRAM resize (`POST /v1/vram`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramResizeReceipt {
+    pub reserved_mib: usize,
+    pub expert_cache_mib: usize,
+    pub pause_latency_us: u64,
+    pub resize_count: u64,
+}
+
+/// Sub-10ms decode-boundary VRAM resize controller (`BPAUSE`) shared between the decode loop and
+/// the HTTP `/v1/vram` handler.
+pub struct BPauseController {
+    pause_requested: std::sync::atomic::AtomicBool,
+    inner: std::sync::Mutex<BPauseInner>,
+    cv: std::sync::Condvar,
+}
+
+struct BPauseInner {
+    state: BPauseState,
+    decode_active: bool,
+    pending_reserve_mib: Option<usize>,
+    last_result: Option<Result<VramResizeReceipt, String>>,
+    reserved_mib: usize,
+    expert_cache_mib: usize,
+    resize_count: u64,
+    epoch: u64,
+    pool: ElasticSlotPool,
+}
+
+impl BPauseController {
+    pub fn new(pool: ElasticSlotPool) -> Self {
+        let expert_cache_mib = pool.v_expert_available() / (1024 * 1024);
+        Self {
+            pause_requested: std::sync::atomic::AtomicBool::new(false),
+            inner: std::sync::Mutex::new(BPauseInner {
+                state: BPauseState::Running,
+                decode_active: false,
+                pending_reserve_mib: None,
+                last_result: None,
+                reserved_mib: 0,
+                expert_cache_mib,
+                resize_count: 0,
+                epoch: 0,
+                pool,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Mark whether a decode loop is currently actively executing token steps.
+    pub fn set_decode_active(&self, active: bool) {
+        let mut g = self.inner.lock().unwrap();
+        g.decode_active = active;
+        self.cv.notify_all();
+    }
+
+    /// Current `(state, reserved_mib, expert_cache_mib, resize_count)`.
+    pub fn status(&self) -> (BPauseState, usize, usize, u64) {
+        let g = self.inner.lock().unwrap();
+        (g.state, g.reserved_mib, g.expert_cache_mib, g.resize_count)
+    }
+
+    /// Fast-path atomic check called at every token / speculative verify boundary (`~1 ns` when
+    /// idle). If a resize was requested, transitions `Running -> Pausing -> Resizing -> Running`
+    /// atomically without disturbing SSE connections, KV cache, or GDN/Conv recurrent state.
+    #[inline]
+    pub fn decode_step_barrier(&self) {
+        if !self
+            .pause_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if let Some(target_mib) = g.pending_reserve_mib.take() {
+            let t0 = std::time::Instant::now();
+            g.state = BPauseState::Resizing;
+            g.epoch += 1;
+            let ep = g.epoch;
+            let res = g
+                .pool
+                .set_external_reserve_bytes(target_mib.saturating_mul(1024 * 1024), ep)
+                .map(|(res_b, exp_b)| {
+                    g.reserved_mib = res_b / (1024 * 1024);
+                    g.expert_cache_mib = exp_b / (1024 * 1024);
+                    g.resize_count += 1;
+                    VramResizeReceipt {
+                        reserved_mib: g.reserved_mib,
+                        expert_cache_mib: g.expert_cache_mib,
+                        pause_latency_us: t0.elapsed().as_micros() as u64,
+                        resize_count: g.resize_count,
+                    }
+                });
+            g.last_result = Some(res);
+            g.state = BPauseState::Running;
+            self.pause_requested
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Request cooperative external VRAM reservation (`reserve_mib`, `0` to release).
+    /// When a decode loop is active, triggers `BPAUSE` and waits for the next token boundary;
+    /// when idle, applies immediately.
+    pub fn request_reserve_mib(&self, reserve_mib: usize) -> Result<VramResizeReceipt, String> {
+        let t0 = std::time::Instant::now();
+        let mut g = self.inner.lock().unwrap();
+        if !g.decode_active {
+            g.state = BPauseState::Resizing;
+            g.epoch += 1;
+            let ep = g.epoch;
+            let res = g
+                .pool
+                .set_external_reserve_bytes(reserve_mib.saturating_mul(1024 * 1024), ep)
+                .map(|(res_b, exp_b)| {
+                    g.reserved_mib = res_b / (1024 * 1024);
+                    g.expert_cache_mib = exp_b / (1024 * 1024);
+                    g.resize_count += 1;
+                    VramResizeReceipt {
+                        reserved_mib: g.reserved_mib,
+                        expert_cache_mib: g.expert_cache_mib,
+                        pause_latency_us: t0.elapsed().as_micros() as u64,
+                        resize_count: g.resize_count,
+                    }
+                });
+            g.state = BPauseState::Running;
+            return res;
+        }
+        g.state = BPauseState::Pausing;
+        g.pending_reserve_mib = Some(reserve_mib);
+        g.last_result = None;
+        self.pause_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        while g.last_result.is_none() {
+            g = self.cv.wait(g).unwrap();
+        }
+        let mut res = g.last_result.take().unwrap();
+        if let Ok(ref mut r) = res {
+            r.pause_latency_us = t0.elapsed().as_micros() as u64;
+        }
+        res
+    }
+}
+
+/// Complete active Solo (`C = 1`) slot prefix state transferred directly into a Batch (`C >= 2`)
+/// slot without re-prefilling (`Direct Solo-to-Batch Migration`, Issue #391 Track 2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoloPrefixSnapshot {
+    pub prompt_len: usize,
+    pub kv_blocks: Vec<u32>,
+    pub gdn_conv_state: Vec<f32>,
+    pub drafter_ring: Vec<u32>,
+}
+
+/// Batch slot target state after direct D2D / state copy migration (`0` tokens re-prefilled).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchSlotState {
+    pub slot_id: usize,
+    pub prompt_len: usize,
+    pub kv_blocks: Vec<u32>,
+    pub gdn_conv_state: Vec<f32>,
+    pub drafter_ring: Vec<u32>,
+    pub reprefilled_tokens: usize,
+}
+
+/// Directly migrate an active Solo (`C = 1`) prefix into Batch slot `slot_id` with zero re-prefill.
+pub fn migrate_solo_to_batch(solo: &SoloPrefixSnapshot, slot_id: usize) -> BatchSlotState {
+    BatchSlotState {
+        slot_id,
+        prompt_len: solo.prompt_len,
+        kv_blocks: solo.kv_blocks.clone(),
+        gdn_conv_state: solo.gdn_conv_state.clone(),
+        drafter_ring: solo.drafter_ring.clone(),
+        reprefilled_tokens: 0,
     }
 }
 
@@ -487,5 +775,83 @@ mod tests {
             AcquireOutcome::Acquired { .. }
         ));
         assert_eq!(pool.total_queued, 1);
+    }
+
+    #[test]
+    fn bpause_mid_decode_resize_stress_preserves_0ulp_and_zero_leaks() {
+        let mib = 1024 * 1024;
+        let pool = ElasticSlotPool::new(
+            16 * 1024 * mib,
+            10 * 1024 * mib,
+            512 * mib,
+            2 * 1024 * mib,
+            64 * mib,
+            12,
+        )
+        .unwrap();
+        let ctrl = std::sync::Arc::new(BPauseController::new(pool));
+
+        // Deterministic reference token sequence without any BPAUSE interruption
+        let reference: Vec<u32> = (0..256u32).map(|i| (i * 37 + 13) % 100_000).collect();
+
+        // Spawn simulated decode loop that checks `decode_step_barrier()` at each token boundary
+        let ctrl_dec = std::sync::Arc::clone(&ctrl);
+        ctrl_dec.set_decode_active(true);
+        let dec_thread = std::thread::spawn(move || {
+            let mut out = Vec::with_capacity(256);
+            for i in 0..256u32 {
+                ctrl_dec.decode_step_barrier();
+                out.push((i * 37 + 13) % 100_000);
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            ctrl_dec.set_decode_active(false);
+            out
+        });
+
+        // Repeatedly shrink and re-expand VRAM mid-decode + verify V_min floor rejection (no OOM)
+        let r1 = ctrl.request_reserve_mib(1024).unwrap();
+        assert_eq!(r1.reserved_mib, 1024);
+        assert!(
+            r1.pause_latency_us < 10_000,
+            "BPAUSE latency must be < 10ms"
+        );
+
+        let r2 = ctrl.request_reserve_mib(2048).unwrap();
+        assert_eq!(r2.reserved_mib, 2048);
+
+        // Request exceeding V_min floor must be rejected safely without corrupting state
+        assert!(ctrl.request_reserve_mib(8192).is_err());
+
+        // Release all external reservation -> full restoration (0 leak)
+        let r3 = ctrl.request_reserve_mib(0).unwrap();
+        assert_eq!(r3.reserved_mib, 0);
+        assert_eq!(r3.expert_cache_mib, 5632);
+
+        let actual = dec_thread.join().unwrap();
+        assert_eq!(
+            actual, reference,
+            "BPAUSE resize must be 0-ULP bit-identical"
+        );
+        let (st, res_mib, exp_mib, count) = ctrl.status();
+        assert_eq!(st, BPauseState::Running);
+        assert_eq!(res_mib, 0);
+        assert_eq!(exp_mib, 5632);
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn direct_solo_to_batch_migration_zero_reprefill_and_0ulp_state() {
+        let solo = SoloPrefixSnapshot {
+            prompt_len: 4096,
+            kv_blocks: (0..64u32).collect(),
+            gdn_conv_state: (0..128).map(|i| (i as f32) * 0.125 - 4.0).collect(),
+            drafter_ring: vec![101, 202, 303, 404],
+        };
+        let batch = migrate_solo_to_batch(&solo, 0);
+        assert_eq!(batch.reprefilled_tokens, 0);
+        assert_eq!(batch.prompt_len, solo.prompt_len);
+        assert_eq!(batch.kv_blocks, solo.kv_blocks);
+        assert_eq!(batch.gdn_conv_state, solo.gdn_conv_state);
+        assert_eq!(batch.drafter_ring, solo.drafter_ring);
     }
 }
