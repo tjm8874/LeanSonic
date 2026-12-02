@@ -34,7 +34,7 @@ __device__ __forceinline__ void cp_async_cg_16B(uint32_t smem_addr, const void* 
         :: "r"(smem_addr), "l"(gmem_ptr)
         : "memory");
 #else
-    uint4* dst = reinterpret_cast<uint4*>(static_cast<uintptr_t>(smem_addr));
+    uint4* dst = reinterpret_cast<uint4*>(static_cast<unsigned long long>(smem_addr));
     *dst = *reinterpret_cast<const uint4*>(gmem_ptr);
 #endif
 }

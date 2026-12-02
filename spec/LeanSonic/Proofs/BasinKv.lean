@@ -217,4 +217,41 @@ theorem wht_int4_d256_over_3x_smaller_than_fp16 :
     3 * whtInt4VecBytes 256 < 2 * 256 := by
   decide
 
+-- ============================================================================
+-- 4. Multi-Sequence BasinKV & DSpark O(1) Bounded Ring Proofs (#429 / #430)
+-- ============================================================================
+
+/-- `Inkling-2-Mini` Global KV bytes per sequence under BasinKV (`8` Global slots × `W + 2048` × `4096` B/tok). -/
+def ink2BasinGlobalKvBytesPerSeq (cfg : BasinKvLayout) : Nat :=
+  8 * (cfg.maxWorkingSet + 2048) * 4096
+
+/-- `DSpark` layer-1 KV bytes per sequence under `--sparse-kv` (`ring = 2048` × `4096` B/tok = `8 MiB`). -/
+def dsparkSparseRingBytesPerSeq : Nat :=
+  2048 * 4096
+
+/-- `DSpark` layer-1 dense KV bytes per sequence (`L` tokens × `4096` B/tok). -/
+def dsparkDenseKvBytesPerSeq (seqLen : Nat) : Nat :=
+  seqLen * 4096
+
+theorem ink2_basin_global_kv_128mib_per_seq :
+    ink2BasinGlobalKvBytesPerSeq ink2BasinKvLayout = 128 * 1024 * 1024 := by
+  decide
+
+theorem dspark_sparse_ring_8mib_per_seq :
+    dsparkSparseRingBytesPerSeq = 8 * 1024 * 1024 := by
+  decide
+
+/-- For any context length `L > 2048`, DSpark's `O(1)` ring is strictly smaller than dense KV. -/
+theorem dspark_sparse_ring_strictly_smaller (seqLen : Nat) (hL : 2048 < seqLen) :
+    dsparkSparseRingBytesPerSeq < dsparkDenseKvBytesPerSeq seqLen := by
+  unfold dsparkSparseRingBytesPerSeq dsparkDenseKvBytesPerSeq
+  omega
+
+/-- For `C = 8` concurrent sequences at any context length `L`, combined BasinKV Global KV + DSpark
+    layer-1 KV stays bounded at `1,088 MiB` (`< 1.1 GiB`), independent of `L`. -/
+theorem multiseq_c8_total_o1_kv_under_1100mib :
+    8 * (ink2BasinGlobalKvBytesPerSeq ink2BasinKvLayout + dsparkSparseRingBytesPerSeq) =
+      1088 * 1024 * 1024 := by
+  decide
+
 end LeanSonic.Proofs.BasinKv
