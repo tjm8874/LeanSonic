@@ -17,7 +17,7 @@ use crate::safetensors::{MappedSafeTensors, ShardedSafeTensors};
 
 pub const FLIST_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_flist_sm120.cu");
 
-pub const FLIST_KERNEL_NAMES: [&str; 19] = [
+pub const FLIST_KERNEL_NAMES: [&str; 21] = [
     "flist_fwht128_quant_i8",
     "flist_gemv_i8_dp4a",
     "flist_moe_top8_gemv_i8_dp4a",
@@ -37,6 +37,8 @@ pub const FLIST_KERNEL_NAMES: [&str; 19] = [
     "flist_q38_predecoded_grouped_tc_i8",
     "flist_q38_gather_sorted_x_i8",
     "flist_ink2_moe_grouped_tc_i8",
+    "flist_ink2_unpack_active_i8",
+    "flist_ink2_predecoded_grouped_tc_i8",
 ];
 
 #[derive(Clone, Copy)]
@@ -60,6 +62,8 @@ pub struct FlistModuleFns {
     pub q38_predecoded_grouped_tc_i8: CUfunction,
     pub q38_gather_sorted_x_i8: CUfunction,
     pub ink2_moe_grouped_tc_i8: CUfunction,
+    pub ink2_unpack_active_i8: CUfunction,
+    pub ink2_predecoded_grouped_tc_i8: CUfunction,
 }
 
 unsafe impl Send for FlistModuleFns {}
@@ -78,7 +82,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
             "cuModuleLoadData(flist)",
         )?;
     }
-    let mut f: [CUfunction; 19] = [core::ptr::null_mut(); 19];
+    let mut f: [CUfunction; 21] = [core::ptr::null_mut(); 21];
     for (h, name) in f.iter_mut().zip(FLIST_KERNEL_NAMES) {
         let c = std::ffi::CString::new(name).unwrap();
         unsafe {
@@ -86,16 +90,20 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
         }
     }
     // Request Blackwell's 100 KiB SMEM carveout (`CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9`)
-    // for `f[11]` `flist_q38_moe_grouped_tc_i8`, `f[14]` `flist_ink2_moe_verify_dp4a`, `f[16]`
-    // `flist_q38_predecoded_grouped_tc_i8`, and `f[18]` `flist_ink2_moe_grouped_tc_i8` (#431).
+    // and dynamic SMEM (`76,288 B`) for 2-stage `cp.async.cg` `M128xN128` Tensor Core kernels (#418 / #431).
     unsafe {
         let _ = (ctx.api.cuFuncSetAttribute)(f[11], 9, 100);
         let _ = (ctx.api.cuFuncSetAttribute)(f[14], 9, 100);
         let _ = (ctx.api.cuFuncSetAttribute)(f[16], 9, 100);
         let _ = (ctx.api.cuFuncSetAttribute)(f[18], 9, 100);
+        let _ = (ctx.api.cuFuncSetAttribute)(f[20], 9, 100);
         check_cu(
             (ctx.api.cuFuncSetAttribute)(f[16], 8, 76_288),
             "cuFuncSetAttribute(flist_q38_predecoded_grouped_tc_i8, 76288)",
+        )?;
+        check_cu(
+            (ctx.api.cuFuncSetAttribute)(f[20], 8, 76_288),
+            "cuFuncSetAttribute(flist_ink2_predecoded_grouped_tc_i8, 76288)",
         )?;
     }
 
@@ -119,6 +127,8 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
         q38_predecoded_grouped_tc_i8: f[16],
         q38_gather_sorted_x_i8: f[17],
         ink2_moe_grouped_tc_i8: f[18],
+        ink2_unpack_active_i8: f[19],
+        ink2_predecoded_grouped_tc_i8: f[20],
     })
 }
 
@@ -432,7 +442,9 @@ pub fn launch_flist_moe_grouped(
         (&mut ng as *mut _) as *mut c_void,
         (&mut py as *mut _) as *mut c_void,
     ];
-    if batch <= 8 {
+    if batch <= 16 {
+        // #431 Phase 2: `flist_ink2_moe_verify_dp4a` loops `t0 += 8` directly in registers
+        // with zero SMEM weight staging, avoiding wasted M16 Tensor Core tiles at C=8..16!
         let n_groups_abs = mat.cols / FLIST_BLOCK;
         let rows_per_cta = if n_groups_abs == 18 {
             16u32
@@ -455,25 +467,6 @@ pub fn launch_flist_moe_grouped(
                     core::ptr::null_mut(),
                 ),
                 "flist_ink2_moe_verify_dp4a",
-            )
-        }
-    } else if batch <= 16 {
-        unsafe {
-            check_cu(
-                (ctx.api.cuLaunchKernel)(
-                    fns.moe_verify_tc_i8,
-                    (mat.rows as u32).div_ceil(128),
-                    mat.n_exp as u32,
-                    1,
-                    128,
-                    1,
-                    1,
-                    0,
-                    stream,
-                    args.as_mut_ptr(),
-                    core::ptr::null_mut(),
-                ),
-                "flist_moe_verify_tc_i8",
             )
         }
     } else {
@@ -500,8 +493,150 @@ pub fn launch_flist_moe_grouped(
     }
 }
 
+/// Launches the 2-pass Pre-decoded `M128xN128` 2-stage `cp.async.cg` INT8 Tensor Core MoE
+/// (`flist_ink2_unpack_active_i8` + `flist_ink2_predecoded_grouped_tc_i8`, `0-ULP`, `#431` Phase 2).
+/// Uses a `334 MiB` scratch buffer (`64` experts/pass for `w13`, all `128` experts in 1 pass for `w2`).
+#[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+pub fn launch_flist_moe_predecoded(
+    ctx: &CudaContextHandle,
+    fns: &FlistModuleFns,
+    stream: CUstream,
+    mat: &FlistExpertMatrixGpu,
+    lut_ptr: u64,
+    x_q_ptr: u64,
+    x_scale_ptr: u64,
+    exp_cnt_ptr: u64,
+    exp_pairs_ptr: u64,
+    w_i8_ptr: u64,
+    sh_i32_ptr: u64,
+    top_k: usize,
+    batch: usize,
+    per_slot_x: bool,
+    y_out_ptr: u64,
+) -> Result<(), String> {
+    let n_groups = mat.cols / FLIST_BLOCK;
+    let total_groups = mat.rows * n_groups;
+    let chunk_exps = if mat.cols > 1152 { 64usize } else { mat.n_exp };
+    let m_splits = (batch.div_ceil(256) as u32).clamp(1, 4);
+    let ng_arg = if mat.u8_group_scales {
+        -(n_groups as i32)
+    } else {
+        n_groups as i32
+    };
+
+    let mut exp_base = 0usize;
+    while exp_base < mat.n_exp {
+        let cur_chunk = (mat.n_exp - exp_base).min(chunk_exps);
+        // Pass 1: Active-expert coalesced FLIST -> planar INT8 unpack
+        {
+            let (mut pc, mut po, mut ph, mut psh, mut plut, mut pec) = (
+                mat.codes.ptr,
+                mat.offsets.ptr,
+                mat.half_bpw.ptr,
+                mat.shifts.ptr,
+                lut_ptr,
+                exp_cnt_ptr,
+            );
+            let (mut eb, mut r, mut ng, mut pw, mut psho) = (
+                exp_base as i32,
+                mat.rows as i32,
+                ng_arg,
+                w_i8_ptr,
+                sh_i32_ptr,
+            );
+            let mut u_args = [
+                (&mut pc as *mut _) as *mut c_void,
+                (&mut po as *mut _) as *mut c_void,
+                (&mut ph as *mut _) as *mut c_void,
+                (&mut psh as *mut _) as *mut c_void,
+                (&mut plut as *mut _) as *mut c_void,
+                (&mut pec as *mut _) as *mut c_void,
+                (&mut eb as *mut _) as *mut c_void,
+                (&mut r as *mut _) as *mut c_void,
+                (&mut ng as *mut _) as *mut c_void,
+                (&mut pw as *mut _) as *mut c_void,
+                (&mut psho as *mut _) as *mut c_void,
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.ink2_unpack_active_i8,
+                        (total_groups as u32).div_ceil(128),
+                        cur_chunk as u32,
+                        1,
+                        128,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        u_args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "flist_ink2_unpack_active_i8",
+                )?;
+            }
+        }
+        // Pass 2: 2-stage cp.async.cg + ldmatrix.x4 M128xN128 INT8 Tensor Core GEMM
+        {
+            let (mut pw, mut psh, mut psc, mut pxq, mut pxs, mut pec, mut pep) = (
+                w_i8_ptr,
+                sh_i32_ptr,
+                mat.scales.ptr,
+                x_q_ptr,
+                x_scale_ptr,
+                exp_cnt_ptr,
+                exp_pairs_ptr,
+            );
+            let (mut eb, mut tk, mut psx, mut r, mut ng, mut py) = (
+                exp_base as i32,
+                top_k as i32,
+                i32::from(per_slot_x),
+                mat.rows as i32,
+                ng_arg,
+                y_out_ptr,
+            );
+            let mut g_args = [
+                (&mut pw as *mut _) as *mut c_void,
+                (&mut psh as *mut _) as *mut c_void,
+                (&mut psc as *mut _) as *mut c_void,
+                (&mut pxq as *mut _) as *mut c_void,
+                (&mut pxs as *mut _) as *mut c_void,
+                (&mut pec as *mut _) as *mut c_void,
+                (&mut pep as *mut _) as *mut c_void,
+                (&mut eb as *mut _) as *mut c_void,
+                (&mut tk as *mut _) as *mut c_void,
+                (&mut psx as *mut _) as *mut c_void,
+                (&mut r as *mut _) as *mut c_void,
+                (&mut ng as *mut _) as *mut c_void,
+                (&mut py as *mut _) as *mut c_void,
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.ink2_predecoded_grouped_tc_i8,
+                        (mat.rows as u32).div_ceil(128),
+                        cur_chunk as u32,
+                        m_splits,
+                        512,
+                        1,
+                        1,
+                        76_288,
+                        stream,
+                        g_args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "flist_ink2_predecoded_grouped_tc_i8",
+                )?;
+            }
+        }
+        exp_base += cur_chunk;
+    }
+    Ok(())
+}
+
 /// Self-contained FLIST MoE execution state (`fns` + `256 B` LUT + reusable scratch).
 pub struct FlistRuntime {
+    pub ctx: Arc<CudaContextHandle>,
     pub fns: FlistModuleFns,
     pub lut: DeviceBuf,
     pub max_batch: usize,
@@ -511,6 +646,9 @@ pub struct FlistRuntime {
     pub act_q: DeviceBuf,
     pub act_scale: DeviceBuf,
     pub down_out: DeviceBuf,
+    /// Lazily allocated `334 MiB` pre-decode scratch (`w_i8: 324 MiB`, `sh_i32: 10.1 MiB`)
+    /// for 2-pass `M128xN128` 2-stage `cp.async.cg` INT8 Tensor Core prefill (`#431` Phase 2).
+    predecode_bufs: std::cell::RefCell<Option<Option<(DeviceBuf, DeviceBuf)>>>,
 }
 
 impl FlistRuntime {
@@ -522,6 +660,7 @@ impl FlistRuntime {
         let ff = 1152usize;
         let top_k = 8usize;
         Ok(Self {
+            ctx: Arc::clone(ctx),
             fns,
             lut,
             max_batch: mb,
@@ -531,7 +670,34 @@ impl FlistRuntime {
             act_q: DeviceBuf::alloc_zeroed(ctx, mb * top_k * ff)?,
             act_scale: DeviceBuf::alloc_zeroed(ctx, mb * top_k * (ff / FLIST_BLOCK) * 4)?,
             down_out: DeviceBuf::alloc_zeroed(ctx, mb * top_k * d * 4)?,
+            predecode_bufs: std::cell::RefCell::new(None),
         })
+    }
+
+    fn ensure_predecode_ptrs(&self) -> Option<(u64, u64)> {
+        let mut slot = self.predecode_bufs.borrow_mut();
+        if slot.is_none() {
+            let disabled = std::env::var("LEANSONIC_FLIST_NO_PREDECODE").is_ok_and(|v| v == "1");
+            // `64` experts x `2304` rows x `2304` cols = `324 MiB` (`w_i8`) + `10.1 MiB` (`sh_i32`).
+            let w_bytes = 64usize * 2304 * 2304;
+            let sh_bytes = 64usize * 2304 * (2304 / FLIST_BLOCK) * 4;
+            let need_free = w_bytes + sh_bytes + (256usize << 20);
+            let alloc = if !disabled && self.ctx.mem_info().is_ok_and(|(free, _)| free >= need_free)
+            {
+                match (
+                    DeviceBuf::alloc_zeroed(&self.ctx, w_bytes),
+                    DeviceBuf::alloc_zeroed(&self.ctx, sh_bytes),
+                ) {
+                    (Ok(w), Ok(sh)) => Some((w, sh)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            *slot = Some(alloc);
+        }
+        slot.as_ref()
+            .and_then(|opt| opt.as_ref().map(|(w, sh)| (w.ptr, sh.ptr)))
     }
 
     /// Runs one complete FLIST MoE layer (`FWHT-128 + w13 + SITU + FWHT-128 + w2 + weighted_sum`)
@@ -719,22 +885,47 @@ impl FlistRuntime {
             self.x_q.ptr,
             self.x_scale.ptr,
         )?;
-        // 2. w13 Expert-Grouped FLIST (`T_TILE = 8`, `0-ULP`)
-        launch_flist_moe_grouped(
-            ctx,
-            &self.fns,
-            stream,
-            w13,
-            self.lut.ptr,
-            self.x_q.ptr,
-            self.x_scale.ptr,
-            exp_cnt_ptr,
-            exp_pairs_ptr,
-            top_k,
-            batch,
-            false,
-            self.gu_out.ptr,
-        )?;
+        let predecode = if batch >= 64 {
+            self.ensure_predecode_ptrs()
+        } else {
+            None
+        };
+        // 2. w13 Expert-Grouped FLIST (`0-ULP`)
+        if let Some((pw, psh)) = predecode {
+            launch_flist_moe_predecoded(
+                ctx,
+                &self.fns,
+                stream,
+                w13,
+                self.lut.ptr,
+                self.x_q.ptr,
+                self.x_scale.ptr,
+                exp_cnt_ptr,
+                exp_pairs_ptr,
+                pw,
+                psh,
+                top_k,
+                batch,
+                false,
+                self.gu_out.ptr,
+            )?;
+        } else {
+            launch_flist_moe_grouped(
+                ctx,
+                &self.fns,
+                stream,
+                w13,
+                self.lut.ptr,
+                self.x_q.ptr,
+                self.x_scale.ptr,
+                exp_cnt_ptr,
+                exp_pairs_ptr,
+                top_k,
+                batch,
+                false,
+                self.gu_out.ptr,
+            )?;
+        }
         // 3. Fused SITU + FWHT-128 + INT8 quant
         {
             let (mut pgu, mut ng, mut tk, mut pxq, mut pxs) = (
@@ -770,22 +961,42 @@ impl FlistRuntime {
                 )?;
             }
         }
-        // 4. w2 Expert-Grouped FLIST (`T_TILE = 8`, `0-ULP`)
-        launch_flist_moe_grouped(
-            ctx,
-            &self.fns,
-            stream,
-            w2,
-            self.lut.ptr,
-            self.act_q.ptr,
-            self.act_scale.ptr,
-            exp_cnt_ptr,
-            exp_pairs_ptr,
-            top_k,
-            batch,
-            true,
-            self.down_out.ptr,
-        )?;
+        // 4. w2 Expert-Grouped FLIST (`0-ULP`)
+        if let Some((pw, psh)) = predecode {
+            launch_flist_moe_predecoded(
+                ctx,
+                &self.fns,
+                stream,
+                w2,
+                self.lut.ptr,
+                self.act_q.ptr,
+                self.act_scale.ptr,
+                exp_cnt_ptr,
+                exp_pairs_ptr,
+                pw,
+                psh,
+                top_k,
+                batch,
+                true,
+                self.down_out.ptr,
+            )?;
+        } else {
+            launch_flist_moe_grouped(
+                ctx,
+                &self.fns,
+                stream,
+                w2,
+                self.lut.ptr,
+                self.act_q.ptr,
+                self.act_scale.ptr,
+                exp_cnt_ptr,
+                exp_pairs_ptr,
+                top_k,
+                batch,
+                true,
+                self.down_out.ptr,
+            )?;
+        }
         // 5. Weighted sum combine
         {
             let (mut pdn, mut pwts, mut dd, mut tk, mut pout) = (
