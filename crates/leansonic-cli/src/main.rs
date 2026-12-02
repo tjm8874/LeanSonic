@@ -61,7 +61,10 @@ fn is_qwen38_weights_dir(dir: &Path, model_flag: &str) -> bool {
 }
 
 fn print_help() {
-    println!("LeanSonic v1.9.4 — Lean 4-Verified Blackwell Inference Engine & OpenAI Server");
+    println!(
+        "LeanSonic v{} — Lean 4-Verified Blackwell Inference Engine & OpenAI Server",
+        env!("CARGO_PKG_VERSION")
+    );
     println!();
     println!("USAGE:");
     println!(

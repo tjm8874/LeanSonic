@@ -2468,7 +2468,7 @@ def checkWidePrefillChunk (capacity : Nat) : Bool :=
   6 * 1584 * capacity <= 9832 * capacity
 
 theorem cycle11_wide_prefill_chunks_safe :
-    ([64, 128, 256, 512, 1024, 2048, 4096, 8192].all checkWidePrefillChunk) = true := by decide
+    ([64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384].all checkWidePrefillChunk) = true := by decide
 
 def kInk2FlashAttnTcSplit80B : KernelResourceSpec :=
   { name := "ink2_flash_attn_tc_split80_b"

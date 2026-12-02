@@ -30,9 +30,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     (`Issue #1122`, MIT License — Issue `#397`): allocating 2 MiB-aligned anonymous memory and
     calling `madvise(MADV_HUGEPAGE)` before first-touch copy and `mlock` to avoid Linux 4 KiB
     page-table dTLB miss storms on 28–30 GiB Host Engram tables
-  - black-box `nsys` phase-telemetry comparison (`MIT License` — Issues `#411`, `#412`, `#413`):
-    identifying single-pass `B <= 9` dense verification (`grid_y = 1`), active-expert CSR weight
-    reuse across multi-token speculative verify windows, and split-KV MTP drafter attention
+  - black-box `nsys` phase-telemetry comparison (`MIT License` — Issues `#411`, `#412`, `#413`,
+    `#418`, `#419`, `#420`): identifying single-pass `B <= 9` dense verification (`grid_y = 1`),
+    high-occupancy single-wave `B <= 9` Hyper-Connection down-projection & router staging,
+    `W = 16` (`B = 16`) wide speculative context-copy verification on `Inkling-2-Mini`,
+    active-expert CSR weight reuse, and split-KV MTP drafter attention
 
 ## Strata
 
@@ -53,10 +55,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Host-RAM Prompt/Recurrent State Parking across compaction warm-up and interleaved requests
     (`Issue #7620`, MIT License — Issue `#398`): bounded LRU Host-RAM snapshot parking with
     PCIe-vs-prefill cost bypass and `0-ULP` state restoration on single-slot GPUs
-  - black-box `nsys` phase-telemetry comparison (`v0.2.22`, MIT License — Issues `#411`, `#412`,
-    `#413`): identifying coalesced shared-memory staging for routed MoE speculative verify, flat
-    marginal verify-width scaling to unlock deeper MTP drafting, and sub-millisecond MTP attention
-    + batched KV-only verify extend
+  - black-box `nsys` phase-telemetry comparison (`v0.2.22` / `v0.2.23`, MIT License — Issues `#411`,
+    `#412`, `#413`, `#418`, `#419`, `#420`): identifying coalesced shared-memory staging for routed
+    MoE speculative verify, active-expert pre-unpacked `INT8` Tensor Core wide prefill, `W = 16`
+    speculative verify + tail-only sliding-window `DFlash 2` prefill, and sub-millisecond MTP
+    attention + batched KV-only verify extend
 
 ## Frankengine
 

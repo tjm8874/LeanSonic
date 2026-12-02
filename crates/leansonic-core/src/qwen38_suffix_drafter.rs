@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 
 /// The longest draft one verify can check (`Q38_MAX_VERIFY_BATCH - 1`).
-pub const MAX_SUFFIX_DRAFT: usize = 8;
+pub const MAX_SUFFIX_DRAFT: usize = 15;
 
 /// n-gram orders tried longest first.
 const ORDERS: [usize; 3] = [8, 4, 3];
@@ -217,8 +217,8 @@ pub struct ParametricTimeModel {
     /// Per-width (`B = 1..=9`) empirical verify-time EWMA (excluding extra MTP draft steps),
     /// blended smoothly with the parametric prior so non-linear verify slopes (e.g. `Z24`'s
     /// cheap `B=2->3` vs steep `B=1->2`) never trap `DraftPolicy` at `B = 2`.
-    width_verify_ewma: [f64; 9],
-    width_verify_cnt: [u32; 9],
+    width_verify_ewma: [f64; 16],
+    width_verify_cnt: [u32; 16],
 }
 
 impl Default for ParametricTimeModel {
@@ -228,26 +228,28 @@ impl Default for ParametricTimeModel {
             t_draft: 0.6,
             t_verify: 2.2,
             obs_count: 0,
-            width_verify_ewma: [0.0; 9],
-            width_verify_cnt: [0; 9],
+            width_verify_ewma: [0.0; 16],
+            width_verify_cnt: [0; 16],
         }
     }
 }
 
 impl ParametricTimeModel {
-    /// Strictly increasing Blackwell `sm_120a` verify-width shape curve (`B = 1..=9`),
-    /// calibrated to measured `q38_q4_gemm_b9_hw` + `dp4a`/`CSR` verify times (`B = 6..8`
-    /// amortize weight reads and stay sub-linear rather than doubling at `B = 8`).
-    const PHI_TABLE: [f64; 9] = [0.0, 0.35, 0.80, 1.25, 1.72, 2.12, 2.48, 2.80, 3.15];
+    /// Strictly increasing Blackwell `sm_120a` verify-width shape curve (`B = 1..=16`),
+    /// calibrated to single-pass `M16 × N16` `q38_q4_gemm_b8_tc_bf16` + CSR `dp4a` verify times.
+    const PHI_TABLE: [f64; 16] = [
+        0.0, 0.35, 0.80, 1.25, 1.72, 2.12, 2.48, 2.80, 3.15, 3.38, 3.60, 3.81, 4.01, 4.20, 4.38,
+        4.55,
+    ];
 
     #[inline]
     pub fn phi(b: usize) -> f64 {
-        Self::PHI_TABLE[b.clamp(1, 9) - 1]
+        Self::PHI_TABLE[b.clamp(1, 16) - 1]
     }
 
     #[inline]
     fn predict_verify_only(&self, b: usize) -> f64 {
-        let b = b.clamp(1, 9);
+        let b = b.clamp(1, 16);
         let prior = (self.t_base + Self::phi(b) * self.t_verify).max(0.25);
         let cnt = self.width_verify_cnt[b - 1];
         let blended = if cnt == 0 {
@@ -267,7 +269,7 @@ impl ParametricTimeModel {
 
     #[inline]
     pub fn predict_split(&self, mtp_drafts: usize, b: usize) -> f64 {
-        let b = b.clamp(1, 9);
+        let b = b.clamp(1, 16);
         // The first MTP draft is produced during the prior cycle's extend; extra MTP drafts
         // beyond the first pay `t_draft` each (`mtp_drafts.saturating_sub(1)`). Copied suffix
         // tokens pay zero drafter steps.
@@ -278,7 +280,7 @@ impl ParametricTimeModel {
     #[inline]
     pub fn predict(&self, source: usize, b: usize) -> f64 {
         let mtp_drafts = if source == 0 {
-            b.clamp(1, 9).saturating_sub(1)
+            b.clamp(1, 16).saturating_sub(1)
         } else {
             0
         };
@@ -291,7 +293,7 @@ impl ParametricTimeModel {
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
-        let b = b.clamp(1, 9);
+        let b = b.clamp(1, 16);
         let d_mtp = mtp_drafts.saturating_sub(1) as f64;
         let phi = Self::phi(b);
         if self.obs_count == 0 {
@@ -403,7 +405,7 @@ impl DraftPolicy {
     const PROBE_COOLDOWN: u64 = 8;
 
     pub fn new(k_max: usize) -> Self {
-        let k_max = k_max.clamp(1, MAX_SUFFIX_DRAFT);
+        let k_max = k_max.clamp(1, 8);
         // Prior: near each bucket's midpoint (the drafter is roughly calibrated); the first draft
         // keeps it calibrated even when gated off (see `observe_first`).
         let mtp_conf = [0.2, 0.45, 0.62, 0.8, 0.9, 0.97, 0.99, 0.998];
@@ -639,7 +641,7 @@ impl DraftPolicy {
                 *q += Self::ALPHA * (hit - *q);
             }
         }
-        let b = (drafts.drafts() + 1).clamp(1, 9);
+        let b = (drafts.drafts() + 1).clamp(1, 16);
         self.time_model.observe_split(drafts.mtp_confs.len(), b, ms);
         self.cycles_seen = self.cycles_seen.saturating_add(1);
         if ms.is_finite() && ms > 0.0 {
