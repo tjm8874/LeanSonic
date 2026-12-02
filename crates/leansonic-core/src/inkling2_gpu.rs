@@ -1347,47 +1347,57 @@ impl PrefillBuffers {
 
 struct BasinKvRuntime {
     cfg: crate::basin_kv::BasinKvConfig,
+    n_global: usize,
     slot_to_basin: [Option<usize>; N_SLOT],
+    /// Per-sequence, per-global-slot Host RAM stores: indexed as `seq * n_global + b_idx`.
     stores: Vec<crate::basin_kv::BasinKvHostSlot>,
-    global_eff_pos: usize,
+    /// Effective GPU Global KV write position per sequence (`<= W + 2048`).
+    global_eff_pos: Vec<usize>,
     stage_k: Vec<u16>,
     stage_v: Vec<u16>,
     q_stage: Vec<f32>,
+    /// Per-sequence, per-global-slot trailing query averages: indexed as `seq * n_global + b_idx`.
     last_q_per_kv_head: Vec<Vec<Vec<f32>>>,
     sel_blocks: Vec<usize>,
 }
 
 impl BasinKvRuntime {
-    fn new(cfg: crate::basin_kv::BasinKvConfig, slots: &[SlotStateGpu]) -> Self {
+    fn new(cfg: crate::basin_kv::BasinKvConfig, slots: &[SlotStateGpu], n_seqs: usize) -> Self {
         let mut slot_to_basin = [None; N_SLOT];
-        let mut stores = Vec::new();
+        let mut n_global = 0usize;
         for (s_idx, st) in slots.iter().enumerate() {
             if st.is_global {
-                let idx = stores.len();
-                slot_to_basin[s_idx] = Some(idx);
-                // Inkling-2-Mini Global far-attention (`dist >= 1024`) is pure NoPE (`rope_dim = 0`).
-                stores.push(crate::basin_kv::BasinKvHostSlot::new(cfg, N_KV, HD, 0));
+                slot_to_basin[s_idx] = Some(n_global);
+                n_global += 1;
             }
         }
-        let n_global = stores.len();
+        let mut stores = Vec::with_capacity(n_seqs * n_global);
+        for _ in 0..(n_seqs * n_global) {
+            // Inkling-2-Mini Global far-attention (`dist >= 1024`) is pure NoPE (`rope_dim = 0`).
+            stores.push(crate::basin_kv::BasinKvHostSlot::new(cfg, N_KV, HD, 0));
+        }
         let max_stage_rows = cfg.working_set.max(2048);
         Self {
             cfg,
+            n_global,
             slot_to_basin,
             stores,
-            global_eff_pos: 0,
+            global_eff_pos: vec![0; n_seqs],
             stage_k: vec![0u16; max_stage_rows * N_KV * HD],
             stage_v: vec![0u16; max_stage_rows * N_KV * HD],
             q_stage: vec![0.0f32; N_HEAD * HD],
-            last_q_per_kv_head: vec![vec![vec![0.0f32; HD]; N_KV]; n_global],
+            last_q_per_kv_head: vec![vec![vec![0.0f32; HD]; N_KV]; n_seqs * n_global],
             sel_blocks: Vec::with_capacity(cfg.sparse_blocks()),
         }
     }
 
-    fn reset(&mut self) {
-        self.global_eff_pos = 0;
-        for st in &mut self.stores {
-            st.reset();
+    fn reset_seq(&mut self, seq: usize) {
+        if seq < self.global_eff_pos.len() {
+            self.global_eff_pos[seq] = 0;
+            let base = seq * self.n_global;
+            for st in &mut self.stores[base..base + self.n_global] {
+                st.reset();
+            }
         }
     }
 }
@@ -1422,6 +1432,7 @@ pub struct Inkling2GpuEngine {
     /// `[MAX_SPEC_TOKENS] x {pos, seq}` rows of the multi-sequence round in flight, and the
     /// device pointer the batched visit reads them from while it runs (`0` = single sequence).
     d_ms_rows: DeviceBuf,
+    d_ms_global_rows: DeviceBuf,
     d_ms_tokens: DeviceBuf,
     ms_rows: std::cell::Cell<CUdeviceptr>,
     /// Verify rounds (#107 stage 3): row index inside its sequence, kept-prefix runs, and the
@@ -2686,11 +2697,18 @@ impl Inkling2GpuEngine {
         let kv_auto = kv_env.is_none()
             && total_vram_at_load <= AUTO_INT8_KV_MAX_VRAM
             && max_ctx > AUTO_INT8_KV_MIN_CTX;
+        let basin_cfg = crate::basin_kv::BasinKvConfig::from_env_ink2();
+        let use_basin_kv = basin_cfg.enabled && max_ctx > basin_cfg.working_set;
+        let global_kv_cap = if use_basin_kv {
+            basin_cfg.working_set + 2048
+        } else {
+            max_ctx
+        };
         // #107: C sequences keep C copies of every KV cache and ring. When their FP16 bytes
         // would not fit next to the resident model (~17.5 GiB with workspaces), store all
         // layers as INT8 instead (e.g. PRO 4500: C = 64 x ctx 4096 needs ~19.8 GiB in FP16).
         let ms_fp16_kv_bytes = n_seqs
-            * (8 * max_ctx + (N_SLOT - 8) * max_ctx.min(EXTENT + EXPERT_PAGE))
+            * (8 * global_kv_cap + (N_SLOT - 8) * max_ctx.min(EXTENT + EXPERT_PAGE))
             * N_KV
             * HD
             * 2
@@ -2705,8 +2723,6 @@ impl Inkling2GpuEngine {
         } else {
             kv_env.unwrap_or_default().to_ascii_lowercase()
         };
-        let basin_cfg = crate::basin_kv::BasinKvConfig::from_env_ink2();
-        let use_basin_kv = basin_cfg.enabled && max_ctx > basin_cfg.working_set && n_seqs == 1;
         let kv_int8 = kv_mode == "int8" || kv_mode == "int8-all";
         let kv_int8_swa = kv_mode == "int8-all";
         let mut slots = Vec::with_capacity(N_SLOT);
@@ -3390,6 +3406,7 @@ impl Inkling2GpuEngine {
             && fns.depth_mix_inv.is_some();
         let pdl_all = pdl && pdl_all_enabled(&ctx, fns.pdl_all_marker);
         let d_ms_rows = DeviceBuf::alloc_zeroed(&ctx, MAX_MS_ROWS * 8)?;
+        let d_ms_global_rows = DeviceBuf::alloc_zeroed(&ctx, MAX_MS_ROWS * 8)?;
         let d_ms_j = DeviceBuf::alloc_zeroed(&ctx, MAX_MS_ROWS * 4)?;
         let d_ms_runs = DeviceBuf::alloc_zeroed(&ctx, MAX_MS_ROWS * 16)?;
         let d_ms_tokens = DeviceBuf::alloc_zeroed(&ctx, MAX_MS_ROWS * 4)?;
@@ -3501,7 +3518,7 @@ impl Inkling2GpuEngine {
             });
         let basin_kv = if use_basin_kv {
             Some(std::cell::RefCell::new(BasinKvRuntime::new(
-                basin_cfg, &slots,
+                basin_cfg, &slots, n_seqs,
             )))
         } else {
             None
@@ -3593,6 +3610,7 @@ impl Inkling2GpuEngine {
             cur_seq: 0,
             seq_pos: vec![0; n_seqs],
             d_ms_rows,
+            d_ms_global_rows,
             d_ms_tokens,
             ms_rows: std::cell::Cell::new(0),
             d_ms_j,
@@ -3790,6 +3808,16 @@ impl Inkling2GpuEngine {
                 let headroom = budget - expert_bytes;
                 let auto_cap = if explicit_chunk.is_some() {
                     MAX_BATCH_TOKENS
+                } else if eng.n_seqs > 1 {
+                    // #429: eager `resize_prefill` for `n_seqs > 1` allocates `40 * n_seqs` SWA
+                    // rings of `EXTENT + width` tokens. Capping default multi-seq prefill chunk
+                    // to `512` (`C >= 4`) / `1024` (`C = 2..3`) prevents +5..13 GiB SWA inflation
+                    // while keeping Blackwell prefill saturated. Override with LEANSONIC_PREFILL_CHUNK.
+                    if eng.n_seqs >= 4 {
+                        512
+                    } else {
+                        1024
+                    }
                 } else if headroom >= (8 << 30) {
                     16384
                 } else if headroom >= (4 << 30) {
@@ -4051,6 +4079,19 @@ impl Inkling2GpuEngine {
                 (self.ctx.api.cuMemcpyHtoD_v2)(self.d_pos.ptr, (&pos as *const i32).cast(), 4),
                 "HtoD(pos)",
             )?;
+        }
+        if let Some(ref bkv) = self.basin_kv {
+            let gpos = bkv.borrow().global_eff_pos[self.cur_seq] as i32;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoD_v2)(
+                        self.d_global_pos.ptr,
+                        (&gpos as *const i32).cast(),
+                        4,
+                    ),
+                    "HtoD(global_pos)",
+                )?;
+            }
         }
         // Graphs bake the state pointers of the sequence they were captured for. Multi-sequence
         // decoding goes through `decode_round`, so single steps of a switched sequence simply
@@ -4775,7 +4816,7 @@ impl Inkling2GpuEngine {
             d.reset();
         }
         if let Some(ref bkv) = self.basin_kv {
-            bkv.borrow_mut().reset();
+            bkv.borrow_mut().reset_seq(self.cur_seq);
         }
         self.draft_sel[self.cur_seq] = DraftSel::default();
         unsafe {
@@ -5641,7 +5682,7 @@ impl Inkling2GpuEngine {
         } else {
             self.attn_split_g_decode
         };
-        let decode_rows = self.small_rows(b_len) && g_dec != self.attn_split_g;
+        let decode_rows = self.small_rows(b_len) && g_dec > 0 && g_dec != self.attn_split_g;
         let g_split = if decode_rows {
             g_dec
         } else {
@@ -5684,7 +5725,11 @@ impl Inkling2GpuEngine {
         };
         if let Some((seq_kv_bytes, seq_scale_bytes)) = ms_seq {
             // Multi-sequence round (#107): per-row `{pos, seq}` table, caches of sequence 0.
-            ppos = self.ms_rows.get();
+            ppos = if is_global != 0 && self.basin_kv.is_some() {
+                self.d_ms_global_rows.ptr
+            } else {
+                self.ms_rows.get()
+            };
             let mut skb = seq_kv_bytes as i64;
             let mut ssf = (seq_scale_bytes / 4) as i32;
             let mut ms_args: [*mut c_void; 14] = [
@@ -5733,7 +5778,7 @@ impl Inkling2GpuEngine {
         if b_len <= MAX_SPEC_TOKENS && self.split_fused_attn {
             let eff_pos_for_g = if is_global != 0 {
                 if let Some(ref bkv) = self.basin_kv {
-                    bkv.borrow().global_eff_pos
+                    bkv.borrow().global_eff_pos[self.cur_seq]
                 } else {
                     self.host_pos
                 }
@@ -7851,6 +7896,9 @@ impl Inkling2GpuEngine {
         let out_tok =
             unsafe { core::ptr::read_volatile(self.h_token_ring.host_ptr.cast::<i32>().add(1)) };
         self.host_pos += 1;
+        if let Some(ref bkv) = self.basin_kv {
+            bkv.borrow_mut().global_eff_pos[self.cur_seq] += 1;
+        }
         Ok(out_tok as u32)
     }
 
@@ -8080,7 +8128,7 @@ impl Inkling2GpuEngine {
                 let eff_pos = {
                     let mut b = bkv.borrow_mut();
                     let ep = self.host_pos.min(b.cfg.working_set);
-                    b.global_eff_pos = ep;
+                    b.global_eff_pos[self.cur_seq] = ep;
                     ep
                 };
                 self.set_global_pos_gpu(self.ctx.compute_stream, eff_pos)?;
@@ -8196,6 +8244,11 @@ impl Inkling2GpuEngine {
             return Err("decode_round needs split-KV attention and --spec 0".into());
         }
         let mut rows = Vec::with_capacity(b_len * 2);
+        let mut global_rows = if self.basin_kv.is_some() {
+            Vec::with_capacity(b_len * 2)
+        } else {
+            Vec::new()
+        };
         for (i, &s) in seqs.iter().enumerate() {
             if s >= self.n_seqs || seqs[..i].contains(&s) {
                 return Err(format!("decode_round: bad or repeated sequence {s}"));
@@ -8210,6 +8263,10 @@ impl Inkling2GpuEngine {
             }
             rows.push(pos as i32);
             rows.push(s as i32);
+            if let Some(ref bkv) = self.basin_kv {
+                global_rows.push(bkv.borrow().global_eff_pos[s] as i32);
+                global_rows.push(s as i32);
+            }
         }
         self.ctx.bind_current()?;
         unsafe {
@@ -8222,6 +8279,17 @@ impl Inkling2GpuEngine {
                 ),
                 "HtoD(ms_rows)",
             )?;
+            if !global_rows.is_empty() {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        self.d_ms_global_rows.ptr,
+                        global_rows.as_ptr().cast(),
+                        b_len * 8,
+                        self.ctx.compute_stream,
+                    ),
+                    "HtoD(ms_global_rows)",
+                )?;
+            }
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                     self.d_ms_tokens.ptr,
@@ -8281,6 +8349,9 @@ impl Inkling2GpuEngine {
             } else {
                 self.seq_pos[s] += 1;
             }
+            if let Some(ref bkv) = self.basin_kv {
+                bkv.borrow_mut().global_eff_pos[s] += 1;
+            }
         }
         let pos = self.host_pos as i32;
         let mut out_i32 = vec![0i32; b_len];
@@ -8289,6 +8360,17 @@ impl Inkling2GpuEngine {
                 (self.ctx.api.cuMemcpyHtoD_v2)(self.d_pos.ptr, (&pos as *const i32).cast(), 4),
                 "HtoD(pos)",
             )?;
+            if let Some(ref bkv) = self.basin_kv {
+                let gpos = bkv.borrow().global_eff_pos[self.cur_seq] as i32;
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoD_v2)(
+                        self.d_global_pos.ptr,
+                        (&gpos as *const i32).cast(),
+                        4,
+                    ),
+                    "HtoD(global_pos)",
+                )?;
+            }
             check_cu(
                 (self.ctx.api.cuMemcpyDtoH_v2)(
                     out_i32.as_mut_ptr().cast(),
@@ -8310,10 +8392,8 @@ impl Inkling2GpuEngine {
     pub fn verify_round(&mut self, runs: &[(usize, &[u32])]) -> Result<Vec<Vec<u32>>, String> {
         let b_len: usize = runs.iter().map(|r| r.1.len()).sum();
         let max_rows = MAX_MS_ROWS.min(self.prefill.capacity);
-        if self.n_seqs < 2 || runs.is_empty() || b_len > max_rows {
-            return Err(format!(
-                "verify_round: LEANSONIC_SEQS > 1 and 1..={max_rows} rows"
-            ));
+        if runs.is_empty() || b_len > max_rows {
+            return Err(format!("verify_round: 1..={max_rows} rows"));
         }
         if self.attn_split_g == 0 {
             return Err("verify_round needs split-KV attention".into());
@@ -8328,6 +8408,11 @@ impl Inkling2GpuEngine {
             )?);
         }
         let mut rows = Vec::with_capacity(b_len * 2);
+        let mut global_rows = if self.basin_kv.is_some() {
+            Vec::with_capacity(b_len * 2)
+        } else {
+            Vec::new()
+        };
         let mut js = Vec::with_capacity(b_len);
         let mut tokens = Vec::with_capacity(b_len);
         for (i, &(s, toks)) in runs.iter().enumerate() {
@@ -8342,15 +8427,34 @@ impl Inkling2GpuEngine {
             if pos + toks.len() > self.max_ctx {
                 return Err(format!("verify_round: sequence {s} would pass max_ctx"));
             }
+            let gpos = self
+                .basin_kv
+                .as_ref()
+                .map(|bkv| bkv.borrow().global_eff_pos[s]);
             for (j, &t) in toks.iter().enumerate() {
                 rows.push((pos + j) as i32);
                 rows.push(s as i32);
+                if let Some(gp) = gpos {
+                    global_rows.push((gp + j) as i32);
+                    global_rows.push(s as i32);
+                }
                 js.push(j as i32);
                 tokens.push(t);
             }
         }
         self.ctx.bind_current()?;
         unsafe {
+            if !global_rows.is_empty() {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        self.d_ms_global_rows.ptr,
+                        global_rows.as_ptr().cast(),
+                        b_len * 8,
+                        self.ctx.compute_stream,
+                    ),
+                    "HtoD(ms_global_rows)",
+                )?;
+            }
             for (dst, src, bytes, what) in [
                 (
                     self.d_ms_rows.ptr,
@@ -8474,6 +8578,9 @@ impl Inkling2GpuEngine {
             } else {
                 self.seq_pos[s] += k;
             }
+            if let Some(ref bkv) = self.basin_kv {
+                bkv.borrow_mut().global_eff_pos[s] += k;
+            }
         }
         for (&(s, len), &k) in runs.iter().zip(keep) {
             if let Some((d, drafted)) = self.draft_sel[s].pending.take() {
@@ -8526,6 +8633,19 @@ impl Inkling2GpuEngine {
                 (self.ctx.api.cuMemcpyHtoD_v2)(self.d_pos.ptr, (&pos as *const i32).cast(), 4),
                 "HtoD(pos)",
             )?;
+        }
+        if let Some(ref bkv) = self.basin_kv {
+            let gpos = bkv.borrow().global_eff_pos[self.cur_seq] as i32;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoD_v2)(
+                        self.d_global_pos.ptr,
+                        (&gpos as *const i32).cast(),
+                        4,
+                    ),
+                    "HtoD(global_pos)",
+                )?;
+            }
         }
         Ok(())
     }
@@ -8942,7 +9062,8 @@ impl Inkling2GpuEngine {
             self.host_pos -= rewind_n;
             if let Some(ref bkv) = self.basin_kv {
                 let mut b = bkv.borrow_mut();
-                b.global_eff_pos = b.global_eff_pos.saturating_sub(rewind_n);
+                let gp = &mut b.global_eff_pos[self.cur_seq];
+                *gp = gp.saturating_sub(rewind_n);
                 let mut pg = self.d_global_pos.ptr;
                 let mut delta = -(rewind_n as i32);
                 let mut g_args: [*mut c_void; 2] = [
@@ -10504,7 +10625,7 @@ impl Inkling2GpuEngine {
         }
 
         // 5. Batched Q/R/K Clip + V RMSNorm + KV Cache Write (Ring-Hazard-Free via `1088 >= 1024 + 64`!)
-        if !record_seq && l.global && self.basin_kv.is_some() {
+        if !record_seq && self.ms_rows.get() == 0 && l.global && self.basin_kv.is_some() {
             self.basin_kv_prefill_prepare_slot(stream, slot_idx, st, b_len)?;
         }
         {
@@ -10525,7 +10646,11 @@ impl Inkling2GpuEngine {
                 pkc = st.k_at(0);
                 pvc = st.v_at(0);
                 (pks, pvs) = st.kv_scale_ptrs_at(0);
-                ppos = self.ms_rows.get();
+                ppos = if l.global && self.basin_kv.is_some() {
+                    self.d_ms_global_rows.ptr
+                } else {
+                    self.ms_rows.get()
+                };
                 let mut skb = st.seq_kv_bytes as i64;
                 let mut ssf = (st.seq_scale_bytes / 4) as i32;
                 let mut args: [*mut c_void; 15] = [
@@ -10577,14 +10702,14 @@ impl Inkling2GpuEngine {
         }
 
         // 6. Batched GQA Relative-Bias + Sink Attention + In-Register `Q8_64` Epilogue!
-        if !record_seq && l.global && self.basin_kv.is_some() {
+        if !record_seq && self.ms_rows.get() == 0 && l.global && self.basin_kv.is_some() {
             self.basin_kv_prefill_append_slot(stream, slot_idx, st, b_len)?;
         }
         let mut attn_done = false;
         if !record_seq && self.tc_attn && self.tc_rows(b_len) {
             let total_kv = if l.global {
                 if let Some(ref bkv) = self.basin_kv {
-                    bkv.borrow().global_eff_pos + b_len
+                    bkv.borrow().global_eff_pos[self.cur_seq] + b_len
                 } else {
                     self.host_pos + b_len
                 }
@@ -13444,7 +13569,7 @@ impl Inkling2GpuEngine {
                 (&mut delta as *mut _) as *mut c_void,
             ];
             self.launch(stream, self.fns.inc_pos_by, (1, 1), 32, &mut g_args)?;
-            bkv.borrow_mut().global_eff_pos += b_len;
+            bkv.borrow_mut().global_eff_pos[self.cur_seq] += b_len;
         }
         Ok(())
     }
@@ -13491,6 +13616,7 @@ impl Inkling2GpuEngine {
         let Some(b_idx) = b.slot_to_basin[s_idx] else {
             return Ok(());
         };
+        let store_idx = self.cur_seq * b.n_global + b_idx;
         let need_materialize = self.host_pos > b.cfg.working_set;
         // Read trailing `min(b_len, 32)` queries from `qrgs` so the question tokens (not just
         // the trailing delimiter token) drive `SphereIndex` sparse block selection.
@@ -13500,7 +13626,7 @@ impl Inkling2GpuEngine {
         let gqa = N_HEAD / N_KV;
         let inv_norm = 1.0f32 / ((q_rows * gqa) as f32);
         let b_ref = &mut *b;
-        for q_head in b_ref.last_q_per_kv_head[b_idx].iter_mut().take(N_KV) {
+        for q_head in b_ref.last_q_per_kv_head[store_idx].iter_mut().take(N_KV) {
             q_head.fill(0.0);
         }
         for r in 0..q_rows {
@@ -13519,7 +13645,7 @@ impl Inkling2GpuEngine {
             for h in 0..N_KV {
                 for g in 0..gqa {
                     let src = &b_ref.q_stage[(h * gqa + g) * HD..(h * gqa + g + 1) * HD];
-                    for (dst, &v) in b_ref.last_q_per_kv_head[b_idx][h]
+                    for (dst, &v) in b_ref.last_q_per_kv_head[store_idx][h]
                         .iter_mut()
                         .zip(src.iter())
                     {
@@ -13531,13 +13657,13 @@ impl Inkling2GpuEngine {
         if !need_materialize {
             return Ok(());
         }
-        let total_toks = b_ref.stores[b_idx].total_tokens;
-        b_ref.stores[b_idx].select_top_k_blocks(
-            &b_ref.last_q_per_kv_head[b_idx],
+        let total_toks = b_ref.stores[store_idx].total_tokens;
+        b_ref.stores[store_idx].select_top_k_blocks(
+            &b_ref.last_q_per_kv_head[store_idx],
             total_toks,
             &mut b_ref.sel_blocks,
         );
-        let eff_len = b_ref.stores[b_idx].materialize_working_set_f16(
+        let eff_len = b_ref.stores[store_idx].materialize_working_set_f16(
             &b_ref.sel_blocks,
             total_toks,
             &mut b_ref.stage_k,
@@ -13584,9 +13710,10 @@ impl Inkling2GpuEngine {
         let Some(b_idx) = b.slot_to_basin[s_idx] else {
             return Ok(());
         };
+        let store_idx = self.cur_seq * b.n_global + b_idx;
         self.ctx.sync_compute()?;
         let row_bytes = N_KV * HD * size_of::<u16>();
-        let off_bytes = (b.global_eff_pos * row_bytes) as u64;
+        let off_bytes = (b.global_eff_pos[self.cur_seq] * row_bytes) as u64;
         let copy_bytes = b_len * row_bytes;
         let n_elems = b_len * N_KV * HD;
         unsafe {
@@ -13608,7 +13735,7 @@ impl Inkling2GpuEngine {
             )?;
         }
         let b_ref = &mut *b;
-        b_ref.stores[b_idx].append_f16_rows(
+        b_ref.stores[store_idx].append_f16_rows(
             &b_ref.stage_k[..n_elems],
             &b_ref.stage_v[..n_elems],
             b_len,
@@ -13627,18 +13754,20 @@ impl Inkling2GpuEngine {
             return Ok(());
         }
         let b_ref = &mut *b;
+        let seq_base = self.cur_seq * b_ref.n_global;
         let mut final_eff = b_ref.cfg.working_set;
         for (s_idx, st) in self.slots.iter().enumerate() {
             let Some(b_idx) = b_ref.slot_to_basin[s_idx] else {
                 continue;
             };
-            let total_toks = b_ref.stores[b_idx].total_tokens;
-            b_ref.stores[b_idx].select_top_k_blocks(
-                &b_ref.last_q_per_kv_head[b_idx],
+            let store_idx = seq_base + b_idx;
+            let total_toks = b_ref.stores[store_idx].total_tokens;
+            b_ref.stores[store_idx].select_top_k_blocks(
+                &b_ref.last_q_per_kv_head[store_idx],
                 total_toks,
                 &mut b_ref.sel_blocks,
             );
-            let eff_len = b_ref.stores[b_idx].materialize_working_set_f16(
+            let eff_len = b_ref.stores[store_idx].materialize_working_set_f16(
                 &b_ref.sel_blocks,
                 total_toks,
                 &mut b_ref.stage_k,
@@ -13667,7 +13796,7 @@ impl Inkling2GpuEngine {
                 )?;
             }
         }
-        b_ref.global_eff_pos = final_eff;
+        b_ref.global_eff_pos[self.cur_seq] = final_eff;
         drop(b);
         self.set_global_pos_gpu(self.ctx.compute_stream, final_eff)?;
         self.ctx.sync_compute()
