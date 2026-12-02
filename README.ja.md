@@ -314,6 +314,7 @@ python3 ci/check_lean_axioms.py
 
 | リリース | 日時 (UTC) | 一行サマリー | レポート / ノート |
 | :--- | :---: | :--- | :---: |
+| **`v1.13.0`** | `2026-12-02` | 両モデル 2K Decode 単独首位（Qwen3.8-FN `432.2 tok/s`・公式 Inkling-2-Mini `676.8 tok/s`、`verify_tc16` 単一スイープ FP16 TC GQA）＆ Qwen3.8 16K Prefill `+51.8%`（`7,591.7 tok/s`） | [JA](./docs/releases/v1.13.0_report.ja.md) / [EN](./docs/releases/v1.13.0_report.md) |
 | **`v1.12.0`** | `2026-12-02` | 競合比較 `nsys` 突破：`B<=9` 単一パス BF16 TC 検証（Qwen3.8 `363.8 tok/s`、Strata 撃破）・`33`-stride 無競合 FLIST CSR（Inkling-2 `481.9 tok/s`）＆高速 MTP QSA | [JA](./docs/releases/v1.12.0_report.ja.md) / [EN](./docs/releases/v1.12.0_report.md) |
 | **`v1.11.0`** | `2026-12-01` | `Inkling-2-Mini` DFlash 2 `208.4 tok/s`（`+74%`）＆ `Z24` 16K 投機 Prefill `6,888 tok/s`（`-170 MiB` VRAM） | [Release](https://github.com/tjm8874/LeanSonic/releases/tag/v1.11.0) |
 | **`v1.10.0`** | `2026-12-01` | Blackwell 総仕上げ：BF16 TC `B<=8` 検証（Qwen3.8 `311 tok/s`）、2-group FLIST Prefill ＆ MTP MXFP8 暖機 | [Release](https://github.com/tjm8874/LeanSonic/releases/tag/v1.10.0) |

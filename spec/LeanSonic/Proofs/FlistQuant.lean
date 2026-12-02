@@ -383,4 +383,59 @@ theorem q38_hc_b9_single_wave_smem_bounds :
     (9 + 8) / 9 = 1 := by
   decide
 
+/-- **Predecoded Active-Expert `M128 × N128` `INT8` TC Prefill & Dead-Scratch `sorted_x` Bounds (Issue #418, v1.13.0)**:
+    1. `flist_q38_unpack_active_i8` (`Block = 128`, `17,152 B` SMEM -> `3 CTAs/SM` inside `64 KiB` carveout)
+       decodes active experts once per chunk into conflict-free `s_W[128][33]` (`(lane * 33) % 32` bijection)
+       and writes `128 B` coalesced warp lines into a reusable `1.5625 GiB` `d_w_i8` buffer (`512 * 1280 * 2560`).
+    2. `flist_q38_predecoded_grouped_tc_i8` (`M128 × N128 × K128`, `Block = 512` = `16` warps/CTA, 2-Stage 1-Sync
+       `cp.async.cg` + `ldmatrix.x4`) uses `76,288 B ≤ 99 KiB` dynamic SMEM with `36`-dword padded `s_W[2][128][9]`
+       and `s_X[2][128][9]`, while `flist_q38_gather_sorted_x_i8` aliases contiguous `sorted_x_q` + `sorted_x_sc`
+       strictly inside dead `d_down_out` (`w13`) and dead `d_gu_out` (`w2`) with `0 B` extra VRAM. -/
+theorem flist_q38_predecoded_3stage_and_unpack_bounds :
+    let unpackSmem := 256 + 128 * 33 * 4
+    let tc2Stage128Smem := 2 * 128 * 9 * 16 + 2 * 128 * 9 * 16 + 2 * 128 * 4 + 2 * 128 * 4 + 128 * 4
+    let w13ScratchBytes := 512 * 1280 * 2560
+    let maxPairs := 16384 * 10
+    unpackSmem = 17152 ∧ 3 * (unpackSmem + 1024) ≤ 64 * 1024 ∧
+    tc2Stage128Smem = 76288 ∧ tc2Stage128Smem + 1024 ≤ 100 * 1024 ∧
+    w13ScratchBytes = 1677721600 ∧
+    maxPairs * 2560 + 128 + maxPairs * 20 * 4 ≤ maxPairs * 2560 * 4 ∧
+    maxPairs * 640 + 128 + maxPairs * 5 * 4 ≤ maxPairs * 1280 * 4 ∧
+    (((List.range 32).map (fun lane => (lane * 33) % 32)).Nodup) := by
+  decide
+
+/-- **High-Occupancy `B <= 16` `q38_q4_gemm_b8_tc_bf16` (`2 CTAs/SM`), `q38_hc_down_inj_10k_b9` (`2 CTAs/SM`) & `q38_bf16_router_512_b9` (`3 CTAs/SM`) `64 KiB` L1 Bounds (Issue #419, v1.13.0)**:
+    1. `q38_q4_gemm_b8_tc_bf16` (`Block = 256`, `M = 32 × N = 16`) stages `16` tokens (`s_x[16][16][16]` + `s_xsum[16][16]` +
+       `s_red[4][32][17]` = `26,144 B` SMEM), fitting `2` resident CTAs/SM (`54,336 ≤ 65,536 B`) inside default `64 KiB` carveout
+       and verifying `W = 15` (`B = 16`) SuffixDrafter windows in a single dense weight pass.
+    2. `q38_hc_down_inj_10k_b9` (`Block = 256`, `8` rows/CTA, `5` tokens/tile) stages `smem_x[5][9][33]` (`23,760 B` SMEM),
+       fitting `2` resident CTAs/SM (`16` warps/SM, `49,568 ≤ 65,536 B`) inside default `64 KiB` carveout.
+    3. `q38_bf16_router_512_b9` (`Block = 256`, `8` rows/CTA, `ptxas -v`: `REG:62`, `STACK:0`) stages `smem_x9[9][144]`
+       (`20,736 B` SMEM), fitting `3` resident CTAs/SM (`24` warps/SM, `65,280 ≤ 65,536 B`). -/
+theorem q38_hc_down_and_router_b9_64k_l1_bounds :
+    let q4TcB16Smem := 32 + 16 * 16 * 16 * 4 + 16 * 16 * 4 + 4 * 32 * 17 * 4
+    let hcSmem      := 5 * 9 * 33 * 16
+    let routerSmem  := 9 * 144 * 16
+    q4TcB16Smem = 26144 ∧ 2 * (q4TcB16Smem + 1024) ≤ 64 * 1024 ∧
+    hcSmem = 23760 ∧ 2 * (hcSmem + 1024) ≤ 64 * 1024 ∧
+    routerSmem = 20736 ∧ 3 * (routerSmem + 1024) ≤ 64 * 1024 ∧
+    3 * 256 * 62 ≤ 65536 ∧
+    41 * ((9 + 4) / 5) = 82 ∧ 82 ≤ 108 := by
+  decide
+
+/-- **`Inkling-2-Mini` `W = 16` Speculative Verify & Tail-Only `DFlash 2` `16K` Context Window Bound (Issue #420, v1.13.0)**:
+    1. Expanding `MAX_SPEC_TOKENS` from `8` to `16` (`CONV_SEQ_STEPS = 3 + 16 = 19`) fits inside `CERT_HEAD_MAX_M = 16`
+       and a single `M = 16` Blackwell Tensor Core tile (`16 ≤ 16`), doubling max context-copy speculative tokens/step (`8 → 16`).
+    2. Skipping `DFlash 2` context commits outside the final `DF2_WINDOW = 2,048` prompt tokens cuts `16K` prefill
+       drafter rows from `16,384` to `2,048` (`8×` reduction, preserving exact `2,048`-token sliding-window state). -/
+theorem inkling2_w16_spec_and_df2_tail_window_bounds :
+    let maxSpecTokens := 16
+    let convSeqSteps  := 3 + maxSpecTokens
+    let df2Window     := 2048
+    maxSpecTokens ≤ 16 ∧
+    convSeqSteps = 19 ∧
+    16384 / df2Window = 8 ∧
+    16384 - (16384 - df2Window) = df2Window := by
+  decide
+
 end LeanSonic.Proofs

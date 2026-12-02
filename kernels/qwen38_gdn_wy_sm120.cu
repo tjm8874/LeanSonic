@@ -3896,82 +3896,93 @@ __device__ __forceinline__ void gr_rs_pack(
     const int tid = threadIdx.x; // 0..319
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
-    const int stream = blockIdx.x;
     const size_t t = static_cast<size_t>(blockIdx.y);
-    const size_t base = (t * 4u + static_cast<size_t>(stream)) * 640u;
+    const int s_begin = (gridDim.x == 1) ? 0 : static_cast<int>(blockIdx.x);
+    const int s_end = (gridDim.x == 1) ? 4 : (s_begin + 1);
 
     pdl_wait();
-    float4 x0 = hc4[base + tid];
-    float4 x1 = hc4[base + tid + 320];
+    float4 b0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 b1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if constexpr (Write) {
-        const float factor = 2.0f * ptx_sigmoid(inj4[t * 4u + static_cast<size_t>(stream)] * 0.25f);
-        const float4 b0 = branch4[t * 640u + tid];
-        const float4 b1 = branch4[t * 640u + tid + 320];
-        x0 = make_float4(
-            x0.x + b0.x * factor, x0.y + b0.y * factor, x0.z + b0.z * factor, x0.w + b0.w * factor);
-        x1 = make_float4(
-            x1.x + b1.x * factor, x1.y + b1.y * factor, x1.z + b1.z * factor, x1.w + b1.w * factor);
-        hc4[base + tid] = x0;
-        hc4[base + tid + 320] = x1;
+        b0 = branch4[t * 640u + tid];
+        b1 = branch4[t * 640u + tid + 320];
     }
 
-    float sq = ((x0.x * x0.x + x0.y * x0.y) + (x0.z * x0.z + x0.w * x0.w))
-             + ((x1.x * x1.x + x1.y * x1.y) + (x1.z * x1.z + x1.w * x1.w));
-    sq = warp_sum(sq);
-    if (lane == 0) {
-        smem_wsq[warp_id] = sq;
-    }
-    __syncthreads();
-
-    if (warp_id == 0) {
-        float tot = warp_sum((lane < 10) ? smem_wsq[lane] : 0.0f);
-        if (lane == 0) {
-            float inv = ptx_rsqrt(tot * (1.0f / 2560.0f) + 1e-6f);
-            smem_inv = inv;
-            rs[t * 4u + static_cast<size_t>(stream)] = inv;
+    for (int stream = s_begin; stream < s_end; ++stream) {
+        const size_t base = (t * 4u + static_cast<size_t>(stream)) * 640u;
+        float4 x0 = hc4[base + tid];
+        float4 x1 = hc4[base + tid + 320];
+        if constexpr (Write) {
+            const float factor = 2.0f * ptx_sigmoid(inj4[t * 4u + static_cast<size_t>(stream)] * 0.25f);
+            x0 = make_float4(
+                x0.x + b0.x * factor, x0.y + b0.y * factor, x0.z + b0.z * factor, x0.w + b0.w * factor);
+            x1 = make_float4(
+                x1.x + b1.x * factor, x1.y + b1.y * factor, x1.z + b1.z * factor, x1.w + b1.w * factor);
+            hc4[base + tid] = x0;
+            hc4[base + tid + 320] = x1;
         }
-    }
-    if (packed_hc != nullptr) {
+
+        float sq = ((x0.x * x0.x + x0.y * x0.y) + (x0.z * x0.z + x0.w * x0.w))
+                 + ((x1.x * x1.x + x1.y * x1.y) + (x1.z * x1.z + x1.w * x1.w));
+        sq = warp_sum(sq);
+        if (lane == 0) {
+            smem_wsq[warp_id] = sq;
+        }
         __syncthreads();
-        const float inv = smem_inv;
-        const size_t g_base = static_cast<size_t>(stream) * 640u;
-        const float4 g0 = gamma4[g_base + tid];
-        const float4 g1 = gamma4[g_base + tid + 320];
-        const float4 y0 = make_float4(
-            x0.x * inv * g0.x, x0.y * inv * g0.y, x0.z * inv * g0.z, x0.w * inv * g0.w);
-        const float4 y1 = make_float4(
-            x1.x * inv * g1.x, x1.y * inv * g1.y, x1.z * inv * g1.z, x1.w * inv * g1.w);
-        packed_hc[base + tid] = make_uint2(
-            q38_prefill::half_pair(y0.x, y0.y),
-            q38_prefill::half_pair(y0.z, y0.w));
-        packed_hc[base + tid + 320] = make_uint2(
-            q38_prefill::half_pair(y1.x, y1.y),
-            q38_prefill::half_pair(y1.z, y1.w));
-        if (hc_i8_u32 != nullptr) {
-            auto quant_half = [&](float4 v, size_t elem4_off, int g64_loc) {
-                float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-                const float sx = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
-                const float inv_s = (amax > 0.0f) ? (127.0f * ptx_rcp_f32(amax)) : 0.0f;
-                const int q0 = clamp_i8_sym(__float2int_rn(v.x * inv_s));
-                const int q1 = clamp_i8_sym(__float2int_rn(v.y * inv_s));
-                const int q2 = clamp_i8_sym(__float2int_rn(v.z * inv_s));
-                const int q3 = clamp_i8_sym(__float2int_rn(v.w * inv_s));
-                hc_i8_u32[elem4_off] =
-                    (static_cast<uint32_t>(q0) & 0xFFu)
-                    | ((static_cast<uint32_t>(q1) & 0xFFu) << 8)
-                    | ((static_cast<uint32_t>(q2) & 0xFFu) << 16)
-                    | ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
-                if ((lane & 15) == 0) {
-                    const size_t g64 = static_cast<size_t>(stream * 40 + g64_loc);
-                    hc_sc[g64 * static_cast<size_t>(hc_sc_stride) + t] = sx;
-                }
-            };
-            quant_half(y0, base + tid, tid >> 4);
-            quant_half(y1, base + tid + 320, 20 + (tid >> 4));
+
+        if (warp_id == 0) {
+            float tot = warp_sum((lane < 10) ? smem_wsq[lane] : 0.0f);
+            if (lane == 0) {
+                float inv = ptx_rsqrt(tot * (1.0f / 2560.0f) + 1e-6f);
+                smem_inv = inv;
+                rs[t * 4u + static_cast<size_t>(stream)] = inv;
+            }
+        }
+        if (packed_hc != nullptr) {
+            __syncthreads();
+            const float inv = smem_inv;
+            const size_t g_base = static_cast<size_t>(stream) * 640u;
+            const float4 g0 = gamma4[g_base + tid];
+            const float4 g1 = gamma4[g_base + tid + 320];
+            const float4 y0 = make_float4(
+                x0.x * inv * g0.x, x0.y * inv * g0.y, x0.z * inv * g0.z, x0.w * inv * g0.w);
+            const float4 y1 = make_float4(
+                x1.x * inv * g1.x, x1.y * inv * g1.y, x1.z * inv * g1.z, x1.w * inv * g1.w);
+            packed_hc[base + tid] = make_uint2(
+                q38_prefill::half_pair(y0.x, y0.y),
+                q38_prefill::half_pair(y0.z, y0.w));
+            packed_hc[base + tid + 320] = make_uint2(
+                q38_prefill::half_pair(y1.x, y1.y),
+                q38_prefill::half_pair(y1.z, y1.w));
+            if (hc_i8_u32 != nullptr) {
+                auto quant_half = [&](float4 v, size_t elem4_off, int g64_loc) {
+                    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                    const float sx = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+                    const float inv_s = (amax > 0.0f) ? (127.0f * ptx_rcp_f32(amax)) : 0.0f;
+                    const int q0 = clamp_i8_sym(__float2int_rn(v.x * inv_s));
+                    const int q1 = clamp_i8_sym(__float2int_rn(v.y * inv_s));
+                    const int q2 = clamp_i8_sym(__float2int_rn(v.z * inv_s));
+                    const int q3 = clamp_i8_sym(__float2int_rn(v.w * inv_s));
+                    hc_i8_u32[elem4_off] =
+                        (static_cast<uint32_t>(q0) & 0xFFu)
+                        | ((static_cast<uint32_t>(q1) & 0xFFu) << 8)
+                        | ((static_cast<uint32_t>(q2) & 0xFFu) << 16)
+                        | ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+                    if ((lane & 15) == 0) {
+                        const size_t g64 = static_cast<size_t>(stream * 40 + g64_loc);
+                        hc_sc[g64 * static_cast<size_t>(hc_sc_stride) + t] = sx;
+                    }
+                };
+                quant_half(y0, base + tid, tid >> 4);
+                quant_half(y1, base + tid + 320, 20 + (tid >> 4));
+            }
+        }
+        if (stream + 1 < s_end) {
+            __syncthreads();
         }
     }
     pdl_trigger();
