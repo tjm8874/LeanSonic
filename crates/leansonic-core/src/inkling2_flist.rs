@@ -1414,10 +1414,10 @@ mod tests {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
                     fns.q38_gather_sorted_x_i8,
-                    n_pairs as u32,
+                    n_pairs.div_ceil(4) as u32,
                     1,
                     1,
-                    160,
+                    128,
                     1,
                     1,
                     0,
