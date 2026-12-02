@@ -229,8 +229,12 @@ struct Fns {
     argmax: CUfunction,
     /// `q38_mtp_argmax_conf` (#306): argmax plus top-1 probability; absent in older cubins.
     argmax_conf: Option<CUfunction>,
-    /// Batched prompt warm-up (#306); `None` in older cubins (per-row warm-up then).
+    /// Batched prompt warm-up & verify extend (#306, #413); `None` in older cubins.
     rows: Option<RowFns>,
+    /// Blackwell BF16 Tensor Core `B <= 9` Q4 GEMM (#411, #413).
+    q4_tc_bf16: Option<CUfunction>,
+    /// Fast radix Top-512 + `12:1` GQA `66`-split sparse QSA attention (#413).
+    qsa_fast: Option<MtpQsaFast>,
     /// Compact draft vocabulary head (#306 Step 2): `(q38_mtp_q4_gemv_rows,
     /// q38_mtp_argmax_conf_rows)`; `None` in older cubins.
     compact: Option<(CUfunction, CUfunction)>,
@@ -238,14 +242,44 @@ struct Fns {
     add_bcast4: CUfunction,
 }
 
+#[derive(Clone, Copy)]
+struct MtpQsaFast {
+    score_graph: CUfunction,
+    select_compact: CUfunction,
+    attn_split_i8: CUfunction,
+    attn_reduce: CUfunction,
+}
+
+const MTP_QSA_SPLITS: usize = 66;
+
+struct MtpQsaScratch {
+    sel_blocks: DeviceBuf,
+    part_m: DeviceBuf,
+    part_l: DeviceBuf,
+    part_o: DeviceBuf,
+}
+
+impl MtpQsaScratch {
+    fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        Ok(Self {
+            sel_blocks: DeviceBuf::alloc_zeroed(ctx, 512 * 4)?,
+            part_m: DeviceBuf::alloc_zeroed(ctx, 24 * MTP_QSA_SPLITS * 4)?,
+            part_l: DeviceBuf::alloc_zeroed(ctx, 24 * MTP_QSA_SPLITS * 4)?,
+            part_o: DeviceBuf::alloc_zeroed(ctx, 24 * MTP_QSA_SPLITS * 256 * 4)?,
+        })
+    }
+}
+
 /// Kernels of the batched MTP KV warm-up ([`Qwen38MtpDrafter::step_kv_only_rows`]).
 #[derive(Clone, Copy)]
 struct RowFns {
     embed: CUfunction,
     gemm: CUfunction,
+    gemm_tc: Option<CUfunction>,
     hc_norm4: CUfunction,
     hc_down_b4: CUfunction,
     hc_up_b8: CUfunction,
+    hc_up_b9: Option<CUfunction>,
     qsa_prep: CUfunction,
     qsa_blocks: CUfunction,
     rmsnorm: CUfunction,
@@ -714,6 +748,8 @@ pub struct Qwen38MtpDrafter {
     compact: Option<CompactHead>,
     /// Compact drafts redone with the full head (low confidence).
     pub compact_fallbacks: usize,
+    /// Fast radix-sparse Split-KV scratch (#413).
+    qsa_fast_scratch: Option<MtpQsaScratch>,
     // Input fusion.
     norm_emb: DeviceBuf,
     norm_hid: DeviceBuf,
@@ -851,11 +887,14 @@ impl Qwen38MtpDrafter {
         vram_reserve: usize,
     ) -> Result<Self, String> {
         ctx.bind_current()?;
+        let q38_src = crate::qwen38_gpu::prefill::inline_cuda(include_str!(
+            "../../../kernels/qwen38_sm120.cu"
+        ));
         let q38 = load_module(
             ctx,
             "LEANSONIC_QWEN38_CUBIN_PATH",
             "qwen38_sm120a.cubin",
-            include_str!("../../../kernels/qwen38_sm120.cu"),
+            &q38_src,
         )?;
         let mtp = load_module(
             ctx,
@@ -863,6 +902,16 @@ impl Qwen38MtpDrafter {
             "qwen38_mtp_sm120a.cubin",
             include_str!("../../../kernels/qwen38_mtp_sm120.cu"),
         )?;
+        let q4_tc_bf16 = get(ctx, q38, "q38_q4_gemm_b8_tc_bf16").ok();
+        let qsa_fast = (|| -> Result<MtpQsaFast, String> {
+            Ok(MtpQsaFast {
+                score_graph: get(ctx, q38, "q38_qsa_score_blocks_graph")?,
+                select_compact: get(ctx, q38, "q38_qsa_select_top512_compact")?,
+                attn_split_i8: get(ctx, q38, "q38_qsa_attn_split_i8")?,
+                attn_reduce: get(ctx, q38, "q38_qsa_attn_reduce")?,
+            })
+        })()
+        .ok();
         let fns = Fns {
             embed: get(ctx, q38, "q38_embed_init_hc4")?,
             embed_q8: get(ctx, q38, "q38_embed_q8_hc4").ok(),
@@ -888,13 +937,17 @@ impl Qwen38MtpDrafter {
             rmsnorm: get(ctx, mtp, "q38_mtp_rmsnorm")?,
             add_bcast4: get(ctx, mtp, "q38_mtp_add_bcast4")?,
             argmax_conf: get(ctx, mtp, "q38_mtp_argmax_conf").ok(),
+            q4_tc_bf16,
+            qsa_fast,
             rows: (|| -> Result<RowFns, String> {
                 Ok(RowFns {
                     embed: get(ctx, q38, "q38_embed_init_hc4_batch")?,
                     gemm: get(ctx, q38, "q38_q4_gemm_b8")?,
+                    gemm_tc: q4_tc_bf16,
                     hc_norm4: get(ctx, q38, "q38_hc_norm4_batch")?,
                     hc_down_b4: get(ctx, q38, "q38_hc_down_inj_10k_b4")?,
                     hc_up_b8: get(ctx, q38, "q38_hc_up_mix4_b8")?,
+                    hc_up_b9: get(ctx, q38, "q38_hc_up_mix4_b9").ok(),
                     qsa_prep: get(ctx, q38, "q38_qsa_prep_batch")?,
                     qsa_blocks: get(ctx, q38, "q38_qsa_build_blocks_batch")?,
                     rmsnorm: get(ctx, mtp, "q38_mtp_rmsnorm_rows")?,
@@ -1057,6 +1110,11 @@ impl Qwen38MtpDrafter {
         let inv_f: Vec<u8> = (0..32)
             .flat_map(|i| (10_000_000.0_f64.powf(-(2.0 * (i as f64)) / 64.0) as f32).to_le_bytes())
             .collect();
+        let qsa_fast_scratch = if fns.qsa_fast.is_some() {
+            MtpQsaScratch::alloc(ctx).ok()
+        } else {
+            None
+        };
         Ok(Self {
             norm_emb: f32_norm(
                 ctx,
@@ -1157,6 +1215,7 @@ impl Qwen38MtpDrafter {
             expert_cache: None,
             compact: None,
             compact_fallbacks: 0,
+            qsa_fast_scratch,
         })
         .and_then(|mut m: Self| {
             // A pinned Z24 slab is in record layout: the MoE kernels need the pointer table.
@@ -1463,12 +1522,19 @@ impl Qwen38MtpDrafter {
         self.step_impl(hc_hidden, next_tok, embed, lm_head, false)
     }
 
-    /// Frees the batched warm-up scratch (`~19 MiB`) after a prompt, leaving the VRAM to the
-    /// verify checkpoints (#306); the next prompt allocates it again.
+    /// Shrinks the wide prompt warm-up scratch (`~19.5 MiB`) down to a compact `9`-row decode
+    /// verify-extend scratch (`~2.6 MiB`, #413) so accepted multi-token verify windows (`2..=9`
+    /// rows) batch `step_kv_only` in a single Tensor Core pass instead of up to `9` serial GEMVs.
     pub fn release_warm_scratch(&mut self) -> Result<(), String> {
-        if self.rows_scratch.is_some() {
-            self.ctx.sync_compute()?;
-            self.rows_scratch = None;
+        use crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH;
+        if let Some(cur) = &self.rows_scratch {
+            if cur.cap_rows > Q38_MAX_VERIFY_BATCH {
+                self.ctx.sync_compute()?;
+                self.rows_scratch = None;
+                self.rows_scratch = RowScratch::alloc_rows(&self.ctx, Q38_MAX_VERIFY_BATCH).ok();
+            }
+        } else if self.fns.rows.is_some() {
+            self.rows_scratch = RowScratch::alloc_rows(&self.ctx, Q38_MAX_VERIFY_BATCH).ok();
         }
         Ok(())
     }
@@ -1481,7 +1547,13 @@ impl Qwen38MtpDrafter {
     /// Pre-allocate batched warm-up scratch (`<= 19.5 MiB`) before wide prefill workspace
     /// allocation so `step_kv_only_rows` never falls back to token-by-token serial warm-up.
     pub fn reserve_warm_scratch(&mut self) {
-        if self.rows_scratch.is_none() && self.fns.rows.is_some() {
+        let needs_wide = self
+            .rows_scratch
+            .as_ref()
+            .is_none_or(|s| s.cap_rows < MTP_WARM_ROWS);
+        if needs_wide && self.fns.rows.is_some() {
+            let _ = self.ctx.sync_compute();
+            self.rows_scratch = None;
             if let Ok(b) = RowScratch::alloc(&self.ctx) {
                 self.rows_scratch = Some(b);
             }
@@ -1617,6 +1689,16 @@ impl Qwen38MtpDrafter {
             }
             let (mut w, mut sc, mut bi, mut px, mut py) = (m.w, m.sc, m.bi, x, y);
             let (mut r, mut cl, mut bcount, mut md) = (m.rows, m.cols, bc as i32, 0i32);
+            if let Some(f_tc) = f.gemm_tc.filter(|_| bc >= 3 && (m.cols & 31) == 0) {
+                return me.launch(
+                    s,
+                    f_tc,
+                    ((m.rows as u32).div_ceil(32), (bc as u32).div_ceil(9)),
+                    256,
+                    &mut kargs![w, sc, bi, px, py, r, cl, bcount, md],
+                    "q38_q4_gemm_b8_tc_bf16(mtp warm)",
+                );
+            }
             me.launch(
                 s,
                 f.gemm,
@@ -1712,14 +1794,25 @@ impl Qwen38MtpDrafter {
         )?;
         let (mut uw, mut usc, mut ubi, mut mixed) =
             (hcp.up.w.ptr, hcp.up.sc.ptr, hcp.up.bi.ptr, b.mixed.ptr);
-        self.launch(
-            s,
-            f.hc_up_b8,
-            (320, rows.div_ceil(8)),
-            256,
-            &mut kargs![uw, usc, ubi, low, nrm, mixed, bc],
-            "q38_hc_up_mix4_b8(mtp warm)",
-        )?;
+        if let Some(f_up9) = f.hc_up_b9 {
+            self.launch(
+                s,
+                f_up9,
+                (320, rows.div_ceil(9)),
+                256,
+                &mut kargs![uw, usc, ubi, low, nrm, mixed, bc],
+                "q38_hc_up_mix4_b9(mtp warm)",
+            )?;
+        } else {
+            self.launch(
+                s,
+                f.hc_up_b8,
+                (320, rows.div_ceil(8)),
+                256,
+                &mut kargs![uw, usc, ubi, low, nrm, mixed, bc],
+                "q38_hc_up_mix4_b8(mtp warm)",
+            )?;
+        }
         gemm(self, self.qkv_idx.r(), b.mixed.ptr, b.proj.ptr, n)?;
         let (mut qp, mut qn, mut kn, mut iqn, mut invf, mut pp) = (
             b.proj.ptr,
@@ -1855,15 +1948,30 @@ impl Qwen38MtpDrafter {
             &mut kargs![x, w, n, out],
             "q38_mtp_rmsnorm(hid)",
         )?;
-        for st in 0..Q38_HC {
-            let off = (st * Q38_D * 4) as u64;
-            self.q4(
+        if let Some(f_tc) = self.fns.q4_tc_bf16 {
+            let fc = self.fc_hid.r();
+            let (mut w, mut sc, mut bi, mut px, mut py) =
+                (fc.w, fc.sc, fc.bi, self.d_h.ptr, self.d_hc.ptr);
+            let (mut r, mut cl, mut bc, mut md) = (fc.rows, fc.cols, Q38_HC as i32, 0i32);
+            self.launch(
                 s,
-                self.fc_hid.r(),
-                self.d_h.ptr + off,
-                self.d_hc.ptr + off,
-                0,
+                f_tc,
+                ((fc.rows as u32).div_ceil(32), 1),
+                256,
+                &mut kargs![w, sc, bi, px, py, r, cl, bc, md],
+                "q38_q4_gemm_b8_tc_bf16(mtp fc_hid)",
             )?;
+        } else {
+            for st in 0..Q38_HC {
+                let off = (st * Q38_D * 4) as u64;
+                self.q4(
+                    s,
+                    self.fc_hid.r(),
+                    self.d_h.ptr + off,
+                    self.d_hc.ptr + off,
+                    0,
+                )?;
+            }
         }
         let (mut hc, mut e) = (self.d_hc.ptr, self.d_e_proj.ptr);
         self.launch(
@@ -1914,36 +2022,82 @@ impl Qwen38MtpDrafter {
             self.pos += 1;
             return Ok(u32::MAX);
         }
-        let n_blocks = ((self.pos + 1) / 4) as i32;
-        let mut use_mask: i32 = i32::from(n_blocks > 512);
-        if use_mask == 1 {
-            let (mut nb, mut sc, mut mk) = (n_blocks, self.d_scores.ptr, self.d_mask.ptr);
+        if let (Some(qf), Some(qs)) = (self.fns.qsa_fast, self.qsa_fast_scratch.as_ref()) {
+            let (mut sc_buf, mut sel_buf) = (self.d_scores.ptr, qs.sel_blocks.ptr);
+            let mut zero_stride: i32 = 0;
+            if ((self.pos + 1) >> 2) > 512 {
+                self.launch(
+                    s,
+                    qf.score_graph,
+                    (110, 1),
+                    256,
+                    &mut kargs![iq, ibk, pp, zero_stride, sc_buf],
+                    "q38_qsa_score_blocks_graph(mtp)",
+                )?;
+            }
             self.launch(
                 s,
-                self.fns.qsa_score,
-                ((n_blocks as u32).div_ceil(8), 1),
-                256,
-                &mut kargs![iq, ibk, nb, sc],
-                "q38_qsa_score_blocks",
-            )?;
-            self.launch(
-                s,
-                self.fns.qsa_select,
+                qf.select_compact,
                 (1, 1),
                 256,
-                &mut kargs![sc, nb, mk],
-                "q38_qsa_select_top512",
+                &mut kargs![sc_buf, pp, sel_buf],
+                "q38_qsa_select_top512_compact(mtp)",
+            )?;
+            let (mut pm, mut pl, mut po, mut ao) = (
+                qs.part_m.ptr,
+                qs.part_l.ptr,
+                qs.part_o.ptr,
+                self.d_attn_out.ptr,
+            );
+            let (mut ks_p, mut vs_p, mut is_i8) = (0u64, 0u64, 0i32);
+            self.launch(
+                s,
+                qf.attn_split_i8,
+                (2, MTP_QSA_SPLITS as u32),
+                128,
+                &mut kargs![qr, kc, ks_p, vc, vs_p, sel_buf, pp, is_i8, pm, pl, po],
+                "q38_qsa_attn_split_i8(mtp)",
+            )?;
+            self.launch(
+                s,
+                qf.attn_reduce,
+                (24, 1),
+                256,
+                &mut kargs![pm, pl, po, qg, ao],
+                "q38_qsa_attn_reduce(mtp)",
+            )?;
+        } else {
+            let n_blocks = ((self.pos + 1) / 4) as i32;
+            let mut use_mask: i32 = i32::from(n_blocks > 512);
+            if use_mask == 1 {
+                let (mut nb, mut sc, mut mk) = (n_blocks, self.d_scores.ptr, self.d_mask.ptr);
+                self.launch(
+                    s,
+                    self.fns.qsa_score,
+                    ((n_blocks as u32).div_ceil(8), 1),
+                    256,
+                    &mut kargs![iq, ibk, nb, sc],
+                    "q38_qsa_score_blocks",
+                )?;
+                self.launch(
+                    s,
+                    self.fns.qsa_select,
+                    (1, 1),
+                    256,
+                    &mut kargs![sc, nb, mk],
+                    "q38_qsa_select_top512",
+                )?;
+            }
+            let (mut mk, mut ao) = (self.d_mask.ptr, self.d_attn_out.ptr);
+            self.launch(
+                s,
+                self.fns.qsa_attn,
+                (24, 1),
+                256,
+                &mut kargs![qr, qg, kc, vc, mk, pp, use_mask, ao],
+                "q38_qsa_attn",
             )?;
         }
-        let (mut mk, mut ao) = (self.d_mask.ptr, self.d_attn_out.ptr);
-        self.launch(
-            s,
-            self.fns.qsa_attn,
-            (24, 1),
-            256,
-            &mut kargs![qr, qg, kc, vc, mk, pp, use_mask, ao],
-            "q38_qsa_attn",
-        )?;
         self.q4(
             s,
             self.o_proj.r(),
@@ -2450,8 +2604,10 @@ pub fn spec_decode_tokens(
             break;
         }
         mtp.rewind(q0);
-        for r in 0..a {
-            mtp.step_kv_only(row(eng, r)?, seq[r + 1], embed, lm_head)?;
+        if a >= 2 {
+            mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, &seq[1..=a], embed, lm_head)?;
+        } else if a == 1 {
+            mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
         }
         draft = mtp.step(row(eng, a)?, next, embed, lm_head)?;
         stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
@@ -2630,18 +2786,39 @@ pub fn spec_decode_tokens_auto(
         if mtp_led {
             mtp.rewind(q0);
         }
-        for r in 0..a {
-            mtp.step_kv_only(row(eng, r)?, seq[r + 1], embed, lm_head)?;
-        }
         match (copy_len, proposal) {
             (Some(l), Some(p)) => {
-                mtp.step_kv_only(row(eng, a)?, next, embed, lm_head)?;
+                if a >= 1 {
+                    let mut kv_toks = [0u32; Q38_MAX_VERIFY_BATCH];
+                    kv_toks[..a].copy_from_slice(&seq[1..=a]);
+                    kv_toks[a] = next;
+                    mtp.step_kv_only_rows_with_engine(
+                        eng,
+                        row(eng, 0)?,
+                        &kv_toks[..=a],
+                        embed,
+                        lm_head,
+                    )?;
+                } else {
+                    mtp.step_kv_only(row(eng, 0)?, next, embed, lm_head)?;
+                }
                 copy.clear();
                 copy.extend_from_slice(&p.tokens[..l]);
                 copy_tier = suffix_tier(p.match_len);
                 first = None;
             }
             _ => {
+                if a >= 2 {
+                    mtp.step_kv_only_rows_with_engine(
+                        eng,
+                        row(eng, 0)?,
+                        &seq[1..=a],
+                        embed,
+                        lm_head,
+                    )?;
+                } else if a == 1 {
+                    mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
+                }
                 let d = mtp.step(row(eng, a)?, next, embed, lm_head)?;
                 first = Some((d, mtp.last_conf()));
             }
@@ -2842,8 +3019,10 @@ pub fn spec_decode_tokens_sampled(
             break;
         }
         mtp.rewind(q0);
-        for r in 0..a {
-            mtp.step_kv_only(row(eng, r)?, seq[r + 1], embed, lm_head)?;
+        if a >= 2 {
+            mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, &seq[1..=a], embed, lm_head)?;
+        } else if a == 1 {
+            mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
         }
         let _ = mtp.step(row(eng, a)?, next, embed, lm_head)?;
         let next_logits = mtp.read_logits()?;
