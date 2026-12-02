@@ -1751,7 +1751,15 @@ fn cmd_tune() {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
+    let raw_args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    for a in raw_args {
+        if a == "--sparse-kv" {
+            env::set_var("LEANSONIC_SPARSE_KV", "1");
+        } else {
+            args.push(a);
+        }
+    }
     if args.iter().skip(1).any(|a| a == "-p" || a == "--prompt") {
         return match cmd_prompt(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
