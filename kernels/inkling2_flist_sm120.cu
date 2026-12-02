@@ -384,25 +384,17 @@ __device__ __forceinline__ int32_t flist_decode_dp4a_group128(
     } while (0)
 
 __device__ __forceinline__ int32_t flist_decode_dp4a_group128_bpw3(
-    const uint32_t* __restrict__ grp_codes,  // [12] 32-bit words (48B, 16B-aligned via __ldg)
+    const uint32_t* __restrict__ grp_codes,  // [12] 32-bit words (48B, L1-cached via __ldg)
     const int32_t* __restrict__ sx_q_grp,    // [32] SMEM packed 4×int8 activations
     const uint8_t* __restrict__ s_lut_u8) {  // [256] SMEM 256B-aligned canonical LUT
-    const uint4* g4 = reinterpret_cast<const uint4*>(grp_codes);
-    const uint4 v0 = __ldg(g4 + 0);
-    const uint4 v1 = __ldg(g4 + 1);
-    const uint4 v2 = __ldg(g4 + 2);
-    const uint32_t ws[12] = {
-        v0.x, v0.y, v0.z, v0.w,
-        v1.x, v1.y, v1.z, v1.w,
-        v2.x, v2.y, v2.z, v2.w
-    };
     uint32_t state = 0u;
     int32_t acc = 0;
     #pragma unroll 1
     for (int c = 0; c < 4; ++c) {
-        const uint32_t w0 = ws[c * 3 + 0];
-        const uint32_t w1 = ws[c * 3 + 1];
-        const uint32_t w2 = ws[c * 3 + 2];
+        const uint32_t* p = grp_codes + c * 3;
+        const uint32_t w0 = __ldg(p + 0);
+        const uint32_t w1 = __ldg(p + 1);
+        const uint32_t w2 = __ldg(p + 2);
         const int j0 = c * 8;
         FLIST_BPW3_QUAD_U8(w0, w0 >> 3, w0 >> 6, w0 >> 9, j0 + 0);
         FLIST_BPW3_QUAD_U8(w0 >> 12, w0 >> 15, w0 >> 18, w0 >> 21, j0 + 1);
@@ -455,8 +447,8 @@ __device__ __forceinline__ int32_t flist_decode_dp4a_group128_bpw25(
 }
 
 __device__ __forceinline__ int32_t flist_decode_dp4a_group128_bpw35(
-    const uint32_t* __restrict__ grp_codes,  // [14] 32-bit words (SMEM or global)
-    const int32_t* __restrict__ sx_q_grp,    // [32] SMEM packed 4×int8 activations
+    const uint32_t* __restrict__ grp_codes,  // [14] 32-bit words (global, L1-cached via __ldg)
+    const int32_t* __restrict__ sx_q_grp,    // [32] SMEM packed 4×int8 activations (33-padded stride!)
     const uint8_t* __restrict__ s_lut_u8) {  // [256] SMEM 256B-aligned canonical LUT
     uint32_t state = 0u;
     int32_t acc = 0;
@@ -466,26 +458,26 @@ __device__ __forceinline__ int32_t flist_decode_dp4a_group128_bpw35(
     for (int c = 0; c < 2; ++c) {
         const uint32_t* p = grp_codes + c * 7;
         const int j0 = c * 16;
-        const uint32_t w0 = p[0];
+        const uint32_t w0 = __ldg(p + 0);
         FLIST_G128_35(w0,                          j0 +  0);
         FLIST_G128_35(w0 >> 14,                    j0 +  1);
-        const uint32_t w1 = p[1];
+        const uint32_t w1 = __ldg(p + 1);
         FLIST_G128_35(__funnelshift_r(w0, w1, 28), j0 +  2);
         FLIST_G128_35(w1 >> 10,                    j0 +  3);
-        const uint32_t w2 = p[2];
+        const uint32_t w2 = __ldg(p + 2);
         FLIST_G128_35(__funnelshift_r(w1, w2, 24), j0 +  4);
         FLIST_G128_35(w2 >> 6,                     j0 +  5);
-        const uint32_t w3 = p[3];
+        const uint32_t w3 = __ldg(p + 3);
         FLIST_G128_35(__funnelshift_r(w2, w3, 20), j0 +  6);
         FLIST_G128_35(w3 >> 2,                     j0 +  7);
         FLIST_G128_35(w3 >> 16,                    j0 +  8);
-        const uint32_t w4w = p[4];
+        const uint32_t w4w = __ldg(p + 4);
         FLIST_G128_35(__funnelshift_r(w3, w4w, 30),j0 +  9);
         FLIST_G128_35(w4w >> 12,                   j0 + 10);
-        const uint32_t w5 = p[5];
+        const uint32_t w5 = __ldg(p + 5);
         FLIST_G128_35(__funnelshift_r(w4w, w5, 26),j0 + 11);
         FLIST_G128_35(w5 >> 8,                     j0 + 12);
-        const uint32_t w6 = p[6];
+        const uint32_t w6 = __ldg(p + 6);
         FLIST_G128_35(__funnelshift_r(w5, w6, 22), j0 + 13);
         FLIST_G128_35(w6 >> 4,                     j0 + 14);
         FLIST_G128_35(w6 >> 18,                    j0 + 15);
@@ -804,7 +796,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) flist_gemv_i8_dp4a(
     const bool u8_scales = (n_groups_arg < 0);
     const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
     __shared__ int32_t s_lut_w[64];           //   256 B
-    __shared__ int32_t sx_q[32 * 32];         // 4,096 B (up to 32 groups × 128 elems)
+    __shared__ int32_t sx_q[32 * 33];         // 4,224 B (`33`-word odd stride: `0` SMEM bank conflicts!)
     __shared__ float sx_sc[32];               //   128 B
 
     const int tid = threadIdx.x;
@@ -818,7 +810,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) flist_gemv_i8_dp4a(
     const int xq_words = n_groups * 32;
     const int32_t* xq_src = x_q + static_cast<size_t>(b) * xq_words;
     for (int i = tid; i < xq_words; i += 256) {
-        sx_q[i] = xq_src[i];
+        sx_q[(i >> 5) * 33 + (i & 31)] = xq_src[i];
     }
     if (tid < n_groups) {
         sx_sc[tid] = x_scale[static_cast<size_t>(b) * n_groups + tid];
@@ -835,7 +827,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) flist_gemv_i8_dp4a(
     if (lane < n_groups) {
         const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
         const size_t w_off = (static_cast<size_t>(row) * n_groups + lane) * grp_words;
-        int32_t dot = flist_decode_dp4a_group128(codes_u32 + w_off, sx_q + lane * 32, s_lut, half_bpw);
+        int32_t dot = flist_decode_dp4a_group128(codes_u32 + w_off, sx_q + lane * 33, s_lut, half_bpw);
         const int32_t mult =
             flist_load_group_mult(shifts_u32, 0u, shift_bytes_per_row, row, lane, u8_scales);
         dot *= mult;
@@ -872,10 +864,10 @@ extern "C" __global__ void __launch_bounds__(288, 5) flist_moe_top8_gemv_i8_dp4a
     pdl_trigger();
     const bool u8_scales = (n_groups_arg < 0);
     const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
-    // Compact SMEM: 256 B LUT8 + 2,304 B sx_q + 72 B sx_sc + 2,304 B s_part
-    //             = 4,936 B (<= 8 KiB -> 5 CTAs/SM = 45 warps/SM, 120 KiB L1, STACK: 0!).
+    // Compact SMEM: 256 B LUT8 + 2,376 B sx_q (33-padded: 0 bank conflicts!) + 72 B sx_sc + 2,304 B s_part
+    //             = 5,008 B (<= 8 KiB -> 5 CTAs/SM = 45 warps/SM, 64 KiB L1, STACK: 0!).
     __shared__ alignas(256) int32_t s_lut_w[64];  //    256 B
-    __shared__ int32_t sx_q[18 * 32];             //  2,304 B
+    __shared__ int32_t sx_q[18 * 33];             //  2,376 B (`33`-word odd stride: `0` bank conflicts!)
     __shared__ float sx_sc[18];                   //     72 B
     __shared__ float s_part[32 * 18];             //  2,304 B
 
@@ -890,7 +882,7 @@ extern "C" __global__ void __launch_bounds__(288, 5) flist_moe_top8_gemv_i8_dp4a
     const size_t x_row = per_slot_x ? (static_cast<size_t>(b) * top_k + slot) : static_cast<size_t>(b);
     const int32_t* xq_src = x_q + x_row * xq_words;
     for (int i = tid; i < xq_words; i += 288) {
-        sx_q[i] = xq_src[i];
+        sx_q[(i >> 5) * 33 + (i & 31)] = xq_src[i];
     }
     if (tid < n_groups) {
         sx_sc[tid] = x_scale[x_row * n_groups + tid];
@@ -914,23 +906,24 @@ extern "C" __global__ void __launch_bounds__(288, 5) flist_moe_top8_gemv_i8_dp4a
             static_cast<size_t>(exp_id) * static_cast<size_t>(rows) * shift_bytes_per_row;
         int32_t dot;
         const uint8_t* s_lut_u8 = reinterpret_cast<const uint8_t*>(s_lut_w);
+        const int32_t* sx_grp = sx_q + g * 33;
         if (half_bpw == 6) {
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 12u;
-            dot = flist_decode_dp4a_group128_bpw3(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
+            dot = flist_decode_dp4a_group128_bpw3(all_codes_u32 + w_off, sx_grp, s_lut_u8);
         } else if (half_bpw == 8) {
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 16u;
-            dot = flist_decode_dp4a_group128_bpw4(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
+            dot = flist_decode_dp4a_group128_bpw4(all_codes_u32 + w_off, sx_grp, s_lut_u8);
         } else if (half_bpw == 12) {
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 24u;
-            dot = flist_decode_dp4a_group128_bpw6(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
+            dot = flist_decode_dp4a_group128_bpw6(all_codes_u32 + w_off, sx_grp, s_lut_u8);
         } else if (half_bpw == 7) {
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 14u;
-            dot = flist_decode_dp4a_group128_bpw35(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
+            dot = flist_decode_dp4a_group128_bpw35(all_codes_u32 + w_off, sx_grp, s_lut_u8);
         } else {
             const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * grp_words;
             const int8_t* s_lut = reinterpret_cast<const int8_t*>(s_lut_w);
-            dot = flist_decode_dp4a_group128(all_codes_u32 + w_off, sx_q + g * 32, s_lut, half_bpw);
+            dot = flist_decode_dp4a_group128(all_codes_u32 + w_off, sx_grp, s_lut, half_bpw);
         }
         const int32_t mult = flist_load_group_mult(
             all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, row, g, u8_scales);
@@ -1450,10 +1443,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_moe_verify_tc_i8(
 //   512 experts (top-10), split-half SiLU(gate)*up, CSR exp_off/exp_pairs.
 // ============================================================================
 
-// Kernel 8: Qwen3.8 Solo Decode FLIST GEMV (`320` threads = `100%` active, `4,176 B` SMEM, `STACK: 0`)
-// Grid: `(ceil(rows / rows_per_cta), top_k, B)`, Block: `320` (10 warps).
-// `n_groups == 20` (`w13`, `rows = 1280`): `16` rows/CTA (`Grid.x = 80`).
-// `n_groups == 5`  (`w2`,  `rows = 2560`): `64` rows/CTA (`Grid.x = 40`).
+// Kernel 8: Qwen3.8 Solo Decode FLIST GEMV (Issue #412: `320` threads = `100%` active,
+// `4,256 B` SMEM with `33`-stride `sx_q` -> `0` SMEM bank conflicts, `4 CTAs/SM` + full `64 KiB` L1, `STACK: 0`)
 extern "C" __global__ void __launch_bounds__(320, 4) flist_q38_moe_gemv_i8_dp4a(
     const uint32_t* __restrict__ all_codes_u32,
     const uint64_t* __restrict__ expert_offsets,
@@ -1473,11 +1464,11 @@ extern "C" __global__ void __launch_bounds__(320, 4) flist_q38_moe_gemv_i8_dp4a(
     const bool u8_scales = (n_groups_arg < 0);
     const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
     __shared__ alignas(256) int32_t s_lut_w[64];  //   256 B
-    __shared__ int32_t sx_q[20 * 32];             // 2,560 B
+    __shared__ int32_t sx_q[20 * 33];             // 2,640 B (33-stride -> 0 SMEM bank conflicts!)
     __shared__ float sx_sc[20];                   //    80 B
-    __shared__ float s_part[320];                 // 1,280 B  (16*20 or 64*5)
+    __shared__ float s_part[320];                 // 1,280 B (Total = 4,256 B -> 4 CTAs/SM + 64 KiB L1!)
 
-    const int tid = threadIdx.x;                  // 0..319 (100% active!)
+    const int tid = threadIdx.x;                  // 0..319
     const int slot = blockIdx.y;
     const int b = blockIdx.z;
 
@@ -1489,7 +1480,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) flist_q38_moe_gemv_i8_dp4a(
         per_slot_x ? (static_cast<size_t>(b) * top_k + slot) : static_cast<size_t>(b);
     const int32_t* xq_src = x_q + x_row * xq_words;
     for (int i = tid; i < xq_words; i += 320) {
-        sx_q[i] = xq_src[i];
+        sx_q[(i >> 5) * 33 + (i & 31)] = xq_src[i];
     }
     if (tid < n_groups) {
         sx_sc[tid] = x_scale[x_row * n_groups + tid];
@@ -1513,24 +1504,25 @@ extern "C" __global__ void __launch_bounds__(320, 4) flist_q38_moe_gemv_i8_dp4a(
             static_cast<size_t>(exp_id) * static_cast<size_t>(rows) * shift_bytes_per_row;
         int32_t dot;
         const uint8_t* s_lut_u8 = reinterpret_cast<const uint8_t*>(s_lut_w);
+        const int32_t* sx_grp = sx_q + g * 33;
         if (half_bpw == 6) {
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 12u;
-            dot = flist_decode_dp4a_group128_bpw3(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
+            dot = flist_decode_dp4a_group128_bpw3(all_codes_u32 + w_off, sx_grp, s_lut_u8);
         } else if (half_bpw == 5) {
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 10u;
-            dot = flist_decode_dp4a_group128_bpw25(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
+            dot = flist_decode_dp4a_group128_bpw25(all_codes_u32 + w_off, sx_grp, s_lut_u8);
         } else if (half_bpw == 7) {
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 14u;
-            dot = flist_decode_dp4a_group128_bpw35(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
+            dot = flist_decode_dp4a_group128_bpw35(all_codes_u32 + w_off, sx_grp, s_lut_u8);
         } else if (half_bpw == 8) {
             const size_t w_off = exp_word_base + (static_cast<size_t>(row) * n_groups + g) * 16u;
-            dot = flist_decode_dp4a_group128_bpw4(all_codes_u32 + w_off, sx_q + g * 32, s_lut_u8);
+            dot = flist_decode_dp4a_group128_bpw4(all_codes_u32 + w_off, sx_grp, s_lut_u8);
         } else {
             const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
             const size_t w_off =
                 exp_word_base + (static_cast<size_t>(row) * n_groups + g) * grp_words;
             const int8_t* s_lut = reinterpret_cast<const int8_t*>(s_lut_w);
-            dot = flist_decode_dp4a_group128(all_codes_u32 + w_off, sx_q + g * 32, s_lut, half_bpw);
+            dot = flist_decode_dp4a_group128(all_codes_u32 + w_off, sx_grp, s_lut, half_bpw);
         }
         const int32_t mult = flist_load_group_mult(
             all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, row, g, u8_scales);
@@ -2038,11 +2030,10 @@ extern "C" __global__ void __launch_bounds__(256, 6) flist_q38_sh_swiglu_f32(
     pdl_trigger();
 }
 
-// Kernel 14: Qwen3.8 `B = 2..9` Weight-Reuse CSR Grouped `dp4a` FLIST Verify (Issue #383 Track 2)
-// Grid: `(ceil(rows / rows_per_cta), 10 * B + 1, 1)`, Block: `320` (10 warps, `25,332 B` SMEM,
-// `3 CTAs/SM`, `STACK: 0`, `0` `LDG.E.U8`, `0-ULP` bit-exact with `flist_q38_moe_gemv_i8_dp4a`).
-// Reads CSR `active_experts[blockIdx.y]`, `exp_off[exp_id]`, `exp_pairs` and Weyl-decodes each
-// unique active expert ONCE into registers across all `cnt ∈ 1..9` routed tokens!
+// Kernel 14: Qwen3.8 `B = 2..9` Zero-Bank-Conflict L1-Cached CSR `dp4a` FLIST Verify (Issues #383, #412)
+// Grid: `(ceil(rows / rows_per_cta), 10 * B + 1, 1)`, Block: `320` (10 warps, `12,432 B` SMEM ->
+// `3-4 CTAs/SM` inside `64 KiB` carveout with full `64 KiB` L1 cache, `0` SMEM bank conflicts via
+// `33`-stride `sx_q`, `STACK: 0`, `0 LDG.E.U8`, `0-ULP` bit-exact with `flist_q38_moe_gemv_i8_dp4a`).
 extern "C" __global__ void __launch_bounds__(320, 3) flist_q38_moe_verify_dp4a_csr(
     const uint32_t* __restrict__ all_codes_u32,
     const uint64_t* __restrict__ expert_offsets,
@@ -2068,302 +2059,269 @@ extern "C" __global__ void __launch_bounds__(320, 3) flist_q38_moe_verify_dp4a_c
     const int cnt = exp_off[exp_id + 1] - off0;
     if (cnt <= 0) { pdl_trigger(); return; }
 
-    __shared__ alignas(256) int32_t s_lut_w[64]; //    256 B
-    __shared__ int32_t sx_q[9][20 * 32];         // 23,040 B
-    __shared__ float sx_sc[9][20];               //    720 B
-    __shared__ int32_t s_pairs[9];               //     36 B
-    __shared__ float s_part[320];                //  1,280 B  (Total = 25,332 B <= 3 CTAs/SM!)
-
-    const int tid = threadIdx.x;                 // 0..319
-    const int n_tok = (cnt < 9) ? cnt : 9;
-    if (tid < 64) s_lut_w[tid] = lut_i8_u32[tid];
-    if (tid < n_tok) {
-        const int pr = exp_pairs[off0 + tid];
-        s_pairs[tid] = (pr >> 8) * 10 + (pr & 0xFF);
-    }
-    __syncthreads();
-
-    const int xq_words = n_groups * 32;
-    const int total_x = n_tok * xq_words;
-    for (int idx = tid; idx < total_x; idx += 320) {
-        const int t = idx / xq_words;
-        const int j = idx - t * xq_words;
-        const int p = s_pairs[t];
-        const size_t x_row =
-            (x_is_per_slot != 0) ? static_cast<size_t>(p) : static_cast<size_t>(p / 10);
-        sx_q[t][j] = x_q[x_row * xq_words + j];
-    }
-    const int total_sc = n_tok * n_groups;
-    for (int idx = tid; idx < total_sc; idx += 320) {
-        const int t = idx / n_groups;
-        const int g = idx - t * n_groups;
-        const int p = s_pairs[t];
-        const size_t x_row =
-            (x_is_per_slot != 0) ? static_cast<size_t>(p) : static_cast<size_t>(p / 10);
-        sx_sc[t][g] = x_scale[x_row * n_groups + g];
-    }
-    __syncthreads();
-
     const int rows_per_cta = (n_groups == 20) ? 16 : 64;
     const int row0 = blockIdx.x * rows_per_cta;
+    const int cta_rows = ((rows - row0) < rows_per_cta) ? (rows - row0) : rows_per_cta;
+    if (cta_rows <= 0) { pdl_trigger(); return; }
+
+    __shared__ alignas(256) int32_t s_lut_w[64]; //    256 B
+    __shared__ int32_t sx_q[4][20 * 33];         // 10,560 B (33-stride -> 0 SMEM bank conflicts!)
+    __shared__ float sx_sc[4][20];               //    320 B
+    __shared__ int32_t s_pairs[4];               //     16 B
+    __shared__ float s_part[320];                //  1,280 B (Total = 12,432 B -> 3-4 CTAs/SM in 64 KiB!)
+
+    const int tid = threadIdx.x;                 // 0..319
+    if (tid < 64) s_lut_w[tid] = lut_i8_u32[tid];
+
     const uint32_t hb_word = expert_half_bpw[exp_id >> 2];
     const int32_t half_bpw = static_cast<int32_t>((hb_word >> ((exp_id & 3) * 8)) & 0xFFu);
+    const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
     const size_t exp_word_base = static_cast<size_t>(expert_offsets[exp_id] >> 2);
-    const uint8_t* s_lut_u8 = reinterpret_cast<const uint8_t*>(s_lut_w);
 
     const int row_in_cta = tid / n_groups;
     const int g = tid - row_in_cta * n_groups;
     const int row = row0 + row_in_cta;
-    const int g_off = g * 32;
+    const int g_off = g * 33;
+    const int xq_words = n_groups * 32;
+    const uint8_t* s_lut_u8 = reinterpret_cast<const uint8_t*>(s_lut_w);
 
-    int32_t acc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     int32_t mult = 1;
-
     if (row_in_cta < rows_per_cta && row < rows) {
         const size_t shift_bytes_per_row =
             u8_scales ? static_cast<size_t>(n_groups) : ((static_cast<size_t>(n_groups) + 3u) >> 2);
         const size_t exp_shift_byte_base =
             static_cast<size_t>(exp_id) * static_cast<size_t>(rows) * shift_bytes_per_row;
-        const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
-        const uint32_t* grp_codes =
-            all_codes_u32 + exp_word_base + (static_cast<size_t>(row) * n_groups + g) * grp_words;
+        mult = flist_load_group_mult(
+            all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, row, g, u8_scales);
+    }
+    const float my_rsc =
+        (tid < cta_rows) ? all_row_scales[static_cast<size_t>(exp_id) * rows + row0 + tid] : 0.0f;
+    const uint32_t* grp_codes =
+        all_codes_u32 + exp_word_base + (static_cast<size_t>(row) * n_groups + g) * grp_words;
 
-        #define FLIST_CSR_DP4A_EMIT(J_IDX)                                            \
-            do {                                                                      \
-                const int _jj = g_off + (J_IDX);                                      \
-                const int32_t _ww = static_cast<int32_t>(w4);                         \
-                acc[0] = __dp4a(_ww, sx_q[0][_jj], acc[0]);                           \
-                if (n_tok > 1) acc[1] = __dp4a(_ww, sx_q[1][_jj], acc[1]);            \
-                if (n_tok > 2) acc[2] = __dp4a(_ww, sx_q[2][_jj], acc[2]);            \
-                if (n_tok > 3) acc[3] = __dp4a(_ww, sx_q[3][_jj], acc[3]);            \
-                if (n_tok > 4) acc[4] = __dp4a(_ww, sx_q[4][_jj], acc[4]);            \
-                if (n_tok > 5) acc[5] = __dp4a(_ww, sx_q[5][_jj], acc[5]);            \
-                if (n_tok > 6) acc[6] = __dp4a(_ww, sx_q[6][_jj], acc[6]);            \
-                if (n_tok > 7) acc[7] = __dp4a(_ww, sx_q[7][_jj], acc[7]);            \
-                if (n_tok > 8) acc[8] = __dp4a(_ww, sx_q[8][_jj], acc[8]);            \
-            } while (0)
+    for (int t0 = 0; t0 < cnt; t0 += 4) {
+        const int n_tok = ((cnt - t0) < 4) ? (cnt - t0) : 4;
+        if (tid < n_tok) {
+            const int pr = exp_pairs[off0 + t0 + tid];
+            s_pairs[tid] = (pr >> 8) * 10 + (pr & 0xFF);
+        }
+        __syncthreads();
 
-        if (n_tok == 1) {
-            if (half_bpw == 6) {
+        const int total_x = n_tok * xq_words;
+        for (int idx = tid; idx < total_x; idx += 320) {
+            const int t = idx / xq_words;
+            const int j = idx - t * xq_words;
+            const int p = s_pairs[t];
+            const size_t x_row =
+                (x_is_per_slot != 0) ? static_cast<size_t>(p) : static_cast<size_t>(p / 10);
+            sx_q[t][(j >> 5) * 33 + (j & 31)] = x_q[x_row * xq_words + j];
+        }
+        const int total_sc = n_tok * n_groups;
+        for (int idx = tid; idx < total_sc; idx += 320) {
+            const int t = idx / n_groups;
+            const int gs = idx - t * n_groups;
+            const int p = s_pairs[t];
+            const size_t x_row =
+                (x_is_per_slot != 0) ? static_cast<size_t>(p) : static_cast<size_t>(p / 10);
+            sx_sc[t][gs] = x_scale[x_row * n_groups + gs];
+        }
+        __syncthreads();
+
+        int32_t acc[4] = {0, 0, 0, 0};
+        if (row_in_cta < rows_per_cta && row < rows) {
+            #define FLIST_CSR4_EMIT(J_IDX)                                                \
+                do {                                                                      \
+                    const int _jj = g_off + (J_IDX);                                      \
+                    const int32_t _ww = static_cast<int32_t>(w4);                         \
+                    acc[0] = __dp4a(_ww, sx_q[0][_jj], acc[0]);                           \
+                    if (n_tok > 1) acc[1] = __dp4a(_ww, sx_q[1][_jj], acc[1]);            \
+                    if (n_tok > 2) acc[2] = __dp4a(_ww, sx_q[2][_jj], acc[2]);            \
+                    if (n_tok > 3) acc[3] = __dp4a(_ww, sx_q[3][_jj], acc[3]);            \
+                } while (0)
+
+            if (n_tok == 1) {
+                if (half_bpw == 6) {
+                    acc[0] = flist_decode_dp4a_group128_bpw3(grp_codes, &sx_q[0][g_off], s_lut_u8);
+                } else if (half_bpw == 5) {
+                    acc[0] = flist_decode_dp4a_group128_bpw25(grp_codes, &sx_q[0][g_off], s_lut_u8);
+                } else if (half_bpw == 7) {
+                    acc[0] = flist_decode_dp4a_group128_bpw35(grp_codes, &sx_q[0][g_off], s_lut_u8);
+                } else if (half_bpw == 8) {
+                    acc[0] = flist_decode_dp4a_group128_bpw4(grp_codes, &sx_q[0][g_off], s_lut_u8);
+                } else {
+                    const int8_t* s_lut = reinterpret_cast<const int8_t*>(s_lut_w);
+                    acc[0] = flist_decode_dp4a_group128(grp_codes, &sx_q[0][g_off], s_lut, half_bpw);
+                }
+            } else if (half_bpw == 6) {
                 uint32_t state = 0u;
-                int32_t a0 = 0;
-                const int32_t* x0 = &sx_q[0][g_off];
-                #define FLIST_CSR1_30(S0, S1, S2, S3, J_IDX)                                        \
-                    do {                                                                            \
-                        const uint32_t _st0 = ((state << 3) | ((S0) & 7u)) & 0xFFFFu;               \
-                        const uint32_t _st1 = ((_st0 << 3) | ((S1) & 7u)) & 0xFFFFu;                \
-                        const uint32_t _st2 = ((_st1 << 3) | ((S2) & 7u)) & 0xFFFFu;                \
-                        state = ((_st2 << 3) | ((S3) & 7u)) & 0xFFFFu;                              \
+                #define FLIST_CSR4_30(S0, S1, S2, S3, J_IDX)                                            \
+                    do {                                                                                \
+                        const uint32_t _st0 = ((state << 3) | ((S0) & 7u)) & 0xFFFFu;                   \
+                        const uint32_t _st1 = ((_st0 << 3) | ((S1) & 7u)) & 0xFFFFu;                    \
+                        const uint32_t _st2 = ((_st1 << 3) | ((S2) & 7u)) & 0xFFFFu;                    \
+                        state = ((_st2 << 3) | ((S3) & 7u)) & 0xFFFFu;                                  \
                         const uint32_t _b0 = static_cast<uint32_t>(s_lut_u8[(_st0 * kWeylMult) >> 24]); \
                         const uint32_t _b1 = static_cast<uint32_t>(s_lut_u8[(_st1 * kWeylMult) >> 24]); \
                         const uint32_t _b2 = static_cast<uint32_t>(s_lut_u8[(_st2 * kWeylMult) >> 24]); \
                         const uint32_t _b3 = static_cast<uint32_t>(s_lut_u8[(state * kWeylMult) >> 24]);\
-                        const uint32_t w4 = _b0 | (_b1 << 8) | (_b2 << 16) | (_b3 << 24);           \
-                        a0 = __dp4a(static_cast<int32_t>(w4), x0[(J_IDX)], a0);                     \
+                        const uint32_t w4 = _b0 | (_b1 << 8) | (_b2 << 16) | (_b3 << 24);               \
+                        FLIST_CSR4_EMIT((J_IDX));                                                       \
                     } while (0)
                 #pragma unroll 1
                 for (int c = 0; c < 4; ++c) {
                     const uint32_t* p = grp_codes + c * 3;
-                    const uint32_t w0 = __ldcs(p + 0);
-                    const uint32_t w1 = __ldcs(p + 1);
-                    const uint32_t w2 = __ldcs(p + 2);
+                    const uint32_t w0 = __ldg(p + 0);
+                    const uint32_t w1 = __ldg(p + 1);
+                    const uint32_t w2 = __ldg(p + 2);
                     const int j0 = c * 8;
-                    FLIST_CSR1_30(w0, w0 >> 3, w0 >> 6, w0 >> 9, j0 + 0);
-                    FLIST_CSR1_30(w0 >> 12, w0 >> 15, w0 >> 18, w0 >> 21, j0 + 1);
-                    FLIST_CSR1_30(w0 >> 24, w0 >> 27, (w0 >> 30) | (w1 << 2), w1 >> 1, j0 + 2);
-                    FLIST_CSR1_30(w1 >> 4, w1 >> 7, w1 >> 10, w1 >> 13, j0 + 3);
-                    FLIST_CSR1_30(w1 >> 16, w1 >> 19, w1 >> 22, w1 >> 25, j0 + 4);
-                    FLIST_CSR1_30(w1 >> 28, (w1 >> 31) | (w2 << 1), w2 >> 2, w2 >> 5, j0 + 5);
-                    FLIST_CSR1_30(w2 >> 8, w2 >> 11, w2 >> 14, w2 >> 17, j0 + 6);
-                    FLIST_CSR1_30(w2 >> 20, w2 >> 23, w2 >> 26, w2 >> 29, j0 + 7);
+                    FLIST_CSR4_30(w0, w0 >> 3, w0 >> 6, w0 >> 9, j0 + 0);
+                    FLIST_CSR4_30(w0 >> 12, w0 >> 15, w0 >> 18, w0 >> 21, j0 + 1);
+                    FLIST_CSR4_30(w0 >> 24, w0 >> 27, (w0 >> 30) | (w1 << 2), w1 >> 1, j0 + 2);
+                    FLIST_CSR4_30(w1 >> 4, w1 >> 7, w1 >> 10, w1 >> 13, j0 + 3);
+                    FLIST_CSR4_30(w1 >> 16, w1 >> 19, w1 >> 22, w1 >> 25, j0 + 4);
+                    FLIST_CSR4_30(w1 >> 28, (w1 >> 31) | (w2 << 1), w2 >> 2, w2 >> 5, j0 + 5);
+                    FLIST_CSR4_30(w2 >> 8, w2 >> 11, w2 >> 14, w2 >> 17, j0 + 6);
+                    FLIST_CSR4_30(w2 >> 20, w2 >> 23, w2 >> 26, w2 >> 29, j0 + 7);
                 }
-                #undef FLIST_CSR1_30
-                acc[0] = a0;
+                #undef FLIST_CSR4_30
             } else if (half_bpw == 5) {
-                acc[0] = flist_decode_dp4a_group128_bpw25(grp_codes, &sx_q[0][g_off], s_lut_u8);
-            } else if (half_bpw == 7) {
-                acc[0] = flist_decode_dp4a_group128_bpw35(grp_codes, &sx_q[0][g_off], s_lut_u8);
-            } else if (half_bpw == 8) {
-                acc[0] = flist_decode_dp4a_group128_bpw4(grp_codes, &sx_q[0][g_off], s_lut_u8);
-            } else {
-                const int8_t* s_lut = reinterpret_cast<const int8_t*>(s_lut_w);
-                acc[0] = flist_decode_dp4a_group128(grp_codes, &sx_q[0][g_off], s_lut, half_bpw);
-            }
-        } else if (half_bpw == 6) {
-            uint32_t state = 0u;
-            #define FLIST_CSR_30(S0, S1, S2, S3, J_IDX)                                             \
-                do {                                                                                \
-                    const uint32_t _st0 = ((state << 3) | ((S0) & 7u)) & 0xFFFFu;                   \
-                    const uint32_t _st1 = ((_st0 << 3) | ((S1) & 7u)) & 0xFFFFu;                    \
-                    const uint32_t _st2 = ((_st1 << 3) | ((S2) & 7u)) & 0xFFFFu;                    \
-                    state = ((_st2 << 3) | ((S3) & 7u)) & 0xFFFFu;                                  \
-                    const uint32_t _b0 = static_cast<uint32_t>(s_lut_u8[(_st0 * kWeylMult) >> 24]); \
-                    const uint32_t _b1 = static_cast<uint32_t>(s_lut_u8[(_st1 * kWeylMult) >> 24]); \
-                    const uint32_t _b2 = static_cast<uint32_t>(s_lut_u8[(_st2 * kWeylMult) >> 24]); \
-                    const uint32_t _b3 = static_cast<uint32_t>(s_lut_u8[(state * kWeylMult) >> 24]);\
-                    const uint32_t w4 = _b0 | (_b1 << 8) | (_b2 << 16) | (_b3 << 24);               \
-                    FLIST_CSR_DP4A_EMIT((J_IDX));                                                   \
-                } while (0)
-            #pragma unroll 1
-            for (int c = 0; c < 4; ++c) {
-                const uint32_t* p = grp_codes + c * 3;
-                const uint32_t w0 = __ldcs(p + 0);
-                const uint32_t w1 = __ldcs(p + 1);
-                const uint32_t w2 = __ldcs(p + 2);
-                const int j0 = c * 8;
-                FLIST_CSR_30(w0, w0 >> 3, w0 >> 6, w0 >> 9, j0 + 0);
-                FLIST_CSR_30(w0 >> 12, w0 >> 15, w0 >> 18, w0 >> 21, j0 + 1);
-                FLIST_CSR_30(w0 >> 24, w0 >> 27, (w0 >> 30) | (w1 << 2), w1 >> 1, j0 + 2);
-                FLIST_CSR_30(w1 >> 4, w1 >> 7, w1 >> 10, w1 >> 13, j0 + 3);
-                FLIST_CSR_30(w1 >> 16, w1 >> 19, w1 >> 22, w1 >> 25, j0 + 4);
-                FLIST_CSR_30(w1 >> 28, (w1 >> 31) | (w2 << 1), w2 >> 2, w2 >> 5, j0 + 5);
-                FLIST_CSR_30(w2 >> 8, w2 >> 11, w2 >> 14, w2 >> 17, j0 + 6);
-                FLIST_CSR_30(w2 >> 20, w2 >> 23, w2 >> 26, w2 >> 29, j0 + 7);
-            }
-            #undef FLIST_CSR_30
-        } else if (half_bpw == 5) {
-            uint32_t state = 0u;
-            #define FLIST_CSR_25(Q10, J_IDX) \
-                FLIST_BPW25_QUAD_EMIT((Q10), FLIST_CSR_DP4A_EMIT((J_IDX)))
-            #pragma unroll 1
-            for (int c = 0; c < 2; ++c) {
-                const uint32_t* p = grp_codes + c * 5;
-                const int j0 = c * 16;
-                const uint32_t w0 = __ldcs(p + 0);
-                FLIST_CSR_25(w0,                          j0 +  0);
-                FLIST_CSR_25(w0 >> 10,                    j0 +  1);
-                FLIST_CSR_25(w0 >> 20,                    j0 +  2);
-                const uint32_t w1 = __ldcs(p + 1);
-                FLIST_CSR_25(__funnelshift_r(w0, w1, 30), j0 +  3);
-                FLIST_CSR_25(w1 >> 8,                     j0 +  4);
-                FLIST_CSR_25(w1 >> 18,                    j0 +  5);
-                const uint32_t w2 = __ldcs(p + 2);
-                FLIST_CSR_25(__funnelshift_r(w1, w2, 28), j0 +  6);
-                FLIST_CSR_25(w2 >> 6,                     j0 +  7);
-                FLIST_CSR_25(w2 >> 16,                    j0 +  8);
-                const uint32_t w3 = __ldcs(p + 3);
-                FLIST_CSR_25(__funnelshift_r(w2, w3, 26), j0 +  9);
-                FLIST_CSR_25(w3 >> 4,                     j0 + 10);
-                FLIST_CSR_25(w3 >> 14,                    j0 + 11);
-                const uint32_t w4w = __ldcs(p + 4);
-                FLIST_CSR_25(__funnelshift_r(w3, w4w, 24),j0 + 12);
-                FLIST_CSR_25(w4w >> 2,                    j0 + 13);
-                FLIST_CSR_25(w4w >> 12,                   j0 + 14);
-                FLIST_CSR_25(w4w >> 22,                   j0 + 15);
-            }
-            #undef FLIST_CSR_25
-        } else if (half_bpw == 7) {
-            uint32_t state = 0u;
-            #define FLIST_CSR_35(Q14, J_IDX) \
-                FLIST_BPW35_QUAD_EMIT((Q14), FLIST_CSR_DP4A_EMIT((J_IDX)))
-            #pragma unroll 1
-            for (int c = 0; c < 2; ++c) {
-                const uint32_t* p = grp_codes + c * 7;
-                const int j0 = c * 16;
-                const uint32_t w0 = __ldcs(p + 0);
-                FLIST_CSR_35(w0,                          j0 +  0);
-                FLIST_CSR_35(w0 >> 14,                    j0 +  1);
-                const uint32_t w1 = __ldcs(p + 1);
-                FLIST_CSR_35(__funnelshift_r(w0, w1, 28), j0 +  2);
-                FLIST_CSR_35(w1 >> 10,                    j0 +  3);
-                const uint32_t w2 = __ldcs(p + 2);
-                FLIST_CSR_35(__funnelshift_r(w1, w2, 24), j0 +  4);
-                FLIST_CSR_35(w2 >> 6,                     j0 +  5);
-                const uint32_t w3 = __ldcs(p + 3);
-                FLIST_CSR_35(__funnelshift_r(w2, w3, 20), j0 +  6);
-                FLIST_CSR_35(w3 >> 2,                     j0 +  7);
-                FLIST_CSR_35(w3 >> 16,                    j0 +  8);
-                const uint32_t w4w = __ldcs(p + 4);
-                FLIST_CSR_35(__funnelshift_r(w3, w4w, 30),j0 +  9);
-                FLIST_CSR_35(w4w >> 12,                   j0 + 10);
-                const uint32_t w5 = __ldcs(p + 5);
-                FLIST_CSR_35(__funnelshift_r(w4w, w5, 26),j0 + 11);
-                FLIST_CSR_35(w5 >> 8,                     j0 + 12);
-                const uint32_t w6 = __ldcs(p + 6);
-                FLIST_CSR_35(__funnelshift_r(w5, w6, 22), j0 + 13);
-                FLIST_CSR_35(w6 >> 4,                     j0 + 14);
-                FLIST_CSR_35(w6 >> 18,                    j0 + 15);
-            }
-            #undef FLIST_CSR_35
-        } else if (half_bpw == 8) {
-            const uint4* g4 = reinterpret_cast<const uint4*>(grp_codes);
-            uint32_t state = 0u;
-            #define FLIST_CSR_40(W16, J_IDX) \
-                FLIST_BPW4_QUAD_EMIT((W16), FLIST_CSR_DP4A_EMIT((J_IDX)))
-            #pragma unroll 1
-            for (int c = 0; c < 4; ++c) {
-                const uint4 v = __ldg(g4 + c);
-                const int j0 = c * 8;
-                FLIST_CSR_40(v.x,       j0 + 0);
-                FLIST_CSR_40(v.x >> 16, j0 + 1);
-                FLIST_CSR_40(v.y,       j0 + 2);
-                FLIST_CSR_40(v.y >> 16, j0 + 3);
-                FLIST_CSR_40(v.z,       j0 + 4);
-                FLIST_CSR_40(v.z >> 16, j0 + 5);
-                FLIST_CSR_40(v.w,       j0 + 6);
-                FLIST_CSR_40(v.w >> 16, j0 + 7);
-            }
-            #undef FLIST_CSR_40
-        } else {
-            const int k_even = half_bpw >> 1;
-            const int k_odd = half_bpw - k_even;
-            const uint32_t mask_even = (1u << k_even) - 1u;
-            const uint32_t mask_odd = (1u << k_odd) - 1u;
-            int32_t word_idx = 0;
-            uint32_t cur_w = grp_codes[0];
-            uint32_t next_w = grp_codes[1];
-            int32_t bit_in_word = 0;
-            uint32_t state = 0u;
-            for (int j = 0; j < 32; ++j) {
-                uint32_t w4 = 0u;
-                #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    const int k = ((p & 1) == 0) ? k_even : k_odd;
-                    const uint32_t m = ((p & 1) == 0) ? mask_even : mask_odd;
-                    uint32_t sym = (cur_w >> bit_in_word);
-                    if (bit_in_word + k > 32) {
-                        sym |= (next_w << (32 - bit_in_word));
-                    }
-                    sym &= m;
-                    bit_in_word += k;
-                    if (bit_in_word >= 32) {
-                        bit_in_word -= 32;
-                        word_idx += 1;
-                        cur_w = next_w;
-                        next_w = (word_idx + 1 < half_bpw * 2) ? grp_codes[word_idx + 1] : 0u;
-                    }
-                    state = ((state << k) | sym) & 0xFFFFu;
-                    const uint32_t idx = (state * kWeylMult) >> 24;
-                    w4 |= (static_cast<uint32_t>(s_lut_u8[idx]) << (p * 8));
+                uint32_t state = 0u;
+                #define FLIST_CSR4_25(Q10, J_IDX) \
+                    FLIST_BPW25_QUAD_EMIT((Q10), FLIST_CSR4_EMIT((J_IDX)))
+                #pragma unroll 1
+                for (int c = 0; c < 2; ++c) {
+                    const uint32_t* p = grp_codes + c * 5;
+                    const int j0 = c * 16;
+                    const uint32_t w0 = __ldg(p + 0);
+                    FLIST_CSR4_25(w0,                          j0 +  0);
+                    FLIST_CSR4_25(w0 >> 10,                    j0 +  1);
+                    FLIST_CSR4_25(w0 >> 20,                    j0 +  2);
+                    const uint32_t w1 = __ldg(p + 1);
+                    FLIST_CSR4_25(__funnelshift_r(w0, w1, 30), j0 +  3);
+                    FLIST_CSR4_25(w1 >> 8,                     j0 +  4);
+                    FLIST_CSR4_25(w1 >> 18,                    j0 +  5);
+                    const uint32_t w2 = __ldg(p + 2);
+                    FLIST_CSR4_25(__funnelshift_r(w1, w2, 28), j0 +  6);
+                    FLIST_CSR4_25(w2 >> 6,                     j0 +  7);
+                    FLIST_CSR4_25(w2 >> 16,                    j0 +  8);
+                    const uint32_t w3 = __ldg(p + 3);
+                    FLIST_CSR4_25(__funnelshift_r(w2, w3, 26), j0 +  9);
+                    FLIST_CSR4_25(w3 >> 4,                     j0 + 10);
+                    FLIST_CSR4_25(w3 >> 14,                    j0 + 11);
+                    const uint32_t w4w = __ldg(p + 4);
+                    FLIST_CSR4_25(__funnelshift_r(w3, w4w, 24),j0 + 12);
+                    FLIST_CSR4_25(w4w >> 2,                    j0 + 13);
+                    FLIST_CSR4_25(w4w >> 12,                   j0 + 14);
+                    FLIST_CSR4_25(w4w >> 22,                   j0 + 15);
                 }
-                FLIST_CSR_DP4A_EMIT(j);
+                #undef FLIST_CSR4_25
+            } else if (half_bpw == 7) {
+                uint32_t state = 0u;
+                #define FLIST_CSR4_35(Q14, J_IDX) \
+                    FLIST_BPW35_QUAD_EMIT((Q14), FLIST_CSR4_EMIT((J_IDX)))
+                #pragma unroll 1
+                for (int c = 0; c < 2; ++c) {
+                    const uint32_t* p = grp_codes + c * 7;
+                    const int j0 = c * 16;
+                    const uint32_t w0 = __ldg(p + 0);
+                    FLIST_CSR4_35(w0,                          j0 +  0);
+                    FLIST_CSR4_35(w0 >> 14,                    j0 +  1);
+                    const uint32_t w1 = __ldg(p + 1);
+                    FLIST_CSR4_35(__funnelshift_r(w0, w1, 28), j0 +  2);
+                    FLIST_CSR4_35(w1 >> 10,                    j0 +  3);
+                    const uint32_t w2 = __ldg(p + 2);
+                    FLIST_CSR4_35(__funnelshift_r(w1, w2, 24), j0 +  4);
+                    FLIST_CSR4_35(w2 >> 6,                     j0 +  5);
+                    const uint32_t w3 = __ldg(p + 3);
+                    FLIST_CSR4_35(__funnelshift_r(w2, w3, 20), j0 +  6);
+                    FLIST_CSR4_35(w3 >> 2,                     j0 +  7);
+                    FLIST_CSR4_35(w3 >> 16,                    j0 +  8);
+                    const uint32_t w4w = __ldg(p + 4);
+                    FLIST_CSR4_35(__funnelshift_r(w3, w4w, 30),j0 +  9);
+                    FLIST_CSR4_35(w4w >> 12,                   j0 + 10);
+                    const uint32_t w5 = __ldg(p + 5);
+                    FLIST_CSR4_35(__funnelshift_r(w4w, w5, 26),j0 + 11);
+                    FLIST_CSR4_35(w5 >> 8,                     j0 + 12);
+                    const uint32_t w6 = __ldg(p + 6);
+                    FLIST_CSR4_35(__funnelshift_r(w5, w6, 22), j0 + 13);
+                    FLIST_CSR4_35(w6 >> 4,                     j0 + 14);
+                    FLIST_CSR4_35(w6 >> 18,                    j0 + 15);
+                }
+                #undef FLIST_CSR4_35
+            } else if (half_bpw == 8) {
+                const uint4* g4 = reinterpret_cast<const uint4*>(grp_codes);
+                uint32_t state = 0u;
+                #define FLIST_CSR4_40(W16, J_IDX) \
+                    FLIST_BPW4_QUAD_EMIT((W16), FLIST_CSR4_EMIT((J_IDX)))
+                #pragma unroll 1
+                for (int c = 0; c < 4; ++c) {
+                    const uint4 v = __ldg(g4 + c);
+                    const int j0 = c * 8;
+                    FLIST_CSR4_40(v.x,       j0 + 0);
+                    FLIST_CSR4_40(v.x >> 16, j0 + 1);
+                    FLIST_CSR4_40(v.y,       j0 + 2);
+                    FLIST_CSR4_40(v.y >> 16, j0 + 3);
+                    FLIST_CSR4_40(v.z,       j0 + 4);
+                    FLIST_CSR4_40(v.z >> 16, j0 + 5);
+                    FLIST_CSR4_40(v.w,       j0 + 6);
+                    FLIST_CSR4_40(v.w >> 16, j0 + 7);
+                }
+                #undef FLIST_CSR4_40
+            } else {
+                const int k_even = half_bpw >> 1;
+                const int k_odd = half_bpw - k_even;
+                const uint32_t mask_even = (1u << k_even) - 1u;
+                const uint32_t mask_odd = (1u << k_odd) - 1u;
+                int32_t word_idx = 0;
+                uint32_t cur_w = grp_codes[0];
+                uint32_t next_w = grp_codes[1];
+                int32_t bit_in_word = 0;
+                uint32_t state = 0u;
+                for (int j = 0; j < 32; ++j) {
+                    uint32_t w4 = 0u;
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const int k = ((p & 1) == 0) ? k_even : k_odd;
+                        const uint32_t m = ((p & 1) == 0) ? mask_even : mask_odd;
+                        uint32_t sym = (cur_w >> bit_in_word);
+                        if (bit_in_word + k > 32) {
+                            sym |= (next_w << (32 - bit_in_word));
+                        }
+                        sym &= m;
+                        bit_in_word += k;
+                        if (bit_in_word >= 32) {
+                            bit_in_word -= 32;
+                            word_idx += 1;
+                            cur_w = next_w;
+                            next_w = (word_idx + 1 < half_bpw * 2) ? grp_codes[word_idx + 1] : 0u;
+                        }
+                        state = ((state << k) | sym) & 0xFFFFu;
+                        const uint32_t idx = (state * kWeylMult) >> 24;
+                        w4 |= (static_cast<uint32_t>(s_lut_u8[idx]) << (p * 8));
+                    }
+                    FLIST_CSR4_EMIT(j);
+                }
             }
+            #undef FLIST_CSR4_EMIT
         }
-        #undef FLIST_CSR_DP4A_EMIT
 
-        mult = flist_load_group_mult(
-            all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, row, g, u8_scales);
-    }
-
-    #pragma unroll
-    for (int t = 0; t < 9; ++t) {
-        if (t < n_tok) {
-            if (row_in_cta < rows_per_cta && row < rows) {
-                s_part[row_in_cta * n_groups + g] = static_cast<float>(acc[t] * mult) * sx_sc[t][g];
-            }
-            __syncthreads();
-            if (tid < rows_per_cta) {
-                const int r = row0 + tid;
-                if (r < rows) {
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < n_tok) {
+                if (row_in_cta < rows_per_cta && row < rows) {
+                    s_part[row_in_cta * n_groups + g] = static_cast<float>(acc[t] * mult) * sx_sc[t][g];
+                }
+                __syncthreads();
+                if (tid < cta_rows) {
+                    const int r = row0 + tid;
                     float sum = 0.0f;
                     for (int k = 0; k < n_groups; ++k) {
                         sum = __fadd_rn(sum, s_part[tid * n_groups + k]);
                     }
-                    const float r_sc = all_row_scales[static_cast<size_t>(exp_id) * rows + r];
-                    y_out[static_cast<size_t>(s_pairs[t]) * rows + r] = sum * r_sc;
+                    y_out[static_cast<size_t>(s_pairs[t]) * rows + r] = sum * my_rsc;
                 }
+                __syncthreads();
             }
-            __syncthreads();
         }
     }
     pdl_trigger();
@@ -2399,10 +2357,10 @@ extern "C" __global__ void __launch_bounds__(288, 4) flist_ink2_moe_verify_dp4a(
     const int32_t n_groups = u8_scales ? -n_groups_arg : n_groups_arg;
 
     __shared__ alignas(256) int32_t s_lut_w[64]; //    256 B
-    __shared__ int32_t sx_q[8][18 * 32];         // 18,432 B
+    __shared__ int32_t sx_q[8][18 * 33];         // 19,008 B (33-stride -> 0 SMEM bank conflicts!)
     __shared__ float sx_sc[8][18];               //    576 B
     __shared__ int32_t s_pairs[8];               //     32 B
-    __shared__ float s_part[32 * 18];            //  2,304 B (Total = 21,600 B <= 3 CTAs/SM!)
+    __shared__ float s_part[32 * 18];            //  2,304 B (Total = 22,176 B -> 4 CTAs/SM in 100 KiB!)
 
     const int tid = threadIdx.x;                 // 0..287
     const int n_tok = (cnt < 8) ? cnt : 8;
@@ -2421,7 +2379,7 @@ extern "C" __global__ void __launch_bounds__(288, 4) flist_ink2_moe_verify_dp4a(
         const int p = s_pairs[t];
         const size_t x_row =
             (x_is_per_slot != 0) ? static_cast<size_t>(p) : static_cast<size_t>(p / top_k);
-        sx_q[t][j] = x_q[x_row * xq_words + j];
+        sx_q[t][(j >> 5) * 33 + (j & 31)] = x_q[x_row * xq_words + j];
     }
     const int total_sc = n_tok * n_groups;
     for (int idx = tid; idx < total_sc; idx += 288) {
@@ -2444,7 +2402,7 @@ extern "C" __global__ void __launch_bounds__(288, 4) flist_ink2_moe_verify_dp4a(
     const int row_in_cta = tid / n_groups;
     const int g = tid - row_in_cta * n_groups;
     const int row = row0 + row_in_cta;
-    const int g_off = g * 32;
+    const int g_off = g * 33;
 
     int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int32_t mult = 1;
