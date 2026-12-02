@@ -5555,6 +5555,7 @@ impl Qwen38GpuEngine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_hc_pre_batch(
         &self,
         stream: CUstream,
@@ -5563,6 +5564,8 @@ impl Qwen38GpuEngine {
         b_count: usize,
         refresh_norm: bool,
         prepacked_hc: bool,
+        need_f32: bool,
+        need_i8: bool,
     ) -> Result<(), String> {
         if let Some(kernels) = self.fns.gr_prefill.filter(|_| bb.alias_wide) {
             return self.launch_prefill_gr(
@@ -5572,6 +5575,8 @@ impl Qwen38GpuEngine {
                 b_count,
                 refresh_norm,
                 prepacked_hc,
+                need_f32,
+                need_i8,
                 kernels,
             );
         }
@@ -6158,6 +6163,8 @@ impl Qwen38GpuEngine {
                 b_count,
                 refresh_attn,
                 hc_prepacked && !refresh_attn,
+                false,
+                !Self::use_mxfp8_dense_prefill(),
             )?;
 
             match &layer.attn {
@@ -6831,7 +6838,16 @@ impl Qwen38GpuEngine {
 
             let mlp_packed =
                 self.launch_hc_post_batch(stream, bb, b_count, Some(layer.mlp_hc.hc_norm.ptr))?;
-            self.launch_hc_pre_batch(stream, &layer.mlp_hc, bb, b_count, false, mlp_packed)?;
+            self.launch_hc_pre_batch(
+                stream,
+                &layer.mlp_hc,
+                bb,
+                b_count,
+                false,
+                mlp_packed,
+                self.flist_fns.is_some(),
+                !Self::use_mxfp8_dense_prefill() || self.flist_fns.is_none(),
+            )?;
 
             let (mut rw, mut mx, mut rlog, mut sids, mut swts) = (
                 layer.router_bf16.ptr,
@@ -8237,7 +8253,7 @@ impl Qwen38GpuEngine {
                     .ok()
                     .and_then(|v| v.parse::<u32>().ok())
                     .filter(|&v| (1..=32).contains(&v))
-                    .unwrap_or(2);
+                    .unwrap_or(3);
                 let n_pairs = b_count * Q38_TOP_K;
                 let mut np_i32 = n_pairs as i32;
 
@@ -8250,8 +8266,8 @@ impl Qwen38GpuEngine {
                 self.launch_kern_3d(
                     stream,
                     f.q38_gather_sorted_x_i8,
-                    (n_pairs as u32, 1, 1),
-                    160,
+                    (n_pairs.div_ceil(4) as u32, 1, 1),
+                    128,
                     &mut p_g13,
                     "flist_q38_gather_sorted_x_w13",
                 )?;
@@ -8271,7 +8287,7 @@ impl Qwen38GpuEngine {
                 self.launch_kern_3d_smem(
                     stream,
                     f.q38_predecoded_grouped_tc_i8,
-                    (10, 512, m_splits),
+                    (10 * m_splits, 512, 1),
                     512,
                     76_288,
                     &mut p_tc13,
@@ -8296,8 +8312,8 @@ impl Qwen38GpuEngine {
                 self.launch_kern_3d(
                     stream,
                     f.q38_gather_sorted_x_i8,
-                    (n_pairs as u32, 1, 1),
-                    64,
+                    (n_pairs.div_ceil(4) as u32, 1, 1),
+                    128,
                     &mut p_g2,
                     "flist_q38_gather_sorted_x_w2",
                 )?;
@@ -8317,7 +8333,7 @@ impl Qwen38GpuEngine {
                 self.launch_kern_3d_smem(
                     stream,
                     f.q38_predecoded_grouped_tc_i8,
-                    (20, 512, m_splits),
+                    (20 * m_splits, 512, 1),
                     512,
                     76_288,
                     &mut p_tc2,
@@ -8689,7 +8705,16 @@ impl Qwen38GpuEngine {
         bb: &Qwen38BatchBuffers,
         b_count: usize,
     ) -> Result<(), String> {
-        self.launch_hc_pre_batch(stream, &self.final_hc, bb, b_count, true, false)?;
+        self.launch_hc_pre_batch(
+            stream,
+            &self.final_hc,
+            bb,
+            b_count,
+            true,
+            false,
+            true,
+            false,
+        )?;
         if let Some(ch) = self
             .cert_head
             .as_ref()

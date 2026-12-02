@@ -649,7 +649,9 @@ impl RowScratch {
     fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
         let mut last_err = String::new();
         let free_gib = ctx.mem_info().map_or(0, |(f, _)| f >> 30);
-        let caps: &[usize] = if free_gib >= 3 {
+        let caps: &[usize] = if free_gib >= 6 {
+            &[1024, 512, 256, 128, MTP_WARM_ROWS, 32, 16, 8]
+        } else if free_gib >= 3 {
             &[256, 128, MTP_WARM_ROWS, 32, 16, 8]
         } else {
             &[MTP_WARM_ROWS, 32, 16, 8]
@@ -1779,52 +1781,67 @@ impl Qwen38MtpDrafter {
             &mut kargs![hin, gam, nrm],
             "q38_hc_norm4_batch(mtp warm)",
         )?;
-        let (mut dw, mut dsc, mut dbi) = (hcp.down.w.ptr, hcp.down.sc.ptr, hcp.down.bi.ptr);
-        let (mut iw, mut isc, mut ibi, mut has_inj) = if let Some(inj) = &hcp.inject {
-            (inj.w.ptr, inj.sc.ptr, inj.bi.ptr, 1i32)
+        let used_wide_hc = if let Some(e) = eng {
+            e.try_mtp_hc_wide(
+                s,
+                (hcp.down.w.ptr, hcp.down.sc.ptr, hcp.down.bi.ptr),
+                (hcp.up.w.ptr, hcp.up.sc.ptr, hcp.up.bi.ptr),
+                b.normed.ptr,
+                b.low.ptr,
+                b.mixed.ptr,
+                n,
+            )?
         } else {
-            (0u64, 0u64, 0u64, 0i32)
+            false
         };
-        let (mut low, mut inj4, mut bc) = (b.low.ptr, b.inj4.ptr, n as i32);
-        if let Some(f_b9) = f.hc_down_b9 {
-            self.launch(
-                s,
-                f_b9,
-                (if has_inj == 1 { 41 } else { 40 }, rows.div_ceil(5)),
-                256,
-                &mut kargs![dw, dsc, dbi, iw, isc, ibi, nrm, low, inj4, bc, has_inj],
-                "q38_hc_down_inj_10k_b9(mtp warm)",
-            )?;
-        } else {
-            self.launch(
-                s,
-                f.hc_down_b4,
-                (if has_inj == 1 { 41 } else { 40 }, rows.div_ceil(4)),
-                256,
-                &mut kargs![dw, dsc, dbi, iw, isc, ibi, nrm, low, inj4, bc, has_inj],
-                "q38_hc_down_inj_10k_b4(mtp warm)",
-            )?;
-        }
-        let (mut uw, mut usc, mut ubi, mut mixed) =
-            (hcp.up.w.ptr, hcp.up.sc.ptr, hcp.up.bi.ptr, b.mixed.ptr);
-        if let Some(f_up9) = f.hc_up_b9 {
-            self.launch(
-                s,
-                f_up9,
-                (320, rows.div_ceil(9)),
-                256,
-                &mut kargs![uw, usc, ubi, low, nrm, mixed, bc],
-                "q38_hc_up_mix4_b9(mtp warm)",
-            )?;
-        } else {
-            self.launch(
-                s,
-                f.hc_up_b8,
-                (320, rows.div_ceil(8)),
-                256,
-                &mut kargs![uw, usc, ubi, low, nrm, mixed, bc],
-                "q38_hc_up_mix4_b8(mtp warm)",
-            )?;
+        if !used_wide_hc {
+            let (mut dw, mut dsc, mut dbi) = (hcp.down.w.ptr, hcp.down.sc.ptr, hcp.down.bi.ptr);
+            let (mut iw, mut isc, mut ibi, mut has_inj) = if let Some(inj) = &hcp.inject {
+                (inj.w.ptr, inj.sc.ptr, inj.bi.ptr, 1i32)
+            } else {
+                (0u64, 0u64, 0u64, 0i32)
+            };
+            let (mut low, mut inj4, mut bc) = (b.low.ptr, b.inj4.ptr, n as i32);
+            if let Some(f_b9) = f.hc_down_b9 {
+                self.launch(
+                    s,
+                    f_b9,
+                    (if has_inj == 1 { 41 } else { 40 }, rows.div_ceil(5)),
+                    256,
+                    &mut kargs![dw, dsc, dbi, iw, isc, ibi, nrm, low, inj4, bc, has_inj],
+                    "q38_hc_down_inj_10k_b9(mtp warm)",
+                )?;
+            } else {
+                self.launch(
+                    s,
+                    f.hc_down_b4,
+                    (if has_inj == 1 { 41 } else { 40 }, rows.div_ceil(4)),
+                    256,
+                    &mut kargs![dw, dsc, dbi, iw, isc, ibi, nrm, low, inj4, bc, has_inj],
+                    "q38_hc_down_inj_10k_b4(mtp warm)",
+                )?;
+            }
+            let (mut uw, mut usc, mut ubi, mut mixed) =
+                (hcp.up.w.ptr, hcp.up.sc.ptr, hcp.up.bi.ptr, b.mixed.ptr);
+            if let Some(f_up9) = f.hc_up_b9 {
+                self.launch(
+                    s,
+                    f_up9,
+                    (320, rows.div_ceil(9)),
+                    256,
+                    &mut kargs![uw, usc, ubi, low, nrm, mixed, bc],
+                    "q38_hc_up_mix4_b9(mtp warm)",
+                )?;
+            } else {
+                self.launch(
+                    s,
+                    f.hc_up_b8,
+                    (320, rows.div_ceil(8)),
+                    256,
+                    &mut kargs![uw, usc, ubi, low, nrm, mixed, bc],
+                    "q38_hc_up_mix4_b8(mtp warm)",
+                )?;
+            }
         }
         gemm(self, self.qkv_idx.r(), b.mixed.ptr, b.proj.ptr, n)?;
         let (mut qp, mut qn, mut kn, mut iqn, mut invf, mut pp) = (
