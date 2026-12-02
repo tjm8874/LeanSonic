@@ -130,7 +130,7 @@ impl Qwen38GpuEngine {
             idx_q_norm_w.ptr,
             idx_k_norm_w.ptr,
             self.inv_freq32.ptr,
-            self.d_pos.ptr,
+            self.qsa_pos_ptr(),
         );
         let (mut qrot, mut qgate, mut kc, mut vc, mut iq, mut irk, mut ibk) = (
             self.d_q_rot.ptr,
@@ -227,9 +227,12 @@ impl Qwen38GpuEngine {
         stream: CUstream,
         qk: &QsaFastKernels,
         bb: &Qwen38BatchBuffers,
+        layer_idx: usize,
         b_count: usize,
         pos_dev_ptr: CUdeviceptr,
         host_pos_base: usize,
+        cur_pos_orig: usize,
+        is_prefill_chunk: bool,
         q_norm_w: &DeviceBuf,
         k_norm_w: &DeviceBuf,
         idx_q_norm_w: &DeviceBuf,
@@ -276,6 +279,19 @@ impl Qwen38GpuEngine {
                 256,
                 &mut p_prep,
                 "q38_qsa_prep_batch",
+            )?;
+        }
+
+        if is_prefill_chunk && self.basin_kv.is_some() {
+            self.basin_kv_q38_after_prep(
+                stream,
+                layer_idx,
+                k_cache,
+                v_cache,
+                qrot,
+                b_count,
+                cur_pos_orig,
+                host_pos_base,
             )?;
         }
 
