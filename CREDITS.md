@@ -88,6 +88,9 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Ideas we learned from:**
   - long-context speculative-verify GQA attention (`PR #5640`): staging each KV split tile once
     with `cp.async` across all `B = 2..8` speculative verify rows while keeping per-warp online
+  - loopback-only admin route hardening (`PR #5946` / `#5942`, Apache License 2.0 — Issue `#421`):
+    fail-closed TCP `peer_addr().ip().is_loopback()` enforcement before reading request bodies on
+    privileged VRAM control endpoints (`POST /v1/vram`)
   - bounded `256 MiB` Direct-I/O row cache (`PR #5783`, Apache License 2.0 — Issue `#390`):
     fixed-budget LRU row cache preventing OS page-cache thrashing on low-RAM (`<= 32 GiB`) hosts
 
@@ -203,6 +206,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 | `crates/leansonic-core/src/{spec_sampling.rs,inkling2_dflash2.rs,inkling2_gpu.rs}`, `kernels/inkling2_dflash2_sm120.cu`, `spec/LeanSonic/Proofs/SpecVerify.lean` — Zero-buffer single-pass shortlist Leviathan rejection sampling (`df2_lm_head_shortlist_reject_q8`, `df2_shortlist_leviathan_verify`, `0 B` `[M, V]` logit DRAM), 64-bit `__clzll` tail-exact Gumbel-Max sampler (`e^-44` resolution), and `C = 16..64` multi-sequence `BatchDFlash2` expansion with single-sync async slot enqueue and confidence-adaptive `D-cut` | Frankengine (`Alexintosh/Frankengine`, Apache-2.0 License) | Implemented (#317) |
 | `kernels/{inkling2_dflash2_sm120.cu,inkling2_sm120.cu,qwen38_sm120.cu}`, `crates/leansonic-core/src/{inkling2_dflash2.rs,inkling2_gpu.rs,qwen38_gpu.rs}`, `spec/LeanSonic/Proofs/SpecVerify.lean` — DFlash 2 GQA `4×8` fused Window Attention (`df2_attn_q8_gqa4x8_{split,merge}`, 32× fewer KV ring reads, fixed 8-split rounding), single-barrier warp-sorted Top-16 (`df2_top16_part`, 17→1 `__syncthreads()`, `0-ULP`), empty-slot `df2_select` guard, and `<= 16 KiB` SMEM 4-row ILP `0-ULP` Router Sweep (`ink2_bf16_router_regx_b`, `q38_bf16_router_512_regx`) | Basalt (`jesdga95/basalt`, MIT — PR #974 by `@xyehya`, PR #970 by `@HyacinthLo`), TensorFold (`ashhart/TensorFold`, Apache-2.0 — PR #5626 by `@joshuaswarren`) | Implemented (#322) |
 | `crates/leansonic-core/src/{flist_quant.rs,inkling2_flist.rs}`, `kernels/inkling2_flist_sm120.cu`, `crates/leansonic-cli/src/main.rs`, `spec/LeanSonic/Proofs/FlistQuant.lean` — FLIST quantization (`FWHT-128` × LDLQ error diffusion × Weyl golden-angle `0x61C88647u` 16-bit Open-Start `INT8`-codebook trellis × Shifter `span <= 3` + 2-Step CD scale polish + Data-Free MoE Heat Ranking `0.5 bpw` mixed-bit allocation + deterministic SHA-256 pack converter `leansonic quantize-flist` + Blackwell `sm_120a` `dp4a` fused runtime kernels) | TFQ / TFQ5 (`ashhart/TFQ`, Apache-2.0 License), GPTQ / LDLQ / QuIP# / QTIP, Shifter Quantization (`arXiv:2611.33080`) | Implemented (#342, v1.7.0) |
+
+## inference-optimisation-skill
+
+- **Project:** inference-optimisation-skill
+- **URL:** https://github.com/sybil-solutions/inference-optimisation-skill
+- **License:** MIT License
+- **Ideas we learned from:**
+  - ceilings-first hill-climbing discipline, interleaved `ctl / cand / ctl` drift-resistant gating,
+    speculative `accepted_len` vs `step_time_ms` decomposition, `cN` wall-clock aggregate accounting,
+    and unified-memory/PCIe-AER measurement-trap guardrails (Issue `#423`), formalized cleanly in
+    `spec/LeanSonic/Proofs/RooflineLaws.lean` and `.agents/skills/leansonic_contribute/SKILL.md`.
 
 ## Clean-room and formal-verification scope
 
