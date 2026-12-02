@@ -426,6 +426,115 @@ impl Qwen38GpuEngine {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_mtp_hc_wide(
+        &self,
+        stream: CUstream,
+        down_planes: (CUdeviceptr, CUdeviceptr, CUdeviceptr),
+        up_planes: (CUdeviceptr, CUdeviceptr, CUdeviceptr),
+        normed_f32: CUdeviceptr,
+        low_f32: CUdeviceptr,
+        mixed_f32: CUdeviceptr,
+        batch: usize,
+    ) -> Result<bool, String> {
+        let Some(wp) = self.wide_prefill.as_ref() else {
+            return Ok(false);
+        };
+        let Some(gk) = self.fns.gdn_wy else {
+            return Ok(false);
+        };
+        let bb = &wp.batch;
+        if !bb.alias_wide || !bb.has_packed_mixed() || batch < 32 || batch > wp.rows {
+            return Ok(false);
+        }
+        let k_groups64 = Q38_HC_D / 64;
+        let x_bytes = ((batch * Q38_HC_D + 255) & !255) + batch * k_groups64 * 4 + 256;
+        let normed_fp16_bytes = (batch * Q38_HC_D * 2 + 255) & !255;
+        let dst_base = bb.work_base_ptr();
+        let (wt_ptr, wt_cap) = bb.weight_tile_region(batch);
+        let w_down_bytes = Q38_HC_LOW * Q38_HC_D + Q38_HC_LOW * k_groups64 * 4 + 256;
+        let w_up_bytes = Q38_HC_D * Q38_HC_LOW * 2;
+        if dst_base + (x_bytes.max(normed_fp16_bytes) as u64) > wt_ptr
+            || wt_cap < w_down_bytes.max(w_up_bytes)
+        {
+            return Ok(false);
+        }
+        let use_mxfp8 = Self::use_mxfp8_dense_prefill();
+        let (mut x_q, mut x_sc, mut x_sc_st) =
+            self.quant_prefill_i8_to(stream, normed_f32, 0, batch, Q38_HC_D, k_groups64, dst_base)?;
+        let mut wi = wt_ptr;
+        let mut ws = wt_ptr + ((Q38_HC_LOW * Q38_HC_D + 255) & !255) as u64;
+        let (mut dw, mut dsc, mut dbi) = down_planes;
+        let mut g64_all = (Q38_HC_LOW * k_groups64) as i32;
+        let mut kg_hc = k_groups64 as i32;
+        let mut w_sc_st = Q38_HC_LOW as i32;
+        let mut u_args = kargs![dw, dsc, dbi, g64_all, kg_hc, w_sc_st, wi, ws];
+        self.launch_kern(
+            stream,
+            if use_mxfp8 {
+                gk.prefill_unpack_w_e4m3
+            } else {
+                gk.prefill_unpack_w_i8
+            },
+            ((g64_all as u32).div_ceil(16), 1),
+            256,
+            &mut u_args,
+            "q38_mtp_hc_unpack_down",
+        )?;
+        let (mut low_out, mut inj_out) = (low_f32, 0u64);
+        let (mut count, mut nr, mut nc, mut stride, mut post) = (
+            batch as i32,
+            Q38_HC_LOW as i32,
+            Q38_HC_D as i32,
+            Q38_HC_LOW as i32,
+            1i32,
+        );
+        let mut g_args = kargs![
+            x_q, x_sc, wi, ws, low_out, inj_out, count, nr, nc, stride, post, x_sc_st, w_sc_st
+        ];
+        self.launch_kern(
+            stream,
+            if use_mxfp8 {
+                gk.prefill_mxfp8_gemm64x128
+            } else {
+                gk.prefill_i8_gemm64x128
+            },
+            (3, (batch as u32).div_ceil(64)),
+            256,
+            &mut g_args,
+            "q38_mtp_hc_down_wide",
+        )?;
+
+        let mut normed_fp16 = dst_base;
+        self.pack_prefill_input_to(stream, normed_f32, normed_fp16, batch * Q38_HC_D, 0, 0)?;
+        let mut low_fp16 = bb.gr_low_fp16_ptr(batch);
+        self.pack_prefill_input_to(stream, low_f32, low_fp16, batch * Q38_HC_LOW, 0, 0)?;
+        let mut up_fp16 = wt_ptr;
+        self.unpack_weight_slice(stream, up_planes, up_fp16, Q38_HC_D, Q38_HC_LOW)?;
+        let (mut out_f32, mut out_fp16) = (mixed_f32, bb.packed_mixed_ptr(batch));
+        let (mut mi8, mut msc, mut msc_st) = (0u64, 0u64, 0i32);
+        let mut up_args = kargs![
+            low_fp16,
+            up_fp16,
+            normed_fp16,
+            out_f32,
+            out_fp16,
+            mi8,
+            msc,
+            msc_st,
+            count
+        ];
+        self.launch_kern(
+            stream,
+            gk.gr_up_packed64,
+            (20, (batch as u32).div_ceil(64)),
+            256,
+            &mut up_args,
+            "q38_mtp_hc_up_wide",
+        )?;
+        Ok(true)
+    }
+
     // Reuse the top of the wide scratch arena for unpacked FP16 weight tiles;
     // output rows retain the full stride.
     #[allow(clippy::too_many_arguments)]
@@ -727,6 +836,8 @@ impl Qwen38GpuEngine {
         batch: usize,
         refresh: bool,
         prepacked_hc: bool,
+        need_f32: bool,
+        need_i8: bool,
         k: GrKernels,
     ) -> Result<(), String> {
         let (mut input, mut rs, mut gamma, mut low, mut count) = (
@@ -1084,13 +1195,13 @@ impl Qwen38GpuEngine {
                 let mut low_fp16 = bb.gr_low_fp16_ptr(batch);
                 self.pack_prefill_input_to(stream, low, low_fp16, batch * Q38_HC_LOW, 0, 0)?;
                 self.unpack_weight_slice(stream, up_planes, packed_w, Q38_HC_D, Q38_HC_LOW)?;
-                let mut out_f32 = if batch >= WEIGHT_TILE_MIN_ROWS && self.flist_fns.is_none() {
+                let mut out_f32 = if batch >= WEIGHT_TILE_MIN_ROWS && !need_f32 {
                     0u64
                 } else {
                     bb.mixed_ptr(batch)
                 };
                 let mut out_fp16 = bb.packed_mixed_ptr(batch);
-                let (mut mi8, mut msc, mut msc_st) = if batch >= I8_TILE_MIN_ROWS {
+                let (mut mi8, mut msc, mut msc_st) = if batch >= I8_TILE_MIN_ROWS && need_i8 {
                     bb.mixed_i8_slice_ptrs(0)
                 } else {
                     (0, 0, 0)

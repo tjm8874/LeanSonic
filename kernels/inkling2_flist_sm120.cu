@@ -1545,6 +1545,25 @@ extern "C" __global__ void __launch_bounds__(320, 4) flist_q38_moe_gemv_i8_dp4a(
     pdl_trigger();
 }
 
+__device__ __forceinline__ uint32_t flist_pack_f16x2_rn(float a, float b) {
+    uint32_t out;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
+    return out;
+}
+
+__device__ __forceinline__ float4 flist_unpack_f16x4(uint2 v) {
+    float a, b, c, d;
+    const uint16_t h0 = static_cast<uint16_t>(v.x & 0xFFFFu);
+    const uint16_t h1 = static_cast<uint16_t>(v.x >> 16);
+    const uint16_t h2 = static_cast<uint16_t>(v.y & 0xFFFFu);
+    const uint16_t h3 = static_cast<uint16_t>(v.y >> 16);
+    asm("cvt.f32.f16 %0, %1;" : "=f"(a) : "h"(h0));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(b) : "h"(h1));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(c) : "h"(h2));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(d) : "h"(h3));
+    return make_float4(a, b, c, d);
+}
+
 __device__ __forceinline__ uint32_t flist_pack_bf16x2_rn(float a, float b) {
     uint32_t out;
     asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
@@ -1674,7 +1693,7 @@ extern "C" __global__ void __launch_bounds__(256, 6) flist_q38_moe_weighted_add(
             #pragma unroll
             for (int k = 0; k < 10; ++k) {
                 const float wk = wts[k];
-                const float4 v = flist_unpack_bf16x4(base2[static_cast<size_t>(k) * d_dim4]);
+                const float4 v = flist_unpack_f16x4(base2[static_cast<size_t>(k) * d_dim4]);
                 acc.x = __fmaf_rn(v.x, wk, acc.x);
                 acc.y = __fmaf_rn(v.y, wk, acc.y);
                 acc.z = __fmaf_rn(v.z, wk, acc.z);
@@ -2752,7 +2771,7 @@ __device__ __forceinline__ void flist_ldsm_x4_b16(
 // Gathers `x_q_u128[x_row]` + `x_scale[x_row]` ONCE into contiguous `sorted_x_q` / `sorted_x_sc`
 // inside dead scratch (`d_down_out` for `w13`, `d_gu_out` for `w2`, `0 B` extra VRAM), eliminating
 // `10x`–`20x` repeated scattered DRAM gathers across N-tiles!
-extern "C" __global__ void __launch_bounds__(160, 6) flist_q38_gather_sorted_x_i8(
+extern "C" __global__ void __launch_bounds__(128, 8) flist_q38_gather_sorted_x_i8(
     const uint4* __restrict__ x_q_u128,        // [B (or B*10), n_groups * 8]
     const float* __restrict__ x_scale,         // [B (or B*10), n_groups]
     const int32_t* __restrict__ exp_pairs,     // [n_pairs] pair = (b << 8) | slot
@@ -2762,23 +2781,24 @@ extern "C" __global__ void __launch_bounds__(160, 6) flist_q38_gather_sorted_x_i
     uint4* __restrict__ sorted_x_q,            // [n_pairs, n_groups * 8]
     float* __restrict__ sorted_x_sc) {         // [n_pairs, n_groups]
     pdl_wait();
-    const int ord = static_cast<int>(blockIdx.x);
-    if (ord >= n_pairs) {
-        pdl_trigger();
-        return;
-    }
-    const int32_t n_groups = (n_groups_arg < 0) ? -n_groups_arg : n_groups_arg;
-    const int pr_raw = exp_pairs[ord];
-    const int pr = (pr_raw >> 8) * 10 + (pr_raw & 0xFF);
-    const size_t x_row = (x_is_per_slot != 0) ? static_cast<size_t>(pr) : static_cast<size_t>(pr / 10);
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int ord = static_cast<int>(blockIdx.x) * 4 + warp_id;
+    if (ord < n_pairs) {
+        const int32_t n_groups = (n_groups_arg < 0) ? -n_groups_arg : n_groups_arg;
+        const int pr_raw = exp_pairs[ord];
+        const int pr = (pr_raw >> 8) * 10 + (pr_raw & 0xFF);
+        const size_t x_row = (x_is_per_slot != 0) ? static_cast<size_t>(pr) : static_cast<size_t>(pr / 10);
 
-    const int tid = threadIdx.x;
-    const int n_u128 = n_groups * 8;
-    for (int idx = tid; idx < n_u128; idx += blockDim.x) {
-        sorted_x_q[static_cast<size_t>(ord) * n_u128 + idx] = x_q_u128[x_row * n_u128 + idx];
-    }
-    if (tid < n_groups) {
-        sorted_x_sc[static_cast<size_t>(ord) * n_groups + tid] = x_scale[x_row * n_groups + tid];
+        const int n_u128 = n_groups * 8;
+        const uint4* __restrict__ src_q = x_q_u128 + x_row * n_u128;
+        uint4* __restrict__ dst_q = sorted_x_q + static_cast<size_t>(ord) * n_u128;
+        for (int idx = lane; idx < n_u128; idx += 32) {
+            dst_q[idx] = src_q[idx];
+        }
+        if (lane < n_groups) {
+            sorted_x_sc[static_cast<size_t>(ord) * n_groups + lane] = x_scale[x_row * n_groups + lane];
+        }
     }
     pdl_trigger();
 }
@@ -2813,10 +2833,16 @@ extern "C" __global__ void __launch_bounds__(512, 1) flist_q38_predecoded_groupe
     const bool bf16_out = (rows_arg < 0);
     const int32_t rows = bf16_out ? -rows_arg : rows_arg;
     const int32_t n_groups = (n_groups_arg < 0) ? -n_groups_arg : n_groups_arg;
+    const int n_row_tiles = (rows + 127) >> 7;
+    const int m_splits_x = static_cast<int>(gridDim.x) / n_row_tiles;
+    const bool swizzled_x = (gridDim.z == 1 && m_splits_x > 1);
+    const int row_tile = swizzled_x ? (static_cast<int>(blockIdx.x) / m_splits_x) : static_cast<int>(blockIdx.x);
+    const int m_split_id = swizzled_x ? (static_cast<int>(blockIdx.x) - row_tile * m_splits_x) : static_cast<int>(blockIdx.z);
+    const int m_splits_eff = swizzled_x ? m_splits_x : static_cast<int>(gridDim.z);
     const int exp_id = blockIdx.y;
     const int off0 = exp_off[exp_id];
     const int cnt = exp_off[exp_id + 1] - off0;
-    const int t_start = static_cast<int>(blockIdx.z) * 128;
+    const int t_start = m_split_id * 128;
     if (t_start >= cnt) {
         pdl_trigger();
         return;
@@ -2833,10 +2859,10 @@ extern "C" __global__ void __launch_bounds__(512, 1) flist_q38_predecoded_groupe
     const int wt = warp & 3;                   // 0..3 (`32` tokens each = `128` tokens!)
     const int gid = lane >> 2;                 // 0..7
     const int tid4 = lane & 3;                 // 0..3
-    const int row0 = static_cast<int>(blockIdx.x) * 128;
+    const int row0 = row_tile * 128;
     const size_t exp_row_base = static_cast<size_t>(exp_id) * rows;
 
-    const int m_stride = static_cast<int>(gridDim.z) * 128;
+    const int m_stride = m_splits_eff * 128;
     for (int t0 = t_start; t0 < cnt; t0 += m_stride) {
         const int t_len = (cnt - t0 < 128) ? (cnt - t0) : 128;
         if (tid < t_len) {
@@ -2994,15 +3020,21 @@ extern "C" __global__ void __launch_bounds__(512, 1) flist_q38_predecoded_groupe
             const size_t p_off = static_cast<size_t>(s->s_pairs[t]) * rows + row0;
             const int c4 = lane * 4;
             if (bf16_out) {
-                uint2* y_bf16 = reinterpret_cast<uint2*>(y_out);
+                uint2* y_f16 = reinterpret_cast<uint2*>(y_out);
                 if (full_row_tile || row0 + c4 + 3 < rows) {
-                    y_bf16[(p_off + c4) >> 2] = make_uint2(
-                        flist_pack_bf16x2_rn(s->s_Y[t][c4], s->s_Y[t][c4 + 1]),
-                        flist_pack_bf16x2_rn(s->s_Y[t][c4 + 2], s->s_Y[t][c4 + 3]));
+                    y_f16[(p_off + c4) >> 2] = make_uint2(
+                        flist_pack_f16x2_rn(s->s_Y[t][c4], s->s_Y[t][c4 + 1]),
+                        flist_pack_f16x2_rn(s->s_Y[t][c4 + 2], s->s_Y[t][c4 + 3]));
                 }
             } else if (full_row_tile) {
-                *reinterpret_cast<float4*>(y_out + p_off + c4) = make_float4(
-                    s->s_Y[t][c4], s->s_Y[t][c4 + 1], s->s_Y[t][c4 + 2], s->s_Y[t][c4 + 3]);
+                const float v0 = s->s_Y[t][c4];
+                const float v1 = s->s_Y[t][c4 + 1];
+                const float v2 = s->s_Y[t][c4 + 2];
+                const float v3 = s->s_Y[t][c4 + 3];
+                asm volatile(
+                    "st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+                    :: "l"(y_out + p_off + c4), "f"(v0), "f"(v1), "f"(v2), "f"(v3)
+                    : "memory");
             } else {
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
