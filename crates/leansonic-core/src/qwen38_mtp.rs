@@ -278,6 +278,7 @@ struct RowFns {
     gemm_tc: Option<CUfunction>,
     hc_norm4: CUfunction,
     hc_down_b4: CUfunction,
+    hc_down_b9: Option<CUfunction>,
     hc_up_b8: CUfunction,
     hc_up_b9: Option<CUfunction>,
     qsa_prep: CUfunction,
@@ -946,6 +947,7 @@ impl Qwen38MtpDrafter {
                     gemm_tc: q4_tc_bf16,
                     hc_norm4: get(ctx, q38, "q38_hc_norm4_batch")?,
                     hc_down_b4: get(ctx, q38, "q38_hc_down_inj_10k_b4")?,
+                    hc_down_b9: get(ctx, q38, "q38_hc_down_inj_10k_b9").ok(),
                     hc_up_b8: get(ctx, q38, "q38_hc_up_mix4_b8")?,
                     hc_up_b9: get(ctx, q38, "q38_hc_up_mix4_b9").ok(),
                     qsa_prep: get(ctx, q38, "q38_qsa_prep_batch")?,
@@ -1693,7 +1695,7 @@ impl Qwen38MtpDrafter {
                 return me.launch(
                     s,
                     f_tc,
-                    ((m.rows as u32).div_ceil(32), (bc as u32).div_ceil(9)),
+                    ((m.rows as u32).div_ceil(32), (bc as u32).div_ceil(16)),
                     256,
                     &mut kargs![w, sc, bi, px, py, r, cl, bcount, md],
                     "q38_q4_gemm_b8_tc_bf16(mtp warm)",
@@ -1784,14 +1786,25 @@ impl Qwen38MtpDrafter {
             (0u64, 0u64, 0u64, 0i32)
         };
         let (mut low, mut inj4, mut bc) = (b.low.ptr, b.inj4.ptr, n as i32);
-        self.launch(
-            s,
-            f.hc_down_b4,
-            (if has_inj == 1 { 41 } else { 40 }, rows.div_ceil(4)),
-            256,
-            &mut kargs![dw, dsc, dbi, iw, isc, ibi, nrm, low, inj4, bc, has_inj],
-            "q38_hc_down_inj_10k_b4(mtp warm)",
-        )?;
+        if let Some(f_b9) = f.hc_down_b9 {
+            self.launch(
+                s,
+                f_b9,
+                (if has_inj == 1 { 41 } else { 40 }, rows.div_ceil(5)),
+                256,
+                &mut kargs![dw, dsc, dbi, iw, isc, ibi, nrm, low, inj4, bc, has_inj],
+                "q38_hc_down_inj_10k_b9(mtp warm)",
+            )?;
+        } else {
+            self.launch(
+                s,
+                f.hc_down_b4,
+                (if has_inj == 1 { 41 } else { 40 }, rows.div_ceil(4)),
+                256,
+                &mut kargs![dw, dsc, dbi, iw, isc, ibi, nrm, low, inj4, bc, has_inj],
+                "q38_hc_down_inj_10k_b4(mtp warm)",
+            )?;
+        }
         let (mut uw, mut usc, mut ubi, mut mixed) =
             (hcp.up.w.ptr, hcp.up.sc.ptr, hcp.up.bi.ptr, b.mixed.ptr);
         if let Some(f_up9) = f.hc_up_b9 {
@@ -2409,9 +2422,16 @@ pub fn spec_reserve_verify(
     eng.release_verify_rows()?;
     let free =
         |eng: &crate::qwen38_gpu::Qwen38GpuEngine| eng.cuda_ctx().mem_info().map_or(0, |(f, _)| f);
-    let mut depths = vec![k_max];
+    let mut depths = Vec::new();
+    if adaptive && k_max >= 8 {
+        let suffix_cap = crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH - 1;
+        if suffix_cap > k_max {
+            depths.push(suffix_cap);
+        }
+    }
+    depths.push(k_max);
     if adaptive {
-        depths.extend([3, 2, 1].into_iter().filter(|&k| k < k_max));
+        depths.extend([8, 3, 2, 1].into_iter().filter(|&k| k < k_max));
     }
     for &k in &depths {
         if free(eng) < k * row + MARGIN {

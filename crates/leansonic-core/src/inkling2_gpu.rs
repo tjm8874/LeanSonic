@@ -134,15 +134,15 @@ pub const GLOBAL_LAYERS: [usize; 4] = [5, 11, 17, 23];
 /// global KV when `max_ctx > AUTO_INT8_KV_MIN_CTX` and `LEANSONIC_KV` is unset.
 const AUTO_INT8_KV_MAX_VRAM: usize = 16_896 << 20; // 16.5 GiB
 const AUTO_INT8_KV_MIN_CTX: usize = 8_192;
-pub const MAX_BATCH_TOKENS: usize = 8192;
+pub const MAX_BATCH_TOKENS: usize = 16384;
 /// Rows of one multi-sequence decode round (#107) when `LEANSONIC_SEQS` > 1.
 pub const MAX_MS_ROWS: usize = 64;
 const NVFP4_LAYERS: usize = 20;
 const EXPERT_PAGE: usize = 64;
-pub const MAX_SPEC_TOKENS: usize = 8;
+pub const MAX_SPEC_TOKENS: usize = 16;
 pub const TAP_SLOTS: [usize; 3] = [4, 28, 46];
-const CONV_SEQ_STEPS: usize = MAX_SPEC_TOKENS + 3; // 11
-const CONV_SEQ_SLOT_FLOATS: usize = (1024 + 1024 + D + D) * CONV_SEQ_STEPS; // 6656 * 11 = 73,216
+const CONV_SEQ_STEPS: usize = MAX_SPEC_TOKENS + 3; // 19
+const CONV_SEQ_SLOT_FLOATS: usize = (1024 + 1024 + D + D) * CONV_SEQ_STEPS; // 6656 * 19 = 126,464
 /// Verify-round `short_conv4` inputs per slot: `(1024 + 1024 + D + D) * MAX_MS_ROWS` floats.
 const CONV_XREC_SLOT_FLOATS: usize = (1024 + 1024 + D + D) * MAX_MS_ROWS;
 const QRGS_ROWS: usize = N_HEAD * HD + N_REL * N_HEAD + N_HEAD * HD + N_HEAD; // 6552
@@ -908,6 +908,7 @@ struct KernelFns {
     gqa_attn_split_fused_q8_dec_i8: Option<CUfunction>,
     gqa_attn_split_fused_q8_verify: Option<CUfunction>,
     gqa_attn_split_fused_q8_verify_i8: Option<CUfunction>,
+    gqa_attn_split_fused_q8_verify_tc16: Option<CUfunction>,
     argmax_par_and_inc_pos: Option<CUfunction>,
     argmax_par_b: Option<CUfunction>,
     depth_mix_rmsnorm_f32_quant_q8_64_b: Option<CUfunction>,
@@ -926,6 +927,7 @@ struct KernelFns {
     gqa_attn_g1_q8_16_2t_decode: Option<CUfunction>,
     gqa_attn_split_fused_q8_16_2t_dec: Option<CUfunction>,
     gqa_attn_split_fused_q8_16_2t_verify: Option<CUfunction>,
+    gqa_attn_split_fused_q8_16_2t_verify_tc16: Option<CUfunction>,
 }
 
 impl KernelFns {
@@ -3695,7 +3697,7 @@ impl Inkling2GpuEngine {
                 s.parse::<usize>()
                     .ok()
                     .filter(|n| (EXPERT_PAGE..=MAX_BATCH_TOKENS).contains(n) && n.is_power_of_two())
-                    .ok_or("LEANSONIC_PREFILL_CHUNK must be 64, 128, 256, 512, 1024, 2048, 4096 or 8192")?,
+                    .ok_or("LEANSONIC_PREFILL_CHUNK must be 64, 128, 256, 512, 1024, 2048, 4096, 8192 or 16384")?,
             ),
             Err(std::env::VarError::NotPresent) => None,
             Err(e) => return Err(e.to_string()),
@@ -3714,10 +3716,14 @@ impl Inkling2GpuEngine {
                 let headroom = budget - expert_bytes;
                 let auto_cap = if explicit_chunk.is_some() {
                     MAX_BATCH_TOKENS
+                } else if headroom >= (8 << 30) {
+                    16384
+                } else if headroom >= (4 << 30) {
+                    8192
                 } else {
                     4096 // `4096 * 8 * 2592 B = 84.9 MB <= 96 MiB` L2 cache!
                 };
-                for width in [8192, 4096, 2048, 1024, 512, 256, 128] {
+                for width in [16384, 8192, 4096, 2048, 1024, 512, 256, 128] {
                     if width > auto_cap || width > limit || width > max_ctx {
                         continue;
                     }
@@ -3829,7 +3835,12 @@ impl Inkling2GpuEngine {
         if eng.cert_head.is_none() {
             eng.init_cert_head(placement_reserve)?;
         }
-        if std::env::var("LEANSONIC_GATE_SINGLE_LAYOUT").is_ok_and(|setting| setting == "1") {
+        let use_single_layout = match std::env::var("LEANSONIC_GATE_SINGLE_LAYOUT").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => std::env::var_os("LEANSONIC_GATE_CACHE_MIB").is_none(),
+        };
+        if use_single_layout {
             eng.reorder_resident_gates()?;
         } else {
             eng.cache_gate_weights(placement_reserve)?;
@@ -4613,6 +4624,8 @@ impl Inkling2GpuEngine {
             gqa_attn_split_fused_q8_verify: get_fn("ink2_gqa_attn_split_fused_q8_verify").ok(),
             gqa_attn_split_fused_q8_verify_i8: get_fn("ink2_gqa_attn_split_fused_q8_verify_i8")
                 .ok(),
+            gqa_attn_split_fused_q8_verify_tc16: get_fn("ink2_gqa_attn_split_fused_q8_verify_tc16")
+                .ok(),
             argmax_par_and_inc_pos: get_fn("ink2_argmax_par_and_inc_pos").ok(),
             argmax_par_b: get_fn("ink2_argmax_par_b").ok(),
             depth_mix_rmsnorm_f32_quant_q8_64_b: get_fn("ink2_depth_mix_rmsnorm_f32_quant_q8_64_b")
@@ -4635,6 +4648,10 @@ impl Inkling2GpuEngine {
                 .ok(),
             gqa_attn_split_fused_q8_16_2t_verify: get_fn(
                 "ink2_gqa_attn_split_fused_q8_16_2t_verify",
+            )
+            .ok(),
+            gqa_attn_split_fused_q8_16_2t_verify_tc16: get_fn(
+                "ink2_gqa_attn_split_fused_q8_16_2t_verify_tc16",
             )
             .ok(),
         })
@@ -5619,7 +5636,11 @@ impl Inkling2GpuEngine {
             let max_n_verify = self.host_pos + b_len;
             let kv_elem_bytes = if pks != 0 { 1usize } else { 2usize };
             let global_kv_bytes = max_n_verify * N_KV * (2 * HD) * kv_elem_bytes;
-            let l2_thresh = 2 * self.ctx.l2_cache_bytes;
+            let l2_thresh = if b_len > 8 {
+                self.ctx.l2_cache_bytes / 4
+            } else {
+                2 * self.ctx.l2_cache_bytes
+            };
             let l2_over_threshold = match std::env::var("LEANSONIC_SINGLE_SWEEP_MIN_CTX")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -5628,6 +5649,38 @@ impl Inkling2GpuEngine {
                 None => global_kv_bytes > l2_thresh,
             };
             if b_len > 1 && is_global != 0 && self.single_sweep_verify_gqa && l2_over_threshold {
+                if b_len > 4
+                    && pks == 0
+                    && !std::env::var("LEANSONIC_NO_VERIFY_TC16").is_ok_and(|v| v == "1")
+                {
+                    let tc16_fn = if use_q8_16_2t {
+                        self.fns.gqa_attn_split_fused_q8_16_2t_verify_tc16
+                    } else {
+                        self.fns.gqa_attn_split_fused_q8_verify_tc16
+                    };
+                    if let Some(f_tc16) = tc16_fn {
+                        let mut blen_i32 = b_len as i32;
+                        let mut pdone = self.d_sync_counters.ptr;
+                        let mut pq8 = out_q8_ptr;
+                        let mut psc = out_sc64_ptr;
+                        let mut tc16_args: [*mut c_void; 13] = [
+                            (&mut pqrgs as *mut _) as *mut c_void,
+                            (&mut qstride as *mut _) as *mut c_void,
+                            (&mut prp as *mut _) as *mut c_void,
+                            (&mut pkc as *mut _) as *mut c_void,
+                            (&mut pvc as *mut _) as *mut c_void,
+                            (&mut ppos as *mut _) as *mut c_void,
+                            (&mut cap as *mut _) as *mut c_void,
+                            (&mut blen_i32 as *mut _) as *mut c_void,
+                            (&mut pml as *mut _) as *mut c_void,
+                            (&mut po as *mut _) as *mut c_void,
+                            (&mut pdone as *mut _) as *mut c_void,
+                            (&mut pq8 as *mut _) as *mut c_void,
+                            (&mut psc as *mut _) as *mut c_void,
+                        ];
+                        return self.launch_pdl(stream, f_tc16, (8, fused_g), 192, &mut tc16_args);
+                    }
+                }
                 let verify_fn = if use_q8_16_2t {
                     self.fns.gqa_attn_split_fused_q8_16_2t_verify
                 } else if pks != 0 {
@@ -7580,17 +7633,26 @@ impl Inkling2GpuEngine {
     }
 
     fn enqueue_drafter_context(&mut self, rows: usize) -> Result<(), String> {
+        self.enqueue_drafter_context_tail(rows, crate::inkling2_dflash2::DF2_WINDOW)
+    }
+
+    fn enqueue_drafter_context_tail(
+        &mut self,
+        rows: usize,
+        df2_keep_tail: usize,
+    ) -> Result<(), String> {
         if let Some(df2) = &mut self.dflash2 {
             let taps = self
                 .prefill
                 .d_taps
                 .as_ref()
                 .ok_or("missing drafter tap storage")?;
-            df2.enqueue_add_ctx(
+            df2.enqueue_add_ctx_tail(
                 self.ctx.compute_stream,
                 taps.ptr,
                 self.prefill.capacity,
                 rows,
+                df2_keep_tail,
             )?;
         }
         if let Some(drafter) = &mut self.drafter {
@@ -7893,7 +7955,11 @@ impl Inkling2GpuEngine {
                 head_mode,
                 false,
             )?;
-            self.enqueue_drafter_context(chunk_len)?;
+            let rem_after = tokens.len() - (offset + chunk_len);
+            let df2_keep = crate::inkling2_dflash2::DF2_WINDOW
+                .saturating_sub(rem_after)
+                .min(chunk_len);
+            self.enqueue_drafter_context_tail(chunk_len, df2_keep)?;
             self.host_pos += chunk_len;
             offset += chunk_len;
 
@@ -8854,10 +8920,22 @@ impl Inkling2GpuEngine {
             // 24/24, untimed Suffix rounds ran at 1.4–1.9 tok/step on prose / chat, 11% under solo.
             // (Spilled runs without a neural drafter only copy >= 8-token repeats: unchanged.)
             let step_t0 = (pause_enabled && (has_neural == spilled)).then(Instant::now);
-            let copied = if max_draft == 0 || paused {
+            let copy_max_draft = if !spilled && self.spec_k > 0 {
+                std::env::var("LEANSONIC_SPEC_COPY_MAX")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(MAX_SPEC_TOKENS - 1)
+                    .min(MAX_SPEC_TOKENS - 1)
+                    .min(rem_steps.saturating_sub(1))
+                    .min(self.max_ctx.saturating_sub(self.host_pos + 1))
+                    .min(short_cap)
+            } else {
+                max_draft
+            };
+            let copied = if copy_max_draft == 0 || paused {
                 Vec::new()
             } else {
-                copy_index.run(&full_hist, cur_tok, max_draft)
+                copy_index.run(&full_hist, cur_tok, copy_max_draft)
             };
             let drafts = if max_draft == 0 || paused {
                 Vec::new()
@@ -9354,7 +9432,7 @@ impl Inkling2GpuEngine {
             }
         }
         let grid_x = (rows as u32).div_ceil(16);
-        if b_len <= 8
+        if b_len <= MAX_SPEC_TOKENS
             && cols <= 3072
             && std::env::var("LEANSONIC_Q8_R8_B8").map_or(true, |v| v != "0")
         {
@@ -9398,9 +9476,9 @@ impl Inkling2GpuEngine {
             }
         }
         let grid_y = (b_len as u32).div_ceil(8);
-        // #107: multi-sequence rounds use `ink2_q8_dp4a_gemm_b` arithmetic with 4 or 8 token
-        // tiles per block, so each weight fragment is loaded once for up to 64 tokens.
-        if self.ms_rows.get() != 0 && self.ms_gemm_tiles {
+        // #107 / #420: multi-sequence and `9..=16` verify rounds use `ink2_q8_dp4a_gemm_b`
+        // arithmetic with 4 or 8 token tiles per block, loading each weight fragment once.
+        if (self.ms_rows.get() != 0 || b_len <= MAX_SPEC_TOKENS) && self.ms_gemm_tiles {
             let wide = grid_y > 4;
             let f = if wide {
                 self.fns.q8_dp4a_gemm_b_ms8
@@ -10355,7 +10433,9 @@ impl Inkling2GpuEngine {
                 let long_splits: u32 = std::env::var("LEANSONIC_LONG_SPLITS")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(if b_len >= 4096 && self.host_pos < 24_576 {
+                    .unwrap_or(if b_len >= 16384 && self.host_pos == 0 {
+                        2
+                    } else if b_len >= 4096 && self.host_pos < 24_576 {
                         3
                     } else if b_len >= 4096 || self.ctx.device_name.contains("4500") {
                         5
@@ -11276,8 +11356,10 @@ impl Inkling2GpuEngine {
                 self.fns.router_topk8_groups_par_b,
             ) {
                 Some((f_par, 1024u32))
-            } else {
+            } else if b_len <= 8 {
                 self.fns.router_topk8_groups_b.map(|f| (f, 256u32))
+            } else {
+                None
             }
         } else {
             None
@@ -11382,7 +11464,7 @@ impl Inkling2GpuEngine {
         let mut moe_wrote_f16 = false;
         let mut moe_fused_conv_done = false;
         let allow_verify_down_conv = self.ms_rows.get() == 0
-            && b_len <= MAX_SPEC_TOKENS
+            && b_len <= 8
             && std::env::var("LEANSONIC_VERIFY_DOWN_CONV").map_or(b_len == 1, |v| v != "0");
         let mlp_seq_ptr = if record_seq {
             slot_seq_base + (4352 * CONV_SEQ_STEPS * 4) as u64
@@ -11394,6 +11476,11 @@ impl Inkling2GpuEngine {
             ExpertScales::Nvfp4 { s13, a13, s2, a2 } => {
                 let (opt_up, opt_dn, nvfp4_grid_x, nvfp4_block, nvfp4_tile_toks, nvfp4_smem) =
                     if b_len >= self.nvfp4_t160_min
+                        && self
+                            .gate_stage_cache
+                            .get(il)
+                            .and_then(Option::as_ref)
+                            .is_none()
                         && s13.kernels.nvfp4_tc_up_situ_t160.is_some()
                         && s2.kernels.nvfp4_tc_down_t160.is_some()
                     {
@@ -11422,7 +11509,12 @@ impl Inkling2GpuEngine {
                     opt_up,
                     opt_dn,
                 ) {
-                    // Quantize `mlp_hidden` (`[b_len, D]`) into 2-term `(codes, ue4m3_scales, gs)` inside `(d_b_act_codes, d_b_act_scales)`
+                    let nvfp4_1term = b_len >= 512
+                        && nvfp4_tile_toks == 128
+                        && self.fns.quant_nvfp4_2term_1p_b.is_some()
+                        && std::env::var("LEANSONIC_NVFP4_PREFILL_1TERM")
+                            .map_or(true, |v| v != "0");
+                    // Quantize `mlp_hidden` (`[b_len, D]`) into `(codes, ue4m3_scales, gs)` inside `(d_b_act_codes, d_b_act_scales)`
                     let gs_up_ptr = self.prefill.d_b_act_scales.ptr + (b_len * (D / 8)) as u64;
                     {
                         let mut px = self.prefill.layer_workspace.mlp_hidden;
@@ -11430,7 +11522,7 @@ impl Inkling2GpuEngine {
                         let mut psc = self.prefill.d_b_act_scales.ptr;
                         let mut pgs = gs_up_ptr;
                         let mut nr = b_i32;
-                        let mut cols = D as i32;
+                        let mut cols = if nvfp4_1term { -(D as i32) } else { D as i32 };
                         let mut q_args: [*mut c_void; 6] = [
                             (&mut px as *mut _) as *mut c_void,
                             (&mut pcodes as *mut _) as *mut c_void,
@@ -11453,7 +11545,7 @@ impl Inkling2GpuEngine {
                     let sorted_sc_ptr = sorted_codes_ptr + (pair_rows * D) as u64;
                     let sorted_gs_ptr = sorted_sc_ptr + (pair_rows * (D / 8)) as u64;
                     {
-                        let mut psrc_c = self.prefill.d_b_act_codes.ptr;
+                        let mut psrc_c = self.prefill.d_b_act_codes.ptr | u64::from(nvfp4_1term);
                         let mut psrc_s = self.prefill.d_b_act_scales.ptr;
                         let mut psrc_g = gs_up_ptr;
                         let mut pcnt = self.d_b_exp_counts.ptr;
@@ -11702,7 +11794,11 @@ impl Inkling2GpuEngine {
                             (f_up, self.raw_nvfp4_up(stream, w13)?)
                         };
                         let mut eb = 0i32;
-                        let mut ee = N_EXP as i32;
+                        let mut ee = if nvfp4_1term {
+                            -(N_EXP as i32)
+                        } else {
+                            N_EXP as i32
+                        };
                         let mut up_args: [*mut c_void; 12] = [
                             (&mut pw13 as *mut _) as *mut c_void,
                             (&mut ps13 as *mut _) as *mut c_void,
@@ -11737,7 +11833,7 @@ impl Inkling2GpuEngine {
                         let mut psc = pxs;
                         let mut pgs = gs_dn_ptr;
                         let mut nr = pair_rows as i32;
-                        let mut cols = FF as i32;
+                        let mut cols = if nvfp4_1term { -(FF as i32) } else { FF as i32 };
                         let mut q_args: [*mut c_void; 6] = [
                             (&mut px as *mut _) as *mut c_void,
                             (&mut pcodes as *mut _) as *mut c_void,
@@ -11822,7 +11918,11 @@ impl Inkling2GpuEngine {
                             (f_dn, self.raw_nvfp4_down(il, stream, w2)?)
                         };
                         let mut eb = 0i32;
-                        let mut ee = N_EXP as i32;
+                        let mut ee = if nvfp4_1term {
+                            -(N_EXP as i32)
+                        } else {
+                            N_EXP as i32
+                        };
                         let mut dn_args: [*mut c_void; 11] = [
                             (&mut pw2 as *mut _) as *mut c_void,
                             (&mut ps2 as *mut _) as *mut c_void,
@@ -13681,7 +13781,8 @@ mod tests {
             (1025, 2048),
             (2049, 4096),
             (4097, 8192),
-            (usize::MAX, 8192),
+            (8193, 16384),
+            (usize::MAX, 16384),
         ] {
             assert_eq!(known_prompt_limit(tokens), width);
         }
@@ -16837,11 +16938,11 @@ mod tests {
         }
         let p1024 = PrefillBuffers::plan_layout(1024, 16, true, true, false, true);
         let o1024 = PrefillBuffers::plan_layout(1024, 16, true, true, false, false);
-        assert!(p1024.total_bytes + (50 << 20) <= o1024.total_bytes);
+        assert!(p1024.total_bytes + (48 << 20) <= o1024.total_bytes);
 
         let p2048 = PrefillBuffers::plan_layout(2048, 16, true, true, false, true);
         let o2048 = PrefillBuffers::plan_layout(2048, 16, true, true, false, false);
-        assert!(p2048.total_bytes + (108 << 20) <= o2048.total_bytes);
+        assert!(p2048.total_bytes + (104 << 20) <= o2048.total_bytes);
         assert!(p2048.total_bytes <= 563 << 20);
     }
 

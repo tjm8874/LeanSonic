@@ -7,7 +7,7 @@ use super::*;
 pub(super) const WEIGHT_TILE_MIN_ROWS: usize = 32;
 /// Group-64 symmetric `INT8` dense projections run at `>= 256` rows to preserve exact KLD.
 pub(super) const I8_TILE_MIN_ROWS: usize = 256;
-pub(super) const MAX_PROMPT_ROWS: usize = 4096;
+pub(super) const MAX_PROMPT_ROWS: usize = 16384;
 
 #[inline]
 pub(super) fn wide_min_rows(has_spilled: bool) -> usize {
@@ -628,8 +628,27 @@ impl Qwen38GpuEngine {
                 .parse::<usize>()
                 .ok()
                 .filter(|n| *n == Q38_MAX_BATCH || (32..=MAX_PROMPT_ROWS).contains(n))
-                .ok_or("Q38_PREFILL_CHUNK must be 64 or 32..=4096")?,
-            Err(_) => MAX_PROMPT_ROWS,
+                .ok_or("Q38_PREFILL_CHUNK must be 64 or 32..=16384")?,
+            Err(_) => {
+                if self.flist_fns.is_some() {
+                    let (free_now, _) = self.ctx.mem_info()?;
+                    let existing_wide = if self.wide_prefill.is_some() {
+                        1usize << 30
+                    } else {
+                        0
+                    };
+                    let avail = free_now.saturating_add(existing_wide);
+                    if avail >= (14usize << 30) {
+                        16384
+                    } else if avail >= (6usize << 30) {
+                        8192
+                    } else {
+                        4096
+                    }
+                } else {
+                    4096
+                }
+            }
         };
         let mut rows = limit.min(prompt);
         let stride = self.kv_cap / 4 + 16;

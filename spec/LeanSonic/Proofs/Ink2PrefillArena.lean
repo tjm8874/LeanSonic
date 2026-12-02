@@ -152,7 +152,7 @@ def ink2NExp   : Nat := 128
 def ink2Rank   : Nat := 96
 def ink2NHead  : Nat := 24
 def ink2Hd     : Nat := 128
-def ink2MaxSpec : Nat := 8
+def ink2MaxSpec : Nat := 16
 
 /-- Legacy 16-buffer byte total (`PrefillBuffers` prior to `#328`). -/
 def legacyPrefillBytes (cap splits : Nat) (hasFlashTc hasDrafter multiSeq : Bool) : Nat :=
@@ -348,16 +348,16 @@ theorem ink2_prefill_arena_planted_overlap_rejected :
   decide
 
 /-- Exact VRAM savings & `16 GB` `RTX 5070 Ti` (`563 MiB` free with `DFlash 2` resident) fit proof:
-    - At `cap = 1024` (with `DFlash 2`): saves `> 50 MiB` (`294.2 MiB -> 242.5 MiB`).
-    - At `cap = 2048` (with `DFlash 2`): saves `> 108 MiB` (`582.2 MiB -> 472.8 MiB`), fitting cleanly
+    - At `cap = 1024` (with `DFlash 2`, `W = 16`): saves `> 48 MiB` (`294.2 MiB -> 246.0 MiB`).
+    - At `cap = 2048` (with `DFlash 2`, `W = 16`): saves `> 104 MiB` (`582.2 MiB -> 476.3 MiB`), fitting cleanly
       inside `563 MiB` (`590,348,288 B`) free VRAM on `16 GB` `RTX 5070 Ti`! -/
 theorem ink2_prefill_arena_saves_vram_and_unlocks_2048 :
     let old1024 := legacyPrefillBytes 1024 16 true true false
     let new1024 := (buildInk2PrefillArena 1024 16 true true false).1
     let old2048 := legacyPrefillBytes 2048 16 true true false
     let new2048 := (buildInk2PrefillArena 2048 16 true true false).1
-    new1024 + 50 * 1024 * 1024 ≤ old1024 ∧
-    new2048 + 108 * 1024 * 1024 ≤ old2048 ∧
+    new1024 + 48 * 1024 * 1024 ≤ old1024 ∧
+    new2048 + 104 * 1024 * 1024 ≤ old2048 ∧
     new2048 ≤ 563 * 1024 * 1024 := by
   decide
 

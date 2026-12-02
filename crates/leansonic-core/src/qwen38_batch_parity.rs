@@ -397,11 +397,11 @@ fn hc_batched_rows_match_scalar() -> Result<(), String> {
                         ));
                     }
                 }
-                let gd9 = if has_inj == 1 { 81 } else { 80 };
+                let gd9 = if has_inj == 1 { 41 } else { 40 };
                 g.launch(
                     "q38_hc_down_inj_10k_b9",
-                    (gd9, (b as u32).div_ceil(9)),
-                    128,
+                    (gd9, (b as u32).div_ceil(5)),
+                    256,
                     &mut kargs![dw, dsc, dbi, iwp, iscp, ibip, nx, lo, i4, bc, hi],
                 )?;
                 g.launch(
@@ -524,6 +524,23 @@ fn router_topk_norm_inject_rows_match_scalar() -> Result<(), String> {
             if m > 0 {
                 bad.push(format!(
                     "q38_bf16_router_512_regx B={b} row {r}: {m}/512 differ"
+                ));
+            }
+        }
+        let lg_b9 = g.zeros(8 * 512)?;
+        let mut lg9 = lg_b9.ptr;
+        g.launch(
+            "q38_bf16_router_512_b9",
+            (64, bu.div_ceil(9)),
+            256,
+            &mut kargs![w, xp, lg9, bc],
+        )?;
+        let b9_got = g.read(&lg_b9, b * 512)?;
+        for r in 0..b {
+            let m = mismatches(&b9_got[r * 512..(r + 1) * 512], &want[r][0]);
+            if m > 0 {
+                bad.push(format!(
+                    "q38_bf16_router_512_b9 B={b} row {r}: {m}/512 differ"
                 ));
             }
         }
