@@ -1893,6 +1893,62 @@ enum BatchLogitMode {
     AllVerifyLogits,
 }
 
+const Q38_QSA_N_KV: usize = 2;
+const Q38_QSA_N_Q_HEAD: usize = 24;
+const Q38_QSA_HD: usize = 256;
+const Q38_QSA_ROPE_DIM: usize = 64;
+
+pub(super) struct Q38BasinKvRuntime {
+    pub(super) cfg: crate::basin_kv::BasinKvConfig,
+    qsa_slot_of_layer: [Option<usize>; Q38_LAYERS],
+    stores: Vec<crate::basin_kv::BasinKvHostSlot>,
+    pub(super) global_eff_pos: usize,
+    stage_k: Vec<u16>,
+    stage_v: Vec<u16>,
+    q_stage: Vec<f32>,
+    last_q_per_kv_head: Vec<Vec<Vec<f32>>>,
+    sel_blocks: Vec<usize>,
+}
+
+impl Q38BasinKvRuntime {
+    fn new(cfg: crate::basin_kv::BasinKvConfig, layers: &[Qwen38LayerGpu]) -> Self {
+        let mut qsa_slot_of_layer = [None; Q38_LAYERS];
+        let mut stores = Vec::new();
+        for (l_idx, layer) in layers.iter().enumerate() {
+            if matches!(layer.attn, AttentionBranchGpu::Qsa { .. }) {
+                let idx = stores.len();
+                qsa_slot_of_layer[l_idx] = Some(idx);
+                stores.push(crate::basin_kv::BasinKvHostSlot::new(
+                    cfg,
+                    Q38_QSA_N_KV,
+                    Q38_QSA_HD,
+                    Q38_QSA_ROPE_DIM,
+                ));
+            }
+        }
+        let n_qsa = stores.len();
+        let max_stage_rows = cfg.working_set.max(2048);
+        Self {
+            cfg,
+            qsa_slot_of_layer,
+            stores,
+            global_eff_pos: 0,
+            stage_k: vec![0u16; max_stage_rows * Q38_QSA_N_KV * Q38_QSA_HD],
+            stage_v: vec![0u16; max_stage_rows * Q38_QSA_N_KV * Q38_QSA_HD],
+            q_stage: vec![0.0f32; Q38_QSA_N_Q_HEAD * Q38_QSA_HD],
+            last_q_per_kv_head: vec![vec![vec![0.0f32; Q38_QSA_HD]; Q38_QSA_N_KV]; n_qsa],
+            sel_blocks: Vec::with_capacity(cfg.sparse_blocks()),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.global_eff_pos = 0;
+        for st in &mut self.stores {
+            st.reset();
+        }
+    }
+}
+
 pub struct Qwen38GpuEngine {
     pub ctx: Arc<CudaContextHandle>,
     fns: Qwen38KernelFns,
@@ -1927,6 +1983,8 @@ pub struct Qwen38GpuEngine {
     d_token_in: DeviceBuf,
     d_token_out: DeviceBuf,
     d_pos: DeviceBuf,
+    pub(super) d_global_pos: DeviceBuf,
+    pub(super) basin_kv: Option<std::cell::RefCell<Q38BasinKvRuntime>>,
     d_hc: DeviceBuf,
     d_hc_normed: DeviceBuf,
     d_hc_low: DeviceBuf,
@@ -2325,13 +2383,21 @@ impl Qwen38GpuEngine {
             )?;
         }
 
+        let basin_cfg = crate::basin_kv::BasinKvConfig::from_env_q38();
+        let use_basin_kv = basin_cfg.enabled && max_ctx > basin_cfg.working_set;
         // Start QSA KV cache at `max_ctx.min(4096)` (`129 MiB` total across 12 QSA layers) and grow
         // elastically via `ensure_kv_capacity` if a prompt/generation exceeds `4,096` tokens.
-        let kv_cap = max_ctx.clamp(256, 4096);
+        // Under `--sparse-kv` (BasinKV), `kv_cap` stays permanently bounded at `O(1)` (`4,096` tokens).
+        let kv_cap = if use_basin_kv {
+            (basin_cfg.working_set + 2048).max(4096)
+        } else {
+            max_ctx.clamp(256, 4096)
+        };
         let init_blocks = (kv_cap / 4) + 16;
         let d_token_in = DeviceBuf::alloc_zeroed(&ctx, 16)?;
         let d_token_out = DeviceBuf::alloc_zeroed(&ctx, 16)?;
         let d_pos = DeviceBuf::alloc_zeroed(&ctx, 16)?;
+        let d_global_pos = DeviceBuf::alloc_zeroed(&ctx, 16)?;
         let d_hc = DeviceBuf::alloc_zeroed(&ctx, Q38_HC_D * 4)?;
         let d_hc_normed = DeviceBuf::alloc_zeroed(&ctx, Q38_HC_D * 4)?;
         let d_hc_low = DeviceBuf::alloc_zeroed(&ctx, Q38_HC_LOW * 4)?;
@@ -2348,7 +2414,7 @@ impl Qwen38GpuEngine {
         let d_qsa_scores = DeviceBuf::alloc_zeroed(&ctx, init_blocks * 4)?;
         let d_qsa_mask = DeviceBuf::alloc_zeroed(&ctx, init_blocks * 4)?;
         let qsa_scratch = qsa::QsaDecodeScratch::alloc(&ctx)?;
-        let qsa_kv_int8 = fns.qsa_fast.is_some() && qsa::kv_int8_requested();
+        let qsa_kv_int8 = !use_basin_kv && fns.qsa_fast.is_some() && qsa::kv_int8_requested();
         let d_attn_out = DeviceBuf::alloc_zeroed(&ctx, 6_144 * 4)?;
         let d_router_logits = DeviceBuf::alloc_zeroed(&ctx, Q38_EXP * 4)?;
         let d_sel_ids10 = DeviceBuf::alloc_zeroed(&ctx, Q38_TOP_K * 4)?;
@@ -3005,6 +3071,29 @@ impl Qwen38GpuEngine {
             None
         };
 
+        let basin_kv = if use_basin_kv {
+            let rt = Q38BasinKvRuntime::new(basin_cfg, &layers);
+            let n_qsa = rt.stores.len();
+            let sparse_mib = (n_qsa * kv_cap * Q38_QSA_N_KV * Q38_QSA_HD * 4) / (1024 * 1024);
+            let dense_mib = (n_qsa * max_ctx * Q38_QSA_N_KV * Q38_QSA_HD * 4) / (1024 * 1024);
+            eprintln!(
+                "[LeanSonic GPU] BasinKV O(1) Sparse KV (Qwen3.8): W={} (Sinks={} Sparse={} Local={}) | alpha={:.2} | rope_dim={} | host={:?} | QSA KV VRAM: {} MiB (vs {} MiB dense, saved {} MiB)",
+                basin_cfg.working_set,
+                basin_cfg.sinks,
+                basin_cfg.sparse_blocks() * basin_cfg.block_size,
+                basin_cfg.local_window,
+                basin_cfg.alpha,
+                Q38_QSA_ROPE_DIM,
+                basin_cfg.host_format,
+                sparse_mib,
+                dense_mib,
+                dense_mib.saturating_sub(sparse_mib),
+            );
+            Some(std::cell::RefCell::new(rt))
+        } else {
+            None
+        };
+
         let mut engine = Self {
             ctx,
             fns,
@@ -3039,6 +3128,8 @@ impl Qwen38GpuEngine {
             d_token_in,
             d_token_out,
             d_pos,
+            d_global_pos,
+            basin_kv,
             d_hc,
             d_hc_normed,
             d_hc_low,
@@ -3326,7 +3417,7 @@ impl Qwen38GpuEngine {
     /// Under pressure, move fully resident expert layers and then hot mixed-layer slabs
     /// into mapped host memory to make room for the larger cache.
     fn ensure_kv_capacity(&mut self, needed_tokens: usize) -> Result<(), String> {
-        if needed_tokens <= self.kv_cap {
+        if self.basin_kv.is_some() || needed_tokens <= self.kv_cap {
             return Ok(());
         }
         if needed_tokens > self.max_ctx {
@@ -3529,10 +3620,17 @@ impl Qwen38GpuEngine {
         self.logits_dirty.set(false);
         self.ple_prev2 = Q38_PLE_EOS_ID;
         self.ple_prev1 = Q38_PLE_EOS_ID;
+        if let Some(ref bkv) = self.basin_kv {
+            bkv.borrow_mut().reset();
+        }
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemsetD8_v2)(self.d_pos.ptr, 0, self.d_pos.byte_len),
                 "zero(d_pos)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemsetD8_v2)(self.d_global_pos.ptr, 0, self.d_global_pos.byte_len),
+                "zero(d_global_pos)",
             )?;
             for l in &self.layers {
                 if let Some(ple) = &l.ple {
@@ -4008,12 +4106,23 @@ impl Qwen38GpuEngine {
                 gdn_idx += 1;
             }
         }
+        let rewind_n = self.host_pos.saturating_sub(new_pos);
         self.host_pos = new_pos;
         self.ple_prev2 = p2;
         self.ple_prev1 = p1;
         let pos_i32 = new_pos as i32;
         self.d_pos
-            .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())
+            .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())?;
+        if let Some(ref bkv) = self.basin_kv {
+            let gpos = {
+                let mut b = bkv.borrow_mut();
+                b.global_eff_pos = b.global_eff_pos.saturating_sub(rewind_n);
+                b.global_eff_pos as i32
+            };
+            self.d_global_pos
+                .copy_from_host_bytes_fenced(&gpos.to_le_bytes())?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -4179,6 +4288,9 @@ impl Qwen38GpuEngine {
             BatchLogitMode::NoLogits
         };
         let out = self.forward_batch_chunk(slice, mode)?;
+        if is_last_chunk && self.basin_kv.is_some() {
+            self.basin_kv_q38_compact_for_decode()?;
+        }
         Ok(if is_last_chunk { Some(out[0]) } else { None })
     }
 
@@ -4306,6 +4418,9 @@ impl Qwen38GpuEngine {
                     let _ = self.forward_batch_chunk(slice, BatchLogitMode::NoLogits)?;
                 } else {
                     let out = self.forward_batch_chunk(slice, BatchLogitMode::LastLogitOnly)?;
+                    if self.basin_kv.is_some() {
+                        self.basin_kv_q38_compact_for_decode()?;
+                    }
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     return Ok((out[0], ms));
                 }
@@ -5135,7 +5250,7 @@ impl Qwen38GpuEngine {
                             idx_q_norm_w.ptr,
                             idx_k_norm_w.ptr,
                             self.inv_freq32.ptr,
-                            self.d_pos.ptr,
+                            self.qsa_pos_ptr(),
                         );
                         let (mut qrot, mut qgate, mut kc, mut vc, mut iq, mut irk, mut ibk) = (
                             self.d_q_rot.ptr,
@@ -5159,7 +5274,11 @@ impl Qwen38GpuEngine {
                             "q38_qsa_prep_and_cache",
                         )?;
 
-                        let seq_len = self.host_pos + 1;
+                        let seq_len = self
+                            .basin_kv
+                            .as_ref()
+                            .map_or(self.host_pos, |b| b.borrow().global_eff_pos)
+                            + 1;
                         let n_blocks = (seq_len / 4) as i32;
                         let mut use_mask: i32 = if n_blocks > 512 { 1 } else { 0 };
                         if use_mask == 1 {
@@ -5452,6 +5571,18 @@ impl Qwen38GpuEngine {
                 (1, 1),
                 1,
                 &mut p_inc,
+                "q38_inc_pos",
+            )?;
+        }
+        if self.basin_kv.is_some() {
+            let mut gpos_p = self.d_global_pos.ptr;
+            let mut p_ginc = kargs![gpos_p];
+            self.launch_kern(
+                stream,
+                self.fns.inc_pos,
+                (1, 1),
+                1,
+                &mut p_ginc,
                 "q38_inc_pos",
             )?;
         }
@@ -6570,14 +6701,37 @@ impl Qwen38GpuEngine {
                                     s_len,
                                 )?;
                             }
+                            let cur_pos_orig = self.host_pos + s_off;
+                            let eff_pos_base = if let Some(ref bkv) = self.basin_kv {
+                                let w_target = bkv.borrow().cfg.working_set;
+                                let ep = cur_pos_orig.min(w_target);
+                                let ep_i32 = ep as i32;
+                                unsafe {
+                                    check_cu(
+                                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                            sub_pos_p,
+                                            (&ep_i32 as *const i32).cast(),
+                                            4,
+                                            stream,
+                                        ),
+                                        "HtoD(wide QSA basin sub_pos)",
+                                    )?;
+                                }
+                                ep
+                            } else {
+                                cur_pos_orig
+                            };
                             if let Some(qk) = &self.fns.qsa_fast {
                                 self.launch_qsa_batch_fast(
                                     stream,
                                     qk,
                                     bb,
+                                    l_idx,
                                     s_len,
                                     sub_pos_p,
-                                    self.host_pos + s_off,
+                                    eff_pos_base,
+                                    cur_pos_orig,
+                                    true,
                                     q_norm_w,
                                     k_norm_w,
                                     idx_q_norm_w,
@@ -6727,14 +6881,42 @@ impl Qwen38GpuEngine {
                             qsa_proj_ptr,
                             b_count,
                         )?;
+                        let is_prefill_tail = ckpt.is_none();
+                        let (qsa_pos_dev, eff_pos_base) = if let Some(ref bkv) = self.basin_kv {
+                            let ep = if is_prefill_tail {
+                                let w_target = bkv.borrow().cfg.working_set;
+                                let ep = self.host_pos.min(w_target);
+                                let ep_i32 = ep as i32;
+                                unsafe {
+                                    check_cu(
+                                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                            self.d_global_pos.ptr,
+                                            (&ep_i32 as *const i32).cast(),
+                                            4,
+                                            stream,
+                                        ),
+                                        "HtoD(QSA basin tail pos)",
+                                    )?;
+                                }
+                                ep
+                            } else {
+                                bkv.borrow().global_eff_pos
+                            };
+                            (self.d_global_pos.ptr, ep)
+                        } else {
+                            (self.d_pos.ptr, self.host_pos)
+                        };
                         if let Some(qk) = &self.fns.qsa_fast {
                             self.launch_qsa_batch_fast(
                                 stream,
                                 qk,
                                 bb,
+                                l_idx,
                                 b_count,
-                                self.d_pos.ptr,
+                                qsa_pos_dev,
+                                eff_pos_base,
                                 self.host_pos,
+                                is_prefill_tail,
                                 q_norm_w,
                                 k_norm_w,
                                 idx_q_norm_w,
@@ -8571,6 +8753,9 @@ impl Qwen38GpuEngine {
                         )?;
                     }
                     self.host_pos += b_count;
+                    if let Some(ref bkv) = self.basin_kv {
+                        bkv.borrow_mut().global_eff_pos += b_count;
+                    }
                     return Ok(raw_ids.into_iter().map(|v| v as u32).collect());
                 }
             }
@@ -8696,6 +8881,11 @@ impl Qwen38GpuEngine {
         }
 
         self.host_pos += b_count;
+        if mode == BatchLogitMode::AllVerifyLogits {
+            if let Some(ref bkv) = self.basin_kv {
+                bkv.borrow_mut().global_eff_pos += b_count;
+            }
+        }
         Ok(out_ids)
     }
 
@@ -8757,7 +8947,239 @@ impl Qwen38GpuEngine {
             1024,
             &mut p_arg,
             "q38_argmax_fast_batch",
-        )
+        )?;
+        if self.basin_kv.is_some() {
+            let (mut gpos_p, mut delta) = (self.d_global_pos.ptr, b_count as i32);
+            let mut p_gadd = kargs![gpos_p, delta];
+            self.launch_kern(
+                stream,
+                self.fns.add_pos,
+                (1, 1),
+                1,
+                &mut p_gadd,
+                "q38_add_pos",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn qsa_pos_ptr(&self) -> CUdeviceptr {
+        if self.basin_kv.is_some() {
+            self.d_global_pos.ptr
+        } else {
+            self.d_pos.ptr
+        }
+    }
+
+    /// After `q38_qsa_prep_batch` during prefill:
+    /// 1) Appends `[eff_pos .. eff_pos + s_len)` from GPU FP16 KV cache to Host RAM (`INT8`/`WHT-INT4`,
+    ///    `rope_dim = 64`, `alpha = 0.25` Partial-RoPE `SphereIndex`).
+    /// 2) Captures trailing `min(s_len, 32)` queries from `q_rot` (`[s_len, 24, 256]`).
+    /// 3) Once `cur_pos_orig > W`, selects `Top-K` sparse blocks + `b + 1` 1-Hop and materializes
+    ///    `[0 .. W)` (`Sinks + Sparse + Local`) into `k_cache` / `v_cache`, right before the
+    ///    newly-written current chunk at `[W .. W + s_len)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn basin_kv_q38_after_prep(
+        &self,
+        stream: CUstream,
+        layer_idx: usize,
+        k_cache: &DeviceBuf,
+        v_cache: &DeviceBuf,
+        q_rot_ptr: CUdeviceptr,
+        s_len: usize,
+        cur_pos_orig: usize,
+        eff_pos: usize,
+    ) -> Result<(), String> {
+        let Some(ref bkv) = self.basin_kv else {
+            return Ok(());
+        };
+        let mut b = bkv.borrow_mut();
+        let Some(qsa_idx) = b.qsa_slot_of_layer[layer_idx] else {
+            return Ok(());
+        };
+        self.ctx.sync_compute()?;
+        let row_elems = Q38_QSA_N_KV * Q38_QSA_HD;
+        let row_bytes = row_elems * size_of::<u16>();
+        let off_bytes = (eff_pos * row_bytes) as u64;
+        let copy_bytes = s_len * row_bytes;
+        let n_elems = s_len * row_elems;
+        let b_ref = &mut *b;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(
+                    b_ref.stage_k.as_mut_ptr().cast(),
+                    k_cache.ptr + off_bytes,
+                    copy_bytes,
+                ),
+                "DtoH(q38_basin_kv_append_k)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(
+                    b_ref.stage_v.as_mut_ptr().cast(),
+                    v_cache.ptr + off_bytes,
+                    copy_bytes,
+                ),
+                "DtoH(q38_basin_kv_append_v)",
+            )?;
+        }
+        let hist_before = b_ref.stores[qsa_idx].total_tokens;
+        b_ref.stores[qsa_idx].append_f16_rows(
+            &b_ref.stage_k[..n_elems],
+            &b_ref.stage_v[..n_elems],
+            s_len,
+        )?;
+
+        // Capture trailing `min(s_len, 32)` queries from `q_rot` (`[s_len, 24, 256]`)
+        let q_rows = s_len.min(32);
+        let q_start_row = s_len - q_rows;
+        let gqa = Q38_QSA_N_Q_HEAD / Q38_QSA_N_KV; // 12 Q heads per KV head
+        let inv_norm = 1.0f32 / ((q_rows * gqa) as f32);
+        for q_head in b_ref.last_q_per_kv_head[qsa_idx]
+            .iter_mut()
+            .take(Q38_QSA_N_KV)
+        {
+            q_head.fill(0.0);
+        }
+        let q_row_bytes = Q38_QSA_N_Q_HEAD * Q38_QSA_HD * size_of::<f32>();
+        for r in 0..q_rows {
+            let q_dev = q_rot_ptr + ((q_start_row + r) * q_row_bytes) as u64;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        b_ref.q_stage.as_mut_ptr().cast(),
+                        q_dev,
+                        q_row_bytes,
+                    ),
+                    "DtoH(q38_basin_kv_q)",
+                )?;
+            }
+            for h in 0..Q38_QSA_N_KV {
+                for g in 0..gqa {
+                    let src =
+                        &b_ref.q_stage[(h * gqa + g) * Q38_QSA_HD..(h * gqa + g + 1) * Q38_QSA_HD];
+                    for (dst, &v) in b_ref.last_q_per_kv_head[qsa_idx][h]
+                        .iter_mut()
+                        .zip(src.iter())
+                    {
+                        *dst += v * inv_norm;
+                    }
+                }
+            }
+        }
+
+        if cur_pos_orig <= b_ref.cfg.working_set {
+            return Ok(());
+        }
+        // Materialize `[0 .. W)` from history `[0 .. hist_before)` right before `[W .. W + s_len)`.
+        b_ref.stores[qsa_idx].select_top_k_blocks(
+            &b_ref.last_q_per_kv_head[qsa_idx],
+            hist_before,
+            &mut b_ref.sel_blocks,
+        );
+        let eff_len = b_ref.stores[qsa_idx].materialize_working_set_f16(
+            &b_ref.sel_blocks,
+            hist_before,
+            &mut b_ref.stage_k,
+            &mut b_ref.stage_v,
+        );
+        let mat_bytes = eff_len * row_bytes;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    k_cache.ptr,
+                    b_ref.stage_k.as_ptr().cast(),
+                    mat_bytes,
+                    stream,
+                ),
+                "HtoD(q38_basin_kv_k)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    v_cache.ptr,
+                    b_ref.stage_v.as_ptr().cast(),
+                    mat_bytes,
+                    stream,
+                ),
+                "HtoD(q38_basin_kv_v)",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// After prefill completes, compacts all 12 QSA layers into `[0 .. min(host_pos, W))`
+    /// (`W = 1,536`, leaving `512` exact dense decode slots before `n_blocks = 512`) and
+    /// synchronizes `d_global_pos` for full-speed CUDA Graph decode & MTP verify.
+    pub fn basin_kv_q38_compact_for_decode(&self) -> Result<(), String> {
+        let Some(ref bkv) = self.basin_kv else {
+            return Ok(());
+        };
+        let mut b = bkv.borrow_mut();
+        let w = b.cfg.working_set;
+        if self.host_pos <= w {
+            b.global_eff_pos = self.host_pos;
+            let gp = self.host_pos as i32;
+            drop(b);
+            return self
+                .d_global_pos
+                .copy_from_host_bytes_fenced(&gp.to_le_bytes());
+        }
+        let row_bytes = Q38_QSA_N_KV * Q38_QSA_HD * size_of::<u16>();
+        let b_ref = &mut *b;
+        let mut final_eff = w;
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let Some(qsa_idx) = b_ref.qsa_slot_of_layer[l_idx] else {
+                continue;
+            };
+            let AttentionBranchGpu::Qsa {
+                k_cache_fp16,
+                v_cache_fp16,
+                ..
+            } = &layer.attn
+            else {
+                continue;
+            };
+            let total_toks = b_ref.stores[qsa_idx].total_tokens;
+            b_ref.stores[qsa_idx].select_top_k_blocks(
+                &b_ref.last_q_per_kv_head[qsa_idx],
+                total_toks,
+                &mut b_ref.sel_blocks,
+            );
+            let eff_len = b_ref.stores[qsa_idx].materialize_working_set_f16(
+                &b_ref.sel_blocks,
+                total_toks,
+                &mut b_ref.stage_k,
+                &mut b_ref.stage_v,
+            );
+            final_eff = eff_len;
+            let bytes = eff_len * row_bytes;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        k_cache_fp16.ptr,
+                        b_ref.stage_k.as_ptr().cast(),
+                        bytes,
+                        self.ctx.compute_stream,
+                    ),
+                    "HtoD(q38_basin_kv_compact_k)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        v_cache_fp16.ptr,
+                        b_ref.stage_v.as_ptr().cast(),
+                        bytes,
+                        self.ctx.compute_stream,
+                    ),
+                    "HtoD(q38_basin_kv_compact_v)",
+                )?;
+            }
+        }
+        b_ref.global_eff_pos = final_eff;
+        drop(b);
+        let gp = final_eff as i32;
+        self.d_global_pos
+            .copy_from_host_bytes_fenced(&gp.to_le_bytes())?;
+        self.ctx.sync_compute()
     }
 
     fn forward_token_internal(&mut self, tok: u32, compute_logits: bool) -> Result<u32, String> {
@@ -9084,6 +9506,9 @@ impl Qwen38GpuEngine {
         }
 
         self.host_pos += 1;
+        if let Some(ref bkv) = self.basin_kv {
+            bkv.borrow_mut().global_eff_pos += 1;
+        }
         Ok(next_tok)
     }
 }
