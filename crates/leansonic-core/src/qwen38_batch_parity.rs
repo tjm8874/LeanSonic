@@ -373,7 +373,44 @@ fn hc_batched_rows_match_scalar() -> Result<(), String> {
                     256,
                     &mut kargs![uw, usc, ubi, lr, nx, mx, bc],
                 )?;
-                ("q38_hc_down_inj_10k_b4", "q38_hc_up_mix4_b8")
+                let (gl4, gi4, gm8) = (
+                    g.read(&lob, b * 320)?,
+                    g.read(&i4b, b * 4)?,
+                    g.read(&mxb, b * 2560)?,
+                );
+                for r in 0..b {
+                    let n_lo = mismatches(&gl4[r * 320..(r + 1) * 320], &want[r].0);
+                    let n_i4 = if has_inj == 1 {
+                        mismatches(&gi4[r * 4..(r + 1) * 4], &want[r].1)
+                    } else {
+                        0
+                    };
+                    let n_mx = mismatches(&gm8[r * 2560..(r + 1) * 2560], &want[r].2);
+                    if n_lo + n_i4 > 0 {
+                        bad.push(format!(
+                            "q38_hc_down_inj_10k_b4 inj={has_inj} B={b} row {r}: hc_low {n_lo}/320, inj4 {n_i4}/4 differ"
+                        ));
+                    }
+                    if n_mx > 0 {
+                        bad.push(format!(
+                            "q38_hc_up_mix4_b8 inj={has_inj} B={b} row {r}: {n_mx}/2560 differ"
+                        ));
+                    }
+                }
+                let gd9 = if has_inj == 1 { 81 } else { 80 };
+                g.launch(
+                    "q38_hc_down_inj_10k_b9",
+                    (gd9, (b as u32).div_ceil(9)),
+                    128,
+                    &mut kargs![dw, dsc, dbi, iwp, iscp, ibip, nx, lo, i4, bc, hi],
+                )?;
+                g.launch(
+                    "q38_hc_up_mix4_b9",
+                    (320, (b as u32).div_ceil(9)),
+                    256,
+                    &mut kargs![uw, usc, ubi, lr, nx, mx, bc],
+                )?;
+                ("q38_hc_down_inj_10k_b9", "q38_hc_up_mix4_b9")
             };
             let (gl, gi, gm) = (
                 g.read(&lob, b * 320)?,

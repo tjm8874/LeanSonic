@@ -1102,6 +1102,7 @@ struct Qwen38KernelFns {
     hc_norm4_batch: CUfunction,
     hc_down_inj_10k_b4: CUfunction,
     hc_up_mix4_b8: CUfunction,
+    hc_up_mix4_b9: Option<CUfunction>,
     hc_inject4_vec_batch: CUfunction,
     hc_inject4_norm4_batch: CUfunction,
     gdn_conv_silu_seq_b: CUfunction,
@@ -2050,6 +2051,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         hc_norm4_batch: get_fn("q38_hc_norm4_batch")?,
         hc_down_inj_10k_b4: get_fn("q38_hc_down_inj_10k_b4")?,
         hc_up_mix4_b8: get_fn("q38_hc_up_mix4_b8")?,
+        hc_up_mix4_b9: optional_module_function(ctx, module, "q38_hc_up_mix4_b9")?,
         hc_inject4_vec_batch: get_fn("q38_hc_inject4_vec_batch")?,
         hc_inject4_norm4_batch: get_fn("q38_hc_inject4_norm4_batch")?,
         gdn_conv_silu_seq_b: get_fn("q38_gdn_conv_silu_seq_b")?,
@@ -5453,18 +5455,6 @@ impl Qwen38GpuEngine {
                 "q38_q4_gemv_2560_b2",
             );
         }
-        if cols == (Q38_D as i32) && b_count <= 4 {
-            let grid_x = (rows as u32).div_ceil(32);
-            let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, bc, mode];
-            return self.launch_kern(
-                stream,
-                self.fns.q4_gemv_2560_b4,
-                (grid_x, 1),
-                512,
-                &mut p,
-                "q38_q4_gemv_2560_b4",
-            );
-        }
         if b_count == 2 {
             let grid_x = (rows as u32).div_ceil(8);
             let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, mode];
@@ -5480,11 +5470,11 @@ impl Qwen38GpuEngine {
         let tc_min_b: usize = std::env::var("LEANSONIC_Q38_TC_B8_MIN_B")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(5);
+            .unwrap_or(3);
         if b_count >= tc_min_b && (cols & 31) == 0 {
             if let Some(f_tc) = self.fns.q4_gemm_b8_tc_bf16 {
                 let grid_x = (rows as u32).div_ceil(32);
-                let grid_y = (b_count as u32).div_ceil(8);
+                let grid_y = (b_count as u32).div_ceil(9);
                 let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, bc, mode];
                 return self.launch_kern(
                     stream,
@@ -5495,6 +5485,18 @@ impl Qwen38GpuEngine {
                     "q38_q4_gemm_b8_tc_bf16",
                 );
             }
+        }
+        if cols == (Q38_D as i32) && b_count <= 4 {
+            let grid_x = (rows as u32).div_ceil(32);
+            let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, bc, mode];
+            return self.launch_kern(
+                stream,
+                self.fns.q4_gemv_2560_b4,
+                (grid_x, 1),
+                512,
+                &mut p,
+                "q38_q4_gemv_2560_b4",
+            );
         }
         if let Some(f_hw) = self.fns.q4_gemm_b9_hw {
             let grid_x = (rows as u32).div_ceil(16);
@@ -5737,6 +5739,18 @@ impl Qwen38GpuEngine {
         }
 
         let (mut uw_p, mut usc_p, mut ubi_p) = (up.w.ptr, up.sc.ptr, up.bi.ptr);
+        if let Some(f_up9) = self.fns.hc_up_mix4_b9 {
+            let grid_b9 = b_u32.div_ceil(9);
+            let mut p_um = kargs![uw_p, usc_p, ubi_p, low_p, normed, mixed, bc];
+            return self.launch_kern(
+                stream,
+                f_up9,
+                (320, grid_b9),
+                256,
+                &mut p_um,
+                "q38_hc_up_mix4_b9",
+            );
+        }
         let grid_b8 = b_u32.div_ceil(8);
         let mut p_um = kargs![uw_p, usc_p, ubi_p, low_p, normed, mixed, bc];
         self.launch_kern(
@@ -8041,7 +8055,7 @@ impl Qwen38GpuEngine {
         let gemv_max_b: usize = std::env::var("LEANSONIC_FLIST_GEMV_MAX_B")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(Q38_MAX_VERIFY_BATCH);
+            .unwrap_or(2);
         if b_count <= gemv_max_b {
             let mut p_w13 = kargs![
                 w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, sids, x_q, x_sc, r1280, ng20_w13, tk10,
@@ -9711,7 +9725,23 @@ mod tests {
                     run(
                         ctx,
                         m,
+                        "q38_hc_down_inj_10k_b9",
+                        (81, 1),
+                        128,
+                        &mut kargs![pdw, pds, pdb, piw, pis, pib, pnb, plb, pinjb, bc, hi1],
+                    )?;
+                    run(
+                        ctx,
+                        m,
                         "q38_hc_up_mix4_b8",
+                        (320, 1),
+                        256,
+                        &mut kargs![puw, pus, pub_, plb, pnb, pmxb, bc],
+                    )?;
+                    run(
+                        ctx,
+                        m,
+                        "q38_hc_up_mix4_b9",
                         (320, 1),
                         256,
                         &mut kargs![puw, pus, pub_, plb, pnb, pmxb, bc],

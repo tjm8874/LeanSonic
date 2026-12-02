@@ -78,9 +78,13 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
         }
     }
     // Request Blackwell's 100 KiB SMEM carveout (`CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9`)
-    // for `flist_q38_moe_grouped_tc_i8` (`48,512 B` SMEM) so `2 CTAs/SM` (`97,024 B <= 100 KiB`) are resident (#405).
+    // ONLY for kernels whose CTA occupancy crosses 64 KiB (`SKILL.md` 64 KiB L1 cliff rule, #405, #412):
+    // - `f[11]` `flist_q38_moe_grouped_tc_i8` (`44,032 B` SMEM -> `2 CTAs/SM` = `90.1 KiB`)
+    // - `f[14]` `flist_ink2_moe_verify_dp4a`  (`22,176 B` SMEM -> `4 CTAs/SM` = `92.8 KiB`, 307 tok/s!)
+    // Meanwhile `f[7]` (`4,256 B`) and `f[13]` (`12,432 B`) stay <= 64 KiB to preserve the full 64 KiB L1 cache!
     unsafe {
         let _ = (ctx.api.cuFuncSetAttribute)(f[11], 9, 100);
+        let _ = (ctx.api.cuFuncSetAttribute)(f[14], 9, 100);
     }
 
     Ok(FlistModuleFns {

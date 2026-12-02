@@ -340,6 +340,7 @@ Detailed engineering & hardware verification reports are published in **both Eng
 
 | Release | Date (UTC) | Summary | Report / Notes |
 | :--- | :---: | :--- | :---: |
+| **`v1.12.0`** | `2026-12-02` | Comparative `nsys` breakthrough: `B<=9` BF16 TC verify (`363.8 tok/s` Qwen3.8, beats Strata), `33`-stride bank-free FLIST CSR (`481.9 tok/s` Inkling-2) & fast MTP QSA | [EN](./docs/releases/v1.12.0_report.md) / [JA](./docs/releases/v1.12.0_report.ja.md) |
 | **`v1.11.0`** | `2026-12-01` | `Inkling-2-Mini` DFlash 2 `208.4 tok/s` (`+74%`) & `Z24` 16K Spec Prefill `6,888 tok/s` (`-170 MiB` VRAM) | [Release](https://github.com/tjm8874/LeanSonic/releases/tag/v1.11.0) |
 | **`v1.10.0`** | `2026-12-01` | Blackwell Full-Sweep: BF16 TC `B<=8` verify (`311 tok/s` Qwen3.8), 2-group FLIST prefill & MTP MXFP8 warmup | [Release](https://github.com/tjm8874/LeanSonic/releases/tag/v1.10.0) |
 | **`v1.9.10`** | `2026-12-01` | 2 MiB THP Engram staging (`#397`), Host-RAM Prompt Parking (`#398`) & 32 GB FLIST guide | [Release](https://github.com/tjm8874/LeanSonic/releases/tag/v1.9.10) |
