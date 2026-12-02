@@ -61,11 +61,15 @@ jobs:
 
   automated-release:
     name: "Build Verified Release Binary & Publish GitHub Release"
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout repository at target release tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref_name }}
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -76,11 +80,26 @@ jobs:
           cargo build --release -p leansonic-cli
           ./target/release/leansonic verify-parity
           tar -czf leansonic-linux-x86_64.tar.gz -C target/release leansonic
+          sha256sum leansonic-linux-x86_64.tar.gz > leansonic-linux-x86_64.tar.gz.sha256
 
-      - name: Publish GitHub Release
+      - name: Publish or attach verified release binary
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" leansonic-linux-x86_64.tar.gz \
-            --generate-notes \
-            --title "LeanSonic ${GITHUB_REF_NAME}"
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "[FAIL] Invalid SemVer release tag: ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              leansonic-linux-x86_64.tar.gz \
+              leansonic-linux-x86_64.tar.gz.sha256 \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              leansonic-linux-x86_64.tar.gz \
+              leansonic-linux-x86_64.tar.gz.sha256 \
+              --generate-notes \
+              --title "LeanSonic ${RELEASE_TAG}"
+          fi
