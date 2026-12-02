@@ -4,6 +4,7 @@
 //! (`generated_spec.rs`), unifying Looped MoE (`Inkling-2-mini` / `Inkling-2-Mid`)
 //! and Hybrid GDN + QSA + Engram MoE (`Qwen3.8-Flash-Next` / `Qwen4`) on NVIDIA Blackwell.
 
+pub mod basin_kv;
 pub mod bytecode;
 pub mod certified_head;
 pub mod cpu_governor;

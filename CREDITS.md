@@ -218,6 +218,20 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     and unified-memory/PCIe-AER measurement-trap guardrails (Issue `#423`), formalized cleanly in
     `spec/LeanSonic/Proofs/RooflineLaws.lean` and `.agents/skills/leansonic_contribute/SKILL.md`.
 
+## BasinKV / OasisKV
+
+- **Project:** zellige-ai/basinkv (OasisKV)
+- **URL:** https://github.com/zellige-ai/basinkv
+- **License:** Apache-2.0 License
+- **Ideas we learned from:**
+  - `O(1)` bounded-VRAM GPU working-set KV offload (`W = Sinks + Top-K Sparse + Local`, default
+    `W = 2,048`), Partial-RoPE / NoPE subspace radius weighting (`alpha = 0.25`) in `SphereIndex`
+    (`WHT-INT4` centroid + `(r_rope, r_nope)` radii), zero-VRAM `b + 1` 1-hop successor propagation
+    (`score'[b + 1] = max(score[b + 1], nextafter(score[b], -inf))`), and `WHT-INT4` / `INT8`
+    bounded Host RAM KV offload (Issue `#422`), implemented cleanly in
+    `crates/leansonic-core/src/basin_kv.rs` and formally verified in
+    `spec/LeanSonic/Proofs/BasinKv.lean`.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
