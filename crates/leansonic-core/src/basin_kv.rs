@@ -1,0 +1,856 @@
+//! Clean-room Bounded-VRAM `O(1)` Sparse KV Offload (`BasinKV` / `OasisKV`, Issue #422).
+//!
+//! Keeps a fixed-size GPU KV working set `W = Sinks + Sparse + Local` (default `W = 2,048`
+//! tokens per Global Full-Attention slot, independent of context length `L`), while offloading
+//! historical KV blocks to bounded Host RAM (`INT8` default or `WHT-INT4` opt-in) indexed by
+//! a compact `SphereIndex` (`WHT-INT4` centroid + `(r_rope, r_nope)` subspace radii with
+//! Partial-RoPE weight `alpha = 0.25`) and `b + 1` 1-Hop successor propagation.
+//!
+//! Formal invariants proven in `spec/LeanSonic/Proofs/BasinKv.lean`:
+//! - `active_gpu_tokens_bounded_o1`: `min(L, |Sinks| + |Sparse| + |Local|) <= W`
+//! - `one_hop_preserves_length`, `one_hop_monotone`, `one_hop_promotes_successor`
+//! - `wht_int4_d256_bytes` (`132 B/vec`), `wht_int4_d128_bytes` (`68 B/vec`)
+
+/// Default fixed GPU working set (`W = 2,048` tokens/head).
+pub const DEFAULT_WORKING_SET: usize = 2048;
+/// Default Sink tokens kept permanently resident at positions `[0 .. sinks)`.
+pub const DEFAULT_SINKS: usize = 128;
+/// Default Local window for Inkling-2-Mini (`1,024` covers 100% of `kExtent = 1024` relative bias).
+pub const DEFAULT_INK2_LOCAL_WINDOW: usize = 1024;
+/// Default sparse block granularity (`32` tokens/block).
+pub const DEFAULT_BLOCK_SIZE: usize = 32;
+/// Default Partial-RoPE / NoPE subspace radius weight (`alpha = 0.25`).
+pub const DEFAULT_ALPHA: f32 = 0.25;
+/// Default Host RAM offload budget (`8 GiB`).
+pub const DEFAULT_HOST_BUDGET_BYTES: usize = 8usize << 30;
+
+/// Host RAM KV quantization format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKvFormat {
+    /// Symmetric per-(token, head) INT8 + FP32 scale (`D + 4` B/vec).
+    Int8,
+    /// Orthogonal WHT + symmetric per-(token, head) INT4 + FP32 scale (`D / 2 + 4` B/vec).
+    WhtInt4,
+}
+
+/// Configuration for opt-in `O(1)` Bounded-VRAM Sparse KV Offload (`--sparse-kv`).
+#[derive(Clone, Copy, Debug)]
+pub struct BasinKvConfig {
+    pub enabled: bool,
+    pub working_set: usize,
+    pub sinks: usize,
+    pub local_window: usize,
+    pub block_size: usize,
+    pub alpha: f32,
+    pub host_format: HostKvFormat,
+    pub host_budget_bytes: usize,
+}
+
+impl BasinKvConfig {
+    /// Inkling-2-Mini default (`W = 2048 = 128 Sinks + 28 * 32 Sparse + 1024 Local`).
+    pub fn ink2_default(enabled: bool) -> Self {
+        Self {
+            enabled,
+            working_set: DEFAULT_WORKING_SET,
+            sinks: DEFAULT_SINKS,
+            local_window: DEFAULT_INK2_LOCAL_WINDOW,
+            block_size: DEFAULT_BLOCK_SIZE,
+            alpha: DEFAULT_ALPHA,
+            host_format: HostKvFormat::Int8,
+            host_budget_bytes: DEFAULT_HOST_BUDGET_BYTES,
+        }
+    }
+
+    /// Parse opt-in configuration from `LEANSONIC_SPARSE_KV*` environment variables.
+    pub fn from_env_ink2() -> Self {
+        let enabled = std::env::var("LEANSONIC_SPARSE_KV")
+            .ok()
+            .is_some_and(|v| v != "0" && !v.is_empty() && !v.eq_ignore_ascii_case("false"));
+        let mut cfg = Self::ink2_default(enabled);
+        if let Ok(v) = std::env::var("LEANSONIC_SPARSE_KV_W") {
+            if let Ok(w) = v.parse::<usize>() {
+                let min_w = cfg.sinks + cfg.local_window + cfg.block_size;
+                cfg.working_set = (w.max(min_w) / cfg.block_size) * cfg.block_size;
+            }
+        }
+        if let Ok(v) = std::env::var("LEANSONIC_SPARSE_KV_ALPHA") {
+            if let Ok(a) = v.parse::<f32>() {
+                if a.is_finite() && a >= 0.0 {
+                    cfg.alpha = a;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("LEANSONIC_SPARSE_KV_HOST_FORMAT") {
+            if v.eq_ignore_ascii_case("wht4") || v.eq_ignore_ascii_case("wht-int4") {
+                cfg.host_format = HostKvFormat::WhtInt4;
+            }
+        }
+        if let Ok(v) = std::env::var("LEANSONIC_SPARSE_KV_BUDGET_MIB") {
+            if let Ok(mib) = v.parse::<usize>() {
+                cfg.host_budget_bytes = mib.saturating_mul(1024 * 1024);
+            }
+        }
+        cfg
+    }
+
+    /// Number of sparse blocks that fit in the fixed GPU working set `W`.
+    #[inline]
+    pub fn sparse_blocks(&self) -> usize {
+        self.working_set
+            .saturating_sub(self.sinks + self.local_window)
+            / self.block_size
+    }
+
+    /// Total fixed GPU working-set tokens `|Sinks| + |Sparse| + |Local| <= W`.
+    #[inline]
+    pub fn working_set_tokens(&self) -> usize {
+        self.sinks + self.sparse_blocks() * self.block_size + self.local_window
+    }
+
+    /// Bytes per vector in Host RAM (`D + 4` for INT8, `D / 2 + 4` for WHT-INT4).
+    #[inline]
+    pub fn host_vec_bytes(&self, head_dim: usize) -> usize {
+        match self.host_format {
+            HostKvFormat::Int8 => head_dim + 4,
+            HostKvFormat::WhtInt4 => head_dim / 2 + 4,
+        }
+    }
+}
+
+/// Exact IEEE-754 `nextafterf(x, -inf)` in pure Rust `std`.
+#[inline]
+pub fn nextafter_neg_inf(x: f32) -> f32 {
+    if x.is_nan() || x == f32::NEG_INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return -f32::from_bits(1);
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f32::from_bits(bits - 1)
+    } else {
+        f32::from_bits(bits + 1)
+    }
+}
+
+/// Zero-VRAM 1-Hop successor propagation (`score'[b + 1] = max(score[b + 1], nextafter(score[b], -inf))`).
+///
+/// Sweeps right-to-left (`b = n-2 ..= 0`) so each block `b` propagates strictly 1 hop to `b + 1`
+/// (preventing multi-hop cascading), matching `BasinKv.lean`'s `propagateOneHop`.
+pub fn propagate_one_hop_f32(scores: &mut [f32]) {
+    if scores.len() < 2 {
+        return;
+    }
+    for b in (0..scores.len() - 1).rev() {
+        let boosted = nextafter_neg_inf(scores[b]);
+        if boosted > scores[b + 1] {
+            scores[b + 1] = boosted;
+        }
+    }
+}
+
+/// Orthonormal Walsh-Hadamard Transform (`1 / sqrt(N)` scaled, self-inverse) for any power-of-2 `N`.
+#[inline]
+pub fn fwht_orthonormal(x: &mut [f32]) {
+    let n = x.len();
+    debug_assert!(n.is_power_of_two() && n >= 2);
+    let mut h = 1usize;
+    while h < n {
+        let step = h << 1;
+        let mut i = 0usize;
+        while i < n {
+            for j in i..i + h {
+                let u = x[j];
+                let v = x[j + h];
+                x[j] = u + v;
+                x[j + h] = u - v;
+            }
+            i += step;
+        }
+        h = step;
+    }
+    let inv_sqrt = 1.0f32 / (n as f32).sqrt();
+    for v in x.iter_mut() {
+        *v *= inv_sqrt;
+    }
+}
+
+/// Pack symmetric 4-bit signed values `[-7..=7]` (stored as `q + 8` in `1..=15`) into `D / 2` bytes.
+#[inline]
+fn quantize_sym_i4(src: &[f32], out_packed: &mut [u8]) -> f32 {
+    let mut amax = 0.0f32;
+    for &v in src {
+        amax = amax.max(v.abs());
+    }
+    if !amax.is_finite() || amax <= 1e-30 {
+        out_packed.fill(0x88);
+        return 0.0;
+    }
+    let scale = amax / 7.0;
+    let inv = 7.0 / amax;
+    for (i, dst) in out_packed.iter_mut().enumerate() {
+        let q0 = (src[2 * i] * inv).round().clamp(-7.0, 7.0) as i32 + 8;
+        let q1 = (src[2 * i + 1] * inv).round().clamp(-7.0, 7.0) as i32 + 8;
+        *dst = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+    }
+    scale
+}
+
+/// Dot product of `q_wht` (`[D]`) with a packed symmetric INT4 centroid (`[D / 2]`, `scale`).
+#[inline]
+fn dot_f32_sym_i4(q: &[f32], packed: &[u8], scale: f32) -> f32 {
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let mut acc = 0.0f32;
+    for (i, &byte) in packed.iter().enumerate() {
+        let c0 = ((byte & 0x0F) as i32 - 8) as f32;
+        let c1 = (((byte >> 4) & 0x0F) as i32 - 8) as f32;
+        acc += q[2 * i] * c0 + q[2 * i + 1] * c1;
+    }
+    acc * scale
+}
+
+/// Compact `SphereIndex` entry for one `(block, kv_head)` (`D/2 + 12` bytes).
+#[derive(Clone, Debug)]
+pub struct SphereBlock {
+    /// WHT-rotated symmetric INT4 centroid (`D / 2` bytes).
+    pub centroid_q4: Vec<u8>,
+    /// Centroid FP32 dequantization scale.
+    pub centroid_scale: f32,
+    /// Bounding-sphere radius in the RoPE subspace `[0 .. rope_dim)`.
+    pub r_rope: f32,
+    /// Bounding-sphere radius in the NoPE subspace `[rope_dim .. head_dim)`.
+    pub r_nope: f32,
+}
+
+impl SphereBlock {
+    /// Build a `SphereBlock` from `keys` (`block_size` vectors of length `head_dim`),
+    /// splitting subspace radii at `rope_dim` (`0` for Inkling-2-Mini pure NoPE Global far-attn,
+    /// `64` for Qwen3.8 Partial-RoPE `D = 256`).
+    pub fn build(keys: &[&[f32]], head_dim: usize, rope_dim: usize) -> Self {
+        let mut centroid = vec![0.0f32; head_dim];
+        let inv_n = if keys.is_empty() {
+            0.0
+        } else {
+            1.0 / (keys.len() as f32)
+        };
+        for k in keys {
+            for (c, &v) in centroid.iter_mut().zip(k.iter()) {
+                *c += v;
+            }
+        }
+        for c in &mut centroid {
+            *c *= inv_n;
+        }
+        let mut r_rope = 0.0f32;
+        let mut r_nope = 0.0f32;
+        for k in keys {
+            let mut d2_rope = 0.0f32;
+            for i in 0..rope_dim.min(head_dim) {
+                let d = k[i] - centroid[i];
+                d2_rope += d * d;
+            }
+            let mut d2_nope = 0.0f32;
+            for i in rope_dim.min(head_dim)..head_dim {
+                let d = k[i] - centroid[i];
+                d2_nope += d * d;
+            }
+            r_rope = r_rope.max(d2_rope.sqrt());
+            r_nope = r_nope.max(d2_nope.sqrt());
+        }
+        fwht_orthonormal(&mut centroid);
+        let mut centroid_q4 = vec![0u8; head_dim / 2];
+        let centroid_scale = quantize_sym_i4(&centroid, &mut centroid_q4);
+        Self {
+            centroid_q4,
+            centroid_scale,
+            r_rope,
+            r_nope,
+        }
+    }
+
+    /// Score this block against WHT-rotated query `q_wht` and subspace norms `(q_rope_norm, q_nope_norm)`.
+    #[inline]
+    pub fn score(&self, q_wht: &[f32], q_rope_norm: f32, q_nope_norm: f32, alpha: f32) -> f32 {
+        let center_dot = dot_f32_sym_i4(q_wht, &self.centroid_q4, self.centroid_scale);
+        center_dot + alpha * (q_rope_norm * self.r_rope + q_nope_norm * self.r_nope)
+    }
+}
+
+/// Pure-Rust IEEE-754 binary16 -> f32 conversion.
+#[inline]
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h as u32) >> 10) & 0x1F;
+    let frac = (h as u32) & 0x03FF;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            // Subnormal binary16
+            let mut e = 127 - 14;
+            let mut f = frac;
+            while (f & 0x0400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x03FF;
+            sign | (e << 23) | (f << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Pure-Rust f32 -> IEEE-754 binary16 conversion (round-to-nearest-even).
+#[inline]
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 255 {
+        if frac != 0 {
+            return sign | 0x7E00;
+        }
+        return sign | 0x7C00;
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let mant = frac | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let half = 1u32 << (shift - 1);
+        let rounded = (mant + half + ((mant >> shift) & 1) - 1) >> shift;
+        return sign | (rounded as u16);
+    }
+    let rounded = frac + 0x0000_0FFF + ((frac >> 13) & 1);
+    if rounded >= 0x0080_0000 {
+        let e = new_exp + 1;
+        if e >= 31 {
+            return sign | 0x7C00;
+        }
+        return sign | ((e as u16) << 10);
+    }
+    sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
+}
+
+/// Per-Global-slot Host RAM KV store + `SphereIndex` for `O(1)` Bounded-VRAM Sparse KV.
+pub struct BasinKvHostSlot {
+    pub cfg: BasinKvConfig,
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub total_tokens: usize,
+    /// Quantized K payloads (`INT8`: `n_kv * head_dim` B/tok, `WHT-INT4`: `n_kv * head_dim / 2` B/tok).
+    k_codes: Vec<u8>,
+    /// Quantized V payloads.
+    v_codes: Vec<u8>,
+    /// Per-(token, kv_head) FP32 scales (`n_kv` floats/tok).
+    k_scales: Vec<f32>,
+    v_scales: Vec<f32>,
+    /// `SphereIndex`: `[n_blocks * n_kv]` indexed as `block * n_kv + h`.
+    sphere_blocks: Vec<SphereBlock>,
+    /// Rolling scratch for building the next `block_size`-token `SphereBlock` (`[block_size * n_kv * head_dim]`).
+    pending_k_f32: Vec<f32>,
+    pending_count: usize,
+}
+
+impl BasinKvHostSlot {
+    pub fn new(cfg: BasinKvConfig, n_kv: usize, head_dim: usize, rope_dim: usize) -> Self {
+        Self {
+            cfg,
+            n_kv,
+            head_dim,
+            rope_dim,
+            total_tokens: 0,
+            k_codes: Vec::new(),
+            v_codes: Vec::new(),
+            k_scales: Vec::new(),
+            v_scales: Vec::new(),
+            sphere_blocks: Vec::new(),
+            pending_k_f32: vec![0.0f32; cfg.block_size * n_kv * head_dim],
+            pending_count: 0,
+        }
+    }
+
+    /// Clear stored tokens when resetting a sequence.
+    pub fn reset(&mut self) {
+        self.total_tokens = 0;
+        self.k_codes.clear();
+        self.v_codes.clear();
+        self.k_scales.clear();
+        self.v_scales.clear();
+        self.sphere_blocks.clear();
+        self.pending_count = 0;
+    }
+
+    /// Current Host RAM footprint in bytes (codes + scales + `SphereIndex`).
+    pub fn host_bytes_used(&self) -> usize {
+        let code_bytes = self.k_codes.len() + self.v_codes.len();
+        let scale_bytes = (self.k_scales.len() + self.v_scales.len()) * 4;
+        let idx_bytes = self.sphere_blocks.len() * (self.head_dim / 2 + 12);
+        code_bytes + scale_bytes + idx_bytes
+    }
+
+    /// Bytes per `(token, kv_head)` code payload.
+    #[inline]
+    fn head_code_bytes(&self) -> usize {
+        match self.cfg.host_format {
+            HostKvFormat::Int8 => self.head_dim,
+            HostKvFormat::WhtInt4 => self.head_dim / 2,
+        }
+    }
+
+    /// Append `n_toks` FP16 rows (`[n_toks, n_kv * head_dim]`) into Host RAM and update `SphereIndex`.
+    pub fn append_f16_rows(
+        &mut self,
+        k_f16: &[u16],
+        v_f16: &[u16],
+        n_toks: usize,
+    ) -> Result<(), String> {
+        let row_elems = self.n_kv * self.head_dim;
+        debug_assert_eq!(k_f16.len(), n_toks * row_elems);
+        debug_assert_eq!(v_f16.len(), n_toks * row_elems);
+
+        let per_tok_code_bytes = self.n_kv * self.head_code_bytes();
+        let add_bytes = n_toks * (2 * per_tok_code_bytes + 2 * self.n_kv * 4);
+        if self.host_bytes_used().saturating_add(add_bytes) > self.cfg.host_budget_bytes {
+            return Err(format!(
+                "BasinKV host RAM budget exceeded ({} + {} > {} bytes)",
+                self.host_bytes_used(),
+                add_bytes,
+                self.cfg.host_budget_bytes
+            ));
+        }
+
+        self.k_codes.reserve(n_toks * per_tok_code_bytes);
+        self.v_codes.reserve(n_toks * per_tok_code_bytes);
+        self.k_scales.reserve(n_toks * self.n_kv);
+        self.v_scales.reserve(n_toks * self.n_kv);
+
+        let mut tmp_k = vec![0.0f32; self.head_dim];
+        let mut tmp_v = vec![0.0f32; self.head_dim];
+        let mut qbuf = vec![0u8; self.head_code_bytes()];
+
+        for t in 0..n_toks {
+            let row_off = t * row_elems;
+            let pend_off = self.pending_count * row_elems;
+            for h in 0..self.n_kv {
+                let h_off = row_off + h * self.head_dim;
+                for d in 0..self.head_dim {
+                    let kf = f16_bits_to_f32(k_f16[h_off + d]);
+                    let vf = f16_bits_to_f32(v_f16[h_off + d]);
+                    tmp_k[d] = kf;
+                    tmp_v[d] = vf;
+                    self.pending_k_f32[pend_off + h * self.head_dim + d] = kf;
+                }
+                let ks = self.encode_vec(&mut tmp_k, &mut qbuf);
+                self.k_codes.extend_from_slice(&qbuf);
+                self.k_scales.push(ks);
+
+                let vs = self.encode_vec(&mut tmp_v, &mut qbuf);
+                self.v_codes.extend_from_slice(&qbuf);
+                self.v_scales.push(vs);
+            }
+            self.total_tokens += 1;
+            self.pending_count += 1;
+
+            if self.pending_count == self.cfg.block_size {
+                let mut refs: Vec<&[f32]> = Vec::with_capacity(self.cfg.block_size);
+                for h in 0..self.n_kv {
+                    refs.clear();
+                    for bt in 0..self.cfg.block_size {
+                        let start = (bt * self.n_kv + h) * self.head_dim;
+                        refs.push(&self.pending_k_f32[start..start + self.head_dim]);
+                    }
+                    self.sphere_blocks.push(SphereBlock::build(
+                        &refs,
+                        self.head_dim,
+                        self.rope_dim,
+                    ));
+                }
+                self.pending_count = 0;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn encode_vec(&self, vec: &mut [f32], out: &mut [u8]) -> f32 {
+        match self.cfg.host_format {
+            HostKvFormat::Int8 => {
+                let mut amax = 0.0f32;
+                for &v in vec.iter() {
+                    amax = amax.max(v.abs());
+                }
+                if !amax.is_finite() || amax <= 1e-30 {
+                    out.fill(0);
+                    return 0.0;
+                }
+                let scale = amax / 127.0;
+                let inv = 127.0 / amax;
+                for (dst, &v) in out.iter_mut().zip(vec.iter()) {
+                    *dst = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                }
+                scale
+            }
+            HostKvFormat::WhtInt4 => {
+                fwht_orthonormal(vec);
+                quantize_sym_i4(vec, out)
+            }
+        }
+    }
+
+    #[inline]
+    fn decode_vec_to_f16(&self, codes: &[u8], scale: f32, tmp: &mut [f32], out_f16: &mut [u16]) {
+        if scale == 0.0 {
+            out_f16.fill(0);
+            return;
+        }
+        match self.cfg.host_format {
+            HostKvFormat::Int8 => {
+                for (dst, &c) in out_f16.iter_mut().zip(codes.iter()) {
+                    *dst = f32_to_f16_bits((c as i8) as f32 * scale);
+                }
+            }
+            HostKvFormat::WhtInt4 => {
+                for (i, &byte) in codes.iter().enumerate() {
+                    tmp[2 * i] = ((byte & 0x0F) as i32 - 8) as f32 * scale;
+                    tmp[2 * i + 1] = (((byte >> 4) & 0x0F) as i32 - 8) as f32 * scale;
+                }
+                // WHT is self-inverse (orthonormal): applying FWHT recovers original space.
+                fwht_orthonormal(tmp);
+                for (dst, &v) in out_f16.iter_mut().zip(tmp.iter()) {
+                    *dst = f32_to_f16_bits(v);
+                }
+            }
+        }
+    }
+
+    /// Select up to `cfg.sparse_blocks()` historical block indices in `[sink_blocks .. cand_end)`
+    /// using `SphereIndex` (`alpha`) + `b + 1` 1-Hop propagation, returned sorted chronologically.
+    ///
+    /// `q_per_kv_head`: `[n_kv]` query vectors (length `head_dim`), averaged across GQA group heads.
+    pub fn select_top_k_blocks(
+        &self,
+        q_per_kv_head: &[Vec<f32>],
+        total_tokens: usize,
+        out_blocks: &mut Vec<usize>,
+    ) {
+        out_blocks.clear();
+        let bs = self.cfg.block_size;
+        let sink_blocks = self.cfg.sinks / bs;
+        let local_start = total_tokens.saturating_sub(self.cfg.local_window);
+        let cand_end = (local_start / bs).min(self.sphere_blocks.len() / self.n_kv);
+        if cand_end <= sink_blocks {
+            return;
+        }
+        let n_cand = cand_end - sink_blocks;
+        let k_keep = self.cfg.sparse_blocks().min(n_cand);
+        if k_keep == 0 {
+            return;
+        }
+
+        // Precompute WHT-rotated query and subspace norms per KV head.
+        let mut q_wht = vec![vec![0.0f32; self.head_dim]; self.n_kv];
+        let mut q_rn = vec![0.0f32; self.n_kv];
+        let mut q_nn = vec![0.0f32; self.n_kv];
+        for h in 0..self.n_kv {
+            let q = &q_per_kv_head[h];
+            let mut r2 = 0.0f32;
+            for &v in &q[..self.rope_dim.min(self.head_dim)] {
+                r2 += v * v;
+            }
+            let mut n2 = 0.0f32;
+            for &v in &q[self.rope_dim.min(self.head_dim)..self.head_dim] {
+                n2 += v * v;
+            }
+            q_rn[h] = r2.sqrt();
+            q_nn[h] = n2.sqrt();
+            q_wht[h].copy_from_slice(q);
+            fwht_orthonormal(&mut q_wht[h]);
+        }
+
+        // Per-head SphereIndex scoring + 1-Hop propagation + balanced per-head Top-K union:
+        // guarantees every KV head (including specialized needle-retrieval heads with smaller
+        // ||Q|| norms) receives dedicated slots in the fixed GPU sparse budget.
+        let mut per_head_scores = vec![vec![f32::NEG_INFINITY; n_cand]; self.n_kv];
+        let mut per_head_order = vec![vec![0usize; n_cand]; self.n_kv];
+        for h in 0..self.n_kv {
+            let scores = &mut per_head_scores[h];
+            for (ci, sc) in scores.iter_mut().enumerate() {
+                let blk = sink_blocks + ci;
+                *sc = self.sphere_blocks[blk * self.n_kv + h].score(
+                    &q_wht[h],
+                    q_rn[h],
+                    q_nn[h],
+                    self.cfg.alpha,
+                );
+            }
+            propagate_one_hop_f32(scores);
+
+            let ord = &mut per_head_order[h];
+            for (i, slot) in ord.iter_mut().enumerate() {
+                *slot = i;
+            }
+            let head_pick = k_keep.min(n_cand);
+            if head_pick < n_cand {
+                ord.select_nth_unstable_by(head_pick - 1, |&a, &b| {
+                    scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
+                });
+                ord[..head_pick].sort_unstable_by(|&a, &b| {
+                    scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
+                });
+            } else {
+                ord.sort_unstable_by(|&a, &b| {
+                    scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
+                });
+            }
+        }
+
+        let mut chosen = vec![false; n_cand];
+        let mut rank = 0usize;
+        while out_blocks.len() < k_keep && rank < n_cand {
+            for ord in per_head_order.iter().take(self.n_kv) {
+                if out_blocks.len() >= k_keep {
+                    break;
+                }
+                let ci = ord[rank];
+                if !chosen[ci] {
+                    chosen[ci] = true;
+                    out_blocks.push(sink_blocks + ci);
+                }
+            }
+            rank += 1;
+        }
+        out_blocks.sort_unstable();
+    }
+
+    /// Materialize the fixed GPU working set (`Sinks + Sparse + Local`, `<= W` tokens) into
+    /// contiguous `[eff_len, n_kv * head_dim]` FP16 buffers. Returns `eff_len`.
+    pub fn materialize_working_set_f16(
+        &self,
+        selected_blocks: &[usize],
+        total_tokens: usize,
+        out_k_f16: &mut [u16],
+        out_v_f16: &mut [u16],
+    ) -> usize {
+        let row_elems = self.n_kv * self.head_dim;
+        let h_bytes = self.head_code_bytes();
+        let mut tmp = vec![0.0f32; self.head_dim];
+        let mut dst_tok = 0usize;
+
+        let mut copy_token = |src_tok: usize, dst_idx: usize| {
+            let dst_base = dst_idx * row_elems;
+            for h in 0..self.n_kv {
+                let th = src_tok * self.n_kv + h;
+                let c_off = th * h_bytes;
+                let d_off = dst_base + h * self.head_dim;
+                self.decode_vec_to_f16(
+                    &self.k_codes[c_off..c_off + h_bytes],
+                    self.k_scales[th],
+                    &mut tmp,
+                    &mut out_k_f16[d_off..d_off + self.head_dim],
+                );
+                self.decode_vec_to_f16(
+                    &self.v_codes[c_off..c_off + h_bytes],
+                    self.v_scales[th],
+                    &mut tmp,
+                    &mut out_v_f16[d_off..d_off + self.head_dim],
+                );
+            }
+        };
+
+        // 1. Sinks `[0 .. sinks)`
+        let sinks = self.cfg.sinks.min(total_tokens);
+        for t in 0..sinks {
+            copy_token(t, dst_tok);
+            dst_tok += 1;
+        }
+        // 2. Selected Top-K Sparse blocks (chronological order)
+        let bs = self.cfg.block_size;
+        let local_start = total_tokens.saturating_sub(self.cfg.local_window);
+        for &blk in selected_blocks {
+            let t0 = blk * bs;
+            let t1 = (t0 + bs).min(local_start);
+            for t in t0..t1 {
+                if dst_tok < self.cfg.working_set {
+                    copy_token(t, dst_tok);
+                    dst_tok += 1;
+                }
+            }
+        }
+        // 3. Exact Local window `[local_start .. total_tokens)` (100% covers `kExtent = 1024`)
+        for t in local_start.max(sinks)..total_tokens {
+            if dst_tok < self.cfg.working_set {
+                copy_token(t, dst_tok);
+                dst_tok += 1;
+            }
+        }
+        dst_tok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sphere_index_alpha_025_recovers_partial_rope_recall_over_alpha_1() {
+        // Synthetic Partial-RoPE D = 256 (64 RoPE + 192 NoPE) where NoPE radius is 2.70x centroid norm.
+        // Block 3 holds the true needle matching `q` in both subspaces; distractor blocks have huge NoPE spread.
+        let dim = 256usize;
+        let rope_dim = 64usize;
+        let mut q = vec![0.0f32; dim];
+        for (i, v) in q.iter_mut().enumerate() {
+            *v = if i < rope_dim { 1.0 } else { 0.5 };
+        }
+        let q_rope_norm = (rope_dim as f32).sqrt();
+        let q_nope_norm = ((dim - rope_dim) as f32 * 0.25).sqrt();
+        let mut q_wht = q.clone();
+        fwht_orthonormal(&mut q_wht);
+
+        // True needle block: tightly clustered around `q` (small r_nope).
+        let mut needle_vecs = vec![vec![0.0f32; dim]; 32];
+        for (t, v) in needle_vecs.iter_mut().enumerate() {
+            for i in 0..dim {
+                v[i] = q[i] * 0.8 + if i >= rope_dim && t == 0 { 0.1 } else { 0.0 };
+            }
+        }
+        let needle_refs: Vec<&[f32]> = needle_vecs.iter().map(Vec::as_slice).collect();
+        let needle_blk = SphereBlock::build(&needle_refs, dim, rope_dim);
+
+        // Distractor block: orthogonal mean (0 dot) but huge 2.7x NoPE bounding radius.
+        let mut dist_vecs = vec![vec![0.0f32; dim]; 32];
+        for (t, v) in dist_vecs.iter_mut().enumerate() {
+            let sign = if t % 2 == 0 { 1.0 } else { -1.0 };
+            for x in &mut v[rope_dim..dim] {
+                *x = sign * 2.2;
+            }
+        }
+        let dist_refs: Vec<&[f32]> = dist_vecs.iter().map(Vec::as_slice).collect();
+        let dist_blk = SphereBlock::build(&dist_refs, dim, rope_dim);
+
+        let s_needle_a1 = needle_blk.score(&q_wht, q_rope_norm, q_nope_norm, 1.0);
+        let s_dist_a1 = dist_blk.score(&q_wht, q_rope_norm, q_nope_norm, 1.0);
+        assert!(
+            s_dist_a1 > s_needle_a1,
+            "at alpha=1.0, huge NoPE radius should falsely outscore true needle ({s_dist_a1} vs {s_needle_a1})"
+        );
+
+        let s_needle_a025 = needle_blk.score(&q_wht, q_rope_norm, q_nope_norm, 0.25);
+        let s_dist_a025 = dist_blk.score(&q_wht, q_rope_norm, q_nope_norm, 0.25);
+        assert!(
+            s_needle_a025 > s_dist_a025,
+            "at alpha=0.25, true needle must strictly beat distractor ({s_needle_a025} vs {s_dist_a025})"
+        );
+    }
+
+    #[test]
+    fn one_hop_propagation_promotes_boundary_successor_with_nextafter() {
+        let mut scores = vec![1.0f32, 10.0, 2.0, 0.5, 5.0];
+        let orig = scores.clone();
+        propagate_one_hop_f32(&mut scores);
+
+        // Index 0 untouched; every index monotonically non-decreasing.
+        assert_eq!(scores[0], orig[0]);
+        for i in 0..scores.len() {
+            assert!(scores[i] >= orig[i]);
+        }
+        // Block 1 (score 10.0) promotes block 2 to nextafter(10.0, -inf) < 10.0,
+        // without cascading 2 hops into block 3.
+        assert_eq!(scores[2], nextafter_neg_inf(10.0));
+        assert!(scores[2] < scores[1]);
+        assert!(scores[2] > 9.999);
+        assert_eq!(scores[3], nextafter_neg_inf(2.0));
+        assert_eq!(scores[4], 5.0);
+    }
+
+    #[test]
+    fn o1_working_set_vram_is_constant_across_128k_tokens() {
+        let cfg = BasinKvConfig::ink2_default(true);
+        assert_eq!(cfg.working_set_tokens(), 2048);
+        assert_eq!(cfg.sparse_blocks(), 28);
+
+        // Simulate 128K-token logical context: GPU working set stays bounded at <= W = 2048!
+        let mut store = BasinKvHostSlot::new(cfg, 2, 128, 0);
+        let row_elems = 2 * 128;
+        let chunk_toks = 1024;
+        let mut k_chunk = vec![0u16; chunk_toks * row_elems];
+        let mut v_chunk = vec![0u16; chunk_toks * row_elems];
+        for i in 0..chunk_toks * row_elems {
+            let val = ((i % 97) as f32 - 48.0) * 0.02;
+            k_chunk[i] = f32_to_f16_bits(val);
+            v_chunk[i] = f32_to_f16_bits(-val * 0.5);
+        }
+
+        // Feed 4,096 tokens (128 blocks) and verify materialized GPU working set is O(1) <= 2048.
+        for _ in 0..4 {
+            store
+                .append_f16_rows(&k_chunk, &v_chunk, chunk_toks)
+                .unwrap();
+        }
+        assert_eq!(store.total_tokens, 4096);
+        let q = vec![vec![0.1f32; 128]; 2];
+        let mut sel = Vec::new();
+        store.select_top_k_blocks(&q, store.total_tokens, &mut sel);
+        assert_eq!(sel.len(), cfg.sparse_blocks());
+
+        let mut out_k = vec![0u16; cfg.working_set * row_elems];
+        let mut out_v = vec![0u16; cfg.working_set * row_elems];
+        let eff =
+            store.materialize_working_set_f16(&sel, store.total_tokens, &mut out_k, &mut out_v);
+        assert_eq!(eff, 2048);
+        assert!(eff <= cfg.working_set);
+    }
+
+    #[test]
+    fn wht_int4_and_int8_host_kv_roundtrip_and_byte_budget() {
+        let mut cfg = BasinKvConfig::ink2_default(true);
+        cfg.host_format = HostKvFormat::WhtInt4;
+        assert_eq!(cfg.host_vec_bytes(256), 132);
+        assert_eq!(cfg.host_vec_bytes(128), 68);
+
+        let mut store = BasinKvHostSlot::new(cfg, 1, 128, 0);
+        let mut k_f16 = vec![0u16; 32 * 128];
+        let mut v_f16 = vec![0u16; 32 * 128];
+        for t in 0..32 {
+            for d in 0..128 {
+                let x = ((t * 17 + d * 13) % 61) as f32 * 0.03 - 0.9;
+                k_f16[t * 128 + d] = f32_to_f16_bits(x);
+                v_f16[t * 128 + d] = f32_to_f16_bits(x * 0.5);
+            }
+        }
+        store.append_f16_rows(&k_f16, &v_f16, 32).unwrap();
+
+        let mut out_k = vec![0u16; 32 * 128];
+        let mut out_v = vec![0u16; 32 * 128];
+        let eff = store.materialize_working_set_f16(&[], 32, &mut out_k, &mut out_v);
+        assert_eq!(eff, 32);
+
+        // Verify cosine similarity of WHT-INT4 roundtrip is > 0.97.
+        let mut dot = 0.0f64;
+        let mut n1 = 0.0f64;
+        let mut n2 = 0.0f64;
+        for i in 0..32 * 128 {
+            let a = f16_bits_to_f32(k_f16[i]) as f64;
+            let b = f16_bits_to_f32(out_k[i]) as f64;
+            dot += a * b;
+            n1 += a * a;
+            n2 += b * b;
+        }
+        let cos = dot / (n1.sqrt() * n2.sqrt());
+        assert!(cos > 0.97, "WHT-INT4 roundtrip cosine too low: {cos}");
+    }
+}

@@ -1,0 +1,220 @@
+/-
+  LeanSonic — Bounded-VRAM O(1) Sparse KV Offload (`BasinKV` / `OasisKV`, Issue #422)
+  ====================================================================================
+  Machine-checked Lean 4 formal proofs (`0 sorry`, `0 native_decide`, `0 custom axiom`):
+  1. `O(1)` GPU Working-Set Upper Bound (`|Sinks| + |Sparse| + |Local| <= W`),
+     independent of context length `L` (`16K`, `72K`, `128K`, `1M+`), plus exact
+     coverage of Inkling-2-Mini's `kExtent = 1024` relative-position bias window.
+  2. `b + 1` 1-Hop Successor Propagation (`score'[b+1] = max(score[b+1], score[b] - 1)`):
+     length/bounds preservation (`b + 1 < num_blocks`), monotonicity (`score[i] <= score'[i]`),
+     and successor promotion (`score[b] - 1 <= score'[b + 1]`).
+  3. `WHT-INT4` Host KV & `SphereIndex` exact byte-size bounds (`132 B/vec` @ `D = 256`,
+     `68 B/vec` @ `D = 128`, `136 B/blk` @ `D = 256`, strictly smaller than FP16).
+-/
+
+namespace LeanSonic.Proofs.BasinKv
+
+-- ============================================================================
+-- 1. O(1) Bounded GPU Working-Set Invariant
+-- ============================================================================
+
+structure BasinKvLayout where
+  sinks : Nat
+  sparseBlocks : Nat
+  blockSize : Nat
+  localWindow : Nat
+  maxWorkingSet : Nat
+  deriving Repr, DecidableEq
+
+/-- Total GPU-resident tokens in the fixed working set `Sinks + Sparse + Local`. -/
+def workingSetTokens (cfg : BasinKvLayout) : Nat :=
+  cfg.sinks + cfg.sparseBlocks * cfg.blockSize + cfg.localWindow
+
+/-- Effective GPU KV occupancy at arbitrary context length `contextLen`. -/
+def activeGpuTokens (cfg : BasinKvLayout) (contextLen : Nat) : Nat :=
+  Nat.min contextLen (workingSetTokens cfg)
+
+/-- Valid `O(1)` working-set contract: `|Sinks| + |Sparse| + |Local| <= W`. -/
+def validWorkingSet (cfg : BasinKvLayout) : Prop :=
+  workingSetTokens cfg ≤ cfg.maxWorkingSet
+
+/--
+  O(1) Bounded-VRAM Theorem:
+  For ANY context length `contextLen` (`16K`, `72K`, `128K`, `1M+`), the GPU-resident
+  KV token count NEVER exceeds `cfg.maxWorkingSet`.
+-/
+theorem active_gpu_tokens_bounded_o1
+    (cfg : BasinKvLayout) (contextLen : Nat) (hValid : validWorkingSet cfg) :
+    activeGpuTokens cfg contextLen ≤ cfg.maxWorkingSet := by
+  unfold activeGpuTokens validWorkingSet at *
+  exact Nat.le_trans (Nat.min_le_right contextLen (workingSetTokens cfg)) hValid
+
+/-- Inkling-2-Mini 16GB-class layout (`W = 2048`, `Local = 1024` covers 100% of `kExtent = 1024`). -/
+def ink2BasinKvLayout : BasinKvLayout :=
+  { sinks := 128
+    sparseBlocks := 28
+    blockSize := 32
+    localWindow := 1024
+    maxWorkingSet := 2048 }
+
+/-- Qwen3.8-Flash-Next Partial-RoPE layout (`W = 2048`). -/
+def q38BasinKvLayout : BasinKvLayout :=
+  { sinks := 128
+    sparseBlocks := 48
+    blockSize := 32
+    localWindow := 384
+    maxWorkingSet := 2048 }
+
+theorem ink2_basin_kv_valid : validWorkingSet ink2BasinKvLayout := by
+  unfold validWorkingSet workingSetTokens ink2BasinKvLayout
+  decide
+
+theorem ink2_basin_kv_covers_rel_extent :
+    1024 ≤ ink2BasinKvLayout.localWindow := by
+  unfold ink2BasinKvLayout
+  decide
+
+theorem q38_basin_kv_valid : validWorkingSet q38BasinKvLayout := by
+  unfold validWorkingSet workingSetTokens q38BasinKvLayout
+  decide
+
+-- ============================================================================
+-- 2. b + 1 1-Hop Successor Propagation (Monotonicity & Bounds Safety)
+-- ============================================================================
+
+/--
+  Exact functional 1-hop successor propagation over block score list `scores`:
+  - Index `0` is unchanged (`scores[0]`).
+  - Every index `b + 1 < scores.length` becomes `max(scores[b + 1], scores[b] - 1)`.
+  Note: `scores[b] - 1` models `nextafter(score[b], -inf)` in ordered integer/ULP space,
+  preserving strict tie-breaking in favor of the matched block `b` over its successor `b + 1`.
+-/
+def propagateOneHopAux : Int → List Int → List Int
+  | _, [] => []
+  | prev, x :: xs => max x (prev - 1) :: propagateOneHopAux x xs
+
+def propagateOneHop : List Int → List Int
+  | [] => []
+  | x :: xs => x :: propagateOneHopAux x xs
+
+theorem propagateOneHopAux_length (prev : Int) (xs : List Int) :
+    (propagateOneHopAux prev xs).length = xs.length := by
+  induction xs generalizing prev with
+  | nil => rfl
+  | cons x xs ih =>
+      simp [propagateOneHopAux, ih]
+
+/-- Bounds safety: 1-hop propagation never accesses or emits indices beyond `scores.length`. -/
+theorem one_hop_preserves_length (scores : List Int) :
+    (propagateOneHop scores).length = scores.length := by
+  cases scores with
+  | nil => rfl
+  | cons x xs =>
+      simp [propagateOneHop, propagateOneHopAux_length]
+
+theorem propagateOneHopAux_get_ge
+    (prev : Int) (xs : List Int) (i : Nat) (hi : i < xs.length) :
+    xs[i]'hi ≤ (propagateOneHopAux prev xs)[i]'(by rw [propagateOneHopAux_length]; exact hi) := by
+  induction xs generalizing prev i with
+  | nil => cases hi
+  | cons x xs ih =>
+      cases i with
+      | zero =>
+          simp [propagateOneHopAux]
+          omega
+      | succ k =>
+          exact ih x k (Nat.lt_of_succ_lt_succ hi)
+
+/-- Monotonicity: 1-hop propagation NEVER lowers any block's score (`scores[i] <= scores'[i]`). -/
+theorem one_hop_monotone (scores : List Int) (i : Nat) (hi : i < scores.length) :
+    scores[i]'hi ≤ (propagateOneHop scores)[i]'(by rw [one_hop_preserves_length]; exact hi) := by
+  cases scores with
+  | nil => cases hi
+  | cons x xs =>
+      cases i with
+      | zero =>
+          simp [propagateOneHop]
+      | succ k =>
+          exact propagateOneHopAux_get_ge x xs k (Nat.lt_of_succ_lt_succ hi)
+
+theorem propagateOneHopAux_promotes_head (prev x : Int) (xs : List Int) :
+    prev - 1 ≤ (propagateOneHopAux prev (x :: xs))[0]'(by simp [propagateOneHopAux]) := by
+  simp [propagateOneHopAux]
+  omega
+
+theorem propagateOneHopAux_promotes_succ
+    (prev : Int) (xs : List Int) (b : Nat) (hb : b + 1 < xs.length) :
+    xs[b]'(Nat.lt_trans (Nat.lt_succ_self b) hb) - 1 ≤
+      (propagateOneHopAux prev xs)[b + 1]'(by rw [propagateOneHopAux_length]; exact hb) := by
+  induction xs generalizing prev b with
+  | nil => cases hb
+  | cons x xs ih =>
+      cases b with
+      | zero =>
+          cases xs with
+          | nil => simp at hb
+          | cons y ys =>
+              exact propagateOneHopAux_promotes_head x y ys
+      | succ k =>
+          exact ih x k (Nat.lt_of_succ_lt_succ hb)
+
+/--
+  Successor promotion theorem:
+  For every `b` with `b + 1 < scores.length`, `scores[b] - 1 <= (propagateOneHop scores)[b + 1]`.
+-/
+theorem one_hop_promotes_successor
+    (scores : List Int) (b : Nat) (hb : b + 1 < scores.length) :
+    scores[b]'(Nat.lt_trans (Nat.lt_succ_self b) hb) - 1 ≤
+      (propagateOneHop scores)[b + 1]'(by rw [one_hop_preserves_length]; exact hb) := by
+  cases scores with
+  | nil => cases hb
+  | cons x xs =>
+      cases b with
+      | zero =>
+          cases xs with
+          | nil => simp at hb
+          | cons y ys =>
+              exact propagateOneHopAux_promotes_head x y ys
+      | succ k =>
+          exact propagateOneHopAux_promotes_succ x xs k (Nat.lt_of_succ_lt_succ hb)
+
+-- ============================================================================
+-- 3. WHT-INT4 Host KV & SphereIndex Exact Byte-Size Bounds
+-- ============================================================================
+
+/-- Symmetric `WHT-INT4` Host KV vector footprint (`dim / 2` nibbles + `4 B` FP32 scale). -/
+def whtInt4VecBytes (dim : Nat) : Nat :=
+  dim / 2 + 4
+
+/-- `SphereIndex` block footprint with FP16 radii (`dim / 2` INT4 centroid + `4 B` scale + `4 B` `(r_rope, r_nope)`). -/
+def sphereIndexF16RadiiBytes (dim : Nat) : Nat :=
+  dim / 2 + 8
+
+/-- `SphereIndex` block footprint with FP32 radii (`dim / 2` INT4 centroid + `4 B` scale + `8 B` `(r_rope, r_nope)`). -/
+def sphereIndexF32RadiiBytes (dim : Nat) : Nat :=
+  dim / 2 + 12
+
+theorem wht_int4_d256_bytes : whtInt4VecBytes 256 = 132 := by
+  decide
+
+theorem wht_int4_d128_bytes : whtInt4VecBytes 128 = 68 := by
+  decide
+
+theorem sphere_index_d256_f16_radii_bytes : sphereIndexF16RadiiBytes 256 = 136 := by
+  decide
+
+theorem sphere_index_d128_f32_radii_bytes : sphereIndexF32RadiiBytes 128 = 76 := by
+  decide
+
+/-- For any head dimension `dim >= 8`, `WHT-INT4` is strictly smaller than FP16 (`2 * dim` B/vec). -/
+theorem wht_int4_strictly_smaller_than_fp16 (dim : Nat) (hDim : 8 ≤ dim) :
+    whtInt4VecBytes dim < 2 * dim := by
+  unfold whtInt4VecBytes
+  omega
+
+/-- Compression ratio witness at `D = 256`: `3 * whtInt4VecBytes 256 < 2 * 256` (`> 3.8x` vs FP16). -/
+theorem wht_int4_d256_over_3x_smaller_than_fp16 :
+    3 * whtInt4VecBytes 256 < 2 * 256 := by
+  decide
+
+end LeanSonic.Proofs.BasinKv

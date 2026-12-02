@@ -22,3 +22,4 @@ import LeanSonic.Proofs.HadamardKvStickySlot
 import LeanSonic.Proofs.FlistQuant
 import LeanSonic.Proofs.ElasticSlotBorrow
 import LeanSonic.Proofs.EngramPrefetch
+import LeanSonic.Proofs.BasinKv
