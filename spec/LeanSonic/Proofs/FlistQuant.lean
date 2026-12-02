@@ -316,4 +316,71 @@ theorem q38_kv_incremental_growth_4k_saves_vram :
     4096 * 21504 * 4 = 16384 * 21504 := by
   decide
 
+/-- **Single-Pass `B <= 9` BF16 Tensor Core Q4 GEMM `64 KiB` Carveout & `grid_y = 1` Bound (Issue #411, v1.12.0)**:
+    16-group (`512`-col) XOR-swizzled `q38_q4_gemm_b8_tc_bf16` uses `14,432 B` user SMEM
+    (`32 B` BF16 LUT + `9,216 B` `s_x[16][9][16]` + `576 B` `s_xsum[16][9]` + `4,608 B` `s_red[4][32][9]`).
+    Including `1,024 B` per-CTA hardware overhead (`15,456 B`), `4` resident CTAs/SM fit inside
+    Blackwell's `64 KiB` carveout (`61,824 ≤ 65,536`), preserving the full `64 KiB` L1 cache while
+    covering all `B = 1..9` verify rows in `grid_y = 1` (`(9 + 8) / 9 = 1`). -/
+theorem q38_q4_gemm_b9_tc_bf16_smem_4ctas_64k :
+    let userSmem := 32 + 16 * 9 * 16 * 4 + 16 * 9 * 4 + 4 * 32 * 9 * 4
+    let ctaSmem := userSmem + 1024
+    userSmem = 14432 ∧ 4 * ctaSmem ≤ 64 * 1024 ∧ (9 + 8) / 9 = 1 := by
+  decide
+
+/-- **Zero-Bank-Conflict XOR Swizzle Bijection for `s_x[16][9][16]` (Issue #411, v1.12.0)**:
+    Across all `32` warp lanes (`gid = lane / 4`, `tid4 = lane % 4`), swizzling column `tid4`
+    by `((gid / 2) % 4) * 4` maps all `32` lanes to `32` pairwise distinct SMEM banks (`0` bank conflicts). -/
+theorem q38_q4_gemm_b9_swizzle_bijection :
+    let bank (lane : Nat) : Nat :=
+      let gid := lane / 4
+      let tid4 := lane % 4
+      let swz := ((gid / 2) % 4) * 4
+      (gid * 16 + Nat.xor tid4 swz) % 32
+    ((List.range 32).map bank).Nodup := by
+  decide
+
+/-- **Zero-Bank-Conflict `33`-Stride `sx_q` & `64 KiB` L1-Preserving Occupancy Bounds (Issue #412, v1.12.0)**:
+    Padding each 128-activation group in shared memory from `32` to `33` `int32_t` words maps
+    all `20` Qwen3.8 groups (`g = 0..19`) and `18` Inkling-2 groups (`g = 0..17`) to pairwise
+    distinct SMEM banks `((g * 33 + j) % 32 = (g + j) % 32)`, eliminating the 20-way / 18-way
+    SMEM bank conflict while keeping Qwen3.8 Solo (`4,256 B`, `4 CTAs/SM = 21,120 B ≤ 64 KiB`)
+    and 4-token-tiled CSR Verify (`12,432 B`, `4 CTAs/SM = 53,824 B ≤ 64 KiB`) inside the
+    `64 KiB` carveout (preserving full `64 KiB` L1) and Inkling-2 CSR Verify (`22,176 B`,
+    `4 CTAs/SM = 92,800 B ≤ 100 KiB`) at `4 CTAs/SM`. -/
+theorem flist_33stride_zero_bank_conflict_and_occupancy :
+    let q38Solo := 256 + 20 * 33 * 4 + 20 * 4 + 320 * 4
+    let q38Csr  := 256 + 4 * 20 * 33 * 4 + 4 * 20 * 4 + 16 + 320 * 4
+    let inkCsr  := 256 + 8 * 18 * 33 * 4 + 8 * 18 * 4 + 32 + 32 * 18 * 4
+    (((List.range 20).map (fun g => (g * 33) % 32)).Nodup) ∧
+    (((List.range 18).map (fun g => (g * 33) % 32)).Nodup) ∧
+    q38Solo = 4256 ∧ 4 * (q38Solo + 1024) ≤ 64 * 1024 ∧
+    q38Csr = 12432 ∧ 4 * (q38Csr + 1024) ≤ 64 * 1024 ∧
+    inkCsr = 22176 ∧ 4 * (inkCsr + 1024) ≤ 100 * 1024 := by
+  decide
+
+/-- **Compact `9`-Row MTP Verify-Extend `RowScratch` Saves `> 15.8 MiB` VRAM (Issue #413, v1.12.0)**:
+    Shrinking `RowScratch` (`75,653` floats/row) from `64` warm-up rows (`19,367,168 B`) down to
+    `9` verify-extend rows (`2,723,508 B`) frees `16,643,660 B` of VRAM while batching all `1..=9`
+    accepted KV-only rows in a single pass. -/
+theorem mtp_decode_extend_scratch_saves_vram :
+    let rowBytes := 75653 * 4
+    let warmBytes := 64 * rowBytes
+    let decodeBytes := 9 * rowBytes
+    decodeBytes = 2723508 ∧ warmBytes - decodeBytes = 16643660 ∧ (9 + 8) / 9 = 1 := by
+  decide
+
+/-- **Single-Wave `B <= 9` HyperConnection `hc_down_inj_10k_b9` & `hc_up_mix4_b9` Bounds (Issue #411, v1.12.0)**:
+    `q38_hc_down_inj_10k_b9` uses `39,204 B` static SMEM (`9 × 8 × 33 × 16 + 9 × 33 × 4 ≤ 48 KiB`)
+    across `81` single-wave CTAs (`grid_y = 1` vs `3` in `b4`, cutting `199 MiB × 3 → 199 MiB`
+    DRAM reads across `96` HC blocks at `B = 9`), and `q38_hc_up_mix4_b9` uses `12,960 B` SMEM
+    (`9 × 10 × 9 × 16 ≤ 16 KiB`, `4 CTAs/SM`, `grid_y = 1` vs `2` in `b8`, cutting `196 MiB × 2 → 196 MiB`). -/
+theorem q38_hc_b9_single_wave_smem_bounds :
+    let downSmem := 9 * 8 * 33 * 16 + 9 * 33 * 4
+    let upSmem   := 9 * 10 * 9 * 16
+    downSmem = 39204 ∧ downSmem ≤ 48 * 1024 ∧
+    upSmem = 12960 ∧ 4 * (upSmem + 1024) ≤ 64 * 1024 ∧
+    (9 + 8) / 9 = 1 := by
+  decide
+
 end LeanSonic.Proofs
