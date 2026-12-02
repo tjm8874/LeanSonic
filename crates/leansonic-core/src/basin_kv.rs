@@ -17,6 +17,11 @@ pub const DEFAULT_WORKING_SET: usize = 2048;
 pub const DEFAULT_SINKS: usize = 128;
 /// Default Local window for Inkling-2-Mini (`1,024` covers 100% of `kExtent = 1024` relative bias).
 pub const DEFAULT_INK2_LOCAL_WINDOW: usize = 1024;
+/// Default fixed GPU working set for Qwen3.8-Flash-Next (`1,920 = 128 Sinks + 44 * 32 Sparse + 384 Local`).
+/// Verified `2/2 PASS` on 128K Long Needle (`MARSH-527`, `CORAL-841`) while keeping `QSA KV VRAM = 96 MiB` O(1).
+pub const DEFAULT_Q38_WORKING_SET: usize = 1920;
+/// Default Local window for Qwen3.8-Flash-Next (`384` tokens).
+pub const DEFAULT_Q38_LOCAL_WINDOW: usize = 384;
 /// Default sparse block granularity (`32` tokens/block).
 pub const DEFAULT_BLOCK_SIZE: usize = 32;
 /// Default Partial-RoPE / NoPE subspace radius weight (`alpha = 0.25`).
@@ -61,12 +66,23 @@ impl BasinKvConfig {
         }
     }
 
-    /// Parse opt-in configuration from `LEANSONIC_SPARSE_KV*` environment variables.
-    pub fn from_env_ink2() -> Self {
-        let enabled = std::env::var("LEANSONIC_SPARSE_KV")
-            .ok()
-            .is_some_and(|v| v != "0" && !v.is_empty() && !v.eq_ignore_ascii_case("false"));
-        let mut cfg = Self::ink2_default(enabled);
+    /// Qwen3.8-Flash-Next default (`W = 1536 = 128 Sinks + 32 * 32 Sparse + 384 Local`).
+    /// Keeps `W + 512 <= 2048` (`n_blocks <= 512`) so both wide prefill chunks (`<= 512`)
+    /// and up to `512` decode tokens run exact dense QSA attention over the BasinKV working set.
+    pub fn q38_default(enabled: bool) -> Self {
+        Self {
+            enabled,
+            working_set: DEFAULT_Q38_WORKING_SET,
+            sinks: DEFAULT_SINKS,
+            local_window: DEFAULT_Q38_LOCAL_WINDOW,
+            block_size: DEFAULT_BLOCK_SIZE,
+            alpha: DEFAULT_ALPHA,
+            host_format: HostKvFormat::Int8,
+            host_budget_bytes: DEFAULT_HOST_BUDGET_BYTES,
+        }
+    }
+
+    fn apply_env_overrides(mut cfg: Self) -> Self {
         if let Ok(v) = std::env::var("LEANSONIC_SPARSE_KV_W") {
             if let Ok(w) = v.parse::<usize>() {
                 let min_w = cfg.sinks + cfg.local_window + cfg.block_size;
@@ -85,12 +101,31 @@ impl BasinKvConfig {
                 cfg.host_format = HostKvFormat::WhtInt4;
             }
         }
+        if std::env::var("LEANSONIC_SPARSE_KV_WHT4").is_ok_and(|v| v == "1") {
+            cfg.host_format = HostKvFormat::WhtInt4;
+        }
         if let Ok(v) = std::env::var("LEANSONIC_SPARSE_KV_BUDGET_MIB") {
             if let Ok(mib) = v.parse::<usize>() {
                 cfg.host_budget_bytes = mib.saturating_mul(1024 * 1024);
             }
         }
         cfg
+    }
+
+    /// Parse opt-in configuration from `LEANSONIC_SPARSE_KV*` environment variables (Inkling-2-Mini).
+    pub fn from_env_ink2() -> Self {
+        let enabled = std::env::var("LEANSONIC_SPARSE_KV")
+            .ok()
+            .is_some_and(|v| v != "0" && !v.is_empty() && !v.eq_ignore_ascii_case("false"));
+        Self::apply_env_overrides(Self::ink2_default(enabled))
+    }
+
+    /// Parse opt-in configuration from `LEANSONIC_SPARSE_KV*` environment variables (Qwen3.8-Flash-Next).
+    pub fn from_env_q38() -> Self {
+        let enabled = std::env::var("LEANSONIC_SPARSE_KV")
+            .ok()
+            .is_some_and(|v| v != "0" && !v.is_empty() && !v.eq_ignore_ascii_case("false"));
+        Self::apply_env_overrides(Self::q38_default(enabled))
     }
 
     /// Number of sparse blocks that fit in the fixed GPU working set `W`.
