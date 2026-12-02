@@ -828,6 +828,20 @@ fn handle_http_connection(
         return;
     }
 
+    // Fail-closed loopback guard for privileged `POST /v1/vram` control route BEFORE reading
+    // the request body (Issue #421): trusts only TCP `peer_addr()`, never spoofable headers.
+    if method == "POST" && path == "/v1/vram" {
+        let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+        if !authorize_admin_vram_peer(peer_ip, false) {
+            write_json_response(
+                &mut stream,
+                "403 Forbidden",
+                "{\"error\":{\"message\":\"POST /v1/vram is restricted to loopback callers\"}}",
+            );
+            return;
+        }
+    }
+
     let mut body_bytes = vec![0u8; content_length];
     if content_length > 0 && reader.read_exact(&mut body_bytes).is_err() {
         write_json_response(
@@ -1192,6 +1206,12 @@ pub fn serve_openai_http(host: &str, port: u16, default_model: &str) -> std::io:
     serve_openai_http_with_backend(host, port, default_model, Arc::new(SyntheticServingBackend))
 }
 
+/// Lean-verified (`authorizeAdminVramRoute`, Issue #421) fail-closed authorization check for
+/// privileged `POST /v1/vram` control routes. Trusts only TCP `peer_addr().ip().is_loopback()`.
+pub(crate) fn authorize_admin_vram_peer(peer_ip: Option<std::net::IpAddr>, has_auth: bool) -> bool {
+    peer_ip.is_some_and(|ip| ip.is_loopback()) || has_auth
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1490,5 +1510,35 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(("127.0.0.1", port));
         let _ = server_handle.join();
+    }
+
+    #[test]
+    fn post_v1_vram_loopback_guard_is_fail_closed() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        // Loopback IPv4 & IPv6 are allowed without extra auth
+        assert!(authorize_admin_vram_peer(
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            false
+        ));
+        assert!(authorize_admin_vram_peer(
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            false
+        ));
+        // Non-loopback LAN/WAN IPv4 & IPv6 are denied when unauthenticated
+        assert!(!authorize_admin_vram_peer(
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+            false
+        ));
+        assert!(!authorize_admin_vram_peer(
+            Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+            false
+        ));
+        // Missing peer_addr fails closed
+        assert!(!authorize_admin_vram_peer(None, false));
+        // Explicit authentication allows remote caller
+        assert!(authorize_admin_vram_peer(
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+            true
+        ));
     }
 }

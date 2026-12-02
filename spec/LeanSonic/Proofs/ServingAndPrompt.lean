@@ -285,4 +285,25 @@ theorem harmonic_choose_batch_k_step_safe
     usedRows + 1 ≤ maxRows ∧ ki + 1 ≤ specK ∧ ki + 1 ≤ rem := by
   omega
 
+/-! ## 7. Privileged Admin Route (`POST /v1/vram`) Loopback Authorization Guard (#421) -/
+
+inductive AdminRouteAuthDecision where
+  | allow
+  | deny
+  deriving DecidableEq, Repr
+
+/-- Fail-closed authorization predicate for privileged `POST /v1/vram` control routes (#421). -/
+def authorizeAdminVramRoute (isLoopback hasAuth : Bool) : AdminRouteAuthDecision :=
+  if isLoopback || hasAuth then .allow else .deny
+
+/-- Any non-loopback, unauthenticated caller is unconditionally denied (`403 Forbidden`). -/
+theorem admin_vram_non_loopback_unauth_denied :
+    authorizeAdminVramRoute false false = .deny := by
+  rfl
+
+/-- Loopback callers (`127.0.0.1` / `::1`) are always permitted regardless of auth token state. -/
+theorem admin_vram_loopback_allowed (hasAuth : Bool) :
+    authorizeAdminVramRoute true hasAuth = .allow := by
+  cases hasAuth <;> rfl
+
 end LeanSonic.Proofs

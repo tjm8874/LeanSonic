@@ -102,6 +102,16 @@ cargo build --release --workspace --bins --tests
 ./target/release/leansonic bench --weights "$MODEL_DIR" --tokens synth:512 --gen 64 --repeat 3
 ```
 
+#### Ceilings-First & Measurement-Trap Guardrails (`#423`)
+Before starting any kernel or serving optimization loop, compute the hardware theoretical & practical (`50%` compute / `85%` bandwidth) ceilings (formalized in `spec/LeanSonic/Proofs/RooflineLaws.lean`) and report every PR table with `metric | baseline | now | ceiling (% of ceiling) | harness (cold/warm, median of N)`:
+1. **Token counting**: Under speculative decoding, always count real generated tokens from server `usage` statistics or the actual tokenizer — never SSE chunk counts.
+2. **Prompt sizing & Cold Prefill**: Size `16K`/`32K`/`128K` prompts with the real tokenizer (never word-count estimates), and prepend a fresh unique random prefix *before* starting the timer so implicit Prefix Cache Hits never inflate Cold Prefill.
+3. **Sample size & interleaved controls (`ctl / cand / ctl`)**: Judge candidates using the median of `N >= 6` warm samples (discarding first-run JIT/cold-start) bracketed by adjacent baseline controls (`acceptInterleavedCandidate` rejects monotonic thermal/clock drift and `> 3%` regressions on secondary metrics).
+4. **Decompose speculative decode**: Always record `step_time_ms` and `accepted_len` separately; a candidate improves effective `tok/s` iff `candAccepted * baseStepNs > baseAccepted * candStepNs` (`spec_throughput_improves_iff`).
+5. **Parallel aggregate (`cN`) accounting**: Compute aggregate throughput strictly as `sum(tokens) / (max(t_end) - min(t_start))` — never sum individual stream rates (`cn_aggregate_never_exceeds_sum_of_stream_speeds`).
+6. **Unified-memory (`sm_121` / GB10) footprint**: Because Linux cgroups omit GPU allocations on unified-memory hosts, measure real device footprint via `/proc/<pid>/fdinfo` `drm-resident-*` (deduplicated by `drm-client-id`) combined with `/proc/meminfo` `MemAvailable` delta.
+7. **Final certification stability gate**: A winning configuration is certified only after passing needle-in-a-haystack retrieval at `~50%` and `~100%` context depth (`leansonic canary --robust70k` / `leansonic bench-matrix`) plus a concurrent full-KV soak with `0` non-finite logits.
+
 ---
 
 ## 4. Shared GPU Locking & Shell Discipline
@@ -113,6 +123,9 @@ cargo build --release --workspace --bins --tests
    exec 8>>"/tmp/leansonic-gpu-$(hostname)-0.lock"
    flock 8
    ```
+2. **Fault Triage & Safe Process Control**:
+   - On `"device lost"` or Xid errors, inspect `dmesg` for PCIe AER link-down events before blaming kernel code.
+   - Never run `pkill -f` (which can match and kill your own subshell); always record explicit PIDs and stop processes by PID with detached execution.
 2. **Safe GitHub CLI Markdown**:
    Always write PR/Issue bodies to a scratch file and pass `--body-file <file.md>` to `gh pr create` / `gh issue comment` (never inline backticks inside double-quoted shell strings).
 3. **macOS Archive Hygiene**:
