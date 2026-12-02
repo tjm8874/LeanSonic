@@ -59,7 +59,7 @@ pub const Q38_PLE_SHARDS: usize = 128;
 pub const Q38_PLE_SHARD_ROWS: i64 = 2_500_012;
 pub const Q38_PLE_EOS_ID: i64 = 248_044;
 pub const Q38_MAX_BATCH: usize = 64;
-pub const Q38_MAX_VERIFY_BATCH: usize = 9;
+pub const Q38_MAX_VERIFY_BATCH: usize = 16;
 const PLE_RING_SLOTS: usize = 256;
 
 // Uncompressed `1,500 MiB` `switch_mlp` layer slab fallback offsets
@@ -622,14 +622,16 @@ use mixed::{LayerExpertPlan, MixedExperts, MixedPlacementPlan};
 struct FlistQ38Scratch {
     ctx: Arc<CudaContextHandle>,
     cap_b: usize,
-    d_x_q: DeviceBuf,       // [cap_b, 20 * 32] i32
-    d_x_sc: DeviceBuf,      // [cap_b, 20] f32
-    d_gu_out: DeviceBuf,    // [cap_b * 10, 1280] f32
-    d_act_q: DeviceBuf,     // [cap_b * 10, 5 * 32] i32
-    d_act_sc: DeviceBuf,    // [cap_b * 10, 5] f32
-    d_down_out: DeviceBuf,  // [cap_b * 10, 2560] f32
-    d_sh_gu_b1: DeviceBuf,  // [9, 1281] f32
-    d_sh_act_b1: DeviceBuf, // [9, 640] f32
+    d_x_q: DeviceBuf,                 // [cap_b, 20 * 32] i32
+    d_x_sc: DeviceBuf,                // [cap_b, 20] f32
+    d_gu_out: DeviceBuf,              // [cap_b * 10, 1280] f32
+    d_act_q: DeviceBuf,               // [cap_b * 10, 5 * 32] i32
+    d_act_sc: DeviceBuf,              // [cap_b * 10, 5] f32
+    pub(super) d_down_out: DeviceBuf, // [cap_b * 10, 2560] f32
+    d_sh_gu_b1: DeviceBuf,            // [9, 1281] f32
+    d_sh_act_b1: DeviceBuf,           // [9, 640] f32
+    d_w_i8: Option<DeviceBuf>, // [512, 1280, 2560] i8 (`1.5625 GiB` reusable prefill unpack buffer)
+    d_sh_i32: Option<DeviceBuf>, // [512, 2560, 20] i32 (`100 MiB` reusable group mult buffer)
     aux_stream: CUstream,
     ev_fork: CUevent,
     ev_join: CUevent,
@@ -656,20 +658,45 @@ impl FlistQ38Scratch {
                 "cuEventCreate(flist_join)",
             )?;
         }
+        let d_x_q = DeviceBuf::alloc_uninit(ctx, b * 20 * 32 * 4)?;
+        let d_x_sc = DeviceBuf::alloc_uninit(ctx, b * 20 * 4)?;
+        let d_gu_out = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * (2 * Q38_MOE_FF) * 4)?;
+        let d_act_q = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 5 * 32 * 4)?;
+        let d_act_sc = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 5 * 4)?;
+        let d_down_out = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * Q38_D * 4)?;
+        let d_sh_gu_b1 =
+            DeviceBuf::alloc_uninit(ctx, Q38_MAX_VERIFY_BATCH * (2 * Q38_MOE_FF + 1) * 4)?;
+        let d_sh_act_b1 = DeviceBuf::alloc_uninit(ctx, Q38_MAX_VERIFY_BATCH * Q38_MOE_FF * 4)?;
+        let want_predecode = b >= 512
+            && std::env::var("LEANSONIC_FLIST_PREDECODE").map_or(true, |v| v != "0")
+            && ctx
+                .mem_info()
+                .map(|(free, _)| free >= (3 << 30))
+                .unwrap_or(false);
+        let (d_w_i8, d_sh_i32) = if want_predecode {
+            match (
+                DeviceBuf::alloc_uninit(ctx, 512 * (2 * Q38_MOE_FF) * Q38_D),
+                DeviceBuf::alloc_uninit(ctx, 512 * Q38_D * 20 * 4),
+            ) {
+                (Ok(w_buf), Ok(sh_buf)) => (Some(w_buf), Some(sh_buf)),
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         Ok(Self {
             ctx: Arc::clone(ctx),
             cap_b: b,
-            d_x_q: DeviceBuf::alloc_uninit(ctx, b * 20 * 32 * 4)?,
-            d_x_sc: DeviceBuf::alloc_uninit(ctx, b * 20 * 4)?,
-            d_gu_out: DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * (2 * Q38_MOE_FF) * 4)?,
-            d_act_q: DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 5 * 32 * 4)?,
-            d_act_sc: DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 5 * 4)?,
-            d_down_out: DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * Q38_D * 4)?,
-            d_sh_gu_b1: DeviceBuf::alloc_uninit(
-                ctx,
-                Q38_MAX_VERIFY_BATCH * (2 * Q38_MOE_FF + 1) * 4,
-            )?,
-            d_sh_act_b1: DeviceBuf::alloc_uninit(ctx, Q38_MAX_VERIFY_BATCH * Q38_MOE_FF * 4)?,
+            d_x_q,
+            d_x_sc,
+            d_gu_out,
+            d_act_q,
+            d_act_sc,
+            d_down_out,
+            d_sh_gu_b1,
+            d_sh_act_b1,
+            d_w_i8,
+            d_sh_i32,
             aux_stream,
             ev_fork,
             ev_join,
@@ -1101,6 +1128,7 @@ struct Qwen38KernelFns {
     ple_inject_seq_b: CUfunction,
     hc_norm4_batch: CUfunction,
     hc_down_inj_10k_b4: CUfunction,
+    hc_down_inj_10k_b9: Option<CUfunction>,
     hc_up_mix4_b8: CUfunction,
     hc_up_mix4_b9: Option<CUfunction>,
     hc_inject4_vec_batch: CUfunction,
@@ -1113,6 +1141,7 @@ struct Qwen38KernelFns {
     qsa_select_top512_batch: CUfunction,
     qsa_attn_batch: CUfunction,
     bf16_router_512_b4: CUfunction,
+    bf16_router_512_b9: Option<CUfunction>,
     bf16_router_512_regx: Option<CUfunction>,
     softmax_topk10_batch: CUfunction,
     gr_prefill: Option<prefill::GrKernels>,
@@ -2050,6 +2079,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         ple_inject_seq_b: get_fn("q38_ple_inject_seq_b")?,
         hc_norm4_batch: get_fn("q38_hc_norm4_batch")?,
         hc_down_inj_10k_b4: get_fn("q38_hc_down_inj_10k_b4")?,
+        hc_down_inj_10k_b9: optional_module_function(ctx, module, "q38_hc_down_inj_10k_b9")?,
         hc_up_mix4_b8: get_fn("q38_hc_up_mix4_b8")?,
         hc_up_mix4_b9: optional_module_function(ctx, module, "q38_hc_up_mix4_b9")?,
         hc_inject4_vec_batch: get_fn("q38_hc_inject4_vec_batch")?,
@@ -2062,6 +2092,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         qsa_select_top512_batch: get_fn("q38_qsa_select_top512_batch")?,
         qsa_attn_batch: get_fn("q38_qsa_attn_batch")?,
         bf16_router_512_b4: get_fn("q38_bf16_router_512_b4")?,
+        bf16_router_512_b9: optional_module_function(ctx, module, "q38_bf16_router_512_b9")?,
         bf16_router_512_regx: optional_module_function(ctx, module, "q38_bf16_router_512_regx")?,
         softmax_topk10_batch: get_fn("q38_softmax_topk10_batch")?,
         gr_prefill: prefill::GrKernels::load(ctx, module)?,
@@ -5474,7 +5505,7 @@ impl Qwen38GpuEngine {
         if b_count >= tc_min_b && (cols & 31) == 0 {
             if let Some(f_tc) = self.fns.q4_gemm_b8_tc_bf16 {
                 let grid_x = (rows as u32).div_ceil(32);
-                let grid_y = (b_count as u32).div_ceil(9);
+                let grid_y = (b_count as u32).div_ceil(16);
                 let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, bc, mode];
                 return self.launch_kern(
                     stream,
@@ -5723,6 +5754,19 @@ impl Qwen38GpuEngine {
                     )?;
                 }
             }
+        } else if let (true, Some(f_b9)) = (b_count >= 5, self.fns.hc_down_inj_10k_b9) {
+            let grid_di = if has_inj == 1 { 41u32 } else { 40u32 };
+            let grid_b5 = b_u32.div_ceil(5);
+            let mut p_di =
+                kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, normed, low_p, inj4_p, bc, has_inj];
+            self.launch_kern(
+                stream,
+                f_b9,
+                (grid_di, grid_b5),
+                256,
+                &mut p_di,
+                "q38_hc_down_inj_10k_b9",
+            )?;
         } else {
             let grid_di = if has_inj == 1 { 41u32 } else { 40u32 };
             let grid_b4 = b_u32.div_ceil(4);
@@ -5792,10 +5836,11 @@ impl Qwen38GpuEngine {
                 let (mut pi8, mut psc, mut psc_st) =
                     if do_i8 { bb.gr_hc_i8_ptrs() } else { (0, 0, 0) };
                 let mut args = kargs![hc_io, br, inj4, rs, gam, pk, pi8, psc, psc_st];
+                let grid_x = if b_count >= 1024 { 1 } else { 4 };
                 self.launch_kern(
                     stream,
                     gk.gr_write_norm_pack,
-                    (4, b_count as u32),
+                    (grid_x, b_count as u32),
                     320,
                     &mut args,
                     "q38_gr_write_norm_pack_batch",
@@ -6830,6 +6875,19 @@ impl Qwen38GpuEngine {
                     &mut p_rt,
                     "q38_bf16_router_512",
                 )?;
+            } else if let Some(f_b9) = self.fns.bf16_router_512_b9.filter(|_| {
+                (2..=9).contains(&b_count)
+                    && std::env::var("LEANSONIC_ROUTER_B9").map_or(true, |v| v != "0")
+            }) {
+                let mut p_rt = kargs![rw, mx, rlog, bc];
+                self.launch_kern(
+                    stream,
+                    f_b9,
+                    (64, b_u32.div_ceil(9)),
+                    256,
+                    &mut p_rt,
+                    "q38_bf16_router_512_b9",
+                )?;
             } else if let Some(f_regx) = self.fns.bf16_router_512_regx.filter(|_| {
                 b_u32 >= 4 && std::env::var("LEANSONIC_ROUTER_REGX").map_or(true, |v| v != "0")
             }) {
@@ -7644,6 +7702,20 @@ impl Qwen38GpuEngine {
         params: &mut [*mut c_void],
         label: &str,
     ) -> Result<(), String> {
+        self.launch_kern_3d_smem(stream, func, grid, block_x, 0, params, label)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_kern_3d_smem(
+        &self,
+        stream: CUstream,
+        func: CUfunction,
+        grid: (u32, u32, u32),
+        block_x: u32,
+        smem_bytes: u32,
+        params: &mut [*mut c_void],
+        label: &str,
+    ) -> Result<(), String> {
         if self.pdl {
             if let Some(launch_ex) = self.ctx.api.cuLaunchKernelEx {
                 let mut attr = CUlaunchAttribute::programmatic_stream_serialization();
@@ -7654,7 +7726,7 @@ impl Qwen38GpuEngine {
                     blockDimX: block_x,
                     blockDimY: 1,
                     blockDimZ: 1,
-                    sharedMemBytes: 0,
+                    sharedMemBytes: smem_bytes,
                     _pad0: 0,
                     hStream: stream,
                     attrs: &mut attr,
@@ -7679,7 +7751,7 @@ impl Qwen38GpuEngine {
                     block_x,
                     1,
                     1,
-                    0,
+                    smem_bytes,
                     stream,
                     params.as_mut_ptr(),
                     core::ptr::null_mut(),
@@ -7689,7 +7761,7 @@ impl Qwen38GpuEngine {
         }
     }
 
-    fn ensure_flist_scratch_ptrs(&self, b_count: usize) -> Result<[u64; 8], String> {
+    pub(super) fn ensure_flist_scratch_ptrs(&self, b_count: usize) -> Result<[u64; 10], String> {
         let mut cell = self.flist_scratch.borrow_mut();
         let need_alloc = match cell.as_ref() {
             Some(sc) => sc.cap_b < b_count,
@@ -7708,6 +7780,8 @@ impl Qwen38GpuEngine {
             sc.d_down_out.ptr,
             sc.d_sh_gu_b1.ptr,
             sc.d_sh_act_b1.ptr,
+            sc.d_w_i8.as_ref().map_or(0, |b| b.ptr),
+            sc.d_sh_i32.as_ref().map_or(0, |b| b.ptr),
         ])
     }
 
@@ -7733,7 +7807,7 @@ impl Qwen38GpuEngine {
             .flist_fns
             .ok_or("FLIST kernels not loaded for Qwen3.8")?;
         let mut lut_p = self.d_flist_lut.as_ref().ok_or("FLIST LUT not loaded")?.ptr;
-        let [mut x_q, mut x_sc, mut gu_out, mut act_q, mut act_sc, mut down_out, mut sh_gu, mut sh_act] =
+        let [mut x_q, mut x_sc, mut gu_out, mut act_q, mut act_sc, mut down_out, mut sh_gu, mut sh_act, _, _] =
             self.ensure_flist_scratch_ptrs(1)?;
         let (aux_stream, ev_fork, ev_join) = self.flist_aux_handles();
 
@@ -7875,7 +7949,7 @@ impl Qwen38GpuEngine {
             .flist_fns
             .ok_or("FLIST kernels not loaded for Qwen3.8")?;
         let mut lut_p = self.d_flist_lut.as_ref().ok_or("FLIST LUT not loaded")?.ptr;
-        let [mut x_q, mut x_sc, mut gu_out, mut act_q, mut act_sc, mut down_out, mut sh_gu_b1, mut sh_act_b1] =
+        let [mut x_q, mut x_sc, mut gu_out, mut act_q, mut act_sc, mut down_out, mut sh_gu_b1, mut sh_act_b1, mut w_i8, mut sh_i32] =
             self.ensure_flist_scratch_ptrs(b_count)?;
         let b_u32 = b_count as u32;
         let mut bc = b_count as i32;
@@ -8158,42 +8232,135 @@ impl Qwen38GpuEngine {
                 &mut p_plan,
                 "q38_moe_build_plan",
             )?;
-            let m_splits = ((b_count * 10).div_ceil(512 * 64) * 4).clamp(1, 16) as u32;
-            let mut p_w13 = kargs![
-                w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, x_q, x_sc, eoff, epairs, zero_i, r1280,
-                ng20_w13, gu_out
-            ];
-            self.launch_kern_3d(
-                stream,
-                f.q38_moe_grouped_tc_i8,
-                (10, 512, m_splits),
-                256,
-                &mut p_w13,
-                "flist_q38_moe_grouped_tc_w13",
-            )?;
+            if w_i8 != 0 && sh_i32 != 0 && b_count >= 512 {
+                let m_splits = std::env::var("LEANSONIC_Q38_FLIST_MSPLITS")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|&v| (1..=32).contains(&v))
+                    .unwrap_or(2);
+                let n_pairs = b_count * Q38_TOP_K;
+                let mut np_i32 = n_pairs as i32;
 
-            let mut p_act = kargs![gu_out, ng5, tk10, act_q, act_sc];
-            self.launch_kern_3d(
-                stream,
-                f.q38_swiglu_fwht128_quant_i8,
-                (5, 10, b_u32),
-                32,
-                &mut p_act,
-                "flist_q38_swiglu_fwht128_quant_i8",
-            )?;
+                // Alias `sorted_x_q` (`[n_pairs, 2560]` B) + `sorted_x_sc` (`[n_pairs, 20]` f32)
+                // inside dead `d_down_out` (`[n_pairs, 10240]` B, `0 B` extra VRAM)!
+                let mut sx13_q = down_out;
+                let mut sx13_sc = down_out + (((n_pairs * Q38_D) + 127) & !127) as u64;
+                let mut p_g13 =
+                    kargs![x_q, x_sc, epairs, np_i32, zero_i, ng20_w13, sx13_q, sx13_sc];
+                self.launch_kern_3d(
+                    stream,
+                    f.q38_gather_sorted_x_i8,
+                    (n_pairs as u32, 1, 1),
+                    160,
+                    &mut p_g13,
+                    "flist_q38_gather_sorted_x_w13",
+                )?;
+                let mut p_u13 =
+                    kargs![w13_c, w13_o, w13_h, w13_sh, lut_p, eoff, r1280, ng20_w13, w_i8, sh_i32];
+                self.launch_kern_3d(
+                    stream,
+                    f.q38_unpack_active_i8,
+                    (200, 512, 1),
+                    128,
+                    &mut p_u13,
+                    "flist_q38_unpack_active_w13",
+                )?;
+                let mut p_tc13 = kargs![
+                    w_i8, sh_i32, w13_sc, sx13_q, sx13_sc, eoff, epairs, r1280, ng20_w13, gu_out
+                ];
+                self.launch_kern_3d_smem(
+                    stream,
+                    f.q38_predecoded_grouped_tc_i8,
+                    (10, 512, m_splits),
+                    512,
+                    76_288,
+                    &mut p_tc13,
+                    "flist_q38_predecoded_grouped_tc_w13",
+                )?;
 
-            let mut p_w2 = kargs![
-                w2_c, w2_o, w2_h, w2_sh, w2_sc, lut_p, act_q, act_sc, eoff, epairs, one_i, r2560,
-                ng5_w2, down_out
-            ];
-            self.launch_kern_3d(
-                stream,
-                f.q38_moe_grouped_tc_i8,
-                (20, 512, m_splits),
-                256,
-                &mut p_w2,
-                "flist_q38_moe_grouped_tc_w2",
-            )?;
+                let mut p_act = kargs![gu_out, ng5, tk10, act_q, act_sc];
+                self.launch_kern_3d(
+                    stream,
+                    f.q38_swiglu_fwht128_quant_i8,
+                    (5, 10, b_u32),
+                    32,
+                    &mut p_act,
+                    "flist_q38_swiglu_fwht128_quant_i8",
+                )?;
+
+                // Alias `sorted_act_q` (`[n_pairs, 640]` B) + `sorted_act_sc` (`[n_pairs, 5]` f32)
+                // inside dead `d_gu_out` (`[n_pairs, 5120]` B, `0 B` extra VRAM)!
+                let mut sx2_q = gu_out;
+                let mut sx2_sc = gu_out + (((n_pairs * Q38_MOE_FF) + 127) & !127) as u64;
+                let mut p_g2 = kargs![act_q, act_sc, epairs, np_i32, one_i, ng5_w2, sx2_q, sx2_sc];
+                self.launch_kern_3d(
+                    stream,
+                    f.q38_gather_sorted_x_i8,
+                    (n_pairs as u32, 1, 1),
+                    64,
+                    &mut p_g2,
+                    "flist_q38_gather_sorted_x_w2",
+                )?;
+                let mut p_u2 =
+                    kargs![w2_c, w2_o, w2_h, w2_sh, lut_p, eoff, r2560, ng5_w2, w_i8, sh_i32];
+                self.launch_kern_3d(
+                    stream,
+                    f.q38_unpack_active_i8,
+                    (100, 512, 1),
+                    128,
+                    &mut p_u2,
+                    "flist_q38_unpack_active_w2",
+                )?;
+                let mut p_tc2 = kargs![
+                    w_i8, sh_i32, w2_sc, sx2_q, sx2_sc, eoff, epairs, r2560, ng5_w2, down_out
+                ];
+                self.launch_kern_3d_smem(
+                    stream,
+                    f.q38_predecoded_grouped_tc_i8,
+                    (20, 512, m_splits),
+                    512,
+                    76_288,
+                    &mut p_tc2,
+                    "flist_q38_predecoded_grouped_tc_w2",
+                )?;
+            } else {
+                let m_splits = b_u32.div_ceil(1024).clamp(1, 8);
+                let mut p_w13 = kargs![
+                    w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, x_q, x_sc, eoff, epairs, zero_i,
+                    r1280, ng20_w13, gu_out
+                ];
+                self.launch_kern_3d(
+                    stream,
+                    f.q38_moe_grouped_tc_i8,
+                    (20, 512, m_splits),
+                    256,
+                    &mut p_w13,
+                    "flist_q38_moe_grouped_tc_w13",
+                )?;
+
+                let mut p_act = kargs![gu_out, ng5, tk10, act_q, act_sc];
+                self.launch_kern_3d(
+                    stream,
+                    f.q38_swiglu_fwht128_quant_i8,
+                    (5, 10, b_u32),
+                    32,
+                    &mut p_act,
+                    "flist_q38_swiglu_fwht128_quant_i8",
+                )?;
+
+                let mut p_w2 = kargs![
+                    w2_c, w2_o, w2_h, w2_sh, w2_sc, lut_p, act_q, act_sc, eoff, epairs, one_i,
+                    r2560, ng5_w2, down_out
+                ];
+                self.launch_kern_3d(
+                    stream,
+                    f.q38_moe_grouped_tc_i8,
+                    (40, 512, m_splits),
+                    256,
+                    &mut p_w2,
+                    "flist_q38_moe_grouped_tc_w2",
+                )?;
+            }
         }
 
         // Join parallel Shared Expert stream before `flist_q38_moe_weighted_add` reads `mout` & `swts[b, 10]`.
@@ -9726,8 +9893,8 @@ mod tests {
                         ctx,
                         m,
                         "q38_hc_down_inj_10k_b9",
-                        (81, 1),
-                        128,
+                        (41, 2),
+                        256,
                         &mut kargs![pdw, pds, pdb, piw, pis, pib, pnb, plb, pinjb, bc, hi1],
                     )?;
                     run(
@@ -9902,6 +10069,14 @@ mod tests {
                         m,
                         "q38_bf16_router_512_b4",
                         (64, 2),
+                        256,
+                        &mut kargs![prw, pxb, prlb, bc],
+                    )?;
+                    run(
+                        ctx,
+                        m,
+                        "q38_bf16_router_512_b9",
+                        (64, 1),
                         256,
                         &mut kargs![prw, pxb, prlb, bc],
                     )?;

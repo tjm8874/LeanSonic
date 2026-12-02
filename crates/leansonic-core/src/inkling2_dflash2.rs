@@ -40,7 +40,7 @@ const DF2_FF: usize = 6912;
 const DF2_DYN: usize = 576;
 const DF2_RANK: usize = 256;
 const DF2_TAPS: usize = 4;
-const DF2_WINDOW: usize = 2048;
+pub const DF2_WINDOW: usize = 2048;
 /// Ring cells per layer: the window plus the block and slack.
 const DF2_RING: usize = DF2_WINDOW + 64;
 const DF2_SOFTCAP: f32 = 30.0;
@@ -997,10 +997,23 @@ impl Dflash2DrafterGpu {
         tap_cap: usize,
         n_toks: usize,
     ) -> Result<(), String> {
+        self.enqueue_add_ctx_tail(stream, taps, tap_cap, n_toks, DF2_WINDOW)
+    }
+
+    /// Commits `n_toks` target positions while computing K/V only for the last `keep_tail` rows
+    /// that will remain inside `DF2_WINDOW` after subsequent prompt chunks (`#420`).
+    pub fn enqueue_add_ctx_tail(
+        &mut self,
+        stream: CUstream,
+        taps: CUdeviceptr,
+        tap_cap: usize,
+        n_toks: usize,
+        keep_tail: usize,
+    ) -> Result<(), String> {
         if n_toks == 0 {
             return Ok(());
         }
-        let skip = n_toks.saturating_sub(DF2_WINDOW);
+        let skip = n_toks.saturating_sub(keep_tail.min(DF2_WINDOW));
         let wqkv = Q8View::of(&self.wqkv_all, DF2_LAYERS * DF2_QKV);
         let kv_rows = DF2_LAYERS * 2 * DF2_KV;
         let mut r0 = skip;
