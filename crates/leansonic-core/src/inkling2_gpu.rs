@@ -855,6 +855,9 @@ struct KernelFns {
     short_conv4_commit_hist_b: Option<CUfunction>,
     q8_tc_gemm_b: Option<CUfunction>,
     q8_tc_qkv3_gemm_b: Option<CUfunction>,
+    nvfp4_tc_up_stage_1term_k128: Option<CUfunction>,
+    nvfp4_tc_up_situ_1term_k128: Option<CUfunction>,
+    nvfp4_tc_down_1term_k128: Option<CUfunction>,
     quant_nvfp4_2term_b: Option<CUfunction>,
     gather_nvfp4_sorted_b: Option<CUfunction>,
     expand_mxfp8_indices: Option<CUfunction>,
@@ -4430,6 +4433,12 @@ impl Inkling2GpuEngine {
         };
         let q8_tc_gemm_b = set_dyn_smem(get_fn("ink2_q8_tc_gemm_b").ok(), 64_512)?;
         let q8_tc_qkv3_gemm_b = set_dyn_smem(get_fn("ink2_q8_tc_qkv3_gemm_b").ok(), 64_512)?;
+        let nvfp4_tc_up_stage_1term_k128 =
+            set_dyn_smem(get_fn("ink2_moe_nvfp4_tc_up_stage_1term_k128").ok(), 62_976)?;
+        let nvfp4_tc_up_situ_1term_k128 =
+            set_dyn_smem(get_fn("ink2_moe_nvfp4_tc_up_situ_1term_k128").ok(), 62_976)?;
+        let nvfp4_tc_down_1term_k128 =
+            set_dyn_smem(get_fn("ink2_moe_nvfp4_tc_down_1term_k128").ok(), 62_976)?;
         let flash_attn_tc_q8_b = set_dyn_smem(get_fn("ink2_flash_attn_tc_q8_b").ok(), 64_512)?;
         let flash_attn_tc_q8_b_i8 =
             set_dyn_smem(get_fn("ink2_flash_attn_tc_q8_b_i8").ok(), 64_512)?;
@@ -4572,6 +4581,9 @@ impl Inkling2GpuEngine {
             short_conv4_commit_hist_b: get_fn("ink2_short_conv4_commit_hist_b").ok(),
             q8_tc_gemm_b,
             q8_tc_qkv3_gemm_b,
+            nvfp4_tc_up_stage_1term_k128,
+            nvfp4_tc_up_situ_1term_k128,
+            nvfp4_tc_down_1term_k128,
             quant_nvfp4_2term_b: get_fn("ink2_quant_nvfp4_2term_b").ok(),
             gather_nvfp4_sorted_b: get_fn("ink2_gather_nvfp4_sorted_b").ok(),
             expand_ternary_nibbles: get_fn("ink2_expand_ternary_pair_selectors").ok(),
@@ -10434,7 +10446,7 @@ impl Inkling2GpuEngine {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(if b_len >= 16384 && self.host_pos == 0 {
-                        2
+                        1
                     } else if b_len >= 4096 && self.host_pos < 24_576 {
                         3
                     } else if b_len >= 4096 || self.ctx.device_name.contains("4500") {
@@ -11786,13 +11798,26 @@ impl Inkling2GpuEngine {
                             .and_then(Option::as_ref)
                             .filter(|_| nvfp4_tile_toks == 128)
                             .zip(s13.kernels.nvfp4_tc_up_stage);
-                        let (f_up, mut pw13) = if let Some((buf, kernel)) = cached {
+                        let (mut f_up, mut pw13) = if let Some((buf, kernel)) = cached {
                             (kernel, buf.ptr)
                         } else if let Some(kernel) = direct {
                             (kernel, w13.ptr())
                         } else {
                             (f_up, self.raw_nvfp4_up(stream, w13)?)
                         };
+                        if nvfp4_1term {
+                            if let Some(ref pk) = self.fns.packed_experts {
+                                if pk.nvfp4_tc_up_stage == Some(f_up) {
+                                    if let Some(k128) = self.fns.nvfp4_tc_up_stage_1term_k128 {
+                                        f_up = k128;
+                                    }
+                                } else if pk.nvfp4_tc_up_situ == Some(f_up) {
+                                    if let Some(k128) = self.fns.nvfp4_tc_up_situ_1term_k128 {
+                                        f_up = k128;
+                                    }
+                                }
+                            }
+                        }
                         let mut eb = 0i32;
                         let mut ee = if nvfp4_1term {
                             -(N_EXP as i32)
@@ -11828,7 +11853,7 @@ impl Inkling2GpuEngine {
                     let mut pxq = self.prefill.d_b_act_codes.ptr;
                     let mut pxs = self.prefill.d_b_act_scales.ptr;
                     {
-                        let mut px = self.prefill.d_b_activations.ptr;
+                        let mut px = self.prefill.d_b_activations.ptr | u64::from(nvfp4_1term);
                         let mut pcodes = pxq;
                         let mut psc = pxs;
                         let mut pgs = gs_dn_ptr;
@@ -11843,7 +11868,7 @@ impl Inkling2GpuEngine {
                             (&mut cols as *mut _) as *mut c_void,
                         ];
                         if let Some(f_q2_1p) = self.fns.quant_nvfp4_2term_1p_b {
-                            self.launch(stream, f_q2_1p, (pair_rows as u32, 1), 160, &mut q_args)?;
+                            self.launch(stream, f_q2_1p, (pair_rows as u32, 1), 96, &mut q_args)?;
                         } else {
                             self.launch(
                                 stream,
@@ -11912,11 +11937,20 @@ impl Inkling2GpuEngine {
                         } else {
                             s2.kernels.ternary_tc_down
                         };
-                        let (f_dn, mut pw2) = if let Some(kernel) = direct {
+                        let (mut f_dn, mut pw2) = if let Some(kernel) = direct {
                             (kernel, w2.ptr())
                         } else {
                             (f_dn, self.raw_nvfp4_down(il, stream, w2)?)
                         };
+                        if nvfp4_1term {
+                            if let Some(ref pk) = self.fns.packed_experts {
+                                if pk.nvfp4_tc_down == Some(f_dn) {
+                                    if let Some(k128) = self.fns.nvfp4_tc_down_1term_k128 {
+                                        f_dn = k128;
+                                    }
+                                }
+                            }
+                        }
                         let mut eb = 0i32;
                         let mut ee = if nvfp4_1term {
                             -(N_EXP as i32)

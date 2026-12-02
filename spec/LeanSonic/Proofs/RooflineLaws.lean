@@ -432,4 +432,119 @@ theorem opportunity_loss_order_iff_amdahl_latency_saving
   unfold opportunityLossScaled
   omega
 
+-- ============================================================================
+-- 6. Experiment Governance, Speculative Speed, cN Anti-Inflation & Prefill Ceiling (#423)
+-- ============================================================================
+
+/--
+  Speculative-decode effective throughput acceptance predicate (`tok/s = accepted / stepTime`):
+  Candidate `(candAccepted, candStepNs)` strictly improves effective tok/s over baseline
+  `(baseAccepted, baseStepNs)` iff `candAccepted * baseStepNs > baseAccepted * candStepNs`.
+-/
+def specThroughputImproves (baseAccepted baseStepNs candAccepted candStepNs : Nat) : Bool :=
+  decide (baseAccepted * candStepNs < candAccepted * baseStepNs)
+
+/--
+  Speculative-decode acceptance iff theorem:
+  Even if `candAccepted > baseAccepted`, a step-time regression can still fail the gate;
+  strictly higher effective throughput holds iff `baseAccepted * candStepNs < candAccepted * baseStepNs`.
+-/
+theorem spec_throughput_improves_iff
+    (baseAccepted baseStepNs candAccepted candStepNs : Nat) :
+    specThroughputImproves baseAccepted baseStepNs candAccepted candStepNs = true ↔
+      baseAccepted * candStepNs < candAccepted * baseStepNs := by
+  unfold specThroughputImproves
+  simp
+
+/-- Counterexample witness: higher accepted length (`4 > 3`) with slower verify (`20 > 14`) regresses. -/
+theorem spec_higher_accept_can_still_regress :
+    specThroughputImproves 3 14 4 20 = false := by
+  decide
+
+/--
+  Parallel aggregate (`cN`) throughput anti-inflation theorem:
+  If each concurrent stream `i` produces `tok_i` tokens within its own window `dur_i <= totalSpan`
+  at integer-bounded rate `tok_i <= speed_i * dur_i`, then total tokens across all streams satisfy
+  `sumTokens <= totalSpan * sumSpeeds`, proving true wall-clock aggregate throughput
+  `(sumTokens / totalSpan)` can NEVER exceed the naive sum of per-stream speeds `sumSpeeds`.
+-/
+theorem cn_aggregate_never_exceeds_sum_of_stream_speeds
+    (streams : List (Nat × Nat × Nat)) (totalSpan : Nat)
+    (hBound : ∀ s ∈ streams, s.2.1 ≤ totalSpan ∧ s.1 ≤ s.2.2 * s.2.1) :
+    (streams.foldl (fun acc s => acc + s.1) 0) ≤
+      totalSpan * (streams.foldl (fun acc s => acc + s.2.2) 0) := by
+  suffices hGen : ∀ (ls : List (Nat × Nat × Nat)) (accTok accSpd : Nat),
+      (∀ s ∈ ls, s.2.1 ≤ totalSpan ∧ s.1 ≤ s.2.2 * s.2.1) →
+      accTok ≤ totalSpan * accSpd →
+      ls.foldl (fun acc s => acc + s.1) accTok ≤
+        totalSpan * ls.foldl (fun acc s => acc + s.2.2) accSpd by
+    exact hGen streams 0 0 hBound (by simp)
+  intro ls
+  induction ls with
+  | nil =>
+      intro accTok accSpd _ hAcc
+      exact hAcc
+  | cons hd tl ih =>
+      intro accTok accSpd hAll hAcc
+      have hHd := hAll hd (by simp)
+      have hTl : ∀ s ∈ tl, s.2.1 ≤ totalSpan ∧ s.1 ≤ s.2.2 * s.2.1 := fun s hs =>
+        hAll s (by simp [hs])
+      have hMul : hd.2.2 * hd.2.1 ≤ hd.2.2 * totalSpan := Nat.mul_le_mul_left hd.2.2 hHd.1
+      have hStep : accTok + hd.1 ≤ totalSpan * (accSpd + hd.2.2) := by
+        rw [Nat.mul_add]
+        have h1 : hd.1 ≤ totalSpan * hd.2.2 := by
+          calc
+            hd.1 ≤ hd.2.2 * hd.2.1 := hHd.2
+            _ ≤ hd.2.2 * totalSpan := hMul
+            _ = totalSpan * hd.2.2 := Nat.mul_comm _ _
+        omega
+      exact ih (accTok + hd.1) (accSpd + hd.2.2) hTl hStep
+
+/--
+  Interleaved control (`ctl_prev / cand / ctl_next`) acceptance gate:
+  Requires `cand` to strictly beat BOTH adjacent controls AND any secondary metric to stay
+  within `<= 3%` regression (`otherCand * 100 >= otherBase * 97`).
+-/
+def acceptInterleavedCandidate
+    (ctlPrev cand ctlNext otherBase otherCand : Nat) : Bool :=
+  decide (ctlPrev < cand ∧ ctlNext < cand ∧ otherBase * 97 ≤ otherCand * 100)
+
+/--
+  Drift-rejection theorem for interleaved `ctl / cand / ctl` gating:
+  Under any monotonic thermal or clock drift (`ctlPrev <= cand <= ctlNext` or
+  `ctlNext <= cand <= ctlPrev`), `acceptInterleavedCandidate` MUST reject the candidate.
+-/
+theorem interleaved_gate_rejects_monotonic_drift
+    (ctlPrev cand ctlNext otherBase otherCand : Nat)
+    (hDrift : (ctlPrev ≤ cand ∧ cand ≤ ctlNext) ∨ (ctlNext ≤ cand ∧ cand ≤ ctlPrev)) :
+    acceptInterleavedCandidate ctlPrev cand ctlNext otherBase otherCand = false := by
+  unfold acceptInterleavedCandidate
+  rcases hDrift with ⟨_, h2⟩ | ⟨_, h2⟩
+  · simp [Nat.not_lt.mpr h2]
+  · simp [Nat.not_lt.mpr h2]
+
+/-- Prefill FLOPs per token model: `2 * P_active + 4 * L * H * pos`. -/
+def prefillFlopsPerTok (pActive layers hidden pos : Nat) : Nat :=
+  2 * pActive + 4 * layers * hidden * pos
+
+/-- Practical GPU prefill compute ceiling (`50%` of theoretical peak). -/
+def prefillPracticalCeiling (peakGOps : Nat) : Nat :=
+  peakGOps / 2
+
+/-- Prefill FLOPs per token is monotonically non-decreasing in context position `pos`. -/
+theorem prefill_flops_per_tok_mono_pos
+    (pActive layers hidden pos1 pos2 : Nat) (hPos : pos1 ≤ pos2) :
+    prefillFlopsPerTok pActive layers hidden pos1 ≤
+      prefillFlopsPerTok pActive layers hidden pos2 := by
+  unfold prefillFlopsPerTok
+  have hMul : 4 * layers * hidden * pos1 ≤ 4 * layers * hidden * pos2 :=
+    Nat.mul_le_mul_left (4 * layers * hidden) hPos
+  omega
+
+/-- Practical prefill ceiling (`50%`) never exceeds half of theoretical peak. -/
+theorem prefill_practical_ceiling_le_half_peak (peakGOps : Nat) :
+    2 * prefillPracticalCeiling peakGOps ≤ peakGOps := by
+  unfold prefillPracticalCeiling
+  omega
+
 end LeanSonic.Proofs.RooflineLaws
