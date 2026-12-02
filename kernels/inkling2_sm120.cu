@@ -12630,10 +12630,10 @@ extern "C" __global__ void ink2_quant_nvfp4_2term_1p_b(
     const int lane = tid & 31;
     const int nb = cols >> 4;    // 144 or 72
     const int n64 = cols >> 6;   // 36 or 18
-    const uintptr_t x_addr = reinterpret_cast<uintptr_t>(x4_base);
-    const bool x_is_f16 = (x_addr & uintptr_t(1)) != 0;
-    const float4* xr4 = reinterpret_cast<const float4*>(x_addr & ~uintptr_t(1)) + static_cast<size_t>(r) * (cols >> 2);
-    const uint4* xr_f16 = reinterpret_cast<const uint4*>(x_addr & ~uintptr_t(1)) + static_cast<size_t>(r) * (cols >> 3);
+    const unsigned long long x_addr = reinterpret_cast<unsigned long long>(x4_base);
+    const bool x_is_f16 = (x_addr & 1ULL) != 0ULL;
+    const float4* xr4 = reinterpret_cast<const float4*>(x_addr & ~1ULL) + static_cast<size_t>(r) * (cols >> 2);
+    const uint4* xr_f16 = reinterpret_cast<const uint4*>(x_addr & ~1ULL) + static_cast<size_t>(r) * (cols >> 3);
 
     float x[16];
     float bm = 0.0f;

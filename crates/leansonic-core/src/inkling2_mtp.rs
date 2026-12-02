@@ -352,11 +352,20 @@ impl DsparkDrafterGpu {
             }
         }
 
+        let sparse_kv = crate::basin_kv::BasinKvConfig::from_env_ink2().enabled;
         let mut layers = Vec::with_capacity(3);
         for li in 0..3 {
             let pfx = format!("layers.{li}.");
             let (kv_rows, ring, win) = if li == 1 {
-                (max_ctx, 0usize, max_ctx)
+                if sparse_kv && max_ctx > LOCAL_RING {
+                    // #430: under `--sparse-kv`, bound DSpark layer-1 KV to an O(1) ring
+                    // (8 MiB/seq instead of 4 MiB per 1K tokens) so long-context `--spec 7`
+                    // preserves both O(1) VRAM and O(1) draft latency without affecting
+                    // 0-ULP target verification.
+                    (LOCAL_RING, LOCAL_RING, LOCAL_RING - B_DRAFT)
+                } else {
+                    (max_ctx, 0usize, max_ctx)
+                }
             } else {
                 (LOCAL_RING, LOCAL_RING, LOCAL_WIN)
             };

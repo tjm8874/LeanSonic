@@ -38,6 +38,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
                 continue;
             }
+            "--sparse-kv" => {
+                std::env::set_var("LEANSONIC_SPARSE_KV", "1");
+                i += 1;
+                continue;
+            }
             other => return Err(format!("unknown argument `{other}`")),
         }
         i += 2;
