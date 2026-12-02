@@ -13500,8 +13500,8 @@ impl Inkling2GpuEngine {
         let gqa = N_HEAD / N_KV;
         let inv_norm = 1.0f32 / ((q_rows * gqa) as f32);
         let b_ref = &mut *b;
-        for h in 0..N_KV {
-            b_ref.last_q_per_kv_head[b_idx][h].fill(0.0);
+        for q_head in b_ref.last_q_per_kv_head[b_idx].iter_mut().take(N_KV) {
+            q_head.fill(0.0);
         }
         for r in 0..q_rows {
             let q_dev = self.prefill.layer_workspace.qrgs
