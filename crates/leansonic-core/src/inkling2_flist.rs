@@ -17,7 +17,7 @@ use crate::safetensors::{MappedSafeTensors, ShardedSafeTensors};
 
 pub const FLIST_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_flist_sm120.cu");
 
-pub const FLIST_KERNEL_NAMES: [&str; 18] = [
+pub const FLIST_KERNEL_NAMES: [&str; 19] = [
     "flist_fwht128_quant_i8",
     "flist_gemv_i8_dp4a",
     "flist_moe_top8_gemv_i8_dp4a",
@@ -36,6 +36,7 @@ pub const FLIST_KERNEL_NAMES: [&str; 18] = [
     "flist_q38_unpack_active_i8",
     "flist_q38_predecoded_grouped_tc_i8",
     "flist_q38_gather_sorted_x_i8",
+    "flist_ink2_moe_grouped_tc_i8",
 ];
 
 #[derive(Clone, Copy)]
@@ -58,6 +59,7 @@ pub struct FlistModuleFns {
     pub q38_unpack_active_i8: CUfunction,
     pub q38_predecoded_grouped_tc_i8: CUfunction,
     pub q38_gather_sorted_x_i8: CUfunction,
+    pub ink2_moe_grouped_tc_i8: CUfunction,
 }
 
 unsafe impl Send for FlistModuleFns {}
@@ -76,7 +78,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
             "cuModuleLoadData(flist)",
         )?;
     }
-    let mut f: [CUfunction; 18] = [core::ptr::null_mut(); 18];
+    let mut f: [CUfunction; 19] = [core::ptr::null_mut(); 19];
     for (h, name) in f.iter_mut().zip(FLIST_KERNEL_NAMES) {
         let c = std::ffi::CString::new(name).unwrap();
         unsafe {
@@ -84,12 +86,13 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
         }
     }
     // Request Blackwell's 100 KiB SMEM carveout (`CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9`)
-    // for `f[11]` `flist_q38_moe_grouped_tc_i8`, `f[14]` `flist_ink2_moe_verify_dp4a`, and `f[16]`
-    // `flist_q38_predecoded_grouped_tc_i8` (`76,288 B` 2-stage `M128xN128` `cp.async.cg`, #418).
+    // for `f[11]` `flist_q38_moe_grouped_tc_i8`, `f[14]` `flist_ink2_moe_verify_dp4a`, `f[16]`
+    // `flist_q38_predecoded_grouped_tc_i8`, and `f[18]` `flist_ink2_moe_grouped_tc_i8` (#431).
     unsafe {
         let _ = (ctx.api.cuFuncSetAttribute)(f[11], 9, 100);
         let _ = (ctx.api.cuFuncSetAttribute)(f[14], 9, 100);
         let _ = (ctx.api.cuFuncSetAttribute)(f[16], 9, 100);
+        let _ = (ctx.api.cuFuncSetAttribute)(f[18], 9, 100);
         check_cu(
             (ctx.api.cuFuncSetAttribute)(f[16], 8, 76_288),
             "cuFuncSetAttribute(flist_q38_predecoded_grouped_tc_i8, 76288)",
@@ -115,6 +118,7 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
         q38_unpack_active_i8: f[15],
         q38_predecoded_grouped_tc_i8: f[16],
         q38_gather_sorted_x_i8: f[17],
+        ink2_moe_grouped_tc_i8: f[18],
     })
 }
 
@@ -473,12 +477,13 @@ pub fn launch_flist_moe_grouped(
             )
         }
     } else {
-        let m_splits = (batch.div_ceil(64) as u32).clamp(1, 8);
+        // #431: 64x128 INT8 Tensor Core grouped MoE (`256` threads, `2 CTAs/SM`, 0-ULP).
+        let m_splits = (batch.div_ceil(256) as u32).clamp(1, 4);
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.moe_grouped_i8_dp4a,
-                    (mat.rows as u32).div_ceil(128),
+                    fns.ink2_moe_grouped_tc_i8,
+                    (mat.rows as u32).div_ceil(64),
                     mat.n_exp as u32,
                     m_splits,
                     256,
@@ -489,7 +494,7 @@ pub fn launch_flist_moe_grouped(
                     args.as_mut_ptr(),
                     core::ptr::null_mut(),
                 ),
-                "flist_moe_grouped_i8_dp4a",
+                "flist_ink2_moe_grouped_tc_i8",
             )
         }
     }
