@@ -1827,6 +1827,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("collect-calib") => match cmd_collect_calib(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("info") => {
             cmd_info();
             ExitCode::SUCCESS
@@ -1913,6 +1920,25 @@ fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
                     .parse::<usize>()
                     .map_err(|_| "invalid --beam integer")?;
             }
+            "--cd-iters" => {
+                i += 1;
+                cfg.cd_iters = args
+                    .get(i)
+                    .ok_or("missing --cd-iters value")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --cd-iters integer")?;
+            }
+            "--hq" => {
+                cfg.beam_width = 64;
+                cfg.cd_iters = 4;
+                cfg.u8_group_scales = true;
+            }
+            "--calib" => {
+                i += 1;
+                cfg.calib_path = Some(std::path::PathBuf::from(
+                    args.get(i).ok_or("missing --calib <path.fcal> value")?,
+                ));
+            }
             "--max-layers" => {
                 i += 1;
                 cfg.max_layers = Some(
@@ -1986,14 +2012,134 @@ fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
         "flist_v1"
     };
     println!(
-        "{{\"format\":\"{}\",\"layers\":{},\"avg_bpw\":{:.4},\"moe_gib\":{:.3},\"snr_db\":{:.3},\"sha256\":\"{}\",\"elapsed_s\":{:.2}}}",
+        "{{\"format\":\"{}\",\"layers\":{},\"avg_bpw\":{:.4},\"beam\":{},\"cd_iters\":{},\"calibrated\":{},\"moe_gib\":{:.3},\"snr_db\":{:.3},\"sha256\":\"{}\",\"elapsed_s\":{:.2}}}",
         fmt_tag,
         report.layers_quantized,
         report.avg_bpw,
+        cfg.beam_width,
+        cfg.cd_iters,
+        cfg.calib_path.is_some(),
         report.total_moe_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         report.snr_db,
         report.output_sha256,
         report.elapsed_secs
+    );
+    Ok(())
+}
+
+/// Collects per-layer pre-MoE activations and top-k router selections into a portable `.fcal`
+/// file for opt-in Per-Expert Hessian-LDLQ-H quantization (`quantize-flist --calib`, #436).
+fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
+    use leansonic_core::flist_quant::FlistCalibData;
+    use leansonic_core::inkling2_gpu::Inkling2GpuEngine;
+    use leansonic_core::tiktoken::TiktokenBpe;
+
+    let mut weights: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut text_path: Option<String> = None;
+    let mut max_tokens: usize = 2048;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--weights" | "-w" => {
+                i += 1;
+                weights = args.get(i).cloned();
+            }
+            "--output" | "-o" => {
+                i += 1;
+                output = args.get(i).cloned();
+            }
+            "--text" => {
+                i += 1;
+                text_path = args.get(i).cloned();
+            }
+            "--max-tokens" => {
+                i += 1;
+                max_tokens = args
+                    .get(i)
+                    .ok_or("missing --max-tokens value")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --max-tokens integer")?;
+            }
+            other => return Err(format!("unknown collect-calib argument `{other}`")),
+        }
+        i += 1;
+    }
+
+    let weights_dir = weights.ok_or("missing required --weights <model_dir>")?;
+    let out_path = output.ok_or("missing required --output <calib.fcal>")?;
+    let tok = TiktokenBpe::from_model_dir(Path::new(&weights_dir)).map_err(|e| e.to_string())?;
+
+    // Built-in diverse multi-domain calibration corpus (prose, systems code, math, JSON, reasoning)
+    // completely disjoint from WikiText / eval-kld benchmarks.
+    let corpus = if let Some(tp) = text_path {
+        std::fs::read_to_string(&tp).map_err(|e| format!("read {tp}: {e}"))?
+    } else {
+        const BUILTIN_CALIB_SECTIONS: &[&str] = &[
+            "In numerical linear algebra, the Cholesky decomposition factors a Hermitian positive-definite matrix H into the product of a lower triangular matrix L and its conjugate transpose. Adding a small positive Tikhonov damping term lambda times the identity matrix ensures strict positive definiteness even when the empirical sample covariance is rank-deficient.\n\n",
+            "fn binary_search<T: Ord>(slice: &[T], target: &T) -> Result<usize, usize> {\n    let (mut lo, mut hi) = (0usize, slice.len());\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2;\n        match slice[mid].cmp(target) {\n            std::cmp::Ordering::Equal => return Ok(mid),\n            std::cmp::Ordering::Less => lo = mid + 1,\n            std::cmp::Ordering::Greater => hi = mid,\n        }\n    }\n    Err(lo)\n}\n\n",
+            "The Fast Walsh-Hadamard Transform applies a recursive butterfly of additions and subtractions over power-of-two blocks. Because the normalized Hadamard matrix is orthogonal and symmetric, rotating weight vectors spreads isolated coordinate outliers uniformly across all channels before scalar or trellis quantization.\n\n",
+            "{\"service\":\"scheduler\",\"region\":\"us-west\",\"nodes\":[{\"id\":1,\"memory_gib\":72,\"active\":true},{\"id\":2,\"memory_gib\":16,\"active\":true}],\"policy\":{\"max_batch\":32,\"timeout_ms\":5000,\"retry_backoff\":\"exponential\"}}\n\n",
+            "Consider a continuous function f on a closed interval [a, b] that is differentiable on (a, b). By the Mean Value Theorem, there exists c in (a, b) such that f'(c) = (f(b) - f(a)) / (b - a). Extending this to multivariate convex optimization yields gradient descent convergence bounds under Lipschitz smoothness.\n\n",
+            "Modern GPU memory hierarchies separate high-bandwidth DRAM from on-chip SRAM shared memory and register files. Achieving peak throughput requires coalesced 128-byte cache-line loads, bank-conflict-free shared memory layouts, and overlapping asynchronous memory transfers with tensor core matrix multiply-accumulate instructions.\n\n",
+            "SELECT department, COUNT(*) AS headcount, AVG(salary) AS mean_salary FROM employees WHERE hire_date >= '2022-01-01' GROUP BY department HAVING COUNT(*) >= 5 ORDER BY mean_salary DESC;\n\n",
+            "During atmospheric reentry, a spacecraft converts orbital kinetic energy into thermal energy via a detached bow shock wave. Ablative heat shields protect the primary structure by pyrolyzing resin into a protective boundary layer of cooler gas while radiating heat back into space.\n\n",
+        ];
+        let mut s = String::new();
+        while s.len() < max_tokens * 6 {
+            for (idx, sec) in BUILTIN_CALIB_SECTIONS.iter().enumerate() {
+                s.push_str(&format!("[Section {}] ", (s.len() / 128) + idx));
+                s.push_str(sec);
+            }
+        }
+        s
+    };
+
+    let mut ids = tok.encode_ordinary(&corpus);
+    if ids.len() > max_tokens {
+        ids.truncate(max_tokens);
+    }
+    if ids.len() < 64 {
+        return Err(format!(
+            "calibration corpus too short ({} tokens)",
+            ids.len()
+        ));
+    }
+
+    let chunk_size = 512usize;
+    let t0 = std::time::Instant::now();
+    let mut engine = Inkling2GpuEngine::load_from_dir_with_spec(
+        Path::new(&weights_dir),
+        chunk_size + 16,
+        false,
+        0,
+    )?;
+    *engine.moe_calib_capture.borrow_mut() = Some(FlistCalibData::new(24, 128, 2304, 8));
+
+    let mut processed = 0usize;
+    for chunk in ids.chunks(chunk_size) {
+        if chunk.len() < 16 {
+            break;
+        }
+        engine.reset()?;
+        let _ = engine.prefill_tokens(chunk)?;
+        processed += chunk.len();
+    }
+
+    let calib = engine
+        .moe_calib_capture
+        .borrow_mut()
+        .take()
+        .ok_or("calibration capture missing")?;
+    calib.write_to_file(Path::new(&out_path))?;
+    let elapsed = t0.elapsed().as_secs_f64();
+    let file_mb = std::fs::metadata(&out_path)
+        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0);
+    println!(
+        "{{\"calib_file\":\"{}\",\"tokens\":{},\"layers\":{},\"size_mib\":{:.2},\"elapsed_s\":{:.2}}}",
+        out_path, processed, calib.n_layers, file_mb, elapsed
     );
     Ok(())
 }
