@@ -114,15 +114,9 @@ pub enum AdmissionResult {
 
 #[inline]
 const fn max_fit_layers(expert_layers: usize, bytes_per_layer: usize, avail: usize) -> usize {
-    if bytes_per_layer == 0 {
-        expert_layers
-    } else {
-        let fit = avail / bytes_per_layer;
-        if fit < expert_layers {
-            fit
-        } else {
-            expert_layers
-        }
+    match avail.checked_div(bytes_per_layer) {
+        Some(fit) if fit < expert_layers => fit,
+        _ => expert_layers,
     }
 }
 
@@ -219,10 +213,12 @@ pub enum GrowResult {
 
 #[inline]
 const fn ceil_div(a: usize, b: usize) -> usize {
-    if b == 0 {
-        0
-    } else {
-        a.div_ceil(b)
+    match a.checked_add(b.saturating_sub(1)) {
+        Some(num) => match num.checked_div(b) {
+            Some(q) => q,
+            None => 0,
+        },
+        None => a.div_ceil(b),
     }
 }
 
