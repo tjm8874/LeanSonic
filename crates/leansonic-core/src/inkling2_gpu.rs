@@ -12181,6 +12181,16 @@ impl Inkling2GpuEngine {
                     let mut ps13 = s13.buffer.ptr;
                     let mut pa13 = a13.ptr;
                     let stage_exps = (avail_stage / EXP_W13_BYTES).min(N_EXP);
+                    let f_up_spilled = if nvfp4_1term {
+                        self.fns
+                            .packed_experts
+                            .as_ref()
+                            .filter(|pk| pk.nvfp4_tc_up_situ == Some(f_up))
+                            .and(self.fns.nvfp4_tc_up_situ_1term_k128)
+                            .unwrap_or(f_up)
+                    } else {
+                        f_up
+                    };
                     if let (TierBuf::HostPinned(hp), true) = (w13, use_async_w13_pingpong) {
                         if let Some(pf) = pf_opt {
                             unsafe {
@@ -12191,7 +12201,7 @@ impl Inkling2GpuEngine {
                             }
                             let mut pw13 = pf.buf.ptr;
                             let mut eb = 0i32;
-                            let mut ee = pf_n as i32;
+                            let mut ee = encode_nvfp4_exp_end(pf_n, nvfp4_1term);
                             let mut up_args: [*mut c_void; 12] = [
                                 (&mut pw13 as *mut _) as *mut c_void,
                                 (&mut ps13 as *mut _) as *mut c_void,
@@ -12208,7 +12218,7 @@ impl Inkling2GpuEngine {
                             ];
                             self.launch_smem(
                                 stream,
-                                f_up,
+                                f_up_spilled,
                                 (nvfp4_grid_x, nvfp4_tiles),
                                 nvfp4_block,
                                 nvfp4_smem,
@@ -12240,7 +12250,7 @@ impl Inkling2GpuEngine {
                             }
                             let mut pw13 = cur_stage_ptr;
                             let mut eb = exp_begin as i32;
-                            let mut ee = exp_end as i32;
+                            let mut ee = encode_nvfp4_exp_end(exp_end, nvfp4_1term);
                             let mut up_args: [*mut c_void; 12] = [
                                 (&mut pw13 as *mut _) as *mut c_void,
                                 (&mut ps13 as *mut _) as *mut c_void,
@@ -12257,7 +12267,7 @@ impl Inkling2GpuEngine {
                             ];
                             self.launch_smem(
                                 stream,
-                                f_up,
+                                f_up_spilled,
                                 (nvfp4_grid_x, nvfp4_tiles),
                                 nvfp4_block,
                                 nvfp4_smem,
@@ -12350,7 +12360,7 @@ impl Inkling2GpuEngine {
                             }
                             let mut pw13 = stage_ptr;
                             let mut eb = exp_begin as i32;
-                            let mut ee = exp_end as i32;
+                            let mut ee = encode_nvfp4_exp_end(exp_end, nvfp4_1term);
                             let mut up_args: [*mut c_void; 12] = [
                                 (&mut pw13 as *mut _) as *mut c_void,
                                 (&mut ps13 as *mut _) as *mut c_void,
@@ -12367,7 +12377,7 @@ impl Inkling2GpuEngine {
                             ];
                             self.launch_smem(
                                 stream,
-                                f_up,
+                                f_up_spilled,
                                 (nvfp4_grid_x, nvfp4_tiles),
                                 nvfp4_block,
                                 nvfp4_smem,
@@ -12412,11 +12422,7 @@ impl Inkling2GpuEngine {
                             }
                         }
                         let mut eb = 0i32;
-                        let mut ee = if nvfp4_1term {
-                            -(N_EXP as i32)
-                        } else {
-                            N_EXP as i32
-                        };
+                        let mut ee = encode_nvfp4_exp_end(N_EXP, nvfp4_1term);
                         let mut up_args: [*mut c_void; 12] = [
                             (&mut pw13 as *mut _) as *mut c_void,
                             (&mut ps13 as *mut _) as *mut c_void,
@@ -12482,6 +12488,16 @@ impl Inkling2GpuEngine {
                     if let (TierBuf::HostPinned(hp2), true) =
                         (w2, !self.ternary_down_layers[il] && w2_stage_exps >= 4)
                     {
+                        let f_dn_spilled = if nvfp4_1term {
+                            self.fns
+                                .packed_experts
+                                .as_ref()
+                                .filter(|pk| pk.nvfp4_tc_down == Some(f_dn))
+                                .and(self.fns.nvfp4_tc_down_1term_k128)
+                                .unwrap_or(f_dn)
+                        } else {
+                            f_dn
+                        };
                         let mut exp_begin = 0usize;
                         while exp_begin < N_EXP {
                             let exp_end = (exp_begin + w2_stage_exps).min(N_EXP);
@@ -12498,7 +12514,7 @@ impl Inkling2GpuEngine {
                             }
                             let mut pw2 = w2_stage_ptr;
                             let mut eb = exp_begin as i32;
-                            let mut ee = exp_end as i32;
+                            let mut ee = encode_nvfp4_exp_end(exp_end, nvfp4_1term);
                             let mut dn_args: [*mut c_void; 11] = [
                                 (&mut pw2 as *mut _) as *mut c_void,
                                 (&mut ps2 as *mut _) as *mut c_void,
@@ -12514,7 +12530,7 @@ impl Inkling2GpuEngine {
                             ];
                             self.launch_smem(
                                 stream,
-                                f_dn,
+                                f_dn_spilled,
                                 (nvfp4_grid_x, nvfp4_tiles),
                                 nvfp4_block,
                                 nvfp4_smem,
@@ -12545,11 +12561,7 @@ impl Inkling2GpuEngine {
                             }
                         }
                         let mut eb = 0i32;
-                        let mut ee = if nvfp4_1term {
-                            -(N_EXP as i32)
-                        } else {
-                            N_EXP as i32
-                        };
+                        let mut ee = encode_nvfp4_exp_end(N_EXP, nvfp4_1term);
                         let mut dn_args: [*mut c_void; 11] = [
                             (&mut pw2 as *mut _) as *mut c_void,
                             (&mut ps2 as *mut _) as *mut c_void,
@@ -14108,6 +14120,20 @@ impl Inkling2GpuEngine {
         drop(b);
         self.set_global_pos_gpu(self.ctx.compute_stream, final_eff)?;
         self.ctx.sync_compute()
+    }
+}
+
+/// Encodes the exclusive expert-slice upper bound for `ink2_moe_nvfp4_tc_*` kernels.
+///
+/// Negative `exp_end` signals the 1-term activation quantization layout produced by
+/// `quant_nvfp4_2term_1p_b(cols = -K)` / `gather_nvfp4_sorted_b(src | 1)` when `b_len >= 512`.
+/// Must be applied uniformly to resident, host-pingpong, and host-staged expert slices (#460).
+#[inline]
+pub(crate) fn encode_nvfp4_exp_end(exp_end: usize, nvfp4_1term: bool) -> i32 {
+    if nvfp4_1term {
+        -(exp_end as i32)
+    } else {
+        exp_end as i32
     }
 }
 
@@ -18054,6 +18080,21 @@ mod tests {
                 (med_b / med_a - 1.0) * 100.0,
                 cycles.join(";")
             );
+        }
+    }
+
+    #[test]
+    fn test_encode_nvfp4_exp_end_1term_spilled_slices() {
+        assert_eq!(encode_nvfp4_exp_end(16, false), 16);
+        assert_eq!(encode_nvfp4_exp_end(16, true), -16);
+        assert_eq!(encode_nvfp4_exp_end(N_EXP, false), N_EXP as i32);
+        assert_eq!(encode_nvfp4_exp_end(N_EXP, true), -(N_EXP as i32));
+        // Spilled slices must preserve `exp_end < 0` when `nvfp4_1term == true`
+        // so both generic 3-stage and 1term_k128 kernels decode 1-term activations.
+        for end in [1usize, 3, 12, 64, 128] {
+            let encoded = encode_nvfp4_exp_end(end, true);
+            assert!(encoded < 0);
+            assert_eq!(-encoded as usize, end);
         }
     }
 }
