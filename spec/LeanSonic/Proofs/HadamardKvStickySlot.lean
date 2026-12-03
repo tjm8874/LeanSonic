@@ -192,4 +192,57 @@ theorem host_park_restore_metadata_invariant {S : Type}
     runState step restored.1 tail = runState step s tail := by
   exact ⟨rfl, rfl, rfl⟩
 
+-- ============================================================================
+-- 4. Issue #438: Cost-Aware (Long-Context Protecting) & Starvation-Free Eviction
+-- ============================================================================
+
+/-- Protection tier for an `IdleCached` slot (`1` = protected long-context within `maxIdleAge`,
+    `0` = short-context or expired stale slot, evicted first). -/
+def costAwareEvictTier (tokenLen age longThresh maxIdleAge : Nat) : Nat :=
+  if tokenLen ≥ longThresh ∧ age < maxIdleAge then 1 else 0
+
+/-- Monotone cost-weighted eviction score `tokenLen / (age + 1)` (smaller = evicted first). -/
+def costAwareEvictScore (tokenLen age : Nat) : Nat :=
+  tokenLen / (age + 1)
+
+/-- **Long-Context Protection Theorem (Issue #438)**:
+    Any short-context slot (`shortLen < longThresh`) has strictly lower eviction tier (`0 < 1`)
+    than any fresh long-context slot (`longLen ≥ longThresh`, `longAge < maxIdleAge`), so short
+    interrupting requests always evict short idle slots first and preserve heavy 150K sessions. -/
+theorem sticky_slot_long_context_protected
+    (shortLen shortAge longLen longAge longThresh maxIdleAge : Nat)
+    (hShort : shortLen < longThresh)
+    (hLong : longLen ≥ longThresh)
+    (hFresh : longAge < maxIdleAge) :
+    costAwareEvictTier shortLen shortAge longThresh maxIdleAge <
+    costAwareEvictTier longLen longAge longThresh maxIdleAge := by
+  unfold costAwareEvictTier
+  have h1 : ¬(shortLen ≥ longThresh ∧ shortAge < maxIdleAge) := by omega
+  have h2 : longLen ≥ longThresh ∧ longAge < maxIdleAge := ⟨hLong, hFresh⟩
+  simp [h1, h2]
+
+/-- **Same-Age Re-Prefill Cost Monotonicity Theorem (Issue #438)**:
+    Within the same age band, a shorter slot (`lenA ≤ lenB`) never has a higher eviction score
+    than a longer slot, guaranteeing lower re-prefill cost victims are chosen first. -/
+theorem sticky_slot_same_age_shorter_evicted_first
+    (lenA lenB age : Nat) (hLe : lenA ≤ lenB) :
+    costAwareEvictScore lenA age ≤ costAwareEvictScore lenB age := by
+  unfold costAwareEvictScore
+  exact Nat.div_le_div_right hLe
+
+/-- **Starvation-Free Eviction Theorem (Issue #438)**:
+    Every abandoned long-context slot loses its protection tier (`tier = 0`) once
+    `age ≥ maxIdleAge`, and its score decays to `0` once `age ≥ tokenLen`, guaranteeing
+    deterministic reclamation with zero permanent slot pinning. -/
+theorem sticky_slot_eviction_starvation_free
+    (tokenLen age longThresh maxIdleAge : Nat)
+    (hOld : age ≥ maxIdleAge) (hDecay : age ≥ tokenLen) :
+    costAwareEvictTier tokenLen age longThresh maxIdleAge = 0 ∧
+    costAwareEvictScore tokenLen age = 0 := by
+  unfold costAwareEvictTier costAwareEvictScore
+  constructor
+  · have hNot : ¬(tokenLen ≥ longThresh ∧ age < maxIdleAge) := by omega
+    simp [hNot]
+  · exact Nat.div_eq_of_lt (by omega)
+
 end LeanSonic.Proofs
