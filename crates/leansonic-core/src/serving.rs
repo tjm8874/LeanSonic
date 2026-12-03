@@ -342,15 +342,13 @@ impl ToolChoiceEnforcer {
             return;
         }
         match self.choice.as_ref() {
-            Some(ToolChoice::Required) => {
-                if self.opener_token_ids.contains(&emitted_token_id) {
-                    self.required_triggered = true;
-                }
+            Some(ToolChoice::Required) if self.opener_token_ids.contains(&emitted_token_id) => {
+                self.required_triggered = true;
             }
-            Some(ToolChoice::NamedFunction(_)) => {
-                if self.forced_prefix_tokens.get(self.prefix_cursor) == Some(&emitted_token_id) {
-                    self.prefix_cursor += 1;
-                }
+            Some(ToolChoice::NamedFunction(_))
+                if self.forced_prefix_tokens.get(self.prefix_cursor) == Some(&emitted_token_id) =>
+            {
+                self.prefix_cursor += 1;
             }
             _ => {}
         }
