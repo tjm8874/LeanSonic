@@ -249,6 +249,21 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     cleanly in `crates/leansonic-core/src/qwen38_loop_adapter.rs` and `kernels/qwen38_loop_sm120.cu`
     with formal state-slot injectivity proofs in `spec/LeanSonic/Proofs/Qwen38LoopedAdapter.lean`.
 
+## r9700x2-extreme & radiance
+
+- **Projects:** `r9700x2-extreme` (`WANAB3/r9700x2-extreme`), based on `radiance` (`StillDeadcode/radiance`)
+- **URLs:** https://github.com/WANAB3/r9700x2-extreme , https://github.com/StillDeadcode/radiance
+- **License:** Apache License 2.0
+- **Ideas we learned from:**
+  - Early Prefill Token #1 Sink Push (emitting Token #1 immediately upon target prefill completion
+    before MTP warm-up, initial draft generation, and verify reservation), Streak-Gated 2×-Lookahead
+    Suffix Drafting (`accept_streak >= 2` dynamic expansion clamped to `MAX_SUFFIX_DRAFT` with
+    instant reset on partial rejection), and Zero-Sync Tail-Grafted MTP Tree with Exact Tree
+    Traversal Verification (Issue `#442`), implemented cleanly in
+    `crates/leansonic-core/src/qwen38_mtp.rs`, `crates/leansonic-core/src/qwen38_suffix_drafter.rs`,
+    and `crates/leansonic-core/src/spec_sampling.rs`, with formal Lean 4 proofs in
+    `spec/LeanSonic/Proofs/ServingAndPrompt.lean` and `spec/LeanSonic/Proofs/SpecVerify.lean`.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

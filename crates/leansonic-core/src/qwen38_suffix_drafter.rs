@@ -394,6 +394,10 @@ pub struct DraftPolicy {
     spec_rate_ewma: f64,
     spec_cycles_seen: u64,
     solo_guard_until: u64,
+    /// Issue #442 Track 2: Consecutive full-acceptance streak counter for streak-gated 2x
+    /// suffix lookahead expansion. Resets to 0 on any partial rejection.
+    accept_streak: u32,
+    streak_thresh: u32,
 }
 
 impl DraftPolicy {
@@ -403,6 +407,8 @@ impl DraftPolicy {
     pub const PROBE_BUDGET: f64 = 0.004;
     /// Minimum cycles between `+1` exploration probes.
     const PROBE_COOLDOWN: u64 = 8;
+    /// Default consecutive full-acceptance streak required to unlock 2x suffix lookahead (#442).
+    pub const DEFAULT_STREAK_THRESH: u32 = 2;
 
     pub fn new(k_max: usize) -> Self {
         let k_max = k_max.clamp(1, 8);
@@ -426,7 +432,30 @@ impl DraftPolicy {
             spec_rate_ewma: 0.0,
             spec_cycles_seen: 0,
             solo_guard_until: 0,
+            accept_streak: 0,
+            streak_thresh: Self::DEFAULT_STREAK_THRESH,
         }
+    }
+
+    /// Current consecutive full-acceptance streak count (`#442` Track 2).
+    #[inline]
+    pub fn accept_streak(&self) -> u32 {
+        self.accept_streak
+    }
+
+    /// Issue #442 Track 2: Streak-gated 2x suffix lookahead cap.
+    ///
+    /// Mirrors the Lean 4 proof `SpecVerify::streak_gated_suffix_cap_bounded`:
+    /// doubles `base_cap` only when `accept_streak >= streak_thresh`, always clamped to
+    /// `<= MAX_SUFFIX_DRAFT` (`15`).
+    #[inline]
+    pub fn streak_gated_suffix_cap(&self, base_cap: usize) -> usize {
+        let expanded = if self.accept_streak >= self.streak_thresh {
+            base_cap.saturating_mul(2)
+        } else {
+            base_cap
+        };
+        expanded.min(MAX_SUFFIX_DRAFT)
     }
 
     /// Issue #383 Track 3: Returns `true` when the Solo non-regression guard is active
@@ -522,7 +551,10 @@ impl DraftPolicy {
             ContextMode::Prose => 1.0,
             ContextMode::Structured => 0.98,
         };
-        let max_l = p.tokens.len().min(cap).min(MAX_SUFFIX_DRAFT);
+        // Issue #442 Track 2: Never throttle below `cap` on cold cycles; when `accept_streak >= thresh`,
+        // expand lookahead up to `min(cap * 2, MAX_SUFFIX_DRAFT)` (bounded by proposal length).
+        let eff_cap = self.streak_gated_suffix_cap(cap);
+        let max_l = p.tokens.len().min(eff_cap).min(MAX_SUFFIX_DRAFT);
         let mut best = None;
         let mut best_rate = mtp_rate * margin;
         for l in 1..=max_l {
@@ -641,7 +673,13 @@ impl DraftPolicy {
                 *q += Self::ALPHA * (hit - *q);
             }
         }
-        let b = (drafts.drafts() + 1).clamp(1, 16);
+        let total_drafts = drafts.drafts();
+        if total_drafts > 0 && accepted == total_drafts {
+            self.accept_streak = self.accept_streak.saturating_add(1);
+        } else {
+            self.accept_streak = 0;
+        }
+        let b = (total_drafts + 1).clamp(1, 16);
         self.time_model.observe_split(drafts.mtp_confs.len(), b, ms);
         self.cycles_seen = self.cycles_seen.saturating_add(1);
         if ms.is_finite() && ms > 0.0 {
@@ -1000,5 +1038,32 @@ mod tests {
         assert_eq!(p.mode(), ContextMode::Structured);
         p.observe_context_hint(false);
         assert_eq!(p.mode(), ContextMode::Prose);
+    }
+
+    #[test]
+    fn streak_gated_suffix_lookahead_doubles_on_streak_and_resets_on_partial_reject() {
+        let mut p = DraftPolicy::new(7);
+        assert_eq!(p.accept_streak(), 0);
+        assert_eq!(p.streak_gated_suffix_cap(4), 4);
+
+        // 1st full accept -> streak = 1 (< 2), still base cap
+        let full4 = CycleDrafts {
+            mtp_confs: vec![],
+            suffix: Some((3, 4)),
+        };
+        p.observe(&full4, 4, 8.0);
+        assert_eq!(p.accept_streak(), 1);
+        assert_eq!(p.streak_gated_suffix_cap(4), 4);
+
+        // 2nd consecutive full accept -> streak = 2 (>= 2), unlocks 2x lookahead (clamped <= 15)
+        p.observe(&full4, 4, 8.0);
+        assert_eq!(p.accept_streak(), 2);
+        assert_eq!(p.streak_gated_suffix_cap(4), 8);
+        assert_eq!(p.streak_gated_suffix_cap(10), MAX_SUFFIX_DRAFT);
+
+        // Any partial rejection immediately resets streak to 0 and collapses back to base cap
+        p.observe(&full4, 2, 8.0);
+        assert_eq!(p.accept_streak(), 0);
+        assert_eq!(p.streak_gated_suffix_cap(4), 4);
     }
 }
