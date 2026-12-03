@@ -184,11 +184,18 @@ private def renderMdDefault : ParamValue → String
 
 def emitRustConfigSchema : String :=
   let entries := configCatalog.map (fun p =>
+    let descEsc := escapeRustStr p.description
+    let descLine :=
+      let inline := "        description: \"" ++ descEsc ++ "\","
+      if inline.length > 100 then
+        "        description:\n            \"" ++ descEsc ++ "\","
+      else
+        inline
     String.intercalate "\n"
       [ "    ConfigParamMeta {"
       , "        group: \"" ++ escapeRustStr p.group ++ "\","
       , "        name: \"" ++ escapeRustStr p.name ++ "\","
-      , "        description: \"" ++ escapeRustStr p.description ++ "\","
+      , descLine
       , "        range_desc: \"" ++ escapeRustStr p.rangeDesc ++ "\","
       , "        domain: " ++ renderRustDomain p.domain ++ ","
       , "        default_val: " ++ renderRustDefault p.defaultVal ++ ","
