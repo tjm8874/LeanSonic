@@ -8968,7 +8968,6 @@ impl Qwen38GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn run_flist_moe_b1(
         &self,
         stream: CUstream,
@@ -9152,7 +9151,6 @@ impl Qwen38GpuEngine {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn run_flist_moe_batch(
         &self,
