@@ -2267,14 +2267,14 @@ fn plan_expert_placement(
 
 fn extend_expert_placement(
     expert_views: &[[ExpertMatrix<'_>; 2]],
-    mut remaining: usize,
+    budget: usize,
     mut resident: [[bool; 2]; N_LAYER],
 ) -> [[bool; 2]; N_LAYER] {
+    let mut ledger = crate::vram_admission::VramBudgetLedger::new(budget);
     let mut place = |layer: usize, matrix: usize| {
         let bytes = expert_views[layer][matrix].len();
-        if !resident[layer][matrix] && bytes <= remaining {
+        if !resident[layer][matrix] && ledger.try_reserve("ink2_expert_plane", bytes).is_ok() {
             resident[layer][matrix] = true;
-            remaining -= bytes;
         }
     };
     for layer in (6..18).chain(NVFP4_LAYERS..N_LAYER) {
