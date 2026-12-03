@@ -73,6 +73,26 @@ To run **`Issue → PR → Merge → Release` without human code review** safely
 
 ---
 
+## Unified Self-Documented `config.json` (`v2.0.0`, Issue `#410`)
+
+LeanSonic `v2.0.0` unifies runtime configuration into a **Lean 4-verified, zero-dependency, Self-Documented `config.json`** (`schema_version: "2.0"`), auto-generated from [`spec/LeanSonic/ConfigSchema.lean`](./spec/LeanSonic/ConfigSchema.lean). Every parameter carries `Description`, `Range`, `Default`, and `Setting`, with strict typo-aware schema validation and Lean-proved precedence (`CLI > config.json > Default`).
+
+```bash
+# Generate a Self-Documented preset config (16gb-inkling | 32gb-inkling | 72gb-qwen38)
+leansonic init-config --preset 16gb-inkling --output leansonic.json
+
+# Run or serve with config.json (CLI flags override Setting)
+leansonic --config leansonic.json serve
+
+# Dump resolved Effective Config JSON + deterministic SHA-256 receipt
+leansonic dump-config --config leansonic.json
+```
+
+- **Full Auto-Generated Parameter Reference:** [`docs/CONFIG_REFERENCE.md`](./docs/CONFIG_REFERENCE.md)
+- **v1.x → v2.0.0 Migration Guide & Complete `LEANSONIC_*` Inventory:** [`docs/MIGRATION_v2.md`](./docs/MIGRATION_v2.md) ([日本語](./docs/MIGRATION_v2.ja.md))
+
+---
+
 ## Repository Layout
 
 ```text

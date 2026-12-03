@@ -1,0 +1,61 @@
+# LeanSonic v1.x → v2.0.0 移行ガイド（`config.json` SSOT 統一）
+
+LeanSonic `v2.0.0`（Issue `#410`）では、分散していた CLI 引数および `LEANSONIC_*` 環境変数を、**Lean 4 で形式検証された Self-Documented `config.json`**（`schema_version: "2.0"`・外部クレートゼロ）へ統一しました。
+
+パラメータ一覧の正準リファレンスは `spec/LeanSonic/ConfigSchema.lean` から自動生成される [`docs/CONFIG_REFERENCE.md`](./CONFIG_REFERENCE.md) を参照してください。
+
+## 1. クイックスタート（プリセット生成と実行）
+
+```bash
+# GPU / モデル別の推奨 Self-Documented config.json を生成
+leansonic init-config --preset 16gb-inkling --output leansonic.json
+leansonic init-config --preset 32gb-inkling --output leansonic.json
+leansonic init-config --preset 72gb-qwen38  --output leansonic.json
+
+# config.json を読み込んで実行（CLI 明示フラグ > config.json > Lean 既定値）
+leansonic --config leansonic.json serve
+leansonic --config leansonic.json -p "Explain Walsh-Hadamard transforms."
+
+# 解決済み Effective Config JSON と決定論的 SHA-256 レシートを出力
+leansonic dump-config --config leansonic.json
+```
+
+## 2. 優先順位（Lean 4 形式証明済み）
+
+1. **CLI 明示フラグ**（最優先：運用時の一時上書き）
+2. **`config.json` の `Setting`**（厳格スキーマ検証・タイポ候補提示・`null`/省略時は Lean 既定値）
+3. **Lean 証明済み `Default`**（`spec/LeanSonic/ConfigSchema.lean::config_defaults_in_range`）
+
+## 3. 旧 `LEANSONIC_*` / CLI → `config.json` 1対1 対応表
+
+| 旧 `LEANSONIC_*` 環境変数 | CLI フラグ | `config.json` キー (`group.name`) | 説明 |
+| :--- | :--- | :--- | :--- |
+| `LEANSONIC_Q38_MODEL` | `--weights` | `model.weights` | Path to model weights directory (FLIST v1/v2, NVFP4, or Qwen3.8 pack) |
+| `LEANSONIC_DFLASH2_DIR` | `--dflash2-dir` | `model.dflash2_dir` | Optional path to DFlash 2 block-drafter weights directory for Inkling-2-Mini |
+| `LEANSONIC_CTX` | `--ctx` | `model.max_context` | Maximum context length in tokens allocated for KV / attention state |
+| — | `--effort` | `model.effort` | Reasoning effort level for chat templates |
+| `LEANSONIC_KV` | `--kv` | `memory.kv_cache` | KV cache storage precision (auto selects optimal format per architecture) |
+| `LEANSONIC_SPARSE_KV` | `--sparse-kv` | `memory.sparse_kv` | Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context |
+| `LEANSONIC_SPARSE_KV_W` | `--sparse-kv-w` | `memory.sparse_kv_window` | GPU working-set window size W (tokens) when sparse_kv is enabled |
+| `LEANSONIC_SPARSE_KV_HOST_FORMAT` | `--sparse-kv-format` | `memory.sparse_kv_host_format` | Host-RAM KV compression format for BasinKV offload |
+| `LEANSONIC_GPU_SCALES` | `--gpu-scales` | `memory.gpu_scales` | Expert scale plane layout on GPU (packed saves ~398 MB VRAM on Inkling-2) |
+| `LEANSONIC_PREFILL_CHUNK` | `--prefill-chunk` | `memory.prefill_chunk` | Chunked prefill slice size in tokens (64-aligned) |
+| `LEANSONIC_Q38_ENGRAM` | `--engram` | `memory.engram_policy` | Qwen3.8 Engram / PLE table placement policy across VRAM and Host RAM |
+| `LEANSONIC_Q38_ENGRAM_HEADROOM_GIB` | `--engram-headroom-gib` | `memory.engram_headroom_gib` | VRAM headroom in GiB reserved before pinning Engram rows on GPU |
+| `LEANSONIC_PROMPT_PARK_GIB` | `--prompt-park-gib` | `memory.prompt_park_gib` | Host-RAM budget in GiB for 0-ULP PromptParkPool long-context snapshot parking |
+| `LEANSONIC_VRAM_RESERVE_MIB` | `--vram-reserve-mib` | `memory.vram_reserve_mib` | Safety VRAM reserve in MiB kept free for CUDA driver and allocator headroom |
+| `LEANSONIC_SPEC_K` | `--spec` | `speculative.spec_depth` | Speculative draft depth (0 = solo, 1..16, or "auto" adaptive DraftPolicy) |
+| `LEANSONIC_Q38_MTP_VOCAB` | `--mtp-vocab` | `speculative.mtp_vocab` | Qwen3.8 MTP draft vocabulary size (0 = auto, 32768 = compact, 248320 = full) |
+| `LEANSONIC_SPEC_COPY` | `--spec-copy` | `speculative.spec_copy` | Enable zero-weight SuffixDrafter context-copy speculative proposals |
+| `LEANSONIC_CERT_HEAD` | `--cert-head` | `speculative.certified_head` | Enable outward-rounded Cauchy-Schwarz certified proxy greedy LM head (0-ULP) |
+| — | `--host` | `serving.host` | Bind address for OpenAI-compatible HTTP/SSE server |
+| — | `--port` | `serving.port` | TCP listen port for OpenAI-compatible HTTP/SSE server |
+| `LEANSONIC_SEQS` | `--slots` | `serving.max_slots` | Maximum concurrent serving / multi-sequence slots C |
+| `LEANSONIC_CPU_GOVERNOR` | `--cpu-governor` | `serving.cpu_governor` | Enable cooperative host CPU governor with 3-sample median hysteresis |
+| `LEANSONIC_CPU_MOE_THREADS` | `--cpu-moe-threads` | `serving.cpu_moe_threads` | Worker thread count for CPU MoE offload (0 = auto-detect) |
+| `LEANSONIC_POOL_WARM` | `--pool-warm` | `serving.pool_warm` | Enable CPU L2/L3 worker-pool cache warm-up during spilled MoE inference |
+| — | `--enable-vram-endpoint` | `serving.enable_vram_endpoint` | Expose loopback-only POST /v1/vram cooperative VRAM resize endpoint |
+
+## 4. 内部カーネル・ベンチマーク・診断用 `LEANSONIC_*` 変数一覧
+
+隠しフラグを構造的にゼロにするため、`crates/` 内に存在するすべての内部オーバーライド変数は [`docs/MIGRATION_v2.md`](./MIGRATION_v2.md) 第 4 節へ完全記載され、`crates/leansonic-core/tests/config_docs_coverage.rs` によって CI で自動網羅検査されます。
