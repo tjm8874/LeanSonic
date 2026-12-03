@@ -1147,6 +1147,7 @@ struct Qwen38KernelFns {
     gr_prefill: Option<prefill::GrKernels>,
     qsa_fast: Option<qsa::QsaFastKernels>,
     gdn_wy: Option<gdn_wy::GdnWyKernels>,
+    loop_fns: Option<crate::qwen38_loop_adapter::Qwen38LoopKernels>,
     prefill_gemm: Option<CUfunction>,
     prefill_unpack: Option<CUfunction>,
     prefill_pack: Option<CUfunction>,
@@ -2022,6 +2023,7 @@ pub struct Qwen38GpuEngine {
     flist_fns: Option<FlistModuleFns>,
     d_flist_lut: Option<DeviceBuf>,
     flist_scratch: std::cell::RefCell<Option<FlistQ38Scratch>>,
+    loop_adapter: Option<crate::qwen38_loop_adapter::Qwen38LoopAdapterGpu>,
 }
 
 unsafe impl Send for Qwen38GpuEngine {}
@@ -2156,6 +2158,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         gr_prefill: prefill::GrKernels::load(ctx, module)?,
         qsa_fast: qsa::QsaFastKernels::load(ctx, module)?,
         gdn_wy: gdn_wy::GdnWyKernels::load(ctx, module)?,
+        loop_fns: crate::qwen38_loop_adapter::Qwen38LoopKernels::load(ctx, module).ok(),
         prefill_gemm: optional_module_function(ctx, module, "q38_prefill_packed_gemm")?,
         prefill_unpack: optional_module_function(ctx, module, "q38_prefill_unpack_weights")?,
         prefill_pack: optional_module_function(ctx, module, "q38_prefill_pack_fp16")?,
@@ -3167,7 +3170,31 @@ impl Qwen38GpuEngine {
             flist_fns,
             d_flist_lut,
             flist_scratch: std::cell::RefCell::new(flist_scratch_init),
+            loop_adapter: None,
         };
+
+        if let Ok(adapter_path) = std::env::var("LEANSONIC_LOOP_ADAPTER") {
+            let trimmed = adapter_path.trim();
+            if !trimmed.is_empty() {
+                let mode = crate::qwen38_loop_adapter::LoopPassesMode::from_env()?;
+                let adapter = crate::qwen38_loop_adapter::Qwen38LoopAdapterGpu::load(
+                    &engine.ctx,
+                    Path::new(trimmed),
+                    mode,
+                    engine.kv_cap,
+                    engine.qsa_kv_int8,
+                )?;
+                eprintln!(
+                    "[qwen38-gpu] Loaded modular Looped Adapter: {} (sha256={}..., mode={}, active_passes={}, effective_layers={})",
+                    adapter.path.display(),
+                    &adapter.sha256[..12],
+                    adapter.mode.as_str(),
+                    adapter.active_passes,
+                    if adapter.active_passes >= 2 { 64 } else { 48 },
+                );
+                engine.loop_adapter = Some(adapter);
+            }
+        }
 
         engine.init_cert_head()?;
 
@@ -3574,6 +3601,17 @@ impl Qwen38GpuEngine {
             }
         }
 
+        if let Some(ref mut adapter) = self.loop_adapter {
+            adapter.resize_pass1_qsa(
+                &self.ctx,
+                self.ctx.compute_stream,
+                valid_toks,
+                new_cap,
+                self.qsa_kv_int8,
+            )?;
+            self.ctx.sync_compute()?;
+        }
+
         self.d_qsa_scores = DeviceBuf::alloc_zeroed(&self.ctx, new_blocks * 4)?;
         self.d_qsa_mask = DeviceBuf::alloc_zeroed(&self.ctx, new_blocks * 4)?;
         if let Some(bb) = &mut self.batch_bufs {
@@ -3656,6 +3694,9 @@ impl Qwen38GpuEngine {
                 }
             }
         }
+        if let Some(ref adapter) = self.loop_adapter {
+            adapter.reset_states(&self.ctx)?;
+        }
         unsafe {
             check_cu(
                 (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
@@ -3663,6 +3704,426 @@ impl Qwen38GpuEngine {
             )?;
         }
         Ok(())
+    }
+
+    #[inline]
+    pub fn loop_active(&self) -> bool {
+        self.loop_adapter
+            .as_ref()
+            .is_some_and(|a| a.active_passes >= 2)
+    }
+
+    pub fn loop_adapter_info(
+        &self,
+    ) -> Option<(&str, crate::qwen38_loop_adapter::LoopPassesMode, u32)> {
+        self.loop_adapter
+            .as_ref()
+            .map(|a| (a.sha256.as_str(), a.mode, a.active_passes))
+    }
+
+    /// Dynamically switch active loop passes (`1` = 0-ULP bypass, `2` = 64-layer looped).
+    /// Re-captures CUDA Graphs if the active pass count changes.
+    pub fn set_loop_passes(&mut self, passes: u32) -> Result<(), String> {
+        let clamped = if passes >= 2 { 2 } else { 1 };
+        let changed = match self.loop_adapter.as_mut() {
+            Some(a) => {
+                if a.active_passes == clamped {
+                    false
+                } else {
+                    a.active_passes = clamped;
+                    true
+                }
+            }
+            None => false,
+        };
+        if changed {
+            self.ctx.bind_current()?;
+            self.ctx.sync_compute()?;
+            self.decode_graph = None;
+            self.prefill_graph = None;
+            self.verify_graphs = core::array::from_fn(|_| None);
+            if self.enable_cuda_graph && self.basin_kv.is_none() {
+                let saved_pos = self.host_pos;
+                let saved_p1 = self.ple_prev1;
+                let saved_p2 = self.ple_prev2;
+                self.decode_graph = Some(CapturedGraphExec::capture(&self.ctx, |stream| {
+                    self.enqueue_all_48_layers(stream, true, false)
+                })?);
+                self.prefill_graph = Some(CapturedGraphExec::capture(&self.ctx, |stream| {
+                    self.enqueue_all_48_layers(stream, false, false)
+                })?);
+                self.host_pos = saved_pos;
+                self.ple_prev1 = saved_p1;
+                self.ple_prev2 = saved_p2;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve `--loop-passes 1|2|auto` for the current request's thinking mode.
+    pub fn set_loop_passes_for_thinking(&mut self, thinking_enabled: bool) -> Result<(), String> {
+        let Some(mode) = self.loop_adapter.as_ref().map(|a| a.mode) else {
+            return Ok(());
+        };
+        let target = mode.resolve(thinking_enabled);
+        self.set_loop_passes(target)
+    }
+
+    fn ensure_loop_scratch(&mut self, rows: usize) -> Result<(), String> {
+        let needs_grow = self
+            .loop_adapter
+            .as_ref()
+            .is_some_and(|a| a.active_passes >= 2 && rows > a.scratch_rows);
+        if !needs_grow {
+            return Ok(());
+        }
+        self.ctx.bind_current()?;
+        self.ctx.sync_compute()?;
+        self.decode_graph = None;
+        self.prefill_graph = None;
+        self.verify_graphs = core::array::from_fn(|_| None);
+        if let Some(ref mut adapter) = self.loop_adapter {
+            adapter.ensure_scratch(&self.ctx, rows)?;
+        }
+        Ok(())
+    }
+
+    fn launch_loop_workspace_entry(
+        &self,
+        stream: CUstream,
+        b_count: usize,
+        hc_out: CUdeviceptr,
+    ) -> Result<(), String> {
+        let f = self
+            .fns
+            .loop_fns
+            .ok_or("qwen38 loop adapter kernels not loaded in module")?;
+        let adapter = self
+            .loop_adapter
+            .as_ref()
+            .ok_or("loop adapter not loaded")?;
+        let b_u32 = b_count as u32;
+        let mut anchor = adapter.d_anchor.ptr;
+        let mut m_prev = adapter.d_m_prev.ptr;
+        let mut norm_s = adapter.entry.norm_s.ptr;
+        let mut norm_a = adapter.entry.norm_a.ptr;
+        let mut cat = adapter.d_cat.ptr;
+        let mut s_hat = adapter.d_s_hat.ptr;
+        let mut p_norm = kargs![anchor, m_prev, norm_s, norm_a, cat, s_hat];
+        self.launch_kern(
+            stream,
+            f.grouped_rmsnorm_entry,
+            (4, b_u32),
+            256,
+            &mut p_norm,
+            "q38_loop_grouped_rmsnorm_entry_f32",
+        )?;
+
+        let mut entry_a = adapter.entry.entry_a.ptr;
+        let mut mid = adapter.d_mid128.ptr;
+        let mut in_dim: i32 = (Q38_HC_D * 2) as i32;
+        let mut in_stride: i32 = (Q38_HC_D * 2) as i32;
+        let mut rank: i32 = crate::qwen38_loop_adapter::Q38_LOOP_ENTRY_RANK as i32;
+        let mut p_a = kargs![cat, entry_a, mid, in_dim, in_stride, rank];
+        self.launch_kern(
+            stream,
+            f.lowrank_a,
+            (rank as u32, b_u32),
+            256,
+            &mut p_a,
+            "q38_loop_entry_a_f32",
+        )?;
+
+        let mut entry_b = adapter.entry.entry_b.ptr;
+        let mut gs_eff = adapter.entry.gs_eff.ptr;
+        let mut gm_eff = adapter.entry.gm_eff.ptr;
+        let mut x_out = hc_out;
+        let mut p_fin = kargs![anchor, s_hat, mid, entry_b, gs_eff, gm_eff, x_out];
+        self.launch_kern(
+            stream,
+            f.entry_finalize,
+            (40, b_u32),
+            256,
+            &mut p_fin,
+            "q38_loop_entry_finalize_f32",
+        )
+    }
+
+    fn launch_loop_mixer(
+        &self,
+        stream: CUstream,
+        core_idx: usize,
+        b_count: usize,
+        hc_io: CUdeviceptr,
+    ) -> Result<(), String> {
+        let f = self
+            .fns
+            .loop_fns
+            .ok_or("qwen38 loop adapter kernels not loaded in module")?;
+        let adapter = self
+            .loop_adapter
+            .as_ref()
+            .ok_or("loop adapter not loaded")?;
+        let mx = &adapter.mixers[core_idx];
+        let b_u32 = b_count as u32;
+
+        let mut m_prev = adapter.d_m_prev.ptr;
+        let mut norm_w = mx.norm_w.ptr;
+        let mut u_out = adapter.d_u.ptr;
+        let mut p_norm = kargs![m_prev, norm_w, u_out];
+        self.launch_kern(
+            stream,
+            f.grouped_rmsnorm,
+            (4, b_u32),
+            256,
+            &mut p_norm,
+            "q38_loop_grouped_rmsnorm_f32",
+        )?;
+
+        let mut mix_a = mx.mix_a.ptr;
+        let mut mid = adapter.d_mid128.ptr;
+        let mut in_dim: i32 = Q38_HC_D as i32;
+        let mut in_stride: i32 = Q38_HC_D as i32;
+        let mut rank: i32 = crate::qwen38_loop_adapter::Q38_LOOP_ENTRY_RANK as i32;
+        let mut p_a = kargs![u_out, mix_a, mid, in_dim, in_stride, rank];
+        self.launch_kern(
+            stream,
+            f.lowrank_a,
+            (rank as u32, b_u32),
+            256,
+            &mut p_a,
+            "q38_loop_mix_a_f32",
+        )?;
+
+        let mut x_io = hc_io;
+        let mut mix_b = mx.mix_b.ptr;
+        let mut dk_eff = mx.dk_eff.ptr;
+        let mut g_eff = mx.g_eff.ptr;
+        let mut p_fin = kargs![x_io, mid, mix_b, dk_eff, g_eff];
+        self.launch_kern(
+            stream,
+            f.mixer_finalize,
+            (40, b_u32),
+            256,
+            &mut p_fin,
+            "q38_loop_mixer_finalize_f32",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_loop_lora_add(
+        &self,
+        stream: CUstream,
+        lora: &crate::qwen38_loop_adapter::LoopLoraGpu,
+        mut x: CUdeviceptr,
+        mut in_stride: i32,
+        mut y_io: CUdeviceptr,
+        mut out_stride: i32,
+        mut out_offset: i32,
+        b_count: usize,
+        mut row_scale: CUdeviceptr,
+        mut row_scale_stride: i32,
+        mut row_scale_off: i32,
+    ) -> Result<(), String> {
+        let f = self
+            .fns
+            .loop_fns
+            .ok_or("qwen38 loop adapter kernels not loaded in module")?;
+        let adapter = self
+            .loop_adapter
+            .as_ref()
+            .ok_or("loop adapter not loaded")?;
+        let b_u32 = b_count as u32;
+        let mut mat_a = lora.lora_a.ptr;
+        let mut mid = adapter.d_mid128.ptr;
+        let mut in_dim: i32 = lora.in_dim as i32;
+        let mut rank: i32 = crate::qwen38_loop_adapter::Q38_LOOP_LORA_RANK as i32;
+        let mut p_a = kargs![x, mat_a, mid, in_dim, in_stride, rank];
+        self.launch_kern(
+            stream,
+            f.lowrank_a,
+            (rank as u32, b_u32),
+            256,
+            &mut p_a,
+            "q38_loop_lora_a_f32",
+        )?;
+
+        let mut scale_r = lora.scale_r.ptr;
+        let mut mat_b = lora.lora_b.ptr;
+        let mut out_dim: i32 = lora.out_dim as i32;
+        let mut p_b = kargs![
+            mid,
+            scale_r,
+            mat_b,
+            y_io,
+            out_dim,
+            out_stride,
+            out_offset,
+            row_scale,
+            row_scale_stride,
+            row_scale_off
+        ];
+        self.launch_kern(
+            stream,
+            f.lora_b_add,
+            ((lora.out_dim as u32).div_ceil(256), b_u32),
+            256,
+            &mut p_b,
+            "q38_loop_lora_b_add_f32",
+        )
+    }
+
+    fn launch_loop_gdn_in_loras(
+        &self,
+        stream: CUstream,
+        loras: &crate::qwen38_loop_adapter::LoopLayerLorasGpu,
+        x_mixed: CUdeviceptr,
+        gdn_in: CUdeviceptr,
+        b_count: usize,
+    ) -> Result<(), String> {
+        if let Some(l) = &loras.gdn_in_qkv {
+            self.launch_loop_lora_add(
+                stream,
+                l,
+                x_mixed,
+                Q38_D as i32,
+                gdn_in,
+                16_480,
+                0,
+                b_count,
+                0,
+                0,
+                0,
+            )?;
+        }
+        if let Some(l) = &loras.gdn_in_z {
+            self.launch_loop_lora_add(
+                stream,
+                l,
+                x_mixed,
+                Q38_D as i32,
+                gdn_in,
+                16_480,
+                10_240,
+                b_count,
+                0,
+                0,
+                0,
+            )?;
+        }
+        if let Some(l) = &loras.gdn_in_b {
+            self.launch_loop_lora_add(
+                stream,
+                l,
+                x_mixed,
+                Q38_D as i32,
+                gdn_in,
+                16_480,
+                16_384,
+                b_count,
+                0,
+                0,
+                0,
+            )?;
+        }
+        if let Some(l) = &loras.gdn_in_a {
+            self.launch_loop_lora_add(
+                stream,
+                l,
+                x_mixed,
+                Q38_D as i32,
+                gdn_in,
+                16_480,
+                16_432,
+                b_count,
+                0,
+                0,
+                0,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn launch_loop_qsa_in_loras(
+        &self,
+        stream: CUstream,
+        loras: &crate::qwen38_loop_adapter::LoopLayerLorasGpu,
+        x_mixed: CUdeviceptr,
+        qsa_proj: CUdeviceptr,
+        b_count: usize,
+    ) -> Result<(), String> {
+        if let Some(l) = &loras.qsa_q {
+            self.launch_loop_lora_add(
+                stream,
+                l,
+                x_mixed,
+                Q38_D as i32,
+                qsa_proj,
+                13_952,
+                0,
+                b_count,
+                0,
+                0,
+                0,
+            )?;
+        }
+        if let Some(l) = &loras.qsa_k {
+            self.launch_loop_lora_add(
+                stream,
+                l,
+                x_mixed,
+                Q38_D as i32,
+                qsa_proj,
+                13_952,
+                12_288,
+                b_count,
+                0,
+                0,
+                0,
+            )?;
+        }
+        if let Some(l) = &loras.qsa_v {
+            self.launch_loop_lora_add(
+                stream,
+                l,
+                x_mixed,
+                Q38_D as i32,
+                qsa_proj,
+                13_952,
+                12_800,
+                b_count,
+                0,
+                0,
+                0,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_loop_sh_swiglu(
+        &self,
+        stream: CUstream,
+        mut sh_gu: CUdeviceptr,
+        mut sh_act: CUdeviceptr,
+        mut swts: CUdeviceptr,
+        mut act_stride: i32,
+        mut act_off: i32,
+        b_count: usize,
+    ) -> Result<(), String> {
+        let f = self
+            .fns
+            .loop_fns
+            .ok_or("qwen38 loop adapter kernels not loaded in module")?;
+        let mut p = kargs![sh_gu, sh_act, swts, act_stride, act_off];
+        self.launch_kern(
+            stream,
+            f.sh_swiglu,
+            (3, b_count as u32),
+            256,
+            &mut p,
+            "q38_loop_sh_swiglu_f32",
+        )
     }
 
     /// Benchmark-only helper (`LEANSONIC_BENCH_DECODE_AT=<pos>`): moves decode position to `pos`
@@ -3978,9 +4439,9 @@ impl Qwen38GpuEngine {
         self.verify_ckpt = None;
         self.verify_graphs = core::array::from_fn(|_| None);
         let ple_hist9_rows = VerifyCkptSlab::alloc(&self.ctx, target_rows * 9 * Q38_HC_D * 4)?;
-        let mut gdn_conv_rows = Vec::with_capacity(36);
-        let mut gdn_state_snap = Vec::with_capacity(36);
-        let mut gdn_replay_rows = Vec::with_capacity(36);
+        let mut gdn_conv_rows = Vec::with_capacity(48);
+        let mut gdn_state_snap = Vec::with_capacity(48);
+        let mut gdn_replay_rows = Vec::with_capacity(48);
         let replay_row_bytes = GDN_VERIFY_REPLAY_FLOATS * 4;
         for l in &self.layers {
             if let AttentionBranchGpu::Gdn {
@@ -3994,6 +4455,19 @@ impl Qwen38GpuEngine {
                     target_rows * conv_hist3.byte_len,
                 )?);
                 gdn_state_snap.push(VerifyCkptSlab::alloc(&self.ctx, state_f32.byte_len)?);
+                gdn_replay_rows.push(VerifyCkptSlab::alloc(
+                    &self.ctx,
+                    target_rows * replay_row_bytes,
+                )?);
+            }
+        }
+        if let Some(ref adapter) = self.loop_adapter {
+            for g in adapter.pass1_gdn.iter().flatten() {
+                gdn_conv_rows.push(VerifyCkptSlab::alloc(
+                    &self.ctx,
+                    target_rows * g.conv_hist3.byte_len,
+                )?);
+                gdn_state_snap.push(VerifyCkptSlab::alloc(&self.ctx, g.state_f32.byte_len)?);
                 gdn_replay_rows.push(VerifyCkptSlab::alloc(
                     &self.ctx,
                     target_rows * replay_row_bytes,
@@ -4104,6 +4578,53 @@ impl Qwen38GpuEngine {
                     "q38_gdn_replay_state_r32",
                 )?;
                 gdn_idx += 1;
+            }
+        }
+        if self.loop_active() {
+            if let Some(ref adapter) = self.loop_adapter {
+                for (core_i, opt_g) in adapter.pass1_gdn.iter().enumerate() {
+                    let Some(p1g) = opt_g else { continue };
+                    let phys = crate::qwen38_loop_adapter::Q38_LOOP_CORE_START + core_i;
+                    if let AttentionBranchGpu::Gdn { a_log, dt_bias, .. } = &self.layers[phys].attn
+                    {
+                        let c_bytes = p1g.conv_hist3.byte_len;
+                        let s_bytes = p1g.state_f32.byte_len;
+                        unsafe {
+                            ckpt.gdn_conv_rows[gdn_idx].copy_row_to_dev_async(
+                                &self.ctx,
+                                p1g.conv_hist3.ptr,
+                                accepted_row,
+                                c_bytes,
+                                stream,
+                                "rollback verify pass1 gdn.conv_hist3",
+                            )?;
+                            ckpt.gdn_state_snap[gdn_idx].copy_row_to_dev_async(
+                                &self.ctx,
+                                p1g.state_f32.ptr,
+                                0,
+                                s_bytes,
+                                stream,
+                                "rollback verify pass1 gdn.state_snap",
+                            )?;
+                        }
+                        let (mut rep_p, mut al_p, mut dt_p, mut st_p) = (
+                            ckpt.gdn_replay_rows[gdn_idx].dev_ptr(),
+                            a_log.ptr,
+                            dt_bias.ptr,
+                            p1g.state_f32.ptr,
+                        );
+                        let mut args = kargs![rep_p, al_p, dt_p, replay_steps, st_p];
+                        self.launch_kern(
+                            stream,
+                            gk.replay_state_r32,
+                            (48, 1),
+                            512,
+                            &mut args,
+                            "q38_gdn_replay_state_r32_pass1",
+                        )?;
+                        gdn_idx += 1;
+                    }
+                }
             }
         }
         let rewind_n = self.host_pos.saturating_sub(new_pos);
@@ -4322,6 +4843,7 @@ impl Qwen38GpuEngine {
             // pointers remain static across `T = 2..8` CUDA Graph captures!
             self.ensure_verify_row_ckpt(Q38_MAX_VERIFY_BATCH - 1)?;
             let b = tokens.len();
+            self.ensure_loop_scratch(Q38_MAX_VERIFY_BATCH)?;
             if self.enable_cuda_graph
                 && self.compact_expert_layers == 0
                 && self.fns.qsa_fast.is_some()
@@ -5088,53 +5610,120 @@ impl Qwen38GpuEngine {
             )?;
         }
 
-        for l_idx in 0..Q38_LAYERS {
+        let loop_on = self.loop_active();
+        let schedule = crate::qwen38_loop_adapter::build_loop_schedule(if loop_on { 2 } else { 1 });
+
+        for step in &schedule {
+            let l_idx = step.physical_layer;
             let layer = &self.layers[l_idx];
-            if let Some(ple) = &layer.ple {
-                // PLE reads and updates HC before the attention normalization.
-                if l_idx > 0 {
+            let mut hc_post_done = false;
+
+            if loop_on {
+                let adapter = self.loop_adapter.as_ref().unwrap();
+                if step.step_idx == crate::qwen38_loop_adapter::Q38_LOOP_CORE_START {
+                    // Save anchor = d_hc right before Layer 16 Pass 0.
                     self.launch_hc_post(stream)?;
-                }
-                if wait_ple_event_at_layer1 && !all_vram_engram {
+                    hc_post_done = true;
                     unsafe {
                         check_cu(
-                            (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
-                            "cuStreamWaitEvent(ple_ready)",
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                adapter.d_anchor.ptr,
+                                self.d_hc.ptr,
+                                Q38_HC_D * 4,
+                                stream,
+                            ),
+                            "save loop anchor (decode)",
                         )?;
                     }
+                } else if step.step_idx == crate::qwen38_loop_adapter::Q38_LOOP_CORE_END {
+                    // End of Core Pass 0 -> save m_prev = d_hc, run HCWorkspaceEntry -> d_hc.
+                    self.launch_hc_post(stream)?;
+                    hc_post_done = true;
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                adapter.d_m_prev.ptr,
+                                self.d_hc.ptr,
+                                Q38_HC_D * 4,
+                                stream,
+                            ),
+                            "save loop m_prev (decode)",
+                        )?;
+                    }
+                    self.launch_loop_workspace_entry(stream, 1, self.d_hc.ptr)?;
                 }
-                self.launch_dense_projection(
-                    stream,
-                    &ple.kv_proj,
-                    self.d_ple_emb.ptr,
-                    self.d_ple_kv.ptr,
-                    1,
-                )?;
-                let (mut hc_io, mut k_raw, mut v_raw) = (
-                    self.d_hc.ptr,
-                    self.d_ple_kv.ptr,
-                    self.d_ple_kv.ptr + (Q38_HC_D as u64) * 4,
-                );
-                let (mut nk, mut nq, mut nc, mut cw, mut h9, mut pos_p) = (
-                    ple.norm_key.ptr,
-                    ple.norm_query.ptr,
-                    ple.norm_conv.ptr,
-                    ple.conv_w4.ptr,
-                    ple.hist9.ptr,
-                    self.d_pos.ptr,
-                );
-                let mut p_ple = kargs![hc_io, k_raw, v_raw, nk, nq, nc, cw, h9, pos_p];
-                self.launch_kern(
-                    stream,
-                    self.fns.ple_inject,
-                    (4, 1),
-                    256,
-                    &mut p_ple,
-                    "q38_ple_inject",
-                )?;
+                if step.is_core_pass1 {
+                    if !hc_post_done {
+                        self.launch_hc_post(stream)?;
+                        hc_post_done = true;
+                    }
+                    let core_i = l_idx - crate::qwen38_loop_adapter::Q38_LOOP_CORE_START;
+                    self.launch_loop_mixer(stream, core_i, 1, self.d_hc.ptr)?;
+                }
             }
 
-            self.launch_hc_pre(stream, &layer.attn_hc, l_idx > 0 && layer.ple.is_none())?;
+            let active_lora = if loop_on {
+                let adapter = self.loop_adapter.as_ref().unwrap();
+                if step.is_core_pass1 {
+                    Some(
+                        &adapter.core_loras
+                            [l_idx - crate::qwen38_loop_adapter::Q38_LOOP_CORE_START],
+                    )
+                } else {
+                    step.coda_idx.map(|c| &adapter.coda_loras[c])
+                }
+            } else {
+                None
+            };
+
+            if !step.is_core_pass1 {
+                if let Some(ple) = &layer.ple {
+                    // PLE reads and updates HC before the attention normalization.
+                    if step.step_idx > 0 && !hc_post_done {
+                        self.launch_hc_post(stream)?;
+                        hc_post_done = true;
+                    }
+                    if wait_ple_event_at_layer1 && !all_vram_engram {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
+                                "cuStreamWaitEvent(ple_ready)",
+                            )?;
+                        }
+                    }
+                    self.launch_dense_projection(
+                        stream,
+                        &ple.kv_proj,
+                        self.d_ple_emb.ptr,
+                        self.d_ple_kv.ptr,
+                        1,
+                    )?;
+                    let (mut hc_io, mut k_raw, mut v_raw) = (
+                        self.d_hc.ptr,
+                        self.d_ple_kv.ptr,
+                        self.d_ple_kv.ptr + (Q38_HC_D as u64) * 4,
+                    );
+                    let (mut nk, mut nq, mut nc, mut cw, mut h9, mut pos_p) = (
+                        ple.norm_key.ptr,
+                        ple.norm_query.ptr,
+                        ple.norm_conv.ptr,
+                        ple.conv_w4.ptr,
+                        ple.hist9.ptr,
+                        self.d_pos.ptr,
+                    );
+                    let mut p_ple = kargs![hc_io, k_raw, v_raw, nk, nq, nc, cw, h9, pos_p];
+                    self.launch_kern(
+                        stream,
+                        self.fns.ple_inject,
+                        (4, 1),
+                        256,
+                        &mut p_ple,
+                        "q38_ple_inject",
+                    )?;
+                }
+            }
+
+            self.launch_hc_pre(stream, &layer.attn_hc, step.step_idx > 0 && !hc_post_done)?;
 
             match &layer.attn {
                 AttentionBranchGpu::Gdn {
@@ -5147,6 +5736,15 @@ impl Qwen38GpuEngine {
                     conv_hist3,
                     state_f32,
                 } => {
+                    let (ch3_buf, st_buf) = if step.is_core_pass1 {
+                        let core_i = l_idx - crate::qwen38_loop_adapter::Q38_LOOP_CORE_START;
+                        let p1g = self.loop_adapter.as_ref().unwrap().pass1_gdn[core_i]
+                            .as_ref()
+                            .unwrap();
+                        (&p1g.conv_hist3, &p1g.state_f32)
+                    } else {
+                        (conv_hist3, state_f32)
+                    };
                     self.launch_dense_projection(
                         stream,
                         in_all,
@@ -5154,10 +5752,19 @@ impl Qwen38GpuEngine {
                         self.d_gdn_in.ptr,
                         1,
                     )?;
+                    if let Some(loras) = active_lora {
+                        self.launch_loop_gdn_in_loras(
+                            stream,
+                            loras,
+                            self.d_mixed.ptr,
+                            self.d_gdn_in.ptr,
+                            1,
+                        )?;
+                    }
                     let (mut qkv_r, mut cw, mut ch3, mut qkv_c) = (
                         self.d_gdn_in.ptr,
                         conv_w4.ptr,
-                        conv_hist3.ptr,
+                        ch3_buf.ptr,
                         self.d_qkv_conv.ptr,
                     );
                     let mut p_conv = kargs![qkv_r, cw, ch3, qkv_c];
@@ -5175,7 +5782,7 @@ impl Qwen38GpuEngine {
                         dt_bias.ptr,
                         norm_w.ptr,
                         self.use_gdn_sigmoid_gate,
-                        state_f32.ptr,
+                        st_buf.ptr,
                         self.d_gdn_out.ptr,
                     );
                     let mut p_rec = kargs![qkv_c, zba, al, dtb, nw, sig_gate, st_p, gout];
@@ -5205,6 +5812,21 @@ impl Qwen38GpuEngine {
                         self.d_branch_out.ptr,
                         1,
                     )?;
+                    if let Some(l) = active_lora.and_then(|al| al.gdn_out_proj.as_ref()) {
+                        self.launch_loop_lora_add(
+                            stream,
+                            l,
+                            self.d_gdn_out.ptr,
+                            6_144,
+                            self.d_branch_out.ptr,
+                            Q38_D as i32,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                        )?;
+                    }
                 }
                 AttentionBranchGpu::Qsa {
                     qkv_idx,
@@ -5220,6 +5842,29 @@ impl Qwen38GpuEngine {
                     idx_raw_k_cache,
                     idx_block_k_cache,
                 } => {
+                    let (kc_buf, vc_buf, ks_ref, vs_ref, irk_buf, ibk_buf) = if step.is_core_pass1 {
+                        let core_i = l_idx - crate::qwen38_loop_adapter::Q38_LOOP_CORE_START;
+                        let p1q = self.loop_adapter.as_ref().unwrap().pass1_qsa[core_i]
+                            .as_ref()
+                            .unwrap();
+                        (
+                            &p1q.k_cache_fp16,
+                            &p1q.v_cache_fp16,
+                            p1q.k_scales_f16.as_ref(),
+                            p1q.v_scales_f16.as_ref(),
+                            &p1q.idx_raw_k_cache,
+                            &p1q.idx_block_k_cache,
+                        )
+                    } else {
+                        (
+                            k_cache_fp16,
+                            v_cache_fp16,
+                            k_scales_f16.as_ref(),
+                            v_scales_f16.as_ref(),
+                            idx_raw_k_cache,
+                            idx_block_k_cache,
+                        )
+                    };
                     self.launch_dense_projection(
                         stream,
                         qkv_idx,
@@ -5227,6 +5872,15 @@ impl Qwen38GpuEngine {
                         self.d_qsa_proj.ptr,
                         1,
                     )?;
+                    if let Some(loras) = active_lora {
+                        self.launch_loop_qsa_in_loras(
+                            stream,
+                            loras,
+                            self.d_mixed.ptr,
+                            self.d_qsa_proj.ptr,
+                            1,
+                        )?;
+                    }
                     if let Some(qk) = &self.fns.qsa_fast {
                         self.launch_qsa_decode_fast(
                             stream,
@@ -5235,12 +5889,12 @@ impl Qwen38GpuEngine {
                             k_norm_w,
                             idx_q_norm_w,
                             idx_k_norm_w,
-                            k_cache_fp16,
-                            v_cache_fp16,
-                            k_scales_f16.as_ref(),
-                            v_scales_f16.as_ref(),
-                            idx_raw_k_cache,
-                            idx_block_k_cache,
+                            kc_buf,
+                            vc_buf,
+                            ks_ref,
+                            vs_ref,
+                            irk_buf,
+                            ibk_buf,
                         )?;
                     } else {
                         let (mut qp, mut qnw, mut knw, mut iqnw, mut iknw, mut invf, mut pos_p) = (
@@ -5255,11 +5909,11 @@ impl Qwen38GpuEngine {
                         let (mut qrot, mut qgate, mut kc, mut vc, mut iq, mut irk, mut ibk) = (
                             self.d_q_rot.ptr,
                             self.d_q_gate.ptr,
-                            k_cache_fp16.ptr,
-                            v_cache_fp16.ptr,
+                            kc_buf.ptr,
+                            vc_buf.ptr,
                             self.d_idx_q.ptr,
-                            idx_raw_k_cache.ptr,
-                            idx_block_k_cache.ptr,
+                            irk_buf.ptr,
+                            ibk_buf.ptr,
                         );
                         let mut p_prep = kargs![
                             qp, qnw, knw, iqnw, iknw, invf, pos_p, qrot, qgate, kc, vc, iq, irk,
@@ -5323,6 +5977,21 @@ impl Qwen38GpuEngine {
                         self.d_branch_out.ptr,
                         1,
                     )?;
+                    if let Some(l) = active_lora.and_then(|al| al.qsa_o.as_ref()) {
+                        self.launch_loop_lora_add(
+                            stream,
+                            l,
+                            self.d_attn_out.ptr,
+                            6_144,
+                            self.d_branch_out.ptr,
+                            Q38_D as i32,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                        )?;
+                    }
                 }
             }
 
@@ -5357,6 +6026,21 @@ impl Qwen38GpuEngine {
                         "q38_bf16_router_512",
                     )?;
                 }
+                if let Some(loras) = active_lora {
+                    self.launch_loop_lora_add(
+                        stream,
+                        &loras.mlp_gate,
+                        mx,
+                        Q38_D as i32,
+                        rlog,
+                        Q38_EXP as i32,
+                        0,
+                        1,
+                        0,
+                        0,
+                        0,
+                    )?;
+                }
                 self.launch_kern(
                     stream,
                     self.fns.softmax_topk10,
@@ -5378,33 +6062,37 @@ impl Qwen38GpuEngine {
             );
 
             if let SwitchMlpTier::FlistVram { w13, w2 } = &layer.switch_mlp {
-                self.run_flist_moe_b1(stream, layer, w13, w2, mx, sids, swts, mout)?;
+                self.run_flist_moe_b1(stream, layer, w13, w2, mx, sids, swts, mout, active_lora)?;
             } else if let Some((z24_ptrs, z24_bases)) = layer.switch_mlp.z24_parts() {
                 let mut up_bases = z24_bases.up_packed_m1;
                 let mut dn_bases = z24_bases.down_packed_m1;
 
-                let hybrid_b1_ran = if let (Some(gk), Some(cold_host_ptrs)) =
-                    (&self.fns.gdn_wy, layer.switch_mlp.spilled_host_ptrs())
-                {
-                    let next_cold_host_ptrs = self
-                        .layers
-                        .get(l_idx + 1)
-                        .and_then(|nl| nl.switch_mlp.spilled_host_ptrs());
-                    self.try_run_hybrid_spilled_decode_b1(
-                        stream,
-                        l_idx,
-                        layer,
-                        gk,
-                        z24_ptrs,
-                        up_bases,
-                        dn_bases,
-                        cold_host_ptrs,
-                        next_cold_host_ptrs,
-                        mx,
-                        sids,
-                        swts,
-                        mout,
-                    )?
+                let hybrid_b1_ran = if active_lora.is_none() {
+                    if let (Some(gk), Some(cold_host_ptrs)) =
+                        (&self.fns.gdn_wy, layer.switch_mlp.spilled_host_ptrs())
+                    {
+                        let next_cold_host_ptrs = self
+                            .layers
+                            .get(l_idx + 1)
+                            .and_then(|nl| nl.switch_mlp.spilled_host_ptrs());
+                        self.try_run_hybrid_spilled_decode_b1(
+                            stream,
+                            l_idx,
+                            layer,
+                            gk,
+                            z24_ptrs,
+                            up_bases,
+                            dn_bases,
+                            cold_host_ptrs,
+                            next_cold_host_ptrs,
+                            mx,
+                            sids,
+                            swts,
+                            mout,
+                        )?
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -5428,6 +6116,45 @@ impl Qwen38GpuEngine {
                         &mut p_up,
                         "q38_moe_up_swiglu11_z24",
                     )?;
+                    if let Some(loras) = active_lora {
+                        let sh_gu_z24 = self.loop_adapter.as_ref().unwrap().d_sh_gu_z24.ptr;
+                        self.launch_dense_projection(stream, &layer.sh_gu_gate, mx, sh_gu_z24, 1)?;
+                        self.launch_loop_lora_add(
+                            stream,
+                            &loras.sh_gate,
+                            mx,
+                            Q38_D as i32,
+                            sh_gu_z24,
+                            1281,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                        )?;
+                        self.launch_loop_lora_add(
+                            stream,
+                            &loras.sh_up,
+                            mx,
+                            Q38_D as i32,
+                            sh_gu_z24,
+                            1281,
+                            640,
+                            1,
+                            0,
+                            0,
+                            0,
+                        )?;
+                        self.launch_loop_sh_swiglu(
+                            stream,
+                            sh_gu_z24,
+                            act11,
+                            swts,
+                            (11 * Q38_MOE_FF) as i32,
+                            (10 * Q38_MOE_FF) as i32,
+                            1,
+                        )?;
+                    }
                     self.launch_kern(
                         stream,
                         self.fns.moe_down_combine11_z24,
@@ -5436,6 +6163,21 @@ impl Qwen38GpuEngine {
                         &mut p_dn,
                         "q38_moe_down_combine11_z24",
                     )?;
+                    if let Some(loras) = active_lora {
+                        self.launch_loop_lora_add(
+                            stream,
+                            &loras.sh_down,
+                            act11 + (10 * Q38_MOE_FF * 4) as u64,
+                            (11 * Q38_MOE_FF) as i32,
+                            mout,
+                            Q38_D as i32,
+                            0,
+                            1,
+                            swts,
+                            11,
+                            10,
+                        )?;
+                    }
                 }
             } else {
                 let (
@@ -6075,141 +6817,274 @@ impl Qwen38GpuEngine {
             )?;
         }
 
-        let mut gdn_idx = 0usize;
+        let mut gdn_p0_idx = 0usize;
+        let mut gdn_p1_idx = 36usize;
         let mut hc_prepacked = false;
-        for l_idx in 0..Q38_LAYERS {
+        let loop_on = self.loop_active();
+        let schedule = crate::qwen38_loop_adapter::build_loop_schedule(if loop_on { 2 } else { 1 });
+
+        for (sched_pos, step) in schedule.iter().enumerate() {
+            let l_idx = step.physical_layer;
             let layer = &self.layers[l_idx];
-            if let Some(ple) = &layer.ple {
-                if bb.alias_wide {
-                    if !wide_ple_inline && self.engram_gpu.is_some() {
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
-                                "cuStreamWaitEvent(ple_ready batch)",
-                            )?;
-                        }
-                    }
-                    let sub_cap = bb.wide_ple_sub_cap();
-                    let wp = self.wide_prefill.as_ref().unwrap();
-                    let mut sub_pos_p = wp.sub_pos.ptr;
+            let mut force_refresh_attn = false;
+
+            if loop_on {
+                let adapter = self.loop_adapter.as_ref().unwrap();
+                if step.step_idx == crate::qwen38_loop_adapter::Q38_LOOP_CORE_START {
                     unsafe {
                         check_cu(
                             (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                                sub_pos_p,
-                                self.d_pos.ptr,
-                                4,
+                                adapter.d_anchor.ptr,
+                                bb.d_b_hc.ptr,
+                                b_count * Q38_HC_D * 4,
                                 stream,
                             ),
-                            "init wide PLE sub_pos",
+                            "save loop anchor (batch)",
                         )?;
                     }
-                    let (mut nk, mut nq, mut nc, mut cw, mut h9) = (
-                        ple.norm_key.ptr,
-                        ple.norm_query.ptr,
-                        ple.norm_conv.ptr,
-                        ple.conv_w4.ptr,
-                        ple.hist9.ptr,
-                    );
-                    let mut next_h9 = wp.ple_history.ptr;
-                    let ple_kv_ptr = bb.ple_kv_ptr();
-                    for s_off in (0..b_count).step_by(sub_cap) {
-                        let s_len = (b_count - s_off).min(sub_cap);
-                        let s_u32 = s_len as u32;
-                        let mut s_bc = s_len as i32;
-                        let ple_emb_sub = if wide_ple_inline {
-                            let dst = bb.ple_emb_ptr(s_len);
-                            if let Some(eg) = self.engram_gpu.as_ref() {
-                                eg.launch_gather(
-                                    stream,
-                                    self.pdl,
-                                    false,
-                                    eg.d_b_trigrams.ptr + (s_off * 16) as u64,
-                                    s_len,
-                                    dst,
-                                )?;
-                            } else if let Some((emb_host, _)) = wp.host_staging.as_ref() {
-                                unsafe {
-                                    check_cu(
-                                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                                            dst,
-                                            emb_host.host_ptr.add(s_off * Q38_D * 4).cast(),
-                                            s_len * Q38_D * 4,
-                                            stream,
-                                        ),
-                                        "HtoD(wide inline ple_emb)",
-                                    )?;
-                                }
-                            }
-                            dst
-                        } else {
-                            bb.ple_emb_ptr(b_count) + (s_off * Q38_D * 4) as u64
-                        };
-                        if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
-                            let xp_ple = self.pack_prefill_input_to(
+                    force_refresh_attn = true;
+                } else if step.step_idx == crate::qwen38_loop_adapter::Q38_LOOP_CORE_END {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                adapter.d_m_prev.ptr,
+                                bb.d_b_hc.ptr,
+                                b_count * Q38_HC_D * 4,
                                 stream,
-                                ple_emb_sub,
-                                bb.ple_emb_pack_ptr(),
-                                s_len * Q38_D,
-                                0,
-                                0,
-                            )?;
-                            self.project_packed(
-                                stream,
-                                bb,
-                                ple.kv_proj.planes(),
-                                xp_ple,
-                                ple_kv_ptr,
-                                (Q38_HC_D + Q38_D, Q38_D, s_len),
-                                false,
-                            )?;
-                        } else {
-                            self.launch_dense_projection(
-                                stream,
-                                &ple.kv_proj,
-                                ple_emb_sub,
-                                ple_kv_ptr,
-                                s_len,
-                            )?;
-                        }
-                        let mut hc_sub = bb.d_b_hc.ptr + (s_off * Q38_HC_D * 4) as u64;
-                        let mut kv_b = ple_kv_ptr;
-                        if let Some(gk) = self.fns.gdn_wy.as_ref() {
-                            let slab_bytes = ((sub_cap * Q38_HC_D * 4 + 255) & !255) as u64;
-                            let mut gv_tmp = bb.ple_gv_tmp_ptr(s_len);
-                            let mut gvn_tmp = gv_tmp + slab_bytes;
-                            let mut p_prep = kargs![hc_sub, kv_b, nk, nq, nc, gv_tmp, gvn_tmp];
-                            self.launch_kern(
-                                stream,
-                                gk.ple_prep_wide,
-                                (4, s_u32),
-                                256,
-                                &mut p_prep,
-                                "q38_ple_prep_wide",
-                            )?;
-                            let mut p_conv =
-                                kargs![hc_sub, gv_tmp, gvn_tmp, cw, h9, next_h9, sub_pos_p, s_bc];
-                            self.launch_kern(
-                                stream,
-                                gk.ple_conv_wide,
-                                (40, s_u32.div_ceil(8)),
-                                256,
-                                &mut p_conv,
-                                "q38_ple_conv_wide",
-                            )?;
+                            ),
+                            "save loop m_prev (batch)",
+                        )?;
+                    }
+                    self.launch_loop_workspace_entry(stream, b_count, bb.d_b_hc.ptr)?;
+                    force_refresh_attn = true;
+                }
+                if step.is_core_pass1 {
+                    let core_i = l_idx - crate::qwen38_loop_adapter::Q38_LOOP_CORE_START;
+                    self.launch_loop_mixer(stream, core_i, b_count, bb.d_b_hc.ptr)?;
+                    force_refresh_attn = true;
+                }
+            }
+
+            let active_lora = if loop_on {
+                let adapter = self.loop_adapter.as_ref().unwrap();
+                if step.is_core_pass1 {
+                    Some(
+                        &adapter.core_loras
+                            [l_idx - crate::qwen38_loop_adapter::Q38_LOOP_CORE_START],
+                    )
+                } else {
+                    step.coda_idx.map(|c| &adapter.coda_loras[c])
+                }
+            } else {
+                None
+            };
+
+            if !step.is_core_pass1 {
+                if let Some(ple) = &layer.ple {
+                    if bb.alias_wide {
+                        if !wide_ple_inline && self.engram_gpu.is_some() {
                             unsafe {
                                 check_cu(
-                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                                        h9,
-                                        next_h9,
-                                        9 * Q38_HC_D * 4,
+                                    (self.ctx.api.cuStreamWaitEvent)(
                                         stream,
+                                        self.ple_ready_event,
+                                        0,
                                     ),
-                                    "update wide PLE conv history",
+                                    "cuStreamWaitEvent(ple_ready batch)",
                                 )?;
                             }
-                        } else {
+                        }
+                        let sub_cap = bb.wide_ple_sub_cap();
+                        let wp = self.wide_prefill.as_ref().unwrap();
+                        let mut sub_pos_p = wp.sub_pos.ptr;
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                    sub_pos_p,
+                                    self.d_pos.ptr,
+                                    4,
+                                    stream,
+                                ),
+                                "init wide PLE sub_pos",
+                            )?;
+                        }
+                        let (mut nk, mut nq, mut nc, mut cw, mut h9) = (
+                            ple.norm_key.ptr,
+                            ple.norm_query.ptr,
+                            ple.norm_conv.ptr,
+                            ple.conv_w4.ptr,
+                            ple.hist9.ptr,
+                        );
+                        let mut next_h9 = wp.ple_history.ptr;
+                        let ple_kv_ptr = bb.ple_kv_ptr();
+                        for s_off in (0..b_count).step_by(sub_cap) {
+                            let s_len = (b_count - s_off).min(sub_cap);
+                            let s_u32 = s_len as u32;
+                            let mut s_bc = s_len as i32;
+                            let ple_emb_sub = if wide_ple_inline {
+                                let dst = bb.ple_emb_ptr(s_len);
+                                if let Some(eg) = self.engram_gpu.as_ref() {
+                                    eg.launch_gather(
+                                        stream,
+                                        self.pdl,
+                                        false,
+                                        eg.d_b_trigrams.ptr + (s_off * 16) as u64,
+                                        s_len,
+                                        dst,
+                                    )?;
+                                } else if let Some((emb_host, _)) = wp.host_staging.as_ref() {
+                                    unsafe {
+                                        check_cu(
+                                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                                dst,
+                                                emb_host.host_ptr.add(s_off * Q38_D * 4).cast(),
+                                                s_len * Q38_D * 4,
+                                                stream,
+                                            ),
+                                            "HtoD(wide inline ple_emb)",
+                                        )?;
+                                    }
+                                }
+                                dst
+                            } else {
+                                bb.ple_emb_ptr(b_count) + (s_off * Q38_D * 4) as u64
+                            };
+                            if b_count >= prefill::WEIGHT_TILE_MIN_ROWS {
+                                let xp_ple = self.pack_prefill_input_to(
+                                    stream,
+                                    ple_emb_sub,
+                                    bb.ple_emb_pack_ptr(),
+                                    s_len * Q38_D,
+                                    0,
+                                    0,
+                                )?;
+                                self.project_packed(
+                                    stream,
+                                    bb,
+                                    ple.kv_proj.planes(),
+                                    xp_ple,
+                                    ple_kv_ptr,
+                                    (Q38_HC_D + Q38_D, Q38_D, s_len),
+                                    false,
+                                )?;
+                            } else {
+                                self.launch_dense_projection(
+                                    stream,
+                                    &ple.kv_proj,
+                                    ple_emb_sub,
+                                    ple_kv_ptr,
+                                    s_len,
+                                )?;
+                            }
+                            let mut hc_sub = bb.d_b_hc.ptr + (s_off * Q38_HC_D * 4) as u64;
+                            let mut kv_b = ple_kv_ptr;
+                            if let Some(gk) = self.fns.gdn_wy.as_ref() {
+                                let slab_bytes = ((sub_cap * Q38_HC_D * 4 + 255) & !255) as u64;
+                                let mut gv_tmp = bb.ple_gv_tmp_ptr(s_len);
+                                let mut gvn_tmp = gv_tmp + slab_bytes;
+                                let mut p_prep = kargs![hc_sub, kv_b, nk, nq, nc, gv_tmp, gvn_tmp];
+                                self.launch_kern(
+                                    stream,
+                                    gk.ple_prep_wide,
+                                    (4, s_u32),
+                                    256,
+                                    &mut p_prep,
+                                    "q38_ple_prep_wide",
+                                )?;
+                                let mut p_conv = kargs![
+                                    hc_sub, gv_tmp, gvn_tmp, cw, h9, next_h9, sub_pos_p, s_bc
+                                ];
+                                self.launch_kern(
+                                    stream,
+                                    gk.ple_conv_wide,
+                                    (40, s_u32.div_ceil(8)),
+                                    256,
+                                    &mut p_conv,
+                                    "q38_ple_conv_wide",
+                                )?;
+                                unsafe {
+                                    check_cu(
+                                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                            h9,
+                                            next_h9,
+                                            9 * Q38_HC_D * 4,
+                                            stream,
+                                        ),
+                                        "update wide PLE conv history",
+                                    )?;
+                                }
+                            } else {
+                                let mut p_ple =
+                                    kargs![hc_sub, kv_b, nk, nq, nc, cw, h9, sub_pos_p, s_bc];
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.ple_inject_seq_b,
+                                    (4, 1),
+                                    256,
+                                    &mut p_ple,
+                                    "q38_ple_inject_seq_b",
+                                )?;
+                            }
+                            if s_off + s_len < b_count {
+                                let mut p_add = kargs![sub_pos_p, s_bc];
+                                self.launch_kern(
+                                    stream,
+                                    self.fns.add_pos,
+                                    (1, 1),
+                                    1,
+                                    &mut p_add,
+                                    "q38_add_pos",
+                                )?;
+                            }
+                        }
+                    } else {
+                        let ple_emb = bb.ple_emb_ptr(b_count);
+                        if self.engram_gpu.is_some() {
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuStreamWaitEvent)(
+                                        stream,
+                                        self.ple_ready_event,
+                                        0,
+                                    ),
+                                    "cuStreamWaitEvent(ple_ready batch)",
+                                )?;
+                            }
+                        }
+                        let ple_kv_ptr = bb.ple_kv_ptr();
+                        self.launch_dense_projection(
+                            stream,
+                            &ple.kv_proj,
+                            ple_emb,
+                            ple_kv_ptr,
+                            b_count,
+                        )?;
+                        let (mut hc_io, mut kv_b) = (bb.d_b_hc.ptr, ple_kv_ptr);
+                        let (mut nk, mut nq, mut nc, mut cw, mut h9, mut pos_p) = (
+                            ple.norm_key.ptr,
+                            ple.norm_query.ptr,
+                            ple.norm_conv.ptr,
+                            ple.conv_w4.ptr,
+                            ple.hist9.ptr,
+                            self.d_pos.ptr,
+                        );
+                        if is_small_verify {
+                            let mut p_ckpt: CUdeviceptr = ckpt
+                                .filter(|_| b_count >= 2)
+                                .map(|c| c.ple_hist9_rows.dev_ptr())
+                                .unwrap_or(0);
                             let mut p_ple =
-                                kargs![hc_sub, kv_b, nk, nq, nc, cw, h9, sub_pos_p, s_bc];
+                                kargs![hc_io, kv_b, nk, nq, nc, cw, h9, p_ckpt, pos_p, bc];
+                            self.launch_kern(
+                                stream,
+                                self.fns.ple_inject_ckpt_b8,
+                                (4, 1),
+                                256,
+                                &mut p_ple,
+                                "q38_ple_inject_ckpt_b8",
+                            )?;
+                        } else {
+                            let mut p_ple = kargs![hc_io, kv_b, nk, nq, nc, cw, h9, pos_p, bc];
                             self.launch_kern(
                                 stream,
                                 self.fns.ple_inject_seq_b,
@@ -6219,74 +7094,13 @@ impl Qwen38GpuEngine {
                                 "q38_ple_inject_seq_b",
                             )?;
                         }
-                        if s_off + s_len < b_count {
-                            let mut p_add = kargs![sub_pos_p, s_bc];
-                            self.launch_kern(
-                                stream,
-                                self.fns.add_pos,
-                                (1, 1),
-                                1,
-                                &mut p_add,
-                                "q38_add_pos",
-                            )?;
-                        }
-                    }
-                } else {
-                    let ple_emb = bb.ple_emb_ptr(b_count);
-                    if self.engram_gpu.is_some() {
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuStreamWaitEvent)(stream, self.ple_ready_event, 0),
-                                "cuStreamWaitEvent(ple_ready batch)",
-                            )?;
-                        }
-                    }
-                    let ple_kv_ptr = bb.ple_kv_ptr();
-                    self.launch_dense_projection(
-                        stream,
-                        &ple.kv_proj,
-                        ple_emb,
-                        ple_kv_ptr,
-                        b_count,
-                    )?;
-                    let (mut hc_io, mut kv_b) = (bb.d_b_hc.ptr, ple_kv_ptr);
-                    let (mut nk, mut nq, mut nc, mut cw, mut h9, mut pos_p) = (
-                        ple.norm_key.ptr,
-                        ple.norm_query.ptr,
-                        ple.norm_conv.ptr,
-                        ple.conv_w4.ptr,
-                        ple.hist9.ptr,
-                        self.d_pos.ptr,
-                    );
-                    if is_small_verify {
-                        let mut p_ckpt: CUdeviceptr = ckpt
-                            .filter(|_| b_count >= 2)
-                            .map(|c| c.ple_hist9_rows.dev_ptr())
-                            .unwrap_or(0);
-                        let mut p_ple = kargs![hc_io, kv_b, nk, nq, nc, cw, h9, p_ckpt, pos_p, bc];
-                        self.launch_kern(
-                            stream,
-                            self.fns.ple_inject_ckpt_b8,
-                            (4, 1),
-                            256,
-                            &mut p_ple,
-                            "q38_ple_inject_ckpt_b8",
-                        )?;
-                    } else {
-                        let mut p_ple = kargs![hc_io, kv_b, nk, nq, nc, cw, h9, pos_p, bc];
-                        self.launch_kern(
-                            stream,
-                            self.fns.ple_inject_seq_b,
-                            (4, 1),
-                            256,
-                            &mut p_ple,
-                            "q38_ple_inject_seq_b",
-                        )?;
                     }
                 }
             }
 
-            let refresh_attn = l_idx == 0 || layer.ple.is_some();
+            let refresh_attn = step.step_idx == 0
+                || (!step.is_core_pass1 && layer.ple.is_some())
+                || force_refresh_attn;
             self.launch_hc_pre_batch(
                 stream,
                 &layer.attn_hc,
@@ -6294,7 +7108,7 @@ impl Qwen38GpuEngine {
                 b_count,
                 refresh_attn,
                 hc_prepacked && !refresh_attn,
-                false,
+                active_lora.is_some(),
                 !Self::use_mxfp8_dense_prefill(),
             )?;
 
@@ -6309,6 +7123,24 @@ impl Qwen38GpuEngine {
                     conv_hist3,
                     state_f32,
                 } => {
+                    let (conv_hist3, state_f32) = if step.is_core_pass1 {
+                        let core_i = l_idx - crate::qwen38_loop_adapter::Q38_LOOP_CORE_START;
+                        let p1g = self.loop_adapter.as_ref().unwrap().pass1_gdn[core_i]
+                            .as_ref()
+                            .unwrap();
+                        (&p1g.conv_hist3, &p1g.state_f32)
+                    } else {
+                        (conv_hist3, state_f32)
+                    };
+                    let gdn_idx = if step.is_core_pass1 {
+                        let i = gdn_p1_idx;
+                        gdn_p1_idx += 1;
+                        i
+                    } else {
+                        let i = gdn_p0_idx;
+                        gdn_p0_idx += 1;
+                        i
+                    };
                     if bb.alias_wide {
                         let sub_cap = bb.wide_gdn_sub_cap();
                         let gin_ptr = bb.gdn_in_ptr();
@@ -6380,6 +7212,15 @@ impl Qwen38GpuEngine {
                                 self.launch_dense_projection(
                                     stream,
                                     in_all,
+                                    bb.mixed_ptr(b_count) + (s_off * Q38_D * 4) as u64,
+                                    gin_ptr,
+                                    s_len,
+                                )?;
+                            }
+                            if let Some(loras) = active_lora {
+                                self.launch_loop_gdn_in_loras(
+                                    stream,
+                                    loras,
                                     bb.mixed_ptr(b_count) + (s_off * Q38_D * 4) as u64,
                                     gin_ptr,
                                     s_len,
@@ -6476,8 +7317,22 @@ impl Qwen38GpuEngine {
                                     stream, out_proj, gout, out_dst, s_len,
                                 )?;
                             }
+                            if let Some(l) = active_lora.and_then(|al| al.gdn_out_proj.as_ref()) {
+                                self.launch_loop_lora_add(
+                                    stream,
+                                    l,
+                                    gout,
+                                    6_144,
+                                    out_dst,
+                                    Q38_D as i32,
+                                    0,
+                                    s_len,
+                                    0,
+                                    0,
+                                    0,
+                                )?;
+                            }
                         }
-                        gdn_idx += 1;
                     } else {
                         let gin_ptr = bb.gdn_in_ptr();
                         self.launch_dense_projection(
@@ -6487,6 +7342,15 @@ impl Qwen38GpuEngine {
                             gin_ptr,
                             b_count,
                         )?;
+                        if let Some(loras) = active_lora {
+                            self.launch_loop_gdn_in_loras(
+                                stream,
+                                loras,
+                                bb.mixed_ptr(b_count),
+                                gin_ptr,
+                                b_count,
+                            )?;
+                        }
                         let (mut gin, mut cw, mut ch3, mut qkv_c) = (
                             gin_ptr,
                             conv_w4.ptr,
@@ -6591,7 +7455,6 @@ impl Qwen38GpuEngine {
                             }
                             gout
                         };
-                        gdn_idx += 1;
                         self.launch_dense_projection(
                             stream,
                             out_proj,
@@ -6599,6 +7462,21 @@ impl Qwen38GpuEngine {
                             bb.branch_out_ptr(b_count),
                             b_count,
                         )?;
+                        if let Some(l) = active_lora.and_then(|al| al.gdn_out_proj.as_ref()) {
+                            self.launch_loop_lora_add(
+                                stream,
+                                l,
+                                gdn_out_dev_ptr,
+                                6_144,
+                                bb.branch_out_ptr(b_count),
+                                Q38_D as i32,
+                                0,
+                                b_count,
+                                0,
+                                0,
+                                0,
+                            )?;
+                        }
                     }
                 }
                 AttentionBranchGpu::Qsa {
@@ -6615,6 +7493,36 @@ impl Qwen38GpuEngine {
                     idx_raw_k_cache,
                     idx_block_k_cache,
                 } => {
+                    let (
+                        k_cache_fp16,
+                        v_cache_fp16,
+                        k_scales_f16,
+                        v_scales_f16,
+                        idx_raw_k_cache,
+                        idx_block_k_cache,
+                    ) = if step.is_core_pass1 {
+                        let core_i = l_idx - crate::qwen38_loop_adapter::Q38_LOOP_CORE_START;
+                        let p1q = self.loop_adapter.as_ref().unwrap().pass1_qsa[core_i]
+                            .as_ref()
+                            .unwrap();
+                        (
+                            &p1q.k_cache_fp16,
+                            &p1q.v_cache_fp16,
+                            &p1q.k_scales_f16,
+                            &p1q.v_scales_f16,
+                            &p1q.idx_raw_k_cache,
+                            &p1q.idx_block_k_cache,
+                        )
+                    } else {
+                        (
+                            k_cache_fp16,
+                            v_cache_fp16,
+                            k_scales_f16,
+                            v_scales_f16,
+                            idx_raw_k_cache,
+                            idx_block_k_cache,
+                        )
+                    };
                     if bb.alias_wide {
                         let sub_cap = bb.wide_sub_cap();
                         let mut sub_pos_p = self.wide_prefill.as_ref().unwrap().sub_pos.ptr;
@@ -6696,6 +7604,15 @@ impl Qwen38GpuEngine {
                                 self.launch_dense_projection(
                                     stream,
                                     qkv_idx,
+                                    bb.mixed_ptr(b_count) + (s_off * Q38_D * 4) as u64,
+                                    qsa_proj_ptr,
+                                    s_len,
+                                )?;
+                            }
+                            if let Some(loras) = active_lora {
+                                self.launch_loop_qsa_in_loras(
+                                    stream,
+                                    loras,
                                     bb.mixed_ptr(b_count) + (s_off * Q38_D * 4) as u64,
                                     qsa_proj_ptr,
                                     s_len,
@@ -6859,6 +7776,21 @@ impl Qwen38GpuEngine {
                                     stream, o_proj, aout_ptr, out_dst, s_len,
                                 )?;
                             }
+                            if let Some(l) = active_lora.and_then(|al| al.qsa_o.as_ref()) {
+                                self.launch_loop_lora_add(
+                                    stream,
+                                    l,
+                                    aout_ptr,
+                                    6_144,
+                                    out_dst,
+                                    Q38_D as i32,
+                                    0,
+                                    s_len,
+                                    0,
+                                    0,
+                                    0,
+                                )?;
+                            }
                             if s_off + s_len < b_count {
                                 let mut s_bc = s_len as i32;
                                 let mut p_add = kargs![sub_pos_p, s_bc];
@@ -6881,6 +7813,15 @@ impl Qwen38GpuEngine {
                             qsa_proj_ptr,
                             b_count,
                         )?;
+                        if let Some(loras) = active_lora {
+                            self.launch_loop_qsa_in_loras(
+                                stream,
+                                loras,
+                                bb.mixed_ptr(b_count),
+                                qsa_proj_ptr,
+                                b_count,
+                            )?;
+                        }
                         let is_prefill_tail = ckpt.is_none();
                         let (qsa_pos_dev, eff_pos_base) = if let Some(ref bkv) = self.basin_kv {
                             let ep = if is_prefill_tail {
@@ -7014,6 +7955,21 @@ impl Qwen38GpuEngine {
                             bb.branch_out_ptr(b_count),
                             b_count,
                         )?;
+                        if let Some(l) = active_lora.and_then(|al| al.qsa_o.as_ref()) {
+                            self.launch_loop_lora_add(
+                                stream,
+                                l,
+                                bb.qsa_out_ptr(),
+                                6_144,
+                                bb.branch_out_ptr(b_count),
+                                Q38_D as i32,
+                                0,
+                                b_count,
+                                0,
+                                0,
+                                0,
+                            )?;
+                        }
                     }
                 }
             }
@@ -7027,7 +7983,7 @@ impl Qwen38GpuEngine {
                 b_count,
                 false,
                 mlp_packed,
-                self.flist_fns.is_some(),
+                self.flist_fns.is_some() || active_lora.is_some(),
                 !Self::use_mxfp8_dense_prefill() || self.flist_fns.is_none(),
             )?;
 
@@ -7109,6 +8065,21 @@ impl Qwen38GpuEngine {
                     "q38_bf16_router_512_b4",
                 )?;
             }
+            if let Some(loras) = active_lora {
+                self.launch_loop_lora_add(
+                    stream,
+                    &loras.mlp_gate,
+                    mx,
+                    Q38_D as i32,
+                    rlog,
+                    Q38_EXP as i32,
+                    0,
+                    b_count,
+                    0,
+                    0,
+                    0,
+                )?;
+            }
             let mut p_tk = kargs![rlog, sids, swts];
             self.launch_kern(
                 stream,
@@ -7131,6 +8102,7 @@ impl Qwen38GpuEngine {
                     swts,
                     bb.branch_out_ptr(b_count),
                     b_count,
+                    active_lora,
                 )?;
             } else {
                 let (
@@ -7881,9 +8853,15 @@ impl Qwen38GpuEngine {
                 }
             }
 
-            let next_attn_gamma = self
-                .layers
-                .get(l_idx + 1)
+            let next_attn_gamma = schedule
+                .get(sched_pos + 1)
+                .filter(|ns| {
+                    !(loop_on
+                        && (ns.step_idx == crate::qwen38_loop_adapter::Q38_LOOP_CORE_START
+                            || ns.step_idx == crate::qwen38_loop_adapter::Q38_LOOP_CORE_END
+                            || ns.is_core_pass1))
+                })
+                .and_then(|ns| self.layers.get(ns.physical_layer))
                 .filter(|nl| nl.ple.is_none())
                 .map(|nl| nl.attn_hc.hc_norm.ptr);
             hc_prepacked = self.launch_hc_post_batch(stream, bb, b_count, next_attn_gamma)?;
@@ -7990,6 +8968,7 @@ impl Qwen38GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn run_flist_moe_b1(
         &self,
         stream: CUstream,
@@ -8000,6 +8979,7 @@ impl Qwen38GpuEngine {
         mut sids: CUdeviceptr,
         mut swts: CUdeviceptr,
         mut mout: CUdeviceptr,
+        active_lora: Option<&crate::qwen38_loop_adapter::LoopLayerLorasGpu>,
     ) -> Result<(), String> {
         let f = self
             .flist_fns
@@ -8023,6 +9003,34 @@ impl Qwen38GpuEngine {
             )?;
         }
         self.launch_dense_projection(aux_stream, &layer.sh_gu_gate, mx, sh_gu, 1)?;
+        if let Some(loras) = active_lora {
+            self.launch_loop_lora_add(
+                aux_stream,
+                &loras.sh_gate,
+                mx,
+                Q38_D as i32,
+                sh_gu,
+                1281,
+                0,
+                1,
+                0,
+                0,
+                0,
+            )?;
+            self.launch_loop_lora_add(
+                aux_stream,
+                &loras.sh_up,
+                mx,
+                Q38_D as i32,
+                sh_gu,
+                1281,
+                640,
+                1,
+                0,
+                0,
+                0,
+            )?;
+        }
         let mut p_sh = kargs![sh_gu, sh_act, swts];
         self.launch_kern(
             aux_stream,
@@ -8033,6 +9041,21 @@ impl Qwen38GpuEngine {
             "flist_q38_sh_swiglu_f32",
         )?;
         self.launch_dense_projection(aux_stream, &layer.sh_down, sh_act, mout, 1)?;
+        if let Some(loras) = active_lora {
+            self.launch_loop_lora_add(
+                aux_stream,
+                &loras.sh_down,
+                sh_act,
+                Q38_MOE_FF as i32,
+                mout,
+                Q38_D as i32,
+                0,
+                1,
+                0,
+                0,
+                0,
+            )?;
+        }
         unsafe {
             check_cu(
                 (self.ctx.api.cuEventRecord)(ev_join, aux_stream),
@@ -8130,6 +9153,7 @@ impl Qwen38GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn run_flist_moe_batch(
         &self,
         stream: CUstream,
@@ -8142,6 +9166,7 @@ impl Qwen38GpuEngine {
         mut swts: CUdeviceptr,
         mut mout: CUdeviceptr,
         b_count: usize,
+        active_lora: Option<&crate::qwen38_loop_adapter::LoopLayerLorasGpu>,
     ) -> Result<(), String> {
         let f = self
             .flist_fns
@@ -8180,6 +9205,34 @@ impl Qwen38GpuEngine {
                 stream
             };
             self.launch_dense_projection(sh_stream, &layer.sh_gu_gate, mx, sh_gu_b1, b_count)?;
+            if let Some(loras) = active_lora {
+                self.launch_loop_lora_add(
+                    sh_stream,
+                    &loras.sh_gate,
+                    mx,
+                    Q38_D as i32,
+                    sh_gu_b1,
+                    1281,
+                    0,
+                    b_count,
+                    0,
+                    0,
+                    0,
+                )?;
+                self.launch_loop_lora_add(
+                    sh_stream,
+                    &loras.sh_up,
+                    mx,
+                    Q38_D as i32,
+                    sh_gu_b1,
+                    1281,
+                    640,
+                    b_count,
+                    0,
+                    0,
+                    0,
+                )?;
+            }
             let mut p_sh = kargs![sh_gu_b1, sh_act_b1, swts];
             self.launch_kern(
                 sh_stream,
@@ -8190,6 +9243,21 @@ impl Qwen38GpuEngine {
                 "flist_q38_sh_swiglu_f32",
             )?;
             self.launch_dense_projection(sh_stream, &layer.sh_down, sh_act_b1, mout, b_count)?;
+            if let Some(loras) = active_lora {
+                self.launch_loop_lora_add(
+                    sh_stream,
+                    &loras.sh_down,
+                    sh_act_b1,
+                    Q38_MOE_FF as i32,
+                    mout,
+                    Q38_D as i32,
+                    0,
+                    b_count,
+                    0,
+                    0,
+                    0,
+                )?;
+            }
             if let Some((sh_s, _, join_ev)) = sh_fork_handles {
                 unsafe {
                     check_cu(
@@ -8248,6 +9316,34 @@ impl Qwen38GpuEngine {
                     false,
                 )?;
             }
+            if let Some(loras) = active_lora {
+                self.launch_loop_lora_add(
+                    stream,
+                    &loras.sh_gate,
+                    mx,
+                    Q38_D as i32,
+                    sh_gu_out,
+                    1281,
+                    0,
+                    b_count,
+                    0,
+                    0,
+                    0,
+                )?;
+                self.launch_loop_lora_add(
+                    stream,
+                    &loras.sh_up,
+                    mx,
+                    Q38_D as i32,
+                    sh_gu_out,
+                    1281,
+                    640,
+                    b_count,
+                    0,
+                    0,
+                    0,
+                )?;
+            }
             let mut sh_act_fp16 = bb.sh_act_fp16_ptr();
             let mut p_sh_sw = kargs![sh_gu_out, bc, sh_act_fp16, swts];
             self.launch_kern(
@@ -8258,6 +9354,21 @@ impl Qwen38GpuEngine {
                 &mut p_sh_sw,
                 "q38_moe_sh_swiglu_pack",
             )?;
+            let sh_act_wide_f32 = if active_lora.is_some() {
+                let mut dst = self.loop_adapter.as_ref().unwrap().d_sh_gu_z24.ptr;
+                let mut p_sh_f32 = kargs![sh_gu_out, dst, swts];
+                self.launch_kern(
+                    stream,
+                    f.q38_sh_swiglu_f32,
+                    (3, b_u32),
+                    256,
+                    &mut p_sh_f32,
+                    "flist_q38_sh_swiglu_f32_wide",
+                )?;
+                dst
+            } else {
+                0
+            };
             if b_count >= prefill::I8_TILE_MIN_ROWS {
                 let sh_i8_pair = self.quant_prefill_i8_to(
                     stream,
@@ -8285,6 +9396,21 @@ impl Qwen38GpuEngine {
                     mout,
                     (Q38_D, Q38_MOE_FF, b_count),
                     false,
+                )?;
+            }
+            if let Some(loras) = active_lora {
+                self.launch_loop_lora_add(
+                    stream,
+                    &loras.sh_down,
+                    sh_act_wide_f32,
+                    Q38_MOE_FF as i32,
+                    mout,
+                    Q38_D as i32,
+                    0,
+                    b_count,
+                    0,
+                    0,
+                    0,
                 )?;
             }
         }
@@ -8641,6 +9767,7 @@ impl Qwen38GpuEngine {
             }
             let d_b_tri_ptr = self.engram_gpu.as_ref().unwrap().d_b_trigrams.ptr;
             self.engram_gpu.as_mut().unwrap().batch_seq = seq + 1;
+            self.ensure_loop_scratch(b_count)?;
             let bb = self.prefill_batch_buffers(wide);
             unsafe {
                 check_cu(
@@ -8691,6 +9818,7 @@ impl Qwen38GpuEngine {
                     core::ptr::copy_nonoverlapping((tok as i32).to_le_bytes().as_ptr(), tok_ptr, 4);
                 }
             }
+            self.ensure_loop_scratch(b_count)?;
             let bb = self.prefill_batch_buffers(wide);
             unsafe {
                 if bb.d_b_ple_emb.byte_len > 0 {
@@ -8761,6 +9889,7 @@ impl Qwen38GpuEngine {
             }
         }
 
+        self.ensure_loop_scratch(b_count)?;
         let bb = self.prefill_batch_buffers(wide);
 
         let ckpt_ref = if mode == BatchLogitMode::AllVerifyLogits {

@@ -81,6 +81,28 @@ pub const CONFIG_SCHEMA: &[ConfigParamMeta] = &[
         legacy_env_var: "",
     },
     ConfigParamMeta {
+        group: "model",
+        name: "loop_adapter",
+        description:
+            "Optional path to Qwen3.8 modular Looped Adapter (safetensors file or directory)",
+        range_desc: "non-empty filesystem path | null",
+        domain: ConfigDomain::OptPath,
+        default_val: ConfigDefault::Null,
+        cli_flag: "--loop-adapter",
+        legacy_env_var: "LEANSONIC_LOOP_ADAPTER",
+    },
+    ConfigParamMeta {
+        group: "model",
+        name: "loop_passes",
+        description:
+            "Looped Adapter pass policy (1 = 48L 0-ULP bypass, 2 = 64L looped, auto = 2 in thinking / 1 direct)",
+        range_desc: "\"1\" | \"2\" | \"auto\"",
+        domain: ConfigDomain::EnumStr(&["1", "2", "auto"]),
+        default_val: ConfigDefault::Str("auto"),
+        cli_flag: "--loop-passes",
+        legacy_env_var: "LEANSONIC_LOOP_PASSES",
+    },
+    ConfigParamMeta {
         group: "memory",
         name: "kv_cache",
         description: "KV cache storage precision (auto selects optimal format per architecture)",

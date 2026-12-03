@@ -415,6 +415,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 .unwrap_or(0)
                 .min(8);
             let mut gpu = Qwen38GpuEngine::load_from_dir_for_spec(dir, max_ctx, true, spec_k > 0)?;
+            gpu.set_loop_passes_for_thinking(!effort.eq_ignore_ascii_case("none"))?;
             let mut mtp_opt = if spec_k > 0
                 && gpu.supports_batched_verify()
                 && Qwen38MtpDrafter::has_mtp_weights(&gpu)
@@ -1295,13 +1296,16 @@ impl ServingBackend for QwenGpuServingBackend {
             .as_deref()
             .unwrap_or(&self.default_effort);
         let prompt_ids = self.tok.encode_chat_prompt(&req.prompt, effort);
-        let max_new = req.max_tokens.clamp(1, 8192);
+        let max_new = req.max_tokens.clamp(1, 32768);
 
         let mut guard = self
             .gpu
             .lock()
             .map_err(|_| "GPU engine mutex poisoned".to_string())?;
         let (gpu, mtp_opt, slots) = &mut *guard;
+        let prev_loop = gpu.loop_active();
+        gpu.set_loop_passes_for_thinking(!effort.eq_ignore_ascii_case("none"))?;
+        let loop_changed = prev_loop != gpu.loop_active();
         let acq =
             slots
                 .acquire(&prompt_ids)
@@ -1312,7 +1316,11 @@ impl ServingBackend for QwenGpuServingBackend {
         let mtp_synced = mtp_opt
             .as_ref()
             .is_none_or(|m| m.position() == acq.reuse_len);
-        let reuse_len = if acq.reuse_len > 0 && gpu.current_pos() == acq.reuse_len && mtp_synced {
+        let reuse_len = if !loop_changed
+            && acq.reuse_len > 0
+            && gpu.current_pos() == acq.reuse_len
+            && mtp_synced
+        {
             acq.reuse_len
         } else {
             gpu.reset()?;
@@ -1767,6 +1775,26 @@ fn main() -> ExitCode {
         let a = &raw_args[i];
         if a == "--sparse-kv" {
             env::set_var("LEANSONIC_SPARSE_KV", "1");
+        } else if a == "--loop-adapter" {
+            if let Some(p) = raw_args.get(i + 1) {
+                env::set_var("LEANSONIC_LOOP_ADAPTER", p);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing path after `--loop-adapter`");
+                return ExitCode::FAILURE;
+            }
+        } else if a == "--loop-passes" {
+            if let Some(m) = raw_args.get(i + 1) {
+                if let Err(e) = leansonic_core::qwen38_loop_adapter::LoopPassesMode::parse(m) {
+                    eprintln!("[ERROR] {e}");
+                    return ExitCode::FAILURE;
+                }
+                env::set_var("LEANSONIC_LOOP_PASSES", m);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing value (1|2|auto) after `--loop-passes`");
+                return ExitCode::FAILURE;
+            }
         } else if !is_dump_or_init && a == "--config" {
             if let Some(p) = raw_args.get(i + 1) {
                 global_config_path = Some(p.clone());

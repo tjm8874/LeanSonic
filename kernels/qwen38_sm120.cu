@@ -5633,6 +5633,7 @@ extern "C" __global__ void q38_embed_q8_hc4(
 #include "qwen38_prefill_sm120.cu"
 #include "qwen38_qsa_sm120.cu"
 #include "qwen38_gdn_wy_sm120.cu"
+#include "qwen38_loop_sm120.cu"
 #endif
 
 // ============================================================================
