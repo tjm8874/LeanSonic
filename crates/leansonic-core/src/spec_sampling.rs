@@ -526,18 +526,17 @@ impl TailGraftedTree {
 
         // Graft linear tail onto the primary branch's leaf while within verify batch `cap`.
         let mut parent = primary_leaf;
-        let mut cur_depth = nodes[parent].depth;
-        for &(tok, q) in tail.iter().take(cfg.tail_len) {
+        let base_depth = nodes[parent].depth;
+        for (offset, &(tok, q)) in tail.iter().take(cfg.tail_len).enumerate() {
             if nodes.len() >= cap {
                 break;
             }
-            cur_depth += 1;
             let idx = nodes.len();
             nodes.push(TreeNode {
                 token: tok,
                 parent: Some(parent),
                 draft_prob: q.clamp(1e-9, 1.0),
-                depth: cur_depth,
+                depth: base_depth + 1 + offset,
             });
             parent = idx;
         }
