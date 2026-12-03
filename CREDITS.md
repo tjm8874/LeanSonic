@@ -237,6 +237,18 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `crates/leansonic-core/src/basin_kv.rs` and formally verified in
     `spec/LeanSonic/Proofs/BasinKv.lean`.
 
+## Looped-Qwen3.8-Flash-Next (`loopedqwen`) & Strata
+
+- **Projects:** `loopedqwen` / `Looped-Qwen3.8-Flash-Next` (`alesha-pro`) & `Strata` (`alesha-pro/Strata`)
+- **URLs:** https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next , https://github.com/alesha-pro/Strata
+- **License:** MIT License
+- **Ideas we learned from:**
+  - Modular `gated_workspace` Looped Adapter architecture (`L16..31` x 2 = effective 64 layers,
+    `HCWorkspaceEntry`, `HCCrossPassMixer`, pass-conditioned rank-16 LoRAs on core layers + coda
+    `L32..39`, and strict Pass-0 / Pass-1 GDN/Conv/QSA state separation; Issue `#399`), implemented
+    cleanly in `crates/leansonic-core/src/qwen38_loop_adapter.rs` and `kernels/qwen38_loop_sm120.cu`
+    with formal state-slot injectivity proofs in `spec/LeanSonic/Proofs/Qwen38LoopedAdapter.lean`.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

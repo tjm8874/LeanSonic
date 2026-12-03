@@ -32,6 +32,7 @@ mod qwen38_batch_parity;
 pub mod qwen38_cpu_moe;
 pub mod qwen38_engram;
 pub mod qwen38_gpu;
+pub mod qwen38_loop_adapter;
 pub mod qwen38_mtp;
 mod qwen38_norm;
 pub mod qwen38_nvfp4_kv;
