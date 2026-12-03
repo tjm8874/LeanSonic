@@ -440,6 +440,243 @@ pub fn shortlist_leviathan_verify(
     (false, support_ids[0])
 }
 
+/// Configuration for a zero-sync tail-grafted MTP verification tree (`#442` Track 3).
+///
+/// Builds a compact branching root (`root_width` siblings × `branch_depth` depth) with a linear
+/// tail grafted onto the highest-probability branch, strictly bounded to `<= max_verify_batch`
+/// total nodes (mirroring Lean 4 `SpecVerify::tail_grafted_tree_nodes_bounded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TailGraftedTreeConfig {
+    pub root_width: usize,
+    pub branch_depth: usize,
+    pub tail_len: usize,
+    pub max_verify_batch: usize,
+}
+
+impl Default for TailGraftedTreeConfig {
+    fn default() -> Self {
+        Self {
+            root_width: 2,
+            branch_depth: 2,
+            tail_len: 3,
+            max_verify_batch: 8,
+        }
+    }
+}
+
+/// One node in a [`TailGraftedTree`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeNode {
+    pub token: u32,
+    pub parent: Option<usize>,
+    /// Draft probability `q(token | parent)` used for exact tree rejection sampling.
+    pub draft_prob: f64,
+    pub depth: usize,
+}
+
+/// Zero-sync tail-grafted MTP verification tree (`nodes.len() <= max_verify_batch`).
+#[derive(Debug, Clone)]
+pub struct TailGraftedTree {
+    pub nodes: Vec<TreeNode>,
+}
+
+impl TailGraftedTree {
+    /// Build a bounded tail-grafted tree from:
+    /// - `root_token`: already-accepted current token (node 0, depth 0)
+    /// - `branches`: up to `cfg.root_width` branches, each a sequence of `(token, draft_prob)`
+    /// - `tail`: linear continuation grafted onto branch 0's leaf
+    ///
+    /// Strictly enforces `nodes.len() <= cfg.max_verify_batch.max(1)`.
+    pub fn build(
+        root_token: u32,
+        branches: &[&[(u32, f64)]],
+        tail: &[(u32, f64)],
+        cfg: TailGraftedTreeConfig,
+    ) -> Self {
+        let cap = cfg.max_verify_batch.max(1);
+        let mut nodes = Vec::with_capacity(cap);
+        nodes.push(TreeNode {
+            token: root_token,
+            parent: None,
+            draft_prob: 1.0,
+            depth: 0,
+        });
+
+        let mut primary_leaf = 0usize;
+        let width = cfg.root_width.min(branches.len());
+        for (b_idx, branch) in branches.iter().take(width).enumerate() {
+            let mut parent = 0usize;
+            for (d, &(tok, q)) in branch.iter().take(cfg.branch_depth).enumerate() {
+                if nodes.len() >= cap {
+                    break;
+                }
+                let idx = nodes.len();
+                nodes.push(TreeNode {
+                    token: tok,
+                    parent: Some(parent),
+                    draft_prob: q.clamp(1e-9, 1.0),
+                    depth: d + 1,
+                });
+                parent = idx;
+                if b_idx == 0 {
+                    primary_leaf = idx;
+                }
+            }
+        }
+
+        // Graft linear tail onto the primary branch's leaf while within verify batch `cap`.
+        let mut parent = primary_leaf;
+        let mut cur_depth = nodes[parent].depth;
+        for &(tok, q) in tail.iter().take(cfg.tail_len) {
+            if nodes.len() >= cap {
+                break;
+            }
+            cur_depth += 1;
+            let idx = nodes.len();
+            nodes.push(TreeNode {
+                token: tok,
+                parent: Some(parent),
+                draft_prob: q.clamp(1e-9, 1.0),
+                depth: cur_depth,
+            });
+            parent = idx;
+        }
+
+        Self { nodes }
+    }
+
+    /// Direct children indices of `node_idx`, preserving sibling priority order.
+    pub fn children_of(&self, node_idx: usize) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                if n.parent == Some(node_idx) {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+/// Outcome of exact single-pass tree traversal verification (`#442` Track 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeVerifyResult {
+    /// Emitted tokens along the accepted tree path + final bonus/resampled target token.
+    pub emitted: Vec<u32>,
+    /// Index of the deepest accepted node in `tree.nodes` (used for KV/GDN rollback).
+    pub accepted_node_idx: usize,
+    /// Number of drafted tokens accepted (`emitted.len() - 1`).
+    pub accepted_drafts: usize,
+}
+
+/// Exact Tree Traversal Verification (`#442` Track 3):
+/// - **Greedy (`cfg.is_greedy()`):** checks sibling children against exact `argmax(target_logits)`
+///   for `0-ULP` equivalence with solo greedy decode (including sibling branch recovery).
+/// - **Sampling (`T > 0`):** runs sequential multi-sibling Leviathan residual rejection sampling
+///   so the marginal distribution at every depth equals `truncated_distribution(target_logits, cfg)`
+///   with `0.00%` distortion.
+pub fn verify_exact_tree_traversal(
+    tree: &TailGraftedTree,
+    target_logits_per_node: &[&[f32]],
+    cfg: SamplingConfig,
+    step_seed: u64,
+) -> TreeVerifyResult {
+    assert_eq!(
+        tree.nodes.len(),
+        target_logits_per_node.len(),
+        "target_logits_per_node must match tree.nodes.len()"
+    );
+    let mut cur_node = 0usize;
+    let mut emitted = Vec::with_capacity(tree.nodes.len() + 1);
+    let mut accepted_drafts = 0usize;
+    let mut subkey = 0u64;
+
+    loop {
+        let target_dist = truncated_distribution(target_logits_per_node[cur_node], cfg);
+        let children = tree.children_of(cur_node);
+
+        if children.is_empty() {
+            // Reached a verified leaf: emit exact bonus token from target distribution.
+            let u = counter_uniform_f64(cfg.seed, step_seed, subkey);
+            let (bonus, _) = sample_from_sparse(&target_dist, u);
+            emitted.push(bonus);
+            return TreeVerifyResult {
+                emitted,
+                accepted_node_idx: cur_node,
+                accepted_drafts,
+            };
+        }
+
+        if cfg.is_greedy() {
+            let target_tok = target_dist[0].0;
+            if let Some(&hit_child) = children
+                .iter()
+                .find(|&&c| tree.nodes[c].token == target_tok)
+            {
+                emitted.push(target_tok);
+                accepted_drafts += 1;
+                cur_node = hit_child;
+                continue;
+            }
+            emitted.push(target_tok);
+            return TreeVerifyResult {
+                emitted,
+                accepted_node_idx: cur_node,
+                accepted_drafts,
+            };
+        }
+
+        // Exact sequential conditioning for a deterministic zero-sync sibling set `{c_1, ..., c_w}`:
+        // Accept sibling `d_tok` with probability `p_rem(d_tok)`; on rejection, condition on
+        // `X != d_tok` (zero `p_rem(d_tok)` and renormalize). By the chain rule of conditional
+        // probability, `P(emit = t) = p(t)` identically for every token `t` (0.00% distortion).
+        let mut p_rem = target_dist;
+        let mut accepted_child: Option<usize> = None;
+        for &child_idx in &children {
+            let d_tok = tree.nodes[child_idx].token;
+            let p_d = sparse_prob(&p_rem, d_tok).clamp(0.0, 1.0);
+            let u_acc = counter_uniform_f64(cfg.seed, step_seed, subkey);
+            subkey += 1;
+            if u_acc < p_d {
+                accepted_child = Some(child_idx);
+                break;
+            }
+            // Condition `p_rem` on `X != d_tok` and renormalize.
+            let mut z = 0.0f64;
+            for (t, p) in &mut p_rem {
+                if *t == d_tok {
+                    *p = 0.0;
+                }
+                z += *p;
+            }
+            if z > 0.0 {
+                let inv_z = 1.0 / z;
+                for (_, p) in &mut p_rem {
+                    *p *= inv_z;
+                }
+            }
+        }
+
+        if let Some(hit_child) = accepted_child {
+            emitted.push(tree.nodes[hit_child].token);
+            accepted_drafts += 1;
+            cur_node = hit_child;
+        } else {
+            let u_res = counter_uniform_f64(cfg.seed, step_seed, subkey);
+            let (tok, _) = sample_from_sparse(&p_rem, u_res);
+            emitted.push(tok);
+            return TreeVerifyResult {
+                emitted,
+                accepted_node_idx: cur_node,
+                accepted_drafts,
+            };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +865,80 @@ mod tests {
         assert!(
             (emp_accept - theo_accept).abs() < 0.01,
             "acceptance mismatch: emp={emp_accept:.4} vs theo={theo_accept:.4}"
+        );
+    }
+
+    #[test]
+    fn tail_grafted_tree_bounds_and_greedy_sibling_recovery_0ulp() {
+        let cfg = TailGraftedTreeConfig {
+            root_width: 2,
+            branch_depth: 2,
+            tail_len: 5,
+            max_verify_batch: 8,
+        };
+        let b0 = [(10u32, 0.6), (11, 0.7)];
+        let b1 = [(20u32, 0.3), (21, 0.8)];
+        let tail = [(12u32, 0.9), (13, 0.9), (14, 0.9), (15, 0.9), (16, 0.9)];
+        let tree = TailGraftedTree::build(1, &[&b0, &b1], &tail, cfg);
+        assert!(tree.nodes.len() <= cfg.max_verify_batch);
+        assert_eq!(tree.nodes.len(), 8);
+
+        // Greedy target disagrees with primary branch (10), agrees with sibling branch (20 -> 21),
+        // then emits bonus token 22.
+        let mut logits = vec![vec![0.0f32; 32]; tree.nodes.len()];
+        logits[0][20] = 10.0; // root -> sibling 20 (node 3)
+        logits[3][21] = 10.0; // node 3 -> child 21 (node 4)
+        logits[4][22] = 10.0; // leaf 4 -> bonus 22
+        let refs: Vec<&[f32]> = logits.iter().map(|v| v.as_slice()).collect();
+        let res = verify_exact_tree_traversal(&tree, &refs, SamplingConfig::default(), 0);
+        assert_eq!(res.emitted, vec![20, 21, 22]);
+        assert_eq!(res.accepted_drafts, 2);
+        assert_eq!(res.accepted_node_idx, 4);
+    }
+
+    #[test]
+    fn tail_grafted_tree_sampling_matches_target_distribution_statistically() {
+        // Two-sibling root tree verified at T = 0.6, top_p = 0.95: verify 0.00% distortion!
+        let target_logits = [2.4f32, 2.0, 1.5, 0.9, 0.4, -0.2, -0.7, -1.2];
+        let cfg = SamplingConfig {
+            temperature: 0.6,
+            top_k: 0,
+            top_p: 0.95,
+            seed: 442_2026,
+        };
+        let target_p = truncated_distribution(&target_logits, cfg);
+        let b0 = [(1u32, 0.45)];
+        let b1 = [(0u32, 0.35)];
+        let tree = TailGraftedTree::build(
+            99,
+            &[&b0, &b1],
+            &[],
+            TailGraftedTreeConfig {
+                root_width: 2,
+                branch_depth: 1,
+                tail_len: 0,
+                max_verify_batch: 4,
+            },
+        );
+        let refs = [
+            target_logits.as_slice(),
+            target_logits.as_slice(),
+            target_logits.as_slice(),
+        ];
+        let n_trials = 100_000usize;
+        let mut counts = [0usize; 8];
+        for step in 0..n_trials as u64 {
+            let res = verify_exact_tree_traversal(&tree, &refs, cfg, step);
+            counts[res.emitted[0] as usize] += 1;
+        }
+        let mut tv = 0.0f64;
+        for &(tok, p) in &target_p {
+            let emp = counts[tok as usize] as f64 / n_trials as f64;
+            tv += 0.5 * (emp - p).abs();
+        }
+        assert!(
+            tv < 0.008,
+            "Tail-grafted tree exact sampling TV distance too large: {tv:.5}"
         );
     }
 }

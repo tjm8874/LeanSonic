@@ -449,4 +449,38 @@ theorem issue322_kernels_valid :
     (issue322KernelSuite.all checkSm120Kernel) = true := by
   decide
 
+/-! ### Streak-Gated 2× Suffix Drafting & Zero-Sync Tail-Grafted MTP Tree Bounds (#442) -/
+
+def q38MaxSuffixDraft : Nat := 15
+
+/-- Streak-gated suffix lookahead cap: doubles `baseCap` only when `streak ≥ thresh`,
+    strictly clamped to `q38MaxSuffixDraft = 15` (`B ≤ 16`). -/
+def streakGatedSuffixCap (baseCap streak thresh : Nat) : Nat :=
+  Nat.min (if streak ≥ thresh then baseCap * 2 else baseCap) q38MaxSuffixDraft
+
+/-- **Theorem (`streak_gated_suffix_cap_bounded`)**: Streak-gated lookahead never exceeds
+    `MAX_SUFFIX_DRAFT = 15`, and when `streak < thresh` (after any partial rejection) it
+    immediately collapses back to `≤ baseCap`. -/
+theorem streak_gated_suffix_cap_bounded (baseCap streak thresh : Nat) :
+    streakGatedSuffixCap baseCap streak thresh ≤ q38MaxSuffixDraft ∧
+    (streak < thresh → streakGatedSuffixCap baseCap streak thresh ≤ baseCap) := by
+  unfold streakGatedSuffixCap q38MaxSuffixDraft
+  constructor
+  · exact Nat.min_le_right _ _
+  · intro hlt
+    have hnot : ¬ (streak ≥ thresh) := by omega
+    simp only [hnot, ↓reduceIte]
+    exact Nat.min_le_left _ _
+
+/-- Total verify nodes in a zero-sync tail-grafted MTP tree clamped to verify batch `maxB`. -/
+def tailGraftedTreeNodes (w d tail maxB : Nat) : Nat :=
+  Nat.min (1 + w * d + tail) maxB
+
+/-- **Theorem (`tail_grafted_tree_nodes_bounded`)**: Tree verify node count always fits
+    within single-pass verify batch `maxB` and includes at least the root node when `maxB ≥ 1`. -/
+theorem tail_grafted_tree_nodes_bounded (w d tail maxB : Nat) (hB : 1 ≤ maxB) :
+    1 ≤ tailGraftedTreeNodes w d tail maxB ∧ tailGraftedTreeNodes w d tail maxB ≤ maxB := by
+  unfold tailGraftedTreeNodes
+  exact ⟨Nat.le_min.mpr ⟨by omega, hB⟩, Nat.min_le_right _ _⟩
+
 end LeanSonic.Proofs

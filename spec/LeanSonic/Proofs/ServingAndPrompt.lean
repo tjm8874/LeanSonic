@@ -306,4 +306,18 @@ theorem admin_vram_loopback_allowed (hasAuth : Bool) :
     authorizeAdminVramRoute true hasAuth = .allow := by
   cases hasAuth <;> rfl
 
+/-! ## 8. Early Prefill Token #1 Push SSE Frame-Order Preservation (#442) -/
+
+/-- Emitting Token #1 (`contentDelta`) immediately after `roleHeader` — before MTP warm-up,
+    initial draft generation, or verify reservation — preserves the exact `SseProtocolGuard`
+    automaton transition `.init → .streamingDeltas → .awaitingDone → .terminated` for any
+    number `k` of subsequent delta frames (`#442` Track 1). -/
+theorem early_token1_preserves_sse_order (k : Nat) (reason : FinishReason) :
+    runSseFrom .init
+      (.roleHeader :: .contentDelta :: List.replicate k .contentDelta ++
+        [.finishChunk reason, .doneSentinel]) = some .terminated := by
+  simp only [List.cons_append, runSseFrom, stepSseAutomaton]
+  rw [runSseFrom_replicate_deltas]
+  rfl
+
 end LeanSonic.Proofs

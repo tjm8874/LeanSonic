@@ -2481,9 +2481,25 @@ pub fn spec_reserve_verify(
 pub fn spec_prefill_prompt(
     eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
     mtp: &mut Qwen38MtpDrafter,
+    refs: (Q4Ref, Q4Ref),
+    prompt: &[u32],
+    need_initial_draft: bool,
+) -> Result<(u32, u32, f64), String> {
+    spec_prefill_prompt_with_early_token(eng, mtp, refs, prompt, need_initial_draft, |_| {})
+}
+
+/// Issue #442 Track 1: Early Prefill Token #1 Sink Push.
+///
+/// Identical to [`spec_prefill_prompt`] (`0-ULP`), except `on_early_token(first_tok)` is invoked
+/// immediately once the final target prefill chunk yields Token #1 — **before** MTP KV warm-up,
+/// initial draft generation, final compute sync, and verify reservation — cutting streaming TTFT.
+pub fn spec_prefill_prompt_with_early_token(
+    eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
+    mtp: &mut Qwen38MtpDrafter,
     (embed, lm_head): (Q4Ref, Q4Ref),
     prompt: &[u32],
     need_initial_draft: bool,
+    mut on_early_token: impl FnMut(u32),
 ) -> Result<(u32, u32, f64), String> {
     if prompt.is_empty() {
         return Err("spec_prefill_prompt requires at least 1 token".into());
@@ -2512,6 +2528,12 @@ pub fn spec_prefill_prompt(
     for (c, chunk) in prompt.chunks(width).enumerate() {
         let is_last = c + 1 == num_chunks;
         let last_out = eng.prefill_chunk_for_mtp(chunk, is_last)?;
+        if is_last {
+            cur = last_out.expect("last chunk returns first greedy token");
+            // Issue #442 Track 1: Push Token #1 to the streaming sink immediately before
+            // MTP KV warm-up and initial draft generation!
+            on_early_token(cur);
+        }
         let row = |eng: &crate::qwen38_gpu::Qwen38GpuEngine, r: usize| {
             eng.mtp_prefill_hc_row_ptr(chunk.len(), r)
                 .ok_or_else(|| "speculative prefill lost its HC rows".to_string())
@@ -2530,11 +2552,8 @@ pub fn spec_prefill_prompt(
                 mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, next, embed, lm_head)?;
             }
         }
-        if is_last {
-            cur = last_out.expect("last chunk returns first greedy token");
-            if need_initial_draft {
-                draft = mtp.step(row(eng, chunk.len() - 1)?, cur, embed, lm_head)?;
-            }
+        if is_last && need_initial_draft {
+            draft = mtp.step(row(eng, chunk.len() - 1)?, cur, embed, lm_head)?;
         }
     }
     eng.cuda_ctx().sync_compute()?;
