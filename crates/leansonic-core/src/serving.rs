@@ -159,13 +159,20 @@ impl OpenAiUsage {
     }
 }
 
-/// OpenAI `tool_choice` directive (`Issue #348`): `None` preserves the `tools` prompt prefix
-/// for 100% Sticky-Slot Prefix Cache retention while masking tool-call opener tokens at argmax.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// OpenAI `tool_choice` directive (`Issue #348` & `Issue #447`):
+/// - `Auto`: `0-ULP` no-op (model chooses freely).
+/// - `None`: preserves the `tools` prompt prefix for 100% Sticky-Slot Prefix Cache retention
+///   while masking tool-call opener token IDs to `-inf`.
+/// - `Required`: masks all non-opener token IDs to `-inf` at the tool-entry boundary so a
+///   tool call is guaranteed even when opener control tokens decode to empty bytes (`basalt#1210`).
+/// - `NamedFunction(name)`: forces the exact `[opener, ...name_prefix]` token ID sequence
+///   via Forced Prefix Decoding (`{"type":"function","function":{"name":"..."}}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolChoice {
     Auto,
     None,
     Required,
+    NamedFunction(String),
 }
 
 /// Deterministic `0-ULP` (`spec 0 == spec K`) reasoning-budget guard (`Issue #348`).
@@ -216,14 +223,14 @@ impl ReasoningBudgetGuard {
     }
 }
 
-/// Mask model-specific tool-call opener token IDs to `-inf` when `tool_choice == Some(ToolChoice::None)`,
+/// Mask model-specific tool-call opener token IDs to `-inf` when `tool_choice == Some(&ToolChoice::None)`,
 /// suppressing tool invocations without stripping `tools` from the cached prompt prefix (`Issue #348`).
 pub fn mask_logits_for_tool_choice_none(
     logits: &mut [f32],
-    tool_choice: Option<ToolChoice>,
+    tool_choice: Option<&ToolChoice>,
     opener_token_ids: &[usize],
 ) {
-    if tool_choice != Some(ToolChoice::None) {
+    if tool_choice != Some(&ToolChoice::None) {
         return;
     }
     for &tid in opener_token_ids {
@@ -231,6 +238,201 @@ pub fn mask_logits_for_tool_choice_none(
             logits[tid] = f32::NEG_INFINITY;
         }
     }
+}
+
+/// Mask all token IDs EXCEPT `opener_token_ids` to `-inf` (`Issue #447`, `tool_choice: "required"`).
+/// Operates directly on vocabulary token IDs (control-token safe: avoids empty-byte text regexes).
+pub fn mask_logits_for_tool_choice_required(logits: &mut [f32], opener_token_ids: &[usize]) {
+    if opener_token_ids.is_empty() {
+        return;
+    }
+    for (tid, val) in logits.iter_mut().enumerate() {
+        if !opener_token_ids.contains(&tid) {
+            *val = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Mask all token IDs EXCEPT `forced_token_id` to `-inf` (`Issue #447`, Forced Prefix Decoding
+/// for `tool_choice: {"type":"function","function":{"name":"..."}}`).
+pub fn mask_logits_for_forced_token(logits: &mut [f32], forced_token_id: usize) {
+    if forced_token_id >= logits.len() {
+        return;
+    }
+    for (tid, val) in logits.iter_mut().enumerate() {
+        if tid != forced_token_id {
+            *val = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Stateful, control-token-safe `tool_choice` logit enforcer (`Issue #447`).
+///
+/// Mirrors the formal Lean 4 predicate `toolChoiceTokenAllowed` in
+/// `spec/LeanSonic/Proofs/ServingAndPrompt.lean`:
+/// - `None`: masks `opener_token_ids` to `-inf` at every step.
+/// - `Auto` / absent: `0-ULP` no-op at every step.
+/// - `Required`: waits until thinking finishes (or step 0 when `thinking_active == false`), then
+///   masks all non-opener token IDs to `-inf` for the tool-entry token.
+/// - `NamedFunction`: waits until thinking finishes (or step 0 when `thinking_active == false`),
+///   then forces each token ID in `forced_prefix_tokens` (`[opener_id, ...name_prefix_ids]`)
+///   one step at a time, then releases control for argument generation.
+#[derive(Debug, Clone)]
+pub struct ToolChoiceEnforcer {
+    choice: Option<ToolChoice>,
+    opener_token_ids: Vec<usize>,
+    thinking_active: bool,
+    think_close_token_id: Option<usize>,
+    forced_prefix_tokens: Vec<usize>,
+    prefix_cursor: usize,
+    required_triggered: bool,
+}
+
+impl ToolChoiceEnforcer {
+    pub fn new(
+        choice: Option<ToolChoice>,
+        opener_token_ids: Vec<usize>,
+        thinking_active: bool,
+        think_close_token_id: Option<usize>,
+        forced_prefix_tokens: Vec<usize>,
+    ) -> Self {
+        Self {
+            choice,
+            opener_token_ids,
+            thinking_active,
+            think_close_token_id,
+            forced_prefix_tokens,
+            prefix_cursor: 0,
+            required_triggered: false,
+        }
+    }
+
+    /// Apply token-ID-based logit mask before sampling/argmax for the current generation step.
+    pub fn apply_logits_mask(&self, logits: &mut [f32]) {
+        match self.choice.as_ref() {
+            None | Some(ToolChoice::Auto) => {}
+            Some(ToolChoice::None) => {
+                mask_logits_for_tool_choice_none(
+                    logits,
+                    Some(&ToolChoice::None),
+                    &self.opener_token_ids,
+                );
+            }
+            Some(ToolChoice::Required) => {
+                if !self.thinking_active && !self.required_triggered {
+                    mask_logits_for_tool_choice_required(logits, &self.opener_token_ids);
+                }
+            }
+            Some(ToolChoice::NamedFunction(_)) => {
+                if !self.thinking_active {
+                    if let Some(&forced_tid) = self.forced_prefix_tokens.get(self.prefix_cursor) {
+                        mask_logits_for_forced_token(logits, forced_tid);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Advance enforcer state after `emitted_token_id` is chosen.
+    pub fn observe_token(&mut self, emitted_token_id: usize) {
+        if self.thinking_active {
+            if self.think_close_token_id == Some(emitted_token_id) {
+                self.thinking_active = false;
+            }
+            return;
+        }
+        match self.choice.as_ref() {
+            Some(ToolChoice::Required) if self.opener_token_ids.contains(&emitted_token_id) => {
+                self.required_triggered = true;
+            }
+            Some(ToolChoice::NamedFunction(_))
+                if self.forced_prefix_tokens.get(self.prefix_cursor) == Some(&emitted_token_id) =>
+            {
+                self.prefix_cursor += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `true` once a `Required` opener or full `NamedFunction` prefix has been emitted.
+    pub fn is_satisfied(&self) -> bool {
+        match self.choice.as_ref() {
+            None | Some(ToolChoice::Auto) | Some(ToolChoice::None) => true,
+            Some(ToolChoice::Required) => self.required_triggered,
+            Some(ToolChoice::NamedFunction(_)) => {
+                self.prefix_cursor >= self.forced_prefix_tokens.len()
+            }
+        }
+    }
+}
+
+/// Canonical multi-turn chat message for prefix byte invariance verification (`Issue #447`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurn<'a> {
+    pub role: &'a str,
+    pub content: &'a str,
+}
+
+/// Render a multi-turn `Inkling-2-Mini` chat transcript into canonical UTF-8 bytes
+/// (matching `chat_template.jinja` for Thinking ON/OFF and Tools ON/OFF).
+/// Guarantees `render(turns[..k])` is a strict byte prefix of `render(turns[..k+1])`
+/// so `StickySlotTable` and `PromptParkPool` achieve 100% prefix-cache reuse across turns.
+pub fn render_inkling2_multiturn_bytes(
+    turns: &[ChatTurn<'_>],
+    enable_thinking: bool,
+    tools_json: Option<&str>,
+) -> Vec<u8> {
+    let effort_val = if enable_thinking { "0.9" } else { "0" };
+    let mut out = String::with_capacity(256 + turns.len() * 64);
+    out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+    out.push_str(effort_val);
+    if let Some(tools) = tools_json {
+        out.push_str("\n# Tools\n");
+        out.push_str(tools);
+    }
+    out.push_str("<|end_message|>");
+    for t in turns {
+        let role_tok = match t.role {
+            "assistant" | "model" => "<|message_model|>",
+            "tool" => "<|message_tool|>",
+            "system" => "<|message_system|>",
+            _ => "<|message_user|>",
+        };
+        out.push_str(role_tok);
+        out.push_str("<|content_text|>");
+        out.push_str(t.content);
+        out.push_str("<|end_message|>");
+    }
+    out.into_bytes()
+}
+
+/// Render a multi-turn `Qwen3.8-Flash-Next` chat transcript into canonical UTF-8 bytes
+/// (matching ChatML `<|im_start|>...<|im_end|>\n` for Thinking ON/OFF and Tools ON/OFF).
+/// Guarantees `render(turns[..k])` is a strict byte prefix of `render(turns[..k+1])`.
+pub fn render_qwen38_multiturn_bytes(
+    turns: &[ChatTurn<'_>],
+    enable_thinking: bool,
+    tools_json: Option<&str>,
+) -> Vec<u8> {
+    let mut out = String::with_capacity(256 + turns.len() * 64);
+    out.push_str("<|im_start|>system\nYou are a helpful assistant.");
+    if !enable_thinking {
+        out.push_str(" /no_think");
+    }
+    if let Some(tools) = tools_json {
+        out.push_str("\n<tools>\n");
+        out.push_str(tools);
+        out.push_str("\n</tools>");
+    }
+    out.push_str("<|im_end|>\n");
+    for t in turns {
+        out.push_str("<|im_start|>");
+        out.push_str(t.role);
+        out.push('\n');
+        out.push_str(t.content);
+        out.push_str("<|im_end|>\n");
+    }
+    out.into_bytes()
 }
 
 #[derive(Debug, Clone)]
@@ -576,6 +778,90 @@ pub fn extract_json_bool(body: &str, key: &str) -> Option<bool> {
     }
 }
 
+/// Extract a balanced `{ ... }` JSON object slice starting at `start` (respecting quoted strings).
+fn extract_balanced_json_object(s: &str, start: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes[start..].iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[start..=start + i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strictly parse OpenAI `tool_choice` (`"none" | "auto" | "required" | {"type":"function","function":{"name":"..."}}`).
+/// Rejects unknown string values or malformed function objects instead of silently ignoring them (`Issue #447`).
+pub fn parse_tool_choice_field(body: &str) -> Result<Option<ToolChoice>, &'static str> {
+    let Some(val_start) = find_json_key_value_start(body, "tool_choice") else {
+        return Ok(None);
+    };
+    let rest = body[val_start..].trim_start();
+    if rest.starts_with("null") {
+        return Ok(None);
+    }
+    if rest.starts_with('"') {
+        let q_idx = body.len() - rest.len();
+        let Some((s, _)) = parse_json_quoted_at(body, q_idx) else {
+            return Err("malformed string in `tool_choice`");
+        };
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Some(ToolChoice::None)),
+            "auto" => Ok(Some(ToolChoice::Auto)),
+            "required" => Ok(Some(ToolChoice::Required)),
+            _ => Err("invalid `tool_choice` string (expected \"none\", \"auto\", or \"required\")"),
+        };
+    }
+    if rest.starts_with('{') {
+        let obj_start = body.len() - rest.len();
+        let Some(obj) = extract_balanced_json_object(body, obj_start) else {
+            return Err("unterminated object in `tool_choice`");
+        };
+        let ty = extract_json_string(obj, "type")
+            .ok_or("missing `type` in `tool_choice` object (expected \"function\")")?;
+        if !ty.trim().eq_ignore_ascii_case("function") {
+            return Err("invalid `tool_choice.type` (expected \"function\")");
+        }
+        let fn_start = find_json_key_value_start(obj, "function")
+            .ok_or("missing `function` object in `tool_choice`")?;
+        let fn_rest = obj[fn_start..].trim_start();
+        let fn_obj_start = obj.len() - fn_rest.len();
+        let fn_obj = extract_balanced_json_object(obj, fn_obj_start)
+            .ok_or("malformed `tool_choice.function` object")?;
+        let name =
+            extract_json_string(fn_obj, "name").ok_or("missing `tool_choice.function.name`")?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("empty `tool_choice.function.name`");
+        }
+        return Ok(Some(ToolChoice::NamedFunction(trimmed.to_string())));
+    }
+    Err("invalid `tool_choice` value (expected string or {\"type\":\"function\",\"function\":{\"name\":\"...\"}})")
+}
+
 /// Extract concatenated prompt from OpenAI Chat Completions `"messages": [{"role":..,"content":..}]`
 /// or raw Completions `"prompt": "..."`.
 pub fn parse_openai_generation_request(
@@ -602,14 +888,7 @@ pub fn parse_openai_generation_request(
             (false, false)
         };
     let reasoning_budget_tokens = extract_json_usize(body, "reasoning_budget_tokens");
-    let tool_choice = extract_json_string(body, "tool_choice").and_then(|s| {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "none" => Some(ToolChoice::None),
-            "auto" => Some(ToolChoice::Auto),
-            "required" => Some(ToolChoice::Required),
-            _ => None,
-        }
-    });
+    let tool_choice = parse_tool_choice_field(body)?;
 
     if let Some(raw_prompt) = extract_json_string(body, "prompt") {
         return Ok(GenerationRequest {
@@ -1313,10 +1592,188 @@ mod tests {
         assert_eq!(req.reasoning_budget_tokens, Some(64));
 
         let mut logits = [1.0_f32, 9.5, 2.0, 8.0];
-        mask_logits_for_tool_choice_none(&mut logits, req.tool_choice, &[1, 3]);
+        mask_logits_for_tool_choice_none(&mut logits, req.tool_choice.as_ref(), &[1, 3]);
         assert!(logits[1].is_infinite() && logits[1].is_sign_negative());
         assert!(logits[3].is_infinite() && logits[3].is_sign_negative());
         assert_eq!(logits[2], 2.0);
+    }
+
+    #[test]
+    fn tool_choice_required_and_named_function_strict_parse_and_token_id_masking() {
+        // 1. String `tool_choice: "required"` parses and masks all non-opener token IDs to -inf
+        let req_req = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"get weather"}],"tool_choice":"required"}"#,
+            "inkling-2-mini",
+        )
+        .unwrap();
+        assert_eq!(req_req.tool_choice, Some(ToolChoice::Required));
+
+        // Control-token safe: opener ID 200_005 (e.g. <|content_invoke_tool_json|>) has empty bytes
+        // in text decoding, yet token-ID masking enforces it cleanly without regexes (basalt#1210).
+        let mut enforcer = ToolChoiceEnforcer::new(
+            req_req.tool_choice.clone(),
+            vec![5, 7],
+            true,
+            Some(2), // think_close
+            vec![],
+        );
+        // While thinking is active, non-opener tokens are NOT masked (reasoning preserved).
+        let mut logits_think = [3.0_f32, 4.0, 9.0, 1.0, 2.0, 0.5, 0.1, 0.2];
+        enforcer.apply_logits_mask(&mut logits_think);
+        assert_eq!(logits_think[2], 9.0);
+        assert!(!enforcer.is_satisfied());
+        enforcer.observe_token(2); // </think> emitted
+
+        // Immediately after thinking closes, every token except {5, 7} MUST be -inf!
+        let mut logits_entry = [10.0_f32, 8.0, 7.0, 6.0, 5.0, 1.2, 4.0, 2.5];
+        enforcer.apply_logits_mask(&mut logits_entry);
+        for (tid, &v) in logits_entry.iter().enumerate() {
+            if tid == 5 || tid == 7 {
+                assert!(v.is_finite(), "opener {tid} must remain finite");
+            } else {
+                assert!(
+                    v.is_infinite() && v.is_sign_negative(),
+                    "non-opener {tid} must be -inf, got {v}"
+                );
+            }
+        }
+        let argmax = logits_entry
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(argmax, 7);
+        enforcer.observe_token(7);
+        assert!(enforcer.is_satisfied());
+
+        // 2. Object `tool_choice: {"type":"function","function":{"name":"read_file"}}`
+        let req_named = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"open Cargo.toml"}],"tool_choice":{"type":"function","function":{"name":"read_file"}}}"#,
+            "qwen3.8-flash-next",
+        )
+        .unwrap();
+        assert_eq!(
+            req_named.tool_choice,
+            Some(ToolChoice::NamedFunction("read_file".to_string()))
+        );
+
+        // Forced Prefix Decoding: opener=4, name tokens=[1, 3] with enable_thinking=false
+        let mut named_enf = ToolChoiceEnforcer::new(
+            req_named.tool_choice.clone(),
+            vec![4],
+            false,
+            None,
+            vec![4, 1, 3],
+        );
+        for expected_tid in [4usize, 1, 3] {
+            let mut l = [5.0_f32; 8];
+            l[expected_tid] = -0.25; // even if lowest raw logit, forced prefix MUST win
+            named_enf.apply_logits_mask(&mut l);
+            let picked = l
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            assert_eq!(picked, expected_tid);
+            named_enf.observe_token(picked);
+        }
+        assert!(named_enf.is_satisfied());
+        // After prefix completes, logits are completely untouched (free argument generation)
+        let mut l_free = [1.0_f32, 2.0, 3.0, 4.0];
+        let orig = l_free;
+        named_enf.apply_logits_mask(&mut l_free);
+        assert_eq!(l_free, orig);
+
+        // 3. `Auto` and `None` (absent) are 0-ULP bit-identical no-ops
+        let mut l_auto = [1.25_f32, -0.5, 3.75, 0.0];
+        let bits_before: Vec<u32> = l_auto.iter().map(|x| x.to_bits()).collect();
+        let auto_enf =
+            ToolChoiceEnforcer::new(Some(ToolChoice::Auto), vec![1], false, None, vec![]);
+        auto_enf.apply_logits_mask(&mut l_auto);
+        let bits_after: Vec<u32> = l_auto.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(bits_before, bits_after);
+
+        // 4. Strict validation rejects invalid strings or malformed function objects
+        assert!(parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"tool_choice":"bogus"}"#,
+            "inkling-2-mini"
+        )
+        .is_err());
+        assert!(parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"function","function":{"name":""}}}"#,
+            "inkling-2-mini"
+        )
+        .is_err());
+        assert!(parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"unknown","function":{"name":"foo"}}}"#,
+            "inkling-2-mini"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn multiturn_chat_template_prefix_byte_invariance_inkling2_and_qwen38() {
+        let turns = [
+            ChatTurn {
+                role: "user",
+                content: "List files in crates/leansonic-core/src",
+            },
+            ChatTurn {
+                role: "assistant",
+                content: "Calling list_dir on crates/leansonic-core/src.",
+            },
+            ChatTurn {
+                role: "tool",
+                content: r#"{"files":["serving.rs","inkling2_gpu.rs"]}"#,
+            },
+            ChatTurn {
+                role: "user",
+                content: "Now summarize serving.rs.",
+            },
+        ];
+        let tools_spec = r#"[{"type":"function","function":{"name":"list_dir"}}]"#;
+
+        for enable_thinking in [false, true] {
+            for tools_json in [None, Some(tools_spec)] {
+                // Inkling-2-Mini: render(turns[..k]) is a strict byte prefix of render(turns[..k+1])
+                let mut prev_ink =
+                    render_inkling2_multiturn_bytes(&turns[..1], enable_thinking, tools_json);
+                for k in 2..=turns.len() {
+                    let cur =
+                        render_inkling2_multiturn_bytes(&turns[..k], enable_thinking, tools_json);
+                    assert!(
+                        cur.len() > prev_ink.len() && cur.starts_with(&prev_ink),
+                        "Inkling-2-Mini prefix byte invariance violated at turn k={k} (thinking={enable_thinking}, tools={})",
+                        tools_json.is_some()
+                    );
+                    prev_ink = cur;
+                }
+
+                // Qwen3.8-Flash-Next: render(turns[..k]) is a strict byte prefix of render(turns[..k+1])
+                let mut prev_q38 =
+                    render_qwen38_multiturn_bytes(&turns[..1], enable_thinking, tools_json);
+                for k in 2..=turns.len() {
+                    let cur =
+                        render_qwen38_multiturn_bytes(&turns[..k], enable_thinking, tools_json);
+                    assert!(
+                        cur.len() > prev_q38.len() && cur.starts_with(&prev_q38),
+                        "Qwen3.8 prefix byte invariance violated at turn k={k} (thinking={enable_thinking}, tools={})",
+                        tools_json.is_some()
+                    );
+                    prev_q38 = cur;
+                }
+            }
+        }
+
+        // Negative guard (TensorFold#6179): stripping `tools` between turns MUST break prefix invariance
+        let with_tools = render_qwen38_multiturn_bytes(&turns[..1], true, Some(tools_spec));
+        let stripped_tools = render_qwen38_multiturn_bytes(&turns[..2], true, None);
+        assert!(
+            !stripped_tools.starts_with(&with_tools),
+            "stripping tools mid-conversation breaks prefix invariance and invalidates StickySlotTable"
+        );
     }
 
     #[test]

@@ -320,4 +320,61 @@ theorem early_token1_preserves_sse_order (k : Nat) (reason : FinishReason) :
   rw [runSseFrom_replicate_deltas]
   rfl
 
+/-! ## 9. OpenAI API `tool_choice` Token-ID Enforcement & Multi-Turn Prefix Invariance (#447) -/
+
+/-- Formal OpenAI `tool_choice` directive covering `none`, `auto`, `required`, and
+    `{"type":"function","function":{"name":"..."}}` (`namedFunction`). -/
+inductive OpenAiToolChoice where
+  | none
+  | auto
+  | required
+  | namedFunction
+  deriving DecidableEq, Repr
+
+/-- Token-ID-level logit admissibility predicate (control-token safe: operates directly on
+    vocabulary token IDs rather than decoded text regexes). -/
+def toolChoiceTokenAllowed (tc : OpenAiToolChoice) (isAllowedOpener : Bool) (isForcedNext : Bool) : Bool :=
+  match tc with
+  | .none => !isAllowedOpener
+  | .auto => true
+  | .required => isAllowedOpener
+  | .namedFunction => isForcedNext
+
+/-- **Theorem (`tool_choice_required_blocks_non_opener`)**:
+    Under `tool_choice: "required"`, any token outside the allowed tool-call opener token ID set
+    is masked to `-inf` (`toolChoiceTokenAllowed .required false _ = false`), so only an allowed
+    tool-call opener token ID can be selected. -/
+theorem tool_choice_required_blocks_non_opener (isForcedNext : Bool) :
+    toolChoiceTokenAllowed .required false isForcedNext = false ∧
+    toolChoiceTokenAllowed .required true isForcedNext = true := by
+  simp [toolChoiceTokenAllowed]
+
+/-- **Theorem (`tool_choice_named_function_forces_exact_prefix`)**:
+    Under `tool_choice: {"type":"function","function":{"name":"..."}}`, every token other than
+    the exact forced prefix token ID is masked to `-inf`, preventing unintended tool invocations. -/
+theorem tool_choice_named_function_forces_exact_prefix (isAllowedOpener : Bool) :
+    toolChoiceTokenAllowed .namedFunction isAllowedOpener false = false ∧
+    toolChoiceTokenAllowed .namedFunction isAllowedOpener true = true := by
+  simp [toolChoiceTokenAllowed]
+
+/-- **Theorem (`tool_choice_auto_zero_ulp_noop`)**:
+    Under `tool_choice: "auto"`, every vocabulary token remains unmasked (`0-ULP` baseline parity). -/
+theorem tool_choice_auto_zero_ulp_noop (isAllowedOpener isForcedNext : Bool) :
+    toolChoiceTokenAllowed .auto isAllowedOpener isForcedNext = true := by
+  rfl
+
+/-- **Theorem (`multiturn_prefix_invariance_guarantees_sticky_reuse`)**:
+    If rendering turn `k + 1` preserves the exact byte/token prefix of turn `1..k`
+    (`prevLen ≤ commonPrefixLen` and `commonPrefixLen ≤ nextLen`), then `StickySlotTable`
+    reuse length satisfies `reuseLen ≥ prevLen` and incremental prefill cost is bounded by
+    `nextLen - prevLen` (zero silent full re-prefill). -/
+theorem multiturn_prefix_invariance_guarantees_sticky_reuse
+    (prevLen commonPrefixLen nextLen : Nat)
+    (hPrefix : prevLen ≤ commonPrefixLen)
+    (hBound : commonPrefixLen ≤ nextLen) :
+    let reuseLen := min commonPrefixLen nextLen
+    prevLen ≤ reuseLen ∧ nextLen - reuseLen ≤ nextLen - prevLen := by
+  dsimp only
+  omega
+
 end LeanSonic.Proofs
