@@ -1,0 +1,374 @@
+/-
+  LeanSonic v2.3.0 — Unified VRAM Admission & Dynamic KV Growth No-OOM Proofs (Issue #464)
+  ========================================================================================
+  Formalizes end-to-end GDDR7 VRAM budgeting across:
+    1. Load-time static admission (`solveVramPlan`): jointly chooses resident expert count `k`,
+       `HostPinned` spill count `L - k`, and `unembed_q8` placement (`Vram` vs `HostPinned`)
+       from actual measured `freeVram` (accounting for display/OS allocations).
+    2. Dynamic non-BasinKV (dense KV) growth (`growKvStep` / `growKvTrace`): models runtime KV
+       expansion with elastic expert demotion (`Vram -> HostPinned`) and deterministic
+       `contextLimitReached` before any CUDA OOM can occur.
+
+  Compile-time formal theorems (0 `sorry`, 0 `native_decide`, 0 custom `axiom`):
+    1. `admitted_plan_never_oom`               — any admitted plan satisfies `totalUsedBytes ≤ freeVram`
+    2. `admitted_plan_layer_conservation`      — `residentLayers + spilledLayers = fp.expertLayers`
+    3. `flist_headroom_preserves_vram_unembed` — full-resident FLIST with headroom keeps `unembed` in VRAM
+    4. `grow_kv_step_preserves_budget`         — every successful KV growth step preserves `usedBytes ≤ budgetBytes`
+    5. `grow_kv_trace_preserves_budget`        — any finite trace of KV growth steps preserves `usedBytes ≤ budgetBytes`
+    6. `grow_kv_step_monotone_layers`          — elastic demotion never increases `residentLayers`
+-/
+import LeanSonic.Axioms
+
+namespace LeanSonic.Proofs.VramAdmission
+
+/-- Canonical minimum VRAM reserve for Qwen3.8 FLIST scratch (`d_w_i8` 1.56 GiB + `d_sh_i32` 100 MiB + KV/working). -/
+def flistQ38VramReserveMiB : Nat := 2560
+
+/-- Canonical baseline driver/allocator safety reserve in MiB. -/
+def defaultVramReserveMiB : Nat := 512
+
+/-- KV cache storage mode for admission budgeting. -/
+inductive KvMode where
+  | denseFp16
+  | denseInt8
+  | basinKv
+deriving DecidableEq, Repr
+
+/-- Placement tier for exact `unembed_q8` LM head. -/
+inductive UnembedTier where
+  | vram
+  | hostPinned
+deriving DecidableEq, Repr
+
+/-- Model & workload VRAM footprint specification (all sizes in bytes). -/
+structure ModelFootprint where
+  fixedWeightsBytes    : Nat
+  expertLayers         : Nat
+  bytesPerExpertLayer  : Nat
+  unembedBytes         : Nat
+  certHeadProxyBytes   : Nat
+  kvBytesPerTokenFp16  : Nat
+  kvBytesPerTokenInt8  : Nat
+  basinKvBytesPerSeq   : Nat
+  peakScratchBytes     : Nat
+  reserveBytes         : Nat
+  isFlist              : Bool
+deriving DecidableEq, Repr
+
+/-- Exact KV cache VRAM bytes required for `(ctx, nSeqs, kvMode)`. -/
+def kvFootprintBytes (fp : ModelFootprint) (ctx nSeqs : Nat) : KvMode → Nat
+  | .denseFp16 => ctx * nSeqs * fp.kvBytesPerTokenFp16
+  | .denseInt8 => ctx * nSeqs * fp.kvBytesPerTokenInt8
+  | .basinKv   => nSeqs * fp.basinKvBytesPerSeq
+
+/-- Exact VRAM bytes consumed by LM head under `UnembedTier`. -/
+def unembedVramBytes (fp : ModelFootprint) : UnembedTier → Nat
+  | .vram       => fp.unembedBytes
+  | .hostPinned => fp.certHeadProxyBytes
+
+/-- Admitted static placement plan returned by `solveVramPlan`. -/
+structure VramPlan where
+  residentLayers : Nat
+  spilledLayers  : Nat
+  unembedTier    : UnembedTier
+  kvMode         : KvMode
+  totalUsedBytes : Nat
+deriving DecidableEq, Repr
+
+/-- Result of static load-time VRAM admission. -/
+inductive AdmissionResult where
+  | admitted (plan : VramPlan)
+  | rejected (minRequiredBytes freeVram : Nat)
+deriving DecidableEq, Repr
+
+/-- Exact VRAM total for a given `(k, tier, kvMode)`. -/
+def planBytes (fp : ModelFootprint) (ctx nSeqs : Nat)
+    (k : Nat) (tier : UnembedTier) (kvMode : KvMode) : Nat :=
+  fp.fixedWeightsBytes
+    + k * fp.bytesPerExpertLayer
+    + unembedVramBytes fp tier
+    + kvFootprintBytes fp ctx nSeqs kvMode
+    + fp.peakScratchBytes
+    + fp.reserveBytes
+
+/-- Compute maximum resident expert layers fitting in `avail` bytes. -/
+def maxFitLayers (expertLayers bytesPerLayer avail : Nat) : Nat :=
+  if bytesPerLayer == 0 then
+    expertLayers
+  else
+    Nat.min expertLayers (avail / bytesPerLayer)
+
+/-- Helper lemma: `maxFitLayers L b avail * b ≤ avail`. -/
+theorem maxFitLayers_mul_le (L b avail : Nat) :
+    maxFitLayers L b avail * b ≤ avail := by
+  unfold maxFitLayers
+  by_cases hb : b = 0
+  · subst hb; simp
+  · have hbeq : (b == 0) = false := beq_false_of_ne hb
+    rw [hbeq]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    have hmin : Nat.min L (avail / b) ≤ avail / b := Nat.min_le_right L (avail / b)
+    have hmul : Nat.min L (avail / b) * b ≤ (avail / b) * b := Nat.mul_le_mul_right b hmin
+    have hdiv : (avail / b) * b ≤ avail := by
+      rw [Nat.mul_comm]
+      exact Nat.mul_div_le avail b
+    exact Nat.le_trans hmul hdiv
+
+/-- Helper lemma: `maxFitLayers L b avail ≤ L`. -/
+theorem maxFitLayers_le (L b avail : Nat) :
+    maxFitLayers L b avail ≤ L := by
+  unfold maxFitLayers
+  by_cases hb : b = 0
+  · subst hb; simp
+  · have hbeq : (b == 0) = false := beq_false_of_ne hb
+    rw [hbeq]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    exact Nat.min_le_left L (avail / b)
+
+/-- Fallback LM-head tier when full VRAM residency does not fit. -/
+def fallbackUnembedTier (fp : ModelFootprint) : UnembedTier :=
+  if !fp.isFlist && fp.certHeadProxyBytes < fp.unembedBytes then
+    .hostPinned
+  else
+    .vram
+
+/-- Base non-expert VRAM footprint for a given LM-head tier. -/
+def baseWithTier (fp : ModelFootprint) (ctx nSeqs : Nat)
+    (tier : UnembedTier) (kvMode : KvMode) : Nat :=
+  fp.fixedWeightsBytes
+    + kvFootprintBytes fp ctx nSeqs kvMode
+    + fp.peakScratchBytes
+    + fp.reserveBytes
+    + unembedVramBytes fp tier
+
+/-- Unified load-time VRAM admission solver.
+    1. If all `expertLayers` + VRAM `unembed` fit in `freeVram`, admit full residency with VRAM `unembed`
+       (never demoting `unembed` on FLIST 16GB when headroom exists!).
+    2. Otherwise, choose `unembedTier`: non-FLIST models with `certHeadProxyBytes < unembedBytes`
+       demote `unembed` to `HostPinned` to maximize resident expert layers; FLIST keeps `unembed` in VRAM
+       whenever base + VRAM `unembed` fits.
+    3. Compute `k = maxFitLayers` so `planBytes ≤ freeVram`, or reject deterministically before CUDA OOM. -/
+def solveVramPlan (freeVram : Nat) (fp : ModelFootprint)
+    (ctx nSeqs : Nat) (kvMode : KvMode) : AdmissionResult :=
+  let fullVramUnembed := planBytes fp ctx nSeqs fp.expertLayers .vram kvMode
+  if fullVramUnembed ≤ freeVram then
+    .admitted
+      { residentLayers := fp.expertLayers
+      , spilledLayers := 0
+      , unembedTier := .vram
+      , kvMode := kvMode
+      , totalUsedBytes := fullVramUnembed }
+  else
+    let tier := fallbackUnembedTier fp
+    let base := baseWithTier fp ctx nSeqs tier kvMode
+    if base ≤ freeVram then
+      let avail := freeVram - base
+      let k := maxFitLayers fp.expertLayers fp.bytesPerExpertLayer avail
+      .admitted
+        { residentLayers := k
+        , spilledLayers := fp.expertLayers - k
+        , unembedTier := tier
+        , kvMode := kvMode
+        , totalUsedBytes := planBytes fp ctx nSeqs k tier kvMode }
+    else
+      .rejected base freeVram
+
+/-- **Theorem 1 (`admitted_plan_never_oom`)**:
+    Whenever `solveVramPlan` admits a plan, its peak VRAM usage (including fixed weights,
+    resident experts, LM head, KV cache, peak scratch, and reserve) never exceeds `freeVram`. -/
+theorem admitted_plan_never_oom
+    (freeVram : Nat) (fp : ModelFootprint) (ctx nSeqs : Nat) (kvMode : KvMode)
+    (plan : VramPlan)
+    (hAdmit : solveVramPlan freeVram fp ctx nSeqs kvMode = .admitted plan) :
+    plan.totalUsedBytes ≤ freeVram := by
+  unfold solveVramPlan at hAdmit
+  dsimp only at hAdmit
+  by_cases hFull : planBytes fp ctx nSeqs fp.expertLayers .vram kvMode ≤ freeVram
+  · simp only [hFull, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
+    subst hAdmit
+    exact hFull
+  · simp only [hFull, ↓reduceIte] at hAdmit
+    by_cases hBase : baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode ≤ freeVram
+    · simp only [hBase, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
+      subst hAdmit
+      dsimp only [planBytes]
+      have hfit := maxFitLayers_mul_le fp.expertLayers fp.bytesPerExpertLayer
+        (freeVram - baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode)
+      unfold baseWithTier at *
+      omega
+    · simp only [hBase, ↓reduceIte, reduceCtorEq] at hAdmit
+
+/-- **Theorem 2 (`admitted_plan_layer_conservation`)**:
+    Every admitted plan accounts for all `fp.expertLayers` exactly (`resident + spilled = total`). -/
+theorem admitted_plan_layer_conservation
+    (freeVram : Nat) (fp : ModelFootprint) (ctx nSeqs : Nat) (kvMode : KvMode)
+    (plan : VramPlan)
+    (hAdmit : solveVramPlan freeVram fp ctx nSeqs kvMode = .admitted plan) :
+    plan.residentLayers + plan.spilledLayers = fp.expertLayers := by
+  unfold solveVramPlan at hAdmit
+  dsimp only at hAdmit
+  by_cases hFull : planBytes fp ctx nSeqs fp.expertLayers .vram kvMode ≤ freeVram
+  · simp only [hFull, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
+    subst hAdmit
+    simp
+  · simp only [hFull, ↓reduceIte] at hAdmit
+    by_cases hBase : baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode ≤ freeVram
+    · simp only [hBase, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
+      subst hAdmit
+      dsimp only
+      have hle := maxFitLayers_le fp.expertLayers fp.bytesPerExpertLayer
+        (freeVram - baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode)
+      omega
+    · simp only [hBase, ↓reduceIte, reduceCtorEq] at hAdmit
+
+/-- **Theorem 3 (`flist_headroom_preserves_vram_unembed`)**:
+    Whenever full expert residency + VRAM `unembed` fits within `freeVram` (e.g., FLIST 16GB
+    at ~12.7 GiB on a 15.47 GiB card), `solveVramPlan` strictly preserves `unembedTier = .vram`
+    and `residentLayers = fp.expertLayers` (`0` spilled). -/
+theorem flist_headroom_preserves_vram_unembed
+    (freeVram : Nat) (fp : ModelFootprint) (ctx nSeqs : Nat) (kvMode : KvMode)
+    (hFits : planBytes fp ctx nSeqs fp.expertLayers .vram kvMode ≤ freeVram) :
+    solveVramPlan freeVram fp ctx nSeqs kvMode =
+      .admitted
+        { residentLayers := fp.expertLayers
+        , spilledLayers := 0
+        , unembedTier := .vram
+        , kvMode := kvMode
+        , totalUsedBytes := planBytes fp ctx nSeqs fp.expertLayers .vram kvMode } := by
+  unfold solveVramPlan
+  dsimp only
+  simp [hFits]
+
+-- ============================================================================
+-- Dynamic Non-BasinKV Growth State Machine & No-Runtime-OOM Induction Theorem
+-- ============================================================================
+
+/-- Runtime VRAM ledger state for dynamic dense (non-BasinKV) KV cache growth. -/
+structure VramState where
+  residentLayers      : Nat
+  kvCapTokens         : Nat
+  baseUsedBytes       : Nat  -- fixed weights + unembed + scratch + reserve
+  bytesPerExpertLayer : Nat
+  kvBytesPerToken     : Nat
+  budgetBytes         : Nat
+deriving DecidableEq, Repr
+
+/-- Exact VRAM currently committed in `s`. -/
+def VramState.usedBytes (s : VramState) : Nat :=
+  s.baseUsedBytes
+    + s.residentLayers * s.bytesPerExpertLayer
+    + s.kvCapTokens * s.kvBytesPerToken
+
+/-- Core safety invariant: committed VRAM never exceeds `budgetBytes`. -/
+def withinBudget (s : VramState) : Prop :=
+  s.usedBytes ≤ s.budgetBytes
+
+/-- Outcome of requesting `deltaTokens` of dense KV cache growth. -/
+inductive GrowResult where
+  | ok (next : VramState) (demotedLayers : Nat)
+  | contextLimitReached (maxSafeCtx : Nat)
+deriving DecidableEq, Repr
+
+/-- Ceiling division `ceil(a / b)` (returns `0` when `b = 0`). -/
+def ceilDiv (a b : Nat) : Nat :=
+  if b == 0 then 0 else (a + b - 1) / b
+
+/-- Deterministic dynamic KV growth transition with elastic expert demotion (`Vram -> HostPinned`).
+    Never emits an out-of-budget state; returns `contextLimitReached` before any CUDA OOM. -/
+def growKvStep (s : VramState) (deltaTokens : Nat) : GrowResult :=
+  let deltaBytes := deltaTokens * s.kvBytesPerToken
+  if s.usedBytes + deltaBytes ≤ s.budgetBytes then
+    .ok { s with kvCapTokens := s.kvCapTokens + deltaTokens } 0
+  else
+    let deficit := (s.usedBytes + deltaBytes) - s.budgetBytes
+    let needDemote := ceilDiv deficit s.bytesPerExpertLayer
+    if s.bytesPerExpertLayer > 0 && needDemote ≤ s.residentLayers then
+      let next : VramState :=
+        { s with
+          residentLayers := s.residentLayers - needDemote
+          kvCapTokens := s.kvCapTokens + deltaTokens }
+      if next.usedBytes ≤ s.budgetBytes then
+        .ok next needDemote
+      else
+        .contextLimitReached s.kvCapTokens
+    else
+      .contextLimitReached s.kvCapTokens
+
+/-- Execute a finite sequence of KV growth requests; stops cleanly on `contextLimitReached`. -/
+def growKvTrace : List Nat → VramState → VramState
+  | [], s => s
+  | d :: ds, s =>
+    match growKvStep s d with
+    | .ok s' _ => growKvTrace ds s'
+    | .contextLimitReached _ => s
+
+/-- **Theorem 4 (`grow_kv_step_preserves_budget`)**:
+    Any successful dynamic KV growth step (with or without elastic expert demotion)
+    strictly preserves `withinBudget`. -/
+theorem grow_kv_step_preserves_budget
+    (s s' : VramState) (delta demoted : Nat)
+    (_hBud : withinBudget s)
+    (hStep : growKvStep s delta = .ok s' demoted) :
+    withinBudget s' := by
+  unfold growKvStep at hStep
+  dsimp only at hStep
+  split at hStep
+  · rename_i hFit
+    injection hStep with hEq _
+    subst hEq
+    unfold withinBudget VramState.usedBytes at *
+    dsimp only at *
+    have hDist : (s.kvCapTokens + delta) * s.kvBytesPerToken =
+        s.kvCapTokens * s.kvBytesPerToken + delta * s.kvBytesPerToken :=
+      Nat.add_mul s.kvCapTokens delta s.kvBytesPerToken
+    omega
+  · split at hStep
+    · split at hStep
+      · rename_i _ _ hNext
+        injection hStep with hEq _
+        subst hEq
+        exact hNext
+      · cases hStep
+    · cases hStep
+
+/-- **Theorem 5 (`grow_kv_trace_preserves_budget` — No-Runtime-OOM Theorem)**:
+    Starting from any admitted state satisfying `withinBudget s`, ANY finite sequence of
+    dynamic dense KV growth requests preserves `withinBudget` by induction. -/
+theorem grow_kv_trace_preserves_budget
+    (deltas : List Nat) (s : VramState)
+    (hBud : withinBudget s) :
+    withinBudget (growKvTrace deltas s) := by
+  induction deltas generalizing s with
+  | nil => exact hBud
+  | cons d rest ih =>
+    simp only [growKvTrace]
+    cases h : growKvStep s d with
+    | ok s' demoted =>
+      exact ih s' (grow_kv_step_preserves_budget s s' d demoted hBud h)
+    | contextLimitReached _ =>
+      exact hBud
+
+/-- **Theorem 6 (`grow_kv_step_monotone_layers`)**:
+    Elastic demotion never increases `residentLayers` and advances `kvCapTokens` by exactly `delta`. -/
+theorem grow_kv_step_monotone_layers
+    (s s' : VramState) (delta demoted : Nat)
+    (hStep : growKvStep s delta = .ok s' demoted) :
+    s'.residentLayers + demoted = s.residentLayers ∧
+    s'.kvCapTokens = s.kvCapTokens + delta := by
+  unfold growKvStep at hStep
+  dsimp only at hStep
+  split at hStep
+  · injection hStep with hEq hDem
+    subst hEq; subst hDem
+    simp
+  · split at hStep
+    · rename_i _ hCond
+      split at hStep
+      · injection hStep with hEq hDem
+        subst hEq; subst hDem
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+        exact ⟨Nat.sub_add_cancel hCond.2, rfl⟩
+      · cases hStep
+    · cases hStep
+
+end LeanSonic.Proofs.VramAdmission
