@@ -24,4 +24,5 @@ import LeanSonic.Proofs.ElasticSlotBorrow
 import LeanSonic.Proofs.EngramPrefetch
 import LeanSonic.Proofs.BasinKv
 import LeanSonic.Proofs.Qwen38LoopedAdapter
+import LeanSonic.Proofs.MemT
 import LeanSonic.ConfigSchema

@@ -40,6 +40,8 @@ Every parameter node in `config.json` uses the canonical 4-field Self-Documented
 | `model.loop_passes` | Looped Adapter pass policy (1 = 48L 0-ULP bypass, 2 = 64L looped, auto = 2 in thinking / 1 direct) | `"1" \| "2" \| "auto"` | `"auto"` | `--loop-passes` | `LEANSONIC_LOOP_PASSES` |
 | `memory.kv_cache` | KV cache storage precision (auto selects optimal format per architecture) | `"auto" \| "fp16" \| "int8" \| "nvfp4"` | `"auto"` | `--kv` | `LEANSONIC_KV` |
 | `memory.sparse_kv` | Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context | `true \| false` | `false` | `--sparse-kv` | `LEANSONIC_SPARSE_KV` |
+| `memory.memt_sidecar` | Optional path to MemT persistent external memory sidecar weights (.safetensors) | `non-empty filesystem path \| null` | `null` | `--memt-sidecar` | `LEANSONIC_MEMT_SIDECAR` |
+| `memory.memt_state` | Optional path to portable 12.58 MB MemT memory_state.safetensors file | `non-empty filesystem path \| null` | `null` | `--memt-state` | `LEANSONIC_MEMT_STATE` |
 | `memory.sparse_kv_window` | GPU working-set window size W (tokens) when sparse_kv is enabled | `256 to 65536` | `2048` | `--sparse-kv-w` | `LEANSONIC_SPARSE_KV_W` |
 | `memory.sparse_kv_host_format` | Host-RAM KV compression format for BasinKV offload | `"wht4" \| "i8"` | `"wht4"` | `--sparse-kv-format` | `LEANSONIC_SPARSE_KV_HOST_FORMAT` |
 | `memory.gpu_scales` | Expert scale plane layout on GPU (packed saves ~398 MB VRAM on Inkling-2) | `"packed" \| "raw"` | `"packed"` | `--gpu-scales` | `LEANSONIC_GPU_SCALES` |

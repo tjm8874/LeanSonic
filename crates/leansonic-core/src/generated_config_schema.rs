@@ -125,6 +125,27 @@ pub const CONFIG_SCHEMA: &[ConfigParamMeta] = &[
     },
     ConfigParamMeta {
         group: "memory",
+        name: "memt_sidecar",
+        description:
+            "Optional path to MemT persistent external memory sidecar weights (.safetensors)",
+        range_desc: "non-empty filesystem path | null",
+        domain: ConfigDomain::OptPath,
+        default_val: ConfigDefault::Null,
+        cli_flag: "--memt-sidecar",
+        legacy_env_var: "LEANSONIC_MEMT_SIDECAR",
+    },
+    ConfigParamMeta {
+        group: "memory",
+        name: "memt_state",
+        description: "Optional path to portable 12.58 MB MemT memory_state.safetensors file",
+        range_desc: "non-empty filesystem path | null",
+        domain: ConfigDomain::OptPath,
+        default_val: ConfigDefault::Null,
+        cli_flag: "--memt-state",
+        legacy_env_var: "LEANSONIC_MEMT_STATE",
+    },
+    ConfigParamMeta {
+        group: "memory",
         name: "sparse_kv_window",
         description: "GPU working-set window size W (tokens) when sparse_kv is enabled",
         range_desc: "256 to 65536",

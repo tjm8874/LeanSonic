@@ -24,6 +24,7 @@ use crate::inkling2_dflash2::{
     find_dflash2, load_dflash2_kernels, Dflash2DrafterGpu, Dflash2KernelFns,
 };
 use crate::inkling2_flist::{FlistExpertMatrixGpu, FlistRuntime};
+use crate::inkling2_memt::{memt_slot_for_engine_slot, Inkling2MemTSidecarGpu, MemTMode};
 use crate::inkling2_mtp::{
     spec_copy_match, ContextCopyIndex, DsparkDrafterGpu, MtpKernelFns, SuffixDrafter,
 };
@@ -1579,6 +1580,8 @@ pub struct Inkling2GpuEngine {
     pub enable_cuda_graph: bool,
     /// Optional Per-Expert Hessian-LDLQ-H calibration capture buffer (`None` during normal inference).
     pub moe_calib_capture: std::cell::RefCell<Option<crate::flist_quant::FlistCalibData>>,
+    /// Optional Native MIT MemT Persistent Memory Sidecar (`#258`, `None` => `0-ULP` bypass).
+    pub memt: Option<Inkling2MemTSidecarGpu>,
 }
 
 unsafe impl Send for Inkling2GpuEngine {}
@@ -3729,6 +3732,7 @@ impl Inkling2GpuEngine {
             logits_dirty: std::cell::Cell::new(false),
             enable_cuda_graph,
             moe_calib_capture: std::cell::RefCell::new(None),
+            memt: None,
         };
 
         // Scales, dense weights, KV, drafting state and scratch are already allocated.
@@ -4803,6 +4807,178 @@ impl Inkling2GpuEngine {
         })
     }
 
+    /// Attach a Native MIT MemT Persistent Memory Sidecar (`inkling2-memt-*.safetensors`)
+    /// and optionally load a portable `12.58 MB` `memory_state.safetensors` (`#258`, `v2.2.0`).
+    pub fn attach_memt(
+        &mut self,
+        sidecar_path: &Path,
+        state_path: Option<&Path>,
+    ) -> Result<(), String> {
+        self.ctx.bind_current()?;
+        self.ctx.sync_compute()?;
+        let mut sidecar = Inkling2MemTSidecarGpu::load(&self.ctx, sidecar_path)?;
+        if let Some(sp) = state_path {
+            if sp.exists() {
+                sidecar.load_state_file(sp)?;
+                sidecar.mode = MemTMode::Read;
+            }
+        }
+        self.memt = Some(sidecar);
+        // Invalidate any captured decode CUDA graphs so they recapture with MemT active.
+        self.decode_graph = None;
+        self.decode_graph_short = None;
+        self.prefill_graph = None;
+        Ok(())
+    }
+
+    /// Zero all 8 persistent MemT states (`12.58 MB`) and disable readout until next commit/load.
+    pub fn memt_reset(&mut self) -> Result<(), String> {
+        self.ctx.bind_current()?;
+        if let Some(memt) = self.memt.as_mut() {
+            memt.reset_state()?;
+            memt.mode = MemTMode::Off;
+            self.decode_graph = None;
+            self.decode_graph_short = None;
+            self.prefill_graph = None;
+        }
+        Ok(())
+    }
+
+    /// Load a portable `memory_state.safetensors` into the attached MemT sidecar and enable Read mode.
+    pub fn memt_load_state(&mut self, path: &Path) -> Result<(), String> {
+        self.ctx.bind_current()?;
+        let memt = self
+            .memt
+            .as_mut()
+            .ok_or_else(|| "MemT sidecar is not attached".to_string())?;
+        memt.load_state_file(path)?;
+        memt.mode = MemTMode::Read;
+        self.decode_graph = None;
+        self.decode_graph_short = None;
+        self.prefill_graph = None;
+        Ok(())
+    }
+
+    /// Save the current MemT persistent memory state to `memory_state.safetensors` (`12.58 MB`).
+    pub fn memt_save_state(&self, path: &Path) -> Result<(), String> {
+        self.ctx.bind_current()?;
+        let memt = self
+            .memt
+            .as_ref()
+            .ok_or_else(|| "MemT sidecar is not attached".to_string())?;
+        memt.save_state_file(path)
+    }
+
+    /// Enable or disable MemT readout (`Read` vs `Off`) without losing stored state.
+    pub fn memt_set_read_enabled(&mut self, enabled: bool) {
+        if let Some(memt) = self.memt.as_mut() {
+            let next_mode = if enabled && memt.has_state {
+                MemTMode::Read
+            } else {
+                MemTMode::Off
+            };
+            if memt.mode != next_mode {
+                memt.mode = next_mode;
+                self.decode_graph = None;
+                self.decode_graph_short = None;
+                self.prefill_graph = None;
+            }
+        }
+    }
+
+    /// Commit `tokens` into all 8 MemT persistent memory states using `sleep_passes` (>= 1;
+    /// `2` = 2-pass Sleep Consolidation: Pass 0 `Commit`, Pass 1..K-1 `CommitRead`), then
+    /// clear KV cache (`reset()`) and switch to `MemTMode::Read` for pure Zero-History recall.
+    pub fn memt_commit_tokens(
+        &mut self,
+        tokens: &[u32],
+        sleep_passes: usize,
+        reset_first: bool,
+        max_decay: f32,
+        max_head_norm: f32,
+    ) -> Result<(), String> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        self.ctx.bind_current()?;
+        {
+            let memt = self
+                .memt
+                .as_mut()
+                .ok_or_else(|| "MemT sidecar is not attached".to_string())?;
+            if reset_first {
+                memt.reset_state()?;
+            }
+            memt.max_decay = max_decay;
+            memt.max_head_norm = max_head_norm;
+        }
+        self.decode_graph = None;
+        self.decode_graph_short = None;
+        self.prefill_graph = None;
+
+        let passes = sleep_passes.max(1);
+        for p in 0..passes {
+            if let Some(memt) = self.memt.as_mut() {
+                if p == 0 {
+                    memt.mode = MemTMode::Commit;
+                } else {
+                    memt.has_state = true;
+                    memt.mode = MemTMode::CommitRead;
+                }
+            }
+            self.reset()?;
+            let _ = self.prefill_tokens(tokens)?;
+            self.ctx.sync_compute()?;
+        }
+
+        if let Some(memt) = self.memt.as_mut() {
+            memt.has_state = true;
+            memt.mode = MemTMode::Read;
+            memt.max_decay = 1.0;
+            memt.max_head_norm = 0.0;
+        }
+        self.reset()?;
+        self.decode_graph = None;
+        self.decode_graph_short = None;
+        self.prefill_graph = None;
+        Ok(())
+    }
+
+    /// Stage-1 Neural Write-Gate probe (`wg_max, wg_mean`) over `tokens[pre_len..pre_len+txt_len]`
+    /// with zero delta-rule state mutation. Clears KV cache afterward.
+    pub fn memt_probe_write_gate(
+        &mut self,
+        tokens: &[u32],
+        pre_len: usize,
+        txt_len: usize,
+    ) -> Result<(f32, f32), String> {
+        if tokens.is_empty() {
+            return Ok((0.0, 0.0));
+        }
+        self.ctx.bind_current()?;
+        let prev_mode = self
+            .memt
+            .as_ref()
+            .ok_or_else(|| "MemT sidecar is not attached".to_string())?
+            .mode;
+        if let Some(memt) = self.memt.as_mut() {
+            memt.mode = MemTMode::ProbeWg;
+            memt.ensure_scratch(tokens.len())?;
+        }
+        self.reset()?;
+        let _ = self.prefill_tokens(tokens)?;
+        let scores = self
+            .memt
+            .as_ref()
+            .unwrap()
+            .read_wg_scores(tokens.len(), pre_len, txt_len)?;
+        if let Some(memt) = self.memt.as_mut() {
+            memt.mode = prev_mode;
+        }
+        self.reset()?;
+        Ok(scores)
+    }
+
     pub fn reset(&mut self) -> Result<(), String> {
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;
@@ -5668,6 +5844,7 @@ impl Inkling2GpuEngine {
         b_len: usize,
         ms_seq: Option<(u64, u64)>,
         use_q8_16_2t: bool,
+        memt_read_active: bool,
     ) -> Result<(), String> {
         let mut pqrgs = qrgs_ptr;
         let mut qstride = qrgs_stride;
@@ -5936,7 +6113,7 @@ impl Inkling2GpuEngine {
             )?;
         }
         let mut gi = g_split as i32;
-        if use_q8_16_2t {
+        if use_q8_16_2t || memt_read_active {
             let mut pout = attn_out_ptr;
             let mut comb_args: [*mut c_void; 6] = [
                 (&mut pml as *mut _) as *mut c_void,
@@ -5953,14 +6130,26 @@ impl Inkling2GpuEngine {
                 128,
                 &mut comb_args,
             )?;
-            return self.enqueue_quant_q8_16_2t_b(
-                stream,
-                attn_out_ptr,
-                out_q8_ptr,
-                out_sc64_ptr,
-                3072,
-                b_len,
-            );
+            if memt_read_active {
+                self.memt
+                    .as_ref()
+                    .unwrap()
+                    .add_readout_to_attn_out(stream, attn_out_ptr, b_len)?;
+            }
+            if use_q8_16_2t {
+                return self.enqueue_quant_q8_16_2t_b(
+                    stream,
+                    attn_out_ptr,
+                    out_q8_ptr,
+                    out_sc64_ptr,
+                    3072,
+                    b_len,
+                );
+            } else if b_len == 1 {
+                return self.enqueue_quant_q8_64(stream, attn_out_ptr, 3072);
+            } else {
+                return self.enqueue_quant_q8_64_b(stream, attn_out_ptr, 3072, b_len);
+            }
         }
         if let Some(f_comb_dyn) = self.fns.gqa_attn_combine_q8_dyn {
             let mut pq8 = out_q8_ptr;
@@ -6198,11 +6387,15 @@ impl Inkling2GpuEngine {
         let norm_count: u32 = if distinct_k_v { 3 } else { 1 };
 
         // 1–3. Attention inputs `[xq, xk, xv]` + optional Loop Controller + `RMSNorm + Q8_64 / Q8_16_2T Quant`!
+        let memt_active_visit =
+            l.global && self.memt.as_ref().is_some_and(|m| m.mode != MemTMode::Off);
         let use_attn_q8_16 = self.attn_q8_16 && l.wo_q8.q16.is_some();
         if !has_msgs {
             if let Some(ref aq) = l.attn_query {
                 let n_q: u32 = if l.global { 3 } else { 1 };
-                let fused_dm_fn = if use_attn_q8_16 {
+                let fused_dm_fn = if memt_active_visit {
+                    None
+                } else if use_attn_q8_16 {
                     self.fns.depth_mix_rmsnorm_quant_q8_16_2t_b
                 } else {
                     self.fns.depth_mix_rmsnorm_quant_q8_64_b
@@ -6360,6 +6553,29 @@ impl Inkling2GpuEngine {
                 )?;
             }
         }
+
+        // Optional MemT Persistent Memory pre-attention hook (8 Global Attention visits only;
+        // 0-ULP no-op when `self.memt` is `None` or `MemTMode::Off`).
+        let memt_read_active = if l.global {
+            if let (Some(memt), Some(m_idx)) =
+                (self.memt.as_ref(), memt_slot_for_engine_slot(slot_idx))
+            {
+                if memt.mode != MemTMode::Off {
+                    memt.run_pre_attention(
+                        stream,
+                        m_idx,
+                        self.d_inputs.ptr,
+                        l.norms_packed.ptr,
+                        1,
+                    )?;
+                }
+                memt.reads_active()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         let k_raw_ptr: CUdeviceptr;
         let v_raw_ptr: CUdeviceptr;
@@ -6679,7 +6895,9 @@ impl Inkling2GpuEngine {
             self.attn_split_g_decode
         };
         if g_dec == 0 {
-            let q8_opt = if use_attn_q8_16 {
+            let q8_opt = if memt_read_active {
+                None
+            } else if use_attn_q8_16 {
                 if self.g1_attn {
                     self.fns.gqa_attn_g1_q8_16_2t_decode.map(|f| (f, 8u32))
                 } else {
@@ -6745,6 +6963,13 @@ impl Inkling2GpuEngine {
                     (&mut pout as *mut _) as *mut c_void,
                 ];
                 self.launch(stream, self.fns.gqa_rel_sink_attn, (24, 1), 256, &mut args)?;
+                if memt_read_active {
+                    self.memt.as_ref().unwrap().add_readout_to_attn_out(
+                        stream,
+                        self.d_attn_out.ptr,
+                        1,
+                    )?;
+                }
                 if use_attn_q8_16 {
                     self.enqueue_quant_q8_16_2t_b(
                         stream,
@@ -6775,6 +7000,7 @@ impl Inkling2GpuEngine {
                 1,
                 None,
                 use_attn_q8_16,
+                memt_read_active,
             )?;
         }
 
@@ -8091,6 +8317,9 @@ impl Inkling2GpuEngine {
         }
 
         self.ensure_prefill_capacity(tokens.len())?;
+        if let Some(memt) = self.memt.as_mut() {
+            memt.ensure_scratch(self.prefill.capacity)?;
+        }
 
         unsafe {
             check_cu(
@@ -10036,6 +10265,8 @@ impl Inkling2GpuEngine {
         };
 
         // 1–3. Batched Attention inputs `[xq, xk, xv]` + optional Loop Controller + `RMSNorm + Q8_64 / Q8_16_2T`!
+        let memt_active_visit =
+            l.global && self.memt.as_ref().is_some_and(|m| m.mode != MemTMode::Off);
         let use_attn_q8_16 = self.attn_q8_16
             && l.wo_q8.q16.is_some()
             && self.ms_rows.get() == 0
@@ -10043,7 +10274,9 @@ impl Inkling2GpuEngine {
         if !has_msgs {
             if let Some(ref aq) = l.attn_query {
                 let n_q: u32 = if l.global { 3 } else { 1 };
-                let fused_dm_fn = if use_attn_q8_16 {
+                let fused_dm_fn = if memt_active_visit {
+                    None
+                } else if use_attn_q8_16 {
                     self.fns.depth_mix_rmsnorm_quant_q8_16_2t_b
                 } else {
                     self.fns.depth_mix_rmsnorm_quant_q8_64_b
@@ -10278,6 +10511,29 @@ impl Inkling2GpuEngine {
                 )?;
             }
         }
+
+        // Optional MemT Persistent Memory pre-attention hook (8 Global Attention visits only;
+        // 0-ULP no-op when `self.memt` is `None` or `MemTMode::Off`).
+        let memt_read_active = if l.global {
+            if let (Some(memt), Some(m_idx)) =
+                (self.memt.as_ref(), memt_slot_for_engine_slot(slot_idx))
+            {
+                if memt.mode != MemTMode::Off {
+                    memt.run_pre_attention(
+                        stream,
+                        m_idx,
+                        self.prefill.layer_workspace.attn_x_in,
+                        l.norms_packed.ptr,
+                        b_len,
+                    )?;
+                }
+                memt.reads_active()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         let k_raw_ptr: CUdeviceptr;
         let k_in_stride: i32;
@@ -10709,7 +10965,7 @@ impl Inkling2GpuEngine {
             self.basin_kv_prefill_append_slot(stream, slot_idx, st, b_len)?;
         }
         let mut attn_done = false;
-        if !record_seq && self.tc_attn && self.tc_rows(b_len) {
+        if !memt_read_active && !record_seq && self.tc_attn && self.tc_rows(b_len) {
             let total_kv = if l.global {
                 if let Some(ref bkv) = self.basin_kv {
                     bkv.borrow().global_eff_pos[self.cur_seq] + b_len
@@ -10917,7 +11173,9 @@ impl Inkling2GpuEngine {
                 attn_done = true;
             }
         }
-        let g_batch = if self.ms_rows.get() == 0 && b_len <= MAX_SPEC_TOKENS {
+        let g_batch = if memt_read_active {
+            0
+        } else if self.ms_rows.get() == 0 && b_len <= MAX_SPEC_TOKENS {
             if record_seq
                 && self.has_short_decode_regime()
                 && self.host_pos + b_len <= SHORT_UNSPLIT_CTX
@@ -10933,7 +11191,9 @@ impl Inkling2GpuEngine {
         };
         if !attn_done && g_batch == 0 {
             // Small speculative verification batches match the active decode attention path (`spec 0 == spec K`).
-            let q8_opt = if use_attn_q8_16 {
+            let q8_opt = if memt_read_active {
+                None
+            } else if use_attn_q8_16 {
                 if self.g1_attn {
                     self.fns.gqa_attn_g1_q8_16_2t_decode.map(|f| (f, 8u32))
                 } else {
@@ -11008,6 +11268,13 @@ impl Inkling2GpuEngine {
                     256,
                     &mut args,
                 )?;
+                if memt_read_active {
+                    self.memt.as_ref().unwrap().add_readout_to_attn_out(
+                        stream,
+                        self.prefill.layer_workspace.attn_out,
+                        b_len,
+                    )?;
+                }
                 if use_attn_q8_16 {
                     self.enqueue_quant_q8_16_2t_b(
                         stream,
@@ -11049,6 +11316,7 @@ impl Inkling2GpuEngine {
                 b_len,
                 (self.ms_rows.get() != 0).then_some((st.seq_kv_bytes, st.seq_scale_bytes)),
                 use_attn_q8_16,
+                memt_read_active,
             )?;
         }
 
