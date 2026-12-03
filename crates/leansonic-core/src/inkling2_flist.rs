@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUfunction, CUmodule, CUstream, CudaContextHandle,
-    DeviceBuf,
+    DeviceBuf, PinnedHostBuf,
 };
 use crate::flist_quant::{build_flist_gauss_i8_lut, FLIST_BLOCK};
 use crate::safetensors::{MappedSafeTensors, ShardedSafeTensors};
@@ -132,13 +132,68 @@ pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, Str
     })
 }
 
-/// Device-resident FLIST MoE expert matrix (`w13` or `w2`) for one layer (`128` experts).
+enum FlistBufBacking {
+    Vram(DeviceBuf),
+    #[allow(dead_code)]
+    HostPinned(PinnedHostBuf),
+}
+
+/// GPU-addressable buffer for FLIST expert tensors (either GDDR7 VRAM or zero-copy `DEVICEMAP`
+/// pinned host RAM for automatic spill on 24–32 GB GPUs, #453).
+pub struct FlistBuf {
+    pub ptr: u64,
+    _backing: FlistBufBacking,
+}
+
+impl FlistBuf {
+    pub fn from_host_vram(ctx: &Arc<CudaContextHandle>, data: &[u8]) -> Result<Self, String> {
+        let buf = DeviceBuf::from_host_bytes(ctx, data)?;
+        Ok(Self {
+            ptr: buf.ptr,
+            _backing: FlistBufBacking::Vram(buf),
+        })
+    }
+
+    pub fn from_host_pinned(ctx: &Arc<CudaContextHandle>, data: &[u8]) -> Result<Self, String> {
+        let buf = PinnedHostBuf::alloc_uninit(ctx, data.len())?;
+        if !data.is_empty() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), buf.host_ptr, data.len());
+            }
+        }
+        Ok(Self {
+            ptr: buf.dev_ptr,
+            _backing: FlistBufBacking::HostPinned(buf),
+        })
+    }
+
+    pub fn from_host_with_tier(
+        ctx: &Arc<CudaContextHandle>,
+        data: &[u8],
+        host_pinned: bool,
+    ) -> Result<Self, String> {
+        if host_pinned {
+            Self::from_host_pinned(ctx, data)
+        } else {
+            Self::from_host_vram(ctx, data)
+        }
+    }
+
+    pub fn vram_bytes(&self) -> usize {
+        match &self._backing {
+            FlistBufBacking::Vram(b) => b.byte_len,
+            FlistBufBacking::HostPinned(_) => 0,
+        }
+    }
+}
+
+/// GPU-addressable FLIST MoE expert matrix (`w13` or `w2`) for one layer (`128`/`512` experts).
 pub struct FlistExpertMatrixGpu {
-    pub codes: DeviceBuf,
-    pub shifts: DeviceBuf,
-    pub scales: DeviceBuf,
-    pub half_bpw: DeviceBuf,
-    pub offsets: DeviceBuf,
+    pub codes: FlistBuf,
+    pub shifts: FlistBuf,
+    pub scales: FlistBuf,
+    pub half_bpw: FlistBuf,
+    pub offsets: FlistBuf,
     pub rows: usize,
     pub cols: usize,
     pub n_exp: usize,
@@ -158,6 +213,18 @@ impl FlistExpertMatrixGpu {
         st.get(&format!("{full_name}.flist_v1.codes")).is_some()
     }
 
+    /// Returns the total byte footprint of `full_name.flist_v1.{codes,shifts,scales,half_bpw,offsets}`.
+    pub fn sharded_byte_len(st: &ShardedSafeTensors, full_name: &str) -> Result<usize, String> {
+        let mut total = 0usize;
+        for suffix in ["codes", "shifts", "scales", "half_bpw", "offsets"] {
+            let tv = st
+                .get(&format!("{full_name}.flist_v1.{suffix}"))
+                .ok_or_else(|| format!("missing {full_name}.flist_v1.{suffix}"))?;
+            total = total.saturating_add((tv.data.len() + 3) & !3);
+        }
+        Ok(total)
+    }
+
     /// Loads `full_name.flist_v1.{codes,shifts,scales,half_bpw,offsets}` from sharded safetensors to VRAM.
     pub fn load_sharded(
         ctx: &Arc<CudaContextHandle>,
@@ -166,6 +233,20 @@ impl FlistExpertMatrixGpu {
         n_exp: usize,
         rows: usize,
         cols: usize,
+    ) -> Result<Self, String> {
+        Self::load_sharded_with_tier(ctx, st, full_name, n_exp, rows, cols, false)
+    }
+
+    /// Loads `full_name.flist_v1.{codes,shifts,scales,half_bpw,offsets}` from sharded safetensors
+    /// into GDDR7 VRAM (`host_pinned = false`) or zero-copy `DEVICEMAP` pinned host RAM (`host_pinned = true`).
+    pub fn load_sharded_with_tier(
+        ctx: &Arc<CudaContextHandle>,
+        st: &ShardedSafeTensors,
+        full_name: &str,
+        n_exp: usize,
+        rows: usize,
+        cols: usize,
+        host_pinned: bool,
     ) -> Result<Self, String> {
         let codes_tv = st
             .get(&format!("{full_name}.flist_v1.codes"))
@@ -195,11 +276,11 @@ impl FlistExpertMatrixGpu {
         let n_groups = cols / FLIST_BLOCK;
         let u8_group_scales = shifts_tv.shape.last().copied().unwrap_or(0) == n_groups;
         Ok(Self {
-            codes: DeviceBuf::from_host_bytes(ctx, codes_tv.data)?,
-            shifts: DeviceBuf::from_host_bytes(ctx, &shifts_pad)?,
-            scales: DeviceBuf::from_host_bytes(ctx, scales_tv.data)?,
-            half_bpw: DeviceBuf::from_host_bytes(ctx, &hbpw_pad)?,
-            offsets: DeviceBuf::from_host_bytes(ctx, off_tv.data)?,
+            codes: FlistBuf::from_host_with_tier(ctx, codes_tv.data, host_pinned)?,
+            shifts: FlistBuf::from_host_with_tier(ctx, &shifts_pad, host_pinned)?,
+            scales: FlistBuf::from_host_with_tier(ctx, scales_tv.data, host_pinned)?,
+            half_bpw: FlistBuf::from_host_with_tier(ctx, &hbpw_pad, host_pinned)?,
+            offsets: FlistBuf::from_host_with_tier(ctx, off_tv.data, host_pinned)?,
             rows,
             cols,
             n_exp,
@@ -245,11 +326,11 @@ impl FlistExpertMatrixGpu {
         let n_groups = cols / FLIST_BLOCK;
         let u8_group_scales = shifts_tv.shape.last().copied().unwrap_or(0) == n_groups;
         Ok(Self {
-            codes: DeviceBuf::from_host_bytes(ctx, codes_tv.data)?,
-            shifts: DeviceBuf::from_host_bytes(ctx, &shifts_pad)?,
-            scales: DeviceBuf::from_host_bytes(ctx, scales_tv.data)?,
-            half_bpw: DeviceBuf::from_host_bytes(ctx, &hbpw_pad)?,
-            offsets: DeviceBuf::from_host_bytes(ctx, off_tv.data)?,
+            codes: FlistBuf::from_host_vram(ctx, codes_tv.data)?,
+            shifts: FlistBuf::from_host_vram(ctx, &shifts_pad)?,
+            scales: FlistBuf::from_host_vram(ctx, scales_tv.data)?,
+            half_bpw: FlistBuf::from_host_vram(ctx, &hbpw_pad)?,
+            offsets: FlistBuf::from_host_vram(ctx, off_tv.data)?,
             rows,
             cols,
             n_exp,
@@ -259,11 +340,11 @@ impl FlistExpertMatrixGpu {
 
     /// Total VRAM footprint of this FLIST expert matrix in bytes.
     pub fn vram_bytes(&self) -> usize {
-        self.codes.byte_len
-            + self.shifts.byte_len
-            + self.scales.byte_len
-            + self.half_bpw.byte_len
-            + self.offsets.byte_len
+        self.codes.vram_bytes()
+            + self.shifts.vram_bytes()
+            + self.scales.vram_bytes()
+            + self.half_bpw.vram_bytes()
+            + self.offsets.vram_bytes()
     }
 }
 
