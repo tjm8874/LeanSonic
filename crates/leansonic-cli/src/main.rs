@@ -27,8 +27,9 @@ use leansonic_core::qwen38_gpu::Qwen38GpuEngine;
 use leansonic_core::qwen38_mtp::{
     spec_decode_tokens as q38_spec_decode_tokens,
     spec_decode_tokens_auto as q38_spec_decode_tokens_auto,
-    spec_prefill_prompt as q38_spec_prefill_prompt, spec_reserve_verify as q38_spec_reserve_verify,
-    Qwen38MtpDrafter, SpecStats as Q38SpecStats,
+    spec_prefill_prompt as q38_spec_prefill_prompt,
+    spec_prefill_prompt_with_early_token as q38_spec_prefill_prompt_with_early_token,
+    spec_reserve_verify as q38_spec_reserve_verify, Qwen38MtpDrafter, SpecStats as Q38SpecStats,
 };
 use leansonic_core::qwen_bpe::{
     QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
@@ -425,19 +426,6 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 None
             };
             let refs = Qwen38MtpDrafter::target_q4_refs(&gpu);
-            let (next, first_draft, prefill_ms) = if let Some(mtp) = mtp_opt.as_mut() {
-                let r = q38_spec_prefill_prompt(&mut gpu, mtp, refs, &prompt_ids, max_tokens > 0)?;
-                // Verify checkpoints after the prompt; `auto` drafts as deep as they fit (#306).
-                let k_vram = q38_spec_reserve_verify(&mut gpu, spec_k, spec_auto)?;
-                if spec_auto {
-                    spec_k = k_vram;
-                }
-                r
-            } else {
-                let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
-                (n0, 0, p_ms)
-            };
-            let t_gen = Instant::now();
             let mut dec = QwenChannelDecoder::new(effort != "none");
             let mut vis_stream_cursor = 0usize;
             let mut think_stream_cursor = 0usize;
@@ -445,7 +433,8 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             let mut stderr = io::stderr();
             let mut stream_status = Ok(());
             let mut spec_stats = Q38SpecStats::default();
-            let mut on_tok = |tok_id: u32| {
+            let stops = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
+            let mut emit_tok = |tok_id: u32| {
                 let ch = dec.push_token_with(tok_id, tok.is_special_token(tok_id), |id| {
                     tok.decode_token_bytes(id)
                 });
@@ -474,6 +463,39 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                         _ => {}
                     }
                 }
+            };
+            let mut early_emitted_first = false;
+            let (next, first_draft, prefill_ms) = if let Some(mtp) = mtp_opt.as_mut() {
+                let r = q38_spec_prefill_prompt_with_early_token(
+                    &mut gpu,
+                    mtp,
+                    refs,
+                    &prompt_ids,
+                    max_tokens > 0,
+                    |tok1| {
+                        if max_tokens > 0 && !stops.contains(&tok1) {
+                            emit_tok(tok1);
+                            early_emitted_first = true;
+                        }
+                    },
+                )?;
+                // Verify checkpoints after the prompt; `auto` drafts as deep as they fit (#306).
+                let k_vram = q38_spec_reserve_verify(&mut gpu, spec_k, spec_auto)?;
+                if spec_auto {
+                    spec_k = k_vram;
+                }
+                r
+            } else {
+                let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
+                (n0, 0, p_ms)
+            };
+            let t_gen = Instant::now();
+            let mut on_tok = |tok_id: u32| {
+                if early_emitted_first {
+                    early_emitted_first = false;
+                    return;
+                }
+                emit_tok(tok_id);
             };
             let generated = if let Some(mtp) = mtp_opt.as_mut() {
                 if spec_auto {
@@ -1341,8 +1363,43 @@ impl ServingBackend for QwenGpuServingBackend {
 
         let refs = Qwen38MtpDrafter::target_q4_refs(gpu);
         let mut spec_k_auto = self.spec_k;
+        let mut dec = QwenChannelDecoder::new(effort != "none");
+        let mut vis_cursor = 0usize;
+        let mut spec_stats = Q38SpecStats::default();
+        let stops = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
+        let mut emit_tok = |tok_id: u32| {
+            let ch = dec.push_token_with(tok_id, self.tok.is_special_token(tok_id), |id| {
+                self.tok.decode_token_bytes(id)
+            });
+            if ch == ActiveChannel::VisibleText {
+                let mut chunk_buf = Vec::new();
+                if let Ok(consumed) =
+                    write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
+                {
+                    if consumed > 0 {
+                        vis_cursor += consumed;
+                        if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                            on_delta(s);
+                        }
+                    }
+                }
+            }
+        };
+        let mut early_emitted_first = false;
         let (next, first_draft, _prefill_ms) = if let Some(mtp) = mtp_opt.as_mut() {
-            let r = match q38_spec_prefill_prompt(gpu, mtp, refs, delta_prompt, max_new > 0) {
+            let r = match q38_spec_prefill_prompt_with_early_token(
+                gpu,
+                mtp,
+                refs,
+                delta_prompt,
+                max_new > 0,
+                |tok1| {
+                    if max_new > 0 && !stops.contains(&tok1) {
+                        emit_tok(tok1);
+                        early_emitted_first = true;
+                    }
+                },
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     slots.release_free(0);
@@ -1371,26 +1428,12 @@ impl ServingBackend for QwenGpuServingBackend {
             };
             (n0, 0, p_ms)
         };
-        let mut dec = QwenChannelDecoder::new(effort != "none");
-        let mut vis_cursor = 0usize;
-        let mut spec_stats = Q38SpecStats::default();
         let mut on_tok = |tok_id: u32| {
-            let ch = dec.push_token_with(tok_id, self.tok.is_special_token(tok_id), |id| {
-                self.tok.decode_token_bytes(id)
-            });
-            if ch == ActiveChannel::VisibleText {
-                let mut chunk_buf = Vec::new();
-                if let Ok(consumed) =
-                    write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
-                {
-                    if consumed > 0 {
-                        vis_cursor += consumed;
-                        if let Ok(s) = std::str::from_utf8(&chunk_buf) {
-                            on_delta(s);
-                        }
-                    }
-                }
+            if early_emitted_first {
+                early_emitted_first = false;
+                return;
             }
+            emit_tok(tok_id);
         };
         let generated = if let Some(mtp) = mtp_opt.as_mut() {
             if self.spec_auto {
