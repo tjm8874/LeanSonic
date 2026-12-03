@@ -35,7 +35,41 @@ pub struct SlotAcquisition {
     pub reuse_len: usize,
 }
 
-/// Zero-copy in-place sticky-slot table (`Free | Active | IdleCached`) with LRU eviction.
+/// Default token threshold separating short vs protected long-context sessions (Issue #438).
+pub const DEFAULT_LONG_CONTEXT_THRESHOLD: usize = 4_096;
+
+/// Default maximum idle ticks a long-context slot retains protection tier `1` (starvation-free).
+pub const DEFAULT_MAX_IDLE_AGE: u64 = 64;
+
+/// Cost-aware (long-context protecting) & starvation-free eviction policy (Issue #438).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvictionPolicy {
+    pub long_threshold_tokens: usize,
+    pub max_idle_age: u64,
+    pub min_park_tokens: usize,
+}
+
+impl Default for EvictionPolicy {
+    fn default() -> Self {
+        Self {
+            long_threshold_tokens: DEFAULT_LONG_CONTEXT_THRESHOLD,
+            max_idle_age: DEFAULT_MAX_IDLE_AGE,
+            min_park_tokens: PROMPT_PARK_MIN_TOKENS,
+        }
+    }
+}
+
+/// Metadata for an `IdleCached` slot evicted during acquisition (used for auto Host-RAM Park).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedSlot {
+    pub slot_id: usize,
+    pub tokens: Vec<u32>,
+    pub last_used: u64,
+    pub should_park: bool,
+}
+
+/// Zero-copy in-place sticky-slot table (`Free | Active | IdleCached`) with cost-aware
+/// long-context protection and starvation-free eviction (Issue #334, #438).
 ///
 /// For stateful recurrent models (`Inkling-2` ShortConv / `Qwen3.8` GDN + PLE), an in-place
 /// slot's recurrent tip is valid specifically at `cached.len()`, so an exact prefix match
@@ -45,20 +79,64 @@ pub struct SlotAcquisition {
 pub struct StickySlotTable {
     slots: Vec<StickySlotState>,
     tick: u64,
+    policy: EvictionPolicy,
     pub total_acquisitions: u64,
     pub cache_hits: u64,
     pub reused_tokens: u64,
+    pub auto_parked_evictions: u64,
 }
 
 impl StickySlotTable {
     pub fn new(n_slots: usize) -> Self {
+        Self::with_policy(n_slots, EvictionPolicy::default())
+    }
+
+    pub fn with_policy(n_slots: usize, policy: EvictionPolicy) -> Self {
         Self {
             slots: vec![StickySlotState::Free; n_slots],
             tick: 0,
+            policy,
             total_acquisitions: 0,
             cache_hits: 0,
             reused_tokens: 0,
+            auto_parked_evictions: 0,
         }
+    }
+
+    #[inline]
+    pub fn policy(&self) -> EvictionPolicy {
+        self.policy
+    }
+
+    #[inline]
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Advances the logical idle clock (useful for aging idle slots across ticks).
+    #[inline]
+    pub fn advance_tick(&mut self, delta: u64) {
+        self.tick = self.tick.saturating_add(delta);
+    }
+
+    /// Deterministic cost-aware eviction priority key `(tier, score, last_used, slot_id)`.
+    /// Mirrors Lean 4 `costAwareEvictTier` and `costAwareEvictScore` in `HadamardKvStickySlot.lean`.
+    #[inline]
+    fn eviction_key(
+        &self,
+        slot_id: usize,
+        token_len: usize,
+        last_used: u64,
+    ) -> (u8, u64, u64, usize) {
+        let age = self.tick.saturating_sub(last_used);
+        let tier: u8 =
+            if token_len >= self.policy.long_threshold_tokens && age < self.policy.max_idle_age {
+                1
+            } else {
+                0
+            };
+        let score = (token_len as u64) / age.saturating_add(1);
+        (tier, score, last_used, slot_id)
     }
 
     pub fn len(&self) -> usize {
@@ -80,8 +158,18 @@ impl StickySlotTable {
     /// 1. The `IdleCached` slot with the longest exact strict prefix (`cached.len() < prompt.len()`
     ///    and `prompt.starts_with(cached)`), reusing all `cached.len()` tokens in-place (`0-ULP`).
     /// 2. Any `Free` slot (`reuse_len = 0`).
-    /// 3. The least-recently-used `IdleCached` slot (`reuse_len = 0`, evicted in-place).
+    /// 3. The lowest-cost `IdleCached` victim under cost-aware long-context protection
+    ///    (`(tier, token_len / (age + 1), last_used, slot_id)`).
     pub fn acquire(&mut self, prompt: &[u32]) -> Option<SlotAcquisition> {
+        self.acquire_with_eviction_info(prompt).map(|(acq, _)| acq)
+    }
+
+    /// Same as [`Self::acquire`], but also returns [`EvictedSlot`] when an `IdleCached` slot had
+    /// to be evicted so the caller can park long-context VRAM state to Host RAM before reset.
+    pub fn acquire_with_eviction_info(
+        &mut self,
+        prompt: &[u32],
+    ) -> Option<(SlotAcquisition, Option<EvictedSlot>)> {
         let mut best_hit: Option<(usize, usize)> = None;
         for (id, st) in self.slots.iter().enumerate() {
             if let StickySlotState::IdleCached { tokens, .. } = st {
@@ -101,7 +189,7 @@ impl StickySlotTable {
             self.total_acquisitions += 1;
             self.cache_hits += 1;
             self.reused_tokens += reuse_len as u64;
-            return Some(SlotAcquisition { slot_id, reuse_len });
+            return Some((SlotAcquisition { slot_id, reuse_len }, None));
         }
 
         if let Some(slot_id) = self
@@ -111,32 +199,81 @@ impl StickySlotTable {
         {
             self.slots[slot_id] = StickySlotState::Active;
             self.total_acquisitions += 1;
-            return Some(SlotAcquisition {
-                slot_id,
-                reuse_len: 0,
-            });
+            return Some((
+                SlotAcquisition {
+                    slot_id,
+                    reuse_len: 0,
+                },
+                None,
+            ));
         }
 
-        // Evict LRU `IdleCached` slot (never touches `Active` slots).
-        let lru = self
+        // Cost-aware, starvation-free victim selection among `IdleCached` slots (never touches `Active`).
+        let victim = self
             .slots
             .iter()
             .enumerate()
             .filter_map(|(id, st)| match st {
-                StickySlotState::IdleCached { last_used, .. } => Some((id, *last_used)),
+                StickySlotState::IdleCached { tokens, last_used } => {
+                    Some((id, self.eviction_key(id, tokens.len(), *last_used)))
+                }
                 _ => None,
             })
-            .min_by_key(|&(_, ts)| ts);
+            .min_by_key(|&(_, key)| key);
 
-        if let Some((slot_id, _)) = lru {
-            self.slots[slot_id] = StickySlotState::Active;
+        if let Some((slot_id, _)) = victim {
+            let prev = std::mem::replace(&mut self.slots[slot_id], StickySlotState::Active);
             self.total_acquisitions += 1;
-            return Some(SlotAcquisition {
-                slot_id,
-                reuse_len: 0,
-            });
+            let evicted = match prev {
+                StickySlotState::IdleCached { tokens, last_used } => {
+                    let should_park = tokens.len() >= self.policy.min_park_tokens;
+                    Some(EvictedSlot {
+                        slot_id,
+                        tokens,
+                        last_used,
+                        should_park,
+                    })
+                }
+                _ => None,
+            };
+            return Some((
+                SlotAcquisition {
+                    slot_id,
+                    reuse_len: 0,
+                },
+                evicted,
+            ));
         }
         None
+    }
+
+    /// Issue #438 + #398 integrated acquisition: if a long-context `IdleCached` slot
+    /// (`token_len >= policy.min_park_tokens`) must be evicted, automatically invokes
+    /// `capture_snapshot(slot_id, &evicted_tokens)` and parks the snapshot into `park_pool`
+    /// BEFORE returning the slot for overwrite (`0-ULP` transparent recovery on next turn!).
+    pub fn acquire_with_auto_park<F>(
+        &mut self,
+        prompt: &[u32],
+        park_pool: &mut PromptParkPool,
+        model_sha: &str,
+        quant_mode: &str,
+        capture_snapshot: F,
+    ) -> Option<SlotAcquisition>
+    where
+        F: FnOnce(usize, &[u32]) -> Option<ParkedPromptSnapshot>,
+    {
+        let (acq, evicted) = self.acquire_with_eviction_info(prompt)?;
+        if let Some(ev) = evicted {
+            if ev.should_park {
+                if let Some(snap) = capture_snapshot(ev.slot_id, &ev.tokens) {
+                    let key = PromptParkKey::from_tokens(model_sha, quant_mode, &ev.tokens);
+                    if park_pool.park(key, ev.tokens, snap) {
+                        self.auto_parked_evictions += 1;
+                    }
+                }
+            }
+        }
+        Some(acq)
     }
 
     /// Releases `slot_id` into `IdleCached` retaining its exact committed token history.
@@ -347,6 +484,138 @@ mod tests {
         pool.clear();
         assert_eq!(pool.used_bytes(), 0);
         assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn basalt_1183_short_request_evicts_short_slot_preserving_150k_session() {
+        // Reproduce basalt#1183: 2-slot server (`--parallel 2`):
+        // - Slot 0 holds a 150,000-token coding session (`last_used = 10`).
+        // - Slot 1 holds a 500-token short utility prompt (`last_used = 11`, MORE RECENT!).
+        // - A 341-token short request arrives: pure LRU would evict Slot 0 (150K!).
+        //   Cost-aware eviction MUST evict Slot 1 (500 tokens) and keep Slot 0 (150K) intact!
+        let mut tbl = StickySlotTable::new(2);
+        tbl.advance_tick(9);
+
+        let long_150k: Vec<u32> = (1..=150_000).collect();
+        let s0 = tbl.acquire(&long_150k).unwrap();
+        assert_eq!(s0.slot_id, 0);
+        tbl.release_cached(s0.slot_id, long_150k.clone()); // last_used = 10
+
+        let short_500: Vec<u32> = (500_000..500_500).collect();
+        let s1 = tbl.acquire(&short_500).unwrap();
+        assert_eq!(s1.slot_id, 1);
+        tbl.release_cached(s1.slot_id, short_500); // last_used = 11
+
+        // 341-token interrupting request (e.g. title summary / tool query)
+        let short_341: Vec<u32> = (900_000..900_341).collect();
+        let (acq_short, evicted) = tbl.acquire_with_eviction_info(&short_341).unwrap();
+        assert_eq!(
+            acq_short.slot_id, s1.slot_id,
+            "must evict short Slot 1 (500 toks), NOT 150K Slot 0!"
+        );
+        assert_eq!(acq_short.reuse_len, 0);
+        let ev = evicted.expect("Slot 1 was IdleCached");
+        assert_eq!(ev.tokens.len(), 500);
+        assert!(
+            !ev.should_park,
+            "500-token short slot must bypass Host-RAM Park"
+        );
+        tbl.release_cached(acq_short.slot_id, short_341);
+
+        // Next turn of the 150K coding session: 100% in-place VRAM hit (zero re-prefill!)
+        let mut long_turn2 = long_150k;
+        long_turn2.extend(700_000..700_032);
+        let acq_long = tbl.acquire(&long_turn2).unwrap();
+        assert_eq!(acq_long.slot_id, s0.slot_id);
+        assert_eq!(acq_long.reuse_len, 150_000);
+        assert_eq!(tbl.cache_hits, 1);
+        assert_eq!(tbl.reused_tokens, 150_000);
+    }
+
+    #[test]
+    fn starvation_free_abandoned_long_slot_reclaimed_after_max_idle_age() {
+        let policy = EvictionPolicy {
+            long_threshold_tokens: 4_096,
+            max_idle_age: 16,
+            min_park_tokens: 2_048,
+        };
+        let mut tbl = StickySlotTable::with_policy(2, policy);
+
+        // Slot 0: 20K long session (will become abandoned)
+        let s0 = tbl.acquire(&[1, 2]).unwrap();
+        tbl.release_cached(s0.slot_id, (1..=20_000).collect()); // last_used = 1
+
+        // Advance logical clock past `max_idle_age = 16`
+        tbl.advance_tick(20);
+
+        // Slot 1: fresh 500-token short session (`age = 0`) -> score = 500
+        // Slot 0: expired 20K session (`age = 21 >= 16`, tier drops 1 -> 0)
+        // Advance enough so Slot 0's decayed score `20_000 / (age + 1)` < 500 -> `age >= 40`
+        tbl.advance_tick(30);
+        let s1 = tbl.acquire(&[9, 10]).unwrap();
+        tbl.release_cached(s1.slot_id, (100_000..100_500).collect()); // last_used = 52, age = 0, score = 500
+                                                                      // Slot 0 now has age = 51 >= max_idle_age (tier = 0) and score = 20_000 / 52 = 384 < 500!
+
+        let (acq, ev) = tbl.acquire_with_eviction_info(&[777, 778]).unwrap();
+        assert_eq!(
+            acq.slot_id, s0.slot_id,
+            "abandoned long slot must be reclaimed once expired and decayed (starvation-free)"
+        );
+        assert!(ev.is_some());
+    }
+
+    #[test]
+    fn forced_long_slot_eviction_auto_parks_to_host_ram_and_restores_0ulp() {
+        // Both slots hold protected long sessions (Slot 0 = 16K, Slot 1 = 32K).
+        // A third session arrives -> cost-aware policy picks the cheaper 16K Slot 0
+        // AND automatically parks Slot 0's KV+recurrent snapshot into Host-RAM PromptParkPool!
+        let mut tbl = StickySlotTable::new(2);
+        let mut pool = PromptParkPool::new(16 * 1024 * 1024);
+
+        let sess_a: Vec<u32> = (1..=16_384).collect();
+        let sess_b: Vec<u32> = (100_000..132_768).collect();
+        let sess_c: Vec<u32> = (500_000..500_256).collect();
+
+        let a = tbl.acquire(&sess_a).unwrap();
+        tbl.release_cached(a.slot_id, sess_a.clone());
+        let b = tbl.acquire(&sess_b).unwrap();
+        tbl.release_cached(b.slot_id, sess_b.clone());
+
+        let ref_kv: Vec<u8> = (0..4096).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let ref_rec: Vec<u8> = (0..1024).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+
+        let acq_c = tbl
+            .acquire_with_auto_park(
+                &sess_c,
+                &mut pool,
+                "ink2-flist-v2",
+                "3.5bpw",
+                |evicted_slot, evicted_toks| {
+                    assert_eq!(evicted_slot, a.slot_id);
+                    assert_eq!(evicted_toks.len(), 16_384);
+                    Some(ParkedPromptSnapshot {
+                        kv_bytes: ref_kv.clone(),
+                        recurrent_bytes: ref_rec.clone(),
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            acq_c.slot_id, a.slot_id,
+            "cheaper 16K Slot 0 must be evicted before heavier 32K Slot 1"
+        );
+        assert_eq!(tbl.auto_parked_evictions, 1);
+        assert_eq!(pool.parks, 1);
+
+        // Session A returns on next turn -> restores exact 0-ULP KV+recurrent bytes from Host RAM!
+        let mut sess_a_turn2 = sess_a;
+        sess_a_turn2.extend(900_000..900_016);
+        let restored = pool
+            .restore_longest_prefix("ink2-flist-v2", "3.5bpw", &sess_a_turn2)
+            .expect("auto-parked 16K Session A must restore from Host RAM");
+        assert_eq!(restored.key.token_len, 16_384);
+        assert_eq!(restored.snapshot.kv_bytes, ref_kv);
+        assert_eq!(restored.snapshot.recurrent_bytes, ref_rec);
     }
 }
 

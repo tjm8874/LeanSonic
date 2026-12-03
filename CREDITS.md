@@ -35,6 +35,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     high-occupancy single-wave `B <= 9` Hyper-Connection down-projection & router staging,
     `W = 16` (`B = 16`) wide speculative context-copy verification on `Inkling-2-Mini`,
     active-expert CSR weight reuse, and split-KV MTP drafter attention
+  - multi-slot long-context eviction workload insight (`Issue #1183`, MIT License — Issue `#438`):
+    avoiding pure-LRU eviction of idle 150K-token sessions by short interrupting requests via
+    Lean-verified cost-aware (`tier, token_len / (age + 1)`) starvation-free eviction and
+    automatic pre-eviction Host-RAM `PromptParkPool` integration
 
 ## Strata
 
