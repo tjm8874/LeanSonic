@@ -12277,6 +12277,122 @@ extern "C" __global__ void ink2_short_conv4_save_par_b(
         h2 = x;
         out_base[static_cast<size_t>(b) * out_stride + c] = y;
     }
+    pdl_trigger();
+}
+
+namespace {
+template <bool SaveBlk, bool HasDyn, bool DoRes>
+__device__ __forceinline__ void short_conv4_vec4_loop(
+    const float4* __restrict__ cur4,
+    int32_t in_stride4,
+    float4 w0, float4 w1, float4 w2, float4 w3,
+    const float4* __restrict__ dyn_base,
+    int32_t dyn_f4_stride,
+    float4* __restrict__ out4,
+    int32_t out_stride4,
+    const float4* __restrict__ res4,
+    int32_t res_stride4,
+    float4* __restrict__ save4,
+    int32_t ch4,
+    int32_t c4,
+    int32_t head,
+    int32_t b_start,
+    int32_t b_end,
+    float4 h0, float4 h1, float4 h2) {
+    const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int b = b_start; b < b_end; ++b) {
+        const float4 x = cur4[static_cast<size_t>(b) * in_stride4 + c4];
+        if constexpr (SaveBlk) {
+            save4[static_cast<size_t>(b) * ch4 + c4] =
+                out4[static_cast<size_t>(b) * out_stride4 + c4];
+        }
+        const float4 d = HasDyn ? dyn_base[static_cast<size_t>(b) * dyn_f4_stride + head] : zero4;
+        const float4 r = DoRes ? res4[static_cast<size_t>(b) * res_stride4 + c4] : zero4;
+        float4 y;
+        y.x = eval_conv4_step(w0, h0.x, h1.x, h2.x, x.x, HasDyn ? 1 : 0, d, DoRes ? 1 : 0, r.x);
+        y.y = eval_conv4_step(w1, h0.y, h1.y, h2.y, x.y, HasDyn ? 1 : 0, d, DoRes ? 1 : 0, r.y);
+        y.z = eval_conv4_step(w2, h0.z, h1.z, h2.z, x.z, HasDyn ? 1 : 0, d, DoRes ? 1 : 0, r.z);
+        y.w = eval_conv4_step(w3, h0.w, h1.w, h2.w, x.w, HasDyn ? 1 : 0, d, DoRes ? 1 : 0, r.w);
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        out4[static_cast<size_t>(b) * out_stride4 + c4] = y;
+    }
+}
+} // namespace
+
+// 18.1b `0.0000-ULP` `float4`-Vectorized 2D Token-Parallel Causal 4-Tap FIR `short_conv4` (Issue #462)
+// Grid: `(ceil((ch/4)/128), ceil(B/32))`, Block: `128`. Requires `ch`, strides % 4 == 0 and 16B-aligned ptrs.
+extern "C" __global__ void __launch_bounds__(128, 4) ink2_short_conv4_save_par_vec4_b(
+    const float* __restrict__ cur_base,      // [B, in_stride]
+    int32_t in_stride,
+    const float4* __restrict__ w_conv4,      // [channels]
+    const float4* __restrict__ dyn_base,     // nullable (`[B, dyn_f4_stride]`)
+    int32_t dyn_f4_stride,
+    const float* __restrict__ hist3,         // [channels * 3] (strictly read-only during `par_b`!)
+    float* __restrict__ out_base,            // [B, out_stride] (non-overlapping with `cur_base` in `par_b`)
+    int32_t out_stride,
+    const float* __restrict__ res_base,      // nullable (`[B, res_stride]`)
+    int32_t res_stride,
+    float* __restrict__ save_blk_base,       // nullable (`[B, channels]`)
+    int32_t channels,
+    int32_t B,
+    int32_t has_dyn,
+    int32_t do_res_add) {
+    pdl_wait();
+    const int ch4 = channels >> 2;
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c4 >= ch4) {
+        pdl_trigger();
+        return;
+    }
+
+    const int b_start = blockIdx.y * 32;
+    if (b_start >= B) {
+        pdl_trigger();
+        return;
+    }
+    const int b_end = min(b_start + 32, B);
+
+    const float4* __restrict__ cur4 = reinterpret_cast<const float4*>(cur_base);
+    float4* __restrict__ out4 = reinterpret_cast<float4*>(out_base);
+    const float4* __restrict__ res4 = reinterpret_cast<const float4*>(res_base);
+    float4* __restrict__ save4 = reinterpret_cast<float4*>(save_blk_base);
+    const int in_stride4 = in_stride >> 2;
+    const int out_stride4 = out_stride >> 2;
+    const int res_stride4 = res_stride >> 2;
+    const int c0 = c4 << 2;
+
+    float4 h0, h1, h2;
+    if (b_start == 0) {
+        const float* h = hist3 + c0 * 3;
+        h0 = make_float4(h[0], h[3], h[6], h[9]);
+        h1 = make_float4(h[1], h[4], h[7], h[10]);
+        h2 = make_float4(h[2], h[5], h[8], h[11]);
+    } else {
+        h0 = cur4[static_cast<size_t>(b_start - 3) * in_stride4 + c4];
+        h1 = cur4[static_cast<size_t>(b_start - 2) * in_stride4 + c4];
+        h2 = cur4[static_cast<size_t>(b_start - 1) * in_stride4 + c4];
+    }
+
+    const float4 w0 = w_conv4[c0 + 0];
+    const float4 w1 = w_conv4[c0 + 1];
+    const float4 w2 = w_conv4[c0 + 2];
+    const float4 w3 = w_conv4[c0 + 3];
+    const int head = c4 >> 5; // `(c0 + 0..3) >> 7` are all identical!
+
+    const int mode = ((save_blk_base != nullptr) ? 4 : 0) | ((has_dyn != 0) ? 2 : 0) | ((do_res_add != 0) ? 1 : 0);
+    switch (mode) {
+        case 0: short_conv4_vec4_loop<false, false, false>(cur4, in_stride4, w0, w1, w2, w3, dyn_base, dyn_f4_stride, out4, out_stride4, res4, res_stride4, save4, ch4, c4, head, b_start, b_end, h0, h1, h2); break;
+        case 1: short_conv4_vec4_loop<false, false, true>( cur4, in_stride4, w0, w1, w2, w3, dyn_base, dyn_f4_stride, out4, out_stride4, res4, res_stride4, save4, ch4, c4, head, b_start, b_end, h0, h1, h2); break;
+        case 2: short_conv4_vec4_loop<false, true,  false>(cur4, in_stride4, w0, w1, w2, w3, dyn_base, dyn_f4_stride, out4, out_stride4, res4, res_stride4, save4, ch4, c4, head, b_start, b_end, h0, h1, h2); break;
+        case 3: short_conv4_vec4_loop<false, true,  true>( cur4, in_stride4, w0, w1, w2, w3, dyn_base, dyn_f4_stride, out4, out_stride4, res4, res_stride4, save4, ch4, c4, head, b_start, b_end, h0, h1, h2); break;
+        case 4: short_conv4_vec4_loop<true,  false, false>(cur4, in_stride4, w0, w1, w2, w3, dyn_base, dyn_f4_stride, out4, out_stride4, res4, res_stride4, save4, ch4, c4, head, b_start, b_end, h0, h1, h2); break;
+        case 5: short_conv4_vec4_loop<true,  false, true>( cur4, in_stride4, w0, w1, w2, w3, dyn_base, dyn_f4_stride, out4, out_stride4, res4, res_stride4, save4, ch4, c4, head, b_start, b_end, h0, h1, h2); break;
+        case 6: short_conv4_vec4_loop<true,  true,  false>(cur4, in_stride4, w0, w1, w2, w3, dyn_base, dyn_f4_stride, out4, out_stride4, res4, res_stride4, save4, ch4, c4, head, b_start, b_end, h0, h1, h2); break;
+        default: short_conv4_vec4_loop<true, true,  true>( cur4, in_stride4, w0, w1, w2, w3, dyn_base, dyn_f4_stride, out4, out_stride4, res4, res_stride4, save4, ch4, c4, head, b_start, b_end, h0, h1, h2); break;
+    }
+    pdl_trigger();
 }
 
 // Commits the trailing `3` samples `cur_base[B-3..B-1]` into `hist3` after `ink2_short_conv4_save_par_b` (`B >= 3`).
@@ -17084,11 +17200,12 @@ extern "C" __global__ void ink2_ctrl_apply_tc_b(
         }
     }
 
-    // Transpose `ptx_tanh(gain_acc)` and `ptx_tanh(forg_acc)` through dead `sm_ghi`/`sm_glo` (`8,448 B <= 9,216 B` each!)
-    // so `lane = 0..31` reads & writes `32` contiguous `128B`-aligned channels of `cur_inout` & `msg` (`4x` fewer DRAM sectors, `0-ULP` exact)!
+    // Transpose `ptx_tanh(gain_acc)` and `ptx_tanh(forg_acc)` through dead `sm_ghi`/`sm_glo` (`9,216 B` each!)
+    // padded to `36` floats (`9` `float4`s = `144 B`) so `float4` (`128-bit`) epilogue reads/writes `32` contiguous
+    // channels of `cur_inout` & `msg` in `2` steps instead of `8` (`0-ULP` exact, Issue #462)!
     __syncthreads();
-    float (*sm_tg)[33] = reinterpret_cast<float (*)[33]>(sm_ghi);
-    float (*sm_tf)[33] = reinterpret_cast<float (*)[33]>(sm_glo);
+    float (*sm_tg)[36] = reinterpret_cast<float (*)[36]>(sm_ghi);
+    float (*sm_tf)[36] = reinterpret_cast<float (*)[36]>(sm_glo);
     const int ch_local = wr * 8 + g;
     constexpr float kInv256 = 1.0f / 256.0f;
     #pragma unroll
@@ -17104,16 +17221,30 @@ extern "C" __global__ void ink2_ctrl_apply_tc_b(
     }
     __syncthreads();
 
+    const int tr_in_warp = lane >> 3; // 0..3 (4 token rows per warp per step)
+    const int c4 = lane & 7;          // 0..7 (8 float4s = 32 contiguous floats = 128 B)
+    const int c_cta4 = c_cta >> 2;
+    constexpr int kD4 = kD >> 2;
     #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-        const int tr = p * 8 + warp_id;
+    for (int p = 0; p < 2; ++p) {
+        const int tr = p * 32 + warp_id * 4 + tr_in_warp;
         const int gt = t_cta + tr;
         if (gt < B) {
-            const size_t idx = (static_cast<size_t>(grp) * B + gt) * kD + c_cta + lane;
-            const float cur_v = cur_inout_base[idx];
-            cur_inout_base[idx] = cur_v - sm_tf[tr][lane] * cur_v + sm_tg[tr][lane] * msg_base[idx];
+            const size_t idx4 = (static_cast<size_t>(grp) * B + gt) * kD4 + c_cta4 + c4;
+            float4* cur4_p = reinterpret_cast<float4*>(cur_inout_base) + idx4;
+            const float4* msg4_p = reinterpret_cast<const float4*>(msg_base) + idx4;
+            const float4 cur_v = *cur4_p;
+            const float4 msg_v = *msg4_p;
+            const float4 tf = reinterpret_cast<const float4*>(sm_tf[tr])[c4];
+            const float4 tg = reinterpret_cast<const float4*>(sm_tg[tr])[c4];
+            *cur4_p = make_float4(
+                cur_v.x - tf.x * cur_v.x + tg.x * msg_v.x,
+                cur_v.y - tf.y * cur_v.y + tg.y * msg_v.y,
+                cur_v.z - tf.z * cur_v.z + tg.z * msg_v.z,
+                cur_v.w - tf.w * cur_v.w + tg.w * msg_v.w);
         }
     }
+    pdl_trigger();
 }
 
 // 18.8 `0.0000-ULP` `float4`-Vectorized `Top-8` MoE Combine (`Grid: (3, B)`, `Block: 192` -> `3 * 192 = 576` `float4`s = `2304`!)
@@ -17620,6 +17751,7 @@ extern "C" __global__ void ink2_depth_mix_multi_ctrl_norm_bf16_b(
             }
         }
     }
+    pdl_trigger();
 }
 
 // Experimental lossless device representation of low-alphabet E4M3 expert weights.

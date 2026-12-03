@@ -853,6 +853,7 @@ struct KernelFns {
     short_conv4_kv2: Option<CUfunction>,
     // v0.7.0 SM120a Wide Tensor Core Prefill Suite (`Issue #10`)
     short_conv4_save_par_b: Option<CUfunction>,
+    short_conv4_save_par_vec4_b: Option<CUfunction>,
     short_conv4_commit_hist_b: Option<CUfunction>,
     q8_tc_gemm_b: Option<CUfunction>,
     q8_tc_qkv3_gemm_b: Option<CUfunction>,
@@ -4797,6 +4798,7 @@ impl Inkling2GpuEngine {
             q8_dp4a_qkv3_gemv_r1: get_fn("ink2_q8_dp4a_qkv3_gemv_r1").ok(),
             short_conv4_kv2: get_fn("ink2_short_conv4_kv2").ok(),
             short_conv4_save_par_b: get_fn("ink2_short_conv4_save_par_b").ok(),
+            short_conv4_save_par_vec4_b: get_fn("ink2_short_conv4_save_par_vec4_b").ok(),
             short_conv4_commit_hist_b: get_fn("ink2_short_conv4_commit_hist_b").ok(),
             q8_tc_gemm_b,
             q8_tc_qkv3_gemm_b,
@@ -10155,7 +10157,15 @@ impl Inkling2GpuEngine {
         ];
         let gx = (channels as u32).div_ceil(256);
         let gy = (b_len as u32).div_ceil(32);
-        self.launch(stream, f_par, (gx, gy), 256, &mut args)?;
+        let vec4_ok = ((channels | in_stride | out_stride | res_stride) & 3) == 0
+            && ((cur_ptr | out_ptr | res_ptr | save_blk_ptr) & 15) == 0
+            && cur_ptr != out_ptr;
+        if let Some(f_vec4) = self.fns.short_conv4_save_par_vec4_b.filter(|_| vec4_ok) {
+            let gx4 = ((channels as u32) / 4).div_ceil(128);
+            self.launch(stream, f_vec4, (gx4, gy), 128, &mut args)?;
+        } else {
+            self.launch(stream, f_par, (gx, gy), 256, &mut args)?;
+        }
 
         let mut c_args: [*mut c_void; 5] = [
             (&mut p_cur as *mut _) as *mut c_void,
