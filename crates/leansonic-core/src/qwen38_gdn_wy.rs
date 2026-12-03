@@ -10,6 +10,7 @@ use super::*;
 pub(super) struct GdnWyKernels {
     pub(super) step_r32: CUfunction,
     pub(super) step_ckpt_r32: CUfunction,
+    pub(super) step_replay_ssm_r32: CUfunction,
     pub(super) replay_state_r32: CUfunction,
     pub(super) wy_prep: CUfunction,
     pub(super) wy_scan: CUfunction,
@@ -65,6 +66,9 @@ impl GdnWyKernels {
             return Ok(None);
         };
         let Some(step_ckpt_r32) = get("q38_gdn_recurrent_step_ckpt_b8_r32")? else {
+            return Ok(None);
+        };
+        let Some(step_replay_ssm_r32) = get("q38_gdn_recurrent_step_replay_ssm_b8_r32")? else {
             return Ok(None);
         };
         let Some(replay_state_r32) = get("q38_gdn_replay_state_r32")? else {
@@ -236,6 +240,7 @@ impl GdnWyKernels {
         Ok(Some(Self {
             step_r32,
             step_ckpt_r32,
+            step_replay_ssm_r32,
             replay_state_r32,
             wy_prep,
             wy_scan,

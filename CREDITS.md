@@ -279,6 +279,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - `ashhart/TensorFold` (Apache License 2.0, PR `#6179`): multi-turn chat template prefix byte invariance regression guard preventing silent Sticky-Slot / Prompt-Park cache invalidation.
 - **Clean-room implementation:** Implemented independently in `crates/leansonic-core/src/serving.rs` (`ToolChoice::NamedFunction`, `parse_tool_choice_field`, `ToolChoiceEnforcer`, `render_inkling2_multiturn_bytes`, `render_qwen38_multiturn_bytes`) with formal Lean 4 proofs in `spec/LeanSonic/Proofs/ServingAndPrompt.lean`.
 
+## ReplaySSM / RecoverSSM & Thinking-Opener Suppression (`v2.2.2`, Issues `#449`, `#450`)
+
+- **Design & audit references:**
+  - `vllm-project/vllm` (Apache License 2.0, PR `#61309` / `#62625`): RecoverSSM GDN speculative verification rollback and physical separation of transient replay records from permanent Mamba/GDN prefix-cache pages (zero prefix block granularity inflation).
+  - `ggml-org/llama.cpp` (MIT License, PR `#33614`, ReplaySSM `arXiv:2610.13778`): read-only speculative verification with compact input-record replay on accepted tokens.
+  - `kindlingai/tessera` (MIT License, Issue `#1774`): real-world finding that Inkling-2-Mini can spontaneously reopen `<|content_thinking|>` when `enable_thinking: false` is combined with `tools`, motivating token-ID logit suppression (`mask_logits_for_thinking_disabled`).
+- **Clean-room implementation:** Implemented independently in `kernels/qwen38_gdn_wy_sm120.cu` (`q38_gdn_recurrent_step_replay_ssm_b8_r32`), `crates/leansonic-core/src/qwen38_gpu.rs`, and `crates/leansonic-core/src/serving.rs` with formal Lean 4 proofs in `spec/LeanSonic/Proofs/Qwen38GdnWy.lean` and `spec/LeanSonic/Proofs/ServingAndPrompt.lean`.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

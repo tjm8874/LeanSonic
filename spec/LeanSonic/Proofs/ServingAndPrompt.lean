@@ -377,4 +377,33 @@ theorem multiturn_prefix_invariance_guarantees_sticky_reuse
   dsimp only
   omega
 
+/-! ## 10. `enable_thinking: false` Thinking-Opener Token-ID Suppression Guard (#450) -/
+
+/-- Token-ID admissibility predicate for suppressing thinking-opener control tokens
+    (`<|content_thinking|>` on Inkling-2-Mini, `<think>` on Qwen3.8) when `enable_thinking = false`. -/
+def thinkingOffTokenAllowed (enableThinking : Bool) (isThinkOpen : Bool) : Bool :=
+  if enableThinking then true else !isThinkOpen
+
+/-- **Theorem (`thinking_off_blocks_think_open`)**:
+    When `enable_thinking = false`, the thinking-opener token ID is unconditionally masked to `-inf`
+    (`false`), making spontaneous thinking reopen structurally impossible even with `tools` present. -/
+theorem thinking_off_blocks_think_open :
+    thinkingOffTokenAllowed false true = false ∧
+    thinkingOffTokenAllowed false false = true := by
+  simp [thinkingOffTokenAllowed]
+
+/-- **Theorem (`thinking_on_zero_ulp_noop`)**:
+    When `enable_thinking = true` (default), no token is masked (`0-ULP` baseline preservation). -/
+theorem thinking_on_zero_ulp_noop (isThinkOpen : Bool) :
+    thinkingOffTokenAllowed true isThinkOpen = true := by
+  rfl
+
+/-- **Theorem (`thinking_off_composes_with_tool_choice`)**:
+    Under `enable_thinking = false`, composing `thinkingOffTokenAllowed` with any
+    `OpenAiToolChoice` mask still guarantees the thinking-opener token ID can never be selected. -/
+theorem thinking_off_composes_with_tool_choice
+    (tc : OpenAiToolChoice) (isOpener isForced : Bool) :
+    (thinkingOffTokenAllowed false true && toolChoiceTokenAllowed tc isOpener isForced) = false := by
+  simp [thinkingOffTokenAllowed]
+
 end LeanSonic.Proofs

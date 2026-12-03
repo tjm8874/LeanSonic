@@ -1846,6 +1846,8 @@ fn main() -> ExitCode {
         let a = &raw_args[i];
         if a == "--sparse-kv" {
             env::set_var("LEANSONIC_SPARSE_KV", "1");
+        } else if a == "--replay-ssm" {
+            env::set_var("LEANSONIC_REPLAY_SSM", "1");
         } else if a == "--loop-adapter" {
             if let Some(p) = raw_args.get(i + 1) {
                 env::set_var("LEANSONIC_LOOP_ADAPTER", p);

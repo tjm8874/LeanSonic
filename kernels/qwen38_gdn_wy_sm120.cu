@@ -337,6 +337,144 @@ extern "C" __global__ __launch_bounds__(512, 2) void q38_gdn_recurrent_step_ckpt
     q38_gdn_wy::pdl_trigger();
 }
 
+// ----------------------------------------------------------------------------
+// 2a-ReplaySSM. Read-Only Speculative Verify GDN (`Grid (48, 1)`, `Block 512`, Issue #449)
+// Keeps `state_f32` immutable at `pos0` (0 B full-state write-back, 0 B pre-verify snapshot)
+// and records ALL `b_count` compact replay rows (`[b_count, 8288]`) into an independent
+// transient buffer so permanent Prefix/KV block granularity is 100% preserved!
+// Exact `0-ULP` bitwise partner to `q38_gdn_recurrent_step_r32` + `q38_gdn_replay_state_r32`.
+// ----------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(512, 2) void q38_gdn_recurrent_step_replay_ssm_b8_r32(
+    const float* qkv_conv_batch,          // [b_count, 10240]
+    const float* gdn_in_batch,            // [b_count, 16480]
+    const float* __restrict__ a_log,      // [48]
+    const float* __restrict__ dt_bias,    // [48]
+    const float* __restrict__ norm_w,     // [128]
+    int32_t use_sigmoid_gate,
+    int32_t b_count,
+    const float* state_f32,               // [48 * 128 * 128] (READ-ONLY!)
+    float* replay_rows_out,               // [b_count, 8288] independent transient buffer
+    float* gdn_out_batch) {               // [b_count, 6144]
+    __shared__ float smem_q[128];
+    __shared__ float smem_k[128];
+    __shared__ float smem_part[4][129];
+    __shared__ float smem_q_red[4];
+    __shared__ float smem_k_red[4];
+    __shared__ float smem_gate[2];
+
+    const int vh = blockIdx.x;
+    const int kh = vh / 3;
+    const int tid = threadIdx.x;
+    const int ty = tid >> 7;
+    const int dv = tid & 127;
+    const int warp_in_stripe = (tid >> 5) & 3;
+    const int lane = tid & 31;
+    const int dk_base = ty * 32;
+    const float nw_dv = (ty == 0) ? norm_w[dv] : 0.0f;
+    const float al_vh = (tid == 0) ? a_log[vh] : 0.0f;
+    const float dt_vh = (tid == 0) ? dt_bias[vh] : 0.0f;
+    const float* S_vh = state_f32 + static_cast<size_t>(vh) * 16384u;
+
+    q38_gdn_wy::pdl_wait();
+    float s_reg[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        s_reg[i] = S_vh[(dk_base + i) * 128 + dv];
+    }
+
+    for (int b = 0; b < b_count; ++b) {
+        const float* qkv_conv = qkv_conv_batch + static_cast<size_t>(b) * 10240u;
+        const float* zba_buf = gdn_in_batch + static_cast<size_t>(b) * 16480u + 10240u;
+
+        if (ty == 0) {
+            float qv = qkv_conv[kh * 128 + dv];
+            float kv = qkv_conv[2048 + kh * 128 + dv];
+            float q_sq = q38_gdn_wy::warp_sum(qv * qv);
+            float k_sq = q38_gdn_wy::warp_sum(kv * kv);
+            if (lane == 0) {
+                smem_q_red[warp_in_stripe] = q_sq;
+                smem_k_red[warp_in_stripe] = k_sq;
+            }
+            smem_q[dv] = qv;
+            smem_k[dv] = kv;
+            if (dv == 0) {
+                float b_raw = zba_buf[6144 + vh];
+                float a_raw = zba_buf[6192 + vh];
+                float g = -q38_gdn_wy::ptx_exp(al_vh) * q38_gdn_wy::ptx_softplus(a_raw + dt_vh);
+                smem_gate[0] = q38_gdn_wy::ptx_exp(g);
+                smem_gate[1] = q38_gdn_wy::ptx_sigmoid(b_raw);
+            }
+        }
+        __syncthreads();
+
+        if (ty == 0) {
+            float q_tot = smem_q_red[0] + smem_q_red[1] + smem_q_red[2] + smem_q_red[3];
+            float k_tot = smem_k_red[0] + smem_k_red[1] + smem_k_red[2] + smem_k_red[3];
+            smem_q[dv] *= q38_gdn_wy::ptx_rsqrt(q_tot + 1e-6f) * 0.08838834764831845f;
+            smem_k[dv] *= q38_gdn_wy::ptx_rsqrt(k_tot + 1e-6f);
+        }
+        __syncthreads();
+
+        const float decay = smem_gate[0];
+        const float beta = smem_gate[1];
+
+        float kv_p = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            kv_p += (s_reg[i] * decay) * smem_k[dk_base + i];
+        }
+        smem_part[ty][dv] = kv_p;
+        __syncthreads();
+
+        const float kv_mem = (smem_part[0][dv] + smem_part[1][dv]) + (smem_part[2][dv] + smem_part[3][dv]);
+        const float v_val = qkv_conv[4096 + vh * 128 + dv];
+        const float delta = (v_val - kv_mem) * beta;
+
+        if (replay_rows_out != nullptr && ty == 0) {
+            float* rep_row = replay_rows_out + static_cast<size_t>(b) * 8288u;
+            if (vh < 16) {
+                rep_row[vh * 128 + dv] = qkv_conv[2048 + vh * 128 + dv];
+            }
+            rep_row[2048 + vh * 128 + dv] = v_val;
+            if (dv == 0) {
+                rep_row[8192 + vh] = zba_buf[6144 + vh];
+                rep_row[8240 + vh] = zba_buf[6192 + vh];
+            }
+        }
+
+        float out_p = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            float s_new = q38_gdn_wy::gdn_update_value(s_reg[i], decay, smem_k[dk_base + i], delta);
+            s_reg[i] = s_new;
+            out_p += s_new * smem_q[dk_base + i];
+        }
+        __syncthreads();
+        smem_part[ty][dv] = out_p;
+        __syncthreads();
+
+        if (ty == 0) {
+            float out_v = (smem_part[0][dv] + smem_part[1][dv]) + (smem_part[2][dv] + smem_part[3][dv]);
+            float o_sq = q38_gdn_wy::warp_sum(out_v * out_v);
+            if (lane == 0) smem_q_red[warp_in_stripe] = o_sq;
+            smem_q[dv] = out_v;
+        }
+        __syncthreads();
+
+        if (ty == 0) {
+            float o_tot = smem_q_red[0] + smem_q_red[1] + smem_q_red[2] + smem_q_red[3];
+            float inv_rms = q38_gdn_wy::ptx_rsqrt(o_tot * (1.0f / 128.0f) + 1e-6f);
+            float z_val = zba_buf[vh * 128 + dv];
+            float gate_act = use_sigmoid_gate ? q38_gdn_wy::ptx_sigmoid(z_val) : q38_gdn_wy::ptx_silu(z_val);
+            gdn_out_batch[static_cast<size_t>(b) * 6144u + vh * 128 + dv] =
+                smem_q[dv] * inv_rms * nw_dv * gate_act;
+        }
+        __syncthreads();
+    }
+    // Intentionally omit writing `s_reg` back to `S_vh`: `state_f32` remains exact `pos0` checkpoint!
+    q38_gdn_wy::pdl_trigger();
+}
+
 // 2b. `0-ULP` State-Only Mismatch Replay (`Grid (48, 1)`, `Block 512`)
 // Advances `state_f32` (restored to `pos0`) across `0 .. replay_steps - 1` from compact
 // `8,288`-float per-row `(k_conv[2048], v_conv[6144], b_raw[48], a_raw[48])` records!
@@ -422,6 +560,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void q38_gdn_replay_state_r32(
     }
     q38_gdn_wy::pdl_trigger();
 }
+
 
 // ----------------------------------------------------------------------------
 // 3. Chunkwise-64 WY Tensor Core GDN Stage A: `2`-CTA/SM Tensor Core Intra-Chunk Prep

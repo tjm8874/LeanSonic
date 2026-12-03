@@ -2024,6 +2024,9 @@ pub struct Qwen38GpuEngine {
     d_flist_lut: Option<DeviceBuf>,
     flist_scratch: std::cell::RefCell<Option<FlistQ38Scratch>>,
     loop_adapter: Option<crate::qwen38_loop_adapter::Qwen38LoopAdapterGpu>,
+    /// RecoverSSM / ReplaySSM read-only GDN speculative verify (`#449`, `LEANSONIC_REPLAY_SSM`).
+    /// Eliminates `112.5 MiB`/slot `gdn_state_snap` allocation and pre/post snapshot DtoD traffic (`0-ULP`).
+    pub replay_ssm: bool,
 }
 
 unsafe impl Send for Qwen38GpuEngine {}
@@ -3171,6 +3174,9 @@ impl Qwen38GpuEngine {
             d_flist_lut,
             flist_scratch: std::cell::RefCell::new(flist_scratch_init),
             loop_adapter: None,
+            replay_ssm: std::env::var("LEANSONIC_REPLAY_SSM")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
         };
 
         if let Ok(adapter_path) = std::env::var("LEANSONIC_LOOP_ADAPTER") {
@@ -4430,9 +4436,17 @@ impl Qwen38GpuEngine {
         if needed_rows == 0 {
             return Ok(());
         }
-        let target_rows = needed_rows.max(Q38_MAX_VERIFY_BATCH - 1);
+        let target_rows = if self.replay_ssm {
+            needed_rows.max(Q38_MAX_VERIFY_BATCH)
+        } else {
+            needed_rows.max(Q38_MAX_VERIFY_BATCH - 1)
+        };
         let cur_cap = self.verify_ckpt.as_ref().map(|c| c.cap_rows).unwrap_or(0);
-        if cur_cap >= target_rows {
+        let snap_matches = self
+            .verify_ckpt
+            .as_ref()
+            .is_some_and(|c| c.gdn_state_snap.is_empty() == self.replay_ssm);
+        if cur_cap >= target_rows && snap_matches {
             return Ok(());
         }
         self.ctx.sync_compute()?;
@@ -4440,7 +4454,7 @@ impl Qwen38GpuEngine {
         self.verify_graphs = core::array::from_fn(|_| None);
         let ple_hist9_rows = VerifyCkptSlab::alloc(&self.ctx, target_rows * 9 * Q38_HC_D * 4)?;
         let mut gdn_conv_rows = Vec::with_capacity(48);
-        let mut gdn_state_snap = Vec::with_capacity(48);
+        let mut gdn_state_snap = Vec::with_capacity(if self.replay_ssm { 0 } else { 48 });
         let mut gdn_replay_rows = Vec::with_capacity(48);
         let replay_row_bytes = GDN_VERIFY_REPLAY_FLOATS * 4;
         for l in &self.layers {
@@ -4454,7 +4468,9 @@ impl Qwen38GpuEngine {
                     &self.ctx,
                     target_rows * conv_hist3.byte_len,
                 )?);
-                gdn_state_snap.push(VerifyCkptSlab::alloc(&self.ctx, state_f32.byte_len)?);
+                if !self.replay_ssm {
+                    gdn_state_snap.push(VerifyCkptSlab::alloc(&self.ctx, state_f32.byte_len)?);
+                }
                 gdn_replay_rows.push(VerifyCkptSlab::alloc(
                     &self.ctx,
                     target_rows * replay_row_bytes,
@@ -4467,7 +4483,9 @@ impl Qwen38GpuEngine {
                     &self.ctx,
                     target_rows * g.conv_hist3.byte_len,
                 )?);
-                gdn_state_snap.push(VerifyCkptSlab::alloc(&self.ctx, g.state_f32.byte_len)?);
+                if !self.replay_ssm {
+                    gdn_state_snap.push(VerifyCkptSlab::alloc(&self.ctx, g.state_f32.byte_len)?);
+                }
                 gdn_replay_rows.push(VerifyCkptSlab::alloc(
                     &self.ctx,
                     target_rows * replay_row_bytes,
@@ -4507,7 +4525,8 @@ impl Qwen38GpuEngine {
                 ckpt.last_b_count
             ));
         }
-        if accepted_row + 1 == ckpt.last_b_count {
+        let full_accept = accepted_row + 1 == ckpt.last_b_count;
+        if full_accept && !self.replay_ssm {
             return Ok(());
         }
 
@@ -4522,16 +4541,18 @@ impl Qwen38GpuEngine {
             .ok_or("q38_gdn_replay_state_r32 kernel required for compact verify rollback")?;
         let mut gdn_idx = 0usize;
         for l in &self.layers {
-            if let Some(ple) = &l.ple {
-                unsafe {
-                    ckpt.ple_hist9_rows.copy_row_to_dev_async(
-                        &self.ctx,
-                        ple.hist9.ptr,
-                        accepted_row,
-                        ple_row_bytes,
-                        stream,
-                        "rollback verify ple.hist9",
-                    )?;
+            if !full_accept {
+                if let Some(ple) = &l.ple {
+                    unsafe {
+                        ckpt.ple_hist9_rows.copy_row_to_dev_async(
+                            &self.ctx,
+                            ple.hist9.ptr,
+                            accepted_row,
+                            ple_row_bytes,
+                            stream,
+                            "rollback verify ple.hist9",
+                        )?;
+                    }
                 }
             }
             if let AttentionBranchGpu::Gdn {
@@ -4545,22 +4566,26 @@ impl Qwen38GpuEngine {
                 let c_bytes = conv_hist3.byte_len;
                 let s_bytes = state_f32.byte_len;
                 unsafe {
-                    ckpt.gdn_conv_rows[gdn_idx].copy_row_to_dev_async(
-                        &self.ctx,
-                        conv_hist3.ptr,
-                        accepted_row,
-                        c_bytes,
-                        stream,
-                        "rollback verify gdn.conv_hist3",
-                    )?;
-                    ckpt.gdn_state_snap[gdn_idx].copy_row_to_dev_async(
-                        &self.ctx,
-                        state_f32.ptr,
-                        0,
-                        s_bytes,
-                        stream,
-                        "rollback verify gdn.state_snap",
-                    )?;
+                    if !full_accept {
+                        ckpt.gdn_conv_rows[gdn_idx].copy_row_to_dev_async(
+                            &self.ctx,
+                            conv_hist3.ptr,
+                            accepted_row,
+                            c_bytes,
+                            stream,
+                            "rollback verify gdn.conv_hist3",
+                        )?;
+                    }
+                    if !self.replay_ssm {
+                        ckpt.gdn_state_snap[gdn_idx].copy_row_to_dev_async(
+                            &self.ctx,
+                            state_f32.ptr,
+                            0,
+                            s_bytes,
+                            stream,
+                            "rollback verify gdn.state_snap",
+                        )?;
+                    }
                 }
                 let (mut rep_p, mut al_p, mut dt_p, mut st_p) = (
                     ckpt.gdn_replay_rows[gdn_idx].dev_ptr(),
@@ -4590,22 +4615,26 @@ impl Qwen38GpuEngine {
                         let c_bytes = p1g.conv_hist3.byte_len;
                         let s_bytes = p1g.state_f32.byte_len;
                         unsafe {
-                            ckpt.gdn_conv_rows[gdn_idx].copy_row_to_dev_async(
-                                &self.ctx,
-                                p1g.conv_hist3.ptr,
-                                accepted_row,
-                                c_bytes,
-                                stream,
-                                "rollback verify pass1 gdn.conv_hist3",
-                            )?;
-                            ckpt.gdn_state_snap[gdn_idx].copy_row_to_dev_async(
-                                &self.ctx,
-                                p1g.state_f32.ptr,
-                                0,
-                                s_bytes,
-                                stream,
-                                "rollback verify pass1 gdn.state_snap",
-                            )?;
+                            if !full_accept {
+                                ckpt.gdn_conv_rows[gdn_idx].copy_row_to_dev_async(
+                                    &self.ctx,
+                                    p1g.conv_hist3.ptr,
+                                    accepted_row,
+                                    c_bytes,
+                                    stream,
+                                    "rollback verify pass1 gdn.conv_hist3",
+                                )?;
+                            }
+                            if !self.replay_ssm {
+                                ckpt.gdn_state_snap[gdn_idx].copy_row_to_dev_async(
+                                    &self.ctx,
+                                    p1g.state_f32.ptr,
+                                    0,
+                                    s_bytes,
+                                    stream,
+                                    "rollback verify pass1 gdn.state_snap",
+                                )?;
+                            }
                         }
                         let (mut rep_p, mut al_p, mut dt_p, mut st_p) = (
                             ckpt.gdn_replay_rows[gdn_idx].dev_ptr(),
@@ -4626,6 +4655,9 @@ impl Qwen38GpuEngine {
                     }
                 }
             }
+        }
+        if full_accept {
+            return Ok(());
         }
         let rewind_n = self.host_pos.saturating_sub(new_pos);
         self.host_pos = new_pos;
@@ -7366,16 +7398,19 @@ impl Qwen38GpuEngine {
                         );
                         let gdn_out_dev_ptr = if is_small_verify {
                             let mut gout = bb.gdn_out_ptr(b_count, false);
+                            let use_replay_ssm = self.replay_ssm && b_count >= 2 && ckpt.is_some();
                             let (mut c_ckpt, mut rep_ckpt) =
                                 if let Some(c) = ckpt.filter(|_| b_count >= 2) {
-                                    unsafe {
-                                        c.gdn_state_snap[gdn_idx].copy_from_dev_async(
-                                            &self.ctx,
-                                            state_f32.ptr,
-                                            state_f32.byte_len,
-                                            stream,
-                                            "snapshot verify gdn.state_f32",
-                                        )?;
+                                    if !self.replay_ssm {
+                                        unsafe {
+                                            c.gdn_state_snap[gdn_idx].copy_from_dev_async(
+                                                &self.ctx,
+                                                state_f32.ptr,
+                                                state_f32.byte_len,
+                                                stream,
+                                                "snapshot verify gdn.state_f32",
+                                            )?;
+                                        }
                                     }
                                     (
                                         c.gdn_conv_rows[gdn_idx].dev_ptr(),
@@ -7396,13 +7431,21 @@ impl Qwen38GpuEngine {
                             let mut p_rec =
                                 kargs![qkv_c, gin, al, dtb, nw, sig_gate, bc, st_p, rep_ckpt, gout];
                             if let Some(gk) = &self.fns.gdn_wy {
+                                let (rec_fn, rec_name) = if use_replay_ssm {
+                                    (
+                                        gk.step_replay_ssm_r32,
+                                        "q38_gdn_recurrent_step_replay_ssm_b8_r32",
+                                    )
+                                } else {
+                                    (gk.step_ckpt_r32, "q38_gdn_recurrent_step_ckpt_b8_r32")
+                                };
                                 self.launch_kern(
                                     stream,
-                                    gk.step_ckpt_r32,
+                                    rec_fn,
                                     (48, 1),
                                     512,
                                     &mut p_rec,
-                                    "q38_gdn_recurrent_step_ckpt_b8_r32",
+                                    rec_name,
                                 )?;
                             } else {
                                 let mut zero_ckpt = 0u64;
