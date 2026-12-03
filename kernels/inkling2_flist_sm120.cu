@@ -553,8 +553,18 @@ __device__ __forceinline__ int32_t flist_decode_dp4a_group128_bpw6(
     return acc;
 }
 
+template <bool UseLdg = true>
+__device__ __forceinline__ uint32_t flist_ld_code(const uint32_t* p) {
+    if constexpr (UseLdg) {
+        return __ldg(p);
+    } else {
+        return *p;
+    }
+}
+
 // Decodes 128 FLIST weights of a single group into 32 packed `uint32_t` words (`int8_t[128]`)
 // in SMEM for `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` Tensor Core Prefill/Verify.
+template <bool UseLdg = true>
 __device__ __forceinline__ void flist_decode_to_smem_group128(
     const uint32_t* __restrict__ grp_codes,
     const uint8_t* __restrict__ s_lut_u8,
@@ -577,9 +587,9 @@ __device__ __forceinline__ void flist_decode_to_smem_group128(
         #pragma unroll 1
         for (int c = 0; c < 4; ++c) {
             const uint32_t* p = grp_codes + c * 3;
-            const uint32_t w0 = __ldg(p + 0);
-            const uint32_t w1 = __ldg(p + 1);
-            const uint32_t w2 = __ldg(p + 2);
+            const uint32_t w0 = flist_ld_code<UseLdg>(p + 0);
+            const uint32_t w1 = flist_ld_code<UseLdg>(p + 1);
+            const uint32_t w2 = flist_ld_code<UseLdg>(p + 2);
             const int j0 = c * 8;
             FLIST_STORE_QUAD_U8(w0, w0 >> 3, w0 >> 6, w0 >> 9, j0 + 0);
             FLIST_STORE_QUAD_U8(w0 >> 12, w0 >> 15, w0 >> 18, w0 >> 21, j0 + 1);
@@ -600,11 +610,11 @@ __device__ __forceinline__ void flist_decode_to_smem_group128(
         #pragma unroll 1
         for (int c = 0; c < 2; ++c) {
             const uint32_t* p = grp_codes + c * 5;
-            const uint32_t w0 = __ldg(p + 0);
-            const uint32_t w1 = __ldg(p + 1);
-            const uint32_t w2 = __ldg(p + 2);
-            const uint32_t w3 = __ldg(p + 3);
-            const uint32_t w4w = __ldg(p + 4);
+            const uint32_t w0 = flist_ld_code<UseLdg>(p + 0);
+            const uint32_t w1 = flist_ld_code<UseLdg>(p + 1);
+            const uint32_t w2 = flist_ld_code<UseLdg>(p + 2);
+            const uint32_t w3 = flist_ld_code<UseLdg>(p + 3);
+            const uint32_t w4w = flist_ld_code<UseLdg>(p + 4);
             const int j0 = c * 16;
             FLIST_SMEM_25(w0,                              j0 +  0);
             FLIST_SMEM_25(w0 >> 10,                        j0 +  1);
@@ -633,13 +643,13 @@ __device__ __forceinline__ void flist_decode_to_smem_group128(
         #pragma unroll 1
         for (int c = 0; c < 2; ++c) {
             const uint32_t* p = grp_codes + c * 7;
-            const uint32_t w0 = __ldg(p + 0);
-            const uint32_t w1 = __ldg(p + 1);
-            const uint32_t w2 = __ldg(p + 2);
-            const uint32_t w3 = __ldg(p + 3);
-            const uint32_t w4w = __ldg(p + 4);
-            const uint32_t w5 = __ldg(p + 5);
-            const uint32_t w6 = __ldg(p + 6);
+            const uint32_t w0 = flist_ld_code<UseLdg>(p + 0);
+            const uint32_t w1 = flist_ld_code<UseLdg>(p + 1);
+            const uint32_t w2 = flist_ld_code<UseLdg>(p + 2);
+            const uint32_t w3 = flist_ld_code<UseLdg>(p + 3);
+            const uint32_t w4w = flist_ld_code<UseLdg>(p + 4);
+            const uint32_t w5 = flist_ld_code<UseLdg>(p + 5);
+            const uint32_t w6 = flist_ld_code<UseLdg>(p + 6);
             const int j0 = c * 16;
             FLIST_SMEM_35(w0,                              j0 +  0);
             FLIST_SMEM_35(w0 >> 14,                        j0 +  1);
@@ -667,7 +677,7 @@ __device__ __forceinline__ void flist_decode_to_smem_group128(
             FLIST_BPW4_QUAD_EMIT((W16), dst_u32[(J_IDX)] = w4)
         #pragma unroll 1
         for (int c = 0; c < 16; ++c) {
-            const uint32_t w = __ldg(grp_codes + c);
+            const uint32_t w = flist_ld_code<UseLdg>(grp_codes + c);
             const int j0 = c * 2;
             FLIST_SMEM_40(w,       j0 + 0);
             FLIST_SMEM_40(w >> 16, j0 + 1);
@@ -682,9 +692,9 @@ __device__ __forceinline__ void flist_decode_to_smem_group128(
         #pragma unroll 1
         for (int c = 0; c < 8; ++c) {
             const uint32_t* p = grp_codes + c * 3;
-            const uint32_t w0 = __ldg(p + 0);
-            const uint32_t w1 = __ldg(p + 1);
-            const uint32_t w2 = __ldg(p + 2);
+            const uint32_t w0 = flist_ld_code<UseLdg>(p + 0);
+            const uint32_t w1 = flist_ld_code<UseLdg>(p + 1);
+            const uint32_t w2 = flist_ld_code<UseLdg>(p + 2);
             const int j0 = c * 4;
             FLIST_SMEM_60(w0,                          j0 + 0);
             FLIST_SMEM_60(__funnelshift_r(w0, w1, 24), j0 + 1);
@@ -2690,11 +2700,12 @@ __device__ __forceinline__ void flist_cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(Keep) : "memory");
 }
 
-// Kernel 16: Active-Expert Coalesced `128B` FLIST -> `INT8` Layer Unpacker (`0-ULP`, `STACK: 0`, Issue #418)
-// Grid: `((rows * n_groups + 127) / 128, 512, 1)`, Block: `128` (`17,152 B` SMEM -> `3 CTAs/SM`, `64 KiB` L1).
+// Kernel 16: Active-Expert Coalesced `128B` FLIST -> `INT8` Layer Unpacker (`0-ULP`, `STACK: 0`, Issue #418/#462)
+// Grid: `((rows * n_groups + 127) / 128, 512, 1)`, Block: `128` (`25,344 B` SMEM -> `2 CTAs/SM`, `64 KiB` L1).
 // Decodes each active expert (`cnt > 0`) ONCE per chunk into planar `INT8` (`w_i8_u32`: `[512, rows * n_groups, 32]`)
-// and group multipliers (`sh_out`: `[512, rows * n_groups]`) using conflict-free `s_W[128][33]` + `128B` warp stores!
-extern "C" __global__ void __launch_bounds__(128, 3) flist_q38_unpack_active_i8(
+// and group multipliers (`sh_out`: `[512, rows * n_groups]`) using coalesced `s_codes` staging + conflict-free
+// `s_W[128][33]` + `128-bit` (`uint4`) coalesced global stores!
+extern "C" __global__ void __launch_bounds__(128, 2) flist_q38_unpack_active_i8(
     const uint32_t* __restrict__ all_codes_u32,
     const uint64_t* __restrict__ expert_offsets,
     const uint32_t* __restrict__ expert_half_bpw,
@@ -2721,12 +2732,11 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_q38_unpack_active_i8(
     }
 
     __shared__ alignas(256) int32_t s_lut_w[64];
+    __shared__ uint32_t s_codes[128 * 16];
     __shared__ uint32_t s_W[128][33];
 
     const int tid = threadIdx.x;
     if (tid < 64) s_lut_w[tid] = lut_i8_u32[tid];
-    __syncthreads();
-    const uint8_t* s_lut_u8 = reinterpret_cast<const uint8_t*>(s_lut_w);
 
     const uint32_t hb_word = expert_half_bpw[exp_id >> 2];
     const int32_t half_bpw = static_cast<int32_t>((hb_word >> ((exp_id & 3) * 8)) & 0xFFu);
@@ -2736,12 +2746,30 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_q38_unpack_active_i8(
         u8_scales ? static_cast<size_t>(n_groups) : ((static_cast<size_t>(n_groups) + 3u) >> 2);
     const size_t exp_shift_byte_base = static_cast<size_t>(exp_id) * rows * shift_bytes_per_row;
 
+    const bool stage_codes = (half_bpw <= 8);
+    if (stage_codes) {
+        const int valid_groups = min(128, total_groups - base_gi);
+        const size_t total_words = static_cast<size_t>(valid_groups) * grp_words;
+        const uint32_t* __restrict__ src_base =
+            all_codes_u32 + exp_word_base + static_cast<size_t>(base_gi) * grp_words;
+        for (size_t idx = static_cast<size_t>(tid); idx < total_words; idx += 128u) {
+            s_codes[idx] = __ldg(src_base + idx);
+        }
+    }
+    __syncthreads();
+    const uint8_t* s_lut_u8 = reinterpret_cast<const uint8_t*>(s_lut_w);
+
     const int gi = base_gi + tid;
     if (gi < total_groups) {
         const int my_row = gi / n_groups;
         const int my_g = gi - my_row * n_groups;
-        const size_t w_off = exp_word_base + static_cast<size_t>(gi) * grp_words;
-        flist_decode_to_smem_group128(all_codes_u32 + w_off, s_lut_u8, half_bpw, s_W[tid]);
+        if (stage_codes) {
+            flist_decode_to_smem_group128<false>(
+                s_codes + static_cast<size_t>(tid) * grp_words, s_lut_u8, half_bpw, s_W[tid]);
+        } else {
+            const size_t w_off = exp_word_base + static_cast<size_t>(gi) * grp_words;
+            flist_decode_to_smem_group128<true>(all_codes_u32 + w_off, s_lut_u8, half_bpw, s_W[tid]);
+        }
         sh_out[static_cast<size_t>(exp_id) * total_groups + gi] = flist_load_group_mult(
             all_shifts_u32, exp_shift_byte_base, shift_bytes_per_row, my_row, my_g, u8_scales);
     }
@@ -2749,13 +2777,18 @@ extern "C" __global__ void __launch_bounds__(128, 3) flist_q38_unpack_active_i8(
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int g_in_warp = lane >> 3;  // 0..3 (4 groups per warp per step)
+    const int u4_idx = lane & 7;      // 0..7 (8 uint4s = 128 B per group)
+    const int w4_off = u4_idx * 4;
     const size_t exp_out_base = static_cast<size_t>(exp_id) * total_groups;
     #pragma unroll
-    for (int step = 0; step < 32; ++step) {
-        const int local_i = step * 4 + warp;
+    for (int step = 0; step < 8; ++step) {
+        const int local_i = step * 16 + warp * 4 + g_in_warp;
         const int out_gi = base_gi + local_i;
         if (out_gi < total_groups) {
-            w_i8_u32[(exp_out_base + out_gi) * 32u + lane] = s_W[local_i][lane];
+            const uint32_t* row = s_W[local_i] + w4_off;
+            uint4* dst4 = reinterpret_cast<uint4*>(w_i8_u32 + (exp_out_base + out_gi) * 32u);
+            dst4[u4_idx] = make_uint4(row[0], row[1], row[2], row[3]);
         }
     }
     pdl_trigger();
