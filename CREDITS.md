@@ -272,6 +272,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Ideas we learned from:**
   - 8-slot Global Attention persistent external memory attachment (`5_p0, 11_p0, 17_p0, 11_p1, 17_p1, 11_p2, 17_p2, 23_p0`), 3-stream `(xq, xk, xv)` read/write projections, gated delta rule (`S <- S*decay + u*(val - u^T S)`), 2-pass Sleep Consolidation, Stage-1 Neural Write-Gate (`wg_max`), and portable `12.58 MB` `memory_state.safetensors` wire format (Issue `#258`), implemented cleanly in `kernels/inkling2_memt_sm120.cu` and `crates/leansonic-core/src/inkling2_memt.rs` with formal Lean 4 proofs in `spec/LeanSonic/Proofs/MemT.lean`.
 
+## OpenAI `tool_choice` & Multi-Turn Prefix Invariance Audit Insights (`v2.2.1`, Issue `#447`)
+
+- **Audit references:**
+  - `jesdga95/basalt` (MIT License, Issues `#1209` / `#1210`): real-world agentic findings on `tool_choice: "required"` / Named Function enforcement and empty-byte control-token safety (token-ID logit masking instead of text-regex triggers).
+  - `ashhart/TensorFold` (Apache License 2.0, PR `#6179`): multi-turn chat template prefix byte invariance regression guard preventing silent Sticky-Slot / Prompt-Park cache invalidation.
+- **Clean-room implementation:** Implemented independently in `crates/leansonic-core/src/serving.rs` (`ToolChoice::NamedFunction`, `parse_tool_choice_field`, `ToolChoiceEnforcer`, `render_inkling2_multiturn_bytes`, `render_qwen38_multiturn_bytes`) with formal Lean 4 proofs in `spec/LeanSonic/Proofs/ServingAndPrompt.lean`.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
