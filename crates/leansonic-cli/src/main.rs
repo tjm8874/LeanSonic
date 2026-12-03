@@ -79,7 +79,11 @@ fn print_help() {
         "  leansonic canary --weights <dir> [--short-only] [--long] [--long-only] [--no-spec]"
     );
     println!("  leansonic serve [--weights <dir>] [--spec 0..7|auto] [--effort none|low|high] [--host 127.0.0.1] [--port 8080] [--model inkling-2-mini]");
-    println!("  leansonic quantize-flist --input <bf16_dir> [--base <q38_dir>] --output <out_dir> [--bpw 2.5|3.0|3.5|4.0|6.0] [--scale-mode u8|shift2] [--beam 8] [--device auto|cuda|cpu] [--max-layers N] [--threads N]");
+    println!("  leansonic quantize-flist --input <bf16_dir> [--base <q38_dir>] --output <out_dir> [--bpw 2.5|3.0|3.5|4.0|6.0] [--scale-mode u8|shift2] [--beam 8..128] [--cd-iters N] [--hq] [--calib <file.fcal>] [--device auto|cuda|cpu] [--max-layers N] [--threads N]");
+    println!("  leansonic collect-calib --weights <model_dir> --output <calib.fcal> [--text <corpus.txt>] [--max-tokens N]");
+    println!("  leansonic init-config --preset <16gb-inkling|32gb-inkling|72gb-qwen38> [--output <config.json>]");
+    println!("  leansonic dump-config [--config <config.json>] [--preset <name>] [--sha256-only]");
+    println!("  leansonic --config <config.json> <subcommand> [CLI overrides...]");
     println!(
         "  leansonic info            Print Lean-verified SM120, Hybrid Pool & Offload constants"
     );
@@ -1752,14 +1756,88 @@ fn cmd_tune() {
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
+    let is_dump_or_init = matches!(
+        raw_args.get(1).map(|s| s.as_str()),
+        Some("init-config" | "dump-config")
+    );
     let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
-    for a in raw_args {
+    let mut global_config_path: Option<String> = None;
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let a = &raw_args[i];
         if a == "--sparse-kv" {
             env::set_var("LEANSONIC_SPARSE_KV", "1");
+        } else if !is_dump_or_init && a == "--config" {
+            if let Some(p) = raw_args.get(i + 1) {
+                global_config_path = Some(p.clone());
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing path after `--config`");
+                return ExitCode::FAILURE;
+            }
         } else {
-            args.push(a);
+            args.push(a.clone());
         }
+        i += 1;
     }
+
+    if let Some(cfg_path) = global_config_path {
+        let cfg =
+            match leansonic_core::config::LeanSonicConfig::load_from_file(Path::new(&cfg_path)) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        // Bridge config.json settings into runtime env defaults (CLI flags still take top precedence).
+        cfg.apply_to_env(true);
+        let has_flag = |f: &str| args.iter().skip(1).any(|x| x == f);
+        let mut extra: Vec<String> = Vec::new();
+        if !has_flag("--weights") && !has_flag("-w") {
+            if let Some(w) = cfg.get_str("model", "weights") {
+                extra.push("--weights".into());
+                extra.push(w.to_string());
+            }
+        }
+        if !has_flag("--spec") {
+            match cfg.get("speculative", "spec_depth") {
+                Some(leansonic_core::config::ConfigVal::Str(s)) => {
+                    extra.push("--spec".into());
+                    extra.push(s.clone());
+                }
+                Some(leansonic_core::config::ConfigVal::Nat(n)) if *n > 0 => {
+                    extra.push("--spec".into());
+                    extra.push(n.to_string());
+                }
+                _ => {}
+            }
+        }
+        if !has_flag("--effort") {
+            if let Some(eff) = cfg.get_str("model", "effort") {
+                if eff != "none" {
+                    extra.push("--effort".into());
+                    extra.push(eff.to_string());
+                }
+            }
+        }
+        if matches!(args.get(1).map(|s| s.as_str()), Some("serve")) {
+            if !has_flag("--host") {
+                if let Some(h) = cfg.get_str("serving", "host") {
+                    extra.push("--host".into());
+                    extra.push(h.to_string());
+                }
+            }
+            if !has_flag("--port") {
+                if let Some(p) = cfg.get_u64("serving", "port") {
+                    extra.push("--port".into());
+                    extra.push(p.to_string());
+                }
+            }
+        }
+        args.extend(extra);
+    }
+
     if args.iter().skip(1).any(|a| a == "-p" || a == "--prompt") {
         return match cmd_prompt(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
@@ -1828,6 +1906,20 @@ fn main() -> ExitCode {
             }
         },
         Some("collect-calib") => match cmd_collect_calib(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("init-config") => match cmd_init_config(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("dump-config") => match cmd_dump_config(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[ERROR] {e}");
@@ -2141,6 +2233,92 @@ fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
         "{{\"calib_file\":\"{}\",\"tokens\":{},\"layers\":{},\"size_mib\":{:.2},\"elapsed_s\":{:.2}}}",
         out_path, processed, calib.n_layers, file_mb, elapsed
     );
+    Ok(())
+}
+
+/// Emits a canonical Self-Documented `config.json` (`schema_version: "2.0"`) from a preset
+/// (`16gb-inkling`, `32gb-inkling`, `72gb-qwen38`) or Lean-verified defaults (Issue #410).
+fn cmd_init_config(args: &[String]) -> Result<(), String> {
+    use leansonic_core::config::LeanSonicConfig;
+
+    let mut preset: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--preset" => {
+                i += 1;
+                preset = Some(
+                    args.get(i)
+                        .ok_or("missing --preset value (16gb-inkling|32gb-inkling|72gb-qwen38)")?
+                        .clone(),
+                );
+            }
+            "--output" | "-o" => {
+                i += 1;
+                output = Some(args.get(i).ok_or("missing --output <path> value")?.clone());
+            }
+            other => return Err(format!("unknown init-config argument `{other}`")),
+        }
+        i += 1;
+    }
+
+    let cfg = match preset.as_deref() {
+        Some(p) => LeanSonicConfig::from_preset(p)?,
+        None => LeanSonicConfig::from_defaults(),
+    };
+    let json = cfg.to_self_documented_json();
+    let sha = cfg.sha256_hex();
+
+    if let Some(path) = output {
+        std::fs::write(&path, &json).map_err(|e| format!("write `{path}`: {e}"))?;
+        eprintln!("[init-config] Wrote Self-Documented v2.0 config to `{path}` (sha256: {sha})");
+    } else {
+        print!("{json}");
+    }
+    Ok(())
+}
+
+/// Prints the resolved canonical Self-Documented `config.json` and deterministic SHA-256
+/// receipt (Issue #410), suitable for attaching to benchmark receipts.
+fn cmd_dump_config(args: &[String]) -> Result<(), String> {
+    use leansonic_core::config::LeanSonicConfig;
+
+    let mut cfg_path: Option<String> = None;
+    let mut preset: Option<String> = None;
+    let mut sha_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                cfg_path = Some(args.get(i).ok_or("missing --config <path> value")?.clone());
+            }
+            "--preset" => {
+                i += 1;
+                preset = Some(args.get(i).ok_or("missing --preset value")?.clone());
+            }
+            "--sha256-only" => sha_only = true,
+            other => return Err(format!("unknown dump-config argument `{other}`")),
+        }
+        i += 1;
+    }
+
+    let cfg = if let Some(path) = cfg_path {
+        LeanSonicConfig::load_from_file(Path::new(&path))?
+    } else if let Some(p) = preset {
+        LeanSonicConfig::from_preset(&p)?
+    } else {
+        LeanSonicConfig::from_defaults()
+    };
+
+    let sha = cfg.sha256_hex();
+    if sha_only {
+        println!("{sha}");
+    } else {
+        print!("{}", cfg.to_self_documented_json());
+        eprintln!("[dump-config] effective_config_sha256={sha}");
+    }
     Ok(())
 }
 

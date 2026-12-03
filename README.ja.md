@@ -73,6 +73,26 @@
 
 ---
 
+## 統一 Self-Documented `config.json`（`v2.0.0`, Issue `#410`）
+
+LeanSonic `v2.0.0` では、分散していた CLI 引数と `LEANSONIC_*` 環境変数を **Lean 4 形式検証済みの Self-Documented `config.json`**（`schema_version: "2.0"`・外部依存ゼロ）へ統一しました。全パラメータに `Description` / `Range` / `Default` / `Setting` を持たせ、タイポ修正候補つきの厳格バリデーションと Lean 証明済みの優先順位（`CLI > config.json > Default`）を強制します。
+
+```bash
+# GPU / モデル別の推奨 Self-Documented config.json を生成 (16gb-inkling | 32gb-inkling | 72gb-qwen38)
+leansonic init-config --preset 16gb-inkling --output leansonic.json
+
+# config.json を指定して起動（CLI 明示フラグが最優先）
+leansonic --config leansonic.json serve
+
+# 解決済み Effective Config JSON と決定論的 SHA-256 レシートを出力
+leansonic dump-config --config leansonic.json
+```
+
+- **Lean 4 自動生成パラメータリファレンス:** [`docs/CONFIG_REFERENCE.md`](./docs/CONFIG_REFERENCE.md)
+- **v1.x → v2.0.0 移行ガイド ＆ 全 `LEANSONIC_*` 変数一覧:** [`docs/MIGRATION_v2.ja.md`](./docs/MIGRATION_v2.ja.md)（[English](./docs/MIGRATION_v2.md)）
+
+---
+
 ## モデルの準備方法
 
 VRAM 容量別の推奨パック・テキスト専用軽量化・FLIST `3.0 bpw` 量子化・ドラフター配置・トラブルシューティングの全手順は **[docs/MODEL_PREPARATION.ja.md](./docs/MODEL_PREPARATION.ja.md)**（[English Guide](./docs/MODEL_PREPARATION.md)）にまとめています。

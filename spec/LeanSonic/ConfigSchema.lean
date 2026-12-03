@@ -1,0 +1,262 @@
+/-
+  LeanSonic v2.0.0 — Formal Self-Documented `config.json` Schema (Issue #410)
+  ===========================================================================
+  Single Source of Truth (SSOT) for LeanSonic's unified `schema_version: "2.0"`
+  configuration grammar. Every parameter carries:
+    - `group`, `name`
+    - `description`, `rangeDesc` (human-readable Self-Documented JSON fields)
+    - `domain` (algebraic value-range specification)
+    - `defaultVal` (Lean-proved to satisfy `valueInDomain`)
+    - `cliFlag`, `legacyEnvVar` (unique 1-to-1 CLI & legacy env-var mapping)
+
+  Compile-time formal theorems (0 `sorry`, 0 `native_decide`, 0 custom `axiom`):
+    1. `config_defaults_in_range`    — every `Default` satisfies its own `Domain`
+    2. `config_unique_param_keys`    — all `(group, name)` pairs are pairwise distinct
+    3. `config_unique_cli_flags`     — all non-empty CLI flags are pairwise distinct
+    4. `config_unique_legacy_envs`   — all non-empty legacy `LEANSONIC_*` env vars are distinct
+    5. `config_non_empty_docs`       — every parameter has non-empty `Description` and `Range`
+    6. `config_precedence_laws`      — `CLI > config.json > Default` is associative & deterministic
+-/
+import LeanSonic.Axioms
+
+namespace LeanSonic.ConfigSchema
+
+/-- Canonical configuration schema version emitted into every `config.json`. -/
+def schemaVersion : String := "2.0"
+
+/-- Algebraic domain of a configuration parameter. -/
+inductive ParamDomain where
+  | natRange (lo hi : Nat)
+  | natSet (allowed : List Nat)
+  | natRangeOrAuto (lo hi : Nat)
+  | boolVal
+  | enumStr (allowed : List String)
+  | optPath
+  | nonEmptyStr
+deriving DecidableEq, Repr
+
+/-- Typed JSON scalar value for defaults and settings. -/
+inductive ParamValue where
+  | vNat (n : Nat)
+  | vBool (b : Bool)
+  | vStr (s : String)
+  | vNull
+deriving DecidableEq, Repr
+
+/-- Decidable domain membership predicate (mirrored 1-to-1 by the Rust validator). -/
+def valueInDomain : ParamDomain → ParamValue → Bool
+  | .natRange lo hi, .vNat n => decide (lo ≤ n ∧ n ≤ hi)
+  | .natSet allowed, .vNat n => allowed.contains n
+  | .natRangeOrAuto lo hi, .vNat n => decide (lo ≤ n ∧ n ≤ hi)
+  | .natRangeOrAuto _ _, .vStr s => decide (s == "auto")
+  | .boolVal, .vBool _ => true
+  | .enumStr allowed, .vStr s => allowed.contains s
+  | .optPath, .vNull => true
+  | .optPath, .vStr s => decide (s.length > 0)
+  | .nonEmptyStr, .vStr s => decide (s.length > 0)
+  | _, _ => false
+
+/-- Complete SSOT specification of one Self-Documented `config.json` parameter. -/
+structure ParamSpec where
+  group        : String
+  name         : String
+  description  : String
+  rangeDesc    : String
+  domain       : ParamDomain
+  defaultVal   : ParamValue
+  cliFlag      : String
+  legacyEnvVar : String
+deriving DecidableEq, Repr
+
+/-- Canonical v2.0.0 parameter catalog (`4` groups, `25` parameters). -/
+def configCatalog : List ParamSpec :=
+  [ -- Group 1: `model`
+    { group := "model", name := "weights"
+    , description := "Path to model weights directory (FLIST v1/v2, NVFP4, or Qwen3.8 pack)"
+    , rangeDesc := "non-empty filesystem path | null"
+    , domain := .optPath, defaultVal := .vNull
+    , cliFlag := "--weights", legacyEnvVar := "LEANSONIC_Q38_MODEL" }
+  , { group := "model", name := "dflash2_dir"
+    , description := "Optional path to DFlash 2 block-drafter weights directory for Inkling-2-Mini"
+    , rangeDesc := "non-empty filesystem path | null"
+    , domain := .optPath, defaultVal := .vNull
+    , cliFlag := "--dflash2-dir", legacyEnvVar := "LEANSONIC_DFLASH2_DIR" }
+  , { group := "model", name := "max_context"
+    , description := "Maximum context length in tokens allocated for KV / attention state"
+    , rangeDesc := "128 to 1048576"
+    , domain := .natRange 128 1048576, defaultVal := .vNat 16384
+    , cliFlag := "--ctx", legacyEnvVar := "LEANSONIC_CTX" }
+  , { group := "model", name := "effort"
+    , description := "Reasoning effort level for chat templates"
+    , rangeDesc := "\"none\" | \"low\" | \"high\""
+    , domain := .enumStr ["none", "low", "high"], defaultVal := .vStr "none"
+    , cliFlag := "--effort", legacyEnvVar := "" }
+
+  -- Group 2: `memory`
+  , { group := "memory", name := "kv_cache"
+    , description := "KV cache storage precision (auto selects optimal format per architecture)"
+    , rangeDesc := "\"auto\" | \"fp16\" | \"int8\" | \"nvfp4\""
+    , domain := .enumStr ["auto", "fp16", "int8", "nvfp4"], defaultVal := .vStr "auto"
+    , cliFlag := "--kv", legacyEnvVar := "LEANSONIC_KV" }
+  , { group := "memory", name := "sparse_kv"
+    , description := "Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context"
+    , rangeDesc := "true | false"
+    , domain := .boolVal, defaultVal := .vBool false
+    , cliFlag := "--sparse-kv", legacyEnvVar := "LEANSONIC_SPARSE_KV" }
+  , { group := "memory", name := "sparse_kv_window"
+    , description := "GPU working-set window size W (tokens) when sparse_kv is enabled"
+    , rangeDesc := "256 to 65536"
+    , domain := .natRange 256 65536, defaultVal := .vNat 2048
+    , cliFlag := "--sparse-kv-w", legacyEnvVar := "LEANSONIC_SPARSE_KV_W" }
+  , { group := "memory", name := "sparse_kv_host_format"
+    , description := "Host-RAM KV compression format for BasinKV offload"
+    , rangeDesc := "\"wht4\" | \"i8\""
+    , domain := .enumStr ["wht4", "i8"], defaultVal := .vStr "wht4"
+    , cliFlag := "--sparse-kv-format", legacyEnvVar := "LEANSONIC_SPARSE_KV_HOST_FORMAT" }
+  , { group := "memory", name := "gpu_scales"
+    , description := "Expert scale plane layout on GPU (packed saves ~398 MB VRAM on Inkling-2)"
+    , rangeDesc := "\"packed\" | \"raw\""
+    , domain := .enumStr ["packed", "raw"], defaultVal := .vStr "packed"
+    , cliFlag := "--gpu-scales", legacyEnvVar := "LEANSONIC_GPU_SCALES" }
+  , { group := "memory", name := "prefill_chunk"
+    , description := "Chunked prefill slice size in tokens (64-aligned)"
+    , rangeDesc := "64 | 128 | 256 | 512 | 1024"
+    , domain := .natSet [64, 128, 256, 512, 1024], defaultVal := .vNat 512
+    , cliFlag := "--prefill-chunk", legacyEnvVar := "LEANSONIC_PREFILL_CHUNK" }
+  , { group := "memory", name := "engram_policy"
+    , description := "Qwen3.8 Engram / PLE table placement policy across VRAM and Host RAM"
+    , rangeDesc := "\"auto\" | \"vram\" | \"host\" | \"thp\" | \"off\""
+    , domain := .enumStr ["auto", "vram", "host", "thp", "off"], defaultVal := .vStr "auto"
+    , cliFlag := "--engram", legacyEnvVar := "LEANSONIC_Q38_ENGRAM" }
+  , { group := "memory", name := "engram_headroom_gib"
+    , description := "VRAM headroom in GiB reserved before pinning Engram rows on GPU"
+    , rangeDesc := "0 to 128"
+    , domain := .natRange 0 128, defaultVal := .vNat 8
+    , cliFlag := "--engram-headroom-gib", legacyEnvVar := "LEANSONIC_Q38_ENGRAM_HEADROOM_GIB" }
+  , { group := "memory", name := "prompt_park_gib"
+    , description := "Host-RAM budget in GiB for 0-ULP PromptParkPool long-context snapshot parking"
+    , rangeDesc := "0 to 256"
+    , domain := .natRange 0 256, defaultVal := .vNat 4
+    , cliFlag := "--prompt-park-gib", legacyEnvVar := "LEANSONIC_PROMPT_PARK_GIB" }
+  , { group := "memory", name := "vram_reserve_mib"
+    , description := "Safety VRAM reserve in MiB kept free for CUDA driver and allocator headroom"
+    , rangeDesc := "0 to 65536"
+    , domain := .natRange 0 65536, defaultVal := .vNat 512
+    , cliFlag := "--vram-reserve-mib", legacyEnvVar := "LEANSONIC_VRAM_RESERVE_MIB" }
+
+  -- Group 3: `speculative`
+  , { group := "speculative", name := "spec_depth"
+    , description := "Speculative draft depth (0 = solo, 1..16, or \"auto\" adaptive DraftPolicy)"
+    , rangeDesc := "0 to 16 | \"auto\""
+    , domain := .natRangeOrAuto 0 16, defaultVal := .vNat 0
+    , cliFlag := "--spec", legacyEnvVar := "LEANSONIC_SPEC_K" }
+  , { group := "speculative", name := "mtp_vocab"
+    , description := "Qwen3.8 MTP draft vocabulary size (0 = auto, 32768 = compact, 248320 = full)"
+    , rangeDesc := "0 | 32768 | 248320"
+    , domain := .natSet [0, 32768, 248320], defaultVal := .vNat 0
+    , cliFlag := "--mtp-vocab", legacyEnvVar := "LEANSONIC_Q38_MTP_VOCAB" }
+  , { group := "speculative", name := "spec_copy"
+    , description := "Enable zero-weight SuffixDrafter context-copy speculative proposals"
+    , rangeDesc := "true | false"
+    , domain := .boolVal, defaultVal := .vBool true
+    , cliFlag := "--spec-copy", legacyEnvVar := "LEANSONIC_SPEC_COPY" }
+  , { group := "speculative", name := "certified_head"
+    , description := "Enable outward-rounded Cauchy-Schwarz certified proxy greedy LM head (0-ULP)"
+    , rangeDesc := "true | false"
+    , domain := .boolVal, defaultVal := .vBool true
+    , cliFlag := "--cert-head", legacyEnvVar := "LEANSONIC_CERT_HEAD" }
+
+  -- Group 4: `serving`
+  , { group := "serving", name := "host"
+    , description := "Bind address for OpenAI-compatible HTTP/SSE server"
+    , rangeDesc := "non-empty IP or hostname"
+    , domain := .nonEmptyStr, defaultVal := .vStr "127.0.0.1"
+    , cliFlag := "--host", legacyEnvVar := "" }
+  , { group := "serving", name := "port"
+    , description := "TCP listen port for OpenAI-compatible HTTP/SSE server"
+    , rangeDesc := "1 to 65535"
+    , domain := .natRange 1 65535, defaultVal := .vNat 8080
+    , cliFlag := "--port", legacyEnvVar := "" }
+  , { group := "serving", name := "max_slots"
+    , description := "Maximum concurrent serving / multi-sequence slots C"
+    , rangeDesc := "1 to 64"
+    , domain := .natRange 1 64, defaultVal := .vNat 1
+    , cliFlag := "--slots", legacyEnvVar := "LEANSONIC_SEQS" }
+  , { group := "serving", name := "cpu_governor"
+    , description := "Enable cooperative host CPU governor with 3-sample median hysteresis"
+    , rangeDesc := "true | false"
+    , domain := .boolVal, defaultVal := .vBool false
+    , cliFlag := "--cpu-governor", legacyEnvVar := "LEANSONIC_CPU_GOVERNOR" }
+  , { group := "serving", name := "cpu_moe_threads"
+    , description := "Worker thread count for CPU MoE offload (0 = auto-detect)"
+    , rangeDesc := "0 to 256"
+    , domain := .natRange 0 256, defaultVal := .vNat 0
+    , cliFlag := "--cpu-moe-threads", legacyEnvVar := "LEANSONIC_CPU_MOE_THREADS" }
+  , { group := "serving", name := "pool_warm"
+    , description := "Enable CPU L2/L3 worker-pool cache warm-up during spilled MoE inference"
+    , rangeDesc := "true | false"
+    , domain := .boolVal, defaultVal := .vBool false
+    , cliFlag := "--pool-warm", legacyEnvVar := "LEANSONIC_POOL_WARM" }
+  , { group := "serving", name := "enable_vram_endpoint"
+    , description := "Expose loopback-only POST /v1/vram cooperative VRAM resize endpoint"
+    , rangeDesc := "true | false"
+    , domain := .boolVal, defaultVal := .vBool false
+    , cliFlag := "--enable-vram-endpoint", legacyEnvVar := "" }
+  ]
+
+-- ============================================================================
+-- Compile-Time Formal Theorems (Gate 1 — 0 `sorry`, 0 custom `axiom`)
+-- ============================================================================
+
+/-- **Theorem 1 (`default_in_range`)**: Every parameter's `Default` satisfies its own `Domain`. -/
+theorem config_defaults_in_range :
+    (configCatalog.all (fun p => valueInDomain p.domain p.defaultVal)) = true := by
+  decide
+
+/-- **Theorem 2 (`unique_param_keys`)**: All `(group, name)` keys are pairwise distinct. -/
+theorem config_unique_param_keys :
+    (configCatalog.map (fun p => (p.group, p.name))).Nodup := by
+  decide
+
+/-- **Theorem 3 (`unique_cli_flags`)**: All non-empty CLI flags are pairwise distinct. -/
+theorem config_unique_cli_flags :
+    ((configCatalog.map (fun p => p.cliFlag)).filter (fun s => s != "")).Nodup := by
+  decide
+
+/-- **Theorem 4 (`unique_legacy_envs`)**: All non-empty legacy `LEANSONIC_*` env vars are distinct. -/
+theorem config_unique_legacy_envs :
+    ((configCatalog.map (fun p => p.legacyEnvVar)).filter (fun s => s != "")).Nodup := by
+  decide
+
+/-- **Theorem 5 (`non_empty_docs`)**: Every parameter has non-empty `Description` and `Range`. -/
+theorem config_non_empty_docs :
+    (configCatalog.all (fun p => p.description.length > 0 && p.rangeDesc.length > 0)) = true := by
+  decide
+
+/-- Option-layer precedence merge (`hi` overrides `lo`). -/
+def mergeLayer {α : Type} (hi lo : Option α) : Option α :=
+  match hi with
+  | some v => some v
+  | none => lo
+
+/-- Effective resolution with precedence `CLI > config.json > Default`. -/
+def resolveEffective {α : Type} (cli cfg : Option α) (defVal : α) : α :=
+  match mergeLayer cli cfg with
+  | some v => v
+  | none => defVal
+
+/-- **Theorem 6 (`precedence_associative`)**: Layer merging is associative and idempotent. -/
+theorem config_precedence_associative {α : Type} (a b c : Option α) :
+    mergeLayer (mergeLayer a b) c = mergeLayer a (mergeLayer b c) ∧
+    mergeLayer a a = a := by
+  cases a <;> cases b <;> cases c <;> simp [mergeLayer]
+
+/-- **Theorem 7 (`precedence_strict_order`)**: `CLI` always overrides `config.json` and `Default`;
+    absent `CLI`, `config.json` overrides `Default`; absent both, `Default` is selected. -/
+theorem config_precedence_strict_order {α : Type} (vCli vCfg defVal : α) :
+    resolveEffective (some vCli) (some vCfg) defVal = vCli ∧
+    resolveEffective none (some vCfg) defVal = vCfg ∧
+    resolveEffective none none defVal = defVal := by
+  exact ⟨rfl, rfl, rfl⟩
+
+end LeanSonic.ConfigSchema
