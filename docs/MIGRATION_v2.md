@@ -34,6 +34,8 @@ leansonic dump-config --config leansonic.json
 | `LEANSONIC_DFLASH2_DIR` | `--dflash2-dir` | `model.dflash2_dir` | Optional path to DFlash 2 block-drafter weights directory for Inkling-2-Mini |
 | `LEANSONIC_CTX` | `--ctx` | `model.max_context` | Maximum context length in tokens allocated for KV / attention state |
 | — | `--effort` | `model.effort` | Reasoning effort level for chat templates |
+| `LEANSONIC_LOOP_ADAPTER` | `--loop-adapter` | `model.loop_adapter` | Optional path to Qwen3.8 modular Looped Adapter (safetensors file or directory) |
+| `LEANSONIC_LOOP_PASSES` | `--loop-passes` | `model.loop_passes` | Looped Adapter pass policy (`1` = 48L 0-ULP bypass, `2` = 64L looped, `auto` = 2 in thinking / 1 direct) |
 | `LEANSONIC_KV` | `--kv` | `memory.kv_cache` | KV cache storage precision (auto selects optimal format per architecture) |
 | `LEANSONIC_SPARSE_KV` | `--sparse-kv` | `memory.sparse_kv` | Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context |
 | `LEANSONIC_SPARSE_KV_W` | `--sparse-kv-w` | `memory.sparse_kv_window` | GPU working-set window size W (tokens) when sparse_kv is enabled |

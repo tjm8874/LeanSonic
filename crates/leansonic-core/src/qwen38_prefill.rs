@@ -20,13 +20,14 @@ pub(super) fn wide_min_rows(has_spilled: bool) -> usize {
 
 pub(crate) fn inline_cuda(source: &str) -> String {
     let extra = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         include_str!("../../../kernels/qwen38_prefill_sm120.cu"),
         include_str!("../../../kernels/qwen38_qsa_sm120.cu"),
         include_str!("../../../kernels/qwen38_gdn_wy_sm120.cu"),
+        include_str!("../../../kernels/qwen38_loop_sm120.cu"),
     );
     source.replace(
-        "#ifndef __CUDACC_RTC__\n#include \"qwen38_prefill_sm120.cu\"\n#include \"qwen38_qsa_sm120.cu\"\n#include \"qwen38_gdn_wy_sm120.cu\"\n#endif",
+        "#ifndef __CUDACC_RTC__\n#include \"qwen38_prefill_sm120.cu\"\n#include \"qwen38_qsa_sm120.cu\"\n#include \"qwen38_gdn_wy_sm120.cu\"\n#include \"qwen38_loop_sm120.cu\"\n#endif",
         &extra,
     )
 }
@@ -758,6 +759,13 @@ impl Qwen38GpuEngine {
                     4096
                 }
             }
+        };
+        // Looped Adapter Pass-1/Coda LoRAs read FP32 `bb.mixed_ptr`, which aliases the
+        // `I8_TILE_MIN_ROWS` (`256`) INT8 staging buffer; cap wide chunks to `240` rows when looping.
+        let limit = if self.loop_active() {
+            limit.min(I8_TILE_MIN_ROWS - 16)
+        } else {
+            limit
         };
         let mut rows = limit.min(prompt);
         let stride = self.kv_cap / 4 + 16;

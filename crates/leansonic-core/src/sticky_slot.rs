@@ -685,15 +685,31 @@ pub struct PromptParkKey {
     pub quant_mode: String,
     pub prefix_token_hash: u64,
     pub token_len: usize,
+    /// Optional Looped Adapter SHA-256 (empty when no adapter is attached; Issue #399).
+    pub loop_adapter_sha: String,
+    /// Active loop pass count (`1` = standard 48L, `2` = effective 64L; Issue #399).
+    pub loop_passes: u32,
 }
 
 impl PromptParkKey {
     pub fn from_tokens(model_sha: &str, quant_mode: &str, tokens: &[u32]) -> Self {
+        Self::from_tokens_with_loop(model_sha, quant_mode, tokens, "", 1)
+    }
+
+    pub fn from_tokens_with_loop(
+        model_sha: &str,
+        quant_mode: &str,
+        tokens: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+    ) -> Self {
         Self {
             model_sha: model_sha.to_string(),
             quant_mode: quant_mode.to_string(),
             prefix_token_hash: prefix_token_hash(tokens),
             token_len: tokens.len(),
+            loop_adapter_sha: loop_adapter_sha.to_string(),
+            loop_passes,
         }
     }
 }
