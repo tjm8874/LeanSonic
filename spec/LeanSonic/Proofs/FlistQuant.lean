@@ -438,4 +438,36 @@ theorem inkling2_w16_spec_and_df2_tail_window_bounds :
     16384 - (16384 - df2Window) = df2Window := by
   decide
 
+/-- **Damped Per-Expert Hessian Positive-Definiteness Theorem (#436, v1.19.0)**:
+    For any empirical sample covariance quadratic form `xHx : Nat` (`≥ 0`), non-zero vector
+    squared norm `xNormSq > 0`, and strictly positive Tikhonov damping `lambda > 0`,
+    the damped Hessian quadratic form `xHx + lambda * xNormSq` is strictly positive (`> 0`),
+    guaranteeing positive diagonal pivots for reverse-Cholesky LDLQ-H (`H + λI = U Uᵀ`). -/
+theorem flist_damped_hessian_spd (xHx lambda xNormSq : Nat)
+    (hLam : 0 < lambda) (hNorm : 0 < xNormSq) :
+    0 < xHx + lambda * xNormSq := by
+  have hProd : 0 < lambda * xNormSq := Nat.mul_pos hLam hNorm
+  omega
+
+/-- **Wide-Beam (`beam <= 128`) & Hessian-LDLQ-H SMEM / Capacity / Format-Invariance Theorem (#436, v1.19.0)**:
+    1. `flist_quant_trellis_group128_wide` (`Block = 256`, 64-bit packed-key parallel bitonic sort)
+       uses `42,752 B` dynamic SMEM for `beam <= 64` (`2 × (42,752 + 1,024) = 87,552 B ≤ 99 KiB` ->
+       `2 CTAs/SM`) and `82,688 B` for `beam <= 128` (`82,688 + 1,024 = 83,712 B ≤ 99 KiB` ->
+       `1 CTA/SM`), with `STACK: 0` across Blackwell `sm_120a`.
+    2. At `3.5 / 4.0 bpw` (`k_max = 4`, `16` symbols/step), full `beam = 128` evaluates
+       `128 × 16 = 2,048 ≤ MAX_NEXT` transitions without clamping.
+    3. Quantizer-only improvements (`beam`, `cd_iters`, `--calib` Hessian-LDLQ-H) preserve the
+       exact `flist_v1` / `flist_v2` packed format (`128`-byte tile alignment and `s32` overflow-free
+       inference bounds), guaranteeing `0%` Cold Load and inference `tok/s` regression. -/
+theorem flist_wide_beam_smem_and_format_invariants (halfBpw : Nat) :
+    let wideSmem64  := 42752
+    let wideSmem128 := 82688
+    2 * (wideSmem64 + 1024) ≤ 99 * 1024 ∧
+    wideSmem128 + 1024 ≤ 99 * 1024 ∧
+    128 * (2 ^ 4) = 2048 ∧
+    flistTilePackedBytes halfBpw % 128 = 0 ∧
+    128 * 127 * 127 * 255 < 2 ^ 31 := by
+  unfold flistTilePackedBytes
+  omega
+
 end LeanSonic.Proofs

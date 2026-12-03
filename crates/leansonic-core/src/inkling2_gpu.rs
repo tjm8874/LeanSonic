@@ -1577,6 +1577,8 @@ pub struct Inkling2GpuEngine {
     cert_head: Option<crate::certified_head::CertifiedHeadGpu>,
     logits_dirty: std::cell::Cell<bool>,
     pub enable_cuda_graph: bool,
+    /// Optional Per-Expert Hessian-LDLQ-H calibration capture buffer (`None` during normal inference).
+    pub moe_calib_capture: std::cell::RefCell<Option<crate::flist_quant::FlistCalibData>>,
 }
 
 unsafe impl Send for Inkling2GpuEngine {}
@@ -3726,6 +3728,7 @@ impl Inkling2GpuEngine {
             cert_head: early_cert_head,
             logits_dirty: std::cell::Cell::new(false),
             enable_cuda_graph,
+            moe_calib_capture: std::cell::RefCell::new(None),
         };
 
         // Scales, dense weights, KV, drafting state and scratch are already allocated.
@@ -11698,6 +11701,43 @@ impl Inkling2GpuEngine {
                 self.launch(stream, f_par_b, (b_u32, 1), 512, &mut args)?;
             } else {
                 self.launch(stream, self.fns.router_topk8_b, (b_u32, 1), 32, &mut args)?;
+            }
+        }
+        // Opt-in Per-Expert Hessian-LDLQ-H calibration capture (#436; `None` during normal inference).
+        if let Some(calib) = self.moe_calib_capture.borrow_mut().as_mut() {
+            self.ctx.sync_compute()?;
+            let mut h_x = vec![0.0f32; b_len * D];
+            let mut h_ids = vec![0i32; b_len * TOP_K];
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        h_x.as_mut_ptr().cast(),
+                        self.prefill.layer_workspace.mlp_hidden,
+                        b_len * D * 4,
+                    ),
+                    "DtoH(calib mlp_hidden)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        h_ids.as_mut_ptr().cast(),
+                        self.prefill.d_b_sel_ids.ptr,
+                        b_len * TOP_K * 4,
+                    ),
+                    "DtoH(calib d_b_sel_ids)",
+                )?;
+            }
+            if let Some(layer_buf) = calib.layers.get_mut(il) {
+                layer_buf.n_tokens += b_len;
+                layer_buf.x_bf16.reserve(b_len * D);
+                for &v in &h_x {
+                    layer_buf.x_bf16.push(f32_to_bf16_rn(v));
+                }
+                layer_buf.topk_ids.reserve(b_len * TOP_K);
+                for &id in &h_ids {
+                    layer_buf
+                        .topk_ids
+                        .push(id.clamp(0, (N_EXP - 1) as i32) as u16);
+                }
             }
         }
         let mut active_groups_ready = fused_groups.is_some();

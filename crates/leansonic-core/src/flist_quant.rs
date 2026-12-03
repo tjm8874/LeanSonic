@@ -177,6 +177,414 @@ pub fn encode_flist_group128(
     encode_flist_group128_with_eff(target, eff_scale, half_bpw, beam_width, lut, out_bytes)
 }
 
+/// Per-expert rotated-domain Hessian statistics for opt-in LDLQ-H quantization (`--calib`, #436).
+///
+/// For each 128-element FWHT group `g`, stores:
+/// - `h_diag[g * 128 + t]`: strictly positive diagonal weight `U_g[t, t]^2` (normalized to mean `1.0`).
+/// - `ldlq_f[(g * 128 + t) * 128 + j]`: reverse-Cholesky error diffusion coefficients
+///   `U_g[j, t] / U_g[t, t]` for `j < t` (`0.0` for `j >= t`), where `H_g + lambda * I = U_g U_g^T`.
+#[derive(Debug, Clone)]
+pub struct FlistGroupHessian {
+    pub n_groups: usize,
+    pub h_diag: Vec<f32>,
+    pub ldlq_f: Vec<f32>,
+    pub sample_count: usize,
+    pub used_fallback: bool,
+}
+
+impl FlistGroupHessian {
+    /// Minimum routed calibration samples required before trusting a per-expert Hessian
+    /// instead of falling back to the layer-level Hessian or identity (cold-expert guard).
+    pub const MIN_EXPERT_SAMPLES: usize = 16;
+
+    /// Computes a damped reverse-Cholesky `FlistGroupHessian` from `[n_samples, cols]` FP32
+    /// activations (`cols = n_groups * 128`). Applies `FWHT-128` per group, forms
+    /// `H_g = (1/N) X_g^T X_g + lambda * I`, and factors `H_g = U_g U_g^T` (`U_g` upper-triangular).
+    /// Returns `None` if `n_samples < min_samples` or `cols == 0` or `cols % 128 != 0`.
+    pub fn from_activations_f32(
+        x_f32: &[f32],
+        n_samples: usize,
+        cols: usize,
+        damp_ratio: f64,
+        min_samples: usize,
+    ) -> Option<Self> {
+        if n_samples < min_samples
+            || cols == 0
+            || !cols.is_multiple_of(FLIST_BLOCK)
+            || x_f32.len() < n_samples * cols
+        {
+            return None;
+        }
+        let n_groups = cols / FLIST_BLOCK;
+        let mut raw_d = vec![1.0f64; cols];
+        let mut ldlq_f = vec![0.0f32; n_groups * FLIST_BLOCK * FLIST_BLOCK];
+        let inv_n = 1.0f64 / (n_samples as f64);
+
+        // Rotate all samples once per group and accumulate symmetric 128x128 covariance.
+        let mut rot = vec![0.0f32; n_samples * FLIST_BLOCK];
+        let mut h_mat = vec![0.0f64; FLIST_BLOCK * FLIST_BLOCK];
+        let mut a_rev = vec![0.0f64; FLIST_BLOCK * FLIST_BLOCK];
+        let mut l_rev = vec![0.0f64; FLIST_BLOCK * FLIST_BLOCK];
+
+        for g in 0..n_groups {
+            for s in 0..n_samples {
+                let mut blk = [0.0f32; FLIST_BLOCK];
+                let base = s * cols + g * FLIST_BLOCK;
+                blk.copy_from_slice(&x_f32[base..base + FLIST_BLOCK]);
+                fwht_128_inplace(&mut blk);
+                rot[s * FLIST_BLOCK..(s + 1) * FLIST_BLOCK].copy_from_slice(&blk);
+            }
+            h_mat.fill(0.0);
+            for s in 0..n_samples {
+                let xr = &rot[s * FLIST_BLOCK..(s + 1) * FLIST_BLOCK];
+                for i in 0..FLIST_BLOCK {
+                    let xi = xr[i] as f64;
+                    let row_off = i * FLIST_BLOCK;
+                    for j in i..FLIST_BLOCK {
+                        h_mat[row_off + j] += xi * (xr[j] as f64);
+                    }
+                }
+            }
+            let mut trace = 0.0f64;
+            for i in 0..FLIST_BLOCK {
+                for j in i..FLIST_BLOCK {
+                    let v = h_mat[i * FLIST_BLOCK + j] * inv_n;
+                    h_mat[i * FLIST_BLOCK + j] = v;
+                    h_mat[j * FLIST_BLOCK + i] = v;
+                }
+                trace += h_mat[i * FLIST_BLOCK + i];
+            }
+            let base_lambda = (damp_ratio.max(1e-4) * (trace / (FLIST_BLOCK as f64))).max(1e-9);
+
+            // Reverse-order Cholesky: A[a, b] = H[127 - a, 127 - b] + lambda * delta_ab.
+            // Retry with stronger damping if needed; fall back to strictly positive diagonal.
+            let mut factored = false;
+            let mut lambda = base_lambda;
+            for _attempt in 0..4 {
+                for a in 0..FLIST_BLOCK {
+                    let ra = FLIST_BLOCK - 1 - a;
+                    for b in 0..FLIST_BLOCK {
+                        let rb = FLIST_BLOCK - 1 - b;
+                        let mut v = h_mat[ra * FLIST_BLOCK + rb];
+                        if a == b {
+                            v += lambda;
+                        }
+                        a_rev[a * FLIST_BLOCK + b] = v;
+                    }
+                }
+                if cholesky_lower_128(&a_rev, &mut l_rev) {
+                    factored = true;
+                    break;
+                }
+                lambda *= 10.0;
+            }
+
+            let f_base = g * FLIST_BLOCK * FLIST_BLOCK;
+            if factored {
+                // U[i, j] = L[127 - i, 127 - j] for j >= i.
+                // Diagonal weight d_t = U[t, t]^2; conservative damped feedback
+                // F[t, j] = 0.25 * U[j, t] / U[t, t] clamped to [-0.25, 0.25] so multi-path
+                // trellis beams are never destabilized by greedy-path error divergence.
+                for t in 0..FLIST_BLOCK {
+                    let rt = FLIST_BLOCK - 1 - t;
+                    let u_tt = l_rev[rt * FLIST_BLOCK + rt];
+                    raw_d[g * FLIST_BLOCK + t] = (u_tt * u_tt).max(1e-12);
+                    let inv_u = 1.0 / u_tt;
+                    let f_row = f_base + t * FLIST_BLOCK;
+                    for j in 0..t {
+                        let rj = FLIST_BLOCK - 1 - j;
+                        let u_jt = l_rev[rj * FLIST_BLOCK + rt];
+                        ldlq_f[f_row + j] = (0.25 * u_jt * inv_u).clamp(-0.25, 0.25) as f32;
+                    }
+                }
+            } else {
+                // Guaranteed strictly positive diagonal fallback (zero off-diagonal feedback).
+                for t in 0..FLIST_BLOCK {
+                    raw_d[g * FLIST_BLOCK + t] = (h_mat[t * FLIST_BLOCK + t] + lambda).max(1e-12);
+                }
+            }
+        }
+
+        let mean_d = (raw_d.iter().sum::<f64>() / (cols as f64)).max(1e-12);
+        let h_diag: Vec<f32> = raw_d
+            .iter()
+            .map(|&d| ((d / mean_d).clamp(0.5, 2.0)) as f32)
+            .collect();
+
+        Some(Self {
+            n_groups,
+            h_diag,
+            ldlq_f,
+            sample_count: n_samples,
+            used_fallback: false,
+        })
+    }
+
+    /// Identity (data-free) Hessian fallback: `h_diag = 1.0`, `ldlq_f = 0.0`.
+    pub fn identity(n_groups: usize) -> Self {
+        Self {
+            n_groups,
+            h_diag: vec![1.0f32; n_groups * FLIST_BLOCK],
+            ldlq_f: vec![0.0f32; n_groups * FLIST_BLOCK * FLIST_BLOCK],
+            sample_count: 0,
+            used_fallback: true,
+        }
+    }
+}
+
+/// Standard lower-triangular Cholesky factorization `A = L * L^T` for a `128 × 128` SPD matrix.
+/// Returns `false` if any diagonal pivot is `<= 1e-18`.
+fn cholesky_lower_128(a: &[f64], l: &mut [f64]) -> bool {
+    l.fill(0.0);
+    for i in 0..FLIST_BLOCK {
+        let i_off = i * FLIST_BLOCK;
+        for j in 0..=i {
+            let j_off = j * FLIST_BLOCK;
+            let mut sum = a[i_off + j];
+            for k in 0..j {
+                sum -= l[i_off + k] * l[j_off + k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-18 {
+                    return false;
+                }
+                l[i_off + j] = sum.sqrt();
+            } else {
+                l[i_off + j] = sum / l[j_off + j];
+            }
+        }
+    }
+    true
+}
+
+/// Per-layer captured pre-MoE activations and top-k router selections for `--calib` (#436).
+#[derive(Debug, Clone)]
+pub struct FlistCalibLayer {
+    pub n_tokens: usize,
+    /// `[n_tokens * hidden_dim]` BF16 pre-MoE normalized hidden states.
+    pub x_bf16: Vec<u16>,
+    /// `[n_tokens * top_k]` routed expert indices.
+    pub topk_ids: Vec<u16>,
+}
+
+/// Portable calibration dataset (`FCAL01\0\0`) for opt-in Per-Expert Hessian-LDLQ-H (`--calib`).
+#[derive(Debug, Clone)]
+pub struct FlistCalibData {
+    pub n_layers: usize,
+    pub n_exp: usize,
+    pub hidden_dim: usize,
+    pub top_k: usize,
+    pub layers: Vec<FlistCalibLayer>,
+}
+
+impl FlistCalibData {
+    const MAGIC: &'static [u8; 8] = b"FCAL01\0\0";
+
+    /// Creates an empty calibration capture container for `n_layers` physical MoE layers.
+    pub fn new(n_layers: usize, n_exp: usize, hidden_dim: usize, top_k: usize) -> Self {
+        Self {
+            n_layers,
+            n_exp,
+            hidden_dim,
+            top_k,
+            layers: (0..n_layers)
+                .map(|_| FlistCalibLayer {
+                    n_tokens: 0,
+                    x_bf16: Vec::new(),
+                    topk_ids: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Writes `FlistCalibData` deterministically to disk.
+    pub fn write_to_file(&self, path: &Path) -> Result<(), String> {
+        let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        let mut w = BufWriter::new(f);
+        w.write_all(Self::MAGIC).map_err(|e| e.to_string())?;
+        w.write_all(&(self.n_layers as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&(self.n_exp as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&(self.hidden_dim as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&(self.top_k as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        for layer in &self.layers {
+            w.write_all(&(layer.n_tokens as u32).to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            let x_bytes: &[u8] = unsafe {
+                core::slice::from_raw_parts(layer.x_bf16.as_ptr().cast(), layer.x_bf16.len() * 2)
+            };
+            let id_bytes: &[u8] = unsafe {
+                core::slice::from_raw_parts(
+                    layer.topk_ids.as_ptr().cast(),
+                    layer.topk_ids.len() * 2,
+                )
+            };
+            w.write_all(x_bytes).map_err(|e| e.to_string())?;
+            w.write_all(id_bytes).map_err(|e| e.to_string())?;
+        }
+        w.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Loads `FlistCalibData` from a `.fcal` binary file.
+    pub fn read_from_file(path: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut hdr = [0u8; 24];
+        f.read_exact(&mut hdr)
+            .map_err(|e| format!("read header {}: {e}", path.display()))?;
+        if &hdr[..8] != Self::MAGIC {
+            return Err(format!(
+                "invalid calibration file {} (expected FCAL01 magic; generate with `leansonic collect-calib`)",
+                path.display()
+            ));
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(hdr[o..o + 4].try_into().unwrap()) as usize;
+        let n_layers = u32_at(8);
+        let n_exp = u32_at(12);
+        let hidden_dim = u32_at(16);
+        let top_k = u32_at(20);
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            let mut nb = [0u8; 4];
+            f.read_exact(&mut nb).map_err(|e| e.to_string())?;
+            let n_tokens = u32::from_le_bytes(nb) as usize;
+            let mut x_bf16 = vec![0u16; n_tokens * hidden_dim];
+            let x_bytes: &mut [u8] = unsafe {
+                core::slice::from_raw_parts_mut(x_bf16.as_mut_ptr().cast(), x_bf16.len() * 2)
+            };
+            f.read_exact(x_bytes).map_err(|e| e.to_string())?;
+            let mut topk_ids = vec![0u16; n_tokens * top_k];
+            let id_bytes: &mut [u8] = unsafe {
+                core::slice::from_raw_parts_mut(topk_ids.as_mut_ptr().cast(), topk_ids.len() * 2)
+            };
+            f.read_exact(id_bytes).map_err(|e| e.to_string())?;
+            layers.push(FlistCalibLayer {
+                n_tokens,
+                x_bf16,
+                topk_ids,
+            });
+        }
+        Ok(Self {
+            n_layers,
+            n_exp,
+            hidden_dim,
+            top_k,
+            layers,
+        })
+    }
+
+    /// Gathers up to `max_samples` FP32 input activations routed to expert `e` in `layer`.
+    pub fn gather_expert_inputs_f32(
+        &self,
+        il: usize,
+        expert: usize,
+        max_samples: usize,
+    ) -> (Vec<f32>, usize) {
+        let Some(layer) = self.layers.get(il) else {
+            return (Vec::new(), 0);
+        };
+        let d = self.hidden_dim;
+        let tk = self.top_k;
+        let mut indices = Vec::new();
+        for t in 0..layer.n_tokens {
+            let row = &layer.topk_ids[t * tk..(t + 1) * tk];
+            if row.iter().any(|&id| id as usize == expert) {
+                indices.push(t);
+            }
+        }
+        let total = indices.len();
+        if total == 0 {
+            return (Vec::new(), 0);
+        }
+        let stride = if total > max_samples && max_samples > 0 {
+            total / max_samples
+        } else {
+            1
+        };
+        let mut out = Vec::with_capacity(total.min(max_samples.max(1)) * d);
+        let mut count = 0usize;
+        for &t in indices.iter().step_by(stride) {
+            if max_samples > 0 && count >= max_samples {
+                break;
+            }
+            let src = &layer.x_bf16[t * d..(t + 1) * d];
+            for &u in src {
+                out.push(f32::from_bits((u as u32) << 16));
+            }
+            count += 1;
+        }
+        (out, count)
+    }
+
+    /// Gathers up to `max_samples` layer-level FP32 input activations (cold-expert fallback).
+    pub fn gather_layer_inputs_f32(&self, il: usize, max_samples: usize) -> (Vec<f32>, usize) {
+        let Some(layer) = self.layers.get(il) else {
+            return (Vec::new(), 0);
+        };
+        let d = self.hidden_dim;
+        if layer.n_tokens == 0 {
+            return (Vec::new(), 0);
+        }
+        let stride = if layer.n_tokens > max_samples && max_samples > 0 {
+            layer.n_tokens / max_samples
+        } else {
+            1
+        };
+        let mut out = Vec::with_capacity(layer.n_tokens.min(max_samples.max(1)) * d);
+        let mut count = 0usize;
+        for t in (0..layer.n_tokens).step_by(stride) {
+            if max_samples > 0 && count >= max_samples {
+                break;
+            }
+            let src = &layer.x_bf16[t * d..(t + 1) * d];
+            for &u in src {
+                out.push(f32::from_bits((u as u32) << 16));
+            }
+            count += 1;
+        }
+        (out, count)
+    }
+}
+
+/// Computes SwiGLU intermediate activations `SiLU(W_gate x) * (W_up x)` (`[n_samples, ff]`)
+/// for an expert's `w2_weight` Hessian from its BF16 `w13_weight` (`[2*ff, d]`) and `x_f32`.
+pub fn compute_expert_w2_inputs_f32(
+    w13_bf16: &[u16],
+    x_f32: &[f32],
+    n_samples: usize,
+    ff: usize,
+    d: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; n_samples * ff];
+    let mut w_gate_row = vec![0.0f32; d];
+    let mut w_up_row = vec![0.0f32; d];
+    for j in 0..ff {
+        let g_src = &w13_bf16[j * d..(j + 1) * d];
+        let u_src = &w13_bf16[(ff + j) * d..(ff + j + 1) * d];
+        for k in 0..d {
+            w_gate_row[k] = f32::from_bits((g_src[k] as u32) << 16);
+            w_up_row[k] = f32::from_bits((u_src[k] as u32) << 16);
+        }
+        for s in 0..n_samples {
+            let xs = &x_f32[s * d..(s + 1) * d];
+            let mut g_acc = 0.0f32;
+            let mut u_acc = 0.0f32;
+            for k in 0..d {
+                let xv = xs[k];
+                g_acc += w_gate_row[k] * xv;
+                u_acc += w_up_row[k] * xv;
+            }
+            let silu = g_acc / (1.0f32 + (-g_acc).exp());
+            out[s * ff + j] = silu * u_acc;
+        }
+    }
+    out
+}
+
 /// Encodes one `128`-element FWHT-rotated group using Open-Start Weyl 16-bit trellis beam
 /// Viterbi search + LDLQ-style causal error diffusion with an arbitrary positive `eff_scale`.
 pub fn encode_flist_group128_with_eff(
@@ -185,6 +593,25 @@ pub fn encode_flist_group128_with_eff(
     half_bpw: u8,
     beam_width: usize,
     lut: &[i8; 256],
+    out_bytes: &mut [u8],
+) -> ([i8; FLIST_BLOCK], f64) {
+    encode_flist_group128_hessian(
+        target, eff_scale, half_bpw, beam_width, lut, None, None, out_bytes,
+    )
+}
+
+/// Encodes one `128`-element FWHT-rotated group using Open-Start Weyl 16-bit trellis beam
+/// Viterbi search (`beam <= 128`) with optional per-channel Hessian weights `h_diag[128]`
+/// and reverse-Cholesky LDLQ-H error diffusion matrix `ldlq_f[128 * 128]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_flist_group128_hessian(
+    target: &[f32; FLIST_BLOCK],
+    eff_scale: f32,
+    half_bpw: u8,
+    beam_width: usize,
+    lut: &[i8; 256],
+    h_diag: Option<&[f32]>,
+    ldlq_f: Option<&[f32]>,
     out_bytes: &mut [u8],
 ) -> ([i8; FLIST_BLOCK], f64) {
     debug_assert_eq!(out_bytes.len(), flist_group128_bytes(half_bpw));
@@ -196,10 +623,15 @@ pub fn encode_flist_group128_with_eff(
     };
 
     // Beam Viterbi search over 16-bit Open-Start states.
-    // Fast zero-allocation stack path for `w <= 8` (default `--beam 8`), heap fallback otherwise.
+    // Fast zero-allocation stack path for `w <= 8` (default `--beam 8`, data-free), heap path otherwise.
     let k_max = k_even.max(k_odd) as usize;
-    let max_w = 512usize >> k_max;
-    let w = beam_width.clamp(4, 256).min(max_w);
+    let use_wide_cap = beam_width > 32 || h_diag.is_some() || ldlq_f.is_some();
+    let max_w = if use_wide_cap {
+        2048usize >> k_max
+    } else {
+        512usize >> k_max
+    };
+    let w = beam_width.clamp(4, 128).min(max_w);
     #[derive(Clone, Copy)]
     struct BeamNode {
         state: u16,
@@ -215,7 +647,7 @@ pub fn encode_flist_group128_with_eff(
     };
 
     let mut syms = [0u8; FLIST_BLOCK];
-    if w <= 8 {
+    if w <= 8 && h_diag.is_none() && ldlq_f.is_none() {
         let mut cur = [EMPTY_NODE; 8];
         cur[0] = BeamNode {
             state: 0,
@@ -285,14 +717,24 @@ pub fn encode_flist_group128_with_eff(
             prev_idx: 0,
             sym: 0,
         }];
-        let mut next: Vec<BeamNode> = Vec::with_capacity(w * 16);
+        let mut next: Vec<BeamNode> = Vec::with_capacity(w * (1usize << k_max));
         let mut back_prev = vec![0u16; FLIST_BLOCK * w];
         let mut back_sym = vec![0u8; FLIST_BLOCK * w];
         let mut residual_bias = 0.0f32;
+        let mut errs = [0.0f32; FLIST_BLOCK];
 
         for (t, &wt) in target.iter().enumerate() {
+            if let Some(f_mat) = ldlq_f {
+                let mut bias = 0.0f32;
+                let f_row = &f_mat[t * FLIST_BLOCK..t * FLIST_BLOCK + t];
+                for j in 0..t {
+                    bias += errs[j] * f_row[j];
+                }
+                residual_bias = bias;
+            }
             let k = if (t & 1) == 0 { k_even } else { k_odd };
             let n_sym = 1u16 << k;
+            let hd = h_diag.map_or(1.0f32, |h| h[t]);
             let tgt_q = (wt + residual_bias) * inv_eff;
             next.clear();
             for (pi, node) in cur.iter().enumerate() {
@@ -301,9 +743,11 @@ pub fn encode_flist_group128_with_eff(
                     let ns = shifted | sym;
                     let qv = weyl_state_to_i8(ns, lut) as f32;
                     let diff = tgt_q - qv;
+                    let sq = diff * diff;
+                    let wsq = if h_diag.is_some() { hd * sq } else { sq };
                     next.push(BeamNode {
                         state: ns,
-                        cost: node.cost + diff * diff,
+                        cost: node.cost + wsq,
                         prev_idx: pi as u16,
                         sym: sym as u8,
                     });
@@ -323,7 +767,12 @@ pub fn encode_flist_group128_with_eff(
                     .then_with(|| a.state.cmp(&b.state))
             });
             let best_q = weyl_state_to_i8(next[0].state, lut) as f32 * eff_scale;
-            residual_bias = 0.125 * (wt - best_q);
+            let err_t = wt - best_q;
+            if ldlq_f.is_some() {
+                errs[t] = err_t;
+            } else {
+                residual_bias = 0.125 * err_t;
+            }
 
             for (bi, node) in next.iter().enumerate() {
                 back_prev[t * w + bi] = node.prev_idx;
@@ -397,6 +846,19 @@ pub fn quantize_bf16_row_flist(
     beam_width: usize,
     lut: &[i8; 256],
 ) -> (f32, Vec<u8>, Vec<u8>, f64, f64) {
+    quantize_bf16_row_flist_ext(bf16_row, half_bpw, beam_width, 2, None, lut)
+}
+
+/// Extended `flist_v1` row quantizer supporting configurable `cd_iters` and optional
+/// per-expert `FlistGroupHessian` (#436).
+pub fn quantize_bf16_row_flist_ext(
+    bf16_row: &[u16],
+    half_bpw: u8,
+    beam_width: usize,
+    cd_iters: usize,
+    hessian: Option<&FlistGroupHessian>,
+    lut: &[i8; 256],
+) -> (f32, Vec<u8>, Vec<u8>, f64, f64) {
     let cols = bf16_row.len();
     debug_assert!(cols.is_multiple_of(FLIST_BLOCK));
     let n_groups = cols / FLIST_BLOCK;
@@ -451,32 +913,40 @@ pub fn quantize_bf16_row_flist(
 
     let mut packed = vec![0u8; n_groups * grp_bytes];
     let mut decoded_all = vec![[0i8; FLIST_BLOCK]; n_groups];
+    let mut final_mse = 0.0f64;
 
     // Pass 1: initial trellis encode
     for g in 0..n_groups {
-        let (dec, _) = encode_flist_group128(
+        let eff = row_scale * ((1u32 << shifts[g]) as f32);
+        let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
+        let lf = hessian
+            .map(|h| &h.ldlq_f[g * FLIST_BLOCK * FLIST_BLOCK..(g + 1) * FLIST_BLOCK * FLIST_BLOCK]);
+        let (dec, mse_g) = encode_flist_group128_hessian(
             &groups[g],
-            row_scale,
-            shifts[g],
+            eff,
             half_bpw,
             beam_width,
             lut,
+            hd,
+            lf,
             &mut packed[g * grp_bytes..(g + 1) * grp_bytes],
         );
         decoded_all[g] = dec;
+        final_mse += mse_g;
     }
 
-    // 2-Step Coordinate Descent (CD) scale polish (zero inference cost!)
-    let mut final_mse = 0.0f64;
-    for cd_step in 0..2 {
+    // Configurable Coordinate Descent (CD) scale polish (`cd_iters`, default `2`, zero inference cost!)
+    for cd_step in 0..cd_iters {
         let mut num = 0.0f64;
         let mut den = 0.0f64;
         for g in 0..n_groups {
             let mult = (1u32 << shifts[g]) as f64;
+            let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
             for j in 0..FLIST_BLOCK {
                 let q = (decoded_all[g][j] as f64) * mult;
-                num += (groups[g][j] as f64) * q;
-                den += q * q;
+                let w_h = hd.map_or(1.0f64, |h| h[j] as f64);
+                num += w_h * (groups[g][j] as f64) * q;
+                den += w_h * q * q;
             }
         }
         if den > 1e-20 && num > 0.0 {
@@ -484,14 +954,20 @@ pub fn quantize_bf16_row_flist(
         }
         final_mse = 0.0;
         for g in 0..n_groups {
-            if cd_step == 0 {
-                let (dec, mse_g) = encode_flist_group128(
+            if cd_step + 1 < cd_iters {
+                let eff = row_scale * ((1u32 << shifts[g]) as f32);
+                let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
+                let lf = hessian.map(|h| {
+                    &h.ldlq_f[g * FLIST_BLOCK * FLIST_BLOCK..(g + 1) * FLIST_BLOCK * FLIST_BLOCK]
+                });
+                let (dec, mse_g) = encode_flist_group128_hessian(
                     &groups[g],
-                    row_scale,
-                    shifts[g],
+                    eff,
                     half_bpw,
                     beam_width,
                     lut,
+                    hd,
+                    lf,
                     &mut packed[g * grp_bytes..(g + 1) * grp_bytes],
                 );
                 decoded_all[g] = dec;
@@ -516,6 +992,19 @@ pub fn quantize_bf16_row_flist_u8(
     bf16_row: &[u16],
     half_bpw: u8,
     beam_width: usize,
+    lut: &[i8; 256],
+) -> (f32, Vec<u8>, Vec<u8>, f64, f64) {
+    quantize_bf16_row_flist_u8_ext(bf16_row, half_bpw, beam_width, 2, None, lut)
+}
+
+/// Extended `flist_v2` (`u8` group scales) row quantizer supporting configurable `cd_iters`
+/// and optional per-expert `FlistGroupHessian` (#436).
+pub fn quantize_bf16_row_flist_u8_ext(
+    bf16_row: &[u16],
+    half_bpw: u8,
+    beam_width: usize,
+    cd_iters: usize,
+    hessian: Option<&FlistGroupHessian>,
     lut: &[i8; 256],
 ) -> (f32, Vec<u8>, Vec<u8>, f64, f64) {
     let cols = bf16_row.len();
@@ -570,31 +1059,39 @@ pub fn quantize_bf16_row_flist_u8(
 
     let mut packed = vec![0u8; n_groups * grp_bytes];
     let mut decoded_all = vec![[0i8; FLIST_BLOCK]; n_groups];
+    let mut final_mse = 0.0f64;
 
     for g in 0..n_groups {
         let eff = row_scale * (q_scales[g] as f32);
-        let (dec, _) = encode_flist_group128_with_eff(
+        let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
+        let lf = hessian
+            .map(|h| &h.ldlq_f[g * FLIST_BLOCK * FLIST_BLOCK..(g + 1) * FLIST_BLOCK * FLIST_BLOCK]);
+        let (dec, mse_g) = encode_flist_group128_hessian(
             &groups[g],
             eff,
             half_bpw,
             beam_width,
             lut,
+            hd,
+            lf,
             &mut packed[g * grp_bytes..(g + 1) * grp_bytes],
         );
         decoded_all[g] = dec;
+        final_mse += mse_g;
     }
 
-    let mut final_mse = 0.0f64;
     let mut eff_opt = vec![0.0f64; n_groups];
-    for cd_step in 0..2 {
+    for cd_step in 0..cd_iters {
         let mut max_eff = 0.0f64;
         for g in 0..n_groups {
             let mut num = 0.0f64;
             let mut den = 0.0f64;
+            let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
             for j in 0..FLIST_BLOCK {
                 let q = decoded_all[g][j] as f64;
-                num += (groups[g][j] as f64) * q;
-                den += q * q;
+                let w_h = hd.map_or(1.0f64, |h| h[j] as f64);
+                num += w_h * (groups[g][j] as f64) * q;
+                den += w_h * q * q;
             }
             let e_g = if den > 1e-20 && num > 0.0 {
                 num / den
@@ -617,13 +1114,19 @@ pub fn quantize_bf16_row_flist_u8(
         final_mse = 0.0;
         for g in 0..n_groups {
             let eff = row_scale * (q_scales[g] as f32);
-            if cd_step == 0 {
-                let (dec, mse_g) = encode_flist_group128_with_eff(
+            if cd_step + 1 < cd_iters {
+                let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
+                let lf = hessian.map(|h| {
+                    &h.ldlq_f[g * FLIST_BLOCK * FLIST_BLOCK..(g + 1) * FLIST_BLOCK * FLIST_BLOCK]
+                });
+                let (dec, mse_g) = encode_flist_group128_hessian(
                     &groups[g],
                     eff,
                     half_bpw,
                     beam_width,
                     lut,
+                    hd,
+                    lf,
                     &mut packed[g * grp_bytes..(g + 1) * grp_bytes],
                 );
                 decoded_all[g] = dec;
@@ -855,8 +1358,12 @@ pub enum FlistQuantDevice {
 pub struct FlistQuantConfig {
     /// Target average bits per weight across Routed MoE (`2.5`, `3.0`, `3.5`, or `4.0`).
     pub target_bpw: f64,
-    /// Beam width for Weyl 16-bit trellis Viterbi search (default `8`; higher = slower, better SNR).
+    /// Beam width for Weyl 16-bit trellis Viterbi search (default `8`; `32..=128` for HQ).
     pub beam_width: usize,
+    /// Number of Coordinate Descent (CD) scale polish iterations (default `2`; `4..=8` for HQ).
+    pub cd_iters: usize,
+    /// Optional calibration `.fcal` path for opt-in Per-Expert Hessian-LDLQ-H (`--calib`, #436).
+    pub calib_path: Option<std::path::PathBuf>,
     /// Optional limit on layers to quantize (for fast smoke tests; `None` = all layers).
     pub max_layers: Option<usize>,
     /// Number of CPU worker threads (`0` = auto).
@@ -873,6 +1380,8 @@ impl Default for FlistQuantConfig {
         Self {
             target_bpw: 3.0,
             beam_width: 8,
+            cd_iters: 2,
+            calib_path: None,
             max_layers: None,
             threads: 0,
             device: FlistQuantDevice::Auto,
@@ -889,27 +1398,29 @@ fn init_flist_gpu_quantizer(
     match device {
         FlistQuantDevice::Cpu => Ok(None),
         FlistQuantDevice::Cuda => {
-            if beam_width > 32 {
+            if beam_width > 128 {
                 return Err(format!(
-                    "CUDA FLIST quantizer supports --beam <= 32 (got {beam_width}); use --device cpu"
+                    "CUDA FLIST quantizer supports --beam <= 128 (got {beam_width}); use --device cpu"
                 ));
             }
             let gpu = crate::flist_quant_gpu::FlistGpuQuantizer::try_new(lut)?;
             eprintln!(
-                "[quantize-flist] Using CUDA GPU backend on {} (bit-exact CPU==GPU)",
-                gpu.device_name()
+                "[quantize-flist] Using CUDA GPU backend on {} (bit-exact CPU==GPU, beam={})",
+                gpu.device_name(),
+                beam_width
             );
             Ok(Some(gpu))
         }
         FlistQuantDevice::Auto => {
-            if beam_width > 32 {
+            if beam_width > 128 {
                 return Ok(None);
             }
             match crate::flist_quant_gpu::FlistGpuQuantizer::try_new(lut) {
                 Ok(gpu) => {
                     eprintln!(
-                        "[quantize-flist] Auto-selected CUDA GPU backend on {} (bit-exact CPU==GPU)",
-                        gpu.device_name()
+                        "[quantize-flist] Auto-selected CUDA GPU backend on {} (bit-exact CPU==GPU, beam={})",
+                        gpu.device_name(),
+                        beam_width
                     );
                     Ok(Some(gpu))
                 }
@@ -917,6 +1428,110 @@ fn init_flist_gpu_quantizer(
             }
         }
     }
+}
+
+/// Builds per-expert `FlistGroupHessian`s for one MoE layer (`n_exp` experts) from a loaded
+/// `FlistCalibData` in parallel across CPU threads.
+///
+/// - For `w13` (`w13_bf16_opt = None`): gathers each expert's routed pre-MoE activations `X_e`
+///   and computes `H_e = (1/N_e) X_e^T X_e + 0.01 * mean_diag * I`.
+/// - For `w2` (`w13_bf16_opt = Some(w13_all)`): projects `X_e` through BF16 `w13[e]` (`SiLU(gate)*up`)
+///   to obtain exact per-expert intermediate activations `h_mid_e` (`[N_e, cols]`).
+/// - **Cold-expert fallback**: if an expert received `< MIN_EXPERT_SAMPLES` (`16`) calibration
+///   tokens, deterministically falls back to the layer-level Hessian (for `w13`) or `None`
+///   (data-free identity LDLQ for `w2` or empty layers).
+fn build_layer_expert_hessians(
+    calib: &FlistCalibData,
+    il: usize,
+    n_exp: usize,
+    cols: usize,
+    w13_bf16_opt: Option<&[u16]>,
+    n_threads: usize,
+) -> (Vec<Option<FlistGroupHessian>>, usize, usize) {
+    const MAX_SAMPLES: usize = 128;
+    const DAMP_RATIO: f64 = 0.10;
+    let d = calib.hidden_dim;
+
+    // Layer-level fallback Hessian for w13 cold experts
+    let layer_fallback: Option<FlistGroupHessian> = if w13_bf16_opt.is_none() && cols == d {
+        let (lx, ln) = calib.gather_layer_inputs_f32(il, 256);
+        FlistGroupHessian::from_activations_f32(
+            &lx,
+            ln,
+            cols,
+            DAMP_RATIO,
+            FlistGroupHessian::MIN_EXPERT_SAMPLES,
+        )
+        .map(|mut h| {
+            h.used_fallback = true;
+            h
+        })
+    } else {
+        None
+    };
+
+    let mut out: Vec<Option<FlistGroupHessian>> = vec![None; n_exp];
+    let warm_count = AtomicUsize::new(0);
+    let fallback_count = AtomicUsize::new(0);
+    let next_exp = AtomicUsize::new(0);
+
+    std::thread::scope(|s| {
+        let out_ptr = out.as_mut_ptr() as usize;
+        let next_ref = &next_exp;
+        let warm_ref = &warm_count;
+        let fb_ref = &fallback_count;
+        let layer_fb_ref = &layer_fallback;
+        for _ in 0..n_threads.max(1) {
+            s.spawn(move || loop {
+                let e = next_ref.fetch_add(1, Ordering::Relaxed);
+                if e >= n_exp {
+                    break;
+                }
+                let (x_e, n_e) = calib.gather_expert_inputs_f32(il, e, MAX_SAMPLES);
+                let hess = if n_e >= FlistGroupHessian::MIN_EXPERT_SAMPLES {
+                    let built = if let Some(w13_all) = w13_bf16_opt {
+                        let w13_rows = 2 * cols;
+                        let w13_e = &w13_all[e * w13_rows * d..(e + 1) * w13_rows * d];
+                        let h_mid = compute_expert_w2_inputs_f32(w13_e, &x_e, n_e, cols, d);
+                        FlistGroupHessian::from_activations_f32(
+                            &h_mid,
+                            n_e,
+                            cols,
+                            DAMP_RATIO,
+                            FlistGroupHessian::MIN_EXPERT_SAMPLES,
+                        )
+                    } else {
+                        FlistGroupHessian::from_activations_f32(
+                            &x_e,
+                            n_e,
+                            cols,
+                            DAMP_RATIO,
+                            FlistGroupHessian::MIN_EXPERT_SAMPLES,
+                        )
+                    };
+                    if built.is_some() {
+                        warm_ref.fetch_add(1, Ordering::Relaxed);
+                        built
+                    } else {
+                        fb_ref.fetch_add(1, Ordering::Relaxed);
+                        layer_fb_ref.clone()
+                    }
+                } else {
+                    fb_ref.fetch_add(1, Ordering::Relaxed);
+                    layer_fb_ref.clone()
+                };
+                unsafe {
+                    *(out_ptr as *mut Option<FlistGroupHessian>).add(e) = hess;
+                }
+            });
+        }
+    });
+
+    (
+        out,
+        warm_count.load(Ordering::Relaxed),
+        fallback_count.load(Ordering::Relaxed),
+    )
 }
 
 /// Summary report returned by `quantize_inkling2_bf16_to_flist`.
@@ -992,6 +1607,27 @@ pub fn quantize_inkling2_bf16_to_flist(
 
     let lut = build_flist_gauss_i8_lut();
     let gpu_quant = init_flist_gpu_quantizer(cfg.device, cfg.beam_width, &lut)?;
+    let calib_data = match cfg.calib_path.as_ref() {
+        Some(p) => {
+            let cd = FlistCalibData::read_from_file(p)?;
+            if cd.hidden_dim != 2304 || cd.n_exp != 128 {
+                return Err(format!(
+                    "calibration file {} has hidden_dim={} n_exp={}, expected 2304 / 128 for Inkling-2-Mini",
+                    p.display(),
+                    cd.hidden_dim,
+                    cd.n_exp
+                ));
+            }
+            eprintln!(
+                "[quantize-flist] Loaded Per-Expert Hessian-LDLQ-H calibration {} ({} layers, top_k={})",
+                p.display(),
+                cd.n_layers,
+                cd.top_k
+            );
+            Some(cd)
+        }
+        None => None,
+    };
     let n_layers = cfg.max_layers.unwrap_or(24).min(24);
     let n_exp = 128usize;
 
@@ -1082,6 +1718,11 @@ pub fn quantize_inkling2_bf16_to_flist(
     let mut total_energy = 0.0f64;
 
     for il in 0..n_layers {
+        let w13_full_name = format!("model.llm.layers.{il}.mlp.experts.w13_weight");
+        let w13_bf16_layer: Option<&[u16]> = find_tensor(&w13_full_name)
+            .filter(|(_, tv)| tv.dtype == "BF16" && tv.shape == [n_exp, 2304, 2304])
+            .map(|(_, tv)| tv.as_u16_slice());
+
         for (w_name, rows, cols) in [
             ("w13_weight", 2304usize, 2304usize),
             ("w2_weight", 2304usize, 1152usize),
@@ -1104,6 +1745,23 @@ pub fn quantize_inkling2_bf16_to_flist(
                 n_groups.div_ceil(4) // FLIST v1: 2 bits power-of-2 shift per group
             };
 
+            let exp_hessians: Option<Vec<Option<FlistGroupHessian>>> =
+                calib_data.as_ref().map(|cd| {
+                    let w13_opt = if w_name == "w2_weight" {
+                        w13_bf16_layer
+                    } else {
+                        None
+                    };
+                    let (hs, warm, fb) =
+                        build_layer_expert_hessians(cd, il, n_exp, cols, w13_opt, n_threads);
+                    if il == 0 || il + 1 == n_layers {
+                        eprintln!(
+                            "[flist-calib] L{il:02} {w_name}: per-expert Hessian warm={warm}/{n_exp} fallback={fb}"
+                        );
+                    }
+                    hs
+                });
+
             // Per-expert output containers
             let mut exp_codes: Vec<Vec<u8>> = vec![Vec::new(); n_exp];
             let mut exp_shifts: Vec<Vec<u8>> = vec![Vec::new(); n_exp];
@@ -1115,13 +1773,16 @@ pub fn quantize_inkling2_bf16_to_flist(
                 for e in 0..n_exp {
                     let half_bpw = alloc[il * n_exp + e];
                     let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
-                    let out = gpu.quantize_bf16_matrix_with_scale_mode(
+                    let h_ref = exp_hessians.as_ref().and_then(|v| v[e].as_ref());
+                    let out = gpu.quantize_bf16_matrix_ext(
                         exp_slice,
                         rows,
                         cols,
                         half_bpw,
                         cfg.beam_width,
                         cfg.u8_group_scales,
+                        cfg.cd_iters,
+                        h_ref,
                     )?;
                     exp_codes[e] = out.codes;
                     exp_shifts[e] = out.shifts_packed;
@@ -1132,6 +1793,8 @@ pub fn quantize_inkling2_bf16_to_flist(
             } else {
                 let next_exp = AtomicUsize::new(0);
                 let u8_scales = cfg.u8_group_scales;
+                let cd_iters = cfg.cd_iters;
+                let hess_ref = exp_hessians.as_deref();
                 std::thread::scope(|s| {
                     let ec_ptr = exp_codes.as_mut_ptr() as usize;
                     let esh_ptr = exp_shifts.as_mut_ptr() as usize;
@@ -1148,6 +1811,7 @@ pub fn quantize_inkling2_bf16_to_flist(
                             }
                             let half_bpw = alloc_ref[il * n_exp + e];
                             let grp_bytes = flist_group128_bytes(half_bpw);
+                            let h_ref = hess_ref.and_then(|v| v[e].as_ref());
                             let mut codes = Vec::with_capacity(rows * n_groups * grp_bytes);
                             let mut shifts_packed = vec![0u8; rows * shift_bytes_per_row];
                             let mut scales = Vec::with_capacity(rows);
@@ -1157,17 +1821,21 @@ pub fn quantize_inkling2_bf16_to_flist(
                             for r in 0..rows {
                                 let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
                                 let (sc, sh, pk, mse_r, eng_r) = if u8_scales {
-                                    quantize_bf16_row_flist_u8(
+                                    quantize_bf16_row_flist_u8_ext(
                                         row_bf16,
                                         half_bpw,
                                         cfg.beam_width,
+                                        cd_iters,
+                                        h_ref,
                                         &lut,
                                     )
                                 } else {
-                                    quantize_bf16_row_flist(
+                                    quantize_bf16_row_flist_ext(
                                         row_bf16,
                                         half_bpw,
                                         cfg.beam_width,
+                                        cd_iters,
+                                        h_ref,
                                         &lut,
                                     )
                                 };
@@ -1390,8 +2058,16 @@ pub fn quantize_inkling2_bf16_to_flist(
         "flist_v1"
     };
     let manifest = format!(
-        "{{\n  \"format\": \"{}\",\n  \"layers_quantized\": {},\n  \"avg_bpw\": {:.4},\n  \"beam_width\": {},\n  \"total_moe_bytes\": {},\n  \"snr_db\": {:.3},\n  \"sha256\": \"{}\"\n}}\n",
-        fmt_tag, n_layers, avg_bpw, cfg.beam_width, total_moe_bytes, snr_db, output_sha256
+        "{{\n  \"format\": \"{}\",\n  \"layers_quantized\": {},\n  \"avg_bpw\": {:.4},\n  \"beam_width\": {},\n  \"cd_iters\": {},\n  \"calibrated\": {},\n  \"total_moe_bytes\": {},\n  \"snr_db\": {:.3},\n  \"sha256\": \"{}\"\n}}\n",
+        fmt_tag,
+        n_layers,
+        avg_bpw,
+        cfg.beam_width,
+        cfg.cd_iters,
+        calib_data.is_some(),
+        total_moe_bytes,
+        snr_db,
+        output_sha256
     );
     fs::write(output_dir.join("flist_manifest.json"), manifest)
         .map_err(|e| format!("write manifest: {e}"))?;
@@ -1641,6 +2317,27 @@ pub fn quantize_qwen38_bf16_to_flist(
     };
 
     let gpu_quant = init_flist_gpu_quantizer(cfg.device, cfg.beam_width, &lut)?;
+    let calib_data = match cfg.calib_path.as_ref() {
+        Some(p) => {
+            let cd = FlistCalibData::read_from_file(p)?;
+            if cd.hidden_dim != hidden || cd.n_exp != n_exp {
+                return Err(format!(
+                    "calibration file {} has hidden_dim={} n_exp={}, expected {hidden} / {n_exp} for Qwen3.8",
+                    p.display(),
+                    cd.hidden_dim,
+                    cd.n_exp
+                ));
+            }
+            eprintln!(
+                "[q38-flist-quant] Loaded Per-Expert Hessian-LDLQ-H calibration {} ({} layers, top_k={})",
+                p.display(),
+                cd.n_layers,
+                cd.top_k
+            );
+            Some(cd)
+        }
+        None => None,
+    };
 
     // 2. Quantize each layer's 512 experts and stream directly to `q38-flist-moe-L{il:02}.safetensors`
     let mut index_entries: Vec<(String, String)> = Vec::new();
@@ -1656,6 +2353,21 @@ pub fn quantize_qwen38_bf16_to_flist(
         let mut layer_tensors: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
         let mut layer_mse = 0.0f64;
         let mut layer_eng = 0.0f64;
+
+        // Open gate_up_proj once if calibration is active so w2 can project SwiGLU activations.
+        let w13_key = format!("model.language_model.layers.{il}.mlp.experts.gate_up_proj");
+        let w13_calib_st: Option<MappedSafeTensors> = if calib_data.is_some() {
+            bf16_map
+                .get(&w13_key)
+                .and_then(|f| MappedSafeTensors::open(bf16_dir.join(f)).ok())
+        } else {
+            None
+        };
+        let w13_calib_slice: Option<&[u16]> = w13_calib_st
+            .as_ref()
+            .and_then(|st| st.get(&w13_key))
+            .filter(|tv| tv.dtype == "BF16" && tv.shape == [n_exp, 1280, 2560])
+            .map(|tv| tv.as_u16_slice());
 
         for (src_w, dst_w, rows, cols) in [
             ("gate_up_proj", "w13_weight", 1280usize, 2560usize),
@@ -1684,6 +2396,23 @@ pub fn quantize_qwen38_bf16_to_flist(
                 n_groups.div_ceil(4)
             };
 
+            let exp_hessians: Option<Vec<Option<FlistGroupHessian>>> =
+                calib_data.as_ref().map(|cd| {
+                    let w13_opt = if dst_w == "w2_weight" {
+                        w13_calib_slice
+                    } else {
+                        None
+                    };
+                    let (hs, warm, fb) =
+                        build_layer_expert_hessians(cd, il, n_exp, cols, w13_opt, n_threads);
+                    if il == 0 || il + 1 == n_layers {
+                        eprintln!(
+                            "[q38-flist-calib] L{il:02} {dst_w}: per-expert Hessian warm={warm}/{n_exp} fallback={fb}"
+                        );
+                    }
+                    hs
+                });
+
             let mut exp_codes: Vec<Vec<u8>> = vec![Vec::new(); n_exp];
             let mut exp_shifts: Vec<Vec<u8>> = vec![Vec::new(); n_exp];
             let mut exp_scales: Vec<Vec<f32>> = vec![Vec::new(); n_exp];
@@ -1694,13 +2423,16 @@ pub fn quantize_qwen38_bf16_to_flist(
                 for e in 0..n_exp {
                     let half_bpw = alloc[il * n_exp + e];
                     let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
-                    let out = gpu.quantize_bf16_matrix_with_scale_mode(
+                    let h_ref = exp_hessians.as_ref().and_then(|v| v[e].as_ref());
+                    let out = gpu.quantize_bf16_matrix_ext(
                         exp_slice,
                         rows,
                         cols,
                         half_bpw,
                         cfg.beam_width,
                         cfg.u8_group_scales,
+                        cfg.cd_iters,
+                        h_ref,
                     )?;
                     exp_codes[e] = out.codes;
                     exp_shifts[e] = out.shifts_packed;
@@ -1711,6 +2443,8 @@ pub fn quantize_qwen38_bf16_to_flist(
             } else {
                 let next_exp = AtomicUsize::new(0);
                 let u8_scales = cfg.u8_group_scales;
+                let cd_iters = cfg.cd_iters;
+                let hess_ref = exp_hessians.as_deref();
                 std::thread::scope(|s| {
                     let ec_ptr = exp_codes.as_mut_ptr() as usize;
                     let esh_ptr = exp_shifts.as_mut_ptr() as usize;
@@ -1727,6 +2461,7 @@ pub fn quantize_qwen38_bf16_to_flist(
                             }
                             let half_bpw = alloc_ref[il * n_exp + e];
                             let grp_bytes = flist_group128_bytes(half_bpw);
+                            let h_ref = hess_ref.and_then(|v| v[e].as_ref());
                             let mut codes = Vec::with_capacity(rows * n_groups * grp_bytes);
                             let mut shifts_packed = vec![0u8; rows * shift_bytes_per_row];
                             let mut scales = Vec::with_capacity(rows);
@@ -1736,17 +2471,21 @@ pub fn quantize_qwen38_bf16_to_flist(
                             for r in 0..rows {
                                 let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
                                 let (sc, sh, pk, mse_r, eng_r) = if u8_scales {
-                                    quantize_bf16_row_flist_u8(
+                                    quantize_bf16_row_flist_u8_ext(
                                         row_bf16,
                                         half_bpw,
                                         cfg.beam_width,
+                                        cd_iters,
+                                        h_ref,
                                         &lut,
                                     )
                                 } else {
-                                    quantize_bf16_row_flist(
+                                    quantize_bf16_row_flist_ext(
                                         row_bf16,
                                         half_bpw,
                                         cfg.beam_width,
+                                        cd_iters,
+                                        h_ref,
                                         &lut,
                                     )
                                 };
@@ -1949,8 +2688,16 @@ pub fn quantize_qwen38_bf16_to_flist(
         "q38_flist_v1"
     };
     let manifest = format!(
-        "{{\n  \"format\": \"{}\",\n  \"layers_quantized\": {},\n  \"avg_bpw\": {:.4},\n  \"beam_width\": {},\n  \"total_moe_bytes\": {},\n  \"snr_db\": {:.3},\n  \"sha256\": \"{}\"\n}}\n",
-        fmt_tag, n_layers, avg_bpw, cfg.beam_width, total_moe_bytes, snr_db, output_sha256
+        "{{\n  \"format\": \"{}\",\n  \"layers_quantized\": {},\n  \"avg_bpw\": {:.4},\n  \"beam_width\": {},\n  \"cd_iters\": {},\n  \"calibrated\": {},\n  \"total_moe_bytes\": {},\n  \"snr_db\": {:.3},\n  \"sha256\": \"{}\"\n}}\n",
+        fmt_tag,
+        n_layers,
+        avg_bpw,
+        cfg.beam_width,
+        cfg.cd_iters,
+        calib_data.is_some(),
+        total_moe_bytes,
+        snr_db,
+        output_sha256
     );
     fs::write(output_dir.join("flist_manifest.json"), manifest)
         .map_err(|e| format!("write manifest: {e}"))?;
@@ -2096,5 +2843,104 @@ mod tests {
             h.finalize_hex(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn wide_beam_and_cd_iters_improve_snr_and_are_sha256_deterministic() {
+        let lut = build_flist_gauss_i8_lut();
+        let mut bf16_row = [0u16; 256];
+        let mut state = 0x517C_C1B7_2722_0A95u64;
+        for slot in bf16_row.iter_mut() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u1 = ((state >> 32) as u32 as f32) * (1.0 / 4294967296.0) - 0.5;
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u2 = ((state >> 32) as u32 as f32) * (1.0 / 4294967296.0) - 0.5;
+            let f = (u1 + u2) * 0.2;
+            *slot = (f.to_bits() >> 16) as u16;
+        }
+        let (_, _, _, mse_b8, eng) = quantize_bf16_row_flist_u8_ext(&bf16_row, 7, 8, 2, None, &lut);
+        let (sc64_a, q64_a, pk64_a, mse_b64, _) =
+            quantize_bf16_row_flist_u8_ext(&bf16_row, 7, 64, 4, None, &lut);
+        let (sc64_b, q64_b, pk64_b, _, _) =
+            quantize_bf16_row_flist_u8_ext(&bf16_row, 7, 64, 4, None, &lut);
+
+        assert_eq!(sc64_a.to_bits(), sc64_b.to_bits());
+        assert_eq!(q64_a, q64_b);
+        assert_eq!(pk64_a, pk64_b);
+        let snr_b8 = 10.0 * (eng / mse_b8).log10();
+        let snr_b64 = 10.0 * (eng / mse_b64).log10();
+        assert!(
+            snr_b64 > snr_b8,
+            "expected beam=64 cd=4 ({snr_b64:.3} dB) > beam=8 cd=2 ({snr_b8:.3} dB)"
+        );
+    }
+
+    #[test]
+    fn per_expert_hessian_ldlq_h_deterministic_and_cold_expert_fallback() {
+        let lut = build_flist_gauss_i8_lut();
+        let cols = 256usize;
+        let n_samples = 32usize;
+        let mut state = 0xDEAD_BEEF_1337_C0DEu64;
+        let mut x = Vec::with_capacity(n_samples * cols);
+        for s in 0..n_samples {
+            for c in 0..cols {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let u = ((state >> 32) as u32 as f32) * (1.0 / 4294967296.0) - 0.5;
+                // Emphasize channels 0..32 to create non-trivial Hessian curvature
+                let amp = if c < 32 { 4.0 } else { 0.5 };
+                let corr = if c % 2 == 1 {
+                    0.3 * ((s as f32) * 0.1).sin()
+                } else {
+                    0.0
+                };
+                x.push(u * amp + corr);
+            }
+        }
+        // Cold-expert guard: fewer than MIN_EXPERT_SAMPLES must return None
+        assert!(FlistGroupHessian::from_activations_f32(&x, 8, cols, 0.01, 16).is_none());
+
+        let h1 = FlistGroupHessian::from_activations_f32(&x, n_samples, cols, 0.01, 16)
+            .expect("valid Hessian");
+        let h2 = FlistGroupHessian::from_activations_f32(&x, n_samples, cols, 0.01, 16)
+            .expect("valid Hessian");
+        assert_eq!(h1.h_diag, h2.h_diag);
+        assert_eq!(h1.ldlq_f, h2.ldlq_f);
+        assert!(h1.h_diag.iter().all(|&v| v.is_finite() && v > 0.0));
+        assert!(h1.ldlq_f.iter().all(|&v| v.is_finite()));
+
+        // Deterministic quantization with Hessian
+        let mut bf16_row = [0u16; 256];
+        for (i, slot) in bf16_row.iter_mut().enumerate() {
+            let f = (((i as f32) * 0.19).sin() + ((i as f32) * 0.43).cos()) * 0.12;
+            *slot = (f.to_bits() >> 16) as u16;
+        }
+        let (sc_a, q_a, pk_a, _, _) =
+            quantize_bf16_row_flist_u8_ext(&bf16_row, 6, 32, 4, Some(&h1), &lut);
+        let (sc_b, q_b, pk_b, _, _) =
+            quantize_bf16_row_flist_u8_ext(&bf16_row, 6, 32, 4, Some(&h2), &lut);
+        assert_eq!(sc_a.to_bits(), sc_b.to_bits());
+        assert_eq!(q_a, q_b);
+        assert_eq!(pk_a, pk_b);
+
+        // Cold-expert fallback via build_layer_expert_hessians
+        let x_bf16: Vec<u16> = x.iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
+        // Route all 32 tokens only to expert 0; experts 1..3 are cold (0 tokens)
+        let topk_ids = vec![0u16; n_samples];
+        let calib = FlistCalibData {
+            n_layers: 1,
+            n_exp: 4,
+            hidden_dim: cols,
+            top_k: 1,
+            layers: vec![FlistCalibLayer {
+                n_tokens: n_samples,
+                x_bf16,
+                topk_ids,
+            }],
+        };
+        let (hs, warm, fb) = build_layer_expert_hessians(&calib, 0, 4, cols, None, 2);
+        assert_eq!(warm, 1);
+        assert_eq!(fb, 3);
+        assert!(!hs[0].as_ref().unwrap().used_fallback);
+        assert!(hs[1].as_ref().unwrap().used_fallback);
     }
 }
