@@ -340,6 +340,7 @@ def emitRustFeatureContracts : String :=
      , "}"
      , ""
      , "/// Complete Lean-verified v2.3.0 feature 0-ULP non-interference contract catalog."
+     , "#[rustfmt::skip]"
      , "pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &["
      ] ++ entries ++
      [ "];"

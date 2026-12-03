@@ -19,6 +19,7 @@ pub struct FeatureContractMeta {
 }
 
 /// Complete Lean-verified v2.3.0 feature 0-ULP non-interference contract catalog.
+#[rustfmt::skip]
 pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
     FeatureContractMeta {
         name: "ElasticSlotPool",
@@ -59,12 +60,7 @@ pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
     FeatureContractMeta {
         name: "SpeculativeVerifyGreedy",
         effect_class: FeatureEffectClass::ZeroUlpInvariant,
-        config_keys: &[
-            "speculative.spec_depth",
-            "speculative.mtp_vocab",
-            "speculative.spec_copy",
-            "model.dflash2_dir",
-        ],
+        config_keys: &["speculative.spec_depth", "speculative.mtp_vocab", "speculative.spec_copy", "model.dflash2_dir"],
         description: "Greedy T=0 speculative verification (DFlash2/DSpark/MTP/Suffix, 0-ULP)",
     },
     FeatureContractMeta {
@@ -107,26 +103,19 @@ pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
         name: "LoopedAdapter",
         effect_class: FeatureEffectClass::ZeroUlpWhenDisabled,
         config_keys: &["model.loop_adapter", "model.loop_passes"],
-        description:
-            "Qwen3.8 modular Looped Adapter (loop_passes=1 is 0-ULP bypass; =2 refines reasoning)",
+        description: "Qwen3.8 modular Looped Adapter (loop_passes=1 is 0-ULP bypass; =2 refines reasoning)",
     },
     FeatureContractMeta {
         name: "MemTSidecar",
         effect_class: FeatureEffectClass::ZeroUlpWhenDisabled,
         config_keys: &["memory.memt_sidecar", "memory.memt_state"],
-        description:
-            "Native MIT MemT GDN-2 external memory sidecar (off=0-ULP; on recalls episodes)",
+        description: "Native MIT MemT GDN-2 external memory sidecar (off=0-ULP; on recalls episodes)",
     },
     FeatureContractMeta {
         name: "BasinKvSparse",
         effect_class: FeatureEffectClass::ZeroUlpWhenDisabled,
-        config_keys: &[
-            "memory.sparse_kv",
-            "memory.sparse_kv_window",
-            "memory.sparse_kv_host_format",
-        ],
-        description:
-            "O(1) bounded-VRAM BasinKV sparse KV offload (off=0-ULP; on approximates long-ctx KV)",
+        config_keys: &["memory.sparse_kv", "memory.sparse_kv_window", "memory.sparse_kv_host_format"],
+        description: "O(1) bounded-VRAM BasinKV sparse KV offload (off=0-ULP; on approximates long-ctx KV)",
     },
     FeatureContractMeta {
         name: "GrammarConstrained",
