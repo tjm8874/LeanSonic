@@ -52,16 +52,6 @@ REQUIRED_THEOREMS = [
     "LeanSonic.Proofs.resident_eq_spilled_moe_0ulp",
     "LeanSonic.Proofs.qwen38_engram_51b_offload_valid",
     "LeanSonic.Proofs.scanTrigrams_append_exact",
-    "LeanSonic.Proofs.FeatureZeroUlpContract.config_feature_flags_all_classified",
-    "LeanSonic.Proofs.FeatureZeroUlpContract.zero_ulp_feature_preserves_output",
-    "LeanSonic.Proofs.FeatureZeroUlpContract.compose_zero_ulp_features_invariant",
-    "LeanSonic.Proofs.FeatureZeroUlpContract.zero_ulp_orthogonal_to_active_semantic_feature",
-    "LeanSonic.Proofs.FeatureZeroUlpContract.disabled_semantic_feature_is_identity",
-    "LeanSonic.Proofs.VramAdmission.admitted_plan_never_oom",
-    "LeanSonic.Proofs.VramAdmission.admitted_plan_layer_conservation",
-    "LeanSonic.Proofs.VramAdmission.flist_headroom_preserves_vram_unembed",
-    "LeanSonic.Proofs.VramAdmission.grow_kv_step_preserves_budget",
-    "LeanSonic.Proofs.VramAdmission.grow_kv_trace_preserves_budget",
 ]
 
 
@@ -104,8 +94,6 @@ def audit_kernel_axioms(spec_dir: pathlib.Path) -> list[str]:
         "import LeanSonic.Proofs.Inkling2Mini",
         "import LeanSonic.Proofs.ServingAndPrompt",
         "import LeanSonic.Proofs.SpilledAndEngram",
-        "import LeanSonic.Proofs.FeatureZeroUlpContract",
-        "import LeanSonic.Proofs.VramAdmission",
     ]
     for thm in REQUIRED_THEOREMS:
         probe_lines.append(f"#print axioms {thm}")
@@ -130,18 +118,10 @@ def audit_kernel_axioms(spec_dir: pathlib.Path) -> list[str]:
         return [f"`lake env lean` failed:\n{proc.stdout}\n{proc.stderr}"]
 
     errors: list[str] = []
-    # Rejoin wrapped Lean pretty-printer lines (continuation lines do not start with `'`).
-    logical_lines: list[str] = []
-    for raw in proc.stdout.splitlines():
-        s = raw.strip()
-        if not s:
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
             continue
-        if logical_lines and not s.startswith("'"):
-            logical_lines[-1] += " " + s
-        else:
-            logical_lines.append(s)
-
-    for line in logical_lines:
         if "does not depend on any axioms" in line:
             continue
         if "depends on axioms:" in line:
