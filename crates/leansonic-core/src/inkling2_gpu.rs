@@ -2919,6 +2919,8 @@ impl Inkling2GpuEngine {
             }
             None => None,
         };
+        let is_flist_model =
+            FlistExpertMatrixGpu::exists_in(&st, "model.llm.layers.0.mlp.experts.w13_weight");
         let mut unembed_q8 = TieredUnembedQ8::Vram(unembed_q8);
         let ch_policy = crate::certified_head::CertHeadPolicy::from_env();
         let cert_max_m = (MAX_SPEC_TOKENS + 1).min(crate::certified_head::CERT_HEAD_MAX_M);
@@ -2927,7 +2929,10 @@ impl Inkling2GpuEngine {
             && drafter.is_none()
             && (ch_policy == crate::certified_head::CertHeadPolicy::Tiered
                 || (ch_policy == crate::certified_head::CertHeadPolicy::Auto
-                    && total_vram_at_load <= AUTO_INT8_KV_MAX_VRAM))
+                    && should_auto_demote_unembed_for_cert_head(
+                        total_vram_at_load,
+                        is_flist_model,
+                    )))
         {
             early_cert_head = crate::certified_head::CertifiedHeadGpu::try_new(
                 &ctx,
@@ -14137,6 +14142,21 @@ pub(crate) fn encode_nvfp4_exp_end(exp_end: usize, nvfp4_1term: bool) -> i32 {
     }
 }
 
+/// Decides whether `CertHeadPolicy::Auto` should demote exact `unembed_q8` (`467 MiB`) to
+/// host-pinned PCIe zero-copy on `<= 16 GiB` GPUs (#453).
+///
+/// Official NVFP4 models are VRAM-bound on 16 GB cards (`~15.4 GiB`), so saving `210 MiB`
+/// avoids spilling an extra expert layer. FLIST 16GB models already fit `24/24` experts in
+/// `~12.5 GiB` VRAM (`~3 GiB` free), so keeping `unembed_q8` in GDDR7 avoids `18–45 ms/tok`
+/// PCIe fallback stalls at 72K–128K when logit margins narrow.
+#[inline]
+pub(crate) fn should_auto_demote_unembed_for_cert_head(
+    total_vram_bytes: usize,
+    is_flist_model: bool,
+) -> bool {
+    total_vram_bytes <= AUTO_INT8_KV_MAX_VRAM && !is_flist_model
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18096,5 +18116,15 @@ mod tests {
             assert!(encoded < 0);
             assert_eq!(-encoded as usize, end);
         }
+    }
+
+    #[test]
+    fn test_auto_cert_head_skips_unembed_demotion_for_flist_16gb() {
+        let vram_16g = 16usize << 30;
+        let vram_32g = 32usize << 30;
+        assert!(should_auto_demote_unembed_for_cert_head(vram_16g, false));
+        assert!(!should_auto_demote_unembed_for_cert_head(vram_16g, true));
+        assert!(!should_auto_demote_unembed_for_cert_head(vram_32g, false));
+        assert!(!should_auto_demote_unembed_for_cert_head(vram_32g, true));
     }
 }

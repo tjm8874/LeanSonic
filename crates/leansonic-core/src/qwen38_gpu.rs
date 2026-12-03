@@ -717,6 +717,7 @@ impl Drop for FlistQ38Scratch {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SwitchMlpTier {
     Mixed(MixedExperts),
     Vram {
@@ -2819,24 +2820,41 @@ impl Qwen38GpuEngine {
         for (l, part) in partials.into_iter().enumerate() {
             let swp = format!("language_model.model.layers.{l}.mlp.switch_mlp");
             if FlistExpertMatrixGpu::exists_in_sharded(&st, &format!("{swp}.w13_weight")) {
-                let w13 = FlistExpertMatrixGpu::load_sharded(
+                let w13_key = format!("{swp}.w13_weight");
+                let w2_key = format!("{swp}.w2_weight");
+                let layer_bytes = FlistExpertMatrixGpu::sharded_byte_len(&st, &w13_key)?
+                    .saturating_add(FlistExpertMatrixGpu::sharded_byte_len(&st, &w2_key)?);
+                // Reserve enough GDDR7 headroom for `FlistQ38Scratch` (`d_w_i8` 1.56 GiB +
+                // `d_sh_i32` 100 MiB) plus KV cache & prefill activations on 24–32 GB GPUs (#453).
+                let flist_vram_reserve = vram_reserve_bytes.max(2_560 * 1024 * 1024);
+                let (free_vram, _) = ctx.mem_info()?;
+                let want_vram = resident_expert_layers < max_vram_layers
+                    && free_vram > flist_vram_reserve.saturating_add(layer_bytes);
+                let host_pinned = !want_vram;
+                let w13 = FlistExpertMatrixGpu::load_sharded_with_tier(
                     &ctx,
                     &st,
-                    &format!("{swp}.w13_weight"),
+                    &w13_key,
                     Q38_EXP,
                     2 * Q38_MOE_FF,
                     Q38_D,
+                    host_pinned,
                 )?;
-                let w2 = FlistExpertMatrixGpu::load_sharded(
+                let w2 = FlistExpertMatrixGpu::load_sharded_with_tier(
                     &ctx,
                     &st,
-                    &format!("{swp}.w2_weight"),
+                    &w2_key,
                     Q38_EXP,
                     Q38_D,
                     Q38_MOE_FF,
+                    host_pinned,
                 )?;
-                resident_expert_layers += 1;
-                hot_resident_experts += Q38_EXP;
+                if want_vram {
+                    resident_expert_layers += 1;
+                    hot_resident_experts += Q38_EXP;
+                } else {
+                    pinned_expert_layers += 1;
+                }
                 z24_layers += 1;
                 layers.push(Qwen38LayerGpu {
                     ple: part.ple,
