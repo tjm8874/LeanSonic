@@ -38,6 +38,8 @@ leansonic dump-config --config leansonic.json
 | `LEANSONIC_LOOP_PASSES` | `--loop-passes` | `model.loop_passes` | Looped Adapter パス数ポリシー（`1` = 48L 0-ULP バイパス、`2` = 64L ループ、`auto` = Thinking 時 2 / Direct 時 1） |
 | `LEANSONIC_KV` | `--kv` | `memory.kv_cache` | KV cache storage precision (auto selects optimal format per architecture) |
 | `LEANSONIC_SPARSE_KV` | `--sparse-kv` | `memory.sparse_kv` | Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context |
+| `LEANSONIC_MEMT_SIDECAR` | `--memt-sidecar` | `memory.memt_sidecar` | Optional path to MemT persistent external memory sidecar weights (.safetensors) |
+| `LEANSONIC_MEMT_STATE` | `--memt-state` | `memory.memt_state` | Optional path to portable 12.58 MB MemT memory_state.safetensors file |
 | `LEANSONIC_SPARSE_KV_W` | `--sparse-kv-w` | `memory.sparse_kv_window` | GPU working-set window size W (tokens) when sparse_kv is enabled |
 | `LEANSONIC_SPARSE_KV_HOST_FORMAT` | `--sparse-kv-format` | `memory.sparse_kv_host_format` | Host-RAM KV compression format for BasinKV offload |
 | `LEANSONIC_GPU_SCALES` | `--gpu-scales` | `memory.gpu_scales` | Expert scale plane layout on GPU (packed saves ~398 MB VRAM on Inkling-2) |
