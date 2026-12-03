@@ -2818,10 +2818,66 @@ impl Qwen38GpuEngine {
         let mut layers = Vec::with_capacity(Q38_LAYERS);
 
         let (free_before_experts, _) = ctx.mem_info()?;
-        let flist_vram_reserve =
-            vram_reserve_bytes.max(crate::vram_admission::FLIST_Q38_VRAM_RESERVE_BYTES);
-        let mut flist_vram_ledger = crate::vram_admission::VramBudgetLedger::new(
-            free_before_experts.saturating_sub(flist_vram_reserve),
+        let expert_vram_reserve = if has_flist_moe {
+            vram_reserve_bytes.max(crate::vram_admission::FLIST_Q38_VRAM_RESERVE_BYTES)
+        } else {
+            vram_reserve_bytes
+        };
+        let est_layer_bytes = if has_flist_moe {
+            let mut sum = 0usize;
+            for l in 0..Q38_LAYERS {
+                let swp = format!("language_model.model.layers.{l}.mlp.switch_mlp");
+                sum = sum.saturating_add(
+                    FlistExpertMatrixGpu::sharded_byte_len(&st, &format!("{swp}.w13_weight"))
+                        .unwrap_or(0)
+                        .saturating_add(
+                            FlistExpertMatrixGpu::sharded_byte_len(
+                                &st,
+                                &format!("{swp}.w2_weight"),
+                            )
+                            .unwrap_or(0),
+                        ),
+                );
+            }
+            (sum / Q38_LAYERS).max(1)
+        } else {
+            SW_Z24_LAYER_BYTES
+        };
+        let q38_admission_fp = crate::vram_admission::ModelFootprint {
+            fixed_weights_bytes: 0,
+            expert_layers: Q38_LAYERS,
+            bytes_per_expert_layer: est_layer_bytes,
+            unembed_bytes: 0,
+            cert_head_proxy_bytes: 0,
+            kv_bytes_per_token_fp16: 0,
+            kv_bytes_per_token_int8: 0,
+            basin_kv_bytes_per_seq: 0,
+            peak_scratch_bytes: 0,
+            reserve_bytes: expert_vram_reserve,
+            is_flist: has_flist_moe,
+        };
+        let q38_admission_plan = match crate::vram_admission::solve_vram_plan(
+            free_before_experts,
+            &q38_admission_fp,
+            0,
+            1,
+            crate::vram_admission::KvMode::DenseFp16,
+        ) {
+            crate::vram_admission::AdmissionResult::Admitted(plan) => plan,
+            crate::vram_admission::AdmissionResult::Rejected {
+                min_required_bytes,
+                free_vram_bytes,
+            } => {
+                return Err(format!(
+                    "VRAM admission rejected for Qwen3.8 experts (#468): free={:.2} GiB < reserve={:.2} GiB; free GPU memory or lower --ctx",
+                    free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    min_required_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                ));
+            }
+        };
+        let admitted_vram_layers = max_vram_layers.min(q38_admission_plan.resident_layers);
+        let mut expert_vram_ledger = crate::vram_admission::VramBudgetLedger::new(
+            free_before_experts.saturating_sub(expert_vram_reserve),
         );
 
         for (l, part) in partials.into_iter().enumerate() {
@@ -2831,8 +2887,8 @@ impl Qwen38GpuEngine {
                 let w2_key = format!("{swp}.w2_weight");
                 let layer_bytes = FlistExpertMatrixGpu::sharded_byte_len(&st, &w13_key)?
                     .saturating_add(FlistExpertMatrixGpu::sharded_byte_len(&st, &w2_key)?);
-                let want_vram = resident_expert_layers < max_vram_layers
-                    && flist_vram_ledger
+                let want_vram = resident_expert_layers < admitted_vram_layers
+                    && expert_vram_ledger
                         .try_reserve("q38_flist_layer", layer_bytes)
                         .is_ok();
                 let host_pinned = !want_vram;
@@ -2917,8 +2973,11 @@ impl Qwen38GpuEngine {
             }
 
             let (free_vram, _) = ctx.mem_info()?;
-            let want_vram = resident_expert_layers < max_vram_layers
-                && free_vram > vram_reserve_bytes.saturating_add(SW_Z24_LAYER_BYTES);
+            let want_vram = resident_expert_layers < admitted_vram_layers
+                && free_vram > vram_reserve_bytes.saturating_add(SW_Z24_LAYER_BYTES)
+                && expert_vram_ledger
+                    .try_reserve("q38_z24_layer", SW_Z24_LAYER_BYTES)
+                    .is_ok();
             let want_pinned = !want_vram
                 && !force_compact
                 && available_host_ram_bytes()
@@ -3568,10 +3627,15 @@ impl Qwen38GpuEngine {
                 .saturating_add(resident_bytes)
                 .saturating_add(kv_cur_bytes),
         };
-        let planned_demote = match crate::vram_admission::grow_kv_step(live_state, delta_tokens) {
-            crate::vram_admission::GrowResult::Ok { demoted_layers, .. } => Some(demoted_layers),
-            crate::vram_admission::GrowResult::ContextLimitReached { .. } => None,
-        };
+        let (planned_demote, planned_max_safe_ctx) =
+            match crate::vram_admission::grow_kv_step(live_state, delta_tokens) {
+                crate::vram_admission::GrowResult::Ok { demoted_layers, .. } => {
+                    (Some(demoted_layers), None)
+                }
+                crate::vram_admission::GrowResult::ContextLimitReached { max_safe_ctx } => {
+                    (None, Some(max_safe_ctx))
+                }
+            };
 
         let mut demoted_so_far = 0usize;
         let max_demote = planned_demote.unwrap_or(self.resident_expert_layers);
@@ -3623,11 +3687,11 @@ impl Qwen38GpuEngine {
             }
         }
         if free_vram < extra_vram_needed {
+            let max_safe_ctx = planned_max_safe_ctx.unwrap_or(self.kv_cap);
             return Err(format!(
-                "VRAM admission rejected dynamic KV growth to {new_cap} tokens (#464): free={:.2} GiB < needed={:.2} GiB (max_safe_ctx={}); enable --sparse-kv (BasinKV) or reduce --ctx",
+                "ContextLimitReached {{ max_safe_ctx: {max_safe_ctx} }}: VRAM admission rejected dynamic KV growth to {new_cap} tokens (#468): free={:.2} GiB < needed={:.2} GiB; enable --sparse-kv (BasinKV) or reduce --ctx",
                 free_vram as f64 / (1024.0 * 1024.0 * 1024.0),
                 extra_vram_needed as f64 / (1024.0 * 1024.0 * 1024.0),
-                self.kv_cap,
             ));
         }
 
