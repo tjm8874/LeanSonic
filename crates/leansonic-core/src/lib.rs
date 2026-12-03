@@ -7,12 +7,14 @@
 pub mod basin_kv;
 pub mod bytecode;
 pub mod certified_head;
+pub mod config;
 pub mod cpu_governor;
 pub mod cuda_ffi;
 pub mod elastic_slot_pool;
 pub mod engine;
 pub mod flist_quant;
 pub mod flist_quant_gpu;
+pub mod generated_config_schema;
 pub mod generated_spec;
 pub mod inkling2_dflash2;
 pub mod inkling2_flist;

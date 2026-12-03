@@ -1,0 +1,90 @@
+# LeanSonic v1.x → v2.0.0 Migration Guide (`config.json` SSOT)
+
+LeanSonic `v2.0.0` (Issue `#410`) unifies runtime configuration into a **Lean 4-verified, Self-Documented `config.json`** (`schema_version: "2.0"`) with zero external crates.
+
+See also: [`docs/CONFIG_REFERENCE.md`](./CONFIG_REFERENCE.md) (auto-generated directly from `spec/LeanSonic/ConfigSchema.lean`).
+
+## 1. Quickstart: Presets & Effective Config Receipts
+
+```bash
+# Generate a Self-Documented config.json for your GPU / model tier
+leansonic init-config --preset 16gb-inkling --output leansonic.json
+leansonic init-config --preset 32gb-inkling --output leansonic.json
+leansonic init-config --preset 72gb-qwen38  --output leansonic.json
+
+# Run or serve using config.json (CLI flags override config.json > Lean Default)
+leansonic --config leansonic.json serve
+leansonic --config leansonic.json -p "Explain Walsh-Hadamard transforms."
+
+# Emit canonical Effective Config JSON + deterministic SHA-256 receipt
+leansonic dump-config --config leansonic.json
+```
+
+## 2. Precedence Rules (Formally Proven in Lean 4)
+
+1. **Explicit CLI flag** (highest precedence — temporary operational override)
+2. **`config.json` `Setting`** (strictly schema-validated; `null` or omitted falls back to Lean Default)
+3. **Lean-verified `Default`** (proven in `spec/LeanSonic/ConfigSchema.lean::config_defaults_in_range`)
+
+## 3. 1-to-1 Migration Table: Legacy `LEANSONIC_*` / CLI → `config.json`
+
+| Legacy `LEANSONIC_*` Env | CLI Flag | `config.json` Key (`group.name`) | Description |
+| :--- | :--- | :--- | :--- |
+| `LEANSONIC_Q38_MODEL` | `--weights` | `model.weights` | Path to model weights directory (FLIST v1/v2, NVFP4, or Qwen3.8 pack) |
+| `LEANSONIC_DFLASH2_DIR` | `--dflash2-dir` | `model.dflash2_dir` | Optional path to DFlash 2 block-drafter weights directory for Inkling-2-Mini |
+| `LEANSONIC_CTX` | `--ctx` | `model.max_context` | Maximum context length in tokens allocated for KV / attention state |
+| — | `--effort` | `model.effort` | Reasoning effort level for chat templates |
+| `LEANSONIC_KV` | `--kv` | `memory.kv_cache` | KV cache storage precision (auto selects optimal format per architecture) |
+| `LEANSONIC_SPARSE_KV` | `--sparse-kv` | `memory.sparse_kv` | Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context |
+| `LEANSONIC_SPARSE_KV_W` | `--sparse-kv-w` | `memory.sparse_kv_window` | GPU working-set window size W (tokens) when sparse_kv is enabled |
+| `LEANSONIC_SPARSE_KV_HOST_FORMAT` | `--sparse-kv-format` | `memory.sparse_kv_host_format` | Host-RAM KV compression format for BasinKV offload |
+| `LEANSONIC_GPU_SCALES` | `--gpu-scales` | `memory.gpu_scales` | Expert scale plane layout on GPU (packed saves ~398 MB VRAM on Inkling-2) |
+| `LEANSONIC_PREFILL_CHUNK` | `--prefill-chunk` | `memory.prefill_chunk` | Chunked prefill slice size in tokens (64-aligned) |
+| `LEANSONIC_Q38_ENGRAM` | `--engram` | `memory.engram_policy` | Qwen3.8 Engram / PLE table placement policy across VRAM and Host RAM |
+| `LEANSONIC_Q38_ENGRAM_HEADROOM_GIB` | `--engram-headroom-gib` | `memory.engram_headroom_gib` | VRAM headroom in GiB reserved before pinning Engram rows on GPU |
+| `LEANSONIC_PROMPT_PARK_GIB` | `--prompt-park-gib` | `memory.prompt_park_gib` | Host-RAM budget in GiB for 0-ULP PromptParkPool long-context snapshot parking |
+| `LEANSONIC_VRAM_RESERVE_MIB` | `--vram-reserve-mib` | `memory.vram_reserve_mib` | Safety VRAM reserve in MiB kept free for CUDA driver and allocator headroom |
+| `LEANSONIC_SPEC_K` | `--spec` | `speculative.spec_depth` | Speculative draft depth (0 = solo, 1..16, or "auto" adaptive DraftPolicy) |
+| `LEANSONIC_Q38_MTP_VOCAB` | `--mtp-vocab` | `speculative.mtp_vocab` | Qwen3.8 MTP draft vocabulary size (0 = auto, 32768 = compact, 248320 = full) |
+| `LEANSONIC_SPEC_COPY` | `--spec-copy` | `speculative.spec_copy` | Enable zero-weight SuffixDrafter context-copy speculative proposals |
+| `LEANSONIC_CERT_HEAD` | `--cert-head` | `speculative.certified_head` | Enable outward-rounded Cauchy-Schwarz certified proxy greedy LM head (0-ULP) |
+| — | `--host` | `serving.host` | Bind address for OpenAI-compatible HTTP/SSE server |
+| — | `--port` | `serving.port` | TCP listen port for OpenAI-compatible HTTP/SSE server |
+| `LEANSONIC_SEQS` | `--slots` | `serving.max_slots` | Maximum concurrent serving / multi-sequence slots C |
+| `LEANSONIC_CPU_GOVERNOR` | `--cpu-governor` | `serving.cpu_governor` | Enable cooperative host CPU governor with 3-sample median hysteresis |
+| `LEANSONIC_CPU_MOE_THREADS` | `--cpu-moe-threads` | `serving.cpu_moe_threads` | Worker thread count for CPU MoE offload (0 = auto-detect) |
+| `LEANSONIC_POOL_WARM` | `--pool-warm` | `serving.pool_warm` | Enable CPU L2/L3 worker-pool cache warm-up during spilled MoE inference |
+| — | `--enable-vram-endpoint` | `serving.enable_vram_endpoint` | Expose loopback-only POST /v1/vram cooperative VRAM resize endpoint |
+
+## 4. Complete Inventory of Internal Kernel / Debug / Benchmark `LEANSONIC_*` Overrides
+
+For full transparency (enforced mechanically by `crates/leansonic-core/tests/config_docs_coverage.rs`), every remaining internal kernel, ablation, and diagnostic `LEANSONIC_*` environment variable present in `crates/` is cataloged below. These are intended for kernel developers, CI parity gates, and roofline profiling—not routine deployment.
+
+### Attention / KV Cache / ShortConv Kernel Overrides
+
+`LEANSONIC_ATTN_Q8_16`, `LEANSONIC_ATTN_Q8_16_MASK`, `LEANSONIC_ATTN_SPLIT`, `LEANSONIC_ATTN_SPLIT_DECODE`, `LEANSONIC_ATTN_SPLIT_DECODE_GLOBAL`, `LEANSONIC_COMBINE_CONV`, `LEANSONIC_CONV_PAIR`, `LEANSONIC_DOWN_CONV_FUSE`, `LEANSONIC_FLASH_SPLIT96`, `LEANSONIC_G1_ATTN`, `LEANSONIC_KV_CONV_PREP`, `LEANSONIC_PAR_CONV`, `LEANSONIC_SHORT_ATTN`, `LEANSONIC_SINGLE_SWEEP_MIN_CTX`, `LEANSONIC_SINGLE_SWEEP_VERIFY_GQA`, `LEANSONIC_SOLO_CONV_FUSE`, `LEANSONIC_SPARSE_KV_ALPHA`, `LEANSONIC_SPARSE_KV_BUDGET_MIB`, `LEANSONIC_SPARSE_KV_WHT4`, `LEANSONIC_SPLIT_FUSED_ATTN`, `LEANSONIC_TC_ATTN`, `LEANSONIC_VERIFY_DOWN_CONV`, `LEANSONIC_WO_CONV_B8`, `LEANSONIC_WO_CONV_SOLO`
+
+### Benchmarking / Testing / Diagnostics
+
+`LEANSONIC_BENCH_CTX`, `LEANSONIC_BENCH_DECODE_AT`, `LEANSONIC_BENCH_GEN`, `LEANSONIC_BENCH_INK2_DIR`, `LEANSONIC_BENCH_Q38_DIR`, `LEANSONIC_CERT_HEAD_DEBUG`, `LEANSONIC_CERT_HEAD_FAULT`, `LEANSONIC_EVAL_DUMP`, `LEANSONIC_EVAL_FORCE`, `LEANSONIC_EXACT_ONLY`, `LEANSONIC_Q38_PROFILE_OUT`, `LEANSONIC_Q38_PROFILE_PROMPTS`, `LEANSONIC_Q38_SPEC_DEBUG`
+
+### Build / Cubin / JIT Overrides
+
+`LEANSONIC_COMMIT`, `LEANSONIC_CUBIN_PATH`, `LEANSONIC_DF2_CUBIN_PATH`, `LEANSONIC_EMIT_UUID`, `LEANSONIC_FLIST_CUBIN_PATH`, `LEANSONIC_FLIST_QUANT_CUBIN`, `LEANSONIC_FORCE_PTX_JIT`, `LEANSONIC_NVRTC_PATH`, `LEANSONIC_PACK`, `LEANSONIC_QWEN38_CUBIN_PATH`, `LEANSONIC_QWEN38_ENGRAM_CUBIN_PATH`, `LEANSONIC_QWEN38_MTP_CUBIN_PATH`
+
+### MoE / FLIST / Quantization / Offload Kernel Overrides
+
+`LEANSONIC_FLIST_GEMV_MAX_B`, `LEANSONIC_FLIST_NO_PREDECODE`, `LEANSONIC_FLIST_PREDECODE`, `LEANSONIC_FUSE_ROUTER`, `LEANSONIC_GATE_CACHE_MIB`, `LEANSONIC_GATE_SINGLE_LAYOUT`, `LEANSONIC_HYBRID_CPU_SHARE`, `LEANSONIC_HYBRID_DECODE`, `LEANSONIC_HYBRID_DECODE_CPU_SHARE`, `LEANSONIC_HYBRID_SPILLED`, `LEANSONIC_MAX_RESIDENT_LAYERS`, `LEANSONIC_MOE_DOWN_SLICES`, `LEANSONIC_MOE_DOWN_XW`, `LEANSONIC_MOE_DP4A`, `LEANSONIC_MOE_I8_MIN_ROWS`, `LEANSONIC_MXFP8_DEVICE_U4`, `LEANSONIC_MXFP8_DIRECT_ALL`, `LEANSONIC_MXFP8_LOOKUP_PREFILL`, `LEANSONIC_MXFP8_LOOKUP_UP`, `LEANSONIC_MXFP8_PREFILL`, `LEANSONIC_NO_MIXED`, `LEANSONIC_NO_MOE_I8`, `LEANSONIC_NVFP4_PREFILL_1TERM`, `LEANSONIC_NVFP4_T160_MIN`, `LEANSONIC_PAR_TOPK`, `LEANSONIC_ROUTER_B8`, `LEANSONIC_ROUTER_B9`, `LEANSONIC_ROUTER_GEMV`, `LEANSONIC_ROUTER_REGX`, `LEANSONIC_SPILLED_MODE`, `LEANSONIC_STAGE_HOST_UP`, `LEANSONIC_TC_MXFP8`, `LEANSONIC_TC_NVFP4`, `LEANSONIC_TERNARY_DOWN`, `LEANSONIC_TERNARY_UP`, `LEANSONIC_TOPK_GROUPS`, `LEANSONIC_TOPK_GROUPS_PAR`, `LEANSONIC_VERIFY_MOE`
+
+### Qwen3.8 / Engram / GDN / QSA Kernel Overrides
+
+`LEANSONIC_NO_GDNOUT_I8`, `LEANSONIC_NO_GDN_WY`, `LEANSONIC_NO_HC_I8`, `LEANSONIC_NO_QSA_I8`, `LEANSONIC_NO_Z24`, `LEANSONIC_Q38_DEMOTE`, `LEANSONIC_Q38_ENGRAM_THP`, `LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB`, `LEANSONIC_Q38_FLIST_MSPLITS`, `LEANSONIC_Q38_KV`, `LEANSONIC_Q38_MAX_CTX`, `LEANSONIC_Q38_SERIAL_PREFILL`, `LEANSONIC_Q38_TC_B8_MIN_B`, `LEANSONIC_Q38_WIDE_MIN_ROWS`
+
+### Serving / Multi-Sequence / Scheduler / Miscellaneous Overrides
+
+`LEANSONIC_C3072_R1`, `LEANSONIC_CPU_GOVERNOR_FLOOR`, `LEANSONIC_CTRL_R1`, `LEANSONIC_LONG_SPLITS`, `LEANSONIC_MS_GEMM`, `LEANSONIC_MS_GRAPH`, `LEANSONIC_NO_OPROJ_I8`, `LEANSONIC_NO_PDL`, `LEANSONIC_NO_SERVE_WARMUP`, `LEANSONIC_NO_VERIFY_TC16`, `LEANSONIC_PAR_ARGMAX`, `LEANSONIC_PDL`, `LEANSONIC_PDL_ALL`, `LEANSONIC_PREFILL_ARENA`, `LEANSONIC_Q8_R8_B8`, `LEANSONIC_SC_SAVE_FUSE`, `LEANSONIC_SEQ_GRAPH`, `LEANSONIC_SERIAL_DRAFTS`, `LEANSONIC_SERIAL_PREFILL`, `LEANSONIC_TC_BF16`, `LEANSONIC_TC_PREFILL`, `LEANSONIC_TC_Q8`
+
+### Speculative Decoding / DFlash2 / MTP / CertHead Tuning
+
+`LEANSONIC_DF2_DCUT_TAU`, `LEANSONIC_DF2_GQA4X8`, `LEANSONIC_DF2_HEAD`, `LEANSONIC_DF2_HEAD_BLOCKS`, `LEANSONIC_DF2_KV`, `LEANSONIC_DF2_MAX_SEQS`, `LEANSONIC_DF2_MLP`, `LEANSONIC_DF2_TAU`, `LEANSONIC_DFLASH2`, `LEANSONIC_DRAFTER`, `LEANSONIC_DRAFT_BATCH_UNEMBED`, `LEANSONIC_MS_DRAFT_MAX`, `LEANSONIC_MTP_SPLIT_MIN`, `LEANSONIC_MTP_W1_VRAM`, `LEANSONIC_Q38_MTP_CACHE_ADMIT`, `LEANSONIC_Q38_MTP_CACHE_MIB`, `LEANSONIC_Q38_MTP_CACHE_SEEN`, `LEANSONIC_Q38_MTP_MOE`, `LEANSONIC_Q38_MTP_POS`, `LEANSONIC_Q38_MTP_PROMPT`, `LEANSONIC_Q38_MTP_TOKENS`, `LEANSONIC_Q38_MTP_VOCAB_FALLBACK`, `LEANSONIC_Q38_MTP_VOCAB_FILE`, `LEANSONIC_Q38_MTP_WARM`, `LEANSONIC_Q38_SPEC_AUTO`, `LEANSONIC_Q38_SPEC_K`, `LEANSONIC_Q38_SPEC_RESERVE`, `LEANSONIC_SERVE_SPEC_MAX`, `LEANSONIC_SPEC_COPY_MAX`, `LEANSONIC_SPEC_PAUSE`, `LEANSONIC_SPEC_SPILLED_K`, `LEANSONIC_SPEC_SPILLED_MATCH`, `LEANSONIC_SPEC_TAU`
+
