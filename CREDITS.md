@@ -264,6 +264,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     and `crates/leansonic-core/src/spec_sampling.rs`, with formal Lean 4 proofs in
     `spec/LeanSonic/Proofs/ServingAndPrompt.lean` and `spec/LeanSonic/Proofs/SpecVerify.lean`.
 
+## Inkling-2-Mini MemT Sidecar & MemTensor MemT-1.0
+
+- **Projects:**
+  - `tak633b/inkling2-mini-memt` — https://github.com/tak633b/inkling2-mini-memt (**Apache License 2.0**)
+  - `MemTensor/MemT-1.0` (`fla/ops/gdn2/*` mathematical GDN-2 gated delta rule) — https://github.com/MemTensor/MemT-1.0 (**MIT License**; LeanSonic does not use or inspect any PolyForm-licensed serving components)
+- **Ideas we learned from:**
+  - 8-slot Global Attention persistent external memory attachment (`5_p0, 11_p0, 17_p0, 11_p1, 17_p1, 11_p2, 17_p2, 23_p0`), 3-stream `(xq, xk, xv)` read/write projections, gated delta rule (`S <- S*decay + u*(val - u^T S)`), 2-pass Sleep Consolidation, Stage-1 Neural Write-Gate (`wg_max`), and portable `12.58 MB` `memory_state.safetensors` wire format (Issue `#258`), implemented cleanly in `kernels/inkling2_memt_sm120.cu` and `crates/leansonic-core/src/inkling2_memt.rs` with formal Lean 4 proofs in `spec/LeanSonic/Proofs/MemT.lean`.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

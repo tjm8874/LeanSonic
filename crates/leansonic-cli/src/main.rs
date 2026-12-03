@@ -1,6 +1,7 @@
 mod bench_matrix;
 mod canary;
 mod eval_kld;
+mod eval_memt;
 mod multiseq;
 mod serve_batch;
 
@@ -603,6 +604,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             .unwrap_or(default_spec);
         let mut gpu =
             Inkling2GpuEngine::load_for_prompt(dir, max_ctx, true, spec_k, prompt_ids.len())?;
+        maybe_attach_memt_from_env(&mut gpu)?;
 
         let (next, prefill_ms) = gpu.prefill_tokens(&prompt_ids)?;
         let t_gen = Instant::now();
@@ -1068,6 +1070,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
     let mut gpu =
         Inkling2GpuEngine::load_for_prompt(dir, max_ctx, use_graph, spec_k, prompt_ids.len())?;
+    maybe_attach_memt_from_env(&mut gpu)?;
 
     for run_idx in 0..repeat {
         gpu.reset()?;
@@ -1658,13 +1661,15 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                         .and_then(|s| s.parse().ok())
                 })
                 .unwrap_or(0);
-            let gpu = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, spec_k)?;
+            let mut gpu = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, spec_k)?;
+            maybe_attach_memt_from_env(&mut gpu)?;
             let backend: Arc<dyn ServingBackend> =
                 serve_batch::InklingBatchServingBackend::start(gpu, tok, effort, spec_k);
             return serve_openai_http_with_backend(&host, port, "inkling-2-mini", backend)
                 .map_err(|e| format!("server I/O error: {e}"));
         }
-        let gpu = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, spec_k)?;
+        let mut gpu = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, spec_k)?;
+        maybe_attach_memt_from_env(&mut gpu)?;
         let device_name = gpu.ctx.device_name.clone();
         let backend: Arc<dyn ServingBackend> = Arc::new(InklingGpuServingBackend {
             gpu: Mutex::new(gpu),
@@ -1678,6 +1683,29 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     }
 
     serve_openai_http(&host, port, &model).map_err(|e| format!("server I/O error: {e}"))
+}
+
+fn maybe_attach_memt_from_env(gpu: &mut Inkling2GpuEngine) -> Result<(), String> {
+    if let Ok(sidecar) = env::var("LEANSONIC_MEMT_SIDECAR") {
+        let sidecar = sidecar.trim();
+        if !sidecar.is_empty() {
+            let state_path = env::var("LEANSONIC_MEMT_STATE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            gpu.attach_memt(Path::new(sidecar), state_path.as_deref())?;
+            eprintln!(
+                "[MemT] attached sidecar `{}` (state: {})",
+                sidecar,
+                state_path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "empty".to_string())
+            );
+        }
+    }
+    Ok(())
 }
 
 fn verify_prompt_vs_serve_parity() -> Result<(), String> {
@@ -1838,6 +1866,22 @@ fn main() -> ExitCode {
                 eprintln!("[ERROR] missing value (1|2|auto) after `--loop-passes`");
                 return ExitCode::FAILURE;
             }
+        } else if a == "--memt-sidecar" {
+            if let Some(p) = raw_args.get(i + 1) {
+                env::set_var("LEANSONIC_MEMT_SIDECAR", p);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing path after `--memt-sidecar`");
+                return ExitCode::FAILURE;
+            }
+        } else if a == "--memt-state" {
+            if let Some(p) = raw_args.get(i + 1) {
+                env::set_var("LEANSONIC_MEMT_STATE", p);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing path after `--memt-state`");
+                return ExitCode::FAILURE;
+            }
         } else if !is_dump_or_init && a == "--config" {
             if let Some(p) = raw_args.get(i + 1) {
                 global_config_path = Some(p.clone());
@@ -1942,6 +1986,13 @@ fn main() -> ExitCode {
             }
         },
         Some("eval-kld") => match eval_kld::run(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("eval-memt") => match eval_memt::run(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[ERROR] {e}");

@@ -113,6 +113,16 @@ def configCatalog : List ParamSpec :=
     , rangeDesc := "true | false"
     , domain := .boolVal, defaultVal := .vBool false
     , cliFlag := "--sparse-kv", legacyEnvVar := "LEANSONIC_SPARSE_KV" }
+  , { group := "memory", name := "memt_sidecar"
+    , description := "Optional path to MemT persistent external memory sidecar weights (.safetensors)"
+    , rangeDesc := "non-empty filesystem path | null"
+    , domain := .optPath, defaultVal := .vNull
+    , cliFlag := "--memt-sidecar", legacyEnvVar := "LEANSONIC_MEMT_SIDECAR" }
+  , { group := "memory", name := "memt_state"
+    , description := "Optional path to portable 12.58 MB MemT memory_state.safetensors file"
+    , rangeDesc := "non-empty filesystem path | null"
+    , domain := .optPath, defaultVal := .vNull
+    , cliFlag := "--memt-state", legacyEnvVar := "LEANSONIC_MEMT_STATE" }
   , { group := "memory", name := "sparse_kv_window"
     , description := "GPU working-set window size W (tokens) when sparse_kv is enabled"
     , rangeDesc := "256 to 65536"
