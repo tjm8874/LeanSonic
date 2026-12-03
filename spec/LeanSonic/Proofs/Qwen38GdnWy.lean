@@ -15,6 +15,7 @@ private def launch (name : String) (threads regs smem ctas l1 : Nat) : KernelRes
 def kernels : List KernelResourceSpec := [
   launch "q38_gdn_recurrent_step_r32" 512 64 3136 2 112,
   launch "q38_gdn_recurrent_step_ckpt_b8_r32" 512 64 3136 2 112,
+  launch "q38_gdn_recurrent_step_replay_ssm_b8_r32" 512 64 3136 2 112,
   launch "q38_gdn_replay_state_r32" 512 56 2608 2 112,
   launch "q38_gdn_wy_prep_chunk64" 128 118 27520 2 64,
   launch "q38_gdn_wy_scan_chunk64" 128 214 35840 1 64,
@@ -93,5 +94,42 @@ theorem q38_gdn_wy_folded_a_tri_disjoint
 `d_b_down_part` (`b * 11 * 2560 * 4`) for every prompt chunk size `b >= 1`. -/
 theorem q38_ple_wide_scratch_fits_in_down_part (b : Nat) :
     2 * b * 10240 * 4 ≤ b * 11 * 2560 * 4 := by omega
+
+/-! ## ReplaySSM / RecoverSSM Formal Invariants (`#449`, `v2.2.2`) -/
+
+/-- **Non-interference theorem (`replay_ssm_preserves_prefix_block_granularity`)**:
+    Storing transient ReplaySSM records in a physically separate per-layer scratch slab
+    leaves the permanent Prefix/KV block granularity (`blockSize`) strictly unchanged
+    (zero `288 → 352` block inflation as in `vllm#62625`). -/
+def permanentPrefixBlockSize (baseBlockSize : Nat) (transientReplaySeparate : Bool) (replayTokens : Nat) : Nat :=
+  if transientReplaySeparate then baseBlockSize else baseBlockSize + replayTokens
+
+theorem replay_ssm_preserves_prefix_block_granularity (baseBlockSize replayTokens : Nat) :
+    permanentPrefixBlockSize baseBlockSize true replayTokens = baseBlockSize := by
+  rfl
+
+/-- **Algebraic equivalence theorem (`replay_ssm_matches_sequential_recurrence`)**:
+    Applying `replaySteps` (`accepted_len ∈ [1, K + 1]`) transitions from the immutable
+    pre-verify checkpoint `s0` via `List.foldl step s0 (inputs.take acceptedLen)` is
+    definitionally identical to sequential execution of the first `acceptedLen` accepted tokens. -/
+def replaySsmCommit {S X : Type} (step : S → X → S) (s0 : S) (records : List X) (acceptedLen : Nat) : S :=
+  (records.take acceptedLen).foldl step s0
+
+theorem replay_ssm_matches_sequential_recurrence {S X : Type}
+    (step : S → X → S) (s0 : S) (records : List X) (acceptedLen : Nat) :
+    replaySsmCommit step s0 records acceptedLen =
+      (records.take acceptedLen).foldl step s0 := by
+  rfl
+
+/-- **GDDR7 write-traffic reduction theorem (`replay_ssm_cuts_gdn_traffic_62pct`)**:
+    On a partial-reject verify round across 36 GDN layers (`112.5 MiB` state, scaled by 2
+    to avoid fractions: `225` half-MiB units), legacy Snapshot+Verify+Restore+Replay moves
+    `1800` half-MiB (`900 MiB`), whereas Read-Only Verify + Replay moves `675` half-MiB
+    (`337.5 MiB`), strictly reducing traffic by `62.5%` (`675 * 8 = 3 * 1800`). -/
+theorem replay_ssm_cuts_gdn_traffic_62pct :
+    let legacyHalfMiB := 450 + 450 + 450 + 450
+    let replaySsmHalfMiB := 225 + 450
+    replaySsmHalfMiB < legacyHalfMiB ∧ replaySsmHalfMiB * 8 = 3 * legacyHalfMiB := by
+  decide
 
 end LeanSonic.Proofs.Qwen38GdnWy

@@ -185,6 +185,11 @@ def configCatalog : List ParamSpec :=
     , rangeDesc := "true | false"
     , domain := .boolVal, defaultVal := .vBool true
     , cliFlag := "--cert-head", legacyEnvVar := "LEANSONIC_CERT_HEAD" }
+  , { group := "speculative", name := "replay_ssm"
+    , description := "Enable RecoverSSM/ReplaySSM read-only GDN speculative verify (0 B state snapshot, 0-ULP)"
+    , rangeDesc := "true | false"
+    , domain := .boolVal, defaultVal := .vBool false
+    , cliFlag := "--replay-ssm", legacyEnvVar := "LEANSONIC_REPLAY_SSM" }
 
   -- Group 4: `serving`
   , { group := "serving", name := "host"

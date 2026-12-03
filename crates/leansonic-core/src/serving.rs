@@ -266,6 +266,25 @@ pub fn mask_logits_for_forced_token(logits: &mut [f32], forced_token_id: usize) 
     }
 }
 
+/// Mask model-specific thinking-opener control token IDs (`<|content_thinking|>` on Inkling-2-Mini,
+/// `<think>` on Qwen3.8) to `-inf` when `enable_thinking == false` (`Issue #450`).
+/// Prevents spontaneous thinking reopen when `tools` are also provided (`tessera#1774`).
+/// `0-ULP` no-op when `enable_thinking == true`.
+pub fn mask_logits_for_thinking_disabled(
+    logits: &mut [f32],
+    enable_thinking: bool,
+    think_open_token_ids: &[usize],
+) {
+    if enable_thinking {
+        return;
+    }
+    for &tid in think_open_token_ids {
+        if tid < logits.len() {
+            logits[tid] = f32::NEG_INFINITY;
+        }
+    }
+}
+
 /// Stateful, control-token-safe `tool_choice` logit enforcer (`Issue #447`).
 ///
 /// Mirrors the formal Lean 4 predicate `toolChoiceTokenAllowed` in
@@ -286,6 +305,10 @@ pub struct ToolChoiceEnforcer {
     forced_prefix_tokens: Vec<usize>,
     prefix_cursor: usize,
     required_triggered: bool,
+    /// When `true` (`enable_thinking: false` / `reasoning_effort: "none"`), suppresses
+    /// `think_open_token_ids` to `-inf` at every generation step (`Issue #450`).
+    forbid_thinking: bool,
+    think_open_token_ids: Vec<usize>,
 }
 
 impl ToolChoiceEnforcer {
@@ -304,11 +327,32 @@ impl ToolChoiceEnforcer {
             forced_prefix_tokens,
             prefix_cursor: 0,
             required_triggered: false,
+            forbid_thinking: false,
+            think_open_token_ids: Vec::new(),
         }
     }
 
-    /// Apply token-ID-based logit mask before sampling/argmax for the current generation step.
+    /// Attach the `enable_thinking: false` thinking-opener token-ID suppression guard (`Issue #450`).
+    /// When `forbid_thinking == false`, this is a `0-ULP` no-op.
+    pub fn with_thinking_guard(
+        mut self,
+        forbid_thinking: bool,
+        think_open_token_ids: Vec<usize>,
+    ) -> Self {
+        self.forbid_thinking = forbid_thinking;
+        if forbid_thinking {
+            self.thinking_active = false;
+        }
+        self.think_open_token_ids = think_open_token_ids;
+        self
+    }
+
+    /// Apply token-ID-based logit masks (`tool_choice` + optional `enable_thinking: false` guard)
+    /// before sampling/argmax for the current generation step.
     pub fn apply_logits_mask(&self, logits: &mut [f32]) {
+        if self.forbid_thinking {
+            mask_logits_for_thinking_disabled(logits, false, &self.think_open_token_ids);
+        }
         match self.choice.as_ref() {
             None | Some(ToolChoice::Auto) => {}
             Some(ToolChoice::None) => {
@@ -446,6 +490,20 @@ pub struct GenerationRequest {
     pub continuous_usage_stats: bool,
     pub reasoning_budget_tokens: Option<usize>,
     pub tool_choice: Option<ToolChoice>,
+}
+
+impl GenerationRequest {
+    /// Returns `true` when the request explicitly disabled thinking (`enable_thinking: false`
+    /// or `reasoning_effort: "none"` / `"0"`), activating the `#450` thinking-opener token-ID guard.
+    pub fn thinking_disabled(&self) -> bool {
+        self.reasoning_effort
+            .as_deref()
+            .map(|e| {
+                let t = e.trim();
+                t.eq_ignore_ascii_case("none") || t == "0" || t == "0.0"
+            })
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1774,6 +1832,72 @@ mod tests {
             !stripped_tools.starts_with(&with_tools),
             "stripping tools mid-conversation breaks prefix invariance and invalidates StickySlotTable"
         );
+    }
+
+    #[test]
+    fn enable_thinking_false_suppresses_think_open_tokens_even_with_tools() {
+        // Issue #450 (tessera#1774): `enable_thinking: false` + `tools` must mask
+        // `<|content_thinking|>` (Inkling-2-Mini) and `<think>` (Qwen3.8) to `-inf`
+        // across all `tool_choice` modes without contradicting tool-call openers.
+        let req_off = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"check status"}],"enable_thinking":false,"tools":[{"type":"function","function":{"name":"ping"}}],"tool_choice":"auto"}"#,
+            "inkling-2-mini",
+        )
+        .unwrap();
+        assert!(req_off.thinking_disabled());
+
+        const THINK_OPEN: usize = 3; // stands for TOK_CONTENT_THINKING / QWEN_TOK_THINK_OPEN
+        const TOOL_OPEN: usize = 5;
+
+        for tc in [
+            None,
+            Some(ToolChoice::Auto),
+            Some(ToolChoice::None),
+            Some(ToolChoice::Required),
+            Some(ToolChoice::NamedFunction("ping".to_string())),
+        ] {
+            let enf = ToolChoiceEnforcer::new(
+                tc.clone(),
+                vec![TOOL_OPEN],
+                false,
+                None,
+                vec![TOOL_OPEN, 6],
+            )
+            .with_thinking_guard(true, vec![THINK_OPEN]);
+
+            let mut logits = [1.0_f32, 2.0, 3.0, 99.0, 4.0, 5.0, 1.5, 0.5];
+            enf.apply_logits_mask(&mut logits);
+            assert!(
+                logits[THINK_OPEN].is_infinite() && logits[THINK_OPEN].is_sign_negative(),
+                "think_open must be -inf under enable_thinking=false for tool_choice={tc:?}"
+            );
+            let argmax = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            assert_ne!(argmax, THINK_OPEN);
+            if matches!(
+                tc,
+                Some(ToolChoice::Required) | Some(ToolChoice::NamedFunction(_))
+            ) {
+                assert_eq!(argmax, TOOL_OPEN);
+            }
+        }
+
+        // `enable_thinking: true` (default) MUST be a 0-ULP bit-identical no-op!
+        let req_on = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"check status"}],"enable_thinking":true}"#,
+            "inkling-2-mini",
+        )
+        .unwrap();
+        assert!(!req_on.thinking_disabled());
+        let mut logits_on = [1.0_f32, 2.0, 3.0, 99.0, 4.0];
+        let bits_before: Vec<u32> = logits_on.iter().map(|x| x.to_bits()).collect();
+        mask_logits_for_thinking_disabled(&mut logits_on, true, &[THINK_OPEN]);
+        let bits_after: Vec<u32> = logits_on.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(bits_before, bits_after);
     }
 
     #[test]

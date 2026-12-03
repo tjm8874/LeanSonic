@@ -266,6 +266,17 @@ pub const CONFIG_SCHEMA: &[ConfigParamMeta] = &[
         legacy_env_var: "LEANSONIC_CERT_HEAD",
     },
     ConfigParamMeta {
+        group: "speculative",
+        name: "replay_ssm",
+        description:
+            "Enable RecoverSSM/ReplaySSM read-only GDN speculative verify (0 B state snapshot, 0-ULP)",
+        range_desc: "true | false",
+        domain: ConfigDomain::Bool,
+        default_val: ConfigDefault::Bool(false),
+        cli_flag: "--replay-ssm",
+        legacy_env_var: "LEANSONIC_REPLAY_SSM",
+    },
+    ConfigParamMeta {
         group: "serving",
         name: "host",
         description: "Bind address for OpenAI-compatible HTTP/SSE server",
