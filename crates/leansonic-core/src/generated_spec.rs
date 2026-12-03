@@ -45,6 +45,9 @@ pub const CERT_HEAD_TILE_K: usize = 64;
 pub const CERT_HEAD_SEED_ROWS: usize = 8;
 pub const CERT_HEAD_MAX_SUSPECT_ROWS: usize = 16384;
 
+pub const VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB: usize = 2560;
+pub const VRAM_ADMISSION_DEFAULT_RESERVE_MIB: usize = 512;
+
 /// Exact doubled (`2x`) NVFP4 `E2M1` lookup table verified in Lean 4 over all 16 4-bit codes.
 pub const E2M1_DOUBLED_INT8_LUT: [i8; 16] =
     [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];

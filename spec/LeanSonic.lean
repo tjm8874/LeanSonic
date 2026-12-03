@@ -26,3 +26,5 @@ import LeanSonic.Proofs.BasinKv
 import LeanSonic.Proofs.Qwen38LoopedAdapter
 import LeanSonic.Proofs.MemT
 import LeanSonic.ConfigSchema
+import LeanSonic.Proofs.FeatureZeroUlpContract
+import LeanSonic.Proofs.VramAdmission

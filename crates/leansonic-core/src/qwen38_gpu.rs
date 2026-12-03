@@ -2825,8 +2825,9 @@ impl Qwen38GpuEngine {
                 let layer_bytes = FlistExpertMatrixGpu::sharded_byte_len(&st, &w13_key)?
                     .saturating_add(FlistExpertMatrixGpu::sharded_byte_len(&st, &w2_key)?);
                 // Reserve enough GDDR7 headroom for `FlistQ38Scratch` (`d_w_i8` 1.56 GiB +
-                // `d_sh_i32` 100 MiB) plus KV cache & prefill activations on 24–32 GB GPUs (#453).
-                let flist_vram_reserve = vram_reserve_bytes.max(2_560 * 1024 * 1024);
+                // `d_sh_i32` 100 MiB) plus KV cache & prefill activations on 24–32 GB GPUs (#453, #464).
+                let flist_vram_reserve =
+                    vram_reserve_bytes.max(crate::vram_admission::FLIST_Q38_VRAM_RESERVE_BYTES);
                 let (free_vram, _) = ctx.mem_info()?;
                 let want_vram = resident_expert_layers < max_vram_layers
                     && free_vram > flist_vram_reserve.saturating_add(layer_bytes);
