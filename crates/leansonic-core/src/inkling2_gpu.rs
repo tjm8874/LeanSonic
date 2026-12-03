@@ -2697,7 +2697,9 @@ impl Inkling2GpuEngine {
         // #80: on 16 GB cards a long context's FP16 global KV (up to ~2 GiB at 128K) pushes
         // expert layers out of VRAM, so with `LEANSONIC_KV` unset and `max_ctx > 8,192` they
         // start with INT8 global KV. Standard contexts keep FP16 (bit-identical on all GPUs).
-        let (_, total_vram_at_load) = ctx.mem_info()?;
+        let (free_vram_at_load, total_vram_at_load) = ctx.mem_info()?;
+        let is_flist_model =
+            FlistExpertMatrixGpu::exists_in(&st, "model.llm.layers.0.mlp.experts.w13_weight");
         let kv_env = std::env::var("LEANSONIC_KV").ok();
         let kv_auto = kv_env.is_none()
             && total_vram_at_load <= AUTO_INT8_KV_MAX_VRAM
@@ -2720,7 +2722,7 @@ impl Inkling2GpuEngine {
             * 2;
         let kv_auto_ms = kv_env.is_none()
             && n_seqs > 1
-            && ms_fp16_kv_bytes + (17_920usize << 20) > total_vram_at_load;
+            && ms_fp16_kv_bytes + (17_920usize << 20) > free_vram_at_load;
         let kv_mode = if kv_auto_ms {
             "int8-all".to_string()
         } else if kv_auto {
@@ -2730,6 +2732,59 @@ impl Inkling2GpuEngine {
         };
         let kv_int8 = kv_mode == "int8" || kv_mode == "int8-all";
         let kv_int8_swa = kv_mode == "int8-all";
+
+        // Lean 4 Unified VRAM Admission (#464): pre-flight check against actual measured
+        // `free_vram_at_load` (including OS/display reservations) to decide `unembed_q8` tier
+        // and fail closed cleanly before any CUDA OOM on impossible `(n_seqs, max_ctx)` configs.
+        let sample_layer_bytes = if is_flist_model {
+            FlistExpertMatrixGpu::byte_len(&st, "model.llm.layers.0.mlp.experts.w13_weight")
+                .unwrap_or(0)
+                .saturating_add(
+                    FlistExpertMatrixGpu::byte_len(&st, "model.llm.layers.0.mlp.experts.w2_weight")
+                        .unwrap_or(0),
+                )
+        } else {
+            560 * 1024 * 1024
+        };
+        let admission_kv_mode = if use_basin_kv {
+            crate::vram_admission::KvMode::BasinKv
+        } else if kv_int8 {
+            crate::vram_admission::KvMode::DenseInt8
+        } else {
+            crate::vram_admission::KvMode::DenseFp16
+        };
+        let admission_fp = crate::vram_admission::ModelFootprint {
+            fixed_weights_bytes: 2_600 * 1024 * 1024,
+            expert_layers: N_LAYER,
+            bytes_per_expert_layer: sample_layer_bytes,
+            unembed_bytes: 467 * 1024 * 1024,
+            cert_head_proxy_bytes: 257 * 1024 * 1024,
+            kv_bytes_per_token_fp16: 8 * N_KV * HD * 4,
+            kv_bytes_per_token_int8: 8 * N_KV * HD * 2,
+            basin_kv_bytes_per_seq: 128 * 1024 * 1024,
+            peak_scratch_bytes: 256 * 1024 * 1024,
+            reserve_bytes: 128 * 1024 * 1024,
+            is_flist: is_flist_model,
+        };
+        let vram_admission_plan = match crate::vram_admission::solve_vram_plan(
+            free_vram_at_load,
+            &admission_fp,
+            max_ctx,
+            n_seqs,
+            admission_kv_mode,
+        ) {
+            crate::vram_admission::AdmissionResult::Admitted(plan) => plan,
+            crate::vram_admission::AdmissionResult::Rejected {
+                min_required_bytes,
+                free_vram_bytes,
+            } => {
+                return Err(format!(
+                    "VRAM admission rejected (#464): free={:.2} GiB < required_min={:.2} GiB (n_seqs={n_seqs}, max_ctx={max_ctx}, kv={kv_mode}); reduce --slots/--ctx or enable --sparse-kv",
+                    free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    min_required_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                ));
+            }
+        };
         let mut slots = Vec::with_capacity(N_SLOT);
         for s_idx in 0..N_SLOT {
             let hist_k = conv_history.ptr + (s_idx * slot_history_bytes) as u64;
@@ -2919,8 +2974,6 @@ impl Inkling2GpuEngine {
             }
             None => None,
         };
-        let is_flist_model =
-            FlistExpertMatrixGpu::exists_in(&st, "model.llm.layers.0.mlp.experts.w13_weight");
         let mut unembed_q8 = TieredUnembedQ8::Vram(unembed_q8);
         let ch_policy = crate::certified_head::CertHeadPolicy::from_env();
         let cert_max_m = (MAX_SPEC_TOKENS + 1).min(crate::certified_head::CERT_HEAD_MAX_M);
@@ -2929,10 +2982,8 @@ impl Inkling2GpuEngine {
             && drafter.is_none()
             && (ch_policy == crate::certified_head::CertHeadPolicy::Tiered
                 || (ch_policy == crate::certified_head::CertHeadPolicy::Auto
-                    && should_auto_demote_unembed_for_cert_head(
-                        total_vram_at_load,
-                        is_flist_model,
-                    )))
+                    && vram_admission_plan.unembed_tier
+                        == crate::vram_admission::UnembedTier::HostPinned))
         {
             early_cert_head = crate::certified_head::CertifiedHeadGpu::try_new(
                 &ctx,
@@ -3029,6 +3080,10 @@ impl Inkling2GpuEngine {
 
         let mut layers = Vec::with_capacity(N_LAYER);
         let mut expert_views = Vec::with_capacity(N_LAYER);
+        let (free_before_flist, _) = ctx.mem_info()?;
+        let mut flist_vram_ledger = crate::vram_admission::VramBudgetLedger::new(
+            free_before_flist.saturating_sub(crate::vram_admission::DEFAULT_VRAM_RESERVE_BYTES),
+        );
         for il in 0..N_LAYER {
             let global = GLOBAL_LAYERS.contains(&il);
             let layer_q16 = want_attn_q8_16 && ((attn_q8_16_mask >> il) & 1 != 0);
@@ -3278,9 +3333,30 @@ impl Inkling2GpuEngine {
                 && FlistExpertMatrixGpu::exists_in(&st, &w2_key)
             {
                 expert_views.push([ExpertMatrix::Raw(&[]), ExpertMatrix::Raw(&[])]);
+                let layer_bytes = FlistExpertMatrixGpu::byte_len(&st, &w13_key)?
+                    .saturating_add(FlistExpertMatrixGpu::byte_len(&st, &w2_key)?);
+                let host_pinned = flist_vram_ledger
+                    .try_reserve("ink2_flist_layer", layer_bytes)
+                    .is_err();
                 ExpertScales::Flist {
-                    w13: FlistExpertMatrixGpu::load(&ctx, &st, &w13_key, N_EXP, 2 * FF, D)?,
-                    w2: FlistExpertMatrixGpu::load(&ctx, &st, &w2_key, N_EXP, D, FF)?,
+                    w13: FlistExpertMatrixGpu::load_with_tier(
+                        &ctx,
+                        &st,
+                        &w13_key,
+                        N_EXP,
+                        2 * FF,
+                        D,
+                        host_pinned,
+                    )?,
+                    w2: FlistExpertMatrixGpu::load_with_tier(
+                        &ctx,
+                        &st,
+                        &w2_key,
+                        N_EXP,
+                        D,
+                        FF,
+                        host_pinned,
+                    )?,
                 }
             } else {
                 let (dtype, codes_per_byte) = if il < NVFP4_LAYERS {
@@ -14149,6 +14225,7 @@ pub(crate) fn encode_nvfp4_exp_end(exp_end: usize, nvfp4_1term: bool) -> i32 {
 /// avoids spilling an extra expert layer. FLIST 16GB models already fit `24/24` experts in
 /// `~12.5 GiB` VRAM (`~3 GiB` free), so keeping `unembed_q8` in GDDR7 avoids `18–45 ms/tok`
 /// PCIe fallback stalls at 72K–128K when logit margins narrow.
+#[cfg(test)]
 #[inline]
 pub(crate) fn should_auto_demote_unembed_for_cert_head(
     total_vram_bytes: usize,

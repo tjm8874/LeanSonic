@@ -185,6 +185,27 @@ impl FlistBuf {
             FlistBufBacking::HostPinned(_) => 0,
         }
     }
+
+    /// Elastically demotes a VRAM-backed FLIST buffer to zero-copy `DEVICEMAP` pinned host RAM,
+    /// returning the freed GDDR7 bytes (0 if already `HostPinned`, #464).
+    pub fn demote_to_host_pinned(&mut self, ctx: &Arc<CudaContextHandle>) -> Result<usize, String> {
+        let bytes = match &self._backing {
+            FlistBufBacking::Vram(b) => b.byte_len,
+            FlistBufBacking::HostPinned(_) => return Ok(0),
+        };
+        let pinned = PinnedHostBuf::alloc_uninit(ctx, bytes)?;
+        if bytes > 0 {
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(pinned.host_ptr.cast(), self.ptr, bytes),
+                    "cuMemcpyDtoH_v2(flist_demote)",
+                )?;
+            }
+        }
+        self.ptr = pinned.dev_ptr;
+        self._backing = FlistBufBacking::HostPinned(pinned);
+        Ok(bytes)
+    }
 }
 
 /// GPU-addressable FLIST MoE expert matrix (`w13` or `w2`) for one layer (`128`/`512` experts).
@@ -288,6 +309,18 @@ impl FlistExpertMatrixGpu {
         })
     }
 
+    /// Returns the total byte footprint of `full_name.flist_v1.{codes,shifts,scales,half_bpw,offsets}` in a single-file safetensors map.
+    pub fn byte_len(st: &MappedSafeTensors, full_name: &str) -> Result<usize, String> {
+        let mut total = 0usize;
+        for suffix in ["codes", "shifts", "scales", "half_bpw", "offsets"] {
+            let tv = st
+                .get(&format!("{full_name}.flist_v1.{suffix}"))
+                .ok_or_else(|| format!("missing {full_name}.flist_v1.{suffix}"))?;
+            total = total.saturating_add((tv.data.len() + 3) & !3);
+        }
+        Ok(total)
+    }
+
     /// Loads `full_name.flist_v1.{codes,shifts,scales,half_bpw,offsets}` directly to VRAM.
     pub fn load(
         ctx: &Arc<CudaContextHandle>,
@@ -296,6 +329,20 @@ impl FlistExpertMatrixGpu {
         n_exp: usize,
         rows: usize,
         cols: usize,
+    ) -> Result<Self, String> {
+        Self::load_with_tier(ctx, st, full_name, n_exp, rows, cols, false)
+    }
+
+    /// Loads `full_name.flist_v1.{codes,shifts,scales,half_bpw,offsets}` into GDDR7 VRAM
+    /// (`host_pinned = false`) or zero-copy `DEVICEMAP` pinned host RAM (`host_pinned = true`).
+    pub fn load_with_tier(
+        ctx: &Arc<CudaContextHandle>,
+        st: &MappedSafeTensors,
+        full_name: &str,
+        n_exp: usize,
+        rows: usize,
+        cols: usize,
+        host_pinned: bool,
     ) -> Result<Self, String> {
         let codes_tv = st
             .get(&format!("{full_name}.flist_v1.codes"))
@@ -326,16 +373,28 @@ impl FlistExpertMatrixGpu {
         let n_groups = cols / FLIST_BLOCK;
         let u8_group_scales = shifts_tv.shape.last().copied().unwrap_or(0) == n_groups;
         Ok(Self {
-            codes: FlistBuf::from_host_vram(ctx, codes_tv.data)?,
-            shifts: FlistBuf::from_host_vram(ctx, &shifts_pad)?,
-            scales: FlistBuf::from_host_vram(ctx, scales_tv.data)?,
-            half_bpw: FlistBuf::from_host_vram(ctx, &hbpw_pad)?,
-            offsets: FlistBuf::from_host_vram(ctx, off_tv.data)?,
+            codes: FlistBuf::from_host_with_tier(ctx, codes_tv.data, host_pinned)?,
+            shifts: FlistBuf::from_host_with_tier(ctx, &shifts_pad, host_pinned)?,
+            scales: FlistBuf::from_host_with_tier(ctx, scales_tv.data, host_pinned)?,
+            half_bpw: FlistBuf::from_host_with_tier(ctx, &hbpw_pad, host_pinned)?,
+            offsets: FlistBuf::from_host_with_tier(ctx, off_tv.data, host_pinned)?,
             rows,
             cols,
             n_exp,
             u8_group_scales,
         })
+    }
+
+    /// Elastically demotes all VRAM buffers of this FLIST expert matrix to `HostPinned`,
+    /// returning total freed GDDR7 bytes (#464).
+    pub fn demote_to_host_pinned(&mut self, ctx: &Arc<CudaContextHandle>) -> Result<usize, String> {
+        let mut freed = 0usize;
+        freed += self.codes.demote_to_host_pinned(ctx)?;
+        freed += self.shifts.demote_to_host_pinned(ctx)?;
+        freed += self.scales.demote_to_host_pinned(ctx)?;
+        freed += self.half_bpw.demote_to_host_pinned(ctx)?;
+        freed += self.offsets.demote_to_host_pinned(ctx)?;
+        Ok(freed)
     }
 
     /// Total VRAM footprint of this FLIST expert matrix in bytes.

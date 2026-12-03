@@ -2817,6 +2817,13 @@ impl Qwen38GpuEngine {
         let mut z24_layers = 0usize;
         let mut layers = Vec::with_capacity(Q38_LAYERS);
 
+        let (free_before_experts, _) = ctx.mem_info()?;
+        let flist_vram_reserve =
+            vram_reserve_bytes.max(crate::vram_admission::FLIST_Q38_VRAM_RESERVE_BYTES);
+        let mut flist_vram_ledger = crate::vram_admission::VramBudgetLedger::new(
+            free_before_experts.saturating_sub(flist_vram_reserve),
+        );
+
         for (l, part) in partials.into_iter().enumerate() {
             let swp = format!("language_model.model.layers.{l}.mlp.switch_mlp");
             if FlistExpertMatrixGpu::exists_in_sharded(&st, &format!("{swp}.w13_weight")) {
@@ -2824,13 +2831,10 @@ impl Qwen38GpuEngine {
                 let w2_key = format!("{swp}.w2_weight");
                 let layer_bytes = FlistExpertMatrixGpu::sharded_byte_len(&st, &w13_key)?
                     .saturating_add(FlistExpertMatrixGpu::sharded_byte_len(&st, &w2_key)?);
-                // Reserve enough GDDR7 headroom for `FlistQ38Scratch` (`d_w_i8` 1.56 GiB +
-                // `d_sh_i32` 100 MiB) plus KV cache & prefill activations on 24–32 GB GPUs (#453, #464).
-                let flist_vram_reserve =
-                    vram_reserve_bytes.max(crate::vram_admission::FLIST_Q38_VRAM_RESERVE_BYTES);
-                let (free_vram, _) = ctx.mem_info()?;
                 let want_vram = resident_expert_layers < max_vram_layers
-                    && free_vram > flist_vram_reserve.saturating_add(layer_bytes);
+                    && flist_vram_ledger
+                        .try_reserve("q38_flist_layer", layer_bytes)
+                        .is_ok();
                 let host_pinned = !want_vram;
                 let w13 = FlistExpertMatrixGpu::load_sharded_with_tier(
                     &ctx,
@@ -3533,16 +3537,76 @@ impl Qwen38GpuEngine {
             (free_vram, _) = self.ctx.mem_info()?;
         }
 
-        while free_vram < extra_vram_needed && self.resident_expert_layers > 0 {
-            let Some(demote_idx) = self
+        // Lean 4 Dynamic Dense KV Growth Admission (`VramAdmission.growKvStep`, #464):
+        // compute exact required elastic expert demotions (covering both Z24 `Vram` and `FlistVram`)
+        // and fail closed deterministically before any CUDA OOM if VRAM budget is exhausted.
+        let bytes_per_resident_layer = self
+            .layers
+            .iter()
+            .rev()
+            .find_map(|ly| match &ly.switch_mlp {
+                SwitchMlpTier::Vram { buf, .. } => Some(buf.byte_len),
+                SwitchMlpTier::FlistVram { w13, w2 } => {
+                    let b = w13.vram_bytes() + w2.vram_bytes();
+                    (b > 0).then_some(b)
+                }
+                _ => None,
+            })
+            .unwrap_or(SW_Z24_LAYER_BYTES);
+        let reserve_for_growth = 128 * 1024 * 1024;
+        let kv_cur_bytes = self.kv_cap.saturating_mul(qsa_bytes_per_tok);
+        let resident_bytes = self
+            .resident_expert_layers
+            .saturating_mul(bytes_per_resident_layer);
+        let live_state = crate::vram_admission::VramState {
+            resident_layers: self.resident_expert_layers,
+            kv_cap_tokens: self.kv_cap,
+            base_used_bytes: reserve_for_growth,
+            bytes_per_expert_layer: bytes_per_resident_layer,
+            kv_bytes_per_token: qsa_bytes_per_tok,
+            budget_bytes: free_vram
+                .saturating_add(resident_bytes)
+                .saturating_add(kv_cur_bytes),
+        };
+        let planned_demote = match crate::vram_admission::grow_kv_step(live_state, delta_tokens) {
+            crate::vram_admission::GrowResult::Ok { demoted_layers, .. } => Some(demoted_layers),
+            crate::vram_admission::GrowResult::ContextLimitReached { .. } => None,
+        };
+
+        let mut demoted_so_far = 0usize;
+        let max_demote = planned_demote.unwrap_or(self.resident_expert_layers);
+        while free_vram < extra_vram_needed
+            && self.resident_expert_layers > 0
+            && demoted_so_far < max_demote
+        {
+            if let Some(demote_idx) = self
                 .layers
                 .iter()
                 .rposition(|ly| matches!(ly.switch_mlp, SwitchMlpTier::Vram { .. }))
-            else {
+            {
+                self.pin_full_expert_layer(demote_idx)?;
+                demoted_so_far += 1;
+                (free_vram, _) = self.ctx.mem_info()?;
+            } else if let Some(demote_idx) = self.layers.iter().rposition(|ly| {
+                matches!(
+                    &ly.switch_mlp,
+                    SwitchMlpTier::FlistVram { w13, w2 }
+                        if w13.vram_bytes() + w2.vram_bytes() > 0
+                )
+            }) {
+                if let SwitchMlpTier::FlistVram { w13, w2 } =
+                    &mut self.layers[demote_idx].switch_mlp
+                {
+                    let _ = w13.demote_to_host_pinned(&self.ctx)?;
+                    let _ = w2.demote_to_host_pinned(&self.ctx)?;
+                }
+                self.resident_expert_layers = self.resident_expert_layers.saturating_sub(1);
+                self.pinned_expert_layers += 1;
+                demoted_so_far += 1;
+                (free_vram, _) = self.ctx.mem_info()?;
+            } else {
                 break;
-            };
-            self.pin_full_expert_layer(demote_idx)?;
-            (free_vram, _) = self.ctx.mem_info()?;
+            }
         }
         if free_vram < extra_vram_needed {
             for layer in self.layers.iter_mut().rev() {
@@ -3557,6 +3621,14 @@ impl Qwen38GpuEngine {
                     }
                 }
             }
+        }
+        if free_vram < extra_vram_needed {
+            return Err(format!(
+                "VRAM admission rejected dynamic KV growth to {new_cap} tokens (#464): free={:.2} GiB < needed={:.2} GiB (max_safe_ctx={}); enable --sparse-kv (BasinKV) or reduce --ctx",
+                free_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+                extra_vram_needed as f64 / (1024.0 * 1024.0 * 1024.0),
+                self.kv_cap,
+            ));
         }
 
         let new_blocks = (new_cap / 4) + 16;
