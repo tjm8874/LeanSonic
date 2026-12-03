@@ -9688,11 +9688,10 @@ impl Qwen38GpuEngine {
                 &mut p_plan,
                 "q38_moe_build_plan",
             )?;
-            let predecode_min_b: usize = std::env::var("LEANSONIC_FLIST_PREDECODE_MIN_B")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(768);
-            if w_i8 != 0 && sh_i32 != 0 && b_count >= predecode_min_b {
+            // Below 768 tokens (~15 routed tokens/expert < 1 M-tile), on-the-fly
+            // `flist_q38_moe_grouped_tc_i8` avoids unpacking all 512 experts to DRAM (#462).
+            const FLIST_PREDECODE_MIN_B: usize = 768;
+            if w_i8 != 0 && sh_i32 != 0 && b_count >= FLIST_PREDECODE_MIN_B {
                 let m_splits = std::env::var("LEANSONIC_Q38_FLIST_MSPLITS")
                     .ok()
                     .and_then(|v| v.parse::<u32>().ok())
