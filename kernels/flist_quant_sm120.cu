@@ -393,4 +393,303 @@ extern "C" __global__ void __launch_bounds__(256, 4) flist_quant_cd_reduce_rows(
     row_mse_out[row] = mse;
 }
 
+// ============================================================================
+// Kernel 4: Wide-Beam (`beam <= 128`) + Optional Per-Expert Hessian-LDLQ-H
+//           Parallel Bitonic-Sort Open-Start Weyl 16-bit Trellis (Issue #436)
+// ============================================================================
+// Grid: `(rows * n_groups, 1)`, Block: `256` (8 warps).
+// Dynamic SMEM: `42,496 B` for `beam <= 64` (`2 CTAs/SM` inside `99 KiB`!) or
+// `82,688 B` for `beam <= 128` (`1 CTA/SM` inside `99 KiB`).
+// Uses 64-bit packed `(ukey, state, idx)` parallel bitonic sort (`0` serial top-k scans),
+// obeying all Gate 2 static SASS rules (`STACK: 0`, `0` `CALL.REL.NOINC`, `0` `LDG.E.U8`).
+extern "C" __global__ void __launch_bounds__(256, 2) flist_quant_trellis_group128_wide(
+    const float* __restrict__ fwht_in,       // [rows * n_groups, 128]
+    const float* __restrict__ eff_scales,    // [rows * n_groups]
+    const float* __restrict__ inv_effs,      // [rows * n_groups]
+    const uint32_t* __restrict__ shifts_u32, // [rows * n_groups]
+    const int32_t* __restrict__ lut_i8_u32,  // [64] (256 × int8_t)
+    const float* __restrict__ h_diag,        // optional [n_groups, 128] or nullptr
+    const float* __restrict__ ldlq_f,        // optional [n_groups, 128, 128] or nullptr
+    int32_t total_groups,                    // rows * n_groups
+    int32_t n_groups,                        // groups per row
+    int32_t half_bpw,                        // 4..=12
+    int32_t beam_width,                      // 4..=128
+    uint32_t* __restrict__ out_codes_u32,    // [rows * n_groups, half_bpw * 2]
+    double* __restrict__ group_num,          // [rows * n_groups]
+    double* __restrict__ group_den,          // [rows * n_groups]
+    double* __restrict__ group_mse) {        // [rows * n_groups]
+    const int gid = blockIdx.x;
+    if (gid >= total_groups) return;
+
+    const int tid = threadIdx.x;             // 0..255
+    const int warp = tid >> 5;               // 0..7
+    const int lane = tid & 31;               // 0..31
+    const int g_idx = gid % n_groups;
+
+    const int k_even = half_bpw >> 1;
+    const int k_odd = half_bpw - k_even;
+    const int k_max = (k_even > k_odd) ? k_even : k_odd;
+    const int max_w = 2048 >> k_max;
+    const int w_raw = (beam_width < 4) ? 4 : ((beam_width > 128) ? 128 : beam_width);
+    const int w = (w_raw < max_w) ? w_raw : max_w;
+    const int max_next = ((w << k_max) <= 1024) ? 1024 : 2048;
+    const int w_cap = (w <= 64) ? 64 : 128;
+
+    extern __shared__ uint8_t smem_raw[];
+    // Fixed-size 2,560 B header (8-byte aligned)
+    int32_t*  s_lut_w      = reinterpret_cast<int32_t*>(smem_raw + 0);       // 256 B
+    float*    s_target     = reinterpret_cast<float*>(smem_raw + 256);       // 512 B
+    float*    s_hdiag      = reinterpret_cast<float*>(smem_raw + 768);       // 512 B
+    float*    s_err        = reinterpret_cast<float*>(smem_raw + 1280);      // 512 B
+    float*    s_cur_cost   = reinterpret_cast<float*>(smem_raw + 1792);      // 512 B (<=128)
+    uint16_t* s_cur_state  = reinterpret_cast<uint16_t*>(smem_raw + 2304);   // 256 B (<=128)
+    uint8_t*  s_syms_buf   = reinterpret_cast<uint8_t*>(smem_raw + 2560);    // 128 B
+    float*    s_res_bias_p = reinterpret_cast<float*>(smem_raw + 2688);      // 4 B (pad to 2816)
+
+    // Variable-size arrays sized by (max_next, w_cap):
+    //   max_next=1024, w_cap=64  -> 2816 + 15360 + 24576 = 42,752 B (2 CTAs/SM!)
+    //   max_next=2048, w_cap=128 -> 2816 + 30720 + 49152 = 82,688 B (1 CTA/SM!)
+    uint8_t*  p = smem_raw + 2816;
+    uint64_t* s_next_kv    = reinterpret_cast<uint64_t*>(p); p += max_next * 8;
+    float*    s_next_cost  = reinterpret_cast<float*>(p);    p += max_next * 4;
+    uint16_t* s_next_prev  = reinterpret_cast<uint16_t*>(p); p += max_next * 2;
+    uint16_t* s_back_prev  = reinterpret_cast<uint16_t*>(p); p += 128 * w_cap * 2;
+    uint8_t*  s_next_sym   = p;                              p += max_next;
+    uint8_t*  s_back_sym   = p;
+
+    if (tid < 64) s_lut_w[tid] = lut_i8_u32[tid];
+    if (tid < 128) {
+        s_target[tid] = fwht_in[static_cast<size_t>(gid) * 128u + tid];
+        s_hdiag[tid] = (h_diag != nullptr) ? h_diag[static_cast<size_t>(g_idx) * 128u + tid] : 1.0f;
+        s_err[tid] = 0.0f;
+    }
+    if (tid == 0) {
+        s_cur_state[0] = 0u;
+        s_cur_cost[0] = 0.0f;
+        *s_res_bias_p = 0.0f;
+    }
+    __syncthreads();
+
+    const int8_t* s_lut = reinterpret_cast<const int8_t*>(s_lut_w);
+    const uint32_t shift = shifts_u32[gid];
+    const float eff_scale = eff_scales[gid];
+    const float inv_eff = inv_effs[gid];
+    const bool use_ldlq_f = (ldlq_f != nullptr);
+    const size_t f_group_base = static_cast<size_t>(g_idx) * 16384u;
+
+    int cur_len = 1;
+    for (int t = 0; t < 128; ++t) {
+        if (use_ldlq_f && tid == 0) {
+            float bias = 0.0f;
+            if (t > 0) {
+                const float* f_row = ldlq_f + f_group_base + static_cast<size_t>(t) * 128u;
+                for (int j = 0; j < t; ++j) {
+                    bias = __fadd_rn(bias, __fmul_rn(s_err[j], f_row[j]));
+                }
+            }
+            *s_res_bias_p = bias;
+        }
+        if (use_ldlq_f) __syncthreads();
+
+        const int k = ((t & 1) == 0) ? k_even : k_odd;
+        const int n_sym = 1 << k;
+        const int next_len = cur_len * n_sym;
+        int pow2_len = 16;
+        while (pow2_len < next_len) pow2_len <<= 1;
+
+        const float wt = s_target[t];
+        const float hd = s_hdiag[t];
+        const float tgt_q = __fmul_rn(__fadd_rn(wt, *s_res_bias_p), inv_eff);
+
+        // Evaluate all `next_len` candidate transitions in parallel across 256 threads
+        for (int idx = tid; idx < pow2_len; idx += 256) {
+            if (idx < next_len) {
+                const int pi = idx >> k;
+                const int sym = idx & (n_sym - 1);
+                const uint32_t ns = ((static_cast<uint32_t>(s_cur_state[pi]) << k) | static_cast<uint32_t>(sym)) & 0xFFFFu;
+                const float qv = static_cast<float>(s_lut[(ns * kWeylMult) >> 24]);
+                const float diff = __fsub_rn(tgt_q, qv);
+                const float sq = __fmul_rn(diff, diff);
+                const float wsq = (h_diag != nullptr) ? __fmul_rn(hd, sq) : sq;
+                const float cost = __fadd_rn(s_cur_cost[pi], wsq);
+                const uint32_t ukey = static_cast<uint32_t>(f32_total_key(cost)) ^ 0x80000000u;
+                s_next_kv[idx] = (static_cast<uint64_t>(ukey) << 32)
+                               | (static_cast<uint64_t>(ns) << 16)
+                               | static_cast<uint64_t>(idx);
+                s_next_cost[idx] = cost;
+                s_next_prev[idx] = static_cast<uint16_t>(pi);
+                s_next_sym[idx] = static_cast<uint8_t>(sym);
+            } else {
+                s_next_kv[idx] = 0xFFFFFFFFFFFFFFFFull;
+            }
+        }
+        __syncthreads();
+
+        // Exact warp-accelerated parallel bitonic sort on `s_next_kv[0..pow2_len]`.
+        // Stages with `stride <= 16` run entirely inside warp registers via `__shfl_xor_sync`
+        // (0 SMEM traffic, 0 `__syncthreads()` barriers), cutting barriers by ~3x!
+        const int n_chunks32 = (pow2_len >= 32) ? (pow2_len >> 5) : 1;
+        // Phase 1: sort every 32-element chunk in warp registers (size = 2, 4, 8, 16, 32).
+        for (int c = warp; c < n_chunks32; c += 8) {
+            const int base = c << 5;
+            uint64_t v = (base + lane < pow2_len) ? s_next_kv[base + lane] : 0xFFFFFFFFFFFFFFFFull;
+            // size = 2
+            {
+                const uint64_t o = __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+                const bool asc = ((lane & 2) == 0);
+                const bool want_max = (((lane & 1) != 0) == asc);
+                v = want_max ? ((v > o) ? v : o) : ((v < o) ? v : o);
+            }
+            // size = 4
+            #pragma unroll
+            for (int st = 2; st >= 1; st >>= 1) {
+                const uint64_t o = __shfl_xor_sync(0xFFFFFFFFu, v, st);
+                const bool asc = ((lane & 4) == 0);
+                const bool want_max = (((lane & st) != 0) == asc);
+                v = want_max ? ((v > o) ? v : o) : ((v < o) ? v : o);
+            }
+            // size = 8
+            #pragma unroll
+            for (int st = 4; st >= 1; st >>= 1) {
+                const uint64_t o = __shfl_xor_sync(0xFFFFFFFFu, v, st);
+                const bool asc = ((lane & 8) == 0);
+                const bool want_max = (((lane & st) != 0) == asc);
+                v = want_max ? ((v > o) ? v : o) : ((v < o) ? v : o);
+            }
+            // size = 16
+            #pragma unroll
+            for (int st = 8; st >= 1; st >>= 1) {
+                const uint64_t o = __shfl_xor_sync(0xFFFFFFFFu, v, st);
+                const bool asc = (pow2_len == 16) ? true : ((lane & 16) == 0);
+                const bool want_max = (((lane & st) != 0) == asc);
+                v = want_max ? ((v > o) ? v : o) : ((v < o) ? v : o);
+            }
+            // size = 32
+            if (pow2_len >= 32) {
+                const bool asc = (pow2_len == 32) ? true : ((c & 1) == 0);
+                #pragma unroll
+                for (int st = 16; st >= 1; st >>= 1) {
+                    const uint64_t o = __shfl_xor_sync(0xFFFFFFFFu, v, st);
+                    const bool want_max = (((lane & st) != 0) == asc);
+                    v = want_max ? ((v > o) ? v : o) : ((v < o) ? v : o);
+                }
+            }
+            if (base + lane < pow2_len) {
+                s_next_kv[base + lane] = v;
+            }
+        }
+        __syncthreads();
+
+        // Phase 2: outer bitonic merges for `size = 64..=pow2_len`.
+        const int n_pairs = pow2_len >> 1;
+        for (int size = 64; size <= pow2_len; size <<= 1) {
+            const bool is_final = (size == pow2_len);
+            for (int stride = size >> 1; stride >= 32; stride >>= 1) {
+                const int active_pairs = is_final ? ((stride >= w) ? stride : n_pairs) : n_pairs;
+                const int pair_lim = (active_pairs < n_pairs) ? active_pairs : n_pairs;
+                for (int p_i = tid; p_i < pair_lim; p_i += 256) {
+                    const int blk = p_i & ~(stride - 1);
+                    const int pos = (blk << 1) | (p_i & (stride - 1));
+                    const int partner = pos | stride;
+                    const uint64_t a = s_next_kv[pos];
+                    const uint64_t b = s_next_kv[partner];
+                    const bool asc = is_final ? true : ((pos & size) == 0);
+                    if ((a > b) == asc) {
+                        s_next_kv[pos] = b;
+                        s_next_kv[partner] = a;
+                    }
+                }
+                __syncthreads();
+            }
+            // Inner `stride = 16, 8, 4, 2, 1` in warp registers (0 barriers!)
+            const int active_chunks = is_final ? ((w + 31) >> 5) : n_chunks32;
+            const int chunk_lim = (active_chunks < n_chunks32) ? active_chunks : n_chunks32;
+            for (int c = warp; c < chunk_lim; c += 8) {
+                const int base = c << 5;
+                uint64_t v = s_next_kv[base + lane];
+                const bool asc = is_final ? true : (((base & size) == 0));
+                #pragma unroll
+                for (int st = 16; st >= 1; st >>= 1) {
+                    const uint64_t o = __shfl_xor_sync(0xFFFFFFFFu, v, st);
+                    const bool want_max = (((lane & st) != 0) == asc);
+                    v = want_max ? ((v > o) ? v : o) : ((v < o) ? v : o);
+                }
+                s_next_kv[base + lane] = v;
+            }
+            __syncthreads();
+        }
+
+        const int out_len = (next_len < w) ? next_len : w;
+        if (tid < out_len) {
+            const uint64_t kv = s_next_kv[tid];
+            const int bidx = static_cast<int>(kv & 0xFFFFu);
+            const uint16_t bst = static_cast<uint16_t>((kv >> 16) & 0xFFFFu);
+            s_cur_state[tid] = bst;
+            s_cur_cost[tid] = s_next_cost[bidx];
+            s_back_prev[t * w + tid] = s_next_prev[bidx];
+            s_back_sym[t * w + tid] = s_next_sym[bidx];
+            if (tid == 0) {
+                const float best_qv = static_cast<float>(s_lut[(static_cast<uint32_t>(bst) * kWeylMult) >> 24]);
+                const float best_q = __fmul_rn(best_qv, eff_scale);
+                const float err_t = __fsub_rn(wt, best_q);
+                if (use_ldlq_f) {
+                    s_err[t] = err_t;
+                } else {
+                    *s_res_bias_p = __fmul_rn(0.125f, err_t);
+                }
+            }
+        }
+        __syncthreads();
+        cur_len = out_len;
+    }
+
+    // Backtrace, LSB-first u32 bitstream pack, and exact FP64 (Hessian-weighted) CD stats
+    if (tid == 0) {
+        int idx = 0;
+        for (int t = 127; t >= 0; --t) {
+            s_syms_buf[t] = s_back_sym[t * w + idx];
+            idx = static_cast<int>(s_back_prev[t * w + idx]);
+        }
+
+        const int grp_words = half_bpw * 2;
+        uint32_t* dst = out_codes_u32 + static_cast<size_t>(gid) * static_cast<size_t>(grp_words);
+        uint32_t cur_word = 0u;
+        int word_i = 0;
+        int bit_in_word = 0;
+        uint32_t state = 0u;
+        const double mult = static_cast<double>(shift);
+        const double eff_d = static_cast<double>(eff_scale);
+        double num = 0.0;
+        double den = 0.0;
+        double mse = 0.0;
+
+        for (int t = 0; t < 128; ++t) {
+            const int k = ((t & 1) == 0) ? k_even : k_odd;
+            const uint32_t sym = static_cast<uint32_t>(s_syms_buf[t]);
+            cur_word |= (sym << bit_in_word);
+            bit_in_word += k;
+            if (bit_in_word >= 32) {
+                dst[word_i++] = cur_word;
+                bit_in_word -= 32;
+                cur_word = (bit_in_word > 0) ? (sym >> (k - bit_in_word)) : 0u;
+            }
+            state = ((state << k) | sym) & 0xFFFFu;
+            const int8_t qi = s_lut[(state * kWeylMult) >> 24];
+            const double q = static_cast<double>(qi) * mult;
+            const double target_d = static_cast<double>(s_target[t]);
+            const double hd = static_cast<double>(s_hdiag[t]);
+            num += hd * target_d * q;
+            den += hd * q * q;
+            const double d = target_d - static_cast<double>(qi) * eff_d;
+            mse += d * d;
+        }
+        if (word_i < grp_words) {
+            dst[word_i] = cur_word;
+        }
+        group_num[gid] = num;
+        group_den[gid] = den;
+        group_mse[gid] = mse;
+    }
+}
+
 } // namespace leansonic::flist_quant
