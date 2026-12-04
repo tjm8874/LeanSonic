@@ -33,6 +33,46 @@ pub const CANONICAL_GLUE_STAGES: [GlueStage; 6] = [
     GlueStage::LogitMask,
 ];
 
+/// Zero-cost state cursor enforcing canonical monotonic progression through `CANONICAL_GLUE_STAGES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlueStageCursor {
+    idx: usize,
+}
+
+impl GlueStageCursor {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { idx: 0 }
+    }
+
+    #[inline]
+    pub const fn current(&self) -> GlueStage {
+        CANONICAL_GLUE_STAGES[self.idx]
+    }
+
+    /// Advance cursor to `stage`, asserting monotonic canonical ordering.
+    #[inline]
+    pub fn enter(&mut self, stage: GlueStage) {
+        let target = CANONICAL_GLUE_STAGES
+            .iter()
+            .position(|&s| s == stage)
+            .expect("valid GlueStage");
+        debug_assert!(
+            target >= self.idx,
+            "GlueStage ordering violation: {:?} -> {:?}",
+            CANONICAL_GLUE_STAGES[self.idx],
+            stage
+        );
+        self.idx = target;
+    }
+}
+
+impl Default for GlueStageCursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Unified logit-masking stage composing:
 /// 1. `ToolChoiceEnforcer` (`enable_thinking: false` `#450` + `tool_choice` `#447`)
 /// 2. `CompiledGrammar` (`response_format: json_schema` / tool grammar `#454`)
