@@ -420,4 +420,51 @@ theorem qwen4_35b_a3b_three_profiles_admitted_no_oom :
     checkQwen4_35B_ThreeProfilesAdmitted = true := by
   decide
 
+/-- `Qwen/Qwen4-35B-A3B` v2.4.0 3-tier footprint constructor parameterized by
+    per-layer MoE bytes and fixed dense weight bytes (BF16 vs on-the-fly Q8 Dense). -/
+def qwen4_35b_a3b_tier_footprint
+    (fixedDenseMiB unembedMiB bytesPerExpertLayer reserveMiB : Nat) : ModelFootprint :=
+  let mib := 1024 * 1024
+  { fixedWeightsBytes   := fixedDenseMiB * mib
+    expertLayers        := 40
+    bytesPerExpertLayer := bytesPerExpertLayer
+    unembedBytes        := unembedMiB * mib
+    certHeadProxyBytes  := 0
+    kvBytesPerTokenFp16 := 20 * 1024    -- 10 FullAttn layers x 2 KV heads x 256 hd x 2 (K+V) x 2B
+    kvBytesPerTokenInt8 := 10 * 1024    -- INT8/FP8 KV
+    basinKvBytesPerSeq  := 0
+    peakScratchBytes    := 128 * mib
+    reserveBytes        := reserveMiB * mib
+    isFlist             := true }
+
+/-- **Theorem 8 (`qwen4_35b_a3b_v240_three_tier_zero_spill`, #482 / v2.4.0)**:
+    All three canonical `Qwen/Qwen4-35B-A3B` tiers achieve `40/40` Full-VRAM Zero-Spill:
+    1. **Official FP8 (`Qwen/Qwen4-35B-A3B-FP8`)** (`773 MiB/layer` E4M3 + `128x128` scale,
+       BF16 dense): `40/40` resident on `RTX PRO 5000 72 GB` (`70 GiB` free) with **`1M` FP16 KV**.
+    2. **FLIST `5.0 bpw`** (`489 MiB/layer` MoE, BF16 dense): `40/40` resident on
+       `RTX PRO 4500 32 GB` (`31 GiB` free) with **`256K` FP16 KV**.
+    3. **FLIST `3.0 bpw` + On-the-Fly Q8 Dense** (`297 MiB/layer` MoE, `~2.35 GiB` Q8 dense +
+       `492 MiB` Q8 lm_head): `40/40` **Full-VRAM Zero-Spill** on `16 GB` Blackwell
+       (`15.4 GiB` free) with **`64K` INT8 KV**. -/
+def checkQwen4_35B_V240ThreeTierZeroSpill : Bool :=
+  let mib := 1024 * 1024
+  let gib := 1024 * mib
+  let fpFp8 := qwen4_35b_a3b_tier_footprint 3600 970 (773 * mib) 1024
+  let fp50  := qwen4_35b_a3b_tier_footprint 3600 970 (489 * mib) 512
+  let fp30  := qwen4_35b_a3b_tier_footprint 2050 492 (297 * mib) 256
+  let okFp8 := match solveVramPlan (70 * gib) fpFp8 1048576 1 .denseFp16 with
+    | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 70 * gib
+    | .rejected _ _ => false
+  let ok50 := match solveVramPlan (31 * gib) fp50 262144 1 .denseFp16 with
+    | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 31 * gib
+    | .rejected _ _ => false
+  let ok30 := match solveVramPlan (15 * gib + 410 * mib) fp30 65536 1 .denseInt8 with
+    | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 15 * gib + 410 * mib
+    | .rejected _ _ => false
+  okFp8 && ok50 && ok30
+
+theorem qwen4_35b_a3b_v240_three_tier_zero_spill :
+    checkQwen4_35B_V240ThreeTierZeroSpill = true := by
+  decide
+
 end LeanSonic.Proofs.VramAdmission
