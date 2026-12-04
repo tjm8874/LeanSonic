@@ -10,8 +10,10 @@ This guide lists every official upstream model URL supported by **LeanSonic** (`
 
 | Model / Component | Official Repository URL | Precision / Format | Approx. Disk Size | Purpose |
 | :--- | :--- | :--- | :---: | :--- |
-| **Qwen4-35B-A3B-FP8 (Official FP8)** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | Native OCP FP8 E4M3fn (`128×128` block scales) + BF16 dense + FP8 Engram | ~57 GB | **Recommended for 48–96 GB GPUs** (`34.9 GiB` VRAM, `1M` FP16 KV on 72 GB, `150.7 tok/s` decode / `2,136 tok/s` prefill / `302.3 tok/s` @ `C=4`, zero self-quantization) |
+| **Qwen4-35B-A3B-FP8 (Official FP8)** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | Native OCP FP8 E4M3fn (`128×128` block scales) + BF16 dense + FP8 Engram | ~57 GB | **Recommended for 48–96 GB GPUs** (`34.9 GiB` VRAM, `1M` FP16 KV on 72 GB, `10K+ tok/s` prefill, zero self-quantization) |
+| **Qwen4-35B-A3B-NVFP4 (ModelOpt)** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4 | Native ModelOpt NVFP4 (`4`-bit E2M1 + `16`-group E4M3fn + `weight_scale_2`) + BF16 dense | ~42 GB | **Recommended for 24–32 GB GPUs** (`21.8 GiB` VRAM, `40/40` resident, zero self-quantization) |
 | **Qwen4-35B-A3B (Official BF16)** | https://huggingface.co/Qwen/Qwen4-35B-A3B | Full BF16 (33 shards, incl. 38.15 GiB Engram) | ~106 GB | Direct BF16 reference (`~64.6 GiB` VRAM) and source for `leansonic quantize-flist` (`5.0 bpw` for 32 GB, `3.0 bpw` for 16 GB Zero-Spill) |
+| **Qwen4-35B-A3B-Dflash2 Drafter** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 | 5-layer Block-Diffusion BF16 (`model.safetensors`, `395M` params) | ~0.8 GB | Parallel 8-token block-diffusion drafter (`--drafter <dir> --spec auto`) with `0-ULP` `CurveK` dynamic control |
 | **Inkling-2-Mini (Official)** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16 (multimodal) | ~20 GB | Direct inference, text-only repacking (`tools/pack_inkling_text.py`), includes `tiktoken/` and `mtp.safetensors` (DSpark) |
 | **Inkling-2-Mini (Unquantized BF16)** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | Full BF16 | ~53.5 GB | Unquantized BF16 input source for `leansonic quantize-flist` (produces 13–15 GB FLIST `3.0–3.5 bpw` zero-spill packs) |
 | **Inkling-2-Mini DFlash 2 Drafter** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5-layer Block-Diffusion BF16 (`model.safetensors`) | ~1.0 GB | High-acceptance speculative drafter (`K = 7`) for Inkling-2-Mini via `LEANSONIC_DFLASH2_DIR` |
@@ -152,9 +154,16 @@ hf download Qwen/Qwen4-35B-A3B --local-dir ./weights/Qwen4-35B-A3B-BF16
 
 ---
 
-### C. Speculative Decoding Setup (`DFlash 2` / `DSpark` / `Qwen3.8 MTP`)
+### C. Speculative Decoding Setup (`DFlash 2` / `CurveK` / `DSpark` / `MTP`)
 
-1. **Inkling-2-Mini + `DFlash 2` (5-layer Block-Diffusion, `K = 7`)**:
+1. **Qwen4-35B-A3B + `DFlash 2` + `CurveK` (5-layer Block-Diffusion, `K <= 7`, `0-ULP`)**:
+   ```bash
+   hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./weights/Qwen4-35B-A3B-Dflash2
+   ./target/release/leansonic --weights ./weights/Qwen4-35B-A3B-FP8 \
+     --drafter ./weights/Qwen4-35B-A3B-Dflash2 --spec auto \
+     -p "Implement a generic B-tree map in Rust." --max-tokens 256
+   ```
+2. **Inkling-2-Mini + `DFlash 2` (5-layer Block-Diffusion, `K = 7`)**:
    ```bash
    hf download incoai/Inkling-2-Mini-DFlash2 --local-dir ./weights/Inkling-2-Mini-DFlash2
    LEANSONIC_DFLASH2_DIR=./weights/Inkling-2-Mini-DFlash2 \
