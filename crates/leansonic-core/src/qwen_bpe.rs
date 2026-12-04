@@ -276,7 +276,7 @@ impl QwenBpeTokenizer {
         out
     }
 
-    /// Formats a user message using `Qwen4Exp`'s official ChatML + `<think>` template.
+    /// Formats a user message using `Qwen3.8-Flash-Next`'s official ChatML + `<think>` template.
     pub fn encode_chat_prompt(&self, user_prompt: &str, effort: &str) -> Vec<u32> {
         let think_suffix = if effort == "none" {
             "<think>\n\n</think>\n\n"
@@ -285,6 +285,28 @@ impl QwenBpeTokenizer {
         };
         let formatted = format!(
             "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n{think_suffix}"
+        );
+        self.encode(&formatted)
+    }
+
+    /// Formats a user message using `Qwen4-35B-A3B`'s official `Qwen4ChatEncoder` (`encoding_qwen4.py`)
+    /// protocol: prepends `Reasoning effort is set to {off|low|high|xhigh}.` system turn and
+    /// pre-fills `<think></think>` (no padding newline) when `effort` is `"none"`/`"off"`, or `<think>`
+    /// when thinking is enabled.
+    pub fn encode_qwen4_chat_prompt(&self, user_prompt: &str, effort: &str) -> Vec<u32> {
+        let eff = match effort.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "false" | "0" => "off",
+            "low" => "low",
+            "xhigh" => "xhigh",
+            _ => "high",
+        };
+        let think_suffix = if eff == "off" {
+            "<think></think>"
+        } else {
+            "<think>"
+        };
+        let formatted = format!(
+            "<|im_start|>system\nReasoning effort is set to {eff}.<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n{think_suffix}"
         );
         self.encode(&formatted)
     }

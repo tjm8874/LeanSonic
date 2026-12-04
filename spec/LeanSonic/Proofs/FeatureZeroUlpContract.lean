@@ -46,6 +46,7 @@ inductive FeatureId where
   | l2EvictFirst
   | blackwellPdl
   | certifiedHeadGreedy
+  | curveKSpecControl
   -- Class 2: `ZeroUlpWhenDisabled` (0-ULP when disabled; semantic change when enabled)
   | loopedAdapter
   | memTSidecar
@@ -75,6 +76,7 @@ def effectClassOf : FeatureId → FeatureEffectClass
   | .l2EvictFirst             => .zeroUlpInvariant
   | .blackwellPdl             => .zeroUlpInvariant
   | .certifiedHeadGreedy      => .zeroUlpInvariant
+  | .curveKSpecControl        => .zeroUlpInvariant
   | .loopedAdapter            => .zeroUlpWhenDisabled
   | .memTSidecar              => .zeroUlpWhenDisabled
   | .basinKvSparse            => .zeroUlpWhenDisabled
@@ -137,6 +139,9 @@ def featureCatalog : List FeatureContract :=
   , { id := .certifiedHeadGreedy, name := "CertifiedHeadGreedy", effectClass := .zeroUlpInvariant
     , configKeys := ["speculative.certified_head"]
     , description := "Outward-rounded Cauchy-Schwarz certified greedy LM head (0-ULP)" }
+  , { id := .curveKSpecControl, name := "CurveKSpecControl", effectClass := .zeroUlpInvariant
+    , configKeys := []
+    , description := "CurveK (arXiv:2612.05252) position-specific throughput-curve dynamic k* control (0-ULP)" }
 
   -- Class 2: ZeroUlpWhenDisabled
   , { id := .loopedAdapter, name := "LoopedAdapter", effectClass := .zeroUlpWhenDisabled

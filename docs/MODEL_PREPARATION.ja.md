@@ -10,8 +10,10 @@
 
 | モデル / コンポーネント | 公式リポジトリ URL | 形式 / 精度 | 容量目安 | 用途 |
 | :--- | :--- | :--- | :---: | :--- |
-| **Qwen4-35B-A3B-FP8（公式 FP8）** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | ネイティブ OCP FP8 E4M3fn（`128×128` ブロックスケール）+ BF16 Dense + FP8 Engram | 約 57 GB | **48〜96 GB GPU 推奨**（`34.9 GiB` VRAM、72 GB で `1M` FP16 KV、`150.7 tok/s` Decode / `2,136 tok/s` Prefill / `302.3 tok/s` @ `C=4`、再量子化不要でそのまま推論） |
+| **Qwen4-35B-A3B-FP8（公式 FP8）** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | ネイティブ OCP FP8 E4M3fn（`128×128` ブロックスケール）+ BF16 Dense + FP8 Engram | 約 57 GB | **48〜96 GB GPU 推奨**（`34.9 GiB` VRAM、72 GB で `1M` FP16 KV、`10K+ tok/s` Prefill、再量子化不要でそのまま推論） |
+| **Qwen4-35B-A3B-NVFP4（ModelOpt）** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4 | ネイティブ ModelOpt NVFP4（`4`-bit E2M1 + `16`要素 E4M3fn + `weight_scale_2`）+ BF16 Dense | 約 42 GB | **24〜32 GB GPU 推奨**（`21.8 GiB` VRAM、`40/40` 全層常駐、再量子化不要） |
 | **Qwen4-35B-A3B（公式 BF16）** | https://huggingface.co/Qwen/Qwen4-35B-A3B | フル BF16（33 シャード、38.15 GiB Engram 同梱） | 約 106 GB | BF16 リファレンス推論（約 `64.6 GiB` VRAM）および `leansonic quantize-flist` 入力ソース（32 GB 向け `5.0 bpw` / 16 GB ゼロスピル向け `3.0 bpw`） |
+| **Qwen4-35B-A3B-Dflash2 ドラフター** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 | 5 層ブロック拡散 BF16（`model.safetensors`、`395M` パラメータ） | 約 0.8 GB | Qwen4 向け 8 トークン一括ブロック拡散ドラフター（`--drafter <dir> --spec auto`、`0-ULP` `CurveK` 動的制御対応） |
 | **Inkling-2-Mini（公式）** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16（マルチモーダル） | 約 20 GB | そのまま推論、軽量テキストパック変換（`tools/pack_inkling_text.py`）。`tiktoken/` および DSpark 用 `mtp.safetensors` を同梱 |
 | **Inkling-2-Mini（未量子化 BF16）** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | フル BF16 | 約 53.5 GB | `leansonic quantize-flist` の入力ソース（16 GB ゼロスピル対応の 13〜15 GB FLIST `3.0〜3.5 bpw` パック生成用） |
 | **Inkling-2-Mini DFlash 2 ドラフター** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5 層ブロック拡散 BF16（`model.safetensors`） | 約 1.0 GB | Inkling-2-Mini 向け高受理率投機ドラフター（`K = 7`）。`LEANSONIC_DFLASH2_DIR` で指定 |
@@ -152,9 +154,16 @@ hf download Qwen/Qwen4-35B-A3B --local-dir ./weights/Qwen4-35B-A3B-BF16
 
 ---
 
-### C. 投機デコード（`DFlash 2` / `DSpark` / `Qwen3.8 MTP`）の有効化
+### C. 投機デコード（`DFlash 2` / `CurveK` / `DSpark` / `MTP`）の有効化
 
-1. **Inkling-2-Mini + `DFlash 2`（5 層ブロック拡散、`K = 7`）**:
+1. **Qwen4-35B-A3B + `DFlash 2` + `CurveK`（5 層ブロック拡散、`K <= 7`、`0-ULP`）**:
+   ```bash
+   hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./weights/Qwen4-35B-A3B-Dflash2
+   ./target/release/leansonic --weights ./weights/Qwen4-35B-A3B-FP8 \
+     --drafter ./weights/Qwen4-35B-A3B-Dflash2 --spec auto \
+     -p "Rust でジェネリックな B-Tree Map を実装して" --max-tokens 256
+   ```
+2. **Inkling-2-Mini + `DFlash 2`（5 層ブロック拡散、`K = 7`）**:
    ```bash
    hf download incoai/Inkling-2-Mini-DFlash2 --local-dir ./weights/Inkling-2-Mini-DFlash2
    LEANSONIC_DFLASH2_DIR=./weights/Inkling-2-Mini-DFlash2 \

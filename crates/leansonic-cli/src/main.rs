@@ -346,6 +346,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     let mut show_thinking = false;
     let mut spec_opt: Option<usize> = None;
     let mut spec_auto = false;
+    let mut drafter_path: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -388,6 +389,14 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 let raw = args.get(i).ok_or("missing value after --spec")?;
                 (spec_opt, spec_auto) = parse_spec_flag(raw)?;
             }
+            "--drafter" => {
+                i += 1;
+                drafter_path = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or("missing value after --drafter")?,
+                );
+            }
             "--cpu-governor" => {
                 env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
             }
@@ -412,27 +421,72 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             };
             let tok = QwenBpeTokenizer::load_from_file(&tok_path)
                 .map_err(|e| format!("load tokenizer.json from {}: {e}", tok_path.display()))?;
-            let prompt_ids = tok.encode_chat_prompt(&prompt_text, &effort);
+            let prompt_ids = tok.encode_qwen4_chat_prompt(&prompt_text, &effort);
             let max_ctx = env::var("LEANSONIC_CTX")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(4096)
                 .max(prompt_ids.len() + max_tokens + 64);
             let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+            let spec_k = if spec_auto {
+                15usize
+            } else {
+                spec_opt
+                    .or_else(|| {
+                        env::var("LEANSONIC_SPEC_K")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                    })
+                    .unwrap_or(if drafter_path.is_some() { 7 } else { 0 })
+                    .min(15)
+            };
+            if spec_k > 0 {
+                let dp = drafter_path.as_deref().map(Path::new);
+                let loaded_df2 = gpu.load_dflash2(dp)?;
+                if !loaded_df2 {
+                    let _ = gpu.load_mtp()?;
+                }
+            }
             let t_pf = Instant::now();
             let mut next = gpu.forward_prefill(&prompt_ids, true)?;
             let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
             let t_dec = Instant::now();
             let mut gen_ids = Vec::with_capacity(max_tokens);
+            let mut history = prompt_ids.clone();
             let mut finish_reason = "length";
             let stops = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
-            for step in 0..max_tokens {
+            while gen_ids.len() < max_tokens {
                 if stops.contains(&next) {
                     finish_reason = "stop";
                     break;
                 }
                 gen_ids.push(next);
-                if step + 1 < max_tokens {
+                if gen_ids.len() >= max_tokens {
+                    break;
+                }
+                if spec_k > 0 {
+                    let rem = max_tokens - gen_ids.len();
+                    let (emitted, _, _, _) =
+                        gpu.spec_decode_step(&history, next, spec_k.min(rem))?;
+                    history.push(next);
+                    for (ei, &etok) in emitted.iter().enumerate() {
+                        if ei + 1 < emitted.len() {
+                            if stops.contains(&etok) {
+                                next = etok;
+                                break;
+                            }
+                            gen_ids.push(etok);
+                            history.push(etok);
+                            if gen_ids.len() >= max_tokens {
+                                next = etok;
+                                break;
+                            }
+                        } else {
+                            next = etok;
+                        }
+                    }
+                } else {
+                    history.push(next);
                     next = gpu.forward_token(next, true)?;
                 }
             }
@@ -860,6 +914,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut use_graph = true;
     let mut spec_opt: Option<usize> = None;
     let mut spec_auto = false;
+    let mut use_curvek = false;
+    let mut fixed_k = false;
+    let mut drafter_path: Option<String> = None;
+    let mut tap_mode_opt: Option<i32> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -893,6 +951,29 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 (spec_opt, spec_auto) =
                     parse_spec_flag(args.get(i).ok_or("missing value after --spec")?)?;
             }
+            "--drafter" => {
+                i += 1;
+                drafter_path = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or("missing value after --drafter")?,
+                );
+            }
+            "--tap-mode" => {
+                i += 1;
+                tap_mode_opt = Some(
+                    args.get(i)
+                        .ok_or("missing value after --tap-mode")?
+                        .parse()
+                        .map_err(|_| "bad --tap-mode")?,
+                );
+            }
+            "--curvek" => {
+                use_curvek = true;
+            }
+            "--fixed-k" => {
+                fixed_k = true;
+            }
             "--no-graph" => {
                 use_graph = false;
             }
@@ -907,18 +988,22 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let dir = weights_dir.ok_or("missing --weights <model_dir>")?;
     let dir_path = Path::new(&dir);
     let is_qwen = is_qwen38_weights_dir(dir_path, "");
-    if spec_auto && !is_qwen {
-        return Err("--spec auto is Qwen3.8-only (use --spec <K> for Inkling)".to_string());
+    let is_qwen4 = is_qwen4_35b_dir(dir_path);
+    if spec_auto && !is_qwen && !is_qwen4 {
+        return Err("--spec auto is Qwen3.8/Qwen4-only (use --spec <K> for Inkling)".to_string());
     }
     let tspec = tokens_spec.ok_or("missing --tokens <csv|@file|synth:N|chat:@file.txt>")?;
-    let prompt_ids = if let Some(chat) = tspec.strip_prefix("chat:") {
-        // `chat:@file.txt` / `chat:<text>`: one user turn through the checkpoint's own tokenizer
-        // (thinking effort `none`), so benchmark prompts can be kept as human-readable text.
-        let text = match chat.strip_prefix('@') {
+    let prompt_ids = if let Some(chat) = tspec
+        .strip_prefix("chat_high:")
+        .map(|s| (s, "high"))
+        .or_else(|| tspec.strip_prefix("chat:").map(|s| (s, "none")))
+    {
+        let (chat_body, chat_effort) = chat;
+        let text = match chat_body.strip_prefix('@') {
             Some(path) => std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?,
-            None => chat.to_string(),
+            None => chat_body.to_string(),
         };
-        if is_qwen || is_qwen4_35b_dir(dir_path) {
+        if is_qwen4 {
             let tok_path = if dir_path.join("tokenizer.json").exists() {
                 dir_path.join("tokenizer.json")
             } else {
@@ -926,11 +1011,20 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             };
             let tok = QwenBpeTokenizer::load_from_file(&tok_path)
                 .map_err(|e| format!("chat: needs tokenizer.json in {dir}: {e}"))?;
-            tok.encode_chat_prompt(text.trim_end(), "none")
+            tok.encode_qwen4_chat_prompt(text.trim_end(), chat_effort)
+        } else if is_qwen {
+            let tok_path = if dir_path.join("tokenizer.json").exists() {
+                dir_path.join("tokenizer.json")
+            } else {
+                dir_path.join("tokenizer-compat").join("tokenizer.json")
+            };
+            let tok = QwenBpeTokenizer::load_from_file(&tok_path)
+                .map_err(|e| format!("chat: needs tokenizer.json in {dir}: {e}"))?;
+            tok.encode_chat_prompt(text.trim_end(), chat_effort)
         } else {
             let tok = TiktokenBpe::from_model_dir(dir_path)
                 .map_err(|e| format!("chat: needs the Inkling tokenizer in {dir}: {e}"))?;
-            tok.format_inkling2_chat(text.trim_end(), "none")
+            tok.format_inkling2_chat(text.trim_end(), chat_effort)
         }
     } else {
         parse_bench_tokens(&tspec)?
@@ -941,55 +1035,153 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         .unwrap_or(8192)
         .max(prompt_ids.len() + n_gen + 64);
 
-    if is_qwen4_35b_dir(dir_path) {
+    if is_qwen4 {
         let mut gpu = Qwen4GpuEngine::load_from_dir(dir_path, max_ctx)?;
-        for run_idx in 0..repeat {
-            gpu.reset()?;
-            let t_pf = Instant::now();
-            let mut next = gpu.forward_prefill(&prompt_ids, true)?;
-            let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
-            println!(
-                "[run {run_idx}] prefill {} tokens: {:.2} ms, {:.1} tok/s",
-                prompt_ids.len(),
-                pf_ms,
-                (prompt_ids.len() as f64) * 1000.0 / pf_ms.max(1e-6)
-            );
-            let t_dec = Instant::now();
-            let mut gen_ids = Vec::with_capacity(n_gen);
-            for step in 0..n_gen {
-                gen_ids.push(next);
-                if step + 1 < n_gen {
-                    next = gpu.forward_token(next, true)?;
+        let spec_k = if spec_auto {
+            15usize
+        } else {
+            spec_opt
+                .or_else(|| {
+                    env::var("LEANSONIC_SPEC_K")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                })
+                .unwrap_or(if drafter_path.is_some() { 7 } else { 0 })
+                .min(15)
+        };
+        if spec_k > 0 {
+            let dp = drafter_path.as_deref().map(Path::new);
+            let loaded_df2 = gpu.load_dflash2(dp)?;
+            gpu.set_dflash2_curvek(use_curvek || spec_auto, fixed_k);
+            if let Some(tm) = tap_mode_opt {
+                if tm >= 0 {
+                    gpu.set_dflash2_tap_mode(tm);
                 }
             }
-            let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-            let logits = gpu.read_logits()?;
-            let sum: f64 = logits.iter().map(|&v| v as f64).sum();
-            let mut top: Vec<(usize, f32)> =
-                logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
-            top.sort_by(|a, b| b.1.total_cmp(&a.1));
-            println!(
+            if !loaded_df2 {
+                let _ = gpu.load_mtp()?;
+            }
+        }
+        let sweep_modes: Vec<Option<i32>> = if tap_mode_opt == Some(-1) {
+            (0..3)
+                .flat_map(|s| (0..8).map(move |r| Some(s * 10 + r)))
+                .collect()
+        } else {
+            vec![None]
+        };
+        for tm_sweep in sweep_modes {
+            if let Some(tm) = tm_sweep {
+                gpu.set_dflash2_tap_mode(tm);
+            }
+            for run_idx in 0..repeat {
+                gpu.reset()?;
+                let t_pf = Instant::now();
+                let mut next = gpu.forward_prefill(&prompt_ids, true)?;
+                let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "[run {run_idx}] prefill {} tokens: {:.2} ms, {:.1} tok/s",
+                    prompt_ids.len(),
+                    pf_ms,
+                    (prompt_ids.len() as f64) * 1000.0 / pf_ms.max(1e-6)
+                );
+                let t_dec = Instant::now();
+                let mut gen_ids = Vec::with_capacity(n_gen);
+                let mut history = prompt_ids.clone();
+                let mut spec_windows = 0usize;
+                let mut spec_drafted = 0usize;
+                let mut spec_accepted = 0usize;
+                let mut suf_windows = 0usize;
+                while gen_ids.len() < n_gen {
+                    gen_ids.push(next);
+                    if gen_ids.len() >= n_gen {
+                        break;
+                    }
+                    if spec_k > 0 {
+                        let rem = n_gen - gen_ids.len();
+                        let (emitted, drafted, accepted, used_suf) =
+                            gpu.spec_decode_step(&history, next, spec_k.min(rem))?;
+                        spec_windows += 1;
+                        spec_drafted += drafted;
+                        spec_accepted += accepted;
+                        if used_suf {
+                            suf_windows += 1;
+                        }
+                        history.push(next);
+                        for (ei, &etok) in emitted.iter().enumerate() {
+                            if ei + 1 < emitted.len() {
+                                gen_ids.push(etok);
+                                history.push(etok);
+                                if gen_ids.len() >= n_gen {
+                                    next = etok;
+                                    break;
+                                }
+                            } else {
+                                next = etok;
+                            }
+                        }
+                    } else {
+                        history.push(next);
+                        next = gpu.forward_token(next, true)?;
+                    }
+                }
+                let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                let logits = gpu.read_logits()?;
+                let sum: f64 = logits.iter().map(|&v| v as f64).sum();
+                let mut top: Vec<(usize, f32)> =
+                    logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+                top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                println!(
                 "tok {:>6} -> {}:{:.3} {}:{:.3} {}:{:.3} {}:{:.3} {}:{:.3} (first [{:.4} {:.4} {:.4}] sum {:.4})",
                 gpu.pos,
                 top[0].0, top[0].1, top[1].0, top[1].1, top[2].0, top[2].1,
                 top[3].0, top[3].1, top[4].0, top[4].1,
                 logits[0], logits[1], logits[2], sum
             );
-            println!(
-                "[run {run_idx}] generated {} tokens: {:.2} ms ({:.2} ms/tok, {:.1} tok/s)",
-                gen_ids.len(),
-                dec_ms,
-                dec_ms / (gen_ids.len().max(1) as f64),
-                (gen_ids.len() as f64) * 1000.0 / dec_ms.max(1e-6)
-            );
-            println!(
-                "{}",
-                gen_ids
-                    .iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
+                if spec_k > 0 && spec_windows > 0 {
+                    let acc_pct = 100.0 * (spec_accepted as f64) / (spec_drafted.max(1) as f64);
+                    let tok_per_win = ((n_gen.saturating_sub(1)) as f64) / (spec_windows as f64);
+                    let ms_per_win = dec_ms / (spec_windows as f64);
+                    let mode_tag = if gpu.has_dflash2() {
+                        if let Some(tm) = tm_sweep {
+                            format!("DFlash2[tm={tm:02}]")
+                        } else {
+                            "DFlash2".to_string()
+                        }
+                    } else {
+                        "MTP".to_string()
+                    };
+                    let ck_info = gpu
+                        .dflash2_curvek_summary()
+                        .map(|s| format!(" curvek=[{s}]"))
+                        .unwrap_or_default();
+                    println!(
+                    "[run {run_idx}] generated {} tokens ({mode_tag} spec={}): {:.2} ms ({:.2} ms/tok, {:.1} tok/s) | windows={spec_windows} ({ms_per_win:.2} ms/win, {tok_per_win:.2} tok/win) accepted={spec_accepted}/{spec_drafted} ({acc_pct:.1}%) suffix_win={suf_windows}{ck_info}",
+                    gen_ids.len(),
+                    if spec_auto { "auto".to_string() } else { spec_k.to_string() },
+                    dec_ms,
+                    dec_ms / (gen_ids.len().max(1) as f64),
+                    (gen_ids.len() as f64) * 1000.0 / dec_ms.max(1e-6)
+                );
+                } else {
+                    println!(
+                        "[run {run_idx}] generated {} tokens: {:.2} ms ({:.2} ms/tok, {:.1} tok/s)",
+                        gen_ids.len(),
+                        dec_ms,
+                        dec_ms / (gen_ids.len().max(1) as f64),
+                        (gen_ids.len() as f64) * 1000.0 / dec_ms.max(1e-6)
+                    );
+                }
+                if tm_sweep.is_none() {
+                    println!(
+                        "{}",
+                        gen_ids
+                            .iter()
+                            .map(|id| id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                }
+            }
         }
         return Ok(());
     }
@@ -1643,6 +1835,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut spec_opt: Option<usize> = None;
     let mut spec_auto = false;
     let mut prompt_park_gib: Option<usize> = None;
+    let mut _drafter_path: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1678,6 +1871,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --spec")?;
                 (spec_opt, spec_auto) = parse_spec_flag(raw)?;
+            }
+            "--drafter" => {
+                i += 1;
+                _drafter_path = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or("missing value after --drafter")?,
+                );
             }
             "--prompt-park-gib" => {
                 i += 1;

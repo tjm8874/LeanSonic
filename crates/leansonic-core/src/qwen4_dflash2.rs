@@ -1,0 +1,1330 @@
+//! Native `Qwen4-35B-A3B` DFlash 2 Block-Diffusion Parallel Drafter (`#495` / `v2.6.0`).
+//!
+//! Clean-room CUDA implementation of the 5-layer (`395.16M`-parameter) block-diffusion drafter
+//! (`RadixArk/Qwen4-35B-A3B-Dflash2`):
+//! - **Target Taps (`5 × 2048`)**: Captures post-layer representations from `target_layer_ids =
+//!   [19, 23, 27, 31, 35]`, projects `fc([tap0..tap4])` (`[2048, 10240]`), normalizes via
+//!   `hidden_norm`, and commits sliding-window `K/V` (`2` KV heads × `128`, `window = 2048`,
+//!   `rope_theta = 10,000,000`).
+//! - **Non-Causal Block Diffusion (`B = 8` = anchor + 7 `<|MASK|>` `248077`)**: Runs 5 layers of
+//!   dynamic 2-tap group-16 causal conv + GQA `8:1` (`16` Q / `2` KV) attention + SwiGLU MLP
+//!   (`ff = 6144`) in a single parallel pass.
+//! - **Shared Head + Rank-256 Bilinear Path Selector**: Scores draft positions `1..=n` using a
+//!   persistent Q4_64 proxy of Qwen4's `248,320`-token `lm_head` (or zero-extra-VRAM row-scaled Q8
+//!   fallback on tight 16 GB cards), extracts exact Top-16 + tail LSE per position, and walks the
+//!   highest-scoring bilinear path into device-mapped pinned memory (`0` synchronous `DtoH` copies).
+//!
+//! Clean-room attribution (`CREDITS.md`):
+//! - `RadixArk/Qwen4-35B-A3B-Dflash2` drafter architecture & weights
+//! - Architectural inspiration from `jesdga95/basalt#1303` (MIT) and
+//!   `ggml-org/llama.cpp#33695` (MIT, Adaptive Prose Fallback Gate). Zero external code copied.
+
+use core::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::cuda_ffi::{
+    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
+    CudaContextHandle, DeviceBuf, PinnedHostBuf,
+};
+use crate::inkling2_gpu::{launch_pdl_3d, repack_bf16_to_planar_q8_64, PlanarQ8Gpu};
+use crate::safetensors::MappedSafeTensors;
+
+pub const Q4_DF2_BLOCK: usize = 8;
+pub const Q4_DF2_LAYERS: usize = 5;
+pub const Q4_DF2_TAPS: usize = 5;
+pub const Q4_DF2_TAP_LAYERS: [usize; Q4_DF2_TAPS] = [19, 23, 27, 31, 35];
+pub const Q4_DF2_D: usize = 2048;
+pub const Q4_DF2_Q: usize = 2048;
+pub const Q4_DF2_KV: usize = 256;
+pub const Q4_DF2_QKV: usize = Q4_DF2_Q + 2 * Q4_DF2_KV; // 2560
+pub const Q4_DF2_FF: usize = 6144;
+pub const Q4_DF2_DYN: usize = 512;
+pub const Q4_DF2_RANK: usize = 256;
+pub const Q4_DF2_VOCAB: usize = 248_320;
+pub const Q4_DF2_MASK_TOKEN: i32 = 248_077;
+pub const Q4_DF2_WINDOW: usize = 2048;
+pub const Q4_DF2_RING: usize = Q4_DF2_WINDOW + 64;
+const Q4_DF2_CHUNKS: usize = 40;
+const Q4_DF2_SOFTCAP: f32 = 0.0; // `final_logit_softcapping = null`
+
+// Split-K factors satisfying `slice16 <= 128` (`% 4 == 0`) and `slice32 <= 64` (`% 2 == 0`):
+const SK_CONV: usize = 4; // 2048 / 16 / 4 = 32
+const SK_SEL: usize = 4; // 2048 / 16 / 4 = 32
+const SK_QKV: usize = 2; // 2048 / 16 / 2 = 64
+const SK_GU: usize = 2; // 2048 / 32 / 2 = 32
+const SK_WO: usize = 4; // 2048 / 32 / 4 = 16
+const SK_DOWN: usize = 4; // 6144 / 32 / 4 = 48
+const SK_FC: usize = 8; // 10240 / 16 / 8 = 80
+const HEAD_Q4_BLOCKS: usize = 880;
+
+pub const Q4_DF2_KERNEL_SRC: &str = include_str!("../../../kernels/qwen4_dflash2_sm120.cu");
+
+pub const Q4_DF2_KERNEL_NAMES: [&str; 18] = [
+    "q4_df2_tap_extract",
+    "q4_df2_block_init",
+    "q4_df2_norm_quant8",
+    "q4_df2_rmsnorm_quant",
+    "q4_df2_conv2_quant",
+    "q4_df2_conv2_post",
+    "q4_df2_gemm_sk",
+    "q4_df2_qk_prep",
+    "q4_df2_attn_q8",
+    "q4_df2_attn_gqa8x8_split",
+    "q4_df2_attn_gqa8x8_merge",
+    "q4_df2_silu_quant",
+    "q4_df2_tap_quant",
+    "q4_df2_top16_part",
+    "q4_df2_top16_merge",
+    "q4_df2_select",
+    "q4_df2_bf16_to_q4",
+    "q4_df2_q4_head",
+];
+
+#[derive(Clone, Copy)]
+pub struct Q4Df2Kernels {
+    _module: CUmodule,
+    pub tap_extract: CUfunction,
+    pub block_init: CUfunction,
+    pub norm_quant8: CUfunction,
+    pub rmsnorm_quant: CUfunction,
+    pub conv2_quant: CUfunction,
+    pub conv2_post: CUfunction,
+    pub gemm_sk: CUfunction,
+    pub qk_prep: CUfunction,
+    pub attn_q8: CUfunction,
+    pub attn_gqa8x8_split: CUfunction,
+    pub attn_gqa8x8_merge: CUfunction,
+    pub silu_quant: CUfunction,
+    pub tap_quant: CUfunction,
+    pub top16_part: CUfunction,
+    pub top16_merge: CUfunction,
+    pub select: CUfunction,
+    pub bf16_to_q4: CUfunction,
+    pub q8row_to_q4: CUfunction,
+    pub q4_head: CUfunction,
+    pub q8row_head: CUfunction,
+    pub gemm_sk_q4: CUfunction,
+}
+
+unsafe impl Send for Q4Df2Kernels {}
+unsafe impl Sync for Q4Df2Kernels {}
+
+impl Q4Df2Kernels {
+    pub fn compile(ctx: &CudaContextHandle) -> Result<Self, String> {
+        let ptx = compile_cuda_to_ptx_nvrtc(Q4_DF2_KERNEL_SRC, "compute_120")?;
+        let mut module: CUmodule = core::ptr::null_mut();
+        unsafe {
+            check_cu(
+                (ctx.api.cuModuleLoadData)(&mut module, ptx.as_ptr().cast()),
+                "cuModuleLoadData(qwen4_dflash2)",
+            )?;
+        }
+        let get = |name: &str| -> Result<CUfunction, String> {
+            let c = std::ffi::CString::new(name).unwrap();
+            let mut f: CUfunction = core::ptr::null_mut();
+            unsafe {
+                check_cu(
+                    (ctx.api.cuModuleGetFunction)(&mut f, module, c.as_ptr()),
+                    name,
+                )?;
+            }
+            Ok(f)
+        };
+        Ok(Self {
+            _module: module,
+            tap_extract: get("q4_df2_tap_extract")?,
+            block_init: get("q4_df2_block_init")?,
+            norm_quant8: get("q4_df2_norm_quant8")?,
+            rmsnorm_quant: get("q4_df2_rmsnorm_quant")?,
+            conv2_quant: get("q4_df2_conv2_quant")?,
+            conv2_post: get("q4_df2_conv2_post")?,
+            gemm_sk: get("q4_df2_gemm_sk")?,
+            qk_prep: get("q4_df2_qk_prep")?,
+            attn_q8: get("q4_df2_attn_q8")?,
+            attn_gqa8x8_split: get("q4_df2_attn_gqa8x8_split")?,
+            attn_gqa8x8_merge: get("q4_df2_attn_gqa8x8_merge")?,
+            silu_quant: get("q4_df2_silu_quant")?,
+            tap_quant: get("q4_df2_tap_quant")?,
+            top16_part: get("q4_df2_top16_part")?,
+            top16_merge: get("q4_df2_top16_merge")?,
+            select: get("q4_df2_select")?,
+            bf16_to_q4: get("q4_df2_bf16_to_q4")?,
+            q8row_to_q4: get("q4_df2_q8row_to_q4")?,
+            q4_head: get("q4_df2_q4_head")?,
+            q8row_head: get("q4_df2_q8row_head")?,
+            gemm_sk_q4: get("q4_df2_gemm_sk_q4")?,
+        })
+    }
+}
+
+/// Target `lm_head` descriptor passed when constructing or running [`Qwen4DFlash2Drafter`].
+#[derive(Clone, Copy)]
+pub enum Q4TargetHeadRef {
+    Bf16 {
+        ptr: CUdeviceptr,
+    },
+    Q8Row {
+        data: CUdeviceptr,
+        scales: CUdeviceptr,
+    },
+}
+
+struct Q4Mat {
+    codes: DeviceBuf,
+    scales: DeviceBuf,
+    rows: usize,
+    cols: usize,
+}
+
+enum Df2Weight {
+    Q8(PlanarQ8Gpu, usize),
+    Q4(Q4Mat),
+}
+
+#[derive(Clone, Copy)]
+struct Q8View {
+    codes: CUdeviceptr,
+    scales: CUdeviceptr,
+    rows: usize,
+    cols: usize,
+}
+
+impl Q8View {
+    fn of(w: &PlanarQ8Gpu, rows: usize) -> Self {
+        Self {
+            codes: w.codes.ptr,
+            scales: w.scales64.ptr,
+            rows,
+            cols: w.cols as usize,
+        }
+    }
+
+    fn rows(self, r0: usize, rows: usize) -> Self {
+        Self {
+            codes: self.codes + (r0 * self.cols) as u64,
+            scales: self.scales + (r0 * (self.cols / 64) * 4) as u64,
+            rows,
+            cols: self.cols,
+        }
+    }
+}
+
+struct Q4Df2Layer {
+    attn_norm: DeviceBuf,
+    post_norm: DeviceBuf,
+    q_norm: DeviceBuf,
+    base_a: DeviceBuf,
+    base_f: DeviceBuf,
+    conv_a: PlanarQ8Gpu,
+    conv_f: PlanarQ8Gpu,
+    wo: Df2Weight,
+    gu: Df2Weight,
+    down: Df2Weight,
+}
+
+struct Q4Df2Scratch {
+    x: DeviceBuf,
+    xn: DeviceBuf,
+    dynp: DeviceBuf,
+    q: DeviceBuf,
+    skp: DeviceBuf,
+    mask_row: DeviceBuf,
+    logits: DeviceBuf,
+    g: DeviceBuf,
+    part: DeviceBuf,
+    cand: DeviceBuf,
+    tail: DeviceBuf,
+    attn_split: DeviceBuf,
+    xq: DeviceBuf,
+    xs: DeviceBuf,
+}
+
+impl Q4Df2Scratch {
+    fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        let f = |n: usize| DeviceBuf::alloc_zeroed(ctx, n * 4);
+        let rows = Q4_DF2_BLOCK;
+        Ok(Self {
+            x: f(rows * Q4_DF2_D)?,
+            xn: f(rows * Q4_DF2_D)?,
+            dynp: f(SK_CONV * rows * Q4_DF2_DYN)?,
+            q: f(rows * Q4_DF2_Q)?,
+            skp: f((SK_FC * Q4_DF2_D)
+                .max(SK_GU * 2 * Q4_DF2_FF)
+                .max(SK_QKV * Q4_DF2_LAYERS * 2 * Q4_DF2_KV)
+                .max(SK_WO.max(SK_DOWN) * Q4_DF2_D)
+                * rows)?,
+            mask_row: f(Q4_DF2_D)?,
+            logits: f(rows * Q4_DF2_VOCAB)?,
+            g: f(SK_SEL * rows * Q4_DF2_RANK)?,
+            part: f(rows * Q4_DF2_CHUNKS * 34)?,
+            cand: f(rows * 32)?,
+            tail: f(rows * 2)?,
+            attn_split: f(16 * rows * 16 * 130)?,
+            xq: DeviceBuf::alloc_zeroed(ctx, rows * Q4_DF2_TAPS * Q4_DF2_D)?,
+            xs: f(rows * Q4_DF2_TAPS * Q4_DF2_D / 64)?,
+        })
+    }
+}
+
+/// Adaptive Prose Fallback Gate (`llama.cpp#33695` insight, `#495` Insight A):
+/// Tracks rolling EMA of accepted draft tokens per window and dynamically scales `max_k`
+/// (`7 -> 4 -> 0` with periodic 12-step re-probe) so creative prose never pays wasted verify
+/// overhead while structured/code/conversational spans run at full `B = 8` (`783+ tok/s` class).
+#[derive(Clone, Debug)]
+pub struct AdaptiveProseGate {
+    pub ema_acc: f32,
+    pub cooldown: u32,
+    pub windows: u64,
+}
+
+impl Default for AdaptiveProseGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdaptiveProseGate {
+    pub fn new() -> Self {
+        Self {
+            ema_acc: 4.5,
+            cooldown: 0,
+            windows: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.ema_acc = 4.5;
+        self.cooldown = 0;
+        self.windows = 0;
+    }
+
+    /// Recommended draft width `k` (`0..=max_k`) before the next speculative step.
+    #[inline]
+    pub fn recommend_k(&mut self, max_k: usize) -> usize {
+        let cap = max_k.min(Q4_DF2_BLOCK - 1);
+        if cap <= 2 {
+            return cap;
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            if self.cooldown == 0 {
+                // Periodic lightweight probe (`k = 3`) to detect transition back to structured span
+                return 3.min(cap);
+            }
+            return 0;
+        }
+        if self.ema_acc >= 2.0 {
+            cap
+        } else if self.ema_acc >= 1.1 {
+            4.min(cap)
+        } else if self.ema_acc >= 0.65 {
+            2.min(cap)
+        } else {
+            self.cooldown = 12;
+            0
+        }
+    }
+
+    /// Updates rolling EMA after verifying `drafted` tokens with `accepted` matches.
+    #[inline]
+    pub fn observe(&mut self, drafted: usize, accepted: usize) {
+        if drafted == 0 {
+            return;
+        }
+        self.windows += 1;
+        // Normalize partial probe windows (`drafted < 7`) so a `3/3` probe immediately restores full `k=7`!
+        let scaled = if accepted == drafted && drafted >= 3 {
+            (accepted as f32) * (7.0 / drafted as f32)
+        } else {
+            accepted as f32
+        };
+        self.ema_acc = 0.80 * self.ema_acc + 0.20 * scaled;
+    }
+}
+
+pub struct Qwen4DFlash2Drafter {
+    ctx: Arc<CudaContextHandle>,
+    pub fns: Q4Df2Kernels,
+    pdl: bool,
+    layers: Vec<Q4Df2Layer>,
+    wqkv_all: PlanarQ8Gpu,
+    mask_ready: bool,
+    k_norm_all: DeviceBuf,
+    k_ring_all: DeviceBuf,
+    v_ring_all: DeviceBuf,
+    kv_bf16: bool,
+    seq_state: Vec<(usize, usize)>,
+    cur: usize,
+    head_q4: Option<(DeviceBuf, DeviceBuf)>,
+    fc: PlanarQ8Gpu,
+    hidden_norm: DeviceBuf,
+    norm: DeviceBuf,
+    sel_h: PlanarQ8Gpu,
+    pred: DeviceBuf,
+    succ: DeviceBuf,
+    inv_freq: DeviceBuf,
+    scr: Q4Df2Scratch,
+    /// `[5, Q4_DF2_WINDOW, 2048]` (`80 MiB`) tap staging buffer for prefill tail & decode verify!
+    pub taps_buf: DeviceBuf,
+    pub tap_cap: usize,
+    /// `0` = `0.25 * sum_s hc[s]`, `1` = `sum_s hc[s]`, `2` = `hc[0]`, `3` = `x_mixed`.
+    pub tap_mode: i32,
+    pinned_out: PinnedHostBuf,
+    pub ctx_end: usize,
+    lo: usize,
+    pub tau: f32,
+    pub gate: AdaptiveProseGate,
+    pub curvek: crate::spec_curvek::CurveKController,
+    pub use_curvek: bool,
+    pub fixed_k: bool,
+}
+
+macro_rules! args {
+    ($($v:ident),* $(,)?) => {
+        [$((&mut $v as *mut _) as *mut c_void),*]
+    };
+}
+
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+fn f32_buf(ctx: &Arc<CudaContextHandle>, src: &[u16]) -> Result<DeviceBuf, String> {
+    let mut bytes = Vec::with_capacity(src.len() * 4);
+    for &u in src {
+        bytes.extend_from_slice(&bf16_to_f32(u).to_le_bytes());
+    }
+    DeviceBuf::from_host_bytes(ctx, &bytes)
+}
+
+fn q8(
+    ctx: &Arc<CudaContextHandle>,
+    st: &MappedSafeTensors,
+    names: &[&str],
+    rows: &[usize],
+    cols: usize,
+) -> Result<PlanarQ8Gpu, String> {
+    let total: usize = rows.iter().sum();
+    let mut bytes = Vec::with_capacity(total * cols * 2);
+    for (name, &r) in names.iter().zip(rows) {
+        bytes.extend_from_slice(st.require(name, "BF16", &[r, cols]).data);
+    }
+    repack_bf16_to_planar_q8_64(ctx, &bytes, total, cols)
+}
+
+/// Auto-discovers a `Qwen4-35B-A3B-Dflash2` safetensors file from an explicit `--drafter` path,
+/// `<model_dir>/dflash2`, or sibling canonical directories (`qwen4-35b-a3b-dflash2` /
+/// `Qwen4-35B-A3B-Dflash2`).
+pub fn find_qwen4_dflash2(model_dir: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        let cand = p.join("model.safetensors");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let mut candidates = vec![
+        model_dir.join("dflash2").join("model.safetensors"),
+        model_dir.join("dflash2.safetensors"),
+    ];
+    if let Some(parent) = model_dir.parent() {
+        for dir_name in [
+            "qwen4-35b-a3b-dflash2",
+            "Qwen4-35B-A3B-Dflash2",
+            "Qwen4-35B-A3B-DFlash2",
+            "dflash2-qwen4",
+        ] {
+            candidates.push(parent.join(dir_name).join("model.safetensors"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+impl Qwen4DFlash2Drafter {
+    pub fn load_from_file(
+        ctx: &Arc<CudaContextHandle>,
+        path: &Path,
+        target_head: Q4TargetHeadRef,
+        n_seqs: usize,
+    ) -> Result<Self, String> {
+        let fns = Q4Df2Kernels::compile(ctx)?;
+        let st =
+            MappedSafeTensors::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let vec_f32 = |name: &str, n: usize| -> Result<DeviceBuf, String> {
+            f32_buf(ctx, st.require(name, "BF16", &[n]).as_u16_slice())
+        };
+        let raw = |name: &str, shape: &[usize]| -> Result<DeviceBuf, String> {
+            DeviceBuf::from_host_bytes(ctx, st.require(name, "BF16", shape).data)
+        };
+        let (free_before, total_vram) = ctx.mem_info()?;
+        let wo_q4 = total_vram < (24usize << 30);
+        let kv_bf16 = total_vram < (24usize << 30) || n_seqs > 1;
+
+        let mut layers = Vec::with_capacity(Q4_DF2_LAYERS);
+        let mut qkv_names = Vec::with_capacity(3 * Q4_DF2_LAYERS);
+        let mut k_norms = Vec::with_capacity(Q4_DF2_LAYERS * 256);
+        for l in 0..Q4_DF2_LAYERS {
+            let p = |s: &str| format!("layers.{l}.{s}");
+            qkv_names.push(p("self_attn.q_proj.weight"));
+            qkv_names.push(p("self_attn.k_proj.weight"));
+            qkv_names.push(p("self_attn.v_proj.weight"));
+            k_norms.extend_from_slice(
+                st.require(&p("self_attn.k_norm.weight"), "BF16", &[128])
+                    .data,
+            );
+            layers.push(Q4Df2Layer {
+                attn_norm: vec_f32(&p("input_layernorm.weight"), Q4_DF2_D)?,
+                post_norm: vec_f32(&p("post_attention_layernorm.weight"), Q4_DF2_D)?,
+                q_norm: raw(&p("self_attn.q_norm.weight"), &[128])?,
+                base_a: f32_buf(
+                    ctx,
+                    st.require(&p("attention_conv.base_kernel"), "BF16", &[2, 2, Q4_DF2_D])
+                        .as_u16_slice(),
+                )?,
+                base_f: f32_buf(
+                    ctx,
+                    st.require(&p("mlp_conv.base_kernel"), "BF16", &[2, 2, Q4_DF2_D])
+                        .as_u16_slice(),
+                )?,
+                conv_a: q8(
+                    ctx,
+                    &st,
+                    &[&p("attention_conv.kernel_projection.weight")],
+                    &[Q4_DF2_DYN],
+                    Q4_DF2_D,
+                )?,
+                conv_f: q8(
+                    ctx,
+                    &st,
+                    &[&p("mlp_conv.kernel_projection.weight")],
+                    &[Q4_DF2_DYN],
+                    Q4_DF2_D,
+                )?,
+                wo: Self::weight_bf16(
+                    ctx,
+                    &st,
+                    wo_q4,
+                    &[&p("self_attn.o_proj.weight")],
+                    &[Q4_DF2_D],
+                    Q4_DF2_Q,
+                )?,
+                gu: Self::weight_bf16(
+                    ctx,
+                    &st,
+                    true,
+                    &[&p("mlp.gate_proj.weight"), &p("mlp.up_proj.weight")],
+                    &[Q4_DF2_FF, Q4_DF2_FF],
+                    Q4_DF2_D,
+                )?,
+                down: Self::weight_bf16(
+                    ctx,
+                    &st,
+                    true,
+                    &[&p("mlp.down_proj.weight")],
+                    &[Q4_DF2_D],
+                    Q4_DF2_FF,
+                )?,
+            });
+        }
+        let qkv_refs: Vec<&str> = qkv_names.iter().map(String::as_str).collect();
+        let qkv_rows: Vec<usize> = (0..Q4_DF2_LAYERS)
+            .flat_map(|_| [Q4_DF2_Q, Q4_DF2_KV, Q4_DF2_KV])
+            .collect();
+        let wqkv_all = q8(ctx, &st, &qkv_refs, &qkv_rows, Q4_DF2_D)?;
+
+        // `rope_theta = 10,000,000.0` (`head_dim = 128`)
+        let mut inv_freq = Vec::with_capacity(64 * 4);
+        for i in 0..64 {
+            let f = 10_000_000.0_f64.powf(-2.0 * (i as f64) / 128.0) as f32;
+            inv_freq.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let n_seqs = n_seqs.max(1);
+        let elem_bytes = if kv_bf16 { 2 } else { 4 };
+        let ring_bytes = n_seqs * Q4_DF2_LAYERS * Q4_DF2_RING * Q4_DF2_KV * elem_bytes;
+        let fc = q8(
+            ctx,
+            &st,
+            &["fc.weight"],
+            &[Q4_DF2_D],
+            Q4_DF2_TAPS * Q4_DF2_D,
+        )?;
+        let hidden_norm = vec_f32("hidden_norm.weight", Q4_DF2_D)?;
+        let norm = vec_f32("norm.weight", Q4_DF2_D)?;
+        let sel_h = q8(
+            ctx,
+            &st,
+            &["candidate_selector.hidden_projection.weight"],
+            &[Q4_DF2_RANK],
+            Q4_DF2_D,
+        )?;
+        let pred = raw(
+            "candidate_selector.predecessor_codebook",
+            &[Q4_DF2_VOCAB, Q4_DF2_RANK],
+        )?;
+        let succ = raw(
+            "candidate_selector.successor_codebook",
+            &[Q4_DF2_VOCAB, Q4_DF2_RANK],
+        )?;
+        let inv_freq = DeviceBuf::from_host_bytes(ctx, &inv_freq)?;
+        let scr = Q4Df2Scratch::alloc(ctx)?;
+        let tap_cap = Q4_DF2_WINDOW;
+        let taps_buf = DeviceBuf::alloc_zeroed(ctx, Q4_DF2_TAPS * tap_cap * Q4_DF2_D * 4)?;
+        let k_norm_all = DeviceBuf::from_host_bytes(ctx, &k_norms)?;
+        let k_ring_all = DeviceBuf::alloc_zeroed(ctx, ring_bytes)?;
+        let v_ring_all = DeviceBuf::alloc_zeroed(ctx, ring_bytes)?;
+        let pinned_out = PinnedHostBuf::alloc_zeroed(ctx, n_seqs * 64)?;
+
+        // Build `272.8 MiB` Q4_64 draft head when free VRAM still leaves >= 900 MiB headroom
+        // (or unconditionally when target `lm_head` is BF16, since `q8row_head` requires Q8).
+        let (free_now, _) = ctx.mem_info()?;
+        let _ = free_before;
+        let build_q4 = match target_head {
+            Q4TargetHeadRef::Bf16 { .. } => true,
+            Q4TargetHeadRef::Q8Row { .. } => free_now >= (1200usize << 20),
+        };
+        let head_q4 = if build_q4 {
+            Some(Self::build_head_q4(ctx, &fns, target_head)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            ctx: Arc::clone(ctx),
+            fns,
+            pdl: ctx.api.cuLaunchKernelEx.is_some(),
+            layers,
+            wqkv_all,
+            mask_ready: false,
+            k_norm_all,
+            k_ring_all,
+            v_ring_all,
+            kv_bf16,
+            seq_state: vec![(0, 0); n_seqs],
+            cur: 0,
+            head_q4,
+            fc,
+            hidden_norm,
+            norm,
+            sel_h,
+            pred,
+            succ,
+            inv_freq,
+            scr,
+            taps_buf,
+            tap_cap,
+            tap_mode: 0, // `site * 10 + repr`: `0` = post-L19/23/27/31/35 `attn_hc` mixed input (`x_mixed`)
+            pinned_out,
+            ctx_end: 0,
+            lo: 0,
+            tau: 0.0, // `B = 8` verify costs identical dense bandwidth to `B = 2..7` (`ceil(B/8) == 1`)!
+            gate: AdaptiveProseGate::new(),
+            curvek: crate::spec_curvek::CurveKController::for_qwen4_dflash2(n_seqs, false),
+            use_curvek: false,
+            fixed_k: false,
+        })
+    }
+
+    fn build_head_q4(
+        ctx: &Arc<CudaContextHandle>,
+        fns: &Q4Df2Kernels,
+        target_head: Q4TargetHeadRef,
+    ) -> Result<(DeviceBuf, DeviceBuf), String> {
+        let rows16 = Q4_DF2_VOCAB.div_ceil(16) * 16;
+        let codes = DeviceBuf::alloc_zeroed(ctx, rows16 * Q4_DF2_D / 2)?;
+        let scales = DeviceBuf::alloc_zeroed(ctx, rows16 * (Q4_DF2_D / 64) * 4)?;
+        let mut c_i32 = Q4_DF2_D as i32;
+        let mut pc = codes.ptr;
+        let mut ps = scales.ptr;
+        match target_head {
+            Q4TargetHeadRef::Bf16 { ptr } => {
+                let mut pw = ptr;
+                let mut a = args![pw, pc, ps, c_i32];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            fns.bf16_to_q4,
+                            Q4_DF2_VOCAB as u32,
+                            (Q4_DF2_D / 64) as u32,
+                            1,
+                            32,
+                            1,
+                            1,
+                            0,
+                            ctx.compute_stream,
+                            a.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "q4_df2_bf16_to_q4",
+                    )?;
+                }
+            }
+            Q4TargetHeadRef::Q8Row {
+                data,
+                scales: row_sc,
+            } => {
+                let mut pw = data;
+                let mut prs = row_sc;
+                let mut a = args![pw, prs, pc, ps, c_i32];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            fns.q8row_to_q4,
+                            Q4_DF2_VOCAB as u32,
+                            (Q4_DF2_D / 64) as u32,
+                            1,
+                            32,
+                            1,
+                            1,
+                            0,
+                            ctx.compute_stream,
+                            a.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "q4_df2_q8row_to_q4",
+                    )?;
+                }
+            }
+        }
+        ctx.sync_compute()?;
+        Ok((codes, scales))
+    }
+
+    fn weight_bf16(
+        ctx: &Arc<CudaContextHandle>,
+        st: &MappedSafeTensors,
+        use_q4: bool,
+        names: &[&str],
+        rows_per: &[usize],
+        cols: usize,
+    ) -> Result<Df2Weight, String> {
+        let total_rows: usize = rows_per.iter().sum();
+        if !use_q4 {
+            return Ok(Df2Weight::Q8(
+                q8(ctx, st, names, rows_per, cols)?,
+                total_rows,
+            ));
+        }
+        let mut codes = Vec::with_capacity(total_rows * cols / 2);
+        let mut scales = Vec::with_capacity(total_rows * (cols / 64) * 4);
+        for (name, &r_cnt) in names.iter().zip(rows_per) {
+            let src = st.require(name, "BF16", &[r_cnt, cols]).as_u16_slice();
+            for row in src.chunks_exact(cols) {
+                for grp in row.as_chunks::<64>().0 {
+                    let mut vals = [0.0f32; 64];
+                    let mut amax = 0.0f32;
+                    for (i, &u) in grp.iter().enumerate() {
+                        let v = bf16_to_f32(u);
+                        vals[i] = v;
+                        amax = amax.max(v.abs());
+                    }
+                    let sc = amax * (1.0 / 7.0);
+                    let inv = if amax > 0.0 { 7.0 / amax } else { 0.0 };
+                    scales.extend_from_slice(&sc.to_le_bytes());
+                    for w8 in vals.as_chunks::<8>().0 {
+                        for b in 0..4 {
+                            let n0 =
+                                ((w8[b] * inv).round_ties_even() as i8).clamp(-7, 7) as u8 & 0x0F;
+                            let n1 = ((w8[b + 4] * inv).round_ties_even() as i8).clamp(-7, 7) as u8
+                                & 0x0F;
+                            codes.push(n0 | (n1 << 4));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Df2Weight::Q4(Q4Mat {
+            codes: DeviceBuf::from_host_bytes(ctx, &codes)?,
+            scales: DeviceBuf::from_host_bytes(ctx, &scales)?,
+            rows: total_rows,
+            cols,
+        }))
+    }
+
+    pub fn reset(&mut self) {
+        self.ctx_end = 0;
+        self.lo = 0;
+        self.gate.reset();
+        self.curvek.reset();
+        for slot in &mut self.seq_state {
+            *slot = (0, 0);
+        }
+    }
+
+    pub fn reset_cur_seq(&mut self) {
+        self.ctx_end = 0;
+        self.lo = 0;
+        self.seq_state[self.cur] = (0, 0);
+        if self.cur < self.curvek.slots.len() {
+            self.curvek.slots[self.cur].reset();
+        }
+    }
+
+    pub fn select_seq(&mut self, seq: usize) -> Result<(), String> {
+        if seq >= self.seq_state.len() {
+            return Err(format!(
+                "Qwen4 DFlash2 sequence {seq} >= {}",
+                self.seq_state.len()
+            ));
+        }
+        self.seq_state[self.cur] = (self.ctx_end, self.lo);
+        (self.ctx_end, self.lo) = self.seq_state[seq];
+        self.cur = seq;
+        Ok(())
+    }
+
+    fn ring_layer(&self, li: usize) -> u64 {
+        let elem_bytes = if self.kv_bf16 { 2 } else { 4 };
+        ((self.cur * Q4_DF2_LAYERS + li) * Q4_DF2_RING * Q4_DF2_KV * elem_bytes) as u64
+    }
+
+    fn launch(
+        &self,
+        stream: CUstream,
+        func: CUfunction,
+        grid: (u32, u32, u32),
+        block: u32,
+        params: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        if self.pdl {
+            return launch_pdl_3d(&self.ctx, stream, func, grid, block, 0, params);
+        }
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuLaunchKernel)(
+                    func,
+                    grid.0,
+                    grid.1,
+                    grid.2,
+                    block,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "qwen4_dflash2 cuLaunchKernel",
+            )
+        }
+    }
+
+    /// Extracts `rows` `[2048]` representations into `taps_buf[tap_idx, dst_row0 .. dst_row0 + rows]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tap(
+        &self,
+        tap_idx: usize,
+        hc_post: CUdeviceptr,
+        hc_normed: CUdeviceptr,
+        x_mixed: CUdeviceptr,
+        src_row0: usize,
+        dst_row0: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        if rows == 0 || tap_idx >= Q4_DF2_TAPS || dst_row0 + rows > self.tap_cap {
+            return Ok(());
+        }
+        let mut hc = hc_post;
+        let mut hn = hc_normed;
+        let mut xm = x_mixed;
+        let mut dst =
+            self.taps_buf.ptr + ((tap_idx * self.tap_cap + dst_row0) * Q4_DF2_D * 4) as u64;
+        let mut sr0 = src_row0 as i32;
+        let mut rm = self.tap_mode.rem_euclid(10);
+        let mut a = args![hc, hn, xm, dst, sr0, rm];
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuLaunchKernel)(
+                    self.fns.tap_extract,
+                    (Q4_DF2_D / 256) as u32,
+                    rows as u32,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.ctx.compute_stream,
+                    a.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "q4_df2_tap_extract",
+            )
+        }
+    }
+
+    /// Conditionally captures tap representation for layer `l` (`0..40`) at `attn_hc` (`is_mlp_hc=false`)
+    /// or `mlp_hc` (`is_mlp_hc=true`) according to `site = self.tap_mode / 10`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn maybe_record_layer_tap(
+        &self,
+        l: usize,
+        is_mlp_hc: bool,
+        hc_post: CUdeviceptr,
+        hc_normed: CUdeviceptr,
+        x_mixed: CUdeviceptr,
+        src_row0: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        let site = self.tap_mode.div_euclid(10);
+        let tap_idx = match (site, is_mlp_hc) {
+            (0, false) if matches!(l, 20 | 24 | 28 | 32 | 36) => Some((l / 4) - 5),
+            (1, false) if matches!(l, 19 | 23 | 27 | 31 | 35) => Some((l - 19) / 4),
+            (2, true) if matches!(l, 19 | 23 | 27 | 31 | 35) => Some((l - 19) / 4),
+            (3, true) if matches!(l, 20 | 24 | 28 | 32 | 36) => Some((l / 4) - 5),
+            _ => None,
+        };
+        if let Some(ti) = tap_idx {
+            self.record_tap(ti, hc_post, hc_normed, x_mixed, src_row0, 0, rows)?;
+        }
+        Ok(())
+    }
+
+    /// Advances `ctx_end` by `skipped` positions that fall outside the trailing `2048`-token window.
+    pub fn skip_prefix_positions(&mut self, skipped: usize) {
+        if skipped > 0 {
+            self.ctx_end += skipped;
+            self.lo = self.ctx_end;
+        }
+    }
+
+    /// Commits `n_toks` (`<= tap_cap`) captured rows in `self.taps_buf[0..5, 0..n_toks]` into the
+    /// 5-layer DFlash2 sliding-window KV cache at `self.ctx_end .. self.ctx_end + n_toks`.
+    pub fn commit_taps(&mut self, n_toks: usize) -> Result<(), String> {
+        self.commit_tap_range(0, n_toks)
+    }
+
+    /// Commits `n_toks` captured rows starting at `row_start` in `self.taps_buf` into `self.cur`'s KV ring.
+    pub fn commit_tap_range(&mut self, row_start: usize, n_toks: usize) -> Result<(), String> {
+        if n_toks == 0 {
+            return Ok(());
+        }
+        let stream = self.ctx.compute_stream;
+        let skip = n_toks.saturating_sub(Q4_DF2_WINDOW);
+        let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
+        let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV;
+        let mut r0 = skip;
+        while r0 < n_toks {
+            let m = (n_toks - r0).min(Q4_DF2_BLOCK);
+            {
+                let (mut pt, mut ts, mut row0, mut pq, mut ps) = (
+                    self.taps_buf.ptr,
+                    (self.tap_cap * Q4_DF2_D) as i64,
+                    (row_start + r0) as i32,
+                    self.scr.xq.ptr,
+                    self.scr.xs.ptr,
+                );
+                let mut a = args![pt, ts, row0, pq, ps];
+                let grid = ((Q4_DF2_TAPS * Q4_DF2_D / 512) as u32, m as u32, 1);
+                self.launch(stream, self.fns.tap_quant, grid, 256, &mut a)?;
+            }
+            self.gemm_sk(
+                stream,
+                Q8View::of(&self.fc, Q4_DF2_D),
+                SK_FC,
+                self.scr.skp.ptr,
+            )?;
+            self.rmsnorm_quant(
+                stream,
+                self.scr.skp.ptr,
+                SK_FC,
+                Q4_DF2_BLOCK * Q4_DF2_D,
+                &self.hidden_norm,
+                m,
+            )?;
+            self.gemm_sk_rows(
+                stream,
+                wqkv,
+                kv_rows,
+                SK_QKV,
+                self.scr.skp.ptr,
+                (2 * Q4_DF2_KV, Q4_DF2_QKV, Q4_DF2_Q),
+            )?;
+            self.qk_prep(
+                stream,
+                0,
+                Q4_DF2_LAYERS,
+                false,
+                kv_rows,
+                0,
+                2 * Q4_DF2_KV,
+                self.ctx_end + r0,
+                m,
+            )?;
+            r0 += m;
+        }
+        if skip > 0 {
+            self.lo = self.ctx_end + skip;
+        }
+        self.ctx_end += n_toks;
+        self.lo = self
+            .lo
+            .max(self.ctx_end.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_sk_rows(
+        &self,
+        stream: CUstream,
+        w: Q8View,
+        rows: usize,
+        slices: usize,
+        out: CUdeviceptr,
+        seg: (usize, usize, usize),
+    ) -> Result<(), String> {
+        let slice16 = w.cols / 16 / slices;
+        debug_assert!(
+            slice16 <= 128 && slice16.is_multiple_of(4) && slice16 * slices * 16 == w.cols
+        );
+        let (mut pw, mut pws, mut px, mut pxs, mut pp) =
+            (w.codes, w.scales, self.scr.xq.ptr, self.scr.xs.ptr, out);
+        let (mut r, mut c, mut sl) = (rows as i32, w.cols as i32, slice16 as i32);
+        let (mut sg, mut sst, mut so) = (seg.0 as i32, seg.1 as i32, seg.2 as i32);
+        let mut a = args![pw, pws, px, pxs, pp, r, c, sl, sg, sst, so];
+        let grid = ((rows / 16) as u32, slices as u32, 1);
+        self.launch(stream, self.fns.gemm_sk, grid, 256, &mut a)
+    }
+
+    fn gemm_sk(
+        &self,
+        stream: CUstream,
+        w: Q8View,
+        slices: usize,
+        out: CUdeviceptr,
+    ) -> Result<(), String> {
+        self.gemm_sk_rows(stream, w, w.rows, slices, out, (w.rows, 0, 0))
+    }
+
+    fn gemm_sk_w(
+        &self,
+        stream: CUstream,
+        w: &Df2Weight,
+        slices: usize,
+        out: CUdeviceptr,
+    ) -> Result<(), String> {
+        match w {
+            Df2Weight::Q8(m, rows) => self.gemm_sk(stream, Q8View::of(m, *rows), slices, out),
+            Df2Weight::Q4(m) => {
+                let slice32 = m.cols / 32 / slices;
+                debug_assert!(
+                    slice32 <= 64 && slice32.is_multiple_of(2) && slice32 * slices * 32 == m.cols
+                );
+                let (mut pw, mut pws, mut px, mut pxs, mut pp) = (
+                    m.codes.ptr,
+                    m.scales.ptr,
+                    self.scr.xq.ptr,
+                    self.scr.xs.ptr,
+                    out,
+                );
+                let (mut r, mut c, mut sl) = (m.rows as i32, m.cols as i32, slice32 as i32);
+                let mut a = args![pw, pws, px, pxs, pp, r, c, sl];
+                let grid = ((m.rows / 16) as u32, slices as u32, 1);
+                self.launch(stream, self.fns.gemm_sk_q4, grid, 256, &mut a)
+            }
+        }
+    }
+
+    fn rmsnorm_quant(
+        &self,
+        stream: CUstream,
+        x: CUdeviceptr,
+        nsplit: usize,
+        split_stride: usize,
+        w: &DeviceBuf,
+        rows: usize,
+    ) -> Result<(), String> {
+        let (mut px, mut ns, mut ss, mut pw, mut pq, mut ps) = (
+            x,
+            nsplit as i32,
+            split_stride as i64,
+            w.ptr,
+            self.scr.xq.ptr,
+            self.scr.xs.ptr,
+        );
+        let mut a = args![px, ns, ss, pw, pq, ps];
+        self.launch(
+            stream,
+            self.fns.rmsnorm_quant,
+            (rows as u32, 1, 1),
+            256,
+            &mut a,
+        )
+    }
+
+    fn norm_dyn(&self, stream: CUstream, nw: &DeviceBuf, conv: &PlanarQ8Gpu) -> Result<(), String> {
+        let s = &self.scr;
+        let (mut px, mut pn, mut pxn, mut pq, mut ps) =
+            (s.x.ptr, nw.ptr, s.xn.ptr, s.xq.ptr, s.xs.ptr);
+        let mut a = args![px, pn, pxn, pq, ps];
+        let grid = ((Q4_DF2_BLOCK * Q4_DF2_D / 512) as u32, 1, 1);
+        self.launch(stream, self.fns.norm_quant8, grid, 256, &mut a)?;
+        self.gemm_sk(stream, Q8View::of(conv, Q4_DF2_DYN), SK_CONV, s.dynp.ptr)
+    }
+
+    fn conv2_quant(&self, stream: CUstream, base: &DeviceBuf) -> Result<(), String> {
+        let s = &self.scr;
+        let (mut pz, mut pd, mut nd, mut pb, mut pq, mut ps) = (
+            s.xn.ptr,
+            s.dynp.ptr,
+            SK_CONV as i32,
+            base.ptr,
+            s.xq.ptr,
+            s.xs.ptr,
+        );
+        let mut a = args![pz, pd, nd, pb, pq, ps];
+        self.launch(
+            stream,
+            self.fns.conv2_quant,
+            ((Q4_DF2_BLOCK * Q4_DF2_D / 512) as u32, 1, 1),
+            256,
+            &mut a,
+        )
+    }
+
+    fn conv2_post(&self, stream: CUstream, nsplit: usize, base: &DeviceBuf) -> Result<(), String> {
+        let s = &self.scr;
+        let (mut pz, mut ns, mut pd, mut nd, mut pb, mut px) = (
+            s.skp.ptr,
+            nsplit as i32,
+            s.dynp.ptr,
+            SK_CONV as i32,
+            base.ptr,
+            s.x.ptr,
+        );
+        let mut a = args![pz, ns, pd, nd, pb, px];
+        self.launch(
+            stream,
+            self.fns.conv2_post,
+            ((Q4_DF2_D / 256) as u32, Q4_DF2_BLOCK as u32, 1),
+            256,
+            &mut a,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qk_prep(
+        &self,
+        stream: CUstream,
+        li: usize,
+        layers: usize,
+        with_q: bool,
+        row_stride: usize,
+        k_col: usize,
+        layer_cols: usize,
+        pos0: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        let mut pqkv = self.scr.skp.ptr;
+        let (mut ns, mut ss, mut rs) = (
+            SK_QKV as i32,
+            (Q4_DF2_BLOCK * row_stride) as i32,
+            row_stride as i32,
+        );
+        let (mut kc, mut lc) = (k_col as i32, layer_cols as i32);
+        let mut pq = self.scr.q.ptr;
+        let mut pqn = self.layers[li].q_norm.ptr;
+        let mut pkn = self.k_norm_all.ptr + (li * 256) as u64;
+        let mut pf = self.inv_freq.ptr;
+        let (mut p0, mut cap, mut rl) = (
+            pos0 as i32,
+            Q4_DF2_RING as i32,
+            (Q4_DF2_RING * Q4_DF2_KV) as i64,
+        );
+        let mut kr = self.k_ring_all.ptr + self.ring_layer(li);
+        let mut vr = self.v_ring_all.ptr + self.ring_layer(li);
+        let mut kb = self.kv_bf16 as i32;
+        let mut a = args![pqkv, ns, ss, rs, kc, lc, pq, pqn, pkn, pf, p0, cap, rl, kr, vr, kb];
+        let gx = if with_q { 18 } else { 2 };
+        self.launch(
+            stream,
+            self.fns.qk_prep,
+            (gx, rows as u32, layers as u32),
+            128,
+            &mut a,
+        )
+    }
+
+    /// Runs a single parallel 8-token DFlash2 block-diffusion draft step and returns up to `max_k`
+    /// (`<= 7`) candidate token IDs whose cumulative calibrated confidence exceeds `self.tau`.
+    pub fn draft_tokens(
+        &mut self,
+        embed_ptr: CUdeviceptr,
+        target_head: Q4TargetHeadRef,
+        next_tok: u32,
+        max_k: usize,
+    ) -> Result<Vec<u32>, String> {
+        let n = max_k.min(Q4_DF2_BLOCK - 1);
+        if n == 0 || self.ctx_end == 0 {
+            return Ok(Vec::new());
+        }
+        let stream = self.ctx.compute_stream;
+        let pos = self.ctx_end;
+        let s = &self.scr;
+        {
+            let (mut pe, mut an, mut mt, mut uc, mut pm, mut px) = (
+                embed_ptr,
+                next_tok as i32,
+                Q4_DF2_MASK_TOKEN,
+                self.mask_ready as i32,
+                s.mask_row.ptr,
+                s.x.ptr,
+            );
+            let mut a = args![pe, an, mt, uc, pm, px];
+            self.launch(
+                stream,
+                self.fns.block_init,
+                (Q4_DF2_BLOCK as u32, 1, 1),
+                256,
+                &mut a,
+            )?;
+        }
+        let lo = self.lo.max((pos + 1).saturating_sub(Q4_DF2_WINDOW));
+        let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
+        for li in 0..Q4_DF2_LAYERS {
+            let l = &self.layers[li];
+            self.norm_dyn(stream, &l.attn_norm, &l.conv_a)?;
+            self.conv2_quant(stream, &l.base_a)?;
+            let qkv = wqkv.rows(li * Q4_DF2_QKV, Q4_DF2_QKV);
+            self.gemm_sk(stream, qkv, SK_QKV, s.skp.ptr)?;
+            self.qk_prep(
+                stream,
+                li,
+                1,
+                true,
+                Q4_DF2_QKV,
+                Q4_DF2_Q,
+                0,
+                pos,
+                Q4_DF2_BLOCK,
+            )?;
+            {
+                let mut pq = s.q.ptr;
+                let mut kr = self.k_ring_all.ptr + self.ring_layer(li);
+                let mut vr = self.v_ring_all.ptr + self.ring_layer(li);
+                let hi = pos + Q4_DF2_BLOCK;
+                let (mut plo, mut phi, mut cap) = (lo as i32, hi as i32, Q4_DF2_RING as i32);
+                let (mut pxq, mut pxs, mut kb) = (s.xq.ptr, s.xs.ptr, self.kv_bf16 as i32);
+                if hi.saturating_sub(lo) >= 64 {
+                    let mut psp = s.attn_split.ptr;
+                    let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp];
+                    self.launch(stream, self.fns.attn_gqa8x8_split, (2, 16, 2), 512, &mut a1)?;
+                    let mut a2 = args![psp, pxq, pxs];
+                    self.launch(
+                        stream,
+                        self.fns.attn_gqa8x8_merge,
+                        (16, Q4_DF2_BLOCK as u32, 1),
+                        128,
+                        &mut a2,
+                    )?;
+                } else {
+                    let mut a = args![pq, kr, vr, plo, phi, cap, pxq, pxs, kb];
+                    self.launch(
+                        stream,
+                        self.fns.attn_q8,
+                        (16, Q4_DF2_BLOCK as u32, 1),
+                        512,
+                        &mut a,
+                    )?;
+                }
+            }
+            self.gemm_sk_w(stream, &l.wo, SK_WO, s.skp.ptr)?;
+            self.conv2_post(stream, SK_WO, &l.base_a)?;
+
+            self.norm_dyn(stream, &l.post_norm, &l.conv_f)?;
+            self.conv2_quant(stream, &l.base_f)?;
+            self.gemm_sk_w(stream, &l.gu, SK_GU, s.skp.ptr)?;
+            {
+                let (mut pg, mut ns, mut ff, mut pq, mut ps) = (
+                    s.skp.ptr,
+                    SK_GU as i32,
+                    Q4_DF2_FF as i32,
+                    s.xq.ptr,
+                    s.xs.ptr,
+                );
+                let mut a = args![pg, ns, ff, pq, ps];
+                let grid = ((Q4_DF2_BLOCK * Q4_DF2_FF / 512) as u32, 1, 1);
+                self.launch(stream, self.fns.silu_quant, grid, 256, &mut a)?;
+            }
+            self.gemm_sk_w(stream, &l.down, SK_DOWN, s.skp.ptr)?;
+            self.conv2_post(stream, SK_DOWN, &l.base_f)?;
+        }
+
+        // Draft head over positions 1..=n
+        self.rmsnorm_quant(stream, s.x.ptr + (Q4_DF2_D * 4) as u64, 1, 0, &self.norm, n)?;
+        if let Some((codes, scales)) = &self.head_q4 {
+            let (mut pw, mut ps, mut px, mut pxs, mut py) =
+                (codes.ptr, scales.ptr, s.xq.ptr, s.xs.ptr, s.logits.ptr);
+            let (mut r, mut b, mut ys) = (Q4_DF2_VOCAB as i32, n as i32, Q4_DF2_VOCAB as i32);
+            let mut a = args![pw, ps, px, pxs, py, r, b, ys];
+            let grid = (Q4_DF2_VOCAB.div_ceil(16).min(HEAD_Q4_BLOCKS) as u32, 1, 1);
+            self.launch(stream, self.fns.q4_head, grid, 256, &mut a)?;
+        } else if let Q4TargetHeadRef::Q8Row { data, scales } = target_head {
+            let (mut pw, mut prs, mut px, mut pxs, mut py) =
+                (data, scales, s.xq.ptr, s.xs.ptr, s.logits.ptr);
+            let (mut r, mut b, mut ys) = (Q4_DF2_VOCAB as i32, n as i32, Q4_DF2_VOCAB as i32);
+            let mut a = args![pw, prs, px, pxs, py, r, b, ys];
+            let grid = (Q4_DF2_VOCAB.div_ceil(16).min(HEAD_Q4_BLOCKS) as u32, 1, 1);
+            self.launch(stream, self.fns.q8row_head, grid, 256, &mut a)?;
+        } else {
+            return Err("Qwen4 DFlash2 missing Q4 head for BF16 target head".into());
+        }
+
+        self.gemm_sk(
+            stream,
+            Q8View::of(&self.sel_h, Q4_DF2_RANK),
+            SK_SEL,
+            s.g.ptr,
+        )?;
+        {
+            let (mut pl, mut v, mut cap, mut pp) = (
+                s.logits.ptr,
+                Q4_DF2_VOCAB as i32,
+                Q4_DF2_SOFTCAP,
+                s.part.ptr,
+            );
+            let mut a = args![pl, v, cap, pp];
+            let grid = (n as u32, Q4_DF2_CHUNKS as u32, 1);
+            self.launch(stream, self.fns.top16_part, grid, 256, &mut a)?;
+            let (mut pp, mut pc, mut pt) = (s.part.ptr, s.cand.ptr, s.tail.ptr);
+            let mut a = args![pp, pc, pt];
+            self.launch(stream, self.fns.top16_merge, (n as u32, 1, 1), 32, &mut a)?;
+        }
+        let slot_off = (self.cur * 64) as u64;
+        {
+            let (mut an, mut pc, mut pt, mut pg) =
+                (next_tok as i32, s.cand.ptr, s.tail.ptr, s.g.ptr);
+            let (mut gs, mut gss) = (SK_SEL as i32, (Q4_DF2_BLOCK * Q4_DF2_RANK) as i32);
+            let (mut pp, mut ps, mut nn, mut cap) =
+                (self.pred.ptr, self.succ.ptr, n as i32, Q4_DF2_SOFTCAP);
+            let (mut pi, mut pcf) = (
+                self.pinned_out.dev_ptr + slot_off,
+                self.pinned_out.dev_ptr + slot_off + 32,
+            );
+            let mut a = args![an, pc, pt, pg, gs, gss, pp, ps, nn, cap, pi, pcf];
+            self.launch(stream, self.fns.select, (1, 1, 1), 512, &mut a)?;
+        }
+        self.mask_ready = true;
+        self.ctx.sync_stream(stream)?;
+
+        let mut out = Vec::with_capacity(n);
+        let mut cum = 1.0f32;
+        unsafe {
+            let base = self.pinned_out.host_ptr.add(self.cur * 64);
+            let ids_ptr = base.cast::<i32>();
+            let conf_ptr = base.add(32).cast::<f32>();
+            for i in 0..n {
+                let id = core::ptr::read_volatile(ids_ptr.add(i));
+                let cf = core::ptr::read_volatile(conf_ptr.add(i));
+                cum *= cf;
+                if cum < self.tau || !(0..Q4_DF2_VOCAB as i32).contains(&id) {
+                    break;
+                }
+                out.push(id as u32);
+            }
+        }
+        Ok(out)
+    }
+}

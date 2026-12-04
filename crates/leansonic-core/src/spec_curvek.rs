@@ -1,0 +1,499 @@
+//! CurveK (`arXiv:2612.05252`): Zero-Training Throughput-Curve Estimation for Batched
+//! Speculative Decoding (`#496` / `v2.6.0`).
+//!
+//! Clean-room inference-time controller implementing position-specific conditional survival
+//! curve estimation and discrete CUDA-Graph-compatible `k*` throughput maximization across
+//! `MTP`, `DFlash2`, `SuffixDrafter`, and `Cascade2D`:
+//! - Estimates per-position survival probabilities `P_hat(accept >= j)` (`j in 1..=K_max`)
+//!   online from verifier accepted-token depths via monotone-clamped EMA.
+//! - Evaluates expected batch emission `E[emit(B, k)] = B + sum_{s} sum_{j=1..k} P_hat_s(>= j)`
+//!   against Blackwell roofline + online EMA step time `T_step(B, k) = T_draft(B, k) + T_verify(B, k)`.
+//! - Selects `k* = argmax_{k in valid_buckets} E[emit(B, k)] / T_step(B, k)` in `O(K_max)` CPU time,
+//!   preserving `0-ULP` greedy output invariance (`SpecVerify.lean` / `FeatureZeroUlpContract.lean`).
+//!
+//! Clean-room attribution (`CREDITS.md`):
+//! - Guanghui Wang, Ting Ma, Zhiyong Yang, Zitai Wang, Meizhen Liu, Jinfeng Li et al.,
+//!   *"CurveK: Throughput-Curve Estimation for Batched Speculative Decoding"*, `arXiv:2612.05252`
+//!   (2026). Zero external code copied; zero external crates added.
+
+pub const CURVEK_MAX_K: usize = 16;
+pub const CURVEK_DEFAULT_BUCKETS: &[usize] = &[0, 1, 2, 4, 8];
+pub const CURVEK_DFLASH2_BUCKETS: &[usize] = &[0, 1, 2, 4, 7];
+
+/// Per-slot position-specific acceptance survival curve `P_hat(accept >= j)` for `j = 1..=16`.
+#[derive(Clone, Debug)]
+pub struct CurveKSlotCurve {
+    /// `survival[j - 1]` stores `P_hat(accept >= j)` in `[0.0, 1.0]`, monotone non-increasing in `j`.
+    pub survival: [f64; CURVEK_MAX_K],
+    pub observations: u64,
+}
+
+impl Default for CurveKSlotCurve {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CurveKSlotCurve {
+    pub fn new() -> Self {
+        let mut survival = [0.0f64; CURVEK_MAX_K];
+        let mut p = 1.0f64;
+        for slot in &mut survival {
+            p *= 0.85;
+            *slot = p;
+        }
+        Self {
+            survival,
+            observations: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Updates `P_hat(accept >= j)` for tested positions `1..=drafted` from verifier `accepted` depth.
+    #[inline]
+    pub fn observe(&mut self, drafted: usize, accepted: usize, alpha: f64) {
+        let d = drafted.min(CURVEK_MAX_K);
+        if d == 0 {
+            return;
+        }
+        let acc = accepted.min(d);
+        let a = alpha.clamp(0.02, 0.80);
+        self.observations += 1;
+        for j in 1..=d {
+            let indicator = if acc >= j { 1.0 } else { 0.0 };
+            self.survival[j - 1] = (1.0 - a) * self.survival[j - 1] + a * indicator;
+        }
+        // Enforce probability monotonicity `P(accept >= j) <= P(accept >= j - 1)`.
+        for j in 1..CURVEK_MAX_K {
+            if self.survival[j] > self.survival[j - 1] {
+                self.survival[j] = self.survival[j - 1];
+            }
+        }
+        // Right-censored conditional tail extrapolation (`arXiv:2612.05252`): when `d < CURVEK_MAX_K`
+        // and survival at depth `d` remains positive, extrapolate conditional survival rate into
+        // untested positions `d + 1 ..= CURVEK_MAX_K` so `k*` can climb `2 -> 4 -> 7/8`.
+        if d < CURVEK_MAX_K && (acc == d || self.survival[d - 1] > 0.40) {
+            let tail_p = self.survival[d - 1].clamp(0.05, 0.96);
+            let step_rate = tail_p.powf(1.0 / (d as f64));
+            let blend = if acc == d { 0.55 } else { 0.35 };
+            let mut prev = tail_p;
+            for j in (d + 1)..=CURVEK_MAX_K {
+                prev *= step_rate;
+                if prev > self.survival[j - 1] {
+                    self.survival[j - 1] = (1.0 - blend) * self.survival[j - 1] + blend * prev;
+                }
+            }
+        }
+    }
+
+    /// Expected emitted tokens `1 + sum_{j=1..k} P_hat(accept >= j)` for draft length `k`.
+    #[inline]
+    pub fn expected_emitted(&self, k: usize) -> f64 {
+        let kk = k.min(CURVEK_MAX_K);
+        let mut s = 1.0f64;
+        for j in 0..kk {
+            s += self.survival[j];
+        }
+        s
+    }
+}
+
+/// Hardware-aware Blackwell (`sm_120`) + online-EMA step-latency model `T_step(B, k)` (in ms).
+#[derive(Clone, Debug)]
+pub struct CurveKCostModel {
+    pub num_experts: usize,
+    pub top_k: usize,
+    /// Single-token (`B=1, k=0`) base step latency in ms (`~6.2 ms` Qwen4 FP8, `~1.4 ms` Inkling-2).
+    pub solo_verify_ms: f64,
+    /// Drafter latency for `k > 0` (block-parallel for DFlash2, linear in `k` for MTP).
+    pub draft_base_ms: f64,
+    pub draft_per_tok_ms: f64,
+    /// Whether the drafter batches across `B` active slots in a single pass (`MTP`/`DSpark`).
+    pub batched_drafter: bool,
+    /// Fraction of `(B=1, k=0)` step latency attributable to routed MoE reads (`~0.17` resident, `~0.68` spilled).
+    pub moe_solo_frac: f64,
+    /// Online EMA of measured `T_step(B, k)` indexed by `(k <= 16)` for the most recent `B`.
+    measured_ms: [f64; CURVEK_MAX_K + 1],
+    measured_b: usize,
+}
+
+impl CurveKCostModel {
+    /// Default cost profile for `Qwen4-35B-A3B` + parallel `DFlash2` (`B = 8` block diffusion).
+    pub fn qwen4_dflash2(spilled: bool) -> Self {
+        Self {
+            num_experts: 256,
+            top_k: 8,
+            solo_verify_ms: if spilled { 14.5 } else { 6.2 },
+            draft_base_ms: 1.00,
+            draft_per_tok_ms: 0.01,
+            batched_drafter: false,
+            moe_solo_frac: if spilled { 0.68 } else { 0.14 },
+            measured_ms: [0.0; CURVEK_MAX_K + 1],
+            measured_b: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.measured_ms = [0.0; CURVEK_MAX_K + 1];
+        self.measured_b = 0;
+    }
+
+    /// Default cost profile for autoregressive `MTP` / `DSpark` (`Inkling-2-Mini` / `Qwen3.8` / `Qwen4`).
+    pub fn autoregressive_mtp(num_experts: usize, solo_verify_ms: f64, spilled: bool) -> Self {
+        Self {
+            num_experts: num_experts.max(16),
+            top_k: 8,
+            solo_verify_ms: solo_verify_ms.max(0.25),
+            draft_base_ms: solo_verify_ms * 0.06,
+            draft_per_tok_ms: solo_verify_ms * 0.08,
+            batched_drafter: true,
+            moe_solo_frac: if spilled { 0.70 } else { 0.22 },
+            measured_ms: [0.0; CURVEK_MAX_K + 1],
+            measured_b: 0,
+        }
+    }
+
+    /// Roofline prior `T_step(B, k) = T_draft(B, k) + T_verify(B, k)` in milliseconds.
+    #[inline]
+    pub fn prior_step_ms(&self, b_slots: usize, k: usize) -> f64 {
+        let b = b_slots.max(1) as f64;
+        let m_rows = b * ((1 + k) as f64);
+        let e = self.num_experts as f64;
+        let tk = self.top_k as f64;
+        // MoE Coupon-Collector unique active expert amplification relative to `(B=1, k=0)`:
+        let p_single = tk / e;
+        let unique_frac = 1.0 - (1.0 - p_single).powf(m_rows);
+        let moe_amp = (unique_frac / p_single).max(1.0);
+        // Dense weights are shared across 8-row tiles (`1.0x` at `M <= 8`, linear tile step for `M > 8`):
+        let extra_tiles = ((m_rows - 1.0) / 8.0).floor().max(0.0);
+        let dense_amp = 1.0 + 0.42 * extra_tiles + 0.012 * (m_rows - 1.0);
+        let moe_frac = self.moe_solo_frac.clamp(0.10, 0.85);
+        let dense_frac = 1.0 - moe_frac;
+        let verify_ms = self.solo_verify_ms * (dense_frac * dense_amp + moe_frac * moe_amp);
+        let draft_ms = if k == 0 {
+            0.0
+        } else {
+            let b_scale = if self.batched_drafter {
+                1.0 + 0.12 * (b - 1.0)
+            } else {
+                b
+            };
+            b_scale * (self.draft_base_ms + self.draft_per_tok_ms * (k as f64))
+        };
+        (draft_ms + verify_ms).max(1e-3)
+    }
+
+    /// Estimated `T_step(B, k)` blending the Blackwell roofline prior with online EMA observations.
+    #[inline]
+    pub fn estimate_step_ms(&self, b_slots: usize, k: usize) -> f64 {
+        let kk = k.min(CURVEK_MAX_K);
+        let prior = self.prior_step_ms(b_slots, kk);
+        if self.measured_b == b_slots.max(1) && self.measured_ms[kk] > 0.0 {
+            0.25 * prior + 0.75 * self.measured_ms[kk]
+        } else {
+            prior
+        }
+    }
+
+    #[inline]
+    pub fn observe_step_ms(&mut self, b_slots: usize, k: usize, elapsed_ms: f64) {
+        if elapsed_ms <= 0.0 || !elapsed_ms.is_finite() {
+            return;
+        }
+        let b = b_slots.max(1);
+        let kk = k.min(CURVEK_MAX_K);
+        if self.measured_b != b {
+            self.measured_ms = [0.0; CURVEK_MAX_K + 1];
+            self.measured_b = b;
+        }
+        let clamped = elapsed_ms.min(self.prior_step_ms(b, kk) * 2.2);
+        let cur = self.measured_ms[kk];
+        self.measured_ms[kk] = if cur <= 0.0 {
+            clamped
+        } else {
+            0.80 * cur + 0.20 * clamped
+        };
+    }
+}
+
+/// Unified `CurveK` dynamic draft-length controller (`GlueStage::SpecVerify`, `#496`).
+#[derive(Clone, Debug)]
+pub struct CurveKController {
+    pub slots: Vec<CurveKSlotCurve>,
+    buckets: Vec<usize>,
+    pub cost: CurveKCostModel,
+    pub alpha: f64,
+    pub probe_interval: u32,
+    zero_streak: u32,
+    pub steps: u64,
+    pub bucket_hist: [u64; CURVEK_MAX_K + 1],
+}
+
+impl CurveKController {
+    pub fn new(n_slots: usize, buckets: &[usize], cost: CurveKCostModel) -> Self {
+        let mut clean_buckets: Vec<usize> = buckets
+            .iter()
+            .copied()
+            .filter(|&k| k <= CURVEK_MAX_K)
+            .collect();
+        if !clean_buckets.contains(&0) {
+            clean_buckets.push(0);
+        }
+        clean_buckets.sort_unstable();
+        clean_buckets.dedup();
+        Self {
+            slots: (0..n_slots.max(1))
+                .map(|_| CurveKSlotCurve::new())
+                .collect(),
+            buckets: clean_buckets,
+            cost,
+            alpha: 0.22,
+            probe_interval: 12,
+            zero_streak: 0,
+            steps: 0,
+            bucket_hist: [0; CURVEK_MAX_K + 1],
+        }
+    }
+
+    pub fn for_qwen4_dflash2(n_slots: usize, spilled: bool) -> Self {
+        Self::new(
+            n_slots,
+            CURVEK_DFLASH2_BUCKETS,
+            CurveKCostModel::qwen4_dflash2(spilled),
+        )
+    }
+
+    pub fn for_mtp(n_slots: usize, num_experts: usize, solo_ms: f64, spilled: bool) -> Self {
+        Self::new(
+            n_slots,
+            CURVEK_DEFAULT_BUCKETS,
+            CurveKCostModel::autoregressive_mtp(num_experts, solo_ms, spilled),
+        )
+    }
+
+    pub fn reset(&mut self) {
+        for s in &mut self.slots {
+            s.reset();
+        }
+        self.cost.reset();
+        self.zero_streak = 0;
+        self.steps = 0;
+        self.bucket_hist = [0; CURVEK_MAX_K + 1];
+    }
+
+    pub fn ensure_slots(&mut self, n_slots: usize) {
+        while self.slots.len() < n_slots {
+            self.slots.push(CurveKSlotCurve::new());
+        }
+    }
+
+    /// Discrete CUDA-Graph-compatible candidate buckets clamped to `max_k` (`0` always included).
+    pub fn valid_buckets(&self, max_k: usize) -> Vec<usize> {
+        let cap = max_k.min(CURVEK_MAX_K);
+        let mut out: Vec<usize> = self.buckets.iter().copied().filter(|&b| b <= cap).collect();
+        if !out.contains(&0) {
+            out.insert(0, 0);
+        }
+        if cap > 0 && !out.contains(&cap) {
+            out.push(cap);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Evaluates estimated batch throughput `(tok/s)` for candidate draft length `k` across `active_slots`.
+    #[inline]
+    pub fn estimated_throughput_tok_s(&self, active_slots: &[usize], k: usize) -> f64 {
+        if active_slots.is_empty() {
+            return 0.0;
+        }
+        let kk = k.min(CURVEK_MAX_K);
+        let mut total_emit = 0.0f64;
+        for &s in active_slots {
+            let idx = s.min(self.slots.len() - 1);
+            total_emit += self.slots[idx].expected_emitted(kk);
+        }
+        let t_ms = self.cost.estimate_step_ms(active_slots.len(), kk);
+        (total_emit * 1000.0) / t_ms
+    }
+
+    /// Selects `k* = argmax_{k in valid_buckets(max_k)} Throughput(B, k)` with periodic re-probe.
+    pub fn recommend_k(&mut self, active_slots: &[usize], max_k: usize) -> usize {
+        let cap = max_k.min(CURVEK_MAX_K);
+        if cap == 0 || active_slots.is_empty() {
+            self.bucket_hist[0] += 1;
+            return 0;
+        }
+        self.ensure_slots(active_slots.iter().copied().max().unwrap_or(0) + 1);
+        let cands = self.valid_buckets(cap);
+        let mut best_k = 0usize;
+        let mut best_thr = self.estimated_throughput_tok_s(active_slots, 0);
+        for &k in cands.iter().skip(1) {
+            let thr = self.estimated_throughput_tok_s(active_slots, k);
+            // Require >= 1.5% margin over `k = 0` so borderline prose cleanly picks `k* = 0`.
+            let margin = if best_k == 0 { 1.015 } else { 1.0 };
+            if thr > best_thr * margin {
+                best_thr = thr;
+                best_k = k;
+            }
+        }
+        if best_k == 0 {
+            self.zero_streak += 1;
+            if self.probe_interval > 0 && self.zero_streak >= self.probe_interval {
+                self.zero_streak = 0;
+                // Pick smallest positive probe bucket (`>= 2` if available, else `1`) to re-sample curve
+                best_k = cands
+                    .iter()
+                    .copied()
+                    .find(|&b| b >= 2)
+                    .or_else(|| cands.iter().copied().find(|&b| b >= 1))
+                    .unwrap_or(0);
+            }
+        } else {
+            self.zero_streak = 0;
+        }
+        self.steps += 1;
+        self.bucket_hist[best_k] += 1;
+        best_k
+    }
+
+    /// Convenience single-slot (`C = 1`) selector for `slot`.
+    #[inline]
+    pub fn recommend_slot_k(&mut self, slot: usize, max_k: usize) -> usize {
+        self.recommend_k(&[slot], max_k)
+    }
+
+    /// Updates slot `slot`'s survival curve after verifying `drafted` tokens with `accepted` matches.
+    #[inline]
+    pub fn observe_slot(&mut self, slot: usize, drafted: usize, accepted: usize) {
+        self.ensure_slots(slot + 1);
+        self.slots[slot].observe(drafted, accepted, self.alpha);
+    }
+
+    /// Updates both per-slot survival curves and online step-time EMA after a batched step.
+    pub fn observe_batch_step(
+        &mut self,
+        slot_outcomes: &[(usize, usize, usize)],
+        chosen_k: usize,
+        elapsed_ms: f64,
+    ) {
+        for &(slot, drafted, accepted) in slot_outcomes {
+            self.observe_slot(slot, drafted, accepted);
+        }
+        if !slot_outcomes.is_empty() {
+            self.cost
+                .observe_step_ms(slot_outcomes.len(), chosen_k, elapsed_ms);
+        }
+    }
+
+    /// Formats a compact human-readable summary of selected `k*` bucket counts (`Gate 4` receipt).
+    pub fn format_bucket_summary(&self) -> String {
+        let mut parts = Vec::new();
+        for (k, &cnt) in self.bucket_hist.iter().enumerate() {
+            if cnt > 0 {
+                parts.push(format!("k={k}:{cnt}"));
+            }
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(",")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curvek_selects_max_bucket_on_code_and_zero_on_prose_then_recovers() {
+        let mut ctrl = CurveKController::for_qwen4_dflash2(1, false);
+        // Structured code (`6/7` accepted) -> `k* = 7`
+        for _ in 0..8 {
+            let k = ctrl.recommend_slot_k(0, 7);
+            assert!(ctrl.valid_buckets(7).contains(&k));
+            ctrl.observe_slot(0, k, k.saturating_sub(1));
+        }
+        assert_eq!(ctrl.recommend_slot_k(0, 7), 7);
+
+        // Transition to creative prose (`0/k` accepted) -> drops to `k* = 0`
+        for _ in 0..16 {
+            let k = ctrl.recommend_slot_k(0, 7);
+            assert!(ctrl.valid_buckets(7).contains(&k));
+            if k > 0 {
+                ctrl.observe_slot(0, k, 0);
+            }
+        }
+        assert_eq!(ctrl.recommend_slot_k(0, 7), 0);
+
+        // Periodic probe fires within `probe_interval` steps and full acceptance recovers `k* = 7`
+        let mut probed_k = 0;
+        for _ in 0..15 {
+            let k = ctrl.recommend_slot_k(0, 7);
+            if k > 0 {
+                probed_k = k;
+                ctrl.observe_slot(0, k, k);
+                break;
+            }
+        }
+        assert!(probed_k >= 2, "expected periodic probe, got {probed_k}");
+        for _ in 0..6 {
+            let k = ctrl.recommend_slot_k(0, 7);
+            ctrl.observe_slot(0, k, k);
+        }
+        assert_eq!(ctrl.recommend_slot_k(0, 7), 7);
+    }
+
+    #[test]
+    fn curvek_mixed_batch_adapts_between_solo_and_high_concurrency() {
+        let mut ctrl = CurveKController::for_mtp(16, 128, 1.4, false);
+        // 4-slot mixed batch: 2 code slots (`acc = k`), 1 conversation (`acc = 2`), 1 prose (`acc = 0`)
+        for _ in 0..12 {
+            ctrl.observe_slot(0, 8, 7);
+            ctrl.observe_slot(1, 8, 6);
+            ctrl.observe_slot(2, 8, 2);
+            ctrl.observe_slot(3, 8, 0);
+        }
+        let k_c4 = ctrl.recommend_k(&[0, 1, 2, 3], 8);
+        assert!(
+            ctrl.valid_buckets(8).contains(&k_c4) && (1..=4).contains(&k_c4),
+            "expected intermediate k* in {{1,2,4}} for mixed C=4, got {k_c4}"
+        );
+
+        // At C=16 with mostly low-acceptance slots, CurveK throttles down to `<= k_c4`
+        for s in 4..16 {
+            for _ in 0..10 {
+                ctrl.observe_slot(s, 8, 0);
+            }
+        }
+        let all16: Vec<usize> = (0..16).collect();
+        let k_c16 = ctrl.recommend_k(&all16, 8);
+        assert!(
+            ctrl.valid_buckets(8).contains(&k_c16) && k_c16 <= k_c4,
+            "expected k_c16 ({k_c16}) <= k_c4 ({k_c4})"
+        );
+    }
+
+    #[test]
+    fn curvek_spilled_profile_is_at_most_resident_k() {
+        let mut res = CurveKController::for_qwen4_dflash2(2, false);
+        let mut sp = CurveKController::for_qwen4_dflash2(2, true);
+        for _ in 0..10 {
+            res.observe_slot(0, 7, 2);
+            res.observe_slot(1, 7, 1);
+            sp.observe_slot(0, 7, 2);
+            sp.observe_slot(1, 7, 1);
+        }
+        let k_res = res.recommend_k(&[0, 1], 7);
+        let k_sp = sp.recommend_k(&[0, 1], 7);
+        assert!(
+            k_sp <= k_res,
+            "expected spilled k* ({k_sp}) <= resident k* ({k_res})"
+        );
+    }
+}
