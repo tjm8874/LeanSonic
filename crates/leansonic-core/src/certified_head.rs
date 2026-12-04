@@ -66,9 +66,41 @@ impl CertHeadPolicy {
 }
 
 /// Inlines `include/certified_head_sm120.cuh` for runtime NVRTC compilation.
+const INK2_PART_01_SRC: &str =
+    include_str!("../../../kernels/include/ink2/01_helpers_and_decode.cuh");
+const INK2_PART_02_SRC: &str =
+    include_str!("../../../kernels/include/ink2/02_batch_and_verify.cuh");
+const INK2_PART_03_SRC: &str =
+    include_str!("../../../kernels/include/ink2/03_moe_and_multiseq.cuh");
+const INK2_PART_04_SRC: &str =
+    include_str!("../../../kernels/include/ink2/04_prefill_tc_and_conv.cuh");
+const INK2_PART_05_SRC: &str =
+    include_str!("../../../kernels/include/ink2/05_argmax_cert_and_grammar.cuh");
+
 pub fn inline_cuda(source: &str) -> String {
     let body = CERT_HEAD_CUDA_SRC.replace("#pragma once", "");
-    source.replace("#include \"include/certified_head_sm120.cuh\"", &body)
+    source
+        .replace(
+            "#include \"include/ink2/01_helpers_and_decode.cuh\"",
+            INK2_PART_01_SRC,
+        )
+        .replace(
+            "#include \"include/ink2/02_batch_and_verify.cuh\"",
+            INK2_PART_02_SRC,
+        )
+        .replace(
+            "#include \"include/ink2/03_moe_and_multiseq.cuh\"",
+            INK2_PART_03_SRC,
+        )
+        .replace(
+            "#include \"include/ink2/04_prefill_tc_and_conv.cuh\"",
+            INK2_PART_04_SRC,
+        )
+        .replace(
+            "#include \"include/ink2/05_argmax_cert_and_grammar.cuh\"",
+            INK2_PART_05_SRC,
+        )
+        .replace("#include \"include/certified_head_sm120.cuh\"", &body)
 }
 
 /// Computes exact IEEE-754 power-of-two channel equilibration factors `(d_j, d_j^{-1})`
