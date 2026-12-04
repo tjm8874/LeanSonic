@@ -94,8 +94,8 @@ impl CurveKSlotCurve {
     pub fn expected_emitted(&self, k: usize) -> f64 {
         let kk = k.min(CURVEK_MAX_K);
         let mut s = 1.0f64;
-        for j in 0..kk {
-            s += self.survival[j];
+        for &p in self.survival.iter().take(kk) {
+            s += p;
         }
         s
     }

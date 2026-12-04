@@ -1484,7 +1484,7 @@ impl Qwen4GpuEngine {
                     b_i32,
                     0,
                 )?;
-                for t in 0..b {
+                for (t, ple_snap) in vsnap.ple_snaps.iter().enumerate().take(b) {
                     let mptr = d_metas_base + (t * 8) as u64;
                     let mut hc = pf_hc + (t * Q4_HC_D * 4) as u64;
                     let mut kr = pf_ple_key + (t * Q4_HC_D * 4) as u64;
@@ -1513,7 +1513,7 @@ impl Qwen4GpuEngine {
                         unsafe {
                             check_cu(
                                 (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                                    vsnap.ple_snaps[t].ptr,
+                                    ple_snap.ptr,
                                     ple.conv_hist4.ptr,
                                     ple.conv_hist4.byte_len,
                                     self.ctx.compute_stream,
