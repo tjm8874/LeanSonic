@@ -16,6 +16,7 @@ fn run_qwen4(
     gen: usize,
     max_ctx: usize,
     check: bool,
+    spec: usize,
 ) -> Result<(), String> {
     let seqs = prompts.len();
     if !(1..=4).contains(&seqs) {
@@ -23,8 +24,9 @@ fn run_qwen4(
     }
     let mut eng = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
     eng.init_slots(seqs)?;
+    let has_mtp = if spec > 0 { eng.load_mtp()? } else { false };
 
-    // 1) Optional C=1 solo reference for 0-ULP parity check.
+    // 1) Optional C=1 solo reference for 0-ULP parity check (exercises CUDA Graph decode).
     let mut alone: Vec<Vec<u32>> = Vec::new();
     if check {
         for p in prompts {
@@ -39,7 +41,7 @@ fn run_qwen4(
         }
     }
 
-    // 2) Prefill all C slots (Batched TC Prefill per slot), then run weight-sharing C-slot decode.
+    // 2) Prefill all C slots (Batched TC Prefill per slot), then run batched or spec decode.
     let mut cur: Vec<u32> = Vec::with_capacity(seqs);
     let mut batched: Vec<Vec<u32>> = Vec::with_capacity(seqs);
     let t_pf = Instant::now();
@@ -52,11 +54,51 @@ fn run_qwen4(
     let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
 
     let t0 = Instant::now();
-    for _ in 1..gen {
-        let next = eng.forward_batch_decode(&cur)?;
-        for s in 0..seqs {
-            cur[s] = next[s];
-            batched[s].push(next[s]);
+    let (mut drafted, mut accepted, mut suf_steps, mut mtp_steps) =
+        (0usize, 0usize, 0usize, 0usize);
+    if spec == 0 {
+        for _ in 1..gen {
+            let next = eng.forward_batch_decode(&cur)?;
+            for s in 0..seqs {
+                cur[s] = next[s];
+                batched[s].push(next[s]);
+            }
+        }
+    } else {
+        let mut hists: Vec<Vec<u32>> = prompts.to_vec();
+        loop {
+            let mut any_active = false;
+            for s in 0..seqs {
+                if batched[s].len() >= gen {
+                    continue;
+                }
+                any_active = true;
+                let rem = gen - batched[s].len();
+                let k = spec.min(3).min(rem.saturating_sub(1));
+                let (emitted, d, a, used_suf) = eng.spec_decode_slot(s, &hists[s], cur[s], k)?;
+                drafted += d;
+                accepted += a;
+                if d > 0 {
+                    if used_suf {
+                        suf_steps += 1;
+                    } else {
+                        mtp_steps += 1;
+                    }
+                }
+                hists[s].push(cur[s]);
+                for &et in &emitted {
+                    if batched[s].len() < gen {
+                        batched[s].push(et);
+                        if batched[s].len() < gen {
+                            hists[s].push(et);
+                        }
+                    }
+                }
+                cur[s] = *batched[s].last().unwrap();
+            }
+            if !any_active {
+                break;
+            }
         }
     }
     let dec_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -67,9 +109,20 @@ fn run_qwen4(
         "[Qwen4 Multi-Slot C={seqs}] prefill: {total_pf_toks} tok in {pf_ms:.1} ms ({:.1} tok/s)",
         total_pf_toks as f64 / (pf_ms / 1e3)
     );
-    println!(
-        "[Qwen4 Multi-Slot C={seqs}] batched decode: {total_dec_toks} tok in {dec_ms:.1} ms ({agg_tps:.1} tok/s total, {per_slot_tps:.1} tok/s/slot)"
-    );
+    if spec > 0 {
+        let acc_pct = if drafted > 0 {
+            100.0 * accepted as f64 / drafted as f64
+        } else {
+            0.0
+        };
+        println!(
+            "[Qwen4 Spec K={spec} C={seqs} mtp={has_mtp}] decode: {total_dec_toks} tok in {dec_ms:.1} ms ({agg_tps:.1} tok/s total, {per_slot_tps:.1} tok/s/slot) | accepted {accepted}/{drafted} ({acc_pct:.1}%), suffix_steps={suf_steps}, mtp_steps={mtp_steps}"
+        );
+    } else {
+        println!(
+            "[Qwen4 Multi-Slot C={seqs}] batched decode: {total_dec_toks} tok in {dec_ms:.1} ms ({agg_tps:.1} tok/s total, {per_slot_tps:.1} tok/s/slot)"
+        );
+    }
 
     let mut ok = true;
     for s in (0..seqs).filter(|_| check) {
@@ -149,7 +202,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .unwrap_or(8192)
         .max(base.len() + gen + 64);
     if is_qwen4_35b_dir(Path::new(&dir)) {
-        return run_qwen4(Path::new(&dir), &prompts, gen, max_ctx, check);
+        return run_qwen4(Path::new(&dir), &prompts, gen, max_ctx, check, spec);
     }
     std::env::set_var("LEANSONIC_SEQS", seqs.to_string());
     // `--dspark` loads the MTP drafter (per-sequence contexts) for `--spec K` rounds.
