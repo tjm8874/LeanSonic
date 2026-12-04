@@ -39,6 +39,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     avoiding pure-LRU eviction of idle 150K-token sessions by short interrupting requests via
     Lean-verified cost-aware (`tier, token_len / (age + 1)`) starvation-free eviction and
     automatic pre-eviction Host-RAM `PromptParkPool` integration
+  - end-to-end packed `uint32_t` grammar allow-bitset GPU masking & forced continuation
+    (`PR #1148` / `PR #1151`, MIT License — Issue `#454`): replacing `float[n_vocab]` H2D logit
+    mask transfers with 32x-smaller `(n_vocab + 31) / 32` `uint32_t` allow bitsets and Jump-Forward
+    deterministic literal continuation + speculative draft pruning
 
 ## Strata
 

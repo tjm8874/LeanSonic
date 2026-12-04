@@ -1121,6 +1121,7 @@ struct Qwen38KernelFns {
     moe_down_combine11: CUfunction,
     moe_down_combine11_z24: CUfunction,
     argmax_fast: CUfunction,
+    apply_bitset_mask_f32: Option<CUfunction>,
     inc_pos: CUfunction,
     embed_init_hc4_batch: CUfunction,
     q4_gemm_b8: CUfunction,
@@ -2135,6 +2136,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         moe_down_combine11: get_fn("q38_moe_down_combine11")?,
         moe_down_combine11_z24: get_fn("q38_moe_down_combine11_z24")?,
         argmax_fast: get_fn("q38_argmax_fast")?,
+        apply_bitset_mask_f32: get_fn("q38_apply_bitset_mask_f32").ok(),
         inc_pos: get_fn("q38_inc_pos")?,
         embed_init_hc4_batch: get_fn("q38_embed_init_hc4_batch")?,
         q4_gemm_b8: get_fn("q38_q4_gemm_b8")?,
@@ -3805,6 +3807,33 @@ impl Qwen38GpuEngine {
             self.ple_prev2 = saved_p2;
         }
         Ok(())
+    }
+
+    /// Apply a packed `uint32_t` grammar allow-bitset (`~31 KB`, 32x smaller than `f32[Q38_VOCAB]`)
+    /// directly onto `d_logits` on GPU (`0-ULP` for allowed tokens, `-inf` for disallowed, `#454`).
+    pub fn apply_grammar_bitset(&self, bitset: &crate::grammar::AllowBitset) -> Result<(), String> {
+        let Some(f_mask) = self.fns.apply_bitset_mask_f32 else {
+            return Err("q38_apply_bitset_mask_f32 kernel not present in CUDA module".into());
+        };
+        let words = bitset.as_u32_slice();
+        let bytes = unsafe {
+            core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
+        };
+        let d_bits = DeviceBuf::from_host_bytes(&self.ctx, bytes)?;
+        let mut p_logits = self.d_logits.ptr;
+        let mut p_bits = d_bits.ptr;
+        let mut v_sz = bitset.n_vocab().min(Q38_VOCAB) as i32;
+        let mut args = kargs![p_logits, p_bits, v_sz];
+        let gx = (v_sz as u32).div_ceil(256);
+        self.launch_kern(
+            self.ctx.compute_stream,
+            f_mask,
+            (gx, 1),
+            256,
+            &mut args,
+            "q38_apply_bitset_mask_f32",
+        )?;
+        self.ctx.sync_compute()
     }
 
     pub fn reset(&mut self) -> Result<(), String> {

@@ -707,6 +707,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         continuous_usage_stats: false,
         reasoning_budget_tokens: None,
         tool_choice: None,
+        response_format: None,
     };
 
     if emit_json {
@@ -1719,6 +1720,7 @@ fn verify_prompt_vs_serve_parity() -> Result<(), String> {
         continuous_usage_stats: false,
         reasoning_budget_tokens: None,
         tool_choice: None,
+        response_format: None,
     };
     let solo = run_single_prompt(&req, |_, _| {});
     let slot_served = execute_generation_on_slot(&req, 53, |_, _| {});

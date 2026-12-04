@@ -490,6 +490,7 @@ pub struct GenerationRequest {
     pub continuous_usage_stats: bool,
     pub reasoning_budget_tokens: Option<usize>,
     pub tool_choice: Option<ToolChoice>,
+    pub response_format: Option<crate::grammar::ResponseFormat>,
 }
 
 impl GenerationRequest {
@@ -947,6 +948,19 @@ pub fn parse_openai_generation_request(
         };
     let reasoning_budget_tokens = extract_json_usize(body, "reasoning_budget_tokens");
     let tool_choice = parse_tool_choice_field(body)?;
+    let response_format = if let Some(rf_start) = find_json_key_value_start(body, "response_format")
+    {
+        let rf_rest = body[rf_start..].trim_start();
+        let rf_obj_start = body.len() - rf_rest.len();
+        let rf_obj = extract_balanced_json_object(body, rf_obj_start)
+            .ok_or("malformed object in `response_format`")?;
+        Some(
+            crate::grammar::parse_response_format_str(rf_obj)
+                .map_err(|_| "invalid `response_format` schema")?,
+        )
+    } else {
+        None
+    };
 
     if let Some(raw_prompt) = extract_json_string(body, "prompt") {
         return Ok(GenerationRequest {
@@ -959,6 +973,7 @@ pub fn parse_openai_generation_request(
             continuous_usage_stats,
             reasoning_budget_tokens,
             tool_choice,
+            response_format,
         });
     }
 
@@ -997,6 +1012,7 @@ pub fn parse_openai_generation_request(
         continuous_usage_stats,
         reasoning_budget_tokens,
         tool_choice,
+        response_format,
     })
 }
 
@@ -1914,6 +1930,7 @@ mod tests {
                 continuous_usage_stats: false,
                 reasoning_budget_tokens: None,
                 tool_choice: None,
+                response_format: None,
             },
             |_, _| {},
         );
@@ -1935,6 +1952,7 @@ mod tests {
                 continuous_usage_stats: false,
                 reasoning_budget_tokens: None,
                 tool_choice: None,
+                response_format: None,
             },
             37,
             |_, _| {},
