@@ -2,7 +2,7 @@
 
 [English](./MODEL_PREPARATION.md) | **[日本語ガイド](./MODEL_PREPARATION.ja.md)**
 
-This guide lists every official upstream model URL supported by **LeanSonic** (`v1.9.3+`), how to choose the optimal pack for your GPU VRAM, and copy-paste commands from download through smoke testing.
+This guide lists every official upstream model URL supported by **LeanSonic** (`v2.4.0+`), how to choose the optimal pack for your GPU VRAM, and copy-paste commands from download through smoke testing.
 
 ---
 
@@ -10,22 +10,24 @@ This guide lists every official upstream model URL supported by **LeanSonic** (`
 
 | Model / Component | Official Repository URL | Precision / Format | Approx. Disk Size | Purpose |
 | :--- | :--- | :--- | :---: | :--- |
+| **Qwen4-35B-A3B-FP8 (Official FP8)** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | Native OCP FP8 E4M3fn (`128×128` block scales) + BF16 dense + FP8 Engram | ~57 GB | **Recommended for 48–96 GB GPUs** (`34.9 GiB` VRAM, `1M` FP16 KV on 72 GB, `110.8 tok/s` decode, zero self-quantization) |
+| **Qwen4-35B-A3B (Official BF16)** | https://huggingface.co/Qwen/Qwen4-35B-A3B | Full BF16 (33 shards, incl. 38.15 GiB Engram) | ~106 GB | Direct BF16 reference (`~64.6 GiB` VRAM) and source for `leansonic quantize-flist` (`5.0 bpw` for 32 GB, `3.0 bpw` for 16 GB Zero-Spill) |
 | **Inkling-2-Mini (Official)** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16 (multimodal) | ~20 GB | Direct inference, text-only repacking (`tools/pack_inkling_text.py`), includes `tiktoken/` and `mtp.safetensors` (DSpark) |
-| **Inkling-2-Mini (Unquantized BF16)** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | Full BF16 | ~53.5 GB | Unquantized BF16 input source for `leansonic quantize-flist` (produces 13 GB FLIST `3.0 bpw` zero-spill pack) |
+| **Inkling-2-Mini (Unquantized BF16)** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | Full BF16 | ~53.5 GB | Unquantized BF16 input source for `leansonic quantize-flist` (produces 13–15 GB FLIST `3.0–3.5 bpw` zero-spill packs) |
 | **Inkling-2-Mini DFlash 2 Drafter** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5-layer Block-Diffusion BF16 (`model.safetensors`) | ~1.0 GB | High-acceptance speculative drafter (`K = 7`) for Inkling-2-Mini via `LEANSONIC_DFLASH2_DIR` |
-| **Qwen3.8-Flash-Next (Official)** | https://huggingface.co/Qwen/Qwen3.8-Flash-Next | Full BF16 (131 shards, incl. 51B Engram + MTP) | ~360 GB | Official upstream weights & BF16 source for `leansonic quantize-flist --base` (`76 GiB` FLIST `3.0 bpw` pack) |
+| **Qwen3.8-Flash-Next (Official)** | https://huggingface.co/Qwen/Qwen3.8-Flash-Next | Full BF16 (131 shards, incl. 51B Engram + MTP) | ~360 GB | Official upstream weights & BF16 source for `leansonic quantize-flist --base` (`76–83 GiB` FLIST `3.0–3.5 bpw` pack) |
 
-> **Note:** Official `Inkling-2-Mini` also bundles `mtp.safetensors` (~636 MB) for the built-in **DSpark** speculative drafter, and `Qwen3.8-Flash-Next` bundles its 1-layer **MTP** drafter inside the main checkpoint.
+> **Note:** Official `Inkling-2-Mini` bundles `mtp.safetensors` (~636 MB) for **DSpark**; `Qwen3.8-Flash-Next` bundles its 1-layer **MTP** drafter inside the main checkpoint; `Qwen4-35B-A3B` ships its tokenizer at `tokenizer-compat/tokenizer.json`, which LeanSonic auto-detects.
 
 ---
 
 ## 2. Recommended Pack by GPU VRAM
 
-| GPU VRAM Tier | Example Blackwell GPUs | Recommended Model & Pack | Resident VRAM / Disk |
+| GPU VRAM Tier | Example Blackwell GPUs | Recommended Model & Pack | Resident VRAM / Host RAM |
 | :--- | :--- | :--- | :--- |
-| **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Inkling-2-Mini FLIST `3.0 bpw`** | `~13.0 GB` (24/24 layers zero-spill in VRAM) |
-| **24 – 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Inkling-2-Mini Official / Compact Text Pack** (or FLIST `3.0 bpw` + DFlash 2) | `16–19 GB` VRAM (full precision + wide prefill) |
-| **48 – 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Qwen3.8-Flash-Next FLIST `3.0 bpw`** (`76 GiB` disk, `42.8 GiB` MoE VRAM, `95/128` Engram + `100%` MTP VRAM) or **Z24 Q4** (`104 GiB` disk, `93.75%` Top-1) | `43–64 GiB` VRAM (+ Host RAM for Engram) |
+| **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Qwen4-35B-A3B FLIST `3.0 bpw`** (auto Q8 Dense, `40/40` Zero-Spill, `32K–64K` INT8 KV)<br>**Inkling-2-Mini FLIST `3.0 / 3.5 bpw`** (`24/24` Zero-Spill) | `14.64 GiB` base / `15.27 GiB` @ 64K INT8 KV (+ `38.2 GiB` RAM)<br>`11.3–14.0 GiB` VRAM |
+| **24 – 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Qwen4-35B-A3B FLIST `5.0 bpw`** (`40/40` Full VRAM, `256K` FP16 / `512K` INT8 KV)<br>**Inkling-2-Mini Official / FLIST-v2 `4.0 / 6.0 bpw`** | `23.95 GiB` VRAM @ 4K (+ `38.2 GiB` RAM)<br>`14.7–21.2 GiB` VRAM |
+| **48 – 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Qwen4-35B-A3B-FP8 (Official FP8)** (`40/40` Full VRAM, **`1M` FP16 KV**, `110.8 tok/s`)<br>**Qwen3.8-Flash-Next FLIST `3.5 bpw`** (`83 GiB` disk) or **Z24 Q4** | `34.86 GiB` VRAM @ 4K / `54.70 GiB` @ 1M FP16 KV (+ `~19.1 GiB` RAM)<br>`43–64 GiB` VRAM (+ Host RAM for Engram) |
 
 ---
 
@@ -106,6 +108,47 @@ Combines a packed `Qwen3.8` base directory (dense Q4/Q8 projections, 51B Engram,
   --bpw 3.0 --beam 6
 ```
 On a 72 GB GPU (e.g., RTX PRO 5000), LeanSonic automatically places `48/48` MoE layers, `100%` of the MTP drafter, and `95/128` of the 51B Engram table in VRAM, keeping the remaining Engram shards in pinned host RAM.
+
+---
+
+### B2. Qwen4-35B-A3B (Official FP8 / 32 GB `5.0 bpw` / 16 GB `3.0 bpw` Zero-Spill)
+
+#### Option B2-1 — Official FP8 (Recommended for 48–96 GB GPUs, Zero Self-Quantization)
+`Qwen/Qwen4-35B-A3B-FP8` uses native OCP FP8 E4M3fn (`128×128` block `weight_scale_inv`) for MoE experts, FP8 E4M3 with a global scalar scale for the PLE Engram table (`~19.1 GiB` Host RAM), and lossless BF16 for all dense/attention/Hyper-Connection layers:
+```bash
+# 1. Download Official FP8 (~57 GB)
+hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ./weights/Qwen4-35B-A3B-FP8
+
+# 2. Run directly (40/40 VRAM, 34.86 GiB @ 4K, 110.8 tok/s on RTX PRO 5000 72GB)
+./target/release/leansonic --weights ./weights/Qwen4-35B-A3B-FP8 \
+  --prompt "Write a short Python function to compute Fibonacci numbers." --max-tokens 128
+
+# 3. 1M FP16 KV on 72 GB GPU (54.70 / 71.12 GiB VRAM, 40/40 resident)
+LEANSONIC_CTX=1048576 ./target/release/leansonic --weights ./weights/Qwen4-35B-A3B-FP8 \
+  --prompt "The capital of France is" --max-tokens 16
+```
+
+#### Option B2-2 — FLIST-v2 `5.0 bpw` (32 GB Target) & `3.0 bpw` (16 GB Zero-Spill)
+Requires the official BF16 checkpoint (`~106 GB`) as `--input` and `--base` (untouched Engram shards are hardlinked automatically):
+```bash
+# 1. Download Official BF16 (~106 GB)
+hf download Qwen/Qwen4-35B-A3B --local-dir ./weights/Qwen4-35B-A3B-BF16
+
+# 2a. 32 GB Target: FLIST-v2 5.0 bpw (19.10 GiB MoE, 23.95 GiB VRAM @ 4K, 256K FP16 / 512K INT8 KV)
+./target/release/leansonic quantize-flist \
+  --input  ./weights/Qwen4-35B-A3B-BF16 \
+  --base   ./weights/Qwen4-35B-A3B-BF16 \
+  --output ./weights/qwen4-35b-a3b-flist-5bpw \
+  --bpw 5.0 --scale-mode u8 --device cuda --beam 16 --cd-iters 2 --max-layers 40
+
+# 2b. 16 GB Zero-Spill Target: FLIST-v2 3.0 bpw (11.60 GiB MoE, auto Q8 Dense on <=20 GiB GPUs:
+#     14.64 GiB base / 15.27 GiB @ 64K INT8 KV, 40/40 Full VRAM Zero-Spill)
+./target/release/leansonic quantize-flist \
+  --input  ./weights/Qwen4-35B-A3B-BF16 \
+  --base   ./weights/Qwen4-35B-A3B-BF16 \
+  --output ./weights/qwen4-35b-a3b-flist-3bpw \
+  --bpw 3.0 --scale-mode u8 --device cuda --beam 16 --cd-iters 2 --max-layers 40
+```
 
 ---
 

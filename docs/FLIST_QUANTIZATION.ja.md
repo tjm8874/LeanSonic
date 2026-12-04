@@ -18,6 +18,10 @@
 | **Inkling-2-Mini（32 GB ニアロスレス）** | **`6.0`** | **`u8` (`flist_v2`)** | **`22 GiB`** | `17.32 GiB` | **32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`)** | **全エキスパート 100% `6.0 bpw` + `u8` スケール（`SNR 29.61 dB`、BF16 に対し事実上ロスレス）**。Mean KLD **`0.0896`**・Median KLD **`0.0407`**、`RTX PRO 4500 32GB` で Solo `122.0 tok/s`（Solo `20.37 GiB` / DFlash 2 込み `21.21 GiB`、`~10 GiB` 空き） |
 | **Qwen3.8-Flash-Next** | `3.0` | `shift2` | `76 GiB` | `42.80 GiB` | 48–72 GB VRAM + 64 GB RAM | U 字配分 `[2.5, 3.5] bpw`、Engram 100% HostPinned RAM |
 | **Qwen3.8-Flash-Next** | **`3.5`** | **`shift2`** | **`83 GiB`** | `49.83 GiB` | **72 GB VRAM (`RTX PRO 5000`) + 64 GB RAM** | U 字配分 `[3.0, 4.0] bpw`（`L0..3`/`L42..47` を `4.0 bpw` 保護）、Top-1 **`87.50%`**、**`279.8 tok/s`**（`16K→2K`）、Weight + MTP 全量 VRAM・Engram 100% HostPinned RAM |
+| **Qwen4-35B-A3B（32 GB 高品質）** | **`5.0`** | **`u8` (`flist_v2`)** | 約 `62 GiB`* | `19.10 GiB` | **32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`)** | `26.033 dB` SNR、4K 時 `23.95 GiB` VRAM（`40/40` 全層常駐）、Mean KLD **`0.0797`**、Top-1 **`87.4%`**、`256K` FP16 / `512K` INT8 KV |
+| **Qwen4-35B-A3B（16 GB ゼロスピル）** | **`3.0`** | **`u8` (`flist_v2`)** | 約 `55 GiB`* | `11.60 GiB` | **16 GB VRAM (`RTX 5070 Ti` / `5060 Ti 16GB`)** | `16.077 dB` SNR、`<= 20 GiB` GPU で Q8 Dense 自動有効（ベース `14.64 GiB` / `64K` INT8 KV 時 `15.27 GiB`、`40/40` ゼロスピル）、PPL **`15.530`**（BF16 `15.912`）、Mean KLD `0.228`、Top-1 `81.5%`、`82.4 tok/s`（`PRO 4500`） |
+
+> \* `Qwen4-35B-A3B` では未変更の Engram シャード（`38.15 GiB`）が `--base` からハードリンクされるためディスク重複を抑制できます。**72 GB / 96 GB GPU（`RTX PRO 5000` / `PRO 6000`）** では **公式 FP8（`Qwen/Qwen4-35B-A3B-FP8`）** をそのまま利用するのが最速・最高効率です（再量子化不要、`34.86 GiB` VRAM、`1M` FP16 KV = `54.70 GiB`、Decode **`110.8 tok/s`**、PPL `15.805`、Mean KLD `0.0699`、Top-1 `87.8%`）。
 
 ---
 
@@ -98,16 +102,50 @@ leansonic --weights ./qwen38-flist-3.5bpw --spec auto -p "Blackwell Tensor Core 
 
 ---
 
+## 3b. `Qwen4-35B-A3B` の FLIST 量子化（32 GB `5.0 bpw` / 16 GB ゼロスピル `3.0 bpw`）
+
+`Qwen4-35B-A3B`（40 層、256 エキスパート、`D = 2048`、`moe_inter = 512`、`38.15 GiB` PLE Engram）では、公式 BF16 ディレクトリを `--input` と `--base` の両方に指定します（未変更の Engram シャードは自動でハードリンクされます）：
+
+```bash
+# 1. 32 GB GPU 向け（RTX PRO 4500 32GB / RTX 5090）: FLIST-v2 5.0 bpw
+#    - MoE 19.10 GiB、SNR 26.033 dB、4K 時 23.95 GiB VRAM（40/40 常駐、256K FP16 / 512K INT8 KV）
+#    - Mean KLD 0.0797、PPL 16.771、Top-1 87.4%
+leansonic quantize-flist \
+  --input  ./Qwen4-35B-A3B-BF16 \
+  --base   ./Qwen4-35B-A3B-BF16 \
+  --output ./qwen4-35b-a3b-flist-5bpw \
+  --bpw 5.0 --scale-mode u8 --beam 16 --cd-iters 2 --max-layers 40 --device cuda
+
+# 2. 16 GB ゼロスピル向け（RTX 5070 Ti / RTX 5060 Ti 16GB）: FLIST-v2 3.0 bpw
+#    - MoE 11.60 GiB、SNR 16.077 dB、<=20 GiB GPU で Q8 Dense 自動有効（ベース 14.64 GiB / 64K INT8 KV 時 15.27 GiB）
+#    - PPL 15.530（BF16 15.912）、Mean KLD 0.228、Top-1 81.5%、82.4 tok/s（PRO 4500）
+leansonic quantize-flist \
+  --input  ./Qwen4-35B-A3B-BF16 \
+  --base   ./Qwen4-35B-A3B-BF16 \
+  --output ./qwen4-35b-a3b-flist-3bpw \
+  --bpw 3.0 --scale-mode u8 --beam 16 --cd-iters 2 --max-layers 40 --device cuda
+
+# 3. BF16 リファレンスを 1 回生成して KLD / PPL を検証
+leansonic eval-kld --weights ./Qwen4-35B-A3B-BF16 --build-ref ./qwen4_35b_bf16.ref
+leansonic eval-kld --weights ./qwen4-35b-a3b-flist-5bpw --ref ./qwen4_35b_bf16.ref
+leansonic eval-kld --weights ./qwen4-35b-a3b-flist-3bpw --ref ./qwen4_35b_bf16.ref
+```
+
+> **72 GB / 96 GB GPU（`RTX PRO 5000` / `PRO 6000`）**: FLIST 再量子化は不要です。公式 FP8（`Qwen/Qwen4-35B-A3B-FP8`）をそのまま利用してください（`34.86 GiB` VRAM、`1M` FP16 KV、Decode `110.8 tok/s`、PPL `15.805`、Mean KLD `0.0699`）。
+
+---
+
 ## 4. CLI オプションと品質検証
 
 ```text
 leansonic quantize-flist \
   --input  <bf16_dir> \
-  [--base  <q38_q4_base_dir>] \
+  [--base  <base_dir>] \
   --output <out_dir> \
-  [--bpw   2.5|3.0|3.25|3.5|4.0|6.0] \
+  [--bpw   2.5|3.0|3.25|3.5|4.0|5.0|6.0] \
   [--scale-mode u8|shift2] \
-  [--beam  8] \
+  [--beam  8|16] \
+  [--cd-iters 0|2|4] \
   [--device auto|cuda|cpu] \
   [--max-layers N] \
   [--threads N]
