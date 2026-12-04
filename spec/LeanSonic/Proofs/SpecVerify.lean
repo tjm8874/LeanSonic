@@ -483,4 +483,75 @@ theorem tail_grafted_tree_nodes_bounded (w d tail maxB : Nat) (hB : 1 ≤ maxB) 
   unfold tailGraftedTreeNodes
   exact ⟨Nat.le_min.mpr ⟨by omega, hB⟩, Nat.min_le_right _ _⟩
 
+/-! ### 2D Cascaded Speculative Decoding (`2DSD`) & Loop Early-Exit Self-Speculation (#457) -/
+
+/-- Stage-1 (`r1`) shallow filter truncation: keeps the longest prefix of `draft` passing `r1Ok`. -/
+def cascadeR1Truncate (r1Ok : Nat → Bool) : List Nat → List Nat
+  | [] => []
+  | t :: ts => if r1Ok t then t :: cascadeR1Truncate r1Ok ts else []
+
+/-- Greedy verification of a draft sequence against full target (`r2`) greedy argmax oracle `targetAt`.
+    Returns `(accepted_count, committed_tokens)` where every emitted token is exact `targetAt`. -/
+def verifyAgainstTargetGreedy (targetAt : Nat → Nat) : Nat → List Nat → List Nat
+  | pos, [] => [targetAt pos]
+  | pos, d :: ds =>
+    let t := targetAt pos
+    if d = t then t :: verifyAgainstTargetGreedy targetAt (pos + 1) ds
+    else [t]
+
+/-- **Theorem (`verify_against_target_greedy_exact`)**: For ANY draft sequence (whether from
+    `Self-Loop` Pass-0 or `2DSD` Stage-1 truncated `r1`), every token emitted by
+    `verifyAgainstTargetGreedy` at offset `i` equals `targetAt (pos + i)` (strict `0-ULP` Solo equivalence). -/
+theorem verify_against_target_greedy_exact (targetAt : Nat → Nat) :
+    ∀ (draft : List Nat) (pos i : Nat),
+      (h : i < (verifyAgainstTargetGreedy targetAt pos draft).length) →
+      (verifyAgainstTargetGreedy targetAt pos draft)[i] = targetAt (pos + i) := by
+  intro draft
+  induction draft with
+  | nil =>
+    intro pos i h
+    simp only [verifyAgainstTargetGreedy, List.length_singleton] at h
+    have hi : i = 0 := by omega
+    subst hi
+    simp [verifyAgainstTargetGreedy]
+  | cons d ds ih =>
+    intro pos i h
+    simp only [verifyAgainstTargetGreedy] at h ⊢
+    split at h
+    · split
+      · cases i with
+        | zero => simp
+        | succ j =>
+          simp only [List.getElem_cons_succ]
+          have hj : j < (verifyAgainstTargetGreedy targetAt (pos + 1) ds).length := by
+            simp only [List.length_cons] at h
+            omega
+          rw [ih (pos + 1) j hj]
+          congr 1
+          omega
+      · contradiction
+    · split
+      · contradiction
+      · simp only [List.length_singleton] at h
+        have hi : i = 0 := by omega
+        subst hi
+        simp
+
+/-- **Theorem (`cascade_2d_r1_truncation_sound`)**: Truncating a draft via Stage-1 (`r1`)
+    still emits 100% exact Stage-2 (`r2`) full-target greedy tokens at every position. -/
+theorem cascade_2d_r1_truncation_sound
+    (targetAt : Nat → Nat) (r1Ok : Nat → Bool) (draft : List Nat) (pos i : Nat)
+    (h : i < (verifyAgainstTargetGreedy targetAt pos (cascadeR1Truncate r1Ok draft)).length) :
+    (verifyAgainstTargetGreedy targetAt pos (cascadeR1Truncate r1Ok draft))[i] =
+      targetAt (pos + i) :=
+  verify_against_target_greedy_exact targetAt (cascadeR1Truncate r1Ok draft) pos i h
+
+/-- **Theorem (`spec_rollback_restores_committed_pos`)**: Rolling back `draftLen - accepted`
+    uncommitted draft tokens from transient `committedPos + draftLen` restores the exact
+    committed KV/SWA/GDN cursor `committedPos + accepted` (and `committedPos` on full reject). -/
+theorem spec_rollback_restores_committed_pos
+    (committedPos draftLen accepted : Nat) (hAcc : accepted ≤ draftLen) :
+    (committedPos + draftLen) - (draftLen - accepted) = committedPos + accepted := by
+  omega
+
 end LeanSonic.Proofs
