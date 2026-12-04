@@ -18,6 +18,10 @@ Both CPU and CUDA GPU (`--device cuda`, bit-exact `SHA-256` identical to CPU) ba
 | **Inkling-2-Mini (32 GB Near-Lossless)** | **`6.0`** | **`u8` (`flist_v2`)** | **`22 GiB`** | `17.32 GiB` | **32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`)** | **100% experts at `6.0 bpw` + `u8` scales (`SNR 29.61 dB`, near-lossless vs BF16!)**; Mean KLD **`0.0896`**, Median KLD **`0.0407`**, `122.0 tok/s` Solo on `RTX PRO 4500 32GB` (`20.37 GiB` solo / `21.21 GiB` w/ DFlash 2, `~10 GiB` free for 64K–128K KV) |
 | **Qwen3.8-Flash-Next** | `3.0` | `shift2` | `76 GiB` | `42.80 GiB` | 48–72 GB VRAM + 64 GB RAM | U-shape `[2.5, 3.5] bpw`, Engram 100% HostPinned RAM |
 | **Qwen3.8-Flash-Next** | **`3.5`** | **`shift2`** | **`83 GiB`** | `49.83 GiB` | **72 GB VRAM (`RTX PRO 5000`) + 64 GB RAM** | U-shape `[3.0, 4.0] bpw` (`L0..3`/`L42..47` at `4.0 bpw`), Top-1 **`87.50%`**, **`279.8 tok/s`** (`16K→2K`), Weight + MTP in VRAM, Engram 100% HostPinned RAM |
+| **Qwen4-35B-A3B (32 GB HQ)** | **`5.0`** | **`u8` (`flist_v2`)** | `~62 GiB`* | `19.10 GiB` | **32 GB VRAM (`RTX PRO 4500 32GB` / `RTX 5090`)** | `26.033 dB` SNR, `23.95 GiB` VRAM @ 4K (`40/40` resident), Mean KLD **`0.0797`**, Top-1 **`87.4%`**, `256K` FP16 / `512K` INT8 KV |
+| **Qwen4-35B-A3B (16 GB Zero-Spill)** | **`3.0`** | **`u8` (`flist_v2`)** | `~55 GiB`* | `11.60 GiB` | **16 GB VRAM (`RTX 5070 Ti` / `5060 Ti 16GB`)** | `16.077 dB` SNR, auto Q8 Dense on `<= 20 GiB` GPUs (`14.64 GiB` base / `15.27 GiB` @ `64K` INT8 KV, `40/40` Zero-Spill), PPL **`15.530`** (vs BF16 `15.912`), Mean KLD `0.228`, Top-1 `81.5%`, `82.4 tok/s` (`PRO 4500`) |
+
+> \* For `Qwen4-35B-A3B`, untouched Engram shards (`38.15 GiB`) are hardlinked from `--base` to avoid duplicating disk space. For **72 GB / 96 GB GPUs (`RTX PRO 5000` / `PRO 6000`)**, use **Official FP8 (`Qwen/Qwen4-35B-A3B-FP8`)** directly — zero self-quantization, `34.86 GiB` VRAM (`1M` FP16 KV = `54.70 GiB`), `110.8 tok/s` decode, PPL `15.805`, Mean KLD `0.0699`, Top-1 `87.8%`.
 
 ---
 
@@ -98,16 +102,50 @@ leansonic --weights ./qwen38-flist-3.5bpw --spec auto -p "Explain Blackwell Tens
 
 ---
 
+## 3b. Quantizing `Qwen4-35B-A3B` (`5.0 bpw` for 32 GB / `3.0 bpw` for 16 GB Zero-Spill)
+
+For `Qwen4-35B-A3B` (`40` layers, `256` experts, `D = 2048`, `moe_inter = 512`, `38.15 GiB` PLE Engram), pass the official BF16 directory to both `--input` and `--base` (untouched Engram shards are hardlinked automatically):
+
+```bash
+# 1. 32 GB GPU Target (RTX PRO 4500 32GB / RTX 5090): FLIST-v2 5.0 bpw
+#    - MoE 19.10 GiB, SNR 26.033 dB, VRAM 23.95 GiB @ 4K (40/40 resident, 256K FP16 / 512K INT8 KV)
+#    - Mean KLD 0.0797, PPL 16.771, Top-1 87.4%
+leansonic quantize-flist \
+  --input  ./Qwen4-35B-A3B-BF16 \
+  --base   ./Qwen4-35B-A3B-BF16 \
+  --output ./qwen4-35b-a3b-flist-5bpw \
+  --bpw 5.0 --scale-mode u8 --beam 16 --cd-iters 2 --max-layers 40 --device cuda
+
+# 2. 16 GB GPU Zero-Spill Target (RTX 5070 Ti / RTX 5060 Ti 16GB): FLIST-v2 3.0 bpw
+#    - MoE 11.60 GiB, SNR 16.077 dB, auto Q8 Dense on <=20 GiB GPUs (14.64 GiB base / 15.27 GiB @ 64K INT8 KV)
+#    - PPL 15.530 (vs BF16 15.912), Mean KLD 0.228, Top-1 81.5%, 82.4 tok/s (PRO 4500)
+leansonic quantize-flist \
+  --input  ./Qwen4-35B-A3B-BF16 \
+  --base   ./Qwen4-35B-A3B-BF16 \
+  --output ./qwen4-35b-a3b-flist-3bpw \
+  --bpw 3.0 --scale-mode u8 --beam 16 --cd-iters 2 --max-layers 40 --device cuda
+
+# 3. Build BF16 KLD reference once and verify quantized packs
+leansonic eval-kld --weights ./Qwen4-35B-A3B-BF16 --build-ref ./qwen4_35b_bf16.ref
+leansonic eval-kld --weights ./qwen4-35b-a3b-flist-5bpw --ref ./qwen4_35b_bf16.ref
+leansonic eval-kld --weights ./qwen4-35b-a3b-flist-3bpw --ref ./qwen4_35b_bf16.ref
+```
+
+> **72 GB / 96 GB GPUs (`RTX PRO 5000` / `PRO 6000`)**: No FLIST quantization is needed — download `Qwen/Qwen4-35B-A3B-FP8` directly (`34.86 GiB` VRAM, `1M` FP16 KV, `110.8 tok/s` decode, PPL `15.805`, Mean KLD `0.0699`).
+
+---
+
 ## 4. CLI Options & Verification
 
 ```text
 leansonic quantize-flist \
   --input  <bf16_dir> \
-  [--base  <q38_q4_base_dir>] \
+  [--base  <base_dir>] \
   --output <out_dir> \
-  [--bpw   2.5|3.0|3.25|3.5|4.0|6.0] \
+  [--bpw   2.5|3.0|3.25|3.5|4.0|5.0|6.0] \
   [--scale-mode u8|shift2] \
-  [--beam  8] \
+  [--beam  8|16] \
+  [--cd-iters 0|2|4] \
   [--device auto|cuda|cpu] \
   [--max-layers N] \
   [--threads N]

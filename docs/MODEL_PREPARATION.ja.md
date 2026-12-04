@@ -2,7 +2,7 @@
 
 **[English Guide](./MODEL_PREPARATION.md)** | [日本語ガイド](./MODEL_PREPARATION.ja.md)
 
-本ガイドでは、**LeanSonic (`v1.9.3+`)** がサポートする元モデルの公式 URL 一覧、GPU VRAM 容量別の推奨パック早見表、およびダウンロード〜変換・ドラフター配置〜動作確認までの最短手順をまとめています。
+本ガイドでは、**LeanSonic (`v2.4.0+`)** がサポートする元モデルの公式 URL 一覧、GPU VRAM 容量別の推奨パック早見表、およびダウンロード〜変換・ドラフター配置〜動作確認までの最短手順をまとめています。
 
 ---
 
@@ -10,22 +10,24 @@
 
 | モデル / コンポーネント | 公式リポジトリ URL | 形式 / 精度 | 容量目安 | 用途 |
 | :--- | :--- | :--- | :---: | :--- |
+| **Qwen4-35B-A3B-FP8（公式 FP8）** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | ネイティブ OCP FP8 E4M3fn（`128×128` ブロックスケール）+ BF16 Dense + FP8 Engram | 約 57 GB | **48〜96 GB GPU 推奨**（`34.9 GiB` VRAM、72 GB で `1M` FP16 KV、`110.8 tok/s`、再量子化不要でそのまま推論） |
+| **Qwen4-35B-A3B（公式 BF16）** | https://huggingface.co/Qwen/Qwen4-35B-A3B | フル BF16（33 シャード、38.15 GiB Engram 同梱） | 約 106 GB | BF16 リファレンス推論（約 `64.6 GiB` VRAM）および `leansonic quantize-flist` 入力ソース（32 GB 向け `5.0 bpw` / 16 GB ゼロスピル向け `3.0 bpw`） |
 | **Inkling-2-Mini（公式）** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16（マルチモーダル） | 約 20 GB | そのまま推論、軽量テキストパック変換（`tools/pack_inkling_text.py`）。`tiktoken/` および DSpark 用 `mtp.safetensors` を同梱 |
-| **Inkling-2-Mini（未量子化 BF16）** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | フル BF16 | 約 53.5 GB | `leansonic quantize-flist` の入力ソース（16 GB ゼロスピル対応の 13 GB FLIST `3.0 bpw` パック生成用） |
+| **Inkling-2-Mini（未量子化 BF16）** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | フル BF16 | 約 53.5 GB | `leansonic quantize-flist` の入力ソース（16 GB ゼロスピル対応の 13〜15 GB FLIST `3.0〜3.5 bpw` パック生成用） |
 | **Inkling-2-Mini DFlash 2 ドラフター** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5 層ブロック拡散 BF16（`model.safetensors`） | 約 1.0 GB | Inkling-2-Mini 向け高受理率投機ドラフター（`K = 7`）。`LEANSONIC_DFLASH2_DIR` で指定 |
-| **Qwen3.8-Flash-Next（公式）** | https://huggingface.co/Qwen/Qwen3.8-Flash-Next | フル BF16（131 シャード、51B Engram + MTP 同梱） | 約 360 GB | 公式チェックポイントおよび `leansonic quantize-flist --base`（`76 GiB` FLIST `3.0 bpw`）の入力ソース |
+| **Qwen3.8-Flash-Next（公式）** | https://huggingface.co/Qwen/Qwen3.8-Flash-Next | フル BF16（131 シャード、51B Engram + MTP 同梱） | 約 360 GB | 公式チェックポイントおよび `leansonic quantize-flist --base`（`76〜83 GiB` FLIST `3.0〜3.5 bpw`）の入力ソース |
 
-> **補足:** 公式 `Inkling-2-Mini` には **DSpark** ドラフター（`mtp.safetensors`、約 636 MB）が同梱されており、`Qwen3.8-Flash-Next` には 1 層 **MTP** ドラフターが本体チェックポイント内に含まれています。
+> **補足:** 公式 `Inkling-2-Mini` には **DSpark**（`mtp.safetensors`、約 636 MB）、`Qwen3.8-Flash-Next` には 1 層 **MTP** ドラフターが同梱されています。`Qwen4-35B-A3B` のトークナイザは `tokenizer-compat/tokenizer.json` に収録されており、LeanSonic が自動検出します。
 
 ---
 
 ## 2. GPU VRAM 容量別 おすすめパック早見表
 
-| VRAM 容量 | 代表的な Blackwell GPU | 推奨モデル ＆ パック | VRAM / ディスク目安 |
+| VRAM 容量 | 代表的な Blackwell GPU | 推奨モデル ＆ パック | VRAM / Host RAM 目安 |
 | :--- | :--- | :--- | :--- |
-| **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Inkling-2-Mini FLIST `3.0 bpw`** | 約 `13.0 GB`（全 24 層 VRAM 常駐・ゼロスピル） |
-| **24 〜 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Inkling-2-Mini 公式 / 軽量テキストパック**（または FLIST `3.0 bpw` + DFlash 2） | `16〜19 GB` VRAM（元精度維持＋ワイド Prefill） |
-| **48 〜 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Qwen3.8-Flash-Next FLIST `3.0 bpw`**（`76 GiB`、`42.8 GiB` MoE VRAM、`95/128` Engram + `100%` MTP VRAM）または **Z24 Q4**（`104 GiB`、Top-1 `93.75%`） | `43〜64 GiB` VRAM（＋ Engram 用 Host RAM） |
+| **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Qwen4-35B-A3B FLIST `3.0 bpw`**（Q8 Dense 自動有効、`40/40` ゼロスピル、`32K〜64K` INT8 KV）<br>**Inkling-2-Mini FLIST `3.0 / 3.5 bpw`**（`24/24` ゼロスピル） | ベース `14.64 GiB` / 64K INT8 KV 時 `15.27 GiB`（+ `38.2 GiB` RAM）<br>`11.3〜14.0 GiB` VRAM |
+| **24 〜 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Qwen4-35B-A3B FLIST `5.0 bpw`**（`40/40` 全層 VRAM、`256K` FP16 / `512K` INT8 KV）<br>**Inkling-2-Mini 公式 / FLIST-v2 `4.0 / 6.0 bpw`** | 4K 時 `23.95 GiB` VRAM（+ `38.2 GiB` RAM）<br>`14.7〜21.2 GiB` VRAM |
+| **48 〜 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Qwen4-35B-A3B-FP8（公式 FP8）**（`40/40` 全層 VRAM、**`1M` FP16 KV**、`110.8 tok/s`）<br>**Qwen3.8-Flash-Next FLIST `3.5 bpw`**（`83 GiB`）または **Z24 Q4** | 4K 時 `34.86 GiB` / 1M FP16 KV 時 `54.70 GiB`（+ 約 `19.1 GiB` RAM）<br>`43〜64 GiB` VRAM（+ Engram 用 Host RAM） |
 
 ---
 
@@ -106,6 +108,47 @@ hf download Qwen/Qwen3.8-Flash-Next --local-dir ./weights/Qwen3.8-Flash-Next-BF1
   --bpw 3.0 --beam 6
 ```
 72 GB GPU（RTX PRO 5000 等）では、48 層すべての MoE、MTP ドラフター 100%、および 51B Engram の `95/128` が自動的に VRAM へ常駐します。
+
+---
+
+### B2. Qwen4-35B-A3B（公式 FP8 / 32 GB `5.0 bpw` / 16 GB `3.0 bpw` ゼロスピル）
+
+#### パターン B2-1 — 公式 FP8（48〜96 GB GPU 推奨・再量子化不要）
+`Qwen/Qwen4-35B-A3B-FP8` は、MoE エキスパートにネイティブ OCP FP8 E4M3fn（`128×128` ブロック `weight_scale_inv`）、PLE Engram テーブルに FP8 E4M3（Host RAM も半減の約 `19.1 GiB`）、Dense / Attention / Hyper-Connection に無損失 BF16 を採用しており、ダウンロードしてそのまま最速推論できます：
+```bash
+# 1. 公式 FP8 を取得（約 57 GB）
+hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ./weights/Qwen4-35B-A3B-FP8
+
+# 2. そのまま推論（40/40 VRAM、4K 時 34.86 GiB、RTX PRO 5000 72GB で 110.8 tok/s）
+./target/release/leansonic --weights ./weights/Qwen4-35B-A3B-FP8 \
+  --prompt "Write a short Python function to compute Fibonacci numbers." --max-tokens 128
+
+# 3. 72 GB GPU で 1M FP16 KV（54.70 / 71.12 GiB VRAM、40/40 全層常駐）
+LEANSONIC_CTX=1048576 ./target/release/leansonic --weights ./weights/Qwen4-35B-A3B-FP8 \
+  --prompt "The capital of France is" --max-tokens 16
+```
+
+#### パターン B2-2 — FLIST-v2 `5.0 bpw`（32 GB 向け）＆ `3.0 bpw`（16 GB ゼロスピル向け）
+公式 BF16（約 `106 GB`）を `--input` と `--base` の両方に指定します（未変更の Engram シャードは自動でハードリンクされます）：
+```bash
+# 1. 公式 BF16 を取得（約 106 GB）
+hf download Qwen/Qwen4-35B-A3B --local-dir ./weights/Qwen4-35B-A3B-BF16
+
+# 2a. 32 GB GPU 向け: FLIST-v2 5.0 bpw（MoE 19.10 GiB、4K 時 23.95 GiB VRAM、256K FP16 / 512K INT8 KV）
+./target/release/leansonic quantize-flist \
+  --input  ./weights/Qwen4-35B-A3B-BF16 \
+  --base   ./weights/Qwen4-35B-A3B-BF16 \
+  --output ./weights/qwen4-35b-a3b-flist-5bpw \
+  --bpw 5.0 --scale-mode u8 --device cuda --beam 16 --cd-iters 2 --max-layers 40
+
+# 2b. 16 GB ゼロスピル向け: FLIST-v2 3.0 bpw（MoE 11.60 GiB、<=20 GiB GPU で Q8 Dense 自動有効:
+#     ベース 14.64 GiB / 64K INT8 KV 時 15.27 GiB、40/40 全層 VRAM ゼロスピル）
+./target/release/leansonic quantize-flist \
+  --input  ./weights/Qwen4-35B-A3B-BF16 \
+  --base   ./weights/Qwen4-35B-A3B-BF16 \
+  --output ./weights/qwen4-35b-a3b-flist-3bpw \
+  --bpw 3.0 --scale-mode u8 --device cuda --beam 16 --cd-iters 2 --max-layers 40
+```
 
 ---
 
