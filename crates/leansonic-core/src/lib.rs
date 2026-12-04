@@ -6,6 +6,7 @@
 
 pub mod basin_kv;
 pub mod bytecode;
+pub mod cascade_spec;
 pub mod certified_head;
 pub mod config;
 pub mod cpu_governor;

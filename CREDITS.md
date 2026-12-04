@@ -285,6 +285,7 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Audit references:**
   - `jesdga95/basalt` (MIT License, Issues `#1209` / `#1210`): real-world agentic findings on `tool_choice: "required"` / Named Function enforcement and empty-byte control-token safety (token-ID logit masking instead of text-regex triggers).
   - `ashhart/TensorFold` (Apache License 2.0, PR `#6179`): multi-turn chat template prefix byte invariance regression guard preventing silent Sticky-Slot / Prompt-Park cache invalidation.
+  - `ashhart/TensorFold` (Apache License 2.0, PR `#6174` `2DSD-DFlash`) & LayerSkip (Issue `#457`): 2D cascaded speculative decoding (`r1` shallow truncation → `r2` full target verify) and zero-extra-VRAM Loop Early-Exit Self-Speculation.
 - **Clean-room implementation:** Implemented independently in `crates/leansonic-core/src/serving.rs` (`ToolChoice::NamedFunction`, `parse_tool_choice_field`, `ToolChoiceEnforcer`, `render_inkling2_multiturn_bytes`, `render_qwen38_multiturn_bytes`) with formal Lean 4 proofs in `spec/LeanSonic/Proofs/ServingAndPrompt.lean`.
 
 ## ReplaySSM / RecoverSSM & Thinking-Opener Suppression (`v2.2.2`, Issues `#449`, `#450`)
