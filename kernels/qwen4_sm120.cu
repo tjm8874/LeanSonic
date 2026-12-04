@@ -2338,19 +2338,38 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_moe_fp8_down_grouped(
             const int c0 = bn + wn + in * 8 + tid4 * 2;
             if (m0 < cnt) {
                 const float w0 = s_w[m0];
-                const size_t o0 = static_cast<size_t>(s_tok[m0]) * kQ4D;
-                atomicAdd(&branch_out[o0 + c0],     w0 * acc[in][0]);
-                atomicAdd(&branch_out[o0 + c0 + 1], w0 * acc[in][1]);
+                const size_t o0 = (static_cast<size_t>(s_tok[m0]) * kQ4TopK + s_slot[m0]) * kQ4D;
+                branch_out[o0 + c0]     = w0 * acc[in][0];
+                branch_out[o0 + c0 + 1] = w0 * acc[in][1];
             }
             if (m1 < cnt) {
                 const float w1 = s_w[m1];
-                const size_t o1 = static_cast<size_t>(s_tok[m1]) * kQ4D;
-                atomicAdd(&branch_out[o1 + c0],     w1 * acc[in][2]);
-                atomicAdd(&branch_out[o1 + c0 + 1], w1 * acc[in][3]);
+                const size_t o1 = (static_cast<size_t>(s_tok[m1]) * kQ4TopK + s_slot[m1]) * kQ4D;
+                branch_out[o1 + c0]     = w1 * acc[in][2];
+                branch_out[o1 + c0 + 1] = w1 * acc[in][3];
             }
         }
         __syncthreads();
     }
+}
+
+// P12c. Deterministic 0-ULP Top-8 MoE reduce + Shared Expert gate (replaces non-deterministic atomicAdd).
+// Grid: `(8, B)`, Block: `256`.
+extern "C" __global__ void q4_pf_moe_reduce8_shared(
+    const float* __restrict__ moe_down_out, // [B, 8, 2048]
+    const float* __restrict__ sh_out,       // [B, 2048]
+    const float* __restrict__ sh_gate,      // [B]
+    float* __restrict__ branch_out) {       // [B, 2048]
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    const int t = blockIdx.y;
+    const size_t base = static_cast<size_t>(t) * kQ4TopK * kQ4D + d;
+    float total = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < kQ4TopK; ++k) {
+        total += moe_down_out[base + static_cast<size_t>(k) * kQ4D];
+    }
+    const size_t idx = static_cast<size_t>(t) * kQ4D + d;
+    branch_out[idx] = fmaf(sigmoid_f32(sh_gate[t]), sh_out[idx], total);
 }
 
 // P13a. Batched BF16 MoE Up+Gate+SwiGLU. Grid: `(64, B * 8)`, Block: `256`.
@@ -2570,4 +2589,269 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_flist_down_reduce
     }
     const size_t idx = static_cast<size_t>(t) * kQ4D + r;
     branch_out[idx] = fmaf(sigmoid_f32(sh_gate[t]), sh_out[idx], total);
+}
+
+// ============================================================================
+// Phase 3 (v2.4.3): Multi-Slot C = 1..4 Weight-Sharing Decode GEMV (0-ULP == C=1)
+// ============================================================================
+
+// M1. Weight-sharing BF16 GEMV for `C in 1..=4` concurrent slots (loads each weight ONCE!).
+// Grid: `(ceil(rows / 8), 1)`, Block: `256` (8 warps = 8 rows/CTA).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_bf16_gemv_c4(
+    const uint16_t* __restrict__ w_bf16, // [rows, cols]
+    const float* __restrict__ x,         // [C, cols]
+    float* __restrict__ y,               // [C, rows]
+    int rows,
+    int cols,
+    int C,
+    int post_op) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= rows) return;
+
+    const uint4* w4 = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(r) * cols);
+    const int n8 = cols >> 3;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    const float4* x0 = reinterpret_cast<const float4*>(x);
+    const float4* x1 = reinterpret_cast<const float4*>(x + (C > 1 ? static_cast<size_t>(cols) : 0u));
+    const float4* x2 = reinterpret_cast<const float4*>(x + (C > 2 ? static_cast<size_t>(2) * cols : 0u));
+    const float4* x3 = reinterpret_cast<const float4*>(x + (C > 3 ? static_cast<size_t>(3) * cols : 0u));
+
+    for (int i = lane; i < n8; i += 32) {
+        const uint4 wv = w4[i];
+        const float f0 = bf16_to_f32(wv.x & 0xFFFFu);
+        const float f1 = bf16_to_f32(wv.x >> 16);
+        const float f2 = bf16_to_f32(wv.y & 0xFFFFu);
+        const float f3 = bf16_to_f32(wv.y >> 16);
+        const float f4 = bf16_to_f32(wv.z & 0xFFFFu);
+        const float f5 = bf16_to_f32(wv.z >> 16);
+        const float f6 = bf16_to_f32(wv.w & 0xFFFFu);
+        const float f7 = bf16_to_f32(wv.w >> 16);
+        {
+            const float4 a = x0[i * 2 + 0], b = x0[i * 2 + 1];
+            acc0 = fmaf(f0, a.x, acc0); acc0 = fmaf(f1, a.y, acc0);
+            acc0 = fmaf(f2, a.z, acc0); acc0 = fmaf(f3, a.w, acc0);
+            acc0 = fmaf(f4, b.x, acc0); acc0 = fmaf(f5, b.y, acc0);
+            acc0 = fmaf(f6, b.z, acc0); acc0 = fmaf(f7, b.w, acc0);
+        }
+        if (C > 1) {
+            const float4 a = x1[i * 2 + 0], b = x1[i * 2 + 1];
+            acc1 = fmaf(f0, a.x, acc1); acc1 = fmaf(f1, a.y, acc1);
+            acc1 = fmaf(f2, a.z, acc1); acc1 = fmaf(f3, a.w, acc1);
+            acc1 = fmaf(f4, b.x, acc1); acc1 = fmaf(f5, b.y, acc1);
+            acc1 = fmaf(f6, b.z, acc1); acc1 = fmaf(f7, b.w, acc1);
+        }
+        if (C > 2) {
+            const float4 a = x2[i * 2 + 0], b = x2[i * 2 + 1];
+            acc2 = fmaf(f0, a.x, acc2); acc2 = fmaf(f1, a.y, acc2);
+            acc2 = fmaf(f2, a.z, acc2); acc2 = fmaf(f3, a.w, acc2);
+            acc2 = fmaf(f4, b.x, acc2); acc2 = fmaf(f5, b.y, acc2);
+            acc2 = fmaf(f6, b.z, acc2); acc2 = fmaf(f7, b.w, acc2);
+        }
+        if (C > 3) {
+            const float4 a = x3[i * 2 + 0], b = x3[i * 2 + 1];
+            acc3 = fmaf(f0, a.x, acc3); acc3 = fmaf(f1, a.y, acc3);
+            acc3 = fmaf(f2, a.z, acc3); acc3 = fmaf(f3, a.w, acc3);
+            acc3 = fmaf(f4, b.x, acc3); acc3 = fmaf(f5, b.y, acc3);
+            acc3 = fmaf(f6, b.z, acc3); acc3 = fmaf(f7, b.w, acc3);
+        }
+    }
+
+    auto fin = [&](float v) -> float {
+        if (post_op == 1) return silu_f32(v * 0.25f);
+        if (post_op == 2) return sigmoid_f32(v);
+        return v;
+    };
+
+    acc0 = warp_sum(acc0);
+    if (lane == 0) y[r] = fin(acc0);
+    if (C > 1) {
+        acc1 = warp_sum(acc1);
+        if (lane == 0) y[static_cast<size_t>(rows) + r] = fin(acc1);
+    }
+    if (C > 2) {
+        acc2 = warp_sum(acc2);
+        if (lane == 0) y[static_cast<size_t>(2) * rows + r] = fin(acc2);
+    }
+    if (C > 3) {
+        acc3 = warp_sum(acc3);
+        if (lane == 0) y[static_cast<size_t>(3) * rows + r] = fin(acc3);
+    }
+}
+
+// M2. Weight-sharing Q8 GEMV for `C in 1..=4` concurrent slots (16 GB Q8 Dense mode).
+// Grid: `(ceil(rows / 8), 1)`, Block: `256`.
+extern "C" __global__ void __launch_bounds__(256, 4) q4_q8_gemv_c4(
+    const int8_t* __restrict__ w_i8,
+    const float* __restrict__ row_scales,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int rows,
+    int cols,
+    int C,
+    int post_op) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= rows) return;
+
+    const uint2* w2 = reinterpret_cast<const uint2*>(w_i8 + static_cast<size_t>(r) * cols);
+    const int n8 = cols >> 3;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    const float4* x0 = reinterpret_cast<const float4*>(x);
+    const float4* x1 = reinterpret_cast<const float4*>(x + (C > 1 ? static_cast<size_t>(cols) : 0u));
+    const float4* x2 = reinterpret_cast<const float4*>(x + (C > 2 ? static_cast<size_t>(2) * cols : 0u));
+    const float4* x3 = reinterpret_cast<const float4*>(x + (C > 3 ? static_cast<size_t>(3) * cols : 0u));
+
+    for (int i = lane; i < n8; i += 32) {
+        const uint2 wv = w2[i];
+        const float f0 = static_cast<float>(static_cast<int8_t>((wv.x >>  0) & 0xFFu));
+        const float f1 = static_cast<float>(static_cast<int8_t>((wv.x >>  8) & 0xFFu));
+        const float f2 = static_cast<float>(static_cast<int8_t>((wv.x >> 16) & 0xFFu));
+        const float f3 = static_cast<float>(static_cast<int8_t>((wv.x >> 24) & 0xFFu));
+        const float f4 = static_cast<float>(static_cast<int8_t>((wv.y >>  0) & 0xFFu));
+        const float f5 = static_cast<float>(static_cast<int8_t>((wv.y >>  8) & 0xFFu));
+        const float f6 = static_cast<float>(static_cast<int8_t>((wv.y >> 16) & 0xFFu));
+        const float f7 = static_cast<float>(static_cast<int8_t>((wv.y >> 24) & 0xFFu));
+        {
+            const float4 a = x0[i * 2 + 0], b = x0[i * 2 + 1];
+            acc0 = fmaf(f0, a.x, acc0); acc0 = fmaf(f1, a.y, acc0);
+            acc0 = fmaf(f2, a.z, acc0); acc0 = fmaf(f3, a.w, acc0);
+            acc0 = fmaf(f4, b.x, acc0); acc0 = fmaf(f5, b.y, acc0);
+            acc0 = fmaf(f6, b.z, acc0); acc0 = fmaf(f7, b.w, acc0);
+        }
+        if (C > 1) {
+            const float4 a = x1[i * 2 + 0], b = x1[i * 2 + 1];
+            acc1 = fmaf(f0, a.x, acc1); acc1 = fmaf(f1, a.y, acc1);
+            acc1 = fmaf(f2, a.z, acc1); acc1 = fmaf(f3, a.w, acc1);
+            acc1 = fmaf(f4, b.x, acc1); acc1 = fmaf(f5, b.y, acc1);
+            acc1 = fmaf(f6, b.z, acc1); acc1 = fmaf(f7, b.w, acc1);
+        }
+        if (C > 2) {
+            const float4 a = x2[i * 2 + 0], b = x2[i * 2 + 1];
+            acc2 = fmaf(f0, a.x, acc2); acc2 = fmaf(f1, a.y, acc2);
+            acc2 = fmaf(f2, a.z, acc2); acc2 = fmaf(f3, a.w, acc2);
+            acc2 = fmaf(f4, b.x, acc2); acc2 = fmaf(f5, b.y, acc2);
+            acc2 = fmaf(f6, b.z, acc2); acc2 = fmaf(f7, b.w, acc2);
+        }
+        if (C > 3) {
+            const float4 a = x3[i * 2 + 0], b = x3[i * 2 + 1];
+            acc3 = fmaf(f0, a.x, acc3); acc3 = fmaf(f1, a.y, acc3);
+            acc3 = fmaf(f2, a.z, acc3); acc3 = fmaf(f3, a.w, acc3);
+            acc3 = fmaf(f4, b.x, acc3); acc3 = fmaf(f5, b.y, acc3);
+            acc3 = fmaf(f6, b.z, acc3); acc3 = fmaf(f7, b.w, acc3);
+        }
+    }
+
+    const float sc = row_scales[r];
+    auto fin = [&](float v) -> float {
+        v *= sc;
+        if (post_op == 1) return silu_f32(v * 0.25f);
+        if (post_op == 2) return sigmoid_f32(v);
+        return v;
+    };
+
+    acc0 = warp_sum(acc0);
+    if (lane == 0) y[r] = fin(acc0);
+    if (C > 1) {
+        acc1 = warp_sum(acc1);
+        if (lane == 0) y[static_cast<size_t>(rows) + r] = fin(acc1);
+    }
+    if (C > 2) {
+        acc2 = warp_sum(acc2);
+        if (lane == 0) y[static_cast<size_t>(2) * rows + r] = fin(acc2);
+    }
+    if (C > 3) {
+        acc3 = warp_sum(acc3);
+        if (lane == 0) y[static_cast<size_t>(3) * rows + r] = fin(acc3);
+    }
+}
+
+// M3. Split-K Small-Rows BF16 GEMV for `C in 1..=4` concurrent slots (0-ULP == q4_bf16_gemv_small).
+// Grid: `(rows, 1)`, Block: `256` (8 warps = 1 row/CTA).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_bf16_gemv_small_c4(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int rows,
+    int cols,
+    int C,
+    int post_op) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const uint4* w4 = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(r) * cols);
+    const int n8 = cols >> 3;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    const float4* x0 = reinterpret_cast<const float4*>(x);
+    const float4* x1 = reinterpret_cast<const float4*>(x + (C > 1 ? static_cast<size_t>(cols) : 0u));
+    const float4* x2 = reinterpret_cast<const float4*>(x + (C > 2 ? static_cast<size_t>(2) * cols : 0u));
+    const float4* x3 = reinterpret_cast<const float4*>(x + (C > 3 ? static_cast<size_t>(3) * cols : 0u));
+
+    for (int i = tid; i < n8; i += 256) {
+        const uint4 wv = w4[i];
+        const float f0 = bf16_to_f32(wv.x & 0xFFFFu);
+        const float f1 = bf16_to_f32(wv.x >> 16);
+        const float f2 = bf16_to_f32(wv.y & 0xFFFFu);
+        const float f3 = bf16_to_f32(wv.y >> 16);
+        const float f4 = bf16_to_f32(wv.z & 0xFFFFu);
+        const float f5 = bf16_to_f32(wv.z >> 16);
+        const float f6 = bf16_to_f32(wv.w & 0xFFFFu);
+        const float f7 = bf16_to_f32(wv.w >> 16);
+        {
+            const float4 a = x0[i * 2 + 0], b = x0[i * 2 + 1];
+            acc0 = fmaf(f0, a.x, acc0); acc0 = fmaf(f1, a.y, acc0);
+            acc0 = fmaf(f2, a.z, acc0); acc0 = fmaf(f3, a.w, acc0);
+            acc0 = fmaf(f4, b.x, acc0); acc0 = fmaf(f5, b.y, acc0);
+            acc0 = fmaf(f6, b.z, acc0); acc0 = fmaf(f7, b.w, acc0);
+        }
+        if (C > 1) {
+            const float4 a = x1[i * 2 + 0], b = x1[i * 2 + 1];
+            acc1 = fmaf(f0, a.x, acc1); acc1 = fmaf(f1, a.y, acc1);
+            acc1 = fmaf(f2, a.z, acc1); acc1 = fmaf(f3, a.w, acc1);
+            acc1 = fmaf(f4, b.x, acc1); acc1 = fmaf(f5, b.y, acc1);
+            acc1 = fmaf(f6, b.z, acc1); acc1 = fmaf(f7, b.w, acc1);
+        }
+        if (C > 2) {
+            const float4 a = x2[i * 2 + 0], b = x2[i * 2 + 1];
+            acc2 = fmaf(f0, a.x, acc2); acc2 = fmaf(f1, a.y, acc2);
+            acc2 = fmaf(f2, a.z, acc2); acc2 = fmaf(f3, a.w, acc2);
+            acc2 = fmaf(f4, b.x, acc2); acc2 = fmaf(f5, b.y, acc2);
+            acc2 = fmaf(f6, b.z, acc2); acc2 = fmaf(f7, b.w, acc2);
+        }
+        if (C > 3) {
+            const float4 a = x3[i * 2 + 0], b = x3[i * 2 + 1];
+            acc3 = fmaf(f0, a.x, acc3); acc3 = fmaf(f1, a.y, acc3);
+            acc3 = fmaf(f2, a.z, acc3); acc3 = fmaf(f3, a.w, acc3);
+            acc3 = fmaf(f4, b.x, acc3); acc3 = fmaf(f5, b.y, acc3);
+            acc3 = fmaf(f6, b.z, acc3); acc3 = fmaf(f7, b.w, acc3);
+        }
+    }
+
+    acc0 = warp_sum(acc0);
+    if (C > 1) acc1 = warp_sum(acc1);
+    if (C > 2) acc2 = warp_sum(acc2);
+    if (C > 3) acc3 = warp_sum(acc3);
+
+    __shared__ float s_w[4][8];
+    if ((tid & 31) == 0) {
+        const int w = tid >> 5;
+        s_w[0][w] = acc0;
+        if (C > 1) s_w[1][w] = acc1;
+        if (C > 2) s_w[2][w] = acc2;
+        if (C > 3) s_w[3][w] = acc3;
+    }
+    __syncthreads();
+    if (tid < C) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += s_w[tid][i];
+        if (post_op == 1) tot = silu_f32(tot * 0.25f);
+        else if (post_op == 2) tot = sigmoid_f32(tot);
+        y[static_cast<size_t>(tid) * rows + r] = tot;
+    }
 }
