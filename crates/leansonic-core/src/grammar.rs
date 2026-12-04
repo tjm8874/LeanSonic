@@ -1,0 +1,1651 @@
+//! Pure-Rust Deterministic JSON Schema / Tool Grammar Engine, Packed `uint32_t`
+//! Allow-Bitset LRU Cache, Forced Continuation (Jump-Forward), and Speculative
+//! Draft Pruning (`Issue #454`).
+//!
+//! # Formal Correspondence (`spec/LeanSonic/Proofs/GrammarBitset.lean`)
+//! - `AllowBitset`: packed `(n_vocab + 31) / 32` `u32` words (`32x` smaller than `f32[n_vocab]`),
+//!   matching `bitset_word_in_bounds`, `bitset_bit_in_bounds`, `bitset_bytes_le_f32_logits`.
+//! - `apply_to_logits`: masks bit-0 tokens to `-inf` and preserves bit-1 logits bit-for-bit
+//!   (`disallowed_token_masked_out`, `allowed_token_preserves_logit`, `masked_argmax_sound`).
+//! - `forced_continuation`: Jump-Forward extraction matching `forced_token_unique_equivalence`.
+//! - `prune_spec_draft`: truncates speculative draft sequences (`DFlash 2` / `MTP` / `Suffix`)
+//!   at the first grammar-violating token (`prune_draft_all_valid`).
+//!
+//! Design attribution: Inspired by `jesdga95/basalt` (MIT License, PR #1148 / #1151)
+//! end-to-end `uint32_t` bitset masking and forced continuation; clean-room pure Rust
+//! implementation with zero external crates (Gate 0).
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+// ---------------------------------------------------------------------------
+// 1. Packed `uint32_t` Allow-Bitset (32x smaller than `f32[n_vocab]`)
+// ---------------------------------------------------------------------------
+
+/// Number of `u32` words required for `n_vocab` allow bits (`(n_vocab + 31) / 32`).
+#[inline]
+pub const fn bitset_words(n_vocab: usize) -> usize {
+    n_vocab.div_ceil(32)
+}
+
+/// Packed `uint32_t` vocabulary allow-bitset ready for direct H2D transfer (~31 KB for 248K vocab).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowBitset {
+    n_vocab: usize,
+    words: Vec<u32>,
+}
+
+impl AllowBitset {
+    /// Allocate an empty bitset (all tokens disallowed).
+    pub fn new_empty(n_vocab: usize) -> Self {
+        Self {
+            n_vocab,
+            words: vec![0u32; bitset_words(n_vocab)],
+        }
+    }
+
+    /// Allocate a full bitset (all tokens `0..n_vocab` allowed; trailing pad bits are 0).
+    pub fn new_all(n_vocab: usize) -> Self {
+        let mut words = vec![u32::MAX; bitset_words(n_vocab)];
+        let rem = n_vocab & 31;
+        if rem != 0 {
+            if let Some(last) = words.last_mut() {
+                *last = (1u32 << rem) - 1;
+            }
+        }
+        Self { n_vocab, words }
+    }
+
+    #[inline]
+    pub fn n_vocab(&self) -> usize {
+        self.n_vocab
+    }
+
+    #[inline]
+    pub fn as_u32_slice(&self) -> &[u32] {
+        &self.words
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.words.len() * 4
+    }
+
+    #[inline]
+    pub fn allow(&mut self, token_id: usize) {
+        if token_id < self.n_vocab {
+            self.words[token_id >> 5] |= 1u32 << (token_id & 31);
+        }
+    }
+
+    #[inline]
+    pub fn disallow(&mut self, token_id: usize) {
+        if token_id < self.n_vocab {
+            self.words[token_id >> 5] &= !(1u32 << (token_id & 31));
+        }
+    }
+
+    #[inline]
+    pub fn is_allowed(&self, token_id: usize) -> bool {
+        if token_id >= self.n_vocab {
+            return false;
+        }
+        ((self.words[token_id >> 5] >> (token_id & 31)) & 1u32) != 0
+    }
+
+    /// Count how many tokens are currently allowed.
+    pub fn count_allowed(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// If **exactly one** token is allowed in the entire bitset, return its token ID.
+    /// By `forced_token_unique_equivalence` in `GrammarBitset.lean`, Jump-Forward can emit
+    /// this token directly with 100% output equivalence to running the model!
+    pub fn unique_allowed_token(&self) -> Option<u32> {
+        let mut found: Option<u32> = None;
+        for (wi, &w) in self.words.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            if w.count_ones() > 1 || found.is_some() {
+                return None;
+            }
+            let bit = w.trailing_zeros() as usize;
+            let tok = (wi << 5) + bit;
+            if tok < self.n_vocab {
+                found = Some(tok as u32);
+            }
+        }
+        found
+    }
+
+    /// Apply packed allow-bitset to a host logit slice: disallowed tokens become `-inf`,
+    /// allowed tokens are preserved bit-for-bit (`0-ULP`).
+    pub fn apply_to_logits(&self, logits: &mut [f32]) {
+        let limit = logits.len().min(self.n_vocab);
+        for (i, slot) in logits.iter_mut().enumerate().take(limit) {
+            if !self.is_allowed(i) {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure-Rust JSON Schema AST & OpenAI `response_format` Parser
+// ---------------------------------------------------------------------------
+
+/// Supported JSON Schema subset for deterministic structured output and tool arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum JsonSchema {
+    Object {
+        /// Ordered `(property_name, schema, is_required)` list.
+        properties: Vec<(String, JsonSchema, bool)>,
+    },
+    Array {
+        items: Box<JsonSchema>,
+    },
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Null,
+    /// Exact serialized JSON literals (e.g., `"\"red\""`, `"1"`, `"true"`).
+    Enum(Vec<String>),
+    /// Single exact serialized JSON literal.
+    Const(String),
+    /// Arbitrary valid JSON object (`response_format: {"type": "json_object"}`).
+    AnyJsonObject,
+}
+
+/// Parsed OpenAI `response_format` field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResponseFormat {
+    Text,
+    JsonObject,
+    JsonSchema { name: String, schema: JsonSchema },
+}
+
+// Minimal recursive-descent JSON value parser (zero external crates).
+#[derive(Debug, Clone, PartialEq)]
+enum JVal {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<JVal>),
+    Obj(Vec<(String, JVal)>),
+}
+
+impl JVal {
+    fn to_canonical_json(&self) -> String {
+        match self {
+            JVal::Null => "null".to_string(),
+            JVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            JVal::Num(s) => s.clone(),
+            JVal::Str(s) => encode_json_string(s),
+            JVal::Arr(xs) => {
+                let mut out = String::from("[");
+                for (i, x) in xs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&x.to_canonical_json());
+                }
+                out.push(']');
+                out
+            }
+            JVal::Obj(kvs) => {
+                let mut out = String::from("{");
+                for (i, (k, v)) in kvs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&encode_json_string(k));
+                    out.push_str(": ");
+                    out.push_str(&v.to_canonical_json());
+                }
+                out.push('}');
+                out
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&JVal> {
+        match self {
+            JVal::Obj(kvs) => kvs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+fn encode_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<JVal, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(JVal::Str),
+            Some(b't') => {
+                self.expect_bytes(b"true")?;
+                Ok(JVal::Bool(true))
+            }
+            Some(b'f') => {
+                self.expect_bytes(b"false")?;
+                Ok(JVal::Bool(false))
+            }
+            Some(b'n') => {
+                self.expect_bytes(b"null")?;
+                Ok(JVal::Null)
+            }
+            Some(b'-' | b'0'..=b'9') => self.parse_number().map(JVal::Num),
+            other => Err(format!(
+                "unexpected JSON token {:?} at offset {}",
+                other.map(|b| b as char),
+                self.pos
+            )),
+        }
+    }
+
+    fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("expected {:?} at offset {}", lit, self.pos))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected '\"' at offset {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            }
+            if b == b'\\' {
+                if self.pos >= self.bytes.len() {
+                    return Err("unterminated JSON string escape".into());
+                }
+                let esc = self.bytes[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    other => out.push(other as char),
+                }
+            } else {
+                // Handle UTF-8 multi-byte characters cleanly.
+                let start = self.pos - 1;
+                let s = std::str::from_utf8(&self.bytes[start..])
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                let ch = s.chars().next().ok_or("unexpected EOF")?;
+                out.push(ch);
+                self.pos = start + ch.len_utf8();
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn parse_number(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .map(|s| s.to_string())
+            .map_err(|_| "invalid UTF-8 in number".into())
+    }
+
+    fn parse_array(&mut self) -> Result<JVal, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JVal::Arr(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JVal::Arr(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JVal, String> {
+        self.pos += 1; // '{'
+        let mut kvs = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JVal::Obj(kvs));
+        }
+        loop {
+            self.skip_ws();
+            let k = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at offset {}", self.pos));
+            }
+            self.pos += 1;
+            let v = self.parse_value()?;
+            kvs.push((k, v));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JVal::Obj(kvs));
+                }
+                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+            }
+        }
+    }
+}
+
+impl JsonSchema {
+    /// Parse a JSON Schema document into a deterministic `JsonSchema` AST.
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let mut p = JsonParser::new(raw);
+        let val = p.parse_value()?;
+        Self::from_jval(&val)
+    }
+
+    fn from_jval(val: &JVal) -> Result<Self, String> {
+        if let Some(c) = val.get("const") {
+            return Ok(JsonSchema::Const(c.to_canonical_json()));
+        }
+        if let Some(JVal::Arr(variants)) = val.get("enum") {
+            if variants.is_empty() {
+                return Err("JSON Schema `enum` must be non-empty".into());
+            }
+            let lits = variants.iter().map(JVal::to_canonical_json).collect();
+            return Ok(JsonSchema::Enum(lits));
+        }
+        let ty = val.get("type").and_then(JVal::as_str).unwrap_or("object");
+        match ty {
+            "object" => {
+                let mut required_names: Vec<String> = Vec::new();
+                if let Some(JVal::Arr(req)) = val.get("required") {
+                    for r in req {
+                        if let Some(s) = r.as_str() {
+                            required_names.push(s.to_string());
+                        }
+                    }
+                }
+                let mut props = Vec::new();
+                if let Some(JVal::Obj(prop_kvs)) = val.get("properties") {
+                    for (k, pv) in prop_kvs {
+                        let is_req = required_names.iter().any(|r| r == k);
+                        props.push((k.clone(), Self::from_jval(pv)?, is_req));
+                    }
+                }
+                if props.is_empty() {
+                    Ok(JsonSchema::AnyJsonObject)
+                } else {
+                    Ok(JsonSchema::Object { properties: props })
+                }
+            }
+            "array" => {
+                let item_schema = match val.get("items") {
+                    Some(iv) => Self::from_jval(iv)?,
+                    None => JsonSchema::String,
+                };
+                Ok(JsonSchema::Array {
+                    items: Box::new(item_schema),
+                })
+            }
+            "string" => Ok(JsonSchema::String),
+            "integer" => Ok(JsonSchema::Integer),
+            "number" => Ok(JsonSchema::Number),
+            "boolean" => Ok(JsonSchema::Boolean),
+            "null" => Ok(JsonSchema::Null),
+            other => Err(format!("unsupported JSON Schema type `{other}`")),
+        }
+    }
+}
+
+/// Parse OpenAI `response_format` from a chat completion request body.
+pub fn parse_response_format_str(raw_field_json: &str) -> Result<ResponseFormat, String> {
+    let mut p = JsonParser::new(raw_field_json);
+    let val = p.parse_value()?;
+    let ty = val
+        .get("type")
+        .and_then(JVal::as_str)
+        .ok_or("missing `response_format.type`")?;
+    match ty {
+        "text" => Ok(ResponseFormat::Text),
+        "json_object" => Ok(ResponseFormat::JsonObject),
+        "json_schema" => {
+            let js = val
+                .get("json_schema")
+                .ok_or("missing `response_format.json_schema`")?;
+            let name = js
+                .get("name")
+                .and_then(JVal::as_str)
+                .unwrap_or("response")
+                .to_string();
+            let schema_val = js
+                .get("schema")
+                .ok_or("missing `response_format.json_schema.schema`")?;
+            let schema = JsonSchema::from_jval(schema_val)?;
+            Ok(ResponseFormat::JsonSchema { name, schema })
+        }
+        other => Err(format!("unsupported `response_format.type`: `{other}`")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Deterministic Byte-Level Grammar Automaton (`GrammarState`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Frame {
+    /// Emit exact bytes `bytes[pos..]` (enables 100% deterministic Jump-Forward!).
+    Literal {
+        bytes: Vec<u8>,
+        pos: usize,
+    },
+    /// Emit one of several exact literals (supports `enum` and multi-tool common prefix Jump-Forward!).
+    LiteralUnion {
+        alts: Vec<Vec<u8>>,
+        pos: usize,
+    },
+    /// Emit a JSON schema value.
+    Schema(JsonSchema),
+    /// Inside a JSON string `"..."` after the opening quote.
+    StringBody {
+        escaped: bool,
+    },
+    /// Integer grammar: optional `-`, then digits.
+    IntStart,
+    IntFirstDigit,
+    IntDigits,
+    /// Number grammar: optional `-`, digits, optional `.digits`.
+    NumStart,
+    NumFirstDigit,
+    NumDigits,
+    NumFracFirst,
+    NumFracDigits,
+    /// Ordered object properties emitter: emits required fields deterministically,
+    /// and optionally skips/emits non-required fields.
+    ObjectFields {
+        properties: Vec<(String, JsonSchema, bool)>,
+        idx: usize,
+        emitted_any: bool,
+    },
+    /// Array items emitter after `[`.
+    ArrayNext {
+        item: JsonSchema,
+        emitted_any: bool,
+    },
+    /// Generic balanced JSON object `{...}` for `response_format: {"type": "json_object"}`.
+    AnyJsonObj {
+        depth: usize,
+        in_str: bool,
+        escaped: bool,
+    },
+}
+
+/// Deterministic byte-level grammar state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GrammarState {
+    /// Execution stack: top of stack (`stack.last()`) is the active frame.
+    stack: Vec<Frame>,
+}
+
+impl GrammarState {
+    /// Build initial grammar state for a JSON Schema.
+    pub fn from_json_schema(schema: JsonSchema) -> Self {
+        let mut st = Self {
+            stack: vec![Frame::Schema(schema)],
+        };
+        st.normalize();
+        st
+    }
+
+    /// Build initial grammar state for a tool-call wrapper around a JSON Schema
+    /// (e.g., prefix `"<tool_call>\n<function=get_weather>\n"`, suffix `"\n</tool_call>"`).
+    pub fn from_wrapped_schema(prefix: &[u8], schema: JsonSchema, suffix: &[u8]) -> Self {
+        let mut stack = Vec::new();
+        if !suffix.is_empty() {
+            stack.push(Frame::Literal {
+                bytes: suffix.to_vec(),
+                pos: 0,
+            });
+        }
+        stack.push(Frame::Schema(schema));
+        if !prefix.is_empty() {
+            stack.push(Frame::Literal {
+                bytes: prefix.to_vec(),
+                pos: 0,
+            });
+        }
+        let mut st = Self { stack };
+        st.normalize();
+        st
+    }
+
+    /// Build initial grammar state for multiple tools sharing a common prefix
+    /// (e.g., `tools = [("get_weather", schema1), ("get_time", schema2)]` with prefix `"{\"tool\": \""`).
+    /// Common prefix across all tool names is automatically extracted by Jump-Forward!
+    pub fn from_multi_tool_names(prefix: &[u8], tool_names: &[&str]) -> Self {
+        let alts: Vec<Vec<u8>> = tool_names
+            .iter()
+            .map(|n| {
+                let mut v = Vec::with_capacity(prefix.len() + n.len());
+                v.extend_from_slice(prefix);
+                v.extend_from_slice(n.as_bytes());
+                v
+            })
+            .collect();
+        let mut st = Self {
+            stack: vec![Frame::LiteralUnion { alts, pos: 0 }],
+        };
+        st.normalize();
+        st
+    }
+
+    /// True iff the grammar has reached a valid complete state (EOS allowed).
+    #[inline]
+    pub fn is_accepting(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    /// Expand `Frame::Schema(...)` deterministically so the top frame is ready for byte transitions.
+    fn normalize(&mut self) {
+        while let Some(top) = self.stack.last() {
+            match top {
+                Frame::Literal { bytes, pos } if *pos >= bytes.len() => {
+                    self.stack.pop();
+                }
+                Frame::LiteralUnion { alts, pos } if alts.len() == 1 && *pos >= alts[0].len() => {
+                    self.stack.pop();
+                }
+                Frame::Schema(_) => {
+                    let Some(Frame::Schema(schema)) = self.stack.pop() else {
+                        unreachable!()
+                    };
+                    match schema {
+                        JsonSchema::Object { properties } => {
+                            self.stack.push(Frame::ObjectFields {
+                                properties,
+                                idx: 0,
+                                emitted_any: false,
+                            });
+                            self.stack.push(Frame::Literal {
+                                bytes: b"{".to_vec(),
+                                pos: 0,
+                            });
+                        }
+                        JsonSchema::Array { items } => {
+                            self.stack.push(Frame::ArrayNext {
+                                item: *items,
+                                emitted_any: false,
+                            });
+                            self.stack.push(Frame::Literal {
+                                bytes: b"[".to_vec(),
+                                pos: 0,
+                            });
+                        }
+                        JsonSchema::String => {
+                            self.stack.push(Frame::StringBody { escaped: false });
+                            self.stack.push(Frame::Literal {
+                                bytes: b"\"".to_vec(),
+                                pos: 0,
+                            });
+                        }
+                        JsonSchema::Integer => self.stack.push(Frame::IntStart),
+                        JsonSchema::Number => self.stack.push(Frame::NumStart),
+                        JsonSchema::Boolean => self.stack.push(Frame::LiteralUnion {
+                            alts: vec![b"true".to_vec(), b"false".to_vec()],
+                            pos: 0,
+                        }),
+                        JsonSchema::Null => self.stack.push(Frame::Literal {
+                            bytes: b"null".to_vec(),
+                            pos: 0,
+                        }),
+                        JsonSchema::Enum(lits) => self.stack.push(Frame::LiteralUnion {
+                            alts: lits.into_iter().map(String::into_bytes).collect(),
+                            pos: 0,
+                        }),
+                        JsonSchema::Const(lit) => self.stack.push(Frame::Literal {
+                            bytes: lit.into_bytes(),
+                            pos: 0,
+                        }),
+                        JsonSchema::AnyJsonObject => {
+                            self.stack.push(Frame::AnyJsonObj {
+                                depth: 1,
+                                in_str: false,
+                                escaped: false,
+                            });
+                            self.stack.push(Frame::Literal {
+                                bytes: b"{".to_vec(),
+                                pos: 0,
+                            });
+                        }
+                    }
+                }
+                Frame::ObjectFields {
+                    properties,
+                    idx,
+                    emitted_any: _,
+                } => {
+                    // If next property is required, immediately push its literal key + value schema!
+                    if *idx < properties.len() && properties[*idx].2 {
+                        let Some(Frame::ObjectFields {
+                            properties,
+                            idx,
+                            emitted_any,
+                        }) = self.stack.pop()
+                        else {
+                            unreachable!()
+                        };
+                        let (key, val_schema, _) = properties[idx].clone();
+                        let mut key_lit = Vec::new();
+                        if emitted_any {
+                            key_lit.extend_from_slice(b", ");
+                        }
+                        key_lit.extend_from_slice(encode_json_string(&key).as_bytes());
+                        key_lit.extend_from_slice(b": ");
+                        self.stack.push(Frame::ObjectFields {
+                            properties,
+                            idx: idx + 1,
+                            emitted_any: true,
+                        });
+                        self.stack.push(Frame::Schema(val_schema));
+                        self.stack.push(Frame::Literal {
+                            bytes: key_lit,
+                            pos: 0,
+                        });
+                    } else if *idx >= properties.len() {
+                        self.stack.pop();
+                        self.stack.push(Frame::Literal {
+                            bytes: b"}".to_vec(),
+                            pos: 0,
+                        });
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Compute exact 256-bit allowed next-byte mask `[u64; 4]`.
+    pub fn allowed_bytes(&self) -> [u64; 4] {
+        let mut mask = [0u64; 4];
+        for b in 0u8..=255u8 {
+            if self.advance_byte(b).is_some() {
+                mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+        }
+        mask
+    }
+
+    /// Advance the grammar by a single byte `b`. Returns `None` if `b` violates the grammar.
+    pub fn advance_byte(&self, b: u8) -> Option<Self> {
+        let mut next = self.clone();
+        let top = next.stack.pop()?;
+        match top {
+            Frame::Literal { bytes, pos } => {
+                if bytes.get(pos).copied() != Some(b) {
+                    return None;
+                }
+                if pos + 1 < bytes.len() {
+                    next.stack.push(Frame::Literal {
+                        bytes,
+                        pos: pos + 1,
+                    });
+                }
+            }
+            Frame::LiteralUnion { alts, pos } => {
+                let matching: Vec<Vec<u8>> = alts
+                    .into_iter()
+                    .filter(|a| a.get(pos).copied() == Some(b))
+                    .collect();
+                if matching.is_empty() {
+                    return None;
+                }
+                let exact_done = matching.iter().any(|a| a.len() == pos + 1);
+                let longer: Vec<Vec<u8>> =
+                    matching.into_iter().filter(|a| a.len() > pos + 1).collect();
+                if !longer.is_empty() {
+                    next.stack.push(Frame::LiteralUnion {
+                        alts: longer,
+                        pos: pos + 1,
+                    });
+                } else if !exact_done {
+                    return None;
+                }
+            }
+            Frame::StringBody { escaped } => {
+                if escaped {
+                    if matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                        next.stack.push(Frame::StringBody { escaped: false });
+                    } else {
+                        return None;
+                    }
+                } else if b == b'"' {
+                    // Close string!
+                } else if b == b'\\' {
+                    next.stack.push(Frame::StringBody { escaped: true });
+                } else if b >= 0x20 {
+                    next.stack.push(Frame::StringBody { escaped: false });
+                } else {
+                    return None;
+                }
+            }
+            Frame::IntStart => {
+                if b == b'-' {
+                    next.stack.push(Frame::IntFirstDigit);
+                } else if b.is_ascii_digit() {
+                    next.stack.push(Frame::IntDigits);
+                } else {
+                    return None;
+                }
+            }
+            Frame::IntFirstDigit => {
+                if b.is_ascii_digit() {
+                    next.stack.push(Frame::IntDigits);
+                } else {
+                    return None;
+                }
+            }
+            Frame::IntDigits => {
+                if b.is_ascii_digit() {
+                    next.stack.push(Frame::IntDigits);
+                } else {
+                    // Integer finished; delegate `b` to parent frame!
+                    next.normalize();
+                    return next.advance_byte(b);
+                }
+            }
+            Frame::NumStart => {
+                if b == b'-' {
+                    next.stack.push(Frame::NumFirstDigit);
+                } else if b.is_ascii_digit() {
+                    next.stack.push(Frame::NumDigits);
+                } else {
+                    return None;
+                }
+            }
+            Frame::NumFirstDigit => {
+                if b.is_ascii_digit() {
+                    next.stack.push(Frame::NumDigits);
+                } else {
+                    return None;
+                }
+            }
+            Frame::NumDigits => {
+                if b.is_ascii_digit() {
+                    next.stack.push(Frame::NumDigits);
+                } else if b == b'.' {
+                    next.stack.push(Frame::NumFracFirst);
+                } else {
+                    next.normalize();
+                    return next.advance_byte(b);
+                }
+            }
+            Frame::NumFracFirst => {
+                if b.is_ascii_digit() {
+                    next.stack.push(Frame::NumFracDigits);
+                } else {
+                    return None;
+                }
+            }
+            Frame::NumFracDigits => {
+                if b.is_ascii_digit() {
+                    next.stack.push(Frame::NumFracDigits);
+                } else {
+                    next.normalize();
+                    return next.advance_byte(b);
+                }
+            }
+            Frame::ObjectFields {
+                properties,
+                idx,
+                emitted_any,
+            } => {
+                // Optional property at `idx`: either close `}` (skip remaining optional fields
+                // if none of `idx..` are required) or emit this optional property!
+                let any_later_required = properties[idx..].iter().any(|(_, _, r)| *r);
+                if b == b'}' && !any_later_required {
+                    // Object closed!
+                } else {
+                    let (key, val_schema, _) = properties[idx].clone();
+                    let mut key_lit = Vec::new();
+                    if emitted_any {
+                        key_lit.extend_from_slice(b", ");
+                    }
+                    key_lit.extend_from_slice(encode_json_string(&key).as_bytes());
+                    key_lit.extend_from_slice(b": ");
+                    if key_lit.first().copied() != Some(b) {
+                        return None;
+                    }
+                    next.stack.push(Frame::ObjectFields {
+                        properties,
+                        idx: idx + 1,
+                        emitted_any: true,
+                    });
+                    next.stack.push(Frame::Schema(val_schema));
+                    if key_lit.len() > 1 {
+                        next.stack.push(Frame::Literal {
+                            bytes: key_lit,
+                            pos: 1,
+                        });
+                    }
+                }
+            }
+            Frame::ArrayNext { item, emitted_any } => {
+                if b == b']' {
+                    // Array closed!
+                } else if !emitted_any {
+                    next.stack.push(Frame::ArrayNext {
+                        item: item.clone(),
+                        emitted_any: true,
+                    });
+                    next.stack.push(Frame::Schema(item));
+                    next.normalize();
+                    return next.advance_byte(b);
+                } else if b == b',' {
+                    next.stack.push(Frame::ArrayNext {
+                        item: item.clone(),
+                        emitted_any: true,
+                    });
+                    next.stack.push(Frame::Schema(item));
+                    next.stack.push(Frame::Literal {
+                        bytes: b" ".to_vec(),
+                        pos: 0,
+                    });
+                } else {
+                    return None;
+                }
+            }
+            Frame::AnyJsonObj {
+                mut depth,
+                mut in_str,
+                mut escaped,
+            } => {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    } else if b < 0x20 {
+                        return None;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                next.normalize();
+                                return Some(next);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                next.stack.push(Frame::AnyJsonObj {
+                    depth,
+                    in_str,
+                    escaped,
+                });
+            }
+            Frame::Schema(_) => unreachable!("normalized before advance_byte"),
+        }
+        next.normalize();
+        Some(next)
+    }
+
+    /// Advance by a slice of bytes, returning `None` if any byte is disallowed.
+    pub fn advance_bytes(&self, bytes: &[u8]) -> Option<Self> {
+        let mut cur = self.clone();
+        for &b in bytes {
+            cur = cur.advance_byte(b)?;
+        }
+        Some(cur)
+    }
+
+    /// Extract the maximal deterministic forced byte prefix (`Jump-Forward`!):
+    /// follows consecutive states where **exactly one** byte is allowed and the state
+    /// is not yet accepting.
+    pub fn forced_prefix_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cur = self.clone();
+        for _ in 0..256 {
+            if cur.is_accepting() {
+                break;
+            }
+            let mask = cur.allowed_bytes();
+            let count: u32 = mask.iter().map(|w| w.count_ones()).sum();
+            if count != 1 {
+                break;
+            }
+            let mut forced_b = 0u8;
+            for (wi, &w) in mask.iter().enumerate() {
+                if w != 0 {
+                    forced_b = ((wi << 6) + w.trailing_zeros() as usize) as u8;
+                    break;
+                }
+            }
+            let Some(nxt) = cur.advance_byte(forced_b) else {
+                break;
+            };
+            out.push(forced_b);
+            cur = nxt;
+        }
+        out
+    }
+
+    fn state_hash(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Compiled Token-Level Grammar Engine (`CompiledGrammar` + LRU Bitset Cache)
+// ---------------------------------------------------------------------------
+
+/// Token-level grammar engine with:
+/// - Packed `uint32_t` `AllowBitset` LRU cache (`~31 KB`/state for 248K vocab)
+/// - Forced Continuation (`Jump-Forward`) token extraction
+/// - Speculative draft pruning (`DFlash 2` / `MTP` / `Suffix`)
+/// - Control-token ID transitions (`#447` empty-byte control tokens)
+pub struct CompiledGrammar {
+    state: GrammarState,
+    vocab_bytes: Vec<Vec<u8>>,
+    /// First-byte bucket index (`first_byte -> Vec<token_id>`) for O(allowed_tokens) bitset build.
+    first_byte_buckets: Vec<Vec<u32>>,
+    eos_token_ids: Vec<u32>,
+    /// Control token IDs (such as `<|content_invoke_tool_json|>`) that transition from
+    /// an initial pre-grammar state into the structured JSON state even with empty byte strings.
+    control_token_transitions: Vec<(u32, GrammarState)>,
+    /// Waiting for an explicit control-token opener before entering `state` (optional `#447` mode).
+    awaiting_control_opener: bool,
+    /// LRU cache: `state_hash -> (stamp, AllowBitset)`.
+    cache: HashMap<u64, (u64, AllowBitset)>,
+    cache_cap: usize,
+    clock: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+impl CompiledGrammar {
+    /// Compile a grammar over `vocab_bytes` (`n_vocab` entries) with EOS token IDs and LRU capacity.
+    pub fn new(
+        initial_state: GrammarState,
+        vocab_bytes: Vec<Vec<u8>>,
+        eos_token_ids: Vec<u32>,
+        cache_cap: usize,
+    ) -> Self {
+        let mut first_byte_buckets = vec![Vec::new(); 256];
+        for (tid, bytes) in vocab_bytes.iter().enumerate() {
+            if let Some(&b0) = bytes.first() {
+                first_byte_buckets[b0 as usize].push(tid as u32);
+            }
+        }
+        Self {
+            state: initial_state,
+            vocab_bytes,
+            first_byte_buckets,
+            eos_token_ids,
+            control_token_transitions: Vec::new(),
+            awaiting_control_opener: false,
+            cache: HashMap::new(),
+            cache_cap: cache_cap.max(1),
+            clock: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+        }
+    }
+
+    /// Register an empty-byte control token opener (e.g. `<|content_invoke_tool_json|>`, `#447`)
+    /// that must fire first and transition into `target_state`.
+    pub fn with_control_opener(mut self, opener_token_id: u32, target_state: GrammarState) -> Self {
+        self.control_token_transitions
+            .push((opener_token_id, target_state));
+        self.awaiting_control_opener = true;
+        self
+    }
+
+    #[inline]
+    pub fn state(&self) -> &GrammarState {
+        &self.state
+    }
+
+    #[inline]
+    pub fn is_accepting(&self) -> bool {
+        !self.awaiting_control_opener && self.state.is_accepting()
+    }
+
+    /// Return the packed `uint32_t` allow-bitset for the current state (LRU cached).
+    pub fn allow_bitset(&mut self) -> &AllowBitset {
+        let n_vocab = self.vocab_bytes.len();
+        if self.awaiting_control_opener {
+            // Distinct sentinel hash for awaiting control-opener state.
+            let key = 0xFFFF_FFFF_FFFF_0001u64;
+            self.clock += 1;
+            let clk = self.clock;
+            if let Some(entry) = self.cache.get_mut(&key) {
+                entry.0 = clk;
+                self.cache_hits += 1;
+                return &self.cache.get(&key).unwrap().1;
+            }
+            self.cache_misses += 1;
+            let mut bs = AllowBitset::new_empty(n_vocab);
+            for &(tid, _) in &self.control_token_transitions {
+                bs.allow(tid as usize);
+            }
+            self.insert_cache(key, bs);
+            return &self.cache.get(&key).unwrap().1;
+        }
+
+        let key = self.state.state_hash();
+        self.clock += 1;
+        let clk = self.clock;
+        if let Some(entry) = self.cache.get_mut(&key) {
+            entry.0 = clk;
+            self.cache_hits += 1;
+            return &self.cache.get(&key).unwrap().1;
+        }
+        self.cache_misses += 1;
+        let mut bs = AllowBitset::new_empty(n_vocab);
+        if self.state.is_accepting() {
+            for &eos in &self.eos_token_ids {
+                bs.allow(eos as usize);
+            }
+        } else {
+            let allowed_first = self.state.allowed_bytes();
+            for (wi, &word) in allowed_first.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let b0 = (wi << 6) + bit;
+                    for &tid in &self.first_byte_buckets[b0] {
+                        let bytes = &self.vocab_bytes[tid as usize];
+                        if self.state.advance_bytes(bytes).is_some() {
+                            bs.allow(tid as usize);
+                        }
+                    }
+                }
+            }
+        }
+        self.insert_cache(key, bs);
+        &self.cache.get(&key).unwrap().1
+    }
+
+    fn insert_cache(&mut self, key: u64, bs: AllowBitset) {
+        if self.cache.len() >= self.cache_cap {
+            if let Some((&oldest_k, _)) = self.cache.iter().min_by_key(|(_, (stamp, _))| *stamp) {
+                self.cache.remove(&oldest_k);
+            }
+        }
+        self.cache.insert(key, (self.clock, bs));
+    }
+
+    /// Advance grammar state by one emitted token ID. Returns `false` if invalid.
+    pub fn advance_token(&mut self, token_id: u32) -> bool {
+        if self.awaiting_control_opener {
+            if let Some((_, target)) = self
+                .control_token_transitions
+                .iter()
+                .find(|(tid, _)| *tid == token_id)
+                .cloned()
+            {
+                self.state = target;
+                self.awaiting_control_opener = false;
+                return true;
+            }
+            return false;
+        }
+        if self.state.is_accepting() && self.eos_token_ids.contains(&token_id) {
+            return true;
+        }
+        let Some(bytes) = self.vocab_bytes.get(token_id as usize) else {
+            return false;
+        };
+        if bytes.is_empty() {
+            return false;
+        }
+        let Some(next) = self.state.advance_bytes(bytes) else {
+            return false;
+        };
+        self.state = next;
+        true
+    }
+
+    /// Forced Continuation (`Jump-Forward`): extract a sequence of deterministically forced
+    /// token IDs from the current state (0 model forward passes required!).
+    ///
+    /// Handles both:
+    /// 1. Unique control-token opener (`awaiting_control_opener` with 1 opener ID).
+    /// 2. Unique byte-level `forced_prefix_bytes` greedily matched to longest valid vocab tokens.
+    pub fn forced_continuation(&mut self) -> Vec<u32> {
+        let mut forced = Vec::new();
+        if self.awaiting_control_opener {
+            if self.control_token_transitions.len() == 1 {
+                let (tid, target) = self.control_token_transitions[0].clone();
+                forced.push(tid);
+                self.state = target;
+                self.awaiting_control_opener = false;
+            } else {
+                return forced;
+            }
+        }
+        let prefix = self.state.forced_prefix_bytes();
+        if prefix.is_empty() {
+            return forced;
+        }
+        let mut off = 0usize;
+        while off < prefix.len() {
+            let b0 = prefix[off];
+            let rem = &prefix[off..];
+            // Pick the longest vocabulary token that is an exact prefix of `rem`.
+            let mut best: Option<(u32, usize)> = None;
+            for &tid in &self.first_byte_buckets[b0 as usize] {
+                let tb = &self.vocab_bytes[tid as usize];
+                if tb.len() <= rem.len()
+                    && rem.starts_with(tb)
+                    && best.is_none_or(|(_, blen)| tb.len() > blen)
+                {
+                    best = Some((tid, tb.len()));
+                }
+            }
+            let Some((tid, len)) = best else {
+                break;
+            };
+            if !self.advance_token(tid) {
+                break;
+            }
+            forced.push(tid);
+            off += len;
+        }
+        forced
+    }
+
+    /// Prune a speculative draft sequence (`DFlash 2` / `MTP` / `Suffix`) against the grammar,
+    /// returning the exact longest grammar-valid prefix (`prune_draft_all_valid` in `GrammarBitset.lean`).
+    pub fn prune_spec_draft(&self, draft_tokens: &[u32]) -> Vec<u32> {
+        let mut valid = Vec::with_capacity(draft_tokens.len());
+        let mut cur_state = self.state.clone();
+        let mut awaiting = self.awaiting_control_opener;
+        for &tid in draft_tokens {
+            if awaiting {
+                if let Some((_, target)) = self
+                    .control_token_transitions
+                    .iter()
+                    .find(|(id, _)| *id == tid)
+                {
+                    cur_state = target.clone();
+                    awaiting = false;
+                    valid.push(tid);
+                    continue;
+                }
+                break;
+            }
+            if cur_state.is_accepting() && self.eos_token_ids.contains(&tid) {
+                valid.push(tid);
+                break;
+            }
+            let Some(bytes) = self.vocab_bytes.get(tid as usize) else {
+                break;
+            };
+            if bytes.is_empty() {
+                break;
+            }
+            let Some(next) = cur_state.advance_bytes(bytes) else {
+                break;
+            };
+            cur_state = next;
+            valid.push(tid);
+        }
+        valid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_vocab() -> Vec<Vec<u8>> {
+        let mut v: Vec<Vec<u8>> = Vec::new();
+        // 0..128: single ASCII bytes
+        for b in 0u8..128u8 {
+            v.push(vec![b]);
+        }
+        // Multi-byte common JSON/tool tokens
+        for s in [
+            "{\"path\": \"",
+            "\", \"line\": ",
+            "\"status\": ",
+            "\"ok\"",
+            "\"err\"",
+            "true",
+            "false",
+            "null",
+            "<tool_call>\n<function=get_",
+            "weather",
+            "time",
+            "\"}",
+            "}",
+        ] {
+            v.push(s.as_bytes().to_vec());
+        }
+        // Control token (empty bytes, `#447`) at id = v.len(), EOS at id = v.len() + 1
+        v.push(Vec::new()); // control opener
+        v.push(Vec::new()); // EOS
+        v
+    }
+
+    #[test]
+    fn allow_bitset_32x_compression_and_0ulp_logit_masking() {
+        let n_vocab = 248_320;
+        let mut bs = AllowBitset::new_empty(n_vocab);
+        assert_eq!(bs.as_u32_slice().len(), n_vocab.div_ceil(32));
+        assert_eq!(bs.byte_len(), 31_040); // 31 KB vs 993 KB f32[248320] (32x smaller!)
+
+        bs.allow(42);
+        assert_eq!(bs.unique_allowed_token(), Some(42));
+        bs.allow(1000);
+        assert_eq!(bs.unique_allowed_token(), None);
+        assert_eq!(bs.count_allowed(), 2);
+
+        let mut logits = vec![1.5f32; 1024];
+        logits[42] = -0.25;
+        logits[1000] = 3.75;
+        bs.apply_to_logits(&mut logits);
+        assert_eq!(logits[42].to_bits(), (-0.25f32).to_bits()); // 0-ULP preserved
+        assert_eq!(logits[1000].to_bits(), (3.75f32).to_bits()); // 0-ULP preserved
+        assert!(logits[0].is_infinite() && logits[0].is_sign_negative());
+        assert!(logits[999].is_infinite() && logits[999].is_sign_negative());
+    }
+
+    #[test]
+    fn nested_json_schema_enum_required_and_jump_forward() {
+        let schema_str = r#"{
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "line": { "type": "integer" },
+                "meta": {
+                    "type": "object",
+                    "properties": {
+                        "status": { "type": "string", "enum": ["ok", "err"] }
+                    },
+                    "required": ["status"]
+                }
+            },
+            "required": ["path", "line", "meta"]
+        }"#;
+        let schema = JsonSchema::from_json_str(schema_str).expect("parse nested schema");
+        let vocab = test_vocab();
+        let eos = (vocab.len() - 1) as u32;
+        let mut cg = CompiledGrammar::new(
+            GrammarState::from_json_schema(schema),
+            vocab.clone(),
+            vec![eos],
+            64,
+        );
+
+        // Jump-Forward must immediately emit `{"path": "` in 1 token (0 forward passes)!
+        let jf1 = cg.forced_continuation();
+        let jf1_bytes: Vec<u8> = jf1
+            .iter()
+            .flat_map(|&id| vocab[id as usize].clone())
+            .collect();
+        assert_eq!(std::str::from_utf8(&jf1_bytes).unwrap(), "{\"path\": \"");
+
+        // Emit `"a.rs"` + closing quote
+        assert!(cg.advance_token(b'a' as u32));
+        assert!(cg.advance_token(b'"' as u32));
+
+        // Jump-Forward must immediately emit `, "line": `!
+        let jf2 = cg.forced_continuation();
+        let jf2_bytes: Vec<u8> = jf2
+            .iter()
+            .flat_map(|&id| vocab[id as usize].clone())
+            .collect();
+        assert_eq!(std::str::from_utf8(&jf2_bytes).unwrap(), ", \"line\": ");
+
+        // Bitset must reject letters and allow digits / '-'
+        let bs = cg.allow_bitset();
+        assert!(bs.is_allowed(b'4' as usize));
+        assert!(bs.is_allowed(b'-' as usize));
+        assert!(!bs.is_allowed(b'a' as usize));
+        assert!(!bs.is_allowed(eos as usize));
+
+        assert!(cg.advance_token(b'7' as u32));
+        assert!(cg.advance_token(b',' as u32));
+
+        // Jump-Forward emits ` "meta": {"status": "` (common prefix of `"ok"` and `"err"` includes `"`)!
+        let jf3 = cg.forced_continuation();
+        let jf3_bytes: Vec<u8> = jf3
+            .iter()
+            .flat_map(|&id| vocab[id as usize].clone())
+            .collect();
+        assert_eq!(
+            std::str::from_utf8(&jf3_bytes).unwrap(),
+            " \"meta\": {\"status\": \""
+        );
+
+        // Now only 'o' (ok) or 'e' (err) are allowed!
+        let bs2 = cg.allow_bitset();
+        assert!(bs2.is_allowed(b'o' as usize));
+        assert!(bs2.is_allowed(b'e' as usize));
+        assert!(!bs2.is_allowed(b'x' as usize));
+
+        // Choose 'o' -> Jump-Forward completes `k"}}` all the way to accepting!
+        assert!(cg.advance_token(b'o' as u32));
+        let jf4 = cg.forced_continuation();
+        let jf4_bytes: Vec<u8> = jf4
+            .iter()
+            .flat_map(|&id| vocab[id as usize].clone())
+            .collect();
+        assert_eq!(std::str::from_utf8(&jf4_bytes).unwrap(), "k\"}}");
+        assert!(cg.is_accepting());
+        assert_eq!(cg.allow_bitset().unique_allowed_token(), Some(eos));
+    }
+
+    #[test]
+    fn multi_tool_common_prefix_jump_forward_and_control_opener_447() {
+        let vocab = test_vocab();
+        let ctrl_opener = (vocab.len() - 2) as u32;
+        let eos = (vocab.len() - 1) as u32;
+
+        let target = GrammarState::from_multi_tool_names(
+            b"<tool_call>\n<function=",
+            &["get_weather", "get_time"],
+        );
+        let mut cg = CompiledGrammar::new(target.clone(), vocab.clone(), vec![eos], 32)
+            .with_control_opener(ctrl_opener, target);
+
+        // Before opener fires, ONLY the empty-byte control token is allowed (#447)
+        assert_eq!(cg.allow_bitset().unique_allowed_token(), Some(ctrl_opener));
+
+        // Jump-Forward fires control opener + common prefix `<tool_call>\n<function=get_`!
+        let jf = cg.forced_continuation();
+        assert_eq!(jf[0], ctrl_opener);
+        let text: Vec<u8> = jf[1..]
+            .iter()
+            .flat_map(|&id| vocab[id as usize].clone())
+            .collect();
+        assert_eq!(
+            std::str::from_utf8(&text).unwrap(),
+            "<tool_call>\n<function=get_"
+        );
+
+        // Speculative draft pruning: `[b'w', b'e', b'X', b't']` must truncate at `b'X'`!
+        let pruned = cg.prune_spec_draft(&[b'w' as u32, b'e' as u32, b'X' as u32, b't' as u32]);
+        assert_eq!(pruned, vec![b'w' as u32, b'e' as u32]);
+    }
+
+    #[test]
+    fn response_format_json_schema_parsing() {
+        let rf = parse_response_format_str(
+            r#"{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}"#,
+        )
+        .expect("parse response_format");
+        match rf {
+            ResponseFormat::JsonSchema { name, schema } => {
+                assert_eq!(name, "answer");
+                assert!(matches!(schema, JsonSchema::Object { .. }));
+            }
+            _ => panic!("expected JsonSchema"),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an SM120 GPU; run under compute-sanitizer --tool memcheck --padding 65536"]
+    fn gpu_packed_u32_bitset_mask_0ulp_parity_and_h2d_speedup() {
+        use crate::cuda_ffi::{check_cu, compile_cuda_to_ptx_nvrtc, CudaContextHandle, DeviceBuf};
+        use std::ffi::{c_void, CString};
+        use std::time::Instant;
+
+        let ctx = CudaContextHandle::init(0).expect("CUDA context");
+        let src = r#"
+        extern "C" __global__ void test_apply_bitset_mask_f32(
+            float* __restrict__ logits,
+            const unsigned int* __restrict__ allow_bitset,
+            int vocab_size) {
+            const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx < vocab_size) {
+                const unsigned int word = __ldg(allow_bitset + (idx >> 5));
+                if (((word >> (idx & 31)) & 1u) == 0u) {
+                    logits[idx] = -__int_as_float(0x7f800000);
+                }
+            }
+        }
+        "#;
+        let ptx = compile_cuda_to_ptx_nvrtc(src, "sm_120").expect("nvrtc compile");
+        let mut module = std::ptr::null_mut();
+        unsafe {
+            check_cu(
+                (ctx.api.cuModuleLoadData)(&mut module, ptx.as_ptr().cast::<c_void>()),
+                "cuModuleLoadData",
+            )
+            .expect("load ptx");
+        }
+        let mut f_mask = std::ptr::null_mut();
+        let name = CString::new("test_apply_bitset_mask_f32").unwrap();
+        unsafe {
+            check_cu(
+                (ctx.api.cuModuleGetFunction)(&mut f_mask, module, name.as_ptr()),
+                "get test_apply_bitset_mask_f32",
+            )
+            .expect("get kernel");
+        }
+
+        let n_vocab = 248_320usize;
+        let mut bs = AllowBitset::new_empty(n_vocab);
+        for tok in (0..n_vocab).step_by(7) {
+            bs.allow(tok);
+        }
+        let h_logits: Vec<f32> = (0..n_vocab)
+            .map(|i| ((i as f32) * 0.0013).sin() * 12.5)
+            .collect();
+        let mut ref_logits = h_logits.clone();
+        bs.apply_to_logits(&mut ref_logits);
+
+        let logits_bytes = unsafe {
+            core::slice::from_raw_parts(h_logits.as_ptr().cast::<u8>(), h_logits.len() * 4)
+        };
+        let d_logits = DeviceBuf::from_host_bytes(&ctx, logits_bytes).expect("upload logits");
+        let words = bs.as_u32_slice();
+        let bits_bytes = unsafe {
+            core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
+        };
+        let d_bits = DeviceBuf::from_host_bytes(&ctx, bits_bytes).expect("upload bitset");
+
+        let mut p_logits = d_logits.ptr;
+        let mut p_bits = d_bits.ptr;
+        let mut v_sz = n_vocab as i32;
+        let mut args: [*mut c_void; 3] = [
+            (&mut p_logits as *mut _) as *mut c_void,
+            (&mut p_bits as *mut _) as *mut c_void,
+            (&mut v_sz as *mut _) as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    f_mask,
+                    (n_vocab as u32).div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "launch q38_apply_bitset_mask_f32",
+            )
+            .expect("launch");
+        }
+        ctx.sync_compute().expect("sync");
+
+        let mut gpu_out = vec![0.0f32; n_vocab];
+        d_logits.copy_to_host_f32(&mut gpu_out).expect("d2h");
+        for i in 0..n_vocab {
+            assert_eq!(
+                gpu_out[i].to_bits(),
+                ref_logits[i].to_bits(),
+                "0-ULP mismatch at token {i}: gpu={} ref={}",
+                gpu_out[i],
+                ref_logits[i]
+            );
+        }
+
+        // Microbenchmark: 200x H2D of 31 KB u32 bitset + GPU mask vs 200x H2D of 993 KB f32[n_vocab]
+        let iters = 200;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyHtoDAsync_v2)(
+                        d_bits.ptr,
+                        bits_bytes.as_ptr().cast::<c_void>(),
+                        bits_bytes.len(),
+                        ctx.compute_stream,
+                    ),
+                    "h2d bits",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        f_mask,
+                        (n_vocab as u32).div_ceil(256),
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "launch mask",
+                )
+                .unwrap();
+            }
+        }
+        ctx.sync_compute().unwrap();
+        let bitset_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyHtoDAsync_v2)(
+                        d_logits.ptr,
+                        h_logits.as_ptr().cast::<c_void>(),
+                        h_logits.len() * 4,
+                        ctx.compute_stream,
+                    ),
+                    "h2d f32",
+                )
+                .unwrap();
+            }
+        }
+        ctx.sync_compute().unwrap();
+        let f32_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!(
+            "[#454 GPU Bitset Benchmark] n_vocab={n_vocab} | u32 bitset (31 KB) H2D+mask = {bitset_us:.2} us | f32[n_vocab] (993 KB) H2D = {f32_us:.2} us | speedup = {:.2}x",
+            f32_us / bitset_us
+        );
+    }
+}

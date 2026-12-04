@@ -915,6 +915,7 @@ struct KernelFns {
     gqa_attn_split_fused_q8_verify_i8: Option<CUfunction>,
     gqa_attn_split_fused_q8_verify_tc16: Option<CUfunction>,
     argmax_par_and_inc_pos: Option<CUfunction>,
+    apply_bitset_mask_f32: Option<CUfunction>,
     argmax_par_b: Option<CUfunction>,
     depth_mix_rmsnorm_f32_quant_q8_64_b: Option<CUfunction>,
     // v0.11.0 32GB+ Precision-Max `W_q8_16 x X_2term` Attention Kernels (`#35` / `#235`)
@@ -4860,6 +4861,7 @@ impl Inkling2GpuEngine {
             gqa_attn_split_fused_q8_verify_tc16: get_fn("ink2_gqa_attn_split_fused_q8_verify_tc16")
                 .ok(),
             argmax_par_and_inc_pos: get_fn("ink2_argmax_par_and_inc_pos").ok(),
+            apply_bitset_mask_f32: get_fn("ink2_apply_bitset_mask_f32").ok(),
             argmax_par_b: get_fn("ink2_argmax_par_b").ok(),
             depth_mix_rmsnorm_f32_quant_q8_64_b: get_fn("ink2_depth_mix_rmsnorm_f32_quant_q8_64_b")
                 .ok(),
@@ -5060,6 +5062,30 @@ impl Inkling2GpuEngine {
         }
         self.reset()?;
         Ok(scores)
+    }
+
+    /// Apply a packed `uint32_t` grammar allow-bitset (`~25 KB`, 32x smaller than `f32[VOCAB]`)
+    /// directly onto `d_logits` on GPU (`0-ULP` for allowed tokens, `-inf` for disallowed, `#454`).
+    pub fn apply_grammar_bitset(&self, bitset: &crate::grammar::AllowBitset) -> Result<(), String> {
+        let Some(f_mask) = self.fns.apply_bitset_mask_f32 else {
+            return Err("ink2_apply_bitset_mask_f32 kernel not present in CUDA module".into());
+        };
+        let words = bitset.as_u32_slice();
+        let bytes = unsafe {
+            core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
+        };
+        let d_bits = DeviceBuf::from_host_bytes(&self.ctx, bytes)?;
+        let mut p_logits = self.d_logits.ptr;
+        let mut p_bits = d_bits.ptr;
+        let mut v_sz = bitset.n_vocab().min(VOCAB) as i32;
+        let mut args: [*mut c_void; 3] = [
+            (&mut p_logits as *mut _) as *mut c_void,
+            (&mut p_bits as *mut _) as *mut c_void,
+            (&mut v_sz as *mut _) as *mut c_void,
+        ];
+        let gx = (v_sz as u32).div_ceil(256);
+        self.launch(self.ctx.compute_stream, f_mask, (gx, 1), 256, &mut args)?;
+        self.ctx.sync_compute()
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
