@@ -554,4 +554,82 @@ theorem spec_rollback_restores_committed_pos
     (committedPos + draftLen) - (draftLen - accepted) = committedPos + accepted := by
   omega
 
+/-! ### CurveK (`arXiv:2612.05252`) Discrete Bucket Control & `0-ULP` Invariance (#496)
+
+`crates/leansonic-core/src/spec_curvek.rs` estimates position-specific conditional survival
+probabilities `P_hat(accept ≥ j)` (`j ∈ 1..=K_max`) and selects `k* ∈ validCurveKBuckets kMax`
+maximizing `E[emit(B, k)] / T_step(B, k)` across discrete CUDA-Graph-compatible buckets.
+We prove:
+1. `0 ∈ validCurveKBuckets kMax` (non-empty fallback to Solo decode always exists).
+2. `curveKSelectBucket` always returns an element of `validCurveKBuckets kMax` bounded by `kMax`
+   (zero CUDA-Graph re-capture / out-of-bounds bucket selection).
+3. Dynamic per-cycle `CurveK` draft truncation `hist ↦ (g i hist).take (kStar i)` is `0-ULP`
+   token-for-token identical to `soloGreedy` (`ZeroUlpInvariant`). -/
+
+/-- Discrete CUDA-Graph-compatible `CurveK` candidate buckets clamped to `kMax`. -/
+def validCurveKBuckets (kMax : Nat) : List Nat :=
+  0 :: ([1, 2, 4, 7, 8, 16].filter (fun b => decide (b ≤ kMax)))
+
+/-- Cross-multiplied throughput comparison (`emit_k / t_k > emit_best / t_best` ⇔ `emit_k * t_best > emit_best * t_k`). -/
+def curveKChooseAux (emitNum tStep : Nat → Nat) : Nat → List Nat → Nat
+  | best, [] => best
+  | best, k :: ks =>
+    let nextBest := if emitNum k * tStep best > emitNum best * tStep k then k else best
+    curveKChooseAux emitNum tStep nextBest ks
+
+/-- Optimal `CurveK` discrete bucket `k* = argmax_{k ∈ validCurveKBuckets kMax} Throughput(B, k)`. -/
+def curveKSelectBucket (kMax : Nat) (emitNum tStep : Nat → Nat) : Nat :=
+  curveKChooseAux emitNum tStep 0 (([1, 2, 4, 7, 8, 16].filter (fun b => decide (b ≤ kMax))))
+
+theorem curveKChooseAux_mem (emitNum tStep : Nat → Nat) :
+    ∀ (best : Nat) (cands init : List Nat),
+      best ∈ init → (∀ x ∈ cands, x ∈ init) →
+      curveKChooseAux emitNum tStep best cands ∈ init := by
+  intro best cands
+  induction cands generalizing best with
+  | nil =>
+    intro init hBest _
+    exact hBest
+  | cons k ks ih =>
+    intro init hBest hSub
+    simp only [curveKChooseAux]
+    apply ih _ init
+    · split
+      · exact hSub k (by simp)
+      · exact hBest
+    · intro x hx
+      exact hSub x (by simp [hx])
+
+/-- **Theorem (`curvek_bucket_in_valid_buckets`)**: Every selected `k*` belongs to `validCurveKBuckets kMax`. -/
+theorem curvek_bucket_in_valid_buckets (kMax : Nat) (emitNum tStep : Nat → Nat) :
+    curveKSelectBucket kMax emitNum tStep ∈ validCurveKBuckets kMax := by
+  unfold curveKSelectBucket validCurveKBuckets
+  apply curveKChooseAux_mem
+  · simp
+  · intro x hx
+    simp [hx]
+
+/-- **Theorem (`curvek_bucket_le_max`)**: Every selected `k*` satisfies `k* ≤ kMax`. -/
+theorem curvek_bucket_le_max (kMax : Nat) (emitNum tStep : Nat → Nat) :
+    curveKSelectBucket kMax emitNum tStep ≤ kMax := by
+  have hMem := curvek_bucket_in_valid_buckets kMax emitNum tStep
+  unfold validCurveKBuckets at hMem
+  simp only [List.mem_cons, List.mem_filter, decide_eq_true_eq] at hMem
+  rcases hMem with h0 | ⟨_, hle⟩
+  · omega
+  · exact hle
+
+/-- **Theorem (`curvek_zero_ulp_invariant`)**: Dynamic `CurveK` bucket selection `kStar : Nat → Nat`
+    truncating any base drafter sequence `gs` preserves `0-ULP` Solo greedy equivalence. -/
+theorem curvek_zero_ulp_invariant
+    (f : List Nat → Nat)
+    (gs : Nat → List Nat → List Nat)
+    (kMax : Nat)
+    (emitSeq tStepSeq : Nat → Nat → Nat)
+    (h : List Nat) (n : Nat) :
+    specDecodeSeq f
+      (fun i hist => (gs i hist).take (curveKSelectBucket kMax (emitSeq i) (tStepSeq i)))
+      h n n = soloGreedy f h n :=
+  spec_stateful_drafter_eq_solo_greedy f _ h n
+
 end LeanSonic.Proofs

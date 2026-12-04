@@ -100,6 +100,12 @@ pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
         description: "Outward-rounded Cauchy-Schwarz certified greedy LM head (0-ULP)",
     },
     FeatureContractMeta {
+        name: "CurveKSpecControl",
+        effect_class: FeatureEffectClass::ZeroUlpInvariant,
+        config_keys: &[],
+        description: "CurveK (arXiv:2612.05252) position-specific throughput-curve dynamic k* control (0-ULP)",
+    },
+    FeatureContractMeta {
         name: "LoopedAdapter",
         effect_class: FeatureEffectClass::ZeroUlpWhenDisabled,
         config_keys: &["model.loop_adapter", "model.loop_passes"],

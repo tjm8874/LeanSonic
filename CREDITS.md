@@ -304,6 +304,21 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - `ggml-org/llama.cpp` (MIT License, Issue `#33673`): real-world finding of `CUDA illegal memory access` under the 3-way interaction of `MTP depth >= 2 × Multi-Slot (C >= 2) × CUDA Graph`, motivating LeanSonic's dedicated `compute-sanitizer --tool memcheck --padding 65536` boundary regression gate.
 - **Clean-room implementation:** Implemented independently in `kernels/qwen4_sm120.cu` (`q4_bf16_gemv_small_pair`, `q4_shared_gate_up_swiglu`, `q4_gdn_verify_8col`, `q4_pf_moe_group_sort`, `q4_ld_stream_u4`) and `crates/leansonic-core/src/qwen4_gpu.rs`.
 
+## Qwen4-35B-A3B Native DFlash 2, 2-CTA Tensor Core Prefill & SM120 QSA Guard (`v2.6.0`, Issue `#495`)
+
+- **Design & audit references:**
+  - `RadixArk/Qwen4-35B-A3B-Dflash2` (Apache License 2.0): 5-layer (`395.16M`-parameter) block-diffusion drafter architecture (`target_layer_ids = [19, 23, 27, 31, 35]`, 2-tap group-16 dynamic causal conv, GQA `8:1`, `rope_theta = 1e7`, rank-256 bilinear candidate path selector).
+  - `jesdga95/basalt` (MIT License, PR `#1303`): clean-room motivation for native Qwen4-35B-A3B DFlash 2 block-diffusion speculative decoding on Blackwell.
+  - `ggml-org/llama.cpp` (MIT License, PR `#33695`): empirical finding that pure creative prose has lower parallel drafter acceptance than code/structured/conversational text, motivating LeanSonic's rolling-EMA `AdaptiveProseGate` (`k = 7 -> 4 -> 2 -> 0` CUDA-Graph fallback with periodic 12-step re-probe).
+  - `sgl-project/sglang` (Apache License 2.0, Issue `#55251`): real-world finding that SM90/SM100 `148 KiB` dynamic-SMEM QSA `fast_topk` kernels crash on Blackwell `sm_120` (`100 KiB` hardware SMEM/SM ceiling) and exhibit CUDA-Graph non-determinism without deterministic index tie-breaking, motivating LeanSonic's `33.08 KiB` deterministic smallest-index `q4_qsa_select_top512_radix` kernel and formal Lean 4 SM120 guard (`q4_qsa_top512_sm120_smem_guard`).
+- **Clean-room implementation:** Implemented independently in `kernels/qwen4_dflash2_sm120.cu`, `kernels/qwen4_sm120.cu`, `crates/leansonic-core/src/qwen4_dflash2.rs`, `crates/leansonic-core/src/qwen4_mtp.rs`, and `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean` (`0` copied external code, `0` external Rust crates).
+
+## CurveK Throughput-Curve Estimation for Batched Speculative Decoding (`v2.6.0`, Issue `#496`)
+
+- **Paper reference:**
+  - Guanghui Wang, Ting Ma, Zhiyong Yang, Zitai Wang, Meizhen Liu, Jinfeng Li et al., *"CurveK: Throughput-Curve Estimation for Batched Speculative Decoding"*, `arXiv:2612.05252` (2026) — https://arxiv.org/abs/2612.05252.
+- **Clean-room implementation:** Implemented independently from the paper's mathematical formulation (`E[accepted(k)] = 1 + sum_{j=1..k} P_hat(accept >= j)` over position-specific EMA survival curves + discrete CUDA-Graph bucket throughput maximization `argmax_{k in validBuckets} E[emit(B, k)] / T_step(B, k)`) in `crates/leansonic-core/src/spec_curvek.rs`, with formal Lean 4 bucket-boundary and `0-ULP` Solo-equivalence theorems in `spec/LeanSonic/Proofs/SpecVerify.lean` and `spec/LeanSonic/Proofs/FeatureZeroUlpContract.lean` (`0` copied external code, `0` external Rust crates).
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
