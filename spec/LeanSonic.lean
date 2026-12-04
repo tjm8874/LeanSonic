@@ -29,3 +29,4 @@ import LeanSonic.ConfigSchema
 import LeanSonic.Proofs.FeatureZeroUlpContract
 import LeanSonic.Proofs.VramAdmission
 import LeanSonic.Proofs.GrammarBitset
+import LeanSonic.Proofs.CrossSkuPortability
