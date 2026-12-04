@@ -467,4 +467,59 @@ theorem qwen4_35b_a3b_v240_three_tier_zero_spill :
     checkQwen4_35B_V240ThreeTierZeroSpill = true := by
   decide
 
+-- ============================================================================
+-- `Qwen/Qwen4-35B-A3B` v2.5.0 Blackwell Roofline & Multi-Slot C=4 Proofs (#486)
+-- ============================================================================
+
+/-- **Theorem 9 (`qwen4_v250_tc_prefill_tile_and_gdn_register_budget`, #486 / v2.5.0)**:
+    1. Every Qwen4-35B-A3B projection dimension (`D=2048, HC_D=8192, HC_LOW=256, MOE_FF=512,
+       GDN_QKV=8192, GDN_Z=4096, QSA_Q=8192, QSA_KV=512, VOCAB=248320`) is an exact multiple
+       of the Blackwell Tensor Core tile dimensions (`BK=32, BN=64`).
+    2. Register-Resident GDN Chunk (`64` rows/CTA across `8` warps = `8` rows/warp, `32` lanes x
+       `4` elements = `128` columns) holds the entire `[64, 128]` recurrent slice in exactly
+       `32` FP32 registers per thread (`<= 64` register budget -> `0` stack spill). -/
+def checkQwen4_V250_TcPrefillAndGdnRegs : Bool :=
+  let bk := 32
+  let bn := 64
+  let dims := [2048, 8192, 256, 512, 4096, 248320]
+  let aligned := dims.all (fun d => d % bk == 0 && d % bn == 0)
+  let rowsPerCta := 64
+  let warpsPerCta := 8
+  let rowsPerWarp := rowsPerCta / warpsPerCta
+  let colsPerLane := 128 / 32
+  let stateRegsPerThread := rowsPerWarp * colsPerLane
+  aligned && stateRegsPerThread == 32 && stateRegsPerThread <= 64
+
+theorem qwen4_v250_tc_prefill_tile_and_gdn_register_budget :
+    checkQwen4_V250_TcPrefillAndGdnRegs = true := by
+  decide
+
+/-- **Theorem 10 (`qwen4_v250_multislot_c4_admission_and_traffic`, #486 / v2.5.0)**:
+    1. Multi-Slot `C = 4` concurrent decode at `4K` FP16 KV (`144 MiB/slot` recurrent + KV state,
+       `~432 MiB` extra for 3 slots) stays `40/40` Full-VRAM Zero-Spill on both
+       `RTX PRO 5000 72 GB` (Official FP8) and `RTX PRO 4500 32 GB` (FLIST `5.0 bpw`).
+    2. Weight-sharing `q4_bf16_gemv_c4` loads Dense BF16 + `lm_head` (`4,400 MiB`) ONCE across
+       all `C = 4` slots, reducing total GDDR7 weight traffic per decode round from
+       `4 x (4,400 + 980) = 21,520 MiB` to `4,400 + 4 x 980 = 8,320 MiB` (`> 2.5x` reduction). -/
+def checkQwen4_V250_MultiSlotC4 : Bool :=
+  let mib := 1024 * 1024
+  let gib := 1024 * mib
+  let fpFp8 := qwen4_35b_a3b_tier_footprint 3600 970 (773 * mib) 1024
+  let fp50  := qwen4_35b_a3b_tier_footprint 3600 970 (489 * mib) 512
+  let okFp8C4 := match solveVramPlan (70 * gib) fpFp8 4096 4 .denseFp16 with
+    | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 70 * gib
+    | .rejected _ _ => false
+  let ok50C4 := match solveVramPlan (31 * gib) fp50 4096 4 .denseFp16 with
+    | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 31 * gib
+    | .rejected _ _ => false
+  let denseMiB := 4400
+  let activeMoeMiB := 980
+  let naiveC4 := 4 * (denseMiB + activeMoeMiB)
+  let sharedC4 := denseMiB + 4 * activeMoeMiB
+  okFp8C4 && ok50C4 && (sharedC4 * 5 < naiveC4 * 2)
+
+theorem qwen4_v250_multislot_c4_admission_and_traffic :
+    checkQwen4_V250_MultiSlotC4 = true := by
+  decide
+
 end LeanSonic.Proofs.VramAdmission
