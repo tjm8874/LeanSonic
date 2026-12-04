@@ -102,12 +102,12 @@ struct Q4Kernels {
     pf_hc_mix4: CUfunction,
     pf_ple_gate_conv: CUfunction,
     pf_gdn_conv_norm: CUfunction,
-    pf_gdn_chunk: CUfunction,
     pf_gdn_out_norm: CUfunction,
     pf_qsa_norm_rope_kv_write: CUfunction,
     pf_qsa_flash_attn: CUfunction,
     pf_moe_router_top8: CUfunction,
     pf_shared_swiglu: CUfunction,
+    pf_moe_group_sort: CUfunction,
     pf_moe_reduce8_shared: CUfunction,
     pf_moe_fp8_up_grouped: CUfunction,
     pf_moe_fp8_down_grouped: CUfunction,
@@ -120,6 +120,10 @@ struct Q4Kernels {
     bf16_gemv_c4: CUfunction,
     bf16_gemv_small_c4: CUfunction,
     q8_gemv_c4: CUfunction,
+    // Issue #491 (v2.5.1) Decode kernel fusion + 8-col Value-tile GDN verify
+    bf16_gemv_small_pair: CUfunction,
+    shared_gate_up_swiglu: CUfunction,
+    gdn_verify_8col: CUfunction,
 }
 
 impl Q4Kernels {
@@ -173,12 +177,12 @@ impl Q4Kernels {
             pf_hc_mix4: load("q4_pf_hc_mix4")?,
             pf_ple_gate_conv: load("q4_pf_ple_gate_conv")?,
             pf_gdn_conv_norm: load("q4_pf_gdn_conv_norm")?,
-            pf_gdn_chunk: load("q4_pf_gdn_chunk")?,
             pf_gdn_out_norm: load("q4_pf_gdn_out_norm")?,
             pf_qsa_norm_rope_kv_write: load("q4_pf_qsa_norm_rope_kv_write")?,
             pf_qsa_flash_attn: load("q4_pf_qsa_flash_attn")?,
             pf_moe_router_top8: load("q4_pf_moe_router_top8")?,
             pf_shared_swiglu: load("q4_pf_shared_swiglu")?,
+            pf_moe_group_sort: load("q4_pf_moe_group_sort")?,
             pf_moe_reduce8_shared: load("q4_pf_moe_reduce8_shared")?,
             pf_moe_fp8_up_grouped: load("q4_pf_moe_fp8_up_grouped")?,
             pf_moe_fp8_down_grouped: load("q4_pf_moe_fp8_down_grouped")?,
@@ -190,6 +194,9 @@ impl Q4Kernels {
             bf16_gemv_c4: load("q4_bf16_gemv_c4")?,
             bf16_gemv_small_c4: load("q4_bf16_gemv_small_c4")?,
             q8_gemv_c4: load("q4_q8_gemv_c4")?,
+            bf16_gemv_small_pair: load("q4_bf16_gemv_small_pair")?,
+            shared_gate_up_swiglu: load("q4_shared_gate_up_swiglu")?,
+            gdn_verify_8col: load("q4_gdn_verify_8col")?,
         })
     }
 }
@@ -212,7 +219,8 @@ struct PleGpu {
     multipliers: [i64; 3],
     head_sizes: [i64; 16],
     head_offsets: [i64; 16],
-    ngram_scale: f32,
+    shard_keys: Vec<String>,
+    fp8_lut: [f32; 256],
 }
 
 enum AttnLayerGpu {
@@ -280,10 +288,12 @@ struct Q4LayerGpu {
     moe: MoeWeightsGpu,
 }
 
-const Q4_PF_MAX_B: usize = 512;
+const Q4_PF_MAX_B: usize = 1024;
 
-/// Lazily allocated scratch buffers for Batched Blackwell Tensor Core Prefill (`~79 MiB` VRAM).
+/// Lazily allocated scratch buffers for Batched Blackwell Tensor Core Prefill (`B <= 1024` on
+/// >=20 GiB GPUs, `B <= 256` on 16 GB GPUs).
 struct Q4PrefillScratch {
+    max_b: usize,
     tok_ids: DeviceBuf,       // I32 [B]
     hc: DeviceBuf,            // F32 [B, 8192]
     hc_norm: DeviceBuf,       // F32 [B, 8192]
@@ -326,8 +336,14 @@ struct Q4PrefillScratch {
 
 impl Q4PrefillScratch {
     fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
-        let b = Q4_PF_MAX_B;
+        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let b = if total_vram >= 20usize * 1024 * 1024 * 1024 {
+            Q4_PF_MAX_B
+        } else {
+            256
+        };
         Ok(Self {
+            max_b: b,
             tok_ids: DeviceBuf::alloc_zeroed(ctx, b * 4)?,
             hc: DeviceBuf::alloc_zeroed(ctx, b * Q4_HC_D * 4)?,
             hc_norm: DeviceBuf::alloc_zeroed(ctx, b * Q4_HC_D * 4)?,
@@ -727,6 +743,17 @@ impl Qwen4GpuEngine {
                         _ => 1.0f32,
                     })
                     .unwrap_or(1.0f32);
+                let shard_keys: Vec<String> = (0..Q4_PLE_SHARDS)
+                    .map(|s| {
+                        format!(
+                            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
+                        )
+                    })
+                    .collect();
+                let mut fp8_lut = [0.0f32; 256];
+                for (b, slot) in fp8_lut.iter_mut().enumerate() {
+                    *slot = fp8_e4m3_to_f32(b as u8) * ngram_scale;
+                }
                 ples.push(Some(PleGpu {
                     key_proj: load_bf16_vram(&ctx, &sharded, &format!("{pp}.key_proj.weight"))?,
                     value_proj: load_bf16_vram(&ctx, &sharded, &format!("{pp}.value_proj.weight"))?,
@@ -738,7 +765,8 @@ impl Qwen4GpuEngine {
                     multipliers,
                     head_sizes,
                     head_offsets,
-                    ngram_scale,
+                    shard_keys,
+                    fp8_lut,
                 }));
             } else {
                 ples.push(None);
@@ -1302,15 +1330,76 @@ impl Qwen4GpuEngine {
         self.launch(self.fns.hc_norm4, 4, 1, 256, &mut args)
     }
 
-    fn run_hc_mix(&self, hc: &HyperConnGpu) -> Result<(), String> {
-        self.gemv(
-            hc.mix_down.ptr,
-            self.d_hc_norm.ptr,
-            self.d_hc_low.ptr,
-            Q4_HC_LOW as i32,
-            Q4_HC_D as i32,
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_small_pair(
+        &self,
+        wa: CUdeviceptr,
+        wb: CUdeviceptr,
+        x: CUdeviceptr,
+        ya: CUdeviceptr,
+        yb: CUdeviceptr,
+        rows_a: i32,
+        rows_b: i32,
+        cols: i32,
+        post_op_a: i32,
+        post_op_b: i32,
+    ) -> Result<(), String> {
+        let mut wa = wa;
+        let mut wb = wb;
+        let mut x = x;
+        let mut ya = ya;
+        let mut yb = yb;
+        let mut ra = rows_a;
+        let mut rb = rows_b;
+        let mut c = cols;
+        let mut pa = post_op_a;
+        let mut pb = post_op_b;
+        let mut args: [*mut c_void; 10] = [
+            (&mut wa as *mut CUdeviceptr).cast(),
+            (&mut wb as *mut CUdeviceptr).cast(),
+            (&mut x as *mut CUdeviceptr).cast(),
+            (&mut ya as *mut CUdeviceptr).cast(),
+            (&mut yb as *mut CUdeviceptr).cast(),
+            (&mut ra as *mut i32).cast(),
+            (&mut rb as *mut i32).cast(),
+            (&mut c as *mut i32).cast(),
+            (&mut pa as *mut i32).cast(),
+            (&mut pb as *mut i32).cast(),
+        ];
+        self.launch(
+            self.fns.bf16_gemv_small_pair,
+            (rows_a + rows_b) as u32,
             1,
-        )?;
+            256,
+            &mut args,
+        )
+    }
+
+    fn run_hc_mix(&self, hc: &HyperConnGpu) -> Result<(), String> {
+        if let Some(inj_w) = &hc.block_inj {
+            // Fused mix_down[256] + block_inj[4] in 1 launch (Issue #491 Insight A, -80 launches/tok)
+            self.gemv_small_pair(
+                hc.mix_down.ptr,
+                inj_w.ptr,
+                self.d_hc_norm.ptr,
+                self.d_hc_low.ptr,
+                self.d_hc_inj.ptr,
+                Q4_HC_LOW as i32,
+                4,
+                Q4_HC_D as i32,
+                1,
+                0,
+            )?;
+        } else {
+            self.gemv(
+                hc.mix_down.ptr,
+                self.d_hc_norm.ptr,
+                self.d_hc_low.ptr,
+                Q4_HC_LOW as i32,
+                Q4_HC_D as i32,
+                1,
+            )?;
+        }
         self.gemv(
             hc.mix_up.ptr,
             self.d_hc_low.ptr,
@@ -1319,16 +1408,6 @@ impl Qwen4GpuEngine {
             Q4_HC_LOW as i32,
             2,
         )?;
-        if let Some(inj_w) = &hc.block_inj {
-            self.gemv(
-                inj_w.ptr,
-                self.d_hc_norm.ptr,
-                self.d_hc_inj.ptr,
-                4,
-                Q4_HC_D as i32,
-                0,
-            )?;
-        }
         let mut hn = self.d_hc_norm.ptr;
         let mut up = self.d_hc_up.ptr;
         let mut out = self.d_x.ptr;
@@ -1359,18 +1438,15 @@ impl Qwen4GpuEngine {
             let gid = mixed.rem_euclid(ple.head_sizes[h]) + ple.head_offsets[h];
             let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
             let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
-            let key = format!(
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard_idx}.weight"
-            );
+            let key = &ple.shard_keys[shard_idx];
             let tv = self
                 .sharded
-                .get(&key)
+                .get(key)
                 .ok_or_else(|| format!("missing {key}"))?;
             if tv.dtype == "F8_E4M3" {
                 let row_u8 = &tv.data[row_idx * 128..(row_idx + 1) * 128];
-                let sc = ple.ngram_scale;
                 for j in 0..128 {
-                    emb_f32[h * 128 + j] = fp8_e4m3_to_f32(row_u8[j]) * sc;
+                    emb_f32[h * 128 + j] = ple.fp8_lut[row_u8[j] as usize];
                 }
             } else {
                 let row_u16 = &tv.as_u16_slice()[row_idx * 128..(row_idx + 1) * 128];
@@ -1495,20 +1571,17 @@ impl Qwen4GpuEngine {
                         0,
                     )?;
                     self.gemv_dense(in_proj_z, self.d_x.ptr, self.d_z.ptr, 4096, Q4_D as i32, 0)?;
-                    self.gemv(
+                    // Fused in_proj_a[32] + in_proj_b[32] (Issue #491 Insight B, -30 launches/tok)
+                    self.gemv_small_pair(
                         in_proj_a.ptr,
+                        in_proj_b.ptr,
                         self.d_x.ptr,
                         self.d_a.ptr,
+                        self.d_b.ptr,
+                        32,
                         32,
                         Q4_D as i32,
                         0,
-                    )?;
-                    self.gemv(
-                        in_proj_b.ptr,
-                        self.d_x.ptr,
-                        self.d_b.ptr,
-                        32,
-                        Q4_D as i32,
                         0,
                     )?;
                     let mut qkv = self.d_qkv.ptr;
@@ -1560,8 +1633,40 @@ impl Qwen4GpuEngine {
                     v_scales,
                 } => {
                     self.gemv_dense(q_proj, self.d_x.ptr, self.d_qkv.ptr, 8192, Q4_D as i32, 0)?;
-                    self.gemv_dense(k_proj, self.d_x.ptr, self.d_k_tmp.ptr, 512, Q4_D as i32, 0)?;
-                    self.gemv_dense(v_proj, self.d_x.ptr, self.d_v_tmp.ptr, 512, Q4_D as i32, 0)?;
+                    match (k_proj, v_proj) {
+                        (DenseWeight::Bf16(kb), DenseWeight::Bf16(vb)) => {
+                            self.gemv_small_pair(
+                                kb.ptr,
+                                vb.ptr,
+                                self.d_x.ptr,
+                                self.d_k_tmp.ptr,
+                                self.d_v_tmp.ptr,
+                                512,
+                                512,
+                                Q4_D as i32,
+                                0,
+                                0,
+                            )?;
+                        }
+                        _ => {
+                            self.gemv_dense(
+                                k_proj,
+                                self.d_x.ptr,
+                                self.d_k_tmp.ptr,
+                                512,
+                                Q4_D as i32,
+                                0,
+                            )?;
+                            self.gemv_dense(
+                                v_proj,
+                                self.d_x.ptr,
+                                self.d_v_tmp.ptr,
+                                512,
+                                Q4_D as i32,
+                                0,
+                            )?;
+                        }
+                    }
                     let mut qp = self.d_qkv.ptr;
                     let mut kp = self.d_k_tmp.ptr;
                     let mut vp = self.d_v_tmp.ptr;
@@ -1632,14 +1737,18 @@ impl Qwen4GpuEngine {
             self.run_hc_norm(&self.layers[l].mlp_hc, self.d_branch.ptr, self.d_hc_inj.ptr)?;
             self.run_hc_mix(&self.layers[l].mlp_hc)?;
 
-            // Shared expert + Router Top-8
+            // Shared expert + Router Top-8 (fused router+shared_gate & gate+up+swiglu, -120 launches/tok)
             let layer = &self.layers[l];
-            self.gemv(
+            self.gemv_small_pair(
                 layer.router_gate.ptr,
+                layer.shared_gate.ptr,
                 self.d_x.ptr,
                 self.d_router_logits.ptr,
+                self.d_sh_gate.ptr,
                 Q4_EXP as i32,
+                1,
                 Q4_D as i32,
+                0,
                 0,
             )?;
             {
@@ -1653,38 +1762,63 @@ impl Qwen4GpuEngine {
                 ];
                 self.launch(self.fns.moe_router_top8, 1, 1, 256, &mut args)?;
             }
-            self.gemv_dense(
-                &layer.shared_gate_proj,
-                self.d_x.ptr,
-                self.d_sh_g.ptr,
-                Q4_MOE_FF as i32,
-                Q4_D as i32,
-                0,
-            )?;
-            self.gemv_dense(
-                &layer.shared_up_proj,
-                self.d_x.ptr,
-                self.d_sh_u.ptr,
-                Q4_MOE_FF as i32,
-                Q4_D as i32,
-                0,
-            )?;
-            {
-                let mut g = self.d_sh_g.ptr;
-                let mut u = self.d_sh_u.ptr;
-                let mut o = self.d_sh_mid.ptr;
-                let mut args: [*mut c_void; 3] = [
-                    (&mut g as *mut CUdeviceptr).cast(),
-                    (&mut u as *mut CUdeviceptr).cast(),
-                    (&mut o as *mut CUdeviceptr).cast(),
-                ];
-                self.launch(
-                    self.fns.shared_swiglu,
-                    (Q4_MOE_FF / 256) as u32,
-                    1,
-                    256,
-                    &mut args,
-                )?;
+            match (&layer.shared_gate_proj, &layer.shared_up_proj) {
+                (DenseWeight::Bf16(gb), DenseWeight::Bf16(ub)) => {
+                    let mut wg = gb.ptr;
+                    let mut wu = ub.ptr;
+                    let mut x = self.d_x.ptr;
+                    let mut o = self.d_sh_mid.ptr;
+                    let mut rows = Q4_MOE_FF as i32;
+                    let mut cols = Q4_D as i32;
+                    let mut args: [*mut c_void; 6] = [
+                        (&mut wg as *mut CUdeviceptr).cast(),
+                        (&mut wu as *mut CUdeviceptr).cast(),
+                        (&mut x as *mut CUdeviceptr).cast(),
+                        (&mut o as *mut CUdeviceptr).cast(),
+                        (&mut rows as *mut i32).cast(),
+                        (&mut cols as *mut i32).cast(),
+                    ];
+                    self.launch(
+                        self.fns.shared_gate_up_swiglu,
+                        Q4_MOE_FF as u32,
+                        1,
+                        256,
+                        &mut args,
+                    )?;
+                }
+                _ => {
+                    self.gemv_dense(
+                        &layer.shared_gate_proj,
+                        self.d_x.ptr,
+                        self.d_sh_g.ptr,
+                        Q4_MOE_FF as i32,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    self.gemv_dense(
+                        &layer.shared_up_proj,
+                        self.d_x.ptr,
+                        self.d_sh_u.ptr,
+                        Q4_MOE_FF as i32,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    let mut g = self.d_sh_g.ptr;
+                    let mut u = self.d_sh_u.ptr;
+                    let mut o = self.d_sh_mid.ptr;
+                    let mut args: [*mut c_void; 3] = [
+                        (&mut g as *mut CUdeviceptr).cast(),
+                        (&mut u as *mut CUdeviceptr).cast(),
+                        (&mut o as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(
+                        self.fns.shared_swiglu,
+                        (Q4_MOE_FF / 256) as u32,
+                        1,
+                        256,
+                        &mut args,
+                    )?;
+                }
             }
             self.gemv_dense(
                 &layer.shared_down_proj,
@@ -1692,14 +1826,6 @@ impl Qwen4GpuEngine {
                 self.d_sh_out.ptr,
                 Q4_D as i32,
                 Q4_MOE_FF as i32,
-                0,
-            )?;
-            self.gemv(
-                layer.shared_gate.ptr,
-                self.d_x.ptr,
-                self.d_sh_gate.ptr,
-                1,
-                Q4_D as i32,
                 0,
             )?;
 
@@ -2140,10 +2266,11 @@ impl Qwen4GpuEngine {
             self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
         }
 
-        let total_chunks = tokens.len().div_ceil(Q4_PF_MAX_B);
+        let max_b = self.pf_scratch.as_ref().unwrap().max_b;
+        let total_chunks = tokens.len().div_ceil(max_b);
         let mut last_next = 0u32;
 
-        for (chunk_idx, chunk) in tokens.chunks(Q4_PF_MAX_B).enumerate() {
+        for (chunk_idx, chunk) in tokens.chunks(max_b).enumerate() {
             let b = chunk.len();
             let b_i32 = b as i32;
             let start_pos = self.pos as i32;
@@ -2155,7 +2282,21 @@ impl Qwen4GpuEngine {
             let m = ple_l1.multipliers;
             let head_sizes = ple_l1.head_sizes;
             let head_offsets = ple_l1.head_offsets;
-            let ngram_scale = ple_l1.ngram_scale;
+            let fp8_lut = ple_l1.fp8_lut;
+            let shard_views: Vec<&[u8]> = ple_l1
+                .shard_keys
+                .iter()
+                .map(|k| {
+                    self.sharded
+                        .get(k)
+                        .map(|tv| tv.data)
+                        .ok_or_else(|| format!("missing {k}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let is_fp8_ple = self
+                .sharded
+                .get(&ple_l1.shard_keys[0])
+                .is_some_and(|tv| tv.dtype == "F8_E4M3");
             for (ti, &tok) in chunk.iter().enumerate() {
                 let s0 = tok as i64;
                 let s1 = self.ple_prev1;
@@ -2172,20 +2313,19 @@ impl Qwen4GpuEngine {
                     let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
                     let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
                     let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
-                    let key = format!(
-                        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard_idx}.weight"
-                    );
-                    let tv = self
-                        .sharded
-                        .get(&key)
-                        .ok_or_else(|| format!("missing {key}"))?;
-                    if tv.dtype == "F8_E4M3" {
-                        let row_u8 = &tv.data[row_idx * 128..(row_idx + 1) * 128];
+                    let raw = shard_views[shard_idx];
+                    if is_fp8_ple {
+                        let row_u8 = &raw[row_idx * 128..(row_idx + 1) * 128];
                         for j in 0..128 {
-                            dst[h * 128 + j] = fp8_e4m3_to_f32(row_u8[j]) * ngram_scale;
+                            dst[h * 128 + j] = fp8_lut[row_u8[j] as usize];
                         }
                     } else {
-                        let row_u16 = &tv.as_u16_slice()[row_idx * 128..(row_idx + 1) * 128];
+                        let row_u16 = unsafe {
+                            core::slice::from_raw_parts(
+                                raw.as_ptr().add(row_idx * 128 * 2).cast::<u16>(),
+                                128,
+                            )
+                        };
                         for j in 0..128 {
                             dst[h * 128 + j] = f32::from_bits((row_u16[j] as u32) << 16);
                         }
@@ -2344,12 +2484,6 @@ impl Qwen4GpuEngine {
             };
 
             let mut has_prev_branch = false;
-            let mut host_top8 = vec![0i32; b * Q4_TOP_K];
-            let mut exp_counts = [0i32; Q4_EXP];
-            let mut exp_offs = [0i32; Q4_EXP + 1];
-            let mut exp_cur = [0i32; Q4_EXP];
-            let mut exp_toks = vec![0i32; b * Q4_TOP_K];
-            let mut exp_slots = vec![0i32; b * Q4_TOP_K];
 
             for l in 0..Q4_LAYERS {
                 let br_ptr = if has_prev_branch { pf_branch } else { 0 };
@@ -2458,7 +2592,8 @@ impl Qwen4GpuEngine {
                                 (&mut ro as *mut CUdeviceptr).cast(),
                                 (&mut bb as *mut i32).cast(),
                             ];
-                            self.launch(self.fns.pf_gdn_chunk, 32, 2, 256, &mut args)?;
+                            // Issue #491 Insight B: 8-col Value-tile GDN (512 CTAs saturating all Blackwell SMs, 0-ULP!)
+                            self.launch(self.fns.gdn_verify_8col, 512, 1, 256, &mut args)?;
                         }
                         {
                             let mut ro = pf_attn_raw;
@@ -2643,63 +2778,21 @@ impl Qwen4GpuEngine {
                         down,
                         down_sc,
                     } => {
-                        // Bucket B*8 routed slots by expert on host for 8x weight reuse!
-                        self.ctx.sync_compute()?;
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuMemcpyDtoH_v2)(
-                                    host_top8.as_mut_ptr().cast(),
-                                    pf_top8_ids,
-                                    b * Q4_TOP_K * 4,
-                                ),
-                                "cuMemcpyDtoH(pf_top8)",
-                            )?;
-                        }
-                        exp_counts.fill(0);
-                        for &e in &host_top8 {
-                            exp_counts[e as usize] += 1;
-                        }
-                        let mut acc = 0i32;
-                        for e in 0..Q4_EXP {
-                            exp_offs[e] = acc;
-                            exp_cur[e] = acc;
-                            acc += exp_counts[e];
-                        }
-                        exp_offs[Q4_EXP] = acc;
-                        for t in 0..b {
-                            for slot in 0..Q4_TOP_K {
-                                let e = host_top8[t * Q4_TOP_K + slot] as usize;
-                                let p = exp_cur[e] as usize;
-                                exp_cur[e] += 1;
-                                exp_toks[p] = t as i32;
-                                exp_slots[p] = slot as i32;
-                            }
-                        }
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuMemcpyHtoD_v2)(
-                                    pf_exp_offsets,
-                                    exp_offs.as_ptr().cast(),
-                                    (Q4_EXP + 1) * 4,
-                                ),
-                                "HtoD(exp_offsets)",
-                            )?;
-                            check_cu(
-                                (self.ctx.api.cuMemcpyHtoD_v2)(
-                                    pf_exp_tok_idx,
-                                    exp_toks.as_ptr().cast(),
-                                    b * Q4_TOP_K * 4,
-                                ),
-                                "HtoD(exp_tok_idx)",
-                            )?;
-                            check_cu(
-                                (self.ctx.api.cuMemcpyHtoD_v2)(
-                                    pf_exp_slot_idx,
-                                    exp_slots.as_ptr().cast(),
-                                    b * Q4_TOP_K * 4,
-                                ),
-                                "HtoD(exp_slot_idx)",
-                            )?;
+                        // On-device 0-sync expert histogram + prefix sum + scatter (eliminates 40 CPU syncs!)
+                        {
+                            let mut ids = pf_top8_ids;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut pairs = (b * Q4_TOP_K) as i32;
+                            let mut args: [*mut c_void; 5] = [
+                                (&mut ids as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut pairs as *mut i32).cast(),
+                            ];
+                            self.launch(self.fns.pf_moe_group_sort, 1, 1, 256, &mut args)?;
                         }
                         // Grouped FP8 Up+Gate+SwiGLU
                         {
@@ -2723,7 +2816,7 @@ impl Qwen4GpuEngine {
                                 self.fns.pf_moe_fp8_up_grouped,
                                 (Q4_MOE_FF / 64) as u32,
                                 Q4_EXP as u32,
-                                128,
+                                256,
                                 &mut args,
                             )?;
                         }
@@ -2751,7 +2844,7 @@ impl Qwen4GpuEngine {
                                 self.fns.pf_moe_fp8_down_grouped,
                                 (Q4_D / 64) as u32,
                                 Q4_EXP as u32,
-                                128,
+                                256,
                                 &mut args,
                             )?;
                         }
@@ -3215,13 +3308,13 @@ impl Qwen4GpuEngine {
         let c_i32 = c as i32;
 
         // 1. Update per-slot PLE state & upload [C, 2048] PLE embeddings + per-slot step_meta
-        let (m, head_sizes, head_offsets, ngram_scale) = {
+        let (m, head_sizes, head_offsets, fp8_lut) = {
             let ple = self.layers[1].ple.as_ref().ok_or("missing L1 PLE")?;
             (
                 ple.multipliers,
                 ple.head_sizes,
                 ple.head_offsets,
-                ple.ngram_scale,
+                ple.fp8_lut,
             )
         };
         let mut ple_host = vec![0.0f32; c * Q4_D];
@@ -3272,17 +3365,15 @@ impl Qwen4GpuEngine {
                 let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
                 let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
                 let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
-                let key = format!(
-                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard_idx}.weight"
-                );
+                let key = &self.layers[1].ple.as_ref().unwrap().shard_keys[shard_idx];
                 let tv = self
                     .sharded
-                    .get(&key)
+                    .get(key)
                     .ok_or_else(|| format!("missing {key}"))?;
                 if tv.dtype == "F8_E4M3" {
                     let row_u8 = &tv.data[row_idx * 128..(row_idx + 1) * 128];
                     for j in 0..128 {
-                        dst[h * 128 + j] = fp8_e4m3_to_f32(row_u8[j]) * ngram_scale;
+                        dst[h * 128 + j] = fp8_lut[row_u8[j] as usize];
                     }
                 } else {
                     let row_u16 = &tv.as_u16_slice()[row_idx * 128..(row_idx + 1) * 128];
