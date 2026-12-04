@@ -420,10 +420,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 .max(prompt_ids.len() + max_tokens + 64);
             let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
             let t_pf = Instant::now();
-            let mut next = 0u32;
-            for (idx, &tid) in prompt_ids.iter().enumerate() {
-                next = gpu.forward_token(tid, idx + 1 == prompt_ids.len())?;
-            }
+            let mut next = gpu.forward_prefill(&prompt_ids, true)?;
             let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
             let t_dec = Instant::now();
             let mut gen_ids = Vec::with_capacity(max_tokens);
@@ -949,10 +946,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         for run_idx in 0..repeat {
             gpu.reset()?;
             let t_pf = Instant::now();
-            let mut next = 0u32;
-            for (idx, &tid) in prompt_ids.iter().enumerate() {
-                next = gpu.forward_token(tid, idx + 1 == prompt_ids.len())?;
-            }
+            let mut next = gpu.forward_prefill(&prompt_ids, true)?;
             let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "[run {run_idx}] prefill {} tokens: {:.2} ms, {:.1} tok/s",
