@@ -1,0 +1,717 @@
+//! Content-Addressed Block-Hash Chained NVMe Persistent Prefix Cache &
+//! Partial / Conversation-Fork Restore (`0-ULP`, Issue #455).
+//!
+//! # Formal Correspondence (`spec/LeanSonic/Proofs/HadamardKvStickySlot.lean`)
+//! - `compute_block_hash_chain`: `H(k) = SHA256(H(k-1) || block_k)` (`block_hash_chain_prefix_necessity`).
+//! - `NvmePrefixCache::store` / `gc_to_budget`: reference-counted 1 MiB content-addressed segments
+//!   with deterministic LRU manifest eviction (`disk_cache_admit_preserves_budget`, `disk_cache_gc_preserves_budget`).
+//! - `NvmePrefixCache::restore_longest_prefix`: full SHA-256 verification of every loaded segment,
+//!   returning `Ok(None)` on any missing/corrupted byte (`corrupt_segment_safe_fallback`).
+//!
+//! Design attribution: Clean-room pure-Rust implementation (zero external crates, reusing
+//! `crate::sha256::sha256_hex`), inspired by `Niko1221/Strata` (MIT License, #7648 / #7659 / #7661)
+//! and `zellige-ai/basinkv` (Apache-2.0 License, `OKVP1`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::sha256::sha256_hex;
+
+/// Default token block granularity (`B = 1024` tokens) for `O(L / B)` block-hash chain indexing.
+pub const DEFAULT_BLOCK_TOKENS: usize = 1024;
+
+/// Content-addressed NVMe segment size (`1 MiB`).
+pub const SEGMENT_BYTES: usize = 1024 * 1024;
+
+/// Model/runtime provenance bound into the root seed `H(-1)` of every block-hash chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixCacheScope {
+    pub model_sha: String,
+    pub quant_mode: String,
+    pub loop_passes: u8,
+}
+
+impl PrefixCacheScope {
+    pub fn new(
+        model_sha: impl Into<String>,
+        quant_mode: impl Into<String>,
+        loop_passes: u8,
+    ) -> Self {
+        Self {
+            model_sha: model_sha.into(),
+            quant_mode: quant_mode.into(),
+            loop_passes,
+        }
+    }
+
+    fn seed_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.model_sha.len() + self.quant_mode.len() + 32);
+        buf.extend_from_slice(b"LEANSONIC-NVME-PREFIX-V1|");
+        buf.extend_from_slice(self.model_sha.as_bytes());
+        buf.push(b'|');
+        buf.extend_from_slice(self.quant_mode.as_bytes());
+        buf.push(b'|');
+        buf.push(self.loop_passes);
+        buf
+    }
+}
+
+/// Compute the chained SHA-256 block hashes `H(0), H(1), ..., H(m-1)` where `m = tokens.len() / block_tokens`.
+/// `H(k) = SHA256(H(k-1) || block_k_le_bytes)`.
+pub fn compute_block_hash_chain(
+    scope: &PrefixCacheScope,
+    tokens: &[u32],
+    block_tokens: usize,
+) -> Vec<String> {
+    let blk = block_tokens.max(1);
+    let n_blocks = tokens.len() / blk;
+    let mut chain = Vec::with_capacity(n_blocks);
+    let mut prev_hash = sha256_hex(&scope.seed_bytes());
+    let mut scratch = Vec::with_capacity(64 + blk * 4);
+    for b in 0..n_blocks {
+        scratch.clear();
+        scratch.extend_from_slice(prev_hash.as_bytes());
+        for &tok in &tokens[b * blk..(b + 1) * blk] {
+            scratch.extend_from_slice(&tok.to_le_bytes());
+        }
+        prev_hash = sha256_hex(&scratch);
+        chain.push(prev_hash.clone());
+    }
+    chain
+}
+
+/// Segment reference inside a manifest (`<sha256>:<byte_len>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentRef {
+    pub sha256: String,
+    pub byte_len: usize,
+}
+
+/// Persisted manifest describing one cached prefix boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixManifest {
+    pub chain_hash: String,
+    pub model_sha: String,
+    pub quant_mode: String,
+    pub loop_passes: u8,
+    pub token_len: usize,
+    pub block_tokens: usize,
+    pub kv_byte_len: usize,
+    pub recurrent_byte_len: usize,
+    pub last_access_tick: u64,
+    pub segments: Vec<SegmentRef>,
+}
+
+impl PrefixManifest {
+    fn to_text(&self) -> String {
+        let mut out = String::with_capacity(256 + self.segments.len() * 76);
+        out.push_str("version=1\n");
+        out.push_str(&format!("chain_hash={}\n", self.chain_hash));
+        out.push_str(&format!("model_sha={}\n", self.model_sha));
+        out.push_str(&format!("quant_mode={}\n", self.quant_mode));
+        out.push_str(&format!("loop_passes={}\n", self.loop_passes));
+        out.push_str(&format!("token_len={}\n", self.token_len));
+        out.push_str(&format!("block_tokens={}\n", self.block_tokens));
+        out.push_str(&format!("kv_byte_len={}\n", self.kv_byte_len));
+        out.push_str(&format!("recurrent_byte_len={}\n", self.recurrent_byte_len));
+        out.push_str(&format!("last_access_tick={}\n", self.last_access_tick));
+        for seg in &self.segments {
+            out.push_str(&format!("seg={}:{}\n", seg.sha256, seg.byte_len));
+        }
+        out
+    }
+
+    fn from_text(text: &str) -> Result<Self, String> {
+        let mut chain_hash = None;
+        let mut model_sha = None;
+        let mut quant_mode = None;
+        let mut loop_passes = None;
+        let mut token_len = None;
+        let mut block_tokens = None;
+        let mut kv_byte_len = None;
+        let mut recurrent_byte_len = None;
+        let mut last_access_tick = None;
+        let mut segments = Vec::new();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k {
+                "chain_hash" => chain_hash = Some(v.to_string()),
+                "model_sha" => model_sha = Some(v.to_string()),
+                "quant_mode" => quant_mode = Some(v.to_string()),
+                "loop_passes" => loop_passes = v.parse::<u8>().ok(),
+                "token_len" => token_len = v.parse::<usize>().ok(),
+                "block_tokens" => block_tokens = v.parse::<usize>().ok(),
+                "kv_byte_len" => kv_byte_len = v.parse::<usize>().ok(),
+                "recurrent_byte_len" => recurrent_byte_len = v.parse::<usize>().ok(),
+                "last_access_tick" => last_access_tick = v.parse::<u64>().ok(),
+                "seg" => {
+                    let Some((sha, len_s)) = v.split_once(':') else {
+                        return Err("malformed segment entry in manifest".into());
+                    };
+                    let byte_len = len_s
+                        .parse::<usize>()
+                        .map_err(|_| "invalid segment length in manifest".to_string())?;
+                    segments.push(SegmentRef {
+                        sha256: sha.to_string(),
+                        byte_len,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            chain_hash: chain_hash.ok_or("missing chain_hash")?,
+            model_sha: model_sha.ok_or("missing model_sha")?,
+            quant_mode: quant_mode.ok_or("missing quant_mode")?,
+            loop_passes: loop_passes.ok_or("missing loop_passes")?,
+            token_len: token_len.ok_or("missing token_len")?,
+            block_tokens: block_tokens.ok_or("missing block_tokens")?,
+            kv_byte_len: kv_byte_len.ok_or("missing kv_byte_len")?,
+            recurrent_byte_len: recurrent_byte_len.ok_or("missing recurrent_byte_len")?,
+            last_access_tick: last_access_tick.unwrap_or(0),
+            segments,
+        })
+    }
+}
+
+/// Statistics returned by a `store_prefix` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreReceipt {
+    pub total_payload_bytes: usize,
+    pub bytes_written_new: usize,
+    pub bytes_deduplicated: usize,
+    pub segments_new: usize,
+    pub segments_reused: usize,
+}
+
+/// Restored prefix payload verified against every segment's SHA-256 digest (`0-ULP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredPrefix {
+    pub matched_tokens: usize,
+    pub chain_hash: String,
+    pub kv_bytes: Vec<u8>,
+    pub recurrent_bytes: Vec<u8>,
+}
+
+/// Content-addressed NVMe persistent prefix cache with 1 MiB deduplicated segments,
+/// `O(L / B)` block-hash chain longest-prefix matching, reference-counted LRU GC,
+/// and SHA-256 corruption detection with safe plain-prefill fallback.
+pub struct NvmePrefixCache {
+    root_dir: PathBuf,
+    segments_dir: PathBuf,
+    manifests_dir: PathBuf,
+    disk_budget_bytes: usize,
+    block_tokens: usize,
+    segment_bytes: usize,
+    manifests: HashMap<String, PrefixManifest>,
+    /// Live unique segment byte lengths on disk (`sha256 -> byte_len`).
+    live_segments: HashMap<String, usize>,
+    /// Reference counts across active manifests (`sha256 -> ref_count`).
+    seg_refcounts: HashMap<String, usize>,
+    total_disk_bytes: usize,
+    tick: u64,
+    pub corrupt_fallbacks: u64,
+    pub gc_evictions: u64,
+}
+
+impl NvmePrefixCache {
+    /// Open or initialize a persistent NVMe prefix cache at `root_dir` with `disk_budget_bytes`.
+    pub fn open(
+        root_dir: impl AsRef<Path>,
+        disk_budget_bytes: usize,
+        block_tokens: usize,
+    ) -> Result<Self, String> {
+        Self::open_with_segment_size(root_dir, disk_budget_bytes, block_tokens, SEGMENT_BYTES)
+    }
+
+    /// Open with an explicit segment size (useful for fast unit tests as well as 1 MiB production).
+    pub fn open_with_segment_size(
+        root_dir: impl AsRef<Path>,
+        disk_budget_bytes: usize,
+        block_tokens: usize,
+        segment_bytes: usize,
+    ) -> Result<Self, String> {
+        let root = root_dir.as_ref().to_path_buf();
+        let segments_dir = root.join("segments");
+        let manifests_dir = root.join("manifests");
+        fs::create_dir_all(&segments_dir).map_err(|e| format!("create segments dir: {e}"))?;
+        fs::create_dir_all(&manifests_dir).map_err(|e| format!("create manifests dir: {e}"))?;
+
+        let mut cache = Self {
+            root_dir: root,
+            segments_dir,
+            manifests_dir,
+            disk_budget_bytes,
+            block_tokens: block_tokens.max(1),
+            segment_bytes: segment_bytes.max(64),
+            manifests: HashMap::new(),
+            live_segments: HashMap::new(),
+            seg_refcounts: HashMap::new(),
+            total_disk_bytes: 0,
+            tick: 0,
+            corrupt_fallbacks: 0,
+            gc_evictions: 0,
+        };
+        cache.reload_from_disk()?;
+        Ok(cache)
+    }
+
+    #[inline]
+    pub fn total_disk_bytes(&self) -> usize {
+        self.total_disk_bytes
+    }
+
+    #[inline]
+    pub fn disk_budget_bytes(&self) -> usize {
+        self.disk_budget_bytes
+    }
+
+    #[inline]
+    pub fn manifest_count(&self) -> usize {
+        self.manifests.len()
+    }
+
+    #[inline]
+    pub fn live_segment_count(&self) -> usize {
+        self.live_segments.len()
+    }
+
+    #[inline]
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    fn segment_path(&self, sha256: &str) -> PathBuf {
+        self.segments_dir.join(format!("{sha256}.seg"))
+    }
+
+    fn manifest_path(&self, chain_hash: &str) -> PathBuf {
+        self.manifests_dir.join(format!("{chain_hash}.manifest"))
+    }
+
+    fn reload_from_disk(&mut self) -> Result<(), String> {
+        self.manifests.clear();
+        self.live_segments.clear();
+        self.seg_refcounts.clear();
+        self.total_disk_bytes = 0;
+
+        if let Ok(entries) = fs::read_dir(&self.segments_dir) {
+            for ent in entries.flatten() {
+                let path = ent.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("seg") {
+                    if let (Some(stem), Ok(meta)) =
+                        (path.file_stem().and_then(|s| s.to_str()), ent.metadata())
+                    {
+                        let len = meta.len() as usize;
+                        self.live_segments.insert(stem.to_string(), len);
+                        self.total_disk_bytes = self.total_disk_bytes.saturating_add(len);
+                    }
+                }
+            }
+        }
+
+        if let Ok(entries) = fs::read_dir(&self.manifests_dir) {
+            for ent in entries.flatten() {
+                let path = ent.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("manifest") {
+                    if let Ok(text) = fs::read_to_string(&path) {
+                        if let Ok(m) = PrefixManifest::from_text(&text) {
+                            self.tick = self.tick.max(m.last_access_tick);
+                            for seg in &m.segments {
+                                *self.seg_refcounts.entry(seg.sha256.clone()).or_insert(0) += 1;
+                            }
+                            self.manifests.insert(m.chain_hash.clone(), m);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sweep unreferenced orphan segments left by any prior crash.
+        let orphans: Vec<String> = self
+            .live_segments
+            .keys()
+            .filter(|sha| self.seg_refcounts.get(*sha).copied().unwrap_or(0) == 0)
+            .cloned()
+            .collect();
+        for sha in orphans {
+            if let Some(len) = self.live_segments.remove(&sha) {
+                let _ = fs::remove_file(self.segment_path(&sha));
+                self.total_disk_bytes = self.total_disk_bytes.saturating_sub(len);
+            }
+        }
+        self.gc_to_budget();
+        Ok(())
+    }
+
+    /// Persist a prefix snapshot at the last full block boundary `tokens.len() / block_tokens * block_tokens`.
+    /// Existing identical segments on NVMe are reference-shared without rewriting (`bytes_deduplicated`).
+    pub fn store_prefix(
+        &mut self,
+        scope: &PrefixCacheScope,
+        tokens: &[u32],
+        kv_bytes: &[u8],
+        recurrent_bytes: &[u8],
+    ) -> Result<Option<StoreReceipt>, String> {
+        let chain = compute_block_hash_chain(scope, tokens, self.block_tokens);
+        let Some(chain_hash) = chain.last().cloned() else {
+            return Ok(None);
+        };
+        let aligned_tokens = chain.len() * self.block_tokens;
+        let total_payload = kv_bytes.len().saturating_add(recurrent_bytes.len());
+        if total_payload > self.disk_budget_bytes {
+            return Ok(None);
+        }
+
+        // Split `[kv_bytes || recurrent_bytes]` into content-addressed segments.
+        let mut combined = Vec::with_capacity(total_payload);
+        combined.extend_from_slice(kv_bytes);
+        combined.extend_from_slice(recurrent_bytes);
+
+        let mut seg_refs = Vec::new();
+        let mut new_segs: Vec<(String, &[u8])> = Vec::new();
+        let mut seen_new: HashSet<String> = HashSet::new();
+        let mut bytes_written_new = 0usize;
+        let mut bytes_deduplicated = 0usize;
+        let mut segments_new = 0usize;
+        let mut segments_reused = 0usize;
+
+        for chunk in combined.chunks(self.segment_bytes) {
+            let sha = sha256_hex(chunk);
+            seg_refs.push(SegmentRef {
+                sha256: sha.clone(),
+                byte_len: chunk.len(),
+            });
+            if self.live_segments.contains_key(&sha) || seen_new.contains(&sha) {
+                bytes_deduplicated += chunk.len();
+                segments_reused += 1;
+            } else {
+                seen_new.insert(sha.clone());
+                new_segs.push((sha, chunk));
+                bytes_written_new += chunk.len();
+                segments_new += 1;
+            }
+        }
+
+        // Evict oldest manifests before writing new segments so disk budget is never exceeded.
+        while self.total_disk_bytes.saturating_add(bytes_written_new) > self.disk_budget_bytes {
+            if !self.evict_oldest_manifest() {
+                return Ok(None);
+            }
+        }
+
+        // Write brand-new segments atomically (tmp + rename).
+        for (sha, chunk) in new_segs {
+            let final_path = self.segment_path(&sha);
+            let tmp_path = self.segments_dir.join(format!("{sha}.seg.tmp"));
+            let mut f = fs::File::create(&tmp_path).map_err(|e| format!("create seg tmp: {e}"))?;
+            f.write_all(chunk).map_err(|e| format!("write seg: {e}"))?;
+            f.sync_all().map_err(|e| format!("sync seg: {e}"))?;
+            fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename seg: {e}"))?;
+            self.live_segments.insert(sha, chunk.len());
+            self.total_disk_bytes = self.total_disk_bytes.saturating_add(chunk.len());
+        }
+
+        // If replacing an existing manifest for the same chain_hash, decrement old refcounts first.
+        if let Some(old) = self.manifests.remove(&chain_hash) {
+            self.decrement_manifest_refs(&old);
+        }
+
+        self.tick += 1;
+        let manifest = PrefixManifest {
+            chain_hash: chain_hash.clone(),
+            model_sha: scope.model_sha.clone(),
+            quant_mode: scope.quant_mode.clone(),
+            loop_passes: scope.loop_passes,
+            token_len: aligned_tokens,
+            block_tokens: self.block_tokens,
+            kv_byte_len: kv_bytes.len(),
+            recurrent_byte_len: recurrent_bytes.len(),
+            last_access_tick: self.tick,
+            segments: seg_refs,
+        };
+        for seg in &manifest.segments {
+            *self.seg_refcounts.entry(seg.sha256.clone()).or_insert(0) += 1;
+        }
+        let m_path = self.manifest_path(&chain_hash);
+        let m_tmp = self
+            .manifests_dir
+            .join(format!("{chain_hash}.manifest.tmp"));
+        fs::write(&m_tmp, manifest.to_text()).map_err(|e| format!("write manifest: {e}"))?;
+        fs::rename(&m_tmp, &m_path).map_err(|e| format!("rename manifest: {e}"))?;
+        self.manifests.insert(chain_hash, manifest);
+        self.gc_to_budget();
+
+        Ok(Some(StoreReceipt {
+            total_payload_bytes: total_payload,
+            bytes_written_new,
+            bytes_deduplicated,
+            segments_new,
+            segments_reused,
+        }))
+    }
+
+    /// Find and restore the **longest matching prefix** (`O(L / B)` block-hash chain lookup),
+    /// supporting exact matches, partial restores, and conversation forks (`A -> B1` / `A -> B2`).
+    ///
+    /// Every segment is SHA-256 verified on read; any missing or corrupted segment triggers a
+    /// safe fallback (`Ok(None)` or next-shorter intact checkpoint, zero panics).
+    pub fn restore_longest_prefix(
+        &mut self,
+        scope: &PrefixCacheScope,
+        tokens: &[u32],
+    ) -> Result<Option<RestoredPrefix>, String> {
+        let chain = compute_block_hash_chain(scope, tokens, self.block_tokens);
+        // Walk from deepest block boundary downward (`O(L / B)`) to find longest intact match.
+        for hash in chain.iter().rev() {
+            let Some(manifest) = self.manifests.get(hash).cloned() else {
+                continue;
+            };
+            if manifest.model_sha != scope.model_sha
+                || manifest.quant_mode != scope.quant_mode
+                || manifest.loop_passes != scope.loop_passes
+            {
+                continue;
+            }
+            match self.load_and_verify_manifest(&manifest) {
+                Some((kv_bytes, recurrent_bytes)) => {
+                    self.tick += 1;
+                    if let Some(m) = self.manifests.get_mut(hash) {
+                        m.last_access_tick = self.tick;
+                    }
+                    return Ok(Some(RestoredPrefix {
+                        matched_tokens: manifest.token_len,
+                        chain_hash: hash.clone(),
+                        kv_bytes,
+                        recurrent_bytes,
+                    }));
+                }
+                None => {
+                    // Corrupted or missing segment detected -> safe fallback (`corrupt_segment_safe_fallback`)!
+                    self.corrupt_fallbacks += 1;
+                    continue;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn load_and_verify_manifest(&self, manifest: &PrefixManifest) -> Option<(Vec<u8>, Vec<u8>)> {
+        let expected_total = manifest
+            .kv_byte_len
+            .saturating_add(manifest.recurrent_byte_len);
+        let mut combined = Vec::with_capacity(expected_total);
+        for seg in &manifest.segments {
+            let path = self.segment_path(&seg.sha256);
+            let data = fs::read(&path).ok()?;
+            if data.len() != seg.byte_len {
+                return None;
+            }
+            if sha256_hex(&data) != seg.sha256 {
+                return None;
+            }
+            combined.extend_from_slice(&data);
+        }
+        if combined.len() != expected_total {
+            return None;
+        }
+        let recurrent_bytes = combined.split_off(manifest.kv_byte_len);
+        Some((combined, recurrent_bytes))
+    }
+
+    fn decrement_manifest_refs(&mut self, manifest: &PrefixManifest) {
+        for seg in &manifest.segments {
+            if let Some(rc) = self.seg_refcounts.get_mut(&seg.sha256) {
+                *rc = rc.saturating_sub(1);
+                if *rc == 0 {
+                    self.seg_refcounts.remove(&seg.sha256);
+                    if let Some(len) = self.live_segments.remove(&seg.sha256) {
+                        let _ = fs::remove_file(self.segment_path(&seg.sha256));
+                        self.total_disk_bytes = self.total_disk_bytes.saturating_sub(len);
+                    }
+                }
+            }
+        }
+    }
+
+    fn evict_oldest_manifest(&mut self) -> bool {
+        let victim = self
+            .manifests
+            .values()
+            .min_by_key(|m| (m.last_access_tick, m.token_len))
+            .map(|m| m.chain_hash.clone());
+        let Some(victim_hash) = victim else {
+            return false;
+        };
+        if let Some(m) = self.manifests.remove(&victim_hash) {
+            let _ = fs::remove_file(self.manifest_path(&victim_hash));
+            self.decrement_manifest_refs(&m);
+            self.gc_evictions += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn gc_to_budget(&mut self) {
+        while self.total_disk_bytes > self.disk_budget_bytes {
+            if !self.evict_oldest_manifest() {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cache_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_nvme_prefix_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn process_restart_100pct_restore_and_0ulp_byte_identity() {
+        let dir = temp_cache_dir("restart");
+        let scope = PrefixCacheScope::new("qwen38_flist_sha", "flist-3.5bpw", 1);
+        let tokens: Vec<u32> = (0..4096).map(|i| (i * 17 + 3) as u32).collect();
+        let kv_orig: Vec<u8> = (0..16_384).map(|i| ((i ^ (i >> 8)) & 0xFF) as u8).collect();
+        let rec_orig: Vec<u8> = (0..2_048).map(|i| ((i * 7) & 0xFF) as u8).collect();
+
+        {
+            let mut cache =
+                NvmePrefixCache::open_with_segment_size(&dir, 4 * 1024 * 1024, 1024, 4096)
+                    .expect("open cache");
+            let receipt = cache
+                .store_prefix(&scope, &tokens, &kv_orig, &rec_orig)
+                .expect("store")
+                .expect("receipt");
+            assert_eq!(receipt.bytes_written_new, kv_orig.len() + rec_orig.len());
+            assert_eq!(receipt.bytes_deduplicated, 0);
+        }
+
+        // Simulate full process restart by reopening from disk.
+        let mut reopened =
+            NvmePrefixCache::open_with_segment_size(&dir, 4 * 1024 * 1024, 1024, 4096)
+                .expect("reopen cache");
+        assert_eq!(reopened.manifest_count(), 1);
+        let restored = reopened
+            .restore_longest_prefix(&scope, &tokens)
+            .expect("restore")
+            .expect("must hit after restart");
+        assert_eq!(restored.matched_tokens, 4096);
+        assert_eq!(restored.kv_bytes, kv_orig);
+        assert_eq!(restored.recurrent_bytes, rec_orig);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversation_fork_shares_common_segments_and_deduplicates_writes() {
+        let dir = temp_cache_dir("fork");
+        let scope = PrefixCacheScope::new("ink2_nvfp4_sha", "nvfp4", 2);
+        let prefix_a: Vec<u32> = (0..2048).collect();
+        let mut fork_b1 = prefix_a.clone();
+        fork_b1.extend(10_000..11_024);
+        let mut fork_b2 = prefix_a.clone();
+        fork_b2.extend(20_000..21_024);
+
+        // Shared 16 KiB KV prefix + 4 KiB distinct tail per fork (`80%` shared!)
+        let shared_kv: Vec<u8> = (0..16_384).map(|i| ((i * 13) & 0xFF) as u8).collect();
+        let mut kv_b1 = shared_kv.clone();
+        kv_b1.extend((0..4096).map(|i| ((i + 1) & 0xFF) as u8));
+        let mut kv_b2 = shared_kv.clone();
+        kv_b2.extend((0..4096).map(|i| ((i + 99) & 0xFF) as u8));
+
+        let mut cache = NvmePrefixCache::open_with_segment_size(&dir, 4 * 1024 * 1024, 1024, 4096)
+            .expect("open");
+
+        // Store shared prefix A
+        cache
+            .store_prefix(&scope, &prefix_a, &shared_kv, &[1u8; 64])
+            .expect("store A");
+        // Store fork A -> B1: 16 KiB shared segments must be deduplicated!
+        let r1 = cache
+            .store_prefix(&scope, &fork_b1, &kv_b1, &[2u8; 64])
+            .expect("store B1")
+            .expect("r1");
+        assert_eq!(r1.bytes_deduplicated, 16_384);
+        assert_eq!(r1.bytes_written_new, 4096 + 64);
+
+        // Store fork A -> B2: same 16 KiB shared segments deduplicated again!
+        let r2 = cache
+            .store_prefix(&scope, &fork_b2, &kv_b2, &[3u8; 64])
+            .expect("store B2")
+            .expect("r2");
+        assert_eq!(r2.bytes_deduplicated, 16_384);
+        assert_eq!(r2.bytes_written_new, 4096 + 64);
+
+        // New request branching off A (`A + unseen_tail`) must partial-restore at 2048 tokens!
+        let mut fork_b3 = prefix_a.clone();
+        fork_b3.extend(30_000..31_500);
+        let restored = cache
+            .restore_longest_prefix(&scope, &fork_b3)
+            .expect("restore fork")
+            .expect("must partial-restore A");
+        assert_eq!(restored.matched_tokens, 2048);
+        assert_eq!(restored.kv_bytes, shared_kv);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_segment_triggers_zero_panic_safe_fallback_and_budget_gc() {
+        let dir = temp_cache_dir("corrupt_gc");
+        let scope = PrefixCacheScope::new("model_sha", "fp8", 1);
+        let tokens: Vec<u32> = (0..2048).collect();
+        let kv: Vec<u8> = (0..8192).map(|i| (i & 0xFF) as u8).collect();
+
+        // Tight budget: 16 KiB
+        let mut cache =
+            NvmePrefixCache::open_with_segment_size(&dir, 16_384, 1024, 4096).expect("open");
+        cache
+            .store_prefix(&scope, &tokens, &kv, &[0xAB; 128])
+            .expect("store");
+        assert!(cache.total_disk_bytes() <= cache.disk_budget_bytes());
+
+        // Inject 1-bit corruption into the first segment on disk!
+        let first_seg = cache.manifests.values().next().unwrap().segments[0]
+            .sha256
+            .clone();
+        let seg_path = cache.segment_path(&first_seg);
+        let mut bytes = fs::read(&seg_path).expect("read seg");
+        bytes[0] ^= 0x01;
+        fs::write(&seg_path, &bytes).expect("corrupt seg");
+
+        // Restore must detect corruption, increment corrupt_fallbacks, and safely return None!
+        let res = cache
+            .restore_longest_prefix(&scope, &tokens)
+            .expect("must not error or panic");
+        assert!(res.is_none());
+        assert_eq!(cache.corrupt_fallbacks, 1);
+
+        // Storing more distinct entries must trigger GC and keep total_disk_bytes <= budget!
+        for k in 1..=6u32 {
+            let t2: Vec<u32> = (0..2048).map(|i| i + k * 100_000).collect();
+            let kv2: Vec<u8> = (0..8192)
+                .map(|i| ((i as u32 + k * 37) & 0xFF) as u8)
+                .collect();
+            cache
+                .store_prefix(&scope, &t2, &kv2, &[k as u8; 128])
+                .expect("store gc");
+            assert!(cache.total_disk_bytes() <= cache.disk_budget_bytes());
+        }
+        assert!(cache.gc_evictions > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

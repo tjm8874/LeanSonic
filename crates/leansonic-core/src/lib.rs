@@ -30,6 +30,7 @@ pub mod inkling_q8_scales;
 pub mod inkling_scales;
 mod json_string;
 pub mod kernels;
+pub mod nvme_prefix_cache;
 pub mod offload;
 mod qwen38_batch_parity;
 pub mod qwen38_cpu_moe;

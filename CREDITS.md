@@ -63,6 +63,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Host-RAM Prompt/Recurrent State Parking across compaction warm-up and interleaved requests
     (`Issue #7620`, MIT License — Issue `#398`): bounded LRU Host-RAM snapshot parking with
     PCIe-vs-prefill cost bypass and `0-ULP` state restoration on single-slot GPUs
+  - content-addressed block-hash chained NVMe persistent prefix caching (`Issue #7648`,
+    `PR #7659` / `PR #7661`, MIT License — Issue `#455`): `O(L / B)` block-hash chain prefix
+    indexing, 1 MiB deduplicated NVMe segments across conversation extensions/forks, and
+    reference-counted disk-budget GC (alongside `zellige-ai/basinkv` `OKVP1`, Apache-2.0 License)
   - black-box `nsys` phase-telemetry comparison (`v0.2.22` / `v0.2.23`, MIT License — Issues `#411`,
     `#412`, `#413`, `#418`, `#419`, `#420`): identifying coalesced shared-memory staging for routed
     MoE speculative verify, active-expert pre-unpacked `INT8` Tensor Core wide prefill, `W = 16`
