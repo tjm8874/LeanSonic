@@ -470,4 +470,22 @@ theorem flist_wide_beam_smem_and_format_invariants (halfBpw : Nat) :
   unfold flistTilePackedBytes
   omega
 
+/-- **`Qwen/Qwen4-35B-A3B` Zero-Padding 128-Alignment & 3-Profile FLIST (`8.0 / 5.0 / 3.5 bpw`) Contract (#482)**:
+    1. Every primary model dimension (`hidden = 2048`, `moe_inter = 512`, `head_dim = 256`,
+       `gdn_dim = 128`, `ple_embed_dim = 2048`, `hc_lowrank = 256`, `num_experts = 256`)
+       is an exact multiple of `128`, requiring zero FWHT-128 padding.
+    2. All three target FLIST profiles (`halfBpw ∈ {16, 10, 7}` = `8.0 / 5.0 / 3.5 bpw`)
+       preserve `128`-byte packed tile alignment and `s32` dot-product non-overflow.
+    3. Full-attention KV (`10` layers, `2` KV heads, `head_dim = 256`) consumes exactly
+       `20 KiB/tok` (FP16) and `10 KiB/tok` (INT8/FP8). -/
+theorem qwen4_35b_a3b_flist_three_profiles_sound :
+    (2048 % 128 = 0 ∧ 512 % 128 = 0 ∧ 256 % 128 = 0 ∧ 128 % 128 = 0) ∧
+    (flistTilePackedBytes 16 % 128 = 0 ∧
+     flistTilePackedBytes 10 % 128 = 0 ∧
+     flistTilePackedBytes 7 % 128 = 0) ∧
+    (128 * 127 * 127 * 255 < 2 ^ 31) ∧
+    (10 * 2 * 256 * 2 * 2 = 20 * 1024 ∧ 10 * 2 * 256 * 2 = 10 * 1024) := by
+  unfold flistTilePackedBytes
+  decide
+
 end LeanSonic.Proofs

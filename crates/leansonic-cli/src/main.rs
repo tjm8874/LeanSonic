@@ -35,6 +35,7 @@ use leansonic_core::qwen38_mtp::{
     spec_prefill_prompt_with_early_token as q38_spec_prefill_prompt_with_early_token,
     spec_reserve_verify as q38_spec_reserve_verify, Qwen38MtpDrafter, SpecStats as Q38SpecStats,
 };
+use leansonic_core::qwen4_gpu::{is_qwen4_35b_dir, Qwen4GpuEngine};
 use leansonic_core::qwen_bpe::{
     QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
     QWEN_TOK_THINK_OPEN,
@@ -403,6 +404,69 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     // Real Blackwell GPU execution when `--weights <dir>` is supplied!
     if let Some(dir_str) = weights_dir {
         let dir = Path::new(&dir_str);
+        if is_qwen4_35b_dir(dir) {
+            let tok_path = if dir.join("tokenizer.json").exists() {
+                dir.join("tokenizer.json")
+            } else {
+                dir.join("tokenizer-compat").join("tokenizer.json")
+            };
+            let tok = QwenBpeTokenizer::load_from_file(&tok_path)
+                .map_err(|e| format!("load tokenizer.json from {}: {e}", tok_path.display()))?;
+            let prompt_ids = tok.encode_chat_prompt(&prompt_text, &effort);
+            let max_ctx = env::var("LEANSONIC_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4096)
+                .max(prompt_ids.len() + max_tokens + 64);
+            let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+            let t_pf = Instant::now();
+            let mut next = 0u32;
+            for (idx, &tid) in prompt_ids.iter().enumerate() {
+                next = gpu.forward_token(tid, idx + 1 == prompt_ids.len())?;
+            }
+            let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+            let t_dec = Instant::now();
+            let mut gen_ids = Vec::with_capacity(max_tokens);
+            let mut finish_reason = "length";
+            let stops = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
+            for step in 0..max_tokens {
+                if stops.contains(&next) {
+                    finish_reason = "stop";
+                    break;
+                }
+                gen_ids.push(next);
+                if step + 1 < max_tokens {
+                    next = gpu.forward_token(next, true)?;
+                }
+            }
+            let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+            let tok_s = if decode_ms > 0.0 {
+                (gen_ids.len() as f64) * 1000.0 / decode_ms
+            } else {
+                0.0
+            };
+            let mut decoded_bytes = Vec::new();
+            for &id in &gen_ids {
+                decoded_bytes.extend_from_slice(tok.decode_token_bytes(id));
+            }
+            let decoded = String::from_utf8_lossy(&decoded_bytes).into_owned();
+            if emit_json {
+                println!(
+                    "{{\"model\":\"qwen4-35b-a3b\",\"gpu\":\"{}\",\"text\":\"{}\",\"finish_reason\":\"{}\",\"prompt_tokens\":{},\"completion_tokens\":{},\"prefill_ms\":{:.2},\"decode_ms\":{:.2},\"decode_tok_s\":{:.2}}}",
+                    json_escape(&gpu.ctx.device_name),
+                    json_escape(&decoded),
+                    finish_reason,
+                    prompt_ids.len(),
+                    gen_ids.len(),
+                    prefill_ms,
+                    decode_ms,
+                    tok_s
+                );
+            } else {
+                println!("{decoded}");
+            }
+            return Ok(());
+        }
         if is_qwen38_weights_dir(dir, &model) {
             let tok = QwenBpeTokenizer::load_from_file(dir.join("tokenizer.json"))
                 .map_err(|e| format!("load tokenizer.json from {}: {e}", dir.display()))?;
@@ -857,8 +921,13 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             Some(path) => std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?,
             None => chat.to_string(),
         };
-        if is_qwen {
-            let tok = QwenBpeTokenizer::load_from_file(dir_path.join("tokenizer.json"))
+        if is_qwen || is_qwen4_35b_dir(dir_path) {
+            let tok_path = if dir_path.join("tokenizer.json").exists() {
+                dir_path.join("tokenizer.json")
+            } else {
+                dir_path.join("tokenizer-compat").join("tokenizer.json")
+            };
+            let tok = QwenBpeTokenizer::load_from_file(&tok_path)
                 .map_err(|e| format!("chat: needs tokenizer.json in {dir}: {e}"))?;
             tok.encode_chat_prompt(text.trim_end(), "none")
         } else {
@@ -874,6 +943,62 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8192)
         .max(prompt_ids.len() + n_gen + 64);
+
+    if is_qwen4_35b_dir(dir_path) {
+        let mut gpu = Qwen4GpuEngine::load_from_dir(dir_path, max_ctx)?;
+        for run_idx in 0..repeat {
+            gpu.reset()?;
+            let t_pf = Instant::now();
+            let mut next = 0u32;
+            for (idx, &tid) in prompt_ids.iter().enumerate() {
+                next = gpu.forward_token(tid, idx + 1 == prompt_ids.len())?;
+            }
+            let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "[run {run_idx}] prefill {} tokens: {:.2} ms, {:.1} tok/s",
+                prompt_ids.len(),
+                pf_ms,
+                (prompt_ids.len() as f64) * 1000.0 / pf_ms.max(1e-6)
+            );
+            let t_dec = Instant::now();
+            let mut gen_ids = Vec::with_capacity(n_gen);
+            for step in 0..n_gen {
+                gen_ids.push(next);
+                if step + 1 < n_gen {
+                    next = gpu.forward_token(next, true)?;
+                }
+            }
+            let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+            let logits = gpu.read_logits()?;
+            let sum: f64 = logits.iter().map(|&v| v as f64).sum();
+            let mut top: Vec<(usize, f32)> =
+                logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+            top.sort_by(|a, b| b.1.total_cmp(&a.1));
+            println!(
+                "tok {:>6} -> {}:{:.3} {}:{:.3} {}:{:.3} {}:{:.3} {}:{:.3} (first [{:.4} {:.4} {:.4}] sum {:.4})",
+                gpu.pos,
+                top[0].0, top[0].1, top[1].0, top[1].1, top[2].0, top[2].1,
+                top[3].0, top[3].1, top[4].0, top[4].1,
+                logits[0], logits[1], logits[2], sum
+            );
+            println!(
+                "[run {run_idx}] generated {} tokens: {:.2} ms ({:.2} ms/tok, {:.1} tok/s)",
+                gen_ids.len(),
+                dec_ms,
+                dec_ms / (gen_ids.len().max(1) as f64),
+                (gen_ids.len() as f64) * 1000.0 / dec_ms.max(1e-6)
+            );
+            println!(
+                "{}",
+                gen_ids
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        return Ok(());
+    }
 
     if is_qwen {
         let max_ctx = env::var("LEANSONIC_CTX")
