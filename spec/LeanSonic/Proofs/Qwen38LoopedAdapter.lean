@@ -70,4 +70,54 @@ theorem t1_bypass_identity (s : Nat) (_hs : s < 48) :
     loopStepCount 1 = 48 ∧ loopPhysicalLayer 1 s = s ∧ loopStateSlot 1 s = s := by
   simp [loopStepCount, loopPhysicalLayer, loopStateSlot, q38TotalLayers]
 
+-- ============================================================================
+-- Issue #456: Token-Level Adaptive Loop Halting (Monotonicity & 64-Slot Safety)
+-- ============================================================================
+
+/-- Adaptive halting policy: given scaled token uncertainty `u` and threshold `τ`,
+    halt early (`1` pass) iff `u < τ`, otherwise execute Pass 1 (`2` passes). -/
+def adaptiveDecidePasses (u τ : Nat) : Nat :=
+  if u < τ then 1 else 2
+
+/-- **Theorem 5 (`adaptive_halt_zero_threshold_always_t2`)**:
+    At `τ = 0`, adaptive halting NEVER halts early and degenerates identically to `T = 2`. -/
+theorem adaptive_halt_zero_threshold_always_t2 (u : Nat) :
+    adaptiveDecidePasses u 0 = 2 := by
+  unfold adaptiveDecidePasses
+  simp
+
+/-- **Theorem 6 (`adaptive_halt_above_uncertainty_always_t1`)**:
+    Whenever `τ > u` (including `τ = ∞`), adaptive halting ALWAYS halts at `T = 1`. -/
+theorem adaptive_halt_above_uncertainty_always_t1 (u τ : Nat) (h : u < τ) :
+    adaptiveDecidePasses u τ = 1 := by
+  unfold adaptiveDecidePasses
+  simp [h]
+
+/-- **Theorem 7 (`adaptive_halt_monotone_in_threshold`)**:
+    Increasing the halt threshold `τ₁ ≤ τ₂` monotonically decreases (or preserves) executed passes. -/
+theorem adaptive_halt_monotone_in_threshold (u τ1 τ2 : Nat) (h : τ1 ≤ τ2) :
+    adaptiveDecidePasses u τ2 ≤ adaptiveDecidePasses u τ1 := by
+  unfold adaptiveDecidePasses
+  split <;> split <;> omega
+
+/-- State-slot initialization predicate for effective 64-layer KV/GDN state:
+    - Under `T = 2`, all 64 slots (`0..63`) are written directly.
+    - Under `T = 1` with Pass-0 -> Pass-1 state mirroring (`mirrored = true`), slots `0..47`
+      are written directly and slots `48..63` mirror Pass-0 slots `16..31`, leaving zero
+      uninitialized state slots for subsequent `T = 2` tokens. -/
+def slotInitialized (passes slot : Nat) (mirrored : Bool) : Bool :=
+  if slot < 48 then true
+  else if slot < 64 then (passes ≥ 2) || mirrored
+  else false
+
+/-- **Theorem 8 (`adaptive_mirror_64_slots_always_initialized`)**:
+    With Pass-1 mirroring enabled (`mirrored = true`), every effective 64-layer state slot
+    `slot < 64` is initialized regardless of whether the token halted at `T = 1` or ran `T = 2`. -/
+theorem adaptive_mirror_64_slots_always_initialized (passes slot : Nat) (hSlot : slot < 64) :
+    slotInitialized passes slot true = true := by
+  unfold slotInitialized
+  split
+  · rfl
+  · simp
+
 end LeanSonic.Proofs.Qwen38LoopedAdapter
