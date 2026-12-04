@@ -749,9 +749,7 @@ impl Qwen4DFlash2Drafter {
         self.lo = 0;
         self.gate.reset();
         self.curvek.reset();
-        for slot in &mut self.seq_state {
-            *slot = (0, 0);
-        }
+        self.seq_state.fill((0, 0));
     }
 
     pub fn reset_cur_seq(&mut self) {
