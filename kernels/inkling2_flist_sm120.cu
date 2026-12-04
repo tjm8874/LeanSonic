@@ -226,6 +226,19 @@ __device__ __forceinline__ int32_t flist_decode_dp4a_group128(
     const int8_t* __restrict__ s_lut256,     // [256] SMEM canonical Gaussian INT8 LUT
     int32_t half_bpw) {
     const uint8_t* s_lut_u8 = reinterpret_cast<const uint8_t*>(s_lut256);
+    if (half_bpw == 16) {
+        int32_t acc = 0;
+        const uint4* q4 = reinterpret_cast<const uint4*>(grp_codes);
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const uint4 v = __ldcs(q4 + c);
+            acc = __dp4a(static_cast<int32_t>(v.x), sx_q_grp[c * 4 + 0], acc);
+            acc = __dp4a(static_cast<int32_t>(v.y), sx_q_grp[c * 4 + 1], acc);
+            acc = __dp4a(static_cast<int32_t>(v.z), sx_q_grp[c * 4 + 2], acc);
+            acc = __dp4a(static_cast<int32_t>(v.w), sx_q_grp[c * 4 + 3], acc);
+        }
+        return acc;
+    }
     if (half_bpw == 5) {
         uint32_t state = 0u;
         int32_t acc = 0;
@@ -570,6 +583,13 @@ __device__ __forceinline__ void flist_decode_to_smem_group128(
     const uint8_t* __restrict__ s_lut_u8,
     int32_t half_bpw,
     uint32_t* __restrict__ dst_u32) {        // [32] SMEM packed 4×int8 weights
+    if (half_bpw == 16) {
+        #pragma unroll
+        for (int c = 0; c < 32; ++c) {
+            dst_u32[c] = flist_ld_code<UseLdg>(grp_codes + c);
+        }
+        return;
+    }
     if (half_bpw == 6) {
         uint32_t state = 0u;
         #define FLIST_STORE_QUAD_U8(S0, S1, S2, S3, J_IDX)                                      \
