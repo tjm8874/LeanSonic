@@ -10,7 +10,7 @@
 
 | モデル / コンポーネント | 公式リポジトリ URL | 形式 / 精度 | 容量目安 | 用途 |
 | :--- | :--- | :--- | :---: | :--- |
-| **Qwen4-35B-A3B-FP8（公式 FP8）** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | ネイティブ OCP FP8 E4M3fn（`128×128` ブロックスケール）+ BF16 Dense + FP8 Engram | 約 57 GB | **48〜96 GB GPU 推奨**（`34.9 GiB` VRAM、72 GB で `1M` FP16 KV、`110.8 tok/s`、再量子化不要でそのまま推論） |
+| **Qwen4-35B-A3B-FP8（公式 FP8）** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | ネイティブ OCP FP8 E4M3fn（`128×128` ブロックスケール）+ BF16 Dense + FP8 Engram | 約 57 GB | **48〜96 GB GPU 推奨**（`34.9 GiB` VRAM、72 GB で `1M` FP16 KV、`150.7 tok/s` Decode / `2,136 tok/s` Prefill / `302.3 tok/s` @ `C=4`、再量子化不要でそのまま推論） |
 | **Qwen4-35B-A3B（公式 BF16）** | https://huggingface.co/Qwen/Qwen4-35B-A3B | フル BF16（33 シャード、38.15 GiB Engram 同梱） | 約 106 GB | BF16 リファレンス推論（約 `64.6 GiB` VRAM）および `leansonic quantize-flist` 入力ソース（32 GB 向け `5.0 bpw` / 16 GB ゼロスピル向け `3.0 bpw`） |
 | **Inkling-2-Mini（公式）** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16（マルチモーダル） | 約 20 GB | そのまま推論、軽量テキストパック変換（`tools/pack_inkling_text.py`）。`tiktoken/` および DSpark 用 `mtp.safetensors` を同梱 |
 | **Inkling-2-Mini（未量子化 BF16）** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | フル BF16 | 約 53.5 GB | `leansonic quantize-flist` の入力ソース（16 GB ゼロスピル対応の 13〜15 GB FLIST `3.0〜3.5 bpw` パック生成用） |
@@ -27,7 +27,7 @@
 | :--- | :--- | :--- | :--- |
 | **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Qwen4-35B-A3B FLIST `3.0 bpw`**（Q8 Dense 自動有効、`40/40` ゼロスピル、`32K〜64K` INT8 KV）<br>**Inkling-2-Mini FLIST `3.0 / 3.5 bpw`**（`24/24` ゼロスピル） | ベース `14.64 GiB` / 64K INT8 KV 時 `15.27 GiB`（+ `38.2 GiB` RAM）<br>`11.3〜14.0 GiB` VRAM |
 | **24 〜 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Qwen4-35B-A3B FLIST `5.0 bpw`**（`40/40` 全層 VRAM、`256K` FP16 / `512K` INT8 KV）<br>**Inkling-2-Mini 公式 / FLIST-v2 `4.0 / 6.0 bpw`** | 4K 時 `23.95 GiB` VRAM（+ `38.2 GiB` RAM）<br>`14.7〜21.2 GiB` VRAM |
-| **48 〜 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Qwen4-35B-A3B-FP8（公式 FP8）**（`40/40` 全層 VRAM、**`1M` FP16 KV**、`110.8 tok/s`）<br>**Qwen3.8-Flash-Next FLIST `3.5 bpw`**（`83 GiB`）または **Z24 Q4** | 4K 時 `34.86 GiB` / 1M FP16 KV 時 `54.70 GiB`（+ 約 `19.1 GiB` RAM）<br>`43〜64 GiB` VRAM（+ Engram 用 Host RAM） |
+| **48 〜 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Qwen4-35B-A3B-FP8（公式 FP8）**（`40/40` 全層 VRAM、**`1M` FP16 KV**、`150.7 tok/s` C=1 / `302.3 tok/s` C=4 / `2,136 tok/s` Prefill）<br>**Qwen3.8-Flash-Next FLIST `3.5 bpw`**（`83 GiB`）または **Z24 Q4** | 4K 時 `34.86 GiB` / 1M FP16 KV 時 `54.70 GiB`（+ 約 `19.1 GiB` RAM）<br>`43〜64 GiB` VRAM（+ Engram 用 Host RAM） |
 
 ---
 
@@ -119,7 +119,7 @@ hf download Qwen/Qwen3.8-Flash-Next --local-dir ./weights/Qwen3.8-Flash-Next-BF1
 # 1. 公式 FP8 を取得（約 57 GB）
 hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ./weights/Qwen4-35B-A3B-FP8
 
-# 2. そのまま推論（40/40 VRAM、4K 時 34.86 GiB、RTX PRO 5000 72GB で 110.8 tok/s）
+# 2. そのまま推論（40/40 VRAM、4K 時 34.86 GiB、RTX PRO 5000 72GB で 150.7 tok/s Decode / 2,136 tok/s Prefill）
 ./target/release/leansonic --weights ./weights/Qwen4-35B-A3B-FP8 \
   --prompt "Write a short Python function to compute Fibonacci numbers." --max-tokens 128
 
