@@ -371,4 +371,53 @@ theorem grow_kv_step_monotone_layers
       · cases hStep
     · cases hStep
 
+-- ============================================================================
+-- `Qwen/Qwen4-35B-A3B` 3-Profile FLIST VRAM Admission Theorems (#482)
+-- ============================================================================
+
+/-- `Qwen/Qwen4-35B-A3B` footprint constructor parameterized by per-layer FLIST MoE bytes.
+    40 layers (`30` GDN + `10` FullAttn), `256` experts, `D = 2048`, `moe_inter = 512`,
+    `20 KiB/tok` FP16 KV / `10 KiB/tok` INT8 KV, Engram (`38.15 GiB`) offloaded to Host RAM. -/
+def qwen4_35b_a3b_footprint (bytesPerExpertLayer : Nat) : ModelFootprint :=
+  let mib := 1024 * 1024
+  { fixedWeightsBytes   := 5600 * mib   -- Backbone + Shared + Embed + MTP (Q8/BF16)
+    expertLayers        := 40
+    bytesPerExpertLayer := bytesPerExpertLayer
+    unembedBytes        := 970 * mib    -- 248,320 x 2,048 BF16/Q8 lm_head
+    certHeadProxyBytes  := 256 * mib
+    kvBytesPerTokenFp16 := 20 * 1024    -- 10 FullAttn layers x 2 KV heads x 256 hd x 2 (K+V) x 2B
+    kvBytesPerTokenInt8 := 10 * 1024    -- INT8/FP8 KV
+    basinKvBytesPerSeq  := 256 * mib
+    peakScratchBytes    := 512 * mib
+    reserveBytes        := 1024 * mib
+    isFlist             := true }
+
+/-- **Theorem 7 (`qwen4_35b_a3b_three_profiles_admitted_no_oom`, #482)**:
+    1. `8.0 bpw` (`~800 MiB/layer`, `~32 GiB` MoE) fits `40/40` full VRAM resident on
+       `RTX PRO 5000 72 GB` (`70 GiB` free) with `512K` FP16 KV (`10 GiB`) or `1M` INT8 KV.
+    2. `5.0 bpw` (`~500 MiB/layer`, `~20 GiB` MoE) fits `40/40` full VRAM resident on
+       `RTX PRO 4500 32 GB` (`31 GiB` free) with `128K` FP16 KV (`2.5 GiB`) or `256K` INT8 KV.
+    3. `3.5 bpw` (`~350 MiB/layer`, `~14 GiB` MoE) is admitted without OOM on a `16 GB`
+       Display-occupied Blackwell GPU (`15.1 GiB` free) at `64K` INT8 KV via automatic HostPinned spill. -/
+def checkQwen4_35B_ThreeProfilesAdmitted : Bool :=
+  let mib := 1024 * 1024
+  let gib := 1024 * mib
+  let fp80 := qwen4_35b_a3b_footprint (800 * mib)
+  let fp50 := qwen4_35b_a3b_footprint (500 * mib)
+  let fp35 := qwen4_35b_a3b_footprint (350 * mib)
+  let ok80 := match solveVramPlan (70 * gib) fp80 524288 1 .denseFp16 with
+    | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 70 * gib
+    | .rejected _ _ => false
+  let ok50 := match solveVramPlan (31 * gib) fp50 131072 1 .denseFp16 with
+    | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 31 * gib
+    | .rejected _ _ => false
+  let ok35 := match solveVramPlan (15 * gib + 100 * mib) fp35 65536 1 .denseInt8 with
+    | .admitted p => p.residentLayers + p.spilledLayers == 40 && p.residentLayers > 0 && p.totalUsedBytes <= 15 * gib + 100 * mib
+    | .rejected _ _ => false
+  ok80 && ok50 && ok35
+
+theorem qwen4_35b_a3b_three_profiles_admitted_no_oom :
+    checkQwen4_35B_ThreeProfilesAdmitted = true := by
+  decide
+
 end LeanSonic.Proofs.VramAdmission

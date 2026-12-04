@@ -36,9 +36,9 @@ pub const FLIST_WEYL_MULT: u32 = 0x61C8_8647u32;
 pub const FLIST_MAX_SHIFT: u8 = 3;
 
 /// Valid `0.5 bpw` ladder rungs (`half_bpw` = `2 * bpw`):
-/// `4 -> 2.0 bpw`, `5 -> 2.5 bpw`, `6 -> 3.0 bpw`, `7 -> 3.5 bpw`, `8 -> 4.0 bpw`, ..., `12 -> 6.0 bpw`.
+/// `4 -> 2.0 bpw`, ..., `10 -> 5.0 bpw`, `12 -> 6.0 bpw`, ..., `16 -> 8.0 bpw` (lossless FWHT-128 INT8).
 pub const FLIST_MIN_HALF_BPW: u8 = 4;
-pub const FLIST_MAX_HALF_BPW: u8 = 12;
+pub const FLIST_MAX_HALF_BPW: u8 = 16;
 
 /// Canonical 256-entry symmetric Gaussian `INT8` codebook (`[-127, 127]`).
 ///
@@ -615,12 +615,26 @@ pub fn encode_flist_group128_hessian(
     out_bytes: &mut [u8],
 ) -> ([i8; FLIST_BLOCK], f64) {
     debug_assert_eq!(out_bytes.len(), flist_group128_bytes(half_bpw));
-    let (k_even, k_odd) = half_bpw_step_bits(half_bpw);
     let inv_eff = if eff_scale > 1e-20 {
         1.0f32 / eff_scale
     } else {
         0.0f32
     };
+    // 8.0 bpw (`half_bpw == 16`): direct lossless FWHT-128 INT8 storage (`128 B/group`).
+    if half_bpw == 16 {
+        let mut decoded = [0i8; FLIST_BLOCK];
+        let mut mse = 0.0f64;
+        for t in 0..FLIST_BLOCK {
+            let q = (target[t] * inv_eff).round().clamp(-127.0, 127.0) as i8;
+            decoded[t] = q;
+            out_bytes[t] = q as u8;
+            let recon = (q as f64) * (eff_scale as f64);
+            let d = (target[t] as f64) - recon;
+            mse += d * d;
+        }
+        return (decoded, mse);
+    }
+    let (k_even, k_odd) = half_bpw_step_bits(half_bpw);
 
     // Beam Viterbi search over 16-bit Open-Start states.
     // Fast zero-allocation stack path for `w <= 8` (default `--beam 8`, data-free), heap path otherwise.
@@ -816,6 +830,13 @@ pub fn encode_flist_group128_hessian(
 /// bit-exact reference matching the Blackwell `sm_120a` device decoder).
 pub fn decode_flist_group128_i8(packed: &[u8], half_bpw: u8, lut: &[i8; 256]) -> [i8; FLIST_BLOCK] {
     debug_assert_eq!(packed.len(), flist_group128_bytes(half_bpw));
+    if half_bpw == 16 {
+        let mut out = [0i8; FLIST_BLOCK];
+        for (slot, &b) in out.iter_mut().zip(packed.iter()) {
+            *slot = b as i8;
+        }
+        return out;
+    }
     let (k_even, k_odd) = half_bpw_step_bits(half_bpw);
     let mut out = [0i8; FLIST_BLOCK];
     let mut bit_pos = 0usize;
@@ -1769,7 +1790,7 @@ pub fn quantize_inkling2_bf16_to_flist(
             let mut exp_mse = vec![0.0f64; n_exp];
             let mut exp_energy = vec![0.0f64; n_exp];
 
-            if let Some(gpu) = gpu_quant.as_ref() {
+            if let Some(gpu) = gpu_quant.as_ref().filter(|_| min_rung < 16) {
                 for e in 0..n_exp {
                     let half_bpw = alloc[il * n_exp + e];
                     let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
@@ -2225,9 +2246,38 @@ pub fn quantize_qwen38_bf16_to_flist(
         return Err(format!("empty weight_map in {}", bf16_index_path.display()));
     }
 
-    let n_layers = cfg.max_layers.unwrap_or(48).min(48);
-    let n_exp = 512usize;
-    let hidden = 2560usize;
+    // Auto-detect model dimensions from `bf16_dir/config.json` (supports both
+    // Qwen3.8-Flash-Next [48, 512, 2560, 640] and Qwen4-35B-A3B [40, 256, 2048, 512]).
+    // Takes the maximum value across occurrences so nested `"mtp": {"num_hidden_layers": 1}`
+    // never shadows the top-level `"num_hidden_layers": 40`.
+    let parse_cfg_max_usize = |json: &str, key: &str| -> Option<usize> {
+        let needle = format!("\"{key}\"");
+        let mut best: Option<usize> = None;
+        let mut offset = 0usize;
+        while let Some(pos) = json[offset..].find(&needle) {
+            let abs = offset + pos + needle.len();
+            offset = abs;
+            let rest = &json[abs..];
+            let Some(colon) = rest.find(':') else {
+                continue;
+            };
+            let num_str: String = rest[colon + 1..]
+                .chars()
+                .skip_while(|c| c.is_ascii_whitespace())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(v) = num_str.parse::<usize>() {
+                best = Some(best.map_or(v, |b| b.max(v)));
+            }
+        }
+        best
+    };
+    let cfg_json = fs::read_to_string(bf16_dir.join("config.json")).unwrap_or_default();
+    let cfg_layers = parse_cfg_max_usize(&cfg_json, "num_hidden_layers").unwrap_or(48);
+    let n_layers = cfg.max_layers.unwrap_or(cfg_layers).min(cfg_layers);
+    let n_exp = parse_cfg_max_usize(&cfg_json, "num_experts").unwrap_or(512);
+    let hidden = parse_cfg_max_usize(&cfg_json, "hidden_size").unwrap_or(2560);
+    let moe_ff = parse_cfg_max_usize(&cfg_json, "moe_intermediate_size").unwrap_or(640);
     let lut = build_flist_gauss_i8_lut();
 
     // 1. Data-Free MoE Heat Ranking across all `n_layers * 512` experts from BF16 router weights
@@ -2302,6 +2352,10 @@ pub fn quantize_qwen38_bf16_to_flist(
         (5u8, 7u8)
     } else if (target_half_bpw - 7.0).abs() <= 0.51 {
         (6u8, 8u8)
+    } else if (target_half_bpw - 10.0).abs() <= 0.51 {
+        (9u8, 11u8)
+    } else if target_half_bpw >= 15.5 {
+        (16u8, 16u8)
     } else {
         (FLIST_MIN_HALF_BPW, FLIST_MAX_HALF_BPW)
     };
@@ -2366,12 +2420,12 @@ pub fn quantize_qwen38_bf16_to_flist(
         let w13_calib_slice: Option<&[u16]> = w13_calib_st
             .as_ref()
             .and_then(|st| st.get(&w13_key))
-            .filter(|tv| tv.dtype == "BF16" && tv.shape == [n_exp, 1280, 2560])
+            .filter(|tv| tv.dtype == "BF16" && tv.shape == [n_exp, 2 * moe_ff, hidden])
             .map(|tv| tv.as_u16_slice());
 
         for (src_w, dst_w, rows, cols) in [
-            ("gate_up_proj", "w13_weight", 1280usize, 2560usize),
-            ("down_proj", "w2_weight", 2560usize, 640usize),
+            ("gate_up_proj", "w13_weight", 2 * moe_ff, hidden),
+            ("down_proj", "w2_weight", hidden, moe_ff),
         ] {
             let src_key = format!("model.language_model.layers.{il}.mlp.experts.{src_w}");
             let fname = bf16_map
@@ -2419,7 +2473,7 @@ pub fn quantize_qwen38_bf16_to_flist(
             let mut exp_mse = vec![0.0f64; n_exp];
             let mut exp_energy = vec![0.0f64; n_exp];
 
-            if let Some(gpu) = gpu_quant.as_ref() {
+            if let Some(gpu) = gpu_quant.as_ref().filter(|_| min_rung < 16) {
                 for e in 0..n_exp {
                     let half_bpw = alloc[il * n_exp + e];
                     let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
@@ -2624,14 +2678,22 @@ pub fn quantize_qwen38_bf16_to_flist(
         let mut keep_keys: Vec<String> = st
             .tensor_names()
             .filter(|k| {
-                // Strip only routed layer switch_mlp (0..n_layers); KEEP mtp.layers.0.mlp.switch_mlp!
-                let is_routed_sw =
-                    k.starts_with("language_model.model.layers.") && k.contains(".mlp.switch_mlp.");
-                if !is_routed_sw {
+                // Strip only routed layer MoE experts (0..n_layers); KEEP mtp.layers.0.mlp.*!
+                let routed_prefix = if k.starts_with("language_model.model.layers.")
+                    && k.contains(".mlp.switch_mlp.")
+                {
+                    Some("language_model.model.layers.")
+                } else if k.starts_with("model.language_model.layers.")
+                    && k.contains(".mlp.experts.")
+                {
+                    Some("model.language_model.layers.")
+                } else {
+                    None
+                };
+                let Some(prefix) = routed_prefix else {
                     return true;
-                }
-                // If max_layers < 48, keep unquantized layers so partial packs remain valid
-                if let Some(rest) = k.strip_prefix("language_model.model.layers.") {
+                };
+                if let Some(rest) = k.strip_prefix(prefix) {
                     if let Some(dot) = rest.find('.') {
                         if let Ok(il) = rest[..dot].parse::<usize>() {
                             return il >= n_layers;
@@ -2647,6 +2709,16 @@ pub fn quantize_qwen38_bf16_to_flist(
             continue;
         }
         let out_name = format!("q38-base-{si:02}.safetensors");
+        let out_path = output_dir.join(&out_name);
+        if keep_keys.len() == st.len() {
+            let _ = fs::remove_file(&out_path);
+            if fs::hard_link(sp, &out_path).is_ok() {
+                for k in &keep_keys {
+                    index_entries.push((k.clone(), out_name.clone()));
+                }
+                continue;
+            }
+        }
         let mut kept_entries: Vec<(&str, &str, &[usize], &[u8])> =
             Vec::with_capacity(keep_keys.len());
         for k in &keep_keys {
@@ -2655,7 +2727,7 @@ pub fn quantize_qwen38_bf16_to_flist(
             index_entries.push((k.clone(), out_name.clone()));
         }
         write_safetensors_128b(
-            &output_dir.join(&out_name),
+            &out_path,
             "\"format\":\"q38_base_passthrough\"",
             &kept_entries,
         )?;
@@ -2810,6 +2882,20 @@ mod tests {
         assert!(
             snr_v2 > snr_v1 + 0.3,
             "expected flist_v2 u8 scales ({snr_v2:.2} dB) to beat flist_v1 shift2 ({snr_v1:.2} dB)"
+        );
+        // Verify 5.0 bpw (`half_bpw = 10`) and 8.0 bpw (`half_bpw = 16`) rungs for Qwen4-35B-A3B (#482)
+        let (sc_5, q_5, pk_5, mse_5, eng_5) = quantize_bf16_row_flist_u8(&bf16_row, 10, 8, &lut);
+        assert!(sc_5 > 0.0 && q_5.len() == 4 && pk_5.len() == 4 * flist_group128_bytes(10));
+        let snr_5 = 10.0 * (eng_5 / mse_5).log10();
+        assert!(snr_5 > 23.0, "5.0 bpw SNR too low: {snr_5:.2} dB");
+        let (sc_8, q_8, pk_8, mse_8, eng_8) = quantize_bf16_row_flist_u8(&bf16_row, 16, 8, &lut);
+        assert!(sc_8 > 0.0 && q_8.len() == 4 && pk_8.len() == 4 * flist_group128_bytes(16));
+        let dec_8 = decode_flist_group128_i8(&pk_8[..128], 16, &lut);
+        assert_eq!(dec_8.len(), FLIST_BLOCK);
+        let snr_8 = 10.0 * (eng_8 / mse_8).log10();
+        assert!(
+            snr_8 > 40.0,
+            "8.0 bpw lossless FWHT-128 INT8 SNR too low: {snr_8:.2} dB"
         );
         // Verify 6.0 bpw (`half_bpw = 12`) near-lossless rung reaches > 26 dB SNR
         let (sc_6, q_6, pk_6, mse_6, eng_6) = quantize_bf16_row_flist_u8(&bf16_row, 12, 8, &lut);

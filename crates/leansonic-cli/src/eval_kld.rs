@@ -1,9 +1,11 @@
 //! Score teacher-forced Inkling / Qwen3.8 logits against a llama.cpp _logits_ reference.
 use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, VOCAB};
 use leansonic_core::qwen38_gpu::{Qwen38GpuEngine, Q38_VOCAB};
+use leansonic_core::qwen4_gpu::{is_qwen4_35b_dir, Qwen4GpuEngine, Q4_VOCAB};
+use leansonic_core::qwen_bpe::QwenBpeTokenizer;
 use std::error::Error;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -147,6 +149,7 @@ fn score_row(logits: &[f32], row: &[u8], target: usize) -> Result<Score> {
 enum LogitsSource {
     Inkling(Box<Inkling2GpuEngine>),
     Qwen38(Box<Qwen38GpuEngine>),
+    Qwen4(Box<Qwen4GpuEngine>),
     Replay {
         reader: Box<dyn Read>,
         bytes: Vec<u8>,
@@ -174,6 +177,18 @@ impl LogitsSource {
                 }
                 Ok(engine.read_last_logits()?)
             }
+            Self::Qwen4(engine) => {
+                if pos == ids.len() / 2 {
+                    engine.reset()?;
+                    for &t in &ids[..pos] {
+                        engine.forward_token(t, false)?;
+                    }
+                    engine.forward_token(ids[pos], true)?;
+                } else {
+                    engine.forward_token(ids[pos], true)?;
+                }
+                Ok(engine.read_logits()?)
+            }
             Self::Replay { reader, bytes } => {
                 reader.read_exact(bytes)?;
                 Ok(bytes
@@ -196,10 +211,91 @@ impl LogitsSource {
     }
 }
 
+fn build_qwen4_reference(
+    weights_dir: &Path,
+    text_path: &Path,
+    out_path: &Path,
+    ctx: usize,
+    max_chunks: usize,
+) -> Result<()> {
+    let tok_path = if weights_dir.join("tokenizer.json").exists() {
+        weights_dir.join("tokenizer.json")
+    } else {
+        weights_dir.join("tokenizer-compat").join("tokenizer.json")
+    };
+    let tok = QwenBpeTokenizer::load_from_file(&tok_path)?;
+    let text = std::fs::read_to_string(text_path)?;
+    let all_ids = tok.encode(&text);
+    let chunks = (all_ids.len() / ctx).min(max_chunks);
+    if chunks == 0 {
+        return Err(format!(
+            "text has {} tokens, need at least {ctx} for 1 chunk",
+            all_ids.len()
+        )
+        .into());
+    }
+    let mut eng = Qwen4GpuEngine::load_from_dir(weights_dir, ctx + 16)?;
+    let mut w = BufWriter::new(File::create(out_path)?);
+    w.write_all(b"_logits_")?;
+    w.write_all(&(ctx as u32).to_le_bytes())?;
+    w.write_all(&(Q4_VOCAB as u32).to_le_bytes())?;
+    w.write_all(&(chunks as u32).to_le_bytes())?;
+    for c in 0..chunks {
+        for &id in &all_ids[c * ctx..(c + 1) * ctx] {
+            w.write_all(&id.to_le_bytes())?;
+        }
+    }
+    let mut row_buf = vec![0u8; row_bytes(Q4_VOCAB)];
+    for c in 0..chunks {
+        let ids = &all_ids[c * ctx..(c + 1) * ctx];
+        eng.reset()?;
+        let half = ctx / 2;
+        for &t in &ids[..half] {
+            eng.forward_token(t, false)?;
+        }
+        for &t in &ids[half..ctx - 1] {
+            eng.forward_token(t, true)?;
+            let logits = eng.read_logits()?;
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f64 = logits.iter().map(|&v| f64::from((v - max_l).exp())).sum();
+            let lse = max_l + sum.ln() as f32;
+            let mut min_lp = f32::INFINITY;
+            let mut max_lp = f32::NEG_INFINITY;
+            for &v in &logits {
+                let lp = (v - lse).max(-20.0);
+                if lp < min_lp {
+                    min_lp = lp;
+                }
+                if lp > max_lp {
+                    max_lp = lp;
+                }
+            }
+            let scale = ((max_lp - min_lp) / 65535.0).max(1e-12);
+            row_buf[..4].copy_from_slice(&scale.to_le_bytes());
+            row_buf[4..8].copy_from_slice(&min_lp.to_le_bytes());
+            for (i, &v) in logits.iter().enumerate() {
+                let lp = (v - lse).max(-20.0);
+                let q = ((lp - min_lp) / scale).round().clamp(0.0, 65535.0) as u16;
+                row_buf[8 + 2 * i..10 + 2 * i].copy_from_slice(&q.to_le_bytes());
+            }
+            w.write_all(&row_buf)?;
+        }
+    }
+    w.flush()?;
+    println!(
+        "wrote Qwen4 BF16 reference {} (chunks={chunks}, ctx={ctx}, vocab={Q4_VOCAB})",
+        out_path.display()
+    );
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let mut weights = None;
     let mut replay = None;
     let mut reference = None;
+    let mut build_ref = None;
+    let mut text_file = None;
+    let mut ctx_len = 256usize;
     let mut limit = None;
     let mut start = 0usize;
     let mut args = args.iter();
@@ -211,10 +307,18 @@ pub fn run(args: &[String]) -> Result<()> {
             "--weights" => weights = Some(value),
             "--logits-f32" => replay = Some(value),
             "--ref" => reference = Some(Path::new(value)),
+            "--build-ref" => build_ref = Some(Path::new(value)),
+            "--text-file" => text_file = Some(Path::new(value)),
+            "--ctx" => ctx_len = value.parse()?,
             "--start-chunk" => start = value.parse()?,
             "--chunks" => limit = Some(value.parse::<usize>()?),
             _ => return Err(format!("unknown eval-kld option {flag}").into()),
         }
+    }
+    if let Some(out_ref) = build_ref {
+        let w = Path::new(weights.ok_or("--weights <bf16_dir> is required with --build-ref")?);
+        let tf = text_file.ok_or("--text-file <txt> is required with --build-ref")?;
+        return build_qwen4_reference(w, tf, out_ref, ctx_len, limit.unwrap_or(4));
     }
     let mut reference = Reference::open(reference.ok_or("--ref <file> is required")?)?;
     reference.seek_chunk(start)?;
@@ -225,7 +329,12 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let mut source = match (weights, replay) {
         (Some(path), None) => {
-            if reference.vocab == Q38_VOCAB {
+            if is_qwen4_35b_dir(Path::new(path)) {
+                LogitsSource::Qwen4(Box::new(Qwen4GpuEngine::load_from_dir(
+                    path,
+                    reference.ctx,
+                )?))
+            } else if reference.vocab == Q38_VOCAB {
                 LogitsSource::Qwen38(Box::new(Qwen38GpuEngine::load_from_dir(
                     path,
                     reference.ctx,

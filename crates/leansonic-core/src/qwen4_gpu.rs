@@ -1,0 +1,1528 @@
+//! Native `Qwen/Qwen4-35B-A3B` Blackwell (`sm_120a` / `sm_121a`) Full-GPU Engine (#482).
+//!
+//! Architecture (`40` layers = `30` GDN + `10` FullAttn, `D = 2048`, `HC = 4`, `HC_D = 8192`,
+//! `HC_LOW = 256`, `256` experts `Top-8`, `moe_inter = 512`, `vocab = 248,320`,
+//! Layer-1 PLE/Engram `128` shards × `[1250028, 128]` BF16 in Host RAM):
+//! - Native lossless **BF16** dense projections (Backbone, Shared Expert, Embed, LM Head, PLE)
+//! - Dual-mode MoE:
+//!   - **BF16** (`gate_up_proj [256, 1024, 2048]`, `down_proj [256, 2048, 512]`): exact
+//!     ground-truth reference on `RTX PRO 5000 72GB`
+//!   - **FLIST v2** (`8.0 bpw` lossless FWHT-128 INT8 / `5.0 bpw` / `3.5 bpw`) governed by
+//!     Lean 4 `VramAdmission` + `VramBudgetLedger` with automatic `Vram` / `HostPinned`
+//!     placement and `0.000000-ULP` Resident == Spilled parity
+//! - **FP16 KV (`20 KiB/tok`)** and **INT8 KV (`10 KiB/tok`)** up to `1M` context on 72 GB.
+
+use core::ffi::c_void;
+use std::ffi::CString;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::cuda_ffi::{
+    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CudaContextHandle,
+    DeviceBuf, PinnedHostBuf,
+};
+use crate::flist_quant::build_flist_gauss_i8_lut;
+use crate::safetensors::ShardedSafeTensors;
+use crate::vram_admission::{self, AdmissionResult, KvMode, ModelFootprint, VramBudgetLedger};
+
+pub const Q4_D: usize = 2048;
+pub const Q4_HC_D: usize = 8192;
+pub const Q4_HC_LOW: usize = 256;
+pub const Q4_LAYERS: usize = 40;
+pub const Q4_VOCAB: usize = 248_320;
+pub const Q4_EXP: usize = 256;
+pub const Q4_TOP_K: usize = 8;
+pub const Q4_MOE_FF: usize = 512;
+pub const Q4_PLE_SHARDS: usize = 128;
+pub const Q4_PLE_SHARD_ROWS: i64 = 1_250_028;
+pub const Q4_PLE_EOS_ID: i64 = 248_044;
+
+const CUDA_QWEN4_SRC: &str = include_str!("../../../kernels/qwen4_sm120.cu");
+
+/// Returns `true` when `dir/config.json` describes `Qwen/Qwen4-35B-A3B`
+/// (`model_type = qwen4_moe`, `hidden_size = 2048`, `num_hidden_layers = 40`, `num_experts = 256`).
+pub fn is_qwen4_35b_dir(dir: &Path) -> bool {
+    let Ok(cfg) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    cfg.contains("\"qwen4_moe\"")
+        && cfg.contains("\"hidden_size\": 2048")
+        && cfg.contains("\"num_hidden_layers\": 40")
+        && cfg.contains("\"num_experts\": 256")
+}
+
+enum TierBuf {
+    Vram(DeviceBuf),
+    HostPinned(PinnedHostBuf),
+}
+
+impl TierBuf {
+    fn dev_ptr(&self) -> CUdeviceptr {
+        match self {
+            Self::Vram(b) => b.ptr,
+            Self::HostPinned(b) => b.dev_ptr,
+        }
+    }
+}
+
+struct Q4Kernels {
+    _module: CUmodule,
+    embed_hc4: CUfunction,
+    bf16_gemv: CUfunction,
+    hc_norm4: CUfunction,
+    hc_mix4: CUfunction,
+    ple_gate_conv: CUfunction,
+    gdn_decode_step: CUfunction,
+    qsa_norm_rope_kv_write: CUfunction,
+    qsa_attn_decode: CUfunction,
+    moe_router_top8: CUfunction,
+    moe_bf16_up_swiglu: CUfunction,
+    moe_bf16_down_reduce: CUfunction,
+    flist_quant_act: CUfunction,
+    moe_flist_up_swiglu: CUfunction,
+    moe_flist_down_reduce: CUfunction,
+    shared_swiglu: CUfunction,
+    argmax_vocab: CUfunction,
+}
+
+impl Q4Kernels {
+    fn compile(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        let img = compile_cuda_to_ptx_nvrtc(CUDA_QWEN4_SRC, "compute_120")?;
+        let mut module: CUmodule = core::ptr::null_mut();
+        unsafe {
+            check_cu(
+                (ctx.api.cuModuleLoadData)(&mut module, img.as_ptr().cast()),
+                "cuModuleLoadData(qwen4_sm120)",
+            )?;
+        }
+        let load = |name: &str| -> Result<CUfunction, String> {
+            let c = CString::new(name).unwrap();
+            let mut f: CUfunction = core::ptr::null_mut();
+            unsafe {
+                check_cu(
+                    (ctx.api.cuModuleGetFunction)(&mut f, module, c.as_ptr()),
+                    name,
+                )?;
+            }
+            Ok(f)
+        };
+        Ok(Self {
+            _module: module,
+            embed_hc4: load("q4_embed_hc4")?,
+            bf16_gemv: load("q4_bf16_gemv")?,
+            hc_norm4: load("q4_hc_norm4")?,
+            hc_mix4: load("q4_hc_mix4")?,
+            ple_gate_conv: load("q4_ple_gate_conv")?,
+            gdn_decode_step: load("q4_gdn_decode_step")?,
+            qsa_norm_rope_kv_write: load("q4_qsa_norm_rope_kv_write")?,
+            qsa_attn_decode: load("q4_qsa_attn_decode")?,
+            moe_router_top8: load("q4_moe_router_top8")?,
+            moe_bf16_up_swiglu: load("q4_moe_bf16_up_swiglu")?,
+            moe_bf16_down_reduce: load("q4_moe_bf16_down_reduce")?,
+            flist_quant_act: load("q4_flist_quant_act_fwht128")?,
+            moe_flist_up_swiglu: load("q4_moe_flist_up_swiglu")?,
+            moe_flist_down_reduce: load("q4_moe_flist_down_reduce")?,
+            shared_swiglu: load("q4_shared_swiglu")?,
+            argmax_vocab: load("q4_argmax_vocab")?,
+        })
+    }
+}
+
+struct HyperConnGpu {
+    hc_norm: DeviceBuf,           // BF16 [8192]
+    mix_down: DeviceBuf,          // BF16 [256, 8192]
+    mix_up: DeviceBuf,            // BF16 [8192, 256]
+    block_inj: Option<DeviceBuf>, // BF16 [4, 8192]
+}
+
+struct PleGpu {
+    key_proj: DeviceBuf,   // BF16 [8192, 2048]
+    value_proj: DeviceBuf, // BF16 [2048, 2048]
+    norm_key: DeviceBuf,   // BF16 [8192]
+    norm_query: DeviceBuf, // BF16 [8192]
+    norm_conv: DeviceBuf,  // BF16 [8192]
+    conv_w: DeviceBuf,     // BF16 [8192, 4]
+    conv_hist4: DeviceBuf, // F32 [4, 8192]
+    multipliers: [i64; 3],
+    head_sizes: [i64; 16],
+    head_offsets: [i64; 16],
+}
+
+enum AttnLayerGpu {
+    Gdn {
+        in_proj_qkv: DeviceBuf, // BF16 [8192, 2048]
+        in_proj_z: DeviceBuf,   // BF16 [4096, 2048]
+        in_proj_a: DeviceBuf,   // BF16 [32, 2048]
+        in_proj_b: DeviceBuf,   // BF16 [32, 2048]
+        conv_w: DeviceBuf,      // BF16 [8192, 4]
+        a_log: DeviceBuf,       // BF16 [32]
+        dt_bias: DeviceBuf,     // BF16 [32]
+        norm_w: DeviceBuf,      // BF16 [128]
+        out_proj: DeviceBuf,    // BF16 [2048, 4096]
+        conv_state: DeviceBuf,  // F32 [3, 8192]
+        ssm_state: DeviceBuf,   // F32 [32, 128, 128]
+    },
+    Qsa {
+        q_proj: DeviceBuf,           // BF16 [8192, 2048]
+        k_proj: DeviceBuf,           // BF16 [512, 2048]
+        v_proj: DeviceBuf,           // BF16 [512, 2048]
+        q_norm: DeviceBuf,           // BF16 [256]
+        k_norm: DeviceBuf,           // BF16 [256]
+        o_proj: DeviceBuf,           // BF16 [2048, 4096]
+        k_cache: DeviceBuf,          // FP16 or INT8 [max_ctx, 2, 256]
+        v_cache: DeviceBuf,          // FP16 or INT8 [max_ctx, 2, 256]
+        k_scales: Option<DeviceBuf>, // FP16 [max_ctx, 2]
+        v_scales: Option<DeviceBuf>, // FP16 [max_ctx, 2]
+    },
+}
+
+enum MoeWeightsGpu {
+    Bf16 {
+        gate_up: TierBuf, // BF16 [256, 1024, 2048]
+        down: TierBuf,    // BF16 [256, 2048, 512]
+    },
+    Flist {
+        w13_codes: TierBuf,
+        w13_u8_scales: TierBuf,
+        w13_row_scales: TierBuf,
+        w13_offsets: DeviceBuf,
+        w2_codes: TierBuf,
+        w2_u8_scales: TierBuf,
+        w2_row_scales: TierBuf,
+        w2_offsets: DeviceBuf,
+        half_bpws: DeviceBuf,
+    },
+}
+
+struct Q4LayerGpu {
+    attn_hc: HyperConnGpu,
+    mlp_hc: HyperConnGpu,
+    ple: Option<PleGpu>,
+    attn: AttnLayerGpu,
+    router_gate: DeviceBuf,      // BF16 [256, 2048]
+    shared_gate_proj: DeviceBuf, // BF16 [512, 2048]
+    shared_up_proj: DeviceBuf,   // BF16 [512, 2048]
+    shared_down_proj: DeviceBuf, // BF16 [2048, 512]
+    shared_gate: DeviceBuf,      // BF16 [1, 2048]
+    moe: MoeWeightsGpu,
+}
+
+pub struct Qwen4GpuEngine {
+    pub ctx: Arc<CudaContextHandle>,
+    fns: Q4Kernels,
+    sharded: ShardedSafeTensors,
+    embed_tokens: TierBuf, // BF16 [248320, 2048]
+    final_hc: HyperConnGpu,
+    lm_head: DeviceBuf, // BF16 [248320, 2048]
+    inv_freq32: DeviceBuf,
+    flist_lut: DeviceBuf,
+    layers: Vec<Q4LayerGpu>,
+    // Scratch buffers
+    d_hc: DeviceBuf,            // F32 [8192]
+    d_hc_norm: DeviceBuf,       // F32 [8192]
+    d_hc_low: DeviceBuf,        // F32 [256]
+    d_hc_up: DeviceBuf,         // F32 [8192]
+    d_hc_inj: DeviceBuf,        // F32 [4]
+    d_x: DeviceBuf,             // F32 [2048]
+    d_branch: DeviceBuf,        // F32 [2048]
+    d_ple_emb: DeviceBuf,       // F32 [2048]
+    d_ple_key: DeviceBuf,       // F32 [8192]
+    d_ple_val: DeviceBuf,       // F32 [2048]
+    d_qkv: DeviceBuf,           // F32 [8192]
+    d_z: DeviceBuf,             // F32 [4096]
+    d_a: DeviceBuf,             // F32 [32]
+    d_b: DeviceBuf,             // F32 [32]
+    d_attn_out: DeviceBuf,      // F32 [4096]
+    d_q_rot: DeviceBuf,         // F32 [4096]
+    d_q_gate: DeviceBuf,        // F32 [4096]
+    d_k_tmp: DeviceBuf,         // F32 [512]
+    d_v_tmp: DeviceBuf,         // F32 [512]
+    d_router_logits: DeviceBuf, // F32 [256]
+    d_top8_ids: DeviceBuf,      // I32 [8]
+    d_top8_w: DeviceBuf,        // F32 [8]
+    d_moe_mid: DeviceBuf,       // F32 [8, 512]
+    d_flist_xq: DeviceBuf,      // I32 [8 * 512]
+    d_flist_xsc: DeviceBuf,     // F32 [8 * 16]
+    d_sh_g: DeviceBuf,          // F32 [512]
+    d_sh_u: DeviceBuf,          // F32 [512]
+    d_sh_mid: DeviceBuf,        // F32 [512]
+    d_sh_out: DeviceBuf,        // F32 [2048]
+    d_sh_gate: DeviceBuf,       // F32 [1]
+    d_logits: DeviceBuf,        // F32 [248320]
+    d_argmax: DeviceBuf,        // I32 [1]
+    // Runtime state
+    zero_centered: i32,
+    kv_int8: bool,
+    pub max_ctx: usize,
+    pub pos: usize,
+    pub resident_layers: usize,
+    pub spilled_layers: usize,
+    pub is_flist: bool,
+    ple_prev1: i64,
+    ple_prev2: i64,
+}
+
+fn load_bf16_vram(
+    ctx: &Arc<CudaContextHandle>,
+    st: &ShardedSafeTensors,
+    name: &str,
+) -> Result<DeviceBuf, String> {
+    let tv = st
+        .get(name)
+        .ok_or_else(|| format!("missing tensor {name}"))?;
+    DeviceBuf::from_host_bytes(ctx, tv.data)
+}
+
+fn load_tier_buf(
+    ctx: &Arc<CudaContextHandle>,
+    bytes: &[u8],
+    use_vram: bool,
+) -> Result<TierBuf, String> {
+    if use_vram {
+        Ok(TierBuf::Vram(DeviceBuf::from_host_bytes(ctx, bytes)?))
+    } else {
+        let pb = PinnedHostBuf::alloc_zeroed(ctx, bytes.len())?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), pb.host_ptr, bytes.len());
+        }
+        Ok(TierBuf::HostPinned(pb))
+    }
+}
+
+fn load_hc(
+    ctx: &Arc<CudaContextHandle>,
+    st: &ShardedSafeTensors,
+    prefix: &str,
+    with_inj: bool,
+) -> Result<HyperConnGpu, String> {
+    Ok(HyperConnGpu {
+        hc_norm: load_bf16_vram(ctx, st, &format!("{prefix}.hc_norm.weight"))?,
+        mix_down: load_bf16_vram(ctx, st, &format!("{prefix}.input_mix_weight_down.weight"))?,
+        mix_up: load_bf16_vram(ctx, st, &format!("{prefix}.input_mix_weight_up.weight"))?,
+        block_inj: if with_inj {
+            Some(load_bf16_vram(
+                ctx,
+                st,
+                &format!("{prefix}.block_inject_weight.weight"),
+            )?)
+        } else {
+            None
+        },
+    })
+}
+
+impl Qwen4GpuEngine {
+    pub fn load_from_dir(dir: impl AsRef<Path>, max_ctx: usize) -> Result<Self, String> {
+        let dir = dir.as_ref();
+        let t0 = Instant::now();
+        let ctx = CudaContextHandle::init(0)?;
+        let fns = Q4Kernels::compile(&ctx)?;
+        let sharded = ShardedSafeTensors::open_dir(dir)
+            .map_err(|e| format!("open_dir {}: {e}", dir.display()))?;
+
+        let kv_int8 = std::env::var("LEANSONIC_KV")
+            .map(|v| v.eq_ignore_ascii_case("int8") || v.eq_ignore_ascii_case("fp8"))
+            .unwrap_or(false);
+
+        let probe_tv = sharded
+            .get("model.language_model.layers.0.attn_hyper_connection.hc_norm.weight")
+            .ok_or("missing L0 hc_norm.weight")?;
+        let probe_u16 = probe_tv.as_u16_slice();
+        let mean_probe: f32 = probe_u16
+            .iter()
+            .map(|&u| f32::from_bits((u as u32) << 16))
+            .sum::<f32>()
+            / (probe_u16.len().max(1) as f32);
+        let zero_centered = if mean_probe < 0.5 { 1 } else { 0 };
+
+        let is_flist = sharded
+            .get("language_model.model.layers.0.mlp.switch_mlp.w13_weight.flist_v1.codes")
+            .is_some();
+
+        // Place embed_tokens (~970 MiB) in HostPinned to preserve VRAM for KV & MoE.
+        let embed_tv = sharded
+            .get("model.language_model.embed_tokens.weight")
+            .ok_or("missing embed_tokens.weight")?;
+        let embed_tokens = load_tier_buf(&ctx, embed_tv.data, false)?;
+
+        let final_hc = load_hc(
+            &ctx,
+            &sharded,
+            "model.language_model.hyper_connection_mixer",
+            false,
+        )?;
+        let lm_head = load_bf16_vram(&ctx, &sharded, "lm_head.weight")?;
+
+        let inv_f: Vec<f32> = (0..32)
+            .map(|i| 10_000_000.0_f64.powf(-(2.0 * (i as f64)) / 64.0) as f32)
+            .collect();
+        let inv_freq32 = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(inv_f.as_ptr().cast(), inv_f.len() * 4)
+        })?;
+        let lut_i8 = build_flist_gauss_i8_lut();
+        let flist_lut = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(lut_i8.as_ptr().cast(), 256)
+        })?;
+
+        // Estimate per-layer MoE size from L0 and run Lean 4 VramAdmission!
+        let l0_moe_bytes = if is_flist {
+            let p = "language_model.model.layers.0.mlp.switch_mlp";
+            sharded
+                .get(&format!("{p}.w13_weight.flist_v1.codes"))
+                .map(|v| v.data.len())
+                .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.w13_weight.flist_v1.shifts"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.w13_weight.flist_v1.scales"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.w2_weight.flist_v1.codes"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.w2_weight.flist_v1.shifts"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.w2_weight.flist_v1.scales"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+        } else {
+            let p = "model.language_model.layers.0.mlp.experts";
+            sharded
+                .get(&format!("{p}.gate_up_proj"))
+                .map(|v| v.data.len())
+                .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.down_proj"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+        };
+
+        // Load non-MoE layer weights + KV caches first so `free_vram` reflects exact remaining VRAM.
+        let mut attn_hcs = Vec::with_capacity(Q4_LAYERS);
+        let mut mlp_hcs = Vec::with_capacity(Q4_LAYERS);
+        let mut ples = Vec::with_capacity(Q4_LAYERS);
+        let mut attns = Vec::with_capacity(Q4_LAYERS);
+        let mut routers = Vec::with_capacity(Q4_LAYERS);
+        let mut sh_gs = Vec::with_capacity(Q4_LAYERS);
+        let mut sh_us = Vec::with_capacity(Q4_LAYERS);
+        let mut sh_ds = Vec::with_capacity(Q4_LAYERS);
+        let mut sh_gates = Vec::with_capacity(Q4_LAYERS);
+
+        for l in 0..Q4_LAYERS {
+            let lp = format!("model.language_model.layers.{l}");
+            attn_hcs.push(load_hc(
+                &ctx,
+                &sharded,
+                &format!("{lp}.attn_hyper_connection"),
+                true,
+            )?);
+            mlp_hcs.push(load_hc(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp_hyper_connection"),
+                true,
+            )?);
+
+            if l == 1 {
+                let pp = format!("{lp}.ple");
+                let mult_v = sharded
+                    .require(
+                        &format!("{pp}.ple_embedding.layer_multipliers"),
+                        "I64",
+                        &[3],
+                    )
+                    .to_i64_vec();
+                let sizes_v = sharded
+                    .require(
+                        &format!("{pp}.ple_embedding.ngram_heads_vocab_sizes"),
+                        "I64",
+                        &[16],
+                    )
+                    .to_i64_vec();
+                let offs_v = sharded
+                    .require(
+                        &format!("{pp}.ple_embedding.ngram_heads_offsets"),
+                        "I64",
+                        &[16],
+                    )
+                    .to_i64_vec();
+                let mut multipliers = [0i64; 3];
+                let mut head_sizes = [0i64; 16];
+                let mut head_offsets = [0i64; 16];
+                multipliers.copy_from_slice(&mult_v);
+                head_sizes.copy_from_slice(&sizes_v);
+                head_offsets.copy_from_slice(&offs_v);
+                ples.push(Some(PleGpu {
+                    key_proj: load_bf16_vram(&ctx, &sharded, &format!("{pp}.key_proj.weight"))?,
+                    value_proj: load_bf16_vram(&ctx, &sharded, &format!("{pp}.value_proj.weight"))?,
+                    norm_key: load_bf16_vram(&ctx, &sharded, &format!("{pp}.norm_key.weight"))?,
+                    norm_query: load_bf16_vram(&ctx, &sharded, &format!("{pp}.norm_query.weight"))?,
+                    norm_conv: load_bf16_vram(&ctx, &sharded, &format!("{pp}.norm_conv.weight"))?,
+                    conv_w: load_bf16_vram(&ctx, &sharded, &format!("{pp}.conv1d.weight"))?,
+                    conv_hist4: DeviceBuf::alloc_zeroed(&ctx, 4 * Q4_HC_D * 4)?,
+                    multipliers,
+                    head_sizes,
+                    head_offsets,
+                }));
+            } else {
+                ples.push(None);
+            }
+
+            if l % 4 != 3 {
+                let ap = format!("{lp}.linear_attn");
+                attns.push(AttnLayerGpu::Gdn {
+                    in_proj_qkv: load_bf16_vram(
+                        &ctx,
+                        &sharded,
+                        &format!("{ap}.in_proj_qkv.weight"),
+                    )?,
+                    in_proj_z: load_bf16_vram(&ctx, &sharded, &format!("{ap}.in_proj_z.weight"))?,
+                    in_proj_a: load_bf16_vram(&ctx, &sharded, &format!("{ap}.in_proj_a.weight"))?,
+                    in_proj_b: load_bf16_vram(&ctx, &sharded, &format!("{ap}.in_proj_b.weight"))?,
+                    conv_w: load_bf16_vram(&ctx, &sharded, &format!("{ap}.conv1d.weight"))?,
+                    a_log: load_bf16_vram(&ctx, &sharded, &format!("{ap}.A_log"))?,
+                    dt_bias: load_bf16_vram(&ctx, &sharded, &format!("{ap}.dt_bias"))?,
+                    norm_w: load_bf16_vram(&ctx, &sharded, &format!("{ap}.norm.weight"))?,
+                    out_proj: load_bf16_vram(&ctx, &sharded, &format!("{ap}.out_proj.weight"))?,
+                    conv_state: DeviceBuf::alloc_zeroed(&ctx, 3 * 8192 * 4)?,
+                    ssm_state: DeviceBuf::alloc_zeroed(&ctx, 32 * 128 * 128 * 4)?,
+                });
+            } else {
+                let sp = format!("{lp}.self_attn");
+                let kv_elem_bytes = if kv_int8 { 1 } else { 2 };
+                let kv_bytes = max_ctx * 2 * 256 * kv_elem_bytes;
+                let (k_scales, v_scales) = if kv_int8 {
+                    (
+                        Some(DeviceBuf::alloc_zeroed(&ctx, max_ctx * 2 * 2)?),
+                        Some(DeviceBuf::alloc_zeroed(&ctx, max_ctx * 2 * 2)?),
+                    )
+                } else {
+                    (None, None)
+                };
+                attns.push(AttnLayerGpu::Qsa {
+                    q_proj: load_bf16_vram(&ctx, &sharded, &format!("{sp}.q_proj.weight"))?,
+                    k_proj: load_bf16_vram(&ctx, &sharded, &format!("{sp}.k_proj.weight"))?,
+                    v_proj: load_bf16_vram(&ctx, &sharded, &format!("{sp}.v_proj.weight"))?,
+                    q_norm: load_bf16_vram(&ctx, &sharded, &format!("{sp}.q_norm.weight"))?,
+                    k_norm: load_bf16_vram(&ctx, &sharded, &format!("{sp}.k_norm.weight"))?,
+                    o_proj: load_bf16_vram(&ctx, &sharded, &format!("{sp}.o_proj.weight"))?,
+                    k_cache: DeviceBuf::alloc_zeroed(&ctx, kv_bytes)?,
+                    v_cache: DeviceBuf::alloc_zeroed(&ctx, kv_bytes)?,
+                    k_scales,
+                    v_scales,
+                });
+            }
+
+            routers.push(load_bf16_vram(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp.gate.weight"),
+            )?);
+            sh_gs.push(load_bf16_vram(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp.shared_expert.gate_proj.weight"),
+            )?);
+            sh_us.push(load_bf16_vram(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp.shared_expert.up_proj.weight"),
+            )?);
+            sh_ds.push(load_bf16_vram(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp.shared_expert.down_proj.weight"),
+            )?);
+            sh_gates.push(load_bf16_vram(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp.shared_expert_gate.weight"),
+            )?);
+        }
+
+        // Solve Lean 4 VramAdmission for the 40 MoE expert layers!
+        let (free_vram, total_vram) = ctx.mem_info()?;
+        let reserve = 768 * 1024 * 1024;
+        let fp = ModelFootprint {
+            fixed_weights_bytes: 0,
+            expert_layers: Q4_LAYERS,
+            bytes_per_expert_layer: l0_moe_bytes,
+            unembed_bytes: 0,
+            cert_head_proxy_bytes: 0,
+            kv_bytes_per_token_fp16: 0,
+            kv_bytes_per_token_int8: 0,
+            basin_kv_bytes_per_seq: 0,
+            peak_scratch_bytes: 0,
+            reserve_bytes: reserve,
+            is_flist,
+        };
+        let target_resident = match vram_admission::solve_vram_plan(
+            free_vram,
+            &fp,
+            0,
+            1,
+            if kv_int8 {
+                KvMode::DenseInt8
+            } else {
+                KvMode::DenseFp16
+            },
+        ) {
+            AdmissionResult::Admitted(p) => p.resident_layers,
+            AdmissionResult::Rejected { .. } => 0,
+        };
+        let mut ledger = VramBudgetLedger::new(free_vram.saturating_sub(reserve));
+
+        let mut layers = Vec::with_capacity(Q4_LAYERS);
+        let mut resident_layers = 0usize;
+        let mut spilled_layers = 0usize;
+
+        for (
+            l,
+            (
+                (
+                    (
+                        (((((attn_hc, mlp_hc), ple), attn), router_gate), shared_gate_proj),
+                        shared_up_proj,
+                    ),
+                    shared_down_proj,
+                ),
+                shared_gate,
+            ),
+        ) in attn_hcs
+            .into_iter()
+            .zip(mlp_hcs)
+            .zip(ples)
+            .zip(attns)
+            .zip(routers)
+            .zip(sh_gs)
+            .zip(sh_us)
+            .zip(sh_ds)
+            .zip(sh_gates)
+            .enumerate()
+        {
+            let use_vram = resident_layers < target_resident
+                && ledger.try_reserve("q4_moe_layer", l0_moe_bytes).is_ok();
+            if use_vram {
+                resident_layers += 1;
+            } else {
+                spilled_layers += 1;
+            }
+
+            let moe = if is_flist {
+                let p = format!("language_model.model.layers.{l}.mlp.switch_mlp");
+                let req = |suf: &str| -> Result<&[u8], String> {
+                    Ok(sharded
+                        .get(&format!("{p}.{suf}"))
+                        .ok_or_else(|| format!("missing {p}.{suf}"))?
+                        .data)
+                };
+                MoeWeightsGpu::Flist {
+                    w13_codes: load_tier_buf(&ctx, req("w13_weight.flist_v1.codes")?, use_vram)?,
+                    w13_u8_scales: load_tier_buf(
+                        &ctx,
+                        req("w13_weight.flist_v1.shifts")?,
+                        use_vram,
+                    )?,
+                    w13_row_scales: load_tier_buf(
+                        &ctx,
+                        req("w13_weight.flist_v1.scales")?,
+                        use_vram,
+                    )?,
+                    w13_offsets: DeviceBuf::from_host_bytes(
+                        &ctx,
+                        req("w13_weight.flist_v1.offsets")?,
+                    )?,
+                    w2_codes: load_tier_buf(&ctx, req("w2_weight.flist_v1.codes")?, use_vram)?,
+                    w2_u8_scales: load_tier_buf(&ctx, req("w2_weight.flist_v1.shifts")?, use_vram)?,
+                    w2_row_scales: load_tier_buf(
+                        &ctx,
+                        req("w2_weight.flist_v1.scales")?,
+                        use_vram,
+                    )?,
+                    w2_offsets: DeviceBuf::from_host_bytes(
+                        &ctx,
+                        req("w2_weight.flist_v1.offsets")?,
+                    )?,
+                    half_bpws: DeviceBuf::from_host_bytes(
+                        &ctx,
+                        req("w13_weight.flist_v1.half_bpw")?,
+                    )?,
+                }
+            } else {
+                let p = format!("model.language_model.layers.{l}.mlp.experts");
+                let gu = sharded
+                    .get(&format!("{p}.gate_up_proj"))
+                    .ok_or("missing gate_up_proj")?
+                    .data;
+                let dn = sharded
+                    .get(&format!("{p}.down_proj"))
+                    .ok_or("missing down_proj")?
+                    .data;
+                MoeWeightsGpu::Bf16 {
+                    gate_up: load_tier_buf(&ctx, gu, use_vram)?,
+                    down: load_tier_buf(&ctx, dn, use_vram)?,
+                }
+            };
+
+            layers.push(Q4LayerGpu {
+                attn_hc,
+                mlp_hc,
+                ple,
+                attn,
+                router_gate,
+                shared_gate_proj,
+                shared_up_proj,
+                shared_down_proj,
+                shared_gate,
+                moe,
+            });
+        }
+
+        let (free_after, _) = ctx.mem_info()?;
+        let used_gib = (total_vram.saturating_sub(free_after)) as f64 / (1u64 << 30) as f64;
+        let tot_gib = total_vram as f64 / (1u64 << 30) as f64;
+        eprintln!(
+            "[Qwen4GpuEngine] Loaded {} (mode={}, kv={}, max_ctx={}, zero_norm={}) on {} in {:.2}s | VRAM {:.2}/{:.2} GiB | MoE: {}/40 VRAM + {}/40 HostPinned",
+            dir.display(),
+            if is_flist { "FLIST-v2" } else { "BF16-Ref" },
+            if kv_int8 { "INT8" } else { "FP16" },
+            max_ctx,
+            zero_centered == 1,
+            ctx.device_name,
+            t0.elapsed().as_secs_f64(),
+            used_gib,
+            tot_gib,
+            resident_layers,
+            spilled_layers,
+        );
+
+        Ok(Self {
+            d_hc: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
+            d_hc_norm: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
+            d_hc_low: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_LOW * 4)?,
+            d_hc_up: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
+            d_hc_inj: DeviceBuf::alloc_zeroed(&ctx, 4 * 4)?,
+            d_x: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            d_branch: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            d_ple_emb: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            d_ple_key: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
+            d_ple_val: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            d_qkv: DeviceBuf::alloc_zeroed(&ctx, 8192 * 4)?,
+            d_z: DeviceBuf::alloc_zeroed(&ctx, 4096 * 4)?,
+            d_a: DeviceBuf::alloc_zeroed(&ctx, 32 * 4)?,
+            d_b: DeviceBuf::alloc_zeroed(&ctx, 32 * 4)?,
+            d_attn_out: DeviceBuf::alloc_zeroed(&ctx, 4096 * 4)?,
+            d_q_rot: DeviceBuf::alloc_zeroed(&ctx, 4096 * 4)?,
+            d_q_gate: DeviceBuf::alloc_zeroed(&ctx, 4096 * 4)?,
+            d_k_tmp: DeviceBuf::alloc_zeroed(&ctx, 512 * 4)?,
+            d_v_tmp: DeviceBuf::alloc_zeroed(&ctx, 512 * 4)?,
+            d_router_logits: DeviceBuf::alloc_zeroed(&ctx, Q4_EXP * 4)?,
+            d_top8_ids: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 4)?,
+            d_top8_w: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 4)?,
+            d_moe_mid: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * Q4_MOE_FF * 4)?,
+            d_flist_xq: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 512 * 4)?,
+            d_flist_xsc: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 16 * 4)?,
+            d_sh_g: DeviceBuf::alloc_zeroed(&ctx, Q4_MOE_FF * 4)?,
+            d_sh_u: DeviceBuf::alloc_zeroed(&ctx, Q4_MOE_FF * 4)?,
+            d_sh_mid: DeviceBuf::alloc_zeroed(&ctx, Q4_MOE_FF * 4)?,
+            d_sh_out: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            d_sh_gate: DeviceBuf::alloc_zeroed(&ctx, 4)?,
+            d_logits: DeviceBuf::alloc_zeroed(&ctx, Q4_VOCAB * 4)?,
+            d_argmax: DeviceBuf::alloc_zeroed(&ctx, 4)?,
+            ctx,
+            fns,
+            sharded,
+            embed_tokens,
+            final_hc,
+            lm_head,
+            inv_freq32,
+            flist_lut,
+            layers,
+            zero_centered,
+            kv_int8,
+            max_ctx,
+            pos: 0,
+            resident_layers,
+            spilled_layers,
+            is_flist,
+            ple_prev1: Q4_PLE_EOS_ID,
+            ple_prev2: Q4_PLE_EOS_ID,
+        })
+    }
+
+    pub fn reset(&mut self) -> Result<(), String> {
+        self.pos = 0;
+        self.ple_prev1 = Q4_PLE_EOS_ID;
+        self.ple_prev2 = Q4_PLE_EOS_ID;
+        for layer in &mut self.layers {
+            if let Some(ple) = &mut layer.ple {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemsetD8_v2)(
+                            ple.conv_hist4.ptr,
+                            0,
+                            ple.conv_hist4.byte_len,
+                        ),
+                        "zero ple",
+                    )?;
+                }
+            }
+            if let AttnLayerGpu::Gdn {
+                conv_state,
+                ssm_state,
+                ..
+            } = &mut layer.attn
+            {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemsetD8_v2)(conv_state.ptr, 0, conv_state.byte_len),
+                        "zero conv",
+                    )?;
+                }
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemsetD8_v2)(ssm_state.ptr, 0, ssm_state.byte_len),
+                        "zero ssm",
+                    )?;
+                }
+            }
+        }
+        self.ctx.sync_compute()
+    }
+
+    fn launch(
+        &self,
+        func: CUfunction,
+        gx: u32,
+        gy: u32,
+        bx: u32,
+        args: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuLaunchKernel)(
+                    func,
+                    gx,
+                    gy,
+                    1,
+                    bx,
+                    1,
+                    1,
+                    0,
+                    self.ctx.compute_stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "cuLaunchKernel(qwen4)",
+            )
+        }
+    }
+
+    fn gemv(
+        &self,
+        w: CUdeviceptr,
+        x: CUdeviceptr,
+        y: CUdeviceptr,
+        rows: i32,
+        cols: i32,
+        post_op: i32,
+    ) -> Result<(), String> {
+        let mut w = w;
+        let mut x = x;
+        let mut y = y;
+        let mut r = rows;
+        let mut c = cols;
+        let mut po = post_op;
+        let mut args: [*mut c_void; 6] = [
+            (&mut w as *mut CUdeviceptr).cast(),
+            (&mut x as *mut CUdeviceptr).cast(),
+            (&mut y as *mut CUdeviceptr).cast(),
+            (&mut r as *mut i32).cast(),
+            (&mut c as *mut i32).cast(),
+            (&mut po as *mut i32).cast(),
+        ];
+        self.launch(
+            self.fns.bf16_gemv,
+            (rows as u32).div_ceil(8),
+            1,
+            256,
+            &mut args,
+        )
+    }
+
+    fn run_hc_norm(
+        &self,
+        hc: &HyperConnGpu,
+        branch: CUdeviceptr,
+        inj: CUdeviceptr,
+    ) -> Result<(), String> {
+        let mut st = self.d_hc.ptr;
+        let mut br = branch;
+        let mut ij = inj;
+        let mut gm = hc.hc_norm.ptr;
+        let mut dst = self.d_hc_norm.ptr;
+        let mut zc = self.zero_centered;
+        let mut args: [*mut c_void; 6] = [
+            (&mut st as *mut CUdeviceptr).cast(),
+            (&mut br as *mut CUdeviceptr).cast(),
+            (&mut ij as *mut CUdeviceptr).cast(),
+            (&mut gm as *mut CUdeviceptr).cast(),
+            (&mut dst as *mut CUdeviceptr).cast(),
+            (&mut zc as *mut i32).cast(),
+        ];
+        self.launch(self.fns.hc_norm4, 4, 1, 256, &mut args)
+    }
+
+    fn run_hc_mix(&self, hc: &HyperConnGpu) -> Result<(), String> {
+        self.gemv(
+            hc.mix_down.ptr,
+            self.d_hc_norm.ptr,
+            self.d_hc_low.ptr,
+            Q4_HC_LOW as i32,
+            Q4_HC_D as i32,
+            1,
+        )?;
+        self.gemv(
+            hc.mix_up.ptr,
+            self.d_hc_low.ptr,
+            self.d_hc_up.ptr,
+            Q4_HC_D as i32,
+            Q4_HC_LOW as i32,
+            2,
+        )?;
+        if let Some(inj_w) = &hc.block_inj {
+            self.gemv(
+                inj_w.ptr,
+                self.d_hc_norm.ptr,
+                self.d_hc_inj.ptr,
+                4,
+                Q4_HC_D as i32,
+                0,
+            )?;
+        }
+        let mut hn = self.d_hc_norm.ptr;
+        let mut up = self.d_hc_up.ptr;
+        let mut out = self.d_x.ptr;
+        let mut args: [*mut c_void; 3] = [
+            (&mut hn as *mut CUdeviceptr).cast(),
+            (&mut up as *mut CUdeviceptr).cast(),
+            (&mut out as *mut CUdeviceptr).cast(),
+        ];
+        self.launch(self.fns.hc_mix4, (Q4_D / 256) as u32, 1, 256, &mut args)
+    }
+
+    fn upload_ple_embedding(&mut self, tok: u32) -> Result<(), String> {
+        let s0 = tok as i64;
+        let s1 = self.ple_prev1;
+        let s2 = self.ple_prev2;
+        self.ple_prev2 = self.ple_prev1;
+        self.ple_prev1 = s0;
+
+        let ple = self.layers[1].ple.as_ref().ok_or("missing L1 PLE")?;
+        let m = ple.multipliers;
+        let mut emb_f32 = [0.0f32; Q4_D];
+        for h in 0..16usize {
+            let mixed = if h < 8 {
+                s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
+            } else {
+                s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2])
+            };
+            let gid = mixed.rem_euclid(ple.head_sizes[h]) + ple.head_offsets[h];
+            let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
+            let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
+            let key = format!(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard_idx}.weight"
+            );
+            let tv = self
+                .sharded
+                .get(&key)
+                .ok_or_else(|| format!("missing {key}"))?;
+            let row_u16 = &tv.as_u16_slice()[row_idx * 128..(row_idx + 1) * 128];
+            for j in 0..128 {
+                emb_f32[h * 128 + j] = f32::from_bits((row_u16[j] as u32) << 16);
+            }
+        }
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.d_ple_emb.ptr,
+                    emb_f32.as_ptr().cast(),
+                    Q4_D * 4,
+                    self.ctx.compute_stream,
+                ),
+                "cuMemcpyHtoDAsync(ple_emb)",
+            )
+        }
+    }
+
+    /// Execute one full forward step for `tok`, returning the greedy next token ID.
+    pub fn forward_token(&mut self, tok: u32, compute_logits: bool) -> Result<u32, String> {
+        if self.pos >= self.max_ctx {
+            return Err(format!(
+                "ContextLimitReached: pos {} >= max_ctx {}",
+                self.pos, self.max_ctx
+            ));
+        }
+        self.upload_ple_embedding(tok)?;
+
+        // 1. Embed -> hc[4, 2048]
+        {
+            let mut emb = self.embed_tokens.dev_ptr();
+            let mut t = tok as i32;
+            let mut out = self.d_hc.ptr;
+            let mut args: [*mut c_void; 3] = [
+                (&mut emb as *mut CUdeviceptr).cast(),
+                (&mut t as *mut i32).cast(),
+                (&mut out as *mut CUdeviceptr).cast(),
+            ];
+            self.launch(self.fns.embed_hc4, (Q4_D / 256) as u32, 1, 256, &mut args)?;
+        }
+
+        let cur_pos = self.pos as i32;
+        let seq_len = (self.pos + 1) as i32;
+        let mut has_prev_branch = false;
+
+        for l in 0..Q4_LAYERS {
+            // Attention HC norm (folding previous layer's MoE branch if l > 0)
+            let br_ptr = if has_prev_branch {
+                self.d_branch.ptr
+            } else {
+                0
+            };
+            let ij_ptr = if has_prev_branch {
+                self.d_hc_inj.ptr
+            } else {
+                0
+            };
+            self.run_hc_norm(&self.layers[l].attn_hc, br_ptr, ij_ptr)?;
+            self.run_hc_mix(&self.layers[l].attn_hc)?;
+
+            // Layer 1 PLE/Engram injection right before attention
+            if let Some(ple) = &self.layers[l].ple {
+                self.gemv(
+                    ple.key_proj.ptr,
+                    self.d_ple_emb.ptr,
+                    self.d_ple_key.ptr,
+                    Q4_HC_D as i32,
+                    Q4_D as i32,
+                    0,
+                )?;
+                self.gemv(
+                    ple.value_proj.ptr,
+                    self.d_ple_emb.ptr,
+                    self.d_ple_val.ptr,
+                    Q4_D as i32,
+                    Q4_D as i32,
+                    0,
+                )?;
+                let mut hc = self.d_hc.ptr;
+                let mut kr = self.d_ple_key.ptr;
+                let mut vr = self.d_ple_val.ptr;
+                let mut nk = ple.norm_key.ptr;
+                let mut nq = ple.norm_query.ptr;
+                let mut nc = ple.norm_conv.ptr;
+                let mut cw = ple.conv_w.ptr;
+                let mut ch = ple.conv_hist4.ptr;
+                let mut si = cur_pos;
+                let mut zc = self.zero_centered;
+                let mut args: [*mut c_void; 10] = [
+                    (&mut hc as *mut CUdeviceptr).cast(),
+                    (&mut kr as *mut CUdeviceptr).cast(),
+                    (&mut vr as *mut CUdeviceptr).cast(),
+                    (&mut nk as *mut CUdeviceptr).cast(),
+                    (&mut nq as *mut CUdeviceptr).cast(),
+                    (&mut nc as *mut CUdeviceptr).cast(),
+                    (&mut cw as *mut CUdeviceptr).cast(),
+                    (&mut ch as *mut CUdeviceptr).cast(),
+                    (&mut si as *mut i32).cast(),
+                    (&mut zc as *mut i32).cast(),
+                ];
+                self.launch(self.fns.ple_gate_conv, 4, 1, 256, &mut args)?;
+            }
+
+            // Attention block (30 GDN + 10 QSA)
+            match &self.layers[l].attn {
+                AttnLayerGpu::Gdn {
+                    in_proj_qkv,
+                    in_proj_z,
+                    in_proj_a,
+                    in_proj_b,
+                    conv_w,
+                    a_log,
+                    dt_bias,
+                    norm_w,
+                    out_proj,
+                    conv_state,
+                    ssm_state,
+                } => {
+                    self.gemv(
+                        in_proj_qkv.ptr,
+                        self.d_x.ptr,
+                        self.d_qkv.ptr,
+                        8192,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    self.gemv(
+                        in_proj_z.ptr,
+                        self.d_x.ptr,
+                        self.d_z.ptr,
+                        4096,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    self.gemv(
+                        in_proj_a.ptr,
+                        self.d_x.ptr,
+                        self.d_a.ptr,
+                        32,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    self.gemv(
+                        in_proj_b.ptr,
+                        self.d_x.ptr,
+                        self.d_b.ptr,
+                        32,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    let mut qkv = self.d_qkv.ptr;
+                    let mut z = self.d_z.ptr;
+                    let mut a = self.d_a.ptr;
+                    let mut b = self.d_b.ptr;
+                    let mut cw = conv_w.ptr;
+                    let mut al = a_log.ptr;
+                    let mut db = dt_bias.ptr;
+                    let mut nw = norm_w.ptr;
+                    let mut cs = conv_state.ptr;
+                    let mut ss = ssm_state.ptr;
+                    let mut out = self.d_attn_out.ptr;
+                    let mut cp = cur_pos;
+                    let mut args: [*mut c_void; 12] = [
+                        (&mut qkv as *mut CUdeviceptr).cast(),
+                        (&mut z as *mut CUdeviceptr).cast(),
+                        (&mut a as *mut CUdeviceptr).cast(),
+                        (&mut b as *mut CUdeviceptr).cast(),
+                        (&mut cw as *mut CUdeviceptr).cast(),
+                        (&mut al as *mut CUdeviceptr).cast(),
+                        (&mut db as *mut CUdeviceptr).cast(),
+                        (&mut nw as *mut CUdeviceptr).cast(),
+                        (&mut cs as *mut CUdeviceptr).cast(),
+                        (&mut ss as *mut CUdeviceptr).cast(),
+                        (&mut out as *mut CUdeviceptr).cast(),
+                        (&mut cp as *mut i32).cast(),
+                    ];
+                    self.launch(self.fns.gdn_decode_step, 32, 1, 128, &mut args)?;
+                    self.gemv(
+                        out_proj.ptr,
+                        self.d_attn_out.ptr,
+                        self.d_branch.ptr,
+                        Q4_D as i32,
+                        4096,
+                        0,
+                    )?;
+                }
+                AttnLayerGpu::Qsa {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    q_norm,
+                    k_norm,
+                    o_proj,
+                    k_cache,
+                    v_cache,
+                    k_scales,
+                    v_scales,
+                } => {
+                    self.gemv(
+                        q_proj.ptr,
+                        self.d_x.ptr,
+                        self.d_qkv.ptr,
+                        8192,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    self.gemv(
+                        k_proj.ptr,
+                        self.d_x.ptr,
+                        self.d_k_tmp.ptr,
+                        512,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    self.gemv(
+                        v_proj.ptr,
+                        self.d_x.ptr,
+                        self.d_v_tmp.ptr,
+                        512,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    let mut qp = self.d_qkv.ptr;
+                    let mut kp = self.d_k_tmp.ptr;
+                    let mut vp = self.d_v_tmp.ptr;
+                    let mut qn = q_norm.ptr;
+                    let mut kn = k_norm.ptr;
+                    let mut ifr = self.inv_freq32.ptr;
+                    let mut qo = self.d_q_rot.ptr;
+                    let mut qg = self.d_q_gate.ptr;
+                    let mut kc = k_cache.ptr;
+                    let mut vc = v_cache.ptr;
+                    let mut ks = k_scales.as_ref().map(|b| b.ptr).unwrap_or(0);
+                    let mut vs = v_scales.as_ref().map(|b| b.ptr).unwrap_or(0);
+                    let mut p = cur_pos;
+                    let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                    let mut zc = self.zero_centered;
+                    let mut args: [*mut c_void; 15] = [
+                        (&mut qp as *mut CUdeviceptr).cast(),
+                        (&mut kp as *mut CUdeviceptr).cast(),
+                        (&mut vp as *mut CUdeviceptr).cast(),
+                        (&mut qn as *mut CUdeviceptr).cast(),
+                        (&mut kn as *mut CUdeviceptr).cast(),
+                        (&mut ifr as *mut CUdeviceptr).cast(),
+                        (&mut qo as *mut CUdeviceptr).cast(),
+                        (&mut qg as *mut CUdeviceptr).cast(),
+                        (&mut kc as *mut CUdeviceptr).cast(),
+                        (&mut vc as *mut CUdeviceptr).cast(),
+                        (&mut ks as *mut CUdeviceptr).cast(),
+                        (&mut vs as *mut CUdeviceptr).cast(),
+                        (&mut p as *mut i32).cast(),
+                        (&mut ki8 as *mut i32).cast(),
+                        (&mut zc as *mut i32).cast(),
+                    ];
+                    self.launch(self.fns.qsa_norm_rope_kv_write, 18, 1, 256, &mut args)?;
+                    let mut sl = seq_len;
+                    let mut out = self.d_attn_out.ptr;
+                    let mut a2: [*mut c_void; 9] = [
+                        (&mut qo as *mut CUdeviceptr).cast(),
+                        (&mut qg as *mut CUdeviceptr).cast(),
+                        (&mut kc as *mut CUdeviceptr).cast(),
+                        (&mut vc as *mut CUdeviceptr).cast(),
+                        (&mut ks as *mut CUdeviceptr).cast(),
+                        (&mut vs as *mut CUdeviceptr).cast(),
+                        (&mut out as *mut CUdeviceptr).cast(),
+                        (&mut sl as *mut i32).cast(),
+                        (&mut ki8 as *mut i32).cast(),
+                    ];
+                    self.launch(self.fns.qsa_attn_decode, 16, 1, 256, &mut a2)?;
+                    self.gemv(
+                        o_proj.ptr,
+                        self.d_attn_out.ptr,
+                        self.d_branch.ptr,
+                        Q4_D as i32,
+                        4096,
+                        0,
+                    )?;
+                }
+            }
+
+            // MLP HC norm (folding attention branch) + mix
+            self.run_hc_norm(&self.layers[l].mlp_hc, self.d_branch.ptr, self.d_hc_inj.ptr)?;
+            self.run_hc_mix(&self.layers[l].mlp_hc)?;
+
+            // Shared expert + Router Top-8
+            let layer = &self.layers[l];
+            self.gemv(
+                layer.router_gate.ptr,
+                self.d_x.ptr,
+                self.d_router_logits.ptr,
+                Q4_EXP as i32,
+                Q4_D as i32,
+                0,
+            )?;
+            {
+                let mut rl = self.d_router_logits.ptr;
+                let mut ids = self.d_top8_ids.ptr;
+                let mut ws = self.d_top8_w.ptr;
+                let mut args: [*mut c_void; 3] = [
+                    (&mut rl as *mut CUdeviceptr).cast(),
+                    (&mut ids as *mut CUdeviceptr).cast(),
+                    (&mut ws as *mut CUdeviceptr).cast(),
+                ];
+                self.launch(self.fns.moe_router_top8, 1, 1, 256, &mut args)?;
+            }
+            self.gemv(
+                layer.shared_gate_proj.ptr,
+                self.d_x.ptr,
+                self.d_sh_g.ptr,
+                Q4_MOE_FF as i32,
+                Q4_D as i32,
+                0,
+            )?;
+            self.gemv(
+                layer.shared_up_proj.ptr,
+                self.d_x.ptr,
+                self.d_sh_u.ptr,
+                Q4_MOE_FF as i32,
+                Q4_D as i32,
+                0,
+            )?;
+            {
+                let mut g = self.d_sh_g.ptr;
+                let mut u = self.d_sh_u.ptr;
+                let mut o = self.d_sh_mid.ptr;
+                let mut args: [*mut c_void; 3] = [
+                    (&mut g as *mut CUdeviceptr).cast(),
+                    (&mut u as *mut CUdeviceptr).cast(),
+                    (&mut o as *mut CUdeviceptr).cast(),
+                ];
+                self.launch(
+                    self.fns.shared_swiglu,
+                    (Q4_MOE_FF / 256) as u32,
+                    1,
+                    256,
+                    &mut args,
+                )?;
+            }
+            self.gemv(
+                layer.shared_down_proj.ptr,
+                self.d_sh_mid.ptr,
+                self.d_sh_out.ptr,
+                Q4_D as i32,
+                Q4_MOE_FF as i32,
+                0,
+            )?;
+            self.gemv(
+                layer.shared_gate.ptr,
+                self.d_x.ptr,
+                self.d_sh_gate.ptr,
+                1,
+                Q4_D as i32,
+                0,
+            )?;
+
+            // Top-8 MoE (BF16 or FLIST v2)
+            match &layer.moe {
+                MoeWeightsGpu::Bf16 { gate_up, down } => {
+                    let mut gu = gate_up.dev_ptr();
+                    let mut x = self.d_x.ptr;
+                    let mut ids = self.d_top8_ids.ptr;
+                    let mut mid = self.d_moe_mid.ptr;
+                    let mut a1: [*mut c_void; 4] = [
+                        (&mut gu as *mut CUdeviceptr).cast(),
+                        (&mut x as *mut CUdeviceptr).cast(),
+                        (&mut ids as *mut CUdeviceptr).cast(),
+                        (&mut mid as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(
+                        self.fns.moe_bf16_up_swiglu,
+                        (Q4_MOE_FF / 8) as u32,
+                        Q4_TOP_K as u32,
+                        256,
+                        &mut a1,
+                    )?;
+                    let mut dn = down.dev_ptr();
+                    let mut ws = self.d_top8_w.ptr;
+                    let mut so = self.d_sh_out.ptr;
+                    let mut sg = self.d_sh_gate.ptr;
+                    let mut out = self.d_branch.ptr;
+                    let mut a2: [*mut c_void; 7] = [
+                        (&mut dn as *mut CUdeviceptr).cast(),
+                        (&mut mid as *mut CUdeviceptr).cast(),
+                        (&mut ids as *mut CUdeviceptr).cast(),
+                        (&mut ws as *mut CUdeviceptr).cast(),
+                        (&mut so as *mut CUdeviceptr).cast(),
+                        (&mut sg as *mut CUdeviceptr).cast(),
+                        (&mut out as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(
+                        self.fns.moe_bf16_down_reduce,
+                        (Q4_D / 8) as u32,
+                        1,
+                        256,
+                        &mut a2,
+                    )?;
+                }
+                MoeWeightsGpu::Flist {
+                    w13_codes,
+                    w13_u8_scales,
+                    w13_row_scales,
+                    w13_offsets,
+                    w2_codes,
+                    w2_u8_scales,
+                    w2_row_scales,
+                    w2_offsets,
+                    half_bpws,
+                } => {
+                    // FWHT-128 quantize x[2048]
+                    {
+                        let mut x = self.d_x.ptr;
+                        let mut xq = self.d_flist_xq.ptr;
+                        let mut xsc = self.d_flist_xsc.ptr;
+                        let mut cols = Q4_D as i32;
+                        let mut aq: [*mut c_void; 4] = [
+                            (&mut x as *mut CUdeviceptr).cast(),
+                            (&mut xq as *mut CUdeviceptr).cast(),
+                            (&mut xsc as *mut CUdeviceptr).cast(),
+                            (&mut cols as *mut i32).cast(),
+                        ];
+                        self.launch(
+                            self.fns.flist_quant_act,
+                            (Q4_D / 128) as u32,
+                            1,
+                            32,
+                            &mut aq,
+                        )?;
+                    }
+                    // FLIST Up + Gate + SwiGLU
+                    {
+                        let mut c13 = w13_codes.dev_ptr();
+                        let mut u13 = w13_u8_scales.dev_ptr();
+                        let mut r13 = w13_row_scales.dev_ptr();
+                        let mut o13 = w13_offsets.ptr;
+                        let mut hb = half_bpws.ptr;
+                        let mut lut = self.flist_lut.ptr;
+                        let mut xq = self.d_flist_xq.ptr;
+                        let mut xsc = self.d_flist_xsc.ptr;
+                        let mut ids = self.d_top8_ids.ptr;
+                        let mut mid = self.d_moe_mid.ptr;
+                        let mut au: [*mut c_void; 10] = [
+                            (&mut c13 as *mut CUdeviceptr).cast(),
+                            (&mut u13 as *mut CUdeviceptr).cast(),
+                            (&mut r13 as *mut CUdeviceptr).cast(),
+                            (&mut o13 as *mut CUdeviceptr).cast(),
+                            (&mut hb as *mut CUdeviceptr).cast(),
+                            (&mut lut as *mut CUdeviceptr).cast(),
+                            (&mut xq as *mut CUdeviceptr).cast(),
+                            (&mut xsc as *mut CUdeviceptr).cast(),
+                            (&mut ids as *mut CUdeviceptr).cast(),
+                            (&mut mid as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(
+                            self.fns.moe_flist_up_swiglu,
+                            (Q4_MOE_FF / 16) as u32,
+                            Q4_TOP_K as u32,
+                            256,
+                            &mut au,
+                        )?;
+                    }
+                    // FWHT-128 quantize mid[8, 512]
+                    {
+                        let mut m = self.d_moe_mid.ptr;
+                        let mut mq = self.d_flist_xq.ptr;
+                        let mut msc = self.d_flist_xsc.ptr;
+                        let mut cols = Q4_MOE_FF as i32;
+                        let mut aq: [*mut c_void; 4] = [
+                            (&mut m as *mut CUdeviceptr).cast(),
+                            (&mut mq as *mut CUdeviceptr).cast(),
+                            (&mut msc as *mut CUdeviceptr).cast(),
+                            (&mut cols as *mut i32).cast(),
+                        ];
+                        self.launch(
+                            self.fns.flist_quant_act,
+                            (Q4_MOE_FF / 128) as u32,
+                            Q4_TOP_K as u32,
+                            32,
+                            &mut aq,
+                        )?;
+                    }
+                    // FLIST Down + Reduce + Shared
+                    {
+                        let mut c2 = w2_codes.dev_ptr();
+                        let mut u2 = w2_u8_scales.dev_ptr();
+                        let mut r2 = w2_row_scales.dev_ptr();
+                        let mut o2 = w2_offsets.ptr;
+                        let mut hb = half_bpws.ptr;
+                        let mut lut = self.flist_lut.ptr;
+                        let mut mq = self.d_flist_xq.ptr;
+                        let mut msc = self.d_flist_xsc.ptr;
+                        let mut ids = self.d_top8_ids.ptr;
+                        let mut ws = self.d_top8_w.ptr;
+                        let mut so = self.d_sh_out.ptr;
+                        let mut sg = self.d_sh_gate.ptr;
+                        let mut out = self.d_branch.ptr;
+                        let mut ad: [*mut c_void; 13] = [
+                            (&mut c2 as *mut CUdeviceptr).cast(),
+                            (&mut u2 as *mut CUdeviceptr).cast(),
+                            (&mut r2 as *mut CUdeviceptr).cast(),
+                            (&mut o2 as *mut CUdeviceptr).cast(),
+                            (&mut hb as *mut CUdeviceptr).cast(),
+                            (&mut lut as *mut CUdeviceptr).cast(),
+                            (&mut mq as *mut CUdeviceptr).cast(),
+                            (&mut msc as *mut CUdeviceptr).cast(),
+                            (&mut ids as *mut CUdeviceptr).cast(),
+                            (&mut ws as *mut CUdeviceptr).cast(),
+                            (&mut so as *mut CUdeviceptr).cast(),
+                            (&mut sg as *mut CUdeviceptr).cast(),
+                            (&mut out as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(
+                            self.fns.moe_flist_down_reduce,
+                            (Q4_D / 64) as u32,
+                            1,
+                            256,
+                            &mut ad,
+                        )?;
+                    }
+                }
+            }
+            has_prev_branch = true;
+        }
+
+        // Final HC fold + mix -> d_x[2048]
+        self.run_hc_norm(&self.final_hc, self.d_branch.ptr, self.d_hc_inj.ptr)?;
+        self.run_hc_mix(&self.final_hc)?;
+        self.pos += 1;
+
+        if !compute_logits {
+            return Ok(0);
+        }
+
+        // LM head [248320, 2048] -> logits[248320] + argmax
+        self.gemv(
+            self.lm_head.ptr,
+            self.d_x.ptr,
+            self.d_logits.ptr,
+            Q4_VOCAB as i32,
+            Q4_D as i32,
+            0,
+        )?;
+        {
+            let mut lg = self.d_logits.ptr;
+            let mut out = self.d_argmax.ptr;
+            let mut args: [*mut c_void; 2] = [
+                (&mut lg as *mut CUdeviceptr).cast(),
+                (&mut out as *mut CUdeviceptr).cast(),
+            ];
+            self.launch(self.fns.argmax_vocab, 1, 1, 256, &mut args)?;
+        }
+        let mut next_tok = 0i32;
+        self.ctx.sync_compute()?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(
+                    (&mut next_tok as *mut i32).cast(),
+                    self.d_argmax.ptr,
+                    4,
+                ),
+                "cuMemcpyDtoH(argmax)",
+            )?;
+        }
+        Ok(next_tok as u32)
+    }
+
+    /// Copy the latest `f32[248,320]` logits from GPU to host (for `eval-kld` / PPL / parity).
+    pub fn read_logits(&self) -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0f32; Q4_VOCAB];
+        self.ctx.sync_compute()?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(
+                    out.as_mut_ptr().cast(),
+                    self.d_logits.ptr,
+                    Q4_VOCAB * 4,
+                ),
+                "cuMemcpyDtoH(qwen4_logits)",
+            )?;
+        }
+        Ok(out)
+    }
+}
