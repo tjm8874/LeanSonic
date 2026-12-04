@@ -597,6 +597,20 @@ pub fn embed_token(token_id: u32, pos: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Project full vocabulary logits over `VOCAB_TABLE` for `LogitMaskPipeline` (`#458` / `#478`).
+fn project_vocab_logits(hidden: &[f32]) -> Vec<f32> {
+    let mut logits = vec![f32::NEG_INFINITY; VOCAB_TABLE.len()];
+    for (vid, slot) in logits.iter_mut().enumerate().take(VOCAB_TABLE.len() - 1) {
+        let mut score = 0.0f32;
+        for (d, &h) in hidden.iter().enumerate() {
+            let w = (((vid * 13 + d * 7 + 5) % 29) as f32 - 14.0) * 0.0625;
+            score = std::hint::black_box(score + std::hint::black_box(h * w));
+        }
+        *slot = score;
+    }
+    logits
+}
+
 /// Greedy head projection over `VOCAB_TABLE` returning `(next_token_id, representative_logit_bits)`.
 fn greedy_project_vocab(hidden: &[f32]) -> (usize, u32) {
     let mut best_id = 0usize;
@@ -628,11 +642,55 @@ where
 {
     assert!(slot_id < MAX_CONCURRENT_SLOTS);
     let t0 = Instant::now();
+    let mut stage = GlueStageCursor::new();
+    stage.enter(GlueStage::RequestParse);
     let (canonical_model, program) = resolve_program(&req.model);
     let mut engine = MinimalEngine::new_synthetic(program, ENGINE_HIDDEN_DIM, 20261125);
 
+    stage.enter(GlueStage::PrefixRestore);
     let prompt_tokens = tokenize_prompt(&req.prompt);
     let max_new = req.max_tokens.clamp(1, 4096);
+
+    stage.enter(GlueStage::VramAdmission);
+    stage.enter(GlueStage::LoopSchedule);
+
+    // Optional stateful logit masks wired through canonical `LogitMaskPipeline` (#478).
+    let mut tool_enforcer = if req.tool_choice.is_some() || req.thinking_disabled() {
+        Some(ToolChoiceEnforcer::new(
+            req.tool_choice.clone(),
+            Vec::new(),
+            req.thinking_disabled(),
+            None,
+            Vec::new(),
+        ))
+    } else {
+        None
+    };
+    let mut compiled_grammar = match &req.response_format {
+        Some(crate::grammar::ResponseFormat::JsonSchema { schema, .. }) => {
+            let vocab_bytes: Vec<Vec<u8>> =
+                VOCAB_TABLE.iter().map(|s| s.as_bytes().to_vec()).collect();
+            Some(crate::grammar::CompiledGrammar::new(
+                crate::grammar::GrammarState::from_json_schema(schema.clone()),
+                vocab_bytes,
+                vec![EOS_TOKEN_ID as u32],
+                32,
+            ))
+        }
+        Some(crate::grammar::ResponseFormat::JsonObject) => {
+            let vocab_bytes: Vec<Vec<u8>> =
+                VOCAB_TABLE.iter().map(|s| s.as_bytes().to_vec()).collect();
+            Some(crate::grammar::CompiledGrammar::new(
+                crate::grammar::GrammarState::from_json_schema(
+                    crate::grammar::JsonSchema::AnyJsonObject,
+                ),
+                vocab_bytes,
+                vec![EOS_TOKEN_ID as u32],
+                32,
+            ))
+        }
+        _ => None,
+    };
 
     // Phase A: Chunked Prefill (`<= PREFILL_CHUNK_TOKENS = 2048` per chunk, separated from Decode!)
     let mut prefill_chunks_executed = 0usize;
@@ -654,6 +712,9 @@ where
         let _ = DECODE_ROUNDS_PER_PREFILL_CHUNK;
     }
 
+    stage.enter(GlueStage::SpecVerify);
+    stage.enter(GlueStage::LogitMask);
+
     // Phase B: Auto-regressive Decode Steps (`0-ULP` slot-isolated forward passes)
     let mut generated_ids = Vec::with_capacity(max_new);
     let mut step_logit_bits = Vec::with_capacity(max_new);
@@ -662,7 +723,34 @@ where
 
     let mut cur_hidden = last_hidden;
     for step_idx in 0..max_new {
-        let (tok_id, logit_bits) = greedy_project_vocab(&cur_hidden);
+        let (tok_id, logit_bits) = if tool_enforcer.is_some() || compiled_grammar.is_some() {
+            let mut logits = project_vocab_logits(&cur_hidden);
+            let mut pipe = LogitMaskPipeline {
+                tool_enforcer: tool_enforcer.as_ref(),
+                grammar: compiled_grammar.as_mut(),
+            };
+            pipe.apply(&mut logits);
+            let mut best_id = 0usize;
+            let mut best_score = f32::NEG_INFINITY;
+            for (vid, &sc) in logits.iter().enumerate() {
+                if sc > best_score {
+                    best_score = sc;
+                    best_id = vid;
+                }
+            }
+            if best_score.is_infinite() && best_score.is_sign_negative() {
+                greedy_project_vocab(&cur_hidden)
+            } else {
+                (best_id, best_score.to_bits())
+            }
+        } else {
+            greedy_project_vocab(&cur_hidden)
+        };
+        LogitMaskPipeline::on_token_emitted(
+            tool_enforcer.as_mut(),
+            compiled_grammar.as_mut(),
+            tok_id,
+        );
         step_logit_bits.push(logit_bits);
         if tok_id == EOS_TOKEN_ID {
             finish_reason = FinishReason::Stop;
