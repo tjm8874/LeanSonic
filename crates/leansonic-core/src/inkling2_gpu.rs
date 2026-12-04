@@ -14593,11 +14593,12 @@ mod tests {
     /// before it touches memory a preceding kernel may write (#152 P0-B).
     #[test]
     fn every_kernel_waits_on_its_pdl_predecessor() {
-        let counts = pdl_audit(CUDA_KERNEL_SRC).unwrap();
+        let full_src = crate::certified_head::inline_cuda(CUDA_KERNEL_SRC);
+        let counts = pdl_audit(&full_src).unwrap();
         assert!(counts.kernels > 100, "{counts:?}");
         assert!(counts.macro_entries >= 4, "{counts:?}");
         assert!(counts.indexed >= 7, "{counts:?}");
-        assert!(CUDA_KERNEL_SRC.contains("void ink2_pdl_all_marker()"));
+        assert!(full_src.contains("void ink2_pdl_all_marker()"));
     }
 
     /// `DraftSel` warms up DFlash 2 then DSpark, settles on the drafter with more accepted

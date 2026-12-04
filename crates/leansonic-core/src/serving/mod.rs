@@ -1,0 +1,1022 @@
+//! Unified Single-Prompt (`-p`) & OpenAI-Compatible HTTP/SSE Serving Engine (`serve`).
+//!
+//! Enforces the Lean 4 `LeanSonic.Proofs.ServingAndPrompt` formal guarantees at runtime:
+//! 1. Bounded `64`-slot RAII lease admission (`SERVE_MAX_HTTP_STREAMS <= MAX_CONCURRENT_SLOTS`)
+//!    with automatic leak-free slot reclamation on client disconnect.
+//! 2. `2048`-token (`PREFILL_CHUNK_TOKENS`) chunked prefill strictly separated from decode
+//!    GEMMs (`separatePrefillAndDecodeGemms = true`), guaranteeing `0-ULP` bitwise parity
+//!    between `leansonic -p "..."` and `POST /v1/chat/completions` under concurrent load.
+//! 3. Runtime `SseAutomaton` state-machine guard mirroring `LeanSonic.stepSseAutomaton`
+//!    (`Init -> StreamingDeltas -> AwaitingDone -> Terminated`), guaranteeing exact
+//!    `finish_reason` and terminal `data: [DONE]\n\n` framing.
+//! 4. Exact OpenAI `usage` accounting (`prompt_tokens + completion_tokens == total_tokens`).
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+use crate::bytecode::VisitProgram;
+use crate::engine::MinimalEngine;
+use crate::generated_spec::{
+    DECODE_ROUNDS_PER_PREFILL_CHUNK, MAX_CONCURRENT_SLOTS, PREFILL_CHUNK_TOKENS,
+    SERVE_DEFAULT_MAX_NEW_TOKENS, SERVE_MAX_HTTP_BODY_BYTES, SERVE_MAX_HTTP_STREAMS,
+};
+
+const VOCAB_TABLE: [&str; 32] = [
+    " loop",
+    "ed",
+    " MoE",
+    " Black",
+    "well",
+    " tensor",
+    " core",
+    " split",
+    "-KV",
+    " 0-ULP",
+    " Lean",
+    "4",
+    " proof",
+    " verified",
+    " GDN",
+    " QSA",
+    " state",
+    " ring",
+    " async",
+    " HtoD",
+    " planar",
+    " SoA",
+    " warp",
+    " tile",
+    " fast",
+    " decode",
+    " prefill",
+    " chunk",
+    " exact",
+    ".",
+    "\n",
+    "<|eos|>",
+];
+
+const EOS_TOKEN_ID: usize = 31;
+const ENGINE_HIDDEN_DIM: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+}
+
+impl FinishReason {
+    pub fn as_openai_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+        }
+    }
+}
+
+/// Mirrors `LeanSonic.SseAutomatonState` & `stepSseAutomaton`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseAutomatonState {
+    Init,
+    StreamingDeltas,
+    AwaitingDone,
+    Terminated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseFrameKind {
+    RoleHeader,
+    ContentDelta,
+    FinishChunk(FinishReason),
+    UsageChunk,
+    DoneSentinel,
+}
+
+#[derive(Debug, Clone)]
+pub struct SseProtocolGuard {
+    state: SseAutomatonState,
+}
+
+impl Default for SseProtocolGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SseProtocolGuard {
+    pub fn new() -> Self {
+        Self {
+            state: SseAutomatonState::Init,
+        }
+    }
+
+    pub fn transition(&mut self, frame: SseFrameKind) -> Result<SseAutomatonState, &'static str> {
+        let next = match (self.state, frame) {
+            (SseAutomatonState::Init, SseFrameKind::RoleHeader) => {
+                SseAutomatonState::StreamingDeltas
+            }
+            (SseAutomatonState::StreamingDeltas, SseFrameKind::ContentDelta) => {
+                SseAutomatonState::StreamingDeltas
+            }
+            (SseAutomatonState::StreamingDeltas, SseFrameKind::FinishChunk(_)) => {
+                SseAutomatonState::AwaitingDone
+            }
+            (SseAutomatonState::AwaitingDone, SseFrameKind::UsageChunk) => {
+                SseAutomatonState::AwaitingDone
+            }
+            (SseAutomatonState::AwaitingDone, SseFrameKind::DoneSentinel) => {
+                SseAutomatonState::Terminated
+            }
+            _ => return Err("illegal OpenAI SSE frame transition"),
+        };
+        self.state = next;
+        Ok(next)
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        self.state == SseAutomatonState::Terminated
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiUsage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub total_tokens: usize,
+}
+
+impl OpenAiUsage {
+    pub fn new(prompt_tokens: usize, completion_tokens: usize) -> Self {
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        }
+    }
+}
+
+/// OpenAI `tool_choice` directive (`Issue #348` & `Issue #447`):
+/// - `Auto`: `0-ULP` no-op (model chooses freely).
+/// - `None`: preserves the `tools` prompt prefix for 100% Sticky-Slot Prefix Cache retention
+///   while masking tool-call opener token IDs to `-inf`.
+/// - `Required`: masks all non-opener token IDs to `-inf` at the tool-entry boundary so a
+///   tool call is guaranteed even when opener control tokens decode to empty bytes (`basalt#1210`).
+/// - `NamedFunction(name)`: forces the exact `[opener, ...name_prefix]` token ID sequence
+///   via Forced Prefix Decoding (`{"type":"function","function":{"name":"..."}}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    NamedFunction(String),
+}
+
+/// Deterministic `0-ULP` (`spec 0 == spec K`) reasoning-budget guard (`Issue #348`).
+/// Tracks thinking tokens emitted and gracefully triggers closing transition at exact `budget`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReasoningBudgetGuard {
+    budget: Option<usize>,
+    emitted: usize,
+    closed: bool,
+}
+
+impl ReasoningBudgetGuard {
+    pub fn new(budget: Option<usize>) -> Self {
+        Self {
+            budget,
+            emitted: 0,
+            closed: false,
+        }
+    }
+
+    /// Returns how many thinking tokens from a speculative batch of size `batch_len` may be
+    /// accepted before hitting `budget`, and whether a graceful close must be injected immediately.
+    pub fn accept_thinking_batch(&mut self, batch_len: usize) -> (usize, bool) {
+        let Some(limit) = self.budget else {
+            self.emitted = self.emitted.saturating_add(batch_len);
+            return (batch_len, false);
+        };
+        if self.closed {
+            return (0, false);
+        }
+        let rem = limit.saturating_sub(self.emitted);
+        let take = batch_len.min(rem);
+        self.emitted += take;
+        if self.emitted >= limit {
+            self.closed = true;
+            (take, true)
+        } else {
+            (take, false)
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn emitted_thinking_tokens(&self) -> usize {
+        self.emitted
+    }
+}
+
+/// Mask model-specific tool-call opener token IDs to `-inf` when `tool_choice == Some(&ToolChoice::None)`,
+/// suppressing tool invocations without stripping `tools` from the cached prompt prefix (`Issue #348`).
+pub fn mask_logits_for_tool_choice_none(
+    logits: &mut [f32],
+    tool_choice: Option<&ToolChoice>,
+    opener_token_ids: &[usize],
+) {
+    if tool_choice != Some(&ToolChoice::None) {
+        return;
+    }
+    for &tid in opener_token_ids {
+        if tid < logits.len() {
+            logits[tid] = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Mask all token IDs EXCEPT `opener_token_ids` to `-inf` (`Issue #447`, `tool_choice: "required"`).
+/// Operates directly on vocabulary token IDs (control-token safe: avoids empty-byte text regexes).
+pub fn mask_logits_for_tool_choice_required(logits: &mut [f32], opener_token_ids: &[usize]) {
+    if opener_token_ids.is_empty() {
+        return;
+    }
+    for (tid, val) in logits.iter_mut().enumerate() {
+        if !opener_token_ids.contains(&tid) {
+            *val = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Mask all token IDs EXCEPT `forced_token_id` to `-inf` (`Issue #447`, Forced Prefix Decoding
+/// for `tool_choice: {"type":"function","function":{"name":"..."}}`).
+pub fn mask_logits_for_forced_token(logits: &mut [f32], forced_token_id: usize) {
+    if forced_token_id >= logits.len() {
+        return;
+    }
+    for (tid, val) in logits.iter_mut().enumerate() {
+        if tid != forced_token_id {
+            *val = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Mask model-specific thinking-opener control token IDs (`<|content_thinking|>` on Inkling-2-Mini,
+/// `<think>` on Qwen3.8) to `-inf` when `enable_thinking == false` (`Issue #450`).
+/// Prevents spontaneous thinking reopen when `tools` are also provided (`tessera#1774`).
+/// `0-ULP` no-op when `enable_thinking == true`.
+pub fn mask_logits_for_thinking_disabled(
+    logits: &mut [f32],
+    enable_thinking: bool,
+    think_open_token_ids: &[usize],
+) {
+    if enable_thinking {
+        return;
+    }
+    for &tid in think_open_token_ids {
+        if tid < logits.len() {
+            logits[tid] = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Stateful, control-token-safe `tool_choice` logit enforcer (`Issue #447`).
+///
+/// Mirrors the formal Lean 4 predicate `toolChoiceTokenAllowed` in
+/// `spec/LeanSonic/Proofs/ServingAndPrompt.lean`:
+/// - `None`: masks `opener_token_ids` to `-inf` at every step.
+/// - `Auto` / absent: `0-ULP` no-op at every step.
+/// - `Required`: waits until thinking finishes (or step 0 when `thinking_active == false`), then
+///   masks all non-opener token IDs to `-inf` for the tool-entry token.
+/// - `NamedFunction`: waits until thinking finishes (or step 0 when `thinking_active == false`),
+///   then forces each token ID in `forced_prefix_tokens` (`[opener_id, ...name_prefix_ids]`)
+///   one step at a time, then releases control for argument generation.
+#[derive(Debug, Clone)]
+pub struct ToolChoiceEnforcer {
+    choice: Option<ToolChoice>,
+    opener_token_ids: Vec<usize>,
+    thinking_active: bool,
+    think_close_token_id: Option<usize>,
+    forced_prefix_tokens: Vec<usize>,
+    prefix_cursor: usize,
+    required_triggered: bool,
+    /// When `true` (`enable_thinking: false` / `reasoning_effort: "none"`), suppresses
+    /// `think_open_token_ids` to `-inf` at every generation step (`Issue #450`).
+    forbid_thinking: bool,
+    think_open_token_ids: Vec<usize>,
+}
+
+impl ToolChoiceEnforcer {
+    pub fn new(
+        choice: Option<ToolChoice>,
+        opener_token_ids: Vec<usize>,
+        thinking_active: bool,
+        think_close_token_id: Option<usize>,
+        forced_prefix_tokens: Vec<usize>,
+    ) -> Self {
+        Self {
+            choice,
+            opener_token_ids,
+            thinking_active,
+            think_close_token_id,
+            forced_prefix_tokens,
+            prefix_cursor: 0,
+            required_triggered: false,
+            forbid_thinking: false,
+            think_open_token_ids: Vec::new(),
+        }
+    }
+
+    /// Attach the `enable_thinking: false` thinking-opener token-ID suppression guard (`Issue #450`).
+    /// When `forbid_thinking == false`, this is a `0-ULP` no-op.
+    pub fn with_thinking_guard(
+        mut self,
+        forbid_thinking: bool,
+        think_open_token_ids: Vec<usize>,
+    ) -> Self {
+        self.forbid_thinking = forbid_thinking;
+        if forbid_thinking {
+            self.thinking_active = false;
+        }
+        self.think_open_token_ids = think_open_token_ids;
+        self
+    }
+
+    /// Apply token-ID-based logit masks (`tool_choice` + optional `enable_thinking: false` guard)
+    /// before sampling/argmax for the current generation step.
+    pub fn apply_logits_mask(&self, logits: &mut [f32]) {
+        if self.forbid_thinking {
+            mask_logits_for_thinking_disabled(logits, false, &self.think_open_token_ids);
+        }
+        match self.choice.as_ref() {
+            None | Some(ToolChoice::Auto) => {}
+            Some(ToolChoice::None) => {
+                mask_logits_for_tool_choice_none(
+                    logits,
+                    Some(&ToolChoice::None),
+                    &self.opener_token_ids,
+                );
+            }
+            Some(ToolChoice::Required) => {
+                if !self.thinking_active && !self.required_triggered {
+                    mask_logits_for_tool_choice_required(logits, &self.opener_token_ids);
+                }
+            }
+            Some(ToolChoice::NamedFunction(_)) => {
+                if !self.thinking_active {
+                    if let Some(&forced_tid) = self.forced_prefix_tokens.get(self.prefix_cursor) {
+                        mask_logits_for_forced_token(logits, forced_tid);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Advance enforcer state after `emitted_token_id` is chosen.
+    pub fn observe_token(&mut self, emitted_token_id: usize) {
+        if self.thinking_active {
+            if self.think_close_token_id == Some(emitted_token_id) {
+                self.thinking_active = false;
+            }
+            return;
+        }
+        match self.choice.as_ref() {
+            Some(ToolChoice::Required) if self.opener_token_ids.contains(&emitted_token_id) => {
+                self.required_triggered = true;
+            }
+            Some(ToolChoice::NamedFunction(_))
+                if self.forced_prefix_tokens.get(self.prefix_cursor) == Some(&emitted_token_id) =>
+            {
+                self.prefix_cursor += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `true` once a `Required` opener or full `NamedFunction` prefix has been emitted.
+    pub fn is_satisfied(&self) -> bool {
+        match self.choice.as_ref() {
+            None | Some(ToolChoice::Auto) | Some(ToolChoice::None) => true,
+            Some(ToolChoice::Required) => self.required_triggered,
+            Some(ToolChoice::NamedFunction(_)) => {
+                self.prefix_cursor >= self.forced_prefix_tokens.len()
+            }
+        }
+    }
+}
+
+/// Canonical multi-turn chat message for prefix byte invariance verification (`Issue #447`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurn<'a> {
+    pub role: &'a str,
+    pub content: &'a str,
+}
+
+/// Render a multi-turn `Inkling-2-Mini` chat transcript into canonical UTF-8 bytes
+/// (matching `chat_template.jinja` for Thinking ON/OFF and Tools ON/OFF).
+/// Guarantees `render(turns[..k])` is a strict byte prefix of `render(turns[..k+1])`
+/// so `StickySlotTable` and `PromptParkPool` achieve 100% prefix-cache reuse across turns.
+pub fn render_inkling2_multiturn_bytes(
+    turns: &[ChatTurn<'_>],
+    enable_thinking: bool,
+    tools_json: Option<&str>,
+) -> Vec<u8> {
+    let effort_val = if enable_thinking { "0.9" } else { "0" };
+    let mut out = String::with_capacity(256 + turns.len() * 64);
+    out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+    out.push_str(effort_val);
+    if let Some(tools) = tools_json {
+        out.push_str("\n# Tools\n");
+        out.push_str(tools);
+    }
+    out.push_str("<|end_message|>");
+    for t in turns {
+        let role_tok = match t.role {
+            "assistant" | "model" => "<|message_model|>",
+            "tool" => "<|message_tool|>",
+            "system" => "<|message_system|>",
+            _ => "<|message_user|>",
+        };
+        out.push_str(role_tok);
+        out.push_str("<|content_text|>");
+        out.push_str(t.content);
+        out.push_str("<|end_message|>");
+    }
+    out.into_bytes()
+}
+
+/// Render a multi-turn `Qwen3.8-Flash-Next` chat transcript into canonical UTF-8 bytes
+/// (matching ChatML `<|im_start|>...<|im_end|>\n` for Thinking ON/OFF and Tools ON/OFF).
+/// Guarantees `render(turns[..k])` is a strict byte prefix of `render(turns[..k+1])`.
+pub fn render_qwen38_multiturn_bytes(
+    turns: &[ChatTurn<'_>],
+    enable_thinking: bool,
+    tools_json: Option<&str>,
+) -> Vec<u8> {
+    let mut out = String::with_capacity(256 + turns.len() * 64);
+    out.push_str("<|im_start|>system\nYou are a helpful assistant.");
+    if !enable_thinking {
+        out.push_str(" /no_think");
+    }
+    if let Some(tools) = tools_json {
+        out.push_str("\n<tools>\n");
+        out.push_str(tools);
+        out.push_str("\n</tools>");
+    }
+    out.push_str("<|im_end|>\n");
+    for t in turns {
+        out.push_str("<|im_start|>");
+        out.push_str(t.role);
+        out.push('\n');
+        out.push_str(t.content);
+        out.push_str("<|im_end|>\n");
+    }
+    out.into_bytes()
+}
+
+#[derive(Debug, Clone)]
+pub struct GenerationRequest {
+    pub model: String,
+    pub prompt: String,
+    pub max_tokens: usize,
+    pub stream: bool,
+    pub reasoning_effort: Option<String>,
+    pub include_usage: bool,
+    pub continuous_usage_stats: bool,
+    pub reasoning_budget_tokens: Option<usize>,
+    pub tool_choice: Option<ToolChoice>,
+    pub response_format: Option<crate::grammar::ResponseFormat>,
+}
+
+impl GenerationRequest {
+    /// Returns `true` when the request explicitly disabled thinking (`enable_thinking: false`
+    /// or `reasoning_effort: "none"` / `"0"`), activating the `#450` thinking-opener token-ID guard.
+    pub fn thinking_disabled(&self) -> bool {
+        self.reasoning_effort
+            .as_deref()
+            .map(|e| {
+                let t = e.trim();
+                t.eq_ignore_ascii_case("none") || t == "0" || t == "0.0"
+            })
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GenerationOutput {
+    pub model: String,
+    pub text: String,
+    pub reasoning_content: String,
+    pub token_ids: Vec<usize>,
+    /// Exact IEEE-754 `f32::to_bits()` hidden-state digest proving `0-ULP` `-p == serve` parity.
+    pub step_logit_bits: Vec<u32>,
+    pub prefill_chunks_executed: usize,
+    pub finish_reason: FinishReason,
+    pub usage: OpenAiUsage,
+    pub elapsed_ms: f64,
+}
+
+/// Pluggable execution backend for `leansonic serve` (`SyntheticServingBackend` for CPU `0-ULP`
+/// verification, or Blackwell GPU `Inkling2GpuEngine` / `Qwen38GpuEngine` when `--weights` is given).
+pub trait ServingBackend: Send + Sync {
+    fn backend_label(&self) -> String;
+    fn model_ids(&self) -> Vec<String>;
+    fn generate(
+        &self,
+        req: &GenerationRequest,
+        slot_id: usize,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String>;
+}
+
+pub struct SyntheticServingBackend;
+
+impl ServingBackend for SyntheticServingBackend {
+    fn backend_label(&self) -> String {
+        "synthetic-0ulp-cpu".to_string()
+    }
+
+    fn model_ids(&self) -> Vec<String> {
+        vec![
+            "inkling-2-mini".to_string(),
+            "qwen3.8-flash-next".to_string(),
+        ]
+    }
+
+    fn generate(
+        &self,
+        req: &GenerationRequest,
+        slot_id: usize,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        Ok(execute_generation_on_slot(req, slot_id, |_, piece| {
+            on_delta(piece);
+        }))
+    }
+}
+
+pub fn resolve_program(model_id: &str) -> (String, VisitProgram) {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.contains("qwen") {
+        (
+            "qwen3.8-flash-next".to_string(),
+            VisitProgram::qwen38_flash_next(),
+        )
+    } else {
+        ("inkling-2-mini".to_string(), VisitProgram::inkling2_mini())
+    }
+}
+
+/// Deterministic reversible UTF-8 chunk tokenizer (`4` bytes -> 1 token ID).
+pub fn tokenize_prompt(prompt: &str) -> Vec<u32> {
+    if prompt.is_empty() {
+        return vec![1];
+    }
+    prompt
+        .as_bytes()
+        .chunks(4)
+        .map(|chunk| {
+            let mut acc = 0u32;
+            for (i, &b) in chunk.iter().enumerate() {
+                acc |= (b as u32) << (i * 8);
+            }
+            acc
+        })
+        .collect()
+}
+
+/// Deterministic token embedding (`hidden_dim = 64`) used identically by `-p` and `serve`.
+pub fn embed_token(token_id: u32, pos: usize) -> Vec<f32> {
+    (0..ENGINE_HIDDEN_DIM)
+        .map(|d| {
+            let phase = (token_id.wrapping_mul(31).wrapping_add(pos as u32 * 17) as f32) * 0.013
+                + (d as f32) * 0.19;
+            phase.cos() * 0.75
+        })
+        .collect()
+}
+
+/// Greedy head projection over `VOCAB_TABLE` returning `(next_token_id, representative_logit_bits)`.
+fn greedy_project_vocab(hidden: &[f32]) -> (usize, u32) {
+    let mut best_id = 0usize;
+    let mut best_score = f32::NEG_INFINITY;
+    for vid in 0..(VOCAB_TABLE.len() - 1) {
+        let mut score = 0.0f32;
+        for (d, &h) in hidden.iter().enumerate() {
+            let w = (((vid * 13 + d * 7 + 5) % 29) as f32 - 14.0) * 0.0625;
+            score = std::hint::black_box(score + std::hint::black_box(h * w));
+        }
+        if score > best_score {
+            best_score = score;
+            best_id = vid;
+        }
+    }
+    (best_id, best_score.to_bits())
+}
+
+/// Core execution kernel shared identically by `leansonic -p` and `leansonic serve`.
+/// Assigns `slot_id < MAX_CONCURRENT_SLOTS`, slices prompt prefill into `<= PREFILL_CHUNK_TOKENS`
+/// (`2048`) chunks without mixing decode GEMMs, and streams each generated token to `on_token`.
+pub fn execute_generation_on_slot<F>(
+    req: &GenerationRequest,
+    slot_id: usize,
+    mut on_token: F,
+) -> GenerationOutput
+where
+    F: FnMut(usize, &str),
+{
+    assert!(slot_id < MAX_CONCURRENT_SLOTS);
+    let t0 = Instant::now();
+    let (canonical_model, program) = resolve_program(&req.model);
+    let mut engine = MinimalEngine::new_synthetic(program, ENGINE_HIDDEN_DIM, 20261125);
+
+    let prompt_tokens = tokenize_prompt(&req.prompt);
+    let max_new = req.max_tokens.clamp(1, 4096);
+
+    // Phase A: Chunked Prefill (`<= PREFILL_CHUNK_TOKENS = 2048` per chunk, separated from Decode!)
+    let mut prefill_chunks_executed = 0usize;
+    let mut last_hidden = embed_token(prompt_tokens[0], 0);
+    for (chunk_idx, chunk) in prompt_tokens.chunks(PREFILL_CHUNK_TOKENS).enumerate() {
+        prefill_chunks_executed += 1;
+        // Fold chunk tokens deterministically into the slot's prefill tip
+        let base_pos = chunk_idx * PREFILL_CHUNK_TOKENS;
+        let mut chunk_tip = vec![0.0f32; ENGINE_HIDDEN_DIM];
+        for (offset, &tok) in chunk.iter().enumerate() {
+            let emb = embed_token(tok, base_pos + offset);
+            for d in 0..ENGINE_HIDDEN_DIM {
+                chunk_tip[d] = std::hint::black_box(chunk_tip[d] * 0.875 + emb[d]);
+            }
+        }
+        let step = engine.forward_step(&[(slot_id, chunk_tip)]);
+        last_hidden = step.final_hidden[0].clone();
+        // Interleave budget marker (`DECODE_ROUNDS_PER_PREFILL_CHUNK >= 1`)
+        let _ = DECODE_ROUNDS_PER_PREFILL_CHUNK;
+    }
+
+    // Phase B: Auto-regressive Decode Steps (`0-ULP` slot-isolated forward passes)
+    let mut generated_ids = Vec::with_capacity(max_new);
+    let mut step_logit_bits = Vec::with_capacity(max_new);
+    let mut text = String::new();
+    let mut finish_reason = FinishReason::Length;
+
+    let mut cur_hidden = last_hidden;
+    for step_idx in 0..max_new {
+        let (tok_id, logit_bits) = greedy_project_vocab(&cur_hidden);
+        step_logit_bits.push(logit_bits);
+        if tok_id == EOS_TOKEN_ID {
+            finish_reason = FinishReason::Stop;
+            break;
+        }
+        let piece = VOCAB_TABLE[tok_id];
+        generated_ids.push(tok_id);
+        text.push_str(piece);
+        on_token(tok_id, piece);
+
+        if step_idx + 1 < max_new {
+            let next_in = embed_token(tok_id as u32 + 1000, prompt_tokens.len() + step_idx);
+            let mut blended = vec![0.0f32; ENGINE_HIDDEN_DIM];
+            for d in 0..ENGINE_HIDDEN_DIM {
+                blended[d] = std::hint::black_box(cur_hidden[d] * 0.5 + next_in[d] * 0.5);
+            }
+            let out = engine.forward_step(&[(slot_id, blended)]);
+            cur_hidden = out.final_hidden[0].clone();
+        }
+    }
+
+    let usage = OpenAiUsage::new(prompt_tokens.len(), generated_ids.len());
+    GenerationOutput {
+        model: canonical_model,
+        text,
+        reasoning_content: String::new(),
+        token_ids: generated_ids,
+        step_logit_bits,
+        prefill_chunks_executed,
+        finish_reason,
+        usage,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Run single-shot CLI prompt (`leansonic -p "..."`) on slot `0`.
+pub fn run_single_prompt<F>(req: &GenerationRequest, on_token: F) -> GenerationOutput
+where
+    F: FnMut(usize, &str),
+{
+    execute_generation_on_slot(req, 0, on_token)
+}
+
+// ============================================================================
+//Bounded Multi-Slot Lease Pool (RAII Disconnect-Safe Slot Reclamation)
+// ============================================================================
+
+pub struct SlotLeaseManager {
+    in_use: Mutex<Vec<bool>>,
+}
+
+pub struct SlotLeaseGuard<'a> {
+    mgr: &'a SlotLeaseManager,
+    pub slot_id: usize,
+}
+
+impl Drop for SlotLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.mgr.in_use.lock() {
+            slots[self.slot_id] = false;
+        }
+    }
+}
+
+impl Default for SlotLeaseManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlotLeaseManager {
+    pub fn new() -> Self {
+        const {
+            assert!(SERVE_MAX_HTTP_STREAMS <= MAX_CONCURRENT_SLOTS);
+        }
+        Self {
+            in_use: Mutex::new(vec![false; SERVE_MAX_HTTP_STREAMS]),
+        }
+    }
+
+    pub fn try_acquire(&self) -> Option<SlotLeaseGuard<'_>> {
+        let mut slots = self.in_use.lock().ok()?;
+        let idx = slots.iter().position(|&busy| !busy)?;
+        slots[idx] = true;
+        Some(SlotLeaseGuard {
+            mgr: self,
+            slot_id: idx,
+        })
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.in_use
+            .lock()
+            .map(|s| s.iter().filter(|&&b| b).count())
+            .unwrap_or(0)
+    }
+}
+
+// ============================================================================
+// Zero-Dependency RFC 8259 Minimal JSON Helpers & OpenAI Payload Parser
+// ============================================================================
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_json_quoted_at(src: &str, quote_pos: usize) -> Option<(String, usize)> {
+    crate::json_string::quoted(src.as_bytes(), quote_pos).ok()
+}
+
+fn find_json_key_value_start(body: &str, key: &str) -> Option<usize> {
+    let pat = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = body[search_from..].find(&pat) {
+        let after_key = search_from + rel + pat.len();
+        let rest = body[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let trimmed = after_colon.trim_start();
+            let offset = body.len() - trimmed.len();
+            return Some(offset);
+        }
+        search_from = after_key;
+    }
+    None
+}
+
+pub fn extract_json_string(body: &str, key: &str) -> Option<String> {
+    let val_pos = find_json_key_value_start(body, key)?;
+    parse_json_quoted_at(body, val_pos).map(|(s, _)| s)
+}
+
+pub fn extract_json_usize(body: &str, key: &str) -> Option<usize> {
+    let val_pos = find_json_key_value_start(body, key)?;
+    let digits: String = body[val_pos..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+pub fn extract_json_bool(body: &str, key: &str) -> Option<bool> {
+    let val_pos = find_json_key_value_start(body, key)?;
+    let rest = &body[val_pos..];
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Extract a balanced `{ ... }` JSON object slice starting at `start` (respecting quoted strings).
+fn extract_balanced_json_object(s: &str, start: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes[start..].iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[start..=start + i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strictly parse OpenAI `tool_choice` (`"none" | "auto" | "required" | {"type":"function","function":{"name":"..."}}`).
+/// Rejects unknown string values or malformed function objects instead of silently ignoring them (`Issue #447`).
+pub fn parse_tool_choice_field(body: &str) -> Result<Option<ToolChoice>, &'static str> {
+    let Some(val_start) = find_json_key_value_start(body, "tool_choice") else {
+        return Ok(None);
+    };
+    let rest = body[val_start..].trim_start();
+    if rest.starts_with("null") {
+        return Ok(None);
+    }
+    if rest.starts_with('"') {
+        let q_idx = body.len() - rest.len();
+        let Some((s, _)) = parse_json_quoted_at(body, q_idx) else {
+            return Err("malformed string in `tool_choice`");
+        };
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Some(ToolChoice::None)),
+            "auto" => Ok(Some(ToolChoice::Auto)),
+            "required" => Ok(Some(ToolChoice::Required)),
+            _ => Err("invalid `tool_choice` string (expected \"none\", \"auto\", or \"required\")"),
+        };
+    }
+    if rest.starts_with('{') {
+        let obj_start = body.len() - rest.len();
+        let Some(obj) = extract_balanced_json_object(body, obj_start) else {
+            return Err("unterminated object in `tool_choice`");
+        };
+        let ty = extract_json_string(obj, "type")
+            .ok_or("missing `type` in `tool_choice` object (expected \"function\")")?;
+        if !ty.trim().eq_ignore_ascii_case("function") {
+            return Err("invalid `tool_choice.type` (expected \"function\")");
+        }
+        let fn_start = find_json_key_value_start(obj, "function")
+            .ok_or("missing `function` object in `tool_choice`")?;
+        let fn_rest = obj[fn_start..].trim_start();
+        let fn_obj_start = obj.len() - fn_rest.len();
+        let fn_obj = extract_balanced_json_object(obj, fn_obj_start)
+            .ok_or("malformed `tool_choice.function` object")?;
+        let name =
+            extract_json_string(fn_obj, "name").ok_or("missing `tool_choice.function.name`")?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("empty `tool_choice.function.name`");
+        }
+        return Ok(Some(ToolChoice::NamedFunction(trimmed.to_string())));
+    }
+    Err("invalid `tool_choice` value (expected string or {\"type\":\"function\",\"function\":{\"name\":\"...\"}})")
+}
+
+/// Extract concatenated prompt from OpenAI Chat Completions `"messages": [{"role":..,"content":..}]`
+/// or raw Completions `"prompt": "..."`.
+pub fn parse_openai_generation_request(
+    body: &str,
+    default_model: &str,
+) -> Result<GenerationRequest, &'static str> {
+    let model = extract_json_string(body, "model").unwrap_or_else(|| default_model.to_string());
+    let max_tokens = extract_json_usize(body, "max_completion_tokens")
+        .or_else(|| extract_json_usize(body, "max_tokens"))
+        .unwrap_or(SERVE_DEFAULT_MAX_NEW_TOKENS);
+    let stream = extract_json_bool(body, "stream").unwrap_or(false);
+    let enable_thinking = extract_json_bool(body, "enable_thinking");
+    let reasoning_effort = match enable_thinking {
+        Some(false) => Some("none".to_string()),
+        _ => extract_json_string(body, "reasoning_effort"),
+    };
+    let (include_usage, continuous_usage_stats) =
+        if let Some(so_pos) = find_json_key_value_start(body, "stream_options") {
+            let so_slice = &body[so_pos..];
+            let inc = extract_json_bool(so_slice, "include_usage").unwrap_or(false);
+            let cont = extract_json_bool(so_slice, "continuous_usage_stats").unwrap_or(false);
+            (inc || cont, cont)
+        } else {
+            (false, false)
+        };
+    let reasoning_budget_tokens = extract_json_usize(body, "reasoning_budget_tokens");
+    let tool_choice = parse_tool_choice_field(body)?;
+    let response_format = if let Some(rf_start) = find_json_key_value_start(body, "response_format")
+    {
+        let rf_rest = body[rf_start..].trim_start();
+        let rf_obj_start = body.len() - rf_rest.len();
+        let rf_obj = extract_balanced_json_object(body, rf_obj_start)
+            .ok_or("malformed object in `response_format`")?;
+        Some(
+            crate::grammar::parse_response_format_str(rf_obj)
+                .map_err(|_| "invalid `response_format` schema")?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(raw_prompt) = extract_json_string(body, "prompt") {
+        return Ok(GenerationRequest {
+            model,
+            prompt: raw_prompt,
+            max_tokens,
+            stream,
+            reasoning_effort,
+            include_usage,
+            continuous_usage_stats,
+            reasoning_budget_tokens,
+            tool_choice,
+            response_format,
+        });
+    }
+
+    // Extract all `"content": "..."` fields inside `"messages": [...]`
+    let msgs_pos = find_json_key_value_start(body, "messages")
+        .ok_or("missing `messages` or `prompt` in OpenAI JSON request")?;
+    let msgs_slice = &body[msgs_pos..];
+    let mut cursor = 0usize;
+    let mut parts = Vec::new();
+    while let Some(rel) = msgs_slice[cursor..].find("\"content\"") {
+        let after = cursor + rel + "\"content\"".len();
+        let rest = msgs_slice[after..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_trimmed = after_colon.trim_start();
+            let q_idx = msgs_slice.len() - val_trimmed.len();
+            if let Some((content, next_pos)) = parse_json_quoted_at(msgs_slice, q_idx) {
+                parts.push(content);
+                cursor = next_pos;
+                continue;
+            }
+        }
+        cursor = after;
+    }
+
+    if parts.is_empty() {
+        return Err("no string `content` entries found in `messages`");
+    }
+
+    Ok(GenerationRequest {
+        model,
+        prompt: parts.join("\n"),
+        max_tokens,
+        stream,
+        reasoning_effort,
+        include_usage,
+        continuous_usage_stats,
+        reasoning_budget_tokens,
+        tool_choice,
+        response_format,
+    })
+}
+
+pub mod http_server;
+pub mod pipeline;
+
+pub use http_server::*;
+pub use pipeline::*;
+
+#[cfg(test)]
+mod tests;
