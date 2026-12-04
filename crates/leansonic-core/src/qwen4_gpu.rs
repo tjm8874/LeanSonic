@@ -131,6 +131,11 @@ struct Q4Kernels {
     mtp_rmsnorm: CUfunction,
     mtp_fuse_hc: CUfunction,
     mtp_embed_f32: CUfunction,
+    // Phase 5 (v2.5.3) Native ModelOpt NVFP4 MoE kernels
+    moe_nvfp4_up_swiglu: CUfunction,
+    moe_nvfp4_down_reduce: CUfunction,
+    pf_moe_nvfp4_up_grouped: CUfunction,
+    pf_moe_nvfp4_down_grouped: CUfunction,
 }
 
 impl Q4Kernels {
@@ -207,6 +212,10 @@ impl Q4Kernels {
             mtp_rmsnorm: load("q4_mtp_rmsnorm")?,
             mtp_fuse_hc: load("q4_mtp_fuse_hc")?,
             mtp_embed_f32: load("q4_mtp_embed_f32")?,
+            moe_nvfp4_up_swiglu: load("q4_moe_nvfp4_up_swiglu")?,
+            moe_nvfp4_down_reduce: load("q4_moe_nvfp4_down_reduce")?,
+            pf_moe_nvfp4_up_grouped: load("q4_pf_moe_nvfp4_up_grouped")?,
+            pf_moe_nvfp4_down_grouped: load("q4_pf_moe_nvfp4_down_grouped")?,
         })
     }
 }
@@ -271,6 +280,14 @@ enum MoeWeightsGpu {
         gate_up_sc: TierBuf, // F32 [256, 8, 16]
         down: TierBuf,       // U8 E4M3 [256, 2048, 512]
         down_sc: TierBuf,    // F32 [256, 16, 4]
+    },
+    Nvfp4 {
+        gate_up: TierBuf,     // U8 E2M1x2 [256, 1024, 1024]
+        gate_up_sc: TierBuf,  // U8 E4M3 [256, 1024, 128]
+        gate_up_sc2: TierBuf, // F32 [256, 2]
+        down: TierBuf,        // U8 E2M1x2 [256, 2048, 256]
+        down_sc: TierBuf,     // U8 E4M3 [256, 2048, 32]
+        down_sc2: TierBuf,    // F32 [256]
     },
     Flist {
         w13_codes: TierBuf,
@@ -611,7 +628,12 @@ impl Qwen4GpuEngine {
         let is_flist = sharded
             .get("language_model.model.layers.0.mlp.switch_mlp.w13_weight.flist_v1.codes")
             .is_some();
+        let is_nvfp4 = !is_flist
+            && sharded
+                .get("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2")
+                .is_some();
         let is_fp8 = !is_flist
+            && !is_nvfp4
             && sharded
                 .get("model.language_model.layers.0.mlp.experts.0.gate_proj.weight")
                 .is_some();
@@ -674,6 +696,11 @@ impl Qwen4GpuEngine {
                     .get(&format!("{p}.w2_weight.flist_v1.scales"))
                     .map(|v| v.data.len())
                     .unwrap_or(0)
+        } else if is_nvfp4 {
+            // 256 experts x (1024x1024 + 2048x256) U8 E2M1x2 + (1024x128 + 2048x32) U8 E4M3 + F32 sc2
+            Q4_EXP * (2 * Q4_MOE_FF * (Q4_D / 2) + Q4_D * (Q4_MOE_FF / 2))
+                + Q4_EXP * (2 * Q4_MOE_FF * (Q4_D / 16) + Q4_D * (Q4_MOE_FF / 16))
+                + Q4_EXP * 3 * 4
         } else if is_fp8 {
             // 256 experts x (1024x2048 + 2048x512) U8 E4M3 + F32 128x128 block scales
             Q4_EXP * (2 * Q4_MOE_FF * Q4_D + Q4_D * Q4_MOE_FF) + Q4_EXP * (8 * 16 + 16 * 4) * 4
@@ -1000,6 +1027,81 @@ impl Qwen4GpuEngine {
                         req("w13_weight.flist_v1.half_bpw")?,
                     )?,
                 }
+            } else if is_nvfp4 {
+                let mut gu_bytes = vec![0u8; Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 2)];
+                let mut gu_sc = vec![0u8; Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 16)];
+                let mut gu_sc2 = vec![0.0f32; Q4_EXP * 2];
+                let mut dn_bytes = vec![0u8; Q4_EXP * Q4_D * (Q4_MOE_FF / 2)];
+                let mut dn_sc = vec![0u8; Q4_EXP * Q4_D * (Q4_MOE_FF / 16)];
+                let mut dn_sc2 = vec![0.0f32; Q4_EXP];
+                for e in 0..Q4_EXP {
+                    let ep = format!("model.language_model.layers.{l}.mlp.experts.{e}");
+                    let g_w = sharded
+                        .get(&format!("{ep}.gate_proj.weight"))
+                        .ok_or("missing nvfp4 gate_proj")?
+                        .data;
+                    let u_w = sharded
+                        .get(&format!("{ep}.up_proj.weight"))
+                        .ok_or("missing nvfp4 up_proj")?
+                        .data;
+                    let d_w = sharded
+                        .get(&format!("{ep}.down_proj.weight"))
+                        .ok_or("missing nvfp4 down_proj")?
+                        .data;
+                    let g_s = sharded
+                        .get(&format!("{ep}.gate_proj.weight_scale"))
+                        .ok_or("missing nvfp4 gate_sc")?
+                        .data;
+                    let u_s = sharded
+                        .get(&format!("{ep}.up_proj.weight_scale"))
+                        .ok_or("missing nvfp4 up_sc")?
+                        .data;
+                    let d_s = sharded
+                        .get(&format!("{ep}.down_proj.weight_scale"))
+                        .ok_or("missing nvfp4 down_sc")?
+                        .data;
+                    let g_s2 = sharded
+                        .get(&format!("{ep}.gate_proj.weight_scale_2"))
+                        .ok_or("missing nvfp4 gate_sc2")?
+                        .as_f32_slice()[0];
+                    let u_s2 = sharded
+                        .get(&format!("{ep}.up_proj.weight_scale_2"))
+                        .ok_or("missing nvfp4 up_sc2")?
+                        .as_f32_slice()[0];
+                    let d_s2 = sharded
+                        .get(&format!("{ep}.down_proj.weight_scale_2"))
+                        .ok_or("missing nvfp4 down_sc2")?
+                        .as_f32_slice()[0];
+                    let gu_off = e * 2 * Q4_MOE_FF * (Q4_D / 2);
+                    gu_bytes[gu_off..gu_off + Q4_MOE_FF * (Q4_D / 2)].copy_from_slice(g_w);
+                    gu_bytes[gu_off + Q4_MOE_FF * (Q4_D / 2)..gu_off + 2 * Q4_MOE_FF * (Q4_D / 2)]
+                        .copy_from_slice(u_w);
+                    let gsc_off = e * 2 * Q4_MOE_FF * (Q4_D / 16);
+                    gu_sc[gsc_off..gsc_off + Q4_MOE_FF * (Q4_D / 16)].copy_from_slice(g_s);
+                    gu_sc[gsc_off + Q4_MOE_FF * (Q4_D / 16)..gsc_off + 2 * Q4_MOE_FF * (Q4_D / 16)]
+                        .copy_from_slice(u_s);
+                    gu_sc2[e * 2] = g_s2;
+                    gu_sc2[e * 2 + 1] = u_s2;
+                    let dn_off = e * Q4_D * (Q4_MOE_FF / 2);
+                    dn_bytes[dn_off..dn_off + Q4_D * (Q4_MOE_FF / 2)].copy_from_slice(d_w);
+                    let dsc_off = e * Q4_D * (Q4_MOE_FF / 16);
+                    dn_sc[dsc_off..dsc_off + Q4_D * (Q4_MOE_FF / 16)].copy_from_slice(d_s);
+                    dn_sc2[e] = d_s2;
+                }
+                let gu_sc2_b = unsafe {
+                    core::slice::from_raw_parts(gu_sc2.as_ptr().cast(), gu_sc2.len() * 4)
+                };
+                let dn_sc2_b = unsafe {
+                    core::slice::from_raw_parts(dn_sc2.as_ptr().cast(), dn_sc2.len() * 4)
+                };
+                MoeWeightsGpu::Nvfp4 {
+                    gate_up: load_tier_buf(&ctx, &gu_bytes, use_vram)?,
+                    gate_up_sc: load_tier_buf(&ctx, &gu_sc, use_vram)?,
+                    gate_up_sc2: load_tier_buf(&ctx, gu_sc2_b, use_vram)?,
+                    down: load_tier_buf(&ctx, &dn_bytes, use_vram)?,
+                    down_sc: load_tier_buf(&ctx, &dn_sc, use_vram)?,
+                    down_sc2: load_tier_buf(&ctx, dn_sc2_b, use_vram)?,
+                }
             } else if is_fp8 {
                 let mut gu_bytes = vec![0u8; Q4_EXP * 2 * Q4_MOE_FF * Q4_D];
                 let mut gu_sc = vec![0.0f32; Q4_EXP * 8 * 16];
@@ -1092,6 +1194,8 @@ impl Qwen4GpuEngine {
             } else {
                 "FLIST-v2"
             }
+        } else if is_nvfp4 {
+            "NVFP4"
         } else if is_fp8 {
             "FP8-Official"
         } else {
@@ -1931,6 +2035,61 @@ impl Qwen4GpuEngine {
                     ];
                     self.launch(
                         self.fns.moe_fp8_down_reduce,
+                        (Q4_D / 8) as u32,
+                        1,
+                        256,
+                        &mut a2,
+                    )?;
+                }
+                MoeWeightsGpu::Nvfp4 {
+                    gate_up,
+                    gate_up_sc,
+                    gate_up_sc2,
+                    down,
+                    down_sc,
+                    down_sc2,
+                } => {
+                    let mut gu = gate_up.dev_ptr();
+                    let mut gus = gate_up_sc.dev_ptr();
+                    let mut gus2 = gate_up_sc2.dev_ptr();
+                    let mut x = self.d_x.ptr;
+                    let mut ids = self.d_top8_ids.ptr;
+                    let mut mid = self.d_moe_mid.ptr;
+                    let mut a1: [*mut c_void; 6] = [
+                        (&mut gu as *mut CUdeviceptr).cast(),
+                        (&mut gus as *mut CUdeviceptr).cast(),
+                        (&mut gus2 as *mut CUdeviceptr).cast(),
+                        (&mut x as *mut CUdeviceptr).cast(),
+                        (&mut ids as *mut CUdeviceptr).cast(),
+                        (&mut mid as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(
+                        self.fns.moe_nvfp4_up_swiglu,
+                        (Q4_MOE_FF / 8) as u32,
+                        Q4_TOP_K as u32,
+                        256,
+                        &mut a1,
+                    )?;
+                    let mut dn = down.dev_ptr();
+                    let mut dns = down_sc.dev_ptr();
+                    let mut dns2 = down_sc2.dev_ptr();
+                    let mut ws = self.d_top8_w.ptr;
+                    let mut so = self.d_sh_out.ptr;
+                    let mut sg = self.d_sh_gate.ptr;
+                    let mut out = self.d_branch.ptr;
+                    let mut a2: [*mut c_void; 9] = [
+                        (&mut dn as *mut CUdeviceptr).cast(),
+                        (&mut dns as *mut CUdeviceptr).cast(),
+                        (&mut dns2 as *mut CUdeviceptr).cast(),
+                        (&mut mid as *mut CUdeviceptr).cast(),
+                        (&mut ids as *mut CUdeviceptr).cast(),
+                        (&mut ws as *mut CUdeviceptr).cast(),
+                        (&mut so as *mut CUdeviceptr).cast(),
+                        (&mut sg as *mut CUdeviceptr).cast(),
+                        (&mut out as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(
+                        self.fns.moe_nvfp4_down_reduce,
                         (Q4_D / 8) as u32,
                         1,
                         256,
@@ -2875,6 +3034,105 @@ impl Qwen4GpuEngine {
                             )?;
                         }
                         // Deterministic 0-ULP Top-8 reduce + Shared Expert gate -> pf_branch
+                        {
+                            let mut md = pf_moe_down_out;
+                            let mut so = pf_sh_out;
+                            let mut sg = pf_sh_gate;
+                            let mut bo = pf_branch;
+                            let mut args: [*mut c_void; 4] = [
+                                (&mut md as *mut CUdeviceptr).cast(),
+                                (&mut so as *mut CUdeviceptr).cast(),
+                                (&mut sg as *mut CUdeviceptr).cast(),
+                                (&mut bo as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_reduce8_shared,
+                                (Q4_D / 256) as u32,
+                                b as u32,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                    }
+                    MoeWeightsGpu::Nvfp4 {
+                        gate_up,
+                        gate_up_sc,
+                        gate_up_sc2,
+                        down,
+                        down_sc,
+                        down_sc2,
+                    } => {
+                        {
+                            let mut ids = pf_top8_ids;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut pairs = (b * Q4_TOP_K) as i32;
+                            let mut args: [*mut c_void; 5] = [
+                                (&mut ids as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut pairs as *mut i32).cast(),
+                            ];
+                            self.launch(self.fns.pf_moe_group_sort, 1, 1, 256, &mut args)?;
+                        }
+                        {
+                            let mut gu = gate_up.dev_ptr();
+                            let mut gusc = gate_up_sc.dev_ptr();
+                            let mut gusc2 = gate_up_sc2.dev_ptr();
+                            let mut x = pf_x;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut mid = pf_moe_mid;
+                            let mut args: [*mut c_void; 8] = [
+                                (&mut gu as *mut CUdeviceptr).cast(),
+                                (&mut gusc as *mut CUdeviceptr).cast(),
+                                (&mut gusc2 as *mut CUdeviceptr).cast(),
+                                (&mut x as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut mid as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_nvfp4_up_grouped,
+                                (Q4_MOE_FF / 64) as u32,
+                                Q4_EXP as u32,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                        {
+                            let mut dn = down.dev_ptr();
+                            let mut dnsc = down_sc.dev_ptr();
+                            let mut dnsc2 = down_sc2.dev_ptr();
+                            let mut mid = pf_moe_mid;
+                            let mut tw = pf_top8_w;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut bo = pf_moe_down_out;
+                            let mut args: [*mut c_void; 9] = [
+                                (&mut dn as *mut CUdeviceptr).cast(),
+                                (&mut dnsc as *mut CUdeviceptr).cast(),
+                                (&mut dnsc2 as *mut CUdeviceptr).cast(),
+                                (&mut mid as *mut CUdeviceptr).cast(),
+                                (&mut tw as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut bo as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_nvfp4_down_grouped,
+                                (Q4_D / 64) as u32,
+                                Q4_EXP as u32,
+                                256,
+                                &mut args,
+                            )?;
+                        }
                         {
                             let mut md = pf_moe_down_out;
                             let mut so = pf_sh_out;
@@ -3943,6 +4201,61 @@ impl Qwen4GpuEngine {
                         ];
                         self.launch(
                             self.fns.moe_fp8_down_reduce,
+                            (Q4_D / 8) as u32,
+                            1,
+                            256,
+                            &mut a2,
+                        )?;
+                    }
+                    MoeWeightsGpu::Nvfp4 {
+                        gate_up,
+                        gate_up_sc,
+                        gate_up_sc2,
+                        down,
+                        down_sc,
+                        down_sc2,
+                    } => {
+                        let mut gu = gate_up.dev_ptr();
+                        let mut gus = gate_up_sc.dev_ptr();
+                        let mut gus2 = gate_up_sc2.dev_ptr();
+                        let mut x = x_s;
+                        let mut ids = ids_s;
+                        let mut mid = mid_s;
+                        let mut a1: [*mut c_void; 6] = [
+                            (&mut gu as *mut CUdeviceptr).cast(),
+                            (&mut gus as *mut CUdeviceptr).cast(),
+                            (&mut gus2 as *mut CUdeviceptr).cast(),
+                            (&mut x as *mut CUdeviceptr).cast(),
+                            (&mut ids as *mut CUdeviceptr).cast(),
+                            (&mut mid as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(
+                            self.fns.moe_nvfp4_up_swiglu,
+                            (Q4_MOE_FF / 8) as u32,
+                            Q4_TOP_K as u32,
+                            256,
+                            &mut a1,
+                        )?;
+                        let mut dn = down.dev_ptr();
+                        let mut dns = down_sc.dev_ptr();
+                        let mut dns2 = down_sc2.dev_ptr();
+                        let mut ws = ws_s;
+                        let mut so = so_s;
+                        let mut sg = sg_s;
+                        let mut out = out_s;
+                        let mut a2: [*mut c_void; 9] = [
+                            (&mut dn as *mut CUdeviceptr).cast(),
+                            (&mut dns as *mut CUdeviceptr).cast(),
+                            (&mut dns2 as *mut CUdeviceptr).cast(),
+                            (&mut mid as *mut CUdeviceptr).cast(),
+                            (&mut ids as *mut CUdeviceptr).cast(),
+                            (&mut ws as *mut CUdeviceptr).cast(),
+                            (&mut so as *mut CUdeviceptr).cast(),
+                            (&mut sg as *mut CUdeviceptr).cast(),
+                            (&mut out as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(
+                            self.fns.moe_nvfp4_down_reduce,
                             (Q4_D / 8) as u32,
                             1,
                             256,
