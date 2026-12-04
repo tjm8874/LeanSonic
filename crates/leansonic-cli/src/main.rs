@@ -88,6 +88,7 @@ fn print_help() {
     println!("  leansonic collect-calib --weights <model_dir> --output <calib.fcal> [--text <corpus.txt>] [--max-tokens N]");
     println!("  leansonic init-config --preset <16gb-inkling|32gb-inkling|72gb-qwen38> [--output <config.json>]");
     println!("  leansonic dump-config [--config <config.json>] [--preset <name>] [--sha256-only]");
+    println!("  leansonic --audit-sku-portability");
     println!("  leansonic --config <config.json> <subcommand> [CLI overrides...]");
     println!(
         "  leansonic info            Print Lean-verified SM120, Hybrid Pool & Offload constants"
@@ -2055,6 +2056,18 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("--audit-sku-portability" | "audit-sku-portability") => {
+            match leansonic_core::sku_portability::run_sku_portability_audit() {
+                Ok(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] SKU portability audit failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("info") => {
             cmd_info();
             ExitCode::SUCCESS
