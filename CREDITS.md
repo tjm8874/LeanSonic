@@ -296,6 +296,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - `kindlingai/tessera` (MIT License, Issue `#1774`): real-world finding that Inkling-2-Mini can spontaneously reopen `<|content_thinking|>` when `enable_thinking: false` is combined with `tools`, motivating token-ID logit suppression (`mask_logits_for_thinking_disabled`).
 - **Clean-room implementation:** Implemented independently in `kernels/qwen38_gdn_wy_sm120.cu` (`q38_gdn_recurrent_step_replay_ssm_b8_r32`), `crates/leansonic-core/src/qwen38_gpu.rs`, and `crates/leansonic-core/src/serving.rs` with formal Lean 4 proofs in `spec/LeanSonic/Proofs/Qwen38GdnWy.lean` and `spec/LeanSonic/Proofs/ServingAndPrompt.lean`.
 
+## Qwen4-35B-A3B Blackwell `sm_120` Kernel Fusion & Boundary Hardening (`v2.5.1`, Issue `#491`)
+
+- **Design & audit references:**
+  - `sgl-project/sglang` (Apache License 2.0, PR `#55246`): Hyper-Connection `mix_down + block_inj` boundary fusion, Blackwell PDL preload, and 8-column Value-tile GDN verify decomposition (`+24%`, bit-identical) for high Blackwell SM occupancy.
+  - `kindlingai/tessera` (MIT License, PRs `#1865`, `#1867`, `#1868`): Qwen4-35B-A3B-FP8 Blackwell `sm_120a` GDN `a/b` projection fusion and single-kernel QSA `kv_norm_scatter` (`head_dim=256`, zero-centered Q/K RMSNorm + partial RoPE + `[q, gate]`).
+  - `ggml-org/llama.cpp` (MIT License, Issue `#33673`): real-world finding of `CUDA illegal memory access` under the 3-way interaction of `MTP depth >= 2 × Multi-Slot (C >= 2) × CUDA Graph`, motivating LeanSonic's dedicated `compute-sanitizer --tool memcheck --padding 65536` boundary regression gate.
+- **Clean-room implementation:** Implemented independently in `kernels/qwen4_sm120.cu` (`q4_bf16_gemv_small_pair`, `q4_shared_gate_up_swiglu`, `q4_gdn_verify_8col`, `q4_pf_moe_group_sort`, `q4_ld_stream_u4`) and `crates/leansonic-core/src/qwen4_gpu.rs`.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
