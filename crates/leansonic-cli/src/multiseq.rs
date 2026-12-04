@@ -8,6 +8,88 @@ use std::time::Instant;
 
 use leansonic_core::inkling2_gpu::Inkling2GpuEngine;
 use leansonic_core::inkling2_mtp::{spec_copy_match, ContextCopyIndex, SuffixDrafter};
+use leansonic_core::qwen4_gpu::{is_qwen4_35b_dir, Qwen4GpuEngine};
+
+fn run_qwen4(
+    dir: &Path,
+    prompts: &[Vec<u32>],
+    gen: usize,
+    max_ctx: usize,
+    check: bool,
+) -> Result<(), String> {
+    let seqs = prompts.len();
+    if !(1..=4).contains(&seqs) {
+        return Err(format!("Qwen4 multiseq supports C in 1..=4, got {seqs}"));
+    }
+    let mut eng = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+    eng.init_slots(seqs)?;
+
+    // 1) Optional C=1 solo reference for 0-ULP parity check.
+    let mut alone: Vec<Vec<u32>> = Vec::new();
+    if check {
+        for p in prompts {
+            eng.reset()?;
+            let mut tok = eng.forward_prefill(p, true)?;
+            let mut out = vec![tok];
+            for _ in 1..gen {
+                tok = eng.forward_token(tok, true)?;
+                out.push(tok);
+            }
+            alone.push(out);
+        }
+    }
+
+    // 2) Prefill all C slots (Batched TC Prefill per slot), then run weight-sharing C-slot decode.
+    let mut cur: Vec<u32> = Vec::with_capacity(seqs);
+    let mut batched: Vec<Vec<u32>> = Vec::with_capacity(seqs);
+    let t_pf = Instant::now();
+    let total_pf_toks: usize = prompts.iter().map(|p| p.len()).sum();
+    for (s, p) in prompts.iter().enumerate() {
+        let tok = eng.prefill_slot(s, p)?;
+        cur.push(tok);
+        batched.push(vec![tok]);
+    }
+    let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+
+    let t0 = Instant::now();
+    for _ in 1..gen {
+        let next = eng.forward_batch_decode(&cur)?;
+        for s in 0..seqs {
+            cur[s] = next[s];
+            batched[s].push(next[s]);
+        }
+    }
+    let dec_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let total_dec_toks = seqs * (gen - 1);
+    let agg_tps = total_dec_toks as f64 / (dec_ms / 1e3);
+    let per_slot_tps = agg_tps / seqs as f64;
+    println!(
+        "[Qwen4 Multi-Slot C={seqs}] prefill: {total_pf_toks} tok in {pf_ms:.1} ms ({:.1} tok/s)",
+        total_pf_toks as f64 / (pf_ms / 1e3)
+    );
+    println!(
+        "[Qwen4 Multi-Slot C={seqs}] batched decode: {total_dec_toks} tok in {dec_ms:.1} ms ({agg_tps:.1} tok/s total, {per_slot_tps:.1} tok/s/slot)"
+    );
+
+    let mut ok = true;
+    for s in (0..seqs).filter(|_| check) {
+        let first = alone[s].iter().zip(&batched[s]).position(|(a, b)| a != b);
+        let h = batched[s].iter().fold(0xcbf29ce484222325u64, |h, &t| {
+            (h ^ t as u64).wrapping_mul(0x100000001b3)
+        });
+        println!(
+            "seq {s}: prompt {} tokens, alone vs C={seqs} batched first diff {first:?}, hash {h:016x}",
+            prompts[s].len()
+        );
+        ok &= first.is_none();
+    }
+    if ok {
+        println!("MULTISEQ CHECK PASS");
+        Ok(())
+    } else {
+        Err("MULTISEQ CHECK FAIL".into())
+    }
+}
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut dir = None;
@@ -18,14 +100,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut check = true;
     let mut spec = 0usize;
     let mut dspark = false;
+    let mut ctx_override: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned();
         match args[i].as_str() {
             "--weights" => dir = v,
             "--tokens" => tokens = v,
-            "--seqs" => seqs = v.and_then(|s| s.parse().ok()).ok_or("bad --seqs")?,
+            "--seqs" | "--slots" => seqs = v.and_then(|s| s.parse().ok()).ok_or("bad --seqs")?,
             "--gen" => gen = v.and_then(|s| s.parse().ok()).ok_or("bad --gen")?,
+            "--ctx" => ctx_override = Some(v.and_then(|s| s.parse().ok()).ok_or("bad --ctx")?),
             "--round" => round_rows = v.and_then(|s| s.parse().ok()).ok_or("bad --round")?,
             "--spec" => spec = v.and_then(|s| s.parse().ok()).ok_or("bad --spec")?,
             "--dspark" => {
@@ -56,12 +140,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let prompts: Vec<Vec<u32>> = (0..seqs)
         .map(|s| base[..base.len() - 3 * s].to_vec())
         .collect();
-    std::env::set_var("LEANSONIC_SEQS", seqs.to_string());
-    let max_ctx = std::env::var("LEANSONIC_CTX")
-        .ok()
-        .and_then(|s| s.parse().ok())
+    let max_ctx = ctx_override
+        .or_else(|| {
+            std::env::var("LEANSONIC_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
         .unwrap_or(8192)
         .max(base.len() + gen + 64);
+    if is_qwen4_35b_dir(Path::new(&dir)) {
+        return run_qwen4(Path::new(&dir), &prompts, gen, max_ctx, check);
+    }
+    std::env::set_var("LEANSONIC_SEQS", seqs.to_string());
     // `--dspark` loads the MTP drafter (per-sequence contexts) for `--spec K` rounds.
     let spec_k = if dspark { spec.max(1) } else { 0 };
     let mut eng =
