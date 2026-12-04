@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::cuda_ffi::{
-    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CudaContextHandle,
-    DeviceBuf, PinnedHostBuf,
+    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CapturedGraphExec,
+    CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::flist_quant::build_flist_gauss_i8_lut;
 use crate::safetensors::ShardedSafeTensors;
@@ -75,6 +75,7 @@ struct Q4Kernels {
     _module: CUmodule,
     embed_hc4: CUfunction,
     bf16_gemv: CUfunction,
+    bf16_gemv_small: CUfunction,
     q8_gemv: CUfunction,
     hc_norm4: CUfunction,
     hc_mix4: CUfunction,
@@ -119,6 +120,7 @@ impl Q4Kernels {
             _module: module,
             embed_hc4: load("q4_embed_hc4")?,
             bf16_gemv: load("q4_bf16_gemv")?,
+            bf16_gemv_small: load("q4_bf16_gemv_small")?,
             q8_gemv: load("q4_q8_gemv")?,
             hc_norm4: load("q4_hc_norm4")?,
             hc_mix4: load("q4_hc_mix4")?,
@@ -269,6 +271,12 @@ pub struct Qwen4GpuEngine {
     d_sh_gate: DeviceBuf,       // F32 [1]
     d_logits: DeviceBuf,        // F32 [248320]
     d_argmax: DeviceBuf,        // I32 [1]
+    d_step_meta: DeviceBuf,     // I32 [2]: [tok_id, pos] for CUDA Graph decode
+    h_ple_emb: PinnedHostBuf,   // Pinned host staging for PLE embedding [2048] f32
+    h_step_meta: PinnedHostBuf, // Pinned host staging for [tok_id, pos]
+    decode_graph_logits: Option<CapturedGraphExec>,
+    decode_graph_nologits: Option<CapturedGraphExec>,
+    graph_capture_failed: bool,
     // Runtime state
     zero_centered: i32,
     kv_int8: bool,
@@ -599,7 +607,7 @@ impl Qwen4GpuEngine {
                         &format!("{ap}.out_proj.weight"),
                         use_q8_dense,
                     )?,
-                    conv_state: DeviceBuf::alloc_zeroed(&ctx, 3 * 8192 * 4)?,
+                    conv_state: DeviceBuf::alloc_zeroed(&ctx, 4 * 8192 * 4)?,
                     ssm_state: DeviceBuf::alloc_zeroed(&ctx, 32 * 128 * 128 * 4)?,
                 });
             } else {
@@ -931,6 +939,12 @@ impl Qwen4GpuEngine {
             d_sh_gate: DeviceBuf::alloc_zeroed(&ctx, 4)?,
             d_logits: DeviceBuf::alloc_zeroed(&ctx, Q4_VOCAB * 4)?,
             d_argmax: DeviceBuf::alloc_zeroed(&ctx, 4)?,
+            d_step_meta: DeviceBuf::alloc_zeroed(&ctx, 8)?,
+            h_ple_emb: PinnedHostBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            h_step_meta: PinnedHostBuf::alloc_zeroed(&ctx, 8)?,
+            decode_graph_logits: None,
+            decode_graph_nologits: None,
+            graph_capture_failed: false,
             ctx,
             fns,
             sharded,
@@ -1043,13 +1057,17 @@ impl Qwen4GpuEngine {
             (&mut c as *mut i32).cast(),
             (&mut po as *mut i32).cast(),
         ];
-        self.launch(
-            self.fns.bf16_gemv,
-            (rows as u32).div_ceil(8),
-            1,
-            256,
-            &mut args,
-        )
+        if rows <= 512 && cols >= 2048 {
+            self.launch(self.fns.bf16_gemv_small, rows as u32, 1, 256, &mut args)
+        } else {
+            self.launch(
+                self.fns.bf16_gemv,
+                (rows as u32).div_ceil(8),
+                1,
+                256,
+                &mut args,
+            )
+        }
     }
 
     fn gemv_dense(
@@ -1192,10 +1210,12 @@ impl Qwen4GpuEngine {
             }
         }
         unsafe {
+            let dst = core::slice::from_raw_parts_mut(self.h_ple_emb.host_ptr as *mut f32, Q4_D);
+            dst.copy_from_slice(&emb_f32);
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                     self.d_ple_emb.ptr,
-                    emb_f32.as_ptr().cast(),
+                    self.h_ple_emb.host_ptr.cast(),
                     Q4_D * 4,
                     self.ctx.compute_stream,
                 ),
@@ -1204,31 +1224,23 @@ impl Qwen4GpuEngine {
         }
     }
 
-    /// Execute one full forward step for `tok`, returning the greedy next token ID.
-    pub fn forward_token(&mut self, tok: u32, compute_logits: bool) -> Result<u32, String> {
-        if self.pos >= self.max_ctx {
-            return Err(format!(
-                "ContextLimitReached: pos {} >= max_ctx {}",
-                self.pos, self.max_ctx
-            ));
-        }
-        self.upload_ple_embedding(tok)?;
+    /// Record all device kernels for one forward step (reading `[tok_id, pos]` from `d_step_meta`).
+    /// Safe for both direct execution and `CapturedGraphExec::capture`.
+    fn record_forward_token(&self, compute_logits: bool) -> Result<(), String> {
+        let mut meta = self.d_step_meta.ptr;
 
         // 1. Embed -> hc[4, 2048]
         {
             let mut emb = self.embed_tokens.dev_ptr();
-            let mut t = tok as i32;
             let mut out = self.d_hc.ptr;
             let mut args: [*mut c_void; 3] = [
                 (&mut emb as *mut CUdeviceptr).cast(),
-                (&mut t as *mut i32).cast(),
+                (&mut meta as *mut CUdeviceptr).cast(),
                 (&mut out as *mut CUdeviceptr).cast(),
             ];
             self.launch(self.fns.embed_hc4, (Q4_D / 256) as u32, 1, 256, &mut args)?;
         }
 
-        let cur_pos = self.pos as i32;
-        let seq_len = (self.pos + 1) as i32;
         let mut has_prev_branch = false;
 
         for l in 0..Q4_LAYERS {
@@ -1272,7 +1284,7 @@ impl Qwen4GpuEngine {
                 let mut nc = ple.norm_conv.ptr;
                 let mut cw = ple.conv_w.ptr;
                 let mut ch = ple.conv_hist4.ptr;
-                let mut si = cur_pos;
+                let mut sm = self.d_step_meta.ptr;
                 let mut zc = self.zero_centered;
                 let mut args: [*mut c_void; 10] = [
                     (&mut hc as *mut CUdeviceptr).cast(),
@@ -1283,7 +1295,7 @@ impl Qwen4GpuEngine {
                     (&mut nc as *mut CUdeviceptr).cast(),
                     (&mut cw as *mut CUdeviceptr).cast(),
                     (&mut ch as *mut CUdeviceptr).cast(),
-                    (&mut si as *mut i32).cast(),
+                    (&mut sm as *mut CUdeviceptr).cast(),
                     (&mut zc as *mut i32).cast(),
                 ];
                 self.launch(self.fns.ple_gate_conv, 4, 1, 256, &mut args)?;
@@ -1340,7 +1352,7 @@ impl Qwen4GpuEngine {
                     let mut cs = conv_state.ptr;
                     let mut ss = ssm_state.ptr;
                     let mut out = self.d_attn_out.ptr;
-                    let mut cp = cur_pos;
+                    let mut sm = self.d_step_meta.ptr;
                     let mut args: [*mut c_void; 12] = [
                         (&mut qkv as *mut CUdeviceptr).cast(),
                         (&mut z as *mut CUdeviceptr).cast(),
@@ -1353,9 +1365,9 @@ impl Qwen4GpuEngine {
                         (&mut cs as *mut CUdeviceptr).cast(),
                         (&mut ss as *mut CUdeviceptr).cast(),
                         (&mut out as *mut CUdeviceptr).cast(),
-                        (&mut cp as *mut i32).cast(),
+                        (&mut sm as *mut CUdeviceptr).cast(),
                     ];
-                    self.launch(self.fns.gdn_decode_step, 32, 1, 128, &mut args)?;
+                    self.launch(self.fns.gdn_decode_step, 32, 1, 256, &mut args)?;
                     self.gemv_dense(
                         out_proj,
                         self.d_attn_out.ptr,
@@ -1392,7 +1404,7 @@ impl Qwen4GpuEngine {
                     let mut vc = v_cache.ptr;
                     let mut ks = k_scales.as_ref().map(|b| b.ptr).unwrap_or(0);
                     let mut vs = v_scales.as_ref().map(|b| b.ptr).unwrap_or(0);
-                    let mut p = cur_pos;
+                    let mut sm = self.d_step_meta.ptr;
                     let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
                     let mut zc = self.zero_centered;
                     let mut args: [*mut c_void; 15] = [
@@ -1408,12 +1420,11 @@ impl Qwen4GpuEngine {
                         (&mut vc as *mut CUdeviceptr).cast(),
                         (&mut ks as *mut CUdeviceptr).cast(),
                         (&mut vs as *mut CUdeviceptr).cast(),
-                        (&mut p as *mut i32).cast(),
+                        (&mut sm as *mut CUdeviceptr).cast(),
                         (&mut ki8 as *mut i32).cast(),
                         (&mut zc as *mut i32).cast(),
                     ];
                     self.launch(self.fns.qsa_norm_rope_kv_write, 18, 1, 256, &mut args)?;
-                    let mut sl = seq_len;
                     let mut out = self.d_attn_out.ptr;
                     let mut a2: [*mut c_void; 9] = [
                         (&mut qo as *mut CUdeviceptr).cast(),
@@ -1423,7 +1434,7 @@ impl Qwen4GpuEngine {
                         (&mut ks as *mut CUdeviceptr).cast(),
                         (&mut vs as *mut CUdeviceptr).cast(),
                         (&mut out as *mut CUdeviceptr).cast(),
-                        (&mut sl as *mut i32).cast(),
+                        (&mut sm as *mut CUdeviceptr).cast(),
                         (&mut ki8 as *mut i32).cast(),
                     ];
                     self.launch(self.fns.qsa_attn_decode, 16, 1, 256, &mut a2)?;
@@ -1733,10 +1744,8 @@ impl Qwen4GpuEngine {
         // Final HC fold + mix -> d_x[2048]
         self.run_hc_norm(&self.final_hc, self.d_branch.ptr, self.d_hc_inj.ptr)?;
         self.run_hc_mix(&self.final_hc)?;
-        self.pos += 1;
-
         if !compute_logits {
-            return Ok(0);
+            return Ok(());
         }
 
         // LM head [248320, 2048] -> logits[248320] + argmax
@@ -1757,6 +1766,75 @@ impl Qwen4GpuEngine {
             ];
             self.launch(self.fns.argmax_vocab, 1, 1, 256, &mut args)?;
         }
+        Ok(())
+    }
+
+    /// Execute one full forward step for `tok` via CUDA Graph replay, returning the greedy next token ID.
+    pub fn forward_token(&mut self, tok: u32, compute_logits: bool) -> Result<u32, String> {
+        if self.pos >= self.max_ctx {
+            return Err(format!(
+                "ContextLimitReached: pos {} >= max_ctx {}",
+                self.pos, self.max_ctx
+            ));
+        }
+        self.upload_ple_embedding(tok)?;
+        unsafe {
+            let meta = core::slice::from_raw_parts_mut(self.h_step_meta.host_ptr as *mut i32, 2);
+            meta[0] = tok as i32;
+            meta[1] = self.pos as i32;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.d_step_meta.ptr,
+                    self.h_step_meta.host_ptr.cast(),
+                    8,
+                    self.ctx.compute_stream,
+                ),
+                "cuMemcpyHtoDAsync(step_meta)",
+            )?;
+        }
+
+        let need_capture = !self.graph_capture_failed
+            && if compute_logits {
+                self.decode_graph_logits.is_none()
+            } else {
+                self.decode_graph_nologits.is_none()
+            };
+        if need_capture {
+            self.ctx.sync_compute()?;
+            match CapturedGraphExec::capture(&self.ctx, |_| {
+                self.record_forward_token(compute_logits)
+            }) {
+                Ok(graph) => {
+                    if compute_logits {
+                        self.decode_graph_logits = Some(graph);
+                    } else {
+                        self.decode_graph_nologits = Some(graph);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[Qwen4GpuEngine] CUDA Graph capture disabled ({e})");
+                    self.graph_capture_failed = true;
+                }
+            }
+        }
+        if compute_logits {
+            if let Some(graph) = &self.decode_graph_logits {
+                graph.replay()?;
+            } else {
+                self.record_forward_token(true)?;
+            }
+        } else if let Some(graph) = &self.decode_graph_nologits {
+            graph.replay()?;
+        } else {
+            self.record_forward_token(false)?;
+        }
+
+        self.pos += 1;
+        if !compute_logits {
+            self.ctx.sync_compute()?;
+            return Ok(0);
+        }
+
         let mut next_tok = 0i32;
         self.ctx.sync_compute()?;
         unsafe {
