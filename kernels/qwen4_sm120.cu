@@ -50,6 +50,21 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
     return __int_as_float(static_cast<int>(static_cast<uint32_t>(b) << 16));
 }
 
+// Exact IEEE FP8 E4M3FN (1 sign, 4 exp bias 7, 3 mantissa) -> f32 (handles normals & subnormals).
+__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
+    const uint32_t sign = (static_cast<uint32_t>(b) & 0x80u) << 24;
+    const uint32_t exp  = (static_cast<uint32_t>(b) >> 3) & 0x0Fu;
+    const uint32_t man  = static_cast<uint32_t>(b) & 0x07u;
+    if (exp == 0u) {
+        if (man == 0u) return __int_as_float(static_cast<int>(sign));
+        // Subnormal: (-1)^s * 2^(-6) * (man / 8) = (-1)^s * man * 2^(-9)
+        const float mag = static_cast<float>(man) * (1.0f / 512.0f);
+        return (sign != 0u) ? -mag : mag;
+    }
+    const uint32_t f_bits = sign | ((exp + 120u) << 23) | (man << 20);
+    return __int_as_float(static_cast<int>(f_bits));
+}
+
 __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + __expf(-x));
 }
@@ -898,5 +913,144 @@ extern "C" __global__ void q4_argmax_vocab(
             if (sv[i] > bv || (sv[i] == bv && si[i] < bi)) { bv = sv[i]; bi = si[i]; }
         }
         out_id[0] = bi;
+    }
+}
+
+// 14. On-the-fly Q8 Symmetric Per-Row GEMV (16 GB Zero-Spill Dense Mode, `-2.14 GiB` VRAM).
+// Grid: `(ceil(rows / 8), 1)`, Block: `256` (8 warps = 8 output rows/CTA).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_q8_gemv(
+    const int8_t* __restrict__ w_i8,
+    const float* __restrict__ row_scales,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int rows,
+    int cols,
+    int post_op) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= rows) return;
+
+    const uint2* w2 = reinterpret_cast<const uint2*>(w_i8 + static_cast<size_t>(r) * cols);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const int n8 = cols >> 3;
+    float acc = 0.0f;
+    for (int i = lane; i < n8; i += 32) {
+        const uint2 wv = w2[i];
+        const float4 xv0 = x4[i * 2 + 0];
+        const float4 xv1 = x4[i * 2 + 1];
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((wv.x >>  0) & 0xFFu)), xv0.x, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((wv.x >>  8) & 0xFFu)), xv0.y, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((wv.x >> 16) & 0xFFu)), xv0.z, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((wv.x >> 24) & 0xFFu)), xv0.w, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((wv.y >>  0) & 0xFFu)), xv1.x, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((wv.y >>  8) & 0xFFu)), xv1.y, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((wv.y >> 16) & 0xFFu)), xv1.z, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((wv.y >> 24) & 0xFFu)), xv1.w, acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        acc *= row_scales[r];
+        if (post_op == 1) acc = silu_f32(acc * 0.25f);
+        else if (post_op == 2) acc = sigmoid_f32(acc);
+        y[r] = acc;
+    }
+}
+
+// 15a. Official FP8 E4M3 (`128x128` block `weight_scale_inv`) Top-8 MoE Up+Gate+SwiGLU.
+// `gate_up_fp8`: `[256, 1024, 2048]` U8 (E4M3), `gate_up_sc`: `[256, 8, 16]` F32.
+// Grid: `(64, 8)`, Block: `256` (8 warps = 8 rows/CTA).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_fp8_up_swiglu(
+    const uint8_t* __restrict__ gate_up_fp8,
+    const float* __restrict__ gate_up_sc,
+    const float* __restrict__ x_2048,
+    const int* __restrict__ top8_ids,
+    float* __restrict__ mid_8x512) {
+    const int k = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= kQ4MoeFf) return;
+    const int exp = top8_ids[k];
+
+    const size_t base = static_cast<size_t>(exp) * (2 * kQ4MoeFf) * kQ4D;
+    const uint2* wg2 = reinterpret_cast<const uint2*>(gate_up_fp8 + base + static_cast<size_t>(r) * kQ4D);
+    const uint2* wu2 = reinterpret_cast<const uint2*>(gate_up_fp8 + base + static_cast<size_t>(kQ4MoeFf + r) * kQ4D);
+    const float* sc_g = gate_up_sc + (static_cast<size_t>(exp) * 8u + (r >> 7)) * 16u;
+    const float* sc_u = gate_up_sc + (static_cast<size_t>(exp) * 8u + 4u + (r >> 7)) * 16u;
+    const float4* x4 = reinterpret_cast<const float4*>(x_2048);
+
+    float ag = 0.0f, au = 0.0f;
+    for (int i = lane; i < (kQ4D >> 3); i += 32) {
+        const int cb = i >> 4; // 16 * 8 = 128 cols per FP8 block
+        const float sg = sc_g[cb];
+        const float su = sc_u[cb];
+        const uint2 g = wg2[i], u = wu2[i];
+        const float4 x0 = x4[i * 2 + 0], x1 = x4[i * 2 + 1];
+        float pg = 0.0f, pu = 0.0f;
+        pg = fmaf(fp8_e4m3_to_f32((g.x >>  0) & 0xFFu), x0.x, pg); pu = fmaf(fp8_e4m3_to_f32((u.x >>  0) & 0xFFu), x0.x, pu);
+        pg = fmaf(fp8_e4m3_to_f32((g.x >>  8) & 0xFFu), x0.y, pg); pu = fmaf(fp8_e4m3_to_f32((u.x >>  8) & 0xFFu), x0.y, pu);
+        pg = fmaf(fp8_e4m3_to_f32((g.x >> 16) & 0xFFu), x0.z, pg); pu = fmaf(fp8_e4m3_to_f32((u.x >> 16) & 0xFFu), x0.z, pu);
+        pg = fmaf(fp8_e4m3_to_f32((g.x >> 24) & 0xFFu), x0.w, pg); pu = fmaf(fp8_e4m3_to_f32((u.x >> 24) & 0xFFu), x0.w, pu);
+        pg = fmaf(fp8_e4m3_to_f32((g.y >>  0) & 0xFFu), x1.x, pg); pu = fmaf(fp8_e4m3_to_f32((u.y >>  0) & 0xFFu), x1.x, pu);
+        pg = fmaf(fp8_e4m3_to_f32((g.y >>  8) & 0xFFu), x1.y, pg); pu = fmaf(fp8_e4m3_to_f32((u.y >>  8) & 0xFFu), x1.y, pu);
+        pg = fmaf(fp8_e4m3_to_f32((g.y >> 16) & 0xFFu), x1.z, pg); pu = fmaf(fp8_e4m3_to_f32((u.y >> 16) & 0xFFu), x1.z, pu);
+        pg = fmaf(fp8_e4m3_to_f32((g.y >> 24) & 0xFFu), x1.w, pg); pu = fmaf(fp8_e4m3_to_f32((u.y >> 24) & 0xFFu), x1.w, pu);
+        ag = fmaf(pg, sg, ag);
+        au = fmaf(pu, su, au);
+    }
+    ag = warp_sum(ag);
+    au = warp_sum(au);
+    if (lane == 0) {
+        mid_8x512[k * kQ4MoeFf + r] = silu_f32(ag) * au;
+    }
+}
+
+// 15b. Official FP8 E4M3 (`128x128` block `weight_scale_inv`) Top-8 MoE Down + Weighted Reduce + Shared.
+// `down_fp8`: `[256, 2048, 512]` U8 (E4M3), `down_sc`: `[256, 16, 4]` F32.
+// Grid: `(256, 1)`, Block: `256` (8 warps = 8 rows/CTA).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_fp8_down_reduce(
+    const uint8_t* __restrict__ down_fp8,
+    const float* __restrict__ down_sc,
+    const float* __restrict__ mid_8x512,
+    const int* __restrict__ top8_ids,
+    const float* __restrict__ top8_weights,
+    const float* __restrict__ shared_out_2048,
+    const float* __restrict__ shared_gate_1,
+    float* __restrict__ out_2048) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= kQ4D) return;
+
+    float total = 0.0f;
+    for (int k = 0; k < kQ4TopK; ++k) {
+        const int exp = top8_ids[k];
+        const uint2* w2 = reinterpret_cast<const uint2*>(
+            down_fp8 + (static_cast<size_t>(exp) * kQ4D + r) * kQ4MoeFf);
+        const float* sc = down_sc + (static_cast<size_t>(exp) * 16u + (r >> 7)) * 4u;
+        const float4* x4 = reinterpret_cast<const float4*>(mid_8x512 + k * kQ4MoeFf);
+        float acc = 0.0f;
+        for (int i = lane; i < (kQ4MoeFf >> 3); i += 32) {
+            const float s = sc[i >> 4];
+            const uint2 wv = w2[i];
+            const float4 x0 = x4[i * 2 + 0], x1 = x4[i * 2 + 1];
+            float p = 0.0f;
+            p = fmaf(fp8_e4m3_to_f32((wv.x >>  0) & 0xFFu), x0.x, p);
+            p = fmaf(fp8_e4m3_to_f32((wv.x >>  8) & 0xFFu), x0.y, p);
+            p = fmaf(fp8_e4m3_to_f32((wv.x >> 16) & 0xFFu), x0.z, p);
+            p = fmaf(fp8_e4m3_to_f32((wv.x >> 24) & 0xFFu), x0.w, p);
+            p = fmaf(fp8_e4m3_to_f32((wv.y >>  0) & 0xFFu), x1.x, p);
+            p = fmaf(fp8_e4m3_to_f32((wv.y >>  8) & 0xFFu), x1.y, p);
+            p = fmaf(fp8_e4m3_to_f32((wv.y >> 16) & 0xFFu), x1.z, p);
+            p = fmaf(fp8_e4m3_to_f32((wv.y >> 24) & 0xFFu), x1.w, p);
+            acc = fmaf(p, s, acc);
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) total = fmaf(top8_weights[k], acc, total);
+    }
+    if (lane == 0) {
+        const float sg = sigmoid_f32(shared_gate_1[0]);
+        out_2048[r] = fmaf(sg, shared_out_2048[r], total);
     }
 }
