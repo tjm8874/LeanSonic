@@ -5787,7 +5787,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void q38_apply_bitset_mask_f32(
     if (idx < vocab_size) {
         const uint32_t word = __ldg(allow_bitset + (idx >> 5));
         if (((word >> (idx & 31)) & 1u) == 0u) {
-            logits[idx] = -INFINITY;
+            logits[idx] = -__int_as_float(0x7f800000);
         }
     }
     pdl_trigger();

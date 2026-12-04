@@ -1,0 +1,570 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use super::*;
+
+#[test]
+fn equivalent_json_encodings_preserve_the_prompt() {
+    for (json, expected) in [
+        (
+            r#"{"messages":[{"role":"user","content":"𠮷野家🍵"}]}"#,
+            "𠮷野家🍵",
+        ),
+        (
+            r#"{"messages":[{"role":"user","content":"\ud842\udfb7\u91ce\u5bb6\ud83c\udf75"}]}"#,
+            "𠮷野家🍵",
+        ),
+        (
+            r#"{"prompt":"\ud842\udfb7\u91ce\u5bb6\ud83c\udf75"}"#,
+            "𠮷野家🍵",
+        ),
+        (r#"{"prompt":"\b\f"}"#, "\u{8}\u{c}"),
+    ] {
+        assert_eq!(
+            parse_openai_generation_request(json, "inkling-2-mini")
+                .unwrap()
+                .prompt,
+            expected
+        );
+    }
+}
+
+#[test]
+fn enable_thinking_false_normalizes_effort_to_none() {
+    let req1 = parse_openai_generation_request(
+        r#"{"messages":[{"role":"user","content":"hi"}],"enable_thinking":false}"#,
+        "inkling-2-mini",
+    )
+    .unwrap();
+    assert_eq!(req1.reasoning_effort.as_deref(), Some("none"));
+
+    let req2 = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}}"#,
+            "qwen3.8-flash-next",
+        )
+        .unwrap();
+    assert_eq!(req2.reasoning_effort.as_deref(), Some("none"));
+
+    let req3 = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","enable_thinking":false}"#,
+            "inkling-2-mini",
+        )
+        .unwrap();
+    assert_eq!(req3.reasoning_effort.as_deref(), Some("none"));
+}
+
+#[test]
+fn sse_protocol_guard_enforces_lean_automaton_laws() {
+    let mut g = SseProtocolGuard::new();
+    assert!(g.transition(SseFrameKind::ContentDelta).is_err());
+    assert!(g.transition(SseFrameKind::RoleHeader).is_ok());
+    assert!(g.transition(SseFrameKind::ContentDelta).is_ok());
+    assert!(g
+        .transition(SseFrameKind::FinishChunk(FinishReason::Length))
+        .is_ok());
+    assert!(!g.is_terminated());
+    assert!(g.transition(SseFrameKind::DoneSentinel).is_ok());
+    assert!(g.is_terminated());
+    // Extra frame after [DONE] must be rejected (`sse_frame_after_done_is_rejected`)
+    assert!(g.transition(SseFrameKind::ContentDelta).is_err());
+}
+
+#[test]
+fn reasoning_budget_and_tool_choice_none_invariants() {
+    // Issue #348 Track 1: `spec = 0` (batch=1) and `spec = 4` (batch=4) stop at exact budget=5!
+    let mut g_solo = ReasoningBudgetGuard::new(Some(5));
+    let mut solo_total = 0;
+    let mut solo_closed = false;
+    while !solo_closed {
+        let (take, close) = g_solo.accept_thinking_batch(1);
+        solo_total += take;
+        solo_closed = close;
+    }
+    assert_eq!(solo_total, 5);
+    assert!(g_solo.is_closed());
+
+    let mut g_spec = ReasoningBudgetGuard::new(Some(5));
+    let (t1, c1) = g_spec.accept_thinking_batch(4);
+    assert_eq!((t1, c1), (4, false));
+    let (t2, c2) = g_spec.accept_thinking_batch(4);
+    assert_eq!((t2, c2), (1, true));
+    assert_eq!(g_spec.emitted_thinking_tokens(), solo_total);
+
+    // Issue #348 Track 2: `tool_choice: "none"` parses cleanly & masks opener logits to -inf
+    let req = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"call tool?"}],"tool_choice":"none","reasoning_budget_tokens":64}"#,
+            "inkling-2-mini",
+        )
+        .unwrap();
+    assert_eq!(req.tool_choice, Some(ToolChoice::None));
+    assert_eq!(req.reasoning_budget_tokens, Some(64));
+
+    let mut logits = [1.0_f32, 9.5, 2.0, 8.0];
+    mask_logits_for_tool_choice_none(&mut logits, req.tool_choice.as_ref(), &[1, 3]);
+    assert!(logits[1].is_infinite() && logits[1].is_sign_negative());
+    assert!(logits[3].is_infinite() && logits[3].is_sign_negative());
+    assert_eq!(logits[2], 2.0);
+}
+
+#[test]
+fn tool_choice_required_and_named_function_strict_parse_and_token_id_masking() {
+    // 1. String `tool_choice: "required"` parses and masks all non-opener token IDs to -inf
+    let req_req = parse_openai_generation_request(
+        r#"{"messages":[{"role":"user","content":"get weather"}],"tool_choice":"required"}"#,
+        "inkling-2-mini",
+    )
+    .unwrap();
+    assert_eq!(req_req.tool_choice, Some(ToolChoice::Required));
+
+    // Control-token safe: opener ID 200_005 (e.g. <|content_invoke_tool_json|>) has empty bytes
+    // in text decoding, yet token-ID masking enforces it cleanly without regexes (basalt#1210).
+    let mut enforcer = ToolChoiceEnforcer::new(
+        req_req.tool_choice.clone(),
+        vec![5, 7],
+        true,
+        Some(2), // think_close
+        vec![],
+    );
+    // While thinking is active, non-opener tokens are NOT masked (reasoning preserved).
+    let mut logits_think = [3.0_f32, 4.0, 9.0, 1.0, 2.0, 0.5, 0.1, 0.2];
+    enforcer.apply_logits_mask(&mut logits_think);
+    assert_eq!(logits_think[2], 9.0);
+    assert!(!enforcer.is_satisfied());
+    enforcer.observe_token(2); // </think> emitted
+
+    // Immediately after thinking closes, every token except {5, 7} MUST be -inf!
+    let mut logits_entry = [10.0_f32, 8.0, 7.0, 6.0, 5.0, 1.2, 4.0, 2.5];
+    enforcer.apply_logits_mask(&mut logits_entry);
+    for (tid, &v) in logits_entry.iter().enumerate() {
+        if tid == 5 || tid == 7 {
+            assert!(v.is_finite(), "opener {tid} must remain finite");
+        } else {
+            assert!(
+                v.is_infinite() && v.is_sign_negative(),
+                "non-opener {tid} must be -inf, got {v}"
+            );
+        }
+    }
+    let argmax = logits_entry
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0;
+    assert_eq!(argmax, 7);
+    enforcer.observe_token(7);
+    assert!(enforcer.is_satisfied());
+
+    // 2. Object `tool_choice: {"type":"function","function":{"name":"read_file"}}`
+    let req_named = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"open Cargo.toml"}],"tool_choice":{"type":"function","function":{"name":"read_file"}}}"#,
+            "qwen3.8-flash-next",
+        )
+        .unwrap();
+    assert_eq!(
+        req_named.tool_choice,
+        Some(ToolChoice::NamedFunction("read_file".to_string()))
+    );
+
+    // Forced Prefix Decoding: opener=4, name tokens=[1, 3] with enable_thinking=false
+    let mut named_enf = ToolChoiceEnforcer::new(
+        req_named.tool_choice.clone(),
+        vec![4],
+        false,
+        None,
+        vec![4, 1, 3],
+    );
+    for expected_tid in [4usize, 1, 3] {
+        let mut l = [5.0_f32; 8];
+        l[expected_tid] = -0.25; // even if lowest raw logit, forced prefix MUST win
+        named_enf.apply_logits_mask(&mut l);
+        let picked = l
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(picked, expected_tid);
+        named_enf.observe_token(picked);
+    }
+    assert!(named_enf.is_satisfied());
+    // After prefix completes, logits are completely untouched (free argument generation)
+    let mut l_free = [1.0_f32, 2.0, 3.0, 4.0];
+    let orig = l_free;
+    named_enf.apply_logits_mask(&mut l_free);
+    assert_eq!(l_free, orig);
+
+    // 3. `Auto` and `None` (absent) are 0-ULP bit-identical no-ops
+    let mut l_auto = [1.25_f32, -0.5, 3.75, 0.0];
+    let bits_before: Vec<u32> = l_auto.iter().map(|x| x.to_bits()).collect();
+    let auto_enf = ToolChoiceEnforcer::new(Some(ToolChoice::Auto), vec![1], false, None, vec![]);
+    auto_enf.apply_logits_mask(&mut l_auto);
+    let bits_after: Vec<u32> = l_auto.iter().map(|x| x.to_bits()).collect();
+    assert_eq!(bits_before, bits_after);
+
+    // 4. Strict validation rejects invalid strings or malformed function objects
+    assert!(parse_openai_generation_request(
+        r#"{"messages":[{"role":"user","content":"hi"}],"tool_choice":"bogus"}"#,
+        "inkling-2-mini"
+    )
+    .is_err());
+    assert!(parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"function","function":{"name":""}}}"#,
+            "inkling-2-mini"
+        )
+        .is_err());
+    assert!(parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"unknown","function":{"name":"foo"}}}"#,
+            "inkling-2-mini"
+        )
+        .is_err());
+}
+
+#[test]
+fn multiturn_chat_template_prefix_byte_invariance_inkling2_and_qwen38() {
+    let turns = [
+        ChatTurn {
+            role: "user",
+            content: "List files in crates/leansonic-core/src",
+        },
+        ChatTurn {
+            role: "assistant",
+            content: "Calling list_dir on crates/leansonic-core/src.",
+        },
+        ChatTurn {
+            role: "tool",
+            content: r#"{"files":["serving.rs","inkling2_gpu.rs"]}"#,
+        },
+        ChatTurn {
+            role: "user",
+            content: "Now summarize serving.rs.",
+        },
+    ];
+    let tools_spec = r#"[{"type":"function","function":{"name":"list_dir"}}]"#;
+
+    for enable_thinking in [false, true] {
+        for tools_json in [None, Some(tools_spec)] {
+            // Inkling-2-Mini: render(turns[..k]) is a strict byte prefix of render(turns[..k+1])
+            let mut prev_ink =
+                render_inkling2_multiturn_bytes(&turns[..1], enable_thinking, tools_json);
+            for k in 2..=turns.len() {
+                let cur = render_inkling2_multiturn_bytes(&turns[..k], enable_thinking, tools_json);
+                assert!(
+                        cur.len() > prev_ink.len() && cur.starts_with(&prev_ink),
+                        "Inkling-2-Mini prefix byte invariance violated at turn k={k} (thinking={enable_thinking}, tools={})",
+                        tools_json.is_some()
+                    );
+                prev_ink = cur;
+            }
+
+            // Qwen3.8-Flash-Next: render(turns[..k]) is a strict byte prefix of render(turns[..k+1])
+            let mut prev_q38 =
+                render_qwen38_multiturn_bytes(&turns[..1], enable_thinking, tools_json);
+            for k in 2..=turns.len() {
+                let cur = render_qwen38_multiturn_bytes(&turns[..k], enable_thinking, tools_json);
+                assert!(
+                        cur.len() > prev_q38.len() && cur.starts_with(&prev_q38),
+                        "Qwen3.8 prefix byte invariance violated at turn k={k} (thinking={enable_thinking}, tools={})",
+                        tools_json.is_some()
+                    );
+                prev_q38 = cur;
+            }
+        }
+    }
+
+    // Negative guard (TensorFold#6179): stripping `tools` between turns MUST break prefix invariance
+    let with_tools = render_qwen38_multiturn_bytes(&turns[..1], true, Some(tools_spec));
+    let stripped_tools = render_qwen38_multiturn_bytes(&turns[..2], true, None);
+    assert!(
+        !stripped_tools.starts_with(&with_tools),
+        "stripping tools mid-conversation breaks prefix invariance and invalidates StickySlotTable"
+    );
+}
+
+#[test]
+fn enable_thinking_false_suppresses_think_open_tokens_even_with_tools() {
+    // Issue #450 (tessera#1774): `enable_thinking: false` + `tools` must mask
+    // `<|content_thinking|>` (Inkling-2-Mini) and `<think>` (Qwen3.8) to `-inf`
+    // across all `tool_choice` modes without contradicting tool-call openers.
+    let req_off = parse_openai_generation_request(
+            r#"{"messages":[{"role":"user","content":"check status"}],"enable_thinking":false,"tools":[{"type":"function","function":{"name":"ping"}}],"tool_choice":"auto"}"#,
+            "inkling-2-mini",
+        )
+        .unwrap();
+    assert!(req_off.thinking_disabled());
+
+    const THINK_OPEN: usize = 3; // stands for TOK_CONTENT_THINKING / QWEN_TOK_THINK_OPEN
+    const TOOL_OPEN: usize = 5;
+
+    for tc in [
+        None,
+        Some(ToolChoice::Auto),
+        Some(ToolChoice::None),
+        Some(ToolChoice::Required),
+        Some(ToolChoice::NamedFunction("ping".to_string())),
+    ] {
+        let enf =
+            ToolChoiceEnforcer::new(tc.clone(), vec![TOOL_OPEN], false, None, vec![TOOL_OPEN, 6])
+                .with_thinking_guard(true, vec![THINK_OPEN]);
+
+        let mut logits = [1.0_f32, 2.0, 3.0, 99.0, 4.0, 5.0, 1.5, 0.5];
+        enf.apply_logits_mask(&mut logits);
+        assert!(
+            logits[THINK_OPEN].is_infinite() && logits[THINK_OPEN].is_sign_negative(),
+            "think_open must be -inf under enable_thinking=false for tool_choice={tc:?}"
+        );
+        let argmax = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_ne!(argmax, THINK_OPEN);
+        if matches!(
+            tc,
+            Some(ToolChoice::Required) | Some(ToolChoice::NamedFunction(_))
+        ) {
+            assert_eq!(argmax, TOOL_OPEN);
+        }
+    }
+
+    // `enable_thinking: true` (default) MUST be a 0-ULP bit-identical no-op!
+    let req_on = parse_openai_generation_request(
+        r#"{"messages":[{"role":"user","content":"check status"}],"enable_thinking":true}"#,
+        "inkling-2-mini",
+    )
+    .unwrap();
+    assert!(!req_on.thinking_disabled());
+    let mut logits_on = [1.0_f32, 2.0, 3.0, 99.0, 4.0];
+    let bits_before: Vec<u32> = logits_on.iter().map(|x| x.to_bits()).collect();
+    mask_logits_for_thinking_disabled(&mut logits_on, true, &[THINK_OPEN]);
+    let bits_after: Vec<u32> = logits_on.iter().map(|x| x.to_bits()).collect();
+    assert_eq!(bits_before, bits_after);
+}
+
+#[test]
+fn single_prompt_minus_p_and_openai_serve_http_sse_are_0ulp_identical() {
+    let prompt_text = "Explain Looped MoE on Blackwell sm_120";
+    let solo_out = run_single_prompt(
+        &GenerationRequest {
+            model: "inkling-2-mini".to_string(),
+            prompt: prompt_text.to_string(),
+            max_tokens: 6,
+            stream: false,
+            reasoning_effort: None,
+            include_usage: false,
+            continuous_usage_stats: false,
+            reasoning_budget_tokens: None,
+            tool_choice: None,
+            response_format: None,
+        },
+        |_, _| {},
+    );
+    assert_eq!(solo_out.token_ids.len(), 6);
+    assert_eq!(
+        solo_out.usage.total_tokens,
+        solo_out.usage.prompt_tokens + solo_out.usage.completion_tokens
+    );
+
+    // Also verify Slot 37 produces bit-identical (`0-ULP`) logits & tokens to `-p` Slot 0!
+    let slot37_out = execute_generation_on_slot(
+        &GenerationRequest {
+            model: "inkling-2-mini".to_string(),
+            prompt: prompt_text.to_string(),
+            max_tokens: 6,
+            stream: false,
+            reasoning_effort: None,
+            include_usage: false,
+            continuous_usage_stats: false,
+            reasoning_budget_tokens: None,
+            tool_choice: None,
+            response_format: None,
+        },
+        37,
+        |_, _| {},
+    );
+    assert_eq!(solo_out.text, slot37_out.text);
+    assert_eq!(solo_out.step_logit_bits, slot37_out.step_logit_bits);
+
+    // Spin up live ephemeral HTTP server on `127.0.0.1:0` and test real HTTP + SSE!
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_bg = Arc::clone(&shutdown);
+    let server_handle = thread::spawn(move || {
+        let _ = serve_openai_http_with_listener(listener, "inkling-2-mini".into(), shutdown_bg);
+    });
+
+    // 1. Non-streaming `POST /v1/chat/completions`
+    let json_body = format!(
+            "{{\"model\":\"inkling-2-mini\",\"messages\":[{{\"role\":\"user\",\"content\":\"{prompt_text}\"}}],\"max_tokens\":6,\"stream\":false}}"
+        );
+    let raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json_body}",
+            json_body.len()
+        );
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client.write_all(raw_req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
+    let (_, resp_body) = resp.split_once("\r\n\r\n").unwrap();
+    let content = extract_json_string(resp_body, "content").unwrap();
+    assert_eq!(
+        content, solo_out.text,
+        "`-p` and `serve` output text must match!"
+    );
+
+    // 2. Streaming SSE `POST /v1/chat/completions` (`"stream": true`)
+    let sse_body = format!(
+            "{{\"model\":\"inkling-2-mini\",\"messages\":[{{\"role\":\"user\",\"content\":\"{prompt_text}\"}}],\"max_tokens\":6,\"stream\":true}}"
+        );
+    let sse_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sse_body}",
+            sse_body.len()
+        );
+    let mut sse_client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sse_client.write_all(sse_req.as_bytes()).unwrap();
+    let mut sse_resp = String::new();
+    sse_client.read_to_string(&mut sse_resp).unwrap();
+    assert!(sse_resp.contains("Content-Type: text/event-stream"));
+    assert!(sse_resp.contains("\"finish_reason\":\"length\""));
+    assert!(sse_resp.ends_with("data: [DONE]\n\n"));
+
+    // 2b. Streaming SSE with `stream_options: {"include_usage": true, "continuous_usage_stats": true}` (#352)
+    let sse_usage_body = format!(
+            "{{\"model\":\"inkling-2-mini\",\"messages\":[{{\"role\":\"user\",\"content\":\"{prompt_text}\"}}],\"max_tokens\":6,\"stream\":true,\"stream_options\":{{\"include_usage\":true,\"continuous_usage_stats\":true}}}}"
+        );
+    let sse_usage_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sse_usage_body}",
+            sse_usage_body.len()
+        );
+    let mut sse_u_client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sse_u_client.write_all(sse_usage_req.as_bytes()).unwrap();
+    let mut sse_u_resp = String::new();
+    sse_u_client.read_to_string(&mut sse_u_resp).unwrap();
+    assert!(sse_u_resp.contains("\"choices\":[],\"usage\":{"));
+    assert!(sse_u_resp.contains(&format!(
+        "\"completion_tokens\":{}",
+        solo_out.usage.completion_tokens
+    )));
+    assert!(sse_u_resp.ends_with("data: [DONE]\n\n"));
+
+    // Reconstruct streamed SSE `content` deltas and assert exact match with `-p`!
+    let mut streamed_text = String::new();
+    for line in sse_resp.lines() {
+        if let Some(json_line) = line.strip_prefix("data: ") {
+            if json_line != "[DONE]" {
+                if let Some(piece) = extract_json_string(json_line, "content") {
+                    streamed_text.push_str(&piece);
+                }
+            }
+        }
+    }
+    assert_eq!(streamed_text, solo_out.text);
+
+    // 3. Malformed `Content-Length` must return `400 Bad Request` (Issue #15)
+    {
+        let bad_cl_req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: not-a-number\r\n\r\n{{}}"
+            );
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.write_all(bad_cl_req.as_bytes()).unwrap();
+        let mut r = String::new();
+        c.read_to_string(&mut r).unwrap();
+        assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "got: {r}");
+    }
+
+    // 4. Cooperative VRAM resize endpoint `GET/POST /v1/vram` (Issue #391)
+    {
+        let body = r#"{"reserve_mib": 1024}"#;
+        let req = format!(
+            "POST /v1/vram HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.write_all(req.as_bytes()).unwrap();
+        let mut r = String::new();
+        c.read_to_string(&mut r).unwrap();
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "got: {r}");
+        assert!(r.contains("\"reserved_mib\":1024"), "got: {r}");
+
+        // Exceeding V_min floor returns 409 Conflict cleanly (no OOM)
+        let oob_body = r#"{"reserve_mib": 12000}"#;
+        let oob_req = format!(
+                "POST /v1/vram HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{oob_body}",
+                oob_body.len()
+            );
+        let mut c2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c2.write_all(oob_req.as_bytes()).unwrap();
+        let mut r2 = String::new();
+        c2.read_to_string(&mut r2).unwrap();
+        assert!(r2.starts_with("HTTP/1.1 409 Conflict"), "got: {r2}");
+
+        // Release reservation back to 0 MiB
+        let rel_body = r#"{"reserve_mib": 0}"#;
+        let rel_req = format!(
+                "POST /v1/vram HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{rel_body}",
+                rel_body.len()
+            );
+        let mut c3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c3.write_all(rel_req.as_bytes()).unwrap();
+        let mut r3 = String::new();
+        c3.read_to_string(&mut r3).unwrap();
+        assert!(r3.starts_with("HTTP/1.1 200 OK"), "got: {r3}");
+        assert!(r3.contains("\"reserved_mib\":0"), "got: {r3}");
+    }
+
+    // 4. Oversized headers (`> 16 KiB`) must return `431 Request Header Fields Too Large` (Issue #15)
+    {
+        let huge_val = "x".repeat(17 * 1024);
+        let big_hdr_req =
+            format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Junk: {huge_val}\r\n\r\n");
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = c.write_all(big_hdr_req.as_bytes());
+        let mut r = String::new();
+        c.read_to_string(&mut r).unwrap();
+        assert!(
+            r.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "got: {r}"
+        );
+    }
+
+    // Shut down ephemeral test server cleanly
+    shutdown.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = server_handle.join();
+}
+
+#[test]
+fn post_v1_vram_loopback_guard_is_fail_closed() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    // Loopback IPv4 & IPv6 are allowed without extra auth
+    assert!(authorize_admin_vram_peer(
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        false
+    ));
+    assert!(authorize_admin_vram_peer(
+        Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        false
+    ));
+    // Non-loopback LAN/WAN IPv4 & IPv6 are denied when unauthenticated
+    assert!(!authorize_admin_vram_peer(
+        Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+        false
+    ));
+    assert!(!authorize_admin_vram_peer(
+        Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+        false
+    ));
+    // Missing peer_addr fails closed
+    assert!(!authorize_admin_vram_peer(None, false));
+    // Explicit authentication allows remote caller
+    assert!(authorize_admin_vram_peer(
+        Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+        true
+    ));
+}
