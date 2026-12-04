@@ -36,6 +36,9 @@ pub enum LoopPassesMode {
     /// Automatically run 2 passes when thinking mode is enabled, and 1 pass (0-ULP bypass)
     /// in non-thinking / direct mode.
     Auto,
+    /// Token-level / window-level adaptive loop halting (`Issue #456`):
+    /// halts early at `T = 1` when Pass-0 uncertainty `< threshold`, runs `T = 2` otherwise.
+    Adaptive,
 }
 
 impl LoopPassesMode {
@@ -44,8 +47,9 @@ impl LoopPassesMode {
             "1" | "one" | "off" => Ok(Self::One),
             "2" | "two" | "on" => Ok(Self::Two),
             "auto" => Ok(Self::Auto),
+            "adaptive" => Ok(Self::Adaptive),
             other => Err(format!(
-                "invalid loop_passes '{other}': expected one of 1, 2, auto"
+                "invalid loop_passes '{other}': expected one of 1, 2, auto, adaptive"
             )),
         }
     }
@@ -62,6 +66,7 @@ impl LoopPassesMode {
             Self::One => "1",
             Self::Two => "2",
             Self::Auto => "auto",
+            Self::Adaptive => "adaptive",
         }
     }
 
@@ -71,13 +76,151 @@ impl LoopPassesMode {
         match self {
             Self::One => 1,
             Self::Two => 2,
-            Self::Auto => {
+            Self::Auto | Self::Adaptive => {
                 if thinking_enabled {
                     2
                 } else {
                     1
                 }
             }
+        }
+    }
+}
+
+/// Pass-0 confidence / uncertainty metric for Token-Level Adaptive Loop Halting (`Issue #456`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptiveHaltMetric {
+    /// Method A (zero extra weights): relative hidden-state residual change `||h_out - h_in|| / (||h_in|| + eps)`.
+    RelativeDeltaNorm,
+    /// Method B (proxy/lm_head margin): `1 / (1 + max(0, top1 - top2))` in `(0, 1]`.
+    LogitMargin,
+}
+
+/// Configuration for Token-Level Adaptive Loop Halting (`Issue #456`).
+///
+/// Mirrors `spec/LeanSonic/Proofs/Qwen38LoopedAdapter.lean`:
+/// - `threshold <= 0.0` (`τ = 0`) => always `T = 2` (`0-ULP` identical to `--loop-passes 2`)
+/// - `threshold == f32::INFINITY` (`τ = ∞`) => always `T = 1` (`0-ULP` identical to `--loop-passes 1`)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdaptiveHaltConfig {
+    pub metric: AdaptiveHaltMetric,
+    pub threshold: f32,
+    pub mirror_pass1_state: bool,
+}
+
+impl Default for AdaptiveHaltConfig {
+    fn default() -> Self {
+        Self {
+            metric: AdaptiveHaltMetric::RelativeDeltaNorm,
+            threshold: 0.15,
+            mirror_pass1_state: true,
+        }
+    }
+}
+
+impl AdaptiveHaltConfig {
+    /// Decide `T ∈ {1, 2}` for a single token given its Pass-0 uncertainty score `u >= 0`.
+    /// Matches `adaptiveDecidePasses` in `Qwen38LoopedAdapter.lean`.
+    #[inline]
+    pub fn decide_token_passes(&self, uncertainty: f32) -> u32 {
+        if self.threshold <= 0.0 {
+            2
+        } else if self.threshold.is_infinite() || uncertainty < self.threshold {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Option 2 (CUDA-Graph-friendly verify-window decision):
+    /// run the whole verify window (`B = 1..8`) at `T = 1` iff every token's uncertainty is `< threshold`.
+    #[inline]
+    pub fn decide_window_passes(&self, uncertainties: &[f32]) -> u32 {
+        if self.threshold <= 0.0 {
+            return 2;
+        }
+        if self.threshold.is_infinite() {
+            return 1;
+        }
+        let max_u = uncertainties
+            .iter()
+            .copied()
+            .fold(0.0f32, |acc, v| acc.max(v));
+        self.decide_token_passes(max_u)
+    }
+}
+
+/// Method A (zero extra parameters): compute relative hidden-state change `||h_out - h_in||_2 / (||h_in||_2 + 1e-6)`.
+pub fn compute_relative_delta_norm(h_in: &[f32], h_out: &[f32]) -> f32 {
+    let n = h_in.len().min(h_out.len());
+    let mut diff_sq = 0.0f64;
+    let mut base_sq = 0.0f64;
+    for i in 0..n {
+        let a = h_in[i] as f64;
+        let b = h_out[i] as f64;
+        let d = b - a;
+        diff_sq += d * d;
+        base_sq += a * a;
+    }
+    (diff_sq.sqrt() / (base_sq.sqrt() + 1e-6)) as f32
+}
+
+/// Method B (logit margin uncertainty): `1 / (1 + max(0, z_(1) - z_(2)))` in `(0, 1]`.
+pub fn compute_logit_uncertainty(logits: &[f32]) -> f32 {
+    if logits.len() < 2 {
+        return 0.0;
+    }
+    let mut top1 = f32::NEG_INFINITY;
+    let mut top2 = f32::NEG_INFINITY;
+    for &z in logits {
+        if z > top1 {
+            top2 = top1;
+            top1 = z;
+        } else if z > top2 {
+            top2 = z;
+        }
+    }
+    let margin = (top1 - top2).max(0.0);
+    1.0 / (1.0 + margin)
+}
+
+/// Option-1 Pass-0 -> Pass-1 state mirroring map (`adaptive_mirror_64_slots_always_initialized`):
+/// when a token halts early at `T = 1`, Pass-1 core slots `48..63` mirror Pass-0 slots `16..31`.
+#[inline]
+pub const fn mirror_slot_for_pass1(slot: usize) -> Option<usize> {
+    if slot >= Q38_LOOP_TOTAL_LAYERS && slot < Q38_LOOP_TOTAL_LAYERS + Q38_LOOP_CORE_LEN {
+        Some(slot - Q38_LOOP_CORE_END)
+    } else {
+        None
+    }
+}
+
+/// Per-request telemetry tracker for Adaptive Loop Halting (`Issue #456`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveLoopTracker {
+    pub total_tokens: u64,
+    pub pass2_tokens: u64,
+    pub early_halted_tokens: u64,
+}
+
+impl AdaptiveLoopTracker {
+    #[inline]
+    pub fn record(&mut self, passes: u32, count: u64) {
+        self.total_tokens += count;
+        if passes >= 2 {
+            self.pass2_tokens += count;
+        } else {
+            self.early_halted_tokens += count;
+        }
+    }
+
+    /// Fraction of tokens that executed Pass 1 (`T = 2`), in `[0.0, 1.0]`.
+    #[inline]
+    pub fn pass2_rate(&self) -> f64 {
+        if self.total_tokens == 0 {
+            0.0
+        } else {
+            self.pass2_tokens as f64 / self.total_tokens as f64
         }
     }
 }
@@ -769,7 +912,7 @@ impl Qwen38LoopAdapterGpu {
         let init_rows = 512usize;
         let active_passes = match mode {
             LoopPassesMode::One => 1,
-            LoopPassesMode::Two | LoopPassesMode::Auto => 2,
+            LoopPassesMode::Two | LoopPassesMode::Auto | LoopPassesMode::Adaptive => 2,
         };
 
         Ok(Self {
@@ -1034,5 +1177,69 @@ mod tests {
         assert_ne!(k_none, k_t1);
         assert_ne!(k_t1, k_t2);
         assert_ne!(k_t2, k_other);
+    }
+
+    #[test]
+    fn adaptive_loop_halting_boundaries_monotonicity_and_64slot_mirroring() {
+        assert_eq!(
+            LoopPassesMode::parse("adaptive").unwrap(),
+            LoopPassesMode::Adaptive
+        );
+        assert_eq!(LoopPassesMode::Adaptive.as_str(), "adaptive");
+
+        // Boundary 1: τ = 0.0 ALWAYS runs T = 2 (0-ULP identical to --loop-passes 2)
+        let cfg_zero = AdaptiveHaltConfig {
+            threshold: 0.0,
+            ..Default::default()
+        };
+        for u in [0.0f32, 0.01, 0.5, 10.0] {
+            assert_eq!(cfg_zero.decide_token_passes(u), 2);
+        }
+        assert_eq!(cfg_zero.decide_window_passes(&[0.0, 0.0, 0.0]), 2);
+
+        // Boundary 2: τ = +∞ ALWAYS runs T = 1 (0-ULP identical to --loop-passes 1)
+        let cfg_inf = AdaptiveHaltConfig {
+            threshold: f32::INFINITY,
+            ..Default::default()
+        };
+        for u in [0.0f32, 0.01, 0.5, 1e9] {
+            assert_eq!(cfg_inf.decide_token_passes(u), 1);
+        }
+        assert_eq!(cfg_inf.decide_window_passes(&[100.0, 200.0]), 1);
+
+        // Mixed sequence: 75% easy tokens halt early, 25% hard tokens run Pass 1
+        let cfg_mid = AdaptiveHaltConfig {
+            threshold: 0.20,
+            ..Default::default()
+        };
+        let mut tracker = AdaptiveLoopTracker::default();
+        for u in [0.05f32, 0.08, 0.12, 0.35, 0.04, 0.09, 0.15, 0.42] {
+            let p = cfg_mid.decide_token_passes(u);
+            tracker.record(p, 1);
+        }
+        assert_eq!(tracker.total_tokens, 8);
+        assert_eq!(tracker.pass2_tokens, 2);
+        assert_eq!(tracker.early_halted_tokens, 6);
+        assert!((tracker.pass2_rate() - 0.25).abs() < 1e-9);
+
+        // Option 2 verify-window decision: window halts iff max uncertainty < threshold
+        assert_eq!(cfg_mid.decide_window_passes(&[0.05, 0.10, 0.19]), 1);
+        assert_eq!(cfg_mid.decide_window_passes(&[0.05, 0.25, 0.10]), 2);
+
+        // Method A (relative delta norm) & Method B (logit margin uncertainty)
+        let d_small = compute_relative_delta_norm(&[1.0, 2.0, 3.0], &[1.01, 2.0, 3.0]);
+        let d_large = compute_relative_delta_norm(&[1.0, 2.0, 3.0], &[3.0, -2.0, 3.0]);
+        assert!(d_small < 0.01 && d_large > 1.0);
+        let u_conf = compute_logit_uncertainty(&[10.0, 1.0, 0.0]);
+        let u_tie = compute_logit_uncertainty(&[5.0, 5.0, 0.0]);
+        assert!(u_conf < 0.15 && (u_tie - 1.0).abs() < 1e-6);
+
+        // Option 1 state mirroring covers all 16 Pass-1 slots (48..63 -> 16..31)
+        for slot in 0..48 {
+            assert_eq!(mirror_slot_for_pass1(slot), None);
+        }
+        for slot in 48..64 {
+            assert_eq!(mirror_slot_for_pass1(slot), Some(slot - 32));
+        }
     }
 }
