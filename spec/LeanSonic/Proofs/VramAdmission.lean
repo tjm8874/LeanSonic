@@ -522,4 +522,29 @@ theorem qwen4_v250_multislot_c4_admission_and_traffic :
     checkQwen4_V250_MultiSlotC4 = true := by
   decide
 
+/-- **Theorem 11 (`qwen4_v252_mtp_spec_and_8col_gdn_bounds`, #491 / v2.5.2)**:
+    1. `q4_gdn_verify_8col` (`512` CTAs = `32` heads x `16` value tiles of `8` rows, `256` threads)
+       holds the entire `[8, 128]` slice in `4` FP32 state registers per thread (`<= 64` -> `0` spill)
+       and covers all `128` rows per head (`16 * 8 = 128`).
+    2. Adding the native 1-layer FP8 MTP head (`~880 MiB`) and `3` `O(1)` D2D GDN/PLE rollback
+       snapshots (`~192 MiB`) to `Qwen4-35B-A3B-FP8` preserves `40/40` Full-VRAM Zero-Spill on
+       `RTX PRO 5000 72 GB` (`70 GiB` free) at `C = 4, 4K` FP16 KV. -/
+def checkQwen4_V252_MtpAndGdn8Col : Bool :=
+  let mib := 1024 * 1024
+  let gib := 1024 * mib
+  let gdnTiles := 16
+  let rowsPerTile := 8
+  let regsPerThread := 128 / 32
+  let gdnOk := (gdnTiles * rowsPerTile == 128) && (32 * gdnTiles == 512) && (regsPerThread == 4)
+  -- Base FP8 fixed dense (3600) + MTP (880) + 3x rollback snaps (192) = 4672 MiB
+  let fpMtp := qwen4_35b_a3b_tier_footprint 4672 970 (773 * mib) 1024
+  let vramOk := match solveVramPlan (70 * gib) fpMtp 4096 4 .denseFp16 with
+    | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 70 * gib
+    | .rejected _ _ => false
+  gdnOk && vramOk
+
+theorem qwen4_v252_mtp_spec_and_8col_gdn_bounds :
+    checkQwen4_V252_MtpAndGdn8Col = true := by
+  decide
+
 end LeanSonic.Proofs.VramAdmission

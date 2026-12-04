@@ -26,6 +26,9 @@ use crate::flist_quant::build_flist_gauss_i8_lut;
 use crate::safetensors::ShardedSafeTensors;
 use crate::vram_admission::{self, AdmissionResult, KvMode, ModelFootprint, VramBudgetLedger};
 
+#[path = "qwen4_mtp.rs"]
+mod mtp;
+
 pub const Q4_D: usize = 2048;
 pub const Q4_HC_D: usize = 8192;
 pub const Q4_HC_LOW: usize = 256;
@@ -124,6 +127,10 @@ struct Q4Kernels {
     bf16_gemv_small_pair: CUfunction,
     shared_gate_up_swiglu: CUfunction,
     gdn_verify_8col: CUfunction,
+    // Phase 4 (v2.5.2) Qwen4 built-in MTP drafter kernels
+    mtp_rmsnorm: CUfunction,
+    mtp_fuse_hc: CUfunction,
+    mtp_embed_f32: CUfunction,
 }
 
 impl Q4Kernels {
@@ -197,6 +204,9 @@ impl Q4Kernels {
             bf16_gemv_small_pair: load("q4_bf16_gemv_small_pair")?,
             shared_gate_up_swiglu: load("q4_shared_gate_up_swiglu")?,
             gdn_verify_8col: load("q4_gdn_verify_8col")?,
+            mtp_rmsnorm: load("q4_mtp_rmsnorm")?,
+            mtp_fuse_hc: load("q4_mtp_fuse_hc")?,
+            mtp_embed_f32: load("q4_mtp_embed_f32")?,
         })
     }
 }
@@ -400,6 +410,7 @@ struct Q4SlotState {
     qsa_ks: Vec<Option<DeviceBuf>>, // 10 x Option<FP16 [max_ctx, 2]>
     qsa_vs: Vec<Option<DeviceBuf>>, // 10 x Option<FP16 [max_ctx, 2]>
     d_step_meta: DeviceBuf,         // I32 [2]: [tok_id, pos]
+    d_hc: DeviceBuf,                // F32 [8192]: post-L39 hc_hidden for MTP
 }
 
 pub struct Qwen4GpuEngine {
@@ -455,8 +466,11 @@ pub struct Qwen4GpuEngine {
     graph_capture_failed: bool,
     pf_scratch: Option<Q4PrefillScratch>,
     extra_slots: Vec<Q4SlotState>,
+    active_slot: usize,
     d_logits_c4: Option<DeviceBuf>,
     d_argmax_c4: Option<DeviceBuf>,
+    mtp: Option<mtp::Q4MtpDrafter>,
+    verify_snap: Option<mtp::Q4VerifySnap>,
     // Runtime state
     zero_centered: i32,
     kv_int8: bool,
@@ -1141,8 +1155,11 @@ impl Qwen4GpuEngine {
             graph_capture_failed: false,
             pf_scratch: None,
             extra_slots: Vec::new(),
+            active_slot: 0,
             d_logits_c4: None,
             d_argmax_c4: None,
+            mtp: None,
+            verify_snap: None,
             ctx,
             fns,
             sharded,
@@ -2098,7 +2115,8 @@ impl Qwen4GpuEngine {
             )?;
         }
 
-        let need_capture = !self.graph_capture_failed
+        let use_graph = self.active_slot == 0 && !self.graph_capture_failed;
+        let need_capture = use_graph
             && if compute_logits {
                 self.decode_graph_logits.is_none()
             } else {
@@ -2123,13 +2141,21 @@ impl Qwen4GpuEngine {
             }
         }
         if compute_logits {
-            if let Some(graph) = &self.decode_graph_logits {
-                graph.replay()?;
+            if use_graph {
+                if let Some(graph) = &self.decode_graph_logits {
+                    graph.replay()?;
+                } else {
+                    self.record_forward_token(true)?;
+                }
             } else {
                 self.record_forward_token(true)?;
             }
-        } else if let Some(graph) = &self.decode_graph_nologits {
-            graph.replay()?;
+        } else if use_graph {
+            if let Some(graph) = &self.decode_graph_nologits {
+                graph.replay()?;
+            } else {
+                self.record_forward_token(false)?;
+            }
         } else {
             self.record_forward_token(false)?;
         }
@@ -3042,6 +3068,18 @@ impl Qwen4GpuEngine {
             self.pos += b;
 
             if is_last_chunk && compute_last_logits {
+                // Keep last token's post-L39 `hc_hidden` in `self.d_hc` for MTP drafter!
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.d_hc.ptr,
+                            pf_hc + (((b - 1) * Q4_HC_D * 4) as u64),
+                            Q4_HC_D * 4,
+                            self.ctx.compute_stream,
+                        ),
+                        "DtoD(pf_last_hc)",
+                    )?;
+                }
                 let last_x_ptr = pf_x + (((b - 1) * Q4_D * 4) as u64);
                 self.gemv_dense(
                     &self.lm_head,
@@ -3213,6 +3251,7 @@ impl Qwen4GpuEngine {
                 qsa_ks,
                 qsa_vs,
                 d_step_meta: DeviceBuf::alloc_zeroed(&self.ctx, 8)?,
+                d_hc: DeviceBuf::alloc_zeroed(&self.ctx, Q4_HC_D * 4)?,
             });
         }
         if n_slots > 1 {
@@ -3237,10 +3276,12 @@ impl Qwen4GpuEngine {
         if slot == 0 {
             return;
         }
+        self.active_slot = if self.active_slot == 0 { slot } else { 0 };
         let s = &mut self.extra_slots[slot - 1];
         core::mem::swap(&mut self.pos, &mut s.pos);
         core::mem::swap(&mut self.ple_prev1, &mut s.ple_prev1);
         core::mem::swap(&mut self.ple_prev2, &mut s.ple_prev2);
+        core::mem::swap(&mut self.d_hc, &mut s.d_hc);
         let mut gi = 0usize;
         let mut qi = 0usize;
         for layer in &mut self.layers {

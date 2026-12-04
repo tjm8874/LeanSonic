@@ -3145,3 +3145,63 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
     }
     reinterpret_cast<float4*>(S_row)[lane] = s;
 }
+
+// ============================================================================
+// Phase 4 (v2.5.2): Qwen4-35B-A3B Built-in MTP Drafter Fusion Kernels
+// ============================================================================
+
+// M4. Zero-centered RMSNorm for MTP (`dim = 2048` or `8192`).
+// Grid: `(1, 1)`, Block: `256`.
+extern "C" __global__ void q4_mtp_rmsnorm(
+    const float* __restrict__ x_in,
+    const uint16_t* __restrict__ gamma_bf16,
+    float* __restrict__ y_out,
+    int dim,
+    int zero_centered) {
+    const int tid = threadIdx.x;
+    float sq = 0.0f;
+    for (int i = tid; i < dim; i += 256) {
+        const float v = x_in[i];
+        sq = fmaf(v, v, sq);
+    }
+    sq = warp_sum(sq);
+    __shared__ float sm[8];
+    if ((tid & 31) == 0) sm[tid >> 5] = sq;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sm[i];
+        inv_rms = rsqrtf(tot / static_cast<float>(dim) + 1e-6f);
+    }
+    __syncthreads();
+    const float ir = inv_rms;
+    for (int i = tid; i < dim; i += 256) {
+        const float g = bf16_to_f32(gamma_bf16[i]) + (zero_centered ? 1.0f : 0.0f);
+        y_out[i] = x_in[i] * ir * g;
+    }
+}
+
+// M5. Fuse MTP `fc_hidden(h_s) + fc_embedding(e)` into 4-stream HC state `[4, 2048]`.
+// Grid: `(8, 4)`, Block: `256`.
+extern "C" __global__ void q4_mtp_fuse_hc(
+    const float* __restrict__ h_proj,      // [4, 2048]
+    const float* __restrict__ e_proj,      // [2048]
+    float* __restrict__ hc_out) {          // [4, 2048]
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    const int s = blockIdx.y;
+    if (d >= kQ4D) return;
+    hc_out[s * kQ4D + d] = h_proj[s * kQ4D + d] + e_proj[d];
+}
+
+// M6. Lookup 1 token BF16 embedding -> F32 `[2048]` (for MTP input).
+// Grid: `(8, 1)`, Block: `256`.
+extern "C" __global__ void q4_mtp_embed_f32(
+    const uint16_t* __restrict__ embed_bf16,
+    int tok_id,
+    float* __restrict__ out_f32) {
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    if (d >= kQ4D) return;
+    out_f32[d] = bf16_to_f32(embed_bf16[static_cast<size_t>(tok_id) * kQ4D + d]);
+}
