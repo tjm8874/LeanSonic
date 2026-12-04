@@ -2,8 +2,10 @@
 //!
 //! Verifies both:
 //! 1. Static Proof–Runtime Gap guard: `solve_vram_plan`, `VramBudgetLedger`, and `grow_kv_step`
-//!    are wired into production runtime paths (`inkling2_gpu.rs` and `qwen38_gpu.rs`).
-//! 2. End-to-end admission & dynamic KV growth scenarios from #464 / #468:
+//!    are wired into production runtime paths (`inkling2_gpu/` and `qwen38_gpu/`).
+//! 2. Serving glue & logit mask pipeline wiring guard (`serving/mod.rs` wires `GlueStageCursor`
+//!    and `LogitMaskPipeline` in production).
+//! 3. End-to-end admission & dynamic KV growth scenarios from #464 / #468:
 //!    - 16 GB Display-occupied `multiseq C=16` Inkling-2 (no OOM)
 //!    - 16 GB FLIST 3.5bpw Inkling-2 preserving `unembed_q8 = Vram` (`flist_headroom_preserves_vram_unembed`)
 //!    - 32 GB RTX PRO 4500 Qwen3.8 FLIST 3.5bpw joint VRAM + HostPinned admission
@@ -19,33 +21,79 @@ const GIB: usize = 1024 * MIB;
 
 #[test]
 fn runtime_files_wire_vram_admission_primitives_without_proof_runtime_gap() {
-    let ink2 = include_str!("../src/inkling2_gpu.rs");
-    let q38 = include_str!("../src/qwen38_gpu.rs");
+    let ink2 = concat!(
+        include_str!("../src/inkling2_gpu/mod.rs"),
+        include_str!("../src/inkling2_gpu/load.rs"),
+    );
+    let q38 = concat!(
+        include_str!("../src/qwen38_gpu/mod.rs"),
+        include_str!("../src/qwen38_gpu/load.rs"),
+    );
 
     assert!(
         ink2.contains("vram_admission::solve_vram_plan"),
-        "inkling2_gpu.rs must call vram_admission::solve_vram_plan"
+        "inkling2_gpu must call vram_admission::solve_vram_plan"
     );
     assert!(
         ink2.contains("vram_admission::VramBudgetLedger::new"),
-        "inkling2_gpu.rs must track expert allocations with VramBudgetLedger"
+        "inkling2_gpu must track expert allocations with VramBudgetLedger"
     );
     assert!(
         q38.contains("vram_admission::solve_vram_plan"),
-        "qwen38_gpu.rs must call vram_admission::solve_vram_plan"
+        "qwen38_gpu must call vram_admission::solve_vram_plan"
     );
     assert!(
         q38.contains("vram_admission::VramBudgetLedger::new"),
-        "qwen38_gpu.rs must track expert allocations with VramBudgetLedger"
+        "qwen38_gpu must track expert allocations with VramBudgetLedger"
     );
     assert!(
         q38.contains("vram_admission::grow_kv_step"),
-        "qwen38_gpu.rs must call vram_admission::grow_kv_step on dynamic KV growth"
+        "qwen38_gpu must call vram_admission::grow_kv_step on dynamic KV growth"
     );
     assert!(
         q38.contains("ContextLimitReached"),
-        "qwen38_gpu.rs must surface deterministic ContextLimitReached before CUDA OOM"
+        "qwen38_gpu must surface deterministic ContextLimitReached before CUDA OOM"
     );
+}
+
+#[test]
+fn serving_runtime_wires_glue_stage_cursor_and_logit_mask_pipeline() {
+    let serving_mod = include_str!("../src/serving/mod.rs");
+    assert!(
+        serving_mod.contains("GlueStageCursor::new()"),
+        "serving/mod.rs must execute GlueStageCursor in production serving paths"
+    );
+    assert!(
+        serving_mod.contains("LogitMaskPipeline {"),
+        "serving/mod.rs must construct LogitMaskPipeline in production serving paths"
+    );
+    assert!(
+        serving_mod.contains("LogitMaskPipeline::on_token_emitted("),
+        "serving/mod.rs must advance LogitMaskPipeline state on emitted tokens"
+    );
+}
+
+#[test]
+fn refactored_gpu_submodules_stay_within_150kib_budget() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for subdir in ["src/inkling2_gpu", "src/qwen38_gpu"] {
+        let dir = manifest_dir.join(subdir);
+        let mut count = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("read split gpu subdir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                count += 1;
+                let len = std::fs::metadata(&path).expect("metadata").len();
+                assert!(
+                    len <= 150 * 1024,
+                    "{} is {} bytes (> 150 KiB monolith budget)",
+                    path.display(),
+                    len
+                );
+            }
+        }
+        assert!(count >= 5, "{subdir} must contain split submodules");
+    }
 }
 
 #[test]
