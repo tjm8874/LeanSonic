@@ -17,6 +17,7 @@ pub mod flist_quant_gpu;
 pub mod generated_config_schema;
 pub mod generated_feature_contracts;
 pub mod generated_spec;
+pub mod grammar;
 pub mod inkling2_dflash2;
 pub mod inkling2_flist;
 pub mod inkling2_gpu;

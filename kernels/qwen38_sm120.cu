@@ -5773,3 +5773,22 @@ extern "C" __global__ __launch_bounds__(256, 2) void cert_head_exact_verify(
         out_tokens, pos_ptr, pos_delta, vocab, cols, softcap, fault_mode);
     pdl_trigger();
 }
+
+// End-to-End Packed `uint32_t` Grammar Allow-Bitset Mask (`0-ULP` for allowed tokens, Issue #454)
+// Grid: `(ceil(vocab_size / 256), 1, 1)`, Block: `256`.
+// Reads `(vocab_size + 31) / 32` packed `uint32_t` allow bits (~31 KB for Qwen3.8 248K vocab, 32x smaller than `f32[vocab]`)
+// and masks bit-0 tokens to `-INFINITY` while leaving bit-1 logits untouched (`0-ULP`).
+extern "C" __global__ __launch_bounds__(256, 6) void q38_apply_bitset_mask_f32(
+    float* __restrict__ logits,
+    const uint32_t* __restrict__ allow_bitset,
+    int32_t vocab_size) {
+    pdl_wait();
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < vocab_size) {
+        const uint32_t word = __ldg(allow_bitset + (idx >> 5));
+        if (((word >> (idx & 31)) & 1u) == 0u) {
+            logits[idx] = -INFINITY;
+        }
+    }
+    pdl_trigger();
+}
