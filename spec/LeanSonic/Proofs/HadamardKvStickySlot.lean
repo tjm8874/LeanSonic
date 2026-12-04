@@ -245,4 +245,77 @@ theorem sticky_slot_eviction_starvation_free
     simp [hNot]
   · exact Nat.div_eq_of_lt (by omega)
 
+-- ============================================================================
+-- Issue #455: Content-Addressed Block-Hash Chained NVMe Persistent Prefix Cache
+-- ============================================================================
+
+/-- Block-hash chain `H(k) = mix(H(k-1), block_k)` over a prefix list of token blocks. -/
+def blockChainHash (mix : Nat → Nat → Nat) (seed : Nat) : List Nat → Nat
+  | [] => seed
+  | b :: bs => mix (blockChainHash mix seed bs) b
+
+/-- **Block-Hash Chain Prefix Necessity Theorem (Issue #455)**:
+    Under a collision-free (injective) compression function `mix` over equal-length block chains,
+    matching chained block hashes `H(k)` necessitates identical prefix token blocks `xs = ys`. -/
+theorem block_hash_chain_prefix_necessity
+    (mix : Nat → Nat → Nat)
+    (hInj : ∀ a1 b1 a2 b2, mix a1 b1 = mix a2 b2 → a1 = a2 ∧ b1 = b2)
+    (seed : Nat) :
+    ∀ xs ys : List Nat,
+      xs.length = ys.length →
+      blockChainHash mix seed xs = blockChainHash mix seed ys →
+      xs = ys := by
+  intro xs
+  induction xs with
+  | nil =>
+    intro ys hLen _
+    cases ys with
+    | nil => rfl
+    | cons _ _ => simp at hLen
+  | cons x xs ih =>
+    intro ys hLen hHash
+    cases ys with
+    | nil => simp at hLen
+    | cons y ys =>
+      simp only [List.length_cons] at hLen
+      simp only [blockChainHash] at hHash
+      have ⟨hTailHash, hHeadEq⟩ := hInj _ _ _ _ hHash
+      have hTailEq := ih ys (by omega) hTailHash
+      subst hHeadEq
+      subst hTailEq
+      rfl
+
+/-- Bounded disk-cache admission step: admits `segBytes` iff `used + segBytes ≤ budget`. -/
+def diskCacheAdmit (used segBytes budget : Nat) : Nat :=
+  if used + segBytes ≤ budget then used + segBytes else used
+
+/-- **Disk Cache Budget Conservation Theorem (Issue #455)**:
+    Starting from `used ≤ budget`, neither segment admission nor GC eviction ever exceeds `budget`. -/
+theorem disk_cache_admit_preserves_budget
+    (used segBytes budget : Nat) (hUsed : used ≤ budget) :
+    diskCacheAdmit used segBytes budget ≤ budget := by
+  unfold diskCacheAdmit
+  split <;> omega
+
+theorem disk_cache_gc_preserves_budget
+    (used freed budget : Nat) (hUsed : used ≤ budget) :
+    used - freed ≤ budget := by
+  omega
+
+/-- Restored prefix token count after segment checksum verification:
+    returns `0` (safe plain-prefill fallback) whenever `actualHash ≠ expectedHash`. -/
+def verifiedRestoreTokens (expectedHash actualHash cachedTokens : Nat) : Nat :=
+  if expectedHash == actualHash then cachedTokens else 0
+
+/-- **Corrupt Segment Safe Fallback Invariant (Issue #455)**:
+    Any segment checksum mismatch (`actualHash ≠ expectedHash`) forces `verifiedRestoreTokens = 0`,
+    guaranteeing zero corrupted KV/recurrent state is ever injected. -/
+theorem corrupt_segment_safe_fallback
+    (expectedHash actualHash cachedTokens : Nat)
+    (hCorrupt : expectedHash ≠ actualHash) :
+    verifiedRestoreTokens expectedHash actualHash cachedTokens = 0 := by
+  unfold verifiedRestoreTokens
+  have hBeq : (expectedHash == actualHash) = false := beq_false_of_ne hCorrupt
+  simp [hBeq]
+
 end LeanSonic.Proofs
