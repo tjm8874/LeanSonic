@@ -9,7 +9,10 @@
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::ffi::CString;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+
+use crate::generated_sku_portability::BlackwellArch;
 
 pub type CUresult = c_int;
 pub type CUdevice = c_int;
@@ -29,7 +32,45 @@ pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
 pub const CU_STREAM_CAPTURE_MODE_GLOBAL: c_int = 0;
 pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = 6;
+pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = 38;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
+pub const CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR: c_int = 82;
+pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
+
+/// Minor compute capability of the active Blackwell device (`0` for `sm_120a`, `1` for `sm_121a`).
+static ACTIVE_BLACKWELL_MINOR: AtomicI32 = AtomicI32::new(0);
+
+/// Returns the active Blackwell sub-architecture (`Sm120a` or `Sm121a`), defaulting to `Sm120a`.
+pub fn active_blackwell_arch() -> BlackwellArch {
+    BlackwellArch::from_compute_capability(12, ACTIVE_BLACKWELL_MINOR.load(Ordering::Relaxed))
+        .unwrap_or(BlackwellArch::Sm120a)
+}
+
+/// Resolve the NVRTC `(cubin_arch, ptx_arch)` pair for a requested `arch` string and active GPU.
+/// Prevents `sm_120a` CUBINs from being mis-dispatched onto `sm_121a` (GB10) hardware (#479).
+pub fn resolve_nvrtc_blackwell_targets(
+    arch: &str,
+    active: BlackwellArch,
+) -> Option<(&'static str, &'static str)> {
+    match arch {
+        "sm_120a" => Some((
+            BlackwellArch::Sm120a.cubin_arch(),
+            BlackwellArch::Sm120a.ptx_arch(),
+        )),
+        "sm_121a" => Some((
+            BlackwellArch::Sm121a.cubin_arch(),
+            BlackwellArch::Sm121a.ptx_arch(),
+        )),
+        "compute_120" | "compute_120a" | "compute_121" | "compute_121a" => {
+            Some((active.cubin_arch(), active.ptx_arch()))
+        }
+        _ => None,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -326,6 +367,25 @@ impl CudaContextHandle {
                 48 << 20
             };
 
+            if let Some(attr_fn) = api.cuDeviceGetAttribute {
+                let mut cc_maj: c_int = 0;
+                let mut cc_min: c_int = 0;
+                if attr_fn(
+                    &mut cc_maj,
+                    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                    dev,
+                ) == CUDA_SUCCESS
+                    && attr_fn(
+                        &mut cc_min,
+                        CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                        dev,
+                    ) == CUDA_SUCCESS
+                    && cc_maj == 12
+                {
+                    ACTIVE_BLACKWELL_MINOR.store(cc_min, Ordering::Relaxed);
+                }
+            }
+
             let mut ctx: CUcontext = core::ptr::null_mut();
             check_cu((api.cuCtxCreate_v2)(&mut ctx, 0, dev), "cuCtxCreate_v2")?;
             let mut handle = Self {
@@ -352,6 +412,19 @@ impl CudaContextHandle {
 
     pub fn bind_current(&self) -> Result<(), String> {
         unsafe { check_cu((self.api.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent") }
+    }
+
+    pub fn device_attr(&self, attr: c_int) -> Option<i32> {
+        let attr_fn = self.api.cuDeviceGetAttribute?;
+        let mut raw: c_int = 0;
+        let rc = unsafe { attr_fn(&mut raw, attr, self.device) };
+        (rc == CUDA_SUCCESS).then_some(raw)
+    }
+
+    pub fn compute_capability(&self) -> Option<(i32, i32)> {
+        let major = self.device_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+        let minor = self.device_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+        Some((major, minor))
     }
 
     pub fn mem_info(&self) -> Result<(usize, usize), String> {
@@ -656,17 +729,21 @@ fn fnv1a64_pair(a: &[u8], b: &[u8]) -> u64 {
     h
 }
 
-/// Compile CUDA C++ source via `libnvrtc.so` at runtime, preferring native `sm_120a` CUBIN
-/// (`nvrtcGetCUBIN` + `/tmp` content-addressed cache) when `arch` targets SM120, with seamless
-/// fallback to `compute_120` PTX if `nvrtcGetCUBIN` is unavailable.
+/// Compile CUDA C++ source via `libnvrtc.so` at runtime, preferring native Blackwell CUBIN
+/// (`sm_120a` on `cc 12.0` or `sm_121a` on `cc 12.1`, with `/tmp` content-addressed cache)
+/// when `arch` targets Blackwell, with seamless fallback to `compute_120` / `compute_121` PTX.
 pub fn compile_cuda_to_ptx_nvrtc(cuda_src: &str, arch: &str) -> Result<Vec<u8>, String> {
-    let want_sm120_cubin = (arch == "compute_120" || arch == "sm_120a")
+    let resolved_bw = resolve_nvrtc_blackwell_targets(arch, active_blackwell_arch());
+    let want_bw_cubin = resolved_bw.is_some()
         && std::env::var("LEANSONIC_FORCE_PTX_JIT")
             .map(|v| v != "1")
             .unwrap_or(true);
-    let cubin_hash = fnv1a64_pair(cuda_src.as_bytes(), b"::sm_120a::v2");
-    let cache_path = std::env::temp_dir().join(format!("leansonic_sm120a_{cubin_hash:016x}.cubin"));
-    if want_sm120_cubin {
+    let cubin_arch = resolved_bw.map(|(c, _)| c).unwrap_or("sm_120a");
+    let salt = format!("::{cubin_arch}::v2");
+    let cubin_hash = fnv1a64_pair(cuda_src.as_bytes(), salt.as_bytes());
+    let cache_path =
+        std::env::temp_dir().join(format!("leansonic_{cubin_arch}_{cubin_hash:016x}.cubin"));
+    if want_bw_cubin {
         if let Ok(bytes) = std::fs::read(&cache_path) {
             // ELF magic `\x7fELF` sanity check
             if bytes.len() > 1024 && bytes.starts_with(b"\x7fELF") {
@@ -736,8 +813,8 @@ pub fn compile_cuda_to_ptx_nvrtc(cuda_src: &str, arch: &str) -> Result<Vec<u8>, 
         let c_src = CString::new(cuda_src).map_err(|e| e.to_string())?;
         let c_name = CString::new("inkling2_sm120.cu").unwrap();
 
-        // Try native `sm_120a` CUBIN compilation first when supported by `libnvrtc`.
-        if want_sm120_cubin {
+        // Try native Blackwell (`sm_120a` / `sm_121a`) CUBIN compilation first when supported.
+        if want_bw_cubin {
             if let (Some(fn_csz), Some(fn_cb)) = (get_cubin_size, get_cubin) {
                 let mut prog: *mut c_void = core::ptr::null_mut();
                 if create_prog(
@@ -749,7 +826,8 @@ pub fn compile_cuda_to_ptx_nvrtc(cuda_src: &str, arch: &str) -> Result<Vec<u8>, 
                     core::ptr::null(),
                 ) == 0
                 {
-                    let opt_arch = CString::new("--gpu-architecture=sm_120a").unwrap();
+                    let opt_arch =
+                        CString::new(format!("--gpu-architecture={cubin_arch}")).unwrap();
                     let opt_std = CString::new("--std=c++17").unwrap();
                     let opt_dev = CString::new("-default-device").unwrap();
                     let opt_fm = CString::new("--use_fast_math").unwrap();
@@ -768,7 +846,7 @@ pub fn compile_cuda_to_ptx_nvrtc(cuda_src: &str, arch: &str) -> Result<Vec<u8>, 
                             {
                                 let _ = destroy_prog(&mut prog);
                                 let tmp_path = std::env::temp_dir().join(format!(
-                                    "leansonic_sm120a_{cubin_hash:016x}.{}.tmp",
+                                    "leansonic_{cubin_arch}_{cubin_hash:016x}.{}.tmp",
                                     std::process::id()
                                 ));
                                 if std::fs::write(&tmp_path, &cbuf).is_ok() {
@@ -796,11 +874,7 @@ pub fn compile_cuda_to_ptx_nvrtc(cuda_src: &str, arch: &str) -> Result<Vec<u8>, 
             return Err(format!("nvrtcCreateProgram failed ({rc})\n{HINT}"));
         }
 
-        let fallback_arch = if arch == "sm_120a" {
-            "compute_120"
-        } else {
-            arch
-        };
+        let fallback_arch = resolved_bw.map(|(_, p)| p).unwrap_or(arch);
         let opt_arch = CString::new(format!("--gpu-architecture={fallback_arch}")).unwrap();
         let opt_std = CString::new("--std=c++17").unwrap();
         let opt_dev = CString::new("-default-device").unwrap();
