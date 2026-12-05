@@ -1,5 +1,8 @@
 # LeanSonic：4 GPU で外部エンジン以上の速度・最小 VRAM・証明された正しさを持つ Inkling-2-Mini 推論エンジン
 
+> [!NOTE]
+> **ARCHIVED HISTORICAL CHARTER (`v0.3.0`–`v0.10.0`, Completed `2026-11-27`)**: This file records the initial `Inkling-2-Mini` bring-up goal (`Issues #5–#15`). Do **not** use its `Non-Goals` or manual command notes for active development — current 3-model (`Inkling-2`, `Qwen3.8`, `Qwen4`) architecture & gates live in [`docs/ARCHITECTURE_AND_KERNEL_MAP.md`](../../ARCHITECTURE_AND_KERNEL_MAP.md), [`.agents/skills/leansonic_contribute/SKILL.md`](../../../.agents/skills/leansonic_contribute/SKILL.md), and `./tools/check_all_gates.sh`.
+
 ## Objective
 
 LeanSonic（main = `f34a08e` 以降）を、Inkling-2-Mini で次の 3 点を同時に満たす推論エンジンに仕上げる。
@@ -34,7 +37,7 @@ LeanSonic（main = `f34a08e` 以降）を、Inkling-2-Mini で次の 3 点を同
   - 5060 Ti の目標は外部の実測が無い推定値。最初に計測して補正する
   - 16GB 機では Spilled の転送（Gen4 x16 / x4）が支配的
   - 48 visit のループで、1-ULP の差が logits に最大 ±4 ほど増幅される
-  - cudaserver, cuda01 の既存サービスは開発中は止めておいてよい
+  - 開発ホスト上の既存サービスは開発中は止めておいてよい
   - Gemini が #5 を別ブランチで作業中
   - 凍結コアは変更できない
 - Existing plan facts:
@@ -91,8 +94,8 @@ GoalBuddy の assignee（Scout / Judge / Worker / PM）は役割の種類を表�
 - Lean に `sorry` / `native_decide` / 独自 axiom を入れない。新しい kernel には `ValidSm120Kernel` の証明を付ける
 - Rust はサードパーティ依存ゼロ。`clippy -D warnings`、`fmt`、SASS で `STACK: 0`、ホットループの `CALL.REL.NOINC` はゼロ
 - 構造だけの変更は 0-ULP（出力ハッシュを固定）。数値が変わる変更は 100-chunk KLD ゲートで判定し、PR に区分を明記する
-- 計測では `CUDA_VISIBLE_DEVICES=GPU-<UUID>` か `CUDA_DEVICE_ORDER=PCI_BUS_ID` を必ず指定する（cuda01 では既定の順序が nvidia-smi と逆）。計測前に `nvidia-smi --query-compute-apps` で使用状況を確認し、他の計測と GPU を共有しない。GPU ごとに `flock` でロックする
-- cudaserver, cuda01 の既存サービスは開発中は止めておいてよい
+- 計測では `CUDA_VISIBLE_DEVICES`（UUID または物理 index）と `CUDA_DEVICE_ORDER=PCI_BUS_ID` を必ず指定する（既定の `FASTEST_FIRST` 順序は `nvidia-smi` と異なる場合がある）。計測前に `nvidia-smi --query-compute-apps` で使用状況を確認し、他の計測と GPU を共有しない。GPU ごとに `flock` でロックする
+- 開発ホスト上の既存サービスは開発中は止めておいてよい
 - 公開 Issue / PR に内部 IP や GPU UUID の実値を書かない
 - 1 回の実験で変えるのは 1 要素だけ。却下した試行も notes に記録する
 - Decode が退行する Prefill 改善は採用しない（Decode Comes First）
@@ -108,7 +111,7 @@ GoalBuddy の assignee（Scout / Judge / Worker / PM）は役割の種類を表�
 
 - cuda-optimization スキル（Basalt の実績表、`cuda_audit.py` の `model-ceiling` / `wave-audit` / `abba` / `sass-audit`、`run_cuda_selftest.sh`）
 - nsys / ncu / compute-sanitizer、gh（REST API）、Claude 用の GPU SSH Runner
-- 外部エンジンの既存成果物（cuda01 の `/models` 以下、読み取り専用）: Basalt Wave 4 の ABBA、vLLM / SGLang / TokenSpeed、llama.cpp、DFlash2 drafter
+- 外部エンジンの既存成果物（読み取り専用リファレンス計測値）: Basalt Wave 4 の ABBA、vLLM / SGLang / TokenSpeed、llama.cpp、DFlash2 drafter
 
 ## Stop Rule
 
