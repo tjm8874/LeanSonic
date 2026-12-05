@@ -1468,3 +1468,24 @@ fn q4_cert_head_exact_0ulp_forbid_and_sanitizer() {
     }
     eprintln!("[PASS] q4_cert_head_exact_0ulp_forbid_and_sanitizer: M=10, tie-break & forbid_id 0-ULP exact");
 }
+
+#[test]
+fn q4_gemv_bq_prequant_invariant_guards_short_prefill_tails() {
+    // B=1 allows on-the-fly SMEM quantization (`xq_pre == 0, xsc_pre == 0`).
+    for fmt in 0..=3 {
+        assert!(check_gemv_bq_prequant_invariant(1, fmt, 0, 0).is_ok());
+    }
+    // FP8 (`fmt == 3`) streams `x_f32` directly even for `b > 1`.
+    for &b in &[2, 19, 29, 31] {
+        assert!(check_gemv_bq_prequant_invariant(b, 3, 0, 0).is_ok());
+    }
+    // Q8/Q6/Q4 (`fmt in 0..=2`) with `b in 2..=31` MUST fail closed if `xq_pre == 0` or `xsc_pre == 0`!
+    for &b in &[2, 19, 29, 31] {
+        for fmt in 0..=2 {
+            assert!(check_gemv_bq_prequant_invariant(b, fmt, 0, 0).is_err());
+            assert!(check_gemv_bq_prequant_invariant(b, fmt, 0x1000, 0).is_err());
+            assert!(check_gemv_bq_prequant_invariant(b, fmt, 0, 0x2000).is_err());
+            assert!(check_gemv_bq_prequant_invariant(b, fmt, 0x1000, 0x2000).is_ok());
+        }
+    }
+}
