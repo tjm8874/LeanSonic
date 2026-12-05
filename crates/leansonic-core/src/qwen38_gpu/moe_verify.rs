@@ -73,26 +73,40 @@ impl Qwen38GpuEngine {
 
     pub(super) fn ensure_flist_scratch_ptrs(&self, b_count: usize) -> Result<[u64; 10], String> {
         let mut cell = self.flist_scratch.borrow_mut();
-        let need_alloc = match cell.as_ref() {
-            Some(sc) => sc.cap_b < b_count,
-            None => true,
-        };
-        if need_alloc {
+        if cell.is_none() {
             *cell = Some(FlistQ38Scratch::alloc(&self.ctx, b_count)?);
+        } else if let Some(sc) = cell.as_mut() {
+            sc.ensure_wide(b_count)?;
         }
         let sc = cell.as_ref().unwrap();
-        Ok([
-            sc.d_x_q.ptr,
-            sc.d_x_sc.ptr,
-            sc.d_gu_out.ptr,
-            sc.d_act_q.ptr,
-            sc.d_act_sc.ptr,
-            sc.d_down_out.ptr,
-            sc.d_sh_gu_b1.ptr,
-            sc.d_sh_act_b1.ptr,
-            sc.d_w_i8.as_ref().map_or(0, |b| b.ptr),
-            sc.d_sh_i32.as_ref().map_or(0, |b| b.ptr),
-        ])
+        if b_count <= Q38_MAX_VERIFY_BATCH {
+            Ok([
+                sc.d_x_q.ptr,
+                sc.d_x_sc.ptr,
+                sc.d_gu_out.ptr,
+                sc.d_act_q.ptr,
+                sc.d_act_sc.ptr,
+                sc.d_down_out.ptr,
+                sc.d_sh_gu_b1.ptr,
+                sc.d_sh_act_b1.ptr,
+                0,
+                0,
+            ])
+        } else {
+            let w = sc.wide.as_ref().expect("wide FLIST scratch allocated");
+            Ok([
+                w.d_x_q.ptr,
+                w.d_x_sc.ptr,
+                w.d_gu_out.ptr,
+                w.d_act_q.ptr,
+                w.d_act_sc.ptr,
+                w.d_down_out.ptr,
+                sc.d_sh_gu_b1.ptr,
+                sc.d_sh_act_b1.ptr,
+                w.d_w_i8.as_ref().map_or(0, |b| b.ptr),
+                w.d_sh_i32.as_ref().map_or(0, |b| b.ptr),
+            ])
+        }
     }
 
     pub(super) fn flist_aux_handles(&self) -> (CUstream, CUevent, CUevent) {
@@ -1175,7 +1189,7 @@ impl Qwen38GpuEngine {
             .filter(|ch| ch.should_dispatch(b_count))
         {
             let (w_p, sc_p, bi_p) = self.lm_head.planes();
-            return ch.enqueue_greedy(
+            ch.enqueue_greedy(
                 &self.ctx,
                 stream,
                 self.pdl,
@@ -1188,30 +1202,31 @@ impl Qwen38GpuEngine {
                 bb.d_b_token_out.ptr,
                 self.d_pos.ptr,
                 b_count as i32,
+            )?;
+        } else {
+            self.launch_dense_projection(
+                stream,
+                &self.lm_head,
+                bb.mixed_ptr(b_count),
+                bb.d_b_logits.ptr,
+                b_count,
+            )?;
+            let (mut log_p, mut out_p, mut pos_p, mut bc) = (
+                bb.d_b_logits.ptr,
+                bb.d_b_token_out.ptr,
+                self.d_pos.ptr,
+                b_count as i32,
             );
+            let mut p_arg = kargs![log_p, out_p, pos_p, bc];
+            self.launch_kern(
+                stream,
+                self.fns.argmax_fast_batch,
+                (b_count as u32, 1),
+                1024,
+                &mut p_arg,
+                "q38_argmax_fast_batch",
+            )?;
         }
-        self.launch_dense_projection(
-            stream,
-            &self.lm_head,
-            bb.mixed_ptr(b_count),
-            bb.d_b_logits.ptr,
-            b_count,
-        )?;
-        let (mut log_p, mut out_p, mut pos_p, mut bc) = (
-            bb.d_b_logits.ptr,
-            bb.d_b_token_out.ptr,
-            self.d_pos.ptr,
-            b_count as i32,
-        );
-        let mut p_arg = kargs![log_p, out_p, pos_p, bc];
-        self.launch_kern(
-            stream,
-            self.fns.argmax_fast_batch,
-            (b_count as u32, 1),
-            1024,
-            &mut p_arg,
-            "q38_argmax_fast_batch",
-        )?;
         if self.basin_kv.is_some() {
             let (mut gpos_p, mut delta) = (self.d_global_pos.ptr, b_count as i32);
             let mut p_gadd = kargs![gpos_p, delta];
@@ -1384,6 +1399,7 @@ impl Qwen38GpuEngine {
             b.global_eff_pos = self.host_pos;
             let gp = self.host_pos as i32;
             drop(b);
+            self.ctx.sync_compute()?;
             return self
                 .d_global_pos
                 .copy_from_host_bytes_fenced(&gp.to_le_bytes());
@@ -1438,12 +1454,59 @@ impl Qwen38GpuEngine {
                 )?;
             }
         }
+        if self.loop_active() {
+            if let Some(ref adapter) = self.loop_adapter {
+                for (core_i, opt_q) in adapter.pass1_qsa.iter().enumerate() {
+                    let Some(p1q) = opt_q else { continue };
+                    let Some(qsa_idx) = b_ref.qsa_slot_of_layer[Q38_LAYERS + core_i] else {
+                        continue;
+                    };
+                    let total_toks = b_ref.stores[qsa_idx].total_tokens;
+                    if total_toks == 0 {
+                        continue;
+                    }
+                    b_ref.stores[qsa_idx].select_top_k_blocks(
+                        &b_ref.last_q_per_kv_head[qsa_idx],
+                        total_toks,
+                        &mut b_ref.sel_blocks,
+                    );
+                    let eff_len = b_ref.stores[qsa_idx].materialize_working_set_f16(
+                        &b_ref.sel_blocks,
+                        total_toks,
+                        &mut b_ref.stage_k,
+                        &mut b_ref.stage_v,
+                    );
+                    final_eff = eff_len;
+                    let bytes = eff_len * row_bytes;
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                p1q.k_cache_fp16.ptr,
+                                b_ref.stage_k.as_ptr().cast(),
+                                bytes,
+                                self.ctx.compute_stream,
+                            ),
+                            "HtoD(q38_basin_kv_compact_pass1_k)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                p1q.v_cache_fp16.ptr,
+                                b_ref.stage_v.as_ptr().cast(),
+                                bytes,
+                                self.ctx.compute_stream,
+                            ),
+                            "HtoD(q38_basin_kv_compact_pass1_v)",
+                        )?;
+                    }
+                }
+            }
+        }
         b_ref.global_eff_pos = final_eff;
         drop(b);
+        self.ctx.sync_compute()?;
         let gp = final_eff as i32;
         self.d_global_pos
-            .copy_from_host_bytes_fenced(&gp.to_le_bytes())?;
-        self.ctx.sync_compute()
+            .copy_from_host_bytes_fenced(&gp.to_le_bytes())
     }
 
     pub(super) fn forward_token_internal(

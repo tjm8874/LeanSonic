@@ -1566,7 +1566,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) flist_q38_moe_gemv_i8_dp4a(
         if (r < rows) {
             float sum = 0.0f;
             for (int k = 0; k < n_groups; ++k) {
-                sum += s_part[tid * n_groups + k];
+                sum = __fadd_rn(sum, s_part[tid * n_groups + k]);
             }
             const float r_sc = all_row_scales[static_cast<size_t>(exp_id) * rows + r];
             y_out[(static_cast<size_t>(b) * top_k + slot) * rows + r] = sum * r_sc;

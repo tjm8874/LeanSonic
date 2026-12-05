@@ -619,19 +619,71 @@ struct Z24LayerBases {
 mod mixed;
 use mixed::{LayerExpertPlan, MixedExperts, MixedPlacementPlan};
 
-struct FlistQ38Scratch {
-    ctx: Arc<CudaContextHandle>,
+struct FlistQ38WideScratch {
     cap_b: usize,
-    d_x_q: DeviceBuf,                 // [cap_b, 20 * 32] i32
-    d_x_sc: DeviceBuf,                // [cap_b, 20] f32
-    d_gu_out: DeviceBuf,              // [cap_b * 10, 1280] f32
-    d_act_q: DeviceBuf,               // [cap_b * 10, 5 * 32] i32
-    d_act_sc: DeviceBuf,              // [cap_b * 10, 5] f32
-    pub(super) d_down_out: DeviceBuf, // [cap_b * 10, 2560] f32
-    d_sh_gu_b1: DeviceBuf,            // [9, 1281] f32
-    d_sh_act_b1: DeviceBuf,           // [9, 640] f32
+    d_x_q: DeviceBuf,            // [cap_b, 20 * 32] i32
+    d_x_sc: DeviceBuf,           // [cap_b, 20] f32
+    d_gu_out: DeviceBuf,         // [cap_b * 10, 1280] f32
+    d_act_q: DeviceBuf,          // [cap_b * 10, 5 * 32] i32
+    d_act_sc: DeviceBuf,         // [cap_b * 10, 5] f32
+    d_down_out: DeviceBuf,       // [cap_b * 10, 2560] f32
     d_w_i8: Option<DeviceBuf>, // [512, 1280, 2560] i8 (`1.5625 GiB` reusable prefill unpack buffer)
     d_sh_i32: Option<DeviceBuf>, // [512, 2560, 20] i32 (`100 MiB` reusable group mult buffer)
+}
+
+impl FlistQ38WideScratch {
+    fn alloc(ctx: &Arc<CudaContextHandle>, cap_b: usize) -> Result<Self, String> {
+        let b = cap_b.max(Q38_MAX_BATCH);
+        let d_x_q = DeviceBuf::alloc_uninit(ctx, b * 20 * 32 * 4)?;
+        let d_x_sc = DeviceBuf::alloc_uninit(ctx, b * 20 * 4)?;
+        let d_gu_out = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * (2 * Q38_MOE_FF) * 4)?;
+        let d_act_q = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 5 * 32 * 4)?;
+        let d_act_sc = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 5 * 4)?;
+        let d_down_out = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * Q38_D * 4)?;
+        let want_predecode = b >= 512
+            && std::env::var("LEANSONIC_FLIST_PREDECODE").map_or(true, |v| v != "0")
+            && ctx
+                .mem_info()
+                .map(|(free, _)| free >= (3 << 30))
+                .unwrap_or(false);
+        let (d_w_i8, d_sh_i32) = if want_predecode {
+            match (
+                DeviceBuf::alloc_uninit(ctx, 512 * (2 * Q38_MOE_FF) * Q38_D),
+                DeviceBuf::alloc_uninit(ctx, 512 * Q38_D * 20 * 4),
+            ) {
+                (Ok(w_buf), Ok(sh_buf)) => (Some(w_buf), Some(sh_buf)),
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            cap_b: b,
+            d_x_q,
+            d_x_sc,
+            d_gu_out,
+            d_act_q,
+            d_act_sc,
+            d_down_out,
+            d_w_i8,
+            d_sh_i32,
+        })
+    }
+}
+
+struct FlistQ38Scratch {
+    ctx: Arc<CudaContextHandle>,
+    // Immutable `b <= Q38_MAX_VERIFY_BATCH` (`9`) slab + stream/events so captured
+    // `decode_graph`, `prefill_graph`, and `verify_graphs` never dangle when prefill grows `wide`.
+    d_x_q: DeviceBuf,       // [9, 20 * 32] i32
+    d_x_sc: DeviceBuf,      // [9, 20] f32
+    d_gu_out: DeviceBuf,    // [9 * 10, 1280] f32
+    d_act_q: DeviceBuf,     // [9 * 10, 5 * 32] i32
+    d_act_sc: DeviceBuf,    // [9 * 10, 5] f32
+    d_down_out: DeviceBuf,  // [9 * 10, 2560] f32
+    d_sh_gu_b1: DeviceBuf,  // [9, 1281] f32
+    d_sh_act_b1: DeviceBuf, // [9, 640] f32
+    wide: Option<FlistQ38WideScratch>,
     aux_stream: CUstream,
     ev_fork: CUevent,
     ev_join: CUevent,
@@ -639,7 +691,7 @@ struct FlistQ38Scratch {
 
 impl FlistQ38Scratch {
     fn alloc(ctx: &Arc<CudaContextHandle>, cap_b: usize) -> Result<Self, String> {
-        let b = cap_b.max(Q38_MAX_VERIFY_BATCH);
+        let b = Q38_MAX_VERIFY_BATCH;
         let mut aux_stream: CUstream = core::ptr::null_mut();
         let mut ev_fork: CUevent = core::ptr::null_mut();
         let mut ev_join: CUevent = core::ptr::null_mut();
@@ -667,26 +719,13 @@ impl FlistQ38Scratch {
         let d_sh_gu_b1 =
             DeviceBuf::alloc_uninit(ctx, Q38_MAX_VERIFY_BATCH * (2 * Q38_MOE_FF + 1) * 4)?;
         let d_sh_act_b1 = DeviceBuf::alloc_uninit(ctx, Q38_MAX_VERIFY_BATCH * Q38_MOE_FF * 4)?;
-        let want_predecode = b >= 512
-            && std::env::var("LEANSONIC_FLIST_PREDECODE").map_or(true, |v| v != "0")
-            && ctx
-                .mem_info()
-                .map(|(free, _)| free >= (3 << 30))
-                .unwrap_or(false);
-        let (d_w_i8, d_sh_i32) = if want_predecode {
-            match (
-                DeviceBuf::alloc_uninit(ctx, 512 * (2 * Q38_MOE_FF) * Q38_D),
-                DeviceBuf::alloc_uninit(ctx, 512 * Q38_D * 20 * 4),
-            ) {
-                (Ok(w_buf), Ok(sh_buf)) => (Some(w_buf), Some(sh_buf)),
-                _ => (None, None),
-            }
+        let wide = if cap_b > Q38_MAX_VERIFY_BATCH {
+            Some(FlistQ38WideScratch::alloc(ctx, cap_b)?)
         } else {
-            (None, None)
+            None
         };
         Ok(Self {
             ctx: Arc::clone(ctx),
-            cap_b: b,
             d_x_q,
             d_x_sc,
             d_gu_out,
@@ -695,12 +734,24 @@ impl FlistQ38Scratch {
             d_down_out,
             d_sh_gu_b1,
             d_sh_act_b1,
-            d_w_i8,
-            d_sh_i32,
+            wide,
             aux_stream,
             ev_fork,
             ev_join,
         })
+    }
+
+    fn ensure_wide(&mut self, b_count: usize) -> Result<(), String> {
+        if b_count <= Q38_MAX_VERIFY_BATCH {
+            return Ok(());
+        }
+        let need_wide = self.wide.as_ref().is_none_or(|w| w.cap_b < b_count);
+        if need_wide {
+            self.ctx.sync_compute()?;
+            self.wide = None;
+            self.wide = Some(FlistQ38WideScratch::alloc(&self.ctx, b_count)?);
+        }
+        Ok(())
     }
 }
 
@@ -1901,9 +1952,11 @@ const Q38_QSA_N_Q_HEAD: usize = 24;
 const Q38_QSA_HD: usize = 256;
 const Q38_QSA_ROPE_DIM: usize = 64;
 
+const Q38_BASIN_SLOTS_CAP: usize = Q38_LAYERS + crate::qwen38_loop_adapter::Q38_LOOP_CORE_LEN;
+
 pub(super) struct Q38BasinKvRuntime {
     pub(super) cfg: crate::basin_kv::BasinKvConfig,
-    qsa_slot_of_layer: [Option<usize>; Q38_LAYERS],
+    qsa_slot_of_layer: [Option<usize>; Q38_BASIN_SLOTS_CAP],
     stores: Vec<crate::basin_kv::BasinKvHostSlot>,
     pub(super) global_eff_pos: usize,
     stage_k: Vec<u16>,
@@ -1915,12 +1968,26 @@ pub(super) struct Q38BasinKvRuntime {
 
 impl Q38BasinKvRuntime {
     fn new(cfg: crate::basin_kv::BasinKvConfig, layers: &[Qwen38LayerGpu]) -> Self {
-        let mut qsa_slot_of_layer = [None; Q38_LAYERS];
+        let mut qsa_slot_of_layer = [None; Q38_BASIN_SLOTS_CAP];
         let mut stores = Vec::new();
         for (l_idx, layer) in layers.iter().enumerate() {
             if matches!(layer.attn, AttentionBranchGpu::Qsa { .. }) {
                 let idx = stores.len();
                 qsa_slot_of_layer[l_idx] = Some(idx);
+                stores.push(crate::basin_kv::BasinKvHostSlot::new(
+                    cfg,
+                    Q38_QSA_N_KV,
+                    Q38_QSA_HD,
+                    Q38_QSA_ROPE_DIM,
+                ));
+            }
+        }
+        // Disjoint Pass-1 QSA BasinKV slots (`48..64`) for Looped `T=2` core layers `16..32` (`#498`).
+        for core_i in 0..crate::qwen38_loop_adapter::Q38_LOOP_CORE_LEN {
+            let phys = crate::qwen38_loop_adapter::Q38_LOOP_CORE_START + core_i;
+            if matches!(layers[phys].attn, AttentionBranchGpu::Qsa { .. }) {
+                let idx = stores.len();
+                qsa_slot_of_layer[Q38_LAYERS + core_i] = Some(idx);
                 stores.push(crate::basin_kv::BasinKvHostSlot::new(
                     cfg,
                     Q38_QSA_N_KV,
@@ -2066,6 +2133,9 @@ fn optional_module_function(
     module: CUmodule,
     name: &str,
 ) -> Result<Option<CUfunction>, String> {
+    if crate::cuda_ffi::registered_module_has_symbol(module, name) == Some(false) {
+        return Ok(None);
+    }
     const CUDA_ERROR_NOT_FOUND: i32 = 500;
     let symbol = CString::new(name).unwrap();
     let mut function = core::ptr::null_mut();
@@ -2108,6 +2178,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
             "cuModuleLoadData(qwen38)",
         )?;
     }
+    crate::cuda_ffi::register_module_symbols(module, &module_image);
 
     let get_fn = |name| module_function(ctx, module, name);
 

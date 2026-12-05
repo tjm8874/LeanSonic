@@ -142,7 +142,11 @@ impl Inkling2GpuEngine {
                 "cuModuleLoadData",
             )?;
         }
+        crate::cuda_ffi::register_module_symbols(module, image);
         let get_fn = |name: &str| -> Result<CUfunction, String> {
+            if crate::cuda_ffi::registered_module_has_symbol(module, name) == Some(false) {
+                return Err(format!("CUDA symbol `{name}` not present in module image"));
+            }
             let c = CString::new(name).unwrap();
             let mut f: CUfunction = core::ptr::null_mut();
             unsafe {

@@ -1837,6 +1837,22 @@ impl Inkling2GpuEngine {
         Ok(host)
     }
 
+    pub fn read_last_spec_logits(&self) -> Result<Vec<f32>, String> {
+        self.ctx.sync_compute()?;
+        let mut host = vec![0.0f32; VOCAB];
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(
+                    host.as_mut_ptr().cast(),
+                    self.d_spec_logits.ptr,
+                    VOCAB * 4,
+                ),
+                "DtoH(spec_logits[0])",
+            )?;
+        }
+        Ok(host)
+    }
+
     pub fn cert_head_active(&self) -> bool {
         self.cert_head.is_some()
     }

@@ -169,6 +169,7 @@ struct Q4Kernels {
     vf_moe_flist_up_grouped: CUfunction,
     vf_moe_flist_down_grouped: CUfunction,
     vf_moe_reduce8_shared: CUfunction,
+    mask_logits_allow_bitset: CUfunction,
 }
 
 unsafe impl Send for Q4Kernels {}
@@ -282,6 +283,7 @@ impl Q4Kernels {
             vf_moe_flist_up_grouped: load("q4_vf_moe_flist_up_grouped")?,
             vf_moe_flist_down_grouped: load("q4_vf_moe_flist_down_grouped")?,
             vf_moe_reduce8_shared: load("q4_vf_moe_reduce8_shared")?,
+            mask_logits_allow_bitset: load("q4_mask_logits_allow_bitset")?,
         })
     }
 }
@@ -515,8 +517,13 @@ struct Q4SlotState {
     qsa_vs: Vec<Option<DeviceBuf>>, // 10 x Option<FP16 [max_ctx, 2]>
     qsa_idx_ring: Vec<DeviceBuf>,   // 10 x F32 [4, 128]
     qsa_idx_blk: Vec<DeviceBuf>,    // 10 x FP16 [max_ctx / 4 + 16, 128]
-    d_step_meta: DeviceBuf,         // I32 [2]: [tok_id, pos]
-    d_hc: DeviceBuf,                // F32 [8192]: post-L39 hc_hidden for MTP
+    mtp_k: Option<DeviceBuf>,       // Optional MTP QSA KV cache per slot (`Issue #498`)
+    mtp_v: Option<DeviceBuf>,
+    mtp_ks: Option<DeviceBuf>,
+    mtp_vs: Option<DeviceBuf>,
+    mtp_idx_ring: Option<DeviceBuf>,
+    d_step_meta: DeviceBuf, // I32 [2]: [tok_id, pos]
+    d_hc: DeviceBuf,        // F32 [8192]: post-L39 hc_hidden for MTP
 }
 
 pub struct Qwen4GpuEngine {
@@ -583,6 +590,8 @@ pub struct Qwen4GpuEngine {
     mtp: Option<mtp::Q4MtpDrafter>,
     dflash2: Option<crate::qwen4_dflash2::Qwen4DFlash2Drafter>,
     verify_snap: Option<mtp::Q4VerifySnap>,
+    d_allow_bitset: Option<DeviceBuf>,
+    allow_bitset_active: bool,
     // Runtime state
     zero_centered: i32,
     kv_int8: bool,
@@ -1410,6 +1419,8 @@ impl Qwen4GpuEngine {
             mtp: None,
             dflash2: None,
             verify_snap: None,
+            d_allow_bitset: None,
+            allow_bitset_active: false,
             ctx,
             fns,
             sharded,
@@ -1434,6 +1445,7 @@ impl Qwen4GpuEngine {
 
     pub fn reset(&mut self) -> Result<(), String> {
         self.ctx.bind_current()?;
+        let prev_pos = self.pos;
         self.pos = 0;
         self.ple_prev1 = Q4_PLE_EOS_ID;
         self.ple_prev2 = Q4_PLE_EOS_ID;
@@ -1501,8 +1513,42 @@ impl Qwen4GpuEngine {
                     )?;
                 }
             }
-            if let AttnLayerGpu::Qsa { idx_raw_k_ring, .. } = &mut mtp.layer0.attn {
+            if let AttnLayerGpu::Qsa {
+                k_cache,
+                v_cache,
+                k_scales,
+                v_scales,
+                idx_raw_k_ring,
+                ..
+            } = &mut mtp.layer0.attn
+            {
+                let clear_rows = (prev_pos + 16).min(self.max_ctx);
+                let row_bytes = 2 * 256 * if self.kv_int8 { 1 } else { 2 };
+                let clear_kv_bytes = (clear_rows * row_bytes).min(k_cache.byte_len);
                 unsafe {
+                    if clear_kv_bytes > 0 {
+                        check_cu(
+                            (self.ctx.api.cuMemsetD8_v2)(k_cache.ptr, 0, clear_kv_bytes),
+                            "zero mtp k_cache",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemsetD8_v2)(v_cache.ptr, 0, clear_kv_bytes),
+                            "zero mtp v_cache",
+                        )?;
+                    }
+                    if let (Some(ks), Some(vs)) = (k_scales.as_ref(), v_scales.as_ref()) {
+                        let clear_sc = (clear_rows * 4).min(ks.byte_len);
+                        if clear_sc > 0 {
+                            check_cu(
+                                (self.ctx.api.cuMemsetD8_v2)(ks.ptr, 0, clear_sc),
+                                "zero mtp k_scales",
+                            )?;
+                            check_cu(
+                                (self.ctx.api.cuMemsetD8_v2)(vs.ptr, 0, clear_sc),
+                                "zero mtp v_scales",
+                            )?;
+                        }
+                    }
                     check_cu(
                         (self.ctx.api.cuMemsetD8_v2)(
                             idx_raw_k_ring.ptr,
@@ -1532,13 +1578,81 @@ impl Qwen4GpuEngine {
         }
     }
 
-    /// Mask `QWEN_TOK_THINK_OPEN` (`248,068`) to `-INFINITY` across `rows` `[rows, Q4_VOCAB]` rows
-    /// when `self.forbid_thinking` is active (`Issue #497`, `0-ULP` no-op when `false`).
+    /// Upload a packed `uint32_t` vocabulary `AllowBitset` (`Grammar` / `tool_choice`, `Issue #498`).
+    /// Reuses a persistent `31,040 B` device buffer so dynamic per-token bitset updates preserve
+    /// captured CUDA Graphs and incur `0 B` VRAM growth across arbitrarily many decode cycles.
+    pub fn set_allow_bitset(&mut self, bitset: &crate::grammar::AllowBitset) -> Result<(), String> {
+        if bitset.n_vocab() != Q4_VOCAB {
+            return Err(format!(
+                "AllowBitset vocab {} != Q4_VOCAB {Q4_VOCAB}",
+                bitset.n_vocab()
+            ));
+        }
+        let byte_len = bitset.byte_len();
+        if self.d_allow_bitset.is_none() {
+            self.d_allow_bitset = Some(DeviceBuf::alloc_zeroed(&self.ctx, byte_len)?);
+        }
+        let dst = self.d_allow_bitset.as_ref().unwrap().ptr;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    dst,
+                    bitset.as_u32_slice().as_ptr().cast(),
+                    byte_len,
+                    self.ctx.compute_stream,
+                ),
+                "cuMemcpyHtoDAsync(q4_allow_bitset)",
+            )?;
+        }
+        if !self.allow_bitset_active {
+            self.allow_bitset_active = true;
+            self.decode_graph_logits = None;
+            if let Some(snap) = &mut self.verify_snap {
+                for g in &mut snap.verify_graphs {
+                    *g = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Disable active `AllowBitset` masking (`0-ULP` no-op restored).
+    pub fn clear_allow_bitset(&mut self) {
+        if self.allow_bitset_active {
+            self.allow_bitset_active = false;
+            self.decode_graph_logits = None;
+            if let Some(snap) = &mut self.verify_snap {
+                for g in &mut snap.verify_graphs {
+                    *g = None;
+                }
+            }
+        }
+    }
+
+    /// Apply `forbid_thinking` (`#497`) and/or `AllowBitset` (`Grammar`/`tool_choice`, `#498`) across
+    /// `rows` `[rows, Q4_VOCAB]` logit rows (`0-ULP` zero-overhead no-op when both are inactive).
     pub(crate) fn mask_think_open_if_forbidden(
         &self,
         logits_ptr: CUdeviceptr,
         rows: usize,
     ) -> Result<(), String> {
+        if self.allow_bitset_active {
+            if let Some(ref db) = self.d_allow_bitset {
+                let mut lg = logits_ptr;
+                let mut aw = db.ptr;
+                let mut args: [*mut c_void; 2] = [
+                    (&mut lg as *mut CUdeviceptr).cast(),
+                    (&mut aw as *mut CUdeviceptr).cast(),
+                ];
+                self.launch(
+                    self.fns.mask_logits_allow_bitset,
+                    (Q4_VOCAB / 256) as u32,
+                    rows as u32,
+                    256,
+                    &mut args,
+                )?;
+            }
+        }
         if !self.forbid_thinking {
             return Ok(());
         }
@@ -4419,9 +4533,17 @@ impl Qwen4GpuEngine {
                 qsa_vs,
                 qsa_idx_ring,
                 qsa_idx_blk,
+                mtp_k: None,
+                mtp_v: None,
+                mtp_ks: None,
+                mtp_vs: None,
+                mtp_idx_ring: None,
                 d_step_meta: DeviceBuf::alloc_zeroed(&self.ctx, 8)?,
                 d_hc: DeviceBuf::alloc_zeroed(&self.ctx, Q4_HC_D * 4)?,
             });
+        }
+        if self.mtp.is_some() {
+            self.ensure_extra_slots_mtp_kv()?;
         }
         if n_slots > 1 {
             if self.pf_scratch.is_none() {
@@ -4432,6 +4554,22 @@ impl Qwen4GpuEngine {
             }
             if self.d_argmax_c4.is_none() {
                 self.d_argmax_c4 = Some(DeviceBuf::alloc_zeroed(&self.ctx, 4 * 4)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_extra_slots_mtp_kv(&mut self) -> Result<(), String> {
+        let kv_bytes = self.max_ctx * 2 * 256 * if self.kv_int8 { 1 } else { 2 };
+        for s in &mut self.extra_slots {
+            if s.mtp_k.is_none() {
+                s.mtp_k = Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_bytes)?);
+                s.mtp_v = Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_bytes)?);
+                s.mtp_idx_ring = Some(DeviceBuf::alloc_zeroed(&self.ctx, 4 * 128 * 4)?);
+                if self.kv_int8 {
+                    s.mtp_ks = Some(DeviceBuf::alloc_zeroed(&self.ctx, self.max_ctx * 4)?);
+                    s.mtp_vs = Some(DeviceBuf::alloc_zeroed(&self.ctx, self.max_ctx * 4)?);
+                }
             }
         }
         Ok(())
@@ -4483,6 +4621,27 @@ impl Qwen4GpuEngine {
                     core::mem::swap(idx_raw_k_ring, &mut s.qsa_idx_ring[qi]);
                     core::mem::swap(idx_block_k, &mut s.qsa_idx_blk[qi]);
                     qi += 1;
+                }
+            }
+        }
+        if let Some(mtp) = &mut self.mtp {
+            if let AttnLayerGpu::Qsa {
+                k_cache,
+                v_cache,
+                k_scales,
+                v_scales,
+                idx_raw_k_ring,
+                ..
+            } = &mut mtp.layer0.attn
+            {
+                if let (Some(mk), Some(mv), Some(mr)) =
+                    (s.mtp_k.as_mut(), s.mtp_v.as_mut(), s.mtp_idx_ring.as_mut())
+                {
+                    core::mem::swap(k_cache, mk);
+                    core::mem::swap(v_cache, mv);
+                    core::mem::swap(k_scales, &mut s.mtp_ks);
+                    core::mem::swap(v_scales, &mut s.mtp_vs);
+                    core::mem::swap(idx_raw_k_ring, mr);
                 }
             }
         }
@@ -5558,6 +5717,7 @@ impl Qwen4GpuEngine {
             c_i32,
             0,
         )?;
+        self.mask_think_open_if_forbidden(logits_c4, c)?;
         {
             let mut lg = logits_c4;
             let mut out = argmax_c4;
@@ -5983,6 +6143,87 @@ mod tests {
         }
         eprintln!(
             "[PASS] q4_pf_embed_hc4_65537_rows_0ulp_parity: 65,537 rows (> 65,535 grid.y limit) 0-ULP bit-identical"
+        );
+    }
+
+    #[test]
+    fn q4_mask_logits_allow_bitset_c4_0ulp_parity() {
+        let mut bitset = crate::grammar::AllowBitset::new_all(Q4_VOCAB);
+        for tid in (0..Q4_VOCAB).step_by(7) {
+            bitset.disallow(tid);
+        }
+        bitset.disallow(crate::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN as usize);
+        bitset.disallow(crate::qwen_bpe::QWEN_TOK_THINK_OPEN as usize);
+        assert_eq!(bitset.byte_len(), (Q4_VOCAB / 32) * 4);
+
+        let Ok(ctx) = CudaContextHandle::init(0) else {
+            return;
+        };
+        let fns = Q4Kernels::compile(&ctx).expect("compile qwen4 kernels");
+        const ROWS: usize = 4;
+        let mut h_logits: Vec<f32> = (0..(ROWS * Q4_VOCAB))
+            .map(|i| ((i % 997) as f32) * 0.0125 - 4.0)
+            .collect();
+        let mut h_ref = h_logits.clone();
+        for r in 0..ROWS {
+            bitset.apply_to_logits(&mut h_ref[r * Q4_VOCAB..(r + 1) * Q4_VOCAB]);
+        }
+
+        let d_logits = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(h_logits.as_ptr().cast(), h_logits.len() * 4)
+        })
+        .expect("alloc d_logits");
+        let d_allow = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(bitset.as_u32_slice().as_ptr().cast(), bitset.byte_len())
+        })
+        .expect("alloc d_allow");
+
+        let mut lg = d_logits.ptr;
+        let mut aw = d_allow.ptr;
+        let mut args: [*mut c_void; 2] = [
+            (&mut lg as *mut CUdeviceptr).cast(),
+            (&mut aw as *mut CUdeviceptr).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.mask_logits_allow_bitset,
+                    (Q4_VOCAB / 256) as u32,
+                    ROWS as u32,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "mask_logits_allow_bitset",
+            )
+            .expect("launch mask_logits_allow_bitset");
+        }
+        ctx.sync_compute().expect("sync mask");
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(
+                    h_logits.as_mut_ptr().cast(),
+                    d_logits.ptr,
+                    h_logits.len() * 4,
+                ),
+                "DtoH(masked_logits)",
+            )
+            .expect("DtoH masked_logits");
+        }
+        for (idx, (&g, &r)) in h_logits.iter().zip(&h_ref).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                r.to_bits(),
+                "0-ULP mismatch in q4_mask_logits_allow_bitset at flat index {idx}"
+            );
+        }
+        eprintln!(
+            "[PASS] q4_mask_logits_allow_bitset_c4_0ulp_parity: 4 x {Q4_VOCAB} logits 0-ULP bit-identical"
         );
     }
 }
