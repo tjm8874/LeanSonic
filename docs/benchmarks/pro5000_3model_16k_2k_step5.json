@@ -1,0 +1,81 @@
+{
+  "schema_version": "leansonic.step5_qwen4_roofline.v1",
+  "release": "v2.9.0",
+  "issue": "#516",
+  "depends_on": "#510 (v2.8.0) & #511 (v2.8.1)",
+  "hardware": {
+    "gpu_name": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "arch": "sm_120a",
+    "sm_count": 110,
+    "l2_bytes": 100663296,
+    "total_vram_gib": 71.12,
+    "sustained_gddr7_read_gbs": 1229.0,
+    "sustained_tc_bf16_tflops": 290.3,
+    "sustained_tc_mxfp8_tflops": 579.5,
+    "sustained_tc_nvfp4_tflops": 1160.1
+  },
+  "qwen4_v290_preset_a": {
+    "spec": "gdn=q8,qsa=q8,shared=q8,hc=fp8 + 2-term mxf4nvf4.block_scale prefill MoE",
+    "vram_18k_gib": 20.39,
+    "vram_128k_fp16_gib": 22.62,
+    "extra_prefill_vram_bytes": 0,
+    "eval_kld_vs_bf16": {
+      "solo_decode_mean_kld": 0.1334,
+      "solo_decode_top1_pct": 83.07,
+      "prefill_all_mean_kld": 0.1279,
+      "prefill_all_p99_kld": 0.6916,
+      "prefill_all_max_kld": 1.3719,
+      "prefill_all_top1_pct": 85.04,
+      "prefill_all_top1_matches": "216/254",
+      "prefill_then_decode_mean_kld": 0.1282,
+      "prefill_then_decode_top1_pct": 83.86
+    },
+    "canary_128k_long": {
+      "passed": "4/4",
+      "needle_16k_prefill_tok_s": 14027.4,
+      "needle_128k_50_prefill_tok_s": 12045.6,
+      "needle_128k_90_prefill_tok_s": 11959.6
+    },
+    "prefill_abba_tok_s": {
+      "cold_16k_v281_ctl": 9448.0,
+      "cold_16k_v290": [13481.3, 13704.6, 13708.6],
+      "warm_16k_v281_ctl": 11213.0,
+      "warm_16k_v290": [14229.4, 14289.5, 14301.7],
+      "cold_64k_v280": 10430.3,
+      "cold_64k_v290": [12839.9, 12912.4],
+      "warm_64k_v290": [13046.4, 13101.1]
+    },
+    "decode_16k_to_2k_real_code": {
+      "solo_tok_s": [205.2, 207.3],
+      "mtp_spec4_tok_s": 241.5,
+      "dflash2_auto_tok_s": [347.4, 347.9, 349.4],
+      "dflash2_spec4_tok_s": [345.2, 353.3],
+      "tokens_sha256": "0ac8f716055171ebe6a398ee710331f22967eb4b68925a6fb896b01eb80c496f",
+      "zero_ulp_solo_eq_mtp_eq_dflash2": true
+    },
+    "decode_16k_to_2k_synth": {
+      "solo_tok_s": 206.8,
+      "mtp_spec4_tok_s": 604.5,
+      "dflash2_auto_tok_s": [796.8, 797.3, 809.6],
+      "tokens_sha256": "90abf490c352880d79b96f0a394f4f31f60048faff64c1393b65513df8a84087",
+      "zero_ulp_solo_eq_mtp_eq_dflash2": true
+    }
+  },
+  "qwen4_v290_preset_b": {
+    "spec": "gdn=q6,qsa=q6,shared=q8,hc=fp8 + 2-term mxf4nvf4.block_scale prefill MoE",
+    "vram_18k_gib": 20.09,
+    "vram_128k_fp16_gib": 22.32,
+    "cold_16k_prefill_tok_s": 12534.6,
+    "real_code_dflash2_auto_tok_s": 305.7,
+    "synth_dflash2_auto_tok_s": 784.6
+  },
+  "gates": {
+    "lean4_theorems": 24,
+    "custom_axioms": 0,
+    "sass_sm120a_sm121a_spills": 0,
+    "odd_ur_ldgsts": 0,
+    "compute_sanitizer_padding_bytes": 65536,
+    "compute_sanitizer_green_errors": 0,
+    "compute_sanitizer_red_planted_exit_code": 77
+  }
+}

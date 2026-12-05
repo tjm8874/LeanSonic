@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::cuda_ffi::{
-    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CapturedGraphExec,
-    CudaContextHandle, DeviceBuf, PinnedHostBuf,
+    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUevent, CUfunction, CUmodule,
+    CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -208,13 +208,20 @@ struct Q4Kernels {
     pf_fp8_quant_act: CUfunction,
     bq_i8_quant_act_w8: CUfunction,
     bq_gemv_b8: CUfunction,
+    bq_gemv_1r_b8: CUfunction,
+    bq_gemv_multi4_b8: CUfunction,
     bq_gemv_small_b8: CUfunction,
     bq_shared_gate_up_swiglu_b8: CUfunction,
     bq_hc_down_inj_b8: CUfunction,
     bq_hc_up_mix4_b8: CUfunction,
+    #[allow(dead_code)]
     pf_bq_gemm_tc_128x128: CUfunction,
     pf_bq_gemm_tc_64x128: CUfunction,
     pf_hc_up_mix4_bq_tc: CUfunction,
+    // Phase 9 (v2.9.0 / Issue #516) Native SM120a 2-Term `mxf4nvf4.block_scale` MoE Prefill
+    pf_quant_nvfp4_2term: CUfunction,
+    pf_moe_nvfp4_up_mxf4: CUfunction,
+    pf_moe_nvfp4_down_mxf4: CUfunction,
 }
 
 unsafe impl Send for Q4Kernels {}
@@ -349,6 +356,8 @@ impl Q4Kernels {
             pf_fp8_quant_act: load("q4_pf_fp8_quant_act")?,
             bq_i8_quant_act_w8: load("q4_bq_i8_quant_act_w8")?,
             bq_gemv_b8: load("q4_bq_gemv_b8")?,
+            bq_gemv_1r_b8: load("q4_bq_gemv_1r_b8")?,
+            bq_gemv_multi4_b8: load("q4_bq_gemv_multi4_b8")?,
             bq_gemv_small_b8: load("q4_bq_gemv_small_b8")?,
             bq_shared_gate_up_swiglu_b8: load("q4_bq_shared_gate_up_swiglu_b8")?,
             bq_hc_down_inj_b8: load("q4_bq_hc_down_inj_b8")?,
@@ -362,6 +371,9 @@ impl Q4Kernels {
             },
             pf_bq_gemm_tc_64x128: load("q4_pf_bq_gemm_tc_64x128")?,
             pf_hc_up_mix4_bq_tc: load("q4_pf_hc_up_mix4_bq_tc")?,
+            pf_quant_nvfp4_2term: load("q4_pf_quant_nvfp4_2term")?,
+            pf_moe_nvfp4_up_mxf4: load("q4_pf_moe_nvfp4_up_mxf4")?,
+            pf_moe_nvfp4_down_mxf4: load("q4_pf_moe_nvfp4_down_mxf4")?,
         })
     }
 }
@@ -473,49 +485,67 @@ const Q4_PF_MAX_B: usize = 4096;
 /// (`B <= 4096` on >=12 GiB headroom, `2048` on >=6 GiB, `1024` on >=20 GiB total, `256` on 16 GB).
 struct Q4PrefillScratch {
     max_b: usize,
-    tok_ids: DeviceBuf,       // I32 [B]
-    hc: DeviceBuf,            // F32 [B, 8192]
-    hc_norm: DeviceBuf,       // F32 [B, 8192]
-    hc_low: DeviceBuf,        // F32 [B, 256]
-    hc_up: DeviceBuf,         // F32 [B, 8192]
-    hc_inj: DeviceBuf,        // F32 [B, 4]
-    hc_inj_tmp: DeviceBuf,    // F32 [B, 4]
-    x: DeviceBuf,             // F32 [B, 2048]
-    x_bf16: DeviceBuf,        // BF16 [B, 8192] / E4M3 [B*8, 512] staging for TC GEMM & MoE
-    branch: DeviceBuf,        // F32 [B, 2048]
-    ple_emb: DeviceBuf,       // F32 [B, 2048]
-    ple_key: DeviceBuf,       // F32 [B, 8192]
-    ple_val: DeviceBuf,       // F32 [B, 2048]
-    qkv: DeviceBuf,           // F32 [B, 8192]
-    qkv_norm: DeviceBuf,      // F32 [B, 8192]
-    z: DeviceBuf,             // F32 [B, 4096]
-    a: DeviceBuf,             // F32 [B, 32]
-    b: DeviceBuf,             // F32 [B, 32]
-    attn_raw: DeviceBuf,      // F32 [B, 4096]
-    attn_out: DeviceBuf,      // F32 [B, 4096]
-    q_rot: DeviceBuf,         // F32 [B, 4096]
-    q_gate: DeviceBuf,        // F32 [B, 4096]
-    k_tmp: DeviceBuf,         // F32 [B, 512]
-    v_tmp: DeviceBuf,         // F32 [B, 512]
-    router_logits: DeviceBuf, // F32 [B, 256]
-    top8_ids: DeviceBuf,      // I32 [B, 8]
-    top8_w: DeviceBuf,        // F32 [B, 8]
-    exp_offsets: DeviceBuf,   // I32 [257]
-    exp_tok_idx: DeviceBuf,   // I32 [B * 8]
-    exp_slot_idx: DeviceBuf,  // I32 [B * 8]
-    moe_mid: DeviceBuf,       // F32 [B, 8, 512]
-    moe_down_out: DeviceBuf,  // F32 [B, 8, 2048] (0-ULP deterministic reduce buffer)
-    flist_xq: DeviceBuf,      // I32 [B * 8 * 128] (max(B*512, B*8*128))
-    flist_xsc: DeviceBuf,     // F32 [B * 8 * 4]
-    sh_g: DeviceBuf,          // F32 [B, 512]
-    sh_u: DeviceBuf,          // F32 [B, 512]
-    sh_mid: DeviceBuf,        // F32 [B, 512]
-    sh_out: DeviceBuf,        // F32 [B, 2048]
-    sh_gate: DeviceBuf,       // F32 [B]
-    h_ple_emb: PinnedHostBuf, // Pinned F32 [B, 2048] for zero-fault async PLE HtoD!
+    tok_ids: DeviceBuf,            // I32 [B]
+    hc: DeviceBuf,                 // F32 [B, 8192]
+    hc_norm: DeviceBuf,            // F32 [B, 8192]
+    hc_low: DeviceBuf,             // F32 [B, 256]
+    hc_up: DeviceBuf,              // F32 [B, 8192]
+    hc_inj: DeviceBuf,             // F32 [B, 4]
+    hc_inj_tmp: DeviceBuf,         // F32 [B, 4]
+    x: DeviceBuf,                  // F32 [B, 2048]
+    x_bf16: DeviceBuf,             // BF16 [B, 8192] / E4M3 [B*8, 512] staging for TC GEMM & MoE
+    branch: DeviceBuf,             // F32 [B, 2048]
+    ple_emb: DeviceBuf,            // F32 [B, 2048]
+    ple_key: DeviceBuf,            // F32 [B, 8192]
+    ple_val: DeviceBuf,            // F32 [B, 2048]
+    qkv: DeviceBuf,                // F32 [B, 8192]
+    qkv_norm: DeviceBuf,           // F32 [B, 8192]
+    z: DeviceBuf,                  // F32 [B, 4096]
+    a: DeviceBuf,                  // F32 [B, 32]
+    b: DeviceBuf,                  // F32 [B, 32]
+    attn_raw: DeviceBuf,           // F32 [B, 4096]
+    attn_out: DeviceBuf,           // F32 [B, 4096]
+    q_rot: DeviceBuf,              // F32 [B, 4096]
+    q_gate: DeviceBuf,             // F32 [B, 4096]
+    k_tmp: DeviceBuf,              // F32 [B, 512]
+    v_tmp: DeviceBuf,              // F32 [B, 512]
+    router_logits: DeviceBuf,      // F32 [B, 256]
+    top8_ids: DeviceBuf,           // I32 [B, 8]
+    top8_w: DeviceBuf,             // F32 [B, 8]
+    exp_offsets: DeviceBuf,        // I32 [257]
+    exp_tok_idx: DeviceBuf,        // I32 [B * 8]
+    exp_slot_idx: DeviceBuf,       // I32 [B * 8]
+    moe_mid: DeviceBuf,            // F32 [B, 8, 512]
+    moe_down_out: DeviceBuf,       // F32 [B, 8, 2048] (0-ULP deterministic reduce buffer)
+    flist_xq: DeviceBuf,           // I32 [B * 8 * 128] (max(B*512, B*8*128))
+    flist_xsc: DeviceBuf,          // F32 [B * 8 * 4]
+    sh_g: DeviceBuf,               // F32 [B, 512]
+    sh_u: DeviceBuf,               // F32 [B, 512]
+    sh_mid: DeviceBuf,             // F32 [B, 512]
+    sh_out: DeviceBuf,             // F32 [B, 2048]
+    sh_gate: DeviceBuf,            // F32 [B]
+    h_ple_emb: [PinnedHostBuf; 2], // Double-buffered Pinned F32 [B, 2048] for overlapped CPU Engram gather + HtoD!
+    h_tok_ids: [PinnedHostBuf; 2], // Double-buffered Pinned I32 [B] for async token-ID HtoD!
+    h2d_done: [CUevent; 2],
+    ctx_ref: Arc<CudaContextHandle>,
     x_bf16_src: core::cell::Cell<CUdeviceptr>,
     x_q8_src: core::cell::Cell<CUdeviceptr>,
     x_quant_fmt: core::cell::Cell<i32>,
+}
+
+unsafe impl Send for Q4PrefillScratch {}
+unsafe impl Sync for Q4PrefillScratch {}
+
+impl Drop for Q4PrefillScratch {
+    fn drop(&mut self) {
+        for &ev in &self.h2d_done {
+            if !ev.is_null() {
+                unsafe {
+                    let _ = (self.ctx_ref.api.cuEventDestroy_v2)(ev);
+                }
+            }
+        }
+    }
 }
 
 impl Q4PrefillScratch {
@@ -560,10 +590,7 @@ impl Q4PrefillScratch {
             router_logits: DeviceBuf::alloc_zeroed(ctx, b * Q4_EXP * 4)?,
             top8_ids: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
             top8_w: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
-            exp_offsets: DeviceBuf::alloc_zeroed(
-                ctx,
-                (Q4_EXP + 2 + (b * Q4_TOP_K).div_ceil(64) + Q4_EXP + 16) * 4,
-            )?,
+            exp_offsets: DeviceBuf::alloc_zeroed(ctx, 4096 * 4)?,
             exp_tok_idx: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
             exp_slot_idx: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
             moe_mid: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * Q4_MOE_FF * 4)?,
@@ -575,7 +602,24 @@ impl Q4PrefillScratch {
             sh_mid: DeviceBuf::alloc_zeroed(ctx, b * Q4_MOE_FF * 4)?,
             sh_out: DeviceBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
             sh_gate: DeviceBuf::alloc_zeroed(ctx, b * 4)?,
-            h_ple_emb: PinnedHostBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
+            h_ple_emb: [
+                PinnedHostBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
+                PinnedHostBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
+            ],
+            h_tok_ids: [
+                PinnedHostBuf::alloc_zeroed(ctx, b * 4)?,
+                PinnedHostBuf::alloc_zeroed(ctx, b * 4)?,
+            ],
+            h2d_done: {
+                let mut ev0: CUevent = core::ptr::null_mut();
+                let mut ev1: CUevent = core::ptr::null_mut();
+                unsafe {
+                    check_cu((ctx.api.cuEventCreate)(&mut ev0, 2), "cuEventCreate(pf0)")?;
+                    check_cu((ctx.api.cuEventCreate)(&mut ev1, 2), "cuEventCreate(pf1)")?;
+                }
+                [ev0, ev1]
+            },
+            ctx_ref: Arc::clone(ctx),
             x_bf16_src: core::cell::Cell::new(0),
             x_q8_src: core::cell::Cell::new(0),
             x_quant_fmt: core::cell::Cell::new(-1),
@@ -686,6 +730,7 @@ pub struct Qwen4GpuEngine {
     pub is_flist: bool,
     pub dense_quant_profile: dense_quant::Q4DenseQuantProfile,
     pub forbid_thinking: bool,
+    pub(super) use_mxf4_moe_prefill: bool,
     ple_prev1: i64,
     ple_prev2: i64,
 }
@@ -821,9 +866,7 @@ impl Qwen4GpuEngine {
             self.forbid_thinking = forbid;
             self.decode_graph_logits = None;
             if let Some(snap) = &mut self.verify_snap {
-                for g in &mut snap.verify_graphs {
-                    *g = None;
-                }
+                snap.clear_graphs();
             }
         }
     }
@@ -835,6 +878,9 @@ impl Qwen4GpuEngine {
         if !use_graph {
             self.decode_graph_logits = None;
             self.decode_graph_nologits = None;
+            if let Some(snap) = &mut self.verify_snap {
+                snap.clear_graphs();
+            }
         }
     }
 
@@ -868,9 +914,7 @@ impl Qwen4GpuEngine {
             self.allow_bitset_active = true;
             self.decode_graph_logits = None;
             if let Some(snap) = &mut self.verify_snap {
-                for g in &mut snap.verify_graphs {
-                    *g = None;
-                }
+                snap.clear_graphs();
             }
         }
         Ok(())
@@ -882,9 +926,7 @@ impl Qwen4GpuEngine {
             self.allow_bitset_active = false;
             self.decode_graph_logits = None;
             if let Some(snap) = &mut self.verify_snap {
-                for g in &mut snap.verify_graphs {
-                    *g = None;
-                }
+                snap.clear_graphs();
             }
         }
     }
@@ -1108,6 +1150,14 @@ impl Qwen4GpuEngine {
                 256,
                 &mut args,
             )
+        } else if rows <= 4096 && cols <= 4096 {
+            self.launch(
+                self.fns.bq_gemv_1r_b8,
+                (rows as u32).div_ceil(8),
+                gy,
+                256,
+                &mut args,
+            )
         } else {
             self.launch(
                 self.fns.bq_gemv_b8,
@@ -1117,6 +1167,98 @@ impl Qwen4GpuEngine {
                 &mut args,
             )
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gemv_bq_multi4_launch(
+        &self,
+        t0: (&dense_quant::BlockQuantGpu, CUdeviceptr, i32),
+        t1: (&dense_quant::BlockQuantGpu, CUdeviceptr, i32),
+        t2: Option<(&dense_quant::BlockQuantGpu, CUdeviceptr, i32)>,
+        t3: Option<(&dense_quant::BlockQuantGpu, CUdeviceptr, i32)>,
+        x_f32: CUdeviceptr,
+        xq_pre: CUdeviceptr,
+        xsc_pre: CUdeviceptr,
+        cols: i32,
+        b: i32,
+    ) -> Result<(), String> {
+        let mut wm0 = t0.0.main.ptr;
+        let mut wa0 = t0.0.aux.as_ref().map_or(0, |buf| buf.ptr);
+        let mut ws0 = t0.0.scales_f16.ptr;
+        let mut y0 = t0.1;
+        let mut r0 = t0.2;
+
+        let mut wm1 = t1.0.main.ptr;
+        let mut wa1 = t1.0.aux.as_ref().map_or(0, |buf| buf.ptr);
+        let mut ws1 = t1.0.scales_f16.ptr;
+        let mut y1 = t1.1;
+        let mut r1 = t1.2;
+
+        let (mut wm2, mut wa2, mut ws2, mut y2, mut r2) = if let Some((bq, y, r)) = t2 {
+            (
+                bq.main.ptr,
+                bq.aux.as_ref().map_or(0, |buf| buf.ptr),
+                bq.scales_f16.ptr,
+                y,
+                r,
+            )
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+        let (mut wm3, mut wa3, mut ws3, mut y3, mut r3) = if let Some((bq, y, r)) = t3 {
+            (
+                bq.main.ptr,
+                bq.aux.as_ref().map_or(0, |buf| buf.ptr),
+                bq.scales_f16.ptr,
+                y,
+                r,
+            )
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+
+        let mut xf = x_f32;
+        let mut xq = xq_pre;
+        let mut xs = xsc_pre;
+        let mut c = cols;
+        let mut bb = b;
+        let mut fmt = t0.0.fmt.as_kernel_fmt().unwrap_or(0);
+        let mut args: [*mut c_void; 26] = [
+            (&mut wm0 as *mut CUdeviceptr).cast(),
+            (&mut wa0 as *mut CUdeviceptr).cast(),
+            (&mut ws0 as *mut CUdeviceptr).cast(),
+            (&mut y0 as *mut CUdeviceptr).cast(),
+            (&mut r0 as *mut i32).cast(),
+            (&mut wm1 as *mut CUdeviceptr).cast(),
+            (&mut wa1 as *mut CUdeviceptr).cast(),
+            (&mut ws1 as *mut CUdeviceptr).cast(),
+            (&mut y1 as *mut CUdeviceptr).cast(),
+            (&mut r1 as *mut i32).cast(),
+            (&mut wm2 as *mut CUdeviceptr).cast(),
+            (&mut wa2 as *mut CUdeviceptr).cast(),
+            (&mut ws2 as *mut CUdeviceptr).cast(),
+            (&mut y2 as *mut CUdeviceptr).cast(),
+            (&mut r2 as *mut i32).cast(),
+            (&mut wm3 as *mut CUdeviceptr).cast(),
+            (&mut wa3 as *mut CUdeviceptr).cast(),
+            (&mut ws3 as *mut CUdeviceptr).cast(),
+            (&mut y3 as *mut CUdeviceptr).cast(),
+            (&mut r3 as *mut i32).cast(),
+            (&mut xf as *mut CUdeviceptr).cast(),
+            (&mut xq as *mut CUdeviceptr).cast(),
+            (&mut xs as *mut CUdeviceptr).cast(),
+            (&mut c as *mut i32).cast(),
+            (&mut bb as *mut i32).cast(),
+            (&mut fmt as *mut i32).cast(),
+        ];
+        let tot_rows = (r0 + r1 + r2 + r3) as u32;
+        self.launch(
+            self.fns.bq_gemv_multi4_b8,
+            tot_rows.div_ceil(16),
+            (b as u32).div_ceil(8),
+            256,
+            &mut args,
+        )
     }
 
     fn gemv_dense(
@@ -1292,7 +1434,7 @@ impl Qwen4GpuEngine {
                 (&mut bb as *mut i32).cast(),
                 (&mut fmt_d as *mut i32).cast(),
             ];
-            let gx_dn = 128u32 + if inj != 0 && hi != 0 { 2 } else { 0 };
+            let gx_dn = 256u32 + if inj != 0 && hi != 0 { 2 } else { 0 };
             self.launch(self.fns.bq_hc_down_inj_b8, gx_dn, gy, 256, &mut a_dn)?;
         }
         {

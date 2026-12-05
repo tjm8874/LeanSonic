@@ -27,15 +27,41 @@ impl Qwen4GpuEngine {
                 conv_state,
                 ssm_state,
             } => {
-                self.gemv_dense(
-                    in_proj_qkv,
-                    self.d_x.ptr,
-                    self.d_qkv.ptr,
-                    8192,
-                    Q4_D as i32,
-                    0,
-                )?;
-                self.gemv_dense(in_proj_z, self.d_x.ptr, self.d_z.ptr, 4096, Q4_D as i32, 0)?;
+                match (in_proj_qkv, in_proj_z) {
+                    (DenseWeight::BlockQuant(bq_qkv), DenseWeight::BlockQuant(bq_z))
+                        if bq_qkv.fmt == bq_z.fmt =>
+                    {
+                        self.gemv_bq_multi4_launch(
+                            (bq_qkv, self.d_qkv.ptr, 8192),
+                            (bq_z, self.d_z.ptr, 4096),
+                            None,
+                            None,
+                            self.d_x.ptr,
+                            0,
+                            0,
+                            Q4_D as i32,
+                            1,
+                        )?;
+                    }
+                    _ => {
+                        self.gemv_dense(
+                            in_proj_qkv,
+                            self.d_x.ptr,
+                            self.d_qkv.ptr,
+                            8192,
+                            Q4_D as i32,
+                            0,
+                        )?;
+                        self.gemv_dense(
+                            in_proj_z,
+                            self.d_x.ptr,
+                            self.d_z.ptr,
+                            4096,
+                            Q4_D as i32,
+                            0,
+                        )?;
+                    }
+                }
                 // Fused in_proj_a[32] + in_proj_b[32] (Issue #491 Insight B, -30 launches/tok)
                 self.gemv_small_pair(
                     in_proj_a.ptr,
@@ -49,6 +75,15 @@ impl Qwen4GpuEngine {
                     0,
                     0,
                 )?;
+                let fuse_out_i8 = matches!(
+                    out_proj,
+                    DenseWeight::BlockQuant(dense_quant::BlockQuantGpu {
+                        fmt: dense_quant::Q4DenseFmt::Q8
+                            | dense_quant::Q4DenseFmt::Q6
+                            | dense_quant::Q4DenseFmt::Q4,
+                        ..
+                    })
+                );
                 let mut qkv = self.d_qkv.ptr;
                 let mut z = self.d_z.ptr;
                 let mut a = self.d_a.ptr;
@@ -61,7 +96,9 @@ impl Qwen4GpuEngine {
                 let mut ss = ssm_state.ptr;
                 let mut out = self.d_attn_out.ptr;
                 let mut sm = self.d_step_meta.ptr;
-                let mut args: [*mut c_void; 12] = [
+                let mut oq = if fuse_out_i8 { self.d_flist_xq.ptr } else { 0 };
+                let mut osc = if fuse_out_i8 { self.d_flist_xsc.ptr } else { 0 };
+                let mut args: [*mut c_void; 14] = [
                     (&mut qkv as *mut CUdeviceptr).cast(),
                     (&mut z as *mut CUdeviceptr).cast(),
                     (&mut a as *mut CUdeviceptr).cast(),
@@ -74,16 +111,37 @@ impl Qwen4GpuEngine {
                     (&mut ss as *mut CUdeviceptr).cast(),
                     (&mut out as *mut CUdeviceptr).cast(),
                     (&mut sm as *mut CUdeviceptr).cast(),
+                    (&mut oq as *mut CUdeviceptr).cast(),
+                    (&mut osc as *mut CUdeviceptr).cast(),
                 ];
                 self.launch(self.fns.gdn_decode_step, 32, 1, 256, &mut args)?;
-                self.gemv_dense(
-                    out_proj,
-                    self.d_attn_out.ptr,
-                    self.d_branch.ptr,
-                    Q4_D as i32,
-                    4096,
-                    0,
-                )?;
+                if let DenseWeight::BlockQuant(bq_out) = out_proj {
+                    let (xq_p, xs_p) = if fuse_out_i8 {
+                        (self.d_flist_xq.ptr, self.d_flist_xsc.ptr)
+                    } else {
+                        (0, 0)
+                    };
+                    self.gemv_bq_launch(
+                        bq_out,
+                        self.d_attn_out.ptr,
+                        xq_p,
+                        xs_p,
+                        self.d_branch.ptr,
+                        Q4_D as i32,
+                        4096,
+                        1,
+                        0,
+                    )?;
+                } else {
+                    self.gemv_dense(
+                        out_proj,
+                        self.d_attn_out.ptr,
+                        self.d_branch.ptr,
+                        Q4_D as i32,
+                        4096,
+                        0,
+                    )?;
+                }
             }
             AttnLayerGpu::Qsa {
                 q_proj,
@@ -102,39 +160,75 @@ impl Qwen4GpuEngine {
                 idx_raw_k_ring,
                 idx_block_k,
             } => {
-                self.gemv_dense(q_proj, self.d_x.ptr, self.d_qkv.ptr, 8192, Q4_D as i32, 0)?;
-                match (k_proj, v_proj) {
-                    (DenseWeight::Bf16(kb), DenseWeight::Bf16(vb)) => {
-                        self.gemv_small_pair(
-                            kb.ptr,
-                            vb.ptr,
+                let mut idx_already_computed = false;
+                match (q_proj, k_proj, v_proj) {
+                    (
+                        DenseWeight::BlockQuant(bq_q),
+                        DenseWeight::BlockQuant(bq_k),
+                        DenseWeight::BlockQuant(bq_v),
+                    ) if bq_q.fmt == bq_k.fmt && bq_q.fmt == bq_v.fmt => {
+                        let t3_idx = match index_qk_proj {
+                            Some(DenseWeight::BlockQuant(bq_idx)) if bq_idx.fmt == bq_q.fmt => {
+                                idx_already_computed = true;
+                                Some((bq_idx, self.d_idx_proj.ptr, 640))
+                            }
+                            _ => None,
+                        };
+                        self.gemv_bq_multi4_launch(
+                            (bq_q, self.d_qkv.ptr, 8192),
+                            (bq_k, self.d_k_tmp.ptr, 512),
+                            Some((bq_v, self.d_v_tmp.ptr, 512)),
+                            t3_idx,
                             self.d_x.ptr,
-                            self.d_k_tmp.ptr,
-                            self.d_v_tmp.ptr,
-                            512,
-                            512,
+                            0,
+                            0,
                             Q4_D as i32,
-                            0,
-                            0,
+                            1,
                         )?;
                     }
                     _ => {
                         self.gemv_dense(
-                            k_proj,
+                            q_proj,
                             self.d_x.ptr,
-                            self.d_k_tmp.ptr,
-                            512,
+                            self.d_qkv.ptr,
+                            8192,
                             Q4_D as i32,
                             0,
                         )?;
-                        self.gemv_dense(
-                            v_proj,
-                            self.d_x.ptr,
-                            self.d_v_tmp.ptr,
-                            512,
-                            Q4_D as i32,
-                            0,
-                        )?;
+                        match (k_proj, v_proj) {
+                            (DenseWeight::Bf16(kb), DenseWeight::Bf16(vb)) => {
+                                self.gemv_small_pair(
+                                    kb.ptr,
+                                    vb.ptr,
+                                    self.d_x.ptr,
+                                    self.d_k_tmp.ptr,
+                                    self.d_v_tmp.ptr,
+                                    512,
+                                    512,
+                                    Q4_D as i32,
+                                    0,
+                                    0,
+                                )?;
+                            }
+                            _ => {
+                                self.gemv_dense(
+                                    k_proj,
+                                    self.d_x.ptr,
+                                    self.d_k_tmp.ptr,
+                                    512,
+                                    Q4_D as i32,
+                                    0,
+                                )?;
+                                self.gemv_dense(
+                                    v_proj,
+                                    self.d_x.ptr,
+                                    self.d_v_tmp.ptr,
+                                    512,
+                                    Q4_D as i32,
+                                    0,
+                                )?;
+                            }
+                        }
                     }
                 }
                 let mut qp = self.d_qkv.ptr;
@@ -174,14 +268,16 @@ impl Qwen4GpuEngine {
                 if let (Some(idx_proj), Some(iqn), Some(ikn)) =
                     (index_qk_proj, idx_q_norm, idx_k_norm)
                 {
-                    self.gemv_dense(
-                        idx_proj,
-                        self.d_x.ptr,
-                        self.d_idx_proj.ptr,
-                        640,
-                        Q4_D as i32,
-                        0,
-                    )?;
+                    if !idx_already_computed {
+                        self.gemv_dense(
+                            idx_proj,
+                            self.d_x.ptr,
+                            self.d_idx_proj.ptr,
+                            640,
+                            Q4_D as i32,
+                            0,
+                        )?;
+                    }
                     let mut ip = self.d_idx_proj.ptr;
                     let mut qnw = iqn.ptr;
                     let mut knw = ikn.ptr;
@@ -244,22 +340,54 @@ impl Qwen4GpuEngine {
                     (&mut sel_ptr as *mut CUdeviceptr).cast(),
                 ];
                 self.launch(self.fns.qsa_attn_decode, 2, 32, 256, &mut a2)?;
+                let fuse_o_i8 = matches!(
+                    o_proj,
+                    DenseWeight::BlockQuant(dense_quant::BlockQuantGpu {
+                        fmt: dense_quant::Q4DenseFmt::Q8
+                            | dense_quant::Q4DenseFmt::Q6
+                            | dense_quant::Q4DenseFmt::Q4,
+                        ..
+                    })
+                );
                 let mut out = self.d_attn_out.ptr;
-                let mut a3: [*mut c_void; 4] = [
+                let mut oq = if fuse_o_i8 { self.d_flist_xq.ptr } else { 0 };
+                let mut osc = if fuse_o_i8 { self.d_flist_xsc.ptr } else { 0 };
+                let mut a3: [*mut c_void; 6] = [
                     (&mut so as *mut CUdeviceptr).cast(),
                     (&mut sml as *mut CUdeviceptr).cast(),
                     (&mut qg as *mut CUdeviceptr).cast(),
                     (&mut out as *mut CUdeviceptr).cast(),
+                    (&mut oq as *mut CUdeviceptr).cast(),
+                    (&mut osc as *mut CUdeviceptr).cast(),
                 ];
                 self.launch(self.fns.qsa_attn_reduce, 16, 1, 256, &mut a3)?;
-                self.gemv_dense(
-                    o_proj,
-                    self.d_attn_out.ptr,
-                    self.d_branch.ptr,
-                    Q4_D as i32,
-                    4096,
-                    0,
-                )?;
+                if let DenseWeight::BlockQuant(bq_o) = o_proj {
+                    let (xq_p, xs_p) = if fuse_o_i8 {
+                        (self.d_flist_xq.ptr, self.d_flist_xsc.ptr)
+                    } else {
+                        (0, 0)
+                    };
+                    self.gemv_bq_launch(
+                        bq_o,
+                        self.d_attn_out.ptr,
+                        xq_p,
+                        xs_p,
+                        self.d_branch.ptr,
+                        Q4_D as i32,
+                        4096,
+                        1,
+                        0,
+                    )?;
+                } else {
+                    self.gemv_dense(
+                        o_proj,
+                        self.d_attn_out.ptr,
+                        self.d_branch.ptr,
+                        Q4_D as i32,
+                        4096,
+                        0,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -397,15 +525,17 @@ impl Qwen4GpuEngine {
                     let mut bp = pf_b;
                     let mut al = a_log.ptr;
                     let mut db = dt_bias.ptr;
+                    let mut ss_in_null: CUdeviceptr = 0;
                     let mut ss = ssm_state.ptr;
                     let mut ro = pf_attn_raw;
                     let mut bb = b_i32;
-                    let mut args: [*mut c_void; 8] = [
+                    let mut args: [*mut c_void; 9] = [
                         (&mut qn as *mut CUdeviceptr).cast(),
                         (&mut a as *mut CUdeviceptr).cast(),
                         (&mut bp as *mut CUdeviceptr).cast(),
                         (&mut al as *mut CUdeviceptr).cast(),
                         (&mut db as *mut CUdeviceptr).cast(),
+                        (&mut ss_in_null as *mut CUdeviceptr).cast(),
                         (&mut ss as *mut CUdeviceptr).cast(),
                         (&mut ro as *mut CUdeviceptr).cast(),
                         (&mut bb as *mut i32).cast(),
@@ -424,12 +554,18 @@ impl Qwen4GpuEngine {
                         let mut nw = norm_w.ptr;
                         let mut ao_null: CUdeviceptr = 0;
                         let mut aob = pf_ref.x_bf16.ptr;
-                        let mut args: [*mut c_void; 5] = [
+                        let mut oq_null: CUdeviceptr = 0;
+                        let mut osc_null: CUdeviceptr = 0;
+                        let mut qf = -1i32;
+                        let mut args: [*mut c_void; 8] = [
                             (&mut ro as *mut CUdeviceptr).cast(),
                             (&mut z as *mut CUdeviceptr).cast(),
                             (&mut nw as *mut CUdeviceptr).cast(),
                             (&mut ao_null as *mut CUdeviceptr).cast(),
                             (&mut aob as *mut CUdeviceptr).cast(),
+                            (&mut oq_null as *mut CUdeviceptr).cast(),
+                            (&mut osc_null as *mut CUdeviceptr).cast(),
+                            (&mut qf as *mut i32).cast(),
                         ];
                         self.launch(self.fns.pf_gdn_out_norm, 32, b as u32, 128, &mut args)?;
                         pf_ref.x_bf16_src.set(0);
@@ -445,22 +581,56 @@ impl Qwen4GpuEngine {
                         )?;
                     }
                     _ => {
+                        let op_qfmt = match out_proj {
+                            DenseWeight::BlockQuant(bq) => {
+                                if bq.fmt == dense_quant::Q4DenseFmt::Fp8 {
+                                    3i32
+                                } else {
+                                    0i32
+                                }
+                            }
+                            DenseWeight::Q8 { .. } => 0i32,
+                            DenseWeight::Bf16(_) => -1i32,
+                        };
+                        let (can_fuse_op_q, oq_ptr, osc_ptr) = self
+                            .pf_scratch
+                            .as_ref()
+                            .filter(|pf_ref| {
+                                op_qfmt >= 0
+                                    && b >= 32
+                                    && b * 4096 <= pf_ref.flist_xq.byte_len
+                                    && b * 32 * 4 <= pf_ref.flist_xsc.byte_len
+                            })
+                            .map_or((false, 0, 0), |pf_ref| {
+                                (true, pf_ref.flist_xq.ptr, pf_ref.flist_xsc.ptr)
+                            });
                         let mut ro = pf_attn_raw;
                         let mut z = pf_z;
                         let mut nw = norm_w.ptr;
-                        let mut ao = pf_attn_out;
+                        let mut ao = if can_fuse_op_q { 0 } else { pf_attn_out };
                         let mut aob_null: CUdeviceptr = 0;
-                        let mut args: [*mut c_void; 5] = [
+                        let mut oq = oq_ptr;
+                        let mut osc = osc_ptr;
+                        let mut qf = if can_fuse_op_q { op_qfmt } else { -1 };
+                        let mut args: [*mut c_void; 8] = [
                             (&mut ro as *mut CUdeviceptr).cast(),
                             (&mut z as *mut CUdeviceptr).cast(),
                             (&mut nw as *mut CUdeviceptr).cast(),
                             (&mut ao as *mut CUdeviceptr).cast(),
                             (&mut aob_null as *mut CUdeviceptr).cast(),
+                            (&mut oq as *mut CUdeviceptr).cast(),
+                            (&mut osc as *mut CUdeviceptr).cast(),
+                            (&mut qf as *mut i32).cast(),
                         ];
                         self.launch(self.fns.pf_gdn_out_norm, 32, b as u32, 128, &mut args)?;
                         if let Some(pf_ref) = self.pf_scratch.as_ref() {
-                            pf_ref.x_q8_src.set(0);
-                            pf_ref.x_quant_fmt.set(-1);
+                            if can_fuse_op_q {
+                                pf_ref.x_q8_src.set(pf_attn_out);
+                                pf_ref.x_quant_fmt.set(op_qfmt);
+                            } else {
+                                pf_ref.x_q8_src.set(0);
+                                pf_ref.x_quant_fmt.set(-1);
+                            }
                         }
                         self.pf_gemm_dense(
                             out_proj,

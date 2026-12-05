@@ -717,10 +717,22 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
                 }
             }
 
-            // Prefill Tensor Core `64x128` (`M = 131`) & `128x128` (`M = 131`)
-            for &(tc_fn, bm_tile, bx, dst_ptr) in &[
-                (fns.pf_bq_gemm_tc_64x128, 64u32, 128u32, d_y_tc64.ptr),
-                (fns.pf_bq_gemm_tc_128x128, 128u32, 256u32, d_y_tc128.ptr),
+            // Prefill Tensor Core `128x64` (`M = 131`) & `128x128` (`M = 131`)
+            for &(tc_fn, bn_tile, bm_tile, bx, dst_ptr) in &[
+                (
+                    fns.pf_bq_gemm_tc_64x128,
+                    64usize,
+                    128u32,
+                    256u32,
+                    d_y_tc64.ptr,
+                ),
+                (
+                    fns.pf_bq_gemm_tc_128x128,
+                    128usize,
+                    128u32,
+                    256u32,
+                    d_y_tc128.ptr,
+                ),
             ] {
                 let mut wm = bq.main.ptr;
                 let mut wa = bq.aux.as_ref().map_or(0, |b| b.ptr);
@@ -752,7 +764,7 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
                     check_cu(
                         (ctx.api.cuLaunchKernel)(
                             tc_fn,
-                            (rows / 128) as u32,
+                            (rows / bn_tile) as u32,
                             (m as u32).div_ceil(bm_tile),
                             1,
                             bx,
@@ -977,7 +989,7 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
                         fns.bq_hc_down_inj_b8,
-                        130,
+                        258,
                         1,
                         1,
                         256,
@@ -1065,7 +1077,7 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
                         fns.bq_hc_down_inj_b8,
-                        130,
+                        258,
                         (b_hc as u32).div_ceil(8),
                         1,
                         256,

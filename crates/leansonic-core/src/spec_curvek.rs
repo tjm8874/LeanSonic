@@ -75,7 +75,7 @@ impl CurveKSlotCurve {
         // Right-censored conditional tail extrapolation (`arXiv:2612.05252`): when `d < CURVEK_MAX_K`
         // and survival at depth `d` remains positive, extrapolate conditional survival rate into
         // untested positions `d + 1 ..= CURVEK_MAX_K` so `k*` can climb `2 -> 4 -> 7/8`.
-        if d < CURVEK_MAX_K && (acc == d || self.survival[d - 1] > 0.40) {
+        if d < CURVEK_MAX_K && (acc == d || self.survival[d - 1] > 0.25) {
             let tail_p = self.survival[d - 1].clamp(0.05, 0.96);
             let step_rate = tail_p.powf(1.0 / (d as f64));
             let blend = if acc == d { 0.55 } else { 0.35 };
@@ -121,16 +121,16 @@ pub struct CurveKCostModel {
 }
 
 impl CurveKCostModel {
-    /// Default cost profile for `Qwen4-35B-A3B` + parallel `DFlash2` (`B = 8` block diffusion).
+    /// Default cost profile for `Qwen4-35B-A3B` + CUDA-Graphed `DFlash2` (`B = 8` block diffusion).
     pub fn qwen4_dflash2(spilled: bool) -> Self {
         Self {
             num_experts: 256,
             top_k: 8,
-            solo_verify_ms: if spilled { 14.5 } else { 6.2 },
-            draft_base_ms: 1.00,
-            draft_per_tok_ms: 0.01,
+            solo_verify_ms: if spilled { 14.5 } else { 4.82 },
+            draft_base_ms: if spilled { 1.00 } else { 0.68 },
+            draft_per_tok_ms: if spilled { 0.01 } else { 0.004 },
             batched_drafter: false,
-            moe_solo_frac: if spilled { 0.68 } else { 0.14 },
+            moe_solo_frac: if spilled { 0.68 } else { 0.10 },
             measured_ms: [0.0; CURVEK_MAX_K + 1],
             measured_b: 0,
         }
@@ -349,7 +349,7 @@ impl CurveKController {
                 best_k = cands
                     .iter()
                     .copied()
-                    .find(|&b| b >= 2)
+                    .rfind(|&b| (2..=4).contains(&b))
                     .or_else(|| cands.iter().copied().find(|&b| b >= 1))
                     .unwrap_or(0);
             }
@@ -459,6 +459,42 @@ impl SuffixDrafter {
                     out.push(t);
                 }
                 return out;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Zero-allocation long-context N-gram suffix drafter (`[8, 6, 4]` full history + `[3, 2]` trailing `4096`).
+    pub fn draft_long_context(history: &[u32], next_tok: u32, max_k: usize) -> Vec<u32> {
+        let n = history.len() + 1;
+        if max_k == 0 || n < 5 {
+            return Vec::new();
+        }
+        let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
+        for &(gram, win) in &[
+            (8usize, usize::MAX),
+            (6, usize::MAX),
+            (4, usize::MAX),
+            (3, 4096),
+            (2, 2048),
+        ] {
+            if n <= gram {
+                continue;
+            }
+            let min_end = n.saturating_sub(1).saturating_sub(win).max(gram);
+            for end in (min_end..n).rev() {
+                if (1..=gram).all(|j| at(end - j) == at(n - j)) {
+                    let mut out = Vec::with_capacity(max_k);
+                    for i in 0..max_k {
+                        let t = if end + i < n {
+                            at(end + i)
+                        } else {
+                            out[i - (n - end)]
+                        };
+                        out.push(t);
+                    }
+                    return out;
+                }
             }
         }
         Vec::new()

@@ -63,13 +63,18 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_router_top8(
     }
 }
 
-// P10. 128-bit Vectorized Batched Shared SwiGLU (`[B, 512]`, + optional fused BF16 output). Grid: `(1, B)`, Block: `128`.
+// P10. 128-bit Vectorized Batched Shared SwiGLU (`[B, 512]`, + optional fused BF16 / Block-128 Quantized output). Grid: `(1, B)`, Block: `128`.
 extern "C" __global__ void q4_pf_shared_swiglu(
     const float* __restrict__ g,
     const float* __restrict__ u,
     float* __restrict__ out,
-    uint16_t* __restrict__ out_bf16) {
+    uint16_t* __restrict__ out_bf16,
+    uint32_t* __restrict__ out_q,
+    float* __restrict__ out_sc,
+    int quant_fmt) {
     const int d4 = threadIdx.x; // 0..127 (`128 * 4 = 512` floats!)
+    const int warp = d4 >> 5;   // 0..3 (`cb`)
+    const int lane = d4 & 31;
     const int t = blockIdx.y;
     const size_t idx4 = static_cast<size_t>(t) * (kQ4MoeFf >> 2) + d4;
     const float4 gv = reinterpret_cast<const float4*>(g)[idx4];
@@ -83,6 +88,25 @@ extern "C" __global__ void q4_pf_shared_swiglu(
     if (out_bf16) {
         reinterpret_cast<uint2*>(out_bf16)[idx4] =
             make_uint2(q4_pack_bf16x2(yv.x, yv.y), q4_pack_bf16x2(yv.z, yv.w));
+    }
+    if (out_q != nullptr && quant_fmt >= 0) {
+        float amax = fmaxf(fmaxf(fabsf(yv.x), fabsf(yv.y)), fmaxf(fabsf(yv.z), fabsf(yv.w)));
+        amax = warp_max(amax);
+        if (quant_fmt == 3) {
+            const float sc = (amax > 1e-12f) ? (amax * (1.0f / 448.0f)) : 1.0f;
+            const float inv = (amax > 1e-12f) ? (448.0f * ptx_rcp_nr(amax)) : 0.0f;
+            if (lane == 0) out_sc[static_cast<size_t>(t) * 4u + warp] = sc;
+            out_q[idx4] = q4_pack_e4m3x4(yv.x * inv, yv.y * inv, yv.z * inv, yv.w * inv);
+        } else {
+            const float sc = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+            const float inv = (amax > 1e-12f) ? (127.0f * ptx_rcp_nr(amax)) : 0.0f;
+            if (lane == 0) out_sc[static_cast<size_t>(t) * 4u + warp] = sc;
+            const uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(yv.x * inv)));
+            const uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(yv.y * inv)));
+            const uint32_t q2 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(yv.z * inv)));
+            const uint32_t q3 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(yv.w * inv)));
+            out_q[idx4] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
     }
 }
 
@@ -178,6 +202,34 @@ extern "C" __global__ void q4_pf_moe_group_sort(
     if (tid == 255) exp_offsets[257] = tw_base + tscan;
     for (int mt = 0; mt < nt; ++mt) {
         exp_offsets[258 + texcl + mt] = (tid << 16) | mt;
+    }
+
+    // 2b. Build exact `BM = 128` dual-tile queue at `exp_offsets[1282..]` for hardware-load-balanced NVFP4 MoE!
+    __syncthreads();
+    const int nt128 = (val + 127) >> 7;
+    int u128_scan = nt128;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int up = __shfl_up_sync(0xFFFFFFFFu, u128_scan, off);
+        if (lane >= off) u128_scan += up;
+    }
+    if (lane == 31) s_warp_tot[warp] = u128_scan;
+    __syncthreads();
+    if (warp == 0) {
+        int wt = (lane < 8) ? s_warp_tot[lane] : 0;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int up = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+            if (lane >= off) wt += up;
+        }
+        if (lane < 8) s_warp_tot[lane] = wt;
+    }
+    __syncthreads();
+    const int uw_base = (warp > 0) ? s_warp_tot[warp - 1] : 0;
+    const int uexcl = uw_base + u128_scan - nt128;
+    if (tid == 255) exp_offsets[1282] = uw_base + u128_scan;
+    for (int u = 0; u < nt128; ++u) {
+        exp_offsets[1283 + uexcl + u] = (tid << 16) | (u * 2);
     }
 
     for (int i = tid; i < total_pairs; i += 256) {
@@ -1505,8 +1557,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
     const float* __restrict__ b_raw,       // [B, 32]
     const uint16_t* __restrict__ a_log,    // [32]
     const uint16_t* __restrict__ dt_bias,  // [32]
+    const float* __restrict__ ssm_in,      // [32, 128, 128] optional snapshot source (nullptr -> ssm_state)
     float* __restrict__ ssm_state,         // [32, 128, 128]
-    float* __restrict__ raw_out,           // [B, 4096]
+    float* __restrict__ raw_out,           // [B, 4096] or nullptr during rollback
     int B) {
     const int hv = blockIdx.x >> 4;        // 0..31
     const int tile = blockIdx.x & 15;      // 0..15 (8 rows per tile)
@@ -1515,8 +1568,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
     const int lane = threadIdx.x & 31;     // 0..31 (handles 4 cols = float4)
     const int row = tile * 8 + warp;       // 0..127
 
-    float* S_row = ssm_state + (static_cast<size_t>(hv) * 128u + row) * 128u;
-    float4 s = reinterpret_cast<float4*>(S_row)[lane];
+    const size_t row_off = (static_cast<size_t>(hv) * 128u + row) * 128u;
+    const float* S_src = (ssm_in != nullptr) ? (ssm_in + row_off) : (ssm_state + row_off);
+    float* S_dst = ssm_state + row_off;
+    float4 s = reinterpret_cast<const float4*>(S_src)[lane];
 
     const float al = ptx_exp(bf16_to_f32(a_log[hv]));
     const float db = bf16_to_f32(dt_bias[hv]);
@@ -1534,7 +1589,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
             const int j = warp * 2 + u;
             if (j < cnt) {
                 const float* base = qkv_norm + static_cast<size_t>(t0 + j) * 8192u;
-                s_q[j][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
+                if (raw_out != nullptr) {
+                    s_q[j][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
+                }
                 s_k[j][lane] = reinterpret_cast<const float4*>(base + 2048 + hk * 128)[lane];
             }
         }
@@ -1548,7 +1605,6 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
 
         for (int j = 0; j < cnt; ++j) {
             const int t = t0 + j;
-            const float4 qv = s_q[j][lane];
             const float4 kv = s_k[j][lane];
             const float v_row = qkv_norm[static_cast<size_t>(t) * 8192u + 4096u + hv * 128 + row];
             const float decay = s_dec[j];
@@ -1563,14 +1619,17 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
             s.z = fmaf(delta, kv.z, s.z);
             s.w = fmaf(delta, kv.w, s.w);
 
-            float y = fmaf(s.x, qv.x, fmaf(s.y, qv.y, fmaf(s.z, qv.z, s.w * qv.w)));
-            y = warp_sum(y);
-            if (lane == 0) {
-                raw_out[static_cast<size_t>(t) * 4096u + hv * 128 + row] = y;
+            if (raw_out != nullptr) {
+                const float4 qv = s_q[j][lane];
+                float y = fmaf(s.x, qv.x, fmaf(s.y, qv.y, fmaf(s.z, qv.z, s.w * qv.w)));
+                y = warp_sum(y);
+                if (lane == 0) {
+                    raw_out[static_cast<size_t>(t) * 4096u + hv * 128 + row] = y;
+                }
             }
         }
         __syncthreads();
     }
-    reinterpret_cast<float4*>(S_row)[lane] = s;
+    reinterpret_cast<float4*>(S_dst)[lane] = s;
 }
 
