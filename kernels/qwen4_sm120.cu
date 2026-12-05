@@ -8106,3 +8106,19 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_moe_reduce8_shared(
     const size_t idx = static_cast<size_t>(t) * kQ4D + r;
     branch_out[idx] = fmaf(sigmoid_f32(sh_gate[t]), sh_out[idx], total);
 }
+
+// Packed `uint32_t` vocabulary allow-bitset masking (`Issue #498` / `GrammarBitset.lean`).
+// Grid: `(970, rows)` (`970 * 256 = 248,320 == kQ4Vocab`), Block: `256`, `STACK: 0`.
+// Sets disallowed tokens (`bit == 0`) to `-INFINITY` while preserving allowed tokens `0-ULP`.
+extern "C" __global__ void __launch_bounds__(256, 4) q4_mask_logits_allow_bitset(
+    float* __restrict__ logits,              // [rows, 248320]
+    const uint32_t* __restrict__ allow_words // [7760]
+) {
+    const int v = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (v >= kQ4Vocab) return;
+    const uint32_t w = allow_words[v >> 5];
+    if (((w >> (v & 31)) & 1u) == 0u) {
+        logits[static_cast<size_t>(blockIdx.y) * kQ4Vocab + v] = __uint_as_float(0xFF800000u);
+    }
+}
+

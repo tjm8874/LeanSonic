@@ -1279,9 +1279,27 @@ impl Qwen38MtpDrafter {
     /// Restarts the drafter's own context (KV cache contents are overwritten as positions
     /// are re-fed).
     pub fn reset(&mut self) {
+        let prev_pos = self.pos;
         self.pos = 0;
+        self.last_conf = f32::NAN;
         if let Some(c) = self.compact.as_mut() {
             c.reset();
+        }
+        let _ = self.ctx.bind_current();
+        let _ = self.ctx.sync_compute();
+        if let Some(b) = self.rows_scratch.as_mut() {
+            b.tok_pinned_off = 0;
+            b.pos_pinned_off = 0;
+        }
+        if prev_pos > 0 {
+            let clear_rows = (prev_pos + 16).min(self.kv_cap);
+            let clear_blocks = (clear_rows / 4 + 4).min(self.idx_block_k.byte_len / (128 * 4));
+            unsafe {
+                let _ = (self.ctx.api.cuMemsetD8_v2)(self.idx_raw_k.ptr, 0, clear_rows * 128 * 4);
+                let _ =
+                    (self.ctx.api.cuMemsetD8_v2)(self.idx_block_k.ptr, 0, clear_blocks * 128 * 4);
+                let _ = (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut());
+            }
         }
     }
 
@@ -2645,17 +2663,19 @@ pub fn spec_decode_tokens(
         stats.accept_hist[a] += 1;
 
         let mut stopped = false;
-        for &tok in &seq[..=a] {
+        let mut commit_row = a;
+        for (idx, &tok) in seq[..=a].iter().enumerate() {
             if push_emit(&mut out, tok, &mut on_token) {
                 stopped = true;
+                commit_row = idx.saturating_sub(1);
                 break;
             }
         }
         let next = ver[a];
-        if a + 1 < seq.len() {
+        if commit_row + 1 < seq.len() {
             stats.rollbacks += 1;
         }
-        eng.commit_or_rollback_verify_row(a)?;
+        eng.commit_or_rollback_verify_row(commit_row)?;
         if stopped || stop_tokens.contains(&next) {
             break;
         }
@@ -2816,17 +2836,19 @@ pub fn spec_decode_tokens_auto(
         stats.accept_hist[a] += 1;
 
         let mut stopped = false;
-        for &tok in &seq[..=a] {
+        let mut commit_row = a;
+        for (idx, &tok) in seq[..=a].iter().enumerate() {
             if push_emit(&mut out, tok, &mut on_token) {
                 stopped = true;
+                commit_row = idx.saturating_sub(1);
                 break;
             }
         }
         let next = ver[a];
-        if a + 1 < seq.len() {
+        if commit_row + 1 < seq.len() {
             stats.rollbacks += 1;
         }
-        eng.commit_or_rollback_verify_row(a)?;
+        eng.commit_or_rollback_verify_row(commit_row)?;
         if stopped || stop_tokens.contains(&next) {
             break;
         }
@@ -3060,17 +3082,19 @@ pub fn spec_decode_tokens_sampled(
         stats.accept_hist[a] += 1;
 
         let mut stopped = false;
-        for &tok in &seq[..=a] {
+        let mut commit_row = a;
+        for (idx, &tok) in seq[..=a].iter().enumerate() {
             if push_emit(&mut out, tok) {
                 stopped = true;
+                commit_row = idx.saturating_sub(1);
                 break;
             }
         }
-        if a + 1 < seq.len() {
+        if commit_row + 1 < seq.len() {
             stats.rollbacks += 1;
         }
-        eng.commit_or_rollback_verify_row(a)?;
-        step_counter = step_counter.saturating_add((a + 1) as u64);
+        eng.commit_or_rollback_verify_row(commit_row)?;
+        step_counter = step_counter.saturating_add((commit_row + 1) as u64);
         if stopped || stop_tokens.contains(&next) {
             break;
         }

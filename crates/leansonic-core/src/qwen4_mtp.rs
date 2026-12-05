@@ -288,76 +288,111 @@ impl Qwen4GpuEngine {
             idx_block_k: DeviceBuf::alloc_zeroed(ctx, max_idx_blocks * 128 * 2)?,
         };
 
-        let Some(exp0_tv) = st.get("mtp.layers.0.mlp.experts.0.gate_proj.weight") else {
-            return Ok(false);
-        };
-        let is_fp8_mtp = exp0_tv.dtype == "F8_E4M3";
-        let is_bf16_mtp = exp0_tv.dtype == "BF16";
-        if !is_fp8_mtp && !is_bf16_mtp {
-            return Ok(false);
-        }
         let mut gu_bytes = vec![0u8; Q4_EXP * 2 * Q4_MOE_FF * Q4_D];
         let mut gu_sc = vec![0.0f32; Q4_EXP * 8 * 16];
         let mut dn_bytes = vec![0u8; Q4_EXP * Q4_D * Q4_MOE_FF];
         let mut dn_sc = vec![0.0f32; Q4_EXP * 16 * 4];
-        for e in 0..Q4_EXP {
-            let ep = format!("mtp.layers.0.mlp.experts.{e}");
-            let g_tv = st
-                .get(&format!("{ep}.gate_proj.weight"))
-                .ok_or("missing mtp gate_proj")?;
-            let u_tv = st
-                .get(&format!("{ep}.up_proj.weight"))
-                .ok_or("missing mtp up_proj")?;
-            let d_tv = st
-                .get(&format!("{ep}.down_proj.weight"))
-                .ok_or("missing mtp down_proj")?;
-            let gu_off = e * 2 * Q4_MOE_FF * Q4_D;
-            let gsc_off = e * 8 * 16;
-            let dn_off = e * Q4_D * Q4_MOE_FF;
-            let dsc_off = e * 16 * 4;
-            if is_fp8_mtp {
-                let g_s = st
-                    .get(&format!("{ep}.gate_proj.weight_scale_inv"))
-                    .ok_or("missing mtp gate_sc")?
-                    .as_f32_slice();
-                let u_s = st
-                    .get(&format!("{ep}.up_proj.weight_scale_inv"))
-                    .ok_or("missing mtp up_sc")?
-                    .as_f32_slice();
-                let d_s = st
-                    .get(&format!("{ep}.down_proj.weight_scale_inv"))
-                    .ok_or("missing mtp down_sc")?
-                    .as_f32_slice();
-                gu_bytes[gu_off..gu_off + Q4_MOE_FF * Q4_D].copy_from_slice(g_tv.data);
-                gu_bytes[gu_off + Q4_MOE_FF * Q4_D..gu_off + 2 * Q4_MOE_FF * Q4_D]
-                    .copy_from_slice(u_tv.data);
-                gu_sc[gsc_off..gsc_off + 4 * 16].copy_from_slice(g_s);
-                gu_sc[gsc_off + 4 * 16..gsc_off + 8 * 16].copy_from_slice(u_s);
-                dn_bytes[dn_off..dn_off + Q4_D * Q4_MOE_FF].copy_from_slice(d_tv.data);
-                dn_sc[dsc_off..dsc_off + 16 * 4].copy_from_slice(d_s);
-            } else {
+        if let Some(exp0_tv) = st.get("mtp.layers.0.mlp.experts.0.gate_proj.weight") {
+            let is_fp8_mtp = exp0_tv.dtype == "F8_E4M3";
+            let is_bf16_mtp = exp0_tv.dtype == "BF16";
+            if !is_fp8_mtp && !is_bf16_mtp {
+                return Ok(false);
+            }
+            for e in 0..Q4_EXP {
+                let ep = format!("mtp.layers.0.mlp.experts.{e}");
+                let g_tv = st
+                    .get(&format!("{ep}.gate_proj.weight"))
+                    .ok_or("missing mtp gate_proj")?;
+                let u_tv = st
+                    .get(&format!("{ep}.up_proj.weight"))
+                    .ok_or("missing mtp up_proj")?;
+                let d_tv = st
+                    .get(&format!("{ep}.down_proj.weight"))
+                    .ok_or("missing mtp down_proj")?;
+                let gu_off = e * 2 * Q4_MOE_FF * Q4_D;
+                let gsc_off = e * 8 * 16;
+                let dn_off = e * Q4_D * Q4_MOE_FF;
+                let dsc_off = e * 16 * 4;
+                if is_fp8_mtp {
+                    let g_s = st
+                        .get(&format!("{ep}.gate_proj.weight_scale_inv"))
+                        .ok_or("missing mtp gate_sc")?
+                        .as_f32_slice();
+                    let u_s = st
+                        .get(&format!("{ep}.up_proj.weight_scale_inv"))
+                        .ok_or("missing mtp up_sc")?
+                        .as_f32_slice();
+                    let d_s = st
+                        .get(&format!("{ep}.down_proj.weight_scale_inv"))
+                        .ok_or("missing mtp down_sc")?
+                        .as_f32_slice();
+                    gu_bytes[gu_off..gu_off + Q4_MOE_FF * Q4_D].copy_from_slice(g_tv.data);
+                    gu_bytes[gu_off + Q4_MOE_FF * Q4_D..gu_off + 2 * Q4_MOE_FF * Q4_D]
+                        .copy_from_slice(u_tv.data);
+                    gu_sc[gsc_off..gsc_off + 4 * 16].copy_from_slice(g_s);
+                    gu_sc[gsc_off + 4 * 16..gsc_off + 8 * 16].copy_from_slice(u_s);
+                    dn_bytes[dn_off..dn_off + Q4_D * Q4_MOE_FF].copy_from_slice(d_tv.data);
+                    dn_sc[dsc_off..dsc_off + 16 * 4].copy_from_slice(d_s);
+                } else {
+                    quant_bf16_matrix_fp8_blk128(
+                        g_tv.as_u16_slice(),
+                        Q4_MOE_FF,
+                        Q4_D,
+                        &mut gu_bytes[gu_off..gu_off + Q4_MOE_FF * Q4_D],
+                        &mut gu_sc[gsc_off..gsc_off + 4 * 16],
+                    );
+                    quant_bf16_matrix_fp8_blk128(
+                        u_tv.as_u16_slice(),
+                        Q4_MOE_FF,
+                        Q4_D,
+                        &mut gu_bytes[gu_off + Q4_MOE_FF * Q4_D..gu_off + 2 * Q4_MOE_FF * Q4_D],
+                        &mut gu_sc[gsc_off + 4 * 16..gsc_off + 8 * 16],
+                    );
+                    quant_bf16_matrix_fp8_blk128(
+                        d_tv.as_u16_slice(),
+                        Q4_D,
+                        Q4_MOE_FF,
+                        &mut dn_bytes[dn_off..dn_off + Q4_D * Q4_MOE_FF],
+                        &mut dn_sc[dsc_off..dsc_off + 16 * 4],
+                    );
+                }
+            }
+        } else if let (Some(gu_tv), Some(dn_tv)) = (
+            st.get("mtp.layers.0.mlp.experts.gate_up_proj"),
+            st.get("mtp.layers.0.mlp.experts.down_proj"),
+        ) {
+            if gu_tv.dtype != "BF16" || dn_tv.dtype != "BF16" {
+                return Ok(false);
+            }
+            let gu_u16 = gu_tv.as_u16_slice();
+            let dn_u16 = dn_tv.as_u16_slice();
+            let exp_gu_elems = 2 * Q4_MOE_FF * Q4_D;
+            let exp_dn_elems = Q4_D * Q4_MOE_FF;
+            if gu_u16.len() != Q4_EXP * exp_gu_elems || dn_u16.len() != Q4_EXP * exp_dn_elems {
+                return Err("unexpected stacked BF16 MTP expert shape".into());
+            }
+            for e in 0..Q4_EXP {
+                let gu_off = e * exp_gu_elems;
+                let gsc_off = e * 8 * 16;
+                let dn_off = e * exp_dn_elems;
+                let dsc_off = e * 16 * 4;
                 quant_bf16_matrix_fp8_blk128(
-                    g_tv.as_u16_slice(),
-                    Q4_MOE_FF,
+                    &gu_u16[gu_off..gu_off + exp_gu_elems],
+                    2 * Q4_MOE_FF,
                     Q4_D,
-                    &mut gu_bytes[gu_off..gu_off + Q4_MOE_FF * Q4_D],
-                    &mut gu_sc[gsc_off..gsc_off + 4 * 16],
+                    &mut gu_bytes[gu_off..gu_off + exp_gu_elems],
+                    &mut gu_sc[gsc_off..gsc_off + 8 * 16],
                 );
                 quant_bf16_matrix_fp8_blk128(
-                    u_tv.as_u16_slice(),
-                    Q4_MOE_FF,
-                    Q4_D,
-                    &mut gu_bytes[gu_off + Q4_MOE_FF * Q4_D..gu_off + 2 * Q4_MOE_FF * Q4_D],
-                    &mut gu_sc[gsc_off + 4 * 16..gsc_off + 8 * 16],
-                );
-                quant_bf16_matrix_fp8_blk128(
-                    d_tv.as_u16_slice(),
+                    &dn_u16[dn_off..dn_off + exp_dn_elems],
                     Q4_D,
                     Q4_MOE_FF,
-                    &mut dn_bytes[dn_off..dn_off + Q4_D * Q4_MOE_FF],
+                    &mut dn_bytes[dn_off..dn_off + exp_dn_elems],
                     &mut dn_sc[dsc_off..dsc_off + 16 * 4],
                 );
             }
+        } else {
+            return Ok(false);
         }
         let gu_sc_b =
             unsafe { core::slice::from_raw_parts(gu_sc.as_ptr().cast(), gu_sc.len() * 4) };
@@ -414,6 +449,7 @@ impl Qwen4GpuEngine {
             d_meta: DeviceBuf::alloc_zeroed(ctx, 8)?,
         };
         self.mtp = Some(drafter);
+        self.ensure_extra_slots_mtp_kv()?;
         eprintln!(
             "[Qwen4MtpDrafter] Loaded native 1-layer FP8 MTP head in {:.2}s",
             t0.elapsed().as_secs_f64()
@@ -774,6 +810,7 @@ impl Qwen4GpuEngine {
                 Q4_D as i32,
                 0,
             )?;
+            self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
             {
                 let mut lg = self.d_logits.ptr;
                 let mut out = self.d_argmax.ptr;

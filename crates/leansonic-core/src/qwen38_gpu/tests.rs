@@ -1408,3 +1408,71 @@ fn verify_batch_cost_and_ckpt_0ulp() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn basin_kv_looped_t2_qsa_slots_and_cert_head_verify_pos_contract() {
+    use super::Q38_BASIN_SLOTS_CAP;
+    assert_eq!(Q38_BASIN_SLOTS_CAP, 64);
+    let sched = crate::qwen38_loop_adapter::build_loop_schedule(2);
+    assert_eq!(sched.len(), 64);
+    let mut seen_qsa_slots = std::collections::HashSet::new();
+    for step in &sched {
+        let is_qsa = (step.physical_layer + 1).is_multiple_of(4);
+        if is_qsa {
+            assert!(
+                step.state_slot < Q38_BASIN_SLOTS_CAP,
+                "QSA state_slot {} out of Q38_BASIN_SLOTS_CAP",
+                step.state_slot
+            );
+            assert!(
+                seen_qsa_slots.insert(step.state_slot),
+                "duplicate BasinKV QSA state_slot {} between Pass 0 and Pass 1!",
+                step.state_slot
+            );
+        }
+    }
+    assert_eq!(
+        seen_qsa_slots.len(),
+        16,
+        "expected 12 Pass-0 + 4 Pass-1 disjoint QSA BasinKV slots"
+    );
+
+    // Guard against early return in `enqueue_verify_logits_tail` skipping `d_global_pos` update (#498).
+    let moe_verify_src = include_str!("moe_verify.rs");
+    assert!(
+        !moe_verify_src.contains("return ch.enqueue_greedy"),
+        "enqueue_verify_logits_tail must not early-return before updating BasinKV d_global_pos"
+    );
+
+    // Guard against committing un-emitted tail tokens when `max_new_tokens` or `stop_tokens`
+    // terminates inside `seq[..=a]` during speculative decode (#498).
+    let mtp_src = include_str!("../qwen38_mtp.rs");
+    assert!(
+        !mtp_src.contains("eng.commit_or_rollback_verify_row(a)?"),
+        "spec_decode_tokens* must commit `commit_row` (not `a`) when stopping inside `seq[..=a]`"
+    );
+    let decode_src = include_str!("decode.rs");
+    assert!(
+        decode_src.contains("ckpt.last_b_count < 2"),
+        "commit_or_rollback_verify_row must not replay GDN when last_b_count == 1 under replay_ssm"
+    );
+
+    // Guard against passing `k_groups64` instead of `(batch + 3) & !3` as `sc_stride` to
+    // `quant_prefill_i8_to` in wide MTP warm-up (#498).
+    let prefill_src = include_str!("../qwen38_prefill.rs");
+    assert!(
+        prefill_src.contains("sc_stride < tokens"),
+        "quant_prefill_i8_to must reject sc_stride < tokens"
+    );
+    assert!(
+        !prefill_src.contains("k_groups64, dst_base"),
+        "quant_prefill_i8_to sc_stride must be token-aligned `(batch + 3) & !3`, not k_groups64"
+    );
+
+    // Guard against Use-After-Free in `decode_graph` / `verify_graphs` when wide prefill grows
+    // FLIST scratch (#498): `FlistQ38Scratch` must keep `b <= 9` buffers & aux_stream immutable.
+    assert!(
+        moe_verify_src.contains("sc.ensure_wide(b_count)"),
+        "ensure_flist_scratch_ptrs must grow FlistQ38WideScratch without freeing b<=9 graph buffers"
+    );
+}

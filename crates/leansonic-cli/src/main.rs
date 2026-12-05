@@ -1131,8 +1131,16 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 let t_pf = Instant::now();
                 let mut next = gpu.forward_prefill(&prompt_ids, true)?;
                 let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+                let pf_logits_sha = {
+                    let pf_l = gpu.read_logits()?;
+                    let mut b = Vec::with_capacity(pf_l.len() * 4);
+                    for &v in &pf_l {
+                        b.extend_from_slice(&v.to_le_bytes());
+                    }
+                    leansonic_core::sha256::sha256_hex(&b)
+                };
                 println!(
-                    "[run {run_idx}] prefill {} tokens: {:.2} ms, {:.1} tok/s",
+                    "[run {run_idx}] prefill {} tokens: {:.2} ms, {:.1} tok/s | prefill_logits_sha256={pf_logits_sha}",
                     prompt_ids.len(),
                     pf_ms,
                     (prompt_ids.len() as f64) * 1000.0 / pf_ms.max(1e-6)
@@ -1225,6 +1233,23 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     );
                 }
                 if tm_sweep.is_none() {
+                    let final_logits_sha = {
+                        let mut b = Vec::with_capacity(logits.len() * 4);
+                        for &v in &logits {
+                            b.extend_from_slice(&v.to_le_bytes());
+                        }
+                        leansonic_core::sha256::sha256_hex(&b)
+                    };
+                    let tokens_sha = {
+                        let mut b = Vec::with_capacity(gen_ids.len() * 4);
+                        for &id in &gen_ids {
+                            b.extend_from_slice(&id.to_le_bytes());
+                        }
+                        leansonic_core::sha256::sha256_hex(&b)
+                    };
+                    println!(
+                        "[run {run_idx}] sha256: tokens_sha256={tokens_sha} final_logits_sha256={final_logits_sha}"
+                    );
                     println!(
                         "{}",
                         gen_ids
@@ -1417,6 +1442,31 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         dec_tok_s
                     );
                 }
+                let final_logits_sha = {
+                    let fl = gpu.read_last_logits()?;
+                    let mut b = Vec::with_capacity(fl.len() * 4);
+                    for &v in &fl {
+                        b.extend_from_slice(&v.to_le_bytes());
+                    }
+                    leansonic_core::sha256::sha256_hex(&b)
+                };
+                let pf_logits_sha = {
+                    let mut b = Vec::with_capacity(logits.len() * 4);
+                    for &v in &logits {
+                        b.extend_from_slice(&v.to_le_bytes());
+                    }
+                    leansonic_core::sha256::sha256_hex(&b)
+                };
+                let tokens_sha = {
+                    let mut b = Vec::with_capacity(out_ids.len() * 4);
+                    for &id in &out_ids {
+                        b.extend_from_slice(&id.to_le_bytes());
+                    }
+                    leansonic_core::sha256::sha256_hex(&b)
+                };
+                println!(
+                    "[run {run_idx}] sha256: prefill_logits_sha256={pf_logits_sha} tokens_sha256={tokens_sha} final_logits_sha256={final_logits_sha}"
+                );
                 let csv: Vec<String> = out_ids.iter().map(u32::to_string).collect();
                 println!("{}", csv.join(","));
             }
@@ -1539,6 +1589,31 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     dec_tok_s
                 );
             }
+            let final_logits_sha = {
+                let fl = gpu.read_last_logits()?;
+                let mut b = Vec::with_capacity(fl.len() * 4);
+                for &v in &fl {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                leansonic_core::sha256::sha256_hex(&b)
+            };
+            let pf_logits_sha = {
+                let mut b = Vec::with_capacity(logits.len() * 4);
+                for &v in &logits {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                leansonic_core::sha256::sha256_hex(&b)
+            };
+            let tokens_sha = {
+                let mut b = Vec::with_capacity(out_ids.len() * 4);
+                for &id in &out_ids {
+                    b.extend_from_slice(&id.to_le_bytes());
+                }
+                leansonic_core::sha256::sha256_hex(&b)
+            };
+            println!(
+                "[run {run_idx}] sha256: prefill_logits_sha256={pf_logits_sha} tokens_sha256={tokens_sha} final_logits_sha256={final_logits_sha}"
+            );
             let csv: Vec<String> = out_ids.iter().map(u32::to_string).collect();
             println!("{}", csv.join(","));
         }

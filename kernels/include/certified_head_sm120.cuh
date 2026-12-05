@@ -17,7 +17,7 @@
 
 #pragma once
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 1200 && defined(__CUDA_ARCH_FEAT_SM120_ALL)) || (__CUDA_ARCH__ == 1210 && (defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL))))
 #define CERT_HEAD_HAS_SM120_BLOCKSCALE 1
 #else
 #define CERT_HEAD_HAS_SM120_BLOCKSCALE 0

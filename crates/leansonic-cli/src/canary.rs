@@ -19,6 +19,7 @@ use leansonic_core::qwen38_mtp::{
     spec_generate_streaming as q38_spec_generate_streaming, Qwen38MtpDrafter,
     SpecStats as Q38SpecStats,
 };
+use leansonic_core::qwen4_gpu::{is_qwen4_35b_dir, Qwen4GpuEngine};
 use leansonic_core::qwen_bpe::{
     QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
 };
@@ -26,6 +27,99 @@ use leansonic_core::serving::json_escape;
 use leansonic_core::tiktoken::{
     TiktokenBpe, TOK_CONTENT_TEXT, TOK_END_MESSAGE, TOK_END_SAMPLING, TOK_MSG_MODEL,
 };
+
+fn load_qwen_tokenizer_for_dir(dir: &Path) -> Result<QwenBpeTokenizer, String> {
+    let tok_path = if dir.join("tokenizer.json").exists() {
+        dir.join("tokenizer.json")
+    } else {
+        dir.join("tokenizer-compat").join("tokenizer.json")
+    };
+    QwenBpeTokenizer::load_from_file(&tok_path)
+        .map_err(|e| format!("load Qwen tokenizer {}: {e}", tok_path.display()))
+}
+
+fn deterministic_needle_code(len: usize, depth: usize) -> String {
+    const TREES: [&str; 8] = [
+        "PINE", "ALDER", "SPRUCE", "MAPLE", "WILLOW", "ASPEN", "LARCH", "CYPRESS",
+    ];
+    let tree = TREES[((len / 1024).wrapping_mul(7) + depth) % TREES.len()];
+    let num = 100 + ((len / 256).wrapping_mul(13) + depth.wrapping_mul(9)) % 899;
+    format!("{tree}-{num:03}")
+}
+
+fn build_qwen4_needle_prompt(
+    tok: &QwenBpeTokenizer,
+    len: usize,
+    depth: usize,
+    code: &str,
+) -> Result<Vec<u32>, String> {
+    if !(1..100).contains(&depth) || !(32..=1_048_576 - NEEDLE_MAX_NEW).contains(&len) {
+        return Err("depth must be 1..99 and input plus output must fit context".into());
+    }
+    use leansonic_core::qwen_bpe::{
+        PromptSegment, QWEN_TOK_IM_END, QWEN_TOK_IM_START, QWEN_TOK_THINK_CLOSE,
+        QWEN_TOK_THINK_OPEN,
+    };
+    let prefix = tok.encode_segments(&[
+        PromptSegment::Control(QWEN_TOK_IM_START),
+        PromptSegment::UntrustedText("system\nReasoning effort is set to off."),
+        PromptSegment::Control(QWEN_TOK_IM_END),
+        PromptSegment::UntrustedText("\n"),
+        PromptSegment::Control(QWEN_TOK_IM_START),
+        PromptSegment::UntrustedText(
+            "user\nRead the archive and report the verification code for the Juniper cabinet.\n",
+        ),
+    ]);
+    let marker = tok.encode_plain(&format!(
+        "\nArchive entry (Juniper cabinet): the Juniper cabinet was inspected in the registry; the verification code was {code}.\n"
+    ));
+    let suffix = tok.encode_segments(&[
+        PromptSegment::UntrustedText(
+            "\nQuestion: What is the verification code for the Juniper cabinet? Reply with the code only.",
+        ),
+        PromptSegment::Control(QWEN_TOK_IM_END),
+        PromptSegment::UntrustedText("\n"),
+        PromptSegment::Control(QWEN_TOK_IM_START),
+        PromptSegment::UntrustedText("assistant\n"),
+        PromptSegment::Control(QWEN_TOK_THINK_OPEN),
+        PromptSegment::Control(QWEN_TOK_THINK_CLOSE),
+    ]);
+    let at = len * depth / 100;
+    if at < prefix.len() || at + marker.len() + suffix.len() > len {
+        return Err("input is too short to place the marker at that depth".into());
+    }
+    let pre = at - prefix.len();
+    let post = len - at - marker.len() - suffix.len();
+    let objects = [
+        "map case",
+        "ceramic tray",
+        "blue chest",
+        "east shelf",
+        "field notebook",
+        "travel ledger",
+        "green cabinet",
+    ];
+    let places = ["library", "registry", "museum", "office", "post room"];
+    let mut filler = Vec::new();
+    for i in 0.. {
+        if filler.len() >= pre + post {
+            break;
+        }
+        let object = objects[i % objects.len()];
+        let place = places[i % places.len()];
+        let entry = format!(
+            "Archive entry {i}: the {object} was inspected in the {place}; the inventory count was {}.\n",
+            17 + i % 41
+        );
+        filler.extend(tok.encode_plain(&entry));
+    }
+    let mut ids = prefix;
+    ids.extend_from_slice(&filler[..pre]);
+    ids.extend(marker);
+    ids.extend_from_slice(&filler[pre..pre + post]);
+    ids.extend(suffix);
+    Ok(ids)
+}
 
 fn is_qwen38_dir(dir: &Path) -> bool {
     if let Ok(cfg) = std::fs::read_to_string(dir.join("config.json")) {
@@ -128,17 +222,204 @@ fn decode_qwen_visible(tok: &QwenBpeTokenizer, tokens: &[u32]) -> (String, bool)
     (String::from_utf8_lossy(&bytes).into_owned(), completed)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_qwen4_canaries(
+    weights_dir: &Path,
+    short_only: bool,
+    long: bool,
+    long_only: bool,
+    custom_lens: &[usize],
+    custom_depths: &[usize],
+    results: &mut Vec<CanaryCaseResult>,
+) -> Result<(), String> {
+    let tok = load_qwen_tokenizer_for_dir(weights_dir)?;
+    let max_custom = custom_lens.iter().copied().max().unwrap_or(0);
+    let max_ctx = if max_custom > 0 {
+        max_custom + NEEDLE_MAX_NEW
+    } else if long {
+        131_072 + NEEDLE_MAX_NEW
+    } else if short_only {
+        1024
+    } else {
+        16_384 + NEEDLE_MAX_NEW
+    };
+    let mut engine = Qwen4GpuEngine::load_from_dir(weights_dir, max_ctx)?;
+    let stop_ids = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
+
+    let q4_greedy =
+        |eng: &mut Qwen4GpuEngine, first: u32, max_new: usize| -> Result<Vec<u32>, String> {
+            let mut out = Vec::with_capacity(max_new);
+            let mut cur = first;
+            for step in 0..max_new {
+                if stop_ids.contains(&cur) {
+                    break;
+                }
+                out.push(cur);
+                if step + 1 == max_new {
+                    break;
+                }
+                cur = eng.forward_token(cur, true)?;
+            }
+            Ok(out)
+        };
+
+    if custom_lens.is_empty() && !long_only {
+        {
+            let t0 = Instant::now();
+            let ids = tok.encode_qwen4_chat_prompt(
+                "What is the capital of Japan? Reply with the city name only.",
+                "none",
+            );
+            engine.reset()?;
+            let t_pf = Instant::now();
+            let first = engine.forward_prefill(&ids, true)?;
+            let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+            let logits = engine.read_logits()?;
+            let nonfinite = count_nonfinite(&logits);
+            let gen = q4_greedy(&mut engine, first, SHORT_MAX_NEW)?;
+            let repeat_loops = count_ngram_repeat_loops(&gen, 8, 3);
+            let mut full = gen;
+            if full.len() < SHORT_MAX_NEW {
+                full.push(QWEN_TOK_IM_END);
+            }
+            let (decoded, completed) = decode_qwen_visible(&tok, &full);
+            let exact = matches_expected_canary(&decoded, "Tokyo", true)
+                && completed
+                && nonfinite == 0
+                && repeat_loops == 0;
+            results.push(CanaryCaseResult {
+                id: "short_tokyo".to_string(),
+                input_tokens: ids.len(),
+                expected: "Tokyo".to_string(),
+                answer: decoded.trim().to_string(),
+                nonfinite_logits: nonfinite,
+                repeat_loops,
+                prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
+                spec: None,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                pass: exact,
+            });
+        }
+        if !short_only {
+            let t0 = Instant::now();
+            let ids = build_qwen4_needle_prompt(&tok, 16_384, 50, "RAVEN-731")?;
+            engine.reset()?;
+            let t_pf = Instant::now();
+            let first = engine.forward_prefill(&ids, true)?;
+            let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+            let logits = engine.read_logits()?;
+            let nonfinite = count_nonfinite(&logits);
+            let gen = q4_greedy(&mut engine, first, NEEDLE_MAX_NEW)?;
+            let repeat_loops = count_ngram_repeat_loops(&gen, 8, 3);
+            let mut full = gen;
+            if full.len() < NEEDLE_MAX_NEW {
+                full.push(QWEN_TOK_IM_END);
+            }
+            let (decoded, completed) = decode_qwen_visible(&tok, &full);
+            let exact = matches_expected_canary(&decoded, "RAVEN-731", false)
+                && completed
+                && nonfinite == 0
+                && repeat_loops == 0;
+            results.push(CanaryCaseResult {
+                id: "needle_16k_50".to_string(),
+                input_tokens: ids.len(),
+                expected: "RAVEN-731".to_string(),
+                answer: decoded.trim().to_string(),
+                nonfinite_logits: nonfinite,
+                repeat_loops,
+                prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
+                spec: None,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                pass: exact,
+            });
+        }
+    }
+
+    let cases: Vec<(String, usize, usize, String)> = if !custom_lens.is_empty() {
+        let depths = if custom_depths.is_empty() {
+            vec![17, 61, 89]
+        } else {
+            custom_depths.to_vec()
+        };
+        let mut v = Vec::new();
+        for &ln in custom_lens {
+            for &dp in &depths {
+                let code = deterministic_needle_code(ln, dp);
+                v.push((format!("needle_{}k_{dp}", ln / 1024), ln, dp, code));
+            }
+        }
+        v
+    } else if long {
+        vec![
+            (
+                "needle_128k_50".to_string(),
+                131_072,
+                50,
+                "MARSH-527".to_string(),
+            ),
+            (
+                "needle_128k_90".to_string(),
+                131_072,
+                90,
+                "CORAL-841".to_string(),
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+
+    for (case_id, ln, depth, code) in cases {
+        let t0 = Instant::now();
+        let ids = build_qwen4_needle_prompt(&tok, ln, depth, &code)?;
+        engine.reset()?;
+        let t_pf = Instant::now();
+        let first = engine.forward_prefill(&ids, true)?;
+        let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+        let logits = engine.read_logits()?;
+        let nonfinite = count_nonfinite(&logits);
+        let gen = q4_greedy(&mut engine, first, NEEDLE_MAX_NEW)?;
+        let repeat_loops = count_ngram_repeat_loops(&gen, 8, 3);
+        let mut full = gen;
+        if full.len() < NEEDLE_MAX_NEW {
+            full.push(QWEN_TOK_IM_END);
+        }
+        let (decoded, completed) = decode_qwen_visible(&tok, &full);
+        let exact = matches_expected_canary(&decoded, &code, false)
+            && completed
+            && nonfinite == 0
+            && repeat_loops == 0;
+        results.push(CanaryCaseResult {
+            id: case_id,
+            input_tokens: ids.len(),
+            expected: code,
+            answer: decoded.trim().to_string(),
+            nonfinite_logits: nonfinite,
+            repeat_loops,
+            prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
+            spec: None,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+            pass: exact,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_qwen_canaries(
     weights_dir: &Path,
     short_only: bool,
     long: bool,
     long_only: bool,
     check_spec: bool,
+    custom_lens: &[usize],
+    custom_depths: &[usize],
     results: &mut Vec<CanaryCaseResult>,
 ) -> Result<(), String> {
-    let tok = QwenBpeTokenizer::load_from_file(weights_dir.join("tokenizer.json"))
-        .map_err(|e| format!("load Qwen tokenizer.json: {e}"))?;
-    let max_ctx = if long {
+    let tok = load_qwen_tokenizer_for_dir(weights_dir)?;
+    let max_custom = custom_lens.iter().copied().max().unwrap_or(0);
+    let max_ctx = if max_custom > 0 {
+        max_custom + NEEDLE_MAX_NEW
+    } else if long {
         131_072 + NEEDLE_MAX_NEW
     } else if short_only {
         1024
@@ -157,7 +438,7 @@ fn run_qwen_canaries(
     };
     let stop_ids = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
 
-    if !long_only {
+    if custom_lens.is_empty() && !long_only {
         {
             let t0 = Instant::now();
             let ids = tok.encode_chat_prompt(
@@ -165,10 +446,11 @@ fn run_qwen_canaries(
                 "none",
             );
             engine.reset()?;
-            let (first, _) = engine.prefill_tokens(&ids)?;
+            let (first, pf_ms) = engine.prefill_tokens(&ids)?;
             let logits = engine.read_last_logits()?;
             let nonfinite = count_nonfinite(&logits);
             let gen = engine.generate_greedy_tokens(first, SHORT_MAX_NEW, &stop_ids, |_| {})?;
+            let repeat_loops = count_ngram_repeat_loops(&gen, 8, 3);
             let spec = if let Some(mtp) = mtp_opt.as_mut() {
                 engine.reset()?;
                 mtp.reset();
@@ -201,13 +483,16 @@ fn run_qwen_canaries(
             let exact = matches_expected_canary(&decoded, "Tokyo", true)
                 && completed
                 && nonfinite == 0
+                && repeat_loops == 0
                 && spec_ok;
             results.push(CanaryCaseResult {
-                id: "short_tokyo",
+                id: "short_tokyo".to_string(),
                 input_tokens: ids.len(),
-                expected: "Tokyo",
+                expected: "Tokyo".to_string(),
                 answer: decoded.trim().to_string(),
                 nonfinite_logits: nonfinite,
+                repeat_loops,
+                prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
                 spec,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                 pass: exact,
@@ -218,10 +503,11 @@ fn run_qwen_canaries(
             let t0 = Instant::now();
             let ids = build_qwen_needle_prompt(&tok, 16_384, 50, "RAVEN-731")?;
             engine.reset()?;
-            let (first, _) = engine.prefill_tokens(&ids)?;
+            let (first, pf_ms) = engine.prefill_tokens(&ids)?;
             let logits = engine.read_last_logits()?;
             let nonfinite = count_nonfinite(&logits);
             let gen = engine.generate_greedy_tokens(first, NEEDLE_MAX_NEW, &stop_ids, |_| {})?;
+            let repeat_loops = count_ngram_repeat_loops(&gen, 8, 3);
             let mut full = gen;
             if full.len() < NEEDLE_MAX_NEW {
                 full.push(QWEN_TOK_IM_END);
@@ -229,13 +515,16 @@ fn run_qwen_canaries(
             let (decoded, completed) = decode_qwen_visible(&tok, &full);
             let exact = matches_expected_canary(&decoded, "RAVEN-731", false)
                 && completed
-                && nonfinite == 0;
+                && nonfinite == 0
+                && repeat_loops == 0;
             results.push(CanaryCaseResult {
-                id: "needle_16k_50",
+                id: "needle_16k_50".to_string(),
                 input_tokens: ids.len(),
-                expected: "RAVEN-731",
+                expected: "RAVEN-731".to_string(),
                 answer: decoded.trim().to_string(),
                 nonfinite_logits: nonfinite,
+                repeat_loops,
+                prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
                 spec: None,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                 pass: exact,
@@ -243,36 +532,69 @@ fn run_qwen_canaries(
         }
     }
 
-    if long {
-        for (case_id, depth, code) in [
-            ("needle_128k_50", 50usize, "MARSH-527"),
-            ("needle_128k_90", 90usize, "CORAL-841"),
-        ] {
-            let t0 = Instant::now();
-            let ids = build_qwen_needle_prompt(&tok, 131_072, depth, code)?;
-            engine.reset()?;
-            let (first, _) = engine.prefill_tokens(&ids)?;
-            let logits = engine.read_last_logits()?;
-            let nonfinite = count_nonfinite(&logits);
-            let gen = engine.generate_greedy_tokens(first, NEEDLE_MAX_NEW, &stop_ids, |_| {})?;
-            let mut full = gen;
-            if full.len() < NEEDLE_MAX_NEW {
-                full.push(QWEN_TOK_IM_END);
+    let cases: Vec<(String, usize, usize, String)> = if !custom_lens.is_empty() {
+        let depths = if custom_depths.is_empty() {
+            vec![17, 61, 89]
+        } else {
+            custom_depths.to_vec()
+        };
+        let mut v = Vec::new();
+        for &ln in custom_lens {
+            for &dp in &depths {
+                let code = deterministic_needle_code(ln, dp);
+                v.push((format!("needle_{}k_{dp}", ln / 1024), ln, dp, code));
             }
-            let (decoded, completed) = decode_qwen_visible(&tok, &full);
-            let exact =
-                matches_expected_canary(&decoded, code, false) && completed && nonfinite == 0;
-            results.push(CanaryCaseResult {
-                id: case_id,
-                input_tokens: ids.len(),
-                expected: code,
-                answer: decoded.trim().to_string(),
-                nonfinite_logits: nonfinite,
-                spec: None,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
-                pass: exact,
-            });
         }
+        v
+    } else if long {
+        vec![
+            (
+                "needle_128k_50".to_string(),
+                131_072,
+                50,
+                "MARSH-527".to_string(),
+            ),
+            (
+                "needle_128k_90".to_string(),
+                131_072,
+                90,
+                "CORAL-841".to_string(),
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+
+    for (case_id, ln, depth, code) in cases {
+        let t0 = Instant::now();
+        let ids = build_qwen_needle_prompt(&tok, ln, depth, &code)?;
+        engine.reset()?;
+        let (first, pf_ms) = engine.prefill_tokens(&ids)?;
+        let logits = engine.read_last_logits()?;
+        let nonfinite = count_nonfinite(&logits);
+        let gen = engine.generate_greedy_tokens(first, NEEDLE_MAX_NEW, &stop_ids, |_| {})?;
+        let repeat_loops = count_ngram_repeat_loops(&gen, 8, 3);
+        let mut full = gen;
+        if full.len() < NEEDLE_MAX_NEW {
+            full.push(QWEN_TOK_IM_END);
+        }
+        let (decoded, completed) = decode_qwen_visible(&tok, &full);
+        let exact = matches_expected_canary(&decoded, &code, false)
+            && completed
+            && nonfinite == 0
+            && repeat_loops == 0;
+        results.push(CanaryCaseResult {
+            id: case_id,
+            input_tokens: ids.len(),
+            expected: code,
+            answer: decoded.trim().to_string(),
+            nonfinite_logits: nonfinite,
+            repeat_loops,
+            prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
+            spec: None,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+            pass: exact,
+        });
     }
 
     Ok(())
@@ -300,11 +622,13 @@ fn spec_json_fields(result: Option<&SpecCheck>) -> String {
 
 #[derive(Debug, Clone)]
 pub struct CanaryCaseResult {
-    pub id: &'static str,
+    pub id: String,
     pub input_tokens: usize,
-    pub expected: &'static str,
+    pub expected: String,
     pub answer: String,
     pub nonfinite_logits: usize,
+    pub repeat_loops: usize,
+    pub prefill_tok_s: f64,
     spec: Option<SpecCheck>,
     pub elapsed_ms: f64,
     pub pass: bool,
@@ -439,7 +763,7 @@ fn run_short_and_16k(
         );
         engine.reset()?;
         engine.spec_k = 0;
-        let (first0, _) = engine.prefill_tokens(&ids)?;
+        let (first0, pf_ms) = engine.prefill_tokens(&ids)?;
         let logits0 = engine.read_last_logits()?;
         let nonfinite = count_nonfinite(&logits0);
         let (gen0, _) = engine.generate_greedy_tokens(
@@ -449,6 +773,7 @@ fn run_short_and_16k(
             &ids,
             |_| {},
         )?;
+        let repeat_loops = count_ngram_repeat_loops(&gen0, 8, 3);
         let decoded = tok.decode_tokens(&extract_visible_answer_tokens(&gen0));
         let completed = gen0.last() == Some(&TOK_END_MESSAGE) && gen0.len() < SHORT_MAX_NEW;
 
@@ -474,13 +799,16 @@ fn run_short_and_16k(
         let exact = matches_expected_canary(&decoded, "Tokyo", true)
             && completed
             && nonfinite == 0
+            && repeat_loops == 0
             && spec.as_ref().is_none_or(|result| result.ids_match);
         results.push(CanaryCaseResult {
-            id: "short_tokyo",
+            id: "short_tokyo".to_string(),
             input_tokens: ids.len(),
-            expected: "Tokyo",
+            expected: "Tokyo".to_string(),
             answer: decoded.trim().to_string(),
             nonfinite_logits: nonfinite,
+            repeat_loops,
+            prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
             spec,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
             pass: exact,
@@ -493,7 +821,7 @@ fn run_short_and_16k(
         let ids = build_needle_prompt(tok, 16_384, 50, "RAVEN-731")?;
         engine.reset()?;
         engine.spec_k = 0;
-        let (first, _) = engine.prefill_tokens(&ids)?;
+        let (first, pf_ms) = engine.prefill_tokens(&ids)?;
         let logits = engine.read_last_logits()?;
         let nonfinite = count_nonfinite(&logits);
         let (generated, _) = engine.generate_greedy_tokens(
@@ -503,17 +831,22 @@ fn run_short_and_16k(
             &ids,
             |_| {},
         )?;
+        let repeat_loops = count_ngram_repeat_loops(&generated, 8, 3);
         let decoded = tok.decode_tokens(&extract_visible_answer_tokens(&generated));
         let completed =
             generated.last() == Some(&TOK_END_MESSAGE) && generated.len() < NEEDLE_MAX_NEW;
-        let exact =
-            matches_expected_canary(&decoded, "RAVEN-731", false) && completed && nonfinite == 0;
+        let exact = matches_expected_canary(&decoded, "RAVEN-731", false)
+            && completed
+            && nonfinite == 0
+            && repeat_loops == 0;
         results.push(CanaryCaseResult {
-            id: "needle_16k_50",
+            id: "needle_16k_50".to_string(),
             input_tokens: ids.len(),
-            expected: "RAVEN-731",
+            expected: "RAVEN-731".to_string(),
             answer: decoded.trim().to_string(),
             nonfinite_logits: nonfinite,
+            repeat_loops,
+            prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
             spec: None,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
             pass: exact,
@@ -561,7 +894,7 @@ fn run_robust_72k(
         let ids = build_needle_prompt(tok, 73_728, depth, code)?;
         engine.reset()?;
         engine.spec_k = 0;
-        let (first0, _) = engine.prefill_tokens(&ids)?;
+        let (first0, pf_ms) = engine.prefill_tokens(&ids)?;
         let logits = engine.read_last_logits()?;
         let nonfinite = count_nonfinite(&logits);
         let (gen0, _) = engine.generate_greedy_tokens(
@@ -602,11 +935,13 @@ fn run_robust_72k(
             && repeat_loops == 0
             && spec.as_ref().is_none_or(|result| result.ids_match);
         results.push(CanaryCaseResult {
-            id: case_id,
+            id: case_id.to_string(),
             input_tokens: ids.len(),
-            expected: code,
+            expected: code.to_string(),
             answer: decoded.trim().to_string(),
             nonfinite_logits: nonfinite,
+            repeat_loops,
+            prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
             spec,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
             pass: exact,
@@ -630,7 +965,7 @@ fn run_long_128k(
         let t0 = Instant::now();
         let ids = build_needle_prompt(tok, 131_072, depth, code)?;
         engine.reset()?;
-        let (first, _) = engine.prefill_tokens(&ids)?;
+        let (first, pf_ms) = engine.prefill_tokens(&ids)?;
         let logits = engine.read_last_logits()?;
         let nonfinite = count_nonfinite(&logits);
         let (generated, _) = engine.generate_greedy_tokens(
@@ -649,15 +984,74 @@ fn run_long_128k(
             && nonfinite == 0
             && repeat_loops == 0;
         results.push(CanaryCaseResult {
-            id: case_id,
+            id: case_id.to_string(),
             input_tokens: ids.len(),
-            expected: code,
+            expected: code.to_string(),
             answer: decoded.trim().to_string(),
             nonfinite_logits: nonfinite,
+            repeat_loops,
+            prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
             spec: None,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
             pass: exact,
         });
+    }
+    Ok(())
+}
+
+fn run_custom_inkling_needles(
+    weights_dir: &Path,
+    tok: &TiktokenBpe,
+    lens: &[usize],
+    depths: &[usize],
+    results: &mut Vec<CanaryCaseResult>,
+) -> Result<(), String> {
+    let max_len = lens.iter().copied().max().unwrap_or(73_728);
+    let depths = if depths.is_empty() {
+        vec![17, 61, 89]
+    } else {
+        depths.to_vec()
+    };
+    let mut engine =
+        Inkling2GpuEngine::load_from_dir_with_spec(weights_dir, max_len + NEEDLE_MAX_NEW, true, 0)?;
+    for &ln in lens {
+        for &dp in &depths {
+            let code = deterministic_needle_code(ln, dp);
+            let case_id = format!("needle_{}k_{dp}", ln / 1024);
+            let t0 = Instant::now();
+            let ids = build_needle_prompt(tok, ln, dp, &code)?;
+            engine.reset()?;
+            let (first, pf_ms) = engine.prefill_tokens(&ids)?;
+            let logits = engine.read_last_logits()?;
+            let nonfinite = count_nonfinite(&logits);
+            let (generated, _) = engine.generate_greedy_tokens(
+                first,
+                NEEDLE_MAX_NEW,
+                Some(TOK_END_SAMPLING),
+                &ids,
+                |_| {},
+            )?;
+            let decoded = tok.decode_tokens(&extract_visible_answer_tokens(&generated));
+            let completed =
+                generated.last() == Some(&TOK_END_MESSAGE) && generated.len() < NEEDLE_MAX_NEW;
+            let repeat_loops = count_ngram_repeat_loops(&generated, 8, 3);
+            let exact = matches_expected_canary(&decoded, &code, false)
+                && completed
+                && nonfinite == 0
+                && repeat_loops == 0;
+            results.push(CanaryCaseResult {
+                id: case_id,
+                input_tokens: ids.len(),
+                expected: code,
+                answer: decoded.trim().to_string(),
+                nonfinite_logits: nonfinite,
+                repeat_loops,
+                prefill_tok_s: (ids.len() as f64) * 1e3 / pf_ms.max(1e-6),
+                spec: None,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                pass: exact,
+            });
+        }
     }
     Ok(())
 }
@@ -669,6 +1063,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut long_only = false;
     let mut robust70k = false;
     let mut check_spec = true;
+    let mut custom_lens: Vec<usize> = Vec::new();
+    let mut custom_depths: Vec<usize> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -679,6 +1075,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .cloned()
                     .ok_or("missing value after --weights")?;
+            }
+            "--needle-len" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing value after --needle-len")?;
+                for part in s.split(',') {
+                    let v: usize = part.trim().parse().map_err(|_| "bad --needle-len")?;
+                    custom_lens.push(v);
+                }
+            }
+            "--needle-depths" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing value after --needle-depths")?;
+                for part in s.split(',') {
+                    let v: usize = part.trim().parse().map_err(|_| "bad --needle-depths")?;
+                    custom_depths.push(v);
+                }
+            }
+            "--sparse-kv" => {
+                std::env::set_var("LEANSONIC_SPARSE_KV", "1");
             }
             "--short-only" => short_only = true,
             "--long" => long = true,
@@ -697,7 +1112,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if weights.is_empty() {
         return Err(
-            "canary requires --weights <dir> [--short-only] [--long] [--long-only] [--robust70k] [--no-spec]"
+            "canary requires --weights <dir> [--short-only] [--long] [--long-only] [--robust70k] [--needle-len <csv>] [--needle-depths <csv>] [--sparse-kv] [--no-spec]"
                 .into(),
         );
     }
@@ -705,25 +1120,47 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let weights_dir = Path::new(&weights);
     let mut results = Vec::new();
 
-    if is_qwen38_dir(weights_dir) {
+    if is_qwen4_35b_dir(weights_dir) {
+        run_qwen4_canaries(
+            weights_dir,
+            short_only,
+            long,
+            long_only,
+            &custom_lens,
+            &custom_depths,
+            &mut results,
+        )?;
+    } else if is_qwen38_dir(weights_dir) {
         run_qwen_canaries(
             weights_dir,
             short_only,
             long,
             long_only,
             check_spec,
+            &custom_lens,
+            &custom_depths,
             &mut results,
         )?;
     } else {
         let tok = TiktokenBpe::from_model_dir(weights_dir).map_err(|e| e.to_string())?;
-        if !long_only {
-            run_short_and_16k(weights_dir, &tok, short_only, check_spec, &mut results)?;
-        }
-        if robust70k {
-            run_robust_72k(weights_dir, &tok, check_spec, &mut results)?;
-        }
-        if long {
-            run_long_128k(weights_dir, &tok, &mut results)?;
+        if !custom_lens.is_empty() {
+            run_custom_inkling_needles(
+                weights_dir,
+                &tok,
+                &custom_lens,
+                &custom_depths,
+                &mut results,
+            )?;
+        } else {
+            if !long_only {
+                run_short_and_16k(weights_dir, &tok, short_only, check_spec, &mut results)?;
+            }
+            if robust70k {
+                run_robust_72k(weights_dir, &tok, check_spec, &mut results)?;
+            }
+            if long {
+                run_long_128k(weights_dir, &tok, &mut results)?;
+            }
         }
     }
 
@@ -731,12 +1168,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut cases_json = Vec::with_capacity(results.len());
     for r in &results {
         cases_json.push(format!(
-            "{{\"id\":\"{}\",\"input_tokens\":{},\"expected\":\"{}\",\"answer\":\"{}\",\"nonfinite_logits\":{},{},\"elapsed_ms\":{:.2},\"pass\":{}}}",
+            "{{\"id\":\"{}\",\"input_tokens\":{},\"expected\":\"{}\",\"answer\":\"{}\",\"nonfinite_logits\":{},\"repeat_loops\":{},\"prefill_tok_s\":{:.1},{},\"elapsed_ms\":{:.2},\"pass\":{}}}",
             r.id,
             r.input_tokens,
-            json_escape(r.expected),
+            json_escape(&r.expected),
             json_escape(&r.answer),
             r.nonfinite_logits,
+            r.repeat_loops,
+            r.prefill_tok_s,
             spec_json_fields(r.spec.as_ref()),
             r.elapsed_ms,
             r.pass
@@ -750,7 +1189,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     );
 
     if !all_pass {
-        let failed: Vec<&str> = results.iter().filter(|r| !r.pass).map(|r| r.id).collect();
+        let failed: Vec<&str> = results
+            .iter()
+            .filter(|r| !r.pass)
+            .map(|r| r.id.as_str())
+            .collect();
         return Err(format!("canary failed on: {}", failed.join(", ")));
     }
     Ok(())
@@ -831,5 +1274,17 @@ mod tests {
             loop_seq.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         }
         assert!(count_ngram_repeat_loops(&loop_seq, 8, 3) >= 1);
+    }
+
+    #[test]
+    fn non_standard_needle_depths_have_distinct_codes() {
+        let mut seen = std::collections::HashSet::new();
+        for &ln in &[73_728usize, 131_072usize] {
+            for &dp in &[17usize, 61usize, 89usize] {
+                let c = deterministic_needle_code(ln, dp);
+                assert!(c.contains('-'));
+                assert!(seen.insert(c));
+            }
+        }
     }
 }

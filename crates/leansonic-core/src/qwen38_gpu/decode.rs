@@ -613,7 +613,7 @@ impl Qwen38GpuEngine {
             ));
         }
         let full_accept = accepted_row + 1 == ckpt.last_b_count;
-        if full_accept && !self.replay_ssm {
+        if full_accept && (!self.replay_ssm || ckpt.last_b_count < 2) {
             return Ok(());
         }
 
@@ -751,6 +751,7 @@ impl Qwen38GpuEngine {
         self.ple_prev2 = p2;
         self.ple_prev1 = p1;
         let pos_i32 = new_pos as i32;
+        self.ctx.sync_compute()?;
         self.d_pos
             .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())?;
         if let Some(ref bkv) = self.basin_kv {
@@ -816,7 +817,14 @@ impl Qwen38GpuEngine {
     /// convolution history and compact replay record, plus amortized single pre-verify snapshot).
     pub fn verify_row_bytes(&self) -> usize {
         let max_rows = (Q38_MAX_VERIFY_BATCH - 1).max(1);
-        let gdn: usize = self
+        let snap_div = |len: usize| {
+            if self.replay_ssm {
+                0
+            } else {
+                len.div_ceil(max_rows)
+            }
+        };
+        let mut gdn: usize = self
             .layers
             .iter()
             .map(|l| match &l.attn {
@@ -827,11 +835,18 @@ impl Qwen38GpuEngine {
                 } => {
                     conv_hist3.byte_len
                         + GDN_VERIFY_REPLAY_FLOATS * 4
-                        + state_f32.byte_len.div_ceil(max_rows)
+                        + snap_div(state_f32.byte_len)
                 }
                 _ => 0,
             })
             .sum();
+        if let Some(ref adapter) = self.loop_adapter {
+            for g in adapter.pass1_gdn.iter().flatten() {
+                gdn += g.conv_hist3.byte_len
+                    + GDN_VERIFY_REPLAY_FLOATS * 4
+                    + snap_div(g.state_f32.byte_len);
+            }
+        }
         9 * Q38_HC_D * 4 + gdn
     }
 
