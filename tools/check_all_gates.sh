@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Single-Command Local Pre-PR Verification Gate Runner (`tools/check_all_gates.sh`, Issue #511).
+# Runs Gates 0–2 + CPU Gate 3 tests (Lean 4 proofs, SSOT drift, public hygiene, SASS static audit,
+# formatting, strict Clippy, and workspace unit/integration tests including `#499` non-interference).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+BASE_REF="${BASE_REF:-}"
+if [[ -z "$BASE_REF" ]] && git rev-parse --verify origin/main >/dev/null 2>&1; then
+  BASE_REF="origin/main"
+fi
+
+echo "==> [Gate 0] Immutable Trust Core & Zero External Dependencies"
+python3 ci/check_immutable_core.py --self-test
+if [[ -n "$BASE_REF" ]]; then
+  python3 ci/check_immutable_core.py --base "$BASE_REF" --head HEAD
+fi
+
+echo "==> [Gate 1] Lean 4 Formal Proofs, Codegen Sync & Axiom Audit"
+if command -v lake >/dev/null 2>&1; then
+  (cd spec && lake build && lake exe leansonic-gen ..)
+  git diff --exit-code \
+    crates/leansonic-core/src/generated_spec.rs \
+    crates/leansonic-core/src/generated_config_schema.rs \
+    crates/leansonic-core/src/generated_feature_contracts.rs \
+    crates/leansonic-core/src/generated_sku_portability.rs \
+    crates/leansonic-core/src/generated_non_interference.rs \
+    kernels/include/leansonic_verified.cuh \
+    docs/CONFIG_REFERENCE.md \
+    docs/ARCHITECTURE_AND_KERNEL_MAP.md
+else
+  echo "    (lake not on PATH; running offline axiom scan via ci/check_lean_axioms.py)"
+fi
+python3 ci/check_lean_axioms.py
+
+echo "==> [Gate 2a] Public Hygiene & Static SASS Template Audit"
+python3 tools/check_hygiene.py --self-test
+python3 tools/check_hygiene.py --all
+python3 ci/audit_sass.py
+
+if [[ "${RUN_CUDA_SASS:-0}" == "1" ]] && command -v nvcc >/dev/null 2>&1; then
+  echo "==> [Gate 2b] Blackwell sm_120a / sm_121a Cubin Spill & SASS Audit"
+  TMP_CUBIN="$(mktemp -d)"
+  trap 'rm -rf "$TMP_CUBIN"' EXIT
+  for arch in sm_120a sm_121a; do
+    for tu in inkling2_sm120 qwen38_sm120 qwen4_sm120; do
+      nvcc -O3 -arch="$arch" -I kernels -I kernels/include -cubin "kernels/${tu}.cu" -o "${TMP_CUBIN}/${tu}_${arch}.cubin"
+      python3 ci/audit_sass.py --cubin "${TMP_CUBIN}/${tu}_${arch}.cubin"
+      python3 tools/audit_ldgsts_ur.py "${TMP_CUBIN}/${tu}_${arch}.cubin"
+    done
+  done
+fi
+
+echo "==> [Gate 2c / Gate 3 CPU] Rust Format, Clippy (-D warnings) & Workspace Tests"
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+echo "[ALL GATES PASSED] Ready for PR / Blackwell GPU Gate 4."

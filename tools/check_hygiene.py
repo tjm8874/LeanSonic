@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Public-Repository Privacy & Character Hygiene Gate (`tools/check_hygiene.py`, Issue #511).
+
+Note on directory placement (`Gate 0`):
+`ci/` and `.github/` belong to the Immutable Trust Core (`ci/check_immutable_core.py`).
+To enforce public-repo hygiene on every PR without touching Immutable Trust Core files,
+this checker lives at `tools/check_hygiene.py` and is invoked automatically during CI
+by `crates/leansonic-core/tests/hygiene_gate.rs` (`cargo test --workspace`) as well as
+`./tools/check_all_gates.sh`.
+
+Enforced invariants across tracked files:
+1. Forbidden tracked artifacts (`.cubin`, `.nsys-rep`, `.sqlite`, `.safetensors`, macOS `._*`).
+2. RFC-1918 private LAN IPv4 addresses (`10.x.x.x`, `172.16-31.x.x`, `192.168.x.x`).
+3. Local workstation / developer home paths (`/Users/<user>/`, `/home/<user>/`, `C:\\Users\\`).
+4. Raw hardware `GPU-<UUID>` serials and internal SSH hostnames.
+5. Character corruption, Trojan-Source bidi/zero-width controls, NUL bytes, `U+FFFD`,
+   and unintended foreign-script token glitches outside multilingual BPE/vocab fixtures.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import pathlib
+import re
+import subprocess
+import sys
+
+FORBIDDEN_EXTENSIONS = {".cubin", ".nsys-rep", ".sqlite", ".safetensors"}
+BINARY_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".pdf",
+    ".bin",
+    ".ico",
+    ".woff",
+    ".woff2",
+    ".gz",
+    ".kld",
+}
+MULTILINGUAL_FIXTURE_PATHS = {
+    "crates/leansonic-core/data/qwen38_draft_vocab_prompts.txt",
+    "crates/leansonic-core/src/tiktoken/pieces.rs",
+}
+LOSSY_UTF8_FALLBACK_PATHS = {
+    "crates/leansonic-cli/src/main.rs",
+}
+
+RE_RFC1918_IP = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|192\.168\.\d{1,3}\.\d{1,3}"
+    r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+)
+RE_LOCAL_HOME = re.compile(
+    r"(?:/(?:Users|home)/(?!(?:runner|ubuntu|user)\b)[A-Za-z0-9_.-]+/"
+    r"|[A-Za-z]:\\Users\\[A-Za-z0-9_.-]+\\)"
+)
+RE_GPU_UUID = re.compile(
+    r"\bGPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+# Assembled from segments so this source file contains zero literal internal hostnames.
+RE_INTERNAL_HOST = re.compile(
+    r"\b(?:cuda" + r"0[12]|cuda" + r"server)\b",
+    re.IGNORECASE,
+)
+RE_BIDI_ZERO_WIDTH = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+RE_UNINTENDED_SCRIPT = re.compile(
+    r"[\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\uAC00-\uD7AF]"
+)
+
+# Cryptographic `SHA256(f"{rel_path}:{file_sha256}")` pins for frozen pre-v1.0 (`v0.5–v0.11`)
+# historical benchmark archive files (plus `cuda_ffi.rs` header comment) so inference code and
+# historical links remain untouched while any 1-byte edit revokes grandfather status immediately.
+FROZEN_HISTORICAL_PINS: frozenset[str] = frozenset(
+    {
+        "05adabed9f480351575ae14fcdb27777f6996a9d34d76a3b3b2416245da70097",
+        "0cfb6c347985adb1521f8fa2e602b95932b548d44df5ed8952acade2208fb076",
+        "1d203a30f60dd26015f427d9820e0a70b0868ff7cce0e9cac481b383d49b6286",
+        "25c25a97002669b68c999d33e74c2e73ea59ac7c25576688989b59b588ed1287",
+        "28ae8e73585f2c2ec165d48fc464584346f9077fa47dc7de0008ff7917d50cf9",
+        "2d655d36e567e7d39a5f7511a554a5c7ad4eb83af8b0f19e2e2233d86edbc732",
+        "36e38c5cc1fb8bbe22dad69ed897391c3018910f53cb6270949c2bade51a790f",
+        "37c70ec5914d48c1f60e434415a68e4483475b27daa19742d99df38745d500d3",
+        "3d9430176181a615dac0bf87497a952461c0dafd09fc5b80b86ab3669a043a12",
+        "40164bafa1989c3d0a8bd736aadbe0a79b6765ee08a72b35a4f2eb9700a75e4e",
+        "57eb8c06ebb2a5e097ecbb0a835b798868d9c2027edebd7c52dd2ac35fad1662",
+        "58e75cec616b8456492313727c55ccc09b3181f167b761db9a41574b1fffddc6",
+        "5a70bf2957d8ef38b18310beaed4aee126509081515c73d5f2852647ad6d9424",
+        "5fd4b65dd7d7976aaa9112a51478dab3cfcf730f0f71f73676d285d36f98bff7",
+        "6143a7f809424d51bbd97dede2eed8faae5ab3c1a1a3dd310765e54b16cab5a2",
+        "69614e6f49755cd660f8e164d473c0d1b320525dd2cf018a5cfbc0f3385c4737",
+        "70f9353dcace0abba87e61b8bfab93026418826125c9855e86bacc110d39dad3",
+        "71fcb139f26b3772451ad6eb39324ca4adee4bb487e08efb2d4a5bedd8b298f8",
+        "73f92c9ea13a8d4e51b037f2cc6bac1355cfc82e696e39252360fee00057576e",
+        "747a78a1becf41186332079a0092df5451d7de099843ebe72cda81d1c24b8d58",
+        "7e0168e07fb002444b270ffc7be355a9f88f933e2d9dc9e64ee331866b4039c8",
+        "88a591fa6fdc0dc5209c8d1ac3f6d14a961ffacb9a0c3dedebc94bf43c7c1530",
+        "a14ad60e1a9488c9e0e546b06344f1e0a12b92a17f3e740af32c5e6d4a724fc3",
+        "a20e578eb68826e61b788fb1cbf163135a2581408e2723e4a7b28d118f0d3423",
+        "a6780ac85a7b33a46a64b76ab088e3dd273000049df58b50196801a83748e80a",
+        "a716e0b5b15cae052ede8b86360c89e4f6dc3d8a4c0acd934654a39b24366fd7",
+        "c1c0509396b27820af69aa05488d385e26f95626725b74d48dc8d85eff04e935",
+        "c6c77267969d244b4097ea85e511d1ed42268e6c6f6d1eff1a1f1e235efdfb15",
+        "d41d8241b6f73f683abe4f247855c3f20af65f1557de05b9b7c46d771fafdb62",
+        "d4f4547ef48d366195a7f6b0ff60880926f5f7b0d152b73955f00ac4bfc4e52a",
+        "d7ce099059a5e878b478743950ccf9d0968746000858877d24ffe72079a5b551",
+        "d7d602556b3b14375e33a8eff34f828164a561e0fe5aa61060b801c9cd78208d",
+        "dec4ad31738c2f6f70b4ad12c89cad79aa27c62ecbdb509dcc31f4109625d894",
+        "e649425383df5c3c9e15d0b4407e5fcabfde28b75a03246f5cf722bf911b467e",
+        "ec5f313ee2283f76bb87c14f773159cf7c457f580b2a70a48b8220c00a410045",
+        "ed80b6b9c5e0b98d4887d3ddecfa60e55aef272400774ea6d2f68438be386d43",
+        "f1487571882772de0ceac49eae5a5d508b6c5240b504ee0e390c2f0c94af388d",
+        "f526df0ed165cc197cd8127781b3265673197eb51afe30242a7231ef183f81ce",
+    }
+)
+
+
+def is_frozen_historical(rel_path: str, raw_bytes: bytes) -> bool:
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    pin = hashlib.sha256(f"{rel_path}:{digest}".encode("utf-8")).hexdigest()
+    return pin in FROZEN_HISTORICAL_PINS
+
+
+def inspect_blob(
+    rel_path: str,
+    raw_bytes: bytes,
+    allow_frozen_historical: bool = True,
+) -> list[str]:
+    errors: list[str] = []
+    norm = rel_path.strip().removeprefix("./").replace("\\", "/")
+    p = pathlib.PurePosixPath(norm)
+
+    if p.name.startswith("._"):
+        errors.append(f"{norm}: forbidden macOS AppleDouble file `{p.name}`")
+        return errors
+    if p.suffix.lower() in FORBIDDEN_EXTENSIONS:
+        errors.append(f"{norm}: forbidden tracked artifact extension `{p.suffix}`")
+        return errors
+
+    is_pinned = allow_frozen_historical and is_frozen_historical(norm, raw_bytes)
+    if not is_pinned and RE_INTERNAL_HOST.search(norm):
+        errors.append(f"{norm}: internal hostname leaked in file path")
+
+    if p.suffix.lower() in BINARY_EXTENSIONS:
+        return errors
+
+    if b"\x00" in raw_bytes:
+        errors.append(f"{norm}: NUL byte (`\\x00`) in text file")
+        return errors
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        errors.append(f"{norm}: invalid UTF-8 ({exc})")
+        return errors
+
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if norm not in LOSSY_UTF8_FALLBACK_PATHS and "\ufffd" in line:
+            errors.append(f"{norm}:{line_no}: U+FFFD replacement character detected")
+        if RE_BIDI_ZERO_WIDTH.search(line):
+            errors.append(f"{norm}:{line_no}: Trojan-Source bidi / zero-width control char")
+        if norm not in MULTILINGUAL_FIXTURE_PATHS:
+            m_sc = RE_UNINTENDED_SCRIPT.search(line)
+            if m_sc:
+                cp = ord(m_sc.group(0))
+                errors.append(f"{norm}:{line_no}: unintended script char U+{cp:04X}")
+        if not is_pinned:
+            m_ip = RE_RFC1918_IP.search(line)
+            if m_ip:
+                errors.append(f"{norm}:{line_no}: private RFC-1918 IP `{m_ip.group(0)}`")
+            m_hm = RE_LOCAL_HOME.search(line)
+            if m_hm:
+                errors.append(f"{norm}:{line_no}: local workstation path `{m_hm.group(0)}`")
+            m_gu = RE_GPU_UUID.search(line)
+            if m_gu:
+                errors.append(f"{norm}:{line_no}: raw hardware GPU UUID `{m_gu.group(0)}`")
+            m_hs = RE_INTERNAL_HOST.search(line)
+            if m_hs:
+                errors.append(f"{norm}:{line_no}: internal SSH hostname `{m_hs.group(0)}`")
+
+    return errors
+
+
+def run_self_test() -> int:
+    # Positive case: clean markdown / code must pass with 0 errors.
+    clean_md = (
+        "# Clean Doc\n"
+        "Loopback `127.0.0.1:8080`, placeholder `/Users/<name>/work`, "
+        "masked `192.168.x.x` & `GPU-<UUID>`.\n"
+        "日本語テキストも正常通過。\n"
+    ).encode("utf-8")
+    assert inspect_blob("docs/example.md", clean_md) == []
+
+    # Negative cases: every single violation class MUST fail closed (non-empty errors).
+    negatives = [
+        ("docs/leak_ip.md", ("host " + "192.168" + ".1.42\n").encode("utf-8"), "RFC-1918 IP"),
+        ("docs/leak_home.md", ("/" + "Users/alice/secret\n").encode("utf-8"), "local home"),
+        (
+            "docs/leak_gpu.json",
+            ("GPU-" + "11112222-3333-4444-5555-666677778888\n").encode("utf-8"),
+            "GPU UUID",
+        ),
+        ("docs/leak_host.md", ("ssh " + "cuda" + "01\n").encode("utf-8"), "internal host"),
+        ("kernels/._qwen4.cu", b"appledouble", "AppleDouble"),
+        ("target_dump.cubin", b"\x7fELF", "forbidden .cubin"),
+        ("docs/trojan.rs", "let x = \u202e1;\n".encode("utf-8"), "Trojan bidi"),
+        ("docs/glitch.md", "token \u0414 glitch\n".encode("utf-8"), "unintended script"),
+        ("docs/corrupt.md", "bad \ufffd char\n".encode("utf-8"), "U+FFFD"),
+    ]
+    for path, payload, label in negatives:
+        errs = inspect_blob(path, payload, allow_frozen_historical=False)
+        if not errs:
+            print(f"[FAIL] Hygiene self-test missed planted violation: {label}", file=sys.stderr)
+            return 1
+
+    print(f"[PASS] Hygiene self-test: 1 clean + {len(negatives)} planted-violation cases verified.")
+    return 0
+
+
+def repo_root() -> pathlib.Path:
+    return pathlib.Path(__file__).resolve().parent.parent
+
+
+def tracked_files(root: pathlib.Path, base: str | None, head: str) -> list[str]:
+    if base:
+        out = subprocess.check_output(
+            ["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base}...{head}"],
+            cwd=root,
+            text=True,
+        )
+    else:
+        out = subprocess.check_output(["git", "ls-files"], cwd=root, text=True)
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="LeanSonic Public Hygiene & Character Gate")
+    parser.add_argument("--all", action="store_true", help="Scan all git-tracked files (default)")
+    parser.add_argument("--base", help="Scan only files changed since <base> git ref")
+    parser.add_argument("--head", default="HEAD", help="Head git ref when --base is set")
+    parser.add_argument("--self-test", action="store_true", help="Run positive + negative tests")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    root = repo_root()
+    rel_paths = tracked_files(root, args.base, args.head)
+    allow_frozen = args.base is None
+    all_errors: list[str] = []
+
+    for rel in rel_paths:
+        fpath = root / rel
+        if not fpath.is_file():
+            continue
+        all_errors.extend(inspect_blob(rel, fpath.read_bytes(), allow_frozen_historical=allow_frozen))
+
+    if all_errors:
+        print(f"[FAIL] Hygiene gate found {len(all_errors)} violation(s):", file=sys.stderr)
+        for err in all_errors[:50]:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    scope = f"diff {args.base}...{args.head}" if args.base else f"all {len(rel_paths)} tracked files"
+    print(f"[PASS] Hygiene gate clean ({scope}).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
