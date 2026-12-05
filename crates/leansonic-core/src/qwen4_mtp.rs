@@ -175,6 +175,13 @@ impl Qwen4GpuEngine {
 
     /// Auto-discovers or loads an explicit `Qwen4-35B-A3B-Dflash2` drafter (`#495` Insight A).
     pub fn load_dflash2(&mut self, explicit_path: Option<&Path>) -> Result<bool, String> {
+        if explicit_path == Some(Path::new("none"))
+            || std::env::var("LEANSONIC_DISABLE_DFLASH2")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        {
+            return Ok(false);
+        }
         if self.dflash2.is_some() {
             return Ok(true);
         }
@@ -813,16 +820,50 @@ impl Qwen4GpuEngine {
             }
 
             run_mtp_hc(&mtp.out_hc, true)?;
-            self.gemv_dense(
-                &self.lm_head,
-                self.d_x.ptr,
-                self.d_logits.ptr,
-                Q4_VOCAB as i32,
-                Q4_D as i32,
-                0,
-            )?;
-            self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
-            {
+            if !self.allow_bitset_active {
+                if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                    let forbid_id = if self.forbid_thinking {
+                        crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
+                    } else {
+                        -1
+                    };
+                    ch.enqueue_greedy(
+                        &self.ctx,
+                        self.ctx.compute_stream,
+                        w_buf.ptr,
+                        self.d_x.ptr,
+                        1,
+                        self.d_argmax.ptr,
+                        forbid_id,
+                    )?;
+                } else {
+                    self.gemv_dense(
+                        &self.lm_head,
+                        self.d_x.ptr,
+                        self.d_logits.ptr,
+                        Q4_VOCAB as i32,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
+                    let mut lg = self.d_logits.ptr;
+                    let mut out = self.d_argmax.ptr;
+                    let mut a: [*mut c_void; 2] = [
+                        (&mut lg as *mut CUdeviceptr).cast(),
+                        (&mut out as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(self.fns.argmax_vocab, 1, 1, 256, &mut a)?;
+                }
+            } else {
+                self.gemv_dense(
+                    &self.lm_head,
+                    self.d_x.ptr,
+                    self.d_logits.ptr,
+                    Q4_VOCAB as i32,
+                    Q4_D as i32,
+                    0,
+                )?;
+                self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
                 let mut lg = self.d_logits.ptr;
                 let mut out = self.d_argmax.ptr;
                 let mut a: [*mut c_void; 2] = [
@@ -1213,6 +1254,10 @@ impl Qwen4GpuEngine {
         if let Some(df2) = &mut self.dflash2 {
             df2.commit_taps(k_keep)?;
         }
+        let pf_x = self.pf_scratch.as_ref().unwrap().x.ptr;
+        let used_cert_head = !self.allow_bitset_active
+            && self.cert_head.is_some()
+            && matches!(self.lm_head, DenseWeight::Bf16(_));
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemcpyDtoDAsync_v2)(
@@ -1223,16 +1268,31 @@ impl Qwen4GpuEngine {
                 ),
                 "DtoD(verify_hc_keep)",
             )?;
-            check_cu(
-                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                    self.d_logits.ptr,
-                    logits_b + (acc * Q4_VOCAB * 4) as u64,
-                    Q4_VOCAB * 4,
-                    self.ctx.compute_stream,
-                ),
-                "DtoD(verify_logits_keep)",
-            )?;
+            if used_cert_head {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_last_logits_x.ptr,
+                        pf_x + (acc * Q4_D * 4) as u64,
+                        Q4_D * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(verify_last_x_keep)",
+                )?;
+            } else {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_logits.ptr,
+                        logits_b + (acc * Q4_VOCAB * 4) as u64,
+                        Q4_VOCAB * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(verify_logits_keep)",
+                )?;
+            }
         }
+        self.logits_dirty.set(used_cert_head);
+        self.logits_dirty_forbid
+            .set(used_cert_head && self.forbid_thinking);
 
         // Single-snapshot rollback + `0-ULP` replay of `0..k_keep` when `acc < d_len` (`0.00 ms` on full accept!)
         if acc < d_len {
@@ -2404,8 +2464,26 @@ impl Qwen4GpuEngine {
             }
         }
 
-        // Final HC + Weight-Sharing LM Head + Argmax
+        // Final HC + Certified `NVFP4` Proxy / Weight-Sharing LM Head + Argmax
         run_hc_b(&self.final_hc, true)?;
+        if !self.allow_bitset_active {
+            if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                let forbid_id = if self.forbid_thinking {
+                    crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
+                } else {
+                    -1
+                };
+                return ch.enqueue_greedy(
+                    &self.ctx,
+                    self.ctx.compute_stream,
+                    w_buf.ptr,
+                    pf_x,
+                    b,
+                    argmax_b,
+                    forbid_id,
+                );
+            }
+        }
         self.gemv_dense_b8(
             &self.lm_head,
             pf_x,

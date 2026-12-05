@@ -24,6 +24,7 @@ use crate::cuda_ffi::{
 };
 use crate::safetensors::ShardedSafeTensors;
 
+mod cert_head;
 mod decode;
 mod gdn_qsa;
 #[path = "../qwen4_mtp.rs"]
@@ -74,7 +75,8 @@ pub fn inline_qwen4_cuda(source: &str) -> String {
         .replace("#include \"include/qwen4/02_prefill_dense_gdn_qsa.cuh\"\n", Q4_PART_02_SRC)
         .replace("#include \"include/qwen4/03_prefill_moe_and_multiseq.cuh\"\n", Q4_PART_03_SRC)
         .replace("#include \"include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh\"\n", Q4_PART_04_SRC)
-        .replace("#include \"include/qwen4/05_spec_verify_and_mask.cuh\"\n", Q4_PART_05_SRC);
+        .replace("#include \"include/qwen4/05_spec_verify_and_mask.cuh\"\n", Q4_PART_05_SRC)
+        .replace("#include \"include/leansonic_verified.cuh\"\n", "");
     crate::certified_head::inline_cuda(&stripped)
 }
 
@@ -601,6 +603,10 @@ pub struct Qwen4GpuEngine {
     d_sh_out: DeviceBuf,        // F32 [2048]
     d_sh_gate: DeviceBuf,       // F32 [1]
     d_logits: DeviceBuf,        // F32 [248320]
+    d_last_logits_x: DeviceBuf, // F32 [2048] lazy `read_logits()` hidden state (#506)
+    logits_dirty: core::cell::Cell<bool>,
+    logits_dirty_forbid: core::cell::Cell<bool>,
+    cert_head: Option<cert_head::Q4CertHeadGpu>,
     d_argmax: DeviceBuf,        // I32 [1]
     d_step_meta: DeviceBuf,     // I32 [2]: [tok_id, pos] for CUDA Graph decode
     h_ple_emb: PinnedHostBuf,   // Pinned host staging for PLE embedding [2048] f32
@@ -635,6 +641,8 @@ pub struct Qwen4GpuEngine {
 impl Qwen4GpuEngine {
     pub fn reset(&mut self) -> Result<(), String> {
         self.ctx.bind_current()?;
+        self.logits_dirty.set(false);
+        self.logits_dirty_forbid.set(false);
         let prev_pos = self.pos;
         self.pos = 0;
         self.ple_prev1 = Q4_PLE_EOS_ID;
@@ -1203,7 +1211,36 @@ impl Qwen4GpuEngine {
     }
 
     /// Copy the latest `f32[248,320]` logits from GPU to host (for `eval-kld` / PPL / parity).
+    /// Lazily materializes `d_logits` from `d_last_logits_x` (`0-ULP` exact) when Certified Head
+    /// bypassed dense `lm_head` evaluation during intermediate greedy decode/verify steps (`#506`).
     pub fn read_logits(&self) -> Result<Vec<f32>, String> {
+        if self.logits_dirty.get() {
+            self.gemv_dense(
+                &self.lm_head,
+                self.d_last_logits_x.ptr,
+                self.d_logits.ptr,
+                Q4_VOCAB as i32,
+                Q4_D as i32,
+                0,
+            )?;
+            if self.logits_dirty_forbid.get() {
+                let neg_inf_src = unsafe { self.h_step_meta.host_ptr.add(8).cast() };
+                let dst = self.d_logits.ptr
+                    + ((crate::qwen_bpe::QWEN_TOK_THINK_OPEN as usize) * 4) as u64;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            dst,
+                            neg_inf_src,
+                            4,
+                            self.ctx.compute_stream,
+                        ),
+                        "cuMemcpyHtoDAsync(lazy_mask_think_open)",
+                    )?;
+                }
+            }
+            self.logits_dirty.set(false);
+        }
         let mut out = vec![0.0f32; Q4_VOCAB];
         self.ctx.sync_compute()?;
         unsafe {

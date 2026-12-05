@@ -1232,6 +1232,8 @@ impl Qwen4GpuEngine {
                     0,
                 )?;
                 self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
+                self.logits_dirty.set(false);
+                self.logits_dirty_forbid.set(false);
                 let mut lg = self.d_logits.ptr;
                 let mut out = self.d_argmax.ptr;
                 let mut args: [*mut c_void; 2] = [

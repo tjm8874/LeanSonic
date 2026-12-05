@@ -493,7 +493,36 @@ impl Qwen4GpuEngine {
             return Ok(());
         }
 
-        // LM head [248320, 2048] -> logits[248320] + argmax
+        // LM head [248320, 2048] -> greedy argmax (`0-ULP` Certified Head fast path when active, `#506`)
+        if !self.allow_bitset_active {
+            if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.d_last_logits_x.ptr,
+                            self.d_x.ptr,
+                            Q4_D * 4,
+                            self.ctx.compute_stream,
+                        ),
+                        "DtoD(last_logits_x)",
+                    )?;
+                }
+                let forbid_id = if self.forbid_thinking {
+                    crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
+                } else {
+                    -1
+                };
+                return ch.enqueue_greedy(
+                    &self.ctx,
+                    self.ctx.compute_stream,
+                    w_buf.ptr,
+                    self.d_x.ptr,
+                    1,
+                    self.d_argmax.ptr,
+                    forbid_id,
+                );
+            }
+        }
         self.gemv_dense(
             &self.lm_head,
             self.d_x.ptr,
@@ -598,6 +627,13 @@ impl Qwen4GpuEngine {
             self.ctx.sync_compute()?;
             return Ok(0);
         }
+
+        let used_cert_head = !self.allow_bitset_active
+            && self.cert_head.is_some()
+            && matches!(self.lm_head, DenseWeight::Bf16(_));
+        self.logits_dirty.set(used_cert_head);
+        self.logits_dirty_forbid
+            .set(used_cert_head && self.forbid_thinking);
 
         let mut next_tok = 0i32;
         self.ctx.sync_compute()?;
