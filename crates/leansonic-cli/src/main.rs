@@ -91,7 +91,7 @@ fn print_help() {
     println!("  leansonic collect-calib --weights <model_dir> --output <calib.fcal> [--text <corpus.txt>] [--max-tokens N]");
     println!("  leansonic init-config --preset <16gb-inkling|32gb-inkling|72gb-qwen38> [--output <config.json>]");
     println!("  leansonic dump-config [--config <config.json>] [--preset <name>] [--sha256-only]");
-    println!("  leansonic impact [--diff <base>..HEAD | --files <f1,f2,...>] [--audit] [--json]");
+    println!("  leansonic impact [--diff <base>..HEAD | --files <f1,f2,...> | --trace-kernel <name>] [--audit] [--json]");
     println!("  leansonic --audit-sku-portability");
     println!("  leansonic --config <config.json> <subcommand> [CLI overrides...]");
     println!(
@@ -1090,6 +1090,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
     if is_qwen4 {
         let mut gpu = Qwen4GpuEngine::load_from_dir(dir_path, max_ctx)?;
+        if !use_graph {
+            gpu.set_use_graph(false);
+        }
         let spec_k = if spec_auto {
             15usize
         } else {

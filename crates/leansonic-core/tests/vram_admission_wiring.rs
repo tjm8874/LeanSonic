@@ -76,7 +76,7 @@ fn serving_runtime_wires_glue_stage_cursor_and_logit_mask_pipeline() {
 #[test]
 fn refactored_gpu_submodules_stay_within_150kib_budget() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for subdir in ["src/inkling2_gpu", "src/qwen38_gpu"] {
+    for subdir in ["src/inkling2_gpu", "src/qwen38_gpu", "src/qwen4_gpu"] {
         let dir = manifest_dir.join(subdir);
         let mut count = 0usize;
         for entry in std::fs::read_dir(&dir).expect("read split gpu subdir") {

@@ -354,16 +354,17 @@ pub(crate) fn cmd_dump_config(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `leansonic impact [--diff <base>..HEAD | --files <f1,f2,...>] [--audit] [--repo <dir>] [--json]` (`Issue #499`).
+/// `leansonic impact [--diff <base>..HEAD | --files <f1,f2,...> | --trace-kernel <name>] [--audit] [--repo <dir>] [--json]` (`Issue #499` / `#505`).
 pub(crate) fn cmd_impact(args: &[String]) -> Result<(), String> {
     use leansonic_core::non_interference::{
-        audit_workspace_non_interference, component_spec, select_tests_for_paths,
+        audit_workspace_non_interference, component_spec, select_tests_for_paths, trace_kernel,
     };
     use leansonic_core::serving::json_escape;
     use std::process::Command;
 
     let mut diff_range: Option<String> = None;
     let mut files_csv: Option<String> = None;
+    let mut trace_query: Option<String> = None;
     let mut repo_dir = ".".to_string();
     let mut run_audit = false;
     let mut emit_json = false;
@@ -378,6 +379,14 @@ pub(crate) fn cmd_impact(args: &[String]) -> Result<(), String> {
             "--files" => {
                 i += 1;
                 files_csv = Some(args.get(i).cloned().ok_or("missing value after --files")?);
+            }
+            "--trace-kernel" => {
+                i += 1;
+                trace_query = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or("missing kernel name after --trace-kernel")?,
+                );
             }
             "--repo" => {
                 i += 1;
@@ -395,6 +404,106 @@ pub(crate) fn cmd_impact(args: &[String]) -> Result<(), String> {
     }
 
     let root = Path::new(&repo_dir);
+    let fmt_str_array = |items: &[String]| -> String {
+        let quoted: Vec<String> = items
+            .iter()
+            .map(|s| format!("\"{}\"", json_escape(s)))
+            .collect();
+        format!("[{}]", quoted.join(","))
+    };
+
+    if let Some(q) = trace_query {
+        let entries = trace_kernel(root, &q)?;
+        if emit_json {
+            let mut objs = Vec::with_capacity(entries.len());
+            for e in &entries {
+                let comp = component_spec(e.component);
+                let untouched: Vec<String> = e
+                    .non_interfering_models
+                    .iter()
+                    .map(|m| m.as_str().to_string())
+                    .collect();
+                let thms: Vec<String> = e.lean_theorems.iter().map(|s| (*s).to_string()).collect();
+                let obs: Vec<String> = e
+                    .selected_obligations
+                    .iter()
+                    .map(|o| o.as_str().to_string())
+                    .collect();
+                objs.push(format!(
+                    "{{\"kernel\":\"{}\",\"cuda_def\":\"{}:{}\",\"matched_prefix\":\"{}\",\"component\":\"{}\",\"domain\":\"{}\",\"zero_ulp_non_interfering_models\":{},\"stage\":\"{}\",\"cuda_unit\":\"{}\",\"rust_callers_ssot\":\"{}\",\"rust_loader_sites\":{},\"rust_call_sites\":{},\"lean_theorems\":{},\"selected_obligations\":{},\"min_test_cmd\":\"{}\",\"min_bench_cmd\":\"{}\"}}",
+                    json_escape(&e.kernel_name),
+                    json_escape(&e.cuda_file),
+                    e.cuda_line,
+                    json_escape(e.matched_prefix),
+                    json_escape(comp.name),
+                    e.domain.as_str(),
+                    fmt_str_array(&untouched),
+                    json_escape(e.stage),
+                    json_escape(e.cuda_unit),
+                    json_escape(e.rust_callers_ssot),
+                    fmt_str_array(&e.rust_loader_sites),
+                    fmt_str_array(&e.rust_call_sites),
+                    fmt_str_array(&thms),
+                    fmt_str_array(&obs),
+                    json_escape(e.min_test_cmd),
+                    json_escape(e.min_bench_cmd),
+                ));
+            }
+            println!(
+                "{{\"query\":\"{}\",\"matches\":[{}]}}",
+                json_escape(&q),
+                objs.join(",")
+            );
+        } else {
+            for (idx, e) in entries.iter().enumerate() {
+                if idx > 0 {
+                    println!("---");
+                }
+                let comp = component_spec(e.component);
+                let untouched: Vec<&str> = e
+                    .non_interfering_models
+                    .iter()
+                    .map(|m| m.as_str())
+                    .collect();
+                let obs: Vec<&str> = e.selected_obligations.iter().map(|o| o.as_str()).collect();
+                println!(
+                    "Kernel                  : {} (prefix `{}`*)",
+                    e.kernel_name, e.matched_prefix
+                );
+                println!("CUDA Definition         : {}:{}", e.cuda_file, e.cuda_line);
+                println!(
+                    "Component / Domain      : {} ({})",
+                    comp.name,
+                    e.domain.as_str()
+                );
+                println!("Execution Stage / NVTX  : {}", e.stage);
+                println!(
+                    "0-ULP Non-Interfering   : {}",
+                    if untouched.is_empty() {
+                        "(none — shared common kernel)".to_string()
+                    } else {
+                        untouched.join(", ")
+                    }
+                );
+                println!("Rust Callers (SSOT)     : {}", e.rust_callers_ssot);
+                if !e.rust_loader_sites.is_empty() {
+                    println!(
+                        "Rust Symbol Loaders     : {}",
+                        e.rust_loader_sites.join(", ")
+                    );
+                }
+                if !e.rust_call_sites.is_empty() {
+                    println!("Rust Dispatch Sites     : {}", e.rust_call_sites.join(", "));
+                }
+                println!("Lean 4 Formal Proofs    : {}", e.lean_theorems.join(" | "));
+                println!("Required Obligations    : {}", obs.join(", "));
+                println!("Minimal Regression Test : {}", e.min_test_cmd);
+                println!("Minimal Benchmark Cmd   : {}", e.min_bench_cmd);
+            }
+        }
+        return Ok(());
+    }
+
     let audit_opt = if run_audit || (diff_range.is_none() && files_csv.is_none()) {
         let rep = audit_workspace_non_interference(root)?;
         if !rep.is_clean() {
@@ -438,13 +547,6 @@ pub(crate) fn cmd_impact(args: &[String]) -> Result<(), String> {
     };
 
     let plan = select_tests_for_paths(&changed_paths);
-    let fmt_str_array = |items: &[String]| -> String {
-        let quoted: Vec<String> = items
-            .iter()
-            .map(|s| format!("\"{}\"", json_escape(s)))
-            .collect();
-        format!("[{}]", quoted.join(","))
-    };
     let touched_strs: Vec<String> = plan
         .touched_domains
         .iter()

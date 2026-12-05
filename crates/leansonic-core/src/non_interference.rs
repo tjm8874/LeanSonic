@@ -17,8 +17,8 @@ use std::fs;
 use std::path::{Component as FsComp, Path, PathBuf};
 
 use crate::generated_non_interference::{
-    ComponentId, ComponentSpec, ModelDomain, PathMatchKind, TestObligation, ALL_TEST_OBLIGATIONS,
-    COMPONENT_TABLE, REPO_PATH_RULES,
+    ComponentId, ComponentSpec, KernelFamilySpec, ModelDomain, PathMatchKind, TestObligation,
+    ALL_TEST_OBLIGATIONS, COMPONENT_TABLE, KERNEL_FAMILY_CATALOG, REPO_PATH_RULES,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -679,4 +679,322 @@ pub fn audit_workspace_non_interference(repo_root: &Path) -> Result<WorkspaceAud
         unresolved_includes,
         violations,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CudaKernelDef {
+    pub name: String,
+    pub cuda_file: String,
+    pub cuda_line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelTraceEntry {
+    pub kernel_name: String,
+    pub cuda_file: String,
+    pub cuda_line: usize,
+    pub matched_prefix: &'static str,
+    pub component: ComponentId,
+    pub domain: ModelDomain,
+    pub non_interfering_models: Vec<ModelDomain>,
+    pub stage: &'static str,
+    pub cuda_unit: &'static str,
+    pub rust_callers_ssot: &'static str,
+    pub rust_loader_sites: Vec<String>,
+    pub rust_call_sites: Vec<String>,
+    pub lean_theorems: &'static [&'static str],
+    pub selected_obligations: Vec<TestObligation>,
+    pub min_test_cmd: &'static str,
+    pub min_bench_cmd: &'static str,
+}
+
+/// Resolves a CUDA `__global__` kernel name against Lean 4 SSOT `KERNEL_FAMILY_CATALOG` (`first-match-wins`).
+pub fn match_kernel_family(kernel_name: &str) -> Option<&'static KernelFamilySpec> {
+    KERNEL_FAMILY_CATALOG
+        .iter()
+        .find(|spec| kernel_name.starts_with(spec.prefix_pattern))
+}
+
+fn blank_launch_bounds_keep_lines(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let needle = b"__launch_bounds__";
+    let mut i = 0usize;
+    while i < b.len() {
+        if i + needle.len() <= b.len()
+            && &b[i..i + needle.len()] == needle
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+            && (i + needle.len() == b.len() || !is_ident_byte(b[i + needle.len()]))
+        {
+            i += needle.len();
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                if b[i] == b'\n' {
+                    out.push(b'\n');
+                } else {
+                    out.push(b' ');
+                }
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'(' {
+                let mut depth = 1usize;
+                out.push(b' ');
+                i += 1;
+                while i < b.len() && depth > 0 {
+                    if b[i] == b'(' {
+                        depth += 1;
+                        out.push(b' ');
+                    } else if b[i] == b')' {
+                        depth -= 1;
+                        out.push(b' ');
+                    } else if b[i] == b'\n' {
+                        out.push(b'\n');
+                    } else {
+                        out.push(b' ');
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Discovers every `__global__ ... void <name>(` definition across `kernels/**/*.{cu,cuh}`.
+pub fn discover_cuda_global_kernels(repo_root: &Path) -> Result<Vec<CudaKernelDef>, String> {
+    let files = collect_repo_source_files(repo_root)?;
+    let mut defs = Vec::new();
+    let global_tok = b"__global__";
+    let void_tok = b"void";
+
+    for rel in files {
+        if !rel.starts_with("kernels/") || !(rel.ends_with(".cu") || rel.ends_with(".cuh")) {
+            continue;
+        }
+        let full = repo_root.join(&rel);
+        let raw = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
+        let cleaned = blank_launch_bounds_keep_lines(&strip_c_comments_keep_strings(&raw));
+        let b = cleaned.as_bytes();
+        let mut i = 0usize;
+        while i + global_tok.len() <= b.len() {
+            if &b[i..i + global_tok.len()] == global_tok
+                && (i == 0 || !is_ident_byte(b[i - 1]))
+                && (i + global_tok.len() == b.len() || !is_ident_byte(b[i + global_tok.len()]))
+            {
+                let window_end = (i + 160).min(b.len());
+                let mut j = i + global_tok.len();
+                let mut found_void = None;
+                while j + void_tok.len() <= window_end {
+                    if &b[j..j + void_tok.len()] == void_tok
+                        && !is_ident_byte(b[j - 1])
+                        && (j + void_tok.len() == b.len() || !is_ident_byte(b[j + void_tok.len()]))
+                    {
+                        found_void = Some(j + void_tok.len());
+                        break;
+                    }
+                    if b[j] == b';' || b[j] == b'{' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(mut k) = found_void {
+                    while k < b.len() && b[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    let ident_start = k;
+                    while k < b.len() && is_ident_byte(b[k]) {
+                        k += 1;
+                    }
+                    if k > ident_start {
+                        let name = String::from_utf8_lossy(&b[ident_start..k]).into_owned();
+                        while k < b.len() && b[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < b.len() && b[k] == b'<' {
+                            let mut depth = 1usize;
+                            k += 1;
+                            while k < b.len() && depth > 0 {
+                                if b[k] == b'<' {
+                                    depth += 1;
+                                } else if b[k] == b'>' {
+                                    depth -= 1;
+                                }
+                                k += 1;
+                            }
+                            while k < b.len() && b[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                        }
+                        if k < b.len() && b[k] == b'(' {
+                            let cuda_line =
+                                b[..ident_start].iter().filter(|&&c| c == b'\n').count() + 1;
+                            defs.push(CudaKernelDef {
+                                name,
+                                cuda_file: rel.clone(),
+                                cuda_line,
+                            });
+                            i = k;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    Ok(defs)
+}
+
+fn extract_field_before_colon(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let colon_pos = trimmed.find(':')?;
+    if trimmed[colon_pos..].starts_with("::") {
+        return None;
+    }
+    let lhs = trimmed[..colon_pos].trim();
+    if !lhs.is_empty() && lhs.bytes().all(is_ident_byte) {
+        Some(lhs.to_string())
+    } else {
+        None
+    }
+}
+
+fn line_has_dot_field(line: &str, field: &str) -> bool {
+    let pat = format!(".{field}");
+    let b = line.as_bytes();
+    let pb = pat.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = line[start..].find(&pat) {
+        let idx = start + rel;
+        let after = idx + pb.len();
+        if after == b.len() || !is_ident_byte(b[after]) {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn classify_rust_site_mode(rel_path: &str, lines: &[String], idx: usize) -> &'static str {
+    let lower_path = rel_path.to_ascii_lowercase();
+    if lower_path.contains("/tests/") || lower_path.ends_with("tests.rs") {
+        return "Test";
+    }
+    let lo = idx.saturating_sub(25);
+    let hi = (idx + 10).min(lines.len());
+    let window = lines[lo..hi].join("\n");
+    if window.contains(".dev_ptr()") || window.contains("TierBuf") {
+        "Resident+Spilled (TierBuf)"
+    } else if lower_path.contains("spilled")
+        || window.to_ascii_lowercase().contains("spill")
+        || window.contains("host_stage")
+    {
+        "Spilled"
+    } else {
+        "Resident"
+    }
+}
+
+/// Reverse-traces a kernel name or substring (`nsys` hotspot -> CUDA file:line + Rust Resident/Spilled
+/// callers + Lean 4 SSOT theorems + non-interference obligations + minimal test/bench commands).
+pub fn trace_kernel(repo_root: &Path, query: &str) -> Result<Vec<KernelTraceEntry>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("empty --trace-kernel query".to_string());
+    }
+    let all_defs = discover_cuda_global_kernels(repo_root)?;
+    let exact: Vec<CudaKernelDef> = all_defs.iter().filter(|d| d.name == q).cloned().collect();
+    let matched_defs: Vec<CudaKernelDef> = if !exact.is_empty() {
+        exact
+    } else {
+        all_defs
+            .into_iter()
+            .filter(|d| d.name.contains(q))
+            .collect()
+    };
+    if matched_defs.is_empty() {
+        return Err(format!(
+            "no `__global__` CUDA kernel matching `{q}` found under `kernels/`"
+        ));
+    }
+
+    // Preload Rust source files once so multi-match queries remain sub-50ms.
+    let files = collect_repo_source_files(repo_root)?;
+    let mut rust_files: Vec<(String, Vec<String>)> = Vec::new();
+    for rel in files {
+        if rel.starts_with("crates/") && rel.ends_with(".rs") && !rel.contains("generated_") {
+            let full = repo_root.join(&rel);
+            let txt =
+                fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
+            let lines = txt.lines().map(ToOwned::to_owned).collect();
+            rust_files.push((rel, lines));
+        }
+    }
+
+    let mut out = Vec::with_capacity(matched_defs.len());
+    for def in matched_defs {
+        let fam = match_kernel_family(&def.name).ok_or_else(|| {
+            format!(
+                "kernel `{}` ({}:{}) has no entry in Lean SSOT KERNEL_FAMILY_CATALOG",
+                def.name, def.cuda_file, def.cuda_line
+            )
+        })?;
+        let comp = component_spec(fam.component);
+        let plan = select_tests_for_components(&[fam.component]);
+
+        let quoted = format!("\"{}\"", def.name);
+        let mut loader_sites = Vec::new();
+        let mut mapped_fields = BTreeSet::new();
+        for (rel, lines) in &rust_files {
+            for (idx, line) in lines.iter().enumerate() {
+                if line.contains(&quoted) {
+                    loader_sites.push(format!("{rel}:{}", idx + 1));
+                    if let Some(fld) = extract_field_before_colon(line) {
+                        mapped_fields.insert(fld);
+                    } else if idx > 0 {
+                        if let Some(fld) = extract_field_before_colon(&lines[idx - 1]) {
+                            mapped_fields.insert(fld);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut call_sites = Vec::new();
+        if !mapped_fields.is_empty() {
+            for (rel, lines) in &rust_files {
+                for (idx, line) in lines.iter().enumerate() {
+                    if mapped_fields
+                        .iter()
+                        .any(|fld| line_has_dot_field(line, fld))
+                    {
+                        let mode = classify_rust_site_mode(rel, lines, idx);
+                        call_sites.push(format!("{rel}:{} [{mode}]", idx + 1));
+                    }
+                }
+            }
+        }
+
+        out.push(KernelTraceEntry {
+            kernel_name: def.name,
+            cuda_file: def.cuda_file,
+            cuda_line: def.cuda_line,
+            matched_prefix: fam.prefix_pattern,
+            component: fam.component,
+            domain: comp.domain,
+            non_interfering_models: plan.non_interfering_models,
+            stage: fam.stage,
+            cuda_unit: fam.cuda_unit,
+            rust_callers_ssot: fam.rust_callers,
+            rust_loader_sites: loader_sites,
+            rust_call_sites: call_sites,
+            lean_theorems: fam.lean_theorems,
+            selected_obligations: plan.selected_obligations,
+            min_test_cmd: fam.min_test_cmd,
+            min_bench_cmd: fam.min_bench_cmd,
+        });
+    }
+    Ok(out)
 }

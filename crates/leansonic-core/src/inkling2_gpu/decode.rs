@@ -1760,6 +1760,7 @@ impl Inkling2GpuEngine {
     }
 
     pub fn forward_greedy_token(&mut self, token: u32) -> Result<u32, String> {
+        let _nvtx = crate::nvtx_range!("Inkling2::Decode::Step");
         if self.host_pos >= self.max_ctx {
             return Err(format!("sequence exceeded max_ctx ({})", self.max_ctx));
         }
@@ -1975,6 +1976,7 @@ impl Inkling2GpuEngine {
     }
 
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(u32, f64), String> {
+        let _nvtx = crate::nvtx_range!("Inkling2::Prefill");
         assert!(!tokens.is_empty());
         if self.host_pos + tokens.len() > self.max_ctx {
             return Err(format!("prefill exceeded max_ctx ({})", self.max_ctx));
