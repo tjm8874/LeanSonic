@@ -2273,8 +2273,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn(
     float m0 = -1e30f, m1 = -1e30f;
     float l0 = 0.0f, l1 = 0.0f;
 
-    const int jp = tid >> 4;                     // 0..15 (`16` key-pairs = `32` KV tokens in parallel!)
-    const int d_lane = tid & 15;                 // 0..15
     const int n_tiles = any_sparse ? ((s_u_cnt + 7) >> 3) : ((max_seq + 31) >> 5);
     for (int tile = 0; tile < n_tiles; ++tile) {
         if (tid < 32) {
@@ -2408,48 +2406,41 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn(
             s_wsum[qp][dw][gid + 8] = rsum1;
         }
 
-        // Load & 2x2-transpose 32 KV values (`jp = 0..15`, `d_lane = 0..15`) BEFORE barrier!
-        {
-            const int j0 = jp * 2;
-            const int j1 = j0 + 1;
-            const bool v0_ok = (s_kv_msk[j0] != 0u);
-            const bool v1_ok = (s_kv_msk[j1] != 0u);
-            const int vt0 = s_kv_tok[j0];
-            const int vt1 = s_kv_tok[j1];
-            const float vs0 = (kv_int8 && v0_ok)
-                ? f16_to_f32(v_scales[static_cast<size_t>(vt0) * kQ4QsaNKV + hkv]) : 0.0f;
-            const float vs1 = (kv_int8 && v1_ok)
-                ? f16_to_f32(v_scales[static_cast<size_t>(vt1) * kQ4QsaNKV + hkv]) : 0.0f;
-            #pragma unroll
-            for (int db = 0; db < 8; ++db) {
-                const int d0 = db * 32 + d_lane * 2;
-                uint32_t vj0 = 0u, vj1 = 0u;
-                if (v0_ok) {
-                    const size_t base0 = (static_cast<size_t>(vt0) * kQ4QsaNKV + hkv) * 256u;
-                    if (!kv_int8) {
-                        vj0 = reinterpret_cast<const uint32_t*>(v_cache)[(base0 + d0) >> 1];
-                    } else {
-                        const uint32_t vw = reinterpret_cast<const uint32_t*>(v_cache)[(base0 + d0) >> 2];
-                        const int sh = ((d0 >> 1) & 1) * 16;
-                        vj0 = q4_pack_f16x2(
+        // Load & 2x2-transpose 32 KV values BEFORE barrier (`128 B` cache-line coalesced, `STACK: 0`, `0-ULP`!):
+        #pragma unroll 1
+        for (int s = 0; s < 2; ++s) {
+            const int jp_w = s * 8 + warp;
+            const int j0 = jp_w * 2;
+            const bool ok0 = (s_kv_msk[j0] != 0u);
+            const bool ok1 = (s_kv_msk[j0 + 1] != 0u);
+            const size_t hs0 = ok0 ? (static_cast<size_t>(s_kv_tok[j0]) * kQ4QsaNKV + hkv) : 0u;
+            const size_t hs1 = ok1 ? (static_cast<size_t>(s_kv_tok[j0 + 1]) * kQ4QsaNKV + hkv) : 0u;
+            const float vs0 = (kv_int8 && ok0) ? f16_to_f32(v_scales[hs0]) : 0.0f;
+            const float vs1 = (kv_int8 && ok1) ? f16_to_f32(v_scales[hs1]) : 0.0f;
+            #pragma unroll 1
+            for (int qd = 0; qd < 4; ++qd) {
+                uint32_t v0 = 0u, v1 = 0u;
+                if (!kv_int8) {
+                    if (ok0) v0 = reinterpret_cast<const uint32_t*>(v_cache)[hs0 * 128u + qd * 32u + lane];
+                    if (ok1) v1 = reinterpret_cast<const uint32_t*>(v_cache)[hs1 * 128u + qd * 32u + lane];
+                } else {
+                    const int sh = (lane & 1) * 16;
+                    if (ok0) {
+                        const uint32_t vw = reinterpret_cast<const uint32_t*>(v_cache)[hs0 * 64u + qd * 16u + (lane >> 1)];
+                        v0 = q4_pack_f16x2(
                             static_cast<float>(static_cast<int8_t>((vw >> sh) & 0xFFu)) * vs0,
                             static_cast<float>(static_cast<int8_t>((vw >> (sh + 8)) & 0xFFu)) * vs0);
                     }
-                }
-                if (v1_ok) {
-                    const size_t base1 = (static_cast<size_t>(vt1) * kQ4QsaNKV + hkv) * 256u;
-                    if (!kv_int8) {
-                        vj1 = reinterpret_cast<const uint32_t*>(v_cache)[(base1 + d0) >> 1];
-                    } else {
-                        const uint32_t vw = reinterpret_cast<const uint32_t*>(v_cache)[(base1 + d0) >> 2];
-                        const int sh = ((d0 >> 1) & 1) * 16;
-                        vj1 = q4_pack_f16x2(
+                    if (ok1) {
+                        const uint32_t vw = reinterpret_cast<const uint32_t*>(v_cache)[hs1 * 64u + qd * 16u + (lane >> 1)];
+                        v1 = q4_pack_f16x2(
                             static_cast<float>(static_cast<int8_t>((vw >> sh) & 0xFFu)) * vs1,
                             static_cast<float>(static_cast<int8_t>((vw >> (sh + 8)) & 0xFFu)) * vs1);
                     }
                 }
-                skv.sVt[d0][jp]     = (vj0 & 0xFFFFu) | (vj1 << 16);
-                skv.sVt[d0 + 1][jp] = (vj0 >> 16) | (vj1 & 0xFFFF0000u);
+                const int d_base = qd * 64 + lane * 2;
+                skv.sVt[d_base + 0][jp_w] = (v0 & 0xFFFFu) | (v1 << 16);
+                skv.sVt[d_base + 1][jp_w] = (v0 >> 16)     | (v1 & 0xFFFF0000u);
             }
         }
         __syncthreads();

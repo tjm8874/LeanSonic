@@ -190,6 +190,9 @@ struct Q4Kernels {
     vf_moe_flist_up_grouped: CUfunction,
     vf_moe_flist_down_grouped: CUfunction,
     vf_moe_reduce8_shared: CUfunction,
+    vf_qsa_idx_prep: CUfunction,
+    vf_qsa_idx_ring_commit: CUfunction,
+    vf_qsa_score_blocks: CUfunction,
     mask_logits_allow_bitset: CUfunction,
 }
 
@@ -304,6 +307,9 @@ impl Q4Kernels {
             vf_moe_flist_up_grouped: load("q4_vf_moe_flist_up_grouped")?,
             vf_moe_flist_down_grouped: load("q4_vf_moe_flist_down_grouped")?,
             vf_moe_reduce8_shared: load("q4_vf_moe_reduce8_shared")?,
+            vf_qsa_idx_prep: load("q4_vf_qsa_idx_prep")?,
+            vf_qsa_idx_ring_commit: load("q4_vf_qsa_idx_ring_commit")?,
+            vf_qsa_score_blocks: load("q4_vf_qsa_score_blocks")?,
             mask_logits_allow_bitset: load("q4_mask_logits_allow_bitset")?,
         })
     }
