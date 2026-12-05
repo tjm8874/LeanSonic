@@ -2447,7 +2447,10 @@ impl Qwen4GpuEngine {
                 return Ok((vec![t], 0, 0, false));
             }
             let t_step = Instant::now();
-            let mut df2_drafts = self.draft_dflash2(cur_tok, k_rec)?;
+            let mut df2_drafts = {
+                let _nvtx = crate::nvtx_range!("Qwen4::Spec::DFlash2_Draft");
+                self.draft_dflash2(cur_tok, k_rec)?
+            };
             let d_df2 = df2_drafts.len();
             if d_df2 > 0 {
                 // Optional intra-window Neural -> Suffix continuation ONLY beyond slot 7 (`cap > 7 && d_df2 == 7`)!
@@ -2475,7 +2478,10 @@ impl Qwen4GpuEngine {
                         .as_ref()
                         .and_then(|vs| vs.verify_graphs.get(b_ver).and_then(|g| g.as_ref()))
                         .is_some();
-                let (emitted, acc) = self.verify_spec_tokens(cur_tok, &df2_drafts)?;
+                let (emitted, acc) = {
+                    let _nvtx = crate::nvtx_range!("Qwen4::Spec::Verify_B{}", b_ver);
+                    self.verify_spec_tokens(cur_tok, &df2_drafts)?
+                };
                 let step_ms = if was_warm {
                     t_step.elapsed().as_secs_f64() * 1000.0
                 } else {
@@ -2500,10 +2506,16 @@ impl Qwen4GpuEngine {
         }
 
         // 3. Built-in 1-layer FP8 MTP Drafter (`k <= 3`)
-        let mtp_drafts = self.draft_mtp(cur_tok, cap.min(3))?;
+        let mtp_drafts = {
+            let _nvtx = crate::nvtx_range!("Qwen4::Spec::MTP_Draft");
+            self.draft_mtp(cur_tok, cap.min(3))?
+        };
         if !mtp_drafts.is_empty() {
             let d = mtp_drafts.len();
-            let (emitted, acc) = self.verify_spec_tokens(cur_tok, &mtp_drafts)?;
+            let (emitted, acc) = {
+                let _nvtx = crate::nvtx_range!("Qwen4::Spec::Verify_B{}", 1 + d);
+                self.verify_spec_tokens(cur_tok, &mtp_drafts)?
+            };
             return Ok((emitted, d, acc, false));
         }
 

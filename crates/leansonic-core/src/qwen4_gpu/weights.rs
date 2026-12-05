@@ -1,0 +1,809 @@
+//! `Qwen4-35B-A3B` Safetensors Weight Loading & VramBudgetLedger Placement (`#482`, `#505`).
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::cuda_ffi::{CudaContextHandle, DeviceBuf, PinnedHostBuf};
+use crate::flist_quant::build_flist_gauss_i8_lut;
+use crate::safetensors::ShardedSafeTensors;
+use crate::vram_admission::VramBudgetLedger;
+
+use super::*;
+
+pub(super) fn load_bf16_vram(
+    ctx: &Arc<CudaContextHandle>,
+    st: &ShardedSafeTensors,
+    name: &str,
+) -> Result<DeviceBuf, String> {
+    let tv = st
+        .get(name)
+        .ok_or_else(|| format!("missing tensor {name}"))?;
+    DeviceBuf::from_host_bytes(ctx, tv.data)
+}
+
+pub(super) fn load_dense(
+    ctx: &Arc<CudaContextHandle>,
+    st: &ShardedSafeTensors,
+    name: &str,
+    use_q8: bool,
+) -> Result<DenseWeight, String> {
+    let tv = st
+        .get(name)
+        .ok_or_else(|| format!("missing tensor {name}"))?;
+    if !use_q8 {
+        return Ok(DenseWeight::Bf16(DeviceBuf::from_host_bytes(ctx, tv.data)?));
+    }
+    let rows = tv.shape[0];
+    let cols = tv.shape[1];
+    let u16s = tv.as_u16_slice();
+    let mut i8_buf = vec![0u8; rows * cols];
+    let mut scales = vec![0.0f32; rows];
+    for r in 0..rows {
+        let row = &u16s[r * cols..(r + 1) * cols];
+        let mut amax = 0.0f32;
+        for &u in row {
+            let v = f32::from_bits((u as u32) << 16).abs();
+            if v > amax {
+                amax = v;
+            }
+        }
+        let sc = if amax > 1e-12 { amax / 127.0 } else { 1.0 };
+        let inv = if amax > 1e-12 { 127.0 / amax } else { 0.0 };
+        scales[r] = sc;
+        let dst = &mut i8_buf[r * cols..(r + 1) * cols];
+        for (j, &u) in row.iter().enumerate() {
+            let v = f32::from_bits((u as u32) << 16);
+            dst[j] = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+        }
+    }
+    let data = DeviceBuf::from_host_bytes(ctx, &i8_buf)?;
+    let sc_bytes = unsafe { core::slice::from_raw_parts(scales.as_ptr().cast(), scales.len() * 4) };
+    let scales_dev = DeviceBuf::from_host_bytes(ctx, sc_bytes)?;
+    Ok(DenseWeight::Q8 {
+        data,
+        scales: scales_dev,
+    })
+}
+
+pub(super) fn load_hc(
+    ctx: &Arc<CudaContextHandle>,
+    st: &ShardedSafeTensors,
+    prefix: &str,
+    with_inj: bool,
+) -> Result<HyperConnGpu, String> {
+    Ok(HyperConnGpu {
+        hc_norm: load_bf16_vram(ctx, st, &format!("{prefix}.hc_norm.weight"))?,
+        mix_down: load_bf16_vram(ctx, st, &format!("{prefix}.input_mix_weight_down.weight"))?,
+        mix_up: load_bf16_vram(ctx, st, &format!("{prefix}.input_mix_weight_up.weight"))?,
+        block_inj: if with_inj {
+            Some(load_bf16_vram(
+                ctx,
+                st,
+                &format!("{prefix}.block_inject_weight.weight"),
+            )?)
+        } else {
+            None
+        },
+    })
+}
+
+impl Qwen4GpuEngine {
+    pub fn load_from_dir(dir: impl AsRef<Path>, max_ctx: usize) -> Result<Self, String> {
+        Self::load_from_dir_with_options(dir, max_ctx, None)
+    }
+
+    pub(crate) fn load_from_dir_with_options(
+        dir: impl AsRef<Path>,
+        max_ctx: usize,
+        force_q8_dense: Option<bool>,
+    ) -> Result<Self, String> {
+        let dir = dir.as_ref();
+        let t0 = Instant::now();
+        let ctx = CudaContextHandle::init(0)?;
+        let fns = Q4Kernels::compile(&ctx)?;
+        let sharded = ShardedSafeTensors::open_dir(dir)
+            .map_err(|e| format!("open_dir {}: {e}", dir.display()))?;
+
+        let kv_int8 = std::env::var("LEANSONIC_KV")
+            .map(|v| v.eq_ignore_ascii_case("int8") || v.eq_ignore_ascii_case("fp8"))
+            .unwrap_or(false);
+
+        let probe_tv = sharded
+            .get("model.language_model.layers.0.attn_hyper_connection.hc_norm.weight")
+            .ok_or("missing L0 hc_norm.weight")?;
+        let probe_u16 = probe_tv.as_u16_slice();
+        let mean_probe: f32 = probe_u16
+            .iter()
+            .map(|&u| f32::from_bits((u as u32) << 16))
+            .sum::<f32>()
+            / (probe_u16.len().max(1) as f32);
+        let zero_centered = if mean_probe < 0.5 { 1 } else { 0 };
+
+        let is_flist = sharded
+            .get("language_model.model.layers.0.mlp.switch_mlp.w13_weight.flist_v1.codes")
+            .is_some();
+        let is_nvfp4 = !is_flist
+            && sharded
+                .get("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2")
+                .is_some();
+        let is_fp8 = !is_flist
+            && !is_nvfp4
+            && sharded
+                .get("model.language_model.layers.0.mlp.experts.0.gate_proj.weight")
+                .is_some();
+        let is_flist_3bpw = is_flist
+            && sharded
+                .get("language_model.model.layers.0.mlp.switch_mlp.w13_weight.flist_v1.codes")
+                .is_some_and(|tv| tv.data.len() < 250_000_000);
+        // Auto-enable Q8 dense weights (`-2.14 GiB` VRAM, 2x faster INT8 dp4a/TC dense!) on 16 GB GPUs
+        // AND for the `3.0 bpw` FLIST tier (`11.6 GiB` MoE + `2.35 GiB` Q8 dense = `13.95 GiB` base VRAM).
+        let (_, total_vram_start) = ctx.mem_info()?;
+        let use_q8_dense = force_q8_dense.unwrap_or(
+            is_flist && (is_flist_3bpw || total_vram_start <= 20 * (1024 * 1024 * 1024)),
+        );
+
+        // Place embed_tokens (~970 MiB) in HostPinned to preserve VRAM for KV & MoE.
+        let embed_tv = sharded
+            .get("model.language_model.embed_tokens.weight")
+            .ok_or("missing embed_tokens.weight")?;
+        let embed_tokens = load_tier_buf(&ctx, embed_tv.data, false)?;
+
+        let final_hc = load_hc(
+            &ctx,
+            &sharded,
+            "model.language_model.hyper_connection_mixer",
+            false,
+        )?;
+        let lm_head = load_dense(&ctx, &sharded, "lm_head.weight", use_q8_dense)?;
+
+        let inv_f: Vec<f32> = (0..32)
+            .map(|i| 10_000_000.0_f64.powf(-(2.0 * (i as f64)) / 64.0) as f32)
+            .collect();
+        let inv_freq32 = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(inv_f.as_ptr().cast(), inv_f.len() * 4)
+        })?;
+        let lut_i8 = build_flist_gauss_i8_lut();
+        let flist_lut = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(lut_i8.as_ptr().cast(), 256)
+        })?;
+
+        // Estimate per-layer MoE size from L0 and run Lean 4 VramAdmission!
+        let l0_moe_bytes = if is_flist {
+            let p = "language_model.model.layers.0.mlp.switch_mlp";
+            sharded
+                .get(&format!("{p}.w13_weight.flist_v1.codes"))
+                .map(|v| v.data.len())
+                .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.w13_weight.flist_v1.shifts"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.w13_weight.flist_v1.scales"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.w2_weight.flist_v1.codes"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.w2_weight.flist_v1.shifts"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.w2_weight.flist_v1.scales"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+        } else if is_nvfp4 {
+            // 256 experts x (1024x1024 + 2048x256) U8 E2M1x2 + (1024x128 + 2048x32) U8 E4M3 + F32 sc2
+            Q4_EXP * (2 * Q4_MOE_FF * (Q4_D / 2) + Q4_D * (Q4_MOE_FF / 2))
+                + Q4_EXP * (2 * Q4_MOE_FF * (Q4_D / 16) + Q4_D * (Q4_MOE_FF / 16))
+                + Q4_EXP * 3 * 4
+        } else if is_fp8 {
+            // 256 experts x (1024x2048 + 2048x512) U8 E4M3 + F32 128x128 block scales
+            Q4_EXP * (2 * Q4_MOE_FF * Q4_D + Q4_D * Q4_MOE_FF) + Q4_EXP * (8 * 16 + 16 * 4) * 4
+        } else {
+            let p = "model.language_model.layers.0.mlp.experts";
+            sharded
+                .get(&format!("{p}.gate_up_proj"))
+                .map(|v| v.data.len())
+                .unwrap_or(0)
+                + sharded
+                    .get(&format!("{p}.down_proj"))
+                    .map(|v| v.data.len())
+                    .unwrap_or(0)
+        };
+
+        // Load non-MoE layer weights + KV caches first so `free_vram` reflects exact remaining VRAM.
+        let mut attn_hcs = Vec::with_capacity(Q4_LAYERS);
+        let mut mlp_hcs = Vec::with_capacity(Q4_LAYERS);
+        let mut ples = Vec::with_capacity(Q4_LAYERS);
+        let mut attns = Vec::with_capacity(Q4_LAYERS);
+        let mut routers = Vec::with_capacity(Q4_LAYERS);
+        let mut sh_gs = Vec::with_capacity(Q4_LAYERS);
+        let mut sh_us = Vec::with_capacity(Q4_LAYERS);
+        let mut sh_ds = Vec::with_capacity(Q4_LAYERS);
+        let mut sh_gates = Vec::with_capacity(Q4_LAYERS);
+
+        for l in 0..Q4_LAYERS {
+            let lp = format!("model.language_model.layers.{l}");
+            attn_hcs.push(load_hc(
+                &ctx,
+                &sharded,
+                &format!("{lp}.attn_hyper_connection"),
+                true,
+            )?);
+            mlp_hcs.push(load_hc(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp_hyper_connection"),
+                true,
+            )?);
+
+            if l == 1 {
+                let pp = format!("{lp}.ple");
+                let mult_v = sharded
+                    .require(
+                        &format!("{pp}.ple_embedding.layer_multipliers"),
+                        "I64",
+                        &[3],
+                    )
+                    .to_i64_vec();
+                let sizes_v = sharded
+                    .require(
+                        &format!("{pp}.ple_embedding.ngram_heads_vocab_sizes"),
+                        "I64",
+                        &[16],
+                    )
+                    .to_i64_vec();
+                let offs_v = sharded
+                    .require(
+                        &format!("{pp}.ple_embedding.ngram_heads_offsets"),
+                        "I64",
+                        &[16],
+                    )
+                    .to_i64_vec();
+                let mut multipliers = [0i64; 3];
+                let mut head_sizes = [0i64; 16];
+                let mut head_offsets = [0i64; 16];
+                multipliers.copy_from_slice(&mult_v);
+                head_sizes.copy_from_slice(&sizes_v);
+                head_offsets.copy_from_slice(&offs_v);
+                let ngram_scale = sharded
+                    .get(&format!("{pp}.ple_embedding.ngram_embedding.weight_scale"))
+                    .map(|tv| match tv.dtype {
+                        "BF16" => {
+                            let bits = u16::from_le_bytes([tv.data[0], tv.data[1]]);
+                            f32::from_bits((bits as u32) << 16)
+                        }
+                        "F32" => {
+                            f32::from_le_bytes([tv.data[0], tv.data[1], tv.data[2], tv.data[3]])
+                        }
+                        _ => 1.0f32,
+                    })
+                    .unwrap_or(1.0f32);
+                let shard_keys: Vec<String> = (0..Q4_PLE_SHARDS)
+                    .map(|s| {
+                        format!(
+                            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
+                        )
+                    })
+                    .collect();
+                let mut fp8_lut = [0.0f32; 256];
+                for (b, slot) in fp8_lut.iter_mut().enumerate() {
+                    *slot = fp8_e4m3_to_f32(b as u8) * ngram_scale;
+                }
+                ples.push(Some(PleGpu {
+                    key_proj: load_bf16_vram(&ctx, &sharded, &format!("{pp}.key_proj.weight"))?,
+                    value_proj: load_bf16_vram(&ctx, &sharded, &format!("{pp}.value_proj.weight"))?,
+                    norm_key: load_bf16_vram(&ctx, &sharded, &format!("{pp}.norm_key.weight"))?,
+                    norm_query: load_bf16_vram(&ctx, &sharded, &format!("{pp}.norm_query.weight"))?,
+                    norm_conv: load_bf16_vram(&ctx, &sharded, &format!("{pp}.norm_conv.weight"))?,
+                    conv_w: load_bf16_vram(&ctx, &sharded, &format!("{pp}.conv1d.weight"))?,
+                    conv_hist4: DeviceBuf::alloc_zeroed(&ctx, 4 * Q4_HC_D * 4)?,
+                    multipliers,
+                    head_sizes,
+                    head_offsets,
+                    shard_keys,
+                    fp8_lut,
+                }));
+            } else {
+                ples.push(None);
+            }
+
+            if l % 4 != 3 {
+                let ap = format!("{lp}.linear_attn");
+                attns.push(AttnLayerGpu::Gdn {
+                    in_proj_qkv: load_dense(
+                        &ctx,
+                        &sharded,
+                        &format!("{ap}.in_proj_qkv.weight"),
+                        use_q8_dense,
+                    )?,
+                    in_proj_z: load_dense(
+                        &ctx,
+                        &sharded,
+                        &format!("{ap}.in_proj_z.weight"),
+                        use_q8_dense,
+                    )?,
+                    in_proj_a: load_bf16_vram(&ctx, &sharded, &format!("{ap}.in_proj_a.weight"))?,
+                    in_proj_b: load_bf16_vram(&ctx, &sharded, &format!("{ap}.in_proj_b.weight"))?,
+                    conv_w: load_bf16_vram(&ctx, &sharded, &format!("{ap}.conv1d.weight"))?,
+                    a_log: load_bf16_vram(&ctx, &sharded, &format!("{ap}.A_log"))?,
+                    dt_bias: load_bf16_vram(&ctx, &sharded, &format!("{ap}.dt_bias"))?,
+                    norm_w: load_bf16_vram(&ctx, &sharded, &format!("{ap}.norm.weight"))?,
+                    out_proj: load_dense(
+                        &ctx,
+                        &sharded,
+                        &format!("{ap}.out_proj.weight"),
+                        use_q8_dense,
+                    )?,
+                    conv_state: DeviceBuf::alloc_zeroed(&ctx, 4 * 8192 * 4)?,
+                    ssm_state: DeviceBuf::alloc_zeroed(&ctx, 32 * 128 * 128 * 4)?,
+                });
+            } else {
+                let sp = format!("{lp}.self_attn");
+                let kv_elem_bytes = if kv_int8 { 1 } else { 2 };
+                let kv_bytes = max_ctx * 2 * 256 * kv_elem_bytes;
+                let (k_scales, v_scales) = if kv_int8 {
+                    (
+                        Some(DeviceBuf::alloc_zeroed(&ctx, max_ctx * 2 * 2)?),
+                        Some(DeviceBuf::alloc_zeroed(&ctx, max_ctx * 2 * 2)?),
+                    )
+                } else {
+                    (None, None)
+                };
+                let idx_proj_name = format!("{sp}.indexer.index_qk_proj.weight");
+                let (index_qk_proj, idx_q_norm, idx_k_norm) =
+                    if sharded.get(&idx_proj_name).is_some() {
+                        (
+                            Some(load_dense(&ctx, &sharded, &idx_proj_name, use_q8_dense)?),
+                            Some(load_bf16_vram(
+                                &ctx,
+                                &sharded,
+                                &format!("{sp}.indexer.q_layernorm.weight"),
+                            )?),
+                            Some(load_bf16_vram(
+                                &ctx,
+                                &sharded,
+                                &format!("{sp}.indexer.k_layernorm.weight"),
+                            )?),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                let max_idx_blocks = (max_ctx >> 2) + 16;
+                attns.push(AttnLayerGpu::Qsa {
+                    q_proj: load_dense(
+                        &ctx,
+                        &sharded,
+                        &format!("{sp}.q_proj.weight"),
+                        use_q8_dense,
+                    )?,
+                    k_proj: load_dense(
+                        &ctx,
+                        &sharded,
+                        &format!("{sp}.k_proj.weight"),
+                        use_q8_dense,
+                    )?,
+                    v_proj: load_dense(
+                        &ctx,
+                        &sharded,
+                        &format!("{sp}.v_proj.weight"),
+                        use_q8_dense,
+                    )?,
+                    q_norm: load_bf16_vram(&ctx, &sharded, &format!("{sp}.q_norm.weight"))?,
+                    k_norm: load_bf16_vram(&ctx, &sharded, &format!("{sp}.k_norm.weight"))?,
+                    o_proj: load_dense(
+                        &ctx,
+                        &sharded,
+                        &format!("{sp}.o_proj.weight"),
+                        use_q8_dense,
+                    )?,
+                    k_cache: DeviceBuf::alloc_zeroed(&ctx, kv_bytes)?,
+                    v_cache: DeviceBuf::alloc_zeroed(&ctx, kv_bytes)?,
+                    k_scales,
+                    v_scales,
+                    index_qk_proj,
+                    idx_q_norm,
+                    idx_k_norm,
+                    idx_raw_k_ring: DeviceBuf::alloc_zeroed(&ctx, 4 * 128 * 4)?,
+                    idx_block_k: DeviceBuf::alloc_zeroed(&ctx, max_idx_blocks * 128 * 2)?,
+                });
+            }
+
+            routers.push(load_bf16_vram(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp.gate.weight"),
+            )?);
+            sh_gs.push(load_dense(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp.shared_expert.gate_proj.weight"),
+                use_q8_dense,
+            )?);
+            sh_us.push(load_dense(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp.shared_expert.up_proj.weight"),
+                use_q8_dense,
+            )?);
+            sh_ds.push(load_dense(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp.shared_expert.down_proj.weight"),
+                use_q8_dense,
+            )?);
+            sh_gates.push(load_bf16_vram(
+                &ctx,
+                &sharded,
+                &format!("{lp}.mlp.shared_expert_gate.weight"),
+            )?);
+        }
+
+        // Solve Lean 4 VramAdmission for the 40 MoE expert layers!
+        let (free_vram, total_vram) = ctx.mem_info()?;
+        let reserve = 768 * 1024 * 1024;
+        let target_resident =
+            solve_qwen4_moe_residency(free_vram, reserve, l0_moe_bytes, is_flist, kv_int8);
+        let mut ledger = VramBudgetLedger::new(free_vram.saturating_sub(reserve));
+
+        let mut layers = Vec::with_capacity(Q4_LAYERS);
+        let mut resident_layers = 0usize;
+        let mut spilled_layers = 0usize;
+
+        for (
+            l,
+            (
+                (
+                    (
+                        (((((attn_hc, mlp_hc), ple), attn), router_gate), shared_gate_proj),
+                        shared_up_proj,
+                    ),
+                    shared_down_proj,
+                ),
+                shared_gate,
+            ),
+        ) in attn_hcs
+            .into_iter()
+            .zip(mlp_hcs)
+            .zip(ples)
+            .zip(attns)
+            .zip(routers)
+            .zip(sh_gs)
+            .zip(sh_us)
+            .zip(sh_ds)
+            .zip(sh_gates)
+            .enumerate()
+        {
+            let use_vram = resident_layers < target_resident
+                && ledger.try_reserve("q4_moe_layer", l0_moe_bytes).is_ok();
+            if use_vram {
+                resident_layers += 1;
+            } else {
+                spilled_layers += 1;
+            }
+
+            let moe = if is_flist {
+                let p = format!("language_model.model.layers.{l}.mlp.switch_mlp");
+                let req = |suf: &str| -> Result<&[u8], String> {
+                    Ok(sharded
+                        .get(&format!("{p}.{suf}"))
+                        .ok_or_else(|| format!("missing {p}.{suf}"))?
+                        .data)
+                };
+                MoeWeightsGpu::Flist {
+                    w13_codes: load_tier_buf(&ctx, req("w13_weight.flist_v1.codes")?, use_vram)?,
+                    w13_u8_scales: load_tier_buf(
+                        &ctx,
+                        req("w13_weight.flist_v1.shifts")?,
+                        use_vram,
+                    )?,
+                    w13_row_scales: load_tier_buf(
+                        &ctx,
+                        req("w13_weight.flist_v1.scales")?,
+                        use_vram,
+                    )?,
+                    w13_offsets: DeviceBuf::from_host_bytes(
+                        &ctx,
+                        req("w13_weight.flist_v1.offsets")?,
+                    )?,
+                    w2_codes: load_tier_buf(&ctx, req("w2_weight.flist_v1.codes")?, use_vram)?,
+                    w2_u8_scales: load_tier_buf(&ctx, req("w2_weight.flist_v1.shifts")?, use_vram)?,
+                    w2_row_scales: load_tier_buf(
+                        &ctx,
+                        req("w2_weight.flist_v1.scales")?,
+                        use_vram,
+                    )?,
+                    w2_offsets: DeviceBuf::from_host_bytes(
+                        &ctx,
+                        req("w2_weight.flist_v1.offsets")?,
+                    )?,
+                    half_bpws: DeviceBuf::from_host_bytes(
+                        &ctx,
+                        req("w13_weight.flist_v1.half_bpw")?,
+                    )?,
+                }
+            } else if is_nvfp4 {
+                let mut gu_bytes = vec![0u8; Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 2)];
+                let mut gu_sc = vec![0u8; Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 16)];
+                let mut gu_sc2 = vec![0.0f32; Q4_EXP * 2];
+                let mut dn_bytes = vec![0u8; Q4_EXP * Q4_D * (Q4_MOE_FF / 2)];
+                let mut dn_sc = vec![0u8; Q4_EXP * Q4_D * (Q4_MOE_FF / 16)];
+                let mut dn_sc2 = vec![0.0f32; Q4_EXP];
+                for e in 0..Q4_EXP {
+                    let ep = format!("model.language_model.layers.{l}.mlp.experts.{e}");
+                    let g_w = sharded
+                        .get(&format!("{ep}.gate_proj.weight"))
+                        .ok_or("missing nvfp4 gate_proj")?
+                        .data;
+                    let u_w = sharded
+                        .get(&format!("{ep}.up_proj.weight"))
+                        .ok_or("missing nvfp4 up_proj")?
+                        .data;
+                    let d_w = sharded
+                        .get(&format!("{ep}.down_proj.weight"))
+                        .ok_or("missing nvfp4 down_proj")?
+                        .data;
+                    let g_s = sharded
+                        .get(&format!("{ep}.gate_proj.weight_scale"))
+                        .ok_or("missing nvfp4 gate_sc")?
+                        .data;
+                    let u_s = sharded
+                        .get(&format!("{ep}.up_proj.weight_scale"))
+                        .ok_or("missing nvfp4 up_sc")?
+                        .data;
+                    let d_s = sharded
+                        .get(&format!("{ep}.down_proj.weight_scale"))
+                        .ok_or("missing nvfp4 down_sc")?
+                        .data;
+                    let g_s2 = sharded
+                        .get(&format!("{ep}.gate_proj.weight_scale_2"))
+                        .ok_or("missing nvfp4 gate_sc2")?
+                        .as_f32_slice()[0];
+                    let u_s2 = sharded
+                        .get(&format!("{ep}.up_proj.weight_scale_2"))
+                        .ok_or("missing nvfp4 up_sc2")?
+                        .as_f32_slice()[0];
+                    let d_s2 = sharded
+                        .get(&format!("{ep}.down_proj.weight_scale_2"))
+                        .ok_or("missing nvfp4 down_sc2")?
+                        .as_f32_slice()[0];
+                    let gu_off = e * 2 * Q4_MOE_FF * (Q4_D / 2);
+                    gu_bytes[gu_off..gu_off + Q4_MOE_FF * (Q4_D / 2)].copy_from_slice(g_w);
+                    gu_bytes[gu_off + Q4_MOE_FF * (Q4_D / 2)..gu_off + 2 * Q4_MOE_FF * (Q4_D / 2)]
+                        .copy_from_slice(u_w);
+                    let gsc_off = e * 2 * Q4_MOE_FF * (Q4_D / 16);
+                    gu_sc[gsc_off..gsc_off + Q4_MOE_FF * (Q4_D / 16)].copy_from_slice(g_s);
+                    gu_sc[gsc_off + Q4_MOE_FF * (Q4_D / 16)..gsc_off + 2 * Q4_MOE_FF * (Q4_D / 16)]
+                        .copy_from_slice(u_s);
+                    gu_sc2[e * 2] = g_s2;
+                    gu_sc2[e * 2 + 1] = u_s2;
+                    let dn_off = e * Q4_D * (Q4_MOE_FF / 2);
+                    dn_bytes[dn_off..dn_off + Q4_D * (Q4_MOE_FF / 2)].copy_from_slice(d_w);
+                    let dsc_off = e * Q4_D * (Q4_MOE_FF / 16);
+                    dn_sc[dsc_off..dsc_off + Q4_D * (Q4_MOE_FF / 16)].copy_from_slice(d_s);
+                    dn_sc2[e] = d_s2;
+                }
+                let gu_sc2_b = unsafe {
+                    core::slice::from_raw_parts(gu_sc2.as_ptr().cast(), gu_sc2.len() * 4)
+                };
+                let dn_sc2_b = unsafe {
+                    core::slice::from_raw_parts(dn_sc2.as_ptr().cast(), dn_sc2.len() * 4)
+                };
+                MoeWeightsGpu::Nvfp4 {
+                    gate_up: load_tier_buf(&ctx, &gu_bytes, use_vram)?,
+                    gate_up_sc: load_tier_buf(&ctx, &gu_sc, use_vram)?,
+                    gate_up_sc2: load_tier_buf(&ctx, gu_sc2_b, use_vram)?,
+                    down: load_tier_buf(&ctx, &dn_bytes, use_vram)?,
+                    down_sc: load_tier_buf(&ctx, &dn_sc, use_vram)?,
+                    down_sc2: load_tier_buf(&ctx, dn_sc2_b, use_vram)?,
+                }
+            } else if is_fp8 {
+                let mut gu_bytes = vec![0u8; Q4_EXP * 2 * Q4_MOE_FF * Q4_D];
+                let mut gu_sc = vec![0.0f32; Q4_EXP * 8 * 16];
+                let mut dn_bytes = vec![0u8; Q4_EXP * Q4_D * Q4_MOE_FF];
+                let mut dn_sc = vec![0.0f32; Q4_EXP * 16 * 4];
+                for e in 0..Q4_EXP {
+                    let ep = format!("model.language_model.layers.{l}.mlp.experts.{e}");
+                    let g_w = sharded
+                        .get(&format!("{ep}.gate_proj.weight"))
+                        .ok_or("missing fp8 gate_proj.weight")?
+                        .data;
+                    let u_w = sharded
+                        .get(&format!("{ep}.up_proj.weight"))
+                        .ok_or("missing fp8 up_proj.weight")?
+                        .data;
+                    let d_w = sharded
+                        .get(&format!("{ep}.down_proj.weight"))
+                        .ok_or("missing fp8 down_proj.weight")?
+                        .data;
+                    let g_s = sharded
+                        .get(&format!("{ep}.gate_proj.weight_scale_inv"))
+                        .ok_or("missing fp8 gate_proj.weight_scale_inv")?
+                        .as_f32_slice();
+                    let u_s = sharded
+                        .get(&format!("{ep}.up_proj.weight_scale_inv"))
+                        .ok_or("missing fp8 up_proj.weight_scale_inv")?
+                        .as_f32_slice();
+                    let d_s = sharded
+                        .get(&format!("{ep}.down_proj.weight_scale_inv"))
+                        .ok_or("missing fp8 down_proj.weight_scale_inv")?
+                        .as_f32_slice();
+                    let gu_off = e * 2 * Q4_MOE_FF * Q4_D;
+                    gu_bytes[gu_off..gu_off + Q4_MOE_FF * Q4_D].copy_from_slice(g_w);
+                    gu_bytes[gu_off + Q4_MOE_FF * Q4_D..gu_off + 2 * Q4_MOE_FF * Q4_D]
+                        .copy_from_slice(u_w);
+                    let gsc_off = e * 8 * 16;
+                    gu_sc[gsc_off..gsc_off + 4 * 16].copy_from_slice(g_s);
+                    gu_sc[gsc_off + 4 * 16..gsc_off + 8 * 16].copy_from_slice(u_s);
+                    let dn_off = e * Q4_D * Q4_MOE_FF;
+                    dn_bytes[dn_off..dn_off + Q4_D * Q4_MOE_FF].copy_from_slice(d_w);
+                    let dsc_off = e * 16 * 4;
+                    dn_sc[dsc_off..dsc_off + 16 * 4].copy_from_slice(d_s);
+                }
+                let gu_sc_b =
+                    unsafe { core::slice::from_raw_parts(gu_sc.as_ptr().cast(), gu_sc.len() * 4) };
+                let dn_sc_b =
+                    unsafe { core::slice::from_raw_parts(dn_sc.as_ptr().cast(), dn_sc.len() * 4) };
+                MoeWeightsGpu::Fp8 {
+                    gate_up: load_tier_buf(&ctx, &gu_bytes, use_vram)?,
+                    gate_up_sc: load_tier_buf(&ctx, gu_sc_b, use_vram)?,
+                    down: load_tier_buf(&ctx, &dn_bytes, use_vram)?,
+                    down_sc: load_tier_buf(&ctx, dn_sc_b, use_vram)?,
+                }
+            } else {
+                let p = format!("model.language_model.layers.{l}.mlp.experts");
+                let gu = sharded
+                    .get(&format!("{p}.gate_up_proj"))
+                    .ok_or("missing gate_up_proj")?
+                    .data;
+                let dn = sharded
+                    .get(&format!("{p}.down_proj"))
+                    .ok_or("missing down_proj")?
+                    .data;
+                MoeWeightsGpu::Bf16 {
+                    gate_up: load_tier_buf(&ctx, gu, use_vram)?,
+                    down: load_tier_buf(&ctx, dn, use_vram)?,
+                }
+            };
+
+            layers.push(Q4LayerGpu {
+                attn_hc,
+                mlp_hc,
+                ple,
+                attn,
+                router_gate,
+                shared_gate_proj,
+                shared_up_proj,
+                shared_down_proj,
+                shared_gate,
+                moe,
+            });
+        }
+
+        let (free_after, _) = ctx.mem_info()?;
+        let used_gib = (total_vram.saturating_sub(free_after)) as f64 / (1u64 << 30) as f64;
+        let tot_gib = total_vram as f64 / (1u64 << 30) as f64;
+        let mode_str = if is_flist {
+            if use_q8_dense {
+                "FLIST-v2+Q8Dense"
+            } else {
+                "FLIST-v2"
+            }
+        } else if is_nvfp4 {
+            "NVFP4"
+        } else if is_fp8 {
+            "FP8-Official"
+        } else {
+            "BF16-Ref"
+        };
+        eprintln!(
+            "[Qwen4GpuEngine] Loaded {} (mode={}, kv={}, max_ctx={}, zero_norm={}) on {} in {:.2}s | VRAM {:.2}/{:.2} GiB | MoE: {}/40 VRAM + {}/40 HostPinned",
+            dir.display(),
+            mode_str,
+            if kv_int8 { "INT8" } else { "FP16" },
+            max_ctx,
+            zero_centered == 1,
+            ctx.device_name,
+            t0.elapsed().as_secs_f64(),
+            used_gib,
+            tot_gib,
+            resident_layers,
+            spilled_layers,
+        );
+
+        let pf_scratch = if ctx
+            .mem_info()
+            .map(|(free, _)| free >= 4usize * 1024 * 1024 * 1024)
+            .unwrap_or(false)
+        {
+            Some(Q4PrefillScratch::alloc(&ctx)?)
+        } else {
+            None
+        };
+
+        let h_step_meta = PinnedHostBuf::alloc_zeroed(&ctx, 16)?;
+        unsafe {
+            let meta_u32 = core::slice::from_raw_parts_mut(h_step_meta.host_ptr as *mut u32, 4);
+            meta_u32[2] = f32::NEG_INFINITY.to_bits();
+        }
+        Ok(Self {
+            d_hc: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
+            d_hc_norm: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
+            d_hc_low: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_LOW * 4)?,
+            d_hc_up: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
+            d_hc_inj: DeviceBuf::alloc_zeroed(&ctx, 4 * 4)?,
+            d_x: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            d_branch: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            d_ple_emb: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            d_ple_key: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
+            d_ple_val: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            d_qkv: DeviceBuf::alloc_zeroed(&ctx, 8192 * 4)?,
+            d_z: DeviceBuf::alloc_zeroed(&ctx, 4096 * 4)?,
+            d_a: DeviceBuf::alloc_zeroed(&ctx, 32 * 4)?,
+            d_b: DeviceBuf::alloc_zeroed(&ctx, 32 * 4)?,
+            d_attn_out: DeviceBuf::alloc_zeroed(&ctx, 4096 * 4)?,
+            d_q_rot: DeviceBuf::alloc_zeroed(&ctx, 4096 * 4)?,
+            d_q_gate: DeviceBuf::alloc_zeroed(&ctx, 4096 * 4)?,
+            d_qsa_split_out: DeviceBuf::alloc_zeroed(&ctx, 32 * 16 * 256 * 4)?,
+            d_qsa_split_ml: DeviceBuf::alloc_zeroed(&ctx, 32 * 16 * 2 * 4)?,
+            d_k_tmp: DeviceBuf::alloc_zeroed(&ctx, 512 * 4)?,
+            d_v_tmp: DeviceBuf::alloc_zeroed(&ctx, 512 * 4)?,
+            d_idx_proj: DeviceBuf::alloc_zeroed(&ctx, 640 * 4)?,
+            d_idx_q: DeviceBuf::alloc_zeroed(&ctx, 4 * 128 * 4)?,
+            d_idx_scores: DeviceBuf::alloc_zeroed(&ctx, ((max_ctx >> 2) + 16) * 4)?,
+            d_sel_blocks: DeviceBuf::alloc_zeroed(&ctx, 512 * 4)?,
+            d_router_logits: DeviceBuf::alloc_zeroed(&ctx, Q4_EXP * 4)?,
+            d_top8_ids: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 4)?,
+            d_top8_w: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 4)?,
+            d_moe_mid: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * Q4_MOE_FF * 4)?,
+            d_flist_xq: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 512 * 4)?,
+            d_flist_xsc: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 16 * 4)?,
+            d_sh_g: DeviceBuf::alloc_zeroed(&ctx, Q4_MOE_FF * 4)?,
+            d_sh_u: DeviceBuf::alloc_zeroed(&ctx, Q4_MOE_FF * 4)?,
+            d_sh_mid: DeviceBuf::alloc_zeroed(&ctx, Q4_MOE_FF * 4)?,
+            d_sh_out: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            d_sh_gate: DeviceBuf::alloc_zeroed(&ctx, 4)?,
+            d_logits: DeviceBuf::alloc_zeroed(&ctx, Q4_VOCAB * 4)?,
+            d_argmax: DeviceBuf::alloc_zeroed(&ctx, 4)?,
+            d_step_meta: DeviceBuf::alloc_zeroed(&ctx, 8)?,
+            h_ple_emb: PinnedHostBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            h_step_meta,
+            decode_graph_logits: None,
+            decode_graph_nologits: None,
+            graph_capture_failed: false,
+            pf_scratch,
+            extra_slots: Vec::new(),
+            active_slot: 0,
+            d_logits_c4: None,
+            d_argmax_c4: None,
+            model_dir: dir.to_path_buf(),
+            mtp: None,
+            dflash2: None,
+            verify_snap: None,
+            d_allow_bitset: None,
+            allow_bitset_active: false,
+            ctx,
+            fns,
+            sharded,
+            embed_tokens,
+            final_hc,
+            lm_head,
+            inv_freq32,
+            flist_lut,
+            layers,
+            zero_centered,
+            kv_int8,
+            max_ctx,
+            pos: 0,
+            resident_layers,
+            spilled_layers,
+            is_flist,
+            forbid_thinking: false,
+            ple_prev1: Q4_PLE_EOS_ID,
+            ple_prev2: Q4_PLE_EOS_ID,
+        })
+    }
+}
