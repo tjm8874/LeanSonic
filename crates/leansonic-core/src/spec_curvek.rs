@@ -406,6 +406,65 @@ impl CurveKController {
     }
 }
 
+/// Zero-VRAM N-Gram Suffix Drafter shared across speculative engines (`common`, `#499`).
+pub struct SuffixDrafter;
+
+impl SuffixDrafter {
+    /// Searches backwards in `history` (`prompt + accepted + next_tok`) for the longest
+    /// suffix match (`n = 4, 3, 2`) and returns up to `max_k` continuation tokens.
+    pub fn draft_from_history(history: &[u32], next_tok: u32, max_k: usize) -> Vec<u32> {
+        if max_k == 0 || history.len() < 4 {
+            return Vec::new();
+        }
+        let mut full = Vec::with_capacity(history.len() + 1);
+        full.extend_from_slice(history);
+        full.push(next_tok);
+        let n_tot = full.len();
+        let search_limit = n_tot.saturating_sub(max_k + 1);
+
+        for gram in [4usize, 3, 2] {
+            if n_tot <= gram + max_k {
+                continue;
+            }
+            let needle = &full[n_tot - gram..];
+            let start_min = search_limit.saturating_sub(2048);
+            let mut pos = search_limit;
+            while pos >= start_min + gram {
+                pos -= 1;
+                if &full[pos + 1 - gram..=pos] == needle {
+                    let avail = (n_tot - 1 - pos).min(max_k);
+                    return full[pos + 1..pos + 1 + avail].to_vec();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Context copy for a neural drafter's round (`#177`).
+    pub fn copy_run(history: &[u32], next_tok: u32, min_match: usize, max_k: usize) -> Vec<u32> {
+        let n = history.len() + 1;
+        if min_match == 0 || max_k == 0 || n <= min_match {
+            return Vec::new();
+        }
+        let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
+        for end in (min_match..n).rev() {
+            if (1..=min_match).all(|j| at(end - j) == at(n - j)) {
+                let mut out = Vec::with_capacity(max_k);
+                for i in 0..max_k {
+                    let t = if end + i < n {
+                        at(end + i)
+                    } else {
+                        out[i - (n - end)]
+                    };
+                    out.push(t);
+                }
+                return out;
+            }
+        }
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

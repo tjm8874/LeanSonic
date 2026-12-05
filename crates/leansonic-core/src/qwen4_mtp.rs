@@ -12,9 +12,9 @@ use core::ffi::c_void;
 use std::path::Path;
 
 use super::*;
-use crate::inkling2_mtp::SuffixDrafter;
-use crate::qwen38_nvfp4_kv::f32_to_e4m3_pos;
 use crate::qwen4_dflash2::{find_qwen4_dflash2, Q4TargetHeadRef, Qwen4DFlash2Drafter};
+use crate::spec_curvek::SuffixDrafter;
+use crate::weights::f32_to_e4m3_pos;
 
 pub const Q4_VERIFY_MAX_B: usize = 16;
 

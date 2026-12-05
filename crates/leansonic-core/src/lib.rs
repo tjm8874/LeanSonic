@@ -7,6 +7,8 @@
 pub mod basin_kv;
 pub mod bytecode;
 pub mod cascade_spec;
+#[cfg(test)]
+mod cert_head_e2e_tests;
 pub mod certified_head;
 pub mod config;
 pub mod cpu_governor;
@@ -17,6 +19,7 @@ pub mod flist_quant;
 pub mod flist_quant_gpu;
 pub mod generated_config_schema;
 pub mod generated_feature_contracts;
+pub mod generated_non_interference;
 pub mod generated_sku_portability;
 pub mod generated_spec;
 pub mod grammar;
@@ -32,6 +35,7 @@ pub mod inkling_q8_scales;
 pub mod inkling_scales;
 mod json_string;
 pub mod kernels;
+pub mod non_interference;
 pub mod nvme_prefix_cache;
 pub mod offload;
 mod qwen38_batch_parity;
