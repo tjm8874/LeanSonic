@@ -35,9 +35,10 @@ else
 fi
 python3 ci/check_lean_axioms.py
 
-echo "==> [Gate 2a] Public Hygiene & Static SASS Template Audit"
+echo "==> [Gate 2a] Public Hygiene, Release Link Rewriter & Static SASS Template Audit"
 python3 tools/check_hygiene.py --self-test
 python3 tools/check_hygiene.py --all
+python3 tools/render_release_notes.py --self-test
 python3 ci/audit_sass.py
 
 if [[ "${RUN_CUDA_SASS:-0}" == "1" ]] && command -v nvcc >/dev/null 2>&1; then
