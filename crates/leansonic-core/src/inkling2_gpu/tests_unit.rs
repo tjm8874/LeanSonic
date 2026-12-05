@@ -318,7 +318,7 @@ fn pdl_audit(src: &str) -> Result<PdlCounts, String> {
 /// before it touches memory a preceding kernel may write (#152 P0-B).
 #[test]
 fn every_kernel_waits_on_its_pdl_predecessor() {
-    let full_src = crate::certified_head::inline_cuda(CUDA_KERNEL_SRC);
+    let full_src = super::inline_inkling2_cuda(CUDA_KERNEL_SRC);
     let counts = pdl_audit(&full_src).unwrap();
     assert!(counts.kernels > 100, "{counts:?}");
     assert!(counts.macro_entries >= 4, "{counts:?}");

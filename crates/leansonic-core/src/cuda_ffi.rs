@@ -969,6 +969,286 @@ impl CapturedGraphExec {
     }
 }
 
+/// Programmatic dependent launch (`PDL`): kernel may be scheduled while its stream predecessor drains.
+pub(crate) fn launch_pdl_3d(
+    ctx: &CudaContextHandle,
+    stream: CUstream,
+    func: CUfunction,
+    grid: (u32, u32, u32),
+    block: u32,
+    shared_mem_bytes: u32,
+    params: &mut [*mut c_void],
+) -> Result<(), String> {
+    let launch_ex = ctx
+        .api
+        .cuLaunchKernelEx
+        .ok_or_else(|| "cuLaunchKernelEx unavailable".to_string())?;
+    let mut attr = CUlaunchAttribute::programmatic_stream_serialization();
+    let cfg = CUlaunchConfig {
+        gridDimX: grid.0,
+        gridDimY: grid.1,
+        gridDimZ: grid.2,
+        blockDimX: block,
+        blockDimY: 1,
+        blockDimZ: 1,
+        sharedMemBytes: shared_mem_bytes,
+        _pad0: 0,
+        hStream: stream,
+        attrs: &mut attr,
+        numAttrs: 1,
+        _pad1: 0,
+    };
+    unsafe {
+        check_cu(
+            launch_ex(&cfg, func, params.as_mut_ptr(), core::ptr::null_mut()),
+            &format!("cuLaunchKernelEx(grid={grid:?}, block={block}, smem={shared_mem_bytes})"),
+        )
+    }
+}
+
+/// Shared Planar `Q8_64` GPU weight buffer (`codes [rows, cols] i8` + `scales [rows, cols / 64] f32`,
+/// plus optional block-16 `q16`). Lives in `common` (`cuda_ffi`) so model families remain disjoint (`#499`).
+pub struct PlanarQ8Gpu {
+    pub codes: DeviceBuf,
+    pub scales64: DeviceBuf,
+    pub q16: Option<(DeviceBuf, DeviceBuf)>,
+    pub cols: i32,
+}
+
+#[inline]
+pub(crate) fn bf16_to_f32_scalar(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+#[inline]
+pub(crate) fn f32_to_bf16_rn_scalar(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
+}
+
+/// Multi-threaded load-time repack of row-major `BF16 [rows, cols]` (`cols % 64 == 0`)
+/// into Planar `Q8_64` (`codes [rows, cols] i8` + `scales [rows, cols / 64] f32`).
+pub fn repack_bf16_to_planar_q8_64(
+    ctx: &Arc<CudaContextHandle>,
+    bf16_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<PlanarQ8Gpu, String> {
+    assert_eq!(cols % 64, 0);
+    assert_eq!(bf16_bytes.len(), rows * cols * 2);
+    let result = allocate_planar_q8(ctx, rows, cols)?;
+    upload_bf16_rows(&result, bf16_bytes, 0, rows, cols)?;
+    Ok(result)
+}
+
+pub(crate) fn allocate_planar_q8(
+    ctx: &Arc<CudaContextHandle>,
+    rows: usize,
+    cols: usize,
+) -> Result<PlanarQ8Gpu, String> {
+    allocate_planar_q8_with_q16(ctx, rows, cols, false)
+}
+
+pub(crate) fn allocate_planar_q8_with_q16(
+    ctx: &Arc<CudaContextHandle>,
+    rows: usize,
+    cols: usize,
+    with_q16: bool,
+) -> Result<PlanarQ8Gpu, String> {
+    Ok(PlanarQ8Gpu {
+        codes: DeviceBuf::alloc_zeroed(ctx, rows * cols)?,
+        scales64: DeviceBuf::alloc_zeroed(ctx, rows * (cols / 64) * 4)?,
+        q16: if with_q16 {
+            Some((
+                DeviceBuf::alloc_zeroed(ctx, rows * cols)?,
+                DeviceBuf::alloc_zeroed(ctx, rows * (cols / 16) * 2)?,
+            ))
+        } else {
+            None
+        },
+        cols: cols as i32,
+    })
+}
+
+pub(crate) fn upload_bf16_rows(
+    result: &PlanarQ8Gpu,
+    bf16_bytes: &[u8],
+    row_offset: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<(), String> {
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let scale_stride = (cols / 64) * 4;
+    let q16_scale_stride = (cols / 16) * 2;
+    let bytes_per_row = if result.q16.is_some() {
+        cols + scale_stride + cols + q16_scale_stride
+    } else {
+        cols + scale_stride
+    };
+    const STAGING_BYTES: usize = 32 * 1024 * 1024;
+    let tile_rows = (STAGING_BYTES / bytes_per_row).clamp(1, rows);
+    let mut codes = vec![0u8; tile_rows * cols];
+    let mut scales = vec![0u8; tile_rows * scale_stride];
+    let mut codes16 = if result.q16.is_some() {
+        vec![0u8; tile_rows * cols]
+    } else {
+        Vec::new()
+    };
+    let mut scales16 = if result.q16.is_some() {
+        vec![0u8; tile_rows * q16_scale_stride]
+    } else {
+        Vec::new()
+    };
+    for first in (0..rows).step_by(tile_rows) {
+        let count = tile_rows.min(rows - first);
+        let src_slice = &bf16_bytes[first * cols * 2..(first + count) * cols * 2];
+        let tile_codes = &mut codes[..count * cols];
+        let tile_scales = &mut scales[..count * scale_stride];
+        pack_q8_rows(src_slice, cols, tile_codes, tile_scales);
+        result
+            .codes
+            .copy_from_host_at((row_offset + first) * cols, tile_codes)?;
+        result
+            .scales64
+            .copy_from_host_at((row_offset + first) * scale_stride, tile_scales)?;
+        if let Some((ref dst_c16, ref dst_s16)) = result.q16 {
+            let tile_c16 = &mut codes16[..count * cols];
+            let tile_s16 = &mut scales16[..count * q16_scale_stride];
+            pack_q8_16_bf16_rows(src_slice, cols, tile_c16, tile_s16);
+            dst_c16.copy_from_host_at((row_offset + first) * cols, tile_c16)?;
+            dst_s16.copy_from_host_at((row_offset + first) * q16_scale_stride, tile_s16)?;
+        }
+    }
+    Ok(())
+}
+
+/// Pack complete BF16 rows into signed block-16 `Q8_16` codes and little-endian BF16 scales.
+pub fn pack_q8_16_bf16_rows(
+    bf16_bytes: &[u8],
+    cols: usize,
+    codes: &mut [u8],
+    scales_bf16_bytes: &mut [u8],
+) {
+    assert!(cols > 0 && cols.is_multiple_of(16));
+    assert!(codes.len().is_multiple_of(cols));
+    assert_eq!(bf16_bytes.len(), codes.len() * 2);
+    assert_eq!(scales_bf16_bytes.len(), (codes.len() / 16) * 2);
+    let rows = codes.len() / cols;
+    let cols16 = cols / 16;
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(8);
+    let rows_per_thread = rows.div_ceil(n_threads).max(1);
+
+    std::thread::scope(|s| {
+        let mut code_rest = codes;
+        let mut scale_rest = scales_bf16_bytes;
+        let mut row_start = 0usize;
+        while row_start < rows {
+            let chunk_rows = rows_per_thread.min(rows - row_start);
+            let (c_chunk, c_tail) = code_rest.split_at_mut(chunk_rows * cols);
+            let (s_chunk, s_tail) = scale_rest.split_at_mut(chunk_rows * cols16 * 2);
+            let src_chunk = &bf16_bytes[row_start * cols * 2..(row_start + chunk_rows) * cols * 2];
+            code_rest = c_tail;
+            scale_rest = s_tail;
+            row_start += chunk_rows;
+
+            s.spawn(move || {
+                for r in 0..chunk_rows {
+                    let w_row = &src_chunk[r * cols * 2..(r + 1) * cols * 2];
+                    let dst_c = &mut c_chunk[r * cols..(r + 1) * cols];
+                    let dst_s = &mut s_chunk[r * cols16 * 2..(r + 1) * cols16 * 2];
+                    for b in 0..cols16 {
+                        let sub = &w_row[b * 32..(b + 1) * 32];
+                        let mut amax = 0.0f32;
+                        let mut fvals = [0.0f32; 16];
+                        for (i, &bytes) in sub.as_chunks::<2>().0.iter().enumerate() {
+                            let fv = bf16_to_f32_scalar(u16::from_le_bytes(bytes));
+                            fvals[i] = fv;
+                            let av = fv.abs();
+                            if av > amax {
+                                amax = av;
+                            }
+                        }
+                        let sc_bf16 = f32_to_bf16_rn_scalar(amax * (1.0 / 127.0));
+                        let sc_actual = bf16_to_f32_scalar(sc_bf16);
+                        let inv = if sc_actual > 0.0 {
+                            1.0 / sc_actual
+                        } else {
+                            0.0
+                        };
+                        dst_s[b * 2..(b + 1) * 2].copy_from_slice(&sc_bf16.to_le_bytes());
+                        for (i, &fv) in fvals.iter().enumerate() {
+                            let q = (fv * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+                            dst_c[b * 16 + i] = q as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Pack complete BF16 rows into signed Q8 codes and little-endian FP32 scales.
+pub fn pack_q8_rows(bf16_bytes: &[u8], cols: usize, codes: &mut [u8], scales_bytes: &mut [u8]) {
+    assert!(cols > 0 && cols.is_multiple_of(64));
+    assert!(codes.len().is_multiple_of(cols));
+    assert_eq!(bf16_bytes.len(), codes.len() * 2);
+    assert_eq!(scales_bytes.len(), codes.len() / 64 * 4);
+    let rows = codes.len() / cols;
+    let cols64 = cols / 64;
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(8);
+    let rows_per_thread = rows.div_ceil(n_threads).max(1);
+
+    std::thread::scope(|s| {
+        let mut code_rest = codes;
+        let mut scale_rest = scales_bytes;
+        let mut row_start = 0usize;
+        while row_start < rows {
+            let chunk_rows = rows_per_thread.min(rows - row_start);
+            let (c_chunk, c_tail) = code_rest.split_at_mut(chunk_rows * cols);
+            let (s_chunk, s_tail) = scale_rest.split_at_mut(chunk_rows * cols64 * 4);
+            let src_chunk = &bf16_bytes[row_start * cols * 2..(row_start + chunk_rows) * cols * 2];
+            code_rest = c_tail;
+            scale_rest = s_tail;
+            row_start += chunk_rows;
+
+            s.spawn(move || {
+                for r in 0..chunk_rows {
+                    let w_row = &src_chunk[r * cols * 2..(r + 1) * cols * 2];
+                    let dst_c = &mut c_chunk[r * cols..(r + 1) * cols];
+                    let dst_s = &mut s_chunk[r * cols64 * 4..(r + 1) * cols64 * 4];
+                    for b in 0..cols64 {
+                        let sub = &w_row[b * 128..(b + 1) * 128];
+                        let mut amax = 0.0f32;
+                        let mut fvals = [0.0f32; 64];
+                        for (i, &bytes) in sub.as_chunks::<2>().0.iter().enumerate() {
+                            let fv = bf16_to_f32_scalar(u16::from_le_bytes(bytes));
+                            fvals[i] = fv;
+                            let av = fv.abs();
+                            if av > amax {
+                                amax = av;
+                            }
+                        }
+                        let sc = amax * (1.0 / 127.0);
+                        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                        dst_s[b * 4..(b + 1) * 4].copy_from_slice(&sc.to_le_bytes());
+                        for (i, &fv) in fvals.iter().enumerate() {
+                            let q = (fv * inv).round().clamp(-127.0, 127.0) as i8;
+                            dst_c[b * 64 + i] = q as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 impl Drop for CapturedGraphExec {
     fn drop(&mut self) {
         unsafe {

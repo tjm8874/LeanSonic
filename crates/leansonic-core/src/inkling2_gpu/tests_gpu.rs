@@ -61,10 +61,9 @@ impl Q8 {
 fn module(ctx: &Arc<CudaContextHandle>) -> Result<CUmodule, String> {
     let image = match std::env::var("LEANSONIC_CUBIN_PATH") {
         Ok(p) => std::fs::read(&p).map_err(|e| format!("read {p}: {e}"))?,
-        Err(_) => compile_cuda_to_ptx_nvrtc(
-            &crate::certified_head::inline_cuda(CUDA_KERNEL_SRC),
-            "compute_120",
-        )?,
+        Err(_) => {
+            compile_cuda_to_ptx_nvrtc(&super::inline_inkling2_cuda(CUDA_KERNEL_SRC), "compute_120")?
+        }
     };
     let mut m: CUmodule = core::ptr::null_mut();
     unsafe {

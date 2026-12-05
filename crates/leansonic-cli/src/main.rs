@@ -1,5 +1,7 @@
 mod cmd_tools;
-use cmd_tools::{cmd_collect_calib, cmd_dump_config, cmd_init_config, cmd_quantize_flist};
+use cmd_tools::{
+    cmd_collect_calib, cmd_dump_config, cmd_impact, cmd_init_config, cmd_quantize_flist,
+};
 
 mod bench_matrix;
 mod canary;
@@ -89,6 +91,7 @@ fn print_help() {
     println!("  leansonic collect-calib --weights <model_dir> --output <calib.fcal> [--text <corpus.txt>] [--max-tokens N]");
     println!("  leansonic init-config --preset <16gb-inkling|32gb-inkling|72gb-qwen38> [--output <config.json>]");
     println!("  leansonic dump-config [--config <config.json>] [--preset <name>] [--sha256-only]");
+    println!("  leansonic impact [--diff <base>..HEAD | --files <f1,f2,...>] [--audit] [--json]");
     println!("  leansonic --audit-sku-portability");
     println!("  leansonic --config <config.json> <subcommand> [CLI overrides...]");
     println!(
@@ -2637,6 +2640,13 @@ fn main() -> ExitCode {
             }
         },
         Some("dump-config") => match cmd_dump_config(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("impact" | "leansonic-impact") => match cmd_impact(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[ERROR] {e}");

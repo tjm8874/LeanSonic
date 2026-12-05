@@ -30,7 +30,6 @@
 import LeanSonic.Axioms
 import LeanSonic.Proofs.Inkling2Mini
 import LeanSonic.Proofs.Cycle1FrontierProofs
-import LeanSonic.Proofs.Qwen38GdnWy
 
 namespace LeanSonic.Proofs.RooflineLaws
 
