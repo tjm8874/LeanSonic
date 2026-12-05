@@ -10,7 +10,7 @@
 
 ## 最新 3 モデル実測ベンチマーク（`NVIDIA RTX PRO 5000 72 GB Blackwell`, `sm_120a`）
 
-同一セッション往復 `ABBA` 反復・`compute-sanitizer --padding 65536`（`0 errors`）・貪欲デコード **`100% 0-ULP` 完全一致**（`Solo == MTP == DFlash2`）による `RTX PRO 5000 72 GB`（実測 `1,229.0 GB/s` GDDR7、`1,160.1 TFLOPS` NVFP4 Tensor Core）上の最新スコアです。詳細レシート：[`docs/benchmarks/pro5000_3model_16k_2k_step5.md`](./docs/benchmarks/pro5000_3model_16k_2k_step5.md) • [`pro5000_3model_16k_2k_step5.json`](./docs/benchmarks/pro5000_3model_16k_2k_step5.json)。
+同一セッション往復 `ABBA` 反復・`compute-sanitizer --padding 65536`（`0 errors`）・貪欲デコード **`100% 0-ULP` 完全一致**（`Solo == MTP == DFlash2`）による `RTX PRO 5000 72 GB`（実測 `1,229.0 GB/s` GDDR7、`1,160.1 TFLOPS` NVFP4 Tensor Core）上の最新スコアです。詳細レシート：[`docs/benchmarks/pro5000_3model_16k_2k_step5.md`](./docs/benchmarks/pro5000_3model_16k_2k_step5.md) • [`pro5000_3model_16k_2k_step5.json`](./docs/benchmarks/pro5000_3model_16k_2k_step5.json) • **[Rival Watch (`LeanSonic` vs `Basalt`, `2026-12-05`)](./docs/benchmarks/rival_basalt_qwen4_20261205.md)**。
 
 | モデル ＆ 量子化プロファイル | VRAM 常駐量（＋ Host Engram） | `16K` Cold / Warm Prefill (`tok/s`) | `64K` / `128K` Prefill (`tok/s`) | Solo Decode (`B=1`, `tok/s`) | 実コード `16K→2K` (`tok/s`) | 投機 Peak `16K→2K` (`tok/s`) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -135,15 +135,15 @@ leansonic dump-config --config leansonic.json
 
 ## 最新リリース（直近 5 件）
 
-`v0.1.0`〜`v2.9.2` の全 `72` リリース履歴一覧：**[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+`v0.1.0`〜`v2.9.3` の全 `73` リリース履歴一覧：**[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
+| **`v2.9.3`** | `2026-12-05` | **Rival Benchmark Watch（`#518`）— `LeanSonic v2.9.2 (10f28c5)` vs `Basalt main@89c9403421 (v0.6.2)`（`Qwen4-35B-A3B NVFP4`）**: `RTX PRO 5000 72 GB` 往復 `ABBA` 対決（`LeanSonic` は `16K` `FP16` Prefill `+4.3%` `13,822` vs `13,256 tok/s`・Host RAM `-50.6%` `23.7` vs `47.9 GiB`・`0-ULP` 形式証明で先行；`Basalt` は `DFlash 2` `struct` `899` vs `575` / `19K` 実コード `401` vs `327`・`MTP`・`C=8..32` `970 tok/s` で先行）＋日付・版入り比較図 [`rival_basalt_qwen4_20261205.svg`](./docs/benchmarks/rival_basalt_qwen4_20261205.svg) | [JA](./docs/releases/v2.9.3_report.ja.md) / [EN](./docs/releases/v2.9.3_report.md) |
 | **`v2.9.2`** | `2026-12-05` | **`Qwen4-35B-A3B` 短尺・端数 Prefill チャンク（`m = 2..31`）`BlockQuant` 事前量子化修正 ＆ フェイルクローズ不変条件ガード**: `pf_gemm_dense` の `m = 2..31` フォールバック時に `(pf.flist_xq, pf.flist_xsc)` へ事前量子化し、`check_gemv_bq_prequant_invariant` ガード＋単体テストと `memcheck --padding 65536` `0 errors` を確認（`m == 1` / `m >= 32` は `0-ULP` 不変） | [JA](./docs/releases/v2.9.2_report.ja.md) / [EN](./docs/releases/v2.9.2_report.md) |
 | **`v2.9.1`** | `2026-12-05` | **外部 DX・CI 同期・リポジトリ衛生総点検（`#515`）**: GitHub Releases 画像/相対リンク 404 自動変換（[`tools/render_release_notes.py`](./tools/render_release_notes.py)、公開全 `22` URL `HTTP 200` 確認）、Lean 全 `8` 生成物差分＋`06_dense_hc_quant.cuh` / `dense_quant.rs` 地図同期の CI 強制、`README` 軽量化（`62〜64 KiB → 20 KiB 未満`、`<= 30 KiB` 上限ゲート）＋ [`INDEX.ja.md`](./docs/releases/INDEX.ja.md) 分離、新規 `> 500 KiB` バイナリ膨張ガード（推論変更 `0` 行） | [JA](./docs/releases/v2.9.1_report.ja.md) / [EN](./docs/releases/v2.9.1_report.md) |
 | **`v2.9.0`** | `2026-12-05` | **`Qwen4-35B-A3B` Step 5 理論天井加速（`#516`）**: SM120a ネイティブ 2 項 `mxf4nvf4.block_scale` Prefill MoE（追加 VRAM `0 B`・`Top-1 = 85.04%`）で **`16K` Cold/Warm `13,708.6 / 14,301.7 tok/s`（`+34.6%`）**・**`64K` `13,101.1 tok/s`**、さらに `multi4` GEMV 融合＋全 68 カーネル CUDA Graph 化 `DFlash2`＋`Zero-SSM-Copy` `rollback_graphs` で **`16K→2K` Decode 全 3 指標単独 1 位**（**`Solo` `207.3`**・**実コード `349.4〜353.3`**・**Peak `797.3〜809.6 tok/s`**、`100% 0-ULP`） | [JA](./docs/releases/v2.9.0_report.ja.md) / [EN](./docs/releases/v2.9.0_report.md) |
 | **`v2.8.1`** | `2026-12-05` | **エージェント文書ダイエット（`SKILL.md` `-66.5%`）・Public Hygiene CI ＆ 1 コマンド Gate 統合（`#511`）**: プライバシー・Trojan 双方向文字・不要バイナリ検査を [`tools/check_hygiene.py`](./tools/check_hygiene.py) で CI 自動化し、[`./tools/check_all_gates.sh`](./tools/check_all_gates.sh) と `SKILL.md <= 3.5 KiB` 上限を整備 | [JA](./docs/releases/v2.8.1_report.ja.md) / [EN](./docs/releases/v2.8.1_report.md) |
-| **`v2.8.0`** | `2026-12-05` | **`Qwen4-35B-A3B` 層別 Planar Block-128 自前量子化（`Step 4`, `#510`）**: 追加 DL 不要の `LSQ4DQC1` キャッシュ付き `FP8/Q8/Q6/Q4`（`Preset A` 非 MoE 帯域 `-47.8%`・`20.39 GiB` VRAM；`Preset B` `20.09 GiB`・`GSM8K 29/30 == BF16`・`16 GB` FLIST `14.64 GiB` ゼロスピル） | [JA](./docs/releases/v2.8.0_report.ja.md) / [EN](./docs/releases/v2.8.0_report.md) |
 
 ---
 

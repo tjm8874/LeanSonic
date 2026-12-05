@@ -10,7 +10,7 @@
 
 ## Latest 3-Model Benchmark (`NVIDIA RTX PRO 5000 72 GB Blackwell`, `sm_120a`)
 
-Measured with interleaved `ABBA` rounds, `compute-sanitizer --padding 65536` (`0 errors`), and `100% 0-ULP` greedy parity (`Solo == MTP == DFlash2`) on `RTX PRO 5000 72 GB` (`1,229.0 GB/s` GDDR7, `1,160.1 TFLOPS` NVFP4 Tensor Core). Full receipts: [`docs/benchmarks/pro5000_3model_16k_2k_step5.md`](./docs/benchmarks/pro5000_3model_16k_2k_step5.md) • [`pro5000_3model_16k_2k_step5.json`](./docs/benchmarks/pro5000_3model_16k_2k_step5.json).
+Measured with interleaved `ABBA` rounds, `compute-sanitizer --padding 65536` (`0 errors`), and `100% 0-ULP` greedy parity (`Solo == MTP == DFlash2`) on `RTX PRO 5000 72 GB` (`1,229.0 GB/s` GDDR7, `1,160.1 TFLOPS` NVFP4 Tensor Core). Full receipts: [`docs/benchmarks/pro5000_3model_16k_2k_step5.md`](./docs/benchmarks/pro5000_3model_16k_2k_step5.md) • [`pro5000_3model_16k_2k_step5.json`](./docs/benchmarks/pro5000_3model_16k_2k_step5.json) • **[Rival Watch (`LeanSonic` vs `Basalt`, `2026-12-05`)](./docs/benchmarks/rival_basalt_qwen4_20261205.md)**.
 
 | Model & Precision Profile | Resident VRAM (+ Host Engram) | `16K` Cold / Warm Prefill (`tok/s`) | `64K` / `128K` Prefill (`tok/s`) | Solo Decode (`B=1`, `tok/s`) | Real Code `16K→2K` (`tok/s`) | Speculative Peak `16K→2K` (`tok/s`) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -135,15 +135,15 @@ leansonic dump-config --config leansonic.json
 
 ## Latest Releases (Top 5)
 
-Full `72`-release engineering archive (`v0.1.0` – `v2.9.2`): **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full `73`-release engineering archive (`v0.1.0` – `v2.9.3`): **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
+| **`v2.9.3`** | `2026-12-05` | **Rival Benchmark Watch (`#518`) — `LeanSonic v2.9.2 (10f28c5)` vs `Basalt main@89c9403421 (v0.6.2)` (`Qwen4-35B-A3B NVFP4`)**: Interleaved `ABBA` head-to-head on `RTX PRO 5000 72 GB` (`LeanSonic` leads `16K` `FP16` Prefill `+4.3%` `13,822` vs `13,256 tok/s`, `-50.6%` Host RAM `23.7` vs `47.9 GiB`, & `0-ULP` formal proofs; `Basalt` leads `DFlash 2` `899` vs `575` `struct` / `401` vs `327` `19K` Code, `MTP`, & `C=8..32` `970 tok/s`) + dated infographic [`rival_basalt_qwen4_20261205.svg`](./docs/benchmarks/rival_basalt_qwen4_20261205.svg) | [EN](./docs/releases/v2.9.3_report.md) / [JA](./docs/releases/v2.9.3_report.ja.md) |
 | **`v2.9.2`** | `2026-12-05` | **`Qwen4-35B-A3B` Short-Chunk (`m = 2..31`) `BlockQuant` Prefill Tail Fix & Fail-Closed Guard**: Pre-quantizes `x` into `(pf.flist_xq, pf.flist_xsc)` before `gemv_bq_launch` on `m in 2..=31` prefill tails (`Preset A`/`B`), adds `check_gemv_bq_prequant_invariant` + unit test, and verifies `memcheck --padding 65536` `0 errors` (`0-ULP` identical on `m == 1` & `m >= 32`) | [EN](./docs/releases/v2.9.2_report.md) / [JA](./docs/releases/v2.9.2_report.ja.md) |
 | **`v2.9.1`** | `2026-12-05` | **External DX, CI Sync & Hygiene Audit (`#515`)**: GitHub Releases `0`-404 link/image rewriter ([`tools/render_release_notes.py`](./tools/render_release_notes.py), `22/22` live URLs `HTTP 200`), CI enforcement of all `8` Lean SSOT outputs + `06_dense_hc_quant.cuh` / `dense_quant.rs` kernel map, `README` diet (`62–64 KiB → < 20 KiB`, `<= 30 KiB` gate) + [`INDEX.md`](./docs/releases/INDEX.md), and `> 500 KiB` binary bloat guard (`0%` runtime diff) | [EN](./docs/releases/v2.9.1_report.md) / [JA](./docs/releases/v2.9.1_report.ja.md) |
 | **`v2.9.0`** | `2026-12-05` | **`Qwen4-35B-A3B` Step 5 Roofline Acceleration (`#516`)**: Native SM120a 2-term `mxf4nvf4.block_scale` Prefill MoE (`0 B` extra VRAM, `Top-1 = 85.04%`) → **`13,708.6 / 14,301.7 tok/s` `16K` Cold/Warm (`+34.6%`)** & **`13,101.1 tok/s` `64K`**; fused `multi4` GEMV + CUDA-graphed `DFlash2` + `Zero-SSM-Copy` `rollback_graphs` hit **`#1` on ALL 3 `16K→2K` Decode metrics** (**`207.3` Solo**, **`349.4–353.3` Real Code**, **`797.3–809.6 tok/s` Peak**, `100% 0-ULP`) | [EN](./docs/releases/v2.9.0_report.md) / [JA](./docs/releases/v2.9.0_report.ja.md) |
 | **`v2.8.1`** | `2026-12-05` | **Agent Prose Diet (`SKILL.md` `-66.5%`), Public Hygiene CI & 1-Command Gate Runner (`#511`)**: Automated privacy/Trojan-bidi/artifact scan in [`tools/check_hygiene.py`](./tools/check_hygiene.py), unified [`./tools/check_all_gates.sh`](./tools/check_all_gates.sh), and `SKILL.md <= 3.5 KiB` context-rot budget | [EN](./docs/releases/v2.8.1_report.md) / [JA](./docs/releases/v2.8.1_report.ja.md) |
-| **`v2.8.0`** | `2026-12-05` | **`Qwen4-35B-A3B` Layer-Selective Planar Block-128 Self-Quantization (`Step 4`, `#510`)**: Zero-download `LSQ4DQC1` cached `FP8/Q8/Q6/Q4` (`Preset A` `-47.8%` dense bytes, `20.39 GiB` VRAM; `Preset B` `20.09 GiB`, `GSM8K 29/30 == BF16`, `16 GB` FLIST `14.64 GiB` zero-spill) | [EN](./docs/releases/v2.8.0_report.md) / [JA](./docs/releases/v2.8.0_report.md) |
 
 ---
 
