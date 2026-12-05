@@ -8,3 +8,4 @@
 #include "include/qwen4/03_prefill_moe_and_multiseq.cuh"
 #include "include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh"
 #include "include/qwen4/05_spec_verify_and_mask.cuh"
+#include "include/qwen4/06_dense_hc_quant.cuh"

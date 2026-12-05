@@ -1106,6 +1106,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 long_only = true;
             }
             "--no-spec" => check_spec = false,
+            "--q4-dense-quant" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .cloned()
+                    .ok_or("missing value after --q4-dense-quant")?;
+                if !spec.eq_ignore_ascii_case("auto") {
+                    leansonic_core::qwen4_gpu::dense_quant::Q4DenseQuantProfile::parse_spec(&spec)?;
+                }
+                leansonic_core::qwen4_gpu::dense_quant::set_cli_dense_quant_override(Some(spec));
+            }
             other => return Err(format!("unknown canary option `{other}`")),
         }
         i += 1;

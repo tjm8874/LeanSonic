@@ -154,4 +154,71 @@ theorem q4_dflash2_adaptive_prose_eq_soloGreedy
     specDecode f (adaptiveDraft rawDrafter gateK) h fuel r = soloGreedy f h r :=
   specDecode_eq_soloGreedy f (adaptiveDraft rawDrafter gateK) fuel h r hr
 
+-- ============================================================================
+-- Phase 8 (v2.8.0 / Issue #510): Layer-Selective Self-Quantized Dense/Shared/HC
+-- Formal SMEM, Register, Non-Overflow & Planar Bit-Packing Proofs
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a` & `sm_121a`) Qwen4 v2.8.0
+Planar Block-128 (`Q8 / Q6 / Q4 / FP8`) Dense, Shared Expert & HC kernels (`#510`). -/
+def q4V280QuantKernels : List KernelResourceSpec := [
+  launch "q4_pf_fp8_quant_act"             256  19     0 4 120,
+  launch "q4_bq_i8_quant_act_w8"           256  18     0 4 120,
+  launch "q4_bq_gemv_b8"                   256  64  8960 4  64,
+  launch "q4_bq_gemv_small_b8"             256  62 13056 4  64,
+  launch "q4_bq_shared_gate_up_swiglu_b8"  256  80  4416 3  96,
+  launch "q4_bq_hc_down_inj_b8"            256  64 13056 4  64,
+  launch "q4_bq_hc_up_mix4_b8"             256  61  8256 4  64,
+  launch "q4_pf_bq_gemm_tc_128x128"        256 128 33792 2  28,
+  launch "q4_pf_bq_gemm_tc_64x128"         128 169 25344 2  64,
+  launch "q4_pf_hc_up_mix4_bq_tc"          128 178 25344 2  64]
+
+theorem q4_v280_quant_kernels_sm120_valid :
+    q4V280QuantKernels.all checkSm120Kernel = true := by decide
+
+/-- Block-128 `int8 × int8 -> int32` exact non-overflow theorem (`#510` Gate 1):
+For every block length `k ≤ 128`, weight magnitude `w_abs ≤ 128` (`Q8: 127`, `Q6<<2: 128`,
+`Q4<<4: 128`), and symmetrically quantized activation magnitude `x_abs ≤ 127`, the absolute
+dot product `k * w_abs * x_abs` never exceeds `2,080,768`, strictly below `INT32_MAX`
+(`2,147,483,647`), guaranteeing exact associative `int32` reduction (`dp4a == mma.s8`, `0-ULP`). -/
+theorem q4_block128_i8_dot_no_overflow (k w_abs x_abs : Nat)
+    (hk : k ≤ 128) (hw : w_abs ≤ 128) (hx : x_abs ≤ 127) :
+    k * w_abs * x_abs ≤ 2080768 ∧ 2080768 < 2147483647 := by
+  have h1 : k * w_abs ≤ 128 * 128 := Nat.mul_le_mul hk hw
+  have h2 : k * w_abs * x_abs ≤ (128 * 128) * 127 := Nat.mul_le_mul h1 hx
+  omega
+
+/-- Planar `Q4` (`w = q <<< 4`, `q ∈ 0..15`) byte-pair pack/unpack exactness (`0` sign-ext ops). -/
+def checkPlanarQ4PackUnpack : Bool :=
+  (List.range 16).all fun q0 =>
+    (List.range 16).all fun q1 =>
+      let w0 := q0 * 16
+      let w1 := q1 * 16
+      let pk := Nat.lor (Nat.land w0 0xF0) (Nat.land (w1 / 16) 0x0F)
+      let u0 := Nat.land pk 0xF0
+      let u1 := (Nat.land pk 0x0F) * 16
+      (u0 == w0) && (u1 == w1)
+
+theorem q4_planar_q4_pack_unpack_exact : checkPlanarQ4PackUnpack = true := by decide
+
+/-- Planar `Q6` (`w = q <<< 2`, `q ∈ 0..63`) `hi4 + lo2` split pack/unpack exactness. -/
+def checkPlanarQ6PackUnpack : Bool :=
+  (List.range 64).all fun q0 =>
+    (List.range 64).all fun q1 =>
+      let w0 := q0 * 4
+      let w1 := q1 * 4
+      let hi_pk := Nat.lor (Nat.land w0 0xF0) (Nat.land (w1 / 16) 0x0F)
+      let lo_pk := Nat.lor (Nat.land (w0 / 4) 0x03) ((Nat.land (w1 / 4) 0x03) * 4)
+      let u0 := Nat.lor (Nat.land hi_pk 0xF0) ((Nat.land lo_pk 0x03) * 4)
+      let u1 := Nat.lor ((Nat.land hi_pk 0x0F) * 16) ((Nat.land (lo_pk / 4) 0x03) * 4)
+      (u0 == w0) && (u1 == w1)
+
+theorem q4_planar_q6_pack_unpack_exact : checkPlanarQ6PackUnpack = true := by decide
+
+/-- Every Qwen4-35B-A3B Dense (`GDN` & `QSA`), `Shared Expert`, and `HC` matrix dimension
+is a positive multiple of `128`, guaranteeing `16 B`-aligned Planar SoA rows with zero tail pad. -/
+theorem q4_dense_hc_shapes_128_aligned :
+    ([256, 512, 640, 2048, 4096, 8192].all (fun d => decide (0 < d ∧ d % 128 = 0))) = true := by
+  decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

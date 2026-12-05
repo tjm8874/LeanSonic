@@ -312,6 +312,14 @@ pub fn run(args: &[String]) -> Result<()> {
             "--ctx" => ctx_len = value.parse()?,
             "--start-chunk" => start = value.parse()?,
             "--chunks" => limit = Some(value.parse::<usize>()?),
+            "--q4-dense-quant" => {
+                if !value.eq_ignore_ascii_case("auto") {
+                    leansonic_core::qwen4_gpu::dense_quant::Q4DenseQuantProfile::parse_spec(value)?;
+                }
+                leansonic_core::qwen4_gpu::dense_quant::set_cli_dense_quant_override(Some(
+                    value.clone(),
+                ));
+            }
             _ => return Err(format!("unknown eval-kld option {flag}").into()),
         }
     }

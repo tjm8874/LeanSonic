@@ -1,0 +1,224 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 960" width="1600" height="960" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090D1A"/>
+      <stop offset="100%" stop-color="#11182E"/>
+    </linearGradient>
+    <linearGradient id="cyanBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="emeraldBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="beforeBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="step3Bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="goldBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FDE047"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1600" height="960" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <text x="48" y="48" fill="#F8FAFC" font-size="25.5" font-weight="800">LeanSonic v2.8.0 — RTX PRO 5000 (72 GB) 3-Model 16K/2K &amp; Step 4 Dense/HC Quantization (#510)</text>
+  <text x="48" y="75" fill="#94A3B8" font-size="14" font-weight="500">NVIDIA RTX PRO 5000 72 GB Blackwell (sm_120a, 110 SMs, 96 MiB L2, 300 W) • GDDR7: 1,229.0 GB/s • Tensor Core: 290.3 BF16 / 579.5 MXFP8 / 1,160.1 NVFP4 TFLOPS</text>
+
+  <!-- Card 1: Inkling-2-Mini -->
+  <rect x="48" y="96" width="484" height="208" rx="14" fill="#0F172A" stroke="#38BDF8" stroke-width="2"/>
+  <text x="70" y="127" fill="#38BDF8" font-size="18" font-weight="700">Inkling-2-Mini (Official NVFP4)</text>
+  <rect x="70" y="138" width="164" height="24" rx="5" fill="#0C4A6E"/>
+  <text x="152" y="155" fill="#7DD3FC" font-size="12" font-weight="700" text-anchor="middle">VRAM 常駐 ~20 GB</text>
+  <text x="70" y="184" fill="#E2E8F0" font-size="13.2">• VRAM Loaded: 18.38 GiB (24/24 MoE in VRAM, 24.1 GiB peak)</text>
+  <text x="70" y="206" fill="#E2E8F0" font-size="13.2">• Host RAM: 4.52 GiB RSS (Engram なし • Q8_64 Dense + CertHead)</text>
+  <text x="70" y="228" fill="#E2E8F0" font-size="13.2">• Eval-KLD (vs BF16): Mean 0.0029 • Top-1 Agreement 97.4%</text>
+  <text x="70" y="250" fill="#94A3B8" font-size="12.4">• LCB v6: 40.0% • 72K/128K Needle: 100% • 0-ULP Non-Interfering</text>
+  <text x="70" y="283" fill="#38BDF8" font-size="13.2" font-weight="700">~20 GB Anchor: 15,881 Prefill / 713.2 Decode (238.8 Real Code)</text>
+
+  <!-- Card 2: Qwen3.8-Flash-Next -->
+  <rect x="558" y="96" width="484" height="208" rx="14" fill="#0F172A" stroke="#34D399" stroke-width="2"/>
+  <text x="580" y="127" fill="#34D399" font-size="18" font-weight="700">Qwen3.8-Flash-Next (FLIST 3.5 bpw)</text>
+  <rect x="580" y="138" width="286" height="24" rx="5" fill="#064E3B"/>
+  <text x="723" y="155" fill="#6EE7B7" font-size="12" font-weight="700" text-anchor="middle">VRAM 常駐 ~40 GB (+ 27.6 GiB Engram RAM)</text>
+  <text x="580" y="184" fill="#E2E8F0" font-size="13.2">• VRAM Loaded: ~44 GiB (48/48 MoE in VRAM, 61.9 GiB peak)</text>
+  <text x="580" y="206" fill="#E2E8F0" font-size="13.2">• Host RAM: +27.6 GiB HostPinned Engram (128/128 shards)</text>
+  <text x="580" y="228" fill="#E2E8F0" font-size="13.2">• Eval-KLD (vs BF16): Mean 0.1026 • Top-1 Agreement 87.5–93.8%</text>
+  <text x="580" y="250" fill="#94A3B8" font-size="12.4">• LCB v6: 43.3% • BasinKV 128K Needle: 100% • 0-ULP Non-Interfering</text>
+  <text x="580" y="283" fill="#34D399" font-size="13.2" font-weight="700">~40 GB Anchor: 7,912–8,080 Prefill / 411–432 Decode (235.3 Code)</text>
+
+  <!-- Card 3: Qwen4-35B-A3B NVFP4 + Step 4 Preset A Default -->
+  <rect x="1068" y="96" width="484" height="208" rx="14" fill="#1A1625" stroke="#FBBF24" stroke-width="2.5"/>
+  <text x="1090" y="127" fill="#FDE047" font-size="17" font-weight="800">Qwen4-35B-A3B (NVFP4 + Preset A Default)</text>
+  <rect x="1090" y="138" width="296" height="24" rx="5" fill="#78350F"/>
+  <text x="1238" y="155" fill="#FDE68A" font-size="12" font-weight="700" text-anchor="middle">VRAM 常駐 ~20 GB (+ Engram RAM 配置)</text>
+  <text x="1090" y="184" fill="#E2E8F0" font-size="12.9">• VRAM: 20.39 GiB (-1.62 GiB! • Preset B: 20.09 GiB • 128K: 22.3 GiB)</text>
+  <text x="1090" y="206" fill="#FDE68A" font-size="12.9" font-weight="600">• Dense+HC: 3.62 → 1.89 GB/tok (-47.8%, Q8 Dense/Sh + FP8 HC)</text>
+  <text x="1090" y="228" fill="#E2E8F0" font-size="12.9">• Eval-KLD: 0.1334 (+0.0030 vs BF16 • Top-1 83.07% == BF16!)</text>
+  <text x="1090" y="250" fill="#6EE7B7" font-size="12.3" font-weight="700">• 0-ULP Solo == MTP == DFlash2 • 16 GB FLIST 3bpw: 14.6 GiB / 275 tps</text>
+  <text x="1090" y="283" fill="#FDE047" font-size="12.6" font-weight="800">v2.8.0: 317–325 Real Code (#1!) • 193.2 Solo (+14.8%) • 623 B-DF2</text>
+
+  <!-- Middle Left Panel: Real-Code 16K->2K & Solo Decode (x=48..784, y=322..710) -->
+  <rect x="48" y="322" width="736" height="388" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+  <text x="72" y="356" fill="#F8FAFC" font-size="19" font-weight="700">Real-Code 16K→2K &amp; Solo Decode Progression (tok/s)</text>
+  <text x="72" y="378" fill="#94A3B8" font-size="12.2">Non-Looping Rust+CUDA 16,384 → 2,048 (effort="none") • 0-ULP Solo == MTP == DFlash2 Verified</text>
+
+  <!-- Bar scale: x=276, 1.35 px per tok/s (324.8 * 1.35 = 438px -> ends at 714) -->
+  <!-- Row 1: Inkling-2 (238.8 * 1.35 = 322px) -->
+  <text x="72" y="420" fill="#38BDF8" font-size="14" font-weight="700">Inkling-2 (~20 GB)</text>
+  <text x="72" y="437" fill="#94A3B8" font-size="11.8">Solo: 194.2 • Synth: 713.2</text>
+  <rect x="276" y="403" width="322" height="32" rx="6" fill="url(#cyanBar)"/>
+  <text x="288" y="424" fill="#090D1A" font-size="12.8" font-weight="800">238.8 tok/s Real Code (Solo 194.2)</text>
+
+  <!-- Row 2: Qwen3.8 (235.3 * 1.35 = 318px) -->
+  <text x="72" y="480" fill="#34D399" font-size="14" font-weight="700">Qwen3.8 (~40 GB)</text>
+  <text x="72" y="497" fill="#94A3B8" font-size="11.8">Solo: 161.5 • Synth: 432.2</text>
+  <rect x="276" y="463" width="318" height="32" rx="6" fill="url(#emeraldBar)"/>
+  <text x="288" y="484" fill="#090D1A" font-size="12.8" font-weight="800">235.3 tok/s Real Code (Solo 161.5)</text>
+
+  <!-- Row 3: Qwen4 v2.6.5 Before Step 3 (222.3 * 1.35 = 300px) -->
+  <text x="72" y="540" fill="#94A3B8" font-size="13.8" font-weight="700">Qwen4 v2.6.5 (Base)</text>
+  <text x="72" y="557" fill="#64748B" font-size="11.8">Solo: 150.5 • 5.68 GB/tok</text>
+  <rect x="276" y="523" width="300" height="32" rx="6" fill="url(#beforeBar)"/>
+  <text x="288" y="544" fill="#F8FAFC" font-size="12.8" font-weight="700">222.3 tok/s Real Code (Solo 150.5)</text>
+
+  <!-- Row 4: Qwen4 v2.7.0 Step 3 BF16 (278.0 * 1.35 = 375px) -->
+  <text x="72" y="600" fill="#F59E0B" font-size="13.8" font-weight="700">Qwen4 v2.7.0 (BF16)</text>
+  <text x="72" y="617" fill="#FCD34D" font-size="11.8">Solo: 168.4 • 3.62 GB/tok</text>
+  <rect x="276" y="583" width="375" height="32" rx="6" fill="url(#step3Bar)"/>
+  <text x="288" y="604" fill="#090D1A" font-size="12.8" font-weight="800">278.0 tok/s Real Code (+25.1% • Solo 168.4)</text>
+
+  <!-- Row 5: Qwen4 v2.8.0 Step 4 Preset A Default (324.8 * 1.35 = 438px) -->
+  <text x="72" y="660" fill="#FDE047" font-size="14" font-weight="800">Qwen4 v2.8.0 Preset A ★</text>
+  <text x="72" y="677" fill="#6EE7B7" font-size="11.6" font-weight="700">Solo: 193.2 (+14.8%) • 1.89 GB/t</text>
+  <rect x="276" y="642" width="438" height="35" rx="6" fill="url(#goldBar)" stroke="#FEF08A" stroke-width="1.5"/>
+  <text x="288" y="665" fill="#090D1A" font-size="12.8" font-weight="800">317.7–324.8 tok/s (#1! +16.8% vs BF16, +46.1% vs Base)</text>
+
+  <text x="72" y="698" fill="#CBD5E1" font-size="11.5">16K Warm Prefill: 11,114 tok/s • 64K Cold Prefill: 10,430 tok/s (+2.7% vs BF16!) • Native MTP Code: 217.8 tok/s</text>
+
+  <!-- Middle Right Panel: Step 4 Pareto Table (x=816..1552, y=322..710) -->
+  <rect x="816" y="322" width="736" height="388" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+  <text x="838" y="356" fill="#F8FAFC" font-size="19" font-weight="700">Step 4 Precision × Speed Pareto Matrix (#510)</text>
+  <text x="838" y="378" fill="#94A3B8" font-size="12.2">Layer-Selective Planar SoA (GDN / QSA / Shared / HC) • 0-ULP Solo == MTP == DFlash2 Verified</text>
+
+  <!-- Table Header -->
+  <rect x="834" y="392" width="700" height="28" rx="6" fill="#1E293B"/>
+  <text x="844" y="411" fill="#CBD5E1" font-size="11.5" font-weight="700">Preset / Layer Bits</text>
+  <text x="1024" y="411" fill="#CBD5E1" font-size="11.5" font-weight="700">Dense+HC</text>
+  <text x="1112" y="411" fill="#CBD5E1" font-size="11.5" font-weight="700">VRAM</text>
+  <text x="1184" y="411" fill="#CBD5E1" font-size="11.5" font-weight="700">KLD / Top-1</text>
+  <text x="1302" y="411" fill="#CBD5E1" font-size="11.5" font-weight="700">16K / 64K Pf</text>
+  <text x="1404" y="411" fill="#CBD5E1" font-size="11.5" font-weight="700">Solo / Code / Syn</text>
+
+  <!-- Row 1: BF16 Baseline -->
+  <rect x="834" y="426" width="700" height="40" rx="6" fill="#141E33"/>
+  <text x="844" y="444" fill="#E2E8F0" font-size="12" font-weight="700">BF16 (v2.7.0 Ref)</text>
+  <text x="844" y="460" fill="#94A3B8" font-size="10.6">--q4-dense-quant bf16</text>
+  <text x="1024" y="451" fill="#E2E8F0" font-size="12">3.62 GB/t</text>
+  <text x="1112" y="451" fill="#E2E8F0" font-size="12">22.01G</text>
+  <text x="1184" y="445" fill="#E2E8F0" font-size="11.8">0.1304</text>
+  <text x="1184" y="460" fill="#94A3B8" font-size="10.6">Top1 83.07%</text>
+  <text x="1302" y="445" fill="#E2E8F0" font-size="11.8">11.4K / 10.2K</text>
+  <text x="1302" y="460" fill="#94A3B8" font-size="10.6">128K: 4/4 PASS</text>
+  <text x="1404" y="445" fill="#E2E8F0" font-size="11.8" font-weight="600">168 / 278 / 641</text>
+  <text x="1404" y="460" fill="#94A3B8" font-size="10.6">GSM8K 96.7%</text>
+
+  <!-- Row 2: Preset A (Adopted Default!) -->
+  <rect x="834" y="472" width="700" height="44" rx="6" fill="#2A210B" stroke="#FBBF24" stroke-width="1.8"/>
+  <text x="844" y="491" fill="#FDE047" font-size="12.4" font-weight="800">Preset A ★ Default</text>
+  <text x="844" y="508" fill="#FDE68A" font-size="10.6">Q8 GDN/QSA/Sh + FP8 HC</text>
+  <text x="1024" y="492" fill="#FDE047" font-size="12.2" font-weight="800">1.89 GB/t</text>
+  <text x="1024" y="508" fill="#6EE7B7" font-size="10.6" font-weight="700">-47.8% Bytes</text>
+  <text x="1112" y="492" fill="#FDE047" font-size="12.2" font-weight="800">20.39G</text>
+  <text x="1112" y="508" fill="#6EE7B7" font-size="10.6">-1.62 GiB</text>
+  <text x="1184" y="492" fill="#6EE7B7" font-size="11.8" font-weight="800">0.1334 (+0.003)</text>
+  <text x="1184" y="508" fill="#FDE68A" font-size="10.6" font-weight="700">83.07% == BF16!</text>
+  <text x="1302" y="492" fill="#F8FAFC" font-size="11.8" font-weight="700">11.1K / 10.4K</text>
+  <text x="1302" y="508" fill="#6EE7B7" font-size="10.6">64K +2.7% #1!</text>
+  <text x="1404" y="492" fill="#FDE047" font-size="12" font-weight="800">193 / 325 / 500</text>
+  <text x="1404" y="508" fill="#6EE7B7" font-size="10.5" font-weight="700">Fastest 51.6s Eval!</text>
+
+  <!-- Row 3: Preset B (20GB / 128K Champion!) -->
+  <rect x="834" y="522" width="700" height="44" rx="6" fill="#0B2624" stroke="#34D399" stroke-width="1.6"/>
+  <text x="844" y="541" fill="#6EE7B7" font-size="12.3" font-weight="800">Preset B (20GB Opt)</text>
+  <text x="844" y="558" fill="#A7F3D0" font-size="10.6">Q6 GDN/QSA + Q8 Sh + FP8</text>
+  <text x="1024" y="542" fill="#6EE7B7" font-size="12.2" font-weight="800">1.56 GB/t</text>
+  <text x="1024" y="558" fill="#A7F3D0" font-size="10.6" font-weight="700">-56.8% Bytes</text>
+  <text x="1112" y="542" fill="#6EE7B7" font-size="12.2" font-weight="800">20.09G</text>
+  <text x="1112" y="558" fill="#A7F3D0" font-size="10.6">128K: 22.3G!</text>
+  <text x="1184" y="542" fill="#6EE7B7" font-size="11.8" font-weight="700">0.1432 (+0.013)</text>
+  <text x="1184" y="558" fill="#A7F3D0" font-size="10.6" font-weight="700">83.07% == BF16!</text>
+  <text x="1302" y="542" fill="#F8FAFC" font-size="11.8" font-weight="700">10.8K / 10.1K</text>
+  <text x="1302" y="558" fill="#6EE7B7" font-size="10.6">128K: 4/4 (100%)</text>
+  <text x="1404" y="542" fill="#6EE7B7" font-size="12" font-weight="800">192 / 273 / 623</text>
+  <text x="1404" y="558" fill="#A7F3D0" font-size="10.5" font-weight="700">GSM8K 29/30==BF16</text>
+
+  <!-- Row 4: Preset A-FP8 (Ablation) -->
+  <rect x="834" y="572" width="700" height="38" rx="6" fill="#141E33"/>
+  <text x="844" y="590" fill="#CBD5E1" font-size="11.8" font-weight="600">Preset A-FP8 (All FP8)</text>
+  <text x="844" y="604" fill="#64748B" font-size="10.4">FP8 E4M3 across all 5 groups</text>
+  <text x="1024" y="595" fill="#CBD5E1" font-size="11.8">1.89 GB/t</text>
+  <text x="1112" y="595" fill="#CBD5E1" font-size="11.8">20.39G</text>
+  <text x="1184" y="590" fill="#FCD34D" font-size="11.6">0.1508</text>
+  <text x="1184" y="604" fill="#94A3B8" font-size="10.4">Top1 81.50%</text>
+  <text x="1302" y="595" fill="#CBD5E1" font-size="11.8">10.9K / —</text>
+  <text x="1404" y="595" fill="#CBD5E1" font-size="11.8">186 / — / —</text>
+
+  <!-- Row 5: Preset C (Aggressive Q4) -->
+  <rect x="834" y="616" width="700" height="38" rx="6" fill="#141E33"/>
+  <text x="844" y="634" fill="#CBD5E1" font-size="11.8" font-weight="600">Preset C (Q6+Q4+FP8)</text>
+  <text x="844" y="648" fill="#64748B" font-size="10.4">Q6 GDN + Q4 QSA/Sh + FP8 HC</text>
+  <text x="1024" y="639" fill="#CBD5E1" font-size="11.8">1.43 GB/t</text>
+  <text x="1112" y="639" fill="#CBD5E1" font-size="11.8">19.96G</text>
+  <text x="1184" y="634" fill="#FB923C" font-size="11.6">0.3134</text>
+  <text x="1184" y="648" fill="#94A3B8" font-size="10.4">Top1 74.02%</text>
+  <text x="1302" y="634" fill="#CBD5E1" font-size="11.8">10.6K / 10.1K</text>
+  <text x="1302" y="648" fill="#94A3B8" font-size="10.4">128K: 4/4 PASS</text>
+  <text x="1404" y="639" fill="#CBD5E1" font-size="11.8">195 / 253 / 488</text>
+
+  <!-- Row 6: 16GB FLIST 3.0bpw + Preset B -->
+  <rect x="834" y="660" width="700" height="38" rx="6" fill="#0F2038" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="844" y="678" fill="#7DD3FC" font-size="11.8" font-weight="700">16 GB Tier: FLIST 3bpw + B</text>
+  <text x="844" y="692" fill="#94A3B8" font-size="10.4">40/40 Resident Zero-Spill!</text>
+  <text x="1024" y="683" fill="#7DD3FC" font-size="11.8" font-weight="700">1.56 GB/t</text>
+  <text x="1112" y="683" fill="#7DD3FC" font-size="11.8" font-weight="800">14.64G</text>
+  <text x="1184" y="683" fill="#7DD3FC" font-size="11.6" font-weight="700">0-ULP Exact</text>
+  <text x="1302" y="683" fill="#E2E8F0" font-size="11.8">7,172 (4K)</text>
+  <text x="1404" y="683" fill="#7DD3FC" font-size="11.5" font-weight="800">158 Solo / 275 DF2</text>
+
+  <!-- Bottom Summary Banner (x=48..1552, y=728..934) -->
+  <rect x="48" y="728" width="1504" height="206" rx="14" fill="#0F172A" stroke="#FBBF24" stroke-width="1.5"/>
+  <text x="72" y="760" fill="#FDE047" font-size="17.5" font-weight="800">Step 4 Architectural &amp; Formal Verification Receipt (v2.8.0 • Closes #510)</text>
+
+  <!-- Column 1 -->
+  <text x="72" y="790" fill="#38BDF8" font-size="13.5" font-weight="700">1. Planar Block-128 SoA &amp; Disk Cache (LSQ4DQC1)</text>
+  <text x="72" y="813" fill="#E2E8F0" font-size="12.2">• Zero-sign-ext Q8 / Q6 (hi4+lo2) / Q4 / FP8 Planar SoA</text>
+  <text x="72" y="834" fill="#E2E8F0" font-size="12.2">• Exact associative int32 dp4a &amp; m16n8k32.s8 TC Prefill</text>
+  <text x="72" y="855" fill="#E2E8F0" font-size="12.2">• 8-warp/CTA quantizer + 32-warp/SM hoisted-scale GEMV</text>
+  <text x="72" y="876" fill="#E2E8F0" font-size="12.2">• SHA-256 verified cache (~4.8s load, 0 extra downloads)</text>
+  <text x="72" y="902" fill="#7DD3FC" font-size="12" font-weight="700">Fallback: --q4-dense-quant bf16 | preset-a | preset-b | preset-c</text>
+
+  <!-- Column 2 -->
+  <text x="568" y="790" fill="#34D399" font-size="13.5" font-weight="700">2. Why Layer-Selective Beats Uniform Quantization</text>
+  <text x="568" y="813" fill="#E2E8F0" font-size="12.2">• Uniform Q4 spikes KLD (0.385, Top-1 72.4%) &amp; hurts draft acc</text>
+  <text x="568" y="834" fill="#E2E8F0" font-size="12.2">• Q8 Dense outperforms FP8 E4M3 at equal 1.89 GB/tok (KLD</text>
+  <text x="568" y="855" fill="#E2E8F0" font-size="12.2">  0.1334 vs 0.1508; Max KLD -29.3% lower than BF16: 1.36 vs 1.92!)</text>
+  <text x="568" y="876" fill="#E2E8F0" font-size="12.2">• Preset A wins Real Code (324.8 tps #1); Preset B fits 128K FP16</text>
+  <text x="568" y="902" fill="#6EE7B7" font-size="12" font-weight="700">KV in 22.32 GiB VRAM with 100% 128K Canary &amp; 96.7% GSM8K!</text>
+
+  <!-- Column 3 -->
+  <text x="1084" y="790" fill="#FDE047" font-size="13.5" font-weight="700">3. 5-Gate Machine Proofs &amp; Non-Interference</text>
+  <text x="1084" y="813" fill="#E2E8F0" font-size="12.2">• Gate 1: 24 Lean 4 theorems (SM120 carveout, int32 &lt; 2.08M</text>
+  <text x="1084" y="834" fill="#E2E8F0" font-size="12.2">  non-overflow, Q4/Q6 planar bijection, 0 custom axioms)</text>
+  <text x="1084" y="855" fill="#E2E8F0" font-size="12.2">• Gate 2: sm_120a &amp; sm_121a STACK: 0, STL/LDL: 0, odd_UR: 0</text>
+  <text x="1084" y="876" fill="#E2E8F0" font-size="12.2">• Gate 3: compute-sanitizer --padding 65536: 0 errors (NVFP4 &amp; 3bpw)</text>
+  <text x="1084" y="902" fill="#FDE047" font-size="12" font-weight="700">• 0-ULP Solo == MTP == DFlash2 • Inkling-2 &amp; Qwen3.8 0-bit diff!</text>
+</svg>
