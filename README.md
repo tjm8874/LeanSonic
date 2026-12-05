@@ -135,15 +135,15 @@ leansonic dump-config --config leansonic.json
 
 ## Latest Releases (Top 5)
 
-Full `71`-release engineering archive (`v0.1.0` – `v2.9.1`): **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full `72`-release engineering archive (`v0.1.0` – `v2.9.2`): **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
+| **`v2.9.2`** | `2026-12-05` | **`Qwen4-35B-A3B` Short-Chunk (`m = 2..31`) `BlockQuant` Prefill Tail Fix & Fail-Closed Guard**: Pre-quantizes `x` into `(pf.flist_xq, pf.flist_xsc)` before `gemv_bq_launch` on `m in 2..=31` prefill tails (`Preset A`/`B`), adds `check_gemv_bq_prequant_invariant` + unit test, and verifies `memcheck --padding 65536` `0 errors` (`0-ULP` identical on `m == 1` & `m >= 32`) | [EN](./docs/releases/v2.9.2_report.md) / [JA](./docs/releases/v2.9.2_report.ja.md) |
 | **`v2.9.1`** | `2026-12-05` | **External DX, CI Sync & Hygiene Audit (`#515`)**: GitHub Releases `0`-404 link/image rewriter ([`tools/render_release_notes.py`](./tools/render_release_notes.py), `22/22` live URLs `HTTP 200`), CI enforcement of all `8` Lean SSOT outputs + `06_dense_hc_quant.cuh` / `dense_quant.rs` kernel map, `README` diet (`62–64 KiB → < 20 KiB`, `<= 30 KiB` gate) + [`INDEX.md`](./docs/releases/INDEX.md), and `> 500 KiB` binary bloat guard (`0%` runtime diff) | [EN](./docs/releases/v2.9.1_report.md) / [JA](./docs/releases/v2.9.1_report.ja.md) |
 | **`v2.9.0`** | `2026-12-05` | **`Qwen4-35B-A3B` Step 5 Roofline Acceleration (`#516`)**: Native SM120a 2-term `mxf4nvf4.block_scale` Prefill MoE (`0 B` extra VRAM, `Top-1 = 85.04%`) → **`13,708.6 / 14,301.7 tok/s` `16K` Cold/Warm (`+34.6%`)** & **`13,101.1 tok/s` `64K`**; fused `multi4` GEMV + CUDA-graphed `DFlash2` + `Zero-SSM-Copy` `rollback_graphs` hit **`#1` on ALL 3 `16K→2K` Decode metrics** (**`207.3` Solo**, **`349.4–353.3` Real Code**, **`797.3–809.6 tok/s` Peak**, `100% 0-ULP`) | [EN](./docs/releases/v2.9.0_report.md) / [JA](./docs/releases/v2.9.0_report.ja.md) |
 | **`v2.8.1`** | `2026-12-05` | **Agent Prose Diet (`SKILL.md` `-66.5%`), Public Hygiene CI & 1-Command Gate Runner (`#511`)**: Automated privacy/Trojan-bidi/artifact scan in [`tools/check_hygiene.py`](./tools/check_hygiene.py), unified [`./tools/check_all_gates.sh`](./tools/check_all_gates.sh), and `SKILL.md <= 3.5 KiB` context-rot budget | [EN](./docs/releases/v2.8.1_report.md) / [JA](./docs/releases/v2.8.1_report.ja.md) |
-| **`v2.8.0`** | `2026-12-05` | **`Qwen4-35B-A3B` Layer-Selective Planar Block-128 Self-Quantization (`Step 4`, `#510`)**: Zero-download `LSQ4DQC1` cached `FP8/Q8/Q6/Q4` (`Preset A` `-47.8%` dense bytes, `20.39 GiB` VRAM; `Preset B` `20.09 GiB`, `GSM8K 29/30 == BF16`, `16 GB` FLIST `14.64 GiB` zero-spill) | [EN](./docs/releases/v2.8.0_report.md) / [JA](./docs/releases/v2.8.0_report.ja.md) |
-| **`v2.7.0`** | `2026-12-05` | **`Qwen4-35B-A3B` Lossless `0-ULP` Nsys Optimization Loop (`Step 3`, `#506`)**: `128×128` XOR-swizzled TC GEMMs, `0-ULP` Certified NVFP4 Proxy LM-Head (`1.02 → 0.16 GB/tok`), fused Verify HC `up+mix4`, and `0-SMEM` `128 KiB`-L1 NVFP4 MoE | [EN](./docs/releases/v2.7.0_report.md) / [JA](./docs/releases/v2.7.0_report.ja.md) |
+| **`v2.8.0`** | `2026-12-05` | **`Qwen4-35B-A3B` Layer-Selective Planar Block-128 Self-Quantization (`Step 4`, `#510`)**: Zero-download `LSQ4DQC1` cached `FP8/Q8/Q6/Q4` (`Preset A` `-47.8%` dense bytes, `20.39 GiB` VRAM; `Preset B` `20.09 GiB`, `GSM8K 29/30 == BF16`, `16 GB` FLIST `14.64 GiB` zero-spill) | [EN](./docs/releases/v2.8.0_report.md) / [JA](./docs/releases/v2.8.0_report.md) |
 
 ---
 

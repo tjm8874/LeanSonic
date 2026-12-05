@@ -1126,6 +1126,7 @@ impl Qwen4GpuEngine {
         let mut c = cols;
         let mut bb = b;
         let mut fmt = bq.fmt.as_kernel_fmt().unwrap_or(0);
+        check_gemv_bq_prequant_invariant(b, fmt, xq_pre, xsc_pre)?;
         let mut po = post_op;
         let mut args: [*mut c_void; 12] = [
             (&mut wm as *mut CUdeviceptr).cast(),
@@ -1640,4 +1641,18 @@ pub(super) fn fp8_e4m3_to_f32(b: u8) -> f32 {
     } else {
         val
     }
+}
+
+pub(crate) fn check_gemv_bq_prequant_invariant(
+    b: i32,
+    fmt: i32,
+    xq_pre: CUdeviceptr,
+    xsc_pre: CUdeviceptr,
+) -> Result<(), String> {
+    if b > 1 && fmt != 3 && (xq_pre == 0 || xsc_pre == 0) {
+        return Err(format!(
+            "gemv_bq_launch invariant violated: b={b} > 1 with fmt={fmt} requires pre-quantized xq_pre/xsc_pre"
+        ));
+    }
+    Ok(())
 }
