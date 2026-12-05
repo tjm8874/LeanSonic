@@ -1,15 +1,36 @@
-//! Public-repository hygiene & agent-prose budget CI gate (`Issue #511`).
+//! Public-repository hygiene, Lean SSOT sync, README budget & link integrity CI gate (`#511`, `#515`).
 //!
-//! Runs `tools/check_hygiene.py` (`--self-test` planted-violation negative controls + `--all`
-//! full-repository scan) automatically inside `cargo test --workspace`, and enforces the
-//! `<= 3.5 KiB` (`3,584 B`) size ceiling on `.agents/skills/leansonic_contribute/SKILL.md`
-//! so agent context bloat cannot silently regress.
+//! Because `ci/` and `.github/` belong to the Immutable Trust Core (`Gate 0`), this integration
+//! test suite wires all repository hygiene and SSOT synchronization checks directly into
+//! `cargo test --workspace` (which executes on every PR in `.github/workflows/ci_gates.yml` right
+//! after `lake exe leansonic-gen ..`):
+//! 1. `tools/check_hygiene.py` (`--self-test` including `> 500 KiB` bloat guard + `--all` scan).
+//! 2. `tools/render_release_notes.py --self-test` (relative image/doc URL rewriter for Releases).
+//! 3. `SKILL.md <= 3.5 KiB` (`3,584 B`) context-rot ceiling (`#511`).
+//! 4. `README.md <= 30 KiB` (`30,720 B`) and `README.ja.md <= 30 KiB` ceilings + zero broken
+//!    relative file/image links across `README.md`, `README.ja.md`, `docs/releases/INDEX.md`,
+//!    and `docs/releases/INDEX.ja.md` (`#515`).
+//! 5. Zero Lean 4 `@generated` drift across all 8 generated SSOT artifacts when running in CI
+//!    after `lake exe leansonic-gen ..`, plus explicit `06_dense_hc_quant.cuh` & `dense_quant.rs`
+//!    coverage in `docs/ARCHITECTURE_AND_KERNEL_MAP.md` (`#515`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SKILL_MD_MAX_BYTES: usize = 3584; // 3.5 KiB hard ceiling (#511 Gate 3)
+const README_MAX_BYTES: usize = 30 * 1024; // 30 KiB hard ceiling (#515 Gate 3)
+
+const LEAN_GENERATED_FILES: &[&str] = &[
+    "crates/leansonic-core/src/generated_spec.rs",
+    "crates/leansonic-core/src/generated_config_schema.rs",
+    "crates/leansonic-core/src/generated_feature_contracts.rs",
+    "crates/leansonic-core/src/generated_sku_portability.rs",
+    "crates/leansonic-core/src/generated_non_interference.rs",
+    "kernels/include/leansonic_verified.cuh",
+    "docs/CONFIG_REFERENCE.md",
+    "docs/ARCHITECTURE_AND_KERNEL_MAP.md",
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -21,13 +42,13 @@ fn repo_root() -> PathBuf {
 }
 
 #[test]
-fn hygiene_checker_passes_self_test_and_full_repo_scan() {
+fn hygiene_checker_and_release_renderer_pass_self_tests_and_full_scan() {
     let root = repo_root();
-    let script = root.join("tools/check_hygiene.py");
-    assert!(script.is_file(), "missing {}", script.display());
+    let hygiene = root.join("tools/check_hygiene.py");
+    assert!(hygiene.is_file(), "missing {}", hygiene.display());
 
     let self_test = Command::new("python3")
-        .arg(&script)
+        .arg(&hygiene)
         .arg("--self-test")
         .current_dir(&root)
         .output()
@@ -40,7 +61,7 @@ fn hygiene_checker_passes_self_test_and_full_repo_scan() {
     );
 
     let full_scan = Command::new("python3")
-        .arg(&script)
+        .arg(&hygiene)
         .arg("--all")
         .current_dir(&root)
         .output()
@@ -50,6 +71,21 @@ fn hygiene_checker_passes_self_test_and_full_repo_scan() {
         "check_hygiene.py --all failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&full_scan.stdout),
         String::from_utf8_lossy(&full_scan.stderr),
+    );
+
+    let renderer = root.join("tools/render_release_notes.py");
+    assert!(renderer.is_file(), "missing {}", renderer.display());
+    let ren_test = Command::new("python3")
+        .arg(&renderer)
+        .arg("--self-test")
+        .current_dir(&root)
+        .output()
+        .expect("spawn python3 tools/render_release_notes.py --self-test");
+    assert!(
+        ren_test.status.success(),
+        "render_release_notes.py --self-test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ren_test.stdout),
+        String::from_utf8_lossy(&ren_test.stderr),
     );
 }
 
@@ -66,4 +102,108 @@ fn agent_skill_md_stays_within_context_budget() {
     );
     let gates_sh = root.join("tools/check_all_gates.sh");
     assert!(gates_sh.is_file(), "missing {}", gates_sh.display());
+}
+
+fn verify_markdown_relative_links(root: &Path, md_rel_path: &str) {
+    let md_path = root.join(md_rel_path);
+    let content =
+        fs::read_to_string(&md_path).unwrap_or_else(|e| panic!("read {md_rel_path}: {e}"));
+    let base_dir = md_path.parent().expect("markdown parent dir");
+    let mut in_fence = false;
+
+    for (lineno, line) in content.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        // Scan `](...)` outside inline backticks.
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_code = false;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                in_code = !in_code;
+                i += 1;
+                continue;
+            }
+            if !in_code && i + 1 < bytes.len() && bytes[i] == b']' && bytes[i + 1] == b'(' {
+                let start = i + 2;
+                if let Some(rel_end) = line[start..].find(')') {
+                    let raw_target = line[start..start + rel_end].trim();
+                    let target = raw_target.split('#').next().unwrap_or("").trim();
+                    if !target.is_empty()
+                        && !target.starts_with("http://")
+                        && !target.starts_with("https://")
+                        && !target.starts_with("mailto:")
+                    {
+                        let resolved = base_dir.join(target);
+                        assert!(
+                            resolved.exists(),
+                            "{}:{}: broken relative link `{}` (resolved to `{}`)",
+                            md_rel_path,
+                            lineno + 1,
+                            raw_target,
+                            resolved.display()
+                        );
+                    }
+                    i = start + rel_end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+#[test]
+fn readmes_fit_30kib_budget_and_all_relative_links_resolve() {
+    let root = repo_root();
+    for rel in ["README.md", "README.ja.md"] {
+        let raw = fs::read(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(
+            raw.len() <= README_MAX_BYTES,
+            "{rel} ({} B) exceeds 30 KiB ({} B) ceiling (#515): archive older release rows in docs/releases/INDEX*.md",
+            raw.len(),
+            README_MAX_BYTES,
+        );
+    }
+    for doc in [
+        "README.md",
+        "README.ja.md",
+        "docs/releases/INDEX.md",
+        "docs/releases/INDEX.ja.md",
+    ] {
+        verify_markdown_relative_links(&root, doc);
+    }
+}
+
+#[test]
+fn lean_ssot_generated_files_synced_in_ci_and_cover_dense_quant() {
+    let root = repo_root();
+    let arch_doc = fs::read_to_string(root.join("docs/ARCHITECTURE_AND_KERNEL_MAP.md"))
+        .expect("read docs/ARCHITECTURE_AND_KERNEL_MAP.md");
+    assert!(
+        arch_doc.contains("06_dense_hc_quant.cuh") && arch_doc.contains("dense_quant.rs"),
+        "docs/ARCHITECTURE_AND_KERNEL_MAP.md must include 06_dense_hc_quant.cuh & dense_quant.rs (#515)"
+    );
+
+    if std::env::var_os("CI").is_some() && root.join(".git").exists() {
+        let diff = Command::new("git")
+            .arg("diff")
+            .arg("--exit-code")
+            .arg("--")
+            .args(LEAN_GENERATED_FILES)
+            .current_dir(&root)
+            .output()
+            .expect("git diff --exit-code on Lean generated files");
+        assert!(
+            diff.status.success(),
+            "Lean SSOT generated files drifted after `lake exe leansonic-gen ..` (#515):\n{}",
+            String::from_utf8_lossy(&diff.stdout),
+        );
+    }
 }

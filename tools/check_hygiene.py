@@ -118,10 +118,56 @@ FROZEN_HISTORICAL_PINS: frozenset[str] = frozenset(
 )
 
 
-def is_frozen_historical(rel_path: str, raw_bytes: bytes) -> bool:
+MAX_TRACKED_BINARY_BYTES = 512_000  # 500 KiB ceiling for new binaries / docs assets (#515)
+
+# Cryptographic `SHA256(f"{rel_path}:{file_sha256}")` pins for the 27 pre-v2.9.1 historical
+# `> 500 KiB` files in `docs/` so git history stays intact without `git filter-repo`, while any
+# newly added or modified `> 500 KiB` binary/asset fails closed immediately (attach large PNGs
+# or `.kld` fixtures to GitHub Release Assets instead of committing to git).
+FROZEN_LEGACY_OVERSIZED_PINS: frozenset[str] = frozenset(
+    {
+        "0a7cac47499f7a76bec9122ba804db5438c09f9f29da7b574e8e663789a20185",
+        "0ac20aeeded135c27d95c94f25ad97968bfe740ff90f279862b6d99cd38ec91b",
+        "3b4a622aa3e54d8bd6c9c298c626256b47f3e26c81594bde9ccc62dea3f1bcc2",
+        "449040257b25abe89a25136618c1419d5222765edc1e75e16d846397cf52406a",
+        "5701910b9485bc2500ac0dc25a76bee0c77fe132a10290f18d200475e6be38b3",
+        "5d98a8a7ca3cee74e28c3ba7f15dea9c5bf03f4543d1f2d583331d29e9093546",
+        "6873f8fae0cec19318d99988da6c5610ba3765f752db07a3aa2a3c0d8b2c8ff9",
+        "7c60ee2ed351a22489012ccc98af414e026fb8c718627e8e5acc9c38e8bb62a4",
+        "7cdc8e1e9dbae367598b005145582e6cda5ff6d6cfbbfa33eba4b9d1ca87ad83",
+        "7cf0b23147fddb9c57b2f4b4fd80d508793d87e0fa9b45b85f5ff30ab4455934",
+        "7eff18e106e22a78c35a2d51055deb35d193ffaf5b70b985943271fb7aa6b2d6",
+        "7fd0aa60d50296f6786177edd0a61e2dde4492fd534c27f412545978a664b2db",
+        "88f94ba657f3ced4e12bacd14421cbba58baec1a0a145c0dfe9651fc923ef775",
+        "8e5d1dba62d365cc71f035d49ebbea31c368e7b1aa7357435e279cc125df38bb",
+        "9a7e72b60fc1f7e618c0bceca8096a2de4c68ec03b322713d8cbcd97072fc9e5",
+        "aaafc8fe759713b432b1151ab03769ef9205d616b3d9f9b8e834f6b8616a0020",
+        "b0153b67725ae80f904c77805875c98b0505bc1181944d7b98cb02039fd3947a",
+        "bc6d13495c690da916d788d46a7135a667eff6123f2ae5c054eb79789f8505d4",
+        "bea55ca356cf5ab8010d5daca6bd708732f6e3f94afaf4f4c283f3bec9e86225",
+        "c04cdbf6459c8e903896610a03f7ce552eb43fca64857b85379e6ed28fadeb51",
+        "c653f7fd39bc77df933c03835cf19fde83e3705a10904fa04dd427c11a1e1439",
+        "cb939baa8c2de1d9b529cbae0f93fd1684121e8ba2e526aca6b376c342808ad2",
+        "d0e647e2cb1e26cc8118dee53dcd32dca2106b41753704e766557f0ac236424f",
+        "d42ef4def1041ad3698aa714a0101f9a0f131884de7eaa4f0e13290e44243f5b",
+        "ebc9fb88135fda200542ac1cd94cf12b53802af727663d0eec9c73827232d491",
+        "f217306e3a5a828349e1671b5e517b6d26c0e746e49d2f1a36f628b2332675cd",
+        "fe923f10c9edec73ae738c6586ebad2ddfdffa7a26ec55056dc5c6aebe170216",
+    }
+)
+
+
+def pin_for_blob(rel_path: str, raw_bytes: bytes) -> str:
     digest = hashlib.sha256(raw_bytes).hexdigest()
-    pin = hashlib.sha256(f"{rel_path}:{digest}".encode("utf-8")).hexdigest()
-    return pin in FROZEN_HISTORICAL_PINS
+    return hashlib.sha256(f"{rel_path}:{digest}".encode("utf-8")).hexdigest()
+
+
+def is_frozen_historical(rel_path: str, raw_bytes: bytes) -> bool:
+    return pin_for_blob(rel_path, raw_bytes) in FROZEN_HISTORICAL_PINS
+
+
+def is_frozen_oversized(rel_path: str, raw_bytes: bytes) -> bool:
+    return pin_for_blob(rel_path, raw_bytes) in FROZEN_LEGACY_OVERSIZED_PINS
 
 
 def inspect_blob(
@@ -139,6 +185,16 @@ def inspect_blob(
     if p.suffix.lower() in FORBIDDEN_EXTENSIONS:
         errors.append(f"{norm}: forbidden tracked artifact extension `{p.suffix}`")
         return errors
+
+    is_binary_or_docs = p.suffix.lower() in BINARY_EXTENSIONS or norm.startswith("docs/")
+    if is_binary_or_docs and len(raw_bytes) > MAX_TRACKED_BINARY_BYTES:
+        if not (allow_frozen_historical and is_frozen_oversized(norm, raw_bytes)):
+            errors.append(
+                f"{norm}: file size {len(raw_bytes)} B exceeds {MAX_TRACKED_BINARY_BYTES} B "
+                "(500 KiB) repo bloat ceiling (#515); commit lightweight SVG/JSON and attach "
+                "large PNG/JPG/KLD files to GitHub Release Assets instead"
+            )
+            return errors
 
     is_pinned = allow_frozen_historical and is_frozen_historical(norm, raw_bytes)
     if not is_pinned and RE_INTERNAL_HOST.search(norm):
@@ -208,6 +264,7 @@ def run_self_test() -> int:
         ("docs/trojan.rs", "let x = \u202e1;\n".encode("utf-8"), "Trojan bidi"),
         ("docs/glitch.md", "token \u0414 glitch\n".encode("utf-8"), "unintended script"),
         ("docs/corrupt.md", "bad \ufffd char\n".encode("utf-8"), "U+FFFD"),
+        ("docs/benchmarks/new_bloat.png", b"\x89PNG" + b"\x00" * 512_000, ">500 KiB binary bloat"),
     ]
     for path, payload, label in negatives:
         errs = inspect_blob(path, payload, allow_frozen_historical=False)
