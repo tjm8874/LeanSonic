@@ -1,4 +1,5 @@
-//! `Qwen4-35B-A3B` Safetensors Weight Loading & VramBudgetLedger Placement (`#482`, `#505`).
+//! `Qwen4-35B-A3B` Safetensors Weight Loading & VramBudgetLedger Placement (`#482`, `#505`, `#510`).
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,7 +9,18 @@ use crate::flist_quant::build_flist_gauss_i8_lut;
 use crate::safetensors::ShardedSafeTensors;
 use crate::vram_admission::VramBudgetLedger;
 
+use super::dense_quant::{
+    load_or_build_quant_cache, resolve_dense_quant_profile, BlockQuantGpu, Q4DenseQuantProfile,
+    QuantizedPlaneHost,
+};
 use super::*;
+
+/// Adopted Pareto-optimal default Dense/Shared/HC quantization profile (`#510`, `v2.8.0`):
+/// `Preset A` (`Q8_128` GDN+QSA+Shared + `FP8_128` HC: `3.617 -> 1.886 GB/tok` `-47.8%`, `-1.62 GiB` VRAM,
+/// `Mean KLD = 0.1334` [`+0.0030` vs BF16, `Top-1 = 83.07% == BF16`], `193.2 tok/s` Solo `+14.8%`,
+/// `317–325 tok/s` Real-Code 2K Decode `+17%` over BF16). Override anytime with `--q4-dense-quant bf16`
+/// (or `preset-b` / `preset-c`) or `LEANSONIC_Q4_DENSE_QUANT=bf16`.
+pub const DEFAULT_AUTO_DENSE_PROFILE: Q4DenseQuantProfile = Q4DenseQuantProfile::preset_a_q8();
 
 pub(super) fn load_bf16_vram(
     ctx: &Arc<CudaContextHandle>,
@@ -65,16 +77,42 @@ pub(super) fn load_dense(
     })
 }
 
+pub(super) fn load_dense_profiled(
+    ctx: &Arc<CudaContextHandle>,
+    st: &ShardedSafeTensors,
+    name: &str,
+    use_q8_row: bool,
+    bq_cache: &BTreeMap<String, QuantizedPlaneHost>,
+) -> Result<DenseWeight, String> {
+    if let Some(q) = bq_cache.get(name) {
+        return Ok(DenseWeight::BlockQuant(BlockQuantGpu::from_host(ctx, q)?));
+    }
+    load_dense(ctx, st, name, use_q8_row)
+}
+
 pub(super) fn load_hc(
     ctx: &Arc<CudaContextHandle>,
     st: &ShardedSafeTensors,
     prefix: &str,
     with_inj: bool,
+    bq_cache: &BTreeMap<String, QuantizedPlaneHost>,
 ) -> Result<HyperConnGpu, String> {
     Ok(HyperConnGpu {
         hc_norm: load_bf16_vram(ctx, st, &format!("{prefix}.hc_norm.weight"))?,
-        mix_down: load_bf16_vram(ctx, st, &format!("{prefix}.input_mix_weight_down.weight"))?,
-        mix_up: load_bf16_vram(ctx, st, &format!("{prefix}.input_mix_weight_up.weight"))?,
+        mix_down: load_dense_profiled(
+            ctx,
+            st,
+            &format!("{prefix}.input_mix_weight_down.weight"),
+            false,
+            bq_cache,
+        )?,
+        mix_up: load_dense_profiled(
+            ctx,
+            st,
+            &format!("{prefix}.input_mix_weight_up.weight"),
+            false,
+            bq_cache,
+        )?,
         block_inj: if with_inj {
             Some(load_bf16_vram(
                 ctx,
@@ -138,9 +176,17 @@ impl Qwen4GpuEngine {
         // Auto-enable Q8 dense weights (`-2.14 GiB` VRAM, 2x faster INT8 dp4a/TC dense!) on 16 GB GPUs
         // AND for the `3.0 bpw` FLIST tier (`11.6 GiB` MoE + `2.35 GiB` Q8 dense = `13.95 GiB` base VRAM).
         let (_, total_vram_start) = ctx.mem_info()?;
+        let dense_quant_profile = match force_q8_dense {
+            Some(_) => Q4DenseQuantProfile::bf16(),
+            None => resolve_dense_quant_profile(DEFAULT_AUTO_DENSE_PROFILE)?,
+        };
         let use_q8_dense = force_q8_dense.unwrap_or(
             is_flist && (is_flist_3bpw || total_vram_start <= 20 * (1024 * 1024 * 1024)),
         );
+        let t_quant = Instant::now();
+        let (bq_cache, bq_cache_hit) =
+            load_or_build_quant_cache(dir, &sharded, dense_quant_profile, Q4_LAYERS)?;
+        let quant_secs = t_quant.elapsed().as_secs_f64();
 
         // Place embed_tokens (~970 MiB) in HostPinned to preserve VRAM for KV & MoE.
         let embed_tv = sharded
@@ -153,6 +199,7 @@ impl Qwen4GpuEngine {
             &sharded,
             "model.language_model.hyper_connection_mixer",
             false,
+            &bq_cache,
         )?;
         let lm_head = load_dense(&ctx, &sharded, "lm_head.weight", use_q8_dense)?;
 
@@ -232,12 +279,14 @@ impl Qwen4GpuEngine {
                 &sharded,
                 &format!("{lp}.attn_hyper_connection"),
                 true,
+                &bq_cache,
             )?);
             mlp_hcs.push(load_hc(
                 &ctx,
                 &sharded,
                 &format!("{lp}.mlp_hyper_connection"),
                 true,
+                &bq_cache,
             )?);
 
             if l == 1 {
@@ -314,17 +363,19 @@ impl Qwen4GpuEngine {
             if l % 4 != 3 {
                 let ap = format!("{lp}.linear_attn");
                 attns.push(AttnLayerGpu::Gdn {
-                    in_proj_qkv: load_dense(
+                    in_proj_qkv: load_dense_profiled(
                         &ctx,
                         &sharded,
                         &format!("{ap}.in_proj_qkv.weight"),
                         use_q8_dense,
+                        &bq_cache,
                     )?,
-                    in_proj_z: load_dense(
+                    in_proj_z: load_dense_profiled(
                         &ctx,
                         &sharded,
                         &format!("{ap}.in_proj_z.weight"),
                         use_q8_dense,
+                        &bq_cache,
                     )?,
                     in_proj_a: load_bf16_vram(&ctx, &sharded, &format!("{ap}.in_proj_a.weight"))?,
                     in_proj_b: load_bf16_vram(&ctx, &sharded, &format!("{ap}.in_proj_b.weight"))?,
@@ -332,11 +383,12 @@ impl Qwen4GpuEngine {
                     a_log: load_bf16_vram(&ctx, &sharded, &format!("{ap}.A_log"))?,
                     dt_bias: load_bf16_vram(&ctx, &sharded, &format!("{ap}.dt_bias"))?,
                     norm_w: load_bf16_vram(&ctx, &sharded, &format!("{ap}.norm.weight"))?,
-                    out_proj: load_dense(
+                    out_proj: load_dense_profiled(
                         &ctx,
                         &sharded,
                         &format!("{ap}.out_proj.weight"),
                         use_q8_dense,
+                        &bq_cache,
                     )?,
                     conv_state: DeviceBuf::alloc_zeroed(&ctx, 4 * 8192 * 4)?,
                     ssm_state: DeviceBuf::alloc_zeroed(&ctx, 32 * 128 * 128 * 4)?,
@@ -357,7 +409,13 @@ impl Qwen4GpuEngine {
                 let (index_qk_proj, idx_q_norm, idx_k_norm) =
                     if sharded.get(&idx_proj_name).is_some() {
                         (
-                            Some(load_dense(&ctx, &sharded, &idx_proj_name, use_q8_dense)?),
+                            Some(load_dense_profiled(
+                                &ctx,
+                                &sharded,
+                                &idx_proj_name,
+                                use_q8_dense,
+                                &bq_cache,
+                            )?),
                             Some(load_bf16_vram(
                                 &ctx,
                                 &sharded,
@@ -374,31 +432,35 @@ impl Qwen4GpuEngine {
                     };
                 let max_idx_blocks = (max_ctx >> 2) + 16;
                 attns.push(AttnLayerGpu::Qsa {
-                    q_proj: load_dense(
+                    q_proj: load_dense_profiled(
                         &ctx,
                         &sharded,
                         &format!("{sp}.q_proj.weight"),
                         use_q8_dense,
+                        &bq_cache,
                     )?,
-                    k_proj: load_dense(
+                    k_proj: load_dense_profiled(
                         &ctx,
                         &sharded,
                         &format!("{sp}.k_proj.weight"),
                         use_q8_dense,
+                        &bq_cache,
                     )?,
-                    v_proj: load_dense(
+                    v_proj: load_dense_profiled(
                         &ctx,
                         &sharded,
                         &format!("{sp}.v_proj.weight"),
                         use_q8_dense,
+                        &bq_cache,
                     )?,
                     q_norm: load_bf16_vram(&ctx, &sharded, &format!("{sp}.q_norm.weight"))?,
                     k_norm: load_bf16_vram(&ctx, &sharded, &format!("{sp}.k_norm.weight"))?,
-                    o_proj: load_dense(
+                    o_proj: load_dense_profiled(
                         &ctx,
                         &sharded,
                         &format!("{sp}.o_proj.weight"),
                         use_q8_dense,
+                        &bq_cache,
                     )?,
                     k_cache: DeviceBuf::alloc_zeroed(&ctx, kv_bytes)?,
                     v_cache: DeviceBuf::alloc_zeroed(&ctx, kv_bytes)?,
@@ -417,23 +479,26 @@ impl Qwen4GpuEngine {
                 &sharded,
                 &format!("{lp}.mlp.gate.weight"),
             )?);
-            sh_gs.push(load_dense(
+            sh_gs.push(load_dense_profiled(
                 &ctx,
                 &sharded,
                 &format!("{lp}.mlp.shared_expert.gate_proj.weight"),
                 use_q8_dense,
+                &bq_cache,
             )?);
-            sh_us.push(load_dense(
+            sh_us.push(load_dense_profiled(
                 &ctx,
                 &sharded,
                 &format!("{lp}.mlp.shared_expert.up_proj.weight"),
                 use_q8_dense,
+                &bq_cache,
             )?);
-            sh_ds.push(load_dense(
+            sh_ds.push(load_dense_profiled(
                 &ctx,
                 &sharded,
                 &format!("{lp}.mlp.shared_expert.down_proj.weight"),
                 use_q8_dense,
+                &bq_cache,
             )?);
             sh_gates.push(load_bf16_vram(
                 &ctx,
@@ -700,9 +765,13 @@ impl Qwen4GpuEngine {
             "BF16-Ref"
         };
         eprintln!(
-            "[Qwen4GpuEngine] Loaded {} (mode={}, kv={}, max_ctx={}, zero_norm={}) on {} in {:.2}s | VRAM {:.2}/{:.2} GiB | MoE: {}/40 VRAM + {}/40 HostPinned",
+            "[Qwen4GpuEngine] Loaded {} (mode={}, dense_hc={} [{:.3} GB/tok, cache_hit={}, {:.2}s], kv={}, max_ctx={}, zero_norm={}) on {} in {:.2}s | VRAM {:.2}/{:.2} GiB | MoE: {}/40 VRAM + {}/40 HostPinned",
             dir.display(),
             mode_str,
+            dense_quant_profile.short_name(),
+            dense_quant_profile.dense_shared_hc_gb_per_tok(),
+            bq_cache_hit,
+            quant_secs,
             if kv_int8 { "INT8" } else { "FP16" },
             max_ctx,
             zero_centered == 1,
@@ -815,6 +884,7 @@ impl Qwen4GpuEngine {
             resident_layers,
             spilled_layers,
             is_flist,
+            dense_quant_profile,
             forbid_thinking: false,
             ple_prev1: Q4_PLE_EOS_ID,
             ple_prev2: Q4_PLE_EOS_ID,

@@ -400,6 +400,21 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                         .ok_or("missing value after --drafter")?,
                 );
             }
+            "--q4-dense-quant" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .cloned()
+                    .ok_or("missing value after --q4-dense-quant")?;
+                leansonic_core::qwen4_gpu::dense_quant::Q4DenseQuantProfile::parse_spec(
+                    if spec.eq_ignore_ascii_case("auto") {
+                        "bf16"
+                    } else {
+                        &spec
+                    },
+                )?;
+                leansonic_core::qwen4_gpu::dense_quant::set_cli_dense_quant_override(Some(spec));
+            }
             "--cpu-governor" => {
                 env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
             }
@@ -1011,6 +1026,21 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         .cloned()
                         .ok_or("missing value after --drafter")?,
                 );
+            }
+            "--q4-dense-quant" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .cloned()
+                    .ok_or("missing value after --q4-dense-quant")?;
+                leansonic_core::qwen4_gpu::dense_quant::Q4DenseQuantProfile::parse_spec(
+                    if spec.eq_ignore_ascii_case("auto") {
+                        "bf16"
+                    } else {
+                        &spec
+                    },
+                )?;
+                leansonic_core::qwen4_gpu::dense_quant::set_cli_dense_quant_override(Some(spec));
             }
             "--tap-mode" => {
                 i += 1;
@@ -2180,6 +2210,21 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                         .cloned()
                         .ok_or("missing value after --drafter")?,
                 );
+            }
+            "--q4-dense-quant" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .cloned()
+                    .ok_or("missing value after --q4-dense-quant")?;
+                leansonic_core::qwen4_gpu::dense_quant::Q4DenseQuantProfile::parse_spec(
+                    if spec.eq_ignore_ascii_case("auto") {
+                        "bf16"
+                    } else {
+                        &spec
+                    },
+                )?;
+                leansonic_core::qwen4_gpu::dense_quant::set_cli_dense_quant_override(Some(spec));
             }
             "--prompt-park-gib" => {
                 i += 1;
