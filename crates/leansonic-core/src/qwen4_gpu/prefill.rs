@@ -351,6 +351,43 @@ impl Qwen4GpuEngine {
                         256,
                         &mut args,
                     )
+                } else if m > 1
+                    && act_tag != 3
+                    && need_q <= pf.flist_xq.byte_len
+                    && need_sc <= pf.flist_xsc.byte_len
+                {
+                    if pf.x_q8_src.get() != x || pf.x_quant_fmt.get() != 0 {
+                        let mut xi = x;
+                        let mut xq = pf.flist_xq.ptr;
+                        let mut xs = pf.flist_xsc.ptr;
+                        let mut cols = k;
+                        let mut qa: [*mut c_void; 4] = [
+                            (&mut xi as *mut CUdeviceptr).cast(),
+                            (&mut xq as *mut CUdeviceptr).cast(),
+                            (&mut xs as *mut CUdeviceptr).cast(),
+                            (&mut cols as *mut i32).cast(),
+                        ];
+                        self.launch(
+                            self.fns.bq_i8_quant_act_w8,
+                            ((k as u32) / 128).div_ceil(8),
+                            m as u32,
+                            256,
+                            &mut qa,
+                        )?;
+                        pf.x_q8_src.set(x);
+                        pf.x_quant_fmt.set(0);
+                    }
+                    self.gemv_bq_launch(
+                        bq,
+                        x,
+                        pf.flist_xq.ptr,
+                        pf.flist_xsc.ptr,
+                        y,
+                        n,
+                        k,
+                        m,
+                        post_op,
+                    )
                 } else {
                     self.gemv_bq_launch(bq, x, 0, 0, y, n, k, m, post_op)
                 }

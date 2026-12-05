@@ -135,15 +135,15 @@ leansonic dump-config --config leansonic.json
 
 ## 最新リリース（直近 5 件）
 
-`v0.1.0`〜`v2.9.1` の全 `71` リリース履歴一覧：**[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+`v0.1.0`〜`v2.9.2` の全 `72` リリース履歴一覧：**[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
+| **`v2.9.2`** | `2026-12-05` | **`Qwen4-35B-A3B` 短尺・端数 Prefill チャンク（`m = 2..31`）`BlockQuant` 事前量子化修正 ＆ フェイルクローズ不変条件ガード**: `pf_gemm_dense` の `m = 2..31` フォールバック時に `(pf.flist_xq, pf.flist_xsc)` へ事前量子化し、`check_gemv_bq_prequant_invariant` ガード＋単体テストと `memcheck --padding 65536` `0 errors` を確認（`m == 1` / `m >= 32` は `0-ULP` 不変） | [JA](./docs/releases/v2.9.2_report.ja.md) / [EN](./docs/releases/v2.9.2_report.md) |
 | **`v2.9.1`** | `2026-12-05` | **外部 DX・CI 同期・リポジトリ衛生総点検（`#515`）**: GitHub Releases 画像/相対リンク 404 自動変換（[`tools/render_release_notes.py`](./tools/render_release_notes.py)、公開全 `22` URL `HTTP 200` 確認）、Lean 全 `8` 生成物差分＋`06_dense_hc_quant.cuh` / `dense_quant.rs` 地図同期の CI 強制、`README` 軽量化（`62〜64 KiB → 20 KiB 未満`、`<= 30 KiB` 上限ゲート）＋ [`INDEX.ja.md`](./docs/releases/INDEX.ja.md) 分離、新規 `> 500 KiB` バイナリ膨張ガード（推論変更 `0` 行） | [JA](./docs/releases/v2.9.1_report.ja.md) / [EN](./docs/releases/v2.9.1_report.md) |
 | **`v2.9.0`** | `2026-12-05` | **`Qwen4-35B-A3B` Step 5 理論天井加速（`#516`）**: SM120a ネイティブ 2 項 `mxf4nvf4.block_scale` Prefill MoE（追加 VRAM `0 B`・`Top-1 = 85.04%`）で **`16K` Cold/Warm `13,708.6 / 14,301.7 tok/s`（`+34.6%`）**・**`64K` `13,101.1 tok/s`**、さらに `multi4` GEMV 融合＋全 68 カーネル CUDA Graph 化 `DFlash2`＋`Zero-SSM-Copy` `rollback_graphs` で **`16K→2K` Decode 全 3 指標単独 1 位**（**`Solo` `207.3`**・**実コード `349.4〜353.3`**・**Peak `797.3〜809.6 tok/s`**、`100% 0-ULP`） | [JA](./docs/releases/v2.9.0_report.ja.md) / [EN](./docs/releases/v2.9.0_report.md) |
 | **`v2.8.1`** | `2026-12-05` | **エージェント文書ダイエット（`SKILL.md` `-66.5%`）・Public Hygiene CI ＆ 1 コマンド Gate 統合（`#511`）**: プライバシー・Trojan 双方向文字・不要バイナリ検査を [`tools/check_hygiene.py`](./tools/check_hygiene.py) で CI 自動化し、[`./tools/check_all_gates.sh`](./tools/check_all_gates.sh) と `SKILL.md <= 3.5 KiB` 上限を整備 | [JA](./docs/releases/v2.8.1_report.ja.md) / [EN](./docs/releases/v2.8.1_report.md) |
 | **`v2.8.0`** | `2026-12-05` | **`Qwen4-35B-A3B` 層別 Planar Block-128 自前量子化（`Step 4`, `#510`）**: 追加 DL 不要の `LSQ4DQC1` キャッシュ付き `FP8/Q8/Q6/Q4`（`Preset A` 非 MoE 帯域 `-47.8%`・`20.39 GiB` VRAM；`Preset B` `20.09 GiB`・`GSM8K 29/30 == BF16`・`16 GB` FLIST `14.64 GiB` ゼロスピル） | [JA](./docs/releases/v2.8.0_report.ja.md) / [EN](./docs/releases/v2.8.0_report.md) |
-| **`v2.7.0`** | `2026-12-05` | **`Qwen4-35B-A3B` ロスレス `0-ULP` Nsys 性能探求ループ（`Step 3`, `#506`）**: `128×128` XOR スウィズル TC GEMM、`0-ULP` Certified NVFP4 Proxy LM-Head（`1.02 → 0.16 GB/tok`）、Verify HC `up+mix4` 融合、`0-SMEM` `128 KiB` L1 NVFP4 MoE | [JA](./docs/releases/v2.7.0_report.ja.md) / [EN](./docs/releases/v2.7.0_report.md) |
 
 ---
 
