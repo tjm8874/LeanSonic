@@ -891,12 +891,14 @@ impl Qwen4GpuEngine {
                 let mut g = pf_sh_g;
                 let mut u = pf_sh_u;
                 let mut o = pf_sh_mid;
-                let mut asw: [*mut c_void; 3] = [
+                let mut ob_null: CUdeviceptr = 0;
+                let mut asw: [*mut c_void; 4] = [
                     (&mut g as *mut CUdeviceptr).cast(),
                     (&mut u as *mut CUdeviceptr).cast(),
                     (&mut o as *mut CUdeviceptr).cast(),
+                    (&mut ob_null as *mut CUdeviceptr).cast(),
                 ];
-                self.launch(self.fns.pf_shared_swiglu, 2, c as u32, 256, &mut asw)?;
+                self.launch(self.fns.pf_shared_swiglu, 1, c as u32, 128, &mut asw)?;
             }
             self.gemv_dense_c4(
                 &layer.shared_down_proj,

@@ -7,6 +7,51 @@ use super::*;
 
 impl Qwen4GpuEngine {
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn pf_gemm_bf16_from_xb(
+        &self,
+        w: CUdeviceptr,
+        xb: CUdeviceptr,
+        y: CUdeviceptr,
+        y_bf16: CUdeviceptr,
+        m: i32,
+        n: i32,
+        k: i32,
+        post_op: i32,
+    ) -> Result<(), String> {
+        let mut w = w;
+        let mut xb = xb;
+        let mut y = y;
+        let mut yb = y_bf16;
+        let mut m_v = m;
+        let mut n_v = n;
+        let mut k_v = k;
+        let mut po = post_op;
+        let mut args: [*mut c_void; 8] = [
+            (&mut w as *mut CUdeviceptr).cast(),
+            (&mut xb as *mut CUdeviceptr).cast(),
+            (&mut y as *mut CUdeviceptr).cast(),
+            (&mut yb as *mut CUdeviceptr).cast(),
+            (&mut m_v as *mut i32).cast(),
+            (&mut n_v as *mut i32).cast(),
+            (&mut k_v as *mut i32).cast(),
+            (&mut po as *mut i32).cast(),
+        ];
+        let gx = (n as u32) / 128;
+        let gy128 = (m as u32).div_ceil(128);
+        if m >= 96 && gx * gy128 >= 110 {
+            self.launch(self.fns.pf_bf16_gemm_tc_128x128, gx, gy128, 256, &mut args)
+        } else {
+            self.launch(
+                self.fns.pf_bf16_gemm_tc_128,
+                gx,
+                (m as u32).div_ceil(64),
+                128,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn pf_gemm_bf16_ext(
         &self,
         w: CUdeviceptr,
@@ -19,14 +64,18 @@ impl Qwen4GpuEngine {
         post_op: i32,
     ) -> Result<(), String> {
         if n <= 32 && (k & 7) == 0 && y_bf16 == 0 {
-            let xb_cached = self
-                .pf_scratch
-                .as_ref()
-                .filter(|pf| {
-                    pf.x_bf16_src.get() == x
-                        && (m as usize) * (k as usize) * 2 <= pf.x_bf16.byte_len
-                })
-                .map_or(0, |pf| pf.x_bf16.ptr);
+            // Preserve exact FP32 `x` dot product on `n == 1` (`shared_gate`) for 0-ULP parity!
+            let xb_cached = if n == 1 {
+                0
+            } else {
+                self.pf_scratch
+                    .as_ref()
+                    .filter(|pf| {
+                        pf.x_bf16_src.get() == x
+                            && (m as usize) * (k as usize) * 2 <= pf.x_bf16.byte_len
+                    })
+                    .map_or(0, |pf| pf.x_bf16.ptr)
+            };
             let mut w = w;
             let mut x = x;
             let mut xb = xb_cached;
@@ -74,30 +123,15 @@ impl Qwen4GpuEngine {
                         )?;
                         pf.x_bf16_src.set(x);
                     }
-                    let mut w = w;
-                    let mut xb = pf.x_bf16.ptr;
-                    let mut y = y;
-                    let mut yb = y_bf16;
-                    let mut m = m;
-                    let mut n = n;
-                    let mut k = k;
-                    let mut po = post_op;
-                    let mut args: [*mut c_void; 8] = [
-                        (&mut w as *mut CUdeviceptr).cast(),
-                        (&mut xb as *mut CUdeviceptr).cast(),
-                        (&mut y as *mut CUdeviceptr).cast(),
-                        (&mut yb as *mut CUdeviceptr).cast(),
-                        (&mut m as *mut i32).cast(),
-                        (&mut n as *mut i32).cast(),
-                        (&mut k as *mut i32).cast(),
-                        (&mut po as *mut i32).cast(),
-                    ];
-                    return self.launch(
-                        self.fns.pf_bf16_gemm_tc_128,
-                        (n as u32) / 128,
-                        (m as u32).div_ceil(64),
-                        128,
-                        &mut args,
+                    return self.pf_gemm_bf16_from_xb(
+                        w,
+                        pf.x_bf16.ptr,
+                        y,
+                        y_bf16,
+                        m,
+                        n,
+                        k,
+                        post_op,
                     );
                 }
             }
@@ -415,25 +449,34 @@ impl Qwen4GpuEngine {
 
             let run_pf_hc = |hc: &HyperConnGpu,
                              br_ptr: CUdeviceptr,
+                             md_ptr: CUdeviceptr,
+                             so_ptr: CUdeviceptr,
+                             sg_ptr: CUdeviceptr,
                              ij_ptr: CUdeviceptr|
              -> Result<(), String> {
                 let mut st = pf_hc;
                 let mut br = br_ptr;
+                let mut md = md_ptr;
+                let mut so = so_ptr;
+                let mut sg = sg_ptr;
                 let mut ij = ij_ptr;
                 let mut gm = hc.hc_norm.ptr;
                 let mut dst = pf_hc_norm;
                 let mut dst_b = pf_x_bf16;
                 let mut zc = self.zero_centered;
-                let mut a_norm: [*mut c_void; 7] = [
+                let mut a_norm: [*mut c_void; 10] = [
                     (&mut st as *mut CUdeviceptr).cast(),
                     (&mut br as *mut CUdeviceptr).cast(),
+                    (&mut md as *mut CUdeviceptr).cast(),
+                    (&mut so as *mut CUdeviceptr).cast(),
+                    (&mut sg as *mut CUdeviceptr).cast(),
                     (&mut ij as *mut CUdeviceptr).cast(),
                     (&mut gm as *mut CUdeviceptr).cast(),
                     (&mut dst as *mut CUdeviceptr).cast(),
                     (&mut dst_b as *mut CUdeviceptr).cast(),
                     (&mut zc as *mut i32).cast(),
                 ];
-                self.launch(self.fns.pf_hc_norm4, 4, b as u32, 256, &mut a_norm)?;
+                self.launch(self.fns.pf_hc_norm4, b as u32, 1, 256, &mut a_norm)?;
                 if let Some(pf_ref) = self.pf_scratch.as_ref() {
                     pf_ref.x_bf16_src.set(pf_hc_norm);
                 }
@@ -452,12 +495,13 @@ impl Qwen4GpuEngine {
                 } else {
                     (0, 0)
                 };
-                // `pf_attn_raw` (`[B, 4096]` f32) is dead during HC -> holds `hc_low_bf16 [B, 256]`!
+                // `pf_attn_raw` (`[B, 4096]` f32) is dead during HC -> holds `hc_low_bf16 [B, 256]` (skip unused `pf_hc_low` F32 write!)
                 let pf_hc_low_bf16 = pf_attn_raw;
+                let _ = pf_hc_low;
                 self.pf_gemm_bf16_ext(
                     hc.mix_down.ptr,
                     pf_hc_norm,
-                    pf_hc_low,
+                    0,
                     pf_hc_low_bf16,
                     b_i32,
                     Q4_HC_LOW as i32,
@@ -497,13 +541,27 @@ impl Qwen4GpuEngine {
             };
 
             let mut has_prev_branch = false;
+            let mut prev_moe_fused = false;
 
             for l in 0..Q4_LAYERS {
                 {
                     let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_Attn", l);
-                    let br_ptr = if has_prev_branch { pf_branch } else { 0 };
+                    let (br_ptr, md_ptr, so_ptr, sg_ptr) = if prev_moe_fused {
+                        (0, pf_moe_down_out, pf_sh_out, pf_sh_gate)
+                    } else if has_prev_branch {
+                        (pf_branch, 0, 0, 0)
+                    } else {
+                        (0, 0, 0, 0)
+                    };
                     let ij_ptr = if has_prev_branch { pf_hc_inj } else { 0 };
-                    run_pf_hc(&self.layers[l].attn_hc, br_ptr, ij_ptr)?;
+                    run_pf_hc(
+                        &self.layers[l].attn_hc,
+                        br_ptr,
+                        md_ptr,
+                        so_ptr,
+                        sg_ptr,
+                        ij_ptr,
+                    )?;
                     if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
                         df2.maybe_record_layer_tap(
                             l, false, pf_hc, pf_hc_norm, pf_x, src_r0, cap_rows,
@@ -612,7 +670,7 @@ impl Qwen4GpuEngine {
                 // MLP HC norm + mix (folding attention branch)
                 {
                     let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_MLP", l);
-                    run_pf_hc(&self.layers[l].mlp_hc, pf_branch, pf_hc_inj)?;
+                    run_pf_hc(&self.layers[l].mlp_hc, pf_branch, 0, 0, 0, pf_hc_inj)?;
                     if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
                         df2.maybe_record_layer_tap(
                             l, true, pf_hc, pf_hc_norm, pf_x, src_r0, cap_rows,
@@ -666,26 +724,54 @@ impl Qwen4GpuEngine {
                     Q4_D as i32,
                     0,
                 )?;
-                {
-                    let mut g = pf_sh_g;
-                    let mut u = pf_sh_u;
-                    let mut o = pf_sh_mid;
-                    let mut args: [*mut c_void; 3] = [
-                        (&mut g as *mut CUdeviceptr).cast(),
-                        (&mut u as *mut CUdeviceptr).cast(),
-                        (&mut o as *mut CUdeviceptr).cast(),
-                    ];
-                    self.launch(self.fns.pf_shared_swiglu, 2, b as u32, 256, &mut args)?;
+                match &self.layers[l].shared_down_proj {
+                    DenseWeight::Bf16(sh_dn_buf) => {
+                        // Write `sh_mid` BF16 directly into dead `pf_attn_raw`, keeping `pf_x_bf16` (`== pf_x`) intact!
+                        let mut g = pf_sh_g;
+                        let mut u = pf_sh_u;
+                        let mut o_null: CUdeviceptr = 0;
+                        let mut ob = pf_attn_raw;
+                        let mut args: [*mut c_void; 4] = [
+                            (&mut g as *mut CUdeviceptr).cast(),
+                            (&mut u as *mut CUdeviceptr).cast(),
+                            (&mut o_null as *mut CUdeviceptr).cast(),
+                            (&mut ob as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(self.fns.pf_shared_swiglu, 1, b as u32, 128, &mut args)?;
+                        self.pf_gemm_bf16_from_xb(
+                            sh_dn_buf.ptr,
+                            pf_attn_raw,
+                            pf_sh_out,
+                            0,
+                            b_i32,
+                            Q4_D as i32,
+                            Q4_MOE_FF as i32,
+                            0,
+                        )?;
+                    }
+                    sh_dn_other => {
+                        let mut g = pf_sh_g;
+                        let mut u = pf_sh_u;
+                        let mut o = pf_sh_mid;
+                        let mut ob_null: CUdeviceptr = 0;
+                        let mut args: [*mut c_void; 4] = [
+                            (&mut g as *mut CUdeviceptr).cast(),
+                            (&mut u as *mut CUdeviceptr).cast(),
+                            (&mut o as *mut CUdeviceptr).cast(),
+                            (&mut ob_null as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(self.fns.pf_shared_swiglu, 1, b as u32, 128, &mut args)?;
+                        self.pf_gemm_dense(
+                            sh_dn_other,
+                            pf_sh_mid,
+                            pf_sh_out,
+                            b_i32,
+                            Q4_D as i32,
+                            Q4_MOE_FF as i32,
+                            0,
+                        )?;
+                    }
                 }
-                self.pf_gemm_dense(
-                    &self.layers[l].shared_down_proj,
-                    pf_sh_mid,
-                    pf_sh_out,
-                    b_i32,
-                    Q4_D as i32,
-                    Q4_MOE_FF as i32,
-                    0,
-                )?;
                 self.pf_gemm_bf16(
                     self.layers[l].shared_gate.ptr,
                     pf_x,
@@ -698,6 +784,8 @@ impl Qwen4GpuEngine {
 
                 let up_tile_slots = b.div_ceil(8).clamp(16, 256) as u32;
                 let down_tile_slots = b.div_ceil(32).clamp(16, 128) as u32;
+                let nvfp4_up_slots = b.div_ceil(32).clamp(16, 110) as u32;
+                let nvfp4_down_slots = b.div_ceil(64).clamp(16, 62) as u32;
 
                 // Batched / Grouped Blackwell Tensor Core MoE (Official FP8 / NVFP4 / BF16 / FLIST-v2)
                 match &self.layers[l].moe {
@@ -824,25 +912,7 @@ impl Qwen4GpuEngine {
                                 &mut args,
                             )?;
                         }
-                        {
-                            let mut md = pf_moe_down_out;
-                            let mut so = pf_sh_out;
-                            let mut sg = pf_sh_gate;
-                            let mut bo = pf_branch;
-                            let mut args: [*mut c_void; 4] = [
-                                (&mut md as *mut CUdeviceptr).cast(),
-                                (&mut so as *mut CUdeviceptr).cast(),
-                                (&mut sg as *mut CUdeviceptr).cast(),
-                                (&mut bo as *mut CUdeviceptr).cast(),
-                            ];
-                            self.launch(
-                                self.fns.pf_moe_reduce8_shared,
-                                (Q4_D / 256) as u32,
-                                b as u32,
-                                256,
-                                &mut args,
-                            )?;
-                        }
+                        prev_moe_fused = true;
                     }
                     MoeWeightsGpu::Nvfp4 {
                         gate_up,
@@ -892,6 +962,7 @@ impl Qwen4GpuEngine {
                             }
                         }
                         {
+                            // `up_grouped` writes `mid_bf16` directly into `pf_moe_mid` (no overlap with `pf_x_bf16`!)
                             let mut gu = gate_up.dev_ptr();
                             let mut gusc = gate_up_sc.dev_ptr();
                             let mut gusc2 = gate_up_sc2.dev_ptr();
@@ -899,7 +970,7 @@ impl Qwen4GpuEngine {
                             let mut eo = pf_exp_offsets;
                             let mut et = pf_exp_tok_idx;
                             let mut es = pf_exp_slot_idx;
-                            let mut mid = pf_moe_mid;
+                            let mut mb = pf_moe_mid;
                             let mut args: [*mut c_void; 8] = [
                                 (&mut gu as *mut CUdeviceptr).cast(),
                                 (&mut gusc as *mut CUdeviceptr).cast(),
@@ -908,41 +979,21 @@ impl Qwen4GpuEngine {
                                 (&mut eo as *mut CUdeviceptr).cast(),
                                 (&mut et as *mut CUdeviceptr).cast(),
                                 (&mut es as *mut CUdeviceptr).cast(),
-                                (&mut mid as *mut CUdeviceptr).cast(),
+                                (&mut mb as *mut CUdeviceptr).cast(),
                             ];
                             self.launch(
                                 self.fns.pf_moe_nvfp4_up_grouped,
                                 (Q4_MOE_FF / 64) as u32,
-                                up_tile_slots,
+                                nvfp4_up_slots,
                                 256,
                                 &mut args,
                             )?;
                         }
                         {
-                            let mut src = pf_moe_mid;
-                            let mut dst = pf_x_bf16;
-                            let mut n_f4 = ((b * Q4_TOP_K * Q4_MOE_FF) / 4) as i32;
-                            let mut a_cv: [*mut c_void; 3] = [
-                                (&mut src as *mut CUdeviceptr).cast(),
-                                (&mut dst as *mut CUdeviceptr).cast(),
-                                (&mut n_f4 as *mut i32).cast(),
-                            ];
-                            self.launch(
-                                self.fns.pf_f32_to_bf16_vec,
-                                (n_f4 as u32).div_ceil(256),
-                                1,
-                                256,
-                                &mut a_cv,
-                            )?;
-                            if let Some(pf_ref) = self.pf_scratch.as_ref() {
-                                pf_ref.x_bf16_src.set(pf_moe_mid);
-                            }
-                        }
-                        {
                             let mut dn = down.dev_ptr();
                             let mut dnsc = down_sc.dev_ptr();
                             let mut dnsc2 = down_sc2.dev_ptr();
-                            let mut mb = pf_x_bf16;
+                            let mut mb = pf_moe_mid;
                             let mut tw = pf_top8_w;
                             let mut eo = pf_exp_offsets;
                             let mut et = pf_exp_tok_idx;
@@ -962,30 +1013,12 @@ impl Qwen4GpuEngine {
                             self.launch(
                                 self.fns.pf_moe_nvfp4_down_grouped,
                                 (Q4_D / 64) as u32,
-                                down_tile_slots,
+                                nvfp4_down_slots,
                                 256,
                                 &mut args,
                             )?;
                         }
-                        {
-                            let mut md = pf_moe_down_out;
-                            let mut so = pf_sh_out;
-                            let mut sg = pf_sh_gate;
-                            let mut bo = pf_branch;
-                            let mut args: [*mut c_void; 4] = [
-                                (&mut md as *mut CUdeviceptr).cast(),
-                                (&mut so as *mut CUdeviceptr).cast(),
-                                (&mut sg as *mut CUdeviceptr).cast(),
-                                (&mut bo as *mut CUdeviceptr).cast(),
-                            ];
-                            self.launch(
-                                self.fns.pf_moe_reduce8_shared,
-                                (Q4_D / 256) as u32,
-                                b as u32,
-                                256,
-                                &mut args,
-                            )?;
-                        }
+                        prev_moe_fused = true;
                     }
                     MoeWeightsGpu::Bf16 { gate_up, down } => {
                         {
@@ -1032,6 +1065,7 @@ impl Qwen4GpuEngine {
                                 &mut args,
                             )?;
                         }
+                        prev_moe_fused = false;
                     }
                     MoeWeightsGpu::Flist {
                         w13_codes,
@@ -1172,32 +1206,19 @@ impl Qwen4GpuEngine {
                                 &mut args,
                             )?;
                         }
-                        {
-                            let mut md = pf_moe_down_out;
-                            let mut so = pf_sh_out;
-                            let mut sg = pf_sh_gate;
-                            let mut bo = pf_branch;
-                            let mut args: [*mut c_void; 4] = [
-                                (&mut md as *mut CUdeviceptr).cast(),
-                                (&mut so as *mut CUdeviceptr).cast(),
-                                (&mut sg as *mut CUdeviceptr).cast(),
-                                (&mut bo as *mut CUdeviceptr).cast(),
-                            ];
-                            self.launch(
-                                self.fns.pf_moe_reduce8_shared,
-                                (Q4_D / 256) as u32,
-                                b as u32,
-                                256,
-                                &mut args,
-                            )?;
-                        }
+                        prev_moe_fused = true;
                     }
                 }
                 has_prev_branch = true;
             }
 
             // Final HC norm + mix (folding L39 branch)
-            run_pf_hc(&self.final_hc, pf_branch, pf_hc_inj)?;
+            let (f_br, f_md, f_so, f_sg) = if prev_moe_fused {
+                (0, pf_moe_down_out, pf_sh_out, pf_sh_gate)
+            } else {
+                (pf_branch, 0, 0, 0)
+            };
+            run_pf_hc(&self.final_hc, f_br, f_md, f_so, f_sg, pf_hc_inj)?;
             self.pos += b;
             chunk_tok_off += b;
             if let Some(df2) = &mut self.dflash2 {

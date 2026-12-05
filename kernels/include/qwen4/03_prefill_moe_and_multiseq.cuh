@@ -63,15 +63,27 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_router_top8(
     }
 }
 
-// P10. Batched Shared SwiGLU (`[B, 512]`). Grid: `(2, B)`, Block: `256`.
+// P10. 128-bit Vectorized Batched Shared SwiGLU (`[B, 512]`, + optional fused BF16 output). Grid: `(1, B)`, Block: `128`.
 extern "C" __global__ void q4_pf_shared_swiglu(
     const float* __restrict__ g,
     const float* __restrict__ u,
-    float* __restrict__ out) {
-    const int d = blockIdx.x * 256 + threadIdx.x;
+    float* __restrict__ out,
+    uint16_t* __restrict__ out_bf16) {
+    const int d4 = threadIdx.x; // 0..127 (`128 * 4 = 512` floats!)
     const int t = blockIdx.y;
-    const size_t idx = static_cast<size_t>(t) * kQ4MoeFf + d;
-    out[idx] = silu_f32(g[idx]) * u[idx];
+    const size_t idx4 = static_cast<size_t>(t) * (kQ4MoeFf >> 2) + d4;
+    const float4 gv = reinterpret_cast<const float4*>(g)[idx4];
+    const float4 uv = reinterpret_cast<const float4*>(u)[idx4];
+    const float4 yv = make_float4(
+        silu_f32(gv.x) * uv.x,
+        silu_f32(gv.y) * uv.y,
+        silu_f32(gv.z) * uv.z,
+        silu_f32(gv.w) * uv.w);
+    if (out) reinterpret_cast<float4*>(out)[idx4] = yv;
+    if (out_bf16) {
+        reinterpret_cast<uint2*>(out_bf16)[idx4] =
+            make_uint2(q4_pack_bf16x2(yv.x, yv.y), q4_pack_bf16x2(yv.z, yv.w));
+    }
 }
 
 // P11. Initialize `pf_branch[B, 2048] = sigmoid(sh_gate[t]) * sh_out[t, d]`. Grid: `(8, B)`, Block: `256`.
@@ -515,23 +527,34 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_pf_moe_fp8_down_grouped(
     }
 }
 
-// P12c. Deterministic 0-ULP Top-8 MoE reduce + Shared Expert gate (replaces non-deterministic atomicAdd).
-// Grid: `(8, B)`, Block: `256`.
+// P12c. 128-bit Vectorized Deterministic 0-ULP Top-8 MoE reduce + Shared Expert gate.
+// Grid: `(2, B)`, Block: `256` (`512` `float4` = `2048` floats/token).
 extern "C" __global__ void q4_pf_moe_reduce8_shared(
     const float* __restrict__ moe_down_out, // [B, 8, 2048]
     const float* __restrict__ sh_out,       // [B, 2048]
     const float* __restrict__ sh_gate,      // [B]
     float* __restrict__ branch_out) {       // [B, 2048]
-    const int d = blockIdx.x * 256 + threadIdx.x;
+    const int d4 = blockIdx.x * 256 + threadIdx.x; // 0..511
     const int t = blockIdx.y;
-    const size_t base = static_cast<size_t>(t) * kQ4TopK * kQ4D + d;
-    float total = 0.0f;
+    const float4* md4 = reinterpret_cast<const float4*>(moe_down_out)
+        + static_cast<size_t>(t) * kQ4TopK * (kQ4D >> 2) + d4;
+    float4 tot = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     #pragma unroll
     for (int k = 0; k < kQ4TopK; ++k) {
-        total += moe_down_out[base + static_cast<size_t>(k) * kQ4D];
+        const float4 v = md4[static_cast<size_t>(k) * (kQ4D >> 2)];
+        tot.x += v.x;
+        tot.y += v.y;
+        tot.z += v.z;
+        tot.w += v.w;
     }
-    const size_t idx = static_cast<size_t>(t) * kQ4D + d;
-    branch_out[idx] = fmaf(sigmoid_f32(sh_gate[t]), sh_out[idx], total);
+    const size_t idx4 = static_cast<size_t>(t) * (kQ4D >> 2) + d4;
+    const float sg = sigmoid_f32(sh_gate[t]);
+    const float4 sv = reinterpret_cast<const float4*>(sh_out)[idx4];
+    reinterpret_cast<float4*>(branch_out)[idx4] = make_float4(
+        fmaf(sg, sv.x, tot.x),
+        fmaf(sg, sv.y, tot.y),
+        fmaf(sg, sv.z, tot.z),
+        fmaf(sg, sv.w, tot.w));
 }
 
 // P13a. Batched BF16 MoE Up+Gate+SwiGLU. Grid: `(64, B * 8)`, Block: `256`.

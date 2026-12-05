@@ -1351,7 +1351,7 @@ __device__ __forceinline__ uint32_t f32_to_e2m1_sw(float v) {
 __device__ __forceinline__ uint2 pack_e2m1_sub16(const float (&x)[16], float inv) {
     uint32_t w0 = 0u;
     uint32_t w1 = 0u;
-#if Q4_CH_HAS_SM120_BLOCKSCALE
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         uint16_t c0, c1;
@@ -1394,7 +1394,7 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
     int nt,
     int u,
     int lane) {
-#if Q4_CH_HAS_SM120_BLOCKSCALE
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
     (void)sm_x_stage_u32; (void)sm_x_sc_stage; (void)nt; (void)u; (void)lane;
     constexpr unsigned short kId = 0;
     asm volatile(

@@ -135,7 +135,7 @@ struct Q4Kernels {
     pf_moe_router_top8: CUfunction,
     pf_shared_swiglu: CUfunction,
     pf_moe_group_sort: CUfunction,
-    pf_moe_reduce8_shared: CUfunction,
+    _pf_moe_reduce8_shared: CUfunction,
     pf_moe_fp8_up_grouped: CUfunction,
     pf_moe_fp8_down_grouped: CUfunction,
     pf_moe_bf16_up_swiglu: CUfunction,
@@ -161,6 +161,7 @@ struct Q4Kernels {
     // Phase 6 (v2.5.4) Blackwell Hardware Tensor Core Roofline Prefill kernels
     pf_f32_to_bf16_vec: CUfunction,
     pf_bf16_gemm_tc_128: CUfunction,
+    pf_bf16_gemm_tc_128x128: CUfunction,
     pf_bf16_small_n: CUfunction,
     pf_ple_conv_step2: CUfunction,
     pf_ple_conv_commit: CUfunction,
@@ -259,7 +260,7 @@ impl Q4Kernels {
             pf_moe_router_top8: load("q4_pf_moe_router_top8")?,
             pf_shared_swiglu: load("q4_pf_shared_swiglu")?,
             pf_moe_group_sort: load("q4_pf_moe_group_sort")?,
-            pf_moe_reduce8_shared: load("q4_pf_moe_reduce8_shared")?,
+            _pf_moe_reduce8_shared: load("q4_pf_moe_reduce8_shared")?,
             pf_moe_fp8_up_grouped: load("q4_pf_moe_fp8_up_grouped")?,
             pf_moe_fp8_down_grouped: load("q4_pf_moe_fp8_down_grouped")?,
             pf_moe_bf16_up_swiglu: load("q4_pf_moe_bf16_up_swiglu")?,
@@ -276,10 +277,23 @@ impl Q4Kernels {
             mtp_embed_f32: load("q4_mtp_embed_f32")?,
             moe_nvfp4_up_swiglu: load("q4_moe_nvfp4_up_swiglu")?,
             moe_nvfp4_down_reduce: load("q4_moe_nvfp4_down_reduce")?,
-            pf_moe_nvfp4_up_grouped: load("q4_pf_moe_nvfp4_up_grouped")?,
+            pf_moe_nvfp4_up_grouped: {
+                let f = load("q4_pf_moe_nvfp4_up_grouped")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
             pf_moe_nvfp4_down_grouped: load("q4_pf_moe_nvfp4_down_grouped")?,
             pf_f32_to_bf16_vec: load("q4_pf_f32_to_bf16_vec")?,
             pf_bf16_gemm_tc_128: load("q4_pf_bf16_gemm_tc_128")?,
+            pf_bf16_gemm_tc_128x128: {
+                let f = load("q4_pf_bf16_gemm_tc_128x128")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
             pf_bf16_small_n: load("q4_pf_bf16_small_n")?,
             pf_ple_conv_step2: load("q4_pf_ple_conv_step2")?,
             pf_ple_conv_commit: load("q4_pf_ple_conv_commit")?,

@@ -175,11 +175,7 @@ impl Qwen4GpuEngine {
 
     /// Auto-discovers or loads an explicit `Qwen4-35B-A3B-Dflash2` drafter (`#495` Insight A).
     pub fn load_dflash2(&mut self, explicit_path: Option<&Path>) -> Result<bool, String> {
-        if explicit_path == Some(Path::new("none"))
-            || std::env::var("LEANSONIC_DISABLE_DFLASH2")
-                .ok()
-                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
-        {
+        if explicit_path == Some(Path::new("none")) {
             return Ok(false);
         }
         if self.dflash2.is_some() {
@@ -1724,11 +1720,13 @@ impl Qwen4GpuEngine {
                         let mut zi = pf_z;
                         let mut nw = norm_w.ptr;
                         let mut ao = pf_attn_out;
-                        let mut an: [*mut c_void; 4] = [
+                        let mut aob_null: CUdeviceptr = 0;
+                        let mut an: [*mut c_void; 5] = [
                             (&mut ro as *mut CUdeviceptr).cast(),
                             (&mut zi as *mut CUdeviceptr).cast(),
                             (&mut nw as *mut CUdeviceptr).cast(),
                             (&mut ao as *mut CUdeviceptr).cast(),
+                            (&mut aob_null as *mut CUdeviceptr).cast(),
                         ];
                         self.launch(self.fns.pf_gdn_out_norm, 32, b as u32, 128, &mut an)?;
                     }
@@ -2029,12 +2027,14 @@ impl Qwen4GpuEngine {
                     let mut g = pf_sh_g;
                     let mut u = pf_sh_u;
                     let mut o = pf_sh_mid;
-                    let mut asw: [*mut c_void; 3] = [
+                    let mut ob_null: CUdeviceptr = 0;
+                    let mut asw: [*mut c_void; 4] = [
                         (&mut g as *mut CUdeviceptr).cast(),
                         (&mut u as *mut CUdeviceptr).cast(),
                         (&mut o as *mut CUdeviceptr).cast(),
+                        (&mut ob_null as *mut CUdeviceptr).cast(),
                     ];
-                    self.launch(self.fns.pf_shared_swiglu, 2, b as u32, 256, &mut asw)?;
+                    self.launch(self.fns.pf_shared_swiglu, 1, b as u32, 128, &mut asw)?;
                 }
             }
             if let Some(pf_ref) = self.pf_scratch.as_ref() {

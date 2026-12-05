@@ -438,7 +438,7 @@ fn inline_qwen4_cuda_expands_all_headers_cleanly() {
 fn q4_cert_head_exact_0ulp_forbid_and_sanitizer() {
     let ctx = Arc::new(CudaContextHandle::init(0).expect("CUDA init"));
     let fns = Q4Kernels::compile(&ctx).expect("compile Q4Kernels");
-    let fault_mode: i32 = std::env::var("LEANSONIC_Q4_CH_FAULT")
+    let fault_mode: i32 = std::env::var("LEANSONIC_CERT_HEAD_FAULT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
