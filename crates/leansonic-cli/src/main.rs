@@ -37,8 +37,8 @@ use leansonic_core::qwen38_mtp::{
 };
 use leansonic_core::qwen4_gpu::{is_qwen4_35b_dir, Qwen4GpuEngine};
 use leansonic_core::qwen_bpe::{
-    QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
-    QWEN_TOK_THINK_OPEN,
+    is_qwen_thinking_disabled_effort, QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END,
+    QWEN_TOK_THINK_CLOSE, QWEN_TOK_THINK_OPEN,
 };
 use leansonic_core::serving::{
     execute_generation_on_slot, json_escape, run_single_prompt, serve_openai_http,
@@ -193,7 +193,7 @@ impl InklingChannelDecoder {
             in_model_msg: false,
             channel: ActiveChannel::None,
             answer_complete: false,
-            forbid_thinking: effort.eq_ignore_ascii_case("none"),
+            forbid_thinking: is_qwen_thinking_disabled_effort(effort),
             thinking_violated: false,
             text_bytes: Vec::new(),
             reasoning_bytes: Vec::new(),
@@ -422,12 +422,14 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             let tok = QwenBpeTokenizer::load_from_file(&tok_path)
                 .map_err(|e| format!("load tokenizer.json from {}: {e}", tok_path.display()))?;
             let prompt_ids = tok.encode_qwen4_chat_prompt(&prompt_text, &effort);
+            let thinking_off = is_qwen_thinking_disabled_effort(&effort);
             let max_ctx = env::var("LEANSONIC_CTX")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(4096)
                 .max(prompt_ids.len() + max_tokens + 64);
             let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+            gpu.set_forbid_thinking(thinking_off);
             let spec_k = if spec_auto {
                 15usize
             } else {
@@ -447,6 +449,42 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                     let _ = gpu.load_mtp()?;
                 }
             }
+            let mut dec = QwenChannelDecoder::new(!thinking_off);
+            let mut vis_stream_cursor = 0usize;
+            let mut think_stream_cursor = 0usize;
+            let mut stdout = io::stdout();
+            let mut stderr = io::stderr();
+            let mut stream_status = Ok(());
+            let mut emit_tok = |tok_id: u32| {
+                let ch = dec.push_token_with(tok_id, tok.is_special_token(tok_id), |id| {
+                    tok.decode_token_bytes(id)
+                });
+                if !emit_json && stream_status.is_ok() {
+                    match ch {
+                        ActiveChannel::VisibleText => {
+                            stream_status = write_utf8_prefix(
+                                &mut stdout,
+                                &dec.text_bytes[vis_stream_cursor..],
+                            )
+                            .and_then(|w| {
+                                vis_stream_cursor += w;
+                                stdout.flush()
+                            });
+                        }
+                        ActiveChannel::Thinking if show_thinking => {
+                            stream_status = write_utf8_prefix(
+                                &mut stderr,
+                                &dec.reasoning_bytes[think_stream_cursor..],
+                            )
+                            .and_then(|w| {
+                                think_stream_cursor += w;
+                                stderr.flush()
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            };
             let t_pf = Instant::now();
             let mut next = gpu.forward_prefill(&prompt_ids, true)?;
             let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
@@ -461,6 +499,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                     break;
                 }
                 gen_ids.push(next);
+                emit_tok(next);
                 if gen_ids.len() >= max_tokens {
                     break;
                 }
@@ -476,6 +515,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                                 break;
                             }
                             gen_ids.push(etok);
+                            emit_tok(etok);
                             history.push(etok);
                             if gen_ids.len() >= max_tokens {
                                 next = etok;
@@ -490,23 +530,25 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                     next = gpu.forward_token(next, true)?;
                 }
             }
+            stream_status.map_err(|e| format!("write output: {e}"))?;
+            dec.finish(finish_reason == "stop");
             let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
             let tok_s = if decode_ms > 0.0 {
                 (gen_ids.len() as f64) * 1000.0 / decode_ms
             } else {
                 0.0
             };
-            let mut decoded_bytes = Vec::new();
-            for &id in &gen_ids {
-                decoded_bytes.extend_from_slice(tok.decode_token_bytes(id));
-            }
-            let decoded = String::from_utf8_lossy(&decoded_bytes).into_owned();
+            let full_text = String::from_utf8_lossy(&dec.text_bytes);
+            let full_reasoning = String::from_utf8_lossy(&dec.reasoning_bytes);
             if emit_json {
+                let uuid_kv = optional_uuid_json_kv(&gpu.ctx.device_uuid);
                 println!(
-                    "{{\"model\":\"qwen4-35b-a3b\",\"gpu\":\"{}\",\"text\":\"{}\",\"finish_reason\":\"{}\",\"prompt_tokens\":{},\"completion_tokens\":{},\"prefill_ms\":{:.2},\"decode_ms\":{:.2},\"decode_tok_s\":{:.2}}}",
+                    "{{\"model\":\"qwen4-35b-a3b\",\"gpu\":\"{}\"{uuid_kv},\"text\":\"{}\",\"reasoning_content\":\"{}\",\"finish_reason\":\"{}\",\"answer_complete\":{},\"prompt_tokens\":{},\"completion_tokens\":{},\"prefill_ms\":{:.2},\"decode_ms\":{:.2},\"decode_tok_s\":{:.2}}}",
                     json_escape(&gpu.ctx.device_name),
-                    json_escape(&decoded),
+                    json_escape(&full_text),
+                    json_escape(&full_reasoning),
                     finish_reason,
+                    dec.answer_complete,
                     prompt_ids.len(),
                     gen_ids.len(),
                     prefill_ms,
@@ -514,7 +556,13 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                     tok_s
                 );
             } else {
-                println!("{decoded}");
+                if vis_stream_cursor < dec.text_bytes.len() {
+                    print!(
+                        "{}",
+                        String::from_utf8_lossy(&dec.text_bytes[vis_stream_cursor..])
+                    );
+                }
+                println!();
             }
             return Ok(());
         }
@@ -522,6 +570,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             let tok = QwenBpeTokenizer::load_from_file(dir.join("tokenizer.json"))
                 .map_err(|e| format!("load tokenizer.json from {}: {e}", dir.display()))?;
             let prompt_ids = tok.encode_chat_prompt(&prompt_text, &effort);
+            let thinking_off = is_qwen_thinking_disabled_effort(&effort);
             let max_ctx = env::var("LEANSONIC_CTX")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -536,7 +585,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 .unwrap_or(0)
                 .min(8);
             let mut gpu = Qwen38GpuEngine::load_from_dir_for_spec(dir, max_ctx, true, spec_k > 0)?;
-            gpu.set_loop_passes_for_thinking(!effort.eq_ignore_ascii_case("none"))?;
+            gpu.set_loop_passes_for_thinking(!thinking_off)?;
             let mut mtp_opt = if spec_k > 0
                 && gpu.supports_batched_verify()
                 && Qwen38MtpDrafter::has_mtp_weights(&gpu)
@@ -546,7 +595,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 None
             };
             let refs = Qwen38MtpDrafter::target_q4_refs(&gpu);
-            let mut dec = QwenChannelDecoder::new(effort != "none");
+            let mut dec = QwenChannelDecoder::new(!thinking_off);
             let mut vis_stream_cursor = 0usize;
             let mut think_stream_cursor = 0usize;
             let mut stdout = io::stdout();
@@ -815,6 +864,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     let req = GenerationRequest {
         model,
         prompt: prompt_text,
+        messages: Vec::new(),
         max_tokens: if max_tokens == 0 {
             SERVE_DEFAULT_MAX_NEW_TOKENS
         } else {
@@ -1494,6 +1544,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn request_chat_turns(req: &GenerationRequest) -> Vec<(&str, &str)> {
+    if req.messages.is_empty() {
+        vec![("user", req.prompt.as_str())]
+    } else {
+        req.messages
+            .iter()
+            .map(|(r, c)| (r.as_str(), c.as_str()))
+            .collect()
+    }
+}
+
 struct InklingGpuServingBackend {
     gpu: Mutex<Inkling2GpuEngine>,
     tok: TiktokenBpe,
@@ -1521,11 +1582,16 @@ impl ServingBackend for InklingGpuServingBackend {
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
-        let effort = req
-            .reasoning_effort
-            .as_deref()
-            .unwrap_or(&self.default_effort);
-        let prompt_ids = self.tok.format_inkling2_chat(&req.prompt, effort);
+        let effort = if req.thinking_disabled() {
+            "off"
+        } else {
+            req.reasoning_effort
+                .as_deref()
+                .unwrap_or(&self.default_effort)
+        };
+        let prompt_ids = self
+            .tok
+            .encode_inkling2_chat_turns(&request_chat_turns(req), effort);
         let max_new = req.max_tokens.clamp(1, 8192);
 
         let mut gpu = self
@@ -1632,11 +1698,17 @@ impl ServingBackend for QwenGpuServingBackend {
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
-        let effort = req
-            .reasoning_effort
-            .as_deref()
-            .unwrap_or(&self.default_effort);
-        let prompt_ids = self.tok.encode_chat_prompt(&req.prompt, effort);
+        let effort = if req.thinking_disabled() {
+            "off"
+        } else {
+            req.reasoning_effort
+                .as_deref()
+                .unwrap_or(&self.default_effort)
+        };
+        let thinking_off = is_qwen_thinking_disabled_effort(effort);
+        let prompt_ids = self
+            .tok
+            .encode_qwen38_chat_turns(&request_chat_turns(req), effort);
         let max_new = req.max_tokens.clamp(1, 32768);
 
         let mut guard = self
@@ -1645,7 +1717,7 @@ impl ServingBackend for QwenGpuServingBackend {
             .map_err(|_| "GPU engine mutex poisoned".to_string())?;
         let (gpu, mtp_opt, slots) = &mut *guard;
         let prev_loop = gpu.loop_active();
-        gpu.set_loop_passes_for_thinking(!effort.eq_ignore_ascii_case("none"))?;
+        gpu.set_loop_passes_for_thinking(!thinking_off)?;
         let loop_changed = prev_loop != gpu.loop_active();
         let acq =
             slots
@@ -1682,7 +1754,7 @@ impl ServingBackend for QwenGpuServingBackend {
 
         let refs = Qwen38MtpDrafter::target_q4_refs(gpu);
         let mut spec_k_auto = self.spec_k;
-        let mut dec = QwenChannelDecoder::new(effort != "none");
+        let mut dec = QwenChannelDecoder::new(!thinking_off);
         let mut vis_cursor = 0usize;
         let mut spec_stats = Q38SpecStats::default();
         let stops = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
@@ -1826,6 +1898,154 @@ impl ServingBackend for QwenGpuServingBackend {
     }
 }
 
+struct Qwen4GpuServingBackend {
+    gpu: Mutex<Qwen4GpuEngine>,
+    tok: QwenBpeTokenizer,
+    device_name: String,
+    spec_k: usize,
+    spec_auto: bool,
+    default_effort: String,
+}
+
+impl ServingBackend for Qwen4GpuServingBackend {
+    fn backend_label(&self) -> String {
+        let spec = if self.spec_auto && self.spec_k > 0 {
+            "auto".to_string()
+        } else {
+            self.spec_k.to_string()
+        };
+        format!(
+            "blackwell-gpu:{} (qwen4-35b-a3b, spec={spec})",
+            self.device_name
+        )
+    }
+
+    fn model_ids(&self) -> Vec<String> {
+        vec!["qwen4-35b-a3b".to_string()]
+    }
+
+    fn generate(
+        &self,
+        req: &GenerationRequest,
+        _slot_id: usize,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        let t0 = Instant::now();
+        let effort = if req.thinking_disabled() {
+            "off"
+        } else {
+            req.reasoning_effort
+                .as_deref()
+                .unwrap_or(&self.default_effort)
+        };
+        let thinking_off = is_qwen_thinking_disabled_effort(effort);
+        let prompt_ids = self
+            .tok
+            .encode_qwen4_chat_turns(&request_chat_turns(req), effort);
+        let max_new = req.max_tokens.clamp(1, 32768);
+
+        let mut gpu = self
+            .gpu
+            .lock()
+            .map_err(|_| "GPU engine mutex poisoned".to_string())?;
+        gpu.reset()?;
+        if prompt_ids.len() + max_new > gpu.max_ctx {
+            return Err(format!(
+                "prompt_tokens ({}) + max_tokens ({max_new}) exceeds server max_ctx ({})",
+                prompt_ids.len(),
+                gpu.max_ctx
+            ));
+        }
+        gpu.set_forbid_thinking(thinking_off);
+
+        let mut dec = QwenChannelDecoder::new(!thinking_off);
+        let mut vis_cursor = 0usize;
+        let mut emit_tok = |tok_id: u32| {
+            let ch = dec.push_token_with(tok_id, self.tok.is_special_token(tok_id), |id| {
+                self.tok.decode_token_bytes(id)
+            });
+            if ch == ActiveChannel::VisibleText {
+                let mut chunk_buf = Vec::new();
+                if let Ok(consumed) =
+                    write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
+                {
+                    if consumed > 0 {
+                        vis_cursor += consumed;
+                        if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                            on_delta(s);
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut next = gpu.forward_prefill(&prompt_ids, true)?;
+        let mut generated = Vec::with_capacity(max_new);
+        let mut history = prompt_ids.clone();
+        let mut hit_stop = false;
+        let stops = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
+        while generated.len() < max_new {
+            if stops.contains(&next) {
+                hit_stop = true;
+                break;
+            }
+            generated.push(next);
+            emit_tok(next);
+            if generated.len() >= max_new {
+                break;
+            }
+            if self.spec_k > 0 {
+                let rem = max_new - generated.len();
+                let (emitted, _, _, _) =
+                    gpu.spec_decode_step(&history, next, self.spec_k.min(rem))?;
+                history.push(next);
+                for (ei, &etok) in emitted.iter().enumerate() {
+                    if ei + 1 < emitted.len() {
+                        if stops.contains(&etok) {
+                            next = etok;
+                            break;
+                        }
+                        generated.push(etok);
+                        emit_tok(etok);
+                        history.push(etok);
+                        if generated.len() >= max_new {
+                            next = etok;
+                            break;
+                        }
+                    } else {
+                        next = etok;
+                    }
+                }
+            } else {
+                history.push(next);
+                next = gpu.forward_token(next, true)?;
+            }
+        }
+        if vis_cursor < dec.text_bytes.len() {
+            let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
+            on_delta(&tail);
+        }
+        dec.finish(hit_stop);
+        let finish_reason = if hit_stop {
+            FinishReason::Stop
+        } else {
+            FinishReason::Length
+        };
+        let usage = OpenAiUsage::new(prompt_ids.len(), generated.len());
+        Ok(GenerationOutput {
+            model: "qwen4-35b-a3b".to_string(),
+            text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
+            reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
+            token_ids: generated.into_iter().map(|t| t as usize).collect(),
+            step_logit_bits: Vec::new(),
+            prefill_chunks_executed: prompt_ids.len().div_ceil(PREFILL_CHUNK_TOKENS),
+            finish_reason,
+            usage,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+}
+
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
@@ -1835,7 +2055,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut spec_opt: Option<usize> = None;
     let mut spec_auto = false;
     let mut prompt_park_gib: Option<usize> = None;
-    let mut _drafter_path: Option<String> = None;
+    let mut drafter_path: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1874,7 +2094,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             }
             "--drafter" => {
                 i += 1;
-                _drafter_path = Some(
+                drafter_path = Some(
                     args.get(i)
                         .cloned()
                         .ok_or("missing value after --drafter")?,
@@ -1908,6 +2128,52 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 
     if let Some(dir_str) = weights_dir {
         let dir = Path::new(&dir_str);
+        if is_qwen4_35b_dir(dir) {
+            let tok_path = if dir.join("tokenizer.json").exists() {
+                dir.join("tokenizer.json")
+            } else {
+                dir.join("tokenizer-compat").join("tokenizer.json")
+            };
+            let tok = QwenBpeTokenizer::load_from_file(&tok_path)
+                .map_err(|e| format!("load tokenizer.json from {}: {e}", tok_path.display()))?;
+            let max_ctx = env::var("LEANSONIC_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8192);
+            let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+            let spec_k = if spec_auto {
+                15usize
+            } else {
+                spec_opt
+                    .or_else(|| {
+                        env::var("LEANSONIC_SPEC_K")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                    })
+                    .unwrap_or(if drafter_path.is_some() { 7 } else { 0 })
+                    .min(15)
+            };
+            let mut active_spec = 0usize;
+            if spec_k > 0 {
+                let dp = drafter_path.as_deref().map(Path::new);
+                let loaded_df2 = gpu.load_dflash2(dp)?;
+                let loaded_mtp = if !loaded_df2 { gpu.load_mtp()? } else { false };
+                if loaded_df2 || loaded_mtp {
+                    active_spec = spec_k;
+                }
+            }
+            let device_name = gpu.ctx.device_name.clone();
+            let backend: Arc<dyn ServingBackend> = Arc::new(Qwen4GpuServingBackend {
+                gpu: Mutex::new(gpu),
+                tok,
+                device_name,
+                spec_k: active_spec,
+                spec_auto,
+                default_effort: effort,
+            });
+            return serve_openai_http_with_backend(&host, port, "qwen4-35b-a3b", backend)
+                .map_err(|e| format!("server I/O error: {e}"));
+        }
         if is_qwen38_weights_dir(dir, &model) {
             let tok = QwenBpeTokenizer::load_from_file(dir.join("tokenizer.json"))
                 .map_err(|e| format!("load tokenizer.json from {}: {e}", dir.display()))?;
@@ -2037,6 +2303,7 @@ fn verify_prompt_vs_serve_parity() -> Result<(), String> {
     let req = GenerationRequest {
         model: "inkling-2-mini".into(),
         prompt: "Verify -p vs OpenAI serve 0-ULP invariance".into(),
+        messages: Vec::new(),
         max_tokens: 8,
         stream: false,
         reasoning_effort: None,

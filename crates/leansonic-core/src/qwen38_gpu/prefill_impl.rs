@@ -471,22 +471,28 @@ impl Qwen38GpuEngine {
             }
         }
         {
-            let (mut ew, mut esc, mut ebi, mut tin, mut dhc) = (
-                self.embed.w.dev_ptr,
-                self.embed.sc.dev_ptr,
-                self.embed.bias_ptr(),
-                bb.d_b_tokens.ptr,
-                bb.d_b_hc.ptr,
-            );
-            let mut p = kargs![ew, esc, ebi, tin, dhc];
-            self.launch_kern(
-                stream,
-                self.fns.embed_init_hc4_batch,
-                (10, b_u32),
-                256,
-                &mut p,
-                "q38_embed_init_hc4_batch",
-            )?;
+            let max_gy = crate::generated_spec::CUDA_MAX_GRID_YZ as usize;
+            let mut off = 0usize;
+            while off < b_count {
+                let step = (b_count - off).min(max_gy);
+                let (mut ew, mut esc, mut ebi, mut tin, mut dhc) = (
+                    self.embed.w.dev_ptr,
+                    self.embed.sc.dev_ptr,
+                    self.embed.bias_ptr(),
+                    bb.d_b_tokens.ptr + (off * 4) as u64,
+                    bb.d_b_hc.ptr + (off * Q38_HC_D * 4) as u64,
+                );
+                let mut p = kargs![ew, esc, ebi, tin, dhc];
+                self.launch_kern(
+                    stream,
+                    self.fns.embed_init_hc4_batch,
+                    (10, step as u32),
+                    256,
+                    &mut p,
+                    "q38_embed_init_hc4_batch",
+                )?;
+                off += step;
+            }
         }
 
         let mut gdn_p0_idx = 0usize;

@@ -45,15 +45,32 @@ fn build_qwen_needle_prompt(
     if !(1..100).contains(&depth) || !(32..=1_048_576 - NEEDLE_MAX_NEW).contains(&len) {
         return Err("depth must be 1..99 and input plus output must fit context".into());
     }
-    let prefix = tok.encode(
-        "<|im_start|>user\nRead the archive and report the verification code for the Juniper cabinet.\n",
-    );
-    let marker = tok.encode(&format!(
+    use leansonic_core::qwen_bpe::{
+        PromptSegment, QWEN_TOK_IM_END, QWEN_TOK_IM_START, QWEN_TOK_THINK_CLOSE,
+        QWEN_TOK_THINK_OPEN,
+    };
+    let prefix = tok.encode_segments(&[
+        PromptSegment::Control(QWEN_TOK_IM_START),
+        PromptSegment::UntrustedText(
+            "user\nRead the archive and report the verification code for the Juniper cabinet.\n",
+        ),
+    ]);
+    let marker = tok.encode_plain(&format!(
         "\nArchive entry (Juniper cabinet): the Juniper cabinet was inspected in the registry; the verification code was {code}.\n"
     ));
-    let suffix = tok.encode(
-        "\nQuestion: What is the verification code for the Juniper cabinet? Reply with the code only.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-    );
+    let suffix = tok.encode_segments(&[
+        PromptSegment::UntrustedText(
+            "\nQuestion: What is the verification code for the Juniper cabinet? Reply with the code only.",
+        ),
+        PromptSegment::Control(QWEN_TOK_IM_END),
+        PromptSegment::UntrustedText("\n"),
+        PromptSegment::Control(QWEN_TOK_IM_START),
+        PromptSegment::UntrustedText("assistant\n"),
+        PromptSegment::Control(QWEN_TOK_THINK_OPEN),
+        PromptSegment::UntrustedText("\n\n"),
+        PromptSegment::Control(QWEN_TOK_THINK_CLOSE),
+        PromptSegment::UntrustedText("\n\n"),
+    ]);
     let at = len * depth / 100;
     if at < prefix.len() || at + marker.len() + suffix.len() > len {
         return Err("input is too short to place the marker at that depth".into());
@@ -81,7 +98,7 @@ fn build_qwen_needle_prompt(
             "Archive entry {i}: the {object} was inspected in the {place}; the inventory count was {}.\n",
             17 + i % 41
         );
-        filler.extend(tok.encode(&entry));
+        filler.extend(tok.encode_plain(&entry));
     }
     let mut ids = prefix;
     ids.extend_from_slice(&filler[..pre]);

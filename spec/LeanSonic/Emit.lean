@@ -38,6 +38,9 @@ open LeanSonic.Proofs.CrossSkuPortability
 def renderIntList (xs : List Int) : String :=
   String.intercalate ", " (xs.map toString)
 
+def renderNatList (xs : List Nat) : String :=
+  String.intercalate ", " (xs.map toString)
+
 def emitRustSpec : String :=
   let p := phase1HybridPool
   let s := phase1ServingScheduler
@@ -95,6 +98,19 @@ def emitRustSpec : String :=
     , "pub const VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB: usize = " ++ toString flistQ38VramReserveMiB ++ ";"
     , "pub const VRAM_ADMISSION_DEFAULT_RESERVE_MIB: usize = " ++ toString defaultVramReserveMiB ++ ";"
     , ""
+    , "/// Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, Issue `#497`)."
+    , "pub const CUDA_MAX_GRID_YZ: u32 = " ++ toString cudaMaxGridYZ ++ ";"
+    , ""
+    , "/// SSOT `Qwen4-35B-A3B` / `Qwen3.8` control & added special token IDs (`Issue #497`)."
+    , "#[rustfmt::skip]"
+    , "pub const QWEN4_CONTROL_TOKEN_IDS: [u32; " ++ toString qwen4ControlTokenIds.length ++ "] ="
+    , "    [" ++ renderNatList qwen4ControlTokenIds ++ "];"
+    , ""
+    , "/// SSOT `Inkling-2-Mini` control token IDs (`Issue #497`)."
+    , "#[rustfmt::skip]"
+    , "pub const INKLING2_CONTROL_TOKEN_IDS: [u32; " ++ toString inkling2ControlTokenIds.length ++ "] ="
+    , "    [" ++ renderNatList inkling2ControlTokenIds ++ "];"
+    , ""
     , "/// Exact doubled (`2x`) NVFP4 `E2M1` lookup table verified in Lean 4 over all 16 4-bit codes."
     , "pub const E2M1_DOUBLED_INT8_LUT: [i8; 16] ="
     , "    [" ++ renderIntList lut ++ "];"
@@ -114,6 +130,7 @@ def emitCudaHeader : String :=
     , ""
     , "static constexpr uint32_t kSm120MaxSmemPerSmBytes = " ++ toString sm120MaxSmemPerSmBytes ++ "u;"
     , "static constexpr uint32_t kSm120TmaAlignBytes     = " ++ toString sm120TmaAlignmentBytes ++ "u;"
+    , "static constexpr uint32_t kCudaMaxGridYZ          = " ++ toString cudaMaxGridYZ ++ "u;"
     , "static constexpr uint32_t kMaxConcurrentSlots     = " ++ toString p.maxConcurrentSlots ++ "u;"
     , "static constexpr uint32_t kSpecVerifyWindow       = " ++ toString p.specVerifyWindow ++ "u;"
     , "static constexpr uint32_t kMaxBatchRows           = " ++ toString p.maxBatchRows ++ "u;"

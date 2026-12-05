@@ -19,19 +19,19 @@ use crate::qwen4_dflash2::{find_qwen4_dflash2, Q4TargetHeadRef, Qwen4DFlash2Draf
 pub const Q4_VERIFY_MAX_B: usize = 16;
 
 pub(super) struct Q4MtpDrafter {
-    pre_fc_norm_emb: DeviceBuf, // BF16 [2048]
-    pre_fc_norm_hid: DeviceBuf, // BF16 [8192]
-    fc_embedding: DeviceBuf,    // BF16 [2048, 2048]
-    fc_hidden: DeviceBuf,       // BF16 [2048, 2048]
-    layer0: Q4LayerGpu,         // 1x QSA + 256-expert FP8 MoE
-    out_hc: HyperConnGpu,       // mtp.hyper_connection_mixer
-    d_emb_raw: DeviceBuf,       // F32 [2048]
-    d_emb_norm: DeviceBuf,      // F32 [2048]
-    d_emb_proj: DeviceBuf,      // F32 [2048]
-    d_hid_norm: DeviceBuf,      // F32 [8192]
-    d_hid_proj: DeviceBuf,      // F32 [8192]
-    d_hc_cur: DeviceBuf,        // F32 [8192]
-    d_meta: DeviceBuf,          // I32 [2]
+    pre_fc_norm_emb: DeviceBuf,    // BF16 [2048]
+    pre_fc_norm_hid: DeviceBuf,    // BF16 [8192]
+    fc_embedding: DeviceBuf,       // BF16 [2048, 2048]
+    fc_hidden: DeviceBuf,          // BF16 [2048, 2048]
+    pub(super) layer0: Q4LayerGpu, // 1x QSA + 256-expert FP8 MoE
+    out_hc: HyperConnGpu,          // mtp.hyper_connection_mixer
+    d_emb_raw: DeviceBuf,          // F32 [2048]
+    d_emb_norm: DeviceBuf,         // F32 [2048]
+    d_emb_proj: DeviceBuf,         // F32 [2048]
+    d_hid_norm: DeviceBuf,         // F32 [8192]
+    d_hid_proj: DeviceBuf,         // F32 [8192]
+    d_hc_cur: DeviceBuf,           // F32 [8192]
+    d_meta: DeviceBuf,             // I32 [2]
 }
 
 /// Single pre-verify recurrent snapshot + compact per-layer replay inputs (`~81 MiB` total vs `960 MiB`
@@ -50,7 +50,7 @@ pub(super) struct Q4VerifySnap {
     d_qsa_split_out_b: DeviceBuf, // `[16, 32, 16, 256]` F32 (`8.0 MiB`)
     d_qsa_split_ml_b: DeviceBuf, // `[16, 32, 16, 2]` F32 (`64 KiB`)
     d_sel_blocks_b: DeviceBuf,  // `[16, 512]` I32 (`32 KiB`)
-    verify_graphs: Vec<Option<CapturedGraphExec>>, // Per-bucket `b in 2..=16` captured verify graphs (slot 0)
+    pub(super) verify_graphs: Vec<Option<CapturedGraphExec>>, // Per-bucket `b in 2..=16` captured verify graphs (slot 0)
 }
 
 impl Q4VerifySnap {
@@ -1361,25 +1361,7 @@ impl Qwen4GpuEngine {
         let d_metas_base = self.verify_snap.as_ref().unwrap().d_metas_packed.ptr;
         let b_i32 = b as i32;
 
-        {
-            let mut emb = self.embed_tokens.dev_ptr();
-            let mut tids = pf_tok_ids;
-            let mut out = pf_hc;
-            let mut bb = b_i32;
-            let mut a: [*mut c_void; 4] = [
-                (&mut emb as *mut CUdeviceptr).cast(),
-                (&mut tids as *mut CUdeviceptr).cast(),
-                (&mut out as *mut CUdeviceptr).cast(),
-                (&mut bb as *mut i32).cast(),
-            ];
-            self.launch(
-                self.fns.pf_embed_hc4,
-                (Q4_D / 256) as u32,
-                b as u32,
-                256,
-                &mut a,
-            )?;
-        }
+        self.launch_pf_embed_hc4_rows(pf_tok_ids, pf_hc, b)?;
 
         let run_hc_b = |hc: &HyperConnGpu, fold: bool| -> Result<(), String> {
             let mut st = pf_hc;
@@ -2376,6 +2358,7 @@ impl Qwen4GpuEngine {
             b_i32,
             0,
         )?;
+        self.mask_think_open_if_forbidden(logits_b, b)?;
         {
             let mut lg = logits_b;
             let mut out = argmax_b;

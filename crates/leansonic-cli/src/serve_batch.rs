@@ -519,7 +519,16 @@ impl ServingBackend for InklingBatchServingBackend {
             .reasoning_effort
             .as_deref()
             .unwrap_or(&self.default_effort);
-        let prompt_ids = self.tok.format_inkling2_chat(&req.prompt, effort);
+        let prompt_ids = if req.messages.is_empty() {
+            self.tok.format_inkling2_chat(&req.prompt, effort)
+        } else {
+            let turns: Vec<(&str, &str)> = req
+                .messages
+                .iter()
+                .map(|(r, c)| (r.as_str(), c.as_str()))
+                .collect();
+            self.tok.encode_inkling2_chat_turns(&turns, effort)
+        };
         let max_new = req.max_tokens.clamp(1, 8192);
         if prompt_ids.len() + max_new > self.max_ctx {
             return Err(format!(
