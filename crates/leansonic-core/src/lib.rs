@@ -37,6 +37,7 @@ mod json_string;
 pub mod kernels;
 pub mod non_interference;
 pub mod nvme_prefix_cache;
+pub mod nvtx;
 pub mod offload;
 mod qwen38_batch_parity;
 pub mod qwen38_cpu_moe;

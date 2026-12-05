@@ -1,0 +1,1261 @@
+//! `Qwen4-35B-A3B` Batched Blackwell Tensor Core Prefill Suite (`#482`, `#505`).
+use core::ffi::c_void;
+
+use crate::cuda_ffi::{check_cu, CUdeviceptr};
+
+use super::*;
+
+impl Qwen4GpuEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pf_gemm_bf16_ext(
+        &self,
+        w: CUdeviceptr,
+        x: CUdeviceptr,
+        y: CUdeviceptr,
+        y_bf16: CUdeviceptr,
+        m: i32,
+        n: i32,
+        k: i32,
+        post_op: i32,
+    ) -> Result<(), String> {
+        if n <= 32 && (k & 7) == 0 && y_bf16 == 0 {
+            let xb_cached = self
+                .pf_scratch
+                .as_ref()
+                .filter(|pf| {
+                    pf.x_bf16_src.get() == x
+                        && (m as usize) * (k as usize) * 2 <= pf.x_bf16.byte_len
+                })
+                .map_or(0, |pf| pf.x_bf16.ptr);
+            let mut w = w;
+            let mut x = x;
+            let mut xb = xb_cached;
+            let mut y = y;
+            let mut m = m;
+            let mut n = n;
+            let mut k = k;
+            let mut po = post_op;
+            let mut args: [*mut c_void; 8] = [
+                (&mut w as *mut CUdeviceptr).cast(),
+                (&mut x as *mut CUdeviceptr).cast(),
+                (&mut xb as *mut CUdeviceptr).cast(),
+                (&mut y as *mut CUdeviceptr).cast(),
+                (&mut m as *mut i32).cast(),
+                (&mut n as *mut i32).cast(),
+                (&mut k as *mut i32).cast(),
+                (&mut po as *mut i32).cast(),
+            ];
+            return self.launch(
+                self.fns.pf_bf16_small_n,
+                n as u32,
+                (m as u32).div_ceil(8),
+                256,
+                &mut args,
+            );
+        }
+        if m >= 1 && (y_bf16 != 0 || m >= 32) && n >= 128 && (n & 127) == 0 && (k & 31) == 0 {
+            if let Some(pf) = self.pf_scratch.as_ref() {
+                if (m as usize) * (k as usize) * 2 <= pf.x_bf16.byte_len {
+                    if pf.x_bf16_src.get() != x {
+                        let mut src = x;
+                        let mut dst = pf.x_bf16.ptr;
+                        let mut n_f4 = ((m as usize) * (k as usize) / 4) as i32;
+                        let mut a_cv: [*mut c_void; 3] = [
+                            (&mut src as *mut CUdeviceptr).cast(),
+                            (&mut dst as *mut CUdeviceptr).cast(),
+                            (&mut n_f4 as *mut i32).cast(),
+                        ];
+                        self.launch(
+                            self.fns.pf_f32_to_bf16_vec,
+                            (n_f4 as u32).div_ceil(256),
+                            1,
+                            256,
+                            &mut a_cv,
+                        )?;
+                        pf.x_bf16_src.set(x);
+                    }
+                    let mut w = w;
+                    let mut xb = pf.x_bf16.ptr;
+                    let mut y = y;
+                    let mut yb = y_bf16;
+                    let mut m = m;
+                    let mut n = n;
+                    let mut k = k;
+                    let mut po = post_op;
+                    let mut args: [*mut c_void; 8] = [
+                        (&mut w as *mut CUdeviceptr).cast(),
+                        (&mut xb as *mut CUdeviceptr).cast(),
+                        (&mut y as *mut CUdeviceptr).cast(),
+                        (&mut yb as *mut CUdeviceptr).cast(),
+                        (&mut m as *mut i32).cast(),
+                        (&mut n as *mut i32).cast(),
+                        (&mut k as *mut i32).cast(),
+                        (&mut po as *mut i32).cast(),
+                    ];
+                    return self.launch(
+                        self.fns.pf_bf16_gemm_tc_128,
+                        (n as u32) / 128,
+                        (m as u32).div_ceil(64),
+                        128,
+                        &mut args,
+                    );
+                }
+            }
+        }
+        let mut w = w;
+        let mut x = x;
+        let mut y = y;
+        let mut m = m;
+        let mut n = n;
+        let mut k = k;
+        let mut po = post_op;
+        let mut args: [*mut c_void; 7] = [
+            (&mut w as *mut CUdeviceptr).cast(),
+            (&mut x as *mut CUdeviceptr).cast(),
+            (&mut y as *mut CUdeviceptr).cast(),
+            (&mut m as *mut i32).cast(),
+            (&mut n as *mut i32).cast(),
+            (&mut k as *mut i32).cast(),
+            (&mut po as *mut i32).cast(),
+        ];
+        self.launch(
+            self.fns.pf_bf16_gemm_tc,
+            (n as u32).div_ceil(64),
+            (m as u32).div_ceil(64),
+            128,
+            &mut args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pf_gemm_bf16(
+        &self,
+        w: CUdeviceptr,
+        x: CUdeviceptr,
+        y: CUdeviceptr,
+        m: i32,
+        n: i32,
+        k: i32,
+        post_op: i32,
+    ) -> Result<(), String> {
+        self.pf_gemm_bf16_ext(w, x, y, 0, m, n, k, post_op)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pf_gemm_dense(
+        &self,
+        w: &DenseWeight,
+        x: CUdeviceptr,
+        y: CUdeviceptr,
+        m: i32,
+        n: i32,
+        k: i32,
+        post_op: i32,
+    ) -> Result<(), String> {
+        match w {
+            DenseWeight::Bf16(buf) => self.pf_gemm_bf16(buf.ptr, x, y, m, n, k, post_op),
+            DenseWeight::Q8 { data, scales } => {
+                if m >= 32 && n >= 128 && (n & 127) == 0 && (k & 127) == 0 {
+                    if let Some(pf) = self.pf_scratch.as_ref() {
+                        let need_q = (m as usize) * (k as usize);
+                        let need_sc = (m as usize) * ((k as usize) / 128) * 4;
+                        if need_q <= pf.flist_xq.byte_len && need_sc <= pf.flist_xsc.byte_len {
+                            if pf.x_q8_src.get() != x {
+                                let mut xi = x;
+                                let mut xq = pf.flist_xq.ptr;
+                                let mut xs = pf.flist_xsc.ptr;
+                                let mut cols = k;
+                                let mut qa: [*mut c_void; 4] = [
+                                    (&mut xi as *mut CUdeviceptr).cast(),
+                                    (&mut xq as *mut CUdeviceptr).cast(),
+                                    (&mut xs as *mut CUdeviceptr).cast(),
+                                    (&mut cols as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.pf_q8_quant_act,
+                                    (k as u32) / 128,
+                                    m as u32,
+                                    32,
+                                    &mut qa,
+                                )?;
+                                pf.x_q8_src.set(x);
+                            }
+                            let mut wd = data.ptr;
+                            let mut ws = scales.ptr;
+                            let mut xq = pf.flist_xq.ptr;
+                            let mut xs = pf.flist_xsc.ptr;
+                            let mut y = y;
+                            let mut m = m;
+                            let mut n = n;
+                            let mut k = k;
+                            let mut po = post_op;
+                            let mut args: [*mut c_void; 9] = [
+                                (&mut wd as *mut CUdeviceptr).cast(),
+                                (&mut ws as *mut CUdeviceptr).cast(),
+                                (&mut xq as *mut CUdeviceptr).cast(),
+                                (&mut xs as *mut CUdeviceptr).cast(),
+                                (&mut y as *mut CUdeviceptr).cast(),
+                                (&mut m as *mut i32).cast(),
+                                (&mut n as *mut i32).cast(),
+                                (&mut k as *mut i32).cast(),
+                                (&mut po as *mut i32).cast(),
+                            ];
+                            return self.launch(
+                                self.fns.pf_q8_gemm_tc_128,
+                                (n as u32) / 128,
+                                (m as u32).div_ceil(64),
+                                128,
+                                &mut args,
+                            );
+                        }
+                    }
+                }
+                let mut wd = data.ptr;
+                let mut ws = scales.ptr;
+                let mut x = x;
+                let mut y = y;
+                let mut m = m;
+                let mut n = n;
+                let mut k = k;
+                let mut po = post_op;
+                let mut args: [*mut c_void; 8] = [
+                    (&mut wd as *mut CUdeviceptr).cast(),
+                    (&mut ws as *mut CUdeviceptr).cast(),
+                    (&mut x as *mut CUdeviceptr).cast(),
+                    (&mut y as *mut CUdeviceptr).cast(),
+                    (&mut m as *mut i32).cast(),
+                    (&mut n as *mut i32).cast(),
+                    (&mut k as *mut i32).cast(),
+                    (&mut po as *mut i32).cast(),
+                ];
+                self.launch(
+                    self.fns.pf_q8_gemm_tc,
+                    (n as u32).div_ceil(64),
+                    (m as u32).div_ceil(64),
+                    128,
+                    &mut args,
+                )
+            }
+        }
+    }
+
+    /// Batched Blackwell Tensor Core Prefill (`B <= 256` chunks) across all 40 layers.
+    /// Amortizes dense weights by `B`, keeps GDN `ssm_state` 100% register-resident across `B`,
+    /// and groups Official FP8 MoE experts across tokens. Returns greedy next token when
+    /// `compute_last_logits == true`.
+    pub fn forward_prefill(
+        &mut self,
+        tokens: &[u32],
+        compute_last_logits: bool,
+    ) -> Result<u32, String> {
+        let _nvtx_pf = crate::nvtx_range!("Qwen4::Prefill");
+        if tokens.is_empty() {
+            return Err("forward_prefill called with empty token slice".to_string());
+        }
+        if self.pos + tokens.len() > self.max_ctx {
+            return Err(format!(
+                "ContextLimitReached: pos {} + {} > max_ctx {}",
+                self.pos,
+                tokens.len(),
+                self.max_ctx
+            ));
+        }
+        if tokens.len() <= 2 {
+            let mut next = 0u32;
+            for (i, &t) in tokens.iter().enumerate() {
+                next = self.forward_token(t, compute_last_logits && i + 1 == tokens.len())?;
+            }
+            return Ok(next);
+        }
+
+        if self.pf_scratch.is_none() {
+            self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
+        }
+
+        let max_b = self.pf_scratch.as_ref().unwrap().max_b;
+        let total_chunks = tokens.len().div_ceil(max_b);
+        let tail_start = tokens
+            .len()
+            .saturating_sub(crate::qwen4_dflash2::Q4_DF2_WINDOW);
+        let mut chunk_tok_off = 0usize;
+        let mut last_next = 0u32;
+
+        for (chunk_idx, chunk) in tokens.chunks(max_b).enumerate() {
+            let b = chunk.len();
+            let b_i32 = b as i32;
+            let start_pos = self.pos as i32;
+            let is_last_chunk = chunk_idx + 1 == total_chunks;
+            let df2_tail = if self.dflash2.is_some() && chunk_tok_off + b > tail_start {
+                let r0 = tail_start.saturating_sub(chunk_tok_off);
+                Some((r0, b - r0))
+            } else {
+                None
+            };
+
+            // Gather batched PLE embeddings directly into pinned host buffer & advance ple_prev1/2
+            let h_ple_ptr = self.pf_scratch.as_ref().unwrap().h_ple_emb.host_ptr as *mut f32;
+            let ple_host = unsafe { core::slice::from_raw_parts_mut(h_ple_ptr, b * Q4_D) };
+            let ple_l1 = self.layers[1].ple.as_ref().ok_or("missing L1 PLE")?;
+            let m = ple_l1.multipliers;
+            let head_sizes = ple_l1.head_sizes;
+            let head_offsets = ple_l1.head_offsets;
+            let fp8_lut = ple_l1.fp8_lut;
+            let shard_views: Vec<&[u8]> = ple_l1
+                .shard_keys
+                .iter()
+                .map(|k| {
+                    self.sharded
+                        .get(k)
+                        .map(|tv| tv.data)
+                        .ok_or_else(|| format!("missing {k}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let is_fp8_ple = self
+                .sharded
+                .get(&ple_l1.shard_keys[0])
+                .is_some_and(|tv| tv.dtype == "F8_E4M3");
+            for (ti, &tok) in chunk.iter().enumerate() {
+                let s0 = tok as i64;
+                let s1 = self.ple_prev1;
+                let s2 = self.ple_prev2;
+                self.ple_prev2 = self.ple_prev1;
+                self.ple_prev1 = s0;
+                let dst = &mut ple_host[ti * Q4_D..(ti + 1) * Q4_D];
+                for h in 0..16usize {
+                    let mixed = if h < 8 {
+                        s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
+                    } else {
+                        s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2])
+                    };
+                    let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
+                    let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
+                    let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
+                    let raw = shard_views[shard_idx];
+                    if is_fp8_ple {
+                        let row_u8 = &raw[row_idx * 128..(row_idx + 1) * 128];
+                        for j in 0..128 {
+                            dst[h * 128 + j] = fp8_lut[row_u8[j] as usize];
+                        }
+                    } else {
+                        let row_u16 = unsafe {
+                            core::slice::from_raw_parts(
+                                raw.as_ptr().add(row_idx * 128 * 2).cast::<u16>(),
+                                128,
+                            )
+                        };
+                        for j in 0..128 {
+                            dst[h * 128 + j] = f32::from_bits((row_u16[j] as u32) << 16);
+                        }
+                    }
+                }
+            }
+            let tok_i32: Vec<i32> = chunk.iter().map(|&t| t as i32).collect();
+
+            // Borrow raw device pointers from pf_scratch so we can call &self helpers cleanly
+            let pf = self.pf_scratch.as_ref().unwrap();
+            pf.x_bf16_src.set(0);
+            pf.x_q8_src.set(0);
+            let pf_tok_ids = pf.tok_ids.ptr;
+            let pf_hc = pf.hc.ptr;
+            let pf_hc_norm = pf.hc_norm.ptr;
+            let pf_hc_low = pf.hc_low.ptr;
+            let pf_hc_inj = pf.hc_inj.ptr;
+            let pf_hc_inj_tmp = pf.hc_inj_tmp.ptr;
+            let pf_x = pf.x.ptr;
+            let pf_x_bf16 = pf.x_bf16.ptr;
+            let pf_branch = pf.branch.ptr;
+            let pf_ple_emb = pf.ple_emb.ptr;
+            let pf_ple_key = pf.ple_key.ptr;
+            let pf_ple_val = pf.ple_val.ptr;
+            let pf_qkv = pf.qkv.ptr;
+            let pf_qkv_norm = pf.qkv_norm.ptr;
+            let pf_z = pf.z.ptr;
+            let pf_a = pf.a.ptr;
+            let pf_b = pf.b.ptr;
+            let pf_attn_raw = pf.attn_raw.ptr;
+            let pf_attn_out = pf.attn_out.ptr;
+            let pf_q_rot = pf.q_rot.ptr;
+            let pf_q_gate = pf.q_gate.ptr;
+            let pf_k_tmp = pf.k_tmp.ptr;
+            let pf_v_tmp = pf.v_tmp.ptr;
+            let pf_router_logits = pf.router_logits.ptr;
+            let pf_top8_ids = pf.top8_ids.ptr;
+            let pf_top8_w = pf.top8_w.ptr;
+            let pf_exp_offsets = pf.exp_offsets.ptr;
+            let pf_exp_tok_idx = pf.exp_tok_idx.ptr;
+            let pf_exp_slot_idx = pf.exp_slot_idx.ptr;
+            let pf_moe_mid = pf.moe_mid.ptr;
+            let pf_moe_down_out = pf.moe_down_out.ptr;
+            let pf_flist_xq = pf.flist_xq.ptr;
+            let pf_flist_xsc = pf.flist_xsc.ptr;
+            let pf_sh_g = pf.sh_g.ptr;
+            let pf_sh_u = pf.sh_u.ptr;
+            let pf_sh_mid = pf.sh_mid.ptr;
+            let pf_sh_out = pf.sh_out.ptr;
+            let pf_sh_gate = pf.sh_gate.ptr;
+
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoD_v2)(pf_tok_ids, tok_i32.as_ptr().cast(), b * 4),
+                    "cuMemcpyHtoD(pf_tok_ids)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        pf_ple_emb,
+                        h_ple_ptr.cast(),
+                        b * Q4_D * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "cuMemcpyHtoDAsync(pf_ple_emb)",
+                )?;
+            }
+
+            // 1. Batched Embed -> pf_hc[B, 4, 2048] (`<= CUDA_MAX_GRID_YZ` chunked, `#497`)
+            self.launch_pf_embed_hc4_rows(pf_tok_ids, pf_hc, b)?;
+
+            let run_pf_hc = |hc: &HyperConnGpu,
+                             br_ptr: CUdeviceptr,
+                             ij_ptr: CUdeviceptr|
+             -> Result<(), String> {
+                let mut st = pf_hc;
+                let mut br = br_ptr;
+                let mut ij = ij_ptr;
+                let mut gm = hc.hc_norm.ptr;
+                let mut dst = pf_hc_norm;
+                let mut dst_b = pf_x_bf16;
+                let mut zc = self.zero_centered;
+                let mut a_norm: [*mut c_void; 7] = [
+                    (&mut st as *mut CUdeviceptr).cast(),
+                    (&mut br as *mut CUdeviceptr).cast(),
+                    (&mut ij as *mut CUdeviceptr).cast(),
+                    (&mut gm as *mut CUdeviceptr).cast(),
+                    (&mut dst as *mut CUdeviceptr).cast(),
+                    (&mut dst_b as *mut CUdeviceptr).cast(),
+                    (&mut zc as *mut i32).cast(),
+                ];
+                self.launch(self.fns.pf_hc_norm4, 4, b as u32, 256, &mut a_norm)?;
+                if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                    pf_ref.x_bf16_src.set(pf_hc_norm);
+                }
+                // Run `block_inj` first while `pf_x_bf16` holds `pf_hc_norm` (50% BF16 DRAM cut!)
+                let (bi_ptr, io_ptr) = if let Some(bi) = &hc.block_inj {
+                    self.pf_gemm_bf16(
+                        bi.ptr,
+                        pf_hc_norm,
+                        pf_hc_inj_tmp,
+                        b_i32,
+                        4,
+                        Q4_HC_D as i32,
+                        0,
+                    )?;
+                    (pf_hc_inj_tmp, pf_hc_inj)
+                } else {
+                    (0, 0)
+                };
+                // `pf_attn_raw` (`[B, 4096]` f32) is dead during HC -> holds `hc_low_bf16 [B, 256]`!
+                let pf_hc_low_bf16 = pf_attn_raw;
+                self.pf_gemm_bf16_ext(
+                    hc.mix_down.ptr,
+                    pf_hc_norm,
+                    pf_hc_low,
+                    pf_hc_low_bf16,
+                    b_i32,
+                    Q4_HC_LOW as i32,
+                    Q4_HC_D as i32,
+                    1,
+                )?;
+                let mut w_up = hc.mix_up.ptr;
+                let mut hl_b = pf_hc_low_bf16;
+                let mut hn2 = pf_hc_norm;
+                let mut bi2 = bi_ptr;
+                let mut xo = pf_x;
+                let mut xbo = pf_x_bf16;
+                let mut io = io_ptr;
+                let mut mm = b_i32;
+                let mut a_mix: [*mut c_void; 8] = [
+                    (&mut w_up as *mut CUdeviceptr).cast(),
+                    (&mut hl_b as *mut CUdeviceptr).cast(),
+                    (&mut hn2 as *mut CUdeviceptr).cast(),
+                    (&mut bi2 as *mut CUdeviceptr).cast(),
+                    (&mut xo as *mut CUdeviceptr).cast(),
+                    (&mut xbo as *mut CUdeviceptr).cast(),
+                    (&mut io as *mut CUdeviceptr).cast(),
+                    (&mut mm as *mut i32).cast(),
+                ];
+                self.launch(
+                    self.fns.pf_hc_up_mix4_tc,
+                    (Q4_D / 64) as u32,
+                    (b as u32).div_ceil(64),
+                    128,
+                    &mut a_mix,
+                )?;
+                if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                    pf_ref.x_bf16_src.set(pf_x);
+                    pf_ref.x_q8_src.set(0);
+                }
+                Ok(())
+            };
+
+            let mut has_prev_branch = false;
+
+            for l in 0..Q4_LAYERS {
+                {
+                    let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_Attn", l);
+                    let br_ptr = if has_prev_branch { pf_branch } else { 0 };
+                    let ij_ptr = if has_prev_branch { pf_hc_inj } else { 0 };
+                    run_pf_hc(&self.layers[l].attn_hc, br_ptr, ij_ptr)?;
+                    if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
+                        df2.maybe_record_layer_tap(
+                            l, false, pf_hc, pf_hc_norm, pf_x, src_r0, cap_rows,
+                        )?;
+                    }
+                }
+
+                // Layer 1 PLE/Engram 2D token-parallel injection (0 WAR race, 45x faster!)
+                if let Some(ple) = &self.layers[l].ple {
+                    let _nvtx_ple = crate::nvtx_range!("Qwen4::Prefill::L{:02}::Engram_PLE", l);
+                    self.pf_gemm_bf16(
+                        ple.key_proj.ptr,
+                        pf_ple_emb,
+                        pf_ple_key,
+                        b_i32,
+                        Q4_HC_D as i32,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    self.pf_gemm_bf16(
+                        ple.value_proj.ptr,
+                        pf_ple_emb,
+                        pf_ple_val,
+                        b_i32,
+                        Q4_D as i32,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    {
+                        // pf_a (`[B, 32]`) is dead before Attention -> holds `inv_c [B, 4]`!
+                        let mut hc = pf_hc;
+                        let mut kg = pf_ple_key;
+                        let mut vr = pf_ple_val;
+                        let mut nk = ple.norm_key.ptr;
+                        let mut nq = ple.norm_query.ptr;
+                        let mut ic = pf_a;
+                        let mut zc = self.zero_centered;
+                        let mut a1: [*mut c_void; 7] = [
+                            (&mut hc as *mut CUdeviceptr).cast(),
+                            (&mut kg as *mut CUdeviceptr).cast(),
+                            (&mut vr as *mut CUdeviceptr).cast(),
+                            (&mut nk as *mut CUdeviceptr).cast(),
+                            (&mut nq as *mut CUdeviceptr).cast(),
+                            (&mut ic as *mut CUdeviceptr).cast(),
+                            (&mut zc as *mut i32).cast(),
+                        ];
+                        self.launch(self.fns.pf_ple_gate_conv, 4, b as u32, 256, &mut a1)?;
+                    }
+                    {
+                        let mut hc = pf_hc;
+                        let mut kg = pf_ple_key;
+                        let mut ic = pf_a;
+                        let mut nc = ple.norm_conv.ptr;
+                        let mut cw = ple.conv_w.ptr;
+                        let mut ch = ple.conv_hist4.ptr;
+                        let mut sp = start_pos;
+                        let mut zc = self.zero_centered;
+                        let mut a2: [*mut c_void; 8] = [
+                            (&mut hc as *mut CUdeviceptr).cast(),
+                            (&mut kg as *mut CUdeviceptr).cast(),
+                            (&mut ic as *mut CUdeviceptr).cast(),
+                            (&mut nc as *mut CUdeviceptr).cast(),
+                            (&mut cw as *mut CUdeviceptr).cast(),
+                            (&mut ch as *mut CUdeviceptr).cast(),
+                            (&mut sp as *mut i32).cast(),
+                            (&mut zc as *mut i32).cast(),
+                        ];
+                        self.launch(self.fns.pf_ple_conv_step2, 32, b as u32, 256, &mut a2)?;
+                    }
+                    {
+                        let mut kg = pf_ple_key;
+                        let mut ch = ple.conv_hist4.ptr;
+                        let mut sp = start_pos;
+                        let mut bb = b_i32;
+                        let mut a3: [*mut c_void; 4] = [
+                            (&mut kg as *mut CUdeviceptr).cast(),
+                            (&mut ch as *mut CUdeviceptr).cast(),
+                            (&mut sp as *mut i32).cast(),
+                            (&mut bb as *mut i32).cast(),
+                        ];
+                        self.launch(self.fns.pf_ple_conv_commit, 32, 1, 256, &mut a3)?;
+                    }
+                }
+
+                self.prefill_attn_layer_chunk(
+                    l,
+                    b,
+                    b_i32,
+                    start_pos,
+                    pf_x,
+                    pf_qkv,
+                    pf_qkv_norm,
+                    pf_z,
+                    pf_a,
+                    pf_b,
+                    pf_attn_raw,
+                    pf_attn_out,
+                    pf_q_rot,
+                    pf_q_gate,
+                    pf_k_tmp,
+                    pf_v_tmp,
+                    pf_moe_down_out,
+                    pf_branch,
+                )?;
+
+                // MLP HC norm + mix (folding attention branch)
+                {
+                    let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_MLP", l);
+                    run_pf_hc(&self.layers[l].mlp_hc, pf_branch, pf_hc_inj)?;
+                    if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
+                        df2.maybe_record_layer_tap(
+                            l, true, pf_hc, pf_hc_norm, pf_x, src_r0, cap_rows,
+                        )?;
+                    }
+                }
+
+                let moe_tier = if self.layers[l].moe.is_resident() {
+                    "Resident"
+                } else {
+                    "Spilled"
+                };
+                let _nvtx_moe = crate::nvtx_range!("Qwen4::Prefill::L{:02}::MoE::{}", l, moe_tier);
+                // Batched Router + Shared Expert
+                self.pf_gemm_bf16(
+                    self.layers[l].router_gate.ptr,
+                    pf_x,
+                    pf_router_logits,
+                    b_i32,
+                    Q4_EXP as i32,
+                    Q4_D as i32,
+                    0,
+                )?;
+                {
+                    let mut rl = pf_router_logits;
+                    let mut ti = pf_top8_ids;
+                    let mut tw = pf_top8_w;
+                    let mut args: [*mut c_void; 3] = [
+                        (&mut rl as *mut CUdeviceptr).cast(),
+                        (&mut ti as *mut CUdeviceptr).cast(),
+                        (&mut tw as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(self.fns.pf_moe_router_top8, b as u32, 1, 256, &mut args)?;
+                }
+
+                self.pf_gemm_dense(
+                    &self.layers[l].shared_gate_proj,
+                    pf_x,
+                    pf_sh_g,
+                    b_i32,
+                    Q4_MOE_FF as i32,
+                    Q4_D as i32,
+                    0,
+                )?;
+                self.pf_gemm_dense(
+                    &self.layers[l].shared_up_proj,
+                    pf_x,
+                    pf_sh_u,
+                    b_i32,
+                    Q4_MOE_FF as i32,
+                    Q4_D as i32,
+                    0,
+                )?;
+                {
+                    let mut g = pf_sh_g;
+                    let mut u = pf_sh_u;
+                    let mut o = pf_sh_mid;
+                    let mut args: [*mut c_void; 3] = [
+                        (&mut g as *mut CUdeviceptr).cast(),
+                        (&mut u as *mut CUdeviceptr).cast(),
+                        (&mut o as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(self.fns.pf_shared_swiglu, 2, b as u32, 256, &mut args)?;
+                }
+                self.pf_gemm_dense(
+                    &self.layers[l].shared_down_proj,
+                    pf_sh_mid,
+                    pf_sh_out,
+                    b_i32,
+                    Q4_D as i32,
+                    Q4_MOE_FF as i32,
+                    0,
+                )?;
+                self.pf_gemm_bf16(
+                    self.layers[l].shared_gate.ptr,
+                    pf_x,
+                    pf_sh_gate,
+                    b_i32,
+                    1,
+                    Q4_D as i32,
+                    0,
+                )?;
+
+                let up_tile_slots = b.div_ceil(8).clamp(16, 256) as u32;
+                let down_tile_slots = b.div_ceil(32).clamp(16, 128) as u32;
+
+                // Batched / Grouped Blackwell Tensor Core MoE (Official FP8 / NVFP4 / BF16 / FLIST-v2)
+                match &self.layers[l].moe {
+                    MoeWeightsGpu::Fp8 {
+                        gate_up,
+                        gate_up_sc,
+                        down,
+                        down_sc,
+                    } => {
+                        {
+                            let mut ids = pf_top8_ids;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut pairs = (b * Q4_TOP_K) as i32;
+                            let mut args: [*mut c_void; 5] = [
+                                (&mut ids as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut pairs as *mut i32).cast(),
+                            ];
+                            self.launch(self.fns.pf_moe_group_sort, 1, 1, 256, &mut args)?;
+                        }
+                        // Quantize `pf_x [B, 2048]` -> `pf_x_bf16 (E4M3) [B, 2048]` + `pf_flist_xsc [B, 16]`
+                        if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                            pf_ref.x_bf16_src.set(0);
+                            pf_ref.x_q8_src.set(0);
+                        }
+                        {
+                            let mut xi = pf_x;
+                            let mut xq = pf_x_bf16;
+                            let mut xs = pf_flist_xsc;
+                            let mut cols = Q4_D as i32;
+                            let mut args: [*mut c_void; 4] = [
+                                (&mut xi as *mut CUdeviceptr).cast(),
+                                (&mut xq as *mut CUdeviceptr).cast(),
+                                (&mut xs as *mut CUdeviceptr).cast(),
+                                (&mut cols as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_quant_act_fp8_blk128,
+                                (Q4_D / 128) as u32,
+                                b as u32,
+                                32,
+                                &mut args,
+                            )?;
+                        }
+                        // Native `mxf8f6f4` FP8 Tensor Core Grouped Up+Gate+SwiGLU
+                        {
+                            let mut gu = gate_up.dev_ptr();
+                            let mut gusc = gate_up_sc.dev_ptr();
+                            let mut xq = pf_x_bf16;
+                            let mut xs = pf_flist_xsc;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut mid = pf_moe_mid;
+                            let mut args: [*mut c_void; 8] = [
+                                (&mut gu as *mut CUdeviceptr).cast(),
+                                (&mut gusc as *mut CUdeviceptr).cast(),
+                                (&mut xq as *mut CUdeviceptr).cast(),
+                                (&mut xs as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut mid as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_fp8_up_grouped,
+                                (Q4_MOE_FF / 64) as u32,
+                                up_tile_slots,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                        // Quantize `pf_moe_mid [B*8, 512]` -> `pf_x_bf16 (E4M3) [B*8, 512]` + `pf_flist_xsc [B*8, 4]`
+                        {
+                            let mut mi = pf_moe_mid;
+                            let mut mq = pf_x_bf16;
+                            let mut ms = pf_flist_xsc;
+                            let mut cols = Q4_MOE_FF as i32;
+                            let mut args: [*mut c_void; 4] = [
+                                (&mut mi as *mut CUdeviceptr).cast(),
+                                (&mut mq as *mut CUdeviceptr).cast(),
+                                (&mut ms as *mut CUdeviceptr).cast(),
+                                (&mut cols as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_quant_act_fp8_blk128,
+                                (Q4_MOE_FF / 128) as u32,
+                                (b * Q4_TOP_K) as u32,
+                                32,
+                                &mut args,
+                            )?;
+                        }
+                        // Native `mxf8f6f4` FP8 Tensor Core Grouped Down
+                        {
+                            let mut dn = down.dev_ptr();
+                            let mut dnsc = down_sc.dev_ptr();
+                            let mut mq = pf_x_bf16;
+                            let mut ms = pf_flist_xsc;
+                            let mut tw = pf_top8_w;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut bo = pf_moe_down_out;
+                            let mut args: [*mut c_void; 9] = [
+                                (&mut dn as *mut CUdeviceptr).cast(),
+                                (&mut dnsc as *mut CUdeviceptr).cast(),
+                                (&mut mq as *mut CUdeviceptr).cast(),
+                                (&mut ms as *mut CUdeviceptr).cast(),
+                                (&mut tw as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut bo as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_fp8_down_grouped,
+                                (Q4_D / 64) as u32,
+                                down_tile_slots,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                        {
+                            let mut md = pf_moe_down_out;
+                            let mut so = pf_sh_out;
+                            let mut sg = pf_sh_gate;
+                            let mut bo = pf_branch;
+                            let mut args: [*mut c_void; 4] = [
+                                (&mut md as *mut CUdeviceptr).cast(),
+                                (&mut so as *mut CUdeviceptr).cast(),
+                                (&mut sg as *mut CUdeviceptr).cast(),
+                                (&mut bo as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_reduce8_shared,
+                                (Q4_D / 256) as u32,
+                                b as u32,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                    }
+                    MoeWeightsGpu::Nvfp4 {
+                        gate_up,
+                        gate_up_sc,
+                        gate_up_sc2,
+                        down,
+                        down_sc,
+                        down_sc2,
+                    } => {
+                        {
+                            let mut ids = pf_top8_ids;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut pairs = (b * Q4_TOP_K) as i32;
+                            let mut args: [*mut c_void; 5] = [
+                                (&mut ids as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut pairs as *mut i32).cast(),
+                            ];
+                            self.launch(self.fns.pf_moe_group_sort, 1, 1, 256, &mut args)?;
+                        }
+                        if self
+                            .pf_scratch
+                            .as_ref()
+                            .is_none_or(|pf_ref| pf_ref.x_bf16_src.get() != pf_x)
+                        {
+                            let mut src = pf_x;
+                            let mut dst = pf_x_bf16;
+                            let mut n_f4 = ((b * Q4_D) / 4) as i32;
+                            let mut a_cv: [*mut c_void; 3] = [
+                                (&mut src as *mut CUdeviceptr).cast(),
+                                (&mut dst as *mut CUdeviceptr).cast(),
+                                (&mut n_f4 as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_f32_to_bf16_vec,
+                                (n_f4 as u32).div_ceil(256),
+                                1,
+                                256,
+                                &mut a_cv,
+                            )?;
+                            if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                                pf_ref.x_bf16_src.set(pf_x);
+                            }
+                        }
+                        {
+                            let mut gu = gate_up.dev_ptr();
+                            let mut gusc = gate_up_sc.dev_ptr();
+                            let mut gusc2 = gate_up_sc2.dev_ptr();
+                            let mut xb = pf_x_bf16;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut mid = pf_moe_mid;
+                            let mut args: [*mut c_void; 8] = [
+                                (&mut gu as *mut CUdeviceptr).cast(),
+                                (&mut gusc as *mut CUdeviceptr).cast(),
+                                (&mut gusc2 as *mut CUdeviceptr).cast(),
+                                (&mut xb as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut mid as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_nvfp4_up_grouped,
+                                (Q4_MOE_FF / 64) as u32,
+                                up_tile_slots,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                        {
+                            let mut src = pf_moe_mid;
+                            let mut dst = pf_x_bf16;
+                            let mut n_f4 = ((b * Q4_TOP_K * Q4_MOE_FF) / 4) as i32;
+                            let mut a_cv: [*mut c_void; 3] = [
+                                (&mut src as *mut CUdeviceptr).cast(),
+                                (&mut dst as *mut CUdeviceptr).cast(),
+                                (&mut n_f4 as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_f32_to_bf16_vec,
+                                (n_f4 as u32).div_ceil(256),
+                                1,
+                                256,
+                                &mut a_cv,
+                            )?;
+                            if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                                pf_ref.x_bf16_src.set(pf_moe_mid);
+                            }
+                        }
+                        {
+                            let mut dn = down.dev_ptr();
+                            let mut dnsc = down_sc.dev_ptr();
+                            let mut dnsc2 = down_sc2.dev_ptr();
+                            let mut mb = pf_x_bf16;
+                            let mut tw = pf_top8_w;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut bo = pf_moe_down_out;
+                            let mut args: [*mut c_void; 9] = [
+                                (&mut dn as *mut CUdeviceptr).cast(),
+                                (&mut dnsc as *mut CUdeviceptr).cast(),
+                                (&mut dnsc2 as *mut CUdeviceptr).cast(),
+                                (&mut mb as *mut CUdeviceptr).cast(),
+                                (&mut tw as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut bo as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_nvfp4_down_grouped,
+                                (Q4_D / 64) as u32,
+                                down_tile_slots,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                        {
+                            let mut md = pf_moe_down_out;
+                            let mut so = pf_sh_out;
+                            let mut sg = pf_sh_gate;
+                            let mut bo = pf_branch;
+                            let mut args: [*mut c_void; 4] = [
+                                (&mut md as *mut CUdeviceptr).cast(),
+                                (&mut so as *mut CUdeviceptr).cast(),
+                                (&mut sg as *mut CUdeviceptr).cast(),
+                                (&mut bo as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_reduce8_shared,
+                                (Q4_D / 256) as u32,
+                                b as u32,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                    }
+                    MoeWeightsGpu::Bf16 { gate_up, down } => {
+                        {
+                            let mut gu = gate_up.dev_ptr();
+                            let mut x = pf_x;
+                            let mut ti = pf_top8_ids;
+                            let mut mid = pf_moe_mid;
+                            let mut args: [*mut c_void; 4] = [
+                                (&mut gu as *mut CUdeviceptr).cast(),
+                                (&mut x as *mut CUdeviceptr).cast(),
+                                (&mut ti as *mut CUdeviceptr).cast(),
+                                (&mut mid as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_bf16_up_swiglu,
+                                (Q4_MOE_FF / 8) as u32,
+                                (b * Q4_TOP_K) as u32,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                        {
+                            let mut dn = down.dev_ptr();
+                            let mut mid = pf_moe_mid;
+                            let mut ti = pf_top8_ids;
+                            let mut tw = pf_top8_w;
+                            let mut so = pf_sh_out;
+                            let mut sg = pf_sh_gate;
+                            let mut bo = pf_branch;
+                            let mut args: [*mut c_void; 7] = [
+                                (&mut dn as *mut CUdeviceptr).cast(),
+                                (&mut mid as *mut CUdeviceptr).cast(),
+                                (&mut ti as *mut CUdeviceptr).cast(),
+                                (&mut tw as *mut CUdeviceptr).cast(),
+                                (&mut so as *mut CUdeviceptr).cast(),
+                                (&mut sg as *mut CUdeviceptr).cast(),
+                                (&mut bo as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_bf16_down_reduce,
+                                (Q4_D / 8) as u32,
+                                b as u32,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                    }
+                    MoeWeightsGpu::Flist {
+                        w13_codes,
+                        w13_u8_scales,
+                        w13_row_scales,
+                        w13_offsets,
+                        w2_codes,
+                        w2_u8_scales,
+                        w2_row_scales,
+                        w2_offsets,
+                        half_bpws,
+                    } => {
+                        {
+                            let mut ids = pf_top8_ids;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut pairs = (b * Q4_TOP_K) as i32;
+                            let mut args: [*mut c_void; 5] = [
+                                (&mut ids as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut pairs as *mut i32).cast(),
+                            ];
+                            self.launch(self.fns.pf_moe_group_sort, 1, 1, 256, &mut args)?;
+                        }
+                        if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                            pf_ref.x_q8_src.set(0);
+                        }
+                        {
+                            let mut x = pf_x;
+                            let mut xq = pf_flist_xq;
+                            let mut xsc = pf_flist_xsc;
+                            let mut cols = Q4_D as i32;
+                            let mut args: [*mut c_void; 4] = [
+                                (&mut x as *mut CUdeviceptr).cast(),
+                                (&mut xq as *mut CUdeviceptr).cast(),
+                                (&mut xsc as *mut CUdeviceptr).cast(),
+                                (&mut cols as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_flist_quant_act,
+                                (Q4_D / 128) as u32,
+                                b as u32,
+                                32,
+                                &mut args,
+                            )?;
+                        }
+                        {
+                            let mut wc = w13_codes.dev_ptr();
+                            let mut wu = w13_u8_scales.dev_ptr();
+                            let mut wr = w13_row_scales.dev_ptr();
+                            let mut wo = w13_offsets.ptr;
+                            let mut hb = half_bpws.ptr;
+                            let mut xq = pf_flist_xq;
+                            let mut xsc = pf_flist_xsc;
+                            let mut lut = self.flist_lut.ptr;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut mid = pf_moe_mid;
+                            let mut args: [*mut c_void; 12] = [
+                                (&mut wc as *mut CUdeviceptr).cast(),
+                                (&mut wu as *mut CUdeviceptr).cast(),
+                                (&mut wr as *mut CUdeviceptr).cast(),
+                                (&mut wo as *mut CUdeviceptr).cast(),
+                                (&mut hb as *mut CUdeviceptr).cast(),
+                                (&mut xq as *mut CUdeviceptr).cast(),
+                                (&mut xsc as *mut CUdeviceptr).cast(),
+                                (&mut lut as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut mid as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_flist_up_grouped_tc,
+                                (Q4_MOE_FF / 64) as u32,
+                                up_tile_slots,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                        {
+                            let mut mid = pf_moe_mid;
+                            let mut xq = pf_flist_xq;
+                            let mut xsc = pf_flist_xsc;
+                            let mut cols = Q4_MOE_FF as i32;
+                            let mut args: [*mut c_void; 4] = [
+                                (&mut mid as *mut CUdeviceptr).cast(),
+                                (&mut xq as *mut CUdeviceptr).cast(),
+                                (&mut xsc as *mut CUdeviceptr).cast(),
+                                (&mut cols as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_flist_quant_act,
+                                (Q4_MOE_FF / 128) as u32,
+                                (b * Q4_TOP_K) as u32,
+                                32,
+                                &mut args,
+                            )?;
+                        }
+                        {
+                            let mut wc = w2_codes.dev_ptr();
+                            let mut wu = w2_u8_scales.dev_ptr();
+                            let mut wr = w2_row_scales.dev_ptr();
+                            let mut wo = w2_offsets.ptr;
+                            let mut hb = half_bpws.ptr;
+                            let mut mq = pf_flist_xq;
+                            let mut msc = pf_flist_xsc;
+                            let mut lut = self.flist_lut.ptr;
+                            let mut tw = pf_top8_w;
+                            let mut eo = pf_exp_offsets;
+                            let mut et = pf_exp_tok_idx;
+                            let mut es = pf_exp_slot_idx;
+                            let mut bo = pf_moe_down_out;
+                            let mut args: [*mut c_void; 13] = [
+                                (&mut wc as *mut CUdeviceptr).cast(),
+                                (&mut wu as *mut CUdeviceptr).cast(),
+                                (&mut wr as *mut CUdeviceptr).cast(),
+                                (&mut wo as *mut CUdeviceptr).cast(),
+                                (&mut hb as *mut CUdeviceptr).cast(),
+                                (&mut mq as *mut CUdeviceptr).cast(),
+                                (&mut msc as *mut CUdeviceptr).cast(),
+                                (&mut lut as *mut CUdeviceptr).cast(),
+                                (&mut tw as *mut CUdeviceptr).cast(),
+                                (&mut eo as *mut CUdeviceptr).cast(),
+                                (&mut et as *mut CUdeviceptr).cast(),
+                                (&mut es as *mut CUdeviceptr).cast(),
+                                (&mut bo as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_flist_down_grouped_tc,
+                                (Q4_D / 64) as u32,
+                                down_tile_slots,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                        {
+                            let mut md = pf_moe_down_out;
+                            let mut so = pf_sh_out;
+                            let mut sg = pf_sh_gate;
+                            let mut bo = pf_branch;
+                            let mut args: [*mut c_void; 4] = [
+                                (&mut md as *mut CUdeviceptr).cast(),
+                                (&mut so as *mut CUdeviceptr).cast(),
+                                (&mut sg as *mut CUdeviceptr).cast(),
+                                (&mut bo as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.pf_moe_reduce8_shared,
+                                (Q4_D / 256) as u32,
+                                b as u32,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                    }
+                }
+                has_prev_branch = true;
+            }
+
+            // Final HC norm + mix (folding L39 branch)
+            run_pf_hc(&self.final_hc, pf_branch, pf_hc_inj)?;
+            self.pos += b;
+            chunk_tok_off += b;
+            if let Some(df2) = &mut self.dflash2 {
+                if let Some((src_r0, cap_rows)) = df2_tail {
+                    df2.skip_prefix_positions(src_r0);
+                    df2.commit_taps(cap_rows)?;
+                } else {
+                    df2.skip_prefix_positions(b);
+                }
+            }
+
+            if is_last_chunk && compute_last_logits {
+                // Keep last token's post-L39 `hc_hidden` in `self.d_hc` for MTP drafter!
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.d_hc.ptr,
+                            pf_hc + (((b - 1) * Q4_HC_D * 4) as u64),
+                            Q4_HC_D * 4,
+                            self.ctx.compute_stream,
+                        ),
+                        "DtoD(pf_last_hc)",
+                    )?;
+                }
+                let last_x_ptr = pf_x + (((b - 1) * Q4_D * 4) as u64);
+                self.gemv_dense(
+                    &self.lm_head,
+                    last_x_ptr,
+                    self.d_logits.ptr,
+                    Q4_VOCAB as i32,
+                    Q4_D as i32,
+                    0,
+                )?;
+                self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
+                let mut lg = self.d_logits.ptr;
+                let mut out = self.d_argmax.ptr;
+                let mut args: [*mut c_void; 2] = [
+                    (&mut lg as *mut CUdeviceptr).cast(),
+                    (&mut out as *mut CUdeviceptr).cast(),
+                ];
+                self.launch(self.fns.argmax_vocab, 1, 1, 256, &mut args)?;
+                let mut next_tok = 0i32;
+                self.ctx.sync_compute()?;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoH_v2)(
+                            (&mut next_tok as *mut i32).cast(),
+                            self.d_argmax.ptr,
+                            4,
+                        ),
+                        "cuMemcpyDtoH(pf_argmax)",
+                    )?;
+                }
+                last_next = next_tok as u32;
+            } else {
+                self.ctx.sync_compute()?;
+            }
+        }
+        Ok(last_next)
+    }
+}

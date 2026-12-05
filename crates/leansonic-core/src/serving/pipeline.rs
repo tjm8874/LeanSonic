@@ -23,6 +23,20 @@ pub enum GlueStage {
     LogitMask,
 }
 
+impl GlueStage {
+    #[inline]
+    pub const fn nvtx_label(self) -> &'static str {
+        match self {
+            Self::RequestParse => "GlueStage::RequestParse",
+            Self::PrefixRestore => "GlueStage::PrefixRestore",
+            Self::VramAdmission => "GlueStage::VramAdmission",
+            Self::LoopSchedule => "GlueStage::LoopSchedule",
+            Self::SpecVerify => "GlueStage::SpecVerify",
+            Self::LogitMask => "GlueStage::LogitMask",
+        }
+    }
+}
+
 /// Canonical stage order array (single source of truth for glue ordering).
 pub const CANONICAL_GLUE_STAGES: [GlueStage; 6] = [
     GlueStage::RequestParse,
@@ -34,15 +48,20 @@ pub const CANONICAL_GLUE_STAGES: [GlueStage; 6] = [
 ];
 
 /// Zero-cost state cursor enforcing canonical monotonic progression through `CANONICAL_GLUE_STAGES`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlueStageCursor {
     idx: usize,
+    #[cfg(feature = "nvtx")]
+    _nvtx_guard: Option<crate::nvtx::NvtxRangeGuard>,
 }
 
 impl GlueStageCursor {
     #[inline]
     pub const fn new() -> Self {
-        Self { idx: 0 }
+        Self {
+            idx: 0,
+            #[cfg(feature = "nvtx")]
+            _nvtx_guard: None,
+        }
     }
 
     #[inline]
@@ -64,6 +83,11 @@ impl GlueStageCursor {
             stage
         );
         self.idx = target;
+        #[cfg(feature = "nvtx")]
+        {
+            self._nvtx_guard = None;
+            self._nvtx_guard = Some(crate::nvtx::push_static(stage.nvtx_label()));
+        }
     }
 }
 
@@ -86,6 +110,7 @@ pub struct LogitMaskPipeline<'a> {
 impl<'a> LogitMaskPipeline<'a> {
     /// Apply all active logit masks in canonical deterministic order (`#450 -> #447 -> #454`).
     pub fn apply(&mut self, logits: &mut [f32]) {
+        let _nvtx = crate::nvtx_range!("GlueStage::LogitMask");
         if let Some(enforcer) = self.tool_enforcer {
             enforcer.apply_logits_mask(logits);
         }

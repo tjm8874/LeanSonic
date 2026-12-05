@@ -10,4 +10,5 @@ description = "Minimalist Lean 4-verified Blackwell LLM inference runtime core (
 [dependencies]
 
 [features]
+nvtx = []
 q38-zstd-weights = []

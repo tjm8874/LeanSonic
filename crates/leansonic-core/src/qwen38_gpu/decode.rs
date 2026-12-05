@@ -1036,6 +1036,7 @@ impl Qwen38GpuEngine {
 
     #[allow(clippy::manual_is_multiple_of)]
     pub fn prefill_tokens(&mut self, prompt_ids: &[u32]) -> Result<(u32, f64), String> {
+        let _nvtx = crate::nvtx_range!("Qwen38::Prefill");
         if prompt_ids.is_empty() {
             return Err("prefill_tokens requires at least 1 token".into());
         }
@@ -1100,6 +1101,7 @@ impl Qwen38GpuEngine {
     }
 
     pub fn forward_greedy_token(&mut self, tok: u32) -> Result<u32, String> {
+        let _nvtx = crate::nvtx_range!("Qwen38::Decode::Step");
         self.ensure_kv_capacity(self.host_pos + 1)?;
         self.ctx.bind_current()?;
         self.forward_token_internal(tok, true)
