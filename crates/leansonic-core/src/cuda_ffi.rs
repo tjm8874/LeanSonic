@@ -729,6 +729,81 @@ fn fnv1a64_pair(a: &[u8], b: &[u8]) -> u64 {
     h
 }
 
+/// Pure-Rust symbol table precheck on ELF `.cubin` (`.strtab` `\0name\0`) or PTX (`.entry name(`)
+/// module images (`Issue #498`): prevents speculative optional `cuModuleGetFunction` probes from
+/// triggering `CUDA_ERROR_NOT_FOUND` API errors under `compute-sanitizer --tool memcheck`.
+pub fn image_contains_symbol(image: &[u8], name: &str) -> bool {
+    let needle = name.as_bytes();
+    if needle.is_empty() || needle.len() > image.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut pos = 0usize;
+    while pos + needle.len() <= image.len() {
+        let Some(rel) = image[pos..].windows(needle.len()).position(|w| w == needle) else {
+            return false;
+        };
+        let idx = pos + rel;
+        let before_ok = idx == 0 || !is_ident(image[idx - 1]);
+        let end = idx + needle.len();
+        let after_ok = end == image.len() || !is_ident(image[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+type ModuleSymbolTable = Vec<(usize, std::collections::HashSet<String>)>;
+
+static MODULE_SYMBOL_CACHE: std::sync::OnceLock<std::sync::Mutex<ModuleSymbolTable>> =
+    std::sync::OnceLock::new();
+
+/// Extract and register all identifier-like `ink2_*` / `q38_*` / `q4_*` symbols from `image`
+/// for `O(1)` lookup in `optional_module_function` without `CUDA_ERROR_NOT_FOUND` driver calls.
+pub fn register_module_symbols(module: CUmodule, image: &[u8]) {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut set = std::collections::HashSet::new();
+    let mut i = 0usize;
+    while i < image.len() {
+        if image[i].is_ascii_alphabetic() || image[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < image.len() && is_ident(image[i]) {
+                i += 1;
+            }
+            let slice = &image[start..i];
+            if (4..=96).contains(&slice.len()) && slice.contains(&b'_') {
+                if let Ok(s) = core::str::from_utf8(slice) {
+                    set.insert(s.to_string());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let mtx = MODULE_SYMBOL_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut guard) = mtx.lock() {
+        let key = module as usize;
+        if let Some(slot) = guard.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = set;
+        } else {
+            guard.push((key, set));
+        }
+    }
+}
+
+pub fn registered_module_has_symbol(module: CUmodule, name: &str) -> Option<bool> {
+    let mtx = MODULE_SYMBOL_CACHE.get()?;
+    let guard = mtx.lock().ok()?;
+    let key = module as usize;
+    guard
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, set)| set.contains(name))
+}
+
 /// Compile CUDA C++ source via `libnvrtc.so` at runtime, preferring native Blackwell CUBIN
 /// (`sm_120a` on `cc 12.0` or `sm_121a` on `cc 12.1`, with `/tmp` content-addressed cache)
 /// when `arch` targets Blackwell, with seamless fallback to `compute_120` / `compute_121` PTX.

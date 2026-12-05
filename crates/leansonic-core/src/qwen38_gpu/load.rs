@@ -1550,10 +1550,19 @@ impl Qwen38GpuEngine {
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;
         self.ctx.sync_h2d()?;
+        if let Some(sc) = self.flist_scratch.borrow().as_ref() {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuStreamSynchronize)(sc.aux_stream),
+                    "sync(flist_aux_stream)",
+                )?;
+            }
+        }
         if let Some(eg) = &mut self.engram_gpu {
             eg.sync_ple_stream()?;
             eg.batch_seq = 0;
         }
+        let prev_pos = self.host_pos;
         self.host_pos = 0;
         self.logits_dirty.set(false);
         self.ple_prev2 = Q38_PLE_EOS_ID;
@@ -1591,11 +1600,47 @@ impl Qwen38GpuEngine {
                         (self.ctx.api.cuMemsetD8_v2)(state_f32.ptr, 0, state_f32.byte_len),
                         "zero(gdn.state_f32)",
                     )?;
+                } else if prev_pos > 0 {
+                    if let AttentionBranchGpu::Qsa {
+                        idx_raw_k_cache,
+                        idx_block_k_cache,
+                        ..
+                    } = &l.attn
+                    {
+                        let r_bytes = ((prev_pos + 16) * 128 * 4).min(idx_raw_k_cache.byte_len);
+                        let b_bytes =
+                            (((prev_pos + 16) / 4 + 4) * 128 * 4).min(idx_block_k_cache.byte_len);
+                        check_cu(
+                            (self.ctx.api.cuMemsetD8_v2)(idx_raw_k_cache.ptr, 0, r_bytes),
+                            "zero(qsa.idx_raw_k)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemsetD8_v2)(idx_block_k_cache.ptr, 0, b_bytes),
+                            "zero(qsa.idx_block_k)",
+                        )?;
+                    }
                 }
             }
         }
         if let Some(ref adapter) = self.loop_adapter {
             adapter.reset_states(&self.ctx)?;
+            if prev_pos > 0 {
+                unsafe {
+                    for p1q in adapter.pass1_qsa.iter().flatten() {
+                        let r_bytes = ((prev_pos + 16) * 128 * 4).min(p1q.idx_raw_k_cache.byte_len);
+                        let b_bytes = (((prev_pos + 16) / 4 + 4) * 128 * 4)
+                            .min(p1q.idx_block_k_cache.byte_len);
+                        check_cu(
+                            (self.ctx.api.cuMemsetD8_v2)(p1q.idx_raw_k_cache.ptr, 0, r_bytes),
+                            "zero(pass1_qsa.idx_raw_k)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemsetD8_v2)(p1q.idx_block_k_cache.ptr, 0, b_bytes),
+                            "zero(pass1_qsa.idx_block_k)",
+                        )?;
+                    }
+                }
+            }
         }
         unsafe {
             check_cu(

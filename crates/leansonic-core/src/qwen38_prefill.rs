@@ -220,6 +220,11 @@ impl Qwen38GpuEngine {
         sc_stride: usize,
         dst_base: CUdeviceptr,
     ) -> Result<(CUdeviceptr, CUdeviceptr, i32), String> {
+        if sc_stride < tokens {
+            return Err(format!(
+                "quant_prefill_i8_to requires sc_stride ({sc_stride}) >= tokens ({tokens})"
+            ));
+        }
         let gk = self
             .fns
             .gdn_wy
@@ -415,14 +420,15 @@ impl Qwen38GpuEngine {
             return Ok(false);
         }
         let k_groups64 = cols / 64;
-        let x_bytes = ((batch * cols + 255) & !255) + batch * k_groups64 * 4 + 256;
+        let x_sc_stride = (batch + 3) & !3;
+        let x_bytes = ((batch * cols + 255) & !255) + x_sc_stride * k_groups64 * 4 + 256;
         let dst_base = bb.work_base_ptr();
         let (wt_ptr, _) = bb.weight_tile_region(batch);
         if dst_base + (x_bytes as u64) > wt_ptr {
             return Ok(false);
         }
         let x_i8_triple =
-            self.quant_prefill_i8_to(stream, x_f32, 0, batch, cols, k_groups64, dst_base)?;
+            self.quant_prefill_i8_to(stream, x_f32, 0, batch, cols, x_sc_stride, dst_base)?;
         self.project_packed_i8(stream, bb, planes, x_i8_triple, y_f32, (rows, cols, batch))?;
         Ok(true)
     }
@@ -449,7 +455,8 @@ impl Qwen38GpuEngine {
             return Ok(false);
         }
         let k_groups64 = Q38_HC_D / 64;
-        let x_bytes = ((batch * Q38_HC_D + 255) & !255) + batch * k_groups64 * 4 + 256;
+        let x_sc_stride = (batch + 3) & !3;
+        let x_bytes = ((batch * Q38_HC_D + 255) & !255) + x_sc_stride * k_groups64 * 4 + 256;
         let normed_fp16_bytes = (batch * Q38_HC_D * 2 + 255) & !255;
         let dst_base = bb.work_base_ptr();
         let (wt_ptr, wt_cap) = bb.weight_tile_region(batch);
@@ -461,8 +468,15 @@ impl Qwen38GpuEngine {
             return Ok(false);
         }
         let use_mxfp8 = Self::use_mxfp8_dense_prefill();
-        let (mut x_q, mut x_sc, mut x_sc_st) =
-            self.quant_prefill_i8_to(stream, normed_f32, 0, batch, Q38_HC_D, k_groups64, dst_base)?;
+        let (mut x_q, mut x_sc, mut x_sc_st) = self.quant_prefill_i8_to(
+            stream,
+            normed_f32,
+            0,
+            batch,
+            Q38_HC_D,
+            x_sc_stride,
+            dst_base,
+        )?;
         let mut wi = wt_ptr;
         let mut ws = wt_ptr + ((Q38_HC_LOW * Q38_HC_D + 255) & !255) as u64;
         let (mut dw, mut dsc, mut dbi) = down_planes;
