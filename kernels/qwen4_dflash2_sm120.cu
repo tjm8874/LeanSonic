@@ -226,7 +226,8 @@ extern "C" __global__ void q4_df2_block_init(
     int32_t mask_tok,
     int32_t use_cache,
     float* __restrict__ mask_row,         // [2048]
-    float* __restrict__ x) {              // [8, 2048]
+    float* __restrict__ x,                // [8, 2048]
+    const int32_t* __restrict__ step_meta) { // optional [anchor, pos0, lo, hi]
     pdl_wait();
     pdl_trigger();
     const int t = blockIdx.x;
@@ -237,7 +238,8 @@ extern "C" __global__ void q4_df2_block_init(
         reinterpret_cast<float4*>(out)[tid + 256]    = reinterpret_cast<const float4*>(mask_row)[tid + 256];
         return;
     }
-    const int tok = (t == 0) ? anchor : mask_tok;
+    const int eff_anchor = (step_meta != nullptr) ? step_meta[0] : anchor;
+    const int tok = (t == 0) ? eff_anchor : mask_tok;
     const uint4 w = embed_bf16[static_cast<size_t>(tok) * (kD / 8) + tid];
     const float4 a = make_float4(
         bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)),
@@ -486,7 +488,8 @@ extern "C" __global__ void q4_df2_qk_prep(
     int64_t ring_layer,
     void* __restrict__ k_ring,                // [layers, cap, 256] FP32 or BF16
     void* __restrict__ v_ring,                // [layers, cap, 256] FP32 or BF16
-    int32_t kv_bf16) {
+    int32_t kv_bf16,
+    const int32_t* __restrict__ step_meta) {  // optional [anchor, pos0, lo, hi]
     pdl_wait();
     pdl_trigger();
     __shared__ float smem_hd[128];
@@ -494,7 +497,8 @@ extern "C" __global__ void q4_df2_qk_prep(
     const int r = blockIdx.y;
     const int l = blockIdx.z;
     const int d = threadIdx.x;
-    const int pos = pos0 + r;
+    const int eff_pos0 = (step_meta != nullptr) ? step_meta[1] : pos0;
+    const int pos = eff_pos0 + r;
     const float* row = qkv + static_cast<size_t>(r) * row_stride;
     auto sum = [&](int col) {
         float v = 0.0f;
@@ -622,13 +626,16 @@ extern "C" __global__ void __launch_bounds__(512, 2) q4_df2_attn_gqa8x8_split(
     const float* __restrict__ q,        // [8, 2048]
     const void* __restrict__ k_ring,    // [cap, 256] FP32 or BF16
     const void* __restrict__ v_ring,    // [cap, 256] FP32 or BF16
-    int32_t lo,
-    int32_t hi,
+    int32_t lo_arg,
+    int32_t hi_arg,
     int32_t cap,
     int32_t kv_bf16,
-    float* __restrict__ split_out) {    // [16, 8, 16, 130]: [split, t, h, (m, l, o[128])]
+    float* __restrict__ split_out,      // [16, 8, 16, 130]: [split, t, h, (m, l, o[128])]
+    const int32_t* __restrict__ step_meta) { // optional [anchor, pos0, lo, hi]
     pdl_wait();
     pdl_trigger();
+    const int32_t lo = (step_meta != nullptr) ? step_meta[2] : lo_arg;
+    const int32_t hi = (step_meta != nullptr) ? step_meta[3] : hi_arg;
     constexpr int kSplits = 16;
     constexpr int kTile = 8;
     __shared__ float4 s_k[kTile][32];   // 4,096 B
@@ -1072,9 +1079,11 @@ extern "C" __global__ void __launch_bounds__(512) q4_df2_select(
     int32_t n,
     float cap,
     int32_t* __restrict__ ids,            // [n]
-    float* __restrict__ conf) {           // [n]
+    float* __restrict__ conf,             // [n]
+    const int32_t* __restrict__ step_meta) { // optional [anchor, pos0, lo, hi]
     pdl_wait();
     pdl_trigger();
+    const int32_t eff_anchor = (step_meta != nullptr) ? step_meta[0] : anchor;
     const bool use_cap = (cap > 0.0f);
     const float inv_cap = use_cap ? __fdividef(1.0f, cap) : 0.0f;
     auto softcap = [&](float v) { return use_cap ? (cap * ptx_tanh(v * inv_cap)) : v; };
@@ -1094,8 +1103,8 @@ extern "C" __global__ void __launch_bounds__(512) q4_df2_select(
         sg[idx >> 8][idx & 255] = v;
     }
     if (threadIdx.x == 0) {
-        s_prev = anchor;
-        s_stop = (anchor < 0 || anchor >= kDf2Vocab) ? 1 : 0;
+        s_prev = eff_anchor;
+        s_stop = (eff_anchor < 0 || eff_anchor >= kDf2Vocab) ? 1 : 0;
     }
     __syncthreads();
     for (int d = 0; d < n; ++d) {

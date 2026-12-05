@@ -37,7 +37,7 @@ private def launch (name : String) (threads regs smem ctas l1 : Nat) : KernelRes
 /-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a` & `sm_121a`) Qwen4 v2.7.0 kernels (`#495`, `#506`). -/
 def q4V260Kernels : List KernelResourceSpec := [
   -- QSA Radix Top-512 + 2-CTA Sparse FlashAttention + Chunkwise-64 WY GDN + 2-CTA XOR-Swizzled TC GEMMs
-  launch "q4_qsa_select_top512_radix"      256  44 33872 1  64,
+  launch "q4_qsa_select_top512_radix"      256  91 57492 1  64,
   launch "q4_pf_qsa_flash_attn"            256 128 30292 2  64,
   launch "q4_pf_gdn_wy_prep_chunk64"       128 105 27264 2  64,
   launch "q4_pf_gdn_wy_scan_chunk64"       128 216 35840 1  64,
@@ -47,7 +47,7 @@ def q4V260Kernels : List KernelResourceSpec := [
   launch "q4_pf_hc_norm4"                  256  64    36 4 120,
   launch "q4_pf_hc_up_mix4_tc"             128 156 18432 3  64,
   launch "q4_pf_moe_nvfp4_up_grouped"      256 128 33792 2  28,
-  launch "q4_pf_moe_nvfp4_down_grouped"    256  80 13824 3  64,
+  launch "q4_pf_moe_nvfp4_down_grouped"    256  98 26112 2  64,
   launch "q4_pf_moe_flist_up_grouped_tc"   256 110 29184 2  64,
   launch "q4_pf_moe_flist_down_grouped_tc" 256  90 45312 1  64,
   -- Certified NVFP4 (`mxf4nvf4.m16n8k64`) Proxy Dual-Bound Exact 0-ULP LM Head (`#506`)
@@ -100,11 +100,11 @@ def checkQ4XorSwizzleConflictFree : Bool :=
 theorem q4_xor_swizzle_zero_bank_conflict : checkQ4XorSwizzleConflictFree = true := by decide
 
 /-- Formal SM120 `100 KiB` SMEM guard (`sglang#55251`): `q4_qsa_select_top512_radix` fits well
-below `sm120MaxSmemPerSmBytes` (`34,896 B <= 102,400 B` at `1 CTA/SM`, keeping `64 KiB` L1 intact),
+below `sm120MaxSmemPerSmBytes` (`58,516 B <= 65,536 B <= 102,400 B` at `1 CTA/SM`, keeping `64 KiB` L1 intact),
 whereas a `148 KiB` SM90/SM100 top-k kernel is rejected (`sm120CarveoutKiB = none`). -/
 theorem q4_qsa_top512_sm120_smem_guard :
-    totalSmemPerSmBytes 33872 0 1 ≤ sm120MaxSmemPerSmBytes ∧
-    sm120RemainingL1KiB (totalSmemPerSmBytes 33872 0 1) = some 64 ∧
+    totalSmemPerSmBytes 57492 0 1 ≤ sm120MaxSmemPerSmBytes ∧
+    sm120RemainingL1KiB (totalSmemPerSmBytes 57492 0 1) = some 64 ∧
     sm120CarveoutKiB (totalSmemPerSmBytes (148 * 1024) 0 1) = none := by decide
 
 /-- Deterministic QSA radix top-k comparator: higher quantized score wins, ties broken by smaller
@@ -164,17 +164,39 @@ Planar Block-128 (`Q8 / Q6 / Q4 / FP8`) Dense, Shared Expert & HC kernels (`#510
 def q4V280QuantKernels : List KernelResourceSpec := [
   launch "q4_pf_fp8_quant_act"             256  19     0 4 120,
   launch "q4_bq_i8_quant_act_w8"           256  18     0 4 120,
-  launch "q4_bq_gemv_b8"                   256  64  8960 4  64,
+  launch "q4_bq_gemv_b8"                   256  64 10240 4  64,
   launch "q4_bq_gemv_small_b8"             256  62 13056 4  64,
   launch "q4_bq_shared_gate_up_swiglu_b8"  256  80  4416 3  96,
-  launch "q4_bq_hc_down_inj_b8"            256  64 13056 4  64,
+  launch "q4_bq_hc_down_inj_b8"            256  64 10752 4  64,
   launch "q4_bq_hc_up_mix4_b8"             256  61  8256 4  64,
   launch "q4_pf_bq_gemm_tc_128x128"        256 128 33792 2  28,
-  launch "q4_pf_bq_gemm_tc_64x128"         128 169 25344 2  64,
+  launch "q4_pf_bq_gemm_tc_64x128"         256 115 25344 2  64,
   launch "q4_pf_hc_up_mix4_bq_tc"          128 178 25344 2  64]
 
 theorem q4_v280_quant_kernels_sm120_valid :
     q4V280QuantKernels.all checkSm120Kernel = true := by decide
+
+-- ============================================================================
+-- Phase 9 (v2.9.0 / Issue #516): Step 5 Roofline Kernels
+-- (2-Term `mxf4nvf4.block_scale` MoE Prefill + Solo/Verify `1r`/`multi4` GEMV)
+-- ============================================================================
+
+/-- Hardware-measured (`nvcc -Xptxas=-v` on `sm_120a` & `sm_121a`) Qwen4 v2.9.0 Step 5 kernels (`#516`). -/
+def q4V290Step5Kernels : List KernelResourceSpec := [
+  launch "q4_bq_gemv_1r_b8"                256  64  5120 4  96,
+  launch "q4_bq_gemv_multi4_b8"            256  63  2560 4  96,
+  launch "q4_pf_quant_nvfp4_2term"         128  55    24 4 120,
+  launch "q4_pf_moe_nvfp4_up_mxf4"         256 128 29184 2  64,
+  launch "q4_pf_moe_nvfp4_down_mxf4"       256  96 24064 2  64]
+
+theorem q4_v290_step5_kernels_sm120_valid :
+    q4V290Step5Kernels.all checkSm120Kernel = true := by decide
+
+/-- Zero-extra-VRAM proof (`#516`): 2-term `mxf4nvf4` activation scratch (`x_codes + x_sc + x_gs = 2,308 * b` B
+and `mid_codes + mid_sc + mid_gs = 4,640 * b` B) fits strictly inside dead `pf_qkv` and `pf_qkv_norm`
+(`8,192 * 4 * b = 32,768 * b` B each) for every batch chunk `b >= 1`. -/
+theorem q4_mxf4_scratch_fits_in_dead_qkv (b : Nat) (_hb : 1 ≤ b) :
+    2308 * b ≤ 32768 * b ∧ 4640 * b ≤ 32768 * b := by omega
 
 /-- Block-128 `int8 × int8 -> int32` exact non-overflow theorem (`#510` Gate 1):
 For every block length `k ≤ 128`, weight magnitude `w_abs ≤ 128` (`Q8: 127`, `Q6<<2: 128`,

@@ -53,9 +53,20 @@ pub(super) struct Q4VerifySnap {
     d_idx_scores_b: DeviceBuf,  // `[16, max_blocks]` F32
     d_sel_blocks_b: DeviceBuf,  // `[16, 512]` I32 (`32 KiB`)
     pub(super) verify_graphs: Vec<Option<CapturedGraphExec>>, // Per-bucket `b in 2..=16` captured verify graphs (slot 0)
+    pub(super) rollback_graphs: Vec<Option<CapturedGraphExec>>, // Per-`k_keep in 1..=15` captured GDN/QSA/PLE rollback graphs (slot 0)
+    pub(super) commit_ssm_graph: Option<CapturedGraphExec>, // Full-accept `gdn_ssm0 -> ssm_state` commit graph (slot 0)
 }
 
 impl Q4VerifySnap {
+    pub(super) fn clear_graphs(&mut self) {
+        for g in &mut self.verify_graphs {
+            *g = None;
+        }
+        for g in &mut self.rollback_graphs {
+            *g = None;
+        }
+        self.commit_ssm_graph = None;
+    }
     fn alloc(
         ctx: &Arc<CudaContextHandle>,
         layers: &[Q4LayerGpu],
@@ -96,8 +107,12 @@ impl Q4VerifySnap {
         let d_idx_scores_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * max_blocks * 4)?;
         let d_sel_blocks_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 512 * 4)?;
         let mut verify_graphs = Vec::with_capacity(Q4_VERIFY_MAX_B + 1);
+        let mut rollback_graphs = Vec::with_capacity(Q4_VERIFY_MAX_B);
         for _ in 0..=Q4_VERIFY_MAX_B {
             verify_graphs.push(None);
+        }
+        for _ in 0..Q4_VERIFY_MAX_B {
+            rollback_graphs.push(None);
         }
         Ok(Self {
             ple_snaps,
@@ -116,6 +131,8 @@ impl Q4VerifySnap {
             d_idx_scores_b,
             d_sel_blocks_b,
             verify_graphs,
+            rollback_graphs,
+            commit_ssm_graph: None,
         })
     }
 }
@@ -193,17 +210,25 @@ impl Qwen4GpuEngine {
             n_seqs,
             self.spilled_layers > 0,
         );
+        df2.curvek.probe_interval = 4;
         if !self.dense_quant_profile.is_all_bf16() && self.spilled_layers == 0 {
-            df2.curvek.cost.solo_verify_ms = 5.18;
-            df2.curvek.cost.moe_solo_frac = 0.18;
+            if matches!(self.layers[0].moe, MoeWeightsGpu::Nvfp4 { .. }) {
+                df2.curvek.cost.solo_verify_ms = 4.82;
+                df2.curvek.cost.draft_base_ms = 0.65;
+                df2.curvek.cost.draft_per_tok_ms = 0.004;
+                df2.curvek.cost.moe_solo_frac = 0.155;
+            } else {
+                df2.curvek.cost.solo_verify_ms = 5.18;
+                df2.curvek.cost.draft_base_ms = 0.68;
+                df2.curvek.cost.draft_per_tok_ms = 0.004;
+                df2.curvek.cost.moe_solo_frac = 0.16;
+            }
         }
         // Invalidate any pre-existing CUDA Graph so `record_forward_token` captures `q4_df2_tap_extract`!
         self.decode_graph_logits = None;
         self.decode_graph_nologits = None;
         if let Some(vs) = &mut self.verify_snap {
-            for g in &mut vs.verify_graphs {
-                *g = None;
-            }
+            vs.clear_graphs();
         }
         self.dflash2 = Some(df2);
         eprintln!(
@@ -224,9 +249,7 @@ impl Qwen4GpuEngine {
             self.decode_graph_logits = None;
             self.decode_graph_nologits = None;
             if let Some(vs) = &mut self.verify_snap {
-                for g in &mut vs.verify_graphs {
-                    *g = None;
-                }
+                vs.clear_graphs();
             }
         }
     }
@@ -699,11 +722,15 @@ impl Qwen4GpuEngine {
                 ];
                 self.launch(self.fns.qsa_attn_decode, 2, 32, 256, &mut a2)?;
                 let mut out = self.d_attn_out.ptr;
-                let mut a3: [*mut c_void; 4] = [
+                let mut oq_null: CUdeviceptr = 0;
+                let mut osc_null: CUdeviceptr = 0;
+                let mut a3: [*mut c_void; 6] = [
                     (&mut so as *mut CUdeviceptr).cast(),
                     (&mut sml as *mut CUdeviceptr).cast(),
                     (&mut qg as *mut CUdeviceptr).cast(),
                     (&mut out as *mut CUdeviceptr).cast(),
+                    (&mut oq_null as *mut CUdeviceptr).cast(),
+                    (&mut osc_null as *mut CUdeviceptr).cast(),
                 ];
                 self.launch(self.fns.qsa_attn_reduce, 16, 1, 256, &mut a3)?;
                 self.gemv_dense(
@@ -1111,7 +1138,6 @@ impl Qwen4GpuEngine {
         toks[0] = cur_tok;
         toks[1..b].copy_from_slice(&drafts[..d_len]);
         let base_pos = self.pos;
-        let base_pos_i32 = base_pos as i32;
         let mut ple_hist_states = [(0i64, 0i64); Q4_VERIFY_MAX_B];
 
         // 1. Gather sequential PLE embeddings into pinned host buffer & upload per-step meta
@@ -1124,7 +1150,7 @@ impl Qwen4GpuEngine {
                 ple.fp8_lut,
             )
         };
-        let h_ple_ptr = self.pf_scratch.as_ref().unwrap().h_ple_emb.host_ptr as *mut f32;
+        let h_ple_ptr = self.pf_scratch.as_ref().unwrap().h_ple_emb[0].host_ptr as *mut f32;
         let ple_host = unsafe { core::slice::from_raw_parts_mut(h_ple_ptr, b * Q4_D) };
         let h_mt_ptr = self.verify_snap.as_ref().unwrap().h_meta_toks.host_ptr as *mut i32;
         let d_metas_base = self.verify_snap.as_ref().unwrap().d_metas_packed.ptr;
@@ -1176,8 +1202,6 @@ impl Qwen4GpuEngine {
         let pf_tok_ids = pf.tok_ids.ptr;
         let pf_hc = pf.hc.ptr;
         let pf_ple_emb = pf.ple_emb.ptr;
-        let pf_qkv_norm = pf.qkv_norm.ptr;
-        let pf_attn_raw = pf.attn_raw.ptr;
         let logits_b = self.d_logits_c4.as_ref().unwrap().ptr;
         let argmax_b = self.d_argmax_c4.as_ref().unwrap().ptr;
 
@@ -1264,7 +1288,6 @@ impl Qwen4GpuEngine {
             acc += 1;
         }
         let k_keep = acc + 1;
-        let k_keep_i32 = k_keep as i32;
         let emitted: Vec<u32> = preds_i32[..k_keep].iter().map(|&x| x as u32).collect();
         self.pos = base_pos + k_keep;
         let (p1, p2) = ple_hist_states[acc];
@@ -1316,134 +1339,233 @@ impl Qwen4GpuEngine {
         self.logits_dirty_forbid
             .set(used_cert_head && self.forbid_thinking);
 
-        // Single-snapshot rollback + `0-ULP` replay of `0..k_keep` when `acc < d_len` (`0.00 ms` on full accept!)
-        if acc < d_len {
-            let vsnap = self.verify_snap.as_ref().unwrap();
-            if let Some(ple) = &self.layers[1].ple {
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                            ple.conv_hist4.ptr,
-                            vsnap.ple_snaps[acc].ptr,
-                            ple.conv_hist4.byte_len,
-                            self.ctx.compute_stream,
-                        ),
-                        "DtoD(restore_ple)",
-                    )?;
+        // Zero-SSM-Copy Verify State Commit/Rollback:
+        // - `record_verify_forward` keeps `ssm_state` untouched and writes speculative post-`b` SSM state into `gdn_ssm0`,
+        //   eliminating `120 MiB` (`30 x 2 MiB`) of DtoD copies on EVERY partial-accept window!
+        // - On full accept (`acc == d_len`): commit `gdn_ssm0 -> ssm_state` via captured `commit_ssm_graph`.
+        // - On partial accept (`acc < d_len`): replay `rollback_graphs[k_keep]` directly on untouched `ssm_state` (`0 B` SSM DtoD!).
+        let use_state_graph =
+            self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed;
+        if acc == d_len {
+            if use_state_graph {
+                let has_cg = self
+                    .verify_snap
+                    .as_ref()
+                    .and_then(|vs| vs.commit_ssm_graph.as_ref())
+                    .is_some();
+                if !has_cg {
+                    self.ctx.sync_compute()?;
+                    match CapturedGraphExec::capture(&self.ctx, |_| self.record_commit_verify_ssm())
+                    {
+                        Ok(g) => {
+                            self.verify_snap.as_mut().unwrap().commit_ssm_graph = Some(g);
+                        }
+                        Err(_) => {
+                            self.graph_capture_failed = true;
+                        }
+                    }
                 }
             }
-            let mut g_idx = 0usize;
-            let mut q_idx = 0usize;
-            for l in &self.layers {
-                match &l.attn {
-                    AttnLayerGpu::Gdn {
-                        conv_w,
-                        a_log,
-                        dt_bias,
-                        conv_state,
-                        ssm_state,
-                        ..
-                    } => {
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                                    conv_state.ptr,
-                                    vsnap.gdn_conv0[g_idx].ptr,
-                                    conv_state.byte_len,
-                                    self.ctx.compute_stream,
-                                ),
-                                "DtoD(restore_gdn_conv0)",
-                            )?;
-                            check_cu(
-                                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                                    ssm_state.ptr,
-                                    vsnap.gdn_ssm0[g_idx].ptr,
-                                    ssm_state.byte_len,
-                                    self.ctx.compute_stream,
-                                ),
-                                "DtoD(restore_gdn_ssm0)",
-                            )?;
+            if use_state_graph {
+                if let Some(cg) = self
+                    .verify_snap
+                    .as_ref()
+                    .and_then(|vs| vs.commit_ssm_graph.as_ref())
+                {
+                    cg.replay()?;
+                } else {
+                    self.record_commit_verify_ssm()?;
+                }
+            } else {
+                self.record_commit_verify_ssm()?;
+            }
+        } else {
+            if use_state_graph {
+                let has_rg = self
+                    .verify_snap
+                    .as_ref()
+                    .and_then(|vs| vs.rollback_graphs.get(k_keep).and_then(|g| g.as_ref()))
+                    .is_some();
+                if !has_rg {
+                    self.ctx.sync_compute()?;
+                    match CapturedGraphExec::capture(&self.ctx, |_| {
+                        self.record_verify_rollback(k_keep)
+                    }) {
+                        Ok(g) => {
+                            self.verify_snap.as_mut().unwrap().rollback_graphs[k_keep] = Some(g);
                         }
-                        let mut qi_ptr = vsnap.saved_qkv_in[g_idx].ptr;
-                        let mut cw = conv_w.ptr;
-                        let mut cs = conv_state.ptr;
-                        let mut qo = pf_qkv_norm;
-                        let mut sp = base_pos_i32;
-                        let mut kk = k_keep_i32;
-                        let mut sm_null: CUdeviceptr = 0;
-                        let mut ac: [*mut c_void; 7] = [
-                            (&mut qi_ptr as *mut CUdeviceptr).cast(),
-                            (&mut cw as *mut CUdeviceptr).cast(),
-                            (&mut cs as *mut CUdeviceptr).cast(),
-                            (&mut qo as *mut CUdeviceptr).cast(),
-                            (&mut sp as *mut i32).cast(),
-                            (&mut kk as *mut i32).cast(),
-                            (&mut sm_null as *mut CUdeviceptr).cast(),
-                        ];
-                        self.launch(self.fns.pf_gdn_conv_norm, 64, k_keep as u32, 128, &mut ac)?;
-                        let mut acc_cm: [*mut c_void; 5] = [
-                            (&mut qi_ptr as *mut CUdeviceptr).cast(),
-                            (&mut cs as *mut CUdeviceptr).cast(),
-                            (&mut sp as *mut i32).cast(),
-                            (&mut kk as *mut i32).cast(),
-                            (&mut sm_null as *mut CUdeviceptr).cast(),
-                        ];
-                        self.launch(self.fns.pf_gdn_conv_commit, 32, 1, 256, &mut acc_cm)?;
-                        let mut qn = pf_qkv_norm;
-                        let mut ar = vsnap.saved_a[g_idx].ptr;
-                        let mut br = vsnap.saved_b[g_idx].ptr;
-                        let mut al = a_log.ptr;
-                        let mut db = dt_bias.ptr;
-                        let mut ss = ssm_state.ptr;
-                        let mut ro = pf_attn_raw;
-                        let mut av: [*mut c_void; 8] = [
-                            (&mut qn as *mut CUdeviceptr).cast(),
-                            (&mut ar as *mut CUdeviceptr).cast(),
-                            (&mut br as *mut CUdeviceptr).cast(),
-                            (&mut al as *mut CUdeviceptr).cast(),
-                            (&mut db as *mut CUdeviceptr).cast(),
-                            (&mut ss as *mut CUdeviceptr).cast(),
-                            (&mut ro as *mut CUdeviceptr).cast(),
-                            (&mut kk as *mut i32).cast(),
-                        ];
-                        self.launch(self.fns.gdn_verify_8col, 512, 1, 256, &mut av)?;
-                        g_idx += 1;
-                    }
-                    AttnLayerGpu::Qsa {
-                        index_qk_proj,
-                        idx_raw_k_ring,
-                        ..
-                    } => {
-                        if index_qk_proj.is_some() {
-                            unsafe {
-                                check_cu(
-                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                                        idx_raw_k_ring.ptr,
-                                        vsnap.qsa_idx_ring0[q_idx].ptr,
-                                        idx_raw_k_ring.byte_len,
-                                        self.ctx.compute_stream,
-                                    ),
-                                    "DtoD(restore_qsa_ring0)",
-                                )?;
-                            }
-                            let mut ip = vsnap.saved_idx_proj[q_idx].ptr;
-                            let mut irk = idx_raw_k_ring.ptr;
-                            let mut sp = base_pos_i32;
-                            let mut kk = k_keep_i32;
-                            let mut arc: [*mut c_void; 4] = [
-                                (&mut ip as *mut CUdeviceptr).cast(),
-                                (&mut irk as *mut CUdeviceptr).cast(),
-                                (&mut sp as *mut i32).cast(),
-                                (&mut kk as *mut i32).cast(),
-                            ];
-                            self.launch(self.fns.pf_qsa_idx_ring_commit, 1, 1, 128, &mut arc)?;
+                        Err(e) => {
+                            eprintln!(
+                                "[Qwen4GpuEngine] Rollback CUDA Graph capture disabled for k_keep={k_keep} ({e})"
+                            );
+                            self.graph_capture_failed = true;
                         }
-                        q_idx += 1;
                     }
                 }
+            }
+            if use_state_graph {
+                if let Some(rg) = self
+                    .verify_snap
+                    .as_ref()
+                    .and_then(|vs| vs.rollback_graphs.get(k_keep).and_then(|x| x.as_ref()))
+                {
+                    rg.replay()?;
+                } else {
+                    self.record_verify_rollback(k_keep)?;
+                }
+            } else {
+                self.record_verify_rollback(k_keep)?;
             }
         }
         Ok((emitted, acc))
+    }
+
+    fn record_commit_verify_ssm(&self) -> Result<(), String> {
+        let vsnap = self.verify_snap.as_ref().unwrap();
+        let mut g_idx = 0usize;
+        for l in &self.layers {
+            if let AttnLayerGpu::Gdn { ssm_state, .. } = &l.attn {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            ssm_state.ptr,
+                            vsnap.gdn_ssm0[g_idx].ptr,
+                            ssm_state.byte_len,
+                            self.ctx.compute_stream,
+                        ),
+                        "DtoD(commit_gdn_ssm0)",
+                    )?;
+                }
+                g_idx += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Position-independent (`d_metas_packed` device-resident) GDN/QSA/PLE state rollback for `k_keep = acc + 1` (`1..=15`).
+    fn record_verify_rollback(&self, k_keep: usize) -> Result<(), String> {
+        let acc = k_keep - 1;
+        let k_keep_i32 = k_keep as i32;
+        let vsnap = self.verify_snap.as_ref().unwrap();
+        let d_metas_base = vsnap.d_metas_packed.ptr;
+        let pf_qkv_norm = self.pf_scratch.as_ref().unwrap().qkv_norm.ptr;
+        if let Some(ple) = &self.layers[1].ple {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        ple.conv_hist4.ptr,
+                        vsnap.ple_snaps[acc].ptr,
+                        ple.conv_hist4.byte_len,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(restore_ple)",
+                )?;
+            }
+        }
+        let mut g_idx = 0usize;
+        let mut q_idx = 0usize;
+        for l in &self.layers {
+            match &l.attn {
+                AttnLayerGpu::Gdn {
+                    conv_w,
+                    a_log,
+                    dt_bias,
+                    conv_state,
+                    ssm_state,
+                    ..
+                } => {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                conv_state.ptr,
+                                vsnap.gdn_conv0[g_idx].ptr,
+                                conv_state.byte_len,
+                                self.ctx.compute_stream,
+                            ),
+                            "DtoD(restore_gdn_conv0)",
+                        )?;
+                    }
+                    let mut qi_ptr = vsnap.saved_qkv_in[g_idx].ptr;
+                    let mut cw = conv_w.ptr;
+                    let mut cs = conv_state.ptr;
+                    let mut qo = pf_qkv_norm;
+                    let mut sp_unused = 0i32;
+                    let mut kk = k_keep_i32;
+                    let mut sm = d_metas_base;
+                    let mut ac: [*mut c_void; 7] = [
+                        (&mut qi_ptr as *mut CUdeviceptr).cast(),
+                        (&mut cw as *mut CUdeviceptr).cast(),
+                        (&mut cs as *mut CUdeviceptr).cast(),
+                        (&mut qo as *mut CUdeviceptr).cast(),
+                        (&mut sp_unused as *mut i32).cast(),
+                        (&mut kk as *mut i32).cast(),
+                        (&mut sm as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(self.fns.pf_gdn_conv_norm, 64, k_keep as u32, 128, &mut ac)?;
+                    let mut acc_cm: [*mut c_void; 5] = [
+                        (&mut qi_ptr as *mut CUdeviceptr).cast(),
+                        (&mut cs as *mut CUdeviceptr).cast(),
+                        (&mut sp_unused as *mut i32).cast(),
+                        (&mut kk as *mut i32).cast(),
+                        (&mut sm as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(self.fns.pf_gdn_conv_commit, 32, 1, 256, &mut acc_cm)?;
+                    let mut qn = pf_qkv_norm;
+                    let mut ar = vsnap.saved_a[g_idx].ptr;
+                    let mut br = vsnap.saved_b[g_idx].ptr;
+                    let mut al = a_log.ptr;
+                    let mut db = dt_bias.ptr;
+                    let mut ss_in_null: CUdeviceptr = 0;
+                    let mut ss = ssm_state.ptr;
+                    let mut ro_null: CUdeviceptr = 0;
+                    let mut av: [*mut c_void; 9] = [
+                        (&mut qn as *mut CUdeviceptr).cast(),
+                        (&mut ar as *mut CUdeviceptr).cast(),
+                        (&mut br as *mut CUdeviceptr).cast(),
+                        (&mut al as *mut CUdeviceptr).cast(),
+                        (&mut db as *mut CUdeviceptr).cast(),
+                        (&mut ss_in_null as *mut CUdeviceptr).cast(),
+                        (&mut ss as *mut CUdeviceptr).cast(),
+                        (&mut ro_null as *mut CUdeviceptr).cast(),
+                        (&mut kk as *mut i32).cast(),
+                    ];
+                    self.launch(self.fns.gdn_verify_8col, 512, 1, 256, &mut av)?;
+                    g_idx += 1;
+                }
+                AttnLayerGpu::Qsa {
+                    index_qk_proj,
+                    idx_raw_k_ring,
+                    ..
+                } => {
+                    if index_qk_proj.is_some() {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                    idx_raw_k_ring.ptr,
+                                    vsnap.qsa_idx_ring0[q_idx].ptr,
+                                    idx_raw_k_ring.byte_len,
+                                    self.ctx.compute_stream,
+                                ),
+                                "DtoD(restore_qsa_ring0)",
+                            )?;
+                        }
+                        let mut ip = vsnap.saved_idx_proj[q_idx].ptr;
+                        let mut irk = idx_raw_k_ring.ptr;
+                        let mut sm = d_metas_base;
+                        let mut kk = k_keep_i32;
+                        let mut arc: [*mut c_void; 4] = [
+                            (&mut ip as *mut CUdeviceptr).cast(),
+                            (&mut irk as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut kk as *mut i32).cast(),
+                        ];
+                        self.launch(self.fns.vf_qsa_idx_ring_commit, 1, 1, 128, &mut arc)?;
+                    }
+                    q_idx += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Position-independent 40-layer speculative forward verification pass (`b` tokens),
@@ -1606,7 +1728,7 @@ impl Qwen4GpuEngine {
                     b_i32,
                     0,
                 )?;
-                for (t, ple_snap) in vsnap.ple_snaps.iter().enumerate().take(b) {
+                for t in 0..b {
                     let mptr = d_metas_base + (t * 8) as u64;
                     let mut hc = pf_hc + (t * Q4_HC_D * 4) as u64;
                     let mut kr = pf_ple_key + (t * Q4_HC_D * 4) as u64;
@@ -1631,7 +1753,7 @@ impl Qwen4GpuEngine {
                         (&mut zc as *mut i32).cast(),
                     ];
                     self.launch(self.fns.ple_gate_conv, 4, 1, 256, &mut a)?;
-                    if t + 1 < b {
+                    if let Some(ple_snap) = vsnap.ple_snaps.get(t).filter(|_| t + 1 < b) {
                         unsafe {
                             check_cu(
                                 (self.ctx.api.cuMemcpyDtoDAsync_v2)(
@@ -1665,8 +1787,41 @@ impl Qwen4GpuEngine {
                     let a_save = vsnap.saved_a[gi].ptr;
                     let b_save = vsnap.saved_b[gi].ptr;
                     let _ = pf_qkv;
-                    self.gemv_dense_b8(in_proj_qkv, pf_x, qkv_save, 8192, Q4_D as i32, b_i32, 0)?;
-                    self.gemv_dense_b8(in_proj_z, pf_x, pf_z, 4096, Q4_D as i32, b_i32, 0)?;
+                    match (in_proj_qkv, in_proj_z) {
+                        (DenseWeight::BlockQuant(bq_qkv), DenseWeight::BlockQuant(bq_z))
+                            if bq_qkv.fmt == bq_z.fmt =>
+                        {
+                            let (xq_p, xs_p) =
+                                if b > 1 && bq_qkv.fmt != dense_quant::Q4DenseFmt::Fp8 {
+                                    self.ensure_verify_xq_i8(pf_x, Q4_D as i32, b_i32)?
+                                } else {
+                                    (0, 0)
+                                };
+                            self.gemv_bq_multi4_launch(
+                                (bq_qkv, qkv_save, 8192),
+                                (bq_z, pf_z, 4096),
+                                None,
+                                None,
+                                pf_x,
+                                xq_p,
+                                xs_p,
+                                Q4_D as i32,
+                                b_i32,
+                            )?;
+                        }
+                        _ => {
+                            self.gemv_dense_b8(
+                                in_proj_qkv,
+                                pf_x,
+                                qkv_save,
+                                8192,
+                                Q4_D as i32,
+                                b_i32,
+                                0,
+                            )?;
+                            self.gemv_dense_b8(in_proj_z, pf_x, pf_z, 4096, Q4_D as i32, b_i32, 0)?;
+                        }
+                    }
                     self.gemv_small_pair_b8(
                         in_proj_a.ptr,
                         in_proj_b.ptr,
@@ -1680,7 +1835,7 @@ impl Qwen4GpuEngine {
                         0,
                         0,
                     )?;
-                    // Save 1 pre-verify snapshot (`63.8 MiB` total across 30 layers, 0 rollback on full accept!)
+                    // Save `conv_state` snapshot (`3.75 MiB` total; `ssm_state` stays read-only via `ssm_in`!)
                     unsafe {
                         check_cu(
                             (self.ctx.api.cuMemcpyDtoDAsync_v2)(
@@ -1690,15 +1845,6 @@ impl Qwen4GpuEngine {
                                 self.ctx.compute_stream,
                             ),
                             "DtoD(gdn_conv0)",
-                        )?;
-                        check_cu(
-                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                                vsnap.gdn_ssm0[gi].ptr,
-                                ssm_state.ptr,
-                                ssm_state.byte_len,
-                                self.ctx.compute_stream,
-                            ),
-                            "DtoD(gdn_ssm0)",
                         )?;
                     }
                     // 2D token-parallel Conv1d+L2Norm + 512-CTA 8-Col Value-Tile GDN Verify (`0-ULP == gdn_decode_step`!)
@@ -1742,16 +1888,18 @@ impl Qwen4GpuEngine {
                         let mut br = b_save;
                         let mut al = a_log.ptr;
                         let mut db = dt_bias.ptr;
-                        let mut ss = ssm_state.ptr;
+                        let mut ss_in = ssm_state.ptr;
+                        let mut ss_out = vsnap.gdn_ssm0[gi].ptr;
                         let mut ro = pf_attn_raw;
                         let mut bb = b_i32;
-                        let mut av: [*mut c_void; 8] = [
+                        let mut av: [*mut c_void; 9] = [
                             (&mut qn as *mut CUdeviceptr).cast(),
                             (&mut ar as *mut CUdeviceptr).cast(),
                             (&mut br as *mut CUdeviceptr).cast(),
                             (&mut al as *mut CUdeviceptr).cast(),
                             (&mut db as *mut CUdeviceptr).cast(),
-                            (&mut ss as *mut CUdeviceptr).cast(),
+                            (&mut ss_in as *mut CUdeviceptr).cast(),
+                            (&mut ss_out as *mut CUdeviceptr).cast(),
                             (&mut ro as *mut CUdeviceptr).cast(),
                             (&mut bb as *mut i32).cast(),
                         ];
@@ -1762,18 +1910,41 @@ impl Qwen4GpuEngine {
                         let mut zi = pf_z;
                         let mut nw = norm_w.ptr;
                         let mut ao = pf_attn_out;
+                        let fuse_i8 = b > 1
+                            && matches!(
+                                out_proj,
+                                DenseWeight::Q8 { .. }
+                                    | DenseWeight::BlockQuant(dense_quant::BlockQuantGpu {
+                                        fmt: dense_quant::Q4DenseFmt::Q8
+                                            | dense_quant::Q4DenseFmt::Q6
+                                            | dense_quant::Q4DenseFmt::Q4,
+                                        ..
+                                    })
+                            );
                         let mut aob_null: CUdeviceptr = 0;
-                        let mut an: [*mut c_void; 5] = [
+                        let mut oq = if fuse_i8 { pf_flist_xq } else { 0 };
+                        let mut osc = if fuse_i8 { pf_flist_xsc } else { 0 };
+                        let mut qf = if fuse_i8 { 0i32 } else { -1i32 };
+                        let mut an: [*mut c_void; 8] = [
                             (&mut ro as *mut CUdeviceptr).cast(),
                             (&mut zi as *mut CUdeviceptr).cast(),
                             (&mut nw as *mut CUdeviceptr).cast(),
                             (&mut ao as *mut CUdeviceptr).cast(),
                             (&mut aob_null as *mut CUdeviceptr).cast(),
+                            (&mut oq as *mut CUdeviceptr).cast(),
+                            (&mut osc as *mut CUdeviceptr).cast(),
+                            (&mut qf as *mut i32).cast(),
                         ];
                         self.launch(self.fns.pf_gdn_out_norm, 32, b as u32, 128, &mut an)?;
-                    }
-                    if let Some(pf_ref) = self.pf_scratch.as_ref() {
-                        pf_ref.x_q8_src.set(0);
+                        if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                            if fuse_i8 {
+                                pf_ref.x_q8_src.set(pf_attn_out);
+                                pf_ref.x_quant_fmt.set(0);
+                            } else {
+                                pf_ref.x_q8_src.set(0);
+                                pf_ref.x_quant_fmt.set(-1);
+                            }
+                        }
                     }
                     self.gemv_dense_b8(
                         out_proj,
@@ -1784,6 +1955,10 @@ impl Qwen4GpuEngine {
                         b_i32,
                         0,
                     )?;
+                    if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                        pf_ref.x_q8_src.set(0);
+                        pf_ref.x_quant_fmt.set(-1);
+                    }
                     gi += 1;
                 }
                 AttnLayerGpu::Qsa {
@@ -1803,29 +1978,80 @@ impl Qwen4GpuEngine {
                     idx_raw_k_ring,
                     idx_block_k,
                 } => {
-                    self.gemv_dense_b8(q_proj, pf_x, pf_qkv, 8192, Q4_D as i32, b_i32, 0)?;
-                    match (k_proj, v_proj) {
-                        (DenseWeight::Bf16(kb), DenseWeight::Bf16(vb)) => {
-                            self.gemv_small_pair_b8(
-                                kb.ptr,
-                                vb.ptr,
+                    let idx_save = vsnap.saved_idx_proj[qi].ptr;
+                    let mut idx_already_computed = false;
+                    match (q_proj, k_proj, v_proj) {
+                        (
+                            DenseWeight::BlockQuant(bq_q),
+                            DenseWeight::BlockQuant(bq_k),
+                            DenseWeight::BlockQuant(bq_v),
+                        ) if bq_q.fmt == bq_k.fmt && bq_q.fmt == bq_v.fmt => {
+                            let t3_idx = match index_qk_proj {
+                                Some(DenseWeight::BlockQuant(bq_idx)) if bq_idx.fmt == bq_q.fmt => {
+                                    idx_already_computed = true;
+                                    Some((bq_idx, idx_save, 640))
+                                }
+                                _ => None,
+                            };
+                            let (xq_p, xs_p) = if b > 1 && bq_q.fmt != dense_quant::Q4DenseFmt::Fp8
+                            {
+                                self.ensure_verify_xq_i8(pf_x, Q4_D as i32, b_i32)?
+                            } else {
+                                (0, 0)
+                            };
+                            self.gemv_bq_multi4_launch(
+                                (bq_q, pf_qkv, 8192),
+                                (bq_k, pf_k_tmp, 512),
+                                Some((bq_v, pf_v_tmp, 512)),
+                                t3_idx,
                                 pf_x,
-                                pf_k_tmp,
-                                pf_v_tmp,
-                                512,
-                                512,
+                                xq_p,
+                                xs_p,
                                 Q4_D as i32,
                                 b_i32,
-                                0,
-                                0,
                             )?;
                         }
                         _ => {
-                            self.gemv_dense_b8(k_proj, pf_x, pf_k_tmp, 512, Q4_D as i32, b_i32, 0)?;
-                            self.gemv_dense_b8(v_proj, pf_x, pf_v_tmp, 512, Q4_D as i32, b_i32, 0)?;
+                            self.gemv_dense_b8(q_proj, pf_x, pf_qkv, 8192, Q4_D as i32, b_i32, 0)?;
+                            match (k_proj, v_proj) {
+                                (DenseWeight::Bf16(kb), DenseWeight::Bf16(vb)) => {
+                                    self.gemv_small_pair_b8(
+                                        kb.ptr,
+                                        vb.ptr,
+                                        pf_x,
+                                        pf_k_tmp,
+                                        pf_v_tmp,
+                                        512,
+                                        512,
+                                        Q4_D as i32,
+                                        b_i32,
+                                        0,
+                                        0,
+                                    )?;
+                                }
+                                _ => {
+                                    self.gemv_dense_b8(
+                                        k_proj,
+                                        pf_x,
+                                        pf_k_tmp,
+                                        512,
+                                        Q4_D as i32,
+                                        b_i32,
+                                        0,
+                                    )?;
+                                    self.gemv_dense_b8(
+                                        v_proj,
+                                        pf_x,
+                                        pf_v_tmp,
+                                        512,
+                                        Q4_D as i32,
+                                        b_i32,
+                                        0,
+                                    )?;
+                                }
+                            }
                         }
                     }
-                    let idx_save = vsnap.saved_idx_proj[qi].ptr;
                     if let Some(idx_proj) = index_qk_proj {
                         unsafe {
                             check_cu(
@@ -1838,7 +2064,17 @@ impl Qwen4GpuEngine {
                                 "DtoD(qsa_idx_ring0)",
                             )?;
                         }
-                        self.gemv_dense_b8(idx_proj, pf_x, idx_save, 640, Q4_D as i32, b_i32, 0)?;
+                        if !idx_already_computed {
+                            self.gemv_dense_b8(
+                                idx_proj,
+                                pf_x,
+                                idx_save,
+                                640,
+                                Q4_D as i32,
+                                b_i32,
+                                0,
+                            )?;
+                        }
                     }
                     // 1. Batched Q/K RMSNorm + Partial RoPE + KV Write across all `b` tokens (`1` launch instead of `b`!)
                     {
@@ -1966,18 +2202,39 @@ impl Qwen4GpuEngine {
                             (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                         ];
                         self.launch_3d(self.fns.qsa_attn_decode, 2, 32, b as u32, 256, &mut a2)?;
+                        let fuse_o_i8 = b > 1
+                            && matches!(
+                                o_proj,
+                                DenseWeight::Q8 { .. }
+                                    | DenseWeight::BlockQuant(dense_quant::BlockQuantGpu {
+                                        fmt: dense_quant::Q4DenseFmt::Q8
+                                            | dense_quant::Q4DenseFmt::Q6
+                                            | dense_quant::Q4DenseFmt::Q4,
+                                        ..
+                                    })
+                            );
                         let mut qg = pf_q_gate;
                         let mut out = pf_attn_out;
-                        let mut a3: [*mut c_void; 4] = [
+                        let mut oq = if fuse_o_i8 { pf_flist_xq } else { 0 };
+                        let mut osc = if fuse_o_i8 { pf_flist_xsc } else { 0 };
+                        let mut a3: [*mut c_void; 6] = [
                             (&mut so as *mut CUdeviceptr).cast(),
                             (&mut sml as *mut CUdeviceptr).cast(),
                             (&mut qg as *mut CUdeviceptr).cast(),
                             (&mut out as *mut CUdeviceptr).cast(),
+                            (&mut oq as *mut CUdeviceptr).cast(),
+                            (&mut osc as *mut CUdeviceptr).cast(),
                         ];
                         self.launch(self.fns.qsa_attn_reduce, 16, b as u32, 256, &mut a3)?;
-                    }
-                    if let Some(pf_ref) = self.pf_scratch.as_ref() {
-                        pf_ref.x_q8_src.set(0);
+                        if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                            if fuse_o_i8 {
+                                pf_ref.x_q8_src.set(pf_attn_out);
+                                pf_ref.x_quant_fmt.set(0);
+                            } else {
+                                pf_ref.x_q8_src.set(0);
+                                pf_ref.x_quant_fmt.set(-1);
+                            }
+                        }
                     }
                     self.gemv_dense_b8(
                         o_proj,
@@ -1988,6 +2245,10 @@ impl Qwen4GpuEngine {
                         b_i32,
                         0,
                     )?;
+                    if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                        pf_ref.x_q8_src.set(0);
+                        pf_ref.x_quant_fmt.set(-1);
+                    }
                     qi += 1;
                 }
             }
@@ -2112,11 +2373,17 @@ impl Qwen4GpuEngine {
                     let mut u = pf_sh_u;
                     let mut o = pf_sh_mid;
                     let mut ob_null: CUdeviceptr = 0;
-                    let mut asw: [*mut c_void; 4] = [
+                    let mut oq_null: CUdeviceptr = 0;
+                    let mut osc_null: CUdeviceptr = 0;
+                    let mut qf = -1i32;
+                    let mut asw: [*mut c_void; 7] = [
                         (&mut g as *mut CUdeviceptr).cast(),
                         (&mut u as *mut CUdeviceptr).cast(),
                         (&mut o as *mut CUdeviceptr).cast(),
                         (&mut ob_null as *mut CUdeviceptr).cast(),
+                        (&mut oq_null as *mut CUdeviceptr).cast(),
+                        (&mut osc_null as *mut CUdeviceptr).cast(),
+                        (&mut qf as *mut i32).cast(),
                     ];
                     self.launch(self.fns.pf_shared_swiglu, 1, b as u32, 128, &mut asw)?;
                 }
@@ -2599,8 +2866,20 @@ impl Qwen4GpuEngine {
             return Ok((vec![t], 0, 0, false));
         }
 
+        // 0. High-Confidence Exact Context-Copy Fast-Path (`min_match >= 16` across full `16K–128K` context!):
+        //    Skips GPU drafting (`0.002 ms` vs `~0.68 ms`!) and verifies up to `cap <= 15` (`B <= 16`) in 1 shot
+        //    ONLY on genuine multi-token verbatim spans (`0` false-trigger `B=16` rollbacks on non-looping code!).
+        let exact_copy = SuffixDrafter::copy_run(history, cur_tok, 16, cap);
+        if exact_copy.len() >= 4 {
+            let d = exact_copy.len();
+            let (emitted, acc) = {
+                let _nvtx = crate::nvtx_range!("Qwen4::Spec::Verify_Copy_B{}", 1 + d);
+                self.verify_spec_tokens(cur_tok, &exact_copy)?
+            };
+            return Ok((emitted, d, acc, true));
+        }
+
         // 1. Native Qwen4 DFlash2 8-token block-diffusion drafter + CurveK (#496) / AdaptiveProseGate (#495):
-        //    DFlash2 always runs first (`1..=7`), never hijacked by naive 2-gram SuffixDrafter!
         if self.dflash2.is_some() {
             let slot = self.active_slot;
             let k_rec = {
@@ -2614,11 +2893,17 @@ impl Qwen4GpuEngine {
                 }
             };
             if k_rec == 0 {
+                let was_warm_solo = self.spilled_layers > 0
+                    || self.active_slot != 0
+                    || self.graph_capture_failed
+                    || self.decode_graph_logits.is_some();
                 let t_step = Instant::now();
                 let t = self.forward_token(cur_tok, true)?;
-                let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
-                if let Some(df2) = &mut self.dflash2 {
-                    df2.curvek.cost.observe_step_ms(1, 0, step_ms);
+                if was_warm_solo {
+                    let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(df2) = &mut self.dflash2 {
+                        df2.curvek.cost.observe_step_ms(1, 0, step_ms);
+                    }
                 }
                 return Ok((vec![t], 0, 0, false));
             }
@@ -2629,18 +2914,16 @@ impl Qwen4GpuEngine {
             };
             let d_df2 = df2_drafts.len();
             if d_df2 > 0 {
-                // Optional intra-window Neural -> Suffix continuation ONLY beyond slot 7 (`cap > 7 && d_df2 == 7`)!
+                // High-precision intra-window Neural -> Exact-Suffix continuation ONLY when `min_match >= 6`
+                // (avoids noisy 2-gram rollbacks & `gy=2` jumps on non-repeating code!).
                 if cap > 7 && d_df2 == 7 {
                     let mut ext_hist = Vec::with_capacity(history.len() + 1 + d_df2);
                     ext_hist.extend_from_slice(history);
                     ext_hist.push(cur_tok);
                     ext_hist.extend_from_slice(&df2_drafts[..d_df2 - 1]);
-                    let tail = SuffixDrafter::draft_from_history(
-                        &ext_hist,
-                        df2_drafts[d_df2 - 1],
-                        cap - 7,
-                    );
-                    if tail.len() >= 2 {
+                    let tail =
+                        SuffixDrafter::copy_run(&ext_hist, df2_drafts[d_df2 - 1], 6, cap - 7);
+                    if tail.len() >= 3 {
                         df2_drafts.extend_from_slice(&tail);
                     }
                 }
@@ -2673,8 +2956,8 @@ impl Qwen4GpuEngine {
             }
         }
 
-        // 2. Confident zero-cost context-copy SuffixDrafter when DFlash2 is absent (`MTP` / fallback)
-        let suf = SuffixDrafter::draft_from_history(history, cur_tok, cap);
+        // 2. Confident zero-cost full-context SuffixDrafter when DFlash2 is absent (`MTP` / fallback)
+        let suf = SuffixDrafter::draft_long_context(history, cur_tok, cap);
         if suf.len() >= 2 {
             let d = suf.len();
             let (emitted, acc) = self.verify_spec_tokens(cur_tok, &suf)?;

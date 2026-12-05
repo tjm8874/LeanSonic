@@ -677,7 +677,9 @@ impl Qwen4GpuEngine {
                         };
                         let mut out = pf_attn_out + (s * 4096 * 4) as u64;
                         let mut sm = mptr;
-                        let mut args: [*mut c_void; 12] = [
+                        let mut oq_null: CUdeviceptr = 0;
+                        let mut osc_null: CUdeviceptr = 0;
+                        let mut args: [*mut c_void; 14] = [
                             (&mut qkv as *mut CUdeviceptr).cast(),
                             (&mut z as *mut CUdeviceptr).cast(),
                             (&mut a as *mut CUdeviceptr).cast(),
@@ -690,6 +692,8 @@ impl Qwen4GpuEngine {
                             (&mut ss as *mut CUdeviceptr).cast(),
                             (&mut out as *mut CUdeviceptr).cast(),
                             (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut oq_null as *mut CUdeviceptr).cast(),
+                            (&mut osc_null as *mut CUdeviceptr).cast(),
                         ];
                         self.launch(self.fns.gdn_decode_step, 32, 1, 256, &mut args)?;
                     }
@@ -860,11 +864,15 @@ impl Qwen4GpuEngine {
                         ];
                         self.launch(self.fns.qsa_attn_decode, 2, 32, 256, &mut a2)?;
                         let mut out = pf_attn_out + (s * 4096 * 4) as u64;
-                        let mut a3: [*mut c_void; 4] = [
+                        let mut oq_null: CUdeviceptr = 0;
+                        let mut osc_null: CUdeviceptr = 0;
+                        let mut a3: [*mut c_void; 6] = [
                             (&mut so as *mut CUdeviceptr).cast(),
                             (&mut sml as *mut CUdeviceptr).cast(),
                             (&mut qg as *mut CUdeviceptr).cast(),
                             (&mut out as *mut CUdeviceptr).cast(),
+                            (&mut oq_null as *mut CUdeviceptr).cast(),
+                            (&mut osc_null as *mut CUdeviceptr).cast(),
                         ];
                         self.launch(self.fns.qsa_attn_reduce, 16, 1, 256, &mut a3)?;
                     }
@@ -937,11 +945,17 @@ impl Qwen4GpuEngine {
                 let mut u = pf_sh_u;
                 let mut o = pf_sh_mid;
                 let mut ob_null: CUdeviceptr = 0;
-                let mut asw: [*mut c_void; 4] = [
+                let mut oq_null: CUdeviceptr = 0;
+                let mut osc_null: CUdeviceptr = 0;
+                let mut qf = -1i32;
+                let mut asw: [*mut c_void; 7] = [
                     (&mut g as *mut CUdeviceptr).cast(),
                     (&mut u as *mut CUdeviceptr).cast(),
                     (&mut o as *mut CUdeviceptr).cast(),
                     (&mut ob_null as *mut CUdeviceptr).cast(),
+                    (&mut oq_null as *mut CUdeviceptr).cast(),
+                    (&mut osc_null as *mut CUdeviceptr).cast(),
+                    (&mut qf as *mut i32).cast(),
                 ];
                 self.launch(self.fns.pf_shared_swiglu, 1, c as u32, 128, &mut asw)?;
             }

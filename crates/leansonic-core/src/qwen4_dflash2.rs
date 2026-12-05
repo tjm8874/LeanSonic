@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
-    CudaContextHandle, DeviceBuf, PinnedHostBuf,
+    CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::cuda_ffi::{launch_pdl_3d, repack_bf16_to_planar_q8_64, PlanarQ8Gpu};
 use crate::safetensors::MappedSafeTensors;
@@ -238,6 +238,7 @@ struct Q4Df2Scratch {
     attn_split: DeviceBuf,
     xq: DeviceBuf,
     xs: DeviceBuf,
+    step_meta: DeviceBuf,
 }
 
 impl Q4Df2Scratch {
@@ -263,6 +264,7 @@ impl Q4Df2Scratch {
             attn_split: f(16 * rows * 16 * 130)?,
             xq: DeviceBuf::alloc_zeroed(ctx, rows * Q4_DF2_TAPS * Q4_DF2_D)?,
             xs: f(rows * Q4_DF2_TAPS * Q4_DF2_D / 64)?,
+            step_meta: DeviceBuf::alloc_zeroed(ctx, 32)?,
         })
     }
 }
@@ -378,6 +380,8 @@ pub struct Qwen4DFlash2Drafter {
     pub curvek: crate::spec_curvek::CurveKController,
     pub use_curvek: bool,
     pub fixed_k: bool,
+    draft_graphs: Vec<[Option<CapturedGraphExec>; Q4_DF2_BLOCK]>,
+    graph_failed: bool,
 }
 
 macro_rules! args {
@@ -576,7 +580,7 @@ impl Qwen4DFlash2Drafter {
         let k_norm_all = DeviceBuf::from_host_bytes(ctx, &k_norms)?;
         let k_ring_all = DeviceBuf::alloc_zeroed(ctx, ring_bytes)?;
         let v_ring_all = DeviceBuf::alloc_zeroed(ctx, ring_bytes)?;
-        let pinned_out = PinnedHostBuf::alloc_zeroed(ctx, n_seqs * 64)?;
+        let pinned_out = PinnedHostBuf::alloc_zeroed(ctx, n_seqs * 96)?;
 
         // Build `272.8 MiB` Q4_64 draft head when free VRAM still leaves >= 900 MiB headroom
         // (or unconditionally when target `lm_head` is BF16, since `q8row_head` requires Q8).
@@ -625,6 +629,10 @@ impl Qwen4DFlash2Drafter {
             curvek: crate::spec_curvek::CurveKController::for_qwen4_dflash2(n_seqs, false),
             use_curvek: false,
             fixed_k: false,
+            draft_graphs: (0..n_seqs)
+                .map(|_| core::array::from_fn(|_| None))
+                .collect(),
+            graph_failed: false,
         })
     }
 
@@ -950,6 +958,7 @@ impl Qwen4DFlash2Drafter {
                 2 * Q4_DF2_KV,
                 self.ctx_end + r0,
                 m,
+                0,
             )?;
             r0 += m;
         }
@@ -1114,6 +1123,7 @@ impl Qwen4DFlash2Drafter {
         layer_cols: usize,
         pos0: usize,
         rows: usize,
+        step_meta_ptr: CUdeviceptr,
     ) -> Result<(), String> {
         let mut pqkv = self.scr.skp.ptr;
         let (mut ns, mut ss, mut rs) = (
@@ -1134,7 +1144,8 @@ impl Qwen4DFlash2Drafter {
         let mut kr = self.k_ring_all.ptr + self.ring_layer(li);
         let mut vr = self.v_ring_all.ptr + self.ring_layer(li);
         let mut kb = self.kv_bf16 as i32;
-        let mut a = args![pqkv, ns, ss, rs, kc, lc, pq, pqn, pkn, pf, p0, cap, rl, kr, vr, kb];
+        let mut psm = step_meta_ptr;
+        let mut a = args![pqkv, ns, ss, rs, kc, lc, pq, pqn, pkn, pf, p0, cap, rl, kr, vr, kb, psm];
         let gx = if with_q { 18 } else { 2 };
         self.launch(
             stream,
@@ -1145,32 +1156,31 @@ impl Qwen4DFlash2Drafter {
         )
     }
 
-    /// Runs a single parallel 8-token DFlash2 block-diffusion draft step and returns up to `max_k`
-    /// (`<= 7`) candidate token IDs whose cumulative calibrated confidence exceeds `self.tau`.
-    pub fn draft_tokens(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_draft_body(
+        &self,
+        stream: CUstream,
         embed_ptr: CUdeviceptr,
         target_head: Q4TargetHeadRef,
         next_tok: u32,
-        max_k: usize,
-    ) -> Result<Vec<u32>, String> {
-        let n = max_k.min(Q4_DF2_BLOCK - 1);
-        if n == 0 || self.ctx_end == 0 {
-            return Ok(Vec::new());
-        }
-        let stream = self.ctx.compute_stream;
-        let pos = self.ctx_end;
+        pos: usize,
+        lo: usize,
+        hi: usize,
+        n: usize,
+        step_meta_ptr: CUdeviceptr,
+    ) -> Result<(), String> {
         let s = &self.scr;
         {
-            let (mut pe, mut an, mut mt, mut uc, mut pm, mut px) = (
+            let (mut pe, mut an, mut mt, mut uc, mut pm, mut px, mut psm) = (
                 embed_ptr,
                 next_tok as i32,
                 Q4_DF2_MASK_TOKEN,
                 self.mask_ready as i32,
                 s.mask_row.ptr,
                 s.x.ptr,
+                step_meta_ptr,
             );
-            let mut a = args![pe, an, mt, uc, pm, px];
+            let mut a = args![pe, an, mt, uc, pm, px, psm];
             self.launch(
                 stream,
                 self.fns.block_init,
@@ -1179,7 +1189,6 @@ impl Qwen4DFlash2Drafter {
                 &mut a,
             )?;
         }
-        let lo = self.lo.max((pos + 1).saturating_sub(Q4_DF2_WINDOW));
         let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
         for li in 0..Q4_DF2_LAYERS {
             let l = &self.layers[li];
@@ -1197,17 +1206,18 @@ impl Qwen4DFlash2Drafter {
                 0,
                 pos,
                 Q4_DF2_BLOCK,
+                step_meta_ptr,
             )?;
             {
                 let mut pq = s.q.ptr;
                 let mut kr = self.k_ring_all.ptr + self.ring_layer(li);
                 let mut vr = self.v_ring_all.ptr + self.ring_layer(li);
-                let hi = pos + Q4_DF2_BLOCK;
                 let (mut plo, mut phi, mut cap) = (lo as i32, hi as i32, Q4_DF2_RING as i32);
                 let (mut pxq, mut pxs, mut kb) = (s.xq.ptr, s.xs.ptr, self.kv_bf16 as i32);
-                if hi.saturating_sub(lo) >= 64 {
+                if step_meta_ptr != 0 || hi.saturating_sub(lo) >= 64 {
                     let mut psp = s.attn_split.ptr;
-                    let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp];
+                    let mut psm = step_meta_ptr;
+                    let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp, psm];
                     self.launch(stream, self.fns.attn_gqa8x8_split, (2, 16, 2), 512, &mut a1)?;
                     let mut a2 = args![psp, pxq, pxs];
                     self.launch(
@@ -1290,27 +1300,110 @@ impl Qwen4DFlash2Drafter {
             let mut a = args![pp, pc, pt];
             self.launch(stream, self.fns.top16_merge, (n as u32, 1, 1), 32, &mut a)?;
         }
-        let slot_off = (self.cur * 64) as u64;
+        let slot_off = (self.cur * 96) as u64;
         {
             let (mut an, mut pc, mut pt, mut pg) =
                 (next_tok as i32, s.cand.ptr, s.tail.ptr, s.g.ptr);
             let (mut gs, mut gss) = (SK_SEL as i32, (Q4_DF2_BLOCK * Q4_DF2_RANK) as i32);
             let (mut pp, mut ps, mut nn, mut cap) =
                 (self.pred.ptr, self.succ.ptr, n as i32, Q4_DF2_SOFTCAP);
-            let (mut pi, mut pcf) = (
+            let (mut pi, mut pcf, mut psm) = (
                 self.pinned_out.dev_ptr + slot_off,
                 self.pinned_out.dev_ptr + slot_off + 32,
+                step_meta_ptr,
             );
-            let mut a = args![an, pc, pt, pg, gs, gss, pp, ps, nn, cap, pi, pcf];
+            let mut a = args![an, pc, pt, pg, gs, gss, pp, ps, nn, cap, pi, pcf, psm];
             self.launch(stream, self.fns.select, (1, 1, 1), 512, &mut a)?;
         }
-        self.mask_ready = true;
+        Ok(())
+    }
+
+    /// Runs a single parallel 8-token DFlash2 block-diffusion draft step and returns up to `max_k`
+    /// (`<= 7`) candidate token IDs whose cumulative calibrated confidence exceeds `self.tau`.
+    pub fn draft_tokens(
+        &mut self,
+        embed_ptr: CUdeviceptr,
+        target_head: Q4TargetHeadRef,
+        next_tok: u32,
+        max_k: usize,
+    ) -> Result<Vec<u32>, String> {
+        let n = max_k.min(Q4_DF2_BLOCK - 1);
+        if n == 0 || self.ctx_end == 0 {
+            return Ok(Vec::new());
+        }
+        let stream = self.ctx.compute_stream;
+        let pos = self.ctx_end;
+        let lo = self.lo.max((pos + 1).saturating_sub(Q4_DF2_WINDOW));
+        let hi = pos + Q4_DF2_BLOCK;
+
+        let can_graph = self.mask_ready && hi.saturating_sub(lo) >= 64 && !self.graph_failed;
+        if can_graph {
+            let meta_vals: [i32; 4] = [next_tok as i32, pos as i32, lo as i32, hi as i32];
+            unsafe {
+                let meta_host = self
+                    .pinned_out
+                    .host_ptr
+                    .add(self.cur * 96 + 64)
+                    .cast::<i32>();
+                core::ptr::copy_nonoverlapping(meta_vals.as_ptr(), meta_host, 4);
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        self.scr.step_meta.ptr,
+                        meta_host.cast(),
+                        16,
+                        stream,
+                    ),
+                    "cuMemcpyHtoDAsync(df2_step_meta)",
+                )?;
+            }
+            if let Some(g) = &self.draft_graphs[self.cur][n] {
+                g.replay()?;
+            } else {
+                let ctx_clone = Arc::clone(&self.ctx);
+                let sm_ptr = self.scr.step_meta.ptr;
+                match CapturedGraphExec::capture(&ctx_clone, |s_cap| {
+                    self.enqueue_draft_body(
+                        s_cap,
+                        embed_ptr,
+                        target_head,
+                        next_tok,
+                        pos,
+                        lo,
+                        hi,
+                        n,
+                        sm_ptr,
+                    )
+                }) {
+                    Ok(g) => {
+                        g.replay()?;
+                        self.draft_graphs[self.cur][n] = Some(g);
+                    }
+                    Err(_) => {
+                        self.graph_failed = true;
+                        self.enqueue_draft_body(
+                            stream,
+                            embed_ptr,
+                            target_head,
+                            next_tok,
+                            pos,
+                            lo,
+                            hi,
+                            n,
+                            0,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            self.enqueue_draft_body(stream, embed_ptr, target_head, next_tok, pos, lo, hi, n, 0)?;
+            self.mask_ready = true;
+        }
         self.ctx.sync_stream(stream)?;
 
         let mut out = Vec::with_capacity(n);
         let mut cum = 1.0f32;
         unsafe {
-            let base = self.pinned_out.host_ptr.add(self.cur * 64);
+            let base = self.pinned_out.host_ptr.add(self.cur * 96);
             let ids_ptr = base.cast::<i32>();
             let conf_ptr = base.add(32).cast::<f32>();
             for i in 0..n {
