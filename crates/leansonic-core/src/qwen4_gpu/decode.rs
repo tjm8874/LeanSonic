@@ -171,6 +171,45 @@ impl Qwen4GpuEngine {
                         &mut args,
                     )?;
                 }
+                (DenseWeight::BlockQuant(gb), DenseWeight::BlockQuant(ub)) if gb.fmt == ub.fmt => {
+                    let mut wgm = gb.main.ptr;
+                    let mut wga = gb.aux.as_ref().map_or(0, |buf| buf.ptr);
+                    let mut wgs = gb.scales_f16.ptr;
+                    let mut wum = ub.main.ptr;
+                    let mut wua = ub.aux.as_ref().map_or(0, |buf| buf.ptr);
+                    let mut wus = ub.scales_f16.ptr;
+                    let mut xf = self.d_x.ptr;
+                    let mut xq_null: CUdeviceptr = 0;
+                    let mut xs_null: CUdeviceptr = 0;
+                    let mut o = self.d_sh_mid.ptr;
+                    let mut rows = Q4_MOE_FF as i32;
+                    let mut cols = Q4_D as i32;
+                    let mut bb = 1i32;
+                    let mut fmt = gb.fmt.as_kernel_fmt().unwrap_or(0);
+                    let mut args: [*mut c_void; 14] = [
+                        (&mut wgm as *mut CUdeviceptr).cast(),
+                        (&mut wga as *mut CUdeviceptr).cast(),
+                        (&mut wgs as *mut CUdeviceptr).cast(),
+                        (&mut wum as *mut CUdeviceptr).cast(),
+                        (&mut wua as *mut CUdeviceptr).cast(),
+                        (&mut wus as *mut CUdeviceptr).cast(),
+                        (&mut xf as *mut CUdeviceptr).cast(),
+                        (&mut xq_null as *mut CUdeviceptr).cast(),
+                        (&mut xs_null as *mut CUdeviceptr).cast(),
+                        (&mut o as *mut CUdeviceptr).cast(),
+                        (&mut rows as *mut i32).cast(),
+                        (&mut cols as *mut i32).cast(),
+                        (&mut bb as *mut i32).cast(),
+                        (&mut fmt as *mut i32).cast(),
+                    ];
+                    self.launch(
+                        self.fns.bq_shared_gate_up_swiglu_b8,
+                        (Q4_MOE_FF / 2) as u32,
+                        1,
+                        256,
+                        &mut args,
+                    )?;
+                }
                 _ => {
                     self.gemv_dense(
                         &layer.shared_gate_proj,

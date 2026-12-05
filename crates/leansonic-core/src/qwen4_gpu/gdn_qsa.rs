@@ -458,6 +458,10 @@ impl Qwen4GpuEngine {
                             (&mut aob_null as *mut CUdeviceptr).cast(),
                         ];
                         self.launch(self.fns.pf_gdn_out_norm, 32, b as u32, 128, &mut args)?;
+                        if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                            pf_ref.x_q8_src.set(0);
+                            pf_ref.x_quant_fmt.set(-1);
+                        }
                         self.pf_gemm_dense(
                             out_proj,
                             pf_attn_out,
@@ -682,6 +686,10 @@ impl Qwen4GpuEngine {
                             256,
                             &mut a2,
                         )?;
+                        if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                            pf_ref.x_q8_src.set(0);
+                            pf_ref.x_quant_fmt.set(-1);
+                        }
                         self.pf_gemm_dense(
                             o_proj,
                             pf_attn_out,
