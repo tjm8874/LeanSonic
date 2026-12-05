@@ -146,10 +146,20 @@ fn score_row(logits: &[f32], row: &[u8], target: usize) -> Result<Score> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Qwen4EvalMode {
+    Decode,
+    PrefillThenDecode,
+    PrefillAll,
+}
+
 enum LogitsSource {
     Inkling(Box<Inkling2GpuEngine>),
     Qwen38(Box<Qwen38GpuEngine>),
-    Qwen4(Box<Qwen4GpuEngine>),
+    Qwen4 {
+        engine: Box<Qwen4GpuEngine>,
+        mode: Qwen4EvalMode,
+    },
     Replay {
         reader: Box<dyn Read>,
         bytes: Vec<u8>,
@@ -177,15 +187,31 @@ impl LogitsSource {
                 }
                 Ok(engine.read_last_logits()?)
             }
-            Self::Qwen4(engine) => {
-                if pos == ids.len() / 2 {
-                    engine.reset()?;
-                    for &t in &ids[..pos] {
-                        engine.forward_token(t, false)?;
+            Self::Qwen4 { engine, mode } => {
+                match *mode {
+                    Qwen4EvalMode::Decode => {
+                        if pos == ids.len() / 2 {
+                            engine.reset()?;
+                            for &t in &ids[..pos] {
+                                engine.forward_token(t, false)?;
+                            }
+                            engine.forward_token(ids[pos], true)?;
+                        } else {
+                            engine.forward_token(ids[pos], true)?;
+                        }
                     }
-                    engine.forward_token(ids[pos], true)?;
-                } else {
-                    engine.forward_token(ids[pos], true)?;
+                    Qwen4EvalMode::PrefillThenDecode => {
+                        if pos == ids.len() / 2 {
+                            engine.reset()?;
+                            engine.forward_prefill(&ids[..=pos], true)?;
+                        } else {
+                            engine.forward_token(ids[pos], true)?;
+                        }
+                    }
+                    Qwen4EvalMode::PrefillAll => {
+                        engine.reset()?;
+                        engine.forward_prefill(&ids[..=pos], true)?;
+                    }
                 }
                 Ok(engine.read_logits()?)
             }
@@ -298,6 +324,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut ctx_len = 256usize;
     let mut limit = None;
     let mut start = 0usize;
+    let mut q4_mode = Qwen4EvalMode::Decode;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let value = args
@@ -312,6 +339,19 @@ pub fn run(args: &[String]) -> Result<()> {
             "--ctx" => ctx_len = value.parse()?,
             "--start-chunk" => start = value.parse()?,
             "--chunks" => limit = Some(value.parse::<usize>()?),
+            "--q4-mode" => {
+                q4_mode = match value.as_str() {
+                    "decode" => Qwen4EvalMode::Decode,
+                    "prefill" => Qwen4EvalMode::PrefillThenDecode,
+                    "prefill-all" => Qwen4EvalMode::PrefillAll,
+                    _ => {
+                        return Err(format!(
+                            "unknown --q4-mode `{value}` (expected decode|prefill|prefill-all)"
+                        )
+                        .into());
+                    }
+                };
+            }
             "--q4-dense-quant" => {
                 if !value.eq_ignore_ascii_case("auto") {
                     leansonic_core::qwen4_gpu::dense_quant::Q4DenseQuantProfile::parse_spec(value)?;
@@ -338,10 +378,10 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut source = match (weights, replay) {
         (Some(path), None) => {
             if is_qwen4_35b_dir(Path::new(path)) {
-                LogitsSource::Qwen4(Box::new(Qwen4GpuEngine::load_from_dir(
-                    path,
-                    reference.ctx,
-                )?))
+                LogitsSource::Qwen4 {
+                    engine: Box::new(Qwen4GpuEngine::load_from_dir(path, reference.ctx)?),
+                    mode: q4_mode,
+                }
             } else if reference.vocab == Q38_VOCAB {
                 LogitsSource::Qwen38(Box::new(Qwen38GpuEngine::load_from_dir(
                     path,

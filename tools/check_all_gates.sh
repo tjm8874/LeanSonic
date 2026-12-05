@@ -48,7 +48,7 @@ if [[ "${RUN_CUDA_SASS:-0}" == "1" ]] && command -v nvcc >/dev/null 2>&1; then
     for tu in inkling2_sm120 qwen38_sm120 qwen4_sm120; do
       nvcc -O3 -arch="$arch" -I kernels -I kernels/include -cubin "kernels/${tu}.cu" -o "${TMP_CUBIN}/${tu}_${arch}.cubin"
       python3 ci/audit_sass.py --cubin "${TMP_CUBIN}/${tu}_${arch}.cubin"
-      python3 tools/audit_ldgsts_ur.py "${TMP_CUBIN}/${tu}_${arch}.cubin"
+      python3 tools/audit_ldgsts_ur.py --cubin "${TMP_CUBIN}/${tu}_${arch}.cubin"
     done
   done
 fi

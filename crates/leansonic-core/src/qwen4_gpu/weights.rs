@@ -868,6 +868,8 @@ impl Qwen4GpuEngine {
             verify_snap: None,
             d_allow_bitset: None,
             allow_bitset_active: false,
+            use_mxf4_moe_prefill: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)
+                && std::env::var("LEANSONIC_Q4_NVFP4_PREFILL").ok().as_deref() != Some("bf16"),
             ctx,
             fns,
             sharded,

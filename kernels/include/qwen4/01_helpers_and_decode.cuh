@@ -1126,7 +1126,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_decode_step(
     float* __restrict__ conv_state,        // [4, 8192] race-free 4-slot ring buffer
     float* __restrict__ ssm_state,         // [32, 128, 128] FP32
     float* __restrict__ out_4096,          // [4096]
-    const int* __restrict__ step_meta) {   // step_meta[1] = conv_pos
+    const int* __restrict__ step_meta,     // step_meta[1] = conv_pos
+    int32_t* __restrict__ out_xq,          // [1024] optional fused INT8 block-128 quant
+    float* __restrict__ out_xsc) {         // [32] optional fused block-128 scale
     const int conv_pos = step_meta[1];
     const int hv = blockIdx.x;
     const int hk = hv >> 1;                // 16 K-heads -> 32 V-heads (2x repeat)
@@ -1219,7 +1221,25 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_decode_step(
     if (tid < 128) {
         const float o_inv = ptx_rsqrt_nr((s_onorm[0] + s_onorm[1] + s_onorm[2] + s_onorm[3]) * (1.0f / 128.0f) + 1e-6f);
         const float gw = bf16_to_f32(norm_w[tid]);
-        out_4096[hv * 128 + tid] = (s_out[tid] * o_inv * gw) * sigmoid_f32(z_in[hv * 128 + tid]);
+        const float yv = (s_out[tid] * o_inv * gw) * sigmoid_f32(z_in[hv * 128 + tid]);
+        out_4096[hv * 128 + tid] = yv;
+        if (out_xq != nullptr) s_out[tid] = yv;
+    }
+    if (out_xq != nullptr) {
+        __syncthreads();
+        if (warp == 0) {
+            const float4 xv = reinterpret_cast<const float4*>(s_out)[lane];
+            float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
+            amax = warp_max(amax);
+            const float sc = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+            const float inv = (amax > 1e-12f) ? (127.0f * ptx_rcp_nr(amax)) : 0.0f;
+            if (lane == 0) out_xsc[hv] = sc;
+            const uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.x * inv)));
+            const uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.y * inv)));
+            const uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.z * inv)));
+            const uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.w * inv)));
+            out_xq[hv * 32 + lane] = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        }
     }
 }
 
@@ -1485,7 +1505,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_qsa_attn_reduce(
     const float* __restrict__ split_out,     // [B, 32, 16, 256]
     const float* __restrict__ split_ml,      // [B, 32, 16, 2]
     const float* __restrict__ q_gate_4096,   // [B, 16, 256]
-    float* __restrict__ out_4096) {          // [B, 16, 256]
+    float* __restrict__ out_4096,            // [B, 16, 256]
+    int32_t* __restrict__ out_xq,            // [B, 1024] optional fused INT8 block-128 quant
+    float* __restrict__ out_xsc) {           // [B, 32] optional fused block-128 scale
     const size_t bt = blockIdx.y;
     split_out   += bt * (kQ4QsaSplits * kQ4QsaNQ * 256u);
     split_ml    += bt * (kQ4QsaSplits * kQ4QsaNQ * 2u);
@@ -1510,7 +1532,29 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_qsa_attn_reduce(
         }
     }
     const float inv_l = (l_tot > 0.0f) ? ptx_rcp_nr(l_tot) : 0.0f;
-    out_4096[hq * 256 + d] = (acc * inv_l) * q_gate_4096[hq * 256 + d];
+    const float yv = (acc * inv_l) * q_gate_4096[hq * 256 + d];
+    out_4096[hq * 256 + d] = yv;
+    if (out_xq != nullptr) {
+        __shared__ float s_y[256];
+        s_y[d] = yv;
+        __syncthreads();
+        const int warp = d >> 5;
+        const int lane = d & 31;
+        if (warp < 2) {
+            const float4 xv = reinterpret_cast<const float4*>(s_y + warp * 128)[lane];
+            float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
+            amax = warp_max(amax);
+            const float sc = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+            const float inv = (amax > 1e-12f) ? (127.0f * ptx_rcp_nr(amax)) : 0.0f;
+            const size_t cb = static_cast<size_t>(hq * 2 + warp);
+            if (lane == 0) out_xsc[bt * 32u + cb] = sc;
+            const uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.x * inv)));
+            const uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.y * inv)));
+            const uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.z * inv)));
+            const uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.w * inv)));
+            out_xq[bt * 1024u + cb * 32u + lane] = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        }
+    }
 }
 
 // 9. 256-Expert Top-8 Router (256-thread parallel softmax + warp-parallel top-8 renormalization).
