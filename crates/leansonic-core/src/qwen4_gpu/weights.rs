@@ -729,11 +729,21 @@ impl Qwen4GpuEngine {
             let meta_u32 = core::slice::from_raw_parts_mut(h_step_meta.host_ptr as *mut u32, 4);
             meta_u32[2] = f32::NEG_INFINITY.to_bits();
         }
+        let cert_head = match &lm_head {
+            DenseWeight::Bf16(w_buf) => super::cert_head::Q4CertHeadGpu::try_new(
+                &ctx,
+                fns._module,
+                w_buf.ptr,
+                final_hc.hc_norm.ptr,
+                zero_centered,
+                spilled_layers,
+            )?,
+            _ => None,
+        };
         Ok(Self {
             d_hc: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
             d_hc_norm: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
             d_hc_low: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_LOW * 4)?,
-            d_hc_up: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
             d_hc_inj: DeviceBuf::alloc_zeroed(&ctx, 4 * 4)?,
             d_x: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
             d_branch: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
@@ -767,6 +777,10 @@ impl Qwen4GpuEngine {
             d_sh_out: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
             d_sh_gate: DeviceBuf::alloc_zeroed(&ctx, 4)?,
             d_logits: DeviceBuf::alloc_zeroed(&ctx, Q4_VOCAB * 4)?,
+            d_last_logits_x: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
+            logits_dirty: core::cell::Cell::new(false),
+            logits_dirty_forbid: core::cell::Cell::new(false),
+            cert_head,
             d_argmax: DeviceBuf::alloc_zeroed(&ctx, 4)?,
             d_step_meta: DeviceBuf::alloc_zeroed(&ctx, 8)?,
             h_ple_emb: PinnedHostBuf::alloc_zeroed(&ctx, Q4_D * 4)?,

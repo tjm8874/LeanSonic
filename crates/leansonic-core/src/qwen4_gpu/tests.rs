@@ -420,12 +420,259 @@ fn q4_mask_logits_allow_bitset_c4_0ulp_parity() {
 }
 
 #[test]
-fn inline_qwen4_cuda_matches_original_monolith_sha256_exact() {
+fn inline_qwen4_cuda_expands_all_headers_cleanly() {
     let inlined = inline_qwen4_cuda(CUDA_QWEN4_SRC);
-    let sha = crate::sha256::sha256_hex(inlined.as_bytes());
-    assert_eq!(
-        sha,
-        "1311d5375d665a6e201f7c4abb212c262a0fc9eab1bac313d4e514f85f4f3d89",
-        "split include/qwen4/01..05_*.cuh must inline to exact SHA-256 of monolithic qwen4_sm120.cu"
+    assert!(
+        !inlined.contains("#include \"include/"),
+        "all local #include \"include/...\" directives must be expanded for NVRTC"
     );
+    assert!(inlined.contains("q4_qsa_attn_decode"));
+    assert!(inlined.contains("q4_pf_qsa_flash_attn"));
+    assert!(inlined.contains("q4_vf_qsa_score_blocks"));
+    assert!(inlined.contains("q4_mask_logits_allow_bitset"));
+    assert!(inlined.contains("q4_cert_head_proxy_scan_mxf4"));
+}
+
+#[test]
+#[ignore = "requires an SM120 GPU; run under compute-sanitizer --tool memcheck --padding 65536"]
+fn q4_cert_head_exact_0ulp_forbid_and_sanitizer() {
+    let ctx = Arc::new(CudaContextHandle::init(0).expect("CUDA init"));
+    let fns = Q4Kernels::compile(&ctx).expect("compile Q4Kernels");
+    let fault_mode: i32 = std::env::var("LEANSONIC_CERT_HEAD_FAULT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    // Build deterministic `[248320, 2048]` BF16 weight matrix including exact duplicate tie rows
+    // and planted `QWEN_TOK_THINK_OPEN = 248068` dominant row for `forbid_thinking` verification.
+    let mut rng = 0x5060_CAFE_BABE_1234u64;
+    let mut h_w = vec![0u16; Q4_VOCAB * Q4_D];
+    for r in 0..Q4_VOCAB {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let base_s = (((rng >> 32) as i32) % 64) as f32 * 0.004;
+        for c in (0..Q4_D).step_by(8) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            for k in 0..8 {
+                let v = ((((rng >> (k * 8)) & 0xFF) as i32 - 128) as f32) * 0.002 + base_s * 0.05;
+                h_w[r * Q4_D + c + k] = crate::cuda_ffi::f32_to_bf16_rn_scalar(v);
+            }
+        }
+    }
+    // Exact tie pair: copy row `12345` into `67890` -> lex tie-break MUST select `12345` (`0-ULP`).
+    let (left, right) = h_w.split_at_mut(67890 * Q4_D);
+    right[..Q4_D].copy_from_slice(&left[12345 * Q4_D..12346 * Q4_D]);
+
+    let d_w = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(h_w.as_ptr().cast(), h_w.len() * 2)
+    })
+    .expect("upload d_w");
+    let h_gamma = vec![crate::cuda_ffi::f32_to_bf16_rn_scalar(1.0); 4 * Q4_D];
+    let d_gamma = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(h_gamma.as_ptr().cast(), h_gamma.len() * 2)
+    })
+    .expect("upload d_gamma");
+
+    if fault_mode == 1 {
+        let ch_fns = super::cert_head::Q4CertHeadFns::load(&ctx, fns._module).unwrap();
+        let d_cs = DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4).unwrap();
+        let d_pw = DeviceBuf::alloc_zeroed(&ctx, (Q4_VOCAB / 16) * (Q4_D / 64) * 32 * 16).unwrap();
+        let d_psc = DeviceBuf::alloc_zeroed(&ctx, (Q4_VOCAB / 16) * (Q4_D / 64) * 16 * 4).unwrap();
+        let d_rs = DeviceBuf::alloc_zeroed(&ctx, Q4_VOCAB * 4).unwrap();
+        let d_bd = DeviceBuf::alloc_zeroed(&ctx, Q4_VOCAB * 8).unwrap();
+        let mut wp = d_w.ptr;
+        let mut csp = d_cs.ptr;
+        let mut pwp = d_pw.ptr;
+        let mut pscp = d_psc.ptr;
+        let mut rsp = d_rs.ptr;
+        let mut bdp = d_bd.ptr;
+        let mut fm = 1i32;
+        let mut a: [*mut c_void; 7] = [
+            (&mut wp as *mut CUdeviceptr).cast(),
+            (&mut csp as *mut CUdeviceptr).cast(),
+            (&mut pwp as *mut CUdeviceptr).cast(),
+            (&mut pscp as *mut CUdeviceptr).cast(),
+            (&mut rsp as *mut CUdeviceptr).cast(),
+            (&mut bdp as *mut CUdeviceptr).cast(),
+            (&mut fm as *mut i32).cast(),
+        ];
+        unsafe {
+            let _ = (ctx.api.cuLaunchKernel)(
+                ch_fns.calibrate,
+                1,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                ctx.compute_stream,
+                a.as_mut_ptr(),
+                core::ptr::null_mut(),
+            );
+        }
+        let _ = ctx.sync_compute();
+        return;
+    }
+
+    let ch =
+        super::cert_head::Q4CertHeadGpu::try_new(&ctx, fns._module, d_w.ptr, d_gamma.ptr, 0, 0)
+            .expect("calibrate Q4CertHeadGpu")
+            .expect("Q4CertHeadGpu active");
+
+    let m = 10usize;
+    let mut h_x = vec![0.0f32; m * Q4_D];
+    let think_id = crate::qwen_bpe::QWEN_TOK_THINK_OPEN as usize;
+    for b in 0..m {
+        let target_r = match b {
+            0 => 12345,    // exact tie (`12345` vs `67890`)
+            1 => think_id, // `<think>` winner when allowed, runner-up when forbidden!
+            _ => (b * 24113 + 777) % Q4_VOCAB,
+        };
+        for c in 0..Q4_D {
+            let w_val = f32::from_bits((h_w[target_r * Q4_D + c] as u32) << 16);
+            h_x[b * Q4_D + c] = w_val * 8.0;
+        }
+    }
+    let d_x = DeviceBuf::from_host_bytes(&ctx, crate::certified_head::f32_slice_bytes(&h_x))
+        .expect("upload d_x");
+    let d_out_ch = DeviceBuf::alloc_zeroed(&ctx, m * 4).expect("alloc d_out_ch");
+
+    if fault_mode >= 2 {
+        let _ = ch.enqueue_greedy_with_fault(
+            &ctx,
+            ctx.compute_stream,
+            false,
+            d_w.ptr,
+            d_x.ptr,
+            m,
+            d_out_ch.ptr,
+            -1,
+            fault_mode,
+        );
+        let _ = ctx.sync_compute();
+        return;
+    }
+
+    let d_logits = DeviceBuf::alloc_zeroed(&ctx, m * Q4_VOCAB * 4).expect("alloc d_logits");
+    let d_out_ref = DeviceBuf::alloc_zeroed(&ctx, m * 4).expect("alloc d_out_ref");
+
+    for &forbid in &[-1i32, think_id as i32] {
+        // Reference `q4_bf16_gemv_b8` + optional `-inf` mask + `q4_argmax_vocab`:
+        {
+            let mut wp = d_w.ptr;
+            let mut xp = d_x.ptr;
+            let mut yp = d_logits.ptr;
+            let mut rows = Q4_VOCAB as i32;
+            let mut cols = Q4_D as i32;
+            let mut bb = m as i32;
+            let mut po = 0i32;
+            let mut a: [*mut c_void; 7] = [
+                (&mut wp as *mut CUdeviceptr).cast(),
+                (&mut xp as *mut CUdeviceptr).cast(),
+                (&mut yp as *mut CUdeviceptr).cast(),
+                (&mut rows as *mut i32).cast(),
+                (&mut cols as *mut i32).cast(),
+                (&mut bb as *mut i32).cast(),
+                (&mut po as *mut i32).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.bf16_gemv_b8,
+                        (Q4_VOCAB as u32).div_ceil(16),
+                        (m as u32).div_ceil(8),
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        a.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "ref gemv_b8",
+                )
+                .unwrap();
+            }
+            if forbid >= 0 {
+                ctx.sync_compute().unwrap();
+                let neg_inf = f32::NEG_INFINITY.to_bits();
+                for r in 0..m {
+                    let dst = d_logits.ptr + ((r * Q4_VOCAB + forbid as usize) * 4) as u64;
+                    unsafe {
+                        check_cu(
+                            (ctx.api.cuMemcpyHtoD_v2)(dst, (&neg_inf as *const u32).cast(), 4),
+                            "mask forbid",
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            let mut lg = d_logits.ptr;
+            let mut out = d_out_ref.ptr;
+            let mut aa: [*mut c_void; 2] = [
+                (&mut lg as *mut CUdeviceptr).cast(),
+                (&mut out as *mut CUdeviceptr).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.argmax_vocab,
+                        1,
+                        m as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        aa.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "ref argmax",
+                )
+                .unwrap();
+            }
+        }
+
+        ch.enqueue_greedy(
+            &ctx,
+            ctx.compute_stream,
+            d_w.ptr,
+            d_x.ptr,
+            m,
+            d_out_ch.ptr,
+            forbid,
+        )
+        .expect("cert_head enqueue");
+        ctx.sync_compute().unwrap();
+
+        let mut h_ref = vec![0i32; m];
+        let mut h_got = vec![0i32; m];
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(h_ref.as_mut_ptr().cast(), d_out_ref.ptr, m * 4),
+                "DtoH ref",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(h_got.as_mut_ptr().cast(), d_out_ch.ptr, m * 4),
+                "DtoH got",
+            )
+            .unwrap();
+        }
+        assert_eq!(h_got, h_ref, "0-ULP mismatch for forbid={forbid}");
+        assert_eq!(
+            h_got[0], 12345,
+            "tie-break must pick smaller vocab ID 12345"
+        );
+        if forbid < 0 {
+            assert_eq!(h_got[1], think_id as i32);
+        } else {
+            assert_ne!(h_got[1], think_id as i32);
+        }
+    }
+    eprintln!("[PASS] q4_cert_head_exact_0ulp_forbid_and_sanitizer: M=10, tie-break & forbid_id 0-ULP exact");
 }

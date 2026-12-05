@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 960" width="1600" height="960" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090D1A"/>
+      <stop offset="100%" stop-color="#11182E"/>
+    </linearGradient>
+    <linearGradient id="cyanBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="emeraldBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="beforeBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="amberBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1600" height="960" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <text x="48" y="50" fill="#F8FAFC" font-size="26.5" font-weight="800">LeanSonic v2.7.0 — RTX PRO 5000 (72 GB) 3-Model 16K/2K Benchmark: Step 3 0-ULP Optimization (#506)</text>
+  <text x="48" y="78" fill="#94A3B8" font-size="14.5" font-weight="500">NVIDIA RTX PRO 5000 72 GB Blackwell (sm_120a, 110 SMs, 96 MiB L2, 300 W) • Measured GDDR7: 1,229.0 GB/s • Tensor Core: 290.3 BF16 / 579.5 MXFP8 / 1,160.1 NVFP4 TFLOPS</text>
+
+  <!-- Top 3 Model Placement Cards -->
+  <!-- Card 1: Inkling-2-Mini -->
+  <rect x="48" y="100" width="484" height="208" rx="14" fill="#0F172A" stroke="#38BDF8" stroke-width="2"/>
+  <text x="70" y="132" fill="#38BDF8" font-size="18.5" font-weight="700">Inkling-2-Mini (Official NVFP4)</text>
+  <rect x="70" y="143" width="164" height="24" rx="5" fill="#0C4A6E"/>
+  <text x="152" y="160" fill="#7DD3FC" font-size="12" font-weight="700" text-anchor="middle">VRAM 常駐 ~20 GB</text>
+  <text x="70" y="189" fill="#E2E8F0" font-size="13.5">• VRAM Loaded: 18.38 GiB (24/24 MoE in VRAM, 24.1 GiB peak)</text>
+  <text x="70" y="212" fill="#E2E8F0" font-size="13.5">• Host RAM: 4.52 GiB RSS (Engram なし • Q8_64 Dense + CertHead)</text>
+  <text x="70" y="235" fill="#E2E8F0" font-size="13.5">• Eval-KLD (vs BF16): Mean 0.0029 • Top-1 Agreement 97.4%</text>
+  <text x="70" y="258" fill="#94A3B8" font-size="12.5">• LCB v6: 40.0% • 72K/128K Needle: 100% • 0-ULP Non-Interfering</text>
+  <text x="70" y="289" fill="#38BDF8" font-size="13.5" font-weight="700">~20 GB Anchor: 15,881 Prefill / 713.2 Decode (238.8 Real Code)</text>
+
+  <!-- Card 2: Qwen3.8-Flash-Next -->
+  <rect x="558" y="100" width="484" height="208" rx="14" fill="#0F172A" stroke="#34D399" stroke-width="2"/>
+  <text x="580" y="132" fill="#34D399" font-size="18.5" font-weight="700">Qwen3.8-Flash-Next (FLIST 3.5 bpw)</text>
+  <rect x="580" y="143" width="286" height="24" rx="5" fill="#064E3B"/>
+  <text x="723" y="160" fill="#6EE7B7" font-size="12" font-weight="700" text-anchor="middle">VRAM 常駐 ~40 GB (+ 27.6 GiB Engram RAM)</text>
+  <text x="580" y="189" fill="#E2E8F0" font-size="13.5">• VRAM Loaded: ~44 GiB (48/48 MoE in VRAM, 61.9 GiB peak)</text>
+  <text x="580" y="212" fill="#E2E8F0" font-size="13.5">• Host RAM: +27.6 GiB HostPinned Engram (128/128 shards)</text>
+  <text x="580" y="235" fill="#E2E8F0" font-size="13.5">• Eval-KLD (vs BF16): Mean 0.1026 • Top-1 Agreement 87.5–93.8%</text>
+  <text x="580" y="258" fill="#94A3B8" font-size="12.5">• LCB v6: 43.3% • BasinKV 128K Needle: 100% • 0-ULP Non-Interfering</text>
+  <text x="580" y="289" fill="#34D399" font-size="13.5" font-weight="700">~40 GB Anchor: 7,912–8,080 Prefill / 411–432 Decode (235.3 Code)</text>
+
+  <!-- Card 3: Qwen4-35B-A3B NVFP4 (v2.7.0 Step 3 Optimized) -->
+  <rect x="1068" y="100" width="484" height="208" rx="14" fill="#171524" stroke="#FBBF24" stroke-width="2.5"/>
+  <text x="1090" y="132" fill="#FBBF24" font-size="17" font-weight="800">Qwen4-35B-A3B (NVFP4 — v2.7.0 0-ULP)</text>
+  <rect x="1090" y="143" width="290" height="24" rx="5" fill="#78350F"/>
+  <text x="1235" y="160" fill="#FDE68A" font-size="12" font-weight="700" text-anchor="middle">VRAM 常駐 ~20 GB (+ Engram RAM 配置)</text>
+  <text x="1090" y="189" fill="#E2E8F0" font-size="13.2">• VRAM: ~20 GB (22.01 GiB w/ KV • 40/40 NVFP4 + CertHead)</text>
+  <text x="1090" y="212" fill="#FDE68A" font-size="13.2" font-weight="600">• Host RAM: +19.07 GiB Engram mmap + 0.95 GiB Embed Pinned</text>
+  <text x="1090" y="235" fill="#E2E8F0" font-size="13.2">• Eval-KLD: Mean 0.0641 • LCB v6: 43.3% • 100% 0-ULP Exact</text>
+  <text x="1090" y="258" fill="#6EE7B7" font-size="12.2" font-weight="700">• Beats Pro5000-Scaled Basalt 5090 (643.5 vs 588 / 572 vs 500)</text>
+  <text x="1090" y="289" fill="#FBBF24" font-size="12.5" font-weight="800">v2.7.0: 11,393 Prefill (+23.5%) • 643.5 DFlash2 (+30.4%) • 572.2 MTP</text>
+
+  <!-- Middle Left Panel: 16K Cold Prefill (x=48..784, bar start x=270, scale: 0.024 px per tok/s) -->
+  <rect x="48" y="326" width="736" height="378" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+  <text x="72" y="362" fill="#F8FAFC" font-size="19.5" font-weight="700">16K Cold Prefill Throughput (tok/s): Before → After</text>
+  <text x="72" y="385" fill="#94A3B8" font-size="12.5">16,384-token Cold Prompt (0% Prefix Cache) • 0-ULP Exact SHA-256 (a384aa27b3f7...)</text>
+
+  <!-- Inkling-2 Prefill Bar: 15,881 * 0.024 = 381px; Ceiling 18,800 * 0.024 = 451px -->
+  <text x="72" y="430" fill="#38BDF8" font-size="14.5" font-weight="700">Inkling-2 (~20 GB)</text>
+  <text x="72" y="448" fill="#94A3B8" font-size="12">1,032 ms • MXFP8 + NVFP4</text>
+  <rect x="270" y="413" width="451" height="34" rx="6" fill="#1E293B" stroke="#38BDF8" stroke-dasharray="5,4"/>
+  <rect x="270" y="413" width="381" height="34" rx="6" fill="url(#cyanBar)"/>
+  <text x="282" y="435" fill="#090D1A" font-size="13.2" font-weight="800">15,881 tok/s (84.5% Practical Roofline)</text>
+
+  <!-- Qwen3.8 Prefill Bar: 8,080 * 0.024 = 194px; Ceiling 10,000 * 0.024 = 240px -->
+  <text x="72" y="498" fill="#34D399" font-size="14.5" font-weight="700">Qwen3.8 (~40 GB)</text>
+  <text x="72" y="516" fill="#94A3B8" font-size="12">2,071 ms • FLIST 3.5 bpw</text>
+  <rect x="270" y="481" width="240" height="34" rx="6" fill="#1E293B" stroke="#34D399" stroke-dasharray="5,4"/>
+  <rect x="270" y="481" width="194" height="34" rx="6" fill="url(#emeraldBar)"/>
+  <text x="520" y="503" fill="#F8FAFC" font-size="13.2" font-weight="700">7,912–8,080 tok/s (79.1% Roofline)</text>
+
+  <!-- Qwen4 Before (v2.6.4): 9,228 * 0.024 = 221px -->
+  <text x="72" y="566" fill="#94A3B8" font-size="14" font-weight="700">Qwen4 Before (v2.6.4)</text>
+  <text x="72" y="584" fill="#64748B" font-size="12">1,775.5 ms • Step 1 Base</text>
+  <rect x="270" y="549" width="221" height="32" rx="6" fill="url(#beforeBar)"/>
+  <text x="282" y="570" fill="#F8FAFC" font-size="13" font-weight="700">9,228 tok/s (64K: 9,013 tok/s)</text>
+
+  <!-- Qwen4 After (v2.7.0): 11,393 * 0.024 = 273px; Step 4 MXFP8 Ceiling 18,000 * 0.024 = 432px -->
+  <text x="72" y="632" fill="#FBBF24" font-size="14.5" font-weight="800">Qwen4 After (v2.7.0)</text>
+  <text x="72" y="650" fill="#FDE68A" font-size="12" font-weight="600">1,438.1 ms • 0-ULP BF16!</text>
+  <rect x="270" y="614" width="432" height="36" rx="6" fill="#291D09" stroke="#F59E0B" stroke-width="2" stroke-dasharray="6,4"/>
+  <rect x="270" y="614" width="273" height="36" rx="6" fill="url(#amberBar)"/>
+  <text x="280" y="637" fill="#090D1A" font-size="13.2" font-weight="800">11,393 tok/s (+23.5%! • 64K: 10,151)</text>
+  <text x="553" y="637" fill="#FDE68A" font-size="12.5" font-weight="700">→ #510 MXFP8/Q8</text>
+
+  <text x="72" y="684" fill="#CBD5E1" font-size="11.6">Nsys Wins: 128×128 XOR-Swizzle TC GEMM (466→299 ms) + Dual-Tile BK=64 MoE (291→253 ms) + Fused HC</text>
+
+  <!-- Middle Right Panel: 2K Decode @ 16K Context (x=816..1552, bar start x=1036, scale: 0.60 px per tok/s) -->
+  <rect x="816" y="326" width="736" height="378" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+  <text x="840" y="362" fill="#F8FAFC" font-size="19.5" font-weight="700">2K Decode Throughput @ 16K Context (tok/s): Before → After</text>
+  <text x="840" y="385" fill="#94A3B8" font-size="12.5">Solid = Speculative Peak (synth:16K→2K) • 0-ULP Solo == MTP == DFlash2 (366cf755... &amp; 177f4e84...)</text>
+
+  <!-- Inkling-2 Decode Bar: 713.2 * 0.60 = 428px -->
+  <text x="840" y="430" fill="#38BDF8" font-size="14.5" font-weight="700">Inkling-2 (~20 GB)</text>
+  <text x="840" y="448" fill="#94A3B8" font-size="12">Solo: 194.2 (3.83 GB/tok)</text>
+  <rect x="1036" y="413" width="428" height="34" rx="6" fill="url(#cyanBar)"/>
+  <text x="1048" y="435" fill="#090D1A" font-size="13" font-weight="800">713.2 tok/s DFlash2 (Real Code: 238.8 • Solo: 194.2)</text>
+
+  <!-- Qwen3.8 Decode Bar: 432.2 * 0.60 = 259px -->
+  <text x="840" y="498" fill="#34D399" font-size="14.5" font-weight="700">Qwen3.8 (~40 GB)</text>
+  <text x="840" y="516" fill="#94A3B8" font-size="12">Solo: 161.5 (2.74 GB/tok)</text>
+  <rect x="1036" y="481" width="259" height="34" rx="6" fill="url(#emeraldBar)"/>
+  <text x="1048" y="503" fill="#090D1A" font-size="13" font-weight="800">411–432 tok/s MTP+Suffix</text>
+  <text x="1304" y="503" fill="#E2E8F0" font-size="12.5" font-weight="600">(Real Code: 235.3 • Solo: 161.5)</text>
+
+  <!-- Qwen4 Before (v2.6.4): 493.6 * 0.60 = 296px -->
+  <text x="840" y="566" fill="#94A3B8" font-size="14" font-weight="700">Qwen4 Before (v2.6.4)</text>
+  <text x="840" y="584" fill="#64748B" font-size="12">Solo: 150.5 (5.68 GB/tok)</text>
+  <rect x="1036" y="549" width="296" height="32" rx="6" fill="url(#beforeBar)"/>
+  <text x="1048" y="570" fill="#F8FAFC" font-size="12.6" font-weight="700">493.6 DFlash2 • 416.9 MTP (Code: 219–261)</text>
+
+  <!-- Qwen4 After (v2.7.0): 643.5 * 0.60 = 386px; Step 4 Target 720 * 0.60 = 432px -->
+  <text x="840" y="632" fill="#FBBF24" font-size="14.5" font-weight="800">Qwen4 After (v2.7.0)</text>
+  <text x="840" y="650" fill="#FDE68A" font-size="12" font-weight="600">Solo: 168.5 (+12.0%!)</text>
+  <rect x="1036" y="614" width="432" height="36" rx="6" fill="#291D09" stroke="#F59E0B" stroke-width="2" stroke-dasharray="6,4"/>
+  <rect x="1036" y="614" width="386" height="36" rx="6" fill="url(#amberBar)"/>
+  <text x="1046" y="637" fill="#090D1A" font-size="12.8" font-weight="800">643.5 DFlash2 (+30.4%!) • 572.2 MTP (+37.3%!)</text>
+  <text x="1474" y="637" fill="#FDE68A" font-size="12.2" font-weight="700">#510</text>
+
+  <text x="840" y="684" fill="#6EE7B7" font-size="12.2" font-weight="700">Real Code 16K→2K: 269.9–276.4 tok/s (#1, +23% ABBA) • Reasoning+Code: 242.4 (+28.2%) • Solo: 168.5 tok/s</text>
+
+  <!-- Bottom Summary & Step 4 Handoff Banner -->
+  <rect x="48" y="722" width="1504" height="202" rx="14" fill="#131C31" stroke="#FBBF24" stroke-width="1.5"/>
+  <text x="76" y="756" fill="#FBBF24" font-size="18.5" font-weight="800">Step 3 (#506) 4-Iteration Nsys 0-ULP Breakthrough &amp; Step 4 (#510) Layer-Selective Quantization Handoff</text>
+
+  <text x="76" y="790" fill="#38BDF8" font-size="14.5" font-weight="700">1. Decode &amp; Verify Wins (4.83 GB/tok @ 813 GB/s)</text>
+  <text x="76" y="814" fill="#E2E8F0" font-size="13">• 0-ULP Certified NVFP4 Proxy LM-Head: 1.02 → 0.16 GB/tok</text>
+  <text x="76" y="836" fill="#E2E8F0" font-size="13">• Fused Verify HC up+mix4 (-81 launches) &amp; 2-Row small_pair</text>
+  <text x="76" y="858" fill="#E2E8F0" font-size="13">• 0-SMEM (128 KiB L1, 0-barrier) NVFP4 MoE &amp; QSA Decode</text>
+  <text x="76" y="880" fill="#7DD3FC" font-size="13" font-weight="700">• Batched Verify QSA Indexer (-200 launches): +37.3% MTP!</text>
+
+  <text x="596" y="790" fill="#34D399" font-size="14.5" font-weight="700">2. 16K / 64K Prefill Nsys Wins (+23.5% / +12.0%)</text>
+  <text x="596" y="814" fill="#E2E8F0" font-size="13">• 128×128 ldmatrix XOR-Swizzle TC GEMM: 465.6 → 299.3 ms</text>
+  <text x="596" y="836" fill="#E2E8F0" font-size="13">• Dual-Tile BK=64 NVFP4 MoE Up + Fused BF16 (-640 launches)</text>
+  <text x="596" y="858" fill="#E2E8F0" font-size="13">• Dual-Tile BK=32 MoE Down (3 CTAs/SM): 204.5 → 163.8 ms</text>
+  <text x="596" y="880" fill="#6EE7B7" font-size="13" font-weight="700">• 1-CTA Fused 4-Stream HC + MoE Reduce (-32 GB HBM)</text>
+
+  <text x="1116" y="790" fill="#FBBF24" font-size="14.5" font-weight="700">3. Formal Proofs &amp; Step 4 (#510) Handoff</text>
+  <text x="1116" y="814" fill="#E2E8F0" font-size="13">• 24 Lean 4 Qwen4 Theorems (0 sorry) • sm_120a/121a STACK: 0</text>
+  <text x="1116" y="836" fill="#E2E8F0" font-size="13">• compute-sanitizer memcheck: 0 errors + 6/6 Fault Controls</text>
+  <text x="1116" y="858" fill="#E2E8F0" font-size="13">• Remaining Ceiling: 3.62 GB/tok BF16 Dense + Shared + HC</text>
+  <text x="1116" y="880" fill="#FDE68A" font-size="13" font-weight="700">• Next (#510): Self-Quantized FP8/Q8/Q6/Q4 Pareto Sweep</text>
+</svg>
