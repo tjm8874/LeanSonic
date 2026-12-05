@@ -864,70 +864,89 @@ impl GpuEngramEngine {
         stream: CUstream,
         pdl: bool,
         early_pdl: bool,
-        mut d_trigrams_ptr: CUdeviceptr,
+        d_trigrams_ptr: CUdeviceptr,
         b_count: usize,
-        mut d_out_ple_ptr: CUdeviceptr,
+        d_out_ple_ptr: CUdeviceptr,
     ) -> Result<(), String> {
-        let mut meta_p = self.d_meta.ptr;
-        let mut desc_p = self.d_descs.ptr;
-        let mut dict_p = self.d_dict_pool.ptr;
-        let mut early = i32::from(early_pdl && pdl);
-        let mut params = [
-            core::ptr::from_mut(&mut d_trigrams_ptr).cast::<c_void>(),
-            core::ptr::from_mut(&mut meta_p).cast::<c_void>(),
-            core::ptr::from_mut(&mut desc_p).cast::<c_void>(),
-            core::ptr::from_mut(&mut dict_p).cast::<c_void>(),
-            core::ptr::from_mut(&mut d_out_ple_ptr).cast::<c_void>(),
-            core::ptr::from_mut(&mut early).cast::<c_void>(),
-        ];
-        if pdl {
-            if let Some(launch_ex) = self.ctx.api.cuLaunchKernelEx {
-                let mut attr = CUlaunchAttribute::programmatic_stream_serialization();
-                let cfg = CUlaunchConfig {
-                    gridDimX: 2,
-                    gridDimY: b_count as u32,
-                    gridDimZ: 1,
-                    blockDimX: 256,
-                    blockDimY: 1,
-                    blockDimZ: 1,
-                    sharedMemBytes: 0,
-                    _pad0: 0,
-                    hStream: stream,
-                    attrs: &mut attr,
-                    numAttrs: 1,
-                    _pad1: 0,
-                };
-                return unsafe {
+        // Chunk `b_count` by `CUDA_MAX_GRID_YZ` (`65,535`, Issue `#497` / `basalt#1316`) so
+        // `> 64K` (`<= 1M`) gather calls never exceed CUDA's 16-bit `gridDim.y` ceiling.
+        let max_gy = crate::generated_spec::CUDA_MAX_GRID_YZ as usize;
+        let mut off = 0usize;
+        while off < b_count {
+            let step = (b_count - off).min(max_gy);
+            let is_last = off + step == b_count;
+            let mut tri_p = d_trigrams_ptr + (off * 16) as u64;
+            let mut meta_p = self.d_meta.ptr;
+            let mut desc_p = self.d_descs.ptr;
+            let mut dict_p = self.d_dict_pool.ptr;
+            let mut out_p = d_out_ple_ptr + (off * 2560 * 4) as u64;
+            let mut early = i32::from(early_pdl && pdl && is_last);
+            let mut params = [
+                core::ptr::from_mut(&mut tri_p).cast::<c_void>(),
+                core::ptr::from_mut(&mut meta_p).cast::<c_void>(),
+                core::ptr::from_mut(&mut desc_p).cast::<c_void>(),
+                core::ptr::from_mut(&mut dict_p).cast::<c_void>(),
+                core::ptr::from_mut(&mut out_p).cast::<c_void>(),
+                core::ptr::from_mut(&mut early).cast::<c_void>(),
+            ];
+            let launched_ex = if pdl {
+                if let Some(launch_ex) = self.ctx.api.cuLaunchKernelEx {
+                    let mut attr = CUlaunchAttribute::programmatic_stream_serialization();
+                    let cfg = CUlaunchConfig {
+                        gridDimX: 2,
+                        gridDimY: step as u32,
+                        gridDimZ: 1,
+                        blockDimX: 256,
+                        blockDimY: 1,
+                        blockDimZ: 1,
+                        sharedMemBytes: 0,
+                        _pad0: 0,
+                        hStream: stream,
+                        attrs: &mut attr,
+                        numAttrs: 1,
+                        _pad1: 0,
+                    };
+                    unsafe {
+                        check_cu(
+                            launch_ex(
+                                &cfg,
+                                self.gather_fn,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "q38_engram_gather_gpu",
+                        )?;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !launched_ex {
+                unsafe {
                     check_cu(
-                        launch_ex(
-                            &cfg,
+                        (self.ctx.api.cuLaunchKernel)(
                             self.gather_fn,
+                            2,
+                            step as u32,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
                             params.as_mut_ptr(),
                             core::ptr::null_mut(),
                         ),
                         "q38_engram_gather_gpu",
-                    )
-                };
+                    )?;
+                }
             }
+            off += step;
         }
-        unsafe {
-            check_cu(
-                (self.ctx.api.cuLaunchKernel)(
-                    self.gather_fn,
-                    2,
-                    b_count as u32,
-                    1,
-                    256,
-                    1,
-                    1,
-                    0,
-                    stream,
-                    params.as_mut_ptr(),
-                    core::ptr::null_mut(),
-                ),
-                "q38_engram_gather_gpu",
-            )
-        }
+        Ok(())
     }
 
     #[inline]
@@ -1613,5 +1632,141 @@ mod tests {
             assert_eq!((buf.as_mut_ptr() as usize) % THP_PAGE_BYTES, 0);
             drop(buf);
         }
+    }
+
+    #[test]
+    fn q38_engram_gather_65537_rows_0ulp_parity() {
+        let Ok(ctx) = CudaContextHandle::init(0) else {
+            return;
+        };
+        if discover_engram_cubin().is_none() {
+            return;
+        }
+        const ROWS: usize = 65_537; // Strictly > CUDA_MAX_GRID_YZ (65,535), Issue #497 / basalt#1316
+        const SHARD_ROWS: usize = 256;
+        // Synthetic 1-shard fmt=1 (`bits=255` raw BF16 scales/biases) table covering 16 heads * 16 rows
+        let mut h_w = vec![0u32; SHARD_ROWS * 20];
+        for (i, v) in h_w.iter_mut().enumerate() {
+            *v = (i as u32).wrapping_mul(0x9E37_79B9).rotate_left(7);
+        }
+        let mut h_sc = vec![0u16; SHARD_ROWS * 5];
+        let mut h_bi = vec![0u16; SHARD_ROWS * 5];
+        for (i, (sc_dst, bi_dst)) in h_sc.iter_mut().zip(&mut h_bi).enumerate() {
+            let sc_f = 0.05_f32 + ((i % 17) as f32) * 0.01;
+            let bi_f = -0.25_f32 + ((i % 13) as f32) * 0.02;
+            *sc_dst = (sc_f.to_bits() >> 16) as u16;
+            *bi_dst = (bi_f.to_bits() >> 16) as u16;
+        }
+        let d_w = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(h_w.as_ptr().cast::<u8>(), h_w.len() * 4)
+        })
+        .expect("d_w");
+        let d_sc = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(h_sc.as_ptr().cast::<u8>(), h_sc.len() * 2)
+        })
+        .expect("d_sc");
+        let d_bi = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(h_bi.as_ptr().cast::<u8>(), h_bi.len() * 2)
+        })
+        .expect("d_bi");
+
+        let head_sizes = [16i64; 16];
+        let head_offsets = core::array::from_fn(|h| (h * 16) as i64);
+        let meta = Q38PleMetaGpu {
+            multipliers: [6364136223846793005, 1442695040888963407, 22695477, 0],
+            head_sizes,
+            head_offsets,
+            shard_rows: SHARD_ROWS as i64,
+            num_shards: 1,
+            _pad: 0,
+        };
+        let desc = Q38ShardGpuDesc {
+            w_ptr: d_w.ptr,
+            sc_ptr: d_sc.ptr,
+            bi_ptr: d_bi.ptr,
+            tile_off: 0,
+            mode_packed: 1u32 | (255u32 << 8) | (255u32 << 16),
+            sc_dict_off: 0,
+            bi_dict_off: 0,
+            sc_dict_len: 0,
+            bi_dict_len: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let eng =
+            GpuEngramEngine::new(&ctx, 1024, &meta, vec![desc], &[], 1, 0).expect("engram init");
+
+        let mut h_tri = vec![0i32; ROWS * 4];
+        for r in 0..ROWS {
+            h_tri[r * 4] = r as i32;
+            h_tri[r * 4 + 1] = ((r * 31 + 3) % 50_000) as i32;
+            h_tri[r * 4 + 2] = ((r * 97 + 11) % 50_000) as i32;
+            h_tri[r * 4 + 3] = ((r * 131 + 7) % 50_000) as i32;
+        }
+        let d_tri = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(h_tri.as_ptr().cast::<u8>(), h_tri.len() * 4)
+        })
+        .expect("d_tri");
+        let d_out_big = DeviceBuf::alloc_zeroed(&ctx, ROWS * 2560 * 4).expect("d_out_big");
+        let d_out_ref = DeviceBuf::alloc_zeroed(&ctx, 1024 * 2560 * 4).expect("d_out_ref");
+
+        // 1. Single `launch_gather` across `65,537` rows (`65,535` + `2` internal chunking!)
+        eng.launch_gather(
+            ctx.compute_stream,
+            false,
+            false,
+            d_tri.ptr,
+            ROWS,
+            d_out_big.ptr,
+        )
+        .expect("launch_gather 65537");
+        ctx.sync_compute().expect("sync big");
+
+        // 2. Compare all 65,537 rows (`0-ULP`) against 1,024-row reference launches!
+        let mut h_big = vec![0u32; 1024 * 2560];
+        let mut h_ref = vec![0u32; 1024 * 2560];
+        let mut cursor = 0usize;
+        while cursor < ROWS {
+            let step = (ROWS - cursor).min(1024);
+            eng.launch_gather(
+                ctx.compute_stream,
+                false,
+                false,
+                d_tri.ptr + (cursor * 16) as u64,
+                step,
+                d_out_ref.ptr,
+            )
+            .expect("launch_gather ref1024");
+            ctx.sync_compute().expect("sync ref");
+            let byte_cnt = step * 2560 * 4;
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(
+                        h_big.as_mut_ptr().cast(),
+                        d_out_big.ptr + (cursor * 2560 * 4) as u64,
+                        byte_cnt,
+                    ),
+                    "DtoH(big)",
+                )
+                .expect("DtoH big");
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(h_ref.as_mut_ptr().cast(), d_out_ref.ptr, byte_cnt),
+                    "DtoH(ref)",
+                )
+                .expect("DtoH ref");
+            }
+            let n_words = step * 2560;
+            assert_eq!(
+                &h_big[..n_words],
+                &h_ref[..n_words],
+                "0-ULP mismatch in q38_engram_gather_gpu at row window {}..{}",
+                cursor,
+                cursor + step
+            );
+            cursor += step;
+        }
+        eprintln!(
+            "[PASS] q38_engram_gather_65537_rows_0ulp_parity: 65,537 rows (> 65,535 grid.y limit) 0-ULP bit-identical"
+        );
     }
 }

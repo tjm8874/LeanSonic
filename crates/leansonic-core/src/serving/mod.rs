@@ -479,6 +479,10 @@ pub fn render_qwen38_multiturn_bytes(
 pub struct GenerationRequest {
     pub model: String,
     pub prompt: String,
+    /// Structured `(role, content)` turns extracted from OpenAI `"messages"` (`Issue #497`).
+    /// Tokenizers render each turn through `PromptSegment::UntrustedText` so untrusted content
+    /// can never forge ChatML / Inkling control tokens.
+    pub messages: Vec<(String, String)>,
     pub max_tokens: usize,
     pub stream: bool,
     pub reasoning_effort: Option<String>,
@@ -491,15 +495,12 @@ pub struct GenerationRequest {
 
 impl GenerationRequest {
     /// Returns `true` when the request explicitly disabled thinking (`enable_thinking: false`
-    /// or `reasoning_effort: "none"` / `"0"`), activating the `#450` thinking-opener token-ID guard.
+    /// or `reasoning_effort: "none" | "off" | "false" | "0" | "0.0"`), activating `#450` / `#497`
+    /// thinking-opener token-ID suppression.
     pub fn thinking_disabled(&self) -> bool {
         self.reasoning_effort
             .as_deref()
-            .map(|e| {
-                let t = e.trim();
-                t.eq_ignore_ascii_case("none") || t == "0" || t == "0.0"
-            })
-            .unwrap_or(false)
+            .is_some_and(crate::qwen_bpe::is_qwen_thinking_disabled_effort)
     }
 }
 
@@ -558,7 +559,12 @@ impl ServingBackend for SyntheticServingBackend {
 
 pub fn resolve_program(model_id: &str) -> (String, VisitProgram) {
     let lower = model_id.trim().to_ascii_lowercase();
-    if lower.contains("qwen") {
+    if lower.contains("qwen4") {
+        (
+            "qwen4-35b-a3b".to_string(),
+            VisitProgram::qwen38_flash_next(),
+        )
+    } else if lower.contains("qwen") {
         (
             "qwen3.8-flash-next".to_string(),
             VisitProgram::qwen38_flash_next(),
@@ -1050,6 +1056,7 @@ pub fn parse_openai_generation_request(
         return Ok(GenerationRequest {
             model,
             prompt: raw_prompt,
+            messages: Vec::new(),
             max_tokens,
             stream,
             reasoning_effort,
@@ -1061,25 +1068,37 @@ pub fn parse_openai_generation_request(
         });
     }
 
-    // Extract all `"content": "..."` fields inside `"messages": [...]`
+    // Extract structured `(role, content)` objects inside `"messages": [...]` (`Issue #497`)
     let msgs_pos = find_json_key_value_start(body, "messages")
         .ok_or("missing `messages` or `prompt` in OpenAI JSON request")?;
     let msgs_slice = &body[msgs_pos..];
     let mut cursor = 0usize;
     let mut parts = Vec::new();
-    while let Some(rel) = msgs_slice[cursor..].find("\"content\"") {
-        let after = cursor + rel + "\"content\"".len();
-        let rest = msgs_slice[after..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let val_trimmed = after_colon.trim_start();
-            let q_idx = msgs_slice.len() - val_trimmed.len();
-            if let Some((content, next_pos)) = parse_json_quoted_at(msgs_slice, q_idx) {
-                parts.push(content);
-                cursor = next_pos;
+    let mut messages = Vec::new();
+    while cursor < msgs_slice.len() {
+        let rest = &msgs_slice[cursor..];
+        let trimmed = rest.trim_start();
+        let ws = rest.len() - trimmed.len();
+        cursor += ws;
+        if cursor >= msgs_slice.len() {
+            break;
+        }
+        let b0 = msgs_slice.as_bytes()[cursor];
+        if b0 == b']' {
+            break;
+        }
+        if b0 == b'{' {
+            if let Some(obj) = extract_balanced_json_object(msgs_slice, cursor) {
+                let role = extract_json_string(obj, "role").unwrap_or_else(|| "user".to_string());
+                if let Some(content) = extract_json_string(obj, "content") {
+                    parts.push(content.clone());
+                    messages.push((role, content));
+                }
+                cursor += obj.len();
                 continue;
             }
         }
-        cursor = after;
+        cursor += 1;
     }
 
     if parts.is_empty() {
@@ -1089,6 +1108,7 @@ pub fn parse_openai_generation_request(
     Ok(GenerationRequest {
         model,
         prompt: parts.join("\n"),
+        messages,
         max_tokens,
         stream,
         reasoning_effort,

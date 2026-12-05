@@ -171,6 +171,9 @@ struct Q4Kernels {
     vf_moe_reduce8_shared: CUfunction,
 }
 
+unsafe impl Send for Q4Kernels {}
+unsafe impl Send for Qwen4GpuEngine {}
+
 impl Q4Kernels {
     fn compile(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
         let img = compile_cuda_to_ptx_nvrtc(CUDA_QWEN4_SRC, "compute_120")?;
@@ -588,6 +591,7 @@ pub struct Qwen4GpuEngine {
     pub resident_layers: usize,
     pub spilled_layers: usize,
     pub is_flist: bool,
+    pub forbid_thinking: bool,
     ple_prev1: i64,
     ple_prev2: i64,
 }
@@ -1347,6 +1351,11 @@ impl Qwen4GpuEngine {
             None
         };
 
+        let h_step_meta = PinnedHostBuf::alloc_zeroed(&ctx, 16)?;
+        unsafe {
+            let meta_u32 = core::slice::from_raw_parts_mut(h_step_meta.host_ptr as *mut u32, 4);
+            meta_u32[2] = f32::NEG_INFINITY.to_bits();
+        }
         Ok(Self {
             d_hc: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
             d_hc_norm: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
@@ -1388,7 +1397,7 @@ impl Qwen4GpuEngine {
             d_argmax: DeviceBuf::alloc_zeroed(&ctx, 4)?,
             d_step_meta: DeviceBuf::alloc_zeroed(&ctx, 8)?,
             h_ple_emb: PinnedHostBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
-            h_step_meta: PinnedHostBuf::alloc_zeroed(&ctx, 8)?,
+            h_step_meta,
             decode_graph_logits: None,
             decode_graph_nologits: None,
             graph_capture_failed: false,
@@ -1417,12 +1426,14 @@ impl Qwen4GpuEngine {
             resident_layers,
             spilled_layers,
             is_flist,
+            forbid_thinking: false,
             ple_prev1: Q4_PLE_EOS_ID,
             ple_prev2: Q4_PLE_EOS_ID,
         })
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
+        self.ctx.bind_current()?;
         self.pos = 0;
         self.ple_prev1 = Q4_PLE_EOS_ID;
         self.ple_prev2 = Q4_PLE_EOS_ID;
@@ -1477,7 +1488,111 @@ impl Qwen4GpuEngine {
                 }
             }
         }
+        if let Some(mtp) = &mut self.mtp {
+            if let Some(ple) = &mut mtp.layer0.ple {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemsetD8_v2)(
+                            ple.conv_hist4.ptr,
+                            0,
+                            ple.conv_hist4.byte_len,
+                        ),
+                        "zero mtp ple",
+                    )?;
+                }
+            }
+            if let AttnLayerGpu::Qsa { idx_raw_k_ring, .. } = &mut mtp.layer0.attn {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemsetD8_v2)(
+                            idx_raw_k_ring.ptr,
+                            0,
+                            idx_raw_k_ring.byte_len,
+                        ),
+                        "zero mtp idx_raw_k_ring",
+                    )?;
+                }
+            }
+        }
         self.ctx.sync_compute()
+    }
+
+    /// Toggle `enable_thinking: false` / `reasoning_effort: "off"` thinking-opener suppression (`#497`).
+    /// Invalidates cached decode/verify CUDA Graphs whenever the mask state changes so `forbid == false`
+    /// remains a 100% `0-ULP` zero-overhead no-op.
+    pub fn set_forbid_thinking(&mut self, forbid: bool) {
+        if self.forbid_thinking != forbid {
+            self.forbid_thinking = forbid;
+            self.decode_graph_logits = None;
+            if let Some(snap) = &mut self.verify_snap {
+                for g in &mut snap.verify_graphs {
+                    *g = None;
+                }
+            }
+        }
+    }
+
+    /// Mask `QWEN_TOK_THINK_OPEN` (`248,068`) to `-INFINITY` across `rows` `[rows, Q4_VOCAB]` rows
+    /// when `self.forbid_thinking` is active (`Issue #497`, `0-ULP` no-op when `false`).
+    pub(crate) fn mask_think_open_if_forbidden(
+        &self,
+        logits_ptr: CUdeviceptr,
+        rows: usize,
+    ) -> Result<(), String> {
+        if !self.forbid_thinking {
+            return Ok(());
+        }
+        let neg_inf_src = unsafe { self.h_step_meta.host_ptr.add(8).cast() };
+        for r in 0..rows {
+            let dst = logits_ptr
+                + ((r * Q4_VOCAB + crate::qwen_bpe::QWEN_TOK_THINK_OPEN as usize) * 4) as u64;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        dst,
+                        neg_inf_src,
+                        4,
+                        self.ctx.compute_stream,
+                    ),
+                    "cuMemcpyHtoDAsync(mask_think_open)",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Chunked Batched Embedding `q4_pf_embed_hc4` obeying `grid.y <= CUDA_MAX_GRID_YZ` (`65,535`,
+    /// `Issue #497` / `basalt#1316`) for arbitrarily long `> 64K` (`<= 1M`) sequences.
+    pub fn launch_pf_embed_hc4_rows(
+        &self,
+        tok_ids_ptr: CUdeviceptr,
+        out_hc_ptr: CUdeviceptr,
+        seq_len: usize,
+    ) -> Result<(), String> {
+        let mut off = 0usize;
+        let max_gy = crate::generated_spec::CUDA_MAX_GRID_YZ as usize;
+        while off < seq_len {
+            let step = (seq_len - off).min(max_gy);
+            let mut emb = self.embed_tokens.dev_ptr();
+            let mut tids = tok_ids_ptr + (off * 4) as u64;
+            let mut out = out_hc_ptr + (off * Q4_HC_D * 4) as u64;
+            let mut bb = step as i32;
+            let mut args: [*mut c_void; 4] = [
+                (&mut emb as *mut CUdeviceptr).cast(),
+                (&mut tids as *mut CUdeviceptr).cast(),
+                (&mut out as *mut CUdeviceptr).cast(),
+                (&mut bb as *mut i32).cast(),
+            ];
+            self.launch(
+                self.fns.pf_embed_hc4,
+                (Q4_D / 256) as u32,
+                step as u32,
+                256,
+                &mut args,
+            )?;
+            off += step;
+        }
+        Ok(())
     }
 
     #[track_caller]
@@ -1503,6 +1618,14 @@ impl Qwen4GpuEngine {
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         let loc = core::panic::Location::caller();
+        let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
+        if gy > max_yz || gz > max_yz {
+            return Err(format!(
+                "CUDA grid.y/z ceiling exceeded at {}:{} (gx={gx}, gy={gy}, gz={gz}, max_yz={max_yz})",
+                loc.file(),
+                loc.line()
+            ));
+        }
         unsafe {
             check_cu(
                 (self.ctx.api.cuLaunchKernel)(
@@ -2499,6 +2622,7 @@ impl Qwen4GpuEngine {
             Q4_D as i32,
             0,
         )?;
+        self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
         {
             let mut lg = self.d_logits.ptr;
             let mut out = self.d_argmax.ptr;
@@ -3007,26 +3131,8 @@ impl Qwen4GpuEngine {
                 )?;
             }
 
-            // 1. Batched Embed -> pf_hc[B, 4, 2048]
-            {
-                let mut emb = self.embed_tokens.dev_ptr();
-                let mut tids = pf_tok_ids;
-                let mut out = pf_hc;
-                let mut bb = b_i32;
-                let mut args: [*mut c_void; 4] = [
-                    (&mut emb as *mut CUdeviceptr).cast(),
-                    (&mut tids as *mut CUdeviceptr).cast(),
-                    (&mut out as *mut CUdeviceptr).cast(),
-                    (&mut bb as *mut i32).cast(),
-                ];
-                self.launch(
-                    self.fns.pf_embed_hc4,
-                    (Q4_D / 256) as u32,
-                    b as u32,
-                    256,
-                    &mut args,
-                )?;
-            }
+            // 1. Batched Embed -> pf_hc[B, 4, 2048] (`<= CUDA_MAX_GRID_YZ` chunked, `#497`)
+            self.launch_pf_embed_hc4_rows(pf_tok_ids, pf_hc, b)?;
 
             let run_pf_hc = |hc: &HyperConnGpu,
                              br_ptr: CUdeviceptr,
@@ -4141,6 +4247,7 @@ impl Qwen4GpuEngine {
                     Q4_D as i32,
                     0,
                 )?;
+                self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
                 let mut lg = self.d_logits.ptr;
                 let mut out = self.d_argmax.ptr;
                 let mut args: [*mut c_void; 2] = [
@@ -5736,5 +5843,146 @@ mod tests {
         let logits = eng.read_logits().expect("read_logits");
         assert!(logits.iter().all(|v| v.is_finite()), "non-finite logits");
         eprintln!("[Q8-Dense 16GB Verify] PASS (next_tok={tok}, all 248320 logits finite)");
+    }
+
+    #[test]
+    fn q4_pf_embed_hc4_65537_rows_0ulp_parity() {
+        let Ok(ctx) = CudaContextHandle::init(0) else {
+            return;
+        };
+        let Ok(fns) = Q4Kernels::compile(&ctx) else {
+            return;
+        };
+        const ROWS: usize = 65_537; // Strictly > CUDA_MAX_GRID_YZ (65,535), Issue #497 / basalt#1316
+        const VOCAB_SYNTH: usize = 256;
+        assert!(ROWS > crate::generated_spec::CUDA_MAX_GRID_YZ as usize);
+
+        // Deterministic BF16 embedding table [256, 2048]
+        let mut h_emb_u16 = vec![0u16; VOCAB_SYNTH * Q4_D];
+        for (idx, dst) in h_emb_u16.iter_mut().enumerate() {
+            let val = ((idx as f32 * 0.0137).sin() * 1.75) + ((idx as f32 * 0.0071).cos() * 0.5);
+            *dst = (val.to_bits() >> 16) as u16;
+        }
+        let h_emb_bytes = unsafe {
+            core::slice::from_raw_parts(h_emb_u16.as_ptr().cast::<u8>(), h_emb_u16.len() * 2)
+        };
+        let d_emb = DeviceBuf::from_host_bytes(&ctx, h_emb_bytes).expect("alloc d_emb");
+
+        let h_toks: Vec<i32> = (0..ROWS)
+            .map(|r| ((r * 73 + 19) % VOCAB_SYNTH) as i32)
+            .collect();
+        let h_toks_bytes =
+            unsafe { core::slice::from_raw_parts(h_toks.as_ptr().cast::<u8>(), ROWS * 4) };
+        let d_toks = DeviceBuf::from_host_bytes(&ctx, h_toks_bytes).expect("alloc d_toks");
+
+        let d_out_big =
+            DeviceBuf::alloc_zeroed(&ctx, ROWS * Q4_HC_D * 4).expect("alloc d_out_big (2.0 GiB)");
+        let d_out_ref =
+            DeviceBuf::alloc_zeroed(&ctx, 1024 * Q4_HC_D * 4).expect("alloc d_out_ref (32 MiB)");
+
+        // 1. Chunked `<= 65,535` launch across `65,537` rows (`65,535` + `2`)
+        let max_gy = crate::generated_spec::CUDA_MAX_GRID_YZ as usize;
+        let mut off = 0usize;
+        while off < ROWS {
+            let step = (ROWS - off).min(max_gy);
+            let mut emb = d_emb.ptr;
+            let mut tids = d_toks.ptr + (off * 4) as u64;
+            let mut out = d_out_big.ptr + (off * Q4_HC_D * 4) as u64;
+            let mut bb = step as i32;
+            let mut a: [*mut c_void; 4] = [
+                (&mut emb as *mut CUdeviceptr).cast(),
+                (&mut tids as *mut CUdeviceptr).cast(),
+                (&mut out as *mut CUdeviceptr).cast(),
+                (&mut bb as *mut i32).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.pf_embed_hc4,
+                        (Q4_D / 256) as u32,
+                        step as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        a.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "pf_embed_hc4(chunk65535)",
+                )
+                .expect("chunk65535 launch");
+            }
+            off += step;
+        }
+        ctx.sync_compute().expect("sync big");
+
+        // 2. Compare all 65,537 rows (`0-ULP` bit-for-bit) against 1,024-row reference chunks!
+        let mut h_big = vec![0u32; 1024 * Q4_HC_D];
+        let mut h_ref = vec![0u32; 1024 * Q4_HC_D];
+        let mut cursor = 0usize;
+        while cursor < ROWS {
+            let step = (ROWS - cursor).min(1024);
+            let mut emb = d_emb.ptr;
+            let mut tids = d_toks.ptr + (cursor * 4) as u64;
+            let mut out = d_out_ref.ptr;
+            let mut bb = step as i32;
+            let mut a: [*mut c_void; 4] = [
+                (&mut emb as *mut CUdeviceptr).cast(),
+                (&mut tids as *mut CUdeviceptr).cast(),
+                (&mut out as *mut CUdeviceptr).cast(),
+                (&mut bb as *mut i32).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.pf_embed_hc4,
+                        (Q4_D / 256) as u32,
+                        step as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        a.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "pf_embed_hc4(ref1024)",
+                )
+                .expect("ref1024 launch");
+            }
+            ctx.sync_compute().expect("sync ref");
+            let byte_cnt = step * Q4_HC_D * 4;
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(
+                        h_big.as_mut_ptr().cast(),
+                        d_out_big.ptr + (cursor * Q4_HC_D * 4) as u64,
+                        byte_cnt,
+                    ),
+                    "DtoH(big)",
+                )
+                .expect("DtoH big");
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(h_ref.as_mut_ptr().cast(), d_out_ref.ptr, byte_cnt),
+                    "DtoH(ref)",
+                )
+                .expect("DtoH ref");
+            }
+            let n_words = step * Q4_HC_D;
+            assert_eq!(
+                &h_big[..n_words],
+                &h_ref[..n_words],
+                "0-ULP mismatch in q4_pf_embed_hc4 at row window {}..{}",
+                cursor,
+                cursor + step
+            );
+            cursor += step;
+        }
+        eprintln!(
+            "[PASS] q4_pf_embed_hc4_65537_rows_0ulp_parity: 65,537 rows (> 65,535 grid.y limit) 0-ULP bit-identical"
+        );
     }
 }

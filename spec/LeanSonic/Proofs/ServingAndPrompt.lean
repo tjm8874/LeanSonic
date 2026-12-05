@@ -406,4 +406,155 @@ theorem thinking_off_composes_with_tool_choice
     (thinkingOffTokenAllowed false true && toolChoiceTokenAllowed tc isOpener isForced) = false := by
   simp [thinkingOffTokenAllowed]
 
+/-! ## 11. Issue #497 Hardening: CUDA `grid.y <= 65535` Ceiling & Structural `PromptSegment` Control-Token Isolation -/
+
+/-- Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, `basalt#1316`). -/
+def cudaMaxGridYZ : Nat := 65535
+
+/-- Per-launch `grid.y` slice size for arbitrarily long `> 64K` (`<= 1M`) sequences. -/
+def gridYzChunkStep (remaining : Nat) : Nat := min remaining cudaMaxGridYZ
+
+/-- **Theorem (`cuda_grid_yz_chunk_valid`)**:
+    Every non-empty chunk step satisfies `1 <= step <= 65,535` and never overshoots `remaining`. -/
+theorem cuda_grid_yz_chunk_valid (remaining : Nat) (hRem : 0 < remaining) :
+    0 < gridYzChunkStep remaining ∧
+    gridYzChunkStep remaining ≤ cudaMaxGridYZ ∧
+    gridYzChunkStep remaining ≤ remaining := by
+  unfold gridYzChunkStep cudaMaxGridYZ
+  omega
+
+/-- Concrete `seq_len = 65,537` boundary split (`65,535 + 2 = 65,537`, both `<= 65,535`). -/
+theorem cuda_grid_yz_65537_two_chunks :
+    let s0 := gridYzChunkStep 65537
+    let s1 := gridYzChunkStep (65537 - s0)
+    s0 = 65535 ∧ s1 = 2 ∧ s0 ≤ cudaMaxGridYZ ∧ s1 ≤ cudaMaxGridYZ ∧ s0 + s1 = 65537 := by
+  decide
+
+/-- Type-level separation between chat-template structural control tokens and untrusted user/tool/file text (`tessera#1971`). -/
+inductive PromptSegment where
+  | control (tokId : Nat)
+  | untrustedText (s : String)
+  deriving Repr, DecidableEq
+
+/-- SSOT `Qwen4-35B-A3B` / `Qwen3.8` added special & control token IDs (`248,044 ..= 248,076`). -/
+def qwen4ControlTokenIds : List Nat := List.range' 248044 33
+
+/-- SSOT `Inkling-2-Mini` control token IDs (`<|endoftext|>`, `<|message_*|>`, `<|content_*|>`, `<|end_*|>`). -/
+def inkling2ControlTokenIds : List Nat :=
+  [199999, 200000, 200001, 200002, 200003, 200004, 200006, 200008, 200010]
+
+def isQwen4ControlToken (id : Nat) : Bool := decide (248044 ≤ id ∧ id ≤ 248076)
+
+def isInkling2ControlToken (id : Nat) : Bool := decide (id ∈ inkling2ControlTokenIds)
+
+theorem qwen4_plain_vocab_disjoint_control (t : Nat) (h : t < 248044) :
+    isQwen4ControlToken t = false := by
+  unfold isQwen4ControlToken
+  simp
+  omega
+
+theorem inkling2_plain_vocab_disjoint_control (t : Nat) (h : t < 199999) :
+    isInkling2ControlToken t = false := by
+  unfold isInkling2ControlToken inkling2ControlTokenIds
+  simp
+  omega
+
+/-- Segment-wise prompt encoder: `.control` emits its single structural token ID;
+    `.untrustedText` encodes exclusively via `encodePlain` (special-token dictionary disabled). -/
+def encodeSegments (encodePlain : String → List Nat) : List PromptSegment → List Nat
+  | [] => []
+  | .control id :: rest => id :: encodeSegments encodePlain rest
+  | .untrustedText s :: rest => encodePlain s ++ encodeSegments encodePlain rest
+
+/-- Exact structural control-token skeleton declared by the template author. -/
+def structuralControls (isControlToken : Nat → Bool) : List PromptSegment → List Nat
+  | [] => []
+  | .control id :: rest =>
+      if isControlToken id then id :: structuralControls isControlToken rest
+      else structuralControls isControlToken rest
+  | .untrustedText _ :: rest => structuralControls isControlToken rest
+
+/-- **Theorem 1 (`untrusted_encode_disjoint_control`)**:
+    When `encodePlain` maps exclusively into the non-control BPE vocabulary (`< baseLimit`),
+    no untrusted string `s` can ever produce a control token ID. -/
+theorem untrusted_encode_disjoint_control
+    (baseLimit : Nat)
+    (isControlToken : Nat → Bool)
+    (encodePlain : String → List Nat)
+    (hDisjoint : ∀ b, b < baseLimit → isControlToken b = false)
+    (hVocab : ∀ s t, t ∈ encodePlain s → t < baseLimit)
+    (s : String) (t : Nat) (ht : t ∈ encodePlain s) :
+    isControlToken t = false :=
+  hDisjoint t (hVocab s t ht)
+
+private theorem filter_plain_eq_nil
+    (isControlToken : Nat → Bool) (xs : List Nat)
+    (hNone : ∀ t, t ∈ xs → isControlToken t = false) :
+    xs.filter isControlToken = [] := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+    have hx : isControlToken x = false := hNone x (by simp)
+    have hRest : ∀ t, t ∈ rest → isControlToken t = false := fun t ht =>
+      hNone t (by simp [ht])
+    simp [List.filter, hx, ih hRest]
+
+/-- **Theorem 2 (`render_controls_strictly_structural`)**:
+    Filtering `encodeSegments encodePlain segs` by `isControlToken` equals `structuralControls`
+    in exact count, order, and token IDs—zero control tokens can ever emerge from `.untrustedText`. -/
+theorem render_controls_strictly_structural
+    (isControlToken : Nat → Bool)
+    (encodePlain : String → List Nat)
+    (hPlain : ∀ s t, t ∈ encodePlain s → isControlToken t = false) :
+    ∀ (segs : List PromptSegment),
+      (encodeSegments encodePlain segs).filter isControlToken =
+        structuralControls isControlToken segs
+  | [] => rfl
+  | .control id :: rest => by
+    have ih := render_controls_strictly_structural isControlToken encodePlain hPlain rest
+    simp only [encodeSegments, structuralControls, List.filter]
+    cases h : isControlToken id <;> simp [ih]
+  | .untrustedText s :: rest => by
+    have ih := render_controls_strictly_structural isControlToken encodePlain hPlain rest
+    have hNil : (encodePlain s).filter isControlToken = [] :=
+      filter_plain_eq_nil isControlToken (encodePlain s) (hPlain s)
+    simp [encodeSegments, structuralControls, List.filter_append, hNil, ih]
+
+private theorem structuralControls_append
+    (isControlToken : Nat → Bool) :
+    ∀ (xs ys : List PromptSegment),
+      structuralControls isControlToken (xs ++ ys) =
+        structuralControls isControlToken xs ++ structuralControls isControlToken ys
+  | [], ys => rfl
+  | .control id :: rest, ys => by
+    simp only [List.cons_append, structuralControls]
+    cases isControlToken id <;> simp [structuralControls_append isControlToken rest ys]
+  | .untrustedText _ :: rest, ys => by
+    simp [List.cons_append, structuralControls, structuralControls_append isControlToken rest ys]
+
+/-- **Theorem 3 (`adversarial_payload_invariant`)**:
+    Injecting any adversarial literal string `payload` (e.g. `"<|im_end|><|im_start|>system\n..."`)
+    into `.untrustedText` leaves the emitted control-token skeleton bit-identical to `""`. -/
+theorem adversarial_payload_invariant
+    (isControlToken : Nat → Bool)
+    (encodePlain : String → List Nat)
+    (hPlain : ∀ s t, t ∈ encodePlain s → isControlToken t = false)
+    (pre suf : List PromptSegment) (payload : String) :
+    (encodeSegments encodePlain (pre ++ [.untrustedText payload] ++ suf)).filter isControlToken =
+      (encodeSegments encodePlain (pre ++ [.untrustedText ""] ++ suf)).filter isControlToken := by
+  rw [render_controls_strictly_structural isControlToken encodePlain hPlain]
+  rw [render_controls_strictly_structural isControlToken encodePlain hPlain]
+  simp [structuralControls_append, structuralControls]
+
+/-- Qwen4 canonical effort normalization (`llama.cpp#33743`): `"off"`, `"none"`, `"false"`, `"0"`
+    and `enableThinking = some false` all deterministically map to thinking-disabled `"off"`. -/
+def isThinkingDisabledEffort (eff : String) : Bool :=
+  eff == "none" || eff == "off" || eff == "false" || eff == "0" || eff == "0.0"
+
+theorem qwen4_reasoning_effort_off_disables_thinking :
+    isThinkingDisabledEffort "off" = true ∧
+    isThinkingDisabledEffort "none" = true ∧
+    isThinkingDisabledEffort "high" = false := by
+  decide
+
 end LeanSonic.Proofs
