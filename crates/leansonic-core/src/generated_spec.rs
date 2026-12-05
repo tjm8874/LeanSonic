@@ -48,6 +48,19 @@ pub const CERT_HEAD_MAX_SUSPECT_ROWS: usize = 16384;
 pub const VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB: usize = 2560;
 pub const VRAM_ADMISSION_DEFAULT_RESERVE_MIB: usize = 512;
 
+/// Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, Issue `#497`).
+pub const CUDA_MAX_GRID_YZ: u32 = 65535;
+
+/// SSOT `Qwen4-35B-A3B` / `Qwen3.8` control & added special token IDs (`Issue #497`).
+#[rustfmt::skip]
+pub const QWEN4_CONTROL_TOKEN_IDS: [u32; 33] =
+    [248044, 248045, 248046, 248047, 248048, 248049, 248050, 248051, 248052, 248053, 248054, 248055, 248056, 248057, 248058, 248059, 248060, 248061, 248062, 248063, 248064, 248065, 248066, 248067, 248068, 248069, 248070, 248071, 248072, 248073, 248074, 248075, 248076];
+
+/// SSOT `Inkling-2-Mini` control token IDs (`Issue #497`).
+#[rustfmt::skip]
+pub const INKLING2_CONTROL_TOKEN_IDS: [u32; 9] =
+    [199999, 200000, 200001, 200002, 200003, 200004, 200006, 200008, 200010];
+
 /// Exact doubled (`2x`) NVFP4 `E2M1` lookup table verified in Lean 4 over all 16 4-bit codes.
 pub const E2M1_DOUBLED_INT8_LUT: [i8; 16] =
     [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];

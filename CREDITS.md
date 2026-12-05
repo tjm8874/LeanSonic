@@ -319,6 +319,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Guanghui Wang, Ting Ma, Zhiyong Yang, Zitai Wang, Meizhen Liu, Jinfeng Li et al., *"CurveK: Throughput-Curve Estimation for Batched Speculative Decoding"*, `arXiv:2612.05252` (2026) — https://arxiv.org/abs/2612.05252.
 - **Clean-room implementation:** Implemented independently from the paper's mathematical formulation (`E[accepted(k)] = 1 + sum_{j=1..k} P_hat(accept >= j)` over position-specific EMA survival curves + discrete CUDA-Graph bucket throughput maximization `argmax_{k in validBuckets} E[emit(B, k)] / T_step(B, k)`) in `crates/leansonic-core/src/spec_curvek.rs`, with formal Lean 4 bucket-boundary and `0-ULP` Solo-equivalence theorems in `spec/LeanSonic/Proofs/SpecVerify.lean` and `spec/LeanSonic/Proofs/FeatureZeroUlpContract.lean` (`0` copied external code, `0` external Rust crates).
 
+## Qwen4-35B-A3B 3-Point Production Hardening Audit (`v2.6.1`, Issue `#497`)
+
+- **Problem-identification & operational insights (clean-room self-audit):**
+  - `jesdga95/basalt` (MIT License, PR `#1316`): real-world `> 65,535` token long-context Prefill / Embedding / Gather `gridDim.y` ceiling crash (`CUDA_ERROR_INVALID_VALUE`), motivating LeanSonic's `CUDA_MAX_GRID_YZ = 65,535` Lean-emitted chunking across `qwen4_gpu.rs`, `qwen38_engram.rs`, and `qwen38_gpu/prefill_impl.rs` + `seq_len = 65,537` `0-ULP` boundary tests.
+  - `kindlingai/tessera` (MIT License, PR `#1971`): chat-template control-token prompt injection when untrusted user/tool/assistant content is string-concatenated prior to tokenization, motivating LeanSonic's typed `PromptSegment` (`Control | UntrustedText`) encoder and Lean 4 `adversarial_payload_invariant` proof.
+  - `ggml-org/llama.cpp` (MIT License, PR `#33743`): `Qwen4` `enable_thinking: false` / `reasoning_effort: "off"` chat-template & server contract mismatch, motivating LeanSonic's `Qwen4GpuServingBackend`, `set_forbid_thinking` CUDA-Graph-safe `<think>` (`248,068`) logit suppression, and HTTP 200 contract tests.
+- **Clean-room implementation:** Implemented independently in `spec/LeanSonic/Proofs/ServingAndPrompt.lean`, `crates/leansonic-core/src/{qwen_bpe.rs,tiktoken.rs,serving/mod.rs,qwen4_gpu.rs,qwen38_engram.rs}`, and `crates/leansonic-cli/src/main.rs` (`0` copied external code, `0` external Rust crates).
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

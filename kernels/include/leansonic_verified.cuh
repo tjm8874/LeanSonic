@@ -7,6 +7,7 @@ namespace leansonic::verified {
 
 static constexpr uint32_t kSm120MaxSmemPerSmBytes = 102400u;
 static constexpr uint32_t kSm120TmaAlignBytes     = 128u;
+static constexpr uint32_t kCudaMaxGridYZ          = 65535u;
 static constexpr uint32_t kMaxConcurrentSlots     = 64u;
 static constexpr uint32_t kSpecVerifyWindow       = 16u;
 static constexpr uint32_t kMaxBatchRows           = 64u;
