@@ -1051,7 +1051,7 @@ impl Qwen4GpuEngine {
                         self.launch(
                             self.fns.vf_moe_nvfp4_up_grouped,
                             (Q4_MOE_FF / 8) as u32,
-                            max_tile_slots,
+                            max_tile_slots.min(44),
                             256,
                             &mut a1,
                         )?;
@@ -1075,8 +1075,8 @@ impl Qwen4GpuEngine {
                         ];
                         self.launch(
                             self.fns.vf_moe_nvfp4_down_grouped,
-                            (Q4_D / 8) as u32,
-                            max_tile_slots,
+                            (Q4_D / 16) as u32,
+                            max_tile_slots.min(44),
                             256,
                             &mut a2,
                         )?;

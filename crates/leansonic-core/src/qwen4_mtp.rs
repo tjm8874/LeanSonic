@@ -972,7 +972,7 @@ impl Qwen4GpuEngine {
         ];
         self.launch(
             self.fns.bf16_gemv_small_pair_b8,
-            (rows_a + rows_b) as u32,
+            ((rows_a + rows_b) as u32).div_ceil(2),
             (b as u32).div_ceil(8),
             256,
             &mut args,
@@ -1433,7 +1433,6 @@ impl Qwen4GpuEngine {
         let pf_hc = pf.hc.ptr;
         let pf_hc_norm = pf.hc_norm.ptr;
         let pf_hc_low = pf.hc_low.ptr;
-        let pf_hc_up = pf.hc_up.ptr;
         let pf_hc_inj = pf.hc_inj.ptr;
         let pf_x = pf.x.ptr;
         let pf_branch = pf.branch.ptr;
@@ -1512,28 +1511,23 @@ impl Qwen4GpuEngine {
                     1,
                 )?;
             }
-            self.gemv_b8(
-                hc.mix_up.ptr,
-                pf_hc_low,
-                pf_hc_up,
-                Q4_HC_D as i32,
-                Q4_HC_LOW as i32,
-                b_i32,
-                2,
-            )?;
             {
+                let mut mu = hc.mix_up.ptr;
+                let mut hl = pf_hc_low;
                 let mut hn = pf_hc_norm;
-                let mut up = pf_hc_up;
                 let mut out = pf_x;
-                let mut a_mix: [*mut c_void; 3] = [
+                let mut bb = b_i32;
+                let mut a_mix: [*mut c_void; 5] = [
+                    (&mut mu as *mut CUdeviceptr).cast(),
+                    (&mut hl as *mut CUdeviceptr).cast(),
                     (&mut hn as *mut CUdeviceptr).cast(),
-                    (&mut up as *mut CUdeviceptr).cast(),
                     (&mut out as *mut CUdeviceptr).cast(),
+                    (&mut bb as *mut i32).cast(),
                 ];
                 self.launch(
-                    self.fns.hc_mix4,
-                    (Q4_D / 256) as u32,
-                    b as u32,
+                    self.fns.hc_up_mix4_b8,
+                    (Q4_D / 8) as u32,
+                    (b as u32).div_ceil(8),
                     256,
                     &mut a_mix,
                 )?;
@@ -2200,7 +2194,7 @@ impl Qwen4GpuEngine {
                         self.launch(
                             self.fns.vf_moe_nvfp4_up_grouped,
                             (Q4_MOE_FF / 8) as u32,
-                            max_tile_slots,
+                            max_tile_slots.min(44),
                             256,
                             &mut a1,
                         )?;
@@ -2224,8 +2218,8 @@ impl Qwen4GpuEngine {
                         ];
                         self.launch(
                             self.fns.vf_moe_nvfp4_down_grouped,
-                            (Q4_D / 8) as u32,
-                            max_tile_slots,
+                            (Q4_D / 16) as u32,
+                            max_tile_slots.min(44),
                             256,
                             &mut a2,
                         )?;

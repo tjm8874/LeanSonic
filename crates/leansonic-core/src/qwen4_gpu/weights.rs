@@ -744,7 +744,6 @@ impl Qwen4GpuEngine {
             d_hc: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
             d_hc_norm: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
             d_hc_low: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_LOW * 4)?,
-            d_hc_up: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
             d_hc_inj: DeviceBuf::alloc_zeroed(&ctx, 4 * 4)?,
             d_x: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
             d_branch: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,

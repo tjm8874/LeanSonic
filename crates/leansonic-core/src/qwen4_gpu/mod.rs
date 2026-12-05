@@ -195,6 +195,7 @@ struct Q4Kernels {
     vf_qsa_idx_prep: CUfunction,
     vf_qsa_idx_ring_commit: CUfunction,
     vf_qsa_score_blocks: CUfunction,
+    hc_up_mix4_b8: CUfunction,
     mask_logits_allow_bitset: CUfunction,
 }
 
@@ -312,6 +313,7 @@ impl Q4Kernels {
             vf_qsa_idx_prep: load("q4_vf_qsa_idx_prep")?,
             vf_qsa_idx_ring_commit: load("q4_vf_qsa_idx_ring_commit")?,
             vf_qsa_score_blocks: load("q4_vf_qsa_score_blocks")?,
+            hc_up_mix4_b8: load("q4_hc_up_mix4_b8")?,
             mask_logits_allow_bitset: load("q4_mask_logits_allow_bitset")?,
         })
     }
@@ -569,7 +571,6 @@ pub struct Qwen4GpuEngine {
     d_hc: DeviceBuf,            // F32 [8192]
     d_hc_norm: DeviceBuf,       // F32 [8192]
     d_hc_low: DeviceBuf,        // F32 [256]
-    d_hc_up: DeviceBuf,         // F32 [8192]
     d_hc_inj: DeviceBuf,        // F32 [4]
     d_x: DeviceBuf,             // F32 [2048]
     d_branch: DeviceBuf,        // F32 [2048]
@@ -1140,23 +1141,19 @@ impl Qwen4GpuEngine {
                 1,
             )?;
         }
-        self.gemv(
-            hc.mix_up.ptr,
-            self.d_hc_low.ptr,
-            self.d_hc_up.ptr,
-            Q4_HC_D as i32,
-            Q4_HC_LOW as i32,
-            2,
-        )?;
+        let mut mu = hc.mix_up.ptr;
+        let mut hl = self.d_hc_low.ptr;
         let mut hn = self.d_hc_norm.ptr;
-        let mut up = self.d_hc_up.ptr;
         let mut out = self.d_x.ptr;
-        let mut args: [*mut c_void; 3] = [
+        let mut bb: i32 = 1;
+        let mut args: [*mut c_void; 5] = [
+            (&mut mu as *mut CUdeviceptr).cast(),
+            (&mut hl as *mut CUdeviceptr).cast(),
             (&mut hn as *mut CUdeviceptr).cast(),
-            (&mut up as *mut CUdeviceptr).cast(),
             (&mut out as *mut CUdeviceptr).cast(),
+            (&mut bb as *mut i32).cast(),
         ];
-        self.launch(self.fns.hc_mix4, (Q4_D / 256) as u32, 1, 256, &mut args)
+        self.launch(self.fns.hc_up_mix4_b8, (Q4_D / 8) as u32, 1, 256, &mut args)
     }
 
     pub(super) fn upload_ple_embedding(&mut self, tok: u32) -> Result<(), String> {
