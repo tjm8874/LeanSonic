@@ -1,0 +1,142 @@
+{
+  "schema_version": "leansonic.step3_3model_16k_2k.v1",
+  "release": "v2.7.0",
+  "issue": "#506",
+  "baseline_release": "v2.6.4",
+  "hardware": {
+    "gpu_name": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "arch": "sm_120a",
+    "sm_count": 110,
+    "l2_bytes": 100663296,
+    "total_vram_gib": 71.12,
+    "sustained_gddr7_read_gbs": 1229.0,
+    "practical_85pct_gddr7_gbs": 1044.7,
+    "sustained_tc_bf16_tflops": 290.3,
+    "sustained_tc_mxfp8_tflops": 579.5,
+    "sustained_tc_nvfp4_tflops": 1160.1
+  },
+  "qwen4_nvfp4_memory_placement": {
+    "clarification": "VRAM 常駐 ~20 GB（+ Engram RAM 配置） — 19.07 GiB Layer-1 Engram in Host RAM mmap + 0.95 GiB HostPinned embed_tokens; GPU VRAM resident static weights are 21.19 GiB (22.01 GiB with 18.5K FP16 KV + NVFP4 Proxy Certified Head).",
+    "vram_loaded_gib": 22.01,
+    "vram_peak_16k_gib": 24.47,
+    "host_engram_mmap_gib": 19.07,
+    "host_embed_pinned_gib": 0.95
+  },
+  "nsys_before_after_receipts": {
+    "nvtx_e2e_2x_16k_to_128_df2_k7": {
+      "v265_before": {
+        "prefill_total_ms": 3775.1,
+        "prefill_avg_ms": 1887.55,
+        "verify_b8_cnt": 36,
+        "verify_b8_total_ms": 556.0,
+        "verify_b8_avg_ms": 15.44,
+        "verify_b5_cnt": 2,
+        "verify_b5_total_ms": 24.5,
+        "dflash2_draft_cnt": 38,
+        "dflash2_draft_total_ms": 35.9
+      },
+      "v270_after": {
+        "prefill_total_ms": 3172.65,
+        "prefill_avg_ms": 1586.33,
+        "verify_b8_cnt": 36,
+        "verify_b8_total_ms": 428.04,
+        "verify_b8_avg_ms": 11.89,
+        "verify_b5_cnt": 2,
+        "verify_b5_total_ms": 19.56,
+        "dflash2_draft_cnt": 38,
+        "dflash2_draft_total_ms": 35.59
+      },
+      "verify_b8_latency_delta_pct": -23.0
+    },
+    "prefill_per_16k_kernel_ms": {
+      "pf_bf16_gemm_tc_total_before_ms": 465.6,
+      "pf_bf16_gemm_tc_total_after_ms": 299.32,
+      "pf_moe_nvfp4_up_grouped_before_ms": 291.07,
+      "pf_moe_nvfp4_up_grouped_after_ms": 253.22,
+      "pf_moe_nvfp4_down_grouped_before_ms": 204.51,
+      "pf_moe_nvfp4_down_grouped_after_ms": 163.76,
+      "pf_hc_norm4_plus_moe_reduce8_before_ms": 183.3,
+      "pf_hc_norm4_fused_after_ms": 177.35,
+      "pf_qsa_flash_attn_after_ms": 138.45,
+      "pf_f32_to_bf16_vec_launches_eliminated": 640
+    }
+  },
+  "qwen4_abba_before_after": {
+    "prefill_16k_synth": {
+      "v264_tok_s": 9228.0,
+      "v264_ms": 1775.5,
+      "v270_tok_s": 11393.2,
+      "v270_samples_tok_s": [11393.2, 11329.8],
+      "v270_ms": 1438.1,
+      "delta_pct": 23.46,
+      "prefill_logits_sha256": "a384aa27b3f79f013c895cd63960e76fdecbcd0c4a2f326bf49e89cc3a6525a9",
+      "zero_ulp_exact": true
+    },
+    "prefill_64k_synth": {
+      "v265_tok_s": 9013.0,
+      "v265_ms": 7271.0,
+      "v270_tok_s": 10151.4,
+      "v270_samples_tok_s": [10151.4, 10036.8],
+      "v270_ms": 6455.9,
+      "delta_pct": 12.63,
+      "prefill_logits_sha256": "c704c9121e02f362d478598a6f7f16dc5e0ab2b7e6b21d9d31e8ea5b4c14e870",
+      "zero_ulp_exact": true
+    },
+    "decode_2k_synth_solo": {
+      "v264_tok_s": 150.5,
+      "v264_ms_per_tok": 6.64,
+      "v270_tok_s": 168.5,
+      "v270_ms_per_tok": 5.93,
+      "delta_pct": 11.96,
+      "tokens_sha256": "366cf7551835dcdff5865d7d5f2e079b18feac6a4ea697dded35cabb037cd61a",
+      "zero_ulp_exact": true
+    },
+    "decode_2k_synth_mtp4": {
+      "v264_tok_s": 416.9,
+      "v264_ms_per_tok": 2.4,
+      "v270_tok_s": 572.2,
+      "v270_ms_per_tok": 1.75,
+      "delta_pct": 37.25,
+      "tokens_sha256": "366cf7551835dcdff5865d7d5f2e079b18feac6a4ea697dded35cabb037cd61a",
+      "zero_ulp_exact": true
+    },
+    "decode_2k_synth_dflash2_k7": {
+      "v264_tok_s": 493.6,
+      "v264_ms_per_tok": 2.03,
+      "v270_tok_s": 643.5,
+      "v270_ms_per_tok": 1.55,
+      "delta_pct": 30.37,
+      "tokens_sha256": "366cf7551835dcdff5865d7d5f2e079b18feac6a4ea697dded35cabb037cd61a",
+      "zero_ulp_exact": true
+    },
+    "decode_2k_real_code_nothink_16k_abba": {
+      "v265_prefill_tok_s": [9475.7, 9240.7],
+      "v270_prefill_tok_s": [11157.0, 11077.4],
+      "v265_decode_df2_auto_tok_s": [224.5, 219.8, 226.2, 218.1],
+      "v270_decode_df2_auto_tok_s": [268.5, 268.8, 276.4, 269.9],
+      "v270_decode_mtp4_tok_s": [199.6, 200.9],
+      "v270_decode_solo_tok_s": [167.9, 168.2],
+      "prefill_logits_sha256": "a4580c626fe1bc6a95f875447a7bb4d96b162286c26eae1ca4f99bcfd47e53d6",
+      "tokens_sha256": "177f4e84d77cafcb94c5ba10b7d1f4800f7794b347d5e6aa9734c2f1e5951150",
+      "zero_ulp_solo_eq_mtp_eq_df2": true
+    },
+    "decode_2k_real_code_reasoning_16k_abba": {
+      "v265_prefill_tok_s": [9477.6, 9230.9],
+      "v270_prefill_tok_s": [11140.7, 11069.6],
+      "v265_decode_df2_auto_tok_s": [193.8, 184.4],
+      "v270_decode_df2_auto_tok_s": [241.9, 242.8],
+      "delta_pct": 28.16,
+      "prefill_logits_sha256": "7295846f40e208b13a9695ec55358d46af531789175a1832c5d247acd97f981e"
+    }
+  },
+  "verification_gates": {
+    "sass_sm120a_stack_bytes": 0,
+    "sass_sm121a_stack_bytes": 0,
+    "sass_stl_ldl_count": 0,
+    "sass_odd_ur_ldgsts_count": 0,
+    "compute_sanitizer_memcheck_errors": 0,
+    "cert_head_planted_fault_controls_passed": "6/6 (rc == 77)",
+    "lean4_qwen4_theorems": 24,
+    "non_interfering_models": ["inkling2", "qwen38"]
+  }
+}

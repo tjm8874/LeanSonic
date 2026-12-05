@@ -412,28 +412,63 @@ impl Qwen4GpuEngine {
                     ];
                     self.launch(self.fns.gdn_verify_8col, 512, 1, 256, &mut args)?;
                 }
-                {
-                    let mut ro = pf_attn_raw;
-                    let mut z = pf_z;
-                    let mut nw = norm_w.ptr;
-                    let mut ao = pf_attn_out;
-                    let mut args: [*mut c_void; 4] = [
-                        (&mut ro as *mut CUdeviceptr).cast(),
-                        (&mut z as *mut CUdeviceptr).cast(),
-                        (&mut nw as *mut CUdeviceptr).cast(),
-                        (&mut ao as *mut CUdeviceptr).cast(),
-                    ];
-                    self.launch(self.fns.pf_gdn_out_norm, 32, b as u32, 128, &mut args)?;
-                }
-                self.pf_gemm_dense(
+                match (
                     out_proj,
-                    pf_attn_out,
-                    pf_branch,
-                    b_i32,
-                    Q4_D as i32,
-                    4096,
-                    0,
-                )?;
+                    self.pf_scratch
+                        .as_ref()
+                        .filter(|pf| b * 4096 * 2 <= pf.x_bf16.byte_len),
+                ) {
+                    (DenseWeight::Bf16(op_buf), Some(pf_ref)) => {
+                        let mut ro = pf_attn_raw;
+                        let mut z = pf_z;
+                        let mut nw = norm_w.ptr;
+                        let mut ao_null: CUdeviceptr = 0;
+                        let mut aob = pf_ref.x_bf16.ptr;
+                        let mut args: [*mut c_void; 5] = [
+                            (&mut ro as *mut CUdeviceptr).cast(),
+                            (&mut z as *mut CUdeviceptr).cast(),
+                            (&mut nw as *mut CUdeviceptr).cast(),
+                            (&mut ao_null as *mut CUdeviceptr).cast(),
+                            (&mut aob as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(self.fns.pf_gdn_out_norm, 32, b as u32, 128, &mut args)?;
+                        pf_ref.x_bf16_src.set(0);
+                        self.pf_gemm_bf16_from_xb(
+                            op_buf.ptr,
+                            pf_ref.x_bf16.ptr,
+                            pf_branch,
+                            0,
+                            b_i32,
+                            Q4_D as i32,
+                            4096,
+                            0,
+                        )?;
+                    }
+                    _ => {
+                        let mut ro = pf_attn_raw;
+                        let mut z = pf_z;
+                        let mut nw = norm_w.ptr;
+                        let mut ao = pf_attn_out;
+                        let mut aob_null: CUdeviceptr = 0;
+                        let mut args: [*mut c_void; 5] = [
+                            (&mut ro as *mut CUdeviceptr).cast(),
+                            (&mut z as *mut CUdeviceptr).cast(),
+                            (&mut nw as *mut CUdeviceptr).cast(),
+                            (&mut ao as *mut CUdeviceptr).cast(),
+                            (&mut aob_null as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(self.fns.pf_gdn_out_norm, 32, b as u32, 128, &mut args)?;
+                        self.pf_gemm_dense(
+                            out_proj,
+                            pf_attn_out,
+                            pf_branch,
+                            b_i32,
+                            Q4_D as i32,
+                            4096,
+                            0,
+                        )?;
+                    }
+                }
             }
             AttnLayerGpu::Qsa {
                 q_proj,
@@ -581,28 +616,83 @@ impl Qwen4GpuEngine {
                         sel_batch_ptr = pf_sel;
                     }
                 }
-                let mut ao = pf_attn_out;
-                let mut a2: [*mut c_void; 11] = [
-                    (&mut qo as *mut CUdeviceptr).cast(),
-                    (&mut qg as *mut CUdeviceptr).cast(),
-                    (&mut kc as *mut CUdeviceptr).cast(),
-                    (&mut vc as *mut CUdeviceptr).cast(),
-                    (&mut ks as *mut CUdeviceptr).cast(),
-                    (&mut vs as *mut CUdeviceptr).cast(),
-                    (&mut ao as *mut CUdeviceptr).cast(),
-                    (&mut sp as *mut i32).cast(),
-                    (&mut bb as *mut i32).cast(),
-                    (&mut ki8 as *mut i32).cast(),
-                    (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
-                ];
-                self.launch(
-                    self.fns.pf_qsa_flash_attn,
-                    2,
-                    (b as u32).div_ceil(4),
-                    256,
-                    &mut a2,
-                )?;
-                self.pf_gemm_dense(o_proj, pf_attn_out, pf_branch, b_i32, Q4_D as i32, 4096, 0)?;
+                match (
+                    o_proj,
+                    self.pf_scratch
+                        .as_ref()
+                        .filter(|pf| b * 4096 * 2 <= pf.x_bf16.byte_len),
+                ) {
+                    (DenseWeight::Bf16(op_buf), Some(pf_ref)) => {
+                        let mut ao_null: CUdeviceptr = 0;
+                        let mut aob = pf_ref.x_bf16.ptr;
+                        let mut a2: [*mut c_void; 12] = [
+                            (&mut qo as *mut CUdeviceptr).cast(),
+                            (&mut qg as *mut CUdeviceptr).cast(),
+                            (&mut kc as *mut CUdeviceptr).cast(),
+                            (&mut vc as *mut CUdeviceptr).cast(),
+                            (&mut ks as *mut CUdeviceptr).cast(),
+                            (&mut vs as *mut CUdeviceptr).cast(),
+                            (&mut ao_null as *mut CUdeviceptr).cast(),
+                            (&mut aob as *mut CUdeviceptr).cast(),
+                            (&mut sp as *mut i32).cast(),
+                            (&mut bb as *mut i32).cast(),
+                            (&mut ki8 as *mut i32).cast(),
+                            (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(
+                            self.fns.pf_qsa_flash_attn,
+                            2,
+                            (b as u32).div_ceil(4),
+                            256,
+                            &mut a2,
+                        )?;
+                        pf_ref.x_bf16_src.set(0);
+                        self.pf_gemm_bf16_from_xb(
+                            op_buf.ptr,
+                            pf_ref.x_bf16.ptr,
+                            pf_branch,
+                            0,
+                            b_i32,
+                            Q4_D as i32,
+                            4096,
+                            0,
+                        )?;
+                    }
+                    _ => {
+                        let mut ao = pf_attn_out;
+                        let mut aob_null: CUdeviceptr = 0;
+                        let mut a2: [*mut c_void; 12] = [
+                            (&mut qo as *mut CUdeviceptr).cast(),
+                            (&mut qg as *mut CUdeviceptr).cast(),
+                            (&mut kc as *mut CUdeviceptr).cast(),
+                            (&mut vc as *mut CUdeviceptr).cast(),
+                            (&mut ks as *mut CUdeviceptr).cast(),
+                            (&mut vs as *mut CUdeviceptr).cast(),
+                            (&mut ao as *mut CUdeviceptr).cast(),
+                            (&mut aob_null as *mut CUdeviceptr).cast(),
+                            (&mut sp as *mut i32).cast(),
+                            (&mut bb as *mut i32).cast(),
+                            (&mut ki8 as *mut i32).cast(),
+                            (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(
+                            self.fns.pf_qsa_flash_attn,
+                            2,
+                            (b as u32).div_ceil(4),
+                            256,
+                            &mut a2,
+                        )?;
+                        self.pf_gemm_dense(
+                            o_proj,
+                            pf_attn_out,
+                            pf_branch,
+                            b_i32,
+                            Q4_D as i32,
+                            4096,
+                            0,
+                        )?;
+                    }
+                }
             }
         }
         Ok(())

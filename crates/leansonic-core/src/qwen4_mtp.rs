@@ -49,12 +49,18 @@ pub(super) struct Q4VerifySnap {
     d_metas_packed: DeviceBuf,  // Contiguous `[16, 2]` I32 (`128 B`)
     d_qsa_split_out_b: DeviceBuf, // `[16, 32, 16, 256]` F32 (`8.0 MiB`)
     d_qsa_split_ml_b: DeviceBuf, // `[16, 32, 16, 2]` F32 (`64 KiB`)
+    d_idx_q_b: DeviceBuf,       // `[16, 4, 128]` F32 (`32 KiB`)
+    d_idx_scores_b: DeviceBuf,  // `[16, max_blocks]` F32
     d_sel_blocks_b: DeviceBuf,  // `[16, 512]` I32 (`32 KiB`)
     pub(super) verify_graphs: Vec<Option<CapturedGraphExec>>, // Per-bucket `b in 2..=16` captured verify graphs (slot 0)
 }
 
 impl Q4VerifySnap {
-    fn alloc(ctx: &Arc<CudaContextHandle>, layers: &[Q4LayerGpu]) -> Result<Self, String> {
+    fn alloc(
+        ctx: &Arc<CudaContextHandle>,
+        layers: &[Q4LayerGpu],
+        max_ctx: usize,
+    ) -> Result<Self, String> {
         let mut ple_snaps = Vec::with_capacity(Q4_VERIFY_MAX_B - 1);
         for _ in 0..(Q4_VERIFY_MAX_B - 1) {
             ple_snaps.push(DeviceBuf::alloc_zeroed(ctx, 4 * Q4_HC_D * 4)?);
@@ -83,8 +89,11 @@ impl Q4VerifySnap {
         }
         let h_meta_toks = PinnedHostBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 3 * 4)?;
         let d_metas_packed = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 8)?;
+        let max_blocks = (max_ctx >> 2) + 16;
         let d_qsa_split_out_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 32 * 16 * 256 * 4)?;
         let d_qsa_split_ml_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 32 * 16 * 2 * 4)?;
+        let d_idx_q_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 4 * 128 * 4)?;
+        let d_idx_scores_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * max_blocks * 4)?;
         let d_sel_blocks_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 512 * 4)?;
         let mut verify_graphs = Vec::with_capacity(Q4_VERIFY_MAX_B + 1);
         for _ in 0..=Q4_VERIFY_MAX_B {
@@ -103,6 +112,8 @@ impl Q4VerifySnap {
             d_metas_packed,
             d_qsa_split_out_b,
             d_qsa_split_ml_b,
+            d_idx_q_b,
+            d_idx_scores_b,
             d_sel_blocks_b,
             verify_graphs,
         })
@@ -164,6 +175,9 @@ impl Qwen4GpuEngine {
 
     /// Auto-discovers or loads an explicit `Qwen4-35B-A3B-Dflash2` drafter (`#495` Insight A).
     pub fn load_dflash2(&mut self, explicit_path: Option<&Path>) -> Result<bool, String> {
+        if explicit_path == Some(Path::new("none")) {
+            return Ok(false);
+        }
         if self.dflash2.is_some() {
             return Ok(true);
         }
@@ -802,16 +816,50 @@ impl Qwen4GpuEngine {
             }
 
             run_mtp_hc(&mtp.out_hc, true)?;
-            self.gemv_dense(
-                &self.lm_head,
-                self.d_x.ptr,
-                self.d_logits.ptr,
-                Q4_VOCAB as i32,
-                Q4_D as i32,
-                0,
-            )?;
-            self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
-            {
+            if !self.allow_bitset_active {
+                if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                    let forbid_id = if self.forbid_thinking {
+                        crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
+                    } else {
+                        -1
+                    };
+                    ch.enqueue_greedy(
+                        &self.ctx,
+                        self.ctx.compute_stream,
+                        w_buf.ptr,
+                        self.d_x.ptr,
+                        1,
+                        self.d_argmax.ptr,
+                        forbid_id,
+                    )?;
+                } else {
+                    self.gemv_dense(
+                        &self.lm_head,
+                        self.d_x.ptr,
+                        self.d_logits.ptr,
+                        Q4_VOCAB as i32,
+                        Q4_D as i32,
+                        0,
+                    )?;
+                    self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
+                    let mut lg = self.d_logits.ptr;
+                    let mut out = self.d_argmax.ptr;
+                    let mut a: [*mut c_void; 2] = [
+                        (&mut lg as *mut CUdeviceptr).cast(),
+                        (&mut out as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(self.fns.argmax_vocab, 1, 1, 256, &mut a)?;
+                }
+            } else {
+                self.gemv_dense(
+                    &self.lm_head,
+                    self.d_x.ptr,
+                    self.d_logits.ptr,
+                    Q4_VOCAB as i32,
+                    Q4_D as i32,
+                    0,
+                )?;
+                self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
                 let mut lg = self.d_logits.ptr;
                 let mut out = self.d_argmax.ptr;
                 let mut a: [*mut c_void; 2] = [
@@ -920,7 +968,7 @@ impl Qwen4GpuEngine {
         ];
         self.launch(
             self.fns.bf16_gemv_small_pair_b8,
-            (rows_a + rows_b) as u32,
+            ((rows_a + rows_b) as u32).div_ceil(2),
             (b as u32).div_ceil(8),
             256,
             &mut args,
@@ -1030,7 +1078,7 @@ impl Qwen4GpuEngine {
             self.d_argmax_c4 = Some(DeviceBuf::alloc_zeroed(&self.ctx, need_argmax_bytes)?);
         }
         if self.verify_snap.is_none() {
-            self.verify_snap = Some(Q4VerifySnap::alloc(&self.ctx, &self.layers)?);
+            self.verify_snap = Some(Q4VerifySnap::alloc(&self.ctx, &self.layers, self.max_ctx)?);
         }
 
         let mut toks = [0u32; Q4_VERIFY_MAX_B];
@@ -1202,6 +1250,10 @@ impl Qwen4GpuEngine {
         if let Some(df2) = &mut self.dflash2 {
             df2.commit_taps(k_keep)?;
         }
+        let pf_x = self.pf_scratch.as_ref().unwrap().x.ptr;
+        let used_cert_head = !self.allow_bitset_active
+            && self.cert_head.is_some()
+            && matches!(self.lm_head, DenseWeight::Bf16(_));
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemcpyDtoDAsync_v2)(
@@ -1212,16 +1264,31 @@ impl Qwen4GpuEngine {
                 ),
                 "DtoD(verify_hc_keep)",
             )?;
-            check_cu(
-                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                    self.d_logits.ptr,
-                    logits_b + (acc * Q4_VOCAB * 4) as u64,
-                    Q4_VOCAB * 4,
-                    self.ctx.compute_stream,
-                ),
-                "DtoD(verify_logits_keep)",
-            )?;
+            if used_cert_head {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_last_logits_x.ptr,
+                        pf_x + (acc * Q4_D * 4) as u64,
+                        Q4_D * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(verify_last_x_keep)",
+                )?;
+            } else {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_logits.ptr,
+                        logits_b + (acc * Q4_VOCAB * 4) as u64,
+                        Q4_VOCAB * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(verify_logits_keep)",
+                )?;
+            }
         }
+        self.logits_dirty.set(used_cert_head);
+        self.logits_dirty_forbid
+            .set(used_cert_head && self.forbid_thinking);
 
         // Single-snapshot rollback + `0-ULP` replay of `0..k_keep` when `acc < d_len` (`0.00 ms` on full accept!)
         if acc < d_len {
@@ -1362,7 +1429,6 @@ impl Qwen4GpuEngine {
         let pf_hc = pf.hc.ptr;
         let pf_hc_norm = pf.hc_norm.ptr;
         let pf_hc_low = pf.hc_low.ptr;
-        let pf_hc_up = pf.hc_up.ptr;
         let pf_hc_inj = pf.hc_inj.ptr;
         let pf_x = pf.x.ptr;
         let pf_branch = pf.branch.ptr;
@@ -1441,28 +1507,23 @@ impl Qwen4GpuEngine {
                     1,
                 )?;
             }
-            self.gemv_b8(
-                hc.mix_up.ptr,
-                pf_hc_low,
-                pf_hc_up,
-                Q4_HC_D as i32,
-                Q4_HC_LOW as i32,
-                b_i32,
-                2,
-            )?;
             {
+                let mut mu = hc.mix_up.ptr;
+                let mut hl = pf_hc_low;
                 let mut hn = pf_hc_norm;
-                let mut up = pf_hc_up;
                 let mut out = pf_x;
-                let mut a_mix: [*mut c_void; 3] = [
+                let mut bb = b_i32;
+                let mut a_mix: [*mut c_void; 5] = [
+                    (&mut mu as *mut CUdeviceptr).cast(),
+                    (&mut hl as *mut CUdeviceptr).cast(),
                     (&mut hn as *mut CUdeviceptr).cast(),
-                    (&mut up as *mut CUdeviceptr).cast(),
                     (&mut out as *mut CUdeviceptr).cast(),
+                    (&mut bb as *mut i32).cast(),
                 ];
                 self.launch(
-                    self.fns.hc_mix4,
-                    (Q4_D / 256) as u32,
-                    b as u32,
+                    self.fns.hc_up_mix4_b8,
+                    (Q4_D / 8) as u32,
+                    (b as u32).div_ceil(8),
                     256,
                     &mut a_mix,
                 )?;
@@ -1659,11 +1720,13 @@ impl Qwen4GpuEngine {
                         let mut zi = pf_z;
                         let mut nw = norm_w.ptr;
                         let mut ao = pf_attn_out;
-                        let mut an: [*mut c_void; 4] = [
+                        let mut aob_null: CUdeviceptr = 0;
+                        let mut an: [*mut c_void; 5] = [
                             (&mut ro as *mut CUdeviceptr).cast(),
                             (&mut zi as *mut CUdeviceptr).cast(),
                             (&mut nw as *mut CUdeviceptr).cast(),
                             (&mut ao as *mut CUdeviceptr).cast(),
+                            (&mut aob_null as *mut CUdeviceptr).cast(),
                         ];
                         self.launch(self.fns.pf_gdn_out_norm, 32, b as u32, 128, &mut an)?;
                     }
@@ -1771,61 +1834,70 @@ impl Qwen4GpuEngine {
                         ];
                         self.launch(self.fns.qsa_norm_rope_kv_write, 18, b as u32, 256, &mut a1)?;
                     }
-                    // 2. Position-independent QSA Sparse Indexer (`0..1M` ctx, CUDA-Graph safe across all `pos`!)
+                    // 2. Batched Position-Independent QSA Sparse Indexer (`4` launches instead of `3 * b` = `24`!)
                     let mut sel_batch_ptr: CUdeviceptr = 0;
                     if let (Some(_), Some(iqn), Some(ikn)) = (index_qk_proj, idx_q_norm, idx_k_norm)
                     {
                         let max_blocks = (self.max_ctx >> 2) + 16;
                         let score_ctas = (max_blocks.div_ceil(8)).min(256) as u32;
-                        for t in 0..b {
-                            let mptr = d_metas_base + (t * 8) as u64;
-                            let mut ip = idx_save + (t * 640 * 4) as u64;
-                            let mut qnw = iqn.ptr;
-                            let mut knw = ikn.ptr;
-                            let mut ifr = self.inv_freq32.ptr;
-                            let mut sm = mptr;
-                            let mut zc = self.zero_centered;
-                            let mut iqo = self.d_idx_q.ptr;
-                            let mut irk = idx_raw_k_ring.ptr;
-                            let mut ibk = idx_block_k.ptr;
-                            let mut ia: [*mut c_void; 9] = [
-                                (&mut ip as *mut CUdeviceptr).cast(),
-                                (&mut qnw as *mut CUdeviceptr).cast(),
-                                (&mut knw as *mut CUdeviceptr).cast(),
-                                (&mut ifr as *mut CUdeviceptr).cast(),
-                                (&mut sm as *mut CUdeviceptr).cast(),
-                                (&mut zc as *mut i32).cast(),
-                                (&mut iqo as *mut CUdeviceptr).cast(),
-                                (&mut irk as *mut CUdeviceptr).cast(),
-                                (&mut ibk as *mut CUdeviceptr).cast(),
-                            ];
-                            self.launch(self.fns.qsa_idx_prep_decode, 5, 1, 128, &mut ia)?;
-                            let mut isc = self.d_idx_scores.ptr;
-                            let mut sa: [*mut c_void; 4] = [
-                                (&mut iqo as *mut CUdeviceptr).cast(),
-                                (&mut ibk as *mut CUdeviceptr).cast(),
-                                (&mut sm as *mut CUdeviceptr).cast(),
-                                (&mut isc as *mut CUdeviceptr).cast(),
-                            ];
-                            self.launch(
-                                self.fns.qsa_score_blocks_decode,
-                                score_ctas,
-                                1,
-                                256,
-                                &mut sa,
-                            )?;
-                            let mut sp_zero = 0i32;
-                            let mut mstride = max_blocks as i32;
-                            let mut sb = vsnap.d_sel_blocks_b.ptr + (t * 512 * 4) as u64;
-                            let mut ra: [*mut c_void; 5] = [
-                                (&mut isc as *mut CUdeviceptr).cast(),
-                                (&mut sm as *mut CUdeviceptr).cast(),
-                                (&mut sp_zero as *mut i32).cast(),
-                                (&mut mstride as *mut i32).cast(),
-                                (&mut sb as *mut CUdeviceptr).cast(),
-                            ];
-                            self.launch(self.fns.qsa_select_top512_radix, 1, 1, 256, &mut ra)?;
-                        }
+                        let mut ip = idx_save;
+                        let mut qnw = iqn.ptr;
+                        let mut knw = ikn.ptr;
+                        let mut ifr = self.inv_freq32.ptr;
+                        let mut irk = idx_raw_k_ring.ptr;
+                        let mut sm = d_metas_base;
+                        let mut zc = self.zero_centered;
+                        let mut iqo = vsnap.d_idx_q_b.ptr;
+                        let mut ibk = idx_block_k.ptr;
+                        let mut ia: [*mut c_void; 9] = [
+                            (&mut ip as *mut CUdeviceptr).cast(),
+                            (&mut qnw as *mut CUdeviceptr).cast(),
+                            (&mut knw as *mut CUdeviceptr).cast(),
+                            (&mut ifr as *mut CUdeviceptr).cast(),
+                            (&mut irk as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut zc as *mut i32).cast(),
+                            (&mut iqo as *mut CUdeviceptr).cast(),
+                            (&mut ibk as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(self.fns.vf_qsa_idx_prep, 5, b as u32, 128, &mut ia)?;
+
+                        let mut bb = b_i32;
+                        let mut ca: [*mut c_void; 4] = [
+                            (&mut ip as *mut CUdeviceptr).cast(),
+                            (&mut irk as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut bb as *mut i32).cast(),
+                        ];
+                        self.launch(self.fns.vf_qsa_idx_ring_commit, 1, 1, 128, &mut ca)?;
+
+                        let mut mstride = max_blocks as i32;
+                        let mut isc = vsnap.d_idx_scores_b.ptr;
+                        let mut sa: [*mut c_void; 5] = [
+                            (&mut iqo as *mut CUdeviceptr).cast(),
+                            (&mut ibk as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut mstride as *mut i32).cast(),
+                            (&mut isc as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(
+                            self.fns.vf_qsa_score_blocks,
+                            score_ctas,
+                            b as u32,
+                            256,
+                            &mut sa,
+                        )?;
+
+                        let mut sp_zero = 0i32;
+                        let mut sb = vsnap.d_sel_blocks_b.ptr;
+                        let mut ra: [*mut c_void; 5] = [
+                            (&mut isc as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut sp_zero as *mut i32).cast(),
+                            (&mut mstride as *mut i32).cast(),
+                            (&mut sb as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(self.fns.qsa_select_top512_radix, 1, b as u32, 256, &mut ra)?;
                         sel_batch_ptr = vsnap.d_sel_blocks_b.ptr;
                     }
                     // 3. Batched QSA Split-KV Decode + Reduce across all `b` tokens (`2` launches instead of `2 * b`!)
@@ -1955,12 +2027,14 @@ impl Qwen4GpuEngine {
                     let mut g = pf_sh_g;
                     let mut u = pf_sh_u;
                     let mut o = pf_sh_mid;
-                    let mut asw: [*mut c_void; 3] = [
+                    let mut ob_null: CUdeviceptr = 0;
+                    let mut asw: [*mut c_void; 4] = [
                         (&mut g as *mut CUdeviceptr).cast(),
                         (&mut u as *mut CUdeviceptr).cast(),
                         (&mut o as *mut CUdeviceptr).cast(),
+                        (&mut ob_null as *mut CUdeviceptr).cast(),
                     ];
-                    self.launch(self.fns.pf_shared_swiglu, 2, b as u32, 256, &mut asw)?;
+                    self.launch(self.fns.pf_shared_swiglu, 1, b as u32, 128, &mut asw)?;
                 }
             }
             if let Some(pf_ref) = self.pf_scratch.as_ref() {
@@ -2120,7 +2194,7 @@ impl Qwen4GpuEngine {
                         self.launch(
                             self.fns.vf_moe_nvfp4_up_grouped,
                             (Q4_MOE_FF / 8) as u32,
-                            max_tile_slots,
+                            max_tile_slots.min(44),
                             256,
                             &mut a1,
                         )?;
@@ -2144,8 +2218,8 @@ impl Qwen4GpuEngine {
                         ];
                         self.launch(
                             self.fns.vf_moe_nvfp4_down_grouped,
-                            (Q4_D / 8) as u32,
-                            max_tile_slots,
+                            (Q4_D / 16) as u32,
+                            max_tile_slots.min(44),
                             256,
                             &mut a2,
                         )?;
@@ -2384,8 +2458,26 @@ impl Qwen4GpuEngine {
             }
         }
 
-        // Final HC + Weight-Sharing LM Head + Argmax
+        // Final HC + Certified `NVFP4` Proxy / Weight-Sharing LM Head + Argmax
         run_hc_b(&self.final_hc, true)?;
+        if !self.allow_bitset_active {
+            if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                let forbid_id = if self.forbid_thinking {
+                    crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
+                } else {
+                    -1
+                };
+                return ch.enqueue_greedy(
+                    &self.ctx,
+                    self.ctx.compute_stream,
+                    w_buf.ptr,
+                    pf_x,
+                    b,
+                    argmax_b,
+                    forbid_id,
+                );
+            }
+        }
         self.gemv_dense_b8(
             &self.lm_head,
             pf_x,

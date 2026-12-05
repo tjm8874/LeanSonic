@@ -34,43 +34,70 @@ private def launch (name : String) (threads regs smem ctas l1 : Nat) : KernelRes
     userSmemPerCtaBytes := smem, smemAlignPadBytes := 0, ctasPerSm := ctas,
     clusterCtas := 1, minRequiredL1KiB := l1, hasStackSpill := false, hasHotLoopLibmCall := false }
 
-/-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a` & `sm_121a`) Qwen4 v2.6.0 kernels. -/
+/-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a` & `sm_121a`) Qwen4 v2.7.0 kernels (`#495`, `#506`). -/
 def q4V260Kernels : List KernelResourceSpec := [
-  -- QSA Radix Top-512 + 2-CTA Sparse FlashAttention + Chunkwise-64 WY GDN + 2-CTA TC GEMMs
-  launch "q4_qsa_select_top512_radix"    256  44 33872 1  64,
-  launch "q4_pf_qsa_flash_attn"          128 128 30292 2  64,
-  launch "q4_pf_gdn_wy_prep_chunk64"     128 105 27264 2  64,
-  launch "q4_pf_gdn_wy_scan_chunk64"     128 216 35840 1  64,
-  launch "q4_pf_bf16_gemm_tc_128"        128 126 30720 2  64,
-  launch "q4_pf_q8_gemm_tc_128"          128 181 30976 1  96,
-  launch "q4_pf_hc_up_mix4_tc"           128 156 18432 3  64,
-  launch "q4_pf_moe_flist_up_grouped_tc" 256 110 29184 2  64,
-  launch "q4_pf_moe_flist_down_grouped_tc" 256 90 45312 1 64,
-  -- Universal B <= 16 0-ULP Weight-Sharing & Active-Expert-Grouped Verify Suite
-  launch "q4_bf16_gemv_b8"               256  64     0 4 120,
-  launch "q4_bf16_gemv_small_b8"         256 114   256 2 120,
-  launch "q4_bf16_gemv_small_pair_b8"    256 126   256 2 120,
-  launch "q4_shared_gate_up_swiglu_b8"   256 128   512 2 120,
-  launch "q4_q8_gemv_b8"                 256  90     0 2 120,
-  launch "q4_vf_moe_fp8_up_grouped"      256 128     0 2 120,
-  launch "q4_vf_moe_fp8_down_grouped"    256  64     0 4 120,
-  launch "q4_vf_moe_nvfp4_up_grouped"    256 125  1024 2 120,
-  launch "q4_vf_moe_nvfp4_down_grouped"  256  64  1024 4 120,
-  launch "q4_vf_moe_flist_up_grouped"    256 128  8192 2  96,
-  launch "q4_vf_moe_flist_down_grouped"  256 128  8192 2  96,
-  launch "q4_vf_moe_reduce8_shared"      256  36     0 4 120,
+  -- QSA Radix Top-512 + 2-CTA Sparse FlashAttention + Chunkwise-64 WY GDN + 2-CTA XOR-Swizzled TC GEMMs
+  launch "q4_qsa_select_top512_radix"      256  44 33872 1  64,
+  launch "q4_pf_qsa_flash_attn"            256 128 30292 2  64,
+  launch "q4_pf_gdn_wy_prep_chunk64"       128 105 27264 2  64,
+  launch "q4_pf_gdn_wy_scan_chunk64"       128 216 35840 1  64,
+  launch "q4_pf_bf16_gemm_tc_128"          128 134 24576 2  64,
+  launch "q4_pf_bf16_gemm_tc_128x128"      256 124 32768 2  28,
+  launch "q4_pf_q8_gemm_tc_128"            128 181 30976 1  96,
+  launch "q4_pf_hc_norm4"                  256  64    36 4 120,
+  launch "q4_pf_hc_up_mix4_tc"             128 156 18432 3  64,
+  launch "q4_pf_moe_nvfp4_up_grouped"      256 128 33792 2  28,
+  launch "q4_pf_moe_nvfp4_down_grouped"    256  80 13824 3  64,
+  launch "q4_pf_moe_flist_up_grouped_tc"   256 110 29184 2  64,
+  launch "q4_pf_moe_flist_down_grouped_tc" 256  90 45312 1  64,
+  -- Certified NVFP4 (`mxf4nvf4.m16n8k64`) Proxy Dual-Bound Exact 0-ULP LM Head (`#506`)
+  launch "q4_cert_head_calibrate_nvfp4"    128 128  4608 2 112,
+  launch "q4_cert_head_prep_act_nvfp4"     256 112   104 2 120,
+  launch "q4_cert_head_proxy_scan_mxf4"    256  48 10304 5  64,
+  launch "q4_cert_head_seed_cutoff"        256  64  8264 4  64,
+  launch "q4_cert_head_prune_ballot"       256  28     0 6 120,
+  launch "q4_cert_head_exact_verify"       256  66  8256 3  96,
+  -- Universal B <= 16 0-ULP Weight-Sharing & Active-Expert-Grouped Verify Suite (`#506`)
+  launch "q4_bf16_gemv_b8"                 256  64     0 4 120,
+  launch "q4_bf16_gemv_small_b8"           256 114   256 2 120,
+  launch "q4_bf16_gemv_small_pair_b8"      256 128   512 2 120,
+  launch "q4_hc_up_mix4_b8"                128  54     0 8 120,
+  launch "q4_shared_gate_up_swiglu_b8"     256 128   512 2 120,
+  launch "q4_q8_gemv_b8"                   256  90     0 2 120,
+  launch "q4_vf_moe_fp8_up_grouped"        256 128     0 2 120,
+  launch "q4_vf_moe_fp8_down_grouped"      256  64     0 4 120,
+  launch "q4_vf_moe_nvfp4_up_grouped"      256  80     0 3 120,
+  launch "q4_vf_moe_nvfp4_down_grouped"    256  64     0 4 120,
+  launch "q4_vf_moe_flist_up_grouped"      256 128  8192 2  96,
+  launch "q4_vf_moe_flist_down_grouped"    256 128  8192 2  96,
+  launch "q4_vf_moe_reduce8_shared"        256  36     0 4 120,
   -- Native Qwen4-DFlash2 5-Layer Block-Diffusion Drafter Suite (`qwen4_dflash2_sm120.cu`)
-  launch "q4_df2_tap_extract"            256  16     0 4 120,
-  launch "q4_df2_gemm_sk"                256  76 17408 2  64,
-  launch "q4_df2_gemm_sk_q4"             256  64 17408 2  64,
-  launch "q4_df2_attn_gqa8x8_split"      512  55  8192 2  96,
-  launch "q4_df2_attn_gqa8x8_merge"      128  79   512 4 120,
-  launch "q4_df2_q4_head"                256  90 17408 2  64,
-  launch "q4_df2_q8row_head"             256  57 17408 2  64,
-  launch "q4_df2_top16_part"             256  64  1088 3 120,
-  launch "q4_df2_select"                 512  50  8328 2  96]
+  launch "q4_df2_tap_extract"              256  16     0 4 120,
+  launch "q4_df2_gemm_sk"                  256  76 17408 2  64,
+  launch "q4_df2_gemm_sk_q4"               256  64 17408 2  64,
+  launch "q4_df2_attn_gqa8x8_split"        512  55  8192 2  96,
+  launch "q4_df2_attn_gqa8x8_merge"        128  79   512 4 120,
+  launch "q4_df2_q4_head"                  256  90 17408 2  64,
+  launch "q4_df2_q8row_head"               256  57 17408 2  64,
+  launch "q4_df2_top16_part"               256  64  1088 3 120,
+  launch "q4_df2_select"                   512  50  8328 2  96]
 
 theorem q4_v260_kernels_sm120_valid : q4V260Kernels.all checkSm120Kernel = true := by decide
+
+/-- Bank index (`0..31`) of the first `uint32_t` of 16B chunk `c4 ∈ 0..3` in row `r` under the
+zero-padding `64 B`-stride XOR swizzle `u4_col = c4 ^^^ ((r / 2) % 4)` (`#506`). -/
+def q4XorSwizzleBank (c4 r : Nat) : Nat :=
+  ((r % 2) * 16 + Nat.xor c4 ((r / 2) % 4) * 4) % 32
+
+/-- Exhaustive check over all 4 16B chunks and all 8 rows of an `ldmatrix.m8n8` group:
+distinct rows `r1 ≠ r2` in `0..7` always hit distinct 4-bank groups (`0` SMEM bank conflicts). -/
+def checkQ4XorSwizzleConflictFree : Bool :=
+  (List.range 4).all fun c4 =>
+    (List.range 8).all fun r1 =>
+      (List.range 8).all fun r2 =>
+        (r1 == r2) || (q4XorSwizzleBank c4 r1 != q4XorSwizzleBank c4 r2)
+
+theorem q4_xor_swizzle_zero_bank_conflict : checkQ4XorSwizzleConflictFree = true := by decide
 
 /-- Formal SM120 `100 KiB` SMEM guard (`sglang#55251`): `q4_qsa_select_top512_radix` fits well
 below `sm120MaxSmemPerSmBytes` (`34,896 B <= 102,400 B` at `1 CTA/SM`, keeping `64 KiB` L1 intact),

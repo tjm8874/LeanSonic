@@ -1394,46 +1394,81 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_qsa_attn_decode(
     float l = 0.0f;
     const float scale = 0.0625f;
 
-    __shared__ float sK[256], sV[256];
+    // Zero-SMEM, zero-barrier 128-bit `uint4` coalesced per-lane KV sweep (`0-ULP` exact!):
+    // Each lane `lane` (`0..31`) exclusively consumes elements `[lane * 8 .. lane * 8 + 7]`,
+    // and all 8 Q-head warps in the CTA share the same `hkv` via L1 broadcast (`128 KiB` L1 intact).
+    if (!kv_int8) {
+        for (int it = i_beg; it < i_end; ++it) {
+            const int t = use_sparse
+                ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
+                : it;
+            const size_t vec_idx = (static_cast<size_t>(t) * kQ4QsaNKV + hkv) * 32u + lane;
+            const uint4 ku4 = reinterpret_cast<const uint4*>(k_cache)[vec_idx];
+            const uint4 vu4 = reinterpret_cast<const uint4*>(v_cache)[vec_idx];
 
-    for (int it = i_beg; it < i_end; ++it) {
-        const int t = use_sparse
-            ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
-            : it;
-        const size_t base_off = (static_cast<size_t>(t) * kQ4QsaNKV + hkv) * 256;
-        if (!kv_int8) {
-            sK[tid] = f16_to_f32(reinterpret_cast<const uint16_t*>(k_cache)[base_off + tid]);
-            sV[tid] = f16_to_f32(reinterpret_cast<const uint16_t*>(v_cache)[base_off + tid]);
-        } else {
-            const float ks = f16_to_f32(k_scales[static_cast<size_t>(t) * kQ4QsaNKV + hkv]);
-            const float vs = f16_to_f32(v_scales[static_cast<size_t>(t) * kQ4QsaNKV + hkv]);
-            if (tid < 64) {
-                const uint32_t kw = reinterpret_cast<const uint32_t*>(k_cache)[(base_off >> 2) + tid];
-                const uint32_t vw = reinterpret_cast<const uint32_t*>(v_cache)[(base_off >> 2) + tid];
-                sK[tid * 4 + 0] = static_cast<float>(static_cast<int8_t>(kw & 0xFFu)) * ks;
-                sK[tid * 4 + 1] = static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu)) * ks;
-                sK[tid * 4 + 2] = static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu)) * ks;
-                sK[tid * 4 + 3] = static_cast<float>(static_cast<int8_t>((kw >> 24) & 0xFFu)) * ks;
-                sV[tid * 4 + 0] = static_cast<float>(static_cast<int8_t>(vw & 0xFFu)) * vs;
-                sV[tid * 4 + 1] = static_cast<float>(static_cast<int8_t>((vw >> 8) & 0xFFu)) * vs;
-                sV[tid * 4 + 2] = static_cast<float>(static_cast<int8_t>((vw >> 16) & 0xFFu)) * vs;
-                sV[tid * 4 + 3] = static_cast<float>(static_cast<int8_t>((vw >> 24) & 0xFFu)) * vs;
-            }
+            float dot = 0.0f;
+            dot = fmaf(qv[0], f16_to_f32(ku4.x & 0xFFFFu), dot);
+            dot = fmaf(qv[1], f16_to_f32(ku4.x >> 16),     dot);
+            dot = fmaf(qv[2], f16_to_f32(ku4.y & 0xFFFFu), dot);
+            dot = fmaf(qv[3], f16_to_f32(ku4.y >> 16),     dot);
+            dot = fmaf(qv[4], f16_to_f32(ku4.z & 0xFFFFu), dot);
+            dot = fmaf(qv[5], f16_to_f32(ku4.z >> 16),     dot);
+            dot = fmaf(qv[6], f16_to_f32(ku4.w & 0xFFFFu), dot);
+            dot = fmaf(qv[7], f16_to_f32(ku4.w >> 16),     dot);
+
+            const float score = warp_sum(dot) * scale;
+            const float m_new = fmaxf(m, score);
+            const float exp_old = ptx_exp(m - m_new);
+            const float exp_cur = ptx_exp(score - m_new);
+
+            acc[0] = fmaf(acc[0], exp_old, exp_cur * f16_to_f32(vu4.x & 0xFFFFu));
+            acc[1] = fmaf(acc[1], exp_old, exp_cur * f16_to_f32(vu4.x >> 16));
+            acc[2] = fmaf(acc[2], exp_old, exp_cur * f16_to_f32(vu4.y & 0xFFFFu));
+            acc[3] = fmaf(acc[3], exp_old, exp_cur * f16_to_f32(vu4.y >> 16));
+            acc[4] = fmaf(acc[4], exp_old, exp_cur * f16_to_f32(vu4.z & 0xFFFFu));
+            acc[5] = fmaf(acc[5], exp_old, exp_cur * f16_to_f32(vu4.z >> 16));
+            acc[6] = fmaf(acc[6], exp_old, exp_cur * f16_to_f32(vu4.w & 0xFFFFu));
+            acc[7] = fmaf(acc[7], exp_old, exp_cur * f16_to_f32(vu4.w >> 16));
+            l = fmaf(l, exp_old, exp_cur);
+            m = m_new;
         }
-        __syncthreads();
+    } else {
+        for (int it = i_beg; it < i_end; ++it) {
+            const int t = use_sparse
+                ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
+                : it;
+            const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
+            const float ks = f16_to_f32(k_scales[hs]);
+            const float vs = f16_to_f32(v_scales[hs]);
+            const uint2 kw2 = reinterpret_cast<const uint2*>(k_cache)[hs * 32u + lane];
+            const uint2 vw2 = reinterpret_cast<const uint2*>(v_cache)[hs * 32u + lane];
 
-        float dot = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) dot = fmaf(qv[i], sK[lane * 8 + i], dot);
-        const float score = warp_sum(dot) * scale;
-        const float m_new = fmaxf(m, score);
-        const float exp_old = ptx_exp(m - m_new);
-        const float exp_cur = ptx_exp(score - m_new);
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[i] = fmaf(acc[i], exp_old, exp_cur * sV[lane * 8 + i]);
-        l = fmaf(l, exp_old, exp_cur);
-        m = m_new;
-        __syncthreads();
+            float dot = 0.0f;
+            dot = fmaf(qv[0], static_cast<float>(static_cast<int8_t>(kw2.x & 0xFFu)) * ks,         dot);
+            dot = fmaf(qv[1], static_cast<float>(static_cast<int8_t>((kw2.x >> 8) & 0xFFu)) * ks,  dot);
+            dot = fmaf(qv[2], static_cast<float>(static_cast<int8_t>((kw2.x >> 16) & 0xFFu)) * ks, dot);
+            dot = fmaf(qv[3], static_cast<float>(static_cast<int8_t>((kw2.x >> 24) & 0xFFu)) * ks, dot);
+            dot = fmaf(qv[4], static_cast<float>(static_cast<int8_t>(kw2.y & 0xFFu)) * ks,         dot);
+            dot = fmaf(qv[5], static_cast<float>(static_cast<int8_t>((kw2.y >> 8) & 0xFFu)) * ks,  dot);
+            dot = fmaf(qv[6], static_cast<float>(static_cast<int8_t>((kw2.y >> 16) & 0xFFu)) * ks, dot);
+            dot = fmaf(qv[7], static_cast<float>(static_cast<int8_t>((kw2.y >> 24) & 0xFFu)) * ks, dot);
+
+            const float score = warp_sum(dot) * scale;
+            const float m_new = fmaxf(m, score);
+            const float exp_old = ptx_exp(m - m_new);
+            const float exp_cur = ptx_exp(score - m_new);
+
+            acc[0] = fmaf(acc[0], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>(vw2.x & 0xFFu)) * vs));
+            acc[1] = fmaf(acc[1], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.x >> 8) & 0xFFu)) * vs));
+            acc[2] = fmaf(acc[2], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.x >> 16) & 0xFFu)) * vs));
+            acc[3] = fmaf(acc[3], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.x >> 24) & 0xFFu)) * vs));
+            acc[4] = fmaf(acc[4], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>(vw2.y & 0xFFu)) * vs));
+            acc[5] = fmaf(acc[5], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.y >> 8) & 0xFFu)) * vs));
+            acc[6] = fmaf(acc[6], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.y >> 16) & 0xFFu)) * vs));
+            acc[7] = fmaf(acc[7], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.y >> 24) & 0xFFu)) * vs));
+            l = fmaf(l, exp_old, exp_cur);
+            m = m_new;
+        }
     }
 
     float* dst = split_out + (static_cast<size_t>(sp) * kQ4QsaNQ + hq) * 256;

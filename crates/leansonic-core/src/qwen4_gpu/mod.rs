@@ -24,6 +24,7 @@ use crate::cuda_ffi::{
 };
 use crate::safetensors::ShardedSafeTensors;
 
+mod cert_head;
 mod decode;
 mod gdn_qsa;
 #[path = "../qwen4_mtp.rs"]
@@ -74,7 +75,8 @@ pub fn inline_qwen4_cuda(source: &str) -> String {
         .replace("#include \"include/qwen4/02_prefill_dense_gdn_qsa.cuh\"\n", Q4_PART_02_SRC)
         .replace("#include \"include/qwen4/03_prefill_moe_and_multiseq.cuh\"\n", Q4_PART_03_SRC)
         .replace("#include \"include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh\"\n", Q4_PART_04_SRC)
-        .replace("#include \"include/qwen4/05_spec_verify_and_mask.cuh\"\n", Q4_PART_05_SRC);
+        .replace("#include \"include/qwen4/05_spec_verify_and_mask.cuh\"\n", Q4_PART_05_SRC)
+        .replace("#include \"include/leansonic_verified.cuh\"\n", "");
     crate::certified_head::inline_cuda(&stripped)
 }
 
@@ -133,7 +135,7 @@ struct Q4Kernels {
     pf_moe_router_top8: CUfunction,
     pf_shared_swiglu: CUfunction,
     pf_moe_group_sort: CUfunction,
-    pf_moe_reduce8_shared: CUfunction,
+    _pf_moe_reduce8_shared: CUfunction,
     pf_moe_fp8_up_grouped: CUfunction,
     pf_moe_fp8_down_grouped: CUfunction,
     pf_moe_bf16_up_swiglu: CUfunction,
@@ -159,6 +161,7 @@ struct Q4Kernels {
     // Phase 6 (v2.5.4) Blackwell Hardware Tensor Core Roofline Prefill kernels
     pf_f32_to_bf16_vec: CUfunction,
     pf_bf16_gemm_tc_128: CUfunction,
+    pf_bf16_gemm_tc_128x128: CUfunction,
     pf_bf16_small_n: CUfunction,
     pf_ple_conv_step2: CUfunction,
     pf_ple_conv_commit: CUfunction,
@@ -190,6 +193,10 @@ struct Q4Kernels {
     vf_moe_flist_up_grouped: CUfunction,
     vf_moe_flist_down_grouped: CUfunction,
     vf_moe_reduce8_shared: CUfunction,
+    vf_qsa_idx_prep: CUfunction,
+    vf_qsa_idx_ring_commit: CUfunction,
+    vf_qsa_score_blocks: CUfunction,
+    hc_up_mix4_b8: CUfunction,
     mask_logits_allow_bitset: CUfunction,
 }
 
@@ -253,7 +260,7 @@ impl Q4Kernels {
             pf_moe_router_top8: load("q4_pf_moe_router_top8")?,
             pf_shared_swiglu: load("q4_pf_shared_swiglu")?,
             pf_moe_group_sort: load("q4_pf_moe_group_sort")?,
-            pf_moe_reduce8_shared: load("q4_pf_moe_reduce8_shared")?,
+            _pf_moe_reduce8_shared: load("q4_pf_moe_reduce8_shared")?,
             pf_moe_fp8_up_grouped: load("q4_pf_moe_fp8_up_grouped")?,
             pf_moe_fp8_down_grouped: load("q4_pf_moe_fp8_down_grouped")?,
             pf_moe_bf16_up_swiglu: load("q4_pf_moe_bf16_up_swiglu")?,
@@ -270,10 +277,23 @@ impl Q4Kernels {
             mtp_embed_f32: load("q4_mtp_embed_f32")?,
             moe_nvfp4_up_swiglu: load("q4_moe_nvfp4_up_swiglu")?,
             moe_nvfp4_down_reduce: load("q4_moe_nvfp4_down_reduce")?,
-            pf_moe_nvfp4_up_grouped: load("q4_pf_moe_nvfp4_up_grouped")?,
+            pf_moe_nvfp4_up_grouped: {
+                let f = load("q4_pf_moe_nvfp4_up_grouped")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
             pf_moe_nvfp4_down_grouped: load("q4_pf_moe_nvfp4_down_grouped")?,
             pf_f32_to_bf16_vec: load("q4_pf_f32_to_bf16_vec")?,
             pf_bf16_gemm_tc_128: load("q4_pf_bf16_gemm_tc_128")?,
+            pf_bf16_gemm_tc_128x128: {
+                let f = load("q4_pf_bf16_gemm_tc_128x128")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
             pf_bf16_small_n: load("q4_pf_bf16_small_n")?,
             pf_ple_conv_step2: load("q4_pf_ple_conv_step2")?,
             pf_ple_conv_commit: load("q4_pf_ple_conv_commit")?,
@@ -304,6 +324,10 @@ impl Q4Kernels {
             vf_moe_flist_up_grouped: load("q4_vf_moe_flist_up_grouped")?,
             vf_moe_flist_down_grouped: load("q4_vf_moe_flist_down_grouped")?,
             vf_moe_reduce8_shared: load("q4_vf_moe_reduce8_shared")?,
+            vf_qsa_idx_prep: load("q4_vf_qsa_idx_prep")?,
+            vf_qsa_idx_ring_commit: load("q4_vf_qsa_idx_ring_commit")?,
+            vf_qsa_score_blocks: load("q4_vf_qsa_score_blocks")?,
+            hc_up_mix4_b8: load("q4_hc_up_mix4_b8")?,
             mask_logits_allow_bitset: load("q4_mask_logits_allow_bitset")?,
         })
     }
@@ -561,7 +585,6 @@ pub struct Qwen4GpuEngine {
     d_hc: DeviceBuf,            // F32 [8192]
     d_hc_norm: DeviceBuf,       // F32 [8192]
     d_hc_low: DeviceBuf,        // F32 [256]
-    d_hc_up: DeviceBuf,         // F32 [8192]
     d_hc_inj: DeviceBuf,        // F32 [4]
     d_x: DeviceBuf,             // F32 [2048]
     d_branch: DeviceBuf,        // F32 [2048]
@@ -595,6 +618,10 @@ pub struct Qwen4GpuEngine {
     d_sh_out: DeviceBuf,        // F32 [2048]
     d_sh_gate: DeviceBuf,       // F32 [1]
     d_logits: DeviceBuf,        // F32 [248320]
+    d_last_logits_x: DeviceBuf, // F32 [2048] lazy `read_logits()` hidden state (#506)
+    logits_dirty: core::cell::Cell<bool>,
+    logits_dirty_forbid: core::cell::Cell<bool>,
+    cert_head: Option<cert_head::Q4CertHeadGpu>,
     d_argmax: DeviceBuf,        // I32 [1]
     d_step_meta: DeviceBuf,     // I32 [2]: [tok_id, pos] for CUDA Graph decode
     h_ple_emb: PinnedHostBuf,   // Pinned host staging for PLE embedding [2048] f32
@@ -629,6 +656,8 @@ pub struct Qwen4GpuEngine {
 impl Qwen4GpuEngine {
     pub fn reset(&mut self) -> Result<(), String> {
         self.ctx.bind_current()?;
+        self.logits_dirty.set(false);
+        self.logits_dirty_forbid.set(false);
         let prev_pos = self.pos;
         self.pos = 0;
         self.ple_prev1 = Q4_PLE_EOS_ID;
@@ -1126,23 +1155,19 @@ impl Qwen4GpuEngine {
                 1,
             )?;
         }
-        self.gemv(
-            hc.mix_up.ptr,
-            self.d_hc_low.ptr,
-            self.d_hc_up.ptr,
-            Q4_HC_D as i32,
-            Q4_HC_LOW as i32,
-            2,
-        )?;
+        let mut mu = hc.mix_up.ptr;
+        let mut hl = self.d_hc_low.ptr;
         let mut hn = self.d_hc_norm.ptr;
-        let mut up = self.d_hc_up.ptr;
         let mut out = self.d_x.ptr;
-        let mut args: [*mut c_void; 3] = [
+        let mut bb: i32 = 1;
+        let mut args: [*mut c_void; 5] = [
+            (&mut mu as *mut CUdeviceptr).cast(),
+            (&mut hl as *mut CUdeviceptr).cast(),
             (&mut hn as *mut CUdeviceptr).cast(),
-            (&mut up as *mut CUdeviceptr).cast(),
             (&mut out as *mut CUdeviceptr).cast(),
+            (&mut bb as *mut i32).cast(),
         ];
-        self.launch(self.fns.hc_mix4, (Q4_D / 256) as u32, 1, 256, &mut args)
+        self.launch(self.fns.hc_up_mix4_b8, (Q4_D / 8) as u32, 1, 256, &mut args)
     }
 
     pub(super) fn upload_ple_embedding(&mut self, tok: u32) -> Result<(), String> {
@@ -1197,7 +1222,36 @@ impl Qwen4GpuEngine {
     }
 
     /// Copy the latest `f32[248,320]` logits from GPU to host (for `eval-kld` / PPL / parity).
+    /// Lazily materializes `d_logits` from `d_last_logits_x` (`0-ULP` exact) when Certified Head
+    /// bypassed dense `lm_head` evaluation during intermediate greedy decode/verify steps (`#506`).
     pub fn read_logits(&self) -> Result<Vec<f32>, String> {
+        if self.logits_dirty.get() {
+            self.gemv_dense(
+                &self.lm_head,
+                self.d_last_logits_x.ptr,
+                self.d_logits.ptr,
+                Q4_VOCAB as i32,
+                Q4_D as i32,
+                0,
+            )?;
+            if self.logits_dirty_forbid.get() {
+                let neg_inf_src = unsafe { self.h_step_meta.host_ptr.add(8).cast() };
+                let dst = self.d_logits.ptr
+                    + ((crate::qwen_bpe::QWEN_TOK_THINK_OPEN as usize) * 4) as u64;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            dst,
+                            neg_inf_src,
+                            4,
+                            self.ctx.compute_stream,
+                        ),
+                        "cuMemcpyHtoDAsync(lazy_mask_think_open)",
+                    )?;
+                }
+            }
+            self.logits_dirty.set(false);
+        }
         let mut out = vec![0.0f32; Q4_VOCAB];
         self.ctx.sync_compute()?;
         unsafe {
