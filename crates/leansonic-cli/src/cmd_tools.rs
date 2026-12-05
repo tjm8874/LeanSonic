@@ -354,6 +354,162 @@ pub(crate) fn cmd_dump_config(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `leansonic impact [--diff <base>..HEAD | --files <f1,f2,...>] [--audit] [--repo <dir>] [--json]` (`Issue #499`).
+pub(crate) fn cmd_impact(args: &[String]) -> Result<(), String> {
+    use leansonic_core::non_interference::{
+        audit_workspace_non_interference, component_spec, select_tests_for_paths,
+    };
+    use leansonic_core::serving::json_escape;
+    use std::process::Command;
+
+    let mut diff_range: Option<String> = None;
+    let mut files_csv: Option<String> = None;
+    let mut repo_dir = ".".to_string();
+    let mut run_audit = false;
+    let mut emit_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--diff" => {
+                i += 1;
+                diff_range = Some(args.get(i).cloned().ok_or("missing value after --diff")?);
+            }
+            "--files" => {
+                i += 1;
+                files_csv = Some(args.get(i).cloned().ok_or("missing value after --files")?);
+            }
+            "--repo" => {
+                i += 1;
+                repo_dir = args.get(i).cloned().ok_or("missing value after --repo")?;
+            }
+            "--audit" => {
+                run_audit = true;
+            }
+            "--json" => {
+                emit_json = true;
+            }
+            other => return Err(format!("unrecognized `impact` option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let root = Path::new(&repo_dir);
+    let audit_opt = if run_audit || (diff_range.is_none() && files_csv.is_none()) {
+        let rep = audit_workspace_non_interference(root)?;
+        if !rep.is_clean() {
+            return Err(format!(
+                "non-interference audit FAILED: unclassified={:?}, unresolved={:?}, violations={:#?}",
+                rep.unclassified_files, rep.unresolved_includes, rep.violations
+            ));
+        }
+        Some((rep.scanned_files, rep.verified_edges))
+    } else {
+        None
+    };
+
+    let changed_paths: Vec<String> = if let Some(csv) = files_csv {
+        csv.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    } else if let Some(range) = diff_range {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(["diff", "--name-only", &range])
+            .output()
+            .map_err(|e| format!("git diff failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git diff --name-only {range} exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let plan = select_tests_for_paths(&changed_paths);
+    let fmt_str_array = |items: &[String]| -> String {
+        let quoted: Vec<String> = items
+            .iter()
+            .map(|s| format!("\"{}\"", json_escape(s)))
+            .collect();
+        format!("[{}]", quoted.join(","))
+    };
+    let touched_strs: Vec<String> = plan
+        .touched_domains
+        .iter()
+        .map(|d| d.as_str().to_string())
+        .collect();
+    let untouched_strs: Vec<String> = plan
+        .non_interfering_models
+        .iter()
+        .map(|d| d.as_str().to_string())
+        .collect();
+    let comp_strs: Vec<String> = plan
+        .changed_components
+        .iter()
+        .map(|&c| component_spec(c).name.to_string())
+        .collect();
+    let ob_strs: Vec<String> = plan
+        .selected_obligations
+        .iter()
+        .map(|o| o.as_str().to_string())
+        .collect();
+
+    if emit_json {
+        let audit_json = match audit_opt {
+            Some((nf, ne)) => {
+                format!(",\"audit\":{{\"status\":\"PASS\",\"scanned_files\":{nf},\"verified_edges\":{ne}}}")
+            }
+            None => String::new(),
+        };
+        println!(
+            "{{\"changed_files\":{},\"changed_components\":{},\"touched_domains\":{},\"zero_ulp_non_interfering_models\":{},\"fallback_all_models\":{},\"selected_obligations\":{}{audit_json}}}",
+            fmt_str_array(&changed_paths),
+            fmt_str_array(&comp_strs),
+            fmt_str_array(&touched_strs),
+            fmt_str_array(&untouched_strs),
+            plan.fallback_all_models,
+            fmt_str_array(&ob_strs),
+        );
+    } else {
+        if let Some((nf, ne)) = audit_opt {
+            println!(
+                "[PASS] Non-Interference Static Graph Audit: {nf} files classified (0 unclassified), {ne} edges verified (0 cross-model violations)"
+            );
+        }
+        if !changed_paths.is_empty() {
+            println!(
+                "Changed Files ({})          : {}",
+                changed_paths.len(),
+                changed_paths.join(", ")
+            );
+            println!("Changed Components          : {}", comp_strs.join(", "));
+            println!("Touched Model Domains       : {}", touched_strs.join(", "));
+            println!(
+                "0-ULP Non-Interfering Models: {}",
+                if untouched_strs.is_empty() {
+                    "(none — common shared domain touched, full suite required)".to_string()
+                } else {
+                    untouched_strs.join(", ")
+                }
+            );
+            println!("Required Test Obligations   : {}", ob_strs.join(", "));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod prompt_text_tests {
     use crate::{

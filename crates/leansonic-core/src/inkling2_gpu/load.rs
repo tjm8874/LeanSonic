@@ -90,10 +90,7 @@ impl Inkling2GpuEngine {
         let module_image = if let Ok(cubin_path) = std::env::var("LEANSONIC_CUBIN_PATH") {
             std::fs::read(&cubin_path).map_err(|e| format!("read {cubin_path}: {e}"))?
         } else {
-            compile_cuda_to_ptx_nvrtc(
-                &crate::certified_head::inline_cuda(CUDA_KERNEL_SRC),
-                "compute_120",
-            )?
+            compile_cuda_to_ptx_nvrtc(&super::inline_inkling2_cuda(CUDA_KERNEL_SRC), "compute_120")?
         };
 
         let pack_gpu_scales = match std::env::var("LEANSONIC_GPU_SCALES").as_deref() {

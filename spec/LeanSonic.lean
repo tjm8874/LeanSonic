@@ -31,3 +31,4 @@ import LeanSonic.Proofs.VramAdmission
 import LeanSonic.Proofs.GrammarBitset
 import LeanSonic.Proofs.CrossSkuPortability
 import LeanSonic.Proofs.Qwen4Dflash2Qsa
+import LeanSonic.Proofs.ChangeImpactAndNonInterference

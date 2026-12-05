@@ -27,7 +27,7 @@ use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
     CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
-use crate::inkling2_gpu::{launch_pdl_3d, repack_bf16_to_planar_q8_64, PlanarQ8Gpu};
+use crate::cuda_ffi::{launch_pdl_3d, repack_bf16_to_planar_q8_64, PlanarQ8Gpu};
 use crate::safetensors::MappedSafeTensors;
 
 pub const Q4_DF2_BLOCK: usize = 8;

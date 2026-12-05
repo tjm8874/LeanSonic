@@ -149,6 +149,37 @@ pub fn plan_async_htod_staging(
     }
 }
 
+/// Encodes a non-negative FP32 scale into IEEE/OCP `FP8 E4M3FN` (`bias = 7`, max `448.0`, no Inf).
+#[inline]
+pub fn f32_to_e4m3_pos(x: f32) -> u8 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0;
+    }
+    let clamped = x.min(448.0);
+    let bits = clamped.to_bits();
+    let exp_f32 = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mant_f32 = bits & 0x7F_FFFF;
+    let exp_e4 = exp_f32 + 7;
+    if exp_e4 <= 0 {
+        let scaled = (clamped * 512.0).round() as u32;
+        return scaled.min(7) as u8;
+    }
+    if exp_e4 >= 15 {
+        return 0x7E;
+    }
+    let mant_r = (mant_f32 + (1 << 19)) >> 20;
+    if mant_r >= 8 {
+        let next_exp = (exp_e4 + 1) as u8;
+        if next_exp >= 15 {
+            0x7E
+        } else {
+            next_exp << 3
+        }
+    } else {
+        ((exp_e4 as u8) << 3) | (mant_r as u8)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
