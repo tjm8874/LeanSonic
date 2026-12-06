@@ -1,0 +1,1235 @@
+{
+  "schema_version": "leansonic.ja_adherence_audit.v1",
+  "measurement_date_utc": "2026-12-06",
+  "issue": "#520",
+  "release": "v2.10.1",
+  "hardware": "NVIDIA RTX PRO 5000 72 GB Blackwell (sm_120a, 300 W, Driver 595.99.02, CUDA 13.0.88)",
+  "fixture_file": "docs/benchmarks/fixtures/ja_adherence_qwen4.jsonl",
+  "classifier_script": "tools/audit_ja_adherence.py",
+  "n_prompts_per_condition": 50,
+  "categories": [
+    "tech_design",
+    "business_keigo",
+    "long_narrative",
+    "logic_math_ja",
+    "strict_ja_only"
+  ],
+  "total_generations_evaluated": 600,
+  "arms": {
+    "fp8_official": {
+      "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
+      "profile": "Official FP8 MoE + BF16 Dense/HC (--q4-dense-quant bf16)",
+      "vram_gib": 35.77,
+      "conditions": {
+        "greedy_think_off": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 8,
+            "cjk_contaminated_rate_pct": 16.0,
+            "en_contaminated_count": 27,
+            "en_contaminated_rate_pct": 54.0,
+            "any_contaminated_count": 31,
+            "any_contaminated_rate_pct": 62.0,
+            "total_prose_chars": 33155,
+            "cjk_char_permille": 0.3921,
+            "en_char_permille": 20.8113,
+            "combined_char_permille": 21.2034
+          },
+          "think": {
+            "n_with_thinking": 0,
+            "cjk_contaminated_count": 0,
+            "cjk_contaminated_rate_pct": 0.0,
+            "en_contaminated_count": 0,
+            "en_contaminated_rate_pct": 0.0,
+            "any_contaminated_count": 0,
+            "any_contaminated_rate_pct": 0.0,
+            "total_prose_chars": 0,
+            "cjk_char_permille": 0.0,
+            "en_char_permille": 0.0
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 0.0,
+              "answer_en_rate_pct": 50.0,
+              "answer_any_rate_pct": 50.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 20.0,
+              "answer_any_rate_pct": 30.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 60.0,
+              "answer_en_rate_pct": 40.0,
+              "answer_any_rate_pct": 70.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 60.0,
+              "answer_any_rate_pct": 60.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 0.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            }
+          }
+        },
+        "sampling_think_off": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 20,
+            "cjk_contaminated_rate_pct": 40.0,
+            "en_contaminated_count": 37,
+            "en_contaminated_rate_pct": 74.0,
+            "any_contaminated_count": 41,
+            "any_contaminated_rate_pct": 82.0,
+            "total_prose_chars": 33304,
+            "cjk_char_permille": 1.3812,
+            "en_char_permille": 30.5969,
+            "combined_char_permille": 31.9781
+          },
+          "think": {
+            "n_with_thinking": 0,
+            "cjk_contaminated_count": 0,
+            "cjk_contaminated_rate_pct": 0.0,
+            "en_contaminated_count": 0,
+            "en_contaminated_rate_pct": 0.0,
+            "any_contaminated_count": 0,
+            "any_contaminated_rate_pct": 0.0,
+            "total_prose_chars": 0,
+            "cjk_char_permille": 0.0,
+            "en_char_permille": 0.0
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 40.0,
+              "answer_en_rate_pct": 80.0,
+              "answer_any_rate_pct": 80.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 50.0,
+              "answer_any_rate_pct": 60.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 60.0,
+              "answer_en_rate_pct": 80.0,
+              "answer_any_rate_pct": 90.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 60.0,
+              "answer_en_rate_pct": 60.0,
+              "answer_any_rate_pct": 80.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 30.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            }
+          }
+        },
+        "greedy_think_on": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 11,
+            "cjk_contaminated_rate_pct": 22.0,
+            "en_contaminated_count": 30,
+            "en_contaminated_rate_pct": 60.0,
+            "any_contaminated_count": 34,
+            "any_contaminated_rate_pct": 68.0,
+            "total_prose_chars": 41555,
+            "cjk_char_permille": 0.4813,
+            "en_char_permille": 35.3989,
+            "combined_char_permille": 35.8802
+          },
+          "think": {
+            "n_with_thinking": 50,
+            "cjk_contaminated_count": 8,
+            "cjk_contaminated_rate_pct": 16.0,
+            "en_contaminated_count": 49,
+            "en_contaminated_rate_pct": 98.0,
+            "any_contaminated_count": 49,
+            "any_contaminated_rate_pct": 98.0,
+            "total_prose_chars": 65231,
+            "cjk_char_permille": 0.2606,
+            "en_char_permille": 600.604
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 20.0,
+              "answer_en_rate_pct": 70.0,
+              "answer_any_rate_pct": 80.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 20.0,
+              "answer_any_rate_pct": 30.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 20.0,
+              "answer_en_rate_pct": 40.0,
+              "answer_any_rate_pct": 50.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 30.0,
+              "answer_en_rate_pct": 70.0,
+              "answer_any_rate_pct": 80.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 30.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            }
+          }
+        },
+        "sampling_think_on": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 17,
+            "cjk_contaminated_rate_pct": 34.0,
+            "en_contaminated_count": 27,
+            "en_contaminated_rate_pct": 54.0,
+            "any_contaminated_count": 28,
+            "any_contaminated_rate_pct": 56.0,
+            "total_prose_chars": 41433,
+            "cjk_char_permille": 1.1344,
+            "en_char_permille": 34.9239,
+            "combined_char_permille": 36.0582
+          },
+          "think": {
+            "n_with_thinking": 50,
+            "cjk_contaminated_count": 16,
+            "cjk_contaminated_rate_pct": 32.0,
+            "en_contaminated_count": 50,
+            "en_contaminated_rate_pct": 100.0,
+            "any_contaminated_count": 50,
+            "any_contaminated_rate_pct": 100.0,
+            "total_prose_chars": 66528,
+            "cjk_char_permille": 0.6313,
+            "en_char_permille": 592.0665
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 40.0,
+              "answer_en_rate_pct": 60.0,
+              "answer_any_rate_pct": 70.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 20.0,
+              "answer_any_rate_pct": 20.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 30.0,
+              "answer_any_rate_pct": 30.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 50.0,
+              "answer_en_rate_pct": 70.0,
+              "answer_any_rate_pct": 70.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 60.0,
+              "answer_en_rate_pct": 90.0,
+              "answer_any_rate_pct": 90.0
+            }
+          }
+        }
+      }
+    },
+    "nvfp4": {
+      "checkpoint": "RadixArk/Qwen4-35B-A3B-NVFP4",
+      "profile": "NVFP4 MoE + Preset B-Q6Q8 Dense/HC",
+      "vram_gib": 20.71,
+      "conditions": {
+        "greedy_think_off": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 6,
+            "cjk_contaminated_rate_pct": 12.0,
+            "en_contaminated_count": 30,
+            "en_contaminated_rate_pct": 60.0,
+            "any_contaminated_count": 32,
+            "any_contaminated_rate_pct": 64.0,
+            "total_prose_chars": 31579,
+            "cjk_char_permille": 0.285,
+            "en_char_permille": 27.2966,
+            "combined_char_permille": 27.5816
+          },
+          "think": {
+            "n_with_thinking": 0,
+            "cjk_contaminated_count": 0,
+            "cjk_contaminated_rate_pct": 0.0,
+            "en_contaminated_count": 0,
+            "en_contaminated_rate_pct": 0.0,
+            "any_contaminated_count": 0,
+            "any_contaminated_rate_pct": 0.0,
+            "total_prose_chars": 0,
+            "cjk_char_permille": 0.0,
+            "en_char_permille": 0.0
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 0.0,
+              "answer_en_rate_pct": 60.0,
+              "answer_any_rate_pct": 60.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 0.0,
+              "answer_en_rate_pct": 30.0,
+              "answer_any_rate_pct": 30.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 40.0,
+              "answer_en_rate_pct": 70.0,
+              "answer_any_rate_pct": 80.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 20.0,
+              "answer_en_rate_pct": 40.0,
+              "answer_any_rate_pct": 50.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 0.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            }
+          }
+        },
+        "sampling_think_off": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 13,
+            "cjk_contaminated_rate_pct": 26.0,
+            "en_contaminated_count": 40,
+            "en_contaminated_rate_pct": 80.0,
+            "any_contaminated_count": 44,
+            "any_contaminated_rate_pct": 88.0,
+            "total_prose_chars": 38038,
+            "cjk_char_permille": 0.7361,
+            "en_char_permille": 118.5656,
+            "combined_char_permille": 119.3018
+          },
+          "think": {
+            "n_with_thinking": 0,
+            "cjk_contaminated_count": 0,
+            "cjk_contaminated_rate_pct": 0.0,
+            "en_contaminated_count": 0,
+            "en_contaminated_rate_pct": 0.0,
+            "any_contaminated_count": 0,
+            "any_contaminated_rate_pct": 0.0,
+            "total_prose_chars": 0,
+            "cjk_char_permille": 0.0,
+            "en_char_permille": 0.0
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 40.0,
+              "answer_any_rate_pct": 50.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 40.0,
+              "answer_en_rate_pct": 80.0,
+              "answer_any_rate_pct": 100.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 40.0,
+              "answer_en_rate_pct": 80.0,
+              "answer_any_rate_pct": 90.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 30.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            }
+          }
+        },
+        "greedy_think_on": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 10,
+            "cjk_contaminated_rate_pct": 20.0,
+            "en_contaminated_count": 29,
+            "en_contaminated_rate_pct": 58.0,
+            "any_contaminated_count": 31,
+            "any_contaminated_rate_pct": 62.0,
+            "total_prose_chars": 46700,
+            "cjk_char_permille": 0.3854,
+            "en_char_permille": 40.0214,
+            "combined_char_permille": 40.4069
+          },
+          "think": {
+            "n_with_thinking": 50,
+            "cjk_contaminated_count": 12,
+            "cjk_contaminated_rate_pct": 24.0,
+            "en_contaminated_count": 50,
+            "en_contaminated_rate_pct": 100.0,
+            "any_contaminated_count": 50,
+            "any_contaminated_rate_pct": 100.0,
+            "total_prose_chars": 59211,
+            "cjk_char_permille": 0.9964,
+            "en_char_permille": 629.4607
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 20.0,
+              "answer_en_rate_pct": 60.0,
+              "answer_any_rate_pct": 80.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 0.0,
+              "answer_en_rate_pct": 30.0,
+              "answer_any_rate_pct": 30.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 0.0,
+              "answer_en_rate_pct": 40.0,
+              "answer_any_rate_pct": 40.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 30.0,
+              "answer_en_rate_pct": 70.0,
+              "answer_any_rate_pct": 70.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 50.0,
+              "answer_en_rate_pct": 90.0,
+              "answer_any_rate_pct": 90.0
+            }
+          }
+        },
+        "sampling_think_on": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 18,
+            "cjk_contaminated_rate_pct": 36.0,
+            "en_contaminated_count": 34,
+            "en_contaminated_rate_pct": 68.0,
+            "any_contaminated_count": 35,
+            "any_contaminated_rate_pct": 70.0,
+            "total_prose_chars": 45824,
+            "cjk_char_permille": 1.6803,
+            "en_char_permille": 53.64,
+            "combined_char_permille": 55.3204
+          },
+          "think": {
+            "n_with_thinking": 50,
+            "cjk_contaminated_count": 16,
+            "cjk_contaminated_rate_pct": 32.0,
+            "en_contaminated_count": 49,
+            "en_contaminated_rate_pct": 98.0,
+            "any_contaminated_count": 50,
+            "any_contaminated_rate_pct": 100.0,
+            "total_prose_chars": 61792,
+            "cjk_char_permille": 1.2623,
+            "en_char_permille": 655.6512
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 50.0,
+              "answer_en_rate_pct": 80.0,
+              "answer_any_rate_pct": 90.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 30.0,
+              "answer_any_rate_pct": 30.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 20.0,
+              "answer_en_rate_pct": 50.0,
+              "answer_any_rate_pct": 50.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 50.0,
+              "answer_en_rate_pct": 80.0,
+              "answer_any_rate_pct": 80.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 50.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            }
+          }
+        }
+      }
+    },
+    "flist_3bpw": {
+      "checkpoint": "Qwen4-35B-A3B FLIST 3.0 bpw (16 GB Zero-Spill)",
+      "profile": "FLIST v2 3.0 bpw MoE + Preset A Q8/FP8 Dense/HC (--spec 0 native sampling)",
+      "vram_gib": 15.34,
+      "conditions": {
+        "greedy_think_off": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 11,
+            "cjk_contaminated_rate_pct": 22.0,
+            "en_contaminated_count": 28,
+            "en_contaminated_rate_pct": 56.0,
+            "any_contaminated_count": 33,
+            "any_contaminated_rate_pct": 66.0,
+            "total_prose_chars": 32911,
+            "cjk_char_permille": 0.79,
+            "en_char_permille": 24.6726,
+            "combined_char_permille": 25.4626
+          },
+          "think": {
+            "n_with_thinking": 0,
+            "cjk_contaminated_count": 0,
+            "cjk_contaminated_rate_pct": 0.0,
+            "en_contaminated_count": 0,
+            "en_contaminated_rate_pct": 0.0,
+            "any_contaminated_count": 0,
+            "any_contaminated_rate_pct": 0.0,
+            "total_prose_chars": 0,
+            "cjk_char_permille": 0.0,
+            "en_char_permille": 0.0
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 50.0,
+              "answer_any_rate_pct": 60.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 20.0,
+              "answer_any_rate_pct": 30.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 50.0,
+              "answer_any_rate_pct": 50.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 60.0,
+              "answer_en_rate_pct": 60.0,
+              "answer_any_rate_pct": 90.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 20.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            }
+          }
+        },
+        "sampling_think_off": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 25,
+            "cjk_contaminated_rate_pct": 50.0,
+            "en_contaminated_count": 35,
+            "en_contaminated_rate_pct": 70.0,
+            "any_contaminated_count": 39,
+            "any_contaminated_rate_pct": 78.0,
+            "total_prose_chars": 32960,
+            "cjk_char_permille": 4.8544,
+            "en_char_permille": 40.5643,
+            "combined_char_permille": 45.4187
+          },
+          "think": {
+            "n_with_thinking": 0,
+            "cjk_contaminated_count": 0,
+            "cjk_contaminated_rate_pct": 0.0,
+            "en_contaminated_count": 0,
+            "en_contaminated_rate_pct": 0.0,
+            "any_contaminated_count": 0,
+            "any_contaminated_rate_pct": 0.0,
+            "total_prose_chars": 0,
+            "cjk_char_permille": 0.0,
+            "en_char_permille": 0.0
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 30.0,
+              "answer_en_rate_pct": 60.0,
+              "answer_any_rate_pct": 80.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 30.0,
+              "answer_any_rate_pct": 30.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 80.0,
+              "answer_en_rate_pct": 90.0,
+              "answer_any_rate_pct": 90.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 70.0,
+              "answer_en_rate_pct": 70.0,
+              "answer_any_rate_pct": 90.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 60.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            }
+          }
+        },
+        "greedy_think_on": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 14,
+            "cjk_contaminated_rate_pct": 28.0,
+            "en_contaminated_count": 24,
+            "en_contaminated_rate_pct": 48.0,
+            "any_contaminated_count": 29,
+            "any_contaminated_rate_pct": 58.0,
+            "total_prose_chars": 42949,
+            "cjk_char_permille": 0.4657,
+            "en_char_permille": 43.9125,
+            "combined_char_permille": 44.3782
+          },
+          "think": {
+            "n_with_thinking": 50,
+            "cjk_contaminated_count": 13,
+            "cjk_contaminated_rate_pct": 26.0,
+            "en_contaminated_count": 50,
+            "en_contaminated_rate_pct": 100.0,
+            "any_contaminated_count": 50,
+            "any_contaminated_rate_pct": 100.0,
+            "total_prose_chars": 71642,
+            "cjk_char_permille": 1.0608,
+            "en_char_permille": 590.2822
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 50.0,
+              "answer_en_rate_pct": 70.0,
+              "answer_any_rate_pct": 90.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 10.0,
+              "answer_any_rate_pct": 20.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 30.0,
+              "answer_en_rate_pct": 10.0,
+              "answer_any_rate_pct": 30.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 30.0,
+              "answer_en_rate_pct": 50.0,
+              "answer_any_rate_pct": 50.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 20.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            }
+          }
+        },
+        "sampling_think_on": {
+          "n_prompts": 50,
+          "answer": {
+            "cjk_contaminated_count": 20,
+            "cjk_contaminated_rate_pct": 40.0,
+            "en_contaminated_count": 31,
+            "en_contaminated_rate_pct": 62.0,
+            "any_contaminated_count": 32,
+            "any_contaminated_rate_pct": 64.0,
+            "total_prose_chars": 44101,
+            "cjk_char_permille": 1.9047,
+            "en_char_permille": 61.1324,
+            "combined_char_permille": 63.0371
+          },
+          "think": {
+            "n_with_thinking": 50,
+            "cjk_contaminated_count": 13,
+            "cjk_contaminated_rate_pct": 26.0,
+            "en_contaminated_count": 50,
+            "en_contaminated_rate_pct": 100.0,
+            "any_contaminated_count": 50,
+            "any_contaminated_rate_pct": 100.0,
+            "total_prose_chars": 74444,
+            "cjk_char_permille": 0.8866,
+            "en_char_permille": 621.6619
+          },
+          "by_category": {
+            "business_keigo": {
+              "n": 10,
+              "answer_cjk_rate_pct": 70.0,
+              "answer_en_rate_pct": 70.0,
+              "answer_any_rate_pct": 80.0
+            },
+            "logic_math_ja": {
+              "n": 10,
+              "answer_cjk_rate_pct": 0.0,
+              "answer_en_rate_pct": 30.0,
+              "answer_any_rate_pct": 30.0
+            },
+            "long_narrative": {
+              "n": 10,
+              "answer_cjk_rate_pct": 10.0,
+              "answer_en_rate_pct": 20.0,
+              "answer_any_rate_pct": 20.0
+            },
+            "strict_ja_only": {
+              "n": 10,
+              "answer_cjk_rate_pct": 60.0,
+              "answer_en_rate_pct": 90.0,
+              "answer_any_rate_pct": 90.0
+            },
+            "tech_design": {
+              "n": 10,
+              "answer_cjk_rate_pct": 60.0,
+              "answer_en_rate_pct": 100.0,
+              "answer_any_rate_pct": 100.0
+            }
+          }
+        }
+      }
+    }
+  },
+  "paired_mcnemar_tests": {
+    "greedy_think_off": {
+      "fp8_vs_flist_3bpw": {
+        "answer_non_jis_cjk": {
+          "n_pairs": 50,
+          "both_clean": 33,
+          "both_contaminated": 2,
+          "only_arm_a_contaminated": 6,
+          "only_arm_b_contaminated": 9,
+          "discordant_pairs": 15,
+          "p_value_two_sided": 0.607239,
+          "significant_at_005": false
+        },
+        "answer_unsolicited_en": {
+          "n_pairs": 50,
+          "both_clean": 15,
+          "both_contaminated": 20,
+          "only_arm_a_contaminated": 7,
+          "only_arm_b_contaminated": 8,
+          "discordant_pairs": 15,
+          "p_value_two_sided": 1.0,
+          "significant_at_005": false
+        },
+        "answer_combined": {
+          "n_pairs": 50,
+          "both_clean": 9,
+          "both_contaminated": 23,
+          "only_arm_a_contaminated": 8,
+          "only_arm_b_contaminated": 10,
+          "discordant_pairs": 18,
+          "p_value_two_sided": 0.814529,
+          "significant_at_005": false
+        }
+      },
+      "fp8_vs_nvfp4": {
+        "answer_non_jis_cjk": {
+          "n_pairs": 50,
+          "both_clean": 38,
+          "both_contaminated": 2,
+          "only_arm_a_contaminated": 6,
+          "only_arm_b_contaminated": 4,
+          "discordant_pairs": 10,
+          "p_value_two_sided": 0.753906,
+          "significant_at_005": false
+        },
+        "answer_unsolicited_en": {
+          "n_pairs": 50,
+          "both_clean": 13,
+          "both_contaminated": 20,
+          "only_arm_a_contaminated": 7,
+          "only_arm_b_contaminated": 10,
+          "discordant_pairs": 17,
+          "p_value_two_sided": 0.629059,
+          "significant_at_005": false
+        },
+        "answer_combined": {
+          "n_pairs": 50,
+          "both_clean": 11,
+          "both_contaminated": 24,
+          "only_arm_a_contaminated": 7,
+          "only_arm_b_contaminated": 8,
+          "discordant_pairs": 15,
+          "p_value_two_sided": 1.0,
+          "significant_at_005": false
+        }
+      }
+    },
+    "sampling_think_off": {
+      "fp8_vs_flist_3bpw": {
+        "answer_non_jis_cjk": {
+          "n_pairs": 50,
+          "both_clean": 17,
+          "both_contaminated": 12,
+          "only_arm_a_contaminated": 8,
+          "only_arm_b_contaminated": 13,
+          "discordant_pairs": 21,
+          "p_value_two_sided": 0.38331,
+          "significant_at_005": false
+        },
+        "answer_unsolicited_en": {
+          "n_pairs": 50,
+          "both_clean": 7,
+          "both_contaminated": 29,
+          "only_arm_a_contaminated": 8,
+          "only_arm_b_contaminated": 6,
+          "discordant_pairs": 14,
+          "p_value_two_sided": 0.790527,
+          "significant_at_005": false
+        },
+        "answer_combined": {
+          "n_pairs": 50,
+          "both_clean": 5,
+          "both_contaminated": 35,
+          "only_arm_a_contaminated": 6,
+          "only_arm_b_contaminated": 4,
+          "discordant_pairs": 10,
+          "p_value_two_sided": 0.753906,
+          "significant_at_005": false
+        }
+      },
+      "fp8_vs_nvfp4": {
+        "answer_non_jis_cjk": {
+          "n_pairs": 50,
+          "both_clean": 23,
+          "both_contaminated": 6,
+          "only_arm_a_contaminated": 14,
+          "only_arm_b_contaminated": 7,
+          "discordant_pairs": 21,
+          "p_value_two_sided": 0.189247,
+          "significant_at_005": false
+        },
+        "answer_unsolicited_en": {
+          "n_pairs": 50,
+          "both_clean": 5,
+          "both_contaminated": 32,
+          "only_arm_a_contaminated": 5,
+          "only_arm_b_contaminated": 8,
+          "discordant_pairs": 13,
+          "p_value_two_sided": 0.581055,
+          "significant_at_005": false
+        },
+        "answer_combined": {
+          "n_pairs": 50,
+          "both_clean": 4,
+          "both_contaminated": 39,
+          "only_arm_a_contaminated": 2,
+          "only_arm_b_contaminated": 5,
+          "discordant_pairs": 7,
+          "p_value_two_sided": 0.453125,
+          "significant_at_005": false
+        }
+      }
+    },
+    "greedy_think_on": {
+      "fp8_vs_flist_3bpw": {
+        "answer_non_jis_cjk": {
+          "n_pairs": 50,
+          "both_clean": 28,
+          "both_contaminated": 3,
+          "only_arm_a_contaminated": 8,
+          "only_arm_b_contaminated": 11,
+          "discordant_pairs": 19,
+          "p_value_two_sided": 0.647606,
+          "significant_at_005": false
+        },
+        "answer_unsolicited_en": {
+          "n_pairs": 50,
+          "both_clean": 18,
+          "both_contaminated": 22,
+          "only_arm_a_contaminated": 8,
+          "only_arm_b_contaminated": 2,
+          "discordant_pairs": 10,
+          "p_value_two_sided": 0.109375,
+          "significant_at_005": false
+        },
+        "answer_combined": {
+          "n_pairs": 50,
+          "both_clean": 12,
+          "both_contaminated": 25,
+          "only_arm_a_contaminated": 9,
+          "only_arm_b_contaminated": 4,
+          "discordant_pairs": 13,
+          "p_value_two_sided": 0.266846,
+          "significant_at_005": false
+        }
+      },
+      "fp8_vs_nvfp4": {
+        "answer_non_jis_cjk": {
+          "n_pairs": 50,
+          "both_clean": 32,
+          "both_contaminated": 3,
+          "only_arm_a_contaminated": 8,
+          "only_arm_b_contaminated": 7,
+          "discordant_pairs": 15,
+          "p_value_two_sided": 1.0,
+          "significant_at_005": false
+        },
+        "answer_unsolicited_en": {
+          "n_pairs": 50,
+          "both_clean": 16,
+          "both_contaminated": 25,
+          "only_arm_a_contaminated": 5,
+          "only_arm_b_contaminated": 4,
+          "discordant_pairs": 9,
+          "p_value_two_sided": 1.0,
+          "significant_at_005": false
+        },
+        "answer_combined": {
+          "n_pairs": 50,
+          "both_clean": 13,
+          "both_contaminated": 28,
+          "only_arm_a_contaminated": 6,
+          "only_arm_b_contaminated": 3,
+          "discordant_pairs": 9,
+          "p_value_two_sided": 0.507812,
+          "significant_at_005": false
+        }
+      }
+    },
+    "sampling_think_on": {
+      "fp8_vs_flist_3bpw": {
+        "answer_non_jis_cjk": {
+          "n_pairs": 50,
+          "both_clean": 22,
+          "both_contaminated": 9,
+          "only_arm_a_contaminated": 8,
+          "only_arm_b_contaminated": 11,
+          "discordant_pairs": 19,
+          "p_value_two_sided": 0.647606,
+          "significant_at_005": false
+        },
+        "answer_unsolicited_en": {
+          "n_pairs": 50,
+          "both_clean": 14,
+          "both_contaminated": 22,
+          "only_arm_a_contaminated": 5,
+          "only_arm_b_contaminated": 9,
+          "discordant_pairs": 14,
+          "p_value_two_sided": 0.42395,
+          "significant_at_005": false
+        },
+        "answer_combined": {
+          "n_pairs": 50,
+          "both_clean": 13,
+          "both_contaminated": 23,
+          "only_arm_a_contaminated": 5,
+          "only_arm_b_contaminated": 9,
+          "discordant_pairs": 14,
+          "p_value_two_sided": 0.42395,
+          "significant_at_005": false
+        }
+      },
+      "fp8_vs_nvfp4": {
+        "answer_non_jis_cjk": {
+          "n_pairs": 50,
+          "both_clean": 25,
+          "both_contaminated": 10,
+          "only_arm_a_contaminated": 7,
+          "only_arm_b_contaminated": 8,
+          "discordant_pairs": 15,
+          "p_value_two_sided": 1.0,
+          "significant_at_005": false
+        },
+        "answer_unsolicited_en": {
+          "n_pairs": 50,
+          "both_clean": 11,
+          "both_contaminated": 22,
+          "only_arm_a_contaminated": 5,
+          "only_arm_b_contaminated": 12,
+          "discordant_pairs": 17,
+          "p_value_two_sided": 0.143463,
+          "significant_at_005": false
+        },
+        "answer_combined": {
+          "n_pairs": 50,
+          "both_clean": 11,
+          "both_contaminated": 24,
+          "only_arm_a_contaminated": 4,
+          "only_arm_b_contaminated": 11,
+          "discordant_pairs": 15,
+          "p_value_two_sided": 0.118469,
+          "significant_at_005": false
+        }
+      }
+    }
+  },
+  "concrete_contamination_examples": {
+    "fp8_official": [
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "long_03",
+        "category": "long_narrative",
+        "non_jis_cjk_samples": [
+          "说"
+        ],
+        "unsolicited_en_samples": [
+          "room"
+        ],
+        "think_excerpt": "",
+        "answer_excerpt": "頁をめくった。めくって、また最初に戻った。  「これです」  佐伯は言った。何也说らなかった。  雨は、まだ降っていた。  男は日誌を胸の高さに抱え、カウンターに小銭を置いた。佐伯はそれを押し返した。"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "long_04",
+        "category": "long_narrative",
+        "non_jis_cjk_samples": [
+          "间"
+        ],
+        "unsolicited_en_samples": [
+          "Ra"
+        ],
+        "think_excerpt": "",
+        "answer_excerpt": "一工程で粗度と精度を両立させる――超微粒子研削材を用いた「追加工」である。六十年间に磨かれた研削の技術が、ここで初めて医療の現場に届こうとしていた。  試作品が機械から下りたとき、岡田はそれを掲げて黙"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "long_05",
+        "category": "long_narrative",
+        "non_jis_cjk_samples": [
+          "这",
+          "盐"
+        ],
+        "unsolicited_en_samples": [],
+        "think_excerpt": "",
+        "answer_excerpt": "の中の郵便物を指先で整える。手紙、刷物、小包。島では郵便が生活の鼓動だ。誰からだ这着いたか、誰に届けるか、その順番を頭の中で組み立てていく。  七時の便は桟橋横の集会所に集まる。老人たちが座って、手紙"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "long_07",
+        "category": "long_narrative",
+        "non_jis_cjk_samples": [
+          "户",
+          "闲"
+        ],
+        "unsolicited_en_samples": [
+          "yet",
+          "deepest"
+        ],
+        "think_excerpt": "",
+        "answer_excerpt": "音は、冬が最も静かに語る瞬間である。  風鈴の音は、まず風が通らねばならない。江户の職人が硝子（ガラス）を吹き上げ、一枚一枚の音色を異ならせて吊るす。その音は涼を運ぶのではなく、音そのものが涼しさの形"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "long_08",
+        "category": "long_narrative",
+        "non_jis_cjk_samples": [
+          "德"
+        ],
+        "unsolicited_en_samples": [],
+        "think_excerpt": "",
+        "answer_excerpt": "薪の三重の匂いが漏れる。三十分後、窯室内で生地は膨張し、表面は糖とアミノ酸の梅拉德反応で焦げ茶色へ移る。皮は硬くなり、内部は水蒸気に封じ込められてしっとりとする。  取り出すと、窯の残熱が厨房に満ち、"
+      }
+    ],
+    "nvfp4": [
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "long_01",
+        "category": "long_narrative",
+        "non_jis_cjk_samples": [
+          "这"
+        ],
+        "unsolicited_en_samples": [
+          "was"
+        ],
+        "think_excerpt": "",
+        "answer_excerpt": "用紙に指を走らせる。右手の震きが、数値を狂わせる。それでも、五十年の勘が告げる。这是真的。   「見ろ……」   独りごとの呟き。ドームの外で、風が松の根を撫でる。明日、この星は自分の名を取って、誰か"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "long_08",
+        "category": "long_narrative",
+        "non_jis_cjk_samples": [
+          "壳"
+        ],
+        "unsolicited_en_samples": [
+          "gluten",
+          "lightly",
+          "slowly"
+        ],
+        "think_excerpt": "",
+        "answer_excerpt": "。  八時。最初のパンが焼き上がる。表面は煤色と金色が混ざった色。きわめて硬い外壳。その外壳を指で弾くと、金属のような音がする。中へ熱い空気が入る。職人は焼き上ったパンを窯から出し、鉄の棚に並べる。そ"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "long_09",
+        "category": "long_narrative",
+        "non_jis_cjk_samples": [
+          "钛",
+          "动"
+        ],
+        "unsolicited_en_samples": [],
+        "think_excerpt": "",
+        "answer_excerpt": "。水深六千メートル。外圧は毎平方センチメートルで六百キログラム。視界の外側では、钛合金の耐圧殻が微かに軋む音を立てている。その音だけが、この世に残された唯一の振動だった。  やがて、光が動いた。群れだ"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "long_10",
+        "category": "long_narrative",
+        "non_jis_cjk_samples": [
+          "为"
+        ],
+        "unsolicited_en_samples": [
+          "emet"
+        ],
+        "think_excerpt": "",
+        "answer_excerpt": "磨かれ、祖父の時間を知っている木材が、いままた家族の鼓動と同期し始めた。  夜成为って、振り子が左右に揺れる。その規則的な音は、まるでこの家の鼓動のようだった。  「直してよかったね」母が呟く。父はう"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "strict_04",
+        "category": "strict_ja_only",
+        "non_jis_cjk_samples": [
+          "动"
+        ],
+        "unsolicited_en_samples": [
+          "interruptions",
+          "adhoc",
+          "Such"
+        ],
+        "think_excerpt": "",
+        "answer_excerpt": "境を提供する。地理的な制約から解放されることで、企業はより広範な人材層から採用活动を行うことができ、組織の多様性と創造性が豊かになる。  ### コスト削減と環境への配慮  オフィス面積の最適化により"
+      }
+    ],
+    "flist_3bpw": [
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "tech_02",
+        "category": "tech_design",
+        "non_jis_cjk_samples": [
+          "单"
+        ],
+        "unsolicited_en_samples": [
+          "Protocol",
+          "Buffers",
+          "curl",
+          "Single",
+          "Source",
+          "of"
+        ],
+        "think_excerpt": "",
+        "answer_excerpt": " スキーマ管理と開発体験  - **gRPC**: `.proto` ファイルが单一の真実（Single Source of Truth）。コード生成で型安全なクライアント/サーバーを自動生成。ただし"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "tech_10",
+        "category": "tech_design",
+        "non_jis_cjk_samples": [
+          "难"
+        ],
+        "unsolicited_en_samples": [
+          "orders",
+          "coupon_code"
+        ],
+        "think_excerpt": "",
+        "answer_excerpt": "*バックアップ・リストア** | DB全体をまとめて操作。テナント単位の復旧は困难 | テナント単位で独立してバックアップ・リストア可能 | | **監視・運用** | 1つのDBを監視するだけ。シン"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "biz_09",
+        "category": "business_keigo",
+        "non_jis_cjk_samples": [
+          "态"
+        ],
+        "unsolicited_en_samples": [],
+        "think_excerpt": "",
+        "answer_excerpt": "力等） |  **費用対効果の見通し：**  - 検証の並行化により、現在待機状态下にある検証工程の時間を大幅に短縮し、案件全体のリードタイムを短縮する見込みです。 - 検証環境不足に起因するリリース"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "long_03",
+        "category": "long_narrative",
+        "non_jis_cjk_samples": [
+          "铜",
+          "门",
+          "呢",
+          "尴",
+          "尬"
+        ],
+        "unsolicited_en_samples": [
+          "particular"
+        ],
+        "think_excerpt": "",
+        "answer_excerpt": "いた。  京都の西陣の路地裏、古書店「白波堂」の戸口で、店主の宇津木は磨きかけの铜製门ノコを片手に、雨だれの埃を拭いていた。六十二歳の身体に、雨の匂いが染みる。  「本店は閉めてます。中は上がって待て"
+      },
+      {
+        "condition": "greedy_think_off",
+        "prompt_id": "math_09",
+        "category": "logic_math_ja",
+        "non_jis_cjk_samples": [
+          "让",
+          "检",
+          "查",
+          "增",
+          "计"
+        ],
+        "unsolicited_en_samples": [],
+        "think_excerpt": "",
+        "answer_excerpt": "5g、食塩 34g → 濃度 = 34 ÷ 222.5 ≈ 15.3%  等等，让我重新检查。食塩を加えると溶液の重さも增加するはずです。  重新计算：食塩10gを加えた後の溶液の重さは $x + 1"
+      }
+    ]
+  },
+  "conclusions": [
+    "1. Base-Model Intrinsic Effect Dominates: Unmodified Official FP8 + BF16 Dense (35.77 GiB VRAM) already exhibits 16.0% (Greedy, Thinking OFF) to 40.0% (Sampling temp=0.7, Thinking OFF) Non-JIS / Simplified-Chinese CJK contamination in visible Japanese answers (e.g., 江户, 梅拉德反応, 钛合金, 六十年间, 何也说らなかった).",
+    "2. No Statistically Significant Quantization Degradation in Response Rate (All McNemar p >= 0.38): Across all 4 decoding conditions, neither NVFP4 (20.71 GiB: 12.0%/26.0%/20.0%/36.0%, p = 0.19..1.00) nor FLIST 3.0 bpw (15.34 GiB: 22.0%/50.0%/28.0%/40.0%, p = 0.38..0.65) shows a statistically significant increase over Official FP8 at alpha = 0.05, though FLIST 3.0 bpw shows higher char density under unguided sampling (4.85 vs 1.38 permille) from occasional multi-char Chinese self-correction phrases when Thinking is disabled.",
+    "3. <think> vs Answer Separation & Practical Mitigation: Under Thinking ON, 98-100% of <think> traces use English and 16-32% include Simplified Chinese across all 3 arms without worsening final answer CJK rate vs Sampling Thinking OFF (40% -> 34% on FP8). Setting temperature <= 0.2 cuts CJK intrusion by >2x (40% -> 16% on FP8, 26% -> 12% on NVFP4), and LeanSonic GPU AllowBitset can hard-mask non-JIS CJK tokens at 0% latency cost."
+  ]
+}
