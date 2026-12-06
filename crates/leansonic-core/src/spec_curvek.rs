@@ -126,11 +126,11 @@ impl CurveKCostModel {
         Self {
             num_experts: 256,
             top_k: 8,
-            solo_verify_ms: if spilled { 14.5 } else { 4.82 },
+            solo_verify_ms: if spilled { 14.5 } else { 4.10 },
             draft_base_ms: if spilled { 1.00 } else { 0.68 },
             draft_per_tok_ms: if spilled { 0.01 } else { 0.004 },
             batched_drafter: false,
-            moe_solo_frac: if spilled { 0.68 } else { 0.10 },
+            moe_solo_frac: if spilled { 0.68 } else { 0.12 },
             measured_ms: [0.0; CURVEK_MAX_K + 1],
             measured_b: 0,
         }
@@ -187,15 +187,34 @@ impl CurveKCostModel {
     }
 
     /// Estimated `T_step(B, k)` blending the Blackwell roofline prior with online EMA observations.
+    /// Calibrates unobserved buckets by the mean `measured / prior` scale of observed `k > 0` buckets
+    /// so `CurveK` never abandons a measured `k = 7` bucket for an uncalibrated optimistic prior (`#524`).
     #[inline]
     pub fn estimate_step_ms(&self, b_slots: usize, k: usize) -> f64 {
+        let b = b_slots.max(1);
         let kk = k.min(CURVEK_MAX_K);
-        let prior = self.prior_step_ms(b_slots, kk);
-        if self.measured_b == b_slots.max(1) && self.measured_ms[kk] > 0.0 {
-            0.25 * prior + 0.75 * self.measured_ms[kk]
-        } else {
-            prior
+        let prior = self.prior_step_ms(b, kk);
+        if self.measured_b == b {
+            if self.measured_ms[kk] > 0.0 {
+                return 0.20 * prior + 0.80 * self.measured_ms[kk];
+            }
+            if kk > 0 {
+                let mut ratio_sum = 0.0f64;
+                let mut ratio_cnt = 0usize;
+                for obs_k in 1..=CURVEK_MAX_K {
+                    let m_obs = self.measured_ms[obs_k];
+                    if m_obs > 0.0 {
+                        ratio_sum += m_obs / self.prior_step_ms(b, obs_k);
+                        ratio_cnt += 1;
+                    }
+                }
+                if ratio_cnt > 0 {
+                    let scale = (ratio_sum / (ratio_cnt as f64)).clamp(0.70, 1.85);
+                    return prior * scale;
+                }
+            }
         }
+        prior
     }
 
     #[inline]
@@ -464,6 +483,100 @@ impl SuffixDrafter {
         Vec::new()
     }
 
+    /// Multi-occurrence suffix consensus copy (`#524`):
+    /// Inspects up to the 6 latest occurrences of the `min_match`-token suffix, selects the
+    /// longest backward match, and—when `>= 2` occurrences exist—truncates the continuation right
+    /// at the first divergent variable slot (`0` wasted over-draft tokens & `0` rollback on
+    /// incrementing IDs/numbers, while unlocking up to `consensus_cap` on invariant spans!).
+    pub fn copy_consensus(
+        history: &[u32],
+        next_tok: u32,
+        min_match: usize,
+        single_cap: usize,
+        consensus_cap: usize,
+    ) -> Vec<u32> {
+        let n = history.len() + 1;
+        if min_match == 0 || consensus_cap == 0 || n <= min_match {
+            return Vec::new();
+        }
+        let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
+        let scan_win = if min_match >= 10 { usize::MAX } else { 8192 };
+        let min_end = n.saturating_sub(1).saturating_sub(scan_win).max(min_match);
+        let mut hits = [(0usize, 0usize); 6];
+        let mut n_hits = 0usize;
+        for end in (min_end..n).rev() {
+            if (1..=min_match).all(|j| at(end - j) == at(n - j)) {
+                let mut m = min_match;
+                while m < 32 && m < end && m < n && at(end - m - 1) == at(n - m - 1) {
+                    m += 1;
+                }
+                hits[n_hits] = (end, m);
+                n_hits += 1;
+                if n_hits == hits.len() {
+                    break;
+                }
+            }
+        }
+        if n_hits == 0 {
+            return Vec::new();
+        }
+        let cont = |end: usize, off: usize| -> u32 {
+            let span = n - end;
+            at(end + (off % span))
+        };
+        let mut best_idx = 0usize;
+        for i in 1..n_hits {
+            if hits[i].1 > hits[best_idx].1 {
+                best_idx = i;
+            }
+        }
+        let (best_end, best_m) = hits[best_idx];
+        let take_len = if n_hits == 1 {
+            if best_m >= 10 {
+                single_cap
+            } else if best_m >= 7 {
+                single_cap.min(5)
+            } else {
+                return Vec::new();
+            }
+        } else {
+            let mut max_agree = 0usize;
+            let mut second_m = 0usize;
+            for (i, &(other_end, other_m)) in hits[..n_hits].iter().enumerate() {
+                if i == best_idx {
+                    continue;
+                }
+                second_m = second_m.max(other_m);
+                let ag = (0..consensus_cap)
+                    .take_while(|&k| cont(best_end, k) == cont(other_end, k))
+                    .count();
+                max_agree = max_agree.max(ag);
+            }
+            if max_agree >= 10 {
+                max_agree.min(consensus_cap)
+            } else if max_agree >= 3 {
+                max_agree.min(single_cap.max(7))
+            } else if best_m >= second_m + 2 && best_m >= 8 {
+                single_cap.min(5)
+            } else {
+                return Vec::new();
+            }
+        };
+        if take_len == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(take_len);
+        for i in 0..take_len {
+            let t = if best_end + i < n {
+                at(best_end + i)
+            } else {
+                out[i - (n - best_end)]
+            };
+            out.push(t);
+        }
+        out
+    }
+
     /// Zero-allocation long-context N-gram suffix drafter (`[8, 6, 4]` full history + `[3, 2]` trailing `4096`).
     pub fn draft_long_context(history: &[u32], next_tok: u32, max_k: usize) -> Vec<u32> {
         let n = history.len() + 1;
@@ -590,5 +703,35 @@ mod tests {
             k_sp <= k_res,
             "expected spilled k* ({k_sp}) <= resident k* ({k_res})"
         );
+    }
+
+    #[test]
+    fn copy_consensus_truncates_at_variable_slot_and_extends_on_invariant_span() {
+        // Two earlier structured records sharing a 4-token key `[10, 11, 12, 13]` followed by
+        // 4 invariant delimiter tokens `[20, 21, 22, 23]` and a changing ID (`91` vs `92`).
+        let mut h = Vec::new();
+        h.extend_from_slice(&[10, 11, 12, 13, 20, 21, 22, 23, 91, 30, 31]);
+        h.extend_from_slice(&[10, 11, 12, 13, 20, 21, 22, 23, 92, 30, 31]);
+        h.extend_from_slice(&[10, 11, 12]);
+        assert_eq!(
+            SuffixDrafter::copy_consensus(&h, 13, 4, 5, 15),
+            vec![20, 21, 22, 23]
+        );
+
+        // Immediate variable slot (`0` consensus continuation) returns empty so neural drafter runs.
+        let h_var = [1, 2, 3, 4, 81, 9, 1, 2, 3, 4, 82, 9, 1, 2, 3];
+        assert!(SuffixDrafter::copy_consensus(&h_var, 4, 4, 5, 15).is_empty());
+
+        // Long `>= 10`-token invariant span unlocks up to `consensus_cap`.
+        let span = [40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51];
+        let mut h_long = Vec::new();
+        h_long.extend_from_slice(&[1, 2, 3, 4]);
+        h_long.extend_from_slice(&span);
+        h_long.push(71);
+        h_long.extend_from_slice(&[1, 2, 3, 4]);
+        h_long.extend_from_slice(&span);
+        h_long.push(72);
+        h_long.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(SuffixDrafter::copy_consensus(&h_long, 4, 4, 5, 15), span);
     }
 }

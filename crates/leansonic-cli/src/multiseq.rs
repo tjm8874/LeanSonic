@@ -88,7 +88,12 @@ fn encode_builtin_prompts(
         };
         let tok = QwenBpeTokenizer::load_from_file(&tok_path)
             .map_err(|e| format!("load tokenizer {}: {e}", tok_path.display()))?;
-        Ok((0..seqs)
+        let n_reqs = if is_qwen4 && mode == "mixed" {
+            seqs.max(MIXED_PROMPTS.len())
+        } else {
+            seqs
+        };
+        Ok((0..n_reqs)
             .map(|s| {
                 let base_txt = MIXED_PROMPTS[pick_idx(s)];
                 let txt = if mode != "mixed" && s > 0 {
@@ -106,7 +111,12 @@ fn encode_builtin_prompts(
     } else {
         let tok = TiktokenBpe::from_model_dir(dir)
             .map_err(|e| format!("load Inkling tokenizer {}: {e}", dir.display()))?;
-        Ok((0..seqs)
+        let n_reqs = if is_qwen4 && mode == "mixed" {
+            seqs.max(MIXED_PROMPTS.len())
+        } else {
+            seqs
+        };
+        Ok((0..n_reqs)
             .map(|s| {
                 let base_txt = MIXED_PROMPTS[pick_idx(s)];
                 let txt = if mode != "mixed" && s > 0 {
@@ -123,6 +133,7 @@ fn encode_builtin_prompts(
 #[allow(clippy::too_many_arguments)]
 fn run_qwen4(
     dir: &Path,
+    seqs: usize,
     prompts: &[Vec<u32>],
     gen: usize,
     max_ctx: usize,
@@ -133,9 +144,8 @@ fn run_qwen4(
     tool_choice_grammar: bool,
     cycles: usize,
 ) -> Result<(), String> {
-    let seqs = prompts.len();
-    if !(1..=4).contains(&seqs) {
-        return Err(format!("Qwen4 multiseq supports C in 1..=4, got {seqs}"));
+    if !(1..=32).contains(&seqs) {
+        return Err(format!("Qwen4 multiseq supports C in 1..=32, got {seqs}"));
     }
     let mut eng = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
     eng.init_slots(seqs)?;
@@ -145,8 +155,8 @@ fn run_qwen4(
         false
     };
     if has_df2 {
-        // `multiseq` drives `CurveKController` directly when `use_curvek == true`, or pure fixed `k` otherwise.
-        eng.set_dflash2_curvek(false, true);
+        // `multiseq` drives `CurveKController` directly when `use_curvek == true`, while keeping calibrated DFlash2 confidence cutoffs active!
+        eng.set_dflash2_curvek(use_curvek, false);
     }
     let has_mtp = if spec > 0 && !has_df2 {
         eng.load_mtp()?
@@ -215,104 +225,119 @@ fn run_qwen4(
     let mut rss_last = 0usize;
 
     for cyc in 1..=n_cycles {
-        // 2) Prefill all C slots (Batched TC Prefill per slot), then run batched or spec decode.
-        let mut cur: Vec<u32> = Vec::with_capacity(seqs);
-        let mut batched: Vec<Vec<u32>> = Vec::with_capacity(seqs);
-        let t_pf = Instant::now();
         let total_pf_toks: usize = prompts.iter().map(|p| p.len()).sum();
-        for (s, p) in prompts.iter().enumerate() {
-            let tok = eng.prefill_slot(s, p)?;
-            cur.push(tok);
-            batched.push(vec![tok]);
-        }
-        let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
-
+        let mut pf_ms = 0.0f64;
+        let mut dec_ms = 0.0f64;
         let mut curvek = CurveKController::for_qwen4_dflash2(seqs, false);
-        let t0 = Instant::now();
         let (mut drafted, mut accepted, mut suf_steps, mut neural_steps, mut batch0_steps) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
-        if spec == 0 {
-            for _ in 1..gen {
-                let next = eng.forward_batch_decode(&cur)?;
-                for s in 0..seqs {
-                    cur[s] = next[s];
-                    batched[s].push(next[s]);
-                }
+        let mut batched_all: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
+        let mut logits_sha_all: Vec<String> = Vec::with_capacity(prompts.len());
+
+        for req_chunk in prompts.chunks(seqs) {
+            let c_active = req_chunk.len();
+            let mut cur: Vec<u32> = Vec::with_capacity(c_active);
+            let mut batched: Vec<Vec<u32>> = Vec::with_capacity(c_active);
+            let t_pf = Instant::now();
+            for (s, p) in req_chunk.iter().enumerate() {
+                let tok = eng.prefill_slot(s, p)?;
+                cur.push(tok);
+                batched.push(vec![tok]);
             }
-        } else {
-            let mut hists: Vec<Vec<u32>> = prompts.to_vec();
-            let max_draft = if has_df2 { spec.min(7) } else { spec.min(3) };
-            loop {
-                let active: Vec<usize> = (0..seqs).filter(|&s| batched[s].len() < gen).collect();
-                if active.is_empty() {
-                    break;
-                }
-                let mut zero_slots = Vec::new();
-                let mut zero_toks = Vec::new();
-                let mut spec_slots = Vec::new();
-                for &s in &active {
-                    let rem = gen - batched[s].len();
-                    let cap_s = max_draft.min(rem.saturating_sub(1));
-                    let k_s = if cap_s == 0 {
-                        0
-                    } else if use_curvek {
-                        curvek.recommend_slot_k(s, cap_s)
-                    } else {
-                        cap_s
-                    };
-                    if k_s == 0 {
-                        zero_slots.push(s);
-                        zero_toks.push(cur[s]);
-                    } else {
-                        spec_slots.push((s, k_s));
+            pf_ms += t_pf.elapsed().as_secs_f64() * 1e3;
+
+            let t0 = Instant::now();
+            if spec == 0 {
+                for _ in 1..gen {
+                    let next = eng.forward_batch_decode(&cur)?;
+                    for s in 0..c_active {
+                        cur[s] = next[s];
+                        batched[s].push(next[s]);
                     }
                 }
-                if !zero_slots.is_empty() {
-                    let tb = Instant::now();
-                    let next = eng.forward_batch_decode_slots(&zero_slots, &zero_toks)?;
-                    let b_ms = tb.elapsed().as_secs_f64() * 1e3;
-                    curvek
-                        .cost
-                        .observe_step_ms(1, 0, b_ms / (zero_slots.len() as f64));
-                    batch0_steps += 1;
-                    for (&s, &nt) in zero_slots.iter().zip(&next) {
-                        hists[s].push(cur[s]);
-                        batched[s].push(nt);
-                        cur[s] = nt;
+            } else {
+                let mut hists: Vec<Vec<u32>> = req_chunk.to_vec();
+                let max_draft = if has_df2 { spec.min(7) } else { spec.min(3) };
+                loop {
+                    let active: Vec<usize> =
+                        (0..c_active).filter(|&s| batched[s].len() < gen).collect();
+                    if active.is_empty() {
+                        break;
                     }
-                }
-                for (s, k_s) in spec_slots {
-                    let ts = Instant::now();
-                    let (emitted, d, a, used_suf) =
-                        eng.spec_decode_slot(s, &hists[s], cur[s], k_s)?;
-                    let s_ms = ts.elapsed().as_secs_f64() * 1e3;
-                    if use_curvek && d > 0 {
-                        curvek.observe_batch_step(&[(s, d, a.min(d))], d, s_ms);
-                    }
-                    drafted += d;
-                    accepted += a;
-                    if d > 0 {
-                        if used_suf {
-                            suf_steps += 1;
+                    let mut zero_slots = Vec::new();
+                    let mut zero_toks = Vec::new();
+                    let mut spec_slots = Vec::new();
+                    for &s in &active {
+                        let rem = gen - batched[s].len();
+                        let cap_s = max_draft.min(rem.saturating_sub(1));
+                        let k_s = if cap_s == 0 || active.len() >= 4 {
+                            0
+                        } else if use_curvek && !(seqs == 1 && has_df2) {
+                            curvek.recommend_slot_k(s, cap_s)
                         } else {
-                            neural_steps += 1;
+                            cap_s
+                        };
+                        if k_s == 0 {
+                            zero_slots.push(s);
+                            zero_toks.push(cur[s]);
+                        } else {
+                            spec_slots.push((s, k_s));
                         }
                     }
-                    hists[s].push(cur[s]);
-                    for (ei, &et) in emitted.iter().enumerate() {
-                        if batched[s].len() < gen {
-                            batched[s].push(et);
-                            if ei + 1 < emitted.len() && batched[s].len() < gen {
-                                hists[s].push(et);
+                    if !zero_slots.is_empty() {
+                        let tb = Instant::now();
+                        let next = eng.forward_batch_decode_slots(&zero_slots, &zero_toks)?;
+                        let b_ms = tb.elapsed().as_secs_f64() * 1e3;
+                        curvek
+                            .cost
+                            .observe_step_ms(1, 0, b_ms / (zero_slots.len() as f64));
+                        batch0_steps += 1;
+                        for (&s, &nt) in zero_slots.iter().zip(&next) {
+                            hists[s].push(cur[s]);
+                            batched[s].push(nt);
+                            cur[s] = nt;
+                        }
+                    }
+                    for (s, k_s) in spec_slots {
+                        let ts = Instant::now();
+                        let (emitted, d, a, used_suf) =
+                            eng.spec_decode_slot(s, &hists[s], cur[s], k_s)?;
+                        let s_ms = ts.elapsed().as_secs_f64() * 1e3;
+                        if use_curvek && d > 0 {
+                            curvek.observe_batch_step(&[(s, d, a.min(d))], d, s_ms);
+                        }
+                        drafted += d;
+                        accepted += a;
+                        if d > 0 {
+                            if used_suf {
+                                suf_steps += 1;
+                            } else {
+                                neural_steps += 1;
                             }
                         }
+                        hists[s].push(cur[s]);
+                        for (ei, &et) in emitted.iter().enumerate() {
+                            if batched[s].len() < gen {
+                                batched[s].push(et);
+                                if ei + 1 < emitted.len() && batched[s].len() < gen {
+                                    hists[s].push(et);
+                                }
+                            }
+                        }
+                        cur[s] = *batched[s].last().unwrap();
                     }
-                    cur[s] = *batched[s].last().unwrap();
                 }
             }
+            dec_ms += t0.elapsed().as_secs_f64() * 1e3;
+
+            for s in (0..c_active).filter(|_| check) {
+                let _ = eng.forward_batch_decode_slots(&[s], &[cur[s]])?;
+                logits_sha_all.push(f32_slice_sha256(&eng.read_logits()?));
+            }
+            batched_all.extend(batched);
         }
-        let dec_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let total_dec_toks = seqs * (gen - 1);
+
+        let total_dec_toks = prompts.len() * (gen - 1);
         let agg_tps = total_dec_toks as f64 / (dec_ms / 1e3);
         let per_slot_tps = agg_tps / seqs as f64;
         if cyc == 1 || cyc == n_cycles {
@@ -345,12 +370,14 @@ fn run_qwen4(
         }
 
         let mut ok = true;
-        for s in (0..seqs).filter(|_| check) {
-            let _ = eng.forward_batch_decode_slots(&[s], &[cur[s]])?;
-            let b_logits_sha = f32_slice_sha256(&eng.read_logits()?);
-            let tok_sha = u32_slice_sha256(&batched[s]);
-            let first = alone[s].iter().zip(&batched[s]).position(|(a, b)| a != b);
-            let logits_eq = alone_logits_sha[s] == b_logits_sha;
+        for s in (0..prompts.len()).filter(|_| check) {
+            let b_logits_sha = &logits_sha_all[s];
+            let tok_sha = u32_slice_sha256(&batched_all[s]);
+            let first = alone[s]
+                .iter()
+                .zip(&batched_all[s])
+                .position(|(a, b)| a != b);
+            let logits_eq = &alone_logits_sha[s] == b_logits_sha;
             if cyc == 1 || cyc == n_cycles || first.is_some() || !logits_eq {
                 println!(
                     "seq {s} [cyc {cyc}]: prompt {} tokens, first_diff={first:?}, logits_0ulp={logits_eq}, tokens_sha256={tok_sha}, logits_sha256={b_logits_sha}",
@@ -675,6 +702,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if is_q4 {
         return run_qwen4(
             dir_path,
+            seqs,
             &prompts,
             gen,
             max_ctx,

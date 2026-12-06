@@ -584,7 +584,7 @@ const DEFAULT_COMPACT_BASE: usize = 0;
 /// over the prompts in `data/qwen38_draft_vocab_prompts.txt` (`mtp_vocab_profile` test),
 /// little-endian `u32`, most probable first. It only picks which rows the drafter scores;
 /// acceptance stays target-greedy.
-static DRAFT_VOCAB_RANKING: &[u8] = include_bytes!("../data/qwen38_draft_vocab_32k.bin");
+pub(crate) static DRAFT_VOCAB_RANKING: &[u8] = include_bytes!("../data/qwen38_draft_vocab_32k.bin");
 const COMPACT_EXTRA: usize = 32_768;
 
 /// Rows per batched MTP KV warm-up launch.

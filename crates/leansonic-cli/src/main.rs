@@ -350,6 +350,9 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     let mut spec_opt: Option<usize> = None;
     let mut spec_auto = false;
     let mut drafter_path: Option<String> = None;
+    let mut temp = 0.0f32;
+    let mut top_p = 1.0f32;
+    let mut seed = 42u64;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -418,6 +421,30 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             "--cpu-governor" => {
                 env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
             }
+            "--temp" | "--temperature" => {
+                i += 1;
+                temp = args
+                    .get(i)
+                    .ok_or("missing value after --temp")?
+                    .parse()
+                    .map_err(|_| "bad --temp")?;
+            }
+            "--top-p" => {
+                i += 1;
+                top_p = args
+                    .get(i)
+                    .ok_or("missing value after --top-p")?
+                    .parse()
+                    .map_err(|_| "bad --top-p")?;
+            }
+            "--seed" => {
+                i += 1;
+                seed = args
+                    .get(i)
+                    .ok_or("missing value after --seed")?
+                    .parse()
+                    .map_err(|_| "bad --seed")?;
+            }
             other if prompt.is_none() && !other.starts_with('-') => {
                 prompt = Some(other.to_string());
             }
@@ -448,6 +475,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 .max(prompt_ids.len() + max_tokens + 64);
             let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
             gpu.set_forbid_thinking(thinking_off);
+            gpu.set_sampling(temp, top_p, seed);
             let spec_k = if spec_auto {
                 15usize
             } else {
@@ -461,8 +489,14 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                     .min(15)
             };
             if spec_k > 0 {
-                let dp = drafter_path.as_deref().map(Path::new);
-                let loaded_df2 = gpu.load_dflash2(dp)?;
+                let force_mtp = drafter_path.as_deref().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("mtp") || s.eq_ignore_ascii_case("none")
+                });
+                let loaded_df2 = if force_mtp {
+                    false
+                } else {
+                    gpu.load_dflash2(drafter_path.as_deref().map(Path::new))?
+                };
                 if !loaded_df2 {
                     let _ = gpu.load_mtp()?;
                 }
@@ -895,6 +929,9 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         reasoning_budget_tokens: None,
         tool_choice: None,
         response_format: None,
+        temperature: temp,
+        top_p,
+        seed,
     };
 
     if emit_json {
@@ -984,8 +1021,12 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut spec_auto = false;
     let mut use_curvek = false;
     let mut fixed_k = false;
+    let mut stop_eos = false;
     let mut drafter_path: Option<String> = None;
     let mut tap_mode_opt: Option<i32> = None;
+    let mut temp = 0.0f32;
+    let mut top_p = 1.0f32;
+    let mut seed = 42u64;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1057,8 +1098,40 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "--fixed-k" => {
                 fixed_k = true;
             }
+            "--stop-eos" => {
+                stop_eos = true;
+            }
+            "--kv" => {
+                i += 1;
+                let kv_mode = args.get(i).ok_or("missing value after --kv")?;
+                env::set_var("LEANSONIC_KV", kv_mode);
+            }
             "--no-graph" => {
                 use_graph = false;
+            }
+            "--temp" | "--temperature" => {
+                i += 1;
+                temp = args
+                    .get(i)
+                    .ok_or("missing value after --temp")?
+                    .parse()
+                    .map_err(|_| "bad --temp")?;
+            }
+            "--top-p" => {
+                i += 1;
+                top_p = args
+                    .get(i)
+                    .ok_or("missing value after --top-p")?
+                    .parse()
+                    .map_err(|_| "bad --top-p")?;
+            }
+            "--seed" => {
+                i += 1;
+                seed = args
+                    .get(i)
+                    .ok_or("missing value after --seed")?
+                    .parse()
+                    .map_err(|_| "bad --seed")?;
             }
             "--cpu-governor" => {
                 env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
@@ -1123,6 +1196,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         if !use_graph {
             gpu.set_use_graph(false);
         }
+        gpu.set_sampling(temp, top_p, seed);
         let spec_k = if spec_auto {
             15usize
         } else {
@@ -1136,8 +1210,14 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 .min(15)
         };
         if spec_k > 0 {
-            let dp = drafter_path.as_deref().map(Path::new);
-            let loaded_df2 = gpu.load_dflash2(dp)?;
+            let force_mtp = drafter_path
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("mtp") || s.eq_ignore_ascii_case("none"));
+            let loaded_df2 = if force_mtp {
+                false
+            } else {
+                gpu.load_dflash2(drafter_path.as_deref().map(Path::new))?
+            };
             gpu.set_dflash2_curvek(use_curvek || spec_auto, fixed_k);
             if let Some(tm) = tap_mode_opt {
                 if tm >= 0 {
@@ -1187,7 +1267,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 let mut suf_windows = 0usize;
                 while gen_ids.len() < n_gen {
                     gen_ids.push(next);
-                    if gen_ids.len() >= n_gen {
+                    if gen_ids.len() >= n_gen
+                        || (stop_eos && is_qwen4 && (next == 248_044 || next == 248_046))
+                    {
                         break;
                     }
                     if spec_k > 0 {
@@ -1201,7 +1283,15 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                             suf_windows += 1;
                         }
                         history.push(next);
+                        let mut hit_eos = false;
                         for (ei, &etok) in emitted.iter().enumerate() {
+                            if stop_eos && is_qwen4 && (etok == 248_044 || etok == 248_046) {
+                                gen_ids.push(etok);
+                                history.push(etok);
+                                next = etok;
+                                hit_eos = true;
+                                break;
+                            }
                             if ei + 1 < emitted.len() {
                                 gen_ids.push(etok);
                                 history.push(etok);
@@ -1212,6 +1302,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                             } else {
                                 next = etok;
                             }
+                        }
+                        if hit_eos {
+                            break;
                         }
                     } else {
                         history.push(next);
@@ -1233,7 +1326,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             );
                 if spec_k > 0 && spec_windows > 0 {
                     let acc_pct = 100.0 * (spec_accepted as f64) / (spec_drafted.max(1) as f64);
-                    let tok_per_win = ((n_gen.saturating_sub(1)) as f64) / (spec_windows as f64);
+                    let tok_per_win =
+                        ((gen_ids.len().saturating_sub(1)) as f64) / (spec_windows as f64);
                     let ms_per_win = dec_ms / (spec_windows as f64);
                     let mode_tag = if gpu.has_dflash2() {
                         if let Some(tm) = tm_sweep {
@@ -2068,6 +2162,7 @@ impl ServingBackend for Qwen4GpuServingBackend {
             ));
         }
         gpu.set_forbid_thinking(thinking_off);
+        gpu.set_sampling(req.temperature, req.top_p, req.seed);
 
         let mut dec = QwenChannelDecoder::new(!thinking_off);
         let mut vis_cursor = 0usize;
@@ -2281,8 +2376,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             };
             let mut active_spec = 0usize;
             if spec_k > 0 {
-                let dp = drafter_path.as_deref().map(Path::new);
-                let loaded_df2 = gpu.load_dflash2(dp)?;
+                let force_mtp = drafter_path.as_deref().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("mtp") || s.eq_ignore_ascii_case("none")
+                });
+                let loaded_df2 = if force_mtp {
+                    false
+                } else {
+                    gpu.load_dflash2(drafter_path.as_deref().map(Path::new))?
+                };
                 let loaded_mtp = if !loaded_df2 { gpu.load_mtp()? } else { false };
                 if loaded_df2 || loaded_mtp {
                     active_spec = spec_k;
@@ -2438,6 +2539,9 @@ fn verify_prompt_vs_serve_parity() -> Result<(), String> {
         reasoning_budget_tokens: None,
         tool_choice: None,
         response_format: None,
+        temperature: 0.0,
+        top_p: 1.0,
+        seed: 42,
     };
     let solo = run_single_prompt(&req, |_, _| {});
     let slot_served = execute_generation_on_slot(&req, 53, |_, _| {});

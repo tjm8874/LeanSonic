@@ -717,6 +717,86 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
                 }
             }
 
+            // Verify Tensor Core `16x16` (`B = 10`, `Q8/Q6/Q4` -> `100% 0-ULP` == Solo!)
+            if fmt != Q4DenseFmt::Fp8 && (rows & 15) == 0 {
+                let d_y_vftc = DeviceBuf::alloc_zeroed(&ctx, 10 * rows * 4).unwrap();
+                let mut wm = bq.main.ptr;
+                let mut wa = bq.aux.as_ref().map_or(0, |b| b.ptr);
+                let mut ws = bq.scales_f16.ptr;
+                let mut xf_null: CUdeviceptr = 0;
+                let mut xq = d_xq.ptr;
+                let mut xs = d_xsc.ptr;
+                let mut yf = d_y_vftc.ptr;
+                let mut rv = rows as i32;
+                let mut cv = cols as i32;
+                let mut bv = 10i32;
+                let mut fv = kfmt;
+                let mut po = 0i32;
+                let mut a: [*mut c_void; 12] = [
+                    (&mut wm as *mut CUdeviceptr).cast(),
+                    (&mut wa as *mut CUdeviceptr).cast(),
+                    (&mut ws as *mut CUdeviceptr).cast(),
+                    (&mut xf_null as *mut CUdeviceptr).cast(),
+                    (&mut xq as *mut CUdeviceptr).cast(),
+                    (&mut xs as *mut CUdeviceptr).cast(),
+                    (&mut yf as *mut CUdeviceptr).cast(),
+                    (&mut rv as *mut i32).cast(),
+                    (&mut cv as *mut i32).cast(),
+                    (&mut bv as *mut i32).cast(),
+                    (&mut fv as *mut i32).cast(),
+                    (&mut po as *mut i32).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            fns.vf_bq_gemm_tc_m16,
+                            (rows / 8) as u32,
+                            1,
+                            1,
+                            128,
+                            1,
+                            1,
+                            0,
+                            ctx.compute_stream,
+                            a.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "vf_bq_gemm_tc_m16",
+                    )
+                    .unwrap();
+                }
+                ctx.sync_compute().unwrap();
+                let mut h_vftc = vec![0.0f32; 10 * rows];
+                let mut h_solo_chk = vec![0.0f32; 10 * rows];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuMemcpyDtoH_v2)(
+                            h_vftc.as_mut_ptr().cast(),
+                            d_y_vftc.ptr,
+                            10 * rows * 4,
+                        ),
+                        "DtoH vftc",
+                    )
+                    .unwrap();
+                    check_cu(
+                        (ctx.api.cuMemcpyDtoH_v2)(
+                            h_solo_chk.as_mut_ptr().cast(),
+                            d_y_solo.ptr,
+                            10 * rows * 4,
+                        ),
+                        "DtoH solo_chk",
+                    )
+                    .unwrap();
+                }
+                for i in 0..(10 * rows) {
+                    assert_eq!(
+                        h_solo_chk[i].to_bits(),
+                        h_vftc[i].to_bits(),
+                        "0-ULP mismatch Solo vs vf_bq_gemm_tc_m16 on {fmt:?} rows={rows} idx={i}"
+                    );
+                }
+            }
+
             // Prefill Tensor Core `128x64` (`M = 131`) & `128x128` (`M = 131`)
             for &(tc_fn, bn_tile, bm_tile, bx, dst_ptr) in &[
                 (
@@ -1022,10 +1102,10 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
                         fns.bq_hc_up_mix4_b8,
-                        256,
+                        512,
                         1,
                         1,
-                        256,
+                        128,
                         1,
                         1,
                         0,
@@ -1111,10 +1191,10 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
                         fns.bq_hc_up_mix4_b8,
-                        256,
+                        512,
                         1,
                         1,
-                        256,
+                        128,
                         1,
                         1,
                         0,
@@ -1487,5 +1567,281 @@ fn q4_gemv_bq_prequant_invariant_guards_short_prefill_tails() {
             assert!(check_gemv_bq_prequant_invariant(b, fmt, 0, 0x2000).is_err());
             assert!(check_gemv_bq_prequant_invariant(b, fmt, 0x1000, 0x2000).is_ok());
         }
+    }
+}
+
+#[test]
+fn q4_mtp_proxy_top1_prob_forbid_and_tiebreak_exact() {
+    let Ok(ctx) = CudaContextHandle::init(0) else {
+        return;
+    };
+    let Ok(fns) = Q4Kernels::compile(&ctx) else {
+        return;
+    };
+    let mut h_logits = vec![-12.0f32; Q4_VOCAB];
+    for (i, v) in h_logits.iter_mut().enumerate() {
+        *v = -8.0 - ((i % 31) as f32) * 0.25;
+    }
+    let think_id = crate::qwen_bpe::QWEN_TOK_THINK_OPEN as usize;
+    h_logits[think_id] = 14.5;
+    h_logits[17_777] = 11.25;
+    h_logits[188_888] = 11.25; // exact tie -> must choose 17,777!
+    h_logits[42_000] = 10.25;
+
+    let lg_bytes =
+        unsafe { core::slice::from_raw_parts(h_logits.as_ptr().cast::<u8>(), Q4_VOCAB * 4) };
+    let d_lg = DeviceBuf::from_host_bytes(&ctx, lg_bytes).expect("d_lg");
+    let h_out = PinnedHostBuf::alloc_zeroed(&ctx, 16).expect("h_out");
+
+    for &(forbid, exp_id) in &[(-1i32, think_id as i32), (think_id as i32, 17_777i32)] {
+        let mut lg = d_lg.ptr;
+        let mut fb = forbid;
+        let mut oid = h_out.dev_ptr;
+        let mut op = h_out.dev_ptr + 4;
+        let mut args: [*mut c_void; 4] = [
+            (&mut lg as *mut CUdeviceptr).cast(),
+            (&mut fb as *mut i32).cast(),
+            (&mut oid as *mut CUdeviceptr).cast(),
+            (&mut op as *mut CUdeviceptr).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.mtp_proxy_top1_prob,
+                    1,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "mtp_proxy_top1_prob",
+            )
+            .unwrap();
+        }
+        ctx.sync_compute().unwrap();
+        let (got_id, got_p) = unsafe {
+            (
+                core::ptr::read_volatile(h_out.host_ptr as *const i32),
+                core::ptr::read_volatile(h_out.host_ptr.add(4) as *const f32),
+            )
+        };
+        let max_v = h_logits[exp_id as usize] as f64;
+        let sum_exp: f64 = h_logits
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| forbid < 0 || idx != forbid as usize)
+            .map(|(_, &x)| ((x as f64) - max_v).exp())
+            .sum();
+        let exp_p = (1.0 / sum_exp) as f32;
+        assert_eq!(got_id, exp_id, "top1 mismatch for forbid={forbid}");
+        assert!(
+            (got_p - exp_p).abs() < 2e-3,
+            "prob mismatch for forbid={forbid}: got {got_p}, expected {exp_p}"
+        );
+    }
+}
+
+#[test]
+fn q4_vf_fp8_hc_16cta_split_inj_0ulp_batch_invariance() {
+    let Ok(ctx) = CudaContextHandle::init(0) else {
+        return;
+    };
+    let Ok(fns) = Q4Kernels::compile(&ctx) else {
+        return;
+    };
+    let mk_bf16 = |len: usize, seed: usize| -> Vec<u16> {
+        (0..len)
+            .map(|i| {
+                let v =
+                    (((i.wrapping_mul(37).wrapping_add(seed)) % 251) as f32 - 125.0) * 0.0078125;
+                (v.to_bits() >> 16) as u16
+            })
+            .collect()
+    };
+    let md_q = dense_quant::quantize_bf16_matrix(
+        &mk_bf16(Q4_HC_LOW * Q4_HC_D, 11),
+        Q4_HC_LOW,
+        Q4_HC_D,
+        dense_quant::Q4DenseFmt::Fp8,
+    )
+    .unwrap();
+    let mu_q = dense_quant::quantize_bf16_matrix(
+        &mk_bf16(Q4_HC_D * Q4_HC_LOW, 29),
+        Q4_HC_D,
+        Q4_HC_LOW,
+        dense_quant::Q4DenseFmt::Fp8,
+    )
+    .unwrap();
+    let md_gpu = dense_quant::BlockQuantGpu::from_host(&ctx, &md_q).unwrap();
+    let mu_gpu = dense_quant::BlockQuantGpu::from_host(&ctx, &mu_q).unwrap();
+    let inj_u16 = mk_bf16(4 * Q4_HC_D, 53);
+    let inj_bytes =
+        unsafe { core::slice::from_raw_parts(inj_u16.as_ptr().cast::<u8>(), 4 * Q4_HC_D * 2) };
+    let d_inj_w = DeviceBuf::from_host_bytes(&ctx, inj_bytes).unwrap();
+
+    const B_MAX: usize = 16;
+    let h_hn: Vec<f32> = (0..(B_MAX * Q4_HC_D))
+        .map(|i| (((i * 19 + 7) % 199) as f32 - 99.0) * 0.015625)
+        .collect();
+    let hn_bytes =
+        unsafe { core::slice::from_raw_parts(h_hn.as_ptr().cast::<u8>(), h_hn.len() * 4) };
+    let d_hn = DeviceBuf::from_host_bytes(&ctx, hn_bytes).unwrap();
+    let d_xq = DeviceBuf::alloc_zeroed(&ctx, B_MAX * Q4_HC_D).unwrap();
+    let d_xs = DeviceBuf::alloc_zeroed(&ctx, B_MAX * 64 * 4).unwrap();
+    let d_hl = DeviceBuf::alloc_zeroed(&ctx, 64 * (8 * Q4_HC_LOW + 16) * 4).unwrap();
+    let d_hi_16 = DeviceBuf::alloc_zeroed(&ctx, B_MAX * 4 * 4).unwrap();
+    let d_ox_16 = DeviceBuf::alloc_zeroed(&ctx, B_MAX * Q4_D * 4).unwrap();
+    let d_hi_1 = DeviceBuf::alloc_zeroed(&ctx, 16).unwrap();
+    let d_ox_1 = DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4).unwrap();
+
+    let run_pair = |hn_p: CUdeviceptr, hi_p: CUdeviceptr, ox_p: CUdeviceptr, b: i32| {
+        let mut xi = hn_p;
+        let mut xq = d_xq.ptr;
+        let mut xs = d_xs.ptr;
+        let mut cols = Q4_HC_D as i32;
+        let mut qa: [*mut c_void; 4] = [
+            (&mut xi as *mut CUdeviceptr).cast(),
+            (&mut xq as *mut CUdeviceptr).cast(),
+            (&mut xs as *mut CUdeviceptr).cast(),
+            (&mut cols as *mut i32).cast(),
+        ];
+        let mut wdm = md_gpu.main.ptr;
+        let mut wds = md_gpu.scales_f16.ptr;
+        let mut iw = d_inj_w.ptr;
+        let mut hl = d_hl.ptr;
+        let mut hi = hi_p;
+        let mut bb = b;
+        let mut ad: [*mut c_void; 9] = [
+            (&mut wdm as *mut CUdeviceptr).cast(),
+            (&mut wds as *mut CUdeviceptr).cast(),
+            (&mut iw as *mut CUdeviceptr).cast(),
+            (&mut xi as *mut CUdeviceptr).cast(),
+            (&mut xq as *mut CUdeviceptr).cast(),
+            (&mut xs as *mut CUdeviceptr).cast(),
+            (&mut hl as *mut CUdeviceptr).cast(),
+            (&mut hi as *mut CUdeviceptr).cast(),
+            (&mut bb as *mut i32).cast(),
+        ];
+        let mut wum = mu_gpu.main.ptr;
+        let mut wus = mu_gpu.scales_f16.ptr;
+        let mut ox = ox_p;
+        let mut au: [*mut c_void; 7] = [
+            (&mut wum as *mut CUdeviceptr).cast(),
+            (&mut wus as *mut CUdeviceptr).cast(),
+            (&mut hl as *mut CUdeviceptr).cast(),
+            (&mut xi as *mut CUdeviceptr).cast(),
+            (&mut ox as *mut CUdeviceptr).cast(),
+            (&mut hi as *mut CUdeviceptr).cast(),
+            (&mut bb as *mut i32).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.pf_fp8_quant_act,
+                    8,
+                    b as u32,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    qa.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "quant",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.vf_fp8_hc_down_inj_b8,
+                    272,
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    ad.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "down_inj",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.vf_fp8_hc_up_mix4_b8,
+                    (Q4_D / 8) as u32,
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    au.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "up_mix4",
+            )
+            .unwrap();
+        }
+    };
+
+    run_pair(d_hn.ptr, d_hi_16.ptr, d_ox_16.ptr, B_MAX as i32);
+    ctx.sync_compute().unwrap();
+    let mut hi_b16 = vec![0u32; B_MAX * 4];
+    let mut ox_b16 = vec![0u32; B_MAX * Q4_D];
+    unsafe {
+        check_cu(
+            (ctx.api.cuMemcpyDtoH_v2)(hi_b16.as_mut_ptr().cast(), d_hi_16.ptr, B_MAX * 16),
+            "DtoH hi16",
+        )
+        .unwrap();
+        check_cu(
+            (ctx.api.cuMemcpyDtoH_v2)(ox_b16.as_mut_ptr().cast(), d_ox_16.ptr, B_MAX * Q4_D * 4),
+            "DtoH ox16",
+        )
+        .unwrap();
+    }
+
+    for row in [0usize, 7, 15] {
+        run_pair(
+            d_hn.ptr + (row * Q4_HC_D * 4) as u64,
+            d_hi_1.ptr,
+            d_ox_1.ptr,
+            1,
+        );
+        ctx.sync_compute().unwrap();
+        let mut hi_1 = [0u32; 4];
+        let mut ox_1 = vec![0u32; Q4_D];
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(hi_1.as_mut_ptr().cast(), d_hi_1.ptr, 16),
+                "DtoH hi1",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(ox_1.as_mut_ptr().cast(), d_ox_1.ptr, Q4_D * 4),
+                "DtoH ox1",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            &hi_b16[row * 4..(row + 1) * 4],
+            &hi_1,
+            "0-ULP inj mismatch at row {row}"
+        );
+        assert_eq!(
+            &ox_b16[row * Q4_D..(row + 1) * Q4_D],
+            &ox_1[..],
+            "0-ULP out_x mismatch at row {row}"
+        );
     }
 }

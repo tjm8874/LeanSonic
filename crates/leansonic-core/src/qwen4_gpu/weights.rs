@@ -176,9 +176,14 @@ impl Qwen4GpuEngine {
         // Auto-enable Q8 dense weights (`-2.14 GiB` VRAM, 2x faster INT8 dp4a/TC dense!) on 16 GB GPUs
         // AND for the `3.0 bpw` FLIST tier (`11.6 GiB` MoE + `2.35 GiB` Q8 dense = `13.95 GiB` base VRAM).
         let (_, total_vram_start) = ctx.mem_info()?;
+        let auto_profile = if is_nvfp4 {
+            Q4DenseQuantProfile::preset_b_q8()
+        } else {
+            DEFAULT_AUTO_DENSE_PROFILE
+        };
         let dense_quant_profile = match force_q8_dense {
             Some(_) => Q4DenseQuantProfile::bf16(),
-            None => resolve_dense_quant_profile(DEFAULT_AUTO_DENSE_PROFILE)?,
+            None => resolve_dense_quant_profile(auto_profile)?,
         };
         let use_q8_dense = force_q8_dense.unwrap_or(
             is_flist && (is_flist_3bpw || total_vram_start <= 20 * (1024 * 1024 * 1024)),
@@ -188,11 +193,13 @@ impl Qwen4GpuEngine {
             load_or_build_quant_cache(dir, &sharded, dense_quant_profile, Q4_LAYERS)?;
         let quant_secs = t_quant.elapsed().as_secs_f64();
 
-        // Place embed_tokens (~970 MiB) in HostPinned to preserve VRAM for KV & MoE.
+        // Place embed_tokens (~970 MiB) in VRAM on >= 30 GiB GPUs (cutting Host RSS by -0.95 GiB
+        // and removing PCIe latency on embed_hc4 / MTP / DFlash2), or HostPinned on <= 24 GiB GPUs.
         let embed_tv = sharded
             .get("model.language_model.embed_tokens.weight")
             .ok_or("missing embed_tokens.weight")?;
-        let embed_tokens = load_tier_buf(&ctx, embed_tv.data, false)?;
+        let embed_in_vram = total_vram_start >= 30 * (1024 * 1024 * 1024);
+        let embed_tokens = load_tier_buf(&ctx, embed_tv.data, embed_in_vram)?;
 
         let final_hc = load_hc(
             &ctx,
@@ -812,7 +819,7 @@ impl Qwen4GpuEngine {
         Ok(Self {
             d_hc: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
             d_hc_norm: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
-            d_hc_low: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_LOW * 4)?,
+            d_hc_low: DeviceBuf::alloc_zeroed(&ctx, (8 * Q4_HC_LOW + 64) * 4)?,
             d_hc_inj: DeviceBuf::alloc_zeroed(&ctx, 4 * 4)?,
             d_x: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
             d_branch: DeviceBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
@@ -838,6 +845,10 @@ impl Qwen4GpuEngine {
             d_top8_ids: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 4)?,
             d_top8_w: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 4)?,
             d_moe_mid: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * Q4_MOE_FF * 4)?,
+            d_solo_exp_offsets: DeviceBuf::alloc_zeroed(&ctx, 8192 * 4)?,
+            d_solo_exp_tok: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 4)?,
+            d_solo_exp_slot: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 4)?,
+            d_solo_moe_down_out: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * Q4_D * 4)?,
             d_flist_xq: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 512 * 4)?,
             d_flist_xsc: DeviceBuf::alloc_zeroed(&ctx, Q4_TOP_K * 16 * 4)?,
             d_sh_g: DeviceBuf::alloc_zeroed(&ctx, Q4_MOE_FF * 4)?,
@@ -854,14 +865,15 @@ impl Qwen4GpuEngine {
             d_step_meta: DeviceBuf::alloc_zeroed(&ctx, 8)?,
             h_ple_emb: PinnedHostBuf::alloc_zeroed(&ctx, Q4_D * 4)?,
             h_step_meta,
-            decode_graph_logits: None,
-            decode_graph_nologits: None,
+            decode_graph_logits: [None, None],
+            decode_graph_nologits: [None, None],
             graph_capture_failed: false,
             pf_scratch,
             extra_slots: Vec::new(),
             active_slot: 0,
             d_logits_c4: None,
             d_argmax_c4: None,
+            ms_decode_scratch: None,
             model_dir: dir.to_path_buf(),
             mtp: None,
             dflash2: None,
@@ -870,6 +882,20 @@ impl Qwen4GpuEngine {
             allow_bitset_active: false,
             use_mxf4_moe_prefill: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)
                 && std::env::var("LEANSONIC_Q4_NVFP4_PREFILL").ok().as_deref() != Some("bf16"),
+            use_mxf4_moe_decode: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)
+                && std::env::var("LEANSONIC_Q4_TC_MOE")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            ssm_parity: 0,
+            decode_sparse_active: false,
+            verify_sparse_active: false,
+            sampling_temp: 0.0,
+            sampling_top_p: 1.0,
+            sampling_seed: 42,
+            d_sample_part: DeviceBuf::alloc_zeroed(&ctx, 16 * 64 * 16)?,
+            h_sample_out: PinnedHostBuf::alloc_zeroed(&ctx, 16 * 65 * 8)?,
+            last_mtp_q_pmfs: Vec::new(),
+            has_multilingual_tok: core::cell::Cell::new(false),
             ctx,
             fns,
             sharded,

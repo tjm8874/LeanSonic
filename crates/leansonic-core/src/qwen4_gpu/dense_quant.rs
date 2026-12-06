@@ -146,6 +146,17 @@ impl Q4DenseQuantProfile {
         }
     }
 
+    /// Preset B-Q8 (`Q6` GDN + QSA, `Q8` Shared + `Q8` HC: identical `1.563 GB/tok` to Preset B, 7-bit mantissa HC + INT8 Tensor Core Verify/Prefill!).
+    pub const fn preset_b_q8() -> Self {
+        Self {
+            gdn_in: Q4DenseFmt::Q6,
+            gdn_out: Q4DenseFmt::Q6,
+            qsa: Q4DenseFmt::Q6,
+            shared: Q4DenseFmt::Q8,
+            hc: Q4DenseFmt::Q8,
+        }
+    }
+
     /// Preset C (`Q6` GDN, `Q4` QSA + Shared, `FP8` HC: `3.62 -> 1.38 GB/tok`, `-61.9%`, aggressive bandwidth Pareto).
     pub const fn preset_c() -> Self {
         Self {
@@ -192,6 +203,8 @@ impl Q4DenseQuantProfile {
             "PresetA-FP8".to_string()
         } else if self == Self::preset_b() {
             "PresetB-Q6Q8FP8".to_string()
+        } else if self == Self::preset_b_q8() {
+            "PresetB-Q6Q8".to_string()
         } else if self == Self::preset_c() {
             "PresetC-Q6Q4FP8".to_string()
         } else if self == Self::preset_c_max() {
@@ -241,6 +254,7 @@ impl Q4DenseQuantProfile {
             "a" | "preset-a" | "preset_a" | "q8" => return Ok(Self::preset_a_q8()),
             "a-fp8" | "preset-a-fp8" | "preset_a_fp8" | "fp8" => return Ok(Self::preset_a_fp8()),
             "b" | "preset-b" | "preset_b" | "q6" => return Ok(Self::preset_b()),
+            "b-q8" | "preset-b-q8" | "preset_b_q8" => return Ok(Self::preset_b_q8()),
             "c" | "preset-c" | "preset_c" | "q4" => return Ok(Self::preset_c()),
             "c-max" | "preset-c-max" | "preset_c_max" => return Ok(Self::preset_c_max()),
             "c-q8gdn" | "preset-c-q8gdn" => {
