@@ -22,7 +22,7 @@ LeanSonic（main = `f34a08e` 以降）を、Inkling-2-Mini で次の 3 点を同
 ## Intake Summary
 
 - Input shape: `existing_plan`（Issue #5・#6・#8〜#15、PR #9 が既にある）
-- Audience: リポジトリのオーナー（Toyo）と、実装に参加する 3 AI（Gemini・Codex・Claude）
+- Audience: リポジトリのオーナーと、実装に参加する 3 AI（Gemini・Codex・Claude）
 - Authority: `approved`。tjm8874/LeanSonic での Issue・PR・コメント作成は承認済み。main へのマージは Gate 0〜5 を通った PR だけ
 - Proof type: `metric`（＋ KLD・needle の `test`）
 - Completion proof: 目標表の全セルについて、ABBA N≥5 の JSON（commit・GPU UUID・driver・電力上限・入力 token ID 込み）と、KLD / needle のレポートが `docs/benchmarks/` にあり、すべての PR がマージ済みで、Release v0.3.0 にバイナリが添付されていること
