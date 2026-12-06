@@ -54,7 +54,7 @@ jobs:
           PY
 
       - name: Upload sanitized task manifest for isolated Coding Agent
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sanitized-opt-task-${{ github.event.issue.number }}
           path: sanitized_task.json
@@ -67,7 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository at target release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.release_tag || github.ref_name }}
 
