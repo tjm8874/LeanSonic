@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -36,7 +36,7 @@ jobs:
           fi
 
       - name: Cache Lean 4 elan toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v7
         with:
           path: ~/.elan
           key: elan-${{ runner.os }}-${{ hashFiles('spec/lean-toolchain') }}
