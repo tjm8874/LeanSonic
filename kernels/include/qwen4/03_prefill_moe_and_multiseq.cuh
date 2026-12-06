@@ -1,12 +1,24 @@
-// P9. Batched 256-Expert Top-8 Router. Grid: `(B, 1)`, Block: `256`.
+// P9. Batched 256-Expert Top-8 Router (+ optional fused `x_f32 [B, 2048] -> INT8` quantizer, `-40` launches/win!).
+// Grid: `(B, 1)`, Block: `256`.
 extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_router_top8(
-    const float* __restrict__ logits,      // [B, 256]
+    const float* logits,                   // [B, 256]
     int* __restrict__ top8_ids,            // [B, 8]
-    float* __restrict__ top8_weights) {    // [B, 8]
+    float* __restrict__ top8_weights,      // [B, 8]
+    const float* x_f32_opt,                // Optional [B, 2048]
+    int32_t* __restrict__ xq_out_opt,      // Optional [B, 512]
+    float* __restrict__ xsc_out_opt) {     // Optional [B, 16]
+    q4_pdl_wait();
     const int t = blockIdx.x;
     const int e = threadIdx.x;
     const int warp = e >> 5;
     const int lane = e & 31;
+    if (x_f32_opt != nullptr && xq_out_opt != nullptr && xsc_out_opt != nullptr) {
+        const float* xr = x_f32_opt + static_cast<size_t>(t) * kQ4D;
+        int32_t* dq = xq_out_opt + static_cast<size_t>(t) * (kQ4D >> 2);
+        float* ds = xsc_out_opt + static_cast<size_t>(t) * 16u;
+        q4_quant_x128_warp_i8(xr, warp * 2 + 0, lane, dq, ds);
+        q4_quant_x128_warp_i8(xr, warp * 2 + 1, lane, dq, ds);
+    }
     const float v = logits[static_cast<size_t>(t) * 256 + e];
 
     __shared__ float s_wm[8], s_ws[8], s_bv[8], s_topw[kQ4TopK];
@@ -61,6 +73,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_router_top8(
         const float inv = (wsum > 0.0f) ? ptx_rcp_nr(wsum) : 1.0f;
         top8_weights[t * kQ4TopK + e] = s_topw[e] * inv;
     }
+    q4_pdl_trigger();
 }
 
 // P10. 128-bit Vectorized Batched Shared SwiGLU (`[B, 512]`, + optional fused BF16 / Block-128 Quantized output). Grid: `(1, B)`, Block: `128`.
@@ -129,7 +142,7 @@ extern "C" __global__ void q4_pf_branch_init_shared(
 //   - `exp_offsets[258 .. 258 + total_tiles]`: `(exp << 16) | mt` for every non-empty 64-token tile!
 // Grid: `(1, 1)`, Block: `256` (1 thread per expert `e in 0..255`). Eliminates hot-expert straggler tails!
 extern "C" __global__ void q4_pf_moe_group_sort(
-    const int* __restrict__ top8_ids,      // [B * 8]
+    const int* top8_ids,                   // [B * 8]
     int* __restrict__ exp_offsets,         // [258 + max_tiles]
     int* __restrict__ exp_tok_idx,         // [B * 8]
     int* __restrict__ exp_slot_idx,        // [B * 8]
@@ -141,6 +154,7 @@ extern "C" __global__ void q4_pf_moe_group_sort(
 
     s_cnt[tid] = 0;
     __syncthreads();
+    q4_pdl_wait();
 
     for (int i = tid; i < total_pairs; i += 256) {
         const int e = top8_ids[i];
@@ -232,6 +246,36 @@ extern "C" __global__ void q4_pf_moe_group_sort(
         exp_offsets[1283 + uexcl + u] = (tid << 16) | (u * 2);
     }
 
+    // 2c. Build `BN_tok = 8` work queue at `exp_offsets[2307..]` when `total_pairs <= 2048` (`B <= 256` Solo/Verify/MultiSeq)!
+    if (total_pairs <= 2048) {
+        __syncthreads();
+        const int nt8 = (val + 7) >> 3;
+        int u8_scan = nt8;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xFFFFFFFFu, u8_scan, off);
+            if (lane >= off) u8_scan += up;
+        }
+        if (lane == 31) s_warp_tot[warp] = u8_scan;
+        __syncthreads();
+        if (warp == 0) {
+            int wt = (lane < 8) ? s_warp_tot[lane] : 0;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int up = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                if (lane >= off) wt += up;
+            }
+            if (lane < 8) s_warp_tot[lane] = wt;
+        }
+        __syncthreads();
+        const int u8_base = (warp > 0) ? s_warp_tot[warp - 1] : 0;
+        const int u8_excl = u8_base + u8_scan - nt8;
+        if (tid == 255) exp_offsets[2307] = u8_base + u8_scan;
+        for (int u = 0; u < nt8; ++u) {
+            exp_offsets[2308 + u8_excl + u] = (tid << 16) | u;
+        }
+    }
+
     for (int i = tid; i < total_pairs; i += 256) {
         const int e = top8_ids[i];
         if (e >= 0 && e < 256) {
@@ -240,6 +284,7 @@ extern "C" __global__ void q4_pf_moe_group_sort(
             exp_slot_idx[pos] = i & 7;
         }
     }
+    q4_pdl_trigger();
 }
 
 // P12.0b. Per-row Block-128 FP8 E4M3 Activation Quantizer (`[M, cols] -> x_fp8 [M, cols], x_sc [M, cols/128]`).
@@ -1451,7 +1496,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_bf16_gemv_small_c4(
 extern "C" __global__ void __launch_bounds__(256, 4) q4_bf16_gemv_small_pair(
     const uint16_t* __restrict__ wa_bf16,
     const uint16_t* __restrict__ wb_bf16,
-    const float* __restrict__ x,
+    const float* x,
     float* __restrict__ ya,
     float* __restrict__ yb,
     int rows_a,
@@ -1459,10 +1504,14 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_bf16_gemv_small_pair(
     int cols,
     int post_op_a,
     int post_op_b) {
+    q4_pdl_wait();
     const int idx = blockIdx.x;
     const bool is_b = (idx >= rows_a);
     const int r = is_b ? (idx - rows_a) : idx;
-    if (is_b ? (r >= rows_b) : (r >= rows_a)) return;
+    if (is_b ? (r >= rows_b) : (r >= rows_a)) {
+        q4_pdl_trigger();
+        return;
+    }
     const uint16_t* w_bf16 = is_b ? wb_bf16 : wa_bf16;
     float* y = is_b ? yb : ya;
     const int post_op = is_b ? post_op_b : post_op_a;
@@ -1497,6 +1546,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_bf16_gemv_small_pair(
         else if (post_op == 2) tot = sigmoid_f32(tot);
         y[r] = tot;
     }
+    q4_pdl_trigger();
 }
 
 // F2. Fused Shared-Expert Gate+Up+SwiGLU BF16 GEMV (0-ULP == 2x q4_bf16_gemv_small + shared_swiglu!).
@@ -1552,13 +1602,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_shared_gate_up_swiglu(
 // Stages 16 tokens of `(q, k, decay, beta)` in SMEM (`16.2 KiB`) across the 8 warps so `q/k` global loads
 // and `softplus/__expf/sigmoid` are executed ONCE per CTA instead of 8x!
 extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
-    const float* __restrict__ qkv_norm,    // [B, 8192] (post conv+silu+L2norm)
-    const float* __restrict__ a_raw,       // [B, 32]
-    const float* __restrict__ b_raw,       // [B, 32]
+    const float* qkv_norm,                 // [B, 8192] (post conv+silu+L2norm)
+    const float* a_raw,                    // [B, 32]
+    const float* b_raw,                    // [B, 32]
     const uint16_t* __restrict__ a_log,    // [32]
     const uint16_t* __restrict__ dt_bias,  // [32]
-    const float* __restrict__ ssm_in,      // [32, 128, 128] optional snapshot source (nullptr -> ssm_state)
-    float* __restrict__ ssm_state,         // [32, 128, 128]
+    const float* ssm_in,                   // [32, 128, 128] optional snapshot source (nullptr -> ssm_state)
+    float* ssm_state,                      // [32, 128, 128]
     float* __restrict__ raw_out,           // [B, 4096] or nullptr during rollback
     int B) {
     const int hv = blockIdx.x >> 4;        // 0..31
@@ -1575,6 +1625,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
 
     const float al = ptx_exp(bf16_to_f32(a_log[hv]));
     const float db = bf16_to_f32(dt_bias[hv]);
+    q4_pdl_wait();
 
     __shared__ float4 s_q[16][32];
     __shared__ float4 s_k[16][32];
@@ -1631,5 +1682,6 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
         __syncthreads();
     }
     reinterpret_cast<float4*>(S_dst)[lane] = s;
+    q4_pdl_trigger();
 }
 

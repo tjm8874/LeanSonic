@@ -220,6 +220,160 @@ impl Q4CertHeadGpu {
         }))
     }
 
+    pub fn d_hat_d_ptr(&self) -> CUdeviceptr {
+        self.d_hat_d.ptr
+    }
+
+    #[allow(dead_code)]
+    pub fn d_proxy_best_ptr(&self) -> CUdeviceptr {
+        self.d_proxy_best.ptr
+    }
+
+    /// Runs ONLY Stage 0 (`prep_act`) + Stage 1 (`mxf4nvf4.m16n8k64` Tensor Core `proxy_scan`),
+    /// materializing `[m_rows, 248320]` FP32 proxy logits into `self.d_hat_d` in `~0.24 ms` (`m=7`)
+    /// or `~0.07 ms` (`m=1`) with `0 B` extra draft-head VRAM (`Issue #524`).
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    #[allow(dead_code)]
+    pub fn enqueue_proxy_logits(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        x_ptr: CUdeviceptr,
+        m_rows: usize,
+        forbid_id: i32,
+    ) -> Result<(), String> {
+        self.enqueue_proxy_logits_grid(
+            ctx,
+            stream,
+            pdl,
+            x_ptr,
+            m_rows,
+            forbid_id,
+            ((Q4_VOCAB / 16) / 8) as u32,
+        )
+    }
+
+    /// Shortlist `100,352` `cl100k` base BPE rows (`784` CTAs) + `384` tail special rows (`3` CTAs = `247,936..248,319`),
+    /// covering 100% of Qwen4's English/ASCII/code vocabulary with `0 B` extra VRAM (`#524`).
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    #[allow(dead_code)]
+    pub fn enqueue_proxy_logits_shortlist(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        x_ptr: CUdeviceptr,
+        m_rows: usize,
+        forbid_id: i32,
+    ) -> Result<(), String> {
+        self.enqueue_proxy_logits_grid(ctx, stream, pdl, x_ptr, m_rows, forbid_id, 784 + 3)
+    }
+
+    /// Configurable shortlist (`32 => 32,768 + 384 = 259` CTAs, `64 => 65,536 + 384 = 515` CTAs,
+    /// `100 => 100,352 + 384 = 787` CTAs) for sub-`35 us` single-token MTP drafting (`#524`).
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub fn enqueue_proxy_logits_shortlist_k(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        x_ptr: CUdeviceptr,
+        m_rows: usize,
+        forbid_id: i32,
+        shortlist_k: usize,
+    ) -> Result<(), String> {
+        let head_ctas: u32 = match shortlist_k {
+            32 => 256,
+            48 => 384,
+            64 => 512,
+            _ => 784,
+        };
+        self.enqueue_proxy_logits_grid(ctx, stream, pdl, x_ptr, m_rows, forbid_id, head_ctas + 3)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    fn enqueue_proxy_logits_grid(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        mut x_ptr: CUdeviceptr,
+        m_rows: usize,
+        mut forbid_id: i32,
+        scan_grid_x: u32,
+    ) -> Result<(), String> {
+        if m_rows == 0 || m_rows > Q4_CH_MAX_M {
+            return Err(format!(
+                "Q4CertHeadGpu::enqueue_proxy_logits: invalid m_rows={m_rows} (max {Q4_CH_MAX_M})"
+            ));
+        }
+        let m_u32 = m_rows as u32;
+        let mut m_i32 = m_rows as i32;
+        let mut fault_mode: i32 = 0;
+
+        let mut ics_p = self.d_inv_chan_scale.ptr;
+        let mut xc_p = self.d_x_codes.ptr;
+        let mut xsc_p = self.d_x_sc.ptr;
+        let mut xgs_p = self.d_x_gs.ptr;
+        let mut nd_p = self.d_nu_delta.ptr;
+        let mut pb_p = self.d_proxy_best.ptr;
+        let mut scnt_p = self.d_suspect_count.ptr;
+        let mut ret_p = self.d_retired_ctas.ptr;
+
+        let mut a0: [*mut c_void; 11] = [
+            (&mut x_ptr as *mut CUdeviceptr).cast(),
+            (&mut ics_p as *mut CUdeviceptr).cast(),
+            (&mut xc_p as *mut CUdeviceptr).cast(),
+            (&mut xsc_p as *mut CUdeviceptr).cast(),
+            (&mut xgs_p as *mut CUdeviceptr).cast(),
+            (&mut nd_p as *mut CUdeviceptr).cast(),
+            (&mut pb_p as *mut CUdeviceptr).cast(),
+            (&mut scnt_p as *mut CUdeviceptr).cast(),
+            (&mut ret_p as *mut CUdeviceptr).cast(),
+            (&mut m_i32 as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.prep_act,
+            (m_u32, 1),
+            256,
+            &mut a0,
+            "q4_cert_head_prep_act_nvfp4",
+        )?;
+
+        let mut pw_p = self.d_proxy_w.ptr;
+        let mut psc_p = self.d_proxy_sc.ptr;
+        let mut rs_p = self.d_row_scale.ptr;
+        let mut hd_p = self.d_hat_d.ptr;
+        let mut a1: [*mut c_void; 11] = [
+            (&mut pw_p as *mut CUdeviceptr).cast(),
+            (&mut psc_p as *mut CUdeviceptr).cast(),
+            (&mut rs_p as *mut CUdeviceptr).cast(),
+            (&mut xc_p as *mut CUdeviceptr).cast(),
+            (&mut xsc_p as *mut CUdeviceptr).cast(),
+            (&mut xgs_p as *mut CUdeviceptr).cast(),
+            (&mut hd_p as *mut CUdeviceptr).cast(),
+            (&mut pb_p as *mut CUdeviceptr).cast(),
+            (&mut m_i32 as *mut i32).cast(),
+            (&mut forbid_id as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.proxy_scan,
+            (scan_grid_x, 1),
+            256,
+            &mut a1,
+            "q4_cert_head_proxy_scan_mxf4",
+        )
+    }
+
     #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
     pub fn enqueue_greedy(
         &self,

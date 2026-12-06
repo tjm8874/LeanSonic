@@ -491,6 +491,9 @@ pub struct GenerationRequest {
     pub reasoning_budget_tokens: Option<usize>,
     pub tool_choice: Option<ToolChoice>,
     pub response_format: Option<crate::grammar::ResponseFormat>,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: u64,
 }
 
 impl GenerationRequest {
@@ -915,6 +918,32 @@ pub fn extract_json_usize(body: &str, key: &str) -> Option<usize> {
     }
 }
 
+pub fn extract_json_u64(body: &str, key: &str) -> Option<u64> {
+    let val_pos = find_json_key_value_start(body, key)?;
+    let digits: String = body[val_pos..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+pub fn extract_json_f32(body: &str, key: &str) -> Option<f32> {
+    let val_pos = find_json_key_value_start(body, key)?;
+    let tok: String = body[val_pos..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .collect();
+    if tok.is_empty() {
+        None
+    } else {
+        tok.parse().ok()
+    }
+}
+
 pub fn extract_json_bool(body: &str, key: &str) -> Option<bool> {
     let val_pos = find_json_key_value_start(body, key)?;
     let rest = &body[val_pos..];
@@ -1052,6 +1081,10 @@ pub fn parse_openai_generation_request(
         None
     };
 
+    let temperature = extract_json_f32(body, "temperature").unwrap_or(0.0);
+    let top_p = extract_json_f32(body, "top_p").unwrap_or(1.0);
+    let seed = extract_json_u64(body, "seed").unwrap_or(42);
+
     if let Some(raw_prompt) = extract_json_string(body, "prompt") {
         return Ok(GenerationRequest {
             model,
@@ -1065,6 +1098,9 @@ pub fn parse_openai_generation_request(
             reasoning_budget_tokens,
             tool_choice,
             response_format,
+            temperature,
+            top_p,
+            seed,
         });
     }
 
@@ -1117,6 +1153,9 @@ pub fn parse_openai_generation_request(
         reasoning_budget_tokens,
         tool_choice,
         response_format,
+        temperature,
+        top_p,
+        seed,
     })
 }
 

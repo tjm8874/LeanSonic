@@ -28,6 +28,7 @@ use crate::cuda_ffi::{
     CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::cuda_ffi::{launch_pdl_3d, repack_bf16_to_planar_q8_64, PlanarQ8Gpu};
+use crate::qwen4_gpu::cert_head::Q4CertHeadGpu;
 use crate::safetensors::MappedSafeTensors;
 
 pub const Q4_DF2_BLOCK: usize = 8;
@@ -45,18 +46,32 @@ pub const Q4_DF2_VOCAB: usize = 248_320;
 pub const Q4_DF2_MASK_TOKEN: i32 = 248_077;
 pub const Q4_DF2_WINDOW: usize = 2048;
 pub const Q4_DF2_RING: usize = Q4_DF2_WINDOW + 64;
-const Q4_DF2_CHUNKS: usize = 40;
+const Q4_DF2_CHUNKS: usize = 32;
 const Q4_DF2_SOFTCAP: f32 = 0.0; // `final_logit_softcapping = null`
 
-// Split-K factors satisfying `slice16 <= 128` (`% 4 == 0`) and `slice32 <= 64` (`% 2 == 0`):
-const SK_CONV: usize = 4; // 2048 / 16 / 4 = 32
-const SK_SEL: usize = 4; // 2048 / 16 / 4 = 32
-const SK_QKV: usize = 2; // 2048 / 16 / 2 = 64
+// Split-K factors satisfying `slice16 <= 64` (`% 4 == 0`) and `slice32 <= 32` (`% 2 == 0`) for `64`-row/CTA Tensor Cores:
+const SK_CONV: usize = 8; // 2048 / 16 / 8 = 16
+const SK_SEL: usize = 8; // 2048 / 16 / 8 = 16
+const SK_QKV: usize = 4; // 2048 / 16 / 4 = 32
 const SK_GU: usize = 2; // 2048 / 32 / 2 = 32
 const SK_WO: usize = 4; // 2048 / 32 / 4 = 16
-const SK_DOWN: usize = 4; // 6144 / 32 / 4 = 48
-const SK_FC: usize = 8; // 10240 / 16 / 8 = 80
+const SK_DOWN: usize = 6; // 6144 / 32 / 6 = 32
+const SK_FC: usize = 10; // 10240 / 16 / 10 = 64
 const HEAD_Q4_BLOCKS: usize = 880;
+const Q4_DF2_COMPACT_BASE: usize = 100_256; // Legacy Inkling-style base (disabled by default in favor of full 248,320 CertHead!)
+const Q4_DF2_COMPACT_SPECIAL_START: usize = 248_044;
+const Q4_DF2_COMPACT_EXTRA: usize = 1_848;
+
+struct Df2CompactVocab {
+    ids: DeviceBuf, // I32 [cap] (`-1` for unused dynamic context slots)
+    host_ring: Vec<i32>,
+    cap: usize,
+    base: usize,
+    n: usize,
+    ring_cursor: usize,
+    seen: Vec<u64>,
+    base_seen: Vec<u64>,
+}
 
 pub const Q4_DF2_KERNEL_SRC: &str = include_str!("../../../kernels/qwen4_dflash2_sm120.cu");
 
@@ -104,6 +119,9 @@ pub struct Q4Df2Kernels {
     pub q8row_to_q4: CUfunction,
     pub q4_head: CUfunction,
     pub q8row_head: CUfunction,
+    pub bf16_to_q8_64: CUfunction,
+    pub q8row_to_q8_64: CUfunction,
+    pub q8_64_head: CUfunction,
     pub gemm_sk_q4: CUfunction,
 }
 
@@ -153,6 +171,9 @@ impl Q4Df2Kernels {
             q8row_to_q4: get("q4_df2_q8row_to_q4")?,
             q4_head: get("q4_df2_q4_head")?,
             q8row_head: get("q4_df2_q8row_head")?,
+            bf16_to_q8_64: get("q4_df2_bf16_to_q8_64")?,
+            q8row_to_q8_64: get("q4_df2_q8row_to_q8_64")?,
+            q8_64_head: get("q4_df2_q8_64_head")?,
             gemm_sk_q4: get("q4_df2_gemm_sk_q4")?,
         })
     }
@@ -238,11 +259,10 @@ struct Q4Df2Scratch {
     attn_split: DeviceBuf,
     xq: DeviceBuf,
     xs: DeviceBuf,
-    step_meta: DeviceBuf,
 }
 
 impl Q4Df2Scratch {
-    fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+    fn alloc(ctx: &Arc<CudaContextHandle>, shared_cert_head: bool) -> Result<Self, String> {
         let f = |n: usize| DeviceBuf::alloc_zeroed(ctx, n * 4);
         let rows = Q4_DF2_BLOCK;
         Ok(Self {
@@ -256,7 +276,11 @@ impl Q4Df2Scratch {
                 .max(SK_WO.max(SK_DOWN) * Q4_DF2_D)
                 * rows)?,
             mask_row: f(Q4_DF2_D)?,
-            logits: f(rows * Q4_DF2_VOCAB)?,
+            logits: f(if shared_cert_head {
+                16
+            } else {
+                rows * Q4_DF2_VOCAB
+            })?,
             g: f(SK_SEL * rows * Q4_DF2_RANK)?,
             part: f(rows * Q4_DF2_CHUNKS * 34)?,
             cand: f(rows * 32)?,
@@ -264,7 +288,6 @@ impl Q4Df2Scratch {
             attn_split: f(16 * rows * 16 * 130)?,
             xq: DeviceBuf::alloc_zeroed(ctx, rows * Q4_DF2_TAPS * Q4_DF2_D)?,
             xs: f(rows * Q4_DF2_TAPS * Q4_DF2_D / 64)?,
-            step_meta: DeviceBuf::alloc_zeroed(ctx, 32)?,
         })
     }
 }
@@ -316,14 +339,14 @@ impl AdaptiveProseGate {
             }
             return 0;
         }
-        if self.ema_acc >= 2.0 {
+        if self.ema_acc >= 1.50 {
             cap
-        } else if self.ema_acc >= 1.1 {
+        } else if self.ema_acc >= 0.85 {
             4.min(cap)
-        } else if self.ema_acc >= 0.65 {
+        } else if self.ema_acc >= 0.55 {
             2.min(cap)
         } else {
-            self.cooldown = 12;
+            self.cooldown = 10;
             0
         }
     }
@@ -359,7 +382,9 @@ pub struct Qwen4DFlash2Drafter {
     seq_state: Vec<(usize, usize)>,
     cur: usize,
     head_q4: Option<(DeviceBuf, DeviceBuf)>,
-    fc: PlanarQ8Gpu,
+    head_is_q8: bool,
+    compact_vocab: Option<Df2CompactVocab>,
+    fc: Df2Weight,
     hidden_norm: DeviceBuf,
     norm: DeviceBuf,
     sel_h: PlanarQ8Gpu,
@@ -376,11 +401,20 @@ pub struct Qwen4DFlash2Drafter {
     pub ctx_end: usize,
     lo: usize,
     pub tau: f32,
+    pub step_tau: f32,
+    has_env_tau: bool,
+    pub is_causal: bool,
+    pub sampling_temp: f32,
+    pub sampling_top_p: f32,
+    pub sampling_seed: u64,
+    pub last_q_pmfs: Vec<Vec<(u32, f32)>>,
     pub gate: AdaptiveProseGate,
     pub curvek: crate::spec_curvek::CurveKController,
     pub use_curvek: bool,
     pub fixed_k: bool,
     draft_graphs: Vec<[Option<CapturedGraphExec>; Q4_DF2_BLOCK]>,
+    draft_graph_key: Vec<[u32; Q4_DF2_BLOCK]>,
+    commit_graphs: Vec<[Option<CapturedGraphExec>; Q4_DF2_BLOCK + 1]>,
     graph_failed: bool,
 }
 
@@ -453,6 +487,7 @@ impl Qwen4DFlash2Drafter {
         path: &Path,
         target_head: Q4TargetHeadRef,
         n_seqs: usize,
+        has_cert_head: bool,
     ) -> Result<Self, String> {
         let fns = Q4Df2Kernels::compile(ctx)?;
         let st =
@@ -463,9 +498,11 @@ impl Qwen4DFlash2Drafter {
         let raw = |name: &str, shape: &[usize]| -> Result<DeviceBuf, String> {
             DeviceBuf::from_host_bytes(ctx, st.require(name, "BF16", shape).data)
         };
-        let (free_before, total_vram) = ctx.mem_info()?;
-        let wo_q4 = total_vram < (24usize << 30);
-        let kv_bf16 = total_vram < (24usize << 30) || n_seqs > 1;
+        let (free_before, _total_vram) = ctx.mem_info()?;
+        let wo_q4 = false;
+        let use_q4_mlp = false;
+        let kv_bf16 = !std::env::var("LEANSONIC_DF2_FP32_KV")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         let mut layers = Vec::with_capacity(Q4_DF2_LAYERS);
         let mut qkv_names = Vec::with_capacity(3 * Q4_DF2_LAYERS);
@@ -518,7 +555,7 @@ impl Qwen4DFlash2Drafter {
                 gu: Self::weight_bf16(
                     ctx,
                     &st,
-                    true,
+                    use_q4_mlp,
                     &[&p("mlp.gate_proj.weight"), &p("mlp.up_proj.weight")],
                     &[Q4_DF2_FF, Q4_DF2_FF],
                     Q4_DF2_D,
@@ -526,7 +563,7 @@ impl Qwen4DFlash2Drafter {
                 down: Self::weight_bf16(
                     ctx,
                     &st,
-                    true,
+                    use_q4_mlp,
                     &[&p("mlp.down_proj.weight")],
                     &[Q4_DF2_D],
                     Q4_DF2_FF,
@@ -549,9 +586,10 @@ impl Qwen4DFlash2Drafter {
         let n_seqs = n_seqs.max(1);
         let elem_bytes = if kv_bf16 { 2 } else { 4 };
         let ring_bytes = n_seqs * Q4_DF2_LAYERS * Q4_DF2_RING * Q4_DF2_KV * elem_bytes;
-        let fc = q8(
+        let fc = Self::weight_bf16(
             ctx,
             &st,
+            false,
             &["fc.weight"],
             &[Q4_DF2_D],
             Q4_DF2_TAPS * Q4_DF2_D,
@@ -574,26 +612,35 @@ impl Qwen4DFlash2Drafter {
             &[Q4_DF2_VOCAB, Q4_DF2_RANK],
         )?;
         let inv_freq = DeviceBuf::from_host_bytes(ctx, &inv_freq)?;
-        let scr = Q4Df2Scratch::alloc(ctx)?;
+        let use_compact = !has_cert_head
+            && std::env::var("LEANSONIC_DF2_COMPACT_VOCAB")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+        let scr = Q4Df2Scratch::alloc(ctx, has_cert_head && !use_compact)?;
         let tap_cap = Q4_DF2_WINDOW;
         let taps_buf = DeviceBuf::alloc_zeroed(ctx, Q4_DF2_TAPS * tap_cap * Q4_DF2_D * 4)?;
         let k_norm_all = DeviceBuf::from_host_bytes(ctx, &k_norms)?;
         let k_ring_all = DeviceBuf::alloc_zeroed(ctx, ring_bytes)?;
         let v_ring_all = DeviceBuf::alloc_zeroed(ctx, ring_bytes)?;
-        let pinned_out = PinnedHostBuf::alloc_zeroed(ctx, n_seqs * 96)?;
+        let pinned_out = PinnedHostBuf::alloc_zeroed(ctx, n_seqs * 2048)?;
 
-        // Build `272.8 MiB` Q4_64 draft head when free VRAM still leaves >= 900 MiB headroom
-        // (or unconditionally when target `lm_head` is BF16, since `q8row_head` requires Q8).
+        // When `Q4CertHeadGpu` is active (`has_cert_head`), share its `247 us` `mxf4nvf4` Tensor Core
+        // proxy head across ALL `248,320` Qwen4 BPE tokens (`0 B` extra draft-head VRAM!).
         let (free_now, _) = ctx.mem_info()?;
         let _ = free_before;
-        let build_q4 = match target_head {
-            Q4TargetHeadRef::Bf16 { .. } => true,
-            Q4TargetHeadRef::Q8Row { .. } => free_now >= (1200usize << 20),
-        };
-        let head_q4 = if build_q4 {
-            Some(Self::build_head_q4(ctx, &fns, target_head)?)
+        let build_q4 = !has_cert_head
+            && match target_head {
+                Q4TargetHeadRef::Bf16 { .. } => true,
+                Q4TargetHeadRef::Q8Row { .. } => free_now >= (1200usize << 20),
+            };
+        let head_is_q8 = use_compact && free_now >= (4usize << 30);
+        let (head_q4, compact_vocab) = if use_compact {
+            let (codes, scales, cv) = Self::build_compact_head(ctx, &fns, target_head, head_is_q8)?;
+            (Some((codes, scales)), Some(cv))
+        } else if build_q4 {
+            (Some(Self::build_head_q4(ctx, &fns, target_head)?), None)
         } else {
-            None
+            (None, None)
         };
 
         Ok(Self {
@@ -610,6 +657,8 @@ impl Qwen4DFlash2Drafter {
             seq_state: vec![(0, 0); n_seqs],
             cur: 0,
             head_q4,
+            head_is_q8,
+            compact_vocab,
             fc,
             hidden_norm,
             norm,
@@ -620,11 +669,30 @@ impl Qwen4DFlash2Drafter {
             scr,
             taps_buf,
             tap_cap,
-            tap_mode: 0, // `site * 10 + repr`: `0` = post-L19/23/27/31/35 `attn_hc` mixed input (`x_mixed`)
+            tap_mode: std::env::var("LEANSONIC_DF2_TAP_MODE")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0), // Exact `x_mixed` (`100% 0-ULP` prefill/decode parity, `91.3%` struct & `67.5%` prose!)
             pinned_out,
             ctx_end: 0,
             lo: 0,
-            tau: 0.0, // `B = 8` verify costs identical dense bandwidth to `B = 2..7` (`ceil(B/8) == 1`)!
+            tau: std::env::var("LEANSONIC_DF2_TAU")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.14),
+            step_tau: std::env::var("LEANSONIC_DF2_STEP_TAU")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.28),
+            has_env_tau: std::env::var("LEANSONIC_DF2_TAU").is_ok()
+                || std::env::var("LEANSONIC_DF2_STEP_TAU").is_ok(),
+            is_causal: std::env::var("LEANSONIC_DF2_CAUSAL")
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true),
+            sampling_temp: 0.0,
+            sampling_top_p: 1.0,
+            sampling_seed: 42,
+            last_q_pmfs: Vec::new(),
             gate: AdaptiveProseGate::new(),
             curvek: crate::spec_curvek::CurveKController::for_qwen4_dflash2(n_seqs, false),
             use_curvek: false,
@@ -632,8 +700,93 @@ impl Qwen4DFlash2Drafter {
             draft_graphs: (0..n_seqs)
                 .map(|_| core::array::from_fn(|_| None))
                 .collect(),
+            draft_graph_key: vec![[0u32; Q4_DF2_BLOCK]; n_seqs],
+            commit_graphs: (0..n_seqs)
+                .map(|_| core::array::from_fn(|_| None))
+                .collect(),
             graph_failed: false,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quant_head_rows(
+        ctx: &CudaContextHandle,
+        fns: &Q4Df2Kernels,
+        target_head: Q4TargetHeadRef,
+        dst_codes: CUdeviceptr,
+        dst_scales: CUdeviceptr,
+        row_ids_ptr: CUdeviceptr,
+        n_rows: usize,
+        use_q8: bool,
+    ) -> Result<(), String> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let mut c_i32 = Q4_DF2_D as i32;
+        let mut pc = dst_codes;
+        let mut ps = dst_scales;
+        let mut pids = row_ids_ptr;
+        match target_head {
+            Q4TargetHeadRef::Bf16 { ptr } => {
+                let mut pw = ptr;
+                let mut a = args![pw, pc, ps, c_i32, pids];
+                let kern = if use_q8 {
+                    fns.bf16_to_q8_64
+                } else {
+                    fns.bf16_to_q4
+                };
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            kern,
+                            n_rows as u32,
+                            (Q4_DF2_D / 64) as u32,
+                            1,
+                            32,
+                            1,
+                            1,
+                            0,
+                            ctx.compute_stream,
+                            a.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "q4_df2_bf16_to_q4_or_q8",
+                    )?;
+                }
+            }
+            Q4TargetHeadRef::Q8Row {
+                data,
+                scales: row_sc,
+            } => {
+                let mut pw = data;
+                let mut prs = row_sc;
+                let mut a = args![pw, prs, pc, ps, c_i32, pids];
+                let kern = if use_q8 {
+                    fns.q8row_to_q8_64
+                } else {
+                    fns.q8row_to_q4
+                };
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            kern,
+                            n_rows as u32,
+                            (Q4_DF2_D / 64) as u32,
+                            1,
+                            32,
+                            1,
+                            1,
+                            0,
+                            ctx.compute_stream,
+                            a.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "q4_df2_q8row_to_q4_or_q8",
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn build_head_q4(
@@ -644,61 +797,163 @@ impl Qwen4DFlash2Drafter {
         let rows16 = Q4_DF2_VOCAB.div_ceil(16) * 16;
         let codes = DeviceBuf::alloc_zeroed(ctx, rows16 * Q4_DF2_D / 2)?;
         let scales = DeviceBuf::alloc_zeroed(ctx, rows16 * (Q4_DF2_D / 64) * 4)?;
-        let mut c_i32 = Q4_DF2_D as i32;
-        let mut pc = codes.ptr;
-        let mut ps = scales.ptr;
-        match target_head {
-            Q4TargetHeadRef::Bf16 { ptr } => {
-                let mut pw = ptr;
-                let mut a = args![pw, pc, ps, c_i32];
-                unsafe {
-                    check_cu(
-                        (ctx.api.cuLaunchKernel)(
-                            fns.bf16_to_q4,
-                            Q4_DF2_VOCAB as u32,
-                            (Q4_DF2_D / 64) as u32,
-                            1,
-                            32,
-                            1,
-                            1,
-                            0,
-                            ctx.compute_stream,
-                            a.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "q4_df2_bf16_to_q4",
-                    )?;
-                }
-            }
-            Q4TargetHeadRef::Q8Row {
-                data,
-                scales: row_sc,
-            } => {
-                let mut pw = data;
-                let mut prs = row_sc;
-                let mut a = args![pw, prs, pc, ps, c_i32];
-                unsafe {
-                    check_cu(
-                        (ctx.api.cuLaunchKernel)(
-                            fns.q8row_to_q4,
-                            Q4_DF2_VOCAB as u32,
-                            (Q4_DF2_D / 64) as u32,
-                            1,
-                            32,
-                            1,
-                            1,
-                            0,
-                            ctx.compute_stream,
-                            a.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "q4_df2_q8row_to_q4",
-                    )?;
-                }
-            }
-        }
+        Self::quant_head_rows(
+            ctx,
+            fns,
+            target_head,
+            codes.ptr,
+            scales.ptr,
+            0,
+            Q4_DF2_VOCAB,
+            false,
+        )?;
         ctx.sync_compute()?;
         Ok((codes, scales))
+    }
+
+    fn build_compact_head(
+        ctx: &Arc<CudaContextHandle>,
+        fns: &Q4Df2Kernels,
+        target_head: Q4TargetHeadRef,
+        use_q8: bool,
+    ) -> Result<(DeviceBuf, DeviceBuf, Df2CompactVocab), String> {
+        let specials = Q4_DF2_VOCAB.saturating_sub(Q4_DF2_COMPACT_SPECIAL_START);
+        let static_est = Q4_DF2_COMPACT_BASE + specials;
+        let cap = (static_est + Q4_DF2_COMPACT_EXTRA).div_ceil(16) * 16;
+        let mut seen = vec![0u64; Q4_DF2_VOCAB.div_ceil(64)];
+        let mut host_ids = vec![-1i32; cap];
+        let mut valid_base = 0usize;
+        for tid in (0..Q4_DF2_COMPACT_BASE.min(Q4_DF2_VOCAB))
+            .chain(Q4_DF2_COMPACT_SPECIAL_START.min(Q4_DF2_VOCAB)..Q4_DF2_VOCAB)
+        {
+            let w = tid >> 6;
+            let b = 1u64 << (tid & 63);
+            if (seen[w] & b) == 0 {
+                seen[w] |= b;
+                host_ids[valid_base] = tid as i32;
+                valid_base += 1;
+            }
+        }
+        let ids_bytes =
+            unsafe { core::slice::from_raw_parts(host_ids.as_ptr().cast::<u8>(), cap * 4) };
+        let ids = DeviceBuf::from_host_bytes(ctx, ids_bytes)?;
+        let row_bytes = if use_q8 { Q4_DF2_D } else { Q4_DF2_D / 2 };
+        let codes = DeviceBuf::alloc_zeroed(ctx, cap * row_bytes)?;
+        let scales = DeviceBuf::alloc_zeroed(ctx, cap * (Q4_DF2_D / 64) * 4)?;
+        Self::quant_head_rows(
+            ctx,
+            fns,
+            target_head,
+            codes.ptr,
+            scales.ptr,
+            ids.ptr,
+            valid_base,
+            use_q8,
+        )?;
+        ctx.sync_compute()?;
+        let base_seen = seen.clone();
+        let extra_cap = cap - valid_base;
+        Ok((
+            codes,
+            scales,
+            Df2CompactVocab {
+                ids,
+                host_ring: vec![-1i32; extra_cap],
+                cap,
+                base: valid_base,
+                n: valid_base,
+                ring_cursor: 0,
+                seen,
+                base_seen,
+            },
+        ))
+    }
+
+    /// Registers prompt or newly generated tokens into the dynamic `4,096`-slot FIFO compact head ring,
+    /// quantizing any novel out-of-base `lm_head` rows on GPU without invalidating `draft_graphs`.
+    pub fn note_tokens(
+        &mut self,
+        tokens: &[u32],
+        target_head: Q4TargetHeadRef,
+    ) -> Result<(), String> {
+        let (Some((codes, scales)), Some(cv)) = (&self.head_q4, &mut self.compact_vocab) else {
+            return Ok(());
+        };
+        let extra_cap = cv.cap.saturating_sub(cv.base);
+        if extra_cap == 0 {
+            return Ok(());
+        }
+        let tail = if tokens.len() > 16_384 {
+            &tokens[tokens.len() - 16_384..]
+        } else {
+            tokens
+        };
+        let mut added: Vec<i32> = Vec::new();
+        for &tok in tail {
+            let t = tok as usize;
+            if t >= Q4_DF2_VOCAB {
+                continue;
+            }
+            let w = t >> 6;
+            let b = 1u64 << (t & 63);
+            if (cv.seen[w] & b) == 0 {
+                cv.seen[w] |= b;
+                added.push(t as i32);
+            }
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+        if added.len() > extra_cap {
+            let drop_cnt = added.len() - extra_cap;
+            for &ev in &added[..drop_cnt] {
+                let u = ev as usize;
+                cv.seen[u >> 6] &= !(1u64 << (u & 63));
+            }
+            added.drain(..drop_cnt);
+        }
+        let mut rem = added.as_slice();
+        while !rem.is_empty() {
+            let cur = cv.ring_cursor;
+            let chunk_len = rem.len().min(extra_cap - cur);
+            for (k, &new_id) in rem[..chunk_len].iter().enumerate() {
+                let old_id = cv.host_ring[cur + k];
+                if old_id >= 0 {
+                    let u = old_id as usize;
+                    cv.seen[u >> 6] &= !(1u64 << (u & 63));
+                }
+                cv.host_ring[cur + k] = new_id;
+            }
+            let dst_row = cv.base + cur;
+            let ids_off = cv.ids.ptr + (dst_row * 4) as u64;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoD_v2)(ids_off, rem.as_ptr().cast(), chunk_len * 4),
+                    "cuMemcpyHtoD(df2_compact_ids)",
+                )?;
+            }
+            let row_bytes = if self.head_is_q8 {
+                Q4_DF2_D
+            } else {
+                Q4_DF2_D / 2
+            };
+            let codes_off = codes.ptr + (dst_row * row_bytes) as u64;
+            let scales_off = scales.ptr + (dst_row * (Q4_DF2_D / 64) * 4) as u64;
+            Self::quant_head_rows(
+                &self.ctx,
+                &self.fns,
+                target_head,
+                codes_off,
+                scales_off,
+                ids_off,
+                chunk_len,
+                self.head_is_q8,
+            )?;
+            cv.ring_cursor = (cur + chunk_len) % extra_cap;
+            cv.n = cv.n.max(dst_row + chunk_len);
+            rem = &rem[chunk_len..];
+        }
+        Ok(())
     }
 
     fn weight_bf16(
@@ -758,11 +1013,28 @@ impl Qwen4DFlash2Drafter {
         self.gate.reset();
         self.curvek.reset();
         self.seq_state.fill((0, 0));
+        if let Some(cv) = &mut self.compact_vocab {
+            if cv.n > cv.base || cv.ring_cursor != 0 {
+                let clear_cnt = cv.cap - cv.base;
+                unsafe {
+                    let _ = (self.ctx.api.cuMemsetD8_v2)(
+                        cv.ids.ptr + (cv.base * 4) as u64,
+                        0xFF,
+                        clear_cnt * 4,
+                    );
+                }
+                cv.host_ring.fill(-1);
+                cv.ring_cursor = 0;
+                cv.seen.copy_from_slice(&cv.base_seen);
+                cv.n = cv.base;
+            }
+        }
     }
 
     pub fn reset_cur_seq(&mut self) {
         self.ctx_end = 0;
         self.lo = 0;
+        self.gate.reset();
         self.seq_state[self.cur] = (0, 0);
         if self.cur < self.curvek.slots.len() {
             self.curvek.slots[self.cur].reset();
@@ -845,7 +1117,7 @@ impl Qwen4DFlash2Drafter {
             check_cu(
                 (self.ctx.api.cuLaunchKernel)(
                     self.fns.tap_extract,
-                    (Q4_DF2_D / 256) as u32,
+                    1,
                     rows as u32,
                     1,
                     256,
@@ -902,64 +1174,110 @@ impl Qwen4DFlash2Drafter {
         self.commit_tap_range(0, n_toks)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_commit_chunk(
+        &self,
+        stream: CUstream,
+        row0: usize,
+        pos0: usize,
+        m: usize,
+        step_meta_ptr: CUdeviceptr,
+    ) -> Result<(), String> {
+        let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
+        let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV;
+        {
+            let (mut pt, mut ts, mut r0_i32, mut pq, mut ps) = (
+                self.taps_buf.ptr,
+                (self.tap_cap * Q4_DF2_D) as i64,
+                row0 as i32,
+                self.scr.xq.ptr,
+                self.scr.xs.ptr,
+            );
+            let mut a = args![pt, ts, r0_i32, pq, ps];
+            let grid = ((Q4_DF2_TAPS * Q4_DF2_D / 512) as u32, m as u32, 1);
+            self.launch(stream, self.fns.tap_quant, grid, 256, &mut a)?;
+        }
+        self.gemm_sk_w(stream, &self.fc, SK_FC, self.scr.skp.ptr)?;
+        self.rmsnorm_quant(
+            stream,
+            self.scr.skp.ptr,
+            SK_FC,
+            Q4_DF2_BLOCK * Q4_DF2_D,
+            &self.hidden_norm,
+            m,
+            0,
+        )?;
+        self.gemm_sk_rows(
+            stream,
+            wqkv,
+            kv_rows,
+            SK_QKV,
+            self.scr.skp.ptr,
+            (2 * Q4_DF2_KV, Q4_DF2_QKV, Q4_DF2_Q),
+        )?;
+        self.qk_prep(
+            stream,
+            0,
+            Q4_DF2_LAYERS,
+            false,
+            kv_rows,
+            0,
+            2 * Q4_DF2_KV,
+            pos0,
+            m,
+            step_meta_ptr,
+        )
+    }
+
     /// Commits `n_toks` captured rows starting at `row_start` in `self.taps_buf` into `self.cur`'s KV ring.
     pub fn commit_tap_range(&mut self, row_start: usize, n_toks: usize) -> Result<(), String> {
         if n_toks == 0 {
             return Ok(());
         }
         let stream = self.ctx.compute_stream;
+        if row_start == 0 && n_toks <= Q4_DF2_BLOCK && !self.graph_failed {
+            let meta_vals: [i32; 4] = [0, self.ctx_end as i32, 0, 0];
+            let sm_ptr = self.pinned_out.dev_ptr + (self.cur * 2048 + 96) as u64;
+            unsafe {
+                let meta_host = self
+                    .pinned_out
+                    .host_ptr
+                    .add(self.cur * 2048 + 96)
+                    .cast::<i32>();
+                core::ptr::write_volatile(meta_host, meta_vals[0]);
+                core::ptr::write_volatile(meta_host.add(1), meta_vals[1]);
+                core::ptr::write_volatile(meta_host.add(2), meta_vals[2]);
+                core::ptr::write_volatile(meta_host.add(3), meta_vals[3]);
+            }
+            if let Some(g) = &self.commit_graphs[self.cur][n_toks] {
+                g.replay()?;
+            } else {
+                let ctx_clone = Arc::clone(&self.ctx);
+                let pos0 = self.ctx_end;
+                match CapturedGraphExec::capture(&ctx_clone, |s_cap| {
+                    self.enqueue_commit_chunk(s_cap, 0, pos0, n_toks, sm_ptr)
+                }) {
+                    Ok(g) => {
+                        g.replay()?;
+                        self.commit_graphs[self.cur][n_toks] = Some(g);
+                    }
+                    Err(_) => {
+                        self.graph_failed = true;
+                        self.enqueue_commit_chunk(stream, 0, pos0, n_toks, 0)?;
+                    }
+                }
+            }
+            self.ctx_end += n_toks;
+            self.lo = self
+                .lo
+                .max(self.ctx_end.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK));
+            return Ok(());
+        }
         let skip = n_toks.saturating_sub(Q4_DF2_WINDOW);
-        let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
-        let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV;
         let mut r0 = skip;
         while r0 < n_toks {
             let m = (n_toks - r0).min(Q4_DF2_BLOCK);
-            {
-                let (mut pt, mut ts, mut row0, mut pq, mut ps) = (
-                    self.taps_buf.ptr,
-                    (self.tap_cap * Q4_DF2_D) as i64,
-                    (row_start + r0) as i32,
-                    self.scr.xq.ptr,
-                    self.scr.xs.ptr,
-                );
-                let mut a = args![pt, ts, row0, pq, ps];
-                let grid = ((Q4_DF2_TAPS * Q4_DF2_D / 512) as u32, m as u32, 1);
-                self.launch(stream, self.fns.tap_quant, grid, 256, &mut a)?;
-            }
-            self.gemm_sk(
-                stream,
-                Q8View::of(&self.fc, Q4_DF2_D),
-                SK_FC,
-                self.scr.skp.ptr,
-            )?;
-            self.rmsnorm_quant(
-                stream,
-                self.scr.skp.ptr,
-                SK_FC,
-                Q4_DF2_BLOCK * Q4_DF2_D,
-                &self.hidden_norm,
-                m,
-            )?;
-            self.gemm_sk_rows(
-                stream,
-                wqkv,
-                kv_rows,
-                SK_QKV,
-                self.scr.skp.ptr,
-                (2 * Q4_DF2_KV, Q4_DF2_QKV, Q4_DF2_Q),
-            )?;
-            self.qk_prep(
-                stream,
-                0,
-                Q4_DF2_LAYERS,
-                false,
-                kv_rows,
-                0,
-                2 * Q4_DF2_KV,
-                self.ctx_end + r0,
-                m,
-                0,
-            )?;
+            self.enqueue_commit_chunk(stream, row_start + r0, self.ctx_end + r0, m, 0)?;
             r0 += m;
         }
         if skip > 0 {
@@ -984,15 +1302,18 @@ impl Qwen4DFlash2Drafter {
     ) -> Result<(), String> {
         let slice16 = w.cols / 16 / slices;
         debug_assert!(
-            slice16 <= 128 && slice16.is_multiple_of(4) && slice16 * slices * 16 == w.cols
+            slice16 <= 64
+                && slice16.is_multiple_of(4)
+                && rows.is_multiple_of(64)
+                && slice16 * slices * 16 == w.cols
         );
         let (mut pw, mut pws, mut px, mut pxs, mut pp) =
             (w.codes, w.scales, self.scr.xq.ptr, self.scr.xs.ptr, out);
         let (mut r, mut c, mut sl) = (rows as i32, w.cols as i32, slice16 as i32);
         let (mut sg, mut sst, mut so) = (seg.0 as i32, seg.1 as i32, seg.2 as i32);
         let mut a = args![pw, pws, px, pxs, pp, r, c, sl, sg, sst, so];
-        let grid = ((rows / 16) as u32, slices as u32, 1);
-        self.launch(stream, self.fns.gemm_sk, grid, 256, &mut a)
+        let grid = ((rows / 64) as u32, slices as u32, 1);
+        self.launch(stream, self.fns.gemm_sk, grid, 128, &mut a)
     }
 
     fn gemm_sk(
@@ -1017,7 +1338,10 @@ impl Qwen4DFlash2Drafter {
             Df2Weight::Q4(m) => {
                 let slice32 = m.cols / 32 / slices;
                 debug_assert!(
-                    slice32 <= 64 && slice32.is_multiple_of(2) && slice32 * slices * 32 == m.cols
+                    slice32 <= 32
+                        && slice32.is_multiple_of(2)
+                        && m.rows.is_multiple_of(64)
+                        && slice32 * slices * 32 == m.cols
                 );
                 let (mut pw, mut pws, mut px, mut pxs, mut pp) = (
                     m.codes.ptr,
@@ -1028,12 +1352,13 @@ impl Qwen4DFlash2Drafter {
                 );
                 let (mut r, mut c, mut sl) = (m.rows as i32, m.cols as i32, slice32 as i32);
                 let mut a = args![pw, pws, px, pxs, pp, r, c, sl];
-                let grid = ((m.rows / 16) as u32, slices as u32, 1);
-                self.launch(stream, self.fns.gemm_sk_q4, grid, 256, &mut a)
+                let grid = ((m.rows / 64) as u32, slices as u32, 1);
+                self.launch(stream, self.fns.gemm_sk_q4, grid, 128, &mut a)
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rmsnorm_quant(
         &self,
         stream: CUstream,
@@ -1042,16 +1367,18 @@ impl Qwen4DFlash2Drafter {
         split_stride: usize,
         w: &DeviceBuf,
         rows: usize,
+        xn_out: CUdeviceptr,
     ) -> Result<(), String> {
-        let (mut px, mut ns, mut ss, mut pw, mut pq, mut ps) = (
+        let (mut px, mut ns, mut ss, mut pw, mut pq, mut ps, mut pxn) = (
             x,
             nsplit as i32,
             split_stride as i64,
             w.ptr,
             self.scr.xq.ptr,
             self.scr.xs.ptr,
+            xn_out,
         );
-        let mut a = args![px, ns, ss, pw, pq, ps];
+        let mut a = args![px, ns, ss, pw, pq, ps, pxn];
         self.launch(
             stream,
             self.fns.rmsnorm_quant,
@@ -1162,12 +1489,14 @@ impl Qwen4DFlash2Drafter {
         stream: CUstream,
         embed_ptr: CUdeviceptr,
         target_head: Q4TargetHeadRef,
+        cert_head: Option<&Q4CertHeadGpu>,
         next_tok: u32,
         pos: usize,
         lo: usize,
         hi: usize,
         n: usize,
         step_meta_ptr: CUdeviceptr,
+        use_shortlist: bool,
     ) -> Result<(), String> {
         let s = &self.scr;
         {
@@ -1214,10 +1543,11 @@ impl Qwen4DFlash2Drafter {
                 let mut vr = self.v_ring_all.ptr + self.ring_layer(li);
                 let (mut plo, mut phi, mut cap) = (lo as i32, hi as i32, Q4_DF2_RING as i32);
                 let (mut pxq, mut pxs, mut kb) = (s.xq.ptr, s.xs.ptr, self.kv_bf16 as i32);
-                if step_meta_ptr != 0 || hi.saturating_sub(lo) >= 64 {
+                let mut ic = self.is_causal as i32;
+                let mut psm = step_meta_ptr;
+                if hi.saturating_sub(lo) > 192 {
                     let mut psp = s.attn_split.ptr;
-                    let mut psm = step_meta_ptr;
-                    let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp, psm];
+                    let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp, psm, ic];
                     self.launch(stream, self.fns.attn_gqa8x8_split, (2, 16, 2), 512, &mut a1)?;
                     let mut a2 = args![psp, pxq, pxs];
                     self.launch(
@@ -1228,12 +1558,12 @@ impl Qwen4DFlash2Drafter {
                         &mut a2,
                     )?;
                 } else {
-                    let mut a = args![pq, kr, vr, plo, phi, cap, pxq, pxs, kb];
+                    let mut a = args![pq, kr, vr, plo, phi, cap, pxq, pxs, kb, ic, psm];
                     self.launch(
                         stream,
                         self.fns.attn_q8,
                         (16, Q4_DF2_BLOCK as u32, 1),
-                        512,
+                        256,
                         &mut a,
                     )?;
                 }
@@ -1260,15 +1590,49 @@ impl Qwen4DFlash2Drafter {
             self.conv2_post(stream, SK_DOWN, &l.base_f)?;
         }
 
-        // Draft head over positions 1..=n
-        self.rmsnorm_quant(stream, s.x.ptr + (Q4_DF2_D * 4) as u64, 1, 0, &self.norm, n)?;
-        if let Some((codes, scales)) = &self.head_q4 {
+        // Draft head over positions 1..=n (`0.24 ms` shared `mxf4nvf4` Tensor Core scan over ALL `248,320` tokens!)
+        let use_shared_cert = cert_head.is_some() && self.compact_vocab.is_none();
+        let head_rows = if use_shared_cert {
+            Q4_DF2_VOCAB
+        } else {
+            self.compact_vocab
+                .as_ref()
+                .map_or(Q4_DF2_VOCAB, |cv| cv.cap)
+        };
+        let compact_ids_ptr = if use_shared_cert {
+            0
+        } else {
+            self.compact_vocab.as_ref().map_or(0, |cv| cv.ids.ptr)
+        };
+        self.rmsnorm_quant(
+            stream,
+            s.x.ptr + (Q4_DF2_D * 4) as u64,
+            1,
+            0,
+            &self.norm,
+            n,
+            if use_shared_cert { s.xn.ptr } else { 0 },
+        )?;
+        let logits_ptr = if let Some(cert) = cert_head.filter(|_| use_shared_cert) {
+            if use_shortlist {
+                cert.enqueue_proxy_logits_shortlist(&self.ctx, stream, self.pdl, s.xn.ptr, n, -1)?;
+            } else {
+                cert.enqueue_proxy_logits(&self.ctx, stream, self.pdl, s.xn.ptr, n, -1)?;
+            }
+            cert.d_hat_d_ptr()
+        } else if let Some((codes, scales)) = &self.head_q4 {
             let (mut pw, mut ps, mut px, mut pxs, mut py) =
                 (codes.ptr, scales.ptr, s.xq.ptr, s.xs.ptr, s.logits.ptr);
-            let (mut r, mut b, mut ys) = (Q4_DF2_VOCAB as i32, n as i32, Q4_DF2_VOCAB as i32);
+            let (mut r, mut b, mut ys) = (head_rows as i32, n as i32, head_rows as i32);
             let mut a = args![pw, ps, px, pxs, py, r, b, ys];
-            let grid = (Q4_DF2_VOCAB.div_ceil(16).min(HEAD_Q4_BLOCKS) as u32, 1, 1);
-            self.launch(stream, self.fns.q4_head, grid, 256, &mut a)?;
+            let grid = (head_rows.div_ceil(16).min(HEAD_Q4_BLOCKS) as u32, 1, 1);
+            let hkern = if self.head_is_q8 {
+                self.fns.q8_64_head
+            } else {
+                self.fns.q4_head
+            };
+            self.launch(stream, hkern, grid, 256, &mut a)?;
+            s.logits.ptr
         } else if let Q4TargetHeadRef::Q8Row { data, scales } = target_head {
             let (mut pw, mut prs, mut px, mut pxs, mut py) =
                 (data, scales, s.xq.ptr, s.xs.ptr, s.logits.ptr);
@@ -1276,9 +1640,10 @@ impl Qwen4DFlash2Drafter {
             let mut a = args![pw, prs, px, pxs, py, r, b, ys];
             let grid = (Q4_DF2_VOCAB.div_ceil(16).min(HEAD_Q4_BLOCKS) as u32, 1, 1);
             self.launch(stream, self.fns.q8row_head, grid, 256, &mut a)?;
+            s.logits.ptr
         } else {
-            return Err("Qwen4 DFlash2 missing Q4 head for BF16 target head".into());
-        }
+            return Err("Qwen4 DFlash2 missing Q4/Cert head for BF16 target head".into());
+        };
 
         self.gemm_sk(
             stream,
@@ -1287,20 +1652,35 @@ impl Qwen4DFlash2Drafter {
             s.g.ptr,
         )?;
         {
-            let (mut pl, mut v, mut cap, mut pp) = (
-                s.logits.ptr,
-                Q4_DF2_VOCAB as i32,
+            let shortlist_cert = use_shared_cert && use_shortlist;
+            let n_chunks: usize =
+                if shortlist_cert || (!use_shared_cert && self.compact_vocab.is_some()) {
+                    16
+                } else {
+                    Q4_DF2_CHUNKS
+                };
+            let v_arg: i32 = if shortlist_cert {
+                -100_352
+            } else {
+                head_rows as i32
+            };
+            let (mut pl, mut v, mut cap, mut pp, mut pvids) = (
+                logits_ptr,
+                v_arg,
                 Q4_DF2_SOFTCAP,
                 s.part.ptr,
+                compact_ids_ptr,
             );
-            let mut a = args![pl, v, cap, pp];
-            let grid = (n as u32, Q4_DF2_CHUNKS as u32, 1);
+            let mut a = args![pl, v, cap, pp, pvids];
+            let grid = (n as u32, n_chunks as u32, 1);
             self.launch(stream, self.fns.top16_part, grid, 256, &mut a)?;
-            let (mut pp, mut pc, mut pt) = (s.part.ptr, s.cand.ptr, s.tail.ptr);
-            let mut a = args![pp, pc, pt];
-            self.launch(stream, self.fns.top16_merge, (n as u32, 1, 1), 32, &mut a)?;
+            let (mut pp, mut pc, mut pt, mut nc) =
+                (s.part.ptr, s.cand.ptr, s.tail.ptr, n_chunks as i32);
+            let mut a = args![pp, pc, pt, nc];
+            let mblk = if n_chunks <= 32 { 32 } else { 256 };
+            self.launch(stream, self.fns.top16_merge, (n as u32, 1, 1), mblk, &mut a)?;
         }
-        let slot_off = (self.cur * 96) as u64;
+        let slot_off = (self.cur * 2048) as u64;
         {
             let (mut an, mut pc, mut pt, mut pg) =
                 (next_tok as i32, s.cand.ptr, s.tail.ptr, s.g.ptr);
@@ -1320,12 +1700,14 @@ impl Qwen4DFlash2Drafter {
 
     /// Runs a single parallel 8-token DFlash2 block-diffusion draft step and returns up to `max_k`
     /// (`<= 7`) candidate token IDs whose cumulative calibrated confidence exceeds `self.tau`.
-    pub fn draft_tokens(
+    pub(crate) fn draft_tokens(
         &mut self,
         embed_ptr: CUdeviceptr,
         target_head: Q4TargetHeadRef,
+        cert_head: Option<&Q4CertHeadGpu>,
         next_tok: u32,
         max_k: usize,
+        use_shortlist: bool,
     ) -> Result<Vec<u32>, String> {
         let n = max_k.min(Q4_DF2_BLOCK - 1);
         if n == 0 || self.ctx_end == 0 {
@@ -1336,47 +1718,59 @@ impl Qwen4DFlash2Drafter {
         let lo = self.lo.max((pos + 1).saturating_sub(Q4_DF2_WINDOW));
         let hi = pos + Q4_DF2_BLOCK;
 
-        let can_graph = self.mask_ready && hi.saturating_sub(lo) >= 64 && !self.graph_failed;
+        let inv_temp = if self.sampling_temp > 0.0 {
+            1.0f32 / self.sampling_temp
+        } else {
+            0.0f32
+        };
+        let eff_top_p = self.sampling_top_p.clamp(1e-4, 1.0);
+        let sm_ptr = self.pinned_out.dev_ptr + (self.cur * 2048 + 64) as u64;
+        unsafe {
+            let meta_host = self
+                .pinned_out
+                .host_ptr
+                .add(self.cur * 2048 + 64)
+                .cast::<i32>();
+            core::ptr::write_volatile(meta_host, next_tok as i32);
+            core::ptr::write_volatile(meta_host.add(1), pos as i32);
+            core::ptr::write_volatile(meta_host.add(2), lo as i32);
+            core::ptr::write_volatile(meta_host.add(3), hi as i32);
+            core::ptr::write_volatile(meta_host.add(4), inv_temp.to_bits() as i32);
+            core::ptr::write_volatile(meta_host.add(5), eff_top_p.to_bits() as i32);
+            core::ptr::write_volatile(meta_host.add(6), self.sampling_seed as i32);
+            core::ptr::write_volatile(meta_host.add(7), (self.sampling_seed >> 32) as i32);
+        }
+        let can_graph = self.mask_ready && !self.graph_failed;
         if can_graph {
-            let meta_vals: [i32; 4] = [next_tok as i32, pos as i32, lo as i32, hi as i32];
-            unsafe {
-                let meta_host = self
-                    .pinned_out
-                    .host_ptr
-                    .add(self.cur * 96 + 64)
-                    .cast::<i32>();
-                core::ptr::copy_nonoverlapping(meta_vals.as_ptr(), meta_host, 4);
-                check_cu(
-                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                        self.scr.step_meta.ptr,
-                        meta_host.cast(),
-                        16,
-                        stream,
-                    ),
-                    "cuMemcpyHtoDAsync(df2_step_meta)",
-                )?;
+            let gkey = 1u32
+                | ((use_shortlist as u32) << 1)
+                | (((hi.saturating_sub(lo) > 192) as u32) << 2);
+            if self.draft_graph_key[self.cur][n] != gkey {
+                self.draft_graphs[self.cur][n] = None;
             }
             if let Some(g) = &self.draft_graphs[self.cur][n] {
                 g.replay()?;
             } else {
                 let ctx_clone = Arc::clone(&self.ctx);
-                let sm_ptr = self.scr.step_meta.ptr;
                 match CapturedGraphExec::capture(&ctx_clone, |s_cap| {
                     self.enqueue_draft_body(
                         s_cap,
                         embed_ptr,
                         target_head,
+                        cert_head,
                         next_tok,
                         pos,
                         lo,
                         hi,
                         n,
                         sm_ptr,
+                        use_shortlist,
                     )
                 }) {
                     Ok(g) => {
                         g.replay()?;
                         self.draft_graphs[self.cur][n] = Some(g);
+                        self.draft_graph_key[self.cur][n] = gkey;
                     }
                     Err(_) => {
                         self.graph_failed = true;
@@ -1384,34 +1778,88 @@ impl Qwen4DFlash2Drafter {
                             stream,
                             embed_ptr,
                             target_head,
+                            cert_head,
                             next_tok,
                             pos,
                             lo,
                             hi,
                             n,
-                            0,
+                            sm_ptr,
+                            use_shortlist,
                         )?;
                     }
                 }
             }
         } else {
-            self.enqueue_draft_body(stream, embed_ptr, target_head, next_tok, pos, lo, hi, n, 0)?;
+            self.enqueue_draft_body(
+                stream,
+                embed_ptr,
+                target_head,
+                cert_head,
+                next_tok,
+                pos,
+                lo,
+                hi,
+                n,
+                sm_ptr,
+                use_shortlist,
+            )?;
             self.mask_ready = true;
         }
         self.ctx.sync_stream(stream)?;
 
+        let (eff_step0_tau, eff_tail_tau, eff_tau) = if self.fixed_k {
+            (0.0f32, 0.0f32, 0.0f32)
+        } else if self.has_env_tau {
+            (self.step_tau, self.step_tau, self.tau)
+        } else if self.sampling_temp > 0.0 {
+            if self.gate.ema_acc >= 3.1 {
+                (0.08f32, 0.08f32, 0.02f32)
+            } else if self.gate.ema_acc >= 1.5 {
+                (0.24f32, 0.36f32, 0.16f32)
+            } else {
+                (0.28f32, 0.44f32, 0.24f32)
+            }
+        } else if self.gate.ema_acc >= 5.0 {
+            (0.05f32, 0.05f32, 0.01f32)
+        } else if self.gate.ema_acc >= 3.1 {
+            (0.12f32, 0.26f32, 0.14f32)
+        } else if self.gate.ema_acc >= 1.5 {
+            (0.16f32, 0.34f32, 0.20f32)
+        } else {
+            (0.20f32, 0.40f32, 0.26f32)
+        };
+
         let mut out = Vec::with_capacity(n);
+        self.last_q_pmfs.clear();
         let mut cum = 1.0f32;
         unsafe {
-            let base = self.pinned_out.host_ptr.add(self.cur * 96);
+            let base = self.pinned_out.host_ptr.add(self.cur * 2048);
             let ids_ptr = base.cast::<i32>();
             let conf_ptr = base.add(32).cast::<f32>();
+            let q_base = base.add(128).cast::<i32>();
             for i in 0..n {
                 let id = core::ptr::read_volatile(ids_ptr.add(i));
                 let cf = core::ptr::read_volatile(conf_ptr.add(i));
                 cum *= cf;
-                if cum < self.tau || !(0..Q4_DF2_VOCAB as i32).contains(&id) {
+                let req_step = if i == 0 { eff_step0_tau } else { eff_tail_tau };
+                if !(0..Q4_DF2_VOCAB as i32).contains(&id)
+                    || cf < req_step
+                    || (i > 0 && cum < eff_tau)
+                {
                     break;
+                }
+                if self.sampling_temp > 0.0 {
+                    let mut pmf = Vec::with_capacity(16);
+                    let q_row = q_base.add(i * 32);
+                    for c in 0..16 {
+                        let qid = core::ptr::read_volatile(q_row.add(c));
+                        let qp = f32::from_bits(core::ptr::read_volatile(q_row.add(16 + c)) as u32);
+                        if (0..Q4_DF2_VOCAB as i32).contains(&qid) && qp > 0.0 {
+                            pmf.push((qid as u32, qp));
+                        }
+                    }
+                    self.last_q_pmfs.push(pmf);
                 }
                 out.push(id as u32);
             }

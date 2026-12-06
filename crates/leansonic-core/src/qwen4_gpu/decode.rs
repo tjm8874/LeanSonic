@@ -145,7 +145,7 @@ impl Qwen4GpuEngine {
                     (&mut ids as *mut CUdeviceptr).cast(),
                     (&mut ws as *mut CUdeviceptr).cast(),
                 ];
-                self.launch(self.fns.moe_router_top8, 1, 1, 256, &mut args)?;
+                self.launch_pdl(self.fns.moe_router_top8, 1, 1, 256, &mut args)?;
             }
             match (&layer.shared_gate_proj, &layer.shared_up_proj) {
                 (DenseWeight::Bf16(gb), DenseWeight::Bf16(ub)) => {
@@ -352,52 +352,76 @@ impl Qwen4GpuEngine {
                     down_sc,
                     down_sc2,
                 } => {
-                    let mut gu = gate_up.dev_ptr();
-                    let mut gus = gate_up_sc.dev_ptr();
-                    let mut gus2 = gate_up_sc2.dev_ptr();
-                    let mut x = self.d_x.ptr;
-                    let mut ids = self.d_top8_ids.ptr;
-                    let mut mid = self.d_moe_mid.ptr;
-                    let mut a1: [*mut c_void; 6] = [
-                        (&mut gu as *mut CUdeviceptr).cast(),
-                        (&mut gus as *mut CUdeviceptr).cast(),
-                        (&mut gus2 as *mut CUdeviceptr).cast(),
-                        (&mut x as *mut CUdeviceptr).cast(),
-                        (&mut ids as *mut CUdeviceptr).cast(),
-                        (&mut mid as *mut CUdeviceptr).cast(),
-                    ];
-                    self.launch(
-                        self.fns.moe_nvfp4_up_swiglu,
-                        (Q4_MOE_FF / 8) as u32,
-                        Q4_TOP_K as u32,
-                        256,
-                        &mut a1,
-                    )?;
-                    let mut dn = down.dev_ptr();
-                    let mut dns = down_sc.dev_ptr();
-                    let mut dns2 = down_sc2.dev_ptr();
-                    let mut ws = self.d_top8_w.ptr;
-                    let mut so = self.d_sh_out.ptr;
-                    let mut sg = self.d_sh_gate.ptr;
-                    let mut out = self.d_branch.ptr;
-                    let mut a2: [*mut c_void; 9] = [
-                        (&mut dn as *mut CUdeviceptr).cast(),
-                        (&mut dns as *mut CUdeviceptr).cast(),
-                        (&mut dns2 as *mut CUdeviceptr).cast(),
-                        (&mut mid as *mut CUdeviceptr).cast(),
-                        (&mut ids as *mut CUdeviceptr).cast(),
-                        (&mut ws as *mut CUdeviceptr).cast(),
-                        (&mut so as *mut CUdeviceptr).cast(),
-                        (&mut sg as *mut CUdeviceptr).cast(),
-                        (&mut out as *mut CUdeviceptr).cast(),
-                    ];
-                    self.launch(
-                        self.fns.moe_nvfp4_down_reduce,
-                        (Q4_D / 8) as u32,
-                        1,
-                        256,
-                        &mut a2,
-                    )?;
+                    if self.use_mxf4_moe_decode {
+                        self.run_nvfp4_moe_mxf4_n8(
+                            gate_up.dev_ptr(),
+                            gate_up_sc.dev_ptr(),
+                            gate_up_sc2.dev_ptr(),
+                            down.dev_ptr(),
+                            down_sc.dev_ptr(),
+                            down_sc2.dev_ptr(),
+                            self.d_x.ptr,
+                            self.d_top8_ids.ptr,
+                            self.d_top8_w.ptr,
+                            self.d_solo_exp_offsets.ptr,
+                            self.d_solo_exp_tok.ptr,
+                            self.d_solo_exp_slot.ptr,
+                            self.d_moe_mid.ptr,
+                            self.d_qkv.ptr,
+                            self.d_solo_moe_down_out.ptr,
+                            self.d_sh_out.ptr,
+                            self.d_sh_gate.ptr,
+                            self.d_branch.ptr,
+                            1,
+                        )?;
+                    } else {
+                        let mut gu = gate_up.dev_ptr();
+                        let mut gus = gate_up_sc.dev_ptr();
+                        let mut gus2 = gate_up_sc2.dev_ptr();
+                        let mut x = self.d_x.ptr;
+                        let mut ids = self.d_top8_ids.ptr;
+                        let mut mid = self.d_moe_mid.ptr;
+                        let mut a1: [*mut c_void; 6] = [
+                            (&mut gu as *mut CUdeviceptr).cast(),
+                            (&mut gus as *mut CUdeviceptr).cast(),
+                            (&mut gus2 as *mut CUdeviceptr).cast(),
+                            (&mut x as *mut CUdeviceptr).cast(),
+                            (&mut ids as *mut CUdeviceptr).cast(),
+                            (&mut mid as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch_pdl(
+                            self.fns.moe_nvfp4_up_swiglu,
+                            (Q4_MOE_FF / 8) as u32,
+                            Q4_TOP_K as u32,
+                            256,
+                            &mut a1,
+                        )?;
+                        let mut dn = down.dev_ptr();
+                        let mut dns = down_sc.dev_ptr();
+                        let mut dns2 = down_sc2.dev_ptr();
+                        let mut ws = self.d_top8_w.ptr;
+                        let mut so = self.d_sh_out.ptr;
+                        let mut sg = self.d_sh_gate.ptr;
+                        let mut out = self.d_branch.ptr;
+                        let mut a2: [*mut c_void; 9] = [
+                            (&mut dn as *mut CUdeviceptr).cast(),
+                            (&mut dns as *mut CUdeviceptr).cast(),
+                            (&mut dns2 as *mut CUdeviceptr).cast(),
+                            (&mut mid as *mut CUdeviceptr).cast(),
+                            (&mut ids as *mut CUdeviceptr).cast(),
+                            (&mut ws as *mut CUdeviceptr).cast(),
+                            (&mut so as *mut CUdeviceptr).cast(),
+                            (&mut sg as *mut CUdeviceptr).cast(),
+                            (&mut out as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch_pdl(
+                            self.fns.moe_nvfp4_down_reduce,
+                            (Q4_D / 16) as u32,
+                            1,
+                            128,
+                            &mut a2,
+                        )?;
+                    }
                 }
                 MoeWeightsGpu::Flist {
                     w13_codes,
@@ -532,7 +556,21 @@ impl Qwen4GpuEngine {
             return Ok(());
         }
 
-        // LM head [248320, 2048] -> greedy argmax (`0-ULP` Certified Head fast path when active, `#506`)
+        // LM head [248320, 2048] -> greedy argmax or exact Top-64 sampling (`#506` / `#524`)
+        if !self.allow_bitset_active && self.sampling_temp > 0.0 {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_last_logits_x.ptr,
+                        self.d_x.ptr,
+                        Q4_D * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(last_logits_x)",
+                )?;
+            }
+            return self.enqueue_sample_rows(self.d_x.ptr, self.d_logits.ptr, 0, 1, false);
+        }
         if !self.allow_bitset_active {
             if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
                 unsafe {
@@ -592,6 +630,33 @@ impl Qwen4GpuEngine {
                 self.pos, self.max_ctx
             ));
         }
+        self.observe_tok_slice(&[tok]);
+        let need_eager_mtp = if let Some(mtp) = &self.mtp {
+            self.pos >= 1 && mtp.committed_pos + mtp.pending_toks.len() < self.pos
+        } else {
+            false
+        };
+        let mtp_prev_hc_ptr = if need_eager_mtp && self.active_slot != 0 {
+            let mtp = self.mtp.as_ref().unwrap();
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        mtp.d_prev_hc.ptr,
+                        self.d_hc.ptr,
+                        Q4_HC_D * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(mtp_prev_hc)",
+                )?;
+            }
+            mtp.d_prev_hc.ptr
+        } else {
+            if need_eager_mtp {
+                let hc_ptr = self.d_hc.ptr;
+                self.enqueue_mtp_pending(hc_ptr, &[tok])?;
+            }
+            0
+        };
         {
             let _nvtx_eng = crate::nvtx_range!("Qwen4::Decode::Engram_HtoD");
             self.upload_ple_embedding(tok)?;
@@ -611,12 +676,19 @@ impl Qwen4GpuEngine {
             )?;
         }
 
+        let want_sparse = self.pos >= 2048;
+        if self.decode_sparse_active != want_sparse {
+            self.decode_sparse_active = want_sparse;
+            self.decode_graph_logits = [None, None];
+            self.decode_graph_nologits = [None, None];
+        }
         let use_graph = self.active_slot == 0 && !self.graph_capture_failed;
+        let par = self.ssm_parity as usize;
         let need_capture = use_graph
             && if compute_logits {
-                self.decode_graph_logits.is_none()
+                self.decode_graph_logits[par].is_none()
             } else {
-                self.decode_graph_nologits.is_none()
+                self.decode_graph_nologits[par].is_none()
             };
         if need_capture {
             self.ctx.sync_compute()?;
@@ -625,9 +697,9 @@ impl Qwen4GpuEngine {
             }) {
                 Ok(graph) => {
                     if compute_logits {
-                        self.decode_graph_logits = Some(graph);
+                        self.decode_graph_logits[par] = Some(graph);
                     } else {
-                        self.decode_graph_nologits = Some(graph);
+                        self.decode_graph_nologits[par] = Some(graph);
                     }
                 }
                 Err(e) => {
@@ -638,7 +710,7 @@ impl Qwen4GpuEngine {
         }
         if compute_logits {
             if use_graph {
-                if let Some(graph) = &self.decode_graph_logits {
+                if let Some(graph) = &self.decode_graph_logits[par] {
                     let _nvtx_gr = crate::nvtx_range!("Qwen4::Decode::CudaGraphReplay");
                     graph.replay()?;
                 } else {
@@ -648,7 +720,7 @@ impl Qwen4GpuEngine {
                 self.record_forward_token(true)?;
             }
         } else if use_graph {
-            if let Some(graph) = &self.decode_graph_nologits {
+            if let Some(graph) = &self.decode_graph_nologits[par] {
                 let _nvtx_gr = crate::nvtx_range!("Qwen4::Decode::CudaGraphReplay");
                 graph.replay()?;
             } else {
@@ -659,8 +731,15 @@ impl Qwen4GpuEngine {
         }
 
         self.pos += 1;
-        if let Some(df2) = &mut self.dflash2 {
-            df2.commit_taps(1)?;
+        if mtp_prev_hc_ptr != 0 {
+            self.commit_mtp_kv_batch(mtp_prev_hc_ptr, &[tok], self.pos - 2)?;
+        }
+        if self.dflash2.is_some() {
+            let head_ref = self.target_head_ref();
+            if let Some(df2) = &mut self.dflash2 {
+                df2.note_tokens(&[tok], head_ref)?;
+                df2.commit_taps(1)?;
+            }
         }
         if !compute_logits {
             self.ctx.sync_compute()?;
@@ -668,11 +747,18 @@ impl Qwen4GpuEngine {
         }
 
         let used_cert_head = !self.allow_bitset_active
-            && self.cert_head.is_some()
-            && matches!(self.lm_head, DenseWeight::Bf16(_));
+            && (self.sampling_temp > 0.0
+                || (self.cert_head.is_some() && matches!(self.lm_head, DenseWeight::Bf16(_))));
         self.logits_dirty.set(used_cert_head);
         self.logits_dirty_forbid
             .set(used_cert_head && self.forbid_thinking);
+
+        if self.sampling_temp > 0.0 && !self.allow_bitset_active {
+            self.ctx.sync_compute()?;
+            let sampled = self.sample_row_from_pinned(0, self.pos - 1);
+            self.observe_tok_slice(&[sampled]);
+            return Ok(sampled);
+        }
 
         let mut next_tok = 0i32;
         self.ctx.sync_compute()?;
