@@ -17,7 +17,7 @@ goal:
     original_request: "Goal Prep で、世界最速・最軽量・高信頼性・メモリ節約、RTX Pro でも eGPU 相当の 5060 Ti でも動く LLM 推論エンジン構築（3 AI 協働）"
     interpreted_outcome: "LeanSonic の Inkling-2-Mini 推論が、4 枚の手持ち Blackwell GPU それぞれで外部エンジンの実測最良値以上の速度、最小 VRAM、0-ULP / KLD で証明された正しさを、同じリリースバイナリで満たす"
     input_shape: existing_plan
-    audience: "リポジトリのオーナー（tjm8874）と 3 AI（Gemini・Codex・Claude）"
+    audience: "リポジトリのオーナーと 3 AI（Gemini・Codex・Claude）"
     authority: approved
     proof_type: metric
     completion_proof: "bench-matrix の全セル PASS と、それを裏付ける docs/benchmarks/ の証跡、および Release v0.3.0"
