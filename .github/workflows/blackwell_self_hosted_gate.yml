@@ -21,7 +21,7 @@ jobs:
     runs-on: [self-hosted, linux, blackwell, sm120]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Compile Blackwell `sm_120a` cubins & enforce 0-spill / 0-CALL SASS gate
         run: |
