@@ -1,0 +1,34 @@
+{
+  "date_utc": "2026-12-07",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 300 W)",
+  "leansonic_version": "v2.16.0",
+  "leansonic_commit": "54bd569",
+  "basalt_version": "v0.7.1",
+  "basalt_commit": "f60662b97e",
+  "prefill_tok_s": {
+    "pp16k_fp16": { "leansonic_v2110": 14082.7, "basalt_v071": 22907.7, "leansonic_v2160": 23218.9 },
+    "pp16k_int8": { "leansonic_v2110": 14073.0, "basalt_v071": 24451.8, "leansonic_v2160": 23767.9 },
+    "pp64k_fp16": { "leansonic_v2110": 13497.0, "basalt_v071": 20798.4, "leansonic_v2160": 21721.3 },
+    "pp64k_int8": { "leansonic_v2110": 13482.0, "basalt_v071": 23003.6, "leansonic_v2160": 22349.3 }
+  },
+  "single_stream_tok_s": {
+    "solo_conv": { "basalt_v071": 259.4, "leansonic_v2160": 275.2 },
+    "solo_prose": { "basalt_v071": 259.1, "leansonic_v2160": 275.0 },
+    "solo_struct": { "basalt_v071": 259.2, "leansonic_v2160": 275.7 },
+    "dflash2_conv_gen256": { "basalt_v071": 472.3, "leansonic_v2160": 351.8 },
+    "dflash2_prose_gen256": { "basalt_v071": 361.8, "leansonic_v2160": 349.7 },
+    "dflash2_struct_gen256": { "basalt_v071": 974.3, "leansonic_v2160": 875.3 }
+  },
+  "multiseq_batched_dflash2_tok_s": {
+    "c4_struct_gen256": { "leansonic_v2110": 729.5, "basalt_v071": 1500.9, "leansonic_v2160": 1960.7 },
+    "c8_struct_gen256": { "leansonic_v2110": 1060.9, "basalt_v071": 2078.9, "leansonic_v2160": 2600.8 },
+    "c32_struct_gen256": { "leansonic_v2110": 1468.0, "basalt_v071": 2761.0, "leansonic_v2160": 3786.1 },
+    "c32_struct_gen512": { "basalt_v071": 2761.0, "leansonic_v2160": 3841.3 },
+    "c32_mixed_curvek_gen256": { "leansonic_v2110": 1567.2, "basalt_v071": 1833.5, "leansonic_v2160_min": 1810.6, "leansonic_v2160_peak": 1890.8 }
+  },
+  "spill_16gb_bevy_tok_s": {
+    "c4_ctx8192": { "baseline_no_bevy": 37.4, "bevy_v2160": 87.7 },
+    "c4_ctx2048": { "baseline_no_bevy": 39.9, "bevy_v2160": 94.0 },
+    "c8_ctx2048": { "baseline_no_bevy": 90.5, "bevy_v2160": 146.1 }
+  }
+}
