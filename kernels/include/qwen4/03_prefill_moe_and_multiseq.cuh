@@ -1690,8 +1690,16 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
     float* S_dst = ssm_state + row_off;
     float4 s = reinterpret_cast<const float4*>(S_src)[lane];
     float4 s_fork = s;
+    float4 s_fork1 = s;
+    float4 s_fork2 = s;
+    float4 s_fork3 = s;
     const int split_parent = (step_meta != nullptr) ? step_meta[32] : 0;
     const int split_m = (step_meta != nullptr) ? step_meta[33] : B;
+    const int tree_mode = (step_meta != nullptr) ? step_meta[36] : 0;
+    const uint32_t fork_save_lo = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[101]) : 0xFFFFFFFFu;
+    const uint32_t fork_save_hi = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[102]) : 0xFFFFFFFFu;
+    const uint32_t fork_load_lo = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[103]) : 0xFFFFFFFFu;
+    const uint32_t fork_load_hi = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[104]) : 0xFFFFFFFFu;
 
     const float al = ptx_exp(bf16_to_f32(a_log[hv]));
     const float db = bf16_to_f32(dt_bias[hv]);
@@ -1726,7 +1734,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
 
         for (int j = 0; j < cnt; ++j) {
             const int t = t0 + j;
-            if (t == split_m) {
+            if (tree_mode != 0) {
+                const uint32_t fl = (((t < 8) ? fork_load_lo : fork_load_hi) >> ((t & 7) * 4)) & 0xFu;
+                if (fl == 0u) s = s_fork;
+                else if (fl == 1u) s = s_fork1;
+                else if (fl == 2u) s = s_fork2;
+                else if (fl == 3u) s = s_fork3;
+            } else if (t == split_m) {
                 s = s_fork;
             }
             const float4 kv = s_k[j][lane];
@@ -1742,7 +1756,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
             s.y = fmaf(delta, kv.y, s.y);
             s.z = fmaf(delta, kv.z, s.z);
             s.w = fmaf(delta, kv.w, s.w);
-            if (t == split_parent) {
+            if (tree_mode != 0) {
+                const uint32_t fs = (((t < 8) ? fork_save_lo : fork_save_hi) >> ((t & 7) * 4)) & 0xFu;
+                if (fs == 0u) s_fork = s;
+                else if (fs == 1u) s_fork1 = s;
+                else if (fs == 2u) s_fork2 = s;
+                else if (fs == 3u) s_fork3 = s;
+            } else if (t == split_parent) {
                 s_fork = s;
             }
 

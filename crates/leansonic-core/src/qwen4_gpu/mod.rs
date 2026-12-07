@@ -32,6 +32,8 @@ mod gdn_qsa;
 mod mtp;
 mod multiseq;
 mod multiseq_verify;
+mod weaver_tree;
+pub use weaver_tree::WeaverTreePlan;
 mod prefill;
 mod spilled;
 #[cfg(test)]
@@ -1022,10 +1024,13 @@ pub struct Qwen4GpuEngine {
     pub(super) last_mtp_q_pmfs: Vec<Vec<(u32, f32)>>,
     pub(super) has_multilingual_tok: core::cell::Cell<bool>,
     pub tree_spec_enabled: bool,
+    pub weaver_tree_enabled: bool,
     pub tree_spec_tau: Option<f32>,
     pub spec_windows: usize,
     pub mtp_tree_fires: usize,
     pub mtp_tree_rescues: usize,
+    pub weaver_rb_free_hits: usize,
+    pub weaver_rb_total: usize,
     ple_prev1: i64,
     ple_prev2: i64,
 }

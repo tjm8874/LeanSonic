@@ -86,6 +86,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     (`v0.7.0` / `v0.7.1`, MIT License — Issue `#531`): clean-room architectural inspiration for
     single-weight-read batched `C = 2..32` `DFlash 2` drafting and wide-batch (`B <= 256`) `0-ULP`
     speculative verification with bucketed CUDA Graphs; zero external code copied.
+  - **Weaver (`arXiv:2607.06763`, Oda et al., "Trees from Marginals: Autoregressive Drafting with
+    Factorized Priors" — Issue `#532`)**: clean-room conceptual inspiration for rollback-free GDN
+    tree verification ordering (main chain placed last for `O(1)` dual-parity pointer swap) and
+    training-free parent-conditioned multi-branch tree construction (`DFlash 2` marginals + context
+    suffix n-gram + native 1-layer `MTP`); zero external code or weights copied.
 
 ## Frankengine
 

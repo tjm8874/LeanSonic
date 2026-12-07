@@ -2293,14 +2293,19 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_qsa_idx_prep(
         const int base_pos = step_metas[1];
         const int split_parent = (alt_idx_block_k_fp16 != nullptr) ? step_metas[32] : 0;
         const int split_m = (alt_idx_block_k_fp16 != nullptr) ? step_metas[33] : 65536;
+        const int tree_mode = (alt_idx_block_k_fp16 != nullptr) ? step_metas[36] : 0;
+        const uint32_t anc_lo = (tree_mode != 0) ? static_cast<uint32_t>(step_metas[53 + t]) : 0u;
+        const uint32_t anc_hi = (tree_mode != 0) ? static_cast<uint32_t>(step_metas[69 + t]) : 0u;
         auto get_rk = [&](int lag) -> float {
             const int u = pos - lag;
             if (u < base_pos) {
                 return idx_raw_k_ring[(u & 3) * 128 + d];
             }
-            const int src_row = (t >= split_m && u > base_pos + split_parent)
-                ? (t - lag)
-                : (u - base_pos);
+            const int src_row = (tree_mode != 0)
+                ? static_cast<int>((((u - base_pos) < 8)
+                    ? (anc_lo >> ((u - base_pos) * 4))
+                    : (anc_hi >> ((u - base_pos - 8) * 4))) & 0xFu)
+                : ((t >= split_m && u > base_pos + split_parent) ? (t - lag) : (u - base_pos));
             return idx_proj_b[static_cast<size_t>(src_row) * 640u + 512u + d];
         };
         const float pooled = 0.25f * (get_rk(3) + get_rk(2) + get_rk(1) + get_rk(0));
@@ -2320,7 +2325,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_qsa_idx_prep(
             const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
             out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
-        if (alt_idx_block_k_fp16 != nullptr && t >= split_m) {
+        if (alt_idx_block_k_fp16 != nullptr && tree_mode != 0) {
+            alt_idx_block_k_fp16[static_cast<size_t>(t) * 128u + d] = f32_to_f16(out);
+        } else if (alt_idx_block_k_fp16 != nullptr && t >= split_m) {
             alt_idx_block_k_fp16[static_cast<size_t>((pos >> 2) & 3) * 128u + d] = f32_to_f16(out);
         } else {
             idx_block_k_fp16[static_cast<size_t>(pos >> 2) * 128u + d] = f32_to_f16(out);

@@ -69,23 +69,23 @@ pub(super) struct Q4VerifySnap {
     saved_b: Vec<DeviceBuf>,        // 30 x F32 [16, 32] (`60 KiB` total)
     qsa_idx_ring0: Vec<DeviceBuf>,  // 10 x F32 [4, 128] (`20 KiB` total)
     saved_idx_proj: Vec<DeviceBuf>, // 10 x F32 [16, 640] (`400 KiB` total)
-    alt_idx_block_k: Vec<DeviceBuf>, // 10 x FP16 [4, 128] (`10 KiB` total for Branch M `#529`)
-    d_rb_meta: DeviceBuf,           // `[240]` u64 (`1,920 B`)
-    d_rb_gdn: [DeviceBuf; 2],       // Per-parity `[30 * 6]` u64 (`1,440 B` x 2)
-    h_meta_toks: PinnedHostBuf,     // Pinned `[40]` metas + `[20]` tok_ids (`240 B`, 0 sync HtoD!)
-    h_preds_pinned: PinnedHostBuf,  // Pinned `[16]` I32 argmax download (`64 B`, 0 sync DtoH!)
-    d_metas_packed: DeviceBuf, // Contiguous `[40]` I32 (`160 B`: `[16, 2]` + `[split_parent, split_m, win_m, last_row, ...]`)
-    d_qsa_split_out_b: DeviceBuf, // `[16, 32, 16, 256]` F32 (`8.0 MiB`)
-    d_qsa_split_ml_b: DeviceBuf, // `[16, 32, 16, 2]` F32 (`64 KiB`)
-    d_idx_q_b: DeviceBuf,      // `[16, 4, 128]` F32 (`32 KiB`)
-    d_idx_scores_b: DeviceBuf, // `[16, max_blocks]` F32
-    d_sel_blocks_b: DeviceBuf, // `[16, 512]` I32 (`32 KiB`)
-    pub(super) verify_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-bucket `b in 2..=16` captured verify graphs (slot 0)
-    pub(super) rollback_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-`k_keep in 1..=15` captured GDN/QSA/PLE rollback graphs (slot 0)
+    alt_idx_block_k: Vec<DeviceBuf>, // 10 x FP16 [16, 128] (`40 KiB` total for Branch M `#529` & Weaver tree `#532`)
+    pub(crate) d_rb_meta: DeviceBuf, // `[240]` u64 (`1,920 B`)
+    d_rb_gdn: [DeviceBuf; 2],        // Per-parity `[30 * 6]` u64 (`1,440 B` x 2)
+    pub(crate) h_meta_toks: PinnedHostBuf, // Pinned `[128]` metas + `[20]` tok_ids (`592 B`, 0 sync HtoD!)
+    pub(crate) h_preds_pinned: PinnedHostBuf, // Pinned `[16]` I32 argmax download (`64 B`, 0 sync DtoH!)
+    pub(crate) d_metas_packed: DeviceBuf, // Contiguous `[128]` I32 (`512 B`: `[16, 2]` + `[split_parent..last_row]` + `[tree_mode, parent, anc_lo, anc_hi, win_path, fork_slots]`)
+    d_qsa_split_out_b: DeviceBuf,         // `[16, 32, 16, 256]` F32 (`8.0 MiB`)
+    d_qsa_split_ml_b: DeviceBuf,          // `[16, 32, 16, 2]` F32 (`64 KiB`)
+    d_idx_q_b: DeviceBuf,                 // `[16, 4, 128]` F32 (`32 KiB`)
+    d_idx_scores_b: DeviceBuf,            // `[16, max_blocks]` F32
+    d_sel_blocks_b: DeviceBuf,            // `[16, 512]` I32 (`32 KiB`)
+    pub(crate) verify_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-bucket `b in 2..=16` captured verify graphs (slot 0)
+    pub(crate) rollback_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-`k_keep in 1..=15` captured GDN/QSA/PLE rollback graphs (slot 0)
 }
 
 impl Q4VerifySnap {
-    pub(super) fn clear_graphs(&mut self) {
+    pub(crate) fn clear_graphs(&mut self) {
         for p in 0..2 {
             for g in &mut self.verify_graphs[p] {
                 *g = None;
@@ -95,7 +95,7 @@ impl Q4VerifySnap {
             }
         }
     }
-    fn alloc(
+    pub(crate) fn alloc(
         ctx: &Arc<CudaContextHandle>,
         layers: &[Q4LayerGpu],
         max_ctx: usize,
@@ -165,7 +165,7 @@ impl Q4VerifySnap {
                 } => {
                     let r0 = DeviceBuf::alloc_zeroed(ctx, 4 * 128 * 4)?;
                     let ip = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 640 * 4)?;
-                    let ab = DeviceBuf::alloc_zeroed(ctx, 4 * 128 * 2)?;
+                    let ab = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 128 * 2)?;
                     rb_meta_host[(30 + qi) * 4] = ip.ptr;
                     rb_meta_host[(30 + qi) * 4 + 1] = r0.ptr;
                     rb_meta_host[(30 + qi) * 4 + 2] = if index_qk_proj.is_some() {
@@ -206,9 +206,9 @@ impl Q4VerifySnap {
             DeviceBuf::from_host_bytes(ctx, u64_bytes(&rb_gdn0_host))?,
             DeviceBuf::from_host_bytes(ctx, u64_bytes(&rb_gdn1_host))?,
         ];
-        let h_meta_toks = PinnedHostBuf::alloc_zeroed(ctx, (40 + Q4_VERIFY_MAX_B + 4) * 4)?;
+        let h_meta_toks = PinnedHostBuf::alloc_zeroed(ctx, (128 + Q4_VERIFY_MAX_B + 4) * 4)?;
         let h_preds_pinned = PinnedHostBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 4)?;
-        let d_metas_packed = DeviceBuf::alloc_zeroed(ctx, 40 * 4)?;
+        let d_metas_packed = DeviceBuf::alloc_zeroed(ctx, 128 * 4)?;
         let max_blocks = (max_ctx >> 2) + 16;
         let d_qsa_split_out_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 32 * 16 * 256 * 4)?;
         let d_qsa_split_ml_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 32 * 16 * 2 * 4)?;
@@ -3388,7 +3388,7 @@ impl Qwen4GpuEngine {
         let h_mt_ptr = self.verify_snap.as_ref().unwrap().h_meta_toks.host_ptr as *mut i32;
         let d_metas_base = self.verify_snap.as_ref().unwrap().d_metas_packed.ptr;
         let h_mt_slice =
-            unsafe { core::slice::from_raw_parts_mut(h_mt_ptr, 40 + Q4_VERIFY_MAX_B + 4) };
+            unsafe { core::slice::from_raw_parts_mut(h_mt_ptr, 128 + Q4_VERIFY_MAX_B + 4) };
         for t in 0..b {
             if is_tree && t == eff_split_m {
                 let (fp1, fp2) = ple_hist_states[eff_parent];
@@ -3409,7 +3409,7 @@ impl Qwen4GpuEngine {
             };
             h_mt_slice[t * 2] = toks[t] as i32;
             h_mt_slice[t * 2 + 1] = rope_pos as i32;
-            h_mt_slice[40 + t] = toks[t] as i32;
+            h_mt_slice[128 + t] = toks[t] as i32;
 
             let dst = &mut ple_host[t * Q4_D..(t + 1) * Q4_D];
             for h in 0..16usize {
@@ -3451,7 +3451,8 @@ impl Qwen4GpuEngine {
         h_mt_slice[33] = eff_split_m as i32;
         h_mt_slice[34] = 0;
         h_mt_slice[35] = 0;
-        h_mt_slice[40 + b] = -1;
+        h_mt_slice[36] = 0; // tree_mode = 0 (legacy linear / #529 2-branch)
+        h_mt_slice[128 + b] = -1;
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -3465,7 +3466,7 @@ impl Qwen4GpuEngine {
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                     pf_tok_ids,
-                    h_mt_ptr.add(40).cast(),
+                    h_mt_ptr.add(128).cast(),
                     (b + 1) * 4,
                     self.ctx.compute_stream,
                 ),
@@ -3870,7 +3871,7 @@ impl Qwen4GpuEngine {
     }
 
     /// Position-independent (`d_metas_packed` device-resident) GDN/QSA/PLE state rollback for `k_keep = acc + 1` (`1..=15`).
-    fn record_verify_rollback(&self, k_keep: usize) -> Result<(), String> {
+    pub(crate) fn record_verify_rollback(&self, k_keep: usize) -> Result<(), String> {
         let acc = k_keep - 1;
         let k_keep_i32 = k_keep as i32;
         let vsnap = self.verify_snap.as_ref().unwrap();
@@ -4010,7 +4011,7 @@ impl Qwen4GpuEngine {
 
     /// Position-independent 40-layer speculative forward verification pass (`b` tokens),
     /// safe for per-bucket CUDA Graph capture (`b in {2, 3, 5, 8, ...}`).
-    fn record_verify_forward(&self, b: usize) -> Result<(), String> {
+    pub(crate) fn record_verify_forward(&self, b: usize) -> Result<(), String> {
         let pf = self.pf_scratch.as_ref().unwrap();
         pf.x_q8_src.set(0);
         let pf_tok_ids = pf.tok_ids.ptr;
@@ -5526,7 +5527,7 @@ impl Qwen4GpuEngine {
                 && self.active_slot == 0
                 && (self.tree_spec_tau.is_some() || !(df2_wins >= 4 && df2_ema >= 3.10));
             let pipe_mtp = false;
-            let ((df2_drafts, raw_step0, alt_step0, _alt_step1), mut mtp_drafts) = if pipe_mtp {
+            let ((df2_drafts, raw_step0, alt_step0, alt_step1), mut mtp_drafts) = if pipe_mtp {
                 self.mtp_tree_fires += 1;
                 self.draft_dflash2_and_mtp_pipelined(cur_tok, k_rec, cap.min(2))?
             } else {
@@ -5540,7 +5541,7 @@ impl Qwen4GpuEngine {
 
             // Fire teacher-forced MTP ONLY when DFlash2 step-0 confidence is ultra-low (`d_df2 == 0`
             // or `p_d1 < 0.22`); on `0.22 <= p_d1 < tree_tau` windows, graft DFlash2's FREE `0.000 ms`
-            // `alt_step0` (`best2`) runner-up inside `b <= 6` (`#529`).
+            // `alt_step0` / `alt_step1` runner-ups + context suffix continuations (`#529`, `#532`).
             if can_tree && self.mtp.is_some() && (d_df2 == 0 || p_d1 < 0.22) && cap >= 2 {
                 self.mtp_tree_fires += 1;
                 let k_mtp = if d_df2 == 0 { cap.min(2) } else { 1 };
@@ -5559,6 +5560,60 @@ impl Qwen4GpuEngine {
                     Q4_VERIFY_MAX_B
                 }
                 .min(cap + 1);
+
+                // `#532` Weaver Rollback-Free Multi-Branch Tree (main chain placed LAST -> O(1) GDN swap!):
+                if self.weaver_tree_enabled {
+                    if let Some(plan) = crate::qwen4_gpu::WeaverTreePlan::build_rollback_free(
+                        cur_tok,
+                        &df2_drafts,
+                        p_d1,
+                        alt_step0,
+                        alt_step1,
+                        &mtp_drafts,
+                        history,
+                        tree_max_b,
+                        cap,
+                    ) {
+                        let b_ver = plan.tokens.len();
+                        let d_tot = b_ver - 1;
+                        let was_warm = self.spilled_layers > 0
+                            || self.graph_capture_failed
+                            || self
+                                .verify_snap
+                                .as_ref()
+                                .and_then(|vs| {
+                                    vs.verify_graphs[self.ssm_parity as usize]
+                                        .get(b_ver)
+                                        .and_then(|g| g.as_ref())
+                                })
+                                .is_some();
+                        if mtp_drafts.is_empty() {
+                            self.mtp_tree_fires += 1;
+                        }
+                        let (emitted, acc, rescued_alt, _rb_free) = {
+                            let _nvtx = crate::nvtx_range!("Qwen4::Spec::Weaver_Tree_B{}", b_ver);
+                            self.verify_weaver_tree_tokens(&plan)?
+                        };
+                        if rescued_alt {
+                            self.mtp_tree_rescues += 1;
+                        }
+                        let step_ms = if was_warm {
+                            t_step.elapsed().as_secs_f64() * 1000.0
+                        } else {
+                            0.0
+                        };
+                        if let Some(df2) = &mut self.dflash2 {
+                            let acc_df2 = if rescued_alt { 0 } else { acc.min(d_df2) };
+                            df2.gate.observe(d_df2, acc_df2);
+                            df2.curvek.observe_batch_step(
+                                &[(slot, d_df2, acc_df2)],
+                                d_df2,
+                                step_ms,
+                            );
+                        }
+                        return Ok((emitted, d_tot, acc, false));
+                    }
+                }
 
                 if !mtp_drafts.is_empty() {
                     if d_df2 == 0 {

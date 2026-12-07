@@ -1627,15 +1627,38 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
         const int r1 = (sp + 1) & 3;
         const int r2 = (sp + 2) & 3;
         const int r3 = (sp + 3) & 3;
-        float c0 = (r1 == 0) ? s0 : ((r1 == 1) ? s1 : ((r1 == 2) ? s2 : s3));
-        float c1 = (r2 == 0) ? s0 : ((r2 == 1) ? s1 : ((r2 == 2) ? s2 : s3));
-        float c2 = (r3 == 0) ? s0 : ((r3 == 1) ? s1 : ((r3 == 2) ? s2 : s3));
+        const float c0_init = (r1 == 0) ? s0 : ((r1 == 1) ? s1 : ((r1 == 2) ? s2 : s3));
+        const float c1_init = (r2 == 0) ? s0 : ((r2 == 1) ? s1 : ((r2 == 2) ? s2 : s3));
+        const float c2_init = (r3 == 0) ? s0 : ((r3 == 1) ? s1 : ((r3 == 2) ? s2 : s3));
+        float c0 = c0_init, c1 = c1_init, c2 = c2_init;
         float c0_f = c0, c1_f = c1, c2_f = c2;
         const int split_parent = (step_meta != nullptr) ? step_meta[32] : 0;
         const int split_m = (step_meta != nullptr) ? step_meta[33] : B;
+        const int tree_mode = (step_meta != nullptr) ? step_meta[36] : 0;
         #pragma unroll 1
         for (int t = 0; t < B; ++t) {
-            if (t == split_m) {
+            if (tree_mode != 0) {
+                const int p1 = step_meta[37 + t];
+                const int p2 = (p1 >= 0) ? step_meta[37 + p1] : -1;
+                const int p3 = (p2 >= 0) ? step_meta[37 + p2] : -1;
+                if (p3 >= 0) {
+                    c0 = qkv_in[static_cast<size_t>(p3) * 8192 + ch];
+                    c1 = qkv_in[static_cast<size_t>(p2) * 8192 + ch];
+                    c2 = qkv_in[static_cast<size_t>(p1) * 8192 + ch];
+                } else if (p2 >= 0) {
+                    c0 = c2_init;
+                    c1 = qkv_in[static_cast<size_t>(p2) * 8192 + ch];
+                    c2 = qkv_in[static_cast<size_t>(p1) * 8192 + ch];
+                } else if (p1 >= 0) {
+                    c0 = c1_init;
+                    c1 = c2_init;
+                    c2 = qkv_in[static_cast<size_t>(p1) * 8192 + ch];
+                } else {
+                    c0 = c0_init;
+                    c1 = c1_init;
+                    c2 = c2_init;
+                }
+            } else if (t == split_m) {
                 c0 = c0_f;
                 c1 = c1_f;
                 c2 = c2_f;
@@ -1659,7 +1682,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
             c0 = c1;
             c1 = c2;
             c2 = x;
-            if (t == split_parent) {
+            if (tree_mode == 0 && t == split_parent) {
                 c0_f = c0;
                 c1_f = c1;
                 c2_f = c2;

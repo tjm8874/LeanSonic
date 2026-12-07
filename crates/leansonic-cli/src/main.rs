@@ -1036,6 +1036,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut fixed_k = false;
     let mut stop_eos = false;
     let mut tree_spec_opt: Option<bool> = None;
+    let mut tree_spec_legacy = false;
     let mut tree_tau_opt: Option<f32> = None;
     let mut drafter_path: Option<String> = None;
     let mut tap_mode_opt: Option<i32> = None;
@@ -1118,6 +1119,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             "--tree-spec" => {
                 tree_spec_opt = Some(true);
+            }
+            "--tree-spec-legacy" => {
+                tree_spec_opt = Some(true);
+                tree_spec_legacy = true;
             }
             "--no-tree-spec" => {
                 tree_spec_opt = Some(false);
@@ -1266,6 +1271,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         .mem_info()
                         .is_ok_and(|(free, _)| free >= 2_500_000_000);
                 gpu.tree_spec_enabled = want_tree && vram_ok && gpu.load_mtp().unwrap_or(false);
+                gpu.weaver_tree_enabled = !tree_spec_legacy;
                 gpu.tree_spec_tau = tree_tau_opt;
             }
         }
@@ -1394,8 +1400,16 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         } else {
                             0.0
                         };
+                        let rb_str = if gpu.weaver_rb_total > 0 {
+                            format!(
+                                " rb_free={}/{}",
+                                gpu.weaver_rb_free_hits, gpu.weaver_rb_total
+                            )
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            " tree_fires={}/{} ({fire_pct:.1}%) tree_rescues={} ({rescue_pct:.1}% win, {rescue_of_fire:.1}% of fires)",
+                            " tree_fires={}/{} ({fire_pct:.1}%) tree_rescues={} ({rescue_pct:.1}% win, {rescue_of_fire:.1}% of fires){rb_str}",
                             gpu.mtp_tree_fires, spec_windows, gpu.mtp_tree_rescues
                         )
                     } else {

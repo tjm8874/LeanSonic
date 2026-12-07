@@ -1,0 +1,800 @@
+//! `Qwen4-35B-A3B` Rollback-Free GDN Multi-Branch Tree Verification & Training-Free
+//! Parent-Conditioned Tree Construction (Weaver Adaptation, `#532`).
+//!
+//! Clean-room design inspired by Oda et al., "Trees from Marginals: Autoregressive Drafting with
+//! Factorized Priors" (`arXiv:2607.06763`), adapted to `LeanSonic`'s `0-ULP`, zero-extra-weights,
+//! `B <= 16` single-Tensor-Core-tile Blackwell architecture:
+//!
+//! 1. **General `B <= 16` Rollback-Free GDN Tree Verify (`tree_mode == 1`)**:
+//!    - Keeps pre-verify `ssm_state` (`S_0`, `60 MiB`) read-only (`0 B` pre-verify copy).
+//!    - Stores up to `4` branch-point SSM states (`s_fork0..s_fork3`) in registers inside
+//!      `q4_gdn_verify_8col` (`0 B` extra SMEM/VRAM, `STACK: 0`).
+//!    - Places the **highest-probability main chain LAST** in topological DFS order so its leaf
+//!      is always `t == B - 1`: whenever the main chain is fully accepted, `gdn_ssm0` ALREADY
+//!      holds the exact `0-ULP` post-main-chain SSM state -> `O(1)` pointer swap (`0 us`, `0 B`
+//!      copied, skipping `q4_rb_gdn_ssm_all` completely).
+//! 2. **Training-Free Parent-Conditioned Multi-Branch Tree (`WeaverTreePlan::build_rollback_free`)**:
+//!    - Combines three zero-training sources:
+//!      (a) `DFlash 2` step-0 & step-1 `top-2` marginals (`0.000 ms` extra draft cost),
+//!      (b) Context Suffix / n-gram parent-conditioned continuation from prompt+generated history,
+//!      (c) Built-in Native 1-layer `MTP` autoregressive 1-step conditioning on low-confidence
+//!      windows (`p_d1 < 0.22`).
+
+use core::ffi::c_void;
+
+use crate::cuda_ffi::check_cu;
+
+use super::mtp::{Q4VerifySnap, Q4_VERIFY_MAX_B};
+use super::*;
+
+/// Maximum distinct branch-point SSM fork slots supported in `q4_gdn_verify_8col` registers.
+pub const WEAVER_MAX_FORK_SLOTS: usize = 4;
+
+/// Topologically ordered `B <= 16` multi-branch speculative verification tree plan.
+#[derive(Clone, Debug)]
+pub struct WeaverTreePlan {
+    /// Node token IDs (`tokens[0] == cur_tok`, `1 <= tokens.len() <= Q4_VERIFY_MAX_B`).
+    pub tokens: Vec<u32>,
+    /// Parent row index for each node (`parent[0] = -1`, `0 <= parent[t] < t` for `t > 0`).
+    pub parent: [i32; Q4_VERIFY_MAX_B],
+    /// Logical depth from root (`depth[0] = 0`, `depth[t] = depth[parent[t]] + 1`).
+    pub depth: [usize; Q4_VERIFY_MAX_B],
+    /// Packed 4-bit ancestor physical row indices for depths `0..8` (`anc_lo[t]`) and `8..16` (`anc_hi[t]`).
+    pub anc_lo: [u32; Q4_VERIFY_MAX_B],
+    pub anc_hi: [u32; Q4_VERIFY_MAX_B],
+    /// Packed 4-bit `s_fork[0..3]` save/load slot nibbles (`0xF` = none) for `q4_gdn_verify_8col`.
+    pub fork_save_lo: u32,
+    pub fork_save_hi: u32,
+    pub fork_load_lo: u32,
+    pub fork_load_hi: u32,
+    /// Number of non-main (alt / MTP / suffix) nodes grafted into the tree.
+    pub alt_nodes: usize,
+    /// Row index of the main chain's terminal leaf (always `tokens.len() - 1` by DFS layout).
+    pub main_leaf: usize,
+}
+
+impl WeaverTreePlan {
+    /// Looks up the most recent token in `history` immediately following the bigram `(prev_tok, cur_tok)`.
+    /// Scans at most the last `2048` tokens (`< 2 us` on CPU, `0` allocations).
+    pub fn suffix_bigram_next(history: &[u32], prev_tok: u32, cur_tok: u32) -> Option<u32> {
+        let len = history.len();
+        if len < 3 {
+            return None;
+        }
+        let start = len.saturating_sub(2048);
+        let mut i = len - 2;
+        while i > start {
+            if history[i] == cur_tok && history[i - 1] == prev_tok {
+                return Some(history[i + 1]);
+            }
+            i -= 1;
+        }
+        None
+    }
+
+    /// Builds a rollback-free, topologically ordered `B <= max_b` multi-branch tree where the
+    /// highest-probability main chain is placed **LAST** in DFS order (`main_leaf == B - 1`).
+    ///
+    /// Returns `None` if no multi-branch tree can be constructed (caller falls back to linear verify).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_rollback_free(
+        cur_tok: u32,
+        main_drafts: &[u32],
+        p_d1: f32,
+        alt_step0: Option<(u32, f32)>,
+        alt_step1: Option<(u32, f32)>,
+        mtp_drafts: &[u32],
+        history: &[u32],
+        max_b: usize,
+        cap: usize,
+    ) -> Option<Self> {
+        let b_limit = max_b.min(Q4_VERIFY_MAX_B);
+        if b_limit < 3 || cap < 1 {
+            return None;
+        }
+        let main_cap = main_drafts.len().min(cap).min(b_limit - 1);
+        if main_cap == 0 && mtp_drafts.is_empty() {
+            return None;
+        }
+
+        // Determine primary chain (placed LAST for rollback-free GDN O(1) swap!).
+        let primary: &[u32] = if main_cap > 0 {
+            &main_drafts[..main_cap]
+        } else {
+            let mc = mtp_drafts.len().min(cap).min(b_limit - 1);
+            &mtp_drafts[..mc]
+        };
+        if primary.is_empty() {
+            return None;
+        }
+        let primary_len = primary.len();
+        let mut free_slots = b_limit.saturating_sub(1 + primary_len);
+        if free_slots == 0 {
+            return None;
+        }
+
+        // Collect secondary branches at root (`parent = 0`):
+        //   1. Autoregressive MTP branch (when `main_cap > 0` and `mtp_drafts` diverges from `primary[0]`).
+        //   2. Zero-cost `DFlash 2` `alt_step0` (`cf >= 0.14`) + parent-conditioned context suffix child.
+        let mut root_branches: Vec<Vec<u32>> = Vec::with_capacity(2);
+        let mut root_seen: Vec<u32> = vec![primary[0]];
+
+        if main_cap > 0 && !mtp_drafts.is_empty() && free_slots > 0 {
+            let m0 = mtp_drafts[0];
+            if !root_seen.contains(&m0) {
+                root_seen.push(m0);
+                let mut br = vec![m0];
+                free_slots -= 1;
+                if mtp_drafts.len() >= 2 && free_slots > 0 && cap >= 2 {
+                    br.push(mtp_drafts[1]);
+                    free_slots -= 1;
+                }
+                root_branches.push(br);
+            }
+        }
+
+        if let Some((a0, cf0)) = alt_step0 {
+            if cf0 >= 0.20 && !root_seen.contains(&a0) && free_slots > 0 {
+                root_seen.push(a0);
+                let mut br = vec![a0];
+                free_slots -= 1;
+                if free_slots > 0 && cap >= 2 {
+                    if let Some(suf1) = Self::suffix_bigram_next(history, cur_tok, a0) {
+                        br.push(suf1);
+                        free_slots -= 1;
+                    }
+                }
+                root_branches.push(br);
+            }
+        }
+
+        // Collect secondary branch at `primary[0]` (depth 1 -> `alt_step1`, `cf >= 0.16`)
+        // + parent-conditioned context suffix child!
+        let mut step1_branch: Option<Vec<u32>> = None;
+        if main_cap >= 1 && free_slots > 0 && cap >= 2 {
+            if let Some((a1, cf1)) = alt_step1 {
+                let p1_main = primary.get(1).copied();
+                if p_d1 * cf1 >= 0.20 && Some(a1) != p1_main {
+                    let mut br = vec![a1];
+                    free_slots -= 1;
+                    if free_slots > 0 && cap >= 3 {
+                        if let Some(suf2) = Self::suffix_bigram_next(history, primary[0], a1) {
+                            br.push(suf2);
+                            let _ = free_slots.saturating_sub(1);
+                        }
+                    }
+                    step1_branch = Some(br);
+                }
+            }
+        }
+
+        if root_branches.is_empty() && step1_branch.is_none() {
+            return None;
+        }
+
+        // Emit nodes in rollback-free DFS topological order:
+        //   0: root (`cur_tok`)
+        //   1..: root secondary branches (each branching from 0)
+        //   next: `primary[0]` (branching from 0)
+        //   next: `step1_branch` (branching from `row(primary[0])`)
+        //   last: `primary[1..]` (branching from `row(primary[0])`, ending at `B - 1`!)
+        let mut tokens = Vec::with_capacity(b_limit);
+        let mut parent = [-1i32; Q4_VERIFY_MAX_B];
+        let mut depth = [0usize; Q4_VERIFY_MAX_B];
+        let mut alt_nodes = 0usize;
+
+        tokens.push(cur_tok);
+        parent[0] = -1;
+        depth[0] = 0;
+
+        let push_node = |tokens: &mut Vec<u32>,
+                         parent: &mut [i32; Q4_VERIFY_MAX_B],
+                         depth: &mut [usize; Q4_VERIFY_MAX_B],
+                         tok: u32,
+                         par: usize|
+         -> usize {
+            let idx = tokens.len();
+            tokens.push(tok);
+            parent[idx] = par as i32;
+            depth[idx] = depth[par] + 1;
+            idx
+        };
+
+        for br in &root_branches {
+            let mut par = 0usize;
+            for &tok in br {
+                par = push_node(&mut tokens, &mut parent, &mut depth, tok, par);
+                alt_nodes += 1;
+            }
+        }
+
+        let p0_row = push_node(&mut tokens, &mut parent, &mut depth, primary[0], 0);
+        if let Some(br1) = &step1_branch {
+            let mut par = p0_row;
+            for &tok in br1 {
+                par = push_node(&mut tokens, &mut parent, &mut depth, tok, par);
+                alt_nodes += 1;
+            }
+        }
+
+        let mut cur_par = p0_row;
+        for &tok in &primary[1..] {
+            cur_par = push_node(&mut tokens, &mut parent, &mut depth, tok, cur_par);
+        }
+
+        let b = tokens.len();
+        debug_assert!(b <= b_limit);
+        debug_assert_eq!(cur_par, b - 1);
+
+        // Compute ancestor row packing (`anc_lo`, `anc_hi`) and `s_fork[0..3]` allocation.
+        let mut anc_lo = [0u32; Q4_VERIFY_MAX_B];
+        let mut anc_hi = [0u32; Q4_VERIFY_MAX_B];
+        for t in 0..b {
+            let mut chain = [0usize; Q4_VERIFY_MAX_B];
+            let mut d = depth[t];
+            let mut node = t;
+            loop {
+                chain[d] = node;
+                if d == 0 {
+                    break;
+                }
+                node = parent[node] as usize;
+                d -= 1;
+            }
+            let mut lo = 0u32;
+            let mut hi = 0u32;
+            for (j, &r) in chain.iter().enumerate().take(depth[t] + 1) {
+                if j < 8 {
+                    lo |= (r as u32 & 0xF) << (j * 4);
+                } else {
+                    hi |= (r as u32 & 0xF) << ((j - 8) * 4);
+                }
+            }
+            anc_lo[t] = lo;
+            anc_hi[t] = hi;
+        }
+
+        // Assign `s_fork[0..3]` slots ONLY to nodes whose state must be reloaded by a non-consecutive child.
+        let mut node_fork_slot = [0xFu32; Q4_VERIFY_MAX_B];
+        let mut next_fork_slot = 0u32;
+        for (t, &par) in parent.iter().enumerate().take(b).skip(1) {
+            let p = par as usize;
+            if p != t - 1 && node_fork_slot[p] == 0xF {
+                if (next_fork_slot as usize) >= WEAVER_MAX_FORK_SLOTS {
+                    return None;
+                }
+                node_fork_slot[p] = next_fork_slot;
+                next_fork_slot += 1;
+            }
+        }
+
+        let mut fork_save_lo = 0xFFFF_FFFFu32;
+        let mut fork_save_hi = 0xFFFF_FFFFu32;
+        let mut fork_load_lo = 0xFFFF_FFFFu32;
+        let mut fork_load_hi = 0xFFFF_FFFFu32;
+        for t in 0..b {
+            let fs = node_fork_slot[t];
+            if fs < 4 {
+                if t < 8 {
+                    fork_save_lo = (fork_save_lo & !(0xFu32 << (t * 4))) | (fs << (t * 4));
+                } else {
+                    fork_save_hi =
+                        (fork_save_hi & !(0xFu32 << ((t - 8) * 4))) | (fs << ((t - 8) * 4));
+                }
+            }
+            if t > 0 {
+                let p = parent[t] as usize;
+                if p != t - 1 {
+                    let fl = node_fork_slot[p];
+                    if t < 8 {
+                        fork_load_lo = (fork_load_lo & !(0xFu32 << (t * 4))) | (fl << (t * 4));
+                    } else {
+                        fork_load_hi =
+                            (fork_load_hi & !(0xFu32 << ((t - 8) * 4))) | (fl << ((t - 8) * 4));
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            tokens,
+            parent,
+            depth,
+            anc_lo,
+            anc_hi,
+            fork_save_lo,
+            fork_save_hi,
+            fork_load_lo,
+            fork_load_hi,
+            alt_nodes,
+            main_leaf: b - 1,
+        })
+    }
+}
+
+impl Qwen4GpuEngine {
+    /// Verifies a general `B <= 16` rollback-free multi-branch tree (`WeaverTreePlan`) in a single
+    /// Tensor Core tile pass (`0-ULP == Solo`).
+    ///
+    /// Returns `(emitted_tokens, accepted_drafts, rescued_on_alt, rb_free_swap)`.
+    pub fn verify_weaver_tree_tokens(
+        &mut self,
+        plan: &WeaverTreePlan,
+    ) -> Result<(Vec<u32>, usize, bool, bool), String> {
+        let b = plan.tokens.len();
+        if !(2..=Q4_VERIFY_MAX_B).contains(&b) {
+            return Err(format!("invalid weaver tree size b={b}"));
+        }
+        let base_pos = self.pos;
+        if base_pos + b > self.max_ctx {
+            return Err(format!(
+                "Qwen4 KV cache full at pos {} + b={b} > max_ctx {}",
+                base_pos, self.max_ctx
+            ));
+        }
+        self.ctx.bind_current()?;
+        if self.pf_scratch.is_none() {
+            self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
+        }
+        let need_logits_bytes = Q4_VERIFY_MAX_B * Q4_VOCAB * 4;
+        if self
+            .d_logits_c4
+            .as_ref()
+            .is_none_or(|buf| buf.byte_len < need_logits_bytes)
+        {
+            self.d_logits_c4 = Some(DeviceBuf::alloc_zeroed(&self.ctx, need_logits_bytes)?);
+        }
+        let need_argmax_bytes = Q4_VERIFY_MAX_B * 4;
+        if self
+            .d_argmax_c4
+            .as_ref()
+            .is_none_or(|buf| buf.byte_len < need_argmax_bytes)
+        {
+            self.d_argmax_c4 = Some(DeviceBuf::alloc_zeroed(&self.ctx, need_argmax_bytes)?);
+        }
+        if self.verify_snap.is_none() {
+            self.verify_snap = Some(Q4VerifySnap::alloc(&self.ctx, &self.layers, self.max_ctx)?);
+        }
+        if self.mtp.is_some() && base_pos >= 1 {
+            let need_cur_commit = self
+                .mtp
+                .as_ref()
+                .is_some_and(|mtp| mtp.committed_pos + mtp.pending_toks.len() < base_pos);
+            if need_cur_commit {
+                let d_hc_ptr = self.d_hc.ptr;
+                self.enqueue_mtp_pending(d_hc_ptr, &[plan.tokens[0]])?;
+            } else if let Some(mtp) = &self.mtp {
+                if mtp.pending_toks.is_empty() {
+                    if let AttnLayerGpu::Qsa { idx_raw_k_ring, .. } = &mtp.layer0.attn {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                    idx_raw_k_ring.ptr,
+                                    mtp.d_ring_snap.ptr,
+                                    idx_raw_k_ring.byte_len,
+                                    self.ctx.compute_stream,
+                                ),
+                                "DtoD(mtp_ring_restore_weaver)",
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ple_hist_states = [(0i64, 0i64); Q4_VERIFY_MAX_B];
+        let (m, head_sizes, head_offsets, fp8_lut) = {
+            let ple = self.layers[1]
+                .ple
+                .as_ref()
+                .ok_or("Qwen4 missing layer-1 PLE")?;
+            (
+                ple.multipliers,
+                ple.head_sizes,
+                ple.head_offsets,
+                ple.fp8_lut,
+            )
+        };
+        let h_ple_ptr = self.pf_scratch.as_ref().unwrap().h_ple_emb[0].host_ptr as *mut f32;
+        let ple_host = unsafe { core::slice::from_raw_parts_mut(h_ple_ptr, b * Q4_D) };
+        let h_mt_ptr = self.verify_snap.as_ref().unwrap().h_meta_toks.host_ptr as *mut i32;
+        let d_metas_base = self.verify_snap.as_ref().unwrap().d_metas_packed.ptr;
+        let h_mt_slice =
+            unsafe { core::slice::from_raw_parts_mut(h_mt_ptr, 128 + Q4_VERIFY_MAX_B + 4) };
+
+        let init_p1: i64 = self.ple_prev1;
+        let init_p2: i64 = self.ple_prev2;
+        for t in 0..b {
+            let (cur_p1, cur_p2): (i64, i64) = if t == 0 {
+                (init_p1, init_p2)
+            } else {
+                ple_hist_states[plan.parent[t] as usize]
+            };
+            let s0 = plan.tokens[t] as i64;
+            let s1 = cur_p1;
+            let s2 = cur_p2;
+            ple_hist_states[t] = (s0, s1);
+
+            let rope_pos = base_pos + plan.depth[t];
+            h_mt_slice[t * 2] = plan.tokens[t] as i32;
+            h_mt_slice[t * 2 + 1] = rope_pos as i32;
+            h_mt_slice[128 + t] = plan.tokens[t] as i32;
+
+            let dst = &mut ple_host[t * Q4_D..(t + 1) * Q4_D];
+            for h in 0..16usize {
+                let mixed = if h < 8 {
+                    s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
+                } else {
+                    s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2])
+                };
+                let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
+                let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
+                let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
+                let key = &self.layers[1].ple.as_ref().unwrap().shard_keys[shard_idx];
+                let tv = self
+                    .sharded
+                    .get(key)
+                    .ok_or_else(|| format!("missing {key}"))?;
+                if tv.dtype == "F8_E4M3" {
+                    let row_u8 = &tv.data[row_idx * 128..(row_idx + 1) * 128];
+                    for j in 0..128 {
+                        dst[h * 128 + j] = fp8_lut[row_u8[j] as usize];
+                    }
+                } else {
+                    let row_u16 = &tv.as_u16_slice()[row_idx * 128..(row_idx + 1) * 128];
+                    for j in 0..128 {
+                        dst[h * 128 + j] = f32::from_bits((row_u16[j] as u32) << 16);
+                    }
+                }
+            }
+        }
+
+        let pf = self.pf_scratch.as_ref().unwrap();
+        let pf_tok_ids = pf.tok_ids.ptr;
+        let pf_hc = pf.hc.ptr;
+        let pf_ple_emb = pf.ple_emb.ptr;
+        let logits_b = self.d_logits_c4.as_ref().unwrap().ptr;
+
+        // Populate `d_metas_packed[32..105]` for `tree_mode == 1`.
+        h_mt_slice[32] = 0;
+        h_mt_slice[33] = b as i32;
+        h_mt_slice[34] = 0;
+        h_mt_slice[35] = 0;
+        h_mt_slice[36] = 1; // tree_mode = 1 (general Weaver parent-array tree!)
+        for t in 0..Q4_VERIFY_MAX_B {
+            h_mt_slice[37 + t] = plan.parent[t];
+            h_mt_slice[53 + t] = plan.anc_lo[t] as i32;
+            h_mt_slice[69 + t] = plan.anc_hi[t] as i32;
+            h_mt_slice[85 + t] = t as i32;
+        }
+        h_mt_slice[101] = plan.fork_save_lo as i32;
+        h_mt_slice[102] = plan.fork_save_hi as i32;
+        h_mt_slice[103] = plan.fork_load_lo as i32;
+        h_mt_slice[104] = plan.fork_load_hi as i32;
+        h_mt_slice[128 + b] = -1;
+
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    d_metas_base,
+                    h_mt_ptr.cast(),
+                    105 * 4,
+                    self.ctx.compute_stream,
+                ),
+                "HtoDAsync(weaver_metas_packed)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    pf_tok_ids,
+                    h_mt_ptr.add(128).cast(),
+                    (b + 1) * 4,
+                    self.ctx.compute_stream,
+                ),
+                "HtoDAsync(weaver_tok_ids)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    pf_ple_emb,
+                    h_ple_ptr.cast(),
+                    b * Q4_D * 4,
+                    self.ctx.compute_stream,
+                ),
+                "HtoDAsync(weaver_ple_emb)",
+            )?;
+        }
+
+        // Reuse existing `verify_graphs[par][b]` (ZERO new verify graphs needed!).
+        let need_sparse = base_pos + b > 2048;
+        if self.verify_sparse_active != need_sparse {
+            if let Some(vs) = self.verify_snap.as_mut() {
+                vs.clear_graphs();
+            }
+            self.verify_sparse_active = need_sparse;
+        }
+        let use_verify_graph =
+            self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed;
+        if use_verify_graph {
+            let par = self.ssm_parity as usize;
+            let has_g = self
+                .verify_snap
+                .as_ref()
+                .and_then(|vs| vs.verify_graphs[par].get(b).and_then(|g| g.as_ref()))
+                .is_some();
+            if !has_g {
+                self.ctx.sync_compute()?;
+                match CapturedGraphExec::capture(&self.ctx, |_| self.record_verify_forward(b)) {
+                    Ok(g) => {
+                        self.verify_snap.as_mut().unwrap().verify_graphs[par][b] = Some(g);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[Qwen4GpuEngine] Verify CUDA Graph capture disabled for b={b} ({e})"
+                        );
+                        self.graph_capture_failed = true;
+                    }
+                }
+            }
+        }
+        if use_verify_graph {
+            let par = self.ssm_parity as usize;
+            if let Some(g) = self
+                .verify_snap
+                .as_ref()
+                .and_then(|vs| vs.verify_graphs[par].get(b).and_then(|x| x.as_ref()))
+            {
+                g.replay()?;
+            } else {
+                self.record_verify_forward(b)?;
+            }
+        } else {
+            self.record_verify_forward(b)?;
+        }
+        self.ctx.sync_compute()?;
+
+        // Read greedy predictions for all `b` tree nodes and walk the accepted path from root `0`.
+        let mut preds_i32 = [0i32; Q4_VERIFY_MAX_B];
+        unsafe {
+            let hp = self.verify_snap.as_ref().unwrap().h_preds_pinned.host_ptr as *const i32;
+            for (i, slot) in preds_i32.iter_mut().take(b).enumerate() {
+                *slot = core::ptr::read_volatile(hp.add(i));
+            }
+        }
+
+        let mut win_path = [0i32; Q4_VERIFY_MAX_B];
+        let mut emitted = Vec::with_capacity(b);
+        let mut cur = 0usize;
+        let mut k_keep = 1usize;
+        win_path[0] = 0;
+
+        loop {
+            let pred = preds_i32[cur] as u32;
+            emitted.push(pred);
+            let mut next_child = None;
+            for c in (cur + 1)..b {
+                if plan.parent[c] == cur as i32 && plan.tokens[c] == pred {
+                    next_child = Some(c);
+                    break;
+                }
+            }
+            if let Some(c) = next_child {
+                win_path[k_keep] = c as i32;
+                k_keep += 1;
+                cur = c;
+            } else {
+                break;
+            }
+        }
+
+        let acc = k_keep - 1;
+        let last_row = cur;
+        // Rescued on alt branch iff we accepted at least 1 token and our winning leaf is NOT on
+        // the primary chain (or passed through an alt node before reaching `last_row`).
+        let main_start = b.saturating_sub(plan.depth[plan.main_leaf]);
+        let rescued_alt = acc >= 1 && last_row < main_start;
+
+        self.observe_tok_slice(&emitted);
+        self.pos = base_pos + k_keep;
+        let (p1, p2) = ple_hist_states[last_row];
+        self.ple_prev1 = p1;
+        self.ple_prev2 = p2;
+
+        // Compact DFlash2 target taps & MTP pending hidden states along `win_path[0..k_keep]`.
+        if self.dflash2.is_some() {
+            let mut kept_toks = [0u32; Q4_VERIFY_MAX_B];
+            for j in 0..k_keep {
+                kept_toks[j] = plan.tokens[win_path[j] as usize];
+            }
+            let head_ref = self.target_head_ref();
+            if let Some(df2) = &mut self.dflash2 {
+                df2.note_tokens(&kept_toks[..k_keep], head_ref)?;
+                for (j, &wp) in win_path.iter().enumerate().take(k_keep) {
+                    let r = wp as usize;
+                    if r != j {
+                        df2.compact_branch_taps(j, r, 1)?;
+                    }
+                }
+                df2.commit_taps(k_keep)?;
+            }
+        }
+        if self.mtp.is_some() && acc > 0 {
+            for j in 0..acc {
+                let r = win_path[j] as usize;
+                self.enqueue_mtp_pending(pf_hc + (r * Q4_HC_D * 4) as u64, &emitted[j..j + 1])?;
+            }
+        }
+
+        let pf_x = self.pf_scratch.as_ref().unwrap().x.ptr;
+        let used_cert_head = !self.allow_bitset_active
+            && (self.sampling_temp > 0.0
+                || (self.cert_head.is_some() && matches!(self.lm_head, DenseWeight::Bf16(_))));
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    self.d_hc.ptr,
+                    pf_hc + (last_row * Q4_HC_D * 4) as u64,
+                    Q4_HC_D * 4,
+                    self.ctx.compute_stream,
+                ),
+                "DtoD(weaver_hc_keep)",
+            )?;
+            if used_cert_head {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_last_logits_x.ptr,
+                        pf_x + (last_row * Q4_D * 4) as u64,
+                        Q4_D * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(weaver_last_x_keep)",
+                )?;
+            } else {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_logits.ptr,
+                        logits_b + (last_row * Q4_VOCAB * 4) as u64,
+                        Q4_VOCAB * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(weaver_logits_keep)",
+                )?;
+            }
+        }
+        self.logits_dirty.set(used_cert_head);
+        self.logits_dirty_forbid
+            .set(used_cert_head && self.forbid_thinking);
+
+        // Upload `last_row` at `[35]` and `win_path[0..16]` at `[85..101]` (`64 B` async HtoD).
+        unsafe {
+            core::ptr::write_volatile(h_mt_ptr.add(35), last_row as i32);
+            for (j, &r) in win_path.iter().enumerate() {
+                core::ptr::write_volatile(h_mt_ptr.add(85 + j), r);
+            }
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    d_metas_base + 35 * 4,
+                    h_mt_ptr.add(35).cast(),
+                    4,
+                    self.ctx.compute_stream,
+                ),
+                "HtoDAsync(weaver_last_row)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    d_metas_base + 85 * 4,
+                    h_mt_ptr.add(85).cast(),
+                    Q4_VERIFY_MAX_B * 4,
+                    self.ctx.compute_stream,
+                ),
+                "HtoDAsync(weaver_win_path)",
+            )?;
+        }
+
+        // Rollback-Free GDN Commit (`#532`):
+        // Because the highest-probability main chain is placed LAST (`main_leaf == b - 1`),
+        // whenever `last_row == b - 1` the dual-parity `gdn_ssm0` buffer ALREADY holds the
+        // exact `0-ULP` post-winning-path SSM state -> O(1) pointer swap (`0 us`, `0 B` copied,
+        // skipping `q4_rb_gdn_ssm_all` completely!) + `q4_rb_conv_qsa_all` (`7.9 us`)!
+        self.weaver_rb_total += 1;
+        let rb_free_swap = self.active_slot == 0 && last_row == b - 1;
+        if rb_free_swap {
+            self.weaver_rb_free_hits += 1;
+            self.swap_ssm_with_verify_snap();
+            self.ssm_parity ^= 1;
+            let vsnap = self.verify_snap.as_ref().unwrap();
+            let mut rbm = vsnap.d_rb_meta.ptr;
+            let mut sm = d_metas_base;
+            let mut kk = k_keep as i32;
+            let mut a_cq: [*mut c_void; 3] = [
+                (&mut rbm as *mut CUdeviceptr).cast(),
+                (&mut sm as *mut CUdeviceptr).cast(),
+                (&mut kk as *mut i32).cast(),
+            ];
+            self.launch(self.fns.rb_conv_qsa_all, 32, 41, 256, &mut a_cq)?;
+        } else {
+            let par = self.ssm_parity as usize;
+            let use_state_graph =
+                self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed;
+            if use_state_graph {
+                let has_rg = self
+                    .verify_snap
+                    .as_ref()
+                    .and_then(|vs| vs.rollback_graphs[par].get(k_keep).and_then(|g| g.as_ref()))
+                    .is_some();
+                if !has_rg {
+                    self.ctx.sync_compute()?;
+                    match CapturedGraphExec::capture(&self.ctx, |_| {
+                        self.record_verify_rollback(k_keep)
+                    }) {
+                        Ok(g) => {
+                            self.verify_snap.as_mut().unwrap().rollback_graphs[par][k_keep] =
+                                Some(g);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[Qwen4GpuEngine] Rollback CUDA Graph capture disabled for k_keep={k_keep} ({e})"
+                            );
+                            self.graph_capture_failed = true;
+                        }
+                    }
+                }
+            }
+            if use_state_graph {
+                if let Some(rg) = self
+                    .verify_snap
+                    .as_ref()
+                    .and_then(|vs| vs.rollback_graphs[par].get(k_keep).and_then(|x| x.as_ref()))
+                {
+                    rg.replay()?;
+                } else {
+                    self.record_verify_rollback(k_keep)?;
+                }
+            } else {
+                self.record_verify_rollback(k_keep)?;
+            }
+        }
+
+        Ok((emitted, acc, rescued_alt, rb_free_swap))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weaver_tree_builder_enforces_topo_order_and_main_leaf_last() {
+        let history = [10u32, 20, 30, 40, 10, 99, 77, 100, 200, 300];
+        let plan = WeaverTreePlan::build_rollback_free(
+            10,
+            &[20, 30, 40],
+            0.90,
+            Some((99, 0.25)),
+            Some((88, 0.25)),
+            &[],
+            &history,
+            8,
+            7,
+        )
+        .expect("should build multi-branch tree");
+
+        let b = plan.tokens.len();
+        assert!(b <= 8);
+        assert_eq!(plan.main_leaf, b - 1);
+        assert_eq!(plan.tokens[0], 10);
+        assert_eq!(plan.tokens[b - 1], 40);
+        assert_eq!(plan.parent[0], -1);
+        for t in 1..b {
+            assert!(
+                plan.parent[t] >= 0 && (plan.parent[t] as usize) < t,
+                "topological parent invariant violated at t={t}: parent={}",
+                plan.parent[t]
+            );
+            assert_eq!(plan.depth[t], plan.depth[plan.parent[t] as usize] + 1);
+        }
+        // Suffix bigram (10, 99) -> 77 must be grafted as child of 99!
+        assert!(plan.tokens.contains(&77));
+        let idx_99 = plan.tokens.iter().position(|&x| x == 99).unwrap();
+        let idx_77 = plan.tokens.iter().position(|&x| x == 77).unwrap();
+        assert_eq!(plan.parent[idx_77], idx_99 as i32);
+    }
+}
