@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1020" width="1600" height="1020" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#080C18"/>
+      <stop offset="100%" stop-color="#10182D"/>
+    </linearGradient>
+    <linearGradient id="lsBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FDE047"/>
+    </linearGradient>
+    <linearGradient id="bsBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1600" height="1020" fill="url(#bg)"/>
+
+  <!-- Header with Mandatory UTC Date, Both Engine Versions & Short SHAs, GPU/Power/Quant/KV Specs -->
+  <rect x="44" y="18" width="262" height="26" rx="6" fill="#1E293B" stroke="#F59E0B" stroke-width="1.3"/>
+  <text x="175" y="36" fill="#FDE047" font-size="11.2" font-weight="800" text-anchor="middle">RIVAL REMATCH #526 • 2026-12-07 UTC</text>
+  <text x="318" y="38" fill="#F8FAFC" font-size="19.6" font-weight="800">Qwen4-35B-A3B NVFP4 — LeanSonic v2.11.0 (d1c116f) vs Basalt v0.7.0 (bf55f01d) / v0.7.1 (f60662b9)</text>
+  <text x="44" y="64" fill="#94A3B8" font-size="12.5" font-weight="500">GPU: NVIDIA RTX PRO 5000 72 GB Blackwell (sm_120a, 110 SMs, 300 W, Driver 595.99.02, nvcc 13.0.88) • NVFP4 MoE + INT8 &amp; FP16 QSA KV + Engram RAM • Interleaved ABBA + Δ% vs #518</text>
+
+  <!-- Card Left: LeanSonic v2.11.0 (d1c116f) -->
+  <rect x="44" y="82" width="744" height="180" rx="14" fill="#171422" stroke="#F59E0B" stroke-width="2.2"/>
+  <text x="68" y="112" fill="#FDE047" font-size="16.2" font-weight="800">LeanSonic v2.11.0 (d1c116f) — Preset B-Q6Q8 + Lossless Q8 PLE</text>
+  <rect x="614" y="93" width="152" height="24" rx="5" fill="#78350F"/>
+  <text x="690" y="110" fill="#FDE68A" font-size="11.4" font-weight="700" text-anchor="middle">MIT • Pure Rust + PTX</text>
+  <text x="68" y="140" fill="#E2E8F0" font-size="12.2">• Weights &amp; KV: NVFP4 MoE + Q6/Q8 Dense + Q8 HC (1.56 GB/tok) • INT8/FP16 QSA KV • Lossless Q8_0 mmap PLE</text>
+  <text x="68" y="162" fill="#E2E8F0" font-size="12.2">• Drafters &amp; Loop: Q4 DFlash 2 + 32K+1024-ctx Head • Adaptive Q4 MTP + Suffix • Native Looped T=1..3 (#522)</text>
+  <text x="68" y="184" fill="#6EE7B7" font-size="12.2" font-weight="700">• Footprint Winner ★: 20.09 GiB static (22.71 GiB smi @ 16K) • 23.04 GiB Host RAM (-33.9% vs v0.7.1!)</text>
+  <text x="68" y="206" fill="#E2E8F0" font-size="12.1">• Quality &amp; Proofs ★: Eval-KLD 0.0015 vs BF16 (Top-1 99.41%!) • 33 Qwen4 Lean 4 Theorems • 100% 0-ULP Exact</text>
+  <text x="68" y="240" fill="#FDE047" font-size="12.2" font-weight="800">Leads ★: Short Solo (272.6) • Greedy MTP (538.2) • C=8 Mixed (1,098) • VRAM (-3.6 GiB) • RAM (-11.8 GiB)</text>
+
+  <!-- Card Right: Basalt v0.7.0 (bf55f01d0f) / v0.7.1 (main@f60662b97e) -->
+  <rect x="812" y="82" width="744" height="180" rx="14" fill="#0D192B" stroke="#38BDF8" stroke-width="2.2"/>
+  <text x="836" y="112" fill="#38BDF8" font-size="16.0" font-weight="800">Basalt v0.7.1 (main@f60662b9) &amp; v0.7.0 (bf55f01d) — Official Pack</text>
+  <rect x="1392" y="93" width="142" height="24" rx="5" fill="#0C4A6E"/>
+  <text x="1463" y="110" fill="#7DD3FC" font-size="11.4" font-weight="700" text-anchor="middle">MIT • C++20 + CUDA</text>
+  <text x="836" y="140" fill="#E2E8F0" font-size="12.2">• Official v0.7.0 Pack (34.38 GB): NVFP4 MoE + W8A8 Stream-K Prefill + Q6_K/Q8_0 Decode + IQ4_NL PLE</text>
+  <text x="836" y="162" fill="#E2E8F0" font-size="12.2">• Drafters &amp; Batch: NVFP4 DFlash 2 + Continuous Batched DFlash 2 (C=1..64) • Q2_0 Expert MTP + Suffix</text>
+  <text x="836" y="184" fill="#94A3B8" font-size="12.2">• Footprint: 26.31 GiB VRAM / 34.84 GiB Host RAM (v0.7.1) • 27.63 GiB VRAM / 38.72 GiB RAM (v0.7.0 tag)</text>
+  <text x="836" y="206" fill="#E2E8F0" font-size="12.1">• Δ vs #518 (v0.6.2): Prefill +73–80% • 19.4K→2K DF2 +58.3% • C=32 Mixed +89.1% • Host RAM -27.2% (IQ4 PLE)</text>
+  <text x="836" y="240" fill="#7DD3FC" font-size="12.1" font-weight="800">Leads ★: 16K/64K Prefill (24.8K/23.4K) • DFlash 2 (974 struct / 635 19K) • C=32 DF2 (1,833 Mix / 2,761 JSON)</text>
+
+  <!-- Panel Left: Prefill (16K & 64K ABBA) + 19.4K->2K Real Technical Code -->
+  <rect x="44" y="278" width="744" height="516" rx="14" fill="#0E1628" stroke="#334155" stroke-width="1.5"/>
+  <text x="68" y="309" fill="#F8FAFC" font-size="17.2" font-weight="800">1. Uncached Prefill (ABBA) &amp; Long-Context 19.4K→2K Real Code</text>
+  <text x="68" y="329" fill="#94A3B8" font-size="11.6">reused_tokens = 0 • Prefill Scale: 0.0185 px/(tok/s) • Long-Code Decode Scale: 0.42 px/(tok/s) • Δ% vs #518</text>
+
+  <!-- 16K Prefill (FP16 KV): LS 14083*0.0185=261, BS 22908*0.0185=424 -->
+  <text x="68" y="365" fill="#F8FAFC" font-size="12.8" font-weight="700">16K Prefill (FP16 KV)</text>
+  <text x="68" y="381" fill="#94A3B8" font-size="10.8">16,676 tok uncached</text>
+  <rect x="236" y="349" width="261" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="505" y="363" fill="#FDE047" font-size="11.1" font-weight="700">14,083 tok/s (+1.9% vs #518)</text>
+  <rect x="236" y="371" width="424" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="246" y="385" fill="#08101E" font-size="11.1" font-weight="800">Basalt v0.7.1: 22,908 tok/s (723 ms, +72.8% vs #518 ★)</text>
+
+  <!-- 16K Prefill (INT8 KV): LS 14073*0.0185=260, BS 24797*0.0185=459 -->
+  <text x="68" y="419" fill="#F8FAFC" font-size="12.8" font-weight="700">16K Prefill (INT8 KV)</text>
+  <text x="68" y="435" fill="#94A3B8" font-size="10.8">Matched INT8 QSA KV</text>
+  <rect x="236" y="403" width="260" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="504" y="417" fill="#FDE047" font-size="11.1" font-weight="700">14,073 tok/s (22.71 GiB VRAM)</text>
+  <rect x="236" y="425" width="459" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="246" y="439" fill="#08101E" font-size="11.0" font-weight="800">Basalt: 24,452 v0.7.1 / 24,797 v0.7.0 (+75–80% vs #518 ★)</text>
+
+  <!-- 64K Prefill (INT8 & FP16): LS 13482*0.0185=249, BS 23375*0.0185=432 -->
+  <text x="68" y="473" fill="#F8FAFC" font-size="12.8" font-weight="700">64K Prefill (INT8/FP16)</text>
+  <text x="68" y="489" fill="#94A3B8" font-size="10.8">65.8K–66.6K uncached</text>
+  <rect x="236" y="457" width="249" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="493" y="471" fill="#FDE047" font-size="11.0" font-weight="700">13,482 INT8 / 13,497 FP16 (+4.9% vs #518)</text>
+  <rect x="236" y="479" width="432" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="246" y="493" fill="#08101E" font-size="10.9" font-weight="800">Basalt: 23,004 v0.7.1 / 23,375 v0.7.0 INT8 • 20,798 FP16 (+65% ★)</text>
+
+  <line x1="68" y1="516" x2="764" y2="516" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="68" y="542" fill="#F8FAFC" font-size="14.8" font-weight="800">Long-Context Real Technical Code (~19.4K Prompt → 2,048 Greedy Tokens)</text>
+
+  <!-- RealCode Solo: LS 238.2*0.42=100, BS 258.3*0.42=108 -->
+  <text x="68" y="578" fill="#E2E8F0" font-size="12.6" font-weight="700">Solo (--spec 0)</text>
+  <text x="68" y="594" fill="#94A3B8" font-size="10.8">1-token greedy verify</text>
+  <rect x="236" y="562" width="100" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="344" y="576" fill="#FDE047" font-size="11.2" font-weight="700">238.2 tok/s (4.20 ms/tok, +16.0% vs #518)</text>
+  <rect x="236" y="584" width="108" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="352" y="598" fill="#7DD3FC" font-size="11.2" font-weight="800">258.3 tok/s (3.87 ms/tok, +23.6% vs #518, +8.4% ★)</text>
+
+  <!-- RealCode MTP: LS 390.3*0.42=164, BS 434.3*0.42=182 -->
+  <text x="68" y="638" fill="#E2E8F0" font-size="12.6" font-weight="700">Native 1-Layer MTP</text>
+  <text x="68" y="654" fill="#94A3B8" font-size="10.8">0-ULP == Solo (6b9865f7)</text>
+  <rect x="236" y="622" width="164" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="408" y="636" fill="#FDE047" font-size="11.2" font-weight="700">390.3 tok/s (59.1% acc, +69.7% vs #518)</text>
+  <rect x="236" y="644" width="182" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="426" y="658" fill="#7DD3FC" font-size="11.2" font-weight="800">434.3 tok/s (2.30 ms/tok, +34.1% vs #518, +11.3% ★)</text>
+
+  <!-- RealCode DFlash2: LS 443.2*0.42=186, BS 635.3*0.42=267 -->
+  <text x="68" y="698" fill="#E2E8F0" font-size="12.6" font-weight="700">DFlash 2 Block Draft</text>
+  <text x="68" y="714" fill="#94A3B8" font-size="10.8">0-ULP == Solo (6b9865f7)</text>
+  <rect x="236" y="682" width="186" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="430" y="696" fill="#FDE047" font-size="11.2" font-weight="700">443.2 tok/s (3.27 t/w, +35.5% vs #518)</text>
+  <rect x="236" y="704" width="267" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="511" y="718" fill="#7DD3FC" font-size="11.2" font-weight="800">635.3 tok/s (+58.3% vs #518, +43% ★)</text>
+
+  <!-- Resource Callout Strip inside Left Panel -->
+  <rect x="68" y="740" width="696" height="38" rx="8" fill="#162038" stroke="#334155" stroke-width="1"/>
+  <text x="82" y="764" fill="#6EE7B7" font-size="11.1" font-weight="700">Memory &amp; KLD Winner ★ — LeanSonic: 23.04 GiB RAM (-33.9% vs 34.84 GiB) • 22.71 vs 26.31 GiB VRAM • KLD 0.0015 vs 0.0196</text>
+
+  <!-- Panel Right: Standard 3-Fixture Decode (conv, struct, prose) & C=1..32 Concurrency -->
+  <rect x="812" y="278" width="744" height="516" rx="14" fill="#0E1628" stroke="#334155" stroke-width="1.5"/>
+  <text x="836" y="309" fill="#F8FAFC" font-size="17.2" font-weight="800">2. Standard Decode Fixtures (conv / struct / prose) &amp; Concurrency</text>
+  <text x="836" y="329" fill="#94A3B8" font-size="11.5">Identical .ids prompts (INT8 KV) • Decode Scale: 0.23 px/(tok/s) • Concurrency Scale: 0.095 px/(tok/s)</text>
+
+  <!-- Solo Avg across conv/struct/prose: LS 272.6*0.23=63, BS 259.4*0.23=60 -->
+  <text x="836" y="365" fill="#E2E8F0" font-size="12.6" font-weight="700">Solo (conv/struct/prose)</text>
+  <text x="836" y="381" fill="#94A3B8" font-size="10.8">--spec 0 (short ctx)</text>
+  <rect x="1022" y="349" width="63" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="1093" y="363" fill="#FDE047" font-size="11.2" font-weight="800">272.6 / 264.3 / 270.6 tok/s (+19% vs #518 • +2.0–5.1% WIN ★)</text>
+  <rect x="1022" y="371" width="60" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="1090" y="385" fill="#7DD3FC" font-size="11.1" font-weight="700">259.4 / 259.2 / 259.1 tok/s (+3.2–4.7% vs #518)</text>
+
+  <!-- MTP across conv / prose: LS 424.5*0.23=98, BS 385.5*0.23=89 -->
+  <text x="836" y="423" fill="#E2E8F0" font-size="12.6" font-weight="700">MTP (conv / prose)</text>
+  <text x="836" y="439" fill="#94A3B8" font-size="10.8">1-Layer MTP drafter</text>
+  <rect x="1022" y="407" width="98" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="1128" y="421" fill="#FDE047" font-size="11.1" font-weight="800">424.5 (374.1 t=0.6) / 367.8 tok/s (greedy +10.1% / +7.1% ★)</text>
+  <rect x="1022" y="429" width="89" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="1119" y="443" fill="#7DD3FC" font-size="11.1" font-weight="700">385.5 (67.0% acc) / 343.5 tok/s (t=0.6 +3.0% / +2.9%)</text>
+
+  <!-- MTP struct: LS 538.2*0.23=124, BS 512.1*0.23=118 -->
+  <text x="836" y="481" fill="#E2E8F0" font-size="12.6" font-weight="700">MTP (struct JSON)</text>
+  <text x="836" y="497" fill="#94A3B8" font-size="10.8">Greedy structured array</text>
+  <rect x="1022" y="465" width="124" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="1154" y="479" fill="#FDE047" font-size="11.1" font-weight="800">538.2 (2K) / 524.6 (EOS) tok/s (+55% vs #518 • +2.4–5.1% ★)</text>
+  <rect x="1022" y="487" width="118" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="1148" y="501" fill="#7DD3FC" font-size="11.1" font-weight="700">512.1 tok/s (76.9% acc, 2.86 draft, -4.3% vs #518)</text>
+
+  <!-- DFlash 2 conv / prose: LS 441.0*0.23=101, BS 472.3*0.23=109 -->
+  <text x="836" y="539" fill="#E2E8F0" font-size="12.6" font-weight="700">DFlash 2 (conv / prose)</text>
+  <text x="836" y="555" fill="#94A3B8" font-size="10.8">Conversation &amp; Odyssey</text>
+  <rect x="1022" y="523" width="101" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="1131" y="537" fill="#FDE047" font-size="11.0" font-weight="700">441.0 (404.3 t=0.6) / 352.1 tok/s (+87% / +58% vs #518)</text>
+  <rect x="1022" y="545" width="109" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="1139" y="559" fill="#7DD3FC" font-size="11.0" font-weight="800">472.3 (450 v0.7.0) / 361.8 tok/s (342 v0.7.0 • v0.7.1 +6.5% ★)</text>
+
+  <!-- DFlash 2 struct: LS 920.1*0.23=212, BS 974.3*0.23=224 -->
+  <text x="836" y="597" fill="#E2E8F0" font-size="12.6" font-weight="700">DFlash 2 (struct JSON)</text>
+  <text x="836" y="613" fill="#94A3B8" font-size="10.8">High-acceptance JSON</text>
+  <rect x="1022" y="581" width="212" height="19" rx="4" fill="url(#lsBar)"/>
+  <text x="1242" y="595" fill="#FDE047" font-size="11.0" font-weight="700">920.1 tok/s (96.5%, 7.75 t/w, +99% vs #518)</text>
+  <rect x="1022" y="603" width="224" height="19" rx="4" fill="url(#bsBar)"/>
+  <text x="1254" y="617" fill="#7DD3FC" font-size="11.0" font-weight="800">968.5–974.3 tok/s (+8.4% vs #518, +5.9% ★)</text>
+
+  <line x1="836" y1="635" x2="1532" y2="635" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="836" y="659" fill="#F8FAFC" font-size="14.6" font-weight="800">Multi-Slot Concurrent Throughput (256 Greedy tok/req, Mixed &amp; Structured JSON)</text>
+
+  <!-- Mixed C=8 & C=32: LS 1567.2*0.095=149, BS 1833.5*0.095=174 -->
+  <text x="836" y="691" fill="#E2E8F0" font-size="12.4" font-weight="700">Mixed 4-Domain (C=8/32)</text>
+  <text x="836" y="706" fill="#94A3B8" font-size="10.6">Code+JSON+Math+Prose</text>
+  <rect x="1022" y="676" width="149" height="18" rx="4" fill="url(#lsBar)"/>
+  <text x="1179" y="690" fill="#FDE047" font-size="11.0" font-weight="800">C=8: 1,097.7 (+4.5% WIN ★) • C=32: 1,567.2 (spec=0)</text>
+  <rect x="1022" y="697" width="174" height="18" rx="4" fill="url(#bsBar)"/>
+  <text x="1204" y="711" fill="#7DD3FC" font-size="11.0" font-weight="800">C=8: 1,050.1 • C=32: 1,833.5 (+89.1% vs #518, +17.0% ★)</text>
+
+  <!-- JSON C=4..32: LS 1468*0.095=139, BS 2761*0.095=262 -->
+  <text x="836" y="745" fill="#E2E8F0" font-size="12.4" font-weight="700">JSON Batch (C=4/8/32)</text>
+  <text x="836" y="760" fill="#94A3B8" font-size="10.6">Batched DFlash 2 showcase</text>
+  <rect x="1022" y="730" width="139" height="18" rx="4" fill="url(#lsBar)"/>
+  <text x="1169" y="744" fill="#FDE047" font-size="11.0" font-weight="700">729.5 (C=4) • 1,060.9 (C=8) • 1,468.0 (C=32, spec=0)</text>
+  <rect x="1022" y="751" width="262" height="18" rx="4" fill="url(#bsBar)"/>
+  <text x="1292" y="765" fill="#7DD3FC" font-size="11.0" font-weight="800">1,501 (C=4) • 2,079 (C=8) • 2,761.0 (C=32 ★)</text>
+
+  <!-- Bottom Summary Box: 3-Point Synthesis & Next-Stage Roadmap (#529 -> #530 -> #531) -->
+  <rect x="44" y="810" width="1512" height="162" rx="14" fill="#131B30" stroke="#F59E0B" stroke-width="1.8"/>
+  <text x="68" y="838" fill="#FDE047" font-size="15.8" font-weight="800">3-Point Rival Watch Synthesis (#518 v0.6.2 → #526 Official v0.7.0 / v0.7.1 Rematch &amp; Next Targets)</text>
+  <text x="68" y="865" fill="#6EE7B7" font-size="11.8" font-weight="700">1. LeanSonic v2.11.0 Edges Retained:</text>
+  <text x="294" y="865" fill="#E2E8F0" font-size="11.8">Leads Short Solo (272.6/264.3/270.6 vs 259.4/259.2/259.1), Greedy MTP (struct 538.2/524.6 vs 512.1), C=8 Mixed (1,097.7 vs 1,050.1),</text>
+  <text x="294" y="885" fill="#E2E8F0" font-size="11.8">Peak VRAM (-3.08 to -4.92 GiB), Host RAM RSS (23.04 vs 34.84 GiB, -33.9%), BF16 KLD (0.0015 vs 0.0196), &amp; 33 Lean 4 0-ULP proofs.</text>
+  <text x="68" y="912" fill="#38BDF8" font-size="11.8" font-weight="700">2. Basalt v0.7.0 / v0.7.1 Breakthroughs:</text>
+  <text x="308" y="912" fill="#E2E8F0" font-size="11.8">W8A8 Stream-K Prefill jumps +73–80% vs #518 (24.5–24.8K @ 16K, 23.0–23.4K @ 64K vs 14.1K / 13.5K); IQ4_NL PLE + QSA fixes</text>
+  <text x="308" y="932" fill="#E2E8F0" font-size="11.8">push 19.4K→2K DFlash 2 to 635.3 tok/s (+58.3%) &amp; struct to 974.3 tok/s; Batched DFlash 2 scales C=32 to 1,833.5 Mix / 2,761.0 JSON.</text>
+  <text x="68" y="957" fill="#FDE047" font-size="11.8" font-weight="700">3. Queued Surpass Roadmap:</text>
+  <text x="256" y="957" fill="#F8FAFC" font-size="11.8">#529 Adaptive MTP+DFlash2 B&lt;=16 Tree Verify (conv/prose) • #530 W8A8 Stream-K + W4A4 Prefill (25–28K+ tok/s) • #531 Batched DF2 C=32 (4,000+ tok/s).</text>
+
+  <!-- Mandatory Footer Metadata -->
+  <text x="44" y="998" fill="#64748B" font-size="10.9" font-weight="600">Measured: 2026-12-07 UTC • LeanSonic v2.11.0 (d1c116f) vs Basalt v0.7.0 (bf55f01d0f) &amp; v0.7.1 (main@f60662b97e) • RTX PRO 5000 72 GB (300 W, CUDA 13.0.88) • NVFP4 + INT8/FP16 KV + Engram RAM</text>
+  <text x="1556" y="998" fill="#64748B" font-size="10.9" font-weight="600" text-anchor="end">Receipt: docs/benchmarks/rival_basalt_v070_qwen4_20261207.json</text>
+</svg>

@@ -1,0 +1,344 @@
+{
+  "schema_version": "leansonic.rival_benchmark_watch.v3",
+  "measurement_date_utc": "2026-12-07",
+  "baseline_measurement_date_utc": "2026-12-05",
+  "issue": "#526",
+  "baseline_issues": ["#518", "#524"],
+  "release": "v2.11.1",
+  "summary_verdict": "Head-to-head ABBA rematch on RTX PRO 5000 72 GB (300 W): LeanSonic v2.11.0 (d1c116f) leads Short Solo (+2.0% to +5.1%), Greedy MTP (struct +2.4% to +5.1%, conv +10.1%, prose +7.1%), C=8 Mixed Concurrency (+4.5%), Peak VRAM (-2.9 to -4.9 GiB), Host RAM RSS (-33.9%, 23.04 vs 34.84 GiB), BF16 KLD (0.0015 vs 0.0196), and 0-ULP Lean 4 proofs; Basalt v0.7.0 (bf55f01d0f) / v0.7.1 (main@f60662b97e) surges ahead in 16K/64K Prefill (24,452-24,797 / 23,004-23,375 tok/s, +71% to +76%), DFlash 2 (struct 968.5-974.3, conv 469.7-472.3, 19.4K->2K Code 635.3 tok/s), and C=4..32 Batched DFlash 2 Concurrency (1,833.5 Mixed / 2,761.0 JSON tok/s), directly motivating #529, #530, and #531.",
+  "engines": {
+    "leansonic": {
+      "version": "v2.11.0",
+      "commit_short": "d1c116f",
+      "baseline_518_version": "v2.9.2",
+      "baseline_518_commit_short": "10f28c5",
+      "baseline_524_version": "v2.10.0",
+      "baseline_524_commit_short": "09b8309",
+      "license": "MIT",
+      "profile": "Preset B-Q6Q8 (gdn=q6, qsa=q6, shared=q8, hc=q8 [1.563 GB/tok] + 2-term mxf4nvf4.block_scale prefill MoE + PDL overlap)",
+      "kv_dtype_tested": ["fp16", "int8"],
+      "engram_ple_mode": "Lossless Q8_0 mmap + zero-PCIe-stall GPU-cached Q8 hot PLE + async double-buffered pinned prefill HtoD",
+      "dflash2_precision": "Q4 linear projections + 32K + 1,024-ctx shortlist draft head + post-HC block-input tap alignment + full 248,320-row CertHead verify (0-ULP greedy exact)",
+      "mtp_precision": "Q4 1-layer MTP + synchronized prefill/verify KV/PLE + online p_top1 adaptive cutoff + multi-occurrence SuffixDrafter consensus + b<=6 direct PDL MoE (0-ULP greedy exact)",
+      "static_vram_gib": 20.09,
+      "engine_vram_8k_int8_gib": 20.71,
+      "nvidia_smi_peak_vram_decode_int8_gib": 23.38,
+      "nvidia_smi_peak_vram_16k_int8_gib": 22.71,
+      "nvidia_smi_peak_vram_16k_fp16_gib": 22.90,
+      "nvidia_smi_peak_vram_64k_int8_gib": 23.23,
+      "nvidia_smi_peak_vram_64k_fp16_gib": 23.89,
+      "peak_host_rss_gib": 23.04,
+      "warm_load_s": 9.58,
+      "eval_kld_vs_bf16": {
+        "corpus": "real_code_16k.txt (4 chunks x ctx=256, 508 scored positions vs canonical Qwen4-35B-A3B BF16)",
+        "solo_decode_mean_kld": 0.001485,
+        "solo_decode_median_kld": 0.000058,
+        "solo_decode_p99_kld": 0.017154,
+        "solo_decode_top1_pct": 99.41,
+        "prefill_mean_kld": 0.001742,
+        "prefill_p99_kld": 0.013745,
+        "prefill_top1_pct": 99.41
+      }
+    },
+    "basalt": {
+      "repo": "https://github.com/jesdga95/basalt",
+      "official_release_version": "v0.7.0",
+      "official_release_commit_short": "bf55f01d0f",
+      "patch_release_version": "v0.7.1",
+      "patch_release_commit_short": "7f065b409b",
+      "latest_main_commit_short": "f60662b97e",
+      "baseline_518_version": "v0.6.2",
+      "baseline_518_commit_short": "89c9403421",
+      "note_on_versions": "Both exact tag v0.7.0 (bf55f01d0f) and latest main@f60662b97e (v0.7.1 + qwen4exp dense_tc_one/hc fixes b4c409f7 & 7cce35ab) were built and measured against the official jesdga/Qwen4-35B-A3B-Basalt pack (34,384,266,513 B). v0.7.1/main@f60662b97e fixes v0.7.0 decode/memory regressions (-1.30 GiB VRAM, -3.88 GiB RSS, +4.9% conv / +5.7% prose decode) while v0.7.0 is ~1.4% higher on raw prefill; both are recorded below.",
+      "license": "MIT",
+      "official_hf_pack": "jesdga/Qwen4-35B-A3B-Basalt/Qwen4-35B-A3B-NVFP4.basalt",
+      "official_pack_bytes": 34384266513,
+      "baseline_518_q8ple_pack_bytes": 46176597878,
+      "profile": "NVFP4 routed MoE + W8A8 INT8 Stream-K prefill & Q6_K/Q8_0 decode dense + hc8 + rebuilt IQ4_NL PLE (--ple-io ram)",
+      "kv_dtype_tested": ["fp16", "int8"],
+      "dflash2_precision": "NVFP4 rounded q/k/v/o/gate/up/down + Q8_0 fc/conv + 32K + 1,024-ctx draft_vocab + continuous batched DFlash 2",
+      "mtp_precision": "Q8_0/BF16 dense + Q2_0 experts + 32K draft_vocab + adaptive joint-acceptance window",
+      "nvidia_smi_peak_vram_decode_int8_gib": 24.31,
+      "nvidia_smi_peak_vram_16k_64k_int8_v071_gib": 26.31,
+      "nvidia_smi_peak_vram_16k_64k_fp16_v071_gib": 26.93,
+      "nvidia_smi_peak_vram_16k_64k_int8_v070_gib": 27.63,
+      "peak_host_rss_v071_gib": 34.84,
+      "peak_host_rss_v070_gib": 38.72,
+      "baseline_518_peak_host_rss_gib": 47.89,
+      "published_bf16_kld_doc_ref": {
+        "note": "Reported in Basalt docs/precision/qwen4-35b-a3b.md on 28 written conversations (12,383 assistant rows)",
+        "mean_kld": 0.0196,
+        "top1_pct": 95.69
+      }
+    }
+  },
+  "hardware": {
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "arch": "sm_120a",
+    "sm_count": 110,
+    "l2_mib": 96,
+    "power_limit_w": 300,
+    "driver_version": "595.99.02",
+    "cuda_compiler": "nvcc V13.0.88 (shared identical toolchain)",
+    "cpu": "AMD Ryzen 9 9900X (12 cores)",
+    "host_ram_gib": 186,
+    "host_ram_read_gbs": 58.4,
+    "pcie_link": "PCIe 5.0 x8 (28.9 GB/s HtoD)",
+    "checkpoint_source": "RadixArk/Qwen4-35B-A3B-NVFP4 + RadixArk/Qwen4-35B-A3B-Dflash2 (and official jesdga/Qwen4-35B-A3B-Basalt v0.7.0 pack)",
+    "exclusive_gpu_lock": "flock -x /tmp/gpu1.lock (CUDA_DEVICE_ORDER=PCI_BUS_ID)"
+  },
+  "spot_check_pack_and_tag_matrix_int8_dflash2": {
+    "basalt_v070_tag_bf55f01d0f_official_34gb_pack": {
+      "pp16384_tok_s": 24797.0,
+      "pp65536_tok_s": 23374.9,
+      "tg_conv_tok_s": 450.18,
+      "tg_struct_tok_s": 960.75,
+      "tg_prose_tok_s": 342.29,
+      "peak_vram_gib": 27.631,
+      "peak_rss_gib": 38.721
+    },
+    "basalt_v071_main_f60662b97e_official_34gb_pack": {
+      "pp16384_tok_s": 24451.8,
+      "pp65536_tok_s": 23003.6,
+      "tg_conv_tok_s": 472.28,
+      "tg_struct_tok_s": 974.34,
+      "tg_prose_tok_s": 361.79,
+      "peak_vram_gib": 26.328,
+      "peak_rss_gib": 34.841
+    },
+    "basalt_v071_main_f60662b97e_legacy_46gb_q8ple_pack": {
+      "pp16384_tok_s": 17591.2,
+      "pp65536_tok_s": 16923.2,
+      "tg_conv_tok_s": 391.28,
+      "tg_struct_tok_s": 922.15,
+      "tg_prose_tok_s": 347.41,
+      "peak_vram_gib": 26.869,
+      "peak_rss_gib": 45.248
+    }
+  },
+  "prefill_abba": {
+    "reused_prefix_tokens": 0,
+    "exact_16k_tokens": 16676,
+    "leansonic_16k_fp16": {
+      "cold_tok_s": [12515.1, 13291.1],
+      "warm_tok_s": [14082.7, 14016.6],
+      "warm_ms": [1184.15, 1189.73],
+      "baseline_518_v292_warm_tok_s": 13822.3,
+      "delta_vs_518_pct": 1.88
+    },
+    "basalt_v071_16k_fp16": {
+      "mean_engine_tok_s": [22907.7, 22799.4],
+      "warm_wall_tok_s": [22847.9, 22829.6],
+      "prompt_ms": 723.0,
+      "baseline_518_v062_warm_tok_s": 13256.0,
+      "delta_vs_518_pct": 72.81
+    },
+    "leansonic_16k_int8": {
+      "cold_tok_s": [13337.8, 13332.6],
+      "warm_tok_s": [14073.0, 14067.1],
+      "warm_ms": [1184.96, 1185.46],
+      "baseline_524_v2100_warm_tok_s": 14392.7
+    },
+    "basalt_v071_16k_int8": {
+      "mean_engine_tok_s": [24117.8, 24032.9],
+      "spot_mean_engine_tok_s": 24451.8,
+      "v070_tag_mean_engine_tok_s": 24797.0,
+      "warm_wall_tok_s": [24117.5, 24113.8],
+      "prompt_ms": 685.0,
+      "baseline_518_v062_warm_tok_s": 13793.2,
+      "delta_vs_518_pct": 74.85
+    },
+    "leansonic_64k_tokens": 65828,
+    "basalt_64k_tokens": 66617,
+    "leansonic_64k_fp16": {
+      "cold_tok_s": [13370.2, 13317.7],
+      "warm_tok_s": [13497.0, 13436.5],
+      "warm_ms": [4877.24, 4899.21],
+      "baseline_518_v292_warm_tok_s": 12867.4,
+      "delta_vs_518_pct": 4.89
+    },
+    "basalt_v071_64k_fp16": {
+      "mean_engine_tok_s": [20798.4, 20765.9],
+      "warm_wall_tok_s": [20776.9, 20740.5],
+      "prompt_ms": 3196.0,
+      "baseline_518_v062_warm_tok_s": 13347.4,
+      "delta_vs_518_pct": 55.82
+    },
+    "leansonic_64k_int8": {
+      "cold_tok_s": [13359.8, 13360.7],
+      "warm_tok_s": [13482.0, 13481.7],
+      "warm_ms": [4882.65, 4882.77],
+      "baseline_524_v2100_warm_tok_s": 13982.7
+    },
+    "basalt_v071_64k_int8": {
+      "mean_engine_tok_s": [22845.3, 22853.2],
+      "spot_mean_engine_tok_s": 23003.6,
+      "v070_tag_mean_engine_tok_s": 23374.9,
+      "warm_wall_tok_s": [22789.9, 22795.4],
+      "prompt_ms": 2914.0,
+      "baseline_518_v062_warm_tok_s": 13939.5,
+      "delta_vs_518_pct": 63.95
+    }
+  },
+  "decode_16k_to_2k_real_code_greedy": {
+    "leansonic_prompt_tokens": 20032,
+    "basalt_prompt_tokens": 19404,
+    "completion_tokens": 2048,
+    "temperature": 0.0,
+    "greedy_0ulp_tokens_sha256": "6b9865f7",
+    "solo": {
+      "leansonic_tok_s": 238.2,
+      "leansonic_ms_per_tok": 4.20,
+      "leansonic_518_v292_tok_s": 205.4,
+      "leansonic_delta_vs_518_pct": 15.97,
+      "basalt_v071_tok_s": 258.32,
+      "basalt_v071_ms_per_tok": 3.87,
+      "basalt_518_v062_tok_s": 208.98,
+      "basalt_delta_vs_518_pct": 23.61
+    },
+    "mtp": {
+      "leansonic_tok_s": 390.3,
+      "leansonic_ms_per_tok": 2.56,
+      "leansonic_acceptance_pct": 59.1,
+      "leansonic_tok_per_window": 2.48,
+      "leansonic_518_v292_tok_s": 230.0,
+      "leansonic_delta_vs_518_pct": 69.70,
+      "basalt_v071_tok_s": 434.31,
+      "basalt_v071_ms_per_tok": 2.30,
+      "basalt_518_v062_tok_s": 323.92,
+      "basalt_delta_vs_518_pct": 34.08
+    },
+    "dflash2": {
+      "leansonic_tok_s": 443.2,
+      "leansonic_ms_per_tok": 2.26,
+      "leansonic_ms_per_win": 7.38,
+      "leansonic_acceptance_pct": 58.2,
+      "leansonic_tok_per_window": 3.27,
+      "leansonic_518_v292_tok_s": 327.1,
+      "leansonic_delta_vs_518_pct": 35.49,
+      "basalt_v071_tok_s": 635.31,
+      "basalt_v071_ms_per_tok": 1.57,
+      "basalt_518_v062_tok_s": 401.32,
+      "basalt_delta_vs_518_pct": 58.31
+    }
+  },
+  "decode_standard_3_fixtures": {
+    "note": "Identical .ids prompt files (conv.ids, struct.ids, prose.ids) with --kv int8. LeanSonic greedy runs verify 100% 0-ULP SHA-256 identity across Solo == MTP == DFlash 2 (conv_eos=3b942f0e, struct_2048=e0012244, struct_full=cb863e78, prose=acf00c8b).",
+    "solo": {
+      "conv": {
+        "leansonic_eos_tok_s": 272.6, "leansonic_1200_tok_s": 270.4, "leansonic_ms_per_tok": 3.67, "leansonic_518_tok_s": 228.7, "leansonic_delta_vs_518_pct": 19.20,
+        "basalt_v071_tok_s": 259.38, "basalt_v071_ms_per_tok": 3.86, "basalt_518_tok_s": 251.39, "basalt_delta_vs_518_pct": 3.18
+      },
+      "struct": {
+        "leansonic_2048_tok_s": 264.3, "leansonic_full_eos_tok_s": 250.1, "leansonic_2048_ms_per_tok": 3.78, "leansonic_518_tok_s": 223.1, "leansonic_delta_vs_518_pct": 18.47,
+        "basalt_v071_tok_s": 259.19, "basalt_v071_ms_per_tok": 3.86, "basalt_518_tok_s": 247.48, "basalt_delta_vs_518_pct": 4.73
+      },
+      "prose": {
+        "leansonic_tok_s": 270.6, "leansonic_ms_per_tok": 3.70, "leansonic_518_tok_s": 226.3, "leansonic_delta_vs_518_pct": 19.58,
+        "basalt_v071_tok_s": 259.07, "basalt_v071_ms_per_tok": 3.86, "basalt_518_tok_s": 251.09, "basalt_delta_vs_518_pct": 3.18
+      }
+    },
+    "mtp": {
+      "conv": {
+        "leansonic_greedy_1200_tok_s": 424.5, "leansonic_greedy_1200_acc_pct": 67.3, "leansonic_greedy_1200_tok_win": 2.15,
+        "leansonic_temp06_seed42_tok_s": 374.1, "leansonic_greedy_eos_842_tok_s": 350.6,
+        "leansonic_518_tok_s": 200.1, "leansonic_delta_vs_518_pct": 112.14,
+        "basalt_v071_tok_s": 385.50, "basalt_v071_acc_pct": 67.0, "basalt_v071_draft_len": 1.54,
+        "basalt_518_tok_s": 373.47, "basalt_delta_vs_518_pct": 3.22
+      },
+      "struct": {
+        "leansonic_2048_tok_s": 538.2, "leansonic_2048_acc_pct": 62.7, "leansonic_2048_tok_win": 3.62, "leansonic_2048_ms_win": 6.74,
+        "leansonic_full_eos_tok_s": 524.6, "leansonic_full_eos_acc_pct": 62.8, "leansonic_full_eos_tok_win": 3.80,
+        "leansonic_518_tok_s": 347.0, "leansonic_delta_vs_518_pct": 55.10,
+        "basalt_v071_tok_s": 512.11, "basalt_v071_acc_pct": 76.9, "basalt_v071_draft_len": 2.86, "basalt_v071_ms_win": 6.25,
+        "basalt_518_tok_s": 535.05, "basalt_delta_vs_518_pct": -4.29
+      },
+      "prose": {
+        "leansonic_greedy_tok_s": 367.8, "leansonic_greedy_acc_pct": 53.3, "leansonic_greedy_tok_win": 1.88,
+        "leansonic_temp06_seed42_tok_s": 333.9,
+        "leansonic_518_tok_s": 176.4, "leansonic_delta_vs_518_pct": 108.50,
+        "basalt_v071_tok_s": 343.47, "basalt_v071_acc_pct": 59.2, "basalt_v071_draft_len": 1.20,
+        "basalt_518_tok_s": 361.19, "basalt_delta_vs_518_pct": -4.91
+      }
+    },
+    "dflash2": {
+      "conv": {
+        "leansonic_greedy_1200_tok_s": 441.0, "leansonic_greedy_1200_acc_pct": 65.1, "leansonic_greedy_1200_tok_win": 2.64,
+        "leansonic_temp06_1200_tok_s": 404.3, "leansonic_temp06_eos_tok_s": 377.0,
+        "leansonic_518_tok_s": 236.3, "leansonic_delta_vs_518_pct": 86.63,
+        "basalt_v071_tok_s": 469.65, "basalt_v071_spot_tok_s": 472.28, "basalt_v070_tag_tok_s": 450.18,
+        "basalt_v071_acc_pct": 67.3, "basalt_v071_draft_len": 2.54,
+        "basalt_518_tok_s": 430.68, "basalt_delta_vs_518_pct": 9.66
+      },
+      "struct": {
+        "leansonic_2048_tok_s": 920.1, "leansonic_2048_acc_pct": 96.5, "leansonic_2048_tok_win": 7.75, "leansonic_2048_ms_win": 8.43,
+        "leansonic_full_eos_tok_s": 815.5, "leansonic_full_eos_acc_pct": 88.7,
+        "leansonic_518_auto_tok_s": 461.6, "leansonic_delta_vs_518_pct": 99.33,
+        "basalt_v071_tok_s": 968.47, "basalt_v071_spot_tok_s": 974.34, "basalt_v070_tag_tok_s": 960.75,
+        "basalt_v071_acc_pct": 93.3, "basalt_v071_draft_len": 6.83, "basalt_v071_ms_win": 7.61,
+        "basalt_518_tok_s": 899.10, "basalt_delta_vs_518_pct": 8.37
+      },
+      "prose": {
+        "leansonic_greedy_tok_s": 352.1, "leansonic_greedy_acc_pct": 54.5, "leansonic_greedy_tok_win": 2.02,
+        "leansonic_temp06_seed42_tok_s": 316.4,
+        "leansonic_518_tok_s": 223.2, "leansonic_delta_vs_518_pct": 57.75,
+        "basalt_v071_tok_s": 360.74, "basalt_v071_spot_tok_s": 361.79, "basalt_v070_tag_tok_s": 342.29,
+        "basalt_v071_acc_pct": 60.0, "basalt_v071_draft_len": 1.51,
+        "basalt_518_tok_s": 382.90, "basalt_delta_vs_518_pct": -5.51
+      }
+    }
+  },
+  "concurrent_multislot_256tok_greedy": {
+    "mixed_4_domain": {
+      "c1": {
+        "leansonic_dflash2_tok_s": 469.4, "leansonic_itl_ms": 2.13, "leansonic_518_tok_s": 292.4, "leansonic_delta_vs_518_pct": 60.53,
+        "basalt_v071_decode_tok_s": 538.70, "basalt_v071_e2e_tok_s": 480.51, "basalt_v071_itl_ms": 1.86, "basalt_518_tok_s": 465.73, "basalt_delta_vs_518_pct": 15.67
+      },
+      "c4": {
+        "leansonic_batched_spec0_tok_s": 694.5, "leansonic_itl_ms": 5.76, "leansonic_518_tok_s": 381.6, "leansonic_delta_vs_518_pct": 82.00,
+        "basalt_v071_decode_tok_s": 739.12, "basalt_v071_e2e_tok_s": 717.80, "basalt_v071_itl_ms": 3.19, "basalt_518_tok_s": 514.03, "basalt_delta_vs_518_pct": 43.79
+      },
+      "c8": {
+        "leansonic_batched_spec0_tok_s": 1097.7, "leansonic_itl_ms": 7.29, "leansonic_vram_leak_bytes": 0,
+        "basalt_v071_decode_tok_s": 1050.09, "basalt_v071_e2e_tok_s": 1028.76, "basalt_v071_itl_ms": 4.07, "basalt_518_tok_s": 706.00, "basalt_delta_vs_518_pct": 48.74
+      },
+      "c32": {
+        "leansonic_batched_spec0_tok_s": 1567.2, "leansonic_itl_ms": 20.42, "leansonic_vram_leak_bytes": 0,
+        "basalt_v071_decode_tok_s": 1833.47, "basalt_v071_e2e_tok_s": 1820.99, "basalt_v071_itl_ms": 9.01, "basalt_518_tok_s": 969.56, "basalt_delta_vs_518_pct": 89.10
+      }
+    },
+    "structured_json": {
+      "c1": {
+        "leansonic_dflash2_tok_s": 730.0, "leansonic_itl_ms": 1.37,
+        "basalt_v071_decode_tok_s": 883.19, "basalt_v071_e2e_tok_s": 765.98, "basalt_v071_itl_ms": 1.13
+      },
+      "c4": {
+        "leansonic_batched_spec0_tok_s": 729.5, "leansonic_itl_ms": 5.48,
+        "basalt_v071_decode_tok_s": 1500.86, "basalt_v071_e2e_tok_s": 1457.07, "basalt_v071_itl_ms": 2.09
+      },
+      "c8": {
+        "leansonic_batched_spec0_tok_s": 1060.9, "leansonic_itl_ms": 7.54,
+        "basalt_v071_decode_tok_s": 2078.89, "basalt_v071_e2e_tok_s": 1989.11, "basalt_v071_itl_ms": 2.72
+      },
+      "c32": {
+        "leansonic_batched_spec0_tok_s": 1468.0, "leansonic_itl_ms": 21.80,
+        "basalt_v071_decode_tok_s": 2760.95, "basalt_v071_e2e_tok_s": 2726.04, "basalt_v071_itl_ms": 6.93
+      }
+    }
+  },
+  "reproduction_commands": {
+    "leansonic_prefill_16k_int8": "CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 LEANSONIC_CTX=20480 ./leansonic bench --weights $QWEN4_NVFP4_DIR --tokens @pf_exact_16676_s11.ids --gen 1 --repeat 2 --kv int8",
+    "leansonic_prefill_64k_int8": "CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 LEANSONIC_CTX=69632 ./leansonic bench --weights $QWEN4_NVFP4_DIR --tokens @pf_exact_65828_s33.ids --gen 1 --repeat 2 --kv int8",
+    "leansonic_decode_dflash2_2k": "CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 LEANSONIC_CTX=8192 ./leansonic bench --weights $QWEN4_NVFP4_DIR --drafter $QWEN4_DFLASH2_DIR --spec auto --tokens @struct.ids --gen 2048 --repeat 2 --kv int8 --stop-eos",
+    "leansonic_decode_mtp_2k": "CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 LEANSONIC_CTX=8192 ./leansonic bench --weights $QWEN4_NVFP4_DIR --drafter mtp --spec auto --tokens @struct.ids --gen 2048 --repeat 2 --kv int8 --stop-eos",
+    "leansonic_multiseq_c8_mixed": "CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 LEANSONIC_CTX=8192 LEANSONIC_KV=int8 ./leansonic multiseq --weights $QWEN4_NVFP4_DIR --mixed --seqs 8 --gen 256 --spec 0 --cycles 2",
+    "leansonic_multiseq_c32_json": "CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 LEANSONIC_CTX=8192 LEANSONIC_KV=int8 ./leansonic multiseq --weights $QWEN4_NVFP4_DIR --workload json --seqs 32 --gen 256 --spec 0 --cycles 2",
+    "basalt_v070_v071_bench": "CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 ./bin/basalt-bench --model $BASALT_OFFICIAL_V070_PACK --gpu 0 -p 16384,65536 -t conv,struct,prose -r 2 --seed 42 -o json -- --kv int8 --ple-io ram --drafter dflash2",
+    "basalt_v071_serve_concurrency": "CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 ./bin/basalt serve --config basalt_serve_dflash2.json"
+  },
+  "three_line_gap_summary": [
+    "1. LeanSonic v2.11.0 (d1c116f) Retains Short Solo, Greedy MTP, C=8 Mixed, Memory Footprint, & Precision Crowns: Beats Basalt v0.7.1 (main@f60662b97e) on Short Solo (272.6/264.3/270.6 vs 259.4/259.2/259.1 tok/s, +2.0% to +5.1%), Greedy MTP (struct 538.2/524.6 vs 512.1, conv 424.5 vs 385.5, prose 367.8 vs 343.5 tok/s), C=8 Mixed Concurrency (1,097.7 vs 1,050.1 tok/s, +4.5%), Peak VRAM (-2.9 to -4.9 GiB lower), Peak Host RAM RSS (23.04 vs 34.84 GiB, -33.9% / -11.80 GiB saved), BF16 KLD (0.0015 / Top-1 99.41% vs 0.0196 / 95.69%), and 100% 0-ULP + 33 Qwen4 Lean 4 theorems.",
+    "2. Basalt v0.7.0 (bf55f01d0f) / v0.7.1 (main@f60662b97e) Surges Ahead in Prefill, DFlash 2, & High-C Batched DFlash 2: With W8A8 Stream-K dense GEMM, IQ4_NL PLE (46.2 -> 34.4 GB official pack), and batched DFlash 2, Basalt jumps +73-80% over #518 on 16K/64K Prefill (24,452-24,797 / 23,004-23,375 vs LeanSonic 14,073 / 13,482 tok/s), leads DFlash 2 (struct 968.5-974.3 vs 920.1, conv 469.7-472.3, 19.4K->2K Code 635.3 vs 443.2 tok/s), and scales C=32 to 1,833.5 (Mixed) / 2,761.0 tok/s (JSON) vs LeanSonic's non-speculative C>=4 fallback (1,567.2 / 1,468.0 tok/s).",
+    "3. Direct Actionable Roadmap (#529 -> #530 -> #531): (a) #529 Training-Free 0-ULP MTP + DFlash 2 Adaptive Tree Verification (B <= 16 single TC tile) to boost conv/prose t+1 hit rate; (b) #530 Epilogue-Fused W8A8 Stream-K Dense + W4A4 NVFP4 Grouped MoE + FP8 HC + PDL Prefill targeting 25,000-28,000+ tok/s on Pro 5000; (c) #531 C=4..32 Batched DFlash 2 + Wide-Batch (64..256 rows) Tensor Core Verify + Pre-Captured CUDA Graphs targeting 4,000+ tok/s."
+  ]
+}
