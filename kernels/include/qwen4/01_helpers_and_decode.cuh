@@ -2706,3 +2706,64 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_fp8_down_reduce(
     }
 }
 
+
+// ============================================================================
+// StateTier (`arXiv:2612.07603`, Issue #554): Run Exact, Rest Compressed
+// Value-Axis Symmetric INT8 + FP32 Scale GDN Resting State Quant / Dequant
+// (`-74.22%` / `3.88x` compression: `132 B` vs `512 B` per 128-key value row)
+// ============================================================================
+
+// Quantize a resting GDN recurrent state `ssm_fp32[n_rows, 128]` (where `n_rows = 32 * 128 = 4096`
+// per GDN layer, each row = one value channel across 128 key dims) into symmetric INT8 + FP32 scale
+// (`128 B` int8 + `4 B` FP32 scale = `132 B/row`, `-74.22%` / `3.88x` compression).
+// Grid: `(ceil(n_rows / 8), 1)`, Block: `256` (8 warps = 8 value rows, 32 lanes = 4 key elems/lane).
+// Zero SMEM, STACK: 0 on both sm_120a and sm_121a.
+extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_rest_quant_i8_vaxis(
+    const float* __restrict__ ssm_fp32,  // [n_rows, 128]
+    int8_t* __restrict__ dst_q,          // [n_rows, 128]
+    float* __restrict__ dst_scale,       // [n_rows]
+    int n_rows) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (row >= n_rows) return;
+
+    const float4 v = reinterpret_cast<const float4*>(
+        ssm_fp32 + static_cast<size_t>(row) * 128u)[lane];
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = warp_max(amax);
+    const float scale = amax * (1.0f / 127.0f);
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) dst_scale[row] = scale;
+
+    auto q8 = [&](float x) -> uint32_t {
+        const int qi = max(-127, min(127, __float2int_rn(x * inv)));
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+    };
+    const uint32_t pk = q8(v.x) | (q8(v.y) << 8) | (q8(v.z) << 16) | (q8(v.w) << 24);
+    reinterpret_cast<uint32_t*>(dst_q + static_cast<size_t>(row) * 128u)[lane] = pk;
+}
+
+// Dequantize a resting value-axis INT8 GDN state back into exact FP32 Running Slot memory.
+// Grid: `(ceil(n_rows / 8), 1)`, Block: `256` (8 warps = 8 value rows, 32 lanes = 4 key elems/lane).
+// Zero SMEM, STACK: 0 on both sm_120a and sm_121a.
+extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_rest_dequant_i8_vaxis(
+    const int8_t* __restrict__ src_q,    // [n_rows, 128]
+    const float* __restrict__ src_scale, // [n_rows]
+    float* __restrict__ ssm_fp32,        // [n_rows, 128]
+    int n_rows) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (row >= n_rows) return;
+
+    const float sc = src_scale[row];
+    const uint32_t pk = reinterpret_cast<const uint32_t*>(
+        src_q + static_cast<size_t>(row) * 128u)[lane];
+    const float4 out = make_float4(
+        static_cast<float>(static_cast<int8_t>(pk & 0xFFu)) * sc,
+        static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)) * sc,
+        static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)) * sc,
+        static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)) * sc);
+    reinterpret_cast<float4*>(ssm_fp32 + static_cast<size_t>(row) * 128u)[lane] = out;
+}
