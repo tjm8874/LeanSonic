@@ -972,8 +972,10 @@ impl ParkedPromptSnapshot {
                 }
                 Ok(self
                     .recurrent_bytes
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c))
                     .collect())
             }
             GdnRestQuantMode::RestingInt8ValueAxis => {

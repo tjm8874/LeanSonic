@@ -579,6 +579,50 @@ struct PleGpu {
     head_offsets: [i64; 16],
     shard_keys: Vec<String>,
     fp8_lut: [f32; 256],
+    ssd_store: Option<crate::engram_ssd::EngramSsdStore>,
+}
+
+impl PleGpu {
+    /// Reads one 128-dim Engram (PLE) row into `dst[..128]` (`0-ULP` bit-exact across
+    /// RAM `mmap` and `--engram-ssd` `O_DIRECT` + bounded hot-row cache, Issue #563).
+    pub(super) fn read_row_f32(
+        &self,
+        sharded: &ShardedSafeTensors,
+        shard_idx: usize,
+        row_idx: usize,
+        dst: &mut [f32],
+    ) -> Result<(), String> {
+        if let Some(store) = self.ssd_store.as_ref() {
+            let mut raw = [0u8; 256];
+            let rb = store.row_bytes();
+            store.read_row_bytes(shard_idx, row_idx, &mut raw[..rb])?;
+            if store.is_fp8(shard_idx) {
+                for j in 0..128 {
+                    dst[j] = self.fp8_lut[raw[j] as usize];
+                }
+            } else {
+                for j in 0..128 {
+                    let u = u16::from_le_bytes([raw[j * 2], raw[j * 2 + 1]]);
+                    dst[j] = f32::from_bits((u as u32) << 16);
+                }
+            }
+            return Ok(());
+        }
+        let key = &self.shard_keys[shard_idx];
+        let tv = sharded.get(key).ok_or_else(|| format!("missing {key}"))?;
+        if tv.dtype == "F8_E4M3" {
+            let row_u8 = &tv.data[row_idx * 128..(row_idx + 1) * 128];
+            for j in 0..128 {
+                dst[j] = self.fp8_lut[row_u8[j] as usize];
+            }
+        } else {
+            let row_u16 = &tv.as_u16_slice()[row_idx * 128..(row_idx + 1) * 128];
+            for j in 0..128 {
+                dst[j] = f32::from_bits((row_u16[j] as u32) << 16);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -2892,22 +2936,12 @@ impl Qwen4GpuEngine {
             let gid = mixed.rem_euclid(ple.head_sizes[h]) + ple.head_offsets[h];
             let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
             let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
-            let key = &ple.shard_keys[shard_idx];
-            let tv = self
-                .sharded
-                .get(key)
-                .ok_or_else(|| format!("missing {key}"))?;
-            if tv.dtype == "F8_E4M3" {
-                let row_u8 = &tv.data[row_idx * 128..(row_idx + 1) * 128];
-                for j in 0..128 {
-                    emb_f32[h * 128 + j] = ple.fp8_lut[row_u8[j] as usize];
-                }
-            } else {
-                let row_u16 = &tv.as_u16_slice()[row_idx * 128..(row_idx + 1) * 128];
-                for j in 0..128 {
-                    emb_f32[h * 128 + j] = f32::from_bits((row_u16[j] as u32) << 16);
-                }
-            }
+            ple.read_row_f32(
+                &self.sharded,
+                shard_idx,
+                row_idx,
+                &mut emb_f32[h * 128..(h + 1) * 128],
+            )?;
         }
         unsafe {
             let dst = core::slice::from_raw_parts_mut(self.h_ple_emb.host_ptr as *mut f32, Q4_D);

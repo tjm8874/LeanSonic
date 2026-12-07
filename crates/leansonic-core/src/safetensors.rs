@@ -264,6 +264,7 @@ impl MappedSafeTensors {
 /// or single-file `model.safetensors` / `model-00001-of-00001.safetensors`).
 pub struct ShardedSafeTensors {
     shards: Vec<MappedSafeTensors>,
+    shard_paths: Vec<std::path::PathBuf>,
     weight_map: HashMap<String, usize>,
 }
 
@@ -289,6 +290,25 @@ impl ShardedSafeTensors {
         &self.shards[range.shard].mmap.as_slice()[range.bytes.clone()]
     }
 
+    /// Returns `(shard_path, file_byte_offset, byte_len, dtype)` for `name` without faulting
+    /// any pages of the mmap into Host RAM (`--engram-ssd`, Issue #563).
+    pub fn tensor_file_location(
+        &self,
+        name: &str,
+    ) -> Option<(std::path::PathBuf, u64, u64, String)> {
+        let &shard = self.weight_map.get(name)?;
+        let file = &self.shards[shard];
+        let info = file.tensors.get(name)?;
+        let start = (file.data_base + info.data_start) as u64;
+        let len = (info.data_end - info.data_start) as u64;
+        Some((
+            self.shard_paths[shard].clone(),
+            start,
+            len,
+            info.dtype.clone(),
+        ))
+    }
+
     pub fn open_dir(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref();
         let idx_path = dir.join("model.safetensors.index.json");
@@ -301,9 +321,11 @@ impl ShardedSafeTensors {
 
             let mut name_to_idx = HashMap::with_capacity(shard_names.len());
             let mut shards = Vec::with_capacity(shard_names.len());
+            let mut shard_paths = Vec::with_capacity(shard_names.len());
             for (idx, sname) in shard_names.into_iter().enumerate() {
                 let spath = dir.join(&sname);
                 shards.push(MappedSafeTensors::open(&spath)?);
+                shard_paths.push(spath);
                 name_to_idx.insert(sname, idx);
             }
 
@@ -313,7 +335,11 @@ impl ShardedSafeTensors {
                     weight_map.insert(tname, sidx);
                 }
             }
-            return Ok(Self { shards, weight_map });
+            return Ok(Self {
+                shards,
+                shard_paths,
+                weight_map,
+            });
         }
 
         for candidate in ["model.safetensors", "model-00001-of-00001.safetensors"] {
@@ -326,6 +352,7 @@ impl ShardedSafeTensors {
                 }
                 return Ok(Self {
                     shards: vec![st],
+                    shard_paths: vec![p],
                     weight_map,
                 });
             }
@@ -357,6 +384,32 @@ impl ShardedSafeTensors {
 
     pub fn num_shards(&self) -> usize {
         self.shards.len()
+    }
+
+    /// Advises the OS kernel (`MADV_DONTNEED`) to drop clean file-backed `mmap` pages from
+    /// process RSS once weights have been uploaded to GPU VRAM and `--engram-ssd` is active
+    /// (`Issue #563`), freeing 20–38 GiB of Host RAM for BasinKV & OS headroom.
+    pub fn release_mmap_pages(&self) {
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn madvise(
+                    addr: *mut std::ffi::c_void,
+                    length: usize,
+                    advice: std::os::raw::c_int,
+                ) -> std::os::raw::c_int;
+            }
+            const MADV_DONTNEED: std::os::raw::c_int = 4;
+            for st in &self.shards {
+                let s = st.mmap.as_slice();
+                if !s.is_empty() {
+                    unsafe {
+                        let _ =
+                            madvise(s.as_ptr() as *mut std::ffi::c_void, s.len(), MADV_DONTNEED);
+                    }
+                }
+            }
+        }
     }
 }
 

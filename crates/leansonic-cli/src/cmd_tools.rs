@@ -269,7 +269,7 @@ pub(crate) fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
 }
 
 /// Emits a canonical Self-Documented `config.json` (`schema_version: "2.0"`) from a preset
-/// (`16gb-inkling`, `32gb-inkling`, `72gb-qwen38`) or Lean-verified defaults (Issue #410).
+/// (`16gb-qwen4`, `16gb-inkling`, `32gb-inkling`, `72gb-qwen38`) or Lean-verified defaults (Issue #410).
 pub(crate) fn cmd_init_config(args: &[String]) -> Result<(), String> {
     use leansonic_core::config::LeanSonicConfig;
 
@@ -282,7 +282,7 @@ pub(crate) fn cmd_init_config(args: &[String]) -> Result<(), String> {
                 i += 1;
                 preset = Some(
                     args.get(i)
-                        .ok_or("missing --preset value (16gb-inkling|32gb-inkling|72gb-qwen38)")?
+                        .ok_or("missing --preset value (16gb-qwen4|16gb-inkling|32gb-inkling|72gb-qwen38)")?
                         .clone(),
                 );
             }

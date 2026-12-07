@@ -15,6 +15,7 @@ pub mod cpu_governor;
 pub mod cuda_ffi;
 pub mod elastic_slot_pool;
 pub mod engine;
+pub mod engram_ssd;
 pub mod flist_quant;
 pub mod flist_quant_gpu;
 pub mod generated_config_schema;

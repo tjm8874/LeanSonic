@@ -147,22 +147,13 @@ impl Qwen4GpuEngine {
                     let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
                     let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
                     let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
-                    let key = &self.layers[1].ple.as_ref().unwrap().shard_keys[shard_idx];
-                    let tv = self
-                        .sharded
-                        .get(key)
-                        .ok_or_else(|| format!("missing {key}"))?;
-                    if tv.dtype == "F8_E4M3" {
-                        let row_u8 = &tv.data[row_idx * 128..(row_idx + 1) * 128];
-                        for j in 0..128 {
-                            dst[h * 128 + j] = fp8_lut[row_u8[j] as usize];
-                        }
-                    } else {
-                        let row_u16 = &tv.as_u16_slice()[row_idx * 128..(row_idx + 1) * 128];
-                        for j in 0..128 {
-                            dst[h * 128 + j] = f32::from_bits((row_u16[j] as u32) << 16);
-                        }
-                    }
+                    let _ = fp8_lut;
+                    self.layers[1].ple.as_ref().unwrap().read_row_f32(
+                        &self.sharded,
+                        shard_idx,
+                        row_idx,
+                        &mut dst[h * 128..(h + 1) * 128],
+                    )?;
                 }
             }
         }

@@ -612,28 +612,12 @@ impl Qwen4GpuEngine {
             let head_sizes = ple_l1.head_sizes;
             let head_offsets = ple_l1.head_offsets;
             let fp8_lut = ple_l1.fp8_lut;
-            let shard_views: Vec<&[u8]> = ple_l1
-                .shard_keys
-                .iter()
-                .map(|k| {
-                    sharded
-                        .get(k)
-                        .map(|tv| tv.data)
-                        .ok_or_else(|| format!("missing {k}"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let is_fp8_ple = sharded
-                .get(&ple_l1.shard_keys[0])
-                .is_some_and(|tv| tv.dtype == "F8_E4M3");
             let init_prev1 = *ple_prev1;
             let init_prev2 = *ple_prev2;
-            let fill_range = |ple_out: &mut [f32], tok_out: &mut [i32], base_ti: usize| {
-                for (loc, &tok) in chunk_slice[base_ti..base_ti + tok_out.len()]
-                    .iter()
-                    .enumerate()
-                {
-                    let ti = base_ti + loc;
-                    tok_out[loc] = tok as i32;
+            if let Some(ssd_store) = ple_l1.ssd_store.as_ref() {
+                // Issue #563: Deduplicate, sort by (file, offset), and parallel O_DIRECT prewarm!
+                let mut reqs: Vec<(usize, usize)> = Vec::with_capacity(cb * 16);
+                for (ti, &tok) in chunk_slice.iter().enumerate() {
                     let s0 = tok as i64;
                     let s1 = if ti >= 1 {
                         chunk_slice[ti - 1] as i64
@@ -647,7 +631,6 @@ impl Qwen4GpuEngine {
                     } else {
                         init_prev2
                     };
-                    let dst = &mut ple_out[loc * Q4_D..(loc + 1) * Q4_D];
                     for h in 0..16usize {
                         let mixed = if h < 8 {
                             s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
@@ -655,56 +638,121 @@ impl Qwen4GpuEngine {
                             s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2])
                         };
                         let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
-                        let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
-                        let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
-                        let raw = shard_views[shard_idx];
-                        if is_fp8_ple {
-                            let row_u8 = &raw[row_idx * 128..(row_idx + 1) * 128];
-                            for j in 0..128 {
-                                dst[h * 128 + j] = fp8_lut[row_u8[j] as usize];
-                            }
+                        reqs.push((
+                            (gid / Q4_PLE_SHARD_ROWS) as usize,
+                            (gid % Q4_PLE_SHARD_ROWS) as usize,
+                        ));
+                    }
+                }
+                ssd_store.prewarm_batch_parallel(&reqs, 8)?;
+                for (ti, &tok) in chunk_slice.iter().enumerate() {
+                    tok_host[ti] = tok as i32;
+                    let dst = &mut ple_host[ti * Q4_D..(ti + 1) * Q4_D];
+                    for h in 0..16usize {
+                        let (shard_idx, row_idx) = reqs[ti * 16 + h];
+                        ple_l1.read_row_f32(
+                            sharded,
+                            shard_idx,
+                            row_idx,
+                            &mut dst[h * 128..(h + 1) * 128],
+                        )?;
+                    }
+                }
+            } else {
+                let shard_views: Vec<&[u8]> = ple_l1
+                    .shard_keys
+                    .iter()
+                    .map(|k| {
+                        sharded
+                            .get(k)
+                            .map(|tv| tv.data)
+                            .ok_or_else(|| format!("missing {k}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let is_fp8_ple = sharded
+                    .get(&ple_l1.shard_keys[0])
+                    .is_some_and(|tv| tv.dtype == "F8_E4M3");
+                let fill_range = |ple_out: &mut [f32], tok_out: &mut [i32], base_ti: usize| {
+                    for (loc, &tok) in chunk_slice[base_ti..base_ti + tok_out.len()]
+                        .iter()
+                        .enumerate()
+                    {
+                        let ti = base_ti + loc;
+                        tok_out[loc] = tok as i32;
+                        let s0 = tok as i64;
+                        let s1 = if ti >= 1 {
+                            chunk_slice[ti - 1] as i64
                         } else {
-                            let row_u16 = unsafe {
-                                core::slice::from_raw_parts(
-                                    raw.as_ptr().add(row_idx * 128 * 2).cast::<u16>(),
-                                    128,
-                                )
+                            init_prev1
+                        };
+                        let s2 = if ti >= 2 {
+                            chunk_slice[ti - 2] as i64
+                        } else if ti == 1 {
+                            init_prev1
+                        } else {
+                            init_prev2
+                        };
+                        let dst = &mut ple_out[loc * Q4_D..(loc + 1) * Q4_D];
+                        for h in 0..16usize {
+                            let mixed = if h < 8 {
+                                s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
+                            } else {
+                                s0.wrapping_mul(m[0])
+                                    ^ s1.wrapping_mul(m[1])
+                                    ^ s2.wrapping_mul(m[2])
                             };
-                            for j in 0..128 {
-                                dst[h * 128 + j] = f32::from_bits((row_u16[j] as u32) << 16);
+                            let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
+                            let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
+                            let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
+                            let raw = shard_views[shard_idx];
+                            if is_fp8_ple {
+                                let row_u8 = &raw[row_idx * 128..(row_idx + 1) * 128];
+                                for j in 0..128 {
+                                    dst[h * 128 + j] = fp8_lut[row_u8[j] as usize];
+                                }
+                            } else {
+                                let row_u16 = unsafe {
+                                    core::slice::from_raw_parts(
+                                        raw.as_ptr().add(row_idx * 128 * 2).cast::<u16>(),
+                                        128,
+                                    )
+                                };
+                                for j in 0..128 {
+                                    dst[h * 128 + j] = f32::from_bits((row_u16[j] as u32) << 16);
+                                }
                             }
                         }
                     }
+                };
+                let n_workers = if cb >= 128 {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().clamp(1, 8))
+                        .unwrap_or(4)
+                } else {
+                    1
+                };
+                if n_workers <= 1 {
+                    fill_range(ple_host, tok_host, 0);
+                } else {
+                    let per_w = cb.div_ceil(n_workers);
+                    let shard_ref = &shard_views;
+                    std::thread::scope(|sc| {
+                        let mut rem_ple = &mut ple_host[..];
+                        let mut rem_tok = &mut tok_host[..];
+                        let mut base_ti = 0usize;
+                        while !rem_tok.is_empty() {
+                            let take = rem_tok.len().min(per_w);
+                            let (cur_ple, nxt_ple) = rem_ple.split_at_mut(take * Q4_D);
+                            let (cur_tok, nxt_tok) = rem_tok.split_at_mut(take);
+                            rem_ple = nxt_ple;
+                            rem_tok = nxt_tok;
+                            let b_ti = base_ti;
+                            base_ti += take;
+                            let _ = shard_ref;
+                            sc.spawn(move || fill_range(cur_ple, cur_tok, b_ti));
+                        }
+                    });
                 }
-            };
-            let n_workers = if cb >= 128 {
-                std::thread::available_parallelism()
-                    .map(|n| n.get().clamp(1, 8))
-                    .unwrap_or(4)
-            } else {
-                1
-            };
-            if n_workers <= 1 {
-                fill_range(ple_host, tok_host, 0);
-            } else {
-                let per_w = cb.div_ceil(n_workers);
-                let shard_ref = &shard_views;
-                std::thread::scope(|sc| {
-                    let mut rem_ple = &mut ple_host[..];
-                    let mut rem_tok = &mut tok_host[..];
-                    let mut base_ti = 0usize;
-                    while !rem_tok.is_empty() {
-                        let take = rem_tok.len().min(per_w);
-                        let (cur_ple, nxt_ple) = rem_ple.split_at_mut(take * Q4_D);
-                        let (cur_tok, nxt_tok) = rem_tok.split_at_mut(take);
-                        rem_ple = nxt_ple;
-                        rem_tok = nxt_tok;
-                        let b_ti = base_ti;
-                        base_ti += take;
-                        let _ = shard_ref;
-                        sc.spawn(move || fill_range(cur_ple, cur_tok, b_ti));
-                    }
-                });
             }
             if cb >= 2 {
                 *ple_prev2 = chunk_slice[cb - 2] as i64;
