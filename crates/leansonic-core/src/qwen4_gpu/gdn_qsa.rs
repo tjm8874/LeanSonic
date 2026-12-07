@@ -282,7 +282,7 @@ impl Qwen4GpuEngine {
                     }
                 };
                 let mut sm = self.d_step_meta.ptr;
-                let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                let mut ki8 = self.kv_mode;
                 let mut zc = self.zero_centered;
                 let mut args: [*mut c_void; 15] = [
                     (&mut qp as *mut CUdeviceptr).cast(),
@@ -1105,7 +1105,7 @@ impl Qwen4GpuEngine {
                 };
                 let mut sp = start_pos;
                 let mut bb = b_i32;
-                let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                let mut ki8 = self.kv_mode;
                 let mut zc = self.zero_centered;
                 let mut args: [*mut c_void; 15] = [
                     (&mut qp as *mut CUdeviceptr).cast(),
@@ -1253,7 +1253,15 @@ impl Qwen4GpuEngine {
                             (&mut ki8 as *mut i32).cast(),
                             (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                         ];
-                        if sel_batch_ptr != 0 && start_pos >= 4096 {
+                        if self.kv_mode == 2 {
+                            self.launch(
+                                self.fns.pf_qsa_flash_attn_nvfp4,
+                                2,
+                                b as u32,
+                                256,
+                                &mut a2,
+                            )?;
+                        } else if sel_batch_ptr != 0 && start_pos >= 4096 {
                             self.launch(
                                 self.fns.pf_qsa_flash_attn_2q,
                                 2,
@@ -1309,7 +1317,8 @@ impl Qwen4GpuEngine {
                             .pf_scratch
                             .as_ref()
                             .filter(|pf_ref| {
-                                o_qfmt >= 0
+                                self.kv_mode != 2
+                                    && o_qfmt >= 0
                                     && b >= 32
                                     && b * 4096 <= pf_ref.flist_xq.byte_len
                                     && b * 32 * 4 <= pf_ref.flist_xsc.byte_len
@@ -1407,7 +1416,7 @@ impl Qwen4GpuEngine {
                                         (&mut sel_s as *mut CUdeviceptr).cast(),
                                     ];
                                     self.launch_pdl(
-                                        if self.kv_int8 {
+                                        if self.kv_mode == 1 {
                                             self.fns.pf_qsa_flash_attn_2q_sparse_i8
                                         } else {
                                             self.fns.pf_qsa_flash_attn_2q_sparse
@@ -1472,7 +1481,15 @@ impl Qwen4GpuEngine {
                             (&mut ki8 as *mut i32).cast(),
                             (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                         ];
-                        if sel_batch_ptr != 0 && start_pos >= 4096 {
+                        if self.kv_mode == 2 {
+                            self.launch(
+                                self.fns.pf_qsa_flash_attn_nvfp4,
+                                2,
+                                b as u32,
+                                256,
+                                &mut a2,
+                            )?;
+                        } else if sel_batch_ptr != 0 && start_pos >= 4096 {
                             self.launch(
                                 self.fns.pf_qsa_flash_attn_2q,
                                 2,

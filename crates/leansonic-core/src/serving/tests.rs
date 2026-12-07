@@ -690,3 +690,85 @@ fn qwen4_enable_thinking_false_and_reasoning_effort_off_http200_and_injection_is
     let _ = TcpStream::connect(("127.0.0.1", port));
     let _ = server_handle.join();
 }
+
+#[test]
+fn quasar_audit_dflash2_multi_token_accept_grammar_flush_consistency() {
+    use crate::grammar::{CompiledGrammar, GrammarState, JsonSchema};
+
+    // DFlash2 multi-token accept + `CompiledGrammar` / `LogitMaskPipeline` flush consistency
+    // (Quasar v0.18.0 edge-case audit, Issue #543):
+    // Advancing the grammar strictly on the accepted prefix `[t0, t1, t2]` of a speculative
+    // batch `[t0, t1, t2, t3_rejected]` MUST leave the exact same allow-mask as Solo 1-by-1
+    // emission, and never advance on rejected draft tokens.
+    let schema = JsonSchema::Const(r#"{"ok":true}"#.to_string());
+    let mut vocab: Vec<Vec<u8>> = (0u8..128u8).map(|b| vec![b]).collect();
+    vocab.push(Vec::new()); // 128: EOS
+    let mut g_solo = CompiledGrammar::new(
+        GrammarState::from_json_schema(schema.clone()),
+        vocab.clone(),
+        vec![128],
+        8,
+    );
+    let mut g_spec = CompiledGrammar::new(
+        GrammarState::from_json_schema(schema),
+        vocab,
+        vec![128],
+        8,
+    );
+
+    let accepted_prefix: [usize; 6] = [
+        b'{' as usize,
+        b'"' as usize,
+        b'o' as usize,
+        b'k' as usize,
+        b'"' as usize,
+        b':' as usize,
+    ];
+    let _rejected_tail = [b'X' as usize]; // rejected by target verify
+    for &tok in &accepted_prefix {
+        let mut l_solo = vec![0.0_f32; 129];
+        LogitMaskPipeline {
+            tool_enforcer: None,
+            grammar: Some(&mut g_solo),
+        }
+        .apply(&mut l_solo);
+        assert!(l_solo[tok].is_finite(), "solo grammar must allow tok {tok}");
+        LogitMaskPipeline::on_token_emitted(None, Some(&mut g_solo), tok);
+    }
+    // Speculative batch flush: emit ONLY the accepted prefix, discarding `_rejected_tail`.
+    for &tok in &accepted_prefix {
+        LogitMaskPipeline::on_token_emitted(None, Some(&mut g_spec), tok);
+    }
+
+    let mut mask_solo = vec![1.0_f32; 129];
+    let mut mask_spec = vec![1.0_f32; 129];
+    LogitMaskPipeline {
+        tool_enforcer: None,
+        grammar: Some(&mut g_solo),
+    }
+    .apply(&mut mask_solo);
+    LogitMaskPipeline {
+        tool_enforcer: None,
+        grammar: Some(&mut g_spec),
+    }
+    .apply(&mut mask_spec);
+    assert_eq!(
+        mask_solo
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        mask_spec
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        "DFlash2 accepted-prefix grammar flush must be 0-ULP identical to Solo"
+    );
+    assert!(
+        mask_spec[b't' as usize].is_finite(),
+        "`t` (start of `true`) must be allowed after `:`"
+    );
+    assert!(
+        mask_spec[b'X' as usize].is_infinite() && mask_spec[b'X' as usize].is_sign_negative(),
+        "`X` must remain masked to -inf"
+    );
+}

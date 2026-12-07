@@ -812,7 +812,7 @@ impl Qwen4GpuEngine {
                                 let mut qg = pf_q_gate;
                                 let mut sm = d_metas_base;
                                 let mut mm = m_i32;
-                                let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                                let mut ki8 = self.kv_mode;
                                 let mut zc = self.zero_centered;
                                 let mut args: [*mut c_void; 16] = [
                                     (&mut qp as *mut CUdeviceptr).cast(),
@@ -858,7 +858,7 @@ impl Qwen4GpuEngine {
                                 let mut sm = d_metas_base;
                                 let mut r0_i = r0 as i32;
                                 let mut mm = m_i32;
-                                let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                                let mut ki8 = self.kv_mode;
                                 let mut sel_null: CUdeviceptr = 0;
                                 let mut a2: [*mut c_void; 12] = [
                                     (&mut qo as *mut CUdeviceptr).cast(),

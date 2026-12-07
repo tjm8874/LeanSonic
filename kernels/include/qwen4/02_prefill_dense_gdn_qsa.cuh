@@ -2608,9 +2608,45 @@ extern "C" __global__ void q4_pf_qsa_norm_rope_kv_write(
             k_rot = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
         const size_t dst_off = (static_cast<size_t>(pos) * kQ4QsaNKV + hkv) * 256 + d;
-        if (!kv_int8) {
+        if (kv_int8 == 0) {
             reinterpret_cast<uint16_t*>(k_cache)[dst_off] = f32_to_f16(k_rot);
             reinterpret_cast<uint16_t*>(v_cache)[dst_off] = f32_to_f16(vv);
+        } else if (kv_int8 == 2) {
+            const int lane = d & 31;
+            const int grp = d >> 5;
+            const float kmax = fmaxf(warp_max(fabsf(k_rot)), 1e-6f);
+            const float vmax = fmaxf(warp_max(fabsf(vv)), 1e-6f);
+            const float ks = kmax * (1.0f / 6.0f), vs = vmax * (1.0f / 6.0f);
+            const float inv_ks = 6.0f * ptx_rcp_nr(kmax), inv_vs = 6.0f * ptx_rcp_nr(vmax);
+            const size_t hs = static_cast<size_t>(pos) * kQ4QsaNKV + hkv;
+            if (lane == 0) {
+                k_scales[hs * 8u + grp] = f32_to_f16(ks);
+                v_scales[hs * 8u + grp] = f32_to_f16(vs);
+            }
+            const uint32_t kn0 = q4_f32_to_e2m1_nibble(k_rot * inv_ks);
+            const uint32_t vn0 = q4_f32_to_e2m1_nibble(vv * inv_vs);
+            const uint32_t kn1 = __shfl_down_sync(0xffffffffu, kn0, 1);
+            const uint32_t kn2 = __shfl_down_sync(0xffffffffu, kn0, 2);
+            const uint32_t kn3 = __shfl_down_sync(0xffffffffu, kn0, 3);
+            const uint32_t kn4 = __shfl_down_sync(0xffffffffu, kn0, 4);
+            const uint32_t kn5 = __shfl_down_sync(0xffffffffu, kn0, 5);
+            const uint32_t kn6 = __shfl_down_sync(0xffffffffu, kn0, 6);
+            const uint32_t kn7 = __shfl_down_sync(0xffffffffu, kn0, 7);
+            const uint32_t vn1 = __shfl_down_sync(0xffffffffu, vn0, 1);
+            const uint32_t vn2 = __shfl_down_sync(0xffffffffu, vn0, 2);
+            const uint32_t vn3 = __shfl_down_sync(0xffffffffu, vn0, 3);
+            const uint32_t vn4 = __shfl_down_sync(0xffffffffu, vn0, 4);
+            const uint32_t vn5 = __shfl_down_sync(0xffffffffu, vn0, 5);
+            const uint32_t vn6 = __shfl_down_sync(0xffffffffu, vn0, 6);
+            const uint32_t vn7 = __shfl_down_sync(0xffffffffu, vn0, 7);
+            if ((lane & 7) == 0) {
+                reinterpret_cast<uint32_t*>(k_cache)[hs * 32u + (d >> 3)] =
+                    kn0 | (kn1 << 4) | (kn2 << 8) | (kn3 << 12) |
+                    (kn4 << 16) | (kn5 << 20) | (kn6 << 24) | (kn7 << 28);
+                reinterpret_cast<uint32_t*>(v_cache)[hs * 32u + (d >> 3)] =
+                    vn0 | (vn1 << 4) | (vn2 << 8) | (vn3 << 12) |
+                    (vn4 << 16) | (vn5 << 20) | (vn6 << 24) | (vn7 << 28);
+            }
         } else {
             float km = warp_max(fabsf(k_rot));
             float vm = warp_max(fabsf(vv));
@@ -3578,6 +3614,98 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q(
             if (out) *reinterpret_cast<float2*>(out + off1) = make_float2(y2, y3);
             if (out_bf16) *reinterpret_cast<uint32_t*>(out_bf16 + off1) = q4_pack_bf16x2(y2, y3);
         }
+    }
+}
+
+// In-Place Register-Decoded NVFP4 Prefill QSA FlashAttention (Dense & Top-512 Sparse, #543).
+// Grid (2, B), Block 256 (8 warps = 8 Q-heads per KV group, 32 lanes = 8 dims/lane).
+// Zero SMEM, zero temp dequant buffer, STACK: 0 on both sm_120a and sm_121a.
+extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_qsa_flash_attn_nvfp4(
+    const float* __restrict__ q_rot,        // [B, 16, 256]
+    const float* __restrict__ q_gate,       // [B, 16, 256]
+    const void* __restrict__ k_cache,       // [cap, 2, 32] uint32 (packed E2M1)
+    const void* __restrict__ v_cache,       // [cap, 2, 32] uint32 (packed E2M1)
+    const uint16_t* __restrict__ k_scales,  // [cap, 2, 8] FP16 (per-32-elem)
+    const uint16_t* __restrict__ v_scales,  // [cap, 2, 8] FP16 (per-32-elem)
+    float* __restrict__ out,                // [B, 16, 256] F32 (or nullptr)
+    uint16_t* __restrict__ out_bf16,        // [B, 16, 256] BF16 (or nullptr)
+    int start_pos,
+    int B,
+    int /*kv_int8*/,
+    const int32_t* __restrict__ sel_blocks) // [B, 512] or nullptr
+{
+    const int hkv = static_cast<int>(blockIdx.x); // 0..1
+    const int qt = static_cast<int>(blockIdx.y);  // 0..B-1
+    if (qt >= B) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;                    // 0..7
+    const int lane = tid & 31;                    // 0..31 -> 8 dims/lane
+    const int grp = lane >> 2;                    // 0..7 -> 32-elem group
+    const int hq = hkv * 8 + warp;
+
+    const int seq_len = start_pos + qt + 1;
+    const int n_blocks = seq_len >> 2;
+    const int32_t* sel_row = (sel_blocks != nullptr) ? (sel_blocks + static_cast<size_t>(qt) * 512u) : nullptr;
+    const bool use_sparse = (sel_row != nullptr) && (n_blocks > 512);
+    const int eff_len = use_sparse ? (2048 + (seq_len & 3)) : seq_len;
+
+    const size_t q_off = static_cast<size_t>(qt) * 4096u + hq * 256 + lane * 8;
+    float qv[8], acc[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qv[i] = q_rot[q_off + i];
+        acc[i] = 0.0f;
+    }
+
+    float m = -__int_as_float(0x7f800000);
+    float l = 0.0f;
+    const float scale = 0.0625f;
+
+    for (int it = 0; it < eff_len; ++it) {
+        const int t = use_sparse
+            ? ((it < 2048) ? (sel_row[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
+            : it;
+        const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
+        const float ks = f16_to_f32(k_scales[hs * 8u + grp]);
+        const float vs = f16_to_f32(v_scales[hs * 8u + grp]);
+        const uint32_t kw = reinterpret_cast<const uint32_t*>(k_cache)[hs * 32u + lane];
+        const uint32_t vw = reinterpret_cast<const uint32_t*>(v_cache)[hs * 32u + lane];
+
+        float dot_raw = 0.0f;
+        dot_raw = fmaf(qv[0], q4_e2m1_to_f32(kw & 0xFu),         dot_raw);
+        dot_raw = fmaf(qv[1], q4_e2m1_to_f32((kw >> 4) & 0xFu),  dot_raw);
+        dot_raw = fmaf(qv[2], q4_e2m1_to_f32((kw >> 8) & 0xFu),  dot_raw);
+        dot_raw = fmaf(qv[3], q4_e2m1_to_f32((kw >> 12) & 0xFu), dot_raw);
+        dot_raw = fmaf(qv[4], q4_e2m1_to_f32((kw >> 16) & 0xFu), dot_raw);
+        dot_raw = fmaf(qv[5], q4_e2m1_to_f32((kw >> 20) & 0xFu), dot_raw);
+        dot_raw = fmaf(qv[6], q4_e2m1_to_f32((kw >> 24) & 0xFu), dot_raw);
+        dot_raw = fmaf(qv[7], q4_e2m1_to_f32((kw >> 28) & 0xFu), dot_raw);
+
+        const float score = warp_sum(dot_raw * ks) * scale;
+        const float m_new = fmaxf(m, score);
+        const float exp_old = ptx_exp(m - m_new);
+        const float exp_cur = ptx_exp(score - m_new);
+        const float wv = exp_cur * vs;
+
+        acc[0] = fmaf(acc[0], exp_old, wv * q4_e2m1_to_f32(vw & 0xFu));
+        acc[1] = fmaf(acc[1], exp_old, wv * q4_e2m1_to_f32((vw >> 4) & 0xFu));
+        acc[2] = fmaf(acc[2], exp_old, wv * q4_e2m1_to_f32((vw >> 8) & 0xFu));
+        acc[3] = fmaf(acc[3], exp_old, wv * q4_e2m1_to_f32((vw >> 12) & 0xFu));
+        acc[4] = fmaf(acc[4], exp_old, wv * q4_e2m1_to_f32((vw >> 16) & 0xFu));
+        acc[5] = fmaf(acc[5], exp_old, wv * q4_e2m1_to_f32((vw >> 20) & 0xFu));
+        acc[6] = fmaf(acc[6], exp_old, wv * q4_e2m1_to_f32((vw >> 24) & 0xFu));
+        acc[7] = fmaf(acc[7], exp_old, wv * q4_e2m1_to_f32((vw >> 28) & 0xFu));
+        l = fmaf(l, exp_old, exp_cur);
+        m = m_new;
+    }
+
+    const float inv_l = (l > 0.0f) ? ptx_rcp_nr(l) : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        const float y0 = (acc[i] * inv_l) * q_gate[q_off + i];
+        const float y1 = (acc[i + 1] * inv_l) * q_gate[q_off + i + 1];
+        if (out) *reinterpret_cast<float2*>(out + q_off + i) = make_float2(y0, y1);
+        if (out_bf16) *reinterpret_cast<uint32_t*>(out_bf16 + q_off + i) = q4_pack_bf16x2(y0, y1);
     }
 }
 

@@ -152,6 +152,7 @@ struct Q4Kernels {
     pf_qsa_norm_rope_kv_write: CUfunction,
     pf_qsa_flash_attn: CUfunction,
     pf_qsa_flash_attn_2q: CUfunction,
+    pf_qsa_flash_attn_nvfp4: CUfunction,
     pf_moe_router_top8: CUfunction,
     pf_shared_swiglu: CUfunction,
     pf_moe_group_sort: CUfunction,
@@ -361,6 +362,7 @@ impl Q4Kernels {
                 }
                 f
             },
+            pf_qsa_flash_attn_nvfp4: load("q4_pf_qsa_flash_attn_nvfp4")?,
             pf_moe_router_top8: load("q4_pf_moe_router_top8")?,
             pf_shared_swiglu: load("q4_pf_shared_swiglu")?,
             pf_moe_group_sort: load("q4_pf_moe_group_sort")?,
@@ -1005,7 +1007,8 @@ pub struct Qwen4GpuEngine {
     allow_bitset_active: bool,
     // Runtime state
     zero_centered: i32,
-    kv_int8: bool,
+    /// QSA KV cache mode: `0` = FP16, `1` = INT8, `2` = NVFP4 (4-bit E2M1 + per-32 FP16 scale, #543).
+    pub(crate) kv_mode: i32,
     pub max_ctx: usize,
     pub pos: usize,
     pub resident_layers: usize,
@@ -1153,7 +1156,16 @@ impl Qwen4GpuEngine {
             } = &mut mtp.layer0.attn
             {
                 let clear_rows = (prev_pos + 16).min(self.max_ctx);
-                let row_bytes = 2 * 256 * if self.kv_int8 { 1 } else { 2 };
+                let row_bytes = match self.kv_mode {
+                    2 => 2 * 128,
+                    1 => 2 * 256,
+                    _ => 2 * 256 * 2,
+                };
+                let scale_row_bytes = match self.kv_mode {
+                    2 => 2 * 8 * 2,
+                    1 => 2 * 2,
+                    _ => 0,
+                };
                 let clear_kv_bytes = (clear_rows * row_bytes).min(k_cache.byte_len);
                 let clear_blk_bytes = (((prev_pos >> 2) + 8) * 128 * 2).min(idx_block_k.byte_len);
                 unsafe {
@@ -1168,7 +1180,7 @@ impl Qwen4GpuEngine {
                         )?;
                     }
                     if let (Some(ks), Some(vs)) = (k_scales.as_ref(), v_scales.as_ref()) {
-                        let clear_sc = (clear_rows * 4).min(ks.byte_len);
+                        let clear_sc = (clear_rows * scale_row_bytes).min(ks.byte_len);
                         if clear_sc > 0 {
                             check_cu(
                                 (self.ctx.api.cuMemsetD8_v2)(ks.ptr, 0, clear_sc),

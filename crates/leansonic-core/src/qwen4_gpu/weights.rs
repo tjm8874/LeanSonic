@@ -142,9 +142,19 @@ impl Qwen4GpuEngine {
         let sharded = ShardedSafeTensors::open_dir(dir)
             .map_err(|e| format!("open_dir {}: {e}", dir.display()))?;
 
-        let kv_int8 = std::env::var("LEANSONIC_KV")
-            .map(|v| v.eq_ignore_ascii_case("int8") || v.eq_ignore_ascii_case("fp8"))
-            .unwrap_or(false);
+        let kv_mode: i32 = std::env::var("LEANSONIC_KV")
+            .ok()
+            .map(|v| {
+                let s = v.trim();
+                if s.eq_ignore_ascii_case("nvfp4") || s.eq_ignore_ascii_case("fp4") {
+                    2
+                } else if s.eq_ignore_ascii_case("int8") || s.eq_ignore_ascii_case("fp8") {
+                    1
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
 
         let probe_tv = sharded
             .get("model.language_model.layers.0.attn_hyper_connection.hc_norm.weight")
@@ -402,15 +412,21 @@ impl Qwen4GpuEngine {
                 });
             } else {
                 let sp = format!("{lp}.self_attn");
-                let kv_elem_bytes = if kv_int8 { 1 } else { 2 };
-                let kv_bytes = max_ctx * 2 * 256 * kv_elem_bytes;
-                let (k_scales, v_scales) = if kv_int8 {
-                    (
+                let kv_bytes = match kv_mode {
+                    2 => max_ctx * 2 * 128,
+                    1 => max_ctx * 2 * 256,
+                    _ => max_ctx * 2 * 256 * 2,
+                };
+                let (k_scales, v_scales) = match kv_mode {
+                    2 => (
+                        Some(DeviceBuf::alloc_zeroed(&ctx, max_ctx * 2 * 8 * 2)?),
+                        Some(DeviceBuf::alloc_zeroed(&ctx, max_ctx * 2 * 8 * 2)?),
+                    ),
+                    1 => (
                         Some(DeviceBuf::alloc_zeroed(&ctx, max_ctx * 2 * 2)?),
                         Some(DeviceBuf::alloc_zeroed(&ctx, max_ctx * 2 * 2)?),
-                    )
-                } else {
-                    (None, None)
+                    ),
+                    _ => (None, None),
                 };
                 let idx_proj_name = format!("{sp}.indexer.index_qk_proj.weight");
                 let (index_qk_proj, idx_q_norm, idx_k_norm) =
@@ -524,7 +540,7 @@ impl Qwen4GpuEngine {
                     Path::new(lp.trim()),
                     mode,
                     max_ctx,
-                    kv_int8,
+                    kv_mode,
                 )?)
             }
             _ => None,
@@ -543,7 +559,7 @@ impl Qwen4GpuEngine {
         });
         let reserve = 768 * 1024 * 1024;
         let target_resident =
-            solve_qwen4_moe_residency(free_vram, reserve, l0_moe_bytes, is_flist, kv_int8);
+            solve_qwen4_moe_residency(free_vram, reserve, l0_moe_bytes, is_flist, kv_mode);
         let mut ledger = VramBudgetLedger::new(free_vram.saturating_sub(reserve));
 
         let mut layers = Vec::with_capacity(Q4_LAYERS);
@@ -1258,7 +1274,11 @@ impl Qwen4GpuEngine {
             dense_quant_profile.dense_shared_hc_gb_per_tok(),
             bq_cache_hit,
             quant_secs,
-            if kv_int8 { "INT8" } else { "FP16" },
+            match kv_mode {
+                2 => "NVFP4",
+                1 => "INT8",
+                _ => "FP16",
+            },
             max_ctx,
             zero_centered == 1,
             ctx.device_name,
@@ -1389,7 +1409,7 @@ impl Qwen4GpuEngine {
             flist_lut,
             layers,
             zero_centered,
-            kv_int8,
+            kv_mode,
             max_ctx,
             pos: 0,
             resident_layers,

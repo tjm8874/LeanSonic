@@ -362,6 +362,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Pure-recurrence middle-16-layer looping (`L12..27` = `4 × [3 GDN + 1 QSA]` for `T ∈ {1, 2, 3}` passes while Prelude `L0..11` and Coda `L28..39` execute once), 4-stream `HCWorkspaceEntry` (`s_hat_mode = "rms_match"`, `delta_rms_match = true`, rank `128`) and 4 QSA-boundary `HCCrossPassMixers` (`mixer_layers = [15, 19, 23, 27]`, `mixer_source = "core_exit"`, rank `128`), portable `~24 MB` BF16/FP32 `mlx/default_t{2,3}` (`mlx_serve_looped_qwen4_exp_v1`) & `sushi/default_t{2,3}` sidecar loading without base-weight requantization across `Official FP8`, `NVFP4`, and `FLIST 3.0 bpw`, and disjoint per-pass GDN/Conv/QSA KV state slots (`0..71`).
 - **Clean-room implementation:** Implemented independently in `crates/leansonic-core/src/qwen4_loop.rs`, `kernels/include/qwen4/07_loop_adapter.cuh`, `crates/leansonic-core/src/qwen4_gpu/`, and formally verified in `spec/LeanSonic/Proofs/Qwen4LoopedAdapter.lean` and `spec/LeanSonic/Proofs/VramAdmission.lean` (`0` copied external code, `0` external Rust crates).
 
+## Quasar (`v2.17.0`, Issue `#543`)
+
+- **Project:** Quasar (`v0.18.0`)
+- **URL:** https://github.com/Lesilva/quasar
+- **License:** Apache License 2.0
+- **Ideas & operational edge cases we learned from:**
+  - In-place NVFP4 (`E2M1` 4-bit packed + per-32 group FP16 scale) QSA Sparse KV cache quantization (`5,760 B/tok`, `-44.2%` vs INT8 / `-71.9%` vs FP16, `1M` context in `5.625 GiB`), dequantized directly in registers inside QSA decode and prefill kernels with zero intermediate dequant buffer and zero SMEM.
+  - Real-world serving edge-case audit: mid-reasoning EOS termination guard (`<think>` interrupted by EOS without leaking partial reasoning into `content`) and DFlash 2 multi-token accept + `CompiledGrammar` / `LogitMaskPipeline` flush consistency.
+- **Clean-room implementation:** Implemented independently in `kernels/include/qwen4/{01_helpers_and_decode.cuh,02_prefill_dense_gdn_qsa.cuh,05_spec_verify_and_mask.cuh}`, `crates/leansonic-core/src/{qwen4_gpu/,qwen4_mtp.rs,qwen4_loop.rs,vram_admission.rs,serving/tests.rs}`, and formally verified in `spec/LeanSonic/Proofs/{VramAdmission.lean,Qwen4Dflash2Qsa.lean}` (`0` copied external code, `0` external Rust crates).
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

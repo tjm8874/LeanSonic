@@ -142,7 +142,16 @@ impl Qwen4GpuEngine {
             let mut qsa_vs = Vec::with_capacity(10);
             let mut qsa_idx_ring = Vec::with_capacity(10);
             let mut qsa_idx_blk = Vec::with_capacity(10);
-            let kv_bytes = self.max_ctx * 2 * 256 * if self.kv_int8 { 1 } else { 2 };
+            let kv_bytes = match self.kv_mode {
+                2 => self.max_ctx * 2 * 128,
+                1 => self.max_ctx * 2 * 256,
+                _ => self.max_ctx * 2 * 256 * 2,
+            };
+            let kv_scale_bytes = match self.kv_mode {
+                2 => self.max_ctx * 2 * 8 * 2,
+                1 => self.max_ctx * 4,
+                _ => 0,
+            };
             let max_idx_blocks = (self.max_ctx >> 2) + 16;
             for layer in &self.layers {
                 match &layer.attn {
@@ -158,11 +167,11 @@ impl Qwen4GpuEngine {
                             &self.ctx,
                             max_idx_blocks * 128 * 2,
                         )?);
-                        if self.kv_int8 {
+                        if kv_scale_bytes > 0 {
                             qsa_ks
-                                .push(Some(DeviceBuf::alloc_zeroed(&self.ctx, self.max_ctx * 4)?));
+                                .push(Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?));
                             qsa_vs
-                                .push(Some(DeviceBuf::alloc_zeroed(&self.ctx, self.max_ctx * 4)?));
+                                .push(Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?));
                         } else {
                             qsa_ks.push(None);
                             qsa_vs.push(None);
@@ -235,7 +244,16 @@ impl Qwen4GpuEngine {
     }
 
     pub(crate) fn ensure_extra_slots_mtp_kv(&mut self) -> Result<(), String> {
-        let kv_bytes = self.max_ctx * 2 * 256 * if self.kv_int8 { 1 } else { 2 };
+        let kv_bytes = match self.kv_mode {
+            2 => self.max_ctx * 2 * 128,
+            1 => self.max_ctx * 2 * 256,
+            _ => self.max_ctx * 2 * 256 * 2,
+        };
+        let kv_scale_bytes = match self.kv_mode {
+            2 => self.max_ctx * 2 * 8 * 2,
+            1 => self.max_ctx * 4,
+            _ => 0,
+        };
         let max_idx_blocks = (self.max_ctx >> 2) + 16;
         for s in &mut self.extra_slots {
             if s.mtp_k.is_none() {
@@ -246,9 +264,9 @@ impl Qwen4GpuEngine {
                     &self.ctx,
                     max_idx_blocks * 128 * 2,
                 )?);
-                if self.kv_int8 {
-                    s.mtp_ks = Some(DeviceBuf::alloc_zeroed(&self.ctx, self.max_ctx * 4)?);
-                    s.mtp_vs = Some(DeviceBuf::alloc_zeroed(&self.ctx, self.max_ctx * 4)?);
+                if kv_scale_bytes > 0 {
+                    s.mtp_ks = Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?);
+                    s.mtp_vs = Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?);
                 }
             }
         }
@@ -1034,7 +1052,7 @@ impl Qwen4GpuEngine {
                         let mut qo = pf_q_rot;
                         let mut qg = pf_q_gate;
                         let mut sm = d_metas_base;
-                        let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                        let mut ki8 = self.kv_mode;
                         let mut zc = self.zero_centered;
                         let mut args: [*mut c_void; 15] = [
                             (&mut qp as *mut CUdeviceptr).cast(),
@@ -1130,7 +1148,7 @@ impl Qwen4GpuEngine {
                         let mut so = ms_scr.d_split_out.ptr;
                         let mut sml = ms_scr.d_split_ml.ptr;
                         let mut sm = d_metas_base;
-                        let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                        let mut ki8 = self.kv_mode;
                         let mut a2: [*mut c_void; 10] = [
                             (&mut qo as *mut CUdeviceptr).cast(),
                             (&mut kc_ptrs as *mut CUdeviceptr).cast(),

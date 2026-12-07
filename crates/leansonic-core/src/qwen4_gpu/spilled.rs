@@ -60,7 +60,7 @@ pub(super) fn solve_qwen4_moe_residency(
     reserve_bytes: usize,
     l0_moe_bytes: usize,
     is_flist: bool,
-    kv_int8: bool,
+    kv_mode: i32,
 ) -> usize {
     let fp = ModelFootprint {
         fixed_weights_bytes: 0,
@@ -70,6 +70,7 @@ pub(super) fn solve_qwen4_moe_residency(
         cert_head_proxy_bytes: 0,
         kv_bytes_per_token_fp16: 0,
         kv_bytes_per_token_int8: 0,
+        kv_bytes_per_token_nvfp4: 0,
         basin_kv_bytes_per_seq: 0,
         peak_scratch_bytes: 0,
         reserve_bytes,
@@ -80,10 +81,10 @@ pub(super) fn solve_qwen4_moe_residency(
         &fp,
         0,
         1,
-        if kv_int8 {
-            KvMode::DenseInt8
-        } else {
-            KvMode::DenseFp16
+        match kv_mode {
+            2 => KvMode::DenseNvfp4,
+            1 => KvMode::DenseInt8,
+            _ => KvMode::DenseFp16,
         },
     ) {
         AdmissionResult::Admitted(p) => p.resident_layers,
