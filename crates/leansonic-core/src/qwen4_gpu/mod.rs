@@ -66,9 +66,11 @@ const Q4_PART_05_SRC: &str =
 const Q4_PART_06_SRC: &str =
     include_str!("../../../../kernels/include/qwen4/06_dense_hc_quant.cuh");
 const Q4_PART_07_SRC: &str = include_str!("../../../../kernels/include/qwen4/07_loop_adapter.cuh");
+const Q4_PART_08_SRC: &str =
+    include_str!("../../../../kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh");
 
-/// Inlines `include/qwen4/01..07_*.cuh` + `include/certified_head_sm120.cuh` with exact
-/// byte-for-byte SHA-256 identity against the monolithic `qwen4_sm120.cu` kernel suite (`#505`, `#510`, `#522`).
+/// Inlines `include/qwen4/01..08_*.cuh` + `include/certified_head_sm120.cuh` with exact
+/// byte-for-byte SHA-256 identity against the monolithic `qwen4_sm120.cu` kernel suite (`#505`, `#510`, `#522`, `#530`).
 pub fn inline_qwen4_cuda(source: &str) -> String {
     let stripped = source
         .replace(
@@ -84,6 +86,8 @@ pub fn inline_qwen4_cuda(source: &str) -> String {
         .replace("#include \"include/qwen4/06_dense_hc_quant.cuh\"", Q4_PART_06_SRC)
         .replace("#include \"include/qwen4/07_loop_adapter.cuh\"\n", Q4_PART_07_SRC)
         .replace("#include \"include/qwen4/07_loop_adapter.cuh\"", Q4_PART_07_SRC)
+        .replace("#include \"include/qwen4/08_prefill_28k_w8a8_w4a4.cuh\"\n", Q4_PART_08_SRC)
+        .replace("#include \"include/qwen4/08_prefill_28k_w8a8_w4a4.cuh\"", Q4_PART_08_SRC)
         .replace("#include \"include/leansonic_verified.cuh\"\n", "");
     crate::certified_head::inline_cuda(&stripped)
 }
@@ -256,6 +260,27 @@ struct Q4Kernels {
     loop_lowrank_a: CUfunction,
     loop_entry_finalize: CUfunction,
     loop_mixer_finalize: CUfunction,
+    // Phase 12 (v2.12.0 / Issue #530) 28K+ tok/s W8A8 Stream-K + W4A4 NVFP4 + PDL Prefill Suite
+    pf_unpack_bq_to_i8: CUfunction,
+    pf_quant_bf16_to_e4m3: CUfunction,
+    pf_fp8_streamk_gemm: CUfunction,
+    pf_w8a8_streamk_gemm: CUfunction,
+    pf_shared_gate_up_swiglu_w8a8: CUfunction,
+    pf_bf16_inproj_ab_tc: CUfunction,
+    pf_moe_router_top8_shgate: CUfunction,
+    pf_hc_norm4_fused_inj: CUfunction,
+    pf_hc_low_reduce4_quant: CUfunction,
+    pf_hc_up_mix4_w8a8: CUfunction,
+    pf_quant_nvfp4_1term: CUfunction,
+    pf_moe_nvfp4_up_w4a4_bm64: CUfunction,
+    pf_moe_nvfp4_down_w4a4_bm64: CUfunction,
+    pf_qsa_flash_attn_2q_sparse: CUfunction,
+    pf_qsa_flash_attn_2q_sparse_i8: CUfunction,
+    pf_qsa_flash_attn_2q_pdl: CUfunction,
+    pf_qsa_select_top512_fast: CUfunction,
+    pf_gdn_wy_prep_vconv_chunk64: CUfunction,
+    pf_gdn_wy_scan_128cta_chunk64: CUfunction,
+    pf_gdn_out_norm_vec: CUfunction,
 }
 
 unsafe impl Send for Q4Kernels {}
@@ -446,6 +471,62 @@ impl Q4Kernels {
             loop_lowrank_a: load("q4_loop_lowrank_a_f32")?,
             loop_entry_finalize: load("q4_loop_entry_finalize_f32")?,
             loop_mixer_finalize: load("q4_loop_mixer_finalize_f32")?,
+            pf_unpack_bq_to_i8: load("q4_pf_unpack_bq_to_i8")?,
+            pf_quant_bf16_to_e4m3: load("q4_pf_quant_bf16_to_e4m3")?,
+            pf_fp8_streamk_gemm: load("q4_pf_fp8_streamk_gemm")?,
+            pf_w8a8_streamk_gemm: load("q4_pf_w8a8_streamk_gemm")?,
+            pf_shared_gate_up_swiglu_w8a8: load("q4_pf_shared_gate_up_swiglu_w8a8")?,
+            pf_bf16_inproj_ab_tc: load("q4_pf_bf16_inproj_ab_tc")?,
+            pf_moe_router_top8_shgate: load("q4_pf_moe_router_top8_shgate")?,
+            pf_hc_norm4_fused_inj: load("q4_pf_hc_norm4_fused_inj")?,
+            pf_hc_low_reduce4_quant: load("q4_pf_hc_low_reduce4_quant")?,
+            pf_hc_up_mix4_w8a8: {
+                let f = load("q4_pf_hc_up_mix4_w8a8")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            pf_quant_nvfp4_1term: load("q4_pf_quant_nvfp4_1term")?,
+            pf_moe_nvfp4_up_w4a4_bm64: load("q4_pf_moe_nvfp4_up_w4a4_bm64")?,
+            pf_moe_nvfp4_down_w4a4_bm64: {
+                let f = load("q4_pf_moe_nvfp4_down_w4a4_bm64")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            pf_qsa_flash_attn_2q_sparse: {
+                let f = load("q4_pf_qsa_flash_attn_2q_sparse")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            pf_qsa_flash_attn_2q_sparse_i8: {
+                let f = load("q4_pf_qsa_flash_attn_2q_sparse_i8")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            pf_qsa_flash_attn_2q_pdl: {
+                let f = load("q4_pf_qsa_flash_attn_2q_pdl")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            pf_qsa_select_top512_fast: load("q4_pf_qsa_select_top512_fast")?,
+            pf_gdn_wy_prep_vconv_chunk64: {
+                let f = load("q4_pf_gdn_wy_prep_vconv_chunk64")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            pf_gdn_wy_scan_128cta_chunk64: load("q4_pf_gdn_wy_scan_128cta_chunk64")?,
+            pf_gdn_out_norm_vec: load("q4_pf_gdn_out_norm_vec")?,
         })
     }
 }
@@ -551,7 +632,35 @@ struct Q4LayerGpu {
     moe: MoeWeightsGpu,
 }
 
-const Q4_PF_MAX_B: usize = 4096;
+struct Q4HcPfW8 {
+    md_w: DeviceBuf,
+    md_sc: DeviceBuf,
+    mu_w: DeviceBuf,
+    mu_sc: DeviceBuf,
+}
+
+struct Q4SharedPfW8 {
+    g_w: DeviceBuf,
+    g_sc: DeviceBuf,
+    u_w: DeviceBuf,
+    u_sc: DeviceBuf,
+    d_w: DeviceBuf,
+    d_sc: DeviceBuf,
+}
+
+struct Q4LayerPfW8 {
+    is_fp8: bool,
+    attn_in_i8: DeviceBuf,
+    attn_in_sc: DeviceBuf,
+    attn_in_n: (i32, i32, i32, i32),
+    attn_out_i8: Option<(DeviceBuf, DeviceBuf)>,
+    attn_hc: Option<Q4HcPfW8>,
+    mlp_hc: Option<Q4HcPfW8>,
+    shared: Option<Q4SharedPfW8>,
+}
+
+const Q4_PF_MAX_B: usize = 16384;
+const Q4_PF_MAX_B_72G: usize = 18432;
 
 /// Pre-warmed / lazily allocated scratch buffers for Batched Blackwell Tensor Core Prefill
 /// (`B <= 4096` on >=12 GiB headroom, `2048` on >=6 GiB, `1024` on >=20 GiB total, `256` on 16 GB).
@@ -566,36 +675,40 @@ struct Q4PrefillScratch {
     hc_inj_tmp: DeviceBuf,         // F32 [B, 4]
     x: DeviceBuf,                  // F32 [B, 2048]
     x_bf16: DeviceBuf,             // BF16 [B, 8192] / E4M3 [B*8, 512] staging for TC GEMM & MoE
-    branch: DeviceBuf,             // F32 [B, 2048]
-    ple_emb: DeviceBuf,            // F32 [B, 2048]
-    ple_key: DeviceBuf,            // F32 [B, 8192]
-    ple_val: DeviceBuf,            // F32 [B, 2048]
-    qkv: DeviceBuf,                // F32 [B, 8192]
-    qkv_norm: DeviceBuf,           // F32 [B, 8192]
-    z: DeviceBuf,                  // F32 [B, 4096]
-    a: DeviceBuf,                  // F32 [B, 32]
-    b: DeviceBuf,                  // F32 [B, 32]
-    attn_raw: DeviceBuf,           // F32 [B, 4096]
-    attn_out: DeviceBuf,           // F32 [B, 4096]
-    q_rot: DeviceBuf,              // F32 [B, 4096]
-    q_gate: DeviceBuf,             // F32 [B, 4096]
-    k_tmp: DeviceBuf,              // F32 [B, 512]
-    v_tmp: DeviceBuf,              // F32 [B, 512]
-    router_logits: DeviceBuf,      // F32 [B, 256]
-    top8_ids: DeviceBuf,           // I32 [B, 8]
-    top8_w: DeviceBuf,             // F32 [B, 8]
-    exp_offsets: DeviceBuf,        // I32 [257]
-    exp_tok_idx: DeviceBuf,        // I32 [B * 8]
-    exp_slot_idx: DeviceBuf,       // I32 [B * 8]
-    moe_mid: DeviceBuf,            // F32 [B, 8, 512]
-    moe_down_out: DeviceBuf,       // F32 [B, 8, 2048] (0-ULP deterministic reduce buffer)
-    flist_xq: DeviceBuf,           // I32 [B * 8 * 128] (max(B*512, B*8*128))
-    flist_xsc: DeviceBuf,          // F32 [B * 8 * 4]
-    sh_g: DeviceBuf,               // F32 [B, 512]
-    sh_u: DeviceBuf,               // F32 [B, 512]
-    sh_mid: DeviceBuf,             // F32 [B, 512]
-    sh_out: DeviceBuf,             // F32 [B, 2048]
-    sh_gate: DeviceBuf,            // F32 [B]
+    x_q8: DeviceBuf,               // I8/FP8 [B, 2048] disjoint from `flist_xq` (0 WAR race in HC!)
+    x_sc: DeviceBuf,               // F32 [B, 16]
+    unpack_w_i8: DeviceBuf, // I8 [12288, 2048] (24 MiB on <= 24 GB GPUs; 256 B stub when resident)
+    unpack_w_sc: DeviceBuf, // FP16 [12288, 32] (768 KiB on <= 24 GB GPUs)
+    branch: DeviceBuf,      // F32 [B, 2048]
+    ple_emb: DeviceBuf,     // F32 [B, 2048]
+    ple_key: DeviceBuf,     // F32 [B, 8192]
+    ple_val: DeviceBuf,     // F32 [B, 2048]
+    qkv: DeviceBuf,         // F32 [B, 8192]
+    qkv_norm: DeviceBuf,    // F32 [B, 8192]
+    z: DeviceBuf,           // F32 [B, 4096]
+    a: DeviceBuf,           // F32 [B, 32]
+    b: DeviceBuf,           // F32 [B, 32]
+    attn_raw: DeviceBuf,    // F32 [B, 4096]
+    attn_out: DeviceBuf,    // F32 [B, 4096]
+    q_rot: DeviceBuf,       // F32 [B, 4096]
+    q_gate: DeviceBuf,      // F32 [B, 4096]
+    k_tmp: DeviceBuf,       // F32 [B, 512]
+    v_tmp: DeviceBuf,       // F32 [B, 512]
+    router_logits: DeviceBuf, // F32 [B, 256]
+    top8_ids: DeviceBuf,    // I32 [B, 8]
+    top8_w: DeviceBuf,      // F32 [B, 8]
+    exp_offsets: DeviceBuf, // I32 [257]
+    exp_tok_idx: DeviceBuf, // I32 [B * 8]
+    exp_slot_idx: DeviceBuf, // I32 [B * 8]
+    moe_mid: DeviceBuf,     // F32 [B, 8, 512]
+    moe_down_out: DeviceBuf, // F32 [B, 8, 2048] (0-ULP deterministic reduce buffer)
+    flist_xq: DeviceBuf,    // I32 [B * 8 * 128] (max(B*512, B*8*128))
+    flist_xsc: DeviceBuf,   // F32 [B * 8 * 4]
+    sh_g: DeviceBuf,        // F32 [B, 512]
+    sh_u: DeviceBuf,        // F32 [B, 512]
+    sh_mid: DeviceBuf,      // F32 [B, 512]
+    sh_out: DeviceBuf,      // F32 [B, 2048]
+    sh_gate: DeviceBuf,     // F32 [B]
     h_ple_emb: [PinnedHostBuf; 2], // Double-buffered Pinned F32 [B, 2048] for overlapped CPU Engram gather + HtoD!
     h_tok_ids: [PinnedHostBuf; 2], // Double-buffered Pinned I32 [B] for async token-ID HtoD!
     h2d_done: [CUevent; 2],
@@ -603,6 +716,7 @@ struct Q4PrefillScratch {
     x_bf16_src: core::cell::Cell<CUdeviceptr>,
     x_q8_src: core::cell::Cell<CUdeviceptr>,
     x_quant_fmt: core::cell::Cell<i32>,
+    pf_x_q8_fmt: core::cell::Cell<i32>,
 }
 
 unsafe impl Send for Q4PrefillScratch {}
@@ -622,17 +736,36 @@ impl Drop for Q4PrefillScratch {
 
 impl Q4PrefillScratch {
     fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
-        let (free_vram, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let (raw_free, raw_total) = ctx.mem_info().unwrap_or((0, 0));
+        let budget_bytes = std::env::var("LEANSONIC_VRAM_BUDGET_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mib| mib.saturating_mul(1024 * 1024));
+        let total_vram = budget_bytes.map_or(raw_total, |b| raw_total.min(b));
+        let already_used = raw_total.saturating_sub(raw_free);
+        let free_vram =
+            budget_bytes.map_or(raw_free, |b| raw_free.min(b.saturating_sub(already_used)));
         let gib = 1024usize * 1024 * 1024;
-        let b = if total_vram < 20 * gib {
+        let max_allowed_b = if total_vram < 20 * gib {
             256
-        } else if free_vram >= 12 * gib {
+        } else if free_vram >= 32 * gib {
+            Q4_PF_MAX_B_72G
+        } else if free_vram >= 28 * gib {
             Q4_PF_MAX_B
+        } else if free_vram >= 16 * gib {
+            8192
+        } else if free_vram >= 10 * gib {
+            4096
         } else if free_vram >= 6 * gib {
             2048
         } else {
             1024
         };
+        let default_b = max_allowed_b;
+        let b = std::env::var("LEANSONIC_Q4_MAX_PF_BATCH")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map_or(default_b, |v| v.clamp(16, max_allowed_b));
         Ok(Self {
             max_b: b,
             tok_ids: DeviceBuf::alloc_zeroed(ctx, b * 4)?,
@@ -644,6 +777,10 @@ impl Q4PrefillScratch {
             hc_inj_tmp: DeviceBuf::alloc_zeroed(ctx, b * 4 * 4)?,
             x: DeviceBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
             x_bf16: DeviceBuf::alloc_zeroed(ctx, b * Q4_HC_D * 2)?,
+            x_q8: DeviceBuf::alloc_zeroed(ctx, b * Q4_D)?,
+            x_sc: DeviceBuf::alloc_zeroed(ctx, b * (Q4_D / 128) * 4)?,
+            unpack_w_i8: DeviceBuf::alloc_zeroed(ctx, 12288 * Q4_D)?,
+            unpack_w_sc: DeviceBuf::alloc_zeroed(ctx, 12288 * 32 * 2)?,
             branch: DeviceBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
             ple_emb: DeviceBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
             ple_key: DeviceBuf::alloc_zeroed(ctx, b * Q4_HC_D * 4)?,
@@ -662,7 +799,7 @@ impl Q4PrefillScratch {
             router_logits: DeviceBuf::alloc_zeroed(ctx, b * Q4_EXP * 4)?,
             top8_ids: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
             top8_w: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
-            exp_offsets: DeviceBuf::alloc_zeroed(ctx, 8192 * 4)?,
+            exp_offsets: DeviceBuf::alloc_zeroed(ctx, 16384 * 4)?,
             exp_tok_idx: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
             exp_slot_idx: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
             moe_mid: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * Q4_MOE_FF * 4)?,
@@ -695,6 +832,7 @@ impl Q4PrefillScratch {
             x_bf16_src: core::cell::Cell::new(0),
             x_q8_src: core::cell::Cell::new(0),
             x_quant_fmt: core::cell::Cell::new(-1),
+            pf_x_q8_fmt: core::cell::Cell::new(-1),
         })
     }
 }
@@ -749,6 +887,11 @@ pub struct Qwen4GpuEngine {
     inv_freq32: DeviceBuf,
     flist_lut: DeviceBuf,
     layers: Vec<Q4LayerGpu>,
+    pf_layer_w8: Vec<Option<Q4LayerPfW8>>,
+    pf_final_hc_w8: Option<(bool, Q4HcPfW8)>,
+    pub(super) sm_count: u32,
+    pub(super) l2_cache_bytes: usize,
+    pub(super) use_w4a4_1term_prefill: bool,
     // Scratch buffers
     d_hc: DeviceBuf,            // F32 [8192]
     d_hc_norm: DeviceBuf,       // F32 [8192]
@@ -1547,22 +1690,22 @@ impl Qwen4GpuEngine {
         Ok(())
     }
 
-    /// Chunked Batched Embedding `q4_pf_embed_hc4` obeying `grid.y <= CUDA_MAX_GRID_YZ` (`65,535`,
-    /// `Issue #497` / `basalt#1316`) for arbitrarily long `> 64K` (`<= 1M`) sequences.
-    pub fn launch_pf_embed_hc4_rows(
+    pub fn launch_pf_embed_hc4_rows_mode(
         &self,
         tok_ids_ptr: CUdeviceptr,
         out_hc_ptr: CUdeviceptr,
         seq_len: usize,
+        out_bf16: bool,
     ) -> Result<(), String> {
         let mut off = 0usize;
         let max_gy = crate::generated_spec::CUDA_MAX_GRID_YZ as usize;
+        let elem_bytes = if out_bf16 { 2usize } else { 4usize };
         while off < seq_len {
             let step = (seq_len - off).min(max_gy);
             let mut emb = self.embed_tokens.dev_ptr();
             let mut tids = tok_ids_ptr + (off * 4) as u64;
-            let mut out = out_hc_ptr + (off * Q4_HC_D * 4) as u64;
-            let mut bb = step as i32;
+            let mut out = out_hc_ptr + (off * Q4_HC_D * elem_bytes) as u64;
+            let mut bb = (step as i32) | if out_bf16 { 0x4000_0000 } else { 0 };
             let mut args: [*mut c_void; 4] = [
                 (&mut emb as *mut CUdeviceptr).cast(),
                 (&mut tids as *mut CUdeviceptr).cast(),
@@ -1579,6 +1722,17 @@ impl Qwen4GpuEngine {
             off += step;
         }
         Ok(())
+    }
+
+    /// Chunked Batched Embedding `q4_pf_embed_hc4` obeying `grid.y <= CUDA_MAX_GRID_YZ` (`65,535`,
+    /// `Issue #497` / `basalt#1316`) for arbitrarily long `> 64K` (`<= 1M`) sequences.
+    pub fn launch_pf_embed_hc4_rows(
+        &self,
+        tok_ids_ptr: CUdeviceptr,
+        out_hc_ptr: CUdeviceptr,
+        seq_len: usize,
+    ) -> Result<(), String> {
+        self.launch_pf_embed_hc4_rows_mode(tok_ids_ptr, out_hc_ptr, seq_len, false)
     }
 
     #[track_caller]
@@ -1658,6 +1812,41 @@ impl Qwen4GpuEngine {
         self.launch_3d(func, gx, gy, gz, bx, args)
     }
 
+    #[allow(dead_code)]
+    #[track_caller]
+    pub(super) fn launch_pdl_dyn(
+        &self,
+        func: CUfunction,
+        gx: u32,
+        gy: u32,
+        bx: u32,
+        dyn_smem_bytes: u32,
+        args: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        if self.ctx.api.cuLaunchKernelEx.is_some() {
+            let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
+            if gy > max_yz {
+                let loc = core::panic::Location::caller();
+                return Err(format!(
+                    "CUDA grid.y ceiling exceeded at {}:{} (gx={gx}, gy={gy}, max_yz={max_yz})",
+                    loc.file(),
+                    loc.line()
+                ));
+            }
+            return crate::cuda_ffi::launch_pdl_3d(
+                &self.ctx,
+                self.ctx.compute_stream,
+                func,
+                (gx, gy, 1),
+                bx,
+                dyn_smem_bytes,
+                args,
+            );
+        }
+        self.launch_dyn(func, gx, gy, bx, dyn_smem_bytes, args)
+    }
+
+    #[allow(dead_code)]
     #[track_caller]
     pub(super) fn launch_dyn(
         &self,

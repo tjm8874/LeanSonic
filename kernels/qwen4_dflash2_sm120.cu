@@ -78,6 +78,12 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
     return __uint_as_float(static_cast<uint32_t>(b) << 16);
 }
 
+__device__ __forceinline__ float f16_to_f32(uint16_t h) {
+    float y;
+    asm("cvt.f32.f16 %0, %1;\n" : "=f"(y) : "h"(h));
+    return y;
+}
+
 __device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
     uint32_t u = __float_as_uint(x);
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
@@ -218,17 +224,24 @@ extern "C" __global__ void q4_df2_tap_extract(
     const int lane = tid & 31;
     const int r = blockIdx.y;
     const int src_r = src_row0 + r;
+    const bool hc_is_f16s = (repr_mode & 0x400) != 0;
+    repr_mode &= 0xFF;
+    const size_t h_base = static_cast<size_t>(src_r) * (4 * kD);
+    const uint16_t* hc_f16 = reinterpret_cast<const uint16_t*>(hc_post) + h_base;
+    const float* hc_f32 = hc_post + h_base;
+    auto load_h = [&](int off) __attribute__((always_inline)) -> float {
+        return hc_is_f16s ? (f16_to_f32(hc_f16[off]) * 4.0f) : hc_f32[off];
+    };
 
     if (repr_mode == 8 || repr_mode == 9) {
         __shared__ float s_red[4][8];
         __shared__ float s_inv[4];
-        const float* h = hc_post + static_cast<size_t>(src_r) * (4 * kD);
         if (repr_mode == 8) {
             float sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int d = tid + i * 256;
-                const float v0 = h[d], v1 = h[kD + d], v2 = h[2 * kD + d], v3 = h[3 * kD + d];
+                const float v0 = load_h(d), v1 = load_h(kD + d), v2 = load_h(2 * kD + d), v3 = load_h(3 * kD + d);
                 sq0 = fmaf(v0, v0, sq0); sq1 = fmaf(v1, v1, sq1);
                 sq2 = fmaf(v2, v2, sq2); sq3 = fmaf(v3, v3, sq3);
             }
@@ -250,7 +263,7 @@ extern "C" __global__ void q4_df2_tap_extract(
             for (int i = 0; i < 8; ++i) {
                 const int d = tid + i * 256;
                 tap_dst[static_cast<size_t>(r) * kD + d] =
-                    h[d] * i0 + h[kD + d] * i1 + h[2 * kD + d] * i2 + h[3 * kD + d] * i3;
+                    load_h(d) * i0 + load_h(kD + d) * i1 + load_h(2 * kD + d) * i2 + load_h(3 * kD + d) * i3;
             }
         } else {
             float vals[8];
@@ -258,7 +271,7 @@ extern "C" __global__ void q4_df2_tap_extract(
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int d = tid + i * 256;
-                const float sv = h[d] + h[kD + d] + h[2 * kD + d] + h[3 * kD + d];
+                const float sv = load_h(d) + load_h(kD + d) + load_h(2 * kD + d) + load_h(3 * kD + d);
                 vals[i] = sv;
                 sq = fmaf(sv, sv, sq);
             }
@@ -297,11 +310,10 @@ extern "C" __global__ void q4_df2_tap_extract(
                 v = (repr_mode == 3) ? s : (0.25f * s);
             }
         } else {
-            const float* h = hc_post + static_cast<size_t>(src_r) * (4 * kD);
             if (repr_mode == 7) {
-                v = h[d];
+                v = load_h(d);
             } else {
-                const float s = h[d] + h[kD + d] + h[2 * kD + d] + h[3 * kD + d];
+                const float s = load_h(d) + load_h(kD + d) + load_h(2 * kD + d) + load_h(3 * kD + d);
                 v = (repr_mode == 5) ? s : (0.25f * s);
             }
         }

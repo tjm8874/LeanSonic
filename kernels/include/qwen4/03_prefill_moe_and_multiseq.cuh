@@ -218,32 +218,98 @@ extern "C" __global__ void q4_pf_moe_group_sort(
         exp_offsets[258 + texcl + mt] = (tid << 16) | mt;
     }
 
-    // 2b. Build exact `BM = 128` dual-tile queue at `exp_offsets[1282..]` for hardware-load-balanced NVFP4 MoE!
-    __syncthreads();
-    const int nt128 = (val + 127) >> 7;
-    int u128_scan = nt128;
-    #pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const int up = __shfl_up_sync(0xFFFFFFFFu, u128_scan, off);
-        if (lane >= off) u128_scan += up;
-    }
-    if (lane == 31) s_warp_tot[warp] = u128_scan;
-    __syncthreads();
-    if (warp == 0) {
-        int wt = (lane < 8) ? s_warp_tot[lane] : 0;
+    // 2b. Build universal `BM = 128` (`<= 2` `BM=64` tiles/job -> `0` hot-expert straggler!) queue at `exp_offsets[4096..]`
+    // for all `total_pairs <= 163840` (`B <= 20480`), plus legacy `exp_offsets[1282..]` when `total_pairs <= 32768`.
+    if (total_pairs <= 163840) {
+        __syncthreads();
+        const int nt128 = (val + 127) >> 7;
+        int u128_scan = nt128;
         #pragma unroll
-        for (int off = 1; off < 8; off <<= 1) {
-            const int up = __shfl_up_sync(0xFFFFFFFFu, wt, off);
-            if (lane >= off) wt += up;
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xFFFFFFFFu, u128_scan, off);
+            if (lane >= off) u128_scan += up;
         }
-        if (lane < 8) s_warp_tot[lane] = wt;
+        if (lane == 31) s_warp_tot[warp] = u128_scan;
+        __syncthreads();
+        if (warp == 0) {
+            int wt = (lane < 8) ? s_warp_tot[lane] : 0;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int up = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                if (lane >= off) wt += up;
+            }
+            if (lane < 8) s_warp_tot[lane] = wt;
+        }
+        __syncthreads();
+        const int uw_base = (warp > 0) ? s_warp_tot[warp - 1] : 0;
+        const int uexcl = uw_base + u128_scan - nt128;
+        if (tid == 255) {
+            exp_offsets[4096] = uw_base + u128_scan;
+            if (total_pairs <= 32768) exp_offsets[1282] = uw_base + u128_scan;
+        }
+        for (int u = 0; u < nt128; ++u) {
+            const int pk = (tid << 16) | (u * 2);
+            exp_offsets[4097 + uexcl + u] = pk;
+            if (total_pairs <= 32768) exp_offsets[1283 + uexcl + u] = pk;
+        }
     }
-    __syncthreads();
-    const int uw_base = (warp > 0) ? s_warp_tot[warp - 1] : 0;
-    const int uexcl = uw_base + u128_scan - nt128;
-    if (tid == 255) exp_offsets[1282] = uw_base + u128_scan;
-    for (int u = 0; u < nt128; ++u) {
-        exp_offsets[1283 + uexcl + u] = (tid << 16) | (u * 2);
+
+    // 2b2. Build `u256` (`<= 2` `BM=128` tiles/job at `exp_offsets[6144..]`) and `u512` (`<= 8` `BM=64`
+    // tiles/job at `exp_offsets[8192..]`) queues for `pf_scratch.exp_offsets` (`16384` ints) when `B > 256`!
+    if (total_pairs > 2048 && total_pairs <= 163840) {
+        __syncthreads();
+        const int nt256 = (val + 255) >> 8;
+        int u256_scan = nt256;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xFFFFFFFFu, u256_scan, off);
+            if (lane >= off) u256_scan += up;
+        }
+        if (lane == 31) s_warp_tot[warp] = u256_scan;
+        __syncthreads();
+        if (warp == 0) {
+            int wt = (lane < 8) ? s_warp_tot[lane] : 0;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int up = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                if (lane >= off) wt += up;
+            }
+            if (lane < 8) s_warp_tot[lane] = wt;
+        }
+        __syncthreads();
+        const int u256_wbase = (warp > 0) ? s_warp_tot[warp - 1] : 0;
+        const int u256_excl = u256_wbase + u256_scan - nt256;
+        if (tid == 255) exp_offsets[6144] = u256_wbase + u256_scan;
+        for (int u = 0; u < nt256; ++u) {
+            exp_offsets[6145 + u256_excl + u] = (tid << 16) | (u * 2);
+        }
+
+        __syncthreads();
+        const int nt512 = (val + 511) >> 9;
+        int u512_scan = nt512;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xFFFFFFFFu, u512_scan, off);
+            if (lane >= off) u512_scan += up;
+        }
+        if (lane == 31) s_warp_tot[warp] = u512_scan;
+        __syncthreads();
+        if (warp == 0) {
+            int wt = (lane < 8) ? s_warp_tot[lane] : 0;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int up = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                if (lane >= off) wt += up;
+            }
+            if (lane < 8) s_warp_tot[lane] = wt;
+        }
+        __syncthreads();
+        const int u512_wbase = (warp > 0) ? s_warp_tot[warp - 1] : 0;
+        const int u512_excl = u512_wbase + u512_scan - nt512;
+        if (tid == 255) exp_offsets[8192] = u512_wbase + u512_scan;
+        for (int u = 0; u < nt512; ++u) {
+            exp_offsets[8193 + u512_excl + u] = (tid << 16) | (u * 8);
+        }
     }
 
     // 2c. Build `BN_tok = 8` work queue at `exp_offsets[2307..]` when `total_pairs <= 2048` (`B <= 256` Solo/Verify/MultiSeq)!
