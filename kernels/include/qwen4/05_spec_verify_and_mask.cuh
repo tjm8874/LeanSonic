@@ -2213,6 +2213,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
     int k_keep) {
     const int y = static_cast<int>(blockIdx.y);
     const int sp = step_metas[1];
+    const int split_parent = step_metas[32];
+    const int split_m = step_metas[33];
+    const int win_branch_m = step_metas[34];
+    const int last_row = step_metas[35];
+    auto row_of = [&](int t) -> int {
+        return (win_branch_m != 0 && t > split_parent) ? (split_m + (t - split_parent - 1)) : t;
+    };
 
     if (y < 30) {
         const float* __restrict__ qkv_in = reinterpret_cast<const float*>(rb_meta_u64[y * 4 + 0]);
@@ -2233,7 +2240,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
         for (int t = t0; t < k_keep; ++t) {
             c0 = c1;
             c1 = c2;
-            c2 = qkv_in[static_cast<size_t>(t) * 8192u + ch];
+            c2 = qkv_in[static_cast<size_t>(row_of(t)) * 8192u + ch];
         }
         float o0 = s0, o1 = s1, o2 = s2, o3 = s3;
         auto set4 = [&](int idx, float v) {
@@ -2254,37 +2261,82 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
     }
 
     if (y < 40) {
-        if (blockIdx.x != 0 || threadIdx.x >= 128) return;
-        const uint64_t dst_u = rb_meta_u64[y * 4 + 2];
-        if (dst_u == 0ULL) return;
-        const float* __restrict__ idx_proj = reinterpret_cast<const float*>(rb_meta_u64[y * 4 + 0]);
-        const float* __restrict__ ring0    = reinterpret_cast<const float*>(rb_meta_u64[y * 4 + 1]);
-        float* __restrict__ ring_dst       = reinterpret_cast<float*>(dst_u);
-        const int d = static_cast<int>(threadIdx.x);
-        float r0 = ring0[0 * 128 + d];
-        float r1 = ring0[1 * 128 + d];
-        float r2 = ring0[2 * 128 + d];
-        float r3 = ring0[3 * 128 + d];
-        const int t0 = (k_keep > 4) ? (k_keep - 4) : 0;
-        for (int t = t0; t < k_keep; ++t) {
-            const float v = idx_proj[static_cast<size_t>(t) * 640u + 512u + d];
-            const int sl = (sp + t) & 3;
-            if (sl == 0) r0 = v;
-            else if (sl == 1) r1 = v;
-            else if (sl == 2) r2 = v;
-            else r3 = v;
+        const int qi = y - 30;
+        const uint64_t* __restrict__ qkv_ptrs = rb_meta_u64 + 180u + static_cast<size_t>(qi) * 6u;
+        if (blockIdx.x == 0) {
+            if (threadIdx.x >= 128) return;
+            const uint64_t dst_u = rb_meta_u64[y * 4 + 2];
+            if (dst_u == 0ULL) return;
+            const float* __restrict__ idx_proj = reinterpret_cast<const float*>(rb_meta_u64[y * 4 + 0]);
+            const float* __restrict__ ring0    = reinterpret_cast<const float*>(rb_meta_u64[y * 4 + 1]);
+            float* __restrict__ ring_dst       = reinterpret_cast<float*>(dst_u);
+            const int d = static_cast<int>(threadIdx.x);
+            float r0 = ring0[0 * 128 + d];
+            float r1 = ring0[1 * 128 + d];
+            float r2 = ring0[2 * 128 + d];
+            float r3 = ring0[3 * 128 + d];
+            const int t0 = (k_keep > 4) ? (k_keep - 4) : 0;
+            for (int t = t0; t < k_keep; ++t) {
+                const float v = idx_proj[static_cast<size_t>(row_of(t)) * 640u + 512u + d];
+                const int sl = (sp + t) & 3;
+                if (sl == 0) r0 = v;
+                else if (sl == 1) r1 = v;
+                else if (sl == 2) r2 = v;
+                else r3 = v;
+            }
+            ring_dst[0 * 128 + d] = r0;
+            ring_dst[1 * 128 + d] = r1;
+            ring_dst[2 * 128 + d] = r2;
+            ring_dst[3 * 128 + d] = r3;
+            if (win_branch_m != 0 && qkv_ptrs[4] != 0ULL && qkv_ptrs[5] != 0ULL) {
+                uint16_t* __restrict__ idx_blk = reinterpret_cast<uint16_t*>(qkv_ptrs[4]);
+                const uint16_t* __restrict__ alt_blk = reinterpret_cast<const uint16_t*>(qkv_ptrs[5]);
+                for (int t = split_parent + 1; t < k_keep; ++t) {
+                    const int pos = sp + t;
+                    if ((pos & 3) == 3) {
+                        idx_blk[static_cast<size_t>(pos >> 2) * 128u + d] =
+                            alt_blk[static_cast<size_t>((pos >> 2) & 3) * 128u + d];
+                    }
+                }
+            }
+            return;
         }
-        ring_dst[0 * 128 + d] = r0;
-        ring_dst[1 * 128 + d] = r1;
-        ring_dst[2 * 128 + d] = r2;
-        ring_dst[3 * 128 + d] = r3;
+        if (win_branch_m != 0 && (blockIdx.x == 1 || blockIdx.x == 2)) {
+            const int hkv = static_cast<int>(blockIdx.x) - 1;
+            const int acc_m = k_keep - (split_parent + 1);
+            const int d = static_cast<int>(threadIdx.x);
+            void* k_cache = reinterpret_cast<void*>(qkv_ptrs[0]);
+            void* v_cache = reinterpret_cast<void*>(qkv_ptrs[1]);
+            uint16_t* k_scales = reinterpret_cast<uint16_t*>(qkv_ptrs[2]);
+            uint16_t* v_scales = reinterpret_cast<uint16_t*>(qkv_ptrs[3]);
+            for (int m = 0; m < acc_m; ++m) {
+                const size_t src_hs = static_cast<size_t>(sp + split_m + m) * 2u + hkv;
+                const size_t dst_hs = static_cast<size_t>(sp + split_parent + 1 + m) * 2u + hkv;
+                if (k_scales != nullptr) {
+                    if (d < 64) {
+                        reinterpret_cast<uint32_t*>(k_cache)[dst_hs * 64u + d] =
+                            reinterpret_cast<const uint32_t*>(k_cache)[src_hs * 64u + d];
+                        reinterpret_cast<uint32_t*>(v_cache)[dst_hs * 64u + d] =
+                            reinterpret_cast<const uint32_t*>(v_cache)[src_hs * 64u + d];
+                    }
+                    if (d == 0) {
+                        k_scales[dst_hs] = k_scales[src_hs];
+                        v_scales[dst_hs] = v_scales[src_hs];
+                    }
+                } else {
+                    reinterpret_cast<uint16_t*>(k_cache)[dst_hs * 256u + d] =
+                        reinterpret_cast<const uint16_t*>(k_cache)[src_hs * 256u + d];
+                    reinterpret_cast<uint16_t*>(v_cache)[dst_hs * 256u + d] =
+                        reinterpret_cast<const uint16_t*>(v_cache)[src_hs * 256u + d];
+                }
+            }
+        }
         return;
     }
 
     const uint64_t ple_dst_u = rb_meta_u64[40 * 4 + 2];
-    const int acc = k_keep - 1;
-    if (ple_dst_u == 0ULL || acc < 0 || acc >= 15) return;
-    const float* __restrict__ ple_src = reinterpret_cast<const float*>(rb_meta_u64[41 * 4 + acc]);
+    if (ple_dst_u == 0ULL || last_row < 0 || last_row >= 16) return;
+    const float* __restrict__ ple_src = reinterpret_cast<const float*>(rb_meta_u64[41 * 4 + last_row]);
     float* __restrict__ ple_dst       = reinterpret_cast<float*>(ple_dst_u);
     const int ch = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     ple_dst[0 * 8192 + ch] = ple_src[0 * 8192 + ch];
@@ -2298,6 +2350,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
 // Grid: `(512, 30)`, Block: `256` (`8.13 KiB` SMEM -> `4 CTAs/SM = 32 warps/SM`, `0-ULP == q4_gdn_decode_step`, `STACK: 0`!).
 extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_gdn_ssm_all(
     const uint64_t* __restrict__ rb_gdn_u64,
+    const int* __restrict__ step_metas,
     int k_keep) {
     const int gi = static_cast<int>(blockIdx.y);
     const uint64_t* __restrict__ row_p = rb_gdn_u64 + static_cast<size_t>(gi) * 6u;
@@ -2321,6 +2374,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_gdn_ssm_all(
 
     const float al = ptx_exp(bf16_to_f32(a_log[hv]));
     const float db = bf16_to_f32(dt_bias[hv]);
+    const int split_parent = step_metas[32];
+    const int split_m = step_metas[33];
+    const int win_branch_m = step_metas[34];
 
     __shared__ float4 s_k[16][32];
     __shared__ float s_dec[16];
@@ -2331,20 +2387,23 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_gdn_ssm_all(
     for (int u = 0; u < 2; ++u) {
         const int j = warp * 2 + u;
         if (j < cnt) {
-            const float* base = qkv_norm + static_cast<size_t>(j) * 8192u;
+            const int rj = (win_branch_m != 0 && j > split_parent) ? (split_m + (j - split_parent - 1)) : j;
+            const float* base = qkv_norm + static_cast<size_t>(rj) * 8192u;
             s_k[j][lane] = reinterpret_cast<const float4*>(base + 2048u + hk * 128u)[lane];
         }
     }
     if (warp == 0 && lane < cnt) {
-        const float sp = softplus_f32(a_raw[lane * 32 + hv] + db);
+        const int rl = (win_branch_m != 0 && lane > split_parent) ? (split_m + (lane - split_parent - 1)) : lane;
+        const float sp = softplus_f32(a_raw[rl * 32 + hv] + db);
         s_dec[lane] = ptx_exp(-al * sp);
-        s_bet[lane] = sigmoid_f32(b_raw[lane * 32 + hv]);
+        s_bet[lane] = sigmoid_f32(b_raw[rl * 32 + hv]);
     }
     __syncthreads();
 
     for (int j = 0; j < cnt; ++j) {
+        const int rj = (win_branch_m != 0 && j > split_parent) ? (split_m + (j - split_parent - 1)) : j;
         const float4 kv = s_k[j][lane];
-        const float v_row = qkv_norm[static_cast<size_t>(j) * 8192u + 4096u + hv * 128u + row];
+        const float v_row = qkv_norm[static_cast<size_t>(rj) * 8192u + 4096u + hv * 128u + row];
         const float decay = s_dec[j];
         const float beta = s_bet[j];
 

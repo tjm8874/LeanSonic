@@ -106,6 +106,12 @@ pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
         description: "CurveK (arXiv:2612.05252) position-specific throughput-curve dynamic k* control (0-ULP)",
     },
     FeatureContractMeta {
+        name: "MtpDflash2TreeVerify",
+        effect_class: FeatureEffectClass::ZeroUlpInvariant,
+        config_keys: &[],
+        description: "Confidence-adaptive zero-training MTP + DFlash2 B<=16 2-branch tree verification (0-ULP)",
+    },
+    FeatureContractMeta {
         name: "LoopedAdapter",
         effect_class: FeatureEffectClass::ZeroUlpWhenDisabled,
         config_keys: &["model.loop_adapter", "model.loop_passes"],

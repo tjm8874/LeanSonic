@@ -632,4 +632,239 @@ theorem curvek_zero_ulp_invariant
       h n n = soloGreedy f h n :=
   spec_stateful_drafter_eq_solo_greedy f _ h n
 
+/-! ### Zero-Training Confidence-Adaptive `MTP + DFlash2` 2-Branch Tree Verify (#529)
+
+`crates/leansonic-core/src/qwen4_mtp.rs` (`verify_spec_tree_tokens`, `spec_decode_step`) packs
+two candidate branches `[Root ..= Trunk(p), D(p+1..k_D), M(p+1..k_M)]` into a single `B ≤ 16`
+Blackwell `mma.m16n8k32` Tensor Core verify tile whenever DFlash2's step-0 confidence `p(d₁) < τ`:
+1. **Single TC Tile Bound (`two_branch_tree_single_tc_tile_bound`)**: Total packed batch rows
+   `B = min (1 + dLen + (mLen - sharedPrefix)) 16` satisfy `1 ≤ B ∧ B ≤ 16`.
+2. **GDN Recurrent Branch No-Clobber (`gdn_two_branch_no_clobber`)**: Saving `s_fork` after the
+   shared trunk `trunk` and restoring `s := s_fork` before `branchM` guarantees that `branchD`'s
+   in-register state updates never clobber `branchM`, producing the exact independent recurrent
+   states `foldl step s0 (trunk ++ branchD)` and `foldl step s0 (trunk ++ branchM)`.
+3. **`0-ULP` Solo Equivalence (`mtp_dflash2_tree_eq_solo_greedy`)**: For arbitrary stateful
+   drafters `(gD, gM)` and confidence gate, 2-branch tree verification emits the exact `soloGreedy`
+   sequence token for token (`ZeroUlpInvariant`). -/
+
+/-- Packed batch row count `B` for a 2-branch speculative tree clamped to a single `M = 16` TC tile. -/
+def twoBranchTreeNodes (sharedPrefix dLen mLen : Nat) : Nat :=
+  Nat.min (1 + dLen + (mLen - sharedPrefix)) 16
+
+/-- **Theorem (`two_branch_tree_single_tc_tile_bound`)**: Every 2-branch `MTP + DFlash2` tree
+    contains at least the root token (`1 ≤ B`) and fits inside one `M = 16` Tensor Core tile (`B ≤ 16`). -/
+theorem two_branch_tree_single_tc_tile_bound (sharedPrefix dLen mLen : Nat) :
+    1 ≤ twoBranchTreeNodes sharedPrefix dLen mLen ∧
+    twoBranchTreeNodes sharedPrefix dLen mLen ≤ 16 := by
+  unfold twoBranchTreeNodes
+  exact ⟨Nat.le_min.mpr ⟨by omega, by omega⟩, Nat.min_le_right _ _⟩
+
+/-- Reference linear recurrent GDN state scan across a token sequence. -/
+def gdnLinearScan {S T : Type} (step : S → T → S) (s0 : S) (xs : List T) : S :=
+  xs.foldl step s0
+
+/-- Single-pass register-forked 2-branch GDN scan (`q4_gdn_verify_8col` `s_fork` invariant):
+    advances `trunk`, snapshots `sFork`, mutates `s` across `branchD`, then restores `sFork`
+    at `t == split_m` before scanning `branchM`. -/
+def gdnTwoBranchScan {S T : Type} (step : S → T → S) (s0 : S)
+    (trunk branchD branchM : List T) : S × S :=
+  let sFork := trunk.foldl step s0
+  let sAfterD := branchD.foldl step sFork
+  let sAfterM := branchM.foldl step sFork
+  (sAfterD, sAfterM)
+
+/-- **Theorem (`gdn_two_branch_no_clobber`)**: Neither branch clobbers the other's recurrent GDN
+    state; both output states match independent Solo linear scans from `s0`. -/
+theorem gdn_two_branch_no_clobber {S T : Type} (step : S → T → S) (s0 : S)
+    (trunk branchD branchM : List T) :
+    (gdnTwoBranchScan step s0 trunk branchD branchM).1 = gdnLinearScan step s0 (trunk ++ branchD) ∧
+    (gdnTwoBranchScan step s0 trunk branchD branchM).2 = gdnLinearScan step s0 (trunk ++ branchM) := by
+  simp [gdnTwoBranchScan, gdnLinearScan, List.foldl_append]
+
+/-- Winning-branch GDN commit selector (`winBranchM = false` commits D; `true` commits M). -/
+def commitTwoBranchGdn {S T : Type} (step : S → T → S) (s0 : S)
+    (trunk accD accM : List T) (winBranchM : Bool) : S :=
+  let pair := gdnTwoBranchScan step s0 trunk accD accM
+  if winBranchM then pair.2 else pair.1
+
+/-- **Theorem (`gdn_two_branch_commit_exact`)**: Committing the winning branch yields the exact
+    Solo GDN recurrent state for the accepted token path. -/
+theorem gdn_two_branch_commit_exact {S T : Type} (step : S → T → S) (s0 : S)
+    (trunk accD accM : List T) (winBranchM : Bool) :
+    commitTwoBranchGdn step s0 trunk accD accM winBranchM =
+      gdnLinearScan step s0 (if winBranchM then trunk ++ accM else trunk ++ accD) := by
+  unfold commitTwoBranchGdn
+  have ⟨hD, hM⟩ := gdn_two_branch_no_clobber step s0 trunk accD accM
+  cases winBranchM <;> simp [hD, hM]
+
+/-- At a 2-branch fork (`branchD` vs `branchM`), check `branchD`'s head against `f h`;
+    if it matches, continue greedily along `branchD`, otherwise evaluate `branchM` (`0-ULP`). -/
+def verifyEmitAtFork (f : List Nat → Nat) (h branchD branchM : List Nat) : List Nat :=
+  match branchD with
+  | d1 :: ds =>
+    if f h = d1 then verifyEmit f h (d1 :: ds)
+    else verifyEmit f h branchM
+  | [] => verifyEmit f h branchM
+
+/-- Greedy verification of a 2-branch tree `(trunk, branchD, branchM)`:
+    verifies `trunk` first; if all of `trunk` is accepted, resolves `(branchD, branchM)` at the fork. -/
+def verifyEmitTwoBranch (f : List Nat → Nat) :
+    List Nat → List Nat → List Nat → List Nat → List Nat
+  | h, [], branchD, branchM => verifyEmitAtFork f h branchD branchM
+  | h, x :: xs, branchD, branchM =>
+    if f h = x then f h :: verifyEmitTwoBranch f (h ++ [f h]) xs branchD branchM
+    else [f h]
+
+theorem verifyEmitAtFork_length_pos (f : List Nat → Nat) (h branchD branchM : List Nat) :
+    0 < (verifyEmitAtFork f h branchD branchM).length := by
+  cases branchD with
+  | nil => exact verifyEmit_length_pos f h branchM
+  | cons d1 ds =>
+    simp only [verifyEmitAtFork]
+    split
+    · exact verifyEmit_length_pos f h (d1 :: ds)
+    · exact verifyEmit_length_pos f h branchM
+
+theorem verifyEmitAtFork_length_le (f : List Nat → Nat) (h branchD branchM : List Nat) :
+    (verifyEmitAtFork f h branchD branchM).length ≤
+      Nat.max branchD.length branchM.length + 1 := by
+  cases branchD with
+  | nil =>
+    simp only [verifyEmitAtFork, List.length_nil]
+    have h1 := verifyEmit_length_le f h branchM
+    have h2 : branchM.length ≤ Nat.max 0 branchM.length := Nat.le_max_right 0 branchM.length
+    omega
+  | cons d1 ds =>
+    simp only [verifyEmitAtFork]
+    split
+    · have h1 := verifyEmit_length_le f h (d1 :: ds)
+      have h2 : (d1 :: ds).length ≤ Nat.max (d1 :: ds).length branchM.length :=
+        Nat.le_max_left _ _
+      omega
+    · have h1 := verifyEmit_length_le f h branchM
+      have h2 : branchM.length ≤ Nat.max (d1 :: ds).length branchM.length :=
+        Nat.le_max_right _ _
+      omega
+
+theorem verifyEmitAtFork_eq_soloGreedy (f : List Nat → Nat) (h branchD branchM : List Nat) :
+    verifyEmitAtFork f h branchD branchM =
+      soloGreedy f h (verifyEmitAtFork f h branchD branchM).length := by
+  cases branchD with
+  | nil => exact verifyEmit_eq_soloGreedy f h branchM
+  | cons d1 ds =>
+    simp only [verifyEmitAtFork]
+    split
+    · exact verifyEmit_eq_soloGreedy f h (d1 :: ds)
+    · exact verifyEmit_eq_soloGreedy f h branchM
+
+theorem verifyEmitTwoBranch_length_pos (f : List Nat → Nat)
+    (h trunk branchD branchM : List Nat) :
+    0 < (verifyEmitTwoBranch f h trunk branchD branchM).length := by
+  cases trunk with
+  | nil => exact verifyEmitAtFork_length_pos f h branchD branchM
+  | cons x xs =>
+    unfold verifyEmitTwoBranch
+    split <;> simp
+
+theorem verifyEmitTwoBranch_length_le (f : List Nat → Nat) :
+    ∀ (trunk h branchD branchM : List Nat),
+      (verifyEmitTwoBranch f h trunk branchD branchM).length ≤
+        trunk.length + Nat.max branchD.length branchM.length + 1 := by
+  intro trunk
+  induction trunk with
+  | nil =>
+    intro h branchD branchM
+    simp only [verifyEmitTwoBranch, List.length_nil, Nat.zero_add]
+    exact verifyEmitAtFork_length_le f h branchD branchM
+  | cons x xs ih =>
+    intro h branchD branchM
+    unfold verifyEmitTwoBranch
+    split
+    · have := ih (h ++ [f h]) branchD branchM
+      simp only [List.length_cons]
+      omega
+    · simp
+
+/-- **Key Lemma (`verifyEmitTwoBranch_eq_soloGreedy`)**: What one 2-branch tree verification step
+    emits is bit-for-bit identical to the next tokens of `soloGreedy`. -/
+theorem verifyEmitTwoBranch_eq_soloGreedy (f : List Nat → Nat) :
+    ∀ (trunk h branchD branchM : List Nat),
+      verifyEmitTwoBranch f h trunk branchD branchM =
+        soloGreedy f h (verifyEmitTwoBranch f h trunk branchD branchM).length := by
+  intro trunk
+  induction trunk with
+  | nil =>
+    intro h branchD branchM
+    exact verifyEmitAtFork_eq_soloGreedy f h branchD branchM
+  | cons x xs ih =>
+    intro h branchD branchM
+    unfold verifyEmitTwoBranch
+    split
+    · simp only [List.length_cons, soloGreedy]
+      rw [← ih (h ++ [f h]) branchD branchM]
+    · simp [soloGreedy]
+
+/-- Stateful 2-branch speculative decode loop where cycle `i` proposes `(trunk, branchD, branchM)`
+    (encoding any `DFlash2 + MTP` confidence threshold, prefix deduplication, or `B ≤ 16` clamp),
+    each branch truncated so total emitted tokens never exceed the remaining budget `r + 1`. -/
+def specDecodeTwoBranch (f : List Nat → Nat) :
+    (Nat → List Nat → List Nat × List Nat × List Nat) → List Nat → Nat → Nat → List Nat
+  | _, _, 0, _ => []
+  | _, _, _ + 1, 0 => []
+  | treeGen, h, fuel + 1, r + 1 =>
+    let trunk := (treeGen 0 h).1.take r
+    let remBranch := r - trunk.length
+    let e := verifyEmitTwoBranch f h trunk
+      ((treeGen 0 h).2.1.take remBranch) ((treeGen 0 h).2.2.take remBranch)
+    e ++ specDecodeTwoBranch f (fun i => treeGen (i + 1)) (h ++ e) fuel (r + 1 - e.length)
+
+theorem specDecodeTwoBranch_eq_soloGreedy (f : List Nat → Nat) :
+    ∀ (fuel : Nat) (treeGen : Nat → List Nat → List Nat × List Nat × List Nat)
+      (h : List Nat) (r : Nat), r ≤ fuel →
+      specDecodeTwoBranch f treeGen h fuel r = soloGreedy f h r := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro treeGen h r hr
+    have : r = 0 := by omega
+    subst this
+    simp [specDecodeTwoBranch, soloGreedy]
+  | succ fuel ih =>
+    intro treeGen h r hr
+    cases r with
+    | zero => simp [specDecodeTwoBranch, soloGreedy]
+    | succ r =>
+      simp only [specDecodeTwoBranch]
+      let trunk := (treeGen 0 h).1.take r
+      let remB := r - trunk.length
+      let dB := (treeGen 0 h).2.1.take remB
+      let mB := (treeGen 0 h).2.2.take remB
+      have hpos : 0 < (verifyEmitTwoBranch f h trunk dB mB).length :=
+        verifyEmitTwoBranch_length_pos f h trunk dB mB
+      have hle : (verifyEmitTwoBranch f h trunk dB mB).length ≤
+          trunk.length + Nat.max dB.length mB.length + 1 :=
+        verifyEmitTwoBranch_length_le f trunk h dB mB
+      have htr : trunk.length ≤ r := List.length_take_le r (treeGen 0 h).1
+      have hd : dB.length ≤ remB := List.length_take_le remB (treeGen 0 h).2.1
+      have hm : mB.length ≤ remB := List.length_take_le remB (treeGen 0 h).2.2
+      have hmax : Nat.max dB.length mB.length ≤ remB := Nat.max_le.mpr ⟨hd, hm⟩
+      have heq : verifyEmitTwoBranch f h trunk dB mB =
+          soloGreedy f h (verifyEmitTwoBranch f h trunk dB mB).length :=
+        verifyEmitTwoBranch_eq_soloGreedy f trunk h dB mB
+      generalize hk : (verifyEmitTwoBranch f h trunk dB mB).length = k at hpos hle heq
+      rw [ih (fun i => treeGen (i + 1)) (h ++ verifyEmitTwoBranch f h trunk dB mB)
+        (r + 1 - k) (by omega), heq]
+      rw [← soloGreedy_add]
+      congr 1
+      omega
+
+/-- **Main Theorem (`mtp_dflash2_tree_eq_solo_greedy`, `#529` Gate 1)**:
+    Confidence-adaptive `MTP + DFlash2` 2-branch tree verification emits the exact `soloGreedy`
+    token sequence bit-for-bit (`0-ULP` `ZeroUlpInvariant`) for every history `h` and budget `n`. -/
+theorem mtp_dflash2_tree_eq_solo_greedy (f : List Nat → Nat)
+    (treeGen : Nat → List Nat → List Nat × List Nat × List Nat)
+    (h : List Nat) (n : Nat) :
+    specDecodeTwoBranch f treeGen h n n = soloGreedy f h n :=
+  specDecodeTwoBranch_eq_soloGreedy f n treeGen h n (Nat.le_refl n)
+
 end LeanSonic.Proofs

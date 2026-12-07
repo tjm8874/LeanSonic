@@ -585,7 +585,8 @@ impl Qwen4GpuEngine {
                     let mut ss = ss_ptr;
                     let mut ro = pf_attn_raw;
                     let mut bb = b_i32;
-                    let mut args: [*mut c_void; 9] = [
+                    let mut sm_null: CUdeviceptr = 0;
+                    let mut args: [*mut c_void; 10] = [
                         (&mut qn as *mut CUdeviceptr).cast(),
                         (&mut a as *mut CUdeviceptr).cast(),
                         (&mut bp as *mut CUdeviceptr).cast(),
@@ -595,6 +596,7 @@ impl Qwen4GpuEngine {
                         (&mut ss as *mut CUdeviceptr).cast(),
                         (&mut ro as *mut CUdeviceptr).cast(),
                         (&mut bb as *mut i32).cast(),
+                        (&mut sm_null as *mut CUdeviceptr).cast(),
                     ];
                     self.launch(self.fns.gdn_verify_8col, 512, 1, 256, &mut args)?;
                 }

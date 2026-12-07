@@ -1356,6 +1356,63 @@ extern "C" __global__ void q4_ms_ple_gate_conv(
         zero_centered);
 }
 
+// 5b. Batched Verify CUDA-Graph-Safe PLE Gate + Conv1d + Snapshot + 2-Branch Fork (`B <= 16`, `Grid=(4,1)`, `Block=256`).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_ple_gate_conv_batch(
+    float* __restrict__ hc_b,                  // [B, 4, 2048]
+    const float* __restrict__ key_b,           // [B, 4, 2048]
+    const float* __restrict__ val_b,           // [B, 2048]
+    const uint16_t* __restrict__ norm_k,       // [4, 2048]
+    const uint16_t* __restrict__ norm_q,       // [4, 2048]
+    const uint16_t* __restrict__ norm_c,       // [4, 2048]
+    const uint16_t* __restrict__ conv_w,       // [4, 2048, 4]
+    float* __restrict__ conv_hist4,            // [4, 4, 2048]
+    const uint64_t* __restrict__ rb_meta_u64,  // ple_snaps[0..15] at rb_meta_u64[164..180]
+    const int* __restrict__ step_metas,        // [16, 2] + [split_parent, split_m, ...] at [32..]
+    int B,
+    int zero_centered) {
+    q4_pdl_wait();
+    const int s = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int off = s * kQ4D;
+    const int split_parent = step_metas[32];
+    const int split_m = step_metas[33];
+    #pragma unroll 1
+    for (int t = 0; t < B; ++t) {
+        if (t == split_m) {
+            const float* __restrict__ fork_src =
+                reinterpret_cast<const float*>(rb_meta_u64[41 * 4 + split_parent]);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = off + tid + i * 256;
+                conv_hist4[0 * kQ4HcD + d] = fork_src[0 * kQ4HcD + d];
+                conv_hist4[1 * kQ4HcD + d] = fork_src[1 * kQ4HcD + d];
+                conv_hist4[2 * kQ4HcD + d] = fork_src[2 * kQ4HcD + d];
+                conv_hist4[3 * kQ4HcD + d] = fork_src[3 * kQ4HcD + d];
+            }
+            __syncthreads();
+        }
+        q4_ple_gate_conv_body(
+            hc_b + static_cast<size_t>(t) * kQ4HcD,
+            key_b + static_cast<size_t>(t) * kQ4HcD,
+            val_b + static_cast<size_t>(t) * kQ4D,
+            norm_k, norm_q, norm_c, conv_w, conv_hist4,
+            step_metas[t * 2 + 1], zero_centered);
+        __syncthreads();
+        float* __restrict__ snap_dst =
+            reinterpret_cast<float*>(rb_meta_u64[41 * 4 + t]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = off + tid + i * 256;
+            snap_dst[0 * kQ4HcD + d] = conv_hist4[0 * kQ4HcD + d];
+            snap_dst[1 * kQ4HcD + d] = conv_hist4[1 * kQ4HcD + d];
+            snap_dst[2 * kQ4HcD + d] = conv_hist4[2 * kQ4HcD + d];
+            snap_dst[3 * kQ4HcD + d] = conv_hist4[3 * kQ4HcD + d];
+        }
+        __syncthreads();
+    }
+    q4_pdl_trigger();
+}
+
 // 6. Gated DeltaNet (`linear_attn`) single-token decode step:
 //    `conv1d(8192, k=4) -> SiLU -> L2 norm(Q, K) -> FP32 state[32, 128, 128] update -> RMSNorm -> sigmoid(z)`
 //    32-Warp (`Block = 1024`) Full-MLP Coalesced `float4` SSM Traversal: all 4 rows/warp preloaded upfront (`128` `LDG.128`/CTA in flight, `0-ULP` exact!).
@@ -1561,7 +1618,8 @@ __device__ __forceinline__ void q4_qsa_norm_rope_kv_write_body(
     void* __restrict__ v_cache,            // [cap, 2, 256] fp16 or int8
     uint16_t* __restrict__ k_scales,       // [cap, 2] or nullptr (FP16 mode)
     uint16_t* __restrict__ v_scales,       // [cap, 2] or nullptr
-    int pos,
+    int rope_pos,
+    int kv_slot,
     int kv_int8,
     int zero_centered) {
     const int blk = (q_proj_8192 == nullptr)
@@ -1587,7 +1645,7 @@ __device__ __forceinline__ void q4_qsa_norm_rope_kv_write_body(
         float out = s_buf[d];
         if (d < kQ4RopeD) {
             const int pair = d & 31;
-            const float ang = static_cast<float>(pos) * inv_freq32[pair];
+            const float ang = static_cast<float>(rope_pos) * inv_freq32[pair];
             float c, s;
             ptx_sincos_reduced(ang, &s, &c);
             const float x0 = s_buf[pair];
@@ -1612,14 +1670,14 @@ __device__ __forceinline__ void q4_qsa_norm_rope_kv_write_body(
         float k_rot = s_buf[d];
         if (d < kQ4RopeD) {
             const int pair = d & 31;
-            const float ang = static_cast<float>(pos) * inv_freq32[pair];
+            const float ang = static_cast<float>(rope_pos) * inv_freq32[pair];
             float c, s;
             ptx_sincos_reduced(ang, &s, &c);
             const float x0 = s_buf[pair];
             const float x1 = s_buf[pair + 32];
             k_rot = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
-        const size_t dst_off = (static_cast<size_t>(pos) * kQ4QsaNKV + hkv) * 256 + d;
+        const size_t dst_off = (static_cast<size_t>(kv_slot) * kQ4QsaNKV + hkv) * 256 + d;
         if (!kv_int8) {
             reinterpret_cast<uint16_t*>(k_cache)[dst_off] = f32_to_f16(k_rot);
             reinterpret_cast<uint16_t*>(v_cache)[dst_off] = f32_to_f16(vv);
@@ -1637,8 +1695,8 @@ __device__ __forceinline__ void q4_qsa_norm_rope_kv_write_body(
             const float inv_ks = 127.0f * ptx_rcp_nr(kmax);
             const float inv_vs = 127.0f * ptx_rcp_nr(vmax);
             if (d == 0) {
-                k_scales[static_cast<size_t>(pos) * kQ4QsaNKV + hkv] = f32_to_f16(ks);
-                v_scales[static_cast<size_t>(pos) * kQ4QsaNKV + hkv] = f32_to_f16(vs);
+                k_scales[static_cast<size_t>(kv_slot) * kQ4QsaNKV + hkv] = f32_to_f16(ks);
+                v_scales[static_cast<size_t>(kv_slot) * kQ4QsaNKV + hkv] = f32_to_f16(vs);
             }
             const int lane = d & 31;
             const uint32_t kb0 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(fminf(fmaxf(k_rot * inv_ks, -127.0f), 127.0f))));
@@ -1684,6 +1742,7 @@ extern "C" __global__ void q4_qsa_norm_rope_kv_write(
         q_gate_4096 ? (q_gate_4096 + bt * 4096u) : nullptr,
         k_cache, v_cache, k_scales, v_scales,
         step_meta[bt * 2 + 1],
+        step_meta[1] + static_cast<int>(bt),
         kv_int8, zero_centered);
     q4_pdl_trigger();
 }
@@ -1705,6 +1764,7 @@ extern "C" __global__ void q4_ms_qsa_norm_rope_kv_write(
     int kv_int8,
     int zero_centered) {
     const size_t bt = blockIdx.y;
+    const int pos = step_metas[bt * 2 + 1];
     q4_qsa_norm_rope_kv_write_body(
         q_proj_8192 + bt * 8192u,
         k_proj_512 + bt * 512u,
@@ -1716,7 +1776,8 @@ extern "C" __global__ void q4_ms_qsa_norm_rope_kv_write(
         reinterpret_cast<void*>(vc_ptrs[bt]),
         reinterpret_cast<uint16_t*>(ks_ptrs[bt]),
         reinterpret_cast<uint16_t*>(vs_ptrs[bt]),
-        step_metas[bt * 2 + 1],
+        pos,
+        pos,
         kv_int8, zero_centered);
 }
 
@@ -1732,6 +1793,8 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
     float* __restrict__ split_out,
     float* __restrict__ split_ml,
     int seq_len,
+    int skip_d,
+    int fork_pos,
     int kv_int8,
     const int32_t* sel_blocks) {
     const int hkv = blockIdx.x;              // 0..1
@@ -1774,9 +1837,10 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
     // and all 8 Q-head warps in the CTA share the same `hkv` via L1 broadcast (`128 KiB` L1 intact).
     if (!kv_int8) {
         for (int it = i_beg; it < i_end; ++it) {
-            const int t = use_sparse
+            const int raw_t = use_sparse
                 ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
                 : it;
+            const int t = (skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t;
             const size_t vec_idx = (static_cast<size_t>(t) * kQ4QsaNKV + hkv) * 32u + lane;
             const uint4 ku4 = reinterpret_cast<const uint4*>(k_cache)[vec_idx];
             const uint4 vu4 = reinterpret_cast<const uint4*>(v_cache)[vec_idx];
@@ -1809,9 +1873,10 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
         }
     } else {
         for (int it = i_beg; it < i_end; ++it) {
-            const int t = use_sparse
+            const int raw_t = use_sparse
                 ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
                 : it;
+            const int t = (skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t;
             const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
             const float ks = f16_to_f32(k_scales[hs]);
             const float vs = f16_to_f32(v_scales[hs]);
@@ -1868,12 +1933,19 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_qsa_attn_decode(
     const int32_t* sel_blocks) {
     q4_pdl_wait();
     const size_t bt = blockIdx.z;
+    const int base_pos = step_meta[1];
+    const int rope_pos = step_meta[bt * 2 + 1];
+    const int phys_pos = base_pos + static_cast<int>(bt);
+    const int skip_d = phys_pos - rope_pos;
+    const int fork_pos = (skip_d > 0) ? (base_pos + step_meta[32]) : phys_pos;
     q4_qsa_attn_decode_body(
         q_4096 + bt * 4096u,
         k_cache, v_cache, k_scales, v_scales,
         split_out + bt * (kQ4QsaSplits * kQ4QsaNQ * 256u),
         split_ml + bt * (kQ4QsaSplits * kQ4QsaNQ * 2u),
-        step_meta[bt * 2 + 1] + 1,
+        rope_pos + 1,
+        skip_d,
+        fork_pos,
         kv_int8,
         sel_blocks ? (sel_blocks + bt * 512u) : nullptr);
     q4_pdl_trigger();
@@ -1891,6 +1963,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_attn_decode(
     int kv_int8,
     const int32_t* __restrict__ sel_blocks) {
     const size_t bt = blockIdx.z;
+    const int pos = step_metas[bt * 2 + 1];
     q4_qsa_attn_decode_body(
         q_4096 + bt * 4096u,
         reinterpret_cast<const void*>(kc_ptrs[bt]),
@@ -1899,7 +1972,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_attn_decode(
         reinterpret_cast<const uint16_t*>(vs_ptrs[bt]),
         split_out + bt * (kQ4QsaSplits * kQ4QsaNQ * 256u),
         split_ml + bt * (kQ4QsaSplits * kQ4QsaNQ * 2u),
-        step_metas[bt * 2 + 1] + 1,
+        pos + 1,
+        0,
+        pos,
         kv_int8,
         sel_blocks ? (sel_blocks + bt * 512u) : nullptr);
 }

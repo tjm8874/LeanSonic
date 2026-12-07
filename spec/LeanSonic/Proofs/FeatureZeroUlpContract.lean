@@ -47,6 +47,7 @@ inductive FeatureId where
   | blackwellPdl
   | certifiedHeadGreedy
   | curveKSpecControl
+  | mtpDflash2TreeVerify
   -- Class 2: `ZeroUlpWhenDisabled` (0-ULP when disabled; semantic change when enabled)
   | loopedAdapter
   | memTSidecar
@@ -77,6 +78,7 @@ def effectClassOf : FeatureId → FeatureEffectClass
   | .blackwellPdl             => .zeroUlpInvariant
   | .certifiedHeadGreedy      => .zeroUlpInvariant
   | .curveKSpecControl        => .zeroUlpInvariant
+  | .mtpDflash2TreeVerify     => .zeroUlpInvariant
   | .loopedAdapter            => .zeroUlpWhenDisabled
   | .memTSidecar              => .zeroUlpWhenDisabled
   | .basinKvSparse            => .zeroUlpWhenDisabled
@@ -142,6 +144,9 @@ def featureCatalog : List FeatureContract :=
   , { id := .curveKSpecControl, name := "CurveKSpecControl", effectClass := .zeroUlpInvariant
     , configKeys := []
     , description := "CurveK (arXiv:2612.05252) position-specific throughput-curve dynamic k* control (0-ULP)" }
+  , { id := .mtpDflash2TreeVerify, name := "MtpDflash2TreeVerify", effectClass := .zeroUlpInvariant
+    , configKeys := []
+    , description := "Confidence-adaptive zero-training MTP + DFlash2 B<=16 2-branch tree verification (0-ULP)" }
 
   -- Class 2: ZeroUlpWhenDisabled
   , { id := .loopedAdapter, name := "LoopedAdapter", effectClass := .zeroUlpWhenDisabled

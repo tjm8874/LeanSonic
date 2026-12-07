@@ -1573,8 +1573,16 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
         float c0 = (r1 == 0) ? s0 : ((r1 == 1) ? s1 : ((r1 == 2) ? s2 : s3));
         float c1 = (r2 == 0) ? s0 : ((r2 == 1) ? s1 : ((r2 == 2) ? s2 : s3));
         float c2 = (r3 == 0) ? s0 : ((r3 == 1) ? s1 : ((r3 == 2) ? s2 : s3));
+        float c0_f = c0, c1_f = c1, c2_f = c2;
+        const int split_parent = (step_meta != nullptr) ? step_meta[32] : 0;
+        const int split_m = (step_meta != nullptr) ? step_meta[33] : B;
         #pragma unroll 1
         for (int t = 0; t < B; ++t) {
+            if (t == split_m) {
+                c0 = c0_f;
+                c1 = c1_f;
+                c2 = c2_f;
+            }
             const float x = qkv_in[static_cast<size_t>(t) * 8192 + ch];
             float v = silu_f32(
                 c0 * bf16_to_f32(conv_w[wb + 0]) +
@@ -1594,6 +1602,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
             c0 = c1;
             c1 = c2;
             c2 = x;
+            if (t == split_parent) {
+                c0_f = c0;
+                c1_f = c1;
+                c2_f = c2;
+            }
         }
         const int end_pos = sp + B;
         conv_state[((end_pos + 1) & 3) * 8192 + ch] = c0;
