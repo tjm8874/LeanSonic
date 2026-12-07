@@ -298,8 +298,7 @@ impl BevyExpertCache {
         let mut layer_caches: Vec<Option<BevyLayerCache>> =
             (0..layers.len()).map(|_| None).collect();
         let mut shared_stage: Option<BevyLayerCache> = None;
-        let mode_desc: String;
-        if per_layer_bytes >= Q4_TOP_K * Q4_NVFP4_EXPERT_BYTES {
+        let mode_desc = if per_layer_bytes >= Q4_TOP_K * Q4_NVFP4_EXPERT_BYTES {
             let cap_slots = (per_layer_bytes / Q4_NVFP4_EXPERT_BYTES).clamp(Q4_TOP_K, 64);
             for &li in &spilled_nvfp4_indices {
                 layer_caches[li] = Some(BevyLayerCache::alloc(ctx, cap_slots)?);
@@ -307,10 +306,10 @@ impl BevyExpertCache {
             let total_mib = (spilled_nvfp4_indices.len() * cap_slots * Q4_NVFP4_EXPERT_BYTES)
                 as f64
                 / (1024.0 * 1024.0);
-            mode_desc = format!(
+            format!(
                 "per-layer {cap_slots} slots/layer x {} layers ({total_mib:.1} MiB VRAM)",
                 spilled_nvfp4_indices.len()
-            );
+            )
         } else {
             if cache_budget < Q4_TOP_K * Q4_NVFP4_EXPERT_BYTES {
                 return Ok(None);
@@ -318,11 +317,11 @@ impl BevyExpertCache {
             let shared_slots = (cache_budget / Q4_NVFP4_EXPERT_BYTES).clamp(Q4_TOP_K, 64);
             shared_stage = Some(BevyLayerCache::alloc(ctx, shared_slots)?);
             let total_mib = (shared_slots * Q4_NVFP4_EXPERT_BYTES) as f64 / (1024.0 * 1024.0);
-            mode_desc = format!(
+            format!(
                 "shared-pool {shared_slots} slots across {} spilled layers ({total_mib:.1} MiB VRAM)",
                 spilled_nvfp4_indices.len()
-            );
-        }
+            )
+        };
 
         let h_top8_ids = PinnedHostBuf::alloc_zeroed(ctx, 32 * Q4_TOP_K * 4)?;
         let d_remapped_ids = DeviceBuf::alloc_zeroed(ctx, 32 * Q4_TOP_K * 4)?;
