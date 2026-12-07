@@ -1,0 +1,44 @@
+{
+  "issue": 566,
+  "version": "2.19.1",
+  "date_utc": "2026-12-07",
+  "scope": "27-Release Red-Team Surprise Audit (v2.6.0-v2.19.0)",
+  "pillar_a": {
+    "multi_needle_215k": {
+      "prompt_tokens": 219801,
+      "depths_pct": [11, 43, 78, 94],
+      "hits": "4/4",
+      "elapsed_s": 29.36,
+      "kv_mode": "nvfp4"
+    },
+    "json_tool_call_15q": {
+      "passed": 15,
+      "total": 15,
+      "think_leaks": 0
+    },
+    "math_30q_jp_en": {
+      "think_off_leaks": 0,
+      "zero_simplified_chinese": true
+    }
+  },
+  "pillar_b_memcheck_65536": {
+    "combo1_q4_nvfp4_c8_dflash2_curvek": { "slots_0ulp": "8/8", "memcheck_errors": 0 },
+    "combo1b_statetier_16k_fp16kv": { "fp32_self_kld": 0.0, "gen_tok_matches": "16/16", "turn_speedup_x": 20.78 },
+    "combo2_q4_flist3bpw_16gb_basinkv_engram_ssd_64k": { "vram_gib": 13.57, "prefill_tok": 65536, "decode_tok_s": 35.6, "memcheck_errors": 0 },
+    "combo3a_q38_engram_ssd_directio": { "parity_0ulp": true, "memcheck_errors": 0 },
+    "combo3b_inkling2_flist_looped_dflash2": { "parity_0ulp": true, "memcheck_errors": 0 }
+  },
+  "pillar_c_cross_sku_0ulp": {
+    "qwen4_c1_pure_decode": true,
+    "qwen4_c1_1024_exact_parity": true,
+    "qwen4_c4_bevy_exact_parity": true,
+    "qwen38_ram_vs_engram_ssd": true,
+    "inkling2_resident_vs_flist": true
+  },
+  "bugs_fixed": [
+    "BUG-1: Lift --kv/--kv= into main.rs global pre-pass (fixes pre-subcmd & multiseq/canary/statetier-bench)",
+    "BUG-2: Bridge --engram-ssd (LEANSONIC_ENGRAM_SSD=1) to Qwen3.8 EngramPolicy::DirectIo",
+    "BUG-3: Add LEANSONIC_Q4_PF_W8=0 / LEANSONIC_EXACT_CROSS_SKU_PARITY=1 for 0-ULP 72GB vs 16GB Prefill parity",
+    "BUG-4: Wire --abba flag in cmd_statetier_bench"
+  ]
+}

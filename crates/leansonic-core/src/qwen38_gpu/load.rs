@@ -1022,8 +1022,14 @@ impl Qwen38GpuEngine {
                 .ok()
                 .as_deref(),
         );
+        let q38_engram_env = std::env::var("LEANSONIC_Q38_ENGRAM").ok();
+        let engram_ssd_requested = crate::engram_ssd::EngramSsdConfig::from_env().enabled;
+        let effective_engram_env: Option<&str> = match q38_engram_env.as_deref().map(str::trim) {
+            None | Some("") | Some("auto") if engram_ssd_requested => Some("direct"),
+            other => other,
+        };
         let engram_policy = EngramPolicy::choose_tiered(
-            std::env::var("LEANSONIC_Q38_ENGRAM").ok().as_deref(),
+            effective_engram_env,
             headroom_bytes,
             engram_bytes,
             free_vram_before_engram,
