@@ -119,7 +119,7 @@ pub fn run_sku_portability_audit() -> Result<String, String> {
                     free_bytes as f64 / gib as f64
                 ));
             }
-            AdmissionResult::Rejected { .. } => {
+            AdmissionResult::Rejected { .. } | AdmissionResult::UnsupportedKvMode(_) => {
                 return Err(format!("unexpected VramAdmission rejection on {label}"));
             }
         }

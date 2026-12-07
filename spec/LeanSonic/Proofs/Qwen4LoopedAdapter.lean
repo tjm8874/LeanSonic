@@ -183,13 +183,13 @@ def checkQwen4LoopT3ThreeBackendsAdmitted : Bool :=
   let fpFlist := qwen4_35b_a3b_looped_footprint 2050 492 (297 * mib) 256 2
   let okFp8 := match solveVramPlan (70 * gib) fpFp8 524288 1 .denseFp16 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 70 * gib
-    | .rejected _ _ => false
+    | _ => false
   let okNvfp4 := match solveVramPlan (31 * gib) fpNvfp4 131072 1 .denseFp16 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 31 * gib
-    | .rejected _ _ => false
+    | _ => false
   let okFlist16G := match solveVramPlan (15 * gib + 410 * mib) fpFlist 32768 1 .denseInt8 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 15 * gib + 410 * mib
-    | .rejected _ _ => false
+    | _ => false
   okFp8 && okNvfp4 && okFlist16G
 
 theorem q4_loop_t3_vram_admission_three_backends :

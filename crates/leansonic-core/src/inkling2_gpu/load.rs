@@ -391,6 +391,11 @@ impl Inkling2GpuEngine {
                     min_required_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 ));
             }
+            crate::vram_admission::AdmissionResult::UnsupportedKvMode(mode) => {
+                return Err(format!(
+                    "VRAM admission rejected (#539): unsupported KV mode {mode:?} (n_seqs={n_seqs}, max_ctx={max_ctx})"
+                ));
+            }
         };
         let mut slots = Vec::with_capacity(N_SLOT);
         for s_idx in 0..N_SLOT {

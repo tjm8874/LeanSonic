@@ -209,36 +209,39 @@ theorem vram_admission_total_and_safe_across_topologies
         plan.totalUsedBytes ≤ freeBytes ∧
         plan.residentLayers + plan.spilledLayers = fp.expertLayers
     | .rejected minReq avail =>
-        avail = freeBytes ∧ minReq > freeBytes := by
+        avail = freeBytes ∧ minReq > freeBytes
+    | .unsupportedKvMode mode =>
+        mode = kvMode ∧ kvModeSupported fp ctxLen seqCount kvMode = false := by
   dsimp only
   generalize effectiveFreeMemoryBytes sku displayOrOsReserveBytes = freeBytes
   cases h : solveVramPlan freeBytes fp ctxLen seqCount kvMode with
   | admitted plan =>
-      refine ⟨admitted_plan_never_oom freeBytes fp ctxLen seqCount kvMode plan h, ?_⟩
-      dsimp only [solveVramPlan] at h
-      split at h
-      · cases h; simp
-      · split at h
-        · cases h
-          have hk : maxFitLayers fp.expertLayers fp.bytesPerExpertLayer
-              (freeBytes - baseWithTier fp ctxLen seqCount (fallbackUnembedTier fp) kvMode) ≤
-              fp.expertLayers := by
-            unfold maxFitLayers
-            split
-            · exact Nat.le_refl _
-            · exact Nat.min_le_left _ _
-          dsimp only
-          omega
-        · cases h
+      exact ⟨admitted_plan_never_oom freeBytes fp ctxLen seqCount kvMode plan h,
+             admitted_plan_layer_conservation freeBytes fp ctxLen seqCount kvMode plan h⟩
   | rejected minReq avail =>
       dsimp only [solveVramPlan] at h
-      split at h
-      · cases h
-      · split at h
+      cases hSup : kvModeSupported fp ctxLen seqCount kvMode with
+      | false => simp [hSup] at h
+      | true =>
+        simp only [hSup, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+        split at h
         · cases h
+        · split at h
+          · cases h
+          · cases h
+            refine ⟨rfl, ?_⟩
+            omega
+  | unsupportedKvMode mode =>
+      dsimp only [solveVramPlan] at h
+      cases hSup : kvModeSupported fp ctxLen seqCount kvMode with
+      | false =>
+        simp only [hSup, Bool.not_false, ↓reduceIte, AdmissionResult.unsupportedKvMode.injEq] at h
+        exact ⟨h.symm, rfl⟩
+      | true =>
+        simp only [hSup, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+        split at h
         · cases h
-          refine ⟨rfl, ?_⟩
-          omega
+        · split at h <;> cases h
 
 /-! ## 5. Theorem 4: Universal Resident-vs-Spilled `0-ULP` Parity for All Spill Counts `k` -/
 
