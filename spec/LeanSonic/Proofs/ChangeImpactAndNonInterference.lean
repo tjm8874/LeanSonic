@@ -500,6 +500,18 @@ def repoPathRules : List PathRule :=
 -- 4. SSOT Kernel Reverse-Lookup Catalog (`Issue #505` Pillar 2)
 -- ============================================================================
 
+/-- Verified reference to a concrete Lean 4 `theorem` (`ConstantInfo.thmInfo`) in `spec/`.
+    `LeanSonic.lean` resolves every `declName` in the Lean 4 kernel environment at `lake build`
+    time and rejects missing names, non-theorem declarations, or file/module mismatches (#538). -/
+structure KernelTheoremRef where
+  file     : String
+  declName : String
+  deriving Repr, DecidableEq
+
+/-- Canonical display string emitted into `generated_non_interference.rs` and architecture docs. -/
+def KernelTheoremRef.format (r : KernelTheoremRef) : String :=
+  r.file ++ " (" ++ r.declName ++ ")"
+
 /-- SSOT mapping from CUDA kernel prefix family to its `Component`, execution stage,
     CUDA header/TU, Rust callers (Resident & Spilled), Lean 4 theorems, and minimal
     regression test + benchmark commands. Emitted by `Emit.lean` into both
@@ -510,7 +522,7 @@ structure KernelFamilySpec where
   stage           : String
   cudaUnit        : String
   rustCallers     : String
-  leanTheorems    : List String
+  leanTheorems    : List KernelTheoremRef
   minTestCmd      : String
   minBenchCmd     : String
   deriving Repr, DecidableEq
@@ -523,7 +535,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Prefill::GDN (Chunkwise-64 WY & 2D Conv)"
     , cudaUnit      := "kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/gdn_qsa.rs (prefill_attn_layer_chunk: Resident & Spilled)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen38GdnWy.lean (wy_chunk64_lower_tri_bounds)", "spec/LeanSonic/Proofs/CrossSkuPortability.lean (validBlackwellArchDispatch)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen38GdnWy.lean", declName := "LeanSonic.Proofs.Qwen38GdnWy.q38_gdn_wy_folded_a_tri_disjoint" }
+        , { file := "spec/LeanSonic/Proofs/CrossSkuPortability.lean", declName := "LeanSonic.Proofs.CrossSkuPortability.arch_dispatch_covers_sm120a_and_sm121a" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen4_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:4096 --gen 1 --spec 0" }
   , { prefixPattern := "q4_pf_qsa_"
@@ -531,7 +545,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Prefill::QSA (FlashAttention & Top-512 Radix Sparse Indexer)"
     , cudaUnit      := "kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh + 04_mtp_nvfp4_and_qsa_index.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/gdn_qsa.rs (prefill_attn_layer_chunk: Resident & Spilled)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4QsaSelectTop512RadixValid, q4PfQsaFlashAttnValid)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_qsa_top512_sm120_smem_guard" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v2120_prefill28k_kernels_sm120_valid" } ]
     , minTestCmd    := "cargo test -p leansonic-core q4_qsa_select_top512_radix"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 1 --spec 0" }
   , { prefixPattern := "q4_pf_moe_"
@@ -539,7 +555,10 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Prefill::MoE (2-Term mxf4nvf4.block_scale & Grouped NVFP4 / FP8 / FLIST / BF16)"
     , cudaUnit      := "kernels/include/qwen4/03_prefill_moe_and_multiseq.cuh + 04_mtp_nvfp4_and_qsa_index.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/prefill.rs (forward_prefill) + spilled.rs (TierBuf::Vram & HostPinned)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4_v290_step5_kernels_sm120_valid, q4_mxf4_scratch_fits_in_dead_qkv)", "spec/LeanSonic/Proofs/VramAdmission.lean (ledger_admits_within_budget)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v290_step5_kernels_sm120_valid" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_mxf4_scratch_fits_in_dead_qkv" }
+        , { file := "spec/LeanSonic/Proofs/VramAdmission.lean", declName := "LeanSonic.Proofs.VramAdmission.admitted_plan_never_oom" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen4_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 1 --spec 0" }
   , { prefixPattern := "q4_pf_quant_nvfp4_"
@@ -547,7 +566,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Prefill::MoE_Quant (1-Pass 2-Term NVFP4 Activation Quantizer)"
     , cudaUnit      := "kernels/include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/prefill.rs (forward_prefill: x_codes & mid_codes)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4_v290_step5_kernels_sm120_valid, q4_mxf4_scratch_fits_in_dead_qkv)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v290_step5_kernels_sm120_valid" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_mxf4_scratch_fits_in_dead_qkv" } ]
     , minTestCmd    := "cargo test -p leansonic-core --test ptx_arch_guards"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 1 --spec 0" }
   , { prefixPattern := "q4_pf_bq_"
@@ -555,7 +576,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Prefill::Dense_BlockQuant_TC (Planar Block-128 Q8/Q6/Q4/FP8 Tensor Core GEMM)"
     , cudaUnit      := "kernels/include/qwen4/06_dense_hc_quant.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/prefill.rs (pf_gemm_bq) + dense_quant.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4_v280_quant_kernels_sm120_valid, q4_block128_i8_dot_no_overflow)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v280_quant_kernels_sm120_valid" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_block128_i8_dot_no_overflow" } ]
     , minTestCmd    := "cargo test -p leansonic-core q4_bq_kernels_0ulp_solo_verify_and_prefill_tc"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 1 --spec 0" }
   , { prefixPattern := "q4_pf_fp8_"
@@ -563,7 +586,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Prefill::Dense_BlockQuant_TC (Fused Block-128 FP8 Activation Quantizer)"
     , cudaUnit      := "kernels/include/qwen4/06_dense_hc_quant.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/prefill.rs (pf_gemm_bq) + dense_quant.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4_v280_quant_kernels_sm120_valid)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v280_quant_kernels_sm120_valid" } ]
     , minTestCmd    := "cargo test -p leansonic-core q4_bq_kernels_0ulp_solo_verify_and_prefill_tc"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 1 --spec 0" }
   , { prefixPattern := "q4_pf_hc_"
@@ -571,7 +595,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Prefill::HC (4-Stream Hyper-Connection Fused Norm & BF16/BlockQuant TC Up-Mix)"
     , cudaUnit      := "kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh + 06_dense_hc_quant.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/prefill.rs (run_pf_hc) + dense_quant.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4_v280_quant_kernels_sm120_valid)", "spec/LeanSonic/Proofs/RooflineLaws.lean (prefill_practical_ceiling_le_half_peak)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v280_quant_kernels_sm120_valid" }
+        , { file := "spec/LeanSonic/Proofs/RooflineLaws.lean", declName := "LeanSonic.Proofs.RooflineLaws.prefill_practical_ceiling_le_half_peak" } ]
     , minTestCmd    := "cargo test -p leansonic-core q4_pf_embed_hc4_65537_rows_0ulp_parity"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 1 --spec 0" }
   , { prefixPattern := "q4_pf_ple_"
@@ -579,7 +605,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Prefill::Engram_PLE (Layer-1 128-Shard 3-Gram Injection)"
     , cudaUnit      := "kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/prefill.rs (forward_prefill: Host RAM mmap -> Pinned HtoD)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/SpilledAndEngram.lean (engram_prefetch_overlap_valid)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/EngramPrefetch.lean", declName := "LeanSonic.Proofs.engram_double_buffer_exclusive" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen4_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:4096 --gen 1 --spec 0" }
   , { prefixPattern := "q4_pf_"
@@ -587,7 +614,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Prefill::Dense_TC (BF16 / Q8 Tensor Core GEMM & Embed)"
     , cudaUnit      := "kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/prefill.rs (pf_gemm_bf16_ext, pf_gemm_dense, launch_pf_embed_hc4_rows)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/ServingAndPrompt.lean (grid_yz_chunk_within_cuda_limit)", "spec/LeanSonic/Proofs/RooflineLaws.lean (prefill_flops_per_tok_mono_pos)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/ServingAndPrompt.lean", declName := "LeanSonic.Proofs.cuda_grid_yz_chunk_valid" }
+        , { file := "spec/LeanSonic/Proofs/RooflineLaws.lean", declName := "LeanSonic.Proofs.RooflineLaws.prefill_flops_per_tok_mono_pos" } ]
     , minTestCmd    := "cargo test -p leansonic-core q4_pf_embed_hc4_65537_rows_0ulp_parity"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 1 --spec 0" }
   , { prefixPattern := "q4_vf_"
@@ -595,7 +624,10 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::SpecVerify (B<=16 Active-Expert-Grouped NVFP4 / FP8 / FLIST & 2-Branch Tree Verify)"
     , cudaUnit      := "kernels/include/qwen4/01_helpers_and_decode.cuh + 04_mtp_nvfp4_and_qsa_index.cuh + 05_spec_verify_and_mask.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_mtp.rs (verify_spec_tokens, verify_spec_tree_tokens: Resident & Spilled)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/SpecVerify.lean (spec_verify_greedy_0ulp_exact, mtp_dflash2_tree_eq_solo_greedy)", "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4_v2120_tree_verify_kernels_sm120_valid)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/SpecVerify.lean", declName := "LeanSonic.Proofs.spec_any_drafter_eq_solo_greedy" }
+        , { file := "spec/LeanSonic/Proofs/SpecVerify.lean", declName := "LeanSonic.Proofs.mtp_dflash2_tree_eq_solo_greedy" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v2120_tree_verify_kernels_sm120_valid" } ]
     , minTestCmd    := "./target/release/leansonic canary --weights <QWEN4_DIR> --short-only"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --drafter <QWEN4_DF2_DIR> --tokens synth:16384 --gen 512 --spec 7" }
   , { prefixPattern := "q4_gdn_"
@@ -603,7 +635,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Decode::GDN (Recurrent DeltaNet Step & 8-Col Verify)"
     , cudaUnit      := "kernels/include/qwen4/01_helpers_and_decode.cuh + 03_prefill_moe_and_multiseq.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/gdn_qsa.rs (step_attn_layer_decode) + multiseq.rs + qwen4_mtp.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/SpecVerify.lean (replay_ssm_rollback_exact)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/SpecVerify.lean", declName := "LeanSonic.Proofs.spec_rollback_restores_committed_pos" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen4_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:1024 --gen 256 --spec 0" }
   , { prefixPattern := "q4_qsa_"
@@ -611,7 +644,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Decode::QSA (Split-KV Flash-Decoding & Top-512 Radix Indexer)"
     , cudaUnit      := "kernels/include/qwen4/01_helpers_and_decode.cuh + 04_mtp_nvfp4_and_qsa_index.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/gdn_qsa.rs (step_attn_layer_decode) + multiseq.rs + qwen4_mtp.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4QsaSelectTop512RadixValid, q4QsaDecodeSplitValid)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_qsa_top512_sm120_smem_guard" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_qsa_2q_sparse_union_bounds" } ]
     , minTestCmd    := "cargo test -p leansonic-core q4_qsa_select_top512_radix_cuda_graph_0ulp_ties"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 256 --spec 0" }
   , { prefixPattern := "q4_moe_"
@@ -619,7 +654,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Decode::MoE (Top-8 NVFP4 / FP8 / FLIST / BF16 Resident & Spilled)"
     , cudaUnit      := "kernels/include/qwen4/01_helpers_and_decode.cuh + 04_mtp_nvfp4_and_qsa_index.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/decode.rs (record_forward_token) + multiseq.rs + spilled.rs (TierBuf)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/VramAdmission.lean (solve_vram_plan_sound)", "spec/LeanSonic/Proofs/SpilledAndEngram.lean (spilled_zero_ulp_parity)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/VramAdmission.lean", declName := "LeanSonic.Proofs.VramAdmission.admitted_plan_never_oom" }
+        , { file := "spec/LeanSonic/Proofs/SpilledAndEngram.lean", declName := "LeanSonic.Proofs.resident_eq_spilled_moe_0ulp" } ]
     , minTestCmd    := "cargo test -p leansonic-core verify_16gb_q8_dense_zero_spill"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:1024 --gen 256 --spec 0" }
   , { prefixPattern := "q4_hc_"
@@ -627,7 +664,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Decode::HC (4-Stream Hyper-Connection RMSNorm & Residual Mix)"
     , cudaUnit      := "kernels/include/qwen4/01_helpers_and_decode.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/mod.rs (run_hc_norm, run_hc_mix) + decode.rs + multiseq.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Inkling2Mini.lean (ValidSm120Kernel)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_dense_hc_shapes_128_aligned" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen4_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:512 --gen 128 --spec 0" }
   , { prefixPattern := "q4_ple_"
@@ -635,7 +673,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Decode::Engram_PLE (Layer-1 3-Gram Gate & ShortConv)"
     , cudaUnit      := "kernels/include/qwen4/01_helpers_and_decode.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/decode.rs (record_forward_token) + mod.rs (upload_ple_embedding)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/SpilledAndEngram.lean (engram_slot_tail_bounds)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/SpilledAndEngram.lean", declName := "LeanSonic.Proofs.scanTrigrams_append_exact" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen4_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:512 --gen 128 --spec 0" }
   , { prefixPattern := "q4_df2_"
@@ -643,7 +682,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Spec::DFlash2 (8-Token Block-Diffusion Drafter)"
     , cudaUnit      := "kernels/qwen4_dflash2_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/qwen4_dflash2.rs + qwen4_mtp.rs (draft_dflash2)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4Dflash2BlockValid)", "spec/LeanSonic/Proofs/RooflineLaws.lean (spec_throughput_improves_iff)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_df2_splitk_and_vocab_exact" }
+        , { file := "spec/LeanSonic/Proofs/RooflineLaws.lean", declName := "LeanSonic.Proofs.RooflineLaws.spec_throughput_improves_iff" } ]
     , minTestCmd    := "cargo test -p leansonic-core adaptive_prose_gate"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --drafter <QWEN4_DF2_DIR> --tokens synth:4096 --gen 512 --spec 7" }
   , { prefixPattern := "q4_mtp_"
@@ -651,7 +692,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Spec::MTP (Built-in 1-Layer FP8/BF16 MTP Drafter)"
     , cudaUnit      := "kernels/include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_mtp.rs (draft_mtp, extend_mtp_kv)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/SpecVerify.lean (spec_verify_greedy_0ulp_exact)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/SpecVerify.lean", declName := "LeanSonic.Proofs.spec_any_drafter_eq_solo_greedy" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_mtp_teacher_forced_commit_invariant" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen4_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:4096 --gen 512 --spec 4" }
   , { prefixPattern := "q4_mask_"
@@ -659,7 +702,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "GlueStage::LogitMask (Qwen4 GPU Vocabulary AllowBitset)"
     , cudaUnit      := "kernels/include/qwen4/05_spec_verify_and_mask.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/mod.rs (mask_think_open_if_forbidden, set_allow_bitset)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/GrammarBitset.lean (bitset_word_bit_bijection)", "spec/LeanSonic/Proofs/FeatureZeroUlpContract.lean (disabled_feature_zero_ulp)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/GrammarBitset.lean", declName := "LeanSonic.Proofs.GrammarBitset.masked_argmax_sound" }
+        , { file := "spec/LeanSonic/Proofs/FeatureZeroUlpContract.lean", declName := "LeanSonic.Proofs.FeatureZeroUlpContract.disabled_semantic_feature_is_identity" } ]
     , minTestCmd    := "cargo test -p leansonic-core q4_mask_logits_allow_bitset_c4_0ulp_parity"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:512 --gen 64 --spec 0" }
   , { prefixPattern := "q4_bq_"
@@ -667,7 +712,11 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Decode & SpecVerify::Dense_BlockQuant_GEMV (Planar Block-128 Q8/Q6/Q4/FP8 B=1..16 & Fused Pair/Multi4)"
     , cudaUnit      := "kernels/include/qwen4/06_dense_hc_quant.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/{mod.rs, decode.rs, gdn_qsa.rs, dense_quant.rs} + qwen4_mtp.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4_v280_quant_kernels_sm120_valid, q4_v290_step5_kernels_sm120_valid, q4_planar_q4_pack_unpack_exact, q4_planar_q6_pack_unpack_exact)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v280_quant_kernels_sm120_valid" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v290_step5_kernels_sm120_valid" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_planar_q4_pack_unpack_exact" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_planar_q6_pack_unpack_exact" } ]
     , minTestCmd    := "cargo test -p leansonic-core q4_bq_kernels_0ulp_solo_verify_and_prefill_tc"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 2048 --spec 0" }
   , { prefixPattern := "q4_cert_head_"
@@ -675,7 +724,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Decode & SpecVerify::CertifiedHead (NVFP4 mxf4nvf4 Proxy Dual-Bound 0-ULP Exact Argmax)"
     , cudaUnit      := "kernels/include/qwen4/05_spec_verify_and_mask.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/cert_head.rs + decode.rs + qwen4_mtp.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4_v260_kernels_sm120_valid)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v260_kernels_sm120_valid" } ]
     , minTestCmd    := "cargo test -p leansonic-core q4_cert_head_exact_0ulp_forbid_and_sanitizer -- --ignored"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 2048 --spec 0" }
   , { prefixPattern := "q4_loop_"
@@ -683,7 +733,10 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "GlueStage::LoopSchedule (Looped-Qwen4 T=2/3 HCWorkspaceEntry & HCCrossPassMixers)"
     , cudaUnit      := "kernels/include/qwen4/07_loop_adapter.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_loop.rs + qwen4_gpu/{prefill.rs, decode.rs}"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4LoopedAdapter.lean (q4_t3_state_slot_injective, q4_t1_bypass_identity, q4_loop_t3_vram_admission_three_backends)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen4LoopedAdapter.lean", declName := "LeanSonic.Proofs.Qwen4LoopedAdapter.q4_t3_state_slot_injective" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4LoopedAdapter.lean", declName := "LeanSonic.Proofs.Qwen4LoopedAdapter.q4_t1_bypass_identity" }
+        , { file := "spec/LeanSonic/Proofs/Qwen4LoopedAdapter.lean", declName := "LeanSonic.Proofs.Qwen4LoopedAdapter.q4_loop_t3_vram_admission_three_backends" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen4_loop"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --loop <LOOP_DIR> --loops 3 --tokens synth:1024 --gen 128 --spec 0" }
   , { prefixPattern := "q4_"
@@ -691,7 +744,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen4::Decode & SpecVerify::Dense_GEMV (BF16 / Q8 B=1, C=4, B<=16 & Shared SwiGLU)"
     , cudaUnit      := "kernels/include/qwen4/01_helpers_and_decode.cuh + 03_prefill_moe_and_multiseq.cuh + 05_spec_verify_and_mask.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/{mod.rs, decode.rs, multiseq.rs} + qwen4_mtp.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/CrossSkuPortability.lean (validBlackwellArchDispatch)", "spec/LeanSonic/Proofs/RooflineLaws.lean (spec_throughput_improves_iff)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/CrossSkuPortability.lean", declName := "LeanSonic.Proofs.CrossSkuPortability.arch_dispatch_covers_sm120a_and_sm121a" }
+        , { file := "spec/LeanSonic/Proofs/RooflineLaws.lean", declName := "LeanSonic.Proofs.RooflineLaws.spec_throughput_improves_iff" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen4_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 2048 --spec 0" }
 
@@ -701,7 +756,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen38::Prefill & Decode::GDN (Chunk-64 WY Tensor Core & Recurrent DeltaNet)"
     , cudaUnit      := "kernels/qwen38_gdn_wy_sm120.cu + kernels/qwen38_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/qwen38_gpu/{decode.rs, prefill_impl.rs, moe_verify.rs}"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen38GdnWy.lean (wy_chunk64_lower_tri_bounds)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen38GdnWy.lean", declName := "LeanSonic.Proofs.Qwen38GdnWy.q38_gdn_wy_resources_valid" }
+        , { file := "spec/LeanSonic/Proofs/Qwen38GdnWy.lean", declName := "LeanSonic.Proofs.Qwen38GdnWy.q38_gdn_wy_folded_a_tri_disjoint" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen38_gdn_wy"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN38_DIR> --tokens synth:16384 --gen 256 --spec 0" }
   , { prefixPattern := "q38_qsa_"
@@ -709,7 +766,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen38::Prefill & Decode::QSA (Top-512 Sparse GQA & BasinKV O(1) Working Set)"
     , cudaUnit      := "kernels/qwen38_qsa_sm120.cu + kernels/qwen38_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/qwen38_gpu/{decode.rs, prefill_impl.rs, moe_verify.rs}"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen38QsaTc.lean", "spec/LeanSonic/Proofs/BasinKv.lean (basin_kv_working_set_bounded)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen38QsaTc.lean", declName := "LeanSonic.Proofs.Qwen38QsaTc.q38_qsa_fast_resources_valid" }
+        , { file := "spec/LeanSonic/Proofs/BasinKv.lean", declName := "LeanSonic.Proofs.BasinKv.active_gpu_tokens_bounded_o1" } ]
     , minTestCmd    := "cargo test -p leansonic-core basin_kv_looped_t2_qsa_slots_and_cert_head_verify_pos_contract"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN38_DIR> --tokens synth:16384 --gen 256 --spec auto" }
   , { prefixPattern := "q38_engram_"
@@ -717,7 +776,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen38::Engram (128-Shard 27.6 GiB HostPinned / VRAM Async Gather)"
     , cudaUnit      := "kernels/qwen38_engram_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/qwen38_engram.rs + qwen38_gpu/{decode.rs, prefill_impl.rs}"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/EngramPrefetch.lean", "spec/LeanSonic/Proofs/SpilledAndEngram.lean"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/EngramPrefetch.lean", declName := "LeanSonic.Proofs.engram_double_buffer_exclusive" }
+        , { file := "spec/LeanSonic/Proofs/SpilledAndEngram.lean", declName := "LeanSonic.Proofs.q38_engram_gather_gpu_valid" } ]
     , minTestCmd    := "cargo test -p leansonic-core direct_engram"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN38_DIR> --tokens synth:4096 --gen 128 --spec 0" }
   , { prefixPattern := "q38_prefill_"
@@ -725,7 +786,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen38::Prefill::MXFP8_TC (Group-32 UE8M0 Hardware Block-Scaled Tensor Core)"
     , cudaUnit      := "kernels/qwen38_gdn_wy_sm120.cu + kernels/qwen38_prefill_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/qwen38_prefill.rs + qwen38_gpu/prefill_impl.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen38PrefillTc.lean"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen38PrefillTc.lean", declName := "LeanSonic.Proofs.Qwen38PrefillTc.mxfp8_prefill_kernels_valid" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen38_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN38_DIR> --tokens synth:16384 --gen 1 --spec 0" }
   , { prefixPattern := "q38_mtp_"
@@ -733,7 +795,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen38::Spec::MTP (1-Layer QSA+MoE MTP Drafter)"
     , cudaUnit      := "kernels/qwen38_mtp_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/qwen38_mtp.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen38Mtp.lean", "spec/LeanSonic/Proofs/SpecVerify.lean"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen38Mtp.lean", declName := "LeanSonic.Proofs.qwen38_mtp_kernels_valid" }
+        , { file := "spec/LeanSonic/Proofs/SpecVerify.lean", declName := "LeanSonic.Proofs.spec_any_drafter_eq_solo_greedy" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen38_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN38_DIR> --tokens synth:4096 --gen 512 --spec auto" }
   , { prefixPattern := "q38_loop_"
@@ -741,7 +805,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "GlueStage::LoopSchedule (Qwen3.8 Looped T=2 Residual Adapter)"
     , cudaUnit      := "kernels/qwen38_loop_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/qwen38_loop_adapter.rs + qwen38_gpu/decode.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen38LoopedAdapter.lean"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen38LoopedAdapter.lean", declName := "LeanSonic.Proofs.Qwen38LoopedAdapter.t2_state_slot_injective" } ]
     , minTestCmd    := "cargo test -p leansonic-core looped_adapter"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN38_DIR> --tokens synth:1024 --gen 128 --spec 0" }
   , { prefixPattern := "q38_"
@@ -749,7 +814,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Qwen38::Decode & SpecVerify (Z24 Q4 GEMV / B<=16 TC, HC, PLE & Resident/Spilled MoE)"
     , cudaUnit      := "kernels/qwen38_sm120.cu + kernels/qwen38_gdn_wy_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/qwen38_gpu/{decode.rs, moe_verify.rs, load.rs}"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen38MixedExperts.lean", "spec/LeanSonic/Proofs/Qwen38DenseQ8.lean"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Qwen38MixedExperts.lean", declName := "LeanSonic.Proofs.Qwen38MixedExperts.spilled_kernels_valid" }
+        , { file := "spec/LeanSonic/Proofs/Qwen38DenseQ8.lean", declName := "LeanSonic.Proofs.Qwen38DenseQ8.launch_resources_valid" } ]
     , minTestCmd    := "cargo test -p leansonic-core --test qwen38_z24_roundtrip"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN38_DIR> --tokens synth:16384 --gen 2048 --spec auto" }
 
@@ -759,7 +826,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Inkling2::MemT (Episodic Memory Sidecar)"
     , cudaUnit      := "kernels/inkling2_memt_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/inkling2_memt.rs + inkling2_gpu/decode.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/MemT.lean"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/MemT.lean", declName := "LeanSonic.Proofs.MemT.memt_engine_slot_injective" } ]
     , minTestCmd    := "cargo test -p leansonic-core inkling2_memt"
     , minBenchCmd   := "./target/release/leansonic bench --weights <INKLING2_DIR> --tokens synth:2048 --gen 128 --spec 0" }
   , { prefixPattern := "ink2_moe_"
@@ -767,7 +835,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Inkling2::Prefill & Decode::MoE (NVFP4 / MXFP8 1-Term K=128 TC & DP4A Resident/Spilled)"
     , cudaUnit      := "kernels/include/ink2/03_moe_and_multiseq.cuh + 04_prefill_tc_and_conv.cuh"
     , rustCallers   := "crates/leansonic-core/src/inkling2_gpu/{decode.rs, prefill.rs, batch_visit.rs, multiseq.rs}"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Ink2MoeDecodeVerify.lean", "spec/LeanSonic/Proofs/Ink2PrefillArena.lean"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Ink2MoeDecodeVerify.lean", declName := "LeanSonic.Proofs.Ink2MoeDecodeVerify.ink2_moe_verify_kernels_resource_and_roofline_valid" }
+        , { file := "spec/LeanSonic/Proofs/Ink2PrefillArena.lean", declName := "LeanSonic.Proofs.Ink2PrefillArena.ink2_prefill_arena_valid_all_widths" } ]
     , minTestCmd    := "cargo test -p leansonic-core inkling2_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <INKLING2_DIR> --tokens synth:16384 --gen 256 --spec 0" }
   , { prefixPattern := "ink2_gqa_"
@@ -775,7 +845,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Inkling2::Decode & SpecVerify::Attention (Single-Sweep FP16 TC verify_tc16 & SWA)"
     , cudaUnit      := "kernels/include/ink2/01_helpers_and_decode.cuh + 02_batch_and_verify.cuh"
     , rustCallers   := "crates/leansonic-core/src/inkling2_gpu/{decode.rs, batch_visit.rs, multiseq.rs}"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Ink2GqaSingleSweep.lean", "spec/LeanSonic/Proofs/Inkling2Mini.lean"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Ink2GqaSingleSweep.lean", declName := "LeanSonic.Proofs.Ink2GqaSingleSweep.ink2_gqa_verify_single_sweep_valid_and_red_controls_rejected" }
+        , { file := "spec/LeanSonic/Proofs/Inkling2Mini.lean", declName := "LeanSonic.Proofs.inkling2_schedule_valid" } ]
     , minTestCmd    := "./target/release/leansonic canary --weights <INKLING2_DIR> --short-only"
     , minBenchCmd   := "./target/release/leansonic bench --weights <INKLING2_DIR> --tokens synth:16384 --gen 2048 --spec 7" }
   , { prefixPattern := "ink2_"
@@ -783,7 +855,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Inkling2::48-Visit Backbone (Q8_64 Dense, Flash Prefill, ShortConv, Loop Ctrl & Grammar)"
     , cudaUnit      := "kernels/include/ink2/01..05_*.cuh"
     , rustCallers   := "crates/leansonic-core/src/inkling2_gpu/{decode.rs, prefill.rs, batch_step.rs, batch_visit.rs, multiseq.rs}"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Inkling2Mini.lean", "spec/LeanSonic/Proofs/Ink2PrefillArena.lean"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Inkling2Mini.lean", declName := "LeanSonic.Proofs.inkling2_schedule_valid" }
+        , { file := "spec/LeanSonic/Proofs/Ink2PrefillArena.lean", declName := "LeanSonic.Proofs.Ink2PrefillArena.ink2_prefill_arena_valid_all_widths" } ]
     , minTestCmd    := "cargo test -p leansonic-core phase1_inkling2_mini_48_visits_0ulp_batch_identical"
     , minBenchCmd   := "./target/release/leansonic bench --weights <INKLING2_DIR> --tokens synth:16384 --gen 2048 --spec 7" }
   , { prefixPattern := "df2_"
@@ -791,7 +865,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Inkling2::Spec::DFlash2 (Block-Diffusion Speculative Drafter)"
     , cudaUnit      := "kernels/inkling2_dflash2_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/inkling2_dflash2.rs + inkling2_gpu/multiseq.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/SpecVerify.lean", "spec/LeanSonic/Proofs/RooflineLaws.lean (spec_throughput_improves_iff)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/SpecVerify.lean", declName := "LeanSonic.Proofs.df2_shortlist_kernels_valid" }
+        , { file := "spec/LeanSonic/Proofs/RooflineLaws.lean", declName := "LeanSonic.Proofs.RooflineLaws.spec_throughput_improves_iff" } ]
     , minTestCmd    := "./target/release/leansonic canary --weights <INKLING2_DIR> --short-only"
     , minBenchCmd   := "./target/release/leansonic bench --weights <INKLING2_DIR> --tokens synth:16384 --gen 2048 --spec 7" }
   , { prefixPattern := "mtp_"
@@ -799,7 +875,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Inkling2::Spec::DSpark_MTP (Lightweight Markov/Tap Drafter)"
     , cudaUnit      := "kernels/inkling2_mtp_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/inkling2_mtp.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/SpecVerify.lean"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/SpecVerify.lean", declName := "LeanSonic.Proofs.spec_any_drafter_eq_solo_greedy" } ]
     , minTestCmd    := "cargo test -p leansonic-core inkling2_mtp"
     , minBenchCmd   := "./target/release/leansonic bench --weights <INKLING2_DIR> --tokens synth:2048 --gen 512 --spec 5" }
 
@@ -809,7 +886,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Common::FLIST (FWHT-128 Sub-Byte Codebook MoE Decode/Verify/Prefill — Resident & Spilled)"
     , cudaUnit      := "kernels/inkling2_flist_sm120.cu + kernels/flist_quant_sm120.cu"
     , rustCallers   := "crates/leansonic-core/src/{inkling2_flist.rs, flist_quant_gpu.rs, qwen38_gpu/moe_verify.rs, inkling2_gpu/decode.rs}"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/FlistQuant.lean (flist_33stride_zero_bank_conflict_and_occupancy)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/FlistQuant.lean", declName := "LeanSonic.Proofs.flist_sm120_kernels_valid" } ]
     , minTestCmd    := "cargo test -p leansonic-core flist_quant"
     , minBenchCmd   := "./target/release/leansonic bench --weights <FLIST_DIR> --tokens synth:4096 --gen 512 --spec auto" }
   , { prefixPattern := "cert_head_"
@@ -817,7 +895,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Common::CertifiedHead (Exact 0-ULP Dual-Bound 2-Bit Proxy Shortlist LM Head)"
     , cudaUnit      := "kernels/include/certified_head_sm120.cuh"
     , rustCallers   := "crates/leansonic-core/src/certified_head.rs + inkling2_gpu/decode.rs + qwen38_gpu/moe_verify.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/CertifiedHead.lean (certified_argmax_sound_and_0ulp)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/CertifiedHead.lean", declName := "LeanSonic.Proofs.CertifiedHead.certified_lex_argmax_eq_full_exact" } ]
     , minTestCmd    := "cargo test -p leansonic-core cert_head"
     , minBenchCmd   := "./target/release/leansonic verify-parity" }
   , { prefixPattern := "attn_blocklist"
@@ -825,7 +904,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Common::VerifiedTemplate (Phase 1 Blocklist Tensor Core Attention Template)"
     , cudaUnit      := "kernels/sm120_verified_kernels.cu"
     , rustCallers   := "crates/leansonic-core/src/kernels.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Inkling2Mini.lean (kAttnBlocklistTc_valid)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Inkling2Mini.lean", declName := "LeanSonic.Proofs.attn_blocklist_tc_valid" } ]
     , minTestCmd    := "./target/release/leansonic verify-parity"
     , minBenchCmd   := "./target/release/leansonic verify-parity" }
   , { prefixPattern := "moe_"
@@ -833,7 +913,9 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Common::VerifiedTemplate (Phase 1 SIMT & Grouped MMA MoE Reference Templates)"
     , cudaUnit      := "kernels/sm120_verified_kernels.cu"
     , rustCallers   := "crates/leansonic-core/src/kernels.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Inkling2Mini.lean (kMoeSimtLowBatch_valid, kMoeGroupedMmaInt8_valid)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Inkling2Mini.lean", declName := "LeanSonic.Proofs.moe_simt_low_batch_valid" }
+        , { file := "spec/LeanSonic/Proofs/Inkling2Mini.lean", declName := "LeanSonic.Proofs.moe_grouped_mma_int8_valid" } ]
     , minTestCmd    := "./target/release/leansonic verify-parity"
     , minBenchCmd   := "./target/release/leansonic verify-parity" }
   , { prefixPattern := "loop_residual"
@@ -841,7 +923,8 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , stage         := "Common::VerifiedTemplate (Phase 1 Looped Residual Mix Template)"
     , cudaUnit      := "kernels/sm120_verified_kernels.cu"
     , rustCallers   := "crates/leansonic-core/src/kernels.rs"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/Inkling2Mini.lean (inkling2MiniSchedule_valid)"]
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/Inkling2Mini.lean", declName := "LeanSonic.Proofs.loop_residual_blend_valid" } ]
     , minTestCmd    := "./target/release/leansonic verify-parity"
     , minBenchCmd   := "./target/release/leansonic verify-parity" }
   ]
