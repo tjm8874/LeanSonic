@@ -129,6 +129,15 @@ pub struct Q4Df2Kernels {
     pub q8row_to_q8_64: CUfunction,
     pub q8_64_head: CUfunction,
     pub gemm_sk_q4: CUfunction,
+    // Phase 13 (Issue #531): Batched Multi-Slot DFlash 2 (`C = 2..=32`)
+    pub block_init_batch: CUfunction,
+    pub conv2_quant_batch: CUfunction,
+    pub conv2_post_batch: CUfunction,
+    pub gemm_sk_batch: CUfunction,
+    pub qk_prep_batch: CUfunction,
+    pub attn_q8_batch: CUfunction,
+    pub silu_quant_batch: CUfunction,
+    pub pack_draft_norm: CUfunction,
 }
 
 unsafe impl Send for Q4Df2Kernels {}
@@ -181,6 +190,14 @@ impl Q4Df2Kernels {
             q8row_to_q8_64: get("q4_df2_q8row_to_q8_64")?,
             q8_64_head: get("q4_df2_q8_64_head")?,
             gemm_sk_q4: get("q4_df2_gemm_sk_q4")?,
+            block_init_batch: get("q4_df2_block_init_batch")?,
+            conv2_quant_batch: get("q4_df2_conv2_quant_batch")?,
+            conv2_post_batch: get("q4_df2_conv2_post_batch")?,
+            gemm_sk_batch: get("q4_df2_gemm_sk_batch")?,
+            qk_prep_batch: get("q4_df2_qk_prep_batch")?,
+            attn_q8_batch: get("q4_df2_attn_q8_batch")?,
+            silu_quant_batch: get("q4_df2_silu_quant_batch")?,
+            pack_draft_norm: get("q4_df2_pack_draft_norm")?,
         })
     }
 }
@@ -374,6 +391,55 @@ impl AdaptiveProseGate {
     }
 }
 
+struct Q4Df2BatchScratch {
+    x: DeviceBuf,
+    xn: DeviceBuf,
+    dynp: DeviceBuf,
+    q: DeviceBuf,
+    skp: DeviceBuf,
+    g: DeviceBuf,
+    part: DeviceBuf,
+    cand: DeviceBuf,
+    tail: DeviceBuf,
+    xq: DeviceBuf,
+    xs: DeviceBuf,
+    d_anchors: DeviceBuf,
+    d_slot_metas: DeviceBuf,
+    h_meta: PinnedHostBuf,
+    graphs: std::collections::HashMap<(usize, usize), CapturedGraphExec>,
+}
+
+unsafe impl Send for Q4Df2BatchScratch {}
+unsafe impl Sync for Q4Df2BatchScratch {}
+
+impl Q4Df2BatchScratch {
+    fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        let f = |n: usize| DeviceBuf::alloc_zeroed(ctx, n * 4);
+        let max_c = 32usize;
+        let rows = max_c * Q4_DF2_BLOCK; // 256
+        Ok(Self {
+            x: f(rows * Q4_DF2_D)?,
+            xn: f(rows * Q4_DF2_D)?,
+            dynp: f(SK_CONV * rows * Q4_DF2_DYN)?,
+            q: f(rows * Q4_DF2_Q)?,
+            skp: f((SK_GU * 2 * Q4_DF2_FF)
+                .max(SK_QKV * Q4_DF2_QKV)
+                .max(SK_WO.max(SK_DOWN) * Q4_DF2_D)
+                * rows)?,
+            g: f(SK_SEL * rows * Q4_DF2_RANK)?,
+            part: f(rows * Q4_DF2_CHUNKS * 34)?,
+            cand: f(rows * 32)?,
+            tail: f(rows * 2)?,
+            xq: DeviceBuf::alloc_zeroed(ctx, rows * Q4_DF2_FF)?,
+            xs: f(rows * (Q4_DF2_FF / 64))?,
+            d_anchors: DeviceBuf::alloc_zeroed(ctx, max_c * 4)?,
+            d_slot_metas: DeviceBuf::alloc_zeroed(ctx, max_c * 4 * 4)?,
+            h_meta: PinnedHostBuf::alloc_zeroed(ctx, (max_c + max_c * 4) * 4)?,
+            graphs: std::collections::HashMap::new(),
+        })
+    }
+}
+
 pub struct Qwen4DFlash2Drafter {
     ctx: Arc<CudaContextHandle>,
     pub fns: Q4Df2Kernels,
@@ -398,6 +464,7 @@ pub struct Qwen4DFlash2Drafter {
     succ: DeviceBuf,
     inv_freq: DeviceBuf,
     scr: Q4Df2Scratch,
+    batch_scr: Option<Q4Df2BatchScratch>,
     /// `[5, Q4_DF2_WINDOW, 2048]` (`80 MiB`) tap staging buffer for prefill tail & decode verify!
     pub taps_buf: DeviceBuf,
     pub tap_cap: usize,
@@ -673,6 +740,7 @@ impl Qwen4DFlash2Drafter {
             succ,
             inv_freq,
             scr,
+            batch_scr: None,
             taps_buf,
             tap_cap,
             tap_mode: std::env::var("LEANSONIC_DF2_TAP_MODE")
@@ -2018,5 +2086,484 @@ impl Qwen4DFlash2Drafter {
         let stream = self.ctx.compute_stream;
         self.ctx.sync_stream(stream)?;
         Ok(self.read_draft_out_after_sync(n))
+    }
+
+    /// Issue `#531` Pillar 1: True Batched Multi-Slot DFlash 2 Drafter (`C = 2..=32`, `1x` weight read!).
+    /// Runs all `C` active slots in a single 5-layer batched Tensor Core forward pass + shared `CertHead`
+    /// proxy shortlist scan, with 1 single GPU sync at the end.
+    pub(crate) fn draft_tokens_batch(
+        &mut self,
+        embed_ptr: CUdeviceptr,
+        cert_head: &Q4CertHeadGpu,
+        slots: &[usize],
+        anchors: &[u32],
+        max_k: usize,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let c = slots.len();
+        let n = max_k.min(Q4_DF2_BLOCK - 1);
+        if c == 0 || n == 0 {
+            return Ok(vec![Vec::new(); c]);
+        }
+        // Save current seq_state for `self.cur` first so all `seq_state[sl]` are up-to-date.
+        self.seq_state[self.cur] = (self.ctx_end, self.lo);
+        if self.batch_scr.is_none() {
+            self.batch_scr = Some(Q4Df2BatchScratch::alloc(&self.ctx)?);
+        }
+        let bs = self.batch_scr.as_ref().unwrap();
+        let stream = self.ctx.compute_stream;
+        let c_i32 = c as i32;
+        let inv_temp = if self.sampling_temp > 0.0 {
+            1.0f32 / self.sampling_temp
+        } else {
+            0.0f32
+        };
+        let eff_top_p = self.sampling_top_p.clamp(1e-4, 1.0);
+
+        unsafe {
+            let h_anc = bs.h_meta.host_ptr as *mut i32;
+            let h_sm = h_anc.add(32);
+            for (si, &sl) in slots.iter().enumerate() {
+                let (ctx_end, sl_lo) = self.seq_state[sl];
+                let pos = ctx_end;
+                let lo = sl_lo.max((pos + 1).saturating_sub(Q4_DF2_WINDOW));
+                let hi = pos + Q4_DF2_BLOCK;
+                *h_anc.add(si) = anchors[si] as i32;
+                *h_sm.add(si * 4) = sl as i32;
+                *h_sm.add(si * 4 + 1) = pos as i32;
+                *h_sm.add(si * 4 + 2) = lo as i32;
+                *h_sm.add(si * 4 + 3) = hi as i32;
+                // Populate `pinned_out[sl * 2048 + 64]` step_meta for `q4_df2_select`
+                let meta_host = self.pinned_out.host_ptr.add(sl * 2048 + 64).cast::<i32>();
+                core::ptr::write_volatile(meta_host, anchors[si] as i32);
+                core::ptr::write_volatile(meta_host.add(1), pos as i32);
+                core::ptr::write_volatile(meta_host.add(2), lo as i32);
+                core::ptr::write_volatile(meta_host.add(3), hi as i32);
+                core::ptr::write_volatile(meta_host.add(4), inv_temp.to_bits() as i32);
+                core::ptr::write_volatile(meta_host.add(5), eff_top_p.to_bits() as i32);
+                core::ptr::write_volatile(meta_host.add(6), self.sampling_seed as i32);
+                core::ptr::write_volatile(meta_host.add(7), (self.sampling_seed >> 32) as i32);
+            }
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(bs.d_anchors.ptr, h_anc.cast(), c * 4, stream),
+                "cuMemcpyHtoDAsync(df2_batch_anchors)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    bs.d_slot_metas.ptr,
+                    h_sm.cast(),
+                    c * 4 * 4,
+                    stream,
+                ),
+                "cuMemcpyHtoDAsync(df2_batch_metas)",
+            )?;
+        }
+
+        let is_canon_slots = slots.iter().enumerate().all(|(i, &sl)| i == sl);
+        let can_graph_b = is_canon_slots && self.mask_ready && !self.graph_failed;
+        let gkey = (c, n);
+        if can_graph_b {
+            if let Some(g) = bs.graphs.get(&gkey) {
+                g.replay()?;
+                self.ctx.sync_stream(stream)?;
+                let mut results = Vec::with_capacity(c);
+                for &sl in slots {
+                    self.select_seq(sl)?;
+                    let (toks, _, _, _) = self.read_draft_out_after_sync(n);
+                    results.push(toks);
+                }
+                self.select_seq(0)?;
+                return Ok(results);
+            }
+        }
+
+        let gemm_batch = |s_cur: CUstream,
+                          w: Q8View,
+                          nsplit: usize,
+                          out_ptr: CUdeviceptr|
+         -> Result<(), String> {
+            let slice16 = (w.cols / 16) / nsplit;
+            let (mut pw, mut pws, mut px, mut pxs, mut pp) =
+                (w.codes, w.scales, bs.xq.ptr, bs.xs.ptr, out_ptr);
+            let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
+                w.rows as i32,
+                w.cols as i32,
+                slice16 as i32,
+                w.rows as i32,
+                w.rows as i32,
+                0i32,
+                c_i32,
+            );
+            let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
+            self.launch(
+                s_cur,
+                self.fns.gemm_sk_batch,
+                ((w.rows / 64) as u32, (c as u32).div_ceil(4), nsplit as u32),
+                128,
+                &mut a,
+            )
+        };
+        let gemm_batch_w = |s_cur: CUstream,
+                            w: &Df2Weight,
+                            nsplit: usize,
+                            out_ptr: CUdeviceptr|
+         -> Result<(), String> {
+            match w {
+                Df2Weight::Q8(p, rows) => gemm_batch(s_cur, Q8View::of(p, *rows), nsplit, out_ptr),
+                Df2Weight::Q4(_) => Err("draft_tokens_batch requires Q8 DFlash2 weights".into()),
+            }
+        };
+
+        let run_draft_body = |stream: CUstream| -> Result<(), String> {
+            // 1. Batched block init (`Grid = (8, C)`)
+            {
+                let (mut pe, mut pa, mut mt, mut uc, mut pm, mut px) = (
+                    embed_ptr,
+                    bs.d_anchors.ptr,
+                    Q4_DF2_MASK_TOKEN,
+                    self.mask_ready as i32,
+                    self.scr.mask_row.ptr,
+                    bs.x.ptr,
+                );
+                let mut a = args![pe, pa, mt, uc, pm, px];
+                self.launch(
+                    stream,
+                    self.fns.block_init_batch,
+                    (Q4_DF2_BLOCK as u32, c as u32, 1),
+                    256,
+                    &mut a,
+                )?;
+            }
+
+            let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
+            let ring_seq_stride_elems = (Q4_DF2_LAYERS * Q4_DF2_RING * Q4_DF2_KV) as i64;
+            for li in 0..Q4_DF2_LAYERS {
+                let l = &self.layers[li];
+                // Attn norm + conv_a
+                {
+                    let (mut px, mut pw, mut pxn, mut pxq, mut pxs) =
+                        (bs.x.ptr, l.attn_norm.ptr, bs.xn.ptr, bs.xq.ptr, bs.xs.ptr);
+                    let mut a = args![px, pw, pxn, pxq, pxs];
+                    self.launch(
+                        stream,
+                        self.fns.norm_quant8,
+                        ((32 * c) as u32, 1, 1),
+                        256,
+                        &mut a,
+                    )?;
+                    gemm_batch(
+                        stream,
+                        Q8View::of(&l.conv_a, Q4_DF2_DYN),
+                        SK_CONV,
+                        bs.dynp.ptr,
+                    )?;
+                }
+                {
+                    let (mut pz, mut pd, mut nd, mut cc, mut pb, mut pq, mut ps) = (
+                        bs.xn.ptr,
+                        bs.dynp.ptr,
+                        SK_CONV as i32,
+                        c_i32,
+                        l.base_a.ptr,
+                        bs.xq.ptr,
+                        bs.xs.ptr,
+                    );
+                    let mut a = args![pz, pd, nd, cc, pb, pq, ps];
+                    self.launch(
+                        stream,
+                        self.fns.conv2_quant_batch,
+                        (32, c as u32, 1),
+                        256,
+                        &mut a,
+                    )?;
+                }
+                gemm_batch(
+                    stream,
+                    wqkv.rows(li * Q4_DF2_QKV, Q4_DF2_QKV),
+                    SK_QKV,
+                    bs.skp.ptr,
+                )?;
+                {
+                    let mut pqkv = bs.skp.ptr;
+                    let mut ns = SK_QKV as i32;
+                    let mut ss = (c * Q4_DF2_BLOCK * Q4_DF2_QKV) as i32;
+                    let mut rs = Q4_DF2_QKV as i32;
+                    let mut kc = Q4_DF2_Q as i32;
+                    let mut pqo = bs.q.ptr;
+                    let mut pqn = l.q_norm.ptr;
+                    let mut pkn = self.k_norm_all.ptr + (li * 256) as u64;
+                    let mut pif = self.inv_freq.ptr;
+                    let mut cap = Q4_DF2_RING as i32;
+                    let mut rlo = (li * Q4_DF2_RING * Q4_DF2_KV) as i64;
+                    let mut rss = ring_seq_stride_elems;
+                    let mut kr = self.k_ring_all.ptr;
+                    let mut vr = self.v_ring_all.ptr;
+                    let mut kb = self.kv_bf16 as i32;
+                    let mut sm = bs.d_slot_metas.ptr;
+                    let mut a = args![
+                        pqkv, ns, ss, rs, kc, pqo, pqn, pkn, pif, cap, rlo, rss, kr, vr, kb, sm
+                    ];
+                    self.launch(
+                        stream,
+                        self.fns.qk_prep_batch,
+                        (18, Q4_DF2_BLOCK as u32, c as u32),
+                        128,
+                        &mut a,
+                    )?;
+                }
+                {
+                    let mut pq = bs.q.ptr;
+                    let mut kr = self.k_ring_all.ptr;
+                    let mut vr = self.v_ring_all.ptr;
+                    let mut rlo = (li * Q4_DF2_RING * Q4_DF2_KV) as i64;
+                    let mut rss = ring_seq_stride_elems;
+                    let mut cap = Q4_DF2_RING as i32;
+                    let mut pxq = bs.xq.ptr;
+                    let mut pxs = bs.xs.ptr;
+                    let mut kb = self.kv_bf16 as i32;
+                    let mut ic = self.is_causal as i32;
+                    let mut sm = bs.d_slot_metas.ptr;
+                    let mut a = args![pq, kr, vr, rlo, rss, cap, pxq, pxs, kb, ic, sm];
+                    self.launch(
+                        stream,
+                        self.fns.attn_q8_batch,
+                        (16, Q4_DF2_BLOCK as u32, c as u32),
+                        256,
+                        &mut a,
+                    )?;
+                }
+                gemm_batch_w(stream, &l.wo, SK_WO, bs.skp.ptr)?;
+                {
+                    let (mut pz, mut ns, mut pd, mut nd, mut cc, mut pb, mut px) = (
+                        bs.skp.ptr,
+                        SK_WO as i32,
+                        bs.dynp.ptr,
+                        SK_CONV as i32,
+                        c_i32,
+                        l.base_a.ptr,
+                        bs.x.ptr,
+                    );
+                    let mut a = args![pz, ns, pd, nd, cc, pb, px];
+                    self.launch(
+                        stream,
+                        self.fns.conv2_post_batch,
+                        (8, Q4_DF2_BLOCK as u32, c as u32),
+                        256,
+                        &mut a,
+                    )?;
+                }
+
+                // MLP norm + conv_f + gu + silu + down
+                {
+                    let (mut px, mut pw, mut pxn, mut pxq, mut pxs) =
+                        (bs.x.ptr, l.post_norm.ptr, bs.xn.ptr, bs.xq.ptr, bs.xs.ptr);
+                    let mut a = args![px, pw, pxn, pxq, pxs];
+                    self.launch(
+                        stream,
+                        self.fns.norm_quant8,
+                        ((32 * c) as u32, 1, 1),
+                        256,
+                        &mut a,
+                    )?;
+                    gemm_batch(
+                        stream,
+                        Q8View::of(&l.conv_f, Q4_DF2_DYN),
+                        SK_CONV,
+                        bs.dynp.ptr,
+                    )?;
+                }
+                {
+                    let (mut pz, mut pd, mut nd, mut cc, mut pb, mut pq, mut ps) = (
+                        bs.xn.ptr,
+                        bs.dynp.ptr,
+                        SK_CONV as i32,
+                        c_i32,
+                        l.base_f.ptr,
+                        bs.xq.ptr,
+                        bs.xs.ptr,
+                    );
+                    let mut a = args![pz, pd, nd, cc, pb, pq, ps];
+                    self.launch(
+                        stream,
+                        self.fns.conv2_quant_batch,
+                        (32, c as u32, 1),
+                        256,
+                        &mut a,
+                    )?;
+                }
+                gemm_batch_w(stream, &l.gu, SK_GU, bs.skp.ptr)?;
+                {
+                    let (mut pg, mut ns, mut ff, mut cc, mut pq, mut ps) = (
+                        bs.skp.ptr,
+                        SK_GU as i32,
+                        Q4_DF2_FF as i32,
+                        c_i32,
+                        bs.xq.ptr,
+                        bs.xs.ptr,
+                    );
+                    let mut a = args![pg, ns, ff, cc, pq, ps];
+                    self.launch(
+                        stream,
+                        self.fns.silu_quant_batch,
+                        ((Q4_DF2_BLOCK * Q4_DF2_FF / 512) as u32, c as u32, 1),
+                        256,
+                        &mut a,
+                    )?;
+                }
+                gemm_batch_w(stream, &l.down, SK_DOWN, bs.skp.ptr)?;
+                {
+                    let (mut pz, mut ns, mut pd, mut nd, mut cc, mut pb, mut px) = (
+                        bs.skp.ptr,
+                        SK_DOWN as i32,
+                        bs.dynp.ptr,
+                        SK_CONV as i32,
+                        c_i32,
+                        l.base_f.ptr,
+                        bs.x.ptr,
+                    );
+                    let mut a = args![pz, ns, pd, nd, cc, pb, px];
+                    self.launch(
+                        stream,
+                        self.fns.conv2_post_batch,
+                        (8, Q4_DF2_BLOCK as u32, c as u32),
+                        256,
+                        &mut a,
+                    )?;
+                }
+            }
+
+            // 2. Pack [C, n] draft positions (1..=n per slot) + compute `sel_h` for all `C * 8` rows
+            {
+                let (mut px, mut pw, mut pxq, mut pxs, mut pxn, mut nn) = (
+                    bs.x.ptr,
+                    self.norm.ptr,
+                    bs.xq.ptr,
+                    bs.xs.ptr,
+                    bs.xn.ptr,
+                    n as i32,
+                );
+                let mut a = args![px, pw, pxq, pxs, pxn, nn];
+                self.launch(
+                    stream,
+                    self.fns.pack_draft_norm,
+                    (n as u32, c as u32, 1),
+                    256,
+                    &mut a,
+                )?;
+            }
+            // `sel_h` expects `xq/xs` for rows `0..n` of each slot; reuse `bs.xq` (`C * n` rows!)
+            // Wait: `q4_df2_gemm_sk_batch` indexes `c*8` rows, so run `norm_quant8` on `bs.x` into `bs.xq` AFTER `pack_draft_norm` (`bs.xn` holds FP32 for CertHead!)
+            {
+                let (mut px, mut pw, mut pxn_unused, mut pxq, mut pxs) = (
+                    bs.x.ptr,
+                    self.norm.ptr,
+                    bs.skp.ptr, // scratch (unused)
+                    bs.xq.ptr,
+                    bs.xs.ptr,
+                );
+                let mut a = args![px, pw, pxn_unused, pxq, pxs];
+                self.launch(
+                    stream,
+                    self.fns.norm_quant8,
+                    ((32 * c) as u32, 1, 1),
+                    256,
+                    &mut a,
+                )?;
+                gemm_batch(
+                    stream,
+                    Q8View::of(&self.sel_h, Q4_DF2_RANK),
+                    SK_SEL,
+                    bs.g.ptr,
+                )?;
+            }
+
+            // 3. Shared `CertHead` proxy shortlist scan over all `C * n` rows (chunked by 16) + top16_part/merge
+            let total_n = c * n;
+            let n_chunks = 16usize;
+            for r0 in (0..total_n).step_by(16) {
+                let sub = (total_n - r0).min(16);
+                cert_head.enqueue_proxy_logits_shortlist(
+                    &self.ctx,
+                    stream,
+                    self.pdl,
+                    bs.xn.ptr + (r0 * Q4_DF2_D * 4) as u64,
+                    sub,
+                    -1,
+                )?;
+                let mut pl = cert_head.d_hat_d_ptr();
+                let mut v: i32 = -100_352;
+                let mut cap = Q4_DF2_SOFTCAP;
+                let mut pp = bs.part.ptr + (r0 * Q4_DF2_CHUNKS * 34 * 4) as u64;
+                let mut pvids: CUdeviceptr = 0;
+                let mut a = args![pl, v, cap, pp, pvids];
+                self.launch(
+                    stream,
+                    self.fns.top16_part,
+                    (sub as u32, n_chunks as u32, 1),
+                    256,
+                    &mut a,
+                )?;
+                let mut pc = bs.cand.ptr + (r0 * 32 * 4) as u64;
+                let mut pt = bs.tail.ptr + (r0 * 2 * 4) as u64;
+                let mut nc = n_chunks as i32;
+                let mut am = args![pp, pc, pt, nc];
+                self.launch(
+                    stream,
+                    self.fns.top16_merge,
+                    (sub as u32, 1, 1),
+                    32,
+                    &mut am,
+                )?;
+            }
+
+            // 4. Per-slot candidate selection (`C` tiny 1-CTA launches -> writes directly to `pinned_out[sl]`)
+            let gss = (c * Q4_DF2_BLOCK * Q4_DF2_RANK) as i32;
+            for (si, &sl) in slots.iter().enumerate() {
+                let slot_off = (sl * 2048) as u64;
+                let mut an = anchors[si] as i32;
+                let mut pc = bs.cand.ptr + (si * n * 32 * 4) as u64;
+                let mut pt = bs.tail.ptr + (si * n * 2 * 4) as u64;
+                let mut pg = bs.g.ptr + ((si * Q4_DF2_BLOCK + 1) * Q4_DF2_RANK * 4) as u64;
+                let mut gs = SK_SEL as i32;
+                let mut gss_i = gss;
+                let mut pp = self.pred.ptr;
+                let mut ps = self.succ.ptr;
+                let mut nn = n as i32;
+                let mut cap = Q4_DF2_SOFTCAP;
+                let mut pi = self.pinned_out.dev_ptr + slot_off;
+                let mut pcf = self.pinned_out.dev_ptr + slot_off + 32;
+                let mut psm = self.pinned_out.dev_ptr + slot_off + 64;
+                let mut a = args![an, pc, pt, pg, gs, gss_i, pp, ps, nn, cap, pi, pcf, psm];
+                self.launch(stream, self.fns.select, (1, 1, 1), 512, &mut a)?;
+            }
+            Ok(())
+        };
+        if can_graph_b && bs.graphs.len() < 16 {
+            let ctx_clone = Arc::clone(&self.ctx);
+            let cap_res = CapturedGraphExec::capture(&ctx_clone, run_draft_body);
+            match cap_res {
+                Ok(g) => {
+                    g.replay()?;
+                    self.batch_scr.as_mut().unwrap().graphs.insert(gkey, g);
+                }
+                Err(_) => {
+                    run_draft_body(stream)?;
+                    self.graph_failed = true;
+                }
+            }
+        } else {
+            run_draft_body(stream)?;
+        }
+        self.mask_ready = true;
+
+        // 5. 1 SINGLE GPU sync + read all `C` slots' drafted tokens!
+        self.ctx.sync_stream(stream)?;
+        let mut results = Vec::with_capacity(c);
+        for &sl in slots {
+            self.select_seq(sl)?;
+            let (toks, _, _, _) = self.read_draft_out_after_sync(n);
+            results.push(toks);
+        }
+        self.select_seq(0)?;
+        Ok(results)
     }
 }

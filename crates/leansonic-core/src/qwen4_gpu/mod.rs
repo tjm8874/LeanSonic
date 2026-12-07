@@ -31,6 +31,7 @@ mod gdn_qsa;
 #[path = "../qwen4_mtp.rs"]
 mod mtp;
 mod multiseq;
+mod multiseq_verify;
 mod prefill;
 mod spilled;
 #[cfg(test)]
@@ -281,6 +282,15 @@ struct Q4Kernels {
     pf_gdn_wy_prep_vconv_chunk64: CUfunction,
     pf_gdn_wy_scan_128cta_chunk64: CUfunction,
     pf_gdn_out_norm_vec: CUfunction,
+    // Phase 13 (Issue #531): Multi-Slot Wide-Batch Speculative Verify & Commit (`C=2..32, B<=256`)
+    ms_ple_gate_conv_verify: CUfunction,
+    ms_ple_gate_conv_commit: CUfunction,
+    ms_gdn_conv_norm_verify: CUfunction,
+    ms_gdn_verify_8col: CUfunction,
+    ms_gdn_conv_commit_all: CUfunction,
+    ms_gdn_ssm_commit_all: CUfunction,
+    ms_qsa_norm_rope_kv_write_m: CUfunction,
+    ms_qsa_attn_decode_m: CUfunction,
 }
 
 unsafe impl Send for Q4Kernels {}
@@ -527,6 +537,14 @@ impl Q4Kernels {
             },
             pf_gdn_wy_scan_128cta_chunk64: load("q4_pf_gdn_wy_scan_128cta_chunk64")?,
             pf_gdn_out_norm_vec: load("q4_pf_gdn_out_norm_vec")?,
+            ms_ple_gate_conv_verify: load("q4_ms_ple_gate_conv_verify")?,
+            ms_ple_gate_conv_commit: load("q4_ms_ple_gate_conv_commit")?,
+            ms_gdn_conv_norm_verify: load("q4_ms_gdn_conv_norm_verify")?,
+            ms_gdn_verify_8col: load("q4_ms_gdn_verify_8col")?,
+            ms_gdn_conv_commit_all: load("q4_ms_gdn_conv_commit_all")?,
+            ms_gdn_ssm_commit_all: load("q4_ms_gdn_ssm_commit_all")?,
+            ms_qsa_norm_rope_kv_write_m: load("q4_ms_qsa_norm_rope_kv_write_m")?,
+            ms_qsa_attn_decode_m: load("q4_ms_qsa_attn_decode_m")?,
         })
     }
 }
@@ -850,6 +868,25 @@ struct Q4MsDecodeScratch {
 unsafe impl Send for Q4MsDecodeScratch {}
 unsafe impl Sync for Q4MsDecodeScratch {}
 
+/// Lazily allocated scratch for Multi-Slot (`C = 2..=32`, `B = C * M <= 256`) `0-ULP`
+/// speculative verification & 1-launch batched GDN/PLE commit (Issue `#531`).
+struct Q4MsVerifySnap {
+    max_b: usize,               // 256
+    gdn_qkv_raw: DeviceBuf,     // [30, max_b, 8192] F32
+    gdn_kv_norm: DeviceBuf,     // [30, max_b, 6144] F32
+    gdn_a: DeviceBuf,           // [30, max_b, 32] F32
+    gdn_b: DeviceBuf,           // [30, max_b, 32] F32
+    d_gdn_meta_u64: DeviceBuf,  // [60] u64: [0..30]=a_log ptrs, [30..60]=dt_bias ptrs
+    h_slot_meta: PinnedHostBuf, // [64] i32: [0..32]=slot_pos0, [32..64]=commit_keeps
+    d_slot_pos0: DeviceBuf,     // [32] i32
+    d_commit_keeps: DeviceBuf,  // [32] i32
+    verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraphExec>,
+    graph_failed: bool,
+}
+
+unsafe impl Send for Q4MsVerifySnap {}
+unsafe impl Sync for Q4MsVerifySnap {}
+
 /// Per-slot mutable recurrent + KV state for Multi-Slot `C = 1..=32` concurrent decoding.
 /// Slot 0 lives in the engine's primary layer buffers; slots `1..C` live in `extra_slots`.
 struct Q4SlotState {
@@ -954,6 +991,7 @@ pub struct Qwen4GpuEngine {
     d_logits_c4: Option<DeviceBuf>,
     d_argmax_c4: Option<DeviceBuf>,
     ms_decode_scratch: Option<Q4MsDecodeScratch>,
+    ms_verify_snap: Option<Q4MsVerifySnap>,
     model_dir: std::path::PathBuf,
     mtp: Option<mtp::Q4MtpDrafter>,
     dflash2: Option<crate::qwen4_dflash2::Qwen4DFlash2Drafter>,
@@ -2009,6 +2047,42 @@ impl Qwen4GpuEngine {
             (&mut fmt as *mut i32).cast(),
             (&mut po as *mut i32).cast(),
         ];
+        if b >= 96
+            && fmt != 3
+            && xq_pre != 0
+            && post_op == 0
+            && (rows & 63) == 0
+            && (cols & 127) == 0
+        {
+            let mut yf = y;
+            let mut yb_null: CUdeviceptr = 0;
+            let mut mv = b;
+            let mut nv = rows;
+            let mut kv = cols;
+            let mut fv = fmt;
+            let mut po_i = post_op;
+            let mut tc_args: [*mut c_void; 12] = [
+                (&mut wm as *mut CUdeviceptr).cast(),
+                (&mut wa as *mut CUdeviceptr).cast(),
+                (&mut ws as *mut CUdeviceptr).cast(),
+                (&mut xq as *mut CUdeviceptr).cast(),
+                (&mut xs as *mut CUdeviceptr).cast(),
+                (&mut yf as *mut CUdeviceptr).cast(),
+                (&mut yb_null as *mut CUdeviceptr).cast(),
+                (&mut mv as *mut i32).cast(),
+                (&mut nv as *mut i32).cast(),
+                (&mut kv as *mut i32).cast(),
+                (&mut fv as *mut i32).cast(),
+                (&mut po_i as *mut i32).cast(),
+            ];
+            return self.launch(
+                self.fns.pf_bq_gemm_tc_64x128,
+                (rows as u32) / 64,
+                (b as u32).div_ceil(128),
+                256,
+                &mut tc_args,
+            );
+        }
         if (b >= 6 || (b >= 2 && (cols >= 4096 || rows >= 2048)))
             && fmt != 3
             && xq_pre != 0
@@ -2147,6 +2221,22 @@ impl Qwen4GpuEngine {
                 256,
                 &mut args,
             );
+        }
+        if b >= 96
+            && fmt != 3
+            && xq_pre != 0
+            && ((r0 | r1 | r2 | r3) & 63) == 0
+            && (cols & 127) == 0
+        {
+            self.gemv_bq_launch(t0.0, x_f32, xq_pre, xsc_pre, t0.1, t0.2, cols, b, 0)?;
+            self.gemv_bq_launch(t1.0, x_f32, xq_pre, xsc_pre, t1.1, t1.2, cols, b, 0)?;
+            if let Some((bq2, y2p, r2v)) = t2 {
+                self.gemv_bq_launch(bq2, x_f32, xq_pre, xsc_pre, y2p, r2v, cols, b, 0)?;
+            }
+            if let Some((bq3, y3p, r3v)) = t3 {
+                self.gemv_bq_launch(bq3, x_f32, xq_pre, xsc_pre, y3p, r3v, cols, b, 0)?;
+            }
+            return Ok(());
         }
         if b >= 6 && fmt != 3 && xq_pre != 0 && ((r0 | r1 | r2 | r3) & 31) == 0 && (cols & 127) == 0
         {

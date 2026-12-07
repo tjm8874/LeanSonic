@@ -264,6 +264,70 @@ fn run_qwen4(
                     if active.is_empty() {
                         break;
                     }
+                    // Issue #531: Multi-Slot Wide-Batch DFlash 2 Speculative Decode (`C = 2..=32`, `B <= 256`, `0-ULP`)
+                    if has_df2 && active.len() >= 2 {
+                        let min_rem = active
+                            .iter()
+                            .map(|&s| gen - batched[s].len())
+                            .min()
+                            .unwrap_or(1);
+                        let cap_k = max_draft
+                            .min(min_rem.saturating_sub(1))
+                            .min((256 / active.len()).saturating_sub(1));
+                        let batch_k = if use_curvek && cap_k >= 1 {
+                            let raw_k = active
+                                .iter()
+                                .map(|&s| curvek.recommend_slot_k(s, cap_k))
+                                .min()
+                                .unwrap_or(cap_k);
+                            if raw_k >= 5 && cap_k >= 7 {
+                                7
+                            } else if raw_k >= 2 && cap_k >= 4 {
+                                4
+                            } else if raw_k >= 2 {
+                                cap_k
+                            } else {
+                                0
+                            }
+                        } else {
+                            cap_k
+                        };
+                        if batch_k >= 1 && eng.can_verify_batch_slots(&active, 1 + batch_k) {
+                            let active_toks: Vec<u32> = active.iter().map(|&s| cur[s]).collect();
+                            let ts = Instant::now();
+                            let batch_res =
+                                eng.spec_decode_batch_slots(&active, &active_toks, batch_k)?;
+                            let b_ms = ts.elapsed().as_secs_f64() * 1e3;
+                            let mut obs: Vec<(usize, usize, usize)> =
+                                Vec::with_capacity(active.len());
+                            for (&s, (emitted, d, a)) in active.iter().zip(batch_res) {
+                                drafted += d;
+                                accepted += a;
+                                if d > 0 {
+                                    neural_steps += 1;
+                                    obs.push((s, d, a.min(d)));
+                                }
+                                hists[s].push(cur[s]);
+                                for (ei, &et) in emitted.iter().enumerate() {
+                                    if batched[s].len() < gen {
+                                        batched[s].push(et);
+                                        if ei + 1 < emitted.len() && batched[s].len() < gen {
+                                            hists[s].push(et);
+                                        }
+                                    }
+                                }
+                                cur[s] = *batched[s].last().unwrap();
+                            }
+                            if use_curvek && !obs.is_empty() {
+                                curvek.observe_batch_step(
+                                    &obs,
+                                    batch_k,
+                                    b_ms / (active.len() as f64),
+                                );
+                            }
+                            continue;
+                        }
+                    }
                     let mut zero_slots = Vec::new();
                     let mut zero_toks = Vec::new();
                     let mut spec_slots = Vec::new();
@@ -611,6 +675,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut use_replay_ssm = false;
     let mut cycles = 1usize;
     let mut workload_mode: Option<String> = None;
+    let mut same_prompt = false;
     let mut ctx_override: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
@@ -670,6 +735,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
                 continue;
             }
+            "--same-prompt" => {
+                same_prompt = true;
+                i += 1;
+                continue;
+            }
             other => return Err(format!("unknown argument `{other}`")),
         }
         i += 2;
@@ -682,13 +752,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         encode_builtin_prompts(dir_path, is_q4, seqs, wm)?
     } else {
         let base = crate::parse_bench_tokens(&tokens.ok_or("missing --tokens or --mixed")?)?;
-        if base.len() < 3 * seqs + 8 {
-            return Err("prompt too short for the requested number of sequences".into());
+        if same_prompt {
+            vec![base; seqs]
+        } else {
+            if base.len() < 3 * seqs + 8 {
+                return Err("prompt too short for the requested number of sequences".into());
+            }
+            // Sequence `s` drops its last `3 * s` prompt tokens so the sequences differ.
+            (0..seqs)
+                .map(|s| base[..base.len() - 3 * s].to_vec())
+                .collect()
         }
-        // Sequence `s` drops its last `3 * s` prompt tokens so the sequences differ.
-        (0..seqs)
-            .map(|s| base[..base.len() - 3 * s].to_vec())
-            .collect()
     };
     let max_prompt_len = prompts.iter().map(|p| p.len()).max().unwrap_or(64);
     let max_ctx = ctx_override

@@ -123,6 +123,15 @@ impl Qwen4GpuEngine {
         if !(1..=32).contains(&n_slots) {
             return Err(format!("Qwen4 init_slots supports 1..=32, got {n_slots}"));
         }
+        if n_slots >= 2
+            && self
+                .ctx
+                .compute_capability()
+                .is_some_and(|(maj, _)| maj == 12)
+            && std::env::var("LEANSONIC_Q4_TC_MOE").ok().as_deref() != Some("0")
+        {
+            self.use_mxf4_moe_decode = true;
+        }
         let need_extra = n_slots - 1;
         while self.extra_slots.len() < need_extra {
             let mut gdn_conv = Vec::with_capacity(30);
@@ -200,7 +209,7 @@ impl Qwen4GpuEngine {
             {
                 self.d_logits_c4 = Some(DeviceBuf::alloc_zeroed(&self.ctx, need_logits_bytes)?);
             }
-            let need_argmax_bytes = 32 * 4;
+            let need_argmax_bytes = 256 * 4;
             if self
                 .d_argmax_c4
                 .as_ref()
