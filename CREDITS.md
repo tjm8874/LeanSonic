@@ -95,6 +95,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     Speculative Decoding" — Issue `#533`)**: clean-room conceptual inspiration for prefix-conditioned
     survival probability tree pruning unified with `CurveKCostModel` and discrete pre-captured CUDA
     Graph bucket constraints; zero external code copied.
+  - **Bevy (`arXiv:2611.04794`, Yu et al., "Accelerating Offloading-Based MoE Inference by
+    Interleaving Concurrent Requests" — Issue `#534`)**: clean-room conceptual inspiration for
+    layer-wise ready-first runahead wave scheduling and per-layer VRAM expert caching overlapped
+    with asynchronous PCIe `h2d_stream` bulk DMA on 16 GB Spill tiers; zero external code copied.
 
 ## Frankengine
 

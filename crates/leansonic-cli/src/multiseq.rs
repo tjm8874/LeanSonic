@@ -143,12 +143,16 @@ fn run_qwen4(
     mtp_only: bool,
     tool_choice_grammar: bool,
     cycles: usize,
+    no_bevy: bool,
 ) -> Result<(), String> {
     if !(1..=32).contains(&seqs) {
         return Err(format!("Qwen4 multiseq supports C in 1..=32, got {seqs}"));
     }
     let mut eng = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
     eng.init_slots(seqs)?;
+    if no_bevy {
+        eng.bevy_enabled = false;
+    }
     let has_df2 = if spec > 0 && !mtp_only {
         eng.load_dflash2(None)?
     } else {
@@ -427,8 +431,22 @@ fn run_qwen4(
                     "[Qwen4 Spec K={spec} C={seqs} df2={has_df2} mtp={has_mtp} grammar_masked={masked_vocab_count} curvek={use_curvek}] decode: {total_dec_toks} tok in {dec_ms:.1} ms ({agg_tps:.1} tok/s total, {per_slot_tps:.1} tok/s/slot) | accepted {accepted}/{drafted} ({acc_pct:.1}%), neural_steps={neural_steps}, suffix_steps={suf_steps}{ck_str}"
                 );
             } else {
+                let bevy_str = eng
+                    .bevy_stats()
+                    .filter(|bs| bs.layer_calls > 0)
+                    .map(|bs| {
+                        let tot = (bs.cache_hits + bs.cache_misses).max(1) as f64;
+                        let hit_pct = 100.0 * (bs.cache_hits as f64) / tot;
+                        let sched_us = (bs.sched_ns as f64) / (bs.layer_calls as f64) / 1000.0;
+                        let h2d_gb = (bs.h2d_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                        format!(
+                            " | bevy[hit={hit_pct:.1}% ready_waves={}/{} sched={sched_us:.1}us/L h2d={h2d_gb:.2}GiB]",
+                            bs.ready_waves, bs.total_waves
+                        )
+                    })
+                    .unwrap_or_default();
                 println!(
-                    "[Qwen4 Multi-Slot C={seqs} grammar_masked={masked_vocab_count}] batched decode: {total_dec_toks} tok in {dec_ms:.1} ms ({agg_tps:.1} tok/s total, {per_slot_tps:.1} tok/s/slot)"
+                    "[Qwen4 Multi-Slot C={seqs} grammar_masked={masked_vocab_count}] batched decode: {total_dec_toks} tok in {dec_ms:.1} ms ({agg_tps:.1} tok/s total, {per_slot_tps:.1} tok/s/slot){bevy_str}"
                 );
             }
         }
@@ -663,6 +681,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut dir = None;
     let mut tokens = None;
     let mut seqs = 4usize;
+    let mut no_bevy = false;
     let mut gen = 32usize;
     let mut round_rows = 8usize;
     let mut check = true;
@@ -740,6 +759,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
                 continue;
             }
+            "--no-bevy" => {
+                no_bevy = true;
+                i += 1;
+                continue;
+            }
             other => return Err(format!("unknown argument `{other}`")),
         }
         i += 2;
@@ -786,6 +810,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             mtp_only,
             tool_choice_grammar,
             cycles,
+            no_bevy,
         );
     }
     if is_q38 {
