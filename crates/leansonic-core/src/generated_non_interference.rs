@@ -374,6 +374,16 @@ pub const KERNEL_FAMILY_CATALOG: &[KernelFamilySpec] = &[
         min_bench_cmd: "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 2048 --spec 0",
     },
     KernelFamilySpec {
+        prefix_pattern: "q4_loop_",
+        component: ComponentId::Qwen4Kernels,
+        stage: "GlueStage::LoopSchedule (Looped-Qwen4 T=2/3 HCWorkspaceEntry & HCCrossPassMixers)",
+        cuda_unit: "kernels/include/qwen4/07_loop_adapter.cuh",
+        rust_callers: "crates/leansonic-core/src/qwen4_loop.rs + qwen4_gpu/{prefill.rs, decode.rs}",
+        lean_theorems: &["spec/LeanSonic/Proofs/Qwen4LoopedAdapter.lean (q4_t3_state_slot_injective, q4_t1_bypass_identity, q4_loop_t3_vram_admission_three_backends)"],
+        min_test_cmd: "cargo test -p leansonic-core qwen4_loop",
+        min_bench_cmd: "./target/release/leansonic bench --weights <QWEN4_DIR> --loop <LOOP_DIR> --loops 3 --tokens synth:1024 --gen 128 --spec 0",
+    },
+    KernelFamilySpec {
         prefix_pattern: "q4_",
         component: ComponentId::Qwen4Kernels,
         stage: "Qwen4::Decode & SpecVerify::Dense_GEMV (BF16 / Q8 B=1, C=4, B<=16 & Shared SwiGLU)",

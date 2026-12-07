@@ -109,7 +109,7 @@ pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
         name: "LoopedAdapter",
         effect_class: FeatureEffectClass::ZeroUlpWhenDisabled,
         config_keys: &["model.loop_adapter", "model.loop_passes"],
-        description: "Qwen3.8 modular Looped Adapter (loop_passes=1 is 0-ULP bypass; =2 refines reasoning)",
+        description: "Qwen3.8 / Qwen4 Looped Adapter (1 = 0-ULP bypass; 2/3 refines reasoning)",
     },
     FeatureContractMeta {
         name: "MemTSidecar",

@@ -51,6 +51,7 @@ pub mod qwen38_pack;
 pub mod qwen38_suffix_drafter;
 pub mod qwen4_dflash2;
 pub mod qwen4_gpu;
+pub mod qwen4_loop;
 pub mod qwen_bpe;
 pub mod safetensors;
 pub mod serving;

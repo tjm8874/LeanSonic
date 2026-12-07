@@ -547,4 +547,32 @@ theorem qwen4_v252_mtp_spec_and_8col_gdn_bounds :
     checkQwen4_V252_MtpAndGdn8Col = true := by
   decide
 
+-- ============================================================================
+-- `Looped-Qwen4-35B-A3B` (`T ∈ {1, 2, 3}`) Loop-State VRAM Budget (`#522`, v2.11.0)
+-- ============================================================================
+
+/-- `Looped-Qwen4-35B-A3B` footprint constructor accounting for `extraPasses = passes - 1`
+    disjoint middle-16-layer (`L12..27` = `12` GDN + `4` QSA) state pools plus the `~24 MiB`
+    BF16/FP32 `HCWorkspaceEntry + 4 × HCCrossPassMixers` sidecar:
+    - Adapter weights: `24 MiB` (when `extraPasses ≥ 1`, `0 MiB` at `extraPasses = 0`)
+    - Extra GDN recurrent (`[32, 128, 128]` F32 = `2 MiB/layer`) + Conv (`64 KiB/layer`) state:
+      `12 × 2.0625 MiB ≈ 25 MiB` per extra pass (context-length independent!)
+    - Extra QSA KV + Sparse Indexer state (`4` QSA layers `[15, 19, 23, 27]` per extra pass):
+      `+8 KiB/tok` FP16 KV (`4 × 2 KiB`) and `+4 KiB/tok` INT8 KV (`4 × 1 KiB`) per extra pass. -/
+def qwen4_35b_a3b_looped_footprint
+    (fixedDenseMiB unembedMiB bytesPerExpertLayer reserveMiB extraPasses : Nat) : ModelFootprint :=
+  let mib := 1024 * 1024
+  let adapterMiB := if extraPasses == 0 then 0 else 24 + 25 * extraPasses
+  { fixedWeightsBytes   := (fixedDenseMiB + adapterMiB) * mib
+    expertLayers        := 40
+    bytesPerExpertLayer := bytesPerExpertLayer
+    unembedBytes        := unembedMiB * mib
+    certHeadProxyBytes  := 0
+    kvBytesPerTokenFp16 := (20 + 8 * extraPasses) * 1024
+    kvBytesPerTokenInt8 := (10 + 4 * extraPasses) * 1024
+    basinKvBytesPerSeq  := 0
+    peakScratchBytes    := 128 * mib
+    reserveBytes        := reserveMiB * mib
+    isFlist             := true }
+
 end LeanSonic.Proofs.VramAdmission

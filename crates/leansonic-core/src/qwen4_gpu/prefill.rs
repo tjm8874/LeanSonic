@@ -437,7 +437,22 @@ impl Qwen4GpuEngine {
             }
         }
 
-        let max_b = self.pf_scratch.as_ref().unwrap().max_b;
+        let loop_on = self.loop_active();
+        let active_passes = self.active_loop_passes();
+        let max_b = {
+            let base_b = self.pf_scratch.as_ref().unwrap().max_b;
+            if loop_on {
+                base_b.min(crate::qwen4_loop::Q4_LOOP_PF_CHUNK_CAP)
+            } else {
+                base_b
+            }
+        };
+        if loop_on {
+            let ctx_arc = Arc::clone(&self.ctx);
+            if let Some(ad) = &mut self.loop_adapter {
+                ad.ensure_prefill_scratch(&ctx_arc, max_b)?;
+            }
+        }
         let chunks: Vec<&[u32]> = tokens.chunks(max_b).collect();
         let total_chunks = chunks.len();
         let tail_start = tokens
@@ -838,8 +853,35 @@ impl Qwen4GpuEngine {
 
             let mut has_prev_branch = false;
             let mut prev_moe_fused = false;
+            let schedule =
+                crate::qwen4_loop::build_q4_loop_schedule(if loop_on { active_passes } else { 1 });
+            let (lp_anchor, lp_m_prev, lp_cat, lp_s_hat, lp_rms_a, lp_u, lp_mid128) = if loop_on {
+                let ps = self
+                    .loop_adapter
+                    .as_ref()
+                    .and_then(|a| a.prefill_scratch.as_ref())
+                    .ok_or("missing loop prefill_scratch")?;
+                (
+                    ps.anchor.ptr,
+                    ps.m_prev.ptr,
+                    ps.cat.ptr,
+                    ps.s_hat.ptr,
+                    ps.rms_a.ptr,
+                    ps.u.ptr,
+                    ps.mid128.ptr,
+                )
+            } else {
+                (0, 0, 0, 0, 0, 0, 0)
+            };
 
-            for l in 0..Q4_LAYERS {
+            for step in &schedule {
+                let l = step.physical_layer;
+                let p = step.pass_idx;
+                if loop_on && p >= 1 && l == crate::qwen4_loop::Q4_LOOP_CORE_START {
+                    self.run_q4_loop_entry(
+                        p, pf_hc, lp_anchor, lp_m_prev, lp_cat, lp_s_hat, lp_rms_a, lp_mid128, b,
+                    )?;
+                }
                 {
                     let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_Attn", l);
                     let (br_ptr, md_ptr, so_ptr, sg_ptr) = if prev_moe_fused {
@@ -858,10 +900,12 @@ impl Qwen4GpuEngine {
                         sg_ptr,
                         ij_ptr,
                     )?;
-                    if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
-                        df2.maybe_record_layer_tap(
-                            l, false, pf_hc, pf_hc_norm, pf_x, src_r0, cap_rows,
-                        )?;
+                    if p == 0 {
+                        if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
+                            df2.maybe_record_layer_tap(
+                                l, false, pf_hc, pf_hc_norm, pf_x, src_r0, cap_rows,
+                            )?;
+                        }
                     }
                 }
 
@@ -944,6 +988,7 @@ impl Qwen4GpuEngine {
 
                 self.prefill_attn_layer_chunk(
                     l,
+                    p,
                     b,
                     b_i32,
                     start_pos,
@@ -967,10 +1012,12 @@ impl Qwen4GpuEngine {
                 {
                     let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_MLP", l);
                     run_pf_hc(&self.layers[l].mlp_hc, pf_branch, 0, 0, 0, pf_hc_inj)?;
-                    if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
-                        df2.maybe_record_layer_tap(
-                            l, true, pf_hc, pf_hc_norm, pf_x, src_r0, cap_rows,
-                        )?;
+                    if p == 0 {
+                        if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
+                            df2.maybe_record_layer_tap(
+                                l, true, pf_hc, pf_hc_norm, pf_x, src_r0, cap_rows,
+                            )?;
+                        }
                     }
                 }
 
@@ -1689,6 +1736,74 @@ impl Qwen4GpuEngine {
                     }
                 }
                 has_prev_branch = true;
+                if loop_on {
+                    let md_bf16_flag = if prev_moe_fused
+                        && self.use_mxf4_moe_prefill
+                        && matches!(self.layers[0].moe, MoeWeightsGpu::Nvfp4 { .. })
+                    {
+                        0x100i32
+                    } else {
+                        0i32
+                    };
+                    let (f_br, f_md, f_so, f_sg) = if prev_moe_fused {
+                        (0, pf_moe_down_out, pf_sh_out, pf_sh_gate)
+                    } else {
+                        (pf_branch, 0, 0, 0)
+                    };
+                    if p == 0 && l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_START {
+                        self.run_q4_loop_fold_branch(
+                            pf_hc,
+                            f_br,
+                            f_md,
+                            f_so,
+                            f_sg,
+                            pf_hc_inj,
+                            md_bf16_flag,
+                            lp_anchor,
+                            b,
+                        )?;
+                        has_prev_branch = false;
+                        prev_moe_fused = false;
+                    } else if p == 0 && l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_END {
+                        self.run_q4_loop_fold_branch(
+                            pf_hc,
+                            f_br,
+                            f_md,
+                            f_so,
+                            f_sg,
+                            pf_hc_inj,
+                            md_bf16_flag,
+                            lp_m_prev,
+                            b,
+                        )?;
+                        has_prev_branch = false;
+                        prev_moe_fused = false;
+                    } else if p >= 1 {
+                        if let Some(mix_slot) = crate::qwen4_loop::q4_mixer_slot_index(l) {
+                            self.run_q4_loop_fold_branch(
+                                pf_hc,
+                                f_br,
+                                f_md,
+                                f_so,
+                                f_sg,
+                                pf_hc_inj,
+                                md_bf16_flag,
+                                0,
+                                b,
+                            )?;
+                            let copy_dst = if l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_END {
+                                lp_m_prev
+                            } else {
+                                0
+                            };
+                            self.run_q4_loop_mixer(
+                                p, mix_slot, pf_hc, lp_m_prev, lp_u, lp_mid128, copy_dst, b,
+                            )?;
+                            has_prev_branch = false;
+                            prev_moe_fused = false;
+                        }
+                    }
+                }
             }
 
             // Final HC norm + mix (folding L39 branch)

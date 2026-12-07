@@ -22,8 +22,31 @@ impl Qwen4GpuEngine {
         }
 
         let mut has_prev_branch = false;
+        let loop_on = self.loop_active();
+        let schedule = crate::qwen4_loop::build_q4_loop_schedule(if loop_on {
+            self.active_loop_passes()
+        } else {
+            1
+        });
 
-        for l in 0..Q4_LAYERS {
+        for step in &schedule {
+            let l = step.physical_layer;
+            let p = step.pass_idx;
+            if loop_on && p >= 1 && l == crate::qwen4_loop::Q4_LOOP_CORE_START {
+                let ds = &self.loop_adapter.as_ref().unwrap().decode_scratch;
+                self.run_q4_loop_entry(
+                    p,
+                    self.d_hc.ptr,
+                    ds.anchor.ptr,
+                    ds.m_prev.ptr,
+                    ds.cat.ptr,
+                    ds.s_hat.ptr,
+                    ds.rms_a.ptr,
+                    ds.mid128.ptr,
+                    1,
+                )?;
+            }
+
             // Attention HC norm (folding previous layer's MoE branch if l > 0)
             {
                 let _nvtx_hc = crate::nvtx_range!("Qwen4::Decode::L{:02}::HC_Attn", l);
@@ -39,16 +62,18 @@ impl Qwen4GpuEngine {
                 };
                 self.run_hc_norm(&self.layers[l].attn_hc, br_ptr, ij_ptr)?;
                 self.run_hc_mix(&self.layers[l].attn_hc)?;
-                if let Some(df2) = &self.dflash2 {
-                    df2.maybe_record_layer_tap(
-                        l,
-                        false,
-                        self.d_hc.ptr,
-                        self.d_hc_norm.ptr,
-                        self.d_x.ptr,
-                        0,
-                        1,
-                    )?;
+                if p == 0 {
+                    if let Some(df2) = &self.dflash2 {
+                        df2.maybe_record_layer_tap(
+                            l,
+                            false,
+                            self.d_hc.ptr,
+                            self.d_hc_norm.ptr,
+                            self.d_x.ptr,
+                            0,
+                            1,
+                        )?;
+                    }
                 }
             }
 
@@ -96,23 +121,25 @@ impl Qwen4GpuEngine {
                 self.launch(self.fns.ple_gate_conv, 4, 1, 256, &mut args)?;
             }
 
-            self.step_attn_layer_decode(l)?;
+            self.step_attn_layer_decode(l, p)?;
 
             // MLP HC norm (folding attention branch) + mix
             {
                 let _nvtx_hc = crate::nvtx_range!("Qwen4::Decode::L{:02}::HC_MLP", l);
                 self.run_hc_norm(&self.layers[l].mlp_hc, self.d_branch.ptr, self.d_hc_inj.ptr)?;
                 self.run_hc_mix(&self.layers[l].mlp_hc)?;
-                if let Some(df2) = &self.dflash2 {
-                    df2.maybe_record_layer_tap(
-                        l,
-                        true,
-                        self.d_hc.ptr,
-                        self.d_hc_norm.ptr,
-                        self.d_x.ptr,
-                        0,
-                        1,
-                    )?;
+                if p == 0 {
+                    if let Some(df2) = &self.dflash2 {
+                        df2.maybe_record_layer_tap(
+                            l,
+                            true,
+                            self.d_hc.ptr,
+                            self.d_hc_norm.ptr,
+                            self.d_x.ptr,
+                            0,
+                            1,
+                        )?;
+                    }
                 }
             }
 
@@ -547,6 +574,66 @@ impl Qwen4GpuEngine {
                 }
             }
             has_prev_branch = true;
+            if loop_on {
+                let ds = &self.loop_adapter.as_ref().unwrap().decode_scratch;
+                if p == 0 && l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_START {
+                    self.run_q4_loop_fold_branch(
+                        self.d_hc.ptr,
+                        self.d_branch.ptr,
+                        0,
+                        0,
+                        0,
+                        self.d_hc_inj.ptr,
+                        0,
+                        ds.anchor.ptr,
+                        1,
+                    )?;
+                    has_prev_branch = false;
+                } else if p == 0 && l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_END {
+                    self.run_q4_loop_fold_branch(
+                        self.d_hc.ptr,
+                        self.d_branch.ptr,
+                        0,
+                        0,
+                        0,
+                        self.d_hc_inj.ptr,
+                        0,
+                        ds.m_prev.ptr,
+                        1,
+                    )?;
+                    has_prev_branch = false;
+                } else if p >= 1 {
+                    if let Some(mix_slot) = crate::qwen4_loop::q4_mixer_slot_index(l) {
+                        self.run_q4_loop_fold_branch(
+                            self.d_hc.ptr,
+                            self.d_branch.ptr,
+                            0,
+                            0,
+                            0,
+                            self.d_hc_inj.ptr,
+                            0,
+                            0,
+                            1,
+                        )?;
+                        let copy_dst = if l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_END {
+                            ds.m_prev.ptr
+                        } else {
+                            0
+                        };
+                        self.run_q4_loop_mixer(
+                            p,
+                            mix_slot,
+                            self.d_hc.ptr,
+                            ds.m_prev.ptr,
+                            ds.u.ptr,
+                            ds.mid128.ptr,
+                            copy_dst,
+                            1,
+                        )?;
+                        has_prev_branch = false;
+                    }
+                }
+            }
         }
 
         // Final HC fold + mix -> d_x[2048]

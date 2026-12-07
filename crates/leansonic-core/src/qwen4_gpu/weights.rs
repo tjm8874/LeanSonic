@@ -514,6 +514,22 @@ impl Qwen4GpuEngine {
             )?);
         }
 
+        // Load optional Looped-Qwen4 sidecar (`--loop` / `LEANSONIC_LOOP_ADAPTER`) BEFORE VRAM residency solving
+        // so `free_vram` accounts for the ~24 MB BF16/FP32 adapter + Pass-1/2 GDN & QSA KV state pools (`#522`).
+        let loop_adapter = match std::env::var("LEANSONIC_LOOP_ADAPTER") {
+            Ok(lp) if !lp.trim().is_empty() => {
+                let mode = crate::qwen4_loop::Qwen4LoopPassesMode::from_env()?;
+                Some(crate::qwen4_loop::Qwen4LoopAdapterGpu::load(
+                    &ctx,
+                    Path::new(lp.trim()),
+                    mode,
+                    max_ctx,
+                    kv_int8,
+                )?)
+            }
+            _ => None,
+        };
+
         // Solve Lean 4 VramAdmission for the 40 MoE expert layers!
         let (free_vram, total_vram) = ctx.mem_info()?;
         let reserve = 768 * 1024 * 1024;
@@ -878,6 +894,7 @@ impl Qwen4GpuEngine {
             mtp: None,
             dflash2: None,
             verify_snap: None,
+            loop_adapter,
             d_allow_bitset: None,
             allow_bitset_active: false,
             use_mxf4_moe_prefill: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)

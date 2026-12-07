@@ -327,6 +327,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - `ggml-org/llama.cpp` (MIT License, PR `#33743`): `Qwen4` `enable_thinking: false` / `reasoning_effort: "off"` chat-template & server contract mismatch, motivating LeanSonic's `Qwen4GpuServingBackend`, `set_forbid_thinking` CUDA-Graph-safe `<think>` (`248,068`) logit suppression, and HTTP 200 contract tests.
 - **Clean-room implementation:** Implemented independently in `spec/LeanSonic/Proofs/ServingAndPrompt.lean`, `crates/leansonic-core/src/{qwen_bpe.rs,tiktoken.rs,serving/mod.rs,qwen4_gpu.rs,qwen38_engram.rs}`, and `crates/leansonic-cli/src/main.rs` (`0` copied external code, `0` external Rust crates).
 
+## Looped-Qwen4-35B-A3B Open-Channel Pure-Recurrence Adapter (`v2.11.0`, Issue `#522`)
+
+- **Model & architecture reference:**
+  - `sliderforthewin/Looped-Qwen4-35B-A3B` — https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B (**MIT License**)
+- **Ideas & wire format supported:**
+  - Pure-recurrence middle-16-layer looping (`L12..27` = `4 × [3 GDN + 1 QSA]` for `T ∈ {1, 2, 3}` passes while Prelude `L0..11` and Coda `L28..39` execute once), 4-stream `HCWorkspaceEntry` (`s_hat_mode = "rms_match"`, `delta_rms_match = true`, rank `128`) and 4 QSA-boundary `HCCrossPassMixers` (`mixer_layers = [15, 19, 23, 27]`, `mixer_source = "core_exit"`, rank `128`), portable `~24 MB` BF16/FP32 `mlx/default_t{2,3}` (`mlx_serve_looped_qwen4_exp_v1`) & `sushi/default_t{2,3}` sidecar loading without base-weight requantization across `Official FP8`, `NVFP4`, and `FLIST 3.0 bpw`, and disjoint per-pass GDN/Conv/QSA KV state slots (`0..71`).
+- **Clean-room implementation:** Implemented independently in `crates/leansonic-core/src/qwen4_loop.rs`, `kernels/include/qwen4/07_loop_adapter.cuh`, `crates/leansonic-core/src/qwen4_gpu/`, and formally verified in `spec/LeanSonic/Proofs/Qwen4LoopedAdapter.lean` and `spec/LeanSonic/Proofs/VramAdmission.lean` (`0` copied external code, `0` external Rust crates).
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
