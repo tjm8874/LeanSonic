@@ -130,6 +130,7 @@ fn scenario_16gb_display_occupied_multiseq_c16_admitted_within_free_vram() {
         } => panic!(
             "16GB C=16 multiseq should be admitted with partial spill, got rejected: {min_required_bytes} > {free_vram_bytes}"
         ),
+        AdmissionResult::UnsupportedKvMode(mode) => panic!("unexpected unsupported KV mode: {mode:?}"),
     }
 }
 
@@ -157,7 +158,7 @@ fn scenario_16gb_flist_preserves_vram_unembed_and_full_residency() {
             assert_eq!(plan.unembed_tier, UnembedTier::Vram);
             assert!(plan.total_used_bytes <= free_vram);
         }
-        AdmissionResult::Rejected { .. } => {
+        AdmissionResult::Rejected { .. } | AdmissionResult::UnsupportedKvMode(_) => {
             panic!("16GB FLIST 128K BasinKV must be admitted with 24/24 VRAM and VRAM unembed")
         }
     }
@@ -183,7 +184,7 @@ fn scenario_32gb_pro4500_qwen38_flist_admits_split_and_ledger_enforces_bound() {
     };
     let plan = match solve_vram_plan(free_before_experts, &fp, 0, 1, KvMode::DenseFp16) {
         AdmissionResult::Admitted(p) => p,
-        AdmissionResult::Rejected { .. } => {
+        AdmissionResult::Rejected { .. } | AdmissionResult::UnsupportedKvMode(_) => {
             panic!("32GB PRO 4500 Qwen3.8 FLIST must be admitted with HostPinned spill")
         }
     };

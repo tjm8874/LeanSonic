@@ -586,6 +586,11 @@ impl Qwen38GpuEngine {
                     min_required_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 ));
             }
+            crate::vram_admission::AdmissionResult::UnsupportedKvMode(mode) => {
+                return Err(format!(
+                    "VRAM admission rejected for Qwen3.8 (#539): unsupported KV mode {mode:?}"
+                ));
+            }
         };
         let admitted_vram_layers = max_vram_layers.min(q38_admission_plan.resident_layers);
         let mut expert_vram_ledger = crate::vram_admission::VramBudgetLedger::new(

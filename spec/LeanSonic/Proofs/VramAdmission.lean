@@ -55,6 +55,15 @@ structure ModelFootprint where
   isFlist              : Bool
 deriving DecidableEq, Repr
 
+/-- Whether `kvMode` is supported by `fp` for a workload requesting `(ctx, nSeqs)`.
+    Prevents 0-byte KV admission on unsupported layouts (e.g. `.basinKv` when
+    `fp.basinKvBytesPerSeq = 0`, #539) and dense modes with non-zero tokens/seqs
+    when per-token KV bytes are unconfigured. -/
+def kvModeSupported (fp : ModelFootprint) (ctx nSeqs : Nat) : KvMode → Bool
+  | .denseFp16 => ctx == 0 || nSeqs == 0 || fp.kvBytesPerTokenFp16 > 0
+  | .denseInt8 => ctx == 0 || nSeqs == 0 || fp.kvBytesPerTokenInt8 > 0
+  | .basinKv   => fp.basinKvBytesPerSeq > 0
+
 /-- Exact KV cache VRAM bytes required for `(ctx, nSeqs, kvMode)`. -/
 def kvFootprintBytes (fp : ModelFootprint) (ctx nSeqs : Nat) : KvMode → Nat
   | .denseFp16 => ctx * nSeqs * fp.kvBytesPerTokenFp16
@@ -79,6 +88,7 @@ deriving DecidableEq, Repr
 inductive AdmissionResult where
   | admitted (plan : VramPlan)
   | rejected (minRequiredBytes freeVram : Nat)
+  | unsupportedKvMode (kvMode : KvMode)
 deriving DecidableEq, Repr
 
 /-- Exact VRAM total for a given `(k, tier, kvMode)`. -/
@@ -142,6 +152,8 @@ def baseWithTier (fp : ModelFootprint) (ctx nSeqs : Nat)
     + unembedVramBytes fp tier
 
 /-- Unified load-time VRAM admission solver.
+    0. Reject unsupported KV modes deterministically (`.unsupportedKvMode kvMode`) so
+       0-byte layouts (e.g. `.basinKv` with `basinKvBytesPerSeq = 0`) can never be admitted (#539).
     1. If all `expertLayers` + VRAM `unembed` fit in `freeVram`, admit full residency with VRAM `unembed`
        (never demoting `unembed` on FLIST 16GB when headroom exists!).
     2. Otherwise, choose `unembedTier`: non-FLIST models with `certHeadProxyBytes < unembedBytes`
@@ -150,28 +162,41 @@ def baseWithTier (fp : ModelFootprint) (ctx nSeqs : Nat)
     3. Compute `k = maxFitLayers` so `planBytes ≤ freeVram`, or reject deterministically before CUDA OOM. -/
 def solveVramPlan (freeVram : Nat) (fp : ModelFootprint)
     (ctx nSeqs : Nat) (kvMode : KvMode) : AdmissionResult :=
-  let fullVramUnembed := planBytes fp ctx nSeqs fp.expertLayers .vram kvMode
-  if fullVramUnembed ≤ freeVram then
-    .admitted
-      { residentLayers := fp.expertLayers
-      , spilledLayers := 0
-      , unembedTier := .vram
-      , kvMode := kvMode
-      , totalUsedBytes := fullVramUnembed }
+  if !kvModeSupported fp ctx nSeqs kvMode then
+    .unsupportedKvMode kvMode
   else
-    let tier := fallbackUnembedTier fp
-    let base := baseWithTier fp ctx nSeqs tier kvMode
-    if base ≤ freeVram then
-      let avail := freeVram - base
-      let k := maxFitLayers fp.expertLayers fp.bytesPerExpertLayer avail
+    let fullVramUnembed := planBytes fp ctx nSeqs fp.expertLayers .vram kvMode
+    if fullVramUnembed ≤ freeVram then
       .admitted
-        { residentLayers := k
-        , spilledLayers := fp.expertLayers - k
-        , unembedTier := tier
+        { residentLayers := fp.expertLayers
+        , spilledLayers := 0
+        , unembedTier := .vram
         , kvMode := kvMode
-        , totalUsedBytes := planBytes fp ctx nSeqs k tier kvMode }
+        , totalUsedBytes := fullVramUnembed }
     else
-      .rejected base freeVram
+      let tier := fallbackUnembedTier fp
+      let base := baseWithTier fp ctx nSeqs tier kvMode
+      if base ≤ freeVram then
+        let avail := freeVram - base
+        let k := maxFitLayers fp.expertLayers fp.bytesPerExpertLayer avail
+        .admitted
+          { residentLayers := k
+          , spilledLayers := fp.expertLayers - k
+          , unembedTier := tier
+          , kvMode := kvMode
+          , totalUsedBytes := planBytes fp ctx nSeqs k tier kvMode }
+      else
+        .rejected base freeVram
+
+/-- **Theorem 0 (`unsupported_kv_mode_never_admitted`, #539)**:
+    Whenever `kvModeSupported fp ctx nSeqs kvMode = false`, `solveVramPlan` deterministically
+    returns `.unsupportedKvMode kvMode` and never admits a 0-byte KV plan. -/
+theorem unsupported_kv_mode_never_admitted
+    (freeVram : Nat) (fp : ModelFootprint) (ctx nSeqs : Nat) (kvMode : KvMode)
+    (hUnsup : kvModeSupported fp ctx nSeqs kvMode = false) :
+    solveVramPlan freeVram fp ctx nSeqs kvMode = .unsupportedKvMode kvMode := by
+  unfold solveVramPlan
+  simp [hUnsup]
 
 /-- **Theorem 1 (`admitted_plan_never_oom`)**:
     Whenever `solveVramPlan` admits a plan, its peak VRAM usage (including fixed weights,
@@ -183,20 +208,25 @@ theorem admitted_plan_never_oom
     plan.totalUsedBytes ≤ freeVram := by
   unfold solveVramPlan at hAdmit
   dsimp only at hAdmit
-  by_cases hFull : planBytes fp ctx nSeqs fp.expertLayers .vram kvMode ≤ freeVram
-  · simp only [hFull, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
-    subst hAdmit
-    exact hFull
-  · simp only [hFull, ↓reduceIte] at hAdmit
-    by_cases hBase : baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode ≤ freeVram
-    · simp only [hBase, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
+  cases hSup : kvModeSupported fp ctx nSeqs kvMode with
+  | false =>
+    simp [hSup] at hAdmit
+  | true =>
+    simp only [hSup, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hAdmit
+    by_cases hFull : planBytes fp ctx nSeqs fp.expertLayers .vram kvMode ≤ freeVram
+    · simp only [hFull, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
       subst hAdmit
-      dsimp only [planBytes]
-      have hfit := maxFitLayers_mul_le fp.expertLayers fp.bytesPerExpertLayer
-        (freeVram - baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode)
-      unfold baseWithTier at *
-      omega
-    · simp only [hBase, ↓reduceIte, reduceCtorEq] at hAdmit
+      exact hFull
+    · simp only [hFull, ↓reduceIte] at hAdmit
+      by_cases hBase : baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode ≤ freeVram
+      · simp only [hBase, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
+        subst hAdmit
+        dsimp only [planBytes]
+        have hfit := maxFitLayers_mul_le fp.expertLayers fp.bytesPerExpertLayer
+          (freeVram - baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode)
+        unfold baseWithTier at *
+        omega
+      · simp only [hBase, ↓reduceIte, reduceCtorEq] at hAdmit
 
 /-- **Theorem 2 (`admitted_plan_layer_conservation`)**:
     Every admitted plan accounts for all `fp.expertLayers` exactly (`resident + spilled = total`). -/
@@ -207,26 +237,32 @@ theorem admitted_plan_layer_conservation
     plan.residentLayers + plan.spilledLayers = fp.expertLayers := by
   unfold solveVramPlan at hAdmit
   dsimp only at hAdmit
-  by_cases hFull : planBytes fp ctx nSeqs fp.expertLayers .vram kvMode ≤ freeVram
-  · simp only [hFull, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
-    subst hAdmit
-    simp
-  · simp only [hFull, ↓reduceIte] at hAdmit
-    by_cases hBase : baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode ≤ freeVram
-    · simp only [hBase, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
+  cases hSup : kvModeSupported fp ctx nSeqs kvMode with
+  | false =>
+    simp [hSup] at hAdmit
+  | true =>
+    simp only [hSup, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hAdmit
+    by_cases hFull : planBytes fp ctx nSeqs fp.expertLayers .vram kvMode ≤ freeVram
+    · simp only [hFull, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
       subst hAdmit
-      dsimp only
-      have hle := maxFitLayers_le fp.expertLayers fp.bytesPerExpertLayer
-        (freeVram - baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode)
-      omega
-    · simp only [hBase, ↓reduceIte, reduceCtorEq] at hAdmit
+      simp
+    · simp only [hFull, ↓reduceIte] at hAdmit
+      by_cases hBase : baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode ≤ freeVram
+      · simp only [hBase, ↓reduceIte, AdmissionResult.admitted.injEq] at hAdmit
+        subst hAdmit
+        dsimp only
+        have hle := maxFitLayers_le fp.expertLayers fp.bytesPerExpertLayer
+          (freeVram - baseWithTier fp ctx nSeqs (fallbackUnembedTier fp) kvMode)
+        omega
+      · simp only [hBase, ↓reduceIte, reduceCtorEq] at hAdmit
 
 /-- **Theorem 3 (`flist_headroom_preserves_vram_unembed`)**:
-    Whenever full expert residency + VRAM `unembed` fits within `freeVram` (e.g., FLIST 16GB
-    at ~12.7 GiB on a 15.47 GiB card), `solveVramPlan` strictly preserves `unembedTier = .vram`
-    and `residentLayers = fp.expertLayers` (`0` spilled). -/
+    Whenever `kvMode` is supported and full expert residency + VRAM `unembed` fits within
+    `freeVram` (e.g., FLIST 16GB at ~12.7 GiB on a 15.47 GiB card), `solveVramPlan` strictly
+    preserves `unembedTier = .vram` and `residentLayers = fp.expertLayers` (`0` spilled). -/
 theorem flist_headroom_preserves_vram_unembed
     (freeVram : Nat) (fp : ModelFootprint) (ctx nSeqs : Nat) (kvMode : KvMode)
+    (hSup : kvModeSupported fp ctx nSeqs kvMode = true)
     (hFits : planBytes fp ctx nSeqs fp.expertLayers .vram kvMode ≤ freeVram) :
     solveVramPlan freeVram fp ctx nSeqs kvMode =
       .admitted
@@ -237,7 +273,7 @@ theorem flist_headroom_preserves_vram_unembed
         , totalUsedBytes := planBytes fp ctx nSeqs fp.expertLayers .vram kvMode } := by
   unfold solveVramPlan
   dsimp only
-  simp [hFits]
+  simp [hSup, hFits]
 
 -- ============================================================================
 -- Dynamic Non-BasinKV Growth State Machine & No-Runtime-OOM Induction Theorem
@@ -407,13 +443,13 @@ def checkQwen4_35B_ThreeProfilesAdmitted : Bool :=
   let fp35 := qwen4_35b_a3b_footprint (350 * mib)
   let ok80 := match solveVramPlan (70 * gib) fp80 524288 1 .denseFp16 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 70 * gib
-    | .rejected _ _ => false
+    | _ => false
   let ok50 := match solveVramPlan (31 * gib) fp50 131072 1 .denseFp16 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 31 * gib
-    | .rejected _ _ => false
+    | _ => false
   let ok35 := match solveVramPlan (15 * gib + 100 * mib) fp35 65536 1 .denseInt8 with
     | .admitted p => p.residentLayers + p.spilledLayers == 40 && p.residentLayers > 0 && p.totalUsedBytes <= 15 * gib + 100 * mib
-    | .rejected _ _ => false
+    | _ => false
   ok80 && ok50 && ok35
 
 theorem qwen4_35b_a3b_three_profiles_admitted_no_oom :
@@ -454,13 +490,13 @@ def checkQwen4_35B_V240ThreeTierZeroSpill : Bool :=
   let fp30  := qwen4_35b_a3b_tier_footprint 2050 492 (297 * mib) 256
   let okFp8 := match solveVramPlan (70 * gib) fpFp8 1048576 1 .denseFp16 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 70 * gib
-    | .rejected _ _ => false
+    | _ => false
   let ok50 := match solveVramPlan (31 * gib) fp50 262144 1 .denseFp16 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 31 * gib
-    | .rejected _ _ => false
+    | _ => false
   let ok30 := match solveVramPlan (15 * gib + 410 * mib) fp30 65536 1 .denseInt8 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 15 * gib + 410 * mib
-    | .rejected _ _ => false
+    | _ => false
   okFp8 && ok50 && ok30
 
 theorem qwen4_35b_a3b_v240_three_tier_zero_spill :
@@ -508,10 +544,10 @@ def checkQwen4_V250_MultiSlotC4 : Bool :=
   let fp50  := qwen4_35b_a3b_tier_footprint 3600 970 (489 * mib) 512
   let okFp8C4 := match solveVramPlan (70 * gib) fpFp8 4096 4 .denseFp16 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 70 * gib
-    | .rejected _ _ => false
+    | _ => false
   let ok50C4 := match solveVramPlan (31 * gib) fp50 4096 4 .denseFp16 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 31 * gib
-    | .rejected _ _ => false
+    | _ => false
   let denseMiB := 4400
   let activeMoeMiB := 980
   let naiveC4 := 4 * (denseMiB + activeMoeMiB)
@@ -540,7 +576,7 @@ def checkQwen4_V252_MtpAndGdn8Col : Bool :=
   let fpMtp := qwen4_35b_a3b_tier_footprint 4672 970 (773 * mib) 1024
   let vramOk := match solveVramPlan (70 * gib) fpMtp 4096 4 .denseFp16 with
     | .admitted p => p.residentLayers == 40 && p.spilledLayers == 0 && p.totalUsedBytes <= 70 * gib
-    | .rejected _ _ => false
+    | _ => false
   gdnOk && vramOk
 
 theorem qwen4_v252_mtp_spec_and_8col_gdn_bounds :
@@ -574,5 +610,17 @@ def qwen4_35b_a3b_looped_footprint
     peakScratchBytes    := 128 * mib
     reserveBytes        := reserveMiB * mib
     isFlist             := true }
+
+/-- **Regression Theorem (`qwen4_tier_and_looped_basin_kv_rejected`, #539)**:
+    `qwen4_35b_a3b_tier_footprint` and `qwen4_35b_a3b_looped_footprint` do not define a BasinKV
+    layout (`basinKvBytesPerSeq = 0`), so `solveVramPlan` explicitly rejects `.basinKv` with
+    `.unsupportedKvMode .basinKv` instead of silently admitting a 0-byte KV plan (even for
+    1M context x 32 sequences on a 16 GB GPU). -/
+theorem qwen4_tier_and_looped_basin_kv_rejected :
+    let fp := qwen4_35b_a3b_tier_footprint 2050 492 (297 * 1024 ^ 2) 256
+    let fpLoop := qwen4_35b_a3b_looped_footprint 2050 492 (297 * 1024 ^ 2) 256 2
+    solveVramPlan (16 * 1024 ^ 3) fp 1048576 32 .basinKv = .unsupportedKvMode .basinKv ∧
+    solveVramPlan (16 * 1024 ^ 3) fpLoop 1048576 32 .basinKv = .unsupportedKvMode .basinKv := by
+  decide
 
 end LeanSonic.Proofs.VramAdmission

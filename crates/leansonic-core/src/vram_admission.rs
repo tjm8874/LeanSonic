@@ -53,6 +53,17 @@ pub struct ModelFootprint {
 }
 
 impl ModelFootprint {
+    /// Returns `true` iff `mode` is supported by `self` for `(ctx, n_seqs)`
+    /// (mirrors `VramAdmission.kvModeSupported`, #539).
+    #[inline]
+    pub const fn kv_mode_supported(&self, ctx: usize, n_seqs: usize, mode: KvMode) -> bool {
+        match mode {
+            KvMode::DenseFp16 => ctx == 0 || n_seqs == 0 || self.kv_bytes_per_token_fp16 > 0,
+            KvMode::DenseInt8 => ctx == 0 || n_seqs == 0 || self.kv_bytes_per_token_int8 > 0,
+            KvMode::BasinKv => self.basin_kv_bytes_per_seq > 0,
+        }
+    }
+
     #[inline]
     pub const fn kv_footprint_bytes(&self, ctx: usize, n_seqs: usize, mode: KvMode) -> usize {
         match mode {
@@ -110,6 +121,7 @@ pub enum AdmissionResult {
         min_required_bytes: usize,
         free_vram_bytes: usize,
     },
+    UnsupportedKvMode(KvMode),
 }
 
 #[inline]
@@ -128,6 +140,9 @@ pub fn solve_vram_plan(
     n_seqs: usize,
     kv_mode: KvMode,
 ) -> AdmissionResult {
+    if !fp.kv_mode_supported(ctx, n_seqs, kv_mode) {
+        return AdmissionResult::UnsupportedKvMode(kv_mode);
+    }
     let base_no_unembed = fp
         .fixed_weights_bytes
         .saturating_add(fp.kv_footprint_bytes(ctx, n_seqs, kv_mode))
@@ -375,7 +390,9 @@ mod tests {
                 assert_eq!(plan.unembed_tier, UnembedTier::Vram);
                 assert!(plan.total_used_bytes <= free_5070ti);
             }
-            AdmissionResult::Rejected { .. } => panic!("FLIST 16GB must fit on 5070 Ti"),
+            AdmissionResult::Rejected { .. } | AdmissionResult::UnsupportedKvMode(_) => {
+                panic!("FLIST 16GB must fit on 5070 Ti")
+            }
         }
     }
 
@@ -390,7 +407,9 @@ mod tests {
                 assert!(plan.spilled_layers > 0);
                 assert!(plan.total_used_bytes <= free_5070ti);
             }
-            AdmissionResult::Rejected { .. } => panic!("Official NVFP4 must admit with spill"),
+            AdmissionResult::Rejected { .. } | AdmissionResult::UnsupportedKvMode(_) => {
+                panic!("Official NVFP4 must admit with spill")
+            }
         }
     }
 
@@ -405,8 +424,31 @@ mod tests {
                 assert!(plan.spilled_layers > 0);
                 assert!(plan.total_used_bytes <= free_pro4500);
             }
-            AdmissionResult::Rejected { .. } => panic!("Qwen3.8 FLIST must auto-spill on 32GB"),
+            AdmissionResult::Rejected { .. } | AdmissionResult::UnsupportedKvMode(_) => {
+                panic!("Qwen3.8 FLIST must auto-spill on 32GB")
+            }
         }
+    }
+
+    #[test]
+    fn unsupported_zero_byte_basinkv_is_explicitly_rejected() {
+        let qwen4_tier_fp = ModelFootprint {
+            fixed_weights_bytes: 2050 * MIB,
+            expert_layers: 40,
+            bytes_per_expert_layer: 297 * MIB,
+            unembed_bytes: 492 * MIB,
+            cert_head_proxy_bytes: 0,
+            kv_bytes_per_token_fp16: 20 * 1024,
+            kv_bytes_per_token_int8: 10 * 1024,
+            basin_kv_bytes_per_seq: 0,
+            peak_scratch_bytes: 128 * MIB,
+            reserve_bytes: 256 * MIB,
+            is_flist: true,
+        };
+        assert_eq!(
+            solve_vram_plan(16 * GIB, &qwen4_tier_fp, 1_048_576, 32, KvMode::BasinKv),
+            AdmissionResult::UnsupportedKvMode(KvMode::BasinKv)
+        );
     }
 
     #[test]

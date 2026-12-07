@@ -87,6 +87,6 @@ pub(super) fn solve_qwen4_moe_residency(
         },
     ) {
         AdmissionResult::Admitted(p) => p.resident_layers,
-        AdmissionResult::Rejected { .. } => 0,
+        AdmissionResult::Rejected { .. } | AdmissionResult::UnsupportedKvMode(_) => 0,
     }
 }
