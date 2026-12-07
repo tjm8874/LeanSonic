@@ -843,7 +843,13 @@ impl Qwen4GpuEngine {
         // prefill planes (`~1.66 GiB`) when >= 8 GiB VRAM remains free (`0 B` on 16 GB Spilled tier!).
         let mut pf_layer_w8: Vec<Option<Q4LayerPfW8>> = Vec::with_capacity(Q4_LAYERS);
         let mut pf_final_hc_w8: Option<(bool, Q4HcPfW8)> = None;
-        let build_pf_w8 = spilled_layers == 0 && free_after >= 8usize * 1024 * 1024 * 1024;
+        let pf_w8_disabled = std::env::var("LEANSONIC_Q4_PF_W8").ok().as_deref() == Some("0")
+            || std::env::var("LEANSONIC_EXACT_CROSS_SKU_PARITY")
+                .ok()
+                .as_deref()
+                == Some("1");
+        let build_pf_w8 =
+            !pf_w8_disabled && spilled_layers == 0 && free_after >= 8usize * 1024 * 1024 * 1024;
         let want_pf_fp8 = build_pf_w8
             && force_q8_dense.is_none()
             && ctx.compute_capability().is_some_and(|(maj, _)| maj >= 12)

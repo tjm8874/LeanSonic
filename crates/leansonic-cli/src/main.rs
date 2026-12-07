@@ -2819,6 +2819,14 @@ fn cmd_statetier_bench(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "bad --gen")?;
             }
+            "--abba" => {
+                i += 1;
+                abba_rounds = args
+                    .get(i)
+                    .ok_or("missing --abba")?
+                    .parse()
+                    .map_err(|_| "bad --abba")?;
+            }
             "--rounds" => {
                 i += 1;
                 abba_rounds = args
@@ -3018,6 +3026,16 @@ fn main() -> ExitCode {
                 eprintln!("[ERROR] missing path after `--memt-state`");
                 return ExitCode::FAILURE;
             }
+        } else if a == "--kv" {
+            if let Some(v) = raw_args.get(i + 1) {
+                env::set_var("LEANSONIC_KV", v);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing mode after `--kv` (expected auto|fp16|int8|nvfp4)");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--kv=") {
+            env::set_var("LEANSONIC_KV", v);
         } else if a == "--engram-ssd" {
             env::set_var("LEANSONIC_ENGRAM_SSD", "1");
         } else if a == "--engram-ssd-cache-mib" {
