@@ -714,4 +714,45 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn block_hash_chain_matches_forward_foldl_intermediate_hashes() {
+        let scope = PrefixCacheScope::new("model_sha_537", "fp8", 1);
+        let b0 = [1u32, 2];
+        let b1 = [3u32, 4];
+        let b2 = [5u32, 6];
+        let mut forward = Vec::new();
+        forward.extend_from_slice(&b0);
+        forward.extend_from_slice(&b1);
+        forward.extend_from_slice(&b2);
+
+        let chain = compute_block_hash_chain(&scope, &forward, 2);
+        assert_eq!(chain.len(), 3);
+
+        // Verify each intermediate hash equals explicit forward foldl step `mix(H(k-1), b_k)`.
+        let mix_step = |prev_hex: &str, blk: &[u32]| -> String {
+            let mut buf = Vec::with_capacity(64 + blk.len() * 4);
+            buf.extend_from_slice(prev_hex.as_bytes());
+            for &tok in blk {
+                buf.extend_from_slice(&tok.to_le_bytes());
+            }
+            sha256_hex(&buf)
+        };
+        let seed = sha256_hex(&scope.seed_bytes());
+        let h0 = mix_step(&seed, &b0);
+        let h1 = mix_step(&h0, &b1);
+        let h2 = mix_step(&h1, &b2);
+        assert_eq!(chain[0], h0);
+        assert_eq!(chain[1], h1);
+        assert_eq!(chain[2], h2);
+
+        // Prefix property: chaining `[b0, b1]` produces exact prefix `[h0, h1]`.
+        let prefix2 = compute_block_hash_chain(&scope, &[1, 2, 3, 4], 2);
+        assert_eq!(prefix2, vec![h0, h1]);
+
+        // Reversed block order `[b2, b1, b0]` must not collide with forward chain `[b0, b1, b2]`.
+        let reversed = [5u32, 6, 3, 4, 1, 2];
+        let rev_chain = compute_block_hash_chain(&scope, &reversed, 2);
+        assert_ne!(rev_chain[2], h2);
+    }
 }
