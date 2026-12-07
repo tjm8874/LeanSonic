@@ -415,8 +415,7 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
         tail.push(0);
     }
     tail.extend_from_slice(&(total_bytes * 8).to_be_bytes());
-    for chunk in tail.chunks_exact(64) {
-        let blk: &[u8; 64] = chunk.try_into().unwrap();
+    for blk in tail.as_chunks::<64>().0 {
         compress(&mut h, blk);
     }
     let mut out = String::with_capacity(64);
@@ -441,13 +440,17 @@ fn read_f32_vec_8192(st: &MappedSafeTensors, name: &str) -> Result<Vec<f32>, Str
     match tv.dtype {
         "F32" => Ok(tv
             .data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect()),
         "BF16" => Ok(tv
             .data
-            .chunks_exact(2)
-            .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f32::from_bits((u16::from_le_bytes(c) as u32) << 16))
             .collect()),
         other => Err(format!("unsupported dtype {other} for '{name}'")),
     }
@@ -514,9 +517,11 @@ fn upload_bf16_matrix_a_transposed(
         "F32" => {
             let u16s: Vec<u16> = tv
                 .data
-                .chunks_exact(4)
-                .map(|c| {
-                    let bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| {
+                    let bits = u32::from_le_bytes(c);
                     let rounding = 0x7FFFu32 + ((bits >> 16) & 1);
                     (bits.wrapping_add(rounding) >> 16) as u16
                 })
