@@ -324,4 +324,62 @@ def q4V2120TreeVerifyKernels : List KernelResourceSpec := [
 theorem q4_v2120_tree_verify_kernels_sm120_valid :
     q4V2120TreeVerifyKernels.all checkSm120Kernel = true := by decide
 
+-- ============================================================================
+-- Phase 12 (v2.12.0 / Issue #530): 16K/64K 28K+ tok/s Blackwell Prefill Suite
+-- (Persistent Stream-K `mxf8f6f4`/`INT8` + Stationary `BM=64` `mxf4nvf4` MoE +
+--  `O(log 512)` 2Q-Sparse QSA FlashAttn + Zero-Copy 128-CTA WY GDN + PDL)
+-- ============================================================================
+
+/-- Hardware-measured (`nvcc -Xptxas=-v` on `sm_120a` & `sm_121a`) Qwen4 v2.12.0 `#530` Prefill kernels. -/
+def q4V2120Prefill28kKernels : List KernelResourceSpec := [
+  launch "q4_pf_unpack_bq_to_i8"              256  14     0 4 120,
+  launch "q4_pf_quant_bf16_to_e4m3"           256  17     0 4 120,
+  launch "q4_pf_fp8_streamk_gemm"             512 127 51200 1  64,
+  launch "q4_pf_w8a8_streamk_gemm"            512 116 51200 1  64,
+  launch "q4_pf_shared_gate_up_swiglu_w8a8"   256 127 21632 2  64,
+  launch "q4_pf_bf16_inproj_ab_tc"            128  90 16384 3  64,
+  launch "q4_pf_moe_router_top8_shgate"       256  40   160 4 120,
+  launch "q4_pf_hc_norm4_fused_inj"           256  64   128 4 120,
+  launch "q4_pf_hc_low_reduce4_quant"         256  30     0 4 120,
+  launch "q4_pf_hc_up_mix4_w8a8"              256 128 44800 2  28,
+  launch "q4_pf_quant_nvfp4_1term"            128  67    32 4 120,
+  launch "q4_pf_moe_nvfp4_up_w4a4_bm64"       512 122 43520 1  64,
+  launch "q4_pf_moe_nvfp4_down_w4a4_bm64"     256 117 47104 2  28,
+  launch "q4_pf_qsa_flash_attn_2q_sparse_i8"  128 166 30256 3  28,
+  launch "q4_pf_qsa_flash_attn_2q_sparse"     128 117 21808 4  28,
+  launch "q4_pf_qsa_flash_attn_2q_pdl"        256 128 47536 2  28,
+  launch "q4_pf_qsa_select_top512_fast"       256  94 24736 2  64,
+  launch "q4_pf_gdn_wy_prep_vconv_chunk64"    128 127 30784 3  28,
+  launch "q4_pf_gdn_wy_scan_128cta_chunk64"   192 254 45824 1  64,
+  launch "q4_pf_gdn_out_norm_vec"             256  27     0 4 120]
+
+theorem q4_v2120_prefill28k_kernels_sm120_valid :
+    q4V2120Prefill28kKernels.all checkSm120Kernel = true := by decide
+
+/-- Formal SMEM non-aliasing proof (`SafeSmemLayout`, `#530`) for `q4_pf_moe_nvfp4_down_w4a4_bm64`:
+`sm_w_all` (`32,768 B` at `0`) and `sm_wsc_all` (`4,096 B` at `32,768`) remain stationary across all
+pipeline stages `[0, 2]`, while `sm_x + sm_xsc` (`9,216 B` at `36,864`, stage `[0, 1]`) and
+`sm_ep_fp8` (`8,448 B` at `36,864`, stage `[2, 2]`) union cleanly below `s_pair + s_tot_sc + s_ep_sc`
+(`1,024 B` at `46,080`) inside `47,104 B` (`<= 48 KiB` static SMEM, `2 CTAs/SM` in `100 KiB` carveout). -/
+def q4MoeDownStationarySmemSlices : List SmemSlice := [
+  { name := "sm_w_all",    offsetBytes :=     0, sizeBytes := 32768, alignBytes := 16, liveStartStage := 0, liveEndStage := 2 },
+  { name := "sm_wsc_all",  offsetBytes := 32768, sizeBytes :=  4096, alignBytes := 16, liveStartStage := 0, liveEndStage := 2 },
+  { name := "sm_x_xsc",    offsetBytes := 36864, sizeBytes :=  9216, alignBytes := 16, liveStartStage := 0, liveEndStage := 1 },
+  { name := "sm_ep_fp8",   offsetBytes := 36864, sizeBytes :=  8448, alignBytes := 16, liveStartStage := 2, liveEndStage := 2 },
+  { name := "s_meta",      offsetBytes := 46080, sizeBytes :=  1024, alignBytes := 16, liveStartStage := 0, liveEndStage := 2 }]
+
+theorem q4_moe_down_stationary_smem_safe :
+    checkSmemLayout 47104 q4MoeDownStationarySmemSlices = true := by decide
+
+/-- Sorted 2-way deduplicated block-union bound (`#530` Pillar 4):
+For any two queries whose Top-512 block lists (+ optional 1 partial tail block) have lengths
+`len0 ≤ 513` and `len1 ≤ 513`, and `u1_uniq ≤ len1` unique blocks in `A1 \ A0`, every scattered
+rank `i + pref` (`i < len0, pref ≤ u1_uniq`) and `i_lb + pref` (`i_lb ≤ len0, pref < u1_uniq`)
+stays strictly below `1,026 < 1,032` (`s_ublk` capacity in `q4_pf_qsa_flash_attn_2q_sparse`). -/
+theorem q4_qsa_2q_sparse_union_bounds (len0 len1 u1_uniq i pref i_lb : Nat)
+    (h0 : len0 ≤ 513) (h1 : len1 ≤ 513) (hu : u1_uniq ≤ len1)
+    (hi : i < len0) (hp : pref ≤ u1_uniq) (hilb : i_lb ≤ len0) :
+    len0 + u1_uniq ≤ 1026 ∧ i + pref < 1026 ∧ (pref < u1_uniq → i_lb + pref < 1026) := by
+  omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

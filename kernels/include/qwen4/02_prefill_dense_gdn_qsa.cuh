@@ -131,24 +131,50 @@ __device__ __forceinline__ void q4_ldmatrix_x4_b16(
 #endif
 }
 
+__device__ __forceinline__ void q4_ldmatrix_x4_trans_b16(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    const uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(s_addr));
+#else
+    (void)smem_ptr;
+    r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
 } // namespace
 
-// P1. Batched Embed -> HC `[B, 4, 2048]`. Grid: `(8, B)`, Block: `256`.
+// P1. Batched Embed -> HC `[B, 4, 2048]` (`B & 0x40000000` => BF16 `hc_out`). Grid: `(8, B_rows)`, Block: `256`.
 extern "C" __global__ void q4_pf_embed_hc4(
     const uint16_t* __restrict__ embed_bf16,
     const int* __restrict__ tok_ids,
     float* __restrict__ hc_out,
-    int B) {
+    int B_flags) {
+    const bool out_bf16 = (B_flags & 0x40000000) != 0;
+    const int B = B_flags & 0x3FFFFFFF;
     const int t = blockIdx.y;
     const int d = blockIdx.x * 256 + threadIdx.x;
     if (t >= B || d >= kQ4D) return;
     const int tok = tok_ids[t];
-    const float v = bf16_to_f32(embed_bf16[static_cast<size_t>(tok) * kQ4D + d]);
-    float* dst = hc_out + static_cast<size_t>(t) * kQ4HcD;
-    dst[0 * kQ4D + d] = v;
-    dst[1 * kQ4D + d] = v;
-    dst[2 * kQ4D + d] = v;
-    dst[3 * kQ4D + d] = v;
+    const uint16_t raw = embed_bf16[static_cast<size_t>(tok) * kQ4D + d];
+    const float v = bf16_to_f32(raw);
+    if (out_bf16) {
+        const uint16_t h = static_cast<uint16_t>(q4_pack_f16x2(v * 0.25f, 0.0f) & 0xFFFFu);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(hc_out) + static_cast<size_t>(t) * kQ4HcD;
+        dst[0 * kQ4D + d] = h;
+        dst[1 * kQ4D + d] = h;
+        dst[2 * kQ4D + d] = h;
+        dst[3 * kQ4D + d] = h;
+    } else {
+        float* dst = hc_out + static_cast<size_t>(t) * kQ4HcD;
+        dst[0 * kQ4D + d] = v;
+        dst[1 * kQ4D + d] = v;
+        dst[2 * kQ4D + d] = v;
+        dst[3 * kQ4D + d] = v;
+    }
 }
 
 // P2. Batched Blackwell Tensor Core BF16 GEMM (v2.5.1 128-bit uint4/float4 Vectorized, 4 CTAs/SM):
@@ -271,19 +297,30 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_bf16_gemm_tc(
     }
 }
 
-// P2a-vec. Fast F32 -> BF16x2 vector converter (`n_u32 = total_floats / 2`).
-// Grid: `(ceil(n_u32 / 1024), 1)`, Block: `256` (1 float4 = 2 u32 per thread, `n_f4 = total_floats / 4`).
+// P2a-vec. Fast F32 <-> BF16x2 vector converter (`n_f4 > 0`: F32 -> BF16x2, `n_f4 < 0`: BF16x2 -> F32 for `-n_f4` float4s).
+// Grid: `(ceil(|n_f4| / 256), 1)`, Block: `256` (1 float4 = 2 u32 per thread, `|n_f4| = total_floats / 4`).
 extern "C" __global__ void q4_pf_f32_to_bf16_vec(
     const float* __restrict__ src_f32,
     uint32_t* __restrict__ dst_bf16x2,
     int n_f4) {
     const int idx = blockIdx.x * 256 + threadIdx.x;
-    if (idx >= n_f4) return;
-    const float4 v = reinterpret_cast<const float4*>(src_f32)[idx];
-    uint2 out;
-    out.x = q4_pack_bf16x2(v.x, v.y);
-    out.y = q4_pack_bf16x2(v.z, v.w);
-    reinterpret_cast<uint2*>(dst_bf16x2)[idx] = out;
+    if (n_f4 >= 0) {
+        if (idx >= n_f4) return;
+        const float4 v = reinterpret_cast<const float4*>(src_f32)[idx];
+        uint2 out;
+        out.x = q4_pack_bf16x2(v.x, v.y);
+        out.y = q4_pack_bf16x2(v.z, v.w);
+        reinterpret_cast<uint2*>(dst_bf16x2)[idx] = out;
+    } else {
+        const int n_rev = -n_f4;
+        if (idx >= n_rev) return;
+        const uint2 u = reinterpret_cast<const uint2*>(src_f32)[idx];
+        reinterpret_cast<float4*>(dst_bf16x2)[idx] = make_float4(
+            f16_to_f32(static_cast<uint16_t>(u.x & 0xFFFFu)) * 4.0f,
+            f16_to_f32(static_cast<uint16_t>(u.x >> 16)) * 4.0f,
+            f16_to_f32(static_cast<uint16_t>(u.y & 0xFFFFu)) * 4.0f,
+            f16_to_f32(static_cast<uint16_t>(u.y >> 16)) * 4.0f);
+    }
 }
 
 // P2-128. 2-CTAs/SM 2-Stage `cp.async.cg` + `ldmatrix.x4` XOR-Swizzled Blackwell Tensor Core BF16 GEMM (`BM=64, BN=128, BK=32`).
@@ -1410,7 +1447,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_bf16_small_n(
 // Overwrites `key_raw [B, 4, 2048]` with `gated [B, 4, 2048]` and writes `inv_c_out [B, 4]`.
 // Grid: `(4, B)`, Block: `256`.
 extern "C" __global__ void q4_pf_ple_gate_conv(
-    const float* __restrict__ hc_in,       // [B, 4, 2048]
+    const float* __restrict__ hc_in,       // [B, 4, 2048] (BF16 if zero_centered & 0x400)
     float* __restrict__ key_gated_inout,   // [B, 4, 2048] (in: key_raw, out: gated)
     const float* __restrict__ val_raw,     // [B, 2048]
     const uint16_t* __restrict__ norm_k,   // [4, 2048]
@@ -1421,11 +1458,15 @@ extern "C" __global__ void q4_pf_ple_gate_conv(
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
     const int off = s * kQ4D;
+    const bool hc_is_bf16 = (zero_centered & 0x400) != 0;
+    const float zadd = (zero_centered & 0xFF) ? 1.0f : 0.0f;
     __shared__ float sk[8], sq_s[8], sd[8], sc[8];
     __shared__ float inv_k, inv_q, gate_s;
 
-    const float* hc_t = hc_in + static_cast<size_t>(t) * kQ4HcD + off;
-    float* kg_t = key_gated_inout + static_cast<size_t>(t) * kQ4HcD + off;
+    const size_t hc_off = static_cast<size_t>(t) * kQ4HcD + off;
+    const float* hc_t = hc_in + hc_off;
+    const uint16_t* hc_b16_t = reinterpret_cast<const uint16_t*>(hc_in) + hc_off;
+    float* kg_t = key_gated_inout + hc_off;
     const float* vr_t = val_raw + static_cast<size_t>(t) * kQ4D;
 
     float k_v[8], q_v[8];
@@ -1434,7 +1475,7 @@ extern "C" __global__ void q4_pf_ple_gate_conv(
     for (int i = 0; i < 8; ++i) {
         const int d = tid + i * 256;
         k_v[i] = kg_t[d];
-        q_v[i] = hc_t[d];
+        q_v[i] = hc_is_bf16 ? (f16_to_f32(hc_b16_t[d]) * 4.0f) : hc_t[d];
         k_sq = fmaf(k_v[i], k_v[i], k_sq);
         q_sq = fmaf(q_v[i], q_v[i], q_sq);
     }
@@ -1455,8 +1496,8 @@ extern "C" __global__ void q4_pf_ple_gate_conv(
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int d = tid + i * 256;
-        const float gk = bf16_to_f32(norm_k[off + d]) + (zero_centered ? 1.0f : 0.0f);
-        const float gq = bf16_to_f32(norm_q[off + d]) + (zero_centered ? 1.0f : 0.0f);
+        const float gk = bf16_to_f32(norm_k[off + d]) + zadd;
+        const float gq = bf16_to_f32(norm_q[off + d]) + zadd;
         dot = fmaf(k_v[i] * inv_k * gk, q_v[i] * inv_q * gq, dot);
     }
     dot = warp_sum(dot);
@@ -1494,7 +1535,7 @@ extern "C" __global__ void q4_pf_ple_gate_conv(
 // P5b. 2D Token-Parallel Layer-1 PLE Causal 4-Tap FIR Step 2 (read-only `conv_hist4`, 0 WAR race!).
 // Grid: `(32, B)` (32 * 256 = 8192 channels), Block: `256`.
 extern "C" __global__ void q4_pf_ple_conv_step2(
-    float* __restrict__ hc_inout,          // [B, 8192]
+    float* __restrict__ hc_inout,          // [B, 8192] (BF16 if zero_centered & 0x400)
     const float* __restrict__ gated_in,    // [B, 8192]
     const float* __restrict__ inv_c_in,    // [B, 4]
     const uint16_t* __restrict__ norm_c,   // [8192]
@@ -1506,8 +1547,9 @@ extern "C" __global__ void q4_pf_ple_conv_step2(
     const int t = blockIdx.y;
     const int s = ch >> 11;                // ch / 2048 in 0..3
     const int step_idx = start_pos + t;
+    const bool hc_is_bf16 = (zero_centered & 0x400) != 0;
     const float ic = inv_c_in[t * 4 + s];
-    const float nc = bf16_to_f32(norm_c[ch]) + (zero_centered ? 1.0f : 0.0f);
+    const float nc = bf16_to_f32(norm_c[ch]) + ((zero_centered & 0xFF) ? 1.0f : 0.0f);
 
     float conv_acc = 0.0f;
     #pragma unroll
@@ -1522,7 +1564,14 @@ extern "C" __global__ void q4_pf_ple_conv_step2(
         }
     }
     const size_t idx = static_cast<size_t>(t) * kQ4HcD + ch;
-    hc_inout[idx] += gated_in[idx] + silu_f32(conv_acc);
+    const float delta = gated_in[idx] + silu_f32(conv_acc);
+    if (hc_is_bf16) {
+        uint16_t* hc_b16 = reinterpret_cast<uint16_t*>(hc_inout);
+        const float upd = (f16_to_f32(hc_b16[idx]) * 4.0f) + delta;
+        hc_b16[idx] = static_cast<uint16_t>(q4_pack_f16x2(upd * 0.25f, 0.0f) & 0xFFFFu);
+    } else {
+        hc_inout[idx] += delta;
+    }
 }
 
 // P5c. Commit trailing `min(B, 4)` tokens into `conv_hist4` ring (`Grid: (32, 1)`, Block: `256`).
@@ -1551,11 +1600,19 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
     const int* step_meta,
     float* __restrict__ conv_snap_out) {
     q4_pdl_wait();
+    const bool bf16_io = (B & 0x40000000) != 0;
+    B &= 0x3FFFFFFF;
     const int sp = (step_meta != nullptr) ? step_meta[1] : start_pos;
     const int blk = blockIdx.x;            // 0..15=Q, 16..31=K, 32..63=V
     const int d = threadIdx.x;             // 0..127
     const int ch = blk * 128 + d;
     const int wb = ch * 4;
+    const uint16_t* qkv_in_bf16 = reinterpret_cast<const uint16_t*>(qkv_in);
+    auto load_qkv_in = [&](int row) __attribute__((always_inline)) -> float {
+        return bf16_io
+            ? bf16_to_f32(qkv_in_bf16[static_cast<size_t>(row) * 8192u + ch])
+            : qkv_in[static_cast<size_t>(row) * 8192u + ch];
+    };
 
     if (conv_snap_out != nullptr && gridDim.y == 1) {
         __shared__ float s_norm[4];
@@ -1616,14 +1673,59 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
         return;
     }
 
+    if (conv_snap_out == nullptr && static_cast<int>(gridDim.y) < B) {
+        const int t_start = static_cast<int>(blockIdx.y) * 16;
+        if (t_start >= B) {
+            q4_pdl_trigger();
+            return;
+        }
+        const int t_lim = (t_start + 16 < B) ? (t_start + 16) : B;
+        const uint2 cw_u2 = *reinterpret_cast<const uint2*>(conv_w + wb);
+        const float w0 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x));
+        const float w1 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x >> 16));
+        const float w2 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y));
+        const float w3 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y >> 16));
+        float c0 = (t_start >= 3) ? load_qkv_in(t_start - 3)
+                                  : conv_state[((sp + t_start + 1) & 3) * 8192 + ch];
+        float c1 = (t_start >= 2) ? load_qkv_in(t_start - 2)
+                                  : conv_state[((sp + t_start + 2) & 3) * 8192 + ch];
+        float c2 = (t_start >= 1) ? load_qkv_in(t_start - 1)
+                                  : conv_state[((sp + t_start + 3) & 3) * 8192 + ch];
+        __shared__ float s_norm16[4];
+        for (int t = t_start; t < t_lim; ++t) {
+            const float x = load_qkv_in(t);
+            float v = silu_f32(c0 * w0 + c1 * w1 + c2 * w2 + x * w3);
+            c0 = c1;
+            c1 = c2;
+            c2 = x;
+            if (blk < 32) {
+                const float n2 = warp_sum(v * v);
+                if ((d & 31) == 0) s_norm16[d >> 5] = n2;
+                __syncthreads();
+                float inv = ptx_rsqrt_nr((s_norm16[0] + s_norm16[1] + s_norm16[2] + s_norm16[3]) + 1e-6f);
+                if (blk < 16) inv *= 0.08838834764831845f;
+                v *= inv;
+                __syncthreads();
+            }
+            if (bf16_io) {
+                reinterpret_cast<uint16_t*>(qkv_out)[static_cast<size_t>(t) * 4096u + ch] =
+                    static_cast<uint16_t>(q4_pack_bf16x2(v, 0.0f));
+            } else {
+                qkv_out[static_cast<size_t>(t) * 8192 + ch] = v;
+            }
+        }
+        q4_pdl_trigger();
+        return;
+    }
+
     const int t = blockIdx.y;
-    const float c0 = (t >= 3) ? qkv_in[static_cast<size_t>(t - 3) * 8192 + ch]
+    const float c0 = (t >= 3) ? load_qkv_in(t - 3)
                               : conv_state[((sp + t + 1) & 3) * 8192 + ch];
-    const float c1 = (t >= 2) ? qkv_in[static_cast<size_t>(t - 2) * 8192 + ch]
+    const float c1 = (t >= 2) ? load_qkv_in(t - 2)
                               : conv_state[((sp + t + 2) & 3) * 8192 + ch];
-    const float c2 = (t >= 1) ? qkv_in[static_cast<size_t>(t - 1) * 8192 + ch]
+    const float c2 = (t >= 1) ? load_qkv_in(t - 1)
                               : conv_state[((sp + t + 3) & 3) * 8192 + ch];
-    const float x  = qkv_in[static_cast<size_t>(t) * 8192 + ch];
+    const float x  = load_qkv_in(t);
 
     float v = silu_f32(
         c0 * bf16_to_f32(conv_w[wb + 0]) +
@@ -1640,18 +1742,25 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
         if (blk < 16) inv *= 0.08838834764831845f; // * 1/sqrt(128)
         v *= inv;
     }
-    qkv_out[static_cast<size_t>(t) * 8192 + ch] = v;
+    if (bf16_io) {
+        reinterpret_cast<uint16_t*>(qkv_out)[static_cast<size_t>(t) * 4096u + ch] =
+            static_cast<uint16_t>(q4_pack_bf16x2(v, 0.0f));
+    } else {
+        qkv_out[static_cast<size_t>(t) * 8192 + ch] = v;
+    }
     q4_pdl_trigger();
 }
 
 // P6a-commit. Commit trailing 3 GDN conv history slots (+ optional pre-commit snapshot `conv_snap_out` eliminating 30 DtoD nodes in Verify!).
 extern "C" __global__ void q4_pf_gdn_conv_commit(
-    const float* __restrict__ qkv_in,      // [B, 8192]
+    const float* __restrict__ qkv_in,      // [B, 8192] (FP32 or BF16 when B & 0x40000000)
     float* __restrict__ conv_state,        // [4, 8192]
     int start_pos,
     int B,
     const int* __restrict__ step_meta,
     float* __restrict__ conv_snap_out) {
+    const bool bf16_io = (B & 0x40000000) != 0;
+    B &= 0x3FFFFFFF;
     const int sp = (step_meta != nullptr) ? step_meta[1] : start_pos;
     const int ch = blockIdx.x * 256 + threadIdx.x;
     const float s0 = conv_state[0 * 8192 + ch];
@@ -1669,10 +1778,13 @@ extern "C" __global__ void q4_pf_gdn_conv_commit(
     float c1 = cs4[(sp + 2) & 3];
     float c2 = cs4[(sp + 3) & 3];
     const int t0 = (B > 3) ? (B - 3) : 0;
+    const uint16_t* qkv_in_bf16 = reinterpret_cast<const uint16_t*>(qkv_in);
     for (int t = t0; t < B; ++t) {
         c0 = c1;
         c1 = c2;
-        c2 = qkv_in[static_cast<size_t>(t) * 8192 + ch];
+        c2 = bf16_io
+            ? bf16_to_f32(qkv_in_bf16[static_cast<size_t>(t) * 8192u + ch])
+            : qkv_in[static_cast<size_t>(t) * 8192 + ch];
     }
     const int end_pos = sp + B;
     conv_state[((end_pos + 1) & 3) * 8192 + ch] = c0;

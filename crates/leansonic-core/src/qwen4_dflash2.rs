@@ -1096,9 +1096,8 @@ impl Qwen4DFlash2Drafter {
         }
     }
 
-    /// Extracts `rows` `[2048]` representations into `taps_buf[tap_idx, dst_row0 .. dst_row0 + rows]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_tap(
+    pub fn record_tap_mode(
         &self,
         tap_idx: usize,
         hc_post: CUdeviceptr,
@@ -1107,6 +1106,7 @@ impl Qwen4DFlash2Drafter {
         src_row0: usize,
         dst_row0: usize,
         rows: usize,
+        hc_scaled_f16: bool,
     ) -> Result<(), String> {
         if rows == 0 || tap_idx >= Q4_DF2_TAPS || dst_row0 + rows > self.tap_cap {
             return Ok(());
@@ -1117,7 +1117,7 @@ impl Qwen4DFlash2Drafter {
         let mut dst =
             self.taps_buf.ptr + ((tap_idx * self.tap_cap + dst_row0) * Q4_DF2_D * 4) as u64;
         let mut sr0 = src_row0 as i32;
-        let mut rm = self.tap_mode.rem_euclid(10);
+        let mut rm = self.tap_mode.rem_euclid(10) | if hc_scaled_f16 { 0x400 } else { 0 };
         let mut a = args![hc, hn, xm, dst, sr0, rm];
         unsafe {
             check_cu(
@@ -1139,8 +1139,60 @@ impl Qwen4DFlash2Drafter {
         }
     }
 
+    /// Extracts `rows` `[2048]` representations into `taps_buf[tap_idx, dst_row0 .. dst_row0 + rows]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tap(
+        &self,
+        tap_idx: usize,
+        hc_post: CUdeviceptr,
+        hc_normed: CUdeviceptr,
+        x_mixed: CUdeviceptr,
+        src_row0: usize,
+        dst_row0: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.record_tap_mode(
+            tap_idx, hc_post, hc_normed, x_mixed, src_row0, dst_row0, rows, false,
+        )
+    }
+
     /// Conditionally captures tap representation for layer `l` (`0..40`) at `attn_hc` (`is_mlp_hc=false`)
     /// or `mlp_hc` (`is_mlp_hc=true`) according to `site = self.tap_mode / 10`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn maybe_record_layer_tap_mode(
+        &self,
+        l: usize,
+        is_mlp_hc: bool,
+        hc_post: CUdeviceptr,
+        hc_normed: CUdeviceptr,
+        x_mixed: CUdeviceptr,
+        src_row0: usize,
+        rows: usize,
+        hc_scaled_f16: bool,
+    ) -> Result<(), String> {
+        let site = self.tap_mode.div_euclid(10);
+        let tap_idx = match (site, is_mlp_hc) {
+            (0, false) if matches!(l, 20 | 24 | 28 | 32 | 36) => Some((l / 4) - 5),
+            (1, false) if matches!(l, 19 | 23 | 27 | 31 | 35) => Some((l - 19) / 4),
+            (2, true) if matches!(l, 19 | 23 | 27 | 31 | 35) => Some((l - 19) / 4),
+            (3, true) if matches!(l, 20 | 24 | 28 | 32 | 36) => Some((l / 4) - 5),
+            _ => None,
+        };
+        if let Some(ti) = tap_idx {
+            self.record_tap_mode(
+                ti,
+                hc_post,
+                hc_normed,
+                x_mixed,
+                src_row0,
+                0,
+                rows,
+                hc_scaled_f16,
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn maybe_record_layer_tap(
         &self,
@@ -1152,18 +1204,9 @@ impl Qwen4DFlash2Drafter {
         src_row0: usize,
         rows: usize,
     ) -> Result<(), String> {
-        let site = self.tap_mode.div_euclid(10);
-        let tap_idx = match (site, is_mlp_hc) {
-            (0, false) if matches!(l, 20 | 24 | 28 | 32 | 36) => Some((l / 4) - 5),
-            (1, false) if matches!(l, 19 | 23 | 27 | 31 | 35) => Some((l - 19) / 4),
-            (2, true) if matches!(l, 19 | 23 | 27 | 31 | 35) => Some((l - 19) / 4),
-            (3, true) if matches!(l, 20 | 24 | 28 | 32 | 36) => Some((l / 4) - 5),
-            _ => None,
-        };
-        if let Some(ti) = tap_idx {
-            self.record_tap(ti, hc_post, hc_normed, x_mixed, src_row0, 0, rows)?;
-        }
-        Ok(())
+        self.maybe_record_layer_tap_mode(
+            l, is_mlp_hc, hc_post, hc_normed, x_mixed, src_row0, rows, false,
+        )
     }
 
     /// Advances `ctx_end` by `skipped` positions that fall outside the trailing `2048`-token window.

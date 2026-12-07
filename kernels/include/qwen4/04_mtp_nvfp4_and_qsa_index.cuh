@@ -927,6 +927,16 @@ __device__ __forceinline__ void cp_async4_ca(void* smem_dst, const void* gmem_sr
 #endif
 }
 
+__device__ __forceinline__ void cp_async4_ca_pred(void* smem_dst, const void* gmem_src, bool valid) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    const int sz = valid ? 4 : 0;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sa), "l"(gmem_src), "r"(sz) : "memory");
+#else
+    *reinterpret_cast<uint32_t*>(smem_dst) = valid ? *reinterpret_cast<const uint32_t*>(gmem_src) : 0u;
+#endif
+}
+
 __device__ __forceinline__ void mma_nvfp4_sm120_m16n8k64(
     float (&c)[4],
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -2454,7 +2464,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_score_blocks_tc(
     const int blk_base = static_cast<int>(blockIdx.x) * 32;
     const int max_q_pos = start_pos + ((q_cta + 15 < B) ? (q_cta + 15) : (B - 1));
     const int max_n_blocks = (max_q_pos + 1) >> 2;
-    if (max_n_blocks <= 512 || blk_base >= max_n_blocks) return;
+    if (max_n_blocks <= 512 || blk_base >= max_n_blocks) { q4_pdl_wait(); q4_pdl_trigger(); return; }
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;   // 0..7
@@ -2464,28 +2474,37 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_score_blocks_tc(
     __shared__ uint32_t sA[4][16][68];            // 17,408 B
     __shared__ uint32_t sB[32][68];               //  8,704 B (`25.5 KiB` SMEM -> `2 CTAs/SM` inside `64 KiB` carveout!)
 
+    q4_pdl_wait();
     #pragma unroll
-    for (int s = 0; s < 16; ++s) {
-        const int idx = tid + s * 256;            // 0..4095
-        const int qg = idx >> 10;                 // 0..3
-        const int r = (idx >> 6) & 15;            // 0..15
-        const int kp = idx & 63;                  // 0..63 (`f16x2`)
+    for (int s = 0; s < 4; ++s) {
+        const int idx = tid + s * 256;            // 0..1023 (`64` rows x `16` uint4 = `16 KiB` vectorized!)
+        const int qg = idx >> 8;                  // 0..3
+        const int r = (idx >> 4) & 15;            // 0..15
+        const int q16 = idx & 15;                 // 0..15 (`uint4` = `8` FP16s)
         const int q_local = r & 3;
         const int ih = ((r >> 3) << 1) | ((r >> 2) & 1);
         const int qt = q_cta + qg * 4 + q_local;
-        sA[qg][r][kp] = (qt < B)
-            ? reinterpret_cast<const uint32_t*>(idx_q_fp16 + (static_cast<size_t>(qt) * 4u + ih) * 128u)[kp]
-            : 0u;
+        const uint4 v = (qt < B)
+            ? reinterpret_cast<const uint4*>(idx_q_fp16 + (static_cast<size_t>(qt) * 4u + ih) * 128u)[q16]
+            : make_uint4(0u, 0u, 0u, 0u);
+        sA[qg][r][q16 * 4 + 0] = v.x;
+        sA[qg][r][q16 * 4 + 1] = v.y;
+        sA[qg][r][q16 * 4 + 2] = v.z;
+        sA[qg][r][q16 * 4 + 3] = v.w;
     }
     #pragma unroll
-    for (int s = 0; s < 8; ++s) {
-        const int idx = tid + s * 256;            // 0..2047
-        const int c = idx >> 6;                   // 0..31
-        const int kp = idx & 63;                  // 0..63
+    for (int s = 0; s < 2; ++s) {
+        const int idx = tid + s * 256;            // 0..511 (`32` blocks x `16` uint4 = `8 KiB` vectorized!)
+        const int c = idx >> 4;                   // 0..31
+        const int q16 = idx & 15;                 // 0..15
         const int blk = blk_base + c;
-        sB[c][kp] = (blk < max_n_blocks)
-            ? reinterpret_cast<const uint32_t*>(idx_block_k_fp16 + static_cast<size_t>(blk) * 128u)[kp]
-            : 0u;
+        const uint4 v = (blk < max_n_blocks)
+            ? reinterpret_cast<const uint4*>(idx_block_k_fp16 + static_cast<size_t>(blk) * 128u)[q16]
+            : make_uint4(0u, 0u, 0u, 0u);
+        sB[c][q16 * 4 + 0] = v.x;
+        sB[c][q16 * 4 + 1] = v.y;
+        sB[c][q16 * 4 + 2] = v.z;
+        sB[c][q16 * 4 + 3] = v.w;
     }
     __syncthreads();
 
@@ -2518,6 +2537,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_score_blocks_tc(
             }
         }
     }
+    q4_pdl_trigger();
 }
 
 // Q5. SM120-Verified Deterministic Radix Top-512 Compact Selector (`57,492 B = 56.14 KiB <= 64 KiB` carveout!).

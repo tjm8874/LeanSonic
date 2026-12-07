@@ -43,6 +43,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     (`PR #1148` / `PR #1151`, MIT License — Issue `#454`): replacing `float[n_vocab]` H2D logit
     mask transfers with 32x-smaller `(n_vocab + 31) / 32` `uint32_t` allow bitsets and Jump-Forward
     deterministic literal continuation + speculative draft pruning
+  - long-context (`16K` / `64K`) wide-prefill architectural telemetry & clean-room 5-pillar
+    redesign (`v0.7.0` / `PR #1542`, MIT License — Issue `#530`): epilogue-fused `Block-128 FP8/INT8`
+    activation emission paired with L2-grouped persistent + shape-only `Split-K` `mxf8f6f4 FP8` /
+    `W8A8 INT8` Tensor Core Dense GEMMs, persistent stationary-`(exp, bn)` `BM_tok = 256/64` `W4A4 NVFP4`
+    (`mxf4nvf4.block_scale`) Grouped MoE prefill with Block-32 E4M3 `moe_down_out` compression,
+    zero-`hc_normed` Scaled-FP16 `pf_hc` & L2-resident `pf_x_bf16` Hyper-Connection chain with fused
+    `block_inj` and Blackwell PDL weight preloading, `O(log 512)` parallel-merged `2q_sparse` /
+    `2q_sparse_i8` (native `m16n8k32` INT8 TC) `cp.async.cg` KV-prefetched QSA FlashAttention +
+    L2-subbatched `2 CTAs/SM` `float4` Radix Top-512 indexing, and zero-copy GDN Chunk-64 prefill
+    (on-the-fly Value causal conv1d + uniform `96`-CTA `1 CTA/SM` XOR-swizzled WY scan)
 
 ## Strata
 
