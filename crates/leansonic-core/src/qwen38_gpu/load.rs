@@ -563,6 +563,7 @@ impl Qwen38GpuEngine {
             cert_head_proxy_bytes: 0,
             kv_bytes_per_token_fp16: 0,
             kv_bytes_per_token_int8: 0,
+            kv_bytes_per_token_nvfp4: 0,
             basin_kv_bytes_per_seq: 0,
             peak_scratch_bytes: 0,
             reserve_bytes: expert_vram_reserve,

@@ -86,6 +86,7 @@ pub fn run_sku_portability_audit() -> Result<String, String> {
         cert_head_proxy_bytes: 257 * mib,
         kv_bytes_per_token_fp16: 8 * 8 * 128 * 4,
         kv_bytes_per_token_int8: 8 * 8 * 128 * 2,
+        kv_bytes_per_token_nvfp4: 0,
         basin_kv_bytes_per_seq: 128 * mib,
         peak_scratch_bytes: 256 * mib,
         reserve_bytes: 128 * mib,

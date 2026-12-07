@@ -368,6 +368,7 @@ impl Inkling2GpuEngine {
             cert_head_proxy_bytes: 257 * 1024 * 1024,
             kv_bytes_per_token_fp16: 8 * N_KV * HD * 4,
             kv_bytes_per_token_int8: 8 * N_KV * HD * 2,
+            kv_bytes_per_token_nvfp4: 0,
             basin_kv_bytes_per_seq: 128 * 1024 * 1024,
             peak_scratch_bytes: 256 * 1024 * 1024,
             reserve_bytes: 128 * 1024 * 1024,

@@ -738,6 +738,27 @@ mod prompt_text_tests {
         assert_eq!(qc.reasoning_bytes, b"maybe ");
         assert_eq!(qc.text_bytes, b"RAVEN-731");
         assert!(qc.answer_complete);
+
+        // Quasar v0.18.0 edge-case audit (Issue #543): EOS (`<|im_end|>` / `<|endoftext|>`)
+        // arriving mid-reasoning (before `</think>`) must terminate cleanly without leaking
+        // partial reasoning into visible `text_bytes`.
+        for eos_tok in [QWEN_TOK_IM_END, crate::QWEN_TOK_ENDOFTEXT] {
+            let mut qe = QwenChannelDecoder::new(true);
+            assert_eq!(
+                qe.push_token_with(1, false, fake_vocab),
+                ActiveChannel::Thinking
+            );
+            assert_eq!(
+                qe.push_token_with(eos_tok, true, fake_vocab),
+                ActiveChannel::None
+            );
+            qe.finish(true);
+            assert!(
+                qe.text_bytes.is_empty(),
+                "mid-reasoning EOS must never leak reasoning into visible content"
+            );
+            assert_eq!(qe.reasoning_bytes, b"maybe ");
+        }
     }
 
     #[test]

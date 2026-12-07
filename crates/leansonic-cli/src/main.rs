@@ -385,6 +385,11 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --ctx: {raw}"))?;
                 env::set_var("LEANSONIC_CTX", raw);
             }
+            "--kv" => {
+                i += 1;
+                let kv_mode = args.get(i).ok_or("missing value after --kv")?;
+                env::set_var("LEANSONIC_KV", kv_mode);
+            }
             "-n" | "--max-tokens" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --max-tokens")?;
@@ -2390,6 +2395,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --ctx: {raw}"))?;
                 env::set_var("LEANSONIC_CTX", raw);
+            }
+            "--kv" => {
+                i += 1;
+                let kv_mode = args.get(i).ok_or("missing value after --kv")?;
+                env::set_var("LEANSONIC_KV", kv_mode);
             }
             "--spec" => {
                 i += 1;

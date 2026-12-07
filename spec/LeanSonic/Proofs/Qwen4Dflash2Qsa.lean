@@ -435,4 +435,31 @@ theorem q4_ms_verify_graph_budget_bounded (nVerifyGraphs nDraftGraphs : Nat)
     nVerifyGraphs * 4 + nDraftGraphs * 4 + 441 + 28 < 600 := by
   omega
 
+/-! ### Phase 14 (`v2.17.0` / Issue `#543`): In-Place NVFP4 QSA Sparse KV (`E2M1` + Per-32 FP16 Scale) -/
+
+def q4V2170Nvfp4KvKernels : List KernelResourceSpec := [
+  { name := "q4_pf_qsa_flash_attn_nvfp4", threadsPerCta := 256, rawRegsPerThread := 58, userSmemPerCtaBytes := 0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }]
+
+theorem q4_v2170_nvfp4_kv_kernels_sm120_valid :
+    q4V2170Nvfp4KvKernels.all checkSm120Kernel = true := by decide
+
+/-- Exhaustive 4-bit E2M1 nibble packing/unpacking bijection for 8 nibbles packed into one `uint32_t`
+    at arbitrary slot `idx ∈ 0..7` (models `q4_qsa_norm_rope_kv_write_body` and `q4_qsa_attn_decode_body`). -/
+def checkE2m1NibbleSlotExact : Bool :=
+  (List.range 8).all fun idx =>
+    (List.range 16).all fun nib =>
+      let packed := nib <<< (idx * 4)
+      let unpacked := (packed >>> (idx * 4)) &&& 15
+      unpacked == nib
+
+theorem q4_nvfp4_e2m1_8nibble_pack_unpack_exact :
+    checkE2m1NibbleSlotExact = true := by decide
+
+/-- Warp-lane to per-32 group scale mapping (`lane ∈ 0..31` owns 8 consecutive dims `[lane*8 .. lane*8+7]`
+    sharing exactly one scale group `grp = lane / 4 ∈ 0..7`), covering all `256` head dims with zero
+    cross-group boundary crossings inside any lane's 8-element register slice. -/
+theorem q4_nvfp4_group32_lane_mapping (lane e : Nat) (hl : lane < 32) (he : e < 8) :
+    (lane * 8 + e) / 32 = lane / 4 ∧ lane / 4 < 8 ∧ lane * 8 + e < 256 := by
+  omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

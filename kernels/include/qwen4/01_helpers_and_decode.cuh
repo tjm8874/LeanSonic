@@ -1609,6 +1609,31 @@ extern "C" __global__ void __launch_bounds__(1024, 1) q4_ms_gdn_decode_step(
 }
 
 // 7. Full-Attention QSA: Q/K RMSNorm + Partial RoPE (64 dims) + KV Cache Write (FP16 or INT8).
+// Branchless IEEE FP4 E2M1 (sign + 2-bit exp + 1-bit mantissa) register decode & quantize (#543).
+// Magnitudes: {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}, bit-exact across all 16 codes, zero LUT loads.
+__device__ __forceinline__ float q4_e2m1_to_f32(uint32_t nib) {
+    const uint32_t m = nib & 7u;
+    uint32_t fbits = (m < 2u)
+        ? (m ? 0x3f000000u : 0u)
+        : ((((m >> 1) + 126u) << 23) | ((m & 1u) << 22));
+    fbits |= (nib & 8u) << 28;
+    return __uint_as_float(fbits);
+}
+
+__device__ __forceinline__ uint32_t q4_f32_to_e2m1_nibble(float x) {
+    const uint32_t sign = (x < 0.0f) ? 8u : 0u;
+    const float a = fabsf(x);
+    const uint32_t m =
+        static_cast<uint32_t>(a >= 0.25f) +
+        static_cast<uint32_t>(a >= 0.75f) +
+        static_cast<uint32_t>(a >= 1.25f) +
+        static_cast<uint32_t>(a >= 1.75f) +
+        static_cast<uint32_t>(a >= 2.5f)  +
+        static_cast<uint32_t>(a >= 3.5f)  +
+        static_cast<uint32_t>(a >= 5.0f);
+    return sign | m;
+}
+
 __device__ __forceinline__ void q4_qsa_norm_rope_kv_write_body(
     const float* q_proj_8192,              // [16, 512]
     const float* k_proj_512,               // [2, 256]
@@ -1682,9 +1707,49 @@ __device__ __forceinline__ void q4_qsa_norm_rope_kv_write_body(
             k_rot = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
         const size_t dst_off = (static_cast<size_t>(kv_slot) * kQ4QsaNKV + hkv) * 256 + d;
-        if (!kv_int8) {
+        if (kv_int8 == 0) {
             reinterpret_cast<uint16_t*>(k_cache)[dst_off] = f32_to_f16(k_rot);
             reinterpret_cast<uint16_t*>(v_cache)[dst_off] = f32_to_f16(vv);
+        } else if (kv_int8 == 2) {
+            // In-place NVFP4 (4-bit E2M1 + per-32-elem FP16 group scale, #543):
+            // 8 warps = 8 groups of 32 dims; zero extra __syncthreads(), zero SMEM, 5.625 KiB/tok (-44.2% vs INT8).
+            const int lane = d & 31;
+            const int grp = d >> 5;
+            const float kmax = fmaxf(warp_max(fabsf(k_rot)), 1e-6f);
+            const float vmax = fmaxf(warp_max(fabsf(vv)), 1e-6f);
+            const float ks = kmax * (1.0f / 6.0f);
+            const float vs = vmax * (1.0f / 6.0f);
+            const float inv_ks = 6.0f * ptx_rcp_nr(kmax);
+            const float inv_vs = 6.0f * ptx_rcp_nr(vmax);
+            const size_t hs = static_cast<size_t>(kv_slot) * kQ4QsaNKV + hkv;
+            if (lane == 0) {
+                k_scales[hs * 8u + grp] = f32_to_f16(ks);
+                v_scales[hs * 8u + grp] = f32_to_f16(vs);
+            }
+            const uint32_t kn0 = q4_f32_to_e2m1_nibble(k_rot * inv_ks);
+            const uint32_t vn0 = q4_f32_to_e2m1_nibble(vv * inv_vs);
+            const uint32_t kn1 = __shfl_down_sync(0xffffffffu, kn0, 1);
+            const uint32_t kn2 = __shfl_down_sync(0xffffffffu, kn0, 2);
+            const uint32_t kn3 = __shfl_down_sync(0xffffffffu, kn0, 3);
+            const uint32_t kn4 = __shfl_down_sync(0xffffffffu, kn0, 4);
+            const uint32_t kn5 = __shfl_down_sync(0xffffffffu, kn0, 5);
+            const uint32_t kn6 = __shfl_down_sync(0xffffffffu, kn0, 6);
+            const uint32_t kn7 = __shfl_down_sync(0xffffffffu, kn0, 7);
+            const uint32_t vn1 = __shfl_down_sync(0xffffffffu, vn0, 1);
+            const uint32_t vn2 = __shfl_down_sync(0xffffffffu, vn0, 2);
+            const uint32_t vn3 = __shfl_down_sync(0xffffffffu, vn0, 3);
+            const uint32_t vn4 = __shfl_down_sync(0xffffffffu, vn0, 4);
+            const uint32_t vn5 = __shfl_down_sync(0xffffffffu, vn0, 5);
+            const uint32_t vn6 = __shfl_down_sync(0xffffffffu, vn0, 6);
+            const uint32_t vn7 = __shfl_down_sync(0xffffffffu, vn0, 7);
+            if ((lane & 7) == 0) {
+                reinterpret_cast<uint32_t*>(k_cache)[hs * 32u + (d >> 3)] =
+                    kn0 | (kn1 << 4) | (kn2 << 8) | (kn3 << 12) |
+                    (kn4 << 16) | (kn5 << 20) | (kn6 << 24) | (kn7 << 28);
+                reinterpret_cast<uint32_t*>(v_cache)[hs * 32u + (d >> 3)] =
+                    vn0 | (vn1 << 4) | (vn2 << 8) | (vn3 << 12) |
+                    (vn4 << 16) | (vn5 << 20) | (vn6 << 24) | (vn7 << 28);
+            }
         } else {
             float km = warp_max(fabsf(k_rot));
             float vm = warp_max(fabsf(vv));
@@ -1842,7 +1907,7 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
     // Zero-SMEM, zero-barrier 128-bit `uint4` coalesced per-lane KV sweep (`0-ULP` exact!):
     // Each lane `lane` (`0..31`) exclusively consumes elements `[lane * 8 .. lane * 8 + 7]`,
     // and all 8 Q-head warps in the CTA share the same `hkv` via L1 broadcast (`128 KiB` L1 intact).
-    if (!kv_int8) {
+    if (kv_int8 == 0) {
         for (int it = i_beg; it < i_end; ++it) {
             const int raw_t = use_sparse
                 ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
@@ -1880,6 +1945,53 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             acc[5] = fmaf(acc[5], exp_old, exp_cur * f16_to_f32(vu4.z >> 16));
             acc[6] = fmaf(acc[6], exp_old, exp_cur * f16_to_f32(vu4.w & 0xFFFFu));
             acc[7] = fmaf(acc[7], exp_old, exp_cur * f16_to_f32(vu4.w >> 16));
+            l = fmaf(l, exp_old, exp_cur);
+            m = m_new;
+        }
+    } else if (kv_int8 == 2) {
+        // In-place register-decoded NVFP4 QSA Sparse Decode (#543):
+        // 4 B/lane packed E2M1 load + 1 per-32-elem FP16 scale factored outside inner 8-elem dot/accum.
+        const int grp = lane >> 2;
+        for (int it = i_beg; it < i_end; ++it) {
+            const int raw_t = use_sparse
+                ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
+                : it;
+            const int t = (tree_base_pos >= 0 && raw_t >= tree_base_pos)
+                ? (tree_base_pos + static_cast<int>(
+                    (((raw_t - tree_base_pos) < 8)
+                        ? (anc_lo >> ((raw_t - tree_base_pos) * 4))
+                        : (anc_hi >> ((raw_t - tree_base_pos - 8) * 4))) & 0xFu))
+                : ((skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t);
+            const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
+            const float ks = f16_to_f32(k_scales[hs * 8u + grp]);
+            const float vs = f16_to_f32(v_scales[hs * 8u + grp]);
+            const uint32_t kw = reinterpret_cast<const uint32_t*>(k_cache)[hs * 32u + lane];
+            const uint32_t vw = reinterpret_cast<const uint32_t*>(v_cache)[hs * 32u + lane];
+
+            float dot_raw = 0.0f;
+            dot_raw = fmaf(qv[0], q4_e2m1_to_f32(kw & 0xFu),         dot_raw);
+            dot_raw = fmaf(qv[1], q4_e2m1_to_f32((kw >> 4) & 0xFu),  dot_raw);
+            dot_raw = fmaf(qv[2], q4_e2m1_to_f32((kw >> 8) & 0xFu),  dot_raw);
+            dot_raw = fmaf(qv[3], q4_e2m1_to_f32((kw >> 12) & 0xFu), dot_raw);
+            dot_raw = fmaf(qv[4], q4_e2m1_to_f32((kw >> 16) & 0xFu), dot_raw);
+            dot_raw = fmaf(qv[5], q4_e2m1_to_f32((kw >> 20) & 0xFu), dot_raw);
+            dot_raw = fmaf(qv[6], q4_e2m1_to_f32((kw >> 24) & 0xFu), dot_raw);
+            dot_raw = fmaf(qv[7], q4_e2m1_to_f32((kw >> 28) & 0xFu), dot_raw);
+
+            const float score = warp_sum(dot_raw * ks) * scale;
+            const float m_new = fmaxf(m, score);
+            const float exp_old = ptx_exp(m - m_new);
+            const float exp_cur = ptx_exp(score - m_new);
+            const float wv = exp_cur * vs;
+
+            acc[0] = fmaf(acc[0], exp_old, wv * q4_e2m1_to_f32(vw & 0xFu));
+            acc[1] = fmaf(acc[1], exp_old, wv * q4_e2m1_to_f32((vw >> 4) & 0xFu));
+            acc[2] = fmaf(acc[2], exp_old, wv * q4_e2m1_to_f32((vw >> 8) & 0xFu));
+            acc[3] = fmaf(acc[3], exp_old, wv * q4_e2m1_to_f32((vw >> 12) & 0xFu));
+            acc[4] = fmaf(acc[4], exp_old, wv * q4_e2m1_to_f32((vw >> 16) & 0xFu));
+            acc[5] = fmaf(acc[5], exp_old, wv * q4_e2m1_to_f32((vw >> 20) & 0xFu));
+            acc[6] = fmaf(acc[6], exp_old, wv * q4_e2m1_to_f32((vw >> 24) & 0xFu));
+            acc[7] = fmaf(acc[7], exp_old, wv * q4_e2m1_to_f32((vw >> 28) & 0xFu));
             l = fmaf(l, exp_old, exp_cur);
             m = m_new;
         }

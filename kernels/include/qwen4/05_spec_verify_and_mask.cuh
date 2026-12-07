@@ -2321,13 +2321,25 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
             void* v_cache = reinterpret_cast<void*>(qkv_ptrs[1]);
             uint16_t* k_scales = reinterpret_cast<uint16_t*>(qkv_ptrs[2]);
             uint16_t* v_scales = reinterpret_cast<uint16_t*>(qkv_ptrs[3]);
+            const int kv_mode = static_cast<int>(rb_meta_u64[y * 4 + 3]);
             if (tree_mode != 0) {
                 for (int m = 0; m < k_keep; ++m) {
                     const int r = step_metas[85 + m];
                     if (r == m) continue;
                     const size_t src_hs = static_cast<size_t>(sp + r) * 2u + hkv;
                     const size_t dst_hs = static_cast<size_t>(sp + m) * 2u + hkv;
-                    if (k_scales != nullptr) {
+                    if (kv_mode == 2 && k_scales != nullptr) {
+                        if (d < 32) {
+                            reinterpret_cast<uint32_t*>(k_cache)[dst_hs * 32u + d] =
+                                reinterpret_cast<const uint32_t*>(k_cache)[src_hs * 32u + d];
+                            reinterpret_cast<uint32_t*>(v_cache)[dst_hs * 32u + d] =
+                                reinterpret_cast<const uint32_t*>(v_cache)[src_hs * 32u + d];
+                        }
+                        if (d < 8) {
+                            k_scales[dst_hs * 8u + d] = k_scales[src_hs * 8u + d];
+                            v_scales[dst_hs * 8u + d] = v_scales[src_hs * 8u + d];
+                        }
+                    } else if (k_scales != nullptr) {
                         if (d < 64) {
                             reinterpret_cast<uint32_t*>(k_cache)[dst_hs * 64u + d] =
                                 reinterpret_cast<const uint32_t*>(k_cache)[src_hs * 64u + d];
@@ -2350,7 +2362,18 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
                 for (int m = 0; m < acc_m; ++m) {
                     const size_t src_hs = static_cast<size_t>(sp + split_m + m) * 2u + hkv;
                     const size_t dst_hs = static_cast<size_t>(sp + split_parent + 1 + m) * 2u + hkv;
-                    if (k_scales != nullptr) {
+                    if (kv_mode == 2 && k_scales != nullptr) {
+                        if (d < 32) {
+                            reinterpret_cast<uint32_t*>(k_cache)[dst_hs * 32u + d] =
+                                reinterpret_cast<const uint32_t*>(k_cache)[src_hs * 32u + d];
+                            reinterpret_cast<uint32_t*>(v_cache)[dst_hs * 32u + d] =
+                                reinterpret_cast<const uint32_t*>(v_cache)[src_hs * 32u + d];
+                        }
+                        if (d < 8) {
+                            k_scales[dst_hs * 8u + d] = k_scales[src_hs * 8u + d];
+                            v_scales[dst_hs * 8u + d] = v_scales[src_hs * 8u + d];
+                        }
+                    } else if (k_scales != nullptr) {
                         if (d < 64) {
                             reinterpret_cast<uint32_t*>(k_cache)[dst_hs * 64u + d] =
                                 reinterpret_cast<const uint32_t*>(k_cache)[src_hs * 64u + d];

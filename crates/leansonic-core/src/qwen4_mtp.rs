@@ -173,6 +173,11 @@ impl Q4VerifySnap {
                     } else {
                         0
                     };
+                    rb_meta_host[(30 + qi) * 4 + 3] = match k_scales.as_ref() {
+                        None => 0u64,
+                        Some(_) if k_cache.byte_len == max_ctx * 2 * 128 => 2u64,
+                        Some(_) => 1u64,
+                    };
                     let qbase = 180 + qi * 6;
                     rb_meta_host[qbase] = k_cache.ptr;
                     rb_meta_host[qbase + 1] = v_cache.ptr;
@@ -486,14 +491,21 @@ impl Qwen4GpuEngine {
             })
         };
 
-        let kv_bytes = self.max_ctx * 2 * 256 * if self.kv_int8 { 1 } else { 2 };
-        let (k_scales, v_scales) = if self.kv_int8 {
-            (
+        let kv_bytes = match self.kv_mode {
+            2 => self.max_ctx * 2 * 128,
+            1 => self.max_ctx * 2 * 256,
+            _ => self.max_ctx * 2 * 256 * 2,
+        };
+        let (k_scales, v_scales) = match self.kv_mode {
+            2 => (
+                Some(DeviceBuf::alloc_zeroed(ctx, self.max_ctx * 2 * 8 * 2)?),
+                Some(DeviceBuf::alloc_zeroed(ctx, self.max_ctx * 2 * 8 * 2)?),
+            ),
+            1 => (
                 Some(DeviceBuf::alloc_zeroed(ctx, self.max_ctx * 4)?),
                 Some(DeviceBuf::alloc_zeroed(ctx, self.max_ctx * 4)?),
-            )
-        } else {
-            (None, None)
+            ),
+            _ => (None, None),
         };
         let sp = "mtp.layers.0.self_attn";
         let max_idx_blocks = (self.max_ctx >> 2) + 16;
@@ -1424,7 +1436,7 @@ impl Qwen4GpuEngine {
                 let mut ks = k_scales.as_ref().map_or(0, |b| b.ptr);
                 let mut vs = v_scales.as_ref().map_or(0, |b| b.ptr);
                 let mut sm = metas_ptr;
-                let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                let mut ki8 = self.kv_mode;
                 let mut zc = self.zero_centered;
                 let mut a_kv: [*mut c_void; 15] = [
                     (&mut qp_null as *mut CUdeviceptr).cast(),
@@ -1917,7 +1929,7 @@ impl Qwen4GpuEngine {
                         let mut ks = k_scales.as_ref().map_or(0, |b| b.ptr);
                         let mut vs = v_scales.as_ref().map_or(0, |b| b.ptr);
                         let mut sp = sub_pos;
-                        let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                        let mut ki8 = self.kv_mode;
                         let mut zc = self.zero_centered;
                         let mut a_kv: [*mut c_void; 15] = [
                             (&mut qp_null as *mut CUdeviceptr).cast(),
@@ -2174,7 +2186,7 @@ impl Qwen4GpuEngine {
             let mut ks = k_scales.as_ref().map(|b| b.ptr).unwrap_or(0);
             let mut vs = v_scales.as_ref().map(|b| b.ptr).unwrap_or(0);
             let mut sm = meta_ptr;
-            let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+            let mut ki8 = self.kv_mode;
             let mut zc = self.zero_centered;
             let mut a1: [*mut c_void; 15] = [
                 (&mut qp as *mut CUdeviceptr).cast(),
@@ -4526,7 +4538,7 @@ impl Qwen4GpuEngine {
                         let mut ks = k_scales.as_ref().map(|x| x.ptr).unwrap_or(0);
                         let mut vs = v_scales.as_ref().map(|x| x.ptr).unwrap_or(0);
                         let mut sm = d_metas_base;
-                        let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                        let mut ki8 = self.kv_mode;
                         let mut zc = self.zero_centered;
                         let mut a1: [*mut c_void; 15] = [
                             (&mut qp as *mut CUdeviceptr).cast(),
@@ -4642,7 +4654,7 @@ impl Qwen4GpuEngine {
                         let mut so = vsnap.d_qsa_split_out_b.ptr;
                         let mut sml = vsnap.d_qsa_split_ml_b.ptr;
                         let mut sm = d_metas_base;
-                        let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
+                        let mut ki8 = self.kv_mode;
                         let mut a2: [*mut c_void; 10] = [
                             (&mut qo as *mut CUdeviceptr).cast(),
                             (&mut kc as *mut CUdeviceptr).cast(),

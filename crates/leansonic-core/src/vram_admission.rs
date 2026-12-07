@@ -26,6 +26,7 @@ pub const DEFAULT_VRAM_RESERVE_BYTES: usize = VRAM_ADMISSION_DEFAULT_RESERVE_MIB
 pub enum KvMode {
     DenseFp16,
     DenseInt8,
+    DenseNvfp4,
     BasinKv,
 }
 
@@ -46,6 +47,7 @@ pub struct ModelFootprint {
     pub cert_head_proxy_bytes: usize,
     pub kv_bytes_per_token_fp16: usize,
     pub kv_bytes_per_token_int8: usize,
+    pub kv_bytes_per_token_nvfp4: usize,
     pub basin_kv_bytes_per_seq: usize,
     pub peak_scratch_bytes: usize,
     pub reserve_bytes: usize,
@@ -60,6 +62,7 @@ impl ModelFootprint {
         match mode {
             KvMode::DenseFp16 => ctx == 0 || n_seqs == 0 || self.kv_bytes_per_token_fp16 > 0,
             KvMode::DenseInt8 => ctx == 0 || n_seqs == 0 || self.kv_bytes_per_token_int8 > 0,
+            KvMode::DenseNvfp4 => ctx == 0 || n_seqs == 0 || self.kv_bytes_per_token_nvfp4 > 0,
             KvMode::BasinKv => self.basin_kv_bytes_per_seq > 0,
         }
     }
@@ -73,6 +76,9 @@ impl ModelFootprint {
             KvMode::DenseInt8 => ctx
                 .saturating_mul(n_seqs)
                 .saturating_mul(self.kv_bytes_per_token_int8),
+            KvMode::DenseNvfp4 => ctx
+                .saturating_mul(n_seqs)
+                .saturating_mul(self.kv_bytes_per_token_nvfp4),
             KvMode::BasinKv => n_seqs.saturating_mul(self.basin_kv_bytes_per_seq),
         }
     }
@@ -340,6 +346,7 @@ mod tests {
             cert_head_proxy_bytes: 257 * MIB,
             kv_bytes_per_token_fp16: 32_768,
             kv_bytes_per_token_int8: 16_384,
+            kv_bytes_per_token_nvfp4: 0,
             basin_kv_bytes_per_seq: 128 * MIB,
             peak_scratch_bytes: 1_100 * MIB,
             reserve_bytes: DEFAULT_VRAM_RESERVE_BYTES,
@@ -356,6 +363,7 @@ mod tests {
             cert_head_proxy_bytes: 257 * MIB,
             kv_bytes_per_token_fp16: 32_768,
             kv_bytes_per_token_int8: 16_384,
+            kv_bytes_per_token_nvfp4: 0,
             basin_kv_bytes_per_seq: 128 * MIB,
             peak_scratch_bytes: 1_100 * MIB,
             reserve_bytes: DEFAULT_VRAM_RESERVE_BYTES,
@@ -372,6 +380,7 @@ mod tests {
             cert_head_proxy_bytes: 512 * MIB,
             kv_bytes_per_token_fp16: 65_536,
             kv_bytes_per_token_int8: 32_768,
+            kv_bytes_per_token_nvfp4: 0,
             basin_kv_bytes_per_seq: 256 * MIB,
             peak_scratch_bytes: 1_800 * MIB,
             reserve_bytes: FLIST_Q38_VRAM_RESERVE_BYTES,
@@ -438,8 +447,9 @@ mod tests {
             bytes_per_expert_layer: 297 * MIB,
             unembed_bytes: 492 * MIB,
             cert_head_proxy_bytes: 0,
-            kv_bytes_per_token_fp16: 20 * 1024,
-            kv_bytes_per_token_int8: 10 * 1024,
+            kv_bytes_per_token_fp16: 20_480,
+            kv_bytes_per_token_int8: 10_320,
+            kv_bytes_per_token_nvfp4: 5_760,
             basin_kv_bytes_per_seq: 0,
             peak_scratch_bytes: 128 * MIB,
             reserve_bytes: 256 * MIB,
@@ -449,6 +459,18 @@ mod tests {
             solve_vram_plan(16 * GIB, &qwen4_tier_fp, 1_048_576, 32, KvMode::BasinKv),
             AdmissionResult::UnsupportedKvMode(KvMode::BasinKv)
         );
+        // Issue #543: 1M ctx NVFP4 QSA KV = 1_048_576 * 5_760 = 5.625 GiB, fitting on 32 GiB GPU
+        // with full 40/40 VRAM expert residency (`total_used <= 32 GiB`).
+        let q4_1m_kv = qwen4_tier_fp.kv_footprint_bytes(1_048_576, 1, KvMode::DenseNvfp4);
+        assert_eq!(q4_1m_kv, 1_048_576 * 5_760);
+        match solve_vram_plan(32 * GIB, &qwen4_tier_fp, 1_048_576, 1, KvMode::DenseNvfp4) {
+            AdmissionResult::Admitted(plan) => {
+                assert_eq!(plan.resident_layers, 40);
+                assert_eq!(plan.spilled_layers, 0);
+                assert!(plan.total_used_bytes <= 32 * GIB);
+            }
+            other => panic!("Qwen4 1M ctx NVFP4 must fit 40/40 on 32 GiB, got {other:?}"),
+        }
     }
 
     #[test]

@@ -557,7 +557,7 @@ impl Qwen4LoopAdapterGpu {
         adapter_path: &Path,
         mode: Qwen4LoopPassesMode,
         max_ctx: usize,
-        kv_int8: bool,
+        kv_mode: i32,
     ) -> Result<Self, String> {
         let (st_path, json_path) = resolve_q4_adapter_files(adapter_path)?;
         let sha256 = sha256_file_hex(&st_path)?;
@@ -639,7 +639,16 @@ impl Qwen4LoopAdapterGpu {
         let mut pass_gates = Vec::with_capacity(extra_cnt);
         let mut extra_passes = Vec::with_capacity(extra_cnt);
 
-        let kv_elem_bytes = if kv_int8 { 1usize } else { 2usize };
+        let kv_bytes = match kv_mode {
+            2 => max_ctx * 2 * 128,
+            1 => max_ctx * 2 * 256,
+            _ => max_ctx * 2 * 256 * 2,
+        };
+        let kv_scale_bytes = match kv_mode {
+            2 => max_ctx * 2 * 8 * 2,
+            1 => max_ctx * 2 * 2,
+            _ => 0,
+        };
         let max_idx_blocks = (max_ctx >> 2) + 16;
 
         for p in 1..=extra_cnt {
@@ -737,15 +746,15 @@ impl Qwen4LoopAdapterGpu {
                 let l = Q4_LOOP_CORE_START + core_i;
                 if l % 4 == 3 {
                     core_states.push(Q4LoopCoreStateGpu::Qsa {
-                        k_cache: DeviceBuf::alloc_zeroed(ctx, max_ctx * 2 * 256 * kv_elem_bytes)?,
-                        v_cache: DeviceBuf::alloc_zeroed(ctx, max_ctx * 2 * 256 * kv_elem_bytes)?,
-                        k_scales: if kv_int8 {
-                            Some(DeviceBuf::alloc_zeroed(ctx, max_ctx * 2 * 2)?)
+                        k_cache: DeviceBuf::alloc_zeroed(ctx, kv_bytes)?,
+                        v_cache: DeviceBuf::alloc_zeroed(ctx, kv_bytes)?,
+                        k_scales: if kv_scale_bytes > 0 {
+                            Some(DeviceBuf::alloc_zeroed(ctx, kv_scale_bytes)?)
                         } else {
                             None
                         },
-                        v_scales: if kv_int8 {
-                            Some(DeviceBuf::alloc_zeroed(ctx, max_ctx * 2 * 2)?)
+                        v_scales: if kv_scale_bytes > 0 {
+                            Some(DeviceBuf::alloc_zeroed(ctx, kv_scale_bytes)?)
                         } else {
                             None
                         },
