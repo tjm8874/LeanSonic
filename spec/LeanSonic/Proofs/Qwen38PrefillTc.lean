@@ -183,51 +183,74 @@ inner product identically (`sfa * sfb * dot = dot`) while unlocking full `1.0×`
 theorem mxfp8_unit_scale_equiv_unscaled (dot : Int) :
     (1 : Int) * 1 * dot = dot := by omega
 
-/-- `ValidSm120Kernel` occupancy & carveout proof for the 4 `Issue #318` `mxf8f6f4` Dense Prefill
-kernels (`q38_prefill_quant_e4m3`, `q38_prefill_unpack_w_e4m3`, `q38_prefill_mxfp8_gemm_128`,
-`q38_prefill_mxfp8_gemm_64x128`). -/
+/-- Canonical `KernelResourceSpec` catalog for all 4 `Issue #318` `mxf8f6f4` Dense Prefill kernels
+    (`q38_prefill_quant_e4m3`, `q38_prefill_unpack_w_e4m3`, `q38_prefill_mxfp8_gemm_128`,
+    `q38_prefill_mxfp8_gemm_64x128`), bound directly to `mxfp8_prefill_kernels_valid` (#540). -/
+def mxfp8PrefillKernels : List KernelResourceSpec :=
+  [ { name := "q38_prefill_quant_e4m3"
+    , threadsPerCta := 256
+    , rawRegsPerThread := 64
+    , userSmemPerCtaBytes := 0
+    , smemAlignPadBytes := 0
+    , ctasPerSm := 4
+    , clusterCtas := 1
+    , minRequiredL1KiB := 64
+    , hasStackSpill := false
+    , hasHotLoopLibmCall := false }
+  , { name := "q38_prefill_unpack_w_e4m3"
+    , threadsPerCta := 256
+    , rawRegsPerThread := 64
+    , userSmemPerCtaBytes := 0
+    , smemAlignPadBytes := 0
+    , ctasPerSm := 4
+    , clusterCtas := 1
+    , minRequiredL1KiB := 64
+    , hasStackSpill := false
+    , hasHotLoopLibmCall := false }
+  , { name := "q38_prefill_mxfp8_gemm_128"
+    , threadsPerCta := 512
+    , rawRegsPerThread := 128
+    , userSmemPerCtaBytes := 52224
+    , smemAlignPadBytes := 0
+    , ctasPerSm := 1
+    , clusterCtas := 1
+    , minRequiredL1KiB := 64
+    , hasStackSpill := false
+    , hasHotLoopLibmCall := false }
+  , { name := "q38_prefill_mxfp8_gemm_64x128"
+    , threadsPerCta := 256
+    , rawRegsPerThread := 128
+    , userSmemPerCtaBytes := 26624
+    , smemAlignPadBytes := 0
+    , ctasPerSm := 2
+    , clusterCtas := 1
+    , minRequiredL1KiB := 64
+    , hasStackSpill := false
+    , hasHotLoopLibmCall := false }
+  ]
+
+def requiredMxfp8PrefillKernelNames : List String :=
+  [ "q38_prefill_quant_e4m3"
+  , "q38_prefill_unpack_w_e4m3"
+  , "q38_prefill_mxfp8_gemm_128"
+  , "q38_prefill_mxfp8_gemm_64x128" ]
+
+/-- Catalog-bound occupancy & L1 carveout check for all 4 `Issue #318` `mxf8f6f4` Dense Prefill
+    kernels (#540). Verifies every required name is present in `mxfp8PrefillKernels`, every
+    catalog entry passes strict `checkSm120Kernel`, and `q38_prefill_mxfp8_gemm_64x128`'s actual
+    catalog row fits `2 CTAs/SM` within `65,536 B` SMEM (`64 KiB` L1 preserved). -/
+def checkMxfp8PrefillCatalog : Bool :=
+  let allPresent := requiredMxfp8PrefillKernelNames.all fun req =>
+    mxfp8PrefillKernels.any (fun k => k.name == req)
+  let allValid := mxfp8PrefillKernels.all checkSm120Kernel
+  let gemm64x128L1Ok := match mxfp8PrefillKernels.find? (fun k => k.name == "q38_prefill_mxfp8_gemm_64x128") with
+    | some k =>
+      let smem := totalSmemPerSmBytes k.userSmemPerCtaBytes k.smemAlignPadBytes k.ctasPerSm
+      (smem <= 65536) && (sm120RemainingL1KiB smem == some 64)
+    | none => false
+  allPresent && allValid && gemm64x128L1Ok
+
 theorem mxfp8_prefill_kernels_valid :
-    ValidSm120Kernel {
-      name := "q38_prefill_quant_e4m3",
-      threadsPerCta := 256,
-      rawRegsPerThread := 64,
-      userSmemPerCtaBytes := 0,
-      smemAlignPadBytes := 0,
-      ctasPerSm := 4,
-      clusterCtas := 1,
-      minRequiredL1KiB := 64,
-      hasStackSpill := false,
-      hasHotLoopLibmCall := false
-    } ∧
-    ValidSm120Kernel {
-      name := "q38_prefill_mxfp8_gemm_128",
-      threadsPerCta := 512,
-      rawRegsPerThread := 128,
-      userSmemPerCtaBytes := 52224,
-      smemAlignPadBytes := 0,
-      ctasPerSm := 1,
-      clusterCtas := 1,
-      minRequiredL1KiB := 64,
-      hasStackSpill := false,
-      hasHotLoopLibmCall := false
-    } ∧
-    ValidSm120Kernel {
-      name := "q38_prefill_mxfp8_gemm_64x128",
-      threadsPerCta := 256,
-      rawRegsPerThread := 128,
-      userSmemPerCtaBytes := 26624,
-      smemAlignPadBytes := 0,
-      ctasPerSm := 2,
-      clusterCtas := 1,
-      minRequiredL1KiB := 64,
-      hasStackSpill := false,
-      hasHotLoopLibmCall := false
-    } ∧
-    2 * (26624 + sm120SystemReservedSmemPerCtaBytes) ≤ 65536 := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · unfold ValidSm120Kernel; decide
-  · unfold ValidSm120Kernel; decide
-  · unfold ValidSm120Kernel; decide
-  · decide
+    checkMxfp8PrefillCatalog = true := by decide
 
 end LeanSonic.Proofs.Qwen38PrefillTc

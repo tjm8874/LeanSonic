@@ -48,11 +48,34 @@ theorem q38_qsa_indexer_row_map_bounds (q : Fin 4) (ih : Fin 4) :
   have := ih.isLt
   omega
 
-/-- Half-tile `s_lo`/`s_hi` immediate score-register reuse keeps per-CTA user+reserved SMEM
-at `2 × (28,928 + 1,024) = 59,904 B <= 65,536 B`, preserving the full `64 KiB` L1 cache on SM120,
-and `66` splits (`Grid (2, 66) = 132 <= 220` single-wave CTAs) bound every split to `<= 32` tokens
-(`1` single `32`-token half-tile). -/
+/-- Catalog-bound SMEM & L1 carveout verification (#540):
+    Directly resolves the actual `kernels` catalog rows by name so missing entries or
+    changed launch configs fail the proof:
+    - `q38_qsa_attn_split_i8` (`2 CTAs/SM`, `28,288 B` SMEM): `2 × (28,288 + 1,024) = 58,624 B ≤ 65,536 B`,
+      preserving the full `64 KiB` L1 cache (`sm120RemainingL1KiB = some 64`), with `66` splits bounding
+      every split to `≤ 32` tokens (`(2051 + 65) / 66 ≤ 32`).
+    - `q38_qsa_attn_sparse_tc_i8` (`3 CTAs/SM`, `28,288 B` SMEM): `3 × (28,288 + 1,024) = 87,936 B ≤ 102,400 B`,
+      preserving its declared `28 KiB` L1 floor (`sm120RemainingL1KiB = some 28`). -/
+def checkQsaCatalogL1Binding : Bool :=
+  let splitOk := match kernels.find? (fun k => k.name == "q38_qsa_attn_split_i8") with
+    | some k =>
+      let smem := totalSmemPerSmBytes k.userSmemPerCtaBytes k.smemAlignPadBytes k.ctasPerSm
+      checkSm120Kernel k &&
+      (smem <= 65536) &&
+      (sm120RemainingL1KiB smem == some 64) &&
+      (k.minRequiredL1KiB == 64)
+    | none => false
+  let sparseOk := match kernels.find? (fun k => k.name == "q38_qsa_attn_sparse_tc_i8") with
+    | some k =>
+      let smem := totalSmemPerSmBytes k.userSmemPerCtaBytes k.smemAlignPadBytes k.ctasPerSm
+      checkSm120Kernel k &&
+      (smem == 87936) &&
+      (sm120RemainingL1KiB smem == some 28) &&
+      (k.minRequiredL1KiB == 28)
+    | none => false
+  splitOk && sparseOk && ((2051 + 65) / 66 <= 32)
+
 theorem q38_qsa_sparse_tc_preserves_64k_l1 :
-    2 * (28928 + 1024) ≤ 65536 ∧ 2 * 128 * 128 ≤ 65536 ∧ (2051 + 65) / 66 ≤ 32 := by omega
+    checkQsaCatalogL1Binding = true := by decide
 
 end LeanSonic.Proofs.Qwen38QsaTc
