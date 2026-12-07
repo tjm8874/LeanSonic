@@ -1467,14 +1467,43 @@ impl Qwen4GpuEngine {
                     down_sc,
                     down_sc2,
                 } => {
-                    if self.use_mxf4_moe_decode {
+                    let is_res = gate_up.is_vram();
+                    let gu_p = gate_up.dev_ptr();
+                    let gusc_p = gate_up_sc.dev_ptr();
+                    let gusc2_p = gate_up_sc2.dev_ptr();
+                    let dn_p = down.dev_ptr();
+                    let dnsc_p = down_sc.dev_ptr();
+                    let dnsc2_p = down_sc2.dev_ptr();
+                    let handled_bevy = if !is_res && self.bevy_enabled && c >= 2 {
+                        self.run_spilled_nvfp4_moe_bevy(
+                            l,
+                            pf_x,
+                            pf_top8_ids,
+                            pf_top8_w,
+                            pf_exp_offsets,
+                            pf_exp_tok_idx,
+                            pf_exp_slot_idx,
+                            pf_moe_mid,
+                            pf_qkv,
+                            pf_moe_down_out,
+                            pf_sh_out,
+                            pf_sh_gate,
+                            pf_branch,
+                            c,
+                        )?
+                    } else {
+                        false
+                    };
+                    if handled_bevy {
+                        // Already computed via Bevy VRAM Expert Cache + h2d_stream DMA overlap (`0-ULP == Resident`)!
+                    } else if self.use_mxf4_moe_decode {
                         self.run_nvfp4_moe_mxf4_n8(
-                            gate_up.dev_ptr(),
-                            gate_up_sc.dev_ptr(),
-                            gate_up_sc2.dev_ptr(),
-                            down.dev_ptr(),
-                            down_sc.dev_ptr(),
-                            down_sc2.dev_ptr(),
+                            gu_p,
+                            gusc_p,
+                            gusc2_p,
+                            dn_p,
+                            dnsc_p,
+                            dnsc2_p,
                             pf_x,
                             pf_top8_ids,
                             pf_top8_w,
@@ -1491,9 +1520,9 @@ impl Qwen4GpuEngine {
                         )?;
                     } else if c <= 5 {
                         {
-                            let mut gu = gate_up.dev_ptr();
-                            let mut gus = gate_up_sc.dev_ptr();
-                            let mut gus2 = gate_up_sc2.dev_ptr();
+                            let mut gu = gu_p;
+                            let mut gus = gusc_p;
+                            let mut gus2 = gusc2_p;
                             let mut x = pf_x;
                             let mut ids = pf_top8_ids;
                             let mut mid = pf_moe_mid;
@@ -1514,9 +1543,9 @@ impl Qwen4GpuEngine {
                             )?;
                         }
                         {
-                            let mut dn = down.dev_ptr();
-                            let mut dns = down_sc.dev_ptr();
-                            let mut dns2 = down_sc2.dev_ptr();
+                            let mut dn = dn_p;
+                            let mut dns = dnsc_p;
+                            let mut dns2 = dnsc2_p;
                             let mut mid = pf_moe_mid;
                             let mut ids = pf_top8_ids;
                             let mut ws = pf_top8_w;

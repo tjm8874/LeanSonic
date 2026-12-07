@@ -24,6 +24,7 @@ use crate::cuda_ffi::{
 };
 use crate::safetensors::ShardedSafeTensors;
 
+mod bevy_scheduler;
 pub(crate) mod cert_head;
 mod decode;
 pub mod dense_quant;
@@ -33,6 +34,7 @@ mod mtp;
 mod multiseq;
 mod multiseq_verify;
 mod weaver_tree;
+pub use bevy_scheduler::BevyStats;
 pub use weaver_tree::WeaverTreePlan;
 mod prefill;
 mod spilled;
@@ -1032,11 +1034,17 @@ pub struct Qwen4GpuEngine {
     pub mtp_tree_rescues: usize,
     pub weaver_rb_free_hits: usize,
     pub weaver_rb_total: usize,
+    pub bevy_enabled: bool,
+    pub(super) bevy_cache: std::cell::RefCell<Option<bevy_scheduler::BevyExpertCache>>,
     ple_prev1: i64,
     ple_prev2: i64,
 }
 
 impl Qwen4GpuEngine {
+    pub fn bevy_stats(&self) -> Option<BevyStats> {
+        self.bevy_cache.borrow().as_ref().map(|bc| bc.stats.clone())
+    }
+
     pub fn reset(&mut self) -> Result<(), String> {
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;
