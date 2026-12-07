@@ -1,0 +1,191 @@
+{
+  "schema_version": "2.0",
+  "model": {
+    "weights": {
+      "Description": "Path to model weights directory (FLIST v1/v2, NVFP4, or Qwen3.8 pack)",
+      "Range": "non-empty filesystem path | null",
+      "Default": null,
+      "Setting": null
+    },
+    "dflash2_dir": {
+      "Description": "Optional path to DFlash 2 block-drafter weights directory for Inkling-2-Mini",
+      "Range": "non-empty filesystem path | null",
+      "Default": null,
+      "Setting": null
+    },
+    "max_context": {
+      "Description": "Maximum context length in tokens allocated for KV / attention state",
+      "Range": "128 to 1048576",
+      "Default": 16384,
+      "Setting": 524288
+    },
+    "effort": {
+      "Description": "Reasoning effort level for chat templates",
+      "Range": "\"none\" | \"low\" | \"high\"",
+      "Default": "none",
+      "Setting": "none"
+    },
+    "loop_adapter": {
+      "Description": "Optional path to Qwen3.8 / Qwen4 modular Looped Adapter",
+      "Range": "non-empty filesystem path | null",
+      "Default": null,
+      "Setting": null
+    },
+    "loop_passes": {
+      "Description": "Looped Adapter passes (1 = 0-ULP bypass, 2/3 = looped, auto = thinking)",
+      "Range": "\"1\" | \"2\" | \"3\" | \"auto\"",
+      "Default": "auto",
+      "Setting": "auto"
+    }
+  },
+  "memory": {
+    "kv_cache": {
+      "Description": "KV cache storage precision (auto selects optimal format per architecture)",
+      "Range": "\"auto\" | \"fp16\" | \"int8\" | \"nvfp4\"",
+      "Default": "auto",
+      "Setting": "nvfp4"
+    },
+    "sparse_kv": {
+      "Description": "Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context",
+      "Range": "true | false",
+      "Default": false,
+      "Setting": true
+    },
+    "memt_sidecar": {
+      "Description": "Optional path to MemT persistent external memory sidecar weights (.safetensors)",
+      "Range": "non-empty filesystem path | null",
+      "Default": null,
+      "Setting": null
+    },
+    "memt_state": {
+      "Description": "Optional path to portable 12.58 MB MemT memory_state.safetensors file",
+      "Range": "non-empty filesystem path | null",
+      "Default": null,
+      "Setting": null
+    },
+    "sparse_kv_window": {
+      "Description": "GPU working-set window size W (tokens) when sparse_kv is enabled",
+      "Range": "256 to 65536",
+      "Default": 2048,
+      "Setting": 2048
+    },
+    "sparse_kv_host_format": {
+      "Description": "Host-RAM KV compression format for BasinKV offload",
+      "Range": "\"wht4\" | \"i8\"",
+      "Default": "wht4",
+      "Setting": "wht4"
+    },
+    "gpu_scales": {
+      "Description": "Expert scale plane layout on GPU (packed saves ~398 MB VRAM on Inkling-2)",
+      "Range": "\"packed\" | \"raw\"",
+      "Default": "packed",
+      "Setting": "packed"
+    },
+    "prefill_chunk": {
+      "Description": "Chunked prefill slice size in tokens (64-aligned)",
+      "Range": "64 | 128 | 256 | 512 | 1024",
+      "Default": 512,
+      "Setting": 1024
+    },
+    "engram_policy": {
+      "Description": "Qwen3.8 Engram / PLE table placement policy across VRAM and Host RAM",
+      "Range": "\"auto\" | \"vram\" | \"host\" | \"thp\" | \"off\"",
+      "Default": "auto",
+      "Setting": "host"
+    },
+    "engram_headroom_gib": {
+      "Description": "VRAM headroom in GiB reserved before pinning Engram rows on GPU",
+      "Range": "0 to 128",
+      "Default": 8,
+      "Setting": 8
+    },
+    "prompt_park_gib": {
+      "Description": "Host-RAM budget in GiB for 0-ULP PromptParkPool long-context snapshot parking",
+      "Range": "0 to 256",
+      "Default": 4,
+      "Setting": 4
+    },
+    "vram_reserve_mib": {
+      "Description": "Safety VRAM reserve in MiB kept free for CUDA driver and allocator headroom",
+      "Range": "0 to 65536",
+      "Default": 512,
+      "Setting": 512
+    }
+  },
+  "speculative": {
+    "spec_depth": {
+      "Description": "Speculative draft depth (0 = solo, 1..16, or \"auto\" adaptive DraftPolicy)",
+      "Range": "0 to 16 | \"auto\"",
+      "Default": 0,
+      "Setting": "auto"
+    },
+    "mtp_vocab": {
+      "Description": "Qwen3.8 MTP draft vocabulary size (0 = auto, 32768 = compact, 248320 = full)",
+      "Range": "0 | 32768 | 248320",
+      "Default": 0,
+      "Setting": 0
+    },
+    "spec_copy": {
+      "Description": "Enable zero-weight SuffixDrafter context-copy speculative proposals",
+      "Range": "true | false",
+      "Default": true,
+      "Setting": true
+    },
+    "certified_head": {
+      "Description": "Enable outward-rounded Cauchy-Schwarz certified proxy greedy LM head (0-ULP)",
+      "Range": "true | false",
+      "Default": true,
+      "Setting": true
+    },
+    "replay_ssm": {
+      "Description": "Enable RecoverSSM/ReplaySSM read-only GDN speculative verify (0 B state snapshot, 0-ULP)",
+      "Range": "true | false",
+      "Default": false,
+      "Setting": false
+    }
+  },
+  "serving": {
+    "host": {
+      "Description": "Bind address for OpenAI-compatible HTTP/SSE server",
+      "Range": "non-empty IP or hostname",
+      "Default": "127.0.0.1",
+      "Setting": "127.0.0.1"
+    },
+    "port": {
+      "Description": "TCP listen port for OpenAI-compatible HTTP/SSE server",
+      "Range": "1 to 65535",
+      "Default": 8080,
+      "Setting": 8080
+    },
+    "max_slots": {
+      "Description": "Maximum concurrent serving / multi-sequence slots C",
+      "Range": "1 to 64",
+      "Default": 1,
+      "Setting": 4
+    },
+    "cpu_governor": {
+      "Description": "Enable cooperative host CPU governor with 3-sample median hysteresis",
+      "Range": "true | false",
+      "Default": false,
+      "Setting": false
+    },
+    "cpu_moe_threads": {
+      "Description": "Worker thread count for CPU MoE offload (0 = auto-detect)",
+      "Range": "0 to 256",
+      "Default": 0,
+      "Setting": 0
+    },
+    "pool_warm": {
+      "Description": "Enable CPU L2/L3 worker-pool cache warm-up during spilled MoE inference",
+      "Range": "true | false",
+      "Default": false,
+      "Setting": false
+    },
+    "enable_vram_endpoint": {
+      "Description": "Expose loopback-only POST /v1/vram cooperative VRAM resize endpoint",
+      "Range": "true | false",
+      "Default": false,
+      "Setting": false
+    }
+  }
+}

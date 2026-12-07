@@ -89,7 +89,7 @@ fn print_help() {
     println!("  leansonic serve [--weights <dir>] [--spec 0..7|auto] [--effort none|low|high] [--host 127.0.0.1] [--port 8080] [--model inkling-2-mini]");
     println!("  leansonic quantize-flist --input <bf16_dir> [--base <q38_dir>] --output <out_dir> [--bpw 2.5|3.0|3.5|4.0|6.0] [--scale-mode u8|shift2] [--beam 8..128] [--cd-iters N] [--hq] [--calib <file.fcal>] [--device auto|cuda|cpu] [--max-layers N] [--threads N]");
     println!("  leansonic collect-calib --weights <model_dir> --output <calib.fcal> [--text <corpus.txt>] [--max-tokens N]");
-    println!("  leansonic init-config --preset <16gb-inkling|32gb-inkling|72gb-qwen38> [--output <config.json>]");
+    println!("  leansonic init-config --preset <16gb-qwen4|16gb-inkling|32gb-inkling|72gb-qwen38> [--output <config.json>]");
     println!("  leansonic dump-config [--config <config.json>] [--preset <name>] [--sha256-only]");
     println!("  leansonic impact [--diff <base>..HEAD | --files <f1,f2,...> | --trace-kernel <name>] [--audit] [--json]");
     println!("  leansonic --audit-sku-portability");
@@ -3018,6 +3018,20 @@ fn main() -> ExitCode {
                 eprintln!("[ERROR] missing path after `--memt-state`");
                 return ExitCode::FAILURE;
             }
+        } else if a == "--engram-ssd" {
+            env::set_var("LEANSONIC_ENGRAM_SSD", "1");
+        } else if a == "--engram-ssd-cache-mib" {
+            if let Some(v) = raw_args.get(i + 1) {
+                env::set_var("LEANSONIC_ENGRAM_SSD_CACHE_MIB", v);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing MiB value after `--engram-ssd-cache-mib`");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--engram-ssd-cache-mib=") {
+            env::set_var("LEANSONIC_ENGRAM_SSD_CACHE_MIB", v);
+        } else if a == "--basin-kv" {
+            env::set_var("LEANSONIC_BASIN_KV", "1");
         } else if a == "--gdn-rest-quant" {
             if let Some(v) = raw_args.get(i + 1) {
                 env::set_var("LEANSONIC_GDN_REST_QUANT", v);

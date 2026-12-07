@@ -1,0 +1,133 @@
+{
+  "version": "2.19.0",
+  "issues": [562, 563],
+  "date_utc": "2026-12-07",
+  "title": "16 GB Consumer Blackwell Practical Ceiling: BasinKV x In-Place NVFP4 QSA (#562) + Engram NVMe SSD O_DIRECT (#563)",
+  "model": "RadixArk/Qwen4-35B-A3B-NVFP4 (MTP 1207, PresetB-Q6Q8, Q8 PLE 20.3 GiB)",
+  "hardware": {
+    "rtx_5070_ti_16gb": {
+      "gpu": "NVIDIA GeForce RTX 5070 Ti",
+      "vram_total_mib": 16303,
+      "vram_free_mib": 15384,
+      "driver": "595.99.02",
+      "arch": "sm_120a"
+    },
+    "nvme_engram_host": {
+      "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (with 15384 MiB cap for cross-check)",
+      "storage": "PCIe NVMe SSD (O_DIRECT=true)",
+      "arch": "sm_120a"
+    }
+  },
+  "rtx_5070_ti_16gb_measurements": {
+    "solo_2k": {
+      "vram_gib": 14.60,
+      "moe_residency": "27/40 VRAM + 13/40 HostPinned",
+      "prefill_tok_s": 896.2,
+      "decode_tok_s": 60.3,
+      "ms_per_tok": 16.58
+    },
+    "mtp1207_2k_spec3": {
+      "vram_gib": 14.60,
+      "moe_residency": "27/40 VRAM + 13/40 HostPinned",
+      "prefill_tok_s": 894.6,
+      "decode_tok_s": 60.8,
+      "accepted_pct": 85.8,
+      "tok_per_win": 3.53
+    },
+    "solo_16k": {
+      "vram_gib": 14.68,
+      "moe_residency": "27/40 VRAM + 13/40 HostPinned",
+      "prefill_tok_s": 806.9,
+      "decode_tok_s": 60.3,
+      "prefill_logits_sha256": "e0bd70ad063e884c5ef64952978c8324266c08af3fd112b55af68c9c45113ff4",
+      "parity_vs_72gb": "0-ULP exact"
+    },
+    "solo_64k": {
+      "vram_gib": 14.62,
+      "moe_residency": "26/40 VRAM + 14/40 HostPinned",
+      "prefill_tok_s": 738.2,
+      "decode_tok_s": 56.7,
+      "ms_per_tok": 17.63
+    },
+    "multiseq_c4": {
+      "vram_gib": 14.57,
+      "moe_residency": "27/40 VRAM + 13/40 HostPinned",
+      "bevy_cache_mib": 329.1,
+      "bevy_hit_pct": 44.2,
+      "prefill_tok_s": 896.1,
+      "decode_total_tok_s": 148.6,
+      "decode_per_slot_tok_s": 37.1
+    },
+    "multiseq_c8": {
+      "vram_gib": 14.56,
+      "moe_residency": "27/40 VRAM + 13/40 HostPinned",
+      "bevy_cache_mib": 108.0,
+      "prefill_tok_s": 946.0,
+      "decode_total_tok_s": 219.5,
+      "decode_per_slot_tok_s": 27.4
+    }
+  },
+  "engram_ram_vs_nvme_ssd_odirect": {
+    "long_32k_abba_n3": {
+      "prompt_tokens": 32707,
+      "prefill_ram_tok_s": 8091.0,
+      "prefill_ssd_odirect_tok_s": 7744.0,
+      "prefill_delta_pct": -4.29,
+      "decode_mtp3_ram_tok_s": 327.4,
+      "decode_mtp3_ssd_odirect_tok_s": 326.4,
+      "decode_delta_pct": -0.31,
+      "parity_sha256": "7969bd24",
+      "parity": "0-ULP exact"
+    },
+    "steady_state_rss": {
+      "engram_q8_disk_gib": 20.3,
+      "engram_bf16_disk_gib": 38.1,
+      "ssd_cache_mib": 256,
+      "steady_rss_gib_after_madv_dontneed": 1.65,
+      "steady_file_rss_gib": 0.07,
+      "compute_sanitizer_memcheck_errors": 0
+    }
+  },
+  "ram_tier_context_ceilings_nvfp4_basinkv": {
+    "kv_bytes_per_token_nvfp4": 5760,
+    "hot_basin_mib_per_slot_w2048": 11.25,
+    "statetier_int8_mib_per_parked_slot": 29.0,
+    "tiers_gib": {
+      "32": {
+        "ram_engram_feasible": false,
+        "ssd_engram_free_kv_gib": 18.5,
+        "max_total_tokens_ssd": 3440000,
+        "recommended_parallel_ssd": "512K x 4 = 2M (11.25 GiB KV)"
+      },
+      "64": {
+        "ram_engram_free_kv_gib": 30.2,
+        "ssd_engram_free_kv_gib": 50.5,
+        "max_total_tokens_ram": 5620000,
+        "max_total_tokens_ssd": 9400000,
+        "recommended_parallel_ssd": "512K x 16 = 8M / 1M x 8 = 8M (45.0 GiB KV)"
+      },
+      "96": {
+        "ram_engram_free_kv_gib": 62.2,
+        "ssd_engram_free_kv_gib": 82.5,
+        "max_total_tokens_ram": 11580000,
+        "max_total_tokens_ssd": 15360000,
+        "recommended_parallel_ram": "1M x 10 = 10M (56.25 GiB KV)",
+        "recommended_parallel_ssd": "1M x 14 = 14M (78.75 GiB KV)"
+      },
+      "128": {
+        "ram_engram_free_kv_gib": 94.2,
+        "ssd_engram_free_kv_gib": 114.5,
+        "max_total_tokens_ram": 17540000,
+        "max_total_tokens_ssd": 21320000,
+        "recommended_parallel_ram": "1M x 16 = 16M (90.0 GiB KV)",
+        "recommended_parallel_ssd": "1M x 20 = 20M (112.5 GiB KV)"
+      }
+    }
+  },
+  "lean4_proofs": {
+    "theorems_total": 2158,
+    "modules": 36,
+    "sorry": 0,
+    "custom_axioms": 0
+  }
+}

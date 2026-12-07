@@ -359,6 +359,34 @@ impl Qwen4GpuEngine {
                 for (b, slot) in fp8_lut.iter_mut().enumerate() {
                     *slot = fp8_e4m3_to_f32(b as u8) * ngram_scale;
                 }
+                let ssd_cfg = crate::engram_ssd::EngramSsdConfig::from_env();
+                let ssd_store = if ssd_cfg.enabled {
+                    let mut specs = Vec::with_capacity(shard_keys.len());
+                    for k in &shard_keys {
+                        let (path, off, len, dtype) = sharded
+                            .tensor_file_location(k)
+                            .ok_or_else(|| format!("missing Engram shard location for {k}"))?;
+                        let is_fp8 = dtype == "F8_E4M3";
+                        specs.push(crate::engram_ssd::EngramShardSpec {
+                            path,
+                            tensor_file_offset: off,
+                            tensor_byte_len: len,
+                            row_bytes: if is_fp8 { 128 } else { 256 },
+                            is_fp8,
+                        });
+                    }
+                    let store = crate::engram_ssd::EngramSsdStore::open(specs, ssd_cfg.cache_mib)?;
+                    eprintln!(
+                        "[Qwen4EngramSSD] Enabled --engram-ssd (O_DIRECT={}, cache_mib={} MiB, row_bytes={} B, shards={})",
+                        store.any_odirect_active(),
+                        ssd_cfg.cache_mib,
+                        store.row_bytes(),
+                        shard_keys.len()
+                    );
+                    Some(store)
+                } else {
+                    None
+                };
                 ples.push(Some(PleGpu {
                     key_proj: load_bf16_vram(&ctx, &sharded, &format!("{pp}.key_proj.weight"))?,
                     value_proj: load_bf16_vram(&ctx, &sharded, &format!("{pp}.value_proj.weight"))?,
@@ -372,6 +400,7 @@ impl Qwen4GpuEngine {
                     head_offsets,
                     shard_keys,
                     fp8_lut,
+                    ssd_store,
                 }));
             } else {
                 ples.push(None);
@@ -1311,6 +1340,9 @@ impl Qwen4GpuEngine {
             )?,
             _ => None,
         };
+        if crate::engram_ssd::EngramSsdConfig::from_env().enabled {
+            sharded.release_mmap_pages();
+        }
         Ok(Self {
             d_hc: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,
             d_hc_norm: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,

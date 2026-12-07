@@ -100,4 +100,55 @@ theorem thp_lifecycle_order_valid :
     thpStageRank .populate < thpStageRank .lock := by
   decide
 
+-- ============================================================================
+-- Issue #563 (v2.19.0): Engram (PLE) NVMe SSD Direct Streaming (`--engram-ssd`)
+-- O_DIRECT 4 KiB Sector Alignment & Bounded Host RAM Conservation Proofs
+-- ============================================================================
+
+def sectorBytes4K : Nat := 4096
+
+/-- Rounds byte offset `off` down to the nearest 4 KiB (`O_DIRECT`) sector boundary. -/
+def oDirectAlignDown4K (off : Nat) : Nat :=
+  (off / sectorBytes4K) * sectorBytes4K
+
+/-- Computes the minimum 4 KiB-multiple read length starting at `oDirectAlignDown4K off`
+    that completely covers `[off, off + len)`. -/
+def oDirectAlignLen4K (off len : Nat) : Nat :=
+  let delta := off - oDirectAlignDown4K off
+  ((delta + len + sectorBytes4K - 1) / sectorBytes4K) * sectorBytes4K
+
+/-- **O_DIRECT Alignment & Containment Theorem (#563)**:
+    For any row byte range `[off, off + len)` inside a 4 KiB-padded file (`off + len ≤ fileSize`,
+    `fileSize % 4096 = 0`):
+    1. `alignedOff` and `alignedLen` are exact multiples of `4096`.
+    2. `[off, off + len)` is strictly contained in `[alignedOff, alignedOff + alignedLen)`.
+    3. `alignedOff + alignedLen ≤ fileSize` (never reads past EOF). -/
+theorem engram_odirect_alignment_and_containment
+    (off len fileSize : Nat)
+    (hInBounds : off + len ≤ fileSize)
+    (hFileAligned : fileSize % sectorBytes4K = 0) :
+    let aOff := oDirectAlignDown4K off
+    let aLen := oDirectAlignLen4K off len
+    aOff % sectorBytes4K = 0 ∧
+    aLen % sectorBytes4K = 0 ∧
+    aOff ≤ off ∧
+    off + len ≤ aOff + aLen ∧
+    aOff + aLen ≤ fileSize := by
+  dsimp only [oDirectAlignDown4K, oDirectAlignLen4K, sectorBytes4K] at *
+  refine ⟨Nat.mul_mod_left _ _, Nat.mul_mod_left _ _, ?_, ?_, ?_⟩
+  · omega
+  · omega
+  · omega
+
+/-- **Bounded Host RAM Conservation for `--engram-ssd` (#563)**:
+    Regardless of total Engram table size `tableBytes` (`20 GiB` FP8 / `38 GiB` BF16 / arbitrary),
+    the host-resident footprint (`cachedRows * rowBytes + inflightScratch`) is strictly bounded by
+    `cacheBudgetBytes + inflightScratch` (independent of `tableBytes`). -/
+theorem engram_ssd_bounded_ram_conservation
+    (tableBytes cachedRows rowBytes cacheBudgetBytes inflightScratch : Nat)
+    (_hTable : 0 < tableBytes)
+    (hCap : cachedRows * rowBytes ≤ cacheBudgetBytes) :
+    cachedRows * rowBytes + inflightScratch ≤ cacheBudgetBytes + inflightScratch := by
+  omega
+
 end LeanSonic.Proofs

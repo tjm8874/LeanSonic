@@ -88,10 +88,31 @@ impl LeanSonicConfig {
         Self { values }
     }
 
-    /// Builds a recommended preset configuration (`16gb-inkling`, `32gb-inkling`, `72gb-qwen38`).
+    /// Builds a recommended preset configuration (`16gb-inkling`, `16gb-qwen4`, `32gb-inkling`, `72gb-qwen38`).
     pub fn from_preset(preset: &str) -> Result<Self, String> {
         let mut cfg = Self::from_defaults();
         match preset {
+            "16gb-qwen4" => {
+                // RTX 5070 Ti / 16 GB consumer Blackwell preset (#562 + #563):
+                // In-Place NVFP4 QSA KV (5,760 B/tok) + BasinKV W=2048 (11.25 MiB/slot)
+                // supports up to 512K x 4 = 2M total context on 32 GB RAM with --engram-ssd,
+                // and effort="none" curbs Simplified Chinese / English <think> leakage (#520).
+                cfg.set("model", "max_context", ConfigVal::Nat(524_288))?;
+                cfg.set("model", "effort", ConfigVal::Str("none".into()))?;
+                cfg.set("memory", "kv_cache", ConfigVal::Str("nvfp4".into()))?;
+                cfg.set("memory", "sparse_kv", ConfigVal::Bool(true))?;
+                cfg.set("memory", "sparse_kv_window", ConfigVal::Nat(2_048))?;
+                cfg.set(
+                    "memory",
+                    "sparse_kv_host_format",
+                    ConfigVal::Str("wht4".into()),
+                )?;
+                cfg.set("memory", "prefill_chunk", ConfigVal::Nat(1_024))?;
+                cfg.set("memory", "engram_policy", ConfigVal::Str("host".into()))?;
+                cfg.set("memory", "prompt_park_gib", ConfigVal::Nat(4))?;
+                cfg.set("speculative", "spec_depth", ConfigVal::Str("auto".into()))?;
+                cfg.set("serving", "max_slots", ConfigVal::Nat(4))?;
+            }
             "16gb-inkling" => {
                 cfg.set("model", "max_context", ConfigVal::Nat(16_384))?;
                 cfg.set("memory", "sparse_kv", ConfigVal::Bool(true))?;
@@ -130,7 +151,7 @@ impl LeanSonicConfig {
             }
             other => {
                 return Err(format!(
-                    "unknown preset `{other}` (expected `16gb-inkling`, `32gb-inkling`, or `72gb-qwen38`)"
+                    "unknown preset `{other}` (expected `16gb-qwen4`, `16gb-inkling`, `32gb-inkling`, or `72gb-qwen38`)"
                 ));
             }
         }
@@ -773,7 +794,7 @@ mod tests {
 
     #[test]
     fn presets_roundtrip_self_documented_json_and_sha256() {
-        for preset in ["16gb-inkling", "32gb-inkling", "72gb-qwen38"] {
+        for preset in ["16gb-qwen4", "16gb-inkling", "32gb-inkling", "72gb-qwen38"] {
             let c1 = LeanSonicConfig::from_preset(preset).expect("valid preset");
             let json = c1.to_self_documented_json();
             assert!(json.contains("\"schema_version\": \"2.0\""));

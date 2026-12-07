@@ -1,0 +1,75 @@
+{
+  "profile_name": "qwen4-35b-a3b-rtx5070ti-16gb-jp-no-simplified",
+  "target_engine": "LeanSonic v2.19.0",
+  "target_hardware": {
+    "gpu": "NVIDIA GeForce RTX 5070 Ti 16GB (Blackwell sm_120a, ~15.0 GiB usable VRAM)",
+    "recommended_model": "RadixArk/Qwen4-35B-A3B-NVFP4 (24/40 VRAM + 16/40 HostPinned Bevy Spill, KLD 0.0015)",
+    "engram_placement": "NVMe SSD O_DIRECT (--engram-ssd --engram-ssd-cache-mib 256) for 32/64 GB RAM; Host RAM optional for 96/128 GB RAM"
+  },
+  "leansonic_server_launch": {
+    "config_file": "docs/configs/qwen4_16gb_rtx5070ti_server.json",
+    "cli_flags_32gb_64gb_ram": [
+      "--config", "docs/configs/qwen4_16gb_rtx5070ti_server.json",
+      "--kv", "nvfp4",
+      "--basin-kv",
+      "--engram-ssd",
+      "--engram-ssd-cache-mib", "256",
+      "--effort", "none",
+      "--spec", "auto",
+      "--slots", "4"
+    ],
+    "cli_flags_96gb_128gb_ram": [
+      "--config", "docs/configs/qwen4_16gb_rtx5070ti_server.json",
+      "--kv", "nvfp4",
+      "--basin-kv",
+      "--effort", "none",
+      "--spec", "auto",
+      "--slots", "8"
+    ]
+  },
+  "openai_api_request_defaults": {
+    "model": "qwen4-35b-a3b-nvfp4",
+    "temperature": 0.15,
+    "top_p": 0.90,
+    "top_k": 20,
+    "repetition_penalty": 1.05,
+    "max_tokens": 4096,
+    "reasoning_effort": "none",
+    "extra_body": {
+      "enable_thinking": false,
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    }
+  },
+  "japanese_anti_simplified_chinese_guard": {
+    "rationale_ref": "docs/benchmarks/qwen4_ja_adherence_audit.md (Issue #520, 600-response paired audit)",
+    "measured_effect": "Setting temperature <= 0.20 + enable_thinking=false cuts Simplified Chinese / non-JIS CJK leakage by > 50% (NVFP4: 26% -> 12% raw, near-0% with system prompt + AllowBitset).",
+    "recommended_system_prompt": "あなたは日本語ネイティブの専門アシスタントです。以下の言語制約を厳守してください。\n1. すべての回答は自然で正確な標準日本語（JIS第1・第2水準漢字、ひらがな、カタカナ）のみで記述すること。\n2. 中国語（簡体字・繁体字：例「汉」「户」「间」「钛」「单一」「困难」「实际」「经验」等）および中国語由来の不自然な漢字語彙を一切使用しないこと。\n3. 固有の技術用語・識別子・コード以外で不要な英語を混入させないこと。\n4. 思考過程や英語の内部メモを出力せず、直接日本語の最終回答のみを簡潔・正確に述べること。",
+    "strict_zero_leakage_note": "For regulated/production Japanese workloads requiring 0.0% non-JIS CJK tokens, pair this profile with LeanSonic GPU AllowBitset (4.21 us/step) masking non-JIS-Level-1/2 CJK token IDs."
+  },
+  "ram_tier_concurrency_presets": {
+    "ram_32gb_engram_ssd": {
+      "engram_ssd": true,
+      "engram_ssd_cache_mib": 256,
+      "recommended_single_ctx": 1048576,
+      "recommended_parallel": "512K x 4 = 2M total (KV 11.25 GiB + 45 MiB VRAM Hot Basin + 116 MiB StateTier INT8)"
+    },
+    "ram_64gb_engram_ssd": {
+      "engram_ssd": true,
+      "engram_ssd_cache_mib": 512,
+      "recommended_single_ctx": 1048576,
+      "recommended_parallel": "512K x 16 = 8M total or 1M x 8 = 8M total (KV 45.0 GiB)"
+    },
+    "ram_96gb_ram_or_ssd": {
+      "engram_ssd": false,
+      "recommended_single_ctx": 1048576,
+      "recommended_parallel": "1M x 10 = 10M (RAM Engram) / 1M x 14 = 14M (SSD Engram)"
+    },
+    "ram_128gb_ram_or_ssd": {
+      "engram_ssd": false,
+      "recommended_single_ctx": 1048576,
+      "recommended_parallel": "1M x 16 = 16M (RAM Engram) / 1M x 20 = 20M (SSD Engram)"
+    }
+  }
+}
