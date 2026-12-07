@@ -23,7 +23,8 @@
   },
   "pillar_b_memcheck_65536": {
     "combo1_q4_nvfp4_c8_dflash2_curvek": { "slots_0ulp": "8/8", "memcheck_errors": 0 },
-    "combo1b_statetier_16k_fp16kv": { "fp32_self_kld": 0.0, "gen_tok_matches": "16/16", "turn_speedup_x": 20.78 },
+    "combo1b_statetier_16k_fp16kv": { "fp32_self_kld": 0.0, "delta_kld": 0.04606870, "tf_top1": "16/16", "gen_tok_matches": "16/16", "turn_speedup_x": 20.78 },
+    "combo1b_statetier_16k_nvfp4kv": { "fp32_self_kld": 0.0, "delta_kld": 0.11897769, "tf_top1": "14/16", "gen_tok_matches": "0/16", "turn_speedup_x": 45.75, "follow_up_issue": 570 },
     "combo2_q4_flist3bpw_16gb_basinkv_engram_ssd_64k": { "vram_gib": 13.57, "prefill_tok": 65536, "decode_tok_s": 35.6, "memcheck_errors": 0 },
     "combo3a_q38_engram_ssd_directio": { "parity_0ulp": true, "memcheck_errors": 0 },
     "combo3b_inkling2_flist_looped_dflash2": { "parity_0ulp": true, "memcheck_errors": 0 }

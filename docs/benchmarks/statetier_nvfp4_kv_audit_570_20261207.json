@@ -1,0 +1,29 @@
+{
+  "issue": 570,
+  "version": "2.19.2",
+  "date_utc": "2026-12-07",
+  "model": "RadixArk/Qwen4-35B-A3B-NVFP4 (MTP 1207, PresetB-Q6Q8)",
+  "prefix_len": 16384,
+  "gen_tokens": 32,
+  "arms": {
+    "arm1_fp16kv_statetier_on": {
+      "cycles_1": { "delta_kld": 0.04733762, "tf_top1": "31/32", "top1_match": true, "gen_tok_matches": "29/32", "turn_speedup_x": 20.39, "abba_rounds": 3 },
+      "cycles_4": { "delta_kld": 0.06875758, "tf_top1": "29/32", "top1_match": true, "gen_tok_matches": "29/32", "turn_speedup_x": 20.25 },
+      "cycles_16": { "delta_kld": 0.05660921, "tf_top1": "31/32", "top1_match": true, "gen_tok_matches": "29/32", "turn_speedup_x": 20.38 }
+    },
+    "arm2_nvfp4kv_statetier_off_exact_fp32": {
+      "default_for_nvfp4_kv": true,
+      "delta_kld": 0.0,
+      "tf_top1": "32/32",
+      "top1_match": true,
+      "gen_tok_matches": "32/32",
+      "contract": "0-ULP exact restore (60.0 MiB/slot)"
+    },
+    "arm3_nvfp4kv_statetier_on_opt_in": {
+      "cycles_1": { "delta_kld": 0.08245586, "tf_top1": "29/32", "top1_match": false, "gen_tok_matches": "2/32", "turn_speedup_x": 45.23, "abba_rounds": 3 },
+      "cycles_4": { "delta_kld": 0.04712777, "tf_top1": "30/32", "top1_match": false, "gen_tok_matches": "2/32", "turn_speedup_x": 45.44 },
+      "cycles_16": { "delta_kld": 0.08748613, "tf_top1": "31/32", "top1_match": false, "gen_tok_matches": "2/32", "turn_speedup_x": 45.68 }
+    }
+  },
+  "resolution": "GdnRestQuantMode::from_env() defaults safely to ExactFp32 (0-ULP, delta_kld=0.0) whenever LEANSONIC_KV=nvfp4 and LEANSONIC_GDN_REST_QUANT is unset; --gdn-rest-quant int8 remains explicit opt-in."
+}

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import pathlib
 import re
 import subprocess
@@ -319,6 +320,31 @@ def check_release_docs_sync(root: pathlib.Path) -> list[str]:
             resolved = (md_path.parent / target).resolve()
             if not resolved.exists():
                 errors.append(f"{rel_src}: broken relative link `{target}`")
+
+    # Audit JSON receipt 1-to-1 parity (#570): ensure surprise_audit_566 & statetier_570 JSONs
+    # retain all required arms (including NVFP4 KV delta_kld) so regressions stay machine-visible.
+    audit_566 = root / "docs" / "benchmarks" / "surprise_audit_566_20261207.json"
+    if audit_566.is_file():
+        data = json.loads(audit_566.read_text(encoding="utf-8"))
+        pb = data.get("pillar_b_memcheck_65536", {})
+        for key in ("combo1b_statetier_16k_fp16kv", "combo1b_statetier_16k_nvfp4kv"):
+            if key not in pb or "delta_kld" not in pb[key]:
+                errors.append(
+                    f"docs/benchmarks/surprise_audit_566_20261207.json: missing `{key}.delta_kld` (#570)"
+                )
+    audit_570 = root / "docs" / "benchmarks" / "statetier_nvfp4_kv_audit_570_20261207.json"
+    if audit_570.is_file():
+        data = json.loads(audit_570.read_text(encoding="utf-8"))
+        arms = data.get("arms", {})
+        for key in (
+            "arm1_fp16kv_statetier_on",
+            "arm2_nvfp4kv_statetier_off_exact_fp32",
+            "arm3_nvfp4kv_statetier_on_opt_in",
+        ):
+            if key not in arms:
+                errors.append(
+                    f"docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.json: missing `{key}` (#570)"
+                )
 
     return errors
 

@@ -2796,6 +2796,7 @@ fn cmd_statetier_bench(args: &[String]) -> Result<(), String> {
     let mut prefix_len: usize = 16_384;
     let mut gen_tokens: usize = 32;
     let mut abba_rounds: usize = 3;
+    let mut park_restore_cycles: usize = 1;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2834,6 +2835,15 @@ fn cmd_statetier_bench(args: &[String]) -> Result<(), String> {
                     .ok_or("missing --rounds")?
                     .parse()
                     .map_err(|_| "bad --rounds")?;
+            }
+            "--cycles" => {
+                i += 1;
+                park_restore_cycles = args
+                    .get(i)
+                    .ok_or("missing --cycles")?
+                    .parse::<usize>()
+                    .map_err(|_| "bad --cycles")?
+                    .max(1);
             }
             other => return Err(format!("unrecognized `statetier-bench` flag `{other}`")),
         }
@@ -2908,8 +2918,17 @@ fn cmd_statetier_bench(args: &[String]) -> Result<(), String> {
     //    (plus free-running greedy agreement)!
     gpu.reset()?;
     let _ = gpu.forward_prefill(&prefix, false)?;
-    let i8_restore_ms =
-        gpu.restore_gdn_states_resting(&i8_blob, GdnRestQuantMode::RestingInt8ValueAxis)?;
+    let mut active_i8_blob = i8_blob.clone();
+    let mut i8_restore_ms = 0.0f64;
+    for c in 0..park_restore_cycles {
+        i8_restore_ms = gpu
+            .restore_gdn_states_resting(&active_i8_blob, GdnRestQuantMode::RestingInt8ValueAxis)?;
+        if c + 1 < park_restore_cycles {
+            let (re_blob, _) =
+                gpu.park_gdn_states_resting(GdnRestQuantMode::RestingInt8ValueAxis)?;
+            active_i8_blob = re_blob;
+        }
+    }
     let next_i8_0 = gpu.forward_prefill(&delta, true)?;
     let mut kl_sum = kl_div_from_logits(&ref_logits_steps[0], &gpu.read_logits()?);
     let mut tf_top1_matches = usize::from(next_i8_0 == ref_toks[0]);
@@ -2967,7 +2986,7 @@ fn cmd_statetier_bench(args: &[String]) -> Result<(), String> {
     let speedup = cold_mean / st_mean.max(1e-6);
 
     println!(
-        "{{\"prefix_len\":{prefix_len},\"fp32_gdn_bytes\":{},\"int8_gdn_bytes\":{},\"mem_reduction_pct\":{mem_reduction_pct:.2},\"slot_capacity_mult\":{slot_capacity_mult:.3},\"gpu_vram_dequant_ms\":{gpu_vram_dequant_ms:.4},\"host_park_fp32_ms\":{fp32_park_ms:.3},\"host_park_i8_ms\":{i8_park_ms:.3},\"host_restore_fp32_ms\":{fp32_restore_ms:.3},\"host_restore_i8_ms\":{i8_restore_ms:.3},\"fp32_self_kld\":{fp32_self_kld:.8},\"delta_kld\":{delta_kld:.8},\"tf_top1_matches\":{tf_top1_matches},\"top1_match\":{},\"gen_tok_matches\":{exact_tok_matches},\"gen_tokens\":{gen_tokens},\"abba_rounds\":{abba_rounds},\"cold_reprefill_ms\":{cold_mean:.2},\"statetier_restore_turn_ms\":{st_mean:.2},\"turn_speedup_x\":{speedup:.2}}}",
+        "{{\"prefix_len\":{prefix_len},\"park_restore_cycles\":{park_restore_cycles},\"fp32_gdn_bytes\":{},\"int8_gdn_bytes\":{},\"mem_reduction_pct\":{mem_reduction_pct:.2},\"slot_capacity_mult\":{slot_capacity_mult:.3},\"gpu_vram_dequant_ms\":{gpu_vram_dequant_ms:.4},\"host_park_fp32_ms\":{fp32_park_ms:.3},\"host_park_i8_ms\":{i8_park_ms:.3},\"host_restore_fp32_ms\":{fp32_restore_ms:.3},\"host_restore_i8_ms\":{i8_restore_ms:.3},\"fp32_self_kld\":{fp32_self_kld:.8},\"delta_kld\":{delta_kld:.8},\"tf_top1_matches\":{tf_top1_matches},\"top1_match\":{},\"gen_tok_matches\":{exact_tok_matches},\"gen_tokens\":{gen_tokens},\"abba_rounds\":{abba_rounds},\"cold_reprefill_ms\":{cold_mean:.2},\"statetier_restore_turn_ms\":{st_mean:.2},\"turn_speedup_x\":{speedup:.2}}}",
         fp32_blob.len(),
         i8_blob.len(),
         ref_toks[0] == i8_toks[0],
