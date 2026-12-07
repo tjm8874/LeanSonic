@@ -33,41 +33,24 @@ open LeanSonic.Proofs
 -- 1. Tightened `sm_120` Hardware Launch Laws & Planted Red-Control Proofs
 -- ============================================================================
 
-/-- Hardware per-CTA thread ceiling on NVIDIA Blackwell `sm_120` (`maxThreadsPerBlock = 1024`). -/
-def sm120MaxThreadsPerCta : Nat := 1024
-
-/-- Hardware resident CTA ceiling per SM on `sm_120` (`maxBlocksPerMultiProcessor = 32`). -/
-def sm120MaxCtasPerSm : Nat := 32
-
-/-- Hardware architectural per-thread register ceiling (`R0..R254`, since `R255 = RZ`). -/
-def sm120MaxRegsPerThread : Nat := 255
-
-/-- Per-CTA dynamic + static user SMEM opt-in ceiling (`99 KiB = 101,376 B`, reserving `1 KiB` sys). -/
-def sm120MaxOptInSmemPerCtaBytes : Nat := 99 * 1024
-
 /--
-  Strict `sm_120` kernel validity predicate closing four launch-time holes in `checkSm120Kernel`:
+  Strict `sm_120` kernel validity predicate (promoted into common `LeanSonic.checkSm120Kernel`, #536).
+  Enforces all four launch-time hardware limits everywhere:
   1. `k.threadsPerCta <= 1024`
   2. `k.ctasPerSm <= 32`
   3. `k.rawRegsPerThread <= 255`
   4. `k.userSmemPerCtaBytes + k.smemAlignPadBytes <= 99 * 1024`
 -/
-def checkSm120KernelStrict (k : KernelResourceSpec) : Bool :=
-  checkSm120Kernel k &&
-  (k.threadsPerCta <= sm120MaxThreadsPerCta) &&
-  (k.ctasPerSm <= sm120MaxCtasPerSm) &&
-  (k.rawRegsPerThread <= sm120MaxRegsPerThread) &&
-  (k.userSmemPerCtaBytes + k.smemAlignPadBytes <= sm120MaxOptInSmemPerCtaBytes)
+abbrev checkSm120KernelStrict (k : KernelResourceSpec) : Bool :=
+  checkSm120Kernel k
 
 theorem strict_implies_legacy_valid (k : KernelResourceSpec)
     (h : checkSm120KernelStrict k = true) :
-    checkSm120Kernel k = true := by
-  unfold checkSm120KernelStrict at h
-  revert h
-  cases checkSm120Kernel k <;> simp
+    checkSm120Kernel k = true :=
+  h
 
-/-- Planted Red-Control #1: `1536` threads × `1` CTA (`48` warps) falsely passes `checkSm120Kernel`
-    yet fails `cuLaunchKernel` (`maxThreadsPerBlock = 1024`) and is caught by `checkSm120KernelStrict`. -/
+/-- Planted Red-Control #1: `1536` threads × `1` CTA (`48` warps) violates `maxThreadsPerBlock = 1024`
+    and is rejected by both `checkSm120Kernel` and `checkSm120KernelStrict`. -/
 def plantedIllegal1536Threads : KernelResourceSpec :=
   { name := "planted_illegal_1536_threads"
     threadsPerCta := 1536
@@ -81,11 +64,11 @@ def plantedIllegal1536Threads : KernelResourceSpec :=
     hasHotLoopLibmCall := false }
 
 theorem planted_1536_threads_red_control :
-    checkSm120Kernel plantedIllegal1536Threads = true ∧
+    checkSm120Kernel plantedIllegal1536Threads = false ∧
     checkSm120KernelStrict plantedIllegal1536Threads = false := by decide
 
-/-- Planted Red-Control #2: `32` threads × `40` CTAs (`40` warps <= `48`) falsely passes
-    `checkSm120Kernel` yet exceeds `sm_120`'s `32 CTAs/SM` hardware limit. -/
+/-- Planted Red-Control #2: `32` threads × `40` CTAs (`40` warps <= `48`) exceeds `sm_120`'s
+    `32 CTAs/SM` hardware limit and is rejected by both `checkSm120Kernel` and `checkSm120KernelStrict`. -/
 def plantedIllegal40Ctas : KernelResourceSpec :=
   { name := "planted_illegal_40_ctas"
     threadsPerCta := 32
@@ -99,11 +82,11 @@ def plantedIllegal40Ctas : KernelResourceSpec :=
     hasHotLoopLibmCall := false }
 
 theorem planted_40_ctas_red_control :
-    checkSm120Kernel plantedIllegal40Ctas = true ∧
+    checkSm120Kernel plantedIllegal40Ctas = false ∧
     checkSm120KernelStrict plantedIllegal40Ctas = false := by decide
 
-/-- Planted Red-Control #3: `256` threads × `256` regs (`65,536 <= 65,536`) falsely passes
-    `checkSm120Kernel` yet violates PTX/SASS `R255 = RZ` (`max 255 regs/thread`). -/
+/-- Planted Red-Control #3: `256` threads × `256` regs (`65,536 <= 65,536`) violates PTX/SASS
+    `R255 = RZ` (`max 255 regs/thread`) and is rejected by both `checkSm120Kernel` and `checkSm120KernelStrict`. -/
 def plantedIllegal256Regs : KernelResourceSpec :=
   { name := "planted_illegal_256_regs"
     threadsPerCta := 256
@@ -117,7 +100,7 @@ def plantedIllegal256Regs : KernelResourceSpec :=
     hasHotLoopLibmCall := false }
 
 theorem planted_256_regs_red_control :
-    checkSm120Kernel plantedIllegal256Regs = true ∧
+    checkSm120Kernel plantedIllegal256Regs = false ∧
     checkSm120KernelStrict plantedIllegal256Regs = false := by decide
 
 /-- Every kernel suite in `Proofs/` (all fifteen `List KernelResourceSpec` suites, Inkling-2

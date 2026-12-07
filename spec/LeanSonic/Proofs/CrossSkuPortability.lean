@@ -115,10 +115,22 @@ def checkBlackwellKernelOnSku (sku : BlackwellSkuProfile) (k : KernelResourceSpe
   (smemBytes <= maxSmemBytes) &&
   (!k.hasStackSpill) &&
   (!k.hasHotLoopLibmCall) &&
-  l1Ok
+  l1Ok &&
+  checkSm120StrictLimits k
 
 abbrev ValidBlackwellKernel (sku : BlackwellSkuProfile) (k : KernelResourceSpec) : Prop :=
   checkBlackwellKernelOnSku sku k = true
+
+/-- Regression theorem (#536): `checkBlackwellKernelOnSku` enforces strict Blackwell
+    per-CTA thread (`<= 1024`) and per-SM CTA (`<= 32`) ceilings on `skuPro5000_72GB`. -/
+theorem blackwell_sku_strict_boundary_pass_and_overflow_rejected :
+    let mk (threads ctas : Nat) : KernelResourceSpec :=
+      ⟨"audit", threads, 8, 0, 0, ctas, 1, 0, false, false⟩
+    checkBlackwellKernelOnSku skuPro5000_72GB (mk 1024 1) = true ∧
+    checkBlackwellKernelOnSku skuPro5000_72GB (mk 32 32) = true ∧
+    checkBlackwellKernelOnSku skuPro5000_72GB (mk 1056 1) = false ∧
+    checkBlackwellKernelOnSku skuPro5000_72GB (mk 32 33) = false := by
+  decide
 
 /--
   Theorem 1 (`launch_valid_across_all_blackwell_skus`):
