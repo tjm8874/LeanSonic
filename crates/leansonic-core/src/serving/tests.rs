@@ -709,12 +709,8 @@ fn quasar_audit_dflash2_multi_token_accept_grammar_flush_consistency() {
         vec![128],
         8,
     );
-    let mut g_spec = CompiledGrammar::new(
-        GrammarState::from_json_schema(schema),
-        vocab,
-        vec![128],
-        8,
-    );
+    let mut g_spec =
+        CompiledGrammar::new(GrammarState::from_json_schema(schema), vocab, vec![128], 8);
 
     let accepted_prefix: [usize; 6] = [
         b'{' as usize,
@@ -753,14 +749,8 @@ fn quasar_audit_dflash2_multi_token_accept_grammar_flush_consistency() {
     }
     .apply(&mut mask_spec);
     assert_eq!(
-        mask_solo
-            .iter()
-            .map(|x| x.to_bits())
-            .collect::<Vec<_>>(),
-        mask_spec
-            .iter()
-            .map(|x| x.to_bits())
-            .collect::<Vec<_>>(),
+        mask_solo.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        mask_spec.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
         "DFlash2 accepted-prefix grammar flush must be 0-ULP identical to Solo"
     );
     assert!(

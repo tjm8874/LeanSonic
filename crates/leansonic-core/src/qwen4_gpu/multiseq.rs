@@ -168,10 +168,8 @@ impl Qwen4GpuEngine {
                             max_idx_blocks * 128 * 2,
                         )?);
                         if kv_scale_bytes > 0 {
-                            qsa_ks
-                                .push(Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?));
-                            qsa_vs
-                                .push(Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?));
+                            qsa_ks.push(Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?));
+                            qsa_vs.push(Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?));
                         } else {
                             qsa_ks.push(None);
                             qsa_vs.push(None);
