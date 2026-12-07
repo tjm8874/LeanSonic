@@ -25,6 +25,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 
 FORBIDDEN_EXTENSIONS = {".cubin", ".nsys-rep", ".sqlite", ".safetensors"}
 BINARY_EXTENSIONS = {
@@ -239,6 +240,89 @@ def inspect_blob(
     return errors
 
 
+RE_RELEASE_TAG_LINK = re.compile(r"releases/tag/(v\d+\.\d+\.\d+)")
+RE_MD_REL_LINK = re.compile(r"\]\((\.\.?/[^)#\s]+)")
+RE_CARGO_VERSION = re.compile(r'^\s*version\s*=\s*"(\d+\.\d+\.\d+)"', re.MULTILINE)
+
+
+def check_release_docs_sync(root: pathlib.Path) -> list[str]:
+    """Deterministic guard (#569): README latest tag == Cargo.toml == docs/releases reports & INDEX,
+    plus zero broken relative links in READMEs and docs/releases/."""
+    errors: list[str] = []
+
+    cargo_toml = root / "Cargo.toml"
+    cargo_tag: str | None = None
+    if cargo_toml.is_file():
+        m = RE_CARGO_VERSION.search(cargo_toml.read_text(encoding="utf-8"))
+        if m:
+            cargo_tag = f"v{m.group(1)}"
+
+    readme_tags: dict[str, str] = {}
+    for fname in ("README.md", "README.ja.md"):
+        fpath = root / fname
+        if not fpath.is_file():
+            errors.append(f"{fname}: missing required README")
+            continue
+        text = fpath.read_text(encoding="utf-8")
+        m = RE_RELEASE_TAG_LINK.search(text)
+        if not m:
+            errors.append(f"{fname}: missing latest release tag link (`releases/tag/vX.Y.Z`)")
+        else:
+            readme_tags[fname] = m.group(1)
+
+    if len(readme_tags) == 2 and readme_tags["README.md"] != readme_tags["README.ja.md"]:
+        errors.append(
+            f"README release tag mismatch: README.md={readme_tags['README.md']} "
+            f"!= README.ja.md={readme_tags['README.ja.md']}"
+        )
+
+    latest_tag = readme_tags.get("README.md") or cargo_tag
+    if cargo_tag and latest_tag and latest_tag != cargo_tag:
+        errors.append(
+            f"README latest release tag `{latest_tag}` != Cargo.toml workspace version `{cargo_tag}`"
+        )
+
+    if latest_tag:
+        rel_dir = root / "docs" / "releases"
+        for suffix in ("_report.md", "_report.ja.md"):
+            report_path = rel_dir / f"{latest_tag}{suffix}"
+            if not report_path.is_file():
+                errors.append(
+                    f"docs/releases/{latest_tag}{suffix}: missing release report for latest tag `{latest_tag}` (#569)"
+                )
+        for idx_name in ("INDEX.md", "INDEX.ja.md"):
+            idx_path = rel_dir / idx_name
+            if not idx_path.is_file():
+                errors.append(f"docs/releases/{idx_name}: missing release index")
+            elif latest_tag not in idx_path.read_text(encoding="utf-8"):
+                errors.append(
+                    f"docs/releases/{idx_name}: missing entry for latest tag `{latest_tag}` (#569)"
+                )
+
+    # Check zero broken relative links in READMEs, release INDEXes, and all v2+ release reports
+    md_files: list[pathlib.Path] = []
+    for fname in ("README.md", "README.ja.md"):
+        p = root / fname
+        if p.is_file():
+            md_files.append(p)
+    rel_dir = root / "docs" / "releases"
+    if rel_dir.is_dir():
+        for p in sorted(rel_dir.glob("*.md")):
+            if p.name in ("INDEX.md", "INDEX.ja.md") or not p.name.startswith(("v0.", "v1.")):
+                md_files.append(p)
+
+    for md_path in md_files:
+        text = md_path.read_text(encoding="utf-8")
+        rel_src = md_path.relative_to(root).as_posix()
+        for m in RE_MD_REL_LINK.finditer(text):
+            target = m.group(1)
+            resolved = (md_path.parent / target).resolve()
+            if not resolved.exists():
+                errors.append(f"{rel_src}: broken relative link `{target}`")
+
+    return errors
+
+
 def run_self_test() -> int:
     # Positive case: clean markdown / code must pass with 0 errors.
     clean_md = (
@@ -272,7 +356,51 @@ def run_self_test() -> int:
             print(f"[FAIL] Hygiene self-test missed planted violation: {label}", file=sys.stderr)
             return 1
 
-    print(f"[PASS] Hygiene self-test: 1 clean + {len(negatives)} planted-violation cases verified.")
+    # Release-sync & relative-link self-tests (#569)
+    with tempfile.TemporaryDirectory() as tmp:
+        troot = pathlib.Path(tmp)
+        (troot / "docs" / "releases").mkdir(parents=True)
+        (troot / "Cargo.toml").write_text('[workspace.package]\nversion = "9.9.9"\n', encoding="utf-8")
+        (troot / "README.md").write_text(
+            "[Latest](https://github.com/tjm8874/LeanSonic/releases/tag/v9.9.9) [Index](./docs/releases/INDEX.md)\n",
+            encoding="utf-8",
+        )
+        (troot / "README.ja.md").write_text(
+            "[最新](https://github.com/tjm8874/LeanSonic/releases/tag/v9.9.9) [索引](./docs/releases/INDEX.ja.md)\n",
+            encoding="utf-8",
+        )
+        (troot / "docs" / "releases" / "v9.9.9_report.md").write_text("# v9.9.9\n", encoding="utf-8")
+        (troot / "docs" / "releases" / "v9.9.9_report.ja.md").write_text("# v9.9.9\n", encoding="utf-8")
+        (troot / "docs" / "releases" / "INDEX.md").write_text(
+            "| `v9.9.9` | [EN](./v9.9.9_report.md) |\n", encoding="utf-8"
+        )
+        (troot / "docs" / "releases" / "INDEX.ja.md").write_text(
+            "| `v9.9.9` | [JA](./v9.9.9_report.ja.md) |\n", encoding="utf-8"
+        )
+        assert check_release_docs_sync(troot) == [], "clean release-sync fixture should pass"
+
+        # Plant 1: missing Japanese report
+        (troot / "docs" / "releases" / "v9.9.9_report.ja.md").unlink()
+        errs = check_release_docs_sync(troot)
+        assert any("v9.9.9_report.ja.md" in e for e in errs), "must detect missing JA report"
+
+        # Plant 2: missing tag in INDEX.md
+        (troot / "docs" / "releases" / "v9.9.9_report.ja.md").write_text("# v9.9.9\n", encoding="utf-8")
+        (troot / "docs" / "releases" / "INDEX.md").write_text("# empty\n", encoding="utf-8")
+        errs = check_release_docs_sync(troot)
+        assert any("INDEX.md" in e and "v9.9.9" in e for e in errs), "must detect missing INDEX entry"
+
+        # Plant 3: broken relative link in docs/releases/
+        (troot / "docs" / "releases" / "INDEX.md").write_text(
+            "| `v9.9.9` | [Broken](./nonexistent_report.md) |\n", encoding="utf-8"
+        )
+        errs = check_release_docs_sync(troot)
+        assert any("broken relative link" in e for e in errs), "must detect broken relative link"
+
+    print(
+        f"[PASS] Hygiene self-test: 1 clean + {len(negatives)} planted-violation + "
+        "4 release-sync cases verified."
+    )
     return 0
 
 
@@ -313,6 +441,9 @@ def main() -> int:
         if not fpath.is_file():
             continue
         all_errors.extend(inspect_blob(rel, fpath.read_bytes(), allow_frozen_historical=allow_frozen))
+
+    if args.base is None:
+        all_errors.extend(check_release_docs_sync(root))
 
     if all_errors:
         print(f"[FAIL] Hygiene gate found {len(all_errors)} violation(s):", file=sys.stderr)
