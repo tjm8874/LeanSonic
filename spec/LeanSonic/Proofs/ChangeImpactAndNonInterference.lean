@@ -592,10 +592,10 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 1 --spec 0" }
   , { prefixPattern := "q4_vf_"
     , component     := .qwen4Kernels
-    , stage         := "Qwen4::SpecVerify (B<=16 Active-Expert-Grouped NVFP4 / FP8 / FLIST Verify)"
-    , cudaUnit      := "kernels/include/qwen4/05_spec_verify_and_mask.cuh"
-    , rustCallers   := "crates/leansonic-core/src/qwen4_mtp.rs (verify_spec_tokens: Resident & Spilled)"
-    , leanTheorems  := ["spec/LeanSonic/Proofs/SpecVerify.lean (spec_verify_greedy_0ulp_exact)", "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4VerifyBatchBounds)"]
+    , stage         := "Qwen4::SpecVerify (B<=16 Active-Expert-Grouped NVFP4 / FP8 / FLIST & 2-Branch Tree Verify)"
+    , cudaUnit      := "kernels/include/qwen4/01_helpers_and_decode.cuh + 04_mtp_nvfp4_and_qsa_index.cuh + 05_spec_verify_and_mask.cuh"
+    , rustCallers   := "crates/leansonic-core/src/qwen4_mtp.rs (verify_spec_tokens, verify_spec_tree_tokens: Resident & Spilled)"
+    , leanTheorems  := ["spec/LeanSonic/Proofs/SpecVerify.lean (spec_verify_greedy_0ulp_exact, mtp_dflash2_tree_eq_solo_greedy)", "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4_v2120_tree_verify_kernels_sm120_valid)"]
     , minTestCmd    := "./target/release/leansonic canary --weights <QWEN4_DIR> --short-only"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --drafter <QWEN4_DF2_DIR> --tokens synth:16384 --gen 512 --spec 7" }
   , { prefixPattern := "q4_gdn_"

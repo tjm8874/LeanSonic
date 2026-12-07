@@ -227,6 +227,7 @@ struct Q4Kernels {
     vf_bq_gemm_multi4_tc_b8: CUfunction,
     rb_conv_qsa_all: CUfunction,
     rb_gdn_ssm_all: CUfunction,
+    vf_ple_gate_conv_batch: CUfunction,
     sample_top64_part: CUfunction,
     sample_top64_exact: CUfunction,
     #[allow(dead_code)]
@@ -416,6 +417,7 @@ impl Q4Kernels {
             vf_bq_gemm_multi4_tc_b8: load("q4_vf_bq_gemm_multi4_tc_b8")?,
             rb_conv_qsa_all: load("q4_rb_conv_qsa_all")?,
             rb_gdn_ssm_all: load("q4_rb_gdn_ssm_all")?,
+            vf_ple_gate_conv_batch: load("q4_vf_ple_gate_conv_batch")?,
             sample_top64_part: load("q4_sample_top64_part")?,
             sample_top64_exact: load("q4_sample_top64_exact")?,
             pf_bq_gemm_tc_128x128: {
@@ -838,6 +840,11 @@ pub struct Qwen4GpuEngine {
     pub(super) h_sample_out: PinnedHostBuf,
     pub(super) last_mtp_q_pmfs: Vec<Vec<(u32, f32)>>,
     pub(super) has_multilingual_tok: core::cell::Cell<bool>,
+    pub tree_spec_enabled: bool,
+    pub tree_spec_tau: Option<f32>,
+    pub spec_windows: usize,
+    pub mtp_tree_fires: usize,
+    pub mtp_tree_rescues: usize,
     ple_prev1: i64,
     ple_prev2: i64,
 }
@@ -849,6 +856,9 @@ impl Qwen4GpuEngine {
         self.logits_dirty.set(false);
         self.logits_dirty_forbid.set(false);
         self.has_multilingual_tok.set(false);
+        self.spec_windows = 0;
+        self.mtp_tree_fires = 0;
+        self.mtp_tree_rescues = 0;
         let prev_pos = self.pos;
         self.pos = 0;
         self.ple_prev1 = Q4_PLE_EOS_ID;

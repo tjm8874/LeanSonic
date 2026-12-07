@@ -2249,7 +2249,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_qsa_idx_prep(
     const int* step_metas,                    // [B, 2] -> step_metas[t * 2 + 1] = base_pos + t
     int zero_centered,
     float* __restrict__ idx_q_out_b,          // [B, 4, 128] F32
-    uint16_t* __restrict__ idx_block_k_fp16) {// [max_ctx / 4, 128] FP16
+    uint16_t* __restrict__ idx_block_k_fp16,  // [max_ctx / 4, 128] FP16
+    uint16_t* __restrict__ alt_idx_block_k_fp16) { // Optional [4, 128] FP16 scratch for Branch M
     q4_pdl_wait();
     const int blk = blockIdx.x;
     const int t = blockIdx.y;
@@ -2279,10 +2280,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_qsa_idx_prep(
         }
         idx_q_out_b[(static_cast<size_t>(t) * 4u + blk) * 128u + d] = out;
     } else if ((pos & 3) == 3) {
+        const int base_pos = step_metas[1];
+        const int split_parent = (alt_idx_block_k_fp16 != nullptr) ? step_metas[32] : 0;
+        const int split_m = (alt_idx_block_k_fp16 != nullptr) ? step_metas[33] : 65536;
         auto get_rk = [&](int lag) -> float {
-            return (t >= lag)
-                ? idx_proj_b[static_cast<size_t>(t - lag) * 640u + 512 + d]
-                : idx_raw_k_ring[((pos - lag) & 3) * 128 + d];
+            const int u = pos - lag;
+            if (u < base_pos) {
+                return idx_raw_k_ring[(u & 3) * 128 + d];
+            }
+            const int src_row = (t >= split_m && u > base_pos + split_parent)
+                ? (t - lag)
+                : (u - base_pos);
+            return idx_proj_b[static_cast<size_t>(src_row) * 640u + 512u + d];
         };
         const float pooled = 0.25f * (get_rk(3) + get_rk(2) + get_rk(1) + get_rk(0));
         const float sq = warp_sum(pooled * pooled);
@@ -2301,7 +2310,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_qsa_idx_prep(
             const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
             out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
-        idx_block_k_fp16[static_cast<size_t>(pos >> 2) * 128u + d] = f32_to_f16(out);
+        if (alt_idx_block_k_fp16 != nullptr && t >= split_m) {
+            alt_idx_block_k_fp16[static_cast<size_t>((pos >> 2) & 3) * 128u + d] = f32_to_f16(out);
+        } else {
+            idx_block_k_fp16[static_cast<size_t>(pos >> 2) * 128u + d] = f32_to_f16(out);
+        }
     }
     q4_pdl_trigger();
 }
@@ -2334,11 +2347,14 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_qsa_score_blocks(
     const uint16_t* idx_block_k_fp16,             // [max_blocks, 128] FP16
     const int* step_metas,                        // [B, 2]
     int mask_stride,
-    float* __restrict__ block_scores_b) {         // [B, mask_stride]
+    float* __restrict__ block_scores_b,           // [B, mask_stride]
+    const uint16_t* alt_idx_block_k_fp16) {       // Optional [4, 128] FP16 scratch for Branch M
     q4_pdl_wait();
     const int t = blockIdx.y;
     const int n_blocks = (step_metas[t * 2 + 1] + 1) >> 2;
     if (n_blocks <= 512) { q4_pdl_trigger(); return; }
+    const int fork_pos = step_metas[1] + ((alt_idx_block_k_fp16 != nullptr) ? step_metas[32] : 0);
+    const bool use_alt = (alt_idx_block_k_fp16 != nullptr) && (t >= step_metas[33]);
 
     __shared__ float4 s_q[4][32];
     if (threadIdx.x < 128) {
@@ -2351,7 +2367,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_qsa_score_blocks(
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     for (int blk = blockIdx.x * 8 + warp; blk < n_blocks; blk += gridDim.x * 8) {
-        const uint2 kv2 = reinterpret_cast<const uint2*>(idx_block_k_fp16 + static_cast<size_t>(blk) * 128u)[lane];
+        const uint16_t* blk_src = (use_alt && (blk * 4 + 3) > fork_pos)
+            ? (alt_idx_block_k_fp16 + static_cast<size_t>(blk & 3) * 128u)
+            : (idx_block_k_fp16 + static_cast<size_t>(blk) * 128u);
+        const uint2 kv2 = reinterpret_cast<const uint2*>(blk_src)[lane];
         const float k0 = f16_to_f32(kv2.x & 0xFFFFu);
         const float k1 = f16_to_f32(kv2.x >> 16);
         const float k2 = f16_to_f32(kv2.y & 0xFFFFu);

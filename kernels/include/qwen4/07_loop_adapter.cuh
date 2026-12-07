@@ -148,11 +148,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_loop_grouped_rmsnorm_ent
         bs = warp_sum(bs);
         ba = warp_sum(ba);
         if (lane == 0) {
-            const float inv_s = rsqrtf(bs * (1.0f / 2048.0f) + 1e-6f);
-            const float rms_a = sqrtf(ba * (1.0f / 2048.0f) + 1e-6f);
+            const float inv_s = ptx_rsqrt_nr(bs * (1.0f / 2048.0f) + 1e-6f);
+            const float rms_a = ptx_sqrt(ba * (1.0f / 2048.0f) + 1e-6f);
             sm_s[0] = inv_s;
             sm_a[0] = rms_a;
-            sm_a[1] = 1.0f / rms_a;
+            sm_a[1] = ptx_rcp_nr(rms_a);
             rms_a_out[row * 4u + s] = rms_a;
         }
     }
@@ -221,7 +221,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_loop_grouped_rmsnorm_f32
     if (warp == 0) {
         float bs = (lane < 8) ? sm[lane] : 0.0f;
         bs = warp_sum(bs);
-        if (lane == 0) sm[0] = rsqrtf(bs * (1.0f / 2048.0f) + 1e-6f);
+        if (lane == 0) sm[0] = ptx_rsqrt_nr(bs * (1.0f / 2048.0f) + 1e-6f);
     }
     __syncthreads();
 
@@ -333,7 +333,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_loop_entry_finalize_f32(
             float bs = (lane < 8) ? sm_w[lane] : 0.0f;
             bs = warp_sum(bs);
             if (lane == 0) {
-                sm_w[0] = rms_a[row * 4u + s] * rsqrtf(bs * (1.0f / 2048.0f) + 1e-6f);
+                sm_w[0] = rms_a[row * 4u + s] * ptx_rsqrt_nr(bs * (1.0f / 2048.0f) + 1e-6f);
             }
         }
         __syncthreads();
@@ -438,8 +438,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_loop_mixer_finalize_f32(
             bx = warp_sum(bx);
             bd = warp_sum(bd);
             if (lane == 0) {
-                sm_x[0] = sqrtf(bx * (1.0f / 2048.0f) + 1e-6f)
-                        * rsqrtf(bd * (1.0f / 2048.0f) + 1e-6f);
+                sm_x[0] = ptx_sqrt(bx * (1.0f / 2048.0f) + 1e-6f)
+                        * ptx_rsqrt_nr(bd * (1.0f / 2048.0f) + 1e-6f);
             }
         }
         __syncthreads();

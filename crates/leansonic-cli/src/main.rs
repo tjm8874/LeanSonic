@@ -510,6 +510,8 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 };
                 if !loaded_df2 {
                     let _ = gpu.load_mtp()?;
+                } else {
+                    gpu.tree_spec_enabled = false;
                 }
             }
             let mut dec = QwenChannelDecoder::new(!thinking_off);
@@ -1033,6 +1035,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut use_curvek = false;
     let mut fixed_k = false;
     let mut stop_eos = false;
+    let mut tree_spec_opt: Option<bool> = None;
+    let mut tree_tau_opt: Option<f32> = None;
     let mut drafter_path: Option<String> = None;
     let mut tap_mode_opt: Option<i32> = None;
     let mut temp = 0.0f32;
@@ -1111,6 +1115,21 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             "--stop-eos" => {
                 stop_eos = true;
+            }
+            "--tree-spec" => {
+                tree_spec_opt = Some(true);
+            }
+            "--no-tree-spec" => {
+                tree_spec_opt = Some(false);
+            }
+            "--tree-tau" => {
+                i += 1;
+                tree_tau_opt = Some(
+                    args.get(i)
+                        .ok_or("missing value after --tree-tau")?
+                        .parse()
+                        .map_err(|_| "bad --tree-tau")?,
+                );
             }
             "--kv" => {
                 i += 1;
@@ -1239,6 +1258,15 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             if !loaded_df2 {
                 let _ = gpu.load_mtp()?;
+            } else {
+                let want_tree = tree_spec_opt.unwrap_or(false);
+                let vram_ok = gpu.spilled_layers == 0
+                    && gpu
+                        .ctx
+                        .mem_info()
+                        .is_ok_and(|(free, _)| free >= 2_500_000_000);
+                gpu.tree_spec_enabled = want_tree && vram_ok && gpu.load_mtp().unwrap_or(false);
+                gpu.tree_spec_tau = tree_tau_opt;
             }
         }
         let sweep_modes: Vec<Option<i32>> = if tap_mode_opt == Some(-1) {
@@ -1345,6 +1373,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     let mode_tag = if gpu.has_dflash2() {
                         if let Some(tm) = tm_sweep {
                             format!("DFlash2[tm={tm:02}]")
+                        } else if gpu.tree_spec_enabled {
+                            "MTP+DFlash2-Tree".to_string()
                         } else {
                             "DFlash2".to_string()
                         }
@@ -1355,8 +1385,24 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         .dflash2_curvek_summary()
                         .map(|s| format!(" curvek=[{s}]"))
                         .unwrap_or_default();
+                    let tree_info = if gpu.tree_spec_enabled && gpu.has_dflash2() {
+                        let fire_pct = 100.0 * (gpu.mtp_tree_fires as f64) / (spec_windows as f64);
+                        let rescue_pct =
+                            100.0 * (gpu.mtp_tree_rescues as f64) / (spec_windows as f64);
+                        let rescue_of_fire = if gpu.mtp_tree_fires > 0 {
+                            100.0 * (gpu.mtp_tree_rescues as f64) / (gpu.mtp_tree_fires as f64)
+                        } else {
+                            0.0
+                        };
+                        format!(
+                            " tree_fires={}/{} ({fire_pct:.1}%) tree_rescues={} ({rescue_pct:.1}% win, {rescue_of_fire:.1}% of fires)",
+                            gpu.mtp_tree_fires, spec_windows, gpu.mtp_tree_rescues
+                        )
+                    } else {
+                        String::new()
+                    };
                     println!(
-                    "[run {run_idx}] generated {} tokens ({mode_tag} spec={}): {:.2} ms ({:.2} ms/tok, {:.1} tok/s) | windows={spec_windows} ({ms_per_win:.2} ms/win, {tok_per_win:.2} tok/win) accepted={spec_accepted}/{spec_drafted} ({acc_pct:.1}%) suffix_win={suf_windows}{ck_info}",
+                    "[run {run_idx}] generated {} tokens ({mode_tag} spec={}): {:.2} ms ({:.2} ms/tok, {:.1} tok/s) | windows={spec_windows} ({ms_per_win:.2} ms/win, {tok_per_win:.2} tok/win) accepted={spec_accepted}/{spec_drafted} ({acc_pct:.1}%) suffix_win={suf_windows}{ck_info}{tree_info}",
                     gen_ids.len(),
                     if spec_auto { "auto".to_string() } else { spec_k.to_string() },
                     dec_ms,
@@ -2406,7 +2452,12 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 } else {
                     gpu.load_dflash2(drafter_path.as_deref().map(Path::new))?
                 };
-                let loaded_mtp = if !loaded_df2 { gpu.load_mtp()? } else { false };
+                let loaded_mtp = if !loaded_df2 {
+                    gpu.load_mtp()?
+                } else {
+                    gpu.tree_spec_enabled = false;
+                    false
+                };
                 if loaded_df2 || loaded_mtp {
                     active_spec = spec_k;
                 }

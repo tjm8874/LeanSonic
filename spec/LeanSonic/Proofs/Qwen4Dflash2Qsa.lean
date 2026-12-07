@@ -307,4 +307,21 @@ theorem q4_multislot_c32_state_vram_admitted (c : Nat) (_hc1 : 1 ≤ c) (hc32 : 
   unfold q4PerSlotStateBytes
   omega
 
+-- ============================================================================
+-- Phase 11 (Issue #529): Zero-Training `0-ULP` MTP + DFlash2 2-Branch Tree Verify
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a` & `sm_121a`) Issue `#529` tree verify & rollback kernels. -/
+def q4V2120TreeVerifyKernels : List KernelResourceSpec := [
+  launch "q4_vf_ple_gate_conv_batch"       256  64   144 4 120,
+  launch "q4_gdn_verify_8col"              256  63 16512 3  64,
+  launch "q4_vf_qsa_idx_prep"              128  32   528 4 120,
+  launch "q4_vf_qsa_score_blocks"          256  39  2048 4 112,
+  launch "q4_qsa_attn_decode"              256  55     0 4 120,
+  launch "q4_rb_conv_qsa_all"              256  36     0 4 120,
+  launch "q4_rb_gdn_ssm_all"               256  36  8320 4  64]
+
+theorem q4_v2120_tree_verify_kernels_sm120_valid :
+    q4V2120TreeVerifyKernels.all checkSm120Kernel = true := by decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

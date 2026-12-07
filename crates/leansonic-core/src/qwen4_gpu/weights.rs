@@ -931,6 +931,11 @@ impl Qwen4GpuEngine {
             is_flist,
             dense_quant_profile,
             forbid_thinking: false,
+            tree_spec_enabled: false,
+            tree_spec_tau: None,
+            spec_windows: 0,
+            mtp_tree_fires: 0,
+            mtp_tree_rescues: 0,
             ple_prev1: Q4_PLE_EOS_ID,
             ple_prev2: Q4_PLE_EOS_ID,
         })

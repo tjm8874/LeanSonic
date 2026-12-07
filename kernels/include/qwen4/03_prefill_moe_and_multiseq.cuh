@@ -1610,7 +1610,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
     const float* ssm_in,                   // [32, 128, 128] optional snapshot source (nullptr -> ssm_state)
     float* ssm_state,                      // [32, 128, 128]
     float* __restrict__ raw_out,           // [B, 4096] or nullptr during rollback
-    int B) {
+    int B,
+    const int* step_meta) {
     const int hv = blockIdx.x >> 4;        // 0..31
     const int tile = blockIdx.x & 15;      // 0..15 (8 rows per tile)
     const int hk = hv >> 1;                // 0..15
@@ -1622,6 +1623,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
     const float* S_src = (ssm_in != nullptr) ? (ssm_in + row_off) : (ssm_state + row_off);
     float* S_dst = ssm_state + row_off;
     float4 s = reinterpret_cast<const float4*>(S_src)[lane];
+    float4 s_fork = s;
+    const int split_parent = (step_meta != nullptr) ? step_meta[32] : 0;
+    const int split_m = (step_meta != nullptr) ? step_meta[33] : B;
 
     const float al = ptx_exp(bf16_to_f32(a_log[hv]));
     const float db = bf16_to_f32(dt_bias[hv]);
@@ -1656,6 +1660,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
 
         for (int j = 0; j < cnt; ++j) {
             const int t = t0 + j;
+            if (t == split_m) {
+                s = s_fork;
+            }
             const float4 kv = s_k[j][lane];
             const float v_row = qkv_norm[static_cast<size_t>(t) * 8192u + 4096u + hv * 128 + row];
             const float decay = s_dec[j];
@@ -1669,6 +1676,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
             s.y = fmaf(delta, kv.y, s.y);
             s.z = fmaf(delta, kv.z, s.z);
             s.w = fmaf(delta, kv.w, s.w);
+            if (t == split_parent) {
+                s_fork = s;
+            }
 
             if (raw_out != nullptr) {
                 const float4 qv = s_q[j][lane];

@@ -74,6 +74,12 @@ struct Df2CompactVocab {
 }
 
 pub const Q4_DF2_KERNEL_SRC: &str = include_str!("../../../kernels/qwen4_dflash2_sm120.cu");
+pub(crate) type Df2DraftOut = (
+    Vec<u32>,
+    Option<(u32, f32)>,
+    Option<(u32, f32)>,
+    Option<(u32, f32)>,
+);
 
 pub const Q4_DF2_KERNEL_NAMES: [&str; 18] = [
     "q4_df2_tap_extract",
@@ -1168,6 +1174,56 @@ impl Qwen4DFlash2Drafter {
         }
     }
 
+    /// Compacts `count` accepted Branch-M tap rows `[src_row0 .. src_row0 + count]` into
+    /// `[dst_row0 .. dst_row0 + count]` before `commit_taps` (`#529`), staging through `scr.x`
+    /// whenever ranges overlap so `cuMemcpyDtoDAsync_v2` is strictly overlap-free.
+    pub(crate) fn compact_branch_taps(
+        &self,
+        dst_row0: usize,
+        src_row0: usize,
+        count: usize,
+    ) -> Result<(), String> {
+        if count == 0 || dst_row0 == src_row0 || src_row0 + count > self.tap_cap {
+            return Ok(());
+        }
+        let row_bytes = Q4_DF2_D * 4;
+        let chunk_bytes = count * row_bytes;
+        let overlaps = src_row0 < dst_row0 + count && dst_row0 < src_row0 + count;
+        let stream = self.ctx.compute_stream;
+        for ti in 0..Q4_DF2_TAPS {
+            let src = self.taps_buf.ptr + ((ti * self.tap_cap + src_row0) * row_bytes) as u64;
+            let dst = self.taps_buf.ptr + ((ti * self.tap_cap + dst_row0) * row_bytes) as u64;
+            unsafe {
+                if overlaps && chunk_bytes <= self.scr.x.byte_len {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.scr.x.ptr,
+                            src,
+                            chunk_bytes,
+                            stream,
+                        ),
+                        "DtoD(df2_tap_stage)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            dst,
+                            self.scr.x.ptr,
+                            chunk_bytes,
+                            stream,
+                        ),
+                        "DtoD(df2_tap_unstag)",
+                    )?;
+                } else {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(dst, src, chunk_bytes, stream),
+                        "DtoD(df2_tap_compact)",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Commits `n_toks` (`<= tap_cap`) captured rows in `self.taps_buf[0..5, 0..n_toks]` into the
     /// 5-layer DFlash2 sliding-window KV cache at `self.ctx_end .. self.ctx_end + n_toks`.
     pub fn commit_taps(&mut self, n_toks: usize) -> Result<(), String> {
@@ -1698,9 +1754,10 @@ impl Qwen4DFlash2Drafter {
         Ok(())
     }
 
-    /// Runs a single parallel 8-token DFlash2 block-diffusion draft step and returns up to `max_k`
-    /// (`<= 7`) candidate token IDs whose cumulative calibrated confidence exceeds `self.tau`.
-    pub(crate) fn draft_tokens(
+    /// Enqueues a single parallel 8-token DFlash2 block-diffusion draft step on `compute_stream`
+    /// WITHOUT synchronizing, returning `n` (`0` if skipped) so callers can pipeline co-drafters
+    /// before a single `sync_compute()` (`#529`).
+    pub(crate) fn enqueue_draft_nosync(
         &mut self,
         embed_ptr: CUdeviceptr,
         target_head: Q4TargetHeadRef,
@@ -1708,10 +1765,10 @@ impl Qwen4DFlash2Drafter {
         next_tok: u32,
         max_k: usize,
         use_shortlist: bool,
-    ) -> Result<Vec<u32>, String> {
+    ) -> Result<usize, String> {
         let n = max_k.min(Q4_DF2_BLOCK - 1);
         if n == 0 || self.ctx_end == 0 {
-            return Ok(Vec::new());
+            return Ok(0);
         }
         let stream = self.ctx.compute_stream;
         let pos = self.ctx_end;
@@ -1806,8 +1863,13 @@ impl Qwen4DFlash2Drafter {
             )?;
             self.mask_ready = true;
         }
-        self.ctx.sync_stream(stream)?;
+        Ok(n)
+    }
 
+    pub(crate) fn read_draft_out_after_sync(&mut self, n: usize) -> Df2DraftOut {
+        if n == 0 {
+            return (Vec::new(), None, None, None);
+        }
         let (eff_step0_tau, eff_tail_tau, eff_tau) = if self.fixed_k {
             (0.0f32, 0.0f32, 0.0f32)
         } else if self.has_env_tau {
@@ -1831,6 +1893,9 @@ impl Qwen4DFlash2Drafter {
         };
 
         let mut out = Vec::with_capacity(n);
+        let mut raw_step0: Option<(u32, f32)> = None;
+        let mut alt_step0: Option<(u32, f32)> = None;
+        let mut alt_step1: Option<(u32, f32)> = None;
         self.last_q_pmfs.clear();
         let mut cum = 1.0f32;
         unsafe {
@@ -1838,6 +1903,23 @@ impl Qwen4DFlash2Drafter {
             let ids_ptr = base.cast::<i32>();
             let conf_ptr = base.add(32).cast::<f32>();
             let q_base = base.add(128).cast::<i32>();
+            let id0 = core::ptr::read_volatile(ids_ptr);
+            let cf0 = core::ptr::read_volatile(conf_ptr);
+            if (0..Q4_DF2_VOCAB as i32).contains(&id0) {
+                raw_step0 = Some((id0 as u32, cf0));
+            }
+            if self.sampling_temp == 0.0 {
+                let alt_id = core::ptr::read_volatile(ids_ptr.add(28));
+                let alt_cf = f32::from_bits(core::ptr::read_volatile(ids_ptr.add(29)) as u32);
+                if (0..Q4_DF2_VOCAB as i32).contains(&alt_id) && alt_cf > 0.0 {
+                    alt_step0 = Some((alt_id as u32, alt_cf));
+                    let alt1_id = core::ptr::read_volatile(ids_ptr.add(30));
+                    let alt1_cf = f32::from_bits(core::ptr::read_volatile(ids_ptr.add(31)) as u32);
+                    if (0..Q4_DF2_VOCAB as i32).contains(&alt1_id) && alt1_cf > 0.0 {
+                        alt_step1 = Some((alt1_id as u32, alt1_cf));
+                    }
+                }
+            }
             for i in 0..n {
                 let id = core::ptr::read_volatile(ids_ptr.add(i));
                 let cf = core::ptr::read_volatile(conf_ptr.add(i));
@@ -1864,6 +1946,34 @@ impl Qwen4DFlash2Drafter {
                 out.push(id as u32);
             }
         }
-        Ok(out)
+        (out, raw_step0, alt_step0, alt_step1)
+    }
+
+    /// Runs a single parallel 8-token DFlash2 block-diffusion draft step and returns up to `max_k`
+    /// (`<= 7`) candidate token IDs whose cumulative calibrated confidence exceeds `self.tau`,
+    /// along with `(raw_step0, alt_step0)` (`#529`).
+    pub(crate) fn draft_tokens_with_step0(
+        &mut self,
+        embed_ptr: CUdeviceptr,
+        target_head: Q4TargetHeadRef,
+        cert_head: Option<&Q4CertHeadGpu>,
+        next_tok: u32,
+        max_k: usize,
+        use_shortlist: bool,
+    ) -> Result<Df2DraftOut, String> {
+        let n = self.enqueue_draft_nosync(
+            embed_ptr,
+            target_head,
+            cert_head,
+            next_tok,
+            max_k,
+            use_shortlist,
+        )?;
+        if n == 0 {
+            return Ok((Vec::new(), None, None, None));
+        }
+        let stream = self.ctx.compute_stream;
+        self.ctx.sync_stream(stream)?;
+        Ok(self.read_draft_out_after_sync(n))
     }
 }

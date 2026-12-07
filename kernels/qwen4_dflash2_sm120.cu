@@ -1662,10 +1662,87 @@ extern "C" __global__ void __launch_bounds__(512) q4_df2_select(
                 z = fmaxf(z, ptx_exp(top - m_ref));
                 ids[d] = s_id[best];
                 conf[d] = __fdividef(ptx_exp(top - m_ref), z);
+                if (d == 0) {
+                    int best2 = -1;
+                    for (int c = 0; c < kDf2Top; ++c) {
+                        if (c == best || s_id[c] < 0 || s_id[c] >= kDf2Vocab) continue;
+                        if (best2 < 0 || df2_before(s_sc[c], s_id[c], s_sc[best2], s_id[best2])) {
+                            best2 = c;
+                        }
+                    }
+                    if (best2 >= 0) {
+                        const float sc2 = softcap(s_sc[best2]);
+                        ids[28] = s_id[best2];
+                        ids[29] = __float_as_int(__fdividef(ptx_exp(sc2 - m_ref), z));
+                    } else {
+                        ids[28] = -1;
+                        ids[29] = 0;
+                    }
+                }
                 s_prev = s_id[best];
             }
         }
         __syncthreads();
+        // Zero-cost parent-conditioned step-1 continuation (`m_2 | alt_step0`) using existing
+        // 512 threads (`16` warps) when `d == 0 && inv_temp == 0` (`#529`).
+        if (d == 0 && inv_temp <= 0.0f && n >= 2) {
+            const int alt0 = ids[28];
+            const float alt0_p = __int_as_float(ids[29]);
+            if (alt0 >= 0 && alt0 < kDf2Vocab && alt0_p >= 0.08f) {
+                const int cid1 = cand[1 * 32 + warp];
+                const bool vc1 = (cid1 >= 0 && cid1 < kDf2Vocab);
+                const float raw1 = vc1 ? __int_as_float(cand[1 * 32 + 16 + warp]) : -3.0e38f;
+                float acc1 = 0.0f;
+                if (vc1) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int pi = lane * 4 + j;
+                        const uint32_t pp = pred[static_cast<size_t>(alt0) * 128 + pi];
+                        const uint32_t sp = succ[static_cast<size_t>(cid1) * 128 + pi];
+                        const float g0 = sg[1][2 * pi];
+                        const float g1 = sg[1][2 * pi + 1];
+                        acc1 += (bf16_to_f32(static_cast<uint16_t>(pp & 0xFFFFu)) * g0) *
+                                bf16_to_f32(static_cast<uint16_t>(sp & 0xFFFFu));
+                        acc1 += (bf16_to_f32(static_cast<uint16_t>(pp >> 16)) * g1) *
+                                bf16_to_f32(static_cast<uint16_t>(sp >> 16));
+                    }
+                    acc1 = warp_sum(acc1);
+                }
+                if (lane == 0) {
+                    s_sc[warp] = vc1 ? (raw1 + acc1) : -3.0e38f;
+                    s_id[warp] = vc1 ? cid1 : 0x7fffffff;
+                }
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    int b1 = 0;
+                    for (int c = 1; c < kDf2Top; ++c) {
+                        if (df2_before(s_sc[c], s_id[c], s_sc[b1], s_id[b1])) b1 = c;
+                    }
+                    if (s_id[b1] >= 0 && s_id[b1] < kDf2Vocab) {
+                        const float top1 = softcap(s_sc[b1]);
+                        const float m_t1 = tail[1 * 2], l_t1 = tail[1 * 2 + 1];
+                        const float m_ref1 = fmaxf(top1, m_t1);
+                        float z1 = l_t1 * ptx_exp(m_t1 - m_ref1);
+                        for (int c = 0; c < kDf2Top; ++c) {
+                            if (s_id[c] >= 0 && s_id[c] < kDf2Vocab) {
+                                const float rc1 = __int_as_float(cand[1 * 32 + 16 + c]);
+                                z1 += ptx_exp(softcap(s_sc[c]) - m_ref1) - ptx_exp(softcap(rc1) - m_ref1);
+                            }
+                        }
+                        z1 = fmaxf(z1, ptx_exp(top1 - m_ref1));
+                        ids[30] = s_id[b1];
+                        ids[31] = __float_as_int(__fdividef(ptx_exp(top1 - m_ref1), z1));
+                    } else {
+                        ids[30] = -1;
+                        ids[31] = 0;
+                    }
+                }
+                __syncthreads();
+            } else if (threadIdx.x == 0) {
+                ids[30] = -1;
+                ids[31] = 0;
+            }
+        }
     }
 }
 
