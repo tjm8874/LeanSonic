@@ -146,7 +146,7 @@ def featureCatalog : List FeatureContract :=
   -- Class 2: ZeroUlpWhenDisabled
   , { id := .loopedAdapter, name := "LoopedAdapter", effectClass := .zeroUlpWhenDisabled
     , configKeys := ["model.loop_adapter", "model.loop_passes"]
-    , description := "Qwen3.8 modular Looped Adapter (loop_passes=1 is 0-ULP bypass; =2 refines reasoning)" }
+    , description := "Qwen3.8 / Qwen4 Looped Adapter (1 = 0-ULP bypass; 2/3 refines reasoning)" }
   , { id := .memTSidecar, name := "MemTSidecar", effectClass := .zeroUlpWhenDisabled
     , configKeys := ["memory.memt_sidecar", "memory.memt_state"]
     , description := "Native MIT MemT GDN-2 external memory sidecar (off=0-ULP; on recalls episodes)" }

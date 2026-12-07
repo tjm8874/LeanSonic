@@ -36,8 +36,8 @@ Every parameter node in `config.json` uses the canonical 4-field Self-Documented
 | `model.dflash2_dir` | Optional path to DFlash 2 block-drafter weights directory for Inkling-2-Mini | `non-empty filesystem path \| null` | `null` | `--dflash2-dir` | `LEANSONIC_DFLASH2_DIR` |
 | `model.max_context` | Maximum context length in tokens allocated for KV / attention state | `128 to 1048576` | `16384` | `--ctx` | `LEANSONIC_CTX` |
 | `model.effort` | Reasoning effort level for chat templates | `"none" \| "low" \| "high"` | `"none"` | `--effort` | — |
-| `model.loop_adapter` | Optional path to Qwen3.8 modular Looped Adapter (safetensors file or directory) | `non-empty filesystem path \| null` | `null` | `--loop-adapter` | `LEANSONIC_LOOP_ADAPTER` |
-| `model.loop_passes` | Looped Adapter pass policy (1 = 48L 0-ULP bypass, 2 = 64L looped, auto = 2 in thinking / 1 direct) | `"1" \| "2" \| "auto"` | `"auto"` | `--loop-passes` | `LEANSONIC_LOOP_PASSES` |
+| `model.loop_adapter` | Optional path to Qwen3.8 / Qwen4 modular Looped Adapter | `non-empty filesystem path \| null` | `null` | `--loop-adapter` | `LEANSONIC_LOOP_ADAPTER` |
+| `model.loop_passes` | Looped Adapter passes (1 = 0-ULP bypass, 2/3 = looped, auto = thinking) | `"1" \| "2" \| "3" \| "auto"` | `"auto"` | `--loop-passes` | `LEANSONIC_LOOP_PASSES` |
 | `memory.kv_cache` | KV cache storage precision (auto selects optimal format per architecture) | `"auto" \| "fp16" \| "int8" \| "nvfp4"` | `"auto"` | `--kv` | `LEANSONIC_KV` |
 | `memory.sparse_kv` | Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context | `true \| false` | `false` | `--sparse-kv` | `LEANSONIC_SPARSE_KV` |
 | `memory.memt_sidecar` | Optional path to MemT persistent external memory sidecar weights (.safetensors) | `non-empty filesystem path \| null` | `null` | `--memt-sidecar` | `LEANSONIC_MEMT_SIDECAR` |

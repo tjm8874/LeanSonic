@@ -83,8 +83,7 @@ pub const CONFIG_SCHEMA: &[ConfigParamMeta] = &[
     ConfigParamMeta {
         group: "model",
         name: "loop_adapter",
-        description:
-            "Optional path to Qwen3.8 modular Looped Adapter (safetensors file or directory)",
+        description: "Optional path to Qwen3.8 / Qwen4 modular Looped Adapter",
         range_desc: "non-empty filesystem path | null",
         domain: ConfigDomain::OptPath,
         default_val: ConfigDefault::Null,
@@ -94,10 +93,9 @@ pub const CONFIG_SCHEMA: &[ConfigParamMeta] = &[
     ConfigParamMeta {
         group: "model",
         name: "loop_passes",
-        description:
-            "Looped Adapter pass policy (1 = 48L 0-ULP bypass, 2 = 64L looped, auto = 2 in thinking / 1 direct)",
-        range_desc: "\"1\" | \"2\" | \"auto\"",
-        domain: ConfigDomain::EnumStr(&["1", "2", "auto"]),
+        description: "Looped Adapter passes (1 = 0-ULP bypass, 2/3 = looped, auto = thinking)",
+        range_desc: "\"1\" | \"2\" | \"3\" | \"auto\"",
+        domain: ConfigDomain::EnumStr(&["1", "2", "3", "auto"]),
         default_val: ConfigDefault::Str("auto"),
         cli_flag: "--loop-passes",
         legacy_env_var: "LEANSONIC_LOOP_PASSES",

@@ -7,7 +7,7 @@ use super::*;
 
 impl Qwen4GpuEngine {
     #[inline]
-    pub(super) fn step_attn_layer_decode(&self, l: usize) -> Result<(), String> {
+    pub(super) fn step_attn_layer_decode(&self, l: usize, pass_idx: u8) -> Result<(), String> {
         let _nvtx = match &self.layers[l].attn {
             AttnLayerGpu::Gdn { .. } => crate::nvtx_range!("Qwen4::Decode::L{:02}::GDN", l),
             AttnLayerGpu::Qsa { .. } => crate::nvtx_range!("Qwen4::Decode::L{:02}::QSA", l),
@@ -92,8 +92,19 @@ impl Qwen4GpuEngine {
                 let mut al = a_log.ptr;
                 let mut db = dt_bias.ptr;
                 let mut nw = norm_w.ptr;
-                let mut cs = conv_state.ptr;
-                let mut ss = ssm_state.ptr;
+                let (mut cs, mut ss) = if pass_idx == 0 {
+                    (conv_state.ptr, ssm_state.ptr)
+                } else {
+                    match &self.loop_adapter.as_ref().unwrap().extra_passes[(pass_idx - 1) as usize]
+                        .core_states[l - crate::qwen4_loop::Q4_LOOP_CORE_START]
+                    {
+                        crate::qwen4_loop::Q4LoopCoreStateGpu::Gdn {
+                            conv_state: ecs,
+                            ssm_state: ess,
+                        } => (ecs.ptr, ess.ptr),
+                        _ => unreachable!("expected GDN loop state"),
+                    }
+                };
                 let mut out = self.d_attn_out.ptr;
                 let mut sm = self.d_step_meta.ptr;
                 let mut oq = if fuse_out_i8 { self.d_flist_xq.ptr } else { 0 };
@@ -239,10 +250,37 @@ impl Qwen4GpuEngine {
                 let mut ifr = self.inv_freq32.ptr;
                 let mut qo = self.d_q_rot.ptr;
                 let mut qg = self.d_q_gate.ptr;
-                let mut kc = k_cache.ptr;
-                let mut vc = v_cache.ptr;
-                let mut ks = k_scales.as_ref().map(|b| b.ptr).unwrap_or(0);
-                let mut vs = v_scales.as_ref().map(|b| b.ptr).unwrap_or(0);
+                let (mut kc, mut vc, mut ks, mut vs, mut irk, mut ibk) = if pass_idx == 0 {
+                    (
+                        k_cache.ptr,
+                        v_cache.ptr,
+                        k_scales.as_ref().map(|b| b.ptr).unwrap_or(0),
+                        v_scales.as_ref().map(|b| b.ptr).unwrap_or(0),
+                        idx_raw_k_ring.ptr,
+                        idx_block_k.ptr,
+                    )
+                } else {
+                    match &self.loop_adapter.as_ref().unwrap().extra_passes[(pass_idx - 1) as usize]
+                        .core_states[l - crate::qwen4_loop::Q4_LOOP_CORE_START]
+                    {
+                        crate::qwen4_loop::Q4LoopCoreStateGpu::Qsa {
+                            k_cache: ekc,
+                            v_cache: evc,
+                            k_scales: eks,
+                            v_scales: evs,
+                            idx_raw_k_ring: eirk,
+                            idx_block_k: eibk,
+                        } => (
+                            ekc.ptr,
+                            evc.ptr,
+                            eks.as_ref().map(|b| b.ptr).unwrap_or(0),
+                            evs.as_ref().map(|b| b.ptr).unwrap_or(0),
+                            eirk.ptr,
+                            eibk.ptr,
+                        ),
+                        _ => unreachable!("expected QSA loop state"),
+                    }
+                };
                 let mut sm = self.d_step_meta.ptr;
                 let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
                 let mut zc = self.zero_centered;
@@ -282,8 +320,6 @@ impl Qwen4GpuEngine {
                     let mut qnw = iqn.ptr;
                     let mut knw = ikn.ptr;
                     let mut iqo = self.d_idx_q.ptr;
-                    let mut irk = idx_raw_k_ring.ptr;
-                    let mut ibk = idx_block_k.ptr;
                     let mut ia: [*mut c_void; 9] = [
                         (&mut ip as *mut CUdeviceptr).cast(),
                         (&mut qnw as *mut CUdeviceptr).cast(),
@@ -399,6 +435,7 @@ impl Qwen4GpuEngine {
     pub(super) fn prefill_attn_layer_chunk(
         &self,
         l: usize,
+        pass_idx: u8,
         b: usize,
         b_i32: i32,
         start_pos: i32,
@@ -440,10 +477,23 @@ impl Qwen4GpuEngine {
                 self.pf_gemm_dense(in_proj_z, pf_x, pf_z, b_i32, 4096, Q4_D as i32, 0)?;
                 self.pf_gemm_bf16(in_proj_a.ptr, pf_x, pf_a, b_i32, 32, Q4_D as i32, 0)?;
                 self.pf_gemm_bf16(in_proj_b.ptr, pf_x, pf_b, b_i32, 32, Q4_D as i32, 0)?;
+                let (cs_ptr, ss_ptr) = if pass_idx == 0 {
+                    (conv_state.ptr, ssm_state.ptr)
+                } else {
+                    match &self.loop_adapter.as_ref().unwrap().extra_passes[(pass_idx - 1) as usize]
+                        .core_states[l - crate::qwen4_loop::Q4_LOOP_CORE_START]
+                    {
+                        crate::qwen4_loop::Q4LoopCoreStateGpu::Gdn {
+                            conv_state: ecs,
+                            ssm_state: ess,
+                        } => (ecs.ptr, ess.ptr),
+                        _ => unreachable!("expected GDN loop state"),
+                    }
+                };
                 {
                     let mut qi = pf_qkv;
                     let mut cw = conv_w.ptr;
-                    let mut cs = conv_state.ptr;
+                    let mut cs = cs_ptr;
                     let mut qo = pf_qkv_norm;
                     let mut sp = start_pos;
                     let mut bb = b_i32;
@@ -489,7 +539,7 @@ impl Qwen4GpuEngine {
                     let mut db = dt_bias.ptr;
                     let mut bb = b_i32;
                     let mut nc = n_chunks as i32;
-                    let mut ss = ssm_state.ptr;
+                    let mut ss = ss_ptr;
                     let mut ro = pf_attn_raw;
                     let mut a_prep: [*mut c_void; 12] = [
                         (&mut qn as *mut CUdeviceptr).cast(),
@@ -532,7 +582,7 @@ impl Qwen4GpuEngine {
                     let mut al = a_log.ptr;
                     let mut db = dt_bias.ptr;
                     let mut ss_in_null: CUdeviceptr = 0;
-                    let mut ss = ssm_state.ptr;
+                    let mut ss = ss_ptr;
                     let mut ro = pf_attn_raw;
                     let mut bb = b_i32;
                     let mut args: [*mut c_void; 9] = [
@@ -678,10 +728,37 @@ impl Qwen4GpuEngine {
                 let mut ifr = self.inv_freq32.ptr;
                 let mut qo = pf_q_rot;
                 let mut qg = pf_q_gate;
-                let mut kc = k_cache.ptr;
-                let mut vc = v_cache.ptr;
-                let mut ks = k_scales.as_ref().map(|x| x.ptr).unwrap_or(0);
-                let mut vs = v_scales.as_ref().map(|x| x.ptr).unwrap_or(0);
+                let (mut kc, mut vc, mut ks, mut vs, irk_ptr, ibk_ptr) = if pass_idx == 0 {
+                    (
+                        k_cache.ptr,
+                        v_cache.ptr,
+                        k_scales.as_ref().map(|x| x.ptr).unwrap_or(0),
+                        v_scales.as_ref().map(|x| x.ptr).unwrap_or(0),
+                        idx_raw_k_ring.ptr,
+                        idx_block_k.ptr,
+                    )
+                } else {
+                    match &self.loop_adapter.as_ref().unwrap().extra_passes[(pass_idx - 1) as usize]
+                        .core_states[l - crate::qwen4_loop::Q4_LOOP_CORE_START]
+                    {
+                        crate::qwen4_loop::Q4LoopCoreStateGpu::Qsa {
+                            k_cache: ekc,
+                            v_cache: evc,
+                            k_scales: eks,
+                            v_scales: evs,
+                            idx_raw_k_ring: eirk,
+                            idx_block_k: eibk,
+                        } => (
+                            ekc.ptr,
+                            evc.ptr,
+                            eks.as_ref().map(|x| x.ptr).unwrap_or(0),
+                            evs.as_ref().map(|x| x.ptr).unwrap_or(0),
+                            eirk.ptr,
+                            eibk.ptr,
+                        ),
+                        _ => unreachable!("expected QSA loop state"),
+                    }
+                };
                 let mut sp = start_pos;
                 let mut bb = b_i32;
                 let mut ki8 = if self.kv_int8 { 1i32 } else { 0i32 };
@@ -722,9 +799,9 @@ impl Qwen4GpuEngine {
                         let mut ip = pf_idx_proj;
                         let mut qnw = iqn.ptr;
                         let mut knw = ikn.ptr;
-                        let mut irk = idx_raw_k_ring.ptr;
+                        let mut irk = irk_ptr;
                         let mut iqo = pf_idx_q_fp16;
-                        let mut ibk = idx_block_k.ptr;
+                        let mut ibk = ibk_ptr;
                         let mut ia: [*mut c_void; 9] = [
                             (&mut ip as *mut CUdeviceptr).cast(),
                             (&mut qnw as *mut CUdeviceptr).cast(),
@@ -755,7 +832,7 @@ impl Qwen4GpuEngine {
                         while t0 < b {
                             let sb_cnt = (b - t0).min(sub_cap);
                             let mut iqo_sub = pf_idx_q_fp16 + (t0 * 4 * 128 * 2) as u64;
-                            let mut ibk = idx_block_k.ptr;
+                            let mut ibk = ibk_ptr;
                             let mut sp_sub = start_pos + t0 as i32;
                             let mut sb_i32 = sb_cnt as i32;
                             let mut ms_i32 = mstride as i32;

@@ -2,7 +2,7 @@
 use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, VOCAB};
 use leansonic_core::qwen38_gpu::{Qwen38GpuEngine, Q38_VOCAB};
 use leansonic_core::qwen4_gpu::{is_qwen4_35b_dir, Qwen4GpuEngine, Q4_VOCAB};
-use leansonic_core::qwen_bpe::QwenBpeTokenizer;
+use leansonic_core::qwen_bpe::{QwenBpeTokenizer, QWEN_TOK_THINK_CLOSE};
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -315,11 +315,120 @@ fn build_qwen4_reference(
     Ok(())
 }
 
+fn unescape_json_field(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":");
+    let start = line.find(&needle)? + needle.len();
+    let rest = line[start..].trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            return Some(out);
+        }
+        if c == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    if let Ok(cp) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                other => out.push(other),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+fn eval_qwen4_chat_nll(weights_dir: &Path, jsonl_path: &Path, max_resp_toks: usize) -> Result<()> {
+    let tok_path = if weights_dir.join("tokenizer.json").exists() {
+        weights_dir.join("tokenizer.json")
+    } else {
+        weights_dir.join("tokenizer-compat").join("tokenizer.json")
+    };
+    let tok = QwenBpeTokenizer::load_from_file(&tok_path)?;
+    let raw = std::fs::read_to_string(jsonl_path)?;
+    let mut pairs: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+    let mut max_seq = 512usize;
+    for ln in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let prompt = unescape_json_field(ln, "prompt").ok_or("missing prompt field")?;
+        let thinking = unescape_json_field(ln, "thinking").unwrap_or_default();
+        let answer = unescape_json_field(ln, "answer").unwrap_or_default();
+        // Note: `encode_qwen4_chat_turns(..., "high")` already ends with `<|im_start|>assistant\n<think>`.
+        let p_ids = tok.encode_qwen4_chat_turns(&[("user", &prompt)], "high");
+        let mut r_ids = Vec::new();
+        if answer.is_empty() {
+            r_ids.extend(tok.encode(&format!("\n{thinking}")));
+        } else {
+            r_ids.extend(tok.encode(&format!("\n{thinking}\n")));
+            r_ids.push(QWEN_TOK_THINK_CLOSE);
+            r_ids.extend(tok.encode(&format!("\n\n{answer}")));
+        }
+        if r_ids.len() > max_resp_toks {
+            r_ids.truncate(max_resp_toks);
+        }
+        if r_ids.len() >= 4 {
+            max_seq = max_seq.max(p_ids.len() + r_ids.len() + 32);
+            pairs.push((p_ids, r_ids));
+        }
+    }
+    if pairs.is_empty() {
+        return Err("no valid chat-nll samples".into());
+    }
+    let mut eng = Qwen4GpuEngine::load_from_dir(weights_dir, max_seq)?;
+    let mut sum_nll = 0.0f64;
+    let mut scored = 0usize;
+    for (p_ids, r_ids) in &pairs {
+        eng.reset()?;
+        eng.forward_prefill(p_ids, true)?;
+        for i in 0..r_ids.len() {
+            if i >= 2 {
+                let logits = eng.read_logits()?;
+                let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = max_l as f64
+                    + logits
+                        .iter()
+                        .map(|&v| ((v - max_l) as f64).exp())
+                        .sum::<f64>()
+                        .ln();
+                let tgt = r_ids[i] as usize;
+                sum_nll += lse - (logits[tgt] as f64);
+                scored += 1;
+            }
+            if i + 1 < r_ids.len() {
+                eng.forward_token(r_ids[i], true)?;
+            }
+        }
+    }
+    let mean_nll = sum_nll / (scored.max(1) as f64);
+    println!(
+        "{{\"samples\":{},\"scored_tokens\":{},\"nll\":{:.8},\"ppl\":{:.8}}}",
+        pairs.len(),
+        scored,
+        mean_nll,
+        mean_nll.exp()
+    );
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let mut weights = None;
     let mut replay = None;
     let mut reference = None;
     let mut build_ref = None;
+    let mut chat_nll = None;
     let mut text_file = None;
     let mut ctx_len = 256usize;
     let mut limit = None;
@@ -335,6 +444,7 @@ pub fn run(args: &[String]) -> Result<()> {
             "--logits-f32" => replay = Some(value),
             "--ref" => reference = Some(Path::new(value)),
             "--build-ref" => build_ref = Some(Path::new(value)),
+            "--chat-nll" => chat_nll = Some(Path::new(value)),
             "--text-file" => text_file = Some(Path::new(value)),
             "--ctx" => ctx_len = value.parse()?,
             "--start-chunk" => start = value.parse()?,
@@ -362,6 +472,10 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             _ => return Err(format!("unknown eval-kld option {flag}").into()),
         }
+    }
+    if let Some(cn_path) = chat_nll {
+        let w = Path::new(weights.ok_or("--weights <dir> is required with --chat-nll")?);
+        return eval_qwen4_chat_nll(w, cn_path, ctx_len);
     }
     if let Some(out_ref) = build_ref {
         let w = Path::new(weights.ok_or("--weights <bf16_dir> is required with --build-ref")?);

@@ -92,14 +92,14 @@ def configCatalog : List ParamSpec :=
     , domain := .enumStr ["none", "low", "high"], defaultVal := .vStr "none"
     , cliFlag := "--effort", legacyEnvVar := "" }
   , { group := "model", name := "loop_adapter"
-    , description := "Optional path to Qwen3.8 modular Looped Adapter (safetensors file or directory)"
+    , description := "Optional path to Qwen3.8 / Qwen4 modular Looped Adapter"
     , rangeDesc := "non-empty filesystem path | null"
     , domain := .optPath, defaultVal := .vNull
     , cliFlag := "--loop-adapter", legacyEnvVar := "LEANSONIC_LOOP_ADAPTER" }
   , { group := "model", name := "loop_passes"
-    , description := "Looped Adapter pass policy (1 = 48L 0-ULP bypass, 2 = 64L looped, auto = 2 in thinking / 1 direct)"
-    , rangeDesc := "\"1\" | \"2\" | \"auto\""
-    , domain := .enumStr ["1", "2", "auto"], defaultVal := .vStr "auto"
+    , description := "Looped Adapter passes (1 = 0-ULP bypass, 2/3 = looped, auto = thinking)"
+    , rangeDesc := "\"1\" | \"2\" | \"3\" | \"auto\""
+    , domain := .enumStr ["1", "2", "3", "auto"], defaultVal := .vStr "auto"
     , cliFlag := "--loop-passes", legacyEnvVar := "LEANSONIC_LOOP_PASSES" }
 
   -- Group 2: `memory`

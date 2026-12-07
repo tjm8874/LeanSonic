@@ -377,6 +377,14 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 i += 1;
                 effort = args.get(i).cloned().ok_or("missing value after --effort")?;
             }
+            "--ctx" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --ctx")?;
+                let _ = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --ctx: {raw}"))?;
+                env::set_var("LEANSONIC_CTX", raw);
+            }
             "-n" | "--max-tokens" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --max-tokens")?;
@@ -474,9 +482,12 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 .unwrap_or(4096)
                 .max(prompt_ids.len() + max_tokens + 64);
             let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+            gpu.set_loop_passes_for_thinking(!thinking_off)?;
             gpu.set_forbid_thinking(thinking_off);
             gpu.set_sampling(temp, top_p, seed);
-            let spec_k = if spec_auto {
+            let spec_k = if gpu.loop_active() {
+                0usize
+            } else if spec_auto {
                 15usize
             } else {
                 spec_opt
@@ -1197,7 +1208,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             gpu.set_use_graph(false);
         }
         gpu.set_sampling(temp, top_p, seed);
-        let spec_k = if spec_auto {
+        let spec_k = if gpu.loop_active() {
+            0usize
+        } else if spec_auto {
             15usize
         } else {
             spec_opt
@@ -2161,6 +2174,7 @@ impl ServingBackend for Qwen4GpuServingBackend {
                 gpu.max_ctx
             ));
         }
+        gpu.set_loop_passes_for_thinking(!thinking_off)?;
         gpu.set_forbid_thinking(thinking_off);
         gpu.set_sampling(req.temperature, req.top_p, req.seed);
 
@@ -2200,7 +2214,7 @@ impl ServingBackend for Qwen4GpuServingBackend {
             if generated.len() >= max_new {
                 break;
             }
-            if self.spec_k > 0 {
+            if self.spec_k > 0 && !gpu.loop_active() {
                 let rem = max_new - generated.len();
                 let (emitted, _, _, _) =
                     gpu.spec_decode_step(&history, next, self.spec_k.min(rem))?;
@@ -2292,6 +2306,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--effort" => {
                 i += 1;
                 effort = args.get(i).cloned().ok_or("missing value after --effort")?;
+            }
+            "--ctx" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --ctx")?;
+                let _ = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --ctx: {raw}"))?;
+                env::set_var("LEANSONIC_CTX", raw);
             }
             "--spec" => {
                 i += 1;
@@ -2671,24 +2693,24 @@ fn main() -> ExitCode {
             env::set_var("LEANSONIC_SPARSE_KV", "1");
         } else if a == "--replay-ssm" {
             env::set_var("LEANSONIC_REPLAY_SSM", "1");
-        } else if a == "--loop-adapter" {
+        } else if a == "--loop-adapter" || a == "--loop" {
             if let Some(p) = raw_args.get(i + 1) {
                 env::set_var("LEANSONIC_LOOP_ADAPTER", p);
                 i += 1;
             } else {
-                eprintln!("[ERROR] missing path after `--loop-adapter`");
+                eprintln!("[ERROR] missing path after `{a}`");
                 return ExitCode::FAILURE;
             }
-        } else if a == "--loop-passes" {
+        } else if a == "--loop-passes" || a == "--loops" {
             if let Some(m) = raw_args.get(i + 1) {
-                if let Err(e) = leansonic_core::qwen38_loop_adapter::LoopPassesMode::parse(m) {
+                if let Err(e) = leansonic_core::qwen4_loop::Qwen4LoopPassesMode::parse(m) {
                     eprintln!("[ERROR] {e}");
                     return ExitCode::FAILURE;
                 }
                 env::set_var("LEANSONIC_LOOP_PASSES", m);
                 i += 1;
             } else {
-                eprintln!("[ERROR] missing value (1|2|auto) after `--loop-passes`");
+                eprintln!("[ERROR] missing value (1|2|3|auto) after `{a}`");
                 return ExitCode::FAILURE;
             }
         } else if a == "--memt-sidecar" {

@@ -65,9 +65,10 @@ const Q4_PART_05_SRC: &str =
     include_str!("../../../../kernels/include/qwen4/05_spec_verify_and_mask.cuh");
 const Q4_PART_06_SRC: &str =
     include_str!("../../../../kernels/include/qwen4/06_dense_hc_quant.cuh");
+const Q4_PART_07_SRC: &str = include_str!("../../../../kernels/include/qwen4/07_loop_adapter.cuh");
 
-/// Inlines `include/qwen4/01..06_*.cuh` + `include/certified_head_sm120.cuh` with exact
-/// byte-for-byte SHA-256 identity against the monolithic `qwen4_sm120.cu` kernel suite (`#505`, `#510`).
+/// Inlines `include/qwen4/01..07_*.cuh` + `include/certified_head_sm120.cuh` with exact
+/// byte-for-byte SHA-256 identity against the monolithic `qwen4_sm120.cu` kernel suite (`#505`, `#510`, `#522`).
 pub fn inline_qwen4_cuda(source: &str) -> String {
     let stripped = source
         .replace(
@@ -81,6 +82,8 @@ pub fn inline_qwen4_cuda(source: &str) -> String {
         .replace("#include \"include/qwen4/05_spec_verify_and_mask.cuh\"\n", Q4_PART_05_SRC)
         .replace("#include \"include/qwen4/06_dense_hc_quant.cuh\"\n", Q4_PART_06_SRC)
         .replace("#include \"include/qwen4/06_dense_hc_quant.cuh\"", Q4_PART_06_SRC)
+        .replace("#include \"include/qwen4/07_loop_adapter.cuh\"\n", Q4_PART_07_SRC)
+        .replace("#include \"include/qwen4/07_loop_adapter.cuh\"", Q4_PART_07_SRC)
         .replace("#include \"include/leansonic_verified.cuh\"\n", "");
     crate::certified_head::inline_cuda(&stripped)
 }
@@ -245,6 +248,13 @@ struct Q4Kernels {
     ms_qsa_idx_prep_decode: CUfunction,
     ms_qsa_score_blocks_decode: CUfunction,
     ms_qsa_attn_decode: CUfunction,
+    // Phase 11 (v2.11.0 / Issue #522) Native Looped-Qwen4-35B-A3B (`T = 2, 3`) Kernels
+    loop_fold_branch: CUfunction,
+    loop_rmsnorm_entry: CUfunction,
+    loop_rmsnorm: CUfunction,
+    loop_lowrank_a: CUfunction,
+    loop_entry_finalize: CUfunction,
+    loop_mixer_finalize: CUfunction,
 }
 
 unsafe impl Send for Q4Kernels {}
@@ -428,6 +438,12 @@ impl Q4Kernels {
             ms_qsa_idx_prep_decode: load("q4_ms_qsa_idx_prep_decode")?,
             ms_qsa_score_blocks_decode: load("q4_ms_qsa_score_blocks_decode")?,
             ms_qsa_attn_decode: load("q4_ms_qsa_attn_decode")?,
+            loop_fold_branch: load("q4_loop_fold_branch_f32")?,
+            loop_rmsnorm_entry: load("q4_loop_grouped_rmsnorm_entry_f32")?,
+            loop_rmsnorm: load("q4_loop_grouped_rmsnorm_f32")?,
+            loop_lowrank_a: load("q4_loop_lowrank_a_f32")?,
+            loop_entry_finalize: load("q4_loop_entry_finalize_f32")?,
+            loop_mixer_finalize: load("q4_loop_mixer_finalize_f32")?,
         })
     }
 }
@@ -797,6 +813,7 @@ pub struct Qwen4GpuEngine {
     mtp: Option<mtp::Q4MtpDrafter>,
     dflash2: Option<crate::qwen4_dflash2::Qwen4DFlash2Drafter>,
     verify_snap: Option<mtp::Q4VerifySnap>,
+    pub(super) loop_adapter: Option<crate::qwen4_loop::Qwen4LoopAdapterGpu>,
     d_allow_bitset: Option<DeviceBuf>,
     allow_bitset_active: bool,
     // Runtime state
@@ -975,6 +992,9 @@ impl Qwen4GpuEngine {
                 }
             }
         }
+        if let Some(loop_ad) = &mut self.loop_adapter {
+            loop_ad.reset(&self.ctx, prev_pos)?;
+        }
         unsafe {
             check_cu(
                 (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
@@ -982,6 +1002,226 @@ impl Qwen4GpuEngine {
             )?;
         }
         self.ctx.sync_compute()
+    }
+
+    #[inline]
+    pub fn loop_active(&self) -> bool {
+        self.loop_adapter
+            .as_ref()
+            .is_some_and(|a| a.active_passes >= 2)
+    }
+
+    #[inline]
+    pub fn loop_adapter_info(&self) -> Option<(&str, crate::qwen4_loop::Qwen4LoopPassesMode, u32)> {
+        self.loop_adapter
+            .as_ref()
+            .map(|a| (a.sha256.as_str(), a.mode, a.active_passes))
+    }
+
+    #[inline]
+    pub fn active_loop_passes(&self) -> u32 {
+        self.loop_adapter.as_ref().map_or(1, |a| a.active_passes)
+    }
+
+    pub fn set_loop_passes(&mut self, passes: u32) -> Result<(), String> {
+        let Some(ad) = &mut self.loop_adapter else {
+            if passes <= 1 {
+                return Ok(());
+            }
+            return Err(format!(
+                "loop_passes={passes} requested, but no --loop adapter was loaded"
+            ));
+        };
+        if !(1..=3).contains(&passes) {
+            return Err(format!("invalid loop_passes={passes}: expected 1, 2, or 3"));
+        }
+        if passes > ad.num_passes {
+            return Err(format!(
+                "loop_passes={passes} exceeds loaded adapter num_passes={}",
+                ad.num_passes
+            ));
+        }
+        if ad.active_passes != passes {
+            ad.active_passes = passes;
+            self.decode_graph_logits = [None, None];
+            self.decode_graph_nologits = [None, None];
+        }
+        Ok(())
+    }
+
+    pub fn set_loop_passes_for_thinking(&mut self, thinking_enabled: bool) -> Result<(), String> {
+        let Some((mode, num_passes)) = self.loop_adapter.as_ref().map(|a| (a.mode, a.num_passes))
+        else {
+            return Ok(());
+        };
+        let target = mode.resolve(thinking_enabled, num_passes)?;
+        self.set_loop_passes(target)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_q4_loop_fold_branch(
+        &self,
+        hc_ptr: CUdeviceptr,
+        br_ptr: CUdeviceptr,
+        md_ptr: CUdeviceptr,
+        so_ptr: CUdeviceptr,
+        sg_ptr: CUdeviceptr,
+        ij_ptr: CUdeviceptr,
+        flags: i32,
+        copy_dst: CUdeviceptr,
+        b: usize,
+    ) -> Result<(), String> {
+        let mut hc = hc_ptr;
+        let mut br = br_ptr;
+        let mut md = md_ptr;
+        let mut so = so_ptr;
+        let mut sg = sg_ptr;
+        let mut ij = ij_ptr;
+        let mut fl = flags;
+        let mut cp = copy_dst;
+        let mut args: [*mut c_void; 8] = [
+            (&mut hc as *mut CUdeviceptr).cast(),
+            (&mut br as *mut CUdeviceptr).cast(),
+            (&mut md as *mut CUdeviceptr).cast(),
+            (&mut so as *mut CUdeviceptr).cast(),
+            (&mut sg as *mut CUdeviceptr).cast(),
+            (&mut ij as *mut CUdeviceptr).cast(),
+            (&mut fl as *mut i32).cast(),
+            (&mut cp as *mut CUdeviceptr).cast(),
+        ];
+        self.launch(self.fns.loop_fold_branch, b as u32, 1, 256, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_q4_loop_entry(
+        &self,
+        pass_idx: u8,
+        hc_ptr: CUdeviceptr,
+        anchor_ptr: CUdeviceptr,
+        m_prev_ptr: CUdeviceptr,
+        cat_ptr: CUdeviceptr,
+        s_hat_ptr: CUdeviceptr,
+        rms_a_ptr: CUdeviceptr,
+        mid_ptr: CUdeviceptr,
+        b: usize,
+    ) -> Result<(), String> {
+        let ad = self.loop_adapter.as_ref().ok_or("missing loop_adapter")?;
+        let gates = &ad.pass_gates[(pass_idx - 1) as usize];
+        {
+            let mut anc = anchor_ptr;
+            let mut mp = m_prev_ptr;
+            let mut ns = ad.entry.norm_s_eff.ptr;
+            let mut na = ad.entry.norm_a_eff.ptr;
+            let mut cat = cat_ptr;
+            let mut sh = s_hat_ptr;
+            let mut ra = rms_a_ptr;
+            let mut args: [*mut c_void; 7] = [
+                (&mut anc as *mut CUdeviceptr).cast(),
+                (&mut mp as *mut CUdeviceptr).cast(),
+                (&mut ns as *mut CUdeviceptr).cast(),
+                (&mut na as *mut CUdeviceptr).cast(),
+                (&mut cat as *mut CUdeviceptr).cast(),
+                (&mut sh as *mut CUdeviceptr).cast(),
+                (&mut ra as *mut CUdeviceptr).cast(),
+            ];
+            self.launch(self.fns.loop_rmsnorm_entry, 4, b as u32, 256, &mut args)?;
+        }
+        {
+            let mut xin = cat_ptr;
+            let mut wa = ad.entry.entry_a.ptr;
+            let mut mo = mid_ptr;
+            let mut in_dim: i32 = (Q4_HC_D * 2) as i32;
+            let mut args: [*mut c_void; 4] = [
+                (&mut xin as *mut CUdeviceptr).cast(),
+                (&mut wa as *mut CUdeviceptr).cast(),
+                (&mut mo as *mut CUdeviceptr).cast(),
+                (&mut in_dim as *mut i32).cast(),
+            ];
+            self.launch(self.fns.loop_lowrank_a, 128, b as u32, 256, &mut args)?;
+        }
+        {
+            let mut anc = anchor_ptr;
+            let mut sh = s_hat_ptr;
+            let mut ra = rms_a_ptr;
+            let mut mi = mid_ptr;
+            let mut wb = ad.entry.entry_b_t.ptr;
+            let mut gs = gates.entry_gs.ptr;
+            let mut gm = gates.entry_gm.ptr;
+            let mut hco = hc_ptr;
+            let mut drm: i32 = if ad.delta_rms_match { 1 } else { 0 };
+            let mut args: [*mut c_void; 9] = [
+                (&mut anc as *mut CUdeviceptr).cast(),
+                (&mut sh as *mut CUdeviceptr).cast(),
+                (&mut ra as *mut CUdeviceptr).cast(),
+                (&mut mi as *mut CUdeviceptr).cast(),
+                (&mut wb as *mut CUdeviceptr).cast(),
+                (&mut gs as *mut CUdeviceptr).cast(),
+                (&mut gm as *mut CUdeviceptr).cast(),
+                (&mut hco as *mut CUdeviceptr).cast(),
+                (&mut drm as *mut i32).cast(),
+            ];
+            self.launch(self.fns.loop_entry_finalize, 4, b as u32, 256, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_q4_loop_mixer(
+        &self,
+        pass_idx: u8,
+        mix_slot: usize,
+        hc_ptr: CUdeviceptr,
+        m_prev_ptr: CUdeviceptr,
+        u_ptr: CUdeviceptr,
+        mid_ptr: CUdeviceptr,
+        copy_dst: CUdeviceptr,
+        b: usize,
+    ) -> Result<(), String> {
+        let ad = self.loop_adapter.as_ref().ok_or("missing loop_adapter")?;
+        let mx = &ad.mixers[mix_slot];
+        let gates = &ad.pass_gates[(pass_idx - 1) as usize];
+        {
+            let mut mp = m_prev_ptr;
+            let mut nw = mx.norm_w_eff.ptr;
+            let mut uo = u_ptr;
+            let mut args: [*mut c_void; 3] = [
+                (&mut mp as *mut CUdeviceptr).cast(),
+                (&mut nw as *mut CUdeviceptr).cast(),
+                (&mut uo as *mut CUdeviceptr).cast(),
+            ];
+            self.launch(self.fns.loop_rmsnorm, 4, b as u32, 256, &mut args)?;
+        }
+        {
+            let mut xin = u_ptr;
+            let mut wa = mx.mix_a.ptr;
+            let mut mo = mid_ptr;
+            let mut in_dim: i32 = Q4_HC_D as i32;
+            let mut args: [*mut c_void; 4] = [
+                (&mut xin as *mut CUdeviceptr).cast(),
+                (&mut wa as *mut CUdeviceptr).cast(),
+                (&mut mo as *mut CUdeviceptr).cast(),
+                (&mut in_dim as *mut i32).cast(),
+            ];
+            self.launch(self.fns.loop_lowrank_a, 128, b as u32, 256, &mut args)?;
+        }
+        {
+            let mut hco = hc_ptr;
+            let mut mi = mid_ptr;
+            let mut wb = mx.mix_b_t.ptr;
+            let mut opd = gates.mixer_opd[mix_slot].ptr;
+            let mut gam = gates.mixer_gamma[mix_slot].ptr;
+            let mut cp = copy_dst;
+            let mut drm: i32 = if ad.delta_rms_match { 1 } else { 0 };
+            let mut args: [*mut c_void; 7] = [
+                (&mut hco as *mut CUdeviceptr).cast(),
+                (&mut mi as *mut CUdeviceptr).cast(),
+                (&mut wb as *mut CUdeviceptr).cast(),
+                (&mut opd as *mut CUdeviceptr).cast(),
+                (&mut gam as *mut CUdeviceptr).cast(),
+                (&mut cp as *mut CUdeviceptr).cast(),
+                (&mut drm as *mut i32).cast(),
+            ];
+            self.launch(self.fns.loop_mixer_finalize, 4, b as u32, 256, &mut args)
+        }
     }
 
     /// Configure temperature (`0.0` = `0-ULP` greedy), `top_p` nucleus (`0.0..=1.0`), and deterministic `seed`.

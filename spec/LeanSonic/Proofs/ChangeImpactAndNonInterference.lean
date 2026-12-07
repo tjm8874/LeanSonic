@@ -678,6 +678,14 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean (q4_v260_kernels_sm120_valid)"]
     , minTestCmd    := "cargo test -p leansonic-core q4_cert_head_exact_0ulp_forbid_and_sanitizer -- --ignored"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 2048 --spec 0" }
+  , { prefixPattern := "q4_loop_"
+    , component     := .qwen4Kernels
+    , stage         := "GlueStage::LoopSchedule (Looped-Qwen4 T=2/3 HCWorkspaceEntry & HCCrossPassMixers)"
+    , cudaUnit      := "kernels/include/qwen4/07_loop_adapter.cuh"
+    , rustCallers   := "crates/leansonic-core/src/qwen4_loop.rs + qwen4_gpu/{prefill.rs, decode.rs}"
+    , leanTheorems  := ["spec/LeanSonic/Proofs/Qwen4LoopedAdapter.lean (q4_t3_state_slot_injective, q4_t1_bypass_identity, q4_loop_t3_vram_admission_three_backends)"]
+    , minTestCmd    := "cargo test -p leansonic-core qwen4_loop"
+    , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --loop <LOOP_DIR> --loops 3 --tokens synth:1024 --gen 128 --spec 0" }
   , { prefixPattern := "q4_"
     , component     := .qwen4Kernels
     , stage         := "Qwen4::Decode & SpecVerify::Dense_GEMV (BF16 / Q8 B=1, C=4, B<=16 & Shared SwiGLU)"
