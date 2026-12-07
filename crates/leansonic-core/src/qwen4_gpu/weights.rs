@@ -1349,6 +1349,7 @@ impl Qwen4GpuEngine {
             d_logits_c4: None,
             d_argmax_c4: None,
             ms_decode_scratch: None,
+            ms_verify_snap: None,
             model_dir: dir.to_path_buf(),
             mtp: None,
             dflash2: None,

@@ -1761,3 +1761,396 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
     q4_pdl_trigger();
 }
 
+// =================================================================================================
+// Phase 13 (Issue #531): Multi-Slot (`C = 2..=32`) Wide-Batch (`B = C * M <= 256`, `M <= 8`)
+// `0-ULP` Speculative Verify & Batched Commit Kernels (`STACK: 0`, read-only verify state!).
+// =================================================================================================
+
+// M1. Read-only Multi-Slot PLE Gate + Conv1d Verify (`Grid = (4, C)`, `Block = 256`).
+// Saves original `conv_hist4` in SMEM (`32 KiB`), runs `M` tokens sequentially (`0-ULP`),
+// writes each token's new ring entry into `key_inout[(sl*M + t)*kQ4HcD]` for commit, and restores `conv_hist4`.
+extern "C" __global__ void __launch_bounds__(256, 2) q4_ms_ple_gate_conv_verify(
+    float* __restrict__ hc_b,                 // [C * M, 4, 2048]
+    float* __restrict__ key_inout,            // [C * M, 4, 2048] (in: key_raw, out: ring entry per tok)
+    const float* __restrict__ val_b,          // [C * M, 2048]
+    const uint16_t* __restrict__ norm_k,      // [4, 2048]
+    const uint16_t* __restrict__ norm_q,      // [4, 2048]
+    const uint16_t* __restrict__ norm_c,      // [4, 2048]
+    const uint16_t* __restrict__ conv_w,      // [4, 2048, 4]
+    const uint64_t* __restrict__ ch_ptrs,     // [32] conv_hist4 ptrs
+    const int* __restrict__ slot_pos0,        // [C] start pos per slot
+    int M,
+    int zero_centered) {
+    __shared__ float s_orig[4][kQ4D];         // 32,768 B (`2 CTAs/SM` inside 64 KiB carveout)
+    const int s = static_cast<int>(blockIdx.x);
+    const int sl = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int off = s * kQ4D;
+    float* ch = reinterpret_cast<float*>(ch_ptrs[sl]);
+    const int pos0 = slot_pos0[sl];
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int col = tid + i * 256;
+        const int d = off + col;
+        s_orig[0][col] = ch[0 * kQ4HcD + d];
+        s_orig[1][col] = ch[1 * kQ4HcD + d];
+        s_orig[2][col] = ch[2 * kQ4HcD + d];
+        s_orig[3][col] = ch[3 * kQ4HcD + d];
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int t = 0; t < M; ++t) {
+        const size_t row = static_cast<size_t>(sl) * static_cast<size_t>(M) + static_cast<size_t>(t);
+        const int pos = pos0 + t;
+        q4_ple_gate_conv_body(
+            hc_b + row * kQ4HcD,
+            key_inout + row * kQ4HcD,
+            val_b + row * kQ4D,
+            norm_k, norm_q, norm_c, conv_w,
+            ch, pos, zero_centered);
+        __syncthreads();
+        const int rslot = pos & 3;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = off + tid + i * 256;
+            key_inout[row * kQ4HcD + d] = ch[rslot * kQ4HcD + d];
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int col = tid + i * 256;
+        const int d = off + col;
+        ch[0 * kQ4HcD + d] = s_orig[0][col];
+        ch[1 * kQ4HcD + d] = s_orig[1][col];
+        ch[2 * kQ4HcD + d] = s_orig[2][col];
+        ch[3 * kQ4HcD + d] = s_orig[3][col];
+    }
+}
+
+// M2. Multi-Slot PLE Conv1d Commit (`Grid = (4, C)`, `Block = 256`).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_ple_gate_conv_commit(
+    const float* __restrict__ key_saved,      // [C * M, 4, 2048]
+    const uint64_t* __restrict__ ch_ptrs,     // [32] conv_hist4 ptrs
+    const int* __restrict__ slot_pos0,        // [C]
+    const int* __restrict__ commit_keeps,     // [C] in 1..=M
+    int M) {
+    const int s = static_cast<int>(blockIdx.x);
+    const int sl = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int off = s * kQ4D;
+    float* ch = reinterpret_cast<float*>(ch_ptrs[sl]);
+    const int pos0 = slot_pos0[sl];
+    const int k_keep = commit_keeps[sl];
+    const int t0 = (k_keep > 4) ? (k_keep - 4) : 0;
+    for (int t = t0; t < k_keep; ++t) {
+        const size_t row = static_cast<size_t>(sl) * static_cast<size_t>(M) + static_cast<size_t>(t);
+        const int rslot = (pos0 + t) & 3;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = off + tid + i * 256;
+            ch[rslot * kQ4HcD + d] = key_saved[row * kQ4HcD + d];
+        }
+    }
+}
+
+// M3. Read-only Multi-Slot GDN Conv1d + SiLU + L2-Norm Verify (`Grid = (64, C)`, `Block = 128`).
+// Does NOT mutate `conv_state`; saves raw `qkv_in` and normalized `(K, V)` into layer snap for 1-launch commit.
+extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_gdn_conv_norm_verify(
+    const float* __restrict__ qkv_in,         // [C * M, 8192]
+    const uint16_t* __restrict__ conv_w,      // [8192, 4] BF16
+    const uint64_t* __restrict__ cs_ptrs,     // [32] conv_state ptrs
+    float* __restrict__ qkv_out,              // [C * M, 8192]
+    float* __restrict__ qkv_raw_snap,         // [C * M, 8192]
+    float* __restrict__ kv_norm_snap,         // [C * M, 6144] (K[2048] + V[4096])
+    const int* __restrict__ slot_pos0,        // [C]
+    int M) {
+    __shared__ float s_norm[4];
+    const int blk = static_cast<int>(blockIdx.x); // 0..15=Q, 16..31=K, 32..63=V
+    const int sl = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);  // 0..127
+    const int ch = blk * 128 + d;
+    const int wb = ch * 4;
+    const float* cs = reinterpret_cast<const float*>(cs_ptrs[sl]);
+    const int sp = slot_pos0[sl];
+
+    const float s0 = cs[0 * 8192 + ch];
+    const float s1 = cs[1 * 8192 + ch];
+    const float s2 = cs[2 * 8192 + ch];
+    const float s3 = cs[3 * 8192 + ch];
+    const int r1 = (sp + 1) & 3;
+    const int r2 = (sp + 2) & 3;
+    const int r3 = (sp + 3) & 3;
+    float c0 = (r1 == 0) ? s0 : ((r1 == 1) ? s1 : ((r1 == 2) ? s2 : s3));
+    float c1 = (r2 == 0) ? s0 : ((r2 == 1) ? s1 : ((r2 == 2) ? s2 : s3));
+    float c2 = (r3 == 0) ? s0 : ((r3 == 1) ? s1 : ((r3 == 2) ? s2 : s3));
+
+    const float w0 = bf16_to_f32(conv_w[wb + 0]);
+    const float w1 = bf16_to_f32(conv_w[wb + 1]);
+    const float w2 = bf16_to_f32(conv_w[wb + 2]);
+    const float w3 = bf16_to_f32(conv_w[wb + 3]);
+
+    #pragma unroll 1
+    for (int t = 0; t < M; ++t) {
+        const size_t row = static_cast<size_t>(sl) * static_cast<size_t>(M) + static_cast<size_t>(t);
+        const float x = qkv_in[row * 8192u + ch];
+        qkv_raw_snap[row * 8192u + ch] = x;
+        float v = silu_f32(c0 * w0 + c1 * w1 + c2 * w2 + x * w3);
+        if (blk < 32) {
+            const float n2 = warp_sum(v * v);
+            if ((d & 31) == 0) s_norm[d >> 5] = n2;
+            __syncthreads();
+            float inv = ptx_rsqrt_nr((s_norm[0] + s_norm[1] + s_norm[2] + s_norm[3]) + 1e-6f);
+            if (blk < 16) inv *= 0.08838834764831845f;
+            v *= inv;
+            __syncthreads();
+        }
+        qkv_out[row * 8192u + ch] = v;
+        if (blk >= 16) {
+            kv_norm_snap[row * 6144u + (ch - 2048)] = v;
+        }
+        c0 = c1;
+        c1 = c2;
+        c2 = x;
+    }
+}
+
+// M4. Read-only Multi-Slot GDN 8-Col SSM Verify (`Grid = (512, C)`, `Block = 256`, `M <= 8`, `0-ULP`).
+// Does NOT write back `ssm_state`; `SMEM = 8,256 B` (`4 CTAs/SM`).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_verify_8col(
+    const float* __restrict__ qkv_norm,       // [C * M, 8192]
+    const float* __restrict__ a_raw,          // [C * M, 32]
+    const float* __restrict__ b_raw,          // [C * M, 32]
+    const uint16_t* __restrict__ a_log,       // [32]
+    const uint16_t* __restrict__ dt_bias,     // [32]
+    const uint64_t* __restrict__ ss_ptrs,     // [32] ssm_state ptrs
+    float* __restrict__ raw_out,              // [C * M, 4096]
+    int M) {
+    const int hv = static_cast<int>(blockIdx.x) >> 4;   // 0..31
+    const int tile = static_cast<int>(blockIdx.x) & 15; // 0..15
+    const int sl = static_cast<int>(blockIdx.y);        // 0..C-1
+    const int hk = hv >> 1;                             // 0..15
+    const int warp = static_cast<int>(threadIdx.x) >> 5;// 0..7
+    const int lane = static_cast<int>(threadIdx.x) & 31;// 0..31
+    const int row = tile * 8 + warp;                    // 0..127
+
+    const size_t row_off = (static_cast<size_t>(hv) * 128u + row) * 128u;
+    const float* S_src = reinterpret_cast<const float*>(ss_ptrs[sl]) + row_off;
+    float4 s = reinterpret_cast<const float4*>(S_src)[lane];
+
+    const float al = ptx_exp(bf16_to_f32(a_log[hv]));
+    const float db = bf16_to_f32(dt_bias[hv]);
+
+    __shared__ float4 s_q[8][32];
+    __shared__ float4 s_k[8][32];
+    __shared__ float s_dec[8];
+    __shared__ float s_bet[8];
+
+    const size_t base_row = static_cast<size_t>(sl) * static_cast<size_t>(M);
+    if (warp < M) {
+        const float* base = qkv_norm + (base_row + warp) * 8192u;
+        s_q[warp][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
+        s_k[warp][lane] = reinterpret_cast<const float4*>(base + 2048 + hk * 128)[lane];
+    }
+    if (warp == 0 && lane < M) {
+        const size_t r = base_row + lane;
+        const float sp = softplus_f32(a_raw[r * 32u + hv] + db);
+        s_dec[lane] = ptx_exp(-al * sp);
+        s_bet[lane] = sigmoid_f32(b_raw[r * 32u + hv]);
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int j = 0; j < M; ++j) {
+        const size_t r = base_row + j;
+        const float4 kv = s_k[j][lane];
+        const float v_row = qkv_norm[r * 8192u + 4096u + hv * 128 + row];
+        const float decay = s_dec[j];
+        const float beta = s_bet[j];
+
+        s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
+        float pred = fmaf(s.x, kv.x, fmaf(s.y, kv.y, fmaf(s.z, kv.z, s.w * kv.w)));
+        pred = warp_sum(pred);
+        const float delta = (v_row - pred) * beta;
+        s.x = fmaf(delta, kv.x, s.x);
+        s.y = fmaf(delta, kv.y, s.y);
+        s.z = fmaf(delta, kv.z, s.z);
+        s.w = fmaf(delta, kv.w, s.w);
+
+        const float4 qv = s_q[j][lane];
+        float y = fmaf(s.x, qv.x, fmaf(s.y, qv.y, fmaf(s.z, qv.z, s.w * qv.w)));
+        y = warp_sum(y);
+        if (lane == 0) {
+            raw_out[r * 4096u + hv * 128 + row] = y;
+        }
+    }
+}
+
+// M5. All-30-Layer Multi-Slot GDN Conv State Commit in 1 Launch (`Grid = (64, C, 30)`, `Block = 128`).
+extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_gdn_conv_commit_all(
+    const float* __restrict__ qkv_raw_all,    // [30, B_stride, 8192]
+    const uint64_t* __restrict__ d_slot_ptrs, // [121, 32] (GDN gi cs_ptrs at (1 + gi*2)*32)
+    const int* __restrict__ slot_pos0,        // [C]
+    const int* __restrict__ commit_keeps,     // [C] in 1..=M
+    int M,
+    int B_stride) {
+    const int blk = static_cast<int>(blockIdx.x);
+    const int sl = static_cast<int>(blockIdx.y);
+    const int gi = static_cast<int>(blockIdx.z);
+    const int ch = blk * 128 + static_cast<int>(threadIdx.x);
+    float* cs = reinterpret_cast<float*>(d_slot_ptrs[(1 + gi * 2) * 32 + sl]);
+    const int pos0 = slot_pos0[sl];
+    const int k_keep = commit_keeps[sl];
+    const int t0 = (k_keep > 4) ? (k_keep - 4) : 0;
+    const size_t layer_off = static_cast<size_t>(gi) * static_cast<size_t>(B_stride) * 8192u;
+    const size_t base_row = static_cast<size_t>(sl) * static_cast<size_t>(M);
+    for (int t = t0; t < k_keep; ++t) {
+        const int rslot = (pos0 + t) & 3;
+        cs[rslot * 8192 + ch] = qkv_raw_all[layer_off + (base_row + t) * 8192u + ch];
+    }
+}
+
+// M6. All-30-Layer Multi-Slot GDN SSM Commit in 1 Launch (`Grid = (512, C, 30)`, `Block = 256`, `0-ULP`).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_ssm_commit_all(
+    const float* __restrict__ kv_norm_all,    // [30, B_stride, 6144]
+    const float* __restrict__ a_all,          // [30, B_stride, 32]
+    const float* __restrict__ b_all,          // [30, B_stride, 32]
+    const uint64_t* __restrict__ gdn_meta_u64,// [60]: [0..30]=a_log ptrs, [30..60]=dt_bias ptrs
+    const uint64_t* __restrict__ d_slot_ptrs, // [121, 32] (GDN gi ss_ptrs at (2 + gi*2)*32)
+    const int* __restrict__ commit_keeps,     // [C] in 1..=M
+    int M,
+    int B_stride) {
+    const int hv = static_cast<int>(blockIdx.x) >> 4;
+    const int tile = static_cast<int>(blockIdx.x) & 15;
+    const int sl = static_cast<int>(blockIdx.y);
+    const int gi = static_cast<int>(blockIdx.z);
+    const int hk = hv >> 1;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = tile * 8 + warp;
+
+    const int k_keep = commit_keeps[sl];
+    const size_t row_off = (static_cast<size_t>(hv) * 128u + row) * 128u;
+    float* S_dst = reinterpret_cast<float*>(d_slot_ptrs[(2 + gi * 2) * 32 + sl]) + row_off;
+    float4 s = reinterpret_cast<const float4*>(S_dst)[lane];
+
+    const uint16_t* a_log = reinterpret_cast<const uint16_t*>(gdn_meta_u64[gi]);
+    const uint16_t* dt_bias = reinterpret_cast<const uint16_t*>(gdn_meta_u64[30 + gi]);
+    const float al = ptx_exp(bf16_to_f32(a_log[hv]));
+    const float db = bf16_to_f32(dt_bias[hv]);
+
+    __shared__ float4 s_k[8][32];
+    __shared__ float s_dec[8];
+    __shared__ float s_bet[8];
+
+    const size_t kv_layer_off = static_cast<size_t>(gi) * static_cast<size_t>(B_stride) * 6144u;
+    const size_t ab_layer_off = static_cast<size_t>(gi) * static_cast<size_t>(B_stride) * 32u;
+    const size_t base_row = static_cast<size_t>(sl) * static_cast<size_t>(M);
+
+    if (warp < k_keep) {
+        const float* base = kv_norm_all + kv_layer_off + (base_row + warp) * 6144u;
+        s_k[warp][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
+    }
+    if (warp == 0 && lane < k_keep) {
+        const size_t r = base_row + lane;
+        const float sp = softplus_f32(a_all[ab_layer_off + r * 32u + hv] + db);
+        s_dec[lane] = ptx_exp(-al * sp);
+        s_bet[lane] = sigmoid_f32(b_all[ab_layer_off + r * 32u + hv]);
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int j = 0; j < k_keep; ++j) {
+        const float4 kv = s_k[j][lane];
+        const float v_row = kv_norm_all[kv_layer_off + (base_row + j) * 6144u + 2048u + hv * 128 + row];
+        const float decay = s_dec[j];
+        const float beta = s_bet[j];
+        s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
+        float pred = fmaf(s.x, kv.x, fmaf(s.y, kv.y, fmaf(s.z, kv.z, s.w * kv.w)));
+        pred = warp_sum(pred);
+        const float delta = (v_row - pred) * beta;
+        s.x = fmaf(delta, kv.x, s.x);
+        s.y = fmaf(delta, kv.y, s.y);
+        s.z = fmaf(delta, kv.z, s.z);
+        s.w = fmaf(delta, kv.w, s.w);
+    }
+    reinterpret_cast<float4*>(S_dst)[lane] = s;
+}
+
+// M7. Multi-Slot QSA Norm + RoPE + KV Write for `B = C * M` Verify Rows (`Grid = (18, C * M)`, `Block = 256`).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_norm_rope_kv_write_m(
+    const float* __restrict__ q_proj_8192,
+    const float* __restrict__ k_proj_512,
+    const float* __restrict__ v_proj_512,
+    const uint16_t* __restrict__ q_norm_w,
+    const uint16_t* __restrict__ k_norm_w,
+    const float* __restrict__ inv_freq32,
+    float* __restrict__ q_out_4096,
+    float* __restrict__ q_gate_4096,
+    const uint64_t* __restrict__ kc_ptrs,
+    const uint64_t* __restrict__ vc_ptrs,
+    const uint64_t* __restrict__ ks_ptrs,
+    const uint64_t* __restrict__ vs_ptrs,
+    const int* __restrict__ step_metas,       // [C * M, 2]
+    int m_per_slot,
+    int kv_int8,
+    int zero_centered) {
+    const int bt_i = static_cast<int>(blockIdx.y);
+    const size_t bt = static_cast<size_t>(bt_i);
+    const size_t sl = static_cast<size_t>(bt_i / m_per_slot);
+    const int pos = step_metas[bt * 2 + 1];
+    q4_qsa_norm_rope_kv_write_body(
+        q_proj_8192 + bt * 8192u,
+        k_proj_512 + bt * 512u,
+        v_proj_512 + bt * 512u,
+        q_norm_w, k_norm_w, inv_freq32,
+        q_out_4096 + bt * 4096u,
+        q_gate_4096 + bt * 4096u,
+        reinterpret_cast<void*>(kc_ptrs[sl]),
+        reinterpret_cast<void*>(vc_ptrs[sl]),
+        reinterpret_cast<uint16_t*>(ks_ptrs[sl]),
+        reinterpret_cast<uint16_t*>(vs_ptrs[sl]),
+        pos,
+        pos,
+        kv_int8, zero_centered);
+}
+
+// M8. Multi-Slot QSA Split-KV Decode Attention for `sub_b <= 32` Verify Rows (`Grid = (2, 32, sub_b)`, `Block = 256`).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_attn_decode_m(
+    const float* __restrict__ q_4096,
+    const uint64_t* __restrict__ kc_ptrs,
+    const uint64_t* __restrict__ vc_ptrs,
+    const uint64_t* __restrict__ ks_ptrs,
+    const uint64_t* __restrict__ vs_ptrs,
+    float* __restrict__ split_out,
+    float* __restrict__ split_ml,
+    const int* __restrict__ step_metas,       // [C * M, 2]
+    int row0,
+    int m_per_slot,
+    int kv_int8,
+    const int32_t* __restrict__ sel_blocks) {
+    const int local_bt_i = static_cast<int>(blockIdx.z);
+    const int bt_i = row0 + local_bt_i;
+    const size_t local_bt = static_cast<size_t>(local_bt_i);
+    const size_t bt = static_cast<size_t>(bt_i);
+    const size_t sl = static_cast<size_t>(bt_i / m_per_slot);
+    const int pos = step_metas[bt * 2 + 1];
+    q4_qsa_attn_decode_body(
+        q_4096 + bt * 4096u,
+        reinterpret_cast<const void*>(kc_ptrs[sl]),
+        reinterpret_cast<const void*>(vc_ptrs[sl]),
+        reinterpret_cast<const uint16_t*>(ks_ptrs[sl]),
+        reinterpret_cast<const uint16_t*>(vs_ptrs[sl]),
+        split_out + local_bt * (kQ4QsaSplits * kQ4QsaNQ * 256u),
+        split_ml + local_bt * (kQ4QsaSplits * kQ4QsaNQ * 2u),
+        pos + 1,
+        0,
+        pos,
+        kv_int8,
+        sel_blocks ? (sel_blocks + local_bt * 512u) : nullptr);
+}
+
+

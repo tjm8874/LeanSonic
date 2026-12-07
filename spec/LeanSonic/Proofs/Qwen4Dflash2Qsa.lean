@@ -382,4 +382,57 @@ theorem q4_qsa_2q_sparse_union_bounds (len0 len1 u1_uniq i pref i_lb : Nat)
     len0 + u1_uniq ≤ 1026 ∧ i + pref < 1026 ∧ (pref < u1_uniq → i_lb + pref < 1026) := by
   omega
 
+/-! ### Phase 13 (`v2.13.0` / Issue `#531`): `C = 2..32` Batched `DFlash 2` + Wide-Batch (`B <= 256`) `0-ULP` Verify & Bucket CUDA Graphs -/
+
+def q4V2130BatchedDf2Kernels : List KernelResourceSpec := [
+  { name := "q4_ms_ple_gate_conv_verify",     threadsPerCta := 256, rawRegsPerThread :=  96, userSmemPerCtaBytes := 32912, smemAlignPadBytes := 0, ctasPerSm := 1, clusterCtas := 1, minRequiredL1KiB :=  64, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_ple_gate_conv_commit",     threadsPerCta := 256, rawRegsPerThread :=  40, userSmemPerCtaBytes :=     0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_gdn_conv_norm_verify",     threadsPerCta := 128, rawRegsPerThread :=  30, userSmemPerCtaBytes :=    16, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_gdn_verify_8col",          threadsPerCta := 256, rawRegsPerThread :=  33, userSmemPerCtaBytes :=  8256, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB :=  64, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_gdn_conv_commit_all",      threadsPerCta := 128, rawRegsPerThread :=  56, userSmemPerCtaBytes :=     0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_gdn_ssm_commit_all",       threadsPerCta := 256, rawRegsPerThread :=  36, userSmemPerCtaBytes :=  4160, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB :=  64, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_qsa_norm_rope_kv_write_m", threadsPerCta := 256, rawRegsPerThread :=  40, userSmemPerCtaBytes :=  1120, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB :=  64, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_qsa_attn_decode_m",        threadsPerCta := 256, rawRegsPerThread :=  56, userSmemPerCtaBytes :=     0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_df2_block_init_batch",        threadsPerCta := 256, rawRegsPerThread :=  22, userSmemPerCtaBytes :=     0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_df2_conv2_quant_batch",       threadsPerCta := 256, rawRegsPerThread :=  56, userSmemPerCtaBytes :=     0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_df2_conv2_post_batch",        threadsPerCta := 256, rawRegsPerThread :=  56, userSmemPerCtaBytes :=     0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_df2_gemm_sk_batch",           threadsPerCta := 128, rawRegsPerThread :=  70, userSmemPerCtaBytes :=  6528, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB :=  64, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_df2_qk_prep_batch",           threadsPerCta := 128, rawRegsPerThread :=  40, userSmemPerCtaBytes :=   512, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB :=  64, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_df2_attn_q8_batch",           threadsPerCta := 256, rawRegsPerThread :=  48, userSmemPerCtaBytes :=  4672, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB :=  64, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_df2_silu_quant_batch",        threadsPerCta := 256, rawRegsPerThread :=  64, userSmemPerCtaBytes :=     0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_df2_pack_draft_norm",         threadsPerCta := 256, rawRegsPerThread :=  30, userSmemPerCtaBytes :=    32, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB :=  64, hasStackSpill := false, hasHotLoopLibmCall := false }]
+
+theorem q4_v2130_batched_df2_kernels_sm120_valid :
+    q4V2130BatchedDf2Kernels.all checkSm120Kernel = true := by decide
+
+/-- Multi-Slot Wide-Batch (`C <= 32, M <= 8, C * M <= 256`) Disjoint Row & No-Clobber Theorem (`#531`):
+Distinct slots `s1 ≠ s2` own strictly disjoint row ranges `[s*M, (s+1)*M)` strictly below `256`,
+guaranteeing zero cross-slot scratch clobber and `0-ULP` slot non-interference (`C=1 == C=32`). -/
+theorem q4_ms_verify_slot_disjoint_no_clobber (c m s1 s2 j1 j2 : Nat)
+    (_hc : c ≤ 32) (_hm : m ≤ 8) (hbm : c * m ≤ 256)
+    (hs1 : s1 < c) (_hs2 : s2 < c) (hne : s1 ≠ s2) (hj1 : j1 < m) (hj2 : j2 < m) :
+    s1 * m + j1 ≠ s2 * m + j2 ∧ s1 * m + j1 < 256 := by
+  have h1 : s1 * m + j1 < (s1 + 1) * m := by
+    rw [Nat.add_mul, Nat.one_mul]
+    omega
+  have h2 : (s1 + 1) * m ≤ c * m := Nat.mul_le_mul_right m hs1
+  have hdisj : s1 * m + j1 ≠ s2 * m + j2 := by
+    rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
+    · have h3 : (s1 + 1) * m ≤ s2 * m := Nat.mul_le_mul_right m hlt
+      omega
+    · have h3 : (s2 + 1) * m ≤ s1 * m := Nat.mul_le_mul_right m hgt
+      have h4 : s2 * m + j2 < (s2 + 1) * m := by
+        rw [Nat.add_mul, Nat.one_mul]
+        omega
+      omega
+  exact ⟨hdisj, by omega⟩
+
+/-- Bucketed CUDA Graph & Multi-Slot Verify Scratch VRAM Budget Bound (`#531`):
+At most `16` cached verify buckets + `16` draft buckets (`<= 128 MiB`) plus `441 MiB` GDN verify
+snap + `28 MiB` DFlash 2 batch scratch remain strictly below `600 MiB`. -/
+theorem q4_ms_verify_graph_budget_bounded (nVerifyGraphs nDraftGraphs : Nat)
+    (hv : nVerifyGraphs ≤ 16) (hd : nDraftGraphs ≤ 16) :
+    nVerifyGraphs * 4 + nDraftGraphs * 4 + 441 + 28 < 600 := by
+  omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

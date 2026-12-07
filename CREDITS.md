@@ -82,6 +82,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     MoE speculative verify, active-expert pre-unpacked `INT8` Tensor Core wide prefill, `W = 16`
     speculative verify + tail-only sliding-window `DFlash 2` prefill, and sub-millisecond MTP
     attention + batched KV-only verify extend
+  - high-concurrency batched `DFlash 2` drafting & bucketed CUDA Graph continuous batching
+    (`v0.7.0` / `v0.7.1`, MIT License — Issue `#531`): clean-room architectural inspiration for
+    single-weight-read batched `C = 2..32` `DFlash 2` drafting and wide-batch (`B <= 256`) `0-ULP`
+    speculative verification with bucketed CUDA Graphs; zero external code copied.
 
 ## Frankengine
 
