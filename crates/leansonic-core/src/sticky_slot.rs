@@ -617,6 +617,101 @@ mod tests {
         assert_eq!(restored.snapshot.kv_bytes, ref_kv);
         assert_eq!(restored.snapshot.recurrent_bytes, ref_rec);
     }
+
+    #[test]
+    fn statetier_vaxis_int8_compresses_gdn_by_74pct_and_expands_slot_capacity_388x() {
+        // Issue #554 (StateTier, arXiv:2612.07603):
+        // Value-axis symmetric INT8 + FP32 scale: 132 B/row vs 512 B/row FP32 (-74.22% / 3.88x).
+        let n_rows = 32 * 128; // 1 GDN layer = 4096 value channels x 128 key dims
+        let cols = 128usize;
+        let fp32_bytes = GdnRestQuantMode::ExactFp32.compressed_bytes(n_rows, cols);
+        let i8_bytes = GdnRestQuantMode::RestingInt8ValueAxis.compressed_bytes(n_rows, cols);
+        assert_eq!(fp32_bytes, 2 * 1024 * 1024); // 2.00 MiB/layer
+        assert_eq!(i8_bytes, 4096 * 132); // 540,672 B/layer
+        let reduction_pct = 100.0 * (1.0 - (i8_bytes as f64) / (fp32_bytes as f64));
+        assert!(
+            reduction_pct > 74.0,
+            "expected > 74% reduction, got {reduction_pct:.2}%"
+        );
+
+        // Synthetic GDN state with distinct per-value-channel dynamic ranges (0.01x .. 100x)
+        let mut gdn = vec![0.0f32; n_rows * cols];
+        for r in 0..n_rows {
+            let amp = if r % 17 == 0 {
+                0.0 // test exact zero row
+            } else {
+                0.01 * ((r % 100) + 1) as f32
+            };
+            for c in 0..cols {
+                let phase = ((r * 31 + c * 17) as f32).sin();
+                gdn[r * cols + c] = amp * phase;
+            }
+        }
+
+        // Value-axis INT8 roundtrip error strictly bounded by amax_r / 254.0 + tiny fp32 eps
+        let snap_i8 = ParkedPromptSnapshot::from_gdn_fp32(
+            Vec::new(),
+            &gdn,
+            cols,
+            GdnRestQuantMode::RestingInt8ValueAxis,
+        );
+        assert_eq!(snap_i8.recurrent_bytes.len(), i8_bytes);
+        let deq = snap_i8
+            .restore_gdn_fp32(n_rows, cols, GdnRestQuantMode::RestingInt8ValueAxis)
+            .unwrap();
+        for r in 0..n_rows {
+            let row = &gdn[r * cols..(r + 1) * cols];
+            let amax = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let max_err = row
+                .iter()
+                .zip(&deq[r * cols..(r + 1) * cols])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= amax / 254.0 + 1e-6,
+                "row {r}: max_err={max_err} exceeded half-step bound {}",
+                amax / 254.0
+            );
+        }
+
+        // Opt-out ExactFp32 mode preserves 0-ULP bit-exact roundtrip
+        let snap_fp32 = ParkedPromptSnapshot::from_gdn_fp32(
+            Vec::new(),
+            &gdn,
+            cols,
+            GdnRestQuantMode::ExactFp32,
+        );
+        let restored_fp32 = snap_fp32
+            .restore_gdn_fp32(n_rows, cols, GdnRestQuantMode::ExactFp32)
+            .unwrap();
+        assert_eq!(
+            gdn.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            restored_fp32
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        // Same PromptParkPool budget (8 MiB) holds 3 exact FP32 layers (6 MiB) vs 15 INT8 layers (>= 3.5x!)
+        let budget = 8 * 1024 * 1024;
+        let mut pool_fp32 = PromptParkPool::new(budget);
+        let mut pool_i8 = PromptParkPool::new(budget);
+        for s in 0..16u32 {
+            let toks = vec![s; 2048];
+            let k = PromptParkKey::from_tokens("q4-nvfp4", "nvfp4", &toks);
+            pool_fp32.park(k.clone(), toks.clone(), snap_fp32.clone());
+            pool_i8.park(k, toks, snap_i8.clone());
+        }
+        assert_eq!(pool_fp32.len(), 4);
+        assert_eq!(pool_i8.len(), 15);
+        assert!(
+            (pool_i8.len() as f64) / (pool_fp32.len() as f64) >= 3.5,
+            "expected >= 3.5x slot capacity, got {}/{}",
+            pool_i8.len(),
+            pool_fp32.len()
+        );
+        assert!(pool_i8.used_bytes() <= budget);
+    }
 }
 
 // ============================================================================
@@ -714,6 +809,119 @@ impl PromptParkKey {
     }
 }
 
+/// Compression mode for resting (parked / prefix-cached) GDN recurrent states
+/// (`StateTier`, arXiv:2612.07603, Issue #554).
+///
+/// Active (Running) slots ALWAYS execute in exact FP32 (`statetier_running_exact_invariant`),
+/// preserving `0-ULP` decode/prefill non-interference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GdnRestQuantMode {
+    /// Uncompressed exact FP32 (`512 B` per 128-key value row, `0-ULP` restore).
+    ExactFp32,
+    /// Per-value-channel symmetric INT8 + FP32 scale (`132 B` per 128-key value row,
+    /// `-74.22%` memory reduction / `3.88x` slot capacity).
+    #[default]
+    RestingInt8ValueAxis,
+}
+
+impl GdnRestQuantMode {
+    /// Parse from `LEANSONIC_GDN_REST_QUANT` (`off|fp32|exact|0` -> `ExactFp32`,
+    /// otherwise `RestingInt8ValueAxis`).
+    pub fn from_env() -> Self {
+        match std::env::var("LEANSONIC_GDN_REST_QUANT") {
+            Ok(v) => Self::parse_str(&v),
+            Err(_) => Self::RestingInt8ValueAxis,
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Self {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("off")
+            || s.eq_ignore_ascii_case("fp32")
+            || s.eq_ignore_ascii_case("exact")
+            || s == "0"
+            || s.eq_ignore_ascii_case("false")
+        {
+            Self::ExactFp32
+        } else {
+            Self::RestingInt8ValueAxis
+        }
+    }
+
+    /// Exact byte size for `n_rows` value channels of width `cols` (`cols = 128` for Qwen4/Qwen3.8).
+    /// Per-value-channel symmetric INT8 stores `cols` INT8 bytes + `4` FP32 scale bytes
+    /// (`132 B` vs `512 B` per 128-key row = `-74.22%` / `3.88x` slot capacity).
+    #[inline]
+    pub const fn compressed_bytes(self, n_rows: usize, cols: usize) -> usize {
+        match self {
+            Self::ExactFp32 => n_rows.saturating_mul(cols).saturating_mul(4),
+            Self::RestingInt8ValueAxis => n_rows.saturating_mul(cols.saturating_add(4)),
+        }
+    }
+}
+
+/// Quantize a resting FP32 GDN recurrent state `[n_rows, cols]` along the value axis
+/// (one symmetric INT8 scale per value row) into a compact byte buffer:
+/// `[n_rows * cols] i8` followed by `[n_rows * 4] f32` little-endian scales.
+pub fn quantize_gdn_state_vaxis_i8(fp32: &[f32], cols: usize) -> Vec<u8> {
+    assert!(cols > 0 && fp32.len().is_multiple_of(cols));
+    let n_rows = fp32.len() / cols;
+    let q_bytes = n_rows * cols;
+    let mut out = vec![0u8; q_bytes + n_rows * 4];
+    let (q_slice, sc_slice) = out.split_at_mut(q_bytes);
+    for r in 0..n_rows {
+        let row = &fp32[r * cols..(r + 1) * cols];
+        let mut amax = 0.0f32;
+        for &v in row {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let scale = amax * (1.0f32 / 127.0f32);
+        let inv = if amax > 0.0f32 {
+            127.0f32 / amax
+        } else {
+            0.0f32
+        };
+        sc_slice[r * 4..(r + 1) * 4].copy_from_slice(&scale.to_le_bytes());
+        let dst = &mut q_slice[r * cols..(r + 1) * cols];
+        for (d, &v) in dst.iter_mut().zip(row.iter()) {
+            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            *d = q as u8;
+        }
+    }
+    out
+}
+
+/// Dequantize a value-axis INT8 resting GDN state buffer back into exact FP32 Running Slot memory.
+pub fn dequantize_gdn_state_vaxis_i8(
+    blob: &[u8],
+    n_rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>, String> {
+    let q_bytes = n_rows.saturating_mul(cols);
+    let expected = q_bytes.saturating_add(n_rows.saturating_mul(4));
+    if blob.len() != expected {
+        return Err(format!(
+            "StateTier GDN INT8 blob size mismatch: got {}, expected {} (rows={n_rows}, cols={cols})",
+            blob.len(),
+            expected
+        ));
+    }
+    let (q_slice, sc_slice) = blob.split_at(q_bytes);
+    let mut out = vec![0.0f32; q_bytes];
+    for r in 0..n_rows {
+        let scale = f32::from_le_bytes(sc_slice[r * 4..(r + 1) * 4].try_into().unwrap());
+        let src = &q_slice[r * cols..(r + 1) * cols];
+        let dst = &mut out[r * cols..(r + 1) * cols];
+        for (d, &b) in dst.iter_mut().zip(src.iter()) {
+            *d = (b as i8 as f32) * scale;
+        }
+    }
+    Ok(out)
+}
+
 /// Indivisible Host-RAM snapshot of VRAM KV cache + recurrent (`SWA`/`DFlash2` or `GDN`/`Conv`/`PLE`) state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParkedPromptSnapshot {
@@ -722,6 +930,58 @@ pub struct ParkedPromptSnapshot {
 }
 
 impl ParkedPromptSnapshot {
+    /// Pack a running FP32 GDN recurrent state into a resting snapshot under `mode`
+    /// (`RestingInt8ValueAxis` achieves `-74.22%` / `3.88x` reduction for `cols = 128`).
+    pub fn from_gdn_fp32(
+        kv_bytes: Vec<u8>,
+        gdn_fp32: &[f32],
+        cols: usize,
+        mode: GdnRestQuantMode,
+    ) -> Self {
+        let recurrent_bytes = match mode {
+            GdnRestQuantMode::ExactFp32 => {
+                let mut raw = Vec::with_capacity(gdn_fp32.len() * 4);
+                for &v in gdn_fp32 {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                raw
+            }
+            GdnRestQuantMode::RestingInt8ValueAxis => quantize_gdn_state_vaxis_i8(gdn_fp32, cols),
+        };
+        Self {
+            kv_bytes,
+            recurrent_bytes,
+        }
+    }
+
+    /// Restore a resting snapshot's GDN state back into exact FP32 Running Slot memory.
+    pub fn restore_gdn_fp32(
+        &self,
+        n_rows: usize,
+        cols: usize,
+        mode: GdnRestQuantMode,
+    ) -> Result<Vec<f32>, String> {
+        match mode {
+            GdnRestQuantMode::ExactFp32 => {
+                let expected = n_rows.saturating_mul(cols).saturating_mul(4);
+                if self.recurrent_bytes.len() != expected {
+                    return Err(format!(
+                        "ExactFp32 GDN blob mismatch: got {}, expected {expected}",
+                        self.recurrent_bytes.len()
+                    ));
+                }
+                Ok(self
+                    .recurrent_bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect())
+            }
+            GdnRestQuantMode::RestingInt8ValueAxis => {
+                dequantize_gdn_state_vaxis_i8(&self.recurrent_bytes, n_rows, cols)
+            }
+        }
+    }
+
     #[inline]
     pub fn byte_len(&self) -> usize {
         self.kv_bytes

@@ -2769,6 +2769,204 @@ fn cmd_tune() {
     );
 }
 
+fn kl_div_from_logits(p_logits: &[f32], q_logits: &[f32]) -> f64 {
+    let max_p = p_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let max_q = q_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum_p: f64 = p_logits.iter().map(|&x| (x as f64 - max_p).exp()).sum();
+    let sum_q: f64 = q_logits.iter().map(|&x| (x as f64 - max_q).exp()).sum();
+    let lse_p = max_p + sum_p.ln();
+    let lse_q = max_q + sum_q.ln();
+    let mut kl = 0.0f64;
+    for (&lp, &lq) in p_logits.iter().zip(q_logits.iter()) {
+        let log_p = lp as f64 - lse_p;
+        let log_q = lq as f64 - lse_q;
+        let p = log_p.exp();
+        if p > 1e-15 {
+            kl += p * (log_p - log_q);
+        }
+    }
+    kl.max(0.0)
+}
+
+fn cmd_statetier_bench(args: &[String]) -> Result<(), String> {
+    use leansonic_core::qwen4_gpu::Qwen4GpuEngine;
+    use leansonic_core::sticky_slot::GdnRestQuantMode;
+
+    let mut weights_dir: Option<String> = None;
+    let mut prefix_len: usize = 16_384;
+    let mut gen_tokens: usize = 32;
+    let mut abba_rounds: usize = 3;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--weights" | "-w" => {
+                i += 1;
+                weights_dir = Some(args.get(i).ok_or("missing --weights")?.clone());
+            }
+            "--prefix-len" => {
+                i += 1;
+                prefix_len = args
+                    .get(i)
+                    .ok_or("missing --prefix-len")?
+                    .parse()
+                    .map_err(|_| "bad --prefix-len")?;
+            }
+            "--gen" => {
+                i += 1;
+                gen_tokens = args
+                    .get(i)
+                    .ok_or("missing --gen")?
+                    .parse()
+                    .map_err(|_| "bad --gen")?;
+            }
+            "--rounds" => {
+                i += 1;
+                abba_rounds = args
+                    .get(i)
+                    .ok_or("missing --rounds")?
+                    .parse()
+                    .map_err(|_| "bad --rounds")?;
+            }
+            other => return Err(format!("unrecognized `statetier-bench` flag `{other}`")),
+        }
+        i += 1;
+    }
+    let dir = weights_dir.ok_or("statetier-bench requires --weights <qwen4_dir>")?;
+    let max_ctx = (prefix_len + gen_tokens + 256).max(4096);
+    let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx)?;
+
+    // Build realistic 16K technical multi-turn prompt using the model's own BPE tokenizer
+    let dir_path = Path::new(&dir);
+    let tok_path = if dir_path.join("tokenizer.json").exists() {
+        dir_path.join("tokenizer.json")
+    } else {
+        dir_path.join("tokenizer-compat").join("tokenizer.json")
+    };
+    let tok = QwenBpeTokenizer::load_from_file(&tok_path)
+        .map_err(|e| format!("load tokenizer {}: {e}", tok_path.display()))?;
+    let para = "In modern GPU inference engines, Gated DeltaNet (GDN) layers maintain a fixed-size recurrent state matrix per attention head, while sparse full-attention (QSA) layers attend over top-k selected KV blocks. When serving concurrent multi-turn conversations, parking idle GDN states with value-axis INT8 quantization preserves active FP32 precision while cutting resting memory by 74 percent.\n";
+    let mut turn1_text = String::with_capacity(prefix_len * 5);
+    let mut para_idx = 0usize;
+    while turn1_text.len() < prefix_len * 4 {
+        turn1_text.push_str(&format!("[Section {para_idx}] {para}"));
+        para_idx += 1;
+    }
+    let mut prefix = tok.encode_qwen4_chat_turns(&[("user", turn1_text.as_str())], "off");
+    if prefix.len() > prefix_len {
+        prefix.truncate(prefix_len);
+    }
+    let delta = tok.encode_qwen4_chat_turns(
+        &[(
+            "user",
+            "Summarize in one concise sentence how value-axis INT8 resting compression works.",
+        )],
+        "off",
+    );
+
+    // 1. Cold prefill prefix -> park both ExactFp32 and RestingInt8ValueAxis GDN states
+    gpu.reset()?;
+    let _ = gpu.forward_prefill(&prefix, false)?;
+    let (fp32_blob, fp32_park_ms) = gpu.park_gdn_states_resting(GdnRestQuantMode::ExactFp32)?;
+    let (i8_blob, i8_park_ms) =
+        gpu.park_gdn_states_resting(GdnRestQuantMode::RestingInt8ValueAxis)?;
+    let gpu_vram_dequant_ms = gpu.bench_gdn_rest_dequant_gpu_ms(50)?;
+    let mem_reduction_pct = 100.0 * (1.0 - (i8_blob.len() as f64) / (fp32_blob.len() as f64));
+    let slot_capacity_mult = (fp32_blob.len() as f64) / (i8_blob.len() as f64);
+
+    // 2. Exact FP32 reference on turn-2 delta + gen_tokens greedy decode tokens
+    let fp32_restore_ms =
+        gpu.restore_gdn_states_resting(&fp32_blob, GdnRestQuantMode::ExactFp32)?;
+    let mut next_fp32 = gpu.forward_prefill(&delta, true)?;
+    let mut ref_logits_steps: Vec<Vec<f32>> = Vec::with_capacity(gen_tokens);
+    ref_logits_steps.push(gpu.read_logits()?);
+    let mut ref_toks = Vec::with_capacity(gen_tokens);
+    ref_toks.push(next_fp32);
+    for _ in 1..gen_tokens {
+        next_fp32 = gpu.forward_token(next_fp32, true)?;
+        ref_logits_steps.push(gpu.read_logits()?);
+        ref_toks.push(next_fp32);
+    }
+
+    // 2b. Sanity check: ExactFp32 Park->Restore vs ExactFp32 must be 0.00000000 KLD!
+    gpu.reset()?;
+    let _ = gpu.forward_prefill(&prefix, false)?;
+    let _ = gpu.restore_gdn_states_resting(&fp32_blob, GdnRestQuantMode::ExactFp32)?;
+    let _ = gpu.forward_prefill(&delta, true)?;
+    let fp32_check_logits = gpu.read_logits()?;
+    let fp32_self_kld = kl_div_from_logits(&ref_logits_steps[0], &fp32_check_logits);
+
+    // 3. Rewind to prefix, restore RestingInt8ValueAxis into exact FP32 Running Slot,
+    //    then run turn-2 delta + teacher-forced eval-kld over the exact FP32 token sequence
+    //    (plus free-running greedy agreement)!
+    gpu.reset()?;
+    let _ = gpu.forward_prefill(&prefix, false)?;
+    let i8_restore_ms =
+        gpu.restore_gdn_states_resting(&i8_blob, GdnRestQuantMode::RestingInt8ValueAxis)?;
+    let next_i8_0 = gpu.forward_prefill(&delta, true)?;
+    let mut kl_sum = kl_div_from_logits(&ref_logits_steps[0], &gpu.read_logits()?);
+    let mut tf_top1_matches = usize::from(next_i8_0 == ref_toks[0]);
+    for step in 1..gen_tokens {
+        let pred = gpu.forward_token(ref_toks[step - 1], true)?;
+        kl_sum += kl_div_from_logits(&ref_logits_steps[step], &gpu.read_logits()?);
+        if pred == ref_toks[step] {
+            tf_top1_matches += 1;
+        }
+    }
+    let delta_kld = kl_sum / (gen_tokens as f64);
+
+    // Free-running 32-token decode after RestingInt8ValueAxis restore
+    gpu.reset()?;
+    let _ = gpu.forward_prefill(&prefix, false)?;
+    let _ = gpu.restore_gdn_states_resting(&i8_blob, GdnRestQuantMode::RestingInt8ValueAxis)?;
+    let mut next_i8 = gpu.forward_prefill(&delta, true)?;
+    let mut i8_toks = Vec::with_capacity(gen_tokens);
+    i8_toks.push(next_i8);
+    for _ in 1..gen_tokens {
+        next_i8 = gpu.forward_token(next_i8, true)?;
+        i8_toks.push(next_i8);
+    }
+    let exact_tok_matches = ref_toks
+        .iter()
+        .zip(i8_toks.iter())
+        .filter(|(a, b)| a == b)
+        .count();
+
+    // 4. Interleaved ABBA (N >= 3): Cold Re-Prefill (prefix + delta) vs StateTier Restore + delta
+    let mut full_turn2 = prefix.clone();
+    full_turn2.extend_from_slice(&delta);
+    let mut cold_ms = Vec::new();
+    let mut statetier_ms = Vec::new();
+    for r in 0..abba_rounds {
+        let order = if r % 2 == 0 { [0, 1] } else { [1, 0] };
+        for arm in order {
+            if arm == 0 {
+                let t0 = Instant::now();
+                gpu.reset()?;
+                let _ = gpu.forward_prefill(&full_turn2, true)?;
+                cold_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            } else {
+                let t0 = Instant::now();
+                let _ = gpu
+                    .restore_gdn_states_resting(&i8_blob, GdnRestQuantMode::RestingInt8ValueAxis)?;
+                let _ = gpu.forward_prefill(&delta, true)?;
+                statetier_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / (v.len().max(1) as f64);
+    let cold_mean = mean(&cold_ms);
+    let st_mean = mean(&statetier_ms);
+    let speedup = cold_mean / st_mean.max(1e-6);
+
+    println!(
+        "{{\"prefix_len\":{prefix_len},\"fp32_gdn_bytes\":{},\"int8_gdn_bytes\":{},\"mem_reduction_pct\":{mem_reduction_pct:.2},\"slot_capacity_mult\":{slot_capacity_mult:.3},\"gpu_vram_dequant_ms\":{gpu_vram_dequant_ms:.4},\"host_park_fp32_ms\":{fp32_park_ms:.3},\"host_park_i8_ms\":{i8_park_ms:.3},\"host_restore_fp32_ms\":{fp32_restore_ms:.3},\"host_restore_i8_ms\":{i8_restore_ms:.3},\"fp32_self_kld\":{fp32_self_kld:.8},\"delta_kld\":{delta_kld:.8},\"tf_top1_matches\":{tf_top1_matches},\"top1_match\":{},\"gen_tok_matches\":{exact_tok_matches},\"gen_tokens\":{gen_tokens},\"abba_rounds\":{abba_rounds},\"cold_reprefill_ms\":{cold_mean:.2},\"statetier_restore_turn_ms\":{st_mean:.2},\"turn_speedup_x\":{speedup:.2}}}",
+        fp32_blob.len(),
+        i8_blob.len(),
+        ref_toks[0] == i8_toks[0],
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
     let is_dump_or_init = matches!(
@@ -2820,6 +3018,18 @@ fn main() -> ExitCode {
                 eprintln!("[ERROR] missing path after `--memt-state`");
                 return ExitCode::FAILURE;
             }
+        } else if a == "--gdn-rest-quant" {
+            if let Some(v) = raw_args.get(i + 1) {
+                env::set_var("LEANSONIC_GDN_REST_QUANT", v);
+                i += 1;
+            } else {
+                eprintln!(
+                    "[ERROR] missing value after `--gdn-rest-quant` (expected on|off|int8|fp32)"
+                );
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--gdn-rest-quant=") {
+            env::set_var("LEANSONIC_GDN_REST_QUANT", v);
         } else if !is_dump_or_init && a == "--config" {
             if let Some(p) = raw_args.get(i + 1) {
                 global_config_path = Some(p.clone());
@@ -2987,6 +3197,13 @@ fn main() -> ExitCode {
             }
         },
         Some("impact" | "leansonic-impact") => match cmd_impact(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("statetier-bench") => match cmd_statetier_bench(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[ERROR] {e}");

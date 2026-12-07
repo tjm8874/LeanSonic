@@ -237,6 +237,8 @@ struct Q4Kernels {
     vf_bq_gemm_multi4_tc_b8: CUfunction,
     rb_conv_qsa_all: CUfunction,
     rb_gdn_ssm_all: CUfunction,
+    gdn_rest_quant_i8_vaxis: CUfunction,
+    gdn_rest_dequant_i8_vaxis: CUfunction,
     vf_ple_gate_conv_batch: CUfunction,
     sample_top64_part: CUfunction,
     sample_top64_exact: CUfunction,
@@ -458,6 +460,8 @@ impl Q4Kernels {
             vf_bq_gemm_multi4_tc_b8: load("q4_vf_bq_gemm_multi4_tc_b8")?,
             rb_conv_qsa_all: load("q4_rb_conv_qsa_all")?,
             rb_gdn_ssm_all: load("q4_rb_gdn_ssm_all")?,
+            gdn_rest_quant_i8_vaxis: load("q4_gdn_rest_quant_i8_vaxis")?,
+            gdn_rest_dequant_i8_vaxis: load("q4_gdn_rest_dequant_i8_vaxis")?,
             vf_ple_gate_conv_batch: load("q4_vf_ple_gate_conv_batch")?,
             sample_top64_part: load("q4_sample_top64_part")?,
             sample_top64_exact: load("q4_sample_top64_exact")?,
@@ -2964,6 +2968,247 @@ impl Qwen4GpuEngine {
             )?;
         }
         Ok(out)
+    }
+
+    /// StateTier (`arXiv:2612.07603`, Issue #554): Park all 30 GDN recurrent states from the
+    /// active Running FP32 slot into a compact resting byte buffer (`RestingInt8ValueAxis` =
+    /// `16,220,160 B` / `15.47 MiB` vs `62,914,560 B` / `60.0 MiB` FP32 = `-74.22%` / `3.88x`).
+    pub fn park_gdn_states_resting(
+        &self,
+        mode: crate::sticky_slot::GdnRestQuantMode,
+    ) -> Result<(Vec<u8>, f64), String> {
+        let t0 = std::time::Instant::now();
+        let n_rows_per_layer: usize = 32 * 128; // 4096 value rows per GDN layer
+        let cols: usize = 128;
+        let gdn_layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.attn, AttnLayerGpu::Gdn { .. }))
+            .count();
+        let layer_bytes = mode.compressed_bytes(n_rows_per_layer, cols);
+        let mut out = vec![0u8; gdn_layers * layer_bytes];
+
+        // Ensure all prior compute_stream GDN updates have completed before reading ssm_state!
+        self.ctx.sync_compute()?;
+        match mode {
+            crate::sticky_slot::GdnRestQuantMode::ExactFp32 => {
+                let mut idx = 0usize;
+                for layer in &self.layers {
+                    if let AttnLayerGpu::Gdn { ssm_state, .. } = &layer.attn {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyDtoH_v2)(
+                                    out[idx * layer_bytes..(idx + 1) * layer_bytes]
+                                        .as_mut_ptr()
+                                        .cast(),
+                                    ssm_state.ptr,
+                                    layer_bytes,
+                                ),
+                                "cuMemcpyDtoH(gdn_rest_fp32)",
+                            )?;
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            crate::sticky_slot::GdnRestQuantMode::RestingInt8ValueAxis => {
+                let q_bytes = n_rows_per_layer * cols; // 524,288 B/layer
+                let d_all = DeviceBuf::alloc_zeroed(&self.ctx, gdn_layers * layer_bytes)?;
+                let mut idx = 0usize;
+                for layer in &self.layers {
+                    if let AttnLayerGpu::Gdn { ssm_state, .. } = &layer.attn {
+                        let base_ptr = d_all.ptr + (idx * layer_bytes) as u64;
+                        let mut src = ssm_state.ptr;
+                        let mut dq = base_ptr;
+                        let mut dsc = base_ptr + q_bytes as u64;
+                        let mut nr = n_rows_per_layer as i32;
+                        let mut args: [*mut c_void; 4] = [
+                            (&mut src as *mut CUdeviceptr).cast(),
+                            (&mut dq as *mut CUdeviceptr).cast(),
+                            (&mut dsc as *mut CUdeviceptr).cast(),
+                            (&mut nr as *mut i32).cast(),
+                        ];
+                        self.launch(
+                            self.fns.gdn_rest_quant_i8_vaxis,
+                            (n_rows_per_layer / 8) as u32,
+                            1,
+                            256,
+                            &mut args,
+                        )?;
+                        idx += 1;
+                    }
+                }
+                // Wait for all 30 quant kernels on compute_stream BEFORE single contiguous D2H!
+                self.ctx.sync_compute()?;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoH_v2)(
+                            out.as_mut_ptr().cast(),
+                            d_all.ptr,
+                            out.len(),
+                        ),
+                        "cuMemcpyDtoH(gdn_rest_i8_all)",
+                    )?;
+                }
+            }
+        }
+        Ok((out, t0.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    /// StateTier (`arXiv:2612.07603`, Issue #554): Restore a resting GDN snapshot back into the
+    /// exact FP32 Running Slot (`q4_gdn_rest_dequant_i8_vaxis`), returning GPU restore time in ms.
+    pub fn restore_gdn_states_resting(
+        &self,
+        blob: &[u8],
+        mode: crate::sticky_slot::GdnRestQuantMode,
+    ) -> Result<f64, String> {
+        let n_rows_per_layer: usize = 32 * 128;
+        let cols: usize = 128;
+        let gdn_layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.attn, AttnLayerGpu::Gdn { .. }))
+            .count();
+        let layer_bytes = mode.compressed_bytes(n_rows_per_layer, cols);
+        if blob.len() != gdn_layers * layer_bytes {
+            return Err(format!(
+                "StateTier restore blob size mismatch: got {}, expected {}",
+                blob.len(),
+                gdn_layers * layer_bytes
+            ));
+        }
+
+        self.ctx.sync_compute()?;
+        let t0 = std::time::Instant::now();
+        match mode {
+            crate::sticky_slot::GdnRestQuantMode::ExactFp32 => {
+                let mut idx = 0usize;
+                for layer in &self.layers {
+                    if let AttnLayerGpu::Gdn { ssm_state, .. } = &layer.attn {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoD_v2)(
+                                    ssm_state.ptr,
+                                    blob[idx * layer_bytes..(idx + 1) * layer_bytes]
+                                        .as_ptr()
+                                        .cast(),
+                                    layer_bytes,
+                                ),
+                                "cuMemcpyHtoD(gdn_rest_fp32)",
+                            )?;
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            crate::sticky_slot::GdnRestQuantMode::RestingInt8ValueAxis => {
+                let q_bytes = n_rows_per_layer * cols;
+                let sc_bytes = n_rows_per_layer * 4;
+                // Stage all 30 compressed layers in a single contiguous H2D upload (15.47 MiB)
+                // then launch 30 zero-SMEM dequant kernels without any host sync in between!
+                let d_all = DeviceBuf::from_host_bytes(&self.ctx, blob)?;
+                let mut idx = 0usize;
+                for layer in &self.layers {
+                    if let AttnLayerGpu::Gdn { ssm_state, .. } = &layer.attn {
+                        let base_ptr = d_all.ptr + (idx * layer_bytes) as u64;
+                        let mut sq = base_ptr;
+                        let mut ssc = base_ptr + q_bytes as u64;
+                        let mut dst = ssm_state.ptr;
+                        let mut nr = n_rows_per_layer as i32;
+                        let mut args: [*mut c_void; 4] = [
+                            (&mut sq as *mut CUdeviceptr).cast(),
+                            (&mut ssc as *mut CUdeviceptr).cast(),
+                            (&mut dst as *mut CUdeviceptr).cast(),
+                            (&mut nr as *mut i32).cast(),
+                        ];
+                        self.launch(
+                            self.fns.gdn_rest_dequant_i8_vaxis,
+                            (n_rows_per_layer / 8) as u32,
+                            1,
+                            256,
+                            &mut args,
+                        )?;
+                        let _ = sc_bytes;
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        self.ctx.sync_compute()?;
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Measure pure on-GPU (VRAM-resident Resting Pool -> Running Slot) dequant restore latency
+    /// in milliseconds across all 30 GDN layers (zero PCIe transfer, single sync).
+    pub fn bench_gdn_rest_dequant_gpu_ms(&self, repeats: usize) -> Result<f64, String> {
+        let n_rows_per_layer: usize = 32 * 128;
+        let cols: usize = 128;
+        let q_bytes = n_rows_per_layer * cols;
+        let sc_bytes = n_rows_per_layer * 4;
+        let layer_bytes = q_bytes + sc_bytes;
+        let gdn_layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.attn, AttnLayerGpu::Gdn { .. }))
+            .count();
+        let d_rest = DeviceBuf::alloc_zeroed(&self.ctx, gdn_layers * layer_bytes)?;
+        // Warmup + quantize current states into d_rest
+        let mut idx = 0usize;
+        for layer in &self.layers {
+            if let AttnLayerGpu::Gdn { ssm_state, .. } = &layer.attn {
+                let base_ptr = d_rest.ptr + (idx * layer_bytes) as u64;
+                let mut src = ssm_state.ptr;
+                let mut dq = base_ptr;
+                let mut dsc = base_ptr + q_bytes as u64;
+                let mut nr = n_rows_per_layer as i32;
+                let mut args: [*mut c_void; 4] = [
+                    (&mut src as *mut CUdeviceptr).cast(),
+                    (&mut dq as *mut CUdeviceptr).cast(),
+                    (&mut dsc as *mut CUdeviceptr).cast(),
+                    (&mut nr as *mut i32).cast(),
+                ];
+                self.launch(
+                    self.fns.gdn_rest_quant_i8_vaxis,
+                    (n_rows_per_layer / 8) as u32,
+                    1,
+                    256,
+                    &mut args,
+                )?;
+                idx += 1;
+            }
+        }
+        self.ctx.sync_compute()?;
+
+        let iters = repeats.max(1);
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut idx = 0usize;
+            for layer in &self.layers {
+                if let AttnLayerGpu::Gdn { ssm_state, .. } = &layer.attn {
+                    let base_ptr = d_rest.ptr + (idx * layer_bytes) as u64;
+                    let mut sq = base_ptr;
+                    let mut ssc = base_ptr + q_bytes as u64;
+                    let mut dst = ssm_state.ptr;
+                    let mut nr = n_rows_per_layer as i32;
+                    let mut args: [*mut c_void; 4] = [
+                        (&mut sq as *mut CUdeviceptr).cast(),
+                        (&mut ssc as *mut CUdeviceptr).cast(),
+                        (&mut dst as *mut CUdeviceptr).cast(),
+                        (&mut nr as *mut i32).cast(),
+                    ];
+                    self.launch(
+                        self.fns.gdn_rest_dequant_i8_vaxis,
+                        (n_rows_per_layer / 8) as u32,
+                        1,
+                        256,
+                        &mut args,
+                    )?;
+                    idx += 1;
+                }
+            }
+        }
+        self.ctx.sync_compute()?;
+        Ok((t0.elapsed().as_secs_f64() * 1000.0) / (iters as f64))
     }
 }
 

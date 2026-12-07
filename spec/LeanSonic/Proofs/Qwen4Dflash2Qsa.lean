@@ -462,4 +462,13 @@ theorem q4_nvfp4_group32_lane_mapping (lane e : Nat) (hl : lane < 32) (he : e < 
     (lane * 8 + e) / 32 = lane / 4 ∧ lane / 4 < 8 ∧ lane * 8 + e < 256 := by
   omega
 
+/-! ### Phase 15 (`v2.18.0` / Issue `#554`): StateTier Value-Axis INT8 GDN Resting Compression -/
+
+def q4V2180StateTierKernels : List KernelResourceSpec := [
+  { name := "q4_gdn_rest_quant_i8_vaxis",   threadsPerCta := 256, rawRegsPerThread := 20, userSmemPerCtaBytes := 0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_gdn_rest_dequant_i8_vaxis", threadsPerCta := 256, rawRegsPerThread := 20, userSmemPerCtaBytes := 0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }]
+
+theorem q4_v2180_statetier_kernels_sm120_valid :
+    q4V2180StateTierKernels.all checkSm120Kernel = true := by decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

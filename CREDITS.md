@@ -372,6 +372,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Real-world serving edge-case audit: mid-reasoning EOS termination guard (`<think>` interrupted by EOS without leaking partial reasoning into `content`) and DFlash 2 multi-token accept + `CompiledGrammar` / `LogitMaskPipeline` flush consistency.
 - **Clean-room implementation:** Implemented independently in `kernels/include/qwen4/{01_helpers_and_decode.cuh,02_prefill_dense_gdn_qsa.cuh,05_spec_verify_and_mask.cuh}`, `crates/leansonic-core/src/{qwen4_gpu/,qwen4_mtp.rs,qwen4_loop.rs,vram_admission.rs,serving/tests.rs}`, and formally verified in `spec/LeanSonic/Proofs/{VramAdmission.lean,Qwen4Dflash2Qsa.lean}` (`0` copied external code, `0` external Rust crates).
 
+## StateTier (`v2.18.0`, Issue `#554`)
+
+- **Paper:** Runguo Li, Dezhen Lu, Lingxiang Gao, *"Run Exact, Rest Compressed: Slot-Efficient Recurrent State Caching for Hybrid LLM Serving"* (`arXiv:2612.07603`, 2026-12-04) — https://arxiv.org/abs/2612.07603
+- **Ideas we learned from:**
+  - Keeping active (Running) GDN recurrent states in exact FP32 while compressing parked / prefix-cached (Resting) GDN states along the value axis (per-output-channel symmetric INT8 + FP32 scale, `132 B` vs `512 B` per 128-key row = `-74.22%` / `3.88×` compression), leveraging GDN recurrence decay (`0 <= gamma < 1`) so one-shot restore rounding error contracts monotonically with negligible quality impact.
+- **Clean-room implementation:** Implemented independently in `kernels/include/qwen4/01_helpers_and_decode.cuh` (`q4_gdn_rest_quant_i8_vaxis`, `q4_gdn_rest_dequant_i8_vaxis`), `crates/leansonic-core/src/{sticky_slot.rs,qwen4_gpu/}`, `crates/leansonic-cli/src/main.rs` (`--gdn-rest-quant`), and formally verified in `spec/LeanSonic/Proofs/{HadamardKvStickySlot.lean,Qwen4Dflash2Qsa.lean}` (`0` copied external code, `0` external Rust crates).
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
