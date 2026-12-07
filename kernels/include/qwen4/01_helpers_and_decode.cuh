@@ -1376,11 +1376,15 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_ple_gate_conv_batch(
     const int off = s * kQ4D;
     const int split_parent = step_metas[32];
     const int split_m = step_metas[33];
+    const int tree_mode = step_metas[36];
     #pragma unroll 1
     for (int t = 0; t < B; ++t) {
-        if (t == split_m) {
+        const int reload_src = (tree_mode != 0)
+            ? ((t > 0 && step_metas[37 + t] != t - 1) ? step_metas[37 + t] : -1)
+            : ((t == split_m) ? split_parent : -1);
+        if (reload_src >= 0) {
             const float* __restrict__ fork_src =
-                reinterpret_cast<const float*>(rb_meta_u64[41 * 4 + split_parent]);
+                reinterpret_cast<const float*>(rb_meta_u64[41 * 4 + reload_src]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int d = off + tid + i * 256;
@@ -1796,7 +1800,10 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
     int skip_d,
     int fork_pos,
     int kv_int8,
-    const int32_t* sel_blocks) {
+    const int32_t* sel_blocks,
+    int tree_base_pos = -1,
+    uint32_t anc_lo = 0u,
+    uint32_t anc_hi = 0u) {
     const int hkv = blockIdx.x;              // 0..1
     const int sp = blockIdx.y;               // 0..31
     const int tid = threadIdx.x;
@@ -1840,7 +1847,12 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             const int raw_t = use_sparse
                 ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
                 : it;
-            const int t = (skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t;
+            const int t = (tree_base_pos >= 0 && raw_t >= tree_base_pos)
+                ? (tree_base_pos + static_cast<int>(
+                    (((raw_t - tree_base_pos) < 8)
+                        ? (anc_lo >> ((raw_t - tree_base_pos) * 4))
+                        : (anc_hi >> ((raw_t - tree_base_pos - 8) * 4))) & 0xFu))
+                : ((skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t);
             const size_t vec_idx = (static_cast<size_t>(t) * kQ4QsaNKV + hkv) * 32u + lane;
             const uint4 ku4 = reinterpret_cast<const uint4*>(k_cache)[vec_idx];
             const uint4 vu4 = reinterpret_cast<const uint4*>(v_cache)[vec_idx];
@@ -1876,7 +1888,12 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             const int raw_t = use_sparse
                 ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
                 : it;
-            const int t = (skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t;
+            const int t = (tree_base_pos >= 0 && raw_t >= tree_base_pos)
+                ? (tree_base_pos + static_cast<int>(
+                    (((raw_t - tree_base_pos) < 8)
+                        ? (anc_lo >> ((raw_t - tree_base_pos) * 4))
+                        : (anc_hi >> ((raw_t - tree_base_pos - 8) * 4))) & 0xFu))
+                : ((skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t);
             const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
             const float ks = f16_to_f32(k_scales[hs]);
             const float vs = f16_to_f32(v_scales[hs]);
@@ -1937,7 +1954,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_qsa_attn_decode(
     const int rope_pos = step_meta[bt * 2 + 1];
     const int phys_pos = base_pos + static_cast<int>(bt);
     const int skip_d = phys_pos - rope_pos;
-    const int fork_pos = (skip_d > 0) ? (base_pos + step_meta[32]) : phys_pos;
+    const int tree_mode = (gridDim.z > 1u) ? step_meta[36] : 0;
+    const int fork_pos = (tree_mode == 0 && skip_d > 0) ? (base_pos + step_meta[32]) : phys_pos;
+    const int tree_base_pos = (tree_mode != 0) ? base_pos : -1;
+    const uint32_t anc_lo = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[53 + bt]) : 0u;
+    const uint32_t anc_hi = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[69 + bt]) : 0u;
     q4_qsa_attn_decode_body(
         q_4096 + bt * 4096u,
         k_cache, v_cache, k_scales, v_scales,
@@ -1947,7 +1968,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_qsa_attn_decode(
         skip_d,
         fork_pos,
         kv_int8,
-        sel_blocks ? (sel_blocks + bt * 512u) : nullptr);
+        sel_blocks ? (sel_blocks + bt * 512u) : nullptr,
+        tree_base_pos,
+        anc_lo,
+        anc_hi);
     q4_pdl_trigger();
 }
 

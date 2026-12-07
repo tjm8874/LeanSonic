@@ -1398,10 +1398,13 @@ impl Qwen4GpuEngine {
             dense_quant_profile,
             forbid_thinking: false,
             tree_spec_enabled: false,
+            weaver_tree_enabled: true,
             tree_spec_tau: None,
             spec_windows: 0,
             mtp_tree_fires: 0,
             mtp_tree_rescues: 0,
+            weaver_rb_free_hits: 0,
+            weaver_rb_total: 0,
             ple_prev1: Q4_PLE_EOS_ID,
             ple_prev2: Q4_PLE_EOS_ID,
         })
