@@ -310,6 +310,166 @@ impl WeaverTreePlan {
             main_leaf: b - 1,
         })
     }
+
+    /// TAPS budget-constrained prefix-conditioned tree pruning (`#533`, unified with
+    /// `CurveKCostModel::taps_prune_prefix_tree` and discrete CUDA Graph buckets
+    /// `TAPS_GRAPH_BUCKETS_C1`).
+    ///
+    /// Returns `None` when TAPS prunes all secondary branches (so caller runs the zero-overhead
+    /// linear fast path without paying multi-branch verify overhead).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_taps_pruned(
+        cur_tok: u32,
+        main_drafts: &[u32],
+        p_d1: f32,
+        alt_step0: Option<(u32, f32)>,
+        alt_step1: Option<(u32, f32)>,
+        mtp_drafts: &[u32],
+        history: &[u32],
+        cost: &crate::spec_curvek::CurveKCostModel,
+        max_budget: usize,
+        cap: usize,
+    ) -> Option<(Self, usize)> {
+        use crate::spec_curvek::{TapsCandidateNode, TAPS_GRAPH_BUCKETS_C1};
+        let b_limit = max_budget.min(Q4_VERIFY_MAX_B);
+        if b_limit < 3 || cap < 1 {
+            return None;
+        }
+        let main_cap = main_drafts.len().min(cap).min(b_limit - 1);
+        if main_cap == 0 && mtp_drafts.is_empty() {
+            return None;
+        }
+
+        // Build candidate tree with prefix-conditioned survival probabilities:
+        //   0: root (`cur_tok`, q = 1.0)
+        //   main chain nodes with decaying conditional probability anchored at `p_d1`
+        //   secondary nodes (`mtp`, `alt_step0` + suffix, `alt_step1` + suffix)
+        let mut cands = Vec::with_capacity(Q4_VERIFY_MAX_B);
+        cands.push(TapsCandidateNode {
+            parent: None,
+            cond_prob: 1.0,
+            token: cur_tok,
+        });
+        let primary: &[u32] = if main_cap > 0 {
+            &main_drafts[..main_cap]
+        } else {
+            let mc = mtp_drafts.len().min(cap).min(b_limit - 1);
+            &mtp_drafts[..mc]
+        };
+        let mut main_idx = Vec::with_capacity(primary.len());
+        let p0 = (p_d1 as f64).clamp(0.05, 0.99);
+        for (j, &tok) in primary.iter().enumerate() {
+            let par = if j == 0 { 0 } else { main_idx[j - 1] };
+            let cp = if j == 0 {
+                p0
+            } else {
+                (p0 * 0.85).clamp(0.10, 0.95)
+            };
+            let id = cands.len();
+            cands.push(TapsCandidateNode {
+                parent: Some(par),
+                cond_prob: cp,
+                token: tok,
+            });
+            main_idx.push(id);
+        }
+
+        let mut mtp_cand_idx: Vec<usize> = Vec::new();
+        if main_cap > 0 && !mtp_drafts.is_empty() && mtp_drafts[0] != primary[0] {
+            let id0 = cands.len();
+            cands.push(TapsCandidateNode {
+                parent: Some(0),
+                cond_prob: (1.0 - p0).clamp(0.15, 0.70) * 0.55,
+                token: mtp_drafts[0],
+            });
+            mtp_cand_idx.push(id0);
+            if mtp_drafts.len() >= 2 && cap >= 2 {
+                let id1 = cands.len();
+                cands.push(TapsCandidateNode {
+                    parent: Some(id0),
+                    cond_prob: 0.45,
+                    token: mtp_drafts[1],
+                });
+                mtp_cand_idx.push(id1);
+            }
+        }
+
+        let mut alt0_cand: Option<(usize, u32, f32)> = None;
+        if let Some((a0, cf0)) = alt_step0 {
+            if a0 != primary[0] && mtp_drafts.first().copied() != Some(a0) {
+                let id0 = cands.len();
+                cands.push(TapsCandidateNode {
+                    parent: Some(0),
+                    cond_prob: (cf0 as f64).clamp(0.0, 1.0),
+                    token: a0,
+                });
+                alt0_cand = Some((id0, a0, cf0));
+                if cap >= 2 {
+                    if let Some(suf1) = Self::suffix_bigram_next(history, cur_tok, a0) {
+                        cands.push(TapsCandidateNode {
+                            parent: Some(id0),
+                            cond_prob: 0.55,
+                            token: suf1,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut alt1_cand: Option<(usize, u32, f32)> = None;
+        if main_cap >= 1 && cap >= 2 {
+            if let Some((a1, cf1)) = alt_step1 {
+                if primary.get(1).copied() != Some(a1) {
+                    let id1 = cands.len();
+                    cands.push(TapsCandidateNode {
+                        parent: Some(main_idx[0]),
+                        cond_prob: (cf1 as f64).clamp(0.0, 1.0),
+                        token: a1,
+                    });
+                    alt1_cand = Some((id1, a1, cf1));
+                }
+            }
+        }
+
+        let dec = cost.taps_prune_prefix_tree(&cands, 1, b_limit, TAPS_GRAPH_BUCKETS_C1);
+        let kept_main: Vec<u32> = main_idx
+            .iter()
+            .filter(|id| dec.selected_indices.contains(id))
+            .map(|&id| cands[id].token)
+            .collect();
+        let kept_mtp: Vec<u32> = mtp_cand_idx
+            .iter()
+            .filter(|id| dec.selected_indices.contains(id))
+            .map(|&id| cands[id].token)
+            .collect();
+        let kept_alt0 = alt0_cand.and_then(|(id, tok, cf)| {
+            dec.selected_indices
+                .contains(&id)
+                .then_some((tok, cf.max(0.25)))
+        });
+        let kept_alt1 = alt1_cand.and_then(|(id, tok, cf)| {
+            dec.selected_indices
+                .contains(&id)
+                .then_some((tok, cf.max(0.95)))
+        });
+
+        // If TAPS pruned all secondary branches, fall back to linear verify (`0` tree overhead!).
+        if kept_mtp.is_empty() && kept_alt0.is_none() && kept_alt1.is_none() {
+            return None;
+        }
+        let plan = Self::build_rollback_free(
+            cur_tok,
+            &kept_main,
+            p_d1.max(0.25),
+            kept_alt0,
+            kept_alt1,
+            &kept_mtp,
+            history,
+            dec.budget_bucket,
+            cap,
+        )?;
+        Some((plan, dec.budget_bucket))
+    }
 }
 
 impl Qwen4GpuEngine {

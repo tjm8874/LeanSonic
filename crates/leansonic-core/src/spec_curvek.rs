@@ -238,6 +238,131 @@ impl CurveKCostModel {
     }
 }
 
+/// Discrete pre-captured CUDA Graph verify batch buckets for single-slot (`C = 1`) TAPS (`#533`).
+pub const TAPS_GRAPH_BUCKETS_C1: &[usize] = &[1, 2, 4, 6, 8, 12, 16];
+/// Discrete pre-captured CUDA Graph verify batch buckets for multi-slot (`C >= 2`, `#531` + `#533`).
+pub const TAPS_GRAPH_BUCKETS_MS: &[usize] = &[1, 4, 8, 16, 32, 64, 128, 256];
+
+/// Candidate node for TAPS prefix-conditioned tree pruning (`#533`, `arXiv:2606.00487` adaptation).
+#[derive(Clone, Copy, Debug)]
+pub struct TapsCandidateNode {
+    /// Parent index in the candidate array (`None` for root `0`; `Some(p)` with `p < idx` for `idx > 0`).
+    pub parent: Option<usize>,
+    /// Estimated conditional acceptance probability `P(accept node | parent accepted) in [0, 1]`.
+    pub cond_prob: f64,
+    /// Candidate token ID.
+    pub token: u32,
+}
+
+/// Output of unified `CurveKCostModel::taps_prune_prefix_tree` (`#533`).
+#[derive(Clone, Debug)]
+pub struct TapsPruningDecision {
+    /// Selected candidate indices in ascending (topological, prefix-closed) order; always includes `0`.
+    pub selected_indices: Vec<usize>,
+    /// Selected discrete CUDA Graph budget bucket (`in buckets`, `<= max_budget`).
+    pub budget_bucket: usize,
+    /// Expected accepted tokens (`1.0 + sum_{i in selected, i > 0} q[i]`).
+    pub expected_tokens: f64,
+    /// Estimated step latency `T_step(b_slots, budget_bucket - 1)` from `CurveKCostModel` (ms).
+    pub est_step_ms: f64,
+    /// Objective value `expected_tokens / est_step_ms` (tok/ms).
+    pub score_tok_per_ms: f64,
+}
+
+impl CurveKCostModel {
+    /// Snaps an arbitrary requested budget `b` to the largest discrete CUDA Graph bucket `<= b`
+    /// (falling back to the smallest bucket if `b` is below all entries).
+    #[inline]
+    pub fn snap_to_graph_bucket(b: usize, buckets: &[usize]) -> usize {
+        let mut best = buckets.first().copied().unwrap_or(1);
+        for &bk in buckets {
+            if bk <= b {
+                best = bk;
+            }
+        }
+        best
+    }
+
+    /// Selects the highest-throughput (`E[tokens] / T_step(B_bucket)`) **prefix-closed** subtree
+    /// within a discrete pre-captured CUDA Graph bucket (`#533`, unified with `CurveKCostModel`).
+    ///
+    /// Because `q[i] = q[parent[i]] * cond_prob[i]` with `cond_prob[i] in [0, 1]`, we have
+    /// `q[parent[i]] >= q[i]`; breaking ties by ascending index guarantees that any top-`B`
+    /// prefix of the descending-`q` ordering is strictly **prefix-closed**.
+    pub fn taps_prune_prefix_tree(
+        &self,
+        candidates: &[TapsCandidateNode],
+        b_slots: usize,
+        max_budget: usize,
+        buckets: &[usize],
+    ) -> TapsPruningDecision {
+        let n = candidates.len();
+        if n <= 1 {
+            let bk = Self::snap_to_graph_bucket(1, buckets);
+            let ms = self.estimate_step_ms(b_slots, bk.saturating_sub(1));
+            return TapsPruningDecision {
+                selected_indices: if n == 1 { vec![0] } else { Vec::new() },
+                budget_bucket: bk,
+                expected_tokens: 1.0,
+                est_step_ms: ms,
+                score_tok_per_ms: 1.0 / ms,
+            };
+        }
+
+        let mut q = vec![0.0f64; n];
+        q[0] = 1.0;
+        for i in 1..n {
+            let p_idx = candidates[i].parent.unwrap_or(0).min(i - 1);
+            let cp = candidates[i].cond_prob.clamp(0.0, 1.0);
+            q[i] = q[p_idx] * cp;
+        }
+
+        // Order non-root nodes by descending prefix survival `q[i]`, tie-breaking by ascending index `i`
+        // so parents (`p_idx < i`, `q[p_idx] >= q[i]`) ALWAYS precede their children!
+        let mut order: Vec<usize> = (1..n).collect();
+        order.sort_by(|&a, &b| q[b].total_cmp(&q[a]).then_with(|| a.cmp(&b)));
+
+        let mut best_bucket = Self::snap_to_graph_bucket(1, buckets);
+        let mut best_take = 1usize;
+        let mut best_exp = 1.0f64;
+        let mut best_ms = self.estimate_step_ms(b_slots, best_bucket.saturating_sub(1));
+        let mut best_score = best_exp / best_ms;
+
+        for &bk in buckets {
+            if bk == 0 || bk > max_budget {
+                continue;
+            }
+            let take = bk.min(n);
+            let mut exp_tok = 1.0f64;
+            for &idx in order.iter().take(take - 1) {
+                exp_tok += q[idx];
+            }
+            let ms = self.estimate_step_ms(b_slots, bk.saturating_sub(1));
+            let score = exp_tok / ms;
+            if score > best_score {
+                best_score = score;
+                best_bucket = bk;
+                best_take = take;
+                best_exp = exp_tok;
+                best_ms = ms;
+            }
+        }
+
+        let mut selected = Vec::with_capacity(best_take);
+        selected.push(0);
+        selected.extend(order.iter().take(best_take - 1).copied());
+        selected.sort_unstable();
+
+        TapsPruningDecision {
+            selected_indices: selected,
+            budget_bucket: best_bucket,
+            expected_tokens: best_exp,
+            est_step_ms: best_ms,
+            score_tok_per_ms: best_score,
+        }
+    }
+}
+
 /// Unified `CurveK` dynamic draft-length controller (`GlueStage::SpecVerify`, `#496`).
 #[derive(Clone, Debug)]
 pub struct CurveKController {
@@ -733,5 +858,58 @@ mod tests {
         h_long.push(72);
         h_long.extend_from_slice(&[1, 2, 3]);
         assert_eq!(SuffixDrafter::copy_consensus(&h_long, 4, 4, 5, 15), span);
+    }
+
+    #[test]
+    fn taps_pruner_preserves_prefix_closure_and_discrete_graph_buckets() {
+        let cost = CurveKCostModel::qwen4_dflash2(false);
+        let cands = [
+            TapsCandidateNode {
+                parent: None,
+                cond_prob: 1.0,
+                token: 10,
+            },
+            TapsCandidateNode {
+                parent: Some(0),
+                cond_prob: 0.85,
+                token: 20,
+            },
+            TapsCandidateNode {
+                parent: Some(1),
+                cond_prob: 0.80,
+                token: 30,
+            },
+            TapsCandidateNode {
+                parent: Some(2),
+                cond_prob: 0.75,
+                token: 40,
+            },
+            TapsCandidateNode {
+                parent: Some(0),
+                cond_prob: 0.10,
+                token: 99,
+            },
+            TapsCandidateNode {
+                parent: Some(4),
+                cond_prob: 0.90,
+                token: 77,
+            },
+        ];
+        for &max_b in &[4usize, 6, 16] {
+            let dec = cost.taps_prune_prefix_tree(&cands, 1, max_b, TAPS_GRAPH_BUCKETS_C1);
+            assert!(TAPS_GRAPH_BUCKETS_C1.contains(&dec.budget_bucket));
+            assert!(dec.budget_bucket <= max_b);
+            assert!(dec.selected_indices.len() <= dec.budget_bucket);
+            assert_eq!(dec.selected_indices[0], 0);
+            // Prefix closure: every selected node's parent must also be selected.
+            for &idx in &dec.selected_indices {
+                if let Some(p) = cands[idx].parent {
+                    assert!(
+                        dec.selected_indices.contains(&p),
+                        "parent {p} missing for {idx}"
+                    );
+                }
+            }
+        }
     }
 }

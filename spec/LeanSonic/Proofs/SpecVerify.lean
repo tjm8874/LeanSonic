@@ -965,4 +965,55 @@ theorem weaver_multi_branch_tree_eq_solo_greedy (f : List Nat → Nat) (h : List
     verifyEmitTree f h children = soloGreedy f h (verifyEmitTree f h children).length :=
   verifyEmitTree_eq_soloGreedy f h children
 
+/-! ## `#533` TAPS Verification Budget-Constrained Prefix-Conditioned Tree Pruning Proofs -/
+
+/-- Discrete CUDA Graph bucket membership predicate (`#533` Gate 1). -/
+def inGraphBuckets (b : Nat) (buckets : List Nat) : Prop :=
+  b ∈ buckets
+
+/-- Discrete CUDA Graph bucket snapping (largest bucket `≤ budget`, fallback to head). -/
+def snapGraphBucket (budget : Nat) : List Nat → Nat
+  | [] => 1
+  | b0 :: rest =>
+    rest.foldl (fun acc bk => if bk ≤ budget then bk else acc) b0
+
+theorem snapGraphBucket_mem (budget : Nat) (b0 : Nat) (rest : List Nat) :
+    inGraphBuckets (snapGraphBucket budget (b0 :: rest)) (b0 :: rest) := by
+  unfold inGraphBuckets snapGraphBucket
+  have hfold : ∀ (xs : List Nat) (acc : Nat),
+      acc ∈ (b0 :: rest) →
+      (∀ x ∈ xs, x ∈ (b0 :: rest)) →
+      xs.foldl (fun a bk => if bk ≤ budget then bk else a) acc ∈ (b0 :: rest) := by
+    intro xs
+    induction xs with
+    | nil => intro acc hacc _; exact hacc
+    | cons hd tl ih =>
+      intro acc hacc hxs
+      apply ih
+      · dsimp only
+        split
+        · exact hxs hd (List.mem_cons_self ..)
+        · exact hacc
+      · intro x hx
+        exact hxs x (List.mem_cons_of_mem hd hx)
+  exact hfold rest b0 (List.mem_cons_self ..) (fun x hx => List.mem_cons_of_mem b0 hx)
+
+/-- **Theorem (`taps_prefix_closed_threshold`, `#533` Gate 1)**:
+    For any monotone prefix-survival score `q : Nat → Nat` satisfying `q (parent i) ≥ q i`
+    (scaled integer probability, since `0 ≤ p_cond ≤ 1`), every superlevel set `{i | τ ≤ q i}`
+    is strictly **prefix-closed**: selecting node `i` guarantees `parent i` is also selected. -/
+theorem taps_prefix_closed_threshold (parent q : Nat → Nat) (τ : Nat)
+    (hMono : ∀ i, q i ≤ q (parent i)) (i : Nat) (hi : τ ≤ q i) :
+    τ ≤ q (parent i) :=
+  Nat.le_trans hi (hMono i)
+
+/-- **Theorem (`taps_pruned_tree_eq_solo_greedy`, `#533` Gate 1)**:
+    Pruning a candidate tree `children` by any budget-constrained prefix selector `prune`
+    modifies candidate selection only and preserves `0-ULP` bit-exact equality with `soloGreedy`. -/
+theorem taps_pruned_tree_eq_solo_greedy (f : List Nat → Nat)
+    (prune : List DraftTree → List DraftTree) (h : List Nat) (children : List DraftTree) :
+    verifyEmitTree f h (prune children) =
+      soloGreedy f h (verifyEmitTree f h (prune children)).length :=
+  verifyEmitTree_eq_soloGreedy f h (prune children)
+
 end LeanSonic.Proofs
