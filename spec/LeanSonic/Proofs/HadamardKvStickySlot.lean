@@ -249,14 +249,28 @@ theorem sticky_slot_eviction_starvation_free
 -- Issue #455: Content-Addressed Block-Hash Chained NVMe Persistent Prefix Cache
 -- ============================================================================
 
-/-- Block-hash chain `H(k) = mix(H(k-1), block_k)` over a prefix list of token blocks. -/
-def blockChainHash (mix : Nat → Nat → Nat) (seed : Nat) : List Nat → Nat
-  | [] => seed
-  | b :: bs => mix (blockChainHash mix seed bs) b
+/-- Forward left-fold block-hash chain `H(k) = mix(H(k-1), block_k)` starting from `seed`,
+    matching `crates/leansonic-core/src/nvme_prefix_cache.rs::compute_block_hash_chain` (#537). -/
+def blockChainHash (mix : Nat → Nat → Nat) (seed : Nat) (bs : List Nat) : Nat :=
+  bs.foldl mix seed
 
-/-- **Block-Hash Chain Prefix Necessity Theorem (Issue #455)**:
+/-- **Block-Hash Chain Append Law (#537)**:
+    Appending block `b` to prefix `xs` mixes `b` onto the running chain hash `blockChainHash mix seed xs`. -/
+theorem blockChainHash_append
+    (mix : Nat → Nat → Nat) (seed : Nat) (xs : List Nat) (b : Nat) :
+    blockChainHash mix seed (xs ++ [b]) = mix (blockChainHash mix seed xs) b := by
+  simp [blockChainHash, List.foldl_append]
+
+/-- **Forward Block-Order Regression (#537)**:
+    With `seed = 0` and `mix h b = 10 * h + b`, `[1, 2, 3]` folds left-to-right to `123` (not `321`). -/
+theorem blockChainHash_forward_order_regression :
+    blockChainHash (fun h b => 10 * h + b) 0 [1, 2, 3] = 123 ∧
+    blockChainHash (fun h b => 10 * h + b) 0 [1, 2, 3] ≠ 321 := by
+  decide
+
+/-- **Block-Hash Chain Prefix Necessity Theorem (Issue #455 / #537)**:
     Under a collision-free (injective) compression function `mix` over equal-length block chains,
-    matching chained block hashes `H(k)` necessitates identical prefix token blocks `xs = ys`. -/
+    matching forward-chained block hashes `H(k)` necessitates identical prefix token blocks `xs = ys`. -/
 theorem block_hash_chain_prefix_necessity
     (mix : Nat → Nat → Nat)
     (hInj : ∀ a1 b1 a2 b2, mix a1 b1 = mix a2 b2 → a1 = a2 ∧ b1 = b2)
@@ -265,25 +279,33 @@ theorem block_hash_chain_prefix_necessity
       xs.length = ys.length →
       blockChainHash mix seed xs = blockChainHash mix seed ys →
       xs = ys := by
-  intro xs
-  induction xs with
-  | nil =>
-    intro ys hLen _
-    cases ys with
-    | nil => rfl
-    | cons _ _ => simp at hLen
-  | cons x xs ih =>
-    intro ys hLen hHash
-    cases ys with
-    | nil => simp at hLen
-    | cons y ys =>
-      simp only [List.length_cons] at hLen
-      simp only [blockChainHash] at hHash
-      have ⟨hTailHash, hHeadEq⟩ := hInj _ _ _ _ hHash
-      have hTailEq := ih ys (by omega) hTailHash
-      subst hHeadEq
-      subst hTailEq
-      rfl
+  have hRev : ∀ rx ry : List Nat,
+      rx.length = ry.length →
+      blockChainHash mix seed rx.reverse = blockChainHash mix seed ry.reverse →
+      rx = ry := by
+    intro rx
+    induction rx with
+    | nil =>
+      intro ry hLen _
+      cases ry with
+      | nil => rfl
+      | cons _ _ => simp at hLen
+    | cons x rx ih =>
+      intro ry hLen hHash
+      cases ry with
+      | nil => simp at hLen
+      | cons y ry =>
+        simp only [List.length_cons] at hLen
+        simp only [List.reverse_cons, blockChainHash_append] at hHash
+        have ⟨hPrefHash, hLastEq⟩ := hInj _ _ _ _ hHash
+        have hPrefEq := ih ry (by omega) hPrefHash
+        subst hPrefEq
+        subst hLastEq
+        rfl
+  intro xs ys hLen hHash
+  have hEqRev : xs.reverse = ys.reverse :=
+    hRev xs.reverse ys.reverse (by simpa using hLen) (by simpa using hHash)
+  exact List.reverse_inj.mp hEqRev
 
 /-- Bounded disk-cache admission step: admits `segBytes` iff `used + segBytes ≤ budget`. -/
 def diskCacheAdmit (used segBytes budget : Nat) : Nat :=
