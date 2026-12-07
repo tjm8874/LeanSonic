@@ -1,23 +1,26 @@
 # LeanSonic
 
-**Lean 4-Verified Minimalist NVIDIA Blackwell Inference Engine & Zero-Human-Review Autonomous Optimization Pipeline** for next-generation Hybrid Linear/Sparse MoE & Looped LLMs (**`Qwen4-35B-A3B`**, **`Inkling-2-Mini`**, and **`Qwen3.8-Flash-Next`**).
+LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine for NVIDIA Blackwell GPUs (`sm_120a` / `sm_121a`). It pairs formal hardware proofs with an autonomous optimization pipeline to run next-generation hybrid MoE and looped LLMs — **`Qwen4-35B-A3B`**, **`Inkling-2-Mini`**, and **`Qwen3.8-Flash-Next`** — at bit-exact (`0-ULP`) parity.
 
-[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v2.19.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.19.0)** | **[Release Archive](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v2.19.1`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.19.1)** | **[Release Archive (`v0.1.0`–`v2.19.1`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
-## Latest Blackwell Benchmarks (`v2.19.0`, `sm_120a`)
+## Latest Blackwell Benchmarks (`v2.19.1`, `sm_120a`)
 
-Measured with interleaved `ABBA` rounds, `compute-sanitizer --padding 65536` (`0 errors`), `2,158` Lean 4 theorems (`0 sorry`, `0` custom axioms), and **`100% 0-ULP` greedy parity** (`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`).
-Receipts: **[Rival Watch `v2.16.0` vs `Basalt v0.7.1`](./docs/benchmarks/rival_basalt_v071_qwen4_20261207_v2160.md)** • **[`MTP 1207` ABBA (`v2.18.1`)](./docs/benchmarks/qwen4_mtp_1207_abba_20261207.md)** • **[16 GB `RTX 5070 Ti` Ceiling (`v2.19.0`)](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md)** • **[3-Model Roofline](./docs/benchmarks/pro5000_3model_16k_2k_step5.md)**.
+All numbers below are measured with interleaved `ABBA` rounds, `compute-sanitizer --padding 65536` (`0 errors`), `2,158` Lean 4 theorems (`0 sorry`, `0` custom axioms), and **`0-ULP` greedy parity** (`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`).
+*Glossary:* **NVFP4** = 4-bit Blackwell FP4 weights/KV · **DFlash2** = 5-layer block-diffusion speculative drafter · **MTP** = native 1-layer multi-token prediction head · **Engram SSD** = `O_DIRECT` NVMe offload for N-gram embeddings · **0-ULP** = bit-exact output match vs solo decode.
 
-### 1. High-Throughput Workstation Tier (`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell)
+### 1. Workstation Tier (`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell)
 
-| Model & Profile | Resident VRAM (+ Engram) | `16K` / `64K` Prefill (`tok/s`) | Solo Decode (`B=1`, `tok/s`) | Speculative `C=1` (`tok/s`) | Batched `C=4 / 8 / 32` (`tok/s`) | Max Context (`--kv nvfp4`) |
+| Model & Profile | Resident VRAM | `16K` Prefill | Solo (`B=1`) | Speculative (`C=1`) | Peak Parallel (`C=32`) | Max Context |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B NVFP4` (`v2.16–2.19`) ★** | **`20.09–22.5 GiB`** (+ `20.3 GiB` RAM or **`0.25 GiB` SSD**) | **`23,767.9` / `22,349.3`** (`FP16`: **`23,218.9` / `21,721.3` `#1`**) | **`275.7` (`#1`, `+6.4%` vs Basalt)** | **`875–920`** (`DFlash2`) / **`+7.6%` (`MTP 1207`)** | **`1,960.7` / `2,600.8` / `3,841.3`** (`#1`, `+39.1%`) | **`1M` in `28.57 GiB` VRAM** (`32 GB` GPU) |
-| **`Inkling-2-Mini` (Official `NVFP4`)** | **`18.38 GiB`** (`0 B` Engram, `48` Looped visits) | **`15,881.0`** / — | `194.2` | `713.2` (`DFlash2`) | `402.4` (`16 GB` `C=8`) | `512K` (`BasinKV`) |
-| **`Qwen3.8-Flash-Next` (`FLIST 3.5 bpw`)** | **`~40.0 GiB`** (+ `27.6 GiB` `HostPinned` Engram) | `8,080.3` / — | `161.5` | `432.2` (`MTP+Suffix`) | — | `256K+` (`NVFP4` KV) |
+| **`Qwen4-35B-A3B NVFP4` ★** | **`20.1 GiB`** | **`23,768 tok/s`** | **`275.7 tok/s`** | **`920 tok/s`** (`DFlash2`) | **`3,841 tok/s`** (`DFlash2`) | **`1M`** (`28.6 GiB` VRAM) |
+| **`Inkling-2-Mini NVFP4`** | **`18.4 GiB`** | **`15,881 tok/s`** | `194.2 tok/s` | `713 tok/s` (`DFlash2`) | — | `512K` (`BasinKV`) |
+| **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432 tok/s` (`MTP`) | — | `256K+` (`NVFP4` KV) |
+
+- **Secondary points & head-to-head receipts**: On `Qwen4-35B-A3B NVFP4`, `64K` Prefill reaches **`22,349 tok/s`** (`FP16` KV: `23,219` @ `16K` / `21,721` @ `64K`), intermediate batched `DFlash2` hits **`1,961 tok/s`** (`C=4`) and **`2,601 tok/s`** (`C=8`), and upstream `MTP 1207` improves 5-domain mean by **`+7.56%`** (`583 tok/s` JSON / `364 tok/s` `16K`). Host Engram takes `20.3 GiB` RAM or `0.25 GiB` with `--engram-ssd`.
+- **Full receipts**: [Rival Watch `v2.16.0` vs `Basalt v0.7.1`](./docs/benchmarks/rival_basalt_v071_qwen4_20261207_v2160.md) · [`MTP 1207` ABBA (`v2.18.1`)](./docs/benchmarks/qwen4_mtp_1207_abba_20261207.md) · [16 GB `RTX 5070 Ti` Ceiling (`v2.19.0`)](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md) · [27-Release Audit (`v2.19.1`)](./docs/benchmarks/surprise_audit_566_20261207.md).
 
 ### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.19.0`)
 
@@ -147,15 +150,15 @@ leansonic dump-config --config leansonic.json
 
 ## Latest Releases (Top 5)
 
-Full engineering archive (`v0.1.0` – `v2.19.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full engineering archive (`v0.1.0` – `v2.19.1`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
-| Release | Date (UTC) | Highlights | Receipt / Tag |
+| Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
-| **`v2.19.0`** | `2026-12-07` | **16 GB Blackwell Practical Ceiling (`#562` + `#563`)**: Zero-transcode `Nvfp4QsaBasinStore` (`5,760 B/tok`, `11.25 MiB/slot` Hot Basin) + `--engram-ssd` NVMe `O_DIRECT` parallel `pread` (`-20.3..38.1 GiB` RAM, `-0.3%` Decode / `-4.3%` 32.7K Prefill, `0-ULP`, `memcheck 0 errors`); verified on real **`RTX 5070 Ti 16 GB`** (`60.3 tok/s` `16K`, `56.7 tok/s` `64K`, `148.6` `C=4`, `219.5 tok/s` `C=8`) + `16gb-qwen4` preset & Japanese anti-Simplified-Chinese configs | [Release](https://github.com/tjm8874/LeanSonic/releases/tag/v2.19.0) / [Receipt](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md) |
-| **`v2.18.1`** | `2026-12-07` | **Upstream `Qwen4-35B-A3B` MTP `1207` (`b5e5f103d0`) Verification (`#559`)**: N=5 interleaved `ABBA` vs old `1203` & `DFlash 2` — **`+7.56%`** 5-domain mean, **`struct_json +20.84%`**, **`long_16k +8.91%`** (beating `DFlash 2`), `0-ULP` parity, `memcheck 0 errors` | [Release](https://github.com/tjm8874/LeanSonic/releases/tag/v2.18.1) / [Receipt](./docs/benchmarks/qwen4_mtp_1207_abba_20261207.md) |
-| **`v2.18.0`** | `2026-12-07` | **StateTier (`arXiv:2612.07603`, `#554`)**: Run Exact, Rest Compressed GDN resting value-axis `INT8` (`-74.22%` / `3.879×` parked slots, `0.0478 ms/slot` VRAM restore, **`20.47×`** `16K` multi-turn speedup, `REG:20 STACK:0`, `memcheck 0 errors`) | [Release](https://github.com/tjm8874/LeanSonic/releases/tag/v2.18.0) |
-| **`v2.17.0`** | `2026-12-07` | **In-Place NVFP4 QSA Sparse KV (`#543`)**: `5,760 B/tok` (`-44.2%` vs INT8 / `-71.9%` vs FP16), **`1M` context in `28.57 GiB` VRAM** on `32 GB` GPU, `128K` Needle `2/2 PASS`, `Solo == MTP == DFlash2` `0-ULP`, `memcheck 0 errors` | [Release](https://github.com/tjm8874/LeanSonic/releases/tag/v2.17.0) |
-| **`v2.16.0`** | `2026-12-07` | **`Qwen4` Surpass Wave (`#530`–`#534`, `v2.12.0` → `v2.16.0`)**: `W8A8` Stream-K / `W4A4` 1-Term Prefill (**`23,767.9 tok/s` `16K` / `22,349.3` `64K`**), Batched `C=32` `DFlash 2` (**`3,841.3 tok/s`**, `+39.1%` vs `Basalt v0.7.1`), Rollback-Free Weaver Tree, `TAPS`/`CurveK`, and `16 GB` Bevy Runahead (`2.36×` `C=4`) | [Release](https://github.com/tjm8874/LeanSonic/releases/tag/v2.16.0) / [Receipt](./docs/benchmarks/rival_basalt_v071_qwen4_20261207_v2160.md) |
+| **`v2.19.1`** | `2026-12-07` | **27-Release Surprise Red-Team Audit (`#566`)**: 215K 4-Needle `4/4 HIT` (`--kv nvfp4`), JSON/Tool `15/15`, `0` `<think>` leaks, Combos 1–3 `memcheck 0 errors`, 3-model Cross-SKU `0-ULP` parity, and 4 root-cause fixes (global `--kv`, `Qwen3.8 --engram-ssd`, `EXACT_CROSS_SKU_PARITY`, `--abba`) | [EN](./docs/releases/v2.19.1_report.md) / [JA](./docs/releases/v2.19.1_report.ja.md) |
+| **`v2.19.0`** | `2026-12-07` | **16 GB Blackwell Practical Ceiling (`#562` + `#563`)**: BasinKV × NVFP4 QSA (`5,760 B/tok`) + `--engram-ssd` NVMe `O_DIRECT` (`-20.3..38.1 GiB` RAM, `-0.3%` Decode, `0-ULP`); real `RTX 5070 Ti 16 GB` (`60.3 tok/s` `16K`, `56.7` `64K`, `219.5 tok/s` `C=8`) + `16gb-qwen4` preset | [EN](./docs/releases/v2.19.0_report.md) / [JA](./docs/releases/v2.19.0_report.ja.md) |
+| **`v2.18.1`** | `2026-12-07` | **Upstream `Qwen4` MTP `1207` ABBA (`#559`)**: `+7.56%` 5-domain mean (`struct_json +20.84%`, `long_16k +8.91%`), `0-ULP` invariance, `memcheck 0 errors` | [EN](./docs/releases/v2.18.1_report.md) / [JA](./docs/releases/v2.18.1_report.ja.md) |
+| **`v2.18.0`** | `2026-12-07` | **StateTier (`arXiv:2612.07603`, `#554`)**: Resting value-axis INT8 GDN (`-74.22%` / `3.879×` slots, `0.0478 ms/slot` restore, `20.47×` `16K` turn speedup, `REG:20 STACK:0`) | [EN](./docs/releases/v2.18.0_report.md) / [JA](./docs/releases/v2.18.0_report.ja.md) |
+| **`v2.17.0`** | `2026-12-07` | **In-Place NVFP4 QSA Sparse KV (`#543`)**: `5,760 B/tok` (`-71.9%` vs FP16), `1M` context in `28.57 GiB` VRAM on 32 GB GPU, `128K` Needle `2/2 PASS`, `0-ULP` | [EN](./docs/releases/v2.17.0_report.md) / [JA](./docs/releases/v2.17.0_report.ja.md) |
 
 ---
 
