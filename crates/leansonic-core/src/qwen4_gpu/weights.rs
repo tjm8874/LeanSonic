@@ -1399,6 +1399,7 @@ impl Qwen4GpuEngine {
             forbid_thinking: false,
             tree_spec_enabled: false,
             weaver_tree_enabled: true,
+            taps_budget_max: None,
             tree_spec_tau: None,
             spec_windows: 0,
             mtp_tree_fires: 0,

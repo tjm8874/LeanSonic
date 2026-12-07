@@ -91,6 +91,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     tree verification ordering (main chain placed last for `O(1)` dual-parity pointer swap) and
     training-free parent-conditioned multi-branch tree construction (`DFlash 2` marginals + context
     suffix n-gram + native 1-layer `MTP`); zero external code or weights copied.
+  - **TAPS (`arXiv:2606.00487`, "TAPS: Target-Aware Prefix Tree Selection for Diffusion-Drafted
+    Speculative Decoding" — Issue `#533`)**: clean-room conceptual inspiration for prefix-conditioned
+    survival probability tree pruning unified with `CurveKCostModel` and discrete pre-captured CUDA
+    Graph bucket constraints; zero external code copied.
 
 ## Frankengine
 

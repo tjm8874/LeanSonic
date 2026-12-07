@@ -1037,6 +1037,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut stop_eos = false;
     let mut tree_spec_opt: Option<bool> = None;
     let mut tree_spec_legacy = false;
+    let mut taps_budget_opt: Option<usize> = None;
     let mut tree_tau_opt: Option<f32> = None;
     let mut drafter_path: Option<String> = None;
     let mut tap_mode_opt: Option<i32> = None;
@@ -1123,6 +1124,20 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "--tree-spec-legacy" => {
                 tree_spec_opt = Some(true);
                 tree_spec_legacy = true;
+            }
+            "--taps-budget" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value after --taps-budget")?;
+                let b_max = match v.as_str() {
+                    "small" => 4usize,
+                    "medium" => 6usize,
+                    "large" => 16usize,
+                    other => other
+                        .parse::<usize>()
+                        .map_err(|_| "bad --taps-budget (use small|medium|large|4..16)")?,
+                };
+                tree_spec_opt = Some(true);
+                taps_budget_opt = Some(b_max);
             }
             "--no-tree-spec" => {
                 tree_spec_opt = Some(false);
@@ -1272,6 +1287,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         .is_ok_and(|(free, _)| free >= 2_500_000_000);
                 gpu.tree_spec_enabled = want_tree && vram_ok && gpu.load_mtp().unwrap_or(false);
                 gpu.weaver_tree_enabled = !tree_spec_legacy;
+                gpu.taps_budget_max = taps_budget_opt;
                 gpu.tree_spec_tau = tree_tau_opt;
             }
         }

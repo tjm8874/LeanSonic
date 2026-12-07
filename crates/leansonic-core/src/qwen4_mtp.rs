@@ -5561,19 +5561,45 @@ impl Qwen4GpuEngine {
                 }
                 .min(cap + 1);
 
-                // `#532` Weaver Rollback-Free Multi-Branch Tree (main chain placed LAST -> O(1) GDN swap!):
+                // `#532` / `#533` Weaver Rollback-Free Multi-Branch Tree + TAPS Budget Pruning:
                 if self.weaver_tree_enabled {
-                    if let Some(plan) = crate::qwen4_gpu::WeaverTreePlan::build_rollback_free(
-                        cur_tok,
-                        &df2_drafts,
-                        p_d1,
-                        alt_step0,
-                        alt_step1,
-                        &mtp_drafts,
-                        history,
-                        tree_max_b,
-                        cap,
-                    ) {
+                    let built_plan = if let Some(taps_max_b) = self.taps_budget_max {
+                        let cost = self
+                            .dflash2
+                            .as_ref()
+                            .map(|d| d.curvek.cost.clone())
+                            .unwrap_or_else(|| {
+                                crate::spec_curvek::CurveKCostModel::qwen4_dflash2(
+                                    self.spilled_layers > 0,
+                                )
+                            });
+                        crate::qwen4_gpu::WeaverTreePlan::build_taps_pruned(
+                            cur_tok,
+                            &df2_drafts,
+                            p_d1,
+                            alt_step0,
+                            alt_step1,
+                            &mtp_drafts,
+                            history,
+                            &cost,
+                            taps_max_b.min(cap + 1),
+                            cap,
+                        )
+                        .map(|(p, _bk)| p)
+                    } else {
+                        crate::qwen4_gpu::WeaverTreePlan::build_rollback_free(
+                            cur_tok,
+                            &df2_drafts,
+                            p_d1,
+                            alt_step0,
+                            alt_step1,
+                            &mtp_drafts,
+                            history,
+                            tree_max_b,
+                            cap,
+                        )
+                    };
+                    if let Some(plan) = built_plan {
                         let b_ver = plan.tokens.len();
                         let d_tot = b_ver - 1;
                         let was_warm = self.spilled_layers > 0
