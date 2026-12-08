@@ -21,12 +21,22 @@ fn unix_timestamp_secs() -> u64 {
 }
 
 fn write_json_response(stream: &mut TcpStream, status_line: &str, json_body: &str) {
+    write_json_response_with_extra_headers(stream, status_line, "", json_body);
+}
+
+fn write_json_response_with_extra_headers(
+    stream: &mut TcpStream,
+    status_line: &str,
+    extra_headers: &str,
+    json_body: &str,
+) {
     let header = format!(
         "HTTP/1.1 {status_line}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization, X-Session-Id\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         {extra_headers}\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         json_body.len()
@@ -92,6 +102,7 @@ fn handle_http_connection(
     mut stream: TcpStream,
     leases: &SlotLeaseManager,
     vram_ctrl: &crate::elastic_slot_pool::BPauseController,
+    salt: &SaltAdmissionController,
     default_model: &str,
     backend: &dyn ServingBackend,
 ) {
@@ -128,6 +139,7 @@ fn handle_http_connection(
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
     let mut content_length = 0usize;
+    let mut header_session_id: Option<String> = None;
     let mut line = String::new();
     loop {
         match read_bounded_http_line(&mut reader, &mut line, &mut header_budget) {
@@ -144,7 +156,8 @@ fn handle_http_connection(
             }
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("content-length") {
                 match v.trim().parse::<usize>() {
                     Ok(len) => content_length = len,
                     Err(_) => {
@@ -155,6 +168,11 @@ fn handle_http_connection(
                         );
                         return;
                     }
+                }
+            } else if key.eq_ignore_ascii_case("x-session-id") {
+                let sid = v.trim();
+                if !sid.is_empty() {
+                    header_session_id = Some(sid.chars().take(128).collect());
                 }
             }
         }
@@ -203,10 +221,29 @@ fn handle_http_connection(
         ("GET", "/health") => {
             let active = leases.active_count();
             let backend_lbl = json_escape(&backend.backend_label());
+            let st = salt.stats();
             let payload = format!(
-                "{{\"status\":\"ok\",\"engine\":\"LeanSonic\",\"backend\":\"{backend_lbl}\",\"active_slots\":{active},\"max_slots\":{SERVE_MAX_HTTP_STREAMS}}}"
+                "{{\"status\":\"ok\",\"engine\":\"LeanSonic\",\"backend\":\"{backend_lbl}\",\"active_slots\":{active},\"max_slots\":{SERVE_MAX_HTTP_STREAMS},\"admission_policy\":\"{}\",\"salt_active_sessions\":{},\"salt_used_budget_tokens\":{},\"salt_capacity_tokens\":{},\"salt_rejected_429\":{}}}",
+                st.policy.as_str(),
+                st.active_sessions,
+                st.used_budget_tokens,
+                st.capacity_tokens,
+                st.rejected_429
             );
             write_json_response(&mut stream, "200 OK", &payload);
+        }
+        ("POST", "/v1/sessions/complete") => {
+            let sid = header_session_id.or_else(|| extract_json_session_id(&body));
+            if let Some(sid) = sid {
+                salt.complete_session(&sid, None);
+                write_json_response(&mut stream, "200 OK", "{\"status\":\"completed\"}");
+            } else {
+                write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "{\"error\":{\"message\":\"missing X-Session-Id header or session_id field\"}}",
+                );
+            }
         }
         ("GET", "/v1/models") => {
             let created = unix_timestamp_secs();
@@ -237,10 +274,49 @@ fn handle_http_connection(
                 }
             };
 
+            let session_id = header_session_id.or_else(|| extract_json_session_id(&body));
+            let prompt_tokens_est = tokenize_prompt(&req.prompt).len().max(1);
+            let salt_reserved_ephemeral = match salt
+                .try_admit(session_id.as_deref(), prompt_tokens_est)
+            {
+                SaltAdmissionOutcome::Admitted {
+                    reserved_budget_tokens,
+                    ..
+                } => {
+                    if session_id.is_none() {
+                        reserved_budget_tokens
+                    } else {
+                        0
+                    }
+                }
+                SaltAdmissionOutcome::Rejected429 {
+                    retry_after_secs,
+                    active_sessions,
+                    used_budget_tokens,
+                    capacity_tokens,
+                } => {
+                    let extra = format!("Retry-After: {retry_after_secs}\r\n");
+                    let payload = format!(
+                        "{{\"error\":{{\"message\":\"SALT fail-fast session admission limit reached (active_sessions={active_sessions}, used_budget_tokens={used_budget_tokens}, capacity_tokens={capacity_tokens})\",\"type\":\"rate_limit_error\",\"retry_after\":{retry_after_secs}}}}}"
+                    );
+                    write_json_response_with_extra_headers(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        &extra,
+                        &payload,
+                    );
+                    return;
+                }
+            };
+
             let Some(lease) = leases.try_acquire() else {
-                write_json_response(
+                if salt_reserved_ephemeral > 0 {
+                    salt.release_ephemeral(salt_reserved_ephemeral, prompt_tokens_est);
+                }
+                write_json_response_with_extra_headers(
                     &mut stream,
                     "429 Too Many Requests",
+                    "Retry-After: 1\r\n",
                     "{\"error\":{\"message\":\"all 64 Blackwell serving slots are busy\"}}",
                 );
                 return;
@@ -414,6 +490,14 @@ fn handle_http_connection(
                     )
                 };
                 write_json_response(&mut stream, "200 OK", &resp);
+                if let Some(sid) = session_id.as_deref() {
+                    salt.record_turn_kv(sid, out.usage.total_tokens);
+                } else if salt_reserved_ephemeral > 0 {
+                    salt.release_ephemeral(salt_reserved_ephemeral, out.usage.total_tokens);
+                }
+            }
+            if req.stream && salt_reserved_ephemeral > 0 {
+                salt.release_ephemeral(salt_reserved_ephemeral, prompt_tokens_est);
             }
         }
         ("GET", "/v1/vram") => {
@@ -463,11 +547,12 @@ fn handle_http_connection(
     }
 }
 
-/// Bind and run the OpenAI-compatible HTTP/SSE server with a custom `ServingBackend` until `shutdown` is set.
-pub fn serve_openai_http_with_listener_and_backend(
+/// Bind and run the OpenAI-compatible HTTP/SSE server with custom backend and SALT admission controller.
+pub fn serve_openai_http_with_listener_backend_and_admission(
     listener: TcpListener,
     default_model: String,
     backend: Arc<dyn ServingBackend>,
+    salt: Arc<SaltAdmissionController>,
     shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let leases = Arc::new(SlotLeaseManager::new());
@@ -494,6 +579,7 @@ pub fn serve_openai_http_with_listener_and_backend(
             }
             let leases_ref = Arc::clone(&leases);
             let vram_ref = Arc::clone(&vram_ctrl);
+            let salt_ref = Arc::clone(&salt);
             let model_ref = default_model.clone();
             let backend_ref = Arc::clone(&backend);
             thread::spawn(move || {
@@ -501,6 +587,7 @@ pub fn serve_openai_http_with_listener_and_backend(
                     stream,
                     &leases_ref,
                     &vram_ref,
+                    &salt_ref,
                     &model_ref,
                     backend_ref.as_ref(),
                 );
@@ -508,6 +595,23 @@ pub fn serve_openai_http_with_listener_and_backend(
         }
     }
     Ok(())
+}
+
+/// Bind and run the OpenAI-compatible HTTP/SSE server with a custom `ServingBackend` until `shutdown` is set.
+pub fn serve_openai_http_with_listener_and_backend(
+    listener: TcpListener,
+    default_model: String,
+    backend: Arc<dyn ServingBackend>,
+    shutdown: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let salt = Arc::new(SaltAdmissionController::new(AdmissionPolicy::Off, 65_536));
+    serve_openai_http_with_listener_backend_and_admission(
+        listener,
+        default_model,
+        backend,
+        salt,
+        shutdown,
+    )
 }
 
 /// Bind and run the OpenAI-compatible HTTP/SSE server until `shutdown` is set.
@@ -524,27 +628,52 @@ pub fn serve_openai_http_with_listener(
     )
 }
 
-pub fn serve_openai_http_with_backend(
+pub fn serve_openai_http_with_backend_and_admission(
     host: &str,
     port: u16,
     default_model: &str,
     backend: Arc<dyn ServingBackend>,
+    policy: AdmissionPolicy,
+    capacity_tokens: usize,
 ) -> std::io::Result<()> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)?;
+    let salt = Arc::new(SaltAdmissionController::new(policy, capacity_tokens));
     println!("=== LeanSonic OpenAI-Compatible Server Listening on http://{addr} ===");
     println!("  Default Model      : {default_model}");
     println!("  Execution Backend  : {}", backend.backend_label());
     println!(
         "  Max Concurrent Slots: {SERVE_MAX_HTTP_STREAMS} (Lean 4 DisjointSlotStateBands verified)"
     );
+    println!(
+        "  Admission Policy   : {} (capacity={} tokens)",
+        policy.as_str(),
+        capacity_tokens
+    );
     println!("  Prefill Chunk Size : {PREFILL_CHUNK_TOKENS} tokens (0-ULP -p == serve parity)");
-    println!("  Endpoints          : GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/completions");
-    serve_openai_http_with_listener_and_backend(
+    println!("  Endpoints          : GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/completions | POST /v1/sessions/complete");
+    serve_openai_http_with_listener_backend_and_admission(
         listener,
         default_model.to_string(),
         backend,
+        salt,
         Arc::new(AtomicBool::new(false)),
+    )
+}
+
+pub fn serve_openai_http_with_backend(
+    host: &str,
+    port: u16,
+    default_model: &str,
+    backend: Arc<dyn ServingBackend>,
+) -> std::io::Result<()> {
+    serve_openai_http_with_backend_and_admission(
+        host,
+        port,
+        default_model,
+        backend,
+        AdmissionPolicy::Off,
+        65_536,
     )
 }
 
@@ -556,4 +685,88 @@ pub fn serve_openai_http(host: &str, port: u16, default_model: &str) -> std::io:
 /// privileged `POST /v1/vram` control routes. Trusts only TCP `peer_addr().ip().is_loopback()`.
 pub(crate) fn authorize_admin_vram_peer(peer_ip: Option<std::net::IpAddr>, has_auth: bool) -> bool {
     peer_ip.is_some_and(|ip| ip.is_loopback()) || has_auth
+}
+
+#[cfg(test)]
+mod salt_http_tests {
+    use super::*;
+
+    fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).expect("connect test server");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn http_salt_fail_fast_429_retry_after_and_admitted_session_continuity() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        // Capacity = 20 tokens; Life Table prior = 20/16 = 1 token;
+        // each prompt tokenizes to 10 tokens -> max 2 concurrent sessions fit.
+        let salt = Arc::new(SaltAdmissionController::new(AdmissionPolicy::Salt, 20));
+        let salt_srv = Arc::clone(&salt);
+        let sh_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_openai_http_with_listener_backend_and_admission(
+                listener,
+                "inkling-2-mini".to_string(),
+                Arc::new(SyntheticServingBackend),
+                salt_srv,
+                sh_srv,
+            );
+        });
+
+        let body = "{\"model\":\"inkling-2-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"one two three four five six seven eight\"}],\"max_tokens\":4,\"stream\":false}";
+        let mk_post = |sid: &str| {
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Session-Id: {sid}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+
+        // Sessions s1 and s2 are admitted (8 + 8 = 16 <= 16).
+        let r1 = send_http(addr, &mk_post("s1"));
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "s1 failed: {r1}");
+        let r2 = send_http(addr, &mk_post("s2"));
+        assert!(r2.starts_with("HTTP/1.1 200 OK"), "s2 failed: {r2}");
+
+        // Session s3 MUST fail fast with HTTP 429 + Retry-After header.
+        let r3 = send_http(addr, &mk_post("s3"));
+        assert!(
+            r3.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "s3 should be 429: {r3}"
+        );
+        assert!(
+            r3.contains("Retry-After: "),
+            "429 must include Retry-After header: {r3}"
+        );
+
+        // Already-admitted s1 follow-up turn MUST still succeed with 200 OK!
+        let r1_t2 = send_http(addr, &mk_post("s1"));
+        assert!(
+            r1_t2.starts_with("HTTP/1.1 200 OK"),
+            "s1 follow-up must not be rejected: {r1_t2}"
+        );
+
+        // Complete s2 -> budget freed -> s3 now admitted with 200 OK!
+        let comp = "POST /v1/sessions/complete HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Session-Id: s2\r\nContent-Length: 0\r\n\r\n";
+        let rc = send_http(addr, comp);
+        assert!(rc.starts_with("HTTP/1.1 200 OK"), "complete failed: {rc}");
+
+        let r3_retry = send_http(addr, &mk_post("s3"));
+        assert!(
+            r3_retry.starts_with("HTTP/1.1 200 OK"),
+            "s3 retry after s2 completion failed: {r3_retry}"
+        );
+
+        // Clean shutdown.
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
 }

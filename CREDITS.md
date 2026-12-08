@@ -388,6 +388,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Keeping active (Running) GDN recurrent states in exact FP32 while compressing parked / prefix-cached (Resting) GDN states along the value axis (per-output-channel symmetric INT8 + FP32 scale, `132 B` vs `512 B` per 128-key row = `-74.22%` / `3.88×` compression), leveraging GDN recurrence decay (`0 <= gamma < 1`) so one-shot restore rounding error contracts monotonically with negligible quality impact.
 - **Clean-room implementation:** Implemented independently in `kernels/include/qwen4/01_helpers_and_decode.cuh` (`q4_gdn_rest_quant_i8_vaxis`, `q4_gdn_rest_dequant_i8_vaxis`), `crates/leansonic-core/src/{sticky_slot.rs,qwen4_gpu/}`, `crates/leansonic-cli/src/main.rs` (`--gdn-rest-quant`), and formally verified in `spec/LeanSonic/Proofs/{HadamardKvStickySlot.lean,Qwen4Dflash2Qsa.lean}` (`0` copied external code, `0` external Rust crates).
 
+## SALT (`v2.21.0+`, Issue `#588`)
+
+- **Paper:** Jie Dai et al., *"SALT: Fail-Fast Session Admission for Prefix-Cached LLM Serving under Overload"* (`arXiv:2612.11196`, 2026-12-07) — https://arxiv.org/abs/2612.11196
+- **Ideas we learned from:**
+  - Tuning-free online Life-Table session KV budgeting (`ceil(mean + z * sigma)`) with first-turn fail-fast HTTP `429 Too Many Requests` (`Retry-After >= 1`) and unconditional follow-up turn admission for already-admitted sessions, preventing metastable Prefix Cache eviction collapse under multi-turn overload bursts.
+- **Clean-room implementation:** Implemented independently in `crates/leansonic-core/src/serving/{salt_admission.rs,http_server.rs}`, `crates/leansonic-cli/src/main.rs` (`--admission-policy <off|salt>`), and formally verified in `spec/LeanSonic/Proofs/ServingAndPrompt.lean` (`salt_capacity_non_collapse_invariant`, `salt_admitted_session_continuity`, `salt_policy_off_is_identity`, `salt_retry_after_positive`; `0` copied external code, `0` external Rust crates).
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

@@ -43,9 +43,8 @@ use leansonic_core::qwen_bpe::{
     QWEN_TOK_THINK_CLOSE, QWEN_TOK_THINK_OPEN,
 };
 use leansonic_core::serving::{
-    execute_generation_on_slot, json_escape, run_single_prompt, serve_openai_http,
-    serve_openai_http_with_backend, FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage,
-    ServingBackend,
+    execute_generation_on_slot, json_escape, run_single_prompt, FinishReason, GenerationOutput,
+    GenerationRequest, OpenAiUsage, ServingBackend,
 };
 use leansonic_core::tiktoken::{
     TiktokenBpe, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_ENDOFTEXT, TOK_END_MESSAGE,
@@ -2476,6 +2475,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut prompt_park_gib: Option<usize> = None;
     let mut drafter_path: Option<String> = None;
     let mut script_filter = leansonic_core::serving::ScriptFilterMode::Off;
+    let mut admission_policy = leansonic_core::serving::AdmissionPolicy::Off;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -2563,6 +2563,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --script-filter")?;
                 script_filter = leansonic_core::serving::ScriptFilterMode::parse(raw)?;
+            }
+            "--admission-policy" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --admission-policy")?;
+                admission_policy = leansonic_core::serving::AdmissionPolicy::parse(raw)?;
             }
             other => return Err(format!("unrecognized `serve` option `{other}`")),
         }
@@ -2659,8 +2666,16 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 script_filter,
                 ja_allow_bitset,
             });
-            return serve_openai_http_with_backend(&host, port, "qwen4-35b-a3b", backend)
-                .map_err(|e| format!("server I/O error: {e}"));
+            let salt_cap = max_ctx.saturating_mul(16);
+            return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
+                &host,
+                port,
+                "qwen4-35b-a3b",
+                backend,
+                admission_policy,
+                salt_cap,
+            )
+            .map_err(|e| format!("server I/O error: {e}"));
         }
         if is_qwen38_weights_dir(dir, &model) {
             let tok = QwenBpeTokenizer::load_from_file(dir.join("tokenizer.json"))
@@ -2700,8 +2715,16 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 spec_auto,
                 default_effort: effort,
             });
-            return serve_openai_http_with_backend(&host, port, "qwen3.8-flash-next", backend)
-                .map_err(|e| format!("server I/O error: {e}"));
+            let salt_cap = max_ctx.saturating_mul(16);
+            return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
+                &host,
+                port,
+                "qwen3.8-flash-next",
+                backend,
+                admission_policy,
+                salt_cap,
+            )
+            .map_err(|e| format!("server I/O error: {e}"));
         }
 
         if spec_auto {
@@ -2744,8 +2767,16 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             maybe_attach_memt_from_env(&mut gpu)?;
             let backend: Arc<dyn ServingBackend> =
                 serve_batch::InklingBatchServingBackend::start(gpu, tok, effort, spec_k);
-            return serve_openai_http_with_backend(&host, port, "inkling-2-mini", backend)
-                .map_err(|e| format!("server I/O error: {e}"));
+            let salt_cap = max_ctx.saturating_mul(n_seqs.max(16));
+            return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
+                &host,
+                port,
+                "inkling-2-mini",
+                backend,
+                admission_policy,
+                salt_cap,
+            )
+            .map_err(|e| format!("server I/O error: {e}"));
         }
         let mut gpu = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, spec_k)?;
         maybe_attach_memt_from_env(&mut gpu)?;
@@ -2757,11 +2788,27 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             spec_k,
             default_effort: effort,
         });
-        return serve_openai_http_with_backend(&host, port, "inkling-2-mini", backend)
-            .map_err(|e| format!("server I/O error: {e}"));
+        let salt_cap = max_ctx.saturating_mul(16);
+        return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
+            &host,
+            port,
+            "inkling-2-mini",
+            backend,
+            admission_policy,
+            salt_cap,
+        )
+        .map_err(|e| format!("server I/O error: {e}"));
     }
 
-    serve_openai_http(&host, port, &model).map_err(|e| format!("server I/O error: {e}"))
+    leansonic_core::serving::serve_openai_http_with_backend_and_admission(
+        &host,
+        port,
+        &model,
+        Arc::new(leansonic_core::serving::SyntheticServingBackend),
+        admission_policy,
+        65_536,
+    )
+    .map_err(|e| format!("server I/O error: {e}"))
 }
 
 fn maybe_attach_memt_from_env(gpu: &mut Inkling2GpuEngine) -> Result<(), String> {

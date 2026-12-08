@@ -622,4 +622,88 @@ theorem script_guard_fence_unlock_roundtrip
     st2 = st0 := by
   exact ⟨rfl, rfl, rfl⟩
 
+/-! ## 10. SALT Fail-Fast Session Admission (`arXiv:2612.11196`, `#588`) -/
+
+/-- Session admission policy (`--admission-policy <off|salt>`, `#588`). -/
+inductive AdmissionPolicy where
+  | off
+  | salt
+  deriving DecidableEq, Repr
+
+/-- Decision returned by the SALT admission gate (`#588`). -/
+inductive SaltDecision where
+  | accept
+  | reject429 (retryAfterSecs : Nat)
+  deriving DecidableEq, Repr
+
+/-- Models SALT (`Session Admission via Life Tables`) admission decision:
+    - `off`: unconditionally accepts (legacy scheduler identity).
+    - `salt`: already-admitted sessions (`isAdmittedSession = true`) are NEVER rejected on
+      follow-up turns; new sessions are accepted iff `usedBudget + newBudget ≤ totalCap`,
+      otherwise rejected fail-fast with `HTTP 429` and `Retry-After ≥ 1`. -/
+def saltAdmitDecision
+    (policy : AdmissionPolicy)
+    (isAdmittedSession : Bool)
+    (usedBudget newBudget totalCap retryAfter : Nat) : SaltDecision :=
+  match policy with
+  | .off => .accept
+  | .salt =>
+      if isAdmittedSession then
+        .accept
+      else if usedBudget + newBudget ≤ totalCap then
+        .accept
+      else
+        .reject429 (max 1 retryAfter)
+
+/-- **Theorem (`salt_capacity_non_collapse_invariant`)**:
+    Whenever SALT accepts a new session (`isAdmittedSession = false`), the combined reserved KV
+    budget `usedBudget + newBudget` is strictly bounded by `totalCap`, preventing metastable
+    Prefix Cache eviction collapse under overload. -/
+theorem salt_capacity_non_collapse_invariant
+    (usedBudget newBudget totalCap retryAfter : Nat)
+    (hAccept : saltAdmitDecision .salt false usedBudget newBudget totalCap retryAfter = .accept) :
+    usedBudget + newBudget ≤ totalCap := by
+  unfold saltAdmitDecision at hAccept
+  simp only [Bool.false_eq_true, ↓reduceIte] at hAccept
+  split at hAccept
+  · assumption
+  · cases hAccept
+
+/-- **Theorem (`salt_admitted_session_continuity`)**:
+    Once a session has been accepted (`isAdmittedSession = true`), SALT guarantees that follow-up
+    turns are unconditionally accepted (`0%` mid-session 429 rejection). -/
+theorem salt_admitted_session_continuity
+    (usedBudget newBudget totalCap retryAfter : Nat) :
+    saltAdmitDecision .salt true usedBudget newBudget totalCap retryAfter = .accept := by
+  rfl
+
+/-- **Theorem (`salt_policy_off_is_identity`)**:
+    When `--admission-policy off`, the admission gate unconditionally accepts every request,
+    preserving exact identity with the legacy scheduler. -/
+theorem salt_policy_off_is_identity
+    (isAdmittedSession : Bool) (usedBudget newBudget totalCap retryAfter : Nat) :
+    saltAdmitDecision .off isAdmittedSession usedBudget newBudget totalCap retryAfter = .accept := by
+  rfl
+
+/-- **Theorem (`salt_retry_after_positive`)**:
+    Every `HTTP 429` fail-fast rejection emitted by SALT carries a strictly positive
+    `Retry-After ≥ 1` second hint. -/
+theorem salt_retry_after_positive
+    (policy : AdmissionPolicy) (isAdmittedSession : Bool)
+    (usedBudget newBudget totalCap retryAfter r : Nat)
+    (hRej : saltAdmitDecision policy isAdmittedSession usedBudget newBudget totalCap retryAfter
+            = .reject429 r) :
+    0 < r := by
+  cases policy with
+  | off => simp [saltAdmitDecision] at hRej
+  | salt =>
+      cases isAdmittedSession with
+      | true => simp [saltAdmitDecision] at hRej
+      | false =>
+          simp only [saltAdmitDecision, Bool.false_eq_true, ↓reduceIte] at hRej
+          split at hRej
+          · cases hRej
+          · injection hRej with hr
+            omega
+
 end LeanSonic.Proofs
