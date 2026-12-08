@@ -471,4 +471,38 @@ def q4V2180StateTierKernels : List KernelResourceSpec := [
 theorem q4_v2180_statetier_kernels_sm120_valid :
     q4V2180StateTierKernels.all checkSm120Kernel = true := by decide
 
+/-! ### Phase 16 (`v2.21.0+` / Issue `#587`): Sieve Adaptive Late Materialization (`arXiv:2612.11674`) -/
+
+/-- GPU-side adaptive Sieve union-vs-in-place dispatcher (`#587`):
+    activates Late Materialization iff the unique union block count `unionCnt` is non-empty,
+    fits strictly within the fixed-size scratch capacity `scratchCap`, and selectivity
+    `ρ = unionCnt / totalBlocks < 0.45` (`unionCnt * 100 < totalBlocks * 45`). -/
+def sieveAdaptiveActive (unionCnt totalBlocks scratchCap : Nat) : Bool :=
+  (0 < unionCnt) && (unionCnt ≤ scratchCap) && (unionCnt * 100 < totalBlocks * 45)
+
+/-- **Theorem (`sieve_adaptive_dispatch_bounds_safe`)**:
+    Whenever `sieveAdaptiveActive` enables Late Materialization, every compacted union slot
+    `slot < unionCnt` is strictly in-bounds of the fixed-size scratch buffer (`slot < scratchCap`),
+    guaranteeing zero OOB and safe fallback whenever `unionCnt > scratchCap` or `ρ ≥ 0.45`. -/
+theorem sieve_adaptive_dispatch_bounds_safe
+    (unionCnt totalBlocks scratchCap slot : Nat)
+    (hAct : sieveAdaptiveActive unionCnt totalBlocks scratchCap = true)
+    (hSlot : slot < unionCnt) :
+    slot < scratchCap ∧ unionCnt * 100 < totalBlocks * 45 := by
+  unfold sieveAdaptiveActive at hAct
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hAct
+  rcases hAct with ⟨⟨_, hCap⟩, hSel⟩
+  exact ⟨Nat.lt_of_lt_of_le hSlot hCap, hSel⟩
+
+/-- **Theorem (`sieve_union_materialization_eq_full`)**:
+    For any KV dequantization function `dequant : Nat → α`, any query selection block `b` in the
+    union with compacted index `slotOf b` and inverse `unionList (slotOf b) = b`, reading the
+    compacted union buffer `fun s => dequant (unionList s)` at `slotOf b` yields the exact same
+    element as full-context eager materialization `dequant b` (`0-ULP` bitwise identity). -/
+theorem sieve_union_materialization_eq_full
+    {α : Type} (dequant : Nat → α) (slotOf unionList : Nat → Nat) (b : Nat)
+    (hInv : unionList (slotOf b) = b) :
+    (fun s => dequant (unionList s)) (slotOf b) = dequant b := by
+  simp [hInv]
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

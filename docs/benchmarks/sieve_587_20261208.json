@@ -1,0 +1,86 @@
+{
+  "issue": 587,
+  "date": "2026-12-08",
+  "hardware": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B-NVFP4-PresetB-Q6Q8",
+  "kv_mode": "nvfp4",
+  "verdict": "REVERTED_IN_PLACE_DOMINATES",
+  "attribution": {
+    "paper": "arXiv:2612.11674",
+    "title": "Sieve: Adaptive Late Materialization of FP8 KV for Sparse-Attention Prefill",
+    "clean_room": true
+  },
+  "sass_audit": {
+    "sm_120a_pass": true,
+    "sm_121a_pass": true,
+    "call_rel_noinc": 0,
+    "ldgsts_odd_ur": 0,
+    "stack_bytes": 0,
+    "extra_smem_bytes": 0
+  },
+  "sanitizer": {
+    "tool": "compute-sanitizer --tool memcheck --padding 65536 --error-exitcode 77",
+    "workload": "--kv nvfp4 synth:16384",
+    "errors": 0
+  },
+  "canary_128k_nvfp4": {
+    "passed": 2,
+    "total": 2,
+    "vram_gib": 23.18
+  },
+  "abba_n5": {
+    "cold_16k": {
+      "n_tok": 16384,
+      "a_ms": [709.32, 711.67, 712.45, 714.52, 711.58],
+      "b_ms": [710.89, 711.61, 713.76, 714.67, 710.24],
+      "med_a_ms": 711.67,
+      "med_b_ms": 711.61,
+      "med_a_tps": 23022.0,
+      "med_b_tps": 23023.8,
+      "delta_pct": 0.01,
+      "wins": "2/5",
+      "parity_0ulp": true,
+      "prefill_logits_sha256": "08615e64582556c868564f077f150ad6ee90c3cd4e4666656ac80025c4f0bf3f"
+    },
+    "append_72k_plus_512": {
+      "n_tok": 74240,
+      "a_ms": [3481.86, 3512.6, 3514.44, 3525.36, 3524.34],
+      "b_ms": [3498.86, 3509.36, 3524.36, 3525.41, 3529.98],
+      "med_a_ms": 3514.44,
+      "med_b_ms": 3524.36,
+      "med_a_tps": 21124.3,
+      "med_b_tps": 21064.8,
+      "delta_pct": -0.28,
+      "wins": "1/5",
+      "parity_0ulp": true,
+      "prefill_logits_sha256": "7332b346fe045dbb2260ebdf1ce688577be1a540efcd3d62636f1da77d37b37b"
+    },
+    "append_72k_plus_2k": {
+      "n_tok": 75776,
+      "a_ms": [3602.65, 3605.15, 3606.25, 3605.61, 3607.79],
+      "b_ms": [3610.33, 3609.32, 3610.06, 3609.2, 3610.14],
+      "med_a_ms": 3605.61,
+      "med_b_ms": 3610.06,
+      "med_a_tps": 21016.1,
+      "med_b_tps": 20990.2,
+      "delta_pct": -0.12,
+      "wins": "0/5",
+      "parity_0ulp": true,
+      "prefill_logits_sha256": "3fd3734659c9325ee1d309cdff7e7e702492000cd4759d3caa8debe3f70996cb"
+    },
+    "append_126k_plus_2k": {
+      "n_tok": 131072,
+      "a_ms": [6540.89, 6568.93, 6563.24, 6568.37, 6574.5],
+      "b_ms": [6570.61, 6577.26, 6583.91, 6587.61, 6589.55],
+      "med_a_ms": 6568.37,
+      "med_b_ms": 6583.91,
+      "med_a_tps": 19955.0,
+      "med_b_tps": 19907.9,
+      "delta_pct": -0.24,
+      "wins": "0/5",
+      "parity_0ulp": true,
+      "prefill_logits_sha256": "3daf6139a42b1d08d8766e745a2cc1bb051d9eaa1e3cc5980cbcc254f1516e25"
+    }
+  }
+}
