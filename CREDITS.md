@@ -57,6 +57,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `24ce802860`, MIT License — Issue `#585`): clean-room conceptual inspiration for `--script-filter`
     (`ScriptGuard`) precomputed vocabulary bitset masking with automatic unlock inside fenced/inline
     code spans; zero external code copied.
+  - RTX PRO 5000 `16K`/`64K` Cold Prefill hotspot audit & `GROUP_M = 8` + `STG.128` BF16 epilogue
+    (`MIT License` — Issue `#591`): clean-room evaluation of `STG.128` vectorized BF16 epilogue and
+    `GROUP_M = 8` L2-strip swizzling in `q4_pf_fp8_streamk_gemm` (`+0.15%` `16K` / `+0.20%` `64K`,
+    `4/5` ABBA, `0-ULP`); zero external code copied.
 
 ## Strata
 

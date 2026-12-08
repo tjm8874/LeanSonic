@@ -156,10 +156,10 @@ __device__ __forceinline__ void q4_pf_streamk_gemm_impl(
     for (int job = static_cast<int>(blockIdx.x); job < total_jobs; job += static_cast<int>(gridDim.x)) {
         const int sk = job / mn_tiles;
         const int mn_id = job - sk * mn_tiles;
-        const int group_size = 4 * num_n_tiles;
+        const int group_size = 8 * num_n_tiles;
         const int group_id = mn_id / group_size;
-        const int first_m = group_id * 4;
-        const int group_m = (num_m_tiles - first_m < 4) ? (num_m_tiles - first_m) : 4;
+        const int first_m = group_id * 8;
+        const int group_m = (num_m_tiles - first_m < 8) ? (num_m_tiles - first_m) : 8;
         const int in_group = mn_id - group_id * group_size;
         const int tile_m = first_m + (in_group % group_m);
         const int tile_n = in_group / group_m;
@@ -433,15 +433,22 @@ __device__ __forceinline__ void q4_pf_streamk_gemm_impl(
                 }
             } else {
                 uint16_t* y_bf16 = reinterpret_cast<uint16_t*>(y_dst);
+                const int r_sub = lane >> 4;
+                const int c8 = lane & 15;
                 #pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    const int r_loc = s * 16 + warp;
+                for (int s = 0; s < 2; ++s) {
+                    const int r_loc = s * 32 + warp * 2 + r_sub;
                     const int gm = bm + m_half + r_loc;
                     if (gm < M) {
-                        const float4 yv = reinterpret_cast<const float4*>(u.s_ep[r_loc])[lane];
-                        reinterpret_cast<uint2*>(
-                            y_bf16 + static_cast<size_t>(gm) * static_cast<size_t>(n_stride) + col_off)[lane] =
-                            make_uint2(q4_pack_bf16x2(yv.x, yv.y), q4_pack_bf16x2(yv.z, yv.w));
+                        const float4 yv0 = reinterpret_cast<const float4*>(u.s_ep[r_loc])[c8 * 2 + 0];
+                        const float4 yv1 = reinterpret_cast<const float4*>(u.s_ep[r_loc])[c8 * 2 + 1];
+                        reinterpret_cast<uint4*>(
+                            y_bf16 + static_cast<size_t>(gm) * static_cast<size_t>(n_stride) + col_off)[c8] =
+                            make_uint4(
+                                q4_pack_bf16x2(yv0.x, yv0.y),
+                                q4_pack_bf16x2(yv0.z, yv0.w),
+                                q4_pack_bf16x2(yv1.x, yv1.y),
+                                q4_pack_bf16x2(yv1.z, yv1.w));
                     }
                 }
             }

@@ -1,0 +1,64 @@
+{
+  "issue": 591,
+  "date": "2026-12-08",
+  "hardware": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "power_limit_w": 300,
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B-NVFP4-PresetB-Q6Q8",
+  "attribution": {
+    "project": "jesdga95/basalt",
+    "license": "MIT",
+    "clean_room": true
+  },
+  "kept_optimization": {
+    "trial": "T3C",
+    "description": "q4_pf_fp8_streamk_gemm GROUP_M=8 L2-strip swizzle + 16-byte uint4 (STG.128) BF16 epilogue",
+    "sass_audit": {
+      "sm_120a_pass": true,
+      "sm_121a_pass": true,
+      "reg": 128,
+      "stack": 0,
+      "shared": 52224,
+      "ldgsts_odd_ur": 0
+    },
+    "sanitizer": {
+      "tool": "compute-sanitizer --tool memcheck --padding 65536 --error-exitcode 77",
+      "errors": 0
+    },
+    "abba_n5": {
+      "16K_INT8": {
+        "a_ms": [696.63, 696.55, 698.5, 695.24, 696.11],
+        "b_ms": [696.02, 697.01, 692.72, 693.59, 695.52],
+        "med_a_ms": 696.55,
+        "med_b_ms": 695.52,
+        "med_a_tps": 23521.8,
+        "med_b_tps": 23556.3,
+        "delta_pct": 0.15,
+        "wins": "4/5",
+        "parity_0ulp": true
+      },
+      "64K_INT8": {
+        "a_ms": [2973.32, 2993.47, 2997.97, 3002.06, 3001.58],
+        "b_ms": [2975.26, 2981.69, 2991.99, 2993.3, 2997.38],
+        "med_a_ms": 2997.97,
+        "med_b_ms": 2991.99,
+        "med_a_tps": 21860.1,
+        "med_b_tps": 21903.8,
+        "delta_pct": 0.2,
+        "wins": "4/5",
+        "parity_0ulp": true
+      }
+    },
+    "gate5_multifeature_0ulp": {
+      "16K_FP16": true,
+      "16K_NVFP4": true,
+      "dflash2_struct": true
+    }
+  },
+  "reverted_trials": [
+    {"trial": "T3A", "description": "FP8 StreamK BM=64 BN=128 2-CTA/SM 2-stage", "16K_INT8_delta_pct": -1.61, "wins": "0/5", "parity_0ulp": true},
+    {"trial": "T3B", "description": "FP8 StreamK single-buffered a_reg/b_reg + STG.128", "16K_INT8_delta_pct": -0.55, "wins": "0/5", "parity_0ulp": true},
+    {"trial": "T4A", "description": "QSA 4Q/CTA 2q_pdl on INT8 Sparse", "16K_INT8_delta_pct": -8.05, "64K_INT8_delta_pct": -11.33, "wins": "0/5", "parity_0ulp": false},
+    {"trial": "T4B", "description": "QSA Norm+RoPE+KV Write 1-warp/head float4 + zero-SMEM RoPE", "16K_INT8_delta_pct": -0.06, "wins": "2/5", "parity_0ulp": false}
+  ]
+}
