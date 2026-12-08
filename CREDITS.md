@@ -395,6 +395,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Tuning-free online Life-Table session KV budgeting (`ceil(mean + z * sigma)`) with first-turn fail-fast HTTP `429 Too Many Requests` (`Retry-After >= 1`) and unconditional follow-up turn admission for already-admitted sessions, preventing metastable Prefix Cache eviction collapse under multi-turn overload bursts.
 - **Clean-room implementation:** Implemented independently in `crates/leansonic-core/src/serving/{salt_admission.rs,http_server.rs}`, `crates/leansonic-cli/src/main.rs` (`--admission-policy <off|salt>`), and formally verified in `spec/LeanSonic/Proofs/ServingAndPrompt.lean` (`salt_capacity_non_collapse_invariant`, `salt_admitted_session_continuity`, `salt_policy_off_is_identity`, `salt_retry_after_positive`; `0` copied external code, `0` external Rust crates).
 
+## Sieve (`v2.21.0+`, Issue `#587` — Evaluated & Reverted vs In-Place NVFP4)
+
+- **Paper:** Siran Liu et al., *"Sieve: Adaptive Late Materialization of FP8 KV for Sparse-Attention Prefill"* (`arXiv:2612.11674`, 2026-12-07) — https://arxiv.org/abs/2612.11674
+- **Ideas evaluated:**
+  - GPU-side adaptive Union-of-Selections Late Materialization (`ρ < 0.45`, fixed-size scratch bounds, `0-ULP` union equivalence) for sparse-attention Append Prefill. Clean-room prototype achieved `100% 0-ULP` parity, `STACK: 0`, and `memcheck 0 errors`, but strict `N = 5` ABBA on `RTX PRO 5000 72 GB` showed `-0.12%` to `-0.28%` vs LeanSonic's existing in-place hardware `cvt.rn.f16x2.e2m1x2` (`q4_pf_qsa_flash_attn_2q_sparse`) because the `~9 MiB` NVFP4 union working set already fits in Blackwell's `96 MiB` L2 cache; runtime dispatch was reverted per Gate 4 Keep-or-Revert while retaining the Lean 4 formal proofs in `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean` and benchmark receipt in `docs/benchmarks/sieve_587_20261208.{md,json}`.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
