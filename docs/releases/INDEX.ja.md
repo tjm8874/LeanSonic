@@ -1,11 +1,12 @@
-# LeanSonic 全リリース履歴索引（`v0.1.0` 〜 `v2.19.1`）
+# LeanSonic 全リリース履歴索引（`v0.1.0` 〜 `v2.19.2`）
 
 **[English Index](./INDEX.md)** | [日本語索引](./INDEX.ja.md) | [`README.ja.md` へ戻る](../../README.ja.md)
 
-`LeanSonic` の全リリース（`v0.1.0`〜`v2.19.1`）のエンジニアリング報告・Lean 4 形式検証・NVIDIA Blackwell（`sm_120a` / `sm_121a`）実機検証レシート一覧です（**最新降順**）。
+`LeanSonic` の全リリース（`v0.1.0`〜`v2.19.2`）のエンジニアリング報告・Lean 4 形式検証・NVIDIA Blackwell（`sm_120a` / `sm_121a`）実機検証レシート一覧です（**最新降順**）。
 
 | リリース | 日時 (UTC) | 一行サマリー | レポート / ノート |
 | :--- | :---: | :--- | :---: |
+| **`v2.19.2`** | `2026-12-07` | **StateTier INT8 × `--kv nvfp4` 3 アーム品質監査 ＆ フェイルセーフ既定化（`#570`）**: `16K` 3 アーム＋`1/4/16` 回反復 Park→Restore 計測で `--kv nvfp4` 併用時の `ΔKLD = 0.0825`（非発散だが `<= 0.002` 超過）を特定し、`--kv nvfp4` 時の待機 GDN 既定を安全側 `ExactFp32`（`0-ULP`・`ΔKLD = 0.0`・`60 MiB/slot`、`--gdn-rest-quant int8` で明示オプトイン可）へ変更、`surprise_audit_566_20261207.json` を `.md` と 1 対 1 同期し `tools/check_hygiene.py` に JSON レシート整合検査を追加 | [JA](./v2.19.2_report.ja.md) / [EN](./v2.19.2_report.md) |
 | **`v2.19.1`** | `2026-12-07` | **27 リリース一斉レッドチーム抜き打ち監査（`v2.6.0`〜`v2.19.0`, `#566`）**: 全 3 モデル（`Qwen4`・`Qwen3.8`・`Inkling-2`）3 本柱監査 — 215K（`219,801` tok）4-Needle `4/4 HIT`（29.36 秒、`--kv nvfp4`）、JSON/Tool-Call `15/15`、`<think>` リーク `0`、`C=8 DFlash2 + --curvek` `8/8` `0-ULP`、`FLIST 3bpw 16 GB + --engram-ssd` `64K` 通過、全コンボ `memcheck --padding 65536` `0 errors`、3 モデル Cross-SKU `16 GB Spilled == 72 GB Resident` `0-ULP` 完全一致、根本バグ 4 件修正（`--kv` グローバル化・`Qwen3.8 --engram-ssd` DirectIo ブリッジ・`LEANSONIC_EXACT_CROSS_SKU_PARITY=1`・`statetier-bench --abba`） | [JA](./v2.19.1_report.ja.md) / [EN](./v2.19.1_report.md) |
 | **`v2.19.0`** | `2026-12-07` | **16 GB Blackwell 実用上限評価 — BasinKV × NVFP4 QSA（`#562`）＆ Engram NVMe SSD `O_DIRECT`（`#563`）**: 変換ゼロ `Nvfp4QsaBasinStore`（`5,760 B/tok`・Hot Basin `11.25 MiB/slot`）＋ `--engram-ssd` 4 KiB 整列並列 `pread`・`256 MiB` CLOCK キャッシュで RAM `20.3〜38.1 GiB` 解放（Decode `-0.3%` / 32.7K Prefill `-4.3%`・`0-ULP`・`memcheck 0 errors`）；実機 **`RTX 5070 Ti 16 GB`** で `60.3 tok/s` (`2K`/`16K`)・`56.7 tok/s` (`64K`)・`148.6` (`C=4`)・`219.5 tok/s` (`C=8`) 実測（32 GB RAM で `512K × 4 = 2M`〜128 GB RAM で `1M × 20 = 20M`）＋ `16gb-qwen4` プリセット ＆ 簡体字防止 JSON 同梱（Lean 4 `2,158` 定理 `0 sorry`） | [JA](./v2.19.0_report.ja.md) / [EN](./v2.19.0_report.md) |
 | **`v2.18.1`** | `2026-12-07` | **公式 `Qwen4-35B-A3B` MTP `1207` (`b5e5f103d0`) 検証（`#559`）**: `N=5` 往復 `ABBA` で旧 `1203`・`DFlash 2` と比較 — 5 分野平均 `+7.56%`（`399.7 → 432.5 tok/s`、`+11.8%` `t/w`）、`struct_json +20.84%`（`583.4 tok/s`）、`long_16k +8.91%`（`364.1 tok/s`、`DFlash 2` 比 `+8.2%`）、`0-ULP` 本体重み不変、`memcheck 0 errors` | [JA](./v2.18.1_report.ja.md) / [EN](./v2.18.1_report.md) |

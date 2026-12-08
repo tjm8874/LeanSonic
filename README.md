@@ -2,11 +2,11 @@
 
 LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine for NVIDIA Blackwell GPUs (`sm_120a` / `sm_121a`). It pairs formal hardware proofs with an autonomous optimization pipeline to run next-generation hybrid MoE and looped LLMs — **`Qwen4-35B-A3B`**, **`Inkling-2-Mini`**, and **`Qwen3.8-Flash-Next`** — at bit-exact (`0-ULP`) parity.
 
-[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v2.19.1`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.19.1)** | **[Release Archive (`v0.1.0`–`v2.19.1`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v2.19.2`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.19.2)** | **[Release Archive (`v0.1.0`–`v2.19.2`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
-## Latest Blackwell Benchmarks (`v2.19.1`, `sm_120a`)
+## Latest Blackwell Benchmarks (`v2.19.2`, `sm_120a`)
 
 All numbers below are measured with interleaved `ABBA` rounds, `compute-sanitizer --padding 65536` (`0 errors`), `2,158` Lean 4 theorems (`0 sorry`, `0` custom axioms), and **`0-ULP` greedy parity** (`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`).
 *Glossary:* **NVFP4** = 4-bit Blackwell FP4 weights/KV · **DFlash2** = 5-layer block-diffusion speculative drafter · **MTP** = native 1-layer multi-token prediction head · **Engram SSD** = `O_DIRECT` NVMe offload for N-gram embeddings · **0-ULP** = bit-exact output match vs solo decode.
@@ -24,7 +24,7 @@ All numbers below are measured with interleaved `ABBA` rounds, `compute-sanitize
 
 ### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.19.0`)
 
-With **In-Place NVFP4 QSA KV (`5,760 B/tok`, `-71.9%` vs FP16)**, **BasinKV (`11.25 MiB/slot` VRAM Hot Basin)**, **StateTier INT8 (`-74.22%` parked GDN state)**, and **Engram NVMe SSD `O_DIRECT` (`--engram-ssd`, freeing `20.3–38.1 GiB` RAM at `-0.3%` Decode / `-4.3%` 32.7K Prefill)**:
+With **In-Place NVFP4 QSA KV (`5,760 B/tok`, `-71.9%` vs FP16)**, **BasinKV (`11.25 MiB/slot` VRAM Hot Basin)**, **ExactFp32 Resting GDN default under `--kv nvfp4`** (`0-ULP` restore; opt-in `--gdn-rest-quant int8` for `ΔKLD` contract, [`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md)), and **Engram NVMe SSD `O_DIRECT` (`--engram-ssd`, freeing `20.3–38.1 GiB` RAM at `-0.3%` Decode / `-4.3%` 32.7K Prefill)**:
 
 ![RTX 5070 Ti 16GB Practical Ceiling Infographic](./docs/benchmarks/rtx5070ti_16gb_ceiling_v2190.svg)
 
@@ -150,15 +150,15 @@ leansonic dump-config --config leansonic.json
 
 ## Latest Releases (Top 5)
 
-Full engineering archive (`v0.1.0` – `v2.19.1`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full engineering archive (`v0.1.0` – `v2.19.2`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
-| **`v2.19.1`** | `2026-12-07` | **27-Release Surprise Red-Team Audit (`#566`)**: 215K 4-Needle `4/4 HIT` (`--kv nvfp4`), JSON/Tool `15/15`, `0` `<think>` leaks, Combos 1–3 `memcheck 0 errors`, 3-model Cross-SKU `0-ULP` parity, and 4 root-cause fixes (global `--kv`, `Qwen3.8 --engram-ssd`, `EXACT_CROSS_SKU_PARITY`, `--abba`) | [EN](./docs/releases/v2.19.1_report.md) / [JA](./docs/releases/v2.19.1_report.ja.md) |
-| **`v2.19.0`** | `2026-12-07` | **16 GB Blackwell Practical Ceiling (`#562` + `#563`)**: BasinKV × NVFP4 QSA (`5,760 B/tok`) + `--engram-ssd` NVMe `O_DIRECT` (`-20.3..38.1 GiB` RAM, `-0.3%` Decode, `0-ULP`); real `RTX 5070 Ti 16 GB` (`60.3 tok/s` `16K`, `56.7` `64K`, `219.5 tok/s` `C=8`) + `16gb-qwen4` preset | [EN](./docs/releases/v2.19.0_report.md) / [JA](./docs/releases/v2.19.0_report.ja.md) |
+| **`v2.19.2`** | `2026-12-07` | **StateTier INT8 × `--kv nvfp4` Audit & Fail-Safe Default (`#570`)**: 3-arm + `1/4/16`-cycle audit; `--kv nvfp4` now defaults safely to `ExactFp32` resting GDN (`0-ULP`, `ΔKLD=0.0`), with `--gdn-rest-quant int8` opt-in & JSON receipt parity guard | [EN](./docs/releases/v2.19.2_report.md) / [JA](./docs/releases/v2.19.2_report.ja.md) |
+| **`v2.19.1`** | `2026-12-07` | **27-Release Surprise Red-Team Audit (`#566`)**: 215K 4-Needle `4/4 HIT` (`--kv nvfp4`), JSON/Tool `15/15`, `0` `<think>` leaks, Combos 1–3 `memcheck 0 errors`, 3-model Cross-SKU `0-ULP` parity, and 4 root-cause fixes | [EN](./docs/releases/v2.19.1_report.md) / [JA](./docs/releases/v2.19.1_report.ja.md) |
+| **`v2.19.0`** | `2026-12-07` | **16 GB Blackwell Practical Ceiling (`#562` + `#563`)**: BasinKV × NVFP4 QSA (`5,760 B/tok`) + `--engram-ssd` NVMe `O_DIRECT` (`-20.3..38.1 GiB` RAM, `-0.3%` Decode, `0-ULP`); real `RTX 5070 Ti 16 GB` (`60.3` `16K`, `56.7` `64K`, `219.5 tok/s` `C=8`) | [EN](./docs/releases/v2.19.0_report.md) / [JA](./docs/releases/v2.19.0_report.ja.md) |
 | **`v2.18.1`** | `2026-12-07` | **Upstream `Qwen4` MTP `1207` ABBA (`#559`)**: `+7.56%` 5-domain mean (`struct_json +20.84%`, `long_16k +8.91%`), `0-ULP` invariance, `memcheck 0 errors` | [EN](./docs/releases/v2.18.1_report.md) / [JA](./docs/releases/v2.18.1_report.ja.md) |
 | **`v2.18.0`** | `2026-12-07` | **StateTier (`arXiv:2612.07603`, `#554`)**: Resting value-axis INT8 GDN (`-74.22%` / `3.879×` slots, `0.0478 ms/slot` restore, `20.47×` `16K` turn speedup, `REG:20 STACK:0`) | [EN](./docs/releases/v2.18.0_report.md) / [JA](./docs/releases/v2.18.0_report.ja.md) |
-| **`v2.17.0`** | `2026-12-07` | **In-Place NVFP4 QSA Sparse KV (`#543`)**: `5,760 B/tok` (`-71.9%` vs FP16), `1M` context in `28.57 GiB` VRAM on 32 GB GPU, `128K` Needle `2/2 PASS`, `0-ULP` | [EN](./docs/releases/v2.17.0_report.md) / [JA](./docs/releases/v2.17.0_report.ja.md) |
 
 ---
 

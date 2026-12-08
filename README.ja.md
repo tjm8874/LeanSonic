@@ -2,11 +2,11 @@
 
 LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代ハイブリッド MoE / Looped LLM（**`Qwen4-35B-A3B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**）をビット完全一致（`0-ULP`）のまま高速実行します。
 
-**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v2.19.1`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.19.1)** | **[全リリース履歴索引 (`v0.1.0`〜`v2.19.1`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v2.19.2`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.19.2)** | **[全リリース履歴索引 (`v0.1.0`〜`v2.19.2`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
-## 最新 Blackwell 実測ベンチマーク（`v2.19.1`, `sm_120a`）
+## 最新 Blackwell 実測ベンチマーク（`v2.19.2`, `sm_120a`）
 
 以下はすべて往復 `ABBA` 反復、`compute-sanitizer --padding 65536`（`0 errors`）、`2,158` 本の Lean 4 定理（`0 sorry`・独自公理 `0`）、および **`0-ULP` 貪欲一致**（`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **MTP**＝ネイティブ 1 層複数トークン予測ヘッド · **Engram SSD**＝N-gram 埋め込みの `O_DIRECT` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
@@ -24,7 +24,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.19.0`）
 
-**In-Place NVFP4 QSA KV（`5,760 B/tok`・FP16 比 `-71.9%`）**・**BasinKV（Hot Basin `11.25 MiB/slot`）**・**StateTier INT8（待機 GDN `-74.22%`）**・**Engram NVMe SSD `O_DIRECT`（`--engram-ssd`：RAM `20.3〜38.1 GiB` 解放・Decode `-0.3%` / 32.7K Prefill `-4.3%`）** を統合し、実機 `RTX 5070 Ti 16 GB` 上で実用上限を実測しました：
+**In-Place NVFP4 QSA KV（`5,760 B/tok`・FP16 比 `-71.9%`）**・**BasinKV（Hot Basin `11.25 MiB/slot`）**・**`--kv nvfp4` 時 `ExactFp32` 待機 GDN 既定**（`0-ULP` 復元；`--gdn-rest-quant int8` は `ΔKLD` 契約の明示オプトイン、[`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md)）・**Engram NVMe SSD `O_DIRECT`（`--engram-ssd`：RAM `20.3〜38.1 GiB` 解放・Decode `-0.3%` / 32.7K Prefill `-4.3%`）** を統合し、実機 `RTX 5070 Ti 16 GB` 上で実用上限を実測しました：
 
 ![RTX 5070 Ti 16GB 実用上限評価インフォグラフィック](./docs/benchmarks/rtx5070ti_16gb_ceiling_v2190.svg)
 
@@ -150,15 +150,15 @@ leansonic dump-config --config leansonic.json
 
 ## 最新リリース（直近 5 件）
 
-全リリース履歴（`v0.1.0`〜`v2.19.1`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+全リリース履歴（`v0.1.0`〜`v2.19.2`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
-| **`v2.19.1`** | `2026-12-07` | **27 リリース一斉レッドチーム監査（`#566`）**: 215K 4-Needle `4/4 HIT`（`--kv nvfp4`）、JSON/Tool `15/15`、`<think>` リーク `0`、Combo 1〜3 `memcheck 0 errors`、3 モデル Cross-SKU `0-ULP` 完全一致、根本バグ 4 件修正（`--kv` グローバル化・`Qwen3.8 --engram-ssd`・`EXACT_CROSS_SKU_PARITY`・`--abba`） | [JA](./docs/releases/v2.19.1_report.ja.md) / [EN](./docs/releases/v2.19.1_report.md) |
-| **`v2.19.0`** | `2026-12-07` | **16 GB Blackwell 実用上限評価（`#562` + `#563`）**: BasinKV × NVFP4 QSA（`5,760 B/tok`）＋ `--engram-ssd` NVMe `O_DIRECT`（RAM `-20.3〜38.1 GiB`・Decode `-0.3%`・`0-ULP`）；実機 `RTX 5070 Ti 16 GB`（`16K` `60.3`・`64K` `56.7`・`C=8` `219.5 tok/s`）＋ `16gb-qwen4` プリセット | [JA](./docs/releases/v2.19.0_report.ja.md) / [EN](./docs/releases/v2.19.0_report.md) |
+| **`v2.19.2`** | `2026-12-07` | **StateTier INT8 × `--kv nvfp4` 監査 ＆ 安全既定化（`#570`）**: 3 アーム＋`1/4/16` 回反復監査を実施し、`--kv nvfp4` 時の待機 GDN 既定を `ExactFp32`（`0-ULP`・`ΔKLD=0.0`）へ安全化（`int8` は明示オプトイン）＋ JSON レシート整合ガード追加 | [JA](./docs/releases/v2.19.2_report.ja.md) / [EN](./docs/releases/v2.19.2_report.md) |
+| **`v2.19.1`** | `2026-12-07` | **27 リリース一斉レッドチーム監査（`#566`）**: 215K 4-Needle `4/4 HIT`（`--kv nvfp4`）、JSON/Tool `15/15`、`<think>` リーク `0`、Combo 1〜3 `memcheck 0 errors`、3 モデル Cross-SKU `0-ULP` 完全一致、根本バグ 4 件修正 | [JA](./docs/releases/v2.19.1_report.ja.md) / [EN](./docs/releases/v2.19.1_report.md) |
+| **`v2.19.0`** | `2026-12-07` | **16 GB Blackwell 実用上限評価（`#562` + `#563`）**: BasinKV × NVFP4 QSA（`5,760 B/tok`）＋ `--engram-ssd` NVMe `O_DIRECT`（RAM `-20.3〜38.1 GiB`・Decode `-0.3%`・`0-ULP`）；実機 `RTX 5070 Ti 16 GB`（`16K` `60.3`・`64K` `56.7`・`C=8` `219.5 tok/s`） | [JA](./docs/releases/v2.19.0_report.ja.md) / [EN](./docs/releases/v2.19.0_report.md) |
 | **`v2.18.1`** | `2026-12-07` | **公式 `Qwen4` MTP `1207` ABBA 検証（`#559`）**: 5 分野平均 `+7.56%`（`struct_json +20.84%`・`long_16k +8.91%`）、`0-ULP` 不変、`memcheck 0 errors` | [JA](./docs/releases/v2.18.1_report.ja.md) / [EN](./docs/releases/v2.18.1_report.md) |
 | **`v2.18.0`** | `2026-12-07` | **StateTier（`arXiv:2612.07603`, `#554`）**: 待機中 value 軸 INT8 GDN（`-74.22%` / `3.879×` スロット、`0.0478 ms/slot` 復元、`16K` `20.47×` 高速化、`REG:20 STACK:0`） | [JA](./docs/releases/v2.18.0_report.ja.md) / [EN](./docs/releases/v2.18.0_report.md) |
-| **`v2.17.0`** | `2026-12-07` | **In-Place NVFP4 QSA Sparse KV（`#543`）**: `5,760 B/tok`（FP16 比 `-71.9%`）、32 GB GPU で `1M` コンテキストを `28.57 GiB` VRAM に収容、`128K` Needle `2/2 PASS`、`0-ULP` | [JA](./docs/releases/v2.17.0_report.ja.md) / [EN](./docs/releases/v2.17.0_report.md) |
 
 ---
 

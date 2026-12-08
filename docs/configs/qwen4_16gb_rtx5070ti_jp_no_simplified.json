@@ -49,11 +49,12 @@
     "strict_zero_leakage_note": "For regulated/production Japanese workloads requiring 0.0% non-JIS CJK tokens, pair this profile with LeanSonic GPU AllowBitset (4.21 us/step) masking non-JIS-Level-1/2 CJK token IDs."
   },
   "ram_tier_concurrency_presets": {
+    "resting_gdn_default_note": "Under --kv nvfp4, resting GDN defaults safely to ExactFp32 (60 MiB/slot, 0-ULP, delta_kld=0.0, Issue #570); pass --gdn-rest-quant int8 explicitly to opt into 15.5 MiB/slot resting INT8 (delta_kld contract).",
     "ram_32gb_engram_ssd": {
       "engram_ssd": true,
       "engram_ssd_cache_mib": 256,
       "recommended_single_ctx": 1048576,
-      "recommended_parallel": "512K x 4 = 2M total (KV 11.25 GiB + 45 MiB VRAM Hot Basin + 116 MiB StateTier INT8)"
+      "recommended_parallel": "512K x 4 = 2M total (KV 11.25 GiB + 45 MiB VRAM Hot Basin + 240 MiB ExactFp32 GDN)"
     },
     "ram_64gb_engram_ssd": {
       "engram_ssd": true,

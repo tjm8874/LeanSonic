@@ -17,7 +17,7 @@
 | Combo | Stack Tested | Parity / Quality | `compute-sanitizer --tool memcheck --padding 65536` |
 | :--- | :--- | :---: | :---: |
 | **Combo 1a** | `Qwen4 NVFP4` × `--kv nvfp4` × `Batched C=8 DFlash2` × `--curvek` | **`8/8` slots `0-ULP` exact** (`first_diff=None`, identical `tokens_sha256` & `logits_sha256`) | **`0 errors`** (`C=4 DFlash2 + --kv nvfp4 + --curvek`) |
-| **Combo 1b** | `Qwen4 NVFP4` × `StateTier INT8 Park→Restore` (`16K` prefix) | `FP16 KV`: `16/16` exact greedy (`20.78×` speedup, `fp32_self_kld=0.0`); `NVFP4 KV`: `14/16` TF Top-1 (`45.75×`) | `0 errors` (`v2.18.0` + `v2.19.1`) |
+| **Combo 1b** | `Qwen4 NVFP4` × `StateTier INT8 Park→Restore` (`16K` prefix) | `FP16 KV`: `16/16` exact greedy (`ΔKLD=0.046`, `20.78×`, `fp32_self_kld=0.0`); `NVFP4 KV`: `14/16` TF Top-1 / `0/16` free-run (`ΔKLD=0.119`, `45.75×` — resolved in `#570`: `--kv nvfp4` defaults safely to `ExactFp32` `0-ULP`!) | `0 errors` (`v2.18.0` + `v2.19.1`) |
 | **Combo 2** | `Qwen4 FLIST 3.0 bpw` × `16 GB Cap (15,384 MiB)` × `BasinKV × NVFP4` × `Bevy` × `--engram-ssd` (`O_DIRECT`) | **`65,536` tok Prefill + Decode PASS** (`13.57/15.02 GiB`, `33/40 VRAM + 7/40 Spill`, `35.6 tok/s`) | **`0 errors`** |
 | **Combo 3a** | `Qwen3.8-Flash-Next (FLIST 3.5 bpw)` × `--engram-ssd` (DirectIo) | **`0-ULP` exact** vs `27.6 GiB` HostPinned RAM (`5b8ed73a...` / `4aeb0484...` / `97d2c1c2...`, `177.9` vs `180.1 tok/s`) | **`0 errors`** |
 | **Combo 3b** | `Inkling-2-Mini (FLIST 16 GB Looped)` × `DFlash2` (`spec=3`) | **`0-ULP` exact** `spec=0 == DFlash2` (`edfead83...` / `eab26d40...` / `d370b496...`) | **`0 errors`** |

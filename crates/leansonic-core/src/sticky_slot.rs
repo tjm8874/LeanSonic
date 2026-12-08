@@ -825,13 +825,28 @@ pub enum GdnRestQuantMode {
 }
 
 impl GdnRestQuantMode {
-    /// Parse from `LEANSONIC_GDN_REST_QUANT` (`off|fp32|exact|0` -> `ExactFp32`,
-    /// otherwise `RestingInt8ValueAxis`).
-    pub fn from_env() -> Self {
-        match std::env::var("LEANSONIC_GDN_REST_QUANT") {
-            Ok(v) => Self::parse_str(&v),
-            Err(_) => Self::RestingInt8ValueAxis,
+    /// Resolve resting GDN quantization mode given whether KV cache is NVFP4 (`#570`).
+    ///
+    /// When `LEANSONIC_GDN_REST_QUANT` is explicitly set, honors the user override.
+    /// Otherwise, defaults to `ExactFp32` (`ΔKLD = 0.00000000`, `0-ULP` restore) under
+    /// `--kv nvfp4` (where compounded NVFP4 KV + INT8 GDN resting noise exceeded the
+    /// `ΔKLD <= 0.002` budget in `#570`), and `RestingInt8ValueAxis` for FP16/INT8 KV.
+    pub fn resolve_for_kv(env_val: Option<&str>, kv_is_nvfp4: bool) -> Self {
+        match env_val.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => Self::parse_str(v),
+            None if kv_is_nvfp4 => Self::ExactFp32,
+            None => Self::RestingInt8ValueAxis,
         }
+    }
+
+    /// Parse from `LEANSONIC_GDN_REST_QUANT` (`off|fp32|exact|0` -> `ExactFp32`),
+    /// automatically defaulting to `ExactFp32` when `LEANSONIC_KV=nvfp4` (`#570`).
+    pub fn from_env() -> Self {
+        let kv_is_nvfp4 = std::env::var("LEANSONIC_KV")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("nvfp4"));
+        let env_val = std::env::var("LEANSONIC_GDN_REST_QUANT").ok();
+        Self::resolve_for_kv(env_val.as_deref(), kv_is_nvfp4)
     }
 
     pub fn parse_str(raw: &str) -> Self {
@@ -1128,5 +1143,30 @@ impl PromptParkPool {
         self.entries[idx].last_used = self.tick;
         self.restores += 1;
         Some(self.entries[idx].clone())
+    }
+}
+
+#[cfg(test)]
+mod statetier_nvfp4_tests {
+    use super::GdnRestQuantMode;
+
+    #[test]
+    fn statetier_nvfp4_kv_defaults_safely_to_exact_fp32_unless_opted_in() {
+        assert_eq!(
+            GdnRestQuantMode::resolve_for_kv(None, true),
+            GdnRestQuantMode::ExactFp32
+        );
+        assert_eq!(
+            GdnRestQuantMode::resolve_for_kv(Some("int8"), true),
+            GdnRestQuantMode::RestingInt8ValueAxis
+        );
+        assert_eq!(
+            GdnRestQuantMode::resolve_for_kv(None, false),
+            GdnRestQuantMode::RestingInt8ValueAxis
+        );
+        assert_eq!(
+            GdnRestQuantMode::resolve_for_kv(Some("off"), false),
+            GdnRestQuantMode::ExactFp32
+        );
     }
 }
