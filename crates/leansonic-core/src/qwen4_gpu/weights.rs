@@ -271,8 +271,8 @@ impl Qwen4GpuEngine {
             vec![per; Q4_LAYERS]
         } else if is_fp8 {
             // 256 experts x (1024x2048 + 2048x512) U8 E4M3 + F32 128x128 block scales
-            let per = Q4_EXP * (2 * Q4_MOE_FF * Q4_D + Q4_D * Q4_MOE_FF)
-                + Q4_EXP * (8 * 16 + 16 * 4) * 4;
+            let per =
+                Q4_EXP * (2 * Q4_MOE_FF * Q4_D + Q4_D * Q4_MOE_FF) + Q4_EXP * (8 * 16 + 16 * 4) * 4;
             vec![per; Q4_LAYERS]
         } else {
             let p = "model.language_model.layers.0.mlp.experts";
@@ -634,7 +634,9 @@ impl Qwen4GpuEngine {
             .enumerate()
         {
             let use_vram = resident_layers < target_resident
-                && ledger.try_reserve("q4_moe_layer", layer_moe_bytes[l]).is_ok();
+                && ledger
+                    .try_reserve("q4_moe_layer", layer_moe_bytes[l])
+                    .is_ok();
             if use_vram {
                 resident_layers += 1;
             } else {
