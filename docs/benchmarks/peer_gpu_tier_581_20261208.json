@@ -1,0 +1,118 @@
+{
+  "issue": 581,
+  "date_utc": "2026-12-08",
+  "verdict": "DO_NOT_IMPLEMENT",
+  "driver": "595.99.02",
+  "hosts": [
+    {
+      "profile": "consumer_16gb_pair",
+      "gpu0": "NVIDIA GeForce RTX 5070 Ti",
+      "gpu1": "NVIDIA GeForce RTX 5060 Ti",
+      "topology": "PHB",
+      "p2p_0_to_1": 0,
+      "p2p_1_to_0": 0,
+      "benchmarks": {
+        "engram_q8_1tok_12kib": {
+          "size_kib": 12,
+          "host_pinned_p50_us": 6.0,
+          "host_pinned_p99_us": 7.8,
+          "host_pinned_gbps": 2.04,
+          "peer_gpu_p50_us": 10.2,
+          "peer_gpu_p99_us": 11.6,
+          "peer_gpu_gbps": 1.21,
+          "nvme_odirect_p50_us": 60.3,
+          "nvme_odirect_p99_us": 72.0,
+          "nvme_odirect_gbps": 0.20
+        },
+        "engram_bf16_1tok_20kib": {
+          "size_kib": 20,
+          "host_pinned_p50_us": 6.5,
+          "host_pinned_p99_us": 7.3,
+          "host_pinned_gbps": 3.15,
+          "peer_gpu_p50_us": 19.3,
+          "peer_gpu_p99_us": 24.1,
+          "peer_gpu_gbps": 1.06,
+          "nvme_odirect_p50_us": 89.3,
+          "nvme_odirect_p99_us": 105.9,
+          "nvme_odirect_gbps": 0.23
+        },
+        "engram_q8_batch64_768kib": {
+          "size_kib": 768,
+          "host_pinned_p50_us": 37.8,
+          "host_pinned_p99_us": 41.6,
+          "host_pinned_gbps": 20.82,
+          "peer_gpu_p50_us": 162.0,
+          "peer_gpu_p99_us": 165.0,
+          "peer_gpu_gbps": 4.85,
+          "nvme_odirect_p50_us": 309.8,
+          "nvme_odirect_p99_us": 471.4,
+          "nvme_odirect_gbps": 2.54
+        },
+        "bevy_spill_expert_6mib": {
+          "size_kib": 6144,
+          "host_pinned_p50_us": 266.4,
+          "host_pinned_p99_us": 297.2,
+          "host_pinned_gbps": 23.61,
+          "peer_gpu_p50_us": 960.4,
+          "peer_gpu_p99_us": 971.9,
+          "peer_gpu_gbps": 6.55
+        }
+      }
+    },
+    {
+      "profile": "workstation_pro_pair",
+      "gpu0": "NVIDIA RTX PRO 4500 Blackwell",
+      "gpu1": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "topology": "PHB",
+      "p2p_0_to_1": 0,
+      "p2p_1_to_0": 0,
+      "benchmarks": {
+        "engram_q8_1tok_12kib": {
+          "size_kib": 12,
+          "host_pinned_p50_us": 5.7,
+          "host_pinned_p99_us": 14.0,
+          "host_pinned_gbps": 2.15,
+          "peer_gpu_p50_us": 7.6,
+          "peer_gpu_p99_us": 9.8,
+          "peer_gpu_gbps": 1.63,
+          "nvme_odirect_p50_us": 65.0,
+          "nvme_odirect_p99_us": 75.9,
+          "nvme_odirect_gbps": 0.19
+        },
+        "engram_bf16_1tok_20kib": {
+          "size_kib": 20,
+          "host_pinned_p50_us": 7.2,
+          "host_pinned_p99_us": 13.9,
+          "host_pinned_gbps": 2.85,
+          "peer_gpu_p50_us": 9.1,
+          "peer_gpu_p99_us": 10.2,
+          "peer_gpu_gbps": 2.26,
+          "nvme_odirect_p50_us": 75.4,
+          "nvme_odirect_p99_us": 86.2,
+          "nvme_odirect_gbps": 0.27
+        },
+        "engram_q8_batch64_768kib": {
+          "size_kib": 768,
+          "host_pinned_p50_us": 39.4,
+          "host_pinned_p99_us": 39.8,
+          "host_pinned_gbps": 19.94,
+          "peer_gpu_p50_us": 81.9,
+          "peer_gpu_p99_us": 82.7,
+          "peer_gpu_gbps": 9.61,
+          "nvme_odirect_p50_us": 335.6,
+          "nvme_odirect_p99_us": 521.3,
+          "nvme_odirect_gbps": 2.34
+        },
+        "bevy_spill_expert_6mib": {
+          "size_kib": 6144,
+          "host_pinned_p50_us": 231.4,
+          "host_pinned_p99_us": 231.6,
+          "host_pinned_gbps": 27.19,
+          "peer_gpu_p50_us": 307.4,
+          "peer_gpu_p99_us": 327.2,
+          "peer_gpu_gbps": 20.47
+        }
+      }
+    }
+  ]
+}
