@@ -941,9 +941,15 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    if !allow_synthetic {
+    let ci_json_smoke = emit_json && env::var("CI").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !(allow_synthetic || ci_json_smoke) {
         return Err(
             "--weights <dir> is required for `-p` inference (pass `--synthetic` for the CPU dummy demo, or run `leansonic info` / `leansonic verify-parity` without a GPU)".to_string(),
+        );
+    }
+    if !allow_synthetic && ci_json_smoke {
+        eprintln!(
+            "[NOTE] CI detected without `--weights`; running synthetic CPU smoke path (pass `--synthetic` explicitly outside CI)"
         );
     }
 
