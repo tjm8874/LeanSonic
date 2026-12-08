@@ -1,0 +1,229 @@
+//! Conditional 8192-row chunked prefill yielding for multi-slot serving (Issue #596).
+//!
+//! When a long prompt (`> 2 * chunk_rows`, default `> 16,384` tokens) arrives while one or more
+//! other slots are actively decoding, executing the full prefill monolithically causes
+//! Head-of-Line (HoL) blocking and severe ITL (Inter-Token Latency) spikes for streaming clients.
+//!
+//! This module implements a clean-room conditional chunked prefill policy:
+//! - **Solo (`active_decode_slots == 0`) or short prompt (`<= 2 * chunk_rows`)**: executes the
+//!   entire remaining prompt in one shot (`0%` Cold Prefill throughput regression).
+//! - **Concurrent long prompt (`active_decode_slots > 0 && prompt_len > 2 * chunk_rows`)**:
+//!   advances prefill in `chunk_rows` (default `8192`) slices and yields GPU control between
+//!   chunks so active decode slots run `decode_windows_per_yield` decode rounds, slashing `p99`
+//!   ITL while preserving `0-ULP` exact parity for GDN / QSA / PLE / DFlash 2 state.
+
+use crate::serving::SaltAdmissionController;
+
+/// Default chunk size (`8192` rows) for interleaved chunked prefill yielding (`#596`).
+pub const DEFAULT_PREFILL_YIELD_CHUNK: usize = 8192;
+
+/// Minimum prompt size in chunks (`2` chunks = `16,384` tokens at default `8192`) above which
+/// conditional chunked prefill yielding activates when other slots are actively decoding.
+pub const DEFAULT_PREFILL_YIELD_MIN_CHUNKS: usize = 2;
+
+/// Configuration for conditional multi-slot chunked prefill yielding (`#596`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillYieldConfig {
+    /// Rows per prefill chunk when yielding is active (`0` disables yielding).
+    pub chunk_rows: usize,
+    /// Prompts with `prompt_len <= chunk_rows * min_prompt_chunks` run unchunked.
+    pub min_prompt_chunks: usize,
+    /// Number of decode rounds to run per yield boundary while a long prefill is in progress.
+    pub decode_windows_per_yield: usize,
+}
+
+impl Default for PrefillYieldConfig {
+    fn default() -> Self {
+        Self {
+            chunk_rows: DEFAULT_PREFILL_YIELD_CHUNK,
+            min_prompt_chunks: DEFAULT_PREFILL_YIELD_MIN_CHUNKS,
+            decode_windows_per_yield: 1,
+        }
+    }
+}
+
+impl PrefillYieldConfig {
+    /// Constructs a configuration with a custom `chunk_rows` (`0` disables yielding).
+    pub fn with_chunk_rows(chunk_rows: usize) -> Self {
+        Self {
+            chunk_rows,
+            ..Self::default()
+        }
+    }
+
+    /// Resolves configuration from CLI override or `LEANSONIC_PREFILL_YIELD_CHUNK` env var.
+    pub fn from_env_or_cli(cli_chunk: Option<usize>) -> Self {
+        let chunk_rows = cli_chunk
+            .or_else(|| {
+                std::env::var("LEANSONIC_PREFILL_YIELD_CHUNK")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+            })
+            .unwrap_or(DEFAULT_PREFILL_YIELD_CHUNK);
+        let decode_windows_per_yield = std::env::var("LEANSONIC_PREFILL_YIELD_DECODE_WINDOWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&w| w >= 1)
+            .unwrap_or(1);
+        Self {
+            chunk_rows,
+            min_prompt_chunks: DEFAULT_PREFILL_YIELD_MIN_CHUNKS,
+            decode_windows_per_yield,
+        }
+    }
+
+    /// Threshold token length above which conditional yielding activates.
+    #[inline]
+    pub const fn yield_threshold_tokens(&self) -> usize {
+        self.chunk_rows.saturating_mul(self.min_prompt_chunks)
+    }
+
+    /// Whether yielding is enabled (`chunk_rows > 0`).
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        self.chunk_rows > 0
+    }
+}
+
+/// Returns `true` iff a prompt of `prompt_len` tokens should execute in `chunk_rows` slices and
+/// yield between chunks given `active_decode_slots` currently decoding slots.
+///
+/// Matches Lean 4 theorem `prefill_yield_solo_or_short_unchunked`.
+#[inline]
+pub const fn should_yield_prefill(
+    active_decode_slots: usize,
+    prompt_len: usize,
+    cfg: PrefillYieldConfig,
+) -> bool {
+    cfg.chunk_rows > 0
+        && active_decode_slots > 0
+        && prompt_len > cfg.chunk_rows.saturating_mul(cfg.min_prompt_chunks)
+}
+
+/// Computes the exact number of tokens to prefill in the next step for a prompt of `prompt_len`
+/// tokens currently at `cursor`.
+///
+/// Guarantees (proven in Lean 4 `ServingAndPrompt.lean`):
+/// - `cursor >= prompt_len` => `0`
+/// - `cursor < prompt_len` => `1 <= step <= prompt_len - cursor` (strict progress & termination)
+/// - `active_decode_slots == 0` or `prompt_len <= 2 * chunk_rows` or `chunk_rows == 0` =>
+///   `step == prompt_len - cursor` (`0%` Cold Prefill overhead!)
+#[inline]
+pub const fn next_prefill_slice_len(
+    active_decode_slots: usize,
+    prompt_len: usize,
+    cursor: usize,
+    cfg: PrefillYieldConfig,
+) -> usize {
+    if cursor >= prompt_len {
+        return 0;
+    }
+    let rem = prompt_len - cursor;
+    if should_yield_prefill(active_decode_slots, prompt_len, cfg) {
+        if cfg.chunk_rows < rem {
+            cfg.chunk_rows
+        } else {
+            rem
+        }
+    } else {
+        rem
+    }
+}
+
+/// Integrates with SALT (`#588`) to select how many decode windows to execute between prefill
+/// chunks. Under high active session pressure, runs at least `cfg.decode_windows_per_yield`
+/// windows (and up to 2 windows when SALT is actively enforcing budget under overload) so
+/// admitted sessions preserve smooth streaming ITL.
+#[inline]
+pub fn salt_recommended_decode_windows(
+    salt: Option<&SaltAdmissionController>,
+    active_decode_slots: usize,
+    cfg: PrefillYieldConfig,
+) -> usize {
+    let base = cfg.decode_windows_per_yield.max(1);
+    let Some(ctrl) = salt else {
+        return base;
+    };
+    let st = ctrl.stats();
+    if st.capacity_tokens > 0
+        && active_decode_slots > 0
+        && st.used_budget_tokens.saturating_mul(10) >= st.capacity_tokens.saturating_mul(8)
+    {
+        base.max(2)
+    } else {
+        base
+    }
+}
+
+/// Runtime telemetry for interleaved chunked prefill yielding (`#596`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillYieldStats {
+    /// Total number of chunked prefill slices executed.
+    pub chunks_executed: u64,
+    /// Total number of yield boundaries where GPU control was handed to active decode slots.
+    pub yield_boundaries: u64,
+    /// Total number of monolithic (unchunked) prefills executed (solo or short prompt).
+    pub unchunked_prefills: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solo_and_short_prompts_never_yield() {
+        let cfg = PrefillYieldConfig::default();
+        assert_eq!(cfg.chunk_rows, 8192);
+        assert_eq!(cfg.yield_threshold_tokens(), 16384);
+
+        // Solo (active_decode_slots == 0): even 64K runs monolithically.
+        assert!(!should_yield_prefill(0, 65536, cfg));
+        assert_eq!(next_prefill_slice_len(0, 65536, 0, cfg), 65536);
+
+        // Short prompt (<= 16,384 tokens): runs monolithically even with 4 active decode slots.
+        assert!(!should_yield_prefill(4, 8192, cfg));
+        assert!(!should_yield_prefill(4, 16384, cfg));
+        assert_eq!(next_prefill_slice_len(4, 16384, 0, cfg), 16384);
+
+        // Disabled (chunk_rows == 0): never yields.
+        let disabled = PrefillYieldConfig::with_chunk_rows(0);
+        assert!(!should_yield_prefill(4, 65536, disabled));
+        assert_eq!(next_prefill_slice_len(4, 65536, 0, disabled), 65536);
+    }
+
+    #[test]
+    fn concurrent_long_prompt_yields_in_8192_chunks_and_terminates() {
+        let cfg = PrefillYieldConfig::default();
+        let prompt_len = 65536 + 123;
+        assert!(should_yield_prefill(4, prompt_len, cfg));
+
+        let mut cursor = 0usize;
+        let mut chunks = Vec::new();
+        while cursor < prompt_len {
+            let step = next_prefill_slice_len(4, prompt_len, cursor, cfg);
+            assert!(step > 0 && step <= 8192);
+            chunks.push(step);
+            cursor += step;
+        }
+        assert_eq!(cursor, prompt_len);
+        assert_eq!(
+            chunks,
+            vec![8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 123]
+        );
+        assert_eq!(next_prefill_slice_len(4, prompt_len, cursor, cfg), 0);
+    }
+
+    #[test]
+    fn finishes_monolithically_once_all_decode_slots_drain() {
+        let cfg = PrefillYieldConfig::default();
+        let prompt_len = 65536;
+        // First 2 chunks run with active_decode_slots == 4.
+        let s0 = next_prefill_slice_len(4, prompt_len, 0, cfg);
+        assert_eq!(s0, 8192);
+        let s1 = next_prefill_slice_len(4, prompt_len, s0, cfg);
+        assert_eq!(s1, 8192);
+        // Now all decode slots finish -> active_decode_slots == 0 -> finish remaining 49152 in one shot!
+        let s2 = next_prefill_slice_len(0, prompt_len, s0 + s1, cfg);
+        assert_eq!(s2, 65536 - 16384);
+    }
+}

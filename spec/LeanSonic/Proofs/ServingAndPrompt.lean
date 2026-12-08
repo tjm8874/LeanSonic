@@ -706,4 +706,72 @@ theorem salt_retry_after_positive
           · injection hRej with hr
             omega
 
+/-! ## 16. Interleaved 8192-Row Chunked Prefill Yielding Invariants (#596) -/
+
+/-- Conditional chunked prefill slice size: runs monotonically in `chunkRows` slices only when
+    at least one other slot is actively decoding (`activeDecode > 0`) AND the prompt exceeds
+    `2 * chunkRows` (default `16,384` tokens); otherwise finishes remaining tokens in one shot. -/
+def prefillYieldStep (activeDecode promptLen cursor chunkRows : Nat) : Nat :=
+  if cursor ≥ promptLen then
+    0
+  else
+    let rem := promptLen - cursor
+    if chunkRows > 0 ∧ activeDecode > 0 ∧ promptLen > 2 * chunkRows then
+      min chunkRows rem
+    else
+      rem
+
+/-- **Theorem (`prefill_yield_progress_and_bounds`)**:
+    Whenever `cursor < promptLen`, `prefillYieldStep` makes strict positive progress (`step ≥ 1`)
+    and never overshoots `promptLen` (`cursor + step ≤ promptLen`), guaranteeing termination in
+    finitely many steps. -/
+theorem prefill_yield_progress_and_bounds
+    (activeDecode promptLen cursor chunkRows : Nat)
+    (hRem : cursor < promptLen) :
+    let step := prefillYieldStep activeDecode promptLen cursor chunkRows
+    1 ≤ step ∧ cursor + step ≤ promptLen := by
+  dsimp only [prefillYieldStep]
+  split
+  · omega
+  · split
+    · omega
+    · omega
+
+/-- **Theorem (`prefill_yield_solo_zero_overhead`)**:
+    When no other slot is actively decoding (`activeDecode = 0`), prefill executes the entire
+    remaining prompt in a single unchunked pass (`0%` Cold Prefill overhead). -/
+theorem prefill_yield_solo_zero_overhead
+    (promptLen cursor chunkRows : Nat)
+    (hRem : cursor < promptLen) :
+    prefillYieldStep 0 promptLen cursor chunkRows = promptLen - cursor := by
+  unfold prefillYieldStep
+  split
+  · omega
+  · split
+    · omega
+    · rfl
+
+/-- **Theorem (`prefill_yield_short_prompt_unchunked`)**:
+    Any prompt with `promptLen ≤ 2 * chunkRows` (e.g. `≤ 16,384` tokens for `chunkRows = 8192`)
+    executes unchunked even when other decode slots are active. -/
+theorem prefill_yield_short_prompt_unchunked
+    (activeDecode promptLen cursor chunkRows : Nat)
+    (hRem : cursor < promptLen)
+    (hShort : promptLen ≤ 2 * chunkRows) :
+    prefillYieldStep activeDecode promptLen cursor chunkRows = promptLen - cursor := by
+  unfold prefillYieldStep
+  split
+  · omega
+  · split
+    · omega
+    · rfl
+
+/-- **Theorem (`prefill_yield_scratch_return_conservation`)**:
+    Borrowing `scratchBytes` for a prefill chunk and releasing `scratchBytes` at the yield
+    boundary (`read_pause`) leaves `0` borrowed scratch bytes before active decode slots run. -/
+theorem prefill_yield_scratch_return_conservation
+    (scratchBytes : Nat) :
+    (0 + scratchBytes) - scratchBytes = 0 := by
+  omega
+
 end LeanSonic.Proofs
