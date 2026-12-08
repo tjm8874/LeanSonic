@@ -1,0 +1,242 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1020" viewBox="0 0 1600 1020">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1324"/>
+    </linearGradient>
+    <linearGradient id="lsBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="bsBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="goldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fde047"/>
+    </linearGradient>
+    <linearGradient id="purpleBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Helvetica Neue", sans-serif; }
+      .mono { font-family: "SF Mono", "Menlo", "Monaco", monospace; }
+      .title { font-size: 24px; font-weight: 800; fill: #f8fafc; letter-spacing: -0.3px; }
+      .sub { font-size: 12.5px; fill: #94a3b8; }
+      .badge { font-size: 11.5px; font-weight: 800; fill: #0b1020; }
+      .secTitle { font-size: 16px; font-weight: 800; fill: #f1f5f9; }
+      .secSub { font-size: 11.5px; fill: #94a3b8; }
+      .kpiLabel { font-size: 11.5px; font-weight: 700; fill: #94a3b8; }
+      .kpiVal { font-size: 25px; font-weight: 800; fill: #f8fafc; }
+      .kpiSub { font-size: 11px; fill: #cbd5e1; }
+      .rowLabel { font-size: 12.5px; font-weight: 700; fill: #e2e8f0; }
+      .rowSub { font-size: 10.5px; fill: #94a3b8; }
+      .valText { font-size: 12px; font-weight: 800; fill: #f8fafc; }
+      .small { font-size: 11.5px; fill: #cbd5e1; }
+      .tiny { font-size: 10.5px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="1020" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <rect x="28" y="20" width="1544" height="86" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.5"/>
+  <rect x="44" y="32" width="318" height="24" rx="12" fill="url(#goldBar)"/>
+  <text x="203" y="48" text-anchor="middle" class="sans badge">HEAD-TO-HEAD SHOWDOWN • 2026-12-08</text>
+  <text x="378" y="50" class="sans title">LeanSonic v2.21.0+ (302e0d5) vs Basalt v0.7.1+ (edd6adeff8)</text>
+  <text x="46" y="84" class="sans sub">NVIDIA RTX PRO 5000 72 GB Blackwell (sm_120a, 300 W, Driver 595.99.02) • Qwen4-35B-A3B NVFP4 • N=5 Interleaved ABBA • Same GPU, Same Prompts, Exclusive flock</text>
+
+  <!-- 4 Top KPI Summary Cards -->
+  <rect x="28" y="120" width="374" height="102" rx="12" fill="#131e36" stroke="#10b981" stroke-width="1.4"/>
+  <text x="46" y="143" class="sans kpiLabel">C=32 &amp; C=16 Batched DFlash 2 (LeanSonic WIN)</text>
+  <text x="46" y="177" class="sans kpiVal" fill="#34d399">3,965 <tspan font-size="13" fill="#cbd5e1">vs 3,380</tspan> <tspan font-size="15" fill="#fde047">+17.3%</tspan></text>
+  <text x="46" y="203" class="sans kpiSub">E2E +21.0% (4,002 w/ --kv nvfp4) • C=16: +13.0% (+18.3% E2E)</text>
+
+  <rect x="418" y="120" width="374" height="102" rx="12" fill="#131e36" stroke="#10b981" stroke-width="1.4"/>
+  <text x="436" y="143" class="sans kpiLabel">Short Solo &amp; Native MTP 1207 (LeanSonic WIN)</text>
+  <text x="436" y="177" class="sans kpiVal" fill="#34d399">277.5 <tspan font-size="13" fill="#cbd5e1">Solo</tspan> / 647.1 <tspan font-size="13" fill="#cbd5e1">MTP</tspan></text>
+  <text x="436" y="203" class="sans kpiSub">Solo +6.6–7.0% all 3 suites • MTP struct +24.1% (647 vs 522)</text>
+
+  <rect x="808" y="120" width="374" height="102" rx="12" fill="#131e36" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="826" y="143" class="sans kpiLabel">16K / 64K Cold Prefill INT8 (Basalt WIN)</text>
+  <text x="826" y="177" class="sans kpiVal" fill="#60a5fa">27,293 <tspan font-size="13" fill="#cbd5e1">vs 23,614</tspan> <tspan font-size="14" fill="#93c5fd">+15.6%</tspan></text>
+  <text x="826" y="203" class="sans kpiSub">64K INT8: 25,224 vs 22,057 (+14.4%) • LS Exclusive: NVFP4 22.9K</text>
+
+  <rect x="1198" y="120" width="374" height="102" rx="12" fill="#131e36" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="1216" y="143" class="sans kpiLabel">C=1 DFlash 2 struct / conv (Basalt WIN)</text>
+  <text x="1216" y="177" class="sans kpiVal" fill="#60a5fa">996.0 <tspan font-size="13" fill="#cbd5e1">vs 911.7</tspan> <tspan font-size="14" fill="#93c5fd">+9.2%</tspan></text>
+  <text x="1216" y="203" class="sans kpiSub">conv: 482.2 vs 366.5 (+31.6%) • prose: near-tie 366.4 vs 363.4</text>
+
+  <!-- Legend Bar -->
+  <rect x="28" y="236" width="1544" height="32" rx="8" fill="#111a2e" stroke="#1e293b" stroke-width="1"/>
+  <rect x="46" y="246" width="16" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="70" y="256" class="sans small" fill="#34d399" font-weight="700">LeanSonic v2.21.0+ (302e0d5, PresetB-Q6Q8, MTP 1207, 0-ULP, 2,174 Lean 4 theorems)</text>
+  <rect x="820" y="246" width="16" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="844" y="256" class="sans small" fill="#60a5fa" font-weight="700">Basalt v0.7.1+ (main@edd6adeff8, Official 34.38 GB IQ4_NL-PLE pack, --ple-io ram)</text>
+
+  <!-- LEFT PANEL: Prefill & Single-Stream Decode -->
+  <rect x="28" y="280" width="764" height="538" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="308" class="sans secTitle">1. Prefill (16K / 64K) &amp; Single-Stream Decode (C=1, N=5 ABBA)</text>
+  <text x="48" y="327" class="sans secSub">INT8 KV matched • Exact token counts (16,676 / 65,828 tok) • Same conv/struct/prose fixtures</text>
+
+  <!-- 16K INT8 -->
+  <text x="48" y="362" class="sans rowLabel">16K Cold Prefill (INT8)</text>
+  <text x="48" y="377" class="sans rowSub">LS NVFP4: 22,908 tok/s</text>
+  <rect x="228" y="349" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="349" width="430" height="17" rx="4" fill="url(#lsBar)"/>
+  <text x="238" y="362" class="sans tiny" fill="#06281e" font-weight="800">LS: 23,613.7 tok/s</text>
+  <rect x="228" y="369" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="369" width="497" height="17" rx="4" fill="url(#bsBar)"/>
+  <text x="238" y="382" class="sans tiny" fill="#081a33" font-weight="800">Basalt: 27,293.0 tok/s (+15.6%)</text>
+
+  <!-- 64K INT8 -->
+  <text x="48" y="418" class="sans rowLabel">64K Cold Prefill (INT8)</text>
+  <text x="48" y="433" class="sans rowSub">LS NVFP4: 21,517 tok/s</text>
+  <rect x="228" y="405" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="405" width="402" height="17" rx="4" fill="url(#lsBar)"/>
+  <text x="238" y="418" class="sans tiny" fill="#06281e" font-weight="800">LS: 22,056.7 tok/s (FP16: 21,224)</text>
+  <rect x="228" y="425" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="425" width="460" height="17" rx="4" fill="url(#bsBar)"/>
+  <text x="238" y="438" class="sans tiny" fill="#081a33" font-weight="800">Basalt: 25,224.0 tok/s (+14.4% | FP16: 22,613)</text>
+
+  <line x1="48" y1="458" x2="770" y2="458" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Solo -->
+  <text x="48" y="486" class="sans rowLabel">C=1 Solo (3-suite avg)</text>
+  <text x="48" y="501" class="sans rowSub">conv / struct / prose</text>
+  <rect x="228" y="473" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="473" width="150" height="17" rx="4" fill="url(#lsBar)"/>
+  <text x="386" y="486" class="sans tiny" fill="#34d399" font-weight="800">LS: 277.1 / 276.7 / 277.5 tok/s (+6.7% WIN ★)</text>
+  <rect x="228" y="493" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="493" width="140" height="17" rx="4" fill="url(#bsBar)"/>
+  <text x="376" y="506" class="sans tiny" fill="#93c5fd">Basalt: 259.7 / 259.6 / 259.3 tok/s</text>
+
+  <!-- MTP struct -->
+  <text x="48" y="544" class="sans rowLabel">C=1 Native MTP (struct)</text>
+  <text x="48" y="559" class="sans rowSub">prose: LS 356.7 vs 350.0</text>
+  <rect x="228" y="531" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="531" width="349" height="17" rx="4" fill="url(#lsBar)"/>
+  <text x="238" y="544" class="sans tiny" fill="#06281e" font-weight="800">LS (MTP 1207): 647.1 tok/s (+24.1% WIN ★)</text>
+  <rect x="228" y="551" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="551" width="282" height="17" rx="4" fill="url(#bsBar)"/>
+  <text x="238" y="564" class="sans tiny" fill="#081a33" font-weight="800">Basalt: 521.5 tok/s (conv: 393.7 vs LS 373.5)</text>
+
+  <!-- DFlash 2 struct -->
+  <text x="48" y="602" class="sans rowLabel">C=1 DFlash 2 (struct)</text>
+  <text x="48" y="617" class="sans rowSub">prose: 363.4 vs 366.4</text>
+  <rect x="228" y="589" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="589" width="492" height="17" rx="4" fill="url(#lsBar)"/>
+  <text x="238" y="602" class="sans tiny" fill="#06281e" font-weight="800">LS: 911.7 tok/s (0-ULP)</text>
+  <rect x="228" y="609" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="609" width="538" height="17" rx="4" fill="url(#bsBar)"/>
+  <text x="238" y="622" class="sans tiny" fill="#081a33" font-weight="800">Basalt: 996.0 tok/s (+9.2%)</text>
+
+  <!-- DFlash 2 conv -->
+  <text x="48" y="660" class="sans rowLabel">C=1 DFlash 2 (conv)</text>
+  <text x="48" y="675" class="sans rowSub">Next opt target (#584)</text>
+  <rect x="228" y="647" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="647" width="198" height="17" rx="4" fill="url(#lsBar)"/>
+  <text x="434" y="660" class="sans tiny" fill="#34d399">LS: 366.5 tok/s</text>
+  <rect x="228" y="667" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="228" y="667" width="260" height="17" rx="4" fill="url(#bsBar)"/>
+  <text x="496" y="680" class="sans tiny" fill="#93c5fd" font-weight="800">Basalt: 482.2 tok/s (+31.6%)</text>
+
+  <!-- Takeaway box -->
+  <rect x="46" y="704" width="728" height="96" rx="10" fill="#17233d" stroke="#f59e0b" stroke-width="1"/>
+  <text x="62" y="727" class="sans rowLabel" fill="#fde047">Honest Gap Analysis → Directly Feeds Next Optimization (#584)</text>
+  <text x="62" y="749" class="sans small">• Basalt edd6adeff8 leads 16K/64K INT8 Prefill (+14–16%) and C=1 DFlash 2 (+9–32%).</text>
+  <text x="62" y="769" class="sans small">• LeanSonic leads all C=1 Solo (+6.6–7.0%), Native MTP struct (+24.1%), and C=16/C=32 (+13–21%).</text>
+  <text x="62" y="789" class="sans tiny">• #584 targets DFlash 2 fusion + online FP8 drafter + Cold-L2 DP4A/TC crossover to close C=1 gaps.</text>
+
+  <!-- RIGHT PANEL: High Concurrency C=4..32 & Footprint -->
+  <rect x="808" y="280" width="764" height="538" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="828" y="308" class="sans secTitle">2. High Concurrency (C = 4..32, struct.ids, gen 256, N=5)</text>
+  <text x="828" y="327" class="sans secSub">Exact identical struct.ids token IDs • LeanSonic multiseq --dspark vs Basalt --serve BGEN (dec / e2e)</text>
+
+  <!-- C=4 -->
+  <text x="828" y="362" class="sans rowLabel">C = 4 Batched DF2</text>
+  <text x="828" y="377" class="sans rowSub">E2E exact tie (+0.0%)</text>
+  <rect x="1008" y="349" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="1008" y="349" width="265" height="17" rx="4" fill="url(#lsBar)"/>
+  <text x="1280" y="362" class="sans tiny" fill="#34d399" font-weight="800">LS: 1,961.8 tok/s</text>
+  <rect x="1008" y="369" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="1008" y="369" width="286" height="17" rx="4" fill="url(#bsBar)"/>
+  <text x="1302" y="382" class="sans tiny" fill="#93c5fd">Basalt: 2,119.2 dec (1,961.6 e2e)</text>
+
+  <!-- C=8 -->
+  <text x="828" y="422" class="sans rowLabel">C = 8 Batched DF2</text>
+  <text x="828" y="437" class="sans rowSub">LS +1.0% E2E (NVFP4 2,722)</text>
+  <rect x="1008" y="409" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="1008" y="409" width="362" height="17" rx="4" fill="url(#lsBar)"/>
+  <text x="1018" y="422" class="sans tiny" fill="#06281e" font-weight="800">LS: 2,684.6 tok/s (0-ULP)</text>
+  <rect x="1008" y="429" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="1008" y="429" width="378" height="17" rx="4" fill="url(#bsBar)"/>
+  <text x="1018" y="442" class="sans tiny" fill="#081a33" font-weight="800">Basalt: 2,799.7 dec (2,658.4 e2e)</text>
+
+  <!-- C=16 -->
+  <text x="828" y="482" class="sans rowLabel">C = 16 Batched DF2</text>
+  <text x="828" y="497" class="sans rowSub">LS +13.0% dec / +18.3% E2E</text>
+  <rect x="1008" y="469" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="1008" y="469" width="481" height="17" rx="4" fill="url(#lsBar)"/>
+  <text x="1018" y="482" class="sans tiny" fill="#06281e" font-weight="800">LS: 3,559.8 tok/s (+13.0% dec / +18.3% E2E WIN ★)</text>
+  <rect x="1008" y="489" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="1008" y="489" width="425" height="17" rx="4" fill="url(#bsBar)"/>
+  <text x="1018" y="502" class="sans tiny" fill="#081a33" font-weight="800">Basalt: 3,151.3 dec (3,009.8 e2e)</text>
+
+  <!-- C=32 -->
+  <text x="828" y="542" class="sans rowLabel">C = 32 Batched DF2</text>
+  <text x="828" y="557" class="sans rowSub">LS NVFP4: 4,001.7 tok/s</text>
+  <rect x="1008" y="529" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="1008" y="529" width="535" height="17" rx="4" fill="url(#lsBar)"/>
+  <text x="1018" y="542" class="sans tiny" fill="#06281e" font-weight="800">LS: 3,965.1 tok/s (+17.3% dec / +21.0% E2E WIN ★)</text>
+  <rect x="1008" y="549" width="540" height="17" rx="4" fill="#1e293b"/>
+  <rect x="1008" y="549" width="456" height="17" rx="4" fill="url(#bsBar)"/>
+  <text x="1018" y="562" class="sans tiny" fill="#081a33" font-weight="800">Basalt: 3,380.1 dec (3,277.3 e2e)</text>
+
+  <line x1="828" y1="584" x2="1548" y2="584" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Footprint & Quality Table -->
+  <text x="828" y="610" class="sans secTitle">3. Resource Footprint, Quality &amp; Verification Guarantees</text>
+  <rect x="826" y="622" width="728" height="26" rx="6" fill="#1e293b"/>
+  <text x="840" y="639" class="sans tiny" fill="#e2e8f0" font-weight="700">Metric</text>
+  <text x="1080" y="639" class="sans tiny" fill="#34d399" font-weight="700">LeanSonic v2.21.0+ (302e0d5)</text>
+  <text x="1336" y="639" class="sans tiny" fill="#60a5fa" font-weight="700">Basalt v0.7.1+ (edd6adeff8)</text>
+
+  <text x="840" y="668" class="sans small">Host RAM (8K, INT8 KV)</text>
+  <text x="1080" y="668" class="sans small" fill="#34d399">24.88 GiB (0.25 GiB w/ --engram-ssd)</text>
+  <text x="1336" y="668" class="sans small" fill="#60a5fa">14.68 GiB (IQ4_NL PLE)</text>
+  <line x1="826" y1="678" x2="1554" y2="678" stroke="#1e293b" stroke-width="1"/>
+
+  <text x="840" y="698" class="sans small">Static VRAM / 1M Context</text>
+  <text x="1080" y="698" class="sans small" fill="#34d399">20.1 GiB (1M in 28.6 GiB --kv nvfp4)</text>
+  <text x="1336" y="698" class="sans small" fill="#60a5fa">20.46 GiB (8K INT8 KV)</text>
+  <line x1="826" y1="708" x2="1554" y2="708" stroke="#1e293b" stroke-width="1"/>
+
+  <text x="840" y="728" class="sans small">Quality (BF16 KLD, sep. corpora)</text>
+  <text x="1080" y="728" class="sans small" fill="#34d399">0.001485 KLD (lossless Q8_0 PLE)</text>
+  <text x="1336" y="728" class="sans small" fill="#94a3b8">0.0196 KLD (doc ref, IQ4_NL)</text>
+  <line x1="826" y1="738" x2="1554" y2="738" stroke="#1e293b" stroke-width="1"/>
+
+  <text x="840" y="758" class="sans small">Formal Proofs &amp; Parity</text>
+  <text x="1080" y="758" class="sans small" fill="#34d399">2,174 Lean 4 theorems • 100% 0-ULP</text>
+  <text x="1336" y="758" class="sans small" fill="#94a3b8">C++ / CUDA tests</text>
+  <line x1="826" y1="768" x2="1554" y2="768" stroke="#1e293b" stroke-width="1"/>
+
+  <text x="840" y="788" class="sans small">16 GB Consumer Mode</text>
+  <text x="1080" y="788" class="sans small" fill="#34d399">FLIST 3bpw 169 tok/s (40/40 VRAM)</text>
+  <text x="1336" y="788" class="sans small" fill="#94a3b8">Host RAM spill</text>
+
+  <!-- BOTTOM FULL-WIDTH VERDICT -->
+  <rect x="28" y="834" width="1544" height="148" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="864" class="sans secTitle">4. Head-to-Head Scorecard (RTX PRO 5000 72 GB, 300 W, 2026-12-08)</text>
+  <text x="48" y="892" class="sans small">• <tspan font-weight="800" fill="#34d399">LeanSonic v2.21.0+ (302e0d5) Leads:</tspan> All 3 C=1 Solo suites (+6.6–7.0%), Native MTP 1207 struct (+24.1%) &amp; prose (+1.9%), High-Concurrency C=16 (+13.0–18.3%) &amp; C=32 (+17.3–21.0%),</text>
+  <text x="60" y="914" class="sans small">In-Place NVFP4 QSA KV (5,760 B/tok, 1M in 28.6 GiB VRAM), --engram-ssd (0.25 GiB RAM), 100% 0-ULP greedy/batch parity, and 2,174 Lean 4 theorems (0 sorry, STACK: 0).</text>
+  <text x="48" y="942" class="sans small">• <tspan font-weight="800" fill="#60a5fa">Basalt v0.7.1+ (main@edd6adeff8) Leads:</tspan> 16K/64K Cold Prefill (+6.5–15.6%), C=1 DFlash 2 (struct +9.2%, conv +31.6%), and default Host RAM via IQ4_NL PLE (14.68 GiB).</text>
+  <text x="48" y="966" class="sans tiny">Receipt: docs/benchmarks/rival_basalt_qwen4_20261208_v2210.{md,json} • Measured on NVIDIA RTX PRO 5000 72 GB Blackwell (Driver 595.99.02) • MIT License</text>
+
+  <text x="28" y="1008" class="sans tiny">LeanSonic v2.21.0+ (302e0d5) vs Basalt v0.7.1+ (edd6adeff8) • 2026-12-08 UTC</text>
+  <text x="1572" y="1008" text-anchor="end" class="sans tiny">Issue #583 • Strict N=5 Interleaved ABBA • Zero Private Identifiers</text>
+</svg>
