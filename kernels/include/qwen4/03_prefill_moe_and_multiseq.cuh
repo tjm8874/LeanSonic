@@ -1908,10 +1908,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_gdn_conv_norm_verify(
     float c1 = (r2 == 0) ? s0 : ((r2 == 1) ? s1 : ((r2 == 2) ? s2 : s3));
     float c2 = (r3 == 0) ? s0 : ((r3 == 1) ? s1 : ((r3 == 2) ? s2 : s3));
 
-    const float w0 = bf16_to_f32(conv_w[wb + 0]);
-    const float w1 = bf16_to_f32(conv_w[wb + 1]);
-    const float w2 = bf16_to_f32(conv_w[wb + 2]);
-    const float w3 = bf16_to_f32(conv_w[wb + 3]);
+    const uint2 cw_u2 = *reinterpret_cast<const uint2*>(conv_w + wb);
+    const float w0 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x));
+    const float w1 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x >> 16));
+    const float w2 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y));
+    const float w3 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y >> 16));
 
     #pragma unroll 1
     for (int t = 0; t < M; ++t) {
