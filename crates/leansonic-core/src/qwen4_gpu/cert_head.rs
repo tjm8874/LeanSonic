@@ -18,6 +18,7 @@ use crate::cuda_ffi::{
 use super::{Q4_D, Q4_VOCAB};
 
 const Q4_CH_MAX_M: usize = 16;
+const Q4_CH_MAX_M_WIDE: usize = 64;
 const Q4_CH_MAX_SUSPECTS: usize = 16_384;
 
 #[derive(Clone, Copy)]
@@ -25,6 +26,7 @@ pub(crate) struct Q4CertHeadFns {
     pub calibrate: CUfunction,
     pub prep_act: CUfunction,
     pub proxy_scan: CUfunction,
+    pub proxy_scan_m64: CUfunction,
     pub seed_cutoff: CUfunction,
     pub prune_ballot: CUfunction,
     pub exact_verify: CUfunction,
@@ -48,6 +50,7 @@ impl Q4CertHeadFns {
             calibrate: get("q4_cert_head_calibrate_nvfp4")?,
             prep_act: get("q4_cert_head_prep_act_nvfp4")?,
             proxy_scan: get("q4_cert_head_proxy_scan_mxf4")?,
+            proxy_scan_m64: get("q4_cert_head_proxy_scan_mxf4_m64")?,
             seed_cutoff: get("q4_cert_head_seed_cutoff")?,
             prune_ballot: get("q4_cert_head_prune_ballot")?,
             exact_verify: get("q4_cert_head_exact_verify")?,
@@ -75,19 +78,28 @@ pub(crate) struct Q4CertHeadGpu {
     d_suspect_rows: DeviceBuf,
     d_suspect_count: DeviceBuf,
     d_retired_ctas: DeviceBuf,
+    max_m: usize,
 }
 
 impl Q4CertHeadGpu {
-    pub fn required_vram_bytes() -> usize {
+    pub fn max_m(&self) -> usize {
+        self.max_m
+    }
+
+    pub fn required_vram_bytes_for_m(max_m: usize) -> usize {
         let v_tiles16 = Q4_VOCAB / 16; // 15,520
         let n64 = Q4_D / 64; // 32
         let nb16 = Q4_D / 16; // 128
         let proxy_w_bytes = v_tiles16 * n64 * 32 * 16;
         let proxy_sc_bytes = v_tiles16 * n64 * 16 * 4;
         let row_meta_bytes = Q4_VOCAB * 4 + Q4_VOCAB * 8 + Q4_D * 8;
-        let scratch_bytes = Q4_CH_MAX_M * (2 * nb16 * 8 + n64 * 8 + 4 + 8 + Q4_VOCAB * 4 + 32)
-            + Q4_CH_MAX_M * Q4_CH_MAX_SUSPECTS * 4;
+        let scratch_bytes = max_m * (2 * nb16 * 8 + n64 * 8 + 4 + 8 + Q4_VOCAB * 4 + 32)
+            + max_m * Q4_CH_MAX_SUSPECTS * 4;
         proxy_w_bytes + proxy_sc_bytes + row_meta_bytes + scratch_bytes
+    }
+
+    pub fn required_vram_bytes() -> usize {
+        Self::required_vram_bytes_for_m(Q4_CH_MAX_M)
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -110,10 +122,17 @@ impl Q4CertHeadGpu {
             return Ok(None);
         }
         let need_bytes = Self::required_vram_bytes();
-        if let Ok((free_bytes, _)) = ctx.mem_info() {
+        let need_wide = Self::required_vram_bytes_for_m(Q4_CH_MAX_M_WIDE);
+        let mut max_m = Q4_CH_MAX_M;
+        if let Ok((free_bytes, total_bytes)) = ctx.mem_info() {
             let reserve = 1536usize * 1024 * 1024;
             if !force && free_bytes < need_bytes.saturating_add(reserve) {
                 return Ok(None);
+            }
+            if total_bytes >= 24usize * 1024 * 1024 * 1024
+                && free_bytes >= need_wide.saturating_add(reserve)
+            {
+                max_m = Q4_CH_MAX_M_WIDE;
             }
         }
 
@@ -156,18 +175,18 @@ impl Q4CertHeadGpu {
         let d_row_scale = DeviceBuf::alloc_zeroed(ctx, Q4_VOCAB * 4)?;
         let d_bounds = DeviceBuf::alloc_zeroed(ctx, Q4_VOCAB * 8)?;
 
-        let d_x_codes = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * (2 * nb16) * 8)?;
-        let d_x_sc = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * n64 * 8)?;
-        let d_x_gs = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * 4)?;
-        let d_nu_delta = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * 8)?;
-        let d_hat_d = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * Q4_VOCAB * 4)?;
-        let d_proxy_best = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * 8)?;
-        let d_seed_base = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * 4)?;
-        let d_tau = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * 4)?;
-        let d_final_best = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * 8)?;
-        let d_suspect_rows = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * Q4_CH_MAX_SUSPECTS * 4)?;
-        let d_suspect_count = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * 4)?;
-        let d_retired_ctas = DeviceBuf::alloc_zeroed(ctx, Q4_CH_MAX_M * 4)?;
+        let d_x_codes = DeviceBuf::alloc_zeroed(ctx, max_m * (2 * nb16) * 8)?;
+        let d_x_sc = DeviceBuf::alloc_zeroed(ctx, max_m * n64 * 8)?;
+        let d_x_gs = DeviceBuf::alloc_zeroed(ctx, max_m * 4)?;
+        let d_nu_delta = DeviceBuf::alloc_zeroed(ctx, max_m * 8)?;
+        let d_hat_d = DeviceBuf::alloc_zeroed(ctx, max_m * Q4_VOCAB * 4)?;
+        let d_proxy_best = DeviceBuf::alloc_zeroed(ctx, max_m * 8)?;
+        let d_seed_base = DeviceBuf::alloc_zeroed(ctx, max_m * 4)?;
+        let d_tau = DeviceBuf::alloc_zeroed(ctx, max_m * 4)?;
+        let d_final_best = DeviceBuf::alloc_zeroed(ctx, max_m * 8)?;
+        let d_suspect_rows = DeviceBuf::alloc_zeroed(ctx, max_m * Q4_CH_MAX_SUSPECTS * 4)?;
+        let d_suspect_count = DeviceBuf::alloc_zeroed(ctx, max_m * 4)?;
+        let d_retired_ctas = DeviceBuf::alloc_zeroed(ctx, max_m * 4)?;
 
         let mut w_p = w_bf16_ptr;
         let mut cs_p = d_chan_scale.ptr;
@@ -217,6 +236,7 @@ impl Q4CertHeadGpu {
             d_suspect_rows,
             d_suspect_count,
             d_retired_ctas,
+            max_m,
         }))
     }
 
@@ -303,9 +323,10 @@ impl Q4CertHeadGpu {
         mut forbid_id: i32,
         scan_grid_x: u32,
     ) -> Result<(), String> {
-        if m_rows == 0 || m_rows > Q4_CH_MAX_M {
+        if m_rows == 0 || m_rows > self.max_m {
             return Err(format!(
-                "Q4CertHeadGpu::enqueue_proxy_logits: invalid m_rows={m_rows} (max {Q4_CH_MAX_M})"
+                "Q4CertHeadGpu::enqueue_proxy_logits: invalid m_rows={m_rows} (max {})",
+                self.max_m
             ));
         }
         let m_u32 = m_rows as u32;
@@ -366,7 +387,11 @@ impl Q4CertHeadGpu {
             ctx,
             stream,
             pdl,
-            self.fns.proxy_scan,
+            if m_rows > Q4_CH_MAX_M {
+                self.fns.proxy_scan_m64
+            } else {
+                self.fns.proxy_scan
+            },
             (scan_grid_x, 1),
             256,
             &mut a1,
@@ -411,9 +436,10 @@ impl Q4CertHeadGpu {
         mut forbid_id: i32,
         mut fault_mode: i32,
     ) -> Result<(), String> {
-        if m_rows == 0 || m_rows > Q4_CH_MAX_M {
+        if m_rows == 0 || m_rows > self.max_m {
             return Err(format!(
-                "Q4CertHeadGpu::enqueue_greedy: invalid m_rows={m_rows} (max {Q4_CH_MAX_M})"
+                "Q4CertHeadGpu::enqueue_greedy: invalid m_rows={m_rows} (max {})",
+                self.max_m
             ));
         }
         let m_u32 = m_rows as u32;
@@ -476,7 +502,11 @@ impl Q4CertHeadGpu {
             ctx,
             stream,
             pdl,
-            self.fns.proxy_scan,
+            if m_rows > Q4_CH_MAX_M {
+                self.fns.proxy_scan_m64
+            } else {
+                self.fns.proxy_scan
+            },
             (scan_grid_x, 1),
             256,
             &mut a1,

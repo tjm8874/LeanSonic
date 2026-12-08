@@ -2476,11 +2476,12 @@ impl Qwen4DFlash2Drafter {
                 )?;
             }
 
-            // 3. Shared `CertHead` proxy shortlist scan over all `C * n` rows (chunked by 16) + top16_part/merge
+            // 3. Shared `CertHead` proxy shortlist scan over all `C * n` rows (chunked by `max_m`) + top16_part/merge
             let total_n = c * n;
             let n_chunks = 16usize;
-            for r0 in (0..total_n).step_by(16) {
-                let sub = (total_n - r0).min(16);
+            let chunk_lim = cert_head.max_m();
+            for r0 in (0..total_n).step_by(chunk_lim) {
+                let sub = (total_n - r0).min(chunk_lim);
                 cert_head.enqueue_proxy_logits_shortlist(
                     &self.ctx,
                     stream,

@@ -658,7 +658,7 @@ impl Qwen4GpuEngine {
                                 ];
                                 self.launch(
                                     self.fns.ms_gdn_verify_8col,
-                                    512,
+                                    64,
                                     c as u32,
                                     256,
                                     &mut a_vf,
@@ -1223,8 +1223,9 @@ impl Qwen4GpuEngine {
                     } else {
                         -1
                     };
-                    for off in (0..b).step_by(16) {
-                        let m_chunk = (b - off).min(16);
+                    let chunk_lim = ch.max_m();
+                    for off in (0..b).step_by(chunk_lim) {
+                        let m_chunk = (b - off).min(chunk_lim);
                         ch.enqueue_greedy(
                             &self.ctx,
                             self.ctx.compute_stream,
@@ -1388,7 +1389,7 @@ impl Qwen4GpuEngine {
             ];
             self.launch_3d(
                 self.fns.ms_gdn_ssm_commit_all,
-                512,
+                32,
                 c as u32,
                 30,
                 256,
