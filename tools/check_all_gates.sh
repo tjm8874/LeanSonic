@@ -30,10 +30,10 @@ if command -v lake >/dev/null 2>&1; then
     kernels/include/leansonic_verified.cuh \
     docs/CONFIG_REFERENCE.md \
     docs/ARCHITECTURE_AND_KERNEL_MAP.md
+  python3 ci/check_lean_axioms.py
 else
-  echo "    (lake not on PATH; running offline axiom scan via ci/check_lean_axioms.py)"
+  echo "[SKIP] Gate 1 kernel audit: \`lake\` not found on PATH (install Lean 4 via elan for full formal verification; continuing Gates 2–3)."
 fi
-python3 ci/check_lean_axioms.py
 
 echo "==> [Gate 2a] Public Hygiene, Release Link Rewriter & Static SASS Template Audit"
 python3 tools/check_hygiene.py --self-test

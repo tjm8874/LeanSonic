@@ -2,7 +2,7 @@
 
 [English](./MODEL_PREPARATION.md) | **[日本語ガイド](./MODEL_PREPARATION.ja.md)**
 
-This guide lists every official upstream model URL supported by **LeanSonic** (`v2.4.0+`), how to choose the optimal pack for your GPU VRAM, and copy-paste commands from download through smoke testing.
+This guide lists every official upstream model URL supported by **LeanSonic** (`v2.19.3`), how to choose the optimal pack for your GPU VRAM, and copy-paste commands from download through smoke testing.
 
 ---
 
@@ -27,7 +27,7 @@ This guide lists every official upstream model URL supported by **LeanSonic** (`
 
 | GPU VRAM Tier | Example Blackwell GPUs | Recommended Model & Pack | Resident VRAM / Host RAM |
 | :--- | :--- | :--- | :--- |
-| **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Qwen4-35B-A3B FLIST `3.0 bpw`** (auto Q8 Dense, `40/40` Zero-Spill, `32K–64K` INT8 KV)<br>**Inkling-2-Mini FLIST `3.0 / 3.5 bpw`** (`24/24` Zero-Spill) | `14.64 GiB` base / `15.27 GiB` @ 64K INT8 KV (+ `38.2 GiB` RAM)<br>`11.3–14.0 GiB` VRAM |
+| **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Qwen4-35B-A3B-NVFP4 (Recommended, 3.75× faster than FLIST 3.0 bpw)** (`27/40` VRAM + `13/40` Bevy Spill + `--kv nvfp4 --engram-ssd`, `60.3 tok/s` `16K`, `219.5 tok/s` `C=8`)<br>**Inkling-2-Mini FLIST `3.0 / 3.5 bpw`** (`24/24` Zero-Spill) | `14.6 GiB` VRAM (+ `0.25 GiB` SSD cache; `512K×4=2M` on 32 GB RAM)<br>`11.3–14.0 GiB` VRAM |
 | **24 – 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Qwen4-35B-A3B FLIST `5.0 bpw`** (`40/40` Full VRAM, `256K` FP16 / `512K` INT8 KV)<br>**Inkling-2-Mini Official / FLIST-v2 `4.0 / 6.0 bpw`** | `23.95 GiB` VRAM @ 4K (+ `38.2 GiB` RAM)<br>`14.7–21.2 GiB` VRAM |
 | **48 – 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Qwen4-35B-A3B-FP8 (Official FP8)** (`40/40` Full VRAM, **`1M` FP16 KV**, `150.7 tok/s` C=1 / `302.3 tok/s` C=4 / `2,136 tok/s` prefill)<br>**Qwen3.8-Flash-Next FLIST `3.5 bpw`** (`83 GiB` disk) or **Z24 Q4** | `34.86 GiB` VRAM @ 4K / `54.70 GiB` @ 1M FP16 KV (+ `~19.1 GiB` RAM)<br>`43–64 GiB` VRAM (+ Host RAM for Engram) |
 
@@ -35,11 +35,12 @@ This guide lists every official upstream model URL supported by **LeanSonic** (`
 
 ## 3. Prerequisites
 
-- **Rust toolchain** (zero external crates):
+- **GPU & Drivers**: NVIDIA Blackwell GPU (`sm_120a` / `sm_121a`: e.g., RTX 5070 Ti 16 GB, RTX 5090, RTX PRO 4500 32 GB, RTX PRO 5000 72 GB), Linux `x86_64`, NVIDIA Driver (`595+`), and CUDA 13 NVRTC (`libnvrtc.so.13`, overridable via `LEANSONIC_NVRTC_PATH`).
+- **Prebuilt Binary or Rust `>= 1.89`** (zero external crates):
   ```bash
   git clone https://github.com/tjm8874/LeanSonic.git
   cd LeanSonic
-  cargo build --release --bin leansonic
+  cargo build --release -p leansonic-cli
   ```
 - **Hugging Face CLI (`hf`)** (`pip install -U huggingface_hub`) and **Python 3.9+** (for optional `tools/pack_inkling_text.py`).
 - Authenticate if required by a gated repo: `hf auth login`.
@@ -113,7 +114,20 @@ On a 72 GB GPU (e.g., RTX PRO 5000), LeanSonic automatically places `48/48` MoE 
 
 ---
 
-### B2. Qwen4-35B-A3B (Official FP8 / 32 GB `5.0 bpw` / 16 GB `3.0 bpw` Zero-Spill)
+### B2. Qwen4-35B-A3B (Official NVFP4 / Official FP8 / FLIST)
+
+#### Option B2-0 — Official ModelOpt NVFP4 (Recommended for 16–32 GB+ GPUs, Fastest Default)
+`RadixArk/Qwen4-35B-A3B-NVFP4` (~42 GB disk) runs 40/40 resident on 24–32 GB+ GPUs (`20.1 GiB` VRAM, `1M` ctx in `28.6 GiB` with `--kv nvfp4`) and runs at `60.3 tok/s` (`219.5 tok/s` `C=8`) on 16 GB RTX 5070 Ti with `--kv nvfp4 --engram-ssd`:
+```bash
+# 1. Download Official NVFP4 (~42 GB) & optional DFlash2 drafter (~0.8 GB)
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./weights/Qwen4-35B-A3B-NVFP4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./weights/Qwen4-35B-A3B-Dflash2
+
+# 2. Run on 24–72 GB GPUs (add `--engram-ssd` on 16 GB GPU / 32–64 GB Host RAM)
+./target/release/leansonic --weights ./weights/Qwen4-35B-A3B-NVFP4 \
+  --drafter ./weights/Qwen4-35B-A3B-Dflash2 --kv nvfp4 --spec auto \
+  -p "Implement an iterative quicksort in Rust." --max-tokens 256
+```
 
 #### Option B2-1 — Official FP8 (Recommended for 48–96 GB GPUs, Zero Self-Quantization)
 `Qwen/Qwen4-35B-A3B-FP8` uses native OCP FP8 E4M3fn (`128×128` block `weight_scale_inv`) for MoE experts, FP8 E4M3 with a global scalar scale for the PLE Engram table (`~19.1 GiB` Host RAM), and lossless BF16 for all dense/attention/Hyper-Connection layers:

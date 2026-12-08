@@ -2,6 +2,11 @@
   "meta": {
     "date_utc": "2026-12-07T19:53:21Z",
     "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a)",
+    "driver": "595.99.02",
+    "nvcc": "13.0.88",
+    "power_limit_w": 300,
+    "leansonic_commit": "4cecee6",
+    "repro_command": "./target/release/leansonic --kv nvfp4 bench --weights ./weights/Qwen4-35B-A3B-NVFP4 --tokens chat:@docs/benchmarks/fixtures/repro_headline_solo.txt --spec 3 --gen 256 --repeat 5",
     "old_mtp_rev": "1203 (sha256:7b9c7021126ca84d)",
     "new_mtp_rev": "1207 (b5e5f103d0, sha256:367f88bb517355a2)",
     "abba_n": 5,

@@ -2,7 +2,7 @@
 
 **[English Guide](./MODEL_PREPARATION.md)** | [日本語ガイド](./MODEL_PREPARATION.ja.md)
 
-本ガイドでは、**LeanSonic (`v2.4.0+`)** がサポートする元モデルの公式 URL 一覧、GPU VRAM 容量別の推奨パック早見表、およびダウンロード〜変換・ドラフター配置〜動作確認までの最短手順をまとめています。
+本ガイドでは、**LeanSonic (`v2.19.3`)** がサポートする元モデルの公式 URL 一覧、GPU VRAM 容量別の推奨パック早見表、およびダウンロード〜変換・ドラフター配置〜動作確認までの最短手順をまとめています。
 
 ---
 
@@ -27,19 +27,20 @@
 
 | VRAM 容量 | 代表的な Blackwell GPU | 推奨モデル ＆ パック | VRAM / Host RAM 目安 |
 | :--- | :--- | :--- | :--- |
-| **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Qwen4-35B-A3B FLIST `3.0 bpw`**（Q8 Dense 自動有効、`40/40` ゼロスピル、`32K〜64K` INT8 KV）<br>**Inkling-2-Mini FLIST `3.0 / 3.5 bpw`**（`24/24` ゼロスピル） | ベース `14.64 GiB` / 64K INT8 KV 時 `15.27 GiB`（+ `38.2 GiB` RAM）<br>`11.3〜14.0 GiB` VRAM |
+| **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Qwen4-35B-A3B-NVFP4（標準推奨・FLIST 3.0 bpw 比 3.75× 高速）**（`27/40` VRAM + `13/40` Bevy Spill + `--kv nvfp4 --engram-ssd`、`16K` `60.3 tok/s` / `C=8` `219.5 tok/s`）<br>**Inkling-2-Mini FLIST `3.0 / 3.5 bpw`**（`24/24` ゼロスピル） | `14.6 GiB` VRAM（+ `0.25 GiB` SSD キャッシュ、32 GB RAM で `512K×4=2M`）<br>`11.3〜14.0 GiB` VRAM |
 | **24 〜 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Qwen4-35B-A3B FLIST `5.0 bpw`**（`40/40` 全層 VRAM、`256K` FP16 / `512K` INT8 KV）<br>**Inkling-2-Mini 公式 / FLIST-v2 `4.0 / 6.0 bpw`** | 4K 時 `23.95 GiB` VRAM（+ `38.2 GiB` RAM）<br>`14.7〜21.2 GiB` VRAM |
 | **48 〜 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Qwen4-35B-A3B-FP8（公式 FP8）**（`40/40` 全層 VRAM、**`1M` FP16 KV**、`150.7 tok/s` C=1 / `302.3 tok/s` C=4 / `2,136 tok/s` Prefill）<br>**Qwen3.8-Flash-Next FLIST `3.5 bpw`**（`83 GiB`）または **Z24 Q4** | 4K 時 `34.86 GiB` / 1M FP16 KV 時 `54.70 GiB`（+ 約 `19.1 GiB` RAM）<br>`43〜64 GiB` VRAM（+ Engram 用 Host RAM） |
 
 ---
 
-## 3. 前提ツール
+## 3. 前提環境 ＆ ツール
 
-- **Rust ビルド済み `leansonic` バイナリ**（外部クレート依存ゼロ）:
+- **GPU ＆ ドライバ**: NVIDIA Blackwell 専用（`sm_120a` / `sm_121a`：RTX 5070 Ti 16 GB、RTX 5090、RTX PRO 4500 32 GB、RTX PRO 5000 72 GB 等）、Linux `x86_64`、NVIDIA ドライバ（`595+`）、CUDA 13 NVRTC（`libnvrtc.so.13`、`LEANSONIC_NVRTC_PATH` でパス指定可）。
+- **配布バイナリ または Rust `>= 1.89` ソースビルド**（外部クレート依存ゼロ）:
   ```bash
   git clone https://github.com/tjm8874/LeanSonic.git
   cd LeanSonic
-  cargo build --release --bin leansonic
+  cargo build --release -p leansonic-cli
   ```
 - **Hugging Face CLI (`hf`)**（`pip install -U huggingface_hub`）および **Python 3.9+**（`tools/pack_inkling_text.py` 利用時）。
 - 認証が必要な場合は `hf auth login` を実行してください。
@@ -113,7 +114,20 @@ hf download Qwen/Qwen3.8-Flash-Next --local-dir ./weights/Qwen3.8-Flash-Next-BF1
 
 ---
 
-### B2. Qwen4-35B-A3B（公式 FP8 / 32 GB `5.0 bpw` / 16 GB `3.0 bpw` ゼロスピル）
+### B2. Qwen4-35B-A3B（公式 NVFP4 / 公式 FP8 / FLIST）
+
+#### パターン B2-0 — 公式 ModelOpt NVFP4（16〜32 GB+ GPU 標準推奨・最速デフォルト）
+`RadixArk/Qwen4-35B-A3B-NVFP4`（約 42 GB）は 24〜32 GB+ GPU で 40/40 全層常駐（`20.1 GiB` VRAM、`--kv nvfp4` で `1M` コンテキストを `28.6 GiB` 収容）し、16 GB RTX 5070 Ti でも `--kv nvfp4 --engram-ssd` により `60.3 tok/s`（`C=8` `219.5 tok/s`）で動作します：
+```bash
+# 1. 公式 NVFP4（約 42 GB）と任意 DFlash2 ドラフター（約 0.8 GB）を取得
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./weights/Qwen4-35B-A3B-NVFP4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./weights/Qwen4-35B-A3B-Dflash2
+
+# 2. 推論実行（16 GB GPU / 32〜64 GB 主メモリ環境では `--engram-ssd` を追加）
+./target/release/leansonic --weights ./weights/Qwen4-35B-A3B-NVFP4 \
+  --drafter ./weights/Qwen4-35B-A3B-Dflash2 --kv nvfp4 --spec auto \
+  -p "Rustで非再帰クイックソートを実装してください。" --max-tokens 256
+```
 
 #### パターン B2-1 — 公式 FP8（48〜96 GB GPU 推奨・再量子化不要）
 `Qwen/Qwen4-35B-A3B-FP8` は、MoE エキスパートにネイティブ OCP FP8 E4M3fn（`128×128` ブロック `weight_scale_inv`）、PLE Engram テーブルに FP8 E4M3（Host RAM も半減の約 `19.1 GiB`）、Dense / Attention / Hyper-Connection に無損失 BF16 を採用しており、ダウンロードしてそのまま最速推論できます：

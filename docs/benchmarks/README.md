@@ -1,4 +1,17 @@
-# docs/benchmarks — 目標表と bench-matrix（goal oracle）
+# docs/benchmarks — Headline Reproducibility Index & `bench-matrix`
+
+## README Headline Numbers → Receipt → Repro Command (`#574`)
+
+| README Headline Metric | Receipt (MD + JSON) | 1-Command Reproduction |
+| :--- | :--- | :--- |
+| **`Qwen4-35B-A3B NVFP4` Solo (`275.7 tok/s`), `16K` Prefill (`23,768 tok/s`), `C=32` `DFlash2` (`3,786 tok/s` `gen 256`)** | [`rival_basalt_v071_qwen4_20261207_v2160.md`](./rival_basalt_v071_qwen4_20261207_v2160.md) / [`.json`](./rival_basalt_v071_qwen4_20261207_v2160.json) | `./tools/repro_headline.sh ./weights/Qwen4-35B-A3B-NVFP4` (bundled prompt [`fixtures/repro_headline_solo.txt`](./fixtures/repro_headline_solo.txt)) |
+| **`Qwen4` Upstream `MTP 1207` (`+7.56%` 5-domain mean, `N=5` ABBA)** | [`qwen4_mtp_1207_abba_20261207.md`](./qwen4_mtp_1207_abba_20261207.md) / [`.json`](./qwen4_mtp_1207_abba_20261207.json) | `./target/release/leansonic --kv nvfp4 bench --weights ./weights/Qwen4-35B-A3B-NVFP4 --tokens chat:@docs/benchmarks/fixtures/repro_headline_solo.txt --spec 3 --gen 256 --repeat 5` |
+| **Real `RTX 5070 Ti 16 GB` Ceiling (`60.3 tok/s` `16K`, `56.7` `64K`, `219.5` `C=8`, `--engram-ssd`)** | [`qwen4_16gb_ceiling_562_563_20261207.md`](./qwen4_16gb_ceiling_562_563_20261207.md) / [`.json`](./qwen4_16gb_ceiling_562_563_20261207.json) | `./tools/repro_headline.sh ./weights/Qwen4-35B-A3B-NVFP4 --engram-ssd` |
+| **27-Release Surprise Audit & StateTier 3-Arm Audit (`#566`, `#570`)** | [`surprise_audit_566_20261207.md`](./surprise_audit_566_20261207.md) · [`statetier_nvfp4_kv_audit_570_20261207.md`](./statetier_nvfp4_kv_audit_570_20261207.md) | `./target/release/leansonic --kv nvfp4 statetier-bench --weights ./weights/Qwen4-35B-A3B-NVFP4 --prefix-len 16384 --gen 32 --abba 3` |
+
+---
+
+## `bench-matrix`（goal oracle）
 
 `docs/goals/leansonic-fastest-engine` の goal oracle です。4 GPU × 目標表の各セルについて、PASS / FAIL を出します。
 
@@ -12,13 +25,13 @@
 ## 使い方
 
 ```bash
-# 1 ホスト分（cuda01 の 2 枚。nvidia-smi の index ＝ PCI_BUS_ID 順）
+# 1 ホスト分（nvidia-smi の index ＝ PCI_BUS_ID 順）
 LEANSONIC_COMMIT=$(git rev-parse --short HEAD) \
 leansonic bench-matrix --weights <Inkling-2-Mini dir> --gpus all \
-  --spec-prompts <dir with conv.ids / struct.ids / prose.ids> --out results_cuda01.json
+  --spec-prompts <dir with conv.ids / struct.ids / prose.ids> --out results_hostA.json
 
 # 両ホストの結果を 1 つの表にまとめる（UUID は表示しない）
-leansonic bench-matrix --merge results_cuda01.json results_cudaserver.json
+leansonic bench-matrix --merge results_hostA.json results_hostB.json
 ```
 
 主なオプション:
@@ -37,7 +50,7 @@ leansonic bench-matrix --merge results_cuda01.json results_cudaserver.json
 | `--bin` | 自分自身 | 計測する別のバイナリ |
 | `--targets` | `docs/benchmarks/targets.json` | 目標値ファイル |
 
-`--spec-prompts` には、Basalt の DFlash2 / DSpark 比較（N=5 ABBA）と同じ実プロンプトを、1 行のカンマ区切り token ID で置きます。cuda01 の `wt-dflash2/data/bench/inkling2/*.ids` の 1 行目です。
+`--spec-prompts` には、Basalt の DFlash2 / DSpark 比較（N=5 ABBA）と同じ実プロンプトを、1 行のカンマ区切り token ID で置きます（同梱サンプルは `docs/benchmarks/fixtures/` を参照）。
 
 ## 計測方法
 

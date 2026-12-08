@@ -1,15 +1,20 @@
 {
   "date_utc": "2026-12-07",
   "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 300 W)",
+  "driver": "595.99.02",
+  "nvcc": "13.0.88",
+  "power_limit_w": 300,
+  "methodology_note": "Cross-receipt comparison against same-GPU Basalt v0.7.1 baseline from rival_basalt_v070_qwen4_20261207.json; prefill reports cold run 0 with warm run 1 noted. 64K token counts: LeanSonic 65,828 vs Basalt 66,617. BF16 KLD values are from different corpora (LeanSonic 0.001485 on real_code_16k.txt vs Basalt published doc citation 0.0196 on 28 conversations).",
+  "repro_command": "./tools/repro_headline.sh ./weights/Qwen4-35B-A3B-NVFP4",
   "leansonic_version": "v2.16.0",
   "leansonic_commit": "54bd569",
   "basalt_version": "v0.7.1",
   "basalt_commit": "f60662b97e",
   "prefill_tok_s": {
-    "pp16k_fp16": { "leansonic_v2110": 14082.7, "basalt_v071": 22907.7, "leansonic_v2160": 23218.9 },
-    "pp16k_int8": { "leansonic_v2110": 14073.0, "basalt_v071": 24451.8, "leansonic_v2160": 23767.9 },
-    "pp64k_fp16": { "leansonic_v2110": 13497.0, "basalt_v071": 20798.4, "leansonic_v2160": 21721.3 },
-    "pp64k_int8": { "leansonic_v2110": 13482.0, "basalt_v071": 23003.6, "leansonic_v2160": 22349.3 }
+    "pp16k_fp16": { "leansonic_v2110": 14082.7, "basalt_v071": 22907.7, "leansonic_v2160": 23218.9, "leansonic_v2160_run1": 23044.6, "tokens": 16676 },
+    "pp16k_int8": { "leansonic_v2110": 14073.0, "basalt_v071": 24451.8, "leansonic_v2160": 23767.9, "leansonic_v2160_run1": 23632.5, "tokens": 16676 },
+    "pp64k_fp16": { "leansonic_v2110": 13497.0, "basalt_v071": 20798.4, "leansonic_v2160": 21721.3, "leansonic_v2160_run1": 21639.2, "leansonic_tokens": 65828, "basalt_tokens": 66617 },
+    "pp64k_int8": { "leansonic_v2110": 13482.0, "basalt_v071": 23003.6, "leansonic_v2160": 22349.3, "leansonic_v2160_run1": 22259.3, "leansonic_tokens": 65828, "basalt_tokens": 66617 }
   },
   "single_stream_tok_s": {
     "solo_conv": { "basalt_v071": 259.4, "leansonic_v2160": 275.2 },

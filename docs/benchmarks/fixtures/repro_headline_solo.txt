@@ -1,0 +1,1 @@
+Implement a clean, zero-dependency, iterative quicksort in Rust over a mutable slice `&mut [T]` where `T: Ord`. Explain the worst-case stack depth bound when pushing the larger partition first and include unit tests covering empty, single-element, sorted, reverse-sorted, and duplicate-heavy inputs.
