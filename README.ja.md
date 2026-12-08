@@ -30,12 +30,14 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ![RTX 5070 Ti 16GB 高速化後ベンチマークインフォグラフィック](./docs/benchmarks/rtx5070ti_16gb_v2200.ja.svg)
 
-| 主メモリ | Engram RAM 常駐 | Engram NVMe SSD (`--engram-ssd`) | 推奨並列構成（`512K` / `1M`） | 実機 `RTX 5070 Ti` 速度（`Qwen4 NVFP4`） |
+| 主メモリ | Engram RAM 常駐 | Engram NVMe SSD (`--engram-ssd`) | 推奨並列構成（`512K` / `1M`） | 実機 `RTX 5070 Ti` 速度（`FLIST 3.0 bpw`） |
 | :---: | :---: | :---: | :--- | :--- |
-| **32 GB** | OOM / Swap (`33.2 > 32 GB`) | **`18.5 GiB` KV → 最大 `~3.2M tok`** | **`512K × 4 = 2M`**（KV `11.25 GiB`・スワップゼロ） | **`60.3 tok/s`**（`2K`/`16K` Solo・`0-ULP`） |
-| **64 GB** | `30.2 GiB` KV → `~5.4M tok` | **`50.5 GiB` KV → 最大 `~9.0M tok`** | **`1M × 8 = 8M`** / **`512K × 16 = 8M`** | **`56.7 tok/s`**（`64K` Solo・低下 `-6.0%`） |
-| **96 GB** | `62.2 GiB` KV → `~11.1M tok` | **`82.5 GiB` KV → 最大 `~14.6M tok`** | **`1M × 10 = 10M`** (RAM) / **`1M × 14`** (SSD) | **`148.6 tok/s`**（`C=4`・`37.1 tok/s/slot`） |
-| **128 GB** | `94.2 GiB` KV → `~16.8M tok` | **`114.5 GiB` KV → 最大 `~20.3M tok`** | **`1M × 16 = 16M`** (RAM) / **`1M × 20`** (SSD) | **`219.5 tok/s`**（`C=8`・`27.4 tok/s/slot`） |
+| **32 GB** | OOM / Swap (`33.2 > 32 GB`) | **`18.5 GiB` KV → 最大 `~3.2M tok`** | **`512K × 4 = 2M`**（KV `11.25 GiB`・スワップゼロ） | **`169.0 tok/s`**（`PresetB` / `162.6` `PresetA` Solo・`0-ULP`） |
+| **64 GB** | `30.2 GiB` KV → `~5.4M tok` | **`50.5 GiB` KV → 最大 `~9.0M tok`** | **`1M × 8 = 8M`** / **`512K × 16 = 8M`** | **`154.6 tok/s`**（`16K` Decode・`40/40 VRAM`・`0-ULP`） |
+| **96 GB** | `62.2 GiB` KV → `~11.1M tok` | **`82.5 GiB` KV → 最大 `~14.6M tok`** | **`1M × 10 = 10M`** (RAM) / **`1M × 14`** (SSD) | **`2,225 tok/s`**（`16K` Cold Prefill・`4.40×`） |
+| **128 GB** | `94.2 GiB` KV → `~16.8M tok` | **`114.5 GiB` KV → 最大 `~20.3M tok`** | **`1M × 16 = 16M`** (RAM) / **`1M × 20`** (SSD) | **`439.5 tok/s`**（`C=4`・`109.9 tok/s/slot`） |
+
+*（注：並列コンテキスト上限は公式 `NVFP4` Bevy Spill + BasinKV 基準。公式 `NVFP4` の実機速度は `16K` Solo `60.3` / `64K` `56.7` / `C=8` `219.5 tok/s`、`FLIST 3.0 bpw` は `40/40 VRAM` Zero-Spill のため主メモリ余裕はさらに大きくなります。）*
 
 ---
 
