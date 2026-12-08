@@ -1,0 +1,37 @@
+{
+  "issue": 597,
+  "date": "2026-12-08",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "tracks": [
+    {
+      "track": "Track1_GDN_Conv_PDL_Vec",
+      "decision": "KEEP",
+      "model": "Qwen4-35B-A3B NVFP4",
+      "workload": "C=1_DFlash2_struct_gen256",
+      "baseline_ms": 267.33,
+      "candidate_ms": 266.82,
+      "candidate_tok_s": 959.5,
+      "gain_pct": 0.20,
+      "wins": "5/5",
+      "parity_0ulp": true,
+      "memcheck_errors": 0,
+      "sass_sm120a": {
+        "q4_pf_gdn_conv_norm": { "reg": 40, "stack": 0, "shared": 1072, "local": 0 },
+        "q4_ms_gdn_conv_norm_verify": { "reg": 30, "stack": 0, "shared": 1040, "local": 0 }
+      }
+    },
+    {
+      "track": "Track2_Qwen38_TWY_VTILE32",
+      "decision": "REVERT",
+      "model": "Qwen3.8-Flash-Next FLIST 3.5bpw",
+      "workload": "4K_Prefill",
+      "baseline_ms": 646.33,
+      "candidate_ms": 648.97,
+      "gain_pct": -0.41,
+      "wins": "0/5",
+      "parity_0ulp": true,
+      "memcheck_errors": 0,
+      "reason": "96 CTAs (64 dv cols/CTA) already fits 1 wave on 110-SM RTX PRO 5000; 192 CTAs adds a second wave and doubles W/QD/M/KET reads."
+    }
+  ]
+}

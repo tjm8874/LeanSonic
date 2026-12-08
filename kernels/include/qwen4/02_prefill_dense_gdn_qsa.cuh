@@ -1599,14 +1599,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
     int B,
     const int* step_meta,
     float* __restrict__ conv_snap_out) {
-    q4_pdl_wait();
     const bool bf16_io = (B & 0x40000000) != 0;
     B &= 0x3FFFFFFF;
-    const int sp = (step_meta != nullptr) ? step_meta[1] : start_pos;
     const int blk = blockIdx.x;            // 0..15=Q, 16..31=K, 32..63=V
     const int d = threadIdx.x;             // 0..127
     const int ch = blk * 128 + d;
     const int wb = ch * 4;
+    // SM120 PDL (#597 Track 1): preload `conv_w` (vectorized 64-bit `uint2`) before `q4_pdl_wait()`!
+    const uint2 cw_u2 = *reinterpret_cast<const uint2*>(conv_w + wb);
+    const float w0 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x));
+    const float w1 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x >> 16));
+    const float w2 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y));
+    const float w3 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y >> 16));
     const uint16_t* qkv_in_bf16 = reinterpret_cast<const uint16_t*>(qkv_in);
     auto load_qkv_in = [&](int row) __attribute__((always_inline)) -> float {
         return bf16_io
@@ -1616,6 +1620,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
 
     if (conv_snap_out != nullptr && gridDim.y == 1) {
         __shared__ float s_norm[4];
+        // Preload `conv_state` + write rollback snapshot BEFORE `q4_pdl_wait()` (`qkv_in` is the only producer dep)!
         const float s0 = conv_state[0 * 8192 + ch];
         const float s1 = conv_state[1 * 8192 + ch];
         const float s2 = conv_state[2 * 8192 + ch];
@@ -1624,6 +1629,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
         conv_snap_out[1 * 8192 + ch] = s1;
         conv_snap_out[2 * 8192 + ch] = s2;
         conv_snap_out[3 * 8192 + ch] = s3;
+        q4_pdl_wait();
+        const int sp = (step_meta != nullptr) ? step_meta[1] : start_pos;
         const int r1 = (sp + 1) & 3;
         const int r2 = (sp + 2) & 3;
         const int r3 = (sp + 3) & 3;
@@ -1664,11 +1671,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
                 c2 = c2_f;
             }
             const float x = qkv_in[static_cast<size_t>(t) * 8192 + ch];
-            float v = silu_f32(
-                c0 * bf16_to_f32(conv_w[wb + 0]) +
-                c1 * bf16_to_f32(conv_w[wb + 1]) +
-                c2 * bf16_to_f32(conv_w[wb + 2]) +
-                x  * bf16_to_f32(conv_w[wb + 3]));
+            float v = silu_f32(c0 * w0 + c1 * w1 + c2 * w2 + x * w3);
             if (blk < 32) {
                 const float n2 = warp_sum(v * v);
                 if ((d & 31) == 0) s_norm[d >> 5] = n2;
@@ -1696,6 +1699,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
         return;
     }
 
+    q4_pdl_wait();
+    const int sp = (step_meta != nullptr) ? step_meta[1] : start_pos;
     if (conv_snap_out == nullptr && static_cast<int>(gridDim.y) < B) {
         const int t_start = static_cast<int>(blockIdx.y) * 16;
         if (t_start >= B) {
@@ -1703,11 +1708,6 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
             return;
         }
         const int t_lim = (t_start + 16 < B) ? (t_start + 16) : B;
-        const uint2 cw_u2 = *reinterpret_cast<const uint2*>(conv_w + wb);
-        const float w0 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x));
-        const float w1 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x >> 16));
-        const float w2 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y));
-        const float w3 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y >> 16));
         float c0 = (t_start >= 3) ? load_qkv_in(t_start - 3)
                                   : conv_state[((sp + t_start + 1) & 3) * 8192 + ch];
         float c1 = (t_start >= 2) ? load_qkv_in(t_start - 2)
@@ -1750,11 +1750,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_gdn_conv_norm(
                               : conv_state[((sp + t + 3) & 3) * 8192 + ch];
     const float x  = load_qkv_in(t);
 
-    float v = silu_f32(
-        c0 * bf16_to_f32(conv_w[wb + 0]) +
-        c1 * bf16_to_f32(conv_w[wb + 1]) +
-        c2 * bf16_to_f32(conv_w[wb + 2]) +
-        x  * bf16_to_f32(conv_w[wb + 3]));
+    float v = silu_f32(c0 * w0 + c1 * w1 + c2 * w2 + x * w3);
 
     if (blk < 32) {
         __shared__ float s_norm[4];

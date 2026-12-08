@@ -411,6 +411,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Ideas evaluated:**
   - GPU-side adaptive Union-of-Selections Late Materialization (`ρ < 0.45`, fixed-size scratch bounds, `0-ULP` union equivalence) for sparse-attention Append Prefill. Clean-room prototype achieved `100% 0-ULP` parity, `STACK: 0`, and `memcheck 0 errors`, but strict `N = 5` ABBA on `RTX PRO 5000 72 GB` showed `-0.12%` to `-0.28%` vs LeanSonic's existing in-place hardware `cvt.rn.f16x2.e2m1x2` (`q4_pf_qsa_flash_attn_2q_sparse`) because the `~9 MiB` NVFP4 union working set already fits in Blackwell's `96 MiB` L2 cache; runtime dispatch was reverted per Gate 4 Keep-or-Revert while retaining the Lean 4 formal proofs in `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean` and benchmark receipt in `docs/benchmarks/sieve_587_20261208.{md,json}`.
 
+## GDN Conv-State PDL Fusion & `TWY_VTILE = 32` Chunkwise WY Prefill (`v2.21.0+`, Issue `#597`)
+
+- **Projects:** `ggml-org/llama.cpp` (MIT License, PR `#33868`) & `kindlingai/tessera` (Apache License 2.0, PR `#2502`)
+- **Ideas we learned from:**
+  - Register-preloaded `d_conv = 4` conv-state + vectorized `conv_w` + SM120 PDL overlap in GDN verify (`q4_pf_gdn_conv_norm`, `q4_ms_gdn_conv_norm_verify`) and `32`-column V-tile (`TWY_VTILE = 32`, `SMEM = 27,136 B <= 32,944 B`, `2 CTAs/SM`, `0` spills) Chunkwise WY GDN Prefill (`q38_gdn_wy_scan_chunk64`).
+- **Clean-room implementation:** Track 1 implemented independently in `kernels/include/qwen4/{02_prefill_dense_gdn_qsa.cuh,03_prefill_moe_and_multiseq.cuh}` (`+0.20%`, `5/5` ABBA, `0-ULP`, `memcheck 0 errors`); Track 2 (`TWY_VTILE = 32`) was evaluated at `100% 0-ULP` / `memcheck 0 errors` and reverted per Gate 4 ABBA (`-0.41%` on `110`-SM `RTX PRO 5000` where `96` CTAs already fits 1 wave); formal proofs in `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean` and receipts in `docs/benchmarks/gdn_597_20261208.{md,json}` (`0` copied external code).
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

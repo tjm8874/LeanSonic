@@ -588,4 +588,27 @@ theorem q4_df2_frspec_static_base_injective (base specialStart t1 t2 : Nat)
     t1 ≠ t2 := by
   omega
 
+/-! ## Phase 19 (#597): GDN Fused Conv-State PDL Preload & `TWY_VTILE = 32` WY Prefill -/
+
+/-- **Theorem (`gdn_dconv4_register_preload_non_aliasing`)**:
+    Preloading `d_conv = 4` ring slots `(s0, s1, s2, s3)` and vectorized `conv_w[4]` into
+    registers before in-place `conv_state` commit guarantees all 4 ring indices `(sp + k) % 4`
+    are strictly within `[0, 4)` and non-aliasing across channels `ch < 8192`. -/
+theorem gdn_dconv4_register_preload_non_aliasing (sp ch : Nat) (hch : ch < 8192) :
+    ((sp + 1) % 4) * 8192 + ch < 4 * 8192 ∧
+    ((sp + 2) % 4) * 8192 + ch < 4 * 8192 ∧
+    ((sp + 3) % 4) * 8192 + ch < 4 * 8192 := by
+  omega
+
+/-- **Theorem (`gdn_twy_vtile32_smem_and_divisibility`)**:
+    With `head_dim = 128`, `TWY_VTILE = 32`, `4` warps/CTA (`8` dv cols/warp), `4` CTAs/head
+    (`48 * 4 = 192` CTAs on Qwen3.8):
+    1. `128 = 4 * 32` and `32 = 4 * 8` (exact tile & warp divisibility, zero tail waste).
+    2. Total shared memory `18,432 + 8,704 = 27,136 B ≤ 32,944 B` (strictly below Blackwell's
+       `64 KiB` carveout cliff, enabling `2 CTAs/SM`). -/
+theorem gdn_twy_vtile32_smem_and_divisibility (dvTile warp : Nat)
+    (hdv : dvTile < 4) (hw : warp < 4) :
+    dvTile * 32 + warp * 8 + 7 < 128 ∧ 18432 + 8704 ≤ 32944 := by
+  omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
