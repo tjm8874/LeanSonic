@@ -1,0 +1,48 @@
+{
+  "issue": 595,
+  "date": "2026-12-08",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "model": "Qwen4-35B-A3B NVFP4",
+  "kv_mode": "INT8",
+  "sass_audit_sm120a": {
+    "q4_moe_nvfp4_up_swiglu": { "reg": 64, "stack": 0, "shared": 1024, "local": 0 },
+    "q4_moe_nvfp4_down_reduce": { "reg": 80, "stack": 0, "shared": 1024, "local": 0 }
+  },
+  "results": [
+    {
+      "workload": "C=1_DFlash2_struct_gen256",
+      "baseline_ms": 278.47,
+      "baseline_tok_s": 919.3,
+      "track2_ms": 276.35,
+      "track2_tok_s": 926.4,
+      "combined_ms": 267.33,
+      "combined_tok_s": 957.6,
+      "gain_pct": 4.17,
+      "tokens_sha256": "991ace91d0737bac0d16dcdfefe3549a67859c039d7bbc567b6e9c711d2bc8b8",
+      "token_parity_exact": true
+    },
+    {
+      "workload": "C=1_DFlash2_conv_gen256",
+      "baseline_ms": 698.43,
+      "baseline_tok_s": 366.5,
+      "track2_ms": 695.54,
+      "track2_tok_s": 368.1,
+      "combined_ms": 678.34,
+      "combined_tok_s": 377.4,
+      "gain_pct": 2.97,
+      "tokens_sha256": "e9b64753971f1eddbbd82098e2889fa67e96a5a9d98193d02637e505c8d9e9a6",
+      "token_parity_exact": true
+    },
+    {
+      "workload": "C=1_DFlash2_prose_gen256",
+      "baseline_ms": 702.98,
+      "baseline_tok_s": 364.2,
+      "combined_ms": 701.27,
+      "combined_tok_s": 365.1,
+      "gain_pct": 0.25,
+      "tokens_sha256": "fbaf35df20d941cbddf2511bac514e1687329b7a1d77c91bbf739b2e1ef66f2d",
+      "token_parity_exact": true
+    }
+  ],
+  "memcheck_errors": 0
+}
