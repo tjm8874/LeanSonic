@@ -2378,11 +2378,12 @@ impl Qwen4GpuEngine {
                                     (&mut mb as *mut CUdeviceptr).cast(),
                                     (&mut is_2t_up_i32 as *mut i32).cast(),
                                 ];
-                                self.launch_pdl(
+                                self.launch_pdl_dyn(
                                     self.fns.pf_moe_nvfp4_up_w4a4_bm64,
                                     up_p_ctas,
                                     1,
                                     512,
+                                    55_296,
                                     &mut args,
                                 )?;
                             }

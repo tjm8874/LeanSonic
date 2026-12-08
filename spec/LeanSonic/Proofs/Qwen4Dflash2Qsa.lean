@@ -343,8 +343,8 @@ def q4V2120Prefill28kKernels : List KernelResourceSpec := [
   launch "q4_pf_hc_low_reduce4_quant"         256  30     0 4 120,
   launch "q4_pf_hc_up_mix4_w8a8"              256 128 44800 2  28,
   launch "q4_pf_quant_nvfp4_1term"            128  67    32 4 120,
-  launch "q4_pf_moe_nvfp4_up_w4a4_bm64"       512 122 43520 1  64,
-  launch "q4_pf_moe_nvfp4_down_w4a4_bm64"     256 117 47104 2  28,
+  launch "q4_pf_moe_nvfp4_up_w4a4_bm64"       512 128 57344 1  64,
+  launch "q4_pf_moe_nvfp4_down_w4a4_bm64"     256 112 47104 2  28,
   launch "q4_pf_qsa_flash_attn_2q_sparse_i8"  128 166 30256 3  28,
   launch "q4_pf_qsa_flash_attn_2q_sparse"     128 117 21808 4  28,
   launch "q4_pf_qsa_flash_attn_2q_pdl"        256 128 47536 2  28,
@@ -630,6 +630,46 @@ theorem q4_pdl_bf16_gemv_preload_bounds (idx cols : Nat) (h : idx < cols / 8) :
 theorem q38_h2560_wide_gemm_tile_bounds (nt mTiles128 : Nat)
     (hnt : nt < 20) (hm : mTiles128 ≤ 4) :
     nt * 128 + 127 < 2560 ∧ 20 * mTiles128 < 96 := by
+  omega
+
+/-! ## Phase 21 (#605): Blackwell `BK=128` NVFP4 MoE Prefill (`up`/`down`) & INT8 `P*V` Bounds -/
+
+/-- **Theorem (`q4_pf_moe_up_bk128_swizzle_and_smem_bounds`)**:
+    In `q4_pf_moe_nvfp4_up_w4a4_bm64` (`is_2term = 0`, `BM = 256`, `BN = 64` gate + `64` up,
+    `BK = 128`, 2-stage dynamic SMEM, `wr1 ∈ [0,4)`, `wt1 ∈ [0,4)`, `nt ∈ [0,8)`):
+    1. Dynamic SMEM `16,384 + 32,768 + 2,048 + 4,096 = 55,296 B`, plus static `s_tok + s_xgs`
+       (`2,048 B`) = `57,344 B ≤ 65,536 B` (`64 KiB` carveout, preserving `64 KiB` L1 cache and
+       strictly below Blackwell's `99 KiB` universal opt-in limit).
+    2. `16` stages of `BK = 128` cover `K = 2048` exactly (`16 * 128 = 2048`).
+    3. Every `(wr1, wt1, nt)` stays strictly inside `[0, 64)` output rows and `[0, 256)` tokens. -/
+theorem q4_pf_moe_up_bk128_swizzle_and_smem_bounds (wr1 wt1 nt : Nat)
+    (hwr : wr1 < 4) (hwt : wt1 < 4) (hnt : nt < 8) :
+    16384 + 32768 + 2048 + 4096 + 2048 ≤ 65536 ∧
+    16 * 128 = 2048 ∧
+    wr1 * 16 + 15 < 64 ∧
+    wt1 * 64 + nt * 8 + 7 < 256 := by
+  omega
+
+/-- **Theorem (`q4_pf_moe_down_bk128_stages_and_smem_bounds`)**:
+    In `q4_pf_moe_nvfp4_down_w4a4_bm64` (`is_2term = 0`, `BM = 64`, `BN = 128`, `BK = 128`,
+    2-stage reusing `sm_x[2][64][4]` = `8,192 B` + `sm_xsc[2][64]` = `1,024 B`):
+    1. `4` stages of `BK = 128` cover `K = 512` exactly (`4 * 128 = 512`, halving CTA barriers).
+    2. Total SMEM remains `32,768 + 4,096 + 9,216 + 1,024 = 47,104 B ≤ 49,152 B` (`48 KiB`),
+       preserving `2 CTAs/SM` occupancy across all `sm_120a`/`sm_121a` SKUs. -/
+theorem q4_pf_moe_down_bk128_stages_and_smem_bounds (ks128 sub : Nat)
+    (hks : ks128 < 4) (hsub : sub < 2) :
+    ks128 * 2 + sub < 8 ∧
+    4 * 128 = 512 ∧
+    32768 + 4096 + 9216 + 1024 ≤ 49152 := by
+  omega
+
+/-- **Theorem (`q4_qsa_i8_pv_u8s8_accum_no_overflow`)**:
+    For any `K = 32` tile of unsigned 8-bit attention weights `p_hat ∈ [0, 255]` and signed
+    8-bit values `v_i8 ∈ [-128, 127]`, the `m16n8k32.u8.s8.s32` dot-product accumulator is
+    strictly bounded in magnitude by `32 * 255 * 128 = 1,044,480 < 2^31 - 1` (`int32` max),
+    guaranteeing zero signed 32-bit overflow. -/
+theorem q4_qsa_i8_pv_u8s8_accum_no_overflow :
+    32 * 255 * 128 < 2147483647 := by
   omega
 
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

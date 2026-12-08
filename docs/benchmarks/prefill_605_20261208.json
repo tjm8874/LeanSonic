@@ -1,0 +1,75 @@
+{
+  "issue": 605,
+  "date": "2026-12-08",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "driver": "595.99.02",
+  "power_limit_w": 300,
+  "model": "Qwen4-35B-A3B NVFP4 (PresetB-Q6Q8, 40/40 VRAM)",
+  "abba_n": 5,
+  "trials": {
+    "T2_qsa_i8_pv_u8s8": {
+      "verdict": "REVERTED",
+      "prefill_16k_int8_delta_pct": -0.43,
+      "prefill_16k_int8_wins": "0/5",
+      "prefill_64k_int8_delta_pct": -0.24,
+      "prefill_64k_int8_wins": "1/5",
+      "eval_kld_delta": 0.0,
+      "memcheck_errors": 0,
+      "reason": "L2/GDDR7 KV-traffic bound (~32 ops/byte, >2 TB/s effective BW); register transpose ALU + extra barrier outweighed TC speedup"
+    },
+    "T1A_up_sr1_nt8_down_4stage": {
+      "verdict": "SUPERSEDED_BY_T1E",
+      "prefill_16k_int8_base_ms": 692.04,
+      "prefill_16k_int8_cand_ms": 681.35,
+      "prefill_16k_int8_delta_pct": 1.57,
+      "prefill_16k_int8_wins": "5/5",
+      "prefill_64k_int8_base_ms": 2974.09,
+      "prefill_64k_int8_cand_ms": 2932.51,
+      "prefill_64k_int8_delta_pct": 1.42,
+      "prefill_64k_int8_wins": "5/5",
+      "zero_ulp": true
+    },
+    "T1B_up_bm128_bn128": {
+      "verdict": "REVERTED",
+      "prefill_16k_int8_wins": "3/5",
+      "prefill_64k_int8_wins": "3/5",
+      "zero_ulp": true,
+      "reason": "STACK: 16 register spill and neutral 64K"
+    },
+    "T1C_down_sr1_nt8": {
+      "verdict": "REVERTED",
+      "prefill_16k_int8_delta_pct": -0.94,
+      "prefill_16k_int8_wins": "0/5",
+      "prefill_64k_int8_delta_pct": -1.05,
+      "prefill_64k_int8_wins": "0/5",
+      "zero_ulp": true,
+      "reason": "Extra barriers in per-64-row FP8 epilogue"
+    },
+    "T1E_up_down_bk128": {
+      "verdict": "KEPT",
+      "prefill_16k_int8_base_ms": 696.10,
+      "prefill_16k_int8_cand_ms": 667.36,
+      "prefill_16k_int8_base_tok_s": 23536.9,
+      "prefill_16k_int8_cand_tok_s": 24550.5,
+      "prefill_16k_int8_delta_pct": 4.31,
+      "prefill_16k_int8_wins": "5/5",
+      "prefill_64k_int8_base_ms": 2985.24,
+      "prefill_64k_int8_cand_ms": 2872.00,
+      "prefill_64k_int8_base_tok_s": 21953.3,
+      "prefill_64k_int8_cand_tok_s": 22818.9,
+      "prefill_64k_int8_delta_pct": 3.94,
+      "prefill_64k_int8_wins": "5/5",
+      "nsys_16k_moe_up_ms_base": 82.28,
+      "nsys_16k_moe_up_ms_cand": 61.34,
+      "nsys_16k_moe_down_ms_base": 51.76,
+      "nsys_16k_moe_down_ms_cand": 45.20,
+      "zero_ulp": true,
+      "memcheck_errors": 0,
+      "sass_sm120a_up": { "reg": 128, "stack": 0, "local": 0, "dyn_smem_bytes": 55296, "odd_ur_ldgsts": 0 },
+      "sass_sm120a_down": { "reg": 112, "stack": 0, "local": 0, "smem_bytes": 48128, "odd_ur_ldgsts": 0 },
+      "gate5_16k_fp16_ms": { "base": 716.46, "cand": 689.35, "zero_ulp": true },
+      "gate5_16k_nvfp4_ms": { "base": 712.20, "cand": 683.97, "zero_ulp": true },
+      "gate5_dflash2_struct_ms": { "base": 76.37, "cand": 76.35, "zero_ulp": true }
+    }
+  }
+}

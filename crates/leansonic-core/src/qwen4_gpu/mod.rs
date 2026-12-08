@@ -508,7 +508,13 @@ impl Q4Kernels {
                 f
             },
             pf_quant_nvfp4_1term: load("q4_pf_quant_nvfp4_1term")?,
-            pf_moe_nvfp4_up_w4a4_bm64: load("q4_pf_moe_nvfp4_up_w4a4_bm64")?,
+            pf_moe_nvfp4_up_w4a4_bm64: {
+                let f = load("q4_pf_moe_nvfp4_up_w4a4_bm64")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 55_296);
+                }
+                f
+            },
             pf_moe_nvfp4_down_w4a4_bm64: {
                 let f = load("q4_pf_moe_nvfp4_down_w4a4_bm64")?;
                 unsafe {
