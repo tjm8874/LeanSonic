@@ -53,6 +53,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `2q_sparse_i8` (native `m16n8k32` INT8 TC) `cp.async.cg` KV-prefetched QSA FlashAttention +
     L2-subbatched `2 CTAs/SM` `float4` Radix Top-512 indexing, and zero-copy GDN Chunk-64 prefill
     (on-the-fly Value causal conv1d + uniform `96`-CTA `1 CTA/SM` XOR-swizzled WY scan)
+  - opt-in deterministic script filtering with code-block adaptive unlock (`commits 90b729faca` /
+    `24ce802860`, MIT License — Issue `#585`): clean-room conceptual inspiration for `--script-filter`
+    (`ScriptGuard`) precomputed vocabulary bitset masking with automatic unlock inside fenced/inline
+    code spans; zero external code copied.
 
 ## Strata
 
@@ -99,6 +103,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     Interleaving Concurrent Requests" — Issue `#534`)**: clean-room conceptual inspiration for
     layer-wise ready-first runahead wave scheduling and per-layer VRAM expert caching overlapped
     with asynchronous PCIe `h2d_stream` bulk DMA on 16 GB Spill tiers; zero external code copied.
+  - sticky `</think>` stream-parser boundary edge-case awareness (`commit a16119dac5`, `EMPTY-0229`,
+    MIT License — Issue `#585`): clean-room hardening of `ThinkTagStreamParser` so sticky suffixes
+    immediately following `</think>` (e.g. `` </think>```python ``, `</think>"answer"`,
+    chunk-split tags) never drop content or produce empty responses; zero external code copied.
 
 ## Frankengine
 

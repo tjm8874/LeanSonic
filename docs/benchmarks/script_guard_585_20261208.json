@@ -1,0 +1,25 @@
+{
+  "issue": 585,
+  "date_utc": "2026-12-08",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B NVFP4 (MTP 1207, --kv nvfp4)",
+  "masked_vocab_tokens": 67876,
+  "total_vocab_tokens": 248320,
+  "ja_adherence_50_prompts": {
+    "greedy_think_off": { "off_cjk_pct": 22.0, "ja_cjk_pct": 0.0 },
+    "sampling_think_off": { "off_cjk_pct": 32.0, "ja_cjk_pct": 0.0 },
+    "greedy_think_on": { "off_cjk_pct": 26.0, "ja_cjk_pct": 0.0 },
+    "sampling_think_on": { "off_cjk_pct": 32.0, "ja_cjk_pct": 0.0 },
+    "combined_200_off_cjk_pct": 28.0,
+    "combined_200_ja_cjk_pct": 0.0
+  },
+  "speed_overhead_n5_rust_quicksort_256tok": {
+    "off_median_tok_s": 273.97,
+    "ja_median_tok_s": 270.19,
+    "delta_pct": -1.38,
+    "off_output_bytes": 732,
+    "ja_output_bytes": 732,
+    "code_breakage": 0
+  }
+}
