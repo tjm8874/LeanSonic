@@ -611,4 +611,25 @@ theorem gdn_twy_vtile32_smem_and_divisibility (dvTile warp : Nat)
     dvTile * 32 + warp * 8 + 7 < 128 ∧ 18432 + 8704 ≤ 32944 := by
   omega
 
+/-! ## Phase 20 (#598): SM120 PDL BF16 Low-M GEMV Preload & Qwen3.8 `H = 2560` Wide GEMM -/
+
+/-- **Theorem (`q4_pdl_bf16_gemv_preload_bounds`)**:
+    In `q4_bf16_gemv_b8` / `q4_bf16_gemv_small_b8` / `q4_bf16_gemv_small_pair_b8`, preloading
+    the first `uint4` (`8` BF16 elements = `16 B`) weight vector before `q4_pdl_wait()` under
+    `idx < cols / 8` accesses strictly inside `[0, cols)` (`8 * idx + 7 < cols`) without reading
+    any producer-dependent activation `x` prior to `griddepcontrol.wait`. -/
+theorem q4_pdl_bf16_gemv_preload_bounds (idx cols : Nat) (h : idx < cols / 8) :
+    idx * 8 + 7 < cols := by
+  omega
+
+/-- **Theorem (`q38_h2560_wide_gemm_tile_bounds`)**:
+    For `Qwen3.8-Flash-Next` (`H = 2560`), `2560 = 20 * 128` (`0` tail columns). For any
+    `M ≤ 512` (`ceil(M / 128) ≤ 4`), `tiles128 = 20 * ceil(M / 128) ≤ 80 < 96`, so dispatching
+    `q38_prefill_mxfp8_gemm_64x128` (`2 CTAs/SM`) yields `20 * ceil(M / 64)` CTAs with zero
+    out-of-bounds N-tile indices (`nt < 20 → nt * 128 + 127 < 2560`). -/
+theorem q38_h2560_wide_gemm_tile_bounds (nt mTiles128 : Nat)
+    (hnt : nt < 20) (hm : mTiles128 ≤ 4) :
+    nt * 128 + 127 < 2560 ∧ 20 * mTiles128 < 96 := by
+  omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

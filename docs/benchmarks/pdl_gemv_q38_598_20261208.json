@@ -1,0 +1,33 @@
+{
+  "issue": 598,
+  "date": "2026-12-08",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "tracks": [
+    {
+      "track": "Track1_SM120_PDL_BF16_LowM_GEMV",
+      "decision": "REVERT",
+      "model": "Qwen4-35B-A3B NVFP4",
+      "workload": "C=1_DFlash2_struct_gen256",
+      "baseline_ms": 266.75,
+      "candidate_ms": 266.94,
+      "gain_pct": -0.08,
+      "wins": "0/5",
+      "parity_0ulp": true,
+      "memcheck_errors": 0,
+      "reason": "q4_bf16_gemv_small_pair_b8 is already at REG=128 ceiling; extra register pressure and loop branch offset PDL weight preload gain."
+    },
+    {
+      "track": "Track2_Qwen38_H2560_Wide_GEMM_64x128",
+      "decision": "KEEP",
+      "model": "Qwen3.8-Flash-Next FLIST 3.5bpw",
+      "workload": "512_tok_Prefill",
+      "baseline_ms": 144.91,
+      "candidate_ms": 144.74,
+      "candidate_tok_s": 3537.4,
+      "gain_pct": 0.12,
+      "wins": "5/5",
+      "parity_0ulp": true,
+      "prefill_logits_sha256": "ff0a0bf94fe87477697a0bf7f5e4382fd6843897c633cf0d393a2cb240032f0e"
+    }
+  ]
+}

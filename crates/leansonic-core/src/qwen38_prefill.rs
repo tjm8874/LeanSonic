@@ -333,10 +333,14 @@ impl Qwen38GpuEngine {
                 0i32,
             );
             let tiles128 = (count as u32).div_ceil(128) * (batch as u32).div_ceil(128);
+            // Issue #598 Track 2: Qwen3.8 H=2560 (20 N-tiles) suffers SM wave quantization on
+            // 110-SM Blackwell under 128x128 (1 CTA/SM) when tiles128 < 96 (e.g. M=96/128/256/512);
+            // prefer 2-CTA/SM 64x128 Wide GEMM until tiles128 >= 96!
+            let min_tiles128 = if count == 2560 { 96 } else { 64 };
             let mut g_args = kargs![
                 x_i8, x_sc, w_i8, w_sc, yp, zero_inj, nt, nr, nc, stride, post, x_sc_st, w_sc_st
             ];
-            if batch >= 128 && tiles128 >= 64 {
+            if batch >= 128 && tiles128 >= min_tiles128 {
                 self.launch_kern_smem(
                     stream,
                     if use_fp8 {
