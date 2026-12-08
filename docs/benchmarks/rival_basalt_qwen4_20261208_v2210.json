@@ -35,5 +35,15 @@
   "footprint_8k_int8_gib": {
     "leansonic": { "host_ram_gib": 24.88, "host_ram_engram_ssd_gib": 0.25, "vram_serve_gib": 30.49, "static_vram_gib": 20.1 },
     "basalt": { "host_ram_gib": 14.68, "vram_gib": 20.46 }
+  },
+  "refresh_9ebd721_int8_tok_s": {
+    "sha": "9ebd721",
+    "dflash2_c1_struct": 961.7,
+    "dflash2_c1_conv": 379.4,
+    "dflash2_c1_prose": 367.7,
+    "dflash2_c4_struct": 1964.7,
+    "dflash2_c8_struct": 2689.0,
+    "dflash2_c16_struct": 3568.8,
+    "dflash2_c32_struct": 4017.5
   }
 }

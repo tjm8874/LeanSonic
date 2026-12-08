@@ -38,7 +38,23 @@
 
 ---
 
-## 2. Residual Gaps & Next Optimization Targets (`#584`)
+## 2. Lightweight Refresh (`main @ 9ebd721`, post-`#584`–`#598`, `RTX PRO 5000 72 GB`, `INT8` KV)
 
-1. **Prefill Gap (`-12.3%` to `-15.6%` vs `Basalt edd6adeff8`)**: Basalt's latest prefill advances lifted `16K INT8` from `24,452 → 27,293 tok/s` (`+11.6%`). Issue `#584` Track 1 targets SM120 In-Place NVFP4 QSA Tile-Union Sparse Prefill to push LeanSonic's `--kv nvfp4` prefill higher.
-2. **`C = 1` `DFlash 2` Gap (`-9.2%` `struct`, `-31.6%` `conv`)**: Issue `#584` Track 2 (drafter Conv/Norm fusion + online rowwise FP8 drafter weights) and Track 3 (Cold-L2 DP4A vs TC MoE crossover at `T = 8`) directly target this gap while preserving `100% 0-ULP` target greedy parity.
+Re-measured `LeanSonic main @ 9ebd721` (`N = 5` medians for `C = 1` `DFlash 2`, matched `--same-prompt struct.ids` `gen 256` for `C = 4..32`, `2,234` Lean 4 theorems `0 sorry`) after landing `#584`, `#588`, `#591`, `#595` (MoE `r2` + PDL preload & `65K` FR-Spec Ring), `#596` (`8192`-row chunked prefill yield), `#597` (GDN conv PDL+vec), and `#598`:
+
+| Workload (`INT8` KV, `gen 256`) | `LeanSonic 302e0d5` | `LeanSonic 9ebd721` | `Basalt edd6adeff8` | Delta vs `302e0d5` / vs Basalt |
+| :--- | ---: | ---: | ---: | :--- |
+| **`C = 1` `DFlash 2` (`struct.ids`)** | `911.7 tok/s` | **`961.7 tok/s`** | `996.0 tok/s` | **`+5.5%`** (gap `-9.2%` → **`-3.4%`**) |
+| **`C = 1` `DFlash 2` (`conv.ids`)** | `366.5 tok/s` | **`379.4 tok/s`** | `482.2 tok/s` | **`+3.5%`** (`0-ULP`) |
+| **`C = 1` `DFlash 2` (`prose.ids`)** | `363.4 tok/s` | **`367.7 tok/s`** | `366.4 tok/s` | **`+1.2%`** (**LeanSonic `+0.4%` WIN ★**) |
+| **`C = 4` Batched `DFlash 2` (`struct.ids`)** | `1,961.8 tok/s` | **`1,964.7 tok/s`** | `2,119.2` dec / `1,961.6` e2e | **`+0.1%`** (**`+0.2%` E2E WIN ★**) |
+| **`C = 8` Batched `DFlash 2` (`struct.ids`)** | `2,684.6 tok/s` | **`2,689.0 tok/s`** | `2,799.7` dec / `2,658.4` e2e | **`+0.2%`** (**`+1.2%` E2E WIN ★**) |
+| **`C = 16` Batched `DFlash 2` (`struct.ids`)** | `3,559.8 tok/s` | **`3,568.8 tok/s`** | `3,151.3` dec / `3,009.8` e2e | **`+0.3%`** (**`+13.2%` dec / `+18.6%` E2E WIN ★**) |
+| **`C = 32` Batched `DFlash 2` (`struct.ids`)** | `3,965.1 tok/s` | **`4,017.5 tok/s`** | `3,380.1` dec / `3,277.3` e2e | **`+1.3%`** (**`+18.9%` dec / `+22.6%` E2E WIN ★**) |
+
+---
+
+## 3. Residual Gaps & Next Optimization Targets
+
+1. **Prefill Gap (`-12.3%` to `-15.6%` vs `Basalt edd6adeff8`)**: Basalt's latest prefill advances lifted `16K INT8` from `24,452 → 27,293 tok/s` (`+11.6%`).
+2. **`C = 1` `DFlash 2` Gap**: `struct` narrowed to `-3.4%` (`961.7` vs `996.0`), `prose` now leads (`367.7` vs `366.4`), and `conv` improved to `379.4 tok/s`.
