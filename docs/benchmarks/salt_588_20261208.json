@@ -1,0 +1,50 @@
+{
+  "issue": 588,
+  "date": "2026-12-08",
+  "hardware": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B-NVFP4-PresetB-Q6Q8",
+  "workload": "C=32 concurrent 2-turn overload burst (2x SALT 16-session cap, LEANSONIC_CTX=1024, max_tokens=12, temp=0.0)",
+  "attribution": {
+    "paper": "arXiv:2612.11196",
+    "title": "SALT: Fail-Fast Session Admission for Prefix-Cached LLM Serving under Overload",
+    "clean_room": true
+  },
+  "parity_0ulp_exact": true,
+  "off": {
+    "policy": "off",
+    "turn0_admitted": 32,
+    "turn0_rejected_429": 0,
+    "turn0_ok_p50_ms": 1106.07,
+    "turn0_ok_p95_ms": 2071.79,
+    "turn0_wall_ms": 2144.71,
+    "turn1_admitted_ok": 32,
+    "turn1_rejected_429": 0,
+    "turn1_ok_p50_ms": 1121.85,
+    "turn1_ok_p95_ms": 2102.38,
+    "turn1_wall_ms": 2175.08,
+    "completed_sessions_per_sec": 7.41
+  },
+  "salt": {
+    "policy": "salt",
+    "capacity_tokens": 16384,
+    "turn0_admitted": 16,
+    "turn0_rejected_429": 16,
+    "turn0_retry_after_all_pos": true,
+    "turn0_429_p50_ms": 22.22,
+    "turn0_ok_p50_ms": 566.56,
+    "turn0_ok_p95_ms": 1066.65,
+    "turn0_wall_ms": 1069.85,
+    "turn1_admitted_ok": 16,
+    "turn1_rejected_429": 0,
+    "turn1_ok_p50_ms": 575.94,
+    "turn1_ok_p95_ms": 1083.29,
+    "turn1_wall_ms": 1085.99,
+    "completed_sessions_per_sec": 7.42
+  },
+  "deterministic_3x_overload_sim": {
+    "off_prefix_cache_hit_rate": 0.12,
+    "salt_prefix_cache_hit_rate": 1.0,
+    "salt_followup_rejections": 0
+  }
+}
