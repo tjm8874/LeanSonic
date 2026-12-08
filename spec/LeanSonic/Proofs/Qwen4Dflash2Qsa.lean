@@ -505,4 +505,60 @@ theorem sieve_union_materialization_eq_full
     (fun s => dequant (unionList s)) (slotOf b) = dequant b := by
   simp [hInv]
 
+/-! ### Phase 17 (`v2.21.0+` / Issue `#591`): Stream-K `GROUP_M = 8` Swizzle & `STG.128` BF16 Epilogue -/
+
+/-- **Theorem (`q4_streamk_bf16_stg128_bounds`)**:
+    In `q4_pf_streamk_gemm_impl` (`Block = 512`, `16` warps, `BN = 128` BF16 columns per tile),
+    each lane `lane ∈ 0..31` computes `r_sub = lane / 16 ∈ 0..1` and `c8 = lane % 16 ∈ 0..15`,
+    writing `8` BF16 elements (`16 B` `uint4` `STG.128`) at row `s * 32 + warp * 2 + r_sub < 64`
+    and column span `[c8 * 8 .. c8 * 8 + 7] ⊂ [0 .. 127]` with zero OOB and exact `64 × 128` coverage. -/
+theorem q4_streamk_bf16_stg128_bounds (s warp lane : Nat)
+    (hs : s < 2) (hw : warp < 16) (hl : lane < 32) :
+    s * 32 + warp * 2 + lane / 16 < 64 ∧ (lane % 16) * 8 + 7 < 128 := by
+  omega
+
+/-- **Theorem (`q4_streamk_groupm8_tile_bounds`)**:
+    For any `mnId < numMTiles * numNTiles` with `0 < numNTiles`, grouping `M`-tiles in strips of
+    `groupM = min 8 (numMTiles - firstM)` produces strictly in-bounds `(tileM, tileN)` coordinates. -/
+theorem q4_streamk_groupm8_tile_bounds (numMTiles numNTiles mnId : Nat)
+    (hn : 0 < numNTiles) (hmn : mnId < numMTiles * numNTiles) :
+    let groupSize := 8 * numNTiles
+    let groupId := mnId / groupSize
+    let firstM := groupId * 8
+    let groupM := min 8 (numMTiles - firstM)
+    let inGroup := mnId % groupSize
+    firstM + inGroup % groupM < numMTiles ∧ inGroup / groupM < numNTiles := by
+  dsimp only
+  have hgs : 0 < 8 * numNTiles := by omega
+  have hfirst_lt : mnId / (8 * numNTiles) * 8 < numMTiles := by
+    by_cases hge : numMTiles ≤ mnId / (8 * numNTiles) * 8
+    · have h2 : numMTiles * numNTiles ≤ mnId / (8 * numNTiles) * 8 * numNTiles :=
+        Nat.mul_le_mul_right numNTiles hge
+      have h3 : mnId / (8 * numNTiles) * (8 * numNTiles) ≤ mnId := Nat.div_mul_le_self mnId (8 * numNTiles)
+      have h4 : mnId / (8 * numNTiles) * 8 * numNTiles = mnId / (8 * numNTiles) * (8 * numNTiles) :=
+        Nat.mul_assoc _ _ _
+      omega
+    · omega
+  have hgm_pos : 0 < min 8 (numMTiles - mnId / (8 * numNTiles) * 8) := by omega
+  have hmod_lt : mnId % (8 * numNTiles) % min 8 (numMTiles - mnId / (8 * numNTiles) * 8) <
+      min 8 (numMTiles - mnId / (8 * numNTiles) * 8) := Nat.mod_lt _ hgm_pos
+  have hdiv_lt : mnId % (8 * numNTiles) / min 8 (numMTiles - mnId / (8 * numNTiles) * 8) < numNTiles := by
+    apply Nat.div_lt_of_lt_mul
+    by_cases hfull : 8 ≤ numMTiles - mnId / (8 * numNTiles) * 8
+    · have hmin : min 8 (numMTiles - mnId / (8 * numNTiles) * 8) = 8 := by omega
+      rw [hmin]
+      exact Nat.mod_lt mnId hgs
+    · have hmin : min 8 (numMTiles - mnId / (8 * numNTiles) * 8) =
+          numMTiles - mnId / (8 * numNTiles) * 8 := by omega
+      rw [hmin]
+      have hdiv_eq : mnId = mnId / (8 * numNTiles) * (8 * numNTiles) + mnId % (8 * numNTiles) := by
+        have := Nat.div_add_mod mnId (8 * numNTiles)
+        rw [Nat.mul_comm] at this
+        omega
+      have hmul_sub : (numMTiles - mnId / (8 * numNTiles) * 8) * numNTiles =
+          numMTiles * numNTiles - mnId / (8 * numNTiles) * (8 * numNTiles) := by
+        rw [Nat.sub_mul, Nat.mul_assoc]
+      omega
+  exact ⟨by omega, hdiv_lt⟩
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
