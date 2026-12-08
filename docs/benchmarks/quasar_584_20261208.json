@@ -1,0 +1,194 @@
+{
+  "issue": 584,
+  "date": "2026-12-08",
+  "model": "Qwen4-35B-A3B-NVFP4-PresetB-Q6Q8",
+  "drafter": "DFlash2-5L-PlanarQ8Gpu",
+  "driver": "595.99.02",
+  "attribution": {
+    "project": "Lesilva/quasar",
+    "versions": "v0.19.2-v0.19.7",
+    "license": "Apache-2.0",
+    "clean_room": true
+  },
+  "track1_nvfp4_qsa_prefill": {
+    "verdict": "ALREADY_PRESENT_AND_VERIFIED",
+    "kernel": "pf_qsa_flash_attn_nvfp4",
+    "per_layer_syncs": 0,
+    "eval_kld_chunks4": {
+      "fp16_kv": {
+        "ppl": 12.221149867269139,
+        "mean_kld": 1.0943542798540618,
+        "median_kld": 0.9738174214832436,
+        "top1_agreement": 0.75
+      },
+      "nvfp4_kv": {
+        "ppl": 12.487612828876607,
+        "mean_kld": 1.0026194377372704,
+        "median_kld": 0.9570153405152424,
+        "top1_agreement": 0.75
+      }
+    },
+    "canary_128k_nvfp4": {
+      "passed": 2,
+      "total": 2,
+      "vram_gib": 23.18,
+      "max_ctx": 132096,
+      "cases": [
+        {
+          "id": "needle_128k_50",
+          "input_tokens": 131072,
+          "prefill_tok_s": 20547.6,
+          "elapsed_ms": 6528.17,
+          "pass": true
+        },
+        {
+          "id": "needle_128k_90",
+          "input_tokens": 131072,
+          "prefill_tok_s": 20598.2,
+          "elapsed_ms": 6503.76,
+          "pass": true
+        }
+      ]
+    }
+  },
+  "track2_dflash2_conv2_post_norm_quant": {
+    "verdict": "REVERTED",
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "sass_audit": {
+      "reg": 64,
+      "stack": 0,
+      "shared": 1056,
+      "call_rel_noinc": 0,
+      "ldgsts_odd_ur": 0
+    },
+    "abba_n5": {
+      "struct": {
+        "a_tps": [916.4, 915.9, 915.9, 916.2, 916.2],
+        "b_tps": [914.4, 913.4, 913.7, 914.1, 912.8],
+        "med_a_tps": 916.2,
+        "med_b_tps": 913.7,
+        "med_a_ms_win": 7.98,
+        "med_b_ms_win": 8.01,
+        "delta_pct": -0.27,
+        "wins": "0/5",
+        "parity_0ulp": true,
+        "sha": "991ace91d0737bac0d16dcdfefe3549a67859c039d7bbc567b6e9c711d2bc8b8"
+      },
+      "conv": {
+        "a_tps": [382.3, 382.3, 382.2, 382.1, 382.2],
+        "b_tps": [383.8, 383.2, 384.0, 383.6, 383.2],
+        "med_a_tps": 382.2,
+        "med_b_tps": 383.6,
+        "med_a_ms_win": 5.98,
+        "med_b_ms_win": 6.01,
+        "delta_pct": 0.37,
+        "wins": "5/5",
+        "parity_0ulp": true,
+        "sha": "5633501e2d0ab8e03bffe300fafe517f6b83e8ad3095f5143bc9825b2de7a394"
+      },
+      "prose": {
+        "a_tps": [351.6, 351.9, 351.7, 352.0, 351.7],
+        "b_tps": [350.6, 350.5, 350.5, 351.0, 350.5],
+        "med_a_tps": 351.7,
+        "med_b_tps": 350.5,
+        "med_a_ms_win": 5.78,
+        "med_b_ms_win": 5.8,
+        "delta_pct": -0.34,
+        "wins": "0/5",
+        "parity_0ulp": true,
+        "sha": "9a4f7a971d758375d1cc1bce972476cff9c1c6665239b98d13439175a810c695"
+      }
+    }
+  },
+  "track3_l2_aware_moe_verify_cutoff": {
+    "verdict": "KEPT_L2_AWARE",
+    "policy": "l2_cache_bytes >= 80 MiB ? b <= 8 (Direct PDL) : b <= 6 (Grouped Verify)",
+    "abba_n5": {
+      "rtx_pro_5000_72gb_96mib_l2": {
+        "sm_count": 110,
+        "l2_cache_bytes": 100663296,
+        "struct": {
+          "a_tps": [916.3, 916.1, 915.9, 915.9, 916.0],
+          "b_tps": [923.5, 923.0, 923.5, 923.3, 923.2],
+          "med_a_tps": 916.0,
+          "med_b_tps": 923.3,
+          "med_a_ms_win": 7.98,
+          "med_b_ms_win": 7.92,
+          "delta_pct": 0.8,
+          "wins": "5/5",
+          "parity_0ulp": true,
+          "sha": "991ace91d0737bac0d16dcdfefe3549a67859c039d7bbc567b6e9c711d2bc8b8"
+        },
+        "conv": {
+          "a_tps": [382.0, 381.9, 382.3, 382.3, 382.1],
+          "b_tps": [382.2, 382.0, 382.0, 382.0, 382.0],
+          "med_a_tps": 382.1,
+          "med_b_tps": 382.0,
+          "med_a_ms_win": 5.98,
+          "med_b_ms_win": 5.98,
+          "delta_pct": -0.03,
+          "wins": "2/5",
+          "parity_0ulp": true,
+          "sha": "5633501e2d0ab8e03bffe300fafe517f6b83e8ad3095f5143bc9825b2de7a394"
+        },
+        "prose": {
+          "a_tps": [351.6, 351.5, 351.6, 351.5, 351.2],
+          "b_tps": [351.6, 351.4, 351.5, 351.4, 351.4],
+          "med_a_tps": 351.5,
+          "med_b_tps": 351.4,
+          "med_a_ms_win": 5.78,
+          "med_b_ms_win": 5.78,
+          "delta_pct": -0.03,
+          "wins": "1/5",
+          "parity_0ulp": true,
+          "sha": "9a4f7a971d758375d1cc1bce972476cff9c1c6665239b98d13439175a810c695"
+        }
+      },
+      "rtx_pro_4500_32gb_64mib_l2": {
+        "sm_count": 82,
+        "l2_cache_bytes": 67108864,
+        "struct": {
+          "a_tps": [755.7, 753.9, 753.7, 752.4, 752.2],
+          "b_tps": [711.6, 710.8, 709.5, 709.5, 708.8],
+          "med_a_tps": 753.7,
+          "med_b_tps": 709.5,
+          "med_a_ms_win": 9.7,
+          "med_b_ms_win": 10.31,
+          "delta_pct": -5.86,
+          "wins": "0/5",
+          "parity_0ulp": true,
+          "sha": "991ace91d0737bac0d16dcdfefe3549a67859c039d7bbc567b6e9c711d2bc8b8"
+        },
+        "conv": {
+          "a_tps": [303.2, 302.9, 302.6, 302.3, 302.2],
+          "b_tps": [302.9, 302.9, 302.6, 302.5, 302.3],
+          "med_a_tps": 302.6,
+          "med_b_tps": 302.6,
+          "med_a_ms_win": 7.55,
+          "med_b_ms_win": 7.55,
+          "delta_pct": 0.0,
+          "wins": "2/5",
+          "parity_0ulp": true,
+          "sha": "5633501e2d0ab8e03bffe300fafe517f6b83e8ad3095f5143bc9825b2de7a394"
+        },
+        "prose": {
+          "a_tps": [280.1, 280.0, 279.9, 279.8, 279.9],
+          "b_tps": [280.1, 280.1, 280.0, 279.8, 279.9],
+          "med_a_tps": 279.9,
+          "med_b_tps": 280.0,
+          "med_a_ms_win": 7.26,
+          "med_b_ms_win": 7.26,
+          "delta_pct": 0.04,
+          "wins": "2/5",
+          "parity_0ulp": true,
+          "sha": "9a4f7a971d758375d1cc1bce972476cff9c1c6665239b98d13439175a810c695"
+        }
+      }
+    }
+  },
+  "sanitizer": {
+    "tool": "compute-sanitizer --tool memcheck --padding 65536 --error-exitcode 77",
+    "workload": "DFlash2 struct.ids gen=16 (b=8 Direct PDL on RTX PRO 5000 72GB)",
+    "errors": 0
+  }
+}

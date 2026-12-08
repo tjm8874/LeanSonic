@@ -370,14 +370,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Pure-recurrence middle-16-layer looping (`L12..27` = `4 × [3 GDN + 1 QSA]` for `T ∈ {1, 2, 3}` passes while Prelude `L0..11` and Coda `L28..39` execute once), 4-stream `HCWorkspaceEntry` (`s_hat_mode = "rms_match"`, `delta_rms_match = true`, rank `128`) and 4 QSA-boundary `HCCrossPassMixers` (`mixer_layers = [15, 19, 23, 27]`, `mixer_source = "core_exit"`, rank `128`), portable `~24 MB` BF16/FP32 `mlx/default_t{2,3}` (`mlx_serve_looped_qwen4_exp_v1`) & `sushi/default_t{2,3}` sidecar loading without base-weight requantization across `Official FP8`, `NVFP4`, and `FLIST 3.0 bpw`, and disjoint per-pass GDN/Conv/QSA KV state slots (`0..71`).
 - **Clean-room implementation:** Implemented independently in `crates/leansonic-core/src/qwen4_loop.rs`, `kernels/include/qwen4/07_loop_adapter.cuh`, `crates/leansonic-core/src/qwen4_gpu/`, and formally verified in `spec/LeanSonic/Proofs/Qwen4LoopedAdapter.lean` and `spec/LeanSonic/Proofs/VramAdmission.lean` (`0` copied external code, `0` external Rust crates).
 
-## Quasar (`v2.17.0`, Issue `#543`)
+## Quasar (`v2.17.0` Issue `#543`; `v2.21.0+` Issue `#584`)
 
-- **Project:** Quasar (`v0.18.0`)
+- **Project:** Quasar (`v0.18.0`, `v0.19.2–v0.19.7`)
 - **URL:** https://github.com/Lesilva/quasar
 - **License:** Apache License 2.0
 - **Ideas & operational edge cases we learned from:**
-  - In-place NVFP4 (`E2M1` 4-bit packed + per-32 group FP16 scale) QSA Sparse KV cache quantization (`5,760 B/tok`, `-44.2%` vs INT8 / `-71.9%` vs FP16, `1M` context in `5.625 GiB`), dequantized directly in registers inside QSA decode and prefill kernels with zero intermediate dequant buffer and zero SMEM.
+  - In-place NVFP4 (`E2M1` 4-bit packed + per-32 group FP16 scale) QSA Sparse KV cache quantization (`5,760 B/tok`, `-44.2%` vs INT8 / `-71.9%` vs FP16, `1M` context in `5.625 GiB`), dequantized directly in registers inside QSA decode and prefill kernels (`pf_qsa_flash_attn_nvfp4` hardware `cvt.rn.f16x2.e2m1x2` + `cp.async.cg`, `20.6K–23.0K tok/s` up to `128K`) with zero intermediate dequant buffer and zero per-layer GPU-CPU sync.
   - Real-world serving edge-case audit: mid-reasoning EOS termination guard (`<think>` interrupted by EOS without leaking partial reasoning into `content`) and DFlash 2 multi-token accept + `CompiledGrammar` / `LogitMaskPipeline` flush consistency.
+  - Cold-L2 MoE verify kernel cutoff re-evaluation (`v0.19.2–v0.19.7`, Issue `#584`): hardware-queried `CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE` threshold (`>= 80 MiB L2` uses 2-kernel Direct PDL up to `b <= 8` for `+0.80%` `5/5` ABBA on `96 MiB L2` `RTX PRO 5000`, while `<= 64 MiB L2` keeps `b <= 6` grouped verify to avoid `-5.86%` L2 thrashing on `RTX PRO 4500`); `DFlash 2` `conv2_post` + RMSNorm + quant fusion was also ABBA-tested and reverted (`-0.27%` / `-0.34%`).
 - **Clean-room implementation:** Implemented independently in `kernels/include/qwen4/{01_helpers_and_decode.cuh,02_prefill_dense_gdn_qsa.cuh,05_spec_verify_and_mask.cuh}`, `crates/leansonic-core/src/{qwen4_gpu/,qwen4_mtp.rs,qwen4_loop.rs,vram_admission.rs,serving/tests.rs}`, and formally verified in `spec/LeanSonic/Proofs/{VramAdmission.lean,Qwen4Dflash2Qsa.lean}` (`0` copied external code, `0` external Rust crates).
 
 ## StateTier (`v2.18.0`, Issue `#554`)
