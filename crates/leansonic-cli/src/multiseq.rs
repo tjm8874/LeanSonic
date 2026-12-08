@@ -31,7 +31,7 @@ fn is_qwen38_dir(dir: &Path) -> bool {
     false
 }
 
-fn f32_slice_sha256(vals: &[f32]) -> String {
+pub(crate) fn f32_slice_sha256(vals: &[f32]) -> String {
     let mut bytes = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
         bytes.extend_from_slice(&v.to_le_bytes());

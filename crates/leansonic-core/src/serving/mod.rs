@@ -1161,10 +1161,12 @@ pub fn parse_openai_generation_request(
 
 pub mod http_server;
 pub mod pipeline;
+pub mod prefill_yield;
 pub mod salt_admission;
 
 pub use http_server::*;
 pub use pipeline::*;
+pub use prefill_yield::*;
 pub use salt_admission::*;
 
 #[cfg(test)]

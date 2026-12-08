@@ -355,6 +355,54 @@ impl Qwen4GpuEngine {
         }
     }
 
+    /// Reset slot `slot` (`0..num_slots()`) without running prefill (used by interleaved
+    /// chunked prefill yielding, Issue #596).
+    pub fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= self.num_slots() {
+            return Err(format!(
+                "slot {slot} out of range (num_slots={})",
+                self.num_slots()
+            ));
+        }
+        if let Some(df2) = &mut self.dflash2 {
+            let _ = df2.select_seq(slot);
+        }
+        self.swap_slot_state(slot);
+        let res = self.reset();
+        self.swap_slot_state(slot);
+        if let Some(df2) = &mut self.dflash2 {
+            let _ = df2.select_seq(0);
+        }
+        res
+    }
+
+    /// Execute one incremental prefill chunk on `slot` (`0..num_slots()`) without resetting its
+    /// GDN / QSA / PLE / DFlash 2 state (Issue #596). Between calls, shared `pf_scratch` holds no
+    /// live state and may be safely used by concurrent decode rounds (`0-ULP` exact parity).
+    pub fn prefill_slot_chunk(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        compute_last_logits: bool,
+    ) -> Result<u32, String> {
+        if slot >= self.num_slots() {
+            return Err(format!(
+                "slot {slot} out of range (num_slots={})",
+                self.num_slots()
+            ));
+        }
+        if let Some(df2) = &mut self.dflash2 {
+            let _ = df2.select_seq(slot);
+        }
+        self.swap_slot_state(slot);
+        let res = self.forward_prefill(tokens, compute_last_logits);
+        self.swap_slot_state(slot);
+        if let Some(df2) = &mut self.dflash2 {
+            let _ = df2.select_seq(0);
+        }
+        res
+    }
+
     /// Reset slot `slot` (`0..num_slots()`) and run Batched Blackwell TC Prefill on `tokens`.
     pub fn prefill_slot(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, String> {
         if slot >= self.num_slots() {

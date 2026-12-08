@@ -9,6 +9,7 @@ mod eval_kld;
 mod eval_memt;
 mod multiseq;
 mod serve_batch;
+mod serve_qwen4;
 
 use std::env;
 use std::io::{self, Write};
@@ -2476,6 +2477,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut drafter_path: Option<String> = None;
     let mut script_filter = leansonic_core::serving::ScriptFilterMode::Off;
     let mut admission_policy = leansonic_core::serving::AdmissionPolicy::Off;
+    let mut prefill_yield_chunk_opt: Option<usize> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -2571,6 +2573,16 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     .ok_or("missing value after --admission-policy")?;
                 admission_policy = leansonic_core::serving::AdmissionPolicy::parse(raw)?;
             }
+            "--prefill-yield-chunk" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --prefill-yield-chunk")?;
+                let val = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --prefill-yield-chunk: {raw}"))?;
+                prefill_yield_chunk_opt = Some(val);
+            }
             other => return Err(format!("unrecognized `serve` option `{other}`")),
         }
         i += 1;
@@ -2656,16 +2668,32 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 None
             };
             let device_name = gpu.ctx.device_name.clone();
-            let backend: Arc<dyn ServingBackend> = Arc::new(Qwen4GpuServingBackend {
-                gpu: Mutex::new(gpu),
-                tok,
-                device_name,
-                spec_k: active_spec,
-                spec_auto,
-                default_effort: effort,
-                script_filter,
-                ja_allow_bitset,
-            });
+            let yield_cfg = leansonic_core::serving::PrefillYieldConfig::from_env_or_cli(
+                prefill_yield_chunk_opt,
+            );
+            let n_seqs = env::var("LEANSONIC_SEQS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            let backend: Arc<dyn ServingBackend> = if n_seqs > 1 {
+                eprintln!(
+                    "[leansonic serve] Qwen4 continuous-batching enabled (n_slots={}, prefill_yield_chunk={})",
+                    n_seqs.clamp(2, 32),
+                    yield_cfg.chunk_rows
+                );
+                serve_qwen4::Qwen4BatchServingBackend::start(gpu, tok, effort, n_seqs, yield_cfg)?
+            } else {
+                Arc::new(Qwen4GpuServingBackend {
+                    gpu: Mutex::new(gpu),
+                    tok,
+                    device_name,
+                    spec_k: active_spec,
+                    spec_auto,
+                    default_effort: effort,
+                    script_filter,
+                    ja_allow_bitset,
+                })
+            };
             let salt_cap = max_ctx.saturating_mul(16);
             return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
                 &host,
@@ -3408,6 +3436,13 @@ fn main() -> ExitCode {
             }
         },
         Some("serve") => match cmd_serve(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("bench-prefill-yield") => match serve_qwen4::cmd_bench_prefill_yield(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[ERROR] {e}");

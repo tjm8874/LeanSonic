@@ -61,6 +61,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     (`MIT License` — Issue `#591`): clean-room evaluation of `STG.128` vectorized BF16 epilogue and
     `GROUP_M = 8` L2-strip swizzling in `q4_pf_fp8_streamk_gemm` (`+0.15%` `16K` / `+0.20%` `64K`,
     `4/5` ABBA, `0-ULP`); zero external code copied.
+  - Conditional 8192-row chunked prefill yielding for multi-slot serving (`8cb30752` / `e7d974ec` /
+    `f33f65a4`, `MIT License` — Issue `#596`): clean-room architectural inspiration for yielding
+    GPU control at `8192`-row chunk boundaries only when other decode slots are active and prompt
+    length exceeds `2 * chunk_rows` (`16,384` tokens), preserving `0%` solo Cold Prefill overhead
+    and `0-ULP` state parity; zero external code copied.
 
 ## Strata
 
