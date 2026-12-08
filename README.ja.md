@@ -13,6 +13,8 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
 
+![RTX PRO 5000 72GB v2.21.0 ベンチマークインフォグラフィック](./docs/benchmarks/rtx_pro5000_72gb_v2210.ja.svg)
+
 | モデル ＆ プロファイル | VRAM 常駐量 | `16K` Prefill | Solo (`B=1`) | 投機 (`C=1`) | 最大並列 (`C=32`, `gen 256`) | 最大コンテキスト |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
 | **`Qwen4-35B-A3B NVFP4` ★** | **`20.1 GiB`** | **`23,768 tok/s`** | **`276.8 tok/s`** | **`937 tok/s`** (`v2.21` `DFlash2`) | **`4,002 tok/s`** (`+44.9%` vs Basalt) | **`1M`**（`28.6 GiB` VRAM） |
@@ -22,11 +24,11 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 - **補足・公平比較注記**: `Qwen4-35B-A3B NVFP4` では `--kv nvfp4` Prefill **`22,974 tok/s`**（`16K`・`v2.20.0` 比 **`2.77×`**）/ **`21,460 tok/s`**（`64K`・**`2.73×`**；`INT8` KV `23,768`/`22,349`、`FP16` KV `23,219`/`21,721`）、`C=4`/`C=8` `DFlash2` **`1,961` / `2,722 tok/s`**（`+4.69%`）、`C=32` **`4,002 tok/s`**（単発ピーク `4,057`・`N=5` ABBA `+6.97%`）、公式 `MTP 1207` で 5 分野平均 **`+7.56%`**（JSON `583`・`16K` `364`）。単一ストリーム `C=1` `DFlash2` (`struct.ids`) は `Basalt v0.7.1` が先行（`969〜974 tok/s` vs LeanSonic `936.9` `v2.21.0`）。Engram は RAM `20.3 GiB` または `--engram-ssd` 時 `0.25 GiB`。
 - **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [Rival Watch `v2.16.0` vs `Basalt v0.7.1`](./docs/benchmarks/rival_basalt_v071_qwen4_20261207_v2160.md) · [`MTP 1207` ABBA (`v2.18.1`)](./docs/benchmarks/qwen4_mtp_1207_abba_20261207.md) · [16 GB `RTX 5070 Ti` 実用上限 (`v2.19.0`)](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md) · [`cuda_next.py` 2 構成 (`v2.20.0`)](./docs/benchmarks/cuda_next_576_20261207.md) · [**`PRO 5000` `cuda_next.py` v0.5.0（`v2.21.0`：`2.77×` NVFP4 Prefill・`4,002 tok/s` `C=32`）**](./docs/benchmarks/cuda_next_578_20261208.md)。
 
-### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.19.0`）
+### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.20.0+`）
 
-**In-Place NVFP4 QSA KV（`5,760 B/tok`・FP16 比 `-71.9%`）**・**BasinKV（Hot Basin `11.25 MiB/slot`）**・**`--kv nvfp4` 時 `ExactFp32` 待機 GDN 既定**（`0-ULP` 復元；`--gdn-rest-quant int8` は `ΔKLD` 契約の明示オプトイン、[`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md)）・**Engram NVMe SSD `O_DIRECT`（`--engram-ssd`：RAM `20.3〜38.1 GiB` 解放・Decode `-0.3%` / 32.7K Prefill `-4.3%`）** を統合し、実機 `RTX 5070 Ti 16 GB` 上で実用上限を実測しました：
+実機 `RTX 5070 Ti 16 GB` で用途別の 2 モードを実証済み（全点 `0-ULP`・`memcheck 0 errors`）：**最高速モード（`FLIST 3.0 bpw` `40/40 VRAM` Zero-Spill：Solo `162.6`/`169.0 tok/s` `7.39×`・`16K` `2,225 tok/s`・`C=4` `439.5 tok/s`）** と **最高精度＆超長文脈モード（公式 `NVFP4` `KLD 0.0015` ＋ In-Place NVFP4 BasinKV `5,760 B/tok` ＋ `--kv nvfp4` 時 `ExactFp32` 待機 GDN 既定 [`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md) ＋ `--engram-ssd` `O_DIRECT` による RAM `20.3〜38.1 GiB` 解放）**：
 
-![RTX 5070 Ti 16GB 実用上限評価インフォグラフィック](./docs/benchmarks/rtx5070ti_16gb_ceiling_v2190.svg)
+![RTX 5070 Ti 16GB 高速化後ベンチマークインフォグラフィック](./docs/benchmarks/rtx5070ti_16gb_v2200.ja.svg)
 
 | 主メモリ | Engram RAM 常駐 | Engram NVMe SSD (`--engram-ssd`) | 推奨並列構成（`512K` / `1M`） | 実機 `RTX 5070 Ti` 速度（`Qwen4 NVFP4`） |
 | :---: | :---: | :---: | :--- | :--- |

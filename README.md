@@ -13,6 +13,8 @@ Verified with `compute-sanitizer --padding 65536` (`0 errors`), `2,158` Lean 4 t
 
 ### 1. Workstation Tier (`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell)
 
+![RTX PRO 5000 72GB v2.21.0 Benchmark Infographic](./docs/benchmarks/rtx_pro5000_72gb_v2210.svg)
+
 | Model & Profile | Resident VRAM | `16K` Prefill | Solo (`B=1`) | Speculative (`C=1`) | Peak Parallel (`C=32`, `gen 256`) | Max Context |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
 | **`Qwen4-35B-A3B NVFP4` ★** | **`20.1 GiB`** | **`23,768 tok/s`** | **`276.8 tok/s`** | **`937 tok/s`** (`v2.21` `DFlash2`) | **`4,002 tok/s`** (`+44.9%` vs Basalt) | **`1M`** (`28.6 GiB` VRAM) |
@@ -22,11 +24,11 @@ Verified with `compute-sanitizer --padding 65536` (`0 errors`), `2,158` Lean 4 t
 - **Secondary points & fair-comparison notes**: On `Qwen4-35B-A3B NVFP4`, `--kv nvfp4` Prefill reaches **`22,974 tok/s`** (`16K`, **`2.77×`** vs `v2.20.0`) / **`21,460 tok/s`** (`64K`, **`2.73×`**; `INT8` KV `23,768`/`22,349`; `FP16` KV `23,219`/`21,721`), `C=4`/`C=8` `DFlash2` hit **`1,961` / `2,722 tok/s`** (`+4.69%`), `C=32` hits **`4,002 tok/s`** (`4,057` peak, `+6.97%` `N=5` ABBA), and upstream `MTP 1207` improves 5-domain mean by **`+7.56%`** (`583` JSON / `364` `16K`). On `C=1` `DFlash2` `struct.ids`, `Basalt v0.7.1` leads (`969–974 tok/s` vs LeanSonic `936.9` in `v2.21.0`). Host Engram takes `20.3 GiB` RAM or `0.25 GiB` with `--engram-ssd`.
 - **Reproduce & Full Receipts**: **[1-Command Repro (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [Rival Watch `v2.16.0` vs `Basalt v0.7.1`](./docs/benchmarks/rival_basalt_v071_qwen4_20261207_v2160.md) · [`MTP 1207` ABBA (`v2.18.1`)](./docs/benchmarks/qwen4_mtp_1207_abba_20261207.md) · [16 GB `RTX 5070 Ti` Ceiling (`v2.19.0`)](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md) · [`cuda_next.py` 2-Config (`v2.20.0`)](./docs/benchmarks/cuda_next_576_20261207.md) · [**`PRO 5000` `cuda_next.py` v0.5.0 (`v2.21.0`: `2.77×` NVFP4 Prefill, `4,002 tok/s` `C=32`)**](./docs/benchmarks/cuda_next_578_20261208.md).
 
-### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.19.0`)
+### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.20.0+`)
 
-With **In-Place NVFP4 QSA KV (`5,760 B/tok`, `-71.9%` vs FP16)**, **BasinKV (`11.25 MiB/slot` VRAM Hot Basin)**, **ExactFp32 Resting GDN default under `--kv nvfp4`** (`0-ULP` restore; opt-in `--gdn-rest-quant int8` for `ΔKLD` contract, [`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md)), and **Engram NVMe SSD `O_DIRECT` (`--engram-ssd`, freeing `20.3–38.1 GiB` RAM at `-0.3%` Decode / `-4.3%` 32.7K Prefill)**:
+Two verified modes on physical `RTX 5070 Ti 16 GB` (`100% 0-ULP`, `memcheck 0 errors`): **Speed Mode (`FLIST 3.0 bpw`, `40/40 VRAM` Zero-Spill — `162.6`/`169.0 tok/s` Solo `7.39×`, `2,225 tok/s` `16K`, `439.5 tok/s` `C=4`)** and **Max-Accuracy & Ultra-Long Context Mode (`Official NVFP4` `KLD 0.0015` + In-Place NVFP4 BasinKV `5,760 B/tok` + `ExactFp32` Resting GDN default [`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md) + `--engram-ssd` `O_DIRECT` freeing `20.3–38.1 GiB` RAM)**:
 
-![RTX 5070 Ti 16GB Practical Ceiling Infographic](./docs/benchmarks/rtx5070ti_16gb_ceiling_v2190.svg)
+![RTX 5070 Ti 16GB Post-Acceleration Infographic](./docs/benchmarks/rtx5070ti_16gb_v2200.svg)
 
 | Host RAM | Engram in Host RAM | Engram on NVMe SSD (`--engram-ssd`) | Recommended Multi-Slot Parallel (`512K` / `1M`) | Real `RTX 5070 Ti` Speed (`Qwen4 NVFP4`) |
 | :---: | :---: | :---: | :--- | :--- |

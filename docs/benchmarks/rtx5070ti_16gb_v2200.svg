@@ -1,0 +1,250 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1060" viewBox="0 0 1600 1060">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1324"/>
+    </linearGradient>
+    <linearGradient id="goldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fde047"/>
+    </linearGradient>
+    <linearGradient id="cyanBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="emeraldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="purpleBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="slateBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Helvetica Neue", sans-serif; }
+      .mono { font-family: "SF Mono", "Menlo", "Monaco", monospace; }
+      .title { font-size: 26px; font-weight: 800; fill: #f8fafc; letter-spacing: -0.3px; }
+      .sub { font-size: 13px; fill: #94a3b8; }
+      .badge { font-size: 12px; font-weight: 800; fill: #0b1020; }
+      .secTitle { font-size: 16.5px; font-weight: 800; fill: #f1f5f9; }
+      .secSub { font-size: 12px; fill: #94a3b8; }
+      .kpiLabel { font-size: 12px; font-weight: 700; fill: #94a3b8; }
+      .kpiVal { font-size: 26px; font-weight: 800; fill: #f8fafc; }
+      .kpiSub { font-size: 11.5px; fill: #cbd5e1; }
+      .rowLabel { font-size: 13px; font-weight: 700; fill: #e2e8f0; }
+      .rowSub { font-size: 11px; fill: #94a3b8; }
+      .valText { font-size: 12.5px; font-weight: 800; fill: #f8fafc; }
+      .small { font-size: 11.5px; fill: #cbd5e1; }
+      .tiny { font-size: 10.5px; fill: #94a3b8; }
+      .tierTitle { font-size: 17px; font-weight: 800; fill: #f8fafc; }
+      .tierBig { font-size: 21px; font-weight: 800; }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1600" height="1060" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <rect x="28" y="22" width="1544" height="82" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.5"/>
+  <rect x="44" y="34" width="302" height="24" rx="12" fill="url(#goldBar)"/>
+  <text x="195" y="50" text-anchor="middle" class="sans badge">RTX 5070 Ti 16GB Real Silicon • v2.20.0+</text>
+  <text x="362" y="52" class="sans title">16GB Blackwell Post-Acceleration — Zero-Spill FLIST 3.0 bpw &amp; NVFP4 Ceiling</text>
+  <text x="46" y="84" class="sans sub">Physical NVIDIA GeForce RTX 5070 Ti 16GB (sm_120a, 70 SMs, Driver 595.99.02) • Qwen4-35B-A3B • --kv nvfp4 (5,760 B/tok) • --engram-ssd (O_DIRECT) • 100% 0-ULP • memcheck 0 errors</text>
+
+  <!-- 4 Top KPI Cards -->
+  <rect x="28" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#10b981" stroke-width="1.4"/>
+  <text x="46" y="142" class="sans kpiLabel">FLIST 3.0 bpw Solo (40/40 VRAM Zero-Spill)</text>
+  <text x="46" y="178" class="sans kpiVal" fill="#34d399">169.0 <tspan font-size="14" fill="#cbd5e1">tok/s</tspan> <tspan font-size="16" fill="#fde047">7.39×</tspan></text>
+  <text x="46" y="205" class="sans kpiSub">PresetA 22.0 → 162.6 (7.39×) • PresetB 169.0 • 0-ULP</text>
+
+  <rect x="418" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="436" y="142" class="sans kpiLabel">FLIST 3.0 bpw 16K Prefill &amp; C=4 Parallel</text>
+  <text x="436" y="178" class="sans kpiVal" fill="#38bdf8">2,225 <tspan font-size="13" fill="#cbd5e1">16K</tspan> / 439.5 <tspan font-size="13" fill="#cbd5e1">C=4</tspan></text>
+  <text x="436" y="205" class="sans kpiSub">16K Prefill 4.40× • 16K Decode 9.43× (154.6 tok/s)</text>
+
+  <rect x="808" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="826" y="142" class="sans kpiLabel">Official NVFP4 (BF16-Class KLD 0.0015)</text>
+  <text x="826" y="178" class="sans kpiVal" fill="#fde047">60.3 <tspan font-size="13" fill="#cbd5e1">16K</tspan> / 219.5 <tspan font-size="13" fill="#cbd5e1">C=8</tspan></text>
+  <text x="826" y="205" class="sans kpiSub">27/40 VRAM + Bevy Spill • 64K 56.7 tok/s (-6%)</text>
+
+  <rect x="1198" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="1216" y="142" class="sans kpiLabel">BasinKV + --engram-ssd Context Ceiling</text>
+  <text x="1216" y="178" class="sans kpiVal" fill="#c084fc">2M – 20M <tspan font-size="14" fill="#cbd5e1">tokens</tspan></text>
+  <text x="1216" y="205" class="sans kpiSub">-20.3 GiB RAM (-0.3% Decode) • 32–128 GB Host RAM</text>
+
+  <!-- LEFT PANEL: FLIST 3.0 bpw Before vs After Breakthrough -->
+  <rect x="28" y="240" width="764" height="476" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="270" class="sans secTitle">1. Speed Mode — FLIST 3.0 bpw Zero-Spill (#576)</text>
+  <text x="48" y="290" class="sans secSub">Fixed +820 MiB L0 VRAM over-estimate → 40/40 VRAM (0 HostPinned) + Blackwell PDL &amp; s_lut4 preload</text>
+
+  <!-- Legend -->
+  <rect x="498" y="258" width="14" height="10" rx="2" fill="url(#slateBar)"/>
+  <text x="518" y="267" class="sans tiny">v2.19.3 (38/40)</text>
+  <rect x="626" y="258" width="14" height="10" rx="2" fill="url(#emeraldBar)"/>
+  <text x="646" y="267" class="sans tiny">v2.20.0 (40/40)</text>
+
+  <!-- Bar 1: Solo PresetA -->
+  <text x="48" y="328" class="sans rowLabel">Solo Decode (PresetA)</text>
+  <text x="48" y="344" class="sans rowSub">N=5 ABBA • +0.62% PDL</text>
+  <rect x="236" y="314" width="536" height="16" rx="4" fill="#1e293b"/>
+  <rect x="236" y="314" width="44" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="288" y="326" class="sans tiny" fill="#cbd5e1">22.0 tok/s</text>
+  <rect x="236" y="334" width="536" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="334" width="328" height="22" rx="5" fill="url(#emeraldBar)"/>
+  <text x="248" y="350" class="sans valText" fill="#06281e">162.6 tok/s  •  7.39× (+639%, 0-ULP)</text>
+
+  <!-- Bar 2: Solo PresetB -->
+  <text x="48" y="392" class="sans rowLabel">Solo Decode (PresetB)</text>
+  <text x="48" y="408" class="sans rowSub">40/40 VRAM • 0-ULP</text>
+  <rect x="236" y="378" width="536" height="16" rx="4" fill="#1e293b"/>
+  <rect x="236" y="378" width="76" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="320" y="390" class="sans tiny" fill="#cbd5e1">37.9 tok/s (39/40)</text>
+  <rect x="236" y="398" width="536" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="398" width="342" height="22" rx="5" fill="url(#emeraldBar)"/>
+  <text x="248" y="414" class="sans valText" fill="#06281e">169.0 tok/s  •  4.46× (+346%)</text>
+
+  <!-- Bar 3: 16K Post-Prefill Decode -->
+  <text x="48" y="456" class="sans rowLabel">16K Post-Prefill Decode</text>
+  <text x="48" y="472" class="sans rowSub">Long ctx • --kv nvfp4</text>
+  <rect x="236" y="442" width="536" height="16" rx="4" fill="#1e293b"/>
+  <rect x="236" y="442" width="33" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="277" y="454" class="sans tiny" fill="#cbd5e1">16.4 tok/s</text>
+  <rect x="236" y="462" width="536" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="462" width="312" height="22" rx="5" fill="url(#cyanBar)"/>
+  <text x="248" y="478" class="sans valText" fill="#082032">154.6 tok/s  •  9.43× (+843%, 0-ULP)</text>
+
+  <!-- Bar 4: 16K Cold Prefill -->
+  <text x="48" y="520" class="sans rowLabel">16K Cold Prefill</text>
+  <text x="48" y="536" class="sans rowSub">--kv nvfp4 • 0-ULP</text>
+  <rect x="236" y="506" width="536" height="16" rx="4" fill="#1e293b"/>
+  <rect x="236" y="506" width="112" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="356" y="518" class="sans tiny" fill="#cbd5e1">505.4 tok/s</text>
+  <rect x="236" y="526" width="536" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="526" width="496" height="22" rx="5" fill="url(#cyanBar)"/>
+  <text x="248" y="542" class="sans valText" fill="#082032">2,225.3 tok/s  •  4.40× (+340%)</text>
+
+  <!-- Bar 5: MultiSeq C=4 -->
+  <text x="48" y="584" class="sans rowLabel">Multi-Slot C=4</text>
+  <text x="48" y="600" class="sans rowSub">109.9 tok/s per slot</text>
+  <rect x="236" y="570" width="536" height="16" rx="4" fill="#1e293b"/>
+  <rect x="236" y="570" width="290" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="534" y="582" class="sans tiny" fill="#cbd5e1">274.6 tok/s (68.6/slot)</text>
+  <rect x="236" y="590" width="536" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="590" width="464" height="22" rx="5" fill="url(#purpleBar)"/>
+  <text x="248" y="606" class="sans valText" fill="#ffffff">439.5 tok/s  •  1.60× (+60.1%, PASS)</text>
+
+  <!-- Callout inside Left Panel -->
+  <rect x="46" y="636" width="728" height="62" rx="10" fill="#17233d" stroke="#10b981" stroke-width="1"/>
+  <text x="62" y="658" class="sans rowLabel" fill="#34d399">Why 7.39×? Exact Per-Layer Sizing Eliminated False PCIe Spill</text>
+  <text x="62" y="681" class="sans small">Layers 4..39 are ~292 MiB (not L0's ~318 MiB). Exact accounting keeps full 768 MiB reserve &amp; 40/40 VRAM.</text>
+
+  <!-- RIGHT PANEL: Official NVFP4 Accuracy & Concurrency Mode -->
+  <rect x="808" y="240" width="764" height="476" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="828" y="270" class="sans secTitle">2. Max-Accuracy Mode — Official NVFP4 + Bevy Spill + --engram-ssd</text>
+  <text x="828" y="290" class="sans secSub">27/40 VRAM + 13/40 HostPinned Bevy Spill (14.56–14.68 / 15.47 GiB) • BF16-class KLD 0.0015 • 0-ULP vs 72 GB</text>
+
+  <!-- Bar 1: 2K / 16K Solo -->
+  <text x="828" y="330" class="sans rowLabel">2K / 16K Solo (--spec 0)</text>
+  <text x="828" y="346" class="sans rowSub">0.0% drop from 2K → 16K</text>
+  <rect x="1044" y="320" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="320" width="140" height="24" rx="6" fill="url(#goldBar)"/>
+  <text x="1192" y="337" class="sans valText" fill="#fde047">60.3 tok/s <tspan font-size="11.5" fill="#94a3b8">(Prefill 896 / 807 tok/s • 0-ULP)</tspan></text>
+
+  <!-- Bar 2: 64K Solo -->
+  <text x="828" y="382" class="sans rowLabel">64K Long-Context Solo</text>
+  <text x="828" y="398" class="sans rowSub">26/40 VRAM • +360 MiB KV</text>
+  <rect x="1044" y="372" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="372" width="131" height="24" rx="6" fill="url(#emeraldBar)"/>
+  <text x="1183" y="389" class="sans valText">56.7 tok/s <tspan font-size="11.5" fill="#94a3b8">(-6.0% vs 2K • Prefill 738.2 tok/s)</tspan></text>
+
+  <!-- Bar 3: C=4 -->
+  <text x="828" y="434" class="sans rowLabel">Multi-Slot C=4 (Bevy)</text>
+  <text x="828" y="450" class="sans rowSub">Bevy cache hit 44.2%</text>
+  <rect x="1044" y="424" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="424" width="344" height="24" rx="6" fill="url(#cyanBar)"/>
+  <text x="1396" y="441" class="sans valText" fill="#38bdf8">148.6 tok/s <tspan font-size="11" fill="#e2e8f0">(37.1/slot)</tspan></text>
+
+  <!-- Bar 4: C=8 -->
+  <text x="828" y="486" class="sans rowLabel">Multi-Slot C=8 (Bevy)</text>
+  <text x="828" y="502" class="sans rowSub">3.64× vs Solo • 0-ULP</text>
+  <rect x="1044" y="476" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="476" width="504" height="24" rx="6" fill="url(#purpleBar)"/>
+  <text x="1296" y="493" text-anchor="middle" class="sans valText" fill="#ffffff">219.5 tok/s Total (27.4 tok/s/slot)</text>
+
+  <!-- Mode Comparison Box -->
+  <rect x="826" y="524" width="728" height="174" rx="10" fill="#142038" stroke="#f59e0b" stroke-width="1.1"/>
+  <text x="844" y="548" class="sans rowLabel" fill="#fde047">16 GB Mode Selection Guide (RTX 5070 Ti 16 GB, Both 0-ULP &amp; memcheck 0 errors)</text>
+  <line x1="842" y1="560" x2="1538" y2="560" stroke="#253553" stroke-width="1"/>
+  <text x="844" y="582" class="sans rowLabel" fill="#34d399">1. FLIST 3.0 bpw (Speed Champion — 40/40 VRAM Zero-Spill)</text>
+  <text x="844" y="602" class="sans small">• Solo <tspan font-weight="800" fill="#34d399">162.6–169.0 tok/s</tspan> • 16K Prefill <tspan font-weight="800" fill="#38bdf8">2,225 tok/s</tspan> • C=4 <tspan font-weight="800" fill="#c084fc">439.5 tok/s</tspan> (2.7× faster Solo vs NVFP4)</text>
+  <text x="844" y="622" class="sans tiny">• Best for interactive coding, chat, and high-FPS local serving on 16 GB VRAM.</text>
+  <text x="844" y="648" class="sans rowLabel" fill="#fde047">2. Official NVFP4 (Accuracy &amp; Ultra-Long Context — Bevy + BasinKV + --engram-ssd)</text>
+  <text x="844" y="668" class="sans small">• BF16-class <tspan font-weight="800" fill="#fde047">KLD 0.0015</tspan> • Solo 60.3 / C=8 219.5 tok/s • <tspan font-weight="800" fill="#c084fc">2M–20M</tspan> total context (-20.3 GiB RAM via SSD)</text>
+  <text x="844" y="688" class="sans tiny">• Best for highest reasoning accuracy and massive multi-slot 512K/1M agent contexts.</text>
+
+  <!-- BOTTOM FULL-WIDTH PANEL: Host RAM Tier Matrix -->
+  <rect x="28" y="732" width="1544" height="296" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="762" class="sans secTitle">3. Host RAM Tier Context Matrix (16 GB RTX 5070 Ti + NVFP4 BasinKV 5,760 B/tok + --engram-ssd)</text>
+  <text x="48" y="782" class="sans secSub">Engram NVMe SSD O_DIRECT frees 20.3–38.1 GiB RAM at -0.3% Decode / -4.3% 32.7K Prefill • ExactFp32 Resting GDN default under --kv nvfp4 (0-ULP restore)</text>
+
+  <!-- 32 GB -->
+  <rect x="46" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#f59e0b" stroke-width="1.4"/>
+  <rect x="46" y="798" width="364" height="36" rx="12" fill="#2a2215"/>
+  <text x="64" y="822" class="sans tierTitle" fill="#fde047">32 GB Host RAM</text>
+  <text x="394" y="821" text-anchor="end" class="sans small" fill="#fde047">SSD Required</text>
+  <text x="64" y="856" class="sans tiny" fill="#fca5a5">RAM Engram: ✕ OOM / Swap (33.2 &gt; 32 GB)</text>
+  <text x="64" y="886" class="sans tierBig" fill="#34d399">~3.2M tok <tspan font-size="12" fill="#cbd5e1">(18.5 GiB KV)</tspan></text>
+  <rect x="64" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="78" y="920" class="sans rowLabel" fill="#38bdf8">Recommended Parallel (Zero Swap)</text>
+  <text x="78" y="940" class="sans valText" fill="#fde047">512K × 4 = 2M tokens (11.25 GiB KV)</text>
+  <text x="64" y="974" class="sans small">• Single 1M ctx (5.63 GiB) fits comfortably</text>
+  <text x="64" y="994" class="sans tiny" fill="#fde047">• Use --engram-ssd --engram-ssd-cache-mib 256</text>
+
+  <!-- 64 GB -->
+  <rect x="426" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#10b981" stroke-width="1.4"/>
+  <rect x="426" y="798" width="364" height="36" rx="12" fill="#0f2922"/>
+  <text x="444" y="822" class="sans tierTitle" fill="#34d399">64 GB Host RAM</text>
+  <text x="774" y="821" text-anchor="end" class="sans small" fill="#34d399">Sweet Spot ★</text>
+  <text x="444" y="856" class="sans tiny" fill="#7dd3fc">RAM Engram: ○ ~5.4M tok (30.2 GiB KV)</text>
+  <text x="444" y="886" class="sans tierBig" fill="#34d399">~9.0M tok <tspan font-size="12" fill="#cbd5e1">(50.5 GiB KV)</tspan></text>
+  <rect x="444" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="458" y="920" class="sans rowLabel" fill="#38bdf8">Recommended Multi-Agent Parallel</text>
+  <text x="458" y="940" class="sans valText" fill="#34d399">1M × 8 or 512K × 16 = 8M tokens</text>
+  <text x="444" y="974" class="sans small">• --engram-ssd boosts KV budget +67%</text>
+  <text x="444" y="994" class="sans tiny" fill="#34d399">• Real C=8 speed: 219.5 tok/s (27.4/slot)</text>
+
+  <!-- 96 GB -->
+  <rect x="806" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#38bdf8" stroke-width="1.4"/>
+  <rect x="806" y="798" width="364" height="36" rx="12" fill="#0f2338"/>
+  <text x="824" y="822" class="sans tierTitle" fill="#38bdf8">96 GB Host RAM</text>
+  <text x="1154" y="821" text-anchor="end" class="sans small" fill="#38bdf8">RAM or SSD</text>
+  <text x="824" y="856" class="sans tiny" fill="#7dd3fc">RAM Engram: ○ ~11.1M tok (62.2 GiB KV)</text>
+  <text x="824" y="886" class="sans tierBig" fill="#38bdf8">~14.6M tok <tspan font-size="12" fill="#cbd5e1">(82.5 GiB KV)</tspan></text>
+  <rect x="824" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="838" y="920" class="sans rowLabel" fill="#38bdf8">Recommended Parallel</text>
+  <text x="838" y="940" class="sans valText" fill="#38bdf8">1M × 10 (RAM) / 1M × 14 (SSD)</text>
+  <text x="824" y="974" class="sans small">• Zero SSD traffic needed for 10M tokens</text>
+  <text x="824" y="994" class="sans tiny" fill="#38bdf8">• Hot Basin: 11.25 MiB/slot in VRAM</text>
+
+  <!-- 128 GB -->
+  <rect x="1186" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#a855f7" stroke-width="1.4"/>
+  <rect x="1186" y="798" width="364" height="36" rx="12" fill="#23143d"/>
+  <text x="1204" y="822" class="sans tierTitle" fill="#c084fc">128 GB Host RAM</text>
+  <text x="1534" y="821" text-anchor="end" class="sans small" fill="#c084fc">Max Ceiling</text>
+  <text x="1204" y="856" class="sans tiny" fill="#d8b4fe">RAM Engram: ○ ~16.8M tok (94.2 GiB KV)</text>
+  <text x="1204" y="886" class="sans tierBig" fill="#c084fc">~20.3M tok <tspan font-size="12" fill="#cbd5e1">(114.5 GiB KV)</tspan></text>
+  <rect x="1204" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="1218" y="920" class="sans rowLabel" fill="#c084fc">Recommended Parallel</text>
+  <text x="1218" y="940" class="sans valText" fill="#c084fc">1M × 16 (RAM) / 1M × 20 (SSD)</text>
+  <text x="1204" y="974" class="sans small">• 16–20 simultaneous 1M contexts on 16 GB GPU</text>
+  <text x="1204" y="994" class="sans tiny" fill="#c084fc">• ExactFp32 resting GDN: 0-ULP restore</text>
+
+  <!-- Footer -->
+  <text x="28" y="1048" class="sans tiny">LeanSonic v2.20.0+ (2026-12-08) • Receipts: docs/benchmarks/cuda_next_576_20261207.md &amp; qwen4_16gb_ceiling_562_563_20261207.md • MIT License</text>
+  <text x="1572" y="1048" text-anchor="end" class="sans tiny">Measured on physical NVIDIA GeForce RTX 5070 Ti 16GB (Driver 595.99.02)</text>
+</svg>
