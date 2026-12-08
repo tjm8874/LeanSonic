@@ -353,6 +353,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     let mut temp = 0.0f32;
     let mut top_p = 1.0f32;
     let mut seed = 42u64;
+    let mut allow_synthetic = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -434,6 +435,9 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             "--cpu-governor" => {
                 env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
             }
+            "--synthetic" => {
+                allow_synthetic = true;
+            }
             "--temp" | "--temperature" => {
                 i += 1;
                 temp = args
@@ -471,6 +475,12 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     // Real Blackwell GPU execution when `--weights <dir>` is supplied!
     if let Some(dir_str) = weights_dir {
         let dir = Path::new(&dir_str);
+        if !dir.is_dir() {
+            return Err(format!(
+                "weights directory not found: {} (download weights first; e.g. `hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./weights/Qwen4-35B-A3B-NVFP4`)",
+                dir.display()
+            ));
+        }
         if is_qwen4_35b_dir(dir) {
             let tok_path = if dir.join("tokenizer.json").exists() {
                 dir.join("tokenizer.json")
@@ -929,6 +939,18 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             );
         }
         return Ok(());
+    }
+
+    let ci_json_smoke = emit_json && env::var("CI").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !(allow_synthetic || ci_json_smoke) {
+        return Err(
+            "--weights <dir> is required for `-p` inference (pass `--synthetic` for the CPU dummy demo, or run `leansonic info` / `leansonic verify-parity` without a GPU)".to_string(),
+        );
+    }
+    if !allow_synthetic && ci_json_smoke {
+        eprintln!(
+            "[NOTE] CI detected without `--weights`; running synthetic CPU smoke path (pass `--synthetic` explicitly outside CI)"
+        );
     }
 
     let req = GenerationRequest {
@@ -2457,6 +2479,12 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 
     if let Some(dir_str) = weights_dir {
         let dir = Path::new(&dir_str);
+        if !dir.is_dir() {
+            return Err(format!(
+                "weights directory not found: {} (download weights first; e.g. `hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./weights/Qwen4-35B-A3B-NVFP4`)",
+                dir.display()
+            ));
+        }
         if is_qwen4_35b_dir(dir) {
             let tok_path = if dir.join("tokenizer.json").exists() {
                 dir.join("tokenizer.json")

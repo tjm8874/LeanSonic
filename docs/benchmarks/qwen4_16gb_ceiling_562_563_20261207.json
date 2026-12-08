@@ -13,10 +13,21 @@
       "arch": "sm_120a"
     },
     "nvme_engram_host": {
-      "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (with 15384 MiB cap for cross-check)",
+      "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (with LEANSONIC_VRAM_BUDGET_MIB=15384 cap for cross-check)",
+      "driver": "595.99.02",
+      "nvcc": "13.0.88",
       "storage": "PCIe NVMe SSD (O_DIRECT=true)",
       "arch": "sm_120a"
     }
+  },
+  "repro_command": "./target/release/leansonic --kv nvfp4 --engram-ssd bench --weights ./weights/Qwen4-35B-A3B-NVFP4 --tokens synth:16384 --gen 64 --spec 0 --repeat 2",
+  "capped_pro5000_15384mib_nvfp4_vs_flist3bpw_crosscheck": {
+    "vram_budget_mib": 15384,
+    "nvfp4_16k_solo_tok_s": 73.3,
+    "nvfp4_16k_dflash2_spec3_tok_s": 87.2,
+    "flist_3bpw_2k_solo_tok_s": 19.5,
+    "ratio_nvfp4_over_flist3bpw_capped_host": 3.75,
+    "ratio_rtx5070ti_60_3_over_flist3bpw": 3.09
   },
   "rtx_5070_ti_16gb_measurements": {
     "solo_2k": {
