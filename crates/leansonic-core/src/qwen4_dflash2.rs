@@ -685,10 +685,29 @@ impl Qwen4DFlash2Drafter {
             &[Q4_DF2_VOCAB, Q4_DF2_RANK],
         )?;
         let inv_freq = DeviceBuf::from_host_bytes(ctx, &inv_freq)?;
-        let use_compact = !has_cert_head
-            && std::env::var("LEANSONIC_DF2_COMPACT_VOCAB")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+        let (free_now, _) = ctx.mem_info()?;
+        let _ = free_before;
+        // Issue #595 Track 3: Dynamic Context-Union FR-Spec Token-Map (`65,536` rows = `64 MiB` Q4_64,
+        // fits inside Blackwell L2 while target verification remains full `248,320` vocab = `0-ULP`!).
+        // Enabled by default when `>= 2 GiB` VRAM is free; set `LEANSONIC_DF2_FRSPEC_VOCAB=0` to disable.
+        let frspec_vocab: Option<usize> = match std::env::var("LEANSONIC_DF2_FRSPEC_VOCAB") {
+            Ok(v) => v
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| (4096..Q4_DF2_VOCAB).contains(&n)),
+            Err(_) => {
+                if free_now >= (2usize << 30) {
+                    Some(65_536)
+                } else {
+                    None
+                }
+            }
+        };
+        let use_compact = frspec_vocab.is_some()
+            || (!has_cert_head
+                && std::env::var("LEANSONIC_DF2_COMPACT_VOCAB")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false));
         let scr = Q4Df2Scratch::alloc(ctx, has_cert_head && !use_compact)?;
         let tap_cap = Q4_DF2_WINDOW;
         let taps_buf = DeviceBuf::alloc_zeroed(ctx, Q4_DF2_TAPS * tap_cap * Q4_DF2_D * 4)?;
@@ -697,18 +716,17 @@ impl Qwen4DFlash2Drafter {
         let v_ring_all = DeviceBuf::alloc_zeroed(ctx, ring_bytes)?;
         let pinned_out = PinnedHostBuf::alloc_zeroed(ctx, n_seqs * 2048)?;
 
-        // When `Q4CertHeadGpu` is active (`has_cert_head`), share its `247 us` `mxf4nvf4` Tensor Core
-        // proxy head across ALL `248,320` Qwen4 BPE tokens (`0 B` extra draft-head VRAM!).
-        let (free_now, _) = ctx.mem_info()?;
-        let _ = free_before;
+        // When `Q4CertHeadGpu` is active (`has_cert_head`) and compact FR-Spec is disabled, share its
+        // `247 us` `mxf4nvf4` Tensor Core proxy head across ALL `248,320` Qwen4 BPE tokens (`0 B` extra VRAM!).
         let build_q4 = !has_cert_head
             && match target_head {
                 Q4TargetHeadRef::Bf16 { .. } => true,
                 Q4TargetHeadRef::Q8Row { .. } => free_now >= (1200usize << 20),
             };
-        let head_is_q8 = use_compact && free_now >= (4usize << 30);
+        let head_is_q8 = use_compact && frspec_vocab.is_none() && free_now >= (4usize << 30);
         let (head_q4, compact_vocab) = if use_compact {
-            let (codes, scales, cv) = Self::build_compact_head(ctx, &fns, target_head, head_is_q8)?;
+            let (codes, scales, cv) =
+                Self::build_compact_head(ctx, &fns, target_head, head_is_q8, frspec_vocab)?;
             (Some((codes, scales)), Some(cv))
         } else if build_q4 {
             (Some(Self::build_head_q4(ctx, &fns, target_head)?), None)
@@ -890,14 +908,22 @@ impl Qwen4DFlash2Drafter {
         fns: &Q4Df2Kernels,
         target_head: Q4TargetHeadRef,
         use_q8: bool,
+        frspec_vocab: Option<usize>,
     ) -> Result<(DeviceBuf, DeviceBuf, Df2CompactVocab), String> {
         let specials = Q4_DF2_VOCAB.saturating_sub(Q4_DF2_COMPACT_SPECIAL_START);
-        let static_est = Q4_DF2_COMPACT_BASE + specials;
-        let cap = (static_est + Q4_DF2_COMPACT_EXTRA).div_ceil(16) * 16;
+        let (base_target, extra_target) = if let Some(total) = frspec_vocab {
+            let extra = (total / 8).clamp(512, 4096);
+            let base = total.saturating_sub(specials + extra).max(2048);
+            (base, extra)
+        } else {
+            (Q4_DF2_COMPACT_BASE, Q4_DF2_COMPACT_EXTRA)
+        };
+        let static_est = base_target + specials;
+        let cap = (static_est + extra_target).div_ceil(16) * 16;
         let mut seen = vec![0u64; Q4_DF2_VOCAB.div_ceil(64)];
         let mut host_ids = vec![-1i32; cap];
         let mut valid_base = 0usize;
-        for tid in (0..Q4_DF2_COMPACT_BASE.min(Q4_DF2_VOCAB))
+        for tid in (0..base_target.min(Q4_DF2_VOCAB))
             .chain(Q4_DF2_COMPACT_SPECIAL_START.min(Q4_DF2_VOCAB)..Q4_DF2_VOCAB)
         {
             let w = tid >> 6;

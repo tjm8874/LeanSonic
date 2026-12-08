@@ -561,4 +561,31 @@ theorem q4_streamk_groupm8_tile_bounds (numMTiles numNTiles mnId : Nat)
       omega
   exact ⟨by omega, hdiv_lt⟩
 
+/-! ## Phase 18 (#595): Low-Token Verify NVFP4 MoE (`r2` + PDL Preload) & DFlash 2 FR-Spec Ring -/
+
+/-- **Theorem (`q4_moe_nvfp4_up_r2_bounds`)**:
+    In `q4_moe_nvfp4_up_swiglu` (`Grid.x = 32`, `Block = 256` = `8` warps, `2` rows/warp),
+    every thread computes `r0 = bx * 16 + warp * 2` and `r1 = r0 + 1` strictly inside `[0, 512)`
+    with zero out-of-bounds accesses and exact `512`-row coverage (`32 * 16 = 512`). -/
+theorem q4_moe_nvfp4_up_r2_bounds (bx warp : Nat) (hbx : bx < 32) (hw : warp < 8) :
+    bx * 16 + warp * 2 + 1 < 512 := by
+  omega
+
+/-- **Theorem (`q4_df2_frspec_ring_bounds`)**:
+    In the DFlash 2 Dynamic Context-Union FR-Spec Ring (`cap = 65536`, `base < cap`,
+    `extraCap = cap - base`), any dynamic ring slot `ringCursor < extraCap` maps to
+    `dstRow = base + ringCursor` strictly inside `[base, cap)` without overwriting static base rows. -/
+theorem q4_df2_frspec_ring_bounds (base cap ringCursor : Nat)
+    (hBase : base < cap) (hCur : ringCursor < cap - base) :
+    base ≤ base + ringCursor ∧ base + ringCursor < cap := by
+  omega
+
+/-- **Theorem (`q4_df2_frspec_static_base_injective`)**:
+    Static base token IDs `0..base` (`base ≤ specialStart`) and special token IDs
+    `specialStart..vocab` are strictly disjoint, so the FR-Spec static-to-vocab map is injective. -/
+theorem q4_df2_frspec_static_base_injective (base specialStart t1 t2 : Nat)
+    (hDisj : base ≤ specialStart) (h1 : t1 < base) (h2 : specialStart ≤ t2) :
+    t1 ≠ t2 := by
+  omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

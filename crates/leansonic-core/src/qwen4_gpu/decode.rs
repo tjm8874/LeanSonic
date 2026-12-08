@@ -418,7 +418,7 @@ impl Qwen4GpuEngine {
                         ];
                         self.launch_pdl(
                             self.fns.moe_nvfp4_up_swiglu,
-                            (Q4_MOE_FF / 8) as u32,
+                            (Q4_MOE_FF / 16) as u32,
                             Q4_TOP_K as u32,
                             256,
                             &mut a1,
