@@ -1,0 +1,71 @@
+{
+  "issue": 602,
+  "date_utc": "2026-12-08",
+  "commit": "9ebd721",
+  "audit_pass": true,
+  "pillar_a_long_context_nvfp4": {
+    "needle_128k": {
+      "input_tokens": 131072,
+      "depths_pct": [7, 33, 67, 91],
+      "passed": 4,
+      "total": 4,
+      "nonfinite_logits": 0,
+      "repeat_loops": 0,
+      "prefill_tok_s_min": 20430.8,
+      "prefill_tok_s_max": 20592.0
+    },
+    "needle_256k": {
+      "input_tokens": 262144,
+      "depths_pct": [7, 91],
+      "passed": 2,
+      "total": 2,
+      "nonfinite_logits": 0,
+      "repeat_loops": 0,
+      "prefill_tok_s_min": 18038.5,
+      "prefill_tok_s_max": 18089.3
+    }
+  },
+  "pillar_b_combos": {
+    "combo1_c16_dflash2_frspec_0ulp": {
+      "slots_passed": 16,
+      "slots_total": 16,
+      "logits_0ulp": true,
+      "tokens_sha256": "6845875c9fe30af7b15cb4e7141a9d7710ec66f0eafe81444518a1abc6607c89",
+      "memcheck_errors": 0
+    },
+    "combo2_statetier_16cycles_mtp": {
+      "park_restore_cycles": 16,
+      "mem_reduction_pct": 74.22,
+      "fp32_self_kld": 0.0,
+      "delta_kld": 0.05660921,
+      "top1_match": true,
+      "mtp_tokens_sha256": "6845875c9fe30af7b15cb4e7141a9d7710ec66f0eafe81444518a1abc6607c89",
+      "memcheck_errors": 0
+    },
+    "combo3_other_models_memcheck": {
+      "inkling2_memcheck_errors": 0,
+      "qwen38_memcheck_errors": 0
+    }
+  },
+  "pillar_c_cross_sku_16gb_vs_72gb": {
+    "qwen4_flist_3bpw": {
+      "rtx5070ti_16gb_vram_layers": "40/40",
+      "rtx5070ti_16gb_vram_gib": 14.73,
+      "rtx5070ti_16gb_tok_s_runs": [162.8, 162.8, 162.8],
+      "rtx5070ti_16gb_tok_s_med": 162.8,
+      "speed_floor_160_pass": true,
+      "rtxpro5000_72gb_tok_s": 194.1,
+      "tokens_sha256_16gb": "8ff81e444cae8a982a598131694b62c3850e3a4ec72f39df60d969415c0b25f2",
+      "tokens_sha256_72gb": "8ff81e444cae8a982a598131694b62c3850e3a4ec72f39df60d969415c0b25f2",
+      "cross_sku_0ulp_match": true
+    },
+    "inkling2_mini": {
+      "rtx5070ti_16gb_vram_layers": "20/24 (+4 spilled)",
+      "rtx5070ti_16gb_tok_s": 86.1,
+      "rtxpro5000_72gb_tok_s": 221.0,
+      "tokens_sha256_16gb": "ae4d1bd135c3beb41e9aa8fca178ef73b65e20742dd007a7828c8a6bf5da0a2b",
+      "tokens_sha256_72gb": "ae4d1bd135c3beb41e9aa8fca178ef73b65e20742dd007a7828c8a6bf5da0a2b",
+      "cross_sku_0ulp_match": true
+    }
+  }
+}
