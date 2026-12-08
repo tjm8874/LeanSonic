@@ -3356,6 +3356,33 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_qsa_flash_attn_2q_spa
 // + 2-Warp Parallel Softmax + Conditional `o_acc` Rescale + Fused `Block-128 INT8/FP8` Epilogue + PDL!
 // Grid: `(2, ceil(B / 2))`, Block: `128`.
 // ----------------------------------------------------------------------------
+// Fast Blackwell hardware E2M1x8 -> FP16x8 scaled unpack for In-Place NVFP4 QSA TC Prefill (`#578`).
+__device__ __forceinline__ uint4 q4_e2m1x8_to_f16x8_scaled(uint32_t w, uint32_t sc_h2) {
+    uint32_t h0, h1, h2, h3;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+    asm("{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %3, b3;\n\t"
+        "}\n"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(w));
+#else
+    h0 = q4_pack_f16x2(q4_e2m1_to_f32(w & 0xFu),         q4_e2m1_to_f32((w >> 4) & 0xFu));
+    h1 = q4_pack_f16x2(q4_e2m1_to_f32((w >> 8) & 0xFu),  q4_e2m1_to_f32((w >> 12) & 0xFu));
+    h2 = q4_pack_f16x2(q4_e2m1_to_f32((w >> 16) & 0xFu), q4_e2m1_to_f32((w >> 20) & 0xFu));
+    h3 = q4_pack_f16x2(q4_e2m1_to_f32((w >> 24) & 0xFu), q4_e2m1_to_f32((w >> 28) & 0xFu));
+#endif
+    return make_uint4(
+        q4_mul_f16x2(h0, sc_h2),
+        q4_mul_f16x2(h1, sc_h2),
+        q4_mul_f16x2(h2, sc_h2),
+        q4_mul_f16x2(h3, sc_h2));
+}
+
 extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_sparse(
     const float* __restrict__ q_in,
     const float* __restrict__ q_gate,
@@ -3401,6 +3428,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
             uint4 sK_raw[16][16];                  //  4,096 B
             uint4 sV_raw[16][16];                  //  4,096 B
         } i8;
+        struct {
+            uint4 sKV_f16[16][32];                 //  8,192 B (offset 0 == fp16.sK == i8.sV_f16)
+            uint4 sK_raw[16][8];                   //  2,048 B
+            uint4 sK_sc[16];                       //    256 B
+            uint4 sV_raw[16][8];                   //  2,048 B
+            uint4 sV_sc[16];                       //    256 B (`12,800 B <= 16,384 B`, 0 extra SMEM!)
+        } fp4;
         struct {
             int32_t a[2][516];                     //  4,128 B
             short lb_a_in_b[516];                  //  1,032 B
@@ -3531,7 +3565,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
 
     uint32_t q_reg[8][4];
     float q_sc0 = 0.0f, q_sc1 = 0.0f;
-    if (!kv_int8) {
+    if (kv_int8 != 1) {
         const int ks_base = dw_k * 8;
         #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
@@ -3638,7 +3672,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
     };
 
     auto issue_k_async = [&](int meta_st) __attribute__((always_inline)) {
-        if (!kv_int8) {
+        if (kv_int8 == 0) {
             #pragma unroll
             for (int s = 0; s < 4; ++s) {
                 const int j = s * 4 + warp;
@@ -3649,7 +3683,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                     reinterpret_cast<const uint4*>(k_cache) + hs * 32u + lane,
                     ok);
             }
-        } else {
+        } else if (kv_int8 == 1) {
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 const int idx = tid + s * 128;
@@ -3670,6 +3704,23 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                     reinterpret_cast<const uint32_t*>(k_scales) + t,
                     ok);
             }
+        } else {
+            const int j = tid >> 3;
+            const int q8 = tid & 7;
+            const bool ok = (s_kv_msk[meta_st][j] != 0u);
+            const size_t hs = ok ? (static_cast<size_t>(s_kv_tok[meta_st][j]) * kQ4QsaNKV + hkv) : 0u;
+            q4_mxf4::cp_async16_cg_pred(
+                &skv.fp4.sK_raw[j][q8],
+                reinterpret_cast<const uint4*>(k_cache) + hs * 8u + q8,
+                ok);
+            if (tid < 16) {
+                const bool ok_s = (s_kv_msk[meta_st][tid] != 0u);
+                const size_t hs_s = ok_s ? (static_cast<size_t>(s_kv_tok[meta_st][tid]) * kQ4QsaNKV + hkv) : 0u;
+                q4_mxf4::cp_async16_cg_pred(
+                    &skv.fp4.sK_sc[tid],
+                    reinterpret_cast<const uint4*>(k_scales) + hs_s,
+                    ok_s);
+            }
         }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -3677,7 +3728,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
     };
 
     auto issue_v_async = [&](int meta_st) __attribute__((always_inline)) {
-        if (!kv_int8) {
+        if (kv_int8 == 0) {
             #pragma unroll
             for (int s = 0; s < 4; ++s) {
                 const int j = s * 4 + warp;
@@ -3688,7 +3739,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                     reinterpret_cast<const uint4*>(v_cache) + hs * 32u + lane,
                     ok);
             }
-        } else {
+        } else if (kv_int8 == 1) {
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 const int idx = tid + s * 128;
@@ -3708,6 +3759,23 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                     &s_vs_u32[meta_st][tid],
                     reinterpret_cast<const uint32_t*>(v_scales) + t,
                     ok);
+            }
+        } else {
+            const int j = tid >> 3;
+            const int q8 = tid & 7;
+            const bool ok = (s_kv_msk[meta_st][j] != 0u);
+            const size_t hs = ok ? (static_cast<size_t>(s_kv_tok[meta_st][j]) * kQ4QsaNKV + hkv) : 0u;
+            q4_mxf4::cp_async16_cg_pred(
+                &skv.fp4.sV_raw[j][q8],
+                reinterpret_cast<const uint4*>(v_cache) + hs * 8u + q8,
+                ok);
+            if (tid < 16) {
+                const bool ok_s = (s_kv_msk[meta_st][tid] != 0u);
+                const size_t hs_s = ok_s ? (static_cast<size_t>(s_kv_tok[meta_st][tid]) * kQ4QsaNKV + hkv) : 0u;
+                q4_mxf4::cp_async16_cg_pred(
+                    &skv.fp4.sV_sc[tid],
+                    reinterpret_cast<const uint4*>(v_scales) + hs_s,
+                    ok_s);
             }
         }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -3733,10 +3801,31 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
 #endif
         __syncthreads();
 
+        if (kv_int8 == 2) {
+            uint32_t kw_raw[4];
+            uint32_t ks_h2[4];
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int j = s * 4 + warp;
+                kw_raw[s] = reinterpret_cast<const uint32_t*>(&skv.fp4.sK_raw[j][0])[lane];
+                const uint16_t sh = reinterpret_cast<const uint16_t*>(&skv.fp4.sK_sc[j])[lane >> 2];
+                ks_h2[s] = static_cast<uint32_t>(sh) * 0x00010001u;
+            }
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int j = s * 4 + warp;
+                skv.fp4.sKV_f16[j][lane ^ (j & 7)] = q4_e2m1x8_to_f16x8_scaled(kw_raw[s], ks_h2[s]);
+            }
+            __syncthreads();
+            if (tile + 1 < n_tiles) {
+                issue_k_async(nxt);
+            }
+        }
+
         float sp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         {
             const int j_k = dw_n * 8 + (lane & 7);
-            if (!kv_int8) {
+            if (kv_int8 != 1) {
                 const int c32_k_base = dw_k * 16;
                 #pragma unroll
                 for (int ks_pair = 0; ks_pair < 4; ++ks_pair) {
@@ -3786,7 +3875,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
         }
         __syncthreads();
 
-        if (tile + 1 < n_tiles) {
+        if (kv_int8 != 2 && tile + 1 < n_tiles) {
             issue_k_async(nxt);
         }
 
@@ -3797,7 +3886,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
             sp[2] += k1.z;
             sp[3] += k1.w;
             const int c0 = dw_n * 8 + tid4 * 2;
-            if (kv_int8) {
+            if (kv_int8 == 1) {
                 const float ks_c0 = f16_to_f32(static_cast<uint16_t>(s_ks_u32[st][c0 + 0] >> sc_shift));
                 const float ks_c1 = f16_to_f32(static_cast<uint16_t>(s_ks_u32[st][c0 + 1] >> sc_shift));
                 sp[0] *= ks_c0;
@@ -3889,7 +3978,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
             prep_tile_meta(st, tile + 2);
         }
 
-        if (kv_int8) {
+        if (kv_int8 == 1) {
             uint2 vw_raw[4];
             #pragma unroll
             for (int s = 0; s < 4; ++s) {
@@ -3910,6 +3999,25 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                     q4_mul_f16x2(h1, vs_h2),
                     q4_mul_f16x2(h2, vs_h2),
                     q4_mul_f16x2(h3, vs_h2));
+            }
+            __syncthreads();
+            if (tile + 1 < n_tiles) {
+                issue_v_async(nxt);
+            }
+        } else if (kv_int8 == 2) {
+            uint32_t vw_raw[4];
+            uint32_t vs_h2[4];
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int j = s * 4 + warp;
+                vw_raw[s] = reinterpret_cast<const uint32_t*>(&skv.fp4.sV_raw[j][0])[lane];
+                const uint16_t sh = reinterpret_cast<const uint16_t*>(&skv.fp4.sV_sc[j])[lane >> 2];
+                vs_h2[s] = static_cast<uint32_t>(sh) * 0x00010001u;
+            }
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int j = s * 4 + warp;
+                skv.fp4.sKV_f16[j][lane ^ (j & 7)] = q4_e2m1x8_to_f16x8_scaled(vw_raw[s], vs_h2[s]);
             }
             __syncthreads();
             if (tile + 1 < n_tiles) {
@@ -4386,7 +4494,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
     };
 
     auto issue_k_async = [&](int meta_st) __attribute__((always_inline)) {
-        if (!kv_int8) {
+        if (kv_int8 == 0) {
             #pragma unroll
             for (int s = 0; s < 4; ++s) {
                 const int j = s * 8 + warp;
@@ -4397,7 +4505,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
                     reinterpret_cast<const uint4*>(k_cache) + hs * 32u + lane,
                     ok);
             }
-        } else {
+        } else if (kv_int8 == 1) {
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 const int idx = tid + s * 256;
@@ -4418,6 +4526,23 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
                     reinterpret_cast<const uint32_t*>(k_scales) + t,
                     ok);
             }
+        } else {
+            const int j = tid >> 3;
+            const int q8 = tid & 7;
+            const bool ok = (s_kv_msk[meta_st][j] != 0u);
+            const size_t hs = ok ? (static_cast<size_t>(s_kv_tok[meta_st][j]) * kQ4QsaNKV + hkv) : 0u;
+            q4_mxf4::cp_async16_cg_pred(
+                &skv.sKV[1][j][q8],
+                reinterpret_cast<const uint4*>(k_cache) + hs * 8u + q8,
+                ok);
+            if (tid < 32) {
+                const bool ok_s = (s_kv_msk[meta_st][tid] != 0u);
+                const size_t hs_s = ok_s ? (static_cast<size_t>(s_kv_tok[meta_st][tid]) * kQ4QsaNKV + hkv) : 0u;
+                q4_mxf4::cp_async16_cg_pred(
+                    &skv.sKV[1][tid][8],
+                    reinterpret_cast<const uint4*>(k_scales) + hs_s,
+                    ok_s);
+            }
         }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -4425,7 +4550,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
     };
 
     auto issue_v_async = [&](int meta_st) __attribute__((always_inline)) {
-        if (!kv_int8) {
+        if (kv_int8 == 0) {
             #pragma unroll
             for (int s = 0; s < 4; ++s) {
                 const int j = s * 8 + warp;
@@ -4436,7 +4561,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
                     reinterpret_cast<const uint4*>(v_cache) + hs * 32u + lane,
                     ok);
             }
-        } else {
+        } else if (kv_int8 == 1) {
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 const int idx = tid + s * 256;
@@ -4456,6 +4581,23 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
                     &s_vs_u32[meta_st][tid],
                     reinterpret_cast<const uint32_t*>(v_scales) + t,
                     ok);
+            }
+        } else {
+            const int j = tid >> 3;
+            const int q8 = tid & 7;
+            const bool ok = (s_kv_msk[meta_st][j] != 0u);
+            const size_t hs = ok ? (static_cast<size_t>(s_kv_tok[meta_st][j]) * kQ4QsaNKV + hkv) : 0u;
+            q4_mxf4::cp_async16_cg_pred(
+                &skv.sKV[1][j][16 + q8],
+                reinterpret_cast<const uint4*>(v_cache) + hs * 8u + q8,
+                ok);
+            if (tid < 32) {
+                const bool ok_s = (s_kv_msk[meta_st][tid] != 0u);
+                const size_t hs_s = ok_s ? (static_cast<size_t>(s_kv_tok[meta_st][tid]) * kQ4QsaNKV + hkv) : 0u;
+                q4_mxf4::cp_async16_cg_pred(
+                    &skv.sKV[1][tid][24],
+                    reinterpret_cast<const uint4*>(v_scales) + hs_s,
+                    ok_s);
             }
         }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4484,7 +4626,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
 
         const bool active_qp = (s_pair_active[st][qp] != 0);
 
-        if (kv_int8) {
+        if (kv_int8 == 1) {
             uint2 kw_raw[4];
             #pragma unroll
             for (int s = 0; s < 4; ++s) {
@@ -4502,6 +4644,25 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
             }
             __syncthreads();
             // `sK_raw` (`&skv.sKV[1][j][0..15]`) is now free: prefetch `K_raw[tile + 1]` + `ks[tile + 1]` across the ENTIRE `Q*K^T + Softmax + V-unpack + P*V` tile!
+            if (tile + 1 < n_tiles) {
+                issue_k_async(nxt);
+            }
+        } else if (kv_int8 == 2) {
+            uint32_t kw_raw[4];
+            uint32_t ks_h2[4];
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int j = s * 8 + warp;
+                kw_raw[s] = reinterpret_cast<const uint32_t*>(&skv.sKV[1][j][0])[lane];
+                const uint16_t sh = reinterpret_cast<const uint16_t*>(&skv.sKV[1][j][8])[lane >> 2];
+                ks_h2[s] = static_cast<uint32_t>(sh) * 0x00010001u;
+            }
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int j = s * 8 + warp;
+                skv.sKV[0][j][lane ^ (j & 7)] = q4_e2m1x8_to_f16x8_scaled(kw_raw[s], ks_h2[s]);
+            }
+            __syncthreads();
             if (tile + 1 < n_tiles) {
                 issue_k_async(nxt);
             }
@@ -4546,7 +4707,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
                     qt15.x, qt15.y, qt15.z, qt15.w,
                     kb1_0, kb1_1);
             }
-            if (kv_int8) {
+            if (kv_int8 == 1) {
                 const int c0 = dw * 8 + tid4 * 2;
                 const float ks_c0 = f16_to_f32(static_cast<uint16_t>(s_ks_u32[st][c0 + 0] >> sc_shift));
                 const float ks_c1 = f16_to_f32(static_cast<uint16_t>(s_ks_u32[st][c0 + 1] >> sc_shift));
@@ -4656,7 +4817,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
             m1 = mn1;
         }
 
-        if (kv_int8) {
+        if (kv_int8 == 1) {
             if (tile + 2 < n_tiles) {
                 prep_tile_meta(st, tile + 2);
             }
@@ -4683,6 +4844,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
             }
             __syncthreads();
             // `sV_raw` (`&skv.sKV[1][j][16..31]`) is now free: prefetch `V_raw[tile + 1]` + `vs[tile + 1]` across `P*V + K-unpack + Q*K^T + Softmax`!
+            if (tile + 1 < n_tiles) {
+                issue_v_async(nxt);
+            }
+        } else if (kv_int8 == 2) {
+            if (tile + 2 < n_tiles) {
+                prep_tile_meta(st, tile + 2);
+            }
+            uint32_t vw_raw[4];
+            uint32_t vs_h2[4];
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int j = s * 8 + warp;
+                vw_raw[s] = reinterpret_cast<const uint32_t*>(&skv.sKV[1][j][16])[lane];
+                const uint16_t sh = reinterpret_cast<const uint16_t*>(&skv.sKV[1][j][24])[lane >> 2];
+                vs_h2[s] = static_cast<uint32_t>(sh) * 0x00010001u;
+            }
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int j = s * 8 + warp;
+                skv.sKV[0][j][lane ^ (j & 7)] = q4_e2m1x8_to_f16x8_scaled(vw_raw[s], vs_h2[s]);
+            }
+            __syncthreads();
             if (tile + 1 < n_tiles) {
                 issue_v_async(nxt);
             }

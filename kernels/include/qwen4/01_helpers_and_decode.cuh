@@ -2741,7 +2741,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_rest_quant_i8_vaxis(
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     amax = warp_max(amax);
     const float scale = amax * (1.0f / 127.0f);
-    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const float inv = (amax > 0.0f) ? (127.0f * ptx_rcp_nr(amax)) : 0.0f;
     if (lane == 0) dst_scale[row] = scale;
 
     auto q8 = [&](float x) -> uint32_t {

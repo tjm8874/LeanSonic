@@ -1317,7 +1317,7 @@ impl Qwen4GpuEngine {
                             .pf_scratch
                             .as_ref()
                             .filter(|pf_ref| {
-                                self.kv_mode != 2
+                                (self.kv_mode != 2 || b >= 512)
                                     && o_qfmt >= 0
                                     && b >= 32
                                     && b * 4096 <= pf_ref.flist_xq.byte_len

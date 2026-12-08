@@ -1,0 +1,82 @@
+{
+  "schema": "leansonic.cuda_next_audit.v2",
+  "issue": 578,
+  "release": "v2.21.0",
+  "date_utc": "2026-12-08",
+  "tool": "tjm8874/lean-verified-factory v0.5.0 scripts/cuda_next.py",
+  "driver_version": "595.99.02",
+  "cuda_arch": "sm_120a",
+  "gpu_primary": "NVIDIA RTX PRO 5000 72GB Blackwell (110 SMs, 96 MiB L2, 300 W)",
+  "gpu_cross_sku": "NVIDIA RTX PRO 4500 Blackwell (32 GB, 82 SMs)",
+  "model": "Qwen4-35B-A3B NVFP4 (MTP 1207 + DFlash 2, PresetB-Q6Q8, --kv nvfp4)",
+  "abba_rtx_pro_5000": {
+    "regime_b_pf16k_nvfp4_tok_s": {
+      "tokens": 16676,
+      "pairs": 5,
+      "samples_a": [8295.0, 8294.5, 8290.9, 8295.7, 8289.9],
+      "samples_b": [22982.8, 22952.8, 22945.4, 22989.9, 22973.8],
+      "median_a": 8294.5,
+      "median_b": 22973.8,
+      "warm_run1_b": 23495.1,
+      "speedup_x": 2.77,
+      "delta_pct": 176.98,
+      "pairs_won": "5/5",
+      "verdict": "KEEP"
+    },
+    "regime_b_pf64k_nvfp4_tok_s": {
+      "tokens": 65828,
+      "base_a": 7859.1,
+      "cand_b": 21459.6,
+      "speedup_x": 2.73,
+      "delta_pct": 173.05
+    },
+    "regime_c_c32_dflash2_gen256_tok_s": {
+      "pairs": 5,
+      "samples_a": [3761.6, 3745.5, 3741.1, 3727.5, 3725.2],
+      "samples_b": [4024.9, 4016.8, 4001.7, 3997.6, 3985.9],
+      "median_a": 3741.1,
+      "median_b": 4001.7,
+      "peak_b": 4056.8,
+      "delta_pct": 6.97,
+      "pairs_won": "5/5",
+      "zero_ulp": true,
+      "verdict": "KEEP"
+    },
+    "regime_c_c8_dflash2_gen256_tok_s": {
+      "pairs": 5,
+      "samples_a": [2599.0, 2600.7, 2600.1, 2600.1, 2600.3],
+      "samples_b": [2724.3, 2721.6, 2722.5, 2721.7, 2722.0],
+      "median_a": 2600.1,
+      "median_b": 2722.0,
+      "peak_b": 2727.5,
+      "delta_pct": 4.69,
+      "pairs_won": "5/5",
+      "zero_ulp": true,
+      "verdict": "KEEP"
+    },
+    "regime_a_non_regression": {
+      "solo_c1_tok_s": 276.8,
+      "dflash2_c1_struct_tok_s": 936.9,
+      "tokens_sha256": "19c94e1d7ef1a226234794a146bcc961bbd63da0a9cb77813d342b0fa4cf3234",
+      "zero_ulp": true
+    }
+  },
+  "cross_sku_rtx_pro_4500": {
+    "pf16k_nvfp4_base_tok_s": 5733.3,
+    "pf16k_nvfp4_cand_tok_s": 13604.5,
+    "pf16k_speedup_x": 2.37,
+    "c8_dflash2_base_tok_s": 2059.9,
+    "c8_dflash2_cand_tok_s": 2170.1,
+    "c8_delta_pct": 5.35
+  },
+  "gates": {
+    "lean4_theorems": 2158,
+    "lean4_sorry": 0,
+    "sass_stack_bytes": 0,
+    "sass_call_rel_noinc": 0,
+    "sass_odd_ur_ldgsts": 0,
+    "geforce_half_rate_mma": 0,
+    "memcheck_padding_65536_errors": 0,
+    "multiseq_c8_zero_ulp": true
+  }
+}

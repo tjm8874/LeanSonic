@@ -1976,6 +1976,188 @@ extern "C" __global__ void __launch_bounds__(256, 5) q4_cert_head_proxy_scan_mxf
     }
 }
 
+// CH3b. Wide-Batch (`17 <= M <= 64`) `mxf4nvf4.m16n8k64` Tensor Core Proxy Scan (`#578`).
+// Reuses each `128`-row vocab proxy weight tile across up to `64` rows (4x fewer DRAM scans at `C=8..32`),
+// `22,784 B` SMEM (`<= 64 KiB` carveout at `2 CTAs/SM`), `STACK: 0`, `100% 0-ULP` identical to `M <= 16`.
+// Grid: `(1940, 1)` (or shortlist grid), Block: `256`.
+extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_proxy_scan_mxf4_m64(
+    const uint4* __restrict__ proxy_w_u128,
+    const uint32_t* __restrict__ proxy_sc_u32,
+    const float* __restrict__ row_scale,
+    const uint2* x_codes_u64,
+    const uint2* x_sc_u64,
+    const float* x_gs,
+    float* __restrict__ out_hat_d,
+    uint64_t* proxy_best_u64,
+    int32_t M,
+    int32_t forbid_id,
+    int32_t fault_mode) {
+    using namespace q4_cert_head;
+    __shared__ uint32_t sm_x_codes[4][64][16]; // 16,384 B
+    __shared__ uint2 sm_x_sc[4][64];           //  2,048 B
+    __shared__ float sm_x_gs[64];              //    256 B
+    __shared__ uint64_t sm_best[64][8];        //  4,096 B -> Total 22,784 B
+
+    x_codes_u64 = pdl_in(x_codes_u64);
+    x_sc_u64 = pdl_in(x_sc_u64);
+    x_gs = pdl_in(x_gs);
+    proxy_best_u64 = pdl_in_mut(proxy_best_u64);
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int sfa_row = ((lane & 1) << 3) | g;
+    int blk_x = static_cast<int>(blockIdx.x);
+    if (gridDim.x < 1940u && blk_x >= static_cast<int>(gridDim.x) - 3) {
+        blk_x = 1940 - (static_cast<int>(gridDim.x) - blk_x);
+    }
+    const int tile16 = blk_x * 8 + warp_id;
+    constexpr int x_row_u128 = kQ4ChN64 * 4;
+
+    if (fault_mode == 3 && blockIdx.x == 0 && tid == 0) {
+        out_hat_d[64ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
+        return;
+    }
+
+    if (tid < 64) sm_x_gs[tid] = (tid < M) ? x_gs[tid] : 0.0f;
+    for (int idx = tid; idx < 64 * 8; idx += 256) sm_best[idx >> 3][idx & 7] = 0ULL;
+    __syncthreads();
+
+    float acc[8][4] = {};
+    const uint4* w_tile = (tile16 < kQ4ChVTiles16)
+        ? (proxy_w_u128 + static_cast<size_t>(tile16) * kQ4ChN64 * 32u)
+        : nullptr;
+    const uint32_t* sc_tile = (tile16 < kQ4ChVTiles16)
+        ? (proxy_sc_u32 + static_cast<size_t>(tile16) * kQ4ChN64 * 16u)
+        : nullptr;
+    const uint4* x_codes_u128 = reinterpret_cast<const uint4*>(x_codes_u64);
+    const int nt_lim = (M + 7) >> 3;
+
+    for (int ks_base = 0; ks_base < kQ4ChN64; ks_base += 4) {
+        #pragma unroll
+        for (int idx = tid; idx < 4 * 64 * 4; idx += 256) {
+            const int st = idx >> 8;
+            const int tok = (idx >> 2) & 63;
+            const int q4 = idx & 3;
+            uint4 val = make_uint4(0u, 0u, 0u, 0u);
+            if (tok < M) {
+                val = x_codes_u128[static_cast<size_t>(tok) * x_row_u128 + (ks_base + st) * 4 + q4];
+            }
+            *reinterpret_cast<uint4*>(&sm_x_codes[st][tok][q4 * 4]) = val;
+        }
+        {
+            const int st = tid >> 6;
+            const int tok = tid & 63;
+            sm_x_sc[st][tok] = (tok < M)
+                ? x_sc_u64[static_cast<size_t>(tok) * kQ4ChN64 + ks_base + st]
+                : make_uint2(0u, 0u);
+        }
+        __syncthreads();
+
+        if (tile16 < kQ4ChVTiles16) {
+            uint4 wa_cur = w_tile[ks_base * 32 + lane];
+            uint32_t raw_sc_cur = (lane < 16) ? sc_tile[ks_base * 16 + lane] : 0u;
+            uint32_t wsfa_cur = __shfl_sync(0xFFFFFFFFu, raw_sc_cur, sfa_row);
+
+            #pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                uint4 wa_nxt = make_uint4(0u, 0u, 0u, 0u);
+                uint32_t wsfa_nxt = 0u;
+                if (st + 1 < 4) {
+                    const int ks_nxt = ks_base + st + 1;
+                    wa_nxt = w_tile[ks_nxt * 32 + lane];
+                    const uint32_t raw_sc_nxt = (lane < 16) ? sc_tile[ks_nxt * 16 + lane] : 0u;
+                    wsfa_nxt = __shfl_sync(0xFFFFFFFFu, raw_sc_nxt, sfa_row);
+                }
+
+                #pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    if (nt < nt_lim) {
+                        const int tok_row = nt * 8 + g;
+                        const uint2 xsc2 = sm_x_sc[st][tok_row];
+                        #pragma unroll
+                        for (int u = 0; u < 2; ++u) {
+                            const uint32_t b0 = sm_x_codes[st][tok_row][u * 8 + t];
+                            const uint32_t b1 = sm_x_codes[st][tok_row][u * 8 + 4 + t];
+                            const uint32_t sfb = (u == 0) ? xsc2.x : xsc2.y;
+                            mma_nvfp4_m16n8k64(
+                                acc[nt], wa_cur, b0, b1, wsfa_cur, sfb,
+                                &sm_x_codes[st][0][0], &sm_x_sc[st][0], nt, u, lane);
+                        }
+                    }
+                }
+
+                wa_cur = wa_nxt;
+                wsfa_cur = wsfa_nxt;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tile16 < kQ4ChVTiles16) {
+        const int v0 = tile16 * 16 + g;
+        const int v1 = v0 + 8;
+        const float rs0 = row_scale[v0];
+        const float rs1 = row_scale[v1];
+
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            if (nt < nt_lim) {
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const int tok = nt * 8 + 2 * t + c;
+                    uint64_t lane_key = 0ULL;
+                    if (tok < M) {
+                        const float xgs = sm_x_gs[tok];
+                        float* dst_row = out_hat_d + static_cast<size_t>(tok) * kQ4Vocab;
+                        if (v0 == forbid_id) {
+                            dst_row[v0] = neg_inf();
+                        } else {
+                            const float d0 = acc[nt][c] * (rs0 * xgs);
+                            dst_row[v0] = d0;
+                            const uint64_t k0 = pack_lex_key(d0, v0);
+                            if (k0 > lane_key) lane_key = k0;
+                        }
+                        if (v1 == forbid_id) {
+                            dst_row[v1] = neg_inf();
+                        } else {
+                            const float d1 = acc[nt][2 + c] * (rs1 * xgs);
+                            dst_row[v1] = d1;
+                            const uint64_t k1 = pack_lex_key(d1, v1);
+                            if (k1 > lane_key) lane_key = k1;
+                        }
+                    }
+                    #pragma unroll
+                    for (int mask = 16; mask >= 4; mask >>= 1) {
+                        const uint64_t other = shfl_xor_u64(lane_key, mask);
+                        if (other > lane_key) lane_key = other;
+                    }
+                    if (g == 0 && tok < M) sm_best[tok][warp_id] = lane_key;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp_id < 2) {
+        const int tok = warp_id * 32 + lane;
+        if (tok < M) {
+            uint64_t best = 0ULL;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint64_t k = sm_best[tok][w];
+                if (k > best) best = k;
+            }
+            if (best != 0ULL) {
+                atomicMax(reinterpret_cast<unsigned long long*>(&proxy_best_u64[tok]),
+                          static_cast<unsigned long long>(best));
+            }
+        }
+    }
+}
+
 // CH4. Stage 2: Exact Seed Evaluation (`8` rows around `hat_v` + row `0`) -> Cutoff `tau`.
 // Grid: `(1, M)`, Block: `256`.
 extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_seed_cutoff(
