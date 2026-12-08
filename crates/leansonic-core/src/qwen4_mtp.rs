@@ -5026,7 +5026,13 @@ impl Qwen4GpuEngine {
                             pf_branch,
                             b,
                         )?;
-                    } else if b <= 6 {
+                    } else if b
+                        <= if self.l2_cache_bytes >= 80 * 1024 * 1024 {
+                            8
+                        } else {
+                            6
+                        }
+                    {
                         {
                             let mut gu = gate_up.dev_ptr();
                             let mut gus = gate_up_sc.dev_ptr();
