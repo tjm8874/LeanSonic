@@ -8,6 +8,7 @@
 | **`Qwen4` Upstream `MTP 1207` (`+7.56%` 5-domain mean, `N=5` ABBA)** | [`qwen4_mtp_1207_abba_20261207.md`](./qwen4_mtp_1207_abba_20261207.md) / [`.json`](./qwen4_mtp_1207_abba_20261207.json) | `./target/release/leansonic --kv nvfp4 bench --weights ./weights/Qwen4-35B-A3B-NVFP4 --tokens chat:@docs/benchmarks/fixtures/repro_headline_solo.txt --spec 3 --gen 256 --repeat 5` |
 | **Real `RTX 5070 Ti 16 GB` Ceiling (`60.3 tok/s` `16K`, `56.7` `64K`, `219.5` `C=8`, `--engram-ssd`)** | [`qwen4_16gb_ceiling_562_563_20261207.md`](./qwen4_16gb_ceiling_562_563_20261207.md) / [`.json`](./qwen4_16gb_ceiling_562_563_20261207.json) | `./tools/repro_headline.sh ./weights/Qwen4-35B-A3B-NVFP4 --engram-ssd` |
 | **27-Release Surprise Audit & StateTier 3-Arm Audit (`#566`, `#570`)** | [`surprise_audit_566_20261207.md`](./surprise_audit_566_20261207.md) · [`statetier_nvfp4_kv_audit_570_20261207.md`](./statetier_nvfp4_kv_audit_570_20261207.md) | `./target/release/leansonic --kv nvfp4 statetier-bench --weights ./weights/Qwen4-35B-A3B-NVFP4 --prefix-len 16384 --gen 32 --abba 3` |
+| **Representative 2-Config `cuda_next.py` v0.3.0 Audit (`#576`, `v2.20.0`: `RTX 5070 Ti` FLIST `3.0 bpw` `162.6`/`169.0 tok/s` Zero-Spill `7.4×`, `PRO 4500` `229.0 tok/s`)** | [`cuda_next_576_20261207.md`](./cuda_next_576_20261207.md) / [`.json`](./cuda_next_576_20261207.json) | `./target/release/leansonic --kv nvfp4 bench --weights ./weights/Qwen4-35B-A3B-FLIST-3bpw --tokens chat:@docs/benchmarks/fixtures/repro_headline_solo.txt --gen 128 --repeat 3` |
 
 ---
 

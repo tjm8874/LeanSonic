@@ -1,0 +1,134 @@
+{
+  "schema": "leansonic.cuda_next_audit.v1",
+  "issue": 576,
+  "release": "v2.20.0",
+  "date_utc": "2026-12-08",
+  "tool": "tjm8874/lean-verified-factory v0.3.0 scripts/cuda_next.py",
+  "driver_version": "595.99.02",
+  "cuda_arch": "sm_120a",
+  "configs": {
+    "config_a_pro4500_nvfp4": {
+      "gpu": "NVIDIA RTX PRO 4500 Blackwell (32 GB, 82 SMs)",
+      "model": "Qwen4-35B-A3B NVFP4 + --kv nvfp4",
+      "baseline": {
+        "solo_c1_tok_s": 229.0,
+        "mtp_1207_tok_s": 314.9,
+        "dflash2_cold_tok_s": 331.6,
+        "prefill_16k_tok_s": 5355.1,
+        "prefill_32k_tok_s": 5547.7,
+        "decode_32k_tok_s": 191.1,
+        "multiseq_c4_tok_s": 500.5,
+        "multiseq_c8_tok_s": 792.0,
+        "multiseq_c16_tok_s": 1106.5,
+        "multiseq_c32_tok_s": 1334.7
+      },
+      "cuda_next_ledger_state": "STOP_PLATEAU_REACHED",
+      "trials": [
+        {
+          "item_id": "OPT_01",
+          "tier": "P1_HIGH",
+          "category": "SM120_64KB_SMEM_CLIFF",
+          "target": "q4_bq_gemv_multi4_b8",
+          "est_save_us_per_step": 190.9,
+          "verdict": "REJECTED_NOISE",
+          "median_a_tok_s": 228.2,
+          "median_b_tok_s": 228.85,
+          "delta_pct": 0.28,
+          "zero_ulp": true
+        },
+        {
+          "item_id": "OPT_02",
+          "tier": "P1_HIGH",
+          "category": "MICRO_KERNEL_FUSION_OR_PDL",
+          "target": "q4_vf_fp8_hc_down_inj_b8 -> q4_vf_fp8_hc_up_mix4_b8",
+          "est_save_us_per_step": 120.0,
+          "verdict": "REJECTED_REGRESSION",
+          "median_a_tok_s": 228.1,
+          "median_b_tok_s": 226.15,
+          "delta_pct": -0.85,
+          "zero_ulp": true
+        },
+        {
+          "item_id": "OPT_03",
+          "tier": "P1_HIGH",
+          "category": "MICRO_KERNEL_FUSION_OR_PDL",
+          "target": "q4_hc_norm4 -> q4_vf_fp8_hc_down_inj_b8",
+          "est_save_us_per_step": 95.1,
+          "verdict": "REJECTED_NOISE",
+          "median_a_tok_s": 228.0,
+          "median_b_tok_s": 228.2,
+          "delta_pct": 0.09,
+          "zero_ulp": true
+        },
+        {
+          "item_id": "OPT_27",
+          "tier": "P2_MEDIUM",
+          "category": "WAVE_QUANTIZATION_TAIL",
+          "target": "q4_moe_nvfp4_up_swiglu",
+          "est_save_us_per_step": 153.2,
+          "verdict": "REJECTED_NOISE",
+          "median_a_tok_s": 228.0,
+          "median_b_tok_s": 227.8,
+          "delta_pct": -0.09,
+          "zero_ulp": true
+        }
+      ],
+      "memcheck_padding_65536_errors": 0
+    },
+    "config_b_5070ti_flist3bpw": {
+      "gpu": "NVIDIA GeForce RTX 5070 Ti (16 GB, 70 SMs)",
+      "model": "Qwen4-35B-A3B FLIST 3.0 bpw + --kv nvfp4",
+      "before_v2193": {
+        "residency": "38/40 VRAM + 2/40 HostPinned",
+        "solo_c1_tok_s": 21.0,
+        "solo_c1_abba_median_tok_s": 22.0,
+        "prefill_16k_tok_s": 505.4,
+        "decode_16k_tok_s": 16.4,
+        "multiseq_c4_tok_s": 274.6
+      },
+      "after_v2200": {
+        "residency": "40/40 VRAM + 0/40 HostPinned",
+        "solo_c1_preset_a_abba_median_tok_s": 162.6,
+        "solo_c1_preset_b_tok_s": 169.0,
+        "prefill_16k_tok_s": 2225.3,
+        "decode_16k_tok_s": 154.6,
+        "multiseq_c4_tok_s": 439.5
+      },
+      "kept_levers": [
+        {
+          "lever": "Exact per-layer MoE bytes for FLIST VramBudgetLedger residency (weights.rs)",
+          "abba_samples_a": [21.8, 21.7, 22.2, 22.0, 22.0],
+          "abba_samples_b": [163.3, 163.2, 163.2, 163.2, 163.2],
+          "median_a_tok_s": 22.0,
+          "median_b_tok_s": 163.2,
+          "delta_pct": 641.8,
+          "speedup_x": 7.42,
+          "verdict": "KEEP",
+          "zero_ulp": true,
+          "tokens_sha256": "d5d9d9fbb7fab9fc28fc90c9296daa1de02bb5696e6b63ff54461cda7ec76386",
+          "final_logits_sha256": "ccd48aa156647183814c1ecebbe5761f291dca8fc104127f2af66a2b52ace7d3"
+        },
+        {
+          "lever": "Blackwell PDL + static s_lut4 preload on FLIST MoE decode (01_helpers_and_decode.cuh + decode.rs)",
+          "abba_samples_a": [161.4, 161.6, 161.6, 161.8, 161.8],
+          "abba_samples_b": [162.4, 162.5, 162.7, 162.6, 162.6],
+          "median_a_tok_s": 161.6,
+          "median_b_tok_s": 162.6,
+          "delta_pct": 0.62,
+          "pairs_won": "5/5",
+          "verdict": "KEEP",
+          "zero_ulp": true,
+          "tokens_sha256": "d5d9d9fbb7fab9fc28fc90c9296daa1de02bb5696e6b63ff54461cda7ec76386",
+          "final_logits_sha256": "ccd48aa156647183814c1ecebbe5761f291dca8fc104127f2af66a2b52ace7d3"
+        }
+      ],
+      "sass_audit": {
+        "geforce_half_rate_mma": 0,
+        "call_rel_noinc": 0,
+        "odd_ur_ldgsts_l2_cache_hint": 0,
+        "decode_kernel_stack_bytes": 0
+      },
+      "memcheck_padding_65536_errors": 0
+    }
+  }
+}

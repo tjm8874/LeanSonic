@@ -1,11 +1,12 @@
-# LeanSonic 全リリース履歴索引（`v0.1.0` 〜 `v2.19.3`）
+# LeanSonic 全リリース履歴索引（`v0.1.0` 〜 `v2.20.0`）
 
 **[English Index](./INDEX.md)** | [日本語索引](./INDEX.ja.md) | [`README.ja.md` へ戻る](../../README.ja.md)
 
-`LeanSonic` の全リリース（`v0.1.0`〜`v2.19.3`）のエンジニアリング報告・Lean 4 形式検証・NVIDIA Blackwell（`sm_120a` / `sm_121a`）実機検証レシート一覧です（**最新降順**）。
+`LeanSonic` の全リリース（`v0.1.0`〜`v2.20.0`）のエンジニアリング報告・Lean 4 形式検証・NVIDIA Blackwell（`sm_120a` / `sm_121a`）実機検証レシート一覧です（**最新降順**）。
 
 | リリース | 日時 (UTC) | 一行サマリー | レポート / ノート |
 | :--- | :---: | :--- | :---: |
+| **`v2.20.0`** | `2026-12-08` | **代表 2 構成再ベンチ・Nsys/SASS 監査 ＆ `cuda_next.py` v0.3.0 自動改善ループ（`#576`）**: `weights.rs` の FLIST L0 過大見積もり（`+820 MiB`）を各層実サイズ計上へ修正し実機 16 GB `RTX 5070 Ti` で `40/40 VRAM` Zero-Spill を達成（Solo `22.0 → 162.6 tok/s` `7.39×` / `PresetB` `169.0 tok/s`、`16K` Prefill `505.4 → 2,225.3 tok/s` `4.40×`、`C=4` `274.6 → 439.5 tok/s` `1.60×`、全点 `0-ULP`）＋ FLIST MoE デコード PDL・`s_lut4` 先行ロード（`5/5` ABBA 全勝、`+0.62%`）、両構成 `cuda_next.py` 台帳・`memcheck 0 errors` 収録 | [JA](./v2.20.0_report.ja.md) / [EN](./v2.20.0_report.md) |
 | **`v2.19.3`** | `2026-12-07` | **初見導線 DX ＆ ベンチ再現性・公平性監査（`#573`, `#574`）**: `rust-version = "1.89"`・Requirements・配布バイナリ/`hf download` クイックスタート・GPU なし検証ガイド・`--weights` 厳格エラー・`lake` 非依存 `check_all_gates.sh`・1 コマンド再現 `tools/repro_headline.sh`＋同梱プロンプト・`docs/benchmarks/README.md` 索引・README/Basalt/16 GB レシート公平比較整合化 | [JA](./v2.19.3_report.ja.md) / [EN](./v2.19.3_report.md) |
 | **`v2.19.2`** | `2026-12-07` | **StateTier INT8 × `--kv nvfp4` 3 アーム品質監査 ＆ フェイルセーフ既定化（`#570`）**: `16K` 3 アーム＋`1/4/16` 回反復 Park→Restore 計測で `--kv nvfp4` 併用時の `ΔKLD = 0.0825`（非発散だが `<= 0.002` 超過）を特定し、`--kv nvfp4` 時の待機 GDN 既定を安全側 `ExactFp32`（`0-ULP`・`ΔKLD = 0.0`・`60 MiB/slot`、`--gdn-rest-quant int8` で明示オプトイン可）へ変更、`surprise_audit_566_20261207.json` を `.md` と 1 対 1 同期し `tools/check_hygiene.py` に JSON レシート整合検査を追加 | [JA](./v2.19.2_report.ja.md) / [EN](./v2.19.2_report.md) |
 | **`v2.19.1`** | `2026-12-07` | **27 リリース一斉レッドチーム抜き打ち監査（`v2.6.0`〜`v2.19.0`, `#566`）**: 全 3 モデル（`Qwen4`・`Qwen3.8`・`Inkling-2`）3 本柱監査 — 215K（`219,801` tok）4-Needle `4/4 HIT`（29.36 秒、`--kv nvfp4`）、JSON/Tool-Call `15/15`、`<think>` リーク `0`、`C=8 DFlash2 + --curvek` `8/8` `0-ULP`、`FLIST 3bpw 16 GB + --engram-ssd` `64K` 通過、全コンボ `memcheck --padding 65536` `0 errors`、3 モデル Cross-SKU `16 GB Spilled == 72 GB Resident` `0-ULP` 完全一致、根本バグ 4 件修正（`--kv` グローバル化・`Qwen3.8 --engram-ssd` DirectIo ブリッジ・`LEANSONIC_EXACT_CROSS_SKU_PARITY=1`・`statetier-bench --abba`） | [JA](./v2.19.1_report.ja.md) / [EN](./v2.19.1_report.md) |

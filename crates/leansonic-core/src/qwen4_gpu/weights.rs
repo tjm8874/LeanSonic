@@ -231,52 +231,66 @@ impl Qwen4GpuEngine {
             core::slice::from_raw_parts(lut_i8.as_ptr().cast(), 256)
         })?;
 
-        // Estimate per-layer MoE size from L0 and run Lean 4 VramAdmission!
-        let l0_moe_bytes = if is_flist {
-            let p = "language_model.model.layers.0.mlp.switch_mlp";
-            sharded
-                .get(&format!("{p}.w13_weight.flist_v1.codes"))
-                .map(|v| v.data.len())
-                .unwrap_or(0)
-                + sharded
-                    .get(&format!("{p}.w13_weight.flist_v1.shifts"))
-                    .map(|v| v.data.len())
-                    .unwrap_or(0)
-                + sharded
-                    .get(&format!("{p}.w13_weight.flist_v1.scales"))
-                    .map(|v| v.data.len())
-                    .unwrap_or(0)
-                + sharded
-                    .get(&format!("{p}.w2_weight.flist_v1.codes"))
-                    .map(|v| v.data.len())
-                    .unwrap_or(0)
-                + sharded
-                    .get(&format!("{p}.w2_weight.flist_v1.shifts"))
-                    .map(|v| v.data.len())
-                    .unwrap_or(0)
-                + sharded
-                    .get(&format!("{p}.w2_weight.flist_v1.scales"))
-                    .map(|v| v.data.len())
-                    .unwrap_or(0)
+        // Compute exact per-layer MoE sizes (FLIST layers 0..3 are ~318 MiB while layers 4..39 are ~292 MiB;
+        // using L0 for all 40 layers over-estimated VRAM by ~820 MiB and falsely spilled 1-2 layers on 16 GB GPUs!).
+        let layer_moe_bytes: Vec<usize> = if is_flist {
+            (0..Q4_LAYERS)
+                .map(|l| {
+                    let p = format!("language_model.model.layers.{l}.mlp.switch_mlp");
+                    sharded
+                        .get(&format!("{p}.w13_weight.flist_v1.codes"))
+                        .map(|v| v.data.len())
+                        .unwrap_or(0)
+                        + sharded
+                            .get(&format!("{p}.w13_weight.flist_v1.shifts"))
+                            .map(|v| v.data.len())
+                            .unwrap_or(0)
+                        + sharded
+                            .get(&format!("{p}.w13_weight.flist_v1.scales"))
+                            .map(|v| v.data.len())
+                            .unwrap_or(0)
+                        + sharded
+                            .get(&format!("{p}.w2_weight.flist_v1.codes"))
+                            .map(|v| v.data.len())
+                            .unwrap_or(0)
+                        + sharded
+                            .get(&format!("{p}.w2_weight.flist_v1.shifts"))
+                            .map(|v| v.data.len())
+                            .unwrap_or(0)
+                        + sharded
+                            .get(&format!("{p}.w2_weight.flist_v1.scales"))
+                            .map(|v| v.data.len())
+                            .unwrap_or(0)
+                })
+                .collect()
         } else if is_nvfp4 {
             // 256 experts x (1024x1024 + 2048x256) U8 E2M1x2 + (1024x128 + 2048x32) U8 E4M3 + F32 sc2
-            Q4_EXP * (2 * Q4_MOE_FF * (Q4_D / 2) + Q4_D * (Q4_MOE_FF / 2))
+            let per = Q4_EXP * (2 * Q4_MOE_FF * (Q4_D / 2) + Q4_D * (Q4_MOE_FF / 2))
                 + Q4_EXP * (2 * Q4_MOE_FF * (Q4_D / 16) + Q4_D * (Q4_MOE_FF / 16))
-                + Q4_EXP * 3 * 4
+                + Q4_EXP * 3 * 4;
+            vec![per; Q4_LAYERS]
         } else if is_fp8 {
             // 256 experts x (1024x2048 + 2048x512) U8 E4M3 + F32 128x128 block scales
-            Q4_EXP * (2 * Q4_MOE_FF * Q4_D + Q4_D * Q4_MOE_FF) + Q4_EXP * (8 * 16 + 16 * 4) * 4
+            let per =
+                Q4_EXP * (2 * Q4_MOE_FF * Q4_D + Q4_D * Q4_MOE_FF) + Q4_EXP * (8 * 16 + 16 * 4) * 4;
+            vec![per; Q4_LAYERS]
         } else {
             let p = "model.language_model.layers.0.mlp.experts";
-            sharded
+            let per = sharded
                 .get(&format!("{p}.gate_up_proj"))
                 .map(|v| v.data.len())
                 .unwrap_or(0)
                 + sharded
                     .get(&format!("{p}.down_proj"))
                     .map(|v| v.data.len())
-                    .unwrap_or(0)
+                    .unwrap_or(0);
+            vec![per; Q4_LAYERS]
         };
+        let avg_moe_bytes = layer_moe_bytes
+            .iter()
+            .copied()
+            .sum::<usize>()
+            .div_ceil(Q4_LAYERS);
 
         // Load non-MoE layer weights + KV caches first so `free_vram` reflects exact remaining VRAM.
         let mut attn_hcs = Vec::with_capacity(Q4_LAYERS);
@@ -588,7 +602,7 @@ impl Qwen4GpuEngine {
         });
         let reserve = 768 * 1024 * 1024;
         let target_resident =
-            solve_qwen4_moe_residency(free_vram, reserve, l0_moe_bytes, is_flist, kv_mode);
+            solve_qwen4_moe_residency(free_vram, reserve, avg_moe_bytes, is_flist, kv_mode);
         let mut ledger = VramBudgetLedger::new(free_vram.saturating_sub(reserve));
 
         let mut layers = Vec::with_capacity(Q4_LAYERS);
@@ -620,7 +634,9 @@ impl Qwen4GpuEngine {
             .enumerate()
         {
             let use_vram = resident_layers < target_resident
-                && ledger.try_reserve("q4_moe_layer", l0_moe_bytes).is_ok();
+                && ledger
+                    .try_reserve("q4_moe_layer", layer_moe_bytes[l])
+                    .is_ok();
             if use_vram {
                 resident_layers += 1;
             } else {

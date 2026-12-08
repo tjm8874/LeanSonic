@@ -473,7 +473,7 @@ impl Qwen4GpuEngine {
                             (&mut xsc as *mut CUdeviceptr).cast(),
                             (&mut cols as *mut i32).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.flist_quant_act,
                             (Q4_D / 128) as u32,
                             1,
@@ -505,7 +505,7 @@ impl Qwen4GpuEngine {
                             (&mut ids as *mut CUdeviceptr).cast(),
                             (&mut mid as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.moe_flist_up_swiglu,
                             (Q4_MOE_FF / 16) as u32,
                             Q4_TOP_K as u32,
@@ -525,7 +525,7 @@ impl Qwen4GpuEngine {
                             (&mut msc as *mut CUdeviceptr).cast(),
                             (&mut cols as *mut i32).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.flist_quant_act,
                             (Q4_MOE_FF / 128) as u32,
                             Q4_TOP_K as u32,
@@ -563,7 +563,7 @@ impl Qwen4GpuEngine {
                             (&mut sg as *mut CUdeviceptr).cast(),
                             (&mut out as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.moe_flist_down_reduce,
                             (Q4_D / 8) as u32,
                             1,
