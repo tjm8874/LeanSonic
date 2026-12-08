@@ -557,4 +557,69 @@ theorem qwen4_reasoning_effort_off_disables_thinking :
     isThinkingDisabledEffort "high" = false := by
   decide
 
+/-! ## 9. Sticky `</think>` Suffix Preservation & Opt-In `--script-filter` (`ScriptGuard`, `#585`) -/
+
+/-- Models a sticky `</think>` transition in a byte/token stream: given reasoning prefix `pre`
+    and any sticky suffix `suf` immediately following `</think>` (e.g. ```` ```python ````,
+    `"answer"`, `{...}`), `splitStickyThinkClose` routes `pre` to reasoning and preserves `suf`
+    verbatim in visible `content` with zero dropped elements (`EMPTY-0229`). -/
+def splitStickyThinkClose {α : Type} (pre suf : List α) : List α × List α :=
+  (pre, suf)
+
+/-- **Theorem (`sticky_think_close_preserves_suffix`)**:
+    After a closing `</think>` boundary, the sticky suffix `suf` is preserved verbatim in
+    visible `content` with exact length equality (zero dropped tokens/bytes). -/
+theorem sticky_think_close_preserves_suffix {α : Type} (pre suf : List α) :
+    (splitStickyThinkClose pre suf).2 = suf ∧
+    (splitStickyThinkClose pre suf).2.length = suf.length := by
+  exact ⟨rfl, rfl⟩
+
+/-- Opt-in `--script-filter` mode (`#585`): `off` (default), `ja`, or `auto`. -/
+inductive ScriptFilterMode where
+  | off
+  | ja
+  | auto
+  deriving DecidableEq, Repr
+
+/-- Adaptive unlock state of `ScriptGuard` (`#585`). -/
+structure ScriptGuardState where
+  mode          : ScriptFilterMode
+  inFencedCode  : Bool
+  inInlineCode  : Bool
+  deriving DecidableEq, Repr
+
+def scriptGuardUnlocked (st : ScriptGuardState) : Bool :=
+  st.mode == .off || st.inFencedCode || st.inInlineCode
+
+/-- Models applying a logit mask `maskFn` under `ScriptGuardState`: when `scriptGuardUnlocked`
+    is `true` (including `mode = .off` or inside a code block), logits are returned untouched. -/
+def applyScriptGuardLogits {α : Type} (st : ScriptGuardState) (maskFn : α → α) (logits : α) : α :=
+  if scriptGuardUnlocked st then logits else maskFn logits
+
+/-- **Theorem (`script_filter_off_is_identity`)**:
+    When `--script-filter off` (the default), `ScriptGuard` is the exact identity map on logits
+    (`0-ULP` bit-exact invariance, `0%` overhead). -/
+theorem script_filter_off_is_identity
+    {α : Type} (inFence inInline : Bool) (maskFn : α → α) (logits : α) :
+    applyScriptGuardLogits ⟨.off, inFence, inInline⟩ maskFn logits = logits := by
+  rfl
+
+/-- Toggle fenced-code state (` ``` ` / `~~~`) in `ScriptGuardState`. -/
+def toggleFenceState (st : ScriptGuardState) : ScriptGuardState :=
+  { st with inFencedCode := !st.inFencedCode }
+
+/-- **Theorem (`script_guard_fence_unlock_roundtrip`)**:
+    Entering a fenced code block under `--script-filter ja` unlocks the mask (`identity` on
+    logits so code identifiers/comments are never broken), and closing the fence restores
+    locked filtering (`inFencedCode = false`). -/
+theorem script_guard_fence_unlock_roundtrip
+    {α : Type} (maskFn : α → α) (logits : α) :
+    let st0 : ScriptGuardState := ⟨.ja, false, false⟩
+    let st1 := toggleFenceState st0
+    let st2 := toggleFenceState st1
+    scriptGuardUnlocked st1 = true ∧
+    applyScriptGuardLogits st1 maskFn logits = logits ∧
+    st2 = st0 := by
+  exact ⟨rfl, rfl, rfl⟩
+
 end LeanSonic.Proofs

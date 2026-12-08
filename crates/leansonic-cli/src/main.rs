@@ -271,10 +271,11 @@ impl InklingChannelDecoder {
     }
 }
 
-/// Answer-channel state machine for `Qwen3.8-Flash-Next` (`<think>...</think>`):
-/// Separates `<think>` (`248068..248069`) reasoning tokens from visible assistant text.
+/// Answer-channel state machine for `Qwen3.8-Flash-Next` / `Qwen4-35B-A3B` (`<think>...</think>`):
+/// Separates `<think>` (`248068..248069`) and text-level sticky `</think>` boundaries
+/// (e.g. `` </think>```python ``, `</think>"answer"`, split chunks) from visible assistant text (`#585`).
 struct QwenChannelDecoder {
-    in_thinking: bool,
+    parser: leansonic_core::serving::ThinkTagStreamParser,
     pub answer_complete: bool,
     pub text_bytes: Vec<u8>,
     pub reasoning_bytes: Vec<u8>,
@@ -283,7 +284,7 @@ struct QwenChannelDecoder {
 impl QwenChannelDecoder {
     fn new(starts_in_thinking: bool) -> Self {
         Self {
-            in_thinking: starts_in_thinking,
+            parser: leansonic_core::serving::ThinkTagStreamParser::new(starts_in_thinking),
             answer_complete: false,
             text_bytes: Vec::new(),
             reasoning_bytes: Vec::new(),
@@ -298,34 +299,45 @@ impl QwenChannelDecoder {
     ) -> ActiveChannel {
         match tok_id {
             QWEN_TOK_THINK_OPEN => {
-                self.in_thinking = true;
+                self.parser
+                    .push_think_open_token(&mut self.reasoning_bytes, &mut self.text_bytes);
                 ActiveChannel::None
             }
             QWEN_TOK_THINK_CLOSE => {
-                self.in_thinking = false;
+                self.parser
+                    .push_think_close_token(&mut self.reasoning_bytes);
                 ActiveChannel::None
             }
             QWEN_TOK_IM_END | QWEN_TOK_ENDOFTEXT => {
-                if !self.in_thinking {
+                self.parser
+                    .finish(&mut self.reasoning_bytes, &mut self.text_bytes);
+                if !self.parser.in_thinking() {
                     self.answer_complete = true;
                 }
                 ActiveChannel::None
             }
             _ if is_special => ActiveChannel::None,
             _ => {
-                if self.in_thinking {
-                    self.reasoning_bytes.extend_from_slice(decode_fn(tok_id));
+                let outcome = self.parser.push_bytes(
+                    decode_fn(tok_id),
+                    &mut self.reasoning_bytes,
+                    &mut self.text_bytes,
+                );
+                if outcome.emitted_visible > 0 {
+                    ActiveChannel::VisibleText
+                } else if outcome.emitted_reasoning > 0 {
                     ActiveChannel::Thinking
                 } else {
-                    self.text_bytes.extend_from_slice(decode_fn(tok_id));
-                    ActiveChannel::VisibleText
+                    ActiveChannel::None
                 }
             }
         }
     }
 
     fn finish(&mut self, hit_stop_token: bool) {
-        if hit_stop_token && !self.in_thinking {
+        self.parser
+            .finish(&mut self.reasoning_bytes, &mut self.text_bytes);
+        if hit_stop_token && !self.parser.in_thinking() {
             self.answer_complete = true;
         }
     }
@@ -354,6 +366,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     let mut top_p = 1.0f32;
     let mut seed = 42u64;
     let mut allow_synthetic = false;
+    let mut script_filter = leansonic_core::serving::ScriptFilterMode::Off;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -403,6 +416,11 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             }
             "--show-thinking" => {
                 show_thinking = true;
+            }
+            "--script-filter" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --script-filter")?;
+                script_filter = leansonic_core::serving::ScriptFilterMode::parse(raw)?;
             }
             "--spec" => {
                 i += 1;
@@ -500,6 +518,27 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             gpu.set_loop_passes_for_thinking(!thinking_off)?;
             gpu.set_forbid_thinking(thinking_off);
             gpu.set_sampling(temp, top_p, seed);
+            let mut script_guard =
+                leansonic_core::serving::ScriptGuardState::new(script_filter, &prompt_text);
+            let ja_bitset = if script_filter != leansonic_core::serving::ScriptFilterMode::Off {
+                let (bs, dis) = leansonic_core::serving::build_japanese_script_allow_bitset(
+                    leansonic_core::qwen4_gpu::Q4_VOCAB,
+                    |id| tok.is_special_token(id),
+                    |id| tok.decode_token_bytes(id),
+                );
+                eprintln!(
+                    "[leansonic -p] --script-filter={} active={} (masked {dis}/{} non-JIS/foreign tokens)",
+                    script_filter.as_str(),
+                    script_guard.is_mask_active(),
+                    leansonic_core::qwen4_gpu::Q4_VOCAB,
+                );
+                if script_guard.is_mask_active() {
+                    gpu.set_allow_bitset(&bs)?;
+                }
+                Some(bs)
+            } else {
+                None
+            };
             let spec_k = if gpu.loop_active() {
                 0usize
             } else if spec_auto {
@@ -580,6 +619,17 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 }
                 gen_ids.push(next);
                 emit_tok(next);
+                if let Some(ref bs) = ja_bitset {
+                    if !tok.is_special_token(next)
+                        && script_guard.observe_bytes(tok.decode_token_bytes(next))
+                    {
+                        if script_guard.is_mask_active() {
+                            gpu.set_allow_bitset(bs)?;
+                        } else {
+                            gpu.clear_allow_bitset();
+                        }
+                    }
+                }
                 if gen_ids.len() >= max_tokens {
                     break;
                 }
@@ -596,6 +646,17 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                             }
                             gen_ids.push(etok);
                             emit_tok(etok);
+                            if let Some(ref bs) = ja_bitset {
+                                if !tok.is_special_token(etok)
+                                    && script_guard.observe_bytes(tok.decode_token_bytes(etok))
+                                {
+                                    if script_guard.is_mask_active() {
+                                        gpu.set_allow_bitset(bs)?;
+                                    } else {
+                                        gpu.clear_allow_bitset();
+                                    }
+                                }
+                            }
                             history.push(etok);
                             if gen_ids.len() >= max_tokens {
                                 next = etok;
@@ -2226,6 +2287,8 @@ struct Qwen4GpuServingBackend {
     spec_k: usize,
     spec_auto: bool,
     default_effort: String,
+    script_filter: leansonic_core::serving::ScriptFilterMode,
+    ja_allow_bitset: Option<leansonic_core::grammar::AllowBitset>,
 }
 
 impl ServingBackend for Qwen4GpuServingBackend {
@@ -2280,6 +2343,17 @@ impl ServingBackend for Qwen4GpuServingBackend {
         gpu.set_loop_passes_for_thinking(!thinking_off)?;
         gpu.set_forbid_thinking(thinking_off);
         gpu.set_sampling(req.temperature, req.top_p, req.seed);
+        let mut script_guard =
+            leansonic_core::serving::ScriptGuardState::new(self.script_filter, &req.prompt);
+        if let Some(ref bs) = self.ja_allow_bitset {
+            if script_guard.is_mask_active() {
+                gpu.set_allow_bitset(bs)?;
+            } else {
+                gpu.clear_allow_bitset();
+            }
+        } else {
+            gpu.clear_allow_bitset();
+        }
 
         let mut dec = QwenChannelDecoder::new(!thinking_off);
         let mut vis_cursor = 0usize;
@@ -2314,6 +2388,17 @@ impl ServingBackend for Qwen4GpuServingBackend {
             }
             generated.push(next);
             emit_tok(next);
+            if let Some(ref bs) = self.ja_allow_bitset {
+                if !self.tok.is_special_token(next)
+                    && script_guard.observe_bytes(self.tok.decode_token_bytes(next))
+                {
+                    if script_guard.is_mask_active() {
+                        gpu.set_allow_bitset(bs)?;
+                    } else {
+                        gpu.clear_allow_bitset();
+                    }
+                }
+            }
             if generated.len() >= max_new {
                 break;
             }
@@ -2330,6 +2415,17 @@ impl ServingBackend for Qwen4GpuServingBackend {
                         }
                         generated.push(etok);
                         emit_tok(etok);
+                        if let Some(ref bs) = self.ja_allow_bitset {
+                            if !self.tok.is_special_token(etok)
+                                && script_guard.observe_bytes(self.tok.decode_token_bytes(etok))
+                            {
+                                if script_guard.is_mask_active() {
+                                    gpu.set_allow_bitset(bs)?;
+                                } else {
+                                    gpu.clear_allow_bitset();
+                                }
+                            }
+                        }
                         history.push(etok);
                         if generated.len() >= max_new {
                             next = etok;
@@ -2344,11 +2440,11 @@ impl ServingBackend for Qwen4GpuServingBackend {
                 next = gpu.forward_token(next, true)?;
             }
         }
+        dec.finish(hit_stop);
         if vis_cursor < dec.text_bytes.len() {
             let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
             on_delta(&tail);
         }
-        dec.finish(hit_stop);
         let finish_reason = if hit_stop {
             FinishReason::Stop
         } else {
@@ -2379,6 +2475,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut spec_auto = false;
     let mut prompt_park_gib: Option<usize> = None;
     let mut drafter_path: Option<String> = None;
+    let mut script_filter = leansonic_core::serving::ScriptFilterMode::Off;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -2462,6 +2559,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--cpu-governor" => {
                 env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
             }
+            "--script-filter" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --script-filter")?;
+                script_filter = leansonic_core::serving::ScriptFilterMode::parse(raw)?;
+            }
             other => return Err(format!("unrecognized `serve` option `{other}`")),
         }
         i += 1;
@@ -2530,6 +2632,22 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     active_spec = spec_k;
                 }
             }
+            let ja_allow_bitset = if script_filter != leansonic_core::serving::ScriptFilterMode::Off
+            {
+                let (bs, dis) = leansonic_core::serving::build_japanese_script_allow_bitset(
+                    leansonic_core::qwen4_gpu::Q4_VOCAB,
+                    |id| tok.is_special_token(id),
+                    |id| tok.decode_token_bytes(id),
+                );
+                eprintln!(
+                        "[leansonic serve] --script-filter={} enabled (precomputed {dis}/{} masked non-JIS/foreign tokens)",
+                        script_filter.as_str(),
+                        leansonic_core::qwen4_gpu::Q4_VOCAB,
+                    );
+                Some(bs)
+            } else {
+                None
+            };
             let device_name = gpu.ctx.device_name.clone();
             let backend: Arc<dyn ServingBackend> = Arc::new(Qwen4GpuServingBackend {
                 gpu: Mutex::new(gpu),
@@ -2538,6 +2656,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 spec_k: active_spec,
                 spec_auto,
                 default_effort: effort,
+                script_filter,
+                ja_allow_bitset,
             });
             return serve_openai_http_with_backend(&host, port, "qwen4-35b-a3b", backend)
                 .map_err(|e| format!("server I/O error: {e}"));
