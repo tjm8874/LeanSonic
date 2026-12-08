@@ -2334,6 +2334,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_bf16_down_reduce(
         const float sg = sigmoid_f32(shared_gate_1[0]);
         out_2048[r] = fmaf(sg, shared_out_2048[r], total);
     }
+    q4_pdl_trigger();
 }
 
 // 11a. FWHT-128 + INT8 Activation Quantization for FLIST v2 (`cols` multiple of 128).
@@ -2343,6 +2344,7 @@ extern "C" __global__ void q4_flist_quant_act_fwht128(
     int32_t* __restrict__ x_q_out,         // [batch, cols / 4] packed 4x int8
     float* __restrict__ x_scale_out,       // [batch, cols / 128]
     int cols) {
+    q4_pdl_wait();
     const int g = blockIdx.x;
     const int b = blockIdx.y;
     const int lane = threadIdx.x;
@@ -2357,6 +2359,7 @@ extern "C" __global__ void q4_flist_quant_act_fwht128(
     const uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(a1 * inv)));
     const uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(a2 * inv)));
     const uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(a3 * inv)));
+    q4_pdl_trigger();
     x_q_out[b * (cols >> 2) + g * 32 + lane] = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
     if (lane == 0) x_scale_out[b * (cols >> 7) + g] = sc;
 }
@@ -2384,6 +2387,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_flist_up_swiglu(
     for (int kl = (threadIdx.x >> 5); kl < 64; kl += 8) {
         s_lut4[kl][lane] = reinterpret_cast<const uint32_t*>(lut256)[kl];
     }
+    q4_pdl_wait();
     sx_q[threadIdx.x] = x_q[threadIdx.x];
     sx_q[threadIdx.x + 256] = x_q[threadIdx.x + 256];
     if (threadIdx.x < 16) sx_sc[threadIdx.x] = x_sc[threadIdx.x];
@@ -2423,6 +2427,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_flist_up_swiglu(
         au *= w13_row_scales[static_cast<size_t>(exp) * (2 * kQ4MoeFf) + ru];
         mid_8x512[k * kQ4MoeFf + r] = silu_f32(ag) * au;
     }
+    q4_pdl_trigger();
 }
 
 // 11c. Native FLIST v2 Top-8 MoE Down + Reduce + Shared (8-Expert Parallel Warp, 0-ULP Exact).
@@ -2451,6 +2456,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_flist_down_reduce(
     for (int kl = warp; kl < 64; kl += 8) {
         s_lut4[kl][lane] = reinterpret_cast<const uint32_t*>(lut256)[kl];
     }
+    q4_pdl_wait();
     #pragma unroll
     for (int i = 0; i < 4; ++i) sx_q[i * 256 + threadIdx.x] = mid_q[i * 256 + threadIdx.x];
     if (threadIdx.x < 32) sx_sc[threadIdx.x] = mid_sc[threadIdx.x];
@@ -2486,6 +2492,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_flist_down_reduce(
         const float sg = sigmoid_f32(shared_gate_1[0]);
         out_2048[r] = fmaf(sg, shared_out_2048[r], total);
     }
+    q4_pdl_trigger();
 }
 
 // 12. Shared expert SwiGLU (`mid[512] = silu(gate[512]) * up[512]`).
@@ -2704,6 +2711,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_fp8_down_reduce(
         const float sg = sigmoid_f32(shared_gate_1[0]);
         out_2048[r] = fmaf(sg, shared_out_2048[r], total);
     }
+    q4_pdl_trigger();
 }
 
 
