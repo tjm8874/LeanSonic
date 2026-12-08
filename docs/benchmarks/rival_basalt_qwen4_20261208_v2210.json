@@ -1,0 +1,39 @@
+{
+  "issue": 583,
+  "date_utc": "2026-12-08",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "power_limit_w": 300,
+  "driver": "595.99.02",
+  "leansonic": { "version": "v2.21.0+", "sha": "302e0d5", "profile": "PresetB-Q6Q8" },
+  "basalt": { "version": "v0.7.1+", "sha": "edd6adeff8", "pack": "jesdga/Qwen4-35B-A3B-Basalt (34.38 GB)" },
+  "abba_n": 5,
+  "prefill_tok_s": {
+    "16k_int8": { "ls_med": 23613.7, "bs_med": 27293.0 },
+    "16k_fp16": { "ls_med": 22746.5, "bs_med": 25538.0 },
+    "16k_nvfp4": { "ls_med": 22907.8 },
+    "64k_int8": { "ls_med": 22056.7, "bs_med": 25224.0 },
+    "64k_fp16": { "ls_med": 21223.7, "bs_med": 22613.0 },
+    "64k_nvfp4": { "ls_med": 21516.9 }
+  },
+  "decode_c1_tok_s": {
+    "solo_conv": { "ls_med": 277.1, "bs_med": 259.7 },
+    "solo_struct": { "ls_med": 276.7, "bs_med": 259.6 },
+    "solo_prose": { "ls_med": 277.5, "bs_med": 259.3 },
+    "mtp_conv": { "ls_med": 373.5, "bs_med": 393.7 },
+    "mtp_struct": { "ls_med": 647.1, "bs_med": 521.5 },
+    "mtp_prose": { "ls_med": 356.7, "bs_med": 350.0 },
+    "dflash2_conv": { "ls_med": 366.5, "bs_med": 482.2 },
+    "dflash2_struct": { "ls_med": 911.7, "bs_med": 996.0 },
+    "dflash2_prose": { "ls_med": 363.4, "bs_med": 366.4 }
+  },
+  "concurrency_struct_gen256_tok_s": {
+    "c4": { "ls_med": 1961.8, "bs_dec_med": 2119.2, "bs_e2e_med": 1961.6 },
+    "c8": { "ls_med": 2684.6, "bs_dec_med": 2799.7, "bs_e2e_med": 2658.4 },
+    "c16": { "ls_med": 3559.8, "bs_dec_med": 3151.3, "bs_e2e_med": 3009.8 },
+    "c32": { "ls_med": 3965.1, "bs_dec_med": 3380.1, "bs_e2e_med": 3277.3 }
+  },
+  "footprint_8k_int8_gib": {
+    "leansonic": { "host_ram_gib": 24.88, "host_ram_engram_ssd_gib": 0.25, "vram_serve_gib": 30.49, "static_vram_gib": 20.1 },
+    "basalt": { "host_ram_gib": 14.68, "vram_gib": 20.46 }
+  }
+}
