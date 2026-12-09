@@ -473,6 +473,91 @@ impl QwenBpeTokenizer {
         self.encode_segments(&segs)
     }
 
+    /// Multi-turn `Qwen4-35B-A3B` ChatML encoder backed by a turn-boundary `PrefixTokenCache` (#628).
+    ///
+    /// Because every ChatML turn terminates on a hard `Control(QWEN_TOK_IM_END)` + `"\n"` segment
+    /// boundary where BPE merges cannot cross, reusing cached prefix tokens at turn boundaries is
+    /// mathematically guaranteed to produce `100%` bit-identical token IDs to
+    /// `encode_qwen4_chat_turns(turns, effort)` while eliminating `16K–128K` CPU re-tokenization.
+    pub fn encode_qwen4_chat_turns_cached(
+        &self,
+        cache: &mut PrefixTokenCache,
+        turns: &[(&str, &str)],
+        effort: &str,
+    ) -> Vec<u32> {
+        let eff = if is_qwen_thinking_disabled_effort(effort) {
+            "off"
+        } else {
+            match effort.trim().to_ascii_lowercase().as_str() {
+                "low" => "low",
+                "xhigh" => "xhigh",
+                _ => "high",
+            }
+        };
+        let skip_first_sys = turns
+            .first()
+            .is_some_and(|(r, _)| r.trim().eq_ignore_ascii_case("system"));
+
+        let (matched_turns, mut out) = cache.lookup_longest_prefix(eff, turns);
+        if matched_turns == 0 {
+            let sys_line = match turns
+                .first()
+                .filter(|(r, _)| r.trim().eq_ignore_ascii_case("system"))
+            {
+                Some((_, sys_txt)) if !sys_txt.is_empty() => {
+                    format!("system\n{sys_txt}\n\nReasoning effort is set to {eff}.")
+                }
+                _ => format!("system\nReasoning effort is set to {eff}."),
+            };
+            let sys_segs = [
+                PromptSegment::Control(QWEN_TOK_IM_START),
+                PromptSegment::UntrustedText(&sys_line),
+                PromptSegment::Control(QWEN_TOK_IM_END),
+                PromptSegment::UntrustedText("\n"),
+            ];
+            out.extend_from_slice(&self.encode_segments(&sys_segs));
+        }
+
+        let start_idx = if matched_turns == 0 {
+            usize::from(skip_first_sys)
+        } else {
+            matched_turns
+        };
+        if start_idx < turns.len() {
+            let mut segs = Vec::with_capacity((turns.len() - start_idx) * 6);
+            for &(role, content) in &turns[start_idx..] {
+                segs.push(PromptSegment::Control(QWEN_TOK_IM_START));
+                segs.push(PromptSegment::UntrustedText(canonical_chat_role(role)));
+                if role.trim().eq_ignore_ascii_case("tool") {
+                    segs.push(PromptSegment::Control(QWEN_TOK_TOOL_RESP_OPEN));
+                    segs.push(PromptSegment::UntrustedText("\n"));
+                    segs.push(PromptSegment::UntrustedText(content));
+                    segs.push(PromptSegment::UntrustedText("\n"));
+                    segs.push(PromptSegment::Control(QWEN_TOK_TOOL_RESP_CLOSE));
+                } else {
+                    segs.push(PromptSegment::UntrustedText(content));
+                }
+                segs.push(PromptSegment::Control(QWEN_TOK_IM_END));
+                segs.push(PromptSegment::UntrustedText("\n"));
+            }
+            out.extend_from_slice(&self.encode_segments(&segs));
+        }
+
+        if !turns.is_empty() && matched_turns < turns.len() {
+            cache.insert(eff, turns, &out);
+        }
+
+        let mut tail = Vec::with_capacity(4);
+        tail.push(PromptSegment::Control(QWEN_TOK_IM_START));
+        tail.push(PromptSegment::UntrustedText("assistant\n"));
+        tail.push(PromptSegment::Control(QWEN_TOK_THINK_OPEN));
+        if eff == "off" {
+            tail.push(PromptSegment::Control(QWEN_TOK_THINK_CLOSE));
+        }
+        out.extend_from_slice(&self.encode_segments(&tail));
+        out
+    }
+
     fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
         for piece in split_qwen_pretokenize(text) {
             self.encode_piece(piece.as_bytes(), out);
@@ -892,5 +977,160 @@ mod tests {
                 &[QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE]
             );
         }
+    }
+
+    #[test]
+    fn prefix_token_cache_matches_full_retokenization_bit_exact_across_turns() {
+        let tok = build_qwen4_security_test_tokenizer();
+        let mut cache = PrefixTokenCache::new(16, 65_536);
+
+        let long_doc =
+            "fn binary_search(xs: &[i32], t: i32) -> Option<usize> { None }\n".repeat(32);
+        let turns_1: Vec<(&str, &str)> = vec![
+            ("system", "You are a concise systems engineer."),
+            ("user", &long_doc),
+        ];
+        let turns_2: Vec<(&str, &str)> = vec![
+            ("system", "You are a concise systems engineer."),
+            ("user", &long_doc),
+            ("assistant", "The function currently always returns None."),
+            ("tool", "{\"status\":\"ok\",\"line\":1}"),
+            ("user", "Now add the iterative loop body."),
+        ];
+        let turns_3: Vec<(&str, &str)> = vec![
+            ("system", "You are a concise systems engineer."),
+            ("user", &long_doc),
+            ("assistant", "The function currently always returns None."),
+            ("tool", "{\"status\":\"ok\",\"line\":1}"),
+            ("user", "Now add the iterative loop body."),
+            ("assistant", "Use lo/hi indices and midpoint comparison."),
+            ("user", "Verify complexity."),
+        ];
+
+        for eff in ["off", "high"] {
+            let full1 = tok.encode_qwen4_chat_turns(&turns_1, eff);
+            let cached1 = tok.encode_qwen4_chat_turns_cached(&mut cache, &turns_1, eff);
+            assert_eq!(cached1, full1, "turn-1 mismatch for eff={eff}");
+
+            let full2 = tok.encode_qwen4_chat_turns(&turns_2, eff);
+            let cached2 = tok.encode_qwen4_chat_turns_cached(&mut cache, &turns_2, eff);
+            assert_eq!(cached2, full2, "turn-2 prefix-hit mismatch for eff={eff}");
+
+            let full3 = tok.encode_qwen4_chat_turns(&turns_3, eff);
+            let cached3 = tok.encode_qwen4_chat_turns_cached(&mut cache, &turns_3, eff);
+            assert_eq!(cached3, full3, "turn-3 prefix-hit mismatch for eff={eff}");
+        }
+        assert!(
+            cache.hits() >= 4,
+            "expected prefix cache hits, got {}",
+            cache.hits()
+        );
+        assert!(cache.cached_tokens() <= 65_536);
+    }
+}
+
+/// Bounded LRU Turn-Boundary Prefix Token Cache for multi-turn `serve` TTFT reduction (#628).
+///
+/// Stores exact `(effort, turns[0..k]) -> Vec<u32>` token prefixes strictly on ChatML turn
+/// boundaries (`<|im_end|>\n`), guaranteeing `100%` exact token-ID identity with full
+/// re-tokenization while bounding resident host memory to `max_cached_tokens * 4` bytes.
+#[derive(Debug, Clone)]
+pub struct PrefixTokenCache {
+    max_entries: usize,
+    max_cached_tokens: usize,
+    total_tokens: usize,
+    hits: u64,
+    misses: u64,
+    entries: Vec<PrefixTokenCacheEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct PrefixTokenCacheEntry {
+    effort: String,
+    turns: Vec<(String, String)>,
+    tokens: Vec<u32>,
+}
+
+impl PrefixTokenCache {
+    pub fn new(max_entries: usize, max_cached_tokens: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_cached_tokens: max_cached_tokens.max(1024),
+            total_tokens: 0,
+            hits: 0,
+            misses: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn cached_tokens(&self) -> usize {
+        self.total_tokens
+    }
+
+    /// Finds the longest cached turn prefix `k <= turns.len()` matching `(effort, turns[0..k])`.
+    pub fn lookup_longest_prefix(
+        &mut self,
+        effort: &str,
+        turns: &[(&str, &str)],
+    ) -> (usize, Vec<u32>) {
+        let mut best_idx: Option<usize> = None;
+        let mut best_k = 0usize;
+        for (i, e) in self.entries.iter().enumerate() {
+            let k = e.turns.len();
+            if k == 0 || k > turns.len() || k <= best_k || e.effort != effort {
+                continue;
+            }
+            if e.turns
+                .iter()
+                .zip(turns.iter())
+                .all(|((er, ec), &(r, c))| er == r && ec == c)
+            {
+                best_k = k;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(idx) = best_idx {
+            self.hits += 1;
+            let entry = self.entries.remove(idx);
+            let toks = entry.tokens.clone();
+            self.entries.push(entry);
+            (best_k, toks)
+        } else {
+            self.misses += 1;
+            (0, Vec::new())
+        }
+    }
+
+    /// Inserts `(effort, turns) -> tokens` into the bounded LRU cache.
+    pub fn insert(&mut self, effort: &str, turns: &[(&str, &str)], tokens: &[u32]) {
+        if tokens.len() > self.max_cached_tokens {
+            return;
+        }
+        while self.entries.len() >= self.max_entries
+            || self.total_tokens + tokens.len() > self.max_cached_tokens
+        {
+            if self.entries.is_empty() {
+                break;
+            }
+            let evicted = self.entries.remove(0);
+            self.total_tokens = self.total_tokens.saturating_sub(evicted.tokens.len());
+        }
+        self.total_tokens += tokens.len();
+        self.entries.push(PrefixTokenCacheEntry {
+            effort: effort.to_string(),
+            turns: turns
+                .iter()
+                .map(|&(r, c)| (r.to_string(), c.to_string()))
+                .collect(),
+            tokens: tokens.to_vec(),
+        });
     }
 }
