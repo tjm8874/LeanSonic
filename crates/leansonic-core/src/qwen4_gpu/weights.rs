@@ -415,6 +415,7 @@ impl Qwen4GpuEngine {
                     shard_keys,
                     fp8_lut,
                     ssd_store,
+                    quant_table: None,
                 }));
             } else {
                 ples.push(None);
@@ -839,6 +840,11 @@ impl Qwen4GpuEngine {
                 shared_gate,
                 moe,
             });
+            if crate::engram_ssd::EngramSsdConfig::from_env().enabled
+                || crate::ple_quant::PleQuantMode::from_env()?.is_4bit()
+            {
+                sharded.release_mmap_pages();
+            }
         }
 
         let (raw_free_after, _) = ctx.mem_info()?;
@@ -1362,8 +1368,46 @@ impl Qwen4GpuEngine {
             )?,
             _ => None,
         };
-        if crate::engram_ssd::EngramSsdConfig::from_env().enabled {
+        drop(bq_cache);
+        let ple_quant_mode = crate::ple_quant::PleQuantMode::from_env()?;
+        let engram_ssd_on = crate::engram_ssd::EngramSsdConfig::from_env().enabled;
+        if engram_ssd_on || ple_quant_mode.is_4bit() {
             sharded.release_mmap_pages();
+        }
+        if !engram_ssd_on && ple_quant_mode.is_4bit() {
+            if let Some(ple) = layers.get_mut(1).and_then(|ly| ly.ple.as_mut()) {
+                let t_pq = Instant::now();
+                let mut specs = Vec::with_capacity(ple.shard_keys.len());
+                for k in &ple.shard_keys {
+                    let (path, off, len, dtype) = sharded
+                        .tensor_file_location(k)
+                        .ok_or_else(|| format!("missing PLE shard location for {k}"))?;
+                    specs.push(crate::ple_quant::PleSourceShard {
+                        path,
+                        file_offset: off,
+                        byte_len: len as usize,
+                        is_fp8: dtype == "F8_E4M3",
+                    });
+                }
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get().min(16))
+                    .unwrap_or(8);
+                let qt = crate::ple_quant::PleQuantTable::load_streaming(
+                    ple_quant_mode,
+                    &specs,
+                    &ple.fp8_lut,
+                    threads,
+                )?;
+                eprintln!(
+                    "[Qwen4PleQuant] Enabled --ple-quant {} ({:.2} GiB THP host RAM, thp={}/{}, 0B SSD I/O, quantized in {:.2}s)",
+                    qt.mode().as_str(),
+                    qt.total_bytes() as f64 / (1u64 << 30) as f64,
+                    qt.thp_shards(),
+                    qt.num_shards(),
+                    t_pq.elapsed().as_secs_f64()
+                );
+                ple.quant_table = Some(qt);
+            }
         }
         Ok(Self {
             d_hc: DeviceBuf::alloc_zeroed(&ctx, Q4_HC_D * 4)?,

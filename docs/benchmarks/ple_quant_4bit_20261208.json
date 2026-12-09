@@ -1,0 +1,57 @@
+{
+  "issue": 611,
+  "date": "2026-12-08",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "driver": "595.99.02",
+  "power_limit_w": 300,
+  "model": "Qwen4-35B-A3B NVFP4 + DFlash 2 Drafter (INT8 KV, 40/40 VRAM)",
+  "abba_n": 5,
+  "modes": {
+    "q8": {
+      "vm_hwm_gib": 24.80,
+      "peak_load_ram_gib": 24.80,
+      "quant_time_s": 0.0,
+      "prefill_16k_int8_tok_s": 24433.9,
+      "solo_conv_tok_s": 276.5,
+      "dflash2_struct_tok_s": 1009.2,
+      "zero_ulp_vs_main": true,
+      "struct_tokens_sha256": "991ace91d0737bac0d16dcdfefe3549a67859c039d7bbc567b6e9c711d2bc8b8"
+    },
+    "iq4_nl": {
+      "vm_hwm_gib": 13.46,
+      "peak_load_ram_gib": 13.46,
+      "ram_reduction_pct": -45.73,
+      "thp_table_gib": 10.73,
+      "thp_shards": "128/128",
+      "ssd_io_bytes": 0,
+      "quant_time_s": 6.50,
+      "prefill_16k_int8_tok_s": 24430.1,
+      "prefill_16k_delta_pct": -0.02,
+      "solo_conv_tok_s": 276.7,
+      "solo_conv_delta_pct": 0.07,
+      "dflash2_struct_tok_s": 1003.9,
+      "dflash2_struct_delta_pct": -0.53,
+      "needle_128k_pass": true,
+      "needle_128k_cases": "2/2 (131,072 tok: MARSH-527 @ 21,890 tok/s, CORAL-841 @ 21,777 tok/s)",
+      "memcheck_errors": 0,
+      "gate5_nvfp4_kv_pass": true,
+      "gate5_multiseq_c32_pass": true,
+      "gate5_qwen38_noop_pass": true
+    },
+    "q4": {
+      "vm_hwm_gib": 13.46,
+      "peak_load_ram_gib": 13.46,
+      "ram_reduction_pct": -45.73,
+      "thp_table_gib": 10.73,
+      "thp_shards": "128/128",
+      "ssd_io_bytes": 0,
+      "quant_time_s": 4.68,
+      "prefill_16k_int8_tok_s": 24431.1,
+      "prefill_16k_delta_pct": -0.01,
+      "solo_conv_tok_s": 276.8,
+      "solo_conv_delta_pct": 0.11,
+      "dflash2_struct_tok_s": 956.7,
+      "dflash2_struct_delta_pct": -5.20
+    }
+  }
+}

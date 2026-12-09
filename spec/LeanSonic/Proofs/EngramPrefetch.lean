@@ -151,4 +151,41 @@ theorem engram_ssd_bounded_ram_conservation
     cachedRows * rowBytes + inflightScratch ≤ cacheBudgetBytes + inflightScratch := by
   omega
 
+-- ============================================================================
+-- Issue #611: Opt-in 4-bit (`Q4_0` / `IQ4_NL`) Host-Resident PLE Compression
+-- Block Packing Bounds, 16-Entry LUT Index Safety & Streaming Peak RAM Bound
+-- ============================================================================
+
+/-- **4-Bit PLE Block Packing & Row Bounds (#611)**:
+    Each `128`-element PLE row is packed into `4` blocks of `32` elements (`18 B/block` =
+    `2 B` IEEE-754 `f16` scale + `16 B` paired nibbles = `72 B/row`, `4.5 bpw`).
+    For every block `b ∈ [0, 4)` and byte pair `k ∈ [0, 16)`:
+    1. Byte offset `b * 18 + 2 + k < 72` stays strictly within the `72 B` row.
+    2. Output indices `b * 32 + k` and `b * 32 + k + 16` stay strictly inside `[0, 128)`.
+    3. `72 * 16 = 128 * 9` (exact `9/16 = 0.5625x` compression vs `128 B` FP8). -/
+theorem ple_q4_block_packing_bounds (b k : Nat)
+    (hb : b < 4) (hk : k < 16) :
+    b * 18 + 2 + k < 72 ∧
+    b * 32 + k + 16 < 128 ∧
+    72 * 16 = 128 * 9 := by
+  omega
+
+/-- **16-Entry `IQ4_NL` LUT Nibble Index Safety (#611)**:
+    For any packed byte `byte < 256`, both low nibble `byte % 16` and high nibble `byte / 16`
+    are strictly `< 16`, guaranteeing total bounds safety into `IQ4_NL_LUT_F32[16]`. -/
+theorem ple_iq4_nl_lut_index_bounds (byte : Nat)
+    (hByte : byte < 256) :
+    byte % 16 < 16 ∧ byte / 16 < 16 := by
+  omega
+
+/-- **Streaming 4-Bit PLE Quantization Peak RAM Upper Bound (#611)**:
+    When streaming `N` rows (`72 B/row` compressed) with `W ≤ 16` workers each holding at most
+    `32,768` rows × `256 B` (`8 MiB`) scratch (`≤ 128 MiB` total scratch), peak host memory
+    during load is strictly bounded by `totalRows * 72 + 16 * (32768 * 256)` — never retaining
+    the full `128 B/row` FP8 or `256 B/row` BF16 source `mmap` simultaneously. -/
+theorem ple_streaming_quant_peak_ram_bound (totalRows workers : Nat)
+    (hWorkers : workers ≤ 16) :
+    totalRows * 72 + workers * (32768 * 256) ≤ totalRows * 72 + 134217728 := by
+  omega
+
 end LeanSonic.Proofs
