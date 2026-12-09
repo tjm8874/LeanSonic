@@ -108,6 +108,21 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Project:** Strata
 - **URL:** https://github.com/Niko1221/Strata
 - **License:** MIT License — Copyright (c) 2026 Niko1221 and the Strata contributors
+- **Ideas we learned from (clean-room self-audit, zero external code copied):**
+  - `TCP_NODELAY` on OpenAI SSE `TcpStream` connections and single-buffer coalescing of terminal
+    SSE frames (`finish` + optional `usage` + `data: [DONE]\n\n`) (`Strata#9105`, `MIT License` —
+    Issue `#654`): eliminates Nagle + delayed-ACK tail latency on non-loopback links while
+    preserving exact `SseProtocolGuard` automaton transitions.
+
+## TensorFold (`ashhart/TensorFold`)
+
+- **Project:** TensorFold (`ashhart/TensorFold`)
+- **License:** Apache-2.0 License
+- **Ideas we learned from (clean-room self-audit, zero external code copied):**
+  - Pre-stream `context_length_exceeded` validation returning `HTTP 400 Bad Request` +
+    `"code":"context_length_exceeded"` strictly before emitting `HTTP/1.1 200 OK` SSE headers
+    (`TensorFold#7279`, `Apache-2.0 License` — Issue `#654`): ensures OpenAI-compatible agents
+    can trigger automatic context compaction on `stream: true` requests.
 - **Ideas we learned from:**
   - a compact multilingual + code MTP draft-vocabulary design
   - documentation and architecture of multi-step hybrid speculative decoding

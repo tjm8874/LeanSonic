@@ -20,6 +20,59 @@ fn unix_timestamp_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Coalesces the terminal SSE frames (`FinishChunk` + optional `UsageChunk` + `data: [DONE]\n\n`)
+/// into a single contiguous buffer (`#654`) so the server emits 1 `write_all` + `flush` instead of
+/// 2–3 small writes while preserving the exact `SseProtocolGuard` transition sequence.
+pub(crate) fn build_terminal_sse_burst(
+    guard: &mut SseProtocolGuard,
+    is_chat: bool,
+    req_id: &str,
+    created: u64,
+    out: &GenerationOutput,
+    include_usage: bool,
+) -> String {
+    guard
+        .transition(SseFrameKind::FinishChunk(out.finish_reason))
+        .expect("valid SSE finish chunk transition");
+    let fin_str = out.finish_reason.as_openai_str();
+    let mut burst = String::with_capacity(if include_usage { 512 } else { 256 });
+    if is_chat {
+        burst.push_str(&format!(
+            "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{fin_str}\"}}]}}\n\n",
+            out.model
+        ));
+    } else {
+        burst.push_str(&format!(
+            "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{fin_str}\"}}]}}\n\n",
+            out.model
+        ));
+    }
+
+    if include_usage {
+        guard
+            .transition(SseFrameKind::UsageChunk)
+            .expect("valid SSE usage chunk transition");
+        let obj = if is_chat {
+            "chat.completion.chunk"
+        } else {
+            "text_completion"
+        };
+        burst.push_str(&format!(
+            "data: {{\"id\":\"{req_id}\",\"object\":\"{obj}\",\"created\":{created},\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+            out.model,
+            out.usage.prompt_tokens,
+            out.usage.completion_tokens,
+            out.usage.total_tokens
+        ));
+    }
+
+    guard
+        .transition(SseFrameKind::DoneSentinel)
+        .expect("valid SSE [DONE] sentinel transition");
+    burst.push_str("data: [DONE]\n\n");
+    burst
+}
+
 fn write_json_response(stream: &mut TcpStream, status_line: &str, json_body: &str) {
     write_json_response_with_extra_headers(stream, status_line, "", json_body);
 }
@@ -106,6 +159,7 @@ fn handle_http_connection(
     default_model: &str,
     backend: &dyn ServingBackend,
 ) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
@@ -309,6 +363,23 @@ fn handle_http_connection(
                 }
             };
 
+            // Pre-stream request validation (#654): reject `context_length_exceeded` and invalid
+            // inputs with HTTP 400 + OpenAI error JSON BEFORE acquiring a slot or sending any
+            // `HTTP/1.1 200 OK` SSE header byte.
+            if let Err(pre_err) = backend.validate_request(&req) {
+                if salt_reserved_ephemeral > 0 {
+                    salt.release_ephemeral(salt_reserved_ephemeral, prompt_tokens_est);
+                }
+                let payload = format!(
+                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"code\":\"{}\"}}}}",
+                    json_escape(&pre_err.message),
+                    json_escape(pre_err.error_type),
+                    json_escape(pre_err.code),
+                );
+                write_json_response(&mut stream, "400 Bad Request", &payload);
+                return;
+            }
+
             let Some(lease) = leases.try_acquire() else {
                 if salt_reserved_ephemeral > 0 {
                     salt.release_ephemeral(salt_reserved_ephemeral, prompt_tokens_est);
@@ -388,47 +459,16 @@ fn handle_http_connection(
 
                 match gen_res {
                     Ok(out) if !write_failed => {
-                        guard
-                            .transition(SseFrameKind::FinishChunk(out.finish_reason))
-                            .expect("valid SSE finish chunk transition");
-                        let fin_str = out.finish_reason.as_openai_str();
-                        let finish_frame = if is_chat {
-                            format!(
-                                "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{fin_str}\"}}]}}\n\n",
-                                out.model
-                            )
-                        } else {
-                            format!(
-                                "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{fin_str}\"}}]}}\n\n",
-                                out.model
-                            )
-                        };
-                        let _ = stream.write_all(finish_frame.as_bytes());
-
-                        if req.include_usage {
-                            guard
-                                .transition(SseFrameKind::UsageChunk)
-                                .expect("valid SSE usage chunk transition");
-                            let obj = if is_chat {
-                                "chat.completion.chunk"
-                            } else {
-                                "text_completion"
-                            };
-                            let usage_frame = format!(
-                                "data: {{\"id\":\"{req_id}\",\"object\":\"{obj}\",\"created\":{created},\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
-                                out.model,
-                                out.usage.prompt_tokens,
-                                out.usage.completion_tokens,
-                                out.usage.total_tokens
-                            );
-                            let _ = stream.write_all(usage_frame.as_bytes());
-                        }
-
-                        guard
-                            .transition(SseFrameKind::DoneSentinel)
-                            .expect("valid SSE [DONE] sentinel transition");
+                        let terminal_burst = build_terminal_sse_burst(
+                            &mut guard,
+                            is_chat,
+                            &req_id,
+                            created,
+                            &out,
+                            req.include_usage,
+                        );
                         debug_assert!(guard.is_terminated());
-                        let _ = stream.write_all(b"data: [DONE]\n\n");
+                        let _ = stream.write_all(terminal_burst.as_bytes());
                         let _ = stream.flush();
                     }
                     Err(err_msg) if !write_failed => {
