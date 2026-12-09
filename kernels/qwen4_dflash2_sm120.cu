@@ -563,17 +563,25 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_gemm_sk(
     const int t1 = tid4 * 2 + 1;
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
+    uint4 nw0 = w_ptr[h_ld * 2 + 0];
+    uint4 nw1 = w_ptr[h_ld * 2 + 1];
+    float nws = (lane < 16) ? ws_ptr[static_cast<size_t>(lane) * cols64] : 0.0f;
     for (int g = 0; g < slice64; ++g) {
-        const uint4 wv0 = w_ptr[g * 4 + h_ld * 2 + 0];
-        const uint4 wv1 = w_ptr[g * 4 + h_ld * 2 + 1];
         const int c4_0 = h_ld * 2 + 0;
         const int c4_1 = h_ld * 2 + 1;
-        *reinterpret_cast<uint4*>(&sA[warp][r_ld][(c4_0 ^ ((r_ld >> 1) & 3)) * 4]) = wv0;
-        *reinterpret_cast<uint4*>(&sA[warp][r_ld][(c4_1 ^ ((r_ld >> 1) & 3)) * 4]) = wv1;
+        *reinterpret_cast<uint4*>(&sA[warp][r_ld][(c4_0 ^ ((r_ld >> 1) & 3)) * 4]) = nw0;
+        *reinterpret_cast<uint4*>(&sA[warp][r_ld][(c4_1 ^ ((r_ld >> 1) & 3)) * 4]) = nw1;
         if (lane < 16) {
-            sws[warp][lane] = ws_ptr[static_cast<size_t>(lane) * cols64 + g];
+            sws[warp][lane] = nws;
         }
         __syncwarp();
+        if (g + 1 < slice64) {
+            nw0 = w_ptr[(g + 1) * 4 + h_ld * 2 + 0];
+            nw1 = w_ptr[(g + 1) * 4 + h_ld * 2 + 1];
+            if (lane < 16) {
+                nws = ws_ptr[static_cast<size_t>(lane) * cols64 + (g + 1)];
+            }
+        }
 
         int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
         #pragma unroll

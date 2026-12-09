@@ -698,4 +698,43 @@ theorem q4_pf_hc_norm4_halfwarp_block128_bounds (half_warp lane16 : Nat)
     half_warp * 128 + lane16 * 8 + 7 < 2048 ∧ 16 * 128 = 2048 := by
   omega
 
+/-! ## Phase 23 (#609): L2-Cached Pipelined NVFP4 MoE Verify & DFlash 2 Drafter Prefetch Bounds -/
+
+/-- **Theorem (`q4_moe_nvfp4_up_pipelined_cg_bounds`)**:
+    In `q4_moe_nvfp4_up_swiglu` (`it ∈ [0, 4)`, `lane ∈ [0, 32)`, `bx ∈ [0, 32)`, `warp ∈ [0, 8)`),
+    1-stage `it + 1` L2-cached (`ld.global.cg`) prefetch stays strictly in-bounds for all
+    `128` 16-element NVFP4 blocks (`128 * 16 = 2048`) and all `512` MoE intermediate rows. -/
+theorem q4_moe_nvfp4_up_pipelined_cg_bounds (it lane bx warp : Nat)
+    (hit : it < 4) (hl : lane < 32) (hbx : bx < 32) (hw : warp < 8) :
+    lane + it * 32 < 128 ∧
+    (it + 1 < 4 → lane + (it + 1) * 32 < 128) ∧
+    bx * 16 + warp * 2 + 1 < 512 ∧
+    128 * 16 = 2048 := by
+  omega
+
+/-- **Theorem (`q4_moe_nvfp4_down_pipelined_cg_bounds`)**:
+    In `q4_moe_nvfp4_down_reduce` (`k ∈ [0, 8)`, `lane ∈ [0, 32)`, `bx ∈ [0, 128)`, `warp ∈ [0, 4)`),
+    1-stage `k + 1` expert L2-cached (`ld.global.cg`) prefetch stays strictly inside `[0, 8)`
+    top-K experts, `[0, 512)` intermediate elements (`32 * 16 = 512`), and `[0, 2048)` output rows. -/
+theorem q4_moe_nvfp4_down_pipelined_cg_bounds (k lane bx warp : Nat)
+    (hk : k < 8) (hl : lane < 32) (hbx : bx < 128) (hw : warp < 4) :
+    (k + 1 < 8 → k + 1 < 8) ∧
+    lane * 16 + 15 < 512 ∧
+    bx * 16 + warp * 4 + 3 < 2048 ∧
+    32 * 16 = 512 := by
+  omega
+
+/-- **Theorem (`q4_df2_gemm_sk_pipelined_prefetch_bounds`)**:
+    In `q4_df2_gemm_sk` (`1 ≤ slice64 ≤ 16`, `g < slice64`, `h_ld < 2`), 1-stage `g + 1` weight
+    register prefetch stays strictly inside `[0, slice64 * 4)` `uint4` chunks (`<= 64`), and static
+    SMEM `8,192 + 4,096 + 512 + 256 = 13,056 B ≤ 16,384 B` preserves `4 CTAs/SM` inside Blackwell's
+    `64 KiB` carveout. -/
+theorem q4_df2_gemm_sk_pipelined_prefetch_bounds (slice64 g h_ld : Nat)
+    (hs16 : slice64 ≤ 16) (hg : g < slice64) (hh : h_ld < 2) :
+    g * 4 + h_ld * 2 + 1 < slice64 * 4 ∧
+    (g + 1 < slice64 → (g + 1) * 4 + h_ld * 2 + 1 < slice64 * 4) ∧
+    slice64 * 4 ≤ 64 ∧
+    8192 + 4096 + 512 + 256 ≤ 16384 := by
+  omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
