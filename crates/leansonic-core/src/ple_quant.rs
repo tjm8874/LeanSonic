@@ -57,7 +57,7 @@ impl ThpPleBuf {
                     prot: core::ffi::c_int,
                     flags: core::ffi::c_int,
                     fd: core::ffi::c_int,
-                    offset: isize,
+                    offset: i64,
                 ) -> *mut c_void;
                 fn madvise(
                     addr: *mut c_void,
