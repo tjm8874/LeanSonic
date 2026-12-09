@@ -130,6 +130,18 @@ pub const fn next_prefill_slice_len(
     }
 }
 
+/// Maximum prompt length (tokens) eligible for Short-Prompt Folding (`Issue #651` Track 2):
+/// queued short prompts `<= 512` tokens are admitted together before starting the decode wave so
+/// `C = 16 / 32` short-generation waves immediately reach full slot occupancy (`>= 15.6/16`, `>= 31.2/32`).
+pub const SHORT_PROMPT_FOLD_MAX_TOKS: usize = 512;
+
+/// Returns `true` iff a fresh pending prefill (`cursor == 0`) qualifies for Short-Prompt Folding.
+/// Matches Lean 4 theorem `q4_short_prompt_folding_slot_bounds`.
+#[inline]
+pub const fn should_fold_short_prompt(prompt_len: usize, cursor: usize) -> bool {
+    cursor == 0 && prompt_len > 0 && prompt_len <= SHORT_PROMPT_FOLD_MAX_TOKS
+}
+
 /// Integrates with SALT (`#588`) to select how many decode windows to execute between prefill
 /// chunks. Under high active session pressure, runs at least `cfg.decode_windows_per_yield`
 /// windows (and up to 2 windows when SALT is actively enforcing budget under overload) so
@@ -225,5 +237,15 @@ mod tests {
         // Now all decode slots finish -> active_decode_slots == 0 -> finish remaining 49152 in one shot!
         let s2 = next_prefill_slice_len(0, prompt_len, s0 + s1, cfg);
         assert_eq!(s2, 65536 - 16384);
+    }
+
+    #[test]
+    fn short_prompt_folding_admits_short_fresh_only_and_preserves_long_yield() {
+        assert!(!should_fold_short_prompt(0, 0));
+        assert!(should_fold_short_prompt(1, 0));
+        assert!(should_fold_short_prompt(98, 0));
+        assert!(should_fold_short_prompt(SHORT_PROMPT_FOLD_MAX_TOKS, 0));
+        assert!(!should_fold_short_prompt(SHORT_PROMPT_FOLD_MAX_TOKS + 1, 0));
+        assert!(!should_fold_short_prompt(128, 64)); // mid-chunk prompt never re-folded
     }
 }

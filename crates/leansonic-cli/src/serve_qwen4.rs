@@ -18,8 +18,8 @@ use std::time::Instant;
 use leansonic_core::qwen4_gpu::Qwen4GpuEngine;
 use leansonic_core::qwen_bpe::{QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END};
 use leansonic_core::serving::{
-    next_prefill_slice_len, FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage,
-    PrefillYieldConfig, PrefillYieldStats, ServingBackend,
+    next_prefill_slice_len, should_fold_short_prompt, FinishReason, GenerationOutput,
+    GenerationRequest, OpenAiUsage, PrefillYieldConfig, PrefillYieldStats, ServingBackend,
 };
 use leansonic_core::sticky_slot::StickySlotTable;
 
@@ -158,10 +158,48 @@ fn qwen4_scheduler(
             }
         }
 
+        // Issue #651 Track 2 (Short-Prompt Folding): drain & monolithically prefill all queued
+        // short prompts (`<= 512` tokens, bounded by `n_slots`) together before starting the
+        // decode wave so `C = 16 / 32` waves immediately run at full slot occupancy; long prompts
+        // (`> 512` tokens) continue to use conditional 8192-row chunked prefill yielding (`#596`).
+        let mut folded_any_short = false;
+        while let Some(idx) = pending
+            .iter()
+            .position(|p| should_fold_short_prompt(p.prompt.len(), p.cursor))
+        {
+            folded_any_short = true;
+            let p = pending.remove(idx);
+            match gpu.prefill_slot_chunk(p.slot, &p.prompt, true) {
+                Ok(tok) => {
+                    if let Ok(mut st) = yield_stats.lock() {
+                        st.chunks_executed += 1;
+                        st.unchunked_prefills += 1;
+                    }
+                    let mut a = Q4Active {
+                        slot: p.slot,
+                        cur: tok,
+                        emitted: 0,
+                        max_new: p.max_new,
+                        events: p.events,
+                        hist: p.prompt,
+                    };
+                    if emit_q4(&mut a) {
+                        active.push(a);
+                    } else {
+                        slots.release_free(p.slot);
+                    }
+                }
+                Err(e) => {
+                    let _ = p.events.send(Q4Event::Error(e));
+                    slots.release_free(p.slot);
+                }
+            }
+        }
+
         // Execute one conditional prefill slice (`next_prefill_slice_len` returns the full
         // remaining prompt when solo or short `<= 2 * chunk_rows`, or `chunk_rows` when other
         // slots are actively decoding and `prompt.len() > 2 * chunk_rows`).
-        if !pending.is_empty() {
+        if !folded_any_short && !pending.is_empty() {
             let mut p = pending.remove(0);
             let step_len =
                 next_prefill_slice_len(active.len(), p.prompt.len(), p.cursor, yield_cfg);
@@ -223,26 +261,58 @@ fn qwen4_scheduler(
             }
             let slot_ids: Vec<usize> = active.iter().map(|a| a.slot).collect();
             let toks: Vec<u32> = active.iter().map(|a| a.cur).collect();
-            match gpu.forward_batch_decode_slots(&slot_ids, &toks) {
-                Ok(next_toks) => {
-                    let mut still = Vec::with_capacity(active.len());
-                    for (mut a, nt) in active.drain(..).zip(next_toks) {
-                        a.hist.push(a.cur);
-                        a.cur = nt;
-                        if emit_q4(&mut a) {
-                            still.push(a);
-                        } else {
+            if gpu.can_verify_batch_slots(&slot_ids, 8) {
+                match gpu.spec_decode_batch_slots(&slot_ids, &toks, 7) {
+                    Ok(batch_res) => {
+                        let mut still = Vec::with_capacity(active.len());
+                        for (mut a, (emitted_toks, _, _)) in active.drain(..).zip(batch_res) {
+                            let mut alive = true;
+                            for nt in emitted_toks {
+                                a.hist.push(a.cur);
+                                a.cur = nt;
+                                if !emit_q4(&mut a) {
+                                    alive = false;
+                                    break;
+                                }
+                            }
+                            if alive {
+                                still.push(a);
+                            } else {
+                                slots.release_free(a.slot);
+                            }
+                        }
+                        active = still;
+                    }
+                    Err(e) => {
+                        for a in active.drain(..) {
+                            let _ = a.events.send(Q4Event::Error(e.clone()));
                             slots.release_free(a.slot);
                         }
+                        break;
                     }
-                    active = still;
                 }
-                Err(e) => {
-                    for a in active.drain(..) {
-                        let _ = a.events.send(Q4Event::Error(e.clone()));
-                        slots.release_free(a.slot);
+            } else {
+                match gpu.forward_batch_decode_slots(&slot_ids, &toks) {
+                    Ok(next_toks) => {
+                        let mut still = Vec::with_capacity(active.len());
+                        for (mut a, nt) in active.drain(..).zip(next_toks) {
+                            a.hist.push(a.cur);
+                            a.cur = nt;
+                            if emit_q4(&mut a) {
+                                still.push(a);
+                            } else {
+                                slots.release_free(a.slot);
+                            }
+                        }
+                        active = still;
                     }
-                    break;
+                    Err(e) => {
+                        for a in active.drain(..) {
+                            let _ = a.events.send(Q4Event::Error(e.clone()));
+                            slots.release_free(a.slot);
+                        }
+                        break;
+                    }
                 }
             }
         }

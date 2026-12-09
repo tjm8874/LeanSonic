@@ -3247,7 +3247,14 @@ impl Qwen4GpuEngine {
                 )
             }
             DenseWeight::BlockQuant(bq) => {
-                if b > 1 && cols <= 512 && rows <= 2048 && bq.fmt != dense_quant::Q4DenseFmt::Fp8 {
+                // Issue #651: only use scalar `bq_gemv_1r_b8` for small batches (`b < 32`);
+                // at `b >= 32` (C >= 4), route `shared_down_proj` (`2048 x 512`) to TC GEMM!
+                if b > 1
+                    && b < 32
+                    && cols <= 512
+                    && rows <= 2048
+                    && bq.fmt != dense_quant::Q4DenseFmt::Fp8
+                {
                     let mut wm = bq.main.ptr;
                     let mut wa = bq.aux.as_ref().map_or(0, |buf| buf.ptr);
                     let mut ws = bq.scales_f16.ptr;

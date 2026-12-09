@@ -81,6 +81,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     multi-slot GDN/PLE state commit on a dedicated non-blocking `commit_stream` with bounded
     persistent CTAs and cache-streaming (`__ldcs` / `__stcs`) L2 protection alongside `DFlash 2`
     batched drafting on `compute_stream`; zero external code copied.
+  - High-concurrency `C = 16 / 32` batched `DFlash 2` CUDA Graph tap commit, 1-launch batched
+    candidate selection, short-prompt folding admission, and `R >= 64` `BM=64` `BK=128` 2-stage
+    `mxf4nvf4` MoE verify (`cc674b300` / `67bf76a6f`, `MIT License` — Issue `#651`): clean-room
+    architectural inspiration; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 

@@ -198,6 +198,10 @@ pub struct Q4Df2Kernels {
     pub attn_q8_batch: CUfunction,
     pub silu_quant_batch: CUfunction,
     pub pack_draft_norm: CUfunction,
+    // Issue #651: 1-launch batched selector & 5-kernel batched tap commit
+    pub select_batch: CUfunction,
+    pub tap_quant_batch: CUfunction,
+    pub qk_prep_commit_batch: CUfunction,
 }
 
 unsafe impl Send for Q4Df2Kernels {}
@@ -258,6 +262,9 @@ impl Q4Df2Kernels {
             attn_q8_batch: get("q4_df2_attn_q8_batch")?,
             silu_quant_batch: get("q4_df2_silu_quant_batch")?,
             pack_draft_norm: get("q4_df2_pack_draft_norm")?,
+            select_batch: get("q4_df2_select_batch")?,
+            tap_quant_batch: get("q4_df2_tap_quant_batch")?,
+            qk_prep_commit_batch: get("q4_df2_qk_prep_commit_batch")?,
         })
     }
 }
@@ -466,7 +473,10 @@ struct Q4Df2BatchScratch {
     d_anchors: DeviceBuf,
     d_slot_metas: DeviceBuf,
     h_meta: PinnedHostBuf,
+    d_commit_metas: DeviceBuf,
+    h_commit_metas: PinnedHostBuf,
     graphs: std::collections::HashMap<(usize, usize), CapturedGraphExec>,
+    commit_graphs: std::collections::HashMap<usize, CapturedGraphExec>,
 }
 
 unsafe impl Send for Q4Df2BatchScratch {}
@@ -477,6 +487,7 @@ impl Q4Df2BatchScratch {
         let f = |n: usize| DeviceBuf::alloc_zeroed(ctx, n * 4);
         let max_c = 32usize;
         let rows = max_c * Q4_DF2_BLOCK; // 256
+        let max_xq_cols = Q4_DF2_FF.max(Q4_DF2_TAPS * Q4_DF2_D); // 10,240
         Ok(Self {
             x: f(rows * Q4_DF2_D)?,
             xn: f(rows * Q4_DF2_D)?,
@@ -484,18 +495,23 @@ impl Q4Df2BatchScratch {
             q: f(rows * Q4_DF2_Q)?,
             skp: f((SK_GU * 2 * Q4_DF2_FF)
                 .max(SK_QKV * Q4_DF2_QKV)
+                .max(SK_QKV * Q4_DF2_LAYERS * 2 * Q4_DF2_KV)
+                .max(SK_FC * Q4_DF2_D)
                 .max(SK_WO.max(SK_DOWN) * Q4_DF2_D)
                 * rows)?,
             g: f(SK_SEL * rows * Q4_DF2_RANK)?,
             part: f(rows * Q4_DF2_CHUNKS * 34)?,
             cand: f(rows * 32)?,
             tail: f(rows * 2)?,
-            xq: DeviceBuf::alloc_zeroed(ctx, rows * Q4_DF2_FF)?,
-            xs: f(rows * (Q4_DF2_FF / 64))?,
+            xq: DeviceBuf::alloc_zeroed(ctx, rows * max_xq_cols)?,
+            xs: f(rows * (max_xq_cols / 64))?,
             d_anchors: DeviceBuf::alloc_zeroed(ctx, max_c * 4)?,
             d_slot_metas: DeviceBuf::alloc_zeroed(ctx, max_c * 4 * 4)?,
             h_meta: PinnedHostBuf::alloc_zeroed(ctx, (max_c + max_c * 4) * 4)?,
+            d_commit_metas: DeviceBuf::alloc_zeroed(ctx, max_c * 4 * 4)?,
+            h_commit_metas: PinnedHostBuf::alloc_zeroed(ctx, max_c * 4 * 4)?,
             graphs: std::collections::HashMap::new(),
+            commit_graphs: std::collections::HashMap::new(),
         })
     }
 }
@@ -1568,6 +1584,239 @@ impl Qwen4DFlash2Drafter {
         Ok(())
     }
 
+    /// Issue `#651` Track 1: Batched 1x-weight-read, 5-kernel CUDA-Graph-captured tap commit
+    /// across all `C = 2..=32` active slots (`32x` fewer `fc`/`wqkv` reads & `160 -> 5` launches!).
+    pub fn commit_tap_range_batch(
+        &mut self,
+        slots: &[usize],
+        m_per: usize,
+        keeps: &[i32],
+    ) -> Result<(), String> {
+        let c = slots.len();
+        if c == 0 {
+            return Ok(());
+        }
+        let fc_q8 = match &self.fc {
+            Df2Weight::Q8(m, rows) => Some(Q8View::of(m, *rows)),
+            Df2Weight::Q4(_) => None,
+        };
+        let can_batch = c >= 2
+            && fc_q8.is_some()
+            && keeps
+                .iter()
+                .all(|&k| (0..=Q4_DF2_BLOCK as i32).contains(&k));
+        if !can_batch {
+            for (si, &sl) in slots.iter().enumerate() {
+                self.select_seq(sl)?;
+                self.commit_tap_range(si * m_per, keeps[si] as usize)?;
+            }
+            self.select_seq(0)?;
+            return Ok(());
+        }
+        let fc_view = fc_q8.unwrap();
+        self.seq_state[self.cur] = (self.ctx_end, self.lo);
+        if self.batch_scr.is_none() {
+            self.batch_scr = Some(Q4Df2BatchScratch::alloc(&self.ctx)?);
+        }
+        let stream = self.ctx.compute_stream;
+        let bs = self.batch_scr.as_ref().unwrap();
+        unsafe {
+            let h_cm = bs.h_commit_metas.host_ptr as *mut i32;
+            for (si, &sl) in slots.iter().enumerate() {
+                let (ctx_end, _) = self.seq_state[sl];
+                *h_cm.add(si * 4) = sl as i32;
+                *h_cm.add(si * 4 + 1) = ctx_end as i32;
+                *h_cm.add(si * 4 + 2) = (si * m_per) as i32;
+                *h_cm.add(si * 4 + 3) = keeps[si];
+            }
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    bs.d_commit_metas.ptr,
+                    h_cm.cast(),
+                    c * 4 * 4,
+                    stream,
+                ),
+                "cuMemcpyHtoDAsync(df2_commit_metas)",
+            )?;
+        }
+
+        let can_graph_c = !self.graph_failed;
+        if can_graph_c {
+            if let Some(g) = bs.commit_graphs.get(&c) {
+                g.replay()?;
+                for (si, &sl) in slots.iter().enumerate() {
+                    let kk = keeps[si] as usize;
+                    let (mut ctx_end, mut lo) = self.seq_state[sl];
+                    ctx_end += kk;
+                    lo = lo.max(ctx_end.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK));
+                    self.seq_state[sl] = (ctx_end, lo);
+                }
+                let (ce0, lo0) = self.seq_state[0];
+                self.cur = 0;
+                self.ctx_end = ce0;
+                self.lo = lo0;
+                return Ok(());
+            }
+        }
+
+        let c_i32 = c as i32;
+        let rows_tot = c * Q4_DF2_BLOCK;
+        let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
+        let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV; // 2560
+        let run_commit_body = |s_cur: CUstream| -> Result<(), String> {
+            // 1. Batched 5-tap gather + Q8_64 quant (`Grid = (20, C * 8, 1)`)
+            {
+                let (mut pt, mut ts, mut pcm, mut pq, mut ps) = (
+                    self.taps_buf.ptr,
+                    (self.tap_cap * Q4_DF2_D) as i64,
+                    bs.d_commit_metas.ptr,
+                    bs.xq.ptr,
+                    bs.xs.ptr,
+                );
+                let mut a = args![pt, ts, pcm, pq, ps];
+                self.launch(
+                    s_cur,
+                    self.fns.tap_quant_batch,
+                    ((Q4_DF2_TAPS * Q4_DF2_D / 512) as u32, rows_tot as u32, 1),
+                    256,
+                    &mut a,
+                )?;
+            }
+            // 2. 1x weight-read FC GEMM across all `C * 8` rows (`10240 -> 2048`)
+            {
+                let slice16 = (fc_view.cols / 16) / SK_FC;
+                let (mut pw, mut pws, mut px, mut pxs, mut pp) = (
+                    fc_view.codes,
+                    fc_view.scales,
+                    bs.xq.ptr,
+                    bs.xs.ptr,
+                    bs.skp.ptr,
+                );
+                let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
+                    fc_view.rows as i32,
+                    fc_view.cols as i32,
+                    slice16 as i32,
+                    fc_view.rows as i32,
+                    fc_view.rows as i32,
+                    0i32,
+                    c_i32,
+                );
+                let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
+                self.launch(
+                    s_cur,
+                    self.fns.gemm_sk_batch,
+                    (
+                        (fc_view.rows / 64) as u32,
+                        c.div_ceil(4) as u32,
+                        SK_FC as u32,
+                    ),
+                    128,
+                    &mut a,
+                )?;
+            }
+            // 3. RMSNorm + Q8_64 quant across all `C * 8` rows
+            {
+                let (mut px, mut ns, mut ss, mut pw, mut pq, mut ps, mut pxn) = (
+                    bs.skp.ptr,
+                    SK_FC as i32,
+                    (rows_tot * Q4_DF2_D) as i64,
+                    self.hidden_norm.ptr,
+                    bs.xq.ptr,
+                    bs.xs.ptr,
+                    0u64,
+                );
+                let mut a = args![px, ns, ss, pw, pq, ps, pxn];
+                self.launch(
+                    s_cur,
+                    self.fns.rmsnorm_quant,
+                    (rows_tot as u32, 1, 1),
+                    256,
+                    &mut a,
+                )?;
+            }
+            // 4. 1x weight-read 5-layer K+V projection across all `C * 8` rows (`2048 -> 2560`)
+            {
+                let slice16 = (wqkv.cols / 16) / SK_QKV;
+                let (mut pw, mut pws, mut px, mut pxs, mut pp) =
+                    (wqkv.codes, wqkv.scales, bs.xq.ptr, bs.xs.ptr, bs.skp.ptr);
+                let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
+                    kv_rows as i32,
+                    wqkv.cols as i32,
+                    slice16 as i32,
+                    (2 * Q4_DF2_KV) as i32,
+                    Q4_DF2_QKV as i32,
+                    Q4_DF2_Q as i32,
+                    c_i32,
+                );
+                let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
+                self.launch(
+                    s_cur,
+                    self.fns.gemm_sk_batch,
+                    ((kv_rows / 64) as u32, c.div_ceil(4) as u32, SK_QKV as u32),
+                    128,
+                    &mut a,
+                )?;
+            }
+            // 5. Batched 5-layer head-norm + NeoX RoPE + KV ring commit (`Grid = (10, 8, C)`)
+            {
+                let layer_stride = (Q4_DF2_RING * Q4_DF2_KV) as i64;
+                let seq_stride = (Q4_DF2_LAYERS * Q4_DF2_RING * Q4_DF2_KV) as i64;
+                let (mut pkva, mut ns, mut ss, mut pkn, mut pif) = (
+                    bs.skp.ptr,
+                    SK_QKV as i32,
+                    (rows_tot * kv_rows) as i64,
+                    self.k_norm_all.ptr,
+                    self.inv_freq.ptr,
+                );
+                let (mut cap, mut rls, mut rss, mut pkr, mut pvr, mut kbf, mut pcm) = (
+                    Q4_DF2_RING as i32,
+                    layer_stride,
+                    seq_stride,
+                    self.k_ring_all.ptr,
+                    self.v_ring_all.ptr,
+                    i32::from(self.kv_bf16),
+                    bs.d_commit_metas.ptr,
+                );
+                let mut a = args![pkva, ns, ss, pkn, pif, cap, rls, rss, pkr, pvr, kbf, pcm];
+                self.launch(
+                    s_cur,
+                    self.fns.qk_prep_commit_batch,
+                    ((Q4_DF2_LAYERS * 2) as u32, Q4_DF2_BLOCK as u32, c as u32),
+                    128,
+                    &mut a,
+                )
+            }
+        };
+
+        if can_graph_c && bs.commit_graphs.len() < 16 {
+            let ctx_clone = Arc::clone(&self.ctx);
+            match CapturedGraphExec::capture(&ctx_clone, run_commit_body) {
+                Ok(g) => {
+                    g.replay()?;
+                    self.batch_scr.as_mut().unwrap().commit_graphs.insert(c, g);
+                }
+                Err(_) => {
+                    run_commit_body(stream)?;
+                    self.graph_failed = true;
+                }
+            }
+        } else {
+            run_commit_body(stream)?;
+        }
+        for (si, &sl) in slots.iter().enumerate() {
+            let kk = keeps[si] as usize;
+            let (mut ctx_end, mut lo) = self.seq_state[sl];
+            ctx_end += kk;
+            lo = lo.max(ctx_end.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK));
+            self.seq_state[sl] = (ctx_end, lo);
+        }
+        let (ce0, lo0) = self.seq_state[0];
+        self.cur = 0;
+        self.ctx_end = ce0;
+        self.lo = lo0;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gemm_sk_rows(
         &self,
@@ -2627,25 +2876,23 @@ impl Qwen4DFlash2Drafter {
                 )?;
             }
 
-            // 4. Per-slot candidate selection (`C` tiny 1-CTA launches -> writes directly to `pinned_out[sl]`)
-            let gss = (c * Q4_DF2_BLOCK * Q4_DF2_RANK) as i32;
-            for (si, &sl) in slots.iter().enumerate() {
-                let slot_off = (sl * 2048) as u64;
-                let mut an = anchors[si] as i32;
-                let mut pc = bs.cand.ptr + (si * n * 32 * 4) as u64;
-                let mut pt = bs.tail.ptr + (si * n * 2 * 4) as u64;
-                let mut pg = bs.g.ptr + ((si * Q4_DF2_BLOCK + 1) * Q4_DF2_RANK * 4) as u64;
+            // 4. Batched 1-launch candidate selection (`Grid = (C, 1, 1)`, Issue #651)
+            {
+                let gss = (c * Q4_DF2_BLOCK * Q4_DF2_RANK) as i32;
+                let mut panc = bs.d_anchors.ptr;
+                let mut psm = bs.d_slot_metas.ptr;
+                let mut pc = bs.cand.ptr;
+                let mut pt = bs.tail.ptr;
+                let mut pg = bs.g.ptr;
                 let mut gs = SK_SEL as i32;
                 let mut gss_i = gss;
                 let mut pp = self.pred.ptr;
                 let mut ps = self.succ.ptr;
                 let mut nn = n as i32;
                 let mut cap = Q4_DF2_SOFTCAP;
-                let mut pi = self.pinned_out.dev_ptr + slot_off;
-                let mut pcf = self.pinned_out.dev_ptr + slot_off + 32;
-                let mut psm = self.pinned_out.dev_ptr + slot_off + 64;
-                let mut a = args![an, pc, pt, pg, gs, gss_i, pp, ps, nn, cap, pi, pcf, psm];
-                self.launch(stream, self.fns.select, (1, 1, 1), 512, &mut a)?;
+                let mut pout = self.pinned_out.dev_ptr;
+                let mut a = args![panc, psm, pc, pt, pg, gs, gss_i, pp, ps, nn, cap, pout];
+                self.launch(stream, self.fns.select_batch, (c as u32, 1, 1), 512, &mut a)?;
             }
             Ok(())
         };
