@@ -8,7 +8,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ## 最新 Blackwell 実測ベンチマーク（`v2.21.0` + `main` `#605`〜`#615`, `sm_120a`）
 
-`compute-sanitizer --padding 65536`（`0 errors`）・`2,405` 本の Lean 4 定理（`0 sorry`・独自公理 `0`）・**`0-ULP` 貪欲一致**（`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`）および同一実機 `N=5` 往復 `ABBA` 直接対決レシート（`Basalt main@edd6adeff8` 対比 `#583` ＋ `#605`〜`#611` LeanSonic 更新 `692983e`）で検証済みです。
+`compute-sanitizer --padding 65536`（`0 errors`）・`2,405` 本の Lean 4 定理（`0 sorry`・独自公理 `0`）・**`0-ULP` 貪欲一致**（`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`）および同一実機直接対決レシート（`Basalt v0.7.2+ 14e0a6c21` 対比 `#644`、`2026-12-09`）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **MTP**＝ネイティブ 1 層複数トークン予測ヘッド · **Engram SSD**＝N-gram 埋め込みの `O_DIRECT` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
@@ -21,10 +21,10 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 | **`Inkling-2-Mini NVFP4`** | **`18.4 GiB`** | **`15,881 tok/s`** | `194.2 tok/s` | `713 tok/s` (`DFlash2`) | — | `512K`（`BasinKV`） |
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432 tok/s` (`MTP`) | — | `256K+`（`NVFP4` KV） |
 
-- **補足・公平比較注記（`#583` 同一 `RTX PRO 5000 72 GB`・`INT8` KV・LeanSonic `692983e` vs `Basalt main@edd6adeff8`）**:
-  - **LeanSonic 優位項目**: `C=1` `Solo`（`277.0` vs `259.7`、**`+6.7%`**）、`C=1` `DFlash2` `struct`（`1,008.6` vs `996.0`、**`+1.3%`**）＆ `prose`（`372.0` vs `366.4`、**`+1.5%`**）、`C=16`/`C=32` 並列 `DFlash2`（`3,569` / **`4,017.5 tok/s`**、Basalt `3,380.1` / `3,277.3` 比 **`+18.9%` dec / `+22.6%` E2E**）、`NVFP4` KV Prefill（`16K` `22,908` / `64K` `21,517`、`5,760 B/tok`、`1M` 文脈を `28.6 GiB`）、および Host RAM（既定 `Q8_0` `24.80 GiB` → `--ple-quant iq4_nl` **`13.46 GiB`** [`-45.7%`・SSD I/O `0 B`・Basalt `14.68 GiB` 比 `-8.3%`] → `--engram-ssd` **`0.25 GiB`**）。
-  - **`Basalt edd6adeff8` 優位項目**: `INT8` KV Cold Prefill（`16K` `27,293.0` vs LeanSonic `24,879.9` [`-8.8%`・ピーク `25,011.6`]、`64K` `25,224.0` vs `22,981.8` [`-8.9%`]）および `C=1` `DFlash2` `conv`（`482.2` vs `385.0`）。*（Basalt 比較列は同一実機計測 `edd6adeff8` 固定。上流では `Basalt v0.7.2` が公開されており、次回両側再計測時に更新予定。）*
-- **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**最新直接対決 `v2.21.0+` vs `Basalt edd6adeff8`（`#583`, `N=5` ABBA）**](./docs/benchmarks/rival_basalt_qwen4_20261208_v2210.md) · [`MTP 1207` ABBA (`v2.18.1`)](./docs/benchmarks/qwen4_mtp_1207_abba_20261207.md) · [16 GB `RTX 5070 Ti` 実用上限 (`v2.19.0`)](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md) · [`cuda_next.py` 2 構成 (`v2.20.0`)](./docs/benchmarks/cuda_next_576_20261207.md) · [**`PRO 5000` `cuda_next.py` v0.5.0（`v2.21.0`）**](./docs/benchmarks/cuda_next_578_20261208.md)。
+- **補足・公平比較注記（`#644`・`2026-12-09`・同一 `RTX PRO 5000 72 GB`・`INT8` KV・LeanSonic `1e6d90b` vs `Basalt v0.7.2+ 14e0a6c21`）**:
+  - **LeanSonic 優位項目**: `C=1` `Solo`（`276.3 / 275.8 / 276.8` vs `261.8 / 265.5 / 265.9`、**`+3.9%–5.5%`**）、専用 `NVFP4` KV Prefill（`16K` `23,732.8` `0-ULP` / **`25,270.5`** opt-in、`64K` `22,268.9` / **`23,594.4`**、`5,760 B/tok`、`1M` 文脈を `28.6 GiB`）、Host RAM（既定 `Q8_0` `24.80 GiB` → `--ple-quant iq4_nl` **`13.46 GiB`** [`-45.7%`・SSD I/O `0 B`・Basalt `14.68 GiB` 比 `-8.3%`] → `--engram-ssd` **`0.25 GiB`**）、および独立カーネル再検証済み `2,405` 本の Lean 4 定理（`leanchecker` + `con-ron --verified`）。
+  - **`Basalt 14e0a6c21` 優位項目**: `INT8` KV Cold Prefill（`16K` `27,106.3` vs LeanSonic `24,446.9` `0-ULP` / **`25,892.1`** `--prefill-dense-nvfp4 auto` [`-4.5%`]、`64K` `25,338.6` vs `23,068.3` / **`24,270.4`** [`-4.2%`]）、`C=1` `DFlash2`（`struct` `1,038.6` vs `1,015.7` [`-2.2%`]、`conv` `495.0` vs `387.9`、`prose` `421.7` vs `374.5`）、および並列 `DFlash2`（`C=16`: `4,040.3` `pc=0` / `4,912.6` `pc=6` vs LeanSonic `3,569.2`、`C=32`: `4,553.8` `pc=0` / `5,639.9` `pc=6` vs LeanSonic `3,940.3`）。
+- **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**最新直接対決 `v2.21.0+` (`1e6d90b`) vs `Basalt v0.7.2+` (`14e0a6c21`)（`#644`, `2026-12-09`）**](./docs/benchmarks/rival_basalt_qwen4_20261209.md) · [`Basalt#1980` `C=16/32` 再計測](./docs/benchmarks/basalt_1980_rebench_14e0a6c21_20261209.md) · [16 GB `RTX 5070 Ti` 実用上限 (`v2.19.0`)](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md) · [`cuda_next.py` 2 構成 (`v2.20.0`)](./docs/benchmarks/cuda_next_576_20261207.md) · [**`PRO 5000` `cuda_next.py` v0.5.0（`v2.21.0`）**](./docs/benchmarks/cuda_next_578_20261208.md)。
 
 ### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.20.0+`）
 

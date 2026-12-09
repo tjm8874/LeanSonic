@@ -353,29 +353,33 @@ def check_release_docs_sync(
                     f"docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.json: missing `{key}` (#570)"
                 )
 
-    rival_json = root / "docs" / "benchmarks" / "rival_basalt_qwen4_20261208_v2210.json"
+    rival_json = root / "docs" / "benchmarks" / "rival_basalt_qwen4_20261209.json"
     receipt_theorems: int | None = None
     required_headline_tokens: list[tuple[str, str]] = []
     if rival_json.is_file():
         rdata = json.loads(rival_json.read_text(encoding="utf-8"))
-        ref = rdata.get("refresh_692983e_leansonic_only", {})
-        if isinstance(ref.get("lean4_theorems"), int):
-            receipt_theorems = ref["lean4_theorems"]
-        if "prefill_16k_int8_tok_s" in ref:
+        ls_meta = rdata.get("leansonic", {})
+        if isinstance(ls_meta.get("lean4_theorems"), int):
+            receipt_theorems = ls_meta["lean4_theorems"]
+        pf16 = rdata.get("prefill_tok_s", {}).get("16k_int8", {})
+        if "ls_nvfp4_optin" in pf16:
             required_headline_tokens.append(
-                (f"{ref['prefill_16k_int8_tok_s']:,.1f}", "16K INT8 Prefill")
+                (f"{pf16['ls_nvfp4_optin']:,.1f}", "16K INT8 Prefill opt-in")
             )
-        if "dflash2_c1_struct_tok_s" in ref:
+        df2s = rdata.get("decode_c1_int8_gen256_tok_s", {}).get("dflash2_struct", {})
+        if "ls" in df2s:
             required_headline_tokens.append(
-                (f"{ref['dflash2_c1_struct_tok_s']:,.1f}", "C=1 DFlash2 struct")
+                (f"{df2s['ls']:,.1f}", "C=1 DFlash2 struct")
             )
-        if "dflash2_c32_struct_tok_s" in ref:
+        c32 = rdata.get("concurrency_struct_gen256_int8_tok_s", {}).get("c32", {})
+        if "ls" in c32:
             required_headline_tokens.append(
-                (f"{ref['dflash2_c32_struct_tok_s']:,.1f}", "C=32 DFlash2 struct")
+                (f"{c32['ls']:,.1f}", "C=32 DFlash2 struct")
             )
-        if "host_ram_iq4_nl_gib" in ref:
+        ram = rdata.get("footprint_8k_int8_gib", {}).get("leansonic", {})
+        if "host_ram_iq4_nl_gib" in ram:
             required_headline_tokens.append(
-                (f"{ref['host_ram_iq4_nl_gib']:.2f} GiB", "Host RAM iq4_nl")
+                (f"{ram['host_ram_iq4_nl_gib']:.2f} GiB", "Host RAM iq4_nl")
             )
 
     # Cross-check formal verification receipt (`docs/benchmarks/receipt.v1.json`, Issue #635)

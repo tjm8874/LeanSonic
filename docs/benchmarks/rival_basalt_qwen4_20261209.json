@@ -1,0 +1,63 @@
+{
+  "schema_version": "1.0",
+  "issue": 644,
+  "date_utc": "2026-12-09",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "power_limit_w": 300,
+  "driver": "595.99.02",
+  "leansonic": {
+    "version": "v2.21.0+",
+    "sha": "1e6d90b",
+    "profile": "PresetB-Q6Q8",
+    "lean4_theorems": 2405
+  },
+  "basalt": {
+    "version": "v0.7.2+",
+    "sha": "14e0a6c21",
+    "pack": "jesdga/Qwen4-35B-A3B-Basalt (34.38 GB)"
+  },
+  "part_a_basalt_1980_rebench": {
+    "c16_gen256_noprof_e2e_tok_s": 4609.6,
+    "c16_gen256_prof_e2e_tok_s": 4300.8,
+    "c16_gen256_window_ms": 17.31,
+    "c16_gen256_between_windows_ms": 5.50,
+    "c16_gen1024_noprof_e2e_tok_s": 4939.3,
+    "c16_gen1024_prof_e2e_tok_s": 4639.4,
+    "c16_gen1024_window_ms": 18.37,
+    "c16_gen1024_between_windows_ms": 5.05,
+    "c32_gen256_noprof_e2e_tok_s": 5184.7,
+    "c32_gen256_prof_e2e_tok_s": 5015.4,
+    "c32_gen256_window_ms": 28.77,
+    "c32_gen256_between_windows_ms": 10.51,
+    "c32_gen1024_noprof_e2e_tok_s": 5444.2,
+    "c32_gen1024_prof_e2e_tok_s": 5286.5,
+    "c32_gen1024_window_ms": 31.78,
+    "c32_gen1024_between_windows_ms": 9.33
+  },
+  "prefill_tok_s": {
+    "16k_int8": { "ls_0ulp": 24446.9, "ls_nvfp4_optin": 25892.1, "ls_nvfp4_optin_peak": 26015.0, "bs": 27106.3 },
+    "64k_int8": { "ls_0ulp": 23068.3, "ls_nvfp4_optin": 24270.4, "ls_nvfp4_optin_peak": 24370.8, "bs": 25338.6 },
+    "16k_fp16": { "ls_0ulp": 23684.8, "bs": 25449.4 },
+    "64k_fp16": { "ls_0ulp": 22137.7, "bs": 22536.3 },
+    "16k_nvfp4": { "ls_0ulp": 23732.8, "ls_nvfp4_optin": 25270.5 },
+    "64k_nvfp4": { "ls_0ulp": 22268.9, "ls_nvfp4_optin": 23594.4 }
+  },
+  "decode_c1_int8_gen256_tok_s": {
+    "solo_conv": { "ls": 276.3, "bs": 261.8 },
+    "solo_struct": { "ls": 275.8, "bs": 265.5 },
+    "solo_prose": { "ls": 276.8, "bs": 265.9 },
+    "dflash2_conv": { "ls": 387.9, "bs": 495.0 },
+    "dflash2_struct": { "ls": 1015.7, "bs": 1038.6 },
+    "dflash2_prose": { "ls": 374.5, "bs": 421.7 }
+  },
+  "concurrency_struct_gen256_int8_tok_s": {
+    "c4": { "ls": 1996.4, "bs_pc0": 2144.0, "bs_pc6": 2421.8 },
+    "c8": { "ls": 2710.6, "bs_pc0": 3460.9, "bs_pc6": 3952.6 },
+    "c16": { "ls": 3569.2, "bs_pc0": 4040.3, "bs_pc6": 4912.6 },
+    "c32": { "ls": 3940.3, "bs_pc0": 4553.8, "bs_pc6": 5639.9 }
+  },
+  "footprint_8k_int8_gib": {
+    "leansonic": { "host_ram_q8_gib": 24.80, "host_ram_iq4_nl_gib": 13.46, "host_ram_engram_ssd_gib": 0.25 },
+    "basalt": { "host_ram_gib": 14.68 }
+  }
+}
