@@ -1,0 +1,61 @@
+{
+  "issue": 609,
+  "date": "2026-12-08",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "driver": "595.99.02",
+  "power_limit_w": 300,
+  "model": "Qwen4-35B-A3B NVFP4 + DFlash 2 Drafter (INT8 KV, 40/40 VRAM)",
+  "abba_n": 5,
+  "trials": {
+    "T2A_T2C_l2cg_pipelined_moe_and_df2_gemm_sk": {
+      "verdict": "KEPT",
+      "conv_base_tok_s": 378.3,
+      "conv_cand_tok_s": 385.0,
+      "conv_delta_pct": 1.77,
+      "conv_wins": "5/5",
+      "conv_tokens_sha256": "e9b64753971f1eddbbd82098e2889fa67e96a5a9d98193d02637e505c8d9e9a6",
+      "struct_base_tok_s": 958.8,
+      "struct_cand_tok_s": 1008.6,
+      "struct_delta_pct": 5.19,
+      "struct_wins": "5/5",
+      "struct_tokens_sha256": "991ace91d0737bac0d16dcdfefe3549a67859c039d7bbc567b6e9c711d2bc8b8",
+      "prose_base_tok_s": 365.8,
+      "prose_cand_tok_s": 372.0,
+      "prose_delta_pct": 1.69,
+      "prose_wins": "5/5",
+      "prose_tokens_sha256": "fbaf35df20d941cbddf2511bac514e1687329b7a1d77c91bbf739b2e1ef66f2d",
+      "solo_conv_base_tok_s": 273.5,
+      "solo_conv_cand_tok_s": 277.0,
+      "nvfp4_kv_conv_cand_tok_s": 377.4,
+      "zero_ulp_vs_solo": true,
+      "memcheck_errors": 0,
+      "sass_sm120a": {
+        "q4_moe_nvfp4_up_swiglu": { "reg": 64, "stack": 0, "local": 0, "smem_bytes": 1024 },
+        "q4_moe_nvfp4_down_reduce": { "reg": 80, "stack": 0, "local": 0, "smem_bytes": 1024 },
+        "q4_df2_gemm_sk": { "reg": 66, "stack": 0, "local": 0, "smem_bytes": 14080 },
+        "odd_ur_ldgsts": 0
+      },
+      "gate5_multiseq_c4_0ulp": true,
+      "gate5_multiseq_c16_0ulp": true,
+      "gate5_multiseq_c32_0ulp": true
+    },
+    "T2B_df2_gemm_sk_late_pdl_trigger": {
+      "verdict": "REVERTED",
+      "vs": "T2A",
+      "conv_delta_pct": -1.47,
+      "struct_delta_pct": -1.02,
+      "prose_delta_pct": -1.47,
+      "zero_ulp": true,
+      "reason": "Moving pdl_trigger() from prologue to epilogue broke early PDL launch overlap of silu_quant/conv2_post/qk_prep (~80 us/win)"
+    },
+    "T1_krec_ema_threshold_1_95": {
+      "verdict": "REVERTED",
+      "vs": "T2A",
+      "conv_delta_pct": 0.46,
+      "struct_delta_pct": -0.04,
+      "prose_delta_pct": -0.51,
+      "zero_ulp": true,
+      "reason": "Capping ema_acc < 1.95 to K=3 gained +0.46% on conv but regressed prose by -0.51%; reverted per Gate 4 zero-regression rule"
+    }
+  }
+}

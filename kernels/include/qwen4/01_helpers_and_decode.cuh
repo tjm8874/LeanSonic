@@ -959,6 +959,21 @@ __device__ __forceinline__ uint2 q4_ld_stream_u2(const uint2* ptr) {
 #endif
 }
 
+// L2-cached, L1-bypass global load (`ld.global.cg`) for multi-token MoE verify (`B = 2..8`):
+// keeps `x_f32` hot in 128 KiB L1 while letting duplicate expert weights hit 96 MiB L2 (#609).
+__device__ __forceinline__ uint2 q4_ld_cg_u2(const uint2* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 out;
+    asm volatile(
+        "ld.global.cg.v2.u32 {%0, %1}, [%2];"
+        : "=r"(out.x), "=r"(out.y)
+        : "l"(ptr));
+    return out;
+#else
+    return *ptr;
+#endif
+}
+
 // Branchless 0-ULP register PRMT decode of 4-bit NVFP4 E2M1 nibble (`{0,0.5,1,1.5,2,3,4,6}`) -> F32.
 // Eliminates 16-way shared-memory LUT bank conflicts in both Decode and Prefill.
 __device__ __forceinline__ float nvfp4_e2m1_prmt_f32(uint32_t nib) {
