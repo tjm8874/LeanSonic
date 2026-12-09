@@ -876,11 +876,12 @@ impl Qwen4GpuEngine {
         let mut pf_layer_w8: Vec<Option<Q4LayerPfW8>> = Vec::with_capacity(Q4_LAYERS);
         let mut pf_layer_nvfp4: Vec<Option<Q4LayerPfNvfp4>> = Vec::with_capacity(Q4_LAYERS);
         let mut pf_final_hc_w8: Option<(bool, Q4HcPfW8)> = None;
+        let exact_cross_sku_parity = std::env::var("LEANSONIC_EXACT_CROSS_SKU_PARITY")
+            .ok()
+            .as_deref()
+            == Some("1");
         let pf_w8_disabled = std::env::var("LEANSONIC_Q4_PF_W8").ok().as_deref() == Some("0")
-            || std::env::var("LEANSONIC_EXACT_CROSS_SKU_PARITY")
-                .ok()
-                .as_deref()
-                == Some("1");
+            || exact_cross_sku_parity;
         let build_pf_w8 =
             !pf_w8_disabled && spilled_layers == 0 && free_after >= 8usize * 1024 * 1024 * 1024;
         let want_pf_fp8 = build_pf_w8
@@ -1712,6 +1713,11 @@ impl Qwen4GpuEngine {
             pf_layer_nvfp4,
             pf_final_hc_w8,
             prefill_dense_nvfp4,
+            use_wy_fp8_prefill: gdn_wy_fp8_allowed(
+                ctx.compute_capability(),
+                exact_cross_sku_parity,
+                prefill_dense_nvfp4.is_enabled(),
+            ),
             use_mxf4_moe_decode: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)
                 && std::env::var("LEANSONIC_Q4_TC_MOE")
                     .ok()

@@ -935,7 +935,7 @@ impl Qwen4GpuEngine {
                         (&mut wy_m as *mut CUdeviceptr).cast(),
                         (&mut wy_gend as *mut CUdeviceptr).cast(),
                     ];
-                    let use_wy_fp8 = self.prefill_dense_nvfp4.is_enabled();
+                    let use_wy_fp8 = self.use_wy_fp8_prefill;
                     self.launch_pdl(
                         if use_wy_fp8 {
                             self.fns.pf_gdn_wy_prep_vconv_chunk64_fp8
