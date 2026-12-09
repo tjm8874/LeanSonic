@@ -244,11 +244,17 @@ def inspect_blob(
 RE_RELEASE_TAG_LINK = re.compile(r"releases/tag/(v\d+\.\d+\.\d+)")
 RE_MD_REL_LINK = re.compile(r"\]\((\.\.?/[^)#\s]+)")
 RE_CARGO_VERSION = re.compile(r'^\s*version\s*=\s*"(\d+\.\d+\.\d+)"', re.MULTILINE)
+RE_README_THEOREM_COUNT = re.compile(
+    r"(?:`(\d{1,3}(?:,\d{3})+)`(?:\s*(?:Lean 4 theorems|本の Lean 4 定理|定理))|•\s*(?:36 モジュール計\s*)?(\d{1,3}(?:,\d{3})+)\s*(?:theorems|定理))"
+)
 
 
-def check_release_docs_sync(root: pathlib.Path) -> list[str]:
-    """Deterministic guard (#569): README latest tag == Cargo.toml == docs/releases reports & INDEX,
-    plus zero broken relative links in READMEs and docs/releases/."""
+def check_release_docs_sync(
+    root: pathlib.Path, expected_lean_theorems: int | None = None
+) -> list[str]:
+    """Deterministic guard (#569, #621): README latest tag == Cargo.toml == docs/releases reports
+    & INDEX, zero broken relative links, Lean 4 theorem counts synced across README.md/README.ja.md
+    (and exact match to Gate 1 when provided), and headline Qwen4 numbers synced to JSON receipt."""
     errors: list[str] = []
 
     cargo_toml = root / "Cargo.toml"
@@ -321,8 +327,9 @@ def check_release_docs_sync(root: pathlib.Path) -> list[str]:
             if not resolved.exists():
                 errors.append(f"{rel_src}: broken relative link `{target}`")
 
-    # Audit JSON receipt 1-to-1 parity (#570): ensure surprise_audit_566 & statetier_570 JSONs
-    # retain all required arms (including NVFP4 KV delta_kld) so regressions stay machine-visible.
+    # Audit JSON receipt 1-to-1 parity (#570, #621): ensure surprise_audit_566 & statetier_570 JSONs
+    # retain all required arms, and README.md / README.ja.md headline numbers & Lean 4 theorem
+    # counts stay synchronized with the latest rival benchmark JSON receipt & Gate 1 audit.
     audit_566 = root / "docs" / "benchmarks" / "surprise_audit_566_20261207.json"
     if audit_566.is_file():
         data = json.loads(audit_566.read_text(encoding="utf-8"))
@@ -345,6 +352,78 @@ def check_release_docs_sync(root: pathlib.Path) -> list[str]:
                 errors.append(
                     f"docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.json: missing `{key}` (#570)"
                 )
+
+    rival_json = root / "docs" / "benchmarks" / "rival_basalt_qwen4_20261208_v2210.json"
+    receipt_theorems: int | None = None
+    required_headline_tokens: list[tuple[str, str]] = []
+    if rival_json.is_file():
+        rdata = json.loads(rival_json.read_text(encoding="utf-8"))
+        ref = rdata.get("refresh_692983e_leansonic_only", {})
+        if isinstance(ref.get("lean4_theorems"), int):
+            receipt_theorems = ref["lean4_theorems"]
+        if "prefill_16k_int8_tok_s" in ref:
+            required_headline_tokens.append(
+                (f"{ref['prefill_16k_int8_tok_s']:,.1f}", "16K INT8 Prefill")
+            )
+        if "dflash2_c1_struct_tok_s" in ref:
+            required_headline_tokens.append(
+                (f"{ref['dflash2_c1_struct_tok_s']:,.1f}", "C=1 DFlash2 struct")
+            )
+        if "dflash2_c32_struct_tok_s" in ref:
+            required_headline_tokens.append(
+                (f"{ref['dflash2_c32_struct_tok_s']:,.1f}", "C=32 DFlash2 struct")
+            )
+        if "host_ram_iq4_nl_gib" in ref:
+            required_headline_tokens.append(
+                (f"{ref['host_ram_iq4_nl_gib']:.2f} GiB", "Host RAM iq4_nl")
+            )
+
+    readme_theorem_sets: dict[str, set[int]] = {}
+    for fname in ("README.md", "README.ja.md"):
+        fpath = root / fname
+        if not fpath.is_file():
+            continue
+        text = fpath.read_text(encoding="utf-8")
+        if "+44.9%" in text:
+            errors.append(
+                f"{fname}: stale/unsourced `+44.9%` Basalt comparison claim must not reappear (#621)"
+            )
+        for token, label in required_headline_tokens:
+            if token not in text:
+                errors.append(
+                    f"{fname}: missing latest receipt headline `{token}` ({label}) from "
+                    "docs/benchmarks/rival_basalt_qwen4_20261208_v2210.json (#621)"
+                )
+        counts = {
+            int((m.group(1) or m.group(2)).replace(",", ""))
+            for m in RE_README_THEOREM_COUNT.finditer(text)
+        }
+        if counts:
+            readme_theorem_sets[fname] = counts
+            if len(counts) > 1:
+                errors.append(
+                    f"{fname}: inconsistent Lean 4 theorem counts inside file: {sorted(counts)} (#621)"
+                )
+            only = next(iter(counts))
+            if receipt_theorems is not None and only < receipt_theorems:
+                errors.append(
+                    f"{fname}: Lean 4 theorem count {only} < latest receipt {receipt_theorems} (#621)"
+                )
+            if expected_lean_theorems is not None and only != expected_lean_theorems:
+                errors.append(
+                    f"{fname}: Lean 4 theorem count {only} != Gate 1 audited {expected_lean_theorems} (#621)"
+                )
+        elif expected_lean_theorems is not None:
+            errors.append(
+                f"{fname}: missing Lean 4 theorem count (expected {expected_lean_theorems}) (#621)"
+            )
+
+    if len(readme_theorem_sets) == 2:
+        if readme_theorem_sets["README.md"] != readme_theorem_sets["README.ja.md"]:
+            errors.append(
+                f"README Lean 4 theorem count mismatch: README.md={sorted(readme_theorem_sets['README.md'])} "
+                f"!= README.ja.md={sorted(readme_theorem_sets['README.ja.md'])} (#621)"
+            )
 
     return errors
 
@@ -423,9 +502,28 @@ def run_self_test() -> int:
         errs = check_release_docs_sync(troot)
         assert any("broken relative link" in e for e in errs), "must detect broken relative link"
 
+        # Plant 4 & 5 (#621): Lean 4 theorem count drift & stale `+44.9%` claim
+        (troot / "docs" / "releases" / "INDEX.md").write_text(
+            "| `v9.9.9` | [EN](./v9.9.9_report.md) |\n", encoding="utf-8"
+        )
+        (troot / "README.md").write_text(
+            "[Latest](https://github.com/tjm8874/LeanSonic/releases/tag/v9.9.9) "
+            "`2,158` Lean 4 theorems (+44.9% vs Basalt)\n",
+            encoding="utf-8",
+        )
+        (troot / "README.ja.md").write_text(
+            "[最新](https://github.com/tjm8874/LeanSonic/releases/tag/v9.9.9) "
+            "`2,289` 本の Lean 4 定理\n",
+            encoding="utf-8",
+        )
+        errs = check_release_docs_sync(troot, expected_lean_theorems=2289)
+        assert any("+44.9%" in e for e in errs), "must detect stale +44.9% claim"
+        assert any("Gate 1 audited 2289" in e for e in errs), "must detect Lean 4 theorem drift"
+        assert any("theorem count mismatch" in e for e in errs), "must detect EN/JA theorem mismatch"
+
     print(
         f"[PASS] Hygiene self-test: 1 clean + {len(negatives)} planted-violation + "
-        "4 release-sync cases verified."
+        "6 release/headline-sync cases verified."
     )
     return 0
 
@@ -452,6 +550,12 @@ def main() -> int:
     parser.add_argument("--base", help="Scan only files changed since <base> git ref")
     parser.add_argument("--head", default="HEAD", help="Head git ref when --base is set")
     parser.add_argument("--self-test", action="store_true", help="Run positive + negative tests")
+    parser.add_argument(
+        "--expected-lean-theorems",
+        type=int,
+        default=None,
+        help="Exact Gate 1 audited Lean 4 theorem count that README.md/README.ja.md must match (#621)",
+    )
     args = parser.parse_args()
 
     if args.self_test:
@@ -469,7 +573,9 @@ def main() -> int:
         all_errors.extend(inspect_blob(rel, fpath.read_bytes(), allow_frozen_historical=allow_frozen))
 
     if args.base is None:
-        all_errors.extend(check_release_docs_sync(root))
+        all_errors.extend(
+            check_release_docs_sync(root, expected_lean_theorems=args.expected_lean_theorems)
+        )
 
     if all_errors:
         print(f"[FAIL] Hygiene gate found {len(all_errors)} violation(s):", file=sys.stderr)
