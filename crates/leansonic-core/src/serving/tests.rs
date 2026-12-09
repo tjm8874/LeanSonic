@@ -364,6 +364,7 @@ fn single_prompt_minus_p_and_openai_serve_http_sse_are_0ulp_identical() {
             temperature: 0.0,
             top_p: 1.0,
             seed: 42,
+            script_filter: None,
         },
         |_, _| {},
     );
@@ -390,6 +391,7 @@ fn single_prompt_minus_p_and_openai_serve_http_sse_are_0ulp_identical() {
             temperature: 0.0,
             top_p: 1.0,
             seed: 42,
+            script_filter: None,
         },
         37,
         |_, _| {},
@@ -761,4 +763,35 @@ fn quasar_audit_dflash2_multi_token_accept_grammar_flush_consistency() {
         mask_spec[b'X' as usize].is_infinite() && mask_spec[b'X' as usize].is_sign_negative(),
         "`X` must remain masked to -inf"
     );
+}
+
+#[test]
+fn openai_request_per_request_script_filter_override_parses_cleanly() {
+    let req_off = parse_openai_generation_request(
+        r#"{"messages":[{"role":"user","content":"Translate to Korean"}],"script_filter":"off"}"#,
+        "qwen4",
+    )
+    .expect("parse script_filter=off");
+    assert_eq!(req_off.script_filter, Some(ScriptFilterMode::Off));
+
+    let req_false = parse_openai_generation_request(
+        r#"{"messages":[{"role":"user","content":"Translate"}],"script_filter":false}"#,
+        "qwen4",
+    )
+    .expect("parse script_filter=false");
+    assert_eq!(req_false.script_filter, Some(ScriptFilterMode::Off));
+
+    let req_ja = parse_openai_generation_request(
+        r#"{"messages":[{"role":"user","content":"日本語"}],"script_filter":"ja"}"#,
+        "qwen4",
+    )
+    .expect("parse script_filter=ja");
+    assert_eq!(req_ja.script_filter, Some(ScriptFilterMode::Ja));
+
+    let req_default = parse_openai_generation_request(
+        r#"{"messages":[{"role":"user","content":"hello"}]}"#,
+        "qwen4",
+    )
+    .expect("parse omitted script_filter");
+    assert_eq!(req_default.script_filter, None);
 }

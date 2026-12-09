@@ -727,11 +727,97 @@ pub fn contains_japanese_kana(text: &str) -> bool {
     })
 }
 
-/// Deterministic `ScriptGuard` adaptive-unlock state machine (`Issue #585`).
+/// Sliding-window size (in tokens) for `ScriptGuard` adaptive cross-script unlock (`#614`).
+/// If a disallowed script is requested twice within `16` tokens (even separated by ASCII,
+/// spaces, or punctuation), `ScriptGuard` permanently unlocks it for the remainder of the response.
+pub const SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS: usize = 16;
+
+/// Table-driven Unicode script classification for `ScriptGuard` (`#614`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ScriptKind {
+    Neutral = 0,
+    Latin = 1,
+    Kana = 2,
+    Han = 3,
+    Hangul = 4,
+    Cyrillic = 5,
+    Arabic = 6,
+    Hebrew = 7,
+    Greek = 8,
+    Devanagari = 9,
+    Thai = 10,
+    Other = 11,
+}
+
+const SCRIPT_KIND_COUNT: usize = 12;
+
+/// Classifies a Unicode scalar value into its canonical `ScriptKind` (`0` external deps).
+/// Punctuation, whitespace, digits, fullwidth symbols, and emoji classify as `ScriptKind::Neutral`.
+#[inline]
+pub fn classify_unicode_script(ch: char) -> ScriptKind {
+    let cp = ch as u32;
+    if ch.is_ascii_alphabetic()
+        || (0x00C0..=0x024F).contains(&cp)
+        || (0x1E00..=0x1EFF).contains(&cp)
+    {
+        return ScriptKind::Latin;
+    }
+    if (0x3040..=0x309F).contains(&cp)
+        || (0x30A0..=0x30FF).contains(&cp)
+        || (0xFF66..=0xFF9F).contains(&cp)
+    {
+        return ScriptKind::Kana;
+    }
+    if (0x4E00..=0x9FFF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0x20000..=0x2CEAF).contains(&cp)
+    {
+        return ScriptKind::Han;
+    }
+    if (0x1100..=0x11FF).contains(&cp)
+        || (0x3130..=0x318F).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+    {
+        return ScriptKind::Hangul;
+    }
+    if (0x0400..=0x052F).contains(&cp) {
+        return ScriptKind::Cyrillic;
+    }
+    if (0x0600..=0x06FF).contains(&cp) || (0x0750..=0x077F).contains(&cp) {
+        return ScriptKind::Arabic;
+    }
+    if (0x0590..=0x05FF).contains(&cp) {
+        return ScriptKind::Hebrew;
+    }
+    if (0x0370..=0x03FF).contains(&cp) {
+        return ScriptKind::Greek;
+    }
+    if (0x0900..=0x097F).contains(&cp) {
+        return ScriptKind::Devanagari;
+    }
+    if (0x0E00..=0x0E7F).contains(&cp) {
+        return ScriptKind::Thai;
+    }
+    // ASCII digits/whitespace/punctuation, CJK punctuation, fullwidth forms, and emoji -> Neutral.
+    if cp <= 0x007F
+        || (0x2000..=0x27BF).contains(&cp)
+        || (0x3000..=0x303F).contains(&cp)
+        || (0xFF00..=0xFF65).contains(&cp)
+        || (0x1F000..=0x1FAFF).contains(&cp)
+    {
+        return ScriptKind::Neutral;
+    }
+    ScriptKind::Other
+}
+
+/// Deterministic `ScriptGuard` adaptive-unlock state machine (`Issue #585`, hardened `#614`).
 ///
-/// Tracks fenced code blocks (` ``` ` / `~~~`) and inline code spans (`` `...` ``) across
-/// streaming token boundaries so `--script-filter` automatically unlocks inside code and
-/// re-locks in prose.
+/// Tracks:
+/// 1. Fenced code blocks (` ``` ` / `~~~`) and inline code spans (`` `...` ``) across streaming tokens.
+/// 2. A `16`-token sliding window (`SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS`) per disallowed script so
+///    explicit cross-script translation requests permanently unlock even across neutral/ASCII gaps.
 #[derive(Debug, Clone)]
 pub struct ScriptGuardState {
     mode: ScriptFilterMode,
@@ -741,6 +827,10 @@ pub struct ScriptGuardState {
     in_inline_code: bool,
     run_char: u8,
     run_len: usize,
+    pos: usize,
+    last_hit_pos: [Option<usize>; SCRIPT_KIND_COUNT],
+    unlocked_scripts: [bool; SCRIPT_KIND_COUNT],
+    permanently_unlocked: bool,
 }
 
 impl ScriptGuardState {
@@ -758,6 +848,10 @@ impl ScriptGuardState {
             in_inline_code: false,
             run_char: 0,
             run_len: 0,
+            pos: 0,
+            last_hit_pos: [None; SCRIPT_KIND_COUNT],
+            unlocked_scripts: [false; SCRIPT_KIND_COUNT],
+            permanently_unlocked: false,
         }
     }
 
@@ -769,12 +863,66 @@ impl ScriptGuardState {
     /// Returns `true` when filtering should be enforced on the next token's logits.
     #[inline]
     pub fn is_mask_active(&self) -> bool {
-        self.active_for_prompt && !self.in_fenced_code && !self.in_inline_code
+        self.active_for_prompt
+            && !self.permanently_unlocked
+            && !self.in_fenced_code
+            && !self.in_inline_code
     }
 
     #[inline]
     pub fn is_unlocked(&self) -> bool {
         !self.is_mask_active()
+    }
+
+    #[inline]
+    pub fn is_permanently_unlocked(&self) -> bool {
+        self.permanently_unlocked
+    }
+
+    #[inline]
+    pub fn is_script_unlocked(&self, kind: ScriptKind) -> bool {
+        self.permanently_unlocked || self.unlocked_scripts[kind as usize]
+    }
+
+    /// Observes a pre-mask candidate token at the current stream position (`#614`).
+    /// If the token contains a disallowed script that was also requested within the last
+    /// `SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS` (`16`) tokens (even across neutral/ASCII tokens),
+    /// permanently unlocks that script and returns `true`.
+    pub fn observe_candidate_hit(&mut self, token_bytes: &[u8]) -> bool {
+        if !self.active_for_prompt || self.permanently_unlocked {
+            return false;
+        }
+        let Ok(s) = std::str::from_utf8(token_bytes) else {
+            return false;
+        };
+        let mut unlocked_now = false;
+        for ch in s.chars() {
+            if is_allowed_japanese_char(ch) {
+                continue;
+            }
+            let kind = classify_unicode_script(ch);
+            let idx = kind as usize;
+            if let Some(prev) = self.last_hit_pos[idx] {
+                if self.pos.saturating_sub(prev) <= SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS {
+                    self.unlocked_scripts[idx] = true;
+                    self.permanently_unlocked = true;
+                    unlocked_now = true;
+                }
+            }
+            self.last_hit_pos[idx] = Some(self.pos);
+        }
+        unlocked_now
+    }
+
+    /// Scans a multi-token speculative draft window (DFlash 2 / MTP) in order, preserving the
+    /// unlocking token and continuing to scan all remaining tokens in the window (`#614`).
+    /// Returns the number of tokens scanned (always `draft_tokens.len()`).
+    pub fn observe_draft_window(&mut self, draft_tokens: &[&[u8]]) -> usize {
+        for &tok in draft_tokens {
+            let _ = self.observe_candidate_hit(tok);
+            let _ = self.observe_bytes(tok);
+        }
+        draft_tokens.len()
     }
 
     fn flush_run(&mut self) {
@@ -801,6 +949,7 @@ impl ScriptGuardState {
 
     /// Observe emitted UTF-8 bytes and return `true` if `is_mask_active()` changed.
     pub fn observe_bytes(&mut self, bytes: &[u8]) -> bool {
+        self.pos = self.pos.saturating_add(1);
         if !self.active_for_prompt {
             return false;
         }
@@ -1119,5 +1268,84 @@ mod tests {
         assert!(guard.is_unlocked());
         assert!(guard.observe_bytes(b"cmd` now."));
         assert!(guard.is_mask_active());
+    }
+
+    #[test]
+    fn script_guard_16_token_sliding_window_unlocks_translation_across_neutral_gaps() {
+        let mut guard =
+            ScriptGuardState::new(ScriptFilterMode::Ja, "「こんにちは」を韓国語に翻訳して");
+        assert!(guard.is_mask_active());
+
+        // First Hangul hit at pos=0 -> recorded, still locked.
+        assert!(!guard.observe_candidate_hit("\u{C548}".as_bytes()));
+        guard.observe_bytes(b" ");
+        assert!(guard.is_mask_active());
+
+        // 10 neutral/ASCII tokens in between (still within 16-token window!).
+        for _ in 0..10 {
+            assert!(!guard.observe_candidate_hit(b" "));
+            guard.observe_bytes(b", ");
+        }
+        assert!(guard.is_mask_active());
+
+        // Second Hangul hit at pos=11 (11 - 0 = 11 <= 16) -> permanently unlocks!
+        assert!(guard.observe_candidate_hit("\u{B155}".as_bytes()));
+        assert!(guard.is_permanently_unlocked());
+        assert!(guard.is_unlocked());
+        assert!(guard.is_script_unlocked(ScriptKind::Hangul));
+
+        // Subsequent prose/code transitions never re-lock once permanently unlocked.
+        guard.observe_bytes(b"```rust\nfn main(){}\n```\n");
+        assert!(guard.is_unlocked());
+        assert!(!guard.is_mask_active());
+    }
+
+    #[test]
+    fn script_guard_window_expires_after_16_tokens_and_draft_window_continues_scanning() {
+        let mut guard = ScriptGuardState::new(ScriptFilterMode::Ja, "日本語");
+        assert!(!guard.observe_candidate_hit("\u{041F}".as_bytes())); // pos=0
+        for _ in 0..17 {
+            guard.observe_bytes(b"a");
+        }
+        // pos=17 (17 - 0 = 17 > 16) -> window expired, does NOT unlock on stray single hit.
+        assert!(!guard.observe_candidate_hit("\u{0440}".as_bytes()));
+        assert!(guard.is_mask_active());
+
+        // Multi-token DFlash 2 / MTP draft window: hits Cyrillic twice inside window -> unlocks
+        // mid-window and continues scanning all remaining tokens.
+        let draft: [&[u8]; 5] = [
+            b" ",
+            "\u{0438}".as_bytes(),
+            b"-",
+            "\u{0432}".as_bytes(),
+            "\u{0435}\u{0442}".as_bytes(),
+        ];
+        let scanned = guard.observe_draft_window(&draft);
+        assert_eq!(scanned, 5);
+        assert!(guard.is_permanently_unlocked());
+        assert!(guard.is_script_unlocked(ScriptKind::Cyrillic));
+    }
+
+    #[test]
+    fn unicode_script_table_covers_all_major_blocks_and_neutrals() {
+        assert_eq!(classify_unicode_script('A'), ScriptKind::Latin);
+        assert_eq!(classify_unicode_script('\u{00E9}'), ScriptKind::Latin);
+        assert_eq!(classify_unicode_script('あ'), ScriptKind::Kana);
+        assert_eq!(classify_unicode_script('ア'), ScriptKind::Kana);
+        assert_eq!(classify_unicode_script('漢'), ScriptKind::Han);
+        assert_eq!(classify_unicode_script('\u{D55C}'), ScriptKind::Hangul);
+        assert_eq!(classify_unicode_script('\u{0414}'), ScriptKind::Cyrillic);
+        assert_eq!(classify_unicode_script('\u{0645}'), ScriptKind::Arabic);
+        assert_eq!(classify_unicode_script('\u{05D0}'), ScriptKind::Hebrew);
+        assert_eq!(classify_unicode_script('\u{03A9}'), ScriptKind::Greek);
+        assert_eq!(classify_unicode_script('\u{0915}'), ScriptKind::Devanagari);
+        assert_eq!(classify_unicode_script('\u{0E01}'), ScriptKind::Thai);
+        for ch in [' ', '0', '.', '、', '。', '！', '\u{1F680}'] {
+            assert_eq!(
+                classify_unicode_script(ch),
+                ScriptKind::Neutral,
+                "ch={ch:?}"
+            );
+        }
     }
 }
