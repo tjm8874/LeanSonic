@@ -251,3 +251,84 @@ fn scenario_dynamic_dense_kv_growth_demotes_elastically_then_returns_context_lim
         }
     }
 }
+
+#[test]
+fn rust_to_lean_vram_refinement_extractor_and_saturation_boundaries_hold() {
+    // Gate 2/3 (#637): verify deterministic Rust->Lean extractor self-test (planted wrapping_mul)
+    // and zero-drift sync with `spec/LeanSonic/Generated/VramAdmissionRustModel.lean`.
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    for flag in ["--self-test", "--check"] {
+        let out = std::process::Command::new("python3")
+            .arg(root.join("tools/extract_vram_refinement.py"))
+            .arg(flag)
+            .output()
+            .expect("failed to execute tools/extract_vram_refinement.py");
+        assert!(
+            out.status.success(),
+            "extract_vram_refinement.py {flag} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Gate 3 (#637 I1 & I2): 3-way boundary differential test (Rust execution vs u64 saturating
+    // lowered model vs unbounded u128 mathematical Nat spec).
+    let fp = ModelFootprint {
+        fixed_weights_bytes: 2 * GIB,
+        expert_layers: 40,
+        bytes_per_expert_layer: 256 * MIB,
+        unembed_bytes: 512 * MIB,
+        cert_head_proxy_bytes: 64 * MIB,
+        kv_bytes_per_token_fp16: 65_536,
+        kv_bytes_per_token_int8: 32_768,
+        kv_bytes_per_token_nvfp4: 5_760,
+        basin_kv_bytes_per_seq: 128 * MIB,
+        peak_scratch_bytes: 512 * MIB,
+        reserve_bytes: leansonic_core::vram_admission::DEFAULT_VRAM_RESERVE_BYTES,
+        is_flist: false,
+    };
+
+    let test_cases: &[(usize, usize, KvMode)] = &[
+        (0, 0, KvMode::DenseInt8),
+        (1, 1, KvMode::DenseFp16),
+        (131_072, 32, KvMode::DenseNvfp4),
+        (1 << 24, 1 << 24, KvMode::DenseInt8), // exact 2^48 * 2^15 = 2^63 (< 2^64, I1)
+        (1 << 25, 1 << 24, KvMode::DenseInt8), // exact 2^49 * 2^15 = 2^64 (overflow boundary, I2)
+        (usize::MAX, 2, KvMode::DenseFp16),    // extreme saturation (I2)
+        (1, usize::MAX, KvMode::BasinKv),      // BasinKv saturation (I2)
+    ];
+
+    for &(ctx, n_seqs, mode) in test_cases {
+        let rust_val = fp.kv_footprint_bytes(ctx, n_seqs, mode);
+        let nat_val: u128 = match mode {
+            KvMode::DenseFp16 => {
+                (ctx as u128) * (n_seqs as u128) * (fp.kv_bytes_per_token_fp16 as u128)
+            }
+            KvMode::DenseInt8 => {
+                (ctx as u128) * (n_seqs as u128) * (fp.kv_bytes_per_token_int8 as u128)
+            }
+            KvMode::DenseNvfp4 => {
+                (ctx as u128) * (n_seqs as u128) * (fp.kv_bytes_per_token_nvfp4 as u128)
+            }
+            KvMode::BasinKv => (n_seqs as u128) * (fp.basin_kv_bytes_per_seq as u128),
+        };
+        if nat_val <= usize::MAX as u128 {
+            // I1: exact equality below 2^64
+            assert_eq!(rust_val as u128, nat_val);
+        } else {
+            // I2a: deterministic saturation to usize::MAX
+            assert_eq!(rust_val, usize::MAX);
+            // I2b: physical GPU free VRAM (< usize::MAX) must NEVER admit a saturated KV plan
+            let res = solve_vram_plan(72 * GIB, &fp, ctx, n_seqs, mode);
+            assert!(
+                matches!(res, AdmissionResult::Rejected { .. }),
+                "saturated KV plan ({ctx}, {n_seqs}, {mode:?}) must be Rejected, got {res:?}"
+            );
+        }
+    }
+}

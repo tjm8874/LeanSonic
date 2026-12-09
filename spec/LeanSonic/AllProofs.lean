@@ -38,6 +38,8 @@ import LeanSonic.Proofs.MemT
 import LeanSonic.ConfigSchema
 import LeanSonic.Proofs.FeatureZeroUlpContract
 import LeanSonic.Proofs.VramAdmission
+import LeanSonic.Generated.VramAdmissionRustModel
+import LeanSonic.Proofs.VramAdmissionRefinement
 import LeanSonic.Proofs.GrammarBitset
 import LeanSonic.Proofs.CrossSkuPortability
 import LeanSonic.Proofs.Qwen4Dflash2Qsa
