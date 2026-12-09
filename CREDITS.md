@@ -54,9 +54,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     L2-subbatched `2 CTAs/SM` `float4` Radix Top-512 indexing, and zero-copy GDN Chunk-64 prefill
     (on-the-fly Value causal conv1d + uniform `96`-CTA `1 CTA/SM` XOR-swizzled WY scan)
   - opt-in deterministic script filtering with code-block adaptive unlock (`commits 90b729faca` /
-    `24ce802860`, MIT License — Issue `#585`): clean-room conceptual inspiration for `--script-filter`
-    (`ScriptGuard`) precomputed vocabulary bitset masking with automatic unlock inside fenced/inline
-    code spans; zero external code copied.
+    `24ce802860`, `PR #1967`, MIT License — Issues `#585`, `#614`): clean-room conceptual inspiration
+    for `--script-filter` (`ScriptGuard`) precomputed vocabulary bitset masking, automatic unlock
+    inside fenced/inline code spans, `16`-token sliding-window cross-script adaptive unlock, and
+    per-request API override; zero external code copied.
   - RTX PRO 5000 `16K`/`64K` Cold Prefill hotspot audit & `GROUP_M = 8` + `STG.128` BF16 epilogue
     (`MIT License` — Issue `#591`): clean-room evaluation of `STG.128` vectorized BF16 epilogue and
     `GROUP_M = 8` L2-strip swizzling in `q4_pf_fp8_streamk_gemm` (`+0.15%` `16K` / `+0.20%` `64K`,

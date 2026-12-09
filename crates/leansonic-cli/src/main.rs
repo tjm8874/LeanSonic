@@ -1033,6 +1033,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         temperature: temp,
         top_p,
         seed,
+        script_filter: None,
     };
 
     if emit_json {
@@ -2343,8 +2344,9 @@ impl ServingBackend for Qwen4GpuServingBackend {
         gpu.set_loop_passes_for_thinking(!thinking_off)?;
         gpu.set_forbid_thinking(thinking_off);
         gpu.set_sampling(req.temperature, req.top_p, req.seed);
+        let eff_script_filter = req.script_filter.unwrap_or(self.script_filter);
         let mut script_guard =
-            leansonic_core::serving::ScriptGuardState::new(self.script_filter, &req.prompt);
+            leansonic_core::serving::ScriptGuardState::new(eff_script_filter, &req.prompt);
         if let Some(ref bs) = self.ja_allow_bitset {
             if script_guard.is_mask_active() {
                 gpu.set_allow_bitset(bs)?;
@@ -2878,6 +2880,7 @@ fn verify_prompt_vs_serve_parity() -> Result<(), String> {
         temperature: 0.0,
         top_p: 1.0,
         seed: 42,
+        script_filter: None,
     };
     let solo = run_single_prompt(&req, |_, _| {});
     let slot_served = execute_generation_on_slot(&req, 53, |_, _| {});

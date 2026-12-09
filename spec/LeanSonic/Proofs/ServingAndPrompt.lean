@@ -622,6 +622,44 @@ theorem script_guard_fence_unlock_roundtrip
     st2 = st0 := by
   exact ⟨rfl, rfl, rfl⟩
 
+/-- Sliding-window size (`16` tokens) for `ScriptGuard` adaptive cross-script unlock (`#614`). -/
+def kUnlockWindowTokens : Nat := 16
+
+/-- Sliding-window unlock predicate: triggers iff the gap `pos - prev ≤ 16` (`#614`). -/
+def scriptGuardWindowHit (prev pos : Nat) : Bool :=
+  decide (pos - prev ≤ kUnlockWindowTokens)
+
+/-- Extended `ScriptGuard` state with permanent cross-script unlock (`#614`). -/
+structure ScriptGuardAdaptiveState where
+  mode                : ScriptFilterMode
+  inFencedCode        : Bool
+  inInlineCode        : Bool
+  permanentlyUnlocked : Bool
+  deriving DecidableEq, Repr
+
+def scriptGuardAdaptiveUnlocked (st : ScriptGuardAdaptiveState) : Bool :=
+  st.mode == .off || st.permanentlyUnlocked || st.inFencedCode || st.inInlineCode
+
+/-- **Theorem (`script_guard_unlock_window_monotonic`)**:
+    For any two disallowed-script hit positions `prev ≤ pos` with `pos - prev ≤ 16`,
+    `scriptGuardWindowHit prev pos = true` (invariant under any neutral/ASCII tokens in between),
+    and monotonic for any closer hit `pos' ∈ [prev, pos]`. -/
+theorem script_guard_unlock_window_monotonic (prev pos pos' : Nat)
+    (hWin : pos - prev ≤ kUnlockWindowTokens)
+    (hLe : pos' ≤ pos) :
+    scriptGuardWindowHit prev pos = true ∧
+    scriptGuardWindowHit prev pos' = true := by
+  simp [scriptGuardWindowHit, kUnlockWindowTokens] at *
+  omega
+
+/-- **Theorem (`script_guard_permanent_unlock_no_relock`)**:
+    Once `permanentlyUnlocked = true`, `scriptGuardAdaptiveUnlocked` remains `true` regardless of
+    subsequent `mode`, `inFencedCode`, or `inInlineCode` transitions (never re-locks). -/
+theorem script_guard_permanent_unlock_no_relock
+    (mode : ScriptFilterMode) (inFence inInline : Bool) :
+    scriptGuardAdaptiveUnlocked ⟨mode, inFence, inInline, true⟩ = true := by
+  cases mode <;> simp [scriptGuardAdaptiveUnlocked]
+
 /-! ## 10. SALT Fail-Fast Session Admission (`arXiv:2612.11196`, `#588`) -/
 
 /-- Session admission policy (`--admission-policy <off|salt>`, `#588`). -/

@@ -494,6 +494,8 @@ pub struct GenerationRequest {
     pub temperature: f32,
     pub top_p: f32,
     pub seed: u64,
+    /// Optional per-request `ScriptGuard` override (`"off" | "ja" | "auto"`, `#614`).
+    pub script_filter: Option<ScriptFilterMode>,
 }
 
 impl GenerationRequest {
@@ -1084,6 +1086,13 @@ pub fn parse_openai_generation_request(
     let temperature = extract_json_f32(body, "temperature").unwrap_or(0.0);
     let top_p = extract_json_f32(body, "top_p").unwrap_or(1.0);
     let seed = extract_json_u64(body, "seed").unwrap_or(42);
+    let script_filter = if let Some(raw_sf) = extract_json_string(body, "script_filter") {
+        Some(ScriptFilterMode::parse(&raw_sf).map_err(|_| "invalid `script_filter` mode")?)
+    } else if extract_json_bool(body, "script_filter") == Some(false) {
+        Some(ScriptFilterMode::Off)
+    } else {
+        None
+    };
 
     if let Some(raw_prompt) = extract_json_string(body, "prompt") {
         return Ok(GenerationRequest {
@@ -1101,6 +1110,7 @@ pub fn parse_openai_generation_request(
             temperature,
             top_p,
             seed,
+            script_filter,
         });
     }
 
@@ -1156,6 +1166,7 @@ pub fn parse_openai_generation_request(
         temperature,
         top_p,
         seed,
+        script_filter,
     })
 }
 
