@@ -54,7 +54,29 @@ Re-measured `LeanSonic main @ 9ebd721` (`N = 5` medians for `C = 1` `DFlash 2`, 
 
 ---
 
-## 3. Residual Gaps & Next Optimization Targets
+## 3. Latest Refresh (`main @ 692983e`, LeanSonic Side Only, post-`#605`–`#611`, `RTX PRO 5000 72 GB`, `INT8` KV)
 
-1. **Prefill Gap (`-12.3%` to `-15.6%` vs `Basalt edd6adeff8`)**: Basalt's latest prefill advances lifted `16K INT8` from `24,452 → 27,293 tok/s` (`+11.6%`).
-2. **`C = 1` `DFlash 2` Gap**: `struct` narrowed to `-3.4%` (`961.7` vs `996.0`), `prose` now leads (`367.7` vs `366.4`), and `conv` improved to `379.4 tok/s`.
+Updated **LeanSonic side only** (`main @ 692983e`, `2,256` Lean 4 theorems `0 sorry`, `100% 0-ULP` default `q8`, `compute-sanitizer --tool memcheck --padding 65536` `0 errors`; `Basalt edd6adeff8` reference column unchanged) after landing:
+- **`#605` (`f69fbe4`)**: `BK = 128` 2-stage NVFP4 MoE Prefill (`+4.31%` `16K`, `+3.94%` `64K`, `5/5` ABBA, [`prefill_605_20261208.md`](./prefill_605_20261208.md))
+- **`#607` (`905c57e`)**: `BK = 128` 2-stage FP8/INT8 Stream-K GEMM (`+1.49%` `16K`, `+1.39%` `64K`, `5/5` ABBA, [`prefill_607_20261208.md`](./prefill_607_20261208.md))
+- **`#609` (`21681c7`)**: L2-cached (`ld.global.cg`) pipelined NVFP4 MoE verify + `q4_df2_gemm_sk` `g+1` prefetch (`+5.19%` `struct`, `+1.77%` `conv`, `+1.69%` `prose`, `15/15` ABBA, [`dflash2_609_20261208.md`](./dflash2_609_20261208.md))
+- **`#611` (`692983e`)**: Opt-in `--ple-quant iq4_nl` 4-bit THP Host PLE (`24.80 → 13.46 GiB` `-45.7%`, `0 B` SSD I/O, [`ple_quant_4bit_20261208.md`](./ple_quant_4bit_20261208.md))
+
+| Workload / Metric (`INT8` KV) | `LeanSonic 302e0d5` | **`LeanSonic 692983e`** | `Basalt edd6adeff8` (unchanged) | Delta vs `302e0d5` / vs Basalt |
+| :--- | ---: | ---: | ---: | :--- |
+| **`16K` Cold Prefill (`INT8` KV)** | `23,613.7 tok/s` | **`24,879.9 tok/s`** (peak `25,011.6`) | `27,293.0 tok/s` | **`+5.4%`** (gap `-13.5%` → **`-8.8%`**) |
+| **`64K` Cold Prefill (`INT8` KV)** | `22,056.7 tok/s` | **`22,981.8 tok/s`** (peak `23,157.3`) | `25,224.0 tok/s` | **`+4.2%`** (gap `-12.6%` → **`-8.9%`**) |
+| **`C = 1` `DFlash 2` (`struct.ids`)** | `911.7 tok/s` | **`1,008.6 tok/s`** (`1,003.9` w/ `iq4_nl`) | `996.0 tok/s` | **`+10.6%`** (**LeanSonic `+1.3%` WIN ★ — REVERSED!**) |
+| **`C = 1` `DFlash 2` (`conv.ids`)** | `366.5 tok/s` | **`385.0 tok/s`** | `482.2 tok/s` | **`+5.0%`** (`0-ULP`) |
+| **`C = 1` `DFlash 2` (`prose.ids`)** | `363.4 tok/s` | **`372.0 tok/s`** | `366.4 tok/s` | **`+2.4%`** (**LeanSonic `+1.5%` WIN ★**) |
+| **`C = 1` `Solo` (`conv.ids`, `--spec 0`)** | `277.1 tok/s` | **`277.0 tok/s`** (`276.7` w/ `iq4_nl`) | `259.7 tok/s` | **LeanSonic `+6.7%` WIN ★** |
+| **`C = 32` Batched `DFlash 2` (`struct.ids`)** | `3,965.1 tok/s` | **`4,017.5 tok/s`** | `3,380.1` dec / `3,277.3` e2e | **`+1.3%`** (**LeanSonic `+18.9%` dec / `+22.6%` E2E WIN ★**) |
+| **Host RAM (`VmHWM`, `8K` `INT8` KV)** | `24.88 GiB` | **`13.46 GiB`** (`--ple-quant iq4_nl`) · `0.25 GiB` (`--engram-ssd`) · `24.80 GiB` (`q8`) | `14.68 GiB` (`IQ4_NL` PLE) | **`-45.7%`** (**LeanSonic `-8.3%` (`-1.22 GiB`) WIN ★**, `0 B` SSD I/O) |
+
+---
+
+## 4. Residual Gaps & Next Optimization Targets
+
+1. **Prefill Gap (`-8.8%` to `-8.9%` vs `Basalt edd6adeff8`)**: Narrowed from `-15.6%` → `-8.8%` (`16K`: `24,879.9`, peak `25,011.6`; `64K`: `22,981.8`, peak `23,157.3`) via `#605` + `#607`.
+2. **`C = 1` `DFlash 2` `conv` Gap**: `struct` (`1,008.6` vs `996.0`, `+1.3%`) and `prose` (`372.0` vs `366.4`, `+1.5%`) now both lead Basalt; `conv` improved to `385.0 tok/s` (`+5.0%` vs `302e0d5`, `100% 0-ULP`).
+3. **Host RAM Gap — CLOSED**: Opt-in `--ple-quant iq4_nl` (`13.46 GiB`, `0 B` SSD I/O) now undercuts Basalt (`14.68 GiB`) by `1.22 GiB` (`-8.3%`), while `--engram-ssd` remains `0.25 GiB` (`-98.3%`).

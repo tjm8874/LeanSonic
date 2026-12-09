@@ -45,5 +45,23 @@
     "dflash2_c8_struct": 2689.0,
     "dflash2_c16_struct": 3568.8,
     "dflash2_c32_struct": 4017.5
+  },
+  "refresh_692983e_leansonic_only": {
+    "sha": "692983e",
+    "note": "LeanSonic side updated post-#605/#607/#609/#611; Basalt edd6adeff8 unchanged",
+    "prefill_16k_int8_tok_s": 24879.9,
+    "prefill_16k_int8_peak_tok_s": 25011.6,
+    "prefill_64k_int8_tok_s": 22981.8,
+    "prefill_64k_int8_peak_tok_s": 23157.3,
+    "dflash2_c1_struct_tok_s": 1008.6,
+    "dflash2_c1_struct_iq4_nl_tok_s": 1003.9,
+    "dflash2_c1_conv_tok_s": 385.0,
+    "dflash2_c1_prose_tok_s": 372.0,
+    "solo_conv_tok_s": 277.0,
+    "dflash2_c32_struct_tok_s": 4017.5,
+    "host_ram_q8_gib": 24.80,
+    "host_ram_iq4_nl_gib": 13.46,
+    "host_ram_engram_ssd_gib": 0.25,
+    "lean4_theorems": 2256
   }
 }
