@@ -711,6 +711,7 @@ impl Qwen4GpuEngine {
     /// Execute one full forward step for `tok` via CUDA Graph replay, returning the greedy next token ID.
     pub fn forward_token(&mut self, tok: u32, compute_logits: bool) -> Result<u32, String> {
         let _nvtx_step = crate::nvtx_range!("Qwen4::Decode::Step");
+        self.wait_pending_gdn_commit()?;
         if self.pos >= self.max_ctx {
             return Err(format!(
                 "ContextLimitReached: pos {} >= max_ctx {}",

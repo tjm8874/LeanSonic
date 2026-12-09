@@ -2217,6 +2217,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_block_init_batch(
     int32_t use_cache,
     float* __restrict__ mask_row,         // [2048]
     float* __restrict__ x) {              // [C * 8, 2048]
+    pdl_wait();
     const int t = static_cast<int>(blockIdx.x);
     const int sl = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -2255,6 +2256,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_conv2_quant_batch(
     const float* __restrict__ base,       // [4, 2048]
     uint32_t* __restrict__ xq,            // [C * 8, 512]
     float* __restrict__ xs) {             // [C * 8, 32]
+    pdl_wait();
     const int lane = threadIdx.x & 31;
     const int sl = static_cast<int>(blockIdx.y);
     const int gw = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
@@ -2292,6 +2294,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_conv2_post_batch(
     int32_t C,
     const float* __restrict__ base,       // [4, 2048]
     float* __restrict__ x) {              // [C * 8, 2048]
+    pdl_wait();
     const int c = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
     const int t = static_cast<int>(blockIdx.y);
     const int sl = static_cast<int>(blockIdx.z);
@@ -2330,6 +2333,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_gemm_sk_batch(
     int32_t seg_stride,
     int32_t seg_off,
     int32_t C) {
+    pdl_wait();
     __shared__ uint32_t sA[4][16][16];    // 4,096 B (4 warps x 16 weight rows x 64 B)
     __shared__ uint32_t sB[4][8][16];     // 2,048 B (up to 4 slots x 8 tokens x 64 B)
     __shared__ float sws[4][16];          //   256 B
@@ -2447,6 +2451,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_qk_prep_batch(
     void* __restrict__ v_ring_all,
     int32_t kv_bf16,
     const int32_t* __restrict__ slot_metas) { // [C, 4]: [ring_seq, pos0, lo, hi]
+    pdl_wait();
     __shared__ float smem_hd[128];
     const int hh = static_cast<int>(blockIdx.x);
     const int r = static_cast<int>(blockIdx.y);
@@ -2501,6 +2506,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_attn_q8_batch(
     int32_t kv_bf16,
     int32_t is_causal,
     const int32_t* __restrict__ slot_metas) { // [C, 4]: [ring_seq, pos0, lo, hi]
+    pdl_wait();
     constexpr int kW = 8;
     __shared__ float smem_m[kW];
     __shared__ float smem_l[kW];
@@ -2591,6 +2597,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_silu_quant_batch(
     int32_t C,
     uint32_t* __restrict__ xq,            // [C * 8, ff / 4]
     float* __restrict__ xs) {             // [C * 8, ff / 64]
+    pdl_wait();
     const int lane = threadIdx.x & 31;
     const int sl = static_cast<int>(blockIdx.y);
     const int groups = ff >> 6;
@@ -2621,6 +2628,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_pack_draft_norm(
     float* __restrict__ xs,               // [C * n_draft, 32]
     float* __restrict__ xn_out,           // [C * n_draft, 2048]
     int32_t n_draft) {
+    pdl_wait();
     __shared__ float red[8];
     const int j = static_cast<int>(blockIdx.x);
     const int sl = static_cast<int>(blockIdx.y);

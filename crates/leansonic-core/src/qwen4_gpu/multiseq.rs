@@ -438,6 +438,7 @@ impl Qwen4GpuEngine {
         slots: &[usize],
         slot_toks: &[u32],
     ) -> Result<Vec<u32>, String> {
+        self.wait_pending_gdn_commit()?;
         let c = slot_toks.len();
         if c == 0 {
             return Ok(Vec::new());

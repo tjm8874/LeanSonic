@@ -493,6 +493,7 @@ impl Qwen4GpuEngine {
             ));
         }
         self.ctx.bind_current()?;
+        self.wait_pending_gdn_commit()?;
         if self.pf_scratch.is_none() {
             self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
         }

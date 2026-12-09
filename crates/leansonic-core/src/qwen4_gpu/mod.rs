@@ -300,6 +300,7 @@ struct Q4Kernels {
     ms_gdn_verify_8col: CUfunction,
     ms_gdn_conv_commit_all: CUfunction,
     ms_gdn_ssm_commit_all: CUfunction,
+    ms_gdn_ssm_commit_all_persist: CUfunction,
     ms_qsa_norm_rope_kv_write_m: CUfunction,
     ms_qsa_attn_decode_m: CUfunction,
 }
@@ -591,6 +592,7 @@ impl Q4Kernels {
             ms_gdn_verify_8col: load("q4_ms_gdn_verify_8col")?,
             ms_gdn_conv_commit_all: load("q4_ms_gdn_conv_commit_all")?,
             ms_gdn_ssm_commit_all: load("q4_ms_gdn_ssm_commit_all")?,
+            ms_gdn_ssm_commit_all_persist: load("q4_ms_gdn_ssm_commit_all_persist")?,
             ms_qsa_norm_rope_kv_write_m: load("q4_ms_qsa_norm_rope_kv_write_m")?,
             ms_qsa_attn_decode_m: load("q4_ms_qsa_attn_decode_m")?,
         })
@@ -1033,6 +1035,7 @@ unsafe impl Sync for Q4MsDecodeScratch {}
 /// Lazily allocated scratch for Multi-Slot (`C = 2..=32`, `B = C * M <= 256`) `0-ULP`
 /// speculative verification & 1-launch batched GDN/PLE commit (Issue `#531`).
 struct Q4MsVerifySnap {
+    ctx: Arc<CudaContextHandle>,
     max_b: usize,               // 256
     gdn_qkv_raw: DeviceBuf,     // [30, max_b, 8192] F32
     gdn_kv_norm: DeviceBuf,     // [30, max_b, 6144] F32
@@ -1044,6 +1047,28 @@ struct Q4MsVerifySnap {
     d_commit_keeps: DeviceBuf,  // [32] i32
     verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraphExec>,
     graph_failed: bool,
+    // Issue #648: Auxiliary non-blocking stream & events for async GDN/PLE commit beside DFlash 2.
+    commit_stream: crate::cuda_ffi::CUstream,
+    ev_verify_done: crate::cuda_ffi::CUevent,
+    ev_commit_done: crate::cuda_ffi::CUevent,
+    commit_pending: std::cell::Cell<bool>,
+}
+
+impl Drop for Q4MsVerifySnap {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.commit_stream.is_null() && self.commit_pending.get() {
+                let _ = (self.ctx.api.cuStreamSynchronize)(self.commit_stream);
+                self.commit_pending.set(false);
+            }
+            if !self.ev_verify_done.is_null() {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_verify_done);
+            }
+            if !self.ev_commit_done.is_null() {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_commit_done);
+            }
+        }
+    }
 }
 
 unsafe impl Send for Q4MsVerifySnap {}
@@ -1213,6 +1238,7 @@ impl Qwen4GpuEngine {
 
     pub fn reset(&mut self) -> Result<(), String> {
         self.ctx.bind_current()?;
+        self.sync_pending_gdn_commit()?;
         self.ctx.sync_compute()?;
         self.logits_dirty.set(false);
         self.logits_dirty_forbid.set(false);
@@ -3137,7 +3163,8 @@ impl Qwen4GpuEngine {
         let layer_bytes = mode.compressed_bytes(n_rows_per_layer, cols);
         let mut out = vec![0u8; gdn_layers * layer_bytes];
 
-        // Ensure all prior compute_stream GDN updates have completed before reading ssm_state!
+        // Ensure all prior compute_stream & async commit_stream GDN updates have completed!
+        self.sync_pending_gdn_commit()?;
         self.ctx.sync_compute()?;
         match mode {
             crate::sticky_slot::GdnRestQuantMode::ExactFp32 => {
@@ -3226,6 +3253,7 @@ impl Qwen4GpuEngine {
                 gdn_layers * layer_bytes
             ));
         }
+        self.sync_pending_gdn_commit()?;
 
         self.ctx.sync_compute()?;
         let t0 = std::time::Instant::now();
