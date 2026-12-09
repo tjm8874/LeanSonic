@@ -159,6 +159,27 @@ pub const fn flist_group128_bytes(half_bpw: u8) -> usize {
     (half_bpw as usize) * 8
 }
 
+/// Clean-room PRQ-FP4 (`arXiv:2612.11878`, Issue `#638`) deterministic `16`-bit seed to
+/// `8 × FP4 (E2M1)` packed `u32` expansion (`0-ULP` bit-exact with the Blackwell `sm_120a`
+/// device kernel, zero LUT, zero SMEM).
+#[inline]
+pub const fn prq_seed16_to_e2m1x8_gaussian(seed: u16) -> u32 {
+    let mut h1 = (seed as u32)
+        .wrapping_mul(0x9E37_79B9u32)
+        .wrapping_add(0x7F4A_7C15u32);
+    h1 ^= h1 >> 16;
+    h1 = h1.wrapping_mul(0x85EB_CA6Bu32);
+    let h2 = h1.wrapping_mul(0xC2B2_AE35u32);
+    (h1 & 0xBBBB_BBBBu32) | (h1 & h2 & 0x4444_4444u32)
+}
+
+/// Total packed storage bytes (`seed_bytes + scale_bytes`) for `n_elems` (`n_elems % 16 == 0`)
+/// under `PRQ-FP4 2.50 bpw` (`16`-bit seed per `8` elements + `1` `FP8 E4M3` scale per `16`).
+#[inline]
+pub const fn prq_fp4_25bpw_bytes(n_elems: usize) -> usize {
+    (n_elems / 8) * 2 + (n_elems / 16)
+}
+
 /// Encodes one `128`-element FWHT-rotated group using Open-Start Weyl 16-bit trellis beam
 /// Viterbi search + LDLQ-style causal error diffusion into `INT8` symbols shifted by `shift ∈ 0..=3`.
 ///
@@ -3231,5 +3252,17 @@ mod tests {
         };
         assert!(avg_range(36, 40) > avg_range(16, 24));
         assert!(avg_range(0, 4) > avg_range(16, 24));
+    }
+
+    #[test]
+    fn prq_fp4_seed16_is_deterministic_and_128b_aligned() {
+        // Verify deterministic bit-exact expansion and 128B tile alignment (#638).
+        let a = prq_seed16_to_e2m1x8_gaussian(0);
+        let b = prq_seed16_to_e2m1x8_gaussian(0);
+        let c = prq_seed16_to_e2m1x8_gaussian(1);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(prq_fp4_25bpw_bytes(128 * 128), 5120);
+        assert_eq!(prq_fp4_25bpw_bytes(128 * 128) % 128, 0);
     }
 }

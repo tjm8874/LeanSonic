@@ -466,6 +466,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Strict 40-char commit-SHA GitHub Actions pinning, SHA-256 verified `elan` release asset installation (zero `curl | sh`), and pinned `rust-toolchain.toml` + `ci/pins.json` (`#636`).
 - **Clean-room implementation:** Implemented independently for LeanSonic in `ci/{check_lean_axioms.py,verify_independent_kernels.py,check_supply_chain_pins.py,pins.json}`, `spec/LeanSonic/{AllProofs.lean,Emit.lean,Generated/EmitKernel.lean}`, and `.github/workflows/*.yml`; zero external code copied.
 
+## PRQ-FP4 (`arXiv:2612.11878`) Codebookless Seed-to-E2M1 Blackwell `mxf4nvf4` Evaluation (`v2.21.0+`, Issue `#638`)
+
+- **Paper:** Marina Neseem, Ganesh Ajjanagadde, Sweta Priyadarshi, Vikram Suresh, Rangharajan Venkatesan, *"PRQ: Vector Quantization with Pseudo-Random Implicit Codebooks"* (`arXiv:2612.11878`, `2026-12-07`)
+- **Ideas evaluated:**
+  - Zero-LUT register-only deterministic `16`-bit seed → `8 × FP4 (E2M1)` expansion directly feeding Blackwell `sm_120a` `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` Tensor Core instructions (`2.50 bpw` effective = `2.0 bpw` seeds + `0.5 bpw` per-16 `FP8` scales).
+  - Clean-room Blackwell microbenchmark passed `CPU == GPU 0-ULP` across all `65,536` seeds, `STACK: 0`, `LOCAL: 0`, `memcheck --padding 65536` `0 errors`, and achieved `1.388×–1.554×` speedup over `Official NVFP4 (4.50 bpw)` on `RTX PRO 5000 72 GB` and `1.459×–1.466×` on `RTX 5070 Ti 16 GB` (`5/5` ABBA wins).
+  - Real `Qwen4-35B-A3B` Layer 0 MoE `down_proj` BF16 Weight SNR audit showed `10.18 dB` (`2.50 bpw`) and `12.75 dB` (`3.00 bpw`, `20`-bit seed) vs `20.61 dB` (`Official NVFP4`) and `~16.5 dB` (`FLIST-v2 3.00 bpw`), because `mxf4nvf4`'s mandatory per-16 `FP8` scale consumes `0.50 bpw` of entropy budget. Per LeanSonic's quality-gated Keep-or-Revert discipline, full 40-layer runtime rollout was held back (zero non-interference on production `FLIST-v2` / `NVFP4`), while retaining clean-room `0-ULP` CPU primitives, Lean 4 formal proofs in `spec/LeanSonic/Proofs/FlistQuant.lean`, and two-GPU receipts in `docs/benchmarks/prq_fp4_2612_11878_20261209.{md,json}`.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

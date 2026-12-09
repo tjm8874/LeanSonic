@@ -523,4 +523,43 @@ theorem flist_16gb_four_rung_tile_alignment :
   unfold flistTilePackedBytes
   decide
 
+/-- **PRQ-FP4 (`arXiv:2612.11878`, Issue #638) `d = 8` `2.50 bpw` Storage & `128`-Byte Tile Alignment**:
+    Packing one `16`-bit seed per `8` `E2M1` elements (`2.0 bpw`) plus one `FP8 E4M3` block scale
+    per `16` elements (`0.5 bpw`) totals `2.50 bpw` (`5` bytes per `16` elements). Across a
+    `128 × 128` tile (`16,384` elements), seed bytes (`4,096 B`) and scale bytes (`1,024 B`)
+    are both `128`-byte aligned for coalesced Blackwell `mxf4nvf4` loads. -/
+theorem prq_fp4_25bpw_tile128_128b_aligned :
+    let elems := 128 * 128
+    let seedBytes := (elems / 8) * 2
+    let scaleBytes := elems / 16
+    seedBytes = 4096 ∧ scaleBytes = 1024 ∧
+    seedBytes % 128 = 0 ∧ scaleBytes % 128 = 0 ∧
+    (seedBytes + scaleBytes) * 8 = elems * 5 / 2 := by
+  decide
+
+/-- **PRQ-FP4 `2.50 bpw` `Qwen4-35B-A3B` `16 GB` Zero-Spill VRAM Budget Theorem (Issue #638)**:
+    At `2.50 bpw`, all `40 × 256 = 10,240` `Qwen4-35B-A3B` routed experts (`32,212,254,720`
+    MoE parameters) occupy `10,066,329,600 B` (`9.375 GiB`) — fitting `40/40` layers zero-spill
+    inside `16 GB` VRAM alongside `Q8` dense layers (`2.35 GiB`), `768 MiB` reserve, and `64K`
+    NVFP4 KV (`360 MiB`) with `> 3.1 GiB` headroom. -/
+theorem prq_fp4_qwen4_16gb_zero_spill_budget :
+    let moeParams := 40 * 256 * (1024 * 2048 + 2048 * 512)
+    let prqMoeBytes := (moeParams / 16) * 5
+    let q8DenseBytes := 2523293286
+    let reserve768MiB := 768 * 1024 * 1024
+    let kv64kNvfp4Bytes := 65536 * 5760
+    prqMoeBytes = 10066329600 ∧
+    prqMoeBytes + q8DenseBytes + reserve768MiB + kv64kNvfp4Bytes ≤ 16 * 1024 * 1024 * 1024 := by
+  decide
+
+/-- **PRQ-FP4 Per-16 `FP8` Scale Overhead Entropy Budget Law (Issue #638)**:
+    Because Blackwell `mxf4nvf4` mandates `1` `FP8` scale per `16` elements (`8 / 16 = 0.5 bpw`),
+    a `3.00 bpw` total budget (`6` half-bpw) leaves `2.50 bpw` (`20` bits per `d = 8` vector)
+    for codebook seeds, strictly less than `FLIST-v2`'s per-128 scale overhead (`1 / 16 = 0.0625 bpw`). -/
+theorem prq_fp4_scale_overhead_vs_flist_v2 :
+    let mxf4ScaleBitsPer128 := (128 / 16) * 8
+    let flistScaleBitsPer128 := 8
+    mxf4ScaleBitsPer128 = 64 ∧ flistScaleBitsPer128 < mxf4ScaleBitsPer128 := by
+  decide
+
 end LeanSonic.Proofs

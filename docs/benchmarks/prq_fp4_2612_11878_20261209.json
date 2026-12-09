@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "issue": 638,
+  "paper": "arXiv:2612.11878",
+  "date": "2026-12-09",
+  "verdict": "HOLD_40L_PTQ_ROLLOUT_KEEP_PRIMITIVES_AND_PROOFS",
+  "verification": {
+    "cpu_gpu_seed16_0ulp_mismatches": 0,
+    "seed16_space_tested": 65536,
+    "memcheck_padding_65536_errors": 0,
+    "prq_kernel_regs": 62,
+    "nvfp4_kernel_regs": 78,
+    "stack_bytes": 0,
+    "local_bytes": 0
+  },
+  "abba_n5_microbench": {
+    "shape": {"E": 320, "N": 1024, "K": 2048},
+    "rtx_pro_5000_72gb_sm120a": [
+      {"M": 16, "nvfp4_ms": 0.377, "prq_fp4_25bpw_ms": 0.271, "speedup": 1.388, "wins": "5/5"},
+      {"M": 64, "nvfp4_ms": 1.619, "prq_fp4_25bpw_ms": 1.067, "speedup": 1.518, "wins": "5/5"},
+      {"M": 256, "nvfp4_ms": 6.601, "prq_fp4_25bpw_ms": 4.247, "speedup": 1.554, "wins": "5/5"}
+    ],
+    "rtx_5070_ti_16gb_sm120a": [
+      {"M": 16, "nvfp4_ms": 0.529, "prq_fp4_25bpw_ms": 0.363, "speedup": 1.459, "wins": "5/5"},
+      {"M": 64, "nvfp4_ms": 2.106, "prq_fp4_25bpw_ms": 1.436, "speedup": 1.466, "wins": "5/5"},
+      {"M": 256, "nvfp4_ms": 8.405, "prq_fp4_25bpw_ms": 5.754, "speedup": 1.461, "wins": "5/5"}
+    ]
+  },
+  "qwen4_l0_moe_down_proj_bf16_snr_db": {
+    "official_nvfp4_4_50bpw": 20.61,
+    "prq_fp4_2_50bpw_16bit_uniform_d8": 10.18,
+    "prq_fp4_2_50bpw_16bit_gaussian_d8": 9.98,
+    "prq_fp4_3_00bpw_20bit_gaussian_d8": 12.75,
+    "sign_sep_prq_fp4_2_50bpw": 8.64,
+    "sign_sep_prq_fp4_3_00bpw": 11.80,
+    "sign_sep_prq_fp4_3_50bpw": 14.66
+  }
+}
