@@ -3290,6 +3290,24 @@ fn main() -> ExitCode {
             }
         } else if let Some(v) = a.strip_prefix("--engram-ssd-cache-mib=") {
             env::set_var("LEANSONIC_ENGRAM_SSD_CACHE_MIB", v);
+        } else if a == "--ple-quant" {
+            if let Some(v) = raw_args.get(i + 1) {
+                if let Err(e) = leansonic_core::ple_quant::PleQuantMode::parse(v) {
+                    eprintln!("[ERROR] {e}");
+                    return ExitCode::FAILURE;
+                }
+                env::set_var("LEANSONIC_PLE_QUANT", v);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing mode after `--ple-quant` (expected q8|q4|iq4_nl)");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--ple-quant=") {
+            if let Err(e) = leansonic_core::ple_quant::PleQuantMode::parse(v) {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+            env::set_var("LEANSONIC_PLE_QUANT", v);
         } else if a == "--basin-kv" {
             env::set_var("LEANSONIC_BASIN_KV", "1");
         } else if a == "--gdn-rest-quant" {

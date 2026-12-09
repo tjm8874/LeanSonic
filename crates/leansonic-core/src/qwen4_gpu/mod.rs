@@ -598,11 +598,12 @@ struct PleGpu {
     shard_keys: Vec<String>,
     fp8_lut: [f32; 256],
     ssd_store: Option<crate::engram_ssd::EngramSsdStore>,
+    quant_table: Option<crate::ple_quant::PleQuantTable>,
 }
 
 impl PleGpu {
     /// Reads one 128-dim Engram (PLE) row into `dst[..128]` (`0-ULP` bit-exact across
-    /// RAM `mmap` and `--engram-ssd` `O_DIRECT` + bounded hot-row cache, Issue #563).
+    /// RAM `mmap` and `--engram-ssd` `O_DIRECT`, or 4-bit `Q4_0`/`IQ4_NL` when `--ple-quant` is set).
     pub(super) fn read_row_f32(
         &self,
         sharded: &ShardedSafeTensors,
@@ -610,6 +611,9 @@ impl PleGpu {
         row_idx: usize,
         dst: &mut [f32],
     ) -> Result<(), String> {
+        if let Some(qt) = self.quant_table.as_ref() {
+            return qt.read_row_f32(shard_idx, row_idx, dst);
+        }
         if let Some(store) = self.ssd_store.as_ref() {
             let mut raw = [0u8; 256];
             let rb = store.row_bytes();

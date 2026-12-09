@@ -658,6 +658,74 @@ impl Qwen4GpuEngine {
                         )?;
                     }
                 }
+            } else if let Some(qt) = ple_l1.quant_table.as_ref() {
+                let fill_range_q4 = |ple_out: &mut [f32], tok_out: &mut [i32], base_ti: usize| {
+                    for (loc, &tok) in chunk_slice[base_ti..base_ti + tok_out.len()]
+                        .iter()
+                        .enumerate()
+                    {
+                        let ti = base_ti + loc;
+                        tok_out[loc] = tok as i32;
+                        let s0 = tok as i64;
+                        let s1 = if ti >= 1 {
+                            chunk_slice[ti - 1] as i64
+                        } else {
+                            init_prev1
+                        };
+                        let s2 = if ti >= 2 {
+                            chunk_slice[ti - 2] as i64
+                        } else if ti == 1 {
+                            init_prev1
+                        } else {
+                            init_prev2
+                        };
+                        let dst = &mut ple_out[loc * Q4_D..(loc + 1) * Q4_D];
+                        for h in 0..16usize {
+                            let mixed = if h < 8 {
+                                s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
+                            } else {
+                                s0.wrapping_mul(m[0])
+                                    ^ s1.wrapping_mul(m[1])
+                                    ^ s2.wrapping_mul(m[2])
+                            };
+                            let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
+                            let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
+                            let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
+                            let _ = qt.read_row_f32(
+                                shard_idx,
+                                row_idx,
+                                &mut dst[h * 128..(h + 1) * 128],
+                            );
+                        }
+                    }
+                };
+                let n_workers = if cb >= 128 {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().clamp(1, 8))
+                        .unwrap_or(4)
+                } else {
+                    1
+                };
+                if n_workers <= 1 {
+                    fill_range_q4(ple_host, tok_host, 0);
+                } else {
+                    let per_w = cb.div_ceil(n_workers);
+                    std::thread::scope(|sc| {
+                        let mut rem_ple = &mut ple_host[..];
+                        let mut rem_tok = &mut tok_host[..];
+                        let mut base_ti = 0usize;
+                        while !rem_tok.is_empty() {
+                            let take = rem_tok.len().min(per_w);
+                            let (cur_ple, nxt_ple) = rem_ple.split_at_mut(take * Q4_D);
+                            let (cur_tok, nxt_tok) = rem_tok.split_at_mut(take);
+                            rem_ple = nxt_ple;
+                            rem_tok = nxt_tok;
+                            let b_ti = base_ti;
+                            base_ti += take;
+                            sc.spawn(move || fill_range_q4(cur_ple, cur_tok, b_ti));
+                        }
+                    });
+                }
             } else {
                 let shard_views: Vec<&[u8]> = ple_l1
                     .shard_keys

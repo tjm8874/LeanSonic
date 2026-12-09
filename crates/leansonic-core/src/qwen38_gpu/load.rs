@@ -1023,6 +1023,13 @@ impl Qwen38GpuEngine {
                 .as_deref(),
         );
         let q38_engram_env = std::env::var("LEANSONIC_Q38_ENGRAM").ok();
+        let ple_quant_mode = crate::ple_quant::PleQuantMode::from_env()?;
+        if ple_quant_mode.is_4bit() {
+            eprintln!(
+                "[Qwen38GpuEngine] Native 4-bit Engram already compact (~4.25 bpw); --ple-quant {} requires no re-quantization",
+                ple_quant_mode.as_str()
+            );
+        }
         let engram_ssd_requested = crate::engram_ssd::EngramSsdConfig::from_env().enabled;
         let effective_engram_env: Option<&str> = match q38_engram_env.as_deref().map(str::trim) {
             None | Some("") | Some("auto") if engram_ssd_requested => Some("direct"),
