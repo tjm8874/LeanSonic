@@ -771,6 +771,25 @@ pub enum PrefillDenseNvfp4Mode {
     TwoTerm,
 }
 
+/// Fail-closed gate for Blackwell `sm_120+` GDN WY FP8 Tensor Core prefill (#645).
+///
+/// Requires:
+/// 1. Blackwell compute capability (`maj >= 12`, since `q4_mma_m16n8k32_fp8_ue8m0` is SM120+/SM121+ only),
+/// 2. `LEANSONIC_EXACT_CROSS_SKU_PARITY != 1` (strict cross-SKU parity forces FP16 WY), and
+/// 3. Opt-in `PrefillDenseNvfp4Mode` enabled.
+#[inline]
+pub(crate) const fn gdn_wy_fp8_allowed(
+    compute_cap: Option<(i32, i32)>,
+    exact_cross_sku_parity: bool,
+    prefill_dense_nvfp4_enabled: bool,
+) -> bool {
+    let is_blackwell = match compute_cap {
+        Some((maj, _)) => maj >= 12,
+        None => false,
+    };
+    is_blackwell && !exact_cross_sku_parity && prefill_dense_nvfp4_enabled
+}
+
 impl PrefillDenseNvfp4Mode {
     pub fn from_env() -> Self {
         match std::env::var("LEANSONIC_PREFILL_DENSE_NVFP4")
@@ -1072,6 +1091,7 @@ pub struct Qwen4GpuEngine {
     pf_final_hc_w8: Option<(bool, Q4HcPfW8)>,
     #[allow(dead_code)]
     pub(super) prefill_dense_nvfp4: PrefillDenseNvfp4Mode,
+    pub(super) use_wy_fp8_prefill: bool,
     pub(super) sm_count: u32,
     pub(super) l2_cache_bytes: usize,
     pub(super) use_w4a4_1term_prefill: bool,

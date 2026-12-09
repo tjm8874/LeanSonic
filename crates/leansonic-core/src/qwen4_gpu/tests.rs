@@ -1845,3 +1845,23 @@ fn q4_vf_fp8_hc_16cta_split_inj_0ulp_batch_invariance() {
         );
     }
 }
+
+#[test]
+fn gdn_wy_fp8_guard_blocks_non_blackwell_and_exact_cross_sku_parity() {
+    // Issue #645: Blackwell sm_120/sm_121 with opt-in enabled & cross-SKU parity off -> allowed.
+    assert!(gdn_wy_fp8_allowed(Some((12, 0)), false, true));
+    assert!(gdn_wy_fp8_allowed(Some((12, 1)), false, true));
+
+    // Non-Blackwell GPUs (sm_80 / sm_89 / sm_90 / unknown) MUST fail closed to FP16 WY.
+    assert!(!gdn_wy_fp8_allowed(Some((8, 0)), false, true));
+    assert!(!gdn_wy_fp8_allowed(Some((8, 9)), false, true));
+    assert!(!gdn_wy_fp8_allowed(Some((9, 0)), false, true));
+    assert!(!gdn_wy_fp8_allowed(None, false, true));
+
+    // LEANSONIC_EXACT_CROSS_SKU_PARITY=1 MUST disable FP8 WY even on Blackwell.
+    assert!(!gdn_wy_fp8_allowed(Some((12, 0)), true, true));
+    assert!(!gdn_wy_fp8_allowed(Some((12, 1)), true, true));
+
+    // Default `off` mode MUST disable FP8 WY.
+    assert!(!gdn_wy_fp8_allowed(Some((12, 0)), false, false));
+}
