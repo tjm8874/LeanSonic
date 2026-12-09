@@ -107,7 +107,7 @@ impl Qwen4GpuEngine {
         } else {
             self.fns.pf_w8a8_streamk_gemm
         };
-        self.launch_pdl(fn_h, gx, 1, 512, &mut args)
+        self.launch_pdl_dyn(fn_h, gx, 1, 512, 67_584, &mut args)
     }
 
     #[allow(clippy::too_many_arguments)]
