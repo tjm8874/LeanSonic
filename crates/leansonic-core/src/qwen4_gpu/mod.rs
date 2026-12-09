@@ -2891,7 +2891,42 @@ impl Qwen4GpuEngine {
             ];
             self.launch(self.fns.pf_quant_nvfp4_2term, b as u32, 1, 128, &mut aq)?;
         }
-        {
+        if b >= 64 {
+            let est_u512 = (n_pairs.div_ceil(512) + Q4_EXP / 2) as u32;
+            let up_p_ctas = (est_u512 * 8).min(self.sm_count).max(1);
+            let mut gu = gate_up;
+            let mut gusc = gate_up_sc;
+            let mut gusc2 = gate_up_sc2;
+            let mut xc = x_codes;
+            let mut xs = x_sc;
+            let mut xg = x_gs;
+            let mut eo = eff_eo;
+            let mut et = eff_et;
+            let mut es = eff_es;
+            let mut mb = mid_buf_ptr;
+            let mut is_2t_up_i32 = 1i32;
+            let mut a1: [*mut c_void; 11] = [
+                (&mut gu as *mut CUdeviceptr).cast(),
+                (&mut gusc as *mut CUdeviceptr).cast(),
+                (&mut gusc2 as *mut CUdeviceptr).cast(),
+                (&mut xc as *mut CUdeviceptr).cast(),
+                (&mut xs as *mut CUdeviceptr).cast(),
+                (&mut xg as *mut CUdeviceptr).cast(),
+                (&mut eo as *mut CUdeviceptr).cast(),
+                (&mut et as *mut CUdeviceptr).cast(),
+                (&mut es as *mut CUdeviceptr).cast(),
+                (&mut mb as *mut CUdeviceptr).cast(),
+                (&mut is_2t_up_i32 as *mut i32).cast(),
+            ];
+            self.launch_pdl_dyn(
+                self.fns.pf_moe_nvfp4_up_w4a4_bm64,
+                up_p_ctas,
+                1,
+                512,
+                55_296,
+                &mut a1,
+            )?;
+        } else {
             let mut gu = gate_up;
             let mut gusc = gate_up_sc;
             let mut gusc2 = gate_up_sc2;
@@ -2947,7 +2982,45 @@ impl Qwen4GpuEngine {
                 &mut aq,
             )?;
         }
-        {
+        if b >= 64 {
+            let est_u512 = (n_pairs.div_ceil(512) + Q4_EXP / 2) as u32;
+            let dn_p_ctas = (est_u512 * 16).min(self.sm_count.saturating_mul(2)).max(1);
+            let mut dn = down;
+            let mut dnsc = down_sc;
+            let mut dnsc2 = down_sc2;
+            let mut mc = mid_codes;
+            let mut ms = mid_sc;
+            let mut mg = mid_gs;
+            let mut tw = top8_w_ptr;
+            let mut eo = eff_eo;
+            let mut et = eff_et;
+            let mut es = eff_es;
+            let mut bo = down_part_ptr;
+            let mut is_2t_dn_i32 = 2i32;
+            let mut bsc: CUdeviceptr = 0;
+            let mut a2: [*mut c_void; 13] = [
+                (&mut dn as *mut CUdeviceptr).cast(),
+                (&mut dnsc as *mut CUdeviceptr).cast(),
+                (&mut dnsc2 as *mut CUdeviceptr).cast(),
+                (&mut mc as *mut CUdeviceptr).cast(),
+                (&mut ms as *mut CUdeviceptr).cast(),
+                (&mut mg as *mut CUdeviceptr).cast(),
+                (&mut tw as *mut CUdeviceptr).cast(),
+                (&mut eo as *mut CUdeviceptr).cast(),
+                (&mut et as *mut CUdeviceptr).cast(),
+                (&mut es as *mut CUdeviceptr).cast(),
+                (&mut bo as *mut CUdeviceptr).cast(),
+                (&mut is_2t_dn_i32 as *mut i32).cast(),
+                (&mut bsc as *mut CUdeviceptr).cast(),
+            ];
+            self.launch_pdl(
+                self.fns.pf_moe_nvfp4_down_w4a4_bm64,
+                dn_p_ctas,
+                1,
+                256,
+                &mut a2,
+            )?;
+        } else {
             let mut dn = down;
             let mut dnsc = down_sc;
             let mut mc = mid_codes;

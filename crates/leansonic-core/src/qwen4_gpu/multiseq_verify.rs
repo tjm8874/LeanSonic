@@ -17,14 +17,14 @@ fn async_gdn_commit_enabled() -> bool {
     })
 }
 
-fn gdn_commit_persist_ctas(c: usize) -> u32 {
+fn gdn_commit_persist_ctas(_c: usize) -> u32 {
     static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
         std::env::var("LEANSONIC_GDN_COMMIT_CTAS")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
     });
-    ov.unwrap_or(if c <= 16 { 160 } else { 220 })
+    ov.unwrap_or(220)
 }
 
 impl Qwen4GpuEngine {
@@ -1596,11 +1596,7 @@ impl Qwen4GpuEngine {
         }
 
         if let Some(df2) = &mut self.dflash2 {
-            for (si, &sl) in slots.iter().enumerate() {
-                df2.select_seq(sl)?;
-                df2.commit_tap_range(si * m_per, keeps[si] as usize)?;
-            }
-            df2.select_seq(0)?;
+            df2.commit_tap_range_batch(slots, m_per, &keeps[..c])?;
         }
         for (si, &sl) in slots.iter().enumerate() {
             let kk = keeps[si] as usize;

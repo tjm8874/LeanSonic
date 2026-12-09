@@ -2891,7 +2891,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
                 if (tid < cnt) {
                     const int pr = exp_tok_idx[p0 + tid] * kQ4TopK + exp_slot_idx[p0 + tid];
                     s_pair[tid] = pr;
-                    s_tot_sc[tid] = top8_w[pr] * d_sc2 * mid_gs[p0 + tid];
+                    s_tot_sc[tid] = (is_2term == 2) ? mid_gs[p0 + tid] : (top8_w[pr] * d_sc2 * mid_gs[p0 + tid]);
                 } else {
                     s_pair[tid] = -1;
                     s_tot_sc[tid] = 0.0f;
@@ -3118,6 +3118,30 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
                 if (tid < cnt) {
                     *reinterpret_cast<uint2*>(branch_sc_f16 + static_cast<size_t>(s_pair[tid]) * 64u + (bn >> 5)) =
                         *reinterpret_cast<const uint2*>(s_ep_sc[tid]);
+                }
+                __syncthreads();
+            } else if (is_2term == 2) {
+                // Exact FP32 unweighted [B, 8, 2048] output for 0-ULP multi-slot verify (`#651`).
+                if (cnt_wt > 0) {
+                    #pragma unroll
+                    for (int sr = 0; sr < 2; ++sr) {
+                        const int c0 = bn + wr * 32 + sr * 16 + g;
+                        const int c1 = c0 + 8;
+                        #pragma unroll
+                        for (int nt = 0; nt < 4; ++nt) {
+                            #pragma unroll
+                            for (int c = 0; c < 2; ++c) {
+                                const int r_in_wt = nt * 8 + 2 * t + c;
+                                if (r_in_wt < cnt_wt) {
+                                    const int rr = wt * 32 + r_in_wt;
+                                    const float sc = s_tot_sc[rr];
+                                    const size_t base = static_cast<size_t>(s_pair[rr]) * kQ4D;
+                                    branch_out[base + c0] = acc[sr][nt][c] * sc;
+                                    branch_out[base + c1] = acc[sr][nt][2 + c] * sc;
+                                }
+                            }
+                        }
+                    }
                 }
                 __syncthreads();
             } else {

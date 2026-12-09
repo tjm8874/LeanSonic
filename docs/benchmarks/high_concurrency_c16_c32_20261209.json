@@ -1,0 +1,52 @@
+{
+  "issue": 651,
+  "date": "2026-12-09",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B",
+  "quant": "NVFP4 + PresetB-Q6Q8 + INT8/NVFP4 QSA KV + DFlash 2 (spec=7)",
+  "prompt": "struct.ids",
+  "gen_tokens": 256,
+  "cycles": 3,
+  "kernel_resources": {
+    "q4_df2_tap_quant_batch": { "reg": 18, "stack": 0, "shared": 0, "local": 0 },
+    "q4_df2_qk_prep_commit_batch": { "reg": 48, "stack": 0, "shared": 1536, "local": 0 },
+    "q4_df2_select_batch": { "reg": 64, "stack": 0, "shared": 9484, "local": 0 },
+    "q4_pf_moe_nvfp4_down_w4a4_bm64": { "reg": 121, "stack": 0, "shared": 48128, "local": 0 }
+  },
+  "parity": {
+    "zero_ulp": true,
+    "tested_concurrencies": [4, 16, 32],
+    "gen_tokens": 128,
+    "tokens_sha256": "22563b0cab2539f0be682292ee43d6a5364bed959981af5b0392313fd4c4a875",
+    "logits_sha256": "9c28ef28ab6b38186917574ef1791fb63a588842fedb3d92b1fa4cd444a8bd8b"
+  },
+  "sanitizer": {
+    "memcheck_padding_65536_errors": 0
+  },
+  "results": {
+    "C16_int8": {
+      "pre_648_median_tok_s": 3568.2,
+      "post_648_median_tok_s": 3664.4,
+      "candidate_samples_tok_s": [4073.5, 4060.0, 4082.3, 4074.3, 4080.4],
+      "candidate_median_tok_s": 4074.3,
+      "delta_vs_98cf8b3_pct": 11.19,
+      "delta_vs_3f94f58_pct": 14.18
+    },
+    "C32_int8": {
+      "pre_648_median_tok_s": 3926.4,
+      "post_648_median_tok_s": 3978.7,
+      "candidate_samples_tok_s": [5035.6, 5034.9, 5025.1, 5023.9, 5028.7],
+      "candidate_median_tok_s": 5028.7,
+      "peak_tok_s": 5114.2,
+      "delta_vs_98cf8b3_pct": 26.39,
+      "delta_vs_3f94f58_pct": 28.07
+    },
+    "C32_nvfp4": {
+      "candidate_samples_tok_s": [5034.8, 5028.1, 5036.4, 5035.8, 5038.5],
+      "candidate_median_tok_s": 5035.8,
+      "acceptance_pct": 94.8
+    }
+  }
+}

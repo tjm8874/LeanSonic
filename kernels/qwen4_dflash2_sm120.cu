@@ -1480,8 +1480,9 @@ extern "C" __global__ void __launch_bounds__(256) q4_df2_top16_merge(
 }
 
 // 12. Rank-256 Bilinear Candidate Path Selector (`vocab = 248320`, supports `cap <= 0.0f`!).
-// Grid `1`, Block `512` (`16` warps = 1 warp per Top-16 candidate).
-extern "C" __global__ void __launch_bounds__(512) q4_df2_select(
+// Shared `__device__` implementation used by both single-slot `q4_df2_select` and batched
+// `q4_df2_select_batch` (`Grid = (C, 1, 1)`, Issue #651).
+__device__ __forceinline__ void df2_select_impl(
     int32_t anchor,
     const int32_t* __restrict__ cand,     // [n, 32]
     const float* __restrict__ tail,       // [n, 2]
@@ -1495,8 +1496,6 @@ extern "C" __global__ void __launch_bounds__(512) q4_df2_select(
     int32_t* __restrict__ ids,            // [n]
     float* __restrict__ conf,             // [n]
     const int32_t* __restrict__ step_meta) { // optional [anchor, pos0, lo, hi]
-    pdl_wait();
-    pdl_trigger();
     const int32_t eff_anchor = (step_meta != nullptr) ? step_meta[0] : anchor;
     const bool use_cap = (cap > 0.0f);
     const float inv_cap = use_cap ? __fdividef(1.0f, cap) : 0.0f;
@@ -1764,6 +1763,60 @@ extern "C" __global__ void __launch_bounds__(512) q4_df2_select(
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(512) q4_df2_select(
+    int32_t anchor,
+    const int32_t* __restrict__ cand,
+    const float* __restrict__ tail,
+    const float* __restrict__ g,
+    int32_t g_splits,
+    int32_t g_split_stride,
+    const uint32_t* __restrict__ pred,
+    const uint32_t* __restrict__ succ,
+    int32_t n,
+    float cap,
+    int32_t* __restrict__ ids,
+    float* __restrict__ conf,
+    const int32_t* __restrict__ step_meta) {
+    pdl_wait();
+    pdl_trigger();
+    df2_select_impl(anchor, cand, tail, g, g_splits, g_split_stride, pred, succ, n, cap, ids, conf, step_meta);
+}
+
+// 12b. Batched Rank-256 Candidate Selector (`Grid = (C, 1, 1)`, `Block = 512`, Issue #651).
+extern "C" __global__ void __launch_bounds__(512) q4_df2_select_batch(
+    const int32_t* __restrict__ anchors,     // [C]
+    const int32_t* __restrict__ slot_metas,  // [C, 4]: [ring_seq, pos0, lo, hi]
+    const int32_t* __restrict__ cand_all,    // [C, n, 32]
+    const float* __restrict__ tail_all,      // [C, n, 2]
+    const float* __restrict__ g_all,         // [g_splits][C * 8, 256]
+    int32_t g_splits,
+    int32_t g_split_stride,
+    const uint32_t* __restrict__ pred,
+    const uint32_t* __restrict__ succ,
+    int32_t n,
+    float cap,
+    uint8_t* __restrict__ pinned_out_base) { // [n_seqs, 2048 B]
+    pdl_wait();
+    pdl_trigger();
+    const int si = static_cast<int>(blockIdx.x);
+    const int sl = slot_metas[si * 4 + 0];
+    uint8_t* slot_base = pinned_out_base + static_cast<size_t>(sl) * 2048u;
+    df2_select_impl(
+        anchors[si],
+        cand_all + static_cast<size_t>(si) * static_cast<size_t>(n) * 32u,
+        tail_all + static_cast<size_t>(si) * static_cast<size_t>(n) * 2u,
+        g_all + (static_cast<size_t>(si) * 8u + 1u) * kDf2Rank,
+        g_splits,
+        g_split_stride,
+        pred,
+        succ,
+        n,
+        cap,
+        reinterpret_cast<int32_t*>(slot_base),
+        reinterpret_cast<float*>(slot_base + 32u),
+        reinterpret_cast<const int32_t*>(slot_base + 64u));
 }
 
 // 13a. GPU BF16 -> Planar Q4_64 Draft Head Builder (`Grid (rows, cols / 64)`, Block `32`).
@@ -2658,6 +2711,97 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_pack_draft_norm(
             *reinterpret_cast<float2*>(xn_out + out_r * kD + c) = make_float2(n0, n1);
         }
         df2_quant_group(n0, n1, lane, xq + out_r * (kD / 4), xs + out_r * (kD / 64), c64);
+    }
+}
+
+// B9. Batched 5-Tap Gather + Q8_64 Quantization (`Grid = (20, C * 8, 1)`, `Block = 256`, Issue #651).
+// `commit_metas[si * 4 + {0..3}] = [ring_seq, pos0, row_start, k_keep]`.
+extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_tap_quant_batch(
+    const float* __restrict__ taps,          // [5, tap_cap, 2048]
+    int64_t tap_stride,                      // `tap_cap * 2048`
+    const int32_t* __restrict__ commit_metas,// [C, 4]
+    uint32_t* __restrict__ xq,               // [C * 8, 10240 / 4 = 2560]
+    float* __restrict__ xs) {                // [C * 8, 10240 / 64 = 160]
+    pdl_wait();
+    pdl_trigger();
+    const int lane = threadIdx.x & 31;
+    const int r = static_cast<int>(blockIdx.y);
+    const int si = r >> 3;
+    const int t = r & 7;
+    const int row_start = commit_metas[si * 4 + 2];
+    const int k_keep = commit_metas[si * 4 + 3];
+    const int c64 = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5); // 0..159
+    const int k = c64 >> 5;
+    const int c = (c64 & 31) * 64 + lane * 2;
+    float2 v = make_float2(0.0f, 0.0f);
+    if (t < k_keep) {
+        v = *reinterpret_cast<const float2*>(
+            taps + static_cast<size_t>(k) * tap_stride + static_cast<size_t>(row_start + t) * kD + c);
+    }
+    df2_quant_group(v.x, v.y, lane,
+                    xq + static_cast<size_t>(r) * (kDf2Taps * kD / 4),
+                    xs + static_cast<size_t>(r) * (kDf2Taps * kD / 64),
+                    c64);
+}
+
+// B10. Batched 5-Layer KV Ring Commit (`Grid = (10, 8, C)`, `Block = 128`, Issue #651).
+// Writes accepted `0..k_keep` K/V rows for all 5 DFlash 2 layers and all `C` slots in 1 launch.
+extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_qk_prep_commit_batch(
+    const float* __restrict__ kv_all,        // [nsplit][C * 8, 5 * 512 = 2560]
+    int32_t nsplit,
+    int64_t split_stride,                    // C * 8 * 2560
+    const uint32_t* __restrict__ k_norm_all, // [5, 64] BF16 pairs
+    const float* __restrict__ inv_freq64,    // [64]
+    int32_t cap,
+    int64_t ring_layer_stride_elems,         // cap * 256
+    int64_t ring_seq_stride_elems,           // 5 * cap * 256
+    void* __restrict__ k_ring_all,
+    void* __restrict__ v_ring_all,
+    int32_t kv_bf16,
+    const int32_t* __restrict__ commit_metas) { // [C, 4]: [ring_seq, pos0, row_start, k_keep]
+    pdl_wait();
+    pdl_trigger();
+    const int si = static_cast<int>(blockIdx.z);
+    const int t = static_cast<int>(blockIdx.y);
+    const int k_keep = commit_metas[si * 4 + 3];
+    if (t >= k_keep) return;
+
+    __shared__ float smem_hd[128];
+    const int blk = static_cast<int>(blockIdx.x); // 0..9 (5 layers x 2 KV heads)
+    const int layer = blk >> 1;
+    const int hh = blk & 1;
+    const int d = static_cast<int>(threadIdx.x);
+    const int ring_seq = commit_metas[si * 4 + 0];
+    const int pos = commit_metas[si * 4 + 1] + t;
+
+    const size_t global_r = static_cast<size_t>(si) * 8u + static_cast<size_t>(t);
+    const int row_stride = 5 * 2 * kDf2Kv; // 2560 (5 layers x 2 * 256)
+    const float* row = kv_all + global_r * static_cast<size_t>(row_stride);
+    const int col_k = layer * (2 * kDf2Kv) + hh * 128 + d;
+    const int col_v = col_k + kDf2Kv;
+    float ks = 0.0f, vs = 0.0f;
+    for (int s = 0; s < nsplit; ++s) {
+        const size_t off = static_cast<size_t>(s) * static_cast<size_t>(split_stride);
+        ks += row[off + col_k];
+        vs += row[off + col_v];
+    }
+    const float kr = head_norm_neox_rope128(
+        ks, k_norm_all + static_cast<size_t>(layer) * 64u, inv_freq64, pos, smem_hd);
+    const size_t cell = static_cast<size_t>(ring_seq) * static_cast<size_t>(ring_seq_stride_elems) +
+                        static_cast<size_t>(layer) * static_cast<size_t>(ring_layer_stride_elems) +
+                        static_cast<size_t>(pos % cap) * kDf2Kv + hh * 128 + d;
+    if (kv_bf16) {
+        const uint32_t kb = static_cast<uint32_t>(f32_to_bf16_rn(kr));
+        const uint32_t vb = static_cast<uint32_t>(f32_to_bf16_rn(vs));
+        const uint32_t kp = kb | (__shfl_xor_sync(0xFFFFFFFFu, kb, 1) << 16);
+        const uint32_t vp = vb | (__shfl_xor_sync(0xFFFFFFFFu, vb, 1) << 16);
+        if ((d & 1) == 0) {
+            static_cast<uint32_t*>(k_ring_all)[cell >> 1] = kp;
+            static_cast<uint32_t*>(v_ring_all)[cell >> 1] = vp;
+        }
+    } else {
+        static_cast<float*>(k_ring_all)[cell] = kr;
+        static_cast<float*>(v_ring_all)[cell] = vs;
     }
 }
 

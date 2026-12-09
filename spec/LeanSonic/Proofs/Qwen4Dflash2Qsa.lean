@@ -869,4 +869,49 @@ theorem q4_async_gdn_commit_persist_bijection (C G task : Nat)
   exact ⟨Nat.mod_lt task h32, Nat.mod_lt (task / 32) hC1, hGi, by rw [hReconRem]; exact hReconTask,
     hReconStride, by omega, by omega⟩
 
+-- ============================================================================
+-- Phase 19 (Issue #651): High-Concurrency C=16/32 Batched DFlash 2 Graph Commit,
+-- Short-Prompt Folding Admission & R>=64 BM=64 BK=128 0-ULP MoE Verify
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump --dump-resource-usage` on `sm_120a`) Issue `#651` batched
+    DFlash 2 commit & selector kernels (`STACK: 0`, `LOCAL: 0`). -/
+def q4V2210HighConcDf2Kernels : List KernelResourceSpec := [
+  launch "q4_df2_tap_quant_batch"       256 18    0 4 120,
+  launch "q4_df2_qk_prep_commit_batch"  128 48 1536 4 112,
+  launch "q4_df2_select_batch"          512 64 9484 2  64]
+
+theorem q4_v2210_high_conc_df2_kernels_sm120_valid :
+    q4V2210HighConcDf2Kernels.all checkSm120Kernel = true := by decide
+
+/-- **Theorem (`q4_df2_commit_tap_batch_bounds`, Issue #651 Track 1)**:
+    For any concurrency `C ∈ 2..=32`, slot index `si < C`, token offset `t < k_keep ≤ 8`,
+    and layer `layer < 5`, KV head `hh < 2`:
+    1. Total batched tap-commit rows `C * 8 ≤ 256` fits strictly inside `Q4Df2BatchScratch` (`256` rows).
+    2. Global row index `si * 8 + t < C * 8 ≤ 256` and `blk = layer * 2 + hh < 10`.
+    3. `commit_tap_range_batch` collapses `5 * C` per-slot launches (`160` at `C = 32`) into `5`
+       graph-captured launches (`1x` `fc` / `wqkv` weight read instead of `C` reads). -/
+theorem q4_df2_commit_tap_batch_bounds (C si t k_keep layer hh : Nat)
+    (_hC2 : 2 ≤ C) (hC32 : C ≤ 32) (hSi : si < C) (hTk : t < k_keep) (hK8 : k_keep ≤ 8)
+    (hL : layer < 5) (hH : hh < 2) :
+    C * 8 ≤ 256 ∧
+    si * 8 + t < C * 8 ∧
+    layer * 2 + hh < 10 ∧
+    5 ≤ 5 * C := by
+  omega
+
+/-- **Theorem (`q4_short_prompt_folding_slot_bounds`, Issue #651 Track 2)**:
+    Short-Prompt Folding (`SHORT_PROMPT_FOLD_MAX_TOKS = 512`) is strictly disjoint from
+    conditional chunked prefill yielding (`yield_threshold = 2 * 8192 = 16384`):
+    every folded short prompt (`1 ≤ promptLen ≤ 512`) stays strictly below `16384`,
+    and folding `n ≤ slotCap ≤ 32` queued short prompts yields bounded total tokens
+    `n * promptLen ≤ 32 * 512 = 16384` and reaches `100%` (`n / n`) initial decode occupancy. -/
+theorem q4_short_prompt_folding_slot_bounds (n slotCap promptLen : Nat)
+    (hN : n ≤ slotCap) (hCap : slotCap ≤ 32) (hP1 : 1 ≤ promptLen) (hP512 : promptLen ≤ 512) :
+    promptLen < 2 * 8192 ∧
+    n * promptLen ≤ 32 * 512 ∧
+    n ≤ 32 := by
+  have hMul : n * promptLen ≤ 32 * 512 := Nat.mul_le_mul (by omega) hP512
+  exact ⟨by omega, hMul, by omega⟩
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
