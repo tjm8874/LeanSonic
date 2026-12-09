@@ -457,6 +457,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Register-preloaded `d_conv = 4` conv-state + vectorized `conv_w` + SM120 PDL overlap in GDN verify (`q4_pf_gdn_conv_norm`, `q4_ms_gdn_conv_norm_verify`) and `32`-column V-tile (`TWY_VTILE = 32`, `SMEM = 27,136 B <= 32,944 B`, `2 CTAs/SM`, `0` spills) Chunkwise WY GDN Prefill (`q38_gdn_wy_scan_chunk64`).
 - **Clean-room implementation:** Track 1 implemented independently in `kernels/include/qwen4/{02_prefill_dense_gdn_qsa.cuh,03_prefill_moe_and_multiseq.cuh}` (`+0.20%`, `5/5` ABBA, `0-ULP`, `memcheck 0 errors`); Track 2 (`TWY_VTILE = 32`) was evaluated at `100% 0-ULP` / `memcheck 0 errors` and reverted per Gate 4 ABBA (`-0.41%` on `110`-SM `RTX PRO 5000` where `96` CTAs already fits 1 wave); formal proofs in `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean` and receipts in `docs/benchmarks/gdn_597_20261208.{md,json}` (`0` copied external code).
 
+## Formal Verification Hardening & Supply-Chain Pinning (`v2.21.0+`, Issues `#634`, `#635`, `#636`)
+
+- **Project:** `google/anneal` (`BSD-2-Clause OR Apache-2.0 OR MIT` triple license)
+- **Ideas we learned from:**
+  - Closing compiler-vs-kernel divergence via environment-level `@[implemented_by]` / `@[extern]` / `unsafe` / `opaque` auditing and kernel-checked `EmitKernel.lean` constant equalities (`#634`);
+  - Independent kernel re-verification (`leanchecker` + `leanexport` -> `con-ron --verified`), canonical `Expr` theorem-statement SHA-256 locking (`spec/theorem_locks.json`), and machine-generated verification receipts (`docs/benchmarks/receipt.v1.json`) (`#635`);
+  - Strict 40-char commit-SHA GitHub Actions pinning, SHA-256 verified `elan` release asset installation (zero `curl | sh`), and pinned `rust-toolchain.toml` + `ci/pins.json` (`#636`).
+- **Clean-room implementation:** Implemented independently for LeanSonic in `ci/{check_lean_axioms.py,verify_independent_kernels.py,check_supply_chain_pins.py,pins.json}`, `spec/LeanSonic/{AllProofs.lean,Emit.lean,Generated/EmitKernel.lean}`, and `.github/workflows/*.yml`; zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

@@ -1,0 +1,45 @@
+/-
+  LeanSonic — Pure Proof Root (`AllProofs.lean`, Issue #635)
+  ============================================================================
+  Imports EVERY LeanSonic specification, proof, and kernel-checked emit module
+  WITHOUT importing the Lean 4 compiler (`import Lean`). This allows independent
+  kernel checkers (`leanchecker`, `leanexport` -> `con-ron --verified`) to
+  replay 100% of LeanSonic's theorems without pulling in the Lean 4 metaprogram.
+-/
+
+import LeanSonic.Axioms
+import LeanSonic.Proofs.Inkling2Mini
+import LeanSonic.Proofs.ServingAndPrompt
+import LeanSonic.Proofs.SpilledAndEngram
+import LeanSonic.Proofs.Cycle1FrontierProofs
+import LeanSonic.Proofs.Cycle2FrontierProofs
+import LeanSonic.Proofs.Qwen38MixedExperts
+import LeanSonic.Proofs.Qwen38DenseQ8
+import LeanSonic.Proofs.Qwen38Mtp
+import LeanSonic.Proofs.SpecVerify
+import LeanSonic.Emit
+import LeanSonic.Generated.EmitKernel
+import LeanSonic.Proofs.Qwen38PrefillTc
+import LeanSonic.Proofs.Qwen38QsaTc
+import LeanSonic.Proofs.Qwen38GdnWy
+import LeanSonic.Proofs.RooflineLaws
+import LeanSonic.Proofs.CertifiedHead
+import LeanSonic.Proofs.Ink2PrefillArena
+import LeanSonic.Proofs.Ink2MoeDecodeVerify
+import LeanSonic.Proofs.Ink2GqaSingleSweep
+import LeanSonic.Proofs.CpuAvxMoe
+import LeanSonic.Proofs.HadamardKvStickySlot
+import LeanSonic.Proofs.FlistQuant
+import LeanSonic.Proofs.ElasticSlotBorrow
+import LeanSonic.Proofs.EngramPrefetch
+import LeanSonic.Proofs.BasinKv
+import LeanSonic.Proofs.Qwen38LoopedAdapter
+import LeanSonic.Proofs.MemT
+import LeanSonic.ConfigSchema
+import LeanSonic.Proofs.FeatureZeroUlpContract
+import LeanSonic.Proofs.VramAdmission
+import LeanSonic.Proofs.GrammarBitset
+import LeanSonic.Proofs.CrossSkuPortability
+import LeanSonic.Proofs.Qwen4Dflash2Qsa
+import LeanSonic.Proofs.Qwen4LoopedAdapter
+import LeanSonic.Proofs.ChangeImpactAndNonInterference
