@@ -1394,6 +1394,9 @@ pub struct FlistQuantConfig {
     /// Use FLIST v2 continuous 8-bit per-128-group scales (`q_g ∈ 1..=255`, default `true`)
     /// instead of legacy 2-bit power-of-2 shifts (`{1, 2, 4, 8}`).
     pub u8_group_scales: bool,
+    /// Optional named bit-allocation profile (e.g. `"16gb-jp-en-code"` for sensitivity-based
+    /// non-uniform `{2.5, 3.0, 3.5, 4.0} bpw` under strict `total_moe_bytes <= 11.65 GiB`, #622).
+    pub profile: Option<String>,
 }
 
 impl Default for FlistQuantConfig {
@@ -1407,8 +1410,144 @@ impl Default for FlistQuantConfig {
             threads: 0,
             device: FlistQuantDevice::Auto,
             u8_group_scales: true,
+            profile: None,
         }
     }
+}
+
+/// Hard MoE byte ceiling for `Qwen4-35B-A3B` `16GB-JP-EN-Code` Zero-Spill on 16 GB GPUs
+/// (`11.65 GiB = 12,509,092,249 B`, proved in `flist_16gb_nonuniform_byte_conservation`, #622).
+pub const QWEN4_16GB_MAX_MOE_BYTES: usize = 12_509_092_249;
+
+/// Computes per-expert quantization sensitivity scores across `n_layers * n_exp` experts
+/// from `FlistCalibData` (empirical Hessian trace `Tr(H_{l,e}) = Σ ||x_t||_2^2` + routing hit
+/// frequency) combined with router L2 norms and structural layer protection (`L0..3`, `L36..39`,
+/// and QSA full-attention layers `l % 4 == 3`, #622).
+pub fn compute_calib_expert_sensitivity(
+    router_heats: &[f64],
+    calib: Option<&FlistCalibData>,
+    n_layers: usize,
+    n_exp: usize,
+) -> Vec<f64> {
+    let total = n_layers * n_exp;
+    let mut scores = vec![1.0f64; total];
+    for il in 0..n_layers {
+        let mut traces = vec![0.0f64; n_exp];
+        let mut hits = vec![0usize; n_exp];
+        let mut has_calib = false;
+        if let Some(cd) = calib {
+            if let Some(layer) = cd.layers.get(il) {
+                if layer.n_tokens > 0 && cd.hidden_dim > 0 && cd.top_k > 0 {
+                    has_calib = true;
+                    let d = cd.hidden_dim;
+                    let k = cd.top_k;
+                    for t in 0..layer.n_tokens {
+                        let x_row = &layer.x_bf16[t * d..(t + 1) * d];
+                        let mut x_norm2 = 0.0f64;
+                        for &u in x_row {
+                            let v = f32::from_bits((u as u32) << 16) as f64;
+                            x_norm2 += v * v;
+                        }
+                        let ids_row = &layer.topk_ids[t * k..(t + 1) * k];
+                        for &eid in ids_row {
+                            let e = eid as usize;
+                            if e < n_exp {
+                                hits[e] += 1;
+                                traces[e] += x_norm2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Structural layer protection prior: early layers (L0..3), final logit-governing layers
+        // (L36..39), and QSA full-attention layers (l % 4 == 3 in 3:1 GDN:QSA).
+        let early_boost = if il < 4 { 1.35 } else { 1.0 };
+        let late_boost = if il >= n_layers.saturating_sub(4) {
+            1.45
+        } else {
+            1.0
+        };
+        let qsa_boost = if il % 4 == 3 { 1.15 } else { 1.0 };
+        let layer_boost = early_boost * late_boost * qsa_boost;
+
+        let mean_router = (router_heats[il * n_exp..(il + 1) * n_exp]
+            .iter()
+            .sum::<f64>()
+            / (n_exp.max(1) as f64))
+            .max(1e-6);
+
+        if has_calib {
+            let log_traces: Vec<f64> = traces.iter().map(|&tr| (1.0 + tr).ln()).collect();
+            let mean_log_tr = (log_traces.iter().sum::<f64>() / (n_exp.max(1) as f64)).max(1e-6);
+            let mean_hits = (hits.iter().sum::<usize>() as f64 / (n_exp.max(1) as f64)).max(1e-6);
+            for e in 0..n_exp {
+                let r_rel = router_heats[il * n_exp + e] / mean_router;
+                let tr_rel = log_traces[e] / mean_log_tr;
+                let freq_rel = ((hits[e] as f64) / mean_hits).sqrt();
+                let calib_score = tr_rel * (0.45 + 0.55 * freq_rel);
+                scores[il * n_exp + e] = layer_boost * (0.20 * r_rel + 0.80 * calib_score);
+            }
+        } else {
+            for e in 0..n_exp {
+                scores[il * n_exp + e] = layer_boost * (router_heats[il * n_exp + e] / mean_router);
+            }
+        }
+    }
+    scores
+}
+
+/// Sensitivity-based non-uniform `{2.5, 3.0, 3.5, 4.0} bpw` (`half_bpw ∈ {5, 6, 7, 8}`)
+/// allocator for `16GB-JP-EN-Code` (#622).
+///
+/// Enforces the Lean 4 conservation invariant `∑ half_bpw[i] <= 6 * N` (`avg_bpw <= 3.0000`,
+/// `total_moe_bytes <= 11.6016 GiB <= 11.65 GiB` on `Qwen4-35B-A3B`) while allocating:
+/// - Top `12%` most sensitive experts -> `4.0 bpw` (`half_bpw = 8`)
+/// - Next `16%` sensitive experts     -> `3.5 bpw` (`half_bpw = 7`)
+/// - Middle `32%` experts             -> `3.0 bpw` (`half_bpw = 6`)
+/// - Coldest `40%` experts            -> `2.5 bpw` (`half_bpw = 5`)
+pub fn allocate_16gb_jp_en_code_half_bpw(scores: &[f64]) -> Vec<u8> {
+    let n = scores.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut alloc = vec![6u8; n];
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+
+    let n_bpw4 = (n * 12) / 100;
+    let n_bpw35 = (n * 16) / 100;
+    let n_bpw25 = (2 * n_bpw4 + n_bpw35).min(n.saturating_sub(n_bpw4 + n_bpw35));
+    let mut credit = n_bpw25;
+
+    for &idx in &order[n - n_bpw25..] {
+        alloc[idx] = 5;
+    }
+    for &idx in &order[..n_bpw4] {
+        if credit >= 2 {
+            alloc[idx] = 8;
+            credit -= 2;
+        }
+    }
+    for &idx in &order[n_bpw4..(n_bpw4 + n_bpw35).min(n - n_bpw25)] {
+        if credit >= 1 {
+            alloc[idx] = 7;
+            credit -= 1;
+        }
+    }
+    if credit > 0 {
+        for &idx in &order {
+            if credit == 0 {
+                break;
+            }
+            if alloc[idx] < 8 {
+                alloc[idx] += 1;
+                credit -= 1;
+            }
+        }
+    }
+    debug_assert!(alloc.iter().map(|&h| h as usize).sum::<usize>() <= 6 * n);
+    alloc
 }
 
 fn init_flist_gpu_quantizer(
@@ -2343,25 +2482,6 @@ pub fn quantize_qwen38_bf16_to_flist(
         }
     }
 
-    let target_half_bpw =
-        (cfg.target_bpw * 2.0).clamp(FLIST_MIN_HALF_BPW as f64, FLIST_MAX_HALF_BPW as f64);
-    // Clamp Qwen3.8 mixed-bit rungs to `[2.5, 3.5]` bpw when targeting `3.0 bpw` and to
-    // `[3.0, 4.0]` bpw when targeting `3.5 bpw` (eliminating `2.0/2.5 bpw` SNR cliffs while
-    // keeping 100% of experts on the fast unrolled sm_120a decoders).
-    let (min_rung, max_rung) = if (target_half_bpw - 6.0).abs() <= 0.51 {
-        (5u8, 7u8)
-    } else if (target_half_bpw - 7.0).abs() <= 0.51 {
-        (6u8, 8u8)
-    } else if (target_half_bpw - 10.0).abs() <= 0.51 {
-        (9u8, 11u8)
-    } else if target_half_bpw >= 15.5 {
-        (16u8, 16u8)
-    } else {
-        (FLIST_MIN_HALF_BPW, FLIST_MAX_HALF_BPW)
-    };
-    let alloc = allocate_moe_half_bpw(&heats, target_half_bpw, min_rung, max_rung);
-    let avg_bpw = alloc.iter().map(|&h| h as f64 * 0.5).sum::<f64>() / (alloc.len().max(1) as f64);
-
     let n_threads = if cfg.threads == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -2376,7 +2496,7 @@ pub fn quantize_qwen38_bf16_to_flist(
             let cd = FlistCalibData::read_from_file(p)?;
             if cd.hidden_dim != hidden || cd.n_exp != n_exp {
                 return Err(format!(
-                    "calibration file {} has hidden_dim={} n_exp={}, expected {hidden} / {n_exp} for Qwen3.8",
+                    "calibration file {} has hidden_dim={} n_exp={}, expected {hidden} / {n_exp}",
                     p.display(),
                     cd.hidden_dim,
                     cd.n_exp
@@ -2392,6 +2512,46 @@ pub fn quantize_qwen38_bf16_to_flist(
         }
         None => None,
     };
+
+    let is_16gb_jp_en_code = cfg
+        .profile
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("16gb-jp-en-code"));
+    let (min_rung, alloc) = if is_16gb_jp_en_code {
+        let scores = compute_calib_expert_sensitivity(&heats, calib_data.as_ref(), n_layers, n_exp);
+        let a = allocate_16gb_jp_en_code_half_bpw(&scores);
+        let c5 = a.iter().filter(|&&h| h == 5).count();
+        let c6 = a.iter().filter(|&&h| h == 6).count();
+        let c7 = a.iter().filter(|&&h| h == 7).count();
+        let c8 = a.iter().filter(|&&h| h == 8).count();
+        eprintln!(
+            "[q38-flist-quant] Profile `16gb-jp-en-code`: 2.5bpw={c5}, 3.0bpw={c6}, 3.5bpw={c7}, 4.0bpw={c8} (calibrated={})",
+            calib_data.is_some()
+        );
+        (5u8, a)
+    } else {
+        let target_half_bpw =
+            (cfg.target_bpw * 2.0).clamp(FLIST_MIN_HALF_BPW as f64, FLIST_MAX_HALF_BPW as f64);
+        // Clamp Qwen3.8 mixed-bit rungs to `[2.5, 3.5]` bpw when targeting `3.0 bpw` and to
+        // `[3.0, 4.0]` bpw when targeting `3.5 bpw` (eliminating `2.0/2.5 bpw` SNR cliffs while
+        // keeping 100% of experts on the fast unrolled sm_120a decoders).
+        let (min_r, max_r) = if (target_half_bpw - 6.0).abs() <= 0.51 {
+            (5u8, 7u8)
+        } else if (target_half_bpw - 7.0).abs() <= 0.51 {
+            (6u8, 8u8)
+        } else if (target_half_bpw - 10.0).abs() <= 0.51 {
+            (9u8, 11u8)
+        } else if target_half_bpw >= 15.5 {
+            (16u8, 16u8)
+        } else {
+            (FLIST_MIN_HALF_BPW, FLIST_MAX_HALF_BPW)
+        };
+        (
+            min_r,
+            allocate_moe_half_bpw(&heats, target_half_bpw, min_r, max_r),
+        )
+    };
+    let avg_bpw = alloc.iter().map(|&h| h as f64 * 0.5).sum::<f64>() / (alloc.len().max(1) as f64);
 
     // 2. Quantize each layer's 512 experts and stream directly to `q38-flist-moe-L{il:02}.safetensors`
     let mut index_entries: Vec<(String, String)> = Vec::new();
@@ -2647,6 +2807,12 @@ pub fn quantize_qwen38_bf16_to_flist(
         );
     }
 
+    if is_16gb_jp_en_code && total_moe_bytes > QWEN4_16GB_MAX_MOE_BYTES {
+        return Err(format!(
+            "16gb-jp-en-code violated hard MoE byte ceiling: {total_moe_bytes} B > {QWEN4_16GB_MAX_MOE_BYTES} B (11.65 GiB)"
+        ));
+    }
+
     // 3. Copy metadata + non-`switch_mlp` dense/Engram/MTP shards from `base_q38_dir`
     for entry in fs::read_dir(base_q38_dir).map_err(|e| format!("read_dir base: {e}"))? {
         let src = entry.map_err(|e| e.to_string())?.path();
@@ -2656,8 +2822,11 @@ pub fn quantize_qwen38_bf16_to_flist(
         }
         if name == "model.safetensors.index.json"
             || (name.starts_with("model-") && name.ends_with(".safetensors"))
+            || (name.starts_with("q38-base-") && name.ends_with(".safetensors"))
+            || (name.starts_with("q38-flist-moe-") && name.ends_with(".safetensors"))
             || name.ends_with(".safetensors.q38")
             || name == "q38-pack-v1.json"
+            || name == "flist_manifest.json"
         {
             continue;
         }
@@ -2668,7 +2837,9 @@ pub fn quantize_qwen38_bf16_to_flist(
     for entry in fs::read_dir(base_q38_dir).map_err(|e| format!("read_dir base: {e}"))? {
         let p = entry.map_err(|e| e.to_string())?.path();
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        if name.starts_with("model-") && name.ends_with(".safetensors") {
+        if (name.starts_with("model-") || name.starts_with("q38-base-"))
+            && name.ends_with(".safetensors")
+        {
             base_shards.push(p);
         }
     }
@@ -3028,5 +3199,37 @@ mod tests {
         assert_eq!(fb, 3);
         assert!(!hs[0].as_ref().unwrap().used_fallback);
         assert!(hs[1].as_ref().unwrap().used_fallback);
+    }
+
+    #[test]
+    fn allocate_16gb_jp_en_code_conserves_bytes_and_protects_hot_layers() {
+        let n_layers = 40usize;
+        let n_exp = 256usize;
+        let total = n_layers * n_exp;
+        let router_heats = vec![1.0f64; total];
+        let scores = compute_calib_expert_sensitivity(&router_heats, None, n_layers, n_exp);
+        let alloc = allocate_16gb_jp_en_code_half_bpw(&scores);
+        assert_eq!(alloc.len(), total);
+        assert!(alloc.iter().all(|&h| (5..=8).contains(&h)));
+        let sum_half_bpw: usize = alloc.iter().map(|&h| h as usize).sum();
+        assert!(
+            sum_half_bpw <= 6 * total,
+            "sum_half_bpw {sum_half_bpw} exceeded budget {}",
+            6 * total
+        );
+        let moe_bytes = 24_576 * 8 * sum_half_bpw + total * (24_576 + (1024 + 2048) * 4);
+        assert!(
+            moe_bytes <= QWEN4_16GB_MAX_MOE_BYTES,
+            "moe_bytes {moe_bytes} > 11.65 GiB ({QWEN4_16GB_MAX_MOE_BYTES})"
+        );
+        let avg_range = |l0: usize, l1: usize| -> f64 {
+            let s: usize = alloc[l0 * n_exp..l1 * n_exp]
+                .iter()
+                .map(|&h| h as usize)
+                .sum();
+            s as f64 / ((l1 - l0) * n_exp) as f64
+        };
+        assert!(avg_range(36, 40) > avg_range(16, 24));
+        assert!(avg_range(0, 4) > avg_range(16, 24));
     }
 }

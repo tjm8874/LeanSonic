@@ -179,10 +179,19 @@ impl Qwen4GpuEngine {
             && sharded
                 .get("model.language_model.layers.0.mlp.experts.0.gate_proj.weight")
                 .is_some();
-        let is_flist_3bpw = is_flist
-            && sharded
-                .get("language_model.model.layers.0.mlp.switch_mlp.w13_weight.flist_v1.codes")
-                .is_some_and(|tv| tv.data.len() < 250_000_000);
+        let is_flist_3bpw = is_flist && {
+            let mut sum_w13 = 0usize;
+            let mut cnt_w13 = 0usize;
+            for l in 0..Q4_LAYERS {
+                if let Some(tv) = sharded.get(&format!(
+                    "language_model.model.layers.{l}.mlp.switch_mlp.w13_weight.flist_v1.codes"
+                )) {
+                    sum_w13 += tv.data.len();
+                    cnt_w13 += 1;
+                }
+            }
+            cnt_w13 > 0 && (sum_w13 / cnt_w13) < 250_000_000
+        };
         // Auto-enable Q8 dense weights (`-2.14 GiB` VRAM, 2x faster INT8 dp4a/TC dense!) on 16 GB GPUs
         // AND for the `3.0 bpw` FLIST tier (`11.6 GiB` MoE + `2.35 GiB` Q8 dense = `13.95 GiB` base VRAM).
         let (_, total_vram_start) = ctx.mem_info()?;
@@ -1526,6 +1535,7 @@ impl Qwen4GpuEngine {
             weaver_rb_total: 0,
             bevy_enabled: true,
             bevy_cache: std::cell::RefCell::new(None),
+            moe_calib_capture: std::cell::RefCell::new(None),
             ple_prev1: Q4_PLE_EOS_ID,
             ple_prev2: Q4_PLE_EOS_ID,
         })

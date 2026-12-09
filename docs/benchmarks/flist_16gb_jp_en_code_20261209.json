@@ -1,0 +1,75 @@
+{
+  "issue": 622,
+  "date_utc": "2026-12-09",
+  "model": "Qwen/Qwen4-35B-A3B",
+  "profile": "16gb-jp-en-code",
+  "format": "flist_v2",
+  "quant_params": {
+    "scale_mode": "u8",
+    "beam": 64,
+    "cd_iters": 4,
+    "calibrated": true,
+    "calib_tokens": 16384,
+    "avg_bpw": 3.0,
+    "moe_gib": 11.602,
+    "moe_ceiling_gib": 11.65,
+    "snr_db": 16.0,
+    "pack_sha256": "36ffce188866ff490e470b16f78863071120fdc46a3f18e85e8b28badc23aefb",
+    "rung_counts": {
+      "bpw_2_5": 4094,
+      "bpw_3_0": 3280,
+      "bpw_3_5": 1638,
+      "bpw_4_0": 1228
+    }
+  },
+  "eval_kld_vs_bf16": {
+    "ja_multi": {
+      "rows": 1020,
+      "ref_ppl": 9.1247,
+      "before": { "mean_kld": 0.31180, "median_kld": 0.13028, "p99_kld": 2.22108, "top1": 0.80098, "ppl": 11.3265 },
+      "after":  { "mean_kld": 0.20889, "median_kld": 0.08106, "p99_kld": 1.46657, "top1": 0.84314, "ppl": 10.2860 },
+      "mean_kld_delta_pct": -33.00
+    },
+    "en_eval": {
+      "rows": 765,
+      "ref_ppl": 1.2175,
+      "before": { "mean_kld": 0.03315, "median_kld": 0.000166, "p99_kld": 0.85407, "top1": 0.98170, "ppl": 1.1925 },
+      "after":  { "mean_kld": 0.03793, "median_kld": 0.000159, "p99_kld": 0.85694, "top1": 0.97778, "ppl": 1.2181 },
+      "mean_kld_delta_pct": 14.41
+    },
+    "real_code_16k": {
+      "rows": 1020,
+      "ref_ppl": 1.0070,
+      "before": { "mean_kld": 0.001381, "median_kld": 0.0000141, "max_kld": 0.40353, "top1": 0.99902, "ppl": 1.0071 },
+      "after":  { "mean_kld": 0.001152, "median_kld": 0.0000106, "max_kld": 0.21132, "top1": 0.99706, "ppl": 1.0052 },
+      "mean_kld_delta_pct": -16.60
+    },
+    "overall_3domain_mean_kld": {
+      "before": 0.11544,
+      "after": 0.08266,
+      "delta_pct": -28.40
+    }
+  },
+  "hardware_verification": {
+    "rtx_5070_ti_16gb": {
+      "vram_8k_gib": 14.39,
+      "vram_16k_gib": 14.48,
+      "vram_total_gib": 15.47,
+      "moe_resident_layers": 40,
+      "moe_spilled_layers": 0,
+      "solo_preset_b_nvfp4_iq4nl_tok_s": 143.2,
+      "prefill_16k_nvfp4_tok_s": 1820.7,
+      "same_gpu_0ulp_runs": "3/3"
+    },
+    "rtx_pro_5000_72gb_abba_n3": {
+      "before_uniform_3bpw_med_tok_s": 197.4,
+      "after_16gb_jp_en_code_med_tok_s": 172.3,
+      "delta_pct": -12.71,
+      "reason": "Higher dynamic routed bitrate (~3.65 bpw) on hot experts at identical 11.602 GiB static footprint"
+    },
+    "memcheck_padding_65536_errors": 0,
+    "needle_128k_4depth": "4/4 HIT",
+    "multifeature_10turn_jp_en_code_qa": "PASS (0 mojibake, 0 repetition collapse)",
+    "lean4_theorems": 2292
+  }
+}

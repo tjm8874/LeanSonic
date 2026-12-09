@@ -113,6 +113,24 @@ pub(crate) fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
                     }
                 };
             }
+            "--profile" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or("missing --profile value (e.g. 16gb-jp-en-code)")?;
+                match p.as_str() {
+                    "16gb-jp-en-code" => {
+                        cfg.profile = Some(p.clone());
+                        cfg.target_bpw = 3.0;
+                        cfg.u8_group_scales = true;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown --profile `{other}` (expected 16gb-jp-en-code)"
+                        ));
+                    }
+                }
+            }
             other => return Err(format!("unknown quantize-flist argument `{other}`")),
         }
         i += 1;
@@ -156,11 +174,14 @@ pub(crate) fn cmd_quantize_flist(args: &[String]) -> Result<(), String> {
 pub(crate) fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
     use leansonic_core::flist_quant::FlistCalibData;
     use leansonic_core::inkling2_gpu::Inkling2GpuEngine;
+    use leansonic_core::qwen4_gpu::{is_qwen4_35b_dir, Qwen4GpuEngine};
+    use leansonic_core::qwen_bpe::QwenBpeTokenizer;
     use leansonic_core::tiktoken::TiktokenBpe;
 
     let mut weights: Option<String> = None;
     let mut output: Option<String> = None;
     let mut text_path: Option<String> = None;
+    let mut calib_preset: String = "default".to_string();
     let mut max_tokens: usize = 2048;
 
     let mut i = 0;
@@ -178,6 +199,13 @@ pub(crate) fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
                 i += 1;
                 text_path = args.get(i).cloned();
             }
+            "--calib-preset" => {
+                i += 1;
+                calib_preset = args
+                    .get(i)
+                    .ok_or("missing --calib-preset value (default|jp-en-code)")?
+                    .clone();
+            }
             "--max-tokens" => {
                 i += 1;
                 max_tokens = args
@@ -193,13 +221,42 @@ pub(crate) fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
 
     let weights_dir = weights.ok_or("missing required --weights <model_dir>")?;
     let out_path = output.ok_or("missing required --output <calib.fcal>")?;
-    let tok = TiktokenBpe::from_model_dir(Path::new(&weights_dir)).map_err(|e| e.to_string())?;
+    let is_qwen4 = is_qwen4_35b_dir(Path::new(&weights_dir));
 
-    // Built-in diverse multi-domain calibration corpus (prose, systems code, math, JSON, reasoning)
-    // completely disjoint from WikiText / eval-kld benchmarks.
+    // Built-in diverse multi-domain calibration corpus (permissive original text, disjoint from
+    // evaluation fixtures). `--calib-preset jp-en-code` balances ~33% Japanese, ~33% English STEM,
+    // and ~34% multi-language systems/web code (#622).
     let corpus = if let Some(tp) = text_path {
         std::fs::read_to_string(&tp).map_err(|e| format!("read {tp}: {e}"))?
-    } else {
+    } else if calib_preset.eq_ignore_ascii_case("jp-en-code") {
+        const JP_EN_CODE_SECTIONS: &[&str] = &[
+            // ~33% Japanese (technical docs, explanations, JSON/tool calls, dialogue)
+            "量子化推論エンジンにおける混合ビット配分では、各層のヘッセ行列トレースとルーティング活性頻度に基づき、重要なエキスパートへ4.0 bpw、低頻度エキスパートへ2.5 bpwを割り当てることで、16 GB VRAM内に40層すべてをゼロスピルで常駐させつつ出力分布のKLダイバージェンスを最小化できる。\n\n",
+            "GPUメモリアーキテクチャでは、グローバルメモリ帯域とオンチップ共有メモリ（SRAM）のトレードオフを厳密に制御する必要がある。特にBlackwell世代では共有メモリ確保量が64 KiBを超えるとL1データキャッシュ容量が急減するため、タイル設計の段階で境界条件を形式検証しておくことが重要である。\n\n",
+            "ユーザー: サーバーのレスポンス遅延が急増したときの切り分け手順を簡潔に教えてください。\nアシスタント: まず負荷平均・CPU使用率・メモリ不足（OOMやスワップ発生）を確認し、次にディスクI/O待ちとネットワーク再送率を計測します。最後にアプリケーション側のプロファイラでボトルネック関数とロック競合を特定してください。\n\n",
+            "{\"tool\":\"search_metrics\",\"arguments\":{\"service\":\"inference-gateway\",\"window\":\"15m\",\"percentiles\":[50,95,99],\"region\":\"ap-northeast-1\",\"note\":\"日本語クエリおよび構造化ツール呼び出しの検証\"}}\n\n",
+            // ~33% English (STEM, reasoning, systems documentation)
+            "In numerical linear algebra, the Cholesky decomposition factors a Hermitian positive-definite matrix H into the product of a lower triangular matrix L and its conjugate transpose. Adding a small positive Tikhonov damping term lambda times the identity matrix ensures strict positive definiteness even when the empirical sample covariance is rank-deficient.\n\n",
+            "The Fast Walsh-Hadamard Transform applies a recursive butterfly of additions and subtractions over power-of-two blocks. Because the normalized Hadamard matrix is orthogonal and symmetric, rotating weight vectors spreads isolated coordinate outliers uniformly across all channels before scalar or trellis quantization.\n\n",
+            "Consider a continuous function f on a closed interval [a, b] that is differentiable on (a, b). By the Mean Value Theorem, there exists c in (a, b) such that f'(c) = (f(b) - f(a)) / (b - a). Extending this to multivariate convex optimization yields gradient descent convergence bounds under Lipschitz smoothness.\n\n",
+            "Modern GPU memory hierarchies separate high-bandwidth DRAM from on-chip SRAM shared memory and register files. Achieving peak throughput requires coalesced 128-byte cache-line loads, bank-conflict-free shared memory layouts, and overlapping asynchronous memory transfers with tensor core matrix multiply-accumulate instructions.\n\n",
+            // ~34% Code (Rust, Python, CUDA C++, TypeScript, SQL/JSON)
+            "fn binary_search<T: Ord>(slice: &[T], target: &T) -> Result<usize, usize> {\n    let (mut lo, mut hi) = (0usize, slice.len());\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2;\n        match slice[mid].cmp(target) {\n            std::cmp::Ordering::Equal => return Ok(mid),\n            std::cmp::Ordering::Less => lo = mid + 1,\n            std::cmp::Ordering::Greater => hi = mid,\n        }\n    }\n    Err(lo)\n}\n\n",
+            "def weighted_quant_error(weights: list[float], scales: list[float], hessian_diag: list[float]) -> float:\n    err = 0.0\n    for w, s, h in zip(weights, scales, hessian_diag):\n        q = round(w / s) * s if s > 0.0 else 0.0\n        diff = w - q\n        err += h * diff * diff\n    return err\n\n",
+            "__device__ __forceinline__ float warp_reduce_sum(float val) {\n    for (int offset = 16; offset > 0; offset >>= 1) {\n        val += __shfl_xor_sync(0xffffffffu, val, offset);\n    }\n    return val;\n}\n\n",
+            "export interface BatchStats { readonly slots: number; readonly tokensPerSec: number; readonly zeroUlp: boolean; }\nexport function summarize(items: readonly BatchStats[]): number {\n  return items.reduce((acc, x) => acc + (x.zeroUlp ? x.tokensPerSec : 0), 0) / Math.max(1, items.length);\n}\n\n",
+        ];
+        let mut s = String::new();
+        let mut iter = 0usize;
+        while s.len() < max_tokens * 8 {
+            for (idx, sec) in JP_EN_CODE_SECTIONS.iter().enumerate() {
+                s.push_str(&format!("[Seq {} #{}] ", iter, idx));
+                s.push_str(sec);
+            }
+            iter += 1;
+        }
+        s
+    } else if calib_preset.eq_ignore_ascii_case("default") {
         const BUILTIN_CALIB_SECTIONS: &[&str] = &[
             "In numerical linear algebra, the Cholesky decomposition factors a Hermitian positive-definite matrix H into the product of a lower triangular matrix L and its conjugate transpose. Adding a small positive Tikhonov damping term lambda times the identity matrix ensures strict positive definiteness even when the empirical sample covariance is rank-deficient.\n\n",
             "fn binary_search<T: Ord>(slice: &[T], target: &T) -> Result<usize, usize> {\n    let (mut lo, mut hi) = (0usize, slice.len());\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2;\n        match slice[mid].cmp(target) {\n            std::cmp::Ordering::Equal => return Ok(mid),\n            std::cmp::Ordering::Less => lo = mid + 1,\n            std::cmp::Ordering::Greater => hi = mid,\n        }\n    }\n    Err(lo)\n}\n\n",
@@ -218,9 +275,21 @@ pub(crate) fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
             }
         }
         s
+    } else {
+        return Err(format!(
+            "unknown --calib-preset `{calib_preset}` (expected default or jp-en-code)"
+        ));
     };
 
-    let mut ids = tok.encode_ordinary(&corpus);
+    let mut ids: Vec<u32> = if is_qwen4 {
+        let tok = QwenBpeTokenizer::load_from_file(Path::new(&weights_dir).join("tokenizer.json"))
+            .map_err(|e| e.to_string())?;
+        tok.encode(&corpus)
+    } else {
+        let tok =
+            TiktokenBpe::from_model_dir(Path::new(&weights_dir)).map_err(|e| e.to_string())?;
+        tok.encode_ordinary(&corpus)
+    };
     if ids.len() > max_tokens {
         ids.truncate(max_tokens);
     }
@@ -233,37 +302,51 @@ pub(crate) fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
 
     let chunk_size = 512usize;
     let t0 = std::time::Instant::now();
-    let mut engine = Inkling2GpuEngine::load_from_dir_with_spec(
-        Path::new(&weights_dir),
-        chunk_size + 16,
-        false,
-        0,
-    )?;
-    *engine.moe_calib_capture.borrow_mut() = Some(FlistCalibData::new(24, 128, 2304, 8));
-
     let mut processed = 0usize;
-    for chunk in ids.chunks(chunk_size) {
-        if chunk.len() < 16 {
-            break;
+    let calib = if is_qwen4 {
+        let mut engine = Qwen4GpuEngine::load_from_dir(Path::new(&weights_dir), chunk_size + 16)?;
+        *engine.moe_calib_capture.borrow_mut() = Some(FlistCalibData::new(40, 256, 2048, 8));
+        for chunk in ids.chunks(chunk_size) {
+            if chunk.len() < 16 {
+                break;
+            }
+            engine.reset()?;
+            let _ = engine.forward_prefill(chunk, false)?;
+            processed += chunk.len();
         }
-        engine.reset()?;
-        let _ = engine.prefill_tokens(chunk)?;
-        processed += chunk.len();
-    }
-
-    let calib = engine
-        .moe_calib_capture
-        .borrow_mut()
-        .take()
-        .ok_or("calibration capture missing")?;
+        engine
+            .moe_calib_capture
+            .into_inner()
+            .ok_or("calibration capture missing")?
+    } else {
+        let mut engine = Inkling2GpuEngine::load_from_dir_with_spec(
+            Path::new(&weights_dir),
+            chunk_size + 16,
+            false,
+            0,
+        )?;
+        *engine.moe_calib_capture.borrow_mut() = Some(FlistCalibData::new(24, 128, 2304, 8));
+        for chunk in ids.chunks(chunk_size) {
+            if chunk.len() < 16 {
+                break;
+            }
+            engine.reset()?;
+            let _ = engine.prefill_tokens(chunk)?;
+            processed += chunk.len();
+        }
+        engine
+            .moe_calib_capture
+            .into_inner()
+            .ok_or("calibration capture missing")?
+    };
     calib.write_to_file(Path::new(&out_path))?;
     let elapsed = t0.elapsed().as_secs_f64();
     let file_mb = std::fs::metadata(&out_path)
         .map(|m| m.len() as f64 / (1024.0 * 1024.0))
         .unwrap_or(0.0);
     println!(
-        "{{\"calib_file\":\"{}\",\"tokens\":{},\"layers\":{},\"size_mib\":{:.2},\"elapsed_s\":{:.2}}}",
-        out_path, processed, calib.n_layers, file_mb, elapsed
+        "{{\"calib_file\":\"{}\",\"preset\":\"{}\",\"tokens\":{},\"layers\":{},\"size_mib\":{:.2},\"elapsed_s\":{:.2}}}",
+        out_path, calib_preset, processed, calib.n_layers, file_mb, elapsed
     );
     Ok(())
 }
