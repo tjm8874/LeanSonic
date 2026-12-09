@@ -2,7 +2,7 @@
 //!
 //! Binds NVIDIA Driver API symbols at runtime via POSIX `dlopen`/`dlsym` so `LeanSonic`
 //! compiles with zero third-party crates on macOS/CPU CI and drives `sm_120` Blackwell GPUs
-//! natively on Linux (`cuda01` RTX PRO 4500 & `cuda02` RTX 5070 Ti), including CUDA Graphs
+//! natively on Linux Blackwell GPUs (e.g. RTX PRO 5000 / PRO 4500 / RTX 5070 Ti), including CUDA Graphs
 //! and Pinned Device-Mapped Host RAM (`cuMemHostAlloc`) for Spilled Mode.
 
 #![allow(non_camel_case_types, non_snake_case)]
@@ -40,6 +40,32 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
 pub const CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR: c_int = 82;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
+/// CUDA Driver API `CUlimit::CU_LIMIT_STACK_SIZE` (`0x00`, per-thread ABI call stack size).
+pub const CU_LIMIT_STACK_SIZE: c_int = 0x00;
+/// Default per-thread CUDA ABI stack limit (`256 B`, safe because all LeanSonic kernels enforce
+/// `LOCAL: 0` / `STACK: 0` and zero dynamic recursion; #655).
+pub const DEFAULT_CUDA_STACK_BYTES: usize = 256;
+/// Hard safety floor for `CU_LIMIT_STACK_SIZE` (`128 B`; non-zero values `< 128` clamp up).
+pub const MIN_SAFE_CUDA_STACK_BYTES: usize = 128;
+
+/// Parse `LEANSONIC_CUDA_STACK_BYTES` (`None`/empty -> `Some(256)`, `"0"`/`"off"`/`"false"` ->
+/// `None` [keep driver default 1024 B], `1..128` -> clamped to `Some(128)`, `>= 128` -> `Some(n)`).
+pub fn parse_cuda_stack_limit_bytes(raw: Option<&str>) -> Option<usize> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_CUDA_STACK_BYTES);
+    };
+    if s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+    {
+        return None;
+    }
+    match s.parse::<usize>() {
+        Ok(0) => None,
+        Ok(n) => Some(n.max(MIN_SAFE_CUDA_STACK_BYTES)),
+        Err(_) => Some(DEFAULT_CUDA_STACK_BYTES),
+    }
+}
 
 /// Minor compute capability of the active Blackwell device (`0` for `sm_120a`, `1` for `sm_121a`).
 static ACTIVE_BLACKWELL_MINOR: AtomicI32 = AtomicI32::new(0);
@@ -249,6 +275,8 @@ pub struct CudaApi {
     pub cuGraphLaunch: unsafe extern "C" fn(CUgraphExec, CUstream) -> CUresult,
     pub cuGraphExecDestroy: unsafe extern "C" fn(CUgraphExec) -> CUresult,
     pub cuGraphDestroy: unsafe extern "C" fn(CUgraph) -> CUresult,
+    pub cuCtxSetLimit: Option<unsafe extern "C" fn(c_int, usize) -> CUresult>,
+    pub cuCtxGetLimit: Option<unsafe extern "C" fn(*mut usize, c_int) -> CUresult>,
 }
 
 unsafe impl Send for CudaApi {}
@@ -329,6 +357,8 @@ impl CudaContextHandle {
                 cuGraphLaunch: load_sym(lib, "cuGraphLaunch")?,
                 cuGraphExecDestroy: load_sym(lib, "cuGraphExecDestroy")?,
                 cuGraphDestroy: load_sym(lib, "cuGraphDestroy")?,
+                cuCtxSetLimit: load_sym(lib, "cuCtxSetLimit").ok(),
+                cuCtxGetLimit: load_sym(lib, "cuCtxGetLimit").ok(),
             })
         };
 
@@ -388,6 +418,37 @@ impl CudaContextHandle {
 
             let mut ctx: CUcontext = core::ptr::null_mut();
             check_cu((api.cuCtxCreate_v2)(&mut ctx, 0, dev), "cuCtxCreate_v2")?;
+            // Issue #655 Track 1: Reclaim +100–220 MiB of driver-reserved per-thread ABI stack
+            // VRAM BEFORE stream creation, KV sizing, or CUDA Graph capture. All LeanSonic
+            // kernels enforce `LOCAL: 0` / `STACK: 0` (0-ULP invariant).
+            let stack_env = std::env::var("LEANSONIC_CUDA_STACK_BYTES").ok();
+            if let (Some(target_bytes), Some(set_limit)) = (
+                parse_cuda_stack_limit_bytes(stack_env.as_deref()),
+                api.cuCtxSetLimit,
+            ) {
+                let mut free_before = 0usize;
+                let mut total_before = 0usize;
+                let _ = (api.cuMemGetInfo_v2)(&mut free_before, &mut total_before);
+                let mut prev_limit = 0usize;
+                if let Some(get_limit) = api.cuCtxGetLimit {
+                    let _ = get_limit(&mut prev_limit, CU_LIMIT_STACK_SIZE);
+                }
+                if set_limit(CU_LIMIT_STACK_SIZE, target_bytes) == CUDA_SUCCESS {
+                    let mut free_after = 0usize;
+                    let mut total_after = 0usize;
+                    let _ = (api.cuMemGetInfo_v2)(&mut free_after, &mut total_after);
+                    let mut actual_limit = target_bytes;
+                    if let Some(get_limit) = api.cuCtxGetLimit {
+                        let _ = get_limit(&mut actual_limit, CU_LIMIT_STACK_SIZE);
+                    }
+                    let delta_mib =
+                        free_after.saturating_sub(free_before) as f64 / (1024.0 * 1024.0);
+                    eprintln!(
+                        "[leansonic] CU_LIMIT_STACK_SIZE: {}B -> {}B (free VRAM +{:.1} MiB)",
+                        prev_limit, actual_limit, delta_mib
+                    );
+                }
+            }
             let mut handle = Self {
                 api,
                 device: dev,
@@ -437,6 +498,14 @@ impl CudaContextHandle {
             )?;
         }
         Ok((free, total))
+    }
+
+    /// Query the active `CU_LIMIT_STACK_SIZE` (bytes/thread) for this CUDA context (#655).
+    pub fn stack_limit_bytes(&self) -> Option<usize> {
+        let get_limit = self.api.cuCtxGetLimit?;
+        let mut val = 0usize;
+        let rc = unsafe { get_limit(&mut val, CU_LIMIT_STACK_SIZE) };
+        (rc == CUDA_SUCCESS).then_some(val)
     }
 
     pub fn sync_compute(&self) -> Result<(), String> {
@@ -1378,5 +1447,22 @@ mod context_tests {
         assert_eq!(core::mem::offset_of!(CUlaunchConfig, hStream), 32);
         assert_eq!(core::mem::offset_of!(CUlaunchConfig, attrs), 40);
         assert_eq!(core::mem::offset_of!(CUlaunchConfig, numAttrs), 48);
+    }
+
+    #[test]
+    fn cuda_stack_limit_parser_enforces_guard_floor_and_skip_values() {
+        assert_eq!(parse_cuda_stack_limit_bytes(None), Some(256));
+        assert_eq!(parse_cuda_stack_limit_bytes(Some("")), Some(256));
+        assert_eq!(parse_cuda_stack_limit_bytes(Some("0")), None);
+        assert_eq!(parse_cuda_stack_limit_bytes(Some("off")), None);
+        assert_eq!(parse_cuda_stack_limit_bytes(Some("false")), None);
+        assert_eq!(parse_cuda_stack_limit_bytes(Some("64")), Some(128));
+        assert_eq!(parse_cuda_stack_limit_bytes(Some("128")), Some(128));
+        assert_eq!(parse_cuda_stack_limit_bytes(Some("256")), Some(256));
+        assert_eq!(parse_cuda_stack_limit_bytes(Some("1024")), Some(1024));
+        assert_eq!(
+            parse_cuda_stack_limit_bytes(Some("not-a-number")),
+            Some(256)
+        );
     }
 }

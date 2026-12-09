@@ -1633,6 +1633,18 @@ impl Inkling2GpuEngine {
             eng.expert_weights.push(pair);
             st.discard_resident_pages();
         }
+        // Issue #655 Track 2: All tensors are now copied to VRAM or PinnedHostBuf; evict OS page
+        // cache (`POSIX_FADV_DONTNEED`) for the mapped checkpoint before dropping `st`.
+        let t_evict = std::time::Instant::now();
+        let (evicted_bytes, evict_syscalls) = st.evict_vram_resident_pages(|_| false);
+        if evicted_bytes > 0 {
+            eprintln!(
+                "[Inkling2GpuEngine] Evicted {:.2} GiB VRAM-weight OS page cache ({} syscalls, {:.2} ms)",
+                evicted_bytes as f64 / (1u64 << 30) as f64,
+                evict_syscalls,
+                t_evict.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
 
         drop(device_codebooks);
         if eng.cert_head.is_none() {
