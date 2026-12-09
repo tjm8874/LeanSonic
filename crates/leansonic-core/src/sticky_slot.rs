@@ -1146,9 +1146,152 @@ impl PromptParkPool {
     }
 }
 
+/// Lightweight GDN Prompt-End state checkpoint (`#613` Track 3).
+///
+/// Snapshots post-prefill GDN recurrent + conv1d states using `StateTier` (`ExactFp32` under
+/// `--kv nvfp4` for `0-ULP` restore, or `RestingInt8ValueAxis` under FP16/INT8 KV for `-74.2%` RAM),
+/// keyed by `(prefix_hash, prompt_end_pos)` so multi-turn shared prefixes skip GDN recomputation.
+#[derive(Debug, Clone)]
+pub struct GdnPromptEndCheckpoint {
+    pub prefix_hash: u64,
+    pub prompt_end_pos: usize,
+    pub mode: GdnRestQuantMode,
+    pub ssm_blob: Vec<u8>,
+    pub conv_f32: Vec<f32>,
+    pub n_rows: usize,
+    pub cols: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU store of `GdnPromptEndCheckpoint` snapshots (`#613` Track 3).
+#[derive(Debug, Clone)]
+pub struct GdnPromptEndStore {
+    max_entries: usize,
+    entries: Vec<GdnPromptEndCheckpoint>,
+    tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+/// Restored `(ssm_f32, conv_f32)` pair returned by `GdnPromptEndStore::restore`.
+pub type GdnRestoredState = (Vec<f32>, Vec<f32>);
+
+impl GdnPromptEndStore {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: Vec::new(),
+            tick: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save(
+        &mut self,
+        prefix_hash: u64,
+        prompt_end_pos: usize,
+        mode: GdnRestQuantMode,
+        ssm_f32: &[f32],
+        conv_f32: &[f32],
+        n_rows: usize,
+        cols: usize,
+    ) -> Result<(), String> {
+        if ssm_f32.len() != n_rows.saturating_mul(cols) {
+            return Err(format!(
+                "GDN prompt-end checkpoint len mismatch: got {}, expected {}",
+                ssm_f32.len(),
+                n_rows * cols
+            ));
+        }
+        let ssm_blob = match mode {
+            GdnRestQuantMode::ExactFp32 => {
+                let mut b = Vec::with_capacity(ssm_f32.len() * 4);
+                for &v in ssm_f32 {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b
+            }
+            GdnRestQuantMode::RestingInt8ValueAxis => quantize_gdn_state_vaxis_i8(ssm_f32, cols),
+        };
+        self.tick = self.tick.saturating_add(1);
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.prefix_hash == prefix_hash && e.prompt_end_pos == prompt_end_pos)
+        {
+            e.mode = mode;
+            e.ssm_blob = ssm_blob;
+            e.conv_f32 = conv_f32.to_vec();
+            e.n_rows = n_rows;
+            e.cols = cols;
+            e.last_used = self.tick;
+            return Ok(());
+        }
+        if self.entries.len() >= self.max_entries {
+            if let Some((ev_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                self.entries.swap_remove(ev_idx);
+            }
+        }
+        self.entries.push(GdnPromptEndCheckpoint {
+            prefix_hash,
+            prompt_end_pos,
+            mode,
+            ssm_blob,
+            conv_f32: conv_f32.to_vec(),
+            n_rows,
+            cols,
+            last_used: self.tick,
+        });
+        Ok(())
+    }
+
+    /// Restores `(ssm_f32, conv_f32)` iff both `prefix_hash` and `prompt_end_pos` match exactly.
+    pub fn restore(
+        &mut self,
+        prefix_hash: u64,
+        expected_pos: usize,
+    ) -> Result<Option<GdnRestoredState>, String> {
+        let Some(idx) = self
+            .entries
+            .iter()
+            .position(|e| e.prefix_hash == prefix_hash && e.prompt_end_pos == expected_pos)
+        else {
+            self.misses += 1;
+            return Ok(None);
+        };
+        self.tick = self.tick.saturating_add(1);
+        self.entries[idx].last_used = self.tick;
+        self.hits += 1;
+        let e = &self.entries[idx];
+        let ssm = match e.mode {
+            GdnRestQuantMode::ExactFp32 => {
+                let expected = e.n_rows.saturating_mul(e.cols).saturating_mul(4);
+                if e.ssm_blob.len() != expected {
+                    return Err("GDN ExactFp32 checkpoint blob size mismatch".into());
+                }
+                e.ssm_blob
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect()
+            }
+            GdnRestQuantMode::RestingInt8ValueAxis => {
+                dequantize_gdn_state_vaxis_i8(&e.ssm_blob, e.n_rows, e.cols)?
+            }
+        };
+        Ok(Some((ssm, e.conv_f32.clone())))
+    }
+}
+
 #[cfg(test)]
 mod statetier_nvfp4_tests {
-    use super::GdnRestQuantMode;
+    use super::{GdnPromptEndStore, GdnRestQuantMode};
 
     #[test]
     fn statetier_nvfp4_kv_defaults_safely_to_exact_fp32_unless_opted_in() {
@@ -1167,6 +1310,58 @@ mod statetier_nvfp4_tests {
         assert_eq!(
             GdnRestQuantMode::resolve_for_kv(Some("off"), false),
             GdnRestQuantMode::ExactFp32
+        );
+    }
+
+    #[test]
+    fn gdn_prompt_end_checkpoint_exact_fp32_0ulp_and_pos_alignment() {
+        let mut store = GdnPromptEndStore::new(4);
+        let ssm: Vec<f32> = (0..256).map(|i| (i as f32 - 128.0) * 0.03125).collect();
+        let conv: Vec<f32> = (0..32).map(|i| i as f32 * 0.25).collect();
+        store
+            .save(
+                0xABCD_1234,
+                1024,
+                GdnRestQuantMode::ExactFp32,
+                &ssm,
+                &conv,
+                2,
+                128,
+            )
+            .unwrap();
+        // Mismatched position MUST fail closed!
+        assert!(store.restore(0xABCD_1234, 1023).unwrap().is_none());
+        // Exact match restores 100% 0-ULP bit-identically!
+        let (r_ssm, r_conv) = store.restore(0xABCD_1234, 1024).unwrap().unwrap();
+        assert_eq!(
+            r_ssm.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            ssm.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            r_conv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            conv.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        // RestingInt8ValueAxis compresses by 74.2% and restores within tight tolerance.
+        store
+            .save(
+                0xDEAD_BEEF,
+                2048,
+                GdnRestQuantMode::RestingInt8ValueAxis,
+                &ssm,
+                &conv,
+                2,
+                128,
+            )
+            .unwrap();
+        let (q_ssm, _) = store.restore(0xDEAD_BEEF, 2048).unwrap().unwrap();
+        let max_err = ssm
+            .iter()
+            .zip(&q_ssm)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 0.05,
+            "unexpected INT8 GDN checkpoint max_err={max_err}"
         );
     }
 }

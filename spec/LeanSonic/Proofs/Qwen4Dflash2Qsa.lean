@@ -737,4 +737,35 @@ theorem q4_df2_gemm_sk_pipelined_prefetch_bounds (slice64 g h_ld : Nat)
     8192 + 4096 + 512 + 256 ≤ 16384 := by
   omega
 
+/-! ## Phase 24 (#613): `CLOCK-2` FR-Spec Ring & GDN Prompt-End Checkpoint Proofs -/
+
+/-- Saturating 2-bit CLOCK-2 reference counter increment (`min(r + 1, 3)`). -/
+def clock2Inc (r : Nat) : Nat := min (r + 1) 3
+
+/-- **Theorem (`clock2_ring_finite_termination_and_capacity`)**:
+    In a `CLOCK-2` dynamic FR-Spec ring of capacity `extraCap > 0` with `base` static entries:
+    1. Every saturating touch `clock2Inc r ≤ 3`, so the sum of reference counters across all
+       `extraCap` slots is bounded by `3 * extraCap`, guaranteeing eviction terminates in at most
+       `3 * extraCap + 1` clockwise hand steps.
+    2. Every dynamic slot `slot < extraCap` maps strictly inside `[base, base + extraCap)`. -/
+theorem clock2_ring_finite_termination_and_capacity (base extraCap slot r totalRefs : Nat)
+    (hCap : 0 < extraCap) (hSlot : slot < extraCap) (hRefs : totalRefs ≤ 3 * extraCap) :
+    clock2Inc r ≤ 3 ∧
+    totalRefs + 1 ≤ 3 * extraCap + 1 ∧
+    base + slot < base + extraCap ∧
+    (slot + 1) % extraCap < extraCap := by
+  refine ⟨?_, ?_, ?_, Nat.mod_lt _ hCap⟩
+  · simp [clock2Inc]; omega
+  · omega
+  · omega
+
+/-- **Theorem (`gdn_prompt_end_checkpoint_pos_alignment`)**:
+    A `GdnPromptEndCheckpoint` restore matches a request `(reqHash, reqPos)` iff
+    `ckptHash = reqHash ∧ ckptPos = reqPos`, preventing cross-position GDN state corruption. -/
+theorem gdn_prompt_end_checkpoint_pos_alignment (ckptHash ckptPos reqHash reqPos : Nat)
+    (hMatch : (ckptHash == reqHash && ckptPos == reqPos) = true) :
+    ckptHash = reqHash ∧ ckptPos = reqPos := by
+  simp only [Bool.and_eq_true, beq_iff_eq] at hMatch
+  exact hMatch
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

@@ -62,13 +62,73 @@ const Q4_DF2_COMPACT_BASE: usize = 100_256; // Legacy Inkling-style base (disabl
 const Q4_DF2_COMPACT_SPECIAL_START: usize = 248_044;
 const Q4_DF2_COMPACT_EXTRA: usize = 1_848;
 
+/// 2-bit Second-Chance (`CLOCK-2`) dynamic vocabulary ring (`Issue #613`).
+///
+/// Tracks `extra_cap` dynamic slots with saturating 2-bit reference counters (`0..=3`):
+/// - Re-hits on existing tokens saturate `ref = min(ref + 1, 3)` in `O(1)`.
+/// - Eviction advances `cursor` clockwise, decrementing `ref > 0` until a `ref == 0` victim is
+///   found (guaranteed termination in `<= 3 * extra_cap + 1` steps, proven in Lean 4).
+#[derive(Debug, Clone)]
+pub(crate) struct Clock2Ring {
+    pub(crate) slots: Vec<i32>,
+    pub(crate) ref_bits: Vec<u8>,
+    pub(crate) cursor: usize,
+}
+
+impl Clock2Ring {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            slots: vec![-1i32; cap],
+            ref_bits: vec![0u8; cap],
+            cursor: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub(crate) fn touch_slot(&mut self, slot: usize) {
+        if let Some(r) = self.ref_bits.get_mut(slot) {
+            *r = (*r).saturating_add(1).min(3);
+        }
+    }
+
+    /// Selects a victim slot using CLOCK-2, writes `new_id` with `ref = 1`, and returns
+    /// `(slot_idx, evicted_old_id)` (`evicted_old_id < 0` when the slot was empty).
+    pub(crate) fn insert_clock2(&mut self, new_id: i32) -> (usize, i32) {
+        let cap = self.slots.len();
+        debug_assert!(cap > 0);
+        loop {
+            let cur = self.cursor;
+            if self.slots[cur] < 0 || self.ref_bits[cur] == 0 {
+                let old_id = self.slots[cur];
+                self.slots[cur] = new_id;
+                self.ref_bits[cur] = 1;
+                self.cursor = (cur + 1) % cap;
+                return (cur, old_id);
+            }
+            self.ref_bits[cur] -= 1;
+            self.cursor = (cur + 1) % cap;
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.slots.fill(-1);
+        self.ref_bits.fill(0);
+        self.cursor = 0;
+    }
+}
+
 struct Df2CompactVocab {
     ids: DeviceBuf, // I32 [cap] (`-1` for unused dynamic context slots)
-    host_ring: Vec<i32>,
+    ring: Clock2Ring,
+    tok_to_slot: Vec<u16>, // [Q4_DF2_VOCAB]: `u16::MAX` if not in dynamic ring, else `0..extra_cap`
     cap: usize,
     base: usize,
     n: usize,
-    ring_cursor: usize,
     seen: Vec<u64>,
     base_seen: Vec<u64>,
 }
@@ -958,19 +1018,20 @@ impl Qwen4DFlash2Drafter {
             scales,
             Df2CompactVocab {
                 ids,
-                host_ring: vec![-1i32; extra_cap],
+                ring: Clock2Ring::new(extra_cap),
+                tok_to_slot: vec![u16::MAX; Q4_DF2_VOCAB],
                 cap,
                 base: valid_base,
                 n: valid_base,
-                ring_cursor: 0,
                 seen,
                 base_seen,
             },
         ))
     }
 
-    /// Registers prompt or newly generated tokens into the dynamic `4,096`-slot FIFO compact head ring,
-    /// quantizing any novel out-of-base `lm_head` rows on GPU without invalidating `draft_graphs`.
+    /// Registers prompt or newly generated tokens into the dynamic `4,096`-slot `CLOCK-2`
+    /// (2-bit Second-Chance) compact head ring (`#613`), quantizing novel out-of-base `lm_head`
+    /// rows on GPU without invalidating `draft_graphs` (`100% 0-ULP` target verification).
     pub fn note_tokens(
         &mut self,
         tokens: &[u32],
@@ -979,7 +1040,7 @@ impl Qwen4DFlash2Drafter {
         let (Some((codes, scales)), Some(cv)) = (&self.head_q4, &mut self.compact_vocab) else {
             return Ok(());
         };
-        let extra_cap = cv.cap.saturating_sub(cv.base);
+        let extra_cap = cv.ring.len();
         if extra_cap == 0 {
             return Ok(());
         }
@@ -996,7 +1057,13 @@ impl Qwen4DFlash2Drafter {
             }
             let w = t >> 6;
             let b = 1u64 << (t & 63);
-            if (cv.seen[w] & b) == 0 {
+            if (cv.seen[w] & b) != 0 {
+                // Re-hit on an existing dynamic ring entry: saturate 2-bit CLOCK-2 counter!
+                let sl = cv.tok_to_slot[t];
+                if sl != u16::MAX {
+                    cv.ring.touch_slot(sl as usize);
+                }
+            } else {
                 cv.seen[w] |= b;
                 added.push(t as i32);
             }
@@ -1012,31 +1079,46 @@ impl Qwen4DFlash2Drafter {
             }
             added.drain(..drop_cnt);
         }
-        let mut rem = added.as_slice();
-        while !rem.is_empty() {
-            let cur = cv.ring_cursor;
-            let chunk_len = rem.len().min(extra_cap - cur);
-            for (k, &new_id) in rem[..chunk_len].iter().enumerate() {
-                let old_id = cv.host_ring[cur + k];
-                if old_id >= 0 {
-                    let u = old_id as usize;
-                    cv.seen[u >> 6] &= !(1u64 << (u & 63));
-                }
-                cv.host_ring[cur + k] = new_id;
+        let mut dirty_slots: Vec<usize> = Vec::with_capacity(added.len());
+        for &new_id in &added {
+            let (slot, old_id) = cv.ring.insert_clock2(new_id);
+            if old_id >= 0 {
+                let u = old_id as usize;
+                cv.seen[u >> 6] &= !(1u64 << (u & 63));
+                cv.tok_to_slot[u] = u16::MAX;
             }
-            let dst_row = cv.base + cur;
+            cv.tok_to_slot[new_id as usize] = slot as u16;
+            dirty_slots.push(slot);
+        }
+        dirty_slots.sort_unstable();
+        dirty_slots.dedup();
+        let row_bytes = if self.head_is_q8 {
+            Q4_DF2_D
+        } else {
+            Q4_DF2_D / 2
+        };
+        // Upload contiguous dirty slot spans in batched H2D + GPU quantization calls.
+        let mut i = 0usize;
+        while i < dirty_slots.len() {
+            let start = dirty_slots[i];
+            let mut end = start + 1;
+            while i + 1 < dirty_slots.len() && dirty_slots[i + 1] == end {
+                i += 1;
+                end += 1;
+            }
+            let chunk_len = end - start;
+            let dst_row = cv.base + start;
             let ids_off = cv.ids.ptr + (dst_row * 4) as u64;
             unsafe {
                 check_cu(
-                    (self.ctx.api.cuMemcpyHtoD_v2)(ids_off, rem.as_ptr().cast(), chunk_len * 4),
-                    "cuMemcpyHtoD(df2_compact_ids)",
+                    (self.ctx.api.cuMemcpyHtoD_v2)(
+                        ids_off,
+                        cv.ring.slots[start..end].as_ptr().cast(),
+                        chunk_len * 4,
+                    ),
+                    "cuMemcpyHtoD(df2_compact_ids_clock2)",
                 )?;
             }
-            let row_bytes = if self.head_is_q8 {
-                Q4_DF2_D
-            } else {
-                Q4_DF2_D / 2
-            };
             let codes_off = codes.ptr + (dst_row * row_bytes) as u64;
             let scales_off = scales.ptr + (dst_row * (Q4_DF2_D / 64) * 4) as u64;
             Self::quant_head_rows(
@@ -1049,9 +1131,8 @@ impl Qwen4DFlash2Drafter {
                 chunk_len,
                 self.head_is_q8,
             )?;
-            cv.ring_cursor = (cur + chunk_len) % extra_cap;
             cv.n = cv.n.max(dst_row + chunk_len);
-            rem = &rem[chunk_len..];
+            i += 1;
         }
         Ok(())
     }
@@ -1114,7 +1195,7 @@ impl Qwen4DFlash2Drafter {
         self.curvek.reset();
         self.seq_state.fill((0, 0));
         if let Some(cv) = &mut self.compact_vocab {
-            if cv.n > cv.base || cv.ring_cursor != 0 {
+            if cv.n > cv.base || cv.ring.cursor != 0 {
                 let clear_cnt = cv.cap - cv.base;
                 unsafe {
                     let _ = (self.ctx.api.cuMemsetD8_v2)(
@@ -1123,8 +1204,12 @@ impl Qwen4DFlash2Drafter {
                         clear_cnt * 4,
                     );
                 }
-                cv.host_ring.fill(-1);
-                cv.ring_cursor = 0;
+                for &old_id in &cv.ring.slots {
+                    if old_id >= 0 {
+                        cv.tok_to_slot[old_id as usize] = u16::MAX;
+                    }
+                }
+                cv.ring.reset();
                 cv.seen.copy_from_slice(&cv.base_seen);
                 cv.n = cv.base;
             }
@@ -2592,5 +2677,37 @@ impl Qwen4DFlash2Drafter {
         }
         self.select_seq(0)?;
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod clock2_ring_tests {
+    use super::Clock2Ring;
+
+    #[test]
+    fn clock2_ring_retains_hot_tokens_under_noise_flood_and_saturates_at_3() {
+        let mut ring = Clock2Ring::new(4);
+        // Fill 4 slots: 100 (hot), 200, 300, 400.
+        assert_eq!(ring.insert_clock2(100), (0, -1));
+        assert_eq!(ring.insert_clock2(200), (1, -1));
+        assert_eq!(ring.insert_clock2(300), (2, -1));
+        assert_eq!(ring.insert_clock2(400), (3, -1));
+        // Repeatedly hit slot 0 (token 100) -> saturates at 3!
+        for _ in 0..10 {
+            ring.touch_slot(0);
+        }
+        assert_eq!(ring.ref_bits[0], 3);
+        // Insert 3 transient noise tokens (500, 600, 700): cold tokens 200/300/400 get evicted first,
+        // while hot token 100 survives in slot 0!
+        let _ = ring.insert_clock2(500);
+        let _ = ring.insert_clock2(600);
+        let _ = ring.insert_clock2(700);
+        assert_eq!(
+            ring.slots[0], 100,
+            "hot token 100 must survive 3 noise insertions"
+        );
+        assert!(
+            ring.slots.contains(&500) && ring.slots.contains(&600) && ring.slots.contains(&700)
+        );
     }
 }

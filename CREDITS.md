@@ -118,6 +118,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     immediately following `</think>` (e.g. `` </think>```python ``, `</think>"answer"`,
     chunk-split tags) never drop content or produce empty responses; zero external code copied.
 
+## Quasar
+
+- **Project:** Quasar
+- **URL:** https://github.com/Lesilva/quasar
+- **License:** Apache-2.0 License
+- **Ideas we learned from:**
+  - `CLOCK-2` (2-bit Second-Chance) dynamic FR-Spec vocabulary ring replacement, `Qwen3.8-Flash-Next`
+    `chunk = 4096` prefill evaluation, and GDN Prompt-End state checkpointing (`v0.19.10` /
+    `314b87b2`, Apache-2.0 License — Issue `#613`): clean-room conceptual inspiration; zero external
+    code copied.
+
 ## Frankengine
 
 - **Project:** Frankengine
