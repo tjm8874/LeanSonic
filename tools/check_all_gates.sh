@@ -12,13 +12,20 @@ if [[ -z "$BASE_REF" ]] && git rev-parse --verify origin/main >/dev/null 2>&1; t
   BASE_REF="origin/main"
 fi
 
-echo "==> [Gate 0] Immutable Trust Core & Zero External Dependencies"
+echo "==> [Gate 0] Immutable Trust Core, Supply-Chain Pins & Zero External Dependencies"
 python3 ci/check_immutable_core.py --self-test
+python3 ci/check_supply_chain_pins.py --self-test
+python3 ci/check_supply_chain_pins.py
 if [[ -n "$BASE_REF" ]]; then
-  python3 ci/check_immutable_core.py --base "$BASE_REF" --head HEAD
+  if [[ "${HUMAN_CORE_OVERRIDE:-0}" == "1" ]]; then
+    python3 ci/check_immutable_core.py --base "$BASE_REF" --head HEAD --human-override
+  else
+    python3 ci/check_immutable_core.py --base "$BASE_REF" --head HEAD
+  fi
 fi
 
-echo "==> [Gate 1] Lean 4 Formal Proofs, Codegen Sync & Axiom Audit"
+echo "==> [Gate 1] Lean 4 Formal Proofs, Codegen Sync, Locks & Independent Kernels"
+python3 ci/check_lean_axioms.py --self-test
 if command -v lake >/dev/null 2>&1; then
   (cd spec && lake build && lake exe leansonic-gen ..)
   git diff --exit-code \
@@ -29,10 +36,15 @@ if command -v lake >/dev/null 2>&1; then
     crates/leansonic-core/src/generated_non_interference.rs \
     kernels/include/leansonic_verified.cuh \
     docs/CONFIG_REFERENCE.md \
-    docs/ARCHITECTURE_AND_KERNEL_MAP.md
+    docs/ARCHITECTURE_AND_KERNEL_MAP.md \
+    spec/LeanSonic/Generated/EmitKernel.lean
   GATE1_OUT="$(python3 ci/check_lean_axioms.py)"
   echo "$GATE1_OUT"
   EXPECTED_LEAN_THEOREMS="$(printf '%s\n' "$GATE1_OUT" | sed -n 's/.*Audited ALL \([0-9][0-9]*\) Lean 4 theorems.*/\1/p' | tail -n 1)"
+  python3 ci/verify_independent_kernels.py --self-test
+  if [[ "${SKIP_INDEPENDENT_KERNELS:-0}" != "1" ]]; then
+    python3 ci/verify_independent_kernels.py
+  fi
 else
   echo "[SKIP] Gate 1 kernel audit: \`lake\` not found on PATH (install Lean 4 via elan for full formal verification; continuing Gates 2–3)."
 fi

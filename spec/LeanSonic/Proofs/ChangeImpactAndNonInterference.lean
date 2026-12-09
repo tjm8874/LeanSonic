@@ -456,7 +456,9 @@ def repoPathRules : List PathRule :=
   , { kind := .exact,       pattern := "crates/leansonic-core/tests/qwen38_z24_roundtrip.rs", component := .qwen38Engine }
   , { kind := .prefixMatch, pattern := "crates/leansonic-core/tests/", component := .topDispatch }
   , { kind := .exact,       pattern := "spec/LeanSonic.lean", component := .topDispatch }
+  , { kind := .exact,       pattern := "spec/LeanSonic/AllProofs.lean", component := .topDispatch }
   , { kind := .exact,       pattern := "spec/LeanSonic/Emit.lean", component := .topDispatch }
+  , { kind := .exact,       pattern := "spec/LeanSonic/Generated/EmitKernel.lean", component := .topDispatch }
   , { kind := .exact,       pattern := "spec/LeanSonic/Proofs/ChangeImpactAndNonInterference.lean", component := .topDispatch }
 
     -- Model-specific Lean 4 specifications (`inkling2Spec`, `qwen38Spec`, `qwen4Spec`)

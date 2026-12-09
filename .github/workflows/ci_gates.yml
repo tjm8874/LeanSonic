@@ -16,17 +16,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
-      - name: "Gate 0: Immutable Trust Core Self-Test & PR Scope Check"
+      - name: "Gate 0: Immutable Trust Core & Supply-Chain Pin Audit"
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           python3 ci/check_immutable_core.py --self-test
+          python3 ci/check_supply_chain_pins.py --self-test
+          python3 ci/check_supply_chain_pins.py
           if [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ]; then
             if echo "$PR_LABELS" | grep -q '"human-core-override"'; then
               python3 ci/check_immutable_core.py --base "$PR_BASE" --head "$PR_HEAD" --human-override
@@ -36,30 +38,51 @@ jobs:
           fi
 
       - name: Cache Lean 4 elan toolchain
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.elan
-          key: elan-${{ runner.os }}-${{ hashFiles('spec/lean-toolchain') }}
+          key: elan-v4.5.0-${{ runner.os }}-${{ hashFiles('spec/lean-toolchain') }}
 
-      - name: Install Lean 4 toolchain via elan
+      - name: Install pinned Lean 4 toolchain via verified elan release asset
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
-            curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+            TMP_ELAN="$(mktemp -d)"
+            trap 'rm -rf "$TMP_ELAN"' EXIT
+            ELAN_URL="https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz"
+            ELAN_SHA256="797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4"
+            curl -fsSL "$ELAN_URL" -o "$TMP_ELAN/elan.tar.gz"
+            echo "${ELAN_SHA256}  ${TMP_ELAN}/elan.tar.gz" | sha256sum -c -
+            tar -xzf "$TMP_ELAN/elan.tar.gz" -C "$TMP_ELAN"
+            "$TMP_ELAN/elan-init" -y --default-toolchain none
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-      - name: "Gate 1: Build Lean 4 Proofs, Audit Kernel Axioms & Verify Header Sync"
+      - name: "Gate 1: Build Lean 4 Proofs, Audit Kernel/Attributes/Locks & Independent Kernels"
         run: |
+          python3 ci/check_lean_axioms.py --self-test
           cd spec
           lake build
           lake exe leansonic-gen ..
           cd ..
           python3 ci/check_lean_axioms.py
-          git diff --exit-code crates/leansonic-core/src/generated_spec.rs kernels/include/leansonic_verified.cuh
+          python3 ci/verify_independent_kernels.py --self-test
+          python3 ci/verify_independent_kernels.py
+          git diff --exit-code \
+            crates/leansonic-core/src/generated_spec.rs \
+            crates/leansonic-core/src/generated_config_schema.rs \
+            crates/leansonic-core/src/generated_feature_contracts.rs \
+            crates/leansonic-core/src/generated_sku_portability.rs \
+            crates/leansonic-core/src/generated_non_interference.rs \
+            kernels/include/leansonic_verified.cuh \
+            docs/CONFIG_REFERENCE.md \
+            docs/ARCHITECTURE_AND_KERNEL_MAP.md \
+            spec/LeanSonic/Generated/EmitKernel.lean \
+            docs/benchmarks/receipt.v1.json
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: "1.96.1"
           components: clippy, rustfmt
 
       - name: "Gate 2: CUDA/PTX Static Audit & Rust Clippy (-D warnings)"

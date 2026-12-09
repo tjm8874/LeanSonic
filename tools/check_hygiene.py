@@ -378,6 +378,14 @@ def check_release_docs_sync(
                 (f"{ref['host_ram_iq4_nl_gib']:.2f} GiB", "Host RAM iq4_nl")
             )
 
+    # Cross-check formal verification receipt (`docs/benchmarks/receipt.v1.json`, Issue #635)
+    v1_receipt_path = root / "docs" / "benchmarks" / "receipt.v1.json"
+    v1_receipt_theorems: int | None = None
+    if v1_receipt_path.is_file():
+        v1_data = json.loads(v1_receipt_path.read_text(encoding="utf-8"))
+        if isinstance(v1_data.get("theorem_count"), int):
+            v1_receipt_theorems = int(v1_data["theorem_count"])
+
     readme_theorem_sets: dict[str, set[int]] = {}
     for fname in ("README.md", "README.ja.md"):
         fpath = root / fname
@@ -409,13 +417,19 @@ def check_release_docs_sync(
                 errors.append(
                     f"{fname}: Lean 4 theorem count {only} < latest receipt {receipt_theorems} (#621)"
                 )
+            if v1_receipt_theorems is not None and only != v1_receipt_theorems:
+                errors.append(
+                    f"{fname}: Lean 4 theorem count {only} != docs/benchmarks/receipt.v1.json "
+                    f"{v1_receipt_theorems} (#635)"
+                )
             if expected_lean_theorems is not None and only != expected_lean_theorems:
                 errors.append(
                     f"{fname}: Lean 4 theorem count {only} != Gate 1 audited {expected_lean_theorems} (#621)"
                 )
-        elif expected_lean_theorems is not None:
+        elif expected_lean_theorems is not None or v1_receipt_theorems is not None:
+            want = expected_lean_theorems or v1_receipt_theorems
             errors.append(
-                f"{fname}: missing Lean 4 theorem count (expected {expected_lean_theorems}) (#621)"
+                f"{fname}: missing Lean 4 theorem count (expected {want}) (#621/#635)"
             )
 
     if len(readme_theorem_sets) == 2:

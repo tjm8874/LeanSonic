@@ -1,0 +1,136 @@
+{
+  "schema_version": "1.0",
+  "theorem_count": 2345,
+  "module_count": 38,
+  "emit_kernel_theorem_count": 47,
+  "locked_theorem_count": 121,
+  "theorem_locks_sha256": "22e5de982fcf839d8728ba9ca543ba8aa6a4aa1990deb25b9d58f8260eb3ca9c",
+  "allowed_axioms": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+  ],
+  "independent_kernels": [
+    "lean4_kernel",
+    "leanchecker",
+    "con-ron --verified"
+  ],
+  "pins": {
+    "schema_version": "1.0",
+    "actions": {
+      "actions/checkout": {
+        "sha": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "ref_comment": "v7"
+      },
+      "actions/cache": {
+        "sha": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+        "ref_comment": "v6"
+      },
+      "actions/upload-artifact": {
+        "sha": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        "ref_comment": "v7"
+      },
+      "dtolnay/rust-toolchain": {
+        "sha": "df2a88e9fe4098bad09cb42c3dec7187f15861fc",
+        "ref_comment": "master"
+      }
+    },
+    "elan": {
+      "version": "v4.5.0",
+      "asset": "elan-x86_64-unknown-linux-gnu.tar.gz",
+      "url": "https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4"
+    },
+    "lean": {
+      "toolchain": "leanprover/lean4:v4.36.0"
+    },
+    "rust": {
+      "channel": "1.96.1"
+    }
+  },
+  "verified_rust_constants": [
+    "SM120_COMBINED_L1_SMEM_KIB",
+    "SM120_MAX_SMEM_PER_SM_BYTES",
+    "SM120_SYS_RESERVED_SMEM_BYTES",
+    "SM120_REGS_PER_SM",
+    "SM120_MAX_WARPS_PER_SM",
+    "SM120_TMA_ALIGNMENT_BYTES",
+    "INKLING2_MINI_PHYSICAL_LAYERS",
+    "INKLING2_MINI_TOTAL_VISITS",
+    "INKLING2_MINI_NUM_EXPERTS",
+    "INKLING2_MINI_TOP_K_EXPERTS",
+    "QWEN38_FLASH_NEXT_PHYSICAL_LAYERS",
+    "QWEN38_FLASH_NEXT_NUM_EXPERTS",
+    "QWEN38_FLASH_NEXT_TOP_K_EXPERTS",
+    "MAX_CONCURRENT_SLOTS",
+    "SPEC_VERIFY_WINDOW",
+    "MAX_BATCH_ROWS",
+    "KV_BLOCK_ALIGN_TOKENS",
+    "SWA_WINDOW_TOKENS",
+    "SWA_RING_CAPACITY_TOKENS",
+    "RECURRENT_STATE_SLOTS",
+    "MOE_GROUPED_MMA_MIN_PAIRS",
+    "SERVE_MAX_HTTP_STREAMS",
+    "PREFILL_CHUNK_TOKENS",
+    "DECODE_ROUNDS_PER_PREFILL_CHUNK",
+    "SERVE_MAX_HTTP_BODY_BYTES",
+    "SERVE_DEFAULT_MAX_NEW_TOKENS",
+    "SPILLED_PING_PONG_BUFFERS",
+    "SPILLED_STAGING_BUFFER_MIB",
+    "SPILLED_LATE_WAIT_OVERLAP_OPS",
+    "ENGRAM_NGRAM_ORDER",
+    "ENGRAM_SLOT_TAIL_TOKENS",
+    "ENGRAM_PREFETCH_ISSUE_VISIT",
+    "ENGRAM_RESIDUAL_INJECT_VISIT",
+    "CERT_HEAD_TILE_M",
+    "CERT_HEAD_TILE_K",
+    "CERT_HEAD_SEED_ROWS",
+    "CERT_HEAD_MAX_SUSPECT_ROWS",
+    "VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB",
+    "VRAM_ADMISSION_DEFAULT_RESERVE_MIB",
+    "CUDA_MAX_GRID_YZ",
+    "QWEN4_CONTROL_TOKEN_IDS",
+    "INKLING2_CONTROL_TOKEN_IDS",
+    "E2M1_DOUBLED_INT8_LUT"
+  ],
+  "verified_cuda_constants": [
+    "kSm120MaxSmemPerSmBytes",
+    "kSm120TmaAlignBytes",
+    "kCudaMaxGridYZ",
+    "kMaxConcurrentSlots",
+    "kSpecVerifyWindow",
+    "kMaxBatchRows",
+    "kKvBlockAlignTokens",
+    "kSwaWindowTokens",
+    "kSwaRingCapacityTokens",
+    "kRecurrentStateSlots",
+    "kMoeGroupedMmaMinPairs",
+    "kCertHeadTileM",
+    "kCertHeadTileK",
+    "kCertHeadSeedRows",
+    "kCertHeadMaxSuspectRows",
+    "kAttnThreadsPerCta",
+    "kAttnUserSmemBytes",
+    "kAttnSmemOffQTile",
+    "kAttnSmemOffKvRing",
+    "kAttnSmemKvStageBytes",
+    "kAttnSmemOffEpilogue",
+    "kAttnSmemOffPdlBarriers",
+    "kMoeSimtThreads",
+    "kMoeSimtMinCtasPerSm",
+    "kMoeMmaThreads",
+    "kMoeMmaMinCtasPerSm",
+    "kE2M1DoubledLut",
+    "kE2M1LutPosLo",
+    "kE2M1LutPosHi",
+    "kE2M1LutNegLo",
+    "kE2M1LutNegHi"
+  ],
+  "assumed_unproved_optimizations": [
+    "cuda_driver_runtime_ffi",
+    "blackwell_ptxas_lowering_and_instruction_scheduling",
+    "pcie_dma_hardware_coherency",
+    "nvme_o_direct_kernel_io",
+    "abba_statistical_perf_measurement"
+  ]
+}
