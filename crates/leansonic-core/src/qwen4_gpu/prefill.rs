@@ -577,11 +577,16 @@ impl Qwen4GpuEngine {
         let active_passes = self.active_loop_passes();
         let max_b = {
             let base_b = self.pf_scratch.as_ref().unwrap().max_b;
-            if loop_on {
+            let mut b_cap = if loop_on {
                 base_b.min(crate::qwen4_loop::Q4_LOOP_PF_CHUNK_CAP)
             } else {
                 base_b
+            };
+            // `pf_flist_quant_act` launches `gy = b * Q4_TOP_K` (`<= 65535` CUDA grid.y ceiling).
+            if self.is_flist {
+                b_cap = b_cap.min(4096);
             }
+            b_cap
         };
         if loop_on {
             let ctx_arc = Arc::clone(&self.ctx);
@@ -1834,7 +1839,8 @@ impl Qwen4GpuEngine {
                         && self.pf_layer_w8[l]
                             .as_ref()
                             .is_some_and(|w| w.mlp_hc.is_some() && w.shared.is_some());
-                    let need_mlp_x_f32 = df2_taps_mlp || !mlp_can_bf16_x;
+                    let calib_on = self.moe_calib_capture.borrow().is_some();
+                    let need_mlp_x_f32 = df2_taps_mlp || calib_on || !mlp_can_bf16_x;
                     run_pf_hc(
                         self,
                         &self.layers[l].mlp_hc,
@@ -1937,6 +1943,48 @@ impl Qwen4GpuEngine {
                         if let Some(pf_ref) = self.pf_scratch.as_ref() {
                             pf_ref.x_q8_src.set(pf_x);
                             pf_ref.x_quant_fmt.set(0);
+                        }
+                    }
+                    // Opt-in Per-Expert Hessian-LDLQ-H calibration capture (#622; `None` during normal inference).
+                    if p == 0 {
+                        if let Some(calib) = self.moe_calib_capture.borrow_mut().as_mut() {
+                            self.ctx.sync_compute()?;
+                            let mut h_x = vec![0.0f32; b * Q4_D];
+                            let mut h_ids = vec![0i32; b * Q4_TOP_K];
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                                        h_x.as_mut_ptr().cast(),
+                                        pf_x,
+                                        b * Q4_D * 4,
+                                    ),
+                                    "DtoH(q4 calib pf_x)",
+                                )?;
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                                        h_ids.as_mut_ptr().cast(),
+                                        pf_top8_ids,
+                                        b * Q4_TOP_K * 4,
+                                    ),
+                                    "DtoH(q4 calib pf_top8_ids)",
+                                )?;
+                            }
+                            if let Some(layer_buf) = calib.layers.get_mut(l) {
+                                layer_buf.n_tokens += b;
+                                layer_buf.x_bf16.reserve(b * Q4_D);
+                                for &v in &h_x {
+                                    let bits = v.to_bits();
+                                    let lsb = (bits >> 16) & 1;
+                                    let rounded = bits.wrapping_add(0x7fff + lsb);
+                                    layer_buf.x_bf16.push((rounded >> 16) as u16);
+                                }
+                                layer_buf.topk_ids.reserve(b * Q4_TOP_K);
+                                for &id in &h_ids {
+                                    layer_buf
+                                        .topk_ids
+                                        .push(id.clamp(0, (Q4_EXP - 1) as i32) as u16);
+                                }
+                            }
                         }
                     }
                 }

@@ -488,4 +488,39 @@ theorem qwen4_35b_a3b_flist_three_profiles_sound :
   unfold flistTilePackedBytes
   decide
 
+/-- **`Qwen4-35B-A3B` `16GB-JP-EN-Code` Non-Uniform `{2.5, 3.0, 3.5, 4.0} bpw` Byte Conservation & Zero-Spill Budget Theorem (#622)**:
+    1. Each Qwen4 expert (`w13`: `1024 × 2048` = `16,384` groups; `w2`: `2048 × 512` = `8,192` groups;
+       total `24,576` 128-element groups) occupies `196,608 * half_bpw` packed code bytes plus
+       `36,864` fixed `flist_v2` (`u8` group + `fp32` row) scale bytes.
+    2. Across all `10,240` experts (`40 × 256`), ANY non-uniform `{5, 6, 7, 8}` (`{2.5, 3.0, 3.5, 4.0} bpw`)
+       allocation satisfying `sumHalfBpw ≤ 6 * 10240 = 61,440` guarantees
+       `totalMoeBytes ≤ 12,457,082,880 B` (`11.6016 GiB < 11.65 GiB`).
+    3. Together with Q8 dense weights (`2.35 GiB`), `768 MiB` runtime reserve, and `64K` `--kv nvfp4`
+       (`65536 * 5760 = 377,487,360 B`), total VRAM stays strictly below `16 GiB` (`40/40 VRAM` Zero-Spill). -/
+theorem flist_16gb_nonuniform_byte_conservation (sumHalfBpw : Nat)
+    (hBudget : sumHalfBpw ≤ 6 * 10240) :
+    let codeBytesPerHalfBpw := 24576 * 8
+    let metaBytesPerExpert  := 24576 + (1024 + 2048) * 4
+    let totalMoeBytes       := codeBytesPerHalfBpw * sumHalfBpw + 10240 * metaBytesPerExpert
+    let max1165GiB          := 12509092249
+    let q8DenseBytes        := 2523293286
+    let reserve768MiB       := 768 * 1024 * 1024
+    let kv64kNvfp4Bytes     := 65536 * 5760
+    totalMoeBytes ≤ 12457082880 ∧
+    totalMoeBytes ≤ max1165GiB ∧
+    totalMoeBytes + q8DenseBytes + reserve768MiB + kv64kNvfp4Bytes ≤ 16 * 1024 * 1024 * 1024 := by
+  omega
+
+/-- **`16GB-JP-EN-Code` 4-Rung (`{2.5, 3.0, 3.5, 4.0} bpw`) `flist_v2` Format Compatibility Theorem (#622)**:
+    Every rung `halfBpw ∈ {5, 6, 7, 8}` preserves `128`-byte packed tile alignment and `s32`
+    dot-product non-overflow on existing `sm_120a` kernels (zero format change). -/
+theorem flist_16gb_four_rung_tile_alignment :
+    flistTilePackedBytes 5 % 128 = 0 ∧
+    flistTilePackedBytes 6 % 128 = 0 ∧
+    flistTilePackedBytes 7 % 128 = 0 ∧
+    flistTilePackedBytes 8 % 128 = 0 ∧
+    128 * 127 * 127 * 255 < 2 ^ 31 := by
+  unfold flistTilePackedBytes
+  decide
+
 end LeanSonic.Proofs

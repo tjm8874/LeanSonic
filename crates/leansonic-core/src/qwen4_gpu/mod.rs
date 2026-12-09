@@ -1109,6 +1109,9 @@ pub struct Qwen4GpuEngine {
     pub weaver_rb_total: usize,
     pub bevy_enabled: bool,
     pub(super) bevy_cache: std::cell::RefCell<Option<bevy_scheduler::BevyExpertCache>>,
+    /// Opt-in per-layer pre-MoE activation & router top-k capture for `collect-calib` (#622).
+    /// Always `None` during normal inference (`0%` overhead, `0-ULP` unchanged).
+    pub moe_calib_capture: std::cell::RefCell<Option<crate::flist_quant::FlistCalibData>>,
     ple_prev1: i64,
     ple_prev2: i64,
 }
