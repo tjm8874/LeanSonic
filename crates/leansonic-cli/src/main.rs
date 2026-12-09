@@ -3289,6 +3289,38 @@ fn main() -> ExitCode {
             }
         } else if let Some(v) = a.strip_prefix("--kv=") {
             env::set_var("LEANSONIC_KV", v);
+        } else if a == "--prefill-dense-nvfp4" {
+            if let Some(v) = raw_args.get(i + 1) {
+                match v.to_ascii_lowercase().as_str() {
+                    "off" | "auto" | "1term" | "2term" => {
+                        env::set_var("LEANSONIC_PREFILL_DENSE_NVFP4", v);
+                        i += 1;
+                    }
+                    _ => {
+                        eprintln!(
+                            "[ERROR] invalid `--prefill-dense-nvfp4` mode `{v}` (expected off|auto|1term|2term)"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                eprintln!(
+                    "[ERROR] missing mode after `--prefill-dense-nvfp4` (expected off|auto|1term|2term)"
+                );
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--prefill-dense-nvfp4=") {
+            match v.to_ascii_lowercase().as_str() {
+                "off" | "auto" | "1term" | "2term" => {
+                    env::set_var("LEANSONIC_PREFILL_DENSE_NVFP4", v);
+                }
+                _ => {
+                    eprintln!(
+                        "[ERROR] invalid `--prefill-dense-nvfp4` mode `{v}` (expected off|auto|1term|2term)"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
         } else if a == "--engram-ssd" {
             env::set_var("LEANSONIC_ENGRAM_SSD", "1");
         } else if a == "--engram-ssd-cache-mib" {

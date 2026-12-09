@@ -112,6 +112,17 @@ pub const CONFIG_SCHEMA: &[ConfigParamMeta] = &[
     },
     ConfigParamMeta {
         group: "memory",
+        name: "prefill_dense_nvfp4",
+        description:
+            "Opt-in Qwen4 selective Dense NVFP4 (mxf4nvf4) + GDN WY FP8 TC prefill acceleration (off preserves 0-ULP)",
+        range_desc: "\"off\" | \"auto\" | \"1term\" | \"2term\"",
+        domain: ConfigDomain::EnumStr(&["off", "auto", "1term", "2term"]),
+        default_val: ConfigDefault::Str("off"),
+        cli_flag: "--prefill-dense-nvfp4",
+        legacy_env_var: "LEANSONIC_PREFILL_DENSE_NVFP4",
+    },
+    ConfigParamMeta {
+        group: "memory",
         name: "sparse_kv",
         description:
             "Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context",

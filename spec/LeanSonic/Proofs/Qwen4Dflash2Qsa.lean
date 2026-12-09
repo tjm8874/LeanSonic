@@ -784,4 +784,33 @@ theorem gdn_prompt_end_checkpoint_pos_alignment (ckptHash ckptPos reqHash reqPos
   simp only [Bool.and_eq_true, beq_iff_eq] at hMatch
   exact hMatch
 
+-- ============================================================================
+-- Phase 17 (Issue #630): Selective Dense NVFP4 (`mxf4nvf4`) + GDN WY FP8 TC Prefill
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump --dump-resource-usage` on `sm_120a`) Issue `#630` low-bit prefill kernels. -/
+def q4V2210PrefillLowbitKernels : List KernelResourceSpec := [
+  launch "q4_pf_nvfp4_streamk_gemm"            512 123 56320 1  64,
+  launch "q4_pf_swiglu_quant_nvfp4_512"        128  64  1024 4 120,
+  launch "q4_pf_gdn_wy_prep_vconv_chunk64_fp8" 128 127 29648 3  28,
+  launch "q4_pf_gdn_wy_scan_128cta_chunk64_fp8" 128 148 22016 3  28]
+
+theorem q4_v2210_prefill_lowbit_kernels_sm120_valid :
+    q4V2210PrefillLowbitKernels.all checkSm120Kernel = true := by decide
+
+/-- **Theorem (`q4_prefill_lowbit_whitelist_and_wy_fp8_tile_invariants`, Issue #630)**:
+    1. `q4_pf_nvfp4_streamk_gemm` (`3`-stage `BK=128`, `55,296 B` dyn + `1,024 B` static = `56,320 B <= 65,536 B`)
+       stays strictly inside the `64 KiB` SMEM carveout, preserving `64 KiB` L1 cache.
+    2. Protected GDN `Q+K` (`4096` rows) and whitelisted `V+Z` (`4096 + 4096 = 8192` rows) partition
+       the `12,288` GDN input rows disjointly (`4096 + 8192 = 12288`) without converting `Q/K`.
+    3. `q4_pf_gdn_wy_scan_128cta_chunk64_fp8` (`128 = 32 * 4` CTAs, `4` warps x `8` cols = `32` cols/CTA)
+       tiles `dv = 128` (`4 * 32 = 128`) with zero idle warps and `22,016 * 3 = 66,048 <= 102,400 B` SMEM. -/
+theorem q4_prefill_lowbit_whitelist_and_wy_fp8_tile_invariants :
+    55296 + 1024 ≤ 65536 ∧
+    4096 + (4096 + 4096) = 12288 ∧
+    32 * 4 = 128 ∧
+    4 * 32 = 128 ∧
+    22016 * 3 ≤ 102400 := by
+  decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

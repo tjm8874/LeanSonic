@@ -108,6 +108,11 @@ def configCatalog : List ParamSpec :=
     , rangeDesc := "\"auto\" | \"fp16\" | \"int8\" | \"nvfp4\""
     , domain := .enumStr ["auto", "fp16", "int8", "nvfp4"], defaultVal := .vStr "auto"
     , cliFlag := "--kv", legacyEnvVar := "LEANSONIC_KV" }
+  , { group := "memory", name := "prefill_dense_nvfp4"
+    , description := "Opt-in Qwen4 selective Dense NVFP4 (mxf4nvf4) + GDN WY FP8 TC prefill acceleration (off preserves 0-ULP)"
+    , rangeDesc := "\"off\" | \"auto\" | \"1term\" | \"2term\""
+    , domain := .enumStr ["off", "auto", "1term", "2term"], defaultVal := .vStr "off"
+    , cliFlag := "--prefill-dense-nvfp4", legacyEnvVar := "LEANSONIC_PREFILL_DENSE_NVFP4" }
   , { group := "memory", name := "sparse_kv"
     , description := "Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context"
     , rangeDesc := "true | false"

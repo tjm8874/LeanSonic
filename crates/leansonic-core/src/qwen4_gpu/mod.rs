@@ -273,6 +273,8 @@ struct Q4Kernels {
     pf_quant_bf16_to_e4m3: CUfunction,
     pf_fp8_streamk_gemm: CUfunction,
     pf_w8a8_streamk_gemm: CUfunction,
+    pf_nvfp4_streamk_gemm: CUfunction,
+    pf_swiglu_quant_nvfp4_512: CUfunction,
     pf_shared_gate_up_swiglu_w8a8: CUfunction,
     pf_bf16_inproj_ab_tc: CUfunction,
     pf_moe_router_top8_shgate: CUfunction,
@@ -288,6 +290,8 @@ struct Q4Kernels {
     pf_qsa_select_top512_fast: CUfunction,
     pf_gdn_wy_prep_vconv_chunk64: CUfunction,
     pf_gdn_wy_scan_128cta_chunk64: CUfunction,
+    pf_gdn_wy_prep_vconv_chunk64_fp8: CUfunction,
+    pf_gdn_wy_scan_128cta_chunk64_fp8: CUfunction,
     pf_gdn_out_norm_vec: CUfunction,
     // Phase 13 (Issue #531): Multi-Slot Wide-Batch Speculative Verify & Commit (`C=2..32, B<=256`)
     ms_ple_gate_conv_verify: CUfunction,
@@ -507,6 +511,14 @@ impl Q4Kernels {
                 }
                 f
             },
+            pf_nvfp4_streamk_gemm: {
+                let f = load("q4_pf_nvfp4_streamk_gemm")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 55_296);
+                }
+                f
+            },
+            pf_swiglu_quant_nvfp4_512: load("q4_pf_swiglu_quant_nvfp4_512")?,
             pf_shared_gate_up_swiglu_w8a8: load("q4_pf_shared_gate_up_swiglu_w8a8")?,
             pf_bf16_inproj_ab_tc: load("q4_pf_bf16_inproj_ab_tc")?,
             pf_moe_router_top8_shgate: load("q4_pf_moe_router_top8_shgate")?,
@@ -563,6 +575,14 @@ impl Q4Kernels {
                 }
                 f
             },
+            pf_gdn_wy_prep_vconv_chunk64_fp8: {
+                let f = load("q4_pf_gdn_wy_prep_vconv_chunk64_fp8")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            pf_gdn_wy_scan_128cta_chunk64_fp8: load("q4_pf_gdn_wy_scan_128cta_chunk64_fp8")?,
             pf_gdn_wy_scan_128cta_chunk64: load("q4_pf_gdn_wy_scan_128cta_chunk64")?,
             pf_gdn_out_norm_vec: load("q4_pf_gdn_out_norm_vec")?,
             ms_ple_gate_conv_verify: load("q4_ms_ple_gate_conv_verify")?,
@@ -740,6 +760,53 @@ struct Q4SharedPfW8 {
     u_sc: DeviceBuf,
     d_w: DeviceBuf,
     d_sc: DeviceBuf,
+}
+
+/// Selective Dense NVFP4 prefill mode (`--prefill-dense-nvfp4 <off|auto|1term|2term>`, Issue #630).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillDenseNvfp4Mode {
+    Off,
+    Auto,
+    OneTerm,
+    TwoTerm,
+}
+
+impl PrefillDenseNvfp4Mode {
+    pub fn from_env() -> Self {
+        match std::env::var("LEANSONIC_PREFILL_DENSE_NVFP4")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("1term") | Some("1") => Self::OneTerm,
+            Some("2term") | Some("2") => Self::TwoTerm,
+            Some("auto") | Some("on") | Some("true") => Self::Auto,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+struct Q4Nvfp4Mat {
+    codes: DeviceBuf,  // [N, K / 2] E2M1 packed u64
+    scales: DeviceBuf, // [N, K / 16] UE4M3 packed u32
+    gs: DeviceBuf,     // [N] f32 per-row global scale
+}
+
+struct Q4LayerPfNvfp4 {
+    /// GDN only (`l % 4 != 3`): fused `[in_proj_v (4096); in_proj_z (4096)]` (`[8192, 2048]`).
+    /// Protected Q+K (`in_proj_qkv[0..4096]`) is NEVER stored here and remains FP8.
+    attn_in_vz: Option<Q4Nvfp4Mat>,
+    /// GDN `out_proj` or QSA `o_proj` (`[2048, 4096]`).
+    attn_out: Option<Q4Nvfp4Mat>,
+    /// Shared Expert fused `[gate_proj (512); up_proj (512)]` (`[1024, 2048]`).
+    sh_gu: Option<Q4Nvfp4Mat>,
+    /// Shared Expert `down_proj` (`[2048, 512]`).
+    sh_d: Option<Q4Nvfp4Mat>,
 }
 
 struct Q4LayerPfW8 {
@@ -1001,7 +1068,10 @@ pub struct Qwen4GpuEngine {
     flist_lut: DeviceBuf,
     layers: Vec<Q4LayerGpu>,
     pf_layer_w8: Vec<Option<Q4LayerPfW8>>,
+    pf_layer_nvfp4: Vec<Option<Q4LayerPfNvfp4>>,
     pf_final_hc_w8: Option<(bool, Q4HcPfW8)>,
+    #[allow(dead_code)]
+    pub(super) prefill_dense_nvfp4: PrefillDenseNvfp4Mode,
     pub(super) sm_count: u32,
     pub(super) l2_cache_bytes: usize,
     pub(super) use_w4a4_1term_prefill: bool,
