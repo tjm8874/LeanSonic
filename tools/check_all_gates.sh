@@ -30,14 +30,20 @@ if command -v lake >/dev/null 2>&1; then
     kernels/include/leansonic_verified.cuh \
     docs/CONFIG_REFERENCE.md \
     docs/ARCHITECTURE_AND_KERNEL_MAP.md
-  python3 ci/check_lean_axioms.py
+  GATE1_OUT="$(python3 ci/check_lean_axioms.py)"
+  echo "$GATE1_OUT"
+  EXPECTED_LEAN_THEOREMS="$(printf '%s\n' "$GATE1_OUT" | sed -n 's/.*Audited ALL \([0-9][0-9]*\) Lean 4 theorems.*/\1/p' | tail -n 1)"
 else
   echo "[SKIP] Gate 1 kernel audit: \`lake\` not found on PATH (install Lean 4 via elan for full formal verification; continuing Gates 2–3)."
 fi
 
 echo "==> [Gate 2a] Public Hygiene, Release Link Rewriter & Static SASS Template Audit"
 python3 tools/check_hygiene.py --self-test
-python3 tools/check_hygiene.py --all
+if [[ -n "${EXPECTED_LEAN_THEOREMS:-}" ]]; then
+  python3 tools/check_hygiene.py --all --expected-lean-theorems "$EXPECTED_LEAN_THEOREMS"
+else
+  python3 tools/check_hygiene.py --all
+fi
 python3 tools/render_release_notes.py --self-test
 python3 ci/audit_sass.py
 
