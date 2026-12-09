@@ -1049,6 +1049,27 @@ impl Qwen38GpuEngine {
         // natively capture `ple_stream` fork-join + `q38_engram_gather_gpu` behind Layer 0!
         engine.rebuild_graphs_if_enabled()?;
 
+        // Issue #655 Track 2: Evict OS page-cache pages (`POSIX_FADV_DONTNEED`) for VRAM-resident
+        // weights, strictly preserving Host-mmap Engram/PLE and any MmapCompact expert tensors.
+        let keep_compact = compact_expert_layers > 0;
+        let t_evict = std::time::Instant::now();
+        let (evicted_bytes, evict_syscalls) =
+            engine.sharded_mmap.evict_vram_resident_pages(|name| {
+                name.contains("engram")
+                    || name.contains("per_layer")
+                    || name.contains("ple")
+                    || name.contains("embed_tokens")
+                    || (keep_compact && name.contains("experts"))
+            });
+        if evicted_bytes > 0 {
+            eprintln!(
+                "[Qwen38GpuEngine] Evicted {:.2} GiB VRAM-weight OS page cache ({} syscalls, {:.2} ms)",
+                evicted_bytes as f64 / (1u64 << 30) as f64,
+                evict_syscalls,
+                t_evict.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+
         let engram_gib = engram_bytes as f64 / (1u64 << 30) as f64;
         let load_s = t0.elapsed().as_secs_f64();
         eprintln!(

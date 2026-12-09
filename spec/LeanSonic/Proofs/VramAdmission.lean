@@ -655,4 +655,88 @@ theorem qwen4_nvfp4_kv_1m_ctx_vram_admitted :
     checkQwen4_Nvfp4Kv_1MCtx = true := by
   decide
 
+/-! ## Theorem 13–14: Inward Page-Aligned OS Page-Cache Eviction Safety (#655) -/
+
+/-- Ceil-align `a` up to the next multiple of `p` (`p > 0`). -/
+def ceilPage (a p : Nat) : Nat :=
+  if a % p == 0 then a else a + (p - a % p)
+
+/-- Floor-align `b` down to the previous multiple of `p` (`p > 0`). -/
+def floorPage (b p : Nat) : Nat :=
+  b - b % p
+
+/-- **Theorem 13 (`inward_page_align_contained`, Issue #655 Track 2)**:
+    For every byte range `[a, b)` and page size `p > 0`, the inward-aligned interval
+    `[ceilPage a p, floorPage b p)` is a subset of `[a, b)` (`a ≤ ceilPage a p` and
+    `floorPage b p ≤ b`), and both endpoints are exact multiples of `p`. -/
+theorem inward_page_align_contained (a b p : Nat) (hp : 0 < p) :
+    a ≤ ceilPage a p ∧
+    floorPage b p ≤ b ∧
+    ceilPage a p % p = 0 ∧
+    floorPage b p % p = 0 := by
+  unfold ceilPage floorPage
+  have hModA : a % p < p := Nat.mod_lt a hp
+  have hModB : b % p ≤ b := Nat.mod_le b p
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · split <;> omega
+  · omega
+  · split
+    · rename_i hEq
+      exact beq_iff_eq.mp hEq
+    · have hDiv : a + (p - a % p) = p * (a / p + 1) := by
+        have h := Nat.div_add_mod a p
+        rw [Nat.mul_add, Nat.mul_one]
+        omega
+      rw [hDiv, Nat.mul_mod_right]
+  · have hDiv : b - b % p = p * (b / p) := by
+      have h := Nat.div_add_mod b p
+      omega
+    rw [hDiv, Nat.mul_mod_right]
+
+/-- **Theorem 14 (`coalesced_evict_disjoint_from_host_resident`, Issue #655 Track 2)**:
+    If a VRAM-resident tensor `[a, b)` is disjoint from a Host-resident/spilled tensor `[c, d)`
+    (`b ≤ c` or `d ≤ a`), then every page evicted from `[ceilPage a p, floorPage b p)` is
+    strictly disjoint from every page touched by `[c, d)` (`[floorPage c p, ceilPage d p)`):
+    no shared boundary page is ever evicted. -/
+theorem coalesced_evict_disjoint_from_host_resident
+    (a b c d p : Nat) (hp : 0 < p)
+    (hDisjoint : b ≤ c ∨ d ≤ a) :
+    floorPage b p ≤ floorPage c p ∨ ceilPage d p ≤ ceilPage a p := by
+  unfold ceilPage floorPage
+  have hModA : a % p < p := Nat.mod_lt a hp
+  have hModB : b % p < p := Nat.mod_lt b hp
+  have hModC : c % p < p := Nat.mod_lt c hp
+  have hModD : d % p < p := Nat.mod_lt d hp
+  cases hDisjoint with
+  | inl hbc =>
+    left
+    have hDivLe : b / p ≤ c / p := Nat.div_le_div_right hbc
+    have hb := Nat.div_add_mod b p
+    have hc := Nat.div_add_mod c p
+    have hMul : p * (b / p) ≤ p * (c / p) := Nat.mul_le_mul_left p hDivLe
+    omega
+  | inr hda =>
+    right
+    have hDivLe : d / p ≤ a / p := Nat.div_le_div_right hda
+    have hd := Nat.div_add_mod d p
+    have ha := Nat.div_add_mod a p
+    have hMul : p * (d / p) ≤ p * (a / p) := Nat.mul_le_mul_left p hDivLe
+    split <;> split
+    · omega
+    · rename_i hD0 hANe
+      have hD0' : d % p = 0 := beq_iff_eq.mp hD0
+      omega
+    · rename_i hDNe hA0
+      have hA0' : a % p = 0 := beq_iff_eq.mp hA0
+      cases Nat.lt_or_eq_of_le hDivLe with
+      | inl hStrict =>
+        have hMul2 : p * (d / p + 1) ≤ p * (a / p) := Nat.mul_le_mul_left p hStrict
+        rw [Nat.mul_add, Nat.mul_one] at hMul2
+        omega
+      | inr hEq =>
+        rw [hEq] at hd
+        have hDM : d % p = 0 := by omega
+        exact False.elim (hDNe (beq_iff_eq.mpr hDM))
+    · omega
+
 end LeanSonic.Proofs.VramAdmission

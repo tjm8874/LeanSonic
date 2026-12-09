@@ -162,9 +162,78 @@ mod os_mmap {
 }
 
 pub struct MappedSafeTensors {
+    #[cfg(target_os = "linux")]
+    file: File,
     mmap: os_mmap::RawMmap,
     data_base: usize,
     tensors: HashMap<String, TensorInfo>,
+}
+
+/// Default OS page size (`4096 B`) for inward page-aligned page-cache eviction (#655).
+pub const EVICT_PAGE_SIZE: usize = 4096;
+
+/// Returns `true` unless `LEANSONIC_EVICT_VRAM_PAGE_CACHE=0` disables post-load OS page-cache
+/// eviction (`POSIX_FADV_DONTNEED`, #655).
+pub fn evict_vram_page_cache_enabled() -> bool {
+    !matches!(
+        std::env::var("LEANSONIC_EVICT_VRAM_PAGE_CACHE")
+            .ok()
+            .as_deref(),
+        Some("0") | Some("false") | Some("off")
+    )
+}
+
+/// Inward-align `[start, end)` to `[ceil_page(start), floor_page(end))`.
+/// Returns `None` if `aligned_start >= aligned_end`, guaranteeing that any boundary page shared
+/// with an adjacent Host-resident / spilled tensor is NEVER evicted (#655).
+#[inline]
+pub fn inward_page_align(start: usize, end: usize, page_size: usize) -> Option<(usize, usize)> {
+    if page_size == 0 || start >= end {
+        return None;
+    }
+    let rem = start % page_size;
+    let aligned_start = if rem == 0 {
+        start
+    } else {
+        start.checked_add(page_size - rem)?
+    };
+    let aligned_end = end - (end % page_size);
+    (aligned_start < aligned_end).then_some((aligned_start, aligned_end))
+}
+
+/// Sort raw VRAM-resident tensor file ranges `[start, end)`, merge contiguous/overlapping spans
+/// first (reclaiming interior boundary pages shared ONLY between VRAM-resident tensors), then
+/// inward-align each merged span to `[ceil_page(s), floor_page(e))` so boundary pages shared with
+/// excluded Host-resident/spilled tensors are strictly preserved (#655).
+pub fn coalesce_and_inward_align(
+    raw_ranges: &[(usize, usize)],
+    page_size: usize,
+) -> Vec<(usize, usize)> {
+    if raw_ranges.is_empty() || page_size == 0 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(usize, usize)> =
+        raw_ranges.iter().copied().filter(|&(s, e)| s < e).collect();
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    sorted.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (s, e) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+        .into_iter()
+        .filter_map(|(s, e)| inward_page_align(s, e, page_size))
+        .collect()
 }
 
 impl MappedSafeTensors {
@@ -190,10 +259,74 @@ impl MappedSafeTensors {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let tensors = parse_safetensors_header(header_str, bytes.len() - data_base)?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            file,
             mmap,
             data_base,
             tensors,
         })
+    }
+
+    /// Evict OS page-cache pages (`POSIX_FADV_DONTNEED` + `MADV_DONTNEED`) for the given raw file
+    /// byte ranges `[start, end)` after coalescing and inward page-alignment (#655).
+    /// Returns `(evicted_bytes, syscalls_issued)`.
+    pub fn evict_file_ranges(&self, raw_ranges: &[(usize, usize)]) -> (usize, usize) {
+        if !evict_vram_page_cache_enabled() {
+            return (0, 0);
+        }
+        let aligned = coalesce_and_inward_align(raw_ranges, EVICT_PAGE_SIZE);
+        let mut evicted_bytes = 0usize;
+        let mut syscalls = 0usize;
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::c_void;
+            use std::os::fd::AsRawFd;
+            const POSIX_FADV_DONTNEED: i32 = 4;
+            const MADV_DONTNEED: i32 = 4;
+            unsafe extern "C" {
+                fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+                fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
+            }
+            let fd = self.file.as_raw_fd();
+            let base = self.mmap.as_slice();
+            for (start, end) in aligned {
+                let len = end - start;
+                if end <= base.len() && len > 0 {
+                    // SAFETY: read-only file-backed mapping; `[start, end)` is inward page-aligned
+                    // and strictly within `0..base.len()`. Both advisories are non-destructive.
+                    unsafe {
+                        let _ = madvise(
+                            base.as_ptr().add(start).cast_mut().cast(),
+                            len,
+                            MADV_DONTNEED,
+                        );
+                        let _ = posix_fadvise(fd, start as i64, len as i64, POSIX_FADV_DONTNEED);
+                    }
+                    evicted_bytes += len;
+                    syscalls += 1;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&aligned, &mut evicted_bytes, &mut syscalls);
+        }
+        (evicted_bytes, syscalls)
+    }
+
+    /// Evict OS page-cache pages for all tensors in this shard EXCEPT those for which
+    /// `keep_host(name)` returns `true` (#655).
+    pub fn evict_vram_resident_pages(&self, keep_host: impl Fn(&str) -> bool) -> (usize, usize) {
+        let mut ranges = Vec::with_capacity(self.tensors.len());
+        for (name, info) in &self.tensors {
+            if !keep_host(name) {
+                ranges.push((
+                    self.data_base + info.data_start,
+                    self.data_base + info.data_end,
+                ));
+            }
+        }
+        self.evict_file_ranges(&ranges)
     }
 
     /// Reclaim this process's file-backed pages between completed load phases.
@@ -367,6 +500,23 @@ impl ShardedSafeTensors {
     pub fn get(&self, name: &str) -> Option<TensorView<'_>> {
         let &sidx = self.weight_map.get(name)?;
         self.shards[sidx].get(name)
+    }
+
+    /// Evict OS page-cache pages (`POSIX_FADV_DONTNEED`) across all shards for tensors uploaded
+    /// to VRAM, strictly excluding any tensor for which `keep_host(name)` returns `true` (#655).
+    /// Returns `(total_evicted_bytes, total_syscalls)`.
+    pub fn evict_vram_resident_pages(&self, keep_host: impl Fn(&str) -> bool) -> (usize, usize) {
+        if !evict_vram_page_cache_enabled() {
+            return (0, 0);
+        }
+        let mut total_bytes = 0usize;
+        let mut total_syscalls = 0usize;
+        for shard in &self.shards {
+            let (b, s) = shard.evict_vram_resident_pages(&keep_host);
+            total_bytes += b;
+            total_syscalls += s;
+        }
+        (total_bytes, total_syscalls)
     }
 
     pub fn require(
@@ -745,5 +895,28 @@ mod tests {
         assert_eq!(parsed["w"].dtype, "BF16");
         assert_eq!(parsed["w"].shape, vec![2, 4]);
         assert_eq!((parsed["w"].data_start, parsed["w"].data_end), (0, 16));
+    }
+
+    #[test]
+    fn inward_page_align_and_coalesce_never_evict_host_boundary_pages() {
+        // Synthetic contiguous shard:
+        //   vram_a: [4096, 6000)
+        //   vram_b: [6000, 10000)   (contiguous with vram_a -> merged [4096, 10000))
+        //   host_spilled: [10000, 14000) (excluded! shares page [8192, 12288) with vram_b
+        //                                 and page [12288, 16384) with vram_c)
+        //   vram_c: [14000, 24576)
+        let evicted =
+            coalesce_and_inward_align(&[(4096, 6000), (6000, 10000), (14000, 24576)], 4096);
+        // [4096, 10000) -> inward [4096, 8192) (preserves [8192, 12288) containing host_spilled!)
+        // [14000, 24576) -> inward [16384, 24576) (preserves [12288, 16384) containing host_spilled!)
+        assert_eq!(evicted, vec![(4096, 8192), (16384, 24576)]);
+        for (s, e) in &evicted {
+            assert_eq!(s % 4096, 0);
+            assert_eq!(e % 4096, 0);
+            // Strictly disjoint from every page overlapping host_spilled [10000, 14000) -> [8192, 16384)
+            assert!(*e <= 8192 || *s >= 16384);
+        }
+        // Small sub-page VRAM tensor [4096, 6000) adjacent to host_spilled -> empty (no eviction)
+        assert!(coalesce_and_inward_align(&[(4096, 6000)], 4096).is_empty());
     }
 }

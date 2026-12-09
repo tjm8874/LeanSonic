@@ -113,6 +113,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     SSE frames (`finish` + optional `usage` + `data: [DONE]\n\n`) (`Strata#9105`, `MIT License` —
     Issue `#654`): eliminates Nagle + delayed-ACK tail latency on non-loopback links while
     preserving exact `SseProtocolGuard` automaton transitions.
+  - Per-thread CUDA ABI stack limit reduction via `cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 256)`
+    (`Strata#9092`, `MIT License` — Issue `#655`): reclaims `+100–220 MiB` of driver-reserved VRAM
+    at `0-ULP` across Blackwell GPUs where all kernels enforce `LOCAL: 0` / `STACK: 0`.
+  - Coalesced, inward page-aligned `POSIX_FADV_DONTNEED` OS page-cache eviction for VRAM-resident
+    safetensors weights after GPU upload (`Strata#9093`, `MIT License`, clean-room adapted from MIT
+    `PcificLtd/perence` — Issue `#655`): reclaims `15–26+ GiB` of Host OS page cache in `< 2 ms`
+    without touching boundary pages shared with Host-resident/spilled tensors.
 
 ## TensorFold (`ashhart/TensorFold`)
 
