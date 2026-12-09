@@ -2201,6 +2201,93 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_ssm_commit_all(
     }
 }
 
+// M6b. Persistent-CTA Multi-Slot GDN SSM Commit (`Grid = (n_ctas, 1, 1)`, `Block = 256`, `0-ULP`).
+// Runs on an auxiliary non-blocking `commit_stream` concurrently with DFlash 2 drafting on
+// `compute_stream` (Issue #648). Bounding `gridDim.x` (e.g., 64-96 CTAs on a 110-SM Blackwell GPU)
+// reserves SMs for DFlash 2 while executing the exact same per-`(gi, sl, hv)` floating-point
+// sequence as `q4_ms_gdn_ssm_commit_all` (`0-ULP` bit-exact, `STACK: 0`, `LOCAL: 0`).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_ssm_commit_all_persist(
+    const float* __restrict__ kv_norm_all,    // [30, B_stride, 6144]
+    const float* __restrict__ a_all,          // [30, B_stride, 32]
+    const float* __restrict__ b_all,          // [30, B_stride, 32]
+    const uint64_t* __restrict__ gdn_meta_u64,// [60]: [0..30]=a_log ptrs, [30..60]=dt_bias ptrs
+    const uint64_t* __restrict__ d_slot_ptrs, // [121, 32] (GDN gi ss_ptrs at (2 + gi*2)*32)
+    const int* __restrict__ commit_keeps,     // [C] in 1..=M
+    int M,
+    int B_stride,
+    int C) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+
+    __shared__ float4 s_k[8][32];
+    __shared__ float s_v[8][128];
+    __shared__ float s_dec[8];
+    __shared__ float s_bet[8];
+
+    const int total_tasks = 30 * C * 32;
+    for (int task = static_cast<int>(blockIdx.x); task < total_tasks;
+         task += static_cast<int>(gridDim.x)) {
+        const int hv = task & 31;
+        const int rem = task >> 5;
+        const int sl = rem % C;
+        const int gi = rem / C;
+        const int hk = hv >> 1;
+
+        const int k_keep = commit_keeps[sl];
+        float* S_head = reinterpret_cast<float*>(d_slot_ptrs[(2 + gi * 2) * 32 + sl])
+            + static_cast<size_t>(hv) * 128u * 128u;
+
+        const uint16_t* a_log = reinterpret_cast<const uint16_t*>(gdn_meta_u64[gi]);
+        const uint16_t* dt_bias = reinterpret_cast<const uint16_t*>(gdn_meta_u64[30 + gi]);
+        const float al = ptx_exp(bf16_to_f32(a_log[hv]));
+        const float db = bf16_to_f32(dt_bias[hv]);
+
+        const size_t kv_layer_off = static_cast<size_t>(gi) * static_cast<size_t>(B_stride) * 6144u;
+        const size_t ab_layer_off = static_cast<size_t>(gi) * static_cast<size_t>(B_stride) * 32u;
+        const size_t base_row = static_cast<size_t>(sl) * static_cast<size_t>(M);
+
+        if (warp < k_keep) {
+            const float* base = kv_norm_all + kv_layer_off + (base_row + warp) * 6144u;
+            s_k[warp][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
+            reinterpret_cast<float4*>(s_v[warp])[lane] =
+                reinterpret_cast<const float4*>(base + 2048u + hv * 128)[lane];
+        }
+        if (warp == 0 && lane < k_keep) {
+            const size_t r = base_row + lane;
+            const float sp = softplus_f32(a_all[ab_layer_off + r * 32u + hv] + db);
+            s_dec[lane] = ptx_exp(-al * sp);
+            s_bet[lane] = sigmoid_f32(b_all[ab_layer_off + r * 32u + hv]);
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int tile = 0; tile < 16; ++tile) {
+            const int row = tile * 8 + warp;
+            float* S_dst = S_head + static_cast<size_t>(row) * 128u;
+            // Cache-streaming (.cs / evict-first) prevents 2-4 GB FP32 SSM commit from
+            // thrashing L2 while DFlash 2 weights/KV run concurrently on compute_stream (`0-ULP`).
+            float4 s = __ldcs(reinterpret_cast<const float4*>(S_dst) + lane);
+            #pragma unroll 1
+            for (int j = 0; j < k_keep; ++j) {
+                const float4 kv = s_k[j][lane];
+                const float v_row = s_v[j][row];
+                const float decay = s_dec[j];
+                const float beta = s_bet[j];
+                s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
+                float pred = fmaf(s.x, kv.x, fmaf(s.y, kv.y, fmaf(s.z, kv.z, s.w * kv.w)));
+                pred = warp_sum(pred);
+                const float delta = (v_row - pred) * beta;
+                s.x = fmaf(delta, kv.x, s.x);
+                s.y = fmaf(delta, kv.y, s.y);
+                s.z = fmaf(delta, kv.z, s.z);
+                s.w = fmaf(delta, kv.w, s.w);
+            }
+            __stcs(reinterpret_cast<float4*>(S_dst) + lane, s);
+        }
+        __syncthreads();
+    }
+}
+
 // M7. Multi-Slot QSA Norm + RoPE + KV Write for `B = C * M` Verify Rows (`Grid = (18, C * M)`, `Block = 256`).
 extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_norm_rope_kv_write_m(
     const float* __restrict__ q_proj_8192,

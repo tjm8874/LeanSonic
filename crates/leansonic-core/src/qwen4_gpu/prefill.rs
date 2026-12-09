@@ -541,6 +541,7 @@ impl Qwen4GpuEngine {
         compute_last_logits: bool,
     ) -> Result<u32, String> {
         let _nvtx_pf = crate::nvtx_range!("Qwen4::Prefill");
+        self.wait_pending_gdn_commit()?;
         if tokens.is_empty() {
             return Err("forward_prefill called with empty token slice".to_string());
         }

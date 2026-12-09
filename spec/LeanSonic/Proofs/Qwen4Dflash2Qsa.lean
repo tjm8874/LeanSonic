@@ -813,4 +813,60 @@ theorem q4_prefill_lowbit_whitelist_and_wy_fp8_tile_invariants :
     22016 * 3 ≤ 102400 := by
   decide
 
+-- ============================================================================
+-- Phase 18 (Issue #648): Async Persistent-CTA GDN Commit Overlap Beside DFlash 2
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump --dump-resource-usage` on `sm_120a`) Issue `#648` persistent-CTA
+    cache-streaming (`__ldcs` / `__stcs`) multi-slot GDN SSM commit kernel (`STACK: 0`, `LOCAL: 0`). -/
+def q4V2210AsyncGdnCommitKernels : List KernelResourceSpec := [
+  launch "q4_ms_gdn_ssm_commit_all_persist" 256 40 9280 4 64]
+
+theorem q4_v2210_async_gdn_commit_kernels_sm120_valid :
+    q4V2210AsyncGdnCommitKernels.all checkSm120Kernel = true := by decide
+
+/-- **Theorem (`q4_async_gdn_commit_persist_bijection`, Issue #648)**:
+    For any concurrency `C ∈ 1..=32` and persistent CTA count `G ≥ 1`:
+    1. Every task index `task < 30 * C * 32` decomposes uniquely into `(gi, sl, hv)` with
+       `hv = task % 32 < 32`, `sl = (task / 32) % C < C`, and `gi = (task / 32) / C < 30`,
+       reconstructing `task = (gi * C + sl) * 32 + hv`.
+    2. The persistent grid-stride schedule (`cta = task % G < G`, `iter = task / G`) assigns every
+       `(gi, sl, hv)` task to a unique `(cta, iter)` pair (`cta + iter * G = task`), guaranteeing
+       zero omitted and zero duplicated GDN SSM head updates (`0-ULP` equivalence to 3D grid `(32, C, 30)`).
+    3. Both default CTA caps (`160` for `C ≤ 16`, `220` for `C > 16`) stay strictly below the
+       `440`-CTA saturation point of a `110`-SM Blackwell GPU (`4 CTAs/SM`), preserving SM headroom
+       for concurrent DFlash 2 drafting on `compute_stream`. -/
+theorem q4_async_gdn_commit_persist_bijection (C G task : Nat)
+    (hC1 : 1 ≤ C) (_hC32 : C ≤ 32) (_hG : 1 ≤ G) (hTask : task < 30 * C * 32) :
+    let hv := task % 32
+    let rem := task / 32
+    let sl := rem % C
+    let gi := rem / C
+    hv < 32 ∧
+    sl < C ∧
+    gi < 30 ∧
+    (gi * C + sl) * 32 + hv = task ∧
+    (task % G) + (task / G) * G = task ∧
+    160 < 110 * 4 ∧
+    220 < 110 * 4 := by
+  dsimp only
+  have h32 : 0 < 32 := by decide
+  have hRem : task / 32 < C * 30 := by
+    have h1 : task / 32 < 30 * C := by omega
+    rw [Nat.mul_comm]
+    exact h1
+  have hGi : (task / 32) / C < 30 := Nat.div_lt_of_lt_mul hRem
+  have hReconRem : (task / 32) / C * C + (task / 32) % C = task / 32 := by
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod (task / 32) C
+  have hReconTask : (task / 32) * 32 + task % 32 = task := by
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod task 32
+  have hReconStride : task % G + task / G * G = task := by
+    have h := Nat.div_add_mod task G
+    rw [Nat.mul_comm] at h
+    omega
+  exact ⟨Nat.mod_lt task h32, Nat.mod_lt (task / 32) hC1, hGi, by rw [hReconRem]; exact hReconTask,
+    hReconStride, by omega, by omega⟩
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

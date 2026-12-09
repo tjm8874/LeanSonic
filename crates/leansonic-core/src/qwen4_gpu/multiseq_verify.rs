@@ -1,11 +1,71 @@
 //! `Qwen4-35B-A3B` Multi-Slot (`C = 1..=32`) Batched DFlash2 Speculative Verify (`#531`).
 use core::ffi::c_void;
 
-use crate::cuda_ffi::{check_cu, CUdeviceptr, DeviceBuf};
+use crate::cuda_ffi::{
+    check_cu, CUdeviceptr, CUevent, CUstream, DeviceBuf, CU_EVENT_DISABLE_TIMING,
+    CU_STREAM_NON_BLOCKING,
+};
 
 use super::*;
 
+fn async_gdn_commit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LEANSONIC_ASYNC_GDN_COMMIT")
+            .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE" | "off" | "OFF"))
+            .unwrap_or(true)
+    })
+}
+
+fn gdn_commit_persist_ctas(c: usize) -> u32 {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        std::env::var("LEANSONIC_GDN_COMMIT_CTAS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+    });
+    ov.unwrap_or(if c <= 16 { 160 } else { 220 })
+}
+
 impl Qwen4GpuEngine {
+    /// Non-blocking GPU-side barrier: orders `compute_stream` after any in-flight async GDN/PLE
+    /// commit on `commit_stream` (Issue #648). Zero-cost no-op when no commit is pending.
+    pub(super) fn wait_pending_gdn_commit(&self) -> Result<(), String> {
+        if let Some(vsnap) = &self.ms_verify_snap {
+            if vsnap.commit_pending.get() {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuStreamWaitEvent)(
+                            self.ctx.compute_stream,
+                            vsnap.ev_commit_done,
+                            0,
+                        ),
+                        "cuStreamWaitEvent(compute<-commit_done)",
+                    )?;
+                }
+                vsnap.commit_pending.set(false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Host-blocking drain of any in-flight async GDN/PLE commit on `commit_stream` (used before
+    /// default-stream `cuMemsetD8_v2` in `reset()` or `cuMemcpyDtoH_v2` in StateTier park/restore).
+    pub(super) fn sync_pending_gdn_commit(&self) -> Result<(), String> {
+        if let Some(vsnap) = &self.ms_verify_snap {
+            if vsnap.commit_pending.get() {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuStreamSynchronize)(vsnap.commit_stream),
+                        "cuStreamSynchronize(commit_stream)",
+                    )?;
+                }
+                vsnap.commit_pending.set(false);
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_ms_verify_snap(&mut self) -> Result<(), String> {
         if self.ms_verify_snap.is_some() {
             return Ok(());
@@ -23,7 +83,25 @@ impl Qwen4GpuEngine {
         let meta_bytes: &[u8] =
             unsafe { core::slice::from_raw_parts(gdn_meta.as_ptr().cast::<u8>(), 60 * 8) };
         let d_gdn_meta_u64 = DeviceBuf::from_host_bytes(&self.ctx, meta_bytes)?;
+        let mut commit_stream: CUstream = core::ptr::null_mut();
+        let mut ev_verify_done: CUevent = core::ptr::null_mut();
+        let mut ev_commit_done: CUevent = core::ptr::null_mut();
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamCreate)(&mut commit_stream, CU_STREAM_NON_BLOCKING),
+                "cuStreamCreate(ms_gdn_commit)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuEventCreate)(&mut ev_verify_done, CU_EVENT_DISABLE_TIMING),
+                "cuEventCreate(ms_verify_done)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuEventCreate)(&mut ev_commit_done, CU_EVENT_DISABLE_TIMING),
+                "cuEventCreate(ms_commit_done)",
+            )?;
+        }
         self.ms_verify_snap = Some(Q4MsVerifySnap {
+            ctx: Arc::clone(&self.ctx),
             max_b,
             gdn_qkv_raw: DeviceBuf::alloc_zeroed(&self.ctx, 30 * max_b * 8192 * 4)?,
             gdn_kv_norm: DeviceBuf::alloc_zeroed(&self.ctx, 30 * max_b * 6144 * 4)?,
@@ -35,6 +113,10 @@ impl Qwen4GpuEngine {
             d_commit_keeps: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 4)?,
             verify_graphs: std::collections::HashMap::new(),
             graph_failed: false,
+            commit_stream,
+            ev_verify_done,
+            ev_commit_done,
+            commit_pending: std::cell::Cell::new(false),
         });
         Ok(())
     }
@@ -83,6 +165,8 @@ impl Qwen4GpuEngine {
             return Err(format!("verify_batch_slots: B={b} > 256"));
         }
         self.ensure_ms_verify_snap()?;
+        // Order next verify's H2D & graph launch after any previous window's async GDN/PLE commit.
+        self.wait_pending_gdn_commit()?;
         let b_i32 = b as i32;
         let m_i32 = m_per as i32;
 
@@ -1329,6 +1413,30 @@ impl Qwen4GpuEngine {
                 "cuMemcpyHtoDAsync(ms_vf_keeps)",
             )?;
         }
+        let use_async_commit = async_gdn_commit_enabled();
+        let (commit_stream, ev_verify_done, ev_commit_done) = {
+            let vsnap = self.ms_verify_snap.as_ref().unwrap();
+            (
+                vsnap.commit_stream,
+                vsnap.ev_verify_done,
+                vsnap.ev_commit_done,
+            )
+        };
+        let target_stream = if use_async_commit {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuEventRecord)(ev_verify_done, self.ctx.compute_stream),
+                    "cuEventRecord(ms_verify_done)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuStreamWaitEvent)(commit_stream, ev_verify_done, 0),
+                    "cuStreamWaitEvent(commit<-verify_done)",
+                )?;
+            }
+            commit_stream
+        } else {
+            self.ctx.compute_stream
+        };
         {
             let mut ks = pf_ple_key;
             let mut ch_ptrs = d_slot_ptrs;
@@ -1342,7 +1450,24 @@ impl Qwen4GpuEngine {
                 (&mut ck as *mut CUdeviceptr).cast(),
                 (&mut mm as *mut i32).cast(),
             ];
-            self.launch(self.fns.ms_ple_gate_conv_commit, 4, c as u32, 256, &mut a)?;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuLaunchKernel)(
+                        self.fns.ms_ple_gate_conv_commit,
+                        4,
+                        c as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        target_stream,
+                        a.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "launch(ms_ple_gate_conv_commit)",
+                )?;
+            }
         }
         {
             let mut qraw = gdn_qkv_raw_base;
@@ -1359,14 +1484,24 @@ impl Qwen4GpuEngine {
                 (&mut mm as *mut i32).cast(),
                 (&mut bs as *mut i32).cast(),
             ];
-            self.launch_3d(
-                self.fns.ms_gdn_conv_commit_all,
-                64,
-                c as u32,
-                30,
-                128,
-                &mut a,
-            )?;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuLaunchKernel)(
+                        self.fns.ms_gdn_conv_commit_all,
+                        64,
+                        c as u32,
+                        30,
+                        128,
+                        1,
+                        1,
+                        0,
+                        target_stream,
+                        a.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "launch(ms_gdn_conv_commit_all)",
+                )?;
+            }
         }
         {
             let mut kvn = gdn_kv_norm_base;
@@ -1377,24 +1512,87 @@ impl Qwen4GpuEngine {
             let mut ck = d_commit_keeps;
             let mut mm = m_i32;
             let mut bs = snap_max_b as i32;
-            let mut a: [*mut c_void; 8] = [
-                (&mut kvn as *mut CUdeviceptr).cast(),
-                (&mut aa as *mut CUdeviceptr).cast(),
-                (&mut bb as *mut CUdeviceptr).cast(),
-                (&mut gm as *mut CUdeviceptr).cast(),
-                (&mut sp as *mut CUdeviceptr).cast(),
-                (&mut ck as *mut CUdeviceptr).cast(),
-                (&mut mm as *mut i32).cast(),
-                (&mut bs as *mut i32).cast(),
-            ];
-            self.launch_3d(
-                self.fns.ms_gdn_ssm_commit_all,
-                32,
-                c as u32,
-                30,
-                256,
-                &mut a,
-            )?;
+            let persist_ctas = if use_async_commit {
+                gdn_commit_persist_ctas(c)
+            } else {
+                0
+            };
+            if persist_ctas > 0 {
+                let mut cc = c as i32;
+                let total_tasks = (30 * c * 32) as u32;
+                let grid_x = persist_ctas.min(total_tasks).max(1);
+                let mut a: [*mut c_void; 9] = [
+                    (&mut kvn as *mut CUdeviceptr).cast(),
+                    (&mut aa as *mut CUdeviceptr).cast(),
+                    (&mut bb as *mut CUdeviceptr).cast(),
+                    (&mut gm as *mut CUdeviceptr).cast(),
+                    (&mut sp as *mut CUdeviceptr).cast(),
+                    (&mut ck as *mut CUdeviceptr).cast(),
+                    (&mut mm as *mut i32).cast(),
+                    (&mut bs as *mut i32).cast(),
+                    (&mut cc as *mut i32).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuLaunchKernel)(
+                            self.fns.ms_gdn_ssm_commit_all_persist,
+                            grid_x,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            target_stream,
+                            a.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "launch(ms_gdn_ssm_commit_all_persist)",
+                    )?;
+                }
+            } else {
+                let mut a: [*mut c_void; 8] = [
+                    (&mut kvn as *mut CUdeviceptr).cast(),
+                    (&mut aa as *mut CUdeviceptr).cast(),
+                    (&mut bb as *mut CUdeviceptr).cast(),
+                    (&mut gm as *mut CUdeviceptr).cast(),
+                    (&mut sp as *mut CUdeviceptr).cast(),
+                    (&mut ck as *mut CUdeviceptr).cast(),
+                    (&mut mm as *mut i32).cast(),
+                    (&mut bs as *mut i32).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuLaunchKernel)(
+                            self.fns.ms_gdn_ssm_commit_all,
+                            32,
+                            c as u32,
+                            30,
+                            256,
+                            1,
+                            1,
+                            0,
+                            target_stream,
+                            a.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "launch(ms_gdn_ssm_commit_all)",
+                    )?;
+                }
+            }
+        }
+        if use_async_commit {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuEventRecord)(ev_commit_done, commit_stream),
+                    "cuEventRecord(ms_commit_done)",
+                )?;
+            }
+            self.ms_verify_snap
+                .as_ref()
+                .unwrap()
+                .commit_pending
+                .set(true);
         }
 
         if let Some(df2) = &mut self.dflash2 {

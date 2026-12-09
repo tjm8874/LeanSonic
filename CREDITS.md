@@ -76,6 +76,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     CUDA launch audit (`basalt#1795` / `76078c1c` & `7caf2a0e`, `MIT License` — Issue `#629`):
     clean-room self-audit adding open-by-default non-strict object schema compilation and
     `b * top_k <= 65535` chunk caps across FP8/BF16/FLIST MoE prefill; zero external code copied.
+  - Auxiliary-stream persistent-CTA batched GDN state commit overlapped with speculative drafting
+    (`14e0a6c2`, `MIT License` — Issue `#648`): clean-room architectural inspiration for running
+    multi-slot GDN/PLE state commit on a dedicated non-blocking `commit_stream` with bounded
+    persistent CTAs and cache-streaming (`__ldcs` / `__stcs`) L2 protection alongside `DFlash 2`
+    batched drafting on `compute_stream`; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
