@@ -795,3 +795,183 @@ fn openai_request_per_request_script_filter_override_parses_cleanly() {
     .expect("parse omitted script_filter");
     assert_eq!(req_default.script_filter, None);
 }
+
+struct MaxCtxRejectBackend {
+    max_ctx: usize,
+    generate_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ServingBackend for MaxCtxRejectBackend {
+    fn backend_label(&self) -> String {
+        format!("test-max-ctx-{}", self.max_ctx)
+    }
+
+    fn model_ids(&self) -> Vec<String> {
+        vec!["qwen4-35b-a3b".to_string()]
+    }
+
+    fn validate_request(&self, req: &GenerationRequest) -> Result<(), PreStreamError> {
+        let prompt_toks = tokenize_prompt(&req.prompt).len();
+        if prompt_toks + req.max_tokens > self.max_ctx {
+            return Err(PreStreamError::context_length_exceeded(
+                prompt_toks,
+                req.max_tokens,
+                self.max_ctx,
+            ));
+        }
+        Ok(())
+    }
+
+    fn generate(
+        &self,
+        req: &GenerationRequest,
+        slot_id: usize,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(execute_generation_on_slot(req, slot_id, |_, piece| {
+            on_delta(piece);
+        }))
+    }
+}
+
+fn assert_prestream_context_exceeded_http_400(raw_http_response: &str) -> Result<(), String> {
+    if !raw_http_response.starts_with("HTTP/1.1 400 Bad Request\r\n") {
+        return Err(format!(
+            "expected HTTP/1.1 400 Bad Request, got prefix: {:?}",
+            &raw_http_response[..raw_http_response.len().min(64)]
+        ));
+    }
+    if raw_http_response.contains("text/event-stream") || raw_http_response.contains("200 OK") {
+        return Err("SSE 200 OK headers leaked on context_length_exceeded".to_string());
+    }
+    if !raw_http_response.contains("\"code\":\"context_length_exceeded\"") {
+        return Err("missing OpenAI error code context_length_exceeded".to_string());
+    }
+    if !raw_http_response.contains("\"type\":\"invalid_request_error\"") {
+        return Err("missing OpenAI error type invalid_request_error".to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn stream_true_context_length_exceeded_returns_http_400_before_sse_headers() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(MaxCtxRejectBackend {
+        max_ctx: 16,
+        generate_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let srv_shutdown = Arc::clone(&shutdown);
+    let srv_backend: Arc<dyn ServingBackend> = backend.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = serve_openai_http_with_listener_and_backend(
+            listener,
+            "qwen4-35b-a3b".to_string(),
+            srv_backend,
+            srv_shutdown,
+        );
+    });
+
+    // 1. Over-context `stream: true` request MUST return HTTP 400 BEFORE any SSE headers.
+    let body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hello world"}],"max_tokens":32,"stream":true}"#;
+    let req_http = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut client = TcpStream::connect(addr).expect("connect to test server");
+    client
+        .write_all(req_http.as_bytes())
+        .expect("write request");
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).expect("read response");
+    assert_prestream_context_exceeded_http_400(&resp).expect("pre-stream HTTP 400 contract");
+    assert_eq!(
+        backend.generate_calls.load(Ordering::SeqCst),
+        0,
+        "backend.generate() must never be invoked when validate_request rejects"
+    );
+
+    // 2. Valid `stream: true` + `include_usage: true` request MUST succeed with SSE 200 + coalesced terminal burst.
+    let ok_body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":true,"stream_options":{"include_usage":true}}"#;
+    let ok_http = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+        ok_body.len()
+    );
+    let mut ok_client = TcpStream::connect(addr).expect("connect for valid stream");
+    ok_client
+        .write_all(ok_http.as_bytes())
+        .expect("write valid stream request");
+    let mut ok_resp = String::new();
+    ok_client
+        .read_to_string(&mut ok_resp)
+        .expect("read valid stream response");
+    assert!(
+        ok_resp.starts_with("HTTP/1.1 200 OK\r\n") && ok_resp.contains("text/event-stream"),
+        "valid stream request must return 200 SSE"
+    );
+    assert!(
+        ok_resp.contains("\"finish_reason\":\"length\"")
+            || ok_resp.contains("\"finish_reason\":\"stop\"")
+    );
+    assert!(ok_resp.contains("\"usage\":{\"prompt_tokens\":"));
+    assert!(ok_resp.ends_with("data: [DONE]\n\n"));
+    assert_eq!(backend.generate_calls.load(Ordering::SeqCst), 1);
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr);
+    let _ = handle.join();
+}
+
+#[test]
+fn planted_fault_detects_http_200_sse_on_context_length_exceeded() {
+    let broken_sse_200 = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n\
+        data: {\"error\":{\"message\":\"exceeds max_ctx\",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n";
+    assert!(
+        assert_prestream_context_exceeded_http_400(broken_sse_200).is_err(),
+        "planted-fault validator must reject HTTP 200 SSE error framing"
+    );
+}
+
+#[test]
+fn terminal_sse_burst_coalesces_finish_usage_and_done_in_single_buffer() {
+    let out = GenerationOutput {
+        model: "qwen4-35b-a3b".to_string(),
+        text: "ok".to_string(),
+        reasoning_content: String::new(),
+        token_ids: vec![1, 2],
+        step_logit_bits: vec![],
+        prefill_chunks_executed: 1,
+        finish_reason: FinishReason::Stop,
+        usage: OpenAiUsage::new(5, 2),
+        elapsed_ms: 1.0,
+    };
+
+    let mut guard = SseProtocolGuard::new();
+    guard.transition(SseFrameKind::RoleHeader).unwrap();
+    let burst = super::http_server::build_terminal_sse_burst(
+        &mut guard,
+        true,
+        "chatcmpl-test",
+        12345,
+        &out,
+        true,
+    );
+    assert!(guard.is_terminated());
+    let fin_pos = burst
+        .find("\"finish_reason\":\"stop\"")
+        .expect("finish frame");
+    let usage_pos = burst.find("\"total_tokens\":7").expect("usage frame");
+    let done_pos = burst.find("data: [DONE]\n\n").expect("done sentinel");
+    assert!(fin_pos < usage_pos && usage_pos < done_pos);
+}

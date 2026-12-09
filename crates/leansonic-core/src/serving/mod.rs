@@ -523,11 +523,51 @@ pub struct GenerationOutput {
     pub elapsed_ms: f64,
 }
 
+/// Structured pre-stream request validation error returned BEFORE HTTP 200 SSE headers are sent
+/// (`#654`, ensuring OpenAI-compatible clients receive `HTTP 400` + `"code":"context_length_exceeded"`
+/// even when `stream: true`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreStreamError {
+    pub code: &'static str,
+    pub error_type: &'static str,
+    pub message: String,
+}
+
+impl PreStreamError {
+    pub fn context_length_exceeded(
+        prompt_tokens: usize,
+        max_tokens: usize,
+        max_ctx: usize,
+    ) -> Self {
+        Self {
+            code: "context_length_exceeded",
+            error_type: "invalid_request_error",
+            message: format!(
+                "prompt_tokens ({prompt_tokens}) + max_tokens ({max_tokens}) exceeds server max_ctx ({max_ctx})"
+            ),
+        }
+    }
+
+    pub fn invalid_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            error_type: "invalid_request_error",
+            message: message.into(),
+        }
+    }
+}
+
 /// Pluggable execution backend for `leansonic serve` (`SyntheticServingBackend` for CPU `0-ULP`
 /// verification, or Blackwell GPU `Inkling2GpuEngine` / `Qwen38GpuEngine` when `--weights` is given).
 pub trait ServingBackend: Send + Sync {
     fn backend_label(&self) -> String;
     fn model_ids(&self) -> Vec<String>;
+    /// Lightweight pre-stream request admission check executed BEFORE `HTTP/1.1 200 OK` SSE headers
+    /// are written (`#654`). Backends enforcing `max_ctx` override this so `stream: true` requests
+    /// exceeding context length fail fast with `HTTP 400` + `"code":"context_length_exceeded"`.
+    fn validate_request(&self, _req: &GenerationRequest) -> Result<(), PreStreamError> {
+        Ok(())
+    }
     fn generate(
         &self,
         req: &GenerationRequest,

@@ -336,6 +336,33 @@ impl ServingBackend for Qwen4BatchServingBackend {
         vec!["qwen4-35b-a3b".to_string()]
     }
 
+    fn validate_request(
+        &self,
+        req: &GenerationRequest,
+    ) -> Result<(), leansonic_core::serving::PreStreamError> {
+        let effort = if req.thinking_disabled() {
+            "off"
+        } else {
+            req.reasoning_effort
+                .as_deref()
+                .unwrap_or(&self.default_effort)
+        };
+        let prompt_ids = self
+            .tok
+            .encode_qwen4_chat_turns(&request_chat_turns(req), effort);
+        let max_new = req.max_tokens.clamp(1, 32768);
+        if prompt_ids.len() + max_new > self.max_ctx {
+            return Err(
+                leansonic_core::serving::PreStreamError::context_length_exceeded(
+                    prompt_ids.len(),
+                    max_new,
+                    self.max_ctx,
+                ),
+            );
+        }
+        Ok(())
+    }
+
     fn generate(
         &self,
         req: &GenerationRequest,

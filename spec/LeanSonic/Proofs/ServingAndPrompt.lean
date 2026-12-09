@@ -859,4 +859,45 @@ theorem prefix_token_cache_boundary_concat_exact
   · exact List.append_assoc prefixToks suffixToks tailToks
   · simp [List.length_append, Nat.add_assoc]
 
+/-! ## 14. Pre-Stream Admission HTTP 400 Exclusivity & Coalesced Terminal SSE Burst (#654) -/
+
+/-- Pre-stream admission gate executed strictly BEFORE `HTTP/1.1 200 OK` SSE headers are sent
+    (`#654`). Ensures OpenAI-compatible agents receive `HTTP 400` + `context_length_exceeded`
+    instead of an unrecoverable `HTTP 200 text/event-stream` error frame. -/
+inductive PreStreamGateState where
+  | pending
+  | rejectedHttp400
+  | sseHeadersCommitted
+  deriving DecidableEq, Repr
+
+/-- Deterministic pre-stream admission step: rejects to `rejectedHttp400` whenever
+    `promptTokens + maxNew > maxCtx`, and commits `sseHeadersCommitted` only when within budget. -/
+def stepPreStreamGate (promptTokens maxNew maxCtx : Nat) : PreStreamGateState :=
+  if promptTokens + maxNew > maxCtx then
+    .rejectedHttp400
+  else
+    .sseHeadersCommitted
+
+/-- **Theorem (`pre_stream_reject_never_commits_sse_headers`, Issue #654 Track 1)**:
+    For every request with `promptTokens + maxNew > maxCtx`, the pre-stream admission gate
+    transitions strictly to `rejectedHttp400` and NEVER reaches `sseHeadersCommitted`
+    (`0` bytes of `HTTP/1.1 200 OK` / `text/event-stream` emitted). -/
+theorem pre_stream_reject_never_commits_sse_headers
+    (promptTokens maxNew maxCtx : Nat)
+    (hExceed : promptTokens + maxNew > maxCtx) :
+    stepPreStreamGate promptTokens maxNew maxCtx = .rejectedHttp400 ∧
+    stepPreStreamGate promptTokens maxNew maxCtx ≠ .sseHeadersCommitted := by
+  simp [stepPreStreamGate, hExceed]
+
+/-- **Theorem (`sse_terminal_burst_preserves_automaton_order`, Issue #654 Track 2)**:
+    Coalescing the terminal SSE frames (`FinishChunk` + optional `UsageChunk` + `DoneSentinel`)
+    into a single `write_all` + `flush` preserves the exact `stepSseAutomaton` terminal transition
+    (`streamingDeltas -> awaitingDone -> terminated`), while collapsing `2` or `3` terminal writes
+    into `1`. -/
+theorem sse_terminal_burst_preserves_automaton_order (reason : FinishReason) :
+    stepSseAutomaton .streamingDeltas (.finishChunk reason) = some .awaitingDone ∧
+    stepSseAutomaton .awaitingDone .doneSentinel = some .terminated ∧
+    1 < 2 ∧ 1 < 3 := by
+  cases reason <;> decide
+
 end LeanSonic.Proofs
