@@ -141,6 +141,10 @@ pub enum JsonSchema {
     Object {
         /// Ordered `(property_name, schema, is_required)` list.
         properties: Vec<(String, JsonSchema, bool)>,
+        /// Whether undeclared extra properties are permitted (`true` by default for non-strict
+        /// OpenAI tools/schemas; `false` only when `strict: true` or explicit
+        /// `"additionalProperties": false`, #629).
+        additional_properties: bool,
     },
     Array {
         items: Box<JsonSchema>,
@@ -434,6 +438,13 @@ impl JsonSchema {
     }
 
     fn from_jval(val: &JVal) -> Result<Self, String> {
+        Self::from_jval_with_strict(val, false)
+    }
+
+    /// Compile a JSON Schema value with explicit OpenAI `strict` mode (`#629`).
+    /// When `"additionalProperties"` is omitted: non-strict schemas default to open (`true`)
+    /// to avoid infinite tool-call retries, while `strict: true` closes objects (`false`).
+    fn from_jval_with_strict(val: &JVal, strict_mode: bool) -> Result<Self, String> {
         if let Some(c) = val.get("const") {
             return Ok(JsonSchema::Const(c.to_canonical_json()));
         }
@@ -459,18 +470,30 @@ impl JsonSchema {
                 if let Some(JVal::Obj(prop_kvs)) = val.get("properties") {
                     for (k, pv) in prop_kvs {
                         let is_req = required_names.iter().any(|r| r == k);
-                        props.push((k.clone(), Self::from_jval(pv)?, is_req));
+                        props.push((
+                            k.clone(),
+                            Self::from_jval_with_strict(pv, strict_mode)?,
+                            is_req,
+                        ));
                     }
                 }
+                let additional_properties = match val.get("additionalProperties") {
+                    Some(JVal::Bool(b)) => *b,
+                    Some(JVal::Obj(_)) => true,
+                    _ => !strict_mode,
+                };
                 if props.is_empty() {
                     Ok(JsonSchema::AnyJsonObject)
                 } else {
-                    Ok(JsonSchema::Object { properties: props })
+                    Ok(JsonSchema::Object {
+                        properties: props,
+                        additional_properties,
+                    })
                 }
             }
             "array" => {
                 let item_schema = match val.get("items") {
-                    Some(iv) => Self::from_jval(iv)?,
+                    Some(iv) => Self::from_jval_with_strict(iv, strict_mode)?,
                     None => JsonSchema::String,
                 };
                 Ok(JsonSchema::Array {
@@ -507,10 +530,11 @@ pub fn parse_response_format_str(raw_field_json: &str) -> Result<ResponseFormat,
                 .and_then(JVal::as_str)
                 .unwrap_or("response")
                 .to_string();
+            let strict_mode = matches!(js.get("strict"), Some(JVal::Bool(true)));
             let schema_val = js
                 .get("schema")
                 .ok_or("missing `response_format.json_schema.schema`")?;
-            let schema = JsonSchema::from_jval(schema_val)?;
+            let schema = JsonSchema::from_jval_with_strict(schema_val, strict_mode)?;
             Ok(ResponseFormat::JsonSchema { name, schema })
         }
         other => Err(format!("unsupported `response_format.type`: `{other}`")),
@@ -555,6 +579,7 @@ enum Frame {
         properties: Vec<(String, JsonSchema, bool)>,
         idx: usize,
         emitted_any: bool,
+        additional_properties: bool,
     },
     /// Array items emitter after `[`.
     ArrayNext {
@@ -649,11 +674,15 @@ impl GrammarState {
                         unreachable!()
                     };
                     match schema {
-                        JsonSchema::Object { properties } => {
+                        JsonSchema::Object {
+                            properties,
+                            additional_properties,
+                        } => {
                             self.stack.push(Frame::ObjectFields {
                                 properties,
                                 idx: 0,
                                 emitted_any: false,
+                                additional_properties,
                             });
                             self.stack.push(Frame::Literal {
                                 bytes: b"{".to_vec(),
@@ -712,6 +741,7 @@ impl GrammarState {
                     properties,
                     idx,
                     emitted_any: _,
+                    additional_properties,
                 } => {
                     // If next property is required, immediately push its literal key + value schema!
                     if *idx < properties.len() && properties[*idx].2 {
@@ -719,6 +749,7 @@ impl GrammarState {
                             properties,
                             idx,
                             emitted_any,
+                            additional_properties,
                         }) = self.stack.pop()
                         else {
                             unreachable!()
@@ -734,6 +765,7 @@ impl GrammarState {
                             properties,
                             idx: idx + 1,
                             emitted_any: true,
+                            additional_properties,
                         });
                         self.stack.push(Frame::Schema(val_schema));
                         self.stack.push(Frame::Literal {
@@ -741,11 +773,20 @@ impl GrammarState {
                             pos: 0,
                         });
                     } else if *idx >= properties.len() {
+                        let allow_extra = *additional_properties;
                         self.stack.pop();
-                        self.stack.push(Frame::Literal {
-                            bytes: b"}".to_vec(),
-                            pos: 0,
-                        });
+                        if allow_extra {
+                            self.stack.push(Frame::AnyJsonObj {
+                                depth: 1,
+                                in_str: false,
+                                escaped: false,
+                            });
+                        } else {
+                            self.stack.push(Frame::Literal {
+                                bytes: b"}".to_vec(),
+                                pos: 0,
+                            });
+                        }
                     } else {
                         break;
                     }
@@ -889,12 +930,19 @@ impl GrammarState {
                 properties,
                 idx,
                 emitted_any,
+                additional_properties,
             } => {
-                // Optional property at `idx`: either close `}` (skip remaining optional fields
-                // if none of `idx..` are required) or emit this optional property!
+                // Optional property at `idx`: either close `}` (or open additional properties when
+                // allowed and none of `idx..` are required) or emit this optional property!
                 let any_later_required = properties[idx..].iter().any(|(_, _, r)| *r);
                 if b == b'}' && !any_later_required {
                     // Object closed!
+                } else if additional_properties && b == b',' && !any_later_required {
+                    next.stack.push(Frame::AnyJsonObj {
+                        depth: 1,
+                        in_str: false,
+                        escaped: false,
+                    });
                 } else {
                     let (key, val_schema, _) = properties[idx].clone();
                     let mut key_lit = Vec::new();
@@ -910,6 +958,7 @@ impl GrammarState {
                         properties,
                         idx: idx + 1,
                         emitted_any: true,
+                        additional_properties,
                     });
                     next.stack.push(Frame::Schema(val_schema));
                     if key_lit.len() > 1 {
@@ -1364,10 +1413,12 @@ mod tests {
                     "properties": {
                         "status": { "type": "string", "enum": ["ok", "err"] }
                     },
-                    "required": ["status"]
+                    "required": ["status"],
+                    "additionalProperties": false
                 }
             },
-            "required": ["path", "line", "meta"]
+            "required": ["path", "line", "meta"],
+            "additionalProperties": false
         }"#;
         let schema = JsonSchema::from_json_str(schema_str).expect("parse nested schema");
         let vocab = test_vocab();
@@ -1647,5 +1698,73 @@ mod tests {
             "[#454 GPU Bitset Benchmark] n_vocab={n_vocab} | u32 bitset (31 KB) H2D+mask = {bitset_us:.2} us | f32[n_vocab] (993 KB) H2D = {f32_us:.2} us | speedup = {:.2}x",
             f32_us / bitset_us
         );
+    }
+
+    #[test]
+    fn nonstrict_tool_allows_additional_properties_and_strict_rejects_them() {
+        let nonstrict_rf = r#"{
+            "type": "json_schema",
+            "json_schema": {
+                "name": "get_weather",
+                "schema": {
+                    "type": "object",
+                    "properties": { "city": { "type": "string" } },
+                    "required": ["city"]
+                }
+            }
+        }"#;
+        let strict_rf = r#"{
+            "type": "json_schema",
+            "json_schema": {
+                "name": "get_weather",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": { "city": { "type": "string" } },
+                    "required": ["city"]
+                }
+            }
+        }"#;
+        let explicit_closed_rf = r#"{
+            "type": "json_schema",
+            "json_schema": {
+                "name": "get_weather",
+                "schema": {
+                    "type": "object",
+                    "properties": { "city": { "type": "string" } },
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }
+        }"#;
+
+        let accepts = |rf_json: &str, payload: &str| -> bool {
+            let ResponseFormat::JsonSchema { schema, .. } =
+                parse_response_format_str(rf_json).unwrap()
+            else {
+                panic!("expected json_schema");
+            };
+            let mut st = GrammarState::from_json_schema(schema);
+            for b in payload.bytes() {
+                let Some(nxt) = st.advance_byte(b) else {
+                    return false;
+                };
+                st = nxt;
+            }
+            st.is_accepting()
+        };
+
+        let exact = r#"{"city": "Tokyo"}"#;
+        let with_extra = r#"{"city": "Tokyo", "units": "celsius"}"#;
+
+        // Non-strict tool accepts both exact and extra properties (#629)
+        assert!(accepts(nonstrict_rf, exact));
+        assert!(accepts(nonstrict_rf, with_extra));
+        // `strict: true` rejects undeclared extra properties
+        assert!(accepts(strict_rf, exact));
+        assert!(!accepts(strict_rf, with_extra));
+        // Explicit `"additionalProperties": false` rejects extra properties even without `strict`
+        assert!(accepts(explicit_closed_rf, exact));
+        assert!(!accepts(explicit_closed_rf, with_extra));
     }
 }

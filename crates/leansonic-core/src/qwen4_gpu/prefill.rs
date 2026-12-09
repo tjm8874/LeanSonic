@@ -582,8 +582,13 @@ impl Qwen4GpuEngine {
             } else {
                 base_b
             };
-            // `pf_flist_quant_act` launches `gy = b * Q4_TOP_K` (`<= 65535` CUDA grid.y ceiling).
-            if self.is_flist {
+            // Non-NVFP4 MoE prefill kernels (`pf_quant_act_fp8_blk128`, `pf_moe_bf16_up_swiglu`,
+            // `pf_flist_quant_act`) launch `gy = b * Q4_TOP_K`, which must stay `<= 65535` (#629).
+            let has_non_nvfp4_moe = self
+                .layers
+                .first()
+                .is_some_and(|l| !matches!(l.moe, MoeWeightsGpu::Nvfp4 { .. }));
+            if self.is_flist || has_non_nvfp4_moe {
                 b_cap = b_cap.min(4096);
             }
             b_cap

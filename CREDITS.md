@@ -72,6 +72,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     architectural inspiration for `<= 32 MiB` chunked NVMe session eviction (`POSIX_FADV_DONTNEED`,
     incremental cell release, non-reentrant atomic commit) interleaved with foreground decode
     windows; zero external code copied.
+  - Non-strict tool `additionalProperties` default-open policy & `grid.y/z <= 65535` long-prompt
+    CUDA launch audit (`basalt#1795` / `76078c1c` & `7caf2a0e`, `MIT License` — Issue `#629`):
+    clean-room self-audit adding open-by-default non-strict object schema compilation and
+    `b * top_k <= 65535` chunk caps across FP8/BF16/FLIST MoE prefill; zero external code copied.
 
 ## Strata
 

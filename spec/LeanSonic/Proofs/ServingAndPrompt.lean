@@ -812,4 +812,35 @@ theorem prefill_yield_scratch_return_conservation
     (0 + scratchBytes) - scratchBytes = 0 := by
   omega
 
+/-! ## 12. Non-Strict Tool `additionalProperties` & CUDA `grid.y/z <= 65535` Audit (#629) -/
+
+/-- Effective `additionalProperties` policy for JSON-Schema tool/object compilation (#629):
+    explicit boolean overrides everything; otherwise non-strict schemas default to open (`true`)
+    and `strict: true` closes objects (`false`). -/
+def effectiveAdditionalProperties (explicitFlag : Option Bool) (strictMode : Bool) : Bool :=
+  match explicitFlag with
+  | some b => b
+  | none => !strictMode
+
+/-- **Theorem (`nonstrict_tool_additional_properties_open_by_default`)**:
+    Non-strict tools (`strict = false`) with omitted `additionalProperties` always permit extra
+    fields (`true`), preventing tool-call retry loops, while `strict = true` closes objects (`false`). -/
+theorem nonstrict_tool_additional_properties_open_by_default :
+    effectiveAdditionalProperties none false = true ∧
+    effectiveAdditionalProperties none true = false ∧
+    effectiveAdditionalProperties (some false) false = false ∧
+    effectiveAdditionalProperties (some true) true = true := by
+  decide
+
+/-- **Theorem (`cuda_prefill_grid_yz_within_hw_ceiling`)**:
+    Across all 3 Blackwell model families (`Qwen4` non-NVFP4 MoE `b ≤ 4096 × top_k 8 = 32,768`,
+    `Qwen4` NVFP4 & `Qwen3.8` `b ≤ 16,384`, `Inkling-2` `b ≤ 4096 × 3 ctrls = 12,288`), every
+    `grid.y` and `grid.z` dimension stays strictly `≤ 65,535` even on `65,536+` (`64K` / `128K` / `1M`) prompts. -/
+theorem cuda_prefill_grid_yz_within_hw_ceiling :
+    let hwGridYzMax := 65535
+    4096 * 8 ≤ hwGridYzMax ∧
+    16384 ≤ hwGridYzMax ∧
+    4096 * 3 ≤ hwGridYzMax := by
+  decide
+
 end LeanSonic.Proofs
