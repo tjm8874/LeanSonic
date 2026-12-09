@@ -37,6 +37,7 @@ leansonic dump-config --config leansonic.json
 | `LEANSONIC_LOOP_ADAPTER` | `--loop-adapter` | `model.loop_adapter` | Qwen3.8 モジュラー Looped Adapter のパス（safetensors ファイルまたはディレクトリ） |
 | `LEANSONIC_LOOP_PASSES` | `--loop-passes` | `model.loop_passes` | Looped Adapter パス数ポリシー（`1` = 48L 0-ULP バイパス、`2` = 64L ループ、`auto` = Thinking 時 2 / Direct 時 1） |
 | `LEANSONIC_KV` | `--kv` | `memory.kv_cache` | KV cache storage precision (auto selects optimal format per architecture) |
+| `LEANSONIC_PREFILL_DENSE_NVFP4` | `--prefill-dense-nvfp4` | `memory.prefill_dense_nvfp4` | Opt-in Qwen4 selective Dense NVFP4 (`mxf4nvf4`) + GDN WY FP8 TC prefill acceleration (`off` preserves `0-ULP`) |
 | `LEANSONIC_SPARSE_KV` | `--sparse-kv` | `memory.sparse_kv` | Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context |
 | `LEANSONIC_MEMT_SIDECAR` | `--memt-sidecar` | `memory.memt_sidecar` | Optional path to MemT persistent external memory sidecar weights (.safetensors) |
 | `LEANSONIC_MEMT_STATE` | `--memt-state` | `memory.memt_state` | Optional path to portable 12.58 MB MemT memory_state.safetensors file |

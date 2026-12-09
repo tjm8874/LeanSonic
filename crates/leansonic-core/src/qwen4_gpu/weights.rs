@@ -872,7 +872,9 @@ impl Qwen4GpuEngine {
 
         // Materialize fused `W8A8` (`FP8 mxf8f6f4` `581.8 TOP/s` default on `sm_120+`, or `INT8` fallback)
         // prefill planes (`~1.66 GiB`) when >= 8 GiB VRAM remains free (`0 B` on 16 GB Spilled tier!).
+        let prefill_dense_nvfp4 = PrefillDenseNvfp4Mode::from_env();
         let mut pf_layer_w8: Vec<Option<Q4LayerPfW8>> = Vec::with_capacity(Q4_LAYERS);
+        let mut pf_layer_nvfp4: Vec<Option<Q4LayerPfNvfp4>> = Vec::with_capacity(Q4_LAYERS);
         let mut pf_final_hc_w8: Option<(bool, Q4HcPfW8)> = None;
         let pf_w8_disabled = std::env::var("LEANSONIC_Q4_PF_W8").ok().as_deref() == Some("0")
             || std::env::var("LEANSONIC_EXACT_CROSS_SKU_PARITY")
@@ -1064,8 +1066,223 @@ impl Qwen4GpuEngine {
                     d_sc,
                 }))
             };
+            let quant_bf16_slice_nvfp4 =
+                |data: &[u8], rows: usize, cols: usize| -> Result<Option<Q4Nvfp4Mat>, String> {
+                    let Some(stg) = tmp_bf16.as_ref() else {
+                        return Ok(None);
+                    };
+                    if data.len() != rows * cols * 2 || data.len() > stg.byte_len {
+                        return Ok(None);
+                    }
+                    let codes = DeviceBuf::alloc_zeroed(&ctx, rows * (cols / 2))?;
+                    let scales = DeviceBuf::alloc_zeroed(&ctx, rows * (cols / 16))?;
+                    let gs = DeviceBuf::alloc_zeroed(&ctx, rows * 4)?;
+                    unsafe {
+                        check_cu(
+                            (ctx.api.cuMemcpyHtoDAsync_v2)(
+                                stg.ptr,
+                                data.as_ptr().cast(),
+                                data.len(),
+                                ctx.compute_stream,
+                            ),
+                            "cuMemcpyHtoDAsync(pf_nvfp4_stg)",
+                        )?;
+                    }
+                    let mut sp = stg.ptr;
+                    let mut oc = codes.ptr;
+                    let mut os = scales.ptr;
+                    let mut og = gs.ptr;
+                    let mut nr = rows as i32;
+                    let mut cl = cols as i32;
+                    let mut bf = 1i32;
+                    let mut args: [*mut core::ffi::c_void; 7] = [
+                        (&mut sp as *mut CUdeviceptr).cast(),
+                        (&mut oc as *mut CUdeviceptr).cast(),
+                        (&mut os as *mut CUdeviceptr).cast(),
+                        (&mut og as *mut CUdeviceptr).cast(),
+                        (&mut nr as *mut i32).cast(),
+                        (&mut cl as *mut i32).cast(),
+                        (&mut bf as *mut i32).cast(),
+                    ];
+                    let gx = if cols == 512 {
+                        rows.div_ceil(4) as u32
+                    } else {
+                        rows as u32
+                    };
+                    unsafe {
+                        check_cu(
+                            (ctx.api.cuLaunchKernel)(
+                                fns.pf_quant_nvfp4_1term,
+                                gx,
+                                1,
+                                1,
+                                128,
+                                1,
+                                1,
+                                0,
+                                ctx.compute_stream,
+                                args.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "q4_pf_quant_nvfp4_1term(dense_w)",
+                        )?;
+                    }
+                    Ok(Some(Q4Nvfp4Mat { codes, scales, gs }))
+                };
+            let quant_pair_bf16_nvfp4 = |data_a: &[u8],
+                                         rows_a: usize,
+                                         data_b: &[u8],
+                                         rows_b: usize,
+                                         cols: usize|
+             -> Result<Option<Q4Nvfp4Mat>, String> {
+                let Some(stg) = tmp_bf16.as_ref() else {
+                    return Ok(None);
+                };
+                let tot_rows = rows_a + rows_b;
+                let tot_bytes = tot_rows * cols * 2;
+                if data_a.len() != rows_a * cols * 2
+                    || data_b.len() != rows_b * cols * 2
+                    || tot_bytes > stg.byte_len
+                {
+                    return Ok(None);
+                }
+                let codes = DeviceBuf::alloc_zeroed(&ctx, tot_rows * (cols / 2))?;
+                let scales = DeviceBuf::alloc_zeroed(&ctx, tot_rows * (cols / 16))?;
+                let gs = DeviceBuf::alloc_zeroed(&ctx, tot_rows * 4)?;
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoDAsync_v2)(
+                            stg.ptr,
+                            data_a.as_ptr().cast(),
+                            data_a.len(),
+                            ctx.compute_stream,
+                        ),
+                        "cuMemcpyHtoDAsync(pf_nvfp4_pair_a)",
+                    )?;
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoDAsync_v2)(
+                            stg.ptr + data_a.len() as u64,
+                            data_b.as_ptr().cast(),
+                            data_b.len(),
+                            ctx.compute_stream,
+                        ),
+                        "cuMemcpyHtoDAsync(pf_nvfp4_pair_b)",
+                    )?;
+                }
+                let mut sp = stg.ptr;
+                let mut oc = codes.ptr;
+                let mut os = scales.ptr;
+                let mut og = gs.ptr;
+                let mut nr = tot_rows as i32;
+                let mut cl = cols as i32;
+                let mut bf = 1i32;
+                let mut args: [*mut core::ffi::c_void; 7] = [
+                    (&mut sp as *mut CUdeviceptr).cast(),
+                    (&mut oc as *mut CUdeviceptr).cast(),
+                    (&mut os as *mut CUdeviceptr).cast(),
+                    (&mut og as *mut CUdeviceptr).cast(),
+                    (&mut nr as *mut i32).cast(),
+                    (&mut cl as *mut i32).cast(),
+                    (&mut bf as *mut i32).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            fns.pf_quant_nvfp4_1term,
+                            tot_rows as u32,
+                            1,
+                            1,
+                            128,
+                            1,
+                            1,
+                            0,
+                            ctx.compute_stream,
+                            args.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "q4_pf_quant_nvfp4_1term(dense_pair)",
+                    )?;
+                }
+                Ok(Some(Q4Nvfp4Mat { codes, scales, gs }))
+            };
+            let want_pf_nvfp4 = want_pf_fp8 && prefill_dense_nvfp4.is_enabled();
             for (l, layer) in layers.iter().enumerate() {
                 let lp = format!("model.language_model.layers.{l}");
+                let nvfp4_entry = if want_pf_nvfp4 {
+                    let attn_in_vz = if l % 4 != 3 {
+                        let ap = format!("{lp}.linear_attn");
+                        let k_qkv = format!("{ap}.in_proj_qkv.weight");
+                        let k_z = format!("{ap}.in_proj_z.weight");
+                        match (sharded.get(&k_qkv), sharded.get(&k_z)) {
+                            (Some(tqkv), Some(tz))
+                                if tqkv.dtype == "BF16"
+                                    && tqkv.data.len() == 8192 * Q4_D * 2
+                                    && tz.dtype == "BF16"
+                                    && tz.data.len() == 4096 * Q4_D * 2 =>
+                            {
+                                // Slice rows [4096..8192) = V only (Q+K rows [0..4096) remain FP8!)
+                                let v_slice = &tqkv.data[4096 * Q4_D * 2..];
+                                quant_pair_bf16_nvfp4(v_slice, 4096, tz.data, 4096, Q4_D)?
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let attn_out = if l % 4 != 3 {
+                        let k_out = format!("{lp}.linear_attn.out_proj.weight");
+                        match sharded.get(&k_out) {
+                            Some(t) if t.dtype == "BF16" && t.data.len() == Q4_D * 4096 * 2 => {
+                                quant_bf16_slice_nvfp4(t.data, Q4_D, 4096)?
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        let k_o = format!("{lp}.self_attn.o_proj.weight");
+                        match sharded.get(&k_o) {
+                            Some(t) if t.dtype == "BF16" && t.data.len() == Q4_D * 4096 * 2 => {
+                                quant_bf16_slice_nvfp4(t.data, Q4_D, 4096)?
+                            }
+                            _ => None,
+                        }
+                    };
+                    let kg = format!("{lp}.mlp.shared_expert.gate_proj.weight");
+                    let ku = format!("{lp}.mlp.shared_expert.up_proj.weight");
+                    let kd = format!("{lp}.mlp.shared_expert.down_proj.weight");
+                    let sh_gu = match (sharded.get(&kg), sharded.get(&ku)) {
+                        (Some(tg), Some(tu))
+                            if tg.dtype == "BF16"
+                                && tg.data.len() == Q4_MOE_FF * Q4_D * 2
+                                && tu.dtype == "BF16"
+                                && tu.data.len() == Q4_MOE_FF * Q4_D * 2 =>
+                        {
+                            quant_pair_bf16_nvfp4(tg.data, Q4_MOE_FF, tu.data, Q4_MOE_FF, Q4_D)?
+                        }
+                        _ => None,
+                    };
+                    let sh_d = match sharded.get(&kd) {
+                        Some(td) if td.dtype == "BF16" && td.data.len() == Q4_D * Q4_MOE_FF * 2 => {
+                            quant_bf16_slice_nvfp4(td.data, Q4_D, Q4_MOE_FF)?
+                        }
+                        _ => None,
+                    };
+                    if attn_in_vz.is_some()
+                        || attn_out.is_some()
+                        || (sh_gu.is_some() && sh_d.is_some())
+                    {
+                        Some(Q4LayerPfNvfp4 {
+                            attn_in_vz,
+                            attn_out,
+                            sh_gu,
+                            sh_d,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                pf_layer_nvfp4.push(nvfp4_entry);
                 let fp8_entry =
                     if want_pf_fp8 {
                         if l % 4 != 3 {
@@ -1310,6 +1527,7 @@ impl Qwen4GpuEngine {
         } else {
             for _ in 0..Q4_LAYERS {
                 pf_layer_w8.push(None);
+                pf_layer_nvfp4.push(None);
             }
         }
         let (raw_free_after, _) = ctx.mem_info()?;
@@ -1491,7 +1709,9 @@ impl Qwen4GpuEngine {
             sm_count,
             l2_cache_bytes,
             pf_layer_w8,
+            pf_layer_nvfp4,
             pf_final_hc_w8,
+            prefill_dense_nvfp4,
             use_mxf4_moe_decode: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)
                 && std::env::var("LEANSONIC_Q4_TC_MOE")
                     .ok()

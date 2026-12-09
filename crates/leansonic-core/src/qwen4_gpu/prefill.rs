@@ -83,7 +83,7 @@ impl Qwen4GpuEngine {
         let mut d2 = n2;
         let mut d3 = n3;
         let mut sk = split_k;
-        let mut po = post_op & 0x2FF;
+        let mut po = post_op & 0x6FF;
         let mut args: [*mut c_void; 16] = [
             (&mut wi as *mut CUdeviceptr).cast(),
             (&mut ws as *mut CUdeviceptr).cast(),
@@ -2006,7 +2006,24 @@ impl Qwen4GpuEngine {
                     && next_hc_fuses_norm
                     && !matches!(self.layers[l].moe, MoeWeightsGpu::Bf16 { .. });
                 prev_sh_out_bf16 = false;
-                let used_fused_shared_w8 = if let Some((is_fp8_sh, sh)) = self.pf_layer_w8[l]
+                let mut x_nvfp4_shared_ready = false;
+                let used_fused_shared_w8 = if self.pf_try_shared_nvfp4(
+                    l,
+                    b,
+                    pf_x,
+                    pf_x_bf16,
+                    pf_qkv,
+                    pf_sh_g,
+                    pf_sh_u,
+                    pf_flist_xq,
+                    pf_flist_xsc,
+                    pf_sh_out,
+                    emit_sh_bf16,
+                )? {
+                    x_nvfp4_shared_ready = true;
+                    prev_sh_out_bf16 = emit_sh_bf16;
+                    true
+                } else if let Some((is_fp8_sh, sh)) = self.pf_layer_w8[l]
                     .as_ref()
                     .and_then(|w| w.shared.as_ref().map(|s| (w.is_fp8, s)))
                     .filter(|(is_fp8_sh, _)| {
@@ -2014,7 +2031,8 @@ impl Qwen4GpuEngine {
                             && self.pf_scratch.as_ref().is_some_and(|pf_ref| {
                                 pf_ref.pf_x_q8_fmt.get() == if *is_fp8_sh { 3 } else { 0 }
                             })
-                    }) {
+                    })
+                {
                     let mut wgi = sh.g_w.ptr;
                     let mut wgs = sh.g_sc.ptr;
                     let mut wui = sh.u_w.ptr;
@@ -2451,7 +2469,7 @@ impl Qwen4GpuEngine {
                                 self.fns.pf_moe_nvfp4_up_mxf4,
                                 self.fns.pf_moe_nvfp4_down_mxf4,
                             );
-                            {
+                            if !x_nvfp4_shared_ready || is_2t_up {
                                 let quant_up_bf16 = !is_2t_up
                                     && self
                                         .pf_scratch

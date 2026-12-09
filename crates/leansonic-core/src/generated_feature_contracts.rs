@@ -177,6 +177,7 @@ pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
 pub const FEATURE_INFRA_CONFIG_KEYS: &[&str] = &[
     "model.max_context",
     "memory.kv_cache",
+    "memory.prefill_dense_nvfp4",
     "memory.prefill_chunk",
     "memory.vram_reserve_mib",
     "serving.host",

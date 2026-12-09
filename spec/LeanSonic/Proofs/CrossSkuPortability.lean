@@ -356,6 +356,7 @@ def dynamicSmemOptInTable : List DynamicSmemOptInEntry :=
   , { kernelName := "q38_prefill_mxfp8_gemm_128",          moduleGroup := "qwen38_gdn_wy",  optInBytes := 52224 }
   , { kernelName := "q38_qsa_attn_sparse4_tc_i8",          moduleGroup := "qwen38_qsa",     optInBytes := 90112 }
   , { kernelName := "flist_quant_trellis_group128_wide",   moduleGroup := "flist_quant",    optInBytes := 73728 }
+  , { kernelName := "q4_pf_nvfp4_streamk_gemm",            moduleGroup := "qwen4_gpu",      optInBytes := 55296 }
   ]
 
 /-- Decidable check that every entry in the opt-in table fits within Blackwell's 100 KiB SMEM limit

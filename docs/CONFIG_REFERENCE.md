@@ -39,6 +39,7 @@ Every parameter node in `config.json` uses the canonical 4-field Self-Documented
 | `model.loop_adapter` | Optional path to Qwen3.8 / Qwen4 modular Looped Adapter | `non-empty filesystem path \| null` | `null` | `--loop-adapter` | `LEANSONIC_LOOP_ADAPTER` |
 | `model.loop_passes` | Looped Adapter passes (1 = 0-ULP bypass, 2/3 = looped, auto = thinking) | `"1" \| "2" \| "3" \| "auto"` | `"auto"` | `--loop-passes` | `LEANSONIC_LOOP_PASSES` |
 | `memory.kv_cache` | KV cache storage precision (auto selects optimal format per architecture) | `"auto" \| "fp16" \| "int8" \| "nvfp4"` | `"auto"` | `--kv` | `LEANSONIC_KV` |
+| `memory.prefill_dense_nvfp4` | Opt-in Qwen4 selective Dense NVFP4 (mxf4nvf4) + GDN WY FP8 TC prefill acceleration (off preserves 0-ULP) | `"off" \| "auto" \| "1term" \| "2term"` | `"off"` | `--prefill-dense-nvfp4` | `LEANSONIC_PREFILL_DENSE_NVFP4` |
 | `memory.sparse_kv` | Enable O(1) bounded-VRAM BasinKV sparse KV offload to Host RAM for long context | `true \| false` | `false` | `--sparse-kv` | `LEANSONIC_SPARSE_KV` |
 | `memory.memt_sidecar` | Optional path to MemT persistent external memory sidecar weights (.safetensors) | `non-empty filesystem path \| null` | `null` | `--memt-sidecar` | `LEANSONIC_MEMT_SIDECAR` |
 | `memory.memt_state` | Optional path to portable 12.58 MB MemT memory_state.safetensors file | `non-empty filesystem path \| null` | `null` | `--memt-state` | `LEANSONIC_MEMT_STATE` |

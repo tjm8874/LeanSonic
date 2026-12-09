@@ -92,4 +92,5 @@ pub const DYNAMIC_SMEM_OPTIN_TABLE: &[DynamicSmemOptInSpec] = &[
     DynamicSmemOptInSpec { kernel_name: "q38_prefill_mxfp8_gemm_128", module_group: "qwen38_gdn_wy", opt_in_bytes: 52224 },
     DynamicSmemOptInSpec { kernel_name: "q38_qsa_attn_sparse4_tc_i8", module_group: "qwen38_qsa", opt_in_bytes: 90112 },
     DynamicSmemOptInSpec { kernel_name: "flist_quant_trellis_group128_wide", module_group: "flist_quant", opt_in_bytes: 73728 },
+    DynamicSmemOptInSpec { kernel_name: "q4_pf_nvfp4_streamk_gemm", module_group: "qwen4_gpu", opt_in_bytes: 55296 },
 ];

@@ -6,6 +6,200 @@ use crate::cuda_ffi::CUdeviceptr;
 use super::*;
 
 impl Qwen4GpuEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pf_launch_nvfp4_streamk(
+        &self,
+        w: &Q4Nvfp4Mat,
+        x_codes: CUdeviceptr,
+        x_sc: CUdeviceptr,
+        x_gs: CUdeviceptr,
+        y0: CUdeviceptr,
+        y1: CUdeviceptr,
+        m: i32,
+        k: i32,
+        n0: i32,
+        y0_stride: i32,
+        y0_col_off: i32,
+        n1: i32,
+        post_op: i32,
+    ) -> Result<(), String> {
+        let n_tot = (n0 + n1) as u32;
+        let mn_tiles = (m as u32).div_ceil(128) * (n_tot / 128);
+        let gx = mn_tiles.min(self.sm_count).max(1);
+        let mut wc = w.codes.ptr;
+        let mut ws = w.scales.ptr;
+        let mut wg = w.gs.ptr;
+        let mut xc = x_codes;
+        let mut xs = x_sc;
+        let mut xg = x_gs;
+        let mut p0 = y0;
+        let mut p1 = y1;
+        let mut mv = m;
+        let mut kv = k;
+        let mut d0 = n0;
+        let mut ys = y0_stride;
+        let mut yc = y0_col_off;
+        let mut d1 = n1;
+        let mut po = post_op;
+        let mut args: [*mut c_void; 15] = [
+            (&mut wc as *mut CUdeviceptr).cast(),
+            (&mut ws as *mut CUdeviceptr).cast(),
+            (&mut wg as *mut CUdeviceptr).cast(),
+            (&mut xc as *mut CUdeviceptr).cast(),
+            (&mut xs as *mut CUdeviceptr).cast(),
+            (&mut xg as *mut CUdeviceptr).cast(),
+            (&mut p0 as *mut CUdeviceptr).cast(),
+            (&mut p1 as *mut CUdeviceptr).cast(),
+            (&mut mv as *mut i32).cast(),
+            (&mut kv as *mut i32).cast(),
+            (&mut d0 as *mut i32).cast(),
+            (&mut ys as *mut i32).cast(),
+            (&mut yc as *mut i32).cast(),
+            (&mut d1 as *mut i32).cast(),
+            (&mut po as *mut i32).cast(),
+        ];
+        self.launch_pdl_dyn(
+            self.fns.pf_nvfp4_streamk_gemm,
+            gx,
+            1,
+            512,
+            55_296,
+            &mut args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pf_launch_quant_nvfp4_1term(
+        &self,
+        src: CUdeviceptr,
+        out_codes: CUdeviceptr,
+        out_sc: CUdeviceptr,
+        out_gs: CUdeviceptr,
+        n_rows: usize,
+        cols: usize,
+        is_bf16: bool,
+    ) -> Result<(), String> {
+        let mut sp = src;
+        let mut oc = out_codes;
+        let mut os = out_sc;
+        let mut og = out_gs;
+        let mut nr = n_rows as i32;
+        let mut cl = cols as i32;
+        let mut bf = if is_bf16 { 1i32 } else { 0i32 };
+        let mut args: [*mut c_void; 7] = [
+            (&mut sp as *mut CUdeviceptr).cast(),
+            (&mut oc as *mut CUdeviceptr).cast(),
+            (&mut os as *mut CUdeviceptr).cast(),
+            (&mut og as *mut CUdeviceptr).cast(),
+            (&mut nr as *mut i32).cast(),
+            (&mut cl as *mut i32).cast(),
+            (&mut bf as *mut i32).cast(),
+        ];
+        let gx = if is_bf16 && cols == 512 {
+            n_rows.div_ceil(4) as u32
+        } else {
+            n_rows as u32
+        };
+        self.launch_pdl(self.fns.pf_quant_nvfp4_1term, gx, 1, 128, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pf_try_shared_nvfp4(
+        &self,
+        l: usize,
+        b: usize,
+        pf_x: CUdeviceptr,
+        pf_x_bf16: CUdeviceptr,
+        pf_qkv: CUdeviceptr,
+        pf_sh_g: CUdeviceptr,
+        pf_sh_u: CUdeviceptr,
+        pf_flist_xq: CUdeviceptr,
+        pf_flist_xsc: CUdeviceptr,
+        pf_sh_out: CUdeviceptr,
+        emit_sh_bf16: bool,
+    ) -> Result<bool, String> {
+        let Some((sh_gu, sh_d)) = self.pf_layer_nvfp4[l]
+            .as_ref()
+            .and_then(|nv| nv.sh_gu.as_ref().zip(nv.sh_d.as_ref()))
+            .filter(|_| b >= 32 && self.use_w4a4_1term_prefill)
+        else {
+            return Ok(false);
+        };
+        let b_i32 = b as i32;
+        let (x_codes, x_sc, x_gs) = (
+            pf_qkv,
+            pf_qkv + (1024 * b) as u64,
+            pf_qkv + (1152 * b) as u64,
+        );
+        let quant_bf16 = self
+            .pf_scratch
+            .as_ref()
+            .is_some_and(|pf_ref| pf_ref.x_bf16_src.get() == pf_x);
+        self.pf_launch_quant_nvfp4_1term(
+            if quant_bf16 { pf_x_bf16 } else { pf_x },
+            x_codes,
+            x_sc,
+            x_gs,
+            b,
+            Q4_D,
+            quant_bf16,
+        )?;
+        self.pf_launch_nvfp4_streamk(
+            sh_gu,
+            x_codes,
+            x_sc,
+            x_gs,
+            pf_sh_g,
+            pf_sh_u,
+            b_i32,
+            Q4_D as i32,
+            Q4_MOE_FF as i32,
+            Q4_MOE_FF as i32,
+            0,
+            Q4_MOE_FF as i32,
+            0,
+        )?;
+        let mid_codes = pf_flist_xq;
+        let mid_sc = pf_flist_xq + (b * (Q4_MOE_FF / 2)) as u64;
+        let mid_gs = pf_flist_xsc;
+        let mut sg_p = pf_sh_g;
+        let mut su_p = pf_sh_u;
+        let mut mc = mid_codes;
+        let mut ms = mid_sc;
+        let mut mg = mid_gs;
+        let mut nr = b_i32;
+        let mut a_sw: [*mut c_void; 6] = [
+            (&mut sg_p as *mut CUdeviceptr).cast(),
+            (&mut su_p as *mut CUdeviceptr).cast(),
+            (&mut mc as *mut CUdeviceptr).cast(),
+            (&mut ms as *mut CUdeviceptr).cast(),
+            (&mut mg as *mut CUdeviceptr).cast(),
+            (&mut nr as *mut i32).cast(),
+        ];
+        self.launch_pdl(
+            self.fns.pf_swiglu_quant_nvfp4_512,
+            (b as u32).div_ceil(4),
+            1,
+            128,
+            &mut a_sw,
+        )?;
+        self.pf_launch_nvfp4_streamk(
+            sh_d,
+            mid_codes,
+            mid_sc,
+            mid_gs,
+            pf_sh_out,
+            0,
+            b_i32,
+            Q4_MOE_FF as i32,
+            Q4_D as i32,
+            Q4_D as i32,
+            0,
+            0,
+            if emit_sh_bf16 { 0x200 } else { 0 },
+        )?;
+        Ok(true)
+    }
     #[inline]
     pub(super) fn step_attn_layer_decode(&self, l: usize, pass_idx: u8) -> Result<(), String> {
         let _nvtx = match &self.layers[l].attn {
@@ -486,24 +680,79 @@ impl Qwen4GpuEngine {
                 ) {
                     let req_fmt = if w8.is_fp8 { 3 } else { 0 };
                     if pf_ref.pf_x_q8_fmt.get() == req_fmt {
-                        self.pf_launch_w8a8_streamk(
-                            w8.attn_in_i8.ptr,
-                            w8.attn_in_sc.ptr,
-                            pf_ref.x_q8.ptr,
-                            pf_ref.x_sc.ptr,
-                            pf_qkv,
-                            pf_z,
-                            0,
-                            0,
-                            b_i32,
-                            Q4_D as i32,
-                            8192,
-                            4096,
-                            0,
-                            0,
-                            1,
-                            (if w8.is_fp8 { 0x100 } else { 0 }) | gdn_in_bf16_flag,
-                        )?;
+                        if let Some(vz_nv) = self.pf_layer_nvfp4[l]
+                            .as_ref()
+                            .and_then(|nv| nv.attn_in_vz.as_ref())
+                            .filter(|_| w8.is_fp8)
+                        {
+                            // Protected Q+K (`N=4096`) stays FP8 (`0x400` = row stride 8192);
+                            // V (`4096`) + Z (`4096`) run on `mxf4nvf4` NVFP4 (`4,096 FLOP/SM/clk`)!
+                            self.pf_launch_w8a8_streamk(
+                                w8.attn_in_i8.ptr,
+                                w8.attn_in_sc.ptr,
+                                pf_ref.x_q8.ptr,
+                                pf_ref.x_sc.ptr,
+                                pf_qkv,
+                                0,
+                                0,
+                                0,
+                                b_i32,
+                                Q4_D as i32,
+                                4096,
+                                0,
+                                0,
+                                0,
+                                1,
+                                0x100 | gdn_in_bf16_flag | 0x400,
+                            )?;
+                            let quant_bf16 = pf_ref.x_bf16_src.get() == pf_x;
+                            let x_codes = pf_ref.flist_xq.ptr;
+                            let x_sc = pf_ref.flist_xq.ptr + (b * (Q4_D / 2)) as u64;
+                            let x_gs = pf_ref.flist_xsc.ptr;
+                            self.pf_launch_quant_nvfp4_1term(
+                                if quant_bf16 { pf_ref.x_bf16.ptr } else { pf_x },
+                                x_codes,
+                                x_sc,
+                                x_gs,
+                                b,
+                                Q4_D,
+                                quant_bf16,
+                            )?;
+                            self.pf_launch_nvfp4_streamk(
+                                vz_nv,
+                                x_codes,
+                                x_sc,
+                                x_gs,
+                                pf_qkv,
+                                pf_z,
+                                b_i32,
+                                Q4_D as i32,
+                                4096,
+                                8192,
+                                4096,
+                                4096,
+                                gdn_in_bf16_flag,
+                            )?;
+                        } else {
+                            self.pf_launch_w8a8_streamk(
+                                w8.attn_in_i8.ptr,
+                                w8.attn_in_sc.ptr,
+                                pf_ref.x_q8.ptr,
+                                pf_ref.x_sc.ptr,
+                                pf_qkv,
+                                pf_z,
+                                0,
+                                0,
+                                b_i32,
+                                Q4_D as i32,
+                                8192,
+                                4096,
+                                0,
+                                0,
+                                1,
+                                (if w8.is_fp8 { 0x100 } else { 0 }) | gdn_in_bf16_flag,
+                            )?;
+                        }
                         true
                     } else {
                         false
@@ -686,8 +935,13 @@ impl Qwen4GpuEngine {
                         (&mut wy_m as *mut CUdeviceptr).cast(),
                         (&mut wy_gend as *mut CUdeviceptr).cast(),
                     ];
+                    let use_wy_fp8 = self.prefill_dense_nvfp4.is_enabled();
                     self.launch_pdl(
-                        self.fns.pf_gdn_wy_prep_vconv_chunk64,
+                        if use_wy_fp8 {
+                            self.fns.pf_gdn_wy_prep_vconv_chunk64_fp8
+                        } else {
+                            self.fns.pf_gdn_wy_prep_vconv_chunk64
+                        },
                         32,
                         n_chunks as u32,
                         128,
@@ -723,13 +977,23 @@ impl Qwen4GpuEngine {
                         (&mut ss as *mut CUdeviceptr).cast(),
                         (&mut ro as *mut CUdeviceptr).cast(),
                     ];
-                    self.launch_pdl(
-                        self.fns.pf_gdn_wy_scan_128cta_chunk64,
-                        96,
-                        1,
-                        192,
-                        &mut a_scan,
-                    )?;
+                    if use_wy_fp8 {
+                        self.launch_pdl(
+                            self.fns.pf_gdn_wy_scan_128cta_chunk64_fp8,
+                            128,
+                            1,
+                            128,
+                            &mut a_scan,
+                        )?;
+                    } else {
+                        self.launch_pdl(
+                            self.fns.pf_gdn_wy_scan_128cta_chunk64,
+                            96,
+                            1,
+                            192,
+                            &mut a_scan,
+                        )?;
+                    }
                     let _ = self.fns.pf_gdn_wy_scan_chunk64;
                 } else {
                     {
@@ -826,6 +1090,69 @@ impl Qwen4GpuEngine {
                         )?;
                     }
                     _ => {
+                        if let (Some(out_nv), Some(pf_ref)) = (
+                            self.pf_layer_nvfp4[l]
+                                .as_ref()
+                                .and_then(|nv| nv.attn_out.as_ref()),
+                            self.pf_scratch
+                                .as_ref()
+                                .filter(|pf_ref| b >= 32 && b * 4096 * 2 <= pf_ref.x_bf16.byte_len),
+                        ) {
+                            let mut ro = pf_attn_raw;
+                            let mut z = pf_z;
+                            let mut nw = norm_w.ptr;
+                            let mut ao_null: CUdeviceptr = 0;
+                            let mut aob = pf_ref.x_bf16.ptr;
+                            let mut oq_null: CUdeviceptr = 0;
+                            let mut osc_null: CUdeviceptr = 0;
+                            let mut qf = if gdn_bf16_io { 0x100i32 } else { -1i32 };
+                            let mut args: [*mut c_void; 8] = [
+                                (&mut ro as *mut CUdeviceptr).cast(),
+                                (&mut z as *mut CUdeviceptr).cast(),
+                                (&mut nw as *mut CUdeviceptr).cast(),
+                                (&mut ao_null as *mut CUdeviceptr).cast(),
+                                (&mut aob as *mut CUdeviceptr).cast(),
+                                (&mut oq_null as *mut CUdeviceptr).cast(),
+                                (&mut osc_null as *mut CUdeviceptr).cast(),
+                                (&mut qf as *mut i32).cast(),
+                            ];
+                            self.launch_pdl(
+                                self.fns.pf_gdn_out_norm_vec,
+                                4,
+                                b as u32,
+                                256,
+                                &mut args,
+                            )?;
+                            pf_ref.x_bf16_src.set(0);
+                            let x_codes = pf_ref.flist_xq.ptr;
+                            let x_sc = pf_ref.flist_xq.ptr + (b * 2048) as u64;
+                            let x_gs = pf_ref.flist_xsc.ptr;
+                            self.pf_launch_quant_nvfp4_1term(
+                                pf_ref.x_bf16.ptr,
+                                x_codes,
+                                x_sc,
+                                x_gs,
+                                b,
+                                4096,
+                                true,
+                            )?;
+                            self.pf_launch_nvfp4_streamk(
+                                out_nv,
+                                x_codes,
+                                x_sc,
+                                x_gs,
+                                pf_branch,
+                                0,
+                                b_i32,
+                                4096,
+                                Q4_D as i32,
+                                Q4_D as i32,
+                                0,
+                                0,
+                                if want_branch_bf16 { 0x200 } else { 0 },
+                            )?;
+                            return Ok(want_branch_bf16);
+                        }
                         let pf_out_plane = self.pf_layer_w8[l]
                             .as_ref()
                             .and_then(|w| w.attn_out_i8.as_ref().map(|p| (w.is_fp8, p)));
@@ -1326,13 +1653,26 @@ impl Qwen4GpuEngine {
                             .map_or((false, 0, 0), |pf_ref| {
                                 (true, pf_ref.flist_xq.ptr, pf_ref.flist_xsc.ptr)
                             });
-                        if can_fuse_o_q {
+                        let pf_o_nv = self.pf_layer_nvfp4[l]
+                            .as_ref()
+                            .and_then(|nv| nv.attn_out.as_ref());
+                        let use_o_nv = pf_o_nv.is_some()
+                            && self.pf_scratch.as_ref().is_some_and(|pf_ref| {
+                                (self.kv_mode != 2 || b >= 512)
+                                    && b >= 32
+                                    && b * 4096 * 2 <= pf_ref.x_bf16.byte_len
+                            });
+                        if can_fuse_o_q || use_o_nv {
                             let mut ao_null: CUdeviceptr = 0;
-                            let mut aob_null: CUdeviceptr = 0;
-                            let mut qf = o_qfmt;
+                            let mut aob_null: CUdeviceptr = if use_o_nv {
+                                self.pf_scratch.as_ref().unwrap().x_bf16.ptr
+                            } else {
+                                0
+                            };
+                            let mut qf = if use_o_nv { -1 } else { o_qfmt };
                             if sel_batch_ptr == 0 {
-                                let mut oq = oq_ptr;
-                                let mut osc = osc_ptr;
+                                let mut oq = if use_o_nv { 0 } else { oq_ptr };
+                                let mut osc = if use_o_nv { 0 } else { osc_ptr };
                                 let mut a2: [*mut c_void; 15] = [
                                     (&mut qo as *mut CUdeviceptr).cast(),
                                     (&mut qg as *mut CUdeviceptr).cast(),
@@ -1360,8 +1700,8 @@ impl Qwen4GpuEngine {
                             } else {
                                 let dense_b = (2048 - start_pos).clamp(0, b_i32) as usize;
                                 if dense_b > 0 {
-                                    let mut oq_d = oq_ptr;
-                                    let mut osc_d = osc_ptr;
+                                    let mut oq_d = if use_o_nv { 0 } else { oq_ptr };
+                                    let mut osc_d = if use_o_nv { 0 } else { osc_ptr };
                                     let mut bb_d = dense_b as i32;
                                     let mut sel_null: CUdeviceptr = 0;
                                     let mut a_dense: [*mut c_void; 15] = [
@@ -1393,8 +1733,21 @@ impl Qwen4GpuEngine {
                                     let sparse_b = b - dense_b;
                                     let mut qo_s = qo + (dense_b * 4096 * 4) as u64;
                                     let mut qg_s = qg + (dense_b * 4096 * 4) as u64;
-                                    let mut oq_s = oq_ptr + (dense_b * 1024 * 4) as u64;
-                                    let mut osc_s = osc_ptr + (dense_b * 32 * 4) as u64;
+                                    let mut aob_s = if use_o_nv {
+                                        aob_null + (dense_b * 4096 * 2) as u64
+                                    } else {
+                                        0
+                                    };
+                                    let mut oq_s = if use_o_nv {
+                                        0
+                                    } else {
+                                        oq_ptr + (dense_b * 1024 * 4) as u64
+                                    };
+                                    let mut osc_s = if use_o_nv {
+                                        0
+                                    } else {
+                                        osc_ptr + (dense_b * 32 * 4) as u64
+                                    };
                                     let mut sp_s = start_pos + dense_b as i32;
                                     let mut bb_s = sparse_b as i32;
                                     let mut sel_s = sel_batch_ptr + (dense_b * 512 * 4) as u64;
@@ -1406,7 +1759,7 @@ impl Qwen4GpuEngine {
                                         (&mut ks as *mut CUdeviceptr).cast(),
                                         (&mut vs as *mut CUdeviceptr).cast(),
                                         (&mut ao_null as *mut CUdeviceptr).cast(),
-                                        (&mut aob_null as *mut CUdeviceptr).cast(),
+                                        (&mut aob_s as *mut CUdeviceptr).cast(),
                                         (&mut oq_s as *mut CUdeviceptr).cast(),
                                         (&mut osc_s as *mut CUdeviceptr).cast(),
                                         (&mut qf as *mut i32).cast(),
@@ -1427,6 +1780,39 @@ impl Qwen4GpuEngine {
                                         &mut a_sparse,
                                     )?;
                                 }
+                            }
+                            if let (true, Some(out_nv), Some(pf_ref)) =
+                                (use_o_nv, pf_o_nv, self.pf_scratch.as_ref())
+                            {
+                                pf_ref.x_bf16_src.set(0);
+                                let x_codes = pf_ref.flist_xq.ptr;
+                                let x_sc = pf_ref.flist_xq.ptr + (b * 2048) as u64;
+                                let x_gs = pf_ref.flist_xsc.ptr;
+                                self.pf_launch_quant_nvfp4_1term(
+                                    pf_ref.x_bf16.ptr,
+                                    x_codes,
+                                    x_sc,
+                                    x_gs,
+                                    b,
+                                    4096,
+                                    true,
+                                )?;
+                                self.pf_launch_nvfp4_streamk(
+                                    out_nv,
+                                    x_codes,
+                                    x_sc,
+                                    x_gs,
+                                    pf_branch,
+                                    0,
+                                    b_i32,
+                                    4096,
+                                    Q4_D as i32,
+                                    Q4_D as i32,
+                                    0,
+                                    0,
+                                    if want_branch_bf16 { 0x200 } else { 0 },
+                                )?;
+                                return Ok(want_branch_bf16);
                             }
                             if let Some((is_fp8_o, (oi, os))) = pf_o_plane {
                                 self.pf_launch_w8a8_streamk(
