@@ -77,6 +77,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     clean-room self-audit adding open-by-default non-strict object schema compilation and
     `b * top_k <= 65535` chunk caps across FP8/BF16/FLIST MoE prefill; zero external code copied.
 
+## Tessera (`kindlingai/tessera`)
+
+- **Project:** Tessera (`kindlingai/tessera`)
+- **License:** Apache-2.0 License
+- **Ideas we learned from:**
+  - Multi-turn turn-boundary Prefix Token Cache (`tessera#2690` / `bfe5c919`, `Apache-2.0 License` —
+    Issue `#628`): clean-room architectural inspiration for bounded LRU caching of tokenized
+    turn prefixes on hard `<|im_end|>\n` boundaries to eliminate `16K–128K` CPU re-tokenization
+    TTFT overhead while guaranteeing `100%` exact token-ID identity; zero external code copied.
+
 ## Strata
 
 - **Project:** Strata

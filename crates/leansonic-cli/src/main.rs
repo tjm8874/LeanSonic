@@ -2290,6 +2290,7 @@ struct Qwen4GpuServingBackend {
     default_effort: String,
     script_filter: leansonic_core::serving::ScriptFilterMode,
     ja_allow_bitset: Option<leansonic_core::grammar::AllowBitset>,
+    prefix_token_cache: Mutex<leansonic_core::qwen_bpe::PrefixTokenCache>,
 }
 
 impl ServingBackend for Qwen4GpuServingBackend {
@@ -2324,9 +2325,13 @@ impl ServingBackend for Qwen4GpuServingBackend {
                 .unwrap_or(&self.default_effort)
         };
         let thinking_off = is_qwen_thinking_disabled_effort(effort);
-        let prompt_ids = self
-            .tok
-            .encode_qwen4_chat_turns(&request_chat_turns(req), effort);
+        let turns = request_chat_turns(req);
+        let prompt_ids = match self.prefix_token_cache.lock() {
+            Ok(mut cache) => self
+                .tok
+                .encode_qwen4_chat_turns_cached(&mut cache, &turns, effort),
+            Err(_) => self.tok.encode_qwen4_chat_turns(&turns, effort),
+        };
         let max_new = req.max_tokens.clamp(1, 32768);
 
         let mut gpu = self
@@ -2694,6 +2699,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     default_effort: effort,
                     script_filter,
                     ja_allow_bitset,
+                    prefix_token_cache: Mutex::new(
+                        leansonic_core::qwen_bpe::PrefixTokenCache::new(64, 2_097_152),
+                    ),
                 })
             };
             let salt_cap = max_ctx.saturating_mul(16);

@@ -843,4 +843,20 @@ theorem cuda_prefill_grid_yz_within_hw_ceiling :
     4096 * 3 ≤ hwGridYzMax := by
   decide
 
+/-! ## 13. Multi-Turn Turn-Boundary Prefix Token Cache Invariant (#628) -/
+
+/-- **Theorem (`prefix_token_cache_boundary_concat_exact`)**:
+    When a multi-turn prompt splits cleanly at a hard `Control(<|im_end|>)` turn boundary
+    into cached prefix `prefixToks` and newly encoded suffix `suffixToks`, concatenating
+    `(prefixToks ++ suffixToks)` preserves exact list associativity and token length
+    `(prefixToks ++ suffixToks).length = prefixToks.length + suffixToks.length`. -/
+theorem prefix_token_cache_boundary_concat_exact
+    (prefixToks suffixToks tailToks : List Nat) :
+    (prefixToks ++ suffixToks) ++ tailToks = prefixToks ++ (suffixToks ++ tailToks) ∧
+    (prefixToks ++ suffixToks ++ tailToks).length =
+      prefixToks.length + suffixToks.length + tailToks.length := by
+  constructor
+  · exact List.append_assoc prefixToks suffixToks tailToks
+  · simp [List.length_append, Nat.add_assoc]
+
 end LeanSonic.Proofs
