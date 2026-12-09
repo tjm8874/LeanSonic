@@ -1,0 +1,67 @@
+{
+  "issue": 607,
+  "date": "2026-12-08",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "driver": "595.99.02",
+  "power_limit_w": 300,
+  "model": "Qwen4-35B-A3B NVFP4 (PresetB-Q6Q8, 40/40 VRAM)",
+  "abba_n": 5,
+  "trials": {
+    "T1A_fp8_streamk_bk128_2stage": {
+      "verdict": "KEPT",
+      "prefill_16k_int8_base_ms": 668.34,
+      "prefill_16k_int8_cand_ms": 658.52,
+      "prefill_16k_int8_base_tok_s": 24514.5,
+      "prefill_16k_int8_cand_tok_s": 24879.9,
+      "prefill_16k_int8_peak_tok_s": 25011.6,
+      "prefill_16k_int8_delta_pct": 1.49,
+      "prefill_16k_int8_wins": "5/5",
+      "prefill_64k_int8_base_ms": 2891.38,
+      "prefill_64k_int8_cand_ms": 2851.65,
+      "prefill_64k_int8_base_tok_s": 22666.0,
+      "prefill_64k_int8_cand_tok_s": 22981.8,
+      "prefill_64k_int8_peak_tok_s": 23157.3,
+      "prefill_64k_int8_delta_pct": 1.39,
+      "prefill_64k_int8_wins": "5/5",
+      "nsys_16k_fp8_streamk_ms_base": 196.09,
+      "nsys_16k_fp8_streamk_ms_cand": 183.31,
+      "zero_ulp": true,
+      "memcheck_errors": 0,
+      "sass_sm120a_fp8_streamk": { "reg": 124, "stack": 0, "local": 0, "dyn_smem_bytes": 67584, "odd_ur_ldgsts": 0 },
+      "sass_sm120a_w8a8_streamk": { "reg": 123, "stack": 0, "local": 0, "dyn_smem_bytes": 67584 },
+      "gate5_16k_fp16_ms": { "base": 696.59, "cand": 686.60, "zero_ulp": true },
+      "gate5_16k_nvfp4_ms": { "base": 691.64, "cand": 681.78, "zero_ulp": true },
+      "gate5_dflash2_struct_ms": { "base": 76.35, "cand": 76.31, "zero_ulp": true }
+    },
+    "T1B_fp8_streamk_bk128_3stage_99kib": {
+      "verdict": "REVERTED",
+      "vs": "T1A",
+      "prefill_16k_int8_delta_pct": -0.64,
+      "prefill_16k_int8_wins": "0/5",
+      "prefill_64k_int8_delta_pct": -0.68,
+      "prefill_64k_int8_wins": "0/5",
+      "zero_ulp": true,
+      "reason": "Blackwell 100 KiB SMEM carveout L1-cache starvation cliff"
+    },
+    "T2A_hc_norm4_uint4_halfwarp": {
+      "verdict": "REVERTED",
+      "vs": "T1A",
+      "prefill_16k_int8_delta_pct": 0.25,
+      "prefill_16k_int8_wins": "4/5",
+      "prefill_64k_int8_delta_pct": 0.09,
+      "prefill_64k_int8_wins": "3/5",
+      "zero_ulp": false,
+      "reason": "FP32 reduction-order change breaks Gate 3 0-ULP; kernel is GDDR7 BW-bound"
+    },
+    "T2B_hc_up_mix4_barrier_reduction": {
+      "verdict": "REVERTED",
+      "vs": "T1A",
+      "prefill_16k_int8_delta_pct": 0.01,
+      "prefill_16k_int8_wins": "2/5",
+      "prefill_64k_int8_delta_pct": 0.04,
+      "prefill_64k_int8_wins": "4/5",
+      "zero_ulp": true,
+      "reason": "2 CTAs/SM inter-CTA scheduling already hides barrier latency"
+    }
+  }
+}

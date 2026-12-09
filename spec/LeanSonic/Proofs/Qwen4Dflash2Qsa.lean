@@ -334,8 +334,8 @@ theorem q4_v2120_tree_verify_kernels_sm120_valid :
 def q4V2120Prefill28kKernels : List KernelResourceSpec := [
   launch "q4_pf_unpack_bq_to_i8"              256  14     0 4 120,
   launch "q4_pf_quant_bf16_to_e4m3"           256  17     0 4 120,
-  launch "q4_pf_fp8_streamk_gemm"             512 127 51200 1  64,
-  launch "q4_pf_w8a8_streamk_gemm"            512 116 51200 1  64,
+  launch "q4_pf_fp8_streamk_gemm"             512 124 67584 1  28,
+  launch "q4_pf_w8a8_streamk_gemm"            512 123 67584 1  28,
   launch "q4_pf_shared_gate_up_swiglu_w8a8"   256 127 21632 2  64,
   launch "q4_pf_bf16_inproj_ab_tc"            128  90 16384 3  64,
   launch "q4_pf_moe_router_top8_shgate"       256  40   160 4 120,
@@ -670,6 +670,32 @@ theorem q4_pf_moe_down_bk128_stages_and_smem_bounds (ks128 sub : Nat)
     guaranteeing zero signed 32-bit overflow. -/
 theorem q4_qsa_i8_pv_u8s8_accum_no_overflow :
     32 * 255 * 128 < 2147483647 := by
+  omega
+
+/-! ## Phase 22 (#607): FP8/INT8 Stream-K `BK=128` 2-Stage GEMM & HC Half-Warp Bounds -/
+
+/-- **Theorem (`q4_pf_fp8_streamk_bk128_smem_and_swizzle_bounds`)**:
+    In `q4_pf_fp8_streamk_gemm` / `q4_pf_w8a8_streamk_gemm` (`BM = 128`, `BN = 128`, `BK = 128`,
+    2-stage dynamic SMEM, `512` threads):
+    1. Dynamic SMEM `32,768 + 32,768 + 1,024 + 1,024 = 67,584 B ≤ 101,376 B` (`99 KiB` Blackwell
+       opt-in ceiling), and `67,584 + 1,024 = 68,608 B ≤ 102,400 B` (`100 KiB` carveout with
+       `28+ KiB` L1 intact, outperforming `99 KiB` 3-stage `5/5`).
+    2. `4` software-pipelined `kk ∈ [0, 4)` steps of `32` cover `BK = 128` exactly (`4 * 32 = 128`),
+       and every `ld_c8 ∈ [0, 8)` `uint4` (`16 B`) load stays inside `[0, 128)`. -/
+theorem q4_pf_fp8_streamk_bk128_smem_and_swizzle_bounds (kk ld_c8 : Nat)
+    (hkk : kk < 4) (hc8 : ld_c8 < 8) :
+    32768 + 32768 + 1024 + 1024 ≤ 101376 ∧
+    67584 + 1024 ≤ 102400 ∧
+    kk * 32 + 31 < 128 ∧
+    ld_c8 * 16 + 15 < 128 := by
+  omega
+
+/-- **Theorem (`q4_pf_hc_norm4_halfwarp_block128_bounds`)**:
+    For `Q4_D = 2048` split into `16` half-warps (`16` lanes × `8` contiguous elements = `128`),
+    every `(half_warp, lane16)` maps strictly inside `[0, 2048)` with `16 * 128 = 2048`. -/
+theorem q4_pf_hc_norm4_halfwarp_block128_bounds (half_warp lane16 : Nat)
+    (hhw : half_warp < 16) (hl : lane16 < 16) :
+    half_warp * 128 + lane16 * 8 + 7 < 2048 ∧ 16 * 128 = 2048 := by
   omega
 
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

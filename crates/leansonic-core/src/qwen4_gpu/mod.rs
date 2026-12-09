@@ -493,8 +493,20 @@ impl Q4Kernels {
             loop_mixer_finalize: load("q4_loop_mixer_finalize_f32")?,
             pf_unpack_bq_to_i8: load("q4_pf_unpack_bq_to_i8")?,
             pf_quant_bf16_to_e4m3: load("q4_pf_quant_bf16_to_e4m3")?,
-            pf_fp8_streamk_gemm: load("q4_pf_fp8_streamk_gemm")?,
-            pf_w8a8_streamk_gemm: load("q4_pf_w8a8_streamk_gemm")?,
+            pf_fp8_streamk_gemm: {
+                let f = load("q4_pf_fp8_streamk_gemm")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 67_584);
+                }
+                f
+            },
+            pf_w8a8_streamk_gemm: {
+                let f = load("q4_pf_w8a8_streamk_gemm")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 67_584);
+                }
+                f
+            },
             pf_shared_gate_up_swiglu_w8a8: load("q4_pf_shared_gate_up_swiglu_w8a8")?,
             pf_bf16_inproj_ab_tc: load("q4_pf_bf16_inproj_ab_tc")?,
             pf_moe_router_top8_shgate: load("q4_pf_moe_router_top8_shgate")?,
