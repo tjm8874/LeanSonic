@@ -2589,9 +2589,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
     ple_dst[3 * 8192 + ch] = ple_src[3 * 8192 + ch];
 }
 
-// V10b. Batched All-30-Layer GDN Recurrent SSM Rollback (`1` launch instead of `30` `q4_gdn_verify_8col` + `30` `q4_pf_gdn_conv_norm`!).
+// V10b. Batched All-30-Layer Q-less GDN Recurrent SSM Rollback / Commit (`1` launch, 8x CTA-coarsened, #627).
 // `rb_gdn_u64`: `[30 * 6]` `uint64_t` (`[saved_qkv_norm, saved_a, saved_b, a_log, dt_bias, ssm_state]` per GDN layer).
-// Grid: `(512, 30)`, Block: `256` (`8.13 KiB` SMEM -> `4 CTAs/SM = 32 warps/SM`, `0-ULP == q4_gdn_decode_step`, `STACK: 0`!).
+// Grid: `(64, 30)` (2 CTAs per `(hv, gi)`, 64 rows/CTA = 8 tiles x 8 rows), Block: `256` (`12.13 KiB` SMEM -> `4 CTAs/SM`,
+// `0` Q loads, `0` `S @ q`, `0` inner-loop global `v` loads, `0-ULP == q4_gdn_decode_step`, `STACK: 0`!).
 extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_gdn_ssm_all(
     const uint64_t* __restrict__ rb_gdn_u64,
     const int* __restrict__ step_metas,
@@ -2605,16 +2606,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_gdn_ssm_all(
     const uint16_t* __restrict__ dt_bias = reinterpret_cast<const uint16_t*>(row_p[4]);
     float* __restrict__ ssm_state        = reinterpret_cast<float*>(row_p[5]);
 
-    const int hv = static_cast<int>(blockIdx.x) >> 4;
-    const int tile = static_cast<int>(blockIdx.x) & 15;
+    const int hv = static_cast<int>(blockIdx.x) >> 1;
+    const int half = static_cast<int>(blockIdx.x) & 1;
     const int hk = hv >> 1;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int row = tile * 8 + warp;
-
-    const size_t row_off = (static_cast<size_t>(hv) * 128u + row) * 128u;
-    float4* __restrict__ s_ptr4 = reinterpret_cast<float4*>(ssm_state + row_off);
-    float4 s = s_ptr4[lane];
 
     const float al = ptx_exp(bf16_to_f32(a_log[hv]));
     const float db = bf16_to_f32(dt_bias[hv]);
@@ -2622,12 +2618,15 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_gdn_ssm_all(
     const int split_m = step_metas[33];
     const int win_branch_m = step_metas[34];
     const int tree_mode = step_metas[36];
+    const bool is_linear = (tree_mode == 0 && win_branch_m == 0);
     auto row_of = [&](int j) -> int {
+        if (is_linear) return j;
         if (tree_mode != 0) return step_metas[85 + j];
-        return (win_branch_m != 0 && j > split_parent) ? (split_m + (j - split_parent - 1)) : j;
+        return (j > split_parent) ? (split_m + (j - split_parent - 1)) : j;
     };
 
     __shared__ float4 s_k[16][32];
+    __shared__ float s_v[16][64];
     __shared__ float s_dec[16];
     __shared__ float s_bet[16];
 
@@ -2639,6 +2638,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_gdn_ssm_all(
             const int rj = row_of(j);
             const float* base = qkv_norm + static_cast<size_t>(rj) * 8192u;
             s_k[j][lane] = reinterpret_cast<const float4*>(base + 2048u + hk * 128u)[lane];
+            if (lane < 16) {
+                reinterpret_cast<float4*>(s_v[j])[lane] =
+                    reinterpret_cast<const float4*>(base + 4096u + hv * 128u + half * 64u)[lane];
+            }
         }
     }
     if (warp == 0 && lane < cnt) {
@@ -2649,23 +2652,31 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_gdn_ssm_all(
     }
     __syncthreads();
 
-    for (int j = 0; j < cnt; ++j) {
-        const int rj = row_of(j);
-        const float4 kv = s_k[j][lane];
-        const float v_row = qkv_norm[static_cast<size_t>(rj) * 8192u + 4096u + hv * 128u + row];
-        const float decay = s_dec[j];
-        const float beta = s_bet[j];
+    float* S_head = ssm_state + static_cast<size_t>(hv) * 128u * 128u;
+    #pragma unroll 1
+    for (int tile = 0; tile < 8; ++tile) {
+        const int loc_row = tile * 8 + warp;
+        const int row = half * 64 + loc_row;
+        float4* __restrict__ s_ptr4 = reinterpret_cast<float4*>(S_head + static_cast<size_t>(row) * 128u);
+        float4 s = s_ptr4[lane];
+        #pragma unroll 1
+        for (int j = 0; j < cnt; ++j) {
+            const float4 kv = s_k[j][lane];
+            const float v_row = s_v[j][loc_row];
+            const float decay = s_dec[j];
+            const float beta = s_bet[j];
 
-        s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
-        float pred = fmaf(s.x, kv.x, fmaf(s.y, kv.y, fmaf(s.z, kv.z, s.w * kv.w)));
-        pred = warp_sum(pred);
-        const float delta = (v_row - pred) * beta;
-        s.x = fmaf(delta, kv.x, s.x);
-        s.y = fmaf(delta, kv.y, s.y);
-        s.z = fmaf(delta, kv.z, s.z);
-        s.w = fmaf(delta, kv.w, s.w);
+            s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
+            float pred = fmaf(s.x, kv.x, fmaf(s.y, kv.y, fmaf(s.z, kv.z, s.w * kv.w)));
+            pred = warp_sum(pred);
+            const float delta = (v_row - pred) * beta;
+            s.x = fmaf(delta, kv.x, s.x);
+            s.y = fmaf(delta, kv.y, s.y);
+            s.z = fmaf(delta, kv.z, s.z);
+            s.w = fmaf(delta, kv.w, s.w);
+        }
+        s_ptr4[lane] = s;
     }
-    s_ptr4[lane] = s;
 }
 
 // SM1. Stage 1 of Top-64 Sampling Candidate Extraction (`64` chunks x `3,880` tokens = `248,320` vocab!).

@@ -785,7 +785,7 @@ impl Qwen4GpuEngine {
                         (&mut bb as *mut i32).cast(),
                         (&mut sm_null as *mut CUdeviceptr).cast(),
                     ];
-                    self.launch(self.fns.gdn_verify_8col, 512, 1, 256, &mut args)?;
+                    self.launch(self.fns.gdn_verify_8col, 256, 1, 256, &mut args)?;
                 }
                 match (
                     out_proj,

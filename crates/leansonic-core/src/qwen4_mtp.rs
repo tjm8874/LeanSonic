@@ -3898,7 +3898,7 @@ impl Qwen4GpuEngine {
                 (&mut sm2 as *mut CUdeviceptr).cast(),
                 (&mut kk as *mut i32).cast(),
             ];
-            return self.launch(self.fns.rb_gdn_ssm_all, 512, 30, 256, &mut a_ssm);
+            return self.launch(self.fns.rb_gdn_ssm_all, 64, 30, 256, &mut a_ssm);
         }
         if let Some(ple) = &self.layers[1].ple {
             unsafe {
@@ -3971,7 +3971,7 @@ impl Qwen4GpuEngine {
                         (&mut kk as *mut i32).cast(),
                         (&mut sm_null as *mut CUdeviceptr).cast(),
                     ];
-                    self.launch(self.fns.gdn_verify_8col, 512, 1, 256, &mut av)?;
+                    self.launch(self.fns.gdn_verify_8col, 256, 1, 256, &mut av)?;
                     g_idx += 1;
                 }
                 AttnLayerGpu::Qsa {
@@ -4352,7 +4352,7 @@ impl Qwen4GpuEngine {
                             (&mut bb as *mut i32).cast(),
                             (&mut sm as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch_pdl(self.fns.gdn_verify_8col, 512, 1, 256, &mut av)?;
+                        self.launch_pdl(self.fns.gdn_verify_8col, 256, 1, 256, &mut av)?;
                     }
                     {
                         let mut ro = pf_attn_raw;
