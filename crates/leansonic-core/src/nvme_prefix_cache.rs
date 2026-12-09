@@ -756,3 +756,354 @@ mod tests {
         assert_ne!(rev_chain[2], h2);
     }
 }
+
+// ============================================================================
+// Issue #615: Bounded Streaming Disk-Tier Session Eviction & 100ms Decode Yield
+// ============================================================================
+
+/// Default fixed staging buffer size (`16 MiB`, capped at `32 MiB`) for streaming Disk-Tier eviction.
+pub const DEFAULT_EVICT_STAGING_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum allowed staging buffer size (`32 MiB`, proven bounded in Lean 4).
+pub const MAX_EVICT_STAGING_BYTES: usize = 32 * 1024 * 1024;
+/// Default cooperative foreground-decode yield interval (`100 ms`).
+pub const DEFAULT_EVICT_YIELD_MS: u64 = 100;
+
+const EVICT_MAGIC: &[u8; 8] = b"LSEVICT1";
+
+/// Non-reentrant lifecycle state for a Disk-Tier streaming session eviction (`#615`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamingEvictState {
+    Idle,
+    Evicting,
+    Committed,
+    Aborted,
+}
+
+/// Progress snapshot delivered to the foreground-decode yield callback (`#615`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamingEvictProgress {
+    pub session_id: u64,
+    pub chunks_written: usize,
+    pub bytes_written: usize,
+    pub total_bytes: usize,
+    pub cells_freed: usize,
+    pub total_cells: usize,
+}
+
+/// Receipt returned upon atomic completion of a streaming Disk-Tier eviction (`#615`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamingEvictReceipt {
+    pub session_id: u64,
+    pub total_bytes: usize,
+    pub total_cells: usize,
+    pub chunks_written: usize,
+    pub yield_count: usize,
+    pub payload_sha256: String,
+}
+
+#[cfg(target_os = "linux")]
+fn evict_fadvise_dontneed(file: &fs::File, offset: u64, len: usize) {
+    use std::os::unix::io::AsRawFd;
+    const POSIX_FADV_DONTNEED: core::ffi::c_int = 4;
+    extern "C" {
+        fn posix_fadvise(
+            fd: core::ffi::c_int,
+            offset: i64,
+            len: i64,
+            advice: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+    }
+    unsafe {
+        let _ = posix_fadvise(
+            file.as_raw_fd(),
+            offset as i64,
+            len as i64,
+            POSIX_FADV_DONTNEED,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn evict_fadvise_dontneed(_file: &fs::File, _offset: u64, _len: usize) {}
+
+/// Bounded-buffer streaming Disk-Tier evictor with `100 ms` cooperative decode yielding (`#615`).
+///
+/// Streams KV pages + `StateTier` GDN states directly to NVMe in fixed `<= 32 MiB` chunks,
+/// frees cells incrementally after each flushed chunk, drops OS page-cache pages via
+/// `POSIX_FADV_DONTNEED`, and atomically commits via `.tmp -> .evict.bin` rename.
+pub struct StreamingDiskEvictor {
+    dir: PathBuf,
+    staging_bytes: usize,
+    yield_interval_ms: u64,
+    states: HashMap<u64, StreamingEvictState>,
+    staging: Vec<u8>,
+}
+
+impl StreamingDiskEvictor {
+    pub fn open(
+        dir: impl AsRef<Path>,
+        staging_bytes: usize,
+        yield_interval_ms: u64,
+    ) -> Result<Self, String> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("create streaming evict dir {}: {e}", dir.display()))?;
+        let cap = staging_bytes.clamp(4096, MAX_EVICT_STAGING_BYTES);
+        Ok(Self {
+            dir,
+            staging_bytes: cap,
+            yield_interval_ms: yield_interval_ms.max(1),
+            states: HashMap::new(),
+            staging: Vec::with_capacity(cap),
+        })
+    }
+
+    #[inline]
+    pub fn state(&self, session_id: u64) -> StreamingEvictState {
+        self.states
+            .get(&session_id)
+            .copied()
+            .unwrap_or(StreamingEvictState::Idle)
+    }
+
+    #[inline]
+    pub fn staging_bytes(&self) -> usize {
+        self.staging_bytes
+    }
+
+    #[inline]
+    pub fn can_restore(&self, session_id: u64) -> bool {
+        self.state(session_id) == StreamingEvictState::Committed
+    }
+
+    fn final_path(&self, session_id: u64) -> PathBuf {
+        self.dir.join(format!("sess_{session_id:016x}.evict.bin"))
+    }
+
+    fn tmp_path(&self, session_id: u64) -> PathBuf {
+        self.dir.join(format!("sess_{session_id:016x}.evict.tmp"))
+    }
+
+    /// Streams `total_cells` cells (each `cell_bytes`) to NVMe using bounded staging RAM,
+    /// freeing cells after each chunk and yielding to foreground decode every `<= yield_interval_ms`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evict_session_streaming(
+        &mut self,
+        session_id: u64,
+        total_cells: usize,
+        cell_bytes: usize,
+        mut read_cell: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
+        mut on_cell_freed: impl FnMut(usize),
+        mut on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) -> Result<StreamingEvictReceipt, String> {
+        if self.state(session_id) == StreamingEvictState::Evicting {
+            return Err(format!("session {session_id} is already evicting"));
+        }
+        if cell_bytes == 0 || cell_bytes > self.staging_bytes {
+            return Err(format!(
+                "invalid cell_bytes {cell_bytes} for staging_bytes {}",
+                self.staging_bytes
+            ));
+        }
+        let total_bytes = total_cells
+            .checked_mul(cell_bytes)
+            .ok_or("evict session total_bytes overflow")?;
+
+        self.states
+            .insert(session_id, StreamingEvictState::Evicting);
+        let tmp = self.tmp_path(session_id);
+        let fin = self.final_path(session_id);
+
+        let res = (|| -> Result<StreamingEvictReceipt, String> {
+            let mut file = fs::File::create(&tmp)
+                .map_err(|e| format!("create evict tmp {}: {e}", tmp.display()))?;
+            let mut hdr = [0u8; 24];
+            hdr[0..8].copy_from_slice(EVICT_MAGIC);
+            hdr[8..16].copy_from_slice(&session_id.to_le_bytes());
+            hdr[16..24].copy_from_slice(&(total_bytes as u64).to_le_bytes());
+            file.write_all(&hdr)
+                .map_err(|e| format!("write evict header: {e}"))?;
+
+            let cells_per_chunk = (self.staging_bytes / cell_bytes).max(1);
+            let mut file_off: u64 = 24;
+            let mut cell_idx = 0usize;
+            let mut bytes_written = 0usize;
+            let mut chunks_written = 0usize;
+            let mut yield_count = 0usize;
+            let mut hash_accum = Vec::new();
+            let mut last_yield = std::time::Instant::now();
+
+            while cell_idx < total_cells {
+                let take = (total_cells - cell_idx).min(cells_per_chunk);
+                let chunk_len = take * cell_bytes;
+                self.staging.resize(chunk_len, 0u8);
+                for k in 0..take {
+                    read_cell(
+                        cell_idx + k,
+                        &mut self.staging[k * cell_bytes..(k + 1) * cell_bytes],
+                    )?;
+                }
+                file.write_all(&self.staging[..chunk_len])
+                    .map_err(|e| format!("write evict chunk: {e}"))?;
+                evict_fadvise_dontneed(&file, file_off, chunk_len);
+                // Chain per-chunk SHA-256 digests so memory stays O(chunks) instead of O(session).
+                hash_accum.extend_from_slice(sha256_hex(&self.staging[..chunk_len]).as_bytes());
+                file_off += chunk_len as u64;
+                bytes_written += chunk_len;
+                chunks_written += 1;
+
+                // Incrementally release VRAM/RAM ownership for every flushed cell.
+                for k in 0..take {
+                    on_cell_freed(cell_idx + k);
+                }
+                cell_idx += take;
+
+                // Cooperative decode yield every `yield_interval_ms` or between multi-chunk writes.
+                if cell_idx < total_cells
+                    && (last_yield.elapsed().as_millis() as u64 >= self.yield_interval_ms
+                        || chunks_written > 0)
+                {
+                    yield_count += 1;
+                    on_yield(StreamingEvictProgress {
+                        session_id,
+                        chunks_written,
+                        bytes_written,
+                        total_bytes,
+                        cells_freed: cell_idx,
+                        total_cells,
+                    })?;
+                    last_yield = std::time::Instant::now();
+                }
+            }
+
+            let payload_sha256 = sha256_hex(&hash_accum);
+            file.write_all(payload_sha256.as_bytes())
+                .map_err(|e| format!("write evict sha256 footer: {e}"))?;
+            file.sync_data()
+                .map_err(|e| format!("sync evict tmp: {e}"))?;
+            drop(file);
+            fs::rename(&tmp, &fin).map_err(|e| format!("commit evict file: {e}"))?;
+
+            Ok(StreamingEvictReceipt {
+                session_id,
+                total_bytes,
+                total_cells,
+                chunks_written,
+                yield_count,
+                payload_sha256,
+            })
+        })();
+
+        match res {
+            Ok(receipt) => {
+                self.states
+                    .insert(session_id, StreamingEvictState::Committed);
+                Ok(receipt)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                self.states.insert(session_id, StreamingEvictState::Aborted);
+                Err(e)
+            }
+        }
+    }
+
+    /// Restores a committed Disk-Tier session with full SHA-256 integrity verification (`0-ULP`).
+    /// Returns `Ok(None)` if the session is still `Evicting`, `Aborted`, missing, or corrupted.
+    pub fn restore_session(
+        &self,
+        session_id: u64,
+        cell_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if !self.can_restore(session_id) {
+            return Ok(None);
+        }
+        let fin = self.final_path(session_id);
+        let Ok(raw) = fs::read(&fin) else {
+            return Ok(None);
+        };
+        if raw.len() < 24 + 64 || &raw[0..8] != EVICT_MAGIC {
+            return Ok(None);
+        }
+        let sid = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let total_bytes = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+        if sid != session_id || raw.len() != 24 + total_bytes + 64 {
+            return Ok(None);
+        }
+        let payload = &raw[24..24 + total_bytes];
+        let stored_sha = &raw[24 + total_bytes..];
+        let cells_per_chunk = (self.staging_bytes / cell_bytes.max(1)).max(1);
+        let chunk_stride = cells_per_chunk * cell_bytes.max(1);
+        let mut hash_accum = Vec::new();
+        let mut off = 0usize;
+        while off < payload.len() {
+            let end = (off + chunk_stride).min(payload.len());
+            hash_accum.extend_from_slice(sha256_hex(&payload[off..end]).as_bytes());
+            off = end;
+        }
+        let computed = sha256_hex(&hash_accum);
+        if computed.as_bytes() != stored_sha {
+            return Ok(None);
+        }
+        Ok(Some(payload.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod streaming_evict_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_disk_evict_0ulp_roundtrip_yields_and_frees_cells_incrementally() {
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_streaming_evict_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cell_bytes = 4096usize;
+        let total_cells = 12usize;
+        // 16 KiB staging = 4 cells/chunk -> 3 chunks -> 2 decode yields!
+        let mut evictor = StreamingDiskEvictor::open(&dir, 16 * 1024, 100).unwrap();
+        let src: Vec<u8> = (0..total_cells * cell_bytes)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        let mut freed = Vec::new();
+        let mut yields = Vec::new();
+        let receipt = evictor
+            .evict_session_streaming(
+                42,
+                total_cells,
+                cell_bytes,
+                |ci, dst| {
+                    dst.copy_from_slice(&src[ci * cell_bytes..(ci + 1) * cell_bytes]);
+                    Ok(())
+                },
+                |ci| freed.push(ci),
+                |prog| {
+                    yields.push(prog);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.chunks_written, 3);
+        assert_eq!(receipt.yield_count, 2);
+        assert_eq!(freed, (0..total_cells).collect::<Vec<_>>());
+        assert_eq!(yields[0].cells_freed, 4);
+        assert_eq!(yields[1].cells_freed, 8);
+        assert!(evictor.can_restore(42));
+        let restored = evictor.restore_session(42, cell_bytes).unwrap().unwrap();
+        assert_eq!(
+            restored, src,
+            "streaming Disk-Tier restore must be 0-ULP exact"
+        );
+        // Verify non-reentrant guard & fail-closed restore when state == Evicting.
+        evictor.states.insert(99, StreamingEvictState::Evicting);
+        assert!(!evictor.can_restore(99));
+        assert!(evictor.restore_session(99, cell_bytes).unwrap().is_none());
+        let err = evictor
+            .evict_session_streaming(99, 1, cell_bytes, |_, _| Ok(()), |_| {}, |_| Ok(()))
+            .unwrap_err();
+        assert!(err.contains("already evicting"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

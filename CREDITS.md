@@ -67,6 +67,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     GPU control at `8192`-row chunk boundaries only when other decode slots are active and prompt
     length exceeds `2 * chunk_rows` (`16,384` tokens), preserving `0%` solo Cold Prefill overhead
     and `0-ULP` state parity; zero external code copied.
+  - Bounded-buffer streaming Disk-Tier session eviction with `100 ms` cooperative decode yielding
+    (`074b9944` / `c1ecc085` / `ff4268e3` / `77e6816d`, `MIT License` — Issue `#615`): clean-room
+    architectural inspiration for `<= 32 MiB` chunked NVMe session eviction (`POSIX_FADV_DONTNEED`,
+    incremental cell release, non-reentrant atomic commit) interleaved with foreground decode
+    windows; zero external code copied.
 
 ## Strata
 
