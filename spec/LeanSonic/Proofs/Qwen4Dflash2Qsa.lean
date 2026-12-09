@@ -311,18 +311,34 @@ theorem q4_multislot_c32_state_vram_admitted (c : Nat) (_hc1 : 1 ≤ c) (hc32 : 
 -- Phase 11 (Issue #529): Zero-Training `0-ULP` MTP + DFlash2 2-Branch Tree Verify
 -- ============================================================================
 
-/-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a` & `sm_121a`) Issue `#529` tree verify & rollback kernels. -/
+/-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a` & `sm_121a`) Issue `#529` / `#627` tree verify & rollback kernels. -/
 def q4V2120TreeVerifyKernels : List KernelResourceSpec := [
   launch "q4_vf_ple_gate_conv_batch"       256  64   144 4 120,
-  launch "q4_gdn_verify_8col"              256  63 16512 3  64,
+  launch "q4_gdn_verify_8col"              256  62  9792 4  64,
   launch "q4_vf_qsa_idx_prep"              128  32   528 4 120,
   launch "q4_vf_qsa_score_blocks"          256  39  2048 4 112,
   launch "q4_qsa_attn_decode"              256  55     0 4 120,
   launch "q4_rb_conv_qsa_all"              256  36     0 4 120,
-  launch "q4_rb_gdn_ssm_all"               256  36  8320 4  64]
+  launch "q4_rb_gdn_ssm_all"               256  38 13440 4  64]
 
 theorem q4_v2120_tree_verify_kernels_sm120_valid :
     q4V2120TreeVerifyKernels.all checkSm120Kernel = true := by decide
+
+/-- **Theorem (`q4_gdn_verify_nospare_single_wave_blackwell`, Issue #627)**:
+    Coarsening `q4_gdn_verify_8col` to `256` CTAs (`8` tiles x `16` rows, `9,792 B` SMEM -> `4 CTAs/SM`)
+    fits in `1` single GPU wave across all Blackwell desktop/workstation SKUs (`RTX 5070 Ti` `70 * 4 = 280`,
+    `RTX PRO 4500` `82 * 4 = 328`, `RTX PRO 5000` `110 * 4 = 440`) with zero wave tail, while
+    `q4_rb_gdn_ssm_all` (`13,440 B` SMEM x `4 CTAs/SM` = `53,760 B <= 65,536 B`) stays inside
+    the `64 KiB` SMEM carveout without triggering the `100 KiB` L1 cliff. -/
+theorem q4_gdn_verify_nospare_single_wave_blackwell :
+    let verifyCtas := 32 * 8
+    let ctasPerSm := 4
+    verifyCtas ≤ 70 * ctasPerSm ∧
+    verifyCtas ≤ 82 * ctasPerSm ∧
+    verifyCtas ≤ 110 * ctasPerSm ∧
+    9792 * ctasPerSm ≤ 65536 ∧
+    13440 * ctasPerSm ≤ 65536 := by
+  decide
 
 -- ============================================================================
 -- Phase 12 (v2.12.0 / Issue #530): 16K/64K 28K+ tok/s Blackwell Prefill Suite

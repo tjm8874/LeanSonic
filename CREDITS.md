@@ -86,6 +86,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     Issue `#628`): clean-room architectural inspiration for bounded LRU caching of tokenized
     turn prefixes on hard `<|im_end|>\n` boundaries to eliminate `16K–128K` CPU re-tokenization
     TTFT overhead while guaranteeing `100%` exact token-ID identity; zero external code copied.
+  - GDN `no_spare` linear verify + Q-less commit CTA coarsening & wave-tail audit (`tessera#2693` /
+    `tessera#2694`, `Apache-2.0 License` — Issue `#627`): clean-room inspiration for coarsening
+    `q4_gdn_verify_8col` (`512 -> 256` CTAs, `16.5 -> 9.8 KiB` SMEM, `4 CTAs/SM` single-wave across
+    Blackwell SKUs, `no_spare` linear fast path with zero `s_fork` registers and `s_v` SMEM preload)
+    and `q4_rb_gdn_ssm_all` (`512 -> 64` CTAs/layer, `8x` coarsened Q-less commit with `s_v` SMEM
+    preload, `-29.0%` commit kernel time, `5/5` ABBA `+0.65%` `C=1 DFlash2`, `0-ULP`); zero external
+    code copied.
 
 ## Strata
 

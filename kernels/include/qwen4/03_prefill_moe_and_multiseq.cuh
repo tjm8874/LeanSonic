@@ -1663,10 +1663,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_shared_gate_up_swiglu(
     }
 }
 
-// F3. Issue #491 Insight B: 8-Column Value-Tile GDN Verify + 16-Token SMEM Staging (`0-ULP == q4_gdn_decode_step!`).
-// Grid: `(32 * 16 = 512, 1)` (32 heads x 16 value tiles of 8 rows), Block: `256` (8 warps = 1 row/warp).
-// Stages 16 tokens of `(q, k, decay, beta)` in SMEM (`16.2 KiB`) across the 8 warps so `q/k` global loads
-// and `softplus/__expf/sigmoid` are executed ONCE per CTA instead of 8x!
+// F3. Issue #491 Insight B + #627: 2-Tile (16-Row) Wave-Tail-Free GDN Verify + 8-Token SMEM Staging (`0-ULP == q4_gdn_decode_step!`).
+// Grid: `(32 * 8 = 256, 1)` (32 heads x 8 value tiles of 16 rows), Block: `256` (8 warps = 2 rows/warp).
+// Fits in `1` single GPU wave across all Blackwell SKUs (PRO 5000 440, PRO 4500 328, RTX 5070 Ti 280 CTAs/wave)
+// with `8.75 KiB` SMEM (`4 CTAs/SM`), `0` inner-loop global `v` loads, and a `no_spare` linear fast path (zero `s_fork` regs).
 extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
     const float* qkv_norm,                 // [B, 8192] (post conv+silu+L2norm)
     const float* a_raw,                    // [B, 32]
@@ -1678,106 +1678,187 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
     float* __restrict__ raw_out,           // [B, 4096] or nullptr during rollback
     int B,
     const int* step_meta) {
-    const int hv = blockIdx.x >> 4;        // 0..31
-    const int tile = blockIdx.x & 15;      // 0..15 (8 rows per tile)
+    const int hv = blockIdx.x >> 3;        // 0..31
+    const int tile = blockIdx.x & 7;       // 0..7 (16 rows per tile)
     const int hk = hv >> 1;                // 0..15
     const int warp = threadIdx.x >> 5;     // 0..7
     const int lane = threadIdx.x & 31;     // 0..31 (handles 4 cols = float4)
-    const int row = tile * 8 + warp;       // 0..127
+    const int tile_row0 = tile * 16;
 
-    const size_t row_off = (static_cast<size_t>(hv) * 128u + row) * 128u;
-    const float* S_src = (ssm_in != nullptr) ? (ssm_in + row_off) : (ssm_state + row_off);
-    float* S_dst = ssm_state + row_off;
-    float4 s = reinterpret_cast<const float4*>(S_src)[lane];
-    float4 s_fork = s;
-    float4 s_fork1 = s;
-    float4 s_fork2 = s;
-    float4 s_fork3 = s;
     const int split_parent = (step_meta != nullptr) ? step_meta[32] : 0;
     const int split_m = (step_meta != nullptr) ? step_meta[33] : B;
     const int tree_mode = (step_meta != nullptr) ? step_meta[36] : 0;
-    const uint32_t fork_save_lo = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[101]) : 0xFFFFFFFFu;
-    const uint32_t fork_save_hi = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[102]) : 0xFFFFFFFFu;
-    const uint32_t fork_load_lo = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[103]) : 0xFFFFFFFFu;
-    const uint32_t fork_load_hi = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[104]) : 0xFFFFFFFFu;
+    const bool is_linear = (tree_mode == 0) && (split_m >= B);
 
     const float al = ptx_exp(bf16_to_f32(a_log[hv]));
     const float db = bf16_to_f32(dt_bias[hv]);
     q4_pdl_wait();
 
-    __shared__ float4 s_q[16][32];
-    __shared__ float4 s_k[16][32];
-    __shared__ float s_dec[16];
-    __shared__ float s_bet[16];
+    __shared__ float4 s_q[8][32];
+    __shared__ float4 s_k[8][32];
+    __shared__ float s_v[8][16];
+    __shared__ float s_dec[8];
+    __shared__ float s_bet[8];
 
-    for (int t0 = 0; t0 < B; t0 += 16) {
-        const int cnt = (B - t0 < 16) ? (B - t0) : 16;
-        // 8 warps cooperate to load 16 tokens of (q, k) -> 2 tokens per warp!
-        #pragma unroll
-        for (int u = 0; u < 2; ++u) {
-            const int j = warp * 2 + u;
-            if (j < cnt) {
-                const float* base = qkv_norm + static_cast<size_t>(t0 + j) * 8192u;
+    if (is_linear) {
+        const int row0 = tile_row0 + warp;
+        const int row1 = tile_row0 + 8 + warp;
+        const size_t off0 = (static_cast<size_t>(hv) * 128u + row0) * 128u;
+        const size_t off1 = (static_cast<size_t>(hv) * 128u + row1) * 128u;
+        const float* S_src0 = (ssm_in != nullptr) ? (ssm_in + off0) : (ssm_state + off0);
+        const float* S_src1 = (ssm_in != nullptr) ? (ssm_in + off1) : (ssm_state + off1);
+        float4 s0 = reinterpret_cast<const float4*>(S_src0)[lane];
+        float4 s1 = reinterpret_cast<const float4*>(S_src1)[lane];
+
+        for (int t0 = 0; t0 < B; t0 += 8) {
+            const int cnt = (B - t0 < 8) ? (B - t0) : 8;
+            if (warp < cnt) {
+                const float* base = qkv_norm + static_cast<size_t>(t0 + warp) * 8192u;
                 if (raw_out != nullptr) {
-                    s_q[j][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
+                    s_q[warp][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
                 }
-                s_k[j][lane] = reinterpret_cast<const float4*>(base + 2048 + hk * 128)[lane];
-            }
-        }
-        if (warp == 0 && lane < cnt) {
-            const int t = t0 + lane;
-            const float sp = softplus_f32(a_raw[t * 32 + hv] + db);
-            s_dec[lane] = ptx_exp(-al * sp);
-            s_bet[lane] = sigmoid_f32(b_raw[t * 32 + hv]);
-        }
-        __syncthreads();
-
-        for (int j = 0; j < cnt; ++j) {
-            const int t = t0 + j;
-            if (tree_mode != 0) {
-                const uint32_t fl = (((t < 8) ? fork_load_lo : fork_load_hi) >> ((t & 7) * 4)) & 0xFu;
-                if (fl == 0u) s = s_fork;
-                else if (fl == 1u) s = s_fork1;
-                else if (fl == 2u) s = s_fork2;
-                else if (fl == 3u) s = s_fork3;
-            } else if (t == split_m) {
-                s = s_fork;
-            }
-            const float4 kv = s_k[j][lane];
-            const float v_row = qkv_norm[static_cast<size_t>(t) * 8192u + 4096u + hv * 128 + row];
-            const float decay = s_dec[j];
-            const float beta = s_bet[j];
-
-            s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
-            float pred = fmaf(s.x, kv.x, fmaf(s.y, kv.y, fmaf(s.z, kv.z, s.w * kv.w)));
-            pred = warp_sum(pred);
-            const float delta = (v_row - pred) * beta;
-            s.x = fmaf(delta, kv.x, s.x);
-            s.y = fmaf(delta, kv.y, s.y);
-            s.z = fmaf(delta, kv.z, s.z);
-            s.w = fmaf(delta, kv.w, s.w);
-            if (tree_mode != 0) {
-                const uint32_t fs = (((t < 8) ? fork_save_lo : fork_save_hi) >> ((t & 7) * 4)) & 0xFu;
-                if (fs == 0u) s_fork = s;
-                else if (fs == 1u) s_fork1 = s;
-                else if (fs == 2u) s_fork2 = s;
-                else if (fs == 3u) s_fork3 = s;
-            } else if (t == split_parent) {
-                s_fork = s;
-            }
-
-            if (raw_out != nullptr) {
-                const float4 qv = s_q[j][lane];
-                float y = fmaf(s.x, qv.x, fmaf(s.y, qv.y, fmaf(s.z, qv.z, s.w * qv.w)));
-                y = warp_sum(y);
-                if (lane == 0) {
-                    raw_out[static_cast<size_t>(t) * 4096u + hv * 128 + row] = y;
+                s_k[warp][lane] = reinterpret_cast<const float4*>(base + 2048 + hk * 128)[lane];
+                if (lane < 4) {
+                    reinterpret_cast<float4*>(s_v[warp])[lane] =
+                        reinterpret_cast<const float4*>(base + 4096u + hv * 128 + tile_row0)[lane];
                 }
             }
+            if (warp == 0 && lane < cnt) {
+                const int t = t0 + lane;
+                const float sp = softplus_f32(a_raw[t * 32 + hv] + db);
+                s_dec[lane] = ptx_exp(-al * sp);
+                s_bet[lane] = sigmoid_f32(b_raw[t * 32 + hv]);
+            }
+            __syncthreads();
+
+            for (int j = 0; j < cnt; ++j) {
+                const int t = t0 + j;
+                const float4 kv = s_k[j][lane];
+                const float v0 = s_v[j][warp];
+                const float v1 = s_v[j][8 + warp];
+                const float decay = s_dec[j];
+                const float beta = s_bet[j];
+
+                s0.x *= decay; s0.y *= decay; s0.z *= decay; s0.w *= decay;
+                s1.x *= decay; s1.y *= decay; s1.z *= decay; s1.w *= decay;
+                float p0 = fmaf(s0.x, kv.x, fmaf(s0.y, kv.y, fmaf(s0.z, kv.z, s0.w * kv.w)));
+                float p1 = fmaf(s1.x, kv.x, fmaf(s1.y, kv.y, fmaf(s1.z, kv.z, s1.w * kv.w)));
+                p0 = warp_sum(p0);
+                p1 = warp_sum(p1);
+                const float d0 = (v0 - p0) * beta;
+                const float d1 = (v1 - p1) * beta;
+                s0.x = fmaf(d0, kv.x, s0.x); s0.y = fmaf(d0, kv.y, s0.y);
+                s0.z = fmaf(d0, kv.z, s0.z); s0.w = fmaf(d0, kv.w, s0.w);
+                s1.x = fmaf(d1, kv.x, s1.x); s1.y = fmaf(d1, kv.y, s1.y);
+                s1.z = fmaf(d1, kv.z, s1.z); s1.w = fmaf(d1, kv.w, s1.w);
+
+                if (raw_out != nullptr) {
+                    const float4 qv = s_q[j][lane];
+                    float y0 = fmaf(s0.x, qv.x, fmaf(s0.y, qv.y, fmaf(s0.z, qv.z, s0.w * qv.w)));
+                    float y1 = fmaf(s1.x, qv.x, fmaf(s1.y, qv.y, fmaf(s1.z, qv.z, s1.w * qv.w)));
+                    y0 = warp_sum(y0);
+                    y1 = warp_sum(y1);
+                    if (lane == 0) {
+                        const size_t ob = static_cast<size_t>(t) * 4096u + hv * 128;
+                        raw_out[ob + row0] = y0;
+                        raw_out[ob + row1] = y1;
+                    }
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
+        reinterpret_cast<float4*>(ssm_state + off0)[lane] = s0;
+        reinterpret_cast<float4*>(ssm_state + off1)[lane] = s1;
+        q4_pdl_trigger();
+        return;
     }
-    reinterpret_cast<float4*>(S_dst)[lane] = s;
+
+    const uint32_t fork_save_lo = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[101]) : 0xFFFFFFFFu;
+    const uint32_t fork_save_hi = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[102]) : 0xFFFFFFFFu;
+    const uint32_t fork_load_lo = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[103]) : 0xFFFFFFFFu;
+    const uint32_t fork_load_hi = (tree_mode != 0) ? static_cast<uint32_t>(step_meta[104]) : 0xFFFFFFFFu;
+
+    #pragma unroll 1
+    for (int sub = 0; sub < 2; ++sub) {
+        const int loc_row = sub * 8 + warp;
+        const int row = tile_row0 + loc_row;
+        const size_t row_off = (static_cast<size_t>(hv) * 128u + row) * 128u;
+        const float* S_src = (ssm_in != nullptr) ? (ssm_in + row_off) : (ssm_state + row_off);
+        float* S_dst = ssm_state + row_off;
+        float4 s = reinterpret_cast<const float4*>(S_src)[lane];
+        float4 s_fork = s;
+        float4 s_fork1 = s;
+        float4 s_fork2 = s;
+        float4 s_fork3 = s;
+
+        for (int t0 = 0; t0 < B; t0 += 8) {
+            const int cnt = (B - t0 < 8) ? (B - t0) : 8;
+            if (warp < cnt) {
+                const float* base = qkv_norm + static_cast<size_t>(t0 + warp) * 8192u;
+                if (raw_out != nullptr) {
+                    s_q[warp][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
+                }
+                s_k[warp][lane] = reinterpret_cast<const float4*>(base + 2048 + hk * 128)[lane];
+                if (lane < 4) {
+                    reinterpret_cast<float4*>(s_v[warp])[lane] =
+                        reinterpret_cast<const float4*>(base + 4096u + hv * 128 + tile_row0)[lane];
+                }
+            }
+            if (warp == 0 && lane < cnt) {
+                const int t = t0 + lane;
+                const float sp = softplus_f32(a_raw[t * 32 + hv] + db);
+                s_dec[lane] = ptx_exp(-al * sp);
+                s_bet[lane] = sigmoid_f32(b_raw[t * 32 + hv]);
+            }
+            __syncthreads();
+
+            for (int j = 0; j < cnt; ++j) {
+                const int t = t0 + j;
+                if (tree_mode != 0) {
+                    const uint32_t fl = (((t < 8) ? fork_load_lo : fork_load_hi) >> ((t & 7) * 4)) & 0xFu;
+                    if (fl == 0u) s = s_fork;
+                    else if (fl == 1u) s = s_fork1;
+                    else if (fl == 2u) s = s_fork2;
+                    else if (fl == 3u) s = s_fork3;
+                } else if (t == split_m) {
+                    s = s_fork;
+                }
+                const float4 kv = s_k[j][lane];
+                const float v_row = s_v[j][loc_row];
+                const float decay = s_dec[j];
+                const float beta = s_bet[j];
+
+                s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
+                float pred = fmaf(s.x, kv.x, fmaf(s.y, kv.y, fmaf(s.z, kv.z, s.w * kv.w)));
+                pred = warp_sum(pred);
+                const float delta = (v_row - pred) * beta;
+                s.x = fmaf(delta, kv.x, s.x);
+                s.y = fmaf(delta, kv.y, s.y);
+                s.z = fmaf(delta, kv.z, s.z);
+                s.w = fmaf(delta, kv.w, s.w);
+                if (tree_mode != 0) {
+                    const uint32_t fs = (((t < 8) ? fork_save_lo : fork_save_hi) >> ((t & 7) * 4)) & 0xFu;
+                    if (fs == 0u) s_fork = s;
+                    else if (fs == 1u) s_fork1 = s;
+                    else if (fs == 2u) s_fork2 = s;
+                    else if (fs == 3u) s_fork3 = s;
+                } else if (t == split_parent) {
+                    s_fork = s;
+                }
+
+                if (raw_out != nullptr) {
+                    const float4 qv = s_q[j][lane];
+                    float y = fmaf(s.x, qv.x, fmaf(s.y, qv.y, fmaf(s.z, qv.z, s.w * qv.w)));
+                    y = warp_sum(y);
+                    if (lane == 0) {
+                        raw_out[static_cast<size_t>(t) * 4096u + hv * 128 + row] = y;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        reinterpret_cast<float4*>(S_dst)[lane] = s;
+    }
     q4_pdl_trigger();
 }
 
