@@ -65,7 +65,16 @@ impl Qwen4GpuEngine {
         post_op: i32,
     ) -> Result<(), String> {
         let n_tot = (n0 + n1 + n2 + n3) as u32;
-        let total_jobs = (split_k as u32) * (m as u32).div_ceil(128) * (n_tot / 128);
+        let ob = (m as u32).div_ceil(128) * (n_tot / 128);
+        // Issue #687 Track 2 (`tessera#2813`): when output blocks `ob >= sm_count` already saturate
+        // every SM (48 SMs on `sm_121a` GB10, 70/82/110 SMs on `sm_120a`), skip Split-K (`sk = 1`)
+        // to eliminate partial-sum reduction & L2 writeback overhead.
+        let eff_split_k = if ob >= self.sm_count {
+            1i32
+        } else {
+            split_k.max(1)
+        };
+        let total_jobs = (eff_split_k as u32) * ob;
         let gx = total_jobs.min(self.sm_count).max(1);
         let is_fp8 = (post_op & 0x100) != 0;
         let mut wi = w_i8;
@@ -82,7 +91,7 @@ impl Qwen4GpuEngine {
         let mut d1 = n1;
         let mut d2 = n2;
         let mut d3 = n3;
-        let mut sk = split_k;
+        let mut sk = eff_split_k;
         let mut po = post_op & 0x6FF;
         let mut args: [*mut c_void; 16] = [
             (&mut wi as *mut CUdeviceptr).cast(),
