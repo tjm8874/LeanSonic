@@ -120,6 +120,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     reconciliation (`reconcile_respelled_prefix`) with fail-closed 1:1 control-token boundary
     preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
     code copied.
+  - Multi-slot `--kv nvfp4` QSA parallel KV resolve & Blackwell PDL (`griddepcontrol`) decode/verify
+    pipeline chaining (`jesdga95/basalt` `cc48d62c` / `a4851c19`, MIT License — Issue `#686`):
+    clean-room PDL chaining across all 8 multi-slot QSA decode/verify kernels (`norm_rope_kv_write`
+    → `idx_prep` → `score_blocks` → `select_top512` → `attn_decode` → `attn_reduce`); zero external
+    code copied.
 
 ## Tessera (`kindlingai/tessera`)
 

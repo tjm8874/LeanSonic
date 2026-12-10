@@ -1877,6 +1877,7 @@ extern "C" __global__ void q4_ms_qsa_norm_rope_kv_write(
     const int* __restrict__ step_metas,
     int kv_int8,
     int zero_centered) {
+    q4_pdl_wait();
     const size_t bt = blockIdx.y;
     const int pos = step_metas[bt * 2 + 1];
     q4_qsa_norm_rope_kv_write_body(
@@ -1893,6 +1894,7 @@ extern "C" __global__ void q4_ms_qsa_norm_rope_kv_write(
         pos,
         pos,
         kv_int8, zero_centered);
+    q4_pdl_trigger();
 }
 
 // 8a. Flash-Decoding Split-KV QSA Decode (GQA 8Q:1KV warp-per-head, Dense or Sparse Top-512 Blocks!).
@@ -2143,6 +2145,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_attn_decode(
     const int* __restrict__ step_metas,
     int kv_int8,
     const int32_t* __restrict__ sel_blocks) {
+    q4_pdl_wait();
     const size_t bt = blockIdx.z;
     const int pos = step_metas[bt * 2 + 1];
     q4_qsa_attn_decode_body(
@@ -2158,6 +2161,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_attn_decode(
         pos,
         kv_int8,
         sel_blocks ? (sel_blocks + bt * 512u) : nullptr);
+    q4_pdl_trigger();
 }
 
 // 8b. Flash-Decoding Split-KV Merge + Q-Gate Multiply. Grid: `(16, B)`, Block: `256`.

@@ -1116,7 +1116,7 @@ impl Qwen4GpuEngine {
                             (&mut ki8 as *mut i32).cast(),
                             (&mut zc as *mut i32).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.ms_qsa_norm_rope_kv_write,
                             18,
                             c as u32,
@@ -1147,7 +1147,13 @@ impl Qwen4GpuEngine {
                             (&mut irk_ptrs as *mut CUdeviceptr).cast(),
                             (&mut ibk_ptrs as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(self.fns.ms_qsa_idx_prep_decode, 5, c as u32, 128, &mut ia)?;
+                        self.launch_pdl(
+                            self.fns.ms_qsa_idx_prep_decode,
+                            5,
+                            c as u32,
+                            128,
+                            &mut ia,
+                        )?;
 
                         let mut mstride = max_blocks as i32;
                         let mut isc = ms_scr.d_idx_scores.ptr;
@@ -1158,7 +1164,7 @@ impl Qwen4GpuEngine {
                             (&mut mstride as *mut i32).cast(),
                             (&mut isc as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.ms_qsa_score_blocks_decode,
                             score_ctas,
                             c as u32,
@@ -1175,7 +1181,13 @@ impl Qwen4GpuEngine {
                             (&mut mstride as *mut i32).cast(),
                             (&mut sb as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(self.fns.qsa_select_top512_radix, 1, c as u32, 256, &mut ra)?;
+                        self.launch_pdl(
+                            self.fns.qsa_select_top512_radix,
+                            1,
+                            c as u32,
+                            256,
+                            &mut ra,
+                        )?;
                         sel_batch_ptr = ms_scr.d_sel_blocks.ptr;
                     }
                     let fuse_qsa_i8 = matches!(
@@ -1206,7 +1218,14 @@ impl Qwen4GpuEngine {
                             (&mut ki8 as *mut i32).cast(),
                             (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch_3d(self.fns.ms_qsa_attn_decode, 2, 32, c as u32, 256, &mut a2)?;
+                        self.launch_pdl_3d(
+                            self.fns.ms_qsa_attn_decode,
+                            2,
+                            32,
+                            c as u32,
+                            256,
+                            &mut a2,
+                        )?;
                         let mut qg = pf_q_gate;
                         let mut out = pf_attn_out;
                         let mut oq = if fuse_qsa_i8 { pf_flist_xq } else { 0 };
@@ -1219,7 +1238,7 @@ impl Qwen4GpuEngine {
                             (&mut oq as *mut CUdeviceptr).cast(),
                             (&mut osc as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(self.fns.qsa_attn_reduce, 16, c as u32, 256, &mut a3)?;
+                        self.launch_pdl(self.fns.qsa_attn_reduce, 16, c as u32, 256, &mut a3)?;
                     }
                     if let Some(pf_ref) = self.pf_scratch.as_ref() {
                         if fuse_qsa_i8 {
