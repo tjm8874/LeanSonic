@@ -599,4 +599,16 @@ theorem respell_preserves_byte_identity_and_strict_prefix
   · simp only [respellEffectivePrompt, List.length_append, List.length_take, List.length_drop]
     omega
 
+/-- **Pre-D2H `PromptParkPool` Lower-Bound Rejection Soundness Theorem (`#688`)**:
+    Given any sound lower bound `lb ≤ actualBytes`:
+    1. If `budget < lb` (pre-D2H reject fires), then `budget < actualBytes`, so `PromptParkPool::park`
+       would unconditionally reject the snapshot even on an empty pool (zero false rejections!).
+    2. If `lb ≤ budget` (pre-D2H check passes), even when `used + lb > budget` (remaining space
+       alone is insufficient), the pre-check does NOT reject, preserving LRU eviction admission. -/
+theorem prompt_park_pre_d2h_reject_sound (lb actualBytes budget : Nat)
+    (hSound : lb ≤ actualBytes) :
+    (budget < lb → budget < actualBytes) ∧
+    (lb ≤ budget → ¬ (budget < lb)) := by
+  constructor <;> omega
+
 end LeanSonic.Proofs

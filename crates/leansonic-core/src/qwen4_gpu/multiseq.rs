@@ -2449,6 +2449,18 @@ impl Qwen4GpuEngine {
         res
     }
 
+    /// Returns a sound zero-GPU-read lower bound on the serialized byte size of `park_slot_snapshot`
+    /// for `slot` (`#688`), counting only mandatory QSA K/V + block-index slices.
+    pub fn park_slot_snapshot_lower_bound_bytes(&self, slot: usize) -> Option<usize> {
+        let pos = self.slot_pos(slot);
+        let qsa_layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.attn, AttnLayerGpu::Qsa { .. }))
+            .count();
+        crate::sticky_slot::qwen4_park_kv_lower_bound_bytes(pos, qsa_layers, self.kv_mode as u32)
+    }
+
     /// Parks an evicted slot's full `[0..pos)` QSA KV + non-KV state into a Host-RAM
     /// `ParkedPromptSnapshot` for `PromptParkPool` (Issue #668 Track 1).
     pub fn park_slot_snapshot(
