@@ -4607,18 +4607,20 @@ impl Qwen4GpuEngine {
                         if self.verify_sparse_active {
                             let mut mstride = max_blocks as i32;
                             let mut isc = vsnap.d_idx_scores_b.ptr;
-                            let mut sa: [*mut c_void; 6] = [
+                            let mut b_tot = b as i32;
+                            let mut sa: [*mut c_void; 7] = [
                                 (&mut iqo as *mut CUdeviceptr).cast(),
                                 (&mut ibk as *mut CUdeviceptr).cast(),
                                 (&mut sm as *mut CUdeviceptr).cast(),
                                 (&mut mstride as *mut i32).cast(),
                                 (&mut isc as *mut CUdeviceptr).cast(),
                                 (&mut alt_ibk as *mut CUdeviceptr).cast(),
+                                (&mut b_tot as *mut i32).cast(),
                             ];
                             self.launch_pdl(
                                 self.fns.vf_qsa_score_blocks,
                                 score_ctas,
-                                b as u32,
+                                b.div_ceil(8) as u32,
                                 256,
                                 &mut sa,
                             )?;
@@ -4665,14 +4667,25 @@ impl Qwen4GpuEngine {
                             (&mut ki8 as *mut i32).cast(),
                             (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch_pdl_3d(
-                            self.fns.qsa_attn_decode,
-                            2,
-                            32,
-                            b as u32,
-                            256,
-                            &mut a2,
-                        )?;
+                        if !self.verify_sparse_active && b >= 2 && b.is_multiple_of(2) {
+                            self.launch_pdl_3d(
+                                self.fns.qsa_attn_verify_dense_2q,
+                                2,
+                                32,
+                                (b / 2) as u32,
+                                256,
+                                &mut a2[..9],
+                            )?;
+                        } else {
+                            self.launch_pdl_3d(
+                                self.fns.qsa_attn_decode,
+                                2,
+                                32,
+                                b as u32,
+                                256,
+                                &mut a2,
+                            )?;
+                        }
                         let fuse_o_i8 = b > 1
                             && matches!(
                                 o_proj,

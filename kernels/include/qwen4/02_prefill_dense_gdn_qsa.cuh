@@ -3665,15 +3665,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_qsa_flash_attn_nvfp4(
         const uint32_t kw = reinterpret_cast<const uint32_t*>(k_cache)[hs * 32u + lane];
         const uint32_t vw = reinterpret_cast<const uint32_t*>(v_cache)[hs * 32u + lane];
 
+        float kf[8], vf[8];
+        q4_e2m1x8_to_f32x8(kw, kf);
         float dot_raw = 0.0f;
-        dot_raw = fmaf(qv[0], q4_e2m1_to_f32(kw & 0xFu),         dot_raw);
-        dot_raw = fmaf(qv[1], q4_e2m1_to_f32((kw >> 4) & 0xFu),  dot_raw);
-        dot_raw = fmaf(qv[2], q4_e2m1_to_f32((kw >> 8) & 0xFu),  dot_raw);
-        dot_raw = fmaf(qv[3], q4_e2m1_to_f32((kw >> 12) & 0xFu), dot_raw);
-        dot_raw = fmaf(qv[4], q4_e2m1_to_f32((kw >> 16) & 0xFu), dot_raw);
-        dot_raw = fmaf(qv[5], q4_e2m1_to_f32((kw >> 20) & 0xFu), dot_raw);
-        dot_raw = fmaf(qv[6], q4_e2m1_to_f32((kw >> 24) & 0xFu), dot_raw);
-        dot_raw = fmaf(qv[7], q4_e2m1_to_f32((kw >> 28) & 0xFu), dot_raw);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dot_raw = fmaf(qv[i], kf[i], dot_raw);
+        }
 
         const float score = warp_sum(dot_raw * ks) * scale;
         const float m_new = fmaxf(m, score);
@@ -3681,14 +3679,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_qsa_flash_attn_nvfp4(
         const float exp_cur = ptx_exp(score - m_new);
         const float wv = exp_cur * vs;
 
-        acc[0] = fmaf(acc[0], exp_old, wv * q4_e2m1_to_f32(vw & 0xFu));
-        acc[1] = fmaf(acc[1], exp_old, wv * q4_e2m1_to_f32((vw >> 4) & 0xFu));
-        acc[2] = fmaf(acc[2], exp_old, wv * q4_e2m1_to_f32((vw >> 8) & 0xFu));
-        acc[3] = fmaf(acc[3], exp_old, wv * q4_e2m1_to_f32((vw >> 12) & 0xFu));
-        acc[4] = fmaf(acc[4], exp_old, wv * q4_e2m1_to_f32((vw >> 16) & 0xFu));
-        acc[5] = fmaf(acc[5], exp_old, wv * q4_e2m1_to_f32((vw >> 20) & 0xFu));
-        acc[6] = fmaf(acc[6], exp_old, wv * q4_e2m1_to_f32((vw >> 24) & 0xFu));
-        acc[7] = fmaf(acc[7], exp_old, wv * q4_e2m1_to_f32((vw >> 28) & 0xFu));
+        q4_e2m1x8_to_f32x8(vw, vf);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[i] = fmaf(acc[i], exp_old, wv * vf[i]);
+        }
         l = fmaf(l, exp_old, exp_cur);
         m = m_new;
     }

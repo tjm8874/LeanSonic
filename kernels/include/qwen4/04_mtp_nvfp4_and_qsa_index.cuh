@@ -2417,9 +2417,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_ring_commit_a
     }
 }
 
-// Q3a-s. Multi-Slot Verify (`sub <= 32` rows) Sparse QSA Block Scorer (`Grid: (score_ctas, sub)`,
-// `Block: 256`, Issue #669 Track 2). Rows with `n_blocks <= 512` early-return cleanly so dense
-// (`< 2048`) and sparse (`>= 2048`) slots can coexist in the same batch at 0-ULP!
+// Q3a-s. Multi-Slot Verify (`sub <= 32` rows) Multi-Query Shared `idx_block_k_fp16` QSA Block Scorer
+// (`Grid: (score_ctas, n_slots_sub * ceil(m_per_slot / 8))`, `Block: 256`, Issue #693 Track 3).
+// Shares each `idx_block_k_fp16` load across up to 8 verify queries of the same slot (`16 KiB` SMEM,
+// `4 CTAs/SM`, `0-ULP` bit-exact FMA order!). Rows with `n_blocks <= 512` early-return cleanly so
+// dense (`< 2048`) and sparse (`>= 2048`) slots can coexist in the same batch at 0-ULP!
 extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_m(
     const float* __restrict__ idx_q_b,        // [B, 4, 128] F32
     const uint64_t* __restrict__ ibk_ptrs,    // [C] -> uint16_t[max_blocks, 128]
@@ -2429,36 +2431,62 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_m(
     int mask_stride,
     float* __restrict__ block_scores_b) {     // [sub, mask_stride]
     q4_pdl_wait();
-    const int local_row = static_cast<int>(blockIdx.y);
-    const int row = row0 + local_row;
-    const int n_blocks = (step_metas[row * 2 + 1] + 1) >> 2;
-    if (n_blocks <= 512) { q4_pdl_trigger(); return; }
-    const int sl = row / m_per_slot;
-    __shared__ float4 s_q[4][32];
-    if (threadIdx.x < 128) {
-        s_q[threadIdx.x >> 5][threadIdx.x & 31] =
-            reinterpret_cast<const float4*>(idx_q_b + static_cast<size_t>(row) * 512u)[threadIdx.x];
+    const int q_groups = (m_per_slot + 7) >> 3;
+    const int sl_local = static_cast<int>(blockIdx.y) / q_groups;
+    const int qg = static_cast<int>(blockIdx.y) - sl_local * q_groups;
+    const int q_off = qg * 8;
+    const int q_cnt = (m_per_slot - q_off < 8) ? (m_per_slot - q_off) : 8;
+    const int local_row0 = sl_local * m_per_slot + q_off;
+    const int row_base = row0 + local_row0;
+
+    int n_blocks_q[8];
+    int max_n_blocks = 0;
+    #pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        if (q < q_cnt) {
+            const int nb = (step_metas[(row_base + q) * 2 + 1] + 1) >> 2;
+            n_blocks_q[q] = nb;
+            if (nb > max_n_blocks) max_n_blocks = nb;
+        } else {
+            n_blocks_q[q] = 0;
+        }
+    }
+    if (max_n_blocks <= 512) { q4_pdl_trigger(); return; }
+
+    const int sl = row_base / m_per_slot;
+    __shared__ float4 s_q[8][4][32];
+    const int total_f4 = q_cnt * 128;
+    for (int idx = threadIdx.x; idx < total_f4; idx += 256) {
+        const int q = idx >> 7;
+        const int rem = idx & 127;
+        s_q[q][rem >> 5][rem & 31] =
+            reinterpret_cast<const float4*>(idx_q_b + static_cast<size_t>(row_base + q) * 512u)[rem];
     }
     __syncthreads();
+
     const uint16_t* idx_block_k_fp16 = reinterpret_cast<const uint16_t*>(ibk_ptrs[sl]);
-    float* block_scores = block_scores_b + static_cast<size_t>(local_row) * static_cast<size_t>(mask_stride);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    for (int blk = blockIdx.x * 8 + warp; blk < n_blocks; blk += gridDim.x * 8) {
+    for (int blk = blockIdx.x * 8 + warp; blk < max_n_blocks; blk += gridDim.x * 8) {
         const uint2 kv2 = reinterpret_cast<const uint2*>(idx_block_k_fp16 + static_cast<size_t>(blk) * 128u)[lane];
         const float k0 = f16_to_f32(kv2.x & 0xFFFFu);
         const float k1 = f16_to_f32(kv2.x >> 16);
         const float k2 = f16_to_f32(kv2.y & 0xFFFFu);
         const float k3 = f16_to_f32(kv2.y >> 16);
-        float tot = 0.0f;
-        #pragma unroll
-        for (int ih = 0; ih < 4; ++ih) {
-            const float4 qv = s_q[ih][lane];
-            const float d = warp_sum(fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3))));
-            tot += fmaxf(d, 0.0f);
-        }
-        if (lane == 0) {
-            block_scores[blk] = tot * 0.08838834764831845f;
+        for (int q = 0; q < q_cnt; ++q) {
+            if (n_blocks_q[q] > 512 && blk < n_blocks_q[q]) {
+                float tot = 0.0f;
+                #pragma unroll
+                for (int ih = 0; ih < 4; ++ih) {
+                    const float4 qv = s_q[q][ih][lane];
+                    const float d = warp_sum(fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3))));
+                    tot += fmaxf(d, 0.0f);
+                }
+                if (lane == 0) {
+                    block_scores_b[static_cast<size_t>(local_row0 + q) * static_cast<size_t>(mask_stride) + blk] =
+                        tot * 0.08838834764831845f;
+                }
+            }
         }
     }
     q4_pdl_trigger();
@@ -2574,49 +2602,91 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_qsa_idx_ring_commit(
     q4_pdl_trigger();
 }
 
+// Q3c. Solo Verify Multi-Query Shared `idx_block_k_fp16` QSA Block Scorer
+// (`Grid: (score_ctas, ceil(B / 8))`, `Block: 256`, Issue #693 Track 3).
+// Shares each `idx_block_k_fp16` load across up to 8 verify queries (`16 KiB` SMEM, `4 CTAs/SM`,
+// `0-ULP` bit-exact FMA order!). Preserves exact dual-branch `alt_idx_block_k_fp16` semantics.
 extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_qsa_score_blocks(
     const float* idx_q_b,                         // [B, 4, 128] F32
     const uint16_t* idx_block_k_fp16,             // [max_blocks, 128] FP16
     const int* step_metas,                        // [B, 2]
     int mask_stride,
     float* __restrict__ block_scores_b,           // [B, mask_stride]
-    const uint16_t* alt_idx_block_k_fp16) {       // Optional [4, 128] FP16 scratch for Branch M
+    const uint16_t* alt_idx_block_k_fp16,         // Optional [4, 128] FP16 scratch for Branch M
+    int B_total) {
     q4_pdl_wait();
-    const int t = blockIdx.y;
-    const int n_blocks = (step_metas[t * 2 + 1] + 1) >> 2;
-    if (n_blocks <= 512) { q4_pdl_trigger(); return; }
-    const int fork_pos = step_metas[1] + ((alt_idx_block_k_fp16 != nullptr) ? step_metas[32] : 0);
-    const bool use_alt = (alt_idx_block_k_fp16 != nullptr) && (t >= step_metas[33]);
+    const int q0 = static_cast<int>(blockIdx.y) * 8;
+    const int q_cnt = (B_total - q0 < 8) ? (B_total - q0) : 8;
+    if (q_cnt <= 0) { q4_pdl_trigger(); return; }
 
-    __shared__ float4 s_q[4][32];
-    if (threadIdx.x < 128) {
-        s_q[threadIdx.x >> 5][threadIdx.x & 31] =
-            reinterpret_cast<const float4*>(idx_q_b + static_cast<size_t>(t) * 512u)[threadIdx.x];
+    int n_blocks_q[8];
+    int max_n_blocks = 0;
+    #pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        if (q < q_cnt) {
+            const int nb = (step_metas[(q0 + q) * 2 + 1] + 1) >> 2;
+            n_blocks_q[q] = nb;
+            if (nb > max_n_blocks) max_n_blocks = nb;
+        } else {
+            n_blocks_q[q] = 0;
+        }
+    }
+    if (max_n_blocks <= 512) { q4_pdl_trigger(); return; }
+
+    const bool has_alt = (alt_idx_block_k_fp16 != nullptr);
+    const int fork_pos = step_metas[1] + (has_alt ? step_metas[32] : 0);
+    const int split_m = has_alt ? step_metas[33] : 65536;
+
+    __shared__ float4 s_q[8][4][32];
+    const int total_f4 = q_cnt * 128;
+    for (int idx = threadIdx.x; idx < total_f4; idx += 256) {
+        const int q = idx >> 7;
+        const int rem = idx & 127;
+        s_q[q][rem >> 5][rem & 31] =
+            reinterpret_cast<const float4*>(idx_q_b + static_cast<size_t>(q0 + q) * 512u)[rem];
     }
     __syncthreads();
 
-    float* out_scores = block_scores_b + static_cast<size_t>(t) * static_cast<size_t>(mask_stride);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    for (int blk = blockIdx.x * 8 + warp; blk < n_blocks; blk += gridDim.x * 8) {
-        const uint16_t* blk_src = (use_alt && (blk * 4 + 3) > fork_pos)
-            ? (alt_idx_block_k_fp16 + static_cast<size_t>(blk & 3) * 128u)
-            : (idx_block_k_fp16 + static_cast<size_t>(blk) * 128u);
-        const uint2 kv2 = reinterpret_cast<const uint2*>(blk_src)[lane];
-        const float k0 = f16_to_f32(kv2.x & 0xFFFFu);
-        const float k1 = f16_to_f32(kv2.x >> 16);
-        const float k2 = f16_to_f32(kv2.y & 0xFFFFu);
-        const float k3 = f16_to_f32(kv2.y >> 16);
+    for (int blk = blockIdx.x * 8 + warp; blk < max_n_blocks; blk += gridDim.x * 8) {
+        const uint2 kv2_main = reinterpret_cast<const uint2*>(
+            idx_block_k_fp16 + static_cast<size_t>(blk) * 128u)[lane];
+        const float k0_m = f16_to_f32(kv2_main.x & 0xFFFFu);
+        const float k1_m = f16_to_f32(kv2_main.x >> 16);
+        const float k2_m = f16_to_f32(kv2_main.y & 0xFFFFu);
+        const float k3_m = f16_to_f32(kv2_main.y >> 16);
 
-        float tot = 0.0f;
-        #pragma unroll
-        for (int ih = 0; ih < 4; ++ih) {
-            const float4 qv = s_q[ih][lane];
-            const float d = warp_sum(fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3))));
-            tot += fmaxf(d, 0.0f);
+        const bool past_fork = has_alt && ((blk * 4 + 3) > fork_pos);
+        float k0_a = k0_m, k1_a = k1_m, k2_a = k2_m, k3_a = k3_m;
+        if (past_fork) {
+            const uint2 kv2_alt = reinterpret_cast<const uint2*>(
+                alt_idx_block_k_fp16 + static_cast<size_t>(blk & 3) * 128u)[lane];
+            k0_a = f16_to_f32(kv2_alt.x & 0xFFFFu);
+            k1_a = f16_to_f32(kv2_alt.x >> 16);
+            k2_a = f16_to_f32(kv2_alt.y & 0xFFFFu);
+            k3_a = f16_to_f32(kv2_alt.y >> 16);
         }
-        if (lane == 0) {
-            out_scores[blk] = tot * 0.08838834764831845f;
+
+        for (int q = 0; q < q_cnt; ++q) {
+            if (n_blocks_q[q] > 512 && blk < n_blocks_q[q]) {
+                const bool use_alt = past_fork && ((q0 + q) >= split_m);
+                const float k0 = use_alt ? k0_a : k0_m;
+                const float k1 = use_alt ? k1_a : k1_m;
+                const float k2 = use_alt ? k2_a : k2_m;
+                const float k3 = use_alt ? k3_a : k3_m;
+                float tot = 0.0f;
+                #pragma unroll
+                for (int ih = 0; ih < 4; ++ih) {
+                    const float4 qv = s_q[q][ih][lane];
+                    const float d = warp_sum(fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3))));
+                    tot += fmaxf(d, 0.0f);
+                }
+                if (lane == 0) {
+                    block_scores_b[static_cast<size_t>(q0 + q) * static_cast<size_t>(mask_stride) + blk] =
+                        tot * 0.08838834764831845f;
+                }
+            }
         }
     }
     q4_pdl_trigger();

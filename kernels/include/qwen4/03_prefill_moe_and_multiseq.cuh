@@ -2365,4 +2365,44 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_attn_decode_m(
     q4_pdl_trigger();
 }
 
+// M8-2q. Multi-Slot Dense 2-Query Shared-KV Verify (`Grid = (2, 32, sub_b / 2)`, `Block = 256`, `#693` Track 1).
+extern "C" __global__ void __launch_bounds__(256, 2) q4_ms_qsa_attn_verify_dense_2q(
+    const float* __restrict__ q_4096,
+    const uint64_t* __restrict__ kc_ptrs,
+    const uint64_t* __restrict__ vc_ptrs,
+    const uint64_t* __restrict__ ks_ptrs,
+    const uint64_t* __restrict__ vs_ptrs,
+    float* __restrict__ split_out,
+    float* __restrict__ split_ml,
+    const int* __restrict__ step_metas,       // [C * M, 2]
+    int row0,
+    int m_per_slot,
+    int kv_int8) {
+    q4_pdl_wait();
+    const int local_bt0_i = static_cast<int>(blockIdx.z) * 2;
+    const int bt0_i = row0 + local_bt0_i;
+    const size_t local_bt0 = static_cast<size_t>(local_bt0_i);
+    const size_t local_bt1 = local_bt0 + 1u;
+    const size_t bt0 = static_cast<size_t>(bt0_i);
+    const size_t bt1 = bt0 + 1u;
+    const size_t sl = static_cast<size_t>(bt0_i / m_per_slot);
+    const int pos0 = step_metas[bt0 * 2 + 1];
+    const int pos1 = step_metas[bt1 * 2 + 1];
+    q4_qsa_attn_decode_dense_2q_body(
+        q_4096 + bt0 * 4096u,
+        q_4096 + bt1 * 4096u,
+        reinterpret_cast<const void*>(kc_ptrs[sl]),
+        reinterpret_cast<const void*>(vc_ptrs[sl]),
+        reinterpret_cast<const uint16_t*>(ks_ptrs[sl]),
+        reinterpret_cast<const uint16_t*>(vs_ptrs[sl]),
+        split_out + local_bt0 * (kQ4QsaSplits * kQ4QsaNQ * 256u),
+        split_ml + local_bt0 * (kQ4QsaSplits * kQ4QsaNQ * 2u),
+        split_out + local_bt1 * (kQ4QsaSplits * kQ4QsaNQ * 256u),
+        split_ml + local_bt1 * (kQ4QsaSplits * kQ4QsaNQ * 2u),
+        pos0 + 1,
+        pos1 + 1,
+        kv_int8);
+    q4_pdl_trigger();
+}
+
 
