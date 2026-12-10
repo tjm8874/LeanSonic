@@ -3710,15 +3710,6 @@ impl Qwen4GpuEngine {
                     df2.compact_branch_taps(eff_parent + 1, eff_split_m, acc_m)?;
                 }
                 df2.commit_taps(k_keep)?;
-                if self.verify_sparse_active
-                    && self.active_slot == 0
-                    && df2.hidraft_active_for_cur()
-                {
-                    if let Some(vsnap) = &self.verify_snap {
-                        let sel_row_ptr = vsnap.d_sel_blocks_b.ptr + (last_row * 512 * 4) as u64;
-                        let _ = df2.prefetch_far_pages_from_qsa_ptr(sel_row_ptr)?;
-                    }
-                }
             }
         }
         if self.mtp.is_some() && acc > 0 {
@@ -5471,11 +5462,24 @@ impl Qwen4GpuEngine {
         //    Skips GPU drafting (`0.002 ms` vs `~0.68 ms`!) and verifies up to `cap <= 15` (`B <= 16`) in 1 shot
         //    ONLY on genuine multi-token verbatim spans (`0` false-trigger `B=16` rollbacks on non-looping code!).
         let exact_copy = if self.dflash2.is_some() {
-            let c = SuffixDrafter::copy_run(history, cur_tok, 64, cap);
-            if c.len() >= 8 {
-                c
+            if self.pos >= crate::qwen4_dflash2::Q4_DF2_WINDOW {
+                // Adaptive long-context SuffixDrafter (`#704`): once `pos >= Q4_DF2_WINDOW (2048)`,
+                // distant prompt spans fall outside DFlash 2's local KV ring. Full-history
+                // `copy_consensus(min_match = 10)` scans `0..pos` in ~0.002 ms and drafts up to
+                // `cap <= 15` verbatim tokens in 1 shot without touching short `pos < 2048` prompts.
+                let c = SuffixDrafter::copy_consensus(history, cur_tok, 10, cap, cap);
+                if c.len() >= 4 {
+                    c
+                } else {
+                    Vec::new()
+                }
             } else {
-                Vec::new()
+                let c = SuffixDrafter::copy_run(history, cur_tok, 64, cap);
+                if c.len() >= 8 {
+                    c
+                } else {
+                    Vec::new()
+                }
             }
         } else if let Some(mtp) = &self.mtp {
             if mtp.ema_acc >= 2.15 && self.pos < 2048 {
