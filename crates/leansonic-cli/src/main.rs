@@ -2428,7 +2428,7 @@ impl ServingBackend for Qwen4GpuServingBackend {
                 return Err(e);
             }
         };
-        cache.save_prompt_end(&mut gpu, slot_id, &prompt_ids);
+        let mut saved_prompt_end = false;
         let mut generated = Vec::with_capacity(max_new);
         let mut history = prompt_ids.clone();
         let mut hit_stop = false;
@@ -2453,6 +2453,12 @@ impl ServingBackend for Qwen4GpuServingBackend {
             }
             if generated.len() >= max_new {
                 break;
+            }
+            // Issue #672: Capture prompt-end checkpoint AFTER the first SSE token is delivered
+            // and strictly BEFORE the first decode step advances `gpu.pos` (`0-ULP` exact).
+            if !saved_prompt_end {
+                cache.save_prompt_end(&mut gpu, slot_id, &prompt_ids);
+                saved_prompt_end = true;
             }
             if self.spec_k > 0 && !gpu.loop_active() {
                 let rem = max_new - generated.len();
