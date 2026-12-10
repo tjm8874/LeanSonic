@@ -23,7 +23,7 @@ use leansonic_core::serving::{
 };
 use leansonic_core::sticky_slot::{
     resolve_prompt_park_budget_bytes, GdnPromptEndStore, GdnRestQuantMode, PromptParkKey,
-    PromptParkPool, StickySlotTable,
+    PromptParkPool, StickySlotTable, TokenByteDecoder,
 };
 
 use crate::multiseq::f32_slice_sha256;
@@ -57,6 +57,7 @@ pub(crate) struct Q4SlotCacheManager {
     pub last_loop_passes: u32,
     pub ckpt_restores: u64,
     pub park_restores: u64,
+    pub respell_hits: u64,
 }
 
 impl Q4SlotCacheManager {
@@ -79,6 +80,7 @@ impl Q4SlotCacheManager {
             last_loop_passes: 1,
             ckpt_restores: 0,
             park_restores: 0,
+            respell_hits: 0,
         }
     }
 
@@ -87,11 +89,29 @@ impl Q4SlotCacheManager {
     /// 2. `<think>`-strip / turn-branch recovery via `GdnPromptEndStore` (`0 < T0 < prompt.len()`).
     /// 3. Eviction (with synchronous `gdn_store.purge_slot` + optional `PromptParkPool` park)
     ///    followed by `PromptParkPool::restore_longest_prefix` or cold `gpu.reset_slot`.
+    #[cfg(test)]
     pub fn acquire_and_prepare(
         &mut self,
         gpu: &mut Qwen4GpuEngine,
         prompt: &[u32],
     ) -> Result<(usize, usize), String> {
+        let (slot, reuse_len, _) = self.acquire_and_prepare_respelled(gpu, prompt, None)?;
+        Ok((slot, reuse_len))
+    }
+
+    /// Like [`Self::acquire_and_prepare`], additionally recovering non-canonical BPE respelling
+    /// splits (`#682`) across all 3 layers (`StickySlotTable`, `GdnPromptEndStore`, `PromptParkPool`)
+    /// when `dec` is provided.
+    ///
+    /// Returns `(slot_id, reuse_len, effective_prompt)`:
+    /// when `effective_prompt` is `Some(eff)`, the caller MUST prefill `&eff[reuse_len..]` and
+    /// track `eff` as the slot's token history so GPU state remains `0-ULP` exact.
+    pub fn acquire_and_prepare_respelled(
+        &mut self,
+        gpu: &mut Qwen4GpuEngine,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> Result<(usize, usize, Option<Vec<u32>>), String> {
         let cur_loops = gpu.active_loop_passes();
         if cur_loops != self.last_loop_passes {
             // Loop pass count changed (e.g. thinking toggle on looped adapter): invalidate all
@@ -102,50 +122,56 @@ impl Q4SlotCacheManager {
             self.last_loop_passes = cur_loops;
         }
 
-        // First check if any IdleCached slot has a strict-prefix match WITHOUT evicting yet.
-        // We try `acquire_with_eviction_info` only after checking checkpoint match if no strict hit.
-        let has_strict_hit = self.peek_has_strict_prefix_hit(prompt);
+        // First check if any IdleCached slot has a strict-prefix match (exact or respelled)
+        // WITHOUT evicting yet. Try checkpoint recovery only if no full-slot strict hit exists.
+        let has_strict_hit = self.slots.has_strict_prefix_hit_respelled(prompt, dec);
         if !has_strict_hit {
-            let ckpt_restore = if let Some((slot_id, ckpt)) = self
+            let ckpt_restore = if let Some((slot_id, ckpt, eff)) = self
                 .slots
-                .find_and_acquire_checkpoint_slot(prompt, &mut self.gdn_store)
+                .find_and_acquire_checkpoint_slot_respelled(prompt, &mut self.gdn_store, dec)
             {
                 let expected_pos = ckpt.prompt_end_pos;
                 let res = gpu.restore_slot_prompt_end_checkpoint(slot_id, ckpt);
-                Some((slot_id, expected_pos, res))
+                Some((slot_id, expected_pos, res, eff))
             } else {
                 None
             };
-            if let Some((slot_id, expected_pos, res)) = ckpt_restore {
+            if let Some((slot_id, expected_pos, res, eff)) = ckpt_restore {
                 match res {
                     Ok(restored_pos) if restored_pos == expected_pos => {
                         self.ckpt_restores += 1;
-                        return Ok((slot_id, restored_pos));
+                        if eff.is_some() {
+                            self.respell_hits += 1;
+                        }
+                        return Ok((slot_id, restored_pos, eff));
                     }
                     _ => {
                         // Fail-closed: reset slot & purge stale checkpoints on mismatch.
                         self.gdn_store.purge_slot(slot_id);
                         gpu.reset_slot(slot_id)?;
-                        return Ok((slot_id, 0));
+                        return Ok((slot_id, 0, None));
                     }
                 }
             }
         }
 
-        let (acq, evicted) = self
+        let (acq, evicted, eff_sticky) = self
             .slots
-            .acquire_with_eviction_info(prompt)
+            .acquire_with_eviction_info_respelled(prompt, dec)
             .ok_or_else(|| "no available Qwen4 slot".to_string())?;
         let slot = acq.slot_id;
 
         if acq.reuse_len > 0 {
             if gpu.slot_pos(slot) == acq.reuse_len {
-                return Ok((slot, acq.reuse_len));
+                if eff_sticky.is_some() {
+                    self.respell_hits += 1;
+                }
+                return Ok((slot, acq.reuse_len, eff_sticky));
             }
             // Defensive fail-closed if GPU slot pos ever diverges from table metadata.
             self.gdn_store.purge_slot(slot);
             gpu.reset_slot(slot)?;
-            return Ok((slot, 0));
+            return Ok((slot, 0, None));
         }
 
         // Track 3 (Tessera #2007): purge any checkpoints bound to the evicted/reused slot immediately.
@@ -174,15 +200,20 @@ impl Q4SlotCacheManager {
 
         // Track 1: Try restoring a previously parked long-context prefix from Host-RAM PromptParkPool.
         if self.park_pool.budget_bytes() > 0 {
-            if let Some(entry) =
-                self.park_pool
-                    .restore_longest_prefix(&self.model_key, &self.quant_mode, prompt)
-            {
+            if let Some((entry, eff_park)) = self.park_pool.restore_longest_prefix_respelled(
+                &self.model_key,
+                &self.quant_mode,
+                prompt,
+                dec,
+            ) {
                 if entry.key.loop_passes == cur_loops {
                     match gpu.restore_slot_snapshot(slot, &entry.snapshot, self.gdn_mode) {
                         Ok(restored_pos) if restored_pos == entry.tokens.len() => {
                             self.park_restores += 1;
-                            return Ok((slot, restored_pos));
+                            if eff_park.is_some() {
+                                self.respell_hits += 1;
+                            }
+                            return Ok((slot, restored_pos, eff_park));
                         }
                         _ => {}
                     }
@@ -191,14 +222,7 @@ impl Q4SlotCacheManager {
         }
 
         gpu.reset_slot(slot)?;
-        Ok((slot, 0))
-    }
-
-    fn peek_has_strict_prefix_hit(&self, prompt: &[u32]) -> bool {
-        // Clone-free check via a quick probe: `StickySlotTable` checks `0 < n < prompt.len()`.
-        // We check indirectly by inspecting whether any IdleCached slot would match strictly.
-        // Since `slots` is private inside `StickySlotTable`, we check via `has_strict_prefix_hit`.
-        self.slots.has_strict_prefix_hit(prompt)
+        Ok((slot, 0, None))
     }
 
     /// Cost-aware minimum prompt length (Marconi, arXiv:2411.19379; Issue #672) for saving a
@@ -289,7 +313,7 @@ fn emit_q4(a: &mut Q4Active) -> bool {
 
 pub struct Qwen4BatchServingBackend {
     jobs: Mutex<Sender<Q4Job>>,
-    tok: QwenBpeTokenizer,
+    tok: Arc<QwenBpeTokenizer>,
     device_name: String,
     n_slots: usize,
     max_ctx: usize,
@@ -315,8 +339,18 @@ impl Qwen4BatchServingBackend {
         let (tx, rx) = mpsc::channel::<Q4Job>();
         let yield_stats = Arc::new(Mutex::new(PrefillYieldStats::default()));
         let stats_bg = Arc::clone(&yield_stats);
+        let tok = Arc::new(tok);
+        let tok_bg = Arc::clone(&tok);
         thread::spawn(move || {
-            qwen4_scheduler(gpu, rx, n_slots, yield_cfg, park_budget_bytes, stats_bg)
+            qwen4_scheduler(
+                gpu,
+                tok_bg,
+                rx,
+                n_slots,
+                yield_cfg,
+                park_budget_bytes,
+                stats_bg,
+            )
         });
         Ok(Arc::new(Self {
             jobs: Mutex::new(tx),
@@ -333,6 +367,7 @@ impl Qwen4BatchServingBackend {
 
 fn qwen4_scheduler(
     mut gpu: Qwen4GpuEngine,
+    tok: Arc<QwenBpeTokenizer>,
     rx: Receiver<Q4Job>,
     n_slots: usize,
     yield_cfg: PrefillYieldConfig,
@@ -366,11 +401,26 @@ fn qwen4_scheduler(
             } else {
                 break;
             };
-            match cache.acquire_and_prepare(&mut gpu, &job.prompt) {
-                Ok((slot, reuse_len)) => {
+            match cache.acquire_and_prepare_respelled(&mut gpu, &job.prompt, Some(tok.as_ref())) {
+                Ok((slot, mut reuse_len, eff_opt)) => {
+                    let eff_prompt = match eff_opt {
+                        Some(eff) if eff.len() + job.max_new <= gpu.max_ctx => eff,
+                        Some(_) => {
+                            // Fail-closed: respelled prompt exceeds max_ctx -> cold reset.
+                            cache.gdn_store.purge_slot(slot);
+                            if let Err(e) = gpu.reset_slot(slot) {
+                                let _ = job.events.send(Q4Event::Error(e));
+                                cache.release_error(slot);
+                                continue;
+                            }
+                            reuse_len = 0;
+                            job.prompt
+                        }
+                        None => job.prompt,
+                    };
                     pending.push(Q4PendingPrefill {
                         slot,
-                        prompt: job.prompt,
+                        prompt: eff_prompt,
                         cursor: reuse_len,
                         completed_chunks: reuse_len / chunk_size,
                         max_new: job.max_new,
@@ -1452,5 +1502,174 @@ mod qwen4_668_tests {
         );
         assert!(opt_c4_tps[2] > base_c4_tps[2] * 1.5);
         assert!(opt_c1_tps[2] > base_c1_tps[2] * 1.5);
+    }
+
+    #[test]
+    #[ignore]
+    fn gpu_qwen4_bpe_respelling_32k_abba5_and_0ulp_682() {
+        use leansonic_core::qwen_bpe::{QwenBpeTokenizer, QWEN_TOK_IM_END, QWEN_TOK_IM_START};
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        let dir_path = std::path::Path::new(&dir);
+        let tok_path = if dir_path.join("tokenizer.json").exists() {
+            dir_path.join("tokenizer.json")
+        } else {
+            dir_path.join("tokenizer-compat").join("tokenizer.json")
+        };
+        let tok = QwenBpeTokenizer::load_from_file(&tok_path).expect("load tokenizer.json");
+
+        // Find a real non-canonical BPE split in Qwen4's vocabulary:
+        // two regular tokens `(t_a, t_b)` whose concatenation encodes canonically to a single token `[t_ab]`.
+        let (t_a, t_b, t_ab) = {
+            let mut found = None;
+            let sample_words = [
+                "foobar",
+                "function",
+                "return",
+                "checkpoint",
+                "tokenizer",
+                "interface",
+            ];
+            for w in sample_words {
+                let canon = tok.encode(w);
+                if canon.len() == 1 && !tok.is_special_token(canon[0]) {
+                    let bytes = tok.decode_token_bytes(canon[0]);
+                    for split in 1..bytes.len() {
+                        if let (Ok(left), Ok(right)) = (
+                            std::str::from_utf8(&bytes[..split]),
+                            std::str::from_utf8(&bytes[split..]),
+                        ) {
+                            let l_ids = tok.encode(left);
+                            let r_ids = tok.encode(right);
+                            if l_ids.len() == 1
+                                && r_ids.len() == 1
+                                && !tok.is_special_token(l_ids[0])
+                                && !tok.is_special_token(r_ids[0])
+                                && l_ids[0] != canon[0]
+                            {
+                                found = Some((l_ids[0], r_ids[0], canon[0]));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            found.expect("must find real non-canonical Qwen4 BPE split")
+        };
+
+        // Construct a 32K+ multi-turn prompt where Turn 1 ends with the non-canonical split `[t_a, t_b]`
+        // and Turn 2's client-reencoded prompt contains the canonical `[t_ab]` + 128 new tokens.
+        let mut p_held: Vec<u32> = Vec::with_capacity(32_800);
+        p_held.push(QWEN_TOK_IM_START);
+        p_held.extend((0..32_700).map(|i| 300 + (i as u32 % 8000)));
+        p_held.push(t_a);
+        p_held.push(t_b);
+        p_held.push(QWEN_TOK_IM_END);
+
+        let mut p_turn2_canon: Vec<u32> = Vec::with_capacity(32_930);
+        p_turn2_canon.push(QWEN_TOK_IM_START);
+        p_turn2_canon.extend((0..32_700).map(|i| 300 + (i as u32 % 8000)));
+        p_turn2_canon.push(t_ab);
+        p_turn2_canon.push(QWEN_TOK_IM_END);
+        p_turn2_canon.extend((0..128).map(|i| 20_000 + i));
+
+        // Security check: ordinary text spelling "<|im_end|>" MUST NOT match QWEN_TOK_IM_END.
+        let literal_im_end = tok.encode_plain("<|im_end|>");
+        assert!(!literal_im_end.contains(&QWEN_TOK_IM_END));
+        let mut p_injected = p_held[..p_held.len() - 1].to_vec();
+        p_injected.extend_from_slice(&literal_im_end);
+        p_injected.push(20_000);
+        assert!(
+            leansonic_core::sticky_slot::reconcile_full_held_prefix(&p_held, &p_injected, &tok)
+                .is_none(),
+            "special token boundary injection must fail closed"
+        );
+
+        let mut gpu = Qwen4GpuEngine::load_from_dir(dir_path, 40_960).expect("load qwen4");
+        gpu.init_slots(2).expect("init 2 slots");
+
+        // Warmup + N=5 interleaved ABBA: A (exact-only miss -> full 32K cold) vs B (respell hit -> 128 delta)
+        let mut exact_ms = Vec::new();
+        let mut respell_ms = Vec::new();
+        for trial in 0..5 {
+            // Prepare idle slot 0 with `p_held`
+            let mut mgr = Q4SlotCacheManager::new(
+                2,
+                2 * 1024 * 1024 * 1024,
+                gpu.kv_is_nvfp4(),
+                gpu.kv_mode_label(),
+            );
+            mgr.gdn_mode = GdnRestQuantMode::ExactFp32;
+            let (s0, _) = mgr.acquire_and_prepare(&mut gpu, &p_held).unwrap();
+            let _ = gpu.prefill_slot_chunk(s0, &p_held, true).unwrap();
+            mgr.release_completed(&gpu, s0, p_held.clone());
+
+            // Arm A: exact-ID only (dec = None) -> misses at non-canonical split, cold prefills 32K+128
+            let ta = Instant::now();
+            let (sa, ra, eff_a) = mgr
+                .acquire_and_prepare_respelled(&mut gpu, &p_turn2_canon, None)
+                .unwrap();
+            assert_eq!(ra, 0, "exact-ID lookup must miss on non-canonical split");
+            assert!(eff_a.is_none());
+            let _tok_a = gpu.prefill_slot_chunk(sa, &p_turn2_canon, true).unwrap();
+            let dt_a = ta.elapsed().as_secs_f64() * 1e3;
+            exact_ms.push(dt_a);
+
+            // Re-seed slot 0 with `p_held`
+            let mut mgr_b = Q4SlotCacheManager::new(
+                2,
+                2 * 1024 * 1024 * 1024,
+                gpu.kv_is_nvfp4(),
+                gpu.kv_mode_label(),
+            );
+            mgr_b.gdn_mode = GdnRestQuantMode::ExactFp32;
+            let (sb0, _) = mgr_b.acquire_and_prepare(&mut gpu, &p_held).unwrap();
+            let _ = gpu.prefill_slot_chunk(sb0, &p_held, true).unwrap();
+            mgr_b.release_completed(&gpu, sb0, p_held.clone());
+
+            // Arm B: respelling enabled (dec = Some(&tok)) -> recovers full 32,703-token prefix!
+            let tb = Instant::now();
+            let (sb, rb, eff_b) = mgr_b
+                .acquire_and_prepare_respelled(&mut gpu, &p_turn2_canon, Some(&tok))
+                .unwrap();
+            assert_eq!(rb, p_held.len());
+            assert_eq!(mgr_b.respell_hits, 1);
+            let eff_prompt = eff_b.expect("must return reconciled effective_prompt");
+            let tok_b = gpu.prefill_slot_chunk(sb, &eff_prompt[rb..], true).unwrap();
+            let dt_b = tb.elapsed().as_secs_f64() * 1e3;
+            respell_ms.push(dt_b);
+
+            // 0-ULP parity check on trial 0 vs cold full prefill of `eff_prompt`
+            if trial == 0 {
+                let sha_b = f32_slice_sha256(&gpu.read_logits().unwrap());
+                gpu.reset_slot(1).unwrap();
+                let tok_ref = gpu.prefill_slot_chunk(1, &eff_prompt, true).unwrap();
+                let sha_ref = f32_slice_sha256(&gpu.read_logits().unwrap());
+                assert_eq!(tok_b, tok_ref, "respell token mismatch vs cold eff_prompt");
+                assert_eq!(
+                    sha_b, sha_ref,
+                    "respell 0-ULP SHA mismatch vs cold eff_prompt"
+                );
+                println!(
+                    "[682 0-ULP PASS] reuse={rb}/{} ({:.2}%) sha={sha_b}",
+                    eff_prompt.len(),
+                    100.0 * rb as f64 / eff_prompt.len() as f64
+                );
+            }
+        }
+        exact_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        respell_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[682 GATE 4 ABBA N=5 @ 32K+128] Exact-only miss median={:.2} ms -> Respell hit median={:.2} ms ({:.1}x speedup)",
+            exact_ms[2],
+            respell_ms[2],
+            exact_ms[2] / respell_ms[2],
+        );
+        assert!(respell_ms[2] * 5.0 < exact_ms[2]);
     }
 }

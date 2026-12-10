@@ -11,6 +11,158 @@
 //! adopting zero-copy in-place LRU slot pinning (`ashhart/TensorFold#5681`, Apache-2.0) and
 //! PLE prefix tail seeding (`kindlingai/tessera#1247`, MIT). No code was copied. See `CREDITS.md`.
 
+/// Decoder interface for byte-level BPE respelling prefix reconciliation (`#682`).
+///
+/// Allows `StickySlotTable`, `PromptParkPool`, and `GdnPromptEndStore` to reconcile
+/// non-canonical BPE splits (`encode(decode(generated_ids)) != generated_ids`) across turns
+/// while strictly forbidding byte-level merging or splitting across special/control tokens.
+pub trait TokenByteDecoder {
+    /// Returns the raw decoded UTF-8/byte slice for token `id`.
+    fn token_bytes(&self, id: u32) -> &[u8];
+    /// Returns `true` iff `id` is a special/control token that MUST match 1:1 by exact token ID.
+    fn is_special_token(&self, id: u32) -> bool;
+}
+
+/// Result of unlimited linear byte-level BPE respelling prefix reconciliation (`#682`).
+///
+/// Invariants (proven in Lean 4 `respell_preserves_byte_identity_and_strict_prefix`):
+/// - `held_end <= held.len()` and `prompt_end < prompt.len()` (strict prefix whenever `prompt.len() > 0`)
+/// - `concat(decode(held[..held_end])) == concat(decode(prompt[..prompt_end]))`
+/// - Every special/control token in `held[..held_end]` matches the exact same token ID at the
+///   exact same byte boundary in `prompt[..prompt_end]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RespelledPrefixMatch {
+    pub held_end: usize,
+    pub prompt_end: usize,
+}
+
+/// Unlimited linear byte-level BPE respelling reconciliation (`#682`; `Strata#9193`, `Basalt#2167`).
+///
+/// Starts at exact token-ID `lcp = common_prefix_len(held, prompt)` and scans forward in `O(bytes)`
+/// time with no fixed length cap, recording the longest safe strict-prefix token boundary
+/// `(held_end, prompt_end)` with `prompt_end < prompt.len()`.
+/// Special/control tokens (`dec.is_special_token(id)`) are NEVER matched across byte splits:
+/// they may only advance at an aligned byte boundary (`hi_off == 0 && pj_off == 0`) with identical
+/// token IDs (`held[i] == prompt[j]`).
+pub fn reconcile_respelled_prefix<D: TokenByteDecoder + ?Sized>(
+    held: &[u32],
+    prompt: &[u32],
+    dec: &D,
+) -> RespelledPrefixMatch {
+    if held.is_empty() || prompt.len() <= 1 {
+        return RespelledPrefixMatch {
+            held_end: 0,
+            prompt_end: 0,
+        };
+    }
+    let max_strict = prompt.len() - 1;
+    let lcp = StickySlotTable::common_prefix_len(held, prompt);
+    if lcp >= max_strict {
+        let clamped = max_strict.min(held.len());
+        return RespelledPrefixMatch {
+            held_end: clamped,
+            prompt_end: clamped,
+        };
+    }
+
+    let mut best_held = lcp;
+    let mut best_prompt = lcp;
+    let mut i = lcp;
+    let mut j = lcp;
+    let mut hi_off = 0usize;
+    let mut pj_off = 0usize;
+
+    while i < held.len() && j < prompt.len() {
+        if hi_off == 0 && pj_off == 0 {
+            if held[i] == prompt[j] {
+                i += 1;
+                j += 1;
+                if j <= max_strict {
+                    best_held = i;
+                    best_prompt = j;
+                }
+                continue;
+            }
+            if dec.is_special_token(held[i]) || dec.is_special_token(prompt[j]) {
+                break;
+            }
+        } else {
+            if hi_off == 0 && dec.is_special_token(held[i]) {
+                break;
+            }
+            if pj_off == 0 && dec.is_special_token(prompt[j]) {
+                break;
+            }
+        }
+
+        let hb = dec.token_bytes(held[i]);
+        let pb = dec.token_bytes(prompt[j]);
+        if hb.is_empty() || pb.is_empty() {
+            if hb.is_empty() {
+                i += 1;
+                hi_off = 0;
+            }
+            if pb.is_empty() {
+                j += 1;
+                pj_off = 0;
+            }
+            if hi_off == 0 && pj_off == 0 && j <= max_strict {
+                best_held = i;
+                best_prompt = j;
+            }
+            continue;
+        }
+
+        let rem_h = &hb[hi_off..];
+        let rem_p = &pb[pj_off..];
+        let n = rem_h.len().min(rem_p.len());
+        if rem_h[..n] != rem_p[..n] {
+            break;
+        }
+        hi_off += n;
+        pj_off += n;
+        if hi_off == hb.len() {
+            i += 1;
+            hi_off = 0;
+        }
+        if pj_off == pb.len() {
+            j += 1;
+            pj_off = 0;
+        }
+        if hi_off == 0 && pj_off == 0 && j <= max_strict {
+            best_held = i;
+            best_prompt = j;
+        }
+    }
+
+    RespelledPrefixMatch {
+        held_end: best_held,
+        prompt_end: best_prompt,
+    }
+}
+
+/// Reconciles an entire held token sequence `held` against a strict prefix of `prompt` (`#682`).
+/// Returns `Some(effective_prompt)` where `effective_prompt = [held, &prompt[prompt_end..]].concat()`
+/// iff `held` is non-empty, `held_end == held.len()`, and `prompt_end < prompt.len()`.
+pub fn reconcile_full_held_prefix<D: TokenByteDecoder + ?Sized>(
+    held: &[u32],
+    prompt: &[u32],
+    dec: &D,
+) -> Option<Vec<u32>> {
+    if held.is_empty() || prompt.len() <= 1 {
+        return None;
+    }
+    let m = reconcile_respelled_prefix(held, prompt, dec);
+    if m.held_end == held.len() && m.prompt_end < prompt.len() {
+        let mut eff = Vec::with_capacity(held.len() + (prompt.len() - m.prompt_end));
+        eff.extend_from_slice(held);
+        eff.extend_from_slice(&prompt[m.prompt_end..]);
+        Some(eff)
+    } else {
+        None
+    }
+}
+
 /// Lifecycle state of one physical engine slot (`0..n_slots`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StickySlotState {
@@ -165,6 +317,81 @@ impl StickySlotTable {
         })
     }
 
+    /// Returns `true` if any `IdleCached` slot matches a strict prefix of `prompt` either by
+    /// exact token IDs or via byte-equivalent BPE respelling (`#682`).
+    pub fn has_strict_prefix_hit_respelled(
+        &self,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> bool {
+        if self.has_strict_prefix_hit(prompt) {
+            return true;
+        }
+        let Some(dec) = dec else {
+            return false;
+        };
+        self.slots.iter().any(|st| match st {
+            StickySlotState::IdleCached { tokens, .. } => {
+                let m = reconcile_respelled_prefix(tokens, prompt, dec);
+                !tokens.is_empty() && m.held_end == tokens.len() && m.prompt_end < prompt.len()
+            }
+            _ => false,
+        })
+    }
+
+    /// Acquires a slot for `prompt` with optional BPE respelling reconciliation (`#682`).
+    ///
+    /// Returns `(acquisition, evicted, effective_prompt)`:
+    /// - `effective_prompt` is `Some(eff)` when a non-canonical BPE respelling match recovered
+    ///   an `IdleCached` slot (`eff = [held_tokens, &prompt[prompt_end..]].concat()`), and `None`
+    ///   for exact-ID hits or cold acquisitions.
+    pub fn acquire_with_eviction_info_respelled(
+        &mut self,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> Option<(SlotAcquisition, Option<EvictedSlot>, Option<Vec<u32>>)> {
+        if self.has_strict_prefix_hit(prompt) {
+            return self
+                .acquire_with_eviction_info(prompt)
+                .map(|(acq, ev)| (acq, ev, None));
+        }
+        if let Some(dec) = dec {
+            let mut best_respell: Option<(usize, usize, usize)> = None; // (slot_id, held_len, prompt_end)
+            for (id, st) in self.slots.iter().enumerate() {
+                if let StickySlotState::IdleCached { tokens, .. } = st {
+                    if tokens.is_empty() {
+                        continue;
+                    }
+                    let m = reconcile_respelled_prefix(tokens, prompt, dec);
+                    if m.held_end == tokens.len()
+                        && m.prompt_end < prompt.len()
+                        && best_respell.is_none_or(|(_, best_n, _)| tokens.len() > best_n)
+                    {
+                        best_respell = Some((id, tokens.len(), m.prompt_end));
+                    }
+                }
+            }
+            if let Some((slot_id, reuse_len, prompt_end)) = best_respell {
+                let eff = match &self.slots[slot_id] {
+                    StickySlotState::IdleCached { tokens, .. } => {
+                        let mut v = Vec::with_capacity(tokens.len() + (prompt.len() - prompt_end));
+                        v.extend_from_slice(tokens);
+                        v.extend_from_slice(&prompt[prompt_end..]);
+                        v
+                    }
+                    _ => unreachable!(),
+                };
+                self.slots[slot_id] = StickySlotState::Active;
+                self.total_acquisitions += 1;
+                self.cache_hits += 1;
+                self.reused_tokens += reuse_len as u64;
+                return Some((SlotAcquisition { slot_id, reuse_len }, None, Some(eff)));
+            }
+        }
+        self.acquire_with_eviction_info(prompt)
+            .map(|(acq, ev)| (acq, ev, None))
+    }
+
     /// Acquires a slot for `prompt`, preferring:
     /// 1. The `IdleCached` slot with the longest exact strict prefix (`cached.len() < prompt.len()`
     ///    and `prompt.starts_with(cached)`), reusing all `cached.len()` tokens in-place (`0-ULP`).
@@ -298,11 +525,26 @@ impl StickySlotTable {
         prompt: &[u32],
         store: &'a mut GdnPromptEndStore,
     ) -> Option<(usize, &'a GdnPromptEndCheckpoint)> {
+        self.find_and_acquire_checkpoint_slot_respelled(prompt, store, None)
+            .map(|(slot_id, ckpt, _)| (slot_id, ckpt))
+    }
+
+    /// Issue #668 Track 2 / #673 / #682 (`<think>` strip + BPE respelling zero-copy recovery):
+    /// Tries exact-ID checkpoint recovery first; when `dec` is provided and no exact hit exists,
+    /// scans `IdleCached` slots using `reconcile_respelled_prefix` to recover a slot-bound
+    /// `GdnPromptEndCheckpoint` whose held prefix `tokens[..pos]` is byte-equivalent (with 1:1
+    /// control tokens) to a strict prefix `prompt[..prompt_end]`.
+    pub fn find_and_acquire_checkpoint_slot_respelled<'a>(
+        &mut self,
+        prompt: &[u32],
+        store: &'a mut GdnPromptEndStore,
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> Option<(usize, &'a GdnPromptEndCheckpoint, Option<Vec<u32>>)> {
         if prompt.len() <= 1 {
             return None;
         }
         let max_strict = prompt.len() - 1;
-        let mut best: Option<(usize, usize)> = None;
+        let mut best_exact: Option<(usize, usize)> = None;
         for (id, st) in self.slots.iter().enumerate() {
             if let StickySlotState::IdleCached { tokens, .. } = st {
                 let lcp = Self::common_prefix_len(tokens, prompt).min(max_strict);
@@ -310,19 +552,61 @@ impl StickySlotTable {
                     continue;
                 }
                 if let Some(pos) = store.peek_longest_pos_for_slot(id, prompt, lcp) {
-                    if best.is_none_or(|(_, best_pos)| pos > best_pos) {
-                        best = Some((id, pos));
+                    if best_exact.is_none_or(|(_, best_pos)| pos > best_pos) {
+                        best_exact = Some((id, pos));
                     }
                 }
             }
         }
-        let (slot_id, target_pos) = best?;
-        let ckpt = store.get_for_slot(slot_id, prompt, target_pos)?;
+        if let Some((slot_id, target_pos)) = best_exact {
+            let ckpt = store.get_for_slot(slot_id, prompt, target_pos)?;
+            self.slots[slot_id] = StickySlotState::Active;
+            self.total_acquisitions += 1;
+            self.cache_hits += 1;
+            self.reused_tokens += ckpt.prompt_end_pos as u64;
+            return Some((slot_id, ckpt, None));
+        }
+
+        let dec = dec?;
+        // Respelling path: find longest checkpoint `pos <= m.held_end` whose held prefix
+        // `tokens[..pos]` reconciles byte-identically (with 1:1 control tokens) to a strict
+        // prefix `prompt[..prompt_end]`.
+        let mut best_respell: Option<(usize, usize, u64, usize)> = None; // (slot_id, pos, hash, prompt_end)
+        for (id, st) in self.slots.iter().enumerate() {
+            if let StickySlotState::IdleCached { tokens, .. } = st {
+                let m = reconcile_respelled_prefix(tokens, prompt, dec);
+                if m.held_end == 0 {
+                    continue;
+                }
+                if let Some(pos) = store.peek_longest_pos_for_slot_by_held(id, tokens, m.held_end) {
+                    if best_respell.is_some_and(|(_, best_pos, _, _)| pos <= best_pos) {
+                        continue;
+                    }
+                    let held_prefix = &tokens[..pos];
+                    let m_pos = reconcile_respelled_prefix(held_prefix, prompt, dec);
+                    if m_pos.held_end == pos && m_pos.prompt_end < prompt.len() {
+                        best_respell =
+                            Some((id, pos, prefix_token_hash(held_prefix), m_pos.prompt_end));
+                    }
+                }
+            }
+        }
+        let (slot_id, target_pos, hash, prompt_end) = best_respell?;
+        let eff = match &self.slots[slot_id] {
+            StickySlotState::IdleCached { tokens, .. } => {
+                let mut v = Vec::with_capacity(target_pos + (prompt.len() - prompt_end));
+                v.extend_from_slice(&tokens[..target_pos]);
+                v.extend_from_slice(&prompt[prompt_end..]);
+                v
+            }
+            _ => return None,
+        };
+        let ckpt = store.get_for_slot_by_hash(slot_id, hash, target_pos)?;
         self.slots[slot_id] = StickySlotState::Active;
         self.total_acquisitions += 1;
         self.cache_hits += 1;
         self.reused_tokens += ckpt.prompt_end_pos as u64;
-        Some((slot_id, ckpt))
+        Some((slot_id, ckpt, Some(eff)))
     }
 
     /// Longest common prefix length between two token slices (`#668`).
@@ -1245,7 +1529,21 @@ impl PromptParkPool {
         quant_mode: &str,
         prompt: &[u32],
     ) -> Option<ParkedPromptEntry> {
-        let mut best: Option<(usize, usize)> = None;
+        self.restore_longest_prefix_respelled(model_sha, quant_mode, prompt, None)
+            .map(|(entry, _)| entry)
+    }
+
+    /// Looks up the longest strict-prefix parked snapshot matching `(model_sha, quant_mode)`,
+    /// falling back to byte-equivalent BPE respelling reconciliation (`#682`) when `dec` is
+    /// provided and no exact token-ID prefix exists.
+    pub fn restore_longest_prefix_respelled(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
+        let mut best_exact: Option<(usize, usize)> = None;
         for (idx, e) in self.entries.iter().enumerate() {
             let n = e.tokens.len();
             if e.key.model_sha == model_sha
@@ -1253,16 +1551,41 @@ impl PromptParkPool {
                 && n > 0
                 && n < prompt.len()
                 && prompt[..n] == e.tokens[..]
-                && best.is_none_or(|(_, best_n)| n > best_n)
+                && best_exact.is_none_or(|(_, best_n)| n > best_n)
             {
-                best = Some((idx, n));
+                best_exact = Some((idx, n));
             }
         }
-        let (idx, _) = best?;
+        if let Some((idx, _)) = best_exact {
+            self.tick = self.tick.saturating_add(1);
+            self.entries[idx].last_used = self.tick;
+            self.restores += 1;
+            return Some((self.entries[idx].clone(), None));
+        }
+
+        let dec = dec?;
+        let mut best_respell: Option<(usize, usize, usize)> = None; // (idx, held_len, prompt_end)
+        for (idx, e) in self.entries.iter().enumerate() {
+            let n = e.tokens.len();
+            if e.key.model_sha == model_sha && e.key.quant_mode == quant_mode && n > 0 {
+                let m = reconcile_respelled_prefix(&e.tokens, prompt, dec);
+                if m.held_end == n
+                    && m.prompt_end < prompt.len()
+                    && best_respell.is_none_or(|(_, best_n, _)| n > best_n)
+                {
+                    best_respell = Some((idx, n, m.prompt_end));
+                }
+            }
+        }
+        let (idx, _, prompt_end) = best_respell?;
         self.tick = self.tick.saturating_add(1);
         self.entries[idx].last_used = self.tick;
         self.restores += 1;
-        Some(self.entries[idx].clone())
+        let entry = self.entries[idx].clone();
+        let mut eff = Vec::with_capacity(entry.tokens.len() + (prompt.len() - prompt_end));
+        eff.extend_from_slice(&entry.tokens);
+        eff.extend_from_slice(&prompt[prompt_end..]);
+        Some((entry, Some(eff)))
     }
 }
 
@@ -1425,6 +1748,54 @@ impl GdnPromptEndStore {
             }
         }
         best_pos
+    }
+
+    /// Returns the longest valid `prompt_end_pos` (`0 < pos <= max_held_pos <= held_tokens.len()`)
+    /// bound to `slot_id` whose `prefix_hash` matches `prefix_token_hash(&held_tokens[..pos])`
+    /// (used for BPE respelling checkpoint recovery; `#682`).
+    pub fn peek_longest_pos_for_slot_by_held(
+        &self,
+        slot_id: usize,
+        held_tokens: &[u32],
+        max_held_pos: usize,
+    ) -> Option<usize> {
+        let cap = max_held_pos.min(held_tokens.len());
+        if cap == 0 {
+            return None;
+        }
+        let mut best_pos: Option<usize> = None;
+        for e in &self.entries {
+            if e.slot_id == slot_id
+                && e.prompt_end_pos > 0
+                && e.prompt_end_pos <= cap
+                && best_pos.is_none_or(|b| e.prompt_end_pos > b)
+                && prefix_token_hash(&held_tokens[..e.prompt_end_pos]) == e.prefix_hash
+            {
+                best_pos = Some(e.prompt_end_pos);
+            }
+        }
+        best_pos
+    }
+
+    /// Returns a zero-copy borrow of the matching checkpoint at `(slot_id, prefix_hash, target_pos)`
+    /// (`#682` respelling path).
+    pub fn get_for_slot_by_hash(
+        &mut self,
+        slot_id: usize,
+        prefix_hash: u64,
+        target_pos: usize,
+    ) -> Option<&GdnPromptEndCheckpoint> {
+        let idx = self.entries.iter().position(|e| {
+            e.slot_id == slot_id && e.prompt_end_pos == target_pos && e.prefix_hash == prefix_hash
+        });
+        let Some(idx) = idx else {
+            self.misses += 1;
+            return None;
+        };
+        self.tick = self.tick.saturating_add(1);
+        self.entries[idx].last_used = self.tick;
+        self.hits += 1;
+        Some(&self.entries[idx])
     }
 
     /// Returns a zero-copy borrow of the matching checkpoint at `(slot_id, target_pos)` and
@@ -1793,5 +2164,149 @@ mod statetier_nvfp4_tests {
                 tight_budget
             );
         }
+    }
+
+    #[test]
+    fn bpe_respelling_reconciles_all_three_layers_and_guards_special_tokens_682() {
+        use super::{
+            prefix_token_hash, reconcile_full_held_prefix, reconcile_respelled_prefix,
+            GdnPromptEndStore, GdnRestQuantMode, ParkedPromptSnapshot, PromptParkKey,
+            PromptParkPool, RespelledPrefixMatch, StickySlotTable, TokenByteDecoder,
+        };
+
+        struct MockDec;
+        impl TokenByteDecoder for MockDec {
+            fn token_bytes(&self, id: u32) -> &[u8] {
+                match id {
+                    1 => b"hello ",
+                    2 => b"foo",
+                    3 => b"bar",
+                    4 => b"foobar",
+                    5 => b" world",
+                    6 => b"!",
+                    7 => b"<|",
+                    8 => b"im_end",
+                    9 => b"|>",
+                    10 => b"foo<|im_end|>",
+                    11 => b" next",
+                    248_045 => b"<|im_start|>",
+                    248_046 => b"<|im_end|>",
+                    _ => b"?",
+                }
+            }
+
+            fn is_special_token(&self, id: u32) -> bool {
+                id >= 248_044
+            }
+        }
+        let dec = MockDec;
+
+        // 1. Non-canonical 2-token split [2("foo"), 3("bar")] vs canonical 1-token [4("foobar")]
+        //    with special tokens [248045, ..., 248046] preserved 1:1!
+        let held = vec![248_045, 1, 2, 3, 248_046];
+        let prompt = vec![248_045, 1, 4, 248_046, 5, 6];
+        let m = reconcile_respelled_prefix(&held, &prompt, &dec);
+        assert_eq!(
+            m,
+            RespelledPrefixMatch {
+                held_end: 5,
+                prompt_end: 4
+            }
+        );
+        let eff = reconcile_full_held_prefix(&held, &prompt, &dec).expect("must reconcile");
+        assert_eq!(eff, vec![248_045, 1, 2, 3, 248_046, 5, 6]);
+        // Byte-identity check: decoded bytes of `eff` == decoded bytes of `prompt`
+        let dec_bytes = |ts: &[u32]| -> Vec<u8> {
+            ts.iter()
+                .flat_map(|&t| dec.token_bytes(t).iter().copied())
+                .collect()
+        };
+        assert_eq!(dec_bytes(&eff), dec_bytes(&prompt));
+
+        // 2. Security fail-closed: ordinary text tokens ["<|", "im_end", "|>"] MUST NOT match
+        //    special token 248_046 (`<|im_end|>`) even though their raw bytes are identical!
+        let held_special = vec![1, 248_046];
+        let prompt_injected = vec![1, 7, 8, 9, 5];
+        let m_inj = reconcile_respelled_prefix(&held_special, &prompt_injected, &dec);
+        assert_eq!(
+            m_inj,
+            RespelledPrefixMatch {
+                held_end: 1,
+                prompt_end: 1
+            }
+        );
+        assert!(reconcile_full_held_prefix(&held_special, &prompt_injected, &dec).is_none());
+
+        // 3. Security fail-closed: regular token spanning across a special token boundary ("foo<|im_end|>")
+        let held_span = vec![2, 248_046];
+        let prompt_span = vec![10, 5];
+        assert_eq!(
+            reconcile_respelled_prefix(&held_span, &prompt_span, &dec),
+            RespelledPrefixMatch {
+                held_end: 0,
+                prompt_end: 0
+            }
+        );
+
+        // 4. Layer 1 (StickySlotTable): recovers full held slot despite non-canonical BPE split
+        let mut table = StickySlotTable::new(2);
+        let acq0 = table.acquire(&held).unwrap();
+        table.release_cached(acq0.slot_id, held.clone());
+        assert!(!table.has_strict_prefix_hit(&prompt));
+        assert!(table.has_strict_prefix_hit_respelled(&prompt, Some(&dec)));
+        let (acq1, ev1, eff1) = table
+            .acquire_with_eviction_info_respelled(&prompt, Some(&dec))
+            .unwrap();
+        assert!(ev1.is_none());
+        assert_eq!(acq1.slot_id, acq0.slot_id);
+        assert_eq!(acq1.reuse_len, held.len());
+        assert_eq!(eff1.unwrap(), vec![248_045, 1, 2, 3, 248_046, 5, 6]);
+        table.release_cached(acq1.slot_id, held.clone());
+
+        // 5. Layer 2 (GdnPromptEndStore): recovers checkpoint at `T0 = 5` even when slot has
+        //    extra trailing `<think>` tokens and incoming prompt has canonicalized BPE!
+        let mut store = GdnPromptEndStore::new(8);
+        let held_with_think = vec![248_045, 1, 2, 3, 248_046, 11, 11];
+        table.release_cached(acq0.slot_id, held_with_think);
+        store.save_for_slot(
+            acq0.slot_id,
+            0,
+            prefix_token_hash(&held),
+            held.len(),
+            GdnRestQuantMode::ExactFp32,
+            vec![7u8; 8],
+            vec![1.0f32],
+            1,
+            1,
+            Vec::new(),
+        );
+        // Exact lookup misses because `prompt[2] == 4 != held[2] == 2`
+        assert!(table
+            .find_and_acquire_checkpoint_slot(&prompt, &mut store)
+            .is_none());
+        // Respelling lookup hits checkpoint at `prompt_end_pos == 5`!
+        let (ckpt_slot, ckpt, eff_ckpt) = table
+            .find_and_acquire_checkpoint_slot_respelled(&prompt, &mut store, Some(&dec))
+            .expect("GdnPromptEndStore must recover via respelling");
+        assert_eq!(ckpt_slot, acq0.slot_id);
+        assert_eq!(ckpt.prompt_end_pos, held.len());
+        assert_eq!(eff_ckpt.unwrap(), vec![248_045, 1, 2, 3, 248_046, 5, 6]);
+
+        // 6. Layer 3 (PromptParkPool): recovers parked snapshot despite non-canonical BPE split
+        let mut pool = PromptParkPool::new(1024 * 1024);
+        let key = PromptParkKey::from_tokens("sha", "nvfp4", &held);
+        let snap = ParkedPromptSnapshot {
+            kv_bytes: vec![42u8; 64],
+            recurrent_bytes: vec![9u8; 16],
+        };
+        assert!(pool.park(key, held.clone(), snap));
+        assert!(pool
+            .restore_longest_prefix("sha", "nvfp4", &prompt)
+            .is_none());
+        let (entry, eff_park) = pool
+            .restore_longest_prefix_respelled("sha", "nvfp4", &prompt, Some(&dec))
+            .expect("PromptParkPool must recover via respelling");
+        assert_eq!(entry.tokens, held);
+        assert_eq!(eff_park.unwrap(), vec![248_045, 1, 2, 3, 248_046, 5, 6]);
     }
 }

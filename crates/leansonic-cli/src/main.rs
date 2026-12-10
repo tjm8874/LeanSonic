@@ -2386,7 +2386,18 @@ impl ServingBackend for Qwen4GpuServingBackend {
         gpu.set_loop_passes_for_thinking(!thinking_off)?;
         gpu.set_forbid_thinking(thinking_off);
         gpu.set_sampling(req.temperature, req.top_p, req.seed);
-        let (slot_id, reuse_len) = cache.acquire_and_prepare(&mut gpu, &prompt_ids)?;
+        let (slot_id, mut reuse_len, eff_opt) =
+            cache.acquire_and_prepare_respelled(&mut gpu, &prompt_ids, Some(&self.tok))?;
+        let prompt_ids = match eff_opt {
+            Some(eff) if eff.len() + max_new <= gpu.max_ctx => eff,
+            Some(_) => {
+                cache.gdn_store.purge_slot(slot_id);
+                gpu.reset_slot(slot_id)?;
+                reuse_len = 0;
+                prompt_ids
+            }
+            None => prompt_ids,
+        };
         let eff_script_filter = req.script_filter.unwrap_or(self.script_filter);
         let mut script_guard =
             leansonic_core::serving::ScriptGuardState::new(eff_script_filter, &req.prompt);
