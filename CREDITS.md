@@ -89,6 +89,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `ae9154ac` / `65118798`, `MIT License` — Issue `#664`): clean-room self-audit adding explicit
     `sync_pending_gdn_commit` barriers in `Qwen4GpuEngine::drop`, `init_slots`, `reset_slot`, and
     `prefill_slot`; zero external code copied.
+  - Multi-turn `StickySlotTable` / `PromptParkPool` / `GdnPromptEndStore` serving wiring,
+    `<think>`-strip assistant-boundary branch recovery, and slot-bound orphan landmark purging
+    (`Niko1221/Strata#9153`, `jesdga95/basalt#2108`, `kindlingai/tessera#2007`, MIT / Apache-2.0 —
+    Issue `#668`): clean-room self-audit connecting LeanSonic's existing `StickySlotTable`,
+    `PromptParkPool`, and `GdnPromptEndStore` into `Qwen4BatchServingBackend` and
+    `Qwen4GpuServingBackend` with `0-ULP` non-KV checkpoint rewind and bounded bucket overwrite;
+    zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 

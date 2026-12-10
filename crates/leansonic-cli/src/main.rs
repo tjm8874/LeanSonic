@@ -2283,6 +2283,7 @@ impl ServingBackend for QwenGpuServingBackend {
 
 struct Qwen4GpuServingBackend {
     gpu: Mutex<Qwen4GpuEngine>,
+    cache: Mutex<serve_qwen4::Q4SlotCacheManager>,
     tok: QwenBpeTokenizer,
     device_name: String,
     spec_k: usize,
@@ -2371,7 +2372,10 @@ impl ServingBackend for Qwen4GpuServingBackend {
             .gpu
             .lock()
             .map_err(|_| "GPU engine mutex poisoned".to_string())?;
-        gpu.reset()?;
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "Qwen4 slot cache mutex poisoned".to_string())?;
         if prompt_ids.len() + max_new > gpu.max_ctx {
             return Err(format!(
                 "prompt_tokens ({}) + max_tokens ({max_new}) exceeds server max_ctx ({})",
@@ -2382,6 +2386,7 @@ impl ServingBackend for Qwen4GpuServingBackend {
         gpu.set_loop_passes_for_thinking(!thinking_off)?;
         gpu.set_forbid_thinking(thinking_off);
         gpu.set_sampling(req.temperature, req.top_p, req.seed);
+        let (slot_id, reuse_len) = cache.acquire_and_prepare(&mut gpu, &prompt_ids)?;
         let eff_script_filter = req.script_filter.unwrap_or(self.script_filter);
         let mut script_guard =
             leansonic_core::serving::ScriptGuardState::new(eff_script_filter, &req.prompt);
@@ -2416,7 +2421,14 @@ impl ServingBackend for Qwen4GpuServingBackend {
             }
         };
 
-        let mut next = gpu.forward_prefill(&prompt_ids, true)?;
+        let mut next = match gpu.forward_prefill(&prompt_ids[reuse_len..], true) {
+            Ok(t) => t,
+            Err(e) => {
+                cache.release_error(slot_id);
+                return Err(e);
+            }
+        };
+        cache.save_prompt_end(&mut gpu, slot_id, &prompt_ids);
         let mut generated = Vec::with_capacity(max_new);
         let mut history = prompt_ids.clone();
         let mut hit_stop = false;
@@ -2445,41 +2457,61 @@ impl ServingBackend for Qwen4GpuServingBackend {
             if self.spec_k > 0 && !gpu.loop_active() {
                 let rem = max_new - generated.len();
                 let (emitted, _, _, _) =
-                    gpu.spec_decode_step(&history, next, self.spec_k.min(rem))?;
+                    match gpu.spec_decode_step(&history, next, self.spec_k.min(rem)) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            cache.release_error(slot_id);
+                            return Err(e);
+                        }
+                    };
                 history.push(next);
+                let mut stopped_early = false;
                 for (ei, &etok) in emitted.iter().enumerate() {
                     if ei + 1 < emitted.len() {
-                        if stops.contains(&etok) {
-                            next = etok;
-                            break;
-                        }
-                        generated.push(etok);
-                        emit_tok(etok);
-                        if let Some(ref bs) = self.ja_allow_bitset {
-                            if !self.tok.is_special_token(etok)
-                                && script_guard.observe_bytes(self.tok.decode_token_bytes(etok))
-                            {
-                                if script_guard.is_mask_active() {
-                                    gpu.set_allow_bitset(bs)?;
-                                } else {
-                                    gpu.clear_allow_bitset();
+                        history.push(etok);
+                        if !stopped_early {
+                            if stops.contains(&etok) {
+                                hit_stop = true;
+                                stopped_early = true;
+                            } else {
+                                generated.push(etok);
+                                emit_tok(etok);
+                                if let Some(ref bs) = self.ja_allow_bitset {
+                                    if !self.tok.is_special_token(etok)
+                                        && script_guard
+                                            .observe_bytes(self.tok.decode_token_bytes(etok))
+                                    {
+                                        if script_guard.is_mask_active() {
+                                            gpu.set_allow_bitset(bs)?;
+                                        } else {
+                                            gpu.clear_allow_bitset();
+                                        }
+                                    }
+                                }
+                                if generated.len() >= max_new {
+                                    stopped_early = true;
                                 }
                             }
-                        }
-                        history.push(etok);
-                        if generated.len() >= max_new {
-                            next = etok;
-                            break;
                         }
                     } else {
                         next = etok;
                     }
                 }
+                if stopped_early {
+                    break;
+                }
             } else {
                 history.push(next);
-                next = gpu.forward_token(next, true)?;
+                next = match gpu.forward_token(next, true) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        cache.release_error(slot_id);
+                        return Err(e);
+                    }
+                };
             }
         }
+        cache.release_completed(&gpu, slot_id, history);
         dec.finish(hit_stop);
         if vis_cursor < dec.text_bytes.len() {
             let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
@@ -2721,10 +2753,26 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     n_seqs.clamp(2, 32),
                     yield_cfg.chunk_rows
                 );
-                serve_qwen4::Qwen4BatchServingBackend::start(gpu, tok, effort, n_seqs, yield_cfg)?
+                serve_qwen4::Qwen4BatchServingBackend::start(
+                    gpu,
+                    tok,
+                    effort,
+                    n_seqs,
+                    yield_cfg,
+                    prompt_park_gib,
+                )?
             } else {
+                let park_budget_bytes =
+                    leansonic_core::sticky_slot::resolve_prompt_park_budget_bytes(prompt_park_gib);
+                let cache = serve_qwen4::Q4SlotCacheManager::new(
+                    1,
+                    park_budget_bytes,
+                    gpu.kv_is_nvfp4(),
+                    gpu.kv_mode_label(),
+                );
                 Arc::new(Qwen4GpuServingBackend {
                     gpu: Mutex::new(gpu),
+                    cache: Mutex::new(cache),
                     tok,
                     device_name,
                     spec_k: active_spec,

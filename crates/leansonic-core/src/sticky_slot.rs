@@ -154,6 +154,17 @@ impl StickySlotTable {
             .any(|s| !matches!(s, StickySlotState::Active))
     }
 
+    /// Returns `true` if any `IdleCached` slot is an exact strict prefix of `prompt` (`#668`).
+    pub fn has_strict_prefix_hit(&self, prompt: &[u32]) -> bool {
+        self.slots.iter().any(|st| match st {
+            StickySlotState::IdleCached { tokens, .. } => {
+                let n = tokens.len();
+                n > 0 && n < prompt.len() && prompt[..n] == tokens[..]
+            }
+            _ => false,
+        })
+    }
+
     /// Acquires a slot for `prompt`, preferring:
     /// 1. The `IdleCached` slot with the longest exact strict prefix (`cached.len() < prompt.len()`
     ///    and `prompt.starts_with(cached)`), reusing all `cached.len()` tokens in-place (`0-ULP`).
@@ -274,6 +285,49 @@ impl StickySlotTable {
             }
         }
         Some(acq)
+    }
+
+    /// Issue #668 Track 2 (`<think>` strip / turn-branch recovery):
+    /// Scans `IdleCached` slots for a slot whose cached history shares a common prefix `lcp`
+    /// with `prompt` AND has a slot-bound `GdnPromptEndCheckpoint` at `0 < T0 <= lcp < prompt.len()`
+    /// whose `prefix_hash` matches `prompt[..T0]`. Acquires the slot with the longest valid `T0`
+    /// WITHOUT resetting its append-only QSA KV `[0, T0)`.
+    pub fn find_and_acquire_checkpoint_slot(
+        &mut self,
+        prompt: &[u32],
+        store: &mut GdnPromptEndStore,
+    ) -> Option<(usize, GdnPromptEndCheckpoint)> {
+        if prompt.len() <= 1 {
+            return None;
+        }
+        let max_strict = prompt.len() - 1;
+        let mut best: Option<(usize, usize)> = None;
+        for (id, st) in self.slots.iter().enumerate() {
+            if let StickySlotState::IdleCached { tokens, .. } = st {
+                let lcp = Self::common_prefix_len(tokens, prompt).min(max_strict);
+                if lcp == 0 {
+                    continue;
+                }
+                if let Some(pos) = store.peek_longest_pos_for_slot(id, prompt, lcp) {
+                    if best.is_none_or(|(_, best_pos)| pos > best_pos) {
+                        best = Some((id, pos));
+                    }
+                }
+            }
+        }
+        let (slot_id, target_pos) = best?;
+        let ckpt = store.take_clone_for_slot(slot_id, prompt, target_pos)?;
+        self.slots[slot_id] = StickySlotState::Active;
+        self.total_acquisitions += 1;
+        self.cache_hits += 1;
+        self.reused_tokens += ckpt.prompt_end_pos as u64;
+        Some((slot_id, ckpt))
+    }
+
+    /// Longest common prefix length between two token slices (`#668`).
+    #[inline]
+    pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+        a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
     }
 
     /// Releases `slot_id` into `IdleCached` retaining its exact committed token history.
@@ -1146,13 +1200,18 @@ impl PromptParkPool {
     }
 }
 
-/// Lightweight GDN Prompt-End state checkpoint (`#613` Track 3).
+/// Lightweight GDN Prompt-End state checkpoint (`#613` Track 3, `#668` Tracks 2 & 3).
 ///
-/// Snapshots post-prefill GDN recurrent + conv1d states using `StateTier` (`ExactFp32` under
+/// Snapshots post-prefill non-KV states (GDN recurrent + conv1d + opaque per-engine non-KV
+/// metadata such as PLE/HC/QSA-idx-ring/drafter pointers) using `StateTier` (`ExactFp32` under
 /// `--kv nvfp4` for `0-ULP` restore, or `RestingInt8ValueAxis` under FP16/INT8 KV for `-74.2%` RAM),
-/// keyed by `(prefix_hash, prompt_end_pos)` so multi-turn shared prefixes skip GDN recomputation.
+/// bound to `slot_id` and keyed by `(slot_id, prefix_hash, prompt_end_pos)` so multi-turn
+/// `<think>`-stripped / retried prefixes recover in-place without cold prefill and without
+/// orphaned landmarks on slot eviction (`kindlingai/tessera#2007`).
 #[derive(Debug, Clone)]
 pub struct GdnPromptEndCheckpoint {
+    pub slot_id: usize,
+    pub turn_bucket: usize,
     pub prefix_hash: u64,
     pub prompt_end_pos: usize,
     pub mode: GdnRestQuantMode,
@@ -1160,10 +1219,11 @@ pub struct GdnPromptEndCheckpoint {
     pub conv_f32: Vec<f32>,
     pub n_rows: usize,
     pub cols: usize,
+    pub extra_non_kv: Vec<u8>,
     last_used: u64,
 }
 
-/// Bounded LRU store of `GdnPromptEndCheckpoint` snapshots (`#613` Track 3).
+/// Bounded LRU store of `GdnPromptEndCheckpoint` snapshots (`#613` Track 3, `#668` Track 3).
 #[derive(Debug, Clone)]
 pub struct GdnPromptEndStore {
     max_entries: usize,
@@ -1171,6 +1231,7 @@ pub struct GdnPromptEndStore {
     tick: u64,
     pub hits: u64,
     pub misses: u64,
+    pub purges: u64,
 }
 
 /// Restored `(ssm_f32, conv_f32)` pair returned by `GdnPromptEndStore::restore`.
@@ -1184,7 +1245,144 @@ impl GdnPromptEndStore {
             tick: 0,
             hits: 0,
             misses: 0,
+            purges: 0,
         }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Purges all checkpoints bound to `slot_id` (Track 3 orphan landmark prevention, `#668`).
+    /// Must be called whenever `slot_id` is evicted, reset, or freed.
+    pub fn purge_slot(&mut self, slot_id: usize) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.slot_id != slot_id);
+        let removed = before.saturating_sub(self.entries.len());
+        self.purges += removed as u64;
+        removed
+    }
+
+    /// Saves a pre-packed slot-bound prompt-end checkpoint with bucket-overwrite and bounded
+    /// LRU eviction (`entries.len() <= max_entries`, `#668` Track 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_for_slot(
+        &mut self,
+        slot_id: usize,
+        turn_bucket: usize,
+        prefix_hash: u64,
+        prompt_end_pos: usize,
+        mode: GdnRestQuantMode,
+        ssm_blob: Vec<u8>,
+        conv_f32: Vec<f32>,
+        n_rows: usize,
+        cols: usize,
+        extra_non_kv: Vec<u8>,
+    ) {
+        self.tick = self.tick.saturating_add(1);
+        // Overwrite existing entry for the same `(slot_id, turn_bucket)` or exact `(slot_id, hash, pos)`
+        // so one long multi-turn session never accumulates unbounded landmarks (`tessera#2007`).
+        if let Some(e) = self.entries.iter_mut().find(|e| {
+            e.slot_id == slot_id
+                && (e.turn_bucket == turn_bucket
+                    || (e.prefix_hash == prefix_hash && e.prompt_end_pos == prompt_end_pos))
+        }) {
+            e.turn_bucket = turn_bucket;
+            e.prefix_hash = prefix_hash;
+            e.prompt_end_pos = prompt_end_pos;
+            e.mode = mode;
+            e.ssm_blob = ssm_blob;
+            e.conv_f32 = conv_f32;
+            e.n_rows = n_rows;
+            e.cols = cols;
+            e.extra_non_kv = extra_non_kv;
+            e.last_used = self.tick;
+            return;
+        }
+        if self.entries.len() >= self.max_entries {
+            if let Some((ev_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                self.entries.swap_remove(ev_idx);
+            }
+        }
+        self.entries.push(GdnPromptEndCheckpoint {
+            slot_id,
+            turn_bucket,
+            prefix_hash,
+            prompt_end_pos,
+            mode,
+            ssm_blob,
+            conv_f32,
+            n_rows,
+            cols,
+            extra_non_kv,
+            last_used: self.tick,
+        });
+    }
+
+    /// Returns the longest valid `prompt_end_pos` (`0 < pos <= max_pos < prompt.len()`) bound to
+    /// `slot_id` whose `prefix_hash` matches `prefix_token_hash(&prompt[..pos])`.
+    pub fn peek_longest_pos_for_slot(
+        &self,
+        slot_id: usize,
+        prompt: &[u32],
+        max_pos: usize,
+    ) -> Option<usize> {
+        let cap = max_pos.min(prompt.len().saturating_sub(1));
+        if cap == 0 {
+            return None;
+        }
+        let mut best_pos: Option<usize> = None;
+        for e in &self.entries {
+            if e.slot_id == slot_id
+                && e.prompt_end_pos > 0
+                && e.prompt_end_pos <= cap
+                && best_pos.is_none_or(|b| e.prompt_end_pos > b)
+                && prefix_token_hash(&prompt[..e.prompt_end_pos]) == e.prefix_hash
+            {
+                best_pos = Some(e.prompt_end_pos);
+            }
+        }
+        best_pos
+    }
+
+    /// Clones the matching checkpoint at `(slot_id, target_pos)` and updates LRU hit counters.
+    pub fn take_clone_for_slot(
+        &mut self,
+        slot_id: usize,
+        prompt: &[u32],
+        target_pos: usize,
+    ) -> Option<GdnPromptEndCheckpoint> {
+        if target_pos == 0 || target_pos >= prompt.len() {
+            self.misses += 1;
+            return None;
+        }
+        let want_hash = prefix_token_hash(&prompt[..target_pos]);
+        let Some(idx) = self.entries.iter().position(|e| {
+            e.slot_id == slot_id && e.prompt_end_pos == target_pos && e.prefix_hash == want_hash
+        }) else {
+            self.misses += 1;
+            return None;
+        };
+        self.tick = self.tick.saturating_add(1);
+        self.entries[idx].last_used = self.tick;
+        self.hits += 1;
+        Some(self.entries[idx].clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1240,6 +1438,8 @@ impl GdnPromptEndStore {
             }
         }
         self.entries.push(GdnPromptEndCheckpoint {
+            slot_id: 0,
+            turn_bucket: prompt_end_pos,
             prefix_hash,
             prompt_end_pos,
             mode,
@@ -1247,6 +1447,7 @@ impl GdnPromptEndStore {
             conv_f32: conv_f32.to_vec(),
             n_rows,
             cols,
+            extra_non_kv: Vec::new(),
             last_used: self.tick,
         });
         Ok(())
@@ -1365,5 +1566,71 @@ mod statetier_nvfp4_tests {
             max_err < 0.05,
             "unexpected INT8 GDN checkpoint max_err={max_err}"
         );
+    }
+
+    #[test]
+    fn think_strip_branch_recovery_orphan_purge_and_100_turn_bound() {
+        use super::{prefix_token_hash, StickySlotTable};
+        let mut slots = StickySlotTable::new(2);
+        let mut store = GdnPromptEndStore::new(8);
+
+        // Turn 1: prompt [1..=10], model generates <think> [99, 98, 97] + visible [42, 43]
+        let p1: Vec<u32> = (1..=10).collect();
+        let acq1 = slots.acquire(&p1).unwrap();
+        assert_eq!(acq1.reuse_len, 0);
+        store.save_for_slot(
+            acq1.slot_id,
+            p1.len() / 512,
+            prefix_token_hash(&p1),
+            p1.len(),
+            GdnRestQuantMode::ExactFp32,
+            vec![1, 2, 3, 4],
+            vec![0.5],
+            1,
+            1,
+            vec![0xAA],
+        );
+        let mut hist1 = p1.clone();
+        hist1.extend_from_slice(&[99, 98, 97, 42, 43]);
+        slots.release_cached(acq1.slot_id, hist1);
+
+        // Turn 2: client stripped <think> [99, 98, 97] -> prompt2 = [1..=10, 42, 43, 50, 51]
+        let mut p2 = p1.clone();
+        p2.extend_from_slice(&[42, 43, 50, 51]);
+        // Exact strict-prefix match would fail; checkpoint match MUST recover T0 = 10 on slot 0!
+        let (slot_hit, ckpt) = slots
+            .find_and_acquire_checkpoint_slot(&p2, &mut store)
+            .expect("must recover T0 = 10 checkpoint after <think> strip");
+        assert_eq!(slot_hit, acq1.slot_id);
+        assert_eq!(ckpt.prompt_end_pos, 10);
+        assert_eq!(ckpt.extra_non_kv, vec![0xAA]);
+        assert_eq!(store.hits, 1);
+
+        // Track 3: 100 consecutive turns on slot 0 MUST stay strictly bounded <= max_entries (8)
+        for turn in 0..100usize {
+            let prompt: Vec<u32> = (0..(20 + turn * 4)).map(|x| x as u32 + 1).collect();
+            store.save_for_slot(
+                slot_hit,
+                prompt.len() / 512,
+                prefix_token_hash(&prompt),
+                prompt.len(),
+                GdnRestQuantMode::ExactFp32,
+                vec![turn as u8; 4],
+                vec![turn as f32],
+                1,
+                1,
+                Vec::new(),
+            );
+            assert!(store.len() <= store.max_entries());
+        }
+        assert!(!store.is_empty() && store.len() <= 8);
+
+        // Track 3: purge_slot MUST eliminate ALL landmarks for slot_hit (zero orphans!)
+        let purged = store.purge_slot(slot_hit);
+        assert!(purged > 0);
+        assert_eq!(store.len(), 0);
+        assert!(store
+            .peek_longest_pos_for_slot(slot_hit, &p2, p2.len() - 1)
+            .is_none());
     }
 }
