@@ -135,11 +135,65 @@ pub const fn next_prefill_slice_len(
 /// `C = 16 / 32` short-generation waves immediately reach full slot occupancy (`>= 15.6/16`, `>= 31.2/32`).
 pub const SHORT_PROMPT_FOLD_MAX_TOKS: usize = 512;
 
+/// Default per-round token budget (`B = 2048`) for Short-Prompt Folding during mixed workloads
+/// (`active_decode_slots > 0` or a long prompt waiting in `pending`; Issue `#681`).
+/// Short-only simultaneous bursts (`active_decode_slots == 0 && !has_long_pending`) remain
+/// uncapped so `C = 16 / 32` cold bursts preserve full slot occupancy.
+pub const DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS: usize = 2048;
+
+/// Maximum consecutive short-prompt folding rounds allowed while a long prompt is waiting in
+/// `pending` (`3` -> guaranteed long-prompt slice progress within `<= 4` rounds; Issue `#681`).
+pub const SHORT_FOLD_MAX_LONG_WAIT_ROUNDS: usize = 3;
+
 /// Returns `true` iff a fresh pending prefill (`cursor == 0`) qualifies for Short-Prompt Folding.
 /// Matches Lean 4 theorem `q4_short_prompt_folding_slot_bounds`.
 #[inline]
 pub const fn should_fold_short_prompt(prompt_len: usize, cursor: usize) -> bool {
     cursor == 0 && prompt_len > 0 && prompt_len <= SHORT_PROMPT_FOLD_MAX_TOKS
+}
+
+/// Returns `true` iff the scheduler must prioritize the oldest pending long prompt ahead of
+/// queued short prompts to prevent starvation (`<= max_long_wait_rounds + 1` rounds; Issue `#681`).
+/// Matches Lean 4 theorem `short_fold_mixed_budget_and_long_fairness_681`.
+#[inline]
+pub const fn should_prioritize_long_prefill(
+    has_long_pending: bool,
+    long_wait_rounds: usize,
+    max_long_wait_rounds: usize,
+) -> bool {
+    has_long_pending && long_wait_rounds >= max_long_wait_rounds
+}
+
+/// Effective per-round short-prompt folding token budget (`Issue #681`):
+/// - Short-only simultaneous start (`active_decode_slots == 0 && !has_long_pending`): `usize::MAX`
+///   (preserves `#651` `C = 16 / 32` burst throughput).
+/// - Mixed workload (`active_decode_slots > 0 || has_long_pending`): capped to `mixed_budget_toks`.
+#[inline]
+pub const fn short_fold_round_budget(
+    active_decode_slots: usize,
+    has_long_pending: bool,
+    mixed_budget_toks: usize,
+) -> usize {
+    if active_decode_slots == 0 && !has_long_pending {
+        usize::MAX
+    } else {
+        mixed_budget_toks
+    }
+}
+
+/// Returns `true` iff a short prompt with `rem_tokens` remaining can be folded into the current
+/// round given `folded_tokens` already processed and `round_budget` (`Issue #681`).
+/// Always admits the first short prompt (`folded_tokens == 0`) when `round_budget > 0`.
+#[inline]
+pub const fn can_fold_short_within_budget(
+    folded_tokens: usize,
+    rem_tokens: usize,
+    round_budget: usize,
+) -> bool {
+    if round_budget == 0 || rem_tokens == 0 {
+        return false;
+    }
+    folded_tokens == 0 || folded_tokens.saturating_add(rem_tokens) <= round_budget
 }
 
 /// Integrates with SALT (`#588`) to select how many decode windows to execute between prefill
@@ -247,5 +301,45 @@ mod tests {
         assert!(should_fold_short_prompt(SHORT_PROMPT_FOLD_MAX_TOKS, 0));
         assert!(!should_fold_short_prompt(SHORT_PROMPT_FOLD_MAX_TOKS + 1, 0));
         assert!(!should_fold_short_prompt(128, 64)); // mid-chunk prompt never re-folded
+    }
+
+    #[test]
+    fn short_fold_mixed_budget_and_long_fairness_681() {
+        // Short-only initial burst: uncapped (preserves C=32 simultaneous start)
+        assert_eq!(
+            short_fold_round_budget(0, false, DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS),
+            usize::MAX
+        );
+        // Mixed workloads: capped to B = 2048
+        assert_eq!(short_fold_round_budget(4, false, 2048), 2048);
+        assert_eq!(short_fold_round_budget(0, true, 2048), 2048);
+        assert_eq!(short_fold_round_budget(4, true, 2048), 2048);
+
+        // Per-round token budget enforcement for 511-token short prompts with B=2048 (4 shorts = 2044 <= 2048)
+        assert!(can_fold_short_within_budget(0, 511, 2048));
+        assert!(can_fold_short_within_budget(1533, 511, 2048)); // 2044 <= 2048
+        assert!(!can_fold_short_within_budget(2044, 511, 2048)); // 2555 > 2048 -> yield to decode!
+
+        // Anti-starvation: long prompt MUST advance within <= 4 rounds even under continuous short flood
+        let mut long_wait = 0usize;
+        let mut long_slices = 0usize;
+        for round in 0..12 {
+            let force_long =
+                should_prioritize_long_prefill(true, long_wait, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS);
+            if force_long {
+                long_slices += 1;
+                long_wait = 0;
+            } else {
+                long_wait += 1;
+            }
+            assert!(
+                long_wait <= SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
+                "round {round}: long prompt waited more than 3 consecutive short rounds"
+            );
+        }
+        assert_eq!(
+            long_slices, 3,
+            "12 rounds with max_wait=3 => 3 forced long slices"
+        );
     }
 }

@@ -18,8 +18,10 @@ use std::time::Instant;
 use leansonic_core::qwen4_gpu::Qwen4GpuEngine;
 use leansonic_core::qwen_bpe::{QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END};
 use leansonic_core::serving::{
-    next_prefill_slice_len, should_fold_short_prompt, FinishReason, GenerationOutput,
+    can_fold_short_within_budget, next_prefill_slice_len, short_fold_round_budget,
+    should_fold_short_prompt, should_prioritize_long_prefill, FinishReason, GenerationOutput,
     GenerationRequest, OpenAiUsage, PrefillYieldConfig, PrefillYieldStats, ServingBackend,
+    DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 use leansonic_core::sticky_slot::{
     prompt_park_exceeds_total_budget, resolve_prompt_park_budget_bytes, GdnPromptEndStore,
@@ -391,6 +393,7 @@ fn qwen4_scheduler(
     let mut active: Vec<Q4Active> = Vec::new();
     let mut pending: Vec<Q4PendingPrefill> = Vec::new();
     let mut spec_mode = BatchSpecMode::Shared;
+    let mut long_wait_rounds: usize = 0;
     let chunk_size = yield_cfg.chunk_rows.max(1);
 
     loop {
@@ -452,44 +455,68 @@ fn qwen4_scheduler(
             }
         }
 
-        // Issue #651 Track 2 (Short-Prompt Folding): drain & monolithically prefill all queued
-        // short prompts (`<= 512` remaining tokens, bounded by `n_slots`) together before starting
-        // the decode wave so `C = 16 / 32` waves immediately run at full slot occupancy; long
-        // prompts (`> 512` tokens) continue to use conditional 8192-row chunked prefill yielding (`#596`).
-        let mut folded_any_short = false;
-        while let Some(idx) = pending
+        // Issue #651 Track 2 + #681 (Bounded Short-Prompt Folding & Long-Prompt Fairness):
+        // - Short-only initial burst (`active.is_empty() && !has_long_pending`): drain all queued
+        //   short prompts (`<= 512` tokens) so `C = 16 / 32` waves immediately reach full occupancy.
+        // - Mixed workload (`!active.is_empty() || has_long_pending`): cap short-prompt folding to
+        //   `DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS` (`2048`) tokens per round to bound decode ITL,
+        //   and force the oldest pending long prompt ahead of short prompts whenever
+        //   `long_wait_rounds >= 3` so no long prompt can starve under continuous short arrival.
+        let has_long_pending = pending
             .iter()
-            .position(|p| should_fold_short_prompt(p.prompt.len(), p.cursor))
-        {
-            folded_any_short = true;
-            let p = pending.remove(idx);
-            let slice = &p.prompt[p.cursor..];
-            match gpu.prefill_slot_chunk(p.slot, slice, true) {
-                Ok(tok) => {
-                    if let Ok(mut st) = yield_stats.lock() {
-                        st.chunks_executed += 1;
-                        st.unchunked_prefills += 1;
+            .any(|p| !should_fold_short_prompt(p.prompt.len(), p.cursor));
+        let force_long = should_prioritize_long_prefill(
+            has_long_pending,
+            long_wait_rounds,
+            SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
+        );
+        let fold_budget = short_fold_round_budget(
+            active.len(),
+            has_long_pending,
+            DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS,
+        );
+        let mut folded_any_short = false;
+        let mut folded_tokens = 0usize;
+        if !force_long {
+            while let Some(idx) = pending.iter().position(|p| {
+                should_fold_short_prompt(p.prompt.len(), p.cursor)
+                    && can_fold_short_within_budget(
+                        folded_tokens,
+                        p.prompt.len().saturating_sub(p.cursor),
+                        fold_budget,
+                    )
+            }) {
+                folded_any_short = true;
+                let p = pending.remove(idx);
+                let slice = &p.prompt[p.cursor..];
+                folded_tokens = folded_tokens.saturating_add(slice.len());
+                match gpu.prefill_slot_chunk(p.slot, slice, true) {
+                    Ok(tok) => {
+                        if let Ok(mut st) = yield_stats.lock() {
+                            st.chunks_executed += 1;
+                            st.unchunked_prefills += 1;
+                        }
+                        // Issue #672: Deliver the first SSE token to the client BEFORE synchronous
+                        // `save_prompt_end` D2H, and skip saving if the client disconnected or finished.
+                        let mut a = Q4Active {
+                            slot: p.slot,
+                            cur: tok,
+                            emitted: 0,
+                            max_new: p.max_new,
+                            events: p.events,
+                            hist: p.prompt,
+                        };
+                        if emit_q4(&mut a) {
+                            cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
+                            active.push(a);
+                        } else {
+                            cache.release_completed(&gpu, p.slot, a.hist);
+                        }
                     }
-                    // Issue #672: Deliver the first SSE token to the client BEFORE synchronous
-                    // `save_prompt_end` D2H, and skip saving if the client disconnected or finished.
-                    let mut a = Q4Active {
-                        slot: p.slot,
-                        cur: tok,
-                        emitted: 0,
-                        max_new: p.max_new,
-                        events: p.events,
-                        hist: p.prompt,
-                    };
-                    if emit_q4(&mut a) {
-                        cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
-                        active.push(a);
-                    } else {
-                        cache.release_completed(&gpu, p.slot, a.hist);
+                    Err(e) => {
+                        let _ = p.events.send(Q4Event::Error(e));
+                        cache.release_error(p.slot);
                     }
-                }
-                Err(e) => {
-                    let _ = p.events.send(Q4Event::Error(e));
-                    cache.release_error(p.slot);
                 }
             }
         }
@@ -498,7 +525,16 @@ fn qwen4_scheduler(
         // remaining prompt when solo or short `<= 2 * chunk_rows`, or `chunk_rows` when other
         // slots are actively decoding and `prompt.len() > 2 * chunk_rows`).
         if !folded_any_short && !pending.is_empty() {
-            let mut p = pending.remove(0);
+            let pick_idx = if force_long {
+                pending
+                    .iter()
+                    .position(|p| !should_fold_short_prompt(p.prompt.len(), p.cursor))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let mut p = pending.remove(pick_idx);
+            long_wait_rounds = 0;
             let step_len =
                 next_prefill_slice_len(active.len(), p.prompt.len(), p.cursor, yield_cfg);
             let end = (p.cursor + step_len).min(p.prompt.len());
@@ -558,6 +594,10 @@ fn qwen4_scheduler(
                     }
                 }
             }
+        } else if folded_any_short && has_long_pending {
+            long_wait_rounds = long_wait_rounds.saturating_add(1);
+        } else if !has_long_pending {
+            long_wait_rounds = 0;
         }
 
         if active.is_empty() {

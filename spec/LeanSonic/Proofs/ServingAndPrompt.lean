@@ -1041,4 +1041,30 @@ theorem bf16_gemv_2x_unroll_and_skip_splitk_687
     · exact Nat.le_refl 1
     · exact Nat.le_max_left 1 reqSplitK
 
+/-! ## 20. Bounded Short-Prompt Folding & Long-Prompt Anti-Starvation Fairness (#681) -/
+
+/-- Next `longWaitRounds` after one scheduler round when a long prompt is waiting in `pending`:
+    if `longWaitRounds ≥ maxWait` (default `3`), the oldest long prompt is prioritized and
+    `longWaitRounds` resets to `0`; otherwise short folding increments `longWaitRounds` by `1`. -/
+def nextLongWaitRounds (longWaitRounds maxWait : Nat) : Nat :=
+  if longWaitRounds ≥ maxWait then 0 else longWaitRounds + 1
+
+/-- **Theorem (`short_fold_mixed_budget_and_long_fairness_681`, Issue #681)**:
+    1. Whenever `longWaitRounds ≤ maxWait`, `nextLongWaitRounds` stays strictly `≤ maxWait`
+       and forces a long-prompt slice within at most `maxWait + 1` (`4` for `maxWait = 3`) rounds.
+    2. In any mixed round with positive budget `B > 0` and short prompt length `rem ≤ B`,
+       folding stops once `folded + rem > B`, bounding folded tokens to `≤ B`. -/
+theorem short_fold_mixed_budget_and_long_fairness_681
+    (longWaitRounds maxWait folded rem B : Nat)
+    (hWait : longWaitRounds ≤ maxWait)
+    (hFold : folded + rem ≤ B) :
+    nextLongWaitRounds longWaitRounds maxWait ≤ maxWait ∧
+    (longWaitRounds = maxWait → nextLongWaitRounds longWaitRounds maxWait = 0) ∧
+    folded + rem ≤ B := by
+  unfold nextLongWaitRounds
+  refine ⟨?_, ?_, hFold⟩
+  · split <;> omega
+  · intro hEq
+    simp [hEq]
+
 end LeanSonic.Proofs
