@@ -950,4 +950,28 @@ theorem q4_v2210_qsa_packed_v8_smem_4cta_valid :
     4 * (22056 + 1024) ≤ 100 * 1024 := by
   decide
 
+-- ============================================================================
+-- Phase 21 (Issue #663): 4-Stream HC `pre_norm` 128-bit `uint4` Vectorization,
+-- Half-Warp `quant128` & 256 B Double-Buffered `sm[2][4][8]` (`4 CTAs/SM`)
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump --dump-resource-usage` on `sm_120a`) Issue `#663`
+    128-bit `uint4` `q4_pf_hc_norm4_fused_inj` (`REG: 64`, `STACK: 0`, `LOCAL: 0`,
+    `SHARED: 1,280 B` total / `256 B` user SMEM -> `4 CTAs/SM`, `120 KiB` L1). -/
+def q4V2210HcPreNormUint4Kernels : List KernelResourceSpec := [
+  launch "q4_pf_hc_norm4_fused_inj" 256 64 256 4 120]
+
+/-- **Theorem (`q4_v2210_hc_prenorm_uint4_sm120_valid`, Issue #663)**:
+    1. `q4_pf_hc_norm4_fused_inj` with `256 B` double-buffered `sm[2][4][8]` satisfies
+       `checkSm120Kernel` at `4 CTAs/SM` (`120 KiB` L1).
+    2. 128-bit `uint4` alignment & partition: `2048 * 2 B = 4096 B` is `16`-byte aligned,
+       `256` threads × `8` contiguous BF16/FP16 elements = `2048`, and each half-warp
+       (`16` threads × `8` elements = `128`) forms an exact `quant128` block. -/
+theorem q4_v2210_hc_prenorm_uint4_sm120_valid :
+    q4V2210HcPreNormUint4Kernels.all checkSm120Kernel = true ∧
+    (2048 * 2) % 16 = 0 ∧
+    256 * 8 = 2048 ∧
+    16 * 8 = 128 := by
+  decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
