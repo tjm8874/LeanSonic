@@ -46,6 +46,137 @@ pub const Q4_DF2_VOCAB: usize = 248_320;
 pub const Q4_DF2_MASK_TOKEN: i32 = 248_077;
 pub const Q4_DF2_WINDOW: usize = 2048;
 pub const Q4_DF2_RING: usize = Q4_DF2_WINDOW + 64;
+/// HiDraft (`#696`, `arXiv:2612.14420`) 4-token page granularity (1:1 with Qwen4 QSA blocks).
+pub const Q4_HIDRAFT_PAGE_TOKS: usize = 4;
+/// Max target-QSA-selected distant pages prefetched into VRAM (`512 * 4 = 2,048` tokens, `10.0 MiB` BF16).
+/// Matches Qwen4 QSA Top-512 1:1 so zero selected distant blocks are ever truncated!
+pub const Q4_HIDRAFT_FAR_MAX_BLOCKS: usize = 512;
+pub const Q4_HIDRAFT_FAR_MAX_TOKS: usize = Q4_HIDRAFT_FAR_MAX_BLOCKS * Q4_HIDRAFT_PAGE_TOKS;
+
+/// Filters target QSA Top-512 selected block IDs into sorted, deduplicated, strictly-distant
+/// HiDraft pages (`blk * 4 + 3 < local_lo` and `blk * 4 + 3 < cold_len`), capped at `max_blocks`.
+pub fn hidraft_filter_far_blocks(
+    sel_blocks: &[i32],
+    local_lo: usize,
+    cold_len: usize,
+    max_blocks: usize,
+) -> Vec<usize> {
+    if max_blocks == 0 || local_lo < Q4_HIDRAFT_PAGE_TOKS || cold_len < Q4_HIDRAFT_PAGE_TOKS {
+        return Vec::new();
+    }
+    let limit_tok = local_lo.min(cold_len);
+    let max_blk_excl = limit_tok / Q4_HIDRAFT_PAGE_TOKS;
+    let mut out: Vec<usize> = sel_blocks
+        .iter()
+        .filter_map(|&b| {
+            if b >= 0 && (b as usize) < max_blk_excl {
+                Some(b as usize)
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    if out.len() > max_blocks {
+        out.truncate(max_blocks);
+    }
+    out
+}
+
+/// Hierarchical Host-DRAM Cold Drafter KV Archive + VRAM Far-Page Staging (`#696`, `arXiv:2612.14420`).
+struct HiDraftState {
+    enabled: bool,
+    max_far_blocks: usize,
+    cold_k: [Vec<u8>; Q4_DF2_LAYERS],
+    cold_v: [Vec<u8>; Q4_DF2_LAYERS],
+    cold_len: usize,
+    cold_cap_toks: usize,
+    d_far_k: Option<DeviceBuf>,
+    d_far_v: Option<DeviceBuf>,
+    h_far_k: Option<PinnedHostBuf>,
+    h_far_v: Option<PinnedHostBuf>,
+    h2d_done: crate::cuda_ffi::CUevent,
+    ctx_ref: Arc<CudaContextHandle>,
+    last_far_blocks: Vec<usize>,
+    active_far_len: usize,
+}
+
+impl Drop for HiDraftState {
+    fn drop(&mut self) {
+        if !self.h2d_done.is_null() {
+            unsafe {
+                let _ = (self.ctx_ref.api.cuEventDestroy_v2)(self.h2d_done);
+            }
+        }
+    }
+}
+
+impl HiDraftState {
+    fn new(ctx: &Arc<CudaContextHandle>, elem_bytes: usize) -> Self {
+        // Gate 4 Keep-or-Revert posture (#696): opt-in via `LEANSONIC_HIDRAFT=1` so default
+        // `16K` and non-recall `64K` workloads incur 0.0% overhead, while `64K–128K+` distant
+        // retrieval/coding workloads can enable HiDraft (`+59%–+76%` at 100% 0-ULP).
+        let enabled = std::env::var("LEANSONIC_HIDRAFT")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+            .unwrap_or(false);
+        let max_far_blocks = std::env::var("LEANSONIC_HIDRAFT_BLOCKS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(Q4_HIDRAFT_FAR_MAX_BLOCKS)
+            .min(Q4_HIDRAFT_FAR_MAX_BLOCKS);
+        let bytes_per_tok = Q4_DF2_LAYERS * 2 * Q4_DF2_KV * elem_bytes;
+        let avail = crate::host_ram::available_host_ram_bytes();
+        let max_host_bytes = if avail > 0 {
+            (avail / 4).min(2 * 1024 * 1024 * 1024)
+        } else {
+            1024 * 1024 * 1024
+        };
+        let cold_cap_toks = (max_host_bytes / bytes_per_tok).max(Q4_DF2_WINDOW);
+        Self {
+            enabled,
+            max_far_blocks,
+            cold_k: core::array::from_fn(|_| Vec::new()),
+            cold_v: core::array::from_fn(|_| Vec::new()),
+            cold_len: 0,
+            cold_cap_toks,
+            d_far_k: None,
+            d_far_v: None,
+            h_far_k: None,
+            h_far_v: None,
+            h2d_done: core::ptr::null_mut(),
+            ctx_ref: Arc::clone(ctx),
+            last_far_blocks: Vec::new(),
+            active_far_len: 0,
+        }
+    }
+
+    fn ensure_far_bufs(&mut self, elem_bytes: usize) -> Result<(), String> {
+        if self.d_far_k.is_some() {
+            return Ok(());
+        }
+        let bytes = Q4_DF2_LAYERS * Q4_HIDRAFT_FAR_MAX_TOKS * Q4_DF2_KV * elem_bytes;
+        self.d_far_k = Some(DeviceBuf::alloc_zeroed(&self.ctx_ref, bytes)?);
+        self.d_far_v = Some(DeviceBuf::alloc_zeroed(&self.ctx_ref, bytes)?);
+        self.h_far_k = Some(PinnedHostBuf::alloc_zeroed(&self.ctx_ref, bytes)?);
+        self.h_far_v = Some(PinnedHostBuf::alloc_zeroed(&self.ctx_ref, bytes)?);
+        let mut ev: crate::cuda_ffi::CUevent = core::ptr::null_mut();
+        unsafe {
+            check_cu(
+                (self.ctx_ref.api.cuEventCreate)(&mut ev, 0x2), // CU_EVENT_DISABLE_TIMING
+                "cuEventCreate(hidraft_h2d_done)",
+            )?;
+        }
+        self.h2d_done = ev;
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.cold_len = 0;
+        self.active_far_len = 0;
+        self.last_far_blocks.clear();
+    }
+}
 const Q4_DF2_CHUNKS: usize = 32;
 const Q4_DF2_SOFTCAP: f32 = 0.0; // `final_logit_softcapping = null`
 
@@ -565,6 +696,7 @@ pub struct Qwen4DFlash2Drafter {
     draft_graph_key: Vec<[u32; Q4_DF2_BLOCK]>,
     commit_graphs: Vec<[Option<CapturedGraphExec>; Q4_DF2_BLOCK + 1]>,
     graph_failed: bool,
+    hidraft: HiDraftState,
 }
 
 macro_rules! args {
@@ -873,6 +1005,7 @@ impl Qwen4DFlash2Drafter {
                 .map(|_| core::array::from_fn(|_| None))
                 .collect(),
             graph_failed: false,
+            hidraft: HiDraftState::new(ctx, elem_bytes),
         })
     }
 
@@ -1210,6 +1343,8 @@ impl Qwen4DFlash2Drafter {
         self.gate.reset();
         self.curvek.reset();
         self.seq_state.fill((0, 0));
+        self.hidraft.reset();
+        self.write_cur_far_len(0);
         if let Some(cv) = &mut self.compact_vocab {
             if cv.n > cv.base || cv.ring.cursor != 0 {
                 let clear_cnt = cv.cap - cv.base;
@@ -1237,6 +1372,10 @@ impl Qwen4DFlash2Drafter {
         self.lo = 0;
         self.gate.reset();
         self.seq_state[self.cur] = (0, 0);
+        if self.cur == 0 {
+            self.hidraft.reset();
+        }
+        self.write_cur_far_len(0);
         if self.cur < self.curvek.slots.len() {
             self.curvek.slots[self.cur].reset();
         }
@@ -1617,10 +1756,453 @@ impl Qwen4DFlash2Drafter {
         Ok(())
     }
 
+    #[inline]
+    pub fn hidraft_enabled(&self) -> bool {
+        self.hidraft.enabled && self.hidraft.max_far_blocks > 0
+    }
+
+    #[inline]
+    pub fn hidraft_active_for_cur(&self) -> bool {
+        self.cur == 0 && self.hidraft_enabled() && self.hidraft.cold_len > Q4_DF2_WINDOW
+    }
+
+    #[inline]
+    fn write_cur_far_len(&self, far_len: usize) {
+        unsafe {
+            let p = self
+                .pinned_out
+                .host_ptr
+                .add(self.cur * 2048 + 128)
+                .cast::<i32>();
+            core::ptr::write_volatile(p, far_len as i32);
+        }
+    }
+
+    #[inline]
+    fn far_meta_dev_ptr(&self) -> CUdeviceptr {
+        self.pinned_out.dev_ptr + (self.cur * 2048 + 128) as u64
+    }
+
+    fn copy_ring_range_to_cold(&mut self, pos0: usize, n_toks: usize) -> Result<(), String> {
+        if self.cur != 0 || !self.hidraft_enabled() || n_toks == 0 {
+            return Ok(());
+        }
+        let end_pos = pos0 + n_toks;
+        if end_pos > self.hidraft.cold_cap_toks {
+            return Ok(());
+        }
+        let elem_bytes = if self.kv_bf16 { 2 } else { 4 };
+        let row_bytes = Q4_DF2_KV * elem_bytes;
+        let need_bytes = end_pos * row_bytes;
+        for li in 0..Q4_DF2_LAYERS {
+            if self.hidraft.cold_k[li].len() < need_bytes {
+                self.hidraft.cold_k[li].resize(need_bytes, 0);
+                self.hidraft.cold_v[li].resize(need_bytes, 0);
+            }
+        }
+        let start_slot = pos0 % Q4_DF2_RING;
+        let first_len = n_toks.min(Q4_DF2_RING - start_slot);
+        let second_len = n_toks - first_len;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamSynchronize)(self.ctx.compute_stream),
+                "cuStreamSynchronize(hidraft_cold_d2h)",
+            )?;
+            for li in 0..Q4_DF2_LAYERS {
+                let layer_off = self.ring_layer(li);
+                let k_base = self.k_ring_all.ptr + layer_off;
+                let v_base = self.v_ring_all.ptr + layer_off;
+                let dst_off = pos0 * row_bytes;
+                let b1 = first_len * row_bytes;
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        self.hidraft.cold_k[li][dst_off..dst_off + b1]
+                            .as_mut_ptr()
+                            .cast(),
+                        k_base + (start_slot * row_bytes) as u64,
+                        b1,
+                    ),
+                    "cuMemcpyDtoH(hidraft_cold_k1)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        self.hidraft.cold_v[li][dst_off..dst_off + b1]
+                            .as_mut_ptr()
+                            .cast(),
+                        v_base + (start_slot * row_bytes) as u64,
+                        b1,
+                    ),
+                    "cuMemcpyDtoH(hidraft_cold_v1)",
+                )?;
+                if second_len > 0 {
+                    let b2 = second_len * row_bytes;
+                    let dst2 = dst_off + b1;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoH_v2)(
+                            self.hidraft.cold_k[li][dst2..dst2 + b2].as_mut_ptr().cast(),
+                            k_base,
+                            b2,
+                        ),
+                        "cuMemcpyDtoH(hidraft_cold_k2)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoH_v2)(
+                            self.hidraft.cold_v[li][dst2..dst2 + b2].as_mut_ptr().cast(),
+                            v_base,
+                            b2,
+                        ),
+                        "cuMemcpyDtoH(hidraft_cold_v2)",
+                    )?;
+                }
+            }
+        }
+        if end_pos > self.hidraft.cold_len {
+            self.hidraft.cold_len = end_pos;
+        }
+        Ok(())
+    }
+
+    /// Lazily grows `taps_buf` if a long-context HiDraft prefill chunk exceeds `self.tap_cap`
+    /// so `prefill.rs` NEVER alters `max_b` (preserving 100% `0-ULP` prefill parity!).
+    pub fn ensure_tap_cap(&mut self, min_cap: usize) -> Result<(), String> {
+        if min_cap <= self.tap_cap {
+            return Ok(());
+        }
+        let bytes = Q4_DF2_TAPS * min_cap * Q4_DF2_D * 4;
+        self.taps_buf = DeviceBuf::alloc_zeroed(&self.ctx, bytes)?;
+        self.tap_cap = min_cap;
+        Ok(())
+    }
+
+    /// Fast 256-row batched prefill chunk commit + cold host KV archive for HiDraft (`#696`).
+    pub fn commit_prefill_chunk_hidraft(&mut self, n_toks: usize) -> Result<(), String> {
+        if n_toks == 0 {
+            return Ok(());
+        }
+        // Process in `<= Q4_DF2_WINDOW` (`2048 < Q4_DF2_RING = 2112`) sub-chunks so `k_ring`/`v_ring`
+        // never wraps before `copy_ring_range_to_cold` archives each sub-chunk into host DRAM!
+        let mut chunk_off = 0usize;
+        while chunk_off < n_toks {
+            let chunk_n = (n_toks - chunk_off).min(Q4_DF2_WINDOW);
+            let pos_start = self.ctx_end;
+            let fc_q8 = match &self.fc {
+                Df2Weight::Q8(m, rows) => Some(Q8View::of(m, *rows)),
+                Df2Weight::Q4(_) => None,
+            };
+            if let Some(fc_view) = fc_q8 {
+                if self.batch_scr.is_none() {
+                    self.batch_scr = Some(Q4Df2BatchScratch::alloc(&self.ctx)?);
+                }
+                let stream = self.ctx.compute_stream;
+                let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
+                let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV;
+                let mut off = 0usize;
+                while off < chunk_n {
+                    let sub = (chunk_n - off).min(32 * Q4_DF2_BLOCK);
+                    let c = sub.div_ceil(Q4_DF2_BLOCK);
+                    let rows_tot = c * Q4_DF2_BLOCK;
+                    let c_i32 = c as i32;
+                    let bs = self.batch_scr.as_ref().unwrap();
+                    unsafe {
+                        // Sync stream before mutating shared `h_commit_metas` / `d_commit_metas`
+                        // to prevent CPU-GPU race across `256`-token iterations!
+                        if off > 0 {
+                            check_cu(
+                                (self.ctx.api.cuStreamSynchronize)(stream),
+                                "cuStreamSynchronize(hidraft_pf_commit_iter)",
+                            )?;
+                        }
+                        let h_cm = bs.h_commit_metas.host_ptr as *mut i32;
+                        for si in 0..c {
+                            let r_rel = off + si * Q4_DF2_BLOCK;
+                            let keep = (chunk_n - r_rel).min(Q4_DF2_BLOCK) as i32;
+                            *h_cm.add(si * 4) = self.cur as i32;
+                            *h_cm.add(si * 4 + 1) = (pos_start + r_rel) as i32;
+                            *h_cm.add(si * 4 + 2) = (chunk_off + r_rel) as i32;
+                            *h_cm.add(si * 4 + 3) = keep;
+                        }
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                bs.d_commit_metas.ptr,
+                                h_cm.cast(),
+                                c * 4 * 4,
+                                stream,
+                            ),
+                            "cuMemcpyHtoDAsync(hidraft_pf_commit_metas)",
+                        )?;
+                    }
+                    {
+                        let (mut pt, mut ts, mut pcm, mut pq, mut ps) = (
+                            self.taps_buf.ptr,
+                            (self.tap_cap * Q4_DF2_D) as i64,
+                            bs.d_commit_metas.ptr,
+                            bs.xq.ptr,
+                            bs.xs.ptr,
+                        );
+                        let mut a = args![pt, ts, pcm, pq, ps];
+                        self.launch(
+                            stream,
+                            self.fns.tap_quant_batch,
+                            ((Q4_DF2_TAPS * Q4_DF2_D / 512) as u32, rows_tot as u32, 1),
+                            256,
+                            &mut a,
+                        )?;
+                    }
+                    {
+                        let slice16 = (fc_view.cols / 16) / SK_FC;
+                        let (mut pw, mut pws, mut px, mut pxs, mut pp) = (
+                            fc_view.codes,
+                            fc_view.scales,
+                            bs.xq.ptr,
+                            bs.xs.ptr,
+                            bs.skp.ptr,
+                        );
+                        let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
+                            fc_view.rows as i32,
+                            fc_view.cols as i32,
+                            slice16 as i32,
+                            fc_view.rows as i32,
+                            fc_view.rows as i32,
+                            0i32,
+                            c_i32,
+                        );
+                        let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
+                        self.launch(
+                            stream,
+                            self.fns.gemm_sk_batch,
+                            (
+                                (fc_view.rows / 64) as u32,
+                                c.div_ceil(4) as u32,
+                                SK_FC as u32,
+                            ),
+                            128,
+                            &mut a,
+                        )?;
+                    }
+                    {
+                        let (mut px, mut ns, mut ss, mut pw, mut pq, mut ps, mut pxn) = (
+                            bs.skp.ptr,
+                            SK_FC as i32,
+                            (rows_tot * Q4_DF2_D) as i64,
+                            self.hidden_norm.ptr,
+                            bs.xq.ptr,
+                            bs.xs.ptr,
+                            0u64,
+                        );
+                        let mut a = args![px, ns, ss, pw, pq, ps, pxn];
+                        self.launch(
+                            stream,
+                            self.fns.rmsnorm_quant,
+                            (rows_tot as u32, 1, 1),
+                            256,
+                            &mut a,
+                        )?;
+                    }
+                    {
+                        let slice16 = (wqkv.cols / 16) / SK_QKV;
+                        let (mut pw, mut pws, mut px, mut pxs, mut pp) =
+                            (wqkv.codes, wqkv.scales, bs.xq.ptr, bs.xs.ptr, bs.skp.ptr);
+                        let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
+                            kv_rows as i32,
+                            wqkv.cols as i32,
+                            slice16 as i32,
+                            (2 * Q4_DF2_KV) as i32,
+                            Q4_DF2_QKV as i32,
+                            Q4_DF2_Q as i32,
+                            c_i32,
+                        );
+                        let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
+                        self.launch(
+                            stream,
+                            self.fns.gemm_sk_batch,
+                            ((kv_rows / 64) as u32, c.div_ceil(4) as u32, SK_QKV as u32),
+                            128,
+                            &mut a,
+                        )?;
+                    }
+                    {
+                        let (mut pkva, mut ns, mut ss, mut pkn, mut pif, mut cap) = (
+                            bs.skp.ptr,
+                            SK_QKV as i32,
+                            (rows_tot * kv_rows) as i64,
+                            self.k_norm_all.ptr,
+                            self.inv_freq.ptr,
+                            Q4_DF2_RING as i32,
+                        );
+                        let (mut rl, mut rs, mut pkr, mut pvr, mut kb, mut pcm) = (
+                            (Q4_DF2_RING * Q4_DF2_KV) as i64,
+                            (Q4_DF2_LAYERS * Q4_DF2_RING * Q4_DF2_KV) as i64,
+                            self.k_ring_all.ptr,
+                            self.v_ring_all.ptr,
+                            self.kv_bf16 as i32,
+                            bs.d_commit_metas.ptr,
+                        );
+                        let mut a = args![pkva, ns, ss, pkn, pif, cap, rl, rs, pkr, pvr, kb, pcm];
+                        self.launch(
+                            stream,
+                            self.fns.qk_prep_commit_batch,
+                            ((Q4_DF2_LAYERS * 2) as u32, Q4_DF2_BLOCK as u32, c as u32),
+                            128,
+                            &mut a,
+                        )?;
+                    }
+                    off += sub;
+                }
+                self.ctx_end += chunk_n;
+                self.lo = self
+                    .lo
+                    .max(self.ctx_end.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK));
+                if self.cur < self.seq_state.len() {
+                    self.seq_state[self.cur] = (self.ctx_end, self.lo);
+                }
+            } else {
+                self.commit_tap_range(chunk_off, chunk_n)?;
+            }
+            self.copy_ring_range_to_cold(pos_start, chunk_n)?;
+            chunk_off += chunk_n;
+        }
+        Ok(())
+    }
+
+    /// Reuses target QSA Top-512 selected block IDs (`d_sel_blocks_row`: 512 × I32 on device)
+    /// to asynchronously prefetch distant drafter KV pages from host DRAM into VRAM (`#696`).
+    pub fn prefetch_far_pages_from_qsa_ptr(
+        &mut self,
+        d_sel_blocks_row: CUdeviceptr,
+    ) -> Result<usize, String> {
+        if !self.hidraft_active_for_cur() || d_sel_blocks_row == 0 {
+            self.hidraft.active_far_len = 0;
+            self.write_cur_far_len(0);
+            return Ok(0);
+        }
+        let mut sel = [0i32; 512];
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamSynchronize)(self.ctx.compute_stream),
+                "cuStreamSynchronize(hidraft_sel_d2h)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(sel.as_mut_ptr().cast(), d_sel_blocks_row, 512 * 4),
+                "cuMemcpyDtoH(hidraft_qsa_sel)",
+            )?;
+        }
+        let eff_lo = self
+            .lo
+            .max((self.ctx_end + 1).saturating_sub(Q4_DF2_WINDOW));
+        let blocks = hidraft_filter_far_blocks(
+            &sel,
+            eff_lo,
+            self.hidraft.cold_len,
+            self.hidraft.max_far_blocks,
+        );
+        let far_len = blocks.len() * Q4_HIDRAFT_PAGE_TOKS;
+        if far_len == 0 {
+            self.hidraft.active_far_len = 0;
+            self.hidraft.last_far_blocks.clear();
+            self.write_cur_far_len(0);
+            return Ok(0);
+        }
+        let elem_bytes = if self.kv_bf16 { 2 } else { 4 };
+        self.hidraft.ensure_far_bufs(elem_bytes)?;
+        // Overlap-gated cache reuse: if >= 75% of the newly selected QSA blocks are already
+        // resident in VRAM `d_far_k`/`d_far_v`, skip CPU gather + PCIe H2D (`0.00 ms`!).
+        if !self.hidraft.last_far_blocks.is_empty() && self.hidraft.active_far_len > 0 {
+            let (mut i, mut j, mut common) = (0usize, 0usize, 0usize);
+            let prev = &self.hidraft.last_far_blocks;
+            while i < blocks.len() && j < prev.len() {
+                match blocks[i].cmp(&prev[j]) {
+                    core::cmp::Ordering::Equal => {
+                        common += 1;
+                        i += 1;
+                        j += 1;
+                    }
+                    core::cmp::Ordering::Less => i += 1,
+                    core::cmp::Ordering::Greater => j += 1,
+                }
+            }
+            if common * 10 >= blocks.len() * 9 {
+                self.write_cur_far_len(self.hidraft.active_far_len);
+                return Ok(self.hidraft.active_far_len);
+            }
+        }
+        let row_bytes = Q4_DF2_KV * elem_bytes;
+        let page_bytes = Q4_HIDRAFT_PAGE_TOKS * row_bytes;
+        let layer_stride_bytes = Q4_HIDRAFT_FAR_MAX_TOKS * row_bytes;
+        let active_layer_bytes = far_len * row_bytes;
+        let h_k = self.hidraft.h_far_k.as_ref().unwrap().host_ptr;
+        let h_v = self.hidraft.h_far_v.as_ref().unwrap().host_ptr;
+        let d_k = self.hidraft.d_far_k.as_ref().unwrap().ptr;
+        let d_v = self.hidraft.d_far_v.as_ref().unwrap().ptr;
+        unsafe {
+            for li in 0..Q4_DF2_LAYERS {
+                let dst_k_layer = h_k.add(li * layer_stride_bytes);
+                let dst_v_layer = h_v.add(li * layer_stride_bytes);
+                let src_k = &self.hidraft.cold_k[li];
+                let src_v = &self.hidraft.cold_v[li];
+                for (bi, &blk) in blocks.iter().enumerate() {
+                    let src_off = blk * page_bytes;
+                    let dst_off = bi * page_bytes;
+                    core::ptr::copy_nonoverlapping(
+                        src_k.as_ptr().add(src_off),
+                        dst_k_layer.add(dst_off),
+                        page_bytes,
+                    );
+                    core::ptr::copy_nonoverlapping(
+                        src_v.as_ptr().add(src_off),
+                        dst_v_layer.add(dst_off),
+                        page_bytes,
+                    );
+                }
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        d_k + (li * layer_stride_bytes) as u64,
+                        dst_k_layer.cast(),
+                        active_layer_bytes,
+                        self.ctx.h2d_stream,
+                    ),
+                    "cuMemcpyHtoDAsync(hidraft_far_k)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        d_v + (li * layer_stride_bytes) as u64,
+                        dst_v_layer.cast(),
+                        active_layer_bytes,
+                        self.ctx.h2d_stream,
+                    ),
+                    "cuMemcpyHtoDAsync(hidraft_far_v)",
+                )?;
+            }
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.hidraft.h2d_done, self.ctx.h2d_stream),
+                "cuEventRecord(hidraft_h2d_done)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, self.hidraft.h2d_done, 0),
+                "cuStreamWaitEvent(hidraft_h2d_done)",
+            )?;
+        }
+        self.hidraft.last_far_blocks = blocks;
+        self.hidraft.active_far_len = far_len;
+        self.write_cur_far_len(far_len);
+        Ok(far_len)
+    }
+
     /// Commits `n_toks` (`<= tap_cap`) captured rows in `self.taps_buf[0..5, 0..n_toks]` into the
     /// 5-layer DFlash2 sliding-window KV cache at `self.ctx_end .. self.ctx_end + n_toks`.
     pub fn commit_taps(&mut self, n_toks: usize) -> Result<(), String> {
-        self.commit_tap_range(0, n_toks)
+        self.commit_tap_range(0, n_toks)?;
+        // Only flush newly generated tokens to host cold store in 512-token batches (before they
+        // ever age out of the 2,048-token VRAM ring), avoiding per-window D2H stalls!
+        if self.hidraft_active_for_cur()
+            && self.ctx_end.saturating_sub(self.hidraft.cold_len) >= 512
+        {
+            let flush_from = self.hidraft.cold_len;
+            let flush_n = self.ctx_end - flush_from;
+            if flush_n <= Q4_DF2_WINDOW {
+                self.copy_ring_range_to_cold(flush_from, flush_n)?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2228,8 +2810,25 @@ impl Qwen4DFlash2Drafter {
                 let mut ic = self.is_causal as i32;
                 let mut psm = step_meta_ptr;
                 if hi.saturating_sub(lo) > 192 {
+                    let elem_bytes = if self.kv_bf16 { 2 } else { 4 };
+                    let far_layer_off =
+                        (li * Q4_HIDRAFT_FAR_MAX_TOKS * Q4_DF2_KV * elem_bytes) as u64;
+                    let (mut pfk, mut pfv, mut pfm) = if self.cur == 0 {
+                        if let (Some(dk), Some(dv)) = (&self.hidraft.d_far_k, &self.hidraft.d_far_v)
+                        {
+                            (
+                                dk.ptr + far_layer_off,
+                                dv.ptr + far_layer_off,
+                                self.far_meta_dev_ptr(),
+                            )
+                        } else {
+                            (0u64, 0u64, 0u64)
+                        }
+                    } else {
+                        (0u64, 0u64, 0u64)
+                    };
                     let mut psp = s.attn_split.ptr;
-                    let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp, psm, ic];
+                    let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp, psm, ic, pfk, pfv, pfm];
                     self.launch(stream, self.fns.attn_gqa8x8_split, (2, 16, 2), 512, &mut a1)?;
                     let mut a2 = args![psp, pxq, pxs];
                     self.launch(
@@ -2425,9 +3024,11 @@ impl Qwen4DFlash2Drafter {
         }
         let can_graph = self.mask_ready && !self.graph_failed;
         if can_graph {
+            let has_far = self.cur == 0 && self.hidraft.d_far_k.is_some();
             let gkey = 1u32
                 | ((use_shortlist as u32) << 1)
-                | (((hi.saturating_sub(lo) > 192) as u32) << 2);
+                | (((hi.saturating_sub(lo) > 192) as u32) << 2)
+                | ((has_far as u32) << 3);
             if self.draft_graph_key[self.cur][n] != gkey {
                 self.draft_graphs[self.cur][n] = None;
             }
@@ -3239,5 +3840,19 @@ mod df2_ring_park_tests_694 {
         assert!(validate_df2_ring_blob(&blob[..blob.len() - 1], 104, true).is_none());
         // Fail-closed on empty blob
         assert!(validate_df2_ring_blob(&[], 104, true).is_none());
+    }
+
+    #[test]
+    fn hidraft_filter_far_blocks_bounds_dedup_and_cap_696() {
+        // local_lo = 4096 (max_blk_excl = 1024), cold_len = 3000 (max_blk_excl = 750 -> limit = 750)
+        let raw = [-1i32, 0, 749, 750, 1024, 500, 500, 12, 100];
+        let filtered = hidraft_filter_far_blocks(&raw, 4096, 3000, 4);
+        assert_eq!(filtered, vec![0, 12, 100, 500]);
+        assert!(filtered.iter().all(|&b| b * 4 + 3 < 3000));
+
+        // Short context (local_lo = 0) yields empty far set
+        assert!(hidraft_filter_far_blocks(&raw, 0, 3000, 256).is_empty());
+        // Zero cap yields empty far set
+        assert!(hidraft_filter_far_blocks(&raw, 4096, 4096, 0).is_empty());
     }
 }

@@ -666,4 +666,32 @@ theorem qsa_verify_shared_sweep_and_smem_cliff_693
   refine ⟨Nat.min_le_right _ _, Nat.min_le_right _ _, Nat.min_le_left _ _, ?_⟩
   omega
 
+-- ============================================================================
+-- Issue #696: HiDraft Hierarchical Drafter KV Page Bounds & Causal Safety
+-- ============================================================================
+
+/-- **HiDraft Far-Page Bounds, Disjointness, Causal Visibility & 10 MiB VRAM Theorem (`#696`)**:
+    For any target-QSA-selected 4-token block `blk` accepted by `hidraft_filter_far_blocks`
+    (`blk < Nat.min localLo coldLen / 4`), every token `t = blk * 4 + off` (`off < 4`) satisfies:
+    1. `t < coldLen` (zero out-of-bounds host cold KV read),
+    2. `t < localLo` (strictly disjoint from the local sliding window, zero duplicate KV),
+    3. `t < hi - 7` whenever `localLo ≤ hi - 7` (strictly causal for all 8 draft positions),
+    4. Staging `nBlocks ≤ 512` pages (`5` layers × K/V × `4` toks × `256` dims × `2 B`) fits
+       within `10.0 MiB` (`10,485,760 B`) VRAM with zero truncation of QSA Top-512. -/
+theorem hidraft_far_page_bounds_disjoint_and_causal_696
+    (blk off localLo coldLen hi nBlocks : Nat)
+    (hBlk : blk < Nat.min localLo coldLen / 4)
+    (hOff : off < 4)
+    (hWin : localLo ≤ hi - 7)
+    (hCap : nBlocks ≤ 512) :
+    let t := blk * 4 + off
+    t < coldLen ∧
+    t < localLo ∧
+    t < hi - 7 ∧
+    5 * 2 * (nBlocks * 4) * 256 * 2 ≤ 10485760 := by
+  dsimp only
+  have hMinL : Nat.min localLo coldLen ≤ localLo := Nat.min_le_left _ _
+  have hMinR : Nat.min localLo coldLen ≤ coldLen := Nat.min_le_right _ _
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> omega
+
 end LeanSonic.Proofs

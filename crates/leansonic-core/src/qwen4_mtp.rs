@@ -3710,6 +3710,15 @@ impl Qwen4GpuEngine {
                     df2.compact_branch_taps(eff_parent + 1, eff_split_m, acc_m)?;
                 }
                 df2.commit_taps(k_keep)?;
+                if self.verify_sparse_active
+                    && self.active_slot == 0
+                    && df2.hidraft_active_for_cur()
+                {
+                    if let Some(vsnap) = &self.verify_snap {
+                        let sel_row_ptr = vsnap.d_sel_blocks_b.ptr + (last_row * 512 * 4) as u64;
+                        let _ = df2.prefetch_far_pages_from_qsa_ptr(sel_row_ptr)?;
+                    }
+                }
             }
         }
         if self.mtp.is_some() && acc > 0 {

@@ -585,6 +585,9 @@ impl Qwen4GpuEngine {
 
         let loop_on = self.loop_active();
         let active_passes = self.active_loop_passes();
+        let hidraft_prefill_on = self.active_slot == 0
+            && tokens.len() > crate::qwen4_dflash2::Q4_DF2_WINDOW
+            && self.dflash2.as_ref().is_some_and(|d| d.hidraft_enabled());
         let max_b = {
             let base_b = self.pf_scratch.as_ref().unwrap().max_b;
             let mut b_cap = if loop_on {
@@ -603,6 +606,11 @@ impl Qwen4GpuEngine {
             }
             b_cap
         };
+        if hidraft_prefill_on {
+            if let Some(df2) = &mut self.dflash2 {
+                df2.ensure_tap_cap(max_b)?;
+            }
+        }
         if loop_on {
             let ctx_arc = Arc::clone(&self.ctx);
             if let Some(ad) = &mut self.loop_adapter {
@@ -873,7 +881,9 @@ impl Qwen4GpuEngine {
             let start_pos = self.pos as i32;
             let is_last_chunk = chunk_idx + 1 == total_chunks;
             let buf_idx = chunk_idx & 1;
-            let df2_tail = if self.dflash2.is_some() && chunk_tok_off + b > tail_start {
+            let df2_tail = if hidraft_prefill_on {
+                Some((0usize, b))
+            } else if self.dflash2.is_some() && chunk_tok_off + b > tail_start {
                 let r0 = tail_start.saturating_sub(chunk_tok_off);
                 Some((r0, b - r0))
             } else {
@@ -1596,7 +1606,10 @@ impl Qwen4GpuEngine {
                             _ => -1,
                         }
                     };
-                    let df2_taps_attn = p == 0 && self.dflash2.is_some() && df2_tail.is_some();
+                    let df2_taps_attn = p == 0
+                        && self.dflash2.is_some()
+                        && df2_tail.is_some()
+                        && matches!(l, 19 | 20 | 23 | 24 | 27 | 28 | 31 | 32 | 35 | 36);
                     let (need_attn_x_f32, need_attn_x_bf16) = if b >= 32 {
                         if let Some(w8) = &self.pf_layer_w8[l] {
                             match &self.layers[l].attn {
@@ -1841,7 +1854,10 @@ impl Qwen4GpuEngine {
                             DenseWeight::Bf16(_) => -1,
                         }
                     };
-                    let df2_taps_mlp = p == 0 && self.dflash2.is_some() && df2_tail.is_some();
+                    let df2_taps_mlp = p == 0
+                        && self.dflash2.is_some()
+                        && df2_tail.is_some()
+                        && matches!(l, 19 | 20 | 23 | 24 | 27 | 28 | 31 | 32 | 35 | 36);
                     let mlp_up_1t = self.use_w4a4_1term_prefill
                         || std::env::var("LEANSONIC_Q4_PF_W4A4_UP_1TERM")
                             .ok()
@@ -2973,7 +2989,14 @@ impl Qwen4GpuEngine {
             self.pos += b;
             chunk_tok_off += b;
             if let Some(df2) = &mut self.dflash2 {
-                if let Some((src_r0, cap_rows)) = df2_tail {
+                if hidraft_prefill_on {
+                    df2.commit_prefill_chunk_hidraft(b)?;
+                    if is_last_chunk && self.pos > crate::qwen4_dflash2::Q4_DF2_WINDOW {
+                        let last_sel_ptr =
+                            self.pf_scratch.as_ref().unwrap().z.ptr + ((b - 1) * 512 * 4) as u64;
+                        let _ = df2.prefetch_far_pages_from_qsa_ptr(last_sel_ptr)?;
+                    }
+                } else if let Some((src_r0, cap_rows)) = df2_tail {
                     df2.skip_prefix_positions(src_r0);
                     df2.commit_taps(cap_rows)?;
                 } else {

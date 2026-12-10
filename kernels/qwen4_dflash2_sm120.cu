@@ -794,11 +794,15 @@ extern "C" __global__ void __launch_bounds__(512, 2) q4_df2_attn_gqa8x8_split(
     int32_t kv_bf16,
     float* __restrict__ split_out,      // [16, 8, 16, 130]: [split, t, h, (m, l, o[128])]
     const int32_t* __restrict__ step_meta, // optional [anchor, pos0, lo, hi]
-    int32_t is_causal) {
+    int32_t is_causal,
+    const void* __restrict__ far_k,     // optional [far_cap, 256] FP32 or BF16 (HiDraft #696)
+    const void* __restrict__ far_v,     // optional [far_cap, 256] FP32 or BF16
+    const int32_t* __restrict__ far_meta) { // optional [1]: far_len (`0..=1024`)
     pdl_wait();
     pdl_trigger();
     const int32_t lo = (step_meta != nullptr) ? step_meta[2] : lo_arg;
     const int32_t hi = (step_meta != nullptr) ? step_meta[3] : hi_arg;
+    const int32_t far_len = (far_k != nullptr && far_v != nullptr && far_meta != nullptr) ? far_meta[0] : 0;
     constexpr int kSplits = 16;
     constexpr int kTile = 8;
     __shared__ float4 s_k[kTile][32];   // 4,096 B
@@ -824,41 +828,50 @@ extern "C" __global__ void __launch_bounds__(512, 2) q4_df2_attn_gqa8x8_split(
     float m1 = -1e30f, l1 = 0.0f;
     float o1x = 0.0f, o1y = 0.0f, o1z = 0.0f, o1w = 0.0f;
 
-    const int total = hi - lo;
+    const int local_len = hi - lo;
+    const int total = far_len + local_len;
     const int chunk = (total + kSplits - 1) / kSplits;
-    const int p_lo = lo + sp * chunk;
-    const int p_hi = min(hi, p_lo + chunk);
+    const int idx_lo = sp * chunk;
+    const int idx_hi = min(total, idx_lo + chunk);
 
-    for (int base = p_lo; base < p_hi; base += kTile) {
-        const int n_cur = min(kTile, p_hi - base);
+    for (int base = idx_lo; base < idx_hi; base += kTile) {
+        const int n_cur = min(kTile, idx_hi - base);
         if (tid < n_cur * 32) {
             const int j = tid >> 5;
             const int l = tid & 31;
-            const size_t cell = static_cast<size_t>((base + j) % cap) * kDf2Kv + kvh * 128;
+            const int idx = base + j;
+            const bool is_far = idx < far_len;
+            const void* src_k = is_far ? far_k : k_ring;
+            const size_t row_idx = is_far ? static_cast<size_t>(idx) : static_cast<size_t>((lo + idx - far_len) % cap);
+            const size_t cell = row_idx * kDf2Kv + kvh * 128;
             if (kv_bf16) {
-                const uint2 ku = reinterpret_cast<const uint2*>(k_ring)[(cell >> 2) + l];
+                const uint2 ku = reinterpret_cast<const uint2*>(src_k)[(cell >> 2) + l];
                 s_k[j][l] = make_float4(
                     bf16_to_f32(static_cast<uint16_t>(ku.x & 0xFFFFu)),
                     bf16_to_f32(static_cast<uint16_t>(ku.x >> 16)),
                     bf16_to_f32(static_cast<uint16_t>(ku.y & 0xFFFFu)),
                     bf16_to_f32(static_cast<uint16_t>(ku.y >> 16)));
             } else {
-                s_k[j][l] = reinterpret_cast<const float4*>(static_cast<const float*>(k_ring) + cell)[l];
+                s_k[j][l] = reinterpret_cast<const float4*>(static_cast<const float*>(src_k) + cell)[l];
             }
         } else if (tid >= 256 && (tid - 256) < n_cur * 32) {
-            const int idx = tid - 256;
-            const int j = idx >> 5;
-            const int l = idx & 31;
-            const size_t cell = static_cast<size_t>((base + j) % cap) * kDf2Kv + kvh * 128;
+            const int t_idx = tid - 256;
+            const int j = t_idx >> 5;
+            const int l = t_idx & 31;
+            const int idx = base + j;
+            const bool is_far = idx < far_len;
+            const void* src_v = is_far ? far_v : v_ring;
+            const size_t row_idx = is_far ? static_cast<size_t>(idx) : static_cast<size_t>((lo + idx - far_len) % cap);
+            const size_t cell = row_idx * kDf2Kv + kvh * 128;
             if (kv_bf16) {
-                const uint2 vu = reinterpret_cast<const uint2*>(v_ring)[(cell >> 2) + l];
+                const uint2 vu = reinterpret_cast<const uint2*>(src_v)[(cell >> 2) + l];
                 s_v[j][l] = make_float4(
                     bf16_to_f32(static_cast<uint16_t>(vu.x & 0xFFFFu)),
                     bf16_to_f32(static_cast<uint16_t>(vu.x >> 16)),
                     bf16_to_f32(static_cast<uint16_t>(vu.y & 0xFFFFu)),
                     bf16_to_f32(static_cast<uint16_t>(vu.y >> 16)));
             } else {
-                s_v[j][l] = reinterpret_cast<const float4*>(static_cast<const float*>(v_ring) + cell)[l];
+                s_v[j][l] = reinterpret_cast<const float4*>(static_cast<const float*>(src_v) + cell)[l];
             }
         }
         __syncthreads();
@@ -866,10 +879,12 @@ extern "C" __global__ void __launch_bounds__(512, 2) q4_df2_attn_gqa8x8_split(
         const int hi_t0 = is_causal ? (hi - 7 + t0) : hi;
         const int hi_t1 = is_causal ? (hi - 7 + t1) : hi;
         for (int j = 0; j < n_cur; ++j) {
-            const int p_cur = base + j;
+            const int idx = base + j;
+            const bool is_far = idx < far_len;
+            const int p_cur = lo + (idx - far_len);
             const float4 k4 = s_k[j][lane];
             const float4 v4 = s_v[j][lane];
-            if (p_cur < hi_t0) {
+            if (is_far || p_cur < hi_t0) {
                 const float d0 = warp_sum(q0.x * k4.x + q0.y * k4.y + q0.z * k4.z + q0.w * k4.w) * scale;
                 const float mn0 = fmaxf(m0, d0);
                 const float a0 = ptx_exp(m0 - mn0);
@@ -881,7 +896,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) q4_df2_attn_gqa8x8_split(
                 o0z = o0z * a0 + pr0 * v4.z;
                 o0w = o0w * a0 + pr0 * v4.w;
             }
-            if (p_cur < hi_t1) {
+            if (is_far || p_cur < hi_t1) {
                 const float d1 = warp_sum(q1.x * k4.x + q1.y * k4.y + q1.z * k4.z + q1.w * k4.w) * scale;
                 const float mn1 = fmaxf(m1, d1);
                 const float a1 = ptx_exp(m1 - mn1);
