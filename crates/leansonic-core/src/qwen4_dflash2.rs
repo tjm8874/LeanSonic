@@ -1255,6 +1255,32 @@ impl Qwen4DFlash2Drafter {
         Ok(())
     }
 
+    /// Returns `(ctx_end, lo)` ring pointers for the currently selected sequence (`#668`).
+    #[inline]
+    pub fn cur_seq_state(&self) -> (usize, usize) {
+        (self.ctx_end, self.lo)
+    }
+
+    /// Rewinds the currently selected sequence's DFlash 2 ring pointers to `target_pos`
+    /// after a `<think>`-strip / branch-rewind checkpoint restore (`#668`).
+    /// If the circular ring wrapped and overwrote `[target_pos - window, target_pos)`,
+    /// `lo` is clamped up to `target_pos` so no stale ring slots are ever read.
+    pub fn rewind_cur_seq(&mut self, target_pos: usize, saved_lo: usize) {
+        let old_end = self.ctx_end;
+        let ring_margin = Q4_DF2_RING.saturating_sub(Q4_DF2_WINDOW);
+        let new_lo = if old_end > target_pos && old_end - target_pos >= ring_margin {
+            target_pos
+        } else {
+            saved_lo.min(target_pos)
+        };
+        self.ctx_end = target_pos;
+        self.lo = new_lo;
+        self.gate.reset();
+        if self.cur < self.seq_state.len() {
+            self.seq_state[self.cur] = (self.ctx_end, self.lo);
+        }
+    }
+
     fn ring_layer(&self, li: usize) -> u64 {
         let elem_bytes = if self.kv_bf16 { 2 } else { 4 };
         ((self.cur * Q4_DF2_LAYERS + li) * Q4_DF2_RING * Q4_DF2_KV * elem_bytes) as u64

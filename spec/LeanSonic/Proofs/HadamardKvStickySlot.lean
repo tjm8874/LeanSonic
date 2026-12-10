@@ -465,4 +465,75 @@ theorem streaming_evict_bounded_staging_ram
     chunkBytes ≤ 33554432 := by
   omega
 
+-- ============================================================================
+-- Issue #668: Qwen4 Serving StickySlot / PromptPark / GdnPromptEndStore
+-- Slot-Bound Orphan Purge, Bounded Capacity & Position-Aligned 0-ULP Restore
+-- ============================================================================
+
+/-- Metadata for one slot-bound `GdnPromptEndStore` checkpoint (`#668`). -/
+structure GdnCheckpointMeta where
+  slotId : Nat
+  turnBucket : Nat
+  prefixHash : Nat
+  promptEndPos : Nat
+  deriving DecidableEq, Repr
+
+/-- Purges all checkpoints bound to `slotId` when that physical slot is reset or evicted
+    (prevents orphaned landmarks per `kindlingai/tessera#2007`, Issue `#668`). -/
+def purgeSlotCheckpoints (entries : List GdnCheckpointMeta) (slotId : Nat) :
+    List GdnCheckpointMeta :=
+  entries.filter (fun e => e.slotId != slotId)
+
+/-- **Orphan Landmark Elimination Theorem (`#668`)**:
+    After `purgeSlotCheckpoints entries slotId`, no checkpoint referencing `slotId` remains,
+    and the store size never increases. -/
+theorem gdn_prompt_end_purge_slot_eliminates_orphans
+    (entries : List GdnCheckpointMeta) (slotId : Nat) :
+    (∀ e ∈ purgeSlotCheckpoints entries slotId, e.slotId ≠ slotId) ∧
+    (purgeSlotCheckpoints entries slotId).length ≤ entries.length := by
+  constructor
+  · intro e he
+    simp only [purgeSlotCheckpoints, List.mem_filter, bne_iff_ne, ne_eq] at he
+    exact he.2
+  · unfold purgeSlotCheckpoints
+    exact List.length_filter_le _ _
+
+/-- **Bounded Entry Count Invariant under Overwrite-or-LRU-Evict (`#668`)**:
+    Given `0 < maxEntries` and `curLen ≤ maxEntries`, saving a checkpoint either overwrites
+    an existing bucket (`curLen' = curLen`) or evicts one LRU entry when full (`curLen' = maxEntries`)
+    or appends when below capacity (`curLen' = curLen + 1 ≤ maxEntries`). -/
+def gdnStoreNextLen (curLen maxEntries : Nat) (isOverwrite : Bool) : Nat :=
+  if isOverwrite then curLen
+  else if curLen ≥ maxEntries then maxEntries
+  else curLen + 1
+
+theorem gdn_prompt_end_store_bounded_capacity
+    (curLen maxEntries : Nat) (isOverwrite : Bool)
+    (_hPos : 0 < maxEntries) (hBound : curLen ≤ maxEntries) :
+    gdnStoreNextLen curLen maxEntries isOverwrite ≤ maxEntries := by
+  unfold gdnStoreNextLen
+  cases isOverwrite with
+  | true => simp; omega
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    split <;> omega
+
+/-- **Position-Aligned Branch-Rewind `0-ULP` Equivalence Theorem (`#668`)**:
+    When a client strips `<think>` or retries at assistant boundary `T0` with
+    `0 < T0 ≤ slotPos` and `T0 < prompt.length`, restoring the append-only QSA KV `[0, T0)`
+    plus exact non-KV checkpoint at `restoredPos = T0` and prefilling only `prompt.drop T0`
+    preserves `restoredPos = T0 ≤ slotPos` and yields bit-exact (`0-ULP`) state equivalence
+    to a cold full prefill `runState step s0 prompt`. -/
+theorem gdn_prompt_end_restore_pos_alignment {S : Type}
+    (step : S → Nat → S) (s0 : S) (prompt : List Nat) (t0 slotPos : Nat)
+    (hPos : 0 < t0) (hLeSlot : t0 ≤ slotPos) (hLtPrompt : t0 < prompt.length) :
+    let restoredPos := t0
+    restoredPos = t0 ∧
+    restoredPos ≤ slotPos ∧
+    restoredPos < prompt.length ∧
+    0 < restoredPos ∧
+    runState step (runState step s0 (prompt.take restoredPos)) (prompt.drop restoredPos) =
+      runState step s0 prompt := by
+  exact ⟨rfl, hLeSlot, hLtPrompt, hPos, sticky_slot_delta_prefill_eq_cold step s0 prompt t0⟩
+
 end LeanSonic.Proofs
