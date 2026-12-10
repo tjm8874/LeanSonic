@@ -106,6 +106,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `0.0225`-radian `f32` `2π` drift at `pos = 1M` and introducing zero-FP64 Dekker Two-Product
     + 2-term Cody-Waite `2π` reduction (`max |Δsin|, |Δcos| < 3.5e-7` up to `pos = 16,777,215`)
     across Qwen4, Qwen3.8, and Inkling-2; zero external code copied.
+  - QSA Top-512 12-bit Pass-0 (`4,096` bins, `12+10+10`) SMEM-unioned Radix Indexer with
+    All-8-Warp Warp-Shuffle Bin Find (`kindlingai/tessera#2797`, `Apache-2.0 License` —
+    Issue `#675`): clean-room adaptation in `q4_pf_qsa_select_top512_fast` (`20.19 KiB <= 31 KiB`
+    SMEM, `2 CTAs/SM`, `0-ULP` identical Top-512 set); zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 

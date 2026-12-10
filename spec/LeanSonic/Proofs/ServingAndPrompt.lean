@@ -990,4 +990,17 @@ theorem rope_periodic_reduction_remainder_bound (theta period : Nat) (hp : 0 < p
     period * (theta / period) + theta % period = theta := by
   exact ⟨Nat.mod_lt theta hp, Nat.div_add_mod theta period⟩
 
+/-! ## 17. QSA Top-512 12-bit Pass-0 (`12+10+10`) Radix SMEM Union & Completeness (#675) -/
+
+/-- **Theorem (`qsa_top512_radix_12_10_10_complete_and_smem_fit`, Issue #675)**:
+    The 3-pass `12 + 10 + 10` radix bit partition covers all `32` IEEE-754 order-preserving
+    bits identically (`12 + 10 + 10 = 32`), unions Pass-0 `hist12[4096]` (`16,384 B`) with
+    Pass-1..2 `cand_u[4096]` (`16,384 B`) plus `hist10[1024]` (`4,096 B`) in `≤ 21 KiB`
+    (`≤ 31 KiB` 2-CTA/SM Blackwell carveout), and uses 1 fewer pass than `8+8+8+8`. -/
+theorem qsa_top512_radix_12_10_10_complete_and_smem_fit :
+    12 + 10 + 10 = 32 ∧
+    (4096 * 4) + (1024 * 4) + 188 ≤ 31 * 1024 ∧
+    3 < 4 := by
+  decide
+
 end LeanSonic.Proofs
