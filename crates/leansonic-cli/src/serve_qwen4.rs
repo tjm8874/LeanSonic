@@ -201,8 +201,15 @@ impl Q4SlotCacheManager {
         self.slots.has_strict_prefix_hit(prompt)
     }
 
+    /// Cost-aware minimum prompt length (Marconi, arXiv:2411.19379; Issue #672) for saving a
+    /// `GdnPromptEndStore` non-KV checkpoint (`~60 MiB` ExactFp32 D2H). Below `512` tokens,
+    /// cold prefill is faster than checkpoint capture + restore, so skipping avoids wasted
+    /// D2H traffic and co-resident slot ITL stalls on short requests while preserving `>= 99%`
+    /// reuse on long multi-turn / `<think>`-strip sessions.
+    pub const PROMPT_END_MIN_TOKENS: usize = 512;
+
     pub fn save_prompt_end(&mut self, gpu: &mut Qwen4GpuEngine, slot: usize, prompt: &[u32]) {
-        if prompt.len() >= 16 && gpu.slot_pos(slot) == prompt.len() {
+        if prompt.len() >= Self::PROMPT_END_MIN_TOKENS && gpu.slot_pos(slot) == prompt.len() {
             let _ = gpu.save_slot_prompt_end_checkpoint(
                 slot,
                 prompt,
@@ -405,7 +412,8 @@ fn qwen4_scheduler(
                         st.chunks_executed += 1;
                         st.unchunked_prefills += 1;
                     }
-                    cache.save_prompt_end(&mut gpu, p.slot, &p.prompt);
+                    // Issue #672: Deliver the first SSE token to the client BEFORE synchronous
+                    // `save_prompt_end` D2H, and skip saving if the client disconnected or finished.
                     let mut a = Q4Active {
                         slot: p.slot,
                         cur: tok,
@@ -415,6 +423,7 @@ fn qwen4_scheduler(
                         hist: p.prompt,
                     };
                     if emit_q4(&mut a) {
+                        cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
                         active.push(a);
                     } else {
                         cache.release_completed(&gpu, p.slot, a.hist);
@@ -452,7 +461,7 @@ fn qwen4_scheduler(
                         }
                     }
                     if is_last {
-                        cache.save_prompt_end(&mut gpu, p.slot, &p.prompt);
+                        // Issue #672: Deliver the first SSE token BEFORE `save_prompt_end` D2H.
                         let mut a = Q4Active {
                             slot: p.slot,
                             cur: tok,
@@ -462,6 +471,7 @@ fn qwen4_scheduler(
                             hist: p.prompt,
                         };
                         if emit_q4(&mut a) {
+                            cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
                             active.push(a);
                         } else {
                             cache.release_completed(&gpu, p.slot, a.hist);
