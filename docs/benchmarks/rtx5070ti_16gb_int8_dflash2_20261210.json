@@ -1,0 +1,89 @@
+{
+  "issue": 703,
+  "date_utc": "2026-12-10",
+  "hardware": "NVIDIA GeForce RTX 5070 Ti (16 GB, sm_120a, 70 SMs, 15,384 MiB free VRAM)",
+  "model": "Qwen4-35B-A3B Official NVFP4 (PresetB-Q6Q8 + Q8 lm_head + Per-Layer Bevy + DFlash 2)",
+  "method": "N=5 Interleaved A-B-B-A (v2.22.0 baseline vs #703)",
+  "memcheck_padding_65536_errors": 0,
+  "lean4_theorems": 2575,
+  "workloads": [
+    {
+      "name": "Solo struct.ids (INT8)",
+      "kv": "int8",
+      "gen": 128,
+      "all_0ulp": true,
+      "base_med": 59.7,
+      "new_med": 158.6,
+      "speedup_x": 2.66,
+      "delta_pct": 165.66,
+      "wins": "5/5",
+      "base_all": [59.8, 59.6, 59.7, 59.7, 59.7],
+      "new_all": [158.6, 158.7, 158.5, 158.6, 158.7]
+    },
+    {
+      "name": "Solo conv.ids (INT8)",
+      "kv": "int8",
+      "gen": 128,
+      "all_0ulp": true,
+      "base_med": 59.6,
+      "new_med": 155.5,
+      "speedup_x": 2.61,
+      "delta_pct": 160.91,
+      "wins": "5/5",
+      "base_all": [59.7, 59.6, 59.6, 59.5, 59.6],
+      "new_all": [155.5, 155.5, 155.5, 155.4, 155.5]
+    },
+    {
+      "name": "Solo prose.ids (INT8)",
+      "kv": "int8",
+      "gen": 128,
+      "all_0ulp": true,
+      "base_med": 59.5,
+      "new_med": 163.6,
+      "speedup_x": 2.75,
+      "delta_pct": 174.96,
+      "wins": "5/5",
+      "base_all": [59.5, 59.5, 59.5, 59.6, 59.6],
+      "new_all": [163.6, 163.6, 163.6, 163.6, 163.7]
+    },
+    {
+      "name": "DFlash2 struct.ids (INT8)",
+      "kv": "int8",
+      "gen": 128,
+      "all_0ulp": true,
+      "base_med": 87.7,
+      "new_med": 184.9,
+      "speedup_x": 2.11,
+      "delta_pct": 110.83,
+      "wins": "5/5",
+      "base_all": [87.7, 87.5, 87.8, 87.6, 87.7],
+      "new_all": [184.8, 184.9, 185.0, 185.0, 184.8]
+    },
+    {
+      "name": "DFlash2 conv.ids (INT8)",
+      "kv": "int8",
+      "gen": 128,
+      "all_0ulp": true,
+      "base_med": 36.2,
+      "new_med": 110.3,
+      "speedup_x": 3.05,
+      "delta_pct": 204.7,
+      "wins": "5/5",
+      "base_all": [36.3, 36.2, 36.2, 36.2, 36.2],
+      "new_all": [110.2, 110.3, 110.3, 110.3, 110.2]
+    },
+    {
+      "name": "DFlash2 prose.ids (INT8)",
+      "kv": "int8",
+      "gen": 128,
+      "all_0ulp": true,
+      "base_med": 35.1,
+      "new_med": 131.1,
+      "speedup_x": 3.74,
+      "delta_pct": 273.5,
+      "wins": "5/5",
+      "base_all": [35.2, 35.1, 35.1, 35.1, 35.1],
+      "new_all": [131.1, 131.1, 131.1, 131.1, 131.1]
+    }
+  ]
+}

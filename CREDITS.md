@@ -598,6 +598,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Pairing formal proofs with a deterministic extractor/auditor and mutation-killing self-test suite (100% rejection of missing barriers, `+16 B` SMEM overflow, stage buffer overlap, and unaligned `bar.sync` counts).
 - **Clean-room implementation:** Implemented independently for LeanSonic in `spec/LeanSonic/Proofs/PtxKernelSafety.lean`, `tools/audit_ptx_lean.py`, and `crates/leansonic-core/tests/ptx_lean_gate.rs`; zero external code copied.
 
+## 16 GB Blackwell (`RTX 5070 Ti 16 GB`) INT8 Dense / `lm_head` + FP8 HC, Bevy Per-Expert Cache & `DFlash 2` Residency (`v2.23.0+`, Issue `#703`)
+
+- **Project:** `jesdga95/basalt#2182` (`MIT License`)
+- **Ideas we learned from:**
+  - Unifying 16 GB-tier Dense projections and `lm_head` onto `INT8` Tensor Core (`PresetA` `Q8_128` + `Q8` `lm_head`, `-509 MiB` VRAM) with `FP8` Hyper-Connection on `<= 20 GiB` GPUs;
+  - Combining per-expert VRAM caching (`BevyExpertCache` extended to `C = 1` Solo & `DFlash 2` verify) with `16 GB` `DFlash 2` drafter residency.
+- **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/qwen4_gpu/{weights.rs,bevy_scheduler.rs,decode.rs}`, `crates/leansonic-core/src/qwen4_mtp.rs`, and `spec/LeanSonic/Proofs/VramAdmission.lean` (`per_expert_residency_injective_703`, `per_expert_vram_budget_conserved_703`, `rtx5070ti_16gb_dflash2_admission_703`); zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

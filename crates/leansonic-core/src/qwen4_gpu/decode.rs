@@ -379,7 +379,26 @@ impl Qwen4GpuEngine {
                     down_sc,
                     down_sc2,
                 } => {
-                    if self.use_mxf4_moe_decode {
+                    let used_bevy = !gate_up.is_vram()
+                        && self.run_spilled_nvfp4_moe_bevy(
+                            l,
+                            self.d_x.ptr,
+                            self.d_top8_ids.ptr,
+                            self.d_top8_w.ptr,
+                            self.d_solo_exp_offsets.ptr,
+                            self.d_solo_exp_tok.ptr,
+                            self.d_solo_exp_slot.ptr,
+                            self.d_moe_mid.ptr,
+                            self.d_qkv.ptr,
+                            self.d_solo_moe_down_out.ptr,
+                            self.d_sh_out.ptr,
+                            self.d_sh_gate.ptr,
+                            self.d_branch.ptr,
+                            1,
+                        )?;
+                    if used_bevy {
+                        // Handled via Bevy Per-Expert VRAM cache + bulk PCIe 5.0 H2D DMA (`#703`, `0-ULP`).
+                    } else if self.use_mxf4_moe_decode {
                         self.run_nvfp4_moe_mxf4_n8(
                             gate_up.dev_ptr(),
                             gate_up_sc.dev_ptr(),
@@ -770,7 +789,9 @@ impl Qwen4GpuEngine {
             self.decode_graph_logits = [None, None];
             self.decode_graph_nologits = [None, None];
         }
-        let use_graph = self.active_slot == 0 && !self.graph_capture_failed;
+        let use_graph = self.active_slot == 0
+            && !self.graph_capture_failed
+            && !(self.spilled_layers > 0 && self.bevy_enabled);
         let par = self.ssm_parity as usize;
         let need_capture = use_graph
             && if compute_logits {

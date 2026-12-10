@@ -5015,7 +5015,26 @@ impl Qwen4GpuEngine {
                     down_sc,
                     down_sc2,
                 } => {
-                    if self.use_mxf4_moe_decode {
+                    let used_bevy = !gate_up.is_vram()
+                        && self.run_spilled_nvfp4_moe_bevy(
+                            l,
+                            pf_x,
+                            pf_top8_ids,
+                            pf_top8_w,
+                            pf_exp_offsets,
+                            pf_exp_tok_idx,
+                            pf_exp_slot_idx,
+                            pf_moe_mid,
+                            pf_qkv,
+                            pf_moe_down_out,
+                            pf_sh_out,
+                            pf_sh_gate,
+                            pf_branch,
+                            b,
+                        )?;
+                    if used_bevy {
+                        // Handled via Bevy Per-Expert VRAM cache + bulk PCIe 5.0 H2D DMA (`#703`, `0-ULP`).
+                    } else if self.use_mxf4_moe_decode {
                         self.run_nvfp4_moe_mxf4_n8(
                             gate_up.dev_ptr(),
                             gate_up_sc.dev_ptr(),
