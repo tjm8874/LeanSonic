@@ -474,6 +474,11 @@ impl Qwen4GpuEngine {
             (vsnap.qsa_idx_k_snap.ptr, vsnap.qsa_idx_q_b.ptr)
         };
         let any_sparse = slots.iter().any(|&sl| self.slot_pos(sl) + m_per > 2048);
+        if let Some(df2) = &mut self.dflash2 {
+            if c >= 2 && m_per == crate::qwen4_dflash2::Q4_DF2_BLOCK {
+                df2.ensure_batch_scratch()?;
+            }
+        }
 
         // 2. Bucketed CUDA Graph Replay or Capture for `(c, m_per, any_sparse)` (`B = C * M <= 256`)
         let bucket_key = (c, m_per, any_sparse);
@@ -610,10 +615,14 @@ impl Qwen4GpuEngine {
                 let max_tile_slots = (b * Q4_TOP_K).min(Q4_EXP) as u32;
                 let mut gi = 0usize;
                 let mut qi = 0usize;
+                let mut df2_aux_forked = false;
                 for l in 0..Q4_LAYERS {
                     run_hc_b(&self.layers[l].attn_hc, l > 0)?;
                     if let Some(df2) = &self.dflash2 {
                         df2.maybe_record_layer_tap(l, false, pf_hc, pf_hc_norm, pf_x, 0, b)?;
+                        if df2.maybe_fork_aux_batch(l, false, c, m_per)? {
+                            df2_aux_forked = true;
+                        }
                     }
 
                     // Layer 1 PLE (read-only verify; saves ring entries into pf_ple_key for commit)
@@ -1190,6 +1199,9 @@ impl Qwen4GpuEngine {
                     run_hc_b(&self.layers[l].mlp_hc, true)?;
                     if let Some(df2) = &self.dflash2 {
                         df2.maybe_record_layer_tap(l, true, pf_hc, pf_hc_norm, pf_x, 0, b)?;
+                        if df2.maybe_fork_aux_batch(l, true, c, m_per)? {
+                            df2_aux_forked = true;
+                        }
                     }
                     let layer = &self.layers[l];
                     self.gemv_small_pair_b8(
@@ -1520,6 +1532,11 @@ impl Qwen4GpuEngine {
                         self.launch(self.fns.argmax_vocab, 1, sub as u32, 256, &mut a)?;
                     }
                 }
+                if df2_aux_forked {
+                    if let Some(df2) = &self.dflash2 {
+                        df2.join_aux_stream()?;
+                    }
+                }
                 Ok(())
             };
             if can_cap {
@@ -1541,6 +1558,11 @@ impl Qwen4GpuEngine {
                 }
             } else {
                 run_body()?;
+            }
+        }
+        if let Some(df2) = &mut self.dflash2 {
+            if df2.aux_overlap_batch_eligible(c, m_per) {
+                df2.mark_aux_precomputed_batch(c);
             }
         }
 

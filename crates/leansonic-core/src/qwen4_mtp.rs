@@ -3538,6 +3538,11 @@ impl Qwen4GpuEngine {
         } else {
             self.record_verify_forward(b)?;
         }
+        if let Some(df2) = &mut self.dflash2 {
+            if df2.aux_overlap_c1_eligible(b) {
+                df2.mark_aux_precomputed_c1(b);
+            }
+        }
 
         self.ctx.sync_compute()?;
         let (emitted, acc, win_m, last_row) = if self.sampling_temp > 0.0
@@ -4170,11 +4175,15 @@ impl Qwen4GpuEngine {
         let max_tile_slots = (b * Q4_TOP_K).min(Q4_EXP) as u32;
         let mut gi = 0usize;
         let mut qi = 0usize;
+        let mut df2_aux_forked = false;
 
         for l in 0..Q4_LAYERS {
             run_hc_b(&self.layers[l].attn_hc, l > 0)?;
             if let Some(df2) = &self.dflash2 {
                 df2.maybe_record_layer_tap(l, false, pf_hc, pf_hc_norm, pf_x, 0, b)?;
+                if df2.maybe_fork_aux_c1(l, false, b)? {
+                    df2_aux_forked = true;
+                }
             }
 
             if let Some(ple) = &self.layers[l].ple {
@@ -4740,6 +4749,9 @@ impl Qwen4GpuEngine {
             run_hc_b(&self.layers[l].mlp_hc, true)?;
             if let Some(df2) = &self.dflash2 {
                 df2.maybe_record_layer_tap(l, true, pf_hc, pf_hc_norm, pf_x, 0, b)?;
+                if df2.maybe_fork_aux_c1(l, true, b)? {
+                    df2_aux_forked = true;
+                }
             }
             let layer = &self.layers[l];
             self.gemv_small_pair_b8(
@@ -5420,8 +5432,17 @@ impl Qwen4GpuEngine {
 
         // Final HC + Certified `NVFP4` Proxy / Weight-Sharing LM Head + Argmax / Sampling -> Mapped Pinned Host (`0` DtoH!)
         run_hc_b(&self.final_hc, true)?;
+        let finish_aux = || -> Result<(), String> {
+            if df2_aux_forked {
+                if let Some(df2) = &self.dflash2 {
+                    df2.join_aux_stream()?;
+                }
+            }
+            Ok(())
+        };
         if !self.allow_bitset_active && self.sampling_temp > 0.0 {
-            return self.enqueue_sample_rows(pf_x, logits_b, pf_tok_ids + 4, b, false);
+            self.enqueue_sample_rows(pf_x, logits_b, pf_tok_ids + 4, b, false)?;
+            return finish_aux();
         }
         if !self.allow_bitset_active {
             if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
@@ -5430,7 +5451,7 @@ impl Qwen4GpuEngine {
                 } else {
                     -1
                 };
-                return ch.enqueue_greedy(
+                ch.enqueue_greedy(
                     &self.ctx,
                     self.ctx.compute_stream,
                     w_buf.ptr,
@@ -5438,7 +5459,8 @@ impl Qwen4GpuEngine {
                     b,
                     argmax_b,
                     forbid_id,
-                );
+                )?;
+                return finish_aux();
             }
         }
         self.gemv_dense_b8(
@@ -5457,7 +5479,8 @@ impl Qwen4GpuEngine {
             (&mut lg as *mut CUdeviceptr).cast(),
             (&mut out as *mut CUdeviceptr).cast(),
         ];
-        self.launch(self.fns.argmax_vocab, 1, b as u32, 256, &mut a)
+        self.launch(self.fns.argmax_vocab, 1, b as u32, 256, &mut a)?;
+        finish_aux()
     }
 
     /// Hybrid `Qwen4DFlash2Drafter` (with `CurveK` `#496` / `AdaptiveProseGate` `#495`) +

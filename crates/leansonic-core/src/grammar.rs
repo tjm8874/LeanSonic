@@ -633,6 +633,44 @@ impl GrammarState {
         st
     }
 
+    /// Build initial grammar state for an XML tool call whose parameters preserve their exact
+    /// declared JSON schema types (`integer`, `number`, `boolean`, `array`, `object`, `string`)
+    /// instead of squashing non-string values into quoted strings (Issue `#707` Track 2.3):
+    /// ```text
+    /// <tool_call>
+    /// <function=tool_name>
+    /// <parameter=k1>
+    /// <typed JSON value matching schema_1>
+    /// </parameter>
+    /// </function>
+    /// </tool_call>
+    /// ```
+    pub fn from_xml_tool_schema(tool_name: &str, properties: Vec<(String, JsonSchema)>) -> Self {
+        let mut stack = Vec::with_capacity(properties.len() * 3 + 2);
+        stack.push(Frame::Literal {
+            bytes: b"</function>\n</tool_call>".to_vec(),
+            pos: 0,
+        });
+        for (name, schema) in properties.into_iter().rev() {
+            stack.push(Frame::Literal {
+                bytes: b"\n</parameter>\n".to_vec(),
+                pos: 0,
+            });
+            stack.push(Frame::Schema(schema));
+            stack.push(Frame::Literal {
+                bytes: format!("<parameter={name}>\n").into_bytes(),
+                pos: 0,
+            });
+        }
+        stack.push(Frame::Literal {
+            bytes: format!("<tool_call>\n<function={tool_name}>\n").into_bytes(),
+            pos: 0,
+        });
+        let mut st = Self { stack };
+        st.normalize();
+        st
+    }
+
     /// Build initial grammar state for multiple tools sharing a common prefix
     /// (e.g., `tools = [("get_weather", schema1), ("get_time", schema2)]` with prefix `"{\"tool\": \""`).
     /// Common prefix across all tool names is automatically extracted by Jump-Forward!
@@ -1766,5 +1804,59 @@ mod tests {
         // Explicit `"additionalProperties": false` rejects extra properties even without `strict`
         assert!(accepts(explicit_closed_rf, exact));
         assert!(!accepts(explicit_closed_rf, with_extra));
+    }
+
+    #[test]
+    fn xml_tool_call_preserves_declared_parameter_types_707() {
+        let props = vec![
+            ("limit".to_string(), JsonSchema::Integer),
+            ("enabled".to_string(), JsonSchema::Boolean),
+            ("ratio".to_string(), JsonSchema::Number),
+            (
+                "tags".to_string(),
+                JsonSchema::Array {
+                    items: Box::new(JsonSchema::Integer),
+                },
+            ),
+            ("query".to_string(), JsonSchema::String),
+        ];
+        let accepts_xml = |payload: &str| -> bool {
+            let mut st = GrammarState::from_xml_tool_schema("search_docs", props.clone());
+            for b in payload.bytes() {
+                let Some(nxt) = st.advance_byte(b) else {
+                    return false;
+                };
+                st = nxt;
+            }
+            st.is_accepting()
+        };
+
+        let valid_typed = "<tool_call>\n<function=search_docs>\n\
+<parameter=limit>\n42\n</parameter>\n\
+<parameter=enabled>\ntrue\n</parameter>\n\
+<parameter=ratio>\n3.14\n</parameter>\n\
+<parameter=tags>\n[1, 2, 3]\n</parameter>\n\
+<parameter=query>\n\"blackwell\"\n</parameter>\n\
+</function>\n</tool_call>";
+        assert!(accepts_xml(valid_typed));
+
+        // Declared `integer` must NOT be squashed into a quoted string `"42"`.
+        let squashed_int =
+            valid_typed.replace("<parameter=limit>\n42\n", "<parameter=limit>\n\"42\"\n");
+        assert!(!accepts_xml(&squashed_int));
+
+        // Declared `boolean` must NOT be squashed into `"true"`.
+        let squashed_bool = valid_typed.replace(
+            "<parameter=enabled>\ntrue\n",
+            "<parameter=enabled>\n\"true\"\n",
+        );
+        assert!(!accepts_xml(&squashed_bool));
+
+        // Declared `array<integer>` must NOT be squashed into `"[1, 2, 3]"`.
+        let squashed_arr = valid_typed.replace(
+            "<parameter=tags>\n[1, 2, 3]\n",
+            "<parameter=tags>\n\"[1, 2, 3]\"\n",
+        );
+        assert!(!accepts_xml(&squashed_arr));
     }
 }

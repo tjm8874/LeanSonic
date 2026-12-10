@@ -606,6 +606,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Combining per-expert VRAM caching (`BevyExpertCache` extended to `C = 1` Solo & `DFlash 2` verify) with `16 GB` `DFlash 2` drafter residency.
 - **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/qwen4_gpu/{weights.rs,bevy_scheduler.rs,decode.rs}`, `crates/leansonic-core/src/qwen4_mtp.rs`, and `spec/LeanSonic/Proofs/VramAdmission.lean` (`per_expert_residency_injective_703`, `per_expert_vram_budget_conserved_703`, `rtx5070ti_16gb_dflash2_admission_703`); zero external code copied.
 
+### DFlash 2 Tail-Tap Aux Overlap, Pre-Capture Warmup, `sm_121a` Unified Memory Single-Pool Budget, & XML Tool Type Preservation (`#707`)
+
+- **Projects:** `Lesilva/quasar` `v0.20.0` (`Apache-2.0`, `e0d34814`) and `jesdga95/basalt` (`MIT License`, `d670e483` / `8de238b5` / `aa9651e3`)
+- **Ideas we learned from:**
+  - Overlapping DFlash 2 tap quantization / `fc` / `hidden_norm` / `wqkv` projection on an auxiliary CUDA stream triggered right after the tail tap layer (`tap_idx == 4`) so it runs concurrently with trailing target layers + `lm_head` (including inside CUDA Graph capture), leaving only `qk_prep` on the critical path;
+  - Warming up DFlash 2 kernels eagerly before first CUDA Graph capture to prevent PTX JIT / lazy initialization inside capture;
+  - Avoiding double-deduction of `vram_reserve` and `host_ram_reserve` on `sm_121a` (GB10) Unified Memory single-pool topologies;
+  - Preserving declared parameter types (`integer` / `number` / `boolean` / `array`) in XML tool-call grammar constraints without squashing them into quoted strings.
+- **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/{qwen4_dflash2.rs,qwen4_mtp.rs,vram_admission.rs,qwen38_mixed.rs,grammar.rs}`, `crates/leansonic-core/src/qwen4_gpu/multiseq_verify.rs`, `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean` (`dflash2_aux_overlap_event_order_race_free_707`), and `spec/LeanSonic/Proofs/CrossSkuPortability.lean` (`unified_single_pool_no_double_deduction_707`); zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

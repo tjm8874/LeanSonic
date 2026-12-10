@@ -11,6 +11,7 @@
 //!   any CUDA OOM (`grow_kv_trace_preserves_budget`).
 //! - `VramBudgetLedger`: runtime checked byte ledger preventing silent unbudgeted allocations.
 
+use crate::generated_sku_portability::MemoryTopology;
 use crate::generated_spec::{
     VRAM_ADMISSION_DEFAULT_RESERVE_MIB, VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB,
 };
@@ -20,6 +21,78 @@ pub const FLIST_Q38_VRAM_RESERVE_BYTES: usize = VRAM_ADMISSION_FLIST_Q38_RESERVE
 
 /// Canonical baseline driver/allocator safety reserve in bytes (`512 MiB`, Lean-verified).
 pub const DEFAULT_VRAM_RESERVE_BYTES: usize = VRAM_ADMISSION_DEFAULT_RESERVE_MIB * 1024 * 1024;
+
+/// Issue `#707` Track 2.2: Single-pool reserve budget for Unified Memory (`sm_121a` GB10,
+/// `CU_DEVICE_ATTRIBUTE_INTEGRATED == 1`) vs separate-pool reserves for discrete GPUs (`sm_120a`).
+/// Mirrors `CrossSkuPortability.unifiedSinglePoolReserve` and `effectiveMemoryBudget`:
+/// - On `MemoryTopology::UnifiedMemory`, VRAM and Host RAM share one physical pool, so only
+///   `max(vram_reserve_bytes, host_ram_reserve_bytes)` is deducted once (never double-deducted).
+/// - On `MemoryTopology::DiscreteVram`, each physically separate pool deducts its own reserve.
+#[inline]
+pub const fn effective_memory_budget(
+    free_vram_bytes: usize,
+    free_host_ram_bytes: usize,
+    vram_reserve_bytes: usize,
+    host_ram_reserve_bytes: usize,
+    topology: MemoryTopology,
+) -> (usize, usize) {
+    match topology {
+        MemoryTopology::DiscreteVram => (
+            free_vram_bytes.saturating_sub(vram_reserve_bytes),
+            free_host_ram_bytes.saturating_sub(host_ram_reserve_bytes),
+        ),
+        MemoryTopology::UnifiedMemory => {
+            let shared_pool = if free_vram_bytes <= free_host_ram_bytes {
+                free_vram_bytes
+            } else {
+                free_host_ram_bytes
+            };
+            let single_reserve = if vram_reserve_bytes >= host_ram_reserve_bytes {
+                vram_reserve_bytes
+            } else {
+                host_ram_reserve_bytes
+            };
+            let avail = shared_pool.saturating_sub(single_reserve);
+            (avail, avail)
+        }
+    }
+}
+
+/// Issue `#707` Track 2.2: Checks whether `(vram_needed, host_needed)` fits without double-deducting
+/// `vram_reserve` and `host_reserve` on `sm_121a` (GB10) Unified Memory.
+#[inline]
+pub const fn memory_plan_fits(
+    free_vram_bytes: usize,
+    free_host_ram_bytes: usize,
+    vram_needed: usize,
+    host_needed: usize,
+    vram_reserve_bytes: usize,
+    host_ram_reserve_bytes: usize,
+    topology: MemoryTopology,
+) -> bool {
+    match topology {
+        MemoryTopology::DiscreteVram => {
+            free_vram_bytes > vram_needed.saturating_add(vram_reserve_bytes)
+                && free_host_ram_bytes > host_needed.saturating_add(host_ram_reserve_bytes)
+        }
+        MemoryTopology::UnifiedMemory => {
+            let shared_pool = if free_vram_bytes <= free_host_ram_bytes {
+                free_vram_bytes
+            } else {
+                free_host_ram_bytes
+            };
+            let single_reserve = if vram_reserve_bytes >= host_ram_reserve_bytes {
+                vram_reserve_bytes
+            } else {
+                host_ram_reserve_bytes
+            };
+            shared_pool
+                > vram_needed
+                    .saturating_add(host_needed)
+                    .saturating_add(single_reserve)
+        }
+    }
+}
 
 /// KV cache storage mode for admission budgeting (mirrors `VramAdmission.KvMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,5 +594,51 @@ mod tests {
         ledger.release(2 * GIB);
         ledger.try_reserve("dense_kv_chunk", 5 * GIB).unwrap();
         assert_eq!(ledger.remaining_bytes(), GIB);
+    }
+
+    #[test]
+    fn sm121a_unified_memory_does_not_double_deduct_vram_and_ram_reserves_707() {
+        let pool_128g = 120 * GIB;
+        let vram_res = 4 * GIB;
+        let ram_res = 16 * GIB;
+        // On Unified Memory (`sm_121a` GB10), deducting both `4 GiB` and `16 GiB` separately
+        // would falsely shrink the pool to `100 GiB`; single-pool reserve deducts only `max(4,16)=16 GiB` (`104 GiB`).
+        let (u_vram, u_ram) = effective_memory_budget(
+            pool_128g,
+            pool_128g,
+            vram_res,
+            ram_res,
+            MemoryTopology::UnifiedMemory,
+        );
+        assert_eq!(u_vram, 104 * GIB);
+        assert_eq!(u_ram, 104 * GIB);
+        assert!(memory_plan_fits(
+            pool_128g,
+            pool_128g,
+            70 * GIB,
+            32 * GIB,
+            vram_res,
+            ram_res,
+            MemoryTopology::UnifiedMemory,
+        ));
+        assert!(!memory_plan_fits(
+            pool_128g,
+            pool_128g,
+            70 * GIB,
+            35 * GIB,
+            vram_res,
+            ram_res,
+            MemoryTopology::UnifiedMemory,
+        ));
+        // Discrete GPU (`sm_120a`) keeps independent pool reserves.
+        let (d_vram, d_ram) = effective_memory_budget(
+            72 * GIB,
+            128 * GIB,
+            vram_res,
+            ram_res,
+            MemoryTopology::DiscreteVram,
+        );
+        assert_eq!(d_vram, 68 * GIB);
+        assert_eq!(d_ram, 112 * GIB);
     }
 }

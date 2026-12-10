@@ -433,4 +433,28 @@ theorem arch_dispatch_covers_sm120a_and_sm121a :
     cases arch <;> decide
   · decide
 
+/-- Issue `#707` Track 2.2: Single-pool reserve for Unified Memory (`sm_121a` GB10).
+    Deducts `max(vramReserve, ramReserve)` once instead of double-deducting `vramReserve + ramReserve`. -/
+def unifiedSinglePoolReserve (vramReserve ramReserve : Nat) : Nat :=
+  Nat.max vramReserve ramReserve
+
+/-- **Theorem (`unified_single_pool_no_double_deduction_707`, Issue #707)**:
+    On `sm_121a` (GB10) Unified Memory, the single-pool reserve `max(vramReserve, ramReserve)`:
+    1. Respects BOTH the VRAM floor and the Host RAM floor (`vramReserve ≤ R ∧ ramReserve ≤ R`);
+    2. Never double-deducts (`R ≤ vramReserve + ramReserve`);
+    3. Strictly avoids wasting memory whenever both reserves are positive (`R < vramReserve + ramReserve`). -/
+theorem unified_single_pool_no_double_deduction_707 (vramReserve ramReserve : Nat) :
+    vramReserve ≤ unifiedSinglePoolReserve vramReserve ramReserve ∧
+    ramReserve ≤ unifiedSinglePoolReserve vramReserve ramReserve ∧
+    unifiedSinglePoolReserve vramReserve ramReserve ≤ vramReserve + ramReserve ∧
+    (0 < vramReserve → 0 < ramReserve →
+      unifiedSinglePoolReserve vramReserve ramReserve < vramReserve + ramReserve) := by
+  unfold unifiedSinglePoolReserve
+  refine ⟨Nat.le_max_left _ _, Nat.le_max_right _ _, ?_, ?_⟩
+  · simp only [Nat.max_def]
+    split <;> omega
+  · intro hv hr
+    simp only [Nat.max_def]
+    split <;> omega
+
 end LeanSonic.Proofs.CrossSkuPortability

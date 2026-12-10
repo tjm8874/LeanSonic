@@ -24,8 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::cuda_ffi::{
-    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
-    CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf,
+    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUevent, CUfunction, CUmodule, CUstream,
+    CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf, CU_EVENT_DISABLE_TIMING,
+    CU_STREAM_NON_BLOCKING,
 };
 use crate::cuda_ffi::{launch_pdl_3d, repack_bf16_to_planar_q8_64, PlanarQ8Gpu};
 use crate::qwen4_gpu::cert_head::Q4CertHeadGpu;
@@ -477,6 +478,8 @@ struct Q4Df2BatchScratch {
     h_commit_metas: PinnedHostBuf,
     graphs: std::collections::HashMap<(usize, usize), CapturedGraphExec>,
     commit_graphs: std::collections::HashMap<usize, CapturedGraphExec>,
+    commit_warmed: bool,
+    draft_warmed: bool,
 }
 
 unsafe impl Send for Q4Df2BatchScratch {}
@@ -512,6 +515,8 @@ impl Q4Df2BatchScratch {
             h_commit_metas: PinnedHostBuf::alloc_zeroed(ctx, max_c * 4 * 4)?,
             graphs: std::collections::HashMap::new(),
             commit_graphs: std::collections::HashMap::new(),
+            commit_warmed: false,
+            draft_warmed: false,
         })
     }
 }
@@ -565,6 +570,30 @@ pub struct Qwen4DFlash2Drafter {
     draft_graph_key: Vec<[u32; Q4_DF2_BLOCK]>,
     commit_graphs: Vec<[Option<CapturedGraphExec>; Q4_DF2_BLOCK + 1]>,
     graph_failed: bool,
+    /// Issue `#707` Track 1: Non-blocking auxiliary stream & fork/join events for DFlash 2
+    /// Tail-Tap Aux Overlap (`tap_quant -> fc -> hidden_norm -> wqkv` overlapped with target
+    /// layers `36..39 + lm_head`, `100% 0-ULP`).
+    aux_stream: CUstream,
+    ev_tap_ready: CUevent,
+    ev_aux_done: CUevent,
+    aux_overlap_enabled: bool,
+    aux_precomputed_rows: usize,
+    aux_precomputed_batch_c: usize,
+    /// Issue `#707` Track 2.1: Eager pre-capture kernel warmup completed before first graph capture.
+    commit_warmed: bool,
+}
+
+impl Drop for Qwen4DFlash2Drafter {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ev_tap_ready.is_null() {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_tap_ready);
+            }
+            if !self.ev_aux_done.is_null() {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_aux_done);
+            }
+        }
+    }
 }
 
 macro_rules! args {
@@ -810,7 +839,7 @@ impl Qwen4DFlash2Drafter {
             (None, None)
         };
 
-        Ok(Self {
+        let mut drafter = Self {
             ctx: Arc::clone(ctx),
             fns,
             pdl: ctx.api.cuLaunchKernelEx.is_some(),
@@ -873,7 +902,61 @@ impl Qwen4DFlash2Drafter {
                 .map(|_| core::array::from_fn(|_| None))
                 .collect(),
             graph_failed: false,
-        })
+            aux_stream: {
+                let mut s: CUstream = core::ptr::null_mut();
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuStreamCreate)(&mut s, CU_STREAM_NON_BLOCKING),
+                        "cuStreamCreate(df2_aux_stream)",
+                    )?;
+                }
+                s
+            },
+            ev_tap_ready: {
+                let mut ev: CUevent = core::ptr::null_mut();
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuEventCreate)(&mut ev, CU_EVENT_DISABLE_TIMING),
+                        "cuEventCreate(df2_tap_ready)",
+                    )?;
+                }
+                ev
+            },
+            ev_aux_done: {
+                let mut ev: CUevent = core::ptr::null_mut();
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuEventCreate)(&mut ev, CU_EVENT_DISABLE_TIMING),
+                        "cuEventCreate(df2_aux_done)",
+                    )?;
+                }
+                ev
+            },
+            aux_overlap_enabled: std::env::var("LEANSONIC_DF2_AUX_OVERLAP")
+                .map(|v| v != "0")
+                .unwrap_or(true),
+            aux_precomputed_rows: 0,
+            aux_precomputed_batch_c: 0,
+            commit_warmed: false,
+        };
+        // Issue `#707` Track 2.1: Eagerly warm up DFlash 2 commit kernels before any CUDA Graph
+        // capture so PTX JIT / lazy driver context init never fires inside capture.
+        drafter.warmup_before_graph_capture()?;
+        Ok(drafter)
+    }
+
+    /// Issue `#707` Track 2.1: Eagerly launches the core DFlash 2 tap-quant / FC / norm / QKV /
+    /// KV-commit kernels once outside CUDA Graph capture and resets drafter state (`0-ULP`).
+    pub fn warmup_before_graph_capture(&mut self) -> Result<(), String> {
+        if self.commit_warmed {
+            return Ok(());
+        }
+        let stream = self.ctx.compute_stream;
+        self.enqueue_commit_chunk(stream, 0, 0, 1, 0)?;
+        self.ctx.sync_compute()?;
+        self.reset();
+        self.commit_warmed = true;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1207,6 +1290,8 @@ impl Qwen4DFlash2Drafter {
     pub fn reset(&mut self) {
         self.ctx_end = 0;
         self.lo = 0;
+        self.aux_precomputed_rows = 0;
+        self.aux_precomputed_batch_c = 0;
         self.gate.reset();
         self.curvek.reset();
         self.seq_state.fill((0, 0));
@@ -1235,6 +1320,7 @@ impl Qwen4DFlash2Drafter {
     pub fn reset_cur_seq(&mut self) {
         self.ctx_end = 0;
         self.lo = 0;
+        self.aux_precomputed_rows = 0;
         self.gate.reset();
         self.seq_state[self.cur] = (0, 0);
         if self.cur < self.curvek.slots.len() {
@@ -1248,6 +1334,9 @@ impl Qwen4DFlash2Drafter {
                 "Qwen4 DFlash2 sequence {seq} >= {}",
                 self.seq_state.len()
             ));
+        }
+        if seq != self.cur {
+            self.aux_precomputed_rows = 0;
         }
         self.seq_state[self.cur] = (self.ctx_end, self.lo);
         (self.ctx_end, self.lo) = self.seq_state[seq];
@@ -1404,6 +1493,7 @@ impl Qwen4DFlash2Drafter {
         };
         self.ctx_end = target_pos;
         self.lo = new_lo;
+        self.aux_precomputed_rows = 0;
         self.gate.reset();
         if self.cur < self.seq_state.len() {
             self.seq_state[self.cur] = (self.ctx_end, self.lo);
@@ -1559,6 +1649,247 @@ impl Qwen4DFlash2Drafter {
         )
     }
 
+    #[inline]
+    pub fn is_tail_tap_site(&self, l: usize, is_mlp_hc: bool) -> bool {
+        let site = self.tap_mode.div_euclid(10);
+        matches!(
+            (site, is_mlp_hc, l),
+            (0, false, 36) | (1, false, 35) | (2, true, 35) | (3, true, 36)
+        )
+    }
+
+    #[inline]
+    pub fn aux_overlap_c1_eligible(&self, b: usize) -> bool {
+        self.aux_overlap_enabled && b > 0 && b <= Q4_DF2_BLOCK
+    }
+
+    #[inline]
+    pub fn aux_overlap_batch_eligible(&self, c: usize, m_per: usize) -> bool {
+        self.aux_overlap_enabled
+            && c >= 2
+            && m_per == Q4_DF2_BLOCK
+            && matches!(self.fc, Df2Weight::Q8(_, _))
+            && self.batch_scr.is_some()
+    }
+
+    pub fn ensure_batch_scratch(&mut self) -> Result<(), String> {
+        if self.batch_scr.is_none() {
+            self.batch_scr = Some(Q4Df2BatchScratch::alloc(&self.ctx)?);
+        }
+        Ok(())
+    }
+
+    /// Issue `#707` Track 1 (`C = 1` Tail-Tap Aux Overlap): Right after the 5th tap (`tap_idx == 4`)
+    /// completes on `compute_stream`, forks `tap_quant -> fc -> hidden_norm -> wqkv` onto
+    /// `self.aux_stream` so it overlaps target layers `36..39 + lm_head` (including inside CUDA Graph
+    /// capture!). Caller MUST pair any `Ok(true)` with `join_aux_stream()` before exiting verify.
+    pub fn maybe_fork_aux_c1(&self, l: usize, is_mlp_hc: bool, b: usize) -> Result<bool, String> {
+        if !self.aux_overlap_c1_eligible(b) || !self.is_tail_tap_site(l, is_mlp_hc) {
+            return Ok(false);
+        }
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_tap_ready, self.ctx.compute_stream),
+                "cuEventRecord(df2_tap_ready_c1)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(self.aux_stream, self.ev_tap_ready, 0),
+                "cuStreamWaitEvent(df2_aux_wait_tap_c1)",
+            )?;
+        }
+        let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
+        let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV;
+        {
+            let (mut pt, mut ts, mut r0_i32, mut pq, mut ps) = (
+                self.taps_buf.ptr,
+                (self.tap_cap * Q4_DF2_D) as i64,
+                0i32,
+                self.scr.xq.ptr,
+                self.scr.xs.ptr,
+            );
+            let mut a = args![pt, ts, r0_i32, pq, ps];
+            let grid = ((Q4_DF2_TAPS * Q4_DF2_D / 512) as u32, b as u32, 1);
+            self.launch(self.aux_stream, self.fns.tap_quant, grid, 256, &mut a)?;
+        }
+        self.gemm_sk_w(self.aux_stream, &self.fc, SK_FC, self.scr.skp.ptr)?;
+        self.rmsnorm_quant(
+            self.aux_stream,
+            self.scr.skp.ptr,
+            SK_FC,
+            Q4_DF2_BLOCK * Q4_DF2_D,
+            &self.hidden_norm,
+            b,
+            0,
+        )?;
+        self.gemm_sk_rows(
+            self.aux_stream,
+            wqkv,
+            kv_rows,
+            SK_QKV,
+            self.scr.skp.ptr,
+            (2 * Q4_DF2_KV, Q4_DF2_QKV, Q4_DF2_Q),
+        )?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_aux_done, self.aux_stream),
+                "cuEventRecord(df2_aux_done_c1)",
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Issue `#707` Track 1 (`C = 2..=32` Batch Tail-Tap Aux Overlap): Overlaps batched
+    /// `tap_quant -> fc_batch -> hidden_norm -> wqkv_batch` on `self.aux_stream` with target
+    /// layers `36..39 + lm_head` (including inside `multiseq_verify` CUDA Graph capture!).
+    pub fn maybe_fork_aux_batch(
+        &self,
+        l: usize,
+        is_mlp_hc: bool,
+        c: usize,
+        m_per: usize,
+    ) -> Result<bool, String> {
+        if !self.aux_overlap_batch_eligible(c, m_per) || !self.is_tail_tap_site(l, is_mlp_hc) {
+            return Ok(false);
+        }
+        let fc_view = match &self.fc {
+            Df2Weight::Q8(m, rows) => Q8View::of(m, *rows),
+            Df2Weight::Q4(_) => return Ok(false),
+        };
+        let bs = self.batch_scr.as_ref().unwrap();
+        let rows_tot = c * Q4_DF2_BLOCK;
+        let c_i32 = c as i32;
+        let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
+        let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV;
+
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_tap_ready, self.ctx.compute_stream),
+                "cuEventRecord(df2_tap_ready_batch)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(self.aux_stream, self.ev_tap_ready, 0),
+                "cuStreamWaitEvent(df2_aux_wait_tap_batch)",
+            )?;
+        }
+        {
+            let (mut pt, mut ts, mut r0_i32, mut pq, mut ps) = (
+                self.taps_buf.ptr,
+                (self.tap_cap * Q4_DF2_D) as i64,
+                0i32,
+                bs.xq.ptr,
+                bs.xs.ptr,
+            );
+            let mut a = args![pt, ts, r0_i32, pq, ps];
+            self.launch(
+                self.aux_stream,
+                self.fns.tap_quant,
+                ((Q4_DF2_TAPS * Q4_DF2_D / 512) as u32, rows_tot as u32, 1),
+                256,
+                &mut a,
+            )?;
+        }
+        {
+            let slice16 = (fc_view.cols / 16) / SK_FC;
+            let (mut pw, mut pws, mut px, mut pxs, mut pp) = (
+                fc_view.codes,
+                fc_view.scales,
+                bs.xq.ptr,
+                bs.xs.ptr,
+                bs.skp.ptr,
+            );
+            let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
+                fc_view.rows as i32,
+                fc_view.cols as i32,
+                slice16 as i32,
+                fc_view.rows as i32,
+                fc_view.rows as i32,
+                0i32,
+                c_i32,
+            );
+            let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
+            self.launch(
+                self.aux_stream,
+                self.fns.gemm_sk_batch,
+                (
+                    (fc_view.rows / 64) as u32,
+                    c.div_ceil(4) as u32,
+                    SK_FC as u32,
+                ),
+                128,
+                &mut a,
+            )?;
+        }
+        {
+            let (mut px, mut ns, mut ss, mut pw, mut pq, mut ps, mut pxn) = (
+                bs.skp.ptr,
+                SK_FC as i32,
+                (rows_tot * Q4_DF2_D) as i64,
+                self.hidden_norm.ptr,
+                bs.xq.ptr,
+                bs.xs.ptr,
+                0u64,
+            );
+            let mut a = args![px, ns, ss, pw, pq, ps, pxn];
+            self.launch(
+                self.aux_stream,
+                self.fns.rmsnorm_quant,
+                (rows_tot as u32, 1, 1),
+                256,
+                &mut a,
+            )?;
+        }
+        {
+            let slice16 = (wqkv.cols / 16) / SK_QKV;
+            let (mut pw, mut pws, mut px, mut pxs, mut pp) =
+                (wqkv.codes, wqkv.scales, bs.xq.ptr, bs.xs.ptr, bs.skp.ptr);
+            let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
+                kv_rows as i32,
+                wqkv.cols as i32,
+                slice16 as i32,
+                (2 * Q4_DF2_KV) as i32,
+                Q4_DF2_QKV as i32,
+                Q4_DF2_Q as i32,
+                c_i32,
+            );
+            let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
+            self.launch(
+                self.aux_stream,
+                self.fns.gemm_sk_batch,
+                ((kv_rows / 64) as u32, c.div_ceil(4) as u32, SK_QKV as u32),
+                128,
+                &mut a,
+            )?;
+        }
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_aux_done, self.aux_stream),
+                "cuEventRecord(df2_aux_done_batch)",
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Joins `self.aux_stream` back into `self.ctx.compute_stream` via `ev_aux_done` (safe both
+    /// eagerly and inside CUDA Graph capture).
+    pub fn join_aux_stream(&self) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, self.ev_aux_done, 0),
+                "cuStreamWaitEvent(compute_wait_df2_aux)",
+            )
+        }
+    }
+
+    #[inline]
+    pub fn mark_aux_precomputed_c1(&mut self, b: usize) {
+        self.aux_precomputed_rows = b;
+    }
+
+    #[inline]
+    pub fn mark_aux_precomputed_batch(&mut self, c: usize) {
+        self.aux_precomputed_batch_c = c;
+    }
+
     /// Advances `ctx_end` by `skipped` positions that fall outside the trailing `2048`-token window.
     pub fn skip_prefix_positions(&mut self, skipped: usize) {
         if skipped > 0 {
@@ -1571,11 +1902,12 @@ impl Qwen4DFlash2Drafter {
     /// `[dst_row0 .. dst_row0 + count]` before `commit_taps` (`#529`), staging through `scr.x`
     /// whenever ranges overlap so `cuMemcpyDtoDAsync_v2` is strictly overlap-free.
     pub(crate) fn compact_branch_taps(
-        &self,
+        &mut self,
         dst_row0: usize,
         src_row0: usize,
         count: usize,
     ) -> Result<(), String> {
+        self.aux_precomputed_rows = 0;
         if count == 0 || dst_row0 == src_row0 || src_row0 + count > self.tap_cap {
             return Ok(());
         }
@@ -1680,11 +2012,36 @@ impl Qwen4DFlash2Drafter {
 
     /// Commits `n_toks` captured rows starting at `row_start` in `self.taps_buf` into `self.cur`'s KV ring.
     pub fn commit_tap_range(&mut self, row_start: usize, n_toks: usize) -> Result<(), String> {
+        let precomp = self.aux_precomputed_rows;
+        self.aux_precomputed_rows = 0;
         if n_toks == 0 {
             return Ok(());
         }
         let stream = self.ctx.compute_stream;
-        if row_start == 0 && n_toks <= Q4_DF2_BLOCK && !self.graph_failed {
+        // Issue `#707` Track 1 fast path: `tap_quant -> fc -> hidden_norm -> wqkv` already
+        // completed on `aux_stream` overlapped with target layers `36..39 + lm_head` (`0-ULP`).
+        // Only the 1-kernel KV ring write (`qk_prep`) remains!
+        if row_start == 0 && n_toks <= Q4_DF2_BLOCK && precomp >= n_toks {
+            let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV;
+            self.qk_prep(
+                stream,
+                0,
+                Q4_DF2_LAYERS,
+                false,
+                kv_rows,
+                0,
+                2 * Q4_DF2_KV,
+                self.ctx_end,
+                n_toks,
+                0,
+            )?;
+            self.ctx_end += n_toks;
+            self.lo = self
+                .lo
+                .max(self.ctx_end.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK));
+            return Ok(());
+        }
+        if row_start == 0 && n_toks <= Q4_DF2_BLOCK && !self.graph_failed && self.commit_warmed {
             let meta_vals: [i32; 4] = [0, self.ctx_end as i32, 0, 0];
             let sm_ptr = self.pinned_out.dev_ptr + (self.cur * 2048 + 96) as u64;
             unsafe {
@@ -1747,6 +2104,8 @@ impl Qwen4DFlash2Drafter {
         m_per: usize,
         keeps: &[i32],
     ) -> Result<(), String> {
+        let precomp_c = self.aux_precomputed_batch_c;
+        self.aux_precomputed_batch_c = 0;
         let c = slots.len();
         if c == 0 {
             return Ok(());
@@ -1795,7 +2154,53 @@ impl Qwen4DFlash2Drafter {
             )?;
         }
 
-        let can_graph_c = !self.graph_failed;
+        // Issue `#707` Track 1 fast path: `tap_quant -> fc_batch -> hidden_norm -> wqkv_batch`
+        // already completed on `aux_stream` overlapped with target layers `36..39 + lm_head`.
+        // Launch ONLY the 1-kernel batched KV ring commit (`qk_prep_commit_batch`, `0-ULP`)!
+        if precomp_c == c && m_per == Q4_DF2_BLOCK {
+            let rows_tot = c * Q4_DF2_BLOCK;
+            let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV;
+            let layer_stride = (Q4_DF2_RING * Q4_DF2_KV) as i64;
+            let seq_stride = (Q4_DF2_LAYERS * Q4_DF2_RING * Q4_DF2_KV) as i64;
+            let (mut pkva, mut ns, mut ss, mut pkn, mut pif) = (
+                bs.skp.ptr,
+                SK_QKV as i32,
+                (rows_tot * kv_rows) as i64,
+                self.k_norm_all.ptr,
+                self.inv_freq.ptr,
+            );
+            let (mut cap, mut rls, mut rss, mut pkr, mut pvr, mut kbf, mut pcm) = (
+                Q4_DF2_RING as i32,
+                layer_stride,
+                seq_stride,
+                self.k_ring_all.ptr,
+                self.v_ring_all.ptr,
+                i32::from(self.kv_bf16),
+                bs.d_commit_metas.ptr,
+            );
+            let mut a = args![pkva, ns, ss, pkn, pif, cap, rls, rss, pkr, pvr, kbf, pcm];
+            self.launch(
+                stream,
+                self.fns.qk_prep_commit_batch,
+                ((Q4_DF2_LAYERS * 2) as u32, Q4_DF2_BLOCK as u32, c as u32),
+                128,
+                &mut a,
+            )?;
+            for (si, &sl) in slots.iter().enumerate() {
+                let kk = keeps[si] as usize;
+                let (mut ctx_end, mut lo) = self.seq_state[sl];
+                ctx_end += kk;
+                lo = lo.max(ctx_end.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK));
+                self.seq_state[sl] = (ctx_end, lo);
+            }
+            let (ce0, lo0) = self.seq_state[0];
+            self.cur = 0;
+            self.ctx_end = ce0;
+            self.lo = lo0;
+            return Ok(());
+        }
+
+        let can_graph_c = !self.graph_failed && bs.commit_warmed;
         if can_graph_c {
             if let Some(g) = bs.commit_graphs.get(&c) {
                 g.replay()?;
@@ -1957,6 +2362,7 @@ impl Qwen4DFlash2Drafter {
             }
         } else {
             run_commit_body(stream)?;
+            self.batch_scr.as_mut().unwrap().commit_warmed = true;
         }
         for (si, &sl) in slots.iter().enumerate() {
             let kk = keeps[si] as usize;
@@ -2674,7 +3080,8 @@ impl Qwen4DFlash2Drafter {
         }
 
         let is_canon_slots = slots.iter().enumerate().all(|(i, &sl)| i == sl);
-        let can_graph_b = is_canon_slots && self.mask_ready && !self.graph_failed;
+        let can_graph_b =
+            is_canon_slots && self.mask_ready && bs.draft_warmed && !self.graph_failed;
         let gkey = (c, n);
         if can_graph_b {
             if let Some(g) = bs.graphs.get(&gkey) {
@@ -3066,6 +3473,7 @@ impl Qwen4DFlash2Drafter {
             }
         } else {
             run_draft_body(stream)?;
+            self.batch_scr.as_mut().unwrap().draft_warmed = true;
         }
         self.mask_ready = true;
 
