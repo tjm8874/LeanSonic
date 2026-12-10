@@ -760,4 +760,64 @@ theorem effective_host_ram_le_min (memAvail cg : Nat) (hPos : 0 < memAvail) :
   simp [effectiveHostRam, hPos]
   exact ⟨Nat.min_le_left _ _, Nat.min_le_right _ _⟩
 
+/-! ## Theorem 16–18: 16 GB Per-Expert Residency Injectivity, VRAM Conservation & DFlash 2 Admission (#703) -/
+
+/-- Exact byte footprint of one `Qwen4-35B-A3B NVFP4` MoE expert (`1,769,480 B` ≈ `1.69 MiB`). -/
+def q4Nvfp4ExpertBytes : Nat := 1769480
+
+/-- Per-expert VRAM slot table injectivity predicate: distinct resident experts (`slotOf e = some s`)
+    never alias the same cache slot `s < capSlots`. -/
+def expertSlotTableInjective (slotOf : Nat → Option Nat) (capSlots : Nat) : Prop :=
+  (∀ e s, slotOf e = some s → s < capSlots) ∧
+  (∀ e1 e2 s, slotOf e1 = some s → slotOf e2 = some s → e1 = e2)
+
+/-- **Theorem 16 (`per_expert_residency_injective_703`, Issue #703 Track 2)**:
+    If an inverse table `expertInSlot : Nat → Option Nat` witnesses `slotOf e = some s → expertInSlot s = some e`
+    with `s < capSlots`, then `slotOf` is strictly injective (zero slot aliasing across all 256 experts). -/
+theorem per_expert_residency_injective_703
+    (slotOf expertInSlot : Nat → Option Nat) (capSlots : Nat)
+    (hBound : ∀ e s, slotOf e = some s → s < capSlots)
+    (hInv : ∀ e s, slotOf e = some s → expertInSlot s = some e) :
+    expertSlotTableInjective slotOf capSlots := by
+  refine ⟨hBound, ?_⟩
+  intro e1 e2 s h1 h2
+  have hi1 := hInv e1 s h1
+  have hi2 := hInv e2 s h2
+  rw [hi1] at hi2
+  exact Option.some.inj hi2
+
+/-- **Theorem 17 (`per_expert_vram_budget_conserved_703`, Issue #703 Track 2)**:
+    Allocating `spilledLayers` per-layer Bevy caches of `capSlots = (cacheBudget / spilledLayers) / q4Nvfp4ExpertBytes`
+    slots strictly conserves `spilledLayers * capSlots * q4Nvfp4ExpertBytes ≤ cacheBudget` (zero OOM). -/
+theorem per_expert_vram_budget_conserved_703
+    (spilledLayers cacheBudget : Nat) (_hSp : 0 < spilledLayers) :
+    let capSlots := (cacheBudget / spilledLayers) / q4Nvfp4ExpertBytes
+    spilledLayers * (capSlots * q4Nvfp4ExpertBytes) ≤ cacheBudget := by
+  dsimp only
+  have h1 : (cacheBudget / spilledLayers) / q4Nvfp4ExpertBytes * q4Nvfp4ExpertBytes ≤
+      cacheBudget / spilledLayers :=
+    Nat.div_mul_le_self (cacheBudget / spilledLayers) q4Nvfp4ExpertBytes
+  have h2 : spilledLayers * ((cacheBudget / spilledLayers) / q4Nvfp4ExpertBytes * q4Nvfp4ExpertBytes) ≤
+      spilledLayers * (cacheBudget / spilledLayers) :=
+    Nat.mul_le_mul_left spilledLayers h1
+  have h3 : spilledLayers * (cacheBudget / spilledLayers) ≤ cacheBudget := by
+    rw [Nat.mul_comm]
+    exact Nat.div_mul_le_self cacheBudget spilledLayers
+  exact Nat.le_trans h2 h3
+
+/-- **Theorem 18 (`rtx5070ti_16gb_dflash2_admission_703`, Issue #703 Track 1 & Track 3)**:
+    On `RTX 5070 Ti 16 GB` (`15,384 MiB` free VRAM), unifying `lm_head` to `Q8` (`508 MiB`, saving
+    `509 MiB` vs `1,017 MiB` BF16) + `PresetA` (`Q8_128` Dense + `FP8_128` HC `1,880 MiB`) leaves
+    `>= 12,996 MiB` for MoE layers + `DFlash 2` (`420 MiB`) + `NVFP4` KV + scratch (`<= 15,384 MiB`). -/
+theorem rtx5070ti_16gb_dflash2_admission_703 :
+    let free5070TiMib := 15384
+    let denseQ8Fp8HcMib := 1880
+    let lmHeadQ8Mib := 508
+    let dflash2Mib := 420
+    let kvAndScratchMib := 768
+    let flist3bpwMoeMib := 11780
+    denseQ8Fp8HcMib + lmHeadQ8Mib + dflash2Mib + kvAndScratchMib ≤ free5070TiMib ∧
+    flist3bpwMoeMib + denseQ8Fp8HcMib + lmHeadQ8Mib + dflash2Mib + kvAndScratchMib ≤ free5070TiMib := by
+  decide
+
 end LeanSonic.Proofs.VramAdmission

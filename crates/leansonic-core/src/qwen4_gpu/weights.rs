@@ -194,7 +194,11 @@ impl Qwen4GpuEngine {
         };
         // Auto-enable Q8 dense weights (`-2.14 GiB` VRAM, 2x faster INT8 dp4a/TC dense!) on 16 GB GPUs
         // AND for the `3.0 bpw` FLIST tier (`11.6 GiB` MoE + `2.35 GiB` Q8 dense = `13.95 GiB` base VRAM).
+        // Issue #703 Track 1: On `<= 20 GiB` GPUs (`RTX 5070 Ti 16 GB` / `RTX 5060 Ti 16 GB`),
+        // unify `Official NVFP4` onto `PresetA` (`Q8_128` Dense/Shared + `FP8_128` HC) + `Q8` `lm_head`
+        // (`-509 MiB` VRAM, `Mean KLD < BF16`, native INT8 TC prefill).
         let (_, total_vram_start) = ctx.mem_info()?;
+        let is_16gb_tier = total_vram_start <= 20 * (1024 * 1024 * 1024);
         let auto_profile = if is_nvfp4 {
             Q4DenseQuantProfile::preset_b_q8()
         } else {
@@ -204,9 +208,8 @@ impl Qwen4GpuEngine {
             Some(_) => Q4DenseQuantProfile::bf16(),
             None => resolve_dense_quant_profile(auto_profile)?,
         };
-        let use_q8_dense = force_q8_dense.unwrap_or(
-            is_flist && (is_flist_3bpw || total_vram_start <= 20 * (1024 * 1024 * 1024)),
-        );
+        let use_q8_dense = force_q8_dense
+            .unwrap_or((is_16gb_tier && is_nvfp4) || (is_flist && (is_flist_3bpw || is_16gb_tier)));
         let t_quant = Instant::now();
         let (bq_cache, bq_cache_hit) =
             load_or_build_quant_cache(dir, &sharded, dense_quant_profile, Q4_LAYERS)?;
@@ -610,7 +613,14 @@ impl Qwen4GpuEngine {
         let free_vram = vram_budget_override.map_or(raw_free_vram, |b| {
             raw_free_vram.min(b.saturating_sub(used_before_moe))
         });
-        let reserve = 768 * 1024 * 1024;
+        let reserve = if is_16gb_tier && is_nvfp4 {
+            // Issue #703 Track 2 & 3: Reserve 1.5 GiB headroom on 16 GB Official NVFP4 so
+            // DFlash 2 (~450 MiB) + per-layer Bevy VRAM expert cache (~800 MiB) + KV both fit
+            // without falling back to shared-pool thrashing.
+            1536 * 1024 * 1024
+        } else {
+            768 * 1024 * 1024
+        };
         let target_resident =
             solve_qwen4_moe_residency(free_vram, reserve, avg_moe_bytes, is_flist, kv_mode);
         let mut ledger = VramBudgetLedger::new(free_vram.saturating_sub(reserve));

@@ -299,7 +299,8 @@ impl BevyExpertCache {
             (0..layers.len()).map(|_| None).collect();
         let mut shared_stage: Option<BevyLayerCache> = None;
         let mode_desc = if per_layer_bytes >= Q4_TOP_K * Q4_NVFP4_EXPERT_BYTES {
-            let cap_slots = (per_layer_bytes / Q4_NVFP4_EXPERT_BYTES).clamp(Q4_TOP_K, 64);
+            let cap_slots =
+                (per_layer_bytes / Q4_NVFP4_EXPERT_BYTES).clamp(Q4_TOP_K, Q4_NUM_EXPERTS);
             for &li in &spilled_nvfp4_indices {
                 layer_caches[li] = Some(BevyLayerCache::alloc(ctx, cap_slots)?);
             }
@@ -353,7 +354,7 @@ impl Qwen4GpuEngine {
     /// `BevyRunaheadCache` (per-layer VRAM expert cache + ready-first wave scheduling + bulk
     /// `ctx.h2d_stream` PCIe 5.0 DMA overlap, **`100% 0-ULP` identical to 72 GB Resident**).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_spilled_nvfp4_moe_bevy(
+    pub(crate) fn run_spilled_nvfp4_moe_bevy(
         &self,
         li: usize,
         pf_x: CUdeviceptr,
@@ -370,7 +371,7 @@ impl Qwen4GpuEngine {
         pf_branch: CUdeviceptr,
         c: usize,
     ) -> Result<bool, String> {
-        if !self.bevy_enabled || c < 2 {
+        if !self.bevy_enabled || c == 0 {
             return Ok(false);
         }
         {
@@ -577,27 +578,78 @@ impl Qwen4GpuEngine {
             let off_d = (w.start * Q4_D * 4) as u64;
             let off_k = (w.start * Q4_TOP_K * 4) as u64;
             let off_s = (w.start * 4) as u64;
-            self.run_nvfp4_moe_mxf4_n8(
-                c_gu,
-                c_gusc,
-                c_gusc2,
-                c_dn,
-                c_dnsc,
-                c_dnsc2,
-                pf_x + off_d,
-                d_remapped,
-                pf_top8_w + off_k,
-                pf_exp_offsets,
-                pf_exp_tok_idx,
-                pf_exp_slot_idx,
-                pf_moe_mid,
-                pf_qkv,
-                pf_moe_down_out,
-                pf_sh_out + off_d,
-                pf_sh_gate + off_s,
-                pf_branch + off_d,
-                w.len,
-            )?;
+            if !self.use_mxf4_moe_decode && w.len <= 8 {
+                let mut gu = c_gu;
+                let mut gus = c_gusc;
+                let mut gus2 = c_gusc2;
+                let mut x = pf_x + off_d;
+                let mut ids = d_remapped;
+                let mut mid = pf_moe_mid;
+                let mut a1: [*mut c_void; 6] = [
+                    (&mut gu as *mut CUdeviceptr).cast(),
+                    (&mut gus as *mut CUdeviceptr).cast(),
+                    (&mut gus2 as *mut CUdeviceptr).cast(),
+                    (&mut x as *mut CUdeviceptr).cast(),
+                    (&mut ids as *mut CUdeviceptr).cast(),
+                    (&mut mid as *mut CUdeviceptr).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.moe_nvfp4_up_swiglu,
+                    (Q4_MOE_FF / 16) as u32,
+                    (w.len * Q4_TOP_K) as u32,
+                    256,
+                    &mut a1,
+                )?;
+                let mut dn = c_dn;
+                let mut dns = c_dnsc;
+                let mut dns2 = c_dnsc2;
+                let mut mid2 = pf_moe_mid;
+                let mut ids2 = d_remapped;
+                let mut ws = pf_top8_w + off_k;
+                let mut so = pf_sh_out + off_d;
+                let mut sg = pf_sh_gate + off_s;
+                let mut bo = pf_branch + off_d;
+                let mut a2: [*mut c_void; 9] = [
+                    (&mut dn as *mut CUdeviceptr).cast(),
+                    (&mut dns as *mut CUdeviceptr).cast(),
+                    (&mut dns2 as *mut CUdeviceptr).cast(),
+                    (&mut mid2 as *mut CUdeviceptr).cast(),
+                    (&mut ids2 as *mut CUdeviceptr).cast(),
+                    (&mut ws as *mut CUdeviceptr).cast(),
+                    (&mut so as *mut CUdeviceptr).cast(),
+                    (&mut sg as *mut CUdeviceptr).cast(),
+                    (&mut bo as *mut CUdeviceptr).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.moe_nvfp4_down_reduce,
+                    (Q4_D / 16) as u32,
+                    w.len as u32,
+                    128,
+                    &mut a2,
+                )?;
+            } else {
+                self.run_nvfp4_moe_mxf4_n8(
+                    c_gu,
+                    c_gusc,
+                    c_gusc2,
+                    c_dn,
+                    c_dnsc,
+                    c_dnsc2,
+                    pf_x + off_d,
+                    d_remapped,
+                    pf_top8_w + off_k,
+                    pf_exp_offsets,
+                    pf_exp_tok_idx,
+                    pf_exp_slot_idx,
+                    pf_moe_mid,
+                    pf_qkv,
+                    pf_moe_down_out,
+                    pf_sh_out + off_d,
+                    pf_sh_gate + off_s,
+                    pf_branch + off_d,
+                    w.len,
+                )?;
+            }
             // If multiple waves share `d_remapped` / cache slots, sync before reusing slots in next wave.
             if waves.len() > 1 {
                 self.ctx.sync_compute()?;
