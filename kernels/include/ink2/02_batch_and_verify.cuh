@@ -1662,10 +1662,25 @@ extern "C" __global__ void ink2_argmax_b(
 
 namespace leansonic::inkling2 {
 
+__device__ __forceinline__ void ptx_sincos_rope(int pos, float inv_freq, float* s_out, float* c_out) {
+    const float pf = static_cast<float>(pos);
+    const float prod_hi = pf * inv_freq;
+    const float prod_lo = fmaf(pf, inv_freq, -prod_hi);
+    const float turns = floorf(prod_hi * 0.15915494309189535f + 0.5f);
+    float r = fmaf(-turns, 6.2831854820251465f, prod_hi);
+    r = fmaf(-turns, -1.7484555314695172e-7f, r);
+    r += prod_lo;
+    float sv, cv;
+    asm("sin.approx.ftz.f32 %0, %1;\n" : "=f"(sv) : "f"(r));
+    asm("cos.approx.ftz.f32 %0, %1;\n" : "=f"(cv) : "f"(r));
+    *s_out = sv;
+    *c_out = cv;
+}
+
 __device__ __forceinline__ void ptx_sincos_reduced(float angle, float* s_out, float* c_out) {
-    // Reduce angle into [-pi, pi] via hardware RNDM + FFMA, then single-cycle MUFU SIN/COS!
     float turns = floorf(angle * 0.15915494309189535f + 0.5f);
-    float r = angle - turns * 6.283185307179586f;
+    float r = fmaf(-turns, 6.2831854820251465f, angle);
+    r = fmaf(-turns, -1.7484555314695172e-7f, r);
     float sv, cv;
     asm("sin.approx.ftz.f32 %0, %1;\n" : "=f"(sv) : "f"(r));
     asm("cos.approx.ftz.f32 %0, %1;\n" : "=f"(cv) : "f"(r));
@@ -1699,7 +1714,7 @@ __device__ __forceinline__ float head_norm_neox_rope128(
 
     const int i = d & 63;
     float s, c;
-    ptx_sincos_reduced(static_cast<float>(pos) * inv_freq64[i], &s, &c);
+    ptx_sincos_rope(pos, inv_freq64[i], &s, &c);
     float rot = (d < 64)
         ? (smem_hd[d] * c - smem_hd[d + 64] * s)
         : (smem_hd[d - 64] * s + smem_hd[d] * c);

@@ -101,6 +101,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `jesdga95/basalt#2101`, MIT / Apache-2.0 — Issue `#669`): clean-room self-audit enforcing
     unified `BatchSpecMode::demote_to_shared` across all join/resume paths and extending
     `verify_batch_slots` to Sparse QSA `pos >= 2048` (`0-ULP`); zero external code copied.
+  - Long-context (`pos <= 2^24`) RoPE high-precision phase reduction audit
+    (`kindlingai/tessera#1600`, `Apache-2.0 License` — Issue `#676`): clean-room audit identifying
+    `0.0225`-radian `f32` `2π` drift at `pos = 1M` and introducing zero-FP64 Dekker Two-Product
+    + 2-term Cody-Waite `2π` reduction (`max |Δsin|, |Δcos| < 3.5e-7` up to `pos = 16,777,215`)
+    across Qwen4, Qwen3.8, and Inkling-2; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 

@@ -112,9 +112,25 @@ __device__ __forceinline__ float ptx_softplus(float x) {
     return (x > 20.0f) ? x : ptx_ln(1.0f + ptx_exp(x));
 }
 
+__device__ __forceinline__ void ptx_sincos_rope(int pos, float inv_freq, float* s_out, float* c_out) {
+    const float pf = static_cast<float>(pos);
+    const float prod_hi = pf * inv_freq;
+    const float prod_lo = fmaf(pf, inv_freq, -prod_hi);
+    const float turns = floorf(prod_hi * 0.15915494309189535f + 0.5f);
+    float r = fmaf(-turns, 6.2831854820251465f, prod_hi);
+    r = fmaf(-turns, -1.7484555314695172e-7f, r);
+    r += prod_lo;
+    float sv, cv;
+    asm("sin.approx.ftz.f32 %0, %1;\n" : "=f"(sv) : "f"(r));
+    asm("cos.approx.ftz.f32 %0, %1;\n" : "=f"(cv) : "f"(r));
+    *s_out = sv;
+    *c_out = cv;
+}
+
 __device__ __forceinline__ void ptx_sincos_reduced(float angle, float* s_out, float* c_out) {
     float turns = floorf(angle * 0.15915494309189535f + 0.5f);
-    float r = angle - turns * 6.283185307179586f;
+    float r = fmaf(-turns, 6.2831854820251465f, angle);
+    r = fmaf(-turns, -1.7484555314695172e-7f, r);
     float sv, cv;
     asm("sin.approx.ftz.f32 %0, %1;\n" : "=f"(sv) : "f"(r));
     asm("cos.approx.ftz.f32 %0, %1;\n" : "=f"(cv) : "f"(r));
@@ -1104,7 +1120,7 @@ extern "C" __global__ void q38_qsa_prep_and_cache(
         if (tid < 64) {
             int f_idx = tid & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+            ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
             out_v = (tid < 32)
                 ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                 : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -1132,7 +1148,7 @@ extern "C" __global__ void q38_qsa_prep_and_cache(
         if (tid < 64) {
             int f_idx = tid & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+            ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
             out_k = (tid < 32)
                 ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                 : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -1154,7 +1170,7 @@ extern "C" __global__ void q38_qsa_prep_and_cache(
             if (tid < 64) {
                 int f_idx = tid & 31;
                 float s, c;
-                ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+                ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
                 out_q = (tid < 32)
                     ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                     : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -1185,7 +1201,7 @@ extern "C" __global__ void q38_qsa_prep_and_cache(
                 if (tid < 64) {
                     int f_idx = tid & 31;
                     float s, c;
-                    ptx_sincos_reduced(static_cast<float>(g_start) * inv_freq32[f_idx], &s, &c);
+                    ptx_sincos_rope(g_start, inv_freq32[f_idx], &s, &c);
                     out_bk = (tid < 32)
                         ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                         : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -3353,7 +3369,7 @@ extern "C" __global__ void q38_qsa_prep_batch(
         if (tid < 64) {
             int f_idx = tid & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+            ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
             out_v = (tid < 32)
                 ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                 : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -3381,7 +3397,7 @@ extern "C" __global__ void q38_qsa_prep_batch(
         if (tid < 64) {
             int f_idx = tid & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+            ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
             out_k = (tid < 32)
                 ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                 : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -3403,7 +3419,7 @@ extern "C" __global__ void q38_qsa_prep_batch(
             if (tid < 64) {
                 int f_idx = tid & 31;
                 float s, c;
-                ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+                ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
                 out_q = (tid < 32)
                     ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                     : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -3455,7 +3471,7 @@ extern "C" __global__ void q38_qsa_build_blocks_batch(
         if (tid < 64) {
             int f_idx = tid & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(g_start) * inv_freq32[f_idx], &s, &c);
+            ptx_sincos_rope(g_start, inv_freq32[f_idx], &s, &c);
             out_bk = (tid < 32)
                 ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                 : (smem_vec[tid - 32] * s + smem_vec[tid] * c);

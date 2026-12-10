@@ -2572,9 +2572,8 @@ extern "C" __global__ void q4_pf_qsa_norm_rope_kv_write(
         float out = s_buf[d];
         if (d < kQ4RopeD) {
             const int pair = d & 31;
-            const float ang = static_cast<float>(pos) * inv_freq32[pair];
             float c, s;
-            ptx_sincos_reduced(ang, &s, &c);
+            ptx_sincos_rope(pos, inv_freq32[pair], &s, &c);
             const float x0 = s_buf[pair], x1 = s_buf[pair + 32];
             out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
@@ -2597,9 +2596,8 @@ extern "C" __global__ void q4_pf_qsa_norm_rope_kv_write(
         float k_rot = s_buf[d];
         if (d < kQ4RopeD) {
             const int pair = d & 31;
-            const float ang = static_cast<float>(pos) * inv_freq32[pair];
             float c, s;
-            ptx_sincos_reduced(ang, &s, &c);
+            ptx_sincos_rope(pos, inv_freq32[pair], &s, &c);
             const float x0 = s_buf[pair], x1 = s_buf[pair + 32];
             k_rot = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
