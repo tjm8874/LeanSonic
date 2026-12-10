@@ -2691,6 +2691,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(8192);
             let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+            let n_seqs: usize = env::var("LEANSONIC_SEQS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            if n_seqs > 1 {
+                gpu.init_slots(n_seqs.clamp(2, 32))?;
+            }
             let spec_k = if spec_auto {
                 15usize
             } else {

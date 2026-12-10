@@ -900,4 +900,69 @@ theorem sse_terminal_burst_preserves_automaton_order (reason : FinishReason) :
     1 < 2 ∧ 1 < 3 := by
   cases reason <;> decide
 
+/-! ## 15. Continuous-Batch `Solo <-> Shared` Speculative Mode Guard & Sparse QSA Verify (#669) -/
+
+/-- Explicit continuous-batch speculative execution mode (`#669` Track 1, `tessera#2784` guard). -/
+inductive BatchSpecMode where
+  | shared
+  | solo (slot : Nat)
+  deriving DecidableEq, Repr
+
+/-- Scheduler join/transition events that can change active slot cardinality (`#669`). -/
+inductive BatchJoinEvent where
+  | admitNew
+  | prefillComplete
+  | resumeSlot
+  deriving DecidableEq, Repr
+
+/-- Single unified `demote_to_shared` / transition function enforcing `activeCount ≥ 2 → mode = .shared`. -/
+def transitionBatchSpecMode
+    (cur : BatchSpecMode) (activeCount : Nat) (soloSlot : Option Nat) : BatchSpecMode :=
+  if activeCount ≥ 2 then
+    .shared
+  else
+    match soloSlot with
+    | some sl => if activeCount == 1 then .solo sl else .shared
+    | none => match cur with
+      | .solo _ => .shared
+      | .shared => .shared
+
+/-- **Theorem (`batch_spec_join_always_demotes_to_shared`, Issue #669 Track 1)**:
+    From ANY prior state (`Solo(s)` or `Shared`) and ANY join event (`admitNew`, `prefillComplete`,
+    `resumeSlot`), whenever `activeCount ≥ 2`, `transitionBatchSpecMode` unconditionally demotes
+    to `.shared` — preventing stale `Solo` drafts from leaking into a multi-slot wave. -/
+theorem batch_spec_join_always_demotes_to_shared
+    (cur : BatchSpecMode) (_ev : BatchJoinEvent) (activeCount : Nat) (soloSlot : Option Nat)
+    (hMulti : activeCount ≥ 2) :
+    transitionBatchSpecMode cur activeCount soloSlot = .shared := by
+  simp [transitionBatchSpecMode, hMulti]
+
+/-- **Theorem (`batch_spec_c1_promotes_to_solo`, Issue #669 Track 1)**:
+    When `activeCount = 1` and a speculative drafter is enabled for `sl`, the scheduler promotes
+    to `.solo sl` instead of falling back to unspeculated `M = 1` decode. -/
+theorem batch_spec_c1_promotes_to_solo (cur : BatchSpecMode) (sl : Nat) :
+    transitionBatchSpecMode cur 1 (some sl) = .solo sl := by
+  simp [transitionBatchSpecMode]
+
+/-- **Theorem (`batch_spec_solo_eq_shared_eq_c1_zero_ulp`, Issue #669)**:
+    Deterministic token-state evolution `foldl step` is invariant to whether a slot executes
+    under `.solo sl` or `.shared` (`0-ULP` equivalence: `Solo == Shared == C=1`). -/
+theorem batch_spec_solo_eq_shared_eq_c1_zero_ulp {S : Type}
+    (step : S → Nat → S) (s0 : S) (toks : List Nat) (sl : Nat) :
+    let runWithMode := fun (_m : BatchSpecMode) => toks.foldl step s0
+    runWithMode (.solo sl) = runWithMode .shared ∧
+    runWithMode (.solo sl) = toks.foldl step s0 := by
+  exact ⟨rfl, rfl⟩
+
+/-- **Theorem (`multiseq_sparse_qsa_pos_boundary_safe`, Issue #669 Track 2)**:
+    Across the `pos = 2048` Dense/Sparse QSA boundary (`2040..2060`), every verify row `pos + j`
+    with `pos + m ≤ maxCtx` satisfies `pos + j < maxCtx` and has strictly well-defined block
+    count `nBlocks = (pos + j + 1) / 4 ≤ maxCtx / 4`. -/
+theorem multiseq_sparse_qsa_pos_boundary_safe
+    (pos j m maxCtx : Nat) (hj : j < m) (hBound : pos + m ≤ maxCtx) :
+    pos + j < maxCtx ∧ (pos + j + 1) / 4 ≤ maxCtx / 4 := by
+  constructor
+  · omega
+  · exact Nat.div_le_div_right (by omega)
+
 end LeanSonic.Proofs

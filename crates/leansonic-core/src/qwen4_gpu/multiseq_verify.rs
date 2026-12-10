@@ -111,6 +111,8 @@ impl Qwen4GpuEngine {
             h_slot_meta: PinnedHostBuf::alloc_zeroed(&self.ctx, 64 * 4)?,
             d_slot_pos0: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 4)?,
             d_commit_keeps: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 4)?,
+            qsa_idx_k_snap: DeviceBuf::alloc_zeroed(&self.ctx, 10 * max_b * 128 * 4)?,
+            qsa_idx_q_b: DeviceBuf::alloc_zeroed(&self.ctx, max_b * 4 * 128 * 4)?,
             verify_graphs: std::collections::HashMap::new(),
             graph_failed: false,
             commit_stream,
@@ -121,8 +123,8 @@ impl Qwen4GpuEngine {
         Ok(())
     }
 
-    /// Returns true if all `slots` can safely run `verify_batch_slots` (dense QSA `pos + m < 2048`
-    /// and `slots.len() * m <= 256`).
+    /// Returns true if all `slots` can safely run `verify_batch_slots` (both dense `< 2048` and
+    /// Sparse QSA `>= 2048` supported at `0-ULP`, `slots.len() * m <= 256`; Issue `#669` Track 2).
     pub fn can_verify_batch_slots(&self, slots: &[usize], m_per_slot: usize) -> bool {
         let c = slots.len();
         if !(2..=32).contains(&c) || !(2..=8).contains(&m_per_slot) || c * m_per_slot > 256 {
@@ -137,8 +139,64 @@ impl Qwen4GpuEngine {
             } else {
                 self.extra_slots[sl - 1].pos
             };
-            p + m_per_slot < self.max_ctx && p + m_per_slot < 2048
+            p + m_per_slot < self.max_ctx
         })
+    }
+
+    /// Returns true when a single active slot (`C = 1`) in continuous-batch serving can run
+    /// solo speculative decoding (`DFlash 2` or `MTP`) instead of falling back to `M = 1` decode
+    /// (Issue `#669` Track 1).
+    pub fn can_solo_spec_decode(&self) -> bool {
+        (self.dflash2.is_some() || self.mtp.is_some())
+            && !self.allow_bitset_active
+            && !self.loop_active()
+    }
+
+    /// Unified `Solo -> Shared` demotion barrier (Issue `#669` Track 1, `kindlingai/tessera#2784`).
+    /// Must be invoked before transitioning from `C = 1` solo speculative execution back to
+    /// multi-slot shared execution (new admission, prefill completion, or slot resume).
+    pub fn demote_solo_to_shared(&mut self) -> Result<(), String> {
+        self.wait_pending_gdn_commit()?;
+        if self.ssm_parity != 0 {
+            self.ensure_canonical_ssm_parity()?;
+        }
+        if let Some(df2) = &mut self.dflash2 {
+            let _ = df2.select_seq(0);
+        }
+        Ok(())
+    }
+
+    /// Runs solo `spec_decode_step` on physical slot `slot` (`0..num_slots()`) for `C = 1`
+    /// continuous-batch tail execution (`0-ULP == C=1`, Issue `#669` Track 1).
+    /// Returns all tokens emitted by the step (length `1..=max_k + 1`), where all except the
+    /// final token have been committed to `slot`'s GPU state alongside `cur_tok`.
+    pub fn spec_decode_slot_solo(
+        &mut self,
+        slot: usize,
+        history: &[u32],
+        cur_tok: u32,
+        max_k: usize,
+    ) -> Result<Vec<u32>, String> {
+        if slot >= self.num_slots() {
+            return Err(format!("spec_decode_slot_solo: slot {slot} out of range"));
+        }
+        self.wait_pending_gdn_commit()?;
+        if slot != 0 {
+            if let Some(df2) = &mut self.dflash2 {
+                df2.select_seq(slot)?;
+            }
+            self.swap_slot_state(slot);
+        }
+        let res = self
+            .spec_decode_step(history, cur_tok, max_k)
+            .map(|(emitted, _, _, _)| emitted);
+        if slot != 0 {
+            self.swap_slot_state(slot);
+            if let Some(df2) = &mut self.dflash2 {
+                let _ = df2.select_seq(0);
+            }
+        }
+        res
     }
 
     /// Multi-Slot (`C in 2..=32`) Wide-Batch (`B = C * M <= 256`, `M in 2..=8`) `0-ULP` Speculative
@@ -256,6 +314,7 @@ impl Qwen4GpuEngine {
         let pf_ple_key = pf.ple_key.ptr;
         let pf_ple_val = pf.ple_val.ptr;
         let pf_qkv = pf.qkv.ptr;
+        let pf_qkv_norm = pf.qkv_norm.ptr;
         let pf_z = pf.z.ptr;
         let pf_attn_out = pf.attn_out.ptr;
         let pf_q_rot = pf.q_rot.ptr;
@@ -410,8 +469,14 @@ impl Qwen4GpuEngine {
             )?;
         }
 
-        // 2. Bucketed CUDA Graph Replay or Capture for `(c, m_per)` (`B = C * M <= 256`, Pillar 4)
-        let bucket_key = (c, m_per);
+        let (qsa_idx_k_snap_base, qsa_idx_q_b_ptr) = {
+            let vsnap = self.ms_verify_snap.as_ref().unwrap();
+            (vsnap.qsa_idx_k_snap.ptr, vsnap.qsa_idx_q_b.ptr)
+        };
+        let any_sparse = slots.iter().any(|&sl| self.slot_pos(sl) + m_per > 2048);
+
+        // 2. Bucketed CUDA Graph Replay or Capture for `(c, m_per, any_sparse)` (`B = C * M <= 256`)
+        let bucket_key = (c, m_per, any_sparse);
         let graph_hit = self
             .ms_verify_snap
             .as_ref()
@@ -816,6 +881,9 @@ impl Qwen4GpuEngine {
                             q_norm,
                             k_norm,
                             o_proj,
+                            index_qk_proj,
+                            idx_q_norm,
+                            idx_k_norm,
                             ..
                         } => {
                             match (q_proj, k_proj, v_proj) {
@@ -876,6 +944,48 @@ impl Qwen4GpuEngine {
                             let mut vc_ptrs = qbase + (32 * 8) as u64;
                             let mut ks_ptrs = qbase + (64 * 8) as u64;
                             let mut vs_ptrs = qbase + (96 * 8) as u64;
+                            let mut irk_ptrs = qbase + (128 * 8) as u64;
+                            let mut ibk_ptrs = qbase + (160 * 8) as u64;
+                            // Issue #669 Track 2: Always maintain QSA `idx_block_k` + raw-k snap so
+                            // `pos = 2040..2060` boundary crossings and `>= 2048` Sparse QSA are 0-ULP!
+                            if let (Some(iqp), Some(iqn), Some(ikn)) =
+                                (index_qk_proj, idx_q_norm, idx_k_norm)
+                            {
+                                self.gemv_dense_b8(
+                                    iqp,
+                                    pf_x,
+                                    pf_qkv_norm,
+                                    640,
+                                    Q4_D as i32,
+                                    b_i32,
+                                    0,
+                                )?;
+                                let mut ip = pf_qkv_norm;
+                                let mut qnw = iqn.ptr;
+                                let mut knw = ikn.ptr;
+                                let mut ifr = self.inv_freq32.ptr;
+                                let mut sm = d_metas_base;
+                                let mut mm = m_i32;
+                                let mut zc = self.zero_centered;
+                                let mut iqo: CUdeviceptr =
+                                    if any_sparse { qsa_idx_q_b_ptr } else { 0 };
+                                let mut rk_snap =
+                                    qsa_idx_k_snap_base + (qi * snap_max_b * 128 * 4) as u64;
+                                let mut ia: [*mut c_void; 11] = [
+                                    (&mut ip as *mut CUdeviceptr).cast(),
+                                    (&mut qnw as *mut CUdeviceptr).cast(),
+                                    (&mut knw as *mut CUdeviceptr).cast(),
+                                    (&mut ifr as *mut CUdeviceptr).cast(),
+                                    (&mut irk_ptrs as *mut CUdeviceptr).cast(),
+                                    (&mut ibk_ptrs as *mut CUdeviceptr).cast(),
+                                    (&mut sm as *mut CUdeviceptr).cast(),
+                                    (&mut mm as *mut i32).cast(),
+                                    (&mut zc as *mut i32).cast(),
+                                    (&mut iqo as *mut CUdeviceptr).cast(),
+                                    (&mut rk_snap as *mut CUdeviceptr).cast(),
+                                ];
+                                self.launch(self.fns.ms_qsa_idx_prep_m, 5, b as u32, 128, &mut ia)?;
+                            }
                             {
                                 let mut qp = pf_qkv;
                                 let mut kp = pf_k_tmp;
@@ -925,8 +1035,53 @@ impl Qwen4GpuEngine {
                                         ..
                                     })
                             );
+                            let max_blocks = (self.max_ctx >> 2) + 16;
+                            let score_ctas = (max_blocks.div_ceil(8)).min(256) as u32;
                             for r0 in (0..b).step_by(32) {
                                 let sub = (b - r0).min(32);
+                                let mut sel_ptr: CUdeviceptr = 0;
+                                if any_sparse && index_qk_proj.is_some() {
+                                    let mut iqo = qsa_idx_q_b_ptr;
+                                    let mut sm = d_metas_base;
+                                    let mut r0_i = r0 as i32;
+                                    let mut mm = m_i32;
+                                    let mut mstride = max_blocks as i32;
+                                    let mut isc = ms_scr.d_idx_scores.ptr;
+                                    let mut sa: [*mut c_void; 7] = [
+                                        (&mut iqo as *mut CUdeviceptr).cast(),
+                                        (&mut ibk_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut sm as *mut CUdeviceptr).cast(),
+                                        (&mut r0_i as *mut i32).cast(),
+                                        (&mut mm as *mut i32).cast(),
+                                        (&mut mstride as *mut i32).cast(),
+                                        (&mut isc as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch(
+                                        self.fns.ms_qsa_score_blocks_m,
+                                        score_ctas,
+                                        sub as u32,
+                                        256,
+                                        &mut sa,
+                                    )?;
+                                    let mut sm_sub = d_metas_base + (r0 * 2 * 4) as u64;
+                                    let mut sp_zero = 0i32;
+                                    let mut sb = ms_scr.d_sel_blocks.ptr;
+                                    let mut ra: [*mut c_void; 5] = [
+                                        (&mut isc as *mut CUdeviceptr).cast(),
+                                        (&mut sm_sub as *mut CUdeviceptr).cast(),
+                                        (&mut sp_zero as *mut i32).cast(),
+                                        (&mut mstride as *mut i32).cast(),
+                                        (&mut sb as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch(
+                                        self.fns.qsa_select_top512_radix,
+                                        1,
+                                        sub as u32,
+                                        256,
+                                        &mut ra,
+                                    )?;
+                                    sel_ptr = ms_scr.d_sel_blocks.ptr;
+                                }
                                 let mut qo = pf_q_rot;
                                 let mut so = ms_scr.d_split_out.ptr;
                                 let mut sml = ms_scr.d_split_ml.ptr;
@@ -934,7 +1089,6 @@ impl Qwen4GpuEngine {
                                 let mut r0_i = r0 as i32;
                                 let mut mm = m_i32;
                                 let mut ki8 = self.kv_mode;
-                                let mut sel_null: CUdeviceptr = 0;
                                 let mut a2: [*mut c_void; 12] = [
                                     (&mut qo as *mut CUdeviceptr).cast(),
                                     (&mut kc_ptrs as *mut CUdeviceptr).cast(),
@@ -947,7 +1101,7 @@ impl Qwen4GpuEngine {
                                     (&mut r0_i as *mut i32).cast(),
                                     (&mut mm as *mut i32).cast(),
                                     (&mut ki8 as *mut i32).cast(),
-                                    (&mut sel_null as *mut CUdeviceptr).cast(),
+                                    (&mut sel_ptr as *mut CUdeviceptr).cast(),
                                 ];
                                 self.launch_3d(
                                     self.fns.ms_qsa_attn_decode_m,
@@ -1466,6 +1620,40 @@ impl Qwen4GpuEngine {
                         core::ptr::null_mut(),
                     ),
                     "launch(ms_ple_gate_conv_commit)",
+                )?;
+            }
+        }
+        {
+            let mut qsnap = qsa_idx_k_snap_base;
+            let mut sp = d_slot_ptrs;
+            let mut sp0 = d_slot_pos0;
+            let mut ck = d_commit_keeps;
+            let mut mm = m_i32;
+            let mut bs = snap_max_b as i32;
+            let mut a: [*mut c_void; 6] = [
+                (&mut qsnap as *mut CUdeviceptr).cast(),
+                (&mut sp as *mut CUdeviceptr).cast(),
+                (&mut sp0 as *mut CUdeviceptr).cast(),
+                (&mut ck as *mut CUdeviceptr).cast(),
+                (&mut mm as *mut i32).cast(),
+                (&mut bs as *mut i32).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuLaunchKernel)(
+                        self.fns.ms_qsa_idx_ring_commit_all,
+                        1,
+                        c as u32,
+                        10,
+                        128,
+                        1,
+                        1,
+                        0,
+                        target_stream,
+                        a.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "launch(ms_qsa_idx_ring_commit_all)",
                 )?;
             }
         }
