@@ -140,6 +140,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `631600e40a` / `9e0ab9b197` / `641cb6f0d2` / `PR #2179`, MIT License — Issue `#693`):
     clean-room Blackwell adaptation preserving `0-ULP` parity, `STACK: 0`, `LOCAL: 0`, and
     `<= 64 KiB` SMEM/L1 cliff safety; zero external code copied.
+  - **HiDraft** (*HiDraft: Long Context Speculative Decoding with Hierarchical Drafter KV*,
+    Po-Shen Chen et al., `arXiv:2612.14420`, `2026-12-09` — Issue `#696`): clean-room adaptation
+    reusing Qwen4's native Layer-39 QSA Top-512 4-token block selections to asynchronously prefetch
+    distant `DFlash 2` KV pages from bounded host DRAM into a `<= 5.0 MiB` VRAM far-page staging
+    buffer with `0-ULP` short-context bypass and `100% 0-ULP` target verify invariance; zero
+    external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
