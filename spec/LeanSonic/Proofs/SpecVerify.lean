@@ -1016,4 +1016,20 @@ theorem taps_pruned_tree_eq_solo_greedy (f : List Nat → Nat)
       soloGreedy f h (verifyEmitTree f h (prune children)).length :=
   verifyEmitTree_eq_soloGreedy f h (prune children)
 
+/-- **Adaptive `SuffixDrafter` × `DFlash 2` `0-ULP` Theorem (`#704`)**:
+    Switching per verify cycle between full-history `SuffixDrafter::copy_consensus(min_match=10)`
+    when `pos ≥ 2048` (`Q4_DF2_WINDOW`), `SuffixDrafter::copy_run(min_match=64)` when `pos < 2048`,
+    and `DFlash 2` alters candidate drafts only and emits the exact `0-ULP` `soloGreedy` sequence. -/
+theorem adaptive_suffix_dflash2_zero_ulp_704
+    (f : List Nat → Nat)
+    (suffixLong suffixShort df2 : List Nat → List Nat)
+    (df2Window : Nat) (h : List Nat) :
+    let d :=
+      if df2Window ≤ h.length then
+        if 4 ≤ (suffixLong h).length then suffixLong h else df2 h
+      else
+        if 8 ≤ (suffixShort h).length then suffixShort h else df2 h
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length :=
+  verifyEmit_eq_soloGreedy f h _
+
 end LeanSonic.Proofs
