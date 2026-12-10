@@ -611,4 +611,34 @@ theorem prompt_park_pre_d2h_reject_sound (lb actualBytes budget : Nat)
     (lb ≤ budget → ¬ (budget < lb)) := by
   constructor <;> omega
 
+/-- Effective restored DFlash 2 ring lower bound `lo` (`#694`):
+    restores `savedLo` iff the snapshot header matches `targetPos` (`savedEnd == targetPos`)
+    and `savedLo ≤ targetPos ∧ targetPos - savedLo ≤ windowCap`; otherwise fails closed to
+    `targetPos` (empty ring, zero stale reads). -/
+def df2RestoredRingLo (targetPos savedEnd savedLo windowCap : Nat) (blobValid : Bool) : Nat :=
+  if blobValid && savedEnd == targetPos && savedLo ≤ targetPos && targetPos - savedLo ≤ windowCap
+  then savedLo
+  else targetPos
+
+/-- **DFlash 2 Ring Restore & Fail-Closed Clamp Theorem (`#694`)**:
+    1. `df2RestoredRingLo` ALWAYS satisfies `lo ≤ targetPos` and `targetPos - lo ≤ windowCap`.
+    2. Whenever the blob is invalid (`blobValid = false`) or `savedEnd ≠ targetPos`, it fails
+       closed to `lo = targetPos` (`targetPos - lo = 0`, zero stale ring reads). -/
+theorem dflash2_ring_restore_range_and_fail_closed_694
+    (targetPos savedEnd savedLo windowCap : Nat) (blobValid : Bool) :
+    let lo := df2RestoredRingLo targetPos savedEnd savedLo windowCap blobValid
+    lo ≤ targetPos ∧
+    targetPos - lo ≤ windowCap ∧
+    ((blobValid = false ∨ savedEnd ≠ targetPos) → lo = targetPos) := by
+  unfold df2RestoredRingLo
+  refine ⟨?_, ?_, ?_⟩
+  · split <;> simp_all
+  · split <;> simp_all
+  · intro hBad
+    cases hBad with
+    | inl hFalse => simp [hFalse]
+    | inr hNe =>
+      have hBeq : (savedEnd == targetPos) = false := beq_false_of_ne hNe
+      simp [hBeq]
+
 end LeanSonic.Proofs

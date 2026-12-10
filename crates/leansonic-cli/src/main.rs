@@ -2398,6 +2398,8 @@ impl ServingBackend for Qwen4GpuServingBackend {
             }
             None => prompt_ids,
         };
+        // Issue #694: Fail-closed DFlash 2 ring alignment audit after solo prefix reuse.
+        let _ = gpu.audit_dflash2_slot_alignment(slot_id);
         let eff_script_filter = req.script_filter.unwrap_or(self.script_filter);
         let mut script_guard =
             leansonic_core::serving::ScriptGuardState::new(eff_script_filter, &req.prompt);
