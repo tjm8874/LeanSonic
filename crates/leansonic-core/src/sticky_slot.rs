@@ -1577,16 +1577,33 @@ impl PromptParkPool {
             .map(|(entry, _)| entry)
     }
 
+    /// Zero-copy borrowed variant of [`Self::restore_longest_prefix`] (`#701`).
+    ///
+    /// Returns a direct reference into the parked entry without cloning `kv_bytes`
+    /// or `recurrent_bytes`, eliminating `200+ MiB` host-to-host memcpy on park hits.
+    pub fn restore_longest_prefix_ref(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+    ) -> Option<&ParkedPromptEntry> {
+        self.restore_longest_prefix_respelled_ref(model_sha, quant_mode, prompt, None)
+            .map(|(entry, _)| entry)
+    }
+
+    /// Zero-copy borrowed variant of [`Self::restore_longest_prefix_respelled`] (`#701`).
+    ///
     /// Looks up the longest strict-prefix parked snapshot matching `(model_sha, quant_mode)`,
     /// falling back to byte-equivalent BPE respelling reconciliation (`#682`) when `dec` is
-    /// provided and no exact token-ID prefix exists.
-    pub fn restore_longest_prefix_respelled(
+    /// provided and no exact token-ID prefix exists. Updates LRU metadata in-place and returns
+    /// `&ParkedPromptEntry` with `0` bytes of snapshot cloning.
+    pub fn restore_longest_prefix_respelled_ref(
         &mut self,
         model_sha: &str,
         quant_mode: &str,
         prompt: &[u32],
         dec: Option<&dyn TokenByteDecoder>,
-    ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
+    ) -> Option<(&ParkedPromptEntry, Option<Vec<u32>>)> {
         let mut best_exact: Option<(usize, usize)> = None;
         for (idx, e) in self.entries.iter().enumerate() {
             let n = e.tokens.len();
@@ -1604,7 +1621,7 @@ impl PromptParkPool {
             self.tick = self.tick.saturating_add(1);
             self.entries[idx].last_used = self.tick;
             self.restores += 1;
-            return Some((self.entries[idx].clone(), None));
+            return Some((&self.entries[idx], None));
         }
 
         let dec = dec?;
@@ -1625,11 +1642,25 @@ impl PromptParkPool {
         self.tick = self.tick.saturating_add(1);
         self.entries[idx].last_used = self.tick;
         self.restores += 1;
-        let entry = self.entries[idx].clone();
+        let entry = &self.entries[idx];
         let mut eff = Vec::with_capacity(entry.tokens.len() + (prompt.len() - prompt_end));
         eff.extend_from_slice(&entry.tokens);
         eff.extend_from_slice(&prompt[prompt_end..]);
         Some((entry, Some(eff)))
+    }
+
+    /// Looks up the longest strict-prefix parked snapshot matching `(model_sha, quant_mode)`,
+    /// falling back to byte-equivalent BPE respelling reconciliation (`#682`) when `dec` is
+    /// provided and no exact token-ID prefix exists.
+    pub fn restore_longest_prefix_respelled(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
+        self.restore_longest_prefix_respelled_ref(model_sha, quant_mode, prompt, dec)
+            .map(|(entry, eff)| (entry.clone(), eff))
     }
 }
 
@@ -2432,5 +2463,112 @@ mod statetier_nvfp4_tests {
         ));
         assert_eq!(pool.used_bytes(), 700);
         assert_eq!(pool.evictions, 1);
+    }
+
+    #[test]
+    fn prompt_park_zero_copy_borrow_restore_701() {
+        use super::{ParkedPromptSnapshot, PromptParkKey, PromptParkPool, TokenByteDecoder};
+
+        struct ToyDec;
+        impl TokenByteDecoder for ToyDec {
+            fn token_bytes(&self, id: u32) -> &[u8] {
+                match id {
+                    10 => b"<think>",
+                    11 => b"hello",
+                    12 => b"</think>",
+                    13 => b"\n\n",
+                    14 => b"next",
+                    20 => b"</think>\n\n",
+                    _ => b"",
+                }
+            }
+            fn is_special_token(&self, _id: u32) -> bool {
+                false
+            }
+        }
+
+        let kv = vec![0xA5u8; 4096];
+        let rec = vec![0x5Au8; 1024];
+        let kv_ptr = kv.as_ptr();
+        let rec_ptr = rec.as_ptr();
+
+        let held = vec![10u32, 11, 12, 13];
+        let mut pool = PromptParkPool::new(16 * 1024);
+        assert!(pool.park(
+            PromptParkKey::from_tokens("sha-701", "nvfp4", &held),
+            held.clone(),
+            ParkedPromptSnapshot {
+                kv_bytes: kv,
+                recurrent_bytes: rec,
+            },
+        ));
+
+        // 1. Exact prefix hit returns a direct borrow with identical heap pointers (0 B copied).
+        let exact_prompt = vec![10u32, 11, 12, 13, 14];
+        {
+            let (entry, eff) = pool
+                .restore_longest_prefix_respelled_ref("sha-701", "nvfp4", &exact_prompt, None)
+                .expect("exact prefix hit");
+            assert!(eff.is_none());
+            assert_eq!(entry.tokens, held);
+            assert_eq!(entry.snapshot.kv_bytes.as_ptr(), kv_ptr);
+            assert_eq!(entry.snapshot.recurrent_bytes.as_ptr(), rec_ptr);
+        }
+        assert_eq!(pool.restores, 1);
+
+        // 2. Respelled prefix hit also returns identical heap pointers (0 B copied).
+        let respelled_prompt = vec![10u32, 11, 20, 14];
+        {
+            let (entry, eff) = pool
+                .restore_longest_prefix_respelled_ref(
+                    "sha-701",
+                    "nvfp4",
+                    &respelled_prompt,
+                    Some(&ToyDec),
+                )
+                .expect("respelled prefix hit");
+            assert_eq!(eff, Some(vec![10, 11, 12, 13, 14]));
+            assert_eq!(entry.snapshot.kv_bytes.as_ptr(), kv_ptr);
+            assert_eq!(entry.snapshot.recurrent_bytes.as_ptr(), rec_ptr);
+        }
+        assert_eq!(pool.restores, 2);
+
+        // 3. Miss does not bump restores.
+        assert!(pool
+            .restore_longest_prefix_respelled_ref("sha-701", "nvfp4", &[99, 100], Some(&ToyDec))
+            .is_none());
+        assert_eq!(pool.restores, 2);
+
+        // 4. Borrowed restore refreshes LRU so older sibling is evicted first.
+        let held_b = vec![11u32, 12];
+        assert!(pool.park(
+            PromptParkKey::from_tokens("sha-701", "nvfp4", &held_b),
+            held_b.clone(),
+            ParkedPromptSnapshot {
+                kv_bytes: vec![0xBBu8; 4096],
+                recurrent_bytes: vec![0xCCu8; 1024],
+            },
+        ));
+        // Touch `held` via borrowed restore -> `held` becomes MRU, `held_b` is LRU.
+        assert!(pool
+            .restore_longest_prefix_ref("sha-701", "nvfp4", &exact_prompt)
+            .is_some());
+        assert_eq!(pool.restores, 3);
+        // Park a 10 KiB entry -> forces eviction of `held_b`, keeping `held` intact.
+        let held_c = vec![14u32, 14];
+        assert!(pool.park(
+            PromptParkKey::from_tokens("sha-701", "nvfp4", &held_c),
+            held_c,
+            ParkedPromptSnapshot {
+                kv_bytes: vec![0xDDu8; 10 * 1024],
+                recurrent_bytes: vec![0u8; 128],
+            },
+        ));
+        assert!(pool
+            .restore_longest_prefix_ref("sha-701", "nvfp4", &exact_prompt)
+            .is_some());
+        assert!(pool
+            .restore_longest_prefix_ref("sha-701", "nvfp4", &[11, 12, 14])
+            .is_none());
     }
 }

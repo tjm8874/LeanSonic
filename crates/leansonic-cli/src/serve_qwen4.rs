@@ -211,9 +211,10 @@ impl Q4SlotCacheManager {
             self.gdn_store.purge_slot(slot);
         }
 
-        // Track 1: Try restoring a previously parked long-context prefix from Host-RAM PromptParkPool.
+        // Track 1: Try restoring a previously parked long-context prefix from Host-RAM PromptParkPool
+        // via zero-copy borrow (`#701`), avoiding a `200+ MiB` host-to-host snapshot clone per hit.
         if self.park_pool.budget_bytes() > 0 {
-            if let Some((entry, eff_park)) = self.park_pool.restore_longest_prefix_respelled(
+            if let Some((entry, eff_park)) = self.park_pool.restore_longest_prefix_respelled_ref(
                 &self.model_key,
                 &self.quant_mode,
                 prompt,
