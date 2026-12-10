@@ -2074,7 +2074,7 @@ __device__ __forceinline__ void q4_qsa_idx_prep_decode_body(
         if (d < kQ4RopeD) {
             const int pair = d & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[pair], &s, &c);
+            ptx_sincos_rope(pos, inv_freq32[pair], &s, &c);
             const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
             out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
@@ -2101,7 +2101,7 @@ __device__ __forceinline__ void q4_qsa_idx_prep_decode_body(
             if (d < kQ4RopeD) {
                 const int pair = d & 31;
                 float s, c;
-                ptx_sincos_reduced(static_cast<float>(g_start) * inv_freq32[pair], &s, &c);
+                ptx_sincos_rope(g_start, inv_freq32[pair], &s, &c);
                 const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
                 out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
             }
@@ -2182,7 +2182,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_idx_prep(
         if (d < kQ4RopeD) {
             const int pair = d & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[pair], &s, &c);
+            ptx_sincos_rope(pos, inv_freq32[pair], &s, &c);
             const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
             out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
@@ -2206,7 +2206,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_idx_prep(
         if (d < kQ4RopeD) {
             const int pair = d & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(g_start) * inv_freq32[pair], &s, &c);
+            ptx_sincos_rope(g_start, inv_freq32[pair], &s, &c);
             const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
             out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
@@ -2343,7 +2343,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_prep_m(
         if (d < kQ4RopeD) {
             const int pair = d & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[pair], &s, &c);
+            ptx_sincos_rope(pos, inv_freq32[pair], &s, &c);
             const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
             out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
@@ -2377,7 +2377,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_prep_m(
             if (d < kQ4RopeD) {
                 const int pair = d & 31;
                 float s, c;
-                ptx_sincos_reduced(static_cast<float>(g_start) * inv_freq32[pair], &s, &c);
+                ptx_sincos_rope(g_start, inv_freq32[pair], &s, &c);
                 const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
                 out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
             }
@@ -2491,7 +2491,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_qsa_idx_prep(
         if (d < kQ4RopeD) {
             const int pair = d & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[pair], &s, &c);
+            ptx_sincos_rope(pos, inv_freq32[pair], &s, &c);
             const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
             out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
@@ -2528,7 +2528,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_qsa_idx_prep(
         if (d < kQ4RopeD) {
             const int pair = d & 31;
             float s, c;
-            ptx_sincos_reduced(static_cast<float>(g_start) * inv_freq32[pair], &s, &c);
+            ptx_sincos_rope(g_start, inv_freq32[pair], &s, &c);
             const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
             out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }

@@ -23,6 +23,7 @@ using leansonic::qwen38::ptx_rcp;
 using leansonic::qwen38::ptx_rsqrt;
 using leansonic::qwen38::ptx_sigmoid;
 using leansonic::qwen38::ptx_sincos_reduced;
+using leansonic::qwen38::ptx_sincos_rope;
 using leansonic::qwen38::warp_sum;
 
 __device__ __forceinline__ void warp_minmax(float v, float* out_min, float* out_max) {
@@ -982,7 +983,7 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_and_cache_i8(
         if (tid < 64) {
             int f_idx = tid & 31;
             float s, c;
-            q38_qsa::ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+            q38_qsa::ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
             out_v = (tid < 32)
                 ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                 : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -1015,7 +1016,7 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_and_cache_i8(
         if (tid < 64) {
             int f_idx = tid & 31;
             float s, c;
-            q38_qsa::ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+            q38_qsa::ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
             out_k = (tid < 32)
                 ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                 : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -1040,7 +1041,7 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_and_cache_i8(
             if (tid < 64) {
                 int f_idx = tid & 31;
                 float s, c;
-                q38_qsa::ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+                q38_qsa::ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
                 out_q = (tid < 32)
                     ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                     : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -1071,7 +1072,7 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_and_cache_i8(
                 if (tid < 64) {
                     int f_idx = tid & 31;
                     float s, c;
-                    q38_qsa::ptx_sincos_reduced(static_cast<float>(g_start) * inv_freq32[f_idx], &s, &c);
+                    q38_qsa::ptx_sincos_rope(g_start, inv_freq32[f_idx], &s, &c);
                     out_bk = (tid < 32)
                         ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                         : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -1322,7 +1323,7 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_batch_i8(
         if (tid < 64) {
             int f_idx = tid & 31;
             float s, c;
-            q38_qsa::ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+            q38_qsa::ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
             out_v = (tid < 32)
                 ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                 : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -1355,7 +1356,7 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_batch_i8(
         if (tid < 64) {
             int f_idx = tid & 31;
             float s, c;
-            q38_qsa::ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+            q38_qsa::ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
             out_k = (tid < 32)
                 ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                 : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
@@ -1380,7 +1381,7 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_batch_i8(
             if (tid < 64) {
                 int f_idx = tid & 31;
                 float s, c;
-                q38_qsa::ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[f_idx], &s, &c);
+                q38_qsa::ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
                 out_q = (tid < 32)
                     ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
                     : (smem_vec[tid - 32] * s + smem_vec[tid] * c);

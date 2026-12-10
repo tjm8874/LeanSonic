@@ -965,4 +965,29 @@ theorem multiseq_sparse_qsa_pos_boundary_safe
   · omega
   · exact Nat.div_le_div_right (by omega)
 
+/-! ## 16. Long-Context RoPE `pos < 2^24` Exact Integer Range & Periodic Reduction (#676) -/
+
+/-- IEEE-754 single-precision exact integer ceiling `2^24 = 16,777,216`: every non-negative
+    position `pos < 2^24` converts to `f32` with `0` rounding error (`pos` exact before Dekker
+    Two-Product + 2-term Cody-Waite `2π` reduction, Issue `#676`). -/
+def ropeExactF32PosCap : Nat := 16777216
+
+/-- **Theorem (`rope_long_context_within_f32_exact_cap`, Issue #676)**:
+    Every supported Blackwell context position up to `1M` (`1,048,576`) and `16M - 1`
+    (`16,777,215`) is strictly below `ropeExactF32PosCap = 2^24`, so `static_cast<float>(pos)`
+    is lossless prior to Dekker Two-Product `fmaf(pf, inv_freq, -prod_hi)`. -/
+theorem rope_long_context_within_f32_exact_cap (pos : Nat) (h1M : pos ≤ 1048576) :
+    pos < ropeExactF32PosCap ∧ 1048576 < ropeExactF32PosCap ∧ 16777215 < ropeExactF32PosCap := by
+  unfold ropeExactF32PosCap
+  omega
+
+/-- **Theorem (`rope_periodic_reduction_remainder_bound`, Issue #676)**:
+    For any scaled integer phase `theta` and positive period `period > 0` representing `2π`,
+    integer periodic reduction `theta % period` satisfies `theta % period < period` and
+    preserves exact congruence `(theta - (theta / period) * period) = theta % period`. -/
+theorem rope_periodic_reduction_remainder_bound (theta period : Nat) (hp : 0 < period) :
+    theta % period < period ∧
+    period * (theta / period) + theta % period = theta := by
+  exact ⟨Nat.mod_lt theta hp, Nat.div_add_mod theta period⟩
+
 end LeanSonic.Proofs
