@@ -28,6 +28,132 @@ pub const DEFAULT_BLOCK_SIZE: usize = 32;
 pub const DEFAULT_ALPHA: f32 = 0.25;
 /// Default Host RAM offload budget (`8 GiB`).
 pub const DEFAULT_HOST_BUDGET_BYTES: usize = 8usize << 30;
+/// Maximum fraction of `working_set` (`W`) that `AuthorityKV` (`#697`, `arXiv:2612.14376`)
+/// may pin for `Protected` (`system`/`developer`) spans: `1/4` (`<= 25%` of `W`), so a large
+/// system prompt can never starve the sparse + local working set.
+pub const AUTHORITY_MAX_PROTECTED_FRAC_DEN: usize = 4;
+
+/// Chat-role authority tier for `AuthorityKV` (`arXiv:2612.14376`, Issue `#697`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityTier {
+    /// Highest-authority instruction roles (`system`, `developer`): pinned against eviction
+    /// up to `W / 4` (`<= 25%` of working set `W`).
+    Protected,
+    /// Standard conversational roles (`user`, `assistant`, `model`): normal SphereIndex scoring.
+    Normal,
+    /// Low-authority external/tool outputs (`tool`, `function`): evicted strictly before
+    /// `Normal` and `Protected` blocks under sparse-budget pressure.
+    Demoted,
+}
+
+impl AuthorityTier {
+    /// Classify an OpenAI / ChatML role string into an [`AuthorityTier`].
+    #[inline]
+    pub fn from_role(role: &str) -> Self {
+        match role.trim().to_ascii_lowercase().as_str() {
+            "system" | "developer" => Self::Protected,
+            "tool" | "function" => Self::Demoted,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// Half-open prompt token span `[start, end)` tagged with its [`AuthorityTier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoleSpan {
+    pub start: usize,
+    pub end: usize,
+    pub tier: AuthorityTier,
+}
+
+/// Per-block authority classification derived from chat [`RoleSpan`]s (`#697`).
+///
+/// Enforces the `<= 25%` of `W` safe cap (`max_protected_blocks = (W / 4) / block_size`)
+/// proven in `spec/LeanSonic/Proofs/BasinKv.lean` (`authority_kv_protected_non_eviction_and_capacity_697`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorityKvMask {
+    pub block_size: usize,
+    pub max_protected_blocks: usize,
+    /// Sorted, deduplicated block indices overlapping at least one `Protected` token.
+    protected_blocks: Vec<usize>,
+    /// Sorted, deduplicated block indices whose covered tokens are purely `Demoted`.
+    demoted_blocks: Vec<usize>,
+}
+
+impl AuthorityKvMask {
+    /// Build an `AuthorityKvMask` from token-level [`RoleSpan`]s for working set `working_set`
+    /// and sparse block granularity `block_size`.
+    pub fn from_role_spans(spans: &[RoleSpan], working_set: usize, block_size: usize) -> Self {
+        let bs = block_size.max(1);
+        let max_protected_tokens = working_set / AUTHORITY_MAX_PROTECTED_FRAC_DEN;
+        let max_protected_blocks = max_protected_tokens / bs;
+
+        let max_end = spans.iter().map(|s| s.end).max().unwrap_or(0);
+        let n_blocks = max_end.div_ceil(bs);
+        let mut has_protected = vec![false; n_blocks];
+        let mut has_normal = vec![false; n_blocks];
+        let mut has_demoted = vec![false; n_blocks];
+
+        for span in spans {
+            if span.start >= span.end {
+                continue;
+            }
+            let b0 = span.start / bs;
+            let b1 = (span.end - 1) / bs;
+            for blk in b0..=b1 {
+                match span.tier {
+                    AuthorityTier::Protected => has_protected[blk] = true,
+                    AuthorityTier::Normal => has_normal[blk] = true,
+                    AuthorityTier::Demoted => has_demoted[blk] = true,
+                }
+            }
+        }
+
+        let mut protected_blocks = Vec::new();
+        let mut demoted_blocks = Vec::new();
+        for blk in 0..n_blocks {
+            if has_protected[blk] {
+                protected_blocks.push(blk);
+            } else if has_demoted[blk] && !has_normal[blk] {
+                demoted_blocks.push(blk);
+            }
+        }
+
+        Self {
+            block_size: bs,
+            max_protected_blocks,
+            protected_blocks,
+            demoted_blocks,
+        }
+    }
+
+    #[inline]
+    pub fn is_protected_block(&self, blk: usize) -> bool {
+        self.protected_blocks.binary_search(&blk).is_ok()
+    }
+
+    #[inline]
+    pub fn is_demoted_block(&self, blk: usize) -> bool {
+        self.demoted_blocks.binary_search(&blk).is_ok()
+    }
+
+    /// Candidate `Protected` blocks in `[sink_blocks .. cand_end)`, strictly capped to
+    /// `min(k_keep, self.max_protected_blocks)`.
+    pub fn capped_protected_candidates(
+        &self,
+        sink_blocks: usize,
+        cand_end: usize,
+        k_keep: usize,
+    ) -> Vec<usize> {
+        let cap = k_keep.min(self.max_protected_blocks);
+        self.protected_blocks
+            .iter()
+            .copied()
+            .filter(|&blk| blk >= sink_blocks && blk < cand_end)
+            .take(cap)
+            .collect()
+    }
+}
 
 /// Host RAM KV quantization format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +525,8 @@ pub struct BasinKvHostSlot {
     /// Rolling scratch for building the next `block_size`-token `SphereBlock` (`[block_size * n_kv * head_dim]`).
     pending_k_f32: Vec<f32>,
     pending_count: usize,
+    /// Optional `AuthorityKV` role-span mask (`#697`). `None` preserves the exact 0-ULP default path.
+    authority_mask: Option<AuthorityKvMask>,
 }
 
 impl BasinKvHostSlot {
@@ -416,6 +544,7 @@ impl BasinKvHostSlot {
             sphere_blocks: Vec::new(),
             pending_k_f32: vec![0.0f32; cfg.block_size * n_kv * head_dim],
             pending_count: 0,
+            authority_mask: None,
         }
     }
 
@@ -428,6 +557,21 @@ impl BasinKvHostSlot {
         self.v_scales.clear();
         self.sphere_blocks.clear();
         self.pending_count = 0;
+        self.authority_mask = None;
+    }
+
+    /// Attach chat-role [`RoleSpan`]s for `AuthorityKV` (`#697`) eviction protection.
+    /// Passing an empty slice clears the mask (restoring the exact `0-ULP` default path).
+    pub fn set_authority_role_spans(&mut self, spans: &[RoleSpan]) {
+        if spans.is_empty() {
+            self.authority_mask = None;
+        } else {
+            self.authority_mask = Some(AuthorityKvMask::from_role_spans(
+                spans,
+                self.cfg.working_set,
+                self.cfg.block_size,
+            ));
+        }
     }
 
     /// Current Host RAM footprint in bytes (codes + scales + `SphereIndex`).
@@ -655,19 +799,64 @@ impl BasinKvHostSlot {
         }
 
         let mut chosen = vec![false; n_cand];
-        let mut rank = 0usize;
-        while out_blocks.len() < k_keep && rank < n_cand {
-            for ord in per_head_order.iter().take(self.n_kv) {
-                if out_blocks.len() >= k_keep {
-                    break;
-                }
-                let ci = ord[rank];
+        if let Some(ref mask) = self.authority_mask {
+            // AuthorityKV (`#697`, `arXiv:2612.14376`):
+            // 1. Pin `Protected` (`system`/`developer`) candidate blocks first, strictly capped
+            //    to `<= 25%` of `W` (`mask.max_protected_blocks`).
+            for blk in mask.capped_protected_candidates(sink_blocks, cand_end, k_keep) {
+                let ci = blk - sink_blocks;
                 if !chosen[ci] {
                     chosen[ci] = true;
-                    out_blocks.push(sink_blocks + ci);
+                    out_blocks.push(blk);
                 }
             }
-            rank += 1;
+            // 2. Fill remaining sparse budget with non-demoted (`Normal`) blocks first so
+            //    `Demoted` (`tool`) blocks are evicted strictly before `Normal` blocks.
+            let mut rank = 0usize;
+            while out_blocks.len() < k_keep && rank < n_cand {
+                for ord in per_head_order.iter().take(self.n_kv) {
+                    if out_blocks.len() >= k_keep {
+                        break;
+                    }
+                    let ci = ord[rank];
+                    let blk = sink_blocks + ci;
+                    if !chosen[ci] && !mask.is_demoted_block(blk) {
+                        chosen[ci] = true;
+                        out_blocks.push(blk);
+                    }
+                }
+                rank += 1;
+            }
+            // 3. If sparse capacity remains, admit highest-scoring `Demoted` (`tool`) blocks.
+            let mut rank = 0usize;
+            while out_blocks.len() < k_keep && rank < n_cand {
+                for ord in per_head_order.iter().take(self.n_kv) {
+                    if out_blocks.len() >= k_keep {
+                        break;
+                    }
+                    let ci = ord[rank];
+                    if !chosen[ci] {
+                        chosen[ci] = true;
+                        out_blocks.push(sink_blocks + ci);
+                    }
+                }
+                rank += 1;
+            }
+        } else {
+            let mut rank = 0usize;
+            while out_blocks.len() < k_keep && rank < n_cand {
+                for ord in per_head_order.iter().take(self.n_kv) {
+                    if out_blocks.len() >= k_keep {
+                        break;
+                    }
+                    let ci = ord[rank];
+                    if !chosen[ci] {
+                        chosen[ci] = true;
+                        out_blocks.push(sink_blocks + ci);
+                    }
+                }
+                rank += 1;
+            }
         }
         out_blocks.sort_unstable();
     }
@@ -887,6 +1076,112 @@ mod tests {
         }
         let cos = dot / (n1.sqrt() * n2.sqrt());
         assert!(cos > 0.97, "WHT-INT4 roundtrip cosine too low: {cos}");
+    }
+
+    #[test]
+    fn authority_kv_reversal_protects_system_over_tool_697() {
+        // Synthetic multi-turn long context:
+        // W = 512 (sinks = 64 -> 2 blocks, local = 128 -> 4 blocks, sparse = 10 blocks @ bs = 32).
+        // Total = 640 + 512 = 1152 tokens (36 blocks; candidate range = blocks [2 .. 32), 30 blocks).
+        // Block 2 (tokens 64..96) is `system` (`Protected`) with LOW similarity to query `q`.
+        // Blocks 3..32 (tokens 96..1024) are `tool` (`Demoted`) with HIGH similarity distractors.
+        let cfg = BasinKvConfig {
+            enabled: true,
+            working_set: 512,
+            sinks: 64,
+            local_window: 128,
+            block_size: 32,
+            alpha: 0.25,
+            host_format: HostKvFormat::Int8,
+            host_budget_bytes: 64 * 1024 * 1024,
+        };
+        assert_eq!(cfg.sparse_blocks(), 10);
+
+        let hd = 64usize;
+        let mut store = BasinKvHostSlot::new(cfg, 1, hd, 0);
+        let q = vec![vec![1.0f32; hd]];
+        let total_blocks = 36usize;
+        let mut k_f16 = vec![0u16; total_blocks * 32 * hd];
+        let v_f16 = vec![f32_to_f16_bits(0.1); total_blocks * 32 * hd];
+        for blk in 0..total_blocks {
+            // System block 2 has low dot product (-0.5); tool blocks 3..32 have strong dot (+2.0).
+            let val = if blk == 2 { -0.5f32 } else { 2.0f32 };
+            let h = f32_to_f16_bits(val);
+            for t in 0..32 {
+                let off = (blk * 32 + t) * hd;
+                k_f16[off..off + hd].fill(h);
+            }
+        }
+        store
+            .append_f16_rows(&k_f16, &v_f16, total_blocks * 32)
+            .unwrap();
+
+        // 1. Without AuthorityKvMask: high-scoring tool distractors evict system block 2!
+        let mut sel_off = Vec::new();
+        store.select_top_k_blocks(&q, store.total_tokens, &mut sel_off);
+        assert_eq!(sel_off.len(), 10);
+        assert!(
+            !sel_off.contains(&2),
+            "baseline without AuthorityKV should evict low-score system block 2: {sel_off:?}"
+        );
+
+        // 2. With AuthorityKvMask (`system` Protected, `user` Normal at blk 3..5, `tool` Demoted at blk 5..32):
+        //    - System block 2 MUST be 100% retained.
+        //    - Normal user blocks 3, 4 MUST be retained before any Demoted tool blocks.
+        //    - Total selected blocks still <= sparse_blocks (10).
+        let spans = vec![
+            RoleSpan {
+                start: 0,
+                end: 96,
+                tier: AuthorityTier::Protected,
+            },
+            RoleSpan {
+                start: 96,
+                end: 160,
+                tier: AuthorityTier::Normal,
+            },
+            RoleSpan {
+                start: 160,
+                end: total_blocks * 32,
+                tier: AuthorityTier::Demoted,
+            },
+        ];
+        store.set_authority_role_spans(&spans);
+        let mut sel_on = Vec::new();
+        store.select_top_k_blocks(&q, store.total_tokens, &mut sel_on);
+        assert_eq!(sel_on.len(), 10);
+        assert!(
+            sel_on.contains(&2),
+            "AuthorityKV must pin Protected system block 2 against tool eviction: {sel_on:?}"
+        );
+        assert!(sel_on.contains(&3) && sel_on.contains(&4));
+
+        // 3. Clearing spans restores exact 0-ULP identical selection to baseline.
+        store.set_authority_role_spans(&[]);
+        let mut sel_cleared = Vec::new();
+        store.select_top_k_blocks(&q, store.total_tokens, &mut sel_cleared);
+        assert_eq!(sel_cleared, sel_off);
+    }
+
+    #[test]
+    fn authority_kv_25pct_safe_cap_never_starves_working_set_697() {
+        // W = 512, bs = 32 -> 25% safe cap = 128 tokens = 4 blocks max!
+        // Even if an oversized `system` prompt spans 20 blocks [2..22), AuthorityKV MUST cap
+        // protected pins at 4 blocks so sparse + local working set stays <= W and unstarved.
+        let mask = AuthorityKvMask::from_role_spans(
+            &[RoleSpan {
+                start: 0,
+                end: 22 * 32,
+                tier: AuthorityTier::Protected,
+            }],
+            512,
+            32,
+        );
+        assert_eq!(mask.max_protected_blocks, 4);
+        let pinned = mask.capped_protected_candidates(2, 32, 10);
+        assert_eq!(pinned.len(), 4);
+        assert_eq!(pinned, vec![2, 3, 4, 5]);
+        assert!(pinned.len() * 32 <= 512 / 4);
     }
 
     #[test]

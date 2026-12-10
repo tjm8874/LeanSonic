@@ -1432,6 +1432,15 @@ impl BasinKvRuntime {
             }
         }
     }
+
+    fn set_authority_spans(&mut self, seq: usize, spans: &[crate::basin_kv::RoleSpan]) {
+        if seq < self.global_eff_pos.len() {
+            let base = seq * self.n_global;
+            for st in &mut self.stores[base..base + self.n_global] {
+                st.set_authority_role_spans(spans);
+            }
+        }
+    }
 }
 
 pub struct Inkling2GpuEngine {
