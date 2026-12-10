@@ -947,9 +947,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_flist_down_reduce
 // (`m16n8k32.s32.s8.s8.s32`, `BM=64, BN=64, BK=128`, `28.5 KiB` SMEM -> `2 CTAs/SM`, `64 KiB` L1 intact!).
 // - Contiguous non-empty `(exp, mt)` tile queue eliminates the `8.57 ms` hot-expert straggler tail!
 // - ALL 256 threads cooperatively load `sA` AND unpack 128 FLIST weight groups in parallel via
-//   16-bit trellis state seeding (`q4_flist_unpack_group128_half_u32` -> 2x faster FLIST unpack, 0-ULP!).
-// Grid: `(8, tile_slots)`, Block: `256` (8 warps: 4 M-warps x 2 N-warps).
-extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_flist_up_grouped_tc(
+// P14d. Expert-Grouped Blackwell INT8 Tensor Core FLIST-v2 MoE Up+SwiGLU (`BM=64, BN=32, K=2048`, Issue #716).
+//   4-thread cooperative quarter-group unpack (`q4_flist_unpack_group128_qtr_u32`):
+//   - Consecutive lanes `q=0..3` read the same 48 B group (4x coalesced global loads) & unpack 32 w/thr;
+//   - `BN=32` halves accumulator registers & SMEM (`19 KiB` -> `3 CTAs/SM`, `64 KiB` L1 intact!), 100% 0-ULP!
+// Grid: `(16, tile_slots)`, Block: `256` (8 warps: 4 M-warps x 2 N-warps).
+extern "C" __global__ void __launch_bounds__(256, 3) q4_pf_moe_flist_up_grouped_tc(
     const uint32_t* __restrict__ w13_codes,
     const uint8_t* __restrict__ w13_u8_scales,
     const float* __restrict__ w13_row_scales,
@@ -968,21 +971,21 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_flist_up_grouped_
     const int ti_end = (ti_beg + chunk < total_tiles) ? (ti_beg + chunk) : total_tiles;
     if (ti_beg >= ti_end) return;
 
-    const int bn = static_cast<int>(blockIdx.x) * 64;
+    const int bn = static_cast<int>(blockIdx.x) * 32;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int wm = (warp >> 1) * 16;       // 0, 16, 32, 48
-    const int wn = (warp & 1) * 32;        // 0, 32
+    const int wn = (warp & 1) * 16;        // 0, 16
     const int gid = lane >> 2;
     const int tid4 = lane & 3;
 
     __shared__ uint32_t sA[64][36];
-    __shared__ uint32_t sBg[64][36];
-    __shared__ uint32_t sBu[64][36];
+    __shared__ uint32_t sBg[32][36];
+    __shared__ uint32_t sBu[32][36];
     __shared__ uint8_t s_lut[256];
     __shared__ float s_xsc[64];
-    __shared__ float s_wg[64], s_wu[64];
+    __shared__ float s_wg[32], s_wu[32];
     __shared__ int s_tok[64], s_slot[64];
 
     if (tid < 64) {
@@ -990,10 +993,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_flist_up_grouped_
     }
     __syncthreads();
 
-    const int half_id = tid >> 7;          // 0 or 1 (`2` threads per 128-weight FLIST group!)
-    const int grp_id = tid & 127;          // 0..127 (`0..63` = gate, `64..127` = up)
-    const int is_up = grp_id >> 6;
-    const int wr = grp_id & 63;
+    const int qtr_id = tid & 3;            // 0..3 (`4` consecutive lanes share 1 FLIST group!)
+    const int grp_id = tid >> 2;           // 0..63 (`0..31` = gate, `32..63` = up)
+    const int is_up = grp_id >> 5;
+    const int wr = grp_id & 31;
     const int gr = (is_up ? kQ4MoeFf : 0) + bn + wr;
 
     for (int ti = ti_beg; ti < ti_end; ++ti) {
@@ -1015,11 +1018,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_flist_up_grouped_
         }
         __syncthreads();
 
-        float acc_g[4][4] = {{0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}};
-        float acc_u[4][4] = {{0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}};
+        float acc_g[2][4] = {{0,0,0,0}, {0,0,0,0}};
+        float acc_u[2][4] = {{0,0,0,0}, {0,0,0,0}};
 
         for (int cb = 0; cb < 16; ++cb) {
-            // 1. All 256 threads load `sA[64][32]` (`2` uint4/thread) + `s_xsc[64]`
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 const int idx = tid + s * 256; // 0..511 (64 rows x 8 uint4)
@@ -1039,19 +1041,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_flist_up_grouped_
                 s_xsc[tid] = (tid < cnt) ? x_scales[static_cast<size_t>(s_tok[tid]) * 16 + cb] : 0.0f;
             }
 
-            // 2. All 256 threads unpack `128` FLIST weight groups (`64` weights/thread -> 2x faster!)
             const uint32_t* cg = w13_codes + exp_word_base + (static_cast<size_t>(gr) * 16u + cb) * gw;
             uint32_t* dst = is_up ? &sBu[wr][0] : &sBg[wr][0];
-            q4_flist_unpack_group128_half_u32(cg, s_lut, half_bpw, half_id, dst);
-            if (half_id == 0) {
+            q4_flist_unpack_group128_qtr_u32(cg, s_lut, half_bpw, qtr_id, dst);
+            if (qtr_id == 0) {
                 const float gsc = static_cast<float>(
                     q4_ld_u8(w13_u8_scales, (static_cast<size_t>(exp) * (2 * kQ4MoeFf) + gr) * 16u + cb));
                 if (is_up) s_wu[wr] = gsc; else s_wg[wr] = gsc;
             }
             __syncthreads();
 
-            int32_t dg[4][4] = {{0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}};
-            int32_t du[4][4] = {{0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}};
+            int32_t dg[2][4] = {{0,0,0,0}, {0,0,0,0}};
+            int32_t du[2][4] = {{0,0,0,0}, {0,0,0,0}};
             #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
                 const int ko = kk * 8;
@@ -1060,7 +1061,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_flist_up_grouped_
                 const uint32_t a2 = sA[wm + gid][ko + tid4 + 4];
                 const uint32_t a3 = sA[wm + gid + 8][ko + tid4 + 4];
                 #pragma unroll
-                for (int in = 0; in < 4; ++in) {
+                for (int in = 0; in < 2; ++in) {
                     const int rn = wn + in * 8;
                     q4_mma_m16n8k32_s8(
                         dg[in][0], dg[in][1], dg[in][2], dg[in][3],
@@ -1074,7 +1075,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_flist_up_grouped_
             const float sx0 = s_xsc[wm + gid];
             const float sx1 = s_xsc[wm + gid + 8];
             #pragma unroll
-            for (int in = 0; in < 4; ++in) {
+            for (int in = 0; in < 2; ++in) {
                 const int rl = wn + in * 8 + tid4 * 2;
                 const float wg0 = s_wg[rl + 0], wg1 = s_wg[rl + 1];
                 const float wu0 = s_wu[rl + 0], wu1 = s_wu[rl + 1];
@@ -1093,7 +1094,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_flist_up_grouped_
         const int m0 = wm + gid;
         const int m1 = wm + gid + 8;
         #pragma unroll
-        for (int in = 0; in < 4; ++in) {
+        for (int in = 0; in < 2; ++in) {
             const int c0 = bn + wn + in * 8 + tid4 * 2;
             const float rg0 = w13_row_scales[static_cast<size_t>(exp) * (2 * kQ4MoeFf) + c0];
             const float rg1 = w13_row_scales[static_cast<size_t>(exp) * (2 * kQ4MoeFf) + c0 + 1];

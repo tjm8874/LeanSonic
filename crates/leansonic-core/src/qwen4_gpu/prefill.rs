@@ -2813,7 +2813,7 @@ impl Qwen4GpuEngine {
                             ];
                             self.launch(
                                 self.fns.pf_moe_flist_up_grouped_tc,
-                                (Q4_MOE_FF / 64) as u32,
+                                (Q4_MOE_FF / 32) as u32,
                                 up_tile_slots,
                                 256,
                                 &mut args,

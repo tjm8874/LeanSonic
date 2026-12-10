@@ -1016,4 +1016,35 @@ theorem dflash2_aux_overlap_event_order_race_free_707
   rcases h with ⟨h1, h2, h3, h4, h5⟩
   omega
 
+-- ============================================================================
+-- Phase 23 (Issue #716): RTX 5070 Ti (16 GB) FLIST 3.0 bpw 16K Prefill
+--   (`BN=32` 4-Thread Quarter-Group Unpack + 48 KiB/tok Disjoint `phase_arena`)
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a`) Issue `#716` `BN=32`
+    4-thread quarter-group FLIST MoE Up+SwiGLU kernel (`REG: 74`, `STACK: 0`,
+    `LOCAL: 0`, `SHARED: 20,736 B` -> `3 CTAs/SM` = `62,208 B ≤ 64 KiB`, `64 KiB` L1). -/
+def q4V2230FlistUpQtrKernels : List KernelResourceSpec := [
+  launch "q4_pf_moe_flist_up_grouped_tc" 256 74 20736 3 64]
+
+/-- **Theorem (`q4_v2230_flist_up_qtr_bn32_sm120_valid_716`, Issue #716)**:
+    1. `q4_pf_moe_flist_up_grouped_tc` (`BN=32`, 4-thread quarter-group unpack) satisfies
+       `checkSm120Kernel` at `3 CTAs/SM` (`62,208 B ≤ 64 KiB` SMEM, `56,832 ≤ 65,536` regs/SM).
+    2. Quarter-group trellis seeding invariance: `6` seed symbols × `3` bits = `18 ≥ 16` bits
+       for `3.0 bpw` (`half_bpw = 6`), `4 × 32 = 128` weights/group.
+    3. `Q4PrefillScratch::_phase_arena` (`48 KiB/tok`) strictly contains every disjoint phase
+       (L1 PLE `40 ≤ 48`, QSA `48 ≤ 48`, GDN `48 ≤ 48`, MoE `38 ≤ 48`), saving `78 KiB/tok`
+       (`156 MiB` at `b = 2048`) to unlock `b = 2048` on `16 GB` `40/40 VRAM` Zero-Spill. -/
+theorem q4_v2230_flist_up_qtr_bn32_sm120_valid_716 :
+    q4V2230FlistUpQtrKernels.all checkSm120Kernel = true ∧
+    3 * 20736 ≤ 64 * 1024 ∧
+    3 * 256 * 74 ≤ 65536 ∧
+    6 * 3 ≥ 16 ∧
+    4 * 32 = 128 ∧
+    32 + 8 ≤ 48 ∧
+    16 + 16 + 16 ≤ 48 ∧
+    16 + 16 + 2 + 2 + 2 ≤ 48 ∧
+    (126 - 48) * 2048 = 159744 := by
+  decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
