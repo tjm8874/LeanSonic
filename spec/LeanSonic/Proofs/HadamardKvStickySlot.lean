@@ -536,4 +536,25 @@ theorem gdn_prompt_end_restore_pos_alignment {S : Type}
       runState step s0 prompt := by
   exact ⟨rfl, hLeSlot, hLtPrompt, hPos, sticky_slot_delta_prefill_eq_cold step s0 prompt t0⟩
 
+/-- Safe Host-RAM ceiling for `PromptParkPool` derived from currently available Host/cgroup RAM
+    (`availHostBytes / 2`, reserving >= 50% headroom against container OOM-Kill; Issue `#683`). -/
+def safePromptParkHostCap (availHostBytes : Nat) : Nat :=
+  availHostBytes / 2
+
+/-- Clamped effective `PromptParkPool` budget (`min requested (safePromptParkHostCap avail)`). -/
+def clampPromptParkBudget (requestedBytes availHostBytes : Nat) : Nat :=
+  Nat.min requestedBytes (safePromptParkHostCap availHostBytes)
+
+/-- **Host / cgroup RAM Safe Clamp Theorem (`#683`)**:
+    `clampPromptParkBudget requested avail` never exceeds the requested default budget,
+    never exceeds `safePromptParkHostCap avail`, and therefore never exceeds `avail`. -/
+theorem prompt_park_budget_clamped_to_host_avail (requestedBytes availHostBytes : Nat) :
+    let eff := clampPromptParkBudget requestedBytes availHostBytes
+    eff ≤ requestedBytes ∧
+    eff ≤ safePromptParkHostCap availHostBytes ∧
+    eff ≤ availHostBytes := by
+  simp only [clampPromptParkBudget, safePromptParkHostCap]
+  refine ⟨Nat.min_le_left _ _, Nat.min_le_right _ _, ?_⟩
+  exact Nat.le_trans (Nat.min_le_right _ _) (Nat.div_le_self _ _)
+
 end LeanSonic.Proofs

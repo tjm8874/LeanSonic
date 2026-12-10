@@ -25,6 +25,74 @@ pub const DEFAULT_BLOCK_TOKENS: usize = 1024;
 /// Content-addressed NVMe segment size (`1 MiB`).
 pub const SEGMENT_BYTES: usize = 1024 * 1024;
 
+/// Linux `statfs::f_type` magic for `tmpfs` (`TMPFS_MAGIC`; #683).
+pub const TMPFS_MAGIC: i64 = 0x0102_1994;
+
+/// Linux `statfs::f_type` magic for `ramfs` (`RAMFS_MAGIC`; #683).
+pub const RAMFS_MAGIC: i64 = 0x8584_58f6;
+
+/// Returns `true` when `f_type` identifies a volatile RAM-backed filesystem (`tmpfs` / `ramfs`; #683).
+#[inline]
+pub const fn is_volatile_ram_fs_type(f_type: i64) -> bool {
+    f_type == TMPFS_MAGIC || f_type == RAMFS_MAGIC
+}
+
+/// Fail-closed validation of a backing filesystem `f_type` for `NvmePrefixCache` (#683).
+/// Rejects `tmpfs` / `ramfs` unless `allow_volatile_fs == true` so container RAM is never
+/// silently double-consumed by disk-tier cache writes.
+pub fn validate_backing_fs_type(f_type: i64, allow_volatile_fs: bool) -> Result<(), String> {
+    if !allow_volatile_fs && is_volatile_ram_fs_type(f_type) {
+        let kind = if f_type == TMPFS_MAGIC {
+            "tmpfs"
+        } else {
+            "ramfs"
+        };
+        return Err(format!(
+            "NvmePrefixCache refused to open on volatile RAM-backed filesystem ({kind}, f_type=0x{f_type:x}); mount persistent storage or pass allow_volatile_fs=true"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_statfs_type(path: &Path) -> Option<i64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    // Walk up to the nearest existing ancestor so we can inspect the mount before `create_dir_all`.
+    let mut cur = path;
+    while !cur.exists() {
+        cur = cur.parent()?;
+    }
+    let c_path = CString::new(cur.as_os_str().as_bytes()).ok()?;
+
+    unsafe extern "C" {
+        fn statfs(path: *const std::ffi::c_char, buf: *mut i64) -> i32;
+    }
+
+    // `f_type` is the first `c_long` (`i64` on 64-bit Linux) field of `struct statfs`.
+    // Allocate a 256-byte zeroed buffer (>= `sizeof(struct statfs)` on all Linux 64-bit ABIs).
+    let mut buf = [0i64; 32];
+    let rc = unsafe { statfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc == 0 {
+        Some(buf[0])
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_linux_statfs_type(_path: &Path) -> Option<i64> {
+    None
+}
+
+fn check_backing_fs_not_volatile(root: &Path, allow_volatile_fs: bool) -> Result<(), String> {
+    if let Some(f_type) = probe_linux_statfs_type(root) {
+        validate_backing_fs_type(f_type, allow_volatile_fs)?;
+    }
+    Ok(())
+}
+
 /// Model/runtime provenance bound into the root seed `H(-1)` of every block-hash chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixCacheScope {
@@ -229,13 +297,32 @@ impl NvmePrefixCache {
     }
 
     /// Open with an explicit segment size (useful for fast unit tests as well as 1 MiB production).
+    /// Fail-closed against volatile `tmpfs` / `ramfs` mounts on Linux (#683).
     pub fn open_with_segment_size(
         root_dir: impl AsRef<Path>,
         disk_budget_bytes: usize,
         block_tokens: usize,
         segment_bytes: usize,
     ) -> Result<Self, String> {
+        Self::open_with_segment_size_opts(
+            root_dir,
+            disk_budget_bytes,
+            block_tokens,
+            segment_bytes,
+            false,
+        )
+    }
+
+    /// Open with explicit segment size and volatile-filesystem opt-in (`allow_volatile_fs`; #683).
+    pub fn open_with_segment_size_opts(
+        root_dir: impl AsRef<Path>,
+        disk_budget_bytes: usize,
+        block_tokens: usize,
+        segment_bytes: usize,
+        allow_volatile_fs: bool,
+    ) -> Result<Self, String> {
         let root = root_dir.as_ref().to_path_buf();
+        check_backing_fs_not_volatile(&root, allow_volatile_fs)?;
         let segments_dir = root.join("segments");
         let manifests_dir = root.join("manifests");
         fs::create_dir_all(&segments_dir).map_err(|e| format!("create segments dir: {e}"))?;
@@ -1105,5 +1192,49 @@ mod streaming_evict_tests {
             .unwrap_err();
         assert!(err.contains("already evicting"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvme_prefix_cache_rejects_tmpfs_and_ramfs_683() {
+        const EXT4_MAGIC: i64 = 0xEF53;
+        const XFS_MAGIC: i64 = 0x5846_5342;
+        const BTRFS_MAGIC: i64 = 0x9123_683E;
+
+        assert!(is_volatile_ram_fs_type(TMPFS_MAGIC));
+        assert!(is_volatile_ram_fs_type(RAMFS_MAGIC));
+        assert!(!is_volatile_ram_fs_type(EXT4_MAGIC));
+        assert!(!is_volatile_ram_fs_type(XFS_MAGIC));
+        assert!(!is_volatile_ram_fs_type(BTRFS_MAGIC));
+
+        let err_tmpfs = validate_backing_fs_type(TMPFS_MAGIC, false).unwrap_err();
+        assert!(err_tmpfs.contains("tmpfs"));
+        let err_ramfs = validate_backing_fs_type(RAMFS_MAGIC, false).unwrap_err();
+        assert!(err_ramfs.contains("ramfs"));
+
+        assert!(validate_backing_fs_type(EXT4_MAGIC, false).is_ok());
+        assert!(validate_backing_fs_type(XFS_MAGIC, false).is_ok());
+        // Explicit opt-in permits tmpfs/ramfs
+        assert!(validate_backing_fs_type(TMPFS_MAGIC, true).is_ok());
+        assert!(validate_backing_fs_type(RAMFS_MAGIC, true).is_ok());
+
+        // On Linux hosts where `/dev/shm` is mounted as `tmpfs`, verify fail-closed live rejection
+        // without creating any directory on `/dev/shm`.
+        #[cfg(target_os = "linux")]
+        {
+            let shm_probe = Path::new("/dev/shm").join(format!(
+                "leansonic_tmpfs_reject_test_{}",
+                std::process::id()
+            ));
+            if probe_linux_statfs_type(Path::new("/dev/shm")) == Some(TMPFS_MAGIC) {
+                let err = NvmePrefixCache::open(&shm_probe, 4 * 1024 * 1024, 1024)
+                    .err()
+                    .expect("NvmePrefixCache::open must fail-closed on /dev/shm tmpfs");
+                assert!(err.contains("tmpfs"));
+                assert!(
+                    !shm_probe.exists(),
+                    "fail-closed tmpfs rejection must not create directories"
+                );
+            }
+        }
     }
 }

@@ -24,6 +24,7 @@ pub mod generated_non_interference;
 pub mod generated_sku_portability;
 pub mod generated_spec;
 pub mod grammar;
+pub mod host_ram;
 pub mod inkling2_dflash2;
 pub mod inkling2_flist;
 pub mod inkling2_gpu;

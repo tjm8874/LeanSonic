@@ -816,16 +816,81 @@ pub fn should_park_or_restore(
     t_h2d_s < t_prefill_s
 }
 
+/// Safe Host-RAM ceiling for `PromptParkPool` derived from currently available Host/cgroup RAM
+/// (`avail_host_bytes / 2`, reserving >= 50% headroom to avoid Linux OOM-Kill; #683).
+/// Mirrors Lean 4 `safePromptParkHostCap` in `HadamardKvStickySlot.lean`.
+#[inline]
+pub const fn safe_prompt_park_host_cap(avail_host_bytes: usize) -> usize {
+    avail_host_bytes / 2
+}
+
+/// Pure helper clamping a requested `PromptParkPool` budget against available Host/cgroup RAM
+/// (`min(requested_bytes, avail_host_bytes / 2)`; #683).
+/// Mirrors Lean 4 `prompt_park_budget_clamped_to_host_avail` in `HadamardKvStickySlot.lean`.
+#[inline]
+pub const fn clamp_prompt_park_budget_to_avail(
+    requested_bytes: usize,
+    avail_host_bytes: usize,
+) -> usize {
+    let cap = safe_prompt_park_host_cap(avail_host_bytes);
+    if requested_bytes < cap {
+        requested_bytes
+    } else {
+        cap
+    }
+}
+
+/// Pure resolver for `PromptParkPool` budget bytes given optional CLI override, optional env
+/// override, and optional probed Host/cgroup available RAM (#683).
+///
+/// Returns `(budget_bytes, exceeded_host_avail)`:
+/// - When neither CLI nor env override is set (default `4 GiB`), automatically clamps to
+///   `safe_prompt_park_host_cap(avail)` whenever `avail_host_bytes` is `Some(avail)`.
+/// - When explicitly overridden via CLI or env, honors the explicit request and sets
+///   `exceeded_host_avail = true` if `requested_bytes > avail` so the caller can log a warning.
+pub fn resolve_prompt_park_budget_bytes_with_avail(
+    cli_gib: Option<usize>,
+    env_gib: Option<usize>,
+    avail_host_bytes: Option<usize>,
+) -> (usize, bool) {
+    let explicit = cli_gib.or(env_gib);
+    match explicit {
+        Some(gib) => {
+            let requested = gib.saturating_mul(1024 * 1024 * 1024);
+            let exceeded = avail_host_bytes.is_some_and(|avail| requested > avail);
+            (requested, exceeded)
+        }
+        None => {
+            let default_bytes = DEFAULT_PROMPT_PARK_GIB.saturating_mul(1024 * 1024 * 1024);
+            let clamped = match avail_host_bytes {
+                Some(avail) => clamp_prompt_park_budget_to_avail(default_bytes, avail),
+                None => default_bytes,
+            };
+            (clamped, false)
+        }
+    }
+}
+
 /// Resolves the Host-RAM parking budget in bytes from CLI override (`--prompt-park-gib`) or
-/// `LEANSONIC_PROMPT_PARK_GIB` env var (falling back to `DEFAULT_PROMPT_PARK_GIB = 4 GiB`).
+/// `LEANSONIC_PROMPT_PARK_GIB` env var (falling back to `DEFAULT_PROMPT_PARK_GIB = 4 GiB`,
+/// automatically clamped to `safe_prompt_park_host_cap(avail_host_ram_bytes)` on Linux hosts and
+/// cgroup-constrained containers; #683).
 pub fn resolve_prompt_park_budget_bytes(cli_gib: Option<usize>) -> usize {
-    let gib = cli_gib.unwrap_or_else(|| {
-        std::env::var("LEANSONIC_PROMPT_PARK_GIB")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_PROMPT_PARK_GIB)
-    });
-    gib.saturating_mul(1024 * 1024 * 1024)
+    let env_gib = std::env::var("LEANSONIC_PROMPT_PARK_GIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let avail = crate::host_ram::probe_available_host_ram_bytes();
+    let (budget, exceeded) = resolve_prompt_park_budget_bytes_with_avail(cli_gib, env_gib, avail);
+    if exceeded {
+        if let Some(avail_bytes) = avail {
+            eprintln!(
+                "[leansonic] WARNING: explicit PromptPark budget ({} MiB) exceeds available Host/cgroup RAM ({} MiB); OOM-Kill risk",
+                budget / (1024 * 1024),
+                avail_bytes / (1024 * 1024),
+            );
+        }
+    }
+    budget
 }
 
 /// Composite key identifying an indivisible parked prompt + recurrent state snapshot.
@@ -1655,5 +1720,78 @@ mod statetier_nvfp4_tests {
         assert!(store
             .peek_longest_pos_for_slot(slot_hit, &p2, p2.len() - 1)
             .is_none());
+    }
+
+    #[test]
+    fn prompt_park_budget_clamped_to_host_avail_boundaries_683() {
+        use super::{
+            clamp_prompt_park_budget_to_avail, resolve_prompt_park_budget_bytes_with_avail,
+            ParkedPromptSnapshot, PromptParkKey, PromptParkPool, DEFAULT_PROMPT_PARK_GIB,
+        };
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+        let default_req = DEFAULT_PROMPT_PARK_GIB * GIB; // 4 GiB
+
+        // 0 B available -> 0 B budget
+        assert_eq!(clamp_prompt_park_budget_to_avail(default_req, 0), 0);
+        assert_eq!(
+            resolve_prompt_park_budget_bytes_with_avail(None, None, Some(0)),
+            (0, false)
+        );
+        // 512 MiB available -> 256 MiB safe cap
+        assert_eq!(
+            clamp_prompt_park_budget_to_avail(default_req, 512 * MIB),
+            256 * MIB
+        );
+        assert_eq!(
+            resolve_prompt_park_budget_bytes_with_avail(None, None, Some(512 * MIB)),
+            (256 * MIB, false)
+        );
+        // 2 GiB available -> 1 GiB safe cap
+        assert_eq!(clamp_prompt_park_budget_to_avail(default_req, 2 * GIB), GIB);
+        // 32 GiB available -> default 4 GiB preserved (no regression on large-RAM hosts)
+        assert_eq!(
+            clamp_prompt_park_budget_to_avail(default_req, 32 * GIB),
+            default_req
+        );
+        assert_eq!(
+            resolve_prompt_park_budget_bytes_with_avail(None, None, Some(32 * GIB)),
+            (default_req, false)
+        );
+        // Unknown host RAM (non-Linux) -> default 4 GiB preserved
+        assert_eq!(
+            resolve_prompt_park_budget_bytes_with_avail(None, None, None),
+            (default_req, false)
+        );
+        // Explicit override exceeding available RAM -> honored with exceeded warning flag
+        assert_eq!(
+            resolve_prompt_park_budget_bytes_with_avail(Some(8), None, Some(2 * GIB)),
+            (8 * GIB, true)
+        );
+        assert_eq!(
+            resolve_prompt_park_budget_bytes_with_avail(Some(1), None, Some(2 * GIB)),
+            (GIB, false)
+        );
+
+        // Tight memory E2E: PromptParkPool never exceeds clamped host budget
+        let (tight_budget, _) =
+            resolve_prompt_park_budget_bytes_with_avail(None, None, Some(2 * MIB));
+        assert_eq!(tight_budget, MIB);
+        let mut pool = PromptParkPool::new(tight_budget);
+        for i in 0..8u32 {
+            let toks: Vec<u32> = (0..1024).map(|k| i * 2000 + k).collect();
+            let key = PromptParkKey::from_tokens("sha", "nvfp4", &toks);
+            let snap = ParkedPromptSnapshot {
+                kv_bytes: vec![i as u8; 400 * 1024],
+                recurrent_bytes: vec![0u8; 4 * 1024],
+            };
+            pool.park(key, toks, snap);
+            assert!(
+                pool.used_bytes() <= tight_budget,
+                "PromptParkPool used_bytes {} exceeded clamped host budget {}",
+                pool.used_bytes(),
+                tight_budget
+            );
+        }
     }
 }
