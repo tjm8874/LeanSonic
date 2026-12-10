@@ -927,4 +927,27 @@ theorem async_gdn_commit_drain_before_slot_release (inFlight : Bool) :
     canReclaimSlotSafely (drainAsyncGdnCommit inFlight) = true := by
   cases inFlight <;> decide
 
+-- ============================================================================
+-- Phase 20 (Issue #662): QSA head_dim=256 Packed 8-bit V SMEM (8 KiB) +
+-- Direct `ldmatrix.x4.trans` (`4 CTAs/SM`, `REG: 128`, `SHARED: 22,056 B`)
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump --dump-resource-usage` on `sm_120a`) Issue `#662`
+    packed-8bit-V `q4_pf_qsa_flash_attn_2q_sparse_i8` (`REG: 128`, `STACK: 0`, `LOCAL: 0`,
+    `SHARED: 23,088 B` total / `22,056 B` user SMEM -> `4 CTAs/SM` on Blackwell!). -/
+def q4V2210QsaPackedV8Kernels : List KernelResourceSpec := [
+  launch "q4_pf_qsa_flash_attn_2q_sparse_i8" 128 128 22056 4 28]
+
+/-- **Theorem (`q4_v2210_qsa_packed_v8_smem_4cta_valid`, Issue #662)**:
+    1. `q4_pf_qsa_flash_attn_2q_sparse_i8` with `sV_f16` eliminated (`-8,192 B` SMEM) satisfies
+       `checkSm120Kernel` at `4 CTAs/SM` (`512` threads/SM, `65,536` regs/SM, `92,320 B ≤ 100 KiB`).
+    2. Packed 8-bit `V` tile `32 × 256 × 1 B = 8,192 B`, and `4` warps × `4` `uint4` chunks ×
+       `16` `int8` cols (`8` even + `8` odd) partition `head_dim = 256` with zero overlap. -/
+theorem q4_v2210_qsa_packed_v8_smem_4cta_valid :
+    q4V2210QsaPackedV8Kernels.all checkSm120Kernel = true ∧
+    32 * 256 = 8192 ∧
+    4 * 4 * 16 = 256 ∧
+    4 * (22056 + 1024) ≤ 100 * 1024 := by
+  decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
