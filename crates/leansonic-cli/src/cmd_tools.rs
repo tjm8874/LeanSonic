@@ -316,7 +316,7 @@ pub(crate) fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
         }
         engine
             .moe_calib_capture
-            .into_inner()
+            .take()
             .ok_or("calibration capture missing")?
     } else {
         let mut engine = Inkling2GpuEngine::load_from_dir_with_spec(
@@ -336,7 +336,7 @@ pub(crate) fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
         }
         engine
             .moe_calib_capture
-            .into_inner()
+            .take()
             .ok_or("calibration capture missing")?
     };
     calib.write_to_file(Path::new(&out_path))?;
