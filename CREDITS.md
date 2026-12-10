@@ -588,6 +588,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Enforcing a strict `<= 25%` of `W` safe cap on protected blocks so oversized system prompts never starve sparse + local attention working sets, with `0-ULP` bypass when `BasinKV` is disabled.
 - **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/basin_kv.rs` (`AuthorityTier`, `RoleSpan`, `AuthorityKvMask`), `crates/leansonic-core/src/{tiktoken.rs,qwen_bpe.rs}`, `crates/leansonic-cli/src/main.rs`, and `spec/LeanSonic/Proofs/BasinKv.lean` (`authority_kv_protected_non_eviction_and_capacity_697`); zero external code copied.
 
+## PTX-Level `mbarrier` / SMEM / TMA Kernel Safety Verification (`v2.23.0+`, Issue `#698`)
+
+- **Projects & Papers:**
+  - `facebookresearch/lean_kernel_verify` (`MIT License`)
+  - `TensorLean` (`arXiv:2612.05654`, `Apache-2.0 License`)
+- **Ideas we learned from:**
+  - Modeling PTX-level `bar.sync`, `mbarrier.{init,arrive,try_wait}`, `cp.async.{commit_group,wait_group}`, TMA 16-byte alignment, SMEM bounds, and circular-buffer stage non-overlap directly in Lean 4;
+  - Pairing formal proofs with a deterministic extractor/auditor and mutation-killing self-test suite (100% rejection of missing barriers, `+16 B` SMEM overflow, stage buffer overlap, and unaligned `bar.sync` counts).
+- **Clean-room implementation:** Implemented independently for LeanSonic in `spec/LeanSonic/Proofs/PtxKernelSafety.lean`, `tools/audit_ptx_lean.py`, and `crates/leansonic-core/tests/ptx_lean_gate.rs`; zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
