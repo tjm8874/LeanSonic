@@ -229,6 +229,25 @@ struct Q4PendingPrefill {
     events: Sender<Q4Event>,
 }
 
+/// Explicit continuous-batch speculative execution mode (`#669` Track 1, `kindlingai/tessera#2784`).
+/// Every transition where `active.len() >= 2` or a pending prefill/resume joins MUST pass through
+/// `demote_to_shared` so no stale `Solo` drafter or async GDN state ever leaks into a shared wave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchSpecMode {
+    Shared,
+    Solo(usize),
+}
+
+impl BatchSpecMode {
+    fn demote_to_shared(&mut self, gpu: &mut Qwen4GpuEngine) -> Result<(), String> {
+        if matches!(self, BatchSpecMode::Solo(_)) {
+            gpu.demote_solo_to_shared()?;
+            *self = BatchSpecMode::Shared;
+        }
+        Ok(())
+    }
+}
+
 struct Q4Active {
     slot: usize,
     cur: u32,
@@ -314,6 +333,7 @@ fn qwen4_scheduler(
     );
     let mut active: Vec<Q4Active> = Vec::new();
     let mut pending: Vec<Q4PendingPrefill> = Vec::new();
+    let mut spec_mode = BatchSpecMode::Shared;
     let chunk_size = yield_cfg.chunk_rows.max(1);
 
     loop {
@@ -345,6 +365,17 @@ fn qwen4_scheduler(
                 }
                 Err(e) => {
                     let _ = job.events.send(Q4Event::Error(e));
+                }
+            }
+        }
+
+        // Issue #669 Track 1 (`tessera#2784` guard): any incoming/pending prefill or resume while
+        // in `Solo(_)` MUST pass through `demote_to_shared` before touching shared GPU scratch.
+        if !pending.is_empty() {
+            if let Err(e) = spec_mode.demote_to_shared(&mut gpu) {
+                for a in active.drain(..) {
+                    let _ = a.events.send(Q4Event::Error(e.clone()));
+                    cache.release_error(a.slot);
                 }
             }
         }
@@ -455,7 +486,19 @@ fn qwen4_scheduler(
         }
 
         if active.is_empty() {
+            let _ = spec_mode.demote_to_shared(&mut gpu);
             continue;
+        }
+
+        // Issue #669 Track 1 invariant: `active.len() >= 2 => spec_mode == BatchSpecMode::Shared`.
+        if active.len() >= 2 {
+            if let Err(e) = spec_mode.demote_to_shared(&mut gpu) {
+                for a in active.drain(..) {
+                    let _ = a.events.send(Q4Event::Error(e.clone()));
+                    cache.release_error(a.slot);
+                }
+                continue;
+            }
         }
 
         // Execute `decode_windows_per_yield` decode rounds (1 round normally; >= 1 when yielding).
@@ -466,7 +509,47 @@ fn qwen4_scheduler(
         };
         for _ in 0..windows {
             if active.is_empty() {
+                let _ = spec_mode.demote_to_shared(&mut gpu);
                 break;
+            }
+            if active.len() == 1 && gpu.can_solo_spec_decode() {
+                let mut a = active.remove(0);
+                spec_mode = BatchSpecMode::Solo(a.slot);
+                let rem = a.max_new.saturating_sub(a.emitted).clamp(1, 7);
+                match gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, rem) {
+                    Ok(emitted_toks) => {
+                        let mut alive = true;
+                        for nt in emitted_toks {
+                            a.hist.push(a.cur);
+                            a.cur = nt;
+                            if alive && !emit_q4(&mut a) {
+                                alive = false;
+                            }
+                        }
+                        if alive {
+                            active.push(a);
+                        } else {
+                            let _ = spec_mode.demote_to_shared(&mut gpu);
+                            cache.release_completed(&gpu, a.slot, a.hist);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = spec_mode.demote_to_shared(&mut gpu);
+                        let _ = a.events.send(Q4Event::Error(e));
+                        cache.release_error(a.slot);
+                        break;
+                    }
+                }
+                continue;
+            }
+            if active.len() >= 2 {
+                if let Err(e) = spec_mode.demote_to_shared(&mut gpu) {
+                    for a in active.drain(..) {
+                        let _ = a.events.send(Q4Event::Error(e.clone()));
+                        cache.release_error(a.slot);
+                    }
+                    break;
+                }
             }
             let slot_ids: Vec<usize> = active.iter().map(|a| a.slot).collect();
             let toks: Vec<u32> = active.iter().map(|a| a.cur).collect();
@@ -1139,5 +1222,218 @@ mod qwen4_668_tests {
             "[668 GATE 4 ABBA N=5] 32K+128 <think>-strip: cold_med={med_a:.2}ms vs warm_med={med_b:.2}ms ({:.1}x faster) | reuse={reuse_pct:.2}% | 5/5 0-ULP PASS",
             med_a / med_b.max(1e-6)
         );
+    }
+
+    #[test]
+    #[ignore = "requires Blackwell GPU, Qwen4-35B-A3B NVFP4 weights, and DFlash2 drafter"]
+    fn qwen4_669_solo_transition_and_sparse_qsa_batch_0ulp_abba() {
+        let weights = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .expect("set Q4_TEST_WEIGHTS_DIR to Qwen4-35B-A3B NVFP4 directory");
+        let drafter = std::env::var("Q4_TEST_DRAFTER_DIR")
+            .expect("set Q4_TEST_DRAFTER_DIR to Qwen4-35B-A3B DFlash2 directory");
+        let max_ctx = 8192usize;
+        let mut gpu =
+            Qwen4GpuEngine::load_from_dir(Path::new(&weights), max_ctx).expect("load Qwen4 GPU");
+        gpu.init_slots(4).expect("init_slots(4)");
+        gpu.load_dflash2(Some(Path::new(&drafter)))
+            .expect("load DFlash2 drafter");
+
+        // Helper: Solo --spec 0 exact reference for `n_steps` tokens from `prompt`
+        let solo_ref = |eng: &mut Qwen4GpuEngine, prompt: &[u32], n_steps: usize| -> Vec<u32> {
+            eng.reset_slot(0).unwrap();
+            let mut cur = eng.prefill_slot_chunk(0, prompt, true).unwrap();
+            let mut out = vec![cur];
+            for _ in 1..n_steps {
+                cur = eng.forward_batch_decode_slots(&[0], &[cur]).unwrap()[0];
+                out.push(cur);
+            }
+            out
+        };
+
+        // Gate 3a + 3b: pos = 2040..2060 boundary crossing + mixed Dense (<2048) & Sparse (>=2048)
+        // + C=2 -> C=1 (Solo spec_decode_slot_solo) -> C=2 (demote_solo_to_shared + batch verify)
+        let p_cross: Vec<u32> = (0..2040).map(|i| 100 + (i as u32 % 4000)).collect();
+        let p_dense: Vec<u32> = (0..512).map(|i| 600 + (i as u32 % 2000)).collect();
+        let p_sparse: Vec<u32> = (0..4096).map(|i| 900 + (i as u32 % 3000)).collect();
+
+        let ref_cross = solo_ref(&mut gpu, &p_cross, 32);
+        let ref_dense = solo_ref(&mut gpu, &p_dense, 32);
+        let ref_sparse = solo_ref(&mut gpu, &p_sparse, 32);
+
+        // Run mixed batch: Slot 0 @ pos=2040 (crosses 2048!) & Slot 1 @ pos=512 (stays <2048)
+        gpu.reset_slot(0).unwrap();
+        gpu.reset_slot(1).unwrap();
+        let mut c0 = gpu.prefill_slot_chunk(0, &p_cross, true).unwrap();
+        let mut c1 = gpu.prefill_slot_chunk(1, &p_dense, true).unwrap();
+        let mut out0 = vec![c0];
+        let mut out1 = vec![c1];
+        let mut h0 = p_cross.clone();
+        let mut h1 = p_dense.clone();
+
+        // Phase 1: C=2 batch verify crossing pos=2040..2060 (both slots together!)
+        assert!(gpu.can_verify_batch_slots(&[0, 1], 8));
+        while out0.len() < 20 && out1.len() < 20 {
+            let res = gpu.spec_decode_batch_slots(&[0, 1], &[c0, c1], 7).unwrap();
+            for &nt in &res[0].0 {
+                h0.push(c0);
+                c0 = nt;
+                out0.push(nt);
+            }
+            for &nt in &res[1].0 {
+                h1.push(c1);
+                c1 = nt;
+                out1.push(nt);
+            }
+        }
+        assert_eq!(
+            &out0[..out0.len().min(32)],
+            &ref_cross[..out0.len().min(32)],
+            "Gate 3b pos=2040..2060 boundary crossing 0-ULP mismatch on slot 0"
+        );
+        assert_eq!(
+            &out1[..out1.len().min(32)],
+            &ref_dense[..out1.len().min(32)],
+            "Gate 3b mixed dense slot 1 0-ULP mismatch"
+        );
+        println!(
+            "[669 PASS] Gate 3b (pos=2040..2060 boundary + mixed Dense/Sparse batch) 0-ULP exact ({} / {} toks)",
+            out0.len(),
+            out1.len()
+        );
+
+        // Phase 2: C=2 -> C=1 (slot 0 completes; slot 1 promotes to Solo spec_decode_slot_solo!)
+        let mut mode = BatchSpecMode::Solo(1);
+        while out1.len() < 32 {
+            let em = gpu.spec_decode_slot_solo(1, &h1, c1, 7).unwrap();
+            for nt in em {
+                h1.push(c1);
+                c1 = nt;
+                out1.push(nt);
+            }
+        }
+        assert_eq!(
+            &out1[..32],
+            &ref_dense[..32],
+            "Gate 3a C=1 Solo promotion on non-zero slot 1 0-ULP mismatch"
+        );
+
+        // Phase 3: C=1 -> C=2 (demote_to_shared + new 4K Sparse QSA slot 2 joins slot 1!)
+        mode.demote_to_shared(&mut gpu).unwrap();
+        assert_eq!(mode, BatchSpecMode::Shared);
+        gpu.reset_slot(2).unwrap();
+        let mut c2 = gpu.prefill_slot_chunk(2, &p_sparse, true).unwrap();
+        let mut out2 = vec![c2];
+        assert!(
+            gpu.can_verify_batch_slots(&[1, 2], 8),
+            "pos >= 2048 Sparse QSA slot MUST be eligible for verify_batch_slots"
+        );
+        while out2.len() < 32 {
+            let res = gpu.spec_decode_batch_slots(&[1, 2], &[c1, c2], 7).unwrap();
+            for &nt in &res[0].0 {
+                c1 = nt;
+            }
+            for &nt in &res[1].0 {
+                c2 = nt;
+                out2.push(nt);
+            }
+        }
+        assert_eq!(
+            &out2[..32],
+            &ref_sparse[..32],
+            "Gate 3a/3b C=1->C=2 demote + 4K Sparse QSA batch verify 0-ULP mismatch"
+        );
+        println!("[669 PASS] Gate 3a (C=2 -> C=1 Solo(slot 1) -> demote_to_shared -> C=2 4K Sparse) 0-ULP exact!");
+
+        // Gate 4 (ABBA N=5): 4K context, C=4 Sparse QSA DFlash2 vs M=1 unspeculated fallback + C=1 tail Solo spec vs M=1
+        // Use a realistic structured prompt token sequence for DFlash2 acceptance.
+        let tok_path = if Path::new(&weights).join("tokenizer.json").exists() {
+            Path::new(&weights).join("tokenizer.json")
+        } else {
+            Path::new(&weights)
+                .join("tokenizer-compat")
+                .join("tokenizer.json")
+        };
+        let tok = QwenBpeTokenizer::load_from_file(&tok_path).expect("load tokenizer");
+        let base_text = "Write a concise Python implementation of binary search with type annotations and unit tests. ".repeat(220);
+        let p4k: Vec<u32> = tok.encode(&base_text).into_iter().take(4096).collect();
+        let gen_n = 64usize;
+
+        let mut base_c4_tps = Vec::new();
+        let mut opt_c4_tps = Vec::new();
+        let mut base_c1_tps = Vec::new();
+        let mut opt_c1_tps = Vec::new();
+
+        for _ in 0..5 {
+            // A: Baseline M=1 unspeculated at 4K (C=4)
+            let mut cs = [0u32; 4];
+            for (s, c_slot) in cs.iter_mut().enumerate() {
+                gpu.reset_slot(s).unwrap();
+                *c_slot = gpu.prefill_slot_chunk(s, &p4k, true).unwrap();
+            }
+            let t0 = Instant::now();
+            for _ in 0..gen_n {
+                let nxt = gpu.forward_batch_decode_slots(&[0, 1, 2, 3], &cs).unwrap();
+                cs.copy_from_slice(&nxt);
+            }
+            base_c4_tps.push((4 * gen_n) as f64 / t0.elapsed().as_secs_f64());
+
+            // B: Optimized Sparse QSA verify_batch_slots at 4K (C=4)
+            for (s, c_slot) in cs.iter_mut().enumerate() {
+                gpu.reset_slot(s).unwrap();
+                *c_slot = gpu.prefill_slot_chunk(s, &p4k, true).unwrap();
+            }
+            let t1 = Instant::now();
+            let mut emitted_tot = 0usize;
+            while emitted_tot < 4 * gen_n {
+                let res = gpu.spec_decode_batch_slots(&[0, 1, 2, 3], &cs, 7).unwrap();
+                for s in 0..4 {
+                    emitted_tot += res[s].0.len();
+                    if let Some(&last) = res[s].0.last() {
+                        cs[s] = last;
+                    }
+                }
+            }
+            opt_c4_tps.push(emitted_tot as f64 / t1.elapsed().as_secs_f64());
+
+            // A: C=1 tail baseline M=1 on slot 1
+            gpu.reset_slot(1).unwrap();
+            let mut c_solo = gpu.prefill_slot_chunk(1, &p4k, true).unwrap();
+            let t2 = Instant::now();
+            for _ in 0..gen_n {
+                c_solo = gpu.forward_batch_decode_slots(&[1], &[c_solo]).unwrap()[0];
+            }
+            base_c1_tps.push(gen_n as f64 / t2.elapsed().as_secs_f64());
+
+            // B: C=1 tail optimized Solo spec_decode_slot_solo on slot 1
+            gpu.reset_slot(1).unwrap();
+            let mut c_opt = gpu.prefill_slot_chunk(1, &p4k, true).unwrap();
+            let mut h_opt = p4k.clone();
+            let t3 = Instant::now();
+            let mut em1 = 0usize;
+            while em1 < gen_n {
+                let em = gpu.spec_decode_slot_solo(1, &h_opt, c_opt, 7).unwrap();
+                for nt in em {
+                    h_opt.push(c_opt);
+                    c_opt = nt;
+                    em1 += 1;
+                }
+            }
+            opt_c1_tps.push(em1 as f64 / t3.elapsed().as_secs_f64());
+        }
+        base_c4_tps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        opt_c4_tps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        base_c1_tps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        opt_c1_tps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[669 GATE 4 ABBA N=5 @ 4K] C=4 Sparse QSA: M=1 {:.1} -> DFlash2 {:.1} tok/s ({:.2}x) | C=1 Tail (slot 1): M=1 {:.1} -> Solo DFlash2 {:.1} tok/s ({:.2}x)",
+            base_c4_tps[2],
+            opt_c4_tps[2],
+            opt_c4_tps[2] / base_c4_tps[2],
+            base_c1_tps[2],
+            opt_c1_tps[2],
+            opt_c1_tps[2] / base_c1_tps[2],
+        );
+        assert!(opt_c4_tps[2] > base_c4_tps[2] * 1.5);
+        assert!(opt_c1_tps[2] > base_c1_tps[2] * 1.5);
     }
 }

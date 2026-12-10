@@ -2304,6 +2304,158 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_deco
     }
 }
 
+// Q3a-m. Multi-Slot Verify (`B = C * M <= 256`, `M in 2..=8`) QSA Indexer Prep + 4-Token Block
+// Pooling + Raw-K Snapshot (`Grid: (5, B)`, `Block: 128`, Issue #669 Track 2).
+extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_prep_m(
+    const float* __restrict__ idx_proj_b,     // [B, 640]
+    const uint16_t* __restrict__ iq_norm_w,   // [128] BF16
+    const uint16_t* __restrict__ ik_norm_w,   // [128] BF16
+    const float* __restrict__ inv_freq32,     // [32]
+    const uint64_t* __restrict__ irk_ptrs,    // [C] -> float[4, 128]
+    const uint64_t* __restrict__ ibk_ptrs,    // [C] -> uint16_t[max_blocks, 128]
+    const int* __restrict__ step_metas,       // [B, 2] -> step_metas[row * 2 + 1] = pos
+    int m_per_slot,
+    int zero_centered,
+    float* __restrict__ idx_q_out_b,          // Optional [B, 4, 128] F32 (nullptr if all dense)
+    float* __restrict__ raw_k_snap_out) {     // [B, 128] F32 for accepted-prefix ring commit
+    const int blk = blockIdx.x;
+    const int row = static_cast<int>(blockIdx.y);
+    const int sl = row / m_per_slot;
+    const int row_base = sl * m_per_slot;
+    const int base_pos = step_metas[row_base * 2 + 1];
+    const int pos = step_metas[row * 2 + 1];
+    const int d = threadIdx.x;
+    const int warp = d >> 5;
+    const int lane = d & 31;
+    __shared__ float s_vec[128], s_red[4];
+
+    if (blk < 4) {
+        if (idx_q_out_b == nullptr) return;
+        const float qv = idx_proj_b[static_cast<size_t>(row) * 640u + blk * 128 + d];
+        const float sq = warp_sum(qv * qv);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        const float inv = ptx_rsqrt_nr((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / 128.0f) + 1e-6f);
+        const float gw = bf16_to_f32(iq_norm_w[d]) + (zero_centered ? 1.0f : 0.0f);
+        s_vec[d] = qv * inv * gw;
+        __syncthreads();
+        float out = s_vec[d];
+        if (d < kQ4RopeD) {
+            const int pair = d & 31;
+            float s, c;
+            ptx_sincos_reduced(static_cast<float>(pos) * inv_freq32[pair], &s, &c);
+            const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
+            out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        }
+        idx_q_out_b[(static_cast<size_t>(row) * 4u + blk) * 128u + d] = out;
+    } else {
+        const float rk_cur = idx_proj_b[static_cast<size_t>(row) * 640u + 512u + d];
+        if (raw_k_snap_out != nullptr) {
+            raw_k_snap_out[static_cast<size_t>(row) * 128u + d] = rk_cur;
+        }
+        if ((pos & 3) == 3) {
+            const float* idx_raw_k_ring = reinterpret_cast<const float*>(irk_ptrs[sl]);
+            uint16_t* idx_block_k_fp16 = reinterpret_cast<uint16_t*>(ibk_ptrs[sl]);
+            auto get_rk = [&](int lag) -> float {
+                const int u = pos - lag;
+                if (u < base_pos) {
+                    return idx_raw_k_ring[(u & 3) * 128 + d];
+                }
+                const int src_row = row_base + (u - base_pos);
+                return idx_proj_b[static_cast<size_t>(src_row) * 640u + 512u + d];
+            };
+            const float pooled = 0.25f * (get_rk(3) + get_rk(2) + get_rk(1) + get_rk(0));
+            const float sq = warp_sum(pooled * pooled);
+            if (lane == 0) s_red[warp] = sq;
+            __syncthreads();
+            const float inv = ptx_rsqrt_nr((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / 128.0f) + 1e-6f);
+            const float gw = bf16_to_f32(ik_norm_w[d]) + (zero_centered ? 1.0f : 0.0f);
+            s_vec[d] = pooled * inv * gw;
+            __syncthreads();
+            const int g_start = pos - 3;
+            float out = s_vec[d];
+            if (d < kQ4RopeD) {
+                const int pair = d & 31;
+                float s, c;
+                ptx_sincos_reduced(static_cast<float>(g_start) * inv_freq32[pair], &s, &c);
+                const float x0 = s_vec[pair], x1 = s_vec[pair + 32];
+                out = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+            }
+            idx_block_k_fp16[static_cast<size_t>(pos >> 2) * 128u + d] = f32_to_f16(out);
+        }
+    }
+}
+
+// Q3a-rc. 1-Launch Multi-Slot QSA `idx_raw_k_ring` Accepted-Prefix Commit across all 10 QSA layers
+// (`Grid: (1, C, 10)`, `Block: 128`, Issue #669 Track 2).
+extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_ring_commit_all(
+    const float* __restrict__ qsa_idx_k_snap, // [10, snap_max_b, 128] F32
+    const uint64_t* __restrict__ d_slot_ptrs, // [121, 32] u64; irk at (61 + qi * 6 + 4) * 32 + sl
+    const int* __restrict__ slot_pos0,        // [C]
+    const int* __restrict__ commit_keeps,     // [C]
+    int m_per_slot,
+    int snap_max_b) {
+    const int sl = static_cast<int>(blockIdx.y);
+    const int qi = static_cast<int>(blockIdx.z);
+    const int d = threadIdx.x;
+    const int k_keep = commit_keeps[sl];
+    if (k_keep <= 0) return;
+    const int pos0 = slot_pos0[sl];
+    float* idx_raw_k_ring = reinterpret_cast<float*>(d_slot_ptrs[(61 + qi * 6 + 4) * 32 + sl]);
+    const float* layer_snap = qsa_idx_k_snap + (static_cast<size_t>(qi) * static_cast<size_t>(snap_max_b)) * 128u;
+    const int t0 = (k_keep > 4) ? (k_keep - 4) : 0;
+    const int row_base = sl * m_per_slot;
+    for (int t = t0; t < k_keep; ++t) {
+        idx_raw_k_ring[((pos0 + t) & 3) * 128 + d] =
+            layer_snap[static_cast<size_t>(row_base + t) * 128u + d];
+    }
+}
+
+// Q3a-s. Multi-Slot Verify (`sub <= 32` rows) Sparse QSA Block Scorer (`Grid: (score_ctas, sub)`,
+// `Block: 256`, Issue #669 Track 2). Rows with `n_blocks <= 512` early-return cleanly so dense
+// (`< 2048`) and sparse (`>= 2048`) slots can coexist in the same batch at 0-ULP!
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_m(
+    const float* __restrict__ idx_q_b,        // [B, 4, 128] F32
+    const uint64_t* __restrict__ ibk_ptrs,    // [C] -> uint16_t[max_blocks, 128]
+    const int* __restrict__ step_metas,       // [B, 2]
+    int row0,
+    int m_per_slot,
+    int mask_stride,
+    float* __restrict__ block_scores_b) {     // [sub, mask_stride]
+    const int local_row = static_cast<int>(blockIdx.y);
+    const int row = row0 + local_row;
+    const int n_blocks = (step_metas[row * 2 + 1] + 1) >> 2;
+    if (n_blocks <= 512) return;
+    const int sl = row / m_per_slot;
+    __shared__ float4 s_q[4][32];
+    if (threadIdx.x < 128) {
+        s_q[threadIdx.x >> 5][threadIdx.x & 31] =
+            reinterpret_cast<const float4*>(idx_q_b + static_cast<size_t>(row) * 512u)[threadIdx.x];
+    }
+    __syncthreads();
+    const uint16_t* idx_block_k_fp16 = reinterpret_cast<const uint16_t*>(ibk_ptrs[sl]);
+    float* block_scores = block_scores_b + static_cast<size_t>(local_row) * static_cast<size_t>(mask_stride);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    for (int blk = blockIdx.x * 8 + warp; blk < n_blocks; blk += gridDim.x * 8) {
+        const uint2 kv2 = reinterpret_cast<const uint2*>(idx_block_k_fp16 + static_cast<size_t>(blk) * 128u)[lane];
+        const float k0 = f16_to_f32(kv2.x & 0xFFFFu);
+        const float k1 = f16_to_f32(kv2.x >> 16);
+        const float k2 = f16_to_f32(kv2.y & 0xFFFFu);
+        const float k3 = f16_to_f32(kv2.y >> 16);
+        float tot = 0.0f;
+        #pragma unroll
+        for (int ih = 0; ih < 4; ++ih) {
+            const float4 qv = s_q[ih][lane];
+            const float d = warp_sum(fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3))));
+            tot += fmaxf(d, 0.0f);
+        }
+        if (lane == 0) {
+            block_scores[blk] = tot * 0.08838834764831845f;
+        }
+    }
+}
+
 // Q3b. Batched Verify CUDA-Graph-Safe QSA Indexer Prep + Ring Commit + Block Scorer (`B <= 16`, `0-ULP` == `Q1`+`Q3` loop!).
 extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_qsa_idx_prep(
     const float* idx_proj_b,                  // [B, 640]

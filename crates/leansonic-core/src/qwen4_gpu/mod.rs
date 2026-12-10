@@ -303,6 +303,9 @@ struct Q4Kernels {
     ms_gdn_ssm_commit_all_persist: CUfunction,
     ms_qsa_norm_rope_kv_write_m: CUfunction,
     ms_qsa_attn_decode_m: CUfunction,
+    ms_qsa_idx_prep_m: CUfunction,
+    ms_qsa_idx_ring_commit_all: CUfunction,
+    ms_qsa_score_blocks_m: CUfunction,
 }
 
 unsafe impl Send for Q4Kernels {}
@@ -595,6 +598,9 @@ impl Q4Kernels {
             ms_gdn_ssm_commit_all_persist: load("q4_ms_gdn_ssm_commit_all_persist")?,
             ms_qsa_norm_rope_kv_write_m: load("q4_ms_qsa_norm_rope_kv_write_m")?,
             ms_qsa_attn_decode_m: load("q4_ms_qsa_attn_decode_m")?,
+            ms_qsa_idx_prep_m: load("q4_ms_qsa_idx_prep_m")?,
+            ms_qsa_idx_ring_commit_all: load("q4_ms_qsa_idx_ring_commit_all")?,
+            ms_qsa_score_blocks_m: load("q4_ms_qsa_score_blocks_m")?,
         })
     }
 }
@@ -1045,7 +1051,9 @@ struct Q4MsVerifySnap {
     h_slot_meta: PinnedHostBuf, // [64] i32: [0..32]=slot_pos0, [32..64]=commit_keeps
     d_slot_pos0: DeviceBuf,     // [32] i32
     d_commit_keeps: DeviceBuf,  // [32] i32
-    verify_graphs: std::collections::HashMap<(usize, usize), CapturedGraphExec>,
+    qsa_idx_k_snap: DeviceBuf,  // [10, max_b, 128] F32 (Issue #669 Track 2)
+    qsa_idx_q_b: DeviceBuf,     // [max_b, 4, 128] F32 (Issue #669 Track 2)
+    verify_graphs: std::collections::HashMap<(usize, usize, bool), CapturedGraphExec>,
     graph_failed: bool,
     // Issue #648: Auxiliary non-blocking stream & events for async GDN/PLE commit beside DFlash 2.
     commit_stream: crate::cuda_ffi::CUstream,

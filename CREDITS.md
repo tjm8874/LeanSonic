@@ -96,6 +96,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `PromptParkPool`, and `GdnPromptEndStore` into `Qwen4BatchServingBackend` and
     `Qwen4GpuServingBackend` with `0-ULP` non-KV checkpoint rewind and bounded bucket overwrite;
     zero external code copied.
+  - Continuous-batch `C = 1` solo speculative promotion with unified `Solo -> Shared` demotion
+    guard and `pos >= 2048` Sparse QSA multi-slot `M = 2..8` verify (`kindlingai/tessera#2784`,
+    `jesdga95/basalt#2101`, MIT / Apache-2.0 — Issue `#669`): clean-room self-audit enforcing
+    unified `BatchSpecMode::demote_to_shared` across all join/resume paths and extending
+    `verify_batch_slots` to Sparse QSA `pos >= 2048` (`0-ULP`); zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
