@@ -135,6 +135,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     (`ashhart/TensorFold#7455` Apache-2.0, `kindlingai/tessera#2829` MIT — Issue `#694`):
     clean-room bounded active-ring serialization (`Q4DF2R01`, `<= 2048` rows) with fail-closed
     `lo = target_pos` clamping on any mismatch or cancelled-prefix reuse; zero external code copied.
+  - QSA Verify hardware `cvt.rn.f16x2.e2m1x2` `--kv nvfp4` unpack, 2-query zero-SMEM dense shared
+    KV sweep, and multi-query shared `idx_block_k_fp16` block scorer (`jesdga95/basalt`
+    `631600e40a` / `9e0ab9b197` / `641cb6f0d2` / `PR #2179`, MIT License — Issue `#693`):
+    clean-room Blackwell adaptation preserving `0-ULP` parity, `STACK: 0`, `LOCAL: 0`, and
+    `<= 64 KiB` SMEM/L1 cliff safety; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 

@@ -1042,9 +1042,11 @@ impl Qwen4GpuEngine {
                                     })
                             );
                             let max_blocks = (self.max_ctx >> 2) + 16;
-                            let score_ctas = (max_blocks.div_ceil(8)).min(256) as u32;
-                            for r0 in (0..b).step_by(32) {
-                                let sub = (b - r0).min(32);
+                            let score_ctas = (max_blocks.div_ceil(8)).min(512) as u32;
+                            let m_u = (m_i32 as usize).max(1);
+                            let rows_per_chunk = (32 / m_u).max(1) * m_u;
+                            for r0 in (0..b).step_by(rows_per_chunk) {
+                                let sub = (b - r0).min(rows_per_chunk);
                                 let mut sel_ptr: CUdeviceptr = 0;
                                 if any_sparse && index_qk_proj.is_some() {
                                     let mut iqo = qsa_idx_q_b_ptr;
@@ -1062,10 +1064,12 @@ impl Qwen4GpuEngine {
                                         (&mut mstride as *mut i32).cast(),
                                         (&mut isc as *mut CUdeviceptr).cast(),
                                     ];
+                                    let n_slots_sub = sub / m_u;
+                                    let q_groups_per_slot = m_u.div_ceil(8);
                                     self.launch_pdl(
                                         self.fns.ms_qsa_score_blocks_m,
                                         score_ctas,
-                                        sub as u32,
+                                        (n_slots_sub * q_groups_per_slot) as u32,
                                         256,
                                         &mut sa,
                                     )?;
@@ -1109,14 +1113,25 @@ impl Qwen4GpuEngine {
                                     (&mut ki8 as *mut i32).cast(),
                                     (&mut sel_ptr as *mut CUdeviceptr).cast(),
                                 ];
-                                self.launch_pdl_3d(
-                                    self.fns.ms_qsa_attn_decode_m,
-                                    2,
-                                    32,
-                                    sub as u32,
-                                    256,
-                                    &mut a2,
-                                )?;
+                                if !any_sparse && m_u >= 2 && m_u.is_multiple_of(2) {
+                                    self.launch_pdl_3d(
+                                        self.fns.ms_qsa_attn_verify_dense_2q,
+                                        2,
+                                        32,
+                                        (sub / 2) as u32,
+                                        256,
+                                        &mut a2[..11],
+                                    )?;
+                                } else {
+                                    self.launch_pdl_3d(
+                                        self.fns.ms_qsa_attn_decode_m,
+                                        2,
+                                        32,
+                                        sub as u32,
+                                        256,
+                                        &mut a2,
+                                    )?;
+                                }
                                 let mut qg = pf_q_gate + (r0 * 4096 * 4) as u64;
                                 let mut out = pf_attn_out + (r0 * 4096 * 4) as u64;
                                 let mut oq = if fuse_qsa_i8 {

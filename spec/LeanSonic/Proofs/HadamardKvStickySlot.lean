@@ -641,4 +641,29 @@ theorem dflash2_ring_restore_range_and_fail_closed_694
       have hBeq : (savedEnd == targetPos) = false := beq_false_of_ne hNe
       simp [hBeq]
 
+-- ============================================================================
+-- Issue #693: QSA Verify Shared KV/Indexer Sweep & 64 KiB SMEM Cliff Safety
+-- ============================================================================
+
+/-- **QSA Verify Shared KV/Indexer Sweep & SMEM Cliff Theorem (`#693`)**:
+    1. In 2-query dense shared-KV verify (`seqLen0 ≤ seqLen1`), setting
+       `iEnd1 = min (iBeg + chunk) seqLen1` and `iEnd0 = min iEnd1 seqLen0` guarantees
+       exact causal bounds (`iEnd0 ≤ seqLen0`, `iEnd1 ≤ seqLen1`) and `iEnd0 ≤ iEnd1`
+       so one shared KV sweep `[iBeg, iEnd1)` serves both queries with zero OOB reads.
+    2. Multi-query shared `idx_block_k_fp16` scorer (`qCnt ≤ 8` queries × `4` heads × `32` `float4`
+       = `16,384 B/CTA`) stays within the `64 KiB` (`65,536 B`) Blackwell SMEM/L1 cliff
+       at `4` CTAs/SM (`4 * 16,384 = 65,536 ≤ 65,536`). -/
+theorem qsa_verify_shared_sweep_and_smem_cliff_693
+    (seqLen0 seqLen1 iBeg chunk qCnt : Nat)
+    (_hSeq : seqLen0 ≤ seqLen1) (hQ : qCnt ≤ 8) :
+    let iEnd1 := Nat.min (iBeg + chunk) seqLen1
+    let iEnd0 := Nat.min iEnd1 seqLen0
+    iEnd0 ≤ seqLen0 ∧
+    iEnd1 ≤ seqLen1 ∧
+    iEnd0 ≤ iEnd1 ∧
+    4 * (qCnt * 4 * 32 * 16) ≤ 65536 := by
+  dsimp only
+  refine ⟨Nat.min_le_right _ _, Nat.min_le_right _ _, Nat.min_le_left _ _, ?_⟩
+  omega
+
 end LeanSonic.Proofs
