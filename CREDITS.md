@@ -580,6 +580,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Clean-room Blackwell microbenchmark passed `CPU == GPU 0-ULP` across all `65,536` seeds, `STACK: 0`, `LOCAL: 0`, `memcheck --padding 65536` `0 errors`, and achieved `1.388×–1.554×` speedup over `Official NVFP4 (4.50 bpw)` on `RTX PRO 5000 72 GB` and `1.459×–1.466×` on `RTX 5070 Ti 16 GB` (`5/5` ABBA wins).
   - Real `Qwen4-35B-A3B` Layer 0 MoE `down_proj` BF16 Weight SNR audit showed `10.18 dB` (`2.50 bpw`) and `12.75 dB` (`3.00 bpw`, `20`-bit seed) vs `20.61 dB` (`Official NVFP4`) and `~16.5 dB` (`FLIST-v2 3.00 bpw`), because `mxf4nvf4`'s mandatory per-16 `FP8` scale consumes `0.50 bpw` of entropy budget. Per LeanSonic's quality-gated Keep-or-Revert discipline, full 40-layer runtime rollout was held back (zero non-interference on production `FLIST-v2` / `NVFP4`), while retaining clean-room `0-ULP` CPU primitives, Lean 4 formal proofs in `spec/LeanSonic/Proofs/FlistQuant.lean`, and two-GPU receipts in `docs/benchmarks/prq_fp4_2612_11878_20261209.{md,json}`.
 
+## AuthorityKV (`arXiv:2612.14376`) Chat-Role Span Protection in BasinKV (`v2.23.0+`, Issue `#697`)
+
+- **Paper:** *"AuthorityKV: Authority-Aware KV Cache Compression for Instruction Hierarchy Preservation"* (`arXiv:2612.14376`, `2026`)
+- **Ideas we learned from:**
+  - Protecting higher-authority `system`/`developer` prompt spans from eviction while prioritizing `tool` spans for eviction under sparse KV working-set pressure, preventing instruction-hierarchy reversal on long agentic contexts;
+  - Enforcing a strict `<= 25%` of `W` safe cap on protected blocks so oversized system prompts never starve sparse + local attention working sets, with `0-ULP` bypass when `BasinKV` is disabled.
+- **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/basin_kv.rs` (`AuthorityTier`, `RoleSpan`, `AuthorityKvMask`), `crates/leansonic-core/src/{tiktoken.rs,qwen_bpe.rs}`, `crates/leansonic-cli/src/main.rs`, and `spec/LeanSonic/Proofs/BasinKv.lean` (`authority_kv_protected_non_eviction_and_capacity_697`); zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

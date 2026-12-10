@@ -394,9 +394,24 @@ impl QwenBpeTokenizer {
 
     /// Multi-turn `Qwen3.8-Flash-Next` ChatML encoder via `PromptSegment` (`Issue #497`).
     pub fn encode_qwen38_chat_turns(&self, turns: &[(&str, &str)], effort: &str) -> Vec<u32> {
+        self.encode_qwen38_chat_turns_with_role_spans(turns, effort)
+            .0
+    }
+
+    /// Multi-turn `Qwen3.8-Flash-Next` ChatML encoder returning exact token-level
+    /// [`crate::basin_kv::RoleSpan`]s for `AuthorityKV` (`#697`, `arXiv:2612.14376`).
+    pub fn encode_qwen38_chat_turns_with_role_spans(
+        &self,
+        turns: &[(&str, &str)],
+        effort: &str,
+    ) -> (Vec<u32>, Vec<crate::basin_kv::RoleSpan>) {
+        use crate::basin_kv::{AuthorityTier, RoleSpan};
         let off = is_qwen_thinking_disabled_effort(effort);
-        let mut segs = Vec::with_capacity(turns.len() * 5 + 8);
+        let mut out = Vec::new();
+        let mut spans = Vec::with_capacity(turns.len() + 1);
         for &(role, content) in turns {
+            let turn_start = out.len();
+            let mut segs = Vec::with_capacity(8);
             segs.push(PromptSegment::Control(QWEN_TOK_IM_START));
             segs.push(PromptSegment::UntrustedText(canonical_chat_role(role)));
             if role.trim().eq_ignore_ascii_case("tool") {
@@ -410,18 +425,32 @@ impl QwenBpeTokenizer {
             }
             segs.push(PromptSegment::Control(QWEN_TOK_IM_END));
             segs.push(PromptSegment::UntrustedText("\n"));
+            out.extend(self.encode_segments(&segs));
+            spans.push(RoleSpan {
+                start: turn_start,
+                end: out.len(),
+                tier: AuthorityTier::from_role(role),
+            });
         }
-        segs.push(PromptSegment::Control(QWEN_TOK_IM_START));
-        segs.push(PromptSegment::UntrustedText("assistant\n"));
-        segs.push(PromptSegment::Control(QWEN_TOK_THINK_OPEN));
+        let gen_start = out.len();
+        let mut tail_segs = Vec::with_capacity(6);
+        tail_segs.push(PromptSegment::Control(QWEN_TOK_IM_START));
+        tail_segs.push(PromptSegment::UntrustedText("assistant\n"));
+        tail_segs.push(PromptSegment::Control(QWEN_TOK_THINK_OPEN));
         if off {
-            segs.push(PromptSegment::UntrustedText("\n\n"));
-            segs.push(PromptSegment::Control(QWEN_TOK_THINK_CLOSE));
-            segs.push(PromptSegment::UntrustedText("\n\n"));
+            tail_segs.push(PromptSegment::UntrustedText("\n\n"));
+            tail_segs.push(PromptSegment::Control(QWEN_TOK_THINK_CLOSE));
+            tail_segs.push(PromptSegment::UntrustedText("\n\n"));
         } else {
-            segs.push(PromptSegment::UntrustedText("\n"));
+            tail_segs.push(PromptSegment::UntrustedText("\n"));
         }
-        self.encode_segments(&segs)
+        out.extend(self.encode_segments(&tail_segs));
+        spans.push(RoleSpan {
+            start: gen_start,
+            end: out.len(),
+            tier: AuthorityTier::Normal,
+        });
+        (out, spans)
     }
 
     /// Formats a user message using `Qwen4-35B-A3B`'s official `Qwen4ChatEncoder` (`encoding_qwen4.py`)

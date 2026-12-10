@@ -324,4 +324,122 @@ theorem qwen4_nvfp4_basin_host_1m_fits_32gb_ram :
     kv1M + engramSsdCache + osAndSpill ≤ 32 * gib := by
   decide
 
+-- ============================================================================
+-- 6. AuthorityKV Chat-Role Span Protection & 25% Safe Cap (Issue #697)
+-- ============================================================================
+
+/-- Maximum `Protected` (`system`/`developer`) blocks allowed under `AuthorityKV` (`<= 25%` of `W`). -/
+def authorityMaxProtectedBlocks (cfg : BasinKvLayout) : Nat :=
+  (cfg.maxWorkingSet / 4) / cfg.blockSize
+
+/-- Number of `Protected` blocks admitted from `protectedCand` within sparse budget `kKeep`. -/
+def authorityProtectedKeep (cfg : BasinKvLayout) (protectedCand kKeep : Nat) : Nat :=
+  Nat.min protectedCand (Nat.min kKeep (authorityMaxProtectedBlocks cfg))
+
+/-- Number of `Normal` blocks admitted after `Protected` blocks. -/
+def authorityNormalKeep (cfg : BasinKvLayout) (protectedCand normalCand kKeep : Nat) : Nat :=
+  Nat.min normalCand (kKeep - authorityProtectedKeep cfg protectedCand kKeep)
+
+/-- Number of `Demoted` (`tool`) blocks admitted only from leftover sparse budget. -/
+def authorityDemotedKeep
+    (cfg : BasinKvLayout) (protectedCand normalCand demotedCand kKeep : Nat) : Nat :=
+  let used := authorityProtectedKeep cfg protectedCand kKeep +
+              authorityNormalKeep cfg protectedCand normalCand kKeep
+  Nat.min demotedCand (kKeep - used)
+
+/-- **AuthorityKV Protected Non-Eviction & 25% Safe Capacity Theorem (#697)**:
+    1. Protected tokens never exceed `W / 4` (`25%` of working set `W`).
+    2. Total admitted sparse blocks (`Protected + Normal + Demoted`) never exceed `kKeep ≤ sparseBlocks`,
+       so the `O(1)` working-set invariant `|Sinks| + |Sparse| + |Local| ≤ W` is preserved.
+    3. Every `Protected` candidate block within `min(kKeep, maxProtectedBlocks)` is retained with
+       zero eviction. -/
+theorem authority_kv_protected_non_eviction_and_capacity_697
+    (cfg : BasinKvLayout) (protectedCand normalCand demotedCand kKeep : Nat)
+    (_hBs : 0 < cfg.blockSize)
+    (hValid : validWorkingSet cfg)
+    (hKeep : kKeep ≤ cfg.sparseBlocks) :
+    let pKeep := authorityProtectedKeep cfg protectedCand kKeep
+    let nKeep := authorityNormalKeep cfg protectedCand normalCand kKeep
+    let dKeep := authorityDemotedKeep cfg protectedCand normalCand demotedCand kKeep
+    pKeep * cfg.blockSize ≤ cfg.maxWorkingSet / 4 ∧
+    pKeep + nKeep + dKeep ≤ kKeep ∧
+    cfg.sinks + (pKeep + nKeep + dKeep) * cfg.blockSize + cfg.localWindow ≤ cfg.maxWorkingSet ∧
+    (protectedCand ≤ Nat.min kKeep (authorityMaxProtectedBlocks cfg) → pKeep = protectedCand) := by
+  dsimp only [authorityProtectedKeep, authorityNormalKeep, authorityDemotedKeep,
+    authorityMaxProtectedBlocks]
+  have hpCap : Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) ≤
+      cfg.maxWorkingSet / 4 / cfg.blockSize :=
+    Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _)
+  have hpTok :
+      Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) * cfg.blockSize ≤
+        cfg.maxWorkingSet / 4 := by
+    calc
+      Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) * cfg.blockSize
+          ≤ (cfg.maxWorkingSet / 4 / cfg.blockSize) * cfg.blockSize :=
+        Nat.mul_le_mul_right cfg.blockSize hpCap
+      _ ≤ cfg.maxWorkingSet / 4 := Nat.div_mul_le_self (cfg.maxWorkingSet / 4) cfg.blockSize
+  have hpK : Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) ≤ kKeep :=
+    Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
+  have hnK :
+      Nat.min normalCand (kKeep - Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize))) ≤
+        kKeep - Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) :=
+    Nat.min_le_right _ _
+  have hdK :
+      Nat.min demotedCand
+        (kKeep - (Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) +
+          Nat.min normalCand (kKeep - Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize))))) ≤
+        kKeep - (Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) +
+          Nat.min normalCand (kKeep - Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)))) :=
+    Nat.min_le_right _ _
+  have hSum :
+      Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) +
+        Nat.min normalCand (kKeep - Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize))) +
+        Nat.min demotedCand
+          (kKeep - (Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) +
+            Nat.min normalCand (kKeep - Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)))))
+        ≤ kKeep := by
+    omega
+  have hWs :
+      cfg.sinks +
+        (Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) +
+          Nat.min normalCand (kKeep - Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize))) +
+          Nat.min demotedCand
+            (kKeep - (Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) +
+              Nat.min normalCand (kKeep - Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)))))) *
+          cfg.blockSize +
+        cfg.localWindow ≤ cfg.maxWorkingSet := by
+    have hMul :
+        (Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) +
+          Nat.min normalCand (kKeep - Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize))) +
+          Nat.min demotedCand
+            (kKeep - (Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)) +
+              Nat.min normalCand (kKeep - Nat.min protectedCand (Nat.min kKeep (cfg.maxWorkingSet / 4 / cfg.blockSize)))))) *
+          cfg.blockSize ≤ cfg.sparseBlocks * cfg.blockSize :=
+      Nat.mul_le_mul_right cfg.blockSize (Nat.le_trans hSum hKeep)
+    unfold validWorkingSet workingSetTokens at hValid
+    omega
+  refine ⟨hpTok, hSum, hWs, ?_⟩
+  intro hFit
+  exact Nat.min_eq_left hFit
+
+/-- **AuthorityKV Demoted Eviction Priority Theorem (#697)**:
+    Whenever `Protected + Normal` candidates saturate `kKeep`, `Demoted` (`tool`) blocks receive `0`
+    slots (strictly evicted before `Protected` and `Normal` blocks). -/
+theorem authority_kv_demoted_evicted_before_normal_697
+    (cfg : BasinKvLayout) (protectedCand normalCand demotedCand kKeep : Nat)
+    (hSaturated : kKeep ≤ authorityProtectedKeep cfg protectedCand kKeep + normalCand) :
+    authorityDemotedKeep cfg protectedCand normalCand demotedCand kKeep = 0 := by
+  unfold authorityDemotedKeep authorityNormalKeep
+  dsimp only
+  have hn : kKeep - authorityProtectedKeep cfg protectedCand kKeep ≤ normalCand := by omega
+  have hMin : Nat.min normalCand (kKeep - authorityProtectedKeep cfg protectedCand kKeep) =
+      kKeep - authorityProtectedKeep cfg protectedCand kKeep := by
+    simp only [Nat.min_def]
+    split <;> omega
+  rw [hMin]
+  have hSub : kKeep - (authorityProtectedKeep cfg protectedCand kKeep +
+      (kKeep - authorityProtectedKeep cfg protectedCand kKeep)) = 0 := by omega
+  rw [hSub]
+  simp
+
 end LeanSonic.Proofs.BasinKv

@@ -197,6 +197,18 @@ impl TiktokenBpe {
 
     /// Build `Inkling-2-Mini` multi-turn chat prompt token IDs via `PromptSegment` (`Issue #497`).
     pub fn encode_inkling2_chat_turns(&self, turns: &[(&str, &str)], effort: &str) -> Vec<u32> {
+        self.encode_inkling2_chat_turns_with_role_spans(turns, effort)
+            .0
+    }
+
+    /// Build `Inkling-2-Mini` multi-turn chat prompt token IDs together with exact token-level
+    /// [`crate::basin_kv::RoleSpan`]s for `AuthorityKV` (`#697`, `arXiv:2612.14376`).
+    pub fn encode_inkling2_chat_turns_with_role_spans(
+        &self,
+        turns: &[(&str, &str)],
+        effort: &str,
+    ) -> (Vec<u32>, Vec<crate::basin_kv::RoleSpan>) {
+        use crate::basin_kv::{AuthorityTier, RoleSpan};
         let effort_val = match effort.trim().to_ascii_lowercase().as_str() {
             "none" | "off" | "false" | "0" | "0.0" => "0",
             "minimal" => "0.1",
@@ -206,28 +218,53 @@ impl TiktokenBpe {
             _ => "0.9",
         };
         let sys_txt = format!("Thinking effort level: {effort_val}");
-        let mut segs = Vec::with_capacity(turns.len() * 4 + 4);
-        segs.push(PromptSegment::Control(TOK_MSG_SYSTEM));
-        segs.push(PromptSegment::Control(TOK_CONTENT_TEXT));
-        segs.push(PromptSegment::UntrustedText(&sys_txt));
-        segs.push(PromptSegment::Control(TOK_END_MESSAGE));
+        let mut out = Vec::new();
+        let mut spans = Vec::with_capacity(turns.len() + 1);
+
+        let sys_start = out.len();
+        let init_segs = [
+            PromptSegment::Control(TOK_MSG_SYSTEM),
+            PromptSegment::Control(TOK_CONTENT_TEXT),
+            PromptSegment::UntrustedText(&sys_txt),
+            PromptSegment::Control(TOK_END_MESSAGE),
+        ];
+        out.extend(encode_prompt_segments(
+            &init_segs,
+            |s, buf| buf.extend(self.encode_ordinary(s)),
+            is_inkling2_control_token,
+        ));
+        spans.push(RoleSpan {
+            start: sys_start,
+            end: out.len(),
+            tier: AuthorityTier::Protected,
+        });
+
         for &(role, content) in turns {
             let role_tok = match role.trim().to_ascii_lowercase().as_str() {
                 "assistant" | "model" => TOK_MSG_MODEL,
                 "tool" => TOK_MSG_TOOL,
-                "system" => TOK_MSG_SYSTEM,
+                "system" | "developer" => TOK_MSG_SYSTEM,
                 _ => TOK_MSG_USER,
             };
-            segs.push(PromptSegment::Control(role_tok));
-            segs.push(PromptSegment::Control(TOK_CONTENT_TEXT));
-            segs.push(PromptSegment::UntrustedText(content));
-            segs.push(PromptSegment::Control(TOK_END_MESSAGE));
+            let turn_start = out.len();
+            let turn_segs = [
+                PromptSegment::Control(role_tok),
+                PromptSegment::Control(TOK_CONTENT_TEXT),
+                PromptSegment::UntrustedText(content),
+                PromptSegment::Control(TOK_END_MESSAGE),
+            ];
+            out.extend(encode_prompt_segments(
+                &turn_segs,
+                |s, buf| buf.extend(self.encode_ordinary(s)),
+                is_inkling2_control_token,
+            ));
+            spans.push(RoleSpan {
+                start: turn_start,
+                end: out.len(),
+                tier: AuthorityTier::from_role(role),
+            });
         }
-        encode_prompt_segments(
-            &segs,
-            |s, out| out.extend(self.encode_ordinary(s)),
-            is_inkling2_control_token,
-        )
+        (out, spans)
     }
 
     pub fn decode_tokens(&self, tokens: &[u32]) -> String {

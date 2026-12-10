@@ -1586,6 +1586,14 @@ impl Qwen38GpuEngine {
         self.ctx.sync_compute()
     }
 
+    /// Attach chat-role [`crate::basin_kv::RoleSpan`]s for `AuthorityKV` (`#697`).
+    /// Strict `0-ULP` no-op when `BasinKV` (`--sparse-kv`) is disabled.
+    pub fn set_basin_kv_authority_spans(&mut self, spans: &[crate::basin_kv::RoleSpan]) {
+        if let Some(ref bkv) = self.basin_kv {
+            bkv.borrow_mut().set_authority_spans(spans);
+        }
+    }
+
     pub fn reset(&mut self) -> Result<(), String> {
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;

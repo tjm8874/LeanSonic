@@ -1972,9 +1972,9 @@ impl ServingBackend for InklingGpuServingBackend {
                 .as_deref()
                 .unwrap_or(&self.default_effort)
         };
-        let prompt_ids = self
+        let (prompt_ids, role_spans) = self
             .tok
-            .encode_inkling2_chat_turns(&request_chat_turns(req), effort);
+            .encode_inkling2_chat_turns_with_role_spans(&request_chat_turns(req), effort);
         let max_new = req.max_tokens.clamp(1, 8192);
 
         let mut gpu = self
@@ -1982,6 +1982,7 @@ impl ServingBackend for InklingGpuServingBackend {
             .lock()
             .map_err(|_| "GPU engine mutex poisoned".to_string())?;
         gpu.reset()?;
+        gpu.set_basin_kv_authority_spans(&role_spans);
         if prompt_ids.len() + max_new > gpu.max_ctx {
             return Err(format!(
                 "prompt_tokens ({}) + max_tokens ({max_new}) exceeds server max_ctx ({})",
@@ -2089,9 +2090,9 @@ impl ServingBackend for QwenGpuServingBackend {
                 .unwrap_or(&self.default_effort)
         };
         let thinking_off = is_qwen_thinking_disabled_effort(effort);
-        let prompt_ids = self
+        let (prompt_ids, role_spans) = self
             .tok
-            .encode_qwen38_chat_turns(&request_chat_turns(req), effort);
+            .encode_qwen38_chat_turns_with_role_spans(&request_chat_turns(req), effort);
         let max_new = req.max_tokens.clamp(1, 32768);
 
         let mut guard = self
@@ -2125,6 +2126,7 @@ impl ServingBackend for QwenGpuServingBackend {
             }
             0
         };
+        gpu.set_basin_kv_authority_spans(&role_spans);
         if prompt_ids.len() + max_new > gpu.max_ctx {
             slots.release_free(0);
             return Err(format!(

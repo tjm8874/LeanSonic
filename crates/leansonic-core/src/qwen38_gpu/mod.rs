@@ -2003,6 +2003,12 @@ impl Q38BasinKvRuntime {
         }
     }
 
+    pub(super) fn set_authority_spans(&mut self, spans: &[crate::basin_kv::RoleSpan]) {
+        for st in &mut self.stores {
+            st.set_authority_role_spans(spans);
+        }
+    }
+
     fn reset(&mut self) {
         self.global_eff_pos = 0;
         for st in &mut self.stores {
