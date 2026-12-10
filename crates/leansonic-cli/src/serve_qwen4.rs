@@ -106,12 +106,19 @@ impl Q4SlotCacheManager {
         // We try `acquire_with_eviction_info` only after checking checkpoint match if no strict hit.
         let has_strict_hit = self.peek_has_strict_prefix_hit(prompt);
         if !has_strict_hit {
-            if let Some((slot_id, ckpt)) = self
+            let ckpt_restore = if let Some((slot_id, ckpt)) = self
                 .slots
                 .find_and_acquire_checkpoint_slot(prompt, &mut self.gdn_store)
             {
-                match gpu.restore_slot_prompt_end_checkpoint(slot_id, &ckpt) {
-                    Ok(restored_pos) if restored_pos == ckpt.prompt_end_pos => {
+                let expected_pos = ckpt.prompt_end_pos;
+                let res = gpu.restore_slot_prompt_end_checkpoint(slot_id, ckpt);
+                Some((slot_id, expected_pos, res))
+            } else {
+                None
+            };
+            if let Some((slot_id, expected_pos, res)) = ckpt_restore {
+                match res {
+                    Ok(restored_pos) if restored_pos == expected_pos => {
                         self.ckpt_restores += 1;
                         return Ok((slot_id, restored_pos));
                     }

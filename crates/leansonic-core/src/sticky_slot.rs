@@ -287,16 +287,17 @@ impl StickySlotTable {
         Some(acq)
     }
 
-    /// Issue #668 Track 2 (`<think>` strip / turn-branch recovery):
+    /// Issue #668 Track 2 / #673 (`<think>` strip / turn-branch zero-copy recovery):
     /// Scans `IdleCached` slots for a slot whose cached history shares a common prefix `lcp`
     /// with `prompt` AND has a slot-bound `GdnPromptEndCheckpoint` at `0 < T0 <= lcp < prompt.len()`
     /// whose `prefix_hash` matches `prompt[..T0]`. Acquires the slot with the longest valid `T0`
-    /// WITHOUT resetting its append-only QSA KV `[0, T0)`.
-    pub fn find_and_acquire_checkpoint_slot(
+    /// WITHOUT resetting its append-only QSA KV `[0, T0)` and returns a zero-copy borrow
+    /// `&GdnPromptEndCheckpoint` (`0 B` host payload allocation/copy per hit).
+    pub fn find_and_acquire_checkpoint_slot<'a>(
         &mut self,
         prompt: &[u32],
-        store: &mut GdnPromptEndStore,
-    ) -> Option<(usize, GdnPromptEndCheckpoint)> {
+        store: &'a mut GdnPromptEndStore,
+    ) -> Option<(usize, &'a GdnPromptEndCheckpoint)> {
         if prompt.len() <= 1 {
             return None;
         }
@@ -316,7 +317,7 @@ impl StickySlotTable {
             }
         }
         let (slot_id, target_pos) = best?;
-        let ckpt = store.take_clone_for_slot(slot_id, prompt, target_pos)?;
+        let ckpt = store.get_for_slot(slot_id, prompt, target_pos)?;
         self.slots[slot_id] = StickySlotState::Active;
         self.total_acquisitions += 1;
         self.cache_hits += 1;
@@ -1361,13 +1362,14 @@ impl GdnPromptEndStore {
         best_pos
     }
 
-    /// Clones the matching checkpoint at `(slot_id, target_pos)` and updates LRU hit counters.
-    pub fn take_clone_for_slot(
+    /// Returns a zero-copy borrow of the matching checkpoint at `(slot_id, target_pos)` and
+    /// updates LRU recency & hit counters without cloning the payload (`0 B` copied, `#673`).
+    pub fn get_for_slot(
         &mut self,
         slot_id: usize,
         prompt: &[u32],
         target_pos: usize,
-    ) -> Option<GdnPromptEndCheckpoint> {
+    ) -> Option<&GdnPromptEndCheckpoint> {
         if target_pos == 0 || target_pos >= prompt.len() {
             self.misses += 1;
             return None;
@@ -1382,7 +1384,7 @@ impl GdnPromptEndStore {
         self.tick = self.tick.saturating_add(1);
         self.entries[idx].last_used = self.tick;
         self.hits += 1;
-        Some(self.entries[idx].clone())
+        Some(&self.entries[idx])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1597,14 +1599,35 @@ mod statetier_nvfp4_tests {
         // Turn 2: client stripped <think> [99, 98, 97] -> prompt2 = [1..=10, 42, 43, 50, 51]
         let mut p2 = p1.clone();
         p2.extend_from_slice(&[42, 43, 50, 51]);
-        // Exact strict-prefix match would fail; checkpoint match MUST recover T0 = 10 on slot 0!
-        let (slot_hit, ckpt) = slots
-            .find_and_acquire_checkpoint_slot(&p2, &mut store)
-            .expect("must recover T0 = 10 checkpoint after <think> strip");
-        assert_eq!(slot_hit, acq1.slot_id);
-        assert_eq!(ckpt.prompt_end_pos, 10);
-        assert_eq!(ckpt.extra_non_kv, vec![0xAA]);
+        // Exact strict-prefix match would fail; checkpoint match MUST recover T0 = 10 on slot 0
+        // with 0 B host payload clone (#673)!
+        let (slot_hit, first_ptr) = {
+            let (slot_hit, ckpt) = slots
+                .find_and_acquire_checkpoint_slot(&p2, &mut store)
+                .expect("must recover T0 = 10 checkpoint after <think> strip");
+            assert_eq!(slot_hit, acq1.slot_id);
+            assert_eq!(ckpt.prompt_end_pos, 10);
+            assert_eq!(ckpt.extra_non_kv, vec![0xAA]);
+            (slot_hit, ckpt.ssm_blob.as_ptr())
+        };
         assert_eq!(store.hits, 1);
+
+        // Issue #673: Repeated hit on the same checkpoint MUST NOT consume or clone payload (same ptr!)
+        let mut hist2 = p1.clone();
+        hist2.extend_from_slice(&[77, 78, 79]);
+        slots.release_cached(slot_hit, hist2);
+        let second_ptr = {
+            let (slot_hit2, ckpt2) = slots
+                .find_and_acquire_checkpoint_slot(&p2, &mut store)
+                .expect("repeated hit must succeed without consuming entry");
+            assert_eq!(slot_hit2, acq1.slot_id);
+            ckpt2.ssm_blob.as_ptr()
+        };
+        assert_eq!(
+            first_ptr, second_ptr,
+            "zero-copy borrow must return identical payload pointer (0 B host clone)"
+        );
+        assert_eq!(store.hits, 2);
 
         // Track 3: 100 consecutive turns on slot 0 MUST stay strictly bounded <= max_entries (8)
         for turn in 0..100usize {
