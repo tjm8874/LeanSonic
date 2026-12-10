@@ -13,7 +13,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
 
-![RTX PRO 5000 72GB v2.21.0 ベンチマークインフォグラフィック](./docs/benchmarks/rtx_pro5000_72gb_v2210.ja.svg)
+![RTX PRO 5000 72GB v2.23.0 ベンチマークインフォグラフィック](./docs/benchmarks/rtx_pro5000_72gb_v2230.ja.svg)
 
 | モデル ＆ プロファイル | VRAM 常駐量 | `16K` Prefill | Solo (`B=1`) | 投機 (`C=1`) | 最大並列 (`C=32`, `gen 256`) | 最大コンテキスト |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -21,16 +21,16 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 | **`Inkling-2-Mini NVFP4`** | **`18.4 GiB`** | **`15,881 tok/s`** | `194.2 tok/s` | `713 tok/s` (`DFlash2`) | — | `512K`（`BasinKV`） |
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432 tok/s` (`MTP`) | — | `256K+`（`NVFP4` KV） |
 
-- **補足・公平比較注記（`#644`〜`#664`・`RTX PRO 5000 72 GB`・`Qwen4-35B-A3B NVFP4` vs `Basalt v0.7.2+ 14e0a6c21`）**:
-  - **LeanSonic 優位項目**: `C=1` `Solo`（`276.3 / 275.8 / 276.8` vs `261.8 / 265.5 / 265.9`、**`+3.9%–5.5%`**）、`C=16`/`C=32` 並列 `DFlash2` vs `Basalt pc=0`（`C=16` **`4,130.8`** vs `4,040.3` [`+2.2%`]、`C=32` **`5,028.7`** `INT8` / **`5,035.8`** `NVFP4` [最高 `5,114.2`、`v2.21.0` `#621` `3,940.3` から `+27.8%`] vs `4,553.8` [**`+10.4%–10.6%`**]、`100% 0-ULP`）、専用 `NVFP4` KV Prefill（`16K` **`24,287.7`** / `25,270.5` opt-in、`64K` **`22,268.9`** / `23,594.4` opt-in、`5,760 B/tok`、`1M` を `28.6 GiB`）、VRAM/Host RAM 効率（`CU_LIMIT_STACK_SIZE` **`+122–144 MiB`** 空き VRAM、`POSIX_FADV_DONTNEED` **`-24.6 GiB`** OS キャッシュ、`--ple-quant iq4_nl` **`13.46 GiB`** / `--engram-ssd` **`0.25 GiB`**）、および独立カーネル再検証済み `2,575` 本の Lean 4 定理（`leanchecker` + `con-ron --verified`）。
+- **補足・公平比較注記（`#644`〜`#704`・`RTX PRO 5000 72 GB`・`Qwen4-35B-A3B NVFP4` vs `Basalt v0.7.2+ 14e0a6c21`）**:
+  - **LeanSonic 優位項目**: `C=1` `Solo`（`276.3 / 275.8 / 276.8` vs `261.8 / 265.5 / 265.9`、**`+3.9%–5.5%`**）、`C=16`/`C=32` 並列 `DFlash2` vs `Basalt pc=0`（`C=16` **`4,130.8`** vs `4,040.3` [`+2.2%`]、`C=32` **`5,028.7`** `INT8` / **`5,035.8`** `NVFP4` [最高 `5,114.2`、`v2.21.0` `#621` `3,940.3` から `+27.8%`] vs `4,553.8` [**`+10.4%–10.6%`**]、`100% 0-ULP`）、**長文脈 `DFlash2` Recall ＆ Sparse Verify（`v2.22.0`〜`v2.23.0`, `#693`/`#704`, `0-ULP`）**：`16K` Recall **`732.2 tok/s`**（`+50.7%`）・`64K` Recall **`319.0`**（`+39.0%`）・`128K` Recall **`250.8`**（`+41.3%`・二峰性分散ゼロ）・`64K` Non-Recall **`555.0`**（`+12.3%`）・`C=16 4K` Sparse QSA Verify **`+8.39%`**、専用 `NVFP4` KV Prefill（`16K` **`24,287.7`** / `25,270.5` opt-in、`64K` **`22,268.9`** / `23,594.4` opt-in、`5,760 B/tok`、`1M` を `28.6 GiB`）、VRAM/Host RAM 効率（`CU_LIMIT_STACK_SIZE` **`+122–144 MiB`** 空き VRAM、`POSIX_FADV_DONTNEED` **`-24.6 GiB`** OS キャッシュ、`--ple-quant iq4_nl` **`13.46 GiB`** / `--engram-ssd` **`0.25 GiB`**）、および `#698` PTX `mbarrier`/SMEM/TMA 安全性ゲートを含む独立再検証済み **`2,575` 本の Lean 4 定理（`41` モジュール）**（`leanchecker` + `con-ron --verified`）。
   - **`Basalt 14e0a6c21` 優位項目**: `INT8` KV Cold Prefill（`16K` `27,106.3` vs LeanSonic **`25,285.3`** [最高 `25,395.2`, `#662`+`#663`] / `25,892.1` opt-in、`64K` `25,338.6` vs **`23,486.6`** [`#662`] / `24,270.4` opt-in）、`C=1` `DFlash2`（`struct` `1,038.6` vs `1,015.7` [`-2.2%`]、`conv` `495.0` vs `387.9`、`prose` `421.7` vs `374.5`）、および `pc=6` 並列 `DFlash2`（`C=16` `4,912.6`、`C=32` `5,639.9`）。
-- **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**高並列 `C=16/32`（`#651`）**](./docs/benchmarks/high_concurrency_c16_c32_20261209.md) · [**直接対決 vs `Basalt v0.7.2+`（`#644`）**](./docs/benchmarks/rival_basalt_qwen4_20261209.md) · [16 GB `RTX 5070 Ti` 実用上限 (`v2.19.0`)](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md) · [`cuda_next.py` 2 構成 (`v2.20.0`)](./docs/benchmarks/cuda_next_576_20261207.md) · [**`PRO 5000` `cuda_next.py` v0.5.0（`v2.21.0`）**](./docs/benchmarks/cuda_next_578_20261208.md)。
+- **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**適応 Suffix `DFlash2`（`#704`）**](./docs/benchmarks/adaptive_suffix_704_20261210.md) · [**16 GB 公式 `NVFP4` `2.6–3.7×`（`#703`）**](./docs/benchmarks/rtx5070ti_16gb_int8_dflash2_20261210.md) · [**高並列 `C=16/32`（`#651`）**](./docs/benchmarks/high_concurrency_c16_c32_20261209.md) · [**直接対決 vs `Basalt v0.7.2+`（`#644`）**](./docs/benchmarks/rival_basalt_qwen4_20261209.md) · [16 GB 実用上限 (`v2.19.0`)](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md) · [`PRO 5000` `cuda_next.py` v0.5.0（`v2.21.0`）](./docs/benchmarks/cuda_next_578_20261208.md)。
 
-### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.20.0+`）
+### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.23.0`）
 
-実機 `RTX 5070 Ti 16 GB` で用途別の 2 モードを実証済み（全点 `0-ULP`・`memcheck 0 errors`）：**最高速モード（`FLIST 3.0 bpw` `40/40 VRAM` Zero-Spill：Solo `162.6`/`169.0 tok/s` `7.39×`・`16K` `2,225 tok/s`・`C=4` `439.5 tok/s`）** と **最高精度＆超長文脈モード（公式 `NVFP4` `KLD 0.0015` ＋ In-Place NVFP4 BasinKV `5,760 B/tok` ＋ `--kv nvfp4` 時 `ExactFp32` 待機 GDN 既定 [`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md) ＋ `--engram-ssd` `O_DIRECT` による RAM `20.3〜38.1 GiB` 解放）**：
+実機 `RTX 5070 Ti 16 GB` で用途別の 2 モードを実証済み（全点 `0-ULP`・`memcheck 0 errors`）：**最高精度＆超長文脈モード（公式 `NVFP4` `KLD 0.0015` — `#703` 自動最適化：`Q8 lm_head` `-509 MiB` ＋ Solo/`DFlash2` 両対応 `BevyRunaheadCache` により Solo `155.5〜163.6 tok/s` `2.61×〜2.75×`、`DFlash2` `struct` `184.9 tok/s` `2.11×` / `conv` `110.3` `3.05×` / `prose` `131.1` `3.74×`・`0` OOM、さらに In-Place NVFP4 BasinKV `5,760 B/tok` ＋ `ExactFp32` 待機 GDN 既定 [`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md) ＋ `--engram-ssd` `O_DIRECT` で RAM `20.3〜38.1 GiB` 解放）** と **ゼロスピル高速モード（`FLIST 3.0 bpw` `40/40 VRAM` Zero-Spill：Solo `162.6`/`169.0 tok/s` `7.39×`・`16K` `2,225 tok/s`・`C=4` `439.5 tok/s`）**：
 
-![RTX 5070 Ti 16GB 高速化後ベンチマークインフォグラフィック](./docs/benchmarks/rtx5070ti_16gb_v2200.ja.svg)
+![RTX 5070 Ti 16GB v2.23.0 ベンチマークインフォグラフィック](./docs/benchmarks/rtx5070ti_16gb_v2230.ja.svg)
 
 | 主メモリ | Engram RAM 常駐 | Engram NVMe SSD (`--engram-ssd`) | 推奨並列構成（`512K` / `1M`） |
 | :---: | :---: | :---: | :--- |
@@ -41,8 +41,9 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 | Real `RTX 5070 Ti` Speed (`FLIST 3.0 bpw`) | **`2,225 tok/s`** (`16K` Cold Prefill) | **`169.0 tok/s`** Code Decode | **`439.5 tok/s`** `C=4` Code |
 | :--- | :---: | :---: | :---: |
+| Real `RTX 5070 Ti` Speed (`Official NVFP4`, `#703`) | **`163.6 tok/s`** Solo (`2.75×`, `0-ULP`) | **`184.9 tok/s`** `DFlash2` `struct` (`2.11×`) | **`219.5 tok/s`** `C=8` (`0` OOM) |
 
-*（注：並列コンテキスト上限は公式 `NVFP4` Bevy Spill + BasinKV 基準。公式 `NVFP4` の実機速度は `16K` Solo `60.3` / `64K` `56.7` / `C=8` `219.5 tok/s`、`FLIST 3.0 bpw` は `40/40 VRAM` Zero-Spill のため主メモリ余裕はさらに大きくなります。）*
+*（注：並列コンテキスト上限は公式 `NVFP4` Bevy Spill + BasinKV 基準。公式 `NVFP4` 実機速度は `#703` で `2.61×〜3.74×` 高速化済み（Solo `155.5〜163.6 tok/s`・`DFlash2` `110.3〜184.9 tok/s`・`5/5` ABBA 全勝・`0-ULP`：[詳細レシート](./docs/benchmarks/rtx5070ti_16gb_int8_dflash2_20261210.md)）。`FLIST 3.0 bpw` は `40/40 VRAM` Zero-Spill のため主メモリ余裕はさらに大きくなります。）*
 
 ---
 
@@ -172,15 +173,15 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 ## 最新リリース（直近 5 件）
 
-全リリース履歴（`v0.1.0`〜`v2.21.0`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+全リリース履歴（`v0.1.0`〜`v2.23.0`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
-| **`v2.21.0`** | `2026-12-08` | **`RTX PRO 5000 72 GB` × `cuda_next.py` v0.5.0 2 トラック最適化（`#578`）**: `cvt.rn.f16x2.e2m1x2` NVFP4 QSA TC Prefill（`16K` `22,974 tok/s` `2.77×`・`64K` `21,460` `2.73×`・追加 SMEM `0 B`）、`16×`/`8×` CTA 粗粒化 GDN、`M=64` `0-ULP` Proxy LM Head（`C=32` `4,002 tok/s` `+6.97%`・`C=8` `2,722` `+4.69%`・`5/5` ABBA 全勝）、`CALL.REL.NOINC: 0`、`memcheck 0 errors` | [JA](./docs/releases/v2.21.0_report.ja.md) / [EN](./docs/releases/v2.21.0_report.md) |
+| **`v2.23.0`** | `2026-12-10` | **16 GB 公式 `NVFP4` `2.61×〜3.74×`（`#703`）＋長文 Recall `+39〜51%`（`#704`）＋ PTX Lean 4 安全性ゲート（`#698`）＋ `AuthorityKV`（`#697`）＋ Zero-Copy `PromptParkPool`（`#701`）**: 実機 `RTX 5070 Ti 16 GB` 公式 `NVFP4` Solo `155.5〜163.6 tok/s`・`DFlash2` `184.9`（`struct`）/`110.3〜131.1`（`conv`/`prose`・`0` OOM）、`PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s`（`0-ULP`）、`2,575` Lean 4 定理（`41` モジュール）、`memcheck 0 errors` | [JA](./docs/releases/v2.23.0_report.ja.md) / [EN](./docs/releases/v2.23.0_report.md) |
+| **`v2.22.0`** | `2026-12-10` | **Sparse QSA Verify（`#693`）＋ GDN 持続状態融合（`#694`）＋ DFlash2 BasinKV（`#696`）**: `C=16 4K` Sparse QSA Verify `+8.39%`、`C=1 64K` `+3.09%`、`C=1 32K` ドラフター BasinKV `+4.2%`、`C=32` 並列 `DFlash2` `5,036 tok/s`（`0-ULP`）、`memcheck 0 errors` | [JA](./docs/releases/v2.22.0_report.ja.md) / [EN](./docs/releases/v2.22.0_report.md) |
+| **`v2.21.0`** | `2026-12-08` | **`RTX PRO 5000 72 GB` × `cuda_next.py` v0.5.0 2 トラック最適化（`#578`）**: `cvt.rn.f16x2.e2m1x2` NVFP4 QSA TC Prefill（`16K` `22,974 tok/s` `2.77×`・`64K` `21,460` `2.73×`・追加 SMEM `0 B`）、`16×`/`8×` CTA 粗粒化 GDN、`M=64` `0-ULP` Proxy LM Head（`C=32` `4,002 tok/s` `+6.97%`・`5/5` ABBA 全勝）、`CALL.REL.NOINC: 0` | [JA](./docs/releases/v2.21.0_report.ja.md) / [EN](./docs/releases/v2.21.0_report.md) |
 | **`v2.20.0`** | `2026-12-08` | **代表 2 構成 `cuda_next.py` v0.3.0 監査（`#576`）**: FLIST L0 過大見積もり修正で実機 16 GB `RTX 5070 Ti` `40/40 VRAM` Zero-Spill（Solo `162.6`/`169.0 tok/s` `7.4×`・`16K` `2,225`・`C=4` `439.5`・`0-ULP`）＋ FLIST MoE PDL（`5/5` ABBA 全勝） | [JA](./docs/releases/v2.20.0_report.ja.md) / [EN](./docs/releases/v2.20.0_report.md) |
-| **`v2.19.3`** | `2026-12-07` | **初見導線 DX ＆ ベンチ再現性・公平性監査（`#573`, `#574`）**: Requirements・配布バイナリ/`hf download` クイックスタート・GPU なし検証ガイド・`rust-version = "1.89"`・`--weights` 厳格エラー・`lake` 非依存 `check_all_gates.sh`・1 コマンド再現 `tools/repro_headline.sh`＋レシート/Basalt 比較整合化 | [JA](./docs/releases/v2.19.3_report.ja.md) / [EN](./docs/releases/v2.19.3_report.md) |
-| **`v2.19.2`** | `2026-12-07` | **StateTier INT8 × `--kv nvfp4` 監査 ＆ 安全既定化（`#570`）**: 3 アーム＋`1/4/16` 回反復監査を実施し、`--kv nvfp4` 時の待機 GDN 既定を `ExactFp32`（`0-ULP`・`ΔKLD=0.0`）へ安全化（`int8` は明示オプトイン）＋ JSON レシート整合ガード追加 | [JA](./docs/releases/v2.19.2_report.ja.md) / [EN](./docs/releases/v2.19.2_report.md) |
-| **`v2.19.1`** | `2026-12-07` | **27 リリース一斉レッドチーム監査（`#566`）**: 215K 4-Needle `4/4 HIT`（`--kv nvfp4`）、JSON/Tool `15/15`、`<think>` リーク `0`、Combo 1〜3 `memcheck 0 errors`、3 モデル Cross-SKU `0-ULP` 完全一致、根本バグ 4 件修正 | [JA](./docs/releases/v2.19.1_report.ja.md) / [EN](./docs/releases/v2.19.1_report.md) |
+| **`v2.19.3`** | `2026-12-07` | **初見導線 DX ＆ ベンチ再現性・公平性監査（`#573`, `#574`）**: 配布バイナリ/`hf download` クイックスタート・GPU なし検証ガイド・`rust-version = "1.89"`・`--weights` 厳格エラー・`lake` 非依存 `check_all_gates.sh`・1 コマンド再現 `tools/repro_headline.sh` | [JA](./docs/releases/v2.19.3_report.ja.md) / [EN](./docs/releases/v2.19.3_report.md) |
 
 ---
 

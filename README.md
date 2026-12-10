@@ -13,7 +13,7 @@ Verified with `compute-sanitizer --padding 65536` (`0 errors`), `2,575` Lean 4 t
 
 ### 1. Workstation Tier (`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell)
 
-![RTX PRO 5000 72GB v2.21.0 Benchmark Infographic](./docs/benchmarks/rtx_pro5000_72gb_v2210.svg)
+![RTX PRO 5000 72GB v2.23.0 Benchmark Infographic](./docs/benchmarks/rtx_pro5000_72gb_v2230.svg)
 
 | Model & Profile | Resident VRAM | `16K` Prefill | Solo (`B=1`) | Speculative (`C=1`) | Peak Parallel (`C=32`, `gen 256`) | Max Context |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -21,16 +21,16 @@ Verified with `compute-sanitizer --padding 65536` (`0 errors`), `2,575` Lean 4 t
 | **`Inkling-2-Mini NVFP4`** | **`18.4 GiB`** | **`15,881 tok/s`** | `194.2 tok/s` | `713 tok/s` (`DFlash2`) | — | `512K` (`BasinKV`) |
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432 tok/s` (`MTP`) | — | `256K+` (`NVFP4` KV) |
 
-- **Secondary points & fair-comparison notes (`#644`–`#664`, `RTX PRO 5000 72 GB`, `Qwen4-35B-A3B NVFP4` vs `Basalt v0.7.2+ 14e0a6c21`)**:
-  - **Where LeanSonic leads**: `C=1` `Solo` (`276.3 / 275.8 / 276.8` vs `261.8 / 265.5 / 265.9`, **`+3.9%–5.5%`**), `C=16`/`C=32` Batched `DFlash2` vs `Basalt pc=0` (`C=16` **`4,130.8`** vs `4,040.3` [`+2.2%`]; `C=32` **`5,028.7`** `INT8` / **`5,035.8`** `NVFP4` [peak `5,114.2`, up from `3,940.3` in `v2.21.0` `#621`] vs `4,553.8` [**`+10.4%–10.6%`**], `100% 0-ULP`), exclusive `NVFP4` KV Prefill (`16K` **`24,287.7`** / `25,270.5` opt-in, `64K` **`22,268.9`** / `23,594.4` opt-in, `5,760 B/tok`, `1M` in `28.6 GiB`), Host RAM & VRAM efficiency (`CU_LIMIT_STACK_SIZE` **`+122–144 MiB`** free VRAM, `POSIX_FADV_DONTNEED` **`-24.6 GiB`** OS page cache, `--ple-quant iq4_nl` **`13.46 GiB`** / `--engram-ssd` **`0.25 GiB`**), and `2,575` independently re-verified Lean 4 theorems (`leanchecker` + `con-ron --verified`).
+- **Secondary points & fair-comparison notes (`#644`–`#704`, `RTX PRO 5000 72 GB`, `Qwen4-35B-A3B NVFP4` vs `Basalt v0.7.2+ 14e0a6c21`)**:
+  - **Where LeanSonic leads**: `C=1` `Solo` (`276.3 / 275.8 / 276.8` vs `261.8 / 265.5 / 265.9`, **`+3.9%–5.5%`**), `C=16`/`C=32` Batched `DFlash2` vs `Basalt pc=0` (`C=16` **`4,130.8`** vs `4,040.3` [`+2.2%`]; `C=32` **`5,028.7`** `INT8` / **`5,035.8`** `NVFP4` [peak `5,114.2`, up from `3,940.3` in `v2.21.0` `#621`] vs `4,553.8` [**`+10.4%–10.6%`**], `100% 0-ULP`), **Long-Context `DFlash2` Recall & Sparse Verify (`v2.22.0`–`v2.23.0`, `#693`/`#704`, `0-ULP`)**: `16K` Recall **`732.2 tok/s`** (`+50.7%`), `64K` Recall **`319.0`** (`+39.0%`), `128K` Recall **`250.8`** (`+41.3%`, zero bimodal variance), `64K` Non-Recall **`555.0`** (`+12.3%`), `C=16 4K` Sparse QSA Verify **`+8.39%`**, exclusive `NVFP4` KV Prefill (`16K` **`24,287.7`** / `25,270.5` opt-in, `64K` **`22,268.9`** / `23,594.4` opt-in, `5,760 B/tok`, `1M` in `28.6 GiB`), Host RAM & VRAM efficiency (`CU_LIMIT_STACK_SIZE` **`+122–144 MiB`** free VRAM, `POSIX_FADV_DONTNEED` **`-24.6 GiB`** OS page cache, `--ple-quant iq4_nl` **`13.46 GiB`** / `--engram-ssd` **`0.25 GiB`**), and **`2,575` Lean 4 theorems across `41` modules** including the `#698` PTX `mbarrier`/SMEM/TMA safety gate (`leanchecker` + `con-ron --verified`).
   - **Where `Basalt 14e0a6c21` leads**: `INT8` KV Cold Prefill (`16K` `27,106.3` vs LeanSonic **`25,285.3`** [peak `25,395.2`, `#662`+`#663`] / `25,892.1` opt-in; `64K` `25,338.6` vs **`23,486.6`** [`#662`] / `24,270.4` opt-in), `C=1` `DFlash2` (`struct` `1,038.6` vs `1,015.7` [`-2.2%`], `conv` `495.0` vs `387.9`, `prose` `421.7` vs `374.5`), and `pc=6` Batched `DFlash2` (`C=16` `4,912.6`, `C=32` `5,639.9`).
-- **Reproduce & Full Receipts**: **[1-Command Repro (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**High-Concurrency `C=16/32` (`#651`)**](./docs/benchmarks/high_concurrency_c16_c32_20261209.md) · [**Head-to-Head vs `Basalt v0.7.2+` (`#644`)**](./docs/benchmarks/rival_basalt_qwen4_20261209.md) · [16 GB `RTX 5070 Ti` Ceiling (`v2.19.0`)](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md) · [`cuda_next.py` 2-Config (`v2.20.0`)](./docs/benchmarks/cuda_next_576_20261207.md) · [**`PRO 5000` `cuda_next.py` v0.5.0 (`v2.21.0`)**](./docs/benchmarks/cuda_next_578_20261208.md).
+- **Reproduce & Full Receipts**: **[1-Command Repro (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**Adaptive Suffix `DFlash2` (`#704`)**](./docs/benchmarks/adaptive_suffix_704_20261210.md) · [**16 GB `Official NVFP4` `2.6–3.7×` (`#703`)**](./docs/benchmarks/rtx5070ti_16gb_int8_dflash2_20261210.md) · [**High-Concurrency `C=16/32` (`#651`)**](./docs/benchmarks/high_concurrency_c16_c32_20261209.md) · [**Head-to-Head vs `Basalt v0.7.2+` (`#644`)**](./docs/benchmarks/rival_basalt_qwen4_20261209.md) · [16 GB Ceiling (`v2.19.0`)](./docs/benchmarks/qwen4_16gb_ceiling_562_563_20261207.md) · [`PRO 5000` `cuda_next.py` v0.5.0 (`v2.21.0`)](./docs/benchmarks/cuda_next_578_20261208.md).
 
-### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.20.0+`)
+### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.23.0`)
 
-Two verified modes on physical `RTX 5070 Ti 16 GB` (`100% 0-ULP`, `memcheck 0 errors`): **Speed Mode (`FLIST 3.0 bpw`, `40/40 VRAM` Zero-Spill — `162.6`/`169.0 tok/s` Solo `7.39×`, `2,225 tok/s` `16K`, `439.5 tok/s` `C=4`)** and **Max-Accuracy & Ultra-Long Context Mode (`Official NVFP4` `KLD 0.0015` + In-Place NVFP4 BasinKV `5,760 B/tok` + `ExactFp32` Resting GDN default [`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md) + `--engram-ssd` `O_DIRECT` freeing `20.3–38.1 GiB` RAM)**:
+Two verified modes on physical `RTX 5070 Ti 16 GB` (`100% 0-ULP`, `memcheck 0 errors`): **Max-Accuracy & Ultra-Long Context Mode (`Official NVFP4` `KLD 0.0015` — `#703` auto-profile: `Q8 lm_head` `-509 MiB` + `BevyRunaheadCache` for Solo & `DFlash2` → Solo `155.5–163.6 tok/s` `2.61×–2.75×`, `DFlash2` `struct` `184.9 tok/s` `2.11×` / `conv` `110.3` `3.05×` / `prose` `131.1` `3.74×`, `0` OOM, + In-Place NVFP4 BasinKV `5,760 B/tok` + `ExactFp32` Resting GDN default [`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md) + `--engram-ssd` `O_DIRECT` freeing `20.3–38.1 GiB` RAM)** and **Zero-Spill Speed Mode (`FLIST 3.0 bpw`, `40/40 VRAM` Zero-Spill — `162.6`/`169.0 tok/s` Solo `7.39×`, `2,225 tok/s` `16K`, `439.5 tok/s` `C=4`)**:
 
-![RTX 5070 Ti 16GB Post-Acceleration Infographic](./docs/benchmarks/rtx5070ti_16gb_v2200.svg)
+![RTX 5070 Ti 16GB v2.23.0 Benchmark Infographic](./docs/benchmarks/rtx5070ti_16gb_v2230.svg)
 
 | Host RAM | Engram in Host RAM | Engram on NVMe SSD (`--engram-ssd`) | Recommended Multi-Slot Parallel (`512K` / `1M`) |
 | :---: | :---: | :---: | :--- |
@@ -41,8 +41,9 @@ Two verified modes on physical `RTX 5070 Ti 16 GB` (`100% 0-ULP`, `memcheck 0 er
 
 | Real `RTX 5070 Ti` Speed (`FLIST 3.0 bpw`) | **`2,225 tok/s`** (`16K` Cold Prefill) | **`169.0 tok/s`** Code Decode | **`439.5 tok/s`** `C=4` Code |
 | :--- | :---: | :---: | :---: |
+| Real `RTX 5070 Ti` Speed (`Official NVFP4`, `#703`) | **`163.6 tok/s`** Solo (`2.75×`, `0-ULP`) | **`184.9 tok/s`** `DFlash2` `struct` (`2.11×`) | **`219.5 tok/s`** `C=8` (`0` OOM) |
 
-*(Note: Context columns reflect `Official NVFP4` Bevy Spill + BasinKV, which runs at `60.3 tok/s` `16K` Solo / `56.7` `64K` / `219.5 tok/s` `C=8`; `FLIST 3.0 bpw` runs `40/40 VRAM` Zero-Spill with even more Host RAM free.)*
+*(Note: Context columns reflect `Official NVFP4` Bevy Spill + BasinKV, now accelerated `2.61×–3.74×` by `#703` (`155.5–163.6 tok/s` Solo, `110.3–184.9 tok/s` `DFlash2`, `5/5` ABBA wins, `0-ULP` — [receipt](./docs/benchmarks/rtx5070ti_16gb_int8_dflash2_20261210.md)); `FLIST 3.0 bpw` runs `40/40 VRAM` Zero-Spill with even more Host RAM free.)*
 
 ---
 
@@ -172,15 +173,15 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 
 ## Latest Releases (Top 5)
 
-Full engineering archive (`v0.1.0` – `v2.21.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full engineering archive (`v0.1.0` – `v2.23.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
-| **`v2.21.0`** | `2026-12-08` | **`RTX PRO 5000 72 GB` × `cuda_next.py` v0.5.0 2-Track Loop (`#578`)**: Hardware `cvt.rn.f16x2.e2m1x2` NVFP4 QSA TC Prefill (`16K` `22,974 tok/s` `2.77×`, `64K` `21,460` `2.73×`, `0 B` SMEM), `16×`/`8×` CTA-coarsened GDN, `M=64` `0-ULP` proxy LM head (`C=32` `4,002 tok/s` `+6.97%`, `C=8` `2,722` `+4.69%`, `5/5` ABBA wins), `CALL.REL.NOINC: 0`, `memcheck 0 errors` | [EN](./docs/releases/v2.21.0_report.md) / [JA](./docs/releases/v2.21.0_report.ja.md) |
+| **`v2.23.0`** | `2026-12-10` | **16 GB `Official NVFP4` `2.61×–3.74×` (`#703`) + Long-Context Recall `+39–51%` (`#704`) + PTX Lean 4 Safety Gate (`#698`) + `AuthorityKV` (`#697`) + Zero-Copy `PromptParkPool` (`#701`)**: Physical `RTX 5070 Ti 16 GB` `Official NVFP4` Solo `155.5–163.6 tok/s`, `DFlash2` `184.9` (`struct`) / `110.3–131.1` (`conv`/`prose`, `0` OOM); `PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s` (`0-ULP`); `2,575` Lean 4 theorems (`41` modules), `memcheck 0 errors` | [EN](./docs/releases/v2.23.0_report.md) / [JA](./docs/releases/v2.23.0_report.ja.md) |
+| **`v2.22.0`** | `2026-12-10` | **Sparse QSA Verify (`#693`) + GDN Persistent-State Fusion (`#694`) + DFlash2 BasinKV (`#696`)**: `C=16 4K` Sparse QSA Verify `+8.39%`, `C=1 64K` `+3.09%`, `C=1 32K` drafter BasinKV `+4.2%`, `C=32` Batched `DFlash2` `5,036 tok/s` (`0-ULP`), `memcheck 0 errors` | [EN](./docs/releases/v2.22.0_report.md) / [JA](./docs/releases/v2.22.0_report.ja.md) |
+| **`v2.21.0`** | `2026-12-08` | **`RTX PRO 5000 72 GB` × `cuda_next.py` v0.5.0 2-Track Loop (`#578`)**: Hardware `cvt.rn.f16x2.e2m1x2` NVFP4 QSA TC Prefill (`16K` `22,974 tok/s` `2.77×`, `64K` `21,460` `2.73×`, `0 B` SMEM), `16×`/`8×` CTA-coarsened GDN, `M=64` `0-ULP` proxy LM head (`C=32` `4,002 tok/s` `+6.97%`, `5/5` ABBA wins), `CALL.REL.NOINC: 0` | [EN](./docs/releases/v2.21.0_report.md) / [JA](./docs/releases/v2.21.0_report.ja.md) |
 | **`v2.20.0`** | `2026-12-08` | **2-Config `cuda_next.py` v0.3.0 Audit (`#576`)**: Fixed FLIST L0 VRAM over-estimate (`40/40 VRAM` Zero-Spill on real 16 GB `RTX 5070 Ti`: Solo `162.6`/`169.0 tok/s` `7.4×`, `16K` `2,225 tok/s`, `C=4` `439.5`, `0-ULP`) + FLIST MoE PDL (`5/5` ABBA wins) | [EN](./docs/releases/v2.20.0_report.md) / [JA](./docs/releases/v2.20.0_report.ja.md) |
-| **`v2.19.3`** | `2026-12-07` | **Onboarding DX & Benchmark Reproducibility Audit (`#573`, `#574`)**: Added Requirements, prebuilt binary + `hf download` Quickstart, GPU-less verification guide, `rust-version = "1.89"`, fail-closed `--weights` CLI errors, `lake`-optional `check_all_gates.sh`, 1-command `tools/repro_headline.sh` + fixture, and full receipt/Basalt fairness reconciliation | [EN](./docs/releases/v2.19.3_report.md) / [JA](./docs/releases/v2.19.3_report.ja.md) |
-| **`v2.19.2`** | `2026-12-07` | **StateTier INT8 × `--kv nvfp4` Audit & Fail-Safe Default (`#570`)**: 3-arm + `1/4/16`-cycle audit; `--kv nvfp4` defaults safely to `ExactFp32` resting GDN (`0-ULP`, `ΔKLD=0.0`), with `--gdn-rest-quant int8` opt-in & JSON receipt parity guard | [EN](./docs/releases/v2.19.2_report.md) / [JA](./docs/releases/v2.19.2_report.ja.md) |
-| **`v2.19.1`** | `2026-12-07` | **27-Release Surprise Red-Team Audit (`#566`)**: 215K 4-Needle `4/4 HIT` (`--kv nvfp4`), JSON/Tool `15/15`, `0` `<think>` leaks, Combos 1–3 `memcheck 0 errors`, 3-model Cross-SKU `0-ULP` parity, and 4 root-cause fixes | [EN](./docs/releases/v2.19.1_report.md) / [JA](./docs/releases/v2.19.1_report.ja.md) |
+| **`v2.19.3`** | `2026-12-07` | **Onboarding DX & Benchmark Reproducibility Audit (`#573`, `#574`)**: Prebuilt binary + `hf download` Quickstart, GPU-less verification guide, `rust-version = "1.89"`, fail-closed `--weights`, `lake`-optional `check_all_gates.sh`, 1-command `tools/repro_headline.sh` | [EN](./docs/releases/v2.19.3_report.md) / [JA](./docs/releases/v2.19.3_report.ja.md) |
 
 ---
 
