@@ -2571,8 +2571,16 @@ impl Qwen4GpuEngine {
                 }
             }
             let (ssm_blob, conv_f32, _nr, _cols, extra) = self.capture_active_non_kv_state(mode)?;
-            let mut rec =
-                Vec::with_capacity(24 + ssm_blob.len() + conv_f32.len() * 4 + extra.len());
+            // Issue #694: Persist active DFlash 2 KV ring (`[eff_lo, pos)`, <= 2048 rows) so
+            // `PromptParkPool` restore resumes warm speculative drafting immediately (`0 B` if off).
+            let df2_ring_blob = if let Some(df2) = &self.dflash2 {
+                df2.snapshot_cur_seq_ring()?
+            } else {
+                Vec::new()
+            };
+            let mut rec = Vec::with_capacity(
+                32 + ssm_blob.len() + conv_f32.len() * 4 + extra.len() + df2_ring_blob.len(),
+            );
             rec.extend_from_slice(b"Q4RECP01");
             rec.extend_from_slice(&(ssm_blob.len() as u64).to_le_bytes());
             rec.extend_from_slice(&ssm_blob);
@@ -2582,6 +2590,10 @@ impl Qwen4GpuEngine {
             }
             rec.extend_from_slice(&(extra.len() as u64).to_le_bytes());
             rec.extend_from_slice(&extra);
+            if !df2_ring_blob.is_empty() {
+                rec.extend_from_slice(&(df2_ring_blob.len() as u64).to_le_bytes());
+                rec.extend_from_slice(&df2_ring_blob);
+            }
             Ok(crate::sticky_slot::ParkedPromptSnapshot {
                 kv_bytes,
                 recurrent_bytes: rec,
@@ -2722,7 +2734,21 @@ impl Qwen4GpuEngine {
                 return Err("Q4RECP01 extra truncated".into());
             }
             let extra = &rec[rc..rc + extra_len];
-            self.restore_active_non_kv_state(ssm_blob, &conv_f32, mode, extra, true)
+            rc += extra_len;
+            let restored =
+                self.restore_active_non_kv_state(ssm_blob, &conv_f32, mode, extra, true)?;
+            // Issue #694: Restore optional trailing `Q4DF2R01` DFlash 2 KV ring if present
+            // (fail-closed: missing or mismatched ring leaves `lo = restored` safe).
+            if let Some(df2) = &mut self.dflash2 {
+                if rc + 8 <= rec.len() {
+                    let ring_len = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap()) as usize;
+                    rc += 8;
+                    if rc + ring_len <= rec.len() {
+                        let _ = df2.restore_cur_seq_ring(restored, &rec[rc..rc + ring_len])?;
+                    }
+                }
+            }
+            Ok(restored)
         })();
         if slot != 0 {
             self.swap_slot_state(slot);
@@ -2731,5 +2757,36 @@ impl Qwen4GpuEngine {
             }
         }
         res
+    }
+
+    /// Audits DFlash 2 ring `(ctx_end, lo)` alignment against `self.slot_pos(slot)` (`#694`).
+    /// On any mismatch (e.g. cancelled chunked prefill reuse or solo prefix switch), fails closed
+    /// by clamping `lo = target_pos` so stale ring slots are never referenced.
+    pub fn audit_dflash2_slot_alignment(&mut self, slot: usize) -> bool {
+        let target_pos = self.slot_pos(slot);
+        let Some(df2) = &mut self.dflash2 else {
+            return true;
+        };
+        if slot != 0 && df2.select_seq(slot).is_err() {
+            return false;
+        }
+        let ok = df2.audit_cur_seq_alignment(target_pos);
+        if slot != 0 {
+            let _ = df2.select_seq(0);
+        }
+        ok
+    }
+
+    /// Returns `(ctx_end, lo)` of `slot`'s DFlash 2 KV ring if DFlash 2 is loaded (`#694`).
+    pub fn dflash2_slot_ring_state(&mut self, slot: usize) -> Option<(usize, usize)> {
+        let df2 = self.dflash2.as_mut()?;
+        if slot != 0 && df2.select_seq(slot).is_err() {
+            return None;
+        }
+        let st = df2.cur_seq_state();
+        if slot != 0 {
+            let _ = df2.select_seq(0);
+        }
+        Some(st)
     }
 }

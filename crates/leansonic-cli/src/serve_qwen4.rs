@@ -167,6 +167,9 @@ impl Q4SlotCacheManager {
 
         if acq.reuse_len > 0 {
             if gpu.slot_pos(slot) == acq.reuse_len {
+                // Issue #694: Fail-closed DFlash 2 ring alignment audit on live StickySlot reuse
+                // (including cancelled chunked prefill checkpoints).
+                let _ = gpu.audit_dflash2_slot_alignment(slot);
                 if eff_sticky.is_some() {
                     self.respell_hits += 1;
                 }
@@ -1807,5 +1810,137 @@ mod qwen4_668_tests {
             opt_ms[2],
         );
         assert!(base_ms[2] > 20.0 && opt_ms[2] < 1.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn gpu_qwen4_dflash2_park_ring_persistence_and_cancel_694() {
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-dflash2".to_string());
+        let mut gpu =
+            Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), 8192).expect("load qwen4");
+        gpu.init_slots(2).expect("init 2 slots");
+        assert!(
+            gpu.load_dflash2(Some(std::path::Path::new(&df2_dir)))
+                .expect("load dflash2"),
+            "DFlash2 drafter must load"
+        );
+
+        let p_base: Vec<u32> = (0..2200).map(|i| 300 + (i as u32 % 4000)).collect();
+        let mut p_t2 = p_base.clone();
+        p_t2.extend((0..32).map(|i| 15_000 + i));
+        let p_other1: Vec<u32> = (0..64).map(|i| 20_000 + i).collect();
+
+        // Reference: non-parked live slot 0 -> prefill p_base, then delta p_t2, then 64 DFlash2 tokens
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &p_base, true).unwrap();
+        let (ref_end, ref_lo) = gpu.dflash2_slot_ring_state(0).unwrap();
+        assert_eq!(ref_end, p_base.len());
+        assert!(ref_lo < ref_end, "live DFlash2 ring must be populated");
+
+        let run_64 = |gpu: &mut Qwen4GpuEngine,
+                      slot: usize,
+                      start_hist: &[u32],
+                      first_tok: u32|
+         -> (Vec<u32>, f64) {
+            let t0 = Instant::now();
+            let mut hist = start_hist.to_vec();
+            let mut cur = first_tok;
+            let mut out = vec![cur];
+            while out.len() < 64 {
+                let em = gpu.spec_decode_slot_solo(slot, &hist, cur, 7).unwrap();
+                for nt in em {
+                    hist.push(cur);
+                    cur = nt;
+                    out.push(cur);
+                    if out.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            (out, ms)
+        };
+
+        let tok_ref0 = gpu
+            .prefill_slot_chunk(0, &p_t2[p_base.len()..], true)
+            .unwrap();
+        let (ref_out, ref_ms) = run_64(&mut gpu, 0, &p_t2, tok_ref0);
+
+        // Test 1: PromptParkPool park -> evict -> restore -> verify ring preserved (`lo < pos`) & 0-ULP!
+        let mut park_ms_list = Vec::new();
+        for trial in 0..5 {
+            let mut mgr = Q4SlotCacheManager::new(
+                1,
+                2 * 1024 * 1024 * 1024,
+                gpu.kv_is_nvfp4(),
+                gpu.kv_mode_label(),
+            );
+            mgr.gdn_mode = GdnRestQuantMode::ExactFp32;
+            let (s0, _) = mgr.acquire_and_prepare(&mut gpu, &p_base).unwrap();
+            let _ = gpu.prefill_slot_chunk(s0, &p_base, true).unwrap();
+            mgr.release_completed(&gpu, s0, p_base.clone());
+            // Force eviction of slot 0 (`p_base`, 2200 tokens) into PromptParkPool
+            let (s1, _) = mgr.acquire_and_prepare(&mut gpu, &p_other1).unwrap();
+            let _ = gpu.prefill_slot_chunk(s1, &p_other1, true).unwrap();
+            mgr.release_completed(&gpu, s1, p_other1.clone());
+            assert_eq!(mgr.slots.auto_parked_evictions, 1);
+
+            // Restore from PromptParkPool -> DFlash2 ring MUST be restored (`lo < pos`)!
+            let (sr, rr, _) = mgr
+                .acquire_and_prepare_respelled(&mut gpu, &p_t2, None)
+                .unwrap();
+            assert_eq!(rr, p_base.len());
+            assert_eq!(mgr.park_restores, 1);
+            let (rest_end, rest_lo) = gpu.dflash2_slot_ring_state(sr).unwrap();
+            assert_eq!(rest_end, p_base.len());
+            assert!(
+                rest_lo < rest_end,
+                "PromptParkPool restore must recover DFlash2 ring (lo={rest_lo} < end={rest_end})"
+            );
+            let tok0 = gpu.prefill_slot_chunk(sr, &p_t2[rr..], true).unwrap();
+            let (got_out, got_ms) = run_64(&mut gpu, sr, &p_t2, tok0);
+            assert_eq!(
+                got_out, ref_out,
+                "trial {trial}: restored DFlash2 0-ULP mismatch"
+            );
+            park_ms_list.push(got_ms);
+        }
+        park_ms_list.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[694 PASS] PromptParkPool DFlash2 ring restore (lo={ref_lo}..{ref_end}): 5/5 0-ULP exact | live 64-tok={ref_ms:.2} ms, restored median={:.2} ms",
+            park_ms_list[2]
+        );
+
+        // Test 2: Chunked Prefill mid-cancel -> release_cancelled_prefix_checkpoint -> reuse + DFlash2 0-ULP!
+        let mut mgr_c = Q4SlotCacheManager::new(
+            2,
+            2 * 1024 * 1024 * 1024,
+            gpu.kv_is_nvfp4(),
+            gpu.kv_mode_label(),
+        );
+        let (sc0, _) = mgr_c.acquire_and_prepare(&mut gpu, &p_t2).unwrap();
+        let _ = gpu.prefill_slot_chunk(sc0, &p_t2[..1024], false).unwrap();
+        let saved = mgr_c
+            .slots
+            .release_cancelled_prefix_checkpoint(sc0, &p_t2, 1, 1024);
+        assert_eq!(saved, 1024);
+        let (sc1, rc1, _) = mgr_c
+            .acquire_and_prepare_respelled(&mut gpu, &p_t2, None)
+            .unwrap();
+        assert_eq!(sc1, sc0);
+        assert_eq!(rc1, 1024);
+        assert!(gpu.audit_dflash2_slot_alignment(sc1));
+        let tok_c0 = gpu.prefill_slot_chunk(sc1, &p_t2[rc1..], true).unwrap();
+        let (cancel_out, _) = run_64(&mut gpu, sc1, &p_t2, tok_c0);
+        assert_eq!(
+            cancel_out, ref_out,
+            "cancelled-prefix reuse DFlash2 0-ULP mismatch"
+        );
+        println!("[694 PASS] Cancelled chunked prefill reuse + DFlash2 0-ULP exact!");
     }
 }

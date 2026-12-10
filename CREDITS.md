@@ -131,6 +131,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     (`tessera#2818` 2× BF16 GEMV unroll) audited on `sm_120a` (`q4_bf16_gemv_b8` hit 64-reg spill
     ceiling, `q4_bf16_gemv_c4` `-0.02%` neutral) and auto-reverted per Gate 4 ABBA discipline;
     zero external code copied.
+  - `PromptParkPool` DFlash 2 KV ring persistence & fail-closed prefix/cancel boundary audit
+    (`ashhart/TensorFold#7455` Apache-2.0, `kindlingai/tessera#2829` MIT — Issue `#694`):
+    clean-room bounded active-ring serialization (`Q4DF2R01`, `<= 2048` rows) with fail-closed
+    `lo = target_pos` clamping on any mismatch or cancelled-prefix reuse; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 

@@ -1261,6 +1261,135 @@ impl Qwen4DFlash2Drafter {
         (self.ctx_end, self.lo)
     }
 
+    /// Audits that the currently selected sequence's DFlash 2 ring `(ctx_end, lo)` is strictly
+    /// aligned with `target_pos` (`ctx_end == target_pos && lo <= target_pos && target_pos - lo <= Q4_DF2_WINDOW`).
+    /// On any mismatch (e.g. after cancelled chunked prefill reuse or solo prefix switch; `#694`),
+    /// fails closed by clamping `lo = target_pos` so stale ring entries are never read.
+    pub fn audit_cur_seq_alignment(&mut self, target_pos: usize) -> bool {
+        let aligned = self.ctx_end == target_pos
+            && self.lo <= target_pos
+            && target_pos.saturating_sub(self.lo) <= Q4_DF2_WINDOW;
+        if !aligned {
+            self.rewind_cur_seq(target_pos, target_pos);
+        }
+        aligned
+    }
+
+    /// Serializes the active `[eff_lo, ctx_end)` slice (`<= Q4_DF2_WINDOW = 2048` rows) of the
+    /// currently selected sequence's 5-layer K/V rings for `PromptParkPool` persistence (`#694`).
+    /// Returns an empty `Vec` (`0 B` overhead) when no valid ring rows exist.
+    pub fn snapshot_cur_seq_ring(&self) -> Result<Vec<u8>, String> {
+        let (eff_lo, start_slot, first_len, second_len) =
+            df2_ring_active_segments(self.lo, self.ctx_end, Q4_DF2_RING, Q4_DF2_WINDOW);
+        let n_rows = first_len + second_len;
+        if n_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let elem_bytes = if self.kv_bf16 { 2usize } else { 4usize };
+        let row_bytes = Q4_DF2_KV * elem_bytes;
+        let payload_bytes = 2 * Q4_DF2_LAYERS * n_rows * row_bytes;
+        let mut out = Vec::with_capacity(32 + payload_bytes);
+        out.extend_from_slice(b"Q4DF2R01");
+        out.extend_from_slice(&(self.ctx_end as u64).to_le_bytes());
+        out.extend_from_slice(&(eff_lo as u64).to_le_bytes());
+        out.push(u8::from(self.kv_bf16));
+        out.push(Q4_DF2_LAYERS as u8);
+        out.extend_from_slice(&[0u8; 6]);
+
+        let copy_seg = |dst: &mut Vec<u8>,
+                        base_ptr: u64,
+                        slot_off: usize,
+                        rows: usize|
+         -> Result<(), String> {
+            if rows == 0 {
+                return Ok(());
+            }
+            let nbytes = rows * row_bytes;
+            let st = dst.len();
+            dst.resize(st + nbytes, 0);
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        dst[st..].as_mut_ptr().cast(),
+                        base_ptr + (slot_off * row_bytes) as u64,
+                        nbytes,
+                    ),
+                    "cuMemcpyDtoH(df2_park_ring)",
+                )
+            }
+        };
+
+        for li in 0..Q4_DF2_LAYERS {
+            let layer_off = self.ring_layer(li);
+            let k_base = self.k_ring_all.ptr + layer_off;
+            let v_base = self.v_ring_all.ptr + layer_off;
+            copy_seg(&mut out, k_base, start_slot, first_len)?;
+            copy_seg(&mut out, k_base, 0, second_len)?;
+            copy_seg(&mut out, v_base, start_slot, first_len)?;
+            copy_seg(&mut out, v_base, 0, second_len)?;
+        }
+        Ok(out)
+    }
+
+    /// Restores a serialized `Q4DF2R01` ring snapshot into the currently selected sequence (`#694`).
+    ///
+    /// Fail-closed (`TensorFold#7455`): if `blob` is empty, malformed, has a mismatched `ctx_end`,
+    /// `kv_bf16`, layer count, or payload byte length, clamps `lo = expected_pos` and returns
+    /// `Ok(false)` without touching stale ring slots.
+    pub fn restore_cur_seq_ring(
+        &mut self,
+        expected_pos: usize,
+        blob: &[u8],
+    ) -> Result<bool, String> {
+        let Some((saved_end, saved_lo, start_slot, first_len, second_len, row_bytes)) =
+            validate_df2_ring_blob(blob, expected_pos, self.kv_bf16)
+        else {
+            self.rewind_cur_seq(expected_pos, expected_pos);
+            return Ok(false);
+        };
+        let mut cur = 32usize;
+        let copy_seg = |src: &[u8],
+                        c: &mut usize,
+                        base_ptr: u64,
+                        slot_off: usize,
+                        rows: usize|
+         -> Result<(), String> {
+            if rows == 0 {
+                return Ok(());
+            }
+            let nbytes = rows * row_bytes;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoD_v2)(
+                        base_ptr + (slot_off * row_bytes) as u64,
+                        src[*c..*c + nbytes].as_ptr().cast(),
+                        nbytes,
+                    ),
+                    "cuMemcpyHtoD(df2_restore_ring)",
+                )?;
+            }
+            *c += nbytes;
+            Ok(())
+        };
+
+        for li in 0..Q4_DF2_LAYERS {
+            let layer_off = self.ring_layer(li);
+            let k_base = self.k_ring_all.ptr + layer_off;
+            let v_base = self.v_ring_all.ptr + layer_off;
+            copy_seg(blob, &mut cur, k_base, start_slot, first_len)?;
+            copy_seg(blob, &mut cur, k_base, 0, second_len)?;
+            copy_seg(blob, &mut cur, v_base, start_slot, first_len)?;
+            copy_seg(blob, &mut cur, v_base, 0, second_len)?;
+        }
+        self.ctx_end = saved_end;
+        self.lo = saved_lo;
+        self.gate.reset();
+        if self.cur < self.seq_state.len() {
+            self.seq_state[self.cur] = (self.ctx_end, self.lo);
+        }
+        Ok(true)
+    }
+
     /// Rewinds the currently selected sequence's DFlash 2 ring pointers to `target_pos`
     /// after a `<think>`-strip / branch-rewind checkpoint restore (`#668`).
     /// If the circular ring wrapped and overwrote `[target_pos - window, target_pos)`,
@@ -2982,5 +3111,133 @@ mod clock2_ring_tests {
         assert!(
             ring.slots.contains(&500) && ring.slots.contains(&600) && ring.slots.contains(&700)
         );
+    }
+}
+
+/// Computes the contiguous active circular-ring segments `(eff_lo, start_slot, first_len, second_len)`
+/// covering `[eff_lo, ctx_end)` bounded by `min(window_cap, ring_cap)` (`#694`).
+#[inline]
+pub const fn df2_ring_active_segments(
+    lo: usize,
+    ctx_end: usize,
+    ring_cap: usize,
+    window_cap: usize,
+) -> (usize, usize, usize, usize) {
+    if ring_cap == 0 || window_cap == 0 || ctx_end <= lo {
+        return (ctx_end, 0, 0, 0);
+    }
+    let max_rows = if window_cap < ring_cap {
+        window_cap
+    } else {
+        ring_cap
+    };
+    let min_lo = ctx_end.saturating_sub(max_rows);
+    let eff_lo = if lo > min_lo { lo } else { min_lo };
+    let n_rows = ctx_end - eff_lo;
+    let start_slot = eff_lo % ring_cap;
+    let tail = ring_cap - start_slot;
+    let first_len = if n_rows < tail { n_rows } else { tail };
+    let second_len = n_rows - first_len;
+    (eff_lo, start_slot, first_len, second_len)
+}
+
+/// Pure fail-closed header & length validator for `Q4DF2R01` ring blobs (`#694`).
+pub fn validate_df2_ring_blob(
+    blob: &[u8],
+    expected_pos: usize,
+    expected_kv_bf16: bool,
+) -> Option<(usize, usize, usize, usize, usize, usize)> {
+    if blob.len() < 32 || &blob[..8] != b"Q4DF2R01" {
+        return None;
+    }
+    let saved_end = u64::from_le_bytes(blob[8..16].try_into().ok()?) as usize;
+    let saved_lo = u64::from_le_bytes(blob[16..24].try_into().ok()?) as usize;
+    let kv_bf16_flag = blob[24];
+    let n_layers = blob[25] as usize;
+    if saved_end != expected_pos
+        || saved_lo > saved_end
+        || saved_end - saved_lo > Q4_DF2_WINDOW
+        || kv_bf16_flag != u8::from(expected_kv_bf16)
+        || n_layers != Q4_DF2_LAYERS
+    {
+        return None;
+    }
+    let (eff_lo, start_slot, first_len, second_len) =
+        df2_ring_active_segments(saved_lo, saved_end, Q4_DF2_RING, Q4_DF2_WINDOW);
+    if eff_lo != saved_lo {
+        return None;
+    }
+    let n_rows = first_len + second_len;
+    let elem_bytes = if expected_kv_bf16 { 2usize } else { 4usize };
+    let row_bytes = Q4_DF2_KV * elem_bytes;
+    let expected_len = 32usize.checked_add(
+        2usize
+            .checked_mul(Q4_DF2_LAYERS)?
+            .checked_mul(n_rows)?
+            .checked_mul(row_bytes)?,
+    )?;
+    if blob.len() != expected_len || n_rows == 0 {
+        return None;
+    }
+    Some((
+        saved_end, saved_lo, start_slot, first_len, second_len, row_bytes,
+    ))
+}
+
+#[cfg(test)]
+mod df2_ring_park_tests_694 {
+    use super::*;
+
+    #[test]
+    fn df2_ring_active_segments_and_fail_closed_validation_694() {
+        // Empty / inverted range
+        assert_eq!(
+            df2_ring_active_segments(100, 100, Q4_DF2_RING, Q4_DF2_WINDOW),
+            (100, 0, 0, 0)
+        );
+        assert_eq!(
+            df2_ring_active_segments(120, 100, Q4_DF2_RING, Q4_DF2_WINDOW),
+            (100, 0, 0, 0)
+        );
+
+        // Contiguous non-wrapping range [0, 512)
+        assert_eq!(
+            df2_ring_active_segments(0, 512, Q4_DF2_RING, Q4_DF2_WINDOW),
+            (0, 0, 512, 0)
+        );
+
+        // Wrapping range crossing Q4_DF2_RING = 2112: [1000, 3000) -> 2000 rows, wraps at 2112!
+        let (eff_lo, start_slot, first_len, second_len) =
+            df2_ring_active_segments(1000, 3000, Q4_DF2_RING, Q4_DF2_WINDOW);
+        assert_eq!(eff_lo, 1000);
+        assert_eq!(start_slot, 1000);
+        assert_eq!(first_len, Q4_DF2_RING - 1000);
+        assert_eq!(second_len, 2000 - first_len);
+
+        // Clamping when ctx_end - lo > Q4_DF2_WINDOW (2048): [0, 4096) -> eff_lo = 2048, 2048 rows
+        let (eff_lo2, _, fl2, sl2) = df2_ring_active_segments(0, 4096, Q4_DF2_RING, Q4_DF2_WINDOW);
+        assert_eq!(eff_lo2, 2048);
+        assert_eq!(fl2 + sl2, Q4_DF2_WINDOW);
+
+        // Valid Q4DF2R01 blob (4 rows, BF16)
+        let row_bytes = Q4_DF2_KV * 2;
+        let mut blob = Vec::with_capacity(32 + 2 * Q4_DF2_LAYERS * 4 * row_bytes);
+        blob.extend_from_slice(b"Q4DF2R01");
+        blob.extend_from_slice(&104u64.to_le_bytes());
+        blob.extend_from_slice(&100u64.to_le_bytes());
+        blob.push(1); // kv_bf16 = true
+        blob.push(Q4_DF2_LAYERS as u8);
+        blob.extend_from_slice(&[0u8; 6]);
+        blob.resize(32 + 2 * Q4_DF2_LAYERS * 4 * row_bytes, 0xAB);
+
+        assert!(validate_df2_ring_blob(&blob, 104, true).is_some());
+        // Fail-closed on pos mismatch
+        assert!(validate_df2_ring_blob(&blob, 105, true).is_none());
+        // Fail-closed on dtype mismatch
+        assert!(validate_df2_ring_blob(&blob, 104, false).is_none());
+        // Fail-closed on truncated blob
+        assert!(validate_df2_ring_blob(&blob[..blob.len() - 1], 104, true).is_none());
+        // Fail-closed on empty blob
+        assert!(validate_df2_ring_blob(&[], 104, true).is_none());
     }
 }
