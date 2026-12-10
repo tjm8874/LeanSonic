@@ -984,7 +984,13 @@ impl Qwen4GpuEngine {
                                     (&mut iqo as *mut CUdeviceptr).cast(),
                                     (&mut rk_snap as *mut CUdeviceptr).cast(),
                                 ];
-                                self.launch(self.fns.ms_qsa_idx_prep_m, 5, b as u32, 128, &mut ia)?;
+                                self.launch_pdl(
+                                    self.fns.ms_qsa_idx_prep_m,
+                                    5,
+                                    b as u32,
+                                    128,
+                                    &mut ia,
+                                )?;
                             }
                             {
                                 let mut qp = pf_qkv;
@@ -1017,7 +1023,7 @@ impl Qwen4GpuEngine {
                                     (&mut ki8 as *mut i32).cast(),
                                     (&mut zc as *mut i32).cast(),
                                 ];
-                                self.launch(
+                                self.launch_pdl(
                                     self.fns.ms_qsa_norm_rope_kv_write_m,
                                     18,
                                     b as u32,
@@ -1056,7 +1062,7 @@ impl Qwen4GpuEngine {
                                         (&mut mstride as *mut i32).cast(),
                                         (&mut isc as *mut CUdeviceptr).cast(),
                                     ];
-                                    self.launch(
+                                    self.launch_pdl(
                                         self.fns.ms_qsa_score_blocks_m,
                                         score_ctas,
                                         sub as u32,
@@ -1073,7 +1079,7 @@ impl Qwen4GpuEngine {
                                         (&mut mstride as *mut i32).cast(),
                                         (&mut sb as *mut CUdeviceptr).cast(),
                                     ];
-                                    self.launch(
+                                    self.launch_pdl(
                                         self.fns.qsa_select_top512_radix,
                                         1,
                                         sub as u32,
@@ -1103,7 +1109,7 @@ impl Qwen4GpuEngine {
                                     (&mut ki8 as *mut i32).cast(),
                                     (&mut sel_ptr as *mut CUdeviceptr).cast(),
                                 ];
-                                self.launch_3d(
+                                self.launch_pdl_3d(
                                     self.fns.ms_qsa_attn_decode_m,
                                     2,
                                     32,
@@ -1131,7 +1137,7 @@ impl Qwen4GpuEngine {
                                     (&mut oq as *mut CUdeviceptr).cast(),
                                     (&mut osc as *mut CUdeviceptr).cast(),
                                 ];
-                                self.launch(
+                                self.launch_pdl(
                                     self.fns.qsa_attn_reduce,
                                     16,
                                     sub as u32,

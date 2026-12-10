@@ -2306,6 +2306,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_norm_rope_kv_writ
     int m_per_slot,
     int kv_int8,
     int zero_centered) {
+    q4_pdl_wait();
     const int bt_i = static_cast<int>(blockIdx.y);
     const size_t bt = static_cast<size_t>(bt_i);
     const size_t sl = static_cast<size_t>(bt_i / m_per_slot);
@@ -2324,6 +2325,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_norm_rope_kv_writ
         pos,
         pos,
         kv_int8, zero_centered);
+    q4_pdl_trigger();
 }
 
 // M8. Multi-Slot QSA Split-KV Decode Attention for `sub_b <= 32` Verify Rows (`Grid = (2, 32, sub_b)`, `Block = 256`).
@@ -2340,6 +2342,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_attn_decode_m(
     int m_per_slot,
     int kv_int8,
     const int32_t* __restrict__ sel_blocks) {
+    q4_pdl_wait();
     const int local_bt_i = static_cast<int>(blockIdx.z);
     const int bt_i = row0 + local_bt_i;
     const size_t local_bt = static_cast<size_t>(local_bt_i);
@@ -2359,6 +2362,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_attn_decode_m(
         pos,
         kv_int8,
         sel_blocks ? (sel_blocks + local_bt * 512u) : nullptr);
+    q4_pdl_trigger();
 }
 
 

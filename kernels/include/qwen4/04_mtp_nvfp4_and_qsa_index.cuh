@@ -2137,6 +2137,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_prep_decode(
     float* __restrict__ idx_q_out,
     const uint64_t* __restrict__ irk_ptrs,
     const uint64_t* __restrict__ ibk_ptrs) {
+    q4_pdl_wait();
     const size_t sl = blockIdx.y;
     q4_qsa_idx_prep_decode_body(
         idx_proj_640 + sl * 640u,
@@ -2146,6 +2147,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_prep_decode(
         idx_q_out + sl * 512u,
         reinterpret_cast<float*>(irk_ptrs[sl]),
         reinterpret_cast<uint16_t*>(ibk_ptrs[sl]));
+    q4_pdl_trigger();
 }
 
 // Q2. Batched Prefill QSA Indexer Prep + Race-Free 4-Token Block Pooling (`Grid (5, B)`, Block `128`)
@@ -2272,9 +2274,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_deco
     const int* __restrict__ step_metas,
     int mask_stride,
     float* __restrict__ block_scores_b) {
+    q4_pdl_wait();
     const size_t sl = blockIdx.y;
     const int n_blocks = (step_metas[sl * 2 + 1] + 1) >> 2;
-    if (n_blocks <= 512) return;
+    if (n_blocks <= 512) { q4_pdl_trigger(); return; }
     __shared__ float4 s_q[4][32];
     if (threadIdx.x < 128) {
         s_q[threadIdx.x >> 5][threadIdx.x & 31] =
@@ -2302,6 +2305,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_deco
             block_scores[blk] = tot * 0.08838834764831845f;
         }
     }
+    q4_pdl_trigger();
 }
 
 // Q3a-m. Multi-Slot Verify (`B = C * M <= 256`, `M in 2..=8`) QSA Indexer Prep + 4-Token Block
@@ -2318,6 +2322,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_prep_m(
     int zero_centered,
     float* __restrict__ idx_q_out_b,          // Optional [B, 4, 128] F32 (nullptr if all dense)
     float* __restrict__ raw_k_snap_out) {     // [B, 128] F32 for accepted-prefix ring commit
+    q4_pdl_wait();
     const int blk = blockIdx.x;
     const int row = static_cast<int>(blockIdx.y);
     const int sl = row / m_per_slot;
@@ -2330,7 +2335,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_prep_m(
     __shared__ float s_vec[128], s_red[4];
 
     if (blk < 4) {
-        if (idx_q_out_b == nullptr) return;
+        if (idx_q_out_b == nullptr) { q4_pdl_trigger(); return; }
         const float qv = idx_proj_b[static_cast<size_t>(row) * 640u + blk * 128 + d];
         const float sq = warp_sum(qv * qv);
         if (lane == 0) s_red[warp] = sq;
@@ -2384,6 +2389,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_prep_m(
             idx_block_k_fp16[static_cast<size_t>(pos >> 2) * 128u + d] = f32_to_f16(out);
         }
     }
+    q4_pdl_trigger();
 }
 
 // Q3a-rc. 1-Launch Multi-Slot QSA `idx_raw_k_ring` Accepted-Prefix Commit across all 10 QSA layers
@@ -2422,10 +2428,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_m(
     int m_per_slot,
     int mask_stride,
     float* __restrict__ block_scores_b) {     // [sub, mask_stride]
+    q4_pdl_wait();
     const int local_row = static_cast<int>(blockIdx.y);
     const int row = row0 + local_row;
     const int n_blocks = (step_metas[row * 2 + 1] + 1) >> 2;
-    if (n_blocks <= 512) return;
+    if (n_blocks <= 512) { q4_pdl_trigger(); return; }
     const int sl = row / m_per_slot;
     __shared__ float4 s_q[4][32];
     if (threadIdx.x < 128) {
@@ -2454,6 +2461,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_m(
             block_scores[blk] = tot * 0.08838834764831845f;
         }
     }
+    q4_pdl_trigger();
 }
 
 // Q3b. Batched Verify CUDA-Graph-Safe QSA Indexer Prep + Ring Commit + Block Scorer (`B <= 16`, `0-ULP` == `Q1`+`Q3` loop!).

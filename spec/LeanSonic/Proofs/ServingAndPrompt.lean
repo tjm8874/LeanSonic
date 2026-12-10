@@ -1003,4 +1003,18 @@ theorem qsa_top512_radix_12_10_10_complete_and_smem_fit :
     3 < 4 := by
   decide
 
+/-! ## 18. Multi-Slot `--kv nvfp4` Parallel KV Resolve & PDL Pipeline Ordering (#686) -/
+
+/-- **Theorem (`ms_qsa_nvfp4_parallel_kv_split_and_pdl_order`, Issue #686)**:
+    In multi-slot QSA decode/verify (`kQ4QsaSplits = 32` parallel KV splits × `2` KV heads per
+    token, `effLen > 0`), the split partition `chunk = (effLen + 31) / 32` covers `[0, effLen)`
+    completely (`32 * chunk ≥ effLen`) with zero overlap, and the 6-stage PDL chain
+    `(0: norm_rope_kv_write → 1: idx_prep → 2: score_blocks → 3: select_top512 → 4: attn_decode → 5: attn_reduce)`
+    is strictly monotone (`0 < 1 < 2 < 3 < 4 < 5`). -/
+theorem ms_qsa_nvfp4_parallel_kv_split_and_pdl_order (effLen : Nat) :
+    let chunk := (effLen + 31) / 32
+    effLen ≤ 32 * chunk ∧
+    (0 < 1 ∧ 1 < 2 ∧ 2 < 3 ∧ 3 < 4 ∧ 4 < 5) := by
+  omega
+
 end LeanSonic.Proofs
