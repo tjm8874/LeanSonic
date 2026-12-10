@@ -739,4 +739,25 @@ theorem coalesced_evict_disjoint_from_host_resident
         exact False.elim (hDNe (beq_iff_eq.mpr hDM))
     · omega
 
+/-! ## Theorem 15: Linux cgroup v2/v1 Effective Host RAM Bound (#664) -/
+
+/-- Effective available host RAM combining `/proc/meminfo` `MemAvailable` with an optional
+    Linux cgroup v2/v1 memory limit (`#664`). -/
+def effectiveHostRam (memAvail : Nat) (cgroupAvail : Option Nat) : Nat :=
+  match cgroupAvail with
+  | some cg => if memAvail > 0 then min memAvail cg else cg
+  | none => memAvail
+
+/-- **Theorem 15 (`effective_host_ram_le_min`, Issue #664 Track 1)**:
+    Whenever a Linux container enforces a finite cgroup memory limit `cg` on a host with
+    `memAvail > 0`, the effective available host RAM never exceeds either `memAvail` or `cg`
+    (`effectiveHostRam memAvail (some cg) = min memAvail cg`), preventing OOM-Kill from
+    reading host-wide `/proc/meminfo` inside memory-capped containers. -/
+theorem effective_host_ram_le_min (memAvail cg : Nat) (hPos : 0 < memAvail) :
+    effectiveHostRam memAvail (some cg) ≤ memAvail ∧
+    effectiveHostRam memAvail (some cg) ≤ cg ∧
+    effectiveHostRam memAvail (some cg) = min memAvail cg := by
+  simp [effectiveHostRam, hPos]
+  exact ⟨Nat.min_le_left _ _, Nat.min_le_right _ _⟩
+
 end LeanSonic.Proofs.VramAdmission

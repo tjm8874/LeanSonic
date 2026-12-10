@@ -1231,6 +1231,14 @@ pub struct Qwen4GpuEngine {
     ple_prev2: i64,
 }
 
+impl Drop for Qwen4GpuEngine {
+    fn drop(&mut self) {
+        // Issue #664 Track 2: Drain any in-flight async GDN/PLE commit on `commit_stream`
+        // BEFORE Rust drops `layers` / `extra_slots` DeviceBufs (prevents UAF on drop).
+        let _ = self.sync_pending_gdn_commit();
+    }
+}
+
 impl Qwen4GpuEngine {
     pub fn bevy_stats(&self) -> Option<BevyStats> {
         self.bevy_cache.borrow().as_ref().map(|bc| bc.stats.clone())

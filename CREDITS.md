@@ -85,6 +85,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     candidate selection, short-prompt folding admission, and `R >= 64` `BM=64` `BK=128` 2-stage
     `mxf4nvf4` MoE verify (`cc674b300` / `67bf76a6f`, `MIT License` — Issue `#651`): clean-room
     architectural inspiration; zero external code copied.
+  - Async GDN commit lifecycle drain audit before slot reset/reclamation/drop (`b8a79054` /
+    `ae9154ac` / `65118798`, `MIT License` — Issue `#664`): clean-room self-audit adding explicit
+    `sync_pending_gdn_commit` barriers in `Qwen4GpuEngine::drop`, `init_slots`, `reset_slot`, and
+    `prefill_slot`; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
@@ -102,6 +106,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     and `q4_rb_gdn_ssm_all` (`512 -> 64` CTAs/layer, `8x` coarsened Q-less commit with `s_v` SMEM
     preload, `-29.0%` commit kernel time, `5/5` ABBA `+0.65%` `C=1 DFlash2`, `0-ULP`); zero external
     code copied.
+  - Linux `cgroup v2` / `v1` container memory limit enforcement (`tessera#2746` / `8671a46a`,
+    `Apache-2.0 License` — Issue `#664`): clean-room self-audit clamping `/proc/meminfo`
+    `MemAvailable` by `min(MemAvailable, cgroup_available)` so containerized runs fail closed
+    without OOM-Kill; zero external code copied.
 
 ## Strata
 

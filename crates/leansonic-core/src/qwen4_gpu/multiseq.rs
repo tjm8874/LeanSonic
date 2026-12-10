@@ -120,6 +120,8 @@ impl Qwen4GpuEngine {
     /// Initialize `n_slots` (`1..=32`) concurrent decode slots (Slot 0 reuses primary buffers;
     /// slots `1..n_slots` allocate isolated GDN/QSA/PLE state buffers).
     pub fn init_slots(&mut self, n_slots: usize) -> Result<(), String> {
+        // Issue #664 Track 2: Drain any in-flight async GDN commit before modifying slot state.
+        self.sync_pending_gdn_commit()?;
         if !(1..=32).contains(&n_slots) {
             return Err(format!("Qwen4 init_slots supports 1..=32, got {n_slots}"));
         }
@@ -364,6 +366,9 @@ impl Qwen4GpuEngine {
                 self.num_slots()
             ));
         }
+        // Issue #664 Track 2: Drain any in-flight async GDN commit BEFORE resetting or reclaiming
+        // a slot (preemption, cancel, or reuse).
+        self.sync_pending_gdn_commit()?;
         if let Some(df2) = &mut self.dflash2 {
             let _ = df2.select_seq(slot);
         }
@@ -391,6 +396,7 @@ impl Qwen4GpuEngine {
                 self.num_slots()
             ));
         }
+        self.wait_pending_gdn_commit()?;
         if let Some(df2) = &mut self.dflash2 {
             let _ = df2.select_seq(slot);
         }
@@ -411,6 +417,7 @@ impl Qwen4GpuEngine {
                 self.num_slots()
             ));
         }
+        self.sync_pending_gdn_commit()?;
         if let Some(df2) = &mut self.dflash2 {
             let _ = df2.select_seq(slot);
         }
