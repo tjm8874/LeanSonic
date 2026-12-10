@@ -115,6 +115,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `Niko1221/Strata#9171` MIT — Issue `#683`): clean-room self-audit adding `host_ram.rs` shared
     probe, `clamp_prompt_park_budget_to_avail`, and Linux `statfs` `TMPFS_MAGIC`/`RAMFS_MAGIC`
     fail-closed guard; zero external code copied.
+  - Multi-turn BPE Respelling prefix cache recovery (`Niko1221/Strata#9193` MIT,
+    `jesdga95/basalt#2167` MIT — Issue `#682`): clean-room unlimited linear byte-level prefix
+    reconciliation (`reconcile_respelled_prefix`) with fail-closed 1:1 control-token boundary
+    preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
+    code copied.
 
 ## Tessera (`kindlingai/tessera`)
 

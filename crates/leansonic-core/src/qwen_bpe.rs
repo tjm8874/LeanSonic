@@ -308,7 +308,21 @@ impl QwenBpeTokenizer {
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
+}
 
+impl crate::sticky_slot::TokenByteDecoder for QwenBpeTokenizer {
+    #[inline]
+    fn token_bytes(&self, id: u32) -> &[u8] {
+        self.decode_token_bytes(id)
+    }
+
+    #[inline]
+    fn is_special_token(&self, id: u32) -> bool {
+        QwenBpeTokenizer::is_special_token(self, id) || is_qwen4_control_token(id)
+    }
+}
+
+impl QwenBpeTokenizer {
     pub fn is_special_token(&self, id: u32) -> bool {
         is_qwen4_control_token(id)
     }

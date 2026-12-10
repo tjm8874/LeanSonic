@@ -557,4 +557,46 @@ theorem prompt_park_budget_clamped_to_host_avail (requestedBytes availHostBytes 
   refine ⟨Nat.min_le_left _ _, Nat.min_le_right _ _, ?_⟩
   exact Nat.le_trans (Nat.min_le_right _ _) (Nat.div_le_self _ _)
 
+/-- Flat byte decoding of a token sequence under a tokenizer byte table (`#682`). -/
+def decodeTokensBytes (dec : Nat → List Nat) (tokens : List Nat) : List Nat :=
+  (tokens.map dec).flatten
+
+/-- Effective prompt constructed after BPE respelling prefix reconciliation (`#682`):
+    keeps the exact held token prefix `held.take heldEnd` and appends the unconsumed tail
+    `prompt.drop promptEnd`. -/
+def respellEffectivePrompt (held prompt : List Nat) (heldEnd promptEnd : Nat) : List Nat :=
+  held.take heldEnd ++ prompt.drop promptEnd
+
+/-- **Multi-Turn BPE Respelling Soundness Theorem (`#682`)**:
+    Whenever `held.take heldEnd` and `prompt.take promptEnd` have identical decoded bytes,
+    identical 1:1 special/control-token projections, and `promptEnd < prompt.length`
+    (with `heldEnd ≤ held.length`), the reconstructed `effectivePrompt` has:
+    1. Bit-exact decoded byte identity with `prompt`,
+    2. Bit-exact 1:1 control-token projection identity with `prompt`,
+    3. Strict prefix bound `heldEnd < effectivePrompt.length` (at least 1 delta token to prefill). -/
+theorem respell_preserves_byte_identity_and_strict_prefix
+    (dec : Nat → List Nat) (isSpecial : Nat → Bool)
+    (held prompt : List Nat) (heldEnd promptEnd : Nat)
+    (hHeldLe : heldEnd ≤ held.length)
+    (hStrictPrompt : promptEnd < prompt.length)
+    (hBytesEq : decodeTokensBytes dec (held.take heldEnd) =
+                decodeTokensBytes dec (prompt.take promptEnd))
+    (hSpecialEq : (held.take heldEnd).filter isSpecial =
+                  (prompt.take promptEnd).filter isSpecial) :
+    let eff := respellEffectivePrompt held prompt heldEnd promptEnd
+    decodeTokensBytes dec eff = decodeTokensBytes dec prompt ∧
+    eff.filter isSpecial = prompt.filter isSpecial ∧
+    heldEnd < eff.length := by
+  have hSplit : prompt.take promptEnd ++ prompt.drop promptEnd = prompt :=
+    List.take_append_drop promptEnd prompt
+  refine ⟨?_, ?_, ?_⟩
+  · unfold decodeTokensBytes at hBytesEq ⊢
+    simp only [respellEffectivePrompt, List.map_append, List.flatten_append]
+    rw [hBytesEq]
+    rw [← List.flatten_append, ← List.map_append, hSplit]
+  · simp only [respellEffectivePrompt, List.filter_append]
+    rw [hSpecialEq, ← List.filter_append, hSplit]
+  · simp only [respellEffectivePrompt, List.length_append, List.length_take, List.length_drop]
+    omega
+
 end LeanSonic.Proofs
