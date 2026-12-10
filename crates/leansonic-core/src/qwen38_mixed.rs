@@ -114,10 +114,24 @@ impl MixedPlacementPlan {
                 let needed_vram = 3 * (total_hot * EXPERT_BYTES + Q38_LAYERS * TABLE_BYTES);
                 let needed_host = 3 * (Q38_LAYERS * Q38_EXP - total_hot) * EXPERT_BYTES;
                 let (free_vram, _) = ctx.mem_info()?;
-                if free_vram <= needed_vram.saturating_add(vram_reserve_bytes)
-                    || available_host_ram_bytes()
-                        <= needed_host.saturating_add(host_ram_reserve_bytes)
+                let topo = if ctx
+                    .device_attr(crate::cuda_ffi::CU_DEVICE_ATTRIBUTE_INTEGRATED)
+                    .unwrap_or(0)
+                    != 0
                 {
+                    crate::generated_sku_portability::MemoryTopology::UnifiedMemory
+                } else {
+                    crate::generated_sku_portability::MemoryTopology::DiscreteVram
+                };
+                if !crate::vram_admission::memory_plan_fits(
+                    free_vram,
+                    available_host_ram_bytes(),
+                    needed_vram,
+                    needed_host,
+                    vram_reserve_bytes,
+                    host_ram_reserve_bytes,
+                    topo,
+                ) {
                     return Err(
                         "Q38_EXPERT_PROFILE exceeds available VRAM or pinned host RAM budget"
                             .into(),
@@ -128,13 +142,27 @@ impl MixedPlacementPlan {
         }
 
         let (free_vram, _) = ctx.mem_info()?;
+        let topo = if ctx
+            .device_attr(crate::cuda_ffi::CU_DEVICE_ATTRIBUTE_INTEGRATED)
+            .unwrap_or(0)
+            != 0
+        {
+            crate::generated_sku_portability::MemoryTopology::UnifiedMemory
+        } else {
+            crate::generated_sku_portability::MemoryTopology::DiscreteVram
+        };
         let table_overhead = 3 * Q38_LAYERS * TABLE_BYTES; // ~576 KiB
                                                            // Leave an extra `64 MiB` allocator alignment slack across per-layer allocations.
         let slack = 64 * 1024 * 1024;
-        let usable_vram =
-            free_vram.saturating_sub(vram_reserve_bytes.saturating_add(table_overhead + slack));
+        let (eff_vram_avail, _) = crate::vram_admission::effective_memory_budget(
+            free_vram,
+            available_host_ram_bytes(),
+            vram_reserve_bytes.saturating_add(table_overhead + slack),
+            host_ram_reserve_bytes,
+            topo,
+        );
         let max_hot_total =
-            (usable_vram / (3 * EXPERT_BYTES)).min(max_vram_layers.saturating_mul(Q38_EXP));
+            (eff_vram_avail / (3 * EXPERT_BYTES)).min(max_vram_layers.saturating_mul(Q38_EXP));
 
         // All 48 layers fit cleanly as contiguous `SwitchMlpTier::Vram`!
         if max_hot_total >= Q38_LAYERS * Q38_EXP {
@@ -145,8 +173,17 @@ impl MixedPlacementPlan {
             return Ok(None);
         }
         let cold_total = Q38_LAYERS * Q38_EXP - max_hot_total;
+        let needed_vram = 3 * max_hot_total * EXPERT_BYTES + table_overhead + slack;
         let needed_host = 3 * cold_total * EXPERT_BYTES;
-        if available_host_ram_bytes() <= needed_host.saturating_add(host_ram_reserve_bytes) {
+        if !crate::vram_admission::memory_plan_fits(
+            free_vram,
+            available_host_ram_bytes(),
+            needed_vram,
+            needed_host,
+            vram_reserve_bytes,
+            host_ram_reserve_bytes,
+            topo,
+        ) {
             return Ok(None);
         }
 
