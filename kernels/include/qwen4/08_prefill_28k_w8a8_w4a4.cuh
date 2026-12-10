@@ -5463,19 +5463,105 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
 // `float4`-Vectorized L2-Resident Deterministic Radix Top-512 Selector (`0-ULP` exact!).
 // Grid: `(1, B)`, Block: `256`.
 // ----------------------------------------------------------------------------
-constexpr int kQ4FastRadixCandCap = 4096; // 16,384 B (`<= 31 KiB` total SMEM -> `2 CTAs/SM`!)
+// Issue #675: 12-bit Pass-0 Radix (4,096 bins) + 10-bit Pass-1 + 10-bit Pass-2 (`12+10+10 = 32`)
+// with SMEM union (`hist12[4096]` aliases `cand_u[4096]`, `20.18 KiB <= 31 KiB` -> `2 CTAs/SM`),
+// All-8-Warp Warp-Shuffle Bin Find, and Warp-Atomic Gather (`0-ULP` identical Top-512 set!).
+// ----------------------------------------------------------------------------
+constexpr int kQ4FastRadixCandCap = 4096; // 16,384 B (unioned with 12-bit Pass-0 hist12[4096])
+
+__device__ __forceinline__ void q4_radix_pick_bin_256t(
+    const uint32_t* __restrict__ hist, // [n_bins], n_bins in {4096, 1024}
+    int n_bins,
+    int rem_in,
+    int shift,
+    uint32_t bin_mask,
+    uint32_t pref,
+    uint32_t msk,
+    int* __restrict__ s_warp_tot,      // [8]
+    int& s_win_warp,
+    int& s_win_rem,
+    uint32_t& s_prefix,
+    uint32_t& s_mask,
+    int& s_k_rem,
+    int& s_done) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int bins_per_warp = n_bins >> 3;      // 512 (12-bit) or 128 (10-bit)
+    const int bins_per_lane = bins_per_warp >> 5; // 16 (12-bit) or 4 (10-bit)
+    const int b_hi = (n_bins - 1) - (warp_id * bins_per_warp + lane * bins_per_lane);
+
+    int lane_sum = 0;
+    for (int j = 0; j < bins_per_lane; ++j) {
+        lane_sum += static_cast<int>(hist[b_hi - j]);
+    }
+    int w_inc = lane_sum;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, w_inc, off);
+        if (lane >= off) w_inc += v;
+    }
+    if (lane == 31) s_warp_tot[warp_id] = w_inc;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        int wt = (lane < 8) ? s_warp_tot[lane] : 0;
+        int w_scan = wt;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, w_scan, off);
+            if (lane >= off && lane < 8) w_scan += v;
+        }
+        const uint32_t hit = __ballot_sync(0xffffffffu, lane < 8 && w_scan >= rem_in);
+        const int ww = (hit != 0u) ? (__ffs(hit) - 1) : 7;
+        if (lane == ww) {
+            s_win_warp = ww;
+            s_win_rem = rem_in - (w_scan - wt);
+        }
+    }
+    __syncthreads();
+
+    if (warp_id == s_win_warp) {
+        const int target = s_win_rem;
+        const uint32_t hit_l = __ballot_sync(0xffffffffu, w_inc >= target);
+        const int wl = (hit_l != 0u) ? (__ffs(hit_l) - 1) : 31;
+        if (lane == wl) {
+            int rem = target - (w_inc - lane_sum);
+            uint32_t chosen = 0u;
+            int chosen_cnt = 0;
+            for (int j = 0; j < bins_per_lane; ++j) {
+                const int cnt = static_cast<int>(hist[b_hi - j]);
+                if (cnt >= rem) {
+                    chosen = static_cast<uint32_t>(b_hi - j);
+                    chosen_cnt = cnt;
+                    break;
+                }
+                rem -= cnt;
+            }
+            s_prefix = pref | (chosen << shift);
+            s_mask = msk | (bin_mask << shift);
+            s_k_rem = rem;
+            if (chosen_cnt == rem) s_done = 1;
+        }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_fast(
     const float* __restrict__ scores_batch,       // [B, mask_stride] (`mask_stride % 4 == 0`)
     int start_pos,
     int mask_stride,
     int32_t* __restrict__ sel_blocks_batch) {     // [B, 512]
     q4_pdl_wait();
-    __shared__ uint32_t s_cand_u[kQ4FastRadixCandCap]; // 16,384 B
-    __shared__ uint32_t w_hist[8][256];                //  8,192 B
-    __shared__ int s_w_eq[2][8];                       //     64 B
-    __shared__ int s_w_gt[2][8];                       //     64 B
+    __shared__ union {
+        uint32_t hist12[4096];                    // Pass 0: 12-bit (4,096 bins = 16,384 B)
+        uint32_t cand_u[kQ4FastRadixCandCap];     // Pass 1..2: compacted candidates (16,384 B)
+    } u_main;
+    __shared__ uint32_t hist10[1024];             // Pass 1..2: 10-bit (1,024 bins = 4,096 B)
+    __shared__ int s_warp_tot[8];                 // 32 B
+    __shared__ int s_w_eq[2][8];                  // 64 B
+    __shared__ int s_w_gt[2][8];                  // 64 B
     __shared__ uint32_t s_prefix, s_mask;
-    __shared__ int s_k_rem, s_done, s_cand_cnt;        // `24,724 B = 24.14 KiB <= 31 KiB` -> `2 CTAs/SM`!
+    __shared__ int s_k_rem, s_done, s_cand_cnt, s_win_warp, s_win_rem; // 20.19 KiB <= 31 KiB -> `2 CTAs/SM`!
 
     const int b_tok = static_cast<int>(blockIdx.y);
     const int pos = start_pos + b_tok;
@@ -5494,18 +5580,14 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_fas
         return;
     }
 
-    auto clear_whist = [&]() {
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) w_hist[w][tid] = 0u;
-    };
-
-    clear_whist();
+    // Pass 0 (`shift = 20`, 12-bit = 4,096 bins): `float4` (`1,024` blocks/iter!) vectorized L2 scan!
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) u_main.hist12[k * 256 + tid] = 0u;
     if (tid == 0) {
         s_prefix = 0u; s_mask = 0u; s_k_rem = 512; s_done = 0; s_cand_cnt = 0;
     }
     __syncthreads();
 
-    // Pass 0 (`shift = 24`): `float4` (`1,024` blocks/iter!) vectorized L2 scan!
     for (int base = 0; base < n_blocks; base += 1024) {
         const int i0 = base + tid * 4;
         float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -5522,23 +5604,24 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_fas
             const bool valid = (i0 + q < n_blocks);
             const uint32_t active = __ballot_sync(0xffffffffu, valid);
             if (valid) {
-                const uint32_t bin = q4_float_to_ord_u32(vals[q]) >> 24;
+                const uint32_t bin = q4_float_to_ord_u32(vals[q]) >> 20;
                 const uint32_t peers = __match_any_sync(active, bin);
                 if (lane == (__ffs(peers) - 1)) {
-                    atomicAdd(&w_hist[warp_id][bin], static_cast<uint32_t>(__popc(peers)));
+                    atomicAdd(&u_main.hist12[bin], static_cast<uint32_t>(__popc(peers)));
                 }
             }
         }
     }
     __syncthreads();
-    if (warp_id == 0) {
-        q4_radix_pick_bin_warp0(w_hist, 512, 24, 0u, 0u, s_prefix, s_mask, s_k_rem, s_done);
-    }
+    q4_radix_pick_bin_256t(
+        u_main.hist12, 4096, 512, 20, 0xFFFu, 0u, 0u,
+        s_warp_tot, s_win_warp, s_win_rem, s_prefix, s_mask, s_k_rem, s_done);
     __syncthreads();
 
-    // Pass 1 (`shift = 16`): `float4` scan + compact matching `u` values into `s_cand_u`!
+    // Pass 1 (`shift = 10`, 10-bit = 1,024 bins): `float4` scan + compact matching `u` into `u_main.cand_u`!
     if (!s_done) {
-        clear_whist();
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) hist10[k * 256 + tid] = 0u;
         __syncthreads();
         const uint32_t pref = s_prefix;
         const uint32_t msk = s_mask;
@@ -5565,29 +5648,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_fas
                 w_base = __shfl_sync(0xffffffffu, w_base, 0);
                 if (match) {
                     const int slot = w_base + __popc(active & lane_mask_lt);
-                    if (slot < kQ4FastRadixCandCap) s_cand_u[slot] = u;
-                    const uint32_t bin = (u >> 16) & 0xFFu;
+                    if (slot < kQ4FastRadixCandCap) u_main.cand_u[slot] = u;
+                    const uint32_t bin = (u >> 10) & 0x3FFu;
                     const uint32_t peers = __match_any_sync(active, bin);
                     if (lane == (__ffs(peers) - 1)) {
-                        atomicAdd(&w_hist[warp_id][bin], static_cast<uint32_t>(__popc(peers)));
+                        atomicAdd(&hist10[bin], static_cast<uint32_t>(__popc(peers)));
                     }
                 }
             }
         }
         __syncthreads();
-        if (warp_id == 0) {
-            q4_radix_pick_bin_warp0(w_hist, s_k_rem, 16, pref, msk, s_prefix, s_mask, s_k_rem, s_done);
-        }
+        q4_radix_pick_bin_256t(
+            hist10, 1024, s_k_rem, 10, 0x3FFu, pref, msk,
+            s_warp_tot, s_win_warp, s_win_rem, s_prefix, s_mask, s_k_rem, s_done);
         __syncthreads();
     }
 
-    const int cand_cnt = s_cand_cnt;
-    const bool cand_fits = (cand_cnt <= kQ4FastRadixCandCap);
-    #pragma unroll
-    for (int pass = 2; pass < 4; ++pass) {
-        if (s_done) break;
-        const int shift = 24 - pass * 8;
-        clear_whist();
+    // Pass 2 (`shift = 0`, 10-bit = 1,024 bins): pure SMEM scan over `u_main.cand_u` (0 global reads!)
+    if (!s_done) {
+        const int cand_cnt = s_cand_cnt;
+        const bool cand_fits = (cand_cnt <= kQ4FastRadixCandCap);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) hist10[k * 256 + tid] = 0u;
         __syncthreads();
         const uint32_t pref = s_prefix;
         const uint32_t msk = s_mask;
@@ -5595,23 +5677,23 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_fas
         for (int base = 0; base < scan_n; base += 256) {
             const int ci = base + tid;
             const uint32_t u = (ci < scan_n)
-                ? (cand_fits ? s_cand_u[ci] : q4_float_to_ord_u32(scores[ci]))
+                ? (cand_fits ? u_main.cand_u[ci] : q4_float_to_ord_u32(scores[ci]))
                 : 0u;
             const bool match = (ci < scan_n) && ((u & msk) == pref);
             const uint32_t active = __ballot_sync(0xffffffffu, match);
             if (active == 0u) continue;
             if (match) {
-                const uint32_t bin = (u >> shift) & 0xFFu;
+                const uint32_t bin = u & 0x3FFu;
                 const uint32_t peers = __match_any_sync(active, bin);
                 if (lane == (__ffs(peers) - 1)) {
-                    atomicAdd(&w_hist[warp_id][bin], static_cast<uint32_t>(__popc(peers)));
+                    atomicAdd(&hist10[bin], static_cast<uint32_t>(__popc(peers)));
                 }
             }
         }
         __syncthreads();
-        if (warp_id == 0) {
-            q4_radix_pick_bin_warp0(w_hist, s_k_rem, shift, pref, msk, s_prefix, s_mask, s_k_rem, s_done);
-        }
+        q4_radix_pick_bin_256t(
+            hist10, 1024, s_k_rem, 0, 0x3FFu, pref, msk,
+            s_warp_tot, s_win_warp, s_win_rem, s_prefix, s_mask, s_k_rem, s_done);
         __syncthreads();
     }
 
