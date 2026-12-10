@@ -115,6 +115,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     architectural inspiration eliminating `sV_f16` (`-8,192 B` SMEM, `REG: 166 -> 128`,
     `3 -> 4 CTAs/SM`, `5/5` ABBA `+2.65%` `16K` / `+2.97%` `64K` Cold Prefill); zero external
     code copied.
+  - 4-stream HC `pre_norm` 128-bit `uint4` vectorization + half-warp `quant128` + double-buffered
+    `sm[2][4][8]` (`tessera#2741` / `4b0fa6bb`, `Apache-2.0 License` — Issue `#663`): clean-room
+    architectural inspiration adapted to `Qwen4-35B-A3B` low-rank Hyper-Connections (`REG: 64`,
+    `STACK: 0`, `4 CTAs/SM`, `5/5` ABBA `16K` `INT8` Cold Prefill `25,285.3 tok/s`, peak
+    `25,395.2 tok/s`); zero external code copied.
 
 ## Strata
 
