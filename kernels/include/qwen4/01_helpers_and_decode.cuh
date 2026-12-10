@@ -158,6 +158,19 @@ __device__ __forceinline__ void q4_s8x4_to_f16x2x2(uint32_t w4, uint32_t& h01, u
     asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h23) : "r"(t23), "r"(0x64806480u));
 }
 
+// Deinterleaved variant for direct `ldmatrix.x4.trans.b16` on packed `int8` V SMEM (#662):
+//   w4 = [V(k=2t, d=2g), V(k=2t, d=2g+1), V(k=2t+1, d=2g), V(k=2t+1, d=2g+1)]
+//   h_even = f16x2(V(k=2t, d=2g),   V(k=2t+1, d=2g))   [bytes 0, 2]
+//   h_odd  = f16x2(V(k=2t, d=2g+1), V(k=2t+1, d=2g+1)) [bytes 1, 3]
+__device__ __forceinline__ void q4_s8x4_deinterleave_to_f16x2x2(
+    uint32_t w4, uint32_t& h_even, uint32_t& h_odd) {
+    const uint32_t x = w4 ^ 0x80808080u;
+    const uint32_t t_even = __byte_perm(x, 0x64646464u, 0x4240u);
+    const uint32_t t_odd  = __byte_perm(x, 0x64646464u, 0x4341u);
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h_even) : "r"(t_even), "r"(0x64806480u));
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h_odd)  : "r"(t_odd),  "r"(0x64806480u));
+}
+
 __device__ __forceinline__ uint32_t q4_mul_f16x2(uint32_t a, uint32_t b) {
     uint32_t out;
     asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b));

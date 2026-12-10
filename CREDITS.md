@@ -110,6 +110,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `Apache-2.0 License` — Issue `#664`): clean-room self-audit clamping `/proc/meminfo`
     `MemAvailable` by `min(MemAvailable, cgroup_available)` so containerized runs fail closed
     without OOM-Kill; zero external code copied.
+  - QSA `head_dim = 256` packed 8-bit `V` SMEM (`8 KiB`) + direct `ldmatrix.x4.trans` register
+    deinterleaving (`tessera#2734` / `4ca7e5c7`, `Apache-2.0 License` — Issue `#662`): clean-room
+    architectural inspiration eliminating `sV_f16` (`-8,192 B` SMEM, `REG: 166 -> 128`,
+    `3 -> 4 CTAs/SM`, `5/5` ABBA `+2.65%` `16K` / `+2.97%` `64K` Cold Prefill); zero external
+    code copied.
 
 ## Strata
 
