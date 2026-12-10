@@ -855,52 +855,60 @@ const Q4_PF_MAX_B: usize = 16384;
 const Q4_PF_MAX_B_72G: usize = 18432;
 
 /// Pre-warmed / lazily allocated scratch buffers for Batched Blackwell Tensor Core Prefill
-/// (`B <= 4096` on >=12 GiB headroom, `2048` on >=6 GiB, `1024` on >=20 GiB total, `256` on 16 GB).
+/// Non-owning aligned pointer view into `Q4PrefillScratch::_phase_arena` for strictly
+/// lifetime-disjoint prefill phases (L1 PLE / QSA / GDN / MoE, Issue `#716`, `0-ULP`).
+#[derive(Clone, Copy)]
+struct ArenaSlice {
+    ptr: CUdeviceptr,
+}
+
+/// (`B <= 4096` on >=12 GiB headroom, `2048` on >=720 MiB on 16 GB via phase-disjoint arena).
 struct Q4PrefillScratch {
     max_b: usize,
-    tok_ids: DeviceBuf,            // I32 [B]
-    hc: DeviceBuf,                 // F32 [B, 8192]
-    hc_norm: DeviceBuf,            // F32 [B, 8192]
-    hc_low: DeviceBuf,             // F32 [B, 256]
-    hc_up: DeviceBuf,              // F32 [B, 8192]
-    hc_inj: DeviceBuf,             // F32 [B, 4]
-    hc_inj_tmp: DeviceBuf,         // F32 [B, 4]
-    x: DeviceBuf,                  // F32 [B, 2048]
-    x_bf16: DeviceBuf,             // BF16 [B, 8192] / E4M3 [B*8, 512] staging for TC GEMM & MoE
-    x_q8: DeviceBuf,               // I8/FP8 [B, 2048] disjoint from `flist_xq` (0 WAR race in HC!)
-    x_sc: DeviceBuf,               // F32 [B, 16]
-    unpack_w_i8: DeviceBuf, // I8 [12288, 2048] (24 MiB on <= 24 GB GPUs; 256 B stub when resident)
-    unpack_w_sc: DeviceBuf, // FP16 [12288, 32] (768 KiB on <= 24 GB GPUs)
-    branch: DeviceBuf,      // F32 [B, 2048]
-    ple_emb: DeviceBuf,     // F32 [B, 2048]
-    ple_key: DeviceBuf,     // F32 [B, 8192]
-    ple_val: DeviceBuf,     // F32 [B, 2048]
-    qkv: DeviceBuf,         // F32 [B, 8192]
-    qkv_norm: DeviceBuf,    // F32 [B, 8192]
-    z: DeviceBuf,           // F32 [B, 4096]
-    a: DeviceBuf,           // F32 [B, 32]
-    b: DeviceBuf,           // F32 [B, 32]
-    attn_raw: DeviceBuf,    // F32 [B, 4096]
-    attn_out: DeviceBuf,    // F32 [B, 4096]
-    q_rot: DeviceBuf,       // F32 [B, 4096]
-    q_gate: DeviceBuf,      // F32 [B, 4096]
-    k_tmp: DeviceBuf,       // F32 [B, 512]
-    v_tmp: DeviceBuf,       // F32 [B, 512]
+    _phase_arena: DeviceBuf, // 48 KiB/tok shared across disjoint PLE / QSA / GDN / MoE phases
+    tok_ids: DeviceBuf,      // I32 [B]
+    hc: DeviceBuf,           // F32 [B, 8192]
+    hc_norm: DeviceBuf,      // F32 [B, 8192]
+    hc_low: DeviceBuf,       // F32 [B, 256]
+    hc_up: DeviceBuf,        // F32 [B, 8192]
+    hc_inj: DeviceBuf,       // F32 [B, 4]
+    hc_inj_tmp: DeviceBuf,   // F32 [B, 4]
+    x: DeviceBuf,            // F32 [B, 2048]
+    x_bf16: DeviceBuf,       // BF16 [B, 8192] / E4M3 [B*8, 512] staging for TC GEMM & MoE
+    x_q8: DeviceBuf,         // I8/FP8 [B, 2048] disjoint from `flist_xq` (0 WAR race in HC!)
+    x_sc: DeviceBuf,         // F32 [B, 16]
+    unpack_w_i8: DeviceBuf,  // I8 [12288, 2048] (24 MiB on <= 24 GB GPUs; 256 B stub when resident)
+    unpack_w_sc: DeviceBuf,  // FP16 [12288, 32] (768 KiB on <= 24 GB GPUs)
+    branch: DeviceBuf,       // F32 [B, 2048]
+    ple_emb: DeviceBuf,      // F32 [B, 2048]
+    ple_key: ArenaSlice,     // F32 [B, 8192] (arena [0..32K/tok], L1 PLE only)
+    ple_val: ArenaSlice,     // F32 [B, 2048] (arena [32..40K/tok], L1 PLE / MTP only)
+    qkv: DeviceBuf,          // F32 [B, 8192]
+    qkv_norm: DeviceBuf,     // F32 [B, 8192]
+    z: DeviceBuf,            // F32 [B, 4096]
+    a: DeviceBuf,            // F32 [B, 32]
+    b: DeviceBuf,            // F32 [B, 32]
+    attn_raw: ArenaSlice,    // F32 [B, 4096] (arena [0..16K/tok], GDN / HC / MoE / MTP)
+    attn_out: ArenaSlice,    // F32 [B, 4096] (arena [32..48K/tok], GDN / QSA)
+    q_rot: ArenaSlice,       // F32 [B, 4096] (arena [0..16K/tok], QSA only)
+    q_gate: ArenaSlice,      // F32 [B, 4096] (arena [16..32K/tok], QSA only)
+    k_tmp: DeviceBuf,        // F32 [B, 512]
+    v_tmp: DeviceBuf,        // F32 [B, 512]
     router_logits: DeviceBuf, // F32 [B, 256]
-    top8_ids: DeviceBuf,    // I32 [B, 8]
-    top8_w: DeviceBuf,      // F32 [B, 8]
-    exp_offsets: DeviceBuf, // I32 [257]
-    exp_tok_idx: DeviceBuf, // I32 [B * 8]
+    top8_ids: DeviceBuf,     // I32 [B, 8]
+    top8_w: DeviceBuf,       // F32 [B, 8]
+    exp_offsets: DeviceBuf,  // I32 [257]
+    exp_tok_idx: DeviceBuf,  // I32 [B * 8]
     exp_slot_idx: DeviceBuf, // I32 [B * 8]
-    moe_mid: DeviceBuf,     // F32 [B, 8, 512]
+    moe_mid: ArenaSlice,     // F32 [B, 8, 512] (arena [16..32K/tok], MoE only)
     moe_down_out: DeviceBuf, // F32 [B, 8, 2048] (0-ULP deterministic reduce buffer)
-    flist_xq: DeviceBuf,    // I32 [B * 8 * 128] (max(B*512, B*8*128))
-    flist_xsc: DeviceBuf,   // F32 [B * 8 * 4]
-    sh_g: DeviceBuf,        // F32 [B, 512]
-    sh_u: DeviceBuf,        // F32 [B, 512]
-    sh_mid: DeviceBuf,      // F32 [B, 512]
-    sh_out: DeviceBuf,      // F32 [B, 2048]
-    sh_gate: DeviceBuf,     // F32 [B]
+    flist_xq: DeviceBuf,     // I32 [B * 8 * 128] (max(B*512, B*8*128))
+    flist_xsc: DeviceBuf,    // F32 [B * 8 * 4]
+    sh_g: ArenaSlice,        // F32 [B, 512] (arena [32..34K/tok], MoE only)
+    sh_u: ArenaSlice,        // F32 [B, 512] (arena [34..36K/tok], MoE only)
+    sh_mid: ArenaSlice,      // F32 [B, 512] (arena [36..38K/tok], MoE only)
+    sh_out: DeviceBuf,       // F32 [B, 2048] (persists into next layer's fused attn_hc)
+    sh_gate: DeviceBuf,      // F32 [B]
     h_ple_emb: [PinnedHostBuf; 2], // Double-buffered Pinned F32 [B, 2048] for overlapped CPU Engram gather + HtoD!
     h_tok_ids: [PinnedHostBuf; 2], // Double-buffered Pinned I32 [B] for async token-ID HtoD!
     h2d_done: [CUevent; 2],
@@ -938,8 +946,20 @@ impl Q4PrefillScratch {
         let free_vram =
             budget_bytes.map_or(raw_free, |b| raw_free.min(b.saturating_sub(already_used)));
         let gib = 1024usize * 1024 * 1024;
+        let mib = 1024usize * 1024;
+        // Issue `#716`: Size `< 20 GiB` prefill chunk dynamically from actual measured `free_vram`.
+        // With the 48 KiB/tok phase-disjoint arena, `Q4PrefillScratch` uses ~`26 MiB + 304 KiB/tok`
+        // (`~634 MiB` at `b=2048`, `~330 MiB` at `b=1024`, `~178 MiB` at `b=512`, `~102 MiB` at `b=256`).
         let max_allowed_b = if total_vram < 20 * gib {
-            256
+            if free_vram >= 720 * mib {
+                2048
+            } else if free_vram >= 420 * mib {
+                1024
+            } else if free_vram >= 260 * mib {
+                512
+            } else {
+                256
+            }
         } else if free_vram >= 32 * gib {
             Q4_PF_MAX_B_72G
         } else if free_vram >= 28 * gib {
@@ -958,8 +978,14 @@ impl Q4PrefillScratch {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map_or(default_b, |v| v.clamp(16, max_allowed_b));
+        let phase_arena = DeviceBuf::alloc_zeroed(ctx, b * 48 * 1024)?;
+        let arena_base = phase_arena.ptr;
+        let off = |kib_per_tok: usize| ArenaSlice {
+            ptr: arena_base + (b * kib_per_tok * 1024) as u64,
+        };
         Ok(Self {
             max_b: b,
+            _phase_arena: phase_arena,
             tok_ids: DeviceBuf::alloc_zeroed(ctx, b * 4)?,
             hc: DeviceBuf::alloc_zeroed(ctx, b * Q4_HC_D * 4)?,
             hc_norm: DeviceBuf::alloc_zeroed(ctx, b * Q4_HC_D * 4)?,
@@ -975,17 +1001,17 @@ impl Q4PrefillScratch {
             unpack_w_sc: DeviceBuf::alloc_zeroed(ctx, 12288 * 32 * 2)?,
             branch: DeviceBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
             ple_emb: DeviceBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
-            ple_key: DeviceBuf::alloc_zeroed(ctx, b * Q4_HC_D * 4)?,
-            ple_val: DeviceBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
+            ple_key: off(0),
+            ple_val: off(32),
             qkv: DeviceBuf::alloc_zeroed(ctx, b * 8192 * 4)?,
             qkv_norm: DeviceBuf::alloc_zeroed(ctx, b * 8192 * 4)?,
             z: DeviceBuf::alloc_zeroed(ctx, b * 4096 * 4)?,
             a: DeviceBuf::alloc_zeroed(ctx, b * 32 * 4)?,
             b: DeviceBuf::alloc_zeroed(ctx, b * 32 * 4)?,
-            attn_raw: DeviceBuf::alloc_zeroed(ctx, b * 4096 * 4)?,
-            attn_out: DeviceBuf::alloc_zeroed(ctx, b * 4096 * 4)?,
-            q_rot: DeviceBuf::alloc_zeroed(ctx, b * 4096 * 4)?,
-            q_gate: DeviceBuf::alloc_zeroed(ctx, b * 4096 * 4)?,
+            attn_raw: off(0),
+            attn_out: off(32),
+            q_rot: off(0),
+            q_gate: off(16),
             k_tmp: DeviceBuf::alloc_zeroed(ctx, b * 512 * 4)?,
             v_tmp: DeviceBuf::alloc_zeroed(ctx, b * 512 * 4)?,
             router_logits: DeviceBuf::alloc_zeroed(ctx, b * Q4_EXP * 4)?,
@@ -994,13 +1020,13 @@ impl Q4PrefillScratch {
             exp_offsets: DeviceBuf::alloc_zeroed(ctx, 16384 * 4)?,
             exp_tok_idx: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
             exp_slot_idx: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
-            moe_mid: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * Q4_MOE_FF * 4)?,
+            moe_mid: off(16),
             moe_down_out: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * Q4_D * 4)?,
             flist_xq: DeviceBuf::alloc_zeroed(ctx, b * Q4_HC_D.max(Q4_TOP_K * 128 * 4))?,
             flist_xsc: DeviceBuf::alloc_zeroed(ctx, b * (Q4_HC_D / 128).max(Q4_TOP_K * 4) * 4)?,
-            sh_g: DeviceBuf::alloc_zeroed(ctx, b * Q4_MOE_FF * 4)?,
-            sh_u: DeviceBuf::alloc_zeroed(ctx, b * Q4_MOE_FF * 4)?,
-            sh_mid: DeviceBuf::alloc_zeroed(ctx, b * Q4_MOE_FF * 4)?,
+            sh_g: off(32),
+            sh_u: off(34),
+            sh_mid: off(36),
             sh_out: DeviceBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
             sh_gate: DeviceBuf::alloc_zeroed(ctx, b * 4)?,
             h_ple_emb: [

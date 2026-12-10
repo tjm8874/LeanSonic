@@ -1,0 +1,58 @@
+{
+  "issue": 716,
+  "date_utc": "2026-12-10",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti (16 GB, sm_120a, 70 SMs)",
+  "model": "Qwen4-35B-A3B FLIST 3.0 bpw (40/40 VRAM Zero-Spill, --kv nvfp4)",
+  "abba_n": 5,
+  "results": {
+    "prefill_16k_tok_s": {
+      "v2200_prev": 2225.3,
+      "base_median": 2681.9,
+      "cand_median": 8805.9,
+      "base_samples": [2680.6, 2681.9, 2681.2, 2683.1, 2681.9],
+      "cand_samples": [8806.0, 8802.9, 8804.0, 8805.9, 8807.1],
+      "speedup_vs_base": 3.2835,
+      "speedup_vs_v2200": 3.9572,
+      "wins": "5/5",
+      "prefill_logits_sha256": "a0fc3781067727de4bac153420f91026fbda97604057daef8445dc2b81fd5998"
+    },
+    "prefill_4k_tok_s": {
+      "base_median": 2788.1,
+      "cand_median": 8813.8,
+      "base_samples": [2791.2, 2787.0, 2790.7, 2788.1, 2786.8],
+      "cand_samples": [8808.2, 8813.8, 8835.4, 8800.3, 8820.2],
+      "speedup_vs_base": 3.1612,
+      "wins": "5/5",
+      "zero_ulp_tok_sha_eq": true
+    },
+    "solo_decode_128_tok_s": {
+      "base_median": 161.9,
+      "cand_median": 161.9,
+      "base_samples": [162.0, 161.9, 162.0, 161.9, 161.9],
+      "cand_samples": [161.9, 161.9, 161.9, 162.0, 161.9],
+      "zero_ulp_tok_sha_eq": true
+    },
+    "c4_decode_64_tok_s": {
+      "base": 448.3,
+      "cand": 448.0,
+      "multiseq_check_pass": true
+    },
+    "gate5_16k_prefill_to_64tok_decode": {
+      "prefill_tok_s": 8812.6,
+      "decode_tok_s": 150.1,
+      "resident_layers": "40/40",
+      "oom": 0
+    }
+  },
+  "cuobjdump_sm120a": {
+    "kernel": "q4_pf_moe_flist_up_grouped_tc",
+    "reg": 74,
+    "stack": 0,
+    "local": 0,
+    "shared_bytes": 20736,
+    "ctas_per_sm": 3,
+    "call_rel_noinc": 0
+  },
+  "memcheck_padding_65536_errors": 0,
+  "lean_theorem": "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v2230_flist_up_qtr_bn32_sm120_valid_716"
+}
