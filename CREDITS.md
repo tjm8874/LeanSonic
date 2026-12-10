@@ -125,6 +125,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     clean-room PDL chaining across all 8 multi-slot QSA decode/verify kernels (`norm_rope_kv_write`
     → `idx_prep` → `score_blocks` → `select_top512` → `attn_decode` → `attn_reduce`); zero external
     code copied.
+  - SM-saturation (`ob >= sm_count => split_k = 1`) Skip-Split-K guard (`kindlingai/tessera#2813`
+    `a35c2630`, `Apache-2.0 License` — Issue `#687`): clean-room `ob >= sm_count` guard in
+    `qwen4_gpu/prefill.rs` (`16K` Cold Prefill `+0.12%`, `4/5` ABBA wins, `0-ULP`); Track 1
+    (`tessera#2818` 2× BF16 GEMV unroll) audited on `sm_120a` (`q4_bf16_gemv_b8` hit 64-reg spill
+    ceiling, `q4_bf16_gemv_c4` `-0.02%` neutral) and auto-reverted per Gate 4 ABBA discipline;
+    zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 

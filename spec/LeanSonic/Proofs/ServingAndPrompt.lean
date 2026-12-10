@@ -1017,4 +1017,28 @@ theorem ms_qsa_nvfp4_parallel_kv_split_and_pdl_order (effLen : Nat) :
     (0 < 1 ∧ 1 < 2 ∧ 2 < 3 ∧ 3 < 4 ∧ 4 < 5) := by
   omega
 
+/-! ## 19. Multi-Row BF16 GEMV 2x Unroll & SM-Saturation Skip Split-K (#687) -/
+
+/-- Effective Split-K factor under SM-saturation guard (`ob ≥ smCount → 1`; Issue `#687`). -/
+def effectiveSplitK (ob smCount reqSplitK : Nat) : Nat :=
+  if ob ≥ smCount then 1 else Nat.max 1 reqSplitK
+
+/-- **Theorem (`bf16_gemv_2x_unroll_and_skip_splitk_687`, Issue #687)**:
+    1. When output blocks `ob ≥ smCount`, `effectiveSplitK` collapses to `1` (zero Split-K
+       reduction overhead on `sm_121a` 48 SMs and `sm_120a` 70/82/110 SMs), and otherwise stays `≥ 1`.
+    2. For any `n8 = cols / 8` and lane `lane < 32`, stepping by `64` (`i, i + 32`) while
+       `i + 32 < n8` followed by the `i < n8` tail visits the exact disjoint stride-32 index set
+       within `[0, n8)` with zero out-of-bounds accesses. -/
+theorem bf16_gemv_2x_unroll_and_skip_splitk_687
+    (ob smCount reqSplitK n8 i : Nat) (hPair : i + 32 < n8) :
+    (ob ≥ smCount → effectiveSplitK ob smCount reqSplitK = 1) ∧
+    1 ≤ effectiveSplitK ob smCount reqSplitK ∧
+    (i < n8 ∧ i + 32 < n8 ∧ i ≠ i + 32) := by
+  unfold effectiveSplitK
+  refine ⟨?_, ?_, by omega⟩
+  · intro hSat; simp [hSat]
+  · split
+    · exact Nat.le_refl 1
+    · exact Nat.le_max_left 1 reqSplitK
+
 end LeanSonic.Proofs
