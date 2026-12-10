@@ -1100,6 +1100,50 @@ pub fn should_park_or_restore(
     t_h2d_s < t_prefill_s
 }
 
+/// Computes a sound zero-GPU-read lower bound on the serialized QSA K/V + block-index byte size
+/// of a `Qwen4` parked slot snapshot (`#688`).
+///
+/// Counts ONLY mandatory per-layer `k_cache` (`pos * row_bytes`), `v_cache` (`pos * row_bytes`),
+/// and `idx_block_k` (`(pos >> 2) * 256`, naturally handling `pos < 4` remainders as `0`) using
+/// checked arithmetic so it NEVER overestimates the actual snapshot size.
+/// Returns `None` on arithmetic overflow (treated as exceeding any finite budget).
+#[inline]
+pub fn qwen4_park_kv_lower_bound_bytes(
+    pos: usize,
+    qsa_layers: usize,
+    kv_mode: u32,
+) -> Option<usize> {
+    let row_bytes: usize = match kv_mode {
+        2 => 2 * 128,     // NVFP4 KV
+        1 => 2 * 256,     // INT8 KV
+        _ => 2 * 256 * 2, // FP16 KV
+    };
+    let kv_slice_bytes = pos.checked_mul(row_bytes)?;
+    let two_kv = kv_slice_bytes.checked_mul(2)?;
+    let blk_slice_bytes = (pos >> 2).checked_mul(256)?;
+    let per_layer = two_kv.checked_add(blk_slice_bytes)?;
+    qsa_layers.checked_mul(per_layer)
+}
+
+/// Returns `true` iff a snapshot whose sound byte lower bound is `lower_bound_bytes` is
+/// guaranteed to exceed the TOTAL `PromptParkPool` capacity `total_budget_bytes` (`#688`).
+///
+/// Mirrors Lean 4 `prompt_park_pre_d2h_reject_sound`:
+/// - Strictly compares against `total_budget_bytes` (NOT remaining free space) so snapshots that
+///   fit after LRU eviction are never prematurely discarded.
+/// - Returns `false` when `lower_bound == total_budget_bytes` (boundary deferred to exact check).
+/// - Returns `true` when `lower_bound > total_budget_bytes` or `lower_bound_bytes.is_none()`.
+#[inline]
+pub const fn prompt_park_exceeds_total_budget(
+    lower_bound_bytes: Option<usize>,
+    total_budget_bytes: usize,
+) -> bool {
+    match lower_bound_bytes {
+        Some(lb) => lb > total_budget_bytes,
+        None => true,
+    }
+}
+
 /// Safe Host-RAM ceiling for `PromptParkPool` derived from currently available Host/cgroup RAM
 /// (`avail_host_bytes / 2`, reserving >= 50% headroom to avoid Linux OOM-Kill; #683).
 /// Mirrors Lean 4 `safePromptParkHostCap` in `HadamardKvStickySlot.lean`.
@@ -2308,5 +2352,85 @@ mod statetier_nvfp4_tests {
             .expect("PromptParkPool must recover via respelling");
         assert_eq!(entry.tokens, held);
         assert_eq!(eff_park.unwrap(), vec![248_045, 1, 2, 3, 248_046, 5, 6]);
+    }
+
+    #[test]
+    fn pre_d2h_prompt_park_lower_bound_boundaries_688() {
+        use super::{
+            prompt_park_exceeds_total_budget, qwen4_park_kv_lower_bound_bytes,
+            ParkedPromptSnapshot, PromptParkKey, PromptParkPool,
+        };
+
+        // FP16 KV (kv_mode=0), pos=65,536, 10 QSA layers:
+        // K=1024 B/tok, V=1024 B/tok, idx=256 B/4 tok -> 132 MiB/layer * 10 = 1,320 MiB
+        let lb_64k_fp16 = qwen4_park_kv_lower_bound_bytes(65_536, 10, 0).unwrap();
+        assert_eq!(lb_64k_fp16, 1_320 * 1024 * 1024);
+
+        // 1 GiB budget -> strictly exceeded -> pre-D2H reject!
+        let budget_1gib = 1024 * 1024 * 1024;
+        assert!(prompt_park_exceeds_total_budget(
+            Some(lb_64k_fp16),
+            budget_1gib
+        ));
+
+        // 4 GiB budget -> fits -> do NOT pre-reject!
+        let budget_4gib = 4 * budget_1gib;
+        assert!(!prompt_park_exceeds_total_budget(
+            Some(lb_64k_fp16),
+            budget_4gib
+        ));
+
+        // Exact boundary: lb == total_budget -> NOT rejected (deferred to exact check)
+        assert!(!prompt_park_exceeds_total_budget(
+            Some(lb_64k_fp16),
+            lb_64k_fp16
+        ));
+        // 1 B over boundary: lb == total_budget + 1 -> rejected!
+        assert!(prompt_park_exceeds_total_budget(
+            Some(lb_64k_fp16),
+            lb_64k_fp16 - 1
+        ));
+
+        // pos < 4 remainder handling: (pos >> 2) == 0 -> blk_slice_bytes == 0
+        assert_eq!(
+            qwen4_park_kv_lower_bound_bytes(3, 10, 0),
+            Some(3 * 2048 * 10)
+        );
+        assert_eq!(qwen4_park_kv_lower_bound_bytes(0, 10, 0), Some(0));
+
+        // Checked arithmetic overflow -> None -> fail-closed reject
+        assert_eq!(qwen4_park_kv_lower_bound_bytes(usize::MAX, 10, 0), None);
+        assert!(prompt_park_exceeds_total_budget(None, budget_4gib));
+
+        // Remaining-capacity-only shortage (pool nearly full, but entry <= total_budget):
+        // pre-check MUST NOT reject so LRU eviction still admits the new entry!
+        let mut pool = PromptParkPool::new(1024);
+        let k1 = PromptParkKey::from_tokens("sha", "fp16", &[1, 2]);
+        assert!(pool.park(
+            k1,
+            vec![1, 2],
+            ParkedPromptSnapshot {
+                kv_bytes: vec![0u8; 700],
+                recurrent_bytes: vec![0u8; 100],
+            }
+        ));
+        assert_eq!(pool.used_bytes(), 800);
+        // New snapshot lower bound = 600 B: remaining free is 224 B (< 600 B),
+        // but total budget is 1024 B (>= 600 B) -> pre-check allows, LRU evicts k1!
+        assert!(!prompt_park_exceeds_total_budget(
+            Some(600),
+            pool.budget_bytes()
+        ));
+        let k2 = PromptParkKey::from_tokens("sha", "fp16", &[3, 4]);
+        assert!(pool.park(
+            k2,
+            vec![3, 4],
+            ParkedPromptSnapshot {
+                kv_bytes: vec![1u8; 600],
+                recurrent_bytes: vec![1u8; 100],
+            }
+        ));
+        assert_eq!(pool.used_bytes(), 700);
+        assert_eq!(pool.evictions, 1);
     }
 }

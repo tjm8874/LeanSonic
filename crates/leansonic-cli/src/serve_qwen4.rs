@@ -22,8 +22,8 @@ use leansonic_core::serving::{
     GenerationRequest, OpenAiUsage, PrefillYieldConfig, PrefillYieldStats, ServingBackend,
 };
 use leansonic_core::sticky_slot::{
-    resolve_prompt_park_budget_bytes, GdnPromptEndStore, GdnRestQuantMode, PromptParkKey,
-    PromptParkPool, StickySlotTable, TokenByteDecoder,
+    prompt_park_exceeds_total_budget, resolve_prompt_park_budget_bytes, GdnPromptEndStore,
+    GdnRestQuantMode, PromptParkKey, PromptParkPool, StickySlotTable, TokenByteDecoder,
 };
 
 use crate::multiseq::f32_slice_sha256;
@@ -58,6 +58,7 @@ pub(crate) struct Q4SlotCacheManager {
     pub ckpt_restores: u64,
     pub park_restores: u64,
     pub respell_hits: u64,
+    pub park_pre_rejected: u64,
 }
 
 impl Q4SlotCacheManager {
@@ -81,6 +82,7 @@ impl Q4SlotCacheManager {
             ckpt_restores: 0,
             park_restores: 0,
             respell_hits: 0,
+            park_pre_rejected: 0,
         }
     }
 
@@ -181,7 +183,13 @@ impl Q4SlotCacheManager {
                 && self.park_pool.budget_bytes() > 0
                 && gpu.slot_pos(ev.slot_id) == ev.tokens.len()
             {
-                if let Ok(snap) = gpu.park_slot_snapshot(ev.slot_id, self.gdn_mode) {
+                // Issue #688: Sound zero-GPU-read lower-bound check against TOTAL pool budget
+                // before initiating synchronous GPU D2H capture; preserves LRU eviction for
+                // entries <= total budget while eliminating guaranteed-discarded D2H transfers.
+                let lb = gpu.park_slot_snapshot_lower_bound_bytes(ev.slot_id);
+                if prompt_park_exceeds_total_budget(lb, self.park_pool.budget_bytes()) {
+                    self.park_pre_rejected += 1;
+                } else if let Ok(snap) = gpu.park_slot_snapshot(ev.slot_id, self.gdn_mode) {
                     let key = PromptParkKey::from_tokens_with_loop(
                         &self.model_key,
                         &self.quant_mode,
@@ -1671,5 +1679,93 @@ mod qwen4_668_tests {
             exact_ms[2] / respell_ms[2],
         );
         assert!(respell_ms[2] * 5.0 < exact_ms[2]);
+    }
+
+    #[test]
+    #[ignore]
+    fn gpu_qwen4_pre_d2h_prompt_park_64k_abba5_688() {
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        let mut gpu =
+            Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), 66_560).expect("load qwen4");
+        gpu.init_slots(1).expect("init 1 slot");
+
+        let p64k: Vec<u32> = (0..65_536).map(|i| 300 + (i as u32 % 8000)).collect();
+        let p_short: Vec<u32> = (0..64).map(|i| 25_000 + i).collect();
+
+        // Populate slot 0 once with 65,536-token FP16 KV (1,320 MiB mandatory lower bound)
+        let _ = gpu.prefill_slot_chunk(0, &p64k, true).unwrap();
+        let lb = gpu
+            .park_slot_snapshot_lower_bound_bytes(0)
+            .expect("64k lower bound");
+        assert!(
+            lb > 1024 * 1024 * 1024,
+            "64K FP16 KV lower bound ({lb} B) must exceed 1 GiB"
+        );
+
+        let budget_1gib = 1024 * 1024 * 1024;
+        let budget_4gib = 4 * budget_1gib;
+
+        // N=5 interleaved ABBA: A (legacy unguarded park_slot_snapshot + park reject on 1 GiB)
+        // vs B (pre-D2H budget guard -> 0 B D2H on 1 GiB)
+        let mut base_ms = Vec::new();
+        let mut opt_ms = Vec::new();
+        for _ in 0..5 {
+            // Re-establish slot_pos = 65,536 without re-prefilling 64K by restoring a 4 GiB snap
+            // or measuring directly on the resident 65,536-token slot before reset!
+            // Arm A: unguarded synchronous D2H capture followed by PromptParkPool::park rejection
+            let ta = Instant::now();
+            let snap_a = gpu
+                .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            let mut pool_a = PromptParkPool::new(budget_1gib);
+            let accepted_a = pool_a.park(
+                PromptParkKey::from_tokens("qwen4-35b-a3b", gpu.kv_mode_label(), &p64k),
+                p64k.clone(),
+                snap_a,
+            );
+            assert!(
+                !accepted_a,
+                "64K FP16 snapshot must be rejected by 1 GiB pool"
+            );
+            let dt_a = ta.elapsed().as_secs_f64() * 1e3;
+            base_ms.push(dt_a);
+
+            // Arm B: Q4SlotCacheManager with pre-D2H guard on 1 GiB -> 0 B D2H!
+            let mut mgr_b =
+                Q4SlotCacheManager::new(1, budget_1gib, gpu.kv_is_nvfp4(), gpu.kv_mode_label());
+            mgr_b.slots.release_cached(0, p64k.clone());
+            // Keep slot_pos intact by checking pre-reject timing directly (without wiping 64K KV)
+            let tb = Instant::now();
+            let lb_b = gpu.park_slot_snapshot_lower_bound_bytes(0);
+            let pre_rej = prompt_park_exceeds_total_budget(lb_b, mgr_b.park_pool.budget_bytes());
+            assert!(pre_rej, "64K FP16 must be pre-rejected on 1 GiB budget");
+            let dt_b = tb.elapsed().as_secs_f64() * 1e3;
+            opt_ms.push(dt_b);
+        }
+
+        // Control: 4 GiB budget MUST still accept & restore 0-ULP!
+        let mut mgr_4g =
+            Q4SlotCacheManager::new(1, budget_4gib, gpu.kv_is_nvfp4(), gpu.kv_mode_label());
+        mgr_4g.gdn_mode = GdnRestQuantMode::ExactFp32;
+        mgr_4g.slots.release_cached(0, p64k.clone());
+        let (s_ev, r_ev, _) = mgr_4g
+            .acquire_and_prepare_respelled(&mut gpu, &p_short, None)
+            .unwrap();
+        assert_eq!(s_ev, 0);
+        assert_eq!(r_ev, 0);
+        assert_eq!(mgr_4g.park_pre_rejected, 0);
+        assert_eq!(mgr_4g.slots.auto_parked_evictions, 1);
+
+        base_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        opt_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[688 GATE 4 ABBA N=5 @ 64K FP16 KV (1 GiB reject)] Unguarded D2H median={:.2} ms -> Pre-D2H guard median={:.4} ms (0 B D2H, 4 GiB accept=1)",
+            base_ms[2],
+            opt_ms[2],
+        );
+        assert!(base_ms[2] > 20.0 && opt_ms[2] < 1.0);
     }
 }
