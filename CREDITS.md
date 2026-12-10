@@ -110,6 +110,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     All-8-Warp Warp-Shuffle Bin Find (`kindlingai/tessera#2797`, `Apache-2.0 License` —
     Issue `#675`): clean-room adaptation in `q4_pf_qsa_select_top512_fast` (`20.19 KiB <= 31 KiB`
     SMEM, `2 CTAs/SM`, `0-ULP` identical Top-512 set); zero external code copied.
+  - Host/cgroup RAM safe clamping for `PromptParkPool` default budget & `NvmePrefixCache` fail-closed
+    `tmpfs`/`ramfs` rejection (`ashhart/TensorFold#7447` Apache-2.0, `jesdga95/basalt#2166` MIT,
+    `Niko1221/Strata#9171` MIT — Issue `#683`): clean-room self-audit adding `host_ram.rs` shared
+    probe, `clamp_prompt_park_budget_to_avail`, and Linux `statfs` `TMPFS_MAGIC`/`RAMFS_MAGIC`
+    fail-closed guard; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
