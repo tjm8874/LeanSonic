@@ -50,61 +50,61 @@
   <!-- Header -->
   <rect x="28" y="22" width="1544" height="82" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.5"/>
   <rect x="44" y="34" width="290" height="24" rx="12" fill="url(#cyanBar)"/>
-  <text x="189" y="50" text-anchor="middle" class="sans badge">RTX PRO 5000 72GB 実機計測 • v2.21.0</text>
-  <text x="348" y="52" class="sans title">ワークステーション Blackwell 最適化 — Qwen4-35B-A3B NVFP4 (--kv nvfp4)</text>
-  <text x="46" y="84" class="sans sub">NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs, 96 MiB L2, 300 W) • N=5 往復 ABBA (v2.20.0 → v2.21.0, #578) • Lean 4 2,158 定理 • 0-ULP • memcheck 0 errors</text>
+  <text x="189" y="50" text-anchor="middle" class="sans badge">RTX PRO 5000 72GB 実機計測 • v2.21.0+</text>
+  <text x="348" y="52" class="sans title">ワークステーション Blackwell 最適化 — Qwen4-35B-A3B NVFP4 (#578–#664)</text>
+  <text x="46" y="84" class="sans sub">NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs, 96 MiB L2, 300 W) • N=5 往復 ABBA • Lean 4 2,444 定理 • 0-ULP • memcheck/racecheck 0 errors</text>
 
   <!-- 4 Top KPI Cards -->
   <rect x="28" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#10b981" stroke-width="1.4"/>
-  <text x="46" y="142" class="sans kpiLabel">16K Cold Prefill (--kv nvfp4)</text>
-  <text x="46" y="178" class="sans kpiVal" fill="#34d399">22,974 <tspan font-size="14" fill="#cbd5e1">tok/s</tspan> <tspan font-size="16" fill="#fde047">2.77×</tspan></text>
-  <text x="46" y="205" class="sans kpiSub">8,295 → 22,974 (5/5 ABBA 全勝) • Warm 23,495 tok/s</text>
+  <text x="46" y="142" class="sans kpiLabel">16K Cold Prefill (INT8 / NVFP4 KV)</text>
+  <text x="46" y="178" class="sans kpiVal" fill="#34d399">25,285 <tspan font-size="14" fill="#cbd5e1">tok/s</tspan> <tspan font-size="16" fill="#fde047">3.05×</tspan></text>
+  <text x="46" y="205" class="sans kpiSub">INT8 最高 25,395 (#662+#663) • NVFP4 24,288 (opt 25,271)</text>
 
   <rect x="418" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#38bdf8" stroke-width="1.4"/>
-  <text x="436" y="142" class="sans kpiLabel">64K Cold Prefill (--kv nvfp4)</text>
-  <text x="436" y="178" class="sans kpiVal" fill="#38bdf8">21,460 <tspan font-size="14" fill="#cbd5e1">tok/s</tspan> <tspan font-size="16" fill="#fde047">2.73×</tspan></text>
-  <text x="436" y="205" class="sans kpiSub">7,859 → 21,460 (65,828 tok) • 追加 SMEM 0 B</text>
+  <text x="436" y="142" class="sans kpiLabel">64K Cold Prefill (INT8 / NVFP4 KV)</text>
+  <text x="436" y="178" class="sans kpiVal" fill="#38bdf8">23,487 <tspan font-size="14" fill="#cbd5e1">tok/s</tspan> <tspan font-size="16" fill="#fde047">2.99×</tspan></text>
+  <text x="436" y="205" class="sans kpiSub">INT8 23,487 (#662 5/5全勝) • NVFP4 22,269 (opt 23,594)</text>
 
   <rect x="808" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#a855f7" stroke-width="1.4"/>
   <text x="826" y="142" class="sans kpiLabel">C=32 一括 DFlash 2 (gen 256)</text>
-  <text x="826" y="178" class="sans kpiVal" fill="#c084fc">4,002 <tspan font-size="14" fill="#cbd5e1">tok/s</tspan> <tspan font-size="15" fill="#34d399">+6.97%</tspan></text>
-  <text x="826" y="205" class="sans kpiSub">単発ピーク 4,057 • Basalt 比 +44.9% • 5/5 ABBA • 0-ULP</text>
+  <text x="826" y="178" class="sans kpiVal" fill="#c084fc">5,036 <tspan font-size="14" fill="#cbd5e1">tok/s</tspan> <tspan font-size="15" fill="#34d399">+34.6%</tspan></text>
+  <text x="826" y="205" class="sans kpiSub">INT8 5,029 (最高 5,114) • C=16 4,131 • 100% 0-ULP (#651)</text>
 
   <rect x="1198" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#f59e0b" stroke-width="1.4"/>
-  <text x="1216" y="142" class="sans kpiLabel">C=1 Decode ＆ SASS 健全性</text>
-  <text x="1216" y="178" class="sans kpiVal" fill="#fde047">936.9 <tspan font-size="13" fill="#cbd5e1">DF2</tspan> / 276.8 <tspan font-size="13" fill="#cbd5e1">Solo</tspan></text>
-  <text x="1216" y="205" class="sans kpiSub">STACK: 0 • CALL.REL.NOINC: 0 • 100% 0-ULP 一致</text>
+  <text x="1216" y="142" class="sans kpiLabel">C=1 Decode ＆ VRAM/RAM 解放</text>
+  <text x="1216" y="178" class="sans kpiVal" fill="#fde047">1,016 <tspan font-size="13" fill="#cbd5e1">DF2</tspan> / 277.0 <tspan font-size="13" fill="#cbd5e1">Solo</tspan></text>
+  <text x="1216" y="205" class="sans kpiSub">+122 MiB VRAM • -24.6 GiB OSキャッシュ (#655) • 0-ULP</text>
 
   <!-- LEFT PANEL: Before vs After ABBA Bar Chart -->
   <rect x="28" y="240" width="800" height="536" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
-  <text x="48" y="270" class="sans secTitle">1. N=5 往復 ABBA 実測（v2.20.0 vs v2.21.0）</text>
-  <text x="48" y="290" class="sans secSub">NVIDIA RTX PRO 5000 72GB (300 W) • Qwen4-35B-A3B NVFP4 (PresetB-Q6Q8, 20.1 GiB VRAM) • --kv nvfp4</text>
+  <text x="48" y="270" class="sans secTitle">1. N=5 往復 ABBA 実測（v2.20.0 vs 最新 main #664）</text>
+  <text x="48" y="290" class="sans secSub">NVIDIA RTX PRO 5000 72GB (300 W) • Qwen4-35B-A3B NVFP4 (PresetB-Q6Q8, 20.1 GiB VRAM)</text>
 
   <!-- Legend -->
   <rect x="568" y="258" width="14" height="10" rx="2" fill="url(#slateBar)"/>
   <text x="588" y="267" class="sans tiny">v2.20.0 基準</text>
   <rect x="684" y="258" width="14" height="10" rx="2" fill="url(#emeraldBar)"/>
-  <text x="704" y="267" class="sans tiny">v2.21.0 (#578)</text>
+  <text x="704" y="267" class="sans tiny">main (#664)</text>
 
   <!-- Group 1: 16K Cold Prefill -->
   <text x="48" y="328" class="sans rowLabel">16K Cold Prefill</text>
-  <text x="48" y="344" class="sans rowSub">16,676 tok • --kv nvfp4</text>
+  <text x="48" y="344" class="sans rowSub">INT8 KV (#662+#663)</text>
   <rect x="236" y="314" width="564" height="16" rx="4" fill="#1e293b"/>
-  <rect x="236" y="314" width="180" height="16" rx="4" fill="url(#slateBar)"/>
-  <text x="424" y="326" class="sans tiny" fill="#cbd5e1">8,294.5 tok/s (2,010.5 ms)</text>
+  <rect x="236" y="314" width="176" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="420" y="326" class="sans tiny" fill="#cbd5e1">8,294.5 tok/s (v2.20.0 --kv nvfp4)</text>
   <rect x="236" y="334" width="564" height="22" rx="5" fill="#1e293b"/>
-  <rect x="236" y="334" width="498" height="22" rx="5" fill="url(#emeraldBar)"/>
-  <text x="248" y="350" class="sans valText" fill="#06281e">22,973.8 tok/s (725.9 ms)  •  2.77× (+177.0%, 5/5 全勝)</text>
+  <rect x="236" y="334" width="538" height="22" rx="5" fill="url(#emeraldBar)"/>
+  <text x="248" y="350" class="sans valText" fill="#06281e">25,285.3 tok/s (648.0 ms, 最高 25,395)  •  NVFP4: 24,287.7</text>
 
   <!-- Group 2: 64K Cold Prefill -->
   <text x="48" y="394" class="sans rowLabel">64K Cold Prefill</text>
-  <text x="48" y="410" class="sans rowSub">65,828 tok • --kv nvfp4</text>
+  <text x="48" y="410" class="sans rowSub">INT8 KV (#662 4 CTA)</text>
   <rect x="236" y="380" width="564" height="16" rx="4" fill="#1e293b"/>
-  <rect x="236" y="380" width="170" height="16" rx="4" fill="url(#slateBar)"/>
-  <text x="414" y="392" class="sans tiny" fill="#cbd5e1">7,859.1 tok/s (8,376.0 ms)</text>
+  <rect x="236" y="380" width="168" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="412" y="392" class="sans tiny" fill="#cbd5e1">7,859.1 tok/s (v2.20.0 --kv nvfp4)</text>
   <rect x="236" y="400" width="564" height="22" rx="5" fill="#1e293b"/>
-  <rect x="236" y="400" width="465" height="22" rx="5" fill="url(#cyanBar)"/>
-  <text x="248" y="416" class="sans valText" fill="#082032">21,459.6 tok/s (3,067.5 ms)  •  2.73× (+173.1%)</text>
+  <rect x="236" y="400" width="500" height="22" rx="5" fill="url(#cyanBar)"/>
+  <text x="248" y="416" class="sans valText" fill="#082032">23,486.6 tok/s (2,790.4 ms, 5/5 全勝)  •  NVFP4: 22,268.9</text>
 
   <line x1="48" y1="440" x2="804" y2="440" stroke="#1e293b" stroke-width="1.2"/>
 
@@ -112,34 +112,34 @@
   <text x="48" y="472" class="sans rowLabel">C=32 一括 DFlash 2</text>
   <text x="48" y="488" class="sans rowSub">gen 256 • 100% 0-ULP</text>
   <rect x="236" y="458" width="564" height="16" rx="4" fill="#1e293b"/>
-  <rect x="236" y="458" width="466" height="16" rx="4" fill="url(#slateBar)"/>
-  <text x="710" y="470" class="sans tiny" fill="#cbd5e1">3,741.1</text>
+  <rect x="236" y="458" width="398" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="642" y="470" class="sans tiny" fill="#cbd5e1">3,741.1 (v2.20.0)</text>
   <rect x="236" y="478" width="564" height="22" rx="5" fill="#1e293b"/>
-  <rect x="236" y="478" width="498" height="22" rx="5" fill="url(#purpleBar)"/>
-  <text x="248" y="494" class="sans valText" fill="#ffffff">4,001.7 tok/s (単発 4,056.8)  •  +6.97% (5/5 全勝)</text>
+  <rect x="236" y="478" width="538" height="22" rx="5" fill="url(#purpleBar)"/>
+  <text x="248" y="494" class="sans valText" fill="#ffffff">5,035.8 NVFP4 / 5,028.7 INT8 (最高 5,114)  •  +34.6%</text>
 
-  <!-- Group 4: C=8 Batched DFlash 2 -->
-  <text x="48" y="538" class="sans rowLabel">C=8 一括 DFlash 2</text>
+  <!-- Group 4: C=16 Batched DFlash 2 -->
+  <text x="48" y="538" class="sans rowLabel">C=16 一括 DFlash 2</text>
   <text x="48" y="554" class="sans rowSub">gen 256 • 100% 0-ULP</text>
   <rect x="236" y="524" width="564" height="16" rx="4" fill="#1e293b"/>
-  <rect x="236" y="524" width="324" height="16" rx="4" fill="url(#slateBar)"/>
-  <text x="568" y="536" class="sans tiny" fill="#cbd5e1">2,600.1 tok/s</text>
+  <rect x="236" y="524" width="380" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="624" y="536" class="sans tiny" fill="#cbd5e1">3,568.2 (pre-#648)</text>
   <rect x="236" y="544" width="564" height="22" rx="5" fill="#1e293b"/>
-  <rect x="236" y="544" width="339" height="22" rx="5" fill="url(#purpleBar)"/>
-  <text x="583" y="560" class="sans valText" fill="#c084fc">2,722.0 tok/s (+4.69%, 5/5)</text>
+  <rect x="236" y="544" width="440" height="22" rx="5" fill="url(#purpleBar)"/>
+  <text x="248" y="560" class="sans valText" fill="#ffffff">4,130.8 tok/s (+15.8%, 受理率 94.0%, 0-ULP)</text>
 
   <!-- Group 5: C=1 DFlash 2 & Solo -->
   <text x="48" y="604" class="sans rowLabel">C=1 DFlash 2 (struct)</text>
   <text x="48" y="620" class="sans rowSub">受理率 94.9% • 0-ULP</text>
   <rect x="236" y="592" width="564" height="22" rx="5" fill="#1e293b"/>
-  <rect x="236" y="592" width="234" height="22" rx="5" fill="url(#goldBar)"/>
-  <text x="478" y="608" class="sans valText" fill="#fde047">936.9 tok/s <tspan font-size="11.5" fill="#94a3b8">(v2.20.0: 936.7 • 非退行)</tspan></text>
+  <rect x="236" y="592" width="256" height="22" rx="5" fill="url(#goldBar)"/>
+  <text x="500" y="608" class="sans valText" fill="#fde047">1,015.7 tok/s <tspan font-size="11.5" fill="#94a3b8">(v2.20.0: 936.7 • +8.4%)</tspan></text>
 
   <text x="48" y="654" class="sans rowLabel">C=1 Solo Decode</text>
   <text x="48" y="670" class="sans rowSub">gen 256 • 0-ULP</text>
   <rect x="236" y="642" width="564" height="22" rx="5" fill="#1e293b"/>
-  <rect x="236" y="642" width="112" height="22" rx="5" fill="url(#goldBar)"/>
-  <text x="356" y="658" class="sans valText" fill="#fde047">276.8 tok/s <tspan font-size="11.5" fill="#94a3b8">(v2.20.0: 277.3 • 20.1 GiB VRAM)</tspan></text>
+  <rect x="236" y="642" width="114" height="22" rx="5" fill="url(#goldBar)"/>
+  <text x="358" y="658" class="sans valText" fill="#fde047">277.0 tok/s <tspan font-size="11.5" fill="#94a3b8">(Basalt 比 +3.9–5.5% • 20.1 GiB VRAM)</tspan></text>
 
   <!-- Cross-SKU callout -->
   <rect x="48" y="692" width="760" height="66" rx="10" fill="#17233d" stroke="#38bdf8" stroke-width="1"/>
@@ -197,8 +197,8 @@
 
   <rect x="428" y="840" width="364" height="88" rx="10" fill="#142038" stroke="#334155" stroke-width="1"/>
   <text x="444" y="864" class="sans rowLabel" fill="#34d399">Gate 1: Lean 4 形式仕様</text>
-  <text x="444" y="888" class="sans small">• 36 モジュール計 <tspan font-weight="800" fill="#f8fafc">2,158 定理</tspan></text>
-  <text x="444" y="910" class="sans small">• 0 sorry • 独自公理 0 • 生成 8 ファイル完全同期</text>
+  <text x="444" y="888" class="sans small">• 40 モジュール計 <tspan font-weight="800" fill="#f8fafc">2,444 定理</tspan></text>
+  <text x="444" y="910" class="sans small">• 0 sorry • 独自公理 0 • leanchecker + con-ron</text>
 
   <rect x="808" y="840" width="364" height="88" rx="10" fill="#142038" stroke="#334155" stroke-width="1"/>
   <text x="824" y="864" class="sans rowLabel" fill="#c084fc">Gate 2: Blackwell SASS 監査</text>
@@ -211,6 +211,6 @@
   <text x="1204" y="910" class="sans small">• Solo == DFlash 2 == C=8 multiseq: 0-ULP</text>
 
   <!-- Footer -->
-  <text x="28" y="968" class="sans tiny">LeanSonic v2.21.0 (2026-12-08) • レシート: docs/benchmarks/cuda_next_578_20261208.{md,json} • MIT License</text>
+  <text x="28" y="968" class="sans tiny">LeanSonic v2.21.0+ main (#578–#664, 2026-12-10) • レシート: docs/benchmarks/{high_concurrency_c16_c32_20261209,cuda_next_578_20261208}.md • MIT License</text>
   <text x="1572" y="968" text-anchor="end" class="sans tiny">実機計測: NVIDIA RTX PRO 5000 72GB ＆ RTX PRO 4500 32GB (Driver 595.99.02)</text>
 </svg>
