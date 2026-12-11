@@ -218,4 +218,46 @@ theorem prune_draft_length_le (allowed : Nat → Bool) (draft : List Nat) :
       simp only [ite_true, List.length_cons]
       omega
 
+-- ============================================================================
+-- 5. Deterministic JSON Schema Union (`anyOf` / `oneOf` / `type: [...]`, #754)
+-- ============================================================================
+
+/-- Union allow predicate across active grammar branches: a byte or token `x` is
+    allowed iff at least one active branch allows `x` (bitwise OR of branch masks). -/
+def unionAllowed (branches : List (Nat → Bool)) (x : Nat) : Bool :=
+  branches.any (fun f => f x)
+
+/-- Theorem 5a (`union_allowed_byte_iff_exists_branch`, Issue #754):
+    The union allowed-byte set equals the exact existential union of its branches. -/
+theorem union_allowed_byte_iff_exists_branch (branches : List (Nat → Bool)) (b : Nat) :
+    unionAllowed branches b = true ↔ ∃ f ∈ branches, f b = true := by
+  unfold unionAllowed
+  simp [List.any_eq_true]
+
+/-- Theorem 5b: An empty branch list allows no byte or token (fail-closed). -/
+theorem union_allowed_empty_false (b : Nat) :
+    unionAllowed [] b = false := rfl
+
+/-- Theorem 5c (`union_jump_forward_sound`, Issue #754):
+    Whenever the union of active branches uniquely allows `tForced < nVocab`,
+    Jump-Forward forced continuation selects the exact same token as masked argmax
+    across all possible model logits (`0-ULP` equivalence). -/
+theorem union_jump_forward_sound
+    (nVocab tForced : Nat)
+    (branches : List (Nat → Bool))
+    (logits : Nat → Int)
+    (hBound : tForced < nVocab)
+    (hUnique : ∀ t, unionAllowed branches t = true ↔ t = tForced) :
+    ∃ v, maskedArgmaxAux (unionAllowed branches) logits nVocab = some (tForced, v) :=
+  forced_token_unique_equivalence nVocab tForced (unionAllowed branches) logits hBound hUnique
+
+/-- Theorem 5d (`union_prune_draft_sound`, Issue #754):
+    Every speculative draft token surviving union pruning is permitted by at least one
+    active union branch. -/
+theorem union_prune_draft_sound (branches : List (Nat → Bool)) (draft : List Nat) :
+    ∀ t ∈ pruneDraft (unionAllowed branches) draft, ∃ f ∈ branches, f t = true := by
+  intro t ht
+  have hAllow : unionAllowed branches t = true := prune_draft_all_valid (unionAllowed branches) draft t ht
+  exact (union_allowed_byte_iff_exists_branch branches t).1 hAllow
+
 end LeanSonic.Proofs.GrammarBitset

@@ -663,6 +663,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Eagerly pre-warming High-`M` Dirac suffix verify scratch/snapshot buckets bounded by `min(suffix_max + 1, chunk_cap, max_ctx, 256)` at drafter load time to remove first-jump `cuMemAlloc` stalls (`#2889`).
 - **Clean-room implementation:** Implemented independently for LeanSonic in `kernels/include/qwen4/{01_helpers_and_decode.cuh,02_prefill_dense_gdn_qsa.cuh,03_prefill_moe_and_multiseq.cuh,04_mtp_nvfp4_and_qsa_index.cuh,08_prefill_28k_w8a8_w4a4.cuh}`, `kernels/qwen4_dflash2_sm120.cu`, `crates/leansonic-core/src/{qwen38_suffix_drafter.rs,qwen4_mtp.rs}`, `crates/leansonic-core/src/qwen4_gpu/{mod.rs,gdn_qsa.rs,multiseq.rs,multiseq_verify.rs,tests.rs}`, and `spec/LeanSonic/Proofs/PtxKernelSafety.lean` (`#742`); zero external code copied.
 
+### JSON Schema Bare-Type Union (`anyOf` / `oneOf` / `type` Array) Grammar Fix (`#754`)
+
+- **Audit reference:** `jesdga95/basalt#2301` / `#2305` (`MIT License` — problem identification / clean-room hardening)
+- **Operational insight:** JSON Schema union constructs (`anyOf`, `oneOf`, `"type": [...]`) without a scalar string `"type"` silently fell back to `"object"` (`AnyJsonObject`) in both `response_format` and XML tool-call parameter grammars.
+- **Clean-room implementation:** Implemented independently for LeanSonic via `JsonSchema::Union(Vec<JsonSchema>)`, continuation-preserving `Frame::Union(Vec<GrammarState>)`, bitwise-OR `allowed_bytes()`, safe Jump-Forward disambiguation, and Lean 4 proofs (`union_allowed_byte_iff_exists_branch`, `union_jump_forward_sound`, `union_prune_draft_sound`) in `crates/leansonic-core/src/grammar.rs`, `crates/leansonic-core/src/serving/tests.rs`, and `spec/LeanSonic/Proofs/GrammarBitset.lean`; zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

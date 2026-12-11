@@ -975,3 +975,66 @@ fn terminal_sse_burst_coalesces_finish_usage_and_done_in_single_buffer() {
     let done_pos = burst.find("data: [DONE]\n\n").expect("done sentinel");
     assert!(fin_pos < usage_pos && usage_pos < done_pos);
 }
+
+#[test]
+fn http_chat_completions_union_response_format_e2e_754() {
+    // Gate 5 E2E: verify OpenAI `POST /v1/chat/completions` accepts bare-type union
+    // `response_format` (`anyOf`, `oneOf`, `type` array) without falling back to `AnyJsonObject`.
+    let body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "Return a number or string"}],
+        "max_tokens": 4,
+        "stream": false,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "num_or_str",
+                "schema": {"anyOf": [{"type": "number"}, {"type": "string"}]}
+            }
+        }
+    }"#;
+    let req = parse_openai_generation_request(body, "qwen4-35b-a3b")
+        .expect("parse union response_format");
+    let Some(crate::grammar::ResponseFormat::JsonSchema { schema, .. }) = req.response_format
+    else {
+        panic!("expected ResponseFormat::JsonSchema");
+    };
+    assert_eq!(
+        schema,
+        crate::grammar::JsonSchema::Union(vec![
+            crate::grammar::JsonSchema::Number,
+            crate::grammar::JsonSchema::String,
+        ])
+    );
+    let st = crate::grammar::GrammarState::from_json_schema(schema);
+    assert!(st.advance_bytes(b"42.5").is_some_and(|s| s.is_accepting()));
+    assert!(st
+        .advance_bytes(b"\"ok\"")
+        .is_some_and(|s| s.is_accepting()));
+    assert!(st.advance_bytes(b"{}").is_none());
+
+    // Live ephemeral HTTP E2E check: POST /v1/chat/completions with union response_format returns HTTP 200
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_bg = Arc::clone(&shutdown);
+    let server_handle = thread::spawn(move || {
+        let _ = serve_openai_http_with_listener(listener, "inkling-2-mini".into(), shutdown_bg);
+    });
+    let raw_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client.write_all(raw_req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).unwrap();
+    shutdown.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = server_handle.join();
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "expected HTTP 200 for union response_format, got: {}",
+        &resp[..resp.len().min(200)]
+    );
+}
