@@ -83,11 +83,14 @@ fn canonical_chat_role(role: &str) -> &'static str {
 }
 
 pub struct QwenBpeTokenizer {
-    vocab: HashMap<String, u32>,
     id_to_bytes: Vec<Vec<u8>>,
-    merges: HashMap<(String, String), u32>,
+    /// Internal symbol ID for each raw byte `0..=255` (`#760`: zero `String` allocations in `encode_piece`).
+    byte_sym_ids: [u32; 256],
+    /// Maps internal symbol ID -> final vocabulary token ID (`None` for intermediate-only / absent symbols).
+    internal_to_vocab: Vec<Option<u32>>,
+    /// Maps packed `(left_sym_id << 32) | right_sym_id` -> `(rank, merged_sym_id)`.
+    merges: HashMap<u64, (u32, u32)>,
     added_special: Vec<(String, u32)>,
-    byte_to_char: [char; 256],
 }
 
 impl QwenBpeTokenizer {
@@ -109,7 +112,7 @@ impl QwenBpeTokenizer {
         i += 1;
 
         let mut vocab: HashMap<String, u32> = HashMap::new();
-        let mut merges: HashMap<(String, String), u32> = HashMap::new();
+        let mut raw_merges: Vec<(String, String, u32)> = Vec::new();
         let mut added_special: Vec<(String, u32)> = Vec::new();
         let mut max_id = 0u32;
 
@@ -247,12 +250,12 @@ impl QwenBpeTokenizer {
                                             ));
                                         }
                                         i += 1;
-                                        merges.insert((p0, p1), rank);
+                                        raw_merges.push((p0, p1, rank));
                                     } else {
                                         let (pair_s, ni2) = parse_json_str(b, i)?;
                                         i = ni2;
                                         if let Some((p0, p1)) = pair_s.split_once(' ') {
-                                            merges.insert((p0.to_string(), p1.to_string()), rank);
+                                            raw_merges.push((p0.to_string(), p1.to_string(), rank));
                                         }
                                     }
                                     rank += 1;
@@ -293,12 +296,48 @@ impl QwenBpeTokenizer {
             id_to_bytes[*tid as usize] = sp_str.as_bytes().to_vec();
         }
 
+        // Issue `#760`: Intern all byte symbols and merge endpoints/results into dense internal `u32` IDs
+        // at load time so `encode_piece` executes 0 `String` allocations and 0 duplicate string tables
+        // remain resident in host RAM.
+        let mut sym_to_id: HashMap<String, u32> =
+            HashMap::with_capacity(vocab.len().saturating_add(256));
+        let mut internal_to_vocab: Vec<Option<u32>> =
+            Vec::with_capacity(vocab.len().saturating_add(256));
+        let mut intern = |sym: String| -> u32 {
+            if let Some(&id) = sym_to_id.get(&sym) {
+                return id;
+            }
+            let id = internal_to_vocab.len() as u32;
+            let vid = vocab.get(&sym).copied();
+            internal_to_vocab.push(vid);
+            sym_to_id.insert(sym, id);
+            id
+        };
+
+        let mut byte_sym_ids = [0u32; 256];
+        for (b_val, slot) in byte_sym_ids.iter_mut().enumerate() {
+            *slot = intern(byte_to_char[b_val].to_string());
+        }
+
+        let mut merges: HashMap<u64, (u32, u32)> = HashMap::with_capacity(raw_merges.len());
+        let mut merged_buf = String::new();
+        for (p0, p1, rank) in raw_merges {
+            merged_buf.clear();
+            merged_buf.push_str(&p0);
+            merged_buf.push_str(&p1);
+            let a = intern(p0);
+            let b = intern(p1);
+            let ab = intern(merged_buf.clone());
+            let key = ((a as u64) << 32) | (b as u64);
+            merges.insert(key, (rank, ab));
+        }
+
         Ok(Self {
-            vocab,
             id_to_bytes,
+            byte_sym_ids,
+            internal_to_vocab,
             merges,
             added_special,
-            byte_to_char,
         })
     }
 
@@ -611,55 +650,69 @@ impl QwenBpeTokenizer {
         if piece_bytes.is_empty() {
             return;
         }
-        let mut symbols: Vec<String> = piece_bytes
-            .iter()
-            .map(|&b| self.byte_to_char[b as usize].to_string())
-            .collect();
-
-        if symbols.len() == 1 {
-            if let Some(&id) = self.vocab.get(&symbols[0]) {
+        if piece_bytes.len() == 1 {
+            let sid = self.byte_sym_ids[piece_bytes[0] as usize];
+            if let Some(id) = self.internal_to_vocab[sid as usize] {
                 out.push(id);
             }
             return;
         }
 
-        loop {
+        // Stack-allocated scratch for `<= 64`-byte pieces (99.9% of BPE pieces: 0 heap allocations!),
+        // falling back to `Vec<u32>` only for unusually long unsplit pieces (`> 64` bytes).
+        let mut stack_buf = [0u32; 64];
+        let mut heap_buf: Vec<u32>;
+        let syms: &mut [u32] = if piece_bytes.len() <= 64 {
+            for (dst, &b) in stack_buf.iter_mut().zip(piece_bytes.iter()) {
+                *dst = self.byte_sym_ids[b as usize];
+            }
+            &mut stack_buf[..piece_bytes.len()]
+        } else {
+            heap_buf = piece_bytes
+                .iter()
+                .map(|&b| self.byte_sym_ids[b as usize])
+                .collect();
+            &mut heap_buf[..]
+        };
+
+        let mut len = syms.len();
+        while len > 1 {
             let mut best_rank = u32::MAX;
             let mut best_idx = usize::MAX;
-            for idx in 0..symbols.len() - 1 {
-                let key = (symbols[idx].clone(), symbols[idx + 1].clone());
-                if let Some(&r) = self.merges.get(&key) {
+            let mut best_merged = 0u32;
+            for idx in 0..len - 1 {
+                let key = ((syms[idx] as u64) << 32) | (syms[idx + 1] as u64);
+                if let Some(&(r, merged_id)) = self.merges.get(&key) {
                     if r < best_rank {
                         best_rank = r;
                         best_idx = idx;
+                        best_merged = merged_id;
                     }
                 }
             }
             if best_idx == usize::MAX {
                 break;
             }
-            let mut i = 0usize;
-            let target_a = symbols[best_idx].clone();
-            let target_b = symbols[best_idx + 1].clone();
-            let merged_tok = format!("{target_a}{target_b}");
-            let mut next_syms = Vec::with_capacity(symbols.len() - 1);
-            while i < symbols.len() {
-                if i + 1 < symbols.len() && symbols[i] == target_a && symbols[i + 1] == target_b {
-                    next_syms.push(merged_tok.clone());
-                    i += 2;
+            let target_a = syms[best_idx];
+            let target_b = syms[best_idx + 1];
+            let mut read = 0usize;
+            let mut write = 0usize;
+            while read < len {
+                if read + 1 < len && syms[read] == target_a && syms[read + 1] == target_b {
+                    syms[write] = best_merged;
+                    write += 1;
+                    read += 2;
                 } else {
-                    next_syms.push(std::mem::take(&mut symbols[i]));
-                    i += 1;
+                    syms[write] = syms[read];
+                    write += 1;
+                    read += 1;
                 }
             }
-            symbols = next_syms;
-            if symbols.len() == 1 {
-                break;
-            }
+            len = write;
         }
 
-        for sym in &symbols {
-            if let Some(&id) = self.vocab.get(sym) {
+        for &sid in &syms[..len] {
+            if let Some(id) = self.internal_to_vocab[sid as usize] {
                 out.push(id);
             }
         }
@@ -1069,6 +1122,166 @@ mod tests {
             cache.hits()
         );
         assert!(cache.cached_tokens() <= 65_536);
+    }
+
+    #[test]
+    fn integerized_bpe_matches_string_reference_across_edge_cases_760() {
+        let (byte_to_char, _) = build_gpt2_byte_tables();
+        // Reference string-based BPE mirroring pre-#760 semantics exactly.
+        let ref_encode_piece = |piece_bytes: &[u8],
+                                vocab: &HashMap<String, u32>,
+                                merges: &HashMap<(String, String), u32>|
+         -> Vec<u32> {
+            if piece_bytes.is_empty() {
+                return Vec::new();
+            }
+            let mut symbols: Vec<String> = piece_bytes
+                .iter()
+                .map(|&b| byte_to_char[b as usize].to_string())
+                .collect();
+            if symbols.len() == 1 {
+                return vocab.get(&symbols[0]).copied().into_iter().collect();
+            }
+            loop {
+                let mut best_rank = u32::MAX;
+                let mut best_idx = usize::MAX;
+                for idx in 0..symbols.len() - 1 {
+                    let key = (symbols[idx].clone(), symbols[idx + 1].clone());
+                    if let Some(&r) = merges.get(&key) {
+                        if r < best_rank {
+                            best_rank = r;
+                            best_idx = idx;
+                        }
+                    }
+                }
+                if best_idx == usize::MAX {
+                    break;
+                }
+                let target_a = symbols[best_idx].clone();
+                let target_b = symbols[best_idx + 1].clone();
+                let merged_tok = format!("{target_a}{target_b}");
+                let mut next_syms = Vec::with_capacity(symbols.len() - 1);
+                let mut i = 0usize;
+                while i < symbols.len() {
+                    if i + 1 < symbols.len() && symbols[i] == target_a && symbols[i + 1] == target_b
+                    {
+                        next_syms.push(merged_tok.clone());
+                        i += 2;
+                    } else {
+                        next_syms.push(std::mem::take(&mut symbols[i]));
+                        i += 1;
+                    }
+                }
+                symbols = next_syms;
+                if symbols.len() == 1 {
+                    break;
+                }
+            }
+            symbols
+                .iter()
+                .filter_map(|s| vocab.get(s).copied())
+                .collect()
+        };
+
+        // 1. Construct a tricky tokenizer with:
+        //    - Sparse vocab (omits byte 'z' to verify absent symbols emit nothing)
+        //    - Intermediate-only merge ("a" + "b" -> "ab" NOT in vocab, "ab" + "c" -> "abc" IN vocab!)
+        //    - Duplicate merge pair ("a", "a") with later rank overriding earlier rank
+        //    - Both JSON merge encodings: string "p0 p1" AND array ["p0", "p1"]
+        //    - Added special token `<|im_start|>`
+        let mut vocab_map: HashMap<String, u32> = HashMap::new();
+        let mut vocab_json = Vec::new();
+        for b in 0u8..=255u8 {
+            if b == b'z' {
+                continue; // Deliberately sparse vocab!
+            }
+            let ch = byte_to_char[b as usize];
+            let s = ch.to_string();
+            let esc = match ch {
+                '"' => "\\\"".to_string(),
+                '\\' => "\\\\".to_string(),
+                c => c.to_string(),
+            };
+            vocab_map.insert(s, b as u32);
+            vocab_json.push(format!("\"{esc}\": {b}"));
+        }
+        // Merged vocab tokens (note "ab" is deliberately OMITTED as an intermediate-only symbol!)
+        for (tok_s, id) in [
+            ("abc", 300u32),
+            ("aa", 301),
+            ("aaaa", 302),
+            ("bc", 303),
+            ("e\u{0120}", 304),
+        ] {
+            vocab_map.insert(tok_s.to_string(), id);
+            vocab_json.push(format!("\"{tok_s}\": {id}"));
+        }
+        let merge_specs: &[(&str, &str, bool)] = &[
+            ("a", "a", false),  // rank 0 (overwritten by duplicate at rank 4!)
+            ("a", "b", true),   // rank 1 -> intermediate "ab" (NOT in vocab)
+            ("ab", "c", true),  // rank 2 -> "abc" (IN vocab!)
+            ("b", "c", false),  // rank 3 -> "bc"
+            ("a", "a", false),  // rank 4 -> duplicate merge overrides rank 0!
+            ("aa", "aa", true), // rank 5 -> "aaaa"
+        ];
+        let mut ref_merges: HashMap<(String, String), u32> = HashMap::new();
+        let mut merges_json = Vec::new();
+        for (rank, &(p0, p1, as_arr)) in merge_specs.iter().enumerate() {
+            ref_merges.insert((p0.to_string(), p1.to_string()), rank as u32);
+            if as_arr {
+                merges_json.push(format!("[\"{p0}\", \"{p1}\"]"));
+            } else {
+                merges_json.push(format!("\"{p0} {p1}\""));
+            }
+        }
+        // Place `"merges"` BEFORE `"vocab"` to verify key-order independence!
+        let json = format!(
+            "{{\"added_tokens\": [{{\"id\": 500, \"content\": \"<|im_start|>\"}}], \"model\": {{\"type\": \"BPE\", \"merges\": [{}], \"vocab\": {{{}}}}}}}",
+            merges_json.join(", "),
+            vocab_json.join(", ")
+        );
+        let tok = QwenBpeTokenizer::from_tokenizer_json(&json).expect("load #760 test tokenizer");
+
+        // Test all edge cases: intermediate merges, duplicate merge rank, overlapping repeats,
+        // sparse vocab ('z'), long unsplit >64-byte pieces, UTF-8 Japanese, combining chars, emoji.
+        let long_a = "a".repeat(137);
+        let long_abc = "abc".repeat(30);
+        let samples = [
+            "abc",
+            "ab", // intermediate-only symbol not in vocab -> must emit nothing!
+            "aaaaaaa",
+            "aaabc",
+            "z",
+            "abzabc",
+            long_a.as_str(),
+            long_abc.as_str(),
+            "日本語テスト café e\u{0301} 🚀🔥",
+            "<|im_start|>user\nabc aaaaaaa<|im_start|>",
+        ];
+        for s in samples {
+            // Compare piece-by-piece on non-special samples
+            if !s.contains("<|im_start|>") {
+                let mut ref_out = Vec::new();
+                for piece in split_qwen_pretokenize(s) {
+                    ref_out.extend(ref_encode_piece(piece.as_bytes(), &vocab_map, &ref_merges));
+                }
+                assert_eq!(
+                    tok.encode_plain(s),
+                    ref_out,
+                    "integerized BPE diverged from string reference on `{s}`"
+                );
+            } else {
+                let ids = tok.encode(s);
+                assert_eq!(ids.first().copied(), Some(500));
+                assert_eq!(ids.last().copied(), Some(500));
+            }
+        }
+        // Raw all-256-byte differential check (exercising byte_sym_ids[0..256])
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let mut got_all = Vec::new();
+        tok.encode_piece(&all_bytes, &mut got_all);
+        let ref_all = ref_encode_piece(&all_bytes, &vocab_map, &ref_merges);
+        assert_eq!(got_all, ref_all, "all-256-byte piece parity mismatch");
     }
 }
 
