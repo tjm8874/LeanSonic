@@ -2,11 +2,11 @@
 
 LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine for NVIDIA Blackwell GPUs (`sm_120a` / `sm_121a`). It pairs formal hardware proofs with an autonomous optimization pipeline to run next-generation hybrid MoE and looped LLMs — **`Qwen4-35B-A3B`**, **`Inkling-2-Mini`**, and **`Qwen3.8-Flash-Next`** — at bit-exact (`0-ULP`) parity.
 
-[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v2.23.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.23.0)** | **[Release Archive (`v0.1.0`–`v2.23.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v2.24.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.24.0)** | **[Release Archive (`v0.1.0`–`v2.24.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
-## Latest Blackwell Benchmarks (`v2.23.0`, `sm_120a`)
+## Latest Blackwell Benchmarks (`v2.24.0`, `sm_120a`)
 
 Verified with `compute-sanitizer --padding 65536` (`0 errors`), `2,653` Lean 4 theorems (`0 sorry`, `0` custom axioms), **`0-ULP` greedy parity** (`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`), and same-hardware head-to-head receipts against `Basalt v0.7.3 (fc721dec25)` ([`#720`→`#757`](./docs/benchmarks/rival_basalt_073_qwen4_20261211.md), `2026-12-11`).
 *Glossary:* **NVFP4** = 4-bit Blackwell FP4 weights/KV · **DFlash2** = 5-layer block-diffusion speculative drafter · **MTP** = native 1-layer multi-token prediction head · **Engram SSD** = `O_DIRECT` NVMe offload for N-gram embeddings · **0-ULP** = bit-exact output match vs solo decode.
@@ -173,15 +173,15 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 
 ## Latest Releases (Top 5)
 
-Full engineering archive (`v0.1.0` – `v2.23.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full engineering archive (`v0.1.0` – `v2.24.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
-| **`v2.23.0`** | `2026-12-10` | **16 GB `Official NVFP4` `2.61×–3.74×` (`#703`) + Long-Context Recall `+39–51%` (`#704`) + PTX Lean 4 Safety Gate (`#698`) + `AuthorityKV` (`#697`) + Zero-Copy `PromptParkPool` (`#701`)**: Physical `RTX 5070 Ti 16 GB` `Official NVFP4` Solo `155.5–163.6 tok/s`, `DFlash2` `184.9` (`struct`) / `110.3–131.1` (`conv`/`prose`, `0` OOM); `PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s` (`0-ULP`); `2,653` Lean 4 theorems (`41` modules), `memcheck 0 errors` | [EN](./docs/releases/v2.23.0_report.md) / [JA](./docs/releases/v2.23.0_report.ja.md) |
+| **`v2.24.0`** | `2026-12-11` | **`30K+` Cold Prefill & Default `0-ULP` Basalt `v0.7.3` Reversal (`#731`, `#757`) + `C=32` `5,802 tok/s` (`#730`) + 16 GB `FLIST 3.0 bpw` `11,497 tok/s` `5.17×` (`#716`/`#719`) + Serving & `v0.8.0`/`v0.9.0` Gate Sync (`#707`–`#757`)**: `PRO 5000` `16K NVFP4` `27,813` default `0-ULP` / `29,899` (`30,242` cold) `auto`, `64K` `28,148` (`28,417` cold), `C=32` `5,802` (`+72.3%` vs `pc=0`), `2,653` Lean 4 theorems (`41` modules), `memcheck 0 errors` | [EN](./docs/releases/v2.24.0_report.md) / [JA](./docs/releases/v2.24.0_report.ja.md) |
+| **`v2.23.0`** | `2026-12-10` | **16 GB `Official NVFP4` `2.61×–3.74×` (`#703`) + Long-Context Recall `+39–51%` (`#704`) + PTX Lean 4 Safety Gate (`#698`) + `AuthorityKV` (`#697`) + Zero-Copy `PromptParkPool` (`#701`)**: Physical `RTX 5070 Ti 16 GB` `Official NVFP4` Solo `155.5–163.6 tok/s`, `DFlash2` `184.9` (`struct`) / `110.3–131.1` (`conv`/`prose`, `0` OOM); `PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s` (`0-ULP`), `memcheck 0 errors` | [EN](./docs/releases/v2.23.0_report.md) / [JA](./docs/releases/v2.23.0_report.ja.md) |
 | **`v2.22.0`** | `2026-12-10` | **Sparse QSA Verify (`#693`) + GDN Persistent-State Fusion (`#694`) + DFlash2 BasinKV (`#696`)**: `C=16 4K` Sparse QSA Verify `+8.39%`, `C=1 64K` `+3.09%`, `C=1 32K` drafter BasinKV `+4.2%`, `C=32` Batched `DFlash2` `5,036 tok/s` (`0-ULP`), `memcheck 0 errors` | [EN](./docs/releases/v2.22.0_report.md) / [JA](./docs/releases/v2.22.0_report.ja.md) |
 | **`v2.21.0`** | `2026-12-08` | **`RTX PRO 5000 72 GB` × `cuda_next.py` v0.5.0 2-Track Loop (`#578`)**: Hardware `cvt.rn.f16x2.e2m1x2` NVFP4 QSA TC Prefill (`16K` `22,974 tok/s` `2.77×`, `64K` `21,460` `2.73×`, `0 B` SMEM), `16×`/`8×` CTA-coarsened GDN, `M=64` `0-ULP` proxy LM head (`C=32` `4,002 tok/s` `+6.97%`, `5/5` ABBA wins), `CALL.REL.NOINC: 0` | [EN](./docs/releases/v2.21.0_report.md) / [JA](./docs/releases/v2.21.0_report.ja.md) |
 | **`v2.20.0`** | `2026-12-08` | **2-Config `cuda_next.py` v0.3.0 Audit (`#576`)**: Fixed FLIST L0 VRAM over-estimate (`40/40 VRAM` Zero-Spill on real 16 GB `RTX 5070 Ti`: Solo `162.6`/`169.0 tok/s` `7.4×`, `16K` `2,225 tok/s`, `C=4` `439.5`, `0-ULP`) + FLIST MoE PDL (`5/5` ABBA wins) | [EN](./docs/releases/v2.20.0_report.md) / [JA](./docs/releases/v2.20.0_report.ja.md) |
-| **`v2.19.3`** | `2026-12-07` | **Onboarding DX & Benchmark Reproducibility Audit (`#573`, `#574`)**: Prebuilt binary + `hf download` Quickstart, GPU-less verification guide, `rust-version = "1.89"`, fail-closed `--weights`, `lake`-optional `check_all_gates.sh`, 1-command `tools/repro_headline.sh` | [EN](./docs/releases/v2.19.3_report.md) / [JA](./docs/releases/v2.19.3_report.ja.md) |
 
 ---
 

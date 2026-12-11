@@ -2,11 +2,11 @@
 
 LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代ハイブリッド MoE / Looped LLM（**`Qwen4-35B-A3B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**）をビット完全一致（`0-ULP`）のまま高速実行します。
 
-**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v2.23.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.23.0)** | **[全リリース履歴索引 (`v0.1.0`〜`v2.23.0`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v2.24.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.24.0)** | **[全リリース履歴索引 (`v0.1.0`〜`v2.24.0`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
-## 最新 Blackwell 実測ベンチマーク（`v2.23.0`, `sm_120a`）
+## 最新 Blackwell 実測ベンチマーク（`v2.24.0`, `sm_120a`）
 
 `compute-sanitizer --padding 65536`（`0 errors`）・`2,653` 本の Lean 4 定理（`0 sorry`・独自公理 `0`）・**`0-ULP` 貪欲一致**（`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`）および同一実機直接対決レシート（`Basalt v0.7.3 fc721dec25` 対比 [`#720`→`#757`](./docs/benchmarks/rival_basalt_073_qwen4_20261211.md)、`2026-12-11`）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **MTP**＝ネイティブ 1 層複数トークン予測ヘッド · **Engram SSD**＝N-gram 埋め込みの `O_DIRECT` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
@@ -173,15 +173,15 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 ## 最新リリース（直近 5 件）
 
-全リリース履歴（`v0.1.0`〜`v2.23.0`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+全リリース履歴（`v0.1.0`〜`v2.24.0`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
-| **`v2.23.0`** | `2026-12-10` | **16 GB 公式 `NVFP4` `2.61×〜3.74×`（`#703`）＋長文 Recall `+39〜51%`（`#704`）＋ PTX Lean 4 安全性ゲート（`#698`）＋ `AuthorityKV`（`#697`）＋ Zero-Copy `PromptParkPool`（`#701`）**: 実機 `RTX 5070 Ti 16 GB` 公式 `NVFP4` Solo `155.5〜163.6 tok/s`・`DFlash2` `184.9`（`struct`）/`110.3〜131.1`（`conv`/`prose`・`0` OOM）、`PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s`（`0-ULP`）、`2,653` Lean 4 定理（`41` モジュール）、`memcheck 0 errors` | [JA](./docs/releases/v2.23.0_report.ja.md) / [EN](./docs/releases/v2.23.0_report.md) |
+| **`v2.24.0`** | `2026-12-11` | **`30K+` Cold Prefill ＆ 既定 `0-ULP` `Basalt v0.7.3` 逆転（`#731`, `#757`）＋ `C=32` `5,802 tok/s`（`#730`）＋ 16 GB `FLIST 3.0 bpw` `11,497 tok/s` `5.17×`（`#716`/`#719`）＋ サービング＆`v0.8.0`/`v0.9.0` ゲート同期（`#707`〜`#757`）**: `PRO 5000` `16K NVFP4` 既定 `0-ULP` `27,813` / `auto` `29,899`（コールド `30,242`）、`64K` `28,148`（コールド `28,417`）、`C=32` `5,802`（`pc=0` 比 `+72.3%`）、`2,653` Lean 4 定理（`41` モジュール）、`memcheck 0 errors` | [JA](./docs/releases/v2.24.0_report.ja.md) / [EN](./docs/releases/v2.24.0_report.md) |
+| **`v2.23.0`** | `2026-12-10` | **16 GB 公式 `NVFP4` `2.61×〜3.74×`（`#703`）＋長文 Recall `+39〜51%`（`#704`）＋ PTX Lean 4 安全性ゲート（`#698`）＋ `AuthorityKV`（`#697`）＋ Zero-Copy `PromptParkPool`（`#701`）**: 実機 `RTX 5070 Ti 16 GB` 公式 `NVFP4` Solo `155.5〜163.6 tok/s`・`DFlash2` `184.9`（`struct`）/`110.3〜131.1`（`conv`/`prose`・`0` OOM）、`PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s`（`0-ULP`）、`memcheck 0 errors` | [JA](./docs/releases/v2.23.0_report.ja.md) / [EN](./docs/releases/v2.23.0_report.md) |
 | **`v2.22.0`** | `2026-12-10` | **Sparse QSA Verify（`#693`）＋ GDN 持続状態融合（`#694`）＋ DFlash2 BasinKV（`#696`）**: `C=16 4K` Sparse QSA Verify `+8.39%`、`C=1 64K` `+3.09%`、`C=1 32K` ドラフター BasinKV `+4.2%`、`C=32` 並列 `DFlash2` `5,036 tok/s`（`0-ULP`）、`memcheck 0 errors` | [JA](./docs/releases/v2.22.0_report.ja.md) / [EN](./docs/releases/v2.22.0_report.md) |
 | **`v2.21.0`** | `2026-12-08` | **`RTX PRO 5000 72 GB` × `cuda_next.py` v0.5.0 2 トラック最適化（`#578`）**: `cvt.rn.f16x2.e2m1x2` NVFP4 QSA TC Prefill（`16K` `22,974 tok/s` `2.77×`・`64K` `21,460` `2.73×`・追加 SMEM `0 B`）、`16×`/`8×` CTA 粗粒化 GDN、`M=64` `0-ULP` Proxy LM Head（`C=32` `4,002 tok/s` `+6.97%`・`5/5` ABBA 全勝）、`CALL.REL.NOINC: 0` | [JA](./docs/releases/v2.21.0_report.ja.md) / [EN](./docs/releases/v2.21.0_report.md) |
 | **`v2.20.0`** | `2026-12-08` | **代表 2 構成 `cuda_next.py` v0.3.0 監査（`#576`）**: FLIST L0 過大見積もり修正で実機 16 GB `RTX 5070 Ti` `40/40 VRAM` Zero-Spill（Solo `162.6`/`169.0 tok/s` `7.4×`・`16K` `2,225`・`C=4` `439.5`・`0-ULP`）＋ FLIST MoE PDL（`5/5` ABBA 全勝） | [JA](./docs/releases/v2.20.0_report.ja.md) / [EN](./docs/releases/v2.20.0_report.md) |
-| **`v2.19.3`** | `2026-12-07` | **初見導線 DX ＆ ベンチ再現性・公平性監査（`#573`, `#574`）**: 配布バイナリ/`hf download` クイックスタート・GPU なし検証ガイド・`rust-version = "1.89"`・`--weights` 厳格エラー・`lake` 非依存 `check_all_gates.sh`・1 コマンド再現 `tools/repro_headline.sh` | [JA](./docs/releases/v2.19.3_report.ja.md) / [EN](./docs/releases/v2.19.3_report.md) |
 
 ---
 
