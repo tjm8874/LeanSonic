@@ -1682,6 +1682,18 @@ impl Qwen4GpuEngine {
                                 0
                             };
                             let mut qf = if use_o_nv { -1 } else { o_qfmt };
+                            static QSA_FP4_TC_ENV: std::sync::OnceLock<bool> =
+                                std::sync::OnceLock::new();
+                            let use_fp4_tc = self.kv_mode == 2
+                                && self
+                                    .ctx
+                                    .compute_capability()
+                                    .is_some_and(|(maj, _)| maj == 12)
+                                && *QSA_FP4_TC_ENV.get_or_init(|| {
+                                    std::env::var("LEANSONIC_QSA_FP4_TC")
+                                        .map(|v| v != "0")
+                                        .unwrap_or(true)
+                                });
                             if sel_batch_ptr == 0 {
                                 let mut oq = if use_o_nv { 0 } else { oq_ptr };
                                 let mut osc = if use_o_nv { 0 } else { osc_ptr };
@@ -1702,13 +1714,23 @@ impl Qwen4GpuEngine {
                                     (&mut ki8 as *mut i32).cast(),
                                     (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                                 ];
-                                self.launch_pdl(
-                                    self.fns.pf_qsa_flash_attn_2q_pdl,
-                                    2,
-                                    (b as u32).div_ceil(4),
-                                    256,
-                                    &mut a2,
-                                )?;
+                                if use_fp4_tc {
+                                    self.launch_pdl(
+                                        self.fns.pf_qsa_flash_attn_2q_sparse_fp4,
+                                        2,
+                                        (b as u32).div_ceil(2),
+                                        128,
+                                        &mut a2,
+                                    )?;
+                                } else {
+                                    self.launch_pdl(
+                                        self.fns.pf_qsa_flash_attn_2q_pdl,
+                                        2,
+                                        (b as u32).div_ceil(4),
+                                        256,
+                                        &mut a2,
+                                    )?;
+                                }
                             } else {
                                 let dense_b = (2048 - start_pos).clamp(0, b_i32) as usize;
                                 if dense_b > 0 {
@@ -1733,13 +1755,23 @@ impl Qwen4GpuEngine {
                                         (&mut ki8 as *mut i32).cast(),
                                         (&mut sel_null as *mut CUdeviceptr).cast(),
                                     ];
-                                    self.launch_pdl(
-                                        self.fns.pf_qsa_flash_attn_2q_pdl,
-                                        2,
-                                        (dense_b as u32).div_ceil(4),
-                                        256,
-                                        &mut a_dense,
-                                    )?;
+                                    if use_fp4_tc {
+                                        self.launch_pdl(
+                                            self.fns.pf_qsa_flash_attn_2q_sparse_fp4,
+                                            2,
+                                            (dense_b as u32).div_ceil(2),
+                                            128,
+                                            &mut a_dense,
+                                        )?;
+                                    } else {
+                                        self.launch_pdl(
+                                            self.fns.pf_qsa_flash_attn_2q_pdl,
+                                            2,
+                                            (dense_b as u32).div_ceil(4),
+                                            256,
+                                            &mut a_dense,
+                                        )?;
+                                    }
                                 }
                                 if b > dense_b {
                                     let sparse_b = b - dense_b;
@@ -1783,6 +1815,8 @@ impl Qwen4GpuEngine {
                                     self.launch_pdl(
                                         if self.kv_mode == 1 {
                                             self.fns.pf_qsa_flash_attn_2q_sparse_i8
+                                        } else if use_fp4_tc {
+                                            self.fns.pf_qsa_flash_attn_2q_sparse_fp4
                                         } else {
                                             self.fns.pf_qsa_flash_attn_2q_sparse
                                         },
