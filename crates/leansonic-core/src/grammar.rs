@@ -160,6 +160,8 @@ pub enum JsonSchema {
     Const(String),
     /// Arbitrary valid JSON object (`response_format: {"type": "json_object"}`).
     AnyJsonObject,
+    /// Deterministic union of JSON Schema branches (`anyOf` / `oneOf` / `"type": [...]`, `#754`).
+    Union(Vec<JsonSchema>),
 }
 
 /// Parsed OpenAI `response_format` field.
@@ -455,7 +457,62 @@ impl JsonSchema {
             let lits = variants.iter().map(JVal::to_canonical_json).collect();
             return Ok(JsonSchema::Enum(lits));
         }
+        if let Some(union_val) = val.get("anyOf").or_else(|| val.get("oneOf")) {
+            let JVal::Arr(branches_raw) = union_val else {
+                return Err("JSON Schema `anyOf`/`oneOf` must be an array".into());
+            };
+            if branches_raw.is_empty() {
+                return Err("JSON Schema `anyOf`/`oneOf` must be non-empty".into());
+            }
+            let mut branches = Vec::with_capacity(branches_raw.len());
+            for br in branches_raw {
+                let compiled = Self::from_jval_with_strict(br, strict_mode)?;
+                match compiled {
+                    JsonSchema::Union(inner) => {
+                        for sub in inner {
+                            if !branches.contains(&sub) {
+                                branches.push(sub);
+                            }
+                        }
+                    }
+                    other => {
+                        if !branches.contains(&other) {
+                            branches.push(other);
+                        }
+                    }
+                }
+            }
+            return Ok(if branches.len() == 1 {
+                branches.pop().unwrap()
+            } else {
+                JsonSchema::Union(branches)
+            });
+        }
+        if let Some(JVal::Arr(ty_arr)) = val.get("type") {
+            if ty_arr.is_empty() {
+                return Err("JSON Schema `type` array must be non-empty".into());
+            }
+            let mut branches = Vec::with_capacity(ty_arr.len());
+            for tv in ty_arr {
+                let ty_name = tv.as_str().ok_or_else(|| {
+                    "JSON Schema `type` array entries must be strings".to_string()
+                })?;
+                let compiled = Self::from_typed_jval(ty_name, val, strict_mode)?;
+                if !branches.contains(&compiled) {
+                    branches.push(compiled);
+                }
+            }
+            return Ok(if branches.len() == 1 {
+                branches.pop().unwrap()
+            } else {
+                JsonSchema::Union(branches)
+            });
+        }
         let ty = val.get("type").and_then(JVal::as_str).unwrap_or("object");
+        Self::from_typed_jval(ty, val, strict_mode)
+    }
+
+    fn from_typed_jval(ty: &str, val: &JVal, strict_mode: bool) -> Result<Self, String> {
         match ty {
             "object" => {
                 let mut required_names: Vec<String> = Vec::new();
@@ -592,6 +649,10 @@ enum Frame {
         in_str: bool,
         escaped: bool,
     },
+    /// Deterministic active branch set for `JsonSchema::Union` (`anyOf`/`oneOf`/`type: [...]`, `#754`).
+    /// Always occupies the sole stack slot of its enclosing `GrammarState` so each branch carries
+    /// its full continuation cleanly across open-ended numeric frames (`IntDigits`/`NumDigits`).
+    Union(Vec<GrammarState>),
 }
 
 /// Deterministic byte-level grammar state.
@@ -694,7 +755,26 @@ impl GrammarState {
     /// True iff the grammar has reached a valid complete state (EOS allowed).
     #[inline]
     pub fn is_accepting(&self) -> bool {
-        self.stack.is_empty()
+        match self.stack.as_slice() {
+            [] => true,
+            [Frame::IntDigits | Frame::NumDigits | Frame::NumFracDigits] => true,
+            [Frame::Union(branches)] => branches.iter().any(GrammarState::is_accepting),
+            _ => false,
+        }
+    }
+
+    fn push_flattened_branch(dst: &mut Vec<GrammarState>, gs: GrammarState) {
+        if gs.stack.len() == 1 {
+            if let Some(Frame::Union(inner)) = gs.stack.first() {
+                for sub in inner.iter().cloned() {
+                    Self::push_flattened_branch(dst, sub);
+                }
+                return;
+            }
+        }
+        if !dst.contains(&gs) {
+            dst.push(gs);
+        }
     }
 
     /// Expand `Frame::Schema(...)` deterministically so the top frame is ready for byte transitions.
@@ -773,6 +853,23 @@ impl GrammarState {
                                 pos: 0,
                             });
                         }
+                        JsonSchema::Union(branches) => {
+                            let tail = core::mem::take(&mut self.stack);
+                            let mut branch_states = Vec::with_capacity(branches.len());
+                            for br in branches {
+                                let mut st = tail.clone();
+                                st.push(Frame::Schema(br));
+                                let mut gs = GrammarState { stack: st };
+                                gs.normalize();
+                                Self::push_flattened_branch(&mut branch_states, gs);
+                            }
+                            if branch_states.len() == 1 {
+                                *self = branch_states.pop().unwrap();
+                            } else {
+                                self.stack.push(Frame::Union(branch_states));
+                            }
+                            break;
+                        }
                     }
                 }
                 Frame::ObjectFields {
@@ -836,6 +933,16 @@ impl GrammarState {
 
     /// Compute exact 256-bit allowed next-byte mask `[u64; 4]`.
     pub fn allowed_bytes(&self) -> [u64; 4] {
+        if let [Frame::Union(branches)] = self.stack.as_slice() {
+            let mut mask = [0u64; 4];
+            for br in branches {
+                let bm = br.allowed_bytes();
+                for i in 0..4 {
+                    mask[i] |= bm[i];
+                }
+            }
+            return mask;
+        }
         let mut mask = [0u64; 4];
         for b in 0u8..=255u8 {
             if self.advance_byte(b).is_some() {
@@ -1067,6 +1174,23 @@ impl GrammarState {
                     escaped,
                 });
             }
+            Frame::Union(branches) => {
+                let mut next_branches = Vec::with_capacity(branches.len());
+                for br in branches {
+                    if let Some(nxt) = br.advance_byte(b) {
+                        Self::push_flattened_branch(&mut next_branches, nxt);
+                    }
+                }
+                if next_branches.is_empty() {
+                    return None;
+                }
+                if next_branches.len() == 1 {
+                    return Some(next_branches.pop().unwrap());
+                }
+                return Some(Self {
+                    stack: vec![Frame::Union(next_branches)],
+                });
+            }
             Frame::Schema(_) => unreachable!("normalized before advance_byte"),
         }
         next.normalize();
@@ -1232,19 +1356,18 @@ impl CompiledGrammar {
             for &eos in &self.eos_token_ids {
                 bs.allow(eos as usize);
             }
-        } else {
-            let allowed_first = self.state.allowed_bytes();
-            for (wi, &word) in allowed_first.iter().enumerate() {
-                let mut w = word;
-                while w != 0 {
-                    let bit = w.trailing_zeros() as usize;
-                    w &= w - 1;
-                    let b0 = (wi << 6) + bit;
-                    for &tid in &self.first_byte_buckets[b0] {
-                        let bytes = &self.vocab_bytes[tid as usize];
-                        if self.state.advance_bytes(bytes).is_some() {
-                            bs.allow(tid as usize);
-                        }
+        }
+        let allowed_first = self.state.allowed_bytes();
+        for (wi, &word) in allowed_first.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let b0 = (wi << 6) + bit;
+                for &tid in &self.first_byte_buckets[b0] {
+                    let bytes = &self.vocab_bytes[tid as usize];
+                    if self.state.advance_bytes(bytes).is_some() {
+                        bs.allow(tid as usize);
                     }
                 }
             }
@@ -1858,5 +1981,167 @@ mod tests {
             "<parameter=tags>\n\"[1, 2, 3]\"\n",
         );
         assert!(!accepts_xml(&squashed_arr));
+    }
+
+    #[test]
+    fn json_schema_and_xml_union_bare_types_red_to_green_754() {
+        let accepts = |schema_json: &str, payload: &str| -> bool {
+            let schema = JsonSchema::from_json_str(schema_json).expect("parse union schema");
+            let mut st = GrammarState::from_json_schema(schema);
+            for b in payload.bytes() {
+                let Some(nxt) = st.advance_byte(b) else {
+                    return false;
+                };
+                st = nxt;
+            }
+            st.is_accepting()
+        };
+
+        // 1. `anyOf` bare primitive union: number | string (must NOT fall back to AnyJsonObject `{...}`)
+        let any_of = r#"{"anyOf": [{"type": "number"}, {"type": "string"}]}"#;
+        assert!(accepts(any_of, "42"), "anyOf must accept integer/number");
+        assert!(accepts(any_of, "-3.14"), "anyOf must accept negative float");
+        assert!(accepts(any_of, "\"hello\""), "anyOf must accept string");
+        assert!(
+            !accepts(any_of, "{}"),
+            "anyOf [number, string] must reject object `{{}}`"
+        );
+        assert!(
+            !accepts(any_of, "true"),
+            "anyOf [number, string] must reject boolean"
+        );
+        assert!(
+            !accepts(any_of, "null"),
+            "anyOf [number, string] must reject null"
+        );
+
+        // 2. `oneOf` nullable integer: integer | null
+        let one_of = r#"{"oneOf": [{"type": "integer"}, {"type": "null"}]}"#;
+        assert!(accepts(one_of, "123"));
+        assert!(accepts(one_of, "-7"));
+        assert!(accepts(one_of, "null"));
+        assert!(!accepts(one_of, "3.14"), "integer branch must reject float");
+        assert!(!accepts(one_of, "\"123\""));
+        assert!(!accepts(one_of, "{}"));
+
+        // 3. `"type": [...]` array union: string | null and string | integer
+        let type_arr = r#"{"type": ["string", "null"]}"#;
+        assert!(accepts(type_arr, "\"ok\""));
+        assert!(accepts(type_arr, "null"));
+        assert!(!accepts(type_arr, "42"));
+        assert!(!accepts(type_arr, "{}"));
+
+        // 4. Constrained branch preservation (`enum` / `strict` object inside union must NOT loosen)
+        let constrained_rf = r#"{
+            "type": "json_schema",
+            "json_schema": {
+                "name": "strict_union",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "val": {
+                            "anyOf": [
+                                {"type": "string", "enum": ["alpha", "beta"]},
+                                {"type": "integer"}
+                            ]
+                        }
+                    },
+                    "required": ["val"]
+                }
+            }
+        }"#;
+        let ResponseFormat::JsonSchema { schema, .. } =
+            parse_response_format_str(constrained_rf).expect("parse constrained union")
+        else {
+            panic!("expected JsonSchema");
+        };
+        let accepts_schema = |s: &JsonSchema, payload: &str| -> bool {
+            let mut st = GrammarState::from_json_schema(s.clone());
+            for b in payload.bytes() {
+                let Some(nxt) = st.advance_byte(b) else {
+                    return false;
+                };
+                st = nxt;
+            }
+            st.is_accepting()
+        };
+        assert!(accepts_schema(&schema, r#"{"val": "alpha"}"#));
+        assert!(accepts_schema(&schema, r#"{"val": "beta"}"#));
+        assert!(accepts_schema(&schema, r#"{"val": 99}"#));
+        assert!(
+            !accepts_schema(&schema, r#"{"val": "gamma"}"#),
+            "enum constraint inside union must reject unlisted string"
+        );
+        assert!(
+            !accepts_schema(&schema, r#"{"val": 99, "extra": 1}"#),
+            "strict: true must propagate into union-containing object"
+        );
+
+        // 5. XML tool schema (`from_xml_tool_schema`) with bare-type union parameters
+        let xml_val_schema =
+            JsonSchema::from_json_str(r#"{"anyOf": [{"type": "number"}, {"type": "string"}]}"#)
+                .expect("xml anyOf");
+        let xml_id_schema =
+            JsonSchema::from_json_str(r#"{"type": ["integer", "null"]}"#).expect("xml type arr");
+        let xml_props = vec![
+            ("value".to_string(), xml_val_schema),
+            ("id".to_string(), xml_id_schema),
+        ];
+        let accepts_xml = |payload: &str| -> bool {
+            let mut st = GrammarState::from_xml_tool_schema("set_metric", xml_props.clone());
+            for b in payload.bytes() {
+                let Some(nxt) = st.advance_byte(b) else {
+                    return false;
+                };
+                st = nxt;
+            }
+            st.is_accepting()
+        };
+        assert!(accepts_xml(
+            "<tool_call>\n<function=set_metric>\n<parameter=value>\n3.14\n</parameter>\n<parameter=id>\nnull\n</parameter>\n</function>\n</tool_call>"
+        ));
+        assert!(accepts_xml(
+            "<tool_call>\n<function=set_metric>\n<parameter=value>\n\"fast\"\n</parameter>\n<parameter=id>\n42\n</parameter>\n</function>\n</tool_call>"
+        ));
+        assert!(!accepts_xml(
+            "<tool_call>\n<function=set_metric>\n<parameter=value>\n{}\n</parameter>\n<parameter=id>\n42\n</parameter>\n</function>\n</tool_call>"
+        ));
+
+        // 6. Empty `anyOf`/`oneOf`/`type: []` must fail closed
+        assert!(JsonSchema::from_json_str(r#"{"anyOf": []}"#).is_err());
+        assert!(JsonSchema::from_json_str(r#"{"oneOf": []}"#).is_err());
+        assert!(JsonSchema::from_json_str(r#"{"type": []}"#).is_err());
+
+        // 7. Token-level CompiledGrammar + Jump-Forward + HTTP `parse_chat_request` E2E
+        let vocab = test_vocab();
+        let eos = (vocab.len() - 1) as u32;
+        let union_schema =
+            JsonSchema::from_json_str(r#"{"oneOf": [{"type": "integer"}, {"type": "null"}]}"#)
+                .expect("oneOf");
+        let mut cg = CompiledGrammar::new(
+            GrammarState::from_json_schema(union_schema),
+            vocab.clone(),
+            vec![eos],
+            32,
+        );
+        // At root of integer | null, neither `'n'` nor `'4'` is uniquely forced (no unsafe Jump-Forward)
+        assert!(cg.forced_continuation().is_empty());
+        let bs0 = cg.allow_bitset();
+        assert!(bs0.is_allowed(b'4' as usize));
+        assert!(bs0.is_allowed(b'-' as usize));
+        assert!(bs0.is_allowed(b'n' as usize));
+        assert!(!bs0.is_allowed(b'{' as usize));
+        assert!(!bs0.is_allowed(eos as usize));
+        // Entering `'n'` disambiguates to `null` -> Jump-Forward completes `"ull"` deterministically!
+        assert!(cg.advance_token(b'n' as u32));
+        let jf = cg.forced_continuation();
+        let jf_bytes: Vec<u8> = jf
+            .iter()
+            .flat_map(|&id| vocab[id as usize].clone())
+            .collect();
+        assert_eq!(std::str::from_utf8(&jf_bytes).unwrap(), "ull");
+        assert!(cg.is_accepting());
+        assert!(cg.allow_bitset().is_allowed(eos as usize));
     }
 }
