@@ -2436,7 +2436,9 @@ impl Qwen4GpuEngine {
             (&mut fmt as *mut i32).cast(),
             (&mut po as *mut i32).cast(),
         ];
+        let pf64_ctas = (rows as u32 / 64).saturating_mul((b as u32).div_ceil(128));
         if b >= 96
+            && pf64_ctas >= 64
             && fmt != 3
             && xq_pre != 0
             && post_op == 0
@@ -2464,7 +2466,7 @@ impl Qwen4GpuEngine {
                 (&mut fv as *mut i32).cast(),
                 (&mut po_i as *mut i32).cast(),
             ];
-            return self.launch(
+            return self.launch_pdl(
                 self.fns.pf_bq_gemm_tc_64x128,
                 (rows as u32) / 64,
                 (b as u32).div_ceil(128),
@@ -3199,7 +3201,7 @@ impl Qwen4GpuEngine {
                 (&mut cl as *mut i32).cast(),
                 (&mut bf as *mut i32).cast(),
             ];
-            self.launch(
+            self.launch_pdl(
                 self.fns.pf_quant_nvfp4_2term,
                 (n_pairs as u32).div_ceil(4),
                 1,
@@ -3266,7 +3268,7 @@ impl Qwen4GpuEngine {
                 (&mut es as *mut CUdeviceptr).cast(),
                 (&mut bp as *mut CUdeviceptr).cast(),
             ];
-            self.launch(
+            self.launch_pdl(
                 self.fns.vf_moe_nvfp4_down_mxf4_n8,
                 (Q4_D / 64) as u32,
                 max_units8,
@@ -3291,7 +3293,7 @@ impl Qwen4GpuEngine {
                 (&mut sg as *mut CUdeviceptr).cast(),
                 (&mut bo as *mut CUdeviceptr).cast(),
             ];
-            self.launch(
+            self.launch_pdl(
                 self.fns.vf_moe_reduce8_shared,
                 (Q4_D / 256) as u32,
                 b as u32,

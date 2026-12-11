@@ -1496,7 +1496,7 @@ impl Qwen4GpuEngine {
                                     (&mut sg as *mut CUdeviceptr).cast(),
                                     (&mut bo as *mut CUdeviceptr).cast(),
                                 ];
-                                self.launch(
+                                self.launch_pdl(
                                     self.fns.vf_moe_reduce8_shared,
                                     (Q4_D / 256) as u32,
                                     b as u32,

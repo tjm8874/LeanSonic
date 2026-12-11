@@ -2293,9 +2293,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_bq_gemm_tc_m16(
 
     __shared__ uint32_t sA[4][16][32]; // 8,192 B
     __shared__ uint32_t sB[4][8][32];  // 4,096 B
-    __shared__ int32_t s_d[4][32][4];  // 2,048 B
-    __shared__ float s_xsc[4][16];     //   256 B
-    __shared__ float s_wsc[4][8];      //   128 B (`14,720 B` -> `4 CTAs/SM` inside `64 KiB`!)
+    __shared__ union {
+        struct {
+            int32_t s_d[3][32][4];     // 1,536 B (`kw = 1..3`)
+            float s_xsc[4][16];        //   256 B
+            float s_wsc[4][8];         //   128 B (`1,920 B`)
+        } m16;
+        struct {
+            int32_t s_d[2][3][32][2];  // 1,536 B (2-stage `d0,d1` -> 1 barrier/step!)
+            float s_xsc[2][4][8];      //   256 B
+            float s_wsc[2][4][8];      //   256 B (`2,048 B`, total `14,336 B` -> `4 CTAs/SM` in `64 KiB`!)
+        } m8;
+    } sr;
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
@@ -2303,13 +2312,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_bq_gemm_tc_m16(
     const int r0_ld = lane >> 3;  // 0..3
     const int c8_ld = lane & 7;   // 0..7
     uint4 raw0 = make_uint4(0u, 0u, 0u, 0u), raw1 = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t raw_wsc = 0u;
     if (kw < n_cb) {
         raw0 = prefetch_w16_tc(fmt, w_main, w_aux, static_cast<size_t>(bn + r0_ld), cols, kw, c8_ld);
         raw1 = prefetch_w16_tc(fmt, w_main, w_aux, static_cast<size_t>(bn + r0_ld + 4), cols, kw, c8_ld);
+        if (lane >= 16 && lane < 24) {
+            raw_wsc = w_sc_f16[static_cast<size_t>(bn + (lane - 16)) * n_cb + kw];
+        }
     }
     q4_pdl_wait();
     for (int cb_base = 0; cb_base < n_cb; cb_base += 4) {
         const int cb = cb_base + kw;
+        const int st = (cb_base >> 2) & 1;
         if (cb < n_cb) {
             const uint4 bv0 = unpack_w16_tc(fmt, raw0);
             const uint4 bv1 = unpack_w16_tc(fmt, raw1);
@@ -2336,17 +2350,28 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_bq_gemm_tc_m16(
             }
             *reinterpret_cast<uint4*>(&sB[kw][r0_ld][(c8_ld ^ r0_ld) * 4]) = bv0;
             *reinterpret_cast<uint4*>(&sB[kw][r0_ld + 4][(c8_ld ^ (r0_ld + 4)) * 4]) = bv1;
-            if (lane < 16) {
-                const int gm = bm + lane;
-                s_xsc[kw][lane] = (gm < B) ? xsc_pre[static_cast<size_t>(gm) * n_cb + cb] : 0.0f;
-            } else if (lane < 24) {
-                const int rn = lane - 16;
-                s_wsc[kw][rn] = f16_to_f32(w_sc_f16[static_cast<size_t>(bn + rn) * n_cb + cb]);
+            if (small_m) {
+                if (lane < 8) {
+                    const int gm = bm + lane;
+                    sr.m8.s_xsc[st][kw][lane] = (gm < B) ? xsc_pre[static_cast<size_t>(gm) * n_cb + cb] : 0.0f;
+                } else if (lane >= 16 && lane < 24) {
+                    sr.m8.s_wsc[st][kw][lane - 16] = f16_to_f32(raw_wsc);
+                }
+            } else {
+                if (lane < 16) {
+                    const int gm = bm + lane;
+                    sr.m16.s_xsc[kw][lane] = (gm < B) ? xsc_pre[static_cast<size_t>(gm) * n_cb + cb] : 0.0f;
+                } else if (lane < 24) {
+                    sr.m16.s_wsc[kw][lane - 16] = f16_to_f32(raw_wsc);
+                }
             }
             __syncwarp();
             if (cb + 4 < n_cb) {
                 raw0 = prefetch_w16_tc(fmt, w_main, w_aux, static_cast<size_t>(bn + r0_ld), cols, cb + 4, c8_ld);
                 raw1 = prefetch_w16_tc(fmt, w_main, w_aux, static_cast<size_t>(bn + r0_ld + 4), cols, cb + 4, c8_ld);
+                if (lane >= 16 && lane < 24) {
+                    raw_wsc = w_sc_f16[static_cast<size_t>(bn + (lane - 16)) * n_cb + (cb + 4)];
+                }
             }
 
             const int ar = lane & 15;
@@ -2363,6 +2388,16 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_bq_gemm_tc_m16(
                     ldmatrix_x2_b16(b0, b1, &sB[kw][br][(bc8 ^ br) * 4]);
                     q4_mma_m16n8k32_s8(d0, d1, d2, d3, a0, 0u, a2, 0u, b0, b1);
                 }
+                if (kw > 0) {
+                    sr.m8.s_d[st][kw - 1][lane][0] = d0;
+                    sr.m8.s_d[st][kw - 1][lane][1] = d1;
+                } else {
+                    const int c0 = tid4 * 2;
+                    const float sx0 = sr.m8.s_xsc[st][0][gid];
+                    const float sw0 = sr.m8.s_wsc[st][0][c0], sw1 = sr.m8.s_wsc[st][0][c0 + 1];
+                    acc0 = fmaf(static_cast<float>(d0), sw0 * sx0, acc0);
+                    acc1 = fmaf(static_cast<float>(d1), sw1 * sx0, acc1);
+                }
             } else {
                 #pragma unroll
                 for (int kk = 0; kk < 4; ++kk) {
@@ -2373,38 +2408,50 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_bq_gemm_tc_m16(
                     ldmatrix_x2_b16(b0, b1, &sB[kw][br][(bc8 ^ br) * 4]);
                     q4_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
                 }
-            }
-            if (kw > 0) {
-                s_d[kw][lane][0] = d0;
-                s_d[kw][lane][1] = d1;
-                s_d[kw][lane][2] = d2;
-                s_d[kw][lane][3] = d3;
-            } else {
-                const int c0 = tid4 * 2;
-                const float sx0 = s_xsc[0][gid], sx1 = s_xsc[0][gid + 8];
-                const float sw0 = s_wsc[0][c0], sw1 = s_wsc[0][c0 + 1];
-                acc0 = fmaf(static_cast<float>(d0), sw0 * sx0, acc0);
-                acc1 = fmaf(static_cast<float>(d1), sw1 * sx0, acc1);
-                acc2 = fmaf(static_cast<float>(d2), sw0 * sx1, acc2);
-                acc3 = fmaf(static_cast<float>(d3), sw1 * sx1, acc3);
+                if (kw > 0) {
+                    sr.m16.s_d[kw - 1][lane][0] = d0;
+                    sr.m16.s_d[kw - 1][lane][1] = d1;
+                    sr.m16.s_d[kw - 1][lane][2] = d2;
+                    sr.m16.s_d[kw - 1][lane][3] = d3;
+                } else {
+                    const int c0 = tid4 * 2;
+                    const float sx0 = sr.m16.s_xsc[0][gid], sx1 = sr.m16.s_xsc[0][gid + 8];
+                    const float sw0 = sr.m16.s_wsc[0][c0], sw1 = sr.m16.s_wsc[0][c0 + 1];
+                    acc0 = fmaf(static_cast<float>(d0), sw0 * sx0, acc0);
+                    acc1 = fmaf(static_cast<float>(d1), sw1 * sx0, acc1);
+                    acc2 = fmaf(static_cast<float>(d2), sw0 * sx1, acc2);
+                    acc3 = fmaf(static_cast<float>(d3), sw1 * sx1, acc3);
+                }
             }
         }
         __syncthreads();
         if (kw == 0) {
             const int c0 = tid4 * 2;
-            #pragma unroll
-            for (int k = 1; k < 4; ++k) {
-                if (cb_base + k < n_cb) {
-                    const float sx0 = s_xsc[k][gid], sx1 = s_xsc[k][gid + 8];
-                    const float sw0 = s_wsc[k][c0], sw1 = s_wsc[k][c0 + 1];
-                    acc0 = fmaf(static_cast<float>(s_d[k][lane][0]), sw0 * sx0, acc0);
-                    acc1 = fmaf(static_cast<float>(s_d[k][lane][1]), sw1 * sx0, acc1);
-                    acc2 = fmaf(static_cast<float>(s_d[k][lane][2]), sw0 * sx1, acc2);
-                    acc3 = fmaf(static_cast<float>(s_d[k][lane][3]), sw1 * sx1, acc3);
+            if (small_m) {
+                #pragma unroll
+                for (int k = 1; k < 4; ++k) {
+                    if (cb_base + k < n_cb) {
+                        const float sx0 = sr.m8.s_xsc[st][k][gid];
+                        const float sw0 = sr.m8.s_wsc[st][k][c0], sw1 = sr.m8.s_wsc[st][k][c0 + 1];
+                        acc0 = fmaf(static_cast<float>(sr.m8.s_d[st][k - 1][lane][0]), sw0 * sx0, acc0);
+                        acc1 = fmaf(static_cast<float>(sr.m8.s_d[st][k - 1][lane][1]), sw1 * sx0, acc1);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int k = 1; k < 4; ++k) {
+                    if (cb_base + k < n_cb) {
+                        const float sx0 = sr.m16.s_xsc[k][gid], sx1 = sr.m16.s_xsc[k][gid + 8];
+                        const float sw0 = sr.m16.s_wsc[k][c0], sw1 = sr.m16.s_wsc[k][c0 + 1];
+                        acc0 = fmaf(static_cast<float>(sr.m16.s_d[k - 1][lane][0]), sw0 * sx0, acc0);
+                        acc1 = fmaf(static_cast<float>(sr.m16.s_d[k - 1][lane][1]), sw1 * sx0, acc1);
+                        acc2 = fmaf(static_cast<float>(sr.m16.s_d[k - 1][lane][2]), sw0 * sx1, acc2);
+                        acc3 = fmaf(static_cast<float>(sr.m16.s_d[k - 1][lane][3]), sw1 * sx1, acc3);
+                    }
                 }
             }
         }
-        if (cb_base + 4 < n_cb) {
+        if (!small_m && cb_base + 4 < n_cb) {
             __syncthreads();
         }
     }
@@ -2650,10 +2697,14 @@ extern "C" __global__ void __launch_bounds__(256, 3) q4_vf_bq_gemm_multi4_tc_b8(
     } else if (vr >= e0) {
         w_main = wm1; w_aux = wa1; w_sc_f16 = ws1; y = y1; rows = rows1; bn = vr - e0;
     }
+    const int c0 = tid4 * 2;
     uint4 raw0 = make_uint4(0u, 0u, 0u, 0u), raw1 = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t raw_sc0 = 0u, raw_sc1 = 0u;
     if (vr < e3) {
         raw0 = prefetch_w16_tc(fmt, w_main, w_aux, static_cast<size_t>(bn + r0_ld), cols, 0, c8_ld);
         raw1 = prefetch_w16_tc(fmt, w_main, w_aux, static_cast<size_t>(bn + r0_ld + 4), cols, 0, c8_ld);
+        raw_sc0 = w_sc_f16[static_cast<size_t>(bn + c0) * 16u];
+        raw_sc1 = w_sc_f16[static_cast<size_t>(bn + c0 + 1) * 16u];
     }
     q4_pdl_wait();
 
@@ -2675,7 +2726,6 @@ extern "C" __global__ void __launch_bounds__(256, 3) q4_vf_bq_gemm_multi4_tc_b8(
     __syncthreads();
     if (vr >= e3) return;
 
-    const int c0 = tid4 * 2;
     float acc0 = 0.0f, acc1 = 0.0f;
 
     for (int cb = 0; cb < 16; ++cb) {
@@ -2683,12 +2733,14 @@ extern "C" __global__ void __launch_bounds__(256, 3) q4_vf_bq_gemm_multi4_tc_b8(
         const uint4 bv1 = unpack_w16_tc(fmt, raw1);
         *reinterpret_cast<uint4*>(&sB[warp][r0_ld][(c8_ld ^ r0_ld) * 4]) = bv0;
         *reinterpret_cast<uint4*>(&sB[warp][r0_ld + 4][(c8_ld ^ (r0_ld + 4)) * 4]) = bv1;
-        const float sw0 = f16_to_f32(w_sc_f16[static_cast<size_t>(bn + c0) * 16u + cb]);
-        const float sw1 = f16_to_f32(w_sc_f16[static_cast<size_t>(bn + c0 + 1) * 16u + cb]);
+        const float sw0 = f16_to_f32(raw_sc0);
+        const float sw1 = f16_to_f32(raw_sc1);
         __syncwarp();
         if (cb + 1 < 16) {
             raw0 = prefetch_w16_tc(fmt, w_main, w_aux, static_cast<size_t>(bn + r0_ld), cols, cb + 1, c8_ld);
             raw1 = prefetch_w16_tc(fmt, w_main, w_aux, static_cast<size_t>(bn + r0_ld + 4), cols, cb + 1, c8_ld);
+            raw_sc0 = w_sc_f16[static_cast<size_t>(bn + c0) * 16u + (cb + 1)];
+            raw_sc1 = w_sc_f16[static_cast<size_t>(bn + c0 + 1) * 16u + (cb + 1)];
         }
 
         int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
@@ -3009,6 +3061,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_bq_gemm_tc_128x128(
         __syncthreads();
     }
 
+    q4_pdl_trigger();
     #pragma unroll
     for (int im = 0; im < 2; ++im) {
         const int r0 = bm + wm + im * 16 + gid;
@@ -3039,8 +3092,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_bq_gemm_tc_64x128(
     const void* __restrict__ w_main,
     const void* __restrict__ w_aux,
     const uint16_t* __restrict__ w_sc_f16,
-    const uint32_t* __restrict__ x_q_u32,
-    const float* __restrict__ x_sc,
+    const uint32_t* x_q_u32,
+    const float* x_sc,
     float* __restrict__ y_f32,
     uint16_t* __restrict__ y_bf16,
     int M, int N, int K, int fmt, int post_op) {
@@ -3113,8 +3166,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_bq_gemm_tc_64x128(
         }
     };
 
-    stage_load_a(0, 0);
     stage_load_b(0, 0);
+    q4_pdl_wait();
+    stage_load_a(0, 0);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
@@ -3258,6 +3312,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_bq_gemm_tc_64x128(
         __syncthreads();
     }
 
+    q4_pdl_trigger();
     #pragma unroll
     for (int im = 0; im < 2; ++im) {
         const int r0 = bm + wm + im * 16 + gid;

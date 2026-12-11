@@ -1,0 +1,137 @@
+{
+  "schema": "leansonic.abba_receipt.v1",
+  "issue": 741,
+  "date": "2026-12-11",
+  "baseline_tag": "v2.24.0",
+  "hardware": {
+    "primary": "NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs, Driver 595.99.02)",
+    "secondary_16gb": "NVIDIA GeForce RTX 5070 Ti (16 GB, sm_120a, 70 SMs, Driver 595.99.02)"
+  },
+  "model": "Qwen4-35B-A3B-NVFP4 (PresetB-Q6Q8, DFlash 2 drafter) + FLIST 3.0 bpw (16 GB)",
+  "tracks": {
+    "track1_pdl_chain_and_hc_preload": {
+      "decision": "KEEP",
+      "description": "Wire Blackwell SM120 PDL (griddepcontrol) across q4_pf_quant_nvfp4_2term -> q4_vf_moe_nvfp4_down_mxf4_n8 / q4_pf_moe_nvfp4_down_w4a4_bm64 -> q4_vf_moe_reduce8_shared -> q4_hc_norm4 and q4_pf_bq_gemm_tc_64x128; hoist independent gamma/hc_state/inj_weights loads in q4_hc_norm4 (when branch != nullptr), routing/shared loads in q4_vf_moe_reduce8_shared, and stage-0 weights in q4_pf_bq_gemm_tc_64x128 prior to q4_pdl_wait().",
+      "independent_abba_vs_v2_24_0": {
+        "C1_SOLO_nvfp4": { "base_med": 274.3, "cand_med": 276.7, "delta_pct": 0.87, "wins": "5/5", "zero_ulp": true },
+        "C1_DF2_struct": { "base_med": 358.0, "cand_med": 358.8, "delta_pct": 0.22, "wins": "5/5", "zero_ulp": true },
+        "C32_DF2_code_nvfp4": { "base_med": 1695.4, "cand_med": 1697.8, "delta_pct": 0.14, "wins": "5/5", "zero_ulp": true },
+        "C16_DF2_code_int8": { "base_med": 1181.9, "cand_med": 1182.6, "delta_pct": 0.06, "wins": "4/5", "zero_ulp": true }
+      }
+    },
+    "track2_q8_q6_mma_v1_cp_async_syncthreads": {
+      "decision": "REVERT",
+      "reason": "Default PresetB-Q6Q8 runs Q6 on Dense projections; adding 15 __syncthreads() to q4_vf_bq_gemm_multi4_tc_b8 (+7.72% kernel time) and BK=64 splitting in q4_vf_bq_gemm_tc_m16 (+22.06% kernel time) regressed C1_DF2_struct by -1.51% (0/5 ABBA)."
+    },
+    "track2a_tc_m16_2stage_sd_and_multi4_wsc_prefetch": {
+      "decision": "KEEP",
+      "description": "Double-buffer small_m reduction staging sr.m8 in q4_vf_bq_gemm_tc_m16 (14,336 B static + 1,024 B reserve = 15,360 B -> 4 CTAs/SM inside 64 KiB L1), cutting block barriers in half across Q8/Q6/Q4, plus pre-pdl_wait w_sc_f16 prefetch in q4_vf_bq_gemm_tc_m16 and zero-syncthreads w_sc_f16 prefetch in q4_vf_bq_gemm_multi4_tc_b8.",
+      "independent_abba_on_top_of_track1": {
+        "C1_DF2_struct": { "base_med": 359.0, "cand_med": 362.4, "delta_pct": 0.95, "wins": "5/5", "zero_ulp": true }
+      }
+    },
+    "track2b_pf64_sm_saturation_dispatch": {
+      "decision": "KEEP",
+      "description": "Guard q4_pf_bq_gemm_tc_64x128 dispatch with pf64_ctas >= 64 so L2-hot small-N projections (rows <= 1024 at C=16/C=32, previously launching only 16-20 CTAs on 110 SMs) route to q4_vf_bq_gemm_tc_m16 with >= 32x CTA parallelism and 100% 0-ULP parity.",
+      "independent_abba_on_top_of_track1": {
+        "C32_DF2_code_nvfp4": { "base_med": 1698.3, "cand_med": 1716.5, "delta_pct": 1.07, "wins": "5/5", "zero_ulp": true }
+      }
+    },
+    "track3_dflash2_candidate_walk": {
+      "decision": "SKIP",
+      "reason": "LeanSonic q4_df2_select / q4_df2_select_batch are already 512-thread (16-warp) parallel per step; nsys node-level profiling measured 1.12 ms (0.3% total GPU) at C=1 and 1.28 ms (0.1% total GPU) at C=32, strictly below the >= +0.5% KEEP ceiling."
+    }
+  },
+  "cumulative_abba_vs_v2_24_0": {
+    "C1_SOLO_nvfp4": {
+      "base_med": 274.5,
+      "cand_med": 276.5,
+      "delta_pct": 0.73,
+      "wins": 5,
+      "n": 5,
+      "base": [274.1, 274.5, 274.5, 274.5, 274.6],
+      "cand": [276.9, 276.5, 276.5, 276.9, 276.5],
+      "tokens_sha256": "26614f084020dbe160dd5b11e53de7e78bb50156b131e59c6251e7e206ab4510",
+      "final_logits_sha256": "5658c2cea70b18d0dbb7222da5046069695bfee4e29a4b7dd8cc86befe96b0c1",
+      "zero_ulp": true
+    },
+    "C1_DF2_struct": {
+      "base_med": 357.7,
+      "cand_med": 361.9,
+      "delta_pct": 1.17,
+      "wins": 5,
+      "n": 5,
+      "base": [357.7, 358.2, 357.7, 357.3, 357.6],
+      "cand": [361.6, 361.9, 362.0, 361.9, 362.1],
+      "tokens_sha256": "e67398efa4dfd19164134dfbd12c424d73cfa90c5881bd6eba8e0e2d970b0241",
+      "final_logits_sha256": "07087bea11691031d5cd6d5cda8649275a578e959e4ff84b10189c98a86dd587",
+      "zero_ulp": true
+    },
+    "C1_DF2_conv": {
+      "base_med": 390.0,
+      "cand_med": 394.6,
+      "delta_pct": 1.18,
+      "wins": 5,
+      "n": 5,
+      "base": [390.4, 389.8, 390.1, 389.9, 390.0],
+      "cand": [395.1, 394.6, 394.6, 394.1, 394.3],
+      "tokens_sha256": "edb3b7c5d6204e715ddf937dad1ee8ede60381967dc05676a9f863e7e3e5af42",
+      "final_logits_sha256": "1fea45b6948e8e617693161abe172c12cc7dcb44ef9b72b9e6069a801d24e798",
+      "zero_ulp": true
+    },
+    "C1_DF2_prose": {
+      "base_med": 297.6,
+      "cand_med": 301.1,
+      "delta_pct": 1.18,
+      "wins": 5,
+      "n": 5,
+      "base": [297.6, 297.7, 297.6, 297.2, 297.3],
+      "cand": [301.1, 301.1, 300.9, 301.1, 301.2],
+      "tokens_sha256": "916b9be55e270d76669dce78b8ee62fa4c51a4d72eef44f24efc1dc5ba7ef322",
+      "final_logits_sha256": "67c81365988da1229d6094c64606a83ec180159172b52451e6636ed4eac67a73",
+      "zero_ulp": true
+    },
+    "C32_DF2_code_nvfp4": {
+      "base_med": 1697.2,
+      "cand_med": 1717.7,
+      "delta_pct": 1.21,
+      "wins": 5,
+      "n": 5,
+      "base": [1696.7, 1698.3, 1696.7, 1697.2, 1697.2],
+      "cand": [1717.9, 1717.8, 1717.1, 1716.2, 1717.7],
+      "multiseq_check_pass": true,
+      "zero_ulp": true
+    },
+    "C16_DF2_code_int8": {
+      "base_med": 1182.9,
+      "cand_med": 1208.7,
+      "delta_pct": 2.18,
+      "wins": 5,
+      "n": 5,
+      "base": [1182.7, 1182.9, 1182.3, 1183.3, 1182.9],
+      "cand": [1208.7, 1208.3, 1209.4, 1208.5, 1209.4],
+      "multiseq_check_pass": true,
+      "zero_ulp": true
+    }
+  },
+  "rtx_5070_ti_16gb_non_regression": {
+    "model": "Qwen4-35B-A3B FLIST 3.0 bpw (PresetA-Q8FP8, --kv nvfp4, Solo gen=256)",
+    "vram_used_gib": 14.62,
+    "vram_total_gib": 15.47,
+    "moe_residency": "40/40 VRAM + 0/40 HostPinned",
+    "decode_tok_s": [159.9, 160.5, 160.6],
+    "tokens_sha256": "6db306cc90c71f14dd7e59c25e3a9a34aa0df72d8f90a57d3813e929dcd19557",
+    "final_logits_sha256": "fe76c3f2ae51c611a58eb556d38dd470d4fa99e0c5bc707f566a5525cb6b1281",
+    "oom": false
+  },
+  "gates": {
+    "lean4_theorems": 2674,
+    "lean4_sorry": 0,
+    "lean4_custom_axioms": 0,
+    "sm120a_stack_bytes": 0,
+    "sm120a_call_rel_noinc": 0,
+    "sm120a_odd_ur_ldgsts_l2_hint": 0,
+    "memcheck_padding_65536_errors": 0,
+    "racecheck_hazards": 0
+  }
+}
