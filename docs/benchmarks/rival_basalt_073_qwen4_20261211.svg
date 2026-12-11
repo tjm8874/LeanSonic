@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 800" width="1160" height="800" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#111a2e"/>
+    </linearGradient>
+    <linearGradient id="lsBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="lsOptBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="bsBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="bsPc6Bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1160" height="800" rx="16" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <text x="36" y="44" fill="#f8fafc" font-size="23" font-weight="800">Rival Showdown (#720): LeanSonic v2.23.0+ (058e5f5) vs Basalt v0.7.3 (fc721dec25)</text>
+  <text x="36" y="68" fill="#94a3b8" font-size="13.5">Date: 2026-12-11 UTC  |  GPU: NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs, 300 W, Driver 595.99.02)  |  Model: Qwen4-35B-A3B NVFP4 (N = 5 median)</text>
+
+  <!-- Legend -->
+  <rect x="36" y="84" width="14" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="56" y="94" fill="#e2e8f0" font-size="12" font-weight="600">LeanSonic v2.23.0+ (0-ULP Default)</text>
+  <rect x="285" y="84" width="14" height="12" rx="3" fill="url(#lsOptBar)"/>
+  <text x="305" y="94" fill="#a7f3d0" font-size="12" font-weight="600">LeanSonic Opt-In (--prefill-dense-nvfp4 auto)</text>
+  <rect x="605" y="84" width="14" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="625" y="94" fill="#fed7aa" font-size="12" font-weight="600">Basalt v0.7.3 (pc=0 / C=1)</text>
+  <rect x="810" y="84" width="14" height="12" rx="3" fill="url(#bsPc6Bar)"/>
+  <text x="830" y="94" fill="#fde68a" font-size="12" font-weight="600">Basalt v0.7.3 (pc=6 Cached)</text>
+
+  <!-- Card 1: Cold Prefill -->
+  <rect x="36" y="114" width="536" height="296" rx="12" fill="#172033" stroke="#27354f" stroke-width="1"/>
+  <text x="54" y="142" fill="#38bdf8" font-size="15" font-weight="700">1. Cold Prefill: INT8 &amp; NVFP4 KV (tok/s, higher is better)</text>
+
+  <!-- 16K INT8 -->
+  <text x="54" y="168" fill="#cbd5e1" font-size="12" font-weight="600">16K INT8 KV (16,676 tok)</text>
+  <rect x="54" y="174" width="301" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="361" y="184" fill="#e2e8f0" font-size="11">22,720 (0-ULP)</text>
+  <rect x="54" y="189" width="318" height="12" rx="3" fill="url(#lsOptBar)"/>
+  <text x="378" y="199" fill="#a7f3d0" font-size="11">23,998 (opt-in)</text>
+  <rect x="54" y="204" width="360" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="420" y="214" fill="#fed7aa" font-size="11" font-weight="700">27,160 (+13.2%)</text>
+
+  <!-- 64K INT8 -->
+  <text x="54" y="236" fill="#cbd5e1" font-size="12" font-weight="600">64K INT8 KV (65.8K-66.6K tok)</text>
+  <rect x="54" y="242" width="292" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="352" y="252" fill="#e2e8f0" font-size="11">22,044 (0-ULP)</text>
+  <rect x="54" y="257" width="309" height="12" rx="3" fill="url(#lsOptBar)"/>
+  <text x="369" y="267" fill="#a7f3d0" font-size="11">23,299 (opt-in)</text>
+  <rect x="54" y="272" width="328" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="388" y="282" fill="#fed7aa" font-size="11" font-weight="700">24,728 (+6.1%)</text>
+
+  <!-- 16K NVFP4 -->
+  <text x="54" y="304" fill="#cbd5e1" font-size="12" font-weight="600">16K NVFP4 KV (Basalt v0.7.3 NVFP4 K/V on TC)</text>
+  <rect x="54" y="310" width="278" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="338" y="320" fill="#e2e8f0" font-size="11">21,005 (0-ULP)</text>
+  <rect x="54" y="325" width="294" height="12" rx="3" fill="url(#lsOptBar)"/>
+  <text x="354" y="335" fill="#a7f3d0" font-size="11">22,185 (opt-in)</text>
+  <rect x="54" y="340" width="353" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="413" y="350" fill="#fed7aa" font-size="11" font-weight="700">26,596 (+19.9%)</text>
+
+  <!-- 64K NVFP4 -->
+  <text x="54" y="372" fill="#cbd5e1" font-size="12" font-weight="600">64K NVFP4 KV</text>
+  <rect x="54" y="378" width="288" height="12" rx="3" fill="url(#lsOptBar)"/>
+  <text x="348" y="388" fill="#a7f3d0" font-size="11">21,708 (opt-in)</text>
+  <rect x="54" y="393" width="337" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="397" y="403" fill="#fed7aa" font-size="11" font-weight="700">25,388 (+17.0%)</text>
+
+  <!-- Card 2: C=1 Decode (Solo & DFlash 2) -->
+  <rect x="588" y="114" width="536" height="296" rx="12" fill="#172033" stroke="#27354f" stroke-width="1"/>
+  <text x="606" y="142" fill="#38bdf8" font-size="15" font-weight="700">2. C = 1 Decode: Solo &amp; DFlash 2 (tok/s, higher is better)</text>
+
+  <!-- Solo INT8 -->
+  <text x="606" y="168" fill="#cbd5e1" font-size="12" font-weight="600">Solo INT8 KV (conv / struct / prose)</text>
+  <rect x="606" y="174" width="111" height="13" rx="3" fill="url(#lsBar)"/>
+  <text x="723" y="185" fill="#6ee7b7" font-size="11.5" font-weight="700">276.9 / 276.2 / 276.6 (+6.5-6.8% WIN ★)</text>
+  <rect x="606" y="190" width="104" height="13" rx="3" fill="url(#bsBar)"/>
+  <text x="716" y="201" fill="#fed7aa" font-size="11.5">260 / 259 / 259</text>
+
+  <!-- Solo NVFP4 -->
+  <text x="606" y="224" fill="#cbd5e1" font-size="12" font-weight="600">Solo NVFP4 KV (conv / struct / prose)</text>
+  <rect x="606" y="230" width="111" height="13" rx="3" fill="url(#lsBar)"/>
+  <text x="723" y="241" fill="#6ee7b7" font-size="11.5" font-weight="700">277.1 / 276.4 / 277.3 (+5.4-5.9% WIN ★)</text>
+  <rect x="606" y="246" width="105" height="13" rx="3" fill="url(#bsBar)"/>
+  <text x="717" y="257" fill="#fed7aa" font-size="11.5">263 / 261 / 262</text>
+
+  <!-- DFlash 2 struct NVFP4 -->
+  <text x="606" y="280" fill="#cbd5e1" font-size="12" font-weight="600">DFlash 2 struct (NVFP4 KV — Statistical Tie ★)</text>
+  <rect x="606" y="286" width="360" height="13" rx="3" fill="url(#lsBar)"/>
+  <text x="972" y="297" fill="#6ee7b7" font-size="11.5" font-weight="700">1,003.5 (0-ULP)</text>
+  <rect x="606" y="302" width="360" height="13" rx="3" fill="url(#bsBar)"/>
+  <text x="972" y="313" fill="#fed7aa" font-size="11.5">1,003.7 (Tie)</text>
+
+  <!-- DFlash 2 conv NVFP4 -->
+  <text x="606" y="336" fill="#cbd5e1" font-size="12" font-weight="600">DFlash 2 conv (NVFP4 KV / INT8 KV)</text>
+  <rect x="606" y="342" width="122" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="734" y="352" fill="#e2e8f0" font-size="11">339.6 (NVFP4) / 289.3 (INT8)</text>
+  <rect x="606" y="357" width="176" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="788" y="367" fill="#fed7aa" font-size="11" font-weight="700">473.7 (NVFP4) / 490.2 (INT8)</text>
+
+  <!-- DFlash 2 prose NVFP4 -->
+  <text x="606" y="384" fill="#cbd5e1" font-size="12" font-weight="600">DFlash 2 prose (INT8 / NVFP4 KV)</text>
+  <rect x="606" y="390" width="114" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="726" y="400" fill="#e2e8f0" font-size="11">319.0 / 299.2  vs  Basalt 372.9 / 362.7</text>
+
+  <!-- Card 3: High-Concurrency Batched DFlash 2 -->
+  <rect x="36" y="426" width="536" height="256" rx="12" fill="#172033" stroke="#27354f" stroke-width="1"/>
+  <text x="54" y="454" fill="#38bdf8" font-size="15" font-weight="700">3. Batched DFlash 2: C = 16 &amp; C = 32 (struct, tok/s)</text>
+
+  <!-- C=16 INT8 -->
+  <text x="54" y="482" fill="#cbd5e1" font-size="12" font-weight="600">C = 16 (INT8 KV)</text>
+  <rect x="54" y="488" width="128" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="188" y="498" fill="#e2e8f0" font-size="11">2,192 (LS pc=0)</text>
+  <rect x="54" y="503" width="173" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="233" y="513" fill="#fed7aa" font-size="11">2,956 (BS pc=0)</text>
+  <rect x="54" y="518" width="328" height="12" rx="3" fill="url(#bsPc6Bar)"/>
+  <text x="388" y="528" fill="#fde68a" font-size="11" font-weight="700">5,618 (BS pc=6)</text>
+
+  <!-- C=32 INT8 -->
+  <text x="54" y="550" fill="#cbd5e1" font-size="12" font-weight="600">C = 32 (INT8 KV)</text>
+  <rect x="54" y="556" width="176" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="236" y="566" fill="#e2e8f0" font-size="11">3,018 (LS pc=0)</text>
+  <rect x="54" y="571" width="209" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="269" y="581" fill="#fed7aa" font-size="11">3,577 (BS pc=0)</text>
+  <rect x="54" y="586" width="380" height="12" rx="3" fill="url(#bsPc6Bar)"/>
+  <text x="440" y="596" fill="#fde68a" font-size="11" font-weight="700">6,511 (BS pc=6)</text>
+
+  <!-- C=32 NVFP4 -->
+  <text x="54" y="618" fill="#cbd5e1" font-size="12" font-weight="600">C = 32 (NVFP4 KV)</text>
+  <rect x="54" y="624" width="172" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="232" y="634" fill="#e2e8f0" font-size="11">2,940 (LS pc=0)</text>
+  <rect x="54" y="639" width="197" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="257" y="649" fill="#fed7aa" font-size="11">3,368 (BS pc=0)</text>
+  <rect x="54" y="654" width="368" height="12" rx="3" fill="url(#bsPc6Bar)"/>
+  <text x="428" y="664" fill="#fde68a" font-size="11" font-weight="700">6,308 (BS pc=6)</text>
+
+  <!-- Card 4: LeanSonic Strengths, 16GB & Next Targets -->
+  <rect x="588" y="426" width="536" height="256" rx="12" fill="#172033" stroke="#27354f" stroke-width="1"/>
+  <text x="606" y="454" fill="#38bdf8" font-size="15" font-weight="700">4. LeanSonic Exclusive Advantages &amp; Next Bottleneck Targets</text>
+
+  <text x="606" y="482" fill="#6ee7b7" font-size="12.5" font-weight="700">LeanSonic Verified Strengths</text>
+  <text x="606" y="502" fill="#e2e8f0" font-size="11.5">• Solo Decode: +5.4% to +6.8% WIN across all 6 INT8/NVFP4 conditions (0-ULP)</text>
+  <text x="606" y="520" fill="#e2e8f0" font-size="11.5">• C=1 DFlash 2 struct (NVFP4): 1,003.5 vs 1,003.7 tok/s (Tie with 0-ULP)</text>
+  <text x="606" y="538" fill="#e2e8f0" font-size="11.5">• Real RTX 5070 Ti 16 GB: FLIST 3.0 bpw 40/40 VRAM Zero-Spill — 11,497 tok/s 16K</text>
+  <text x="606" y="556" fill="#e2e8f0" font-size="11.5">  Prefill, 161.8 Solo, 442.1 C=4; Official NVFP4 155-185 tok/s (#703, #719)</text>
+  <text x="606" y="574" fill="#e2e8f0" font-size="11.5">• Formal Verification: 2,605 Lean 4 theorems (leanchecker + con-ron, 0 sorry)</text>
+
+  <text x="606" y="604" fill="#fbbf24" font-size="12.5" font-weight="700">Top Next Targets (Where Basalt v0.7.3 Leads)</text>
+  <text x="606" y="624" fill="#cbd5e1" font-size="11.5">1. NVFP4 KV Prefill TC MMA (-17% to -20% vs Basalt NVFP4 K/V on TC)</text>
+  <text x="606" y="642" fill="#cbd5e1" font-size="11.5">2. Two-Chain Batched DFlash 2 CUDA Graph (C=16/32 pc=0/pc=6 gap)</text>
+  <text x="606" y="660" fill="#cbd5e1" font-size="11.5">3. Short-prompt (&lt;40 tok) DFlash 2 conv/prose drafter acceptance calibration</text>
+
+  <!-- Footer -->
+  <rect x="36" y="700" width="1088" height="72" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="54" y="726" fill="#94a3b8" font-size="12">Fairness &amp; Reproducibility: Identical RTX PRO 5000 72GB GPU (PCI_BUS_ID), N = 5 steady-state medians, same fixtures (conv/struct/prose/16K/64K),</text>
+  <text x="54" y="746" fill="#94a3b8" font-size="12">both pc=0 cold and pc=6 cached reported explicitly. Includes moe_mid off(64) hotfix restoring 100% 0-ULP parity on NVFP4 MoE prefill.</text>
+  <text x="54" y="764" fill="#64748b" font-size="11">Receipt: docs/benchmarks/rival_basalt_073_qwen4_20261211.{md,json}  |  LeanSonic v2.23.0+ (058e5f5) vs Basalt v0.7.3 (fc721dec25)  |  2026-12-11 UTC</text>
+</svg>

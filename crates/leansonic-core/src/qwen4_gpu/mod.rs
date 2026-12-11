@@ -900,15 +900,15 @@ struct Q4PrefillScratch {
     exp_offsets: DeviceBuf, // I32 [257]
     exp_tok_idx: DeviceBuf, // I32 [B * 8]
     exp_slot_idx: DeviceBuf, // I32 [B * 8]
-    moe_mid: ArenaSlice, // F32 [B, 8, 512] (arena [16..32K/tok], MoE only)
+    moe_mid: ArenaSlice, // F32 [B, 8, 512] (arena [64..80K/tok], disjoint from qkv [0..32K] & qkv_norm [32..64K])
     moe_down_out: DeviceBuf, // F32 [B, 8, 2048] (0-ULP deterministic reduce buffer)
     flist_xq: DeviceBuf, // I32 [B * 8 * 128] (max(B*512, B*8*128))
     flist_xsc: DeviceBuf, // F32 [B * 8 * 4]
-    sh_g: ArenaSlice,  // F32 [B, 512] (arena [32..34K/tok], MoE only)
-    sh_u: ArenaSlice,  // F32 [B, 512] (arena [34..36K/tok], MoE only)
-    sh_mid: ArenaSlice, // F32 [B, 512] (arena [36..38K/tok], MoE only)
-    sh_out: DeviceBuf, // F32 [B, 2048] (persists into next layer's fused attn_hc)
-    sh_gate: DeviceBuf, // F32 [B]
+    sh_g: ArenaSlice,    // F32 [B, 512] (arena [32..34K/tok], MoE only)
+    sh_u: ArenaSlice,    // F32 [B, 512] (arena [34..36K/tok], MoE only)
+    sh_mid: ArenaSlice,  // F32 [B, 512] (arena [36..38K/tok], MoE only)
+    sh_out: DeviceBuf,   // F32 [B, 2048] (persists into next layer's fused attn_hc)
+    sh_gate: DeviceBuf,  // F32 [B]
     h_ple_emb: [PinnedHostBuf; 2], // Double-buffered Pinned F32 [B, 2048] for overlapped CPU Engram gather + HtoD!
     h_tok_ids: [PinnedHostBuf; 2], // Double-buffered Pinned I32 [B] for async token-ID HtoD!
     h2d_done: [CUevent; 2],
@@ -1056,7 +1056,7 @@ impl Q4PrefillScratch {
             exp_offsets: DeviceBuf::alloc_zeroed(ctx, 16384 * 4)?,
             exp_tok_idx: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
             exp_slot_idx: DeviceBuf::alloc_zeroed(ctx, b * Q4_TOP_K * 4)?,
-            moe_mid: off(0),
+            moe_mid: off(64),
             moe_down_out: DeviceBuf::alloc_zeroed(ctx, moe_down_bytes)?,
             flist_xq: DeviceBuf::alloc_zeroed(ctx, b * Q4_HC_D.max(Q4_TOP_K * 128 * 4))?,
             flist_xsc: DeviceBuf::alloc_zeroed(ctx, b * (Q4_HC_D / 128).max(Q4_TOP_K * 4) * 4)?,
