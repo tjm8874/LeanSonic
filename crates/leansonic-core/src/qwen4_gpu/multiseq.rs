@@ -2514,17 +2514,46 @@ impl Qwen4GpuEngine {
                 1 => 4,
                 _ => 0,
             };
-            let kv_slice_bytes = pos * row_bytes;
-            let sc_slice_bytes = pos * sc_row_bytes;
-            let blk_slice_bytes = (pos >> 2) * 256;
-            let qsa_layers = self
-                .layers
-                .iter()
-                .filter(|l| matches!(l.attn, AttnLayerGpu::Qsa { .. }))
-                .count();
-            let mut kv_bytes = Vec::with_capacity(
-                16 + qsa_layers * (2 * kv_slice_bytes + 2 * sc_slice_bytes + blk_slice_bytes),
-            );
+            let kv_slice_bytes = pos
+                .checked_mul(row_bytes)
+                .ok_or_else(|| "Q4KVPK01 kv_slice_bytes overflow".to_string())?;
+            let sc_slice_bytes = pos
+                .checked_mul(sc_row_bytes)
+                .ok_or_else(|| "Q4KVPK01 sc_slice_bytes overflow".to_string())?;
+            let blk_slice_bytes = (pos >> 2)
+                .checked_mul(256)
+                .ok_or_else(|| "Q4KVPK01 blk_slice_bytes overflow".to_string())?;
+            let mut qsa_layers = 0usize;
+            let mut scale_slices = 0usize;
+            for layer in &self.layers {
+                if let AttnLayerGpu::Qsa {
+                    k_scales, v_scales, ..
+                } = &layer.attn
+                {
+                    qsa_layers += 1;
+                    if sc_slice_bytes > 0 {
+                        if k_scales.is_some() {
+                            scale_slices += 1;
+                        }
+                        if v_scales.is_some() {
+                            scale_slices += 1;
+                        }
+                    }
+                }
+            }
+            // Issue #736: Exact 24 B header + checked payload reservation eliminates tail Vec
+            // reallocation (up to ~2x virtual/physical growth on 64K FP16 KV) with identical wire bytes.
+            let kv_exact_bytes = crate::sticky_slot::qwen4_park_kv_exact_bytes(
+                pos,
+                qsa_layers,
+                scale_slices,
+                self.kv_mode as u32,
+            )
+            .ok_or_else(|| "Q4KVPK01 snapshot byte size overflow".to_string())?;
+            let mut kv_bytes = Vec::new();
+            kv_bytes.try_reserve_exact(kv_exact_bytes).map_err(|e| {
+                format!("Q4KVPK01 host allocation failed ({kv_exact_bytes} B): {e}")
+            })?;
             kv_bytes.extend_from_slice(b"Q4KVPK01");
             kv_bytes.extend_from_slice(&(pos as u64).to_le_bytes());
             kv_bytes.extend_from_slice(&(self.kv_mode as u32).to_le_bytes());
@@ -2570,6 +2599,7 @@ impl Qwen4GpuEngine {
                     append_d2h(&mut kv_bytes, idx_block_k.ptr, blk_slice_bytes)?;
                 }
             }
+            debug_assert_eq!(kv_bytes.len(), kv_exact_bytes);
             let (ssm_blob, conv_f32, _nr, _cols, extra) = self.capture_active_non_kv_state(mode)?;
             // Issue #694: Persist active DFlash 2 KV ring (`[eff_lo, pos)`, <= 2048 rows) so
             // `PromptParkPool` restore resumes warm speculative drafting immediately (`0 B` if off).
@@ -2578,9 +2608,19 @@ impl Qwen4GpuEngine {
             } else {
                 Vec::new()
             };
-            let mut rec = Vec::with_capacity(
-                32 + ssm_blob.len() + conv_f32.len() * 4 + extra.len() + df2_ring_blob.len(),
-            );
+            // Issue #736: Exact 32 B (no ring) / 40 B (non-empty ring) framing + checked payload
+            // reservation eliminates tail Vec reallocation when appending `df2_ring_blob`.
+            let rec_exact_bytes = crate::sticky_slot::qwen4_park_rec_exact_bytes(
+                ssm_blob.len(),
+                conv_f32.len(),
+                extra.len(),
+                df2_ring_blob.len(),
+            )
+            .ok_or_else(|| "Q4RECP01 snapshot byte size overflow".to_string())?;
+            let mut rec = Vec::new();
+            rec.try_reserve_exact(rec_exact_bytes).map_err(|e| {
+                format!("Q4RECP01 host allocation failed ({rec_exact_bytes} B): {e}")
+            })?;
             rec.extend_from_slice(b"Q4RECP01");
             rec.extend_from_slice(&(ssm_blob.len() as u64).to_le_bytes());
             rec.extend_from_slice(&ssm_blob);
@@ -2594,6 +2634,7 @@ impl Qwen4GpuEngine {
                 rec.extend_from_slice(&(df2_ring_blob.len() as u64).to_le_bytes());
                 rec.extend_from_slice(&df2_ring_blob);
             }
+            debug_assert_eq!(rec.len(), rec_exact_bytes);
             Ok(crate::sticky_slot::ParkedPromptSnapshot {
                 kv_bytes,
                 recurrent_bytes: rec,
