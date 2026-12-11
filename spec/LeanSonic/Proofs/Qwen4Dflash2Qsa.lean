@@ -1143,4 +1143,36 @@ theorem q4_multiseq_verify_ple_snap_and_hc_b64_730 (b : Nat) (hb1 : 1 ≤ b) (hb
   have hk : q4V2230Multiseq730Kernels.all checkSm120Kernel = true := by decide
   refine ⟨hk, ?_, ?_, ?_, ?_⟩ <;> omega
 
+-- ============================================================================
+-- Issue #731: Native Blackwell `mxf8f6f4.m16n8k32.e4m3.e2m1` QSA NVFP4 KV Prefill
+-- (`KV_TILE = 32`, `REG: 128`, `STACK: 0`, `SHARED: 15,216 B` -> `4 CTAs/SM` in `64 KiB`!)
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump --dump-resource-usage` on `sm_120a`) Issue `#731`
+    native Blackwell `QMMA.SF.16832.F32.E4M3.E2M1` + `cvt.rn.f16x2.e2m1x2` `HMMA`
+    QSA `NVFP4` KV prefill kernel (`REG: 128`, `STACK: 0`, `LOCAL: 0`,
+    `SHARED: 15,216 B` total / `14,192 B` user SMEM -> `4 CTAs/SM` strictly inside `64 KiB`!). -/
+def q4V2230QsaNvfp4Tc731Kernels : List KernelResourceSpec := [
+  launch "q4_pf_qsa_flash_attn_2q_sparse_fp4" 128 128 14192 4 64]
+
+/-- **Theorem (`q4_qsa_nvfp4_tc_prefill_731`, Issue #731)**:
+    1. `q4_pf_qsa_flash_attn_2q_sparse_fp4` satisfies `checkSm120Kernel` at `4 CTAs/SM`
+       strictly inside Blackwell's `64 KiB` carveout (`4 * (14,192 + 1,024) = 60,864 ≤ 65,536 B`),
+       preserving the full `64 KiB` L1 cache (`0` `STACK`, `0` `CALL.REL.NOINC`).
+    2. Packed 4-bit `E2M1` tile geometry (`KV_TILE = 32`, `head_dim = 256`):
+       `32 * 256 / 2 = 4,096 B` each for `sK_raw` and `sV_raw` (`8` `uint4`s/token),
+       `8` scale groups × `32` elements = `256` dims (`1:1` with `m16n8k32`),
+       and `4` warps × `2` scale groups × `32` dims = `256` dims with zero overlap.
+    3. Exact `uint4` scale buffer sizing: `32 * 8 * 2 = 512 B` each for `sK_sc` and `sV_sc`,
+       giving total union size `4,096 + 4,096 + 512 + 512 = 9,216 B ≥ 7,224 B` (`init` merge union). -/
+theorem q4_qsa_nvfp4_tc_prefill_731 :
+    q4V2230QsaNvfp4Tc731Kernels.all checkSm120Kernel = true ∧
+    4 * (14192 + 1024) ≤ 65536 ∧
+    32 * (256 / 2) = 4096 ∧
+    8 * 32 = 256 ∧
+    4 * 2 * 32 = 256 ∧
+    4096 + 4096 + 512 + 512 = 9216 ∧
+    7224 ≤ 9216 := by
+  decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

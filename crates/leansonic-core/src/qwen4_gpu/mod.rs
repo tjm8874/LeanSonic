@@ -289,6 +289,7 @@ struct Q4Kernels {
     pf_moe_nvfp4_down_w4a4_bm64: CUfunction,
     pf_qsa_flash_attn_2q_sparse: CUfunction,
     pf_qsa_flash_attn_2q_sparse_i8: CUfunction,
+    pf_qsa_flash_attn_2q_sparse_fp4: CUfunction,
     pf_qsa_flash_attn_2q_pdl: CUfunction,
     pf_qsa_select_top512_fast: CUfunction,
     pf_gdn_wy_prep_vconv_chunk64: CUfunction,
@@ -568,6 +569,13 @@ impl Q4Kernels {
                 let f = load("q4_pf_qsa_flash_attn_2q_sparse_i8")?;
                 unsafe {
                     let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            pf_qsa_flash_attn_2q_sparse_fp4: {
+                let f = load("q4_pf_qsa_flash_attn_2q_sparse_fp4")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 65);
                 }
                 f
             },

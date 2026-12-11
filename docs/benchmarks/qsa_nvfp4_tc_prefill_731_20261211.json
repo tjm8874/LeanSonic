@@ -1,0 +1,118 @@
+{
+  "issue": 731,
+  "date_utc": "2026-12-11",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs, 96 MiB L2, 300 W)",
+  "consumer_gpu": "NVIDIA GeForce RTX 5070 Ti 16GB (sm_120a, 70 SMs)",
+  "model": "Qwen4-35B-A3B NVFP4 (PresetB-Q6Q8, NVFP4 QSA KV)",
+  "protocol": "N=5 interleaved AB/BA pairs, 16K (16,676 tok) and 64K (65,828 tok) real prompts, LEANSONIC_QSA_FP4_TC=0 vs 1, deterministic SHA-256 verified across all 5/5 runs",
+  "arm_a": "LEANSONIC_QSA_FP4_TC=0 (legacy FP16-unpacked QSA NVFP4 KV prefill)",
+  "arm_b": "LEANSONIC_QSA_FP4_TC=1 (q4_pf_qsa_flash_attn_2q_sparse_fp4 native Blackwell QMMA.SF.16832.F32.E4M3.E2M1 + HMMA.16816.F32.F16)",
+  "nsys_64k_qsa_attn_ms": {
+    "arm_a_total_ms": 464.39,
+    "arm_a_per_call_ms": 11.61,
+    "arm_b_total_ms": 277.88,
+    "arm_b_per_call_ms": 6.95,
+    "speedup_x": 1.671
+  },
+  "results_pro5000_72gb": {
+    "prefill_16k_nvfp4_default": {
+      "arm_a_median_tok_s": 23840.2,
+      "arm_b_median_tok_s": 25506.7,
+      "delta_pct": 6.99,
+      "wins": "5/5",
+      "arm_a_runs": [23609.8, 23809.8, 23840.2, 23860.7, 23882.8],
+      "arm_b_runs": [25319.1, 25379.1, 25514.6, 25506.7, 25535.4],
+      "arm_b_sha256_consistent": "5/5"
+    },
+    "prefill_64k_nvfp4_default": {
+      "arm_a_median_tok_s": 22740.1,
+      "arm_b_median_tok_s": 24393.2,
+      "delta_pct": 7.27,
+      "wins": "5/5",
+      "arm_a_runs": [22798.0, 22744.7, 22740.1, 22712.7, 22706.8],
+      "arm_b_runs": [24454.8, 24416.2, 24382.2, 24393.2, 24365.2],
+      "arm_b_sha256_consistent": "5/5"
+    },
+    "prefill_16k_nvfp4_dense_auto": {
+      "arm_a_median_tok_s": 25508.5,
+      "arm_b_median_tok_s": 27395.8,
+      "delta_pct": 7.4,
+      "wins": "5/5",
+      "arm_a_runs": [25442.4, 25497.2, 25508.5, 25536.5, 25531.2],
+      "arm_b_runs": [27350.1, 27391.1, 27395.8, 27416.9, 27440.4],
+      "arm_b_sha256_consistent": "5/5",
+      "vs_basalt_v073_nvfp4_tok_s": 26596.0,
+      "vs_basalt_v073_nvfp4_delta_pct": 3.01,
+      "vs_basalt_v073_int8_tok_s": 27160.0,
+      "vs_basalt_v073_int8_delta_pct": 0.87
+    },
+    "prefill_64k_nvfp4_dense_auto": {
+      "arm_a_median_tok_s": 24183.3,
+      "arm_b_median_tok_s": 26080.0,
+      "delta_pct": 7.84,
+      "wins": "5/5",
+      "arm_a_runs": [24224.1, 24183.3, 24185.0, 24156.0, 24166.1],
+      "arm_b_runs": [26112.2, 26115.4, 26080.0, 26072.8, 26056.9],
+      "arm_b_sha256_consistent": "5/5",
+      "vs_basalt_v073_nvfp4_tok_s": 25388.0,
+      "vs_basalt_v073_nvfp4_delta_pct": 2.73
+    },
+    "decode_c1_solo_nvfp4": {
+      "tok_s": 275.7
+    },
+    "decode_c1_dflash2_struct_nvfp4": {
+      "tok_s": 1005.9,
+      "acc_pct": 94.5
+    }
+  },
+  "results_rtx5070ti_16gb": {
+    "vram_used_gib": 13.71,
+    "vram_total_gib": 15.47,
+    "moe_residency": "26/40 VRAM + 14/40 HostPinned",
+    "oom_count": 0,
+    "prefill_16k_nvfp4_default": {
+      "arm_a_runs_tok_s": [5389.8, 5424.2],
+      "arm_b_runs_tok_s": [5509.1, 5541.1],
+      "delta_run1_pct": 2.16,
+      "decode_run1_tok_s": 189.8
+    },
+    "prefill_16k_nvfp4_dense_auto": {
+      "arm_a_runs_tok_s": [5476.2, 5510.5],
+      "arm_b_runs_tok_s": [5574.5, 5603.6],
+      "delta_run1_pct": 1.69,
+      "decode_run1_tok_s": 198.3
+    }
+  },
+  "eval_kld_ctx4608_sparse": {
+    "rows": 2303,
+    "tc0_mean_kld": 0.0048304710286087415,
+    "tc0_max_kld": 0.9655492626853857,
+    "tc0_top1_agreement": 1.0,
+    "tc1_mean_kld": 0.00426267881618172,
+    "tc1_max_kld": 0.5840692648573906,
+    "tc1_top1_agreement": 1.0,
+    "delta_mean_kld": -0.0005677922124270215
+  },
+  "needle_32k_nvfp4_tc1": {
+    "prompt_tokens": 33399,
+    "prefill_tok_s": 25415.0,
+    "recall": "PASS"
+  },
+  "sass_sm120a": {
+    "q4_pf_qsa_flash_attn_2q_sparse_fp4": {
+      "regs": 128,
+      "stack": 0,
+      "smem_bytes": 15216,
+      "user_smem_bytes": 14192,
+      "local_bytes": 0,
+      "qmma_count": 8,
+      "hmma_count": 16,
+      "call_rel_noinc": 0,
+      "odd_ur_ldgsts": 0
+    }
+  },
+  "sanitizers": {
+    "memcheck_padding_65536": "0 errors",
+    "synccheck": "0 errors"
+  }
+}
