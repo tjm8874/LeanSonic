@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.0",
+  "issue": 720,
+  "date_utc": "2026-12-11",
+  "hardware": {
+    "flagship": {
+      "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "arch": "sm_120a",
+      "sms": 110,
+      "l2_mib": 96,
+      "power_limit_w": 300,
+      "driver": "595.99.02"
+    },
+    "consumer_16gb": {
+      "gpu": "NVIDIA GeForce RTX 5070 Ti 16GB",
+      "arch": "sm_120a",
+      "sms": 70,
+      "driver": "595.99.02"
+    }
+  },
+  "leansonic": {
+    "version": "v2.23.0+",
+    "base_sha": "058e5f5",
+    "includes_hotfix": "Q4PrefillScratch moe_mid off(64) arena-disjoint fix (0 B extra VRAM)",
+    "profile": "PresetB-Q6Q8",
+    "lean4_theorems": 2605,
+    "sorry_count": 0,
+    "custom_axioms": 0
+  },
+  "basalt": {
+    "version": "v0.7.3",
+    "build_sha": "fc721dec25",
+    "pack": "Qwen4-35B-A3B-NVFP4.basalt (34.38 GB, --ple-io ram, --drafter dflash2)"
+  },
+  "pro5000_n5_median_tok_s": {
+    "prefill_16k_int8": { "ls_0ulp": 22720.1, "ls_nvfp4_optin": 23998.2, "bs": 27160.0, "bs_mean_sd": "27127 +- 329" },
+    "prefill_64k_int8": { "ls_0ulp": 22043.6, "ls_nvfp4_optin": 23299.2, "bs": 24728.0, "bs_mean_sd": "24657 +- 348" },
+    "prefill_16k_nvfp4": { "ls_0ulp": 21005.3, "ls_nvfp4_optin": 22185.2, "bs": 26596.0, "bs_mean_sd": "26599 +- 285" },
+    "prefill_64k_nvfp4": { "ls_0ulp": 20514.9, "ls_nvfp4_optin": 21707.7, "bs": 25388.0, "bs_mean_sd": "25444 +- 252" },
+    "c1_solo_int8": {
+      "conv": { "ls": 276.9, "bs": 260.0 },
+      "struct": { "ls": 276.2, "bs": 259.0 },
+      "prose": { "ls": 276.6, "bs": 259.0 }
+    },
+    "c1_solo_nvfp4": {
+      "conv": { "ls": 277.1, "bs": 263.0 },
+      "struct": { "ls": 276.4, "bs": 261.0 },
+      "prose": { "ls": 277.3, "bs": 262.0 }
+    },
+    "c1_dflash2_int8": {
+      "struct": { "ls": 982.4, "ls_accept_pct": 92.1, "bs": 998.5, "bs_accept_pct": 93.5 },
+      "conv": { "ls": 289.3, "bs": 490.2, "bs_accept_pct": 67.8 },
+      "prose": { "ls": 319.0, "bs": 372.9, "bs_accept_pct": 60.1 }
+    },
+    "c1_dflash2_nvfp4": {
+      "struct": { "ls": 1003.5, "ls_accept_pct": 94.5, "bs": 1003.7, "bs_accept_pct": 94.9 },
+      "conv": { "ls": 339.6, "bs": 473.7, "bs_accept_pct": 65.5 },
+      "prose": { "ls": 299.2, "bs": 362.7, "bs_accept_pct": 60.0 }
+    },
+    "batched_dflash2_struct_gen256": {
+      "c16_int8": { "ls_pc0_decode": 2192.2, "bs_pc0": 2956.3, "bs_pc6": 5618.4 },
+      "c32_int8": { "ls_pc0_decode": 3018.2, "bs_pc0": 3576.7, "bs_pc6": 6511.0 },
+      "c16_nvfp4": { "ls_pc0_decode": 2285.2, "bs_pc0": 2741.8, "bs_pc6": 5455.2 },
+      "c32_nvfp4": { "ls_pc0_decode": 2939.7, "bs_pc0": 3367.8, "bs_pc6": 6307.9 }
+    },
+    "long_context_dflash2_nvfp4_ref_704": {
+      "recall_101k": 250.8,
+      "non_recall_65k": 555.0
+    }
+  },
+  "rtx5070ti_16gb_reference": {
+    "official_nvfp4_703_tok_s": { "solo_to_dflash2_range": "155-185" },
+    "flist_3bpw_719_zero_spill_40of40_vram": {
+      "prefill_16k_cold_tok_s": 11497.2,
+      "prefill_4k_cold_tok_s": 11056.2,
+      "solo_tok_s": 161.8,
+      "c4_aggregate_tok_s": 442.1
+    }
+  },
+  "parity_and_gates": {
+    "c1_solo_eq_dflash2_0ulp": true,
+    "prefill_sha256_deterministic_5of5": true,
+    "hygiene_zero_pii_uuid_paths": true
+  }
+}
