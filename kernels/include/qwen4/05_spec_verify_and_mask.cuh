@@ -146,7 +146,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_bf16_gemv_small_b8(
 
 // V3. Fused Dual Small-Rows BF16 GEMV for `B` tokens (`0-ULP == q4_bf16_gemv_small_pair`, `2` rows/CTA `#506`, `STACK: 0`).
 // Reuses `x` (`8` tokens x `2 float4`) across `2` weight rows per CTA, halving CTAs & `x` L1/LSU traffic!
-// Grid: `(ceil((rows_a + rows_b) / 2), ceil(B / 8))`, Block: `256`.
+// Grid: `(ceil((rows_a + rows_b) / 2), ceil(B / 8))` (or `(ceil((rows_a + rows_b) / 4), ceil(B / 16))` with `B_raw |= 0x40000000` when `cols == 2048`), Block: `256`.
 extern "C" __global__ void __launch_bounds__(256, 2) q4_bf16_gemv_small_pair_b8(
     const uint16_t* __restrict__ wa_bf16,
     const uint16_t* __restrict__ wb_bf16,
@@ -156,15 +156,132 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_bf16_gemv_small_pair_b8(
     int rows_a,
     int rows_b,
     int cols,
-    int B,
+    int B_raw,
     int post_op_a,
     int post_op_b,
     int32_t* __restrict__ xq_out_opt,
     float* __restrict__ xsc_out_opt) {
     q4_pdl_wait();
+    const bool r4m16 = (B_raw >= 0) && ((B_raw & 0x40000000) != 0);
+    const int B = r4m16 ? (B_raw & 0x3FFFFFFF) : B_raw;
     const int cta_x = static_cast<int>(blockIdx.x);
-    const int base_idx = cta_x * 2;
     const int total_rows = rows_a + rows_b;
+
+    if (r4m16 && cols == 2048) {
+        // Issue #730: `4` output rows x `16` tokens (`4 x 4` sub-tiles) per CTA!
+        // Cuts `x` (`2 MiB`) L2 traffic `2x`, BF16 weight reads `2x`, and CTA launches `4x`
+        // while preserving the exact 256-thread FMA + `warp_sum` + `s_w[0..7]` tree (`100% 0-ULP`!).
+        const int b_base = static_cast<int>(blockIdx.y) * 16;
+        const int cnt_tot = B - b_base;
+        if (cnt_tot <= 0) {
+            q4_pdl_trigger();
+            return;
+        }
+        const int n_q = ((cnt_tot + 7) >> 3) < 2 ? ((cnt_tot + 7) >> 3) : 2;
+        if (xq_out_opt != nullptr && xsc_out_opt != nullptr && cta_x < (cols >> 7)) {
+            const int wq = static_cast<int>(threadIdx.x >> 5);
+            const int lq = static_cast<int>(threadIdx.x & 31);
+            for (int tq = 0; tq < n_q; ++tq) {
+                const int b0 = b_base + tq * 8;
+                const int cnt = (B - b0 < 8) ? (B - b0) : 8;
+                if (wq < cnt) {
+                    const size_t tok = static_cast<size_t>(b0 + wq);
+                    q4_quant_x128_warp_i8(
+                        x + tok * cols,
+                        cta_x,
+                        lq,
+                        xq_out_opt + tok * (cols >> 2),
+                        xsc_out_opt + tok * (cols >> 7));
+                }
+            }
+        }
+        const int base_idx = cta_x * 4;
+        if (base_idx >= total_rows) {
+            q4_pdl_trigger();
+            return;
+        }
+        const int tid = threadIdx.x;
+        uint4 wv[4];
+        #pragma unroll
+        for (int r_i = 0; r_i < 4; ++r_i) {
+            const int idx = base_idx + r_i;
+            if (idx < total_rows) {
+                const bool is_b = (idx >= rows_a);
+                const int r = is_b ? (idx - rows_a) : idx;
+                const uint4* wp = reinterpret_cast<const uint4*>((is_b ? wb_bf16 : wa_bf16) + static_cast<size_t>(r) * cols) + tid;
+                wv[r_i] = q4_ld_stream_u4(wp);
+            } else {
+                wv[r_i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __shared__ float s_w[4][4][8];
+        const int w = tid >> 5;
+        const int s4 = cols >> 2;
+        const int n_sub = ((cnt_tot + 3) >> 2) < 4 ? ((cnt_tot + 3) >> 2) : 4;
+        for (int tm = 0; tm < n_sub; ++tm) {
+            const int b0 = b_base + tm * 4;
+            const int cnt = (B - b0 < 4) ? (B - b0) : 4;
+            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(b0) * cols) + tid * 2;
+            float4 a0 = (0 < cnt) ? xp[0 * s4] : make_float4(0, 0, 0, 0);
+            float4 a1 = (1 < cnt) ? xp[1 * s4] : make_float4(0, 0, 0, 0);
+            float4 a2 = (2 < cnt) ? xp[2 * s4] : make_float4(0, 0, 0, 0);
+            float4 a3 = (3 < cnt) ? xp[3 * s4] : make_float4(0, 0, 0, 0);
+            float4 b0v = (0 < cnt) ? xp[0 * s4 + 1] : make_float4(0, 0, 0, 0);
+            float4 b1v = (1 < cnt) ? xp[1 * s4 + 1] : make_float4(0, 0, 0, 0);
+            float4 b2v = (2 < cnt) ? xp[2 * s4 + 1] : make_float4(0, 0, 0, 0);
+            float4 b3v = (3 < cnt) ? xp[3 * s4 + 1] : make_float4(0, 0, 0, 0);
+            #pragma unroll
+            for (int r_i = 0; r_i < 4; ++r_i) {
+                const uint4 wr = wv[r_i];
+                const float g0 = bf16_to_f32(wr.x & 0xFFFFu), g1 = bf16_to_f32(wr.x >> 16);
+                const float g2 = bf16_to_f32(wr.y & 0xFFFFu), g3 = bf16_to_f32(wr.y >> 16);
+                const float g4 = bf16_to_f32(wr.z & 0xFFFFu), g5 = bf16_to_f32(wr.z >> 16);
+                const float g6 = bf16_to_f32(wr.w & 0xFFFFu), g7 = bf16_to_f32(wr.w >> 16);
+                auto eval_one = [&](float4 av, float4 bv) -> float {
+                    float ac = 0.0f;
+                    ac = fmaf(g0, av.x, ac); ac = fmaf(g1, av.y, ac);
+                    ac = fmaf(g2, av.z, ac); ac = fmaf(g3, av.w, ac);
+                    ac = fmaf(g4, bv.x, ac); ac = fmaf(g5, bv.y, ac);
+                    ac = fmaf(g6, bv.z, ac); ac = fmaf(g7, bv.w, ac);
+                    return warp_sum(ac);
+                };
+                const float v0 = eval_one(a0, b0v);
+                const float v1 = eval_one(a1, b1v);
+                const float v2 = eval_one(a2, b2v);
+                const float v3 = eval_one(a3, b3v);
+                if ((tid & 31) == 0) {
+                    s_w[r_i][0][w] = v0;
+                    s_w[r_i][1][w] = v1;
+                    s_w[r_i][2][w] = v2;
+                    s_w[r_i][3][w] = v3;
+                }
+            }
+            __syncthreads();
+            if (tid < 16) {
+                const int sub = tid >> 2;
+                const int u = tid & 3;
+                const int idx = base_idx + sub;
+                if (u < cnt && idx < total_rows) {
+                    const bool is_b = (idx >= rows_a);
+                    const int r = is_b ? (idx - rows_a) : idx;
+                    const int rows = is_b ? rows_b : rows_a;
+                    float* y = is_b ? yb : ya;
+                    const int post_op = is_b ? post_op_b : post_op_a;
+                    float tot = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) tot += s_w[sub][u][i];
+                    if (post_op == 1) tot = silu_f32(tot * 0.25f);
+                    else if (post_op == 2) tot = sigmoid_f32(tot);
+                    y[static_cast<size_t>(b0 + u) * rows + r] = tot;
+                }
+            }
+            if (tm + 1 < n_sub) __syncthreads();
+        }
+        q4_pdl_trigger();
+        return;
+    }
+
+    const int base_idx = cta_x * 2;
     const int b0 = static_cast<int>(blockIdx.y) * 8;
     const int cnt = (B - b0 < 8) ? (B - b0) : 8;
     if (cnt <= 0) {

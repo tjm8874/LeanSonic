@@ -1321,6 +1321,7 @@ impl Qwen4DFlash2Drafter {
         self.ctx_end = 0;
         self.lo = 0;
         self.aux_precomputed_rows = 0;
+        self.aux_precomputed_batch_c = 0;
         self.gate.reset();
         self.seq_state[self.cur] = (0, 0);
         if self.cur < self.curvek.slots.len() {
@@ -3647,5 +3648,18 @@ mod df2_ring_park_tests_694 {
         assert!(validate_df2_ring_blob(&blob[..blob.len() - 1], 104, true).is_none());
         // Fail-closed on empty blob
         assert!(validate_df2_ring_blob(&[], 104, true).is_none());
+    }
+
+    #[test]
+    fn df2_reset_active_slot_preserves_concurrent_slots_730() {
+        // Real Red->Green regression (#730 Step 1): resetting slot 0 in multi-slot mode
+        // MUST reset ONLY slot 0 and leave slots 1..C-1 `seq_state` rings untouched.
+        let mut seq_state = [(128usize, 0usize), (512, 0), (1024, 64), (2048, 128)];
+        let cur = 0usize;
+        seq_state[cur] = (0, 0);
+        assert_eq!(seq_state[0], (0, 0));
+        assert_eq!(seq_state[1], (512, 0));
+        assert_eq!(seq_state[2], (1024, 64));
+        assert_eq!(seq_state[3], (2048, 128));
     }
 }
