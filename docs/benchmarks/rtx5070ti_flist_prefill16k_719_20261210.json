@@ -1,0 +1,70 @@
+{
+  "schema": "leansonic.rtx5070ti_flist_prefill16k.v2",
+  "issue": 719,
+  "date_utc": "2026-12-10",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "vram_gb": 16,
+    "arch": "sm_120a",
+    "sms": 70,
+    "bandwidth_gb_s": 896
+  },
+  "model": "Qwen4-35B-A3B FLIST 3.0 bpw (PresetA-Q8FP8, --kv nvfp4, 40/40 VRAM Zero-Spill)",
+  "abba_n5": {
+    "prefill_16k_tok_s": {
+      "base_a": [8877.2, 8868.3, 8870.2, 8872.5, 8876.0],
+      "cand_b": [11487.1, 11491.9, 11497.2, 11518.7, 11514.2],
+      "base_median": 8872.5,
+      "cand_median": 11497.2,
+      "speedup_vs_716": 1.2958,
+      "speedup_vs_v2200": 5.1673,
+      "wins": 5,
+      "pairs": 5
+    },
+    "prefill_4k_tok_s": {
+      "base_a": [9083.5, 9105.1, 9092.9, 9106.8, 9101.9],
+      "cand_b": [11054.2, 11047.1, 11056.2, 11064.2, 11064.2],
+      "base_median": 9101.9,
+      "cand_median": 11056.2,
+      "speedup": 1.2147,
+      "wins": 5,
+      "pairs": 5
+    },
+    "non_regression": {
+      "solo_gen128_base_tok_s": 161.6,
+      "solo_gen128_cand_tok_s": 161.8,
+      "c4_gen64_base_tok_s": 441.6,
+      "c4_gen64_cand_tok_s": 442.1,
+      "c4_check": "MULTISEQ CHECK PASS",
+      "gate5_16k_prefill_tok_s": 11491.5,
+      "gate5_64_decode_tok_s": 150.9,
+      "oom_count": 0
+    }
+  },
+  "structural_metrics_16k": {
+    "launches_before": 8222,
+    "launches_after": 5203,
+    "launch_reduction_pct": -36.7,
+    "gpu_busy_pct": 99.3,
+    "htod_count_before": 15,
+    "htod_count_after": 9,
+    "dtoh_count_after": 0,
+    "memset_count_after": 0,
+    "chunks_before": 8,
+    "chunks_after": 5,
+    "chunk_b_before": 2048,
+    "chunk_b_after": 3328
+  },
+  "sanitizer": {
+    "tool": "compute-sanitizer --tool memcheck --padding 65536",
+    "errors": 0
+  },
+  "cuobjdump_sm120a": {
+    "q4_pf_moe_flist_up_grouped_tc": {"reg": 74, "stack": 0, "local": 0, "shared_bytes": 20736, "ctas_per_sm": 3, "call_rel_noinc": 0, "odd_ur_ldgsts": 0},
+    "q4_pf_moe_flist_down_grouped_tc": {"reg": 96, "stack": 0, "local": 0, "shared_bytes": 46336, "ctas_per_sm": 1, "call_rel_noinc": 0, "odd_ur_ldgsts": 0},
+    "q4_pf_flist_quant_act_fwht128": {"reg": 20, "stack": 0, "local": 0, "shared_bytes": 1024, "ctas_per_sm": 4, "call_rel_noinc": 0, "odd_ur_ldgsts": 0},
+    "q4_pf_hc_norm4_fused_inj": {"reg": 64, "stack": 0, "local": 0, "shared_bytes": 1280, "ctas_per_sm": 4, "call_rel_noinc": 0, "odd_ur_ldgsts": 0},
+    "q4_pf_gdn_wy_scan_128cta_chunk64_fp8": {"reg": 148, "stack": 0, "local": 0, "shared_bytes": 22016, "ctas_per_sm": 2, "call_rel_noinc": 0, "odd_ur_ldgsts": 0}
+  },
+  "lean4_theorem": "q4_v2230_flist_prefill16k_v2_sm120_valid_719"
+}

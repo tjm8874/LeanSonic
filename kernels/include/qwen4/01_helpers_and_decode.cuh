@@ -690,139 +690,54 @@ __device__ __forceinline__ void q4_flist_unpack_group128_qtr_u32(
     int q,
     uint32_t* __restrict__ out_u32) {
     if (half_bpw == 6) {
+        // Issue #719 Track 1 (0-ULP): Branchless 4-lane cooperative 3.0 bpw unpacker.
+        // Eliminates the 4-way warp divergence (25% -> 100% SIMD efficiency) and loads each 48 B
+        // group exactly once across 3 lanes (`q = 0,1,2`), distributing `(warm, c0, c1, c2)` via
+        // 4 `__shfl_sync` instructions (exact 32-bit alignment: 32 elems * 3 bits = 96 bits = 3 u32).
         const uint4* p4 = reinterpret_cast<const uint4*>(grp_codes);
-        uint32_t cw[12];
-        if (q == 0) {
-            uint4 v0;
+        uint4 v = {0u, 0u, 0u, 0u};
+        if (q < 3) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v0.x),"=r"(v0.y),"=r"(v0.z),"=r"(v0.w) : "l"(p4 + 0));
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(p4 + q));
 #else
-            v0 = p4[0];
+            v = p4[q];
 #endif
-            cw[0] = v0.x; cw[1] = v0.y; cw[2] = v0.z; cw[3] = v0.w;
-            uint32_t state = 0u;
+        }
+        const int base = (static_cast<int>(threadIdx.x) & 31) & ~3;
+        const int prev_lane = base + ((q > 0) ? (q - 1) : 0);
+        const uint32_t pvx = __shfl_sync(0xffffffffu, v.x, prev_lane);
+        const uint32_t pvy = __shfl_sync(0xffffffffu, v.y, prev_lane);
+        const uint32_t pvz = __shfl_sync(0xffffffffu, v.z, prev_lane);
+        const uint32_t pvw = __shfl_sync(0xffffffffu, v.w, prev_lane);
+        const uint32_t c0 = (q == 0) ? v.x : ((q == 1) ? pvw : ((q == 2) ? pvz : pvy));
+        const uint32_t c1 = (q == 0) ? v.y : ((q == 1) ? v.x : ((q == 2) ? pvw : pvz));
+        const uint32_t c2 = (q == 0) ? v.z : ((q == 1) ? v.y : ((q == 2) ? v.x : pvw));
+        const uint32_t warm_w = (q == 1) ? pvz : ((q == 2) ? pvy : pvx);
+        const uint32_t warm = (q == 0) ? 0u : (warm_w >> 14);
+        uint32_t state = 0u;
+        #pragma unroll
+        for (int p = 0; p < 6; ++p) {
+            state = ((state << 3) | ((warm >> (p * 3)) & 7u)) & 0xFFFFu;
+        }
+        const uint32_t cw[3] = {c0, c1, c2};
+        uint32_t* __restrict__ dst = out_u32 + q * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint32_t w4 = 0u;
             #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                uint32_t w4 = 0u;
-                #pragma unroll
-                for (int sub = 0; sub < 4; ++sub) {
-                    const int bit_pos = (j * 4 + sub) * 3;
-                    const int wi = bit_pos >> 5;
-                    const int bi = bit_pos & 31;
-                    uint32_t word = cw[wi] >> bi;
-                    if (bi > 29) word |= cw[wi + 1] << (32 - bi);
-                    state = ((state << 3) | (word & 7u)) & 0xFFFFu;
-                    const uint32_t b = static_cast<uint32_t>(s_lut_u8[(state * kWeylMult) >> 24]);
-                    w4 |= (b << (sub * 8));
-                }
-                out_u32[j] = w4;
-            }
-        } else if (q == 1) {
-            uint4 v0, v1;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v0.x),"=r"(v0.y),"=r"(v0.z),"=r"(v0.w) : "l"(p4 + 0));
-            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v1.x),"=r"(v1.y),"=r"(v1.z),"=r"(v1.w) : "l"(p4 + 1));
-#else
-            v0 = p4[0]; v1 = p4[1];
-#endif
-            cw[0] = v0.x; cw[1] = v0.y; cw[2] = v0.z; cw[3] = v0.w;
-            cw[4] = v1.x; cw[5] = v1.y; cw[6] = v1.z; cw[7] = v1.w;
-            uint32_t state = 0u;
-            #pragma unroll
-            for (int p = 26; p < 32; ++p) {
-                const int bit_pos = p * 3;
+            for (int sub = 0; sub < 4; ++sub) {
+                const int bit_pos = (j * 4 + sub) * 3;
                 const int wi = bit_pos >> 5;
                 const int bi = bit_pos & 31;
                 uint32_t word = cw[wi] >> bi;
                 if (bi > 29) word |= cw[wi + 1] << (32 - bi);
                 state = ((state << 3) | (word & 7u)) & 0xFFFFu;
+                const uint32_t b = static_cast<uint32_t>(s_lut_u8[(state * kWeylMult) >> 24]);
+                w4 |= (b << (sub * 8));
             }
-            #pragma unroll
-            for (int j = 8; j < 16; ++j) {
-                uint32_t w4 = 0u;
-                #pragma unroll
-                for (int sub = 0; sub < 4; ++sub) {
-                    const int bit_pos = (j * 4 + sub) * 3;
-                    const int wi = bit_pos >> 5;
-                    const int bi = bit_pos & 31;
-                    uint32_t word = cw[wi] >> bi;
-                    if (bi > 29) word |= cw[wi + 1] << (32 - bi);
-                    state = ((state << 3) | (word & 7u)) & 0xFFFFu;
-                    const uint32_t b = static_cast<uint32_t>(s_lut_u8[(state * kWeylMult) >> 24]);
-                    w4 |= (b << (sub * 8));
-                }
-                out_u32[j] = w4;
-            }
-        } else if (q == 2) {
-            uint4 v1, v2;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v1.x),"=r"(v1.y),"=r"(v1.z),"=r"(v1.w) : "l"(p4 + 1));
-            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v2.x),"=r"(v2.y),"=r"(v2.z),"=r"(v2.w) : "l"(p4 + 2));
-#else
-            v1 = p4[1]; v2 = p4[2];
-#endif
-            cw[4] = v1.x; cw[5] = v1.y; cw[6] = v1.z; cw[7] = v1.w;
-            cw[8] = v2.x; cw[9] = v2.y; cw[10] = v2.z; cw[11] = v2.w;
-            uint32_t state = 0u;
-            #pragma unroll
-            for (int p = 58; p < 64; ++p) {
-                const int bit_pos = p * 3;
-                const int wi = bit_pos >> 5;
-                const int bi = bit_pos & 31;
-                uint32_t word = cw[wi] >> bi;
-                if (bi > 29) word |= cw[wi + 1] << (32 - bi);
-                state = ((state << 3) | (word & 7u)) & 0xFFFFu;
-            }
-            #pragma unroll
-            for (int j = 16; j < 24; ++j) {
-                uint32_t w4 = 0u;
-                #pragma unroll
-                for (int sub = 0; sub < 4; ++sub) {
-                    const int bit_pos = (j * 4 + sub) * 3;
-                    const int wi = bit_pos >> 5;
-                    const int bi = bit_pos & 31;
-                    uint32_t word = cw[wi] >> bi;
-                    if (bi > 29) word |= cw[wi + 1] << (32 - bi);
-                    state = ((state << 3) | (word & 7u)) & 0xFFFFu;
-                    const uint32_t b = static_cast<uint32_t>(s_lut_u8[(state * kWeylMult) >> 24]);
-                    w4 |= (b << (sub * 8));
-                }
-                out_u32[j] = w4;
-            }
-        } else {
-            uint4 v2;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v2.x),"=r"(v2.y),"=r"(v2.z),"=r"(v2.w) : "l"(p4 + 2));
-#else
-            v2 = p4[2];
-#endif
-            cw[8] = v2.x; cw[9] = v2.y; cw[10] = v2.z; cw[11] = v2.w;
-            uint32_t state = 0u;
-            #pragma unroll
-            for (int p = 90; p < 96; ++p) {
-                const int bit_pos = p * 3;
-                const int wi = bit_pos >> 5;
-                const int bi = bit_pos & 31;
-                uint32_t word = cw[wi] >> bi;
-                if (bi > 29) word |= cw[wi + 1] << (32 - bi);
-                state = ((state << 3) | (word & 7u)) & 0xFFFFu;
-            }
-            #pragma unroll
-            for (int j = 24; j < 32; ++j) {
-                uint32_t w4 = 0u;
-                #pragma unroll
-                for (int sub = 0; sub < 4; ++sub) {
-                    const int bit_pos = (j * 4 + sub) * 3;
-                    const int wi = bit_pos >> 5;
-                    const int bi = bit_pos & 31;
-                    uint32_t word = cw[wi] >> bi;
-                    if (bi > 29) word |= cw[wi + 1] << (32 - bi);
-                    state = ((state << 3) | (word & 7u)) & 0xFFFFu;
-                    const uint32_t b = static_cast<uint32_t>(s_lut_u8[(state * kWeylMult) >> 24]);
-                    w4 |= (b << (sub * 8));
-                }
-                out_u32[j] = w4;
-            }
+            dst[j] = w4;
         }
         return;
     }

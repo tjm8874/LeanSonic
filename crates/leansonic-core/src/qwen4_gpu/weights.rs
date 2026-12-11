@@ -1585,7 +1585,18 @@ impl Qwen4GpuEngine {
         );
 
         let pf_scratch = if free_after >= 2usize * 1024 * 1024 * 1024 {
-            Some(Q4PrefillScratch::alloc(&ctx)?)
+            let compact_16gb = is_flist
+                && !matches!(final_hc.mix_down, DenseWeight::Bf16(_))
+                && layers.iter().all(|layer| {
+                    matches!(
+                        (&layer.attn_hc.mix_down, &layer.attn_hc.mix_up),
+                        (DenseWeight::BlockQuant(_), DenseWeight::BlockQuant(_))
+                    ) && matches!(
+                        (&layer.mlp_hc.mix_down, &layer.mlp_hc.mix_up),
+                        (DenseWeight::BlockQuant(_), DenseWeight::BlockQuant(_))
+                    )
+                });
+            Some(Q4PrefillScratch::alloc_with_mode(&ctx, compact_16gb)?)
         } else {
             None
         };
@@ -1745,7 +1756,9 @@ impl Qwen4GpuEngine {
             use_wy_fp8_prefill: gdn_wy_fp8_allowed(
                 ctx.compute_capability(),
                 exact_cross_sku_parity,
-                prefill_dense_nvfp4.is_enabled(),
+                prefill_dense_nvfp4.is_enabled()
+                    || (is_flist
+                        && std::env::var("LEANSONIC_Q4_PF_WY_FP8").ok().as_deref() != Some("0")),
             ),
             use_mxf4_moe_decode: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)
                 && std::env::var("LEANSONIC_Q4_TC_MOE")
