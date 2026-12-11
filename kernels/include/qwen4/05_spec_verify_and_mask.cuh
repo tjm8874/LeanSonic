@@ -1192,33 +1192,46 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_down_groupe
 // V9. Deterministic `k = 0..7` FMA MoE Branch Reducer (`0-ULP == q4_moe_{fp8,nvfp4,flist}_down_reduce`).
 // Grid: `(8, B)`, Block: `256` (`8 * 256 = 2048` cols).
 extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_moe_reduce8_shared(
-    const float* branch_part,                // [B, 8, 2048]
+    const float* branch_part,                // [B, 8, 2048] (PDL upstream: no __restrict__)
     const float* top8_w,                     // [B, 8]
     const int* top8_ids,                     // [B, 8] (used when `down_sc2 != nullptr`)
     const float* __restrict__ down_sc2,      // [256] or nullptr
     const float* sh_out,                     // [B, 2048]
     const float* sh_gate,                    // [B]
     float* __restrict__ branch_out) {        // [B, 2048]
-    q4_pdl_wait();
     const int t = static_cast<int>(blockIdx.y);
     const int r = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
     if (r >= kQ4D) {
+        q4_pdl_wait();
         q4_pdl_trigger();
         return;
     }
 
-    float total = 0.0f;
+    // Issue #741 (Track 1): Preload all routing weights, down_sc2, and shared-expert
+    // outputs (produced BEFORE `moe_down`) prior to `q4_pdl_wait()`, overlapping DRAM
+    // reads with the tail of `moe_down` (`100% 0-ULP` exact `k = 0..7` FMA order!).
+    float w_reg[kQ4TopK];
     #pragma unroll
     for (int k = 0; k < kQ4TopK; ++k) {
         float w_k = top8_w[t * kQ4TopK + k];
         if (down_sc2 != nullptr) {
             w_k *= down_sc2[top8_ids[t * kQ4TopK + k]];
         }
-        const float ak = branch_part[(static_cast<size_t>(t) * kQ4TopK + k) * kQ4D + r];
-        total = fmaf(w_k, ak, total);
+        w_reg[k] = w_k;
     }
     const size_t idx = static_cast<size_t>(t) * kQ4D + r;
-    const float out_v = fmaf(sigmoid_f32(sh_gate[t]), sh_out[idx], total);
+    const float sh_g = sigmoid_f32(sh_gate[t]);
+    const float sh_v = sh_out[idx];
+
+    q4_pdl_wait();
+
+    float total = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < kQ4TopK; ++k) {
+        const float ak = branch_part[(static_cast<size_t>(t) * kQ4TopK + k) * kQ4D + r];
+        total = fmaf(w_reg[k], ak, total);
+    }
+    const float out_v = fmaf(sh_g, sh_v, total);
     q4_pdl_trigger();
     branch_out[idx] = out_v;
 }

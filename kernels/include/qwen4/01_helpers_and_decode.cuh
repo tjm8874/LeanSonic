@@ -1265,21 +1265,28 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_norm4(
     int zero_centered,
     int32_t* __restrict__ xq_out,          // Optional `[B, 2048]` (`64 x 32` packed int8x4) or nullptr
     float* __restrict__ xsc_out) {         // Optional `[B, 64]` scales or nullptr
-    q4_pdl_wait();
     const int s = blockIdx.x;
     const size_t t = blockIdx.y;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;   // 0..7
     const int lane = tid & 31;   // 0..31
-    const float w_inj = (branch && inj_weights) ? (2.0f * sigmoid_f32(inj_weights[t * 4u + s] * 0.25f)) : 0.0f;
     float* st = hc_state + t * kQ4HcD + s * kQ4D;
     float* dst = hc_normed + t * kQ4HcD + s * kQ4D;
     const float* br = branch ? (branch + t * kQ4D) : nullptr;
     const uint16_t* gm = gamma + s * kQ4D;
 
-    float4 v4_0 = reinterpret_cast<const float4*>(st)[warp * 64 + lane];
-    float4 v4_1 = reinterpret_cast<const float4*>(st)[warp * 64 + 32 + lane];
+    // Issue #741 (Track 1): Preload independent `gamma` (and when `branch != nullptr`,
+    // `hc_state` + `inj_weights`) BEFORE `q4_pdl_wait()` so next-layer HC Read overlaps
+    // DRAM fetches with the tail of MoE Combine / `o_proj` / `gdn_out` (`100% 0-ULP`!).
+    const uint2 g2_0 = reinterpret_cast<const uint2*>(gm)[warp * 64 + lane];
+    const uint2 g2_1 = reinterpret_cast<const uint2*>(gm)[warp * 64 + 32 + lane];
+    float w_inj = 0.0f;
+    float4 v4_0, v4_1;
     if (br) {
+        w_inj = inj_weights ? (2.0f * sigmoid_f32(inj_weights[t * 4u + s] * 0.25f)) : 0.0f;
+        v4_0 = reinterpret_cast<const float4*>(st)[warp * 64 + lane];
+        v4_1 = reinterpret_cast<const float4*>(st)[warp * 64 + 32 + lane];
+        q4_pdl_wait();
         const float4 b4_0 = reinterpret_cast<const float4*>(br)[warp * 64 + lane];
         const float4 b4_1 = reinterpret_cast<const float4*>(br)[warp * 64 + 32 + lane];
         v4_0.x = fmaf(w_inj, b4_0.x, v4_0.x);
@@ -1292,6 +1299,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_norm4(
         v4_1.w = fmaf(w_inj, b4_1.w, v4_1.w);
         reinterpret_cast<float4*>(st)[warp * 64 + lane] = v4_0;
         reinterpret_cast<float4*>(st)[warp * 64 + 32 + lane] = v4_1;
+    } else {
+        q4_pdl_wait();
+        v4_0 = reinterpret_cast<const float4*>(st)[warp * 64 + lane];
+        v4_1 = reinterpret_cast<const float4*>(st)[warp * 64 + 32 + lane];
     }
     float sq = fmaf(v4_0.x, v4_0.x, 0.0f);
     sq = fmaf(v4_0.y, v4_0.y, sq);
@@ -1316,9 +1327,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_norm4(
     const bool q_fp8 = (zero_centered & 2) != 0;
     const bool q_f16 = (zero_centered & 4) != 0;
 
-    auto norm_and_quant128 = [&](int sub, const float4& vin) {
+    auto norm_and_quant128 = [&](int sub, const float4& vin, const uint2& g2) {
         const int idx4 = warp * 64 + sub * 32 + lane;
-        const uint2 g2 = reinterpret_cast<const uint2*>(gm)[idx4];
         const float g0 = bf16_to_f32(static_cast<uint16_t>(g2.x & 0xFFFFu)) + zadd;
         const float g1 = bf16_to_f32(static_cast<uint16_t>(g2.x >> 16)) + zadd;
         const float g2f = bf16_to_f32(static_cast<uint16_t>(g2.y & 0xFFFFu)) + zadd;
@@ -1352,8 +1362,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_norm4(
             }
         }
     };
-    norm_and_quant128(0, v4_0);
-    norm_and_quant128(1, v4_1);
+    norm_and_quant128(0, v4_0, g2_0);
+    norm_and_quant128(1, v4_1, g2_1);
 }
 
 // 4. Mix 4 HC streams into `[2048]` block input: `out[d] = 0.25 * sum_s sig_up[s,d] * hc_normed[s,d]`.

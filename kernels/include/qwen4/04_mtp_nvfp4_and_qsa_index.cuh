@@ -1018,7 +1018,7 @@ __device__ __forceinline__ void mma_nvfp4_sm120_m16n8k64(
 // - `cols == 2048` (`is_bf16 == 0`): `Grid: (n_rows, 1)`, `Block: 128` (`1` CTA = `1` row, `16` floats/thread in regs).
 // - `cols == 512`  (`is_bf16 != 0`): `Grid: (ceil(n_rows / 4), 1)`, `Block: 128` (`1` warp = `1` row, `0` barriers!).
 extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_quant_nvfp4_2term(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,                      // PDL upstream: no __restrict__
     uint2* __restrict__ out_codes_u64,        // [n_rows, 2 * (cols / 16)]
     uint2* __restrict__ out_sc_u64,           // [n_rows, cols / 64]
     float* __restrict__ out_gs,               // [n_rows]
@@ -1026,6 +1026,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_quant_nvfp4_2term(
     int32_t cols,
     int32_t is_bf16) {
     using namespace q4_mxf4;
+    q4_pdl_wait();
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
@@ -1033,7 +1034,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_quant_nvfp4_2term(
     if (is_bf16 != 0) {
         // `cols == 512` (`nb = 32`, `n64 = 8`): 1 warp = 1 full row, 4 rows/CTA, 0 __syncthreads()!
         const int r = static_cast<int>(blockIdx.x) * 4 + warp_id;
-        if (r >= n_rows) return;
+        if (r >= n_rows) {
+            q4_pdl_trigger();
+            return;
+        }
         const uint4* xr_bf16 = reinterpret_cast<const uint4*>(src_ptr) + static_cast<size_t>(r) * 64u + lane * 2;
         float x[16];
         float bm = 0.0f;
@@ -1091,6 +1095,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_quant_nvfp4_2term(
         if ((lane & 3) == 0) {
             out_sc_u64[static_cast<size_t>(r) * 8u + ks64] = make_uint2(p0, p1);
         }
+        q4_pdl_trigger();
         return;
     }
 
@@ -1098,7 +1103,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_quant_nvfp4_2term(
     __shared__ float sm_wmax[4];
     __shared__ float sm_gtok[2];
     const int r = static_cast<int>(blockIdx.x);
-    if (r >= n_rows) return;
+    if (r >= n_rows) {
+        q4_pdl_trigger();
+        return;
+    }
     const int nb = cols >> 4;
     const int n64 = cols >> 6;
     const float4* xr4 = reinterpret_cast<const float4*>(src_ptr) + static_cast<size_t>(r) * (cols >> 2) + tid * 4;
@@ -1166,6 +1174,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_quant_nvfp4_2term(
     if ((lane & 3) == 0) {
         out_sc_u64[static_cast<size_t>(r) * n64 + ks64] = make_uint2(p0, p1);
     }
+    q4_pdl_trigger();
 }
 
 // N6. Native SM120a 2-Term `mxf4nvf4.block_scale` (`m16n8k64`) Grouped NVFP4 MoE Up+Gate+SwiGLU (`#516`).
@@ -1853,6 +1862,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_moe_nvfp4_up_mxf4_n8(
             __syncthreads();
         }
     }
+    q4_pdl_trigger();
 }
 
 // N7b. `BN_tok = 8` (`5.69 KiB` 2-stage `cp.async`, `5 CTAs/SM`, `0-ULP` across Solo/Verify/Multi-Slot!)
@@ -1862,17 +1872,21 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_moe_nvfp4_up_mxf4_n8(
 extern "C" __global__ void __launch_bounds__(128, 5) q4_vf_moe_nvfp4_down_mxf4_n8(
     const uint4* __restrict__ down_u128,      // [256, 2048, 16]
     const uint32_t* __restrict__ down_sc4,    // [256, 2048, 8]
-    const uint4* __restrict__ mid_codes_u128, // [B * 8, 32]
-    const uint2* __restrict__ mid_sc_u64,     // [B * 8, 8]
-    const float* __restrict__ mid_gs,         // [B * 8]
-    const int* __restrict__ exp_offsets,      // [2308 + total_units8]
-    const int* __restrict__ exp_tok_idx,      // [B * 8]
-    const int* __restrict__ exp_slot_idx,     // [B * 8]
+    const uint4* mid_codes_u128,              // [B * 8, 32] (PDL upstream: no __restrict__)
+    const uint2* mid_sc_u64,                  // [B * 8, 8]
+    const float* mid_gs,                      // [B * 8]
+    const int* exp_offsets,                   // [2308 + total_units8]
+    const int* exp_tok_idx,                   // [B * 8]
+    const int* exp_slot_idx,                  // [B * 8]
     float* __restrict__ branch_part) {        // [B, 8, 2048]
     using namespace q4_mxf4;
+    q4_pdl_wait();
     const bool solo_direct = (exp_offsets == nullptr);
     const int total_units = solo_direct ? kQ4TopK : exp_offsets[2307];
-    if (static_cast<int>(blockIdx.y) >= total_units) return;
+    if (static_cast<int>(blockIdx.y) >= total_units) {
+        q4_pdl_trigger();
+        return;
+    }
 
     const int bn = static_cast<int>(blockIdx.x) * 64;
     const int tid = threadIdx.x;        // 0..127
@@ -2031,6 +2045,7 @@ extern "C" __global__ void __launch_bounds__(128, 5) q4_vf_moe_nvfp4_down_mxf4_n
             __syncthreads();
         }
     }
+    q4_pdl_trigger();
 }
 
 // ============================================================================

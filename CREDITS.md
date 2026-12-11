@@ -162,6 +162,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `631600e40a` / `9e0ab9b197` / `641cb6f0d2` / `PR #2179`, MIT License — Issue `#693`):
     clean-room Blackwell adaptation preserving `0-ULP` parity, `STACK: 0`, `LOCAL: 0`, and
     `<= 64 KiB` SMEM/L1 cliff safety; zero external code copied.
+  - MoE Combine PDL chaining, next-layer HC Read early preload, 2-stage double-buffered `Q6`/`Q8`
+    dense MMA reduction, and `C = 32` small-grid SM-saturation dispatch (`jesdga95/basalt`
+    `0d61bea73` / `9724cb601` / `774515b8f` / `354868317`, MIT License — Issue `#741`):
+    clean-room Blackwell adaptation wiring PDL across `q4_pf_quant_nvfp4_2term` →
+    `q4_vf_moe_nvfp4_down_mxf4_n8` / `q4_pf_moe_nvfp4_down_w4a4_bm64` → `q4_vf_moe_reduce8_shared`
+    → `q4_hc_norm4` and `q4_pf_bq_gemm_tc_64x128`, preloading independent buffers prior to
+    `griddepcontrol.wait`, cutting `q4_vf_bq_gemm_tc_m16` `small_m` barriers in half via 2-stage
+    `sr.m8` (`15,360 B` SMEM, `4 CTAs/SM` in `64 KiB` L1), and routing `pf64_ctas < 64` L2-hot
+    matrices to `q4_vf_bq_gemm_tc_m16` (`100% 0-ULP`, `STACK: 0`); zero external code copied.
   - **HiDraft** (*HiDraft: Long Context Speculative Decoding with Hierarchical Drafter KV*,
     Po-Shen Chen et al., `arXiv:2612.14420`, `2026-12-09` — Issue `#696`): clean-room adaptation
     reusing Qwen4's native Layer-39 QSA Top-512 4-token block selections to asynchronously prefetch
