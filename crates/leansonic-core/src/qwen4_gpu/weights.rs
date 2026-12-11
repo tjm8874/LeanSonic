@@ -1584,9 +1584,17 @@ impl Qwen4GpuEngine {
             spilled_layers,
         );
 
+        let use_wy_fp8_prefill = gdn_wy_fp8_allowed(
+            ctx.compute_capability(),
+            exact_cross_sku_parity,
+            prefill_dense_nvfp4.is_enabled()
+                || (is_flist
+                    && std::env::var("LEANSONIC_Q4_PF_WY_FP8").ok().as_deref() != Some("0")),
+        );
+        let hc_bf16_env_allowed =
+            std::env::var("LEANSONIC_Q4_PF_HC_BF16").ok().as_deref() != Some("0");
         let pf_scratch = if free_after >= 2usize * 1024 * 1024 * 1024 {
-            let compact_16gb = is_flist
-                && !matches!(final_hc.mix_down, DenseWeight::Bf16(_))
+            let all_hc_bq = !matches!(final_hc.mix_down, DenseWeight::Bf16(_))
                 && layers.iter().all(|layer| {
                     matches!(
                         (&layer.attn_hc.mix_down, &layer.attn_hc.mix_up),
@@ -1596,6 +1604,13 @@ impl Qwen4GpuEngine {
                         (DenseWeight::BlockQuant(_), DenseWeight::BlockQuant(_))
                     )
                 });
+            let compact_16gb = compact_16gb_allowed(
+                is_flist,
+                all_hc_bq,
+                use_wy_fp8_prefill,
+                hc_bf16_env_allowed,
+                false,
+            );
             Some(Q4PrefillScratch::alloc_with_mode(&ctx, compact_16gb)?)
         } else {
             None
@@ -1753,13 +1768,7 @@ impl Qwen4GpuEngine {
             pf_layer_nvfp4,
             pf_final_hc_w8,
             prefill_dense_nvfp4,
-            use_wy_fp8_prefill: gdn_wy_fp8_allowed(
-                ctx.compute_capability(),
-                exact_cross_sku_parity,
-                prefill_dense_nvfp4.is_enabled()
-                    || (is_flist
-                        && std::env::var("LEANSONIC_Q4_PF_WY_FP8").ok().as_deref() != Some("0")),
-            ),
+            use_wy_fp8_prefill,
             use_mxf4_moe_decode: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)
                 && std::env::var("LEANSONIC_Q4_TC_MOE")
                     .ok()

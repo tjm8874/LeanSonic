@@ -572,10 +572,26 @@ impl Qwen4GpuEngine {
         self.ensure_canonical_ssm_parity()?;
         self.observe_tok_slice(tokens);
 
+        let hc_bf16_env_allowed =
+            std::env::var("LEANSONIC_Q4_PF_HC_BF16").ok().as_deref() != Some("0");
+        let compact_16gb = compact_16gb_allowed(
+            matches!(self.layers[0].moe, MoeWeightsGpu::Flist { .. }),
+            self.all_hc_block_quant(),
+            self.use_wy_fp8_prefill,
+            hc_bf16_env_allowed,
+            self.loop_active(),
+        );
+        // Issue #725 fail-closed guard: if an earlier `compact_16gb` scratch exists but a runtime
+        // mode (e.g. loop adapter enabled dynamically) invalidates compact invariants, drop and
+        // reallocate standard layout before any kernel launch!
+        if self
+            .pf_scratch
+            .as_ref()
+            .is_some_and(|pf| pf.is_compact && !compact_16gb)
+        {
+            self.pf_scratch = None;
+        }
         if self.pf_scratch.is_none() {
-            let compact_16gb = matches!(self.layers[0].moe, MoeWeightsGpu::Flist { .. })
-                && !self.loop_active()
-                && self.all_hc_block_quant();
             self.pf_scratch = Some(Q4PrefillScratch::alloc_with_mode(&self.ctx, compact_16gb)?);
         }
 
