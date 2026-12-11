@@ -739,6 +739,155 @@ impl SuffixDrafter {
     }
 }
 
+/// FORESPARK (`Issue #715`, `ashhart/TensorFold#7468` clean-room design):
+/// Zero-floor, CUDA-Graph bucket-aware joint per-slot draft-length allocator for continuous
+/// multi-slot batches (`C = 1..64`).
+#[derive(Clone, Debug)]
+pub struct ForesparkConfig {
+    /// Minimum position-1 survival `P_hat_s(>= 1)` required to consider drafting on slot `s`.
+    /// Slots below this threshold receive zero-floor `k_s = 0` (draft skip).
+    pub min_first_survival: f64,
+    /// Maximum per-slot draft length (`<= CURVEK_MAX_K`).
+    pub max_per_slot_k: usize,
+    /// Discrete CUDA Graph verify row buckets (ascending).
+    pub buckets: &'static [usize],
+    /// Weight on continuous MoE routing row cost (`0.65`).
+    pub continuous_weight: f64,
+    /// Weight on discrete CUDA Graph bucket transition cost (`0.35`).
+    pub bucket_weight: f64,
+    /// Fixed per-step draft/launch overhead in ms.
+    pub fixed_overhead_ms: f64,
+}
+
+pub const FORESPARK_DEFAULT_BUCKETS: &[usize] = &[1, 2, 4, 8, 16, 32, 64, 128, 256];
+
+impl Default for ForesparkConfig {
+    fn default() -> Self {
+        Self {
+            min_first_survival: 0.15,
+            max_per_slot_k: 7,
+            buckets: FORESPARK_DEFAULT_BUCKETS,
+            continuous_weight: 0.65,
+            bucket_weight: 0.35,
+            fixed_overhead_ms: 0.68,
+        }
+    }
+}
+
+/// Output of [`ForesparkAllocator::allocate`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForesparkAllocation {
+    /// Per-slot draft lengths `k_s ∈ 0..=max_per_slot_k` (`0` = zero-floor draft skip).
+    pub per_slot_k: Vec<usize>,
+    /// Total verify rows `R = C + sum_s k_s`.
+    pub total_rows: usize,
+    /// Selected CUDA Graph bucket `>= total_rows`.
+    pub bucket_rows: usize,
+    /// Expected emitted tokens `C + sum_s sum_{j=1..k_s} P_hat_s(>= j)`.
+    pub expected_tokens: f64,
+    /// Maximized throughput `expected_tokens / (T_eff(R) + T_fixed)`.
+    pub throughput_tok_per_ms: f64,
+}
+
+pub struct ForesparkAllocator;
+
+impl ForesparkAllocator {
+    #[inline]
+    pub fn next_bucket(rows: usize, buckets: &[usize]) -> usize {
+        for &b in buckets {
+            if b >= rows {
+                return b;
+            }
+        }
+        rows
+    }
+
+    /// Jointly allocates heterogeneous per-slot draft lengths `k_s ∈ 0..=max_per_slot_k` across
+    /// `slot_curves` (`C = slot_curves.len()`), maximizing:
+    /// `Throughput(m) = (C + sum_{(s, j) ∈ S_m} P_hat_s(>= j)) / (T_eff(C + m) + T_fixed)`
+    /// where `T_eff(r) = 0.65 * T_rows(r) + 0.35 * T_rows(bucket(r))`.
+    ///
+    /// Deterministic tie-breaking ensures bit-exact reproducibility; `C = 1` reduces identically
+    /// to single-slot throughput curve optimization (`0-ULP` invariant).
+    pub fn allocate(
+        slot_curves: &[CurveKSlotCurve],
+        row_cost_ms: impl Fn(usize) -> f64,
+        cfg: &ForesparkConfig,
+    ) -> ForesparkAllocation {
+        let c = slot_curves.len();
+        if c == 0 {
+            return ForesparkAllocation {
+                per_slot_k: Vec::new(),
+                total_rows: 0,
+                bucket_rows: 0,
+                expected_tokens: 0.0,
+                throughput_tok_per_ms: 0.0,
+            };
+        }
+        let max_k = cfg.max_per_slot_k.min(CURVEK_MAX_K);
+        let mut cands: Vec<(usize, usize, f64)> = Vec::with_capacity(c * max_k);
+        for (s, curve) in slot_curves.iter().enumerate() {
+            if max_k == 0 || curve.survival[0] < cfg.min_first_survival {
+                // Zero-floor: slot stays at k_s = 0 (draft skip).
+                continue;
+            }
+            for j in 1..=max_k {
+                let p = curve.survival[j - 1].clamp(0.0, 1.0);
+                cands.push((s, j, p));
+            }
+        }
+        // Deterministic descending sort by marginal survival probability, then slot asc, depth asc.
+        cands.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        let eval_t_eff = |rows: usize| -> (usize, f64) {
+            let b = Self::next_bucket(rows, cfg.buckets);
+            let t_rows = row_cost_ms(rows).max(1e-6);
+            let t_buck = row_cost_ms(b).max(1e-6);
+            let t_eff = cfg.continuous_weight * t_rows + cfg.bucket_weight * t_buck;
+            (b, t_eff + cfg.fixed_overhead_ms.max(0.0))
+        };
+
+        let mut best_m = 0usize;
+        let mut best_exp = c as f64;
+        let (mut best_bucket, t0) = eval_t_eff(c);
+        let mut best_tp = best_exp / t0;
+
+        let mut cum_exp = c as f64;
+        for (idx, &(_, _, p)) in cands.iter().enumerate() {
+            cum_exp += p;
+            let m = idx + 1;
+            let rows = c + m;
+            let (b, t_tot) = eval_t_eff(rows);
+            let tp = cum_exp / t_tot;
+            if tp > best_tp + 1e-12 {
+                best_tp = tp;
+                best_m = m;
+                best_exp = cum_exp;
+                best_bucket = b;
+            }
+        }
+
+        let mut per_slot_k = vec![0usize; c];
+        for &(s, _, _) in cands.iter().take(best_m) {
+            per_slot_k[s] += 1;
+        }
+        let total_rows = c + best_m;
+        debug_assert_eq!(total_rows, c + per_slot_k.iter().sum::<usize>());
+
+        ForesparkAllocation {
+            per_slot_k,
+            total_rows,
+            bucket_rows: best_bucket,
+            expected_tokens: best_exp,
+            throughput_tok_per_ms: best_tp,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +1060,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn forespark_zero_floor_and_bucket_aware_mixed_batch_715() {
+        // Mixed C=4 batch: 2 high-confidence code-edit slots + 2 low-confidence prose slots.
+        let mut code_curve = CurveKSlotCurve::new();
+        for _ in 0..16 {
+            code_curve.observe(7, 7, 0.35);
+        }
+        let mut prose_curve = CurveKSlotCurve::new();
+        for _ in 0..16 {
+            prose_curve.observe(4, 0, 0.45);
+        }
+        assert!(prose_curve.survival[0] < 0.15);
+
+        let curves = [
+            code_curve.clone(),
+            prose_curve.clone(),
+            code_curve,
+            prose_curve,
+        ];
+        let row_cost = |r: usize| 3.2 + 0.08 * (r as f64);
+        let cfg = ForesparkConfig::default();
+        let alloc = ForesparkAllocator::allocate(&curves, row_cost, &cfg);
+
+        // Zero-floor skips the 2 low-confidence prose slots while giving code slots long drafts.
+        assert_eq!(alloc.per_slot_k[1], 0);
+        assert_eq!(alloc.per_slot_k[3], 0);
+        assert!(
+            alloc.per_slot_k[0] >= 4,
+            "code slot 0 got k={}",
+            alloc.per_slot_k[0]
+        );
+        assert!(
+            alloc.per_slot_k[2] >= 4,
+            "code slot 2 got k={}",
+            alloc.per_slot_k[2]
+        );
+        assert_eq!(alloc.total_rows, 4 + alloc.per_slot_k.iter().sum::<usize>());
+        assert!(alloc.bucket_rows >= alloc.total_rows);
     }
 }

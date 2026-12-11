@@ -717,6 +717,95 @@ impl DraftPolicy {
     }
 }
 
+/// Issue #715 (`kindlingai/tessera#2848` clean-room design):
+/// `0-TV` High-`M` Dirac Suffix scaler (`suffix_max = 64..160`) with cold-probe protection and
+/// monotone `verify_ms(rows)` cost-benefit gating.
+pub const HIGH_M_SUFFIX_MIN: usize = 64;
+pub const HIGH_M_SUFFIX_MAX: usize = 160;
+pub const COLD_PROBE_MAX_SUFFIX: usize = MAX_SUFFIX_DRAFT;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiracSuffixScaler {
+    streak: usize,
+    current_cap: usize,
+    max_cap: usize,
+}
+
+impl Default for DiracSuffixScaler {
+    fn default() -> Self {
+        Self::new(HIGH_M_SUFFIX_MAX)
+    }
+}
+
+impl DiracSuffixScaler {
+    /// Progressive ramp schedule (`<= 6` rounds to reach `160`).
+    const RAMP_STEPS: [usize; 6] = [15, 32, 64, 96, 128, 160];
+
+    pub fn new(max_cap: usize) -> Self {
+        Self {
+            streak: 0,
+            current_cap: COLD_PROBE_MAX_SUFFIX,
+            max_cap: max_cap.clamp(COLD_PROBE_MAX_SUFFIX, HIGH_M_SUFFIX_MAX),
+        }
+    }
+
+    #[inline]
+    pub fn streak(&self) -> usize {
+        self.streak
+    }
+
+    #[inline]
+    pub fn current_cap(&self) -> usize {
+        self.current_cap
+    }
+
+    /// Computes the effective suffix draft cap for the next round given backward `match_len`
+    /// and a monotone `verify_ms(rows)` latency curve:
+    /// - Cold probe (`streak == 0`): stays `<= COLD_PROBE_MAX_SUFFIX` (`15`), zero overhead.
+    /// - Short match `< 8` with `streak <= 1`: clamped `<= 32`.
+    /// - Sustained streak: scales up to `64..160` while `tok / verify_ms(1 + k)` remains optimal.
+    pub fn effective_cap(&self, match_len: usize, verify_ms: impl Fn(usize) -> f64) -> usize {
+        if self.streak == 0 {
+            return COLD_PROBE_MAX_SUFFIX.min(self.max_cap);
+        }
+        let mut cap = self.current_cap.min(self.max_cap);
+        if match_len < 8 && self.streak <= 1 {
+            cap = cap.min(32);
+        }
+        // Cost-benefit check along monotone `verify_ms(1 + k)` curve: stop expanding if
+        // throughput `(1 + k) / verify_ms(1 + k)` drops below the previous step.
+        let mut best_k = COLD_PROBE_MAX_SUFFIX.min(cap);
+        let mut best_tp = (1 + best_k) as f64 / verify_ms(1 + best_k).max(1e-6);
+        for &step_k in &Self::RAMP_STEPS {
+            if step_k <= best_k || step_k > cap {
+                continue;
+            }
+            let tp = (1 + step_k) as f64 / verify_ms(1 + step_k).max(1e-6);
+            if tp >= best_tp {
+                best_tp = tp;
+                best_k = step_k;
+            } else {
+                break;
+            }
+        }
+        best_k
+    }
+
+    /// Updates streak & cap from verifier outcome (`drafted`, `accepted`):
+    /// - Full acceptance (`accepted >= drafted && drafted > 0`): advances along ramp (`<= 6` rounds to `160`).
+    /// - Any partial rejection (`accepted < drafted`): immediately collapses to `COLD_PROBE_MAX_SUFFIX`.
+    pub fn observe(&mut self, drafted: usize, accepted: usize) {
+        if drafted > 0 && accepted >= drafted {
+            self.streak = self.streak.saturating_add(1);
+            let idx = self.streak.min(Self::RAMP_STEPS.len() - 1);
+            self.current_cap = Self::RAMP_STEPS[idx].min(self.max_cap);
+        } else {
+            self.streak = 0;
+            self.current_cap = COLD_PROBE_MAX_SUFFIX.min(self.max_cap);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,5 +1154,34 @@ mod tests {
         p.observe(&full4, 2, 8.0);
         assert_eq!(p.accept_streak(), 0);
         assert_eq!(p.streak_gated_suffix_cap(4), 4);
+    }
+
+    #[test]
+    fn dirac_suffix_scaler_ramps_to_160_and_decays_on_partial_reject_715() {
+        let mut s = DiracSuffixScaler::new(HIGH_M_SUFFIX_MAX);
+        let verify_ms = |rows: usize| 3.5 + 0.02 * (rows as f64);
+
+        // Cold probe: stays at legacy <= 15 (zero overhead).
+        assert_eq!(s.effective_cap(4, verify_ms), COLD_PROBE_MAX_SUFFIX);
+        assert_eq!(s.effective_cap(16, verify_ms), COLD_PROBE_MAX_SUFFIX);
+
+        // Ramp over 5 consecutive full accepts -> reaches 160 in <= 6 rounds.
+        let mut caps = Vec::new();
+        for _ in 0..5 {
+            let cap = s.effective_cap(16, verify_ms);
+            s.observe(cap, cap);
+            caps.push(s.effective_cap(16, verify_ms));
+        }
+        assert_eq!(caps, vec![32, 64, 96, 128, 160]);
+
+        // Short match (< 8) at streak == 1 is clamped <= 32.
+        let mut s2 = DiracSuffixScaler::new(HIGH_M_SUFFIX_MAX);
+        s2.observe(15, 15);
+        assert!(s2.effective_cap(4, verify_ms) <= 32);
+
+        // Partial rejection immediately collapses back to 15.
+        s.observe(160, 120);
+        assert_eq!(s.streak(), 0);
+        assert_eq!(s.effective_cap(16, verify_ms), COLD_PROBE_MAX_SUFFIX);
     }
 }

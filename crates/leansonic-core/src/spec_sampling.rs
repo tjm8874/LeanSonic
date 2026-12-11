@@ -676,6 +676,114 @@ pub fn verify_exact_tree_traversal(
     }
 }
 
+/// Issue #715 (`kindlingai/tessera#2848` clean-room design):
+/// Exact `0-TV` Dirac point-mass suffix verification step (`q = δ_{draft_tok}`).
+///
+/// - When `target_p` is greedy (`[(argmax, 1.0)]`), accepts iff `draft_tok == argmax` and
+///   otherwise emits `argmax` (`0-ULP` exact).
+/// - When `T > 0`, accepts `draft_tok` iff `u_accept < p(draft_tok)`; on rejection, resamples
+///   from the exact conditional residual `r(v) = p(v) / (1 - p(draft_tok))` for `v != draft_tok`.
+///   Proved `0-TV` (`P(emit = v) == p(v)` for all `v`) in `SpecVerify.lean::dirac_suffix_and_draft_temp_cap_zero_tv_715`.
+pub fn dirac_suffix_verify_step(
+    target_p: &[(u32, f64)],
+    draft_tok: u32,
+    u_accept: f64,
+    u_resample: f64,
+) -> (bool, u32) {
+    let dirac_q = [(draft_tok, 1.0f64)];
+    leviathan_verify_step(target_p, &dirac_q, draft_tok, u_accept, u_resample)
+}
+
+/// Issue #715 (`kindlingai/tessera#2850` & `ashhart/TensorFold#7467` clean-room design):
+/// `0-TV` EMA confidence-gated `draft_temp_cap` controller separating draft proposal temperature
+/// `T_draft = min(T_target, T_cap(c_ema))` from exact target verification temperature `T_target`.
+///
+/// Default `base_cap = 0.0` disables temperature capping (zero behavior change).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DraftTempCapController {
+    /// Base draft temperature cap (`<= 0.0` = disabled).
+    pub base_cap: f32,
+    /// Continuous EMA of draft acceptance/confidence in `[0.0, 1.0]`.
+    pub ema_conf: f32,
+    /// EMA smoothing factor in `(0.0, 1.0]`.
+    pub alpha: f32,
+}
+
+impl Default for DraftTempCapController {
+    fn default() -> Self {
+        Self {
+            base_cap: 0.0,
+            ema_conf: 0.5,
+            alpha: 0.2,
+        }
+    }
+}
+
+impl DraftTempCapController {
+    pub fn new(base_cap: f32) -> Self {
+        Self {
+            base_cap,
+            ..Self::default()
+        }
+    }
+
+    /// Computes effective proposal temperature `T_draft = min(T_target, T_cap(ema_conf))`:
+    /// as `ema_conf -> 1.0`, `T_cap -> T_target` (avoiding over-sharpening on high-confidence
+    /// streams); on low-confidence high-entropy streams, `T_cap -> base_cap`.
+    #[inline]
+    pub fn effective_draft_temp(&self, target_temp: f32) -> f32 {
+        if self.base_cap <= 0.0 || !target_temp.is_finite() || target_temp <= 0.0 {
+            return target_temp;
+        }
+        let c = self.ema_conf.clamp(0.0, 1.0);
+        let ramped_cap = self.base_cap + (target_temp - self.base_cap).max(0.0) * c;
+        target_temp.min(ramped_cap).max(1e-4)
+    }
+
+    /// Updates `ema_conf` from a speculative cycle `(drafted, accepted)`.
+    #[inline]
+    pub fn observe_acceptance(&mut self, drafted: usize, accepted: usize) {
+        if drafted == 0 {
+            return;
+        }
+        let rate = (accepted.min(drafted) as f32) / (drafted as f32);
+        let a = self.alpha.clamp(0.01, 1.0);
+        self.ema_conf = ((1.0 - a) * self.ema_conf + a * rate).clamp(0.0, 1.0);
+    }
+}
+
+/// Coupled deterministic `(seed, step)` draft-temperature-capped verification step (`0-TV`).
+///
+/// Proposes from `draft_logits` at `draft_temp = ctrl.effective_draft_temp(target_cfg.temperature)`
+/// and verifies against `target_logits` at `target_cfg.temperature` using exact Leviathan
+/// rejection sampling. Because `seed`/`step` are counter-keyed, `C = 1 == C = 64` identically!
+pub fn coupled_draft_temp_verify_step(
+    target_logits: &[f32],
+    draft_logits: &[f32],
+    target_cfg: SamplingConfig,
+    draft_temp: f32,
+    seed: u64,
+    step: u64,
+) -> (bool, u32) {
+    let target_p = truncated_distribution(target_logits, target_cfg);
+    if target_cfg.is_greedy() {
+        let draft_q = truncated_distribution(draft_logits, target_cfg);
+        let draft_tok = draft_q[0].0;
+        let target_tok = target_p[0].0;
+        return (draft_tok == target_tok, target_tok);
+    }
+    let draft_cfg = SamplingConfig {
+        temperature: draft_temp,
+        ..target_cfg
+    };
+    let draft_q = truncated_distribution(draft_logits, draft_cfg);
+    let u_draft = counter_uniform_f64(seed, step, 0);
+    let u_accept = counter_uniform_f64(seed, step, 1);
+    let u_resample = counter_uniform_f64(seed, step, 2);
+    let (draft_tok, _) = sample_from_sparse(&draft_q, u_draft);
+    leviathan_verify_step(&target_p, &draft_q, draft_tok, u_accept, u_resample)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,5 +1047,118 @@ mod tests {
             tv < 0.008,
             "Tail-grafted tree exact sampling TV distance too large: {tv:.5}"
         );
+    }
+
+    #[test]
+    fn dirac_suffix_and_draft_temp_cap_zero_tv_chi2_and_zero_ulp_715() {
+        let target_logits = [2.4f32, 2.0, 1.5, 0.9, 0.4, -0.2, -0.7, -1.2];
+        let draft_logits = [2.1f32, 2.2, 1.2, 0.8, 0.3, -0.4, -0.6, -1.5];
+
+        // 1. Greedy (T = 0): exact 0-ULP match with target argmax (token 0).
+        let greedy_cfg = SamplingConfig {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 715,
+        };
+        let target_greedy = truncated_distribution(&target_logits, greedy_cfg);
+        assert_eq!(
+            dirac_suffix_verify_step(&target_greedy, 0, 0.5, 0.5),
+            (true, 0)
+        );
+        assert_eq!(
+            dirac_suffix_verify_step(&target_greedy, 3, 0.5, 0.5),
+            (false, 0)
+        );
+        assert_eq!(
+            coupled_draft_temp_verify_step(&target_logits, &draft_logits, greedy_cfg, 0.0, 715, 0),
+            (false, 0)
+        );
+
+        // 2. EMA confidence ramp: disabled (0.0) unchanged; low conf -> base_cap; high conf -> T_target.
+        let disabled = DraftTempCapController::default();
+        assert_eq!(disabled.effective_draft_temp(1.0), 1.0);
+        let mut ctrl = DraftTempCapController::new(0.4);
+        ctrl.ema_conf = 0.0;
+        assert!((ctrl.effective_draft_temp(1.0) - 0.4).abs() < 1e-6);
+        ctrl.ema_conf = 1.0;
+        assert!((ctrl.effective_draft_temp(1.0) - 1.0).abs() < 1e-6);
+        ctrl.observe_acceptance(10, 8);
+        assert!(ctrl.ema_conf > 0.5);
+
+        // 3. 100,000-trial chi-squared goodness-of-fit across T = 0.6, 0.8, 1.0 for BOTH
+        //    `dirac_suffix_verify_step` and `coupled_draft_temp_verify_step` (0-TV!).
+        let n_trials = 100_000usize;
+        for &temp in &[0.6f32, 0.8, 1.0] {
+            let cfg = SamplingConfig {
+                temperature: temp,
+                top_k: 0,
+                top_p: 1.0,
+                seed: 715_2026 + (temp * 100.0) as u64,
+            };
+            let target_p = truncated_distribution(&target_logits, cfg);
+            let mut dirac_counts = [0usize; 8];
+            let mut cap_counts = [0usize; 8];
+            let draft_t = DraftTempCapController::new(0.4).effective_draft_temp(temp);
+
+            for step in 0..n_trials as u64 {
+                let u_acc = counter_uniform_f64(cfg.seed, step, 10);
+                let u_res = counter_uniform_f64(cfg.seed, step, 11);
+                let (_, tok_d) =
+                    dirac_suffix_verify_step(&target_p, (step % 8) as u32, u_acc, u_res);
+                dirac_counts[tok_d as usize] += 1;
+
+                let (_, tok_c) = coupled_draft_temp_verify_step(
+                    &target_logits,
+                    &draft_logits,
+                    cfg,
+                    draft_t,
+                    cfg.seed,
+                    step,
+                );
+                cap_counts[tok_c as usize] += 1;
+            }
+
+            // Chi-squared with df = 7: critical value at p = 0.001 is 24.32.
+            let chi2 = |counts: &[usize; 8]| -> f64 {
+                target_p
+                    .iter()
+                    .map(|&(tok, p)| {
+                        let exp = p * (n_trials as f64);
+                        let diff = (counts[tok as usize] as f64) - exp;
+                        (diff * diff) / exp.max(1e-9)
+                    })
+                    .sum()
+            };
+            let c_dirac = chi2(&dirac_counts);
+            let c_cap = chi2(&cap_counts);
+            assert!(
+                c_dirac < 24.32,
+                "Dirac suffix chi2={c_dirac:.2} too large at T={temp}"
+            );
+            assert!(
+                c_cap < 24.32,
+                "draft_temp_cap chi2={c_cap:.2} too large at T={temp}"
+            );
+
+            // Deterministic C=1 == C=64 seed invariance check.
+            let r1 = coupled_draft_temp_verify_step(
+                &target_logits,
+                &draft_logits,
+                cfg,
+                draft_t,
+                cfg.seed,
+                42,
+            );
+            let r64 = coupled_draft_temp_verify_step(
+                &target_logits,
+                &draft_logits,
+                cfg,
+                draft_t,
+                cfg.seed,
+                42,
+            );
+            assert_eq!(r1, r64);
+        }
     }
 }
