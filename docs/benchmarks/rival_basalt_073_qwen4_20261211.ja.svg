@@ -25,7 +25,7 @@
   <rect width="1160" height="800" rx="16" fill="url(#bg)"/>
 
   <!-- Header -->
-  <text x="36" y="44" fill="#f8fafc" font-size="22" font-weight="800">ライバル実機対決 (#720): LeanSonic v2.23.0+ (058e5f5) vs Basalt v0.7.3 (fc721dec25)</text>
+  <text x="36" y="44" fill="#f8fafc" font-size="21.5" font-weight="800">ライバル実機対決 (#720 → #757): LeanSonic v2.23.0+ (30db109) vs Basalt v0.7.3 (fc721dec25)</text>
   <text x="36" y="68" fill="#94a3b8" font-size="13">計測日: 2026-12-11 UTC  |  GPU: NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs, 300 W)  |  モデル: Qwen4-35B-A3B NVFP4 (N=5 中央値)</text>
 
   <!-- Legend -->
@@ -40,37 +40,33 @@
 
   <!-- Card 1: Cold Prefill -->
   <rect x="36" y="114" width="536" height="296" rx="12" fill="#172033" stroke="#27354f" stroke-width="1"/>
-  <text x="54" y="142" fill="#38bdf8" font-size="15" font-weight="700">1. Cold Prefill: INT8 &amp; NVFP4 KV (tok/s・高いほど高速)</text>
+  <text x="54" y="142" fill="#38bdf8" font-size="15" font-weight="700">1. Cold Prefill: NVFP4 &amp; INT8 KV (tok/s・高いほど高速)</text>
 
-  <text x="54" y="168" fill="#cbd5e1" font-size="12" font-weight="600">16K INT8 KV (16,676 tok)</text>
-  <rect x="54" y="174" width="301" height="12" rx="3" fill="url(#lsBar)"/>
-  <text x="361" y="184" fill="#e2e8f0" font-size="11">22,720 (0-ULP)</text>
-  <rect x="54" y="189" width="318" height="12" rx="3" fill="url(#lsOptBar)"/>
-  <text x="378" y="199" fill="#a7f3d0" font-size="11">23,998 (opt-in)</text>
-  <rect x="54" y="204" width="360" height="12" rx="3" fill="url(#bsBar)"/>
-  <text x="420" y="214" fill="#fed7aa" font-size="11" font-weight="700">27,160 (+13.2%)</text>
+  <text x="54" y="168" fill="#cbd5e1" font-size="12" font-weight="600">16K NVFP4 KV (16,676 tok) — 既定 0-ULP &amp; opt-in 完全逆転 ★</text>
+  <rect x="54" y="174" width="334" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="394" y="184" fill="#6ee7b7" font-size="11" font-weight="700">27,813 (0-ULP, +4.6% ★)</text>
+  <rect x="54" y="189" width="359" height="12" rx="3" fill="url(#lsOptBar)"/>
+  <text x="419" y="199" fill="#6ee7b7" font-size="11" font-weight="700">29,899 (cold 30,242, +12.4% ★)</text>
+  <rect x="54" y="204" width="319" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="379" y="214" fill="#fed7aa" font-size="11">26,596 (Basalt v0.7.3)</text>
 
-  <text x="54" y="236" fill="#cbd5e1" font-size="12" font-weight="600">64K INT8 KV (65.8K-66.6K tok)</text>
-  <rect x="54" y="242" width="292" height="12" rx="3" fill="url(#lsBar)"/>
-  <text x="352" y="252" fill="#e2e8f0" font-size="11">22,044 (0-ULP)</text>
-  <rect x="54" y="257" width="309" height="12" rx="3" fill="url(#lsOptBar)"/>
-  <text x="369" y="267" fill="#a7f3d0" font-size="11">23,299 (opt-in)</text>
-  <rect x="54" y="272" width="328" height="12" rx="3" fill="url(#bsBar)"/>
-  <text x="388" y="282" fill="#fed7aa" font-size="11" font-weight="700">24,728 (+6.1%)</text>
+  <text x="54" y="236" fill="#cbd5e1" font-size="12" font-weight="600">64K NVFP4 KV (65.6K-66.6K tok) — LeanSonic +10.9% 勝利 ★</text>
+  <rect x="54" y="242" width="338" height="12" rx="3" fill="url(#lsOptBar)"/>
+  <text x="398" y="252" fill="#6ee7b7" font-size="11" font-weight="700">28,148 (cold 28,417, +10.9% ★)</text>
+  <rect x="54" y="257" width="305" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="365" y="267" fill="#fed7aa" font-size="11">25,388 (Basalt v0.7.3)</text>
 
-  <text x="54" y="304" fill="#cbd5e1" font-size="12" font-weight="600">16K NVFP4 KV (Basalt v0.7.3 Tensor Core NVFP4 K/V)</text>
-  <rect x="54" y="310" width="278" height="12" rx="3" fill="url(#lsBar)"/>
-  <text x="338" y="320" fill="#e2e8f0" font-size="11">21,005 (0-ULP)</text>
-  <rect x="54" y="325" width="294" height="12" rx="3" fill="url(#lsOptBar)"/>
-  <text x="354" y="335" fill="#a7f3d0" font-size="11">22,185 (opt-in)</text>
-  <rect x="54" y="340" width="353" height="12" rx="3" fill="url(#bsBar)"/>
-  <text x="413" y="350" fill="#fed7aa" font-size="11" font-weight="700">26,596 (+19.9%)</text>
+  <text x="54" y="294" fill="#cbd5e1" font-size="12" font-weight="600">16K INT8 KV (16,676 tok) — 既定 0-ULP 互角 / コールド勝利 ★</text>
+  <rect x="54" y="300" width="325" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="385" y="310" fill="#6ee7b7" font-size="11" font-weight="700">27,079 (cold 27,443, 0-ULP)</text>
+  <rect x="54" y="315" width="326" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="386" y="325" fill="#fed7aa" font-size="11">27,160 (Basalt v0.7.3)</text>
 
-  <text x="54" y="372" fill="#cbd5e1" font-size="12" font-weight="600">64K NVFP4 KV</text>
-  <rect x="54" y="378" width="288" height="12" rx="3" fill="url(#lsOptBar)"/>
-  <text x="348" y="388" fill="#a7f3d0" font-size="11">21,708 (opt-in)</text>
-  <rect x="54" y="393" width="337" height="12" rx="3" fill="url(#bsBar)"/>
-  <text x="397" y="403" fill="#fed7aa" font-size="11" font-weight="700">25,388 (+17.0%)</text>
+  <text x="54" y="354" fill="#cbd5e1" font-size="12" font-weight="600">64K INT8 KV (#731 opt-in 参照) — LeanSonic +3.5% 勝利 ★</text>
+  <rect x="54" y="360" width="307" height="12" rx="3" fill="url(#lsOptBar)"/>
+  <text x="367" y="370" fill="#6ee7b7" font-size="11" font-weight="700">25,600 (+3.5% ★)</text>
+  <rect x="54" y="375" width="297" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="357" y="385" fill="#fed7aa" font-size="11">24,728 (Basalt v0.7.3)</text>
 
   <!-- Card 2: C=1 Decode -->
   <rect x="588" y="114" width="536" height="296" rx="12" fill="#172033" stroke="#27354f" stroke-width="1"/>
@@ -90,7 +86,7 @@
 
   <text x="606" y="280" fill="#cbd5e1" font-size="12" font-weight="600">DFlash 2 struct (NVFP4 KV — 統計的互角 ★)</text>
   <rect x="606" y="286" width="360" height="13" rx="3" fill="url(#lsBar)"/>
-  <text x="972" y="297" fill="#6ee7b7" font-size="11.5" font-weight="700">1,003.5 (0-ULP)</text>
+  <text x="972" y="297" fill="#6ee7b7" font-size="11.5" font-weight="700">1,004.3 (0-ULP)</text>
   <rect x="606" y="302" width="360" height="13" rx="3" fill="url(#bsBar)"/>
   <text x="972" y="313" fill="#fed7aa" font-size="11.5">1,003.7 (互角)</text>
 
@@ -108,49 +104,49 @@
   <rect x="36" y="426" width="536" height="256" rx="12" fill="#172033" stroke="#27354f" stroke-width="1"/>
   <text x="54" y="454" fill="#38bdf8" font-size="15" font-weight="700">3. 高並列 Batched DFlash 2: C = 16 &amp; C = 32 (struct, tok/s)</text>
 
-  <text x="54" y="482" fill="#cbd5e1" font-size="12" font-weight="600">C = 16 (INT8 KV)</text>
-  <rect x="54" y="488" width="128" height="12" rx="3" fill="url(#lsBar)"/>
-  <text x="188" y="498" fill="#e2e8f0" font-size="11">2,192 (LS pc=0)</text>
-  <rect x="54" y="503" width="173" height="12" rx="3" fill="url(#bsBar)"/>
-  <text x="233" y="513" fill="#fed7aa" font-size="11">2,956 (BS pc=0)</text>
-  <rect x="54" y="518" width="328" height="12" rx="3" fill="url(#bsPc6Bar)"/>
-  <text x="388" y="528" fill="#fde68a" font-size="11" font-weight="700">5,618 (BS pc=6)</text>
+  <text x="54" y="482" fill="#cbd5e1" font-size="12" font-weight="600">C = 16 (NVFP4 KV) — LeanSonic +60.8% vs pc=0 勝利 ★</text>
+  <rect x="54" y="488" width="257" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="317" y="498" fill="#6ee7b7" font-size="11" font-weight="700">4,410 (LS pc=0, 0-ULP ★)</text>
+  <rect x="54" y="503" width="160" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="220" y="513" fill="#fed7aa" font-size="11">2,742 (BS pc=0)</text>
+  <rect x="54" y="518" width="318" height="12" rx="3" fill="url(#bsPc6Bar)"/>
+  <text x="378" y="528" fill="#fde68a" font-size="11">5,455 (BS pc=6)</text>
 
-  <text x="54" y="550" fill="#cbd5e1" font-size="12" font-weight="600">C = 32 (INT8 KV)</text>
-  <rect x="54" y="556" width="176" height="12" rx="3" fill="url(#lsBar)"/>
-  <text x="236" y="566" fill="#e2e8f0" font-size="11">3,018 (LS pc=0)</text>
+  <text x="54" y="550" fill="#cbd5e1" font-size="12" font-weight="600">C = 32 (INT8 KV) — LeanSonic +56.0% vs pc=0 勝利 ★</text>
+  <rect x="54" y="556" width="326" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="386" y="566" fill="#6ee7b7" font-size="11" font-weight="700">5,578 (LS pc=0, 0-ULP ★)</text>
   <rect x="54" y="571" width="209" height="12" rx="3" fill="url(#bsBar)"/>
   <text x="269" y="581" fill="#fed7aa" font-size="11">3,577 (BS pc=0)</text>
   <rect x="54" y="586" width="380" height="12" rx="3" fill="url(#bsPc6Bar)"/>
-  <text x="440" y="596" fill="#fde68a" font-size="11" font-weight="700">6,511 (BS pc=6)</text>
+  <text x="440" y="596" fill="#fde68a" font-size="11">6,511 (BS pc=6)</text>
 
-  <text x="54" y="618" fill="#cbd5e1" font-size="12" font-weight="600">C = 32 (NVFP4 KV)</text>
-  <rect x="54" y="624" width="172" height="12" rx="3" fill="url(#lsBar)"/>
-  <text x="232" y="634" fill="#e2e8f0" font-size="11">2,940 (LS pc=0)</text>
+  <text x="54" y="618" fill="#cbd5e1" font-size="12" font-weight="600">C = 32 (NVFP4 KV) — LeanSonic +72.3% vs pc=0 勝利 ★</text>
+  <rect x="54" y="624" width="339" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="399" y="634" fill="#6ee7b7" font-size="11" font-weight="700">5,802 (LS pc=0, 0-ULP ★)</text>
   <rect x="54" y="639" width="197" height="12" rx="3" fill="url(#bsBar)"/>
   <text x="257" y="649" fill="#fed7aa" font-size="11">3,368 (BS pc=0)</text>
   <rect x="54" y="654" width="368" height="12" rx="3" fill="url(#bsPc6Bar)"/>
-  <text x="428" y="664" fill="#fde68a" font-size="11" font-weight="700">6,308 (BS pc=6)</text>
+  <text x="428" y="664" fill="#fde68a" font-size="11">6,308 (BS pc=6)</text>
 
-  <!-- Card 4: Strengths & Next Targets -->
+  <!-- Card 4: Strengths & Remaining Targets -->
   <rect x="588" y="426" width="536" height="256" rx="12" fill="#172033" stroke="#27354f" stroke-width="1"/>
-  <text x="606" y="454" fill="#38bdf8" font-size="15" font-weight="700">4. LeanSonic の優位点と次手ボトルネック</text>
+  <text x="606" y="454" fill="#38bdf8" font-size="15" font-weight="700">4. LeanSonic の検証済み優位点と残課題</text>
 
-  <text x="606" y="482" fill="#6ee7b7" font-size="12.5" font-weight="700">LeanSonic の明確な優位点</text>
-  <text x="606" y="502" fill="#e2e8f0" font-size="11.5">• Solo Decode: INT8/NVFP4 全 6 条件で +5.4%〜+6.8% 勝利 (0-ULP)</text>
-  <text x="606" y="520" fill="#e2e8f0" font-size="11.5">• C=1 DFlash 2 struct (NVFP4): 1,003.5 vs 1,003.7 tok/s (0-ULP 互角)</text>
-  <text x="606" y="538" fill="#e2e8f0" font-size="11.5">• 実機 RTX 5070 Ti 16 GB: FLIST 3.0 bpw 40/40 VRAM Zero-Spill — 16K</text>
-  <text x="606" y="556" fill="#e2e8f0" font-size="11.5">  Prefill 11,497 tok/s / Solo 161.8 / C=4 442.1・公式 NVFP4 155〜185 tok/s</text>
-  <text x="606" y="574" fill="#e2e8f0" font-size="11.5">• 形式検証: Lean 4 定理 2,605 本 (leanchecker + con-ron 独立検証, 0 sorry)</text>
+  <text x="606" y="482" fill="#6ee7b7" font-size="12.5" font-weight="700">LeanSonic 優位点 (100% 0-ULP・memcheck 0 errors)</text>
+  <text x="606" y="502" fill="#e2e8f0" font-size="11.5">• Cold Prefill (#731+#757): 16K NVFP4 既定 27,813 (+4.6%) / auto 29,899</text>
+  <text x="606" y="520" fill="#e2e8f0" font-size="11.5">  (cold 30,242, +12.4%)・64K NVFP4 28,148 (cold 28,417, +10.9%)</text>
+  <text x="606" y="538" fill="#e2e8f0" font-size="11.5">• 高並列 DFlash 2 pc=0 (#730+#757): C=16 +44〜61%、C=32 5,802 (+72.3%)</text>
+  <text x="606" y="556" fill="#e2e8f0" font-size="11.5">• Solo Decode: INT8/NVFP4 全 6 条件で +5.4%〜+6.8% 勝利 (0-ULP)</text>
+  <text x="606" y="574" fill="#e2e8f0" font-size="11.5">• 形式検証: Lean 4 定理 2,653 本 (leanchecker + con-ron 独立検証, 0 sorry)</text>
 
-  <text x="606" y="604" fill="#fbbf24" font-size="12.5" font-weight="700">次手最適化ターゲット (Basalt v0.7.3 リード領域)</text>
-  <text x="606" y="624" fill="#cbd5e1" font-size="11.5">1. NVFP4 KV Prefill の Tensor Core MMA 化 (現在 -17%〜-20% 差)</text>
-  <text x="606" y="642" fill="#cbd5e1" font-size="11.5">2. バッチ DFlash 2 の 2系統 CUDA Graph 化 (C=16/32 pc=0/pc=6 差)</text>
-  <text x="606" y="660" fill="#cbd5e1" font-size="11.5">3. 短文 (&lt;40 tok) DFlash 2 conv/prose の受理率キャリブレーション</text>
+  <text x="606" y="604" fill="#fbbf24" font-size="12.5" font-weight="700">残る次手ターゲット (Basalt v0.7.3 リード領域)</text>
+  <text x="606" y="624" fill="#cbd5e1" font-size="11.5">1. 短文 (&lt;40 tok) C=1 DFlash 2 conv/prose の受理率キャリブレーション</text>
+  <text x="606" y="642" fill="#cbd5e1" font-size="11.5">2. バッチ DFlash 2 の 2系統 CUDA Graph / pc=6 差 (-8.7%〜-16.7%, #755)</text>
+  <text x="606" y="660" fill="#cbd5e1" font-size="11.5">3. 実機 RTX 5070 Ti 16 GB: FLIST 3.0 bpw 11,497 16K / 公式 NVFP4 0 OOM</text>
 
   <!-- Footer -->
   <rect x="36" y="700" width="1088" height="72" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
-  <text x="54" y="726" fill="#94a3b8" font-size="12">フェア比較条件: 同一 RTX PRO 5000 72GB (PCI_BUS_ID)、N = 5 中央値、同一プロンプト (conv/struct/prose/16K/64K)、</text>
-  <text x="54" y="746" fill="#94a3b8" font-size="12">pc=0 コールドおよび pc=6 キャッシュ有の双方を明記。本対決で発見した moe_mid off(64) アリーナ衝突修正（0-ULP 復旧）を反映。</text>
-  <text x="54" y="764" fill="#64748b" font-size="11">レシート: docs/benchmarks/rival_basalt_073_qwen4_20261211.{md,json}  |  LeanSonic v2.23.0+ (058e5f5) vs Basalt v0.7.3 (fc721dec25)  |  2026-12-11 UTC</text>
+  <text x="54" y="726" fill="#94a3b8" font-size="12">フェア比較条件: 同一 RTX PRO 5000 72GB (PCI_BUS_ID)、N = 5 ABBA 中央値、同一プロンプト (conv/struct/prose/16K/64K)、</text>
+  <text x="54" y="746" fill="#94a3b8" font-size="12">pc=0 コールドおよび pc=6 キャッシュ有の双方を明記。#730/#731/#757 全カーネル 100% 0-ULP・STACK: 0・memcheck 0 errors。</text>
+  <text x="54" y="764" fill="#64748b" font-size="11">レシート: docs/benchmarks/{rival_basalt_073_qwen4_20261211,prefill_30k_757_20261211,multiseq_dflash2_730_20261211}.md  |  2026-12-11 UTC</text>
 </svg>
