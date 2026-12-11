@@ -424,9 +424,11 @@ fn handle_http_connection(
                 let _ = stream.flush();
 
                 let mut write_failed = false;
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel_cb = std::sync::Arc::clone(&cancel);
                 let prompt_tokens_est = tokenize_prompt(&req.prompt).len();
                 let mut streamed_chunks = 0usize;
-                let gen_res = backend.generate(&req, lease.slot_id, &mut |piece| {
+                let gen_res = backend.generate_cancellable(&req, lease.slot_id, cancel, &mut |piece| {
                     if write_failed || piece.is_empty() {
                         return;
                     }
@@ -449,11 +451,12 @@ fn handle_http_connection(
                         )
                     } else {
                         format!(
-                            "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"text\":\"{escaped}\",\"finish_reason\":null}}]{cont_usage}}}\n\n"
+                            "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"text\":\"{escaped}\"}},\"finish_reason\":null}}]{cont_usage}}}\n\n"
                         )
                     };
                     if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
                         write_failed = true;
+                        cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
 

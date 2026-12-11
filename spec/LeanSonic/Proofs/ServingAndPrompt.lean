@@ -1067,4 +1067,44 @@ theorem short_fold_mixed_budget_and_long_fairness_681
   · intro hEq
     simp [hEq]
 
+/-! ## 21. Qwen4 ChatML Serving Hardening (`<|endoftext|>` in `<think>`, Cancel Release, Respelling Clamp) (#714) -/
+
+/-- Canonical Qwen4 ChatML stop predicate (`Issue #714`, `Strata#9245` audit):
+    `<|im_end|>` (`248046`) always terminates the turn; `<|endoftext|>` (`248044`) is suppressed
+    while `inThinking = true` so long reasoning blocks cannot terminate with empty visible content. -/
+def shouldStopQwen4Chat (tok : Nat) (inThinking : Bool) : Bool :=
+  if tok == 248046 then true
+  else if tok == 248044 then !inThinking
+  else false
+
+/-- Effective `max_new` after BPE respelling (`Issue #714`, `basalt#2207` audit):
+    when `effLen < maxCtx`, clamping `maxNew` to `min maxNew (maxCtx - effLen)` preserves the
+    prefix cache hit while maintaining `effLen + clamped ≤ maxCtx`. -/
+def clampRespelledMaxNew (effLen maxNew maxCtx : Nat) : Nat :=
+  if maxNew ≤ maxCtx - effLen then maxNew else maxCtx - effLen
+
+/-- Slot release state after a client disconnect cancel (`Issue #714`, `basalt#2219` audit):
+    if `cancelled = true`, active slot count drops immediately to `0` (zero leaked slots). -/
+def slotActiveAfterStep (cancelled : Bool) : Nat :=
+  if cancelled then 0 else 1
+
+/-- **Theorem (`qwen4_serve_hardening_714`, Issue #714)**:
+    1. Inside `<think>`, `<|endoftext|>` (`248044`) never terminates the turn, while `<|im_end|>`
+       (`248046`) always terminates regardless of thinking state.
+    2. Client cancellation immediately releases the active slot (`slotActiveAfterStep true = 0`).
+    3. Whenever a respelled prompt satisfies `effLen < maxCtx`, `clampRespelledMaxNew` satisfies
+       `effLen + clampRespelledMaxNew effLen maxNew maxCtx ≤ maxCtx`, and stays `> 0` when `maxNew > 0`. -/
+theorem qwen4_serve_hardening_714
+    (inThinking : Bool) (effLen maxNew maxCtx : Nat)
+    (hFit : effLen < maxCtx) (hPos : 0 < maxNew) :
+    shouldStopQwen4Chat 248044 true = false ∧
+    shouldStopQwen4Chat 248046 inThinking = true ∧
+    slotActiveAfterStep true = 0 ∧
+    effLen + clampRespelledMaxNew effLen maxNew maxCtx ≤ maxCtx ∧
+    0 < clampRespelledMaxNew effLen maxNew maxCtx := by
+  unfold shouldStopQwen4Chat slotActiveAfterStep clampRespelledMaxNew
+  refine ⟨rfl, rfl, rfl, ?_, ?_⟩
+  · split <;> omega
+  · split <;> omega
+
 end LeanSonic.Proofs

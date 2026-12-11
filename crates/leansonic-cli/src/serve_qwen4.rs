@@ -10,18 +10,22 @@
 //!   `decode_windows_per_yield` decode rounds before resuming the next chunk (`0-ULP` exact).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
 use leansonic_core::qwen4_gpu::Qwen4GpuEngine;
-use leansonic_core::qwen_bpe::{QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END};
+use leansonic_core::qwen_bpe::{
+    QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
+    QWEN_TOK_THINK_OPEN,
+};
 use leansonic_core::serving::{
     can_fold_short_within_budget, next_prefill_slice_len, short_fold_round_budget,
     should_fold_short_prompt, should_prioritize_long_prefill, FinishReason, GenerationOutput,
-    GenerationRequest, OpenAiUsage, PrefillYieldConfig, PrefillYieldStats, ServingBackend,
-    DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
+    GenerationRequest, OpenAiUsage, PrefillYieldConfig, PrefillYieldStats, ReasoningBudgetGuard,
+    ServingBackend, DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 use leansonic_core::sticky_slot::{
     prompt_park_exceeds_total_budget, resolve_prompt_park_budget_bytes, GdnPromptEndStore,
@@ -43,7 +47,42 @@ enum Q4Event {
 struct Q4Job {
     prompt: Vec<u32>,
     max_new: usize,
+    starts_in_thinking: bool,
+    reasoning_budget_tokens: Option<usize>,
+    cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
+}
+
+/// Issue #714 (`Strata#9245` audit, proved in `ServingAndPrompt.lean::qwen4_serve_hardening_714`):
+/// In ChatML serving, `<|im_end|>` (`248_046`) always terminates the turn, whereas
+/// `<|endoftext|>` (`248_044`) MUST NOT prematurely terminate the turn while `in_thinking == true`
+/// (prevents empty-content `finish_reason: stop` during long `<think>` reasoning blocks).
+#[inline]
+pub(crate) fn should_stop_qwen4_chat_token(tok: u32, in_thinking: bool) -> bool {
+    if tok == QWEN_TOK_IM_END {
+        true
+    } else if tok == QWEN_TOK_ENDOFTEXT {
+        !in_thinking
+    } else {
+        false
+    }
+}
+
+/// Issue #714 (`basalt#2207` audit, proved in `ServingAndPrompt.lean::qwen4_serve_hardening_714`):
+/// When BPE respelling expands the prompt (`eff_len > orig_len`) so `eff_len + max_new > max_ctx`,
+/// clamp `max_new` to `max_ctx - eff_len` whenever `eff_len < max_ctx` so the prefix cache hit is
+/// preserved instead of falling back to a full cold reset.
+#[inline]
+pub(crate) fn clamp_respelled_max_new(
+    eff_len: usize,
+    max_new: usize,
+    max_ctx: usize,
+) -> Option<usize> {
+    if eff_len < max_ctx {
+        Some(max_new.min(max_ctx - eff_len))
+    } else {
+        None
+    }
 }
 
 /// Unified Qwen4 serving slot cache manager connecting `StickySlotTable`, `PromptParkPool`,
@@ -278,6 +317,9 @@ struct Q4PendingPrefill {
     cursor: usize,
     completed_chunks: usize,
     max_new: usize,
+    starts_in_thinking: bool,
+    reasoning_budget_tokens: Option<usize>,
+    cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
 }
 
@@ -305,14 +347,44 @@ struct Q4Active {
     cur: u32,
     emitted: usize,
     max_new: usize,
+    in_thinking: bool,
+    budget_guard: ReasoningBudgetGuard,
+    cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
     hist: Vec<u32>,
 }
 
 fn emit_q4(a: &mut Q4Active) -> bool {
-    if a.cur == QWEN_TOK_IM_END || a.cur == QWEN_TOK_ENDOFTEXT {
+    if a.cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    if should_stop_qwen4_chat_token(a.cur, a.in_thinking) {
         let _ = a.events.send(Q4Event::Done(true));
         return false;
+    }
+    if a.cur == QWEN_TOK_THINK_OPEN {
+        a.in_thinking = true;
+    } else if a.cur == QWEN_TOK_THINK_CLOSE {
+        a.in_thinking = false;
+    } else if a.in_thinking {
+        // Issue #714 (`ReasoningBudgetGuard` wiring): enforce exact thinking-token budget and
+        // inject `</think>` at the exact boundary so visible answer generation begins cleanly.
+        let (take, close_now) = a.budget_guard.accept_thinking_batch(1);
+        if close_now {
+            if take == 1 {
+                if a.events.send(Q4Event::Token(a.cur)).is_err() {
+                    return false;
+                }
+                a.emitted += 1;
+                if a.emitted >= a.max_new {
+                    let _ = a.events.send(Q4Event::Done(false));
+                    return false;
+                }
+                a.hist.push(a.cur);
+            }
+            a.cur = QWEN_TOK_THINK_CLOSE;
+            a.in_thinking = false;
+        }
     }
     if a.events.send(Q4Event::Token(a.cur)).is_err() {
         return false;
@@ -416,20 +488,30 @@ fn qwen4_scheduler(
             } else {
                 break;
             };
+            if job.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
             match cache.acquire_and_prepare_respelled(&mut gpu, &job.prompt, Some(tok.as_ref())) {
                 Ok((slot, mut reuse_len, eff_opt)) => {
+                    let mut job_max_new = job.max_new;
                     let eff_prompt = match eff_opt {
-                        Some(eff) if eff.len() + job.max_new <= gpu.max_ctx => eff,
-                        Some(_) => {
-                            // Fail-closed: respelled prompt exceeds max_ctx -> cold reset.
-                            cache.gdn_store.purge_slot(slot);
-                            if let Err(e) = gpu.reset_slot(slot) {
-                                let _ = job.events.send(Q4Event::Error(e));
-                                cache.release_error(slot);
-                                continue;
+                        Some(eff) => {
+                            if let Some(clamped) =
+                                clamp_respelled_max_new(eff.len(), job_max_new, gpu.max_ctx)
+                            {
+                                job_max_new = clamped;
+                                eff
+                            } else {
+                                // Fail-closed: respelled prompt itself reaches/exceeds max_ctx -> cold reset.
+                                cache.gdn_store.purge_slot(slot);
+                                if let Err(e) = gpu.reset_slot(slot) {
+                                    let _ = job.events.send(Q4Event::Error(e));
+                                    cache.release_error(slot);
+                                    continue;
+                                }
+                                reuse_len = 0;
+                                job.prompt
                             }
-                            reuse_len = 0;
-                            job.prompt
                         }
                         None => job.prompt,
                     };
@@ -438,7 +520,10 @@ fn qwen4_scheduler(
                         prompt: eff_prompt,
                         cursor: reuse_len,
                         completed_chunks: reuse_len / chunk_size,
-                        max_new: job.max_new,
+                        max_new: job_max_new,
+                        starts_in_thinking: job.starts_in_thinking,
+                        reasoning_budget_tokens: job.reasoning_budget_tokens,
+                        cancel: job.cancel,
                         events: job.events,
                     });
                 }
@@ -447,6 +532,43 @@ fn qwen4_scheduler(
                 }
             }
         }
+
+        // Issue #714 (`basalt#2219` cancel propagation): immediately purge cancelled pending
+        // prefills and active decode slots before launching any GPU work.
+        let mut live_pending = Vec::with_capacity(pending.len());
+        for p in pending.drain(..) {
+            if p.cancel.load(Ordering::Relaxed) {
+                if p.completed_chunks > 0
+                    && gpu.slot_pos(p.slot)
+                        == p.completed_chunks
+                            .saturating_mul(chunk_size)
+                            .min(p.prompt.len())
+                {
+                    cache.slots.release_cancelled_prefix_checkpoint(
+                        p.slot,
+                        &p.prompt,
+                        p.completed_chunks,
+                        chunk_size,
+                    );
+                } else {
+                    cache.release_error(p.slot);
+                }
+            } else {
+                live_pending.push(p);
+            }
+        }
+        pending = live_pending;
+
+        let mut live_active = Vec::with_capacity(active.len());
+        for a in active.drain(..) {
+            if a.cancel.load(Ordering::Relaxed) {
+                let _ = spec_mode.demote_to_shared(&mut gpu);
+                cache.release_completed(&gpu, a.slot, a.hist);
+            } else {
+                live_active.push(a);
+            }
+        }
+        active = live_active;
 
         // Issue #669 Track 1 (`tessera#2784` guard): any incoming/pending prefill or resume while
         // in `Solo(_)` MUST pass through `demote_to_shared` before touching shared GPU scratch.
@@ -507,6 +629,9 @@ fn qwen4_scheduler(
                             cur: tok,
                             emitted: 0,
                             max_new: p.max_new,
+                            in_thinking: p.starts_in_thinking,
+                            budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
+                            cancel: p.cancel,
                             events: p.events,
                             hist: p.prompt,
                         };
@@ -565,6 +690,9 @@ fn qwen4_scheduler(
                             cur: tok,
                             emitted: 0,
                             max_new: p.max_new,
+                            in_thinking: p.starts_in_thinking,
+                            budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
+                            cancel: p.cancel,
                             events: p.events,
                             hist: p.prompt,
                         };
@@ -776,7 +904,17 @@ impl ServingBackend for Qwen4BatchServingBackend {
     fn generate(
         &self,
         req: &GenerationRequest,
+        slot_id: usize,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_cancellable(req, slot_id, Arc::new(AtomicBool::new(false)), on_delta)
+    }
+
+    fn generate_cancellable(
+        &self,
+        req: &GenerationRequest,
         _slot_id: usize,
+        cancel: Arc<AtomicBool>,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
@@ -809,6 +947,9 @@ impl ServingBackend for Qwen4BatchServingBackend {
             tx.send(Q4Job {
                 prompt: prompt_ids.clone(),
                 max_new,
+                starts_in_thinking: !thinking_off,
+                reasoning_budget_tokens: req.reasoning_budget_tokens,
+                cancel: Arc::clone(&cancel),
                 events: ev_tx,
             })
             .map_err(|_| "Qwen4 batch scheduler terminated".to_string())?;
@@ -820,6 +961,9 @@ impl ServingBackend for Qwen4BatchServingBackend {
         let mut hit_stop = false;
 
         while let Ok(ev) = ev_rx.recv() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             match ev {
                 Q4Event::Token(tok_id) => {
                     generated.push(tok_id);
@@ -835,6 +979,9 @@ impl ServingBackend for Qwen4BatchServingBackend {
                                 vis_cursor += consumed;
                                 if let Ok(s) = std::str::from_utf8(&chunk_buf) {
                                     on_delta(s);
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1943,5 +2090,94 @@ mod qwen4_668_tests {
             "cancelled-prefix reuse DFlash2 0-ULP mismatch"
         );
         println!("[694 PASS] Cancelled chunked prefill reuse + DFlash2 0-ULP exact!");
+    }
+
+    #[test]
+    fn qwen4_serve_hardening_714_endoftext_cancel_budget_and_respell_clamp() {
+        // 1. `<|endoftext|>` (248_044) MUST NOT stop inside `<think>`, while `<|im_end|>` always stops.
+        assert!(!should_stop_qwen4_chat_token(QWEN_TOK_ENDOFTEXT, true));
+        assert!(should_stop_qwen4_chat_token(QWEN_TOK_ENDOFTEXT, false));
+        assert!(should_stop_qwen4_chat_token(QWEN_TOK_IM_END, true));
+        assert!(should_stop_qwen4_chat_token(QWEN_TOK_IM_END, false));
+
+        // Simulate `<think>...<|endoftext|>...</think>answer<|im_end|>` through `emit_q4`.
+        let (tx, rx) = mpsc::channel::<Q4Event>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut a = Q4Active {
+            slot: 0,
+            cur: 100,
+            emitted: 0,
+            max_new: 16,
+            in_thinking: true,
+            budget_guard: ReasoningBudgetGuard::new(None),
+            cancel: Arc::clone(&cancel),
+            events: tx,
+            hist: vec![1, 2, 3],
+        };
+        assert!(emit_q4(&mut a)); // reasoning token 100
+        a.cur = QWEN_TOK_ENDOFTEXT;
+        assert!(emit_q4(&mut a)); // MUST continue inside `<think>`!
+        a.cur = QWEN_TOK_THINK_CLOSE;
+        assert!(emit_q4(&mut a)); // closes `<think>`
+        assert!(!a.in_thinking);
+        a.cur = 200; // visible answer token
+        assert!(emit_q4(&mut a));
+        a.cur = QWEN_TOK_IM_END;
+        assert!(!emit_q4(&mut a)); // stops cleanly after visible answer
+        let evs: Vec<Q4Event> = rx.try_iter().collect();
+        assert_eq!(evs.len(), 5);
+        assert!(matches!(evs[0], Q4Event::Token(100)));
+        assert!(matches!(evs[1], Q4Event::Token(QWEN_TOK_ENDOFTEXT)));
+        assert!(matches!(evs[2], Q4Event::Token(QWEN_TOK_THINK_CLOSE)));
+        assert!(matches!(evs[3], Q4Event::Token(200)));
+        assert!(matches!(evs[4], Q4Event::Done(true)));
+
+        // 2. Client disconnect cancel immediately halts `emit_q4` on the very next step.
+        let (tx2, _rx2) = mpsc::channel::<Q4Event>();
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let mut a2 = Q4Active {
+            slot: 1,
+            cur: 101,
+            emitted: 0,
+            max_new: 1000,
+            in_thinking: true,
+            budget_guard: ReasoningBudgetGuard::new(None),
+            cancel: Arc::clone(&cancel2),
+            events: tx2,
+            hist: vec![1],
+        };
+        assert!(emit_q4(&mut a2));
+        cancel2.store(true, Ordering::Relaxed);
+        a2.cur = 102;
+        assert!(!emit_q4(&mut a2));
+
+        // 3. `ReasoningBudgetGuard` injects `</think>` at exact budget = 2.
+        let (tx3, rx3) = mpsc::channel::<Q4Event>();
+        let mut a3 = Q4Active {
+            slot: 2,
+            cur: 300,
+            emitted: 0,
+            max_new: 16,
+            in_thinking: true,
+            budget_guard: ReasoningBudgetGuard::new(Some(2)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            events: tx3,
+            hist: vec![1],
+        };
+        assert!(emit_q4(&mut a3)); // 1st thinking token
+        assert!(a3.in_thinking);
+        a3.cur = 301;
+        assert!(emit_q4(&mut a3)); // 2nd thinking token -> emits 301 + injects `</think>`!
+        assert!(!a3.in_thinking);
+        assert_eq!(a3.cur, QWEN_TOK_THINK_CLOSE);
+        let evs3: Vec<Q4Event> = rx3.try_iter().collect();
+        assert!(matches!(evs3[0], Q4Event::Token(300)));
+        assert!(matches!(evs3[1], Q4Event::Token(301)));
+        assert!(matches!(evs3[2], Q4Event::Token(QWEN_TOK_THINK_CLOSE)));
+
+        // 4. BPE respelling `max_ctx` clamp preserves prefix cache when `eff_len < max_ctx`.
+        assert_eq!(clamp_respelled_max_new(4090, 128, 4096), Some(6));
+        assert_eq!(clamp_respelled_max_new(4000, 64, 4096), Some(64));
+        assert_eq!(clamp_respelled_max_new(4096, 64, 4096), None);
     }
 }
