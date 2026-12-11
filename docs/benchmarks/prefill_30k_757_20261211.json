@@ -1,0 +1,118 @@
+{
+  "schema_version": "1.0",
+  "issue": 757,
+  "date_utc": "2026-12-11",
+  "base_sha": "4dabf4e",
+  "hardware": {
+    "flagship": {
+      "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "arch": "sm_120a",
+      "sms": 110,
+      "l2_mib": 96,
+      "power_limit_w": 300,
+      "driver": "595.99.02"
+    },
+    "consumer_16gb": {
+      "gpu": "NVIDIA GeForce RTX 5070 Ti 16GB",
+      "arch": "sm_120a",
+      "sms": 70,
+      "free_vram_mib": 15384,
+      "driver": "595.99.02"
+    }
+  },
+  "model": "Qwen4-35B-A3B NVFP4 (PresetB-Q6Q8)",
+  "abba_n5_pro5000": {
+    "16k_def_nvfp4": {
+      "tokens": 16676,
+      "base_med_ms": 642.30,
+      "base_med_tok_s": 25963.0,
+      "new_med_ms": 599.58,
+      "new_med_tok_s": 27812.7,
+      "new_cold_standalone_ms": 596.71,
+      "new_cold_standalone_tok_s": 27946.6,
+      "delta_ms": -42.72,
+      "delta_pct": 7.12,
+      "wins": "5/5",
+      "zero_ulp": true,
+      "prefill_logits_sha256": "5d780fda6142f9ebb8b4870a9c79c432f5a14387a2e0140a37ed78cdd9e0024e"
+    },
+    "16k_def_int8": {
+      "tokens": 16676,
+      "base_med_ms": 659.82,
+      "base_med_tok_s": 25273.6,
+      "new_med_ms": 615.84,
+      "new_med_tok_s": 27078.6,
+      "new_cold_standalone_ms": 607.67,
+      "new_cold_standalone_tok_s": 27442.7,
+      "delta_ms": -43.98,
+      "delta_pct": 7.14,
+      "wins": "5/5",
+      "zero_ulp": true,
+      "prefill_logits_sha256": "efe5ca21cbf547ea1408a50540493ed31c39d4c15b7658082a7c6a08fc16a33a"
+    },
+    "16k_auto_nvfp4": {
+      "tokens": 16676,
+      "base_med_ms": 602.04,
+      "base_med_tok_s": 27698.9,
+      "new_med_ms": 557.74,
+      "new_med_tok_s": 29899.0,
+      "new_peak_abba_tok_s": 30022.9,
+      "new_cold_standalone_ms": 551.42,
+      "new_cold_standalone_tok_s": 30242.1,
+      "delta_ms": -44.30,
+      "delta_pct": 7.94,
+      "wins": "5/5",
+      "zero_ulp": true,
+      "prefill_logits_sha256": "27ba726a62cd584f252034c0af5db724576b33bdce96251743b99ac2fb9cf249"
+    },
+    "64k_auto_nvfp4": {
+      "tokens": 65565,
+      "base_med_ms": 2506.59,
+      "base_med_tok_s": 26157.0,
+      "new_med_ms": 2329.29,
+      "new_med_tok_s": 28148.1,
+      "new_cold_standalone_ms": 2307.25,
+      "new_cold_standalone_tok_s": 28416.9,
+      "delta_ms": -177.30,
+      "delta_pct": 7.61,
+      "wins": "5/5",
+      "zero_ulp": true,
+      "prefill_logits_sha256": "dc7471ddb6fca3d6adff9b200247c5b9f2aaa3b84d674640a70798b2b50ec8c5"
+    }
+  },
+  "nsys_16k_auto_ms": {
+    "q4_pf_moe_nvfp4_down_w4a4_bm64": { "before": 51.27, "after": 37.37, "delta_pct": -27.1 },
+    "q4_pf_gdn_wy_prep_vconv_chunk64_fp8": { "before": 42.50, "after": 33.89, "delta_pct": -20.3 },
+    "q4_pf_moe_nvfp4_up_w4a4_bm64": { "before": 70.32, "after": 62.28, "delta_pct": -11.4 },
+    "q4_pf_fp8_streamk_gemm": { "before": 80.71, "after": 77.64, "delta_pct": -3.8 },
+    "q4_pf_hc_up_mix4_fp8": { "before": 32.70, "after": 29.77, "delta_pct": -9.0 },
+    "q4_pf_nvfp4_streamk_gemm": { "before": 73.17, "after": 70.40, "delta_pct": -3.8 },
+    "q4_pf_gdn_wy_scan_128cta_chunk64_fp8": { "before": 29.19, "after": 28.01, "delta_pct": -4.0 },
+    "q4_pf_moe_router_top8_shgate": { "before": 7.41, "after": 5.98, "delta_pct": -19.3 }
+  },
+  "decode_non_regression_pro5000": {
+    "c1_solo_after_16k_tok_s": { "base": [234.8, 240.0], "new": [239.8, 240.4], "zero_ulp": true },
+    "c1_dflash2_struct_tok_s": { "base": [970.4, 1005.0], "new": [970.6, 1004.3], "zero_ulp": true },
+    "c32_dflash2_struct_tok_s": { "base": 5738.4, "new": 5802.1, "accept_pct": 93.2, "multiseq_check_pass": true }
+  },
+  "gate5_rtx5070ti_16gb": {
+    "vram_gib": "13.71/15.47",
+    "moe_residency": "26/40 VRAM + 14/40 HostPinned",
+    "oom_count": 0,
+    "16k_def_nvfp4_tok_s": { "base": [4251.1, 4267.2], "new": [4268.0, 4293.4], "zero_ulp": true },
+    "16k_auto_nvfp4_tok_s": { "base": [4507.3, 4530.9], "new": [4537.9, 4557.0], "zero_ulp": true },
+    "solo_struct_int8_tok_s": { "base": [192.4, 215.5], "new": [192.2, 215.5], "zero_ulp": true }
+  },
+  "gates": {
+    "gate1_lean4_theorems": 2653,
+    "gate1_sorry": 0,
+    "gate1_custom_axioms": 0,
+    "gate2_sass_kernels_audited": 19,
+    "gate2_stack_spills": 0,
+    "gate2_call_rel_noinc": 0,
+    "gate2_odd_ur_ldgsts": 0,
+    "gate2_plain_qmma": 0,
+    "gate2_memcheck_padding_65536_errors": 0,
+    "gate3_zero_ulp_all_modes": true
+  }
+}
