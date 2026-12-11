@@ -220,7 +220,23 @@ impl Q4SlotCacheManager {
             return Ok((slot, 0, None));
         }
 
-        // Track 3 (Tessera #2007): purge any checkpoints bound to the evicted/reused slot immediately.
+        // Issue #728 (Pop-Before-Park): Step 1 — pop any matching incoming parked snapshot BEFORE
+        // parking the evicted slot so alternating conversations A <-> B with `max(A, B) <= budget
+        // < A + B` never evict each other (zero-copy `swap_remove`, 0 B clone).
+        let incoming_parked = if self.park_pool.budget_bytes() > 0 {
+            self.park_pool.take_longest_prefix_respelled_matching(
+                &self.model_key,
+                &self.quant_mode,
+                Some(cur_loops),
+                prompt,
+                dec,
+            )
+        } else {
+            None
+        };
+
+        // Step 2 — Evicted GPU capture & park (Track 3 `Tessera #2007`: purge checkpoints bound to
+        // the evicted/reused slot immediately).
         if let Some(ev) = evicted {
             self.gdn_store.purge_slot(ev.slot_id);
             if ev.should_park
@@ -250,27 +266,17 @@ impl Q4SlotCacheManager {
             self.gdn_store.purge_slot(slot);
         }
 
-        // Track 1: Try restoring a previously parked long-context prefix from Host-RAM PromptParkPool
-        // via zero-copy borrow (`#701`), avoiding a `200+ MiB` host-to-host snapshot clone per hit.
-        if self.park_pool.budget_bytes() > 0 {
-            if let Some((entry, eff_park)) = self.park_pool.restore_longest_prefix_respelled_ref(
-                &self.model_key,
-                &self.quant_mode,
-                prompt,
-                dec,
-            ) {
-                if entry.key.loop_passes == cur_loops {
-                    match gpu.restore_slot_snapshot(slot, &entry.snapshot, self.gdn_mode) {
-                        Ok(restored_pos) if restored_pos == entry.tokens.len() => {
-                            self.park_restores += 1;
-                            if eff_park.is_some() {
-                                self.respell_hits += 1;
-                            }
-                            return Ok((slot, restored_pos, eff_park));
-                        }
-                        _ => {}
+        // Step 3 — Synchronous H2D restore of the popped incoming snapshot (drops cleanly after H2D).
+        if let Some((entry, eff_park)) = incoming_parked {
+            match gpu.restore_slot_snapshot(slot, &entry.snapshot, self.gdn_mode) {
+                Ok(restored_pos) if restored_pos == entry.tokens.len() => {
+                    self.park_restores += 1;
+                    if eff_park.is_some() {
+                        self.respell_hits += 1;
                     }
+                    return Ok((slot, restored_pos, eff_park));
                 }
+                _ => {}
             }
         }
 
