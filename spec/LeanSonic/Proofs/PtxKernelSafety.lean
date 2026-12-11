@@ -153,7 +153,7 @@ theorem stage_byte_intervals_disjoint
 theorem circular_pipeline_read_write_disjoint
     (iter offset numStages : Nat)
     (hOffPos : 1 ≤ offset) (hOffLt : offset < numStages) :
-    iter % numStages ≠ (iter + offset) % numStages := by
+    iter % numStages ≠ (iter + offset) % numStages := by -- allow-unguarded: 0 < numStages implied by 1 <= offset < numStages
   intro hEq
   have hMod : (iter + offset) % numStages = (iter % numStages + offset) % numStages := by
     rw [Nat.add_mod, Nat.mod_eq_of_lt hOffLt]

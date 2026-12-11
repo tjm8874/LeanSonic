@@ -321,7 +321,7 @@ theorem disk_cache_admit_preserves_budget
 
 theorem disk_cache_gc_preserves_budget
     (used freed budget : Nat) (hUsed : used ≤ budget) :
-    used - freed ≤ budget := by
+    used - freed ≤ budget := by -- allow-unguarded: intentional Nat saturating subtraction
   omega
 
 /-- Restored prefix token count after segment checksum verification:
@@ -450,7 +450,7 @@ theorem streaming_evict_non_reentrant :
     `(totalCells - freed)` and freed cells `freed` equals `totalCells` identically. -/
 theorem streaming_evict_cell_conservation (totalCells freed chunk : Nat)
     (hStep : freed + chunk ≤ totalCells) :
-    (totalCells - freed) + freed = totalCells ∧
+    (totalCells - freed) + freed = totalCells ∧ -- allow-unguarded: freed <= freed + chunk <= totalCells (hStep)
     (totalCells - (freed + chunk)) + (freed + chunk) = totalCells := by
   omega
 
@@ -682,12 +682,12 @@ theorem hidraft_far_page_bounds_disjoint_and_causal_696
     (blk off localLo coldLen hi nBlocks : Nat)
     (hBlk : blk < Nat.min localLo coldLen / 4)
     (hOff : off < 4)
-    (hWin : localLo ≤ hi - 7)
+    (hWin : localLo ≤ hi - 7) -- allow-unguarded: intentional Nat saturating window bound
     (hCap : nBlocks ≤ 512) :
     let t := blk * 4 + off
     t < coldLen ∧
     t < localLo ∧
-    t < hi - 7 ∧
+    t < hi - 7 ∧ -- allow-unguarded: intentional Nat saturating window bound
     5 * 2 * (nBlocks * 4) * 256 * 2 ≤ 10485760 := by
   dsimp only
   have hMinL : Nat.min localLo coldLen ≤ localLo := Nat.min_le_left _ _

@@ -245,7 +245,7 @@ def residualMass : List Nat → List Nat → List Nat
 
 /-- Pointwise acceptance + residual identity: `min(p_v, q_v) + max(0, p_v - q_v) = p_v`. -/
 theorem leviathan_pointwise_identity (pv qv : Nat) :
-    Nat.min pv qv + (pv - Nat.min pv qv) = pv := by
+    Nat.min pv qv + (pv - Nat.min pv qv) = pv := by -- allow-unguarded: Nat.min_le_left pv qv
   have h : Nat.min pv qv ≤ pv := Nat.min_le_left pv qv
   omega
 
@@ -285,7 +285,7 @@ theorem leviathan_reject_mass_eq_residual_mass (p q : List Nat)
     `min(pv, qv) * Z + Z * max(0, pv - qv) = pv * Z`.
     Dividing by `Z > 0` yields `P(emit = v) = min(p(v), q(v)) + Z * (max(0, p(v) - q(v)) / Z) = p(v)`. -/
 theorem leviathan_marginal_eq_target (pv qv Z : Nat) :
-    Nat.min pv qv * Z + Z * (pv - Nat.min pv qv) = pv * Z := by
+    Nat.min pv qv * Z + Z * (pv - Nat.min pv qv) = pv * Z := by -- allow-unguarded: Nat.min_le_left pv qv
   have hpt := leviathan_pointwise_identity pv qv
   calc
     Nat.min pv qv * Z + Z * (pv - Nat.min pv qv)
@@ -338,7 +338,7 @@ We prove:
 
 /-- Outside the drafter's Top-16 shortlist (`q_v = 0`), residual mass equals target mass `p_v`. -/
 theorem shortlist_outside_residual_eq_target (pv : Nat) :
-    pv - Nat.min pv 0 = pv ∧ Nat.min pv 0 = 0 := by
+    pv - Nat.min pv 0 = pv ∧ Nat.min pv 0 = 0 := by -- allow-unguarded: Nat.min_le_left pv 0
   constructor <;> simp
 
 /-- `residualMass` over a list of zeros equals the target list itself. -/

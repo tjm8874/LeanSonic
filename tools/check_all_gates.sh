@@ -26,6 +26,7 @@ fi
 
 echo "==> [Gate 1] Lean 4 Formal Proofs, Codegen Sync, Locks & Independent Kernels"
 python3 ci/check_lean_axioms.py --self-test
+python3 ci/check_lean_spec_faithfulness.py spec
 if command -v lake >/dev/null 2>&1; then
   (cd spec && lake build && lake exe leansonic-gen ..)
   git diff --exit-code \
