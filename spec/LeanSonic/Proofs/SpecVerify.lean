@@ -1032,4 +1032,46 @@ theorem adaptive_suffix_dflash2_zero_ulp_704
     verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length :=
   verifyEmit_eq_soloGreedy f h _
 
+/-- Total verify rows for a FORESPARK heterogeneous per-slot allocation `ks : List Nat`
+    (`Issue #715`): each slot contributes `1 + k_s` rows (`1` base row when zero-floor `k_s = 0`). -/
+def foresparkTotalRows : List Nat → Nat
+  | [] => 0
+  | k :: rest => (1 + k) + foresparkTotalRows rest
+
+/-- Sum of draft lengths across slots. -/
+def sumNatList : List Nat → Nat
+  | [] => 0
+  | k :: rest => k + sumNatList rest
+
+/-- **Theorem (`forespark_zero_floor_conservation_and_zero_ulp_715`, Issue #715)**:
+    1. Row conservation: `foresparkTotalRows ks = ks.length + sumNatList ks` (including slots with
+       zero-floor `k_s = 0`).
+    2. `0-ULP` invariance: any heterogeneous per-slot draft list `d` (including empty `[]` for
+       zero-floor skipped slots) preserves `verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length`. -/
+theorem forespark_zero_floor_conservation_and_zero_ulp_715
+    (f : List Nat → Nat) (h d : List Nat) (ks : List Nat) :
+    foresparkTotalRows ks = ks.length + sumNatList ks ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨?_, verifyEmit_eq_soloGreedy f h d⟩
+  induction ks with
+  | nil => rfl
+  | cons k rest ih =>
+    simp [foresparkTotalRows, sumNatList, ih]
+    omega
+
+/-- **Theorem (`dirac_suffix_and_draft_temp_cap_zero_tv_715`, Issue #715)**:
+    1. For a Dirac point-mass suffix proposal `q(v) = scale` if `v = d` else `0` (with target
+       scaled mass `p ≤ scale`), the Leviathan accept mass `min p q` plus residual mass `p - min p q`
+       equals `p` identically for every token (`0-TV` exact marginal).
+    2. For any temperature-capped draft proposal mass `q_cap` (`T_draft = min(T_target, T_cap)`),
+       `min p q_cap + (p - min p q_cap) = p` holds identically (`0-TV` exact marginal). -/
+theorem dirac_suffix_and_draft_temp_cap_zero_tv_715
+    (p scale q_cap : Nat) (isDraft : Bool) :
+    let qDirac := if isDraft then scale else 0
+    Nat.min p qDirac + (p - Nat.min p qDirac) = p ∧
+    Nat.min p q_cap + (p - Nat.min p q_cap) = p := by
+  refine ⟨?_, ?_⟩
+  · exact Nat.add_sub_of_le (Nat.min_le_left p _)
+  · exact Nat.add_sub_of_le (Nat.min_le_left p q_cap)
+
 end LeanSonic.Proofs

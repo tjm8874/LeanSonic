@@ -125,6 +125,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `ThinkTagStreamParser` for symmetric `` `code`</think>`answer` `` boundaries, and clamping
     BPE-respelled `max_new` to `max_ctx - eff.len()` to preserve prefix cache hits; zero external
     code copied.
+  - FORESPARK zero-floor bucket-aware joint per-slot draft allocation, `0-TV` High-`M` Dirac
+    Suffix scaling (`64..160`), and `0-TV` EMA confidence-gated `draft_temp_cap`
+    (`ashhart/TensorFold#7468/#7467` Apache-2.0, `kindlingai/tessera#2848/#2850` MIT —
+    Issue `#715`): clean-room Rust & Lean 4 implementation in `spec_curvek.rs`,
+    `qwen38_suffix_drafter.rs`, `spec_sampling.rs`, and `SpecVerify.lean`; zero external code copied.
     preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
     code copied.
   - Multi-slot `--kv nvfp4` QSA parallel KV resolve & Blackwell PDL (`griddepcontrol`) decode/verify
