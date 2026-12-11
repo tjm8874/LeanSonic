@@ -1619,8 +1619,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_calibrate_nvfp
     const int lane = tid & 31;
     const int tile16 = static_cast<int>(blockIdx.x);
 
-    if (fault_mode == 1 && tile16 == 0 && tid == 0) {
-        out_row_scale[kQ4Vocab + 16384] = 1.0f;
+    if (fault_mode == 1 && tile16 == 0) {
+        if (tid == 0) out_row_scale[kQ4Vocab + 16384] = 1.0f;
         return;
     }
     if (tile16 >= kQ4ChVTiles16) return;
@@ -1782,8 +1782,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_prep_act_nvfp4
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    if (fault_mode == 2 && m == 0 && tid == 0) {
-        out_x_gs[M + 16384] = 1.0f;
+    if (fault_mode == 2 && m == 0) {
+        if (tid == 0) out_x_gs[M + 16384] = 1.0f;
         return;
     }
 
@@ -1961,8 +1961,8 @@ extern "C" __global__ void __launch_bounds__(256, 5) q4_cert_head_proxy_scan_mxf
     const int tile16 = blk_x * 8 + warp_id;
     constexpr int x_row_u128 = kQ4ChN64 * 4;
 
-    if (fault_mode == 3 && blockIdx.x == 0 && tid == 0) {
-        out_hat_d[16ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
+    if (fault_mode == 3 && blockIdx.x == 0) {
+        if (tid == 0) out_hat_d[16ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
         return;
     }
 
@@ -2146,8 +2146,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_proxy_scan_mxf
     const int tile16 = blk_x * 8 + warp_id;
     constexpr int x_row_u128 = kQ4ChN64 * 4;
 
-    if (fault_mode == 3 && blockIdx.x == 0 && tid == 0) {
-        out_hat_d[64ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
+    if (fault_mode == 3 && blockIdx.x == 0) {
+        if (tid == 0) out_hat_d[64ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
         return;
     }
 
@@ -2311,8 +2311,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_seed_cutoff(
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    if (fault_mode == 4 && m == 0 && tid == 0) {
-        out_tau[16384] = 0.0f;
+    if (fault_mode == 4 && m == 0) {
+        if (tid == 0) out_tau[16384] = 0.0f;
         return;
     }
 
@@ -2378,8 +2378,8 @@ extern "C" __global__ void __launch_bounds__(256, 6) q4_cert_head_prune_ballot(
     const int tid = threadIdx.x;
     const int lane = tid & 31;
 
-    if (fault_mode == 5 && blockIdx.x == 0 && m == 0 && tid == 0) {
-        suspect_count[16384] = 1;
+    if (fault_mode == 5 && blockIdx.x == 0 && m == 0) {
+        if (tid == 0) suspect_count[16384] = 1;
         return;
     }
 
@@ -2451,8 +2451,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_exact_verify(
     const int total_warps = static_cast<int>(gridDim.x) * 8;
     const int global_warp = static_cast<int>(blockIdx.x) * 8 + warp_id;
 
-    if (fault_mode == 6 && blockIdx.x == 0 && m == 0 && tid == 0) {
-        out_tokens[16384] = 0;
+    if (fault_mode == 6 && blockIdx.x == 0 && m == 0) {
+        if (tid == 0) out_tokens[16384] = 0;
         return;
     }
 

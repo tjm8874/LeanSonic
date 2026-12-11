@@ -1,0 +1,34 @@
+{
+  "issue": 769,
+  "date": "2026-12-11",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "track1_fixes": {
+    "qwen38_divergent_syncthreads_fixed": 6,
+    "fault_injection_uniform_returns_fixed": 13,
+    "audit_ptx_lean_mutations_killed": "7/7 (100%)",
+    "audit_ptx_lean_files_clean": 33
+  },
+  "track2_evaluation": [
+    {
+      "kernel": "q4_pf_hc_norm4_fused_inj",
+      "change": "6->3 barriers/token via 2-stream pair batching + separate sm_inj[2][4][8]",
+      "abba_16k_prefill_tok_s": { "baseline": 26649.1, "candidate": 26635.1, "delta_pct": -0.05, "wins": "2/5", "zero_ulp": true },
+      "abba_64k_prefill_tok_s": { "baseline": 25896.6, "candidate": 25926.7, "delta_pct": 0.12, "wins": "4/5", "zero_ulp": true },
+      "decision": "REVERT"
+    }
+  ],
+  "sanitizers": {
+    "qwen38_synccheck_errors": 0,
+    "qwen38_memcheck_errors": 0,
+    "inkling2_synccheck_errors": 0,
+    "inkling2_memcheck_errors": 0,
+    "qwen4_synccheck_errors": 0,
+    "qwen4_memcheck_errors": 0,
+    "gpu_racecheck_hazards": 0
+  },
+  "gates": {
+    "lean4_theorems": 2697,
+    "lean4_sorry": 0,
+    "lean4_custom_axioms": 0
+  }
+}
