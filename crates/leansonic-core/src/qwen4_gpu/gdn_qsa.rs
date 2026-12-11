@@ -7,6 +7,58 @@ use super::*;
 
 impl Qwen4GpuEngine {
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn pf_launch_moe_group_sort(
+        &self,
+        top8_ids: CUdeviceptr,
+        exp_offsets: CUdeviceptr,
+        exp_tok_idx: CUdeviceptr,
+        exp_slot_idx: CUdeviceptr,
+        scratch_part_cnt: CUdeviceptr,
+        b: usize,
+    ) -> Result<(), String> {
+        let mut ids = top8_ids;
+        let mut eo = exp_offsets;
+        let mut et = exp_tok_idx;
+        let mut es = exp_slot_idx;
+        let mut pairs = (b * Q4_TOP_K) as i32;
+        if b >= 512 && scratch_part_cnt != 0 {
+            let mut pc = scratch_part_cnt;
+            let mut nc = 64i32;
+            let mut ah: [*mut c_void; 3] = [
+                (&mut ids as *mut CUdeviceptr).cast(),
+                (&mut pc as *mut CUdeviceptr).cast(),
+                (&mut pairs as *mut i32).cast(),
+            ];
+            self.launch_pdl(self.fns.pf_moe_sort_hist, 64, 1, 256, &mut ah)?;
+            let mut ascan: [*mut c_void; 4] = [
+                (&mut pc as *mut CUdeviceptr).cast(),
+                (&mut eo as *mut CUdeviceptr).cast(),
+                (&mut pairs as *mut i32).cast(),
+                (&mut nc as *mut i32).cast(),
+            ];
+            self.launch_pdl(self.fns.pf_moe_sort_scan, 1, 1, 256, &mut ascan)?;
+            let mut asc: [*mut c_void; 6] = [
+                (&mut ids as *mut CUdeviceptr).cast(),
+                (&mut pc as *mut CUdeviceptr).cast(),
+                (&mut eo as *mut CUdeviceptr).cast(),
+                (&mut et as *mut CUdeviceptr).cast(),
+                (&mut es as *mut CUdeviceptr).cast(),
+                (&mut pairs as *mut i32).cast(),
+            ];
+            self.launch_pdl(self.fns.pf_moe_sort_scatter, 64, 1, 256, &mut asc)
+        } else {
+            let mut args: [*mut c_void; 5] = [
+                (&mut ids as *mut CUdeviceptr).cast(),
+                (&mut eo as *mut CUdeviceptr).cast(),
+                (&mut et as *mut CUdeviceptr).cast(),
+                (&mut es as *mut CUdeviceptr).cast(),
+                (&mut pairs as *mut i32).cast(),
+            ];
+            self.launch_pdl(self.fns.pf_moe_group_sort, 1, 1, 256, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn pf_launch_nvfp4_streamk(
         &self,
         w: &Q4Nvfp4Mat,
@@ -62,7 +114,7 @@ impl Qwen4GpuEngine {
             self.fns.pf_nvfp4_streamk_gemm,
             gx,
             1,
-            512,
+            256,
             55_296,
             &mut args,
         )
@@ -990,9 +1042,9 @@ impl Qwen4GpuEngine {
                     if use_wy_fp8 {
                         self.launch_pdl(
                             self.fns.pf_gdn_wy_scan_128cta_chunk64_fp8,
-                            128,
+                            96,
                             1,
-                            128,
+                            192,
                             &mut a_scan,
                         )?;
                     } else {
@@ -1463,7 +1515,7 @@ impl Qwen4GpuEngine {
                 ];
                 self.launch_pdl(
                     self.fns.pf_qsa_norm_rope_kv_write,
-                    18,
+                    1,
                     b as u32,
                     256,
                     &mut args,

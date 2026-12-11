@@ -353,6 +353,165 @@ extern "C" __global__ void q4_pf_moe_group_sort(
     q4_pdl_trigger();
 }
 
+// Issue #757 Lever 10A: 64-CTA Parallel PDL MoE Group-Sort (`hist` + `scan` + `scatter`).
+// Replaces 1-CTA `q4_pf_moe_group_sort` (`5.53 ms` at 16K / `22.1 ms` at 64K) with `64x` parallelism
+// using `64 KiB` of unused `pf_moe_mid` as `part_cnt[64][256]` (`0` global atomics in scatter, `100% 0-ULP`!).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_sort_hist(
+    const int* __restrict__ top8_ids,
+    int* __restrict__ part_cnt,            // [64, 256]
+    int total_pairs) {
+    q4_pdl_wait();
+    const int tid = static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.x);
+    const int n_ctas = static_cast<int>(gridDim.x);
+    __shared__ int s_cnt[256];
+    s_cnt[tid] = 0;
+    __syncthreads();
+    const int chunk = (total_pairs + n_ctas - 1) / n_ctas;
+    const int beg = b * chunk;
+    const int end = (beg + chunk < total_pairs) ? (beg + chunk) : total_pairs;
+    for (int i = beg + tid; i < end; i += 256) {
+        const int e = top8_ids[i];
+        if (e >= 0 && e < 256) atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+    part_cnt[b * 256 + tid] = s_cnt[tid];
+    q4_pdl_trigger();
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1) q4_pf_moe_sort_scan(
+    int* __restrict__ part_cnt,            // [n_ctas, 256] in: counts, out: per-CTA exclusive offsets
+    int* __restrict__ exp_offsets,         // [16384]
+    int total_pairs,
+    int n_ctas) {
+    q4_pdl_wait();
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ int s_warp_tot[8];
+
+    int val = 0;
+    for (int b = 0; b < n_ctas; ++b) {
+        const int c = part_cnt[b * 256 + tid];
+        part_cnt[b * 256 + tid] = val;
+        val += c;
+    }
+
+    auto excl_scan_256 = [&](int x, int& total_out) __attribute__((always_inline)) -> int {
+        int sc = x;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xFFFFFFFFu, sc, off);
+            if (lane >= off) sc += up;
+        }
+        if (lane == 31) s_warp_tot[warp] = sc;
+        __syncthreads();
+        if (warp == 0) {
+            int wt = (lane < 8) ? s_warp_tot[lane] : 0;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int up = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                if (lane >= off) wt += up;
+            }
+            if (lane < 8) s_warp_tot[lane] = wt;
+        }
+        __syncthreads();
+        const int wb = (warp > 0) ? s_warp_tot[warp - 1] : 0;
+        total_out = wb + sc;
+        return total_out - x;
+    };
+
+    int tot0 = 0;
+    const int excl = excl_scan_256(val, tot0);
+    exp_offsets[tid] = excl;
+    if (tid == 255) exp_offsets[256] = tot0;
+
+    __syncthreads();
+    const int nt = (val + 63) >> 6;
+    int tot64 = 0;
+    const int texcl = excl_scan_256(nt, tot64);
+    if (tid == 255) exp_offsets[257] = tot64;
+    for (int mt = 0; mt < nt; ++mt) {
+        exp_offsets[258 + texcl + mt] = (tid << 16) | mt;
+    }
+
+    if (total_pairs <= 163840) {
+        __syncthreads();
+        const int nt128 = (val + 127) >> 7;
+        int tot128 = 0;
+        const int uexcl = excl_scan_256(nt128, tot128);
+        if (tid == 255) {
+            exp_offsets[4096] = tot128;
+            if (total_pairs <= 32768) exp_offsets[1282] = tot128;
+        }
+        for (int u = 0; u < nt128; ++u) {
+            const int pk = (tid << 16) | (u * 2);
+            exp_offsets[4097 + uexcl + u] = pk;
+            if (total_pairs <= 32768) exp_offsets[1283 + uexcl + u] = pk;
+        }
+    }
+
+    if (total_pairs > 2048 && total_pairs <= 163840) {
+        __syncthreads();
+        const int nt256 = (val + 255) >> 8;
+        int tot256 = 0;
+        const int u256_excl = excl_scan_256(nt256, tot256);
+        if (tid == 255) exp_offsets[6144] = tot256;
+        for (int u = 0; u < nt256; ++u) {
+            exp_offsets[6145 + u256_excl + u] = (tid << 16) | (u * 2);
+        }
+
+        __syncthreads();
+        const int nt512 = (val + 511) >> 9;
+        int tot512 = 0;
+        const int u512_excl = excl_scan_256(nt512, tot512);
+        if (tid == 255) exp_offsets[8192] = tot512;
+        for (int u = 0; u < nt512; ++u) {
+            exp_offsets[8193 + u512_excl + u] = (tid << 16) | (u * 8);
+        }
+    }
+
+    if (total_pairs <= 2048) {
+        __syncthreads();
+        const int nt8 = (val + 7) >> 3;
+        int tot8 = 0;
+        const int u8_excl = excl_scan_256(nt8, tot8);
+        if (tid == 255) exp_offsets[2307] = tot8;
+        for (int u = 0; u < nt8; ++u) {
+            exp_offsets[2308 + u8_excl + u] = (tid << 16) | u;
+        }
+    }
+    q4_pdl_trigger();
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_sort_scatter(
+    const int* __restrict__ top8_ids,
+    const int* __restrict__ part_cnt,      // [64, 256] per-CTA exclusive offsets
+    const int* __restrict__ exp_offsets,   // [256]
+    int* __restrict__ exp_tok_idx,
+    int* __restrict__ exp_slot_idx,
+    int total_pairs) {
+    q4_pdl_wait();
+    const int tid = static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.x);
+    const int n_ctas = static_cast<int>(gridDim.x);
+    __shared__ int s_off[256];
+    s_off[tid] = exp_offsets[tid] + part_cnt[b * 256 + tid];
+    __syncthreads();
+    const int chunk = (total_pairs + n_ctas - 1) / n_ctas;
+    const int beg = b * chunk;
+    const int end = (beg + chunk < total_pairs) ? (beg + chunk) : total_pairs;
+    for (int i = beg + tid; i < end; i += 256) {
+        const int e = top8_ids[i];
+        if (e >= 0 && e < 256) {
+            const int pos = atomicAdd(&s_off[e], 1);
+            exp_tok_idx[pos] = i >> 3;
+            exp_slot_idx[pos] = i & 7;
+        }
+    }
+    q4_pdl_trigger();
+}
+
 // P12.0b. Per-row Block-128 FP8 E4M3 Activation Quantizer (`[M, cols] -> x_fp8 [M, cols], x_sc [M, cols/128]`).
 // Grid: `(cols / 128, M)`, Block: `32` (1 warp per 128-float block).
 extern "C" __global__ void q4_pf_quant_act_fp8_blk128(

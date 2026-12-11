@@ -116,7 +116,7 @@ impl Qwen4GpuEngine {
         } else {
             self.fns.pf_w8a8_streamk_gemm
         };
-        self.launch_pdl_dyn(fn_h, gx, 1, 512, 67_584, &mut args)
+        self.launch_pdl_dyn(fn_h, gx, 1, 256, 67_584, &mut args)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1126,7 +1126,11 @@ impl Qwen4GpuEngine {
                             (&mut fv as *mut i32).cast(),
                         ];
                         this.launch_pdl(
-                            this.fns.pf_hc_up_mix4_w8a8,
+                            if is_fp8_hc {
+                                this.fns.pf_hc_up_mix4_fp8
+                            } else {
+                                this.fns.pf_hc_up_mix4_w8a8
+                            },
                             (Q4_D / 128) as u32,
                             (b as u32).div_ceil(64),
                             256,
@@ -1323,7 +1327,11 @@ impl Qwen4GpuEngine {
                             (&mut fv as *mut i32).cast(),
                         ];
                         this.launch_pdl(
-                            this.fns.pf_hc_up_mix4_w8a8,
+                            if mu_fmt == 3 && use_low_q4 {
+                                this.fns.pf_hc_up_mix4_fp8
+                            } else {
+                                this.fns.pf_hc_up_mix4_w8a8
+                            },
                             (Q4_D / 128) as u32,
                             (b as u32).div_ceil(64),
                             256,
@@ -2106,11 +2114,12 @@ impl Qwen4GpuEngine {
                         (&mut mv as *mut i32).cast(),
                         (&mut qf as *mut i32).cast(),
                     ];
-                    self.launch_pdl(
+                    self.launch_pdl_dyn(
                         self.fns.pf_shared_gate_up_swiglu_w8a8,
                         4,
-                        (b as u32).div_ceil(32),
+                        (b as u32).div_ceil(64),
                         256,
+                        51_712,
                         &mut args,
                     )?;
                     self.pf_launch_w8a8_streamk(
@@ -2183,11 +2192,12 @@ impl Qwen4GpuEngine {
                                 (&mut mv as *mut i32).cast(),
                                 (&mut qf as *mut i32).cast(),
                             ];
-                            self.launch_pdl(
+                            self.launch_pdl_dyn(
                                 self.fns.pf_shared_gate_up_swiglu_w8a8,
                                 4,
-                                (b as u32).div_ceil(32),
+                                (b as u32).div_ceil(64),
                                 256,
+                                51_712,
                                 &mut args,
                             )?;
                             if let Some(pf_ref) = self.pf_scratch.as_ref() {
@@ -2450,21 +2460,14 @@ impl Qwen4GpuEngine {
                         down_sc,
                         down_sc2,
                     } => {
-                        {
-                            let mut ids = pf_top8_ids;
-                            let mut eo = pf_exp_offsets;
-                            let mut et = pf_exp_tok_idx;
-                            let mut es = pf_exp_slot_idx;
-                            let mut pairs = (b * Q4_TOP_K) as i32;
-                            let mut args: [*mut c_void; 5] = [
-                                (&mut ids as *mut CUdeviceptr).cast(),
-                                (&mut eo as *mut CUdeviceptr).cast(),
-                                (&mut et as *mut CUdeviceptr).cast(),
-                                (&mut es as *mut CUdeviceptr).cast(),
-                                (&mut pairs as *mut i32).cast(),
-                            ];
-                            self.launch_pdl(self.fns.pf_moe_group_sort, 1, 1, 256, &mut args)?;
-                        }
+                        self.pf_launch_moe_group_sort(
+                            pf_top8_ids,
+                            pf_exp_offsets,
+                            pf_exp_tok_idx,
+                            pf_exp_slot_idx,
+                            pf_moe_mid,
+                            b,
+                        )?;
                         if self.use_mxf4_moe_prefill {
                             // Persistent Expert-Major `BM_tok = 64` `cp.async.cg` Grouped MoE (`#530` Pillar 2):
                             let up_1t = self.use_w4a4_1term_prefill

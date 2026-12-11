@@ -157,6 +157,9 @@ struct Q4Kernels {
     pf_moe_router_top8: CUfunction,
     pf_shared_swiglu: CUfunction,
     pf_moe_group_sort: CUfunction,
+    pf_moe_sort_hist: CUfunction,
+    pf_moe_sort_scan: CUfunction,
+    pf_moe_sort_scatter: CUfunction,
     _pf_moe_reduce8_shared: CUfunction,
     pf_moe_fp8_up_grouped: CUfunction,
     pf_moe_fp8_down_grouped: CUfunction,
@@ -284,6 +287,7 @@ struct Q4Kernels {
     pf_hc_norm4_fused_inj: CUfunction,
     pf_hc_low_reduce4_quant: CUfunction,
     pf_hc_up_mix4_w8a8: CUfunction,
+    pf_hc_up_mix4_fp8: CUfunction,
     pf_quant_nvfp4_1term: CUfunction,
     pf_moe_nvfp4_up_w4a4_bm64: CUfunction,
     pf_moe_nvfp4_down_w4a4_bm64: CUfunction,
@@ -382,6 +386,9 @@ impl Q4Kernels {
             pf_moe_router_top8: load("q4_pf_moe_router_top8")?,
             pf_shared_swiglu: load("q4_pf_shared_swiglu")?,
             pf_moe_group_sort: load("q4_pf_moe_group_sort")?,
+            pf_moe_sort_hist: load("q4_pf_moe_sort_hist")?,
+            pf_moe_sort_scan: load("q4_pf_moe_sort_scan")?,
+            pf_moe_sort_scatter: load("q4_pf_moe_sort_scatter")?,
             _pf_moe_reduce8_shared: load("q4_pf_moe_reduce8_shared")?,
             pf_moe_fp8_up_grouped: load("q4_pf_moe_fp8_up_grouped")?,
             pf_moe_fp8_down_grouped: load("q4_pf_moe_fp8_down_grouped")?,
@@ -531,13 +538,26 @@ impl Q4Kernels {
                 f
             },
             pf_swiglu_quant_nvfp4_512: load("q4_pf_swiglu_quant_nvfp4_512")?,
-            pf_shared_gate_up_swiglu_w8a8: load("q4_pf_shared_gate_up_swiglu_w8a8")?,
+            pf_shared_gate_up_swiglu_w8a8: {
+                let f = load("q4_pf_shared_gate_up_swiglu_w8a8")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 51_712);
+                }
+                f
+            },
             pf_bf16_inproj_ab_tc: load("q4_pf_bf16_inproj_ab_tc")?,
             pf_moe_router_top8_shgate: load("q4_pf_moe_router_top8_shgate")?,
             pf_hc_norm4_fused_inj: load("q4_pf_hc_norm4_fused_inj")?,
             pf_hc_low_reduce4_quant: load("q4_pf_hc_low_reduce4_quant")?,
             pf_hc_up_mix4_w8a8: {
                 let f = load("q4_pf_hc_up_mix4_w8a8")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            pf_hc_up_mix4_fp8: {
+                let f = load("q4_pf_hc_up_mix4_fp8")?;
                 unsafe {
                     let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
                 }
