@@ -1107,4 +1107,81 @@ theorem qwen4_serve_hardening_714
   · split <;> omega
   · split <;> omega
 
+/-! ## 22. Thinking-Phase Reasoning Delta & Keepalive SSE Non-Interference (#747) -/
+
+/-- Extended OpenAI-compatible SSE stream event (`Issue #747`, `TensorFold#7533` audit):
+    wraps core `Axioms.SseFrameKind` with `reasoningDelta` (`delta.reasoning_content`) and
+    transport-level `keepaliveComment` (`: keepalive\n\n`) without modifying `Axioms.lean`. -/
+inductive ExtendedSseFrame where
+  | base (f : SseFrameKind)
+  | reasoningDelta
+  | keepaliveComment
+  deriving DecidableEq, Repr
+
+/-- Extended SSE state transition: both `reasoningDelta` and `keepaliveComment` are valid
+    strictly in `.streamingDeltas` and preserve `.streamingDeltas`, leaving all terminal
+    transitions (`FinishChunk → UsageChunk* → DoneSentinel`) identical to `stepSseAutomaton`. -/
+def stepExtendedSse (st : SseAutomatonState) : ExtendedSseFrame → Option SseAutomatonState
+  | .base f => stepSseAutomaton st f
+  | .reasoningDelta =>
+      match st with
+      | .streamingDeltas => some .streamingDeltas
+      | _ => none
+  | .keepaliveComment =>
+      match st with
+      | .streamingDeltas => some .streamingDeltas
+      | _ => none
+
+def runExtendedSseFrom (st : SseAutomatonState) : List ExtendedSseFrame → Option SseAutomatonState
+  | [] => some st
+  | f :: rest =>
+      match stepExtendedSse st f with
+      | some st' => runExtendedSseFrom st' rest
+      | none => none
+
+theorem runExtendedSseFrom_replicate_reasoning (r : Nat) (tail : List ExtendedSseFrame) :
+    runExtendedSseFrom .streamingDeltas (List.replicate r .reasoningDelta ++ tail) =
+      runExtendedSseFrom .streamingDeltas tail := by
+  induction r with
+  | zero => rfl
+  | succ k ih => simpa [List.replicate, runExtendedSseFrom, stepExtendedSse] using ih
+
+theorem runExtendedSseFrom_replicate_keepalive (k : Nat) (tail : List ExtendedSseFrame) :
+    runExtendedSseFrom .streamingDeltas (List.replicate k .keepaliveComment ++ tail) =
+      runExtendedSseFrom .streamingDeltas tail := by
+  induction k with
+  | zero => rfl
+  | succ m ih => simpa [List.replicate, runExtendedSseFrom, stepExtendedSse] using ih
+
+theorem runExtendedSseFrom_replicate_visible (v : Nat) (tail : List ExtendedSseFrame) :
+    runExtendedSseFrom .streamingDeltas (List.replicate v (.base .contentDelta) ++ tail) =
+      runExtendedSseFrom .streamingDeltas tail := by
+  induction v with
+  | zero => rfl
+  | succ m ih => simpa [List.replicate, runExtendedSseFrom, stepExtendedSse, stepSseAutomaton] using ih
+
+/-- **Theorem (`sse_reasoning_and_keepalive_preserves_termination_747`, Issue #747)**:
+    1. Emitting any number `k` of `: keepalive` heartbeats and `r` `delta.reasoning_content`
+       frames during the thinking phase prior to `v` visible `delta.content` frames preserves
+       exact OpenAI SSE termination (`.init → .streamingDeltas → .awaitingDone → .terminated`).
+    2. Both `keepaliveComment` and `reasoningDelta` are strictly rejected after `[DONE]`
+       (`.terminated`). -/
+theorem sse_reasoning_and_keepalive_preserves_termination_747
+    (k r v : Nat) (reason : FinishReason) :
+    runExtendedSseFrom .init
+      ([.base .roleHeader] ++
+        List.replicate k .keepaliveComment ++
+        List.replicate r .reasoningDelta ++
+        List.replicate v (.base .contentDelta) ++
+        [.base (.finishChunk reason), .base .doneSentinel]) = some .terminated ∧
+    stepExtendedSse .terminated .keepaliveComment = none ∧
+    stepExtendedSse .terminated .reasoningDelta = none := by
+  refine ⟨?_, rfl, rfl⟩
+  simp only [List.cons_append, List.nil_append, List.append_assoc,
+    runExtendedSseFrom, stepExtendedSse, stepSseAutomaton]
+  rw [runExtendedSseFrom_replicate_keepalive,
+      runExtendedSseFrom_replicate_reasoning,
+      runExtendedSseFrom_replicate_visible]
+  rfl
+
 end LeanSonic.Proofs

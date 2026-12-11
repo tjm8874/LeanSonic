@@ -86,10 +86,23 @@ pub enum SseAutomatonState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SseFrameKind {
     RoleHeader,
+    /// Thinking/reasoning delta chunk (`delta.reasoning_content`, Issue `#747`).
+    ReasoningDelta,
     ContentDelta,
     FinishChunk(FinishReason),
     UsageChunk,
     DoneSentinel,
+}
+
+/// Structured streaming event emitted by `ServingBackend::generate_stream_cancellable` (`#747`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDelta<'a> {
+    /// Visible assistant output (`delta.content` on chat, `text` on completions).
+    Visible(&'a str),
+    /// Thinking-channel output (`delta.reasoning_content` on chat, `: keepalive` on completions).
+    Reasoning(&'a str),
+    /// Transport-level SSE comment heartbeat (`: keepalive\n\n`) during long prefill / stalls.
+    Keepalive,
 }
 
 #[derive(Debug, Clone)]
@@ -115,9 +128,10 @@ impl SseProtocolGuard {
             (SseAutomatonState::Init, SseFrameKind::RoleHeader) => {
                 SseAutomatonState::StreamingDeltas
             }
-            (SseAutomatonState::StreamingDeltas, SseFrameKind::ContentDelta) => {
-                SseAutomatonState::StreamingDeltas
-            }
+            (
+                SseAutomatonState::StreamingDeltas,
+                SseFrameKind::ContentDelta | SseFrameKind::ReasoningDelta,
+            ) => SseAutomatonState::StreamingDeltas,
             (SseAutomatonState::StreamingDeltas, SseFrameKind::FinishChunk(_)) => {
                 SseAutomatonState::AwaitingDone
             }
@@ -131,6 +145,16 @@ impl SseProtocolGuard {
         };
         self.state = next;
         Ok(next)
+    }
+
+    /// Validates that an SSE comment keepalive (`: keepalive\n\n`) is only emitted while in
+    /// `StreamingDeltas` (never before headers or after `[DONE]`), leaving state unchanged (`#747`).
+    pub fn validate_keepalive(&self) -> Result<(), &'static str> {
+        if self.state == SseAutomatonState::StreamingDeltas {
+            Ok(())
+        } else {
+            Err("illegal OpenAI SSE keepalive outside StreamingDeltas")
+        }
     }
 
     pub fn is_terminated(&self) -> bool {
@@ -585,6 +609,21 @@ pub trait ServingBackend: Send + Sync {
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<GenerationOutput, String> {
         self.generate(req, slot_id, on_delta)
+    }
+    /// Channel-aware cancellable streaming entry point (`Issue #747`, `TensorFold#7533` audit):
+    /// delivers `StreamDelta::Reasoning`, `StreamDelta::Visible`, and `StreamDelta::Keepalive`
+    /// events so thinking-phase clients never stall at 0 bytes and client disconnects cancel
+    /// GPU decoding immediately even before the first visible token arrives.
+    fn generate_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
+        slot_id: usize,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_cancellable(req, slot_id, cancel, &mut |piece| {
+            on_event(StreamDelta::Visible(piece));
+        })
     }
 }
 

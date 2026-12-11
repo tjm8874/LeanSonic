@@ -11,10 +11,10 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use leansonic_core::qwen4_gpu::Qwen4GpuEngine;
 use leansonic_core::qwen_bpe::{
@@ -25,7 +25,8 @@ use leansonic_core::serving::{
     can_fold_short_within_budget, next_prefill_slice_len, short_fold_round_budget,
     should_fold_short_prompt, should_prioritize_long_prefill, FinishReason, GenerationOutput,
     GenerationRequest, OpenAiUsage, PrefillYieldConfig, PrefillYieldStats, ReasoningBudgetGuard,
-    ServingBackend, DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
+    ServingBackend, StreamDelta, DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS,
+    SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 use leansonic_core::sticky_slot::{
     prompt_park_exceeds_total_budget, resolve_prompt_park_budget_bytes, GdnPromptEndStore,
@@ -34,8 +35,7 @@ use leansonic_core::sticky_slot::{
 
 use crate::multiseq::f32_slice_sha256;
 use crate::{
-    is_qwen_thinking_disabled_effort, request_chat_turns, write_utf8_prefix, ActiveChannel,
-    QwenChannelDecoder,
+    is_qwen_thinking_disabled_effort, request_chat_turns, write_utf8_prefix, QwenChannelDecoder,
 };
 
 enum Q4Event {
@@ -919,9 +919,23 @@ impl ServingBackend for Qwen4BatchServingBackend {
     fn generate_cancellable(
         &self,
         req: &GenerationRequest,
-        _slot_id: usize,
+        slot_id: usize,
         cancel: Arc<AtomicBool>,
         on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_stream_cancellable(req, slot_id, cancel, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                on_delta(s);
+            }
+        })
+    }
+
+    fn generate_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
+        _slot_id: usize,
+        cancel: Arc<AtomicBool>,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
         let effort = if req.thinking_disabled() {
@@ -963,20 +977,52 @@ impl ServingBackend for Qwen4BatchServingBackend {
 
         let mut dec = QwenChannelDecoder::new(!thinking_off);
         let mut vis_cursor = 0usize;
+        let mut think_cursor = 0usize;
         let mut generated = Vec::with_capacity(max_new);
         let mut hit_stop = false;
+        let keepalive_interval = Duration::from_secs(10);
 
-        while let Ok(ev) = ev_rx.recv() {
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
+            let ev = match ev_rx.recv_timeout(keepalive_interval) {
+                Ok(ev) => ev,
+                Err(RecvTimeoutError::Timeout) => {
+                    // Issue #747: Emit periodic SSE keepalive during long prefill / thinking stalls
+                    // so clients never time out at 0 bytes and disconnects cancel immediately.
+                    on_event(StreamDelta::Keepalive);
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             match ev {
                 Q4Event::Token(tok_id) => {
                     generated.push(tok_id);
-                    let ch = dec.push_token_with(tok_id, self.tok.is_special_token(tok_id), |id| {
-                        self.tok.decode_token_bytes(id)
-                    });
-                    if ch == ActiveChannel::VisibleText {
+                    let _ch =
+                        dec.push_token_with(tok_id, self.tok.is_special_token(tok_id), |id| {
+                            self.tok.decode_token_bytes(id)
+                        });
+                    if think_cursor < dec.reasoning_bytes.len() {
+                        let mut chunk_buf = Vec::new();
+                        if let Ok(consumed) =
+                            write_utf8_prefix(&mut chunk_buf, &dec.reasoning_bytes[think_cursor..])
+                        {
+                            if consumed > 0 {
+                                think_cursor += consumed;
+                                if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                                    on_event(StreamDelta::Reasoning(s));
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if vis_cursor < dec.text_bytes.len() {
                         let mut chunk_buf = Vec::new();
                         if let Ok(consumed) =
                             write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
@@ -984,7 +1030,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
                             if consumed > 0 {
                                 vis_cursor += consumed;
                                 if let Ok(s) = std::str::from_utf8(&chunk_buf) {
-                                    on_delta(s);
+                                    on_event(StreamDelta::Visible(s));
                                     if cancel.load(Ordering::Relaxed) {
                                         break;
                                     }
@@ -1001,9 +1047,15 @@ impl ServingBackend for Qwen4BatchServingBackend {
             }
         }
         dec.finish(hit_stop);
-        if vis_cursor < dec.text_bytes.len() {
-            let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
-            on_delta(&tail);
+        if !cancel.load(Ordering::Relaxed) {
+            if think_cursor < dec.reasoning_bytes.len() {
+                let tail = String::from_utf8_lossy(&dec.reasoning_bytes[think_cursor..]);
+                on_event(StreamDelta::Reasoning(&tail));
+            }
+            if vis_cursor < dec.text_bytes.len() {
+                let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
+                on_event(StreamDelta::Visible(&tail));
+            }
         }
         let finish_reason = if hit_stop {
             FinishReason::Stop

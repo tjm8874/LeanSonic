@@ -428,37 +428,83 @@ fn handle_http_connection(
                 let cancel_cb = std::sync::Arc::clone(&cancel);
                 let prompt_tokens_est = tokenize_prompt(&req.prompt).len();
                 let mut streamed_chunks = 0usize;
-                let gen_res = backend.generate_cancellable(&req, lease.slot_id, cancel, &mut |piece| {
-                    if write_failed || piece.is_empty() {
-                        return;
-                    }
-                    guard
-                        .transition(SseFrameKind::ContentDelta)
-                        .expect("valid SSE content delta transition");
-                    streamed_chunks += 1;
-                    let escaped = json_escape(piece);
-                    let cont_usage = if req.continuous_usage_stats {
-                        let tot = prompt_tokens_est + streamed_chunks;
-                        format!(
-                            ",\"usage\":{{\"prompt_tokens\":{prompt_tokens_est},\"completion_tokens\":{streamed_chunks},\"total_tokens\":{tot}}}"
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let chunk = if is_chat {
-                        format!(
-                            "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{escaped}\"}},\"finish_reason\":null}}]{cont_usage}}}\n\n"
-                        )
-                    } else {
-                        format!(
-                            "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"text\":\"{escaped}\",\"finish_reason\":null}}]{cont_usage}}}\n\n"
-                        )
-                    };
-                    if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
-                        write_failed = true;
-                        cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                });
+                let gen_res = backend.generate_stream_cancellable(
+                    &req,
+                    lease.slot_id,
+                    cancel,
+                    &mut |ev| {
+                        if write_failed {
+                            return;
+                        }
+                        let chunk = match ev {
+                            StreamDelta::Visible(piece) => {
+                                if piece.is_empty() {
+                                    return;
+                                }
+                                guard
+                                    .transition(SseFrameKind::ContentDelta)
+                                    .expect("valid SSE content delta transition");
+                                streamed_chunks += 1;
+                                let escaped = json_escape(piece);
+                                let cont_usage = if req.continuous_usage_stats {
+                                    let tot = prompt_tokens_est + streamed_chunks;
+                                    format!(
+                                        ",\"usage\":{{\"prompt_tokens\":{prompt_tokens_est},\"completion_tokens\":{streamed_chunks},\"total_tokens\":{tot}}}"
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                if is_chat {
+                                    format!(
+                                        "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{escaped}\"}},\"finish_reason\":null}}]{cont_usage}}}\n\n"
+                                    )
+                                } else {
+                                    format!(
+                                        "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"text\":\"{escaped}\",\"finish_reason\":null}}]{cont_usage}}}\n\n"
+                                    )
+                                }
+                            }
+                            StreamDelta::Reasoning(piece) => {
+                                if piece.is_empty() {
+                                    return;
+                                }
+                                if is_chat {
+                                    guard
+                                        .transition(SseFrameKind::ReasoningDelta)
+                                        .expect("valid SSE reasoning delta transition");
+                                    streamed_chunks += 1;
+                                    let escaped = json_escape(piece);
+                                    let cont_usage = if req.continuous_usage_stats {
+                                        let tot = prompt_tokens_est + streamed_chunks;
+                                        format!(
+                                            ",\"usage\":{{\"prompt_tokens\":{prompt_tokens_est},\"completion_tokens\":{streamed_chunks},\"total_tokens\":{tot}}}"
+                                        )
+                                    } else {
+                                        String::new()
+                                    };
+                                    format!(
+                                        "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{escaped}\"}},\"finish_reason\":null}}]{cont_usage}}}\n\n"
+                                    )
+                                } else {
+                                    guard
+                                        .validate_keepalive()
+                                        .expect("valid SSE keepalive state");
+                                    ": keepalive\n\n".to_string()
+                                }
+                            }
+                            StreamDelta::Keepalive => {
+                                guard
+                                    .validate_keepalive()
+                                    .expect("valid SSE keepalive state");
+                                ": keepalive\n\n".to_string()
+                            }
+                        };
+                        if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                            write_failed = true;
+                            cancel_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    },
+                );
 
                 match gen_res {
                     Ok(out) if !write_failed => {
@@ -913,6 +959,332 @@ mod salt_http_tests {
                 "missing [DONE] sentinel (cont_usage={cont_usage})"
             );
         }
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn http_chat_sse_thinking_phase_streams_reasoning_and_matches_nonstream_747() {
+        use crate::config::{parse_json, JsonVal};
+
+        struct ThinkingMockBackend;
+        impl ServingBackend for ThinkingMockBackend {
+            fn backend_label(&self) -> String {
+                "thinking-mock-747".to_string()
+            }
+            fn model_ids(&self) -> Vec<String> {
+                vec!["qwen4-35b-a3b".to_string()]
+            }
+            fn generate(
+                &self,
+                req: &GenerationRequest,
+                slot_id: usize,
+                on_delta: &mut dyn FnMut(&str),
+            ) -> Result<GenerationOutput, String> {
+                self.generate_stream_cancellable(
+                    req,
+                    slot_id,
+                    Arc::new(AtomicBool::new(false)),
+                    &mut |ev| {
+                        if let StreamDelta::Visible(s) = ev {
+                            on_delta(s);
+                        }
+                    },
+                )
+            }
+            fn generate_stream_cancellable(
+                &self,
+                req: &GenerationRequest,
+                _slot_id: usize,
+                _cancel: Arc<AtomicBool>,
+                on_event: &mut dyn FnMut(StreamDelta<'_>),
+            ) -> Result<GenerationOutput, String> {
+                let mut reasoning = String::new();
+                if !req.thinking_disabled() {
+                    on_event(StreamDelta::Keepalive);
+                    for piece in ["step 1: ", "analyze\n", "step 2: solve"] {
+                        reasoning.push_str(piece);
+                        on_event(StreamDelta::Reasoning(piece));
+                    }
+                }
+                let mut visible = String::new();
+                for piece in ["Final ", "answer: 42"] {
+                    visible.push_str(piece);
+                    on_event(StreamDelta::Visible(piece));
+                }
+                Ok(GenerationOutput {
+                    model: "qwen4-35b-a3b".to_string(),
+                    text: visible,
+                    reasoning_content: reasoning,
+                    token_ids: vec![1, 2, 3, 4, 5],
+                    step_logit_bits: Vec::new(),
+                    prefill_chunks_executed: 1,
+                    finish_reason: FinishReason::Stop,
+                    usage: OpenAiUsage::new(8, 5),
+                    elapsed_ms: 1.0,
+                })
+            }
+        }
+
+        fn obj_field<'a>(pairs: &'a [(String, JsonVal)], key: &str) -> Option<&'a JsonVal> {
+            pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sh_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_openai_http_with_listener_and_backend(
+                listener,
+                "qwen4-35b-a3b".to_string(),
+                Arc::new(ThinkingMockBackend),
+                sh_srv,
+            );
+        });
+
+        // 1. Streaming chat with reasoning_effort=high must stream keepalive + delta.reasoning_content
+        //    + delta.content and match non-streaming JSON byte-for-byte.
+        let body_stream = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"solve\"}],\"max_tokens\":16,\"reasoning_effort\":\"high\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}";
+        let req_stream = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_stream}",
+            body_stream.len()
+        );
+        let resp_stream = send_http(addr, &req_stream);
+        assert!(resp_stream.starts_with("HTTP/1.1 200 OK"), "{resp_stream}");
+        assert!(
+            resp_stream.contains(": keepalive"),
+            "expected SSE keepalive comment in stream: {resp_stream}"
+        );
+
+        let mut acc_reasoning = String::new();
+        let mut acc_content = String::new();
+        let mut reasoning_frames = 0usize;
+        let mut content_frames = 0usize;
+        let mut saw_done = false;
+        for line in resp_stream.lines() {
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            let parsed = parse_json(payload)
+                .unwrap_or_else(|e| panic!("invalid SSE JSON: {e}\npayload={payload}"));
+            let JsonVal::Object(ref root) = parsed else {
+                panic!("root not object");
+            };
+            let Some(JsonVal::Array(choices)) = obj_field(root, "choices") else {
+                continue;
+            };
+            if choices.is_empty() {
+                continue;
+            }
+            let JsonVal::Object(ref c0) = choices[0] else {
+                continue;
+            };
+            if let Some(JsonVal::Object(delta)) = obj_field(c0, "delta") {
+                if let Some(JsonVal::Str(r)) = obj_field(delta, "reasoning_content") {
+                    acc_reasoning.push_str(r);
+                    reasoning_frames += 1;
+                }
+                if let Some(JsonVal::Str(c)) = obj_field(delta, "content") {
+                    acc_content.push_str(c);
+                    content_frames += 1;
+                }
+            }
+        }
+        assert!(saw_done, "missing [DONE]");
+        assert_eq!(
+            reasoning_frames, 3,
+            "expected 3 reasoning_content SSE chunks"
+        );
+        assert_eq!(content_frames, 2, "expected 2 visible content SSE chunks");
+
+        // Compare against non-streaming response for exact byte parity.
+        let body_nonstream = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"solve\"}],\"max_tokens\":16,\"reasoning_effort\":\"high\",\"stream\":false}";
+        let req_nonstream = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_nonstream}",
+            body_nonstream.len()
+        );
+        let resp_nonstream = send_http(addr, &req_nonstream);
+        let json_body = resp_nonstream
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .expect("HTTP body separator");
+        let parsed_ns = parse_json(json_body).expect("valid non-streaming JSON");
+        let JsonVal::Object(ref root_ns) = parsed_ns else {
+            panic!("non-streaming root not object");
+        };
+        let Some(JsonVal::Array(choices_ns)) = obj_field(root_ns, "choices") else {
+            panic!("missing choices");
+        };
+        let JsonVal::Object(ref c0_ns) = choices_ns[0] else {
+            panic!("choices[0] not object");
+        };
+        let Some(JsonVal::Object(msg_ns)) = obj_field(c0_ns, "message") else {
+            panic!("missing message");
+        };
+        let Some(JsonVal::Str(ns_content)) = obj_field(msg_ns, "content") else {
+            panic!("missing content");
+        };
+        let Some(JsonVal::Str(ns_reasoning)) = obj_field(msg_ns, "reasoning_content") else {
+            panic!("missing reasoning_content");
+        };
+        assert_eq!(
+            acc_reasoning, *ns_reasoning,
+            "stream vs non-stream reasoning parity"
+        );
+        assert_eq!(
+            acc_content, *ns_content,
+            "stream vs non-stream content parity"
+        );
+
+        // 2. enable_thinking: false must emit zero reasoning_content SSE chunks.
+        let body_off = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"solve\"}],\"max_tokens\":16,\"enable_thinking\":false,\"stream\":true}";
+        let req_off = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_off}",
+            body_off.len()
+        );
+        let resp_off = send_http(addr, &req_off);
+        assert!(resp_off.starts_with("HTTP/1.1 200 OK"), "{resp_off}");
+        assert!(
+            !resp_off.contains("reasoning_content"),
+            "enable_thinking=false must not emit reasoning_content: {resp_off}"
+        );
+        assert!(resp_off.contains("Final "));
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn http_chat_sse_client_disconnect_cancels_during_thinking_phase_747() {
+        struct SlowThinkingBackend {
+            cancelled_before_visible: Arc<AtomicBool>,
+            reached_visible: Arc<AtomicBool>,
+            finished: Arc<AtomicBool>,
+        }
+        impl ServingBackend for SlowThinkingBackend {
+            fn backend_label(&self) -> String {
+                "slow-thinking-747".to_string()
+            }
+            fn model_ids(&self) -> Vec<String> {
+                vec!["qwen4-35b-a3b".to_string()]
+            }
+            fn generate(
+                &self,
+                _req: &GenerationRequest,
+                _slot_id: usize,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<GenerationOutput, String> {
+                unreachable!("streaming path must call generate_stream_cancellable")
+            }
+            fn generate_stream_cancellable(
+                &self,
+                _req: &GenerationRequest,
+                _slot_id: usize,
+                cancel: Arc<AtomicBool>,
+                on_event: &mut dyn FnMut(StreamDelta<'_>),
+            ) -> Result<GenerationOutput, String> {
+                // Emit repeated thinking chunks; client closes socket after the first chunk.
+                // Kernel write buffer may absorb a couple small writes before RST/EPIPE surfaces,
+                // so emit a 4 KiB thinking chunk per tick and break as soon as `cancel` flips!
+                let pad = "t".repeat(4096);
+                for _ in 0..200 {
+                    if cancel.load(Ordering::Relaxed) {
+                        self.cancelled_before_visible.store(true, Ordering::Release);
+                        self.finished.store(true, Ordering::Release);
+                        return Ok(GenerationOutput {
+                            model: "qwen4-35b-a3b".to_string(),
+                            text: String::new(),
+                            reasoning_content: String::new(),
+                            token_ids: Vec::new(),
+                            step_logit_bits: Vec::new(),
+                            prefill_chunks_executed: 1,
+                            finish_reason: FinishReason::Length,
+                            usage: OpenAiUsage::new(4, 0),
+                            elapsed_ms: 1.0,
+                        });
+                    }
+                    on_event(StreamDelta::Reasoning(&pad));
+                    thread::sleep(Duration::from_millis(5));
+                }
+                self.reached_visible.store(true, Ordering::Release);
+                on_event(StreamDelta::Visible("late visible"));
+                self.finished.store(true, Ordering::Release);
+                Ok(GenerationOutput {
+                    model: "qwen4-35b-a3b".to_string(),
+                    text: "late visible".to_string(),
+                    reasoning_content: String::new(),
+                    token_ids: vec![1],
+                    step_logit_bits: Vec::new(),
+                    prefill_chunks_executed: 1,
+                    finish_reason: FinishReason::Stop,
+                    usage: OpenAiUsage::new(4, 1),
+                    elapsed_ms: 1.0,
+                })
+            }
+        }
+
+        let cancelled_before_visible = Arc::new(AtomicBool::new(false));
+        let reached_visible = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(SlowThinkingBackend {
+            cancelled_before_visible: Arc::clone(&cancelled_before_visible),
+            reached_visible: Arc::clone(&reached_visible),
+            finished: Arc::clone(&finished),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sh_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_openai_http_with_listener_and_backend(
+                listener,
+                "qwen4-35b-a3b".to_string(),
+                backend,
+                sh_srv,
+            );
+        });
+
+        let body = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"think hard\"}],\"max_tokens\":64,\"reasoning_effort\":\"high\",\"stream\":true}";
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut buf = [0u8; 512];
+            let n = s
+                .read(&mut buf)
+                .expect("read initial SSE headers/thinking chunk");
+            assert!(n > 0, "expected initial SSE bytes during thinking");
+            // Drop socket immediately mid-thinking!
+        }
+
+        for _ in 0..200 {
+            if finished.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cancelled_before_visible.load(Ordering::Acquire),
+            "backend cancel flag MUST fire during thinking phase upon client disconnect (#747)"
+        );
+        assert!(
+            !reached_visible.load(Ordering::Acquire),
+            "backend must abort before reaching visible output after thinking-phase disconnect"
+        );
 
         shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);

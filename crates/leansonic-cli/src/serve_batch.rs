@@ -11,20 +11,21 @@
 //! drafter context (`verify_round` / `commit_verify_round`, #107 stage 3); the emitted tokens
 //! are still exactly the greedy tokens.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, MAX_MS_ROWS};
 use leansonic_core::inkling2_mtp::{spec_copy_match, ContextCopyIndex};
 use leansonic_core::serving::{
-    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend,
+    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend, StreamDelta,
 };
 use leansonic_core::sticky_slot::StickySlotTable;
 use leansonic_core::tiktoken::{TiktokenBpe, TOK_END_SAMPLING};
 
-use crate::{write_utf8_prefix, ActiveChannel, InklingChannelDecoder, PREFILL_CHUNK_TOKENS};
+use crate::{write_utf8_prefix, InklingChannelDecoder, PREFILL_CHUNK_TOKENS};
 
 enum Event {
     Token(u32),
@@ -542,8 +543,27 @@ impl ServingBackend for InklingBatchServingBackend {
     fn generate(
         &self,
         req: &GenerationRequest,
-        _slot_id: usize,
+        slot_id: usize,
         on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_stream_cancellable(
+            req,
+            slot_id,
+            Arc::new(AtomicBool::new(false)),
+            &mut |ev| {
+                if let StreamDelta::Visible(s) = ev {
+                    on_delta(s);
+                }
+            },
+        )
+    }
+
+    fn generate_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
+        _slot_id: usize,
+        cancel: Arc<AtomicBool>,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
         let effort = req
@@ -581,14 +601,45 @@ impl ServingBackend for InklingBatchServingBackend {
 
         let mut dec = InklingChannelDecoder::new_for_effort(effort);
         let mut vis_cursor = 0usize;
+        let mut think_cursor = 0usize;
         let mut generated: Vec<u32> = Vec::new();
+        let keepalive_interval = Duration::from_secs(10);
         let hit_stop = loop {
-            match erx.recv().map_err(|_| "scheduler stopped".to_string())? {
+            if cancel.load(Ordering::Relaxed) {
+                break false;
+            }
+            let ev = match erx.recv_timeout(keepalive_interval) {
+                Ok(ev) => ev,
+                Err(RecvTimeoutError::Timeout) => {
+                    on_event(StreamDelta::Keepalive);
+                    if cancel.load(Ordering::Relaxed) {
+                        break false;
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err("scheduler stopped".to_string()),
+            };
+            match ev {
                 Event::Token(tok_id) => {
                     generated.push(tok_id);
-                    if dec.push_token_with(tok_id, |id| self.tok.decode_token_bytes(id))
-                        == ActiveChannel::VisibleText
-                    {
+                    let _ch = dec.push_token_with(tok_id, |id| self.tok.decode_token_bytes(id));
+                    if think_cursor < dec.reasoning_bytes.len() {
+                        let mut chunk_buf = Vec::new();
+                        if let Ok(consumed) =
+                            write_utf8_prefix(&mut chunk_buf, &dec.reasoning_bytes[think_cursor..])
+                        {
+                            if consumed > 0 {
+                                think_cursor += consumed;
+                                if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                                    on_event(StreamDelta::Reasoning(s));
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if vis_cursor < dec.text_bytes.len() {
                         let mut chunk_buf = Vec::new();
                         if let Ok(consumed) =
                             write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
@@ -596,7 +647,10 @@ impl ServingBackend for InklingBatchServingBackend {
                             if consumed > 0 {
                                 vis_cursor += consumed;
                                 if let Ok(s) = std::str::from_utf8(&chunk_buf) {
-                                    on_delta(s);
+                                    on_event(StreamDelta::Visible(s));
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break false;
+                                    }
                                 }
                             }
                         }
@@ -606,9 +660,15 @@ impl ServingBackend for InklingBatchServingBackend {
                 Event::Error(e) => return Err(e),
             }
         };
-        if vis_cursor < dec.text_bytes.len() {
-            let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
-            on_delta(&tail);
+        if !cancel.load(Ordering::Relaxed) {
+            if think_cursor < dec.reasoning_bytes.len() {
+                let tail = String::from_utf8_lossy(&dec.reasoning_bytes[think_cursor..]);
+                on_event(StreamDelta::Reasoning(&tail));
+            }
+            if vis_cursor < dec.text_bytes.len() {
+                let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
+                on_event(StreamDelta::Visible(&tail));
+            }
         }
         let finish_reason = if hit_stop {
             FinishReason::Stop
