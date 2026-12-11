@@ -371,7 +371,11 @@ impl Qwen4GpuEngine {
                     (&mut oq as *mut CUdeviceptr).cast(),
                     (&mut osc as *mut CUdeviceptr).cast(),
                 ];
-                self.launch(self.fns.gdn_decode_step, 32, 1, 1024, &mut args)?;
+                if self.ctx.compute_capability() == Some((12, 1)) {
+                    self.launch(self.fns.gdn_decode_step_sm121, 32, 1, 64, &mut args)?;
+                } else {
+                    self.launch(self.fns.gdn_decode_step, 32, 1, 1024, &mut args)?;
+                }
                 if let DenseWeight::BlockQuant(bq_out) = out_proj {
                     let (xq_p, xs_p) = if fuse_out_i8 {
                         (self.d_flist_xq.ptr, self.d_flist_xsc.ptr)
@@ -600,12 +604,12 @@ impl Qwen4GpuEngine {
                         let mut sb = self.d_sel_blocks.ptr;
                         let mut ra: [*mut c_void; 5] = [
                             (&mut isc as *mut CUdeviceptr).cast(),
-                            (&mut sm as *mut CUdeviceptr).cast(),
                             (&mut sp_zero as *mut i32).cast(),
                             (&mut mstride as *mut i32).cast(),
                             (&mut sb as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(self.fns.qsa_select_top512_radix, 1, 1, 256, &mut ra)?;
+                        self.launch(self.fns.pf_qsa_select_top512_fast, 1, 1, 256, &mut ra)?;
                         sel_ptr = self.d_sel_blocks.ptr;
                     }
                 }
@@ -1603,11 +1607,13 @@ impl Qwen4GpuEngine {
                                 &mut sa,
                             )?;
                             let mut sel_sub = pf_sel + (t0 * 512 * 4) as u64;
-                            let mut ra: [*mut c_void; 4] = [
+                            let mut sm_null: CUdeviceptr = 0;
+                            let mut ra: [*mut c_void; 5] = [
                                 (&mut isc as *mut CUdeviceptr).cast(),
                                 (&mut sp_sub as *mut i32).cast(),
                                 (&mut ms_i32 as *mut i32).cast(),
                                 (&mut sel_sub as *mut CUdeviceptr).cast(),
+                                (&mut sm_null as *mut CUdeviceptr).cast(),
                             ];
                             self.launch_pdl(
                                 self.fns.pf_qsa_select_top512_fast,

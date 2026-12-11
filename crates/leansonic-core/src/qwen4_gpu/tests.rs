@@ -1865,3 +1865,396 @@ fn gdn_wy_fp8_guard_blocks_non_blackwell_and_exact_cross_sku_parity() {
     // Default `off` mode MUST disable FP8 WY.
     assert!(!gdn_wy_fp8_allowed(Some((12, 0)), false, false));
 }
+
+#[test]
+fn q4_pf_qsa_select_top512_fast_device_meta_0ulp_ties_742() {
+    let Ok(ctx) = CudaContextHandle::init(0) else {
+        return;
+    };
+    let fns = Q4Kernels::compile(&ctx).expect("compile Q4Kernels");
+    let n_blocks = 16_384usize; // 65,536 tokens / 4 = 16,384 blocks (64K sparse regime)
+    let pos = (n_blocks * 4 - 1) as i32;
+    let mut scores = vec![0.0f32; n_blocks];
+    for (i, s) in scores.iter_mut().enumerate() {
+        *s = match i % 16 {
+            0 => 1.5,
+            1 => {
+                if i < 2048 {
+                    0.75
+                } else {
+                    0.25
+                }
+            }
+            2 | 3 => 0.5, // Multi-way ties right across k=512 cutoff
+            4 => 0.0,
+            5 => -0.0,
+            _ => -2.25 - ((i % 7) as f32) * 0.125,
+        };
+    }
+    let scores_bytes =
+        unsafe { core::slice::from_raw_parts(scores.as_ptr().cast::<u8>(), n_blocks * 4) };
+    let d_scores = DeviceBuf::from_host_bytes(&ctx, scores_bytes).expect("d_scores");
+    let meta = [0i32, pos];
+    let meta_bytes = unsafe { core::slice::from_raw_parts(meta.as_ptr().cast::<u8>(), 8) };
+    let d_meta = DeviceBuf::from_host_bytes(&ctx, meta_bytes).expect("d_meta");
+    let d_sel = DeviceBuf::alloc_zeroed(&ctx, 512 * 4).expect("d_sel");
+
+    let mut sc = d_scores.ptr;
+    let mut sp = 0i32;
+    let mut ms = n_blocks as i32;
+    let mut out = d_sel.ptr;
+    let mut sm = d_meta.ptr;
+    let mut args: [*mut c_void; 5] = [
+        (&mut sc as *mut CUdeviceptr).cast(),
+        (&mut sp as *mut i32).cast(),
+        (&mut ms as *mut i32).cast(),
+        (&mut out as *mut CUdeviceptr).cast(),
+        (&mut sm as *mut CUdeviceptr).cast(),
+    ];
+    unsafe {
+        check_cu(
+            (ctx.api.cuLaunchKernel)(
+                fns.pf_qsa_select_top512_fast,
+                1,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                ctx.compute_stream,
+                args.as_mut_ptr(),
+                core::ptr::null_mut(),
+            ),
+            "pf_qsa_select_top512_fast(device_meta)",
+        )
+        .unwrap();
+    }
+    ctx.sync_compute().unwrap();
+    let mut got = vec![0i32; 512];
+    unsafe {
+        check_cu(
+            (ctx.api.cuMemcpyDtoH_v2)(got.as_mut_ptr().cast(), d_sel.ptr, 512 * 4),
+            "DtoH(sel)",
+        )
+        .unwrap();
+    }
+
+    let float_to_ord = |x: f32| -> u32 {
+        let u = x.to_bits();
+        if (u & 0x8000_0000) != 0 {
+            !u
+        } else {
+            u ^ 0x8000_0000
+        }
+    };
+    let mut ranked: Vec<(u32, usize)> = (0..n_blocks)
+        .map(|i| (float_to_ord(scores[i]), i))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut expected: Vec<i32> = ranked[..512].iter().map(|&(_, i)| i as i32).collect();
+    expected.sort_unstable();
+    assert_eq!(
+        got, expected,
+        "q4_pf_qsa_select_top512_fast (64K device-meta mode) must be 0-ULP bit-exact"
+    );
+}
+
+#[test]
+fn q4_gdn_decode_step_sm121_0ulp_parity_742() {
+    let Ok(ctx) = CudaContextHandle::init(0) else {
+        return;
+    };
+    let fns = Q4Kernels::compile(&ctx).expect("compile Q4Kernels");
+
+    let qkv: Vec<f32> = (0..8192)
+        .map(|i| ((i as f32 * 0.013).sin()) * 0.5)
+        .collect();
+    let z: Vec<f32> = (0..4096)
+        .map(|i| ((i as f32 * 0.019).cos()) * 0.7)
+        .collect();
+    let a: Vec<f32> = (0..32).map(|i| -0.4 + (i as f32) * 0.02).collect();
+    let b: Vec<f32> = (0..32).map(|i| 0.3 - (i as f32) * 0.015).collect();
+    let f32_to_bf16 = |x: f32| -> u16 { (x.to_bits() >> 16) as u16 };
+    let conv_w: Vec<u16> = (0..8192 * 4)
+        .map(|i| f32_to_bf16(((i as f32 * 0.011).sin()) * 0.25))
+        .collect();
+    let a_log: Vec<u16> = (0..32)
+        .map(|i| f32_to_bf16(-1.5 + (i as f32) * 0.03))
+        .collect();
+    let dt_bias: Vec<u16> = (0..32)
+        .map(|i| f32_to_bf16(0.1 + (i as f32) * 0.01))
+        .collect();
+    let norm_w: Vec<u16> = (0..128)
+        .map(|i| f32_to_bf16(0.8 + (i as f32) * 0.004))
+        .collect();
+    let conv_init: Vec<f32> = (0..4 * 8192)
+        .map(|i| ((i as f32 * 0.007).cos()) * 0.3)
+        .collect();
+    let ssm_init: Vec<f32> = (0..32 * 128 * 128)
+        .map(|i| ((i as f32 * 0.0031).sin()) * 0.1)
+        .collect();
+    let meta = [0i32, 37i32];
+
+    let as_bytes_f32 =
+        |v: &[f32]| unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+    let as_bytes_u16 =
+        |v: &[u16]| unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 2) };
+    let as_bytes_i32 =
+        |v: &[i32]| unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+
+    let d_qkv = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&qkv)).unwrap();
+    let d_z = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&z)).unwrap();
+    let d_a = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&a)).unwrap();
+    let d_b = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&b)).unwrap();
+    let d_cw = DeviceBuf::from_host_bytes(&ctx, as_bytes_u16(&conv_w)).unwrap();
+    let d_al = DeviceBuf::from_host_bytes(&ctx, as_bytes_u16(&a_log)).unwrap();
+    let d_db = DeviceBuf::from_host_bytes(&ctx, as_bytes_u16(&dt_bias)).unwrap();
+    let d_nw = DeviceBuf::from_host_bytes(&ctx, as_bytes_u16(&norm_w)).unwrap();
+    let d_meta = DeviceBuf::from_host_bytes(&ctx, as_bytes_i32(&meta)).unwrap();
+
+    let d_cs_ref = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&conv_init)).unwrap();
+    let d_ss_ref = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&ssm_init)).unwrap();
+    let d_out_ref = DeviceBuf::alloc_zeroed(&ctx, 4096 * 4).unwrap();
+    let d_xq_ref = DeviceBuf::alloc_zeroed(&ctx, 1024 * 4).unwrap();
+    let d_xsc_ref = DeviceBuf::alloc_zeroed(&ctx, 32 * 4).unwrap();
+
+    let d_cs_121 = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&conv_init)).unwrap();
+    let d_ss_121 = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&ssm_init)).unwrap();
+    let d_out_121 = DeviceBuf::alloc_zeroed(&ctx, 4096 * 4).unwrap();
+    let d_xq_121 = DeviceBuf::alloc_zeroed(&ctx, 1024 * 4).unwrap();
+    let d_xsc_121 = DeviceBuf::alloc_zeroed(&ctx, 32 * 4).unwrap();
+
+    let launch_one = |kern: CUfunction,
+                      block_x: u32,
+                      cs: CUdeviceptr,
+                      ss: CUdeviceptr,
+                      out: CUdeviceptr,
+                      xq: CUdeviceptr,
+                      xsc: CUdeviceptr| {
+        let mut p_qkv = d_qkv.ptr;
+        let mut p_z = d_z.ptr;
+        let mut p_a = d_a.ptr;
+        let mut p_b = d_b.ptr;
+        let mut p_cw = d_cw.ptr;
+        let mut p_al = d_al.ptr;
+        let mut p_db = d_db.ptr;
+        let mut p_nw = d_nw.ptr;
+        let mut p_cs = cs;
+        let mut p_ss = ss;
+        let mut p_out = out;
+        let mut p_sm = d_meta.ptr;
+        let mut p_xq = xq;
+        let mut p_xsc = xsc;
+        let mut args: [*mut c_void; 14] = [
+            (&mut p_qkv as *mut CUdeviceptr).cast(),
+            (&mut p_z as *mut CUdeviceptr).cast(),
+            (&mut p_a as *mut CUdeviceptr).cast(),
+            (&mut p_b as *mut CUdeviceptr).cast(),
+            (&mut p_cw as *mut CUdeviceptr).cast(),
+            (&mut p_al as *mut CUdeviceptr).cast(),
+            (&mut p_db as *mut CUdeviceptr).cast(),
+            (&mut p_nw as *mut CUdeviceptr).cast(),
+            (&mut p_cs as *mut CUdeviceptr).cast(),
+            (&mut p_ss as *mut CUdeviceptr).cast(),
+            (&mut p_out as *mut CUdeviceptr).cast(),
+            (&mut p_sm as *mut CUdeviceptr).cast(),
+            (&mut p_xq as *mut CUdeviceptr).cast(),
+            (&mut p_xsc as *mut CUdeviceptr).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    kern,
+                    32,
+                    1,
+                    1,
+                    block_x,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "gdn_decode_step_parity",
+            )
+            .unwrap();
+        }
+    };
+
+    launch_one(
+        fns.gdn_decode_step,
+        1024,
+        d_cs_ref.ptr,
+        d_ss_ref.ptr,
+        d_out_ref.ptr,
+        d_xq_ref.ptr,
+        d_xsc_ref.ptr,
+    );
+    launch_one(
+        fns.gdn_decode_step_sm121,
+        64,
+        d_cs_121.ptr,
+        d_ss_121.ptr,
+        d_out_121.ptr,
+        d_xq_121.ptr,
+        d_xsc_121.ptr,
+    );
+    ctx.sync_compute().unwrap();
+
+    let read_u32 = |buf: &DeviceBuf, n: usize| -> Vec<u32> {
+        let mut v = vec![0u32; n];
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(v.as_mut_ptr().cast(), buf.ptr, n * 4),
+                "DtoH",
+            )
+            .unwrap();
+        }
+        v
+    };
+    assert_eq!(
+        read_u32(&d_out_ref, 4096),
+        read_u32(&d_out_121, 4096),
+        "out_4096 0-ULP"
+    );
+    assert_eq!(
+        read_u32(&d_xq_ref, 1024),
+        read_u32(&d_xq_121, 1024),
+        "out_xq 0-ULP"
+    );
+    assert_eq!(
+        read_u32(&d_xsc_ref, 32),
+        read_u32(&d_xsc_121, 32),
+        "out_xsc 0-ULP"
+    );
+    assert_eq!(
+        read_u32(&d_cs_ref, 4 * 8192),
+        read_u32(&d_cs_121, 4 * 8192),
+        "conv_state 0-ULP"
+    );
+    assert_eq!(
+        read_u32(&d_ss_ref, 32 * 128 * 128),
+        read_u32(&d_ss_121, 32 * 128 * 128),
+        "ssm_state 0-ULP"
+    );
+}
+
+#[test]
+fn q4_ms_gdn_verify_8col_m32_0ulp_parity_742() {
+    let Ok(ctx) = CudaContextHandle::init(0) else {
+        return;
+    };
+    let fns = Q4Kernels::compile(&ctx).expect("compile Q4Kernels");
+
+    const M_TOT: usize = 32;
+    let qkv_norm: Vec<f32> = (0..M_TOT * 8192)
+        .map(|i| ((i as f32 * 0.017).sin()) * 0.2)
+        .collect();
+    let a_raw: Vec<f32> = (0..M_TOT * 32)
+        .map(|i| -0.3 + ((i % 19) as f32) * 0.03)
+        .collect();
+    let b_raw: Vec<f32> = (0..M_TOT * 32)
+        .map(|i| 0.2 - ((i % 13) as f32) * 0.025)
+        .collect();
+    let f32_to_bf16 = |x: f32| -> u16 { (x.to_bits() >> 16) as u16 };
+    let a_log: Vec<u16> = (0..32)
+        .map(|i| f32_to_bf16(-1.4 + (i as f32) * 0.02))
+        .collect();
+    let dt_bias: Vec<u16> = (0..32)
+        .map(|i| f32_to_bf16(0.05 + (i as f32) * 0.01))
+        .collect();
+    let ssm_init: Vec<f32> = (0..32 * 128 * 128)
+        .map(|i| ((i as f32 * 0.0029).cos()) * 0.08)
+        .collect();
+
+    let as_bytes_f32 =
+        |v: &[f32]| unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+    let as_bytes_u16 =
+        |v: &[u16]| unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 2) };
+    let d_qkv = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&qkv_norm)).unwrap();
+    let d_a = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&a_raw)).unwrap();
+    let d_b = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&b_raw)).unwrap();
+    let d_al = DeviceBuf::from_host_bytes(&ctx, as_bytes_u16(&a_log)).unwrap();
+    let d_db = DeviceBuf::from_host_bytes(&ctx, as_bytes_u16(&dt_bias)).unwrap();
+    let d_ss = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&ssm_init)).unwrap();
+    let ss_ptrs = [d_ss.ptr];
+    let d_ss_ptrs = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(ss_ptrs.as_ptr().cast::<u8>(), 8)
+    })
+    .unwrap();
+    let d_out_m32 = DeviceBuf::alloc_zeroed(&ctx, M_TOT * 4096 * 4).unwrap();
+    let d_out_m8 = DeviceBuf::alloc_zeroed(&ctx, 8 * 4096 * 4).unwrap();
+
+    // Launch extended 32-row path (`M = 32`) vs legacy fast path (`M = 8`) on the first 8 rows (`0-ULP`!)
+    let run_ms = |m: i32, out_ptr: CUdeviceptr| {
+        let mut qn = d_qkv.ptr;
+        let mut ar = d_a.ptr;
+        let mut br = d_b.ptr;
+        let mut al = d_al.ptr;
+        let mut db = d_db.ptr;
+        let mut sp = d_ss_ptrs.ptr;
+        let mut ro = out_ptr;
+        let mut mm = m;
+        let mut args: [*mut c_void; 8] = [
+            (&mut qn as *mut CUdeviceptr).cast(),
+            (&mut ar as *mut CUdeviceptr).cast(),
+            (&mut br as *mut CUdeviceptr).cast(),
+            (&mut al as *mut CUdeviceptr).cast(),
+            (&mut db as *mut CUdeviceptr).cast(),
+            (&mut sp as *mut CUdeviceptr).cast(),
+            (&mut ro as *mut CUdeviceptr).cast(),
+            (&mut mm as *mut i32).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.ms_gdn_verify_8col,
+                    64,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "ms_gdn_verify_8col",
+            )
+            .unwrap();
+        }
+    };
+    run_ms(M_TOT as i32, d_out_m32.ptr);
+    run_ms(8, d_out_m8.ptr);
+    ctx.sync_compute().unwrap();
+
+    let mut out32 = vec![0u32; M_TOT * 4096];
+    let mut out8 = vec![0u32; 8 * 4096];
+    unsafe {
+        check_cu(
+            (ctx.api.cuMemcpyDtoH_v2)(out32.as_mut_ptr().cast(), d_out_m32.ptr, M_TOT * 4096 * 4),
+            "DtoH(out32)",
+        )
+        .unwrap();
+        check_cu(
+            (ctx.api.cuMemcpyDtoH_v2)(out8.as_mut_ptr().cast(), d_out_m8.ptr, 8 * 4096 * 4),
+            "DtoH(out8)",
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        &out32[..8 * 4096],
+        &out8[..],
+        "M=32 warp-ballot path must be 0-ULP identical to M=8 fast path on rows 0..8"
+    );
+    assert!(
+        out32[8 * 4096..]
+            .iter()
+            .all(|&b| f32::from_bits(b).is_finite())
+            && out32[31 * 4096..].iter().any(|&b| b != 0),
+        "M=32 rows 8..31 must be finite and populated"
+    );
+}

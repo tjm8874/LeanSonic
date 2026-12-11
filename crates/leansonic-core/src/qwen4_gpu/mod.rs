@@ -126,6 +126,7 @@ struct Q4Kernels {
     hc_mix4: CUfunction,
     ple_gate_conv: CUfunction,
     gdn_decode_step: CUfunction,
+    gdn_decode_step_sm121: CUfunction,
     qsa_norm_rope_kv_write: CUfunction,
     qsa_attn_decode: CUfunction,
     qsa_attn_verify_dense_2q: CUfunction,
@@ -201,6 +202,7 @@ struct Q4Kernels {
     pf_qsa_idx_ring_commit: CUfunction,
     qsa_score_blocks_decode: CUfunction,
     pf_qsa_score_blocks_tc: CUfunction,
+    #[allow(dead_code)]
     qsa_select_top512_radix: CUfunction,
     pf_q8_quant_act: CUfunction,
     pf_q8_gemm_tc_128: CUfunction,
@@ -351,6 +353,7 @@ impl Q4Kernels {
             hc_mix4: load("q4_hc_mix4")?,
             ple_gate_conv: load("q4_ple_gate_conv")?,
             gdn_decode_step: load("q4_gdn_decode_step")?,
+            gdn_decode_step_sm121: load("q4_gdn_decode_step_sm121")?,
             qsa_norm_rope_kv_write: load("q4_qsa_norm_rope_kv_write")?,
             qsa_attn_decode: load("q4_qsa_attn_decode")?,
             qsa_attn_verify_dense_2q: load("q4_qsa_attn_verify_dense_2q")?,

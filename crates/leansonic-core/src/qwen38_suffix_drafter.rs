@@ -791,6 +791,25 @@ impl DiracSuffixScaler {
         best_k
     }
 
+    /// Returns the ordered High-`M` suffix verify bucket sizes (`s + 1`) to pre-warm up at
+    /// engine load time (`#742` / Tessera `#2889`), strictly bounded by
+    /// `min(suffix_max + 1, chunk_cap, max_ctx, 256)`.
+    pub fn warmup_buckets(suffix_max: usize, chunk_cap: usize, max_ctx: usize) -> Vec<usize> {
+        let upper = suffix_max
+            .saturating_add(1)
+            .min(chunk_cap)
+            .min(max_ctx)
+            .min(256);
+        let mut out = Vec::new();
+        for &s in &Self::RAMP_STEPS {
+            let b = s + 1;
+            if b <= upper {
+                out.push(b);
+            }
+        }
+        out
+    }
+
     /// Updates streak & cap from verifier outcome (`drafted`, `accepted`):
     /// - Full acceptance (`accepted >= drafted && drafted > 0`): advances along ramp (`<= 6` rounds to `160`).
     /// - Any partial rejection (`accepted < drafted`): immediately collapses to `COLD_PROBE_MAX_SUFFIX`.
@@ -1183,5 +1202,31 @@ mod tests {
         s.observe(160, 120);
         assert_eq!(s.streak(), 0);
         assert_eq!(s.effective_cap(16, verify_ms), COLD_PROBE_MAX_SUFFIX);
+    }
+
+    #[test]
+    fn dirac_suffix_warmup_buckets_bounded_and_monotone_742() {
+        assert_eq!(
+            DiracSuffixScaler::warmup_buckets(HIGH_M_SUFFIX_MAX, 256, 65_536),
+            vec![16, 33, 65, 97, 129, 161]
+        );
+        assert_eq!(
+            DiracSuffixScaler::warmup_buckets(HIGH_M_SUFFIX_MAX, 128, 65_536),
+            vec![16, 33, 65, 97]
+        );
+        assert_eq!(
+            DiracSuffixScaler::warmup_buckets(COLD_PROBE_MAX_SUFFIX, 256, 65_536),
+            vec![16]
+        );
+        assert_eq!(
+            DiracSuffixScaler::warmup_buckets(HIGH_M_SUFFIX_MAX, 256, 8),
+            Vec::<usize>::new()
+        );
+        for &(smax, cap, ctx) in &[(160, 256, 65_536), (128, 128, 1024), (64, 96, 64)] {
+            let b = DiracSuffixScaler::warmup_buckets(smax, cap, ctx);
+            let upper = (smax + 1).min(cap).min(ctx).min(256);
+            assert!(b.iter().all(|&x| x <= upper && x <= 256));
+            assert!(b.windows(2).all(|w| w[0] < w[1]));
+        }
     }
 }

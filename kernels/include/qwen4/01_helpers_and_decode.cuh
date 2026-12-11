@@ -1744,6 +1744,154 @@ extern "C" __global__ void __launch_bounds__(1024, 1) q4_gdn_decode_step(
         conv_state, ssm_state, out_4096, step_meta[1], out_xq, out_xsc);
 }
 
+// 6b. sm_121 (GB10) 2-Warp `float4` GDN single-token decode (`Grid = 32`, `Block = 64`, `0-ULP == q4_gdn_decode_step`, #742).
+// Preserves 16B coalesced `float4` loads per warp (`2 * 32 * 4 = 256` floats/pair) and exact 4-chunk L2/RMSNorm reduction order.
+extern "C" __global__ void __launch_bounds__(64, 8) q4_gdn_decode_step_sm121(
+    const float* __restrict__ qkv_in,
+    const float* __restrict__ z_in,
+    const float* __restrict__ a_in,
+    const float* __restrict__ b_in,
+    const uint16_t* __restrict__ conv_w,
+    const uint16_t* __restrict__ a_log,
+    const uint16_t* __restrict__ dt_bias,
+    const uint16_t* __restrict__ norm_w,
+    float* __restrict__ conv_state,
+    float* __restrict__ ssm_state,
+    float* __restrict__ out_4096,
+    const int* __restrict__ step_meta,
+    int32_t* __restrict__ out_xq,
+    float* __restrict__ out_xsc) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int hk = hv >> 1;
+    const int tid = static_cast<int>(threadIdx.x);   // 0..63
+    const int warp = tid >> 5;                       // 0..1
+    const int lane = tid & 31;                       // 0..31
+    const int conv_pos = step_meta[1];
+
+    __shared__ float sq[128], sk[128], sv_in[128], s_out[128], s_qnorm[4], s_knorm[4], s_onorm[4];
+
+    const int p0 = (conv_pos + 1) & 3;
+    const int p1 = (conv_pos + 2) & 3;
+    const int p2 = (conv_pos + 3) & 3;
+    const int pw = conv_pos & 3;
+    const bool writer = (hv & 1) == 0;
+
+    auto apply_conv = [&](int ch, bool write_ring) -> float {
+        const float c0 = conv_state[p0 * 8192 + ch];
+        const float c1 = conv_state[p1 * 8192 + ch];
+        const float c2 = conv_state[p2 * 8192 + ch];
+        const float x  = qkv_in[ch];
+        if (write_ring) {
+            conv_state[pw * 8192 + ch] = x;
+        }
+        const int wb = ch * 4;
+        const float sum = c0 * bf16_to_f32(conv_w[wb + 0])
+                        + c1 * bf16_to_f32(conv_w[wb + 1])
+                        + c2 * bf16_to_f32(conv_w[wb + 2])
+                        + x  * bf16_to_f32(conv_w[wb + 3]);
+        return silu_f32(sum);
+    };
+
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int chunk = half * 2 + warp;           // 0..3 matching 4-warp layout of q4_gdn_decode_step
+        const int d = chunk * 32 + lane;
+        const float q_raw = apply_conv(hk * 128 + d, writer);
+        const float k_raw = apply_conv(2048 + hk * 128 + d, writer);
+        sv_in[d] = apply_conv(4096 + hv * 128 + d, true);
+        const float q2 = warp_sum(q_raw * q_raw);
+        const float k2 = warp_sum(k_raw * k_raw);
+        if (lane == 0) {
+            s_qnorm[chunk] = q2;
+            s_knorm[chunk] = k2;
+        }
+        sq[d] = q_raw;
+        sk[d] = k_raw;
+    }
+    __syncthreads();
+
+    const float q_tot = s_qnorm[0] + s_qnorm[1] + s_qnorm[2] + s_qnorm[3];
+    const float k_tot = s_knorm[0] + s_knorm[1] + s_knorm[2] + s_knorm[3];
+    const float inv_q = ptx_rsqrt_nr(q_tot + 1e-6f) * 0.08838834764831845f;
+    const float inv_k = ptx_rsqrt_nr(k_tot + 1e-6f);
+    sq[tid] *= inv_q;
+    sq[tid + 64] *= inv_q;
+    sk[tid] *= inv_k;
+    sk[tid + 64] *= inv_k;
+    __syncthreads();
+
+    const float g_decay = ptx_exp(-ptx_exp(bf16_to_f32(a_log[hv])) * softplus_f32(a_in[hv] + bf16_to_f32(dt_bias[hv])));
+    const float beta = sigmoid_f32(b_in[hv]);
+    const float4 k4 = reinterpret_cast<const float4*>(sk)[lane];
+    const float4 q4 = reinterpret_cast<const float4*>(sq)[lane];
+    float* s_head = ssm_state + static_cast<size_t>(hv) * 128u * 128u;
+
+    auto upd_row = [&](int r, float4& sv, float4* dst) {
+        sv.x *= g_decay; sv.y *= g_decay; sv.z *= g_decay; sv.w *= g_decay;
+        const float p = fmaf(sv.x, k4.x, fmaf(sv.y, k4.y, fmaf(sv.z, k4.z, sv.w * k4.w)));
+        const float pred = warp_sum(p);
+        const float delta = (sv_in[r] - pred) * beta;
+        sv.x = fmaf(delta, k4.x, sv.x);
+        sv.y = fmaf(delta, k4.y, sv.y);
+        sv.z = fmaf(delta, k4.z, sv.z);
+        sv.w = fmaf(delta, k4.w, sv.w);
+        dst[lane] = sv;
+        const float o = fmaf(sv.x, q4.x, fmaf(sv.y, q4.y, fmaf(sv.z, q4.z, sv.w * q4.w)));
+        const float ov = warp_sum(o);
+        if (lane == 0) s_out[r] = ov;
+    };
+
+    // 2 warps x 2-row software-prefetched float4 traversal across all 128 rows (`0-ULP`).
+    #pragma unroll 1
+    for (int rr = 0; rr < 128; rr += 4) {
+        const int r0 = rr + warp;
+        const int r1 = rr + 2 + warp;
+        float4* sp0 = reinterpret_cast<float4*>(s_head + static_cast<size_t>(r0) * 128u);
+        float4* sp1 = reinterpret_cast<float4*>(s_head + static_cast<size_t>(r1) * 128u);
+        float4 sv0 = sp0[lane];
+        float4 sv1 = sp1[lane];
+        upd_row(r0, sv0, sp0);
+        upd_row(r1, sv1, sp1);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int chunk = half * 2 + warp;
+        const int d = chunk * 32 + lane;
+        const float o_val = s_out[d];
+        const float o2 = warp_sum(o_val * o_val);
+        if (lane == 0) s_onorm[chunk] = o2;
+    }
+    __syncthreads();
+
+    const float o_inv = ptx_rsqrt_nr((s_onorm[0] + s_onorm[1] + s_onorm[2] + s_onorm[3]) * (1.0f / 128.0f) + 1e-6f);
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int d = tid + half * 64;
+        const float gw = bf16_to_f32(norm_w[d]);
+        const float yv = (s_out[d] * o_inv * gw) * sigmoid_f32(z_in[hv * 128 + d]);
+        out_4096[hv * 128 + d] = yv;
+        if (out_xq != nullptr) s_out[d] = yv;
+    }
+    if (out_xq != nullptr) {
+        __syncthreads();
+        if (warp == 0) {
+            const float4 xv = reinterpret_cast<const float4*>(s_out)[lane];
+            float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
+            amax = warp_max(amax);
+            const float sc = (amax > 1e-12f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+            const float inv = (amax > 1e-12f) ? (127.0f * ptx_rcp_nr(amax)) : 0.0f;
+            if (lane == 0) out_xsc[hv] = sc;
+            const uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.x * inv)));
+            const uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.y * inv)));
+            const uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.z * inv)));
+            const uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(xv.w * inv)));
+            out_xq[hv * 32 + lane] = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(1024, 1) q4_ms_gdn_decode_step(
     const float* __restrict__ qkv_in,
     const float* __restrict__ z_in,

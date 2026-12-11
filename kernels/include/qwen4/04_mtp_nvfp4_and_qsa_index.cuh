@@ -2482,8 +2482,17 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_m(
     const uint16_t* idx_block_k_fp16 = reinterpret_cast<const uint16_t*>(ibk_ptrs[sl]);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    for (int blk = blockIdx.x * 8 + warp; blk < max_n_blocks; blk += gridDim.x * 8) {
-        const uint2 kv2 = reinterpret_cast<const uint2*>(idx_block_k_fp16 + static_cast<size_t>(blk) * 128u)[lane];
+    const int blk_stride = static_cast<int>(gridDim.x) * 8;
+    const int blk0 = static_cast<int>(blockIdx.x) * 8 + warp;
+    uint2 next_kv2 = (blk0 < max_n_blocks)
+        ? __ldcs(reinterpret_cast<const uint2*>(idx_block_k_fp16 + static_cast<size_t>(blk0) * 128u) + lane)
+        : make_uint2(0u, 0u);
+    for (int blk = blk0; blk < max_n_blocks; blk += blk_stride) {
+        const uint2 kv2 = next_kv2;
+        if (blk + blk_stride < max_n_blocks) {
+            next_kv2 = __ldcs(
+                reinterpret_cast<const uint2*>(idx_block_k_fp16 + static_cast<size_t>(blk + blk_stride) * 128u) + lane);
+        }
         const float k0 = f16_to_f32(kv2.x & 0xFFFFu);
         const float k1 = f16_to_f32(kv2.x >> 16);
         const float k2 = f16_to_f32(kv2.y & 0xFFFFu);
@@ -2664,9 +2673,17 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_qsa_score_blocks(
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    for (int blk = blockIdx.x * 8 + warp; blk < max_n_blocks; blk += gridDim.x * 8) {
-        const uint2 kv2_main = reinterpret_cast<const uint2*>(
-            idx_block_k_fp16 + static_cast<size_t>(blk) * 128u)[lane];
+    const int blk_stride = static_cast<int>(gridDim.x) * 8;
+    const int blk0 = static_cast<int>(blockIdx.x) * 8 + warp;
+    uint2 next_kv2_m = (blk0 < max_n_blocks)
+        ? __ldcs(reinterpret_cast<const uint2*>(idx_block_k_fp16 + static_cast<size_t>(blk0) * 128u) + lane)
+        : make_uint2(0u, 0u);
+    for (int blk = blk0; blk < max_n_blocks; blk += blk_stride) {
+        const uint2 kv2_main = next_kv2_m;
+        if (blk + blk_stride < max_n_blocks) {
+            next_kv2_m = __ldcs(
+                reinterpret_cast<const uint2*>(idx_block_k_fp16 + static_cast<size_t>(blk + blk_stride) * 128u) + lane);
+        }
         const float k0_m = f16_to_f32(kv2_main.x & 0xFFFFu);
         const float k1_m = f16_to_f32(kv2_main.x >> 16);
         const float k2_m = f16_to_f32(kv2_main.y & 0xFFFFu);

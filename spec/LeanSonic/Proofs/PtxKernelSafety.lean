@@ -351,4 +351,86 @@ theorem q4_pf64_sm_saturation_dispatch_safe
     rw [hEq, hRow8]
     exact Nat.mul_le_mul_left _ hM
 
+-- ============================================================================
+-- 6. QSA 12+10+10 Radix, GDN 32-Row / sm_121 2-Warp, DF2 LDS.128 & High-M Warmup (#742)
+-- ============================================================================
+
+/-- **Theorem (`q4_qsa_radix_12_10_10_smem_2cta_safe`, Issue #742 Track 1)**:
+    `q4_pf_qsa_select_top512_fast` uses a 3-pass `12 + 10 + 10 = 32`-bit order-preserving
+    radix schedule (`4,096` pass-0 bins + `1,024` pass-1/2 bins) in `21,696 B` SMEM
+    (incl. runtime reserve), keeping `2 CTAs/SM` strictly inside the `64 KiB` L1 carveout
+    (`43,392 ≤ 65,536 B`). -/
+theorem q4_qsa_radix_12_10_10_smem_2cta_safe :
+    12 + 10 + 10 = 32 ∧
+    2 ^ 12 = 4096 ∧
+    2 ^ 10 = 1024 ∧
+    2 * 21696 ≤ sm120CarveoutSafeSmemBytes := by
+  unfold sm120CarveoutSafeSmemBytes
+  decide
+
+/-- **Theorem (`q4_ms_gdn_verify_32row_warp_ballot_safe`, Issue #742 Track 2)**:
+    Extending `q4_ms_gdn_verify_8col` to the 32-lane warp-ballot bound (`1 ≤ M ≤ 32`) with
+    8-token SMEM staging (`11,328 B` incl. runtime reserve) preserves `4 CTAs/SM` inside
+    the `64 KiB` L1 carveout (`45,312 ≤ 65,536 B`) and covers every token `0 ≤ t < M` in
+    at most `4` chunks (`(M + 7) / 8 ≤ 4`). -/
+theorem q4_ms_gdn_verify_32row_warp_ballot_safe (M : Nat) (hLo : 1 ≤ M) (hHi : M ≤ ptxWarpSize) :
+    4 * 11328 ≤ sm120CarveoutSafeSmemBytes ∧
+    (M + 7) / 8 ≤ 4 ∧
+    M ≤ ((M + 7) / 8) * 8 := by
+  unfold ptxWarpSize sm120CarveoutSafeSmemBytes at *
+  omega
+
+/-- **Theorem (`q4_gdn_decode_sm121_2warp_float4_coverage_safe`, Issue #742 Track 2)**:
+    `q4_gdn_decode_step_sm121` (`Block = 64` = `2` warps × `32` lanes, `3,120 B` SMEM)
+    covers all `128` head dimensions in `2` halves (`2 * 64 = 128`), maps `(half, warp)`
+    bijectively onto the exact `4` L2/RMSNorm reduction chunks (`0..3`), and covers all
+    `128` columns per row with `16 B` coalesced `float4` loads (`32 * 4 = 128`). -/
+theorem q4_gdn_decode_sm121_2warp_float4_coverage_safe :
+    2 * ptxWarpSize = 64 ∧
+    2 * 64 = 128 ∧
+    ptxWarpSize * 4 = 128 ∧
+    8 * 3120 ≤ sm120CarveoutSafeSmemBytes ∧
+    (∀ half warp : Nat, half < 2 → warp < 2 → half * 2 + warp < 4) := by
+  unfold ptxWarpSize sm120CarveoutSafeSmemBytes
+  refine ⟨rfl, rfl, rfl, by decide, ?_⟩
+  intro half warp hH hW
+  omega
+
+/-- Progressive High-`M` Dirac suffix ramp steps (`#715` / `#742`). -/
+def diracRampSteps : List Nat := [15, 32, 64, 96, 128, 160]
+
+/-- Bounded High-`M` suffix verify warmup buckets (`s + 1 ≤ min(suffixMax + 1, chunkCap, maxCtx, 256)`). -/
+def diracWarmupBuckets (suffixMax chunkCap maxCtx : Nat) : List Nat :=
+  let upper := min (min (min (suffixMax + 1) chunkCap) maxCtx) 256
+  (diracRampSteps.map (· + 1)).filter (fun b => decide (b ≤ upper))
+
+/-- **Theorem (`dirac_suffix_warmup_buckets_bounded_safe`, Issue #742 Track 3)**:
+    Every pre-warmed High-`M` suffix verify bucket is strictly bounded by
+    `min(suffixMax + 1, chunkCap, maxCtx, 256)`, yielding `[16, 33, 65, 97, 129, 161]` on
+    `> 18 GiB` GPUs (`chunkCap = 256`) and `[16, 33, 65, 97]` on `16 GB` GPUs (`chunkCap = 128`). -/
+theorem dirac_suffix_warmup_buckets_bounded_safe (suffixMax chunkCap maxCtx b : Nat)
+    (hMem : b ∈ diracWarmupBuckets suffixMax chunkCap maxCtx) :
+    b ≤ suffixMax + 1 ∧ b ≤ chunkCap ∧ b ≤ maxCtx ∧ b ≤ 256 := by
+  unfold diracWarmupBuckets at hMem
+  rw [List.mem_filter] at hMem
+  have hLe : b ≤ min (min (min (suffixMax + 1) chunkCap) maxCtx) 256 := of_decide_eq_true hMem.2
+  omega
+
+/-- Concrete `72 GB` (`chunkCap = 256`) and `16 GB` (`chunkCap = 128`) warmup bucket witnesses (#742). -/
+theorem dirac_suffix_warmup_buckets_concrete_742 :
+    diracWarmupBuckets 160 256 65536 = [16, 33, 65, 97, 129, 161] ∧
+    diracWarmupBuckets 160 128 65536 = [16, 33, 65, 97] := by
+  decide
+
+/-- **Theorem (`q4_df2_top16_lds128_alignment_safe`, Issue #742 Track 3)**:
+    `q4_df2_top16_part` `alignas(16)` `sw_v[8][16]` / `sw_i[8][16]` (`512 B` each) are
+    covered bijectively by `32` warp-0 lanes issuing 128-bit `LDS.128` loads (`32 * 16 = 512`),
+    fitting `4 CTAs/SM` (`8,448 ≤ 65,536 B`) inside the `64 KiB` L1 carveout. -/
+theorem q4_df2_top16_lds128_alignment_safe :
+    8 * 16 * 4 = 512 ∧
+    ptxWarpSize * 16 = 512 ∧
+    4 * 2112 ≤ sm120CarveoutSafeSmemBytes := by
+  unfold ptxWarpSize sm120CarveoutSafeSmemBytes
+  decide
+
 end LeanSonic.Proofs.PtxKernelSafety

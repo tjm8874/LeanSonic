@@ -6733,10 +6733,11 @@ __device__ __forceinline__ void q4_radix_pick_bin_256t(
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_fast(
-    const float* __restrict__ scores_batch,       // [B, mask_stride] (`mask_stride % 4 == 0`)
+    const float* scores_batch,                    // [B, mask_stride] (PDL upstream: no __restrict__)
     int start_pos,
     int mask_stride,
-    int32_t* __restrict__ sel_blocks_batch) {     // [B, 512]
+    int32_t* __restrict__ sel_blocks_batch,       // [B, 512]
+    const int* step_meta) {                       // Optional [B, 2] device pos (`#742` CUDA-graph decode/verify)
     q4_pdl_wait();
     __shared__ union {
         uint32_t hist12[4096];                    // Pass 0: 12-bit (4,096 bins = 16,384 B)
@@ -6750,9 +6751,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_fas
     __shared__ int s_k_rem, s_done, s_cand_cnt, s_win_warp, s_win_rem; // 20.19 KiB <= 31 KiB -> `2 CTAs/SM`!
 
     const int b_tok = static_cast<int>(blockIdx.y);
-    const int pos = start_pos + b_tok;
+    const int pos = (step_meta != nullptr) ? step_meta[b_tok * 2 + 1] : (start_pos + b_tok);
     const int n_blocks = (pos + 1) >> 2;
     const float* scores = scores_batch + static_cast<size_t>(b_tok) * static_cast<size_t>(mask_stride);
+    const bool aligned4 = ((reinterpret_cast<unsigned long long>(scores) & 15ull) == 0ull);
     int32_t* out_sel = sel_blocks_batch + static_cast<size_t>(b_tok) * 512u;
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -6777,12 +6779,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_fas
     for (int base = 0; base < n_blocks; base += 1024) {
         const int i0 = base + tid * 4;
         float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (i0 + 3 < n_blocks) {
+        if (aligned4 && i0 + 3 < n_blocks) {
             sv = *reinterpret_cast<const float4*>(scores + i0);
         } else {
             if (i0 + 0 < n_blocks) sv.x = scores[i0 + 0];
             if (i0 + 1 < n_blocks) sv.y = scores[i0 + 1];
             if (i0 + 2 < n_blocks) sv.z = scores[i0 + 2];
+            if (i0 + 3 < n_blocks) sv.w = scores[i0 + 3];
         }
         const float vals[4] = {sv.x, sv.y, sv.z, sv.w};
         #pragma unroll
@@ -6893,12 +6896,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_fas
     for (int base = 0; base < n_blocks; base += 1024) {
         const int i0 = base + tid * 4;
         float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (i0 + 3 < n_blocks) {
+        if (aligned4 && i0 + 3 < n_blocks) {
             sv = *reinterpret_cast<const float4*>(scores + i0);
         } else {
             if (i0 + 0 < n_blocks) sv.x = scores[i0 + 0];
             if (i0 + 1 < n_blocks) sv.y = scores[i0 + 1];
             if (i0 + 2 < n_blocks) sv.z = scores[i0 + 2];
+            if (i0 + 3 < n_blocks) sv.w = scores[i0 + 3];
         }
         const float vals[4] = {sv.x, sv.y, sv.z, sv.w};
         int my_gt = 0, my_eq = 0;

@@ -653,6 +653,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Operational insight:** Streaming `effort=high` / long-context thinking sessions with zero SSE bytes until the first visible token triggers idle/TTFT timeouts on OpenAI-compatible clients and prevents client-disconnect cancellation from firing during `<think>`.
 - **Clean-room implementation:** Implemented independently for LeanSonic via `StreamDelta::{Visible, Reasoning, Keepalive}`, `SseFrameKind::ReasoningDelta`, `SseProtocolGuard::validate_keepalive`, `ServingBackend::generate_stream_cancellable`, `10s` prefill keepalive heartbeats, and immediate thinking-phase disconnect cancellation across `crates/leansonic-core/src/serving/{mod.rs,http_server.rs}`, `crates/leansonic-cli/src/{serve_qwen4.rs,serve_batch.rs,main.rs}`, and `spec/LeanSonic/Proofs/ServingAndPrompt.lean` (`sse_reasoning_and_keepalive_preserves_termination_747`); zero external code copied.
 
+### QSA Long-Context Radix Decode/Verify, GDN 32-Row / `sm_121` 2-Warp `float4`, `DFlash 2` `LDS.128` & High-`M` Suffix Bucket Warmup (`#742`)
+
+- **Project:** `kindlingai/tessera` (`MIT License`, `#2931`, `#2933`, `#2928`, `#2889`)
+- **Ideas we learned from:**
+  - Accelerating `64K/128K` QSA sparse block selection and index-key streaming (`#2931`) without sacrificing `0-ULP` Top-512 parity by routing decode/verify onto LeanSonic's `2 CTAs/SM` `12+10+10` `float4` parallel radix selector (`q4_pf_qsa_select_top512_fast`) with device `step_meta` CUDA Graph support and `__ldcs` + next-block prefetch on FP16 block keys;
+  - Extending multi-slot GDN verify to the 32-lane warp-ballot ceiling (`M <= 32`) with single-pass `__ldcs` state streaming & SM120 PDL, plus adding an `sm_121` (GB10) 2-warp `float4` (`Block = 64`) decode kernel (`#2933`);
+  - Vectorizing `DFlash 2` Top-16 SMEM candidate loads to 128-bit `LDS.128` (`#2928`);
+  - Eagerly pre-warming High-`M` Dirac suffix verify scratch/snapshot buckets bounded by `min(suffix_max + 1, chunk_cap, max_ctx, 256)` at drafter load time to remove first-jump `cuMemAlloc` stalls (`#2889`).
+- **Clean-room implementation:** Implemented independently for LeanSonic in `kernels/include/qwen4/{01_helpers_and_decode.cuh,02_prefill_dense_gdn_qsa.cuh,03_prefill_moe_and_multiseq.cuh,04_mtp_nvfp4_and_qsa_index.cuh,08_prefill_28k_w8a8_w4a4.cuh}`, `kernels/qwen4_dflash2_sm120.cu`, `crates/leansonic-core/src/{qwen38_suffix_drafter.rs,qwen4_mtp.rs}`, `crates/leansonic-core/src/qwen4_gpu/{mod.rs,gdn_qsa.rs,multiseq.rs,multiseq_verify.rs,tests.rs}`, and `spec/LeanSonic/Proofs/PtxKernelSafety.lean` (`#742`); zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
