@@ -183,6 +183,8 @@ pub struct ThinkTagStreamParser {
     in_thinking: bool,
     pending: Vec<u8>,
     last_reasoning_byte: Option<u8>,
+    backtick_open: bool,
+    dquote_open: bool,
 }
 
 impl ThinkTagStreamParser {
@@ -191,6 +193,53 @@ impl ThinkTagStreamParser {
             in_thinking: starts_in_thinking,
             pending: Vec::new(),
             last_reasoning_byte: None,
+            backtick_open: false,
+            dquote_open: false,
+        }
+    }
+
+    fn update_quote_parity_prefix(&mut self, len: usize) {
+        for &b in &self.pending[..len] {
+            if b == b'`' {
+                self.backtick_open = !self.backtick_open;
+            } else if b == b'"' {
+                self.dquote_open = !self.dquote_open;
+            }
+        }
+    }
+
+    fn is_inside_open_quote_at(&self, prefix: &[u8], q: u8) -> bool {
+        match q {
+            b'`' => {
+                let mut open = self.backtick_open;
+                for &b in prefix {
+                    if b == b'`' {
+                        open = !open;
+                    }
+                }
+                open
+            }
+            b'"' => {
+                let mut open = self.dquote_open;
+                for &b in prefix {
+                    if b == b'"' {
+                        open = !open;
+                    }
+                }
+                open
+            }
+            // Single quote `'` may be an apostrophe; treat it as an opening quote unless
+            // immediately preceded by an alphanumeric/closer character.
+            b'\'' => {
+                if prefix.len() >= 2 {
+                    let before_q = prefix[prefix.len() - 2];
+                    !(before_q.is_ascii_alphanumeric()
+                        || matches!(before_q, b')' | b']' | b'}' | b';'))
+                } else {
+                    true
+                }
+            }
+            _ => false,
         }
     }
 
@@ -249,27 +298,36 @@ impl ThinkTagStreamParser {
                 };
                 let after = pos + THINK_CLOSE_TAG.len();
                 if let Some(q) = prev_byte.filter(|&b| is_quote_delim(b)) {
-                    if after == self.pending.len() {
-                        // Wait 1 byte to distinguish quoted literal `"</think>"` from a real close.
-                        if pos > 0 {
-                            self.last_reasoning_byte = Some(self.pending[pos - 1]);
-                            reasoning_out.extend_from_slice(&self.pending[..pos]);
-                            self.pending.drain(..pos);
+                    // Issue #714 (`Strata#9256` symmetric backtick audit): only treat `q</think>q`
+                    // as a quoted literal if `q` BEFORE `</think>` actually OPENED a quote/backtick
+                    // span (odd parity). For `` `code`</think>`answer` ``, the backtick before
+                    // `</think>` CLOSED `` `code` `` (even parity), so `</think>` is a genuine close!
+                    if self.is_inside_open_quote_at(&self.pending[..pos], q) {
+                        if after == self.pending.len() {
+                            // Wait 1 byte to distinguish quoted literal `"</think>"` from a real close.
+                            if pos > 0 {
+                                self.last_reasoning_byte = Some(self.pending[pos - 1]);
+                                self.update_quote_parity_prefix(pos);
+                                reasoning_out.extend_from_slice(&self.pending[..pos]);
+                                self.pending.drain(..pos);
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    if self.pending[after] == q {
-                        // Quoted literal `"</think>"` / `'</think>'` / `` `</think>` `` inside reasoning.
-                        let end = after + 1;
-                        self.last_reasoning_byte = Some(self.pending[end - 1]);
-                        reasoning_out.extend_from_slice(&self.pending[..end]);
-                        self.pending.drain(..end);
-                        continue;
+                        if self.pending[after] == q {
+                            // Quoted literal `"</think>"` / `'</think>'` / `` `</think>` `` inside reasoning.
+                            let end = after + 1;
+                            self.last_reasoning_byte = Some(self.pending[end - 1]);
+                            self.update_quote_parity_prefix(end);
+                            reasoning_out.extend_from_slice(&self.pending[..end]);
+                            self.pending.drain(..end);
+                            continue;
+                        }
                     }
                 }
                 // Genuine closing `</think>` tag (including sticky suffixes like ```` ```python ```` or `"answer"`).
                 if pos > 0 {
                     self.last_reasoning_byte = Some(self.pending[pos - 1]);
+                    self.update_quote_parity_prefix(pos);
                     reasoning_out.extend_from_slice(&self.pending[..pos]);
                 }
                 self.in_thinking = false;
@@ -285,6 +343,7 @@ impl ThinkTagStreamParser {
             let emit_len = self.pending.len() - keep;
             if emit_len > 0 {
                 self.last_reasoning_byte = Some(self.pending[emit_len - 1]);
+                self.update_quote_parity_prefix(emit_len);
                 reasoning_out.extend_from_slice(&self.pending[..emit_len]);
                 self.pending.drain(..emit_len);
             }
@@ -1346,6 +1405,57 @@ mod tests {
                 ScriptKind::Neutral,
                 "ch={ch:?}"
             );
+        }
+    }
+
+    #[test]
+    fn think_tag_parser_symmetric_backtick_boundary_714() {
+        // Issue #714 (`Strata#9256` audit): `` `code`</think>`answer` `` and
+        // `` Replace with `return view;`</think><tool_call> `` MUST close thinking cleanly
+        // across whole-chunk, token-chunk, and 1-byte splits, while `` `</think>` `` remains
+        // quoted inside reasoning.
+        let cases: &[(&str, &str, &str)] = &[
+            ("`code`</think>`answer`", "`code`", "`answer`"),
+            (
+                "Replace with `return view;`</think><tool_call>",
+                "Replace with `return view;`",
+                "<tool_call>",
+            ),
+            (
+                "Mention `</think>` literally then `x`</think>`y`",
+                "Mention `</think>` literally then `x`",
+                "`y`",
+            ),
+            (
+                "Quote \"</think>\" then \"a\"</think>\"b\"",
+                "Quote \"</think>\" then \"a\"",
+                "\"b\"",
+            ),
+        ];
+        for &(input, exp_r, exp_v) in cases {
+            for chunk_sz in [input.len(), 7, 3, 1] {
+                let mut p = ThinkTagStreamParser::new(true);
+                let mut r = Vec::new();
+                let mut v = Vec::new();
+                for ch in input.as_bytes().chunks(chunk_sz) {
+                    p.push_bytes(ch, &mut r, &mut v);
+                }
+                p.finish(&mut r, &mut v);
+                assert!(
+                    !p.in_thinking(),
+                    "chunk_sz={chunk_sz} input={input:?} failed to close thinking"
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&r),
+                    exp_r,
+                    "reasoning mismatch for chunk_sz={chunk_sz} input={input:?}"
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&v),
+                    exp_v,
+                    "visible mismatch for chunk_sz={chunk_sz} input={input:?}"
+                );
+            }
         }
     }
 }

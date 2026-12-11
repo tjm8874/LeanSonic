@@ -574,6 +574,18 @@ pub trait ServingBackend: Send + Sync {
         slot_id: usize,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<GenerationOutput, String>;
+    /// Cancellable generation entry point (`Issue #714`, `basalt#2219` audit): HTTP SSE handlers
+    /// pass a shared `cancel` flag that flips to `true` on client disconnect / socket write error
+    /// so GPU batch schedulers can immediately abort pending prefills and release active slots.
+    fn generate_cancellable(
+        &self,
+        req: &GenerationRequest,
+        slot_id: usize,
+        _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        self.generate(req, slot_id, on_delta)
+    }
 }
 
 pub struct SyntheticServingBackend;

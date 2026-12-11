@@ -118,6 +118,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Multi-turn BPE Respelling prefix cache recovery (`Niko1221/Strata#9193` MIT,
     `jesdga95/basalt#2167` MIT — Issue `#682`): clean-room unlimited linear byte-level prefix
     reconciliation (`reconcile_respelled_prefix`) with fail-closed 1:1 control-token boundary
+  - Qwen4 ChatML serving hardening (`Niko1221/Strata#9245/#9256` MIT, `jesdga95/basalt#2219/#2207`
+    MIT — Issue `#714`): clean-room self-audit suppressing premature `<|endoftext|>` (`248_044`)
+    termination inside `<think>`, propagating HTTP SSE client-disconnect cancellation into
+    `qwen4_scheduler` with `ReasoningBudgetGuard` wiring, tracking backtick/quote parity in
+    `ThinkTagStreamParser` for symmetric `` `code`</think>`answer` `` boundaries, and clamping
+    BPE-respelled `max_new` to `max_ctx - eff.len()` to preserve prefix cache hits; zero external
+    code copied.
     preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
     code copied.
   - Multi-slot `--kv nvfp4` QSA parallel KV resolve & Blackwell PDL (`griddepcontrol`) decode/verify
