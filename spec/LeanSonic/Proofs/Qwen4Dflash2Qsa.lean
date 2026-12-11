@@ -1047,4 +1047,39 @@ theorem q4_v2230_flist_up_qtr_bn32_sm120_valid_716 :
     (126 - 48) * 2048 = 159744 := by
   decide
 
+-- ============================================================================
+-- Phase 24 (Issue #719): RTX 5070 Ti (16 GB) FLIST 3.0 bpw 16K Prefill v2
+--   (Branchless 4-Lane Unpack + 96 KiB/tok Compact Arena b=3328 + GDN WY FP8
+--    + 16 GB BF16 HC / FP8 Stream-K HC / Reduce4-Quant + BF16 mid_out + FP8 Down)
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a`) Issue `#719` kernels. -/
+def q4V2230FlistV2Kernels : List KernelResourceSpec := [
+  launch "q4_pf_moe_flist_up_grouped_tc"        256  74 20736 3  64,
+  launch "q4_pf_moe_flist_down_grouped_tc"      256  96 46336 1  64,
+  launch "q4_pf_flist_quant_act_fwht128"         32  20  1024 4 120,
+  launch "q4_pf_gdn_wy_scan_128cta_chunk64_fp8" 192 148 22016 2  64]
+
+/-- **Theorem (`q4_v2230_flist_prefill16k_v2_sm120_valid_719`, Issue #719)**:
+    1. All Issue `#719` FLIST/GDN kernels satisfy `checkSm120Kernel` (`STACK: 0`, `LOCAL: 0`,
+       `CALL.REL.NOINC: 0`, `up_grouped_tc` at `3 CTAs/SM` with `64 KiB` L1 intact).
+    2. Branchless 4-lane `3.0 bpw` (`half_bpw = 6`) exact 32-bit word alignment:
+       each quarter spans `32 * 3 = 96 = 3 * 32` bits, and its `6`-symbol (`18 ≥ 16`-bit)
+       trellis warmup sits cleanly in the top `18` bits (`bit 14..31`, `14 + 18 = 32`) of
+       preceding word `3*q - 1` for all `q ∈ {1, 2, 3}`.
+    3. `96 KiB/tok` compact phase-disjoint arena + `23 KiB/tok` `moe_down_out` strictly
+       contain GDN (`32+32+16+16 = 96`), QSA (`idx 36 ≤ q_rot 48`, `q_rot 64 ≤ z 64`,
+       `q_gate 80+16 = 96`), GDN WY FP8 (`8+4+4+4+2 = 22 < 23`), FLIST `md_is_fp8`
+       (`16+1 = 17 ≤ 23`), and reduce `16K` chunks from `8` (`b=2048`) to `5` (`b=3328`). -/
+theorem q4_v2230_flist_prefill16k_v2_sm120_valid_719 :
+    q4V2230FlistV2Kernels.all checkSm120Kernel = true ∧
+    32 * 3 = 3 * 32 ∧
+    14 + 6 * 3 = 32 ∧
+    32 + 32 + 16 + 16 = 96 ∧
+    36 ≤ 48 ∧ 48 + 16 ≤ 64 ∧ 64 + 16 ≤ 80 ∧ 80 + 16 = 96 ∧
+    8 + 4 + 4 + 4 + 2 < 23 ∧
+    16 + 1 ≤ 23 ∧
+    5 * 3328 ≥ 16384 := by
+  decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

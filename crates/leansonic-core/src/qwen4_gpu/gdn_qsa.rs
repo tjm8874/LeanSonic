@@ -896,14 +896,24 @@ impl Qwen4GpuEngine {
                         )?;
                     }
                     let n_chunks = b.div_ceil(64);
-                    let slot64_bytes = (n_chunks * 32 * 4096 * 4) as u64;
-                    let slot32_bytes = (n_chunks * 32 * 2048 * 4) as u64;
+                    let use_wy_fp8 = self.use_wy_fp8_prefill;
+                    let slot_u_bytes = (n_chunks * 32 * 4096 * 4) as u64; // 8 KiB/tok (64x128 FP16)
+                    let slot_f8_bytes = if use_wy_fp8 {
+                        (n_chunks * 32 * 2048 * 4) as u64 // 4 KiB/tok (64x128 E4M3)
+                    } else {
+                        slot_u_bytes
+                    };
+                    let slot_m_bytes = if use_wy_fp8 {
+                        (n_chunks * 32 * 1024 * 4) as u64 // 2 KiB/tok (64x64 E4M3)
+                    } else {
+                        (n_chunks * 32 * 2048 * 4) as u64
+                    };
                     let mut wy_u = pf_moe_down_out;
-                    let mut wy_w = wy_u + slot64_bytes;
-                    let mut wy_qd = wy_w + slot64_bytes;
-                    let mut wy_ket = wy_qd + slot64_bytes;
-                    let mut wy_m = wy_ket + slot64_bytes;
-                    let mut wy_gend = wy_m + slot32_bytes;
+                    let mut wy_w = wy_u + slot_u_bytes;
+                    let mut wy_qd = wy_w + slot_f8_bytes;
+                    let mut wy_ket = wy_qd + slot_f8_bytes;
+                    let mut wy_m = wy_ket + slot_f8_bytes;
+                    let mut wy_gend = wy_m + slot_m_bytes;
                     let mut qn = pf_qkv_norm;
                     let mut qr = pf_qkv;
                     let mut cw = conv_w.ptr;
@@ -1511,9 +1521,11 @@ impl Qwen4GpuEngine {
                         let l2_sub_cap = ((self.l2_cache_bytes / 2).max(8 * 1024 * 1024)
                             / (mstride * 4))
                             .max(32);
-                        let sub_cap = ((b * Q4_TOP_K * Q4_D) / mstride)
-                            .min(l2_sub_cap)
-                            .clamp(1, b);
+                        let md_f32_cap = self
+                            .pf_scratch
+                            .as_ref()
+                            .map_or(b * Q4_TOP_K * Q4_D, |pf| pf.moe_down_out.byte_len / 4);
+                        let sub_cap = (md_f32_cap / mstride).min(l2_sub_cap).clamp(1, b);
                         let mut t0 = 0usize;
                         while t0 < b {
                             let sb_cnt = (b - t0).min(sub_cap);

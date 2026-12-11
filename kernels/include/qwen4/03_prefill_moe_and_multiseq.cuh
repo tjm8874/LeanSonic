@@ -807,15 +807,25 @@ extern "C" __global__ void q4_pf_flist_quant_act_fwht128(
     int32_t* __restrict__ x_q_i32,         // [N, cols / 4]
     float* __restrict__ x_scales,          // [N, cols / 128]
     int cols) {
+    q4_pdl_wait();
+    const bool in_bf16 = (cols & 0x10000) != 0;
+    const int c_len = cols & 0xFFFF;
     const int g = blockIdx.x;
     const int n = blockIdx.y;
     const int lane = threadIdx.x;
-    const int n_groups = cols >> 7;
-    const float* src = x_f32 + static_cast<size_t>(n) * cols + g * 128;
-    float a0 = src[lane * 4 + 0];
-    float a1 = src[lane * 4 + 1];
-    float a2 = src[lane * 4 + 2];
-    float a3 = src[lane * 4 + 3];
+    const int n_groups = c_len >> 7;
+    float a0, a1, a2, a3;
+    if (in_bf16) {
+        const uint2 v = reinterpret_cast<const uint2*>(
+            reinterpret_cast<const uint16_t*>(x_f32) + static_cast<size_t>(n) * c_len + g * 128)[lane];
+        a0 = bf16_to_f32(v.x & 0xFFFFu);
+        a1 = bf16_to_f32(v.x >> 16);
+        a2 = bf16_to_f32(v.y & 0xFFFFu);
+        a3 = bf16_to_f32(v.y >> 16);
+    } else {
+        const float4 v = reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(n) * c_len + g * 128)[lane];
+        a0 = v.x; a1 = v.y; a2 = v.z; a3 = v.w;
+    }
     fwht128_warp4(a0, a1, a2, a3, lane);
     float amax = fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3)));
     amax = warp_max(amax);
@@ -827,7 +837,8 @@ extern "C" __global__ void q4_pf_flist_quant_act_fwht128(
         return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
     };
     const uint32_t packed = q8(a0) | (q8(a1) << 8) | (q8(a2) << 16) | (q8(a3) << 24);
-    x_q_i32[static_cast<size_t>(n) * (cols >> 2) + g * 32 + lane] = static_cast<int32_t>(packed);
+    x_q_i32[static_cast<size_t>(n) * (c_len >> 2) + g * 32 + lane] = static_cast<int32_t>(packed);
+    q4_pdl_trigger();
 }
 
 // P14b. Batched FLIST-v2 MoE Up+Gate+SwiGLU. Grid: `(32, B * 8)`, Block: `256` (16 rows/CTA, 16 threads/row).
@@ -965,11 +976,12 @@ extern "C" __global__ void __launch_bounds__(256, 3) q4_pf_moe_flist_up_grouped_
     const int* __restrict__ exp_tok_idx,   // [B * 8]
     const int* __restrict__ exp_slot_idx,  // [B * 8]
     float* __restrict__ mid_out) {         // [B, 8, 512]
+    q4_pdl_wait();
     const int total_tiles = exp_offsets[257];
     const int chunk = (total_tiles + static_cast<int>(gridDim.y) - 1) / static_cast<int>(gridDim.y);
     const int ti_beg = static_cast<int>(blockIdx.y) * chunk;
     const int ti_end = (ti_beg + chunk < total_tiles) ? (ti_beg + chunk) : total_tiles;
-    if (ti_beg >= ti_end) return;
+    if (ti_beg >= ti_end) { q4_pdl_trigger(); return; }
 
     const int bn = static_cast<int>(blockIdx.x) * 32;
     const int tid = threadIdx.x;
@@ -1093,6 +1105,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) q4_pf_moe_flist_up_grouped_
 
         const int m0 = wm + gid;
         const int m1 = wm + gid + 8;
+        uint16_t* __restrict__ mid_bf16 = reinterpret_cast<uint16_t*>(mid_out);
         #pragma unroll
         for (int in = 0; in < 2; ++in) {
             const int c0 = bn + wn + in * 8 + tid4 * 2;
@@ -1102,17 +1115,20 @@ extern "C" __global__ void __launch_bounds__(256, 3) q4_pf_moe_flist_up_grouped_
             const float ru1 = w13_row_scales[static_cast<size_t>(exp) * (2 * kQ4MoeFf) + kQ4MoeFf + c0 + 1];
             if (m0 < cnt) {
                 const size_t o0 = (static_cast<size_t>(s_tok[m0]) * kQ4TopK + s_slot[m0]) * kQ4MoeFf;
-                mid_out[o0 + c0]     = silu_f32(acc_g[in][0] * rg0) * (acc_u[in][0] * ru0);
-                mid_out[o0 + c0 + 1] = silu_f32(acc_g[in][1] * rg1) * (acc_u[in][1] * ru1);
+                const float v0 = silu_f32(acc_g[in][0] * rg0) * (acc_u[in][0] * ru0);
+                const float v1 = silu_f32(acc_g[in][1] * rg1) * (acc_u[in][1] * ru1);
+                reinterpret_cast<uint32_t*>(mid_bf16 + o0 + c0)[0] = q4_pack_bf16x2(v0, v1);
             }
             if (m1 < cnt) {
                 const size_t o1 = (static_cast<size_t>(s_tok[m1]) * kQ4TopK + s_slot[m1]) * kQ4MoeFf;
-                mid_out[o1 + c0]     = silu_f32(acc_g[in][2] * rg0) * (acc_u[in][2] * ru0);
-                mid_out[o1 + c0 + 1] = silu_f32(acc_g[in][3] * rg1) * (acc_u[in][3] * ru1);
+                const float v2 = silu_f32(acc_g[in][2] * rg0) * (acc_u[in][2] * ru0);
+                const float v3 = silu_f32(acc_g[in][3] * rg1) * (acc_u[in][3] * ru1);
+                reinterpret_cast<uint32_t*>(mid_bf16 + o1 + c0)[0] = q4_pack_bf16x2(v2, v3);
             }
         }
         __syncthreads();
     }
+    q4_pdl_trigger();
 }
 
 // P14e. Expert-Grouped Blackwell INT8 Tensor Core FLIST-v2 MoE Down (`BM=64, BN=64, K=512`).
@@ -1131,12 +1147,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_pf_moe_flist_down_groupe
     const int* __restrict__ exp_offsets,   // [258 + total_tiles]
     const int* __restrict__ exp_tok_idx,   // [B * 8]
     const int* __restrict__ exp_slot_idx,  // [B * 8]
-    float* __restrict__ branch_out) {      // [B, 8, 2048]
+    float* __restrict__ branch_out,        // [B, 8, 2048] (FP32, or E4M3 bytes if branch_sc_f16 != nullptr)
+    uint16_t* __restrict__ branch_sc_f16) {// [B, 8, 64] FP16 block-32 scales, or nullptr
+    q4_pdl_wait();
     const int total_tiles = exp_offsets[257];
     const int chunk = (total_tiles + static_cast<int>(gridDim.y) - 1) / static_cast<int>(gridDim.y);
     const int ti_beg = static_cast<int>(blockIdx.y) * chunk;
     const int ti_end = (ti_beg + chunk < total_tiles) ? (ti_beg + chunk) : total_tiles;
-    if (ti_beg >= ti_end) return;
+    if (ti_beg >= ti_end) { q4_pdl_trigger(); return; }
 
     const int bn = static_cast<int>(blockIdx.x) * 64;
     const int tid = threadIdx.x;
@@ -1255,26 +1273,81 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_pf_moe_flist_down_groupe
 
         const int m0 = wm + gid;
         const int m1 = wm + gid + 8;
-        #pragma unroll
-        for (int in = 0; in < 4; ++in) {
-            const int c0 = bn + wn + in * 8 + tid4 * 2;
-            const float rs0 = w2_row_scales[static_cast<size_t>(exp) * kQ4D + c0];
-            const float rs1 = w2_row_scales[static_cast<size_t>(exp) * kQ4D + c0 + 1];
+        if (branch_sc_f16 != nullptr) {
+            const float w0 = (m0 < cnt) ? s_w[m0] : 0.0f;
+            const float w1 = (m1 < cnt) ? s_w[m1] : 0.0f;
+            float v0[8], v1[8];
+            float amax0 = 0.0f, amax1 = 0.0f;
+            #pragma unroll
+            for (int in = 0; in < 4; ++in) {
+                const int c0 = bn + wn + in * 8 + tid4 * 2;
+                const float rs0 = w2_row_scales[static_cast<size_t>(exp) * kQ4D + c0];
+                const float rs1 = w2_row_scales[static_cast<size_t>(exp) * kQ4D + c0 + 1];
+                v0[in * 2 + 0] = w0 * (acc[in][0] * rs0);
+                v0[in * 2 + 1] = w0 * (acc[in][1] * rs1);
+                v1[in * 2 + 0] = w1 * (acc[in][2] * rs0);
+                v1[in * 2 + 1] = w1 * (acc[in][3] * rs1);
+                amax0 = fmaxf(amax0, fmaxf(fabsf(v0[in * 2 + 0]), fabsf(v0[in * 2 + 1])));
+                amax1 = fmaxf(amax1, fmaxf(fabsf(v1[in * 2 + 0]), fabsf(v1[in * 2 + 1])));
+            }
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 1));
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 2));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 1));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 2));
+            const float sc0 = (amax0 > 1e-12f) ? (amax0 * (1.0f / 448.0f)) : 1.0f;
+            const float inv0 = (amax0 > 1e-12f) ? (448.0f * ptx_rcp_nr(amax0)) : 0.0f;
+            const float sc1 = (amax1 > 1e-12f) ? (amax1 * (1.0f / 448.0f)) : 1.0f;
+            const float inv1 = (amax1 > 1e-12f) ? (448.0f * ptx_rcp_nr(amax1)) : 0.0f;
+            const int blk32 = (bn + wn) >> 5;
             if (m0 < cnt) {
-                const float w0 = s_w[m0];
-                const size_t o0 = (static_cast<size_t>(s_tok[m0]) * kQ4TopK + s_slot[m0]) * kQ4D;
-                branch_out[o0 + c0]     = w0 * (acc[in][0] * rs0);
-                branch_out[o0 + c0 + 1] = w0 * (acc[in][1] * rs1);
+                const size_t p0_idx = static_cast<size_t>(s_tok[m0]) * kQ4TopK + s_slot[m0];
+                if (tid4 == 0) branch_sc_f16[p0_idx * 64u + blk32] = f32_to_f16(sc0);
+                uint16_t* bo16 = reinterpret_cast<uint16_t*>(
+                    reinterpret_cast<uint8_t*>(branch_out) + p0_idx * kQ4D);
+                #pragma unroll
+                for (int in = 0; in < 4; ++in) {
+                    const int c0 = bn + wn + in * 8 + tid4 * 2;
+                    const uint32_t q2 = q4_pack_e4m3x4(
+                        v0[in * 2 + 0] * inv0, v0[in * 2 + 1] * inv0, 0.0f, 0.0f);
+                    bo16[c0 >> 1] = static_cast<uint16_t>(q2 & 0xFFFFu);
+                }
             }
             if (m1 < cnt) {
-                const float w1 = s_w[m1];
-                const size_t o1 = (static_cast<size_t>(s_tok[m1]) * kQ4TopK + s_slot[m1]) * kQ4D;
-                branch_out[o1 + c0]     = w1 * (acc[in][2] * rs0);
-                branch_out[o1 + c0 + 1] = w1 * (acc[in][3] * rs1);
+                const size_t p1_idx = static_cast<size_t>(s_tok[m1]) * kQ4TopK + s_slot[m1];
+                if (tid4 == 0) branch_sc_f16[p1_idx * 64u + blk32] = f32_to_f16(sc1);
+                uint16_t* bo16 = reinterpret_cast<uint16_t*>(
+                    reinterpret_cast<uint8_t*>(branch_out) + p1_idx * kQ4D);
+                #pragma unroll
+                for (int in = 0; in < 4; ++in) {
+                    const int c0 = bn + wn + in * 8 + tid4 * 2;
+                    const uint32_t q2 = q4_pack_e4m3x4(
+                        v1[in * 2 + 0] * inv1, v1[in * 2 + 1] * inv1, 0.0f, 0.0f);
+                    bo16[c0 >> 1] = static_cast<uint16_t>(q2 & 0xFFFFu);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int in = 0; in < 4; ++in) {
+                const int c0 = bn + wn + in * 8 + tid4 * 2;
+                const float rs0 = w2_row_scales[static_cast<size_t>(exp) * kQ4D + c0];
+                const float rs1 = w2_row_scales[static_cast<size_t>(exp) * kQ4D + c0 + 1];
+                if (m0 < cnt) {
+                    const float w0 = s_w[m0];
+                    const size_t o0 = (static_cast<size_t>(s_tok[m0]) * kQ4TopK + s_slot[m0]) * kQ4D;
+                    branch_out[o0 + c0]     = w0 * (acc[in][0] * rs0);
+                    branch_out[o0 + c0 + 1] = w0 * (acc[in][1] * rs1);
+                }
+                if (m1 < cnt) {
+                    const float w1 = s_w[m1];
+                    const size_t o1 = (static_cast<size_t>(s_tok[m1]) * kQ4TopK + s_slot[m1]) * kQ4D;
+                    branch_out[o1 + c0]     = w1 * (acc[in][2] * rs0);
+                    branch_out[o1 + c0 + 1] = w1 * (acc[in][3] * rs1);
+                }
             }
         }
         __syncthreads();
     }
+    q4_pdl_trigger();
 }
 
 // ============================================================================
