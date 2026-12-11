@@ -817,7 +817,7 @@ impl Qwen4GpuEngine {
                                     (&mut sp0 as *mut CUdeviceptr).cast(),
                                     (&mut mm as *mut i32).cast(),
                                 ];
-                                self.launch(
+                                self.launch_pdl(
                                     self.fns.ms_gdn_conv_norm_verify,
                                     64,
                                     c as u32,
@@ -843,7 +843,7 @@ impl Qwen4GpuEngine {
                                     (&mut ro as *mut CUdeviceptr).cast(),
                                     (&mut mm as *mut i32).cast(),
                                 ];
-                                self.launch(
+                                self.launch_pdl(
                                     self.fns.ms_gdn_verify_8col,
                                     64,
                                     c as u32,
@@ -880,7 +880,7 @@ impl Qwen4GpuEngine {
                                     (&mut osc as *mut CUdeviceptr).cast(),
                                     (&mut qf as *mut i32).cast(),
                                 ];
-                                self.launch(
+                                self.launch_pdl(
                                     self.fns.pf_gdn_out_norm,
                                     32,
                                     b as u32,
@@ -1116,13 +1116,13 @@ impl Qwen4GpuEngine {
                                     let mut sb = ms_scr.d_sel_blocks.ptr;
                                     let mut ra: [*mut c_void; 5] = [
                                         (&mut isc as *mut CUdeviceptr).cast(),
-                                        (&mut sm_sub as *mut CUdeviceptr).cast(),
                                         (&mut sp_zero as *mut i32).cast(),
                                         (&mut mstride as *mut i32).cast(),
                                         (&mut sb as *mut CUdeviceptr).cast(),
+                                        (&mut sm_sub as *mut CUdeviceptr).cast(),
                                     ];
                                     self.launch_pdl(
-                                        self.fns.qsa_select_top512_radix,
+                                        self.fns.pf_qsa_select_top512_fast,
                                         1,
                                         sub as u32,
                                         256,

@@ -2194,7 +2194,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_ple_gate_conv_commit(
 // M3. Read-only Multi-Slot GDN Conv1d + SiLU + L2-Norm Verify (`Grid = (64, C)`, `Block = 128`).
 // Does NOT mutate `conv_state`; saves raw `qkv_in` and normalized `(K, V)` into layer snap for 1-launch commit.
 extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_gdn_conv_norm_verify(
-    const float* __restrict__ qkv_in,         // [C * M, 8192]
+    const float* qkv_in,                      // [C * M, 8192] (upstream-written -> no __restrict__ for PDL)
     const uint16_t* __restrict__ conv_w,      // [8192, 4] BF16
     const uint64_t* __restrict__ cs_ptrs,     // [32] conv_state ptrs
     float* __restrict__ qkv_out,              // [C * M, 8192]
@@ -2211,6 +2211,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_gdn_conv_norm_verify(
     const float* cs = reinterpret_cast<const float*>(cs_ptrs[sl]);
     const int sp = slot_pos0[sl];
 
+    // Preload independent ring-state & conv weights before waiting on upstream qkv_in GEMM (SM120 PDL, #742).
     const float s0 = cs[0 * 8192 + ch];
     const float s1 = cs[1 * 8192 + ch];
     const float s2 = cs[2 * 8192 + ch];
@@ -2227,6 +2228,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_gdn_conv_norm_verify(
     const float w1 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x >> 16));
     const float w2 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y));
     const float w3 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y >> 16));
+
+    q4_pdl_wait();
 
     #pragma unroll 1
     for (int t = 0; t < M; ++t) {
@@ -2251,15 +2254,17 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_gdn_conv_norm_verify(
         c1 = c2;
         c2 = x;
     }
+    q4_pdl_trigger();
 }
 
-// M4. Read-only Multi-Slot GDN 8-Col SSM Verify (`Grid = (64, C)`, `Block = 256`, `M <= 8`, `0-ULP`).
+// M4. Read-only Multi-Slot GDN 8-Col SSM Verify (`Grid = (64, C)`, `Block = 256`, `M <= 32`, `0-ULP`).
 // 8x CTA-coarsened (2 CTAs per `(hv, sl)`, 8 tiles x 8 rows = 64 rows/CTA) with coalesced `s_q`, `s_k`, `s_v`
-// SMEM preload (`10,304 B` SMEM -> `4 CTAs/SM`, `0` inner-loop global loads, `#578`).
+// SMEM preload (`10,304 B` SMEM -> `4 CTAs/SM`), `__ldcs` + next-tile prefetch on read-only `S_head`,
+// SM120 PDL preload/trigger, and 32-lane warp-ballot 32-row extension (`#578`, `#742`).
 extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_verify_8col(
-    const float* __restrict__ qkv_norm,       // [C * M, 8192]
-    const float* __restrict__ a_raw,          // [C * M, 32]
-    const float* __restrict__ b_raw,          // [C * M, 32]
+    const float* qkv_norm,                    // [C * M, 8192] (upstream-written -> no __restrict__ for PDL)
+    const float* a_raw,                       // [C * M, 32]
+    const float* b_raw,                       // [C * M, 32]
     const uint16_t* __restrict__ a_log,       // [32]
     const uint16_t* __restrict__ dt_bias,     // [32]
     const uint64_t* __restrict__ ss_ptrs,     // [32] ssm_state ptrs
@@ -2272,11 +2277,14 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_verify_8col(
     const int warp = static_cast<int>(threadIdx.x) >> 5;// 0..7
     const int lane = static_cast<int>(threadIdx.x) & 31;// 0..31
 
+    // Preload independent SSM head pointer, decay params, and tile-0 streaming state before PDL wait (#742).
     const float* S_head = reinterpret_cast<const float*>(ss_ptrs[sl])
         + static_cast<size_t>(hv) * 128u * 128u;
-
     const float al = ptx_exp(bf16_to_f32(a_log[hv]));
     const float db = bf16_to_f32(dt_bias[hv]);
+    const float4* S_tile0 = reinterpret_cast<const float4*>(
+        S_head + static_cast<size_t>(half * 64 + warp) * 128u);
+    float4 s_cur = __ldcs(S_tile0 + lane);
 
     __shared__ float4 s_q[8][32];
     __shared__ float4 s_k[8][32];
@@ -2285,54 +2293,123 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_verify_8col(
     __shared__ float s_bet[8];
 
     const size_t base_row = static_cast<size_t>(sl) * static_cast<size_t>(M);
-    if (warp < M) {
-        const float* base = qkv_norm + (base_row + warp) * 8192u;
-        s_q[warp][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
-        s_k[warp][lane] = reinterpret_cast<const float4*>(base + 2048 + hk * 128)[lane];
-        if (lane < 16) {
-            reinterpret_cast<float4*>(s_v[warp])[lane] =
-                reinterpret_cast<const float4*>(base + 4096u + hv * 128 + half * 64)[lane];
+    q4_pdl_wait();
+
+    if (M <= 8) {
+        if (warp < M) {
+            const float* base = qkv_norm + (base_row + warp) * 8192u;
+            s_q[warp][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
+            s_k[warp][lane] = reinterpret_cast<const float4*>(base + 2048 + hk * 128)[lane];
+            if (lane < 16) {
+                reinterpret_cast<float4*>(s_v[warp])[lane] =
+                    reinterpret_cast<const float4*>(base + 4096u + hv * 128 + half * 64)[lane];
+            }
         }
-    }
-    if (warp == 0 && lane < M) {
-        const size_t r = base_row + lane;
-        const float sp = softplus_f32(a_raw[r * 32u + hv] + db);
-        s_dec[lane] = ptx_exp(-al * sp);
-        s_bet[lane] = sigmoid_f32(b_raw[r * 32u + hv]);
-    }
-    __syncthreads();
+        if (warp == 0 && lane < M) {
+            const size_t r = base_row + lane;
+            const float sp = softplus_f32(a_raw[r * 32u + hv] + db);
+            s_dec[lane] = ptx_exp(-al * sp);
+            s_bet[lane] = sigmoid_f32(b_raw[r * 32u + hv]);
+        }
+        __syncthreads();
 
-    #pragma unroll 1
-    for (int tile = 0; tile < 8; ++tile) {
-        const int loc_row = tile * 8 + warp;
-        const int row = half * 64 + loc_row;
-        const float* S_src = S_head + static_cast<size_t>(row) * 128u;
-        float4 s = reinterpret_cast<const float4*>(S_src)[lane];
         #pragma unroll 1
-        for (int j = 0; j < M; ++j) {
-            const size_t r = base_row + j;
-            const float4 kv = s_k[j][lane];
-            const float v_row = s_v[j][loc_row];
-            const float decay = s_dec[j];
-            const float beta = s_bet[j];
+        for (int tile = 0; tile < 8; ++tile) {
+            const int loc_row = tile * 8 + warp;
+            const int row = half * 64 + loc_row;
+            float4 s = s_cur;
+            if (tile + 1 < 8) {
+                const float4* S_next = reinterpret_cast<const float4*>(
+                    S_head + static_cast<size_t>(half * 64 + (tile + 1) * 8 + warp) * 128u);
+                s_cur = __ldcs(S_next + lane);
+            }
+            #pragma unroll 1
+            for (int j = 0; j < M; ++j) {
+                const size_t r = base_row + j;
+                const float4 kv = s_k[j][lane];
+                const float v_row = s_v[j][loc_row];
+                const float decay = s_dec[j];
+                const float beta = s_bet[j];
 
-            s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
-            float pred = fmaf(s.x, kv.x, fmaf(s.y, kv.y, fmaf(s.z, kv.z, s.w * kv.w)));
-            pred = warp_sum(pred);
-            const float delta = (v_row - pred) * beta;
-            s.x = fmaf(delta, kv.x, s.x);
-            s.y = fmaf(delta, kv.y, s.y);
-            s.z = fmaf(delta, kv.z, s.z);
-            s.w = fmaf(delta, kv.w, s.w);
+                s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
+                float pred = fmaf(s.x, kv.x, fmaf(s.y, kv.y, fmaf(s.z, kv.z, s.w * kv.w)));
+                pred = warp_sum(pred);
+                const float delta = (v_row - pred) * beta;
+                s.x = fmaf(delta, kv.x, s.x);
+                s.y = fmaf(delta, kv.y, s.y);
+                s.z = fmaf(delta, kv.z, s.z);
+                s.w = fmaf(delta, kv.w, s.w);
 
-            const float4 qv = s_q[j][lane];
-            float y = fmaf(s.x, qv.x, fmaf(s.y, qv.y, fmaf(s.z, qv.z, s.w * qv.w)));
-            y = warp_sum(y);
-            if (lane == 0) {
-                raw_out[r * 4096u + hv * 128 + row] = y;
+                const float4 qv = s_q[j][lane];
+                float y = fmaf(s.x, qv.x, fmaf(s.y, qv.y, fmaf(s.z, qv.z, s.w * qv.w)));
+                y = warp_sum(y);
+                if (lane == 0) {
+                    raw_out[r * 4096u + hv * 128 + row] = y;
+                }
+            }
+        }
+    } else {
+        // 32-lane warp-ballot bounded 32-row extension (`8 < M <= 32`, reads `S_head` ONCE, `10,304 B` SMEM, `0-ULP`).
+        const uint32_t m_mask = __ballot_sync(0xffffffffu, lane < M);
+        const int m_clamped = __popc(m_mask);
+        #pragma unroll 1
+        for (int tile = 0; tile < 8; ++tile) {
+            const int loc_row = tile * 8 + warp;
+            const int row = half * 64 + loc_row;
+            float4 s = s_cur;
+            if (tile + 1 < 8) {
+                const float4* S_next = reinterpret_cast<const float4*>(
+                    S_head + static_cast<size_t>(half * 64 + (tile + 1) * 8 + warp) * 128u);
+                s_cur = __ldcs(S_next + lane);
+            }
+            #pragma unroll 1
+            for (int t0 = 0; t0 < m_clamped; t0 += 8) {
+                const int chunk_m = (m_clamped - t0 < 8) ? (m_clamped - t0) : 8;
+                if (warp < chunk_m) {
+                    const float* base = qkv_norm + (base_row + t0 + warp) * 8192u;
+                    s_q[warp][lane] = reinterpret_cast<const float4*>(base + hk * 128)[lane];
+                    s_k[warp][lane] = reinterpret_cast<const float4*>(base + 2048 + hk * 128)[lane];
+                    if (lane < 16) {
+                        reinterpret_cast<float4*>(s_v[warp])[lane] =
+                            reinterpret_cast<const float4*>(base + 4096u + hv * 128 + half * 64)[lane];
+                    }
+                }
+                if (warp == 0 && lane < chunk_m) {
+                    const size_t r = base_row + t0 + lane;
+                    const float sp = softplus_f32(a_raw[r * 32u + hv] + db);
+                    s_dec[lane] = ptx_exp(-al * sp);
+                    s_bet[lane] = sigmoid_f32(b_raw[r * 32u + hv]);
+                }
+                __syncthreads();
+                #pragma unroll 1
+                for (int j = 0; j < chunk_m; ++j) {
+                    const size_t r = base_row + t0 + j;
+                    const float4 kv = s_k[j][lane];
+                    const float v_row = s_v[j][loc_row];
+                    const float decay = s_dec[j];
+                    const float beta = s_bet[j];
+
+                    s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
+                    float pred = fmaf(s.x, kv.x, fmaf(s.y, kv.y, fmaf(s.z, kv.z, s.w * kv.w)));
+                    pred = warp_sum(pred);
+                    const float delta = (v_row - pred) * beta;
+                    s.x = fmaf(delta, kv.x, s.x);
+                    s.y = fmaf(delta, kv.y, s.y);
+                    s.z = fmaf(delta, kv.z, s.z);
+                    s.w = fmaf(delta, kv.w, s.w);
+
+                    const float4 qv = s_q[j][lane];
+                    float y = fmaf(s.x, qv.x, fmaf(s.y, qv.y, fmaf(s.z, qv.z, s.w * qv.w)));
+                    y = warp_sum(y);
+                    if (lane == 0) {
+                        raw_out[r * 4096u + hv * 128 + row] = y;
+                    }
+                }
+                __syncthreads();
             }
         }
     }
+    q4_pdl_trigger();
 }
 
 // M5. All-30-Layer Multi-Slot GDN Conv State Commit in 1 Launch (`Grid = (64, C, 30)`, `Block = 128`).

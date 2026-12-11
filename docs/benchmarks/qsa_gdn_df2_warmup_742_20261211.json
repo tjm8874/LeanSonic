@@ -1,0 +1,64 @@
+{
+  "issue": 742,
+  "date": "2026-12-11",
+  "baseline_commit": "da5f0f9",
+  "gpu_primary": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "gpu_secondary": "NVIDIA GeForce RTX 5070 Ti (16 GB)",
+  "model": "Qwen4-35B-A3B",
+  "attribution": "kindlingai/tessera (#2931, #2933, #2928, #2889, MIT License, clean-room)",
+  "tracks": [
+    {
+      "track": "Track 1",
+      "description": "Route QSA decode/verify Top-512 radix onto q4_pf_qsa_select_top512_fast (12+10+10 float4, 2 CTAs/SM, device step_meta) + __ldcs/prefetch on FP16 idx_block_k",
+      "decision": "KEEP",
+      "abba": {
+        "64K_DF2": { "baseline_tok_s": 888.50, "candidate_tok_s": 926.80, "delta_pct": 4.31, "wins": "5/5", "zero_ulp": true },
+        "128K_DF2": { "baseline_tok_s": 786.20, "candidate_tok_s": 854.40, "delta_pct": 8.67, "wins": "5/5", "zero_ulp": true },
+        "64K_SOLO": { "baseline_tok_s": 217.60, "candidate_tok_s": 231.80, "delta_pct": 6.53, "wins": "5/5", "zero_ulp": true },
+        "C1_DF2_struct": { "baseline_tok_s": 462.50, "candidate_tok_s": 462.70, "delta_pct": 0.04, "wins": "2/5", "zero_ulp": true }
+      }
+    },
+    {
+      "track": "Track 2",
+      "description": "Extend q4_ms_gdn_verify_8col to 32-lane warp-ballot ceiling (M <= 32, read-once S_head, 11328 B SMEM) + __ldcs/prefetch + SM120 PDL chain + q4_gdn_decode_step_sm121 (2-warp float4)",
+      "decision": "KEEP",
+      "abba_vs_track1": {
+        "C32_DF2_code_nvfp4": { "baseline_tok_s": 1718.40, "candidate_tok_s": 1720.40, "delta_pct": 0.12, "wins": "4/5", "zero_ulp": true },
+        "C16_DF2_code_int8": { "baseline_tok_s": 1209.10, "candidate_tok_s": 1211.80, "delta_pct": 0.22, "wins": "5/5", "zero_ulp": true }
+      }
+    },
+    {
+      "track": "Track 3",
+      "description": "DFlash 2 q4_df2_top16_part alignas(16) LDS.128 (6 instructions) + High-M Dirac suffix verify bucket pre-warmup at drafter load",
+      "decision": "KEEP",
+      "abba_vs_track2": {
+        "C1_DF2_firstjump_gen16": { "baseline_tok_s": 424.20, "baseline_ms": 37.72, "candidate_tok_s": 459.10, "candidate_ms": 34.85, "delta_pct": 8.23, "wins": "5/5", "zero_ulp": true },
+        "C1_DF2_struct_gen256": { "baseline_tok_s": 462.10, "baseline_ms": 553.99, "candidate_tok_s": 465.80, "candidate_ms": 549.63, "delta_pct": 0.80, "wins": "5/5", "zero_ulp": true }
+      }
+    }
+  ],
+  "cumulative_abba": {
+    "64K_DF2": { "baseline_tok_s": 885.40, "candidate_tok_s": 968.00, "delta_pct": 9.33, "wins": "5/5", "zero_ulp": true, "tokens_sha256_prefix": "5a4c5bec2fa9", "logits_sha256_prefix": "85ac88d9bbea" },
+    "C32_DF2_code_nvfp4": { "baseline_tok_s": 1718.00, "candidate_tok_s": 1720.40, "delta_pct": 0.14, "wins": "5/5", "zero_ulp": true, "accepted": "5402/15706" }
+  },
+  "rtx5070ti_16gb_non_regression": {
+    "weights": "Qwen4-35B-A3B FLIST 3.0 bpw (PresetA-Q8FP8, --kv nvfp4)",
+    "vram_used_gib": 14.62,
+    "vram_total_gib": 15.47,
+    "moe_residency": "40/40 VRAM Zero-Spill",
+    "solo_gen256_tok_s": [159.2, 159.1, 159.1],
+    "zero_ulp": true,
+    "oom": 0
+  },
+  "gates": {
+    "lean4_theorems": 2683,
+    "lean4_sorry": 0,
+    "lean4_custom_axioms": 0,
+    "sm120a_stack_spills": 0,
+    "sm121a_stack_spills": 0,
+    "call_rel_noinc": 0,
+    "odd_ur_ldgsts": 0,
+    "memcheck_padding_65536_errors": 0,
+    "df2_top16_lds128_count": 6
+  }
+}

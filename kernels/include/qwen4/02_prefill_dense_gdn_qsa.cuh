@@ -2527,18 +2527,21 @@ extern "C" __global__ void q4_pf_gdn_out_norm(
     uint32_t* __restrict__ out_q,          // [B, 1024] packed int8x4 / e4m3x4 or nullptr
     float* __restrict__ out_sc,            // [B, 32] block-128 scales or nullptr
     int quant_fmt) {                       // -1 = off, 0 = i8, 3 = fp8
-    q4_pdl_wait();
     const int hv = blockIdx.x;
     const int t = blockIdx.y;
     const int d = threadIdx.x;
     const size_t idx = static_cast<size_t>(t) * 4096 + hv * 128 + d;
+    // Preload independent norm weight & z-gate before waiting on upstream GDN verify (`raw_out`, #742).
+    const float nw = bf16_to_f32(norm_w[d]);
+    const float z_gate = sigmoid_f32(z_in[idx]);
+    q4_pdl_wait();
     const float o_val = raw_out[idx];
     float o2 = warp_sum(o_val * o_val);
     __shared__ float s_onorm[4];
     if ((d & 31) == 0) s_onorm[d >> 5] = o2;
     __syncthreads();
     const float o_inv = ptx_rsqrt_nr((s_onorm[0] + s_onorm[1] + s_onorm[2] + s_onorm[3]) * (1.0f / 128.0f) + 1e-6f);
-    const float val = (o_val * o_inv * bf16_to_f32(norm_w[d])) * sigmoid_f32(z_in[idx]);
+    const float val = (o_val * o_inv * nw) * z_gate;
     if (out_4096) out_4096[idx] = val;
     const float val_hi = __shfl_down_sync(0xffffffffu, val, 1);
     if (out_bf16 && (d & 1) == 0) {

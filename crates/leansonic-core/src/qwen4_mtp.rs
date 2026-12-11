@@ -397,12 +397,72 @@ impl Qwen4GpuEngine {
             vs.clear_graphs();
         }
         self.dflash2 = Some(df2);
+        // Issue `#742` Track 3 (Tessera `#2889`): Eagerly pre-allocate High-`M` suffix verify
+        // scratch & snapshot buckets (`M = 16..161` bounded by `min(suffix_max + 1, chunk_cap, max_ctx, 256)`)
+        // when ample free VRAM is available, eliminating first-jump `cuMemAlloc` stalls (`0-ULP`).
+        let _ = self.warmup_high_m_suffix_buckets(160);
         eprintln!(
             "[Qwen4DFlash2] Loaded 5-layer block-diffusion drafter ({}) in {:.2}s",
             st_path.display(),
             t0.elapsed().as_secs_f64()
         );
         Ok(true)
+    }
+
+    /// Issue `#742` Track 3 (Tessera `#2889`): Eagerly pre-allocates verify scratch & snapshot
+    /// buffers for High-`M` suffix verify buckets (`M = 16..=min(suffix_max + 1, chunk_cap, max_ctx, 256)`)
+    /// without mutating model state (`pos`, KV cache, GDN states untouched -> `100% 0-ULP`).
+    /// Skips pre-allocation automatically on tight VRAM (`free < 2 GiB` or spilled MoE) so 16 GB cards stay OOM-safe.
+    pub fn warmup_high_m_suffix_buckets(
+        &mut self,
+        suffix_max: usize,
+    ) -> Result<Vec<usize>, String> {
+        if self.spilled_layers > 0 {
+            return Ok(Vec::new());
+        }
+        let (free_vram, total_vram) = self.ctx.mem_info()?;
+        if free_vram < 2 * 1024 * 1024 * 1024 {
+            return Ok(Vec::new());
+        }
+        let compact_16gb = total_vram <= 18 * 1024 * 1024 * 1024;
+        let chunk_cap = if compact_16gb { 128 } else { 256 };
+        let upper = suffix_max
+            .saturating_add(1)
+            .min(chunk_cap)
+            .min(self.max_ctx)
+            .min(256);
+        let buckets: Vec<usize> = [15usize, 32, 64, 96, 128, 160]
+            .into_iter()
+            .map(|s| s + 1)
+            .filter(|&b| b <= upper)
+            .collect();
+        if buckets.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.pf_scratch.is_none() {
+            self.pf_scratch = Some(Q4PrefillScratch::alloc_with_mode(&self.ctx, compact_16gb)?);
+        }
+        let need_logits_bytes = Q4_VERIFY_MAX_B * Q4_VOCAB * 4;
+        if self
+            .d_logits_c4
+            .as_ref()
+            .is_none_or(|buf| buf.byte_len < need_logits_bytes)
+        {
+            self.d_logits_c4 = Some(DeviceBuf::alloc_zeroed(&self.ctx, need_logits_bytes)?);
+        }
+        let need_argmax_bytes = Q4_VERIFY_MAX_B * 4;
+        if self
+            .d_argmax_c4
+            .as_ref()
+            .is_none_or(|buf| buf.byte_len < need_argmax_bytes)
+        {
+            self.d_argmax_c4 = Some(DeviceBuf::alloc_zeroed(&self.ctx, need_argmax_bytes)?);
+        }
+        if self.verify_snap.is_none() {
+            self.verify_snap = Some(Q4VerifySnap::alloc(&self.ctx, &self.layers, self.max_ctx)?);
+        }
+        self.ctx.sync_compute()?;
+        Ok(buckets)
     }
 
     pub fn has_dflash2(&self) -> bool {
@@ -2259,12 +2319,12 @@ impl Qwen4GpuEngine {
                     let mut sb = self.d_sel_blocks.ptr;
                     let mut ra: [*mut c_void; 5] = [
                         (&mut isc as *mut CUdeviceptr).cast(),
-                        (&mut sm as *mut CUdeviceptr).cast(),
                         (&mut sp_zero as *mut i32).cast(),
                         (&mut mstride as *mut i32).cast(),
                         (&mut sb as *mut CUdeviceptr).cast(),
+                        (&mut sm as *mut CUdeviceptr).cast(),
                     ];
-                    self.launch_pdl(self.fns.qsa_select_top512_radix, 1, 1, 256, &mut ra)?;
+                    self.launch_pdl(self.fns.pf_qsa_select_top512_fast, 1, 1, 256, &mut ra)?;
                     sel_ptr = self.d_sel_blocks.ptr;
                 }
             }
@@ -4642,13 +4702,13 @@ impl Qwen4GpuEngine {
                             let mut sb = vsnap.d_sel_blocks_b.ptr;
                             let mut ra: [*mut c_void; 5] = [
                                 (&mut isc as *mut CUdeviceptr).cast(),
-                                (&mut sm as *mut CUdeviceptr).cast(),
                                 (&mut sp_zero as *mut i32).cast(),
                                 (&mut mstride as *mut i32).cast(),
                                 (&mut sb as *mut CUdeviceptr).cast(),
+                                (&mut sm as *mut CUdeviceptr).cast(),
                             ];
                             self.launch_pdl(
-                                self.fns.qsa_select_top512_radix,
+                                self.fns.pf_qsa_select_top512_fast,
                                 1,
                                 b as u32,
                                 256,

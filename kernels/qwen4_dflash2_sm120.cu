@@ -1032,8 +1032,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_top16_part(
     constexpr int kKeep = 6;
     __shared__ float red_m[8];
     __shared__ float red_l[8];
-    __shared__ float sw_v[8][kDf2Top];
-    __shared__ int sw_i[8][kDf2Top];
+    __shared__ alignas(16) float sw_v[8][kDf2Top];
+    __shared__ alignas(16) int sw_i[8][kDf2Top];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1142,14 +1142,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_top16_part(
         out[32] = bm;
         out[33] = bl;
     }
-    float mv[4];
-    int mi[4];
-    #pragma unroll
-    for (int u = 0; u < 4; ++u) {
-        const int idx = lane + u * 32;
-        mv[u] = sw_v[idx >> 4][idx & 15];
-        mi[u] = sw_i[idx >> 4][idx & 15];
-    }
+    // 128-bit vectorized SMEM loads (`2x LDS.128` vs `8x LDS.32`, strict total order `df2_before` -> `0-ULP`, #742).
+    const float4 mv4 = reinterpret_cast<const float4*>(&sw_v[0][0])[lane];
+    const int4 mi4 = reinterpret_cast<const int4*>(&sw_i[0][0])[lane];
+    float mv[4] = {mv4.x, mv4.y, mv4.z, mv4.w};
+    int mi[4] = {mi4.x, mi4.y, mi4.z, mi4.w};
     for (int k = 0; k < kDf2Top; ++k) {
         float bv = mv[0];
         int bi = mi[0];
