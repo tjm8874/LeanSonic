@@ -87,7 +87,9 @@ jobs:
 
       - name: "Gate 2: CUDA/PTX Static Audit & Rust Clippy (-D warnings)"
         run: |
+          python3 ci/check_lean_spec_faithfulness.py --self-test
           python3 ci/check_lean_spec_faithfulness.py spec
+          python3 ci/verify_independent_kernels.py --isolation-only
           python3 ci/measure_lean_coverage.py . --config ci/lean_coverage.toml --baseline ci/lean_coverage_baseline.json --ratchet
           python3 ci/audit_sass.py --self-test
           python3 ci/abba_stat_gate.py --self-test
