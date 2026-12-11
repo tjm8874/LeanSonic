@@ -451,7 +451,7 @@ fn handle_http_connection(
                         )
                     } else {
                         format!(
-                            "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"text\":\"{escaped}\"}},\"finish_reason\":null}}]{cont_usage}}}\n\n"
+                            "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"text\":\"{escaped}\",\"finish_reason\":null}}]{cont_usage}}}\n\n"
                         )
                     };
                     if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
@@ -808,6 +808,112 @@ mod salt_http_tests {
         );
 
         // Clean shutdown.
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn http_completions_sse_frames_valid_json_738() {
+        use crate::config::{parse_json, JsonVal};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sh_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_openai_http_with_listener(listener, "inkling-2-mini".to_string(), sh_srv);
+        });
+
+        fn obj_field<'a>(pairs: &'a [(String, JsonVal)], key: &str) -> Option<&'a JsonVal> {
+            pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        }
+
+        for cont_usage in [false, true] {
+            let body = format!(
+                "{{\"model\":\"inkling-2-mini\",\"prompt\":\"hello world\",\"max_tokens\":4,\"stream\":true,\"stream_options\":{{\"include_usage\":true,\"continuous_usage_stats\":{cont_usage}}}}}"
+            );
+            let req = format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let resp = send_http(addr, &req);
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK"),
+                "expected 200 OK (cont_usage={cont_usage}): {resp}"
+            );
+
+            let mut delta_frames = 0usize;
+            let mut saw_done = false;
+            let mut saw_finish = false;
+            for line in resp.lines() {
+                let Some(payload) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                if payload == "[DONE]" {
+                    saw_done = true;
+                    continue;
+                }
+                let parsed = parse_json(payload).unwrap_or_else(|e| {
+                    panic!(
+                        "invalid JSON in /v1/completions SSE frame (cont_usage={cont_usage}): {e}\npayload={payload}"
+                    )
+                });
+                let JsonVal::Object(ref root) = parsed else {
+                    panic!("SSE frame root must be JSON object: {payload}");
+                };
+                assert!(
+                    matches!(obj_field(root, "object"), Some(JsonVal::Str(s)) if s == "text_completion"),
+                    "expected object=text_completion in {payload}"
+                );
+                let Some(JsonVal::Array(choices)) = obj_field(root, "choices") else {
+                    panic!("missing choices array in {payload}");
+                };
+                if choices.is_empty() {
+                    // Terminal usage-only chunk (`include_usage: true`).
+                    assert!(
+                        matches!(obj_field(root, "usage"), Some(JsonVal::Object(_))),
+                        "empty-choices frame must include usage: {payload}"
+                    );
+                    continue;
+                }
+                let JsonVal::Object(ref c0) = choices[0] else {
+                    panic!("choices[0] must be an object: {payload}");
+                };
+                assert!(
+                    matches!(obj_field(c0, "text"), Some(JsonVal::Str(_))),
+                    "choices[0].text missing or non-string in {payload}"
+                );
+                match obj_field(c0, "finish_reason") {
+                    Some(JsonVal::Null) => {
+                        delta_frames += 1;
+                        if cont_usage {
+                            assert!(
+                                matches!(obj_field(root, "usage"), Some(JsonVal::Object(_))),
+                                "continuous_usage_stats=true delta must include usage: {payload}"
+                            );
+                        }
+                    }
+                    Some(JsonVal::Str(_)) => {
+                        saw_finish = true;
+                    }
+                    other => panic!("unexpected choices[0].finish_reason={other:?} in {payload}"),
+                }
+            }
+            assert!(
+                delta_frames >= 1,
+                "expected >= 1 content delta frame (cont_usage={cont_usage}), got 0"
+            );
+            assert!(
+                saw_finish,
+                "missing terminal finish frame (cont_usage={cont_usage})"
+            );
+            assert!(
+                saw_done,
+                "missing [DONE] sentinel (cont_usage={cont_usage})"
+            );
+        }
+
         shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);
         let _ = handle.join();
