@@ -701,6 +701,11 @@ impl Qwen4GpuEngine {
         } else {
             self.record_verify_forward(b)?;
         }
+        if let Some(df2) = &mut self.dflash2 {
+            if df2.aux_overlap_c1_eligible(b) {
+                df2.mark_aux_precomputed_c1(b);
+            }
+        }
         self.ctx.sync_compute()?;
 
         // Read greedy predictions for all `b` tree nodes and walk the accepted path from root `0`.

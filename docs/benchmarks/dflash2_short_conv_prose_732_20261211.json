@@ -1,0 +1,132 @@
+{
+  "issue": 732,
+  "date_utc": "2026-12-11",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs, 96 MiB L2, 300 W)",
+  "consumer_gpu": "NVIDIA GeForce RTX 5070 Ti 16GB (sm_120a, 70 SMs)",
+  "model": "Qwen4-35B-A3B NVFP4 + DFlash 2 (FR-Spec 65,536-row L2-resident head, spec=7)",
+  "root_cause": "Legacy Stream-0 cuMemcpyHtoD_v2 in note_tokens()/restore_cur_seq_ring() and cuMemsetD8_v2 in reset() raced CU_STREAM_NON_BLOCKING compute_stream quant_head_rows() kernels, reading stale row_ids[r] == -1 which sign-extended to size_t(-1) and quantized garbage scales before lm_head.",
+  "protocol": "N=5 interleaved AB/BA pairs (run 1 warm, gen=256, spec=7) comparing pre-fix 273ded5 (Arm A) vs #732 fix (Arm B), plus gen=1024 reference and 6/6 Solo 0-ULP parity.",
+  "arm_a": "Pre-fix main (273ded5) without Stream-0 sync or negative row_ids bounds guard",
+  "arm_b": "Issue #732 fix (Stream-0 cuStreamSynchronize(null) after note_tokens/reset/restore_cur_seq_ring + raw_r bounds guard in all 4 head-quant kernels + WeaverTree mark_aux_precomputed_c1)",
+  "results_pro5000_72gb_abba_gen256": {
+    "int8_conv": {
+      "arm_a_runs_tok_s": [173.0, 295.0, 337.0, 312.6, 320.8],
+      "arm_b_runs_tok_s": [360.8, 360.5, 360.6, 360.7, 360.9],
+      "arm_a_mean_tok_s": 287.68,
+      "arm_b_mean_tok_s": 360.7,
+      "arm_a_median_tok_s": 312.6,
+      "arm_b_median_tok_s": 360.7,
+      "mean_delta_pct": 25.38,
+      "median_delta_pct": 15.39,
+      "arm_a_acc_pct_range": [28.9, 37.9],
+      "arm_b_acc_pct": 47.2,
+      "arm_b_accepted": "125/265",
+      "arm_b_deterministic_5_of_5": true,
+      "wins": "5/5",
+      "solo_zero_ulp": true
+    },
+    "int8_prose": {
+      "arm_a_runs_tok_s": [261.8, 257.5, 171.6, 342.4, 200.3],
+      "arm_b_runs_tok_s": [343.3, 343.2, 343.4, 343.4, 343.2],
+      "arm_a_mean_tok_s": 246.72,
+      "arm_b_mean_tok_s": 343.3,
+      "arm_a_median_tok_s": 257.5,
+      "arm_b_median_tok_s": 343.3,
+      "mean_delta_pct": 39.15,
+      "median_delta_pct": 33.32,
+      "arm_a_acc_pct_range": [2.9, 44.1],
+      "arm_b_acc_pct": 44.1,
+      "arm_b_accepted": "116/263",
+      "arm_b_deterministic_5_of_5": true,
+      "wins": "5/5",
+      "solo_zero_ulp": true
+    },
+    "nvfp4_conv": {
+      "arm_a_runs_tok_s": [253.3, 328.9, 279.3, 273.7, 285.1],
+      "arm_b_runs_tok_s": [406.4, 406.3, 406.2, 406.4, 406.9],
+      "arm_a_mean_tok_s": 284.06,
+      "arm_b_mean_tok_s": 406.44,
+      "arm_a_median_tok_s": 279.3,
+      "arm_b_median_tok_s": 406.4,
+      "mean_delta_pct": 43.08,
+      "median_delta_pct": 45.51,
+      "arm_a_acc_pct_range": [21.7, 37.5],
+      "arm_b_acc_pct": 51.4,
+      "arm_b_accepted": "144/280",
+      "arm_b_deterministic_5_of_5": true,
+      "wins": "5/5",
+      "solo_zero_ulp": true
+    },
+    "nvfp4_prose": {
+      "arm_a_runs_tok_s": [270.8, 271.1, 275.1, 274.4, 283.3],
+      "arm_b_runs_tok_s": [350.8, 350.9, 351.2, 351.2, 351.0],
+      "arm_a_mean_tok_s": 274.94,
+      "arm_b_mean_tok_s": 351.02,
+      "arm_a_median_tok_s": 274.4,
+      "arm_b_median_tok_s": 351.0,
+      "mean_delta_pct": 27.67,
+      "median_delta_pct": 27.92,
+      "arm_a_acc_pct_range": [24.5, 28.9],
+      "arm_b_acc_pct": 45.8,
+      "arm_b_accepted": "121/264",
+      "arm_b_deterministic_5_of_5": true,
+      "wins": "5/5",
+      "solo_zero_ulp": true
+    },
+    "int8_struct": {
+      "arm_a_runs_tok_s": [981.7, 981.8, 982.1, 981.7, 982.0],
+      "arm_b_runs_tok_s": [981.8, 982.1, 981.9, 981.7, 982.2],
+      "arm_a_mean_tok_s": 981.86,
+      "arm_b_mean_tok_s": 981.94,
+      "arm_a_median_tok_s": 981.8,
+      "arm_b_median_tok_s": 981.9,
+      "mean_delta_pct": 0.01,
+      "median_delta_pct": 0.01,
+      "arm_b_acc_pct": 92.1,
+      "arm_b_accepted": "221/240",
+      "arm_b_deterministic_5_of_5": true,
+      "solo_zero_ulp": true
+    },
+    "nvfp4_struct": {
+      "arm_a_runs_tok_s": [1004.2, 1004.1, 1004.1, 1004.2, 1004.2],
+      "arm_b_runs_tok_s": [1004.3, 1004.6, 1004.5, 1004.5, 1004.1],
+      "arm_a_mean_tok_s": 1004.16,
+      "arm_b_mean_tok_s": 1004.4,
+      "arm_a_median_tok_s": 1004.2,
+      "arm_b_median_tok_s": 1004.5,
+      "mean_delta_pct": 0.02,
+      "median_delta_pct": 0.03,
+      "arm_b_acc_pct": 94.5,
+      "arm_b_accepted": "222/235",
+      "arm_b_deterministic_5_of_5": true,
+      "solo_zero_ulp": true
+    }
+  },
+  "results_pro5000_72gb_gen1024": {
+    "int8_conv": { "tok_s": 391.7, "acc_pct": 52.0, "accepted": "564/1085", "tok_per_win": 2.23, "ms_per_win": 5.7 },
+    "int8_prose": { "tok_s": 334.1, "acc_pct": 47.9, "accepted": "453/945", "tok_per_win": 1.79, "ms_per_win": 5.37 },
+    "nvfp4_conv": { "tok_s": 448.5, "acc_pct": 56.4, "accepted": "641/1136", "tok_per_win": 2.67, "ms_per_win": 5.96 },
+    "nvfp4_prose": { "tok_s": 351.6, "acc_pct": 48.9, "accepted": "491/1004", "tok_per_win": 1.92, "ms_per_win": 5.46 }
+  },
+  "results_rtx5070ti_16gb_gen128": {
+    "vram_used_gib_nvfp4": 13.62,
+    "vram_used_gib_int8": 13.66,
+    "vram_total_gib": 15.47,
+    "moe_residency": "26/40 VRAM + 14/40 HostPinned",
+    "nvfp4_conv": { "tok_s": 157.8, "acc_pct": 93.0, "accepted": "106/114", "oom_count": 0, "solo_zero_ulp": true },
+    "nvfp4_prose": { "tok_s": 95.4, "acc_pct": 49.6, "accepted": "67/135", "oom_count": 0, "solo_zero_ulp": true },
+    "int8_prose": { "tok_s": 77.8, "acc_pct": 50.0, "accepted": "58/116", "oom_count": 0, "solo_zero_ulp": true },
+    "int8_conv_frspec_65536": { "tok_s": 185.3, "acc_pct": 78.4, "accepted": "80/102", "oom_count": 0, "solo_zero_ulp": true }
+  },
+  "sanitizers": {
+    "memcheck_padding_65536": "0 errors",
+    "synccheck": "0 errors",
+    "racecheck": "0 hazards"
+  },
+  "lean4_gate1": {
+    "theorem": "LeanSonic.Proofs.q4_df2_compact_row_id_guard_and_zero_ulp_732",
+    "total_theorems": 2619,
+    "sorry_count": 0,
+    "custom_axioms": 0
+  }
+}
