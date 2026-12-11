@@ -233,6 +233,8 @@ struct Q4Kernels {
     bq_hc_up_mix4_b8: CUfunction,
     vf_fp8_hc_down_inj_b8: CUfunction,
     vf_fp8_hc_up_mix4_b8: CUfunction,
+    vf_fp8_hc_low_reduce_quant: CUfunction,
+    vf_fp8_hc_up_mix4_b64: CUfunction,
     vf_bq_gemm_tc_m16: CUfunction,
     vf_bq_gemm_multi4_tc_m16: CUfunction,
     vf_bq_gemm_multi4_tc_b8: CUfunction,
@@ -466,6 +468,8 @@ impl Q4Kernels {
             bq_hc_up_mix4_b8: load("q4_bq_hc_up_mix4_b8")?,
             vf_fp8_hc_down_inj_b8: load("q4_vf_fp8_hc_down_inj_b8")?,
             vf_fp8_hc_up_mix4_b8: load("q4_vf_fp8_hc_up_mix4_b8")?,
+            vf_fp8_hc_low_reduce_quant: load("q4_vf_fp8_hc_low_reduce_quant")?,
+            vf_fp8_hc_up_mix4_b64: load("q4_vf_fp8_hc_up_mix4_b64")?,
             vf_bq_gemm_tc_m16: load("q4_vf_bq_gemm_tc_m16")?,
             vf_bq_gemm_multi4_tc_m16: load("q4_vf_bq_gemm_multi4_tc_m16")?,
             vf_bq_gemm_multi4_tc_b8: load("q4_vf_bq_gemm_multi4_tc_b8")?,
@@ -1119,6 +1123,7 @@ struct Q4MsVerifySnap {
     h_slot_meta: PinnedHostBuf, // [64] i32: [0..32]=slot_pos0, [32..64]=commit_keeps
     d_slot_pos0: DeviceBuf,     // [32] i32
     d_commit_keeps: DeviceBuf,  // [32] i32
+    ple_key_snap: DeviceBuf,    // [max_b, 8192] F32 (Issue #730: disjoint from pf_scratch arena)
     qsa_idx_k_snap: DeviceBuf,  // [10, max_b, 128] F32 (Issue #669 Track 2)
     qsa_idx_q_b: DeviceBuf,     // [max_b, 4, 128] F32 (Issue #669 Track 2)
     verify_graphs: std::collections::HashMap<(usize, usize, bool), CapturedGraphExec>,
@@ -1367,6 +1372,17 @@ impl Qwen4GpuEngine {
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
+        self.reset_impl(false)
+    }
+
+    /// Resets ONLY the currently swapped-in slot (`active_slot`) without wiping other slots'
+    /// `DFlash 2` `seq_state` rings (`#730` Step 1: prevents `reset_slot(0)` / `prefill_slot(0)`
+    /// from clobbering concurrent slots `1..C-1`).
+    pub(super) fn reset_active_slot_only(&mut self) -> Result<(), String> {
+        self.reset_impl(true)
+    }
+
+    fn reset_impl(&mut self, slot_only: bool) -> Result<(), String> {
         self.ctx.bind_current()?;
         self.sync_pending_gdn_commit()?;
         self.ctx.sync_compute()?;
@@ -1385,7 +1401,7 @@ impl Qwen4GpuEngine {
             self.ssm_parity = 0;
         }
         if let Some(df2) = &mut self.dflash2 {
-            if self.active_slot == 0 {
+            if !slot_only && self.active_slot == 0 {
                 df2.reset();
             } else {
                 df2.reset_cur_seq();
@@ -2808,6 +2824,8 @@ impl Qwen4GpuEngine {
                 dense_quant::Q4DenseFmt::Fp8 | dense_quant::Q4DenseFmt::Q8
             );
         if fast_tc_hc {
+            let use_bm64 =
+                b >= 32 && hc_norm_ptr != self.d_hc_norm.ptr && self.pf_scratch.is_some();
             let b_flagged = if md.fmt == dense_quant::Q4DenseFmt::Q8 {
                 b | 0x4000_0000
             } else {
@@ -2835,6 +2853,55 @@ impl Qwen4GpuEngine {
             ];
             let gx_dn = 256u32 + if inj != 0 && hi != 0 { 16 } else { 0 };
             self.launch_pdl(self.fns.vf_fp8_hc_down_inj_b8, gx_dn, gy16, 128, &mut a_dn)?;
+
+            if use_bm64 {
+                // Issue #730: Pre-reduce `hc_low [B, 8, 256]` ONCE into L2-hot `flist_xq`/`flist_xsc`
+                // (`256x` less `hc_low` traffic) and launch `BM=64` weight-reuse `mix_up` (`100% 0-ULP`!).
+                let pf = self.pf_scratch.as_ref().unwrap();
+                let mut hl_q = hc_low_ptr;
+                let mut xq_l = pf.flist_xq.ptr;
+                let mut xsc_l = pf.flist_xsc.ptr;
+                let mut hi_q = if block_inj.is_some() { hc_inj_ptr } else { 0 };
+                let mut bb_q = b_flagged;
+                let mut a_pre: [*mut c_void; 5] = [
+                    (&mut hl_q as *mut CUdeviceptr).cast(),
+                    (&mut xq_l as *mut CUdeviceptr).cast(),
+                    (&mut xsc_l as *mut CUdeviceptr).cast(),
+                    (&mut hi_q as *mut CUdeviceptr).cast(),
+                    (&mut bb_q as *mut i32).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.vf_fp8_hc_low_reduce_quant,
+                    b as u32,
+                    1,
+                    64,
+                    &mut a_pre,
+                )?;
+
+                let mut wum = mu.main.ptr;
+                let mut wus = mu.scales_f16.ptr;
+                let mut xq_u = pf.flist_xq.ptr;
+                let mut xsc_u = pf.flist_xsc.ptr;
+                let mut hn_u = hc_norm_ptr;
+                let mut ox = out_x_ptr;
+                let mut bb_u = b_flagged;
+                let mut a_up: [*mut c_void; 7] = [
+                    (&mut wum as *mut CUdeviceptr).cast(),
+                    (&mut wus as *mut CUdeviceptr).cast(),
+                    (&mut xq_u as *mut CUdeviceptr).cast(),
+                    (&mut xsc_u as *mut CUdeviceptr).cast(),
+                    (&mut hn_u as *mut CUdeviceptr).cast(),
+                    (&mut ox as *mut CUdeviceptr).cast(),
+                    (&mut bb_u as *mut i32).cast(),
+                ];
+                return self.launch_pdl(
+                    self.fns.vf_fp8_hc_up_mix4_b64,
+                    (Q4_D / 8) as u32,
+                    (b as u32).div_ceil(64),
+                    128,
+                    &mut a_up,
+                );
+            }
 
             let mut wum = mu.main.ptr;
             let mut wus = mu.scales_f16.ptr;

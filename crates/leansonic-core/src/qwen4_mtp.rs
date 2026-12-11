@@ -3141,7 +3141,8 @@ impl Qwen4GpuEngine {
         let mut ra = rows_a;
         let mut rb = rows_b;
         let mut c = cols;
-        let mut bb = b;
+        let use_r4m16 = cols == 2048 && b >= 16;
+        let mut bb = if use_r4m16 { b | 0x4000_0000 } else { b };
         let mut pa = post_op_a;
         let mut pb = post_op_b;
         let mut xqo = xq_out;
@@ -3161,17 +3162,20 @@ impl Qwen4GpuEngine {
             (&mut xqo as *mut CUdeviceptr).cast(),
             (&mut xso as *mut CUdeviceptr).cast(),
         ];
-        let mut gx = ((rows_a + rows_b) as u32).div_ceil(2);
+        let mut gx = if use_r4m16 {
+            ((rows_a + rows_b) as u32).div_ceil(4)
+        } else {
+            ((rows_a + rows_b) as u32).div_ceil(2)
+        };
         if xq_out != 0 && xsc_out != 0 {
             gx = gx.max((cols as u32) >> 7);
         }
-        self.launch_pdl(
-            self.fns.bf16_gemv_small_pair_b8,
-            gx,
-            (b as u32).div_ceil(8),
-            256,
-            &mut args,
-        )
+        let gy = if use_r4m16 {
+            (b as u32).div_ceil(16)
+        } else {
+            (b as u32).div_ceil(8)
+        };
+        self.launch_pdl(self.fns.bf16_gemv_small_pair_b8, gx, gy, 256, &mut args)
     }
 
     pub(super) fn ensure_verify_xq_i8(

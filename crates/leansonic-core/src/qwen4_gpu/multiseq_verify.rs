@@ -111,6 +111,7 @@ impl Qwen4GpuEngine {
             h_slot_meta: PinnedHostBuf::alloc_zeroed(&self.ctx, 64 * 4)?,
             d_slot_pos0: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 4)?,
             d_commit_keeps: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 4)?,
+            ple_key_snap: DeviceBuf::alloc_zeroed(&self.ctx, max_b * Q4_HC_D * 4)?,
             qsa_idx_k_snap: DeviceBuf::alloc_zeroed(&self.ctx, 10 * max_b * 128 * 4)?,
             qsa_idx_q_b: DeviceBuf::alloc_zeroed(&self.ctx, max_b * 4 * 128 * 4)?,
             verify_graphs: std::collections::HashMap::new(),
@@ -251,6 +252,21 @@ impl Qwen4GpuEngine {
         let h_tok_meta = unsafe { core::slice::from_raw_parts_mut(h_tok_ptr, 256 + 512) };
         let mut slot_pos0_arr = [0i32; 32];
         let mut ple_hist_after = [[(0i64, 0i64); 8]; 32];
+        let ple_ref = self.layers[1].ple.as_ref().ok_or("missing L1 PLE")?;
+        let ple_ram_shards: Option<Vec<(&[u8], bool)>> =
+            if ple_ref.quant_table.is_none() && ple_ref.ssd_store.is_none() {
+                let mut v = Vec::with_capacity(ple_ref.shard_keys.len());
+                for key in &ple_ref.shard_keys {
+                    let tv = self
+                        .sharded
+                        .get(key)
+                        .ok_or_else(|| format!("missing {key}"))?;
+                    v.push((tv.data, tv.dtype == "F8_E4M3"));
+                }
+                Some(v)
+            } else {
+                None
+            };
         for (si, &sl) in slots.iter().enumerate() {
             let (mut p1, mut p2, pos0) = if sl == 0 {
                 (self.ple_prev1, self.ple_prev2, self.pos)
@@ -289,13 +305,25 @@ impl Qwen4GpuEngine {
                     let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
                     let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
                     let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
-                    let _ = fp8_lut;
-                    self.layers[1].ple.as_ref().unwrap().read_row_f32(
-                        &self.sharded,
-                        shard_idx,
-                        row_idx,
-                        &mut dst[h * 128..(h + 1) * 128],
-                    )?;
+                    let out_h = &mut dst[h * 128..(h + 1) * 128];
+                    if let Some(ref shards) = ple_ram_shards {
+                        let (data, is_fp8) = shards[shard_idx];
+                        if is_fp8 {
+                            let row_u8 = &data[row_idx * 128..(row_idx + 1) * 128];
+                            for j in 0..128 {
+                                out_h[j] = fp8_lut[row_u8[j] as usize];
+                            }
+                        } else {
+                            let off = row_idx * 256;
+                            let row_b = &data[off..off + 256];
+                            for j in 0..128 {
+                                let u = u16::from_le_bytes([row_b[j * 2], row_b[j * 2 + 1]]);
+                                out_h[j] = f32::from_bits((u as u32) << 16);
+                            }
+                        }
+                    } else {
+                        ple_ref.read_row_f32(&self.sharded, shard_idx, row_idx, out_h)?;
+                    }
                 }
             }
         }
@@ -311,7 +339,6 @@ impl Qwen4GpuEngine {
         let pf_x = pf.x.ptr;
         let pf_branch = pf.branch.ptr;
         let pf_ple_emb = pf.ple_emb.ptr;
-        let pf_ple_key = pf.ple_key.ptr;
         let pf_ple_val = pf.ple_val.ptr;
         let pf_qkv = pf.qkv.ptr;
         let pf_qkv_norm = pf.qkv_norm.ptr;
@@ -421,6 +448,7 @@ impl Qwen4GpuEngine {
         let snap_max_b = vsnap.max_b;
         let d_slot_pos0 = vsnap.d_slot_pos0.ptr;
         let d_commit_keeps = vsnap.d_commit_keeps.ptr;
+        let ple_key_snap = vsnap.ple_key_snap.ptr;
         let gdn_qkv_raw_base = vsnap.gdn_qkv_raw.ptr;
         let gdn_kv_norm_base = vsnap.gdn_kv_norm.ptr;
         let gdn_a_base = vsnap.gdn_a.ptr;
@@ -625,12 +653,13 @@ impl Qwen4GpuEngine {
                         }
                     }
 
-                    // Layer 1 PLE (read-only verify; saves ring entries into pf_ple_key for commit)
+                    // Layer 1 PLE (read-only verify; saves ring entries into dedicated `ple_key_snap`
+                    // disjoint from `pf_scratch.phase_arena` so QSA/GDN layers never clobber it, #730).
                     if let Some(ple) = &self.layers[l].ple {
                         self.gemv_b8(
                             ple.key_proj.ptr,
                             pf_ple_emb,
-                            pf_ple_key,
+                            ple_key_snap,
                             Q4_HC_D as i32,
                             Q4_D as i32,
                             b_i32,
@@ -646,7 +675,7 @@ impl Qwen4GpuEngine {
                             0,
                         )?;
                         let mut hc = pf_hc;
-                        let mut kr = pf_ple_key;
+                        let mut kr = ple_key_snap;
                         let mut vr = pf_ple_val;
                         let mut nk = ple.norm_key.ptr;
                         let mut nq = ple.norm_query.ptr;
@@ -1635,7 +1664,7 @@ impl Qwen4GpuEngine {
             self.ctx.compute_stream
         };
         {
-            let mut ks = pf_ple_key;
+            let mut ks = ple_key_snap;
             let mut ch_ptrs = d_slot_ptrs;
             let mut sp0 = d_slot_pos0;
             let mut ck = d_commit_keeps;

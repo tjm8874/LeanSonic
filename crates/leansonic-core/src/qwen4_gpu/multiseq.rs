@@ -373,7 +373,7 @@ impl Qwen4GpuEngine {
             let _ = df2.select_seq(slot);
         }
         self.swap_slot_state(slot);
-        let res = self.reset();
+        let res = self.reset_active_slot_only();
         self.swap_slot_state(slot);
         if let Some(df2) = &mut self.dflash2 {
             let _ = df2.select_seq(0);
@@ -423,7 +423,7 @@ impl Qwen4GpuEngine {
         }
         self.swap_slot_state(slot);
         let res = self
-            .reset()
+            .reset_active_slot_only()
             .and_then(|_| self.forward_prefill(tokens, true));
         self.swap_slot_state(slot);
         if let Some(df2) = &mut self.dflash2 {

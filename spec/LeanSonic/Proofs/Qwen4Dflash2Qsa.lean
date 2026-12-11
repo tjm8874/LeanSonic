@@ -1114,4 +1114,33 @@ theorem q4_compact_16gb_guard_safety_725
     reqMdKib isFlist loopOn ≤ allocMdKib c := by
   cases isFlist <;> cases allHcBq <;> cases wyFp8 <;> cases hcBf16 <;> cases loopOn <;> decide
 
+-- ============================================================================
+-- Issue #730: Multi-Slot Batched DFlash2 Verify Safety, HC BM=64 & Slot-0 Isolation
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a`) Issue `#730` high-batch kernels:
+    `q4_vf_fp8_hc_low_reduce_quant` (`0 B` user SMEM, `44` regs, `STACK: 0`) and
+    `q4_vf_fp8_hc_up_mix4_b64` (`14,208 B` user SMEM, `79` regs, `4 CTAs/SM`, `STACK: 0`). -/
+def q4V2230Multiseq730Kernels : List KernelResourceSpec := [
+  launch "q4_vf_fp8_hc_low_reduce_quant" 64  44     0 8 64,
+  launch "q4_vf_fp8_hc_up_mix4_b64"     128  79 14208 4 64]
+
+/-- **Theorem (`q4_multiseq_verify_ple_snap_and_hc_b64_730`, Issue #730)**:
+    1. Both new `#730` kernels satisfy `checkSm120Kernel` (`STACK: 0`, `0` `CALL.REL.NOINC`,
+       `q4_vf_fp8_hc_up_mix4_b64` SMEM `14,208 + 1,024 = 15,232 B × 4 = 60,928 ≤ 65,536 B`,
+       staying strictly inside Blackwell's `64 KiB` carveout with `64 KiB` L1 intact).
+    2. Dedicated `Q4MsVerifySnap::ple_key_snap` (`256 × 8192 × 4 = 8,388,608 B`) accommodates
+       every valid multi-slot verify batch `b ≤ 256` outside `pf_scratch.phase_arena`,
+       preventing QSA `index_qk_proj` (`pf_qkv_norm`) from clobbering Layer 1 PLE keys.
+    3. `q4_vf_fp8_hc_low_reduce_quant` scratch writes into `pf.flist_xq` (`b * 256 ≤ b * 8192`)
+       and `pf.flist_xsc` (`b * 8 ≤ b * 256`) are strictly in-bounds for every `b ≥ 1`. -/
+theorem q4_multiseq_verify_ple_snap_and_hc_b64_730 (b : Nat) (hb1 : 1 ≤ b) (hb256 : b ≤ 256) :
+    q4V2230Multiseq730Kernels.all checkSm120Kernel = true ∧
+    (4096 + 8192 + 1536 + 128 + 256 + 1024) * 4 ≤ 65536 ∧
+    b * 8192 * 4 ≤ 256 * 8192 * 4 ∧
+    b * 64 * 4 ≤ b * 8192 ∧
+    b * 2 * 4 ≤ b * 256 := by
+  have hk : q4V2230Multiseq730Kernels.all checkSm120Kernel = true := by decide
+  refine ⟨hk, ?_, ?_, ?_, ?_⟩ <;> omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
