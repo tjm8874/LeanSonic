@@ -363,22 +363,27 @@ fn handle_http_connection(
                 }
             };
 
-            // Pre-stream request validation (#654): reject `context_length_exceeded` and invalid
-            // inputs with HTTP 400 + OpenAI error JSON BEFORE acquiring a slot or sending any
-            // `HTTP/1.1 200 OK` SSE header byte.
-            if let Err(pre_err) = backend.validate_request(&req) {
-                if salt_reserved_ephemeral > 0 {
-                    salt.release_ephemeral(salt_reserved_ephemeral, prompt_tokens_est);
+            // Pre-stream request validation & single-pass BPE preparation (#654, #752): reject
+            // `context_length_exceeded` and invalid inputs with HTTP 400 + OpenAI error JSON
+            // BEFORE acquiring a slot or sending any `HTTP/1.1 200 OK` SSE header byte, and retain
+            // request-scoped `prepared_prompt_ids` to move directly into generation (dropped
+            // automatically on 429 lease rejection or client disconnect).
+            let prepared_prompt_ids = match backend.prepare_request(&req) {
+                Ok(ids) => ids,
+                Err(pre_err) => {
+                    if salt_reserved_ephemeral > 0 {
+                        salt.release_ephemeral(salt_reserved_ephemeral, prompt_tokens_est);
+                    }
+                    let payload = format!(
+                        "{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"code\":\"{}\"}}}}",
+                        json_escape(&pre_err.message),
+                        json_escape(pre_err.error_type),
+                        json_escape(pre_err.code),
+                    );
+                    write_json_response(&mut stream, "400 Bad Request", &payload);
+                    return;
                 }
-                let payload = format!(
-                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"code\":\"{}\"}}}}",
-                    json_escape(&pre_err.message),
-                    json_escape(pre_err.error_type),
-                    json_escape(pre_err.code),
-                );
-                write_json_response(&mut stream, "400 Bad Request", &payload);
-                return;
-            }
+            };
 
             let Some(lease) = leases.try_acquire() else {
                 if salt_reserved_ephemeral > 0 {
@@ -426,12 +431,15 @@ fn handle_http_connection(
                 let mut write_failed = false;
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let cancel_cb = std::sync::Arc::clone(&cancel);
-                let prompt_tokens_est = tokenize_prompt(&req.prompt).len();
+                let prompt_tokens_est = prepared_prompt_ids
+                    .as_ref()
+                    .map_or_else(|| tokenize_prompt(&req.prompt).len(), Vec::len);
                 let mut streamed_chunks = 0usize;
-                let gen_res = backend.generate_stream_cancellable(
+                let gen_res = backend.generate_prepared_stream_cancellable(
                     &req,
                     lease.slot_id,
                     cancel,
+                    prepared_prompt_ids,
                     &mut |ev| {
                         if write_failed {
                             return;
@@ -531,7 +539,13 @@ fn handle_http_connection(
                     _ => {}
                 }
             } else {
-                let out = match backend.generate(&req, lease.slot_id, &mut |_| {}) {
+                let out = match backend.generate_prepared_stream_cancellable(
+                    &req,
+                    lease.slot_id,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    prepared_prompt_ids,
+                    &mut |_| {},
+                ) {
                     Ok(o) => o,
                     Err(err_msg) => {
                         let status = if err_msg.contains("exceed") || err_msg.contains("empty") {
@@ -1284,6 +1298,197 @@ mod salt_http_tests {
         assert!(
             !reached_visible.load(Ordering::Acquire),
             "backend must abort before reaching visible output after thinking-phase disconnect"
+        );
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn http_prepared_prompt_ids_single_encode_stream_and_nonstream_752() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct SingleEncodeProbeBackend {
+            max_ctx: usize,
+            encode_calls: Arc<AtomicUsize>,
+            generate_calls: Arc<AtomicUsize>,
+            reused_prepared_calls: Arc<AtomicUsize>,
+        }
+
+        impl SingleEncodeProbeBackend {
+            fn encode_mock(&self, req: &GenerationRequest) -> Vec<u32> {
+                self.encode_calls.fetch_add(1, Ordering::Relaxed);
+                let effort_tag: u32 = match req.reasoning_effort.as_deref() {
+                    Some("high") => 9001,
+                    Some("off") => 9000,
+                    _ => 9002,
+                };
+                let mut ids = vec![effort_tag];
+                for word in req.prompt.split_whitespace() {
+                    let h = word
+                        .bytes()
+                        .fold(17u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+                    ids.push(h);
+                }
+                ids
+            }
+        }
+
+        impl ServingBackend for SingleEncodeProbeBackend {
+            fn backend_label(&self) -> String {
+                "single-encode-probe-752".to_string()
+            }
+            fn model_ids(&self) -> Vec<String> {
+                vec!["qwen4-35b-a3b".to_string()]
+            }
+            fn prepare_request(
+                &self,
+                req: &GenerationRequest,
+            ) -> Result<Option<Vec<u32>>, PreStreamError> {
+                let ids = self.encode_mock(req);
+                let max_new = req.max_tokens.clamp(1, 32768);
+                if ids.len() + max_new > self.max_ctx {
+                    return Err(PreStreamError::context_length_exceeded(
+                        ids.len(),
+                        max_new,
+                        self.max_ctx,
+                    ));
+                }
+                Ok(Some(ids))
+            }
+            fn validate_request(&self, req: &GenerationRequest) -> Result<(), PreStreamError> {
+                self.prepare_request(req).map(|_| ())
+            }
+            fn generate(
+                &self,
+                req: &GenerationRequest,
+                slot_id: usize,
+                on_delta: &mut dyn FnMut(&str),
+            ) -> Result<GenerationOutput, String> {
+                self.generate_prepared_stream_cancellable(
+                    req,
+                    slot_id,
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                    &mut |ev| {
+                        if let StreamDelta::Visible(s) = ev {
+                            on_delta(s);
+                        }
+                    },
+                )
+            }
+            fn generate_prepared_stream_cancellable(
+                &self,
+                req: &GenerationRequest,
+                _slot_id: usize,
+                _cancel: Arc<AtomicBool>,
+                prepared_prompt_ids: Option<Vec<u32>>,
+                on_event: &mut dyn FnMut(StreamDelta<'_>),
+            ) -> Result<GenerationOutput, String> {
+                self.generate_calls.fetch_add(1, Ordering::Relaxed);
+                let prompt_ids = match prepared_prompt_ids {
+                    Some(ids) => {
+                        self.reused_prepared_calls.fetch_add(1, Ordering::Relaxed);
+                        ids
+                    }
+                    None => self.encode_mock(req),
+                };
+                let prompt_len = prompt_ids.len();
+                let tag = format!("tag={}:len={prompt_len}", prompt_ids[0]);
+                on_event(StreamDelta::Visible(&tag));
+                Ok(GenerationOutput {
+                    model: "qwen4-35b-a3b".to_string(),
+                    text: tag,
+                    reasoning_content: String::new(),
+                    token_ids: vec![42],
+                    step_logit_bits: Vec::new(),
+                    prefill_chunks_executed: 1,
+                    finish_reason: FinishReason::Stop,
+                    usage: OpenAiUsage::new(prompt_len, 1),
+                    elapsed_ms: 0.5,
+                })
+            }
+        }
+
+        let encode_calls = Arc::new(AtomicUsize::new(0));
+        let generate_calls = Arc::new(AtomicUsize::new(0));
+        let reused_prepared_calls = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(SingleEncodeProbeBackend {
+            max_ctx: 8,
+            encode_calls: Arc::clone(&encode_calls),
+            generate_calls: Arc::clone(&generate_calls),
+            reused_prepared_calls: Arc::clone(&reused_prepared_calls),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sh_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_openai_http_with_listener_and_backend(
+                listener,
+                "qwen4-35b-a3b".to_string(),
+                backend,
+                sh_srv,
+            );
+        });
+
+        // 1. Accepted stream=true request at exact max_ctx (4 prompt tokens + 4 max_tokens == 8):
+        //    MUST run BPE encode strictly ONCE and reuse prepared prompt_ids!
+        let b1 = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"alpha beta gamma\"}],\"max_tokens\":4,\"reasoning_effort\":\"high\",\"stream\":true}";
+        let r1 = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b1}",
+                b1.len()
+            ),
+        );
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+        assert!(r1.contains("tag=9001:len=4"), "{r1}");
+        assert_eq!(
+            encode_calls.load(Ordering::Relaxed),
+            1,
+            "stream=true must encode once"
+        );
+        assert_eq!(reused_prepared_calls.load(Ordering::Relaxed), 1);
+
+        // 2. Accepted stream=false request with different effort: MUST also encode strictly ONCE!
+        let b2 = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"one two\"}],\"max_tokens\":4,\"reasoning_effort\":\"off\",\"stream\":false}";
+        let r2 = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b2}",
+                b2.len()
+            ),
+        );
+        assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");
+        assert!(r2.contains("tag=9000:len=3"), "{r2}");
+        assert_eq!(
+            encode_calls.load(Ordering::Relaxed),
+            2,
+            "stream=false must encode once"
+        );
+        assert_eq!(reused_prepared_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(generate_calls.load(Ordering::Relaxed), 2);
+
+        // 3. Overflow request (max_ctx + 1 = 9 > 8) with stream=true: MUST return HTTP 400
+        //    BEFORE SSE headers and NEVER invoke generate!
+        let b3 = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"a b c d\"}],\"max_tokens\":4,\"stream\":true}";
+        let r3 = send_http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b3}",
+                b3.len()
+            ),
+        );
+        assert!(r3.starts_with("HTTP/1.1 400 Bad Request"), "{r3}");
+        assert!(r3.contains("context_length_exceeded"), "{r3}");
+        assert_eq!(encode_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            generate_calls.load(Ordering::Relaxed),
+            2,
+            "rejected request must not generate"
         );
 
         shutdown.store(true, Ordering::Release);

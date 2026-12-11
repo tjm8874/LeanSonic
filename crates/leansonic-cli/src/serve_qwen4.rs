@@ -880,10 +880,10 @@ impl ServingBackend for Qwen4BatchServingBackend {
         vec!["qwen4-35b-a3b".to_string()]
     }
 
-    fn validate_request(
+    fn prepare_request(
         &self,
         req: &GenerationRequest,
-    ) -> Result<(), leansonic_core::serving::PreStreamError> {
+    ) -> Result<Option<Vec<u32>>, leansonic_core::serving::PreStreamError> {
         let effort = if req.thinking_disabled() {
             "off"
         } else {
@@ -904,7 +904,14 @@ impl ServingBackend for Qwen4BatchServingBackend {
                 ),
             );
         }
-        Ok(())
+        Ok(Some(prompt_ids))
+    }
+
+    fn validate_request(
+        &self,
+        req: &GenerationRequest,
+    ) -> Result<(), leansonic_core::serving::PreStreamError> {
+        self.prepare_request(req).map(|_| ())
     }
 
     fn generate(
@@ -933,8 +940,19 @@ impl ServingBackend for Qwen4BatchServingBackend {
     fn generate_stream_cancellable(
         &self,
         req: &GenerationRequest,
+        slot_id: usize,
+        cancel: Arc<AtomicBool>,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_prepared_stream_cancellable(req, slot_id, cancel, None, on_event)
+    }
+
+    fn generate_prepared_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
         _slot_id: usize,
         cancel: Arc<AtomicBool>,
+        prepared_prompt_ids: Option<Vec<u32>>,
         on_event: &mut dyn FnMut(StreamDelta<'_>),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
@@ -946,14 +964,17 @@ impl ServingBackend for Qwen4BatchServingBackend {
                 .unwrap_or(&self.default_effort)
         };
         let thinking_off = is_qwen_thinking_disabled_effort(effort);
-        let prompt_ids = self
-            .tok
-            .encode_qwen4_chat_turns(&request_chat_turns(req), effort);
+        let prompt_ids = match prepared_prompt_ids {
+            Some(ids) => ids,
+            None => self
+                .tok
+                .encode_qwen4_chat_turns(&request_chat_turns(req), effort),
+        };
+        let prompt_len = prompt_ids.len();
         let max_new = req.max_tokens.clamp(1, 32768);
-        if prompt_ids.len() + max_new > self.max_ctx {
+        if prompt_len + max_new > self.max_ctx {
             return Err(format!(
-                "prompt_tokens ({}) + max_tokens ({max_new}) exceeds server max_ctx ({})",
-                prompt_ids.len(),
+                "prompt_tokens ({prompt_len}) + max_tokens ({max_new}) exceeds server max_ctx ({})",
                 self.max_ctx
             ));
         }
@@ -965,7 +986,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
                 .lock()
                 .map_err(|_| "Qwen4 batch scheduler channel poisoned".to_string())?;
             tx.send(Q4Job {
-                prompt: prompt_ids.clone(),
+                prompt: prompt_ids,
                 max_new,
                 starts_in_thinking: !thinking_off,
                 reasoning_budget_tokens: req.reasoning_budget_tokens,
@@ -1063,14 +1084,14 @@ impl ServingBackend for Qwen4BatchServingBackend {
             FinishReason::Length
         };
         let chunk_div = self.yield_cfg.chunk_rows.max(1);
-        let usage = OpenAiUsage::new(prompt_ids.len(), generated.len());
+        let usage = OpenAiUsage::new(prompt_len, generated.len());
         Ok(GenerationOutput {
             model: "qwen4-35b-a3b".to_string(),
             text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
-            prefill_chunks_executed: prompt_ids.len().div_ceil(chunk_div),
+            prefill_chunks_executed: prompt_len.div_ceil(chunk_div),
             finish_reason,
             usage,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,

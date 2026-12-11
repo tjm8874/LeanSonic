@@ -2385,10 +2385,10 @@ impl ServingBackend for Qwen4GpuServingBackend {
         vec!["qwen4-35b-a3b".to_string()]
     }
 
-    fn validate_request(
+    fn prepare_request(
         &self,
         req: &GenerationRequest,
-    ) -> Result<(), leansonic_core::serving::PreStreamError> {
+    ) -> Result<Option<Vec<u32>>, leansonic_core::serving::PreStreamError> {
         let effort = if req.thinking_disabled() {
             "off"
         } else {
@@ -2415,7 +2415,14 @@ impl ServingBackend for Qwen4GpuServingBackend {
                 );
             }
         }
-        Ok(())
+        Ok(Some(prompt_ids))
+    }
+
+    fn validate_request(
+        &self,
+        req: &GenerationRequest,
+    ) -> Result<(), leansonic_core::serving::PreStreamError> {
+        self.prepare_request(req).map(|_| ())
     }
 
     fn generate(
@@ -2439,8 +2446,19 @@ impl ServingBackend for Qwen4GpuServingBackend {
     fn generate_stream_cancellable(
         &self,
         req: &GenerationRequest,
+        slot_id: usize,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        on_event: &mut dyn FnMut(leansonic_core::serving::StreamDelta<'_>),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_prepared_stream_cancellable(req, slot_id, cancel, None, on_event)
+    }
+
+    fn generate_prepared_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
         _slot_id: usize,
         cancel: Arc<std::sync::atomic::AtomicBool>,
+        prepared_prompt_ids: Option<Vec<u32>>,
         on_event: &mut dyn FnMut(leansonic_core::serving::StreamDelta<'_>),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
@@ -2452,12 +2470,17 @@ impl ServingBackend for Qwen4GpuServingBackend {
                 .unwrap_or(&self.default_effort)
         };
         let thinking_off = is_qwen_thinking_disabled_effort(effort);
-        let turns = request_chat_turns(req);
-        let prompt_ids = match self.prefix_token_cache.lock() {
-            Ok(mut cache) => self
-                .tok
-                .encode_qwen4_chat_turns_cached(&mut cache, &turns, effort),
-            Err(_) => self.tok.encode_qwen4_chat_turns(&turns, effort),
+        let prompt_ids = match prepared_prompt_ids {
+            Some(ids) => ids,
+            None => {
+                let turns = request_chat_turns(req);
+                match self.prefix_token_cache.lock() {
+                    Ok(mut cache) => self
+                        .tok
+                        .encode_qwen4_chat_turns_cached(&mut cache, &turns, effort),
+                    Err(_) => self.tok.encode_qwen4_chat_turns(&turns, effort),
+                }
+            }
         };
         let max_new = req.max_tokens.clamp(1, 32768);
 

@@ -592,6 +592,11 @@ pub trait ServingBackend: Send + Sync {
     fn validate_request(&self, _req: &GenerationRequest) -> Result<(), PreStreamError> {
         Ok(())
     }
+    /// Pre-stream validation that may return pre-encoded `prompt_ids` so the immediately following
+    /// generation step consumes them by move without re-running BPE tokenization (`#752`).
+    fn prepare_request(&self, req: &GenerationRequest) -> Result<Option<Vec<u32>>, PreStreamError> {
+        self.validate_request(req).map(|()| None)
+    }
     fn generate(
         &self,
         req: &GenerationRequest,
@@ -624,6 +629,19 @@ pub trait ServingBackend: Send + Sync {
         self.generate_cancellable(req, slot_id, cancel, &mut |piece| {
             on_event(StreamDelta::Visible(piece));
         })
+    }
+    /// Ownership-moving entry point consuming `prepared_prompt_ids` returned by `prepare_request`
+    /// so accepted HTTP requests run full BPE tokenization once and avoid cloning `prompt_ids`
+    /// into scheduler jobs (`#752`). Direct non-HTTP callers passing `None` fall back identically.
+    fn generate_prepared_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
+        slot_id: usize,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _prepared_prompt_ids: Option<Vec<u32>>,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_stream_cancellable(req, slot_id, cancel, on_event)
     }
 }
 
