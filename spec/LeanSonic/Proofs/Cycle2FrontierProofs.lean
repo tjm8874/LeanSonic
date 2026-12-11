@@ -172,7 +172,7 @@ private theorem nat_mul_pow_or_eq_add (a b k : Nat) (hb : b < 2 ^ k) :
     simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
 
 private theorem nat_and_two_pow_sub_one (a k : Nat) :
-    a &&& (2 ^ k - 1) = a % 2 ^ k := by
+    a &&& (2 ^ k - 1) = a % 2 ^ k := by -- allow-unguarded: 1 <= 2^k for all Nat k
   apply Nat.eq_of_testBit_eq
   intro i
   rw [Nat.testBit_and, Nat.testBit_two_pow_sub_one, Nat.testBit_mod_two_pow]

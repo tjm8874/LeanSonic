@@ -67,7 +67,7 @@ def roundUp2M (n : Nat) : Nat :=
 
 /-- `roundUp2M n` is always `≥ n` and an exact multiple of `2 MiB`. -/
 theorem roundUp2M_ge_and_aligned (n : Nat) :
-    n ≤ roundUp2M n ∧ roundUp2M n % thpPageBytes = 0 := by
+    n ≤ roundUp2M n ∧ roundUp2M n % thpPageBytes = 0 := by -- allow-unguarded: thpPageBytes = 2097152 > 0
   unfold roundUp2M thpPageBytes
   constructor
   · omega
@@ -126,7 +126,7 @@ def oDirectAlignLen4K (off len : Nat) : Nat :=
 theorem engram_odirect_alignment_and_containment
     (off len fileSize : Nat)
     (hInBounds : off + len ≤ fileSize)
-    (hFileAligned : fileSize % sectorBytes4K = 0) :
+    (hFileAligned : fileSize % sectorBytes4K = 0) : -- allow-unguarded: sectorBytes4K = 4096 > 0
     let aOff := oDirectAlignDown4K off
     let aLen := oDirectAlignLen4K off len
     aOff % sectorBytes4K = 0 ∧

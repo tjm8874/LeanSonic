@@ -306,7 +306,7 @@ theorem qwen4_nvfp4_basin_kv_byte_budget :
 theorem qwen4_16gb_basin_bevy_vram_conserved
     (vFixed vHotBasin vBevyExperts vramBudget : Nat)
     (hAdmit : vFixed + vHotBasin + vBevyExperts ≤ vramBudget) :
-    vHotBasin + vBevyExperts ≤ vramBudget - vFixed := by
+    vHotBasin + vBevyExperts ≤ vramBudget - vFixed := by -- allow-unguarded: vFixed <= vramBudget implied by hAdmit
   omega
 
 /-- **Host RAM Capacity Conservation for Offloaded NVFP4 BasinKV (#562)**:

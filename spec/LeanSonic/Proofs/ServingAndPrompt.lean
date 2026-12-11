@@ -645,7 +645,7 @@ def scriptGuardAdaptiveUnlocked (st : ScriptGuardAdaptiveState) : Bool :=
     `scriptGuardWindowHit prev pos = true` (invariant under any neutral/ASCII tokens in between),
     and monotonic for any closer hit `pos' ∈ [prev, pos]`. -/
 theorem script_guard_unlock_window_monotonic (prev pos pos' : Nat)
-    (hWin : pos - prev ≤ kUnlockWindowTokens)
+    (hWin : pos - prev ≤ kUnlockWindowTokens) -- allow-unguarded: intentional Nat saturating window diff
     (hLe : pos' ≤ pos) :
     scriptGuardWindowHit prev pos = true ∧
     scriptGuardWindowHit prev pos' = true := by
