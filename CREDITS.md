@@ -638,6 +638,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Preserving declared parameter types (`integer` / `number` / `boolean` / `array`) in XML tool-call grammar constraints without squashing them into quoted strings.
 - **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/{qwen4_dflash2.rs,qwen4_mtp.rs,vram_admission.rs,qwen38_mixed.rs,grammar.rs}`, `crates/leansonic-core/src/qwen4_gpu/multiseq_verify.rs`, `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean` (`dflash2_aux_overlap_event_order_race_free_707`), and `spec/LeanSonic/Proofs/CrossSkuPortability.lean` (`unified_single_pool_no_double_deduction_707`); zero external code copied.
 
+### Thinking-Phase SSE Streaming & Client-Disconnect Cancel Hardening (`#747`)
+
+- **Audit reference:** `ashhart/TensorFold#7533` (`Apache License 2.0` — problem identification / clean-room hardening)
+- **Operational insight:** Streaming `effort=high` / long-context thinking sessions with zero SSE bytes until the first visible token triggers idle/TTFT timeouts on OpenAI-compatible clients and prevents client-disconnect cancellation from firing during `<think>`.
+- **Clean-room implementation:** Implemented independently for LeanSonic via `StreamDelta::{Visible, Reasoning, Keepalive}`, `SseFrameKind::ReasoningDelta`, `SseProtocolGuard::validate_keepalive`, `ServingBackend::generate_stream_cancellable`, `10s` prefill keepalive heartbeats, and immediate thinking-phase disconnect cancellation across `crates/leansonic-core/src/serving/{mod.rs,http_server.rs}`, `crates/leansonic-cli/src/{serve_qwen4.rs,serve_batch.rs,main.rs}`, and `spec/LeanSonic/Proofs/ServingAndPrompt.lean` (`sse_reasoning_and_keepalive_preserves_termination_747`); zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

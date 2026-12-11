@@ -1961,8 +1961,27 @@ impl ServingBackend for InklingGpuServingBackend {
     fn generate(
         &self,
         req: &GenerationRequest,
-        _slot_id: usize,
+        slot_id: usize,
         on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_stream_cancellable(
+            req,
+            slot_id,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut |ev| {
+                if let leansonic_core::serving::StreamDelta::Visible(s) = ev {
+                    on_delta(s);
+                }
+            },
+        )
+    }
+
+    fn generate_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
+        _slot_id: usize,
+        _cancel: Arc<std::sync::atomic::AtomicBool>,
+        on_event: &mut dyn FnMut(leansonic_core::serving::StreamDelta<'_>),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
         let effort = if req.thinking_disabled() {
@@ -1994,15 +2013,28 @@ impl ServingBackend for InklingGpuServingBackend {
         let (next, _prefill_ms) = gpu.prefill_tokens(&prompt_ids)?;
         let mut dec = InklingChannelDecoder::new_for_effort(effort);
         let mut vis_cursor = 0usize;
+        let mut think_cursor = 0usize;
         let (generated, terminal_tok) = gpu.generate_greedy_tokens(
             next,
             max_new,
             Some(TOK_END_SAMPLING),
             &prompt_ids,
             |tok_id| {
-                if dec.push_token_with(tok_id, |id| self.tok.decode_token_bytes(id))
-                    == ActiveChannel::VisibleText
-                {
+                let _ch = dec.push_token_with(tok_id, |id| self.tok.decode_token_bytes(id));
+                if think_cursor < dec.reasoning_bytes.len() {
+                    let mut chunk_buf = Vec::new();
+                    if let Ok(consumed) =
+                        write_utf8_prefix(&mut chunk_buf, &dec.reasoning_bytes[think_cursor..])
+                    {
+                        if consumed > 0 {
+                            think_cursor += consumed;
+                            if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                                on_event(leansonic_core::serving::StreamDelta::Reasoning(s));
+                            }
+                        }
+                    }
+                }
+                if vis_cursor < dec.text_bytes.len() {
                     let mut chunk_buf = Vec::new();
                     if let Ok(consumed) =
                         write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
@@ -2010,16 +2042,20 @@ impl ServingBackend for InklingGpuServingBackend {
                         if consumed > 0 {
                             vis_cursor += consumed;
                             if let Ok(s) = std::str::from_utf8(&chunk_buf) {
-                                on_delta(s);
+                                on_event(leansonic_core::serving::StreamDelta::Visible(s));
                             }
                         }
                     }
                 }
             },
         )?;
+        if think_cursor < dec.reasoning_bytes.len() {
+            let tail = String::from_utf8_lossy(&dec.reasoning_bytes[think_cursor..]);
+            on_event(leansonic_core::serving::StreamDelta::Reasoning(&tail));
+        }
         if vis_cursor < dec.text_bytes.len() {
             let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
-            on_delta(&tail);
+            on_event(leansonic_core::serving::StreamDelta::Visible(&tail));
         }
 
         let hit_stop =
@@ -2078,8 +2114,27 @@ impl ServingBackend for QwenGpuServingBackend {
     fn generate(
         &self,
         req: &GenerationRequest,
-        _slot_id: usize,
+        slot_id: usize,
         on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_stream_cancellable(
+            req,
+            slot_id,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut |ev| {
+                if let leansonic_core::serving::StreamDelta::Visible(s) = ev {
+                    on_delta(s);
+                }
+            },
+        )
+    }
+
+    fn generate_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
+        _slot_id: usize,
+        _cancel: Arc<std::sync::atomic::AtomicBool>,
+        on_event: &mut dyn FnMut(leansonic_core::serving::StreamDelta<'_>),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
         let effort = if req.thinking_disabled() {
@@ -2141,13 +2196,27 @@ impl ServingBackend for QwenGpuServingBackend {
         let mut spec_k_auto = self.spec_k;
         let mut dec = QwenChannelDecoder::new(!thinking_off);
         let mut vis_cursor = 0usize;
+        let mut think_cursor = 0usize;
         let mut spec_stats = Q38SpecStats::default();
         let stops = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
         let mut emit_tok = |tok_id: u32| {
-            let ch = dec.push_token_with(tok_id, self.tok.is_special_token(tok_id), |id| {
+            let _ch = dec.push_token_with(tok_id, self.tok.is_special_token(tok_id), |id| {
                 self.tok.decode_token_bytes(id)
             });
-            if ch == ActiveChannel::VisibleText {
+            if think_cursor < dec.reasoning_bytes.len() {
+                let mut chunk_buf = Vec::new();
+                if let Ok(consumed) =
+                    write_utf8_prefix(&mut chunk_buf, &dec.reasoning_bytes[think_cursor..])
+                {
+                    if consumed > 0 {
+                        think_cursor += consumed;
+                        if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                            on_event(leansonic_core::serving::StreamDelta::Reasoning(s));
+                        }
+                    }
+                }
+            }
+            if vis_cursor < dec.text_bytes.len() {
                 let mut chunk_buf = Vec::new();
                 if let Ok(consumed) =
                     write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
@@ -2155,7 +2224,7 @@ impl ServingBackend for QwenGpuServingBackend {
                     if consumed > 0 {
                         vis_cursor += consumed;
                         if let Ok(s) = std::str::from_utf8(&chunk_buf) {
-                            on_delta(s);
+                            on_event(leansonic_core::serving::StreamDelta::Visible(s));
                         }
                     }
                 }
@@ -2248,11 +2317,6 @@ impl ServingBackend for QwenGpuServingBackend {
                 &mut on_tok,
             )?
         };
-        if vis_cursor < dec.text_bytes.len() {
-            let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
-            on_delta(&tail);
-        }
-
         // Record exact committed prefix in VRAM (KV + GDN + ShortConv + PLE 9-tok window)
         // for zero-copy in-place multi-turn sticky-slot reuse (#334).
         let mut committed = Vec::with_capacity(prompt_ids.len() + generated.len());
@@ -2263,6 +2327,14 @@ impl ServingBackend for QwenGpuServingBackend {
 
         let hit_stop = max_new > 0 && generated.len() < max_new;
         dec.finish(hit_stop);
+        if think_cursor < dec.reasoning_bytes.len() {
+            let tail = String::from_utf8_lossy(&dec.reasoning_bytes[think_cursor..]);
+            on_event(leansonic_core::serving::StreamDelta::Reasoning(&tail));
+        }
+        if vis_cursor < dec.text_bytes.len() {
+            let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
+            on_event(leansonic_core::serving::StreamDelta::Visible(&tail));
+        }
         let finish_reason = if hit_stop {
             FinishReason::Stop
         } else {
@@ -2349,8 +2421,27 @@ impl ServingBackend for Qwen4GpuServingBackend {
     fn generate(
         &self,
         req: &GenerationRequest,
-        _slot_id: usize,
+        slot_id: usize,
         on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_stream_cancellable(
+            req,
+            slot_id,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &mut |ev| {
+                if let leansonic_core::serving::StreamDelta::Visible(s) = ev {
+                    on_delta(s);
+                }
+            },
+        )
+    }
+
+    fn generate_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
+        _slot_id: usize,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        on_event: &mut dyn FnMut(leansonic_core::serving::StreamDelta<'_>),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
         let effort = if req.thinking_disabled() {
@@ -2417,11 +2508,25 @@ impl ServingBackend for Qwen4GpuServingBackend {
 
         let mut dec = QwenChannelDecoder::new(!thinking_off);
         let mut vis_cursor = 0usize;
+        let mut think_cursor = 0usize;
         let mut emit_tok = |tok_id: u32| {
-            let ch = dec.push_token_with(tok_id, self.tok.is_special_token(tok_id), |id| {
+            let _ch = dec.push_token_with(tok_id, self.tok.is_special_token(tok_id), |id| {
                 self.tok.decode_token_bytes(id)
             });
-            if ch == ActiveChannel::VisibleText {
+            if think_cursor < dec.reasoning_bytes.len() {
+                let mut chunk_buf = Vec::new();
+                if let Ok(consumed) =
+                    write_utf8_prefix(&mut chunk_buf, &dec.reasoning_bytes[think_cursor..])
+                {
+                    if consumed > 0 {
+                        think_cursor += consumed;
+                        if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                            on_event(leansonic_core::serving::StreamDelta::Reasoning(s));
+                        }
+                    }
+                }
+            }
+            if vis_cursor < dec.text_bytes.len() {
                 let mut chunk_buf = Vec::new();
                 if let Ok(consumed) =
                     write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
@@ -2429,7 +2534,7 @@ impl ServingBackend for Qwen4GpuServingBackend {
                     if consumed > 0 {
                         vis_cursor += consumed;
                         if let Ok(s) = std::str::from_utf8(&chunk_buf) {
-                            on_delta(s);
+                            on_event(leansonic_core::serving::StreamDelta::Visible(s));
                         }
                     }
                 }
@@ -2449,6 +2554,9 @@ impl ServingBackend for Qwen4GpuServingBackend {
         let mut hit_stop = false;
         let stops = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
         while generated.len() < max_new {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             if stops.contains(&next) {
                 hit_stop = true;
                 break;
@@ -2466,7 +2574,7 @@ impl ServingBackend for Qwen4GpuServingBackend {
                     }
                 }
             }
-            if generated.len() >= max_new {
+            if generated.len() >= max_new || cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
             // Issue #672: Capture prompt-end checkpoint AFTER the first SSE token is delivered
@@ -2534,9 +2642,15 @@ impl ServingBackend for Qwen4GpuServingBackend {
         }
         cache.release_completed(&gpu, slot_id, history);
         dec.finish(hit_stop);
-        if vis_cursor < dec.text_bytes.len() {
-            let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
-            on_delta(&tail);
+        if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            if think_cursor < dec.reasoning_bytes.len() {
+                let tail = String::from_utf8_lossy(&dec.reasoning_bytes[think_cursor..]);
+                on_event(leansonic_core::serving::StreamDelta::Reasoning(&tail));
+            }
+            if vis_cursor < dec.text_bytes.len() {
+                let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
+                on_event(leansonic_core::serving::StreamDelta::Visible(&tail));
+            }
         }
         let finish_reason = if hit_stop {
             FinishReason::Stop
