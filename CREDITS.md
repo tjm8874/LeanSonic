@@ -130,6 +130,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     (`ashhart/TensorFold#7468/#7467` Apache-2.0, `kindlingai/tessera#2848/#2850` MIT —
     Issue `#715`): clean-room Rust & Lean 4 implementation in `spec_curvek.rs`,
     `qwen38_suffix_drafter.rs`, `spec_sampling.rs`, and `SpecVerify.lean`; zero external code copied.
+  - `PromptParkPool` Pop-Before-Park alternating-session reuse ordering
+    (`satellitedown/inkling-2-mini-abliterated-ingine` PR `#10`, Apache-2.0 License — Issue `#728`):
+    clean-room zero-copy `take_longest_prefix_respelled_matching` pop before evicted-slot park,
+    preventing mutual eviction whenever `max(size(A), size(B)) <= budget < size(A) + size(B)`;
+    zero external code copied.
     preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
     code copied.
   - Multi-slot `--kv nvfp4` QSA parallel KV resolve & Blackwell PDL (`griddepcontrol`) decode/verify

@@ -1662,6 +1662,78 @@ impl PromptParkPool {
         self.restore_longest_prefix_respelled_ref(model_sha, quant_mode, prompt, dec)
             .map(|(entry, eff)| (entry.clone(), eff))
     }
+
+    /// Issue #728 (`Pop-Before-Park`, `HadamardKvStickySlot.lean::host_park_pop_before_park_ping_pong`):
+    /// Zero-copy ownership pop (`swap_remove`, `0 B` clone) of the longest strict-prefix parked
+    /// snapshot matching `(model_sha, quant_mode)` and optional `expected_loop_passes`.
+    /// Immediately releases `entry.snapshot.byte_len()` from `used_bytes` so a subsequent
+    /// `park(evicted)` of another conversation `B` succeeds whenever `max(size(A), size(B)) <= budget`
+    /// without evicting `A` or failing under `size(A) + size(B) > budget`.
+    pub fn take_longest_prefix_respelled_matching(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        expected_loop_passes: Option<u32>,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
+        let loop_ok =
+            |e: &ParkedPromptEntry| expected_loop_passes.is_none_or(|lp| e.key.loop_passes == lp);
+        let mut best_exact: Option<(usize, usize)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            let n = e.tokens.len();
+            if e.key.model_sha == model_sha
+                && e.key.quant_mode == quant_mode
+                && loop_ok(e)
+                && n > 0
+                && n < prompt.len()
+                && prompt[..n] == e.tokens[..]
+                && best_exact.is_none_or(|(_, best_n)| n > best_n)
+            {
+                best_exact = Some((idx, n));
+            }
+        }
+        if let Some((idx, _)) = best_exact {
+            let entry = self.entries.swap_remove(idx);
+            self.used_bytes = self.used_bytes.saturating_sub(entry.snapshot.byte_len());
+            self.restores += 1;
+            return Some((entry, None));
+        }
+
+        let dec = dec?;
+        let mut best_respell: Option<(usize, usize, usize)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            let n = e.tokens.len();
+            if e.key.model_sha == model_sha && e.key.quant_mode == quant_mode && loop_ok(e) && n > 0
+            {
+                let m = reconcile_respelled_prefix(&e.tokens, prompt, dec);
+                if m.held_end == n
+                    && m.prompt_end < prompt.len()
+                    && best_respell.is_none_or(|(_, best_n, _)| n > best_n)
+                {
+                    best_respell = Some((idx, n, m.prompt_end));
+                }
+            }
+        }
+        let (idx, _, prompt_end) = best_respell?;
+        let entry = self.entries.swap_remove(idx);
+        self.used_bytes = self.used_bytes.saturating_sub(entry.snapshot.byte_len());
+        self.restores += 1;
+        let mut eff = Vec::with_capacity(entry.tokens.len() + (prompt.len() - prompt_end));
+        eff.extend_from_slice(&entry.tokens);
+        eff.extend_from_slice(&prompt[prompt_end..]);
+        Some((entry, Some(eff)))
+    }
+
+    pub fn take_longest_prefix_respelled(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
+        self.take_longest_prefix_respelled_matching(model_sha, quant_mode, None, prompt, dec)
+    }
 }
 
 /// Lightweight GDN Prompt-End state checkpoint (`#613` Track 3, `#668` Tracks 2 & 3).
@@ -2570,5 +2642,85 @@ mod statetier_nvfp4_tests {
         assert!(pool
             .restore_longest_prefix_ref("sha-701", "nvfp4", &[11, 12, 14])
             .is_none());
+    }
+
+    #[test]
+    fn prompt_park_pop_before_park_ping_pong_728() {
+        use crate::sticky_slot::{ParkedPromptSnapshot, PromptParkKey, PromptParkPool};
+        // Budget = 250 KiB; two conversations A and B each 177 KiB (sum 354 KiB > 250 KiB).
+        let budget = 250 * 1024usize;
+        let sz = 177 * 1024usize;
+        let tok_a = vec![1u32, 2, 3, 4];
+        let tok_b = vec![9u32, 8, 7, 6];
+        let next_a = vec![1u32, 2, 3, 4, 5];
+        let next_b = vec![9u32, 8, 7, 6, 5];
+
+        // 1. Old Park-Before-Restore order: parking B while A is still in pool evicts A -> MISS!
+        let mut old_pool = PromptParkPool::new(budget);
+        assert!(old_pool.park(
+            PromptParkKey::from_tokens("sha-728", "nvfp4", &tok_a),
+            tok_a.clone(),
+            ParkedPromptSnapshot {
+                kv_bytes: vec![0xAA; sz],
+                recurrent_bytes: Vec::new(),
+            },
+        ));
+        assert!(old_pool.park(
+            PromptParkKey::from_tokens("sha-728", "nvfp4", &tok_b),
+            tok_b.clone(),
+            ParkedPromptSnapshot {
+                kv_bytes: vec![0xBB; sz],
+                recurrent_bytes: Vec::new(),
+            },
+        ));
+        assert_eq!(old_pool.evictions, 1);
+        assert!(old_pool
+            .restore_longest_prefix_ref("sha-728", "nvfp4", &next_a)
+            .is_none());
+
+        // 2. Pop-Before-Park order: 3 consecutive ping-pong swaps A -> B -> A -> B with 0 evictions
+        //    and 100% hit + zero-copy pointer identity!
+        let mut pool = PromptParkPool::new(budget);
+        let snap_a = ParkedPromptSnapshot {
+            kv_bytes: vec![0xAA; sz],
+            recurrent_bytes: Vec::new(),
+        };
+        let ptr_a = snap_a.kv_bytes.as_ptr();
+        assert!(pool.park(
+            PromptParkKey::from_tokens("sha-728", "nvfp4", &tok_a),
+            tok_a.clone(),
+            snap_a,
+        ));
+        // Swap 1: incoming A popped before parking B
+        let (popped_a, _) = pool
+            .take_longest_prefix_respelled_matching("sha-728", "nvfp4", Some(1), &next_a, None)
+            .expect("swap 1 hit A");
+        assert_eq!(popped_a.snapshot.kv_bytes.as_ptr(), ptr_a);
+        assert_eq!(pool.used_bytes(), 0);
+        assert!(pool.park(
+            PromptParkKey::from_tokens("sha-728", "nvfp4", &tok_b),
+            tok_b.clone(),
+            ParkedPromptSnapshot {
+                kv_bytes: vec![0xBB; sz],
+                recurrent_bytes: Vec::new(),
+            },
+        ));
+        // Swap 2: incoming B popped before parking A
+        let (_popped_b, _) = pool
+            .take_longest_prefix_respelled_matching("sha-728", "nvfp4", Some(1), &next_b, None)
+            .expect("swap 2 hit B");
+        assert_eq!(pool.used_bytes(), 0);
+        assert!(pool.park(
+            PromptParkKey::from_tokens("sha-728", "nvfp4", &tok_a),
+            tok_a.clone(),
+            popped_a.snapshot,
+        ));
+        // Swap 3: incoming A popped before parking B
+        let (_popped_a2, _) = pool
+            .take_longest_prefix_respelled_matching("sha-728", "nvfp4", Some(1), &next_a, None)
+            .expect("swap 3 hit A");
+        assert_eq!(pool.evictions, 0);
+        assert_eq!(pool.restores, 3);
+        assert!(pool.used_bytes() <= budget);
     }
 }

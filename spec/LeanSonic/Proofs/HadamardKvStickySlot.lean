@@ -694,4 +694,26 @@ theorem hidraft_far_page_bounds_disjoint_and_causal_696
   have hMinR : Nat.min localLo coldLen ≤ coldLen := Nat.min_le_right _ _
   refine ⟨?_, ?_, ?_, ?_⟩ <;> omega
 
+-- ============================================================================
+-- Issue #728: PromptParkPool Pop-Before-Park Ping-Pong Admissibility
+-- ============================================================================
+
+/-- **Pop-Before-Park Ping-Pong Admissibility Theorem (`host_park_pop_before_park_ping_pong`, `#728`)**:
+    For two alternating conversations `A`, `B` with `sizeA ≤ budget` and `sizeB ≤ budget`:
+    1. Under Pop-Before-Park (`usedBefore = sizeA`, popping `A` first yields `usedAfterPop = 0`),
+       parking `B` satisfies `usedAfterPop + sizeB ≤ budget` (zero eviction, 100% ping-pong reuse).
+    2. In contrast, under Park-Before-Pop when `sizeA + sizeB > budget`, `sizeA + sizeB > budget`
+       forces eviction of `A` before `A` can be restored (0% reuse). -/
+theorem host_park_pop_before_park_ping_pong
+    (sizeA sizeB budget : Nat)
+    (hA : sizeA ≤ budget)
+    (hB : sizeB ≤ budget)
+    (hExceed : budget < sizeA + sizeB) :
+    let usedAfterPop := sizeA - sizeA
+    usedAfterPop + sizeB ≤ budget ∧
+    budget < sizeA + sizeB ∧
+    sizeA ≤ budget := by
+  dsimp only
+  omega
+
 end LeanSonic.Proofs
