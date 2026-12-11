@@ -2186,4 +2186,170 @@ mod qwen4_668_tests {
         assert_eq!(clamp_respelled_max_new(4000, 64, 4096), Some(64));
         assert_eq!(clamp_respelled_max_new(4096, 64, 4096), None);
     }
+
+    #[test]
+    #[ignore]
+    fn gpu_qwen4_park_snapshot_exact_reserve_736() {
+        use leansonic_core::sticky_slot::{
+            prompt_park_exceeds_total_budget, GdnRestQuantMode, PromptParkKey, PromptParkPool,
+        };
+        use std::time::Instant;
+
+        fn sha256_hex(data: &[u8]) -> String {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            // Deterministic 128-bit fingerprint (two salted SipHashes) for fast zero-dep byte parity
+            let mut h1 = DefaultHasher::new();
+            0x7361_u64.hash(&mut h1);
+            data.hash(&mut h1);
+            let mut h2 = DefaultHasher::new();
+            0x7362_u64.hash(&mut h2);
+            data.len().hash(&mut h2);
+            data.hash(&mut h2);
+            format!("{:016x}{:016x}", h1.finish(), h2.finish())
+        }
+
+        fn read_vm_hwm_kib() -> u64 {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmHWM:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        }
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-dflash2".to_string());
+        let with_df2 = std::env::var("Q4_TEST_WITH_DF2")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let pos_len: usize = std::env::var("Q4_TEST_POS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(65_536);
+        let iters: usize = std::env::var("Q4_TEST_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let enforce_exact = std::env::var("Q4_TEST_ENFORCE_EXACT")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+
+        let mut gpu = Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), pos_len + 1024)
+            .expect("load qwen4");
+        gpu.init_slots(1).expect("init 1 slot");
+        if with_df2 {
+            assert!(
+                gpu.load_dflash2(Some(std::path::Path::new(&df2_dir)))
+                    .expect("load dflash2"),
+                "DFlash2 drafter must load"
+            );
+        }
+
+        let prompt: Vec<u32> = (0..pos_len).map(|i| 300 + (i as u32 % 8000)).collect();
+        let ref_tok = gpu.prefill_slot_chunk(0, &prompt, true).unwrap();
+
+        // Warmup capture
+        let warm = gpu
+            .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+            .unwrap();
+        let kv_hash = sha256_hex(&warm.kv_bytes);
+        let rec_hash = sha256_hex(&warm.recurrent_bytes);
+        let kv_len = warm.kv_bytes.len();
+        let kv_cap = warm.kv_bytes.capacity();
+        let rec_len = warm.recurrent_bytes.len();
+        let rec_cap = warm.recurrent_bytes.capacity();
+
+        if enforce_exact {
+            assert_eq!(
+                kv_cap, kv_len,
+                "Q4KVPK01 capacity ({kv_cap}) must equal len ({kv_len}) with 0 growth"
+            );
+            assert_eq!(
+                rec_cap, rec_len,
+                "Q4RECP01 capacity ({rec_cap}) must equal len ({rec_len}) with 0 growth"
+            );
+        }
+
+        // Capture live 8-token greedy reference before parking/restoring
+        let mut live_toks = Vec::with_capacity(8);
+        let mut cur = ref_tok;
+        for _ in 0..8 {
+            cur = gpu.forward_batch_decode_slots(&[0], &[cur]).unwrap()[0];
+            live_toks.push(cur);
+        }
+
+        // Verify 0-ULP restore parity + 4 GiB accept + 1 GiB pre-reject control (when 64K FP16)
+        let budget_1gib = 1024usize * 1024 * 1024;
+        let budget_4gib = 4 * budget_1gib;
+        let mut pool = PromptParkPool::new(budget_4gib);
+        assert!(pool.park(
+            PromptParkKey::from_tokens("qwen4-35b-a3b", gpu.kv_mode_label(), &prompt),
+            prompt.clone(),
+            warm,
+        ));
+        let (popped, _) = pool
+            .take_longest_prefix_respelled_matching(
+                "qwen4-35b-a3b",
+                gpu.kv_mode_label(),
+                None,
+                &[prompt.as_slice(), &[ref_tok]].concat(),
+                None,
+            )
+            .expect("pop parked snapshot");
+        let restored_pos = gpu
+            .restore_slot_snapshot(0, &popped.snapshot, GdnRestQuantMode::ExactFp32)
+            .unwrap();
+        assert_eq!(restored_pos, pos_len);
+        if pos_len >= 65_536 && gpu.kv_mode_label() == "fp16" {
+            let lb = gpu.park_slot_snapshot_lower_bound_bytes(0);
+            assert!(
+                prompt_park_exceeds_total_budget(lb, budget_1gib),
+                "64K FP16 must still be pre-rejected on 1 GiB budget"
+            );
+        }
+        let mut restored_toks = Vec::with_capacity(8);
+        let mut cur_r = ref_tok;
+        for _ in 0..8 {
+            cur_r = gpu.forward_batch_decode_slots(&[0], &[cur_r]).unwrap()[0];
+            restored_toks.push(cur_r);
+        }
+        assert_eq!(
+            restored_toks, live_toks,
+            "restored 8-token greedy sequence must match live prefill 0-ULP"
+        );
+        // Reset back to exact pos_len via restore for timed captures
+        let _ = gpu
+            .restore_slot_snapshot(0, &popped.snapshot, GdnRestQuantMode::ExactFp32)
+            .unwrap();
+        drop(popped);
+
+        let mut times_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let snap = gpu
+                .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(snap.kv_bytes.len(), kv_len);
+            assert_eq!(snap.recurrent_bytes.len(), rec_len);
+            assert_eq!(sha256_hex(&snap.kv_bytes), kv_hash);
+            assert_eq!(sha256_hex(&snap.recurrent_bytes), rec_hash);
+            times_ms.push(dt);
+            drop(snap);
+        }
+        times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = times_ms[times_ms.len() / 2];
+        let p95 = times_ms[(times_ms.len() * 95 / 100).min(times_ms.len() - 1)];
+        let hwm_kib = read_vm_hwm_kib();
+        println!(
+            "[736 GPU PARK] pos={pos_len} df2={with_df2} kv_len={kv_len} kv_cap={kv_cap} rec_len={rec_len} rec_cap={rec_cap} kv_hash={kv_hash} rec_hash={rec_hash} med_ms={med:.2} p95_ms={p95:.2} vm_hwm_mib={:.1} runs={times_ms:.2?}",
+            hwm_kib as f64 / 1024.0
+        );
+    }
 }

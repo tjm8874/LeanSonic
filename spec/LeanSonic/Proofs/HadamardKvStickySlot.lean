@@ -716,4 +716,38 @@ theorem host_park_pop_before_park_ping_pong
   dsimp only
   omega
 
+-- ============================================================================
+-- Issue #736: Exact Header Reservation for Qwen4 Host-RAM Park Snapshots
+-- ============================================================================
+
+/-- **Exact Header Reservation Theorem (`q4_park_snapshot_exact_reservation_736`, `#736`)**:
+    For Qwen4 `park_slot_snapshot` host serialization:
+    1. `Q4KVPK01` writes a 24-byte header (`magic: 8`, `pos: 8`, `kv_mode: 4`, `qsa_layers: 4`)
+       followed by `kvPayload = qsaLayers * (2 * pos * rowBytes + (pos / 4) * 256) + scaleSlices * (pos * scRowBytes)`.
+       Reserving `24 + kvPayload` matches the written length exactly (`0` reallocations), whereas
+       the legacy `16 + kvPayload` reservation is strictly `8 B` short (`16 + kvPayload < 24 + kvPayload`).
+    2. `Q4RECP01` writes `32 B` of framing (`magic: 8` + `3 × 8 B` lengths) when `ringLen = 0`,
+       and `40 B` (`32 + 8 B` ring length) when `ringLen > 0`.
+       Reserving `(if ringLen = 0 then 32 else 40) + recPayload` matches the written length
+       exactly (`0` reallocations), whereas when `ringLen > 0`, the legacy `32 + recPayload`
+       reservation is strictly `8 B` short. -/
+theorem q4_park_snapshot_exact_reservation_736
+    (pos qsaLayers rowBytes scaleSlices scRowBytes ssmLen convLen extraLen ringLen : Nat) :
+    let kvPayload :=
+      qsaLayers * (2 * pos * rowBytes + (pos / 4) * 256) + scaleSlices * (pos * scRowBytes)
+    let kvReserved := 24 + kvPayload
+    let kvWritten := 8 + 8 + 4 + 4 + kvPayload
+    let recPayload := ssmLen + convLen * 4 + extraLen + ringLen
+    let recHeader := if ringLen = 0 then 32 else 40
+    let recReserved := recHeader + recPayload
+    let recWritten :=
+      8 + (8 + ssmLen) + (8 + convLen * 4) + (8 + extraLen) +
+      (if ringLen = 0 then 0 else 8 + ringLen)
+    kvWritten = kvReserved ∧
+    16 + kvPayload + 8 = kvWritten ∧
+    recWritten = recReserved ∧
+    (ringLen > 0 → 32 + recPayload + 8 = recWritten) := by
+  dsimp only
+  split <;> omega
+
 end LeanSonic.Proofs

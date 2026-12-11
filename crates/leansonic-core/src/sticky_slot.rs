@@ -1125,6 +1125,77 @@ pub fn qwen4_park_kv_lower_bound_bytes(
     qsa_layers.checked_mul(per_layer)
 }
 
+/// Fixed `Q4KVPK01` header length in bytes (`magic: 8`, `pos: 8`, `kv_mode: 4`, `qsa_layers: 4`).
+pub const Q4KVPK01_HEADER_BYTES: usize = 24;
+
+/// Fixed `Q4RECP01` header/framing bytes when `df2_ring_blob` is empty
+/// (`magic: 8` + `ssm_len: 8` + `conv_len: 8` + `extra_len: 8`).
+pub const Q4RECP01_HEADER_BYTES_NO_RING: usize = 32;
+
+/// Fixed `Q4RECP01` header/framing bytes when `df2_ring_blob` is non-empty
+/// (`Q4RECP01_HEADER_BYTES_NO_RING` + `df2_ring_len: 8`).
+pub const Q4RECP01_HEADER_BYTES_WITH_RING: usize = 40;
+
+/// Exact serialized byte length of a `Q4KVPK01` host park buffer (`#736`).
+///
+/// Mirrors Lean 4 `q4_park_snapshot_exact_reservation_736`: uses `24 B` header + checked
+/// arithmetic over `qsa_layers` (`k_cache`, `v_cache`, `idx_block_k`) and actual present
+/// `scale_slices` (`k_scales` / `v_scales` when `sc_row_bytes > 0`), guaranteeing `0` `Vec`
+/// reallocations during D2H serialization without changing the wire format.
+#[inline]
+pub fn qwen4_park_kv_exact_bytes(
+    pos: usize,
+    qsa_layers: usize,
+    scale_slices: usize,
+    kv_mode: u32,
+) -> Option<usize> {
+    let row_bytes: usize = match kv_mode {
+        2 => 2 * 128,     // NVFP4 KV
+        1 => 2 * 256,     // INT8 KV
+        _ => 2 * 256 * 2, // FP16 KV
+    };
+    let sc_row_bytes: usize = match kv_mode {
+        2 => 2 * 8 * 2, // NVFP4 KV scales
+        1 => 4,         // INT8 KV scales
+        _ => 0,         // FP16 KV (no scales)
+    };
+    let kv_slice_bytes = pos.checked_mul(row_bytes)?;
+    let two_kv = kv_slice_bytes.checked_mul(2)?;
+    let blk_slice_bytes = (pos >> 2).checked_mul(256)?;
+    let per_layer_mandatory = two_kv.checked_add(blk_slice_bytes)?;
+    let mandatory_total = qsa_layers.checked_mul(per_layer_mandatory)?;
+    let sc_slice_bytes = pos.checked_mul(sc_row_bytes)?;
+    let scales_total = scale_slices.checked_mul(sc_slice_bytes)?;
+    Q4KVPK01_HEADER_BYTES
+        .checked_add(mandatory_total)?
+        .checked_add(scales_total)
+}
+
+/// Exact serialized byte length of a `Q4RECP01` host park buffer (`#736`).
+///
+/// Mirrors Lean 4 `q4_park_snapshot_exact_reservation_736`: uses `32 B` framing when
+/// `df2_ring_len == 0` and `40 B` when `df2_ring_len > 0` with checked arithmetic,
+/// guaranteeing `0` `Vec` reallocations even when a non-empty DFlash 2 KV ring is appended.
+#[inline]
+pub fn qwen4_park_rec_exact_bytes(
+    ssm_len: usize,
+    conv_f32_len: usize,
+    extra_len: usize,
+    df2_ring_len: usize,
+) -> Option<usize> {
+    let header = if df2_ring_len == 0 {
+        Q4RECP01_HEADER_BYTES_NO_RING
+    } else {
+        Q4RECP01_HEADER_BYTES_WITH_RING
+    };
+    let conv_bytes = conv_f32_len.checked_mul(4)?;
+    header
+        .checked_add(ssm_len)?
+        .checked_add(conv_bytes)?
+        .checked_add(extra_len)?
+        .checked_add(df2_ring_len)
+}
+
 /// Returns `true` iff a snapshot whose sound byte lower bound is `lower_bound_bytes` is
 /// guaranteed to exceed the TOTAL `PromptParkPool` capacity `total_budget_bytes` (`#688`).
 ///
@@ -2535,6 +2606,136 @@ mod statetier_nvfp4_tests {
         ));
         assert_eq!(pool.used_bytes(), 700);
         assert_eq!(pool.evictions, 1);
+    }
+
+    #[test]
+    fn park_snapshot_exact_header_reservation_zero_realloc_736() {
+        use super::{
+            qwen4_park_kv_exact_bytes, qwen4_park_rec_exact_bytes, Q4KVPK01_HEADER_BYTES,
+            Q4RECP01_HEADER_BYTES_NO_RING, Q4RECP01_HEADER_BYTES_WITH_RING,
+        };
+
+        // 1. 64K FP16 KV (10 QSA layers): payload = 1,320 MiB, exact = 1,320 MiB + 24 B
+        let kv_64k_fp16 = qwen4_park_kv_exact_bytes(65_536, 10, 0, 0).unwrap();
+        assert_eq!(kv_64k_fp16, 1_320 * 1024 * 1024 + Q4KVPK01_HEADER_BYTES);
+        // Legacy reservation (16 + payload) was strictly 8 B short -> triggered Vec growth at tail!
+        assert_eq!(kv_64k_fp16 - (1_320 * 1024 * 1024 + 16), 8);
+
+        // 2. INT8 KV (20 scale slices) & NVFP4 KV (20 scale slices) & mixed-scale partial layers
+        let kv_4k_i8 = qwen4_park_kv_exact_bytes(4_096, 10, 20, 1).unwrap();
+        assert_eq!(
+            kv_4k_i8,
+            24 + 10 * (2 * 4_096 * 512 + 1_024 * 256) + 20 * (4_096 * 4)
+        );
+        let kv_4k_fp4 = qwen4_park_kv_exact_bytes(4_096, 10, 20, 2).unwrap();
+        assert_eq!(
+            kv_4k_fp4,
+            24 + 10 * (2 * 4_096 * 256 + 1_024 * 256) + 20 * (4_096 * 32)
+        );
+        let kv_mixed = qwen4_park_kv_exact_bytes(17, 3, 2, 1).unwrap();
+        assert_eq!(
+            kv_mixed,
+            24 + 3 * (2 * 17 * 512 + (17 >> 2) * 256) + 2 * (17 * 4)
+        );
+
+        // 3. Checked overflow -> None
+        assert_eq!(qwen4_park_kv_exact_bytes(usize::MAX, 10, 0, 0), None);
+        assert_eq!(qwen4_park_rec_exact_bytes(usize::MAX, 1, 0, 0), None);
+        assert_eq!(qwen4_park_rec_exact_bytes(0, usize::MAX / 2, 0, 0), None);
+
+        // 4. Simulate exact wire serialization for Q4KVPK01 (pos=64, 2 layers, FP16/INT8/NVFP4)
+        //    and assert 0 reallocations (capacity & ptr unchanged from initial reservation to end).
+        for (kv_mode, scale_slices) in [(0u32, 0usize), (1, 4), (2, 4), (1, 1)] {
+            let pos = 64usize;
+            let qsa_layers = 2usize;
+            let row_bytes = match kv_mode {
+                2 => 2 * 128,
+                1 => 2 * 256,
+                _ => 2 * 256 * 2,
+            };
+            let sc_row_bytes = match kv_mode {
+                2 => 2 * 8 * 2,
+                1 => 4,
+                _ => 0,
+            };
+            let exact = qwen4_park_kv_exact_bytes(pos, qsa_layers, scale_slices, kv_mode).unwrap();
+            let mut kv_bytes = Vec::new();
+            kv_bytes.try_reserve_exact(exact).unwrap();
+            let init_cap = kv_bytes.capacity();
+            let init_ptr = kv_bytes.as_ptr();
+            kv_bytes.extend_from_slice(b"Q4KVPK01");
+            kv_bytes.extend_from_slice(&(pos as u64).to_le_bytes());
+            kv_bytes.extend_from_slice(&kv_mode.to_le_bytes());
+            kv_bytes.extend_from_slice(&(qsa_layers as u32).to_le_bytes());
+            let kv_slice = pos * row_bytes;
+            let sc_slice = pos * sc_row_bytes;
+            let blk_slice = (pos >> 2) * 256;
+            let mut rem_scales = scale_slices;
+            for _ in 0..qsa_layers {
+                kv_bytes.resize(kv_bytes.len() + kv_slice, 0x11);
+                kv_bytes.resize(kv_bytes.len() + kv_slice, 0x22);
+                if sc_slice > 0 {
+                    for _ in 0..2 {
+                        if rem_scales > 0 {
+                            kv_bytes.resize(kv_bytes.len() + sc_slice, 0x33);
+                            rem_scales -= 1;
+                        }
+                    }
+                }
+                kv_bytes.resize(kv_bytes.len() + blk_slice, 0x44);
+            }
+            assert_eq!(kv_bytes.len(), exact);
+            assert_eq!(
+                kv_bytes.capacity(),
+                init_cap,
+                "kv_bytes must not reallocate"
+            );
+            assert_eq!(
+                kv_bytes.as_ptr(),
+                init_ptr,
+                "kv_bytes pointer must not move"
+            );
+        }
+
+        // 5. Simulate exact wire serialization for Q4RECP01 (ring empty AND ring non-empty)
+        //    and assert 0 reallocations (capacity & ptr unchanged).
+        for ring_len in [0usize, 1, 4096] {
+            let ssm = vec![0xAAu8; 1024];
+            let conv = vec![1.25f32; 64];
+            let extra = vec![0xBBu8; 128];
+            let ring = vec![0xCCu8; ring_len];
+            let expected_hdr = if ring_len == 0 {
+                Q4RECP01_HEADER_BYTES_NO_RING
+            } else {
+                Q4RECP01_HEADER_BYTES_WITH_RING
+            };
+            let exact =
+                qwen4_park_rec_exact_bytes(ssm.len(), conv.len(), extra.len(), ring.len()).unwrap();
+            assert_eq!(
+                exact,
+                expected_hdr + ssm.len() + conv.len() * 4 + extra.len() + ring.len()
+            );
+            let mut rec = Vec::new();
+            rec.try_reserve_exact(exact).unwrap();
+            let init_cap = rec.capacity();
+            let init_ptr = rec.as_ptr();
+            rec.extend_from_slice(b"Q4RECP01");
+            rec.extend_from_slice(&(ssm.len() as u64).to_le_bytes());
+            rec.extend_from_slice(&ssm);
+            rec.extend_from_slice(&((conv.len() * 4) as u64).to_le_bytes());
+            for &v in &conv {
+                rec.extend_from_slice(&v.to_le_bytes());
+            }
+            rec.extend_from_slice(&(extra.len() as u64).to_le_bytes());
+            rec.extend_from_slice(&extra);
+            if !ring.is_empty() {
+                rec.extend_from_slice(&(ring.len() as u64).to_le_bytes());
+                rec.extend_from_slice(&ring);
+            }
+            assert_eq!(rec.len(), exact);
+            assert_eq!(rec.capacity(), init_cap, "rec must not reallocate");
+            assert_eq!(rec.as_ptr(), init_ptr, "rec pointer must not move");
+        }
     }
 
     #[test]
