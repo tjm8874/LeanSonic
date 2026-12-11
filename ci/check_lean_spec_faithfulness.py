@@ -61,13 +61,11 @@ DIV_MOD_RE = re.compile(r"(?:\bNat\.(?:div|mod)\s+[A-Za-z0-9_.]+\s+([A-Za-z0-9_.
 NAT_SUB_RE = re.compile(r"(?:\bNat\.sub\s+([A-Za-z0-9_.]+)\s+([A-Za-z0-9_.]+)|\b([A-Za-z_][A-Za-z0-9_]*|\d+)\s+-\s+([A-Za-z_][A-Za-z0-9_]*|\d+))")
 INT_TONAT_RE = re.compile(r"\bInt\.toNat\s+\(?([A-Za-z_][A-Za-z0-9_]*)\)?")
 
-# Bound patterns in hypotheses: `(h : var < c)`, `(h : c < var)`, etc.
-BOUND_VAR_OP_NUM_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(<=|≤|>=|≥|<|>|=|!=|≠)\s*(-?\d+)\b")
-BOUND_NUM_OP_VAR_RE = re.compile(r"\b(-?\d+)\s*(<=|≤|>=|≥|<|>|=|!=|≠)\s*([A-Za-z_][A-Za-z0-9_]*)\b")
-LITERAL_EQ_RE = re.compile(r"\b(-?\d+)\s*=\s*(-?\d+)\b")
-LITERAL_LT_RE = re.compile(r"\b(-?\d+)\s*<\s*(-?\d+)\b")
-LITERAL_GT_RE = re.compile(r"\b(-?\d+)\s*>\s*(-?\d+)\b")
-NAT_VAR_RE = re.compile(r"\(([^():]+):\s*Nat\b")
+# Standalone atomic comparison patterns (matched against stripped conjunctive clauses ONLY, never substrings!)
+ATOMIC_VAR_OP_NUM_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(<=|≤|>=|≥|<|>|=|!=|≠)\s*(-?\d+)$")
+ATOMIC_NUM_OP_VAR_RE = re.compile(r"^(-?\d+)\s*(<=|≤|>=|≥|<|>|=|!=|≠)\s*([A-Za-z_][A-Za-z0-9_]*)$")
+ATOMIC_LITERAL_CMP_RE = re.compile(r"^(-?\d+)\s*(=|<|>|<=|≤|>=|≥|!=|≠)\s*(-?\d+)$")
+NON_CONJ_CONNECTIVE_RE = re.compile(r"(?:∨|\\/|→|->|↔|<->|¬|\bOr\b|\bNot\b|∃|∀|\bExists\b)")
 
 ENV_JUNK_LEAN_TEMPLATE = """import Lean
 {imports}
@@ -106,6 +104,98 @@ def _is_int(tok: str) -> bool:
     return bool(re.fullmatch(r"-?\d+", tok))
 
 
+def _strip_outer_parens(text: str) -> str:
+    s = text.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        matched_end = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    matched_end = False
+                    break
+        if matched_end and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _split_top_level_and(prop: str) -> list[str]:
+    """Split a proposition on top-level conjunctions (`∧` or `/\\`)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    i = 0
+    n = len(prop)
+    while i < n:
+        ch = prop[i]
+        if ch in "([{":
+            depth += 1
+            buf.append(ch)
+            i += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+        elif depth == 0 and ch == "∧":
+            parts.append("".join(buf).strip())
+            buf = []
+            i += 1
+        elif depth == 0 and ch == "/" and i + 1 < n and prop[i + 1] == "\\":
+            parts.append("".join(buf).strip())
+            buf = []
+            i += 2
+        else:
+            buf.append(ch)
+            i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_top_level_binders(hyps: str) -> list[tuple[str, str]]:
+    """Extract top-level `(names : type)` / `{names : type}` / `[names : type]` binders."""
+    binders: list[tuple[str, str]] = []
+    i = 0
+    n = len(hyps)
+    while i < n:
+        ch = hyps[i]
+        if ch in "([{":
+            close = {"(": ")", "[": "]", "{": "}"}[ch]
+            depth = 1
+            start = i + 1
+            i += 1
+            while i < n and depth > 0:
+                if hyps[i] == ch:
+                    depth += 1
+                elif hyps[i] == close:
+                    depth -= 1
+                i += 1
+            inner = hyps[start : i - 1].strip() if depth == 0 else hyps[start:].strip()
+            bdepth = 0
+            colon_idx = -1
+            for j, c in enumerate(inner):
+                if c in "([{":
+                    bdepth += 1
+                elif c in ")]}":
+                    bdepth = max(0, bdepth - 1)
+                elif c == ":" and bdepth == 0:
+                    colon_idx = j
+                    break
+            if colon_idx != -1:
+                binders.append((inner[:colon_idx].strip(), inner[colon_idx + 1 :].strip()))
+            elif inner:
+                binders.append(("", inner))
+        else:
+            i += 1
+    return binders
+
+
 def _split_hypotheses_and_conclusion(sig: str) -> tuple[str, str]:
     """Split a theorem signature into binder/hypothesis prefix and conclusion."""
     depth = 0
@@ -130,13 +220,22 @@ def _split_hypotheses_and_conclusion(sig: str) -> tuple[str, str]:
     return sig[:last_top_colon], sig[last_top_colon + 1:]
 
 
-def _extract_nat_vars(hyps: str) -> set[str]:
+def _extract_typed_vars(hyps: str) -> tuple[set[str], set[str]]:
+    """Extract variables explicitly typed `Nat` or `Int` from top-level binders."""
     nat_vars: set[str] = set()
-    for m in NAT_VAR_RE.finditer(hyps):
-        for tok in m.group(1).split():
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tok):
-                nat_vars.add(tok)
-    return nat_vars
+    int_vars: set[str] = set()
+    for names, btype in _extract_top_level_binders(hyps):
+        bt = _strip_outer_parens(btype)
+        target: set[str] | None = None
+        if re.fullmatch(r"Nat", bt):
+            target = nat_vars
+        elif re.fullmatch(r"Int", bt):
+            target = int_vars
+        if target is not None:
+            for tok in names.split():
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tok):
+                    target.add(tok)
+    return nat_vars, int_vars
 
 
 def _has_nonzero_guard(var: str, context: str) -> bool:
@@ -190,32 +289,20 @@ def _has_nonneg_guard(var: str, context: str) -> bool:
     return any(re.search(p, context) for p in patterns)
 
 
-def _check_vacuous_hypotheses(hyps: str, nat_vars: set[str]) -> list[str]:
-    """Detect trivially unsatisfiable hypothesis conjunctions."""
+def _check_vacuous_hypotheses(hyps: str, nat_vars: set[str], int_vars: set[str] | None = None) -> list[str]:
+    """Detect trivially unsatisfiable hypothesis conjunctions without false positives on Or/Rat/arithmetic eqs (#745)."""
     reasons: list[str] = []
-    # Check direct `False` binder like `(h : False)`
-    if re.search(r":\s*False\b", hyps):
-        reasons.append("hypothesis assumes `False` directly")
-    # Literal contradictions like `(h : 1 = 2)` or `(h : 3 < 2)`
-    for m in LITERAL_EQ_RE.finditer(hyps):
-        prefix = hyps[: m.start()].rstrip()
-        suffix = hyps[m.end() :]
-        if prefix.endswith(("%", "/", "+", "-", "*", "^", "#")) or suffix.startswith("#"):
-            continue
-        if int(m.group(1)) != int(m.group(2)):
-            reasons.append(f"contradictory literal equality `{m.group(0)}`")
-    for m in LITERAL_LT_RE.finditer(hyps):
-        if not (int(m.group(1)) < int(m.group(2))):
-            reasons.append(f"contradictory literal inequality `{m.group(0)}`")
-    for m in LITERAL_GT_RE.finditer(hyps):
-        if not (int(m.group(1)) > int(m.group(2))):
-            reasons.append(f"contradictory literal inequality `{m.group(0)}`")
+    discrete_vars = set(nat_vars) | set(int_vars or set())
 
-    # Track integer interval [lo, hi] and forbidden exact values per variable
+    # Track integer interval [lo, hi] ONLY for variables explicitly typed Nat or Int
     bounds: dict[str, list[int | None]] = {v: [0, None] for v in nat_vars}
+    for v in (int_vars or set()):
+        bounds.setdefault(v, [None, None])
     neq_vals: dict[str, set[int]] = {}
 
     def _upd(var: str, op: str, val: int) -> None:
+        if var not in discrete_vars:
+            return
         lo, hi = bounds.get(var, [None, None])
         if op in ("<=", "≤"):
             hi = val if hi is None else min(hi, val)
@@ -234,11 +321,42 @@ def _check_vacuous_hypotheses(hyps: str, nat_vars: set[str]) -> list[str]:
 
     flip = {"<": ">", ">": "<", "<=": ">=", "≤": "≥", ">=": "<=", "≥": "≤", "=": "=", "!=": "!=", "≠": "≠"}
 
-    # Only scan hypothesis propositions (inside `(... : ...)` or `[... : ...]`)
-    for m in BOUND_VAR_OP_NUM_RE.finditer(hyps):
-        _upd(m.group(1), m.group(2), int(m.group(3)))
-    for m in BOUND_NUM_OP_VAR_RE.finditer(hyps):
-        _upd(m.group(3), flip[m.group(2)], int(m.group(1)))
+    for _names, raw_prop in _extract_top_level_binders(hyps):
+        prop = _strip_outer_parens(raw_prop)
+        # Never flatten disjunctions, negations, implications, or quantifiers into a conjunctive interval
+        if NON_CONJ_CONNECTIVE_RE.search(prop):
+            continue
+        for raw_clause in _split_top_level_and(prop):
+            clause = _strip_outer_parens(raw_clause)
+            if not clause or NON_CONJ_CONNECTIVE_RE.search(clause):
+                continue
+            if clause == "False":
+                reasons.append("hypothesis assumes `False` directly")
+                continue
+            lm = ATOMIC_LITERAL_CMP_RE.match(clause)
+            if lm:
+                a, op, b = int(lm.group(1)), lm.group(2), int(lm.group(3))
+                ok = {
+                    "=": a == b,
+                    "<": a < b,
+                    ">": a > b,
+                    "<=": a <= b,
+                    "≤": a <= b,
+                    ">=": a >= b,
+                    "≥": a >= b,
+                    "!=": a != b,
+                    "≠": a != b,
+                }[op]
+                if not ok:
+                    reasons.append(f"contradictory literal comparison `{clause}`")
+                continue
+            vm = ATOMIC_VAR_OP_NUM_RE.match(clause)
+            if vm:
+                _upd(vm.group(1), vm.group(2), int(vm.group(3)))
+                continue
+            nm = ATOMIC_NUM_OP_VAR_RE.match(clause)
+            if nm:
+                _upd(nm.group(3), flip[nm.group(2)], int(nm.group(1)))
 
     for var, (lo, hi) in sorted(bounds.items()):
         if lo is not None and hi is not None:
@@ -295,14 +413,14 @@ def lint_lean_dir(root: Path) -> dict:
                     sig,
                 )
                 hyps, concl = _split_hypotheses_and_conclusion(sig_after_name)
-                nat_vars = _extract_nat_vars(hyps)
+                nat_vars, int_vars = _extract_typed_vars(hyps)
                 # Guard context includes hypotheses and explicit `→`/`->` antecedents ONLY (never the final conclusion!)
                 arrow_parts = re.split(r"(?:→|->)", concl)
                 antecedents = " ".join(arrow_parts[:-1]) if len(arrow_parts) > 1 else ""
                 guard_ctx = hyps + " " + antecedents
 
                 # 1. Vacuous hypothesis check (always enforced)
-                for reason in _check_vacuous_hypotheses(hyps, nat_vars):
+                for reason in _check_vacuous_hypotheses(hyps, nat_vars, int_vars):
                     findings.append({
                         "file": rel,
                         "line": decl_start_line,
@@ -389,13 +507,53 @@ def run_env_junk_scan(root: Path, modules: list[str]) -> dict:
     }
 
 
+def run_self_test() -> int:
+    """Real Red->Green regression tests for #745 vacuous-hypothesis logic."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="leansonic_faithfulness_selftest_") as td:
+        p = Path(td)
+        # Positive cases that MUST PASS (#745): disjunctions, dense Rat/Real open intervals, arithmetic eqs
+        (p / "Clean.lean").write_text(
+            "theorem disj_ok (n : Nat) (h : n = 0 ∨ n = 1) : True := by trivial\n"
+            "theorem rat_open_ok (x : Rat) (h1 : 0 < x) (h2 : x < 1) : True := by trivial\n"
+            "theorem real_open_ok (y : Real) (h : 0 < y ∧ y < 1) : True := by trivial\n"
+            "theorem arith_ok (a : Nat) (h : a + 1 = 2) : True := by trivial\n"
+            "theorem lt_arith_ok (a : Nat) (h : a + 3 < 2 + 5) : True := by trivial\n",
+            encoding="utf-8",
+        )
+        ok_res = lint_lean_dir(p)
+        assert ok_res["status"] == "PASS", f"Expected PASS on clean #745 fixtures, got {ok_res}"
+
+        # Negative cases that MUST FAIL closed
+        neg_cases = [
+            ("direct_false", "theorem bad_false (h : False) : True := by trivial\n"),
+            ("nat_bounds", "theorem bad_nat (n : Nat) (h1 : n < 1) (h2 : 2 < n) : True := by trivial\n"),
+            ("nat_eq_conflict", "theorem bad_eq (n : Nat) (h1 : n = 0) (h2 : n = 1) : True := by trivial\n"),
+            ("int_bounds", "theorem bad_int (k : Int) (h : k < 0 ∧ k > 0) : True := by trivial\n"),
+            ("literal_cmp", "theorem bad_lit (h : 3 < 2) : True := by trivial\n"),
+        ]
+        for name, src in neg_cases:
+            sub = p / f"neg_{name}"
+            sub.mkdir()
+            (sub / "Bad.lean").write_text(src, encoding="utf-8")
+            bad_res = lint_lean_dir(sub)
+            assert bad_res["status"] == "FAIL", f"Expected FAIL on negative case {name}, got {bad_res}"
+    print("[PASS] Spec faithfulness self-test: 5 clean (#745 Or/Rat/Real/arith) + 5 vacuous negative cases verified.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Guard-Aware Junk-Value & Vacuous-Hypothesis Linter for Lean 4.")
-    parser.add_argument("spec_dir", help="Root directory containing .lean files")
+    parser.add_argument("spec_dir", nargs="?", default="spec", help="Root directory containing .lean files")
     parser.add_argument("--env-check", action="store_true", help="Also run MetaM Expr AST scan via `lake env lean`")
     parser.add_argument("--module", action="append", default=[], help="Module(s) for --env-check")
+    parser.add_argument("--self-test", action="store_true", help="Run #745 positive + negative self-tests")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
 
     root = Path(args.spec_dir)
     if not root.is_dir():

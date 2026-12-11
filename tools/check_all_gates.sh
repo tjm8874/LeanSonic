@@ -26,7 +26,10 @@ fi
 
 echo "==> [Gate 1] Lean 4 Formal Proofs, Codegen Sync, Locks & Independent Kernels"
 python3 ci/check_lean_axioms.py --self-test
+python3 ci/check_lean_spec_faithfulness.py --self-test
 python3 ci/check_lean_spec_faithfulness.py spec
+python3 ci/verify_independent_kernels.py --self-test
+python3 ci/verify_independent_kernels.py --isolation-only
 if command -v lake >/dev/null 2>&1; then
   (cd spec && lake build && lake exe leansonic-gen ..)
   git diff --exit-code \
@@ -42,7 +45,6 @@ if command -v lake >/dev/null 2>&1; then
   GATE1_OUT="$(python3 ci/check_lean_axioms.py)"
   echo "$GATE1_OUT"
   EXPECTED_LEAN_THEOREMS="$(printf '%s\n' "$GATE1_OUT" | sed -n 's/.*Audited ALL \([0-9][0-9]*\) Lean 4 theorems.*/\1/p' | tail -n 1)"
-  python3 ci/verify_independent_kernels.py --self-test
   if [[ "${SKIP_INDEPENDENT_KERNELS:-0}" != "1" ]]; then
     python3 ci/verify_independent_kernels.py
   fi
