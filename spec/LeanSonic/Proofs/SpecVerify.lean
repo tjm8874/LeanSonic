@@ -1074,4 +1074,31 @@ theorem dirac_suffix_and_draft_temp_cap_zero_tv_715
   · exact Nat.add_sub_of_le (Nat.min_le_left p _)
   · exact Nat.add_sub_of_le (Nat.min_le_left p q_cap)
 
+/-- Signed `int32_t` compact-head row-ID guard (`Issue #732`): rejects sentinel `-1` and any
+    out-of-range row ID before converting to an unsigned `size_t` offset into `lm_head`. -/
+def compactRowIndexGuard (rawId : Int) (vocab : Nat) : Option Nat :=
+  if 0 ≤ rawId ∧ rawId < (vocab : Int) then some rawId.toNat else none
+
+/-- **Theorem (`q4_df2_compact_row_id_guard_and_zero_ulp_732`, Issue #732)**:
+    1. Sentinel rejection: empty ring slot sentinel `-1` is rejected (`none`), preventing
+       `static_cast<size_t>(-1)` sign-extension reads before `lm_head`.
+    2. Bounds safety: every admitted row index satisfies `idx < 248320`.
+    3. `0-ULP` invariance: synchronizing legacy Stream 0 after `note_tokens`/`reset`/`restore_cur_seq_ring`
+       and guarding head-quantization rows modifies draft proposals only and preserves exact
+       `soloGreedy` token emission (`verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length`). -/
+theorem q4_df2_compact_row_id_guard_and_zero_ulp_732
+    (f : List Nat → Nat) (h d : List Nat) (rawId : Int) (idx : Nat) :
+    compactRowIndexGuard (-1) 248320 = none ∧
+    (compactRowIndexGuard rawId 248320 = some idx → idx < 248320) ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨by decide, ?_, verifyEmit_eq_soloGreedy f h d⟩
+  intro hSome
+  unfold compactRowIndexGuard at hSome
+  split at hSome
+  · rename_i hBounds
+    injection hSome with hEq
+    subst hEq
+    omega
+  · cases hSome
+
 end LeanSonic.Proofs

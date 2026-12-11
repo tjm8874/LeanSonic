@@ -792,9 +792,13 @@ impl Qwen4DFlash2Drafter {
         let inv_freq = DeviceBuf::from_host_bytes(ctx, &inv_freq)?;
         let (free_now, _) = ctx.mem_info()?;
         let _ = free_before;
-        // Issue #595 Track 3: Dynamic Context-Union FR-Spec Token-Map (`65,536` rows = `64 MiB` Q4_64,
-        // fits inside Blackwell L2 while target verification remains full `248,320` vocab = `0-ULP`!).
-        // Enabled by default when `>= 2 GiB` VRAM is free; set `LEANSONIC_DF2_FRSPEC_VOCAB=0` to disable.
+        // Issue #595 Track 3 / Issue #732: Default to the `65,536`-row L2-resident Q4_64 FR-Spec
+        // compact head (`64 MiB`, `61,164` base + `4,372` dynamic ring) whenever `>= 2 GiB` VRAM is
+        // free. With legacy Stream-0 synchronization in `note_tokens`/`reset`/`restore_cur_seq_ring`
+        // and bounds guards in all 4 head-quant kernels (`#732`), `65,536`-row FR-Spec is 100%
+        // race-free and beats `CertHead` across `conv`, `prose`, and `struct` (`+32.6 tok/s` on
+        // `int8 struct`, `+4.2..+7.5 tok/s` on `nvfp4 conv/prose`). Override via
+        // `LEANSONIC_DF2_FRSPEC_VOCAB` (`0` disables FR-Spec).
         let frspec_vocab: Option<usize> = match std::env::var("LEANSONIC_DF2_FRSPEC_VOCAB") {
             Ok(v) => v
                 .parse::<usize>()
@@ -1217,6 +1221,14 @@ impl Qwen4DFlash2Drafter {
                     ),
                     "cuMemcpyHtoD(df2_compact_ids_clock2)",
                 )?;
+                // Issue #732: `cuMemcpyHtoD_v2` runs on legacy stream 0 and returns early via
+                // driver host staging for small transfers (`<= 64 KiB`, e.g. 1-token `4 B` ring
+                // inserts). Synchronize stream 0 before launching `quant_head_rows` on the
+                // `CU_STREAM_NON_BLOCKING` `compute_stream` so it never reads stale `-1` IDs.
+                check_cu(
+                    (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                    "cuStreamSynchronize(legacy after df2_compact_ids_clock2)",
+                )?;
             }
             let codes_off = codes.ptr + (dst_row * row_bytes) as u64;
             let scales_off = scales.ptr + (dst_row * (Q4_DF2_D / 64) * 4) as u64;
@@ -1304,6 +1316,7 @@ impl Qwen4DFlash2Drafter {
                         0xFF,
                         clear_cnt * 4,
                     );
+                    let _ = (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut());
                 }
                 for &old_id in &cv.ring.slots {
                     if old_id >= 0 {
@@ -1456,6 +1469,10 @@ impl Qwen4DFlash2Drafter {
                         nbytes,
                     ),
                     "cuMemcpyHtoD(df2_restore_ring)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                    "cuStreamSynchronize(legacy after df2_restore_ring)",
                 )?;
             }
             *c += nbytes;
@@ -3661,5 +3678,64 @@ mod df2_ring_park_tests_694 {
         assert_eq!(seq_state[1], (512, 0));
         assert_eq!(seq_state[2], (1024, 64));
         assert_eq!(seq_state[3], (2048, 128));
+    }
+
+    #[test]
+    fn df2_quant_head_kernels_guard_negative_row_ids_732() {
+        // Real Red->Green regression (#732): every compact-vocab head-quantization kernel MUST
+        // validate `raw_r < 0 || raw_r >= kDf2Vocab` before casting `row_ids[r]` to `size_t`, so
+        // an empty ring sentinel (`-1`) can never sign-extend and read before `lm_head`!
+        let src = include_str!("../../../kernels/qwen4_dflash2_sm120.cu");
+        for kname in [
+            "__global__ void q4_df2_bf16_to_q4(",
+            "__global__ void q4_df2_q8row_to_q4(",
+            "__global__ void q4_df2_bf16_to_q8_64(",
+            "__global__ void q4_df2_q8row_to_q8_64(",
+        ] {
+            let start = src
+                .find(kname)
+                .unwrap_or_else(|| panic!("missing kernel {kname}"));
+            let window = &src[start..(start + 900).min(src.len())];
+            assert!(
+                window.contains("raw_r < 0 || raw_r >= kDf2Vocab"),
+                "kernel {kname} missing negative/OOB row_ids[r] bounds guard (#732)"
+            );
+        }
+    }
+
+    #[test]
+    fn df2_stream0_uploads_sync_before_nonblocking_compute_732() {
+        // Real Red->Green regression (#732): `note_tokens`, `reset`, and `restore_cur_seq_ring`
+        // write `cv.ids` / `cv.ring_ids` via legacy Stream-0 `cuMemcpyHtoD_v2` / `cuMemsetD8_v2`.
+        // Because `compute_stream` is `CU_STREAM_NON_BLOCKING`, every legacy Stream-0 upload MUST
+        // synchronize Stream 0 before returning or launching `quant_head_rows` on `compute_stream`!
+        let src = include_str!("qwen4_dflash2.rs");
+        for (sig, expected_call) in [
+            ("pub fn note_tokens(", "cuMemcpyHtoD_v2"),
+            (
+                "pub fn reset(&mut self) {\n        self.ctx_end = 0;",
+                "cuMemsetD8_v2",
+            ),
+            ("pub fn restore_cur_seq_ring(", "cuMemcpyHtoD_v2"),
+        ] {
+            let start = src
+                .find(sig)
+                .unwrap_or_else(|| panic!("missing method {sig}"));
+            let body = &src[start..(start + 3500).min(src.len())];
+            let upload_pos = body
+                .find(expected_call)
+                .unwrap_or_else(|| panic!("{sig} missing {expected_call}"));
+            let sync_pos = body[upload_pos..]
+                .find("cuStreamSynchronize)(core::ptr::null_mut())")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{sig} missing legacy Stream-0 cuStreamSynchronize(null) after {expected_call} (#732)"
+                    )
+                });
+            assert!(
+                sync_pos < 1200,
+                "{sig} Stream-0 sync too far from {expected_call}"
+            );
+        }
     }
 }

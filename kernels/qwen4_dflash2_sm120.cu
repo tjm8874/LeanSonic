@@ -1843,7 +1843,9 @@ extern "C" __global__ void q4_df2_bf16_to_q4(
     int32_t cols,
     const int32_t* __restrict__ row_ids) { // optional [rows] source row IDs
     const size_t r = blockIdx.x;
-    const size_t src_r = (row_ids != nullptr) ? static_cast<size_t>(row_ids[r]) : r;
+    const int32_t raw_r = (row_ids != nullptr) ? row_ids[r] : static_cast<int32_t>(r);
+    if (raw_r < 0 || raw_r >= kDf2Vocab) return;
+    const size_t src_r = static_cast<size_t>(raw_r);
     const int g = blockIdx.y;
     const int lane = threadIdx.x;
     const uint32_t pair = w_bf16x2[src_r * (cols >> 1) + g * 32 + lane];
@@ -1874,7 +1876,9 @@ extern "C" __global__ void q4_df2_q8row_to_q4(
     int32_t cols,
     const int32_t* __restrict__ row_ids) { // optional [rows] source row IDs
     const size_t r = blockIdx.x;
-    const size_t src_r = (row_ids != nullptr) ? static_cast<size_t>(row_ids[r]) : r;
+    const int32_t raw_r = (row_ids != nullptr) ? row_ids[r] : static_cast<int32_t>(r);
+    if (raw_r < 0 || raw_r >= kDf2Vocab) return;
+    const size_t src_r = static_cast<size_t>(raw_r);
     const int g = blockIdx.y;
     const int lane = threadIdx.x;
     const uint32_t word = w_i8_u32[src_r * (cols >> 2) + g * 16 + (lane >> 1)];
@@ -2076,7 +2080,9 @@ extern "C" __global__ void q4_df2_bf16_to_q8_64(
     int32_t cols,
     const int32_t* __restrict__ row_ids) {
     const size_t r = blockIdx.x;
-    const size_t src_r = (row_ids != nullptr) ? static_cast<size_t>(row_ids[r]) : r;
+    const int32_t raw_r = (row_ids != nullptr) ? row_ids[r] : static_cast<int32_t>(r);
+    if (raw_r < 0 || raw_r >= kDf2Vocab) return;
+    const size_t src_r = static_cast<size_t>(raw_r);
     const int g = blockIdx.y;
     const int lane = threadIdx.x;
     const uint32_t pair = w_bf16x2[src_r * (cols >> 1) + g * 32 + lane];
@@ -2094,7 +2100,9 @@ extern "C" __global__ void q4_df2_q8row_to_q8_64(
     int32_t cols,
     const int32_t* __restrict__ row_ids) {
     const size_t r = blockIdx.x;
-    const size_t src_r = (row_ids != nullptr) ? static_cast<size_t>(row_ids[r]) : r;
+    const int32_t raw_r = (row_ids != nullptr) ? row_ids[r] : static_cast<int32_t>(r);
+    if (raw_r < 0 || raw_r >= kDf2Vocab) return;
+    const size_t src_r = static_cast<size_t>(raw_r);
     const int g = blockIdx.y;
     const int lane = threadIdx.x;
     if (lane < 16) {
