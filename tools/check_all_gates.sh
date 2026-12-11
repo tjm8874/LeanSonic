@@ -50,7 +50,8 @@ else
   echo "[SKIP] Gate 1 kernel audit: \`lake\` not found on PATH (install Lean 4 via elan for full formal verification; continuing Gates 2–3)."
 fi
 
-echo "==> [Gate 2a] Public Hygiene, Release Link Rewriter & Static SASS Template Audit"
+echo "==> [Gate 2a] Public Hygiene, Release Link Rewriter, Lean Coverage Ratchet & Static SASS Template Audit"
+python3 ci/measure_lean_coverage.py . --config ci/lean_coverage.toml --baseline ci/lean_coverage_baseline.json --ratchet
 python3 tools/check_hygiene.py --self-test
 if [[ -n "${EXPECTED_LEAN_THEOREMS:-}" ]]; then
   python3 tools/check_hygiene.py --all --expected-lean-theorems "$EXPECTED_LEAN_THEOREMS"

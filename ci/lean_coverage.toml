@@ -1,0 +1,36 @@
+# LeanSonic Mandatory Lean 4 Verification Coverage Gate (Gate 2, synced from lean-verified-factory v0.9.0)
+# Protected under `ci/` in `ci/check_immutable_core.py` and `CODEOWNERS`.
+
+[coverage]
+spec_dir = "spec"
+exclude_globs = [
+  ".git/**",
+  ".lake/**",
+  "target/**",
+  "ci/**",
+  "tools/**",
+  "tests/**",
+  "benches/**",
+  "docs/**",
+]
+critical_globs = [
+  "crates/leansonic-core/src/generated_*.rs",
+  "crates/leansonic-core/src/vram_admission.rs",
+  "crates/leansonic-core/src/spec_*.rs",
+  "kernels/include/leansonic_verified.cuh",
+]
+generated_globs = [
+  "**/generated_*.rs",
+  "**/*_verified.cuh",
+]
+extracted_functions = []
+
+[thresholds]
+# Strict fail-closed floors on Critical Domain (`generated_*.rs`, `vram_admission.rs`, `spec_*.rs`, `leansonic_verified.cuh`).
+# Combined with `--baseline ci/lean_coverage_baseline.json --ratchet` so coverage can only move upward.
+min_const_ssot_pct = 90.0
+min_const_verified_pct = 90.0
+min_fn_ssot_wired_pct = 6.0
+min_fn_verified_pct = 11.0
+min_decision_guarded_pct = 2.0
+min_decision_verified_pct = 14.0

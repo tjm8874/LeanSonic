@@ -1,0 +1,290 @@
+{
+  "schema_version": 1,
+  "status": "PASS",
+  "repo_name": "LeanSonic",
+  "files_scanned": 180,
+  "lean_spec": {
+    "lean_files": 41,
+    "theorems_indexed": 866,
+    "ssot_exported_symbols": 136,
+    "extracted_model_defs": 22
+  },
+  "overall": {
+    "constants": {
+      "total": 839,
+      "ssot_generated": 93,
+      "ssot_referenced": 4,
+      "theorem_anchored": 4,
+      "unverified": 738,
+      "ssot_pct": 11.56,
+      "verified_pct": 12.04
+    },
+    "functions": {
+      "total": 2732,
+      "l1_generated_or_extracted": 49,
+      "l2_ssot_wired": 168,
+      "l3_theorem_anchored": 37,
+      "unverified": 2478,
+      "ssot_wired_pct": 7.94,
+      "verified_pct": 9.3,
+      "loc_total": 124664,
+      "ssot_wired_loc_pct": 18.24,
+      "verified_loc_pct": 18.92
+    },
+    "decisions": {
+      "total": 10403,
+      "lean_guarded": 228,
+      "theorem_anchored": 97,
+      "unverified": 10078,
+      "lean_guarded_pct": 2.19,
+      "verified_pct": 3.12,
+      "unverified_magic_literals": 3195,
+      "branches": {
+        "total": 7690,
+        "lean_guarded": 178,
+        "theorem_anchored": 65,
+        "unverified": 7447,
+        "lean_guarded_pct": 2.31,
+        "verified_pct": 3.16
+      },
+      "loops": {
+        "total": 2713,
+        "lean_guarded": 50,
+        "theorem_anchored": 32,
+        "unverified": 2631,
+        "lean_guarded_pct": 1.84,
+        "verified_pct": 3.02
+      }
+    }
+  },
+  "critical_domain": {
+    "constants": {
+      "total": 92,
+      "ssot_generated": 83,
+      "ssot_referenced": 2,
+      "theorem_anchored": 0,
+      "unverified": 7,
+      "ssot_pct": 92.39,
+      "verified_pct": 92.39
+    },
+    "functions": {
+      "total": 77,
+      "l1_generated_or_extracted": 5,
+      "l2_ssot_wired": 0,
+      "l3_theorem_anchored": 4,
+      "unverified": 68,
+      "ssot_wired_pct": 6.49,
+      "verified_pct": 11.69,
+      "loc_total": 1517,
+      "ssot_wired_loc_pct": 2.7,
+      "verified_loc_pct": 12.72
+    },
+    "decisions": {
+      "total": 204,
+      "lean_guarded": 5,
+      "theorem_anchored": 25,
+      "unverified": 174,
+      "lean_guarded_pct": 2.45,
+      "verified_pct": 14.71,
+      "unverified_magic_literals": 20,
+      "branches": {
+        "total": 150,
+        "lean_guarded": 5,
+        "theorem_anchored": 18,
+        "unverified": 127,
+        "lean_guarded_pct": 3.33,
+        "verified_pct": 15.33
+      },
+      "loops": {
+        "total": 54,
+        "lean_guarded": 0,
+        "theorem_anchored": 7,
+        "unverified": 47,
+        "lean_guarded_pct": 0.0,
+        "verified_pct": 12.96
+      }
+    }
+  },
+  "by_language": {
+    "cuda": {
+      "constants": {
+        "total": 263,
+        "ssot_generated": 31,
+        "ssot_referenced": 1,
+        "theorem_anchored": 0,
+        "unverified": 231,
+        "ssot_pct": 12.17,
+        "verified_pct": 12.17
+      },
+      "functions": {
+        "total": 504,
+        "l1_generated_or_extracted": 0,
+        "l2_ssot_wired": 2,
+        "l3_theorem_anchored": 4,
+        "unverified": 498,
+        "ssot_wired_pct": 0.4,
+        "verified_pct": 1.19,
+        "loc_total": 17569,
+        "ssot_wired_loc_pct": 3.21,
+        "verified_loc_pct": 3.48
+      },
+      "decisions": {
+        "total": 1754,
+        "lean_guarded": 0,
+        "theorem_anchored": 9,
+        "unverified": 1745,
+        "lean_guarded_pct": 0.0,
+        "verified_pct": 0.51,
+        "unverified_magic_literals": 927,
+        "branches": {
+          "total": 996,
+          "lean_guarded": 0,
+          "theorem_anchored": 7,
+          "unverified": 989,
+          "lean_guarded_pct": 0.0,
+          "verified_pct": 0.7
+        },
+        "loops": {
+          "total": 758,
+          "lean_guarded": 0,
+          "theorem_anchored": 2,
+          "unverified": 756,
+          "lean_guarded_pct": 0.0,
+          "verified_pct": 0.26
+        }
+      }
+    },
+    "rust": {
+      "constants": {
+        "total": 576,
+        "ssot_generated": 62,
+        "ssot_referenced": 3,
+        "theorem_anchored": 4,
+        "unverified": 507,
+        "ssot_pct": 11.28,
+        "verified_pct": 11.98
+      },
+      "functions": {
+        "total": 2228,
+        "l1_generated_or_extracted": 49,
+        "l2_ssot_wired": 166,
+        "l3_theorem_anchored": 33,
+        "unverified": 1980,
+        "ssot_wired_pct": 9.65,
+        "verified_pct": 11.13,
+        "loc_total": 107095,
+        "ssot_wired_loc_pct": 20.71,
+        "verified_loc_pct": 21.46
+      },
+      "decisions": {
+        "total": 8649,
+        "lean_guarded": 228,
+        "theorem_anchored": 88,
+        "unverified": 8333,
+        "lean_guarded_pct": 2.64,
+        "verified_pct": 3.65,
+        "unverified_magic_literals": 2268,
+        "branches": {
+          "total": 6694,
+          "lean_guarded": 178,
+          "theorem_anchored": 58,
+          "unverified": 6458,
+          "lean_guarded_pct": 2.66,
+          "verified_pct": 3.53
+        },
+        "loops": {
+          "total": 1955,
+          "lean_guarded": 50,
+          "theorem_anchored": 30,
+          "unverified": 1875,
+          "lean_guarded_pct": 2.56,
+          "verified_pct": 4.09
+        }
+      }
+    }
+  },
+  "top_unverified_hotspots": [
+    {
+      "file": "crates/leansonic-core/src/qwen4_mtp.rs",
+      "unv_consts": 3,
+      "unv_funcs": 34,
+      "unv_decisions": 481,
+      "unv_loops": 55,
+      "magic_literals": 72
+    },
+    {
+      "file": "crates/leansonic-cli/src/main.rs",
+      "unv_consts": 0,
+      "unv_funcs": 29,
+      "unv_decisions": 354,
+      "unv_loops": 36,
+      "magic_literals": 72
+    },
+    {
+      "file": "crates/leansonic-core/src/qwen38_gpu/mod.rs",
+      "unv_consts": 67,
+      "unv_funcs": 94,
+      "unv_decisions": 113,
+      "unv_loops": 16,
+      "magic_literals": 28
+    },
+    {
+      "file": "kernels/include/ink2/04_prefill_tc_and_conv.cuh",
+      "unv_consts": 27,
+      "unv_funcs": 9,
+      "unv_decisions": 261,
+      "unv_loops": 117,
+      "magic_literals": 143
+    },
+    {
+      "file": "crates/leansonic-core/src/flist_quant.rs",
+      "unv_consts": 9,
+      "unv_funcs": 33,
+      "unv_decisions": 262,
+      "unv_loops": 120,
+      "magic_literals": 106
+    },
+    {
+      "file": "crates/leansonic-core/src/qwen4_dflash2.rs",
+      "unv_consts": 28,
+      "unv_funcs": 70,
+      "unv_decisions": 175,
+      "unv_loops": 36,
+      "magic_literals": 29
+    },
+    {
+      "file": "crates/leansonic-core/src/qwen38_mtp.rs",
+      "unv_consts": 22,
+      "unv_funcs": 60,
+      "unv_decisions": 188,
+      "unv_loops": 33,
+      "magic_literals": 18
+    },
+    {
+      "file": "kernels/include/ink2/05_argmax_cert_and_grammar.cuh",
+      "unv_consts": 12,
+      "unv_funcs": 5,
+      "unv_decisions": 244,
+      "unv_loops": 124,
+      "magic_literals": 136
+    },
+    {
+      "file": "crates/leansonic-core/src/qwen4_gpu/mod.rs",
+      "unv_consts": 22,
+      "unv_funcs": 54,
+      "unv_decisions": 166,
+      "unv_loops": 20,
+      "magic_literals": 57
+    },
+    {
+      "file": "crates/leansonic-core/src/qwen4_gpu/multiseq.rs",
+      "unv_consts": 0,
+      "unv_funcs": 23,
+      "unv_decisions": 225,
+      "unv_loops": 26,
+      "magic_literals": 27
+    }
+  ],
+  "evaluated_scope": "critical_domain",
+  "violations": []
+}
