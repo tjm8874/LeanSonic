@@ -433,4 +433,52 @@ theorem q4_df2_top16_lds128_alignment_safe :
   unfold ptxWarpSize sm120CarveoutSafeSmemBytes
   decide
 
+-- ============================================================================
+-- 7. CTA-Uniform `__syncthreads()` & Partial-Barrier Safety (#769)
+-- ============================================================================
+
+/-- Barrier participation specification for a CTA synchronization point (#769):
+    `namedBarId = none` models `__syncthreads()` (`bar.sync 0` requiring all `ctaThreads`),
+    while `namedBarId = some id` models an explicit PTX named barrier `bar.sync id, participatingThreads`. -/
+structure UniformBarrierSpec where
+  ctaThreads : Nat
+  participatingThreads : Nat
+  namedBarId : Option Nat
+  deriving Repr, DecidableEq
+
+/-- A barrier is deadlock-free iff CTA & participating counts are positive warp-multiples
+    `≤ 1024`, and either ALL CTA threads participate in `__syncthreads()` (`namedBarId = none`)
+    or an explicit named barrier `id < 16` matches `participatingThreads`. -/
+def uniformBarrierSafe (b : UniformBarrierSpec) : Prop :=
+  0 < b.ctaThreads ∧
+  b.ctaThreads ≤ ptxMaxCtaThreads ∧
+  b.ctaThreads % ptxWarpSize = 0 ∧
+  0 < b.participatingThreads ∧
+  b.participatingThreads ≤ b.ctaThreads ∧
+  b.participatingThreads % ptxWarpSize = 0 ∧
+  match b.namedBarId with
+  | none => b.participatingThreads = b.ctaThreads
+  | some id => id < ptxMaxNamedBarriers
+
+/-- **Theorem (`uniform_syncthreads_and_named_bar_safe_769`, Issue #769)**:
+    1. Fixed `q38_qsa_prep_and_cache` / `q38_qsa_prep_batch` (all `256` CTA threads reaching
+       hoisted `__syncthreads()`) satisfies `uniformBarrierSafe`.
+    2. Explicit partial `bar.sync 1, 128` (`ink2_router_topk8_groups_b`) satisfies `uniformBarrierSafe`. -/
+theorem uniform_syncthreads_and_named_bar_safe_769 :
+    uniformBarrierSafe { ctaThreads := 256, participatingThreads := 256, namedBarId := none } ∧
+    uniformBarrierSafe { ctaThreads := 256, participatingThreads := 128, namedBarId := some 1 } := by
+  unfold uniformBarrierSafe ptxMaxCtaThreads ptxWarpSize ptxMaxNamedBarriers
+  decide
+
+/-- **Mutation Theorem (`mutation_divergent_syncthreads_rejected_769`, Issue #769)**:
+    1. Pre-fix `if (tid < 128) { __syncthreads(); }` in a 256-thread CTA (`128 < 256`) strictly
+       violates `uniformBarrierSafe`.
+    2. Pre-fix single-thread early return (`fault_mode && tid == 0 { return; }`) leaving `255`
+       of `256` threads at `__syncthreads()` strictly violates `uniformBarrierSafe`. -/
+theorem mutation_divergent_syncthreads_rejected_769 :
+    ¬ uniformBarrierSafe { ctaThreads := 256, participatingThreads := 128, namedBarId := none } ∧
+    ¬ uniformBarrierSafe { ctaThreads := 256, participatingThreads := 255, namedBarId := none } := by
+  unfold uniformBarrierSafe ptxMaxCtaThreads ptxWarpSize ptxMaxNamedBarriers
+  decide
+
 end LeanSonic.Proofs.PtxKernelSafety

@@ -51,6 +51,204 @@ RE_MBAR_WAIT = re.compile(r'mbarrier\.try_wait')
 RE_GLOBAL_KERNEL = re.compile(r'__global__\s+void\b')
 RE_STAGE_ARRAY = re.compile(r'uint4\s+s[A-Za-z0-9_]*\[(\d+)\]')
 RE_SMEM_BYTES_DECL = re.compile(r'__shared__\s+(?:alignas\(\d+\)\s+)?(?:unsigned\s+char|uint8_t)\s+\w+\[(\d+)\]')
+RE_THREAD_DEP_IDENT = re.compile(
+    r'\b(?:threadIdx(?:\.[xyz])?|tid|lane|lane_id|warp|warp_id|wid|local_tid|tx|ty)\b'
+)
+RE_SYNCTHREADS = re.compile(r'\b__syncthreads(?:_count|_and|_or)?\s*\(')
+RE_RETURN_STMT = re.compile(r'\breturn\b[^;]*;')
+
+
+def strip_strings(src: str) -> str:
+    return re.sub(r'"(?:\\.|[^"\\])*"', '""', src)
+
+
+def audit_uniform_barriers(loc: str, body: str) -> list[str]:
+    """
+    Audit CTA-uniform `__syncthreads()` safety (#769):
+      1. Forbid `__syncthreads*()` inside any thread-dependent `if`/`else`/`for`/`while` branch.
+      2. Forbid thread-dependent early `return;` when any `__syncthreads*()` follows along the
+         same enclosing execution path (ignoring returns inside C++ lambdas and uniform early-exit
+         blocks whose entire CTA returns before reaching outer barriers).
+    """
+    violations: list[str] = []
+    s = strip_strings(body)
+    fn_open = s.find("{")
+    if fn_open < 0:
+        return violations
+
+    n = len(s)
+    i = fn_open + 1
+    # Each block entry: {"td": bool, "lambda": bool, "uniform_if": bool, "td_returns": list[int], "syncs": list[int], "has_uniform_return": bool}
+    stack: list[dict] = [
+        {"td": False, "lambda": False, "uniform_if": False, "td_returns": [], "syncs": [], "has_uniform_return": False}
+    ]
+    pending_thread_dep: bool = False
+    pending_is_block_header: bool = False
+    pending_is_uniform_if: bool = False
+    pending_is_lambda: bool = False
+    last_closed_if_thread_dep: dict[int, bool] = {}
+    divergent_sync_reported: set[int] = set()
+    early_ret_reported: bool = False
+
+    def skip_ws(idx: int) -> int:
+        while idx < n and s[idx].isspace():
+            idx += 1
+        return idx
+
+    def read_parens(idx: int) -> tuple[str, int]:
+        depth = 0
+        start = idx
+        while idx < n:
+            ch = s[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return s[start + 1 : idx], idx + 1
+            idx += 1
+        return s[start + 1 :], n
+
+    def in_td() -> bool:
+        return any(f["td"] for f in stack)
+
+    def in_lambda() -> bool:
+        return any(f["lambda"] for f in stack)
+
+    while i < n and stack:
+        ch = s[i]
+        if ch.isspace():
+            i += 1
+            continue
+        # Detect C++ lambda capture `[&]` / `[=]` / `[]` followed by `(...)` and `{`
+        if ch == "[":
+            end_br = s.find("]", i + 1)
+            if end_br > i:
+                cap = s[i + 1 : end_br].strip()
+                if cap in ("", "&", "=") or all(c.isalnum() or c in "_, &=*" for c in cap):
+                    k = skip_ws(end_br + 1)
+                    if k < n and s[k] == "(":
+                        _, after_p = read_parens(k)
+                        k2 = skip_ws(after_p)
+                        # Skip optional `-> ret_type` or `__attribute__(...)` before `{`
+                        while k2 < n and s[k2] not in "{;":
+                            k2 += 1
+                        if k2 < n and s[k2] == "{":
+                            pending_is_lambda = True
+                            i = k2
+                            continue
+            i += 1
+            continue
+        if ch == "{":
+            is_td = pending_thread_dep if pending_is_block_header else False
+            is_uif = pending_is_uniform_if if pending_is_block_header else False
+            stack.append(
+                {
+                    "td": is_td,
+                    "lambda": pending_is_lambda,
+                    "uniform_if": is_uif,
+                    "td_returns": [],
+                    "syncs": [],
+                    "has_uniform_return": False,
+                }
+            )
+            pending_thread_dep = False
+            pending_is_block_header = False
+            pending_is_uniform_if = False
+            pending_is_lambda = False
+            i += 1
+            continue
+        if ch == "}":
+            frame = stack.pop()
+            depth = len(stack)
+            last_closed_if_thread_dep[depth] = frame["td"]
+            pending_thread_dep = False
+            pending_is_block_header = False
+            pending_is_uniform_if = False
+            pending_is_lambda = False
+            if not frame["lambda"]:
+                # Check within this closed frame first
+                if frame["td_returns"] and frame["syncs"] and min(frame["td_returns"]) < max(frame["syncs"]):
+                    if not early_ret_reported:
+                        early_ret_reported = True
+                        violations.append(
+                            f"{loc}: thread-dependent early `return` precedes subsequent `__syncthreads()` (make return CTA-uniform or use named bar.sync)"
+                        )
+                # Propagate to parent unless this was a self-contained uniform early-exit block (`if (uniform) { ... return; }`)
+                if stack:
+                    parent = stack[-1]
+                    if not (frame["uniform_if"] and frame["has_uniform_return"]):
+                        parent["td_returns"].extend(frame["td_returns"])
+                        parent["syncs"].extend(frame["syncs"])
+            i += 1
+            continue
+        if ch == ";":
+            pending_thread_dep = False
+            pending_is_block_header = False
+            pending_is_uniform_if = False
+            pending_is_lambda = False
+            i += 1
+            continue
+
+        if ch.isalpha() or ch == "_":
+            j = i
+            while j < n and (s[j].isalnum() or s[j] == "_"):
+                j += 1
+            word = s[i:j]
+
+            if word in ("if", "for", "while"):
+                k = skip_ws(j)
+                if k < n and s[k] == "(":
+                    cond, after_p = read_parens(k)
+                    is_td = bool(RE_THREAD_DEP_IDENT.search(cond))
+                    pending_thread_dep = is_td or (
+                        pending_is_block_header and pending_thread_dep
+                    )
+                    pending_is_uniform_if = (word == "if") and (not pending_thread_dep)
+                    pending_is_block_header = True
+                    i = after_p
+                    continue
+            elif word == "else":
+                depth = len(stack)
+                prev_td = last_closed_if_thread_dep.get(depth, False)
+                k = skip_ws(j)
+                if s[k : k + 2] == "if" and (k + 2 == n or not (s[k + 2].isalnum() or s[k + 2] == "_")):
+                    pending_thread_dep = prev_td
+                    pending_is_uniform_if = not prev_td
+                    pending_is_block_header = True
+                    i = k
+                    continue
+                pending_thread_dep = prev_td
+                pending_is_uniform_if = not prev_td
+                pending_is_block_header = True
+                i = k
+                continue
+            elif word in ("__syncthreads", "__syncthreads_count", "__syncthreads_and", "__syncthreads_or"):
+                if not in_lambda():
+                    stack[-1]["syncs"].append(i)
+                    if in_td() or (pending_is_block_header and pending_thread_dep):
+                        if i not in divergent_sync_reported:
+                            divergent_sync_reported.add(i)
+                            violations.append(
+                                f"{loc}: divergent {word}() inside thread-dependent branch (must be CTA-uniform or explicit named bar.sync)"
+                            )
+                i = j
+                continue
+            elif word == "return":
+                if not in_lambda():
+                    if in_td() or (pending_is_block_header and pending_thread_dep):
+                        stack[-1]["td_returns"].append(i)
+                    else:
+                        stack[-1]["has_uniform_return"] = True
+                i = j
+                continue
+
+            i = j
+            continue
+
+        i += 1
+
+    return violations
 
 
 def strip_comments(src: str) -> str:
@@ -149,6 +347,10 @@ def audit_source_text(label: str, raw_src: str) -> list[str]:
                     f"{loc}: static SMEM allocation {sz} B exceeds sm_120 max opt-in {SM120_MAX_OPTIN_SMEM_BYTES} B"
                 )
 
+        # 6. Uniform CTA barrier & early-return safety (#769)
+        if kname != "<snippet>":
+            violations.extend(audit_uniform_barriers(loc, body))
+
     return violations
 
 
@@ -212,6 +414,29 @@ def run_self_test() -> int:
             """
             __global__ void bad_bar_sync() {
                 asm volatile("bar.sync 1, 48;");
+            }
+            """,
+        ),
+        (
+            "divergent_syncthreads_if_tid",
+            """
+            __global__ void bad_divergent_sync() {
+                int tid = threadIdx.x;
+                if (tid < 128) {
+                    __syncthreads();
+                }
+            }
+            """,
+        ),
+        (
+            "thread_dep_early_return_before_syncthreads",
+            """
+            __global__ void bad_early_return(int fault_mode) {
+                int tid = threadIdx.x;
+                if (fault_mode == 1 && tid == 0) {
+                    return;
+                }
+                __syncthreads();
             }
             """,
         ),

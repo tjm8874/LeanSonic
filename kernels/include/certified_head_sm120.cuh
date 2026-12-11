@@ -673,8 +673,8 @@ __device__ __forceinline__ void cert_head_calibrate_nvfp4_impl(
     const int nb16 = cols >> 4;
     const int n64 = cols >> 6;
 
-    if (fault_mode == 1 && tile16 == 0 && tid == 0) {
-        out_row_scale[vocab + 16384] = 1.0f;
+    if (fault_mode == 1 && tile16 == 0) {
+        if (tid == 0) out_row_scale[vocab + 16384] = 1.0f;
         return;
     }
 
@@ -866,8 +866,8 @@ __device__ __forceinline__ void cert_head_prep_act_nvfp4_impl(
     const int nb16 = cols >> 4;
     const int n64 = cols >> 6;
 
-    if (fault_mode == 2 && m == 0 && tid == 0) {
-        out_x_gs[M + 16384] = 1.0f;
+    if (fault_mode == 2 && m == 0) {
+        if (tid == 0) out_x_gs[M + 16384] = 1.0f;
         return;
     }
 
@@ -1067,8 +1067,8 @@ __device__ __forceinline__ void cert_head_proxy_scan_mxf4_impl(
     const int n64 = cols >> 6;
     const int x_row_u128 = n64 * 4;
 
-    if (fault_mode == 3 && blockIdx.x == 0 && tid == 0) {
-        out_hat_d[static_cast<size_t>(M) * vocab_stride + 16384] = 1.0f;
+    if (fault_mode == 3 && blockIdx.x == 0) {
+        if (tid == 0) out_hat_d[static_cast<size_t>(M) * vocab_stride + 16384] = 1.0f;
         return;
     }
 
@@ -1255,8 +1255,8 @@ __device__ __forceinline__ void cert_head_seed_cutoff_impl(
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    if (fault_mode == 4 && m == 0 && tid == 0) {
-        out_tau[16384] = 0.0f;
+    if (fault_mode == 4 && m == 0) {
+        if (tid == 0) out_tau[16384] = 0.0f;
         return;
     }
 
@@ -1373,8 +1373,8 @@ __device__ __forceinline__ void cert_head_prune_ballot_impl(
     const int tid = threadIdx.x;
     const int lane = tid & 31;
 
-    if (fault_mode == 5 && blockIdx.x == 0 && m == 0 && tid == 0) {
-        suspect_count[16384] = 1;
+    if (fault_mode == 5 && blockIdx.x == 0 && m == 0) {
+        if (tid == 0) suspect_count[16384] = 1;
         return;
     }
 
@@ -1458,8 +1458,8 @@ __device__ __forceinline__ void cert_head_exact_verify_impl(
     const int total_warps = gridDim.x * 8;
     const int global_warp = blockIdx.x * 8 + warp_id;
 
-    if (fault_mode == 6 && blockIdx.x == 0 && m == 0 && tid == 0) {
-        out_tokens[16384] = 0;
+    if (fault_mode == 6 && blockIdx.x == 0 && m == 0) {
+        if (tid == 0) out_tokens[16384] = 0;
         return;
     }
 
