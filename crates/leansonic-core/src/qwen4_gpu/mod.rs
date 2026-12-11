@@ -865,6 +865,7 @@ struct ArenaSlice {
 /// (`B <= 4096` on >=12 GiB headroom, `2048` on >=720 MiB on 16 GB via phase-disjoint arena).
 struct Q4PrefillScratch {
     max_b: usize,
+    is_compact: bool,
     _phase_arena: DeviceBuf, // 96 KiB/tok shared across disjoint HC / PLE / QSA / GDN / MoE phases
     tok_ids: DeviceBuf,      // I32 [B]
     hc: DeviceBuf,           // F32 [B, 8192] (or BF16 [B, 8192] in compact_16gb mode)
@@ -1021,6 +1022,7 @@ impl Q4PrefillScratch {
         };
         Ok(Self {
             max_b: b,
+            is_compact: use_compact,
             _phase_arena: phase_arena,
             tok_ids: DeviceBuf::alloc_zeroed(ctx, b * 4)?,
             hc: DeviceBuf::alloc_zeroed(ctx, hc_bytes)?,
@@ -3625,4 +3627,36 @@ pub(crate) fn check_gemv_bq_prequant_invariant(
         ));
     }
     Ok(())
+}
+
+/// Issue #725 (Drift-Audit, proved in `Qwen4Dflash2Qsa.lean::q4_compact_16gb_guard_safety_725`):
+/// `compact_16gb` shrinks `hc` (`16 KiB/tok`), `x_bf16` (`4 KiB/tok`), and `moe_down_out`
+/// (`23 KiB/tok`). It is ONLY safe when ALL 5 runtime invariants hold simultaneously; any
+/// documented opt-out (`LEANSONIC_Q4_PF_WY_FP8=0`, `LEANSONIC_EXACT_CROSS_SKU_PARITY=1`,
+/// `LEANSONIC_Q4_PF_HC_BF16=0`, or `loop_active`) fails closed to standard `32 / 64 KiB/tok` layout.
+#[inline]
+pub(crate) fn compact_16gb_allowed(
+    is_flist: bool,
+    all_hc_block_quant: bool,
+    use_wy_fp8_prefill: bool,
+    hc_bf16_env_allowed: bool,
+    loop_active: bool,
+) -> bool {
+    is_flist && all_hc_block_quant && use_wy_fp8_prefill && hc_bf16_env_allowed && !loop_active
+}
+
+#[cfg(test)]
+mod compact_16gb_guard_tests {
+    use super::compact_16gb_allowed;
+
+    #[test]
+    fn compact_16gb_fails_closed_on_every_documented_optout_725() {
+        assert!(compact_16gb_allowed(true, true, true, true, false));
+        // Any opt-out or loop_active MUST disable compact_16gb to prevent GPU buffer overflow!
+        assert!(!compact_16gb_allowed(false, true, true, true, false));
+        assert!(!compact_16gb_allowed(true, false, true, true, false));
+        assert!(!compact_16gb_allowed(true, true, false, true, false)); // LEANSONIC_Q4_PF_WY_FP8=0 / EXACT_CROSS_SKU_PARITY=1
+        assert!(!compact_16gb_allowed(true, true, true, false, false)); // LEANSONIC_Q4_PF_HC_BF16=0
+        assert!(!compact_16gb_allowed(true, true, true, true, true)); // loop_active()
+    }
 }

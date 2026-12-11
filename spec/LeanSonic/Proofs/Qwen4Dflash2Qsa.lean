@@ -1082,4 +1082,36 @@ theorem q4_v2230_flist_prefill16k_v2_sm120_valid_719 :
     5 * 3328 ≥ 16384 := by
   decide
 
+/-- Issue #725 (Drift-Audit): Combined runtime admissibility predicate for `compact_16gb`
+    prefill scratch sizing (`hc = 16 KiB/tok`, `moe_down_out = 23 KiB/tok`). -/
+def compact16gbAllowed (isFlist allHcBq wyFp8 hcBf16 loopOn : Bool) : Bool :=
+  isFlist && allHcBq && wyFp8 && hcBf16 && !loopOn
+
+/-- Allocated `hc` KiB/tok under `compact16gbAllowed`. -/
+def allocHcKib (compact : Bool) : Nat := if compact then 16 else 32
+
+/-- Allocated `moe_down_out` KiB/tok under `compact16gbAllowed`. -/
+def allocMdKib (compact : Bool) : Nat := if compact then 23 else 64
+
+/-- Required `hc` KiB/tok (`16` when `hcBf16 && !loopOn`, else `32` FP32). -/
+def reqHcKib (hcBf16 loopOn : Bool) : Nat := if hcBf16 && !loopOn then 16 else 32
+
+/-- Required GDN WY workspace KiB/tok (`23` upper bound when `wyFp8`, else `37` FP16 WY). -/
+def reqWyKib (wyFp8 : Bool) : Nat := if wyFp8 then 23 else 37
+
+/-- Required FLIST MoE Down KiB/tok (`17` FP8 when `isFlist && !loopOn`, else `64` FP32). -/
+def reqMdKib (isFlist loopOn : Bool) : Nat := if isFlist && !loopOn then 17 else 64
+
+/-- **Theorem (`q4_compact_16gb_guard_safety_725`, Issue #725)**:
+    Across all `2^5 = 32` combinations of `(isFlist, allHcBq, wyFp8, hcBf16, loopOn)`,
+    sizing `Q4PrefillScratch` via `compact16gbAllowed` guarantees zero GPU buffer overflow:
+    `reqHcKib ≤ allocHcKib`, `reqWyKib ≤ allocMdKib`, and `reqMdKib ≤ allocMdKib`. -/
+theorem q4_compact_16gb_guard_safety_725
+    (isFlist allHcBq wyFp8 hcBf16 loopOn : Bool) :
+    let c := compact16gbAllowed isFlist allHcBq wyFp8 hcBf16 loopOn
+    reqHcKib hcBf16 loopOn ≤ allocHcKib c ∧
+    reqWyKib wyFp8 ≤ allocMdKib c ∧
+    reqMdKib isFlist loopOn ≤ allocMdKib c := by
+  cases isFlist <;> cases allHcBq <;> cases wyFp8 <;> cases hcBf16 <;> cases loopOn <;> decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
