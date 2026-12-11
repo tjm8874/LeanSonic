@@ -509,10 +509,10 @@ impl ServingBackend for InklingBatchServingBackend {
         vec!["inkling-2-mini".to_string()]
     }
 
-    fn validate_request(
+    fn prepare_request(
         &self,
         req: &GenerationRequest,
-    ) -> Result<(), leansonic_core::serving::PreStreamError> {
+    ) -> Result<Option<Vec<u32>>, leansonic_core::serving::PreStreamError> {
         let effort = req
             .reasoning_effort
             .as_deref()
@@ -537,7 +537,14 @@ impl ServingBackend for InklingBatchServingBackend {
                 ),
             );
         }
-        Ok(())
+        Ok(Some(prompt_ids))
+    }
+
+    fn validate_request(
+        &self,
+        req: &GenerationRequest,
+    ) -> Result<(), leansonic_core::serving::PreStreamError> {
+        self.prepare_request(req).map(|_| ())
     }
 
     fn generate(
@@ -561,8 +568,19 @@ impl ServingBackend for InklingBatchServingBackend {
     fn generate_stream_cancellable(
         &self,
         req: &GenerationRequest,
+        slot_id: usize,
+        cancel: Arc<AtomicBool>,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_prepared_stream_cancellable(req, slot_id, cancel, None, on_event)
+    }
+
+    fn generate_prepared_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
         _slot_id: usize,
         cancel: Arc<AtomicBool>,
+        prepared_prompt_ids: Option<Vec<u32>>,
         on_event: &mut dyn FnMut(StreamDelta<'_>),
     ) -> Result<GenerationOutput, String> {
         let t0 = Instant::now();
@@ -570,21 +588,26 @@ impl ServingBackend for InklingBatchServingBackend {
             .reasoning_effort
             .as_deref()
             .unwrap_or(&self.default_effort);
-        let prompt_ids = if req.messages.is_empty() {
-            self.tok.format_inkling2_chat(&req.prompt, effort)
-        } else {
-            let turns: Vec<(&str, &str)> = req
-                .messages
-                .iter()
-                .map(|(r, c)| (r.as_str(), c.as_str()))
-                .collect();
-            self.tok.encode_inkling2_chat_turns(&turns, effort)
+        let prompt_ids = match prepared_prompt_ids {
+            Some(ids) => ids,
+            None => {
+                if req.messages.is_empty() {
+                    self.tok.format_inkling2_chat(&req.prompt, effort)
+                } else {
+                    let turns: Vec<(&str, &str)> = req
+                        .messages
+                        .iter()
+                        .map(|(r, c)| (r.as_str(), c.as_str()))
+                        .collect();
+                    self.tok.encode_inkling2_chat_turns(&turns, effort)
+                }
+            }
         };
+        let prompt_len = prompt_ids.len();
         let max_new = req.max_tokens.clamp(1, 8192);
-        if prompt_ids.len() + max_new > self.max_ctx {
+        if prompt_len + max_new > self.max_ctx {
             return Err(format!(
-                "prompt_tokens ({}) + max_tokens ({max_new}) exceeds server max_ctx ({})",
-                prompt_ids.len(),
+                "prompt_tokens ({prompt_len}) + max_tokens ({max_new}) exceeds server max_ctx ({})",
                 self.max_ctx
             ));
         }
@@ -593,7 +616,7 @@ impl ServingBackend for InklingBatchServingBackend {
             .lock()
             .map_err(|_| "scheduler queue poisoned".to_string())?
             .send(Job {
-                prompt: prompt_ids.clone(),
+                prompt: prompt_ids,
                 max_new,
                 events: etx,
             })
@@ -675,14 +698,14 @@ impl ServingBackend for InklingBatchServingBackend {
         } else {
             FinishReason::Length
         };
-        let usage = OpenAiUsage::new(prompt_ids.len(), generated.len());
+        let usage = OpenAiUsage::new(prompt_len, generated.len());
         Ok(GenerationOutput {
             model: "inkling-2-mini".to_string(),
             text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
-            prefill_chunks_executed: prompt_ids.len().div_ceil(PREFILL_CHUNK_TOKENS),
+            prefill_chunks_executed: prompt_len.div_ceil(PREFILL_CHUNK_TOKENS),
             finish_reason,
             usage,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,

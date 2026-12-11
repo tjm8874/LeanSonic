@@ -1,0 +1,76 @@
+{
+  "issue": 752,
+  "date_utc": "2026-12-11",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs, 96 MiB L2, 300 W)",
+  "model": "Qwen4-35B-A3B NVFP4 + DFlash 2 (PresetB-Q6Q8, NVFP4 KV, multi-slot HTTP LEANSONIC_SEQS=4, max_ctx=70000)",
+  "protocol": "N=5 interleaved AB/BA server restarts (100 req/arm for 64K, 32K, and short control; 5 req/arm for cold unique 64K; client-side HTTP TTFT excluding role header & keepalive)",
+  "arm_a": "Baseline main (140a8f1): validate_request() encodes and discards prompt_ids, then generate_stream_cancellable() re-encodes and clones prompt_ids into Q4Job",
+  "arm_b": "Issue #752: prepare_request() encodes once and moves request-scoped Option<Vec<u32>> into generate_prepared_stream_cancellable() -> Q4Job with 0 clones",
+  "results_pro5000_72gb_http_abba": {
+    "ctx_64k_65316_tok": {
+      "samples_per_arm": 100,
+      "prompt_tokens": 65316,
+      "arm_a_iter_medians_ms": [3128.24, 3148.5, 3153.38, 3152.97, 3152.67],
+      "arm_b_iter_medians_ms": [3030.08, 3033.85, 3036.89, 3035.6, 3038.17],
+      "arm_a_median_ms": 3149.72,
+      "arm_a_p95_ms": 3158.12,
+      "arm_b_median_ms": 3034.65,
+      "arm_b_p95_ms": 3041.99,
+      "median_delta_pct": -3.65,
+      "p95_delta_pct": -3.68,
+      "saved_median_ms": 115.07,
+      "wins": "5/5"
+    },
+    "ctx_32k_32668_tok": {
+      "samples_per_arm": 100,
+      "prompt_tokens": 32668,
+      "arm_a_iter_medians_ms": [1506.19, 1537.96, 1539.86, 1539.45, 1539.64],
+      "arm_b_iter_medians_ms": [1473.41, 1479.32, 1480.24, 1479.55, 1479.59],
+      "arm_a_median_ms": 1537.95,
+      "arm_a_p95_ms": 1548.57,
+      "arm_b_median_ms": 1479.24,
+      "arm_b_p95_ms": 1488.75,
+      "median_delta_pct": -3.82,
+      "p95_delta_pct": -3.86,
+      "saved_median_ms": 58.71,
+      "wins": "5/5"
+    },
+    "ctx_64k_cold_unique": {
+      "samples_per_arm": 5,
+      "arm_a_runs_ms": [3047.7, 3095.8, 3094.7, 3087.4, 3087.3],
+      "arm_b_runs_ms": [2967.1, 2974.7, 2975.1, 2968.7, 2975.1],
+      "arm_a_median_ms": 3087.4,
+      "arm_b_median_ms": 2974.7,
+      "median_delta_pct": -3.65,
+      "saved_median_ms": 112.7,
+      "wins": "5/5"
+    },
+    "short_control": {
+      "samples_per_arm": 100,
+      "arm_a_iter_medians_ms": [25.3, 25.31, 25.31, 25.4, 25.41],
+      "arm_b_iter_medians_ms": [25.26, 25.33, 25.26, 25.3, 25.34],
+      "arm_a_median_ms": 25.36,
+      "arm_a_p95_ms": 25.53,
+      "arm_b_median_ms": 25.3,
+      "arm_b_p95_ms": 25.47,
+      "median_delta_pct": -0.24,
+      "p95_delta_pct": -0.24,
+      "wins": "4/5"
+    }
+  },
+  "bpe_passes_per_accepted_request": { "before": 2, "after": 1 },
+  "job_enqueue_prompt_clones": { "before": 1, "after": 0 },
+  "extra_gpu_vram_bytes": 0,
+  "parity": {
+    "stream_a_eq_stream_b": true,
+    "stream_eq_nonstream": true,
+    "exact_prompt_tokens": true,
+    "overflow_400_pre_stream": true
+  },
+  "lean4_gate1": {
+    "theorem": "LeanSonic.Proofs.prepared_prompt_ids_single_encode_and_ctx_bound_752",
+    "total_theorems": 2647,
+    "sorry_count": 0,
+    "custom_axioms": 0
+  }
+}

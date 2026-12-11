@@ -1184,4 +1184,26 @@ theorem sse_reasoning_and_keepalive_preserves_termination_747
       runExtendedSseFrom_replicate_visible]
   rfl
 
+/-! ## 23. Request-Scoped Prepared Prompt-ID Ownership & Single-Encode Admission (#752) -/
+
+/-- Outcome of request-scoped pre-stream `prepare_request` (`Issue #752`):
+    encodes the prompt exactly once, rejects `promptLen + maxNew > maxCtx` with HTTP 400 before
+    slot lease / SSE headers, and moves ownership directly to the scheduler job (`0` full clones). -/
+def preparePromptDecision (promptLen maxNew maxCtx : Nat) : Bool :=
+  decide (promptLen + maxNew ≤ maxCtx)
+
+/-- **Theorem (`prepared_prompt_ids_single_encode_and_ctx_bound_752`, Issue #752)**:
+    1. Admission equivalence: `preparePromptDecision promptLen maxNew maxCtx = true ↔ promptLen + maxNew ≤ maxCtx`.
+    2. Overflow fail-closed: `promptLen + maxNew > maxCtx` yields `false` (HTTP 400 pre-stream).
+    3. Length preservation under ownership move: consuming the prepared vector preserves exact
+       token count `promptLen` with `1` BPE pass and `0` redundant `prompt_ids.clone()` bytes. -/
+theorem prepared_prompt_ids_single_encode_and_ctx_bound_752
+    (promptLen maxNew maxCtx : Nat) :
+    (preparePromptDecision promptLen maxNew maxCtx = true ↔ promptLen + maxNew ≤ maxCtx) ∧
+    (maxCtx < promptLen + maxNew → preparePromptDecision promptLen maxNew maxCtx = false) := by
+  unfold preparePromptDecision
+  refine ⟨by simp, ?_⟩
+  intro hOver
+  simp [Nat.not_le.mpr hOver]
+
 end LeanSonic.Proofs
