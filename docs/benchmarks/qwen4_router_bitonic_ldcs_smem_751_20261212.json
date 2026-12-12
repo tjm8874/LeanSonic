@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "issue": 751,
+  "date": "2026-12-12",
+  "hardware": {
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "arch_audited": ["sm_120a", "sm_121a"],
+    "model": "Qwen4-35B-A3B-NVFP4",
+    "drafter": "DFlash2"
+  },
+  "tracks": {
+    "track1_router_bitonic_redux": {
+      "verdict": "KEEP",
+      "sass": {
+        "q4_moe_router_top8": { "reg": 42, "stack": 0, "shared": 2112, "redux": 9, "bar_sync": 3, "call_rel_noinc": 0 },
+        "q4_pf_moe_router_top8": { "reg": 42, "stack": 0, "shared": 2112, "redux": 9, "bar_sync": 3, "call_rel_noinc": 0 },
+        "q4_pf_moe_router_top8_shgate": { "reg": 42, "stack": 0, "shared": 2144, "redux": 9, "bar_sync": 3, "call_rel_noinc": 0 },
+        "odd_ur_ldgsts_sm120a": 0,
+        "odd_ur_ldgsts_sm121a": 0
+      },
+      "abba_n5": {
+        "c1_solo_nvfp4_tok_s": { "a": 278.75, "b": 282.00, "delta_pct": 1.17, "wins": "5/5", "zero_ulp": true },
+        "c1_solo_int8_tok_s": { "a": 278.75, "b": 281.45, "delta_pct": 0.97, "wins": "5/5", "zero_ulp": true },
+        "c1_df2_nvfp4_tok_s": { "a": 459.00, "b": 463.60, "delta_pct": 1.00, "wins": "5/5", "zero_ulp": true },
+        "c32_df2_nvfp4_tok_s_per_slot": { "a": 62.90, "b": 63.10, "delta_pct": 0.32, "wins": "4/5", "zero_ulp": true },
+        "pf16k_nvfp4_tok_s": { "a": 26524.30, "b": 26705.70, "delta_pct": 0.68, "wins": "5/5", "zero_ulp": true },
+        "pf64k_nvfp4_tok_s": { "a": 25859.60, "b": 25966.90, "delta_pct": 0.41, "wins": "5/5", "zero_ulp": true }
+      }
+    },
+    "track2_norm_gate_ldcs_stcs": {
+      "verdict": "REVERT",
+      "abba_n5_vs_t1": {
+        "pf16k_nvfp4_tok_s": { "a": 26755.60, "b": 26701.80, "delta_pct": -0.20, "wins": "2/5", "zero_ulp": true },
+        "pf16k_int8_tok_s": { "a": 26198.30, "b": 26250.90, "delta_pct": 0.20, "wins": "5/5", "zero_ulp": true },
+        "pf64k_nvfp4_tok_s": { "a": 25946.40, "b": 25955.70, "delta_pct": 0.04, "wins": "4/5", "zero_ulp": true },
+        "c1_solo_nvfp4_tok_s": { "a": 281.15, "b": 281.25, "delta_pct": 0.04, "wins": "4/5", "zero_ulp": true }
+      }
+    },
+    "track3_streamk_smem_50688b": {
+      "verdict": "REVERT",
+      "audit_already_le_64kib": [
+        { "kernel": "q4_qsa_select_top512_radix", "bytes": 40960 },
+        { "kernel": "q4_pf_shared_gate_up_swiglu_w8a8", "bytes": 51712 },
+        { "kernel": "q4_pf_nvfp4_streamk_gemm", "bytes": 55296 },
+        { "kernel": "q4_pf_moe_nvfp4_up_w4a4_bm64", "bytes": 55296 }
+      ],
+      "abba_n5_vs_t1": {
+        "pf16k_nvfp4_tok_s": { "a": 26813.60, "b": 26274.10, "delta_pct": -2.01, "wins": "0/5", "zero_ulp": true },
+        "pf16k_int8_tok_s": { "a": 26212.60, "b": 25703.90, "delta_pct": -1.94, "wins": "0/5", "zero_ulp": true },
+        "pf64k_nvfp4_tok_s": { "a": 25952.60, "b": 25509.90, "delta_pct": -1.71, "wins": "0/5", "zero_ulp": true },
+        "c1_solo_nvfp4_tok_s": { "a": 281.15, "b": 281.25, "delta_pct": 0.04, "wins": "2/5", "zero_ulp": true }
+      }
+    }
+  },
+  "memcheck_padding_65536_errors": 0,
+  "parity_100pct_0ulp": true
+}

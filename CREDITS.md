@@ -690,6 +690,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - `Formalizing BPE Tokenization` (`arXiv:2309.08715`): rule-order and batch-merge vs. greedy semantics distinction.
 - **Clean-room implementation:** Implemented independently in `crates/leansonic-core/src/qwen_bpe.rs` via array-backed doubly-linked lists + min-heap `(rank, pos)` with round-end deferred neighbor re-evaluation (`BPE_LONG_PIECE_THRESHOLD_BYTES = 65`, `BPE_LONG_PIECE_MAX_BYTES = 512 KiB`, unique-rank fail-closed guard, reusable lazy `BpeLongScratch`), preserving 100% exact left-to-right batch-merge token-ID parity; zero external code or crates added.
 
+### Qwen4 `0-ULP` 19-CAS + `redux.sync.max.u32` Router Top-8, L2 Streaming Audit & Dynamic SMEM Audit (`#751`)
+
+- **Projects:** `jesdga95/basalt` (`MIT License`, `c6dc00aa6`) and `kindlingai/tessera` (`MIT License`, `#2955`, `#2957`, `#2958`, `#2961`)
+- **Ideas we learned from:**
+  - Replacing per-pick register rescanning and butterfly shuffles in 256-expert MoE Top-8 routers with a one-time in-lane sorting network + `redux.sync.max.u32` reduction and winner-lane shift (`Basalt c6dc00aa6`);
+  - Auditing `__ldcs` / `st.global.cs` non-polluting streaming on norm/gate kernels (`Tessera #2957`, `#2961`) and dynamic SMEM `<= 64 KiB` carveout cliffs (`Tessera #2955`, `#2958`) via independent `N = 5` ABBA `KEEP/REVERT` gating.
+- **Clean-room implementation:** Implemented independently for LeanSonic in `kernels/include/qwen4/{01_helpers_and_decode.cuh,03_prefill_moe_and_multiseq.cuh,08_prefill_28k_w8a8_w4a4.cuh}` (`q4_redux_max_u32`, `q4_warp_max_redux`, `q4_router_warp0_top8_bitonic_redux` — `KEEP` after 6/6 ABBA wins at `100% 0-ULP`; Tracks 2 & 3 audited and cleanly `REVERT`ed per ABBA gate) and `spec/LeanSonic/Proofs/BitExactKernelEquiv.lean` (`q4_router_bitonic_redux_tiebreak_deterministic_751`, `q4_dynamic_smem_64kib_audit_envelope_751`); zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

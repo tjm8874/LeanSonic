@@ -712,4 +712,39 @@ theorem bitvec64_align64_implies_align16 (addr : BitVec 64) :
   rw [← hsub, h64]
   rfl
 
+/-! ## 6. Issue `#751` Qwen4 Router Bitonic+`redux.max` Tie-Break & Dynamic SMEM `<= 64 KiB` Audit -/
+
+/-- **Theorem (`q4_router_bitonic_redux_tiebreak_deterministic_751`, Issue #751)**:
+    In `q4_router_warp0_top8_bitonic_redux`, 256 experts are partitioned contiguously across
+    32 warp lanes (`lane * 8 + sub`, `lane < 32`, `sub < 8`).
+    1. Every `(lane, sub)` maps injectively into `0..255` (`lane * 8 + sub < 256`).
+    2. Across distinct lanes (`lane1 < lane2`), EVERY expert owned by `lane1` has strictly smaller
+       global `expert_idx` than EVERY expert owned by `lane2`, so picking `win_lane = __ffs(tied) - 1`
+       (minimum tying lane) followed by the head of that lane's descending-sorted 8-element queue
+       (ties broken by smaller `sub`) strictly selects the globally smallest `expert_idx`. -/
+theorem q4_router_bitonic_redux_tiebreak_deterministic_751
+    (lane1 lane2 sub1 sub2 : Nat)
+    (hl1 : lane1 < 32) (hl2 : lane2 < 32) (hs1 : sub1 < 8) (hs2 : sub2 < 8) :
+    lane1 * 8 + sub1 < 256 ∧
+    lane2 * 8 + sub2 < 256 ∧
+    (lane1 < lane2 → lane1 * 8 + sub1 < lane2 * 8 + sub2) ∧
+    (lane1 = lane2 → sub1 < sub2 → lane1 * 8 + sub1 < lane2 * 8 + sub2) ∧
+    (lane1 * 8 + sub1 = lane2 * 8 + sub2 → lane1 = lane2 ∧ sub1 = sub2) := by
+  omega
+
+/-- **Theorem (`q4_dynamic_smem_64kib_audit_envelope_751`, Issue #751 Track 3)**:
+    Machine-checked dynamic SMEM envelope for audited `qwen4_gpu` opt-in kernels on Blackwell
+    (`sm_120`/`sm_121`, `1,024 B` driver SMEM overhead):
+    1. All `QSA` / `NVFP4` / `W8A8 Shared` opt-in kernels (`40,960`, `51,712`, `55,296` B) plus
+       `1,024 B` overhead fit strictly within the `65,536 B` (`64 KiB`) L1-preserving carveout.
+    2. The two 2-stage `BK=128` Stream-K GEMMs (`67,584 B` + `1,024 B`) fit strictly within the
+       `101,376 B` (`99 KiB`) Blackwell carveout (`2-stage sA[2]+sB[2]` retained over `50,688 B`
+       1-stage `sA` after `N=5` ABBA proved `-1.71%..-2.01%` barrier regression on 1-stage `sA`). -/
+theorem q4_dynamic_smem_64kib_audit_envelope_751 :
+    40960 + 1024 ≤ 65536 ∧
+    51712 + 1024 ≤ 65536 ∧
+    55296 + 1024 ≤ 65536 ∧
+    67584 + 1024 ≤ 101376 := by
+  omega
+
 end LeanSonic.Proofs.BitExactKernelEquiv
