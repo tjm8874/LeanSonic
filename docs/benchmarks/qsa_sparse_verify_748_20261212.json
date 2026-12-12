@@ -1,0 +1,48 @@
+{
+  "issue": 748,
+  "date": "2026-12-12",
+  "model": "Qwen4-35B-A3B-NVFP4",
+  "tracks": {
+    "track1_scalar_sparse_2q": {
+      "decision": "REVERT",
+      "reason": "2048 NVFP4 KV tokens (1.18 MiB/slot) are 100% L2-resident; scalar FMAs are compute-bound and 4->3 CTAs/SM + split misalignment regressed micro-kernel time (65.1 us vs 39.2 us, 108.0 us vs 89.0 us; E2E -1.66%)."
+    },
+    "track2_bm32_regq_indexer": {
+      "decision": "KEEP",
+      "kernel": "q4_pf_qsa_score_blocks_tc",
+      "sass_sm120a": { "reg": 64, "stack": 0, "local": 0, "shared_bytes": 17408, "stl_ldl": 0, "odd_ur_ldgsts": 0, "ctas_per_sm": 3 },
+      "sass_sm121a": { "reg": 64, "stack": 0, "local": 0, "shared_bytes": 17408, "stl_ldl": 0, "odd_ur_ldgsts": 0, "ctas_per_sm": 3 },
+      "nsys_64k_ms": { "baseline": 77.50, "candidate": 57.03, "delta_pct": -26.41 }
+    },
+    "track3_2pass_top512": {
+      "decision": "KEEP",
+      "kernel": "q4_pf_qsa_select_top512_fast",
+      "sass_sm120a": { "reg": 52, "stack": 0, "local": 0, "shared_bytes": 17616, "stl_ldl": 0, "ctas_per_sm": 3 },
+      "sass_sm121a": { "reg": 52, "stack": 0, "local": 0, "shared_bytes": 17616, "stl_ldl": 0, "ctas_per_sm": 3 },
+      "nsys_64k_ms": { "baseline": 50.76, "candidate": 46.14, "delta_pct": -9.10 },
+      "aligned4_pass1_bugfix": true
+    }
+  },
+  "abba_n6": {
+    "rtx_pro_5000_72gb_110sm": {
+      "track3_only": {
+        "pf64k_fp4": { "A_med_tps": 26071.65, "B_med_tps": 26106.8, "A_med_ms": 2513.68, "B_med_ms": 2510.3, "delta_pct": 0.135, "wins": "6/6", "zero_ulp": true, "sha": "b2f87eca69c34903" }
+      },
+      "track2_plus_track3": {
+        "pf16k_fp4": { "A_med_tps": 26798.1, "B_med_tps": 26826.05, "A_med_ms": 611.39, "B_med_ms": 610.75, "delta_pct": 0.104, "wins": "3/6", "zero_ulp": true, "sha": "be02c23c145d1fab" },
+        "pf32k_fp4": { "A_med_tps": 26563.25, "B_med_tps": 26661.7, "A_med_ms": 1233.59, "B_med_ms": 1229.03, "delta_pct": 0.371, "wins": "6/6", "zero_ulp": true, "sha": "a0aae003155c5bcb" },
+        "pf64k_fp4": { "A_med_tps": 25964.5, "B_med_tps": 26206.3, "A_med_ms": 2524.06, "B_med_ms": 2500.77, "delta_pct": 0.931, "wins": "6/6", "zero_ulp": true, "sha": "b2f87eca69c34903" },
+        "pf16k_int8": { "A_med_tps": 26270.2, "B_med_tps": 26295.55, "A_med_ms": 623.67, "B_med_ms": 623.07, "delta_pct": 0.096, "wins": "5/6", "zero_ulp": true, "sha": "239f11619e344718" },
+        "c16_ms_4k_fp4": { "A_med_tps": 1150.3, "B_med_tps": 1148.9, "A_med_ms": 876.3, "B_med_ms": 877.35, "delta_pct": -0.122, "wins": "1/6", "zero_ulp": true, "sha": "PASS" }
+      }
+    },
+    "rtx_pro_4500_32gb_82sm": {
+      "track2_plus_track3": {
+        "pf32k_fp4": { "A_med_tps": 17426.7, "B_med_tps": 17468.55, "A_med_ms": 1880.34, "B_med_ms": 1875.83, "delta_pct": 0.24, "wins": "6/6", "zero_ulp": true, "sha": "a0aae003155c5bcb" },
+        "pf64k_fp4": { "A_med_tps": 16818.75, "B_med_tps": 16917.95, "A_med_ms": 3896.61, "B_med_ms": 3873.76, "delta_pct": 0.59, "wins": "6/6", "zero_ulp": true, "sha": "b2f87eca69c34903" }
+      }
+    }
+  },
+  "memcheck_padding_65536_errors": 0,
+  "lean4_theorems": 2888
+}

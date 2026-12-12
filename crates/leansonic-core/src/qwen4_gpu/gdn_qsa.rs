@@ -1599,10 +1599,18 @@ impl Qwen4GpuEngine {
                                 (&mut ms_i32 as *mut i32).cast(),
                                 (&mut isc as *mut CUdeviceptr).cast(),
                             ];
+                            // Issue #748 Track 2: `BM = 32` Register-Q persistent `q4_pf_qsa_score_blocks_tc`:
+                            // fit cleanly inside `3 CTAs/SM` waves (`SHARED: 17.4 KiB -> 3 CTAs/SM`) while
+                            // looping `blk_base += gx * 32` to cut `idx_q_fp16` traffic `20x-39x` and
+                            // `idx_block_k_fp16` traffic `2x` with zero wave-quantization tail (`0-ULP`!).
+                            let score_gy = sb_cnt.div_ceil(32);
+                            let wave_ctas = (self.sm_count as usize).max(16) * 3;
+                            let score_gx =
+                                max_n_blocks.div_ceil(32).min((wave_ctas / score_gy).max(1));
                             self.launch_pdl(
                                 self.fns.pf_qsa_score_blocks_tc,
-                                max_n_blocks.div_ceil(32) as u32,
-                                sb_cnt.div_ceil(16) as u32,
+                                score_gx as u32,
+                                score_gy as u32,
                                 256,
                                 &mut sa,
                             )?;

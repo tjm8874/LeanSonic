@@ -2258,3 +2258,332 @@ fn q4_ms_gdn_verify_8col_m32_0ulp_parity_742() {
         "M=32 rows 8..31 must be finite and populated"
     );
 }
+
+#[test]
+fn q4_pf_qsa_select_top512_fast_bitonic_2pass_0ulp_748() {
+    let Ok(ctx) = CudaContextHandle::init(0) else {
+        return;
+    };
+    let fns = Q4Kernels::compile(&ctx).expect("compile Q4Kernels");
+
+    fn float_to_ord_u32(f: f32) -> u32 {
+        let clean = if f == 0.0 { 0.0f32 } else { f };
+        let u = clean.to_bits();
+        if (u & 0x8000_0000) != 0 {
+            !u
+        } else {
+            u | 0x8000_0000
+        }
+    }
+
+    fn cpu_top512(scores: &[f32]) -> Vec<i32> {
+        let n = scores.len();
+        if n <= 512 {
+            return (0..n as i32).collect();
+        }
+        let mut pairs: Vec<(u32, i32)> = scores
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (float_to_ord_u32(v), i as i32))
+            .collect();
+        pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut sel: Vec<i32> = pairs[..512].iter().map(|&(_, idx)| idx).collect();
+        sel.sort_unstable();
+        sel
+    }
+
+    // Cover every path in `q4_pf_qsa_select_top512_fast`:
+    // 1. <=512 passthrough
+    // 2. 513, 1024, 1026 (4K verify), 1536, 1537, 2048 (8K) — bitonic half-cleaner (random, monotonic, multi-way ties, neg/zero)
+    // 3. 2049, 4096 (16K), 16384 (64K) — 2-pass zero-3rd-read (distinct, exact-tie <=512, >512 tie, >1280 fallback)
+    // 4. Unaligned `scores` pointer (`mask_stride = n + 1`, odd float offset -> exercises `aligned4 == false` fix!)
+    let cases: &[(usize, usize, u8)] = &[
+        (512, 512, 0),
+        (513, 516, 0),
+        (1024, 1024, 1),   // monotonic ascending (max survivors)
+        (1026, 1027, 2),   // unaligned + multi-way ties at boundary
+        (1536, 1536, 3),   // negative & -0.0 / +0.0 ties
+        (1537, 1539, 1),   // 2-iter bitonic + unaligned
+        (2048, 2048, 2),   // max bitonic + ties
+        (2049, 2051, 0),   // min 2-pass + unaligned (tests Pass-1 aligned4 fix!)
+        (4096, 4096, 2),   // 16K 2-pass with <=512 exact ties at threshold
+        (4096, 4097, 4), // 16K 2-pass with >512 exact ties (eq_cnt > 512 fallthrough) + unaligned!
+        (4096, 4097, 5), // 16K fallback >1280 ties in winning 12-bit bin + unaligned!
+        (16384, 16384, 0), // 64K 2-pass
+    ];
+
+    let max_stride = 16384usize + 4;
+    let d_scores = DeviceBuf::alloc_zeroed(&ctx, max_stride * 4 * 2).unwrap();
+    let d_sel = DeviceBuf::alloc_zeroed(&ctx, 512 * 4 * 2).unwrap();
+    let d_meta = DeviceBuf::alloc_zeroed(&ctx, 4 * 4).unwrap();
+
+    for &(n_blocks, stride, pattern) in cases {
+        let mut h_scores = vec![0.0f32; stride * 2];
+        for b in 0..2 {
+            let row = &mut h_scores[b * stride..b * stride + n_blocks];
+            for (i, slot) in row.iter_mut().enumerate() {
+                let h = ((i as u32).wrapping_mul(0x9E37_79B9) ^ ((b as u32) * 0x517C_C1B7))
+                    .rotate_left(7);
+                *slot = match pattern {
+                    0 => ((h & 0xFFFF) as f32) * 0.001 - 12.0 + (i as f32) * 1e-5,
+                    1 => (i as f32) * 0.01 - 5.0,
+                    2 => {
+                        if i % 7 == 0 {
+                            3.5f32
+                        } else if i % 11 == 0 {
+                            10.0f32
+                        } else {
+                            ((h & 0xFF) as f32) * 0.02
+                        }
+                    }
+                    3 => {
+                        if i % 3 == 0 {
+                            -0.0f32
+                        } else if i % 5 == 0 {
+                            0.0f32
+                        } else {
+                            -((h & 0x3FF) as f32) * 0.01
+                        }
+                    }
+                    4 => {
+                        if i < 200 {
+                            50.0f32
+                        } else if i < 900 {
+                            10.0f32 // 700-way exact tie straddling 512!
+                        } else {
+                            ((h & 0xFF) as f32) * 0.01
+                        }
+                    }
+                    _ => {
+                        if i < 100 {
+                            50.0f32
+                        } else if i < 2000 {
+                            10.0f32 + ((i & 3) as f32) * 1e-4 // 1900 in same 12-bit bin -> >1280 fallback!
+                        } else {
+                            -1.0f32
+                        }
+                    }
+                };
+            }
+        }
+
+        let pos = (n_blocks * 4 - 1) as i32;
+        let h_meta = [0i32, pos, 0i32, pos];
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyHtoD_v2)(
+                    d_scores.ptr,
+                    h_scores.as_ptr().cast(),
+                    h_scores.len() * 4,
+                ),
+                "HtoD(scores_748)",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuMemcpyHtoD_v2)(d_meta.ptr, h_meta.as_ptr().cast(), h_meta.len() * 4),
+                "HtoD(meta_748)",
+            )
+            .unwrap();
+            let mut p_sc = d_scores.ptr;
+            let mut sp_i32 = 0i32;
+            let mut ms_i32 = stride as i32;
+            let mut p_sel = d_sel.ptr;
+            let mut p_meta = d_meta.ptr;
+            let mut args: [*mut c_void; 5] = [
+                (&mut p_sc as *mut CUdeviceptr).cast(),
+                (&mut sp_i32 as *mut i32).cast(),
+                (&mut ms_i32 as *mut i32).cast(),
+                (&mut p_sel as *mut CUdeviceptr).cast(),
+                (&mut p_meta as *mut CUdeviceptr).cast(),
+            ];
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.pf_qsa_select_top512_fast,
+                    1,
+                    2,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ),
+                "launch(pf_qsa_select_top512_fast_748)",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuStreamSynchronize)(std::ptr::null_mut()),
+                "sync(748)",
+            )
+            .unwrap();
+        }
+
+        let mut got = vec![0i32; 512 * 2];
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(got.as_mut_ptr().cast(), d_sel.ptr, got.len() * 4),
+                "DtoH(sel_748)",
+            )
+            .unwrap();
+        }
+        let k = n_blocks.min(512);
+        for b in 0..2 {
+            let expected = cpu_top512(&h_scores[b * stride..b * stride + n_blocks]);
+            assert_eq!(
+                &got[b * 512..b * 512 + k],
+                &expected[..k],
+                "q4_pf_qsa_select_top512_fast 0-ULP mismatch (n_blocks={n_blocks}, stride={stride}, pattern={pattern}, row={b})"
+            );
+        }
+    }
+}
+
+#[test]
+fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
+    let Ok(ctx) = CudaContextHandle::init(0) else {
+        return;
+    };
+    let fns = Q4Kernels::compile(&ctx).expect("compile Q4Kernels");
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        crate::qwen4_gpu::dense_quant::f32_to_f16_bits(v)
+    }
+    fn f16_bits_to_f32(h: u16) -> f32 {
+        crate::qwen4_gpu::dense_quant::f16_bits_to_f32(h)
+    }
+
+    // Exercise partial `B` (37 -> 2 BM=32 CTAs with tail of 5), persistent multi-tile K loop (`gx = 4`
+    // across `max_n_blocks = 605` -> 19 tiles of 32 with partial last tile of 29!), and causal `nb_q` boundary.
+    let b = 37usize;
+    let start_pos = 2384i32; // nb_q ranges from 596..605 (>512)
+    let max_n_blocks = ((start_pos as usize + b) >> 2).max(1);
+    let mstride = max_n_blocks.next_multiple_of(32);
+
+    let mut h_q_f16 = vec![0u16; b * 4 * 128];
+    for (i, slot) in h_q_f16.iter_mut().enumerate() {
+        let v = (((i as u32).wrapping_mul(0x9E37_79B9) >> 24) as i32 - 128) as f32 * 0.015;
+        *slot = f32_to_f16_bits(v);
+    }
+    let mut h_k_f16 = vec![0u16; max_n_blocks * 128];
+    for (i, slot) in h_k_f16.iter_mut().enumerate() {
+        let v = (((i as u32).wrapping_mul(0x7F4A_7C15) >> 24) as i32 - 128) as f32 * 0.015;
+        *slot = f32_to_f16_bits(v);
+    }
+
+    let d_q = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(h_q_f16.as_ptr().cast::<u8>(), h_q_f16.len() * 2)
+    })
+    .unwrap();
+    let d_k = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(h_k_f16.as_ptr().cast::<u8>(), h_k_f16.len() * 2)
+    })
+    .unwrap();
+    let d_out_gx1 = DeviceBuf::alloc_zeroed(&ctx, b * mstride * 4).unwrap();
+    let d_out_gx4 = DeviceBuf::alloc_zeroed(&ctx, b * mstride * 4).unwrap();
+
+    for &(gx, d_out) in &[(1u32, d_out_gx1.ptr), (4u32, d_out_gx4.ptr)] {
+        let mut pq = d_q.ptr;
+        let mut pk = d_k.ptr;
+        let mut sp = start_pos;
+        let mut bi = b as i32;
+        let mut ms = mstride as i32;
+        let mut po = d_out;
+        let mut args: [*mut c_void; 6] = [
+            (&mut pq as *mut CUdeviceptr).cast(),
+            (&mut pk as *mut CUdeviceptr).cast(),
+            (&mut sp as *mut i32).cast(),
+            (&mut bi as *mut i32).cast(),
+            (&mut ms as *mut i32).cast(),
+            (&mut po as *mut CUdeviceptr).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.pf_qsa_score_blocks_tc,
+                    gx,
+                    b.div_ceil(32) as u32,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ),
+                "launch(pf_qsa_score_blocks_tc_748)",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuStreamSynchronize)(std::ptr::null_mut()),
+                "sync(score_748)",
+            )
+            .unwrap();
+        }
+    }
+
+    let mut out_gx1 = vec![0.0f32; b * mstride];
+    let mut out_gx4 = vec![0.0f32; b * mstride];
+    unsafe {
+        check_cu(
+            (ctx.api.cuMemcpyDtoH_v2)(
+                out_gx1.as_mut_ptr().cast(),
+                d_out_gx1.ptr,
+                out_gx1.len() * 4,
+            ),
+            "DtoH(gx1)",
+        )
+        .unwrap();
+        check_cu(
+            (ctx.api.cuMemcpyDtoH_v2)(
+                out_gx4.as_mut_ptr().cast(),
+                d_out_gx4.ptr,
+                out_gx4.len() * 4,
+            ),
+            "DtoH(gx4)",
+        )
+        .unwrap();
+    }
+    // 1. Persistent `gx=1` vs `gx=4` must be 100% 0-ULP bit-exact!
+    for i in 0..out_gx1.len() {
+        assert_eq!(
+            out_gx1[i].to_bits(),
+            out_gx4[i].to_bits(),
+            "q4_pf_qsa_score_blocks_tc persistent gx=1 vs gx=4 0-ULP mismatch at {i}"
+        );
+    }
+    // 2. Match CPU FP16-dequant reference within FP16 MMA accumulation tolerance (<1e-4) + exact 0 outside nb_q!
+    let mut max_err = 0.0f32;
+    for qt in 0..b {
+        let nb_q = ((start_pos as usize + qt + 1) >> 2).min(max_n_blocks);
+        for blk in 0..mstride {
+            let got = out_gx4[qt * mstride + blk];
+            if blk >= nb_q {
+                assert_eq!(
+                    got.to_bits(),
+                    0u32,
+                    "causal tail leak at qt={qt}, blk={blk}"
+                );
+                continue;
+            }
+            let mut sum = 0.0f32;
+            for ih in 0..4 {
+                let mut dot = 0.0f32;
+                for d in 0..128 {
+                    let qv = f16_bits_to_f32(h_q_f16[(qt * 4 + ih) * 128 + d]);
+                    let kv = f16_bits_to_f32(h_k_f16[blk * 128 + d]);
+                    dot += qv * kv;
+                }
+                sum += dot.max(0.0);
+            }
+            let expected = sum * 0.088_388_346_f32;
+            max_err = max_err.max((got - expected).abs());
+        }
+    }
+    assert!(
+        max_err < 1e-4,
+        "q4_pf_qsa_score_blocks_tc BM=32 max_err={max_err} exceeds 1e-4"
+    );
+}

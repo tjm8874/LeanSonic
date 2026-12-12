@@ -214,6 +214,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     architectural inspiration adapted to `Qwen4-35B-A3B` low-rank Hyper-Connections (`REG: 64`,
     `STACK: 0`, `4 CTAs/SM`, `5/5` ABBA `16K` `INT8` Cold Prefill `25,285.3 tok/s`, peak
     `25,395.2 tok/s`); zero external code copied.
+  - Q-Tiled Register-Q QSA Indexer (`tessera#2935`), 64-element/warp register bitonic sort
+    (`tessera#2944`), and Multi-Query Sparse QSA Verify / `BK=64` Dense Prefill evaluation
+    (`tessera#2937` / `tessera#2942`, MIT License — Issue `#748`): clean-room Blackwell `sm_120a`/`sm_121a`
+    adaptation yielding `BM=32` Register-Q 2-stage `cp.async.cg` `q4_pf_qsa_score_blocks_tc`
+    (`0 B` `sA`, `3 CTAs/SM`, `100% 0-ULP`, `-26.4%` kernel time on `64K` prefill) and `3 CTAs/SM`
+    2-pass zero-3rd-read + 64-elem/warp register bitonic `q4_pf_qsa_select_top512_fast` (`-9.1%`
+    kernel time on `64K` prefill, plus Pass-1 `aligned4` fix); scalar 2q Sparse Verify audited
+    and reverted per Gate-4 ABBA; zero external code copied.
 
 ## Strata
 
