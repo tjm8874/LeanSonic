@@ -2587,3 +2587,770 @@ fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
         "q4_pf_qsa_score_blocks_tc BM=32 max_err={max_err} exceeds 1e-4"
     );
 }
+
+#[test]
+fn ragged_prefill_plan_disjoint_and_conservation_755() {
+    let segs = [
+        (3usize, 17usize, 0usize),
+        (0, 64, 5),
+        (7, 129, 13),
+        (2, 200, 64),
+    ];
+    let plan = build_ragged_prefill_plan(&segs).expect("valid ragged plan");
+    assert_eq!(plan.total_tokens, 17 + 64 + 129 + 200);
+    assert_eq!(plan.slot_ids, vec![3, 0, 7, 2]);
+    assert_eq!(plan.slot_meta.len(), 4);
+    assert_eq!(plan.slot_chunks.len(), 4);
+    // Chunk counts: ceil(17/64)=1, ceil(64/64)=1, ceil(129/64)=3, ceil(200/64)=4 -> 9 total.
+    assert_eq!(plan.chunk_meta.len(), 9);
+    // Every chunk strictly within its owning slot, 1..=64 rows, pairwise disjoint, sums to total_tokens.
+    let mut covered = vec![false; plan.total_tokens];
+    let mut sum_c = 0usize;
+    for (s, sc) in plan.slot_chunks.iter().enumerate() {
+        let sm = plan.slot_meta[s];
+        let mut slot_sum = 0usize;
+        for ci in 0..sc.n_chunks as usize {
+            let cm = plan.chunk_meta[sc.chunk0 as usize + ci];
+            assert_eq!(cm.batch_idx, s as i32);
+            assert!((1..=64).contains(&cm.tile_len));
+            assert!(cm.global_row0 >= sm.row0);
+            assert!(cm.global_row0 + cm.tile_len <= sm.row0 + sm.len);
+            assert_eq!(cm.global_row0 - sm.row0, cm.local_t0);
+            for (r, slot) in covered
+                .iter_mut()
+                .enumerate()
+                .take((cm.global_row0 + cm.tile_len) as usize)
+                .skip(cm.global_row0 as usize)
+            {
+                assert!(!*slot, "overlapping chunk row {r}");
+                *slot = true;
+            }
+            slot_sum += cm.tile_len as usize;
+        }
+        assert_eq!(slot_sum, sm.len as usize);
+        sum_c += slot_sum;
+    }
+    assert_eq!(sum_c, plan.total_tokens);
+    assert!(covered.iter().all(|&c| c));
+
+    // Same disjointness & sum conservation for 16-token conv tiles.
+    let mut covered16 = vec![false; plan.total_tokens];
+    for tm in &plan.tile16_meta {
+        let sm = plan.slot_meta[tm.batch_idx as usize];
+        assert!((1..=16).contains(&tm.tile_len));
+        assert!(tm.global_row0 >= sm.row0);
+        assert!(tm.global_row0 + tm.tile_len <= sm.row0 + sm.len);
+        for (r, slot) in covered16
+            .iter_mut()
+            .enumerate()
+            .take((tm.global_row0 + tm.tile_len) as usize)
+            .skip(tm.global_row0 as usize)
+        {
+            assert!(!*slot, "overlapping tile16 row {r}");
+            *slot = true;
+        }
+    }
+    assert!(covered16.iter().all(|&c| c));
+
+    // Fail-closed validation: empty, duplicate slot, zero-len slice, >32 slots.
+    assert!(build_ragged_prefill_plan(&[]).is_err());
+    assert!(build_ragged_prefill_plan(&[(1, 0, 0)]).is_err());
+    assert!(build_ragged_prefill_plan(&[(2, 16, 0), (2, 32, 0)]).is_err());
+    let too_many: Vec<(usize, usize, usize)> = (0..33).map(|i| (i, 16, 0)).collect();
+    assert!(build_ragged_prefill_plan(&too_many).is_err());
+}
+
+#[test]
+fn q4_ms_gdn_wy_ragged_0ulp_755() {
+    let Ok(ctx) = CudaContextHandle::init(0) else {
+        return;
+    };
+    let fns = Q4Kernels::compile(&ctx).expect("compile Q4Kernels");
+
+    let segs = [
+        (0usize, 17usize, 0usize),
+        (1, 64, 5),
+        (2, 129, 13),
+        (3, 200, 64),
+    ];
+    let plan = build_ragged_prefill_plan(&segs).unwrap();
+    let b_tot = plan.total_tokens;
+    let c = segs.len();
+    let f32_to_bf16 = |x: f32| -> u16 { (x.to_bits() >> 16) as u16 };
+    let as_bytes_f32 =
+        |v: &[f32]| unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+    let as_bytes_u16 =
+        |v: &[u16]| unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 2) };
+
+    let qkv_f32: Vec<f32> = (0..b_tot * 8192)
+        .map(|i| {
+            let h = (i as u32).wrapping_mul(0x9E37_79B9).rotate_left(11);
+            (((h & 0xFF) as i32 - 128) as f32) * 0.004
+        })
+        .collect();
+    let qkv_bf16: Vec<u16> = qkv_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+    let a_raw: Vec<f32> = (0..b_tot * 32)
+        .map(|i| -0.35 + ((i % 23) as f32) * 0.025)
+        .collect();
+    let b_raw: Vec<f32> = (0..b_tot * 32)
+        .map(|i| 0.25 - ((i % 19) as f32) * 0.02)
+        .collect();
+    let conv_w: Vec<u16> = (0..8192 * 4)
+        .map(|i| f32_to_bf16((((i as f32) * 0.017).sin()) * 0.2))
+        .collect();
+    let a_log: Vec<u16> = (0..32)
+        .map(|i| f32_to_bf16(-1.5 + (i as f32) * 0.03))
+        .collect();
+    let dt_bias: Vec<u16> = (0..32)
+        .map(|i| f32_to_bf16(0.08 + (i as f32) * 0.012))
+        .collect();
+
+    let d_qkv_f32 = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&qkv_f32)).unwrap();
+    let d_qkv_bf16 = DeviceBuf::from_host_bytes(&ctx, as_bytes_u16(&qkv_bf16)).unwrap();
+    let d_a = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&a_raw)).unwrap();
+    let d_b = DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&b_raw)).unwrap();
+    let d_cw = DeviceBuf::from_host_bytes(&ctx, as_bytes_u16(&conv_w)).unwrap();
+    let d_al = DeviceBuf::from_host_bytes(&ctx, as_bytes_u16(&a_log)).unwrap();
+    let d_db = DeviceBuf::from_host_bytes(&ctx, as_bytes_u16(&dt_bias)).unwrap();
+    let d_qkv_norm = DeviceBuf::alloc_zeroed(&ctx, b_tot * 8192 * 4).unwrap();
+    let d_wy_scratch = DeviceBuf::alloc_zeroed(&ctx, plan.chunk_meta.len() * 2_400_000).unwrap();
+
+    let d_slot_meta = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(
+            plan.slot_meta.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(plan.slot_meta.as_slice()),
+        )
+    })
+    .unwrap();
+    let d_slot_chunks = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(
+            plan.slot_chunks.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(plan.slot_chunks.as_slice()),
+        )
+    })
+    .unwrap();
+    let d_chunk_meta = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(
+            plan.chunk_meta.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(plan.chunk_meta.as_slice()),
+        )
+    })
+    .unwrap();
+    let d_tile16_meta = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(
+            plan.tile16_meta.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(plan.tile16_meta.as_slice()),
+        )
+    })
+    .unwrap();
+
+    let read_u32 = |ptr: CUdeviceptr, n: usize| -> Vec<u32> {
+        let mut v = vec![0u32; n];
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(v.as_mut_ptr().cast(), ptr, n * 4),
+                "DtoH(755)",
+            )
+            .unwrap();
+        }
+        v
+    };
+
+    for &(use_fp8, bf16_io) in &[(false, false), (false, true), (true, false), (true, true)] {
+        let qkv_src_ptr = if bf16_io {
+            d_qkv_bf16.ptr
+        } else {
+            d_qkv_f32.ptr
+        };
+        let qkv_row_bytes = if bf16_io { 8192 * 2 } else { 8192 * 4 };
+        let out_row_bytes = if bf16_io { 4096 * 2 } else { 4096 * 4 };
+        let flag_bit = if bf16_io { 0x4000_0000i32 } else { 0i32 };
+
+        // Allocate distinct per-slot initial conv/ssm states for BOTH ragged and sequential runs.
+        let mut rag_cs = Vec::with_capacity(c);
+        let mut rag_ss = Vec::with_capacity(c);
+        let mut seq_cs = Vec::with_capacity(c);
+        let mut seq_ss = Vec::with_capacity(c);
+        for s in 0..c {
+            let cs_init: Vec<f32> = (0..4 * 8192)
+                .map(|i| (((i + s * 997) as f32) * 0.007).cos() * 0.15)
+                .collect();
+            let ss_init: Vec<f32> = (0..32 * 128 * 128)
+                .map(|i| (((i + s * 431) as f32) * 0.0021).sin() * 0.05)
+                .collect();
+            rag_cs.push(DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&cs_init)).unwrap());
+            rag_ss.push(DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&ss_init)).unwrap());
+            seq_cs.push(DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&cs_init)).unwrap());
+            seq_ss.push(DeviceBuf::from_host_bytes(&ctx, as_bytes_f32(&ss_init)).unwrap());
+        }
+        let rag_cs_ptrs: Vec<u64> = rag_cs.iter().map(|b| b.ptr).collect();
+        let rag_ss_ptrs: Vec<u64> = rag_ss.iter().map(|b| b.ptr).collect();
+        let d_cs_ptrs = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(rag_cs_ptrs.as_ptr().cast::<u8>(), c * 8)
+        })
+        .unwrap();
+        let d_ss_ptrs = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(rag_ss_ptrs.as_ptr().cast::<u8>(), c * 8)
+        })
+        .unwrap();
+        let d_out_rag = DeviceBuf::alloc_zeroed(&ctx, b_tot * 4096 * 4).unwrap();
+        let d_out_seq = DeviceBuf::alloc_zeroed(&ctx, b_tot * 4096 * 4).unwrap();
+
+        // 1. Run 4-launch Ragged WY across all C=4 slots at once!
+        let n_chunks = plan.chunk_meta.len();
+        let slot_u_bytes = (n_chunks * 32 * 4096 * 4) as u64;
+        let slot_f8_bytes = if use_fp8 {
+            (n_chunks * 32 * 2048 * 4) as u64
+        } else {
+            slot_u_bytes
+        };
+        let slot_m_bytes = if use_fp8 {
+            (n_chunks * 32 * 1024 * 4) as u64
+        } else {
+            (n_chunks * 32 * 2048 * 4) as u64
+        };
+        let mut wy_u = d_wy_scratch.ptr;
+        let mut wy_w = wy_u + slot_u_bytes;
+        let mut wy_qd = wy_w + slot_f8_bytes;
+        let mut wy_ket = wy_qd + slot_f8_bytes;
+        let mut wy_m = wy_ket + slot_f8_bytes;
+        let mut wy_gend = wy_m + slot_m_bytes;
+
+        unsafe {
+            let mut qi = qkv_src_ptr;
+            let mut cw = d_cw.ptr;
+            let mut cp = d_cs_ptrs.ptr;
+            let mut qo = d_qkv_norm.ptr;
+            let mut sm = d_slot_meta.ptr;
+            let mut tm = d_tile16_meta.ptr;
+            let mut fl = flag_bit;
+            let mut a1: [*mut c_void; 7] = [
+                (&mut qi as *mut CUdeviceptr).cast(),
+                (&mut cw as *mut CUdeviceptr).cast(),
+                (&mut cp as *mut CUdeviceptr).cast(),
+                (&mut qo as *mut CUdeviceptr).cast(),
+                (&mut sm as *mut CUdeviceptr).cast(),
+                (&mut tm as *mut CUdeviceptr).cast(),
+                (&mut fl as *mut i32).cast(),
+            ];
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.ms_gdn_conv_norm_ragged,
+                    32,
+                    plan.tile16_meta.len() as u32,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    a1.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "conv_norm_ragged",
+            )
+            .unwrap();
+
+            let mut qn = d_qkv_norm.ptr;
+            let mut qr = qkv_src_ptr;
+            let mut cm = d_chunk_meta.ptr;
+            let mut ap = d_a.ptr;
+            let mut bp = d_b.ptr;
+            let mut al = d_al.ptr;
+            let mut db = d_db.ptr;
+            let mut a2: [*mut c_void; 17] = [
+                (&mut qn as *mut CUdeviceptr).cast(),
+                (&mut qr as *mut CUdeviceptr).cast(),
+                (&mut cw as *mut CUdeviceptr).cast(),
+                (&mut cp as *mut CUdeviceptr).cast(),
+                (&mut sm as *mut CUdeviceptr).cast(),
+                (&mut cm as *mut CUdeviceptr).cast(),
+                (&mut ap as *mut CUdeviceptr).cast(),
+                (&mut bp as *mut CUdeviceptr).cast(),
+                (&mut al as *mut CUdeviceptr).cast(),
+                (&mut db as *mut CUdeviceptr).cast(),
+                (&mut fl as *mut i32).cast(),
+                (&mut wy_u as *mut CUdeviceptr).cast(),
+                (&mut wy_w as *mut CUdeviceptr).cast(),
+                (&mut wy_qd as *mut CUdeviceptr).cast(),
+                (&mut wy_ket as *mut CUdeviceptr).cast(),
+                (&mut wy_m as *mut CUdeviceptr).cast(),
+                (&mut wy_gend as *mut CUdeviceptr).cast(),
+            ];
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    if use_fp8 {
+                        fns.ms_gdn_wy_ragged_prep_fp8
+                    } else {
+                        fns.ms_gdn_wy_ragged_prep
+                    },
+                    32,
+                    n_chunks as u32,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    a2.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "wy_ragged_prep",
+            )
+            .unwrap();
+
+            let mut a3: [*mut c_void; 4] = [
+                (&mut qi as *mut CUdeviceptr).cast(),
+                (&mut cp as *mut CUdeviceptr).cast(),
+                (&mut sm as *mut CUdeviceptr).cast(),
+                (&mut fl as *mut i32).cast(),
+            ];
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.ms_gdn_conv_commit_ragged,
+                    32,
+                    c as u32,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    a3.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "conv_commit_ragged",
+            )
+            .unwrap();
+
+            let mut sp_ptrs = d_ss_ptrs.ptr;
+            let mut sc = d_slot_chunks.ptr;
+            let mut ro = d_out_rag.ptr;
+            let mut a4: [*mut c_void; 12] = [
+                (&mut wy_u as *mut CUdeviceptr).cast(),
+                (&mut wy_w as *mut CUdeviceptr).cast(),
+                (&mut wy_qd as *mut CUdeviceptr).cast(),
+                (&mut wy_ket as *mut CUdeviceptr).cast(),
+                (&mut wy_m as *mut CUdeviceptr).cast(),
+                (&mut wy_gend as *mut CUdeviceptr).cast(),
+                (&mut fl as *mut i32).cast(),
+                (&mut sp_ptrs as *mut CUdeviceptr).cast(),
+                (&mut sm as *mut CUdeviceptr).cast(),
+                (&mut sc as *mut CUdeviceptr).cast(),
+                (&mut cm as *mut CUdeviceptr).cast(),
+                (&mut ro as *mut CUdeviceptr).cast(),
+            ];
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    if use_fp8 {
+                        fns.ms_gdn_wy_ragged_rec_fp8
+                    } else {
+                        fns.ms_gdn_wy_ragged_rec
+                    },
+                    96,
+                    c as u32,
+                    1,
+                    192,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    a4.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "wy_ragged_rec",
+            )
+            .unwrap();
+        }
+
+        // 2. Run sequential single-slot Chunk-64 WY on each slot independently as ground truth!
+        for (s, sm) in plan.slot_meta.iter().enumerate() {
+            let row0 = sm.row0 as usize;
+            let sb = sm.len as usize;
+            let nc_s = sb.div_ceil(64);
+            let su = (nc_s * 32 * 4096 * 4) as u64;
+            let sf = if use_fp8 {
+                (nc_s * 32 * 2048 * 4) as u64
+            } else {
+                su
+            };
+            let sm_b = if use_fp8 {
+                (nc_s * 32 * 1024 * 4) as u64
+            } else {
+                (nc_s * 32 * 2048 * 4) as u64
+            };
+            let mut wy_u = d_wy_scratch.ptr;
+            let mut wy_w = wy_u + su;
+            let mut wy_qd = wy_w + sf;
+            let mut wy_ket = wy_qd + sf;
+            let mut wy_m = wy_ket + sf;
+            let mut wy_gend = wy_m + sm_b;
+
+            let mut qi = qkv_src_ptr + (row0 * qkv_row_bytes) as u64;
+            let mut cw = d_cw.ptr;
+            let mut cs = seq_cs[s].ptr;
+            let mut qo = d_qkv_norm.ptr;
+            let mut sp = sm.pos0;
+            let mut bb = sm.len | flag_bit;
+            let mut null0: CUdeviceptr = 0;
+            let mut null1: CUdeviceptr = 0;
+            unsafe {
+                let mut a1: [*mut c_void; 8] = [
+                    (&mut qi as *mut CUdeviceptr).cast(),
+                    (&mut cw as *mut CUdeviceptr).cast(),
+                    (&mut cs as *mut CUdeviceptr).cast(),
+                    (&mut qo as *mut CUdeviceptr).cast(),
+                    (&mut sp as *mut i32).cast(),
+                    (&mut bb as *mut i32).cast(),
+                    (&mut null0 as *mut CUdeviceptr).cast(),
+                    (&mut null1 as *mut CUdeviceptr).cast(),
+                ];
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.pf_gdn_conv_norm,
+                        32,
+                        (sb as u32).div_ceil(16),
+                        1,
+                        128,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        a1.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "seq_conv_norm",
+                )
+                .unwrap();
+
+                let mut ap = d_a.ptr + (row0 * 32 * 4) as u64;
+                let mut bp = d_b.ptr + (row0 * 32 * 4) as u64;
+                let mut al = d_al.ptr;
+                let mut db = d_db.ptr;
+                let mut a2: [*mut c_void; 16] = [
+                    (&mut qo as *mut CUdeviceptr).cast(),
+                    (&mut qi as *mut CUdeviceptr).cast(),
+                    (&mut cw as *mut CUdeviceptr).cast(),
+                    (&mut cs as *mut CUdeviceptr).cast(),
+                    (&mut sp as *mut i32).cast(),
+                    (&mut ap as *mut CUdeviceptr).cast(),
+                    (&mut bp as *mut CUdeviceptr).cast(),
+                    (&mut al as *mut CUdeviceptr).cast(),
+                    (&mut db as *mut CUdeviceptr).cast(),
+                    (&mut bb as *mut i32).cast(),
+                    (&mut wy_u as *mut CUdeviceptr).cast(),
+                    (&mut wy_w as *mut CUdeviceptr).cast(),
+                    (&mut wy_qd as *mut CUdeviceptr).cast(),
+                    (&mut wy_ket as *mut CUdeviceptr).cast(),
+                    (&mut wy_m as *mut CUdeviceptr).cast(),
+                    (&mut wy_gend as *mut CUdeviceptr).cast(),
+                ];
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        if use_fp8 {
+                            fns.pf_gdn_wy_prep_vconv_chunk64_fp8
+                        } else {
+                            fns.pf_gdn_wy_prep_vconv_chunk64
+                        },
+                        32,
+                        nc_s as u32,
+                        1,
+                        128,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        a2.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "seq_wy_prep",
+                )
+                .unwrap();
+
+                let mut a3: [*mut c_void; 6] = [
+                    (&mut qi as *mut CUdeviceptr).cast(),
+                    (&mut cs as *mut CUdeviceptr).cast(),
+                    (&mut sp as *mut i32).cast(),
+                    (&mut bb as *mut i32).cast(),
+                    (&mut null0 as *mut CUdeviceptr).cast(),
+                    (&mut null1 as *mut CUdeviceptr).cast(),
+                ];
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.pf_gdn_conv_commit,
+                        32,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        a3.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "seq_conv_commit",
+                )
+                .unwrap();
+
+                let mut nc_i32 = nc_s as i32;
+                let mut ss = seq_ss[s].ptr;
+                let mut ro = d_out_seq.ptr + (row0 * out_row_bytes) as u64;
+                let mut a4: [*mut c_void; 10] = [
+                    (&mut wy_u as *mut CUdeviceptr).cast(),
+                    (&mut wy_w as *mut CUdeviceptr).cast(),
+                    (&mut wy_qd as *mut CUdeviceptr).cast(),
+                    (&mut wy_ket as *mut CUdeviceptr).cast(),
+                    (&mut wy_m as *mut CUdeviceptr).cast(),
+                    (&mut wy_gend as *mut CUdeviceptr).cast(),
+                    (&mut bb as *mut i32).cast(),
+                    (&mut nc_i32 as *mut i32).cast(),
+                    (&mut ss as *mut CUdeviceptr).cast(),
+                    (&mut ro as *mut CUdeviceptr).cast(),
+                ];
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        if use_fp8 {
+                            fns.pf_gdn_wy_scan_128cta_chunk64_fp8
+                        } else {
+                            fns.pf_gdn_wy_scan_128cta_chunk64
+                        },
+                        96,
+                        1,
+                        1,
+                        192,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        a4.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "seq_wy_rec",
+                )
+                .unwrap();
+            }
+        }
+        ctx.sync_compute().unwrap();
+
+        let out_u32_cnt = (b_tot * out_row_bytes) / 4;
+        assert_eq!(
+            read_u32(d_out_rag.ptr, out_u32_cnt),
+            read_u32(d_out_seq.ptr, out_u32_cnt),
+            "ragged o_raw 0-ULP mismatch (use_fp8={use_fp8}, bf16_io={bf16_io})"
+        );
+        for s in 0..c {
+            assert_eq!(
+                read_u32(rag_cs[s].ptr, 4 * 8192),
+                read_u32(seq_cs[s].ptr, 4 * 8192),
+                "ragged conv_state 0-ULP mismatch at slot {s} (use_fp8={use_fp8}, bf16_io={bf16_io})"
+            );
+            assert_eq!(
+                read_u32(rag_ss[s].ptr, 32 * 128 * 128),
+                read_u32(seq_ss[s].ptr, 32 * 128 * 128),
+                "ragged ssm_state 0-ULP mismatch at slot {s} (use_fp8={use_fp8}, bf16_io={bf16_io})"
+            );
+        }
+    }
+}
+
+#[test]
+fn q4_prefill_ragged_slots_full_model_parity_755() {
+    let Ok(model_dir) = std::env::var("Q4_TEST_WEIGHTS_DIR") else {
+        return;
+    };
+    let mut eng = Qwen4GpuEngine::load_from_dir(&model_dir, 4096).expect("load Qwen4GpuEngine");
+    eng.init_slots(16).expect("init_slots(16)");
+    if let Ok(df2_dir) = std::env::var("Q4_TEST_DFLASH2_DIR") {
+        eng.load_dflash2(Some(std::path::Path::new(&df2_dir)))
+            .expect("load_dflash2");
+    }
+
+    // Part 1: All `>= 64` ragged lengths `{64, 128, 129, 256}` must match sequential
+    // `prefill_slot_chunk` bit-for-bit across first token + 4 decode steps!
+    let prompts_ge64: Vec<Vec<u32>> = [64usize, 128, 129, 256]
+        .iter()
+        .enumerate()
+        .map(|(s, &len)| {
+            (0..len)
+                .map(|i| 1500 + ((i * 7 + s * 131) as u32 % 4000))
+                .collect()
+        })
+        .collect();
+    let mut seq_first = Vec::new();
+    for (s, p) in prompts_ge64.iter().enumerate() {
+        eng.reset_slot(s).unwrap();
+        seq_first.push(eng.prefill_slot_chunk(s, p, true).unwrap());
+    }
+    let mut seq_gen = vec![seq_first.clone()];
+    let mut cur = seq_first.clone();
+    for _ in 0..4 {
+        cur = eng.forward_batch_decode_slots(&[0, 1, 2, 3], &cur).unwrap();
+        seq_gen.push(cur.clone());
+    }
+
+    for s in 0..4 {
+        eng.reset_slot(s).unwrap();
+    }
+    let reqs_ge64: Vec<(usize, &[u32], bool)> = prompts_ge64
+        .iter()
+        .enumerate()
+        .map(|(s, p)| (s, p.as_slice(), true))
+        .collect();
+    let rag_first = eng.prefill_ragged_slots(&reqs_ge64).unwrap();
+    assert_eq!(
+        rag_first, seq_first,
+        "prefill_ragged_slots (`>= 64`) first-token mismatch vs sequential"
+    );
+    let mut rag_gen = vec![rag_first.clone()];
+    let mut rcur = rag_first;
+    for _ in 0..4 {
+        rcur = eng
+            .forward_batch_decode_slots(&[0, 1, 2, 3], &rcur)
+            .unwrap();
+        rag_gen.push(rcur.clone());
+    }
+    assert_eq!(
+        rag_gen, seq_gen,
+        "prefill_ragged_slots (`>= 64`) 5-step trajectory mismatch vs sequential"
+    );
+
+    // Part 2: Sub-64 ragged slot (`len = 17`) zero cross-slot contamination check!
+    // Packing slot 0 (`len = 17`) beside completely different tokens in slots 1..3 (with identical
+    // total wave size so GEMM tile shapes match) must produce bit-identical tokens on slot 0.
+    let p17: Vec<u32> = (0..17).map(|i| 1500 + ((i * 7) as u32 % 4000)).collect();
+    let run_with_neighbors = |eng: &mut Qwen4GpuEngine, seed: usize| -> Vec<u32> {
+        let mut ps = vec![p17.clone()];
+        for (s, &len) in [64usize, 129, 256].iter().enumerate() {
+            ps.push(
+                (0..len)
+                    .map(|i| 2000 + ((i * 11 + (s + seed) * 257) as u32 % 5000))
+                    .collect(),
+            );
+        }
+        for s in 0..4 {
+            eng.reset_slot(s).unwrap();
+        }
+        let reqs: Vec<(usize, &[u32], bool)> = ps
+            .iter()
+            .enumerate()
+            .map(|(s, p)| (s, p.as_slice(), true))
+            .collect();
+        let mut cur = eng.prefill_ragged_slots(&reqs).unwrap();
+        let mut slot0_traj = vec![cur[0]];
+        for _ in 0..4 {
+            cur = eng.forward_batch_decode_slots(&[0, 1, 2, 3], &cur).unwrap();
+            slot0_traj.push(cur[0]);
+        }
+        slot0_traj
+    };
+    let traj_a = run_with_neighbors(&mut eng, 1);
+    let traj_b = run_with_neighbors(&mut eng, 99);
+    assert_eq!(
+        traj_a, traj_b,
+        "slot 0 (len=17) cross-slot contamination detected across neighbor prompt sets!"
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_ragged_prefill_abba_755() {
+    let model_dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("set Q4_TEST_WEIGHTS_DIR");
+    let mut eng = Qwen4GpuEngine::load_from_dir(&model_dir, 4096).expect("load Qwen4GpuEngine");
+    eng.init_slots(16).expect("init_slots(16)");
+    let n_trials: usize = std::env::var("Q4_TEST_ABBA_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+
+    let base_seq: [u32; 16] = [
+        151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 151645, 198, 151644, 872, 198, 3838,
+        374,
+    ];
+    for &prompt_len in &[64usize, 128, 256, 512] {
+        let prompts: Vec<Vec<u32>> = (0..16)
+            .map(|s| {
+                (0..prompt_len)
+                    .map(|k| base_seq[(k + s) % base_seq.len()])
+                    .collect()
+            })
+            .collect();
+        let reqs: Vec<(usize, &[u32], bool)> = prompts
+            .iter()
+            .enumerate()
+            .map(|(s, p)| (s, p.as_slice(), true))
+            .collect();
+        let total_toks = 16 * prompt_len;
+
+        // Warmup both arms and assert 100% next-token parity.
+        let mut warm_seq = Vec::with_capacity(16);
+        for (s, p) in prompts.iter().enumerate() {
+            eng.reset_slot(s).unwrap();
+            warm_seq.push(eng.prefill_slot_chunk(s, p, true).unwrap());
+        }
+        for s in 0..16 {
+            eng.reset_slot(s).unwrap();
+        }
+        let warm_rag = eng.prefill_ragged_slots(&reqs).unwrap();
+        assert_eq!(
+            warm_rag, warm_seq,
+            "C=16 x {prompt_len} ragged vs sequential parity mismatch!"
+        );
+
+        let mut seq_ms = Vec::with_capacity(n_trials);
+        let mut rag_ms = Vec::with_capacity(n_trials);
+        for t in 0..n_trials {
+            let run_seq = |eng: &mut Qwen4GpuEngine| -> f64 {
+                for s in 0..16 {
+                    eng.reset_slot(s).unwrap();
+                }
+                let t0 = std::time::Instant::now();
+                let mut out = Vec::with_capacity(16);
+                for (s, p) in prompts.iter().enumerate() {
+                    out.push(eng.prefill_slot_chunk(s, p, true).unwrap());
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(out, warm_seq);
+                ms
+            };
+            let run_rag = |eng: &mut Qwen4GpuEngine| -> f64 {
+                for s in 0..16 {
+                    eng.reset_slot(s).unwrap();
+                }
+                let t0 = std::time::Instant::now();
+                let out = eng.prefill_ragged_slots(&reqs).unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(out, warm_seq);
+                ms
+            };
+            if t % 2 == 0 {
+                let a = run_seq(&mut eng);
+                let b = run_rag(&mut eng);
+                seq_ms.push(a);
+                rag_ms.push(b);
+            } else {
+                let b = run_rag(&mut eng);
+                let a = run_seq(&mut eng);
+                rag_ms.push(b);
+                seq_ms.push(a);
+            }
+        }
+        let mut s_sorted = seq_ms.clone();
+        let mut r_sorted = rag_ms.clone();
+        s_sorted.sort_by(|a, b| a.total_cmp(b));
+        r_sorted.sort_by(|a, b| a.total_cmp(b));
+        let med_seq = s_sorted[n_trials / 2];
+        let med_rag = r_sorted[n_trials / 2];
+        let tps_seq = (total_toks as f64) / (med_seq / 1000.0);
+        let tps_rag = (total_toks as f64) / (med_rag / 1000.0);
+        let speedup = med_seq / med_rag;
+        let wins = seq_ms
+            .iter()
+            .zip(rag_ms.iter())
+            .filter(|(a, b)| b < a)
+            .count();
+        println!(
+            "ABBA_755 C=16x{prompt_len} ({total_toks} tok): seq_med={med_seq:.2}ms ({tps_seq:.1} tok/s) -> rag_med={med_rag:.2}ms ({tps_rag:.1} tok/s) | speedup={speedup:.2}x | wins={wins}/{n_trials} | seq={seq_ms:?} | rag={rag_ms:?}"
+        );
+    }
+}

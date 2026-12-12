@@ -232,6 +232,8 @@ impl Qwen4GpuEngine {
                 self.ms_decode_scratch = Some(Q4MsDecodeScratch {
                     h_slot_ptrs: PinnedHostBuf::alloc_zeroed(&self.ctx, ptr_bytes)?,
                     d_slot_ptrs: DeviceBuf::alloc_zeroed(&self.ctx, ptr_bytes)?,
+                    h_ragged_meta: PinnedHostBuf::alloc_zeroed(&self.ctx, RAGGED_META_TOTAL_BYTES)?,
+                    d_ragged_meta: DeviceBuf::alloc_zeroed(&self.ctx, RAGGED_META_TOTAL_BYTES)?,
                     d_split_out: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 32 * 16 * 256 * 4)?,
                     d_split_ml: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 32 * 16 * 2 * 4)?,
                     d_idx_q: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 4 * 128 * 4)?,

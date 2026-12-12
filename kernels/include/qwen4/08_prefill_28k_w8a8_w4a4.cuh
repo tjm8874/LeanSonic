@@ -7198,11 +7198,15 @@ extern "C" __global__ void __launch_bounds__(256, 3) q4_pf_qsa_select_top512_fas
 // Halves `q4_pf_gdn_conv_norm` from `64` to `32` Q/K blocks (`-50%` CTAs & `-4.0 GB` Value DRAM round-trip!).
 // Grid: `(32, n_chunks)`, Block: `128`.
 // ----------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chunk64(
+template <bool RAGGED>
+__device__ __forceinline__ void q4_pf_gdn_wy_prep_vconv_chunk64_body(
     const float* __restrict__ qkv_norm,         // [B, 8192] (Q, K normalized in 0..4095)
     const float* __restrict__ qkv_raw,          // [B, 8192] (raw V in 4096..8191!)
     const uint16_t* __restrict__ conv_w,        // [8192, 4] BF16
-    const float* __restrict__ conv_state,       // [4, 8192] (read-only pre-commit!)
+    const float* __restrict__ conv_state_lin,   // [4, 8192] (RAGGED == false)
+    const uint64_t* __restrict__ conv_ptrs,     // [32] -> float[4, 8192] (RAGGED == true)
+    const int4* __restrict__ slot_meta,         // [C] (RAGGED == true)
+    const int4* __restrict__ chunk_meta,        // [total_chunks] (RAGGED == true)
     int32_t start_pos,
     const float* __restrict__ a_in,             // [B, 32]
     const float* __restrict__ b_in,             // [B, 32]
@@ -7230,6 +7234,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
     } smem_aux;
     __shared__ float smem_g_cum[64];
     __shared__ float smem_beta[64];
+    __shared__ float smem_g_w0;
 
     const bool bf16_io = (b_count & 0x40000000) != 0;
     const int chunk_base = (b_count >> 18) & 0xFFFu;
@@ -7237,8 +7242,25 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
     const int vh = static_cast<int>(blockIdx.x);
     const int kh = vh >> 1;
     const int chunk_idx = static_cast<int>(blockIdx.y);
-    const int t0 = (chunk_base + chunk_idx) * 64;
-    const int len = ((b_count - t0) < 64) ? (b_count - t0) : 64;
+    int t0, len, slot_row0, local_t0, sp_eff;
+    const float* conv_state;
+    if constexpr (RAGGED) {
+        const int4 cm = chunk_meta[chunk_idx];
+        const int4 sm = slot_meta[cm.x];
+        t0 = cm.y;
+        len = cm.z;
+        local_t0 = cm.w;
+        slot_row0 = sm.y;
+        sp_eff = sm.w;
+        conv_state = reinterpret_cast<const float*>(conv_ptrs[sm.x]);
+    } else {
+        t0 = (chunk_base + chunk_idx) * 64;
+        len = ((b_count - t0) < 64) ? (b_count - t0) : 64;
+        local_t0 = t0;
+        slot_row0 = 0;
+        sp_eff = start_pos;
+        conv_state = conv_state_lin;
+    }
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
@@ -7250,6 +7272,10 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
     const float al = ptx_exp(bf16_to_f32(a_log[vh]));
     const float dtb = bf16_to_f32(dt_bias[vh]);
 
+    // Vectorized Scalar-Decay Prefix Scan (#755 / Tessera #2973):
+    // Warp 0 (0..31) and Warp 1 (32..63) compute 32-lane inclusive prefix sums in parallel
+    // via 5 `__shfl_up_sync` steps instead of a 64-iteration serial thread-0 loop (`0-ULP` shared!).
+    float ps_g = 0.0f;
     if (tid < 64) {
         float g = 0.0f, bt = 0.0f;
         if (tid < len) {
@@ -7258,18 +7284,25 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
             g = -al * softplus_f32(a_raw + dtb);
             bt = sigmoid_f32(b_raw);
         }
-        smem_g_cum[tid] = g;
         smem_beta[tid] = bt;
+        ps_g = g;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float u = __shfl_up_sync(0xffffffffu, ps_g, off);
+            if (lane >= off) ps_g += u;
+        }
+        if (warp_id == 0) {
+            smem_g_cum[tid] = ps_g;
+            if (lane == 31) smem_g_w0 = ps_g;
+        }
     }
     __syncthreads();
-
-    if (tid == 0) {
-        float run_g = 0.0f;
-        for (int t = 0; t < 64; ++t) {
-            run_g += smem_g_cum[t];
-            smem_g_cum[t] = run_g;
-        }
-        wy_gend_f32[static_cast<size_t>(chunk_idx) * 32u + vh] = ptx_exp(smem_g_cum[len - 1]);
+    if (warp_id == 1) {
+        ps_g += smem_g_w0;
+        smem_g_cum[tid] = ps_g;
+    }
+    if (tid == len - 1) {
+        wy_gend_f32[static_cast<size_t>(chunk_idx) * 32u + vh] = ptx_exp(ps_g);
     }
     __syncthreads();
 
@@ -7533,10 +7566,10 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
         }
         return *reinterpret_cast<const float2*>(qkv_norm + static_cast<size_t>(row) * 8192u + ch0);
     };
-    auto load_v_tap = [&](int gt_tap, int ch0) __attribute__((always_inline)) -> float2 {
-        return (gt_tap >= 0)
-            ? load_raw_pair(gt_tap, ch0)
-            : *reinterpret_cast<const float2*>(conv_state + static_cast<size_t>((start_pos + gt_tap + 4) & 3) * 8192u + ch0);
+    auto load_v_tap = [&](int local_tap, int ch0) __attribute__((always_inline)) -> float2 {
+        return (local_tap >= 0)
+            ? load_raw_pair(slot_row0 + local_tap, ch0)
+            : *reinterpret_cast<const float2*>(conv_state + static_cast<size_t>((sp_eff + local_tap + 4) & 3) * 8192u + ch0);
     };
 
     auto run_tc_wu = [&](bool is_u, uint32_t* dst_f16) __attribute__((always_inline)) {
@@ -7556,10 +7589,10 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
                 float2 c1 = make_float2(0.0f, 0.0f);
                 float2 c2 = make_float2(0.0f, 0.0f);
                 if (row_base < len) {
-                    const int gt_base = t0 + row_base;
-                    c0 = load_v_tap(gt_base - 3, ch0);
-                    c1 = load_v_tap(gt_base - 2, ch0);
-                    c2 = load_v_tap(gt_base - 1, ch0);
+                    const int loc_base = local_t0 + row_base;
+                    c0 = load_v_tap(loc_base - 3, ch0);
+                    c1 = load_v_tap(loc_base - 2, ch0);
+                    c2 = load_v_tap(loc_base - 1, ch0);
                 }
                 #pragma unroll
                 for (int step = 0; step < 8; ++step) {
@@ -7645,13 +7678,60 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
     q4_pdl_trigger();
 }
 
+extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chunk64(
+    const float* __restrict__ qkv_norm,
+    const float* __restrict__ qkv_raw,
+    const uint16_t* __restrict__ conv_w,
+    const float* __restrict__ conv_state,
+    int32_t start_pos,
+    const float* __restrict__ a_in,
+    const float* __restrict__ b_in,
+    const uint16_t* __restrict__ a_log,
+    const uint16_t* __restrict__ dt_bias,
+    int32_t b_count,
+    uint32_t* __restrict__ wy_u_f16,
+    uint32_t* __restrict__ wy_w_f16,
+    uint32_t* __restrict__ wy_qd_f16,
+    uint32_t* __restrict__ wy_ket_f16,
+    uint32_t* __restrict__ wy_m_f16,
+    float* __restrict__ wy_gend_f32) {
+    q4_pf_gdn_wy_prep_vconv_chunk64_body<false>(
+        qkv_norm, qkv_raw, conv_w, conv_state, nullptr, nullptr, nullptr, start_pos,
+        a_in, b_in, a_log, dt_bias, b_count, wy_u_f16, wy_w_f16, wy_qd_f16, wy_ket_f16, wy_m_f16, wy_gend_f32);
+}
+
+// Issue #755: Ragged Multi-Slot (`C = 2..32`) Vectorized Scalar-Decay Chunk-64 WY Prep (FP16 TC, `Grid = (32, total_chunks)`).
+extern "C" __global__ void __launch_bounds__(128, 3) q4_ms_gdn_wy_ragged_prep(
+    const float* __restrict__ qkv_norm,
+    const float* __restrict__ qkv_raw,
+    const uint16_t* __restrict__ conv_w,
+    const uint64_t* __restrict__ conv_ptrs,
+    const int4* __restrict__ slot_meta,
+    const int4* __restrict__ chunk_meta,
+    const float* __restrict__ a_in,
+    const float* __restrict__ b_in,
+    const uint16_t* __restrict__ a_log,
+    const uint16_t* __restrict__ dt_bias,
+    int32_t flags,
+    uint32_t* __restrict__ wy_u_f16,
+    uint32_t* __restrict__ wy_w_f16,
+    uint32_t* __restrict__ wy_qd_f16,
+    uint32_t* __restrict__ wy_ket_f16,
+    uint32_t* __restrict__ wy_m_f16,
+    float* __restrict__ wy_gend_f32) {
+    q4_pf_gdn_wy_prep_vconv_chunk64_body<true>(
+        qkv_norm, qkv_raw, conv_w, nullptr, conv_ptrs, slot_meta, chunk_meta, 0,
+        a_in, b_in, a_log, dt_bias, flags, wy_u_f16, wy_w_f16, wy_qd_f16, wy_ket_f16, wy_m_f16, wy_gend_f32);
+}
+
 // ----------------------------------------------------------------------------
 // P530-5b. `96`-CTA Uniform `1 CTA/SM` (`3` CTAs/head x `6` warps = `48` dv cols/CTA,
 // `45,824 B = 44.75 KiB <= 48 KiB` SMEM -> `64 KiB` L1 intact, `-50%` bottleneck SM DRAM reads!)
 // Double-Buffered Ping-Pong XOR-Swizzled `smem_a[2]` Chunkwise-64 WY Tensor Core GDN Scan (`0-ULP` identical!).
-// Grid: `(96, 1)`, Block: `192`.
+// Grid: `(96, 1)` (single-slot) or `(96, C)` (ragged `#755`), Block: `192`.
 // ----------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(192, 1) q4_pf_gdn_wy_scan_128cta_chunk64(
+template <bool RAGGED>
+__device__ __forceinline__ void q4_pf_gdn_wy_scan_128cta_chunk64_body(
     const uint32_t* __restrict__ wy_u_f16,
     const uint32_t* __restrict__ wy_w_f16,
     const uint32_t* __restrict__ wy_qd_f16,
@@ -7660,8 +7740,12 @@ extern "C" __global__ void __launch_bounds__(192, 1) q4_pf_gdn_wy_scan_128cta_ch
     const float* __restrict__ wy_gend_f32,
     int32_t b_count,
     int32_t n_chunks,
-    float* __restrict__ ssm_state,              // [32, dv=128, dk=128]
-    float* __restrict__ o_raw_batch) {          // [b_count, 4096]
+    float* __restrict__ ssm_state_lin,
+    const uint64_t* __restrict__ ssm_ptrs,
+    const int4* __restrict__ slot_meta,
+    const int2* __restrict__ slot_chunks,
+    const int4* __restrict__ chunk_meta,
+    float* __restrict__ o_raw_batch) {
     q4_pdl_wait();
     __shared__ alignas(16) union {
         uint32_t mat64x128[64][64];             // 16,384 B (XOR-swizzled!)
@@ -7686,6 +7770,17 @@ extern "C" __global__ void __launch_bounds__(192, 1) q4_pf_gdn_wy_scan_128cta_ch
     const bool active_w = (raw_dv_base < 128);
     const int dv_warp_base = active_w ? raw_dv_base : 0;
 
+    int c0_slot = 0;
+    int nc_slot = n_chunks;
+    float* ssm_state = ssm_state_lin;
+    if constexpr (RAGGED) {
+        const int s = static_cast<int>(blockIdx.y);
+        const int4 sm = slot_meta[s];
+        const int2 sc = slot_chunks[s];
+        c0_slot = sc.x;
+        nc_slot = sc.y;
+        ssm_state = reinterpret_cast<float*>(ssm_ptrs[sm.x]);
+    }
     float* S_vh = ssm_state + static_cast<size_t>(vh) * 16384u;
     float s_acc[8][4];
     #pragma unroll
@@ -7743,13 +7838,22 @@ extern "C" __global__ void __launch_bounds__(192, 1) q4_pf_gdn_wy_scan_128cta_ch
 #endif
     };
 
-    if (n_chunks > 0) {
-        async_load_64x128(0, wy_w_f16 + static_cast<size_t>(vh) * 4096u);
+    if (nc_slot > 0) {
+        const size_t first_slot64 = (static_cast<size_t>(c0_slot) * 32u + static_cast<size_t>(vh)) * 4096u;
+        async_load_64x128(0, wy_w_f16 + first_slot64);
     }
 
-    for (int chunk_idx = 0; chunk_idx < n_chunks; ++chunk_idx) {
-        const int t0 = (chunk_base + chunk_idx) * 64;
-        const int len = ((b_count - t0) < 64) ? (b_count - t0) : 64;
+    for (int ci = 0; ci < nc_slot; ++ci) {
+        const int chunk_idx = c0_slot + ci;
+        int t0, len;
+        if constexpr (RAGGED) {
+            const int4 cm = chunk_meta[chunk_idx];
+            t0 = cm.y;
+            len = cm.z;
+        } else {
+            t0 = (chunk_base + chunk_idx) * 64;
+            len = ((b_count - t0) < 64) ? (b_count - t0) : 64;
+        }
         const size_t slot64 = (static_cast<size_t>(chunk_idx) * 32u + static_cast<size_t>(vh)) * 4096u;
         const size_t slot32 = (static_cast<size_t>(chunk_idx) * 32u + static_cast<size_t>(vh)) * 2048u;
 
@@ -7931,7 +8035,7 @@ extern "C" __global__ void __launch_bounds__(192, 1) q4_pf_gdn_wy_scan_128cta_ch
             }
         }
         __syncthreads();
-        if (chunk_idx + 1 < n_chunks) {
+        if (ci + 1 < nc_slot) {
             const size_t nxt_slot64 = (static_cast<size_t>(chunk_idx + 1) * 32u + static_cast<size_t>(vh)) * 4096u;
             async_load_64x128(0, wy_w_f16 + nxt_slot64);
         }
@@ -7950,6 +8054,41 @@ extern "C" __global__ void __launch_bounds__(192, 1) q4_pf_gdn_wy_scan_128cta_ch
             S_vh[(c0 + 1) * 128 + r1] = s_acc[mr][3];
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(192, 1) q4_pf_gdn_wy_scan_128cta_chunk64(
+    const uint32_t* __restrict__ wy_u_f16,
+    const uint32_t* __restrict__ wy_w_f16,
+    const uint32_t* __restrict__ wy_qd_f16,
+    const uint32_t* __restrict__ wy_ket_f16,
+    const uint32_t* __restrict__ wy_m_f16,
+    const float* __restrict__ wy_gend_f32,
+    int32_t b_count,
+    int32_t n_chunks,
+    float* __restrict__ ssm_state,
+    float* __restrict__ o_raw_batch) {
+    q4_pf_gdn_wy_scan_128cta_chunk64_body<false>(
+        wy_u_f16, wy_w_f16, wy_qd_f16, wy_ket_f16, wy_m_f16, wy_gend_f32,
+        b_count, n_chunks, ssm_state, nullptr, nullptr, nullptr, nullptr, o_raw_batch);
+}
+
+// Issue #755: Ragged Multi-Slot (`C = 2..32`) Chunk-64 WY Recurrence (FP16 TC, `Grid = (96, C)`, `Block = 192`).
+extern "C" __global__ void __launch_bounds__(192, 1) q4_ms_gdn_wy_ragged_rec(
+    const uint32_t* __restrict__ wy_u_f16,
+    const uint32_t* __restrict__ wy_w_f16,
+    const uint32_t* __restrict__ wy_qd_f16,
+    const uint32_t* __restrict__ wy_ket_f16,
+    const uint32_t* __restrict__ wy_m_f16,
+    const float* __restrict__ wy_gend_f32,
+    int32_t flags,
+    const uint64_t* __restrict__ ssm_ptrs,
+    const int4* __restrict__ slot_meta,
+    const int2* __restrict__ slot_chunks,
+    const int4* __restrict__ chunk_meta,
+    float* __restrict__ o_raw_batch) {
+    q4_pf_gdn_wy_scan_128cta_chunk64_body<true>(
+        wy_u_f16, wy_w_f16, wy_qd_f16, wy_ket_f16, wy_m_f16, wy_gend_f32,
+        flags, 0, nullptr, ssm_ptrs, slot_meta, slot_chunks, chunk_meta, o_raw_batch);
 }
 
 // ============================================================================
@@ -7995,11 +8134,15 @@ __device__ __forceinline__ void q4_ue8m0_from_amax(float amax, uint32_t& ue8m0_o
 
 // P630-2a. `mxf8f6f4` FP8 TC GDN Chunk-64 WY Prep (emits `W/Qd/Ket/M` as 8-bit E4M3, `U` as FP16).
 // Grid: `(n_chunks, 32)`, Block: `128`.
-extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chunk64_fp8(
+template <bool RAGGED>
+__device__ __forceinline__ void q4_pf_gdn_wy_prep_vconv_chunk64_fp8_body(
     const float* __restrict__ qkv_norm,
     const float* __restrict__ qkv_raw,
     const uint16_t* __restrict__ conv_w,
-    const float* __restrict__ conv_state,
+    const float* __restrict__ conv_state_lin,
+    const uint64_t* __restrict__ conv_ptrs,
+    const int4* __restrict__ slot_meta,
+    const int4* __restrict__ chunk_meta,
     int32_t start_pos,
     const float* __restrict__ a_raw,
     const float* __restrict__ b_raw,
@@ -8029,6 +8172,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
     __shared__ float smem_g_cum[64];
     __shared__ float smem_k_f32_tmp[64];
     __shared__ float smem_wmax[4];
+    __shared__ float smem_g_w0;
 
     const bool bf16_io = (b_count & 0x40000000) != 0;
     const int chunk_base = (b_count >> 18) & 0xFFFu;
@@ -8039,8 +8183,25 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
-    const int t0 = (chunk_base + chunk_idx) * 64;
-    const int len = ((b_count - t0) < 64) ? (b_count - t0) : 64;
+    int t0, len, slot_row0, local_t0, sp_eff;
+    const float* conv_state;
+    if constexpr (RAGGED) {
+        const int4 cm = chunk_meta[chunk_idx];
+        const int4 sm = slot_meta[cm.x];
+        t0 = cm.y;
+        len = cm.z;
+        local_t0 = cm.w;
+        slot_row0 = sm.y;
+        sp_eff = sm.w;
+        conv_state = reinterpret_cast<const float*>(conv_ptrs[sm.x]);
+    } else {
+        t0 = (chunk_base + chunk_idx) * 64;
+        len = ((b_count - t0) < 64) ? (b_count - t0) : 64;
+        local_t0 = t0;
+        slot_row0 = 0;
+        sp_eff = start_pos;
+        conv_state = conv_state_lin;
+    }
     if (len <= 0) {
         q4_pdl_trigger();
         return;
@@ -8049,6 +8210,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
     const float al = ptx_exp(bf16_to_f32(a_log[vh]));
     const float db = bf16_to_f32(dt_bias[vh]);
 
+    // Vectorized Scalar-Decay Prefix Scan (#755 / Tessera #2973): parallel 2-warp `__shfl_up_sync` scan!
+    float ps_g = 0.0f;
     if (tid < 64) {
         float g_val = 0.0f;
         float bt = 0.0f;
@@ -8059,16 +8222,24 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
             bt = sigmoid_f32(b_raw[static_cast<size_t>(gt) * 32u + vh]);
         }
         smem_beta[tid] = bt;
-        smem_g_cum[tid] = g_val;
+        ps_g = g_val;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float u = __shfl_up_sync(0xffffffffu, ps_g, off);
+            if (lane >= off) ps_g += u;
+        }
+        if (warp_id == 0) {
+            smem_g_cum[tid] = ps_g;
+            if (lane == 31) smem_g_w0 = ps_g;
+        }
     }
     __syncthreads();
-    if (tid == 0) {
-        float acc = 0.0f;
-        for (int i = 0; i < 64; ++i) {
-            acc += smem_g_cum[i];
-            smem_g_cum[i] = acc;
-        }
-        wy_gend_f32[static_cast<size_t>(chunk_idx) * 32u + vh] = ptx_exp(smem_g_cum[len - 1]);
+    if (warp_id == 1) {
+        ps_g += smem_g_w0;
+        smem_g_cum[tid] = ps_g;
+    }
+    if (tid == len - 1) {
+        wy_gend_f32[static_cast<size_t>(chunk_idx) * 32u + vh] = ptx_exp(ps_g);
     }
     __syncthreads();
 
@@ -8342,10 +8513,10 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
         }
         return *reinterpret_cast<const float2*>(qkv_norm + static_cast<size_t>(row) * 8192u + ch0);
     };
-    auto load_v_tap = [&](int gt_tap, int ch0) __attribute__((always_inline)) -> float2 {
-        return (gt_tap >= 0)
-            ? load_raw_pair(gt_tap, ch0)
-            : *reinterpret_cast<const float2*>(conv_state + static_cast<size_t>((start_pos + gt_tap + 4) & 3) * 8192u + ch0);
+    auto load_v_tap = [&](int local_tap, int ch0) __attribute__((always_inline)) -> float2 {
+        return (local_tap >= 0)
+            ? load_raw_pair(slot_row0 + local_tap, ch0)
+            : *reinterpret_cast<const float2*>(conv_state + static_cast<size_t>((sp_eff + local_tap + 4) & 3) * 8192u + ch0);
     };
 
     // 5. `W = T * (beta * exp(g) * k)` -> E4M3 (`wy_w_f8`, scale 4x -> `0x7D`), and `U = T * (beta * v)` -> FP16 (`wy_u_f16`)!
@@ -8365,10 +8536,10 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
                 const float wy2 = bf16_to_f32(cw4.w & 0xFFFFu), wy3 = bf16_to_f32(cw4.w >> 16);
                 float2 c0 = make_float2(0.0f, 0.0f), c1 = make_float2(0.0f, 0.0f), c2 = make_float2(0.0f, 0.0f);
                 if (row_base < len) {
-                    const int gt_base = t0 + row_base;
-                    c0 = load_v_tap(gt_base - 3, ch0);
-                    c1 = load_v_tap(gt_base - 2, ch0);
-                    c2 = load_v_tap(gt_base - 1, ch0);
+                    const int loc_base = local_t0 + row_base;
+                    c0 = load_v_tap(loc_base - 3, ch0);
+                    c1 = load_v_tap(loc_base - 2, ch0);
+                    c2 = load_v_tap(loc_base - 1, ch0);
                 }
                 float vx[16], vy[16];
                 float bm = 0.0f;
@@ -8470,9 +8641,55 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chu
     q4_pdl_trigger();
 }
 
-// P630-2b + #757 Lever 3: `96`-CTA `mxf8f6f4` FP8 TC Chunk-64 WY Scan (`3` CTAs/head x `6` warps = `192` threads -> `1 CTA/SM` on `110`-SM RTX PRO 5000, ZERO 18-SM `2.0x` wave tail, `-25%` L2/DRAM traffic, `0-ULP` exact!).
-// Grid: `(96, 1)` (`3` CTAs/head x `6` warps = `48, 48, 32` dv cols/CTA = `128` exact!), Block: `192`.
-extern "C" __global__ void __launch_bounds__(192, 2) q4_pf_gdn_wy_scan_128cta_chunk64_fp8(
+extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_gdn_wy_prep_vconv_chunk64_fp8(
+    const float* __restrict__ qkv_norm,
+    const float* __restrict__ qkv_raw,
+    const uint16_t* __restrict__ conv_w,
+    const float* __restrict__ conv_state,
+    int32_t start_pos,
+    const float* __restrict__ a_raw,
+    const float* __restrict__ b_raw,
+    const uint16_t* __restrict__ a_log,
+    const uint16_t* __restrict__ dt_bias,
+    int32_t b_count,
+    uint32_t* __restrict__ wy_u_f16,
+    uint32_t* __restrict__ wy_w_f8,
+    uint32_t* __restrict__ wy_qd_f8,
+    uint32_t* __restrict__ wy_ket_f8,
+    uint32_t* __restrict__ wy_m_f8,
+    float* __restrict__ wy_gend_f32) {
+    q4_pf_gdn_wy_prep_vconv_chunk64_fp8_body<false>(
+        qkv_norm, qkv_raw, conv_w, conv_state, nullptr, nullptr, nullptr, start_pos,
+        a_raw, b_raw, a_log, dt_bias, b_count, wy_u_f16, wy_w_f8, wy_qd_f8, wy_ket_f8, wy_m_f8, wy_gend_f32);
+}
+
+// Issue #755: Ragged Multi-Slot (`C = 2..32`) Vectorized Scalar-Decay Chunk-64 WY Prep (FP8 TC, `Grid = (32, total_chunks)`).
+extern "C" __global__ void __launch_bounds__(128, 3) q4_ms_gdn_wy_ragged_prep_fp8(
+    const float* __restrict__ qkv_norm,
+    const float* __restrict__ qkv_raw,
+    const uint16_t* __restrict__ conv_w,
+    const uint64_t* __restrict__ conv_ptrs,
+    const int4* __restrict__ slot_meta,
+    const int4* __restrict__ chunk_meta,
+    const float* __restrict__ a_raw,
+    const float* __restrict__ b_raw,
+    const uint16_t* __restrict__ a_log,
+    const uint16_t* __restrict__ dt_bias,
+    int32_t flags,
+    uint32_t* __restrict__ wy_u_f16,
+    uint32_t* __restrict__ wy_w_f8,
+    uint32_t* __restrict__ wy_qd_f8,
+    uint32_t* __restrict__ wy_ket_f8,
+    uint32_t* __restrict__ wy_m_f8,
+    float* __restrict__ wy_gend_f32) {
+    q4_pf_gdn_wy_prep_vconv_chunk64_fp8_body<true>(
+        qkv_norm, qkv_raw, conv_w, nullptr, conv_ptrs, slot_meta, chunk_meta, 0,
+        a_raw, b_raw, a_log, dt_bias, flags, wy_u_f16, wy_w_f8, wy_qd_f8, wy_ket_f8, wy_m_f8, wy_gend_f32);
+}
+
+// P630-2b + #757 Lever 3 + #755 Ragged: `96`-CTA `mxf8f6f4` FP8 TC Chunk-64 WY Scan (`23.3 KiB <= 32 KiB`, `2 CTAs/SM`!).
+template <bool RAGGED>
+__device__ __forceinline__ void q4_pf_gdn_wy_scan_128cta_chunk64_fp8_body(
     const uint32_t* __restrict__ wy_u_f16,
     const uint32_t* __restrict__ wy_w_f8,
     const uint32_t* __restrict__ wy_qd_f8,
@@ -8481,7 +8698,11 @@ extern "C" __global__ void __launch_bounds__(192, 2) q4_pf_gdn_wy_scan_128cta_ch
     const float* __restrict__ wy_gend_f32,
     int32_t b_count,
     int32_t n_chunks,
-    float* __restrict__ ssm_state,
+    float* __restrict__ ssm_state_lin,
+    const uint64_t* __restrict__ ssm_ptrs,
+    const int4* __restrict__ slot_meta,
+    const int2* __restrict__ slot_chunks,
+    const int4* __restrict__ chunk_meta,
     float* __restrict__ o_raw_batch) {
     q4_pdl_wait();
     __shared__ alignas(16) union {
@@ -8490,7 +8711,7 @@ extern "C" __global__ void __launch_bounds__(192, 2) q4_pf_gdn_wy_scan_128cta_ch
     } smem_a[2];                                  // 16,384 B (ping-pong!)
     __shared__ alignas(16) union {
         uint32_t m64x64_f8[64][16];               //  4,096 B
-        uint32_t sb_f8[6][8][36];                 //  6,912 B (`23,296 B = 22.75 KiB` -> `2 CTAs/SM` on 5070 Ti, `1 CTA/SM` on PRO 5000!)
+        uint32_t sb_f8[6][8][36];                 //  6,912 B (`23,296 B = 22.75 KiB` -> `2 CTAs/SM`!)
     } smem_aux;
 
     const bool bf16_io = (b_count & 0x40000000) != 0;
@@ -8506,6 +8727,17 @@ extern "C" __global__ void __launch_bounds__(192, 2) q4_pf_gdn_wy_scan_128cta_ch
     const int dv_warp_base = (dv_s * 6 + warp_id) * 8;
     const bool active_w = (dv_warp_base < 128);
 
+    int c0_slot = 0;
+    int nc_slot = n_chunks;
+    float* ssm_state = ssm_state_lin;
+    if constexpr (RAGGED) {
+        const int s = static_cast<int>(blockIdx.y);
+        const int4 sm = slot_meta[s];
+        const int2 sc = slot_chunks[s];
+        c0_slot = sc.x;
+        nc_slot = sc.y;
+        ssm_state = reinterpret_cast<float*>(ssm_ptrs[sm.x]);
+    }
     float* S_vh = ssm_state + static_cast<size_t>(vh) * 16384u;
     float s_acc[8][4] = {};
     if (active_w) {
@@ -8565,8 +8797,9 @@ extern "C" __global__ void __launch_bounds__(192, 2) q4_pf_gdn_wy_scan_128cta_ch
 #endif
     };
 
-    if (n_chunks > 0) {
-        async_load_64x128_f8(0, wy_w_f8 + static_cast<size_t>(vh) * 2048u);
+    if (nc_slot > 0) {
+        const size_t first_slot64 = (static_cast<size_t>(c0_slot) * 32u + static_cast<size_t>(vh)) * 2048u;
+        async_load_64x128_f8(0, wy_w_f8 + first_slot64);
     }
 
     const int ldm_ac_c8 = lane >> 4;
@@ -8575,9 +8808,17 @@ extern "C" __global__ void __launch_bounds__(192, 2) q4_pf_gdn_wy_scan_128cta_ch
     const int ldm_bc_off = ldm_bc_c8 * 4;
     const int ldm_sb_r = lane & 7;
 
-    for (int chunk_idx = 0; chunk_idx < n_chunks; ++chunk_idx) {
-        const int t0 = (chunk_base + chunk_idx) * 64;
-        const int len = ((b_count - t0) < 64) ? (b_count - t0) : 64;
+    for (int ci = 0; ci < nc_slot; ++ci) {
+        const int chunk_idx = c0_slot + ci;
+        int t0, len;
+        if constexpr (RAGGED) {
+            const int4 cm = chunk_meta[chunk_idx];
+            t0 = cm.y;
+            len = cm.z;
+        } else {
+            t0 = (chunk_base + chunk_idx) * 64;
+            len = ((b_count - t0) < 64) ? (b_count - t0) : 64;
+        }
         const size_t slot64_f16 = (static_cast<size_t>(chunk_idx) * 32u + static_cast<size_t>(vh)) * 4096u;
         const size_t slot64_f8  = (static_cast<size_t>(chunk_idx) * 32u + static_cast<size_t>(vh)) * 2048u;
         const size_t slot32_f8  = (static_cast<size_t>(chunk_idx) * 32u + static_cast<size_t>(vh)) * 1024u;
@@ -8794,7 +9035,7 @@ extern "C" __global__ void __launch_bounds__(192, 2) q4_pf_gdn_wy_scan_128cta_ch
             }
         }
         __syncthreads();
-        if (chunk_idx + 1 < n_chunks) {
+        if (ci + 1 < nc_slot) {
             const size_t nxt_slot64 = (static_cast<size_t>(chunk_idx + 1) * 32u + static_cast<size_t>(vh)) * 2048u;
             async_load_64x128_f8(0, wy_w_f8 + nxt_slot64);
         }
@@ -8813,6 +9054,41 @@ extern "C" __global__ void __launch_bounds__(192, 2) q4_pf_gdn_wy_scan_128cta_ch
             S_vh[(c0 + 1) * 128 + r1] = s_acc[mr][3];
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(192, 2) q4_pf_gdn_wy_scan_128cta_chunk64_fp8(
+    const uint32_t* __restrict__ wy_u_f16,
+    const uint32_t* __restrict__ wy_w_f8,
+    const uint32_t* __restrict__ wy_qd_f8,
+    const uint32_t* __restrict__ wy_ket_f8,
+    const uint32_t* __restrict__ wy_m_f8,
+    const float* __restrict__ wy_gend_f32,
+    int32_t b_count,
+    int32_t n_chunks,
+    float* __restrict__ ssm_state,
+    float* __restrict__ o_raw_batch) {
+    q4_pf_gdn_wy_scan_128cta_chunk64_fp8_body<false>(
+        wy_u_f16, wy_w_f8, wy_qd_f8, wy_ket_f8, wy_m_f8, wy_gend_f32,
+        b_count, n_chunks, ssm_state, nullptr, nullptr, nullptr, nullptr, o_raw_batch);
+}
+
+// Issue #755: Ragged Multi-Slot (`C = 2..32`) Chunk-64 WY Recurrence (FP8 TC, `Grid = (96, C)`, `Block = 192`).
+extern "C" __global__ void __launch_bounds__(192, 2) q4_ms_gdn_wy_ragged_rec_fp8(
+    const uint32_t* __restrict__ wy_u_f16,
+    const uint32_t* __restrict__ wy_w_f8,
+    const uint32_t* __restrict__ wy_qd_f8,
+    const uint32_t* __restrict__ wy_ket_f8,
+    const uint32_t* __restrict__ wy_m_f8,
+    const float* __restrict__ wy_gend_f32,
+    int32_t flags,
+    const uint64_t* __restrict__ ssm_ptrs,
+    const int4* __restrict__ slot_meta,
+    const int2* __restrict__ slot_chunks,
+    const int4* __restrict__ chunk_meta,
+    float* __restrict__ o_raw_batch) {
+    q4_pf_gdn_wy_scan_128cta_chunk64_fp8_body<true>(
+        wy_u_f16, wy_w_f8, wy_qd_f8, wy_ket_f8, wy_m_f8, wy_gend_f32,
+        flags, 0, nullptr, ssm_ptrs, slot_meta, slot_chunks, chunk_meta, o_raw_batch);
 }
 
 // ----------------------------------------------------------------------------

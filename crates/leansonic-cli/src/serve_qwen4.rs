@@ -658,6 +658,7 @@ fn qwen4_scheduler(
         let mut folded_any_short = false;
         let mut folded_tokens = 0usize;
         if !force_long {
+            let mut folded_batch = Vec::new();
             while let Some(idx) = pending.iter().position(|p| {
                 should_fold_short_prompt(p.prompt.len(), p.cursor)
                     && can_fold_short_within_budget(
@@ -668,37 +669,78 @@ fn qwen4_scheduler(
             }) {
                 folded_any_short = true;
                 let p = pending.remove(idx);
-                let slice = &p.prompt[p.cursor..];
-                folded_tokens = folded_tokens.saturating_add(slice.len());
-                match gpu.prefill_slot_chunk(p.slot, slice, true) {
-                    Ok(tok) => {
-                        if let Ok(mut st) = yield_stats.lock() {
-                            st.chunks_executed += 1;
-                            st.unchunked_prefills += 1;
-                        }
-                        // Issue #672: Deliver the first SSE token to the client BEFORE synchronous
-                        // `save_prompt_end` D2H, and skip saving if the client disconnected or finished.
-                        let mut a = Q4Active {
-                            slot: p.slot,
-                            cur: tok,
-                            emitted: 0,
-                            max_new: p.max_new,
-                            in_thinking: p.starts_in_thinking,
-                            budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
-                            cancel: p.cancel,
-                            events: p.events,
-                            hist: p.prompt,
-                        };
-                        if emit_q4(&mut a) {
-                            cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
-                            active.push(a);
-                        } else {
-                            cache.release_completed(&gpu, p.slot, a.hist);
-                        }
+                folded_tokens =
+                    folded_tokens.saturating_add(p.prompt.len().saturating_sub(p.cursor));
+                folded_batch.push(p);
+            }
+            // Issue #755: When `>= 2` short prompts fold in the same round, run one ragged
+            // multi-slot prefill wave (`1x` weight read across all 40 layers + 1-launch WY GDN).
+            let batch_ok = if folded_batch.len() >= 2 {
+                let reqs: Vec<(usize, &[u32], bool)> = folded_batch
+                    .iter()
+                    .map(|p| (p.slot, &p.prompt[p.cursor..], true))
+                    .collect();
+                gpu.prefill_ragged_slots(&reqs).ok()
+            } else {
+                None
+            };
+            if let Some(toks) = batch_ok {
+                if let Ok(mut st) = yield_stats.lock() {
+                    st.chunks_executed += folded_batch.len() as u64;
+                    st.unchunked_prefills += folded_batch.len() as u64;
+                }
+                for (p, tok) in folded_batch.into_iter().zip(toks) {
+                    // Issue #672: Deliver the first SSE token to the client BEFORE synchronous
+                    // `save_prompt_end` D2H, and skip saving if the client disconnected or finished.
+                    let mut a = Q4Active {
+                        slot: p.slot,
+                        cur: tok,
+                        emitted: 0,
+                        max_new: p.max_new,
+                        in_thinking: p.starts_in_thinking,
+                        budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
+                        cancel: p.cancel,
+                        events: p.events,
+                        hist: p.prompt,
+                    };
+                    if emit_q4(&mut a) {
+                        cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
+                        active.push(a);
+                    } else {
+                        cache.release_completed(&gpu, p.slot, a.hist);
                     }
-                    Err(e) => {
-                        let _ = p.events.send(Q4Event::Error(e));
-                        cache.release_error(p.slot);
+                }
+            } else {
+                for p in folded_batch {
+                    let slice = &p.prompt[p.cursor..];
+                    match gpu.prefill_slot_chunk(p.slot, slice, true) {
+                        Ok(tok) => {
+                            if let Ok(mut st) = yield_stats.lock() {
+                                st.chunks_executed += 1;
+                                st.unchunked_prefills += 1;
+                            }
+                            let mut a = Q4Active {
+                                slot: p.slot,
+                                cur: tok,
+                                emitted: 0,
+                                max_new: p.max_new,
+                                in_thinking: p.starts_in_thinking,
+                                budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
+                                cancel: p.cancel,
+                                events: p.events,
+                                hist: p.prompt,
+                            };
+                            if emit_q4(&mut a) {
+                                cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
+                                active.push(a);
+                            } else {
+                                cache.release_completed(&gpu, p.slot, a.hist);
+                            }
+                        }
+                        Err(e) => {
+                            let _ = p.events.send(Q4Event::Error(e));
+                            cache.release_error(p.slot);
+                        }
                     }
                 }
             }
