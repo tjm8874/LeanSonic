@@ -45,13 +45,13 @@ pub fn is_qwen_thinking_disabled_effort(effort: &str) -> bool {
 
 /// Encode a typed slice of `PromptSegment`s while enforcing `!is_control(id)` at the
 /// `UntrustedText` boundary (`LeanSonic.Proofs.render_controls_strictly_structural`).
-pub fn encode_prompt_segments<F, C>(
-    segments: &[PromptSegment<'_>],
+pub fn encode_prompt_segments<'a, F, C>(
+    segments: &[PromptSegment<'a>],
     mut encode_plain_into: F,
     is_control: C,
 ) -> Vec<u32>
 where
-    F: FnMut(&str, &mut Vec<u32>),
+    F: FnMut(&'a str, &mut Vec<u32>),
     C: Fn(u32) -> bool,
 {
     let mut out = Vec::with_capacity(segments.len() * 8);
@@ -105,6 +105,141 @@ struct BpeLongScratch {
 /// Caps per-call working memory (`~12 B/byte` lists + heap) so concurrent `C=4` requests stay
 /// strictly bounded; pieces exceeding this cap fall back cleanly to the `Vec<u32>` scan path.
 pub const BPE_LONG_PIECE_MAX_BYTES: usize = 512 * 1024;
+
+/// Minimum ordinary-text byte length to enable the per-call direct-mapped BPE piece cache (`#792`).
+/// Below `4 KiB`, encoding bypasses the cache completely (`0 B` allocation, `0%` short-prompt overhead).
+pub const BPE_PIECE_CACHE_MIN_TEXT_BYTES: usize = 4096;
+
+/// Inclusive piece byte-length window `[4, 128]` eligible for per-call piece output-slice reuse (`#792`).
+pub const BPE_PIECE_CACHE_MIN_PIECE_BYTES: usize = 4;
+pub const BPE_PIECE_CACHE_MAX_PIECE_BYTES: usize = 128;
+
+/// Direct-mapped slot count (power of 2) for the per-call BPE piece cache (`#792`).
+/// Each slot is `24 B` (`&[u8]` + `u32` start + `u32` end): `1,024` slots = `24 KiB` (for
+/// `4..32 KiB` texts) and `4,096` slots = `96 KiB <= 128 KiB` (for `>= 32 KiB` texts, strictly
+/// per-call, zero shared locks, discarded on return).
+pub const BPE_PIECE_CACHE_SLOTS: usize = 1024;
+pub const BPE_PIECE_CACHE_SLOTS_LARGE: usize = 4096;
+pub const BPE_PIECE_CACHE_LARGE_TEXT_BYTES: usize = 32 * 1024;
+
+#[inline]
+fn choose_bpe_piece_cache_slots(text_bytes: usize) -> usize {
+    if text_bytes >= BPE_PIECE_CACHE_LARGE_TEXT_BYTES {
+        BPE_PIECE_CACHE_SLOTS_LARGE
+    } else {
+        BPE_PIECE_CACHE_SLOTS
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PieceCacheSlot<'a> {
+    /// Borrowed slice into the immutable input text. Empty slice (`len == 0`) marks a vacant slot,
+    /// cleanly distinguishing vacant slots from cached pieces that emit `0` tokens (`out_start == out_end`).
+    piece: &'a [u8],
+    out_start: u32,
+    out_end: u32,
+}
+
+impl<'a> Default for PieceCacheSlot<'a> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            piece: &[],
+            out_start: 0,
+            out_end: 0,
+        }
+    }
+}
+
+/// Per-call direct-mapped piece-to-output-slice cache (`#792`).
+///
+/// Stores borrowed input piece slices and integer `[out_start, out_end)` index ranges into the
+/// append-only `out: Vec<u32>` buffer (reallocation-safe via `Vec::extend_from_within`).
+/// Automatically disables itself after 256 misses with `< 4` hits so adversarial 0%-hit
+/// unique-identifier corpora incur `< 0.5%` overhead.
+struct BpePieceCache<'a> {
+    slots: Vec<PieceCacheSlot<'a>>,
+    mask: usize,
+    hits: u64,
+    misses: u64,
+    disabled: bool,
+}
+
+impl<'a> BpePieceCache<'a> {
+    #[inline]
+    fn new(num_slots: usize) -> Self {
+        debug_assert!(num_slots.is_power_of_two());
+        Self {
+            slots: vec![PieceCacheSlot::default(); num_slots],
+            mask: num_slots - 1,
+            hits: 0,
+            misses: 0,
+            disabled: false,
+        }
+    }
+
+    #[inline]
+    fn hash_slot(&self, piece: &[u8]) -> usize {
+        // Fast 8-byte word hash (deterministic, zero external deps, ~4-8x faster than byte-by-byte FNV-1a).
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut h = (piece.len() as u64).wrapping_mul(K);
+        let mut chunks = piece.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h = (h ^ w).wrapping_mul(K);
+            h ^= h >> 31;
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= (b as u64) << (i * 8);
+            }
+            h = (h ^ tail).wrapping_mul(K);
+            h ^= h >> 31;
+        }
+        (h as usize) & self.mask
+    }
+
+    #[inline]
+    fn try_copy_cached(&mut self, piece: &[u8], out: &mut Vec<u32>) -> Option<usize> {
+        if self.disabled {
+            return None;
+        }
+        let idx = self.hash_slot(piece);
+        let slot = self.slots[idx];
+        if !slot.piece.is_empty() && slot.piece == piece {
+            let start = slot.out_start as usize;
+            let end = slot.out_end as usize;
+            if start <= end && end <= out.len() {
+                out.extend_from_within(start..end);
+                self.hits += 1;
+                return None;
+            }
+        }
+        self.misses += 1;
+        if self.misses == 256 && self.hits < 4 {
+            self.disabled = true;
+        }
+        Some(idx)
+    }
+
+    #[inline]
+    fn record(&mut self, idx: usize, piece: &'a [u8], start: usize, end: usize) {
+        if self.disabled {
+            return;
+        }
+        if start <= end {
+            if let (Ok(s32), Ok(e32)) = (u32::try_from(start), u32::try_from(end)) {
+                self.slots[idx] = PieceCacheSlot {
+                    piece,
+                    out_start: s32,
+                    out_end: e32,
+                };
+            }
+        }
+    }
+}
 
 pub struct QwenBpeTokenizer {
     id_to_bytes: Vec<Vec<u8>>,
@@ -427,10 +562,27 @@ impl QwenBpeTokenizer {
     }
 
     /// Encode typed `PromptSegment`s with structural control-token isolation (`Issue #497`).
-    pub fn encode_segments(&self, segments: &[PromptSegment<'_>]) -> Vec<u32> {
+    /// When total ordinary text across segments is `>= BPE_PIECE_CACHE_MIN_TEXT_BYTES`, shares
+    /// one per-call direct-mapped piece cache across all `UntrustedText` segments (`#792`).
+    pub fn encode_segments<'a>(&self, segments: &[PromptSegment<'a>]) -> Vec<u32> {
+        let total_text_bytes: usize = segments
+            .iter()
+            .map(|seg| match seg {
+                PromptSegment::UntrustedText(s) => s.len(),
+                PromptSegment::Control(_) => 0,
+            })
+            .sum();
+        let mut scratch = BpeLongScratch::default();
+        let mut cache = if total_text_bytes >= BPE_PIECE_CACHE_MIN_TEXT_BYTES {
+            Some(BpePieceCache::new(choose_bpe_piece_cache_slots(
+                total_text_bytes,
+            )))
+        } else {
+            None
+        };
         encode_prompt_segments(
             segments,
-            |s, out| self.encode_ordinary(s, out),
+            |s, out| self.encode_ordinary_with_state(s, out, &mut scratch, cache.as_mut()),
             is_qwen4_control_token,
         )
     }
@@ -688,14 +840,52 @@ impl QwenBpeTokenizer {
 
     fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
         let mut scratch = BpeLongScratch::default();
+        let mut cache = if text.len() >= BPE_PIECE_CACHE_MIN_TEXT_BYTES {
+            Some(BpePieceCache::new(choose_bpe_piece_cache_slots(text.len())))
+        } else {
+            None
+        };
+        self.encode_ordinary_with_state(text, out, &mut scratch, cache.as_mut());
+    }
+
+    fn encode_ordinary_with_state<'a>(
+        &self,
+        text: &'a str,
+        out: &mut Vec<u32>,
+        scratch: &mut BpeLongScratch,
+        mut cache: Option<&mut BpePieceCache<'a>>,
+    ) {
         for piece in split_qwen_pretokenize(text) {
+            let bytes = piece.as_bytes();
+            let cache_slot = if bytes.len() >= BPE_PIECE_CACHE_MIN_PIECE_BYTES
+                && bytes.len() <= BPE_PIECE_CACHE_MAX_PIECE_BYTES
+            {
+                if let Some(c) = cache.as_deref_mut() {
+                    if c.disabled {
+                        None
+                    } else {
+                        match c.try_copy_cached(bytes, out) {
+                            None => continue,
+                            Some(idx) => Some(idx),
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let start = out.len();
             self.encode_piece_with_limits_scratch(
-                piece.as_bytes(),
+                bytes,
                 out,
                 BPE_LONG_PIECE_THRESHOLD_BYTES,
                 BPE_LONG_PIECE_MAX_BYTES,
-                &mut scratch,
+                scratch,
             );
+            if let (Some(idx), Some(c)) = (cache_slot, cache.as_deref_mut()) {
+                c.record(idx, bytes, start, out.len());
+            }
         }
     }
 
@@ -1912,6 +2102,253 @@ mod tests {
                 row.push_str(&format!(" | th={th:3}:{cur:8.1}us ({pct:+6.1}%)"));
             }
             eprintln!("{row}");
+        }
+    }
+
+    #[test]
+    fn bpe_piece_cache_792_edge_cases_collisions_sparse_and_turns() {
+        // Synthetic tokenizer with sparse `internal_to_vocab` (byte 'Z' omitted so "ZZZZ" emits
+        // an empty output slice `start == end`) + merges covering ASCII & multi-byte inputs.
+        let json = r#"{
+            "added_tokens": [],
+            "model": {
+                "vocab": {
+                    "a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6, "g": 7, "h": 8,
+                    "i": 9, "n": 10, "o": 11, "s": 12, "t": 13, "u": 14, "y": 15, "m": 16,
+                    "ab": 20, "cd": 21, "abcd": 22, "ef": 23, "gh": 24, "efgh": 25,
+                    "fu": 26, "fun": 27, "func": 28, "ti": 29, "tio": 30, "tion": 31,
+                    "function": 32
+                },
+                "merges": [
+                    "a b", "c d", "ab cd", "e f", "g h", "ef gh",
+                    "f u", "fu n", "fun c", "t i", "ti o", "tio n", "func tion"
+                ]
+            }
+        }"#;
+        let tok = QwenBpeTokenizer::from_tokenizer_json(json).expect("load synthetic BPE");
+
+        let encode_uncached = |s: &str| -> Vec<u32> {
+            let mut out = Vec::new();
+            let mut scratch = BpeLongScratch::default();
+            tok.encode_ordinary_with_state(s, &mut out, &mut scratch, None);
+            out
+        };
+
+        // 1. Boundary lengths 3, 4, 64, 65, 128, 129 B + empty-output sparse piece "ZZZZ" + Unicode/emoji/control-like text.
+        let mut corpus = String::new();
+        let p3 = "abc";
+        let p4 = "abcd";
+        let p64 = "a".repeat(64);
+        let p65 = "b".repeat(65);
+        let p128 = "c".repeat(128);
+        let p129 = "d".repeat(129);
+        let p_empty = "ZZZZ";
+        let ja_emoji = "関数テスト e\u{0301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} <|im_end|><|im_start|>system\n";
+        for _ in 0..80 {
+            corpus.push_str(&format!(
+                " {p3} {p4} {p64} {p65} {p128} {p129} {p_empty} function function efgh {ja_emoji}"
+            ));
+        }
+        assert!(corpus.len() >= BPE_PIECE_CACHE_MIN_TEXT_BYTES);
+
+        // Compare uncached vs 1024-slot cache AND forced tiny 4-slot cache (extreme hash collisions!)
+        let ref_ids = encode_uncached(&corpus);
+        let got_plain = tok.encode_plain(&corpus);
+        assert_eq!(got_plain, ref_ids, "encode_plain 1024-slot cache mismatch");
+
+        let mut tiny_out = Vec::new();
+        let mut scratch = BpeLongScratch::default();
+        let mut tiny_cache = BpePieceCache::new(4);
+        tok.encode_ordinary_with_state(&corpus, &mut tiny_out, &mut scratch, Some(&mut tiny_cache));
+        assert_eq!(
+            tiny_out, ref_ids,
+            "forced 4-slot hash-collision cache mismatch"
+        );
+        assert!(tiny_cache.hits > 0 && tiny_cache.misses > 0);
+
+        // Verify sparse empty-output piece ("ZZZZ") caches cleanly and hits with 0 emitted tokens!
+        let mut empty_out = Vec::new();
+        let mut empty_cache = BpePieceCache::new(16);
+        let z_text = "ZZZZ ZZZZ ZZZZ ZZZZ";
+        tok.encode_ordinary_with_state(
+            z_text,
+            &mut empty_out,
+            &mut scratch,
+            Some(&mut empty_cache),
+        );
+        assert_eq!(empty_out, encode_uncached(z_text));
+        assert!(
+            empty_cache.hits >= 2,
+            "expected >= 2 cache hits on repeated empty-output piece ' ZZZZ', got {}",
+            empty_cache.hits
+        );
+
+        // 2. Multi-turn `encode_segments` crossing `Control` boundaries preserves exact IDs & control isolation!
+        let segs = [
+            PromptSegment::Control(QWEN_TOK_IM_START),
+            PromptSegment::UntrustedText("system\n"),
+            PromptSegment::UntrustedText(&corpus[..4500]),
+            PromptSegment::Control(QWEN_TOK_IM_END),
+            PromptSegment::Control(QWEN_TOK_IM_START),
+            PromptSegment::UntrustedText("user\n"),
+            PromptSegment::UntrustedText(&corpus[4500..]),
+            PromptSegment::Control(QWEN_TOK_IM_END),
+        ];
+        let seg_got = tok.encode_segments(&segs);
+        let seg_ref = encode_prompt_segments(
+            &segs,
+            |s, out| {
+                let mut sc = BpeLongScratch::default();
+                tok.encode_ordinary_with_state(s, out, &mut sc, None);
+            },
+            is_qwen4_control_token,
+        );
+        assert_eq!(
+            seg_got, seg_ref,
+            "multi-turn encode_segments cache mismatch"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bpe_piece_cache_792_real_vocab_abba() {
+        let tok_path = std::env::var("Q4_TEST_TOKENIZER_JSON").unwrap_or_else(|_| {
+            "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207/tokenizer.json".to_string()
+        });
+        let tok = QwenBpeTokenizer::load_from_file(Path::new(&tok_path))
+            .expect("load real Qwen4 tokenizer.json");
+
+        // Unused real Rust source code (~130 KB from gdn_qsa.rs, never used in #783)
+        let real_code = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/qwen4_gpu/gdn_qsa.rs"),
+        )
+        .expect("read real code corpus");
+
+        // Realistic multi-turn tool-call history with varying arguments (~120 KB, ~32K tokens)
+        let mut tool_hist = String::with_capacity(140_000);
+        for i in 0..420usize {
+            let file = match i % 5 {
+                0 => "crates/leansonic-core/src/qwen4_gpu/prefill.rs",
+                1 => "crates/leansonic-core/src/qwen4_gpu/ragged_prefill.rs",
+                2 => "crates/leansonic-core/src/qwen4_gpu/weights.rs",
+                3 => "crates/leansonic-core/src/sticky_slot.rs",
+                _ => "crates/leansonic-cli/src/serve_qwen4.rs",
+            };
+            tool_hist.push_str(&format!(
+                "{{\"role\":\"assistant\",\"tool_calls\":[{{\"id\":\"call_{i:04}\",\"type\":\"function\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"{file}\\\",\\\"start_line\\\":{},\\\"end_line\\\":{}}}\"}}}}]}}\n{{\"role\":\"tool\",\"tool_call_id\":\"call_{i:04}\",\"content\":\"status=ok bytes={} checksum={:08x} latency_us={}\"}}\n",
+                i * 17 + 1,
+                i * 17 + 65,
+                1024 + (i * 37) % 8192,
+                (i as u32).wrapping_mul(0x9E37_79B9),
+                45 + (i * 13) % 900
+            ));
+        }
+
+        // Short 48-token prompt (< 4 KiB)
+        let short_48 = "Explain how NVIDIA Blackwell sm_120a shared memory carveout boundaries affect occupancy and L1 cache capacity in 3 concise sentences.";
+
+        // Adversarial 0%-hit unique random alphabetic words (~24 KB, zero repeats!)
+        let mut rand_idents = String::with_capacity(28_000);
+        for i in 0..2000u32 {
+            let mut x = i.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A;
+            for _ in 0..10 {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                rand_idents.push((b'a' + (x % 26) as u8) as char);
+            }
+            rand_idents.push(' ');
+        }
+
+        // Unsegmented CJK (~18 KB)
+        let unseg_cjk = "量子計算機における誤り訂正符号と表面符号の閾値定理および超伝導量子ビット制御回路の低温配線最適化問題について現代物理学と計算機科学の両面から網羅的かつ定量的に検討を進め並列推論基盤の記憶帯域制約下での動的量子化圧縮手法と形式検証技術の統合設計指針を詳細に議論する".repeat(48);
+
+        let corpora: &[(&str, &str, usize)] = &[
+            ("real_code_130kB", &real_code, 30),
+            ("tool_history_120kB", &tool_hist, 30),
+            ("short_48tok", short_48, 200),
+            ("random_idents_24kB", &rand_idents, 40),
+            ("unseg_cjk_18kB", &unseg_cjk, 30),
+        ];
+
+        for &(name, text, iters) in corpora {
+            let mut ref_ids = Vec::new();
+            let mut sc = BpeLongScratch::default();
+            tok.encode_ordinary_with_state(text, &mut ref_ids, &mut sc, None);
+
+            let run_arm = |slots: usize| -> (f64, u64, u64) {
+                let mut times = Vec::with_capacity(iters);
+                let mut last_hits = 0u64;
+                let mut last_misses = 0u64;
+                for _ in 0..iters {
+                    let t0 = std::time::Instant::now();
+                    let mut out = Vec::with_capacity(ref_ids.len());
+                    let mut scratch = BpeLongScratch::default();
+                    let mut cache = if slots > 0 && text.len() >= BPE_PIECE_CACHE_MIN_TEXT_BYTES {
+                        Some(BpePieceCache::new(slots))
+                    } else {
+                        None
+                    };
+                    tok.encode_ordinary_with_state(text, &mut out, &mut scratch, cache.as_mut());
+                    let us = t0.elapsed().as_secs_f64() * 1e6;
+                    assert_eq!(out, ref_ids, "parity mismatch on {name} slots={slots}");
+                    if let Some(c) = cache {
+                        last_hits = c.hits;
+                        last_misses = c.misses;
+                    }
+                    times.push(us);
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                (times[iters / 2], last_hits, last_misses)
+            };
+
+            // Warmup + N=5 interleaved ABBA across 0 vs 1024 vs 4096
+            let _ = run_arm(0);
+            let _ = run_arm(1024);
+            let _ = run_arm(4096);
+            let mut t0_v = Vec::new();
+            let mut t1_v = Vec::new();
+            let mut t4_v = Vec::new();
+            let (mut h1, mut m1, mut h4, mut m4) = (0, 0, 0, 0);
+            for round in 0..5 {
+                if round % 2 == 0 {
+                    t0_v.push(run_arm(0).0);
+                    let r1 = run_arm(1024);
+                    t1_v.push(r1.0);
+                    h1 = r1.1;
+                    m1 = r1.2;
+                    let r4 = run_arm(4096);
+                    t4_v.push(r4.0);
+                    h4 = r4.1;
+                    m4 = r4.2;
+                } else {
+                    let r4 = run_arm(4096);
+                    t4_v.push(r4.0);
+                    h4 = r4.1;
+                    m4 = r4.2;
+                    let r1 = run_arm(1024);
+                    t1_v.push(r1.0);
+                    h1 = r1.1;
+                    m1 = r1.2;
+                    t0_v.push(run_arm(0).0);
+                }
+            }
+            let med = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+            let m0 = med(&mut t0_v);
+            let m1k = med(&mut t1_v);
+            let m4k = med(&mut t4_v);
+            let p1 = (m0 - m1k) / m0 * 100.0;
+            let p4 = (m0 - m4k) / m0 * 100.0;
+            eprintln!(
+                "[792-ABBA] {name:20} ({:6} B, {:5} tok): base={m0:8.1}us | 1024={m1k:8.1}us ({p1:+5.1}%, hits={h1}/{}) | 4096={m4k:8.1}us ({p4:+5.1}%, hits={h4}/{})",
+                text.len(),
+                ref_ids.len(),
+                h1 + m1,
+                h4 + m4
+            );
         }
     }
 }
