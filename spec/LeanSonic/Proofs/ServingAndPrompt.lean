@@ -1366,4 +1366,82 @@ theorem yielded_pass_acyclic_progress
         refine ⟨by omega, fun hEq => by omega, ?_⟩
         omega
 
+-- =============================================================================
+-- Issue #787: Interior Checkpoint Alignment & Bounded Store Invariant
+-- =============================================================================
+
+/-- Alignment stride for interior edit-boundary checkpoints (`Issue #787`):
+    aligns to `chunkRows` whenever `divPos ≥ chunkRows ∧ chunkRows ≥ 512`, otherwise
+    falls back to the `512`-token `GdnPromptEndStore` bucket stride. -/
+def interiorCheckpointAlign (divPos chunkRows : Nat) : Nat :=
+  if divPos ≥ chunkRows ∧ chunkRows ≥ 512 then chunkRows else 512
+
+/-- Recommended interior checkpoint position `floor_aligned(divPos, align)` (`Issue #787`).
+    Returns `none` whenever `divPos < 512` (too short to amortize checkpoint D2H). -/
+def interiorCheckpointPos (divPos chunkRows : Nat) : Option Nat :=
+  if divPos < 512 then none
+  else
+    let align := interiorCheckpointAlign divPos chunkRows
+    some ((divPos / align) * align)
+
+/-- Post-insert entry count for a bounded LRU ring/store of capacity `maxEntries ≥ 1`. -/
+def boundedInsertCount (curEntries maxEntries : Nat) : Nat :=
+  if curEntries ≥ maxEntries then maxEntries else curEntries + 1
+
+/-- **Theorem (`interior_checkpoint_aligned_and_bounded_787`, Issue #787)**:
+    1. **Alignment & Bounds**: whenever `interiorCheckpointPos divPos chunkRows = some alignedPos`,
+       `512 ≤ alignedPos`, `alignedPos ≤ divPos`, and `alignedPos % align = 0`.
+    2. **Canonical Edit Example**: `interiorCheckpointPos 4808 4096 = some 4096` and
+       `interiorCheckpointPos 511 4096 = none`.
+    3. **Bounded Store Capacity**: inserting into `EditBoundaryTracker` (`maxEntries = 64`) or
+       `GdnPromptEndStore` (`maxEntries ≥ 1`) with LRU eviction preserves `entries' ≤ maxEntries`. -/
+theorem interior_checkpoint_aligned_and_bounded_787
+    (divPos chunkRows alignedPos curEntries maxEntries : Nat)
+    (_hCap : curEntries ≤ maxEntries) (hMaxPos : 0 < maxEntries) :
+    0 < interiorCheckpointAlign divPos chunkRows ∧
+    (interiorCheckpointPos divPos chunkRows = some alignedPos →
+      512 ≤ alignedPos ∧
+      alignedPos ≤ divPos ∧
+      alignedPos % interiorCheckpointAlign divPos chunkRows = 0) ∧
+    interiorCheckpointPos 4808 4096 = some 4096 ∧
+    interiorCheckpointPos 511 4096 = none ∧
+    0 < boundedInsertCount curEntries maxEntries ∧
+    boundedInsertCount curEntries maxEntries ≤ maxEntries := by
+  have hAlignGe : 512 ≤ interiorCheckpointAlign divPos chunkRows := by
+    unfold interiorCheckpointAlign
+    split <;> omega
+  have hAlignPos : 0 < interiorCheckpointAlign divPos chunkRows := by omega
+  refine ⟨hAlignPos, ?_, by decide, by decide, ?_, ?_⟩
+  · intro hSome
+    unfold interiorCheckpointPos at hSome
+    split at hSome
+    · cases hSome
+    · rename_i hGe
+      injection hSome with hEq
+      subst hEq
+      have hAlignLe : interiorCheckpointAlign divPos chunkRows ≤ divPos := by
+        unfold interiorCheckpointAlign
+        split <;> omega
+      have hDivPos : 1 ≤ divPos / interiorCheckpointAlign divPos chunkRows :=
+        Nat.div_pos hAlignLe hAlignPos
+      have hMulGe :
+          interiorCheckpointAlign divPos chunkRows ≤
+            divPos / interiorCheckpointAlign divPos chunkRows *
+              interiorCheckpointAlign divPos chunkRows := by
+        calc interiorCheckpointAlign divPos chunkRows
+            = 1 * interiorCheckpointAlign divPos chunkRows := (Nat.one_mul _).symm
+          _ ≤ divPos / interiorCheckpointAlign divPos chunkRows *
+                interiorCheckpointAlign divPos chunkRows :=
+              Nat.mul_le_mul_right _ hDivPos
+      have hMulLe :
+          divPos / interiorCheckpointAlign divPos chunkRows *
+            interiorCheckpointAlign divPos chunkRows ≤ divPos := by
+        rw [Nat.mul_comm]
+        exact Nat.mul_div_le divPos (interiorCheckpointAlign divPos chunkRows)
+      refine ⟨by omega, hMulLe, Nat.mul_mod_left _ _⟩
+  · unfold boundedInsertCount
+    split <;> omega
+  · unfold boundedInsertCount
+    split <;> omega
+
 end LeanSonic.Proofs

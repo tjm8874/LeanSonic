@@ -615,6 +615,39 @@ impl StickySlotTable {
         a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
     }
 
+    /// Issue #787: Observes whether `prompt` diverges from any `IdleCached` slot at an interior
+    /// offset (`512 <= div_pos < held.len()`), and updates `tracker`.
+    /// Returns `None` immediately (zero state mutation) when any `IdleCached` slot is a strict
+    /// append-only prefix of `prompt`, or when no interior divergence meets `EDIT_MIN_DIV_POS`.
+    pub fn observe_interior_edit(
+        &self,
+        prompt: &[u32],
+        tracker: &mut EditBoundaryTracker,
+        align_rows: usize,
+    ) -> Option<usize> {
+        if prompt.len() <= EDIT_MIN_DIV_POS {
+            return None;
+        }
+        let mut best_div: usize = 0;
+        for st in &self.slots {
+            if let StickySlotState::IdleCached { tokens, .. } = st {
+                let lcp = Self::common_prefix_len(tokens, prompt);
+                if lcp == tokens.len() && lcp < prompt.len() {
+                    // Append-only workload: never place speculative interior checkpoints.
+                    return None;
+                }
+                if lcp >= EDIT_MIN_DIV_POS && lcp < tokens.len() && lcp < prompt.len() {
+                    best_div = best_div.max(lcp);
+                }
+            }
+        }
+        if best_div >= EDIT_MIN_DIV_POS {
+            tracker.observe_divergence(prompt, best_div, align_rows)
+        } else {
+            None
+        }
+    }
+
     /// Releases `slot_id` into `IdleCached` retaining its exact committed token history.
     pub fn release_cached(&mut self, slot_id: usize, committed_tokens: Vec<u32>) {
         debug_assert!(slot_id < self.slots.len());
@@ -1841,6 +1874,165 @@ pub struct GdnPromptEndStore {
     pub purges: u64,
 }
 
+/// Minimum interior divergence offset (`512` tokens) worth placing an interior checkpoint (`#787`).
+pub const EDIT_MIN_DIV_POS: usize = 512;
+
+/// Default chunk alignment for interior checkpoints (`4,096` tokens, `#787`).
+pub const EDIT_DEFAULT_CHUNK_ALIGN: usize = 4096;
+
+/// Maximum bounded entries retained by [`EditBoundaryTracker`] (`64`, `#787`).
+pub const EDIT_TRACKER_MAX_ENTRIES: usize = 64;
+
+/// Computes the aligned interior checkpoint position `floor_aligned(div_pos, align)` (`Issue #787`,
+/// formally proved in `ServingAndPrompt.lean::interior_checkpoint_aligned_and_bounded_787`).
+///
+/// Aligns to `chunk_rows` whenever `div_pos >= chunk_rows && chunk_rows >= 512`, otherwise falls
+/// back to the `512`-token `GdnPromptEndStore` bucket stride. Returns `None` for `div_pos < 512`.
+#[inline]
+pub const fn interior_checkpoint_pos(div_pos: usize, chunk_rows: usize) -> Option<usize> {
+    if div_pos < EDIT_MIN_DIV_POS {
+        return None;
+    }
+    let align = if div_pos >= chunk_rows && chunk_rows >= EDIT_MIN_DIV_POS {
+        chunk_rows
+    } else {
+        EDIT_MIN_DIV_POS
+    };
+    Some((div_pos / align) * align)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EditBoundaryEntry {
+    prefix_root_hash: u64,
+    last_div_pos: usize,
+    target_ckpt: usize,
+    hits: u32,
+    last_used: u64,
+}
+
+/// Bounded (`<= 64` entries) recurring interior-edit boundary tracker (`Issue #787`, clean-room
+/// distillation of `ashhart/TensorFold#7636`).
+///
+/// Tracks `(prefix_root_hash, div_pos, hits)` across requests sharing the first `512` tokens.
+/// When an interior divergence (`512 <= div_pos < prev.len()`) recurs (`hits >= 2` within
+/// `|div_pos - prev_div| <= align_rows`), recommends placing a `GdnPromptEndStore` checkpoint at
+/// `floor_aligned(div_pos, align_rows)` during prefill so subsequent edits resume at `0-ULP`
+/// without cold recomputation from token `0`. Append-only workloads never fire (`0%` overhead).
+#[derive(Debug, Clone)]
+pub struct EditBoundaryTracker {
+    max_entries: usize,
+    entries: Vec<EditBoundaryEntry>,
+    tick: u64,
+}
+
+impl Default for EditBoundaryTracker {
+    fn default() -> Self {
+        Self::new(EDIT_TRACKER_MAX_ENTRIES)
+    }
+}
+
+impl EditBoundaryTracker {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: Vec::new(),
+            tick: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Observes an interior divergence at `div_pos` (`512 <= div_pos < prompt.len()`) and returns
+    /// `Some(aligned_pos)` once recurring edits (`hits >= 2` within `align_rows`) are confirmed.
+    pub fn observe_divergence(
+        &mut self,
+        prompt: &[u32],
+        div_pos: usize,
+        align_rows: usize,
+    ) -> Option<usize> {
+        if prompt.len() <= EDIT_MIN_DIV_POS || div_pos < EDIT_MIN_DIV_POS || div_pos >= prompt.len()
+        {
+            return None;
+        }
+        let cand_ckpt = interior_checkpoint_pos(div_pos, align_rows)?;
+        let root_hash = prefix_token_hash(&prompt[..EDIT_MIN_DIV_POS]);
+        let window = align_rows.max(EDIT_MIN_DIV_POS);
+        self.tick = self.tick.saturating_add(1);
+
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.prefix_root_hash == root_hash)
+        {
+            e.last_used = self.tick;
+            if e.last_div_pos.abs_diff(div_pos) <= window {
+                e.hits = e.hits.saturating_add(1);
+                e.last_div_pos = div_pos;
+                e.target_ckpt = e.target_ckpt.min(cand_ckpt);
+                return if e.hits >= 2 {
+                    Some(e.target_ckpt)
+                } else {
+                    None
+                };
+            }
+            e.last_div_pos = div_pos;
+            e.target_ckpt = cand_ckpt;
+            e.hits = 1;
+            return None;
+        }
+
+        if self.entries.len() >= self.max_entries {
+            if let Some((ev_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                self.entries.swap_remove(ev_idx);
+            }
+        }
+        self.entries.push(EditBoundaryEntry {
+            prefix_root_hash: root_hash,
+            last_div_pos: div_pos,
+            target_ckpt: cand_ckpt,
+            hits: 1,
+            last_used: self.tick,
+        });
+        None
+    }
+
+    /// Queries an already-confirmed (`hits >= 2`) interior checkpoint recommendation for `prompt`
+    /// that strictly advances past `reuse_len` (`reuse_len < ckpt_pos < prompt.len()`).
+    pub fn recommended_ckpt(&self, prompt: &[u32], reuse_len: usize) -> Option<usize> {
+        if prompt.len() <= EDIT_MIN_DIV_POS {
+            return None;
+        }
+        let root_hash = prefix_token_hash(&prompt[..EDIT_MIN_DIV_POS]);
+        let e = self
+            .entries
+            .iter()
+            .find(|e| e.prefix_root_hash == root_hash && e.hits >= 2)?;
+        if e.target_ckpt > reuse_len && e.target_ckpt < prompt.len() {
+            Some(e.target_ckpt)
+        } else {
+            None
+        }
+    }
+}
+
 /// Restored `(ssm_f32, conv_f32)` pair returned by `GdnPromptEndStore::restore`.
 pub type GdnRestoredState = (Vec<f32>, Vec<f32>);
 
@@ -2923,5 +3115,155 @@ mod statetier_nvfp4_tests {
         assert_eq!(pool.evictions, 0);
         assert_eq!(pool.restores, 3);
         assert!(pool.used_bytes() <= budget);
+    }
+
+    #[test]
+    fn edit_boundary_tracker_learns_recurring_interior_edit_and_stays_silent_on_append_787() {
+        use super::{
+            interior_checkpoint_pos, prefix_token_hash, EditBoundaryTracker, GdnPromptEndStore,
+            GdnRestQuantMode, StickySlotTable, EDIT_DEFAULT_CHUNK_ALIGN, EDIT_TRACKER_MAX_ENTRIES,
+        };
+        assert_eq!(interior_checkpoint_pos(4808, 4096), Some(4096));
+        assert_eq!(interior_checkpoint_pos(2500, 4096), Some(2048));
+        assert_eq!(interior_checkpoint_pos(511, 4096), None);
+
+        let mut slots = StickySlotTable::new(2);
+        let mut store = GdnPromptEndStore::new(8);
+        let mut tracker = EditBoundaryTracker::default();
+
+        let make_prompt = |tag: u32| -> Vec<u32> {
+            let mut v: Vec<u32> = (1u32..=12_336u32).collect();
+            for x in &mut v[4808..4840] {
+                *x = x.wrapping_add(tag * 100_000);
+            }
+            v
+        };
+        let p0 = make_prompt(0);
+        let p1 = make_prompt(1);
+        let p2 = make_prompt(2);
+        let p3 = make_prompt(3);
+
+        // Turn 1 (P0): cold prefill, only prompt-end checkpoint at 12,336 saved.
+        let s0 = slots.acquire(&p0).unwrap().slot_id;
+        store.save_for_slot(
+            s0,
+            p0.len() / 512,
+            prefix_token_hash(&p0),
+            p0.len(),
+            GdnRestQuantMode::ExactFp32,
+            vec![0u8; 16],
+            vec![0.0; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        slots.release_cached(s0, p0.clone());
+
+        // Append-only check: extending P0 must NEVER trigger EditBoundaryTracker (0% overhead).
+        let mut p0_append = p0.clone();
+        p0_append.extend_from_slice(&[777_001, 777_002, 777_003]);
+        assert_eq!(
+            slots.observe_interior_edit(&p0_append, &mut tracker, EDIT_DEFAULT_CHUNK_ALIGN),
+            None
+        );
+        assert!(tracker.is_empty());
+
+        // Turn 2 (P1, 1st interior edit at 4,808): Fail-Before proof — prompt-end checkpoint alone
+        // yields NO checkpoint recovery (`cached = 0`); tracker records hits = 1.
+        assert!(slots
+            .find_and_acquire_checkpoint_slot(&p1, &mut store)
+            .is_none());
+        assert_eq!(
+            slots.observe_interior_edit(&p1, &mut tracker, EDIT_DEFAULT_CHUNK_ALIGN),
+            None
+        );
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(tracker.recommended_ckpt(&p1, 0), None);
+
+        // Turn 3 (P2, 2nd interior edit at 4,808): recurring edit confirmed (`hits = 2`) -> recommends 4,096!
+        assert_eq!(
+            slots.observe_interior_edit(&p2, &mut tracker, EDIT_DEFAULT_CHUNK_ALIGN),
+            Some(4096)
+        );
+        assert_eq!(tracker.recommended_ckpt(&p2, 0), Some(4096));
+        let s2 = slots.acquire(&p2).unwrap().slot_id;
+        store.save_for_slot(
+            s2,
+            4096 / 512,
+            prefix_token_hash(&p2[..4096]),
+            4096,
+            GdnRestQuantMode::ExactFp32,
+            vec![1u8; 16],
+            vec![1.0; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        store.save_for_slot(
+            s2,
+            p2.len() / 512,
+            prefix_token_hash(&p2),
+            p2.len(),
+            GdnRestQuantMode::ExactFp32,
+            vec![2u8; 16],
+            vec![2.0; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        slots.release_cached(s2, p2.clone());
+
+        // Turn 4 (P3, 3rd interior edit at 4,808): Pass-After — immediately recovers cached = 4,096!
+        let (hit_slot, ckpt, eff) = slots
+            .find_and_acquire_checkpoint_slot_respelled(&p3, &mut store, None)
+            .expect("interior checkpoint at 4,096 must recover P3");
+        assert_eq!(hit_slot, s2);
+        assert_eq!(ckpt.prompt_end_pos, 4096);
+        assert!(eff.is_none());
+        assert_eq!(tracker.recommended_ckpt(&p3, 4096), None);
+
+        // Disjoint bucket check: prompt-end at 20,599 (`bucket = 40`) must NOT overwrite
+        // interior checkpoint at 20,480 (`bucket = 40 | HIGH_BIT`).
+        let p_long: Vec<u32> = (1u32..=20_599u32).collect();
+        let mut p_long_edit = p_long.clone();
+        p_long_edit[20_560] = 999_999;
+        let high_bit = 1usize << (usize::BITS - 1);
+        store.save_for_slot(
+            s2,
+            (20_480 / 512) | high_bit,
+            prefix_token_hash(&p_long[..20_480]),
+            20_480,
+            GdnRestQuantMode::ExactFp32,
+            vec![3u8; 16],
+            vec![3.0; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        store.save_for_slot(
+            s2,
+            20_599 / 512,
+            prefix_token_hash(&p_long),
+            20_599,
+            GdnRestQuantMode::ExactFp32,
+            vec![4u8; 16],
+            vec![4.0; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        assert_eq!(
+            store.peek_longest_pos_for_slot(s2, &p_long_edit, 20_560),
+            Some(20_480),
+            "prompt-end save in same 512-token bucket must never clobber interior checkpoint"
+        );
+
+        // Bounded capacity check: inserting 128 distinct roots never exceeds max_entries = 64.
+        for r in 0u32..128u32 {
+            let mut pr: Vec<u32> = (0u32..6000u32).map(|k| k + r * 10_000).collect();
+            pr[0] = r.wrapping_mul(7919) + 1;
+            let _ = tracker.observe_divergence(&pr, 4808, EDIT_DEFAULT_CHUNK_ALIGN);
+            assert!(tracker.len() <= EDIT_TRACKER_MAX_ENTRIES);
+        }
     }
 }

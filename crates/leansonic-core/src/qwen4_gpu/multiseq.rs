@@ -2382,6 +2382,32 @@ impl Qwen4GpuEngine {
         mode: crate::sticky_slot::GdnRestQuantMode,
         store: &mut crate::sticky_slot::GdnPromptEndStore,
     ) -> Result<(), String> {
+        self.save_slot_checkpoint_with_bucket(slot, prompt, prompt.len() / 512, mode, store)
+    }
+
+    /// Captures a slot-bound interior edit-boundary checkpoint into `store` (`Issue #787`),
+    /// using a disjoint bucket namespace (`high bit set`) so a subsequent `save_slot_prompt_end_checkpoint`
+    /// within the same 512-token bucket (e.g., interior `20,480` vs prompt-end `20,599`) never
+    /// overwrites the interior checkpoint.
+    pub fn save_slot_interior_checkpoint(
+        &mut self,
+        slot: usize,
+        prefix: &[u32],
+        mode: crate::sticky_slot::GdnRestQuantMode,
+        store: &mut crate::sticky_slot::GdnPromptEndStore,
+    ) -> Result<(), String> {
+        let bucket = (prefix.len() / 512) | (1usize << (usize::BITS - 1));
+        self.save_slot_checkpoint_with_bucket(slot, prefix, bucket, mode, store)
+    }
+
+    fn save_slot_checkpoint_with_bucket(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        bucket: usize,
+        mode: crate::sticky_slot::GdnRestQuantMode,
+        store: &mut crate::sticky_slot::GdnPromptEndStore,
+    ) -> Result<(), String> {
         if slot >= self.num_slots() || prompt.is_empty() {
             return Ok(());
         }
@@ -2414,7 +2440,6 @@ impl Qwen4GpuEngine {
         }
         let (ssm_blob, conv_f32, n_rows, cols, extra) = res?;
         let hash = crate::sticky_slot::prefix_token_hash(prompt);
-        let bucket = prompt.len() / 512;
         store.save_for_slot(
             slot,
             bucket,

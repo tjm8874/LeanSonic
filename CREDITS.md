@@ -705,6 +705,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Identifying the unreachable `c.len() >= 8` dead branch whenever verify window `W = 8` caps draft length at `max_k = W - 1 = 7`, and unifying the prompt-lookup drafter-skip threshold via a single window-consistent `fill_tokens` helper (`min(cap, 8)`).
 - **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/qwen4_mtp.rs` (`suffix_fill_threshold`, `select_exact_copy_draft`, `try_batch_suffix_drafts`), `crates/leansonic-core/src/qwen4_gpu/multiseq_verify.rs` (`spec_decode_batch_slots_with_histories`), `crates/leansonic-cli/src/{serve_qwen4.rs,multiseq.rs}`, and `spec/LeanSonic/Proofs/SpecVerify.lean` (`suffix_fill_threshold_reachable_788`); zero external code copied.
 
+### Recurring Interior-Edit Prefix Checkpoints (`#787`)
+
+- **Project:** `ashhart/TensorFold` (`Apache-2.0 License`, `PR #7636`, `TF_EDIT_CACHE`)
+- **Ideas we learned from:**
+  - Tracking recurring interior prompt edit divergence offsets (`div_pos = common_prefix_len(prev, cur)`) and placing an aligned interior prefix checkpoint (`floor_aligned(div_pos, chunk_rows)`) before the edit locus so subsequent edits reuse `[0, aligned_pos)` at `0-ULP` with zero overhead on append-only workloads.
+- **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/sticky_slot.rs` (`interior_checkpoint_pos`, `EditBoundaryTracker`, `StickySlotTable::observe_interior_edit`), `crates/leansonic-cli/src/serve_qwen4.rs` (`Q4SlotCacheManager::{recommended_interior_ckpt, save_interior_checkpoint}`), and `spec/LeanSonic/Proofs/ServingAndPrompt.lean` (`interior_checkpoint_aligned_and_bounded_787`); zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
