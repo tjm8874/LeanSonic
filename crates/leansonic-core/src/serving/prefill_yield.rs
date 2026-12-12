@@ -21,7 +21,17 @@ pub const DEFAULT_PREFILL_YIELD_CHUNK: usize = 8192;
 /// conditional chunked prefill yielding activates when other slots are actively decoding.
 pub const DEFAULT_PREFILL_YIELD_MIN_CHUNKS: usize = 2;
 
-/// Configuration for conditional multi-slot chunked prefill yielding (`#596`).
+/// Default large-chunk preemption boundary (`65,536` rows) for a lone long prompt when no other
+/// decode slot is active (`Issue #773`, `basalt#2331` clean-room design).
+pub const DEFAULT_PREFILL_ALONE_CHUNK_ROWS: usize = 65536;
+
+/// Minimum preserved tail (`16,384` rows) for lone long-prompt chunked preemption (`Issue #773`):
+/// prompts with `rem <= alone_chunk_rows + alone_min_tail` (`<= 81,920` at defaults) execute
+/// monolithically (`0%` Cold Prefill overhead for `<= 64K`), and split tails stay `>= 16,384`
+/// to preserve wide-kernel `0-ULP` parity.
+pub const DEFAULT_PREFILL_ALONE_MIN_TAIL: usize = 16384;
+
+/// Configuration for conditional multi-slot chunked prefill yielding (`#596`, `#773`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillYieldConfig {
     /// Rows per prefill chunk when yielding is active (`0` disables yielding).
@@ -30,6 +40,10 @@ pub struct PrefillYieldConfig {
     pub min_prompt_chunks: usize,
     /// Number of decode rounds to run per yield boundary while a long prefill is in progress.
     pub decode_windows_per_yield: usize,
+    /// Lone-prompt preemption chunk size (`65,536` default; `0` disables lone chunking).
+    pub alone_chunk_rows: usize,
+    /// Minimum tail preserved when splitting a lone long prompt (`16,384` default).
+    pub alone_min_tail: usize,
 }
 
 impl Default for PrefillYieldConfig {
@@ -38,15 +52,22 @@ impl Default for PrefillYieldConfig {
             chunk_rows: DEFAULT_PREFILL_YIELD_CHUNK,
             min_prompt_chunks: DEFAULT_PREFILL_YIELD_MIN_CHUNKS,
             decode_windows_per_yield: 1,
+            alone_chunk_rows: DEFAULT_PREFILL_ALONE_CHUNK_ROWS,
+            alone_min_tail: DEFAULT_PREFILL_ALONE_MIN_TAIL,
         }
     }
 }
 
 impl PrefillYieldConfig {
-    /// Constructs a configuration with a custom `chunk_rows` (`0` disables yielding).
+    /// Constructs a configuration with a custom `chunk_rows` (`0` disables yielding & lone split).
     pub fn with_chunk_rows(chunk_rows: usize) -> Self {
         Self {
             chunk_rows,
+            alone_chunk_rows: if chunk_rows == 0 {
+                0
+            } else {
+                DEFAULT_PREFILL_ALONE_CHUNK_ROWS
+            },
             ..Self::default()
         }
     }
@@ -65,10 +86,17 @@ impl PrefillYieldConfig {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&w| w >= 1)
             .unwrap_or(1);
+        let alone_chunk_rows = if chunk_rows == 0 {
+            0
+        } else {
+            DEFAULT_PREFILL_ALONE_CHUNK_ROWS
+        };
         Self {
             chunk_rows,
             min_prompt_chunks: DEFAULT_PREFILL_YIELD_MIN_CHUNKS,
             decode_windows_per_yield,
+            alone_chunk_rows,
+            alone_min_tail: DEFAULT_PREFILL_ALONE_MIN_TAIL,
         }
     }
 
@@ -100,14 +128,35 @@ pub const fn should_yield_prefill(
         && prompt_len > cfg.chunk_rows.saturating_mul(cfg.min_prompt_chunks)
 }
 
+/// Computes the next slice length for a lone prompt (`active_decode_slots == 0`) with `rem`
+/// tokens remaining, preserving at least `min_tail` tokens in the final tail whenever split
+/// (`Issue #773`, Lean 4 `alone_chunk_preserves_min_tail`).
+#[inline]
+pub const fn alone_prefill_slice_len(
+    rem: usize,
+    alone_chunk_rows: usize,
+    min_tail: usize,
+) -> usize {
+    if rem == 0 {
+        return 0;
+    }
+    if alone_chunk_rows > 0 && rem > alone_chunk_rows.saturating_add(min_tail) {
+        alone_chunk_rows
+    } else {
+        rem
+    }
+}
+
 /// Computes the exact number of tokens to prefill in the next step for a prompt of `prompt_len`
 /// tokens currently at `cursor`.
 ///
 /// Guarantees (proven in Lean 4 `ServingAndPrompt.lean`):
 /// - `cursor >= prompt_len` => `0`
 /// - `cursor < prompt_len` => `1 <= step <= prompt_len - cursor` (strict progress & termination)
-/// - `active_decode_slots == 0` or `prompt_len <= 2 * chunk_rows` or `chunk_rows == 0` =>
-///   `step == prompt_len - cursor` (`0%` Cold Prefill overhead!)
+/// - `active_decode_slots == 0 && rem <= alone_chunk_rows + alone_min_tail` (e.g. `<= 81,920`,
+///   covering `64K` Cold Prefill) or `chunk_rows == 0` => `step == rem` (`0%` Cold Prefill overhead!)
+/// - `active_decode_slots == 0 && rem > alone_chunk_rows + alone_min_tail` => `step == alone_chunk_rows`
+///   (`65,536` rows), leaving a tail `>= alone_min_tail` (`16,384`) to preserve `0-ULP` parity.
 #[inline]
 pub const fn next_prefill_slice_len(
     active_decode_slots: usize,
@@ -125,9 +174,113 @@ pub const fn next_prefill_slice_len(
         } else {
             rem
         }
+    } else if cfg.chunk_rows > 0 && active_decode_slots == 0 && cfg.alone_chunk_rows > 0 {
+        alone_prefill_slice_len(rem, cfg.alone_chunk_rows, cfg.alone_min_tail)
     } else {
         rem
     }
+}
+
+/// Overflow-free Half-Length Pass predicate (`Issue #773`, `basalt#2330` clean-room design,
+/// Lean 4 `yielded_pass_acyclic_progress`):
+/// returns `true` iff a candidate prompt of original total length `cand_orig_len` satisfies
+/// `2 * cand_orig_len < yielded_orig_len` and may pass a yielded prompt of original length
+/// `yielded_orig_len`.
+///
+/// Uses subtraction (`cand < yielded - cand`) to prevent `2 * cand` `usize` overflow, and compares
+/// **original total prompt lengths** (not remaining lengths) so the pass order forms a strict DAG.
+#[inline]
+pub const fn can_pass_yielded_long(cand_orig_len: usize, yielded_orig_len: usize) -> bool {
+    cand_orig_len > 0
+        && cand_orig_len < yielded_orig_len
+        && cand_orig_len < yielded_orig_len - cand_orig_len
+}
+
+/// Lightweight scheduler metadata for a pending prefill entry (`Issue #773`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingPrefillMeta {
+    /// Original total prompt length (`prompt.len()`), fixed for the lifetime of the request.
+    pub orig_len: usize,
+    /// Current prefill cursor (`0` if unstarted, `> 0` if yielded mid-prefill).
+    pub cursor: usize,
+    /// Number of consecutive scheduler rounds this non-short prompt was bypassed while waiting.
+    pub wait_rounds: usize,
+}
+
+/// Selects the next pending prefill entry to execute (`Issue #773`), returning
+/// `Some((index, forced_starvation_guard))`:
+///
+/// 1. **Starvation Guard (`max_long_wait_rounds = 3`)**: if any non-short pending prompt has
+///    reached `wait_rounds >= max_long_wait_rounds`, selects the most-waited starving prompt
+///    (breaking ties by yielded `cursor > 0` first, then earliest queue index) so its `cursor`
+///    is guaranteed to advance within `<= max_long_wait_rounds + 1` rounds even under infinite
+///    short/medium arrivals or cancellations.
+/// 2. **Half-Length Pass Rule**: if `pending[0]` is a yielded prompt (`cursor > 0`), allows the
+///    earliest subsequent candidate `R` with `can_pass_yielded_long(R.orig_len, pending[0].orig_len)`
+///    to pass `pending[0]`; same-scale or longer prompts (`2 * len(R) >= len(A)`) wait for `A`
+///    to finish first (no ping-pong or priority inversion).
+/// 3. Otherwise picks `pending[0]` (FIFO).
+pub fn select_next_pending_prefill(
+    pending: &[PendingPrefillMeta],
+    max_long_wait_rounds: usize,
+) -> Option<(usize, bool)> {
+    if pending.is_empty() {
+        return None;
+    }
+    let head = pending[0];
+    if head.cursor > 0 {
+        // 1a. Head is a yielded prompt (`cursor > 0`): enforce starvation ceiling ONLY among
+        //     yielded prompts (`cursor > 0`), so an unstarted same-scale prompt `B` (`cursor == 0`,
+        //     `2 * len(B) >= len(A)`) can NEVER jump ahead of an in-progress yielded prompt `A`.
+        let mut best_yielded: Option<(usize, usize)> = None; // (idx, wait_rounds)
+        for (idx, p) in pending.iter().enumerate() {
+            if p.cursor > 0
+                && p.wait_rounds >= max_long_wait_rounds
+                && best_yielded.is_none_or(|(_, bw)| p.wait_rounds > bw)
+            {
+                best_yielded = Some((idx, p.wait_rounds));
+            }
+        }
+        if let Some((idx, _)) = best_yielded {
+            return Some((idx, true));
+        }
+
+        // 2. Allow the first strictly half-length candidate `R` (`2 * orig_len(R) < orig_len(head)`)
+        //    to pass the yielded head prompt `A`.
+        for (idx, cand) in pending.iter().enumerate().skip(1) {
+            if can_pass_yielded_long(cand.orig_len, head.orig_len) {
+                return Some((idx, false));
+            }
+        }
+        return Some((0, false));
+    }
+
+    // 1b. No yielded prompts at head (`head.cursor == 0`): force any starving unstarted non-short
+    //     prompt that hit `max_long_wait_rounds` ahead of short-prompt folding.
+    let mut best_starving: Option<(usize, usize)> = None;
+    for (idx, p) in pending.iter().enumerate() {
+        if !should_fold_short_prompt(p.orig_len, p.cursor)
+            && p.wait_rounds >= max_long_wait_rounds
+            && best_starving.is_none_or(|(_, bw)| p.wait_rounds > bw)
+        {
+            best_starving = Some((idx, p.wait_rounds));
+        }
+    }
+    if let Some((idx, _)) = best_starving {
+        return Some((idx, true));
+    }
+
+    Some((0, false))
+}
+
+/// Computes the canonical re-insertion index for a yielded prompt (`cursor > 0`) into `pending`
+/// so all yielded prompts stay strictly ahead of unstarted prompts (`cursor == 0`) and ordered
+/// shortest-original-length-first among yielded prompts (`Issue #773`).
+pub fn yielded_reinsert_index(pending: &[PendingPrefillMeta], yielded_orig_len: usize) -> usize {
+    pending
+        .iter()
+        .position(|p| p.cursor == 0 || p.orig_len >= yielded_orig_len)
+        .unwrap_or(pending.len())
 }
 
 /// Maximum prompt length (tokens) eligible for Short-Prompt Folding (`Issue #651` Track 2):
@@ -341,5 +494,212 @@ mod tests {
             long_slices, 3,
             "12 rounds with max_wait=3 => 3 forced long slices"
         );
+    }
+
+    #[test]
+    fn lone_prefill_65536_min_tail_and_half_length_boundaries_773() {
+        let cfg = PrefillYieldConfig::default();
+        assert_eq!(cfg.alone_chunk_rows, 65_536);
+        assert_eq!(cfg.alone_min_tail, 16_384);
+
+        // Exact boundary checks around 65,536 and 81,920 (= 65,536 + 16,384):
+        for &len in &[
+            1usize, 16_383, 16_384, 65_535, 65_536, 65_537, 81_919, 81_920,
+        ] {
+            assert_eq!(
+                next_prefill_slice_len(0, len, 0, cfg),
+                len,
+                "lone prompt len={len} <= 81,920 must run monolithically (0% overhead)"
+            );
+        }
+
+        // Above 81,920: every split chunk is >= min_tail (16,384) and sums exactly to prompt_len.
+        for &len in &[
+            81_921usize,
+            98_304,
+            131_072,
+            147_456,
+            147_457,
+            262_144,
+            300_000,
+        ] {
+            let mut cursor = 0usize;
+            let mut chunks = Vec::new();
+            while cursor < len {
+                let step = next_prefill_slice_len(0, len, cursor, cfg);
+                assert!(
+                    step >= DEFAULT_PREFILL_ALONE_MIN_TAIL,
+                    "len={len} produced tail {step} < 16384"
+                );
+                assert!(step <= len - cursor);
+                chunks.push(step);
+                cursor += step;
+            }
+            assert_eq!(cursor, len);
+            assert_eq!(chunks.iter().sum::<usize>(), len);
+            assert!(
+                chunks.len() >= 2,
+                "len={len} > 81,920 must expose preemption boundary"
+            );
+        }
+        // Specific shape checks
+        assert_eq!(next_prefill_slice_len(0, 81_921, 0, cfg), 65_536);
+        assert_eq!(next_prefill_slice_len(0, 81_921, 65_536, cfg), 16_385);
+        assert_eq!(next_prefill_slice_len(0, 147_456, 0, cfg), 65_536);
+        assert_eq!(next_prefill_slice_len(0, 147_456, 65_536, cfg), 81_920);
+
+        // Half-length exact & +/-1 boundary checks + overflow safety (usize::MAX):
+        assert!(!can_pass_yielded_long(0, 200_000));
+        assert!(can_pass_yielded_long(99_999, 200_000));
+        assert!(!can_pass_yielded_long(100_000, 200_000)); // exact half: 2 * 100k == 200k -> false
+        assert!(!can_pass_yielded_long(100_001, 200_000));
+        assert!(can_pass_yielded_long(100_000, 200_001)); // 2 * 100k < 200,001 -> true
+        assert!(!can_pass_yielded_long(100_001, 200_001)); // 2 * 100,001 > 200,001 -> false
+                                                           // Overflow safety: no panic for huge usize values!
+        assert!(!can_pass_yielded_long(usize::MAX, usize::MAX));
+        assert!(can_pass_yielded_long(usize::MAX / 2, usize::MAX)); // usize::MAX is odd: 2*(MAX/2) = MAX-1 < MAX
+        assert!(!can_pass_yielded_long(usize::MAX / 2 + 1, usize::MAX));
+        assert!(!can_pass_yielded_long(usize::MAX / 2, usize::MAX - 1)); // MAX-1 is even: 2*(MAX/2) == MAX-1 -> false
+    }
+
+    #[test]
+    fn yielded_half_pass_anti_starvation_with_same_scale_b_and_cancels_773() {
+        // Fixed adversarial trace (Astra_Help):
+        // - Long A (200K) starts alone, yields at 65,536.
+        // - Same-scale B (180K) arrives behind A (`2 * 180K >= 200K` -> cannot pass A).
+        // - Medium/short requests (2K each) keep arriving every round, with some cancelled mid-queue.
+        // Verify:
+        // 1. Medium requests pass A initially (`2 * 2K < 200K`) while B NEVER passes A.
+        // 2. A's `wait_rounds` is NEVER reset by bypasses or cancellations, never exceeds 3, and
+        //    A's cursor strictly advances whenever `wait_rounds == 3`.
+        // 3. A strictly finishes BEFORE B even starts!
+        #[derive(Clone)]
+        struct Entry {
+            id: &'static str,
+            orig_len: usize,
+            cursor: usize,
+            wait_rounds: usize,
+        }
+        let cfg = PrefillYieldConfig::default();
+        let mut queue = vec![Entry {
+            id: "A",
+            orig_len: 200_000,
+            cursor: 0,
+            wait_rounds: 0,
+        }];
+        let mut active_slots = 0usize;
+        let mut a_cursor_hist = Vec::new();
+        let mut b_started = false;
+        let mut a_finished = false;
+        let mut completion_order: Vec<&'static str> = Vec::new();
+
+        // Step 0: Lone A takes first 65,536-row preemption chunk.
+        let step0 = next_prefill_slice_len(active_slots, queue[0].orig_len, queue[0].cursor, cfg);
+        assert_eq!(step0, 65_536);
+        queue[0].cursor += step0;
+        a_cursor_hist.push(queue[0].cursor);
+
+        // Now same-scale B (180K) arrives, plus continuous 2K medium arrivals + cancels!
+        queue.push(Entry {
+            id: "B",
+            orig_len: 180_000,
+            cursor: 0,
+            wait_rounds: 0,
+        });
+        let medium_names = ["M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9"];
+        let mut next_m = 0usize;
+
+        for round in 0..40 {
+            if next_m < medium_names.len() {
+                queue.push(Entry {
+                    id: medium_names[next_m],
+                    orig_len: 2_048,
+                    cursor: 0,
+                    wait_rounds: 0,
+                });
+                next_m += 1;
+            }
+            // Simulate mid-queue cancellation of M2 and M5 before dispatch (must NOT reset A.wait_rounds)
+            if round == 3 || round == 6 {
+                queue.retain(|e| e.id != "M2" && e.id != "M5");
+            }
+            if queue.is_empty() {
+                break;
+            }
+            let metas: Vec<PendingPrefillMeta> = queue
+                .iter()
+                .map(|e| PendingPrefillMeta {
+                    orig_len: e.orig_len,
+                    cursor: e.cursor,
+                    wait_rounds: e.wait_rounds,
+                })
+                .collect();
+            let (pick_idx, _forced) =
+                select_next_pending_prefill(&metas, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS).unwrap();
+            let mut picked = queue.remove(pick_idx);
+
+            // Any non-short entry bypassed (ahead of pick_idx or already yielded) increments wait_rounds!
+            for (idx, e) in queue.iter_mut().enumerate() {
+                if !should_fold_short_prompt(e.orig_len, e.cursor)
+                    && (idx < pick_idx || e.cursor > 0)
+                {
+                    e.wait_rounds += 1;
+                }
+            }
+            picked.wait_rounds = 0;
+
+            if picked.id == "B" {
+                assert!(
+                    a_finished,
+                    "same-scale B must NEVER start before yielded long A finishes (round {round})"
+                );
+                b_started = true;
+            }
+
+            let step = next_prefill_slice_len(active_slots, picked.orig_len, picked.cursor, cfg);
+            picked.cursor += step;
+            if picked.id == "A" {
+                a_cursor_hist.push(picked.cursor);
+            }
+            if picked.cursor >= picked.orig_len {
+                completion_order.push(picked.id);
+                if picked.id == "A" {
+                    a_finished = true;
+                }
+                active_slots = active_slots.saturating_add(1).min(4);
+            } else {
+                let rem_metas: Vec<PendingPrefillMeta> = queue
+                    .iter()
+                    .map(|e| PendingPrefillMeta {
+                        orig_len: e.orig_len,
+                        cursor: e.cursor,
+                        wait_rounds: e.wait_rounds,
+                    })
+                    .collect();
+                let ins = yielded_reinsert_index(&rem_metas, picked.orig_len);
+                queue.insert(ins, picked);
+            }
+
+            if let Some(a_entry) = queue.iter().find(|e| e.id == "A") {
+                assert!(
+                    a_entry.wait_rounds <= SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
+                    "round {round}: A.wait_rounds={} exceeded max 3",
+                    a_entry.wait_rounds
+                );
+            }
+        }
+
+        assert!(a_finished, "A must complete within bounded rounds");
+        assert!(b_started, "B must start once A finishes");
+        // Medium prompts M0/M1 passed A before A finished (slashing Tail-TTFT!)
+        let a_pos = completion_order.iter().position(|&id| id == "A").unwrap();
+        let m0_pos = completion_order.iter().position(|&id| id == "M0").unwrap();
+        assert!(
+            m0_pos < a_pos,
+            "M0 (2K) must pass yielded A (200K) and finish earlier"
+        );
+        // A's cursor strictly increased on every advance and reached 200,000
+        assert!(a_cursor_hist.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(*a_cursor_hist.last().unwrap(), 200_000);
     }
 }

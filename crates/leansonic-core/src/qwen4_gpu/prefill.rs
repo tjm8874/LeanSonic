@@ -66,14 +66,11 @@ impl Qwen4GpuEngine {
     ) -> Result<(), String> {
         let n_tot = (n0 + n1 + n2 + n3) as u32;
         let ob = (m as u32).div_ceil(128) * (n_tot / 128);
-        // Issue #687 Track 2 (`tessera#2813`): when output blocks `ob >= sm_count` already saturate
-        // every SM (48 SMs on `sm_121a` GB10, 70/82/110 SMs on `sm_120a`), skip Split-K (`sk = 1`)
-        // to eliminate partial-sum reduction & L2 writeback overhead.
-        let eff_split_k = if ob >= self.sm_count {
-            1i32
-        } else {
-            split_k.max(1)
-        };
+        // Honor caller's explicit `split_k` contract: callers passing `split_k = 4` (HC `mix_down`)
+        // unconditionally run `launch_hc_low_reduce4` across all 4 partial slices of `pf_hc_low`,
+        // so silently collapsing `split_k = 4 -> 1` when `ob >= sm_count` (e.g. `b = 16384` on
+        // 110-SM PRO 5000) left slices 1..3 stale and broke `0-ULP` chunk-width parity (#773).
+        let eff_split_k = split_k.max(1);
         let total_jobs = (eff_split_k as u32) * ob;
         let gx = total_jobs.min(self.sm_count).max(1);
         let is_fp8 = (post_op & 0x100) != 0;

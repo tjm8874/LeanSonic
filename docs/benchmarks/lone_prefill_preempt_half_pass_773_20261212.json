@@ -1,0 +1,46 @@
+{
+  "issue": 773,
+  "date": "2026-12-12",
+  "baseline_commit": "a2e87aa",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "serving_config": "Qwen4-35B-A3B NVFP4, NVFP4 KV, DFlash 2 (--spec 7), LEANSONIC_SEQS=4, greedy stream=true",
+  "lean_theorems_total": 2728,
+  "zero_ulp_differential": {
+    "128k_split_plus_2k_interrupt": {
+      "prompt_tokens": 131072,
+      "logits_sha256": "1058b596c58ac72fdae6026108d6a962511e331c73f0bdf72dc5b3ee8ea54bfe",
+      "exact_0ulp": true
+    },
+    "256k_split_plus_2k_interrupt": {
+      "prompt_tokens": 262144,
+      "logits_sha256": "7664ab9616a0a4f25908a210bd4632dbd255f4088a08fc54162892cea7807475",
+      "exact_0ulp": true
+    }
+  },
+  "http_abba": {
+    "lone_64k_cold_prefill": {
+      "rounds": 5,
+      "prompt_tokens": 65214,
+      "baseline_med_ms": 2494.66,
+      "candidate_med_ms": 2495.56,
+      "delta_pct": -0.04,
+      "parity_exact": true
+    },
+    "lone_256k_interrupted_by_1k_and_4k_chat": {
+      "rounds": 3,
+      "long_prompt_tokens": 260264,
+      "chat_1k_tokens": 1012,
+      "chat_4k_tokens": 3916,
+      "chat_1k_ttft_baseline_med_ms": 11286.7,
+      "chat_1k_ttft_candidate_med_ms": 2093.1,
+      "chat_1k_speedup_x": 5.39,
+      "chat_4k_ttft_baseline_med_ms": 11376.0,
+      "chat_4k_ttft_candidate_med_ms": 2173.5,
+      "chat_4k_speedup_x": 5.23,
+      "long_256k_ttft_baseline_med_ms": 11705.9,
+      "long_256k_ttft_candidate_med_ms": 12061.0,
+      "parity_exact": true
+    }
+  },
+  "decision": "KEEP"
+}
