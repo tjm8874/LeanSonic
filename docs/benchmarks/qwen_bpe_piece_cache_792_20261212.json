@@ -1,0 +1,34 @@
+{
+  "issue": 792,
+  "date": "2026-12-12",
+  "decision": "KEEP",
+  "abba_n": 5,
+  "config": {
+    "min_text_bytes": 4096,
+    "min_piece_bytes": 4,
+    "max_piece_bytes": 128,
+    "slots_small": 1024,
+    "slots_large": 4096,
+    "large_text_bytes": 32768,
+    "slot_bytes": 24,
+    "max_table_bytes": 98304,
+    "early_disable_misses": 256,
+    "early_disable_min_hits": 4,
+    "extra_gpu_bytes": 0
+  },
+  "qwen4_real_vocab": [
+    {"corpus": "real_code_130kB", "bytes": 132748, "tokens": 33522, "base_us": 2030.8, "slots_1024_us": 691.0, "slots_4096_us": 680.5, "speedup_pct": 66.5, "hits": 7046, "eligible": 7459, "exact_match": true},
+    {"corpus": "tool_history_120kB", "bytes": 137102, "tokens": 51481, "base_us": 2099.2, "slots_1024_us": 584.7, "slots_4096_us": 586.6, "speedup_pct": 72.1, "hits": 15507, "eligible": 15567, "exact_match": true},
+    {"corpus": "short_48tok", "bytes": 133, "tokens": 30, "base_us": 3.3, "slots_1024_us": 3.3, "slots_4096_us": 3.3, "speedup_pct": 0.0, "hits": 0, "eligible": 0, "exact_match": true},
+    {"corpus": "random_idents_24kB", "bytes": 22000, "tokens": 10888, "base_us": 982.3, "slots_1024_us": 985.3, "slots_4096_us": 986.1, "speedup_pct": -0.3, "hits": 0, "eligible": 256, "exact_match": true},
+    {"corpus": "unseg_cjk_18kB", "bytes": 18864, "tokens": 4176, "base_us": 771.1, "slots_1024_us": 771.1, "slots_4096_us": 773.5, "speedup_pct": 0.0, "hits": 0, "eligible": 0, "exact_match": true}
+  ],
+  "qwen38_real_vocab": [
+    {"corpus": "real_code_130kB", "bytes": 132748, "tokens": 33522, "base_us": 2031.6, "slots_1024_us": 687.3, "slots_4096_us": 676.2, "speedup_pct": 66.7, "exact_match": true},
+    {"corpus": "tool_history_120kB", "bytes": 137102, "tokens": 51481, "base_us": 2101.8, "slots_1024_us": 584.7, "slots_4096_us": 585.7, "speedup_pct": 72.1, "exact_match": true},
+    {"corpus": "short_48tok", "bytes": 133, "tokens": 30, "base_us": 3.3, "slots_1024_us": 3.3, "slots_4096_us": 3.3, "speedup_pct": 0.0, "exact_match": true},
+    {"corpus": "random_idents_24kB", "bytes": 22000, "tokens": 10888, "base_us": 977.7, "slots_1024_us": 984.2, "slots_4096_us": 984.8, "speedup_pct": -0.7, "exact_match": true},
+    {"corpus": "unseg_cjk_18kB", "bytes": 18864, "tokens": 4176, "base_us": 768.9, "slots_1024_us": 769.3, "slots_4096_us": 767.9, "speedup_pct": 0.1, "exact_match": true}
+  ],
+  "lean_theorems_total": 2895
+}

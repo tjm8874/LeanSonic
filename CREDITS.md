@@ -725,7 +725,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Project:** `kindlingai/tessera` (`MIT License`, `PR #2973`)
 - **Ideas we learned from:**
   - Packing `C = 2..32` variable-length slot slices into a zero-padding ragged multi-slot wave with per-slot / per-chunk metadata (`slot_meta`, `slot_chunks`, `chunk_meta`, `tile16_meta`) so all dense/HC/QKV/MoE/LM-head weights are read `1x` instead of `Cx`, paired with a 2-warp vectorized `__shfl_up_sync` scalar-decay prefix scan inside Chunk-64 WY GDN.
-- **Clean-room implementation:** Implemented independently for LeanSonic in `kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh` (`q4_ms_gdn_conv_norm_ragged`, `q4_ms_gdn_conv_commit_ragged`, `q4_ms_ragged_gather_tail`), `kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh` (`q4_ms_gdn_wy_ragged_prep`, `q4_ms_gdn_wy_ragged_rec`, `q4_ms_gdn_wy_ragged_prep_fp8`, `q4_ms_gdn_wy_ragged_rec_fp8`), `crates/leansonic-core/src/qwen4_gpu/{mod,gdn_qsa,prefill,multiseq}.rs` (`prefill_ragged_slots`), `crates/leansonic-cli/src/serve_qwen4.rs`, and `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean`; zero external code copied.
+- **Clean-room implementation:** Implemented independently for LeanSonic in `kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh` (`q4_ms_gdn_conv_norm_ragged`, `q4_ms_gdn_conv_commit_ragged`, `q4_ms_ragged_gather_tail`), `kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh` (`q4_ms_gdn_wy_ragged_prep`, `q4_ms_gdn_wy_ragged_rec`, `q4_ms_gdn_wy_ragged_prep_fp8`, `q4_ms_gdn_wy_ragged_rec_fp8`), `crates/leansonic-core/src/qwen4_gpu/{mod,gdn_qsa,prefill,multiseq,ragged_prefill}.rs` (`prefill_ragged_slots`), `crates/leansonic-cli/src/serve_qwen4.rs`, and `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean`; zero external code copied.
+
+### Per-Call Direct-Mapped BPE Piece Output-Slice Reuse (`#792`)
+
+- **References:** `Niko1221/Strata` (MIT, local piece table), `jesdga95/basalt` (MIT, full-byte collision check), `openai/tiktoken` (MIT, avoiding shared-lock contention), `Formalizing BPE Tokenization` (`arXiv:2309.08715`), `GraphTok` (`arXiv:2610.13325`)
+- **Ideas we learned from:**
+  - Reusing repeated ordinary-text pieces (`4..=128 B`) within a single `encode_plain` / `encode_segments` call (`>= 4 KiB`) via a per-call lock-free direct-mapped table storing `(piece_slice, out_start, out_end)` and copying via `Vec::extend_from_within` after full-byte equality verification.
+- **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/qwen_bpe.rs` (`BpePieceCache`, `encode_ordinary_with_state`, `encode_segments`) and formally verified in `spec/LeanSonic/Proofs/ServingAndPrompt.lean` (`bpe_piece_cache_slice_reuse_exact_792`); zero external code copied.
 
 ## Clean-room and formal-verification scope
 

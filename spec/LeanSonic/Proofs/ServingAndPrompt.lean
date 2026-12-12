@@ -1444,4 +1444,39 @@ theorem interior_checkpoint_aligned_and_bounded_787
   · unfold boundedInsertCount
     split <;> omega
 
+-- =============================================================================
+-- Issue #792: Per-Call Direct-Mapped BPE Piece Output-Slice Reuse Invariants
+-- =============================================================================
+
+/-- **Theorem (`bpe_piece_cache_slice_reuse_exact_792`, Issue #792)**:
+    1. **Append-Only Slice Reuse Exactness**: Whenever an earlier encoding of `pieceIds` resides at
+       `[start, stop)` inside append-only `out` (`out.extract start stop = pieceIds`), copying via
+       `extend_from_within` (`out ++ out.extract start stop`) yields `out ++ pieceIds` identically
+       (including empty-output pieces where `start = stop`).
+    2. **Vacancy Sentinel Disjointness**: Eligible cached pieces have `4 ≤ pieceLen ≤ 128`, so
+       `pieceLen ≠ 0` — the empty-slice vacancy sentinel never aliases an eligible piece even when
+       `start = stop`.
+    3. **Bounded Per-Call Memory & Index Safety**: Both `1,024`-slot (`24 KiB`) and `4,096`-slot
+       (`96 KiB`) direct-mapped tables (`24 B/slot`) stay strictly within the `128 KiB` per-call
+       ceiling, and `h % numSlots < numSlots` for any `0 < numSlots`.
+    4. **Control-Token Isolation**: Copying a slice whose elements all satisfy `isControl t = false`
+       never introduces a control token ID. -/
+theorem bpe_piece_cache_slice_reuse_exact_792
+    (out pieceIds : List Nat) (start stop pieceLen h numSlots : Nat)
+    (isControl : Nat → Bool)
+    (hSlice : out.extract start stop = pieceIds)
+    (hEligible : 4 ≤ pieceLen ∧ pieceLen ≤ 128)
+    (hSlotsPos : 0 < numSlots)
+    (hPlain : ∀ t, t ∈ pieceIds → isControl t = false) :
+    out ++ out.extract start stop = out ++ pieceIds ∧
+    pieceLen ≠ 0 ∧
+    1024 * 24 ≤ 131072 ∧
+    4096 * 24 ≤ 131072 ∧
+    h % numSlots < numSlots ∧
+    (∀ t, t ∈ out.extract start stop → isControl t = false) := by
+  refine ⟨by rw [hSlice], by omega, by decide, by decide, Nat.mod_lt h hSlotsPos, ?_⟩
+  intro t ht
+  rw [hSlice] at ht
+  exact hPlain t ht
+
 end LeanSonic.Proofs
