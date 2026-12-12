@@ -1858,6 +1858,149 @@ extern "C" __global__ void q4_pf_gdn_conv_commit(
     conv_state[((end_pos + 3) & 3) * 8192 + ch] = c2;
 }
 
+// Issue #755: Ragged Multi-Slot (`C = 2..32`) GDN Causal Conv1d + SiLU + L2-Norm (`0-ULP` == `q4_pf_gdn_conv_norm`).
+// Processes all `C` variable-length slot slices in 1 launch (`Grid = (32, total_16tiles)`, `Block = 128`).
+// `slot_meta[s] = int4(slot_id, slot_row0, slot_len, slot_pos0)`
+// `tile_meta[ty] = int4(s, global_row0, tile_len, local_t0)`
+extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_gdn_conv_norm_ragged(
+    const float* qkv_in,                     // [B_tot, 8192] (FP32 or BF16 when flags & 0x40000000)
+    const uint16_t* __restrict__ conv_w,     // [8192, 4] BF16
+    const uint64_t* __restrict__ conv_ptrs,  // [32] -> float[4, 8192]
+    float* __restrict__ qkv_out,             // [B_tot, 4096] BF16 or [B_tot, 8192] FP32
+    const int4* __restrict__ slot_meta,      // [C]
+    const int4* __restrict__ tile_meta,      // [total_16tiles]
+    int flags) {
+    const bool bf16_io = (flags & 0x40000000) != 0;
+    const int blk = static_cast<int>(blockIdx.x); // 0..15=Q, 16..31=K
+    const int d = static_cast<int>(threadIdx.x);  // 0..127
+    const int ch = blk * 128 + d;
+    const uint2 cw_u2 = *reinterpret_cast<const uint2*>(conv_w + ch * 4);
+    const float w0 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x));
+    const float w1 = bf16_to_f32(static_cast<uint16_t>(cw_u2.x >> 16));
+    const float w2 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y));
+    const float w3 = bf16_to_f32(static_cast<uint16_t>(cw_u2.y >> 16));
+    q4_pdl_wait();
+
+    const int4 tm = tile_meta[blockIdx.y];
+    const int4 sm = slot_meta[tm.x];
+    const float* conv_state = reinterpret_cast<const float*>(conv_ptrs[sm.x]);
+    const int slot_row0 = sm.y;
+    const int sp = sm.w;
+    const int global_row0 = tm.y;
+    const int tile_len = tm.z;
+    const int local_t0 = tm.w;
+
+    const uint16_t* qkv_in_bf16 = reinterpret_cast<const uint16_t*>(qkv_in);
+    auto load_qkv_in = [&](int row) __attribute__((always_inline)) -> float {
+        return bf16_io
+            ? bf16_to_f32(qkv_in_bf16[static_cast<size_t>(row) * 8192u + ch])
+            : qkv_in[static_cast<size_t>(row) * 8192u + ch];
+    };
+
+    float c0 = (local_t0 >= 3) ? load_qkv_in(slot_row0 + local_t0 - 3)
+                               : conv_state[((sp + local_t0 + 1) & 3) * 8192 + ch];
+    float c1 = (local_t0 >= 2) ? load_qkv_in(slot_row0 + local_t0 - 2)
+                               : conv_state[((sp + local_t0 + 2) & 3) * 8192 + ch];
+    float c2 = (local_t0 >= 1) ? load_qkv_in(slot_row0 + local_t0 - 1)
+                               : conv_state[((sp + local_t0 + 3) & 3) * 8192 + ch];
+    __shared__ float s_norm16[2][4];
+    for (int r = 0; r < tile_len; ++r) {
+        const int st = r & 1;
+        const int row = global_row0 + r;
+        const float x = load_qkv_in(row);
+        float v = silu_f32(c0 * w0 + c1 * w1 + c2 * w2 + x * w3);
+        c0 = c1;
+        c1 = c2;
+        c2 = x;
+        if (blk < 32) {
+            const float n2 = warp_sum(v * v);
+            if ((d & 31) == 0) s_norm16[st][d >> 5] = n2;
+            __syncthreads();
+            float inv = ptx_rsqrt_nr((s_norm16[st][0] + s_norm16[st][1] + s_norm16[st][2] + s_norm16[st][3]) + 1e-6f);
+            if (blk < 16) inv *= 0.08838834764831845f;
+            v *= inv;
+        }
+        if (bf16_io) {
+            reinterpret_cast<uint16_t*>(qkv_out)[static_cast<size_t>(row) * 4096u + ch] =
+                static_cast<uint16_t>(q4_pack_bf16x2(v, 0.0f));
+        } else {
+            qkv_out[static_cast<size_t>(row) * 8192u + ch] = v;
+        }
+    }
+    q4_pdl_trigger();
+}
+
+// Issue #755: Ragged Multi-Slot (`C = 2..32`) GDN Trailing-3 Conv State Commit (`Grid = (32, C)`, `Block = 256`).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_conv_commit_ragged(
+    const float* __restrict__ qkv_in,        // [B_tot, 8192]
+    const uint64_t* __restrict__ conv_ptrs,  // [32] -> float[4, 8192]
+    const int4* __restrict__ slot_meta,      // [C]: (slot_id, slot_row0, slot_len, slot_pos0)
+    int flags) {
+    const bool bf16_io = (flags & 0x40000000) != 0;
+    const int ch = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int4 sm = slot_meta[blockIdx.y];
+    float* conv_state = reinterpret_cast<float*>(conv_ptrs[sm.x]);
+    const int row0 = sm.y;
+    const int B = sm.z;
+    const int sp = sm.w;
+    float c0 = 0.0f;
+    float c1 = 0.0f;
+    float c2 = 0.0f;
+    if (B < 3) {
+        c0 = conv_state[((sp + 1) & 3) * 8192 + ch];
+        c1 = conv_state[((sp + 2) & 3) * 8192 + ch];
+        c2 = conv_state[((sp + 3) & 3) * 8192 + ch];
+    }
+    const int t0 = (B > 3) ? (B - 3) : 0;
+    const uint16_t* qkv_in_bf16 = reinterpret_cast<const uint16_t*>(qkv_in);
+    for (int t = t0; t < B; ++t) {
+        c0 = c1;
+        c1 = c2;
+        c2 = bf16_io
+            ? bf16_to_f32(qkv_in_bf16[static_cast<size_t>(row0 + t) * 8192u + ch])
+            : qkv_in[static_cast<size_t>(row0 + t) * 8192u + ch];
+    }
+    const int end_pos = sp + B;
+    conv_state[((end_pos + 1) & 3) * 8192 + ch] = c0;
+    conv_state[((end_pos + 2) & 3) * 8192 + ch] = c1;
+    conv_state[((end_pos + 3) & 3) * 8192 + ch] = c2;
+}
+
+// Issue #755: Ragged Multi-Slot Tail Gather (`Grid = (C, 1)`, `Block = 256`):
+// Copies each slot's last-token `pf_hc` row (FP32 or BF16->FP32) into `d_hc_ptrs[slot_id]`
+// and gathers last-token `pf_x` rows into contiguous `x_last_out[C, 2048]` for a single batched `lm_head`!
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_ragged_gather_tail(
+    const void* __restrict__ pf_hc,          // [B_tot, 8192] FP32 or BF16
+    const float* __restrict__ pf_x,          // [B_tot, 2048] FP32
+    const uint64_t* __restrict__ d_hc_ptrs,  // [C] -> float[8192]
+    float* __restrict__ x_last_out,          // [C, 2048] FP32 (optional, may be null)
+    const int4* __restrict__ slot_meta,      // [C]: (slot_id, slot_row0, slot_len, want_logits)
+    int hc_bf16) {
+    const int s = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int4 sm = slot_meta[s];
+    const int last_row = sm.y + sm.z - 1;
+    float* dst_hc = reinterpret_cast<float*>(d_hc_ptrs[s]);
+    if (hc_bf16 != 0) {
+        const uint16_t* src_b = reinterpret_cast<const uint16_t*>(pf_hc) + static_cast<size_t>(last_row) * 8192u;
+        for (int i = tid; i < 8192; i += 256) {
+            dst_hc[i] = f16_to_f32(src_b[i]) * 4.0f;
+        }
+    } else {
+        const float* src_f = reinterpret_cast<const float*>(pf_hc) + static_cast<size_t>(last_row) * 8192u;
+        for (int i = tid; i < 8192; i += 256) {
+            dst_hc[i] = src_f[i];
+        }
+    }
+    if (x_last_out != nullptr) {
+        const float* src_x = pf_x + static_cast<size_t>(last_row) * 2048u;
+        float* dst_x = x_last_out + static_cast<size_t>(s) * 2048u;
+        for (int i = tid; i < 2048; i += 256) {
+            dst_x[i] = src_x[i];
+        }
+    }
+}
+
 // P6b. Register-Resident Batched GDN Chunk Kernel (256x less GDDR7 traffic to ssm_state!).
 // Grid: `(32, 2)` (32 V-heads x 2 halves of 64 rows = 64 CTAs), Block: `256` (8 warps, 8 rows/warp).
 extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_gdn_chunk(

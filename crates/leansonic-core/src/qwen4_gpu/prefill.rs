@@ -546,28 +546,40 @@ impl Qwen4GpuEngine {
         tokens: &[u32],
         compute_last_logits: bool,
     ) -> Result<u32, String> {
+        let out = self.forward_prefill_impl(tokens, compute_last_logits, None)?;
+        Ok(out.into_iter().next().unwrap_or(0))
+    }
+
+    pub(super) fn forward_prefill_impl(
+        &mut self,
+        tokens: &[u32],
+        compute_last_logits: bool,
+        ragged: Option<&RaggedWaveRuntime<'_>>,
+    ) -> Result<Vec<u32>, String> {
         let _nvtx_pf = crate::nvtx_range!("Qwen4::Prefill");
         self.wait_pending_gdn_commit()?;
         if tokens.is_empty() {
             return Err("forward_prefill called with empty token slice".to_string());
         }
-        if self.pos + tokens.len() > self.max_ctx {
-            return Err(format!(
-                "ContextLimitReached: pos {} + {} > max_ctx {}",
-                self.pos,
-                tokens.len(),
-                self.max_ctx
-            ));
-        }
-        if tokens.len() <= 2 {
-            let mut next = 0u32;
-            for (i, &t) in tokens.iter().enumerate() {
-                next = self.forward_token(t, compute_last_logits && i + 1 == tokens.len())?;
+        if ragged.is_none() {
+            if self.pos + tokens.len() > self.max_ctx {
+                return Err(format!(
+                    "ContextLimitReached: pos {} + {} > max_ctx {}",
+                    self.pos,
+                    tokens.len(),
+                    self.max_ctx
+                ));
             }
-            return Ok(next);
+            if tokens.len() <= 2 {
+                let mut next = 0u32;
+                for (i, &t) in tokens.iter().enumerate() {
+                    next = self.forward_token(t, compute_last_logits && i + 1 == tokens.len())?;
+                }
+                return Ok(vec![next]);
+            }
+            self.ensure_canonical_ssm_parity()?;
+            self.observe_tok_slice(tokens);
         }
-        self.ensure_canonical_ssm_parity()?;
-        self.observe_tok_slice(tokens);
 
         let hc_bf16_env_allowed =
             std::env::var("LEANSONIC_Q4_PF_HC_BF16").ok().as_deref() != Some("0");
@@ -592,7 +604,7 @@ impl Qwen4GpuEngine {
             self.pf_scratch = Some(Q4PrefillScratch::alloc_with_mode(&self.ctx, compact_16gb)?);
         }
 
-        if self.dflash2.is_some() {
+        if ragged.is_none() && self.dflash2.is_some() {
             let head_ref = self.target_head_ref();
             if let Some(df2) = &mut self.dflash2 {
                 df2.note_tokens(tokens, head_ref)?;
@@ -625,7 +637,11 @@ impl Qwen4GpuEngine {
                 ad.ensure_prefill_scratch(&ctx_arc, max_b)?;
             }
         }
-        let chunks: Vec<&[u32]> = tokens.chunks(max_b).collect();
+        let chunks: Vec<&[u32]> = if ragged.is_some() {
+            vec![tokens]
+        } else {
+            tokens.chunks(max_b).collect()
+        };
         let total_chunks = chunks.len();
         let tail_start = tokens
             .len()
@@ -869,8 +885,8 @@ impl Qwen4GpuEngine {
         };
 
         // Prime token IDs for chunk 0 immediately (`4 us`), deferring chunk 0's 8-thread PLE gather
-        // to overlap 100% behind GPU Layer 0 execution!
-        {
+        // to overlap 100% behind GPU Layer 0 execution! (Ragged waves pre-populate `h_tok_ids[0]` & `h_ple_emb[0]`.)
+        if ragged.is_none() {
             let pf0 = self.pf_scratch.as_ref().unwrap();
             let tok_host0 = unsafe {
                 core::slice::from_raw_parts_mut(
@@ -889,7 +905,13 @@ impl Qwen4GpuEngine {
             let start_pos = self.pos as i32;
             let is_last_chunk = chunk_idx + 1 == total_chunks;
             let buf_idx = chunk_idx & 1;
-            let df2_tail = if self.dflash2.is_some() && chunk_tok_off + b > tail_start {
+            let df2_tail = if ragged.is_some() {
+                if self.dflash2.is_some() {
+                    Some((0, b))
+                } else {
+                    None
+                }
+            } else if self.dflash2.is_some() && chunk_tok_off + b > tail_start {
                 let r0 = tail_start.saturating_sub(chunk_tok_off);
                 Some((r0, b - r0))
             } else {
@@ -956,7 +978,7 @@ impl Qwen4GpuEngine {
                     ),
                     "cuMemcpyHtoDAsync(pf_tok_ids)",
                 )?;
-                if chunk_idx > 0 {
+                if chunk_idx > 0 || ragged.is_some() {
                     check_cu(
                         (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                             pf_ple_emb,
@@ -985,7 +1007,7 @@ impl Qwen4GpuEngine {
 
             // 1. Batched Embed -> pf_hc[B, 4, 2048] (`<= CUDA_MAX_GRID_YZ` chunked, `#497`)
             self.launch_pf_embed_hc4_rows_mode(pf_tok_ids, pf_hc, b, pf_hc_bf16_mode)?;
-            let mut chunk0_ple_uploaded = chunk_idx > 0;
+            let mut chunk0_ple_uploaded = chunk_idx > 0 || ragged.is_some();
 
             let run_pf_hc = |this: &Self,
                              hc: &HyperConnGpu,
@@ -1788,39 +1810,51 @@ impl Qwen4GpuEngine {
                         ];
                         self.launch(self.fns.pf_ple_gate_conv, 4, b as u32, 256, &mut a1)?;
                     }
-                    {
-                        let mut hc = pf_hc;
-                        let mut kg = pf_ple_key;
-                        let mut ic = pf_a;
-                        let mut nc = ple.norm_conv.ptr;
-                        let mut cw = ple.conv_w.ptr;
-                        let mut ch = ple.conv_hist4.ptr;
-                        let mut sp = start_pos;
-                        let mut zc = self.zero_centered | pf_hc_flag;
-                        let mut a2: [*mut c_void; 8] = [
-                            (&mut hc as *mut CUdeviceptr).cast(),
-                            (&mut kg as *mut CUdeviceptr).cast(),
-                            (&mut ic as *mut CUdeviceptr).cast(),
-                            (&mut nc as *mut CUdeviceptr).cast(),
-                            (&mut cw as *mut CUdeviceptr).cast(),
-                            (&mut ch as *mut CUdeviceptr).cast(),
-                            (&mut sp as *mut i32).cast(),
-                            (&mut zc as *mut i32).cast(),
-                        ];
-                        self.launch(self.fns.pf_ple_conv_step2, 32, b as u32, 256, &mut a2)?;
-                    }
-                    {
-                        let mut kg = pf_ple_key;
-                        let mut ch = ple.conv_hist4.ptr;
-                        let mut sp = start_pos;
-                        let mut bb = b_i32;
-                        let mut a3: [*mut c_void; 4] = [
-                            (&mut kg as *mut CUdeviceptr).cast(),
-                            (&mut ch as *mut CUdeviceptr).cast(),
-                            (&mut sp as *mut i32).cast(),
-                            (&mut bb as *mut i32).cast(),
-                        ];
-                        self.launch(self.fns.pf_ple_conv_commit, 32, 1, 256, &mut a3)?;
+                    if let Some(rw) = ragged {
+                        self.prefill_ragged_ple_conv(
+                            rw,
+                            ple,
+                            pf_hc,
+                            pf_ple_key,
+                            pf_a,
+                            pf_hc_bf16_mode,
+                            pf_hc_flag,
+                        )?;
+                    } else {
+                        {
+                            let mut hc = pf_hc;
+                            let mut kg = pf_ple_key;
+                            let mut ic = pf_a;
+                            let mut nc = ple.norm_conv.ptr;
+                            let mut cw = ple.conv_w.ptr;
+                            let mut ch = ple.conv_hist4.ptr;
+                            let mut sp = start_pos;
+                            let mut zc = self.zero_centered | pf_hc_flag;
+                            let mut a2: [*mut c_void; 8] = [
+                                (&mut hc as *mut CUdeviceptr).cast(),
+                                (&mut kg as *mut CUdeviceptr).cast(),
+                                (&mut ic as *mut CUdeviceptr).cast(),
+                                (&mut nc as *mut CUdeviceptr).cast(),
+                                (&mut cw as *mut CUdeviceptr).cast(),
+                                (&mut ch as *mut CUdeviceptr).cast(),
+                                (&mut sp as *mut i32).cast(),
+                                (&mut zc as *mut i32).cast(),
+                            ];
+                            self.launch(self.fns.pf_ple_conv_step2, 32, b as u32, 256, &mut a2)?;
+                        }
+                        {
+                            let mut kg = pf_ple_key;
+                            let mut ch = ple.conv_hist4.ptr;
+                            let mut sp = start_pos;
+                            let mut bb = b_i32;
+                            let mut a3: [*mut c_void; 4] = [
+                                (&mut kg as *mut CUdeviceptr).cast(),
+                                (&mut ch as *mut CUdeviceptr).cast(),
+                                (&mut sp as *mut i32).cast(),
+                                (&mut bb as *mut i32).cast(),
+                            ];
+                            self.launch(self.fns.pf_ple_conv_commit, 32, 1, 256, &mut a3)?;
+                        }
                     }
                 }
 
@@ -1850,6 +1884,7 @@ impl Qwen4GpuEngine {
                     pf_moe_down_out,
                     pf_branch,
                     want_branch_bf16,
+                    ragged,
                 )?;
 
                 // MLP HC norm + mix (folding attention branch)
@@ -3017,6 +3052,15 @@ impl Qwen4GpuEngine {
                 false,
                 prev_moe_fused && prev_sh_out_bf16,
             )?;
+            if let Some(rw) = ragged {
+                return self.prefill_ragged_tail_and_logits(
+                    rw,
+                    pf_hc,
+                    pf_x,
+                    pf_qkv,
+                    pf_hc_bf16_mode,
+                );
+            }
             let chunk_start_pos = start_pos as usize;
             self.pos += b;
             chunk_tok_off += b;
@@ -3196,6 +3240,6 @@ impl Qwen4GpuEngine {
                 self.ctx.sync_compute()?;
             }
         }
-        Ok(last_next)
+        Ok(vec![last_next])
     }
 }

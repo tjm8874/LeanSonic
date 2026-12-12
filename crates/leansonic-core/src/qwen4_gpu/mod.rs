@@ -33,6 +33,8 @@ mod gdn_qsa;
 mod mtp;
 mod multiseq;
 mod multiseq_verify;
+mod ragged_prefill;
+pub(crate) use ragged_prefill::*;
 mod weaver_tree;
 pub use bevy_scheduler::BevyStats;
 pub use weaver_tree::WeaverTreePlan;
@@ -317,6 +319,14 @@ struct Q4Kernels {
     ms_qsa_idx_prep_m: CUfunction,
     ms_qsa_idx_ring_commit_all: CUfunction,
     ms_qsa_score_blocks_m: CUfunction,
+    // Phase 14 (Issue #755): Ragged Multi-Slot (`C = 2..32`) Batched Prefill & Vectorized WY GDN
+    ms_gdn_conv_norm_ragged: CUfunction,
+    ms_gdn_conv_commit_ragged: CUfunction,
+    ms_ragged_gather_tail: CUfunction,
+    ms_gdn_wy_ragged_prep: CUfunction,
+    ms_gdn_wy_ragged_rec: CUfunction,
+    ms_gdn_wy_ragged_prep_fp8: CUfunction,
+    ms_gdn_wy_ragged_rec_fp8: CUfunction,
 }
 
 unsafe impl Send for Q4Kernels {}
@@ -640,6 +650,25 @@ impl Q4Kernels {
             ms_qsa_idx_prep_m: load("q4_ms_qsa_idx_prep_m")?,
             ms_qsa_idx_ring_commit_all: load("q4_ms_qsa_idx_ring_commit_all")?,
             ms_qsa_score_blocks_m: load("q4_ms_qsa_score_blocks_m")?,
+            ms_gdn_conv_norm_ragged: load("q4_ms_gdn_conv_norm_ragged")?,
+            ms_gdn_conv_commit_ragged: load("q4_ms_gdn_conv_commit_ragged")?,
+            ms_ragged_gather_tail: load("q4_ms_ragged_gather_tail")?,
+            ms_gdn_wy_ragged_prep: {
+                let f = load("q4_ms_gdn_wy_ragged_prep")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            ms_gdn_wy_ragged_rec: load("q4_ms_gdn_wy_ragged_rec")?,
+            ms_gdn_wy_ragged_prep_fp8: {
+                let f = load("q4_ms_gdn_wy_ragged_prep_fp8")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                }
+                f
+            },
+            ms_gdn_wy_ragged_rec_fp8: load("q4_ms_gdn_wy_ragged_rec_fp8")?,
         })
     }
 }
@@ -1129,13 +1158,15 @@ impl Q4PrefillScratch {
 }
 
 struct Q4MsDecodeScratch {
-    h_slot_ptrs: PinnedHostBuf, // `[121, 32]` u64 (`30,976 B`)
-    d_slot_ptrs: DeviceBuf,     // `[121, 32]` u64 (`30,976 B`)
-    d_split_out: DeviceBuf,     // `[32, 32, 16, 256]` F32 (`16.0 MiB`)
-    d_split_ml: DeviceBuf,      // `[32, 32, 16, 2]` F32 (`128 KiB`)
-    d_idx_q: DeviceBuf,         // `[32, 4, 128]` F32 (`64 KiB`)
-    d_idx_scores: DeviceBuf,    // `[32, max_blocks]` F32
-    d_sel_blocks: DeviceBuf,    // `[32, 512]` I32 (`64 KiB`)
+    h_slot_ptrs: PinnedHostBuf,   // `[121, 32]` u64 (`30,976 B`)
+    d_slot_ptrs: DeviceBuf,       // `[121, 32]` u64 (`30,976 B`)
+    h_ragged_meta: PinnedHostBuf, // `32 KiB` packed ragged prefill metadata (Issue #755)
+    d_ragged_meta: DeviceBuf,     // `32 KiB` packed ragged prefill metadata (Issue #755)
+    d_split_out: DeviceBuf,       // `[32, 32, 16, 256]` F32 (`16.0 MiB`)
+    d_split_ml: DeviceBuf,        // `[32, 32, 16, 2]` F32 (`128 KiB`)
+    d_idx_q: DeviceBuf,           // `[32, 4, 128]` F32 (`64 KiB`)
+    d_idx_scores: DeviceBuf,      // `[32, max_blocks]` F32
+    d_sel_blocks: DeviceBuf,      // `[32, 512]` I32 (`64 KiB`)
 }
 
 unsafe impl Send for Q4MsDecodeScratch {}

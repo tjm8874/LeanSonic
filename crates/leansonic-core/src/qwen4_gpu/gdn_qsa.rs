@@ -704,6 +704,7 @@ impl Qwen4GpuEngine {
         pf_moe_down_out: CUdeviceptr,
         pf_branch: CUdeviceptr,
         want_branch_bf16: bool,
+        ragged: Option<&RaggedWaveRuntime<'_>>,
     ) -> Result<bool, String> {
         let _nvtx = match &self.layers[l].attn {
             AttnLayerGpu::Gdn { .. } => crate::nvtx_range!("Qwen4::Prefill::L{:02}::GDN", l),
@@ -918,7 +919,153 @@ impl Qwen4GpuEngine {
                         _ => unreachable!("expected GDN loop state"),
                     }
                 };
-                if b >= 64 {
+                if let Some(rw) = ragged {
+                    let gi = rw.layer_attn_idx[l];
+                    let g_conv_ptrs = rw.d_slot_ptrs + ((1 + gi * 2) * 32 * 8) as u64;
+                    let g_ssm_ptrs = rw.d_slot_ptrs + ((2 + gi * 2) * 32 * 8) as u64;
+                    let gdn_flags = if gdn_bf16_io { 0x4000_0000i32 } else { 0i32 };
+                    let c_slots = rw.plan.slot_meta.len() as u32;
+                    let n_chunks = rw.plan.chunk_meta.len();
+                    let n_tiles16 = rw.plan.tile16_meta.len() as u32;
+                    {
+                        let mut qi = pf_qkv;
+                        let mut cw = conv_w.ptr;
+                        let mut cp = g_conv_ptrs;
+                        let mut qo = pf_qkv_norm;
+                        let mut sm = rw.d_slot_meta;
+                        let mut tm = rw.d_tile16_meta;
+                        let mut fl = gdn_flags;
+                        let mut args: [*mut c_void; 7] = [
+                            (&mut qi as *mut CUdeviceptr).cast(),
+                            (&mut cw as *mut CUdeviceptr).cast(),
+                            (&mut cp as *mut CUdeviceptr).cast(),
+                            (&mut qo as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut tm as *mut CUdeviceptr).cast(),
+                            (&mut fl as *mut i32).cast(),
+                        ];
+                        self.launch_pdl(
+                            self.fns.ms_gdn_conv_norm_ragged,
+                            32,
+                            n_tiles16,
+                            128,
+                            &mut args,
+                        )?;
+                    }
+                    let use_wy_fp8 = self.use_wy_fp8_prefill;
+                    let slot_u_bytes = (n_chunks * 32 * 4096 * 4) as u64;
+                    let slot_f8_bytes = if use_wy_fp8 {
+                        (n_chunks * 32 * 2048 * 4) as u64
+                    } else {
+                        slot_u_bytes
+                    };
+                    let slot_m_bytes = if use_wy_fp8 {
+                        (n_chunks * 32 * 1024 * 4) as u64
+                    } else {
+                        (n_chunks * 32 * 2048 * 4) as u64
+                    };
+                    let mut wy_u = pf_moe_down_out;
+                    let mut wy_w = wy_u + slot_u_bytes;
+                    let mut wy_qd = wy_w + slot_f8_bytes;
+                    let mut wy_ket = wy_qd + slot_f8_bytes;
+                    let mut wy_m = wy_ket + slot_f8_bytes;
+                    let mut wy_gend = wy_m + slot_m_bytes;
+                    {
+                        let mut qn = pf_qkv_norm;
+                        let mut qr = pf_qkv;
+                        let mut cw = conv_w.ptr;
+                        let mut cp = g_conv_ptrs;
+                        let mut sm = rw.d_slot_meta;
+                        let mut cm = rw.d_chunk_meta;
+                        let mut a = pf_a;
+                        let mut bp = pf_b;
+                        let mut al = a_log.ptr;
+                        let mut db = dt_bias.ptr;
+                        let mut fl = gdn_flags;
+                        let mut a_prep: [*mut c_void; 17] = [
+                            (&mut qn as *mut CUdeviceptr).cast(),
+                            (&mut qr as *mut CUdeviceptr).cast(),
+                            (&mut cw as *mut CUdeviceptr).cast(),
+                            (&mut cp as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut cm as *mut CUdeviceptr).cast(),
+                            (&mut a as *mut CUdeviceptr).cast(),
+                            (&mut bp as *mut CUdeviceptr).cast(),
+                            (&mut al as *mut CUdeviceptr).cast(),
+                            (&mut db as *mut CUdeviceptr).cast(),
+                            (&mut fl as *mut i32).cast(),
+                            (&mut wy_u as *mut CUdeviceptr).cast(),
+                            (&mut wy_w as *mut CUdeviceptr).cast(),
+                            (&mut wy_qd as *mut CUdeviceptr).cast(),
+                            (&mut wy_ket as *mut CUdeviceptr).cast(),
+                            (&mut wy_m as *mut CUdeviceptr).cast(),
+                            (&mut wy_gend as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch_pdl(
+                            if use_wy_fp8 {
+                                self.fns.ms_gdn_wy_ragged_prep_fp8
+                            } else {
+                                self.fns.ms_gdn_wy_ragged_prep
+                            },
+                            32,
+                            n_chunks as u32,
+                            128,
+                            &mut a_prep,
+                        )?;
+                    }
+                    {
+                        let mut qi = pf_qkv;
+                        let mut cp = g_conv_ptrs;
+                        let mut sm = rw.d_slot_meta;
+                        let mut fl = gdn_flags;
+                        let mut a_cm: [*mut c_void; 4] = [
+                            (&mut qi as *mut CUdeviceptr).cast(),
+                            (&mut cp as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut fl as *mut i32).cast(),
+                        ];
+                        self.launch(
+                            self.fns.ms_gdn_conv_commit_ragged,
+                            32,
+                            c_slots,
+                            256,
+                            &mut a_cm,
+                        )?;
+                    }
+                    {
+                        let mut fl = gdn_flags;
+                        let mut sp_ptrs = g_ssm_ptrs;
+                        let mut sm = rw.d_slot_meta;
+                        let mut sc = rw.d_slot_chunks;
+                        let mut cm = rw.d_chunk_meta;
+                        let mut ro = pf_attn_raw;
+                        let mut a_rec: [*mut c_void; 12] = [
+                            (&mut wy_u as *mut CUdeviceptr).cast(),
+                            (&mut wy_w as *mut CUdeviceptr).cast(),
+                            (&mut wy_qd as *mut CUdeviceptr).cast(),
+                            (&mut wy_ket as *mut CUdeviceptr).cast(),
+                            (&mut wy_m as *mut CUdeviceptr).cast(),
+                            (&mut wy_gend as *mut CUdeviceptr).cast(),
+                            (&mut fl as *mut i32).cast(),
+                            (&mut sp_ptrs as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut sc as *mut CUdeviceptr).cast(),
+                            (&mut cm as *mut CUdeviceptr).cast(),
+                            (&mut ro as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch_pdl(
+                            if use_wy_fp8 {
+                                self.fns.ms_gdn_wy_ragged_rec_fp8
+                            } else {
+                                self.fns.ms_gdn_wy_ragged_rec
+                            },
+                            96,
+                            c_slots,
+                            192,
+                            &mut a_rec,
+                        )?;
+                    }
+                } else if b >= 64 {
                     // Zero-Copy Chunkwise-64 WY GDN (`#530` Pillar 5):
                     // 1) `pf_gdn_conv_norm` runs `32` Q/K blocks ONLY (`-50%` CTAs & `-4.0 GB` V DRAM round-trip!)
                     // 2) `pf_gdn_wy_prep_vconv_chunk64` fuses 4-tap V-conv + SiLU from `pf_qkv` + pre-commit `conv_state`
@@ -1456,6 +1603,566 @@ impl Qwen4GpuEngine {
                     self.pf_gemm_dense(q_proj, pf_x, pf_qkv, b_i32, 8192, Q4_D as i32, 0)?;
                     self.pf_gemm_dense(k_proj, pf_x, pf_k_tmp, b_i32, 512, Q4_D as i32, 0)?;
                     self.pf_gemm_dense(v_proj, pf_x, pf_v_tmp, b_i32, 512, Q4_D as i32, 0)?;
+                }
+                if let Some(rw) = ragged {
+                    let qi = rw.layer_attn_idx[l];
+                    let pf_idx_q_fp16 = pf_qkv_norm + (b * 640 * 4) as u64;
+                    if let Some(idx_proj) = index_qk_proj {
+                        if !idx_already_projected {
+                            self.pf_gemm_dense(
+                                idx_proj,
+                                pf_x,
+                                pf_idx_proj,
+                                b_i32,
+                                640,
+                                Q4_D as i32,
+                                0,
+                            )?;
+                        }
+                    }
+                    let is_bf16_o = matches!(o_proj, DenseWeight::Bf16(_))
+                        && self
+                            .pf_scratch
+                            .as_ref()
+                            .is_some_and(|pf| b * 4096 * 2 <= pf.x_bf16.byte_len);
+                    let pf_o_plane = self.pf_layer_w8[l]
+                        .as_ref()
+                        .and_then(|w| w.attn_out_i8.as_ref().map(|p| (w.is_fp8, p)));
+                    let o_qfmt = if let Some((is_fp8_o, _)) = pf_o_plane {
+                        if is_fp8_o {
+                            3i32
+                        } else {
+                            0i32
+                        }
+                    } else {
+                        match o_proj {
+                            DenseWeight::BlockQuant(bq) => {
+                                if bq.fmt == dense_quant::Q4DenseFmt::Fp8 {
+                                    3i32
+                                } else {
+                                    0i32
+                                }
+                            }
+                            DenseWeight::Q8 { .. } => 0i32,
+                            DenseWeight::Bf16(_) => -1i32,
+                        }
+                    };
+                    let (can_fuse_o_q, oq_base, osc_base) = if is_bf16_o {
+                        (false, 0, 0)
+                    } else {
+                        self.pf_scratch
+                            .as_ref()
+                            .filter(|pf_ref| {
+                                (self.kv_mode != 2 || b >= 512)
+                                    && o_qfmt >= 0
+                                    && b >= 32
+                                    && b * 4096 <= pf_ref.flist_xq.byte_len
+                                    && b * 32 * 4 <= pf_ref.flist_xsc.byte_len
+                            })
+                            .map_or((false, 0, 0), |pf_ref| {
+                                (true, pf_ref.flist_xq.ptr, pf_ref.flist_xsc.ptr)
+                            })
+                    };
+                    let pf_o_nv = self.pf_layer_nvfp4[l]
+                        .as_ref()
+                        .and_then(|nv| nv.attn_out.as_ref());
+                    let use_o_nv = !is_bf16_o
+                        && pf_o_nv.is_some()
+                        && self.pf_scratch.as_ref().is_some_and(|pf_ref| {
+                            (self.kv_mode != 2 || b >= 512)
+                                && b >= 32
+                                && b * 4096 * 2 <= pf_ref.x_bf16.byte_len
+                        });
+                    static QSA_FP4_TC_RAGGED_ENV: std::sync::OnceLock<bool> =
+                        std::sync::OnceLock::new();
+                    let use_fp4_tc = self.kv_mode == 2
+                        && self
+                            .ctx
+                            .compute_capability()
+                            .is_some_and(|(maj, _)| maj == 12)
+                        && *QSA_FP4_TC_RAGGED_ENV.get_or_init(|| {
+                            std::env::var("LEANSONIC_QSA_FP4_TC")
+                                .map(|v| v != "0")
+                                .unwrap_or(true)
+                        });
+                    let mut qn = q_norm.ptr;
+                    let mut kn = k_norm.ptr;
+                    let mut ifr = self.inv_freq32.ptr;
+                    let mut ki8 = self.kv_mode;
+                    let mut zc = self.zero_centered;
+                    for (s, sm) in rw.plan.slot_meta.iter().enumerate() {
+                        let row0 = sm.row0 as usize;
+                        let sb = sm.len as usize;
+                        let mut sb_i32 = sm.len;
+                        let mut s_pos = sm.pos0;
+                        let [mut kc, mut vc, mut ks, mut vs, irk_ptr, ibk_ptr] =
+                            rw.qsa_slot_ptrs[qi][s];
+                        let mut qp = pf_qkv + (row0 * 8192 * 4) as u64;
+                        let mut kp = pf_k_tmp + (row0 * 512 * 4) as u64;
+                        let mut vp = pf_v_tmp + (row0 * 512 * 4) as u64;
+                        let mut qo = pf_q_rot + (row0 * 4096 * 4) as u64;
+                        let mut qg = pf_q_gate + (row0 * 4096 * 4) as u64;
+                        {
+                            let mut args: [*mut c_void; 15] = [
+                                (&mut qp as *mut CUdeviceptr).cast(),
+                                (&mut kp as *mut CUdeviceptr).cast(),
+                                (&mut vp as *mut CUdeviceptr).cast(),
+                                (&mut qn as *mut CUdeviceptr).cast(),
+                                (&mut kn as *mut CUdeviceptr).cast(),
+                                (&mut ifr as *mut CUdeviceptr).cast(),
+                                (&mut qo as *mut CUdeviceptr).cast(),
+                                (&mut qg as *mut CUdeviceptr).cast(),
+                                (&mut kc as *mut CUdeviceptr).cast(),
+                                (&mut vc as *mut CUdeviceptr).cast(),
+                                (&mut ks as *mut CUdeviceptr).cast(),
+                                (&mut vs as *mut CUdeviceptr).cast(),
+                                (&mut s_pos as *mut i32).cast(),
+                                (&mut ki8 as *mut i32).cast(),
+                                (&mut zc as *mut i32).cast(),
+                            ];
+                            self.launch_pdl(
+                                self.fns.pf_qsa_norm_rope_kv_write,
+                                1,
+                                sb as u32,
+                                256,
+                                &mut args,
+                            )?;
+                        }
+                        let mut sel_slot_ptr: CUdeviceptr = 0;
+                        if let (Some(_), Some(iqn), Some(ikn)) =
+                            (index_qk_proj, idx_q_norm, idx_k_norm)
+                        {
+                            let mut ip = pf_idx_proj + (row0 * 640 * 4) as u64;
+                            let mut iqo = pf_idx_q_fp16 + (row0 * 4 * 128 * 2) as u64;
+                            let mut qnw = iqn.ptr;
+                            let mut knw = ikn.ptr;
+                            let mut irk = irk_ptr;
+                            let mut ibk = ibk_ptr;
+                            let mut ia: [*mut c_void; 9] = [
+                                (&mut ip as *mut CUdeviceptr).cast(),
+                                (&mut qnw as *mut CUdeviceptr).cast(),
+                                (&mut knw as *mut CUdeviceptr).cast(),
+                                (&mut ifr as *mut CUdeviceptr).cast(),
+                                (&mut irk as *mut CUdeviceptr).cast(),
+                                (&mut s_pos as *mut i32).cast(),
+                                (&mut zc as *mut i32).cast(),
+                                (&mut iqo as *mut CUdeviceptr).cast(),
+                                (&mut ibk as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch_pdl(self.fns.pf_qsa_idx_prep, 5, sb as u32, 128, &mut ia)?;
+                            let mut ca: [*mut c_void; 4] = [
+                                (&mut ip as *mut CUdeviceptr).cast(),
+                                (&mut irk as *mut CUdeviceptr).cast(),
+                                (&mut s_pos as *mut i32).cast(),
+                                (&mut sb_i32 as *mut i32).cast(),
+                            ];
+                            self.launch(self.fns.pf_qsa_idx_ring_commit, 1, 1, 128, &mut ca)?;
+                            let max_n_blocks = ((s_pos as usize + sb) >> 2).max(1);
+                            if max_n_blocks > 512 {
+                                let pf_sel = pf_z;
+                                let pf_scores = pf_moe_down_out;
+                                let mstride = max_n_blocks.next_multiple_of(32);
+                                let l2_sub_cap = ((self.l2_cache_bytes / 2).max(8 * 1024 * 1024)
+                                    / (mstride * 4))
+                                    .max(32);
+                                let md_f32_cap = self
+                                    .pf_scratch
+                                    .as_ref()
+                                    .map_or(b * Q4_TOP_K * Q4_D, |pf| pf.moe_down_out.byte_len / 4);
+                                let sub_cap = (md_f32_cap / mstride).min(l2_sub_cap).clamp(1, sb);
+                                let mut t0 = 0usize;
+                                while t0 < sb {
+                                    let sb_cnt = (sb - t0).min(sub_cap);
+                                    let mut iqo_sub = iqo + (t0 * 4 * 128 * 2) as u64;
+                                    let mut ibk2 = ibk_ptr;
+                                    let mut sp_sub = s_pos + t0 as i32;
+                                    let mut sb_sub = sb_cnt as i32;
+                                    let mut ms_i32 = mstride as i32;
+                                    let mut isc = pf_scores;
+                                    let mut sa: [*mut c_void; 6] = [
+                                        (&mut iqo_sub as *mut CUdeviceptr).cast(),
+                                        (&mut ibk2 as *mut CUdeviceptr).cast(),
+                                        (&mut sp_sub as *mut i32).cast(),
+                                        (&mut sb_sub as *mut i32).cast(),
+                                        (&mut ms_i32 as *mut i32).cast(),
+                                        (&mut isc as *mut CUdeviceptr).cast(),
+                                    ];
+                                    let score_gy = sb_cnt.div_ceil(32);
+                                    let wave_ctas = (self.sm_count as usize).max(16) * 3;
+                                    let score_gx = max_n_blocks
+                                        .div_ceil(32)
+                                        .min((wave_ctas / score_gy).max(1));
+                                    self.launch_pdl(
+                                        self.fns.pf_qsa_score_blocks_tc,
+                                        score_gx as u32,
+                                        score_gy as u32,
+                                        256,
+                                        &mut sa,
+                                    )?;
+                                    let mut sel_sub = pf_sel + (t0 * 512 * 4) as u64;
+                                    let mut sm_null: CUdeviceptr = 0;
+                                    let mut ra: [*mut c_void; 5] = [
+                                        (&mut isc as *mut CUdeviceptr).cast(),
+                                        (&mut sp_sub as *mut i32).cast(),
+                                        (&mut ms_i32 as *mut i32).cast(),
+                                        (&mut sel_sub as *mut CUdeviceptr).cast(),
+                                        (&mut sm_null as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch_pdl(
+                                        self.fns.pf_qsa_select_top512_fast,
+                                        1,
+                                        sb_cnt as u32,
+                                        256,
+                                        &mut ra,
+                                    )?;
+                                    t0 += sb_cnt;
+                                }
+                                sel_slot_ptr = pf_sel;
+                            }
+                        }
+                        if is_bf16_o {
+                            let mut ao_null: CUdeviceptr = 0;
+                            let mut aob = self.pf_scratch.as_ref().unwrap().x_bf16.ptr
+                                + (row0 * 4096 * 2) as u64;
+                            let mut a2: [*mut c_void; 12] = [
+                                (&mut qo as *mut CUdeviceptr).cast(),
+                                (&mut qg as *mut CUdeviceptr).cast(),
+                                (&mut kc as *mut CUdeviceptr).cast(),
+                                (&mut vc as *mut CUdeviceptr).cast(),
+                                (&mut ks as *mut CUdeviceptr).cast(),
+                                (&mut vs as *mut CUdeviceptr).cast(),
+                                (&mut ao_null as *mut CUdeviceptr).cast(),
+                                (&mut aob as *mut CUdeviceptr).cast(),
+                                (&mut s_pos as *mut i32).cast(),
+                                (&mut sb_i32 as *mut i32).cast(),
+                                (&mut ki8 as *mut i32).cast(),
+                                (&mut sel_slot_ptr as *mut CUdeviceptr).cast(),
+                            ];
+                            if self.kv_mode == 2 {
+                                self.launch(
+                                    self.fns.pf_qsa_flash_attn_nvfp4,
+                                    2,
+                                    sb as u32,
+                                    256,
+                                    &mut a2,
+                                )?;
+                            } else if sel_slot_ptr != 0 && s_pos >= 4096 {
+                                self.launch(
+                                    self.fns.pf_qsa_flash_attn_2q,
+                                    2,
+                                    (sb as u32).div_ceil(2),
+                                    128,
+                                    &mut a2,
+                                )?;
+                            } else {
+                                self.launch(
+                                    self.fns.pf_qsa_flash_attn,
+                                    2,
+                                    (sb as u32).div_ceil(4),
+                                    256,
+                                    &mut a2,
+                                )?;
+                            }
+                        } else if can_fuse_o_q || use_o_nv {
+                            let mut ao_null: CUdeviceptr = 0;
+                            let aob_slot = if use_o_nv {
+                                self.pf_scratch.as_ref().unwrap().x_bf16.ptr
+                                    + (row0 * 4096 * 2) as u64
+                            } else {
+                                0
+                            };
+                            let oq_slot = if use_o_nv {
+                                0
+                            } else {
+                                oq_base + (row0 * 1024 * 4) as u64
+                            };
+                            let osc_slot = if use_o_nv {
+                                0
+                            } else {
+                                osc_base + (row0 * 32 * 4) as u64
+                            };
+                            let mut qf = if use_o_nv { -1 } else { o_qfmt };
+                            if sel_slot_ptr == 0 {
+                                let mut aob = aob_slot;
+                                let mut oq = oq_slot;
+                                let mut osc = osc_slot;
+                                let mut a2: [*mut c_void; 15] = [
+                                    (&mut qo as *mut CUdeviceptr).cast(),
+                                    (&mut qg as *mut CUdeviceptr).cast(),
+                                    (&mut kc as *mut CUdeviceptr).cast(),
+                                    (&mut vc as *mut CUdeviceptr).cast(),
+                                    (&mut ks as *mut CUdeviceptr).cast(),
+                                    (&mut vs as *mut CUdeviceptr).cast(),
+                                    (&mut ao_null as *mut CUdeviceptr).cast(),
+                                    (&mut aob as *mut CUdeviceptr).cast(),
+                                    (&mut oq as *mut CUdeviceptr).cast(),
+                                    (&mut osc as *mut CUdeviceptr).cast(),
+                                    (&mut qf as *mut i32).cast(),
+                                    (&mut s_pos as *mut i32).cast(),
+                                    (&mut sb_i32 as *mut i32).cast(),
+                                    (&mut ki8 as *mut i32).cast(),
+                                    (&mut sel_slot_ptr as *mut CUdeviceptr).cast(),
+                                ];
+                                if use_fp4_tc {
+                                    self.launch_pdl(
+                                        self.fns.pf_qsa_flash_attn_2q_sparse_fp4,
+                                        2,
+                                        (sb as u32).div_ceil(2),
+                                        128,
+                                        &mut a2,
+                                    )?;
+                                } else {
+                                    self.launch_pdl(
+                                        self.fns.pf_qsa_flash_attn_2q_pdl,
+                                        2,
+                                        (sb as u32).div_ceil(4),
+                                        256,
+                                        &mut a2,
+                                    )?;
+                                }
+                            } else {
+                                let dense_b = (2048 - s_pos).clamp(0, sb_i32) as usize;
+                                if dense_b > 0 {
+                                    let mut aob_d = aob_slot;
+                                    let mut oq_d = oq_slot;
+                                    let mut osc_d = osc_slot;
+                                    let mut bb_d = dense_b as i32;
+                                    let mut sel_null: CUdeviceptr = 0;
+                                    let mut a_dense: [*mut c_void; 15] = [
+                                        (&mut qo as *mut CUdeviceptr).cast(),
+                                        (&mut qg as *mut CUdeviceptr).cast(),
+                                        (&mut kc as *mut CUdeviceptr).cast(),
+                                        (&mut vc as *mut CUdeviceptr).cast(),
+                                        (&mut ks as *mut CUdeviceptr).cast(),
+                                        (&mut vs as *mut CUdeviceptr).cast(),
+                                        (&mut ao_null as *mut CUdeviceptr).cast(),
+                                        (&mut aob_d as *mut CUdeviceptr).cast(),
+                                        (&mut oq_d as *mut CUdeviceptr).cast(),
+                                        (&mut osc_d as *mut CUdeviceptr).cast(),
+                                        (&mut qf as *mut i32).cast(),
+                                        (&mut s_pos as *mut i32).cast(),
+                                        (&mut bb_d as *mut i32).cast(),
+                                        (&mut ki8 as *mut i32).cast(),
+                                        (&mut sel_null as *mut CUdeviceptr).cast(),
+                                    ];
+                                    if use_fp4_tc {
+                                        self.launch_pdl(
+                                            self.fns.pf_qsa_flash_attn_2q_sparse_fp4,
+                                            2,
+                                            (dense_b as u32).div_ceil(2),
+                                            128,
+                                            &mut a_dense,
+                                        )?;
+                                    } else {
+                                        self.launch_pdl(
+                                            self.fns.pf_qsa_flash_attn_2q_pdl,
+                                            2,
+                                            (dense_b as u32).div_ceil(4),
+                                            256,
+                                            &mut a_dense,
+                                        )?;
+                                    }
+                                }
+                                if sb > dense_b {
+                                    let sparse_b = sb - dense_b;
+                                    let mut qo_s = qo + (dense_b * 4096 * 4) as u64;
+                                    let mut qg_s = qg + (dense_b * 4096 * 4) as u64;
+                                    let mut aob_s = if use_o_nv {
+                                        aob_slot + (dense_b * 4096 * 2) as u64
+                                    } else {
+                                        0
+                                    };
+                                    let mut oq_s = if use_o_nv {
+                                        0
+                                    } else {
+                                        oq_slot + (dense_b * 1024 * 4) as u64
+                                    };
+                                    let mut osc_s = if use_o_nv {
+                                        0
+                                    } else {
+                                        osc_slot + (dense_b * 32 * 4) as u64
+                                    };
+                                    let mut sp_s = s_pos + dense_b as i32;
+                                    let mut bb_s = sparse_b as i32;
+                                    let mut sel_s = sel_slot_ptr + (dense_b * 512 * 4) as u64;
+                                    let mut a_sparse: [*mut c_void; 15] = [
+                                        (&mut qo_s as *mut CUdeviceptr).cast(),
+                                        (&mut qg_s as *mut CUdeviceptr).cast(),
+                                        (&mut kc as *mut CUdeviceptr).cast(),
+                                        (&mut vc as *mut CUdeviceptr).cast(),
+                                        (&mut ks as *mut CUdeviceptr).cast(),
+                                        (&mut vs as *mut CUdeviceptr).cast(),
+                                        (&mut ao_null as *mut CUdeviceptr).cast(),
+                                        (&mut aob_s as *mut CUdeviceptr).cast(),
+                                        (&mut oq_s as *mut CUdeviceptr).cast(),
+                                        (&mut osc_s as *mut CUdeviceptr).cast(),
+                                        (&mut qf as *mut i32).cast(),
+                                        (&mut sp_s as *mut i32).cast(),
+                                        (&mut bb_s as *mut i32).cast(),
+                                        (&mut ki8 as *mut i32).cast(),
+                                        (&mut sel_s as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch_pdl(
+                                        if self.kv_mode == 1 {
+                                            self.fns.pf_qsa_flash_attn_2q_sparse_i8
+                                        } else if use_fp4_tc {
+                                            self.fns.pf_qsa_flash_attn_2q_sparse_fp4
+                                        } else {
+                                            self.fns.pf_qsa_flash_attn_2q_sparse
+                                        },
+                                        2,
+                                        (sparse_b as u32).div_ceil(2),
+                                        128,
+                                        &mut a_sparse,
+                                    )?;
+                                }
+                            }
+                        } else {
+                            let mut ao = pf_attn_out + (row0 * 4096 * 4) as u64;
+                            let mut aob_null: CUdeviceptr = 0;
+                            let mut a2: [*mut c_void; 12] = [
+                                (&mut qo as *mut CUdeviceptr).cast(),
+                                (&mut qg as *mut CUdeviceptr).cast(),
+                                (&mut kc as *mut CUdeviceptr).cast(),
+                                (&mut vc as *mut CUdeviceptr).cast(),
+                                (&mut ks as *mut CUdeviceptr).cast(),
+                                (&mut vs as *mut CUdeviceptr).cast(),
+                                (&mut ao as *mut CUdeviceptr).cast(),
+                                (&mut aob_null as *mut CUdeviceptr).cast(),
+                                (&mut s_pos as *mut i32).cast(),
+                                (&mut sb_i32 as *mut i32).cast(),
+                                (&mut ki8 as *mut i32).cast(),
+                                (&mut sel_slot_ptr as *mut CUdeviceptr).cast(),
+                            ];
+                            if self.kv_mode == 2 {
+                                self.launch(
+                                    self.fns.pf_qsa_flash_attn_nvfp4,
+                                    2,
+                                    sb as u32,
+                                    256,
+                                    &mut a2,
+                                )?;
+                            } else if sel_slot_ptr != 0 && s_pos >= 4096 {
+                                self.launch(
+                                    self.fns.pf_qsa_flash_attn_2q,
+                                    2,
+                                    (sb as u32).div_ceil(2),
+                                    128,
+                                    &mut a2,
+                                )?;
+                            } else {
+                                self.launch(
+                                    self.fns.pf_qsa_flash_attn,
+                                    2,
+                                    (sb as u32).div_ceil(4),
+                                    256,
+                                    &mut a2,
+                                )?;
+                            }
+                        }
+                    }
+                    // Single batched `o_proj` across all `B_tot` rows (`1x` weight read)!
+                    if let (true, DenseWeight::Bf16(op_buf), Some(pf_ref)) =
+                        (is_bf16_o, o_proj, self.pf_scratch.as_ref())
+                    {
+                        pf_ref.x_bf16_src.set(0);
+                        self.pf_gemm_bf16_from_xb(
+                            op_buf.ptr,
+                            pf_ref.x_bf16.ptr,
+                            pf_branch,
+                            0,
+                            b_i32,
+                            Q4_D as i32,
+                            4096,
+                            0,
+                        )?;
+                        return Ok(false);
+                    }
+                    if let (true, Some(out_nv), Some(pf_ref)) =
+                        (use_o_nv, pf_o_nv, self.pf_scratch.as_ref())
+                    {
+                        pf_ref.x_bf16_src.set(0);
+                        let x_codes = pf_ref.flist_xq.ptr;
+                        let x_sc = pf_ref.flist_xq.ptr + (b * 2048) as u64;
+                        let x_gs = pf_ref.flist_xsc.ptr;
+                        self.pf_launch_quant_nvfp4_1term(
+                            pf_ref.x_bf16.ptr,
+                            x_codes,
+                            x_sc,
+                            x_gs,
+                            b,
+                            4096,
+                            true,
+                        )?;
+                        self.pf_launch_nvfp4_streamk(
+                            out_nv,
+                            x_codes,
+                            x_sc,
+                            x_gs,
+                            pf_branch,
+                            0,
+                            b_i32,
+                            4096,
+                            Q4_D as i32,
+                            Q4_D as i32,
+                            0,
+                            0,
+                            if want_branch_bf16 { 0x200 } else { 0 },
+                        )?;
+                        return Ok(want_branch_bf16);
+                    }
+                    if can_fuse_o_q {
+                        if let Some((is_fp8_o, (oi, os))) = pf_o_plane {
+                            self.pf_launch_w8a8_streamk(
+                                oi.ptr,
+                                os.ptr,
+                                oq_base,
+                                osc_base,
+                                pf_branch,
+                                0,
+                                0,
+                                0,
+                                b_i32,
+                                4096,
+                                Q4_D as i32,
+                                0,
+                                0,
+                                0,
+                                1,
+                                (if is_fp8_o { 0x100 } else { 0 })
+                                    | (if want_branch_bf16 { 0x200 } else { 0 }),
+                            )?;
+                            return Ok(want_branch_bf16);
+                        }
+                        if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                            pf_ref.x_q8_src.set(pf_attn_out);
+                            pf_ref.x_quant_fmt.set(o_qfmt);
+                        }
+                        self.pf_gemm_dense(
+                            o_proj,
+                            pf_attn_out,
+                            pf_branch,
+                            b_i32,
+                            Q4_D as i32,
+                            4096,
+                            0,
+                        )?;
+                        return Ok(false);
+                    }
+                    if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                        pf_ref.x_q8_src.set(0);
+                        pf_ref.x_quant_fmt.set(-1);
+                    }
+                    self.pf_gemm_dense(
+                        o_proj,
+                        pf_attn_out,
+                        pf_branch,
+                        b_i32,
+                        Q4_D as i32,
+                        4096,
+                        0,
+                    )?;
+                    return Ok(false);
                 }
                 let mut qp = pf_qkv;
                 let mut kp = pf_k_tmp;

@@ -1,0 +1,88 @@
+{
+  "issue": 755,
+  "date": "2026-12-12",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": ["sm_120a", "sm_121a"],
+  "model": "Qwen4-35B-A3B NVFP4 (PresetB-Q6Q8, 40/40 VRAM)",
+  "decision": "KEEP",
+  "abba_n": 6,
+  "workloads": [
+    {
+      "name": "C=16x64",
+      "slots": 16,
+      "prompt_len": 64,
+      "total_tokens": 1024,
+      "seq_median_ms": 343.17,
+      "seq_tok_per_s": 2983.9,
+      "rag_median_ms": 51.13,
+      "rag_tok_per_s": 20028.2,
+      "speedup": 6.71,
+      "wins": 6,
+      "trials": 6,
+      "zero_ulp": true
+    },
+    {
+      "name": "C=16x128",
+      "slots": 16,
+      "prompt_len": 128,
+      "total_tokens": 2048,
+      "seq_median_ms": 352.19,
+      "seq_tok_per_s": 5815.0,
+      "rag_median_ms": 83.97,
+      "rag_tok_per_s": 24388.9,
+      "speedup": 4.19,
+      "wins": 6,
+      "trials": 6,
+      "zero_ulp": true
+    },
+    {
+      "name": "C=16x256",
+      "slots": 16,
+      "prompt_len": 256,
+      "total_tokens": 4096,
+      "seq_median_ms": 399.87,
+      "seq_tok_per_s": 10243.4,
+      "rag_median_ms": 142.58,
+      "rag_tok_per_s": 28727.3,
+      "speedup": 2.80,
+      "wins": 6,
+      "trials": 6,
+      "zero_ulp": true
+    },
+    {
+      "name": "C=16x512",
+      "slots": 16,
+      "prompt_len": 512,
+      "total_tokens": 8192,
+      "seq_median_ms": 505.26,
+      "seq_tok_per_s": 16213.3,
+      "rag_median_ms": 273.79,
+      "rag_tok_per_s": 29920.3,
+      "speedup": 1.85,
+      "wins": 6,
+      "trials": 6,
+      "zero_ulp": true
+    }
+  ],
+  "c1_non_regression_16k_nvfp4": {
+    "runs_ms": [612.77, 584.44, 585.62],
+    "warm_tok_per_s": [28033.6, 27977.1],
+    "prefill_logits_sha256": "50feb7f029eb6d9282f941184b94d00185e08966fc81d04c761e25c3789ceff0",
+    "tokens_sha256": "28b6d3cb4e7a3a87e715ab607ac3af228088e3181aa34a87d7582a993f1f92c4",
+    "final_logits_sha256": "a16d6791727aecf6c60523836d16c27fde7e17fa6bddd1a2f4d9a51b29f1bc71"
+  },
+  "nsys_gdn_sweep": {
+    "seq_launches": 15360,
+    "seq_gpu_ms": 240.88,
+    "rag_launches": 960,
+    "rag_gpu_ms": 161.13,
+    "launch_reduction_x": 16.0,
+    "gpu_time_delta_pct": -33.1
+  },
+  "sanitizer": {
+    "tool": "compute-sanitizer --tool memcheck --padding 65536 --error-exitcode 77",
+    "isolated_0ulp_errors": 0,
+    "full_model_parity_errors": 0
+  },
+  "lean_theorems_total": 2893
+}

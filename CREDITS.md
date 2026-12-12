@@ -720,6 +720,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Tracking recurring interior prompt edit divergence offsets (`div_pos = common_prefix_len(prev, cur)`) and placing an aligned interior prefix checkpoint (`floor_aligned(div_pos, chunk_rows)`) before the edit locus so subsequent edits reuse `[0, aligned_pos)` at `0-ULP` with zero overhead on append-only workloads.
 - **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/sticky_slot.rs` (`interior_checkpoint_pos`, `EditBoundaryTracker`, `StickySlotTable::observe_interior_edit`), `crates/leansonic-cli/src/serve_qwen4.rs` (`Q4SlotCacheManager::{recommended_interior_ckpt, save_interior_checkpoint}`), and `spec/LeanSonic/Proofs/ServingAndPrompt.lean` (`interior_checkpoint_aligned_and_bounded_787`); zero external code copied.
 
+### Ragged Multi-Slot Batched Prefill & Vectorized Scalar-Decay WY GDN (`#755`)
+
+- **Project:** `kindlingai/tessera` (`MIT License`, `PR #2973`)
+- **Ideas we learned from:**
+  - Packing `C = 2..32` variable-length slot slices into a zero-padding ragged multi-slot wave with per-slot / per-chunk metadata (`slot_meta`, `slot_chunks`, `chunk_meta`, `tile16_meta`) so all dense/HC/QKV/MoE/LM-head weights are read `1x` instead of `Cx`, paired with a 2-warp vectorized `__shfl_up_sync` scalar-decay prefix scan inside Chunk-64 WY GDN.
+- **Clean-room implementation:** Implemented independently for LeanSonic in `kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh` (`q4_ms_gdn_conv_norm_ragged`, `q4_ms_gdn_conv_commit_ragged`, `q4_ms_ragged_gather_tail`), `kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh` (`q4_ms_gdn_wy_ragged_prep`, `q4_ms_gdn_wy_ragged_rec`, `q4_ms_gdn_wy_ragged_prep_fp8`, `q4_ms_gdn_wy_ragged_rec_fp8`), `crates/leansonic-core/src/qwen4_gpu/{mod,gdn_qsa,prefill,multiseq}.rs` (`prefill_ragged_slots`), `crates/leansonic-cli/src/serve_qwen4.rs`, and `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean`; zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
