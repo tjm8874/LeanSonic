@@ -1101,4 +1101,29 @@ theorem q4_df2_compact_row_id_guard_and_zero_ulp_732
     omega
   · cases hSome
 
+/-- Window-consistent SuffixDrafter bypass threshold (`Issue #788`): for verify window
+    `W = 1 + cap` (so `copy_run` returns at most `cap` proposals), require `min(cap, 8)`
+    proposals to replace a GPU drafter launch (`W = 8 / cap = 7 => 7`, `W >= 9 => 8`). -/
+def suffixFillThreshold (cap : Nat) : Nat :=
+  Nat.min cap 8
+
+/-- **Theorem (`suffix_fill_threshold_reachable_788`, Issue #788)**:
+    1. Reachability: for every `cap >= 1`, `1 ≤ suffixFillThreshold cap ≤ cap`, eliminating the
+       unreachable `c.len() >= 8` dead branch at `W = 8` (`cap = 7`).
+    2. Window-8 exactness: `suffixFillThreshold 7 = 7` (7 verbatim proposals trigger bypass) and
+       `suffixFillThreshold 15 = 8` (`W = 16` preserves `>= 8`).
+    3. `0-ULP` invariance: bypassing DFlash 2 via `SuffixDrafter` in single-slot or multi-slot
+       batched verify changes draft proposals only and preserves exact `soloGreedy` token emission. -/
+theorem suffix_fill_threshold_reachable_788
+    (f : List Nat → Nat) (h d : List Nat) (cap : Nat) (hcap : 1 ≤ cap) :
+    1 ≤ suffixFillThreshold cap ∧
+    suffixFillThreshold cap ≤ cap ∧
+    suffixFillThreshold 7 = 7 ∧
+    suffixFillThreshold 15 = 8 ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨?_, ?_, by decide, by decide, verifyEmit_eq_soloGreedy f h d⟩
+  · simp [suffixFillThreshold, Nat.min_def]
+    split <;> omega
+  · exact Nat.min_le_left cap 8
+
 end LeanSonic.Proofs

@@ -298,9 +298,15 @@ fn run_qwen4(
                         };
                         if batch_k >= 1 && eng.can_verify_batch_slots(&active, 1 + batch_k) {
                             let active_toks: Vec<u32> = active.iter().map(|&s| cur[s]).collect();
+                            let active_hists: Vec<&[u32]> =
+                                active.iter().map(|&s| hists[s].as_slice()).collect();
                             let ts = Instant::now();
-                            let batch_res =
-                                eng.spec_decode_batch_slots(&active, &active_toks, batch_k)?;
+                            let batch_res = eng.spec_decode_batch_slots_with_histories(
+                                &active,
+                                &active_toks,
+                                Some(&active_hists),
+                                batch_k,
+                            )?;
                             let b_ms = ts.elapsed().as_secs_f64() * 1e3;
                             let mut obs: Vec<(usize, usize, usize)> =
                                 Vec::with_capacity(active.len());

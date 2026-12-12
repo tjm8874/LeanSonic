@@ -698,6 +698,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Auditing `__ldcs` / `st.global.cs` non-polluting streaming on norm/gate kernels (`Tessera #2957`, `#2961`) and dynamic SMEM `<= 64 KiB` carveout cliffs (`Tessera #2955`, `#2958`) via independent `N = 5` ABBA `KEEP/REVERT` gating.
 - **Clean-room implementation:** Implemented independently for LeanSonic in `kernels/include/qwen4/{01_helpers_and_decode.cuh,03_prefill_moe_and_multiseq.cuh,08_prefill_28k_w8a8_w4a4.cuh}` (`q4_redux_max_u32`, `q4_warp_max_redux`, `q4_router_warp0_top8_bitonic_redux` — `KEEP` after 6/6 ABBA wins at `100% 0-ULP`; Tracks 2 & 3 audited and cleanly `REVERT`ed per ABBA gate) and `spec/LeanSonic/Proofs/BitExactKernelEquiv.lean` (`q4_router_bitonic_redux_tiebreak_deterministic_751`, `q4_dynamic_smem_64kib_audit_envelope_751`); zero external code copied.
 
+### Qwen4 `W = 8` (`spec_k = 7`) `SuffixDrafter` Threshold Fix & Batch DFlash 2 Bypass (`#788`)
+
+- **Project:** `jesdga95/basalt` (`MIT License`, `PR #2366`)
+- **Ideas we learned from:**
+  - Identifying the unreachable `c.len() >= 8` dead branch whenever verify window `W = 8` caps draft length at `max_k = W - 1 = 7`, and unifying the prompt-lookup drafter-skip threshold via a single window-consistent `fill_tokens` helper (`min(cap, 8)`).
+- **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/qwen4_mtp.rs` (`suffix_fill_threshold`, `select_exact_copy_draft`, `try_batch_suffix_drafts`), `crates/leansonic-core/src/qwen4_gpu/multiseq_verify.rs` (`spec_decode_batch_slots_with_histories`), `crates/leansonic-cli/src/{serve_qwen4.rs,multiseq.rs}`, and `spec/LeanSonic/Proofs/SpecVerify.lean` (`suffix_fill_threshold_reachable_788`); zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects

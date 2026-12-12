@@ -1897,6 +1897,20 @@ impl Qwen4GpuEngine {
         cur_toks: &[u32],
         k_draft: usize,
     ) -> Result<Vec<(Vec<u32>, usize, usize)>, String> {
+        self.spec_decode_batch_slots_with_histories(slots, cur_toks, None, k_draft)
+    }
+
+    /// Multi-Slot (`C in 2..=32`) Speculative Decode Step with optional per-slot `SuffixDrafter`
+    /// bypass (`Issue #788`, `0-ULP == C=1`): when `histories` is provided and every active slot
+    /// has a high-confidence verbatim suffix match (`>= suffix_fill_threshold(k)`), skips
+    /// `df2.draft_tokens_batch` completely and proceeds directly to `verify_batch_slots`.
+    pub fn spec_decode_batch_slots_with_histories(
+        &mut self,
+        slots: &[usize],
+        cur_toks: &[u32],
+        histories: Option<&[&[u32]]>,
+        k_draft: usize,
+    ) -> Result<Vec<(Vec<u32>, usize, usize)>, String> {
         let c = slots.len();
         let k = k_draft.clamp(1, 7);
         let m_per = 1 + k;
@@ -1918,7 +1932,19 @@ impl Qwen4GpuEngine {
         let embed_ptr = self.embed_tokens.dev_ptr();
         let mut all_toks: Vec<[u32; 8]> = vec![[0u32; 8]; c];
         let mut max_drafted = 1usize;
-        {
+        let suffix_batch = histories.and_then(|hists| {
+            let positions: Vec<usize> = slots.iter().map(|&sl| self.slot_pos(sl)).collect();
+            super::mtp::try_batch_suffix_drafts(hists, cur_toks, &positions, k)
+        });
+        if let Some(batch_toks) = suffix_batch {
+            for (si, toks) in batch_toks.into_iter().enumerate() {
+                max_drafted = max_drafted.max(toks.len());
+                all_toks[si][0] = cur_toks[si];
+                for j in 0..k {
+                    all_toks[si][1 + j] = toks.get(j).copied().unwrap_or(cur_toks[si]);
+                }
+            }
+        } else {
             let df2 = self.dflash2.as_mut().unwrap();
             if let Some(cert_ref) = self.cert_head.as_ref() {
                 let batch_toks = df2.draft_tokens_batch(embed_ptr, cert_ref, slots, cur_toks, k)?;
