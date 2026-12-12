@@ -1,0 +1,76 @@
+{
+  "issue": 772,
+  "date_utc": "2026-12-12",
+  "feature_toggle": "LEANSONIC_VRAM_ARENA",
+  "attribution": "Niko1221/Strata#9395 (MIT License, clean-room adaptation)",
+  "driver_version": "595.99.02",
+  "cuda_driver_suballoc_max_bytes": 1048576,
+  "cuda_phys_granule_bytes": 2097152,
+  "lean_theorems_total": 2925,
+  "lean_modules": 42,
+  "lean_sorry": 0,
+  "memcheck_padding_65536_errors": 0,
+  "vram_measurements_mib": {
+    "rtx5070ti_64x1p25mib_canary": {
+      "arena_off": 128.0,
+      "arena_on": 80.0,
+      "reclaimed_mib": 48.0,
+      "leaked_mib": 0.0
+    },
+    "pro5000_inkling2_mini": {
+      "arena_off_gib": 17.60,
+      "arena_on_gib": 17.51,
+      "reclaimed_mib": 92.2,
+      "parity_0ulp": true
+    },
+    "pro5000_qwen4_flist_3bpw_40of40": {
+      "arena_off": 22327.25,
+      "arena_on": 22247.25,
+      "reclaimed_mib": 80.0,
+      "logits_fnv": "0x68560de8543041db",
+      "parity_0ulp": true
+    },
+    "budget16gb_qwen4_flist_3bpw_36of40": {
+      "arena_off": 14319.25,
+      "arena_on": 14257.25,
+      "reclaimed_mib": 62.0,
+      "logits_fnv": "0x9f023e4ad391dc7b",
+      "parity_0ulp": true
+    },
+    "pro5000_qwen4_nvfp4_presetb_df2": {
+      "base_off": 28173.25,
+      "base_on": 28163.25,
+      "base_reclaimed_mib": 10.0,
+      "post_df2_free_off": 43847.0,
+      "post_df2_free_on": 43855.0,
+      "net_reclaimed_mib": 8.0,
+      "logits_fnv": "0x540e71c7e2a023be",
+      "parity_0ulp": true
+    },
+    "pro5000_qwen4_nvfp4_preseta_df2": {
+      "base_off": 28481.25,
+      "base_on": 28471.25,
+      "base_reclaimed_mib": 10.0,
+      "post_df2_free_off": 43539.0,
+      "post_df2_free_on": 43547.0,
+      "net_reclaimed_mib": 8.0,
+      "logits_fnv": "0x540e71c7e2a023be",
+      "parity_0ulp": true
+    },
+    "budget16gb_qwen4_nvfp4_preseta_df2": {
+      "df2_off": 692.0,
+      "df2_on": 690.0,
+      "post_df2_free_off": 57623.0,
+      "post_df2_free_on": 57623.0,
+      "net_reclaimed_mib": 0.0,
+      "logits_fnv": "0x4af57dea2d10e125",
+      "parity_0ulp": true
+    }
+  },
+  "abba_n5": {
+    "pro5000_qwen4_c1_solo_dec_tps": {"off_med": 276.5, "on_med": 276.2, "delta_pct": -0.11, "sha_match": true},
+    "pro5000_qwen4_c1_dflash2_dec_tps": {"off_med": 1001.8, "on_med": 1000.1, "delta_pct": -0.17, "sha_match": true},
+    "pro5000_qwen4_c16_multislot_slot_tps": {"off_med": 77.8, "on_med": 77.9, "delta_pct": 0.13, "sha_match": true},
+    "rtx5070ti_inkling2_c1_solo_dec_tps": {"off_med": 101.1, "on_med": 101.2, "delta_pct": 0.10, "sha_match": true}
+  }
+}

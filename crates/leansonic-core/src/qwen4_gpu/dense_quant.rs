@@ -387,6 +387,28 @@ impl BlockQuantGpu {
         })
     }
 
+    pub fn from_host_in_pool(
+        pool: &mut crate::cuda_ffi::DeviceArenaPool,
+        h: &QuantizedPlaneHost,
+    ) -> Result<Self, String> {
+        let main = pool.from_host_bytes(&h.main)?;
+        let aux = if h.aux.is_empty() {
+            None
+        } else {
+            Some(pool.from_host_bytes(&h.aux)?)
+        };
+        let sc_bytes = unsafe {
+            core::slice::from_raw_parts(h.scales_f16.as_ptr().cast::<u8>(), h.scales_f16.len() * 2)
+        };
+        let scales_f16 = pool.from_host_bytes(sc_bytes)?;
+        Ok(Self {
+            fmt: h.fmt,
+            main,
+            aux,
+            scales_f16,
+        })
+    }
+
     #[inline]
     pub fn byte_len(&self) -> usize {
         self.main.byte_len + self.aux.as_ref().map_or(0, |b| b.byte_len) + self.scales_f16.byte_len

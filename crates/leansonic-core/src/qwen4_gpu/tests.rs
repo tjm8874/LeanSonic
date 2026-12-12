@@ -3354,3 +3354,54 @@ fn bench_ragged_prefill_abba_755() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires Blackwell GPU and Qwen4 weights"]
+fn q4_device_arena_vram_and_0ulp_parity_772() {
+    let dir = std::env::var("Q4_TEST_MODEL_DIR").expect("set Q4_TEST_MODEL_DIR");
+    let max_ctx: usize = std::env::var("Q4_TEST_MAX_CTX")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16384);
+    let arena_on = crate::cuda_ffi::vram_arena_enabled();
+    let mut eng = Qwen4GpuEngine::load_from_dir(&dir, max_ctx).unwrap();
+    let (free_base, total_vram) = eng.ctx.mem_info().unwrap();
+    let used_base = total_vram.saturating_sub(free_base);
+    let (mut free_df2, mut used_df2) = (free_base, 0usize);
+    if let Ok(df2) = std::env::var("Q4_TEST_DF2_DIR") {
+        if !df2.trim().is_empty() {
+            eng.load_dflash2(Some(std::path::Path::new(&df2))).unwrap();
+            let (f2, _) = eng.ctx.mem_info().unwrap();
+            free_df2 = f2;
+            used_df2 = free_base.saturating_sub(f2);
+        }
+    }
+    let prompt: Vec<u32> = (0..128)
+        .map(|i| 1000 + ((i * 73 + 19) % 4096) as u32)
+        .collect();
+    let mut tok = eng.forward_prefill(&prompt, true).unwrap();
+    let mut logits = vec![0.0f32; Q4_VOCAB];
+    eng.d_logits.copy_to_host_f32(&mut logits).unwrap();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &v in &logits {
+        h ^= v.to_bits() as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut gen = vec![tok];
+    for _ in 0..15 {
+        tok = eng.forward_token(tok, true).unwrap();
+        gen.push(tok);
+    }
+    println!(
+        "ARENA_772 arena={} resident={}/40 total_mib={:.2} free_base_mib={:.2} used_base_mib={:.2} free_df2_mib={:.2} used_df2_mib={:.2} logits_fnv={:#018x} gen={:?}",
+        arena_on as u8,
+        eng.resident_layers,
+        total_vram as f64 / 1048576.0,
+        free_base as f64 / 1048576.0,
+        used_base as f64 / 1048576.0,
+        free_df2 as f64 / 1048576.0,
+        used_df2 as f64 / 1048576.0,
+        h,
+        gen
+    );
+}

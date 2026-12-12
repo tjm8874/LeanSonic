@@ -510,38 +510,46 @@ impl Qwen4GpuEngine {
         let t0 = Instant::now();
         let ctx = &self.ctx;
         let st = &self.sharded;
-        let load_mtp_bq =
-            |name: &str, fmt: dense_quant::Q4DenseFmt| -> Result<DenseWeight, String> {
-                let tv = st
-                    .get(name)
-                    .ok_or_else(|| format!("missing tensor {name}"))?;
-                if tv.dtype == "BF16" && tv.shape.len() == 2 && (tv.shape[1] & 127) == 0 {
-                    let q = dense_quant::quantize_bf16_matrix(
-                        tv.as_u16_slice(),
-                        tv.shape[0],
-                        tv.shape[1],
-                        fmt,
-                    )?;
-                    return Ok(DenseWeight::BlockQuant(
-                        dense_quant::BlockQuantGpu::from_host(ctx, &q)?,
-                    ));
-                }
-                load_dense(ctx, st, name, false)
-            };
-        let load_hc = |prefix: &str, with_inj: bool| -> Result<HyperConnGpu, String> {
+        let mut mtp_pool = crate::cuda_ffi::DeviceArenaPool::new(ctx);
+        let load_mtp_bq = |pool: &mut crate::cuda_ffi::DeviceArenaPool,
+                           name: &str,
+                           fmt: dense_quant::Q4DenseFmt|
+         -> Result<DenseWeight, String> {
+            let tv = st
+                .get(name)
+                .ok_or_else(|| format!("missing tensor {name}"))?;
+            if tv.dtype == "BF16" && tv.shape.len() == 2 && (tv.shape[1] & 127) == 0 {
+                let q = dense_quant::quantize_bf16_matrix(
+                    tv.as_u16_slice(),
+                    tv.shape[0],
+                    tv.shape[1],
+                    fmt,
+                )?;
+                return Ok(DenseWeight::BlockQuant(
+                    dense_quant::BlockQuantGpu::from_host_in_pool(pool, &q)?,
+                ));
+            }
+            load_dense(pool, st, name, false)
+        };
+        let load_hc = |pool: &mut crate::cuda_ffi::DeviceArenaPool,
+                       prefix: &str,
+                       with_inj: bool|
+         -> Result<HyperConnGpu, String> {
             Ok(HyperConnGpu {
-                hc_norm: load_bf16_vram(ctx, st, &format!("{prefix}.hc_norm.weight"))?,
+                hc_norm: load_bf16_vram(pool, st, &format!("{prefix}.hc_norm.weight"))?,
                 mix_down: load_mtp_bq(
+                    pool,
                     &format!("{prefix}.input_mix_weight_down.weight"),
                     dense_quant::Q4DenseFmt::Q8,
                 )?,
                 mix_up: load_mtp_bq(
+                    pool,
                     &format!("{prefix}.input_mix_weight_up.weight"),
                     dense_quant::Q4DenseFmt::Q8,
                 )?,
                 block_inj: if with_inj {
                     Some(load_bf16_vram(
-                        ctx,
+                        pool,
                         st,
                         &format!("{prefix}.block_inject_weight.weight"),
                     )?)
@@ -558,12 +566,12 @@ impl Qwen4GpuEngine {
         };
         let (k_scales, v_scales) = match self.kv_mode {
             2 => (
-                Some(DeviceBuf::alloc_zeroed(ctx, self.max_ctx * 2 * 8 * 2)?),
-                Some(DeviceBuf::alloc_zeroed(ctx, self.max_ctx * 2 * 8 * 2)?),
+                Some(mtp_pool.alloc_zeroed(self.max_ctx * 2 * 8 * 2)?),
+                Some(mtp_pool.alloc_zeroed(self.max_ctx * 2 * 8 * 2)?),
             ),
             1 => (
-                Some(DeviceBuf::alloc_zeroed(ctx, self.max_ctx * 4)?),
-                Some(DeviceBuf::alloc_zeroed(ctx, self.max_ctx * 4)?),
+                Some(mtp_pool.alloc_zeroed(self.max_ctx * 4)?),
+                Some(mtp_pool.alloc_zeroed(self.max_ctx * 4)?),
             ),
             _ => (None, None),
         };
@@ -572,14 +580,18 @@ impl Qwen4GpuEngine {
         let idx_proj_name = format!("{sp}.indexer.index_qk_proj.weight");
         let (index_qk_proj, idx_q_norm, idx_k_norm) = if st.get(&idx_proj_name).is_some() {
             (
-                Some(load_mtp_bq(&idx_proj_name, dense_quant::Q4DenseFmt::Q8)?),
+                Some(load_mtp_bq(
+                    &mut mtp_pool,
+                    &idx_proj_name,
+                    dense_quant::Q4DenseFmt::Q8,
+                )?),
                 Some(load_bf16_vram(
-                    ctx,
+                    &mut mtp_pool,
                     st,
                     &format!("{sp}.indexer.q_layernorm.weight"),
                 )?),
                 Some(load_bf16_vram(
-                    ctx,
+                    &mut mtp_pool,
                     st,
                     &format!("{sp}.indexer.k_layernorm.weight"),
                 )?),
@@ -588,21 +600,37 @@ impl Qwen4GpuEngine {
             (None, None, None)
         };
         let attn = AttnLayerGpu::Qsa {
-            q_proj: load_mtp_bq(&format!("{sp}.q_proj.weight"), dense_quant::Q4DenseFmt::Q8)?,
-            k_proj: load_mtp_bq(&format!("{sp}.k_proj.weight"), dense_quant::Q4DenseFmt::Q8)?,
-            v_proj: load_mtp_bq(&format!("{sp}.v_proj.weight"), dense_quant::Q4DenseFmt::Q8)?,
-            q_norm: load_bf16_vram(ctx, st, &format!("{sp}.q_norm.weight"))?,
-            k_norm: load_bf16_vram(ctx, st, &format!("{sp}.k_norm.weight"))?,
-            o_proj: load_mtp_bq(&format!("{sp}.o_proj.weight"), dense_quant::Q4DenseFmt::Q8)?,
-            k_cache: DeviceBuf::alloc_zeroed(ctx, kv_bytes)?,
-            v_cache: DeviceBuf::alloc_zeroed(ctx, kv_bytes)?,
+            q_proj: load_mtp_bq(
+                &mut mtp_pool,
+                &format!("{sp}.q_proj.weight"),
+                dense_quant::Q4DenseFmt::Q8,
+            )?,
+            k_proj: load_mtp_bq(
+                &mut mtp_pool,
+                &format!("{sp}.k_proj.weight"),
+                dense_quant::Q4DenseFmt::Q8,
+            )?,
+            v_proj: load_mtp_bq(
+                &mut mtp_pool,
+                &format!("{sp}.v_proj.weight"),
+                dense_quant::Q4DenseFmt::Q8,
+            )?,
+            q_norm: load_bf16_vram(&mut mtp_pool, st, &format!("{sp}.q_norm.weight"))?,
+            k_norm: load_bf16_vram(&mut mtp_pool, st, &format!("{sp}.k_norm.weight"))?,
+            o_proj: load_mtp_bq(
+                &mut mtp_pool,
+                &format!("{sp}.o_proj.weight"),
+                dense_quant::Q4DenseFmt::Q8,
+            )?,
+            k_cache: mtp_pool.alloc_zeroed(kv_bytes)?,
+            v_cache: mtp_pool.alloc_zeroed(kv_bytes)?,
             k_scales,
             v_scales,
             index_qk_proj,
             idx_q_norm,
             idx_k_norm,
-            idx_raw_k_ring: DeviceBuf::alloc_zeroed(ctx, 4 * 128 * 4)?,
-            idx_block_k: DeviceBuf::alloc_zeroed(ctx, max_idx_blocks * 128 * 2)?,
+            idx_raw_k_ring: mtp_pool.alloc_zeroed(4 * 128 * 4)?,
+            idx_block_k: mtp_pool.alloc_zeroed(max_idx_blocks * 128 * 2)?,
         };
 
         let gu_exp_u8 = 2 * Q4_MOE_FF * (Q4_D / 2);
@@ -838,56 +866,71 @@ impl Qwen4GpuEngine {
         let moe = MoeWeightsGpu::Nvfp4 {
             gate_up: TierBuf::Vram(DeviceBuf::from_host_bytes(ctx, &gu_bytes)?),
             gate_up_sc: TierBuf::Vram(DeviceBuf::from_host_bytes(ctx, &gu_sc)?),
-            gate_up_sc2: TierBuf::Vram(DeviceBuf::from_host_bytes(ctx, gu_sc2_b)?),
+            gate_up_sc2: TierBuf::Vram(mtp_pool.from_host_bytes(gu_sc2_b)?),
             down: TierBuf::Vram(DeviceBuf::from_host_bytes(ctx, &dn_bytes)?),
             down_sc: TierBuf::Vram(DeviceBuf::from_host_bytes(ctx, &dn_sc)?),
-            down_sc2: TierBuf::Vram(DeviceBuf::from_host_bytes(ctx, dn_sc2_b)?),
+            down_sc2: TierBuf::Vram(mtp_pool.from_host_bytes(dn_sc2_b)?),
         };
 
         let layer0 = Q4LayerGpu {
-            attn_hc: load_hc("mtp.layers.0.attn_hyper_connection", true)?,
-            mlp_hc: load_hc("mtp.layers.0.mlp_hyper_connection", true)?,
+            attn_hc: load_hc(&mut mtp_pool, "mtp.layers.0.attn_hyper_connection", true)?,
+            mlp_hc: load_hc(&mut mtp_pool, "mtp.layers.0.mlp_hyper_connection", true)?,
             ple: None,
             attn,
-            router_gate: load_bf16_vram(ctx, st, "mtp.layers.0.mlp.gate.weight")?,
+            router_gate: load_bf16_vram(&mut mtp_pool, st, "mtp.layers.0.mlp.gate.weight")?,
             shared_gate_proj: load_mtp_bq(
+                &mut mtp_pool,
                 "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
                 dense_quant::Q4DenseFmt::Q8,
             )?,
             shared_up_proj: load_mtp_bq(
+                &mut mtp_pool,
                 "mtp.layers.0.mlp.shared_expert.up_proj.weight",
                 dense_quant::Q4DenseFmt::Q8,
             )?,
             shared_down_proj: load_mtp_bq(
+                &mut mtp_pool,
                 "mtp.layers.0.mlp.shared_expert.down_proj.weight",
                 dense_quant::Q4DenseFmt::Q8,
             )?,
-            shared_gate: load_bf16_vram(ctx, st, "mtp.layers.0.mlp.shared_expert_gate.weight")?,
+            shared_gate: load_bf16_vram(
+                &mut mtp_pool,
+                st,
+                "mtp.layers.0.mlp.shared_expert_gate.weight",
+            )?,
             moe,
         };
 
         let drafter = Q4MtpDrafter {
-            pre_fc_norm_emb: load_bf16_vram(ctx, st, "mtp.pre_fc_norm_embedding.weight")?,
-            pre_fc_norm_hid: load_bf16_vram(ctx, st, "mtp.pre_fc_norm_hidden.weight")?,
-            fc_embedding: load_mtp_bq("mtp.fc_embedding.weight", dense_quant::Q4DenseFmt::Q8)?,
-            fc_hidden: load_mtp_bq("mtp.fc_hidden.weight", dense_quant::Q4DenseFmt::Q8)?,
+            pre_fc_norm_emb: load_bf16_vram(&mut mtp_pool, st, "mtp.pre_fc_norm_embedding.weight")?,
+            pre_fc_norm_hid: load_bf16_vram(&mut mtp_pool, st, "mtp.pre_fc_norm_hidden.weight")?,
+            fc_embedding: load_mtp_bq(
+                &mut mtp_pool,
+                "mtp.fc_embedding.weight",
+                dense_quant::Q4DenseFmt::Q8,
+            )?,
+            fc_hidden: load_mtp_bq(
+                &mut mtp_pool,
+                "mtp.fc_hidden.weight",
+                dense_quant::Q4DenseFmt::Q8,
+            )?,
             layer0,
-            out_hc: load_hc("mtp.hyper_connection_mixer", false)?,
-            d_emb_raw: DeviceBuf::alloc_zeroed(ctx, Q4_D * 4)?,
-            d_emb_norm: DeviceBuf::alloc_zeroed(ctx, Q4_D * 4)?,
-            d_emb_proj: DeviceBuf::alloc_zeroed(ctx, Q4_D * 4)?,
-            d_hid_norm: DeviceBuf::alloc_zeroed(ctx, Q4_HC_D * 4)?,
-            d_hid_proj: DeviceBuf::alloc_zeroed(ctx, Q4_HC_D * 4)?,
-            d_hc_cur: DeviceBuf::alloc_zeroed(ctx, Q4_HC_D * 4)?,
-            d_meta: DeviceBuf::alloc_zeroed(ctx, 8)?,
-            d_prev_hc: DeviceBuf::alloc_zeroed(ctx, Q4_HC_D * 4)?,
-            d_ring_snap: DeviceBuf::alloc_zeroed(ctx, 4 * 128 * 4)?,
-            d_commit_hc: DeviceBuf::alloc_zeroed(ctx, MTP_COMMIT_CHUNK * Q4_HC_D * 4)?,
-            d_pending_hc: DeviceBuf::alloc_zeroed(ctx, MTP_COMMIT_CHUNK * Q4_HC_D * 4)?,
+            out_hc: load_hc(&mut mtp_pool, "mtp.hyper_connection_mixer", false)?,
+            d_emb_raw: mtp_pool.alloc_zeroed(Q4_D * 4)?,
+            d_emb_norm: mtp_pool.alloc_zeroed(Q4_D * 4)?,
+            d_emb_proj: mtp_pool.alloc_zeroed(Q4_D * 4)?,
+            d_hid_norm: mtp_pool.alloc_zeroed(Q4_HC_D * 4)?,
+            d_hid_proj: mtp_pool.alloc_zeroed(Q4_HC_D * 4)?,
+            d_hc_cur: mtp_pool.alloc_zeroed(Q4_HC_D * 4)?,
+            d_meta: mtp_pool.alloc_zeroed(8)?,
+            d_prev_hc: mtp_pool.alloc_zeroed(Q4_HC_D * 4)?,
+            d_ring_snap: mtp_pool.alloc_zeroed(4 * 128 * 4)?,
+            d_commit_hc: mtp_pool.alloc_zeroed(MTP_COMMIT_CHUNK * Q4_HC_D * 4)?,
+            d_pending_hc: mtp_pool.alloc_zeroed(MTP_COMMIT_CHUNK * Q4_HC_D * 4)?,
             pending_toks: Vec::with_capacity(MTP_COMMIT_CHUNK),
-            d_commit_toks: DeviceBuf::alloc_zeroed(ctx, (self.max_ctx + 256) * 4)?,
+            d_commit_toks: mtp_pool.alloc_zeroed((self.max_ctx + 256) * 4)?,
             h_commit_toks: PinnedHostBuf::alloc_zeroed(ctx, (self.max_ctx + 256) * 4)?,
-            d_top1_out: DeviceBuf::alloc_zeroed(ctx, 512)?,
+            d_top1_out: mtp_pool.alloc_zeroed(512)?,
             h_top1_out: PinnedHostBuf::alloc_zeroed(ctx, 512)?,
             step_graph: None,
             step_graph_forbid: i32::MIN,

@@ -547,6 +547,11 @@ pub struct DeviceBuf {
     ctx: Arc<CudaContextHandle>,
     pub ptr: CUdeviceptr,
     pub byte_len: usize,
+    /// Optional backing slab when this `DeviceBuf` is a sub-slice carved from a contiguous
+    /// [`DeviceArena`] or [`DeviceArenaPool`] (`#772`). `Drop` only calls `cuMemFree_v2` on
+    /// root allocations (`arena_owner.is_none()`), so the backing slab lives strictly as long
+    /// as at least one sub-slice references it.
+    arena_owner: Option<Arc<DeviceBuf>>,
 }
 
 impl DeviceBuf {
@@ -565,7 +570,48 @@ impl DeviceBuf {
             ctx: Arc::clone(ctx),
             ptr,
             byte_len,
+            arena_owner: None,
         })
+    }
+
+    /// Carve a bounds-checked, lifetime-safe sub-slice `[offset..offset + byte_len)` out of an
+    /// arena backing allocation (`#772`).
+    pub fn subslice(
+        owner: &Arc<DeviceBuf>,
+        offset: usize,
+        byte_len: usize,
+    ) -> Result<Self, String> {
+        let end = offset
+            .checked_add(byte_len)
+            .ok_or_else(|| format!("DeviceBuf::subslice overflow: {offset} + {byte_len}"))?;
+        if end > owner.byte_len {
+            return Err(format!(
+                "DeviceBuf::subslice out of bounds: {offset} + {byte_len} > {}",
+                owner.byte_len
+            ));
+        }
+        let ptr = owner
+            .ptr
+            .checked_add(offset as u64)
+            .ok_or_else(|| format!("DeviceBuf::subslice ptr overflow: {} + {offset}", owner.ptr))?;
+        Ok(Self {
+            ctx: Arc::clone(&owner.ctx),
+            ptr,
+            byte_len,
+            arena_owner: Some(Arc::clone(owner)),
+        })
+    }
+
+    /// Returns `true` when this buffer is backed by a contiguous [`DeviceArena`] slab.
+    #[inline]
+    pub fn is_arena_backed(&self) -> bool {
+        self.arena_owner.is_some()
+    }
+
+    /// Returns the base device address of the backing arena slab, if arena-backed.
+    #[inline]
+    pub fn arena_owner_ptr(&self) -> Option<CUdeviceptr> {
+        self.arena_owner.as_ref().map(|o| o.ptr)
     }
 
     pub fn alloc_zeroed(ctx: &Arc<CudaContextHandle>, byte_len: usize) -> Result<Self, String> {
@@ -656,11 +702,497 @@ impl DeviceBuf {
 
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
-        if self.ptr != 0 {
+        if self.arena_owner.is_none() && self.ptr != 0 {
             unsafe {
                 let _ = (self.ctx.api.cuMemFree_v2)(self.ptr);
             }
         }
+    }
+}
+
+/// Physical VRAM granule size on NVIDIA CUDA 13.x / Blackwell (`sm_120+`): `2 MiB`.
+/// Empirically verified via `cuMemGetInfo_v2` on Driver `595.99.02` (`RTX PRO 5000` & `RTX 5070 Ti`):
+/// - `bytes <= 1 MiB` (`1,048,576 B`): sub-allocated internally by the CUDA driver (`0 B` rounding waste).
+/// - `bytes > 1 MiB`: rounded up to multiples of `2 MiB` (`⌈bytes / 2 MiB⌉ × 2 MiB`).
+pub const CUDA_PHYS_GRANULE_BYTES: usize = 2 * 1024 * 1024;
+/// Empirical CUDA 13.x driver internal sub-allocator threshold (`1 MiB = 1,048,576 B`).
+/// Allocations `<= 1 MiB` already pack with `0 B` rounding waste in the driver; pooling only
+/// `> 1 MiB` non-2MiB-multiple allocations avoids introducing fixed-slab tail slack.
+pub const CUDA_DRIVER_SUBALLOC_MAX_BYTES: usize = 1024 * 1024;
+/// Default sub-slice alignment inside [`DeviceArena`] / [`DeviceArenaPool`] (`256 B`):
+/// satisfies CUDA `cuMemAlloc_v2` alignment, Blackwell TMA `16 B` alignment, and FP8/NVFP4
+/// `128 B` alignment simultaneously.
+pub const DEVICE_ARENA_DEFAULT_ALIGN: usize = 256;
+/// Optional 4 KiB page alignment for sub-slices requiring page-granule boundaries.
+pub const DEVICE_ARENA_PAGE_ALIGN: usize = 4096;
+/// Default slab size for dynamic [`DeviceArenaPool`] (`4 MiB = 2 × 2 MiB` exact granules).
+pub const DEVICE_ARENA_DEFAULT_SLAB_BYTES: usize = 4 * 1024 * 1024;
+
+/// Runtime toggle for contiguous `DeviceArena` VRAM sub-allocation (`#772`).
+/// Enabled by default; set `LEANSONIC_VRAM_ARENA=0` (or `false`) for pure A/B comparison.
+pub fn vram_arena_enabled() -> bool {
+    std::env::var("LEANSONIC_VRAM_ARENA")
+        .ok()
+        .is_none_or(|v| !(v.trim() == "0" || v.trim().eq_ignore_ascii_case("false")))
+}
+
+/// Checked alignment rounding `⌈n / align⌉ * align` for any non-zero power-of-two `align`.
+#[inline]
+pub const fn align_up(n: usize, align: usize) -> Option<usize> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    let mask = align - 1;
+    match n.checked_add(mask) {
+        Some(v) => Some(v & !mask),
+        None => None,
+    }
+}
+
+/// Physical VRAM footprint of a single `cuMemAlloc_v2(bytes)` call under `2 MiB` CUDA granules.
+#[inline]
+pub const fn cuda_granule_bytes(bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    bytes.div_ceil(CUDA_PHYS_GRANULE_BYTES) * CUDA_PHYS_GRANULE_BYTES
+}
+
+/// Empirical physical VRAM footprint on NVIDIA CUDA 13.x / Blackwell Driver `595.99.02`:
+/// - `bytes <= 1 MiB`: packed inside the driver's internal small-block allocator (`0 B` granule waste).
+/// - `bytes > 1 MiB`: rounded up to `2 MiB` physical granules (`cuda_granule_bytes(bytes)`).
+#[inline]
+pub const fn cuda_driver_phys_bytes(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else if bytes <= CUDA_DRIVER_SUBALLOC_MAX_BYTES {
+        bytes
+    } else {
+        cuda_granule_bytes(bytes)
+    }
+}
+
+/// Exact granule-model VRAM savings for packing `sizes` into one `align`-aligned contiguous arena:
+/// returns `(individual_granule_sum, arena_granule_bytes, saved_bytes)`.
+pub fn exact_arena_granule_savings(sizes: &[usize], align: usize) -> (usize, usize, usize) {
+    let align = align.max(DEVICE_ARENA_DEFAULT_ALIGN);
+    let mut individual_sum = 0usize;
+    let mut packed_cursor = 0usize;
+    for &sz in sizes {
+        individual_sum = individual_sum.saturating_add(cuda_granule_bytes(sz));
+        let aligned_start = align_up(packed_cursor, align).unwrap_or(usize::MAX);
+        packed_cursor = aligned_start.saturating_add(sz);
+    }
+    let arena_bytes = cuda_granule_bytes(packed_cursor);
+    let saved = individual_sum.saturating_sub(arena_bytes);
+    (individual_sum, arena_bytes, saved)
+}
+
+/// Handle returned by [`DeviceArenaPlan::reserve`] to claim a sub-slice from [`DeviceArena`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaSliceId(usize);
+
+#[derive(Clone, Copy, Debug)]
+struct PlannedSlice {
+    offset: usize,
+    byte_len: usize,
+    align: usize,
+}
+
+/// Two-pass contiguous VRAM arena planner (`#772`).
+///
+/// Pass 1 calls [`reserve`](Self::reserve) / [`reserve_aligned`](Self::reserve_aligned) to lay out
+/// strictly disjoint, `>= 256 B`-aligned sub-slices with checked arithmetic.
+/// Pass 2 calls [`build_zeroed`](Self::build_zeroed) or [`build_uninit`](Self::build_uninit) to
+/// issue ONE `cuMemAlloc_v2` (or individual allocations when `LEANSONIC_VRAM_ARENA=0`).
+pub struct DeviceArenaPlan {
+    default_align: usize,
+    max_align: usize,
+    cursor: usize,
+    slices: Vec<PlannedSlice>,
+}
+
+impl DeviceArenaPlan {
+    pub fn new(align: usize) -> Result<Self, String> {
+        let default_align = align.max(DEVICE_ARENA_DEFAULT_ALIGN);
+        if !default_align.is_power_of_two() {
+            return Err(format!(
+                "DeviceArenaPlan alignment must be a power of two, got {default_align}"
+            ));
+        }
+        Ok(Self {
+            default_align,
+            max_align: default_align,
+            cursor: 0,
+            slices: Vec::new(),
+        })
+    }
+
+    pub fn reserve(&mut self, byte_len: usize) -> Result<ArenaSliceId, String> {
+        self.reserve_aligned(byte_len, self.default_align)
+    }
+
+    pub fn reserve_aligned(
+        &mut self,
+        byte_len: usize,
+        align: usize,
+    ) -> Result<ArenaSliceId, String> {
+        let eff_align = align.max(self.default_align);
+        if !eff_align.is_power_of_two() {
+            return Err(format!(
+                "DeviceArenaPlan slice alignment must be a power of two, got {eff_align}"
+            ));
+        }
+        let offset = align_up(self.cursor, eff_align).ok_or_else(|| {
+            format!(
+                "DeviceArenaPlan cursor overflow aligning {} to {eff_align}",
+                self.cursor
+            )
+        })?;
+        // Reserve at least 16 bytes for empty slices so distinct handles never alias the same byte.
+        let span = byte_len.max(16);
+        let next_cursor = offset
+            .checked_add(span)
+            .ok_or_else(|| format!("DeviceArenaPlan cursor overflow: {offset} + {span}"))?;
+        let id = ArenaSliceId(self.slices.len());
+        self.slices.push(PlannedSlice {
+            offset,
+            byte_len,
+            align: eff_align,
+        });
+        self.cursor = next_cursor;
+        if eff_align > self.max_align {
+            self.max_align = eff_align;
+        }
+        Ok(id)
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.cursor
+    }
+
+    /// Returns `(offset, byte_len)` for a reserved slice (useful for tests/audits).
+    #[inline]
+    pub fn slice_layout(&self, id: ArenaSliceId) -> (usize, usize) {
+        let s = self.slices[id.0];
+        (s.offset, s.byte_len)
+    }
+
+    /// Predicted real CUDA 13.x driver physical VRAM savings (`> 0` only when merging avoids
+    /// `> 1 MiB` `2 MiB`-granule rounding without pushing `<= 1 MiB` driver-suballocated slices
+    /// across a `2 MiB` boundary).
+    pub fn driver_savings_bytes(&self) -> usize {
+        if self.slices.len() <= 1 {
+            return 0;
+        }
+        let indiv: usize = self
+            .slices
+            .iter()
+            .map(|s| cuda_driver_phys_bytes(s.byte_len))
+            .fold(0usize, usize::saturating_add);
+        let extra_pad = if self.max_align > DEVICE_ARENA_DEFAULT_ALIGN {
+            self.max_align
+        } else {
+            0
+        };
+        let merged = cuda_driver_phys_bytes(self.cursor.saturating_add(extra_pad));
+        indiv.saturating_sub(merged)
+    }
+
+    pub fn build_zeroed(self, ctx: &Arc<CudaContextHandle>) -> Result<DeviceArena, String> {
+        let beneficial = self.driver_savings_bytes() > 0;
+        self.build_impl(ctx, true, vram_arena_enabled() && beneficial)
+    }
+
+    pub fn build_uninit(self, ctx: &Arc<CudaContextHandle>) -> Result<DeviceArena, String> {
+        let beneficial = self.driver_savings_bytes() > 0;
+        self.build_impl(ctx, false, vram_arena_enabled() && beneficial)
+    }
+
+    /// Explicit enabled/disabled builder for deterministic A/B and unit tests.
+    pub fn build_with_flag(
+        self,
+        ctx: &Arc<CudaContextHandle>,
+        zeroed: bool,
+        use_arena: bool,
+    ) -> Result<DeviceArena, String> {
+        self.build_impl(ctx, zeroed, use_arena)
+    }
+
+    fn build_impl(
+        self,
+        ctx: &Arc<CudaContextHandle>,
+        zeroed: bool,
+        use_arena: bool,
+    ) -> Result<DeviceArena, String> {
+        if !use_arena || self.slices.len() <= 1 {
+            let mut bufs = Vec::with_capacity(self.slices.len());
+            for s in &self.slices {
+                let b = if zeroed {
+                    DeviceBuf::alloc_zeroed(ctx, s.byte_len)?
+                } else {
+                    DeviceBuf::alloc_uninit(ctx, s.byte_len)?
+                };
+                bufs.push(Some(b));
+            }
+            return Ok(DeviceArena {
+                bufs,
+                backing_bytes: self.cursor,
+                used_contiguous_arena: false,
+            });
+        }
+
+        // Pad backing allocation by `max_align` when `max_align > 256` so we can guarantee
+        // `base_align_pad + offset` is strictly aligned even if `cuMemAlloc_v2` only guarantees
+        // `256 B` alignment on a given driver.
+        let extra_pad = if self.max_align > DEVICE_ARENA_DEFAULT_ALIGN {
+            self.max_align
+        } else {
+            0
+        };
+        let total_alloc = self.cursor.checked_add(extra_pad).ok_or_else(|| {
+            format!(
+                "DeviceArena total_alloc overflow: {} + {extra_pad}",
+                self.cursor
+            )
+        })?;
+        let backing = Arc::new(if zeroed {
+            DeviceBuf::alloc_zeroed(ctx, total_alloc)?
+        } else {
+            DeviceBuf::alloc_uninit(ctx, total_alloc)?
+        });
+        let base_rem = (backing.ptr as usize) & (self.max_align - 1);
+        let base_shift = if base_rem == 0 {
+            0
+        } else {
+            self.max_align - base_rem
+        };
+        if base_shift > extra_pad {
+            return Err(format!(
+                "DeviceArena base pointer {:#x} could not be aligned to {}",
+                backing.ptr, self.max_align
+            ));
+        }
+
+        let mut bufs = Vec::with_capacity(self.slices.len());
+        for s in &self.slices {
+            let off = base_shift
+                .checked_add(s.offset)
+                .ok_or_else(|| "DeviceArena shifted offset overflow".to_string())?;
+            let sub = DeviceBuf::subslice(&backing, off, s.byte_len)?;
+            if (sub.ptr as usize) & (s.align - 1) != 0 {
+                return Err(format!(
+                    "DeviceArena alignment invariant violated: ptr={:#x} align={}",
+                    sub.ptr, s.align
+                ));
+            }
+            bufs.push(Some(sub));
+        }
+        Ok(DeviceArena {
+            bufs,
+            backing_bytes: backing.byte_len,
+            used_contiguous_arena: true,
+        })
+    }
+}
+
+/// Realized contiguous VRAM arena produced by [`DeviceArenaPlan`].
+pub struct DeviceArena {
+    bufs: Vec<Option<DeviceBuf>>,
+    backing_bytes: usize,
+    used_contiguous_arena: bool,
+}
+
+impl DeviceArena {
+    /// Claim a planned sub-slice (each [`ArenaSliceId`] can be taken once).
+    pub fn take(&mut self, id: ArenaSliceId) -> DeviceBuf {
+        self.bufs[id.0]
+            .take()
+            .expect("DeviceArena::take called twice for the same ArenaSliceId")
+    }
+
+    #[inline]
+    pub fn backing_bytes(&self) -> usize {
+        self.backing_bytes
+    }
+
+    #[inline]
+    pub fn used_contiguous_arena(&self) -> bool {
+        self.used_contiguous_arena
+    }
+}
+
+struct ArenaPoolSlab {
+    backing: Arc<DeviceBuf>,
+    cursor: usize,
+}
+
+/// Dynamic slab-based VRAM bump sub-allocator (`#772`) for long-lived, same-lifetime weight
+/// tensors whose sizes are discovered incrementally during model load (e.g., 40-layer Qwen4
+/// routers, shared experts, QSA `k_proj`/`v_proj`/`index_qk_proj`, block scales, and FP8/NVFP4
+/// prefill planes).
+///
+/// Allocations that are already exact multiples of `CUDA_PHYS_GRANULE_BYTES` (`2 MiB`) or exceed
+/// `slab_bytes` bypass the pool cleanly with zero granule waste; all other allocations are packed
+/// first-fit into zero-initialized `slab_bytes`-sized slabs (`>= 256 B` aligned).
+pub struct DeviceArenaPool {
+    ctx: Arc<CudaContextHandle>,
+    enabled: bool,
+    align: usize,
+    slab_bytes: usize,
+    slabs: Vec<ArenaPoolSlab>,
+    pooled_allocs: usize,
+    pooled_payload_bytes: usize,
+    bypassed_allocs: usize,
+}
+
+impl DeviceArenaPool {
+    pub fn new(ctx: &Arc<CudaContextHandle>) -> Self {
+        Self::with_config(
+            ctx,
+            DEVICE_ARENA_DEFAULT_SLAB_BYTES,
+            DEVICE_ARENA_DEFAULT_ALIGN,
+            vram_arena_enabled(),
+        )
+    }
+
+    pub fn with_config(
+        ctx: &Arc<CudaContextHandle>,
+        slab_bytes: usize,
+        align: usize,
+        enabled: bool,
+    ) -> Self {
+        let align = align.max(DEVICE_ARENA_DEFAULT_ALIGN).next_power_of_two();
+        let slab_bytes = cuda_granule_bytes(slab_bytes.max(CUDA_PHYS_GRANULE_BYTES));
+        Self {
+            ctx: Arc::clone(ctx),
+            enabled,
+            align,
+            slab_bytes,
+            slabs: Vec::new(),
+            pooled_allocs: 0,
+            pooled_payload_bytes: 0,
+            bypassed_allocs: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    pub fn slab_count(&self) -> usize {
+        self.slabs.len()
+    }
+
+    #[inline]
+    pub fn pooled_allocs(&self) -> usize {
+        self.pooled_allocs
+    }
+
+    #[inline]
+    pub fn bypassed_allocs(&self) -> usize {
+        self.bypassed_allocs
+    }
+
+    #[inline]
+    pub fn pooled_payload_bytes(&self) -> usize {
+        self.pooled_payload_bytes
+    }
+
+    #[inline]
+    fn should_bypass(&self, byte_len: usize) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let span = byte_len.max(16);
+        if span > self.slab_bytes {
+            return true;
+        }
+        // Empirically verified on CUDA 13.x / Blackwell Driver 595.99.02:
+        // 1) `byte_len <= 1 MiB` is sub-allocated internally by the CUDA driver with 0 B waste.
+        // 2) Exact multiples of `2 MiB` already have 0 B granule rounding waste.
+        // Bypassing both prevents fixed-slab tail slack from canceling real >1 MiB granule savings!
+        byte_len <= CUDA_DRIVER_SUBALLOC_MAX_BYTES
+            || byte_len.is_multiple_of(CUDA_PHYS_GRANULE_BYTES)
+    }
+
+    pub fn alloc_zeroed(&mut self, byte_len: usize) -> Result<DeviceBuf, String> {
+        self.alloc_aligned_zeroed(byte_len, self.align)
+    }
+
+    pub fn alloc_aligned_zeroed(
+        &mut self,
+        byte_len: usize,
+        align: usize,
+    ) -> Result<DeviceBuf, String> {
+        let eff_align = align.max(self.align);
+        if !eff_align.is_power_of_two() {
+            return Err(format!(
+                "DeviceArenaPool alignment must be power-of-two, got {eff_align}"
+            ));
+        }
+        if self.should_bypass(byte_len) || eff_align > self.slab_bytes {
+            self.bypassed_allocs += 1;
+            return DeviceBuf::alloc_zeroed(&self.ctx, byte_len);
+        }
+        let span = byte_len.max(16);
+        // First-fit across existing slabs so small tensors (< 256 KiB scales/norms) backfill any
+        // gaps left behind after larger 1.0–2.5 MiB tensors!
+        for slab in &mut self.slabs {
+            let base = slab.backing.ptr as usize;
+            let abs_cur = base.checked_add(slab.cursor);
+            let Some(abs_aligned) = abs_cur.and_then(|v| align_up(v, eff_align)) else {
+                continue;
+            };
+            let off = abs_aligned - base;
+            if let Some(end) = off.checked_add(span) {
+                if end <= slab.backing.byte_len {
+                    let sub = DeviceBuf::subslice(&slab.backing, off, byte_len)?;
+                    slab.cursor = end;
+                    self.pooled_allocs += 1;
+                    self.pooled_payload_bytes = self.pooled_payload_bytes.saturating_add(byte_len);
+                    return Ok(sub);
+                }
+            }
+        }
+        // Allocate a fresh zero-initialized slab (1 `cuMemAlloc_v2` + 1 `cuMemsetD8_v2`).
+        let backing = Arc::new(DeviceBuf::alloc_zeroed(&self.ctx, self.slab_bytes)?);
+        let base = backing.ptr as usize;
+        let abs_aligned = align_up(base, eff_align)
+            .ok_or_else(|| format!("DeviceArenaPool base ptr overflow for {base:#x}"))?;
+        let off = abs_aligned - base;
+        let end = off
+            .checked_add(span)
+            .ok_or_else(|| "DeviceArenaPool slab offset overflow".to_string())?;
+        if end > backing.byte_len {
+            // Alignment shift pushed a near-slab-size allocation over the slab edge; fallback.
+            self.bypassed_allocs += 1;
+            return DeviceBuf::alloc_zeroed(&self.ctx, byte_len);
+        }
+        let sub = DeviceBuf::subslice(&backing, off, byte_len)?;
+        self.slabs.push(ArenaPoolSlab {
+            backing,
+            cursor: end,
+        });
+        self.pooled_allocs += 1;
+        self.pooled_payload_bytes = self.pooled_payload_bytes.saturating_add(byte_len);
+        Ok(sub)
+    }
+
+    pub fn from_host_bytes(&mut self, src: &[u8]) -> Result<DeviceBuf, String> {
+        if src.is_empty() {
+            return self.alloc_zeroed(0);
+        }
+        if self.should_bypass(src.len()) {
+            self.bypassed_allocs += 1;
+            return DeviceBuf::from_host_bytes(&self.ctx, src);
+        }
+        let buf = self.alloc_zeroed(src.len())?;
+        buf.copy_from_host_bytes(src)?;
+        Ok(buf)
     }
 }
 
@@ -1186,6 +1718,26 @@ pub fn repack_bf16_to_planar_q8_64(
     Ok(result)
 }
 
+/// Same as [`repack_bf16_to_planar_q8_64`], packing `codes` and `scales64` through a shared
+/// [`DeviceArenaPool`] to eliminate CUDA `2 MiB` granule rounding waste (`#772`).
+pub fn repack_bf16_to_planar_q8_64_in_pool(
+    pool: &mut DeviceArenaPool,
+    bf16_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<PlanarQ8Gpu, String> {
+    assert_eq!(cols % 64, 0);
+    assert_eq!(bf16_bytes.len(), rows * cols * 2);
+    let result = PlanarQ8Gpu {
+        codes: pool.alloc_zeroed(rows * cols)?,
+        scales64: pool.alloc_zeroed(rows * (cols / 64) * 4)?,
+        q16: None,
+        cols: cols as i32,
+    };
+    upload_bf16_rows(&result, bf16_bytes, 0, rows, cols)?;
+    Ok(result)
+}
+
 pub(crate) fn allocate_planar_q8(
     ctx: &Arc<CudaContextHandle>,
     rows: usize,
@@ -1200,17 +1752,32 @@ pub(crate) fn allocate_planar_q8_with_q16(
     cols: usize,
     with_q16: bool,
 ) -> Result<PlanarQ8Gpu, String> {
+    let codes_len = rows * cols;
+    let sc64_len = rows * (cols / 64) * 4;
+    // Only coalesce into one contiguous `DeviceArenaPlan` when at least one buffer actually
+    // crosses the CUDA 13.x 1 MiB driver sub-allocator cliff with non-2MiB-aligned size;
+    // otherwise appending a `<= 1 MiB` scale buffer onto an exact `2 MiB`-multiple code buffer
+    // would round `2k MiB` up to `(2k + 2) MiB`!
+    let needs_arena = (codes_len > CUDA_DRIVER_SUBALLOC_MAX_BYTES
+        && !codes_len.is_multiple_of(CUDA_PHYS_GRANULE_BYTES))
+        || (sc64_len > CUDA_DRIVER_SUBALLOC_MAX_BYTES
+            && !sc64_len.is_multiple_of(CUDA_PHYS_GRANULE_BYTES));
+    let mut plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+    let id_codes = plan.reserve(codes_len)?;
+    let id_sc64 = plan.reserve(sc64_len)?;
+    let id_q16 = if with_q16 {
+        Some((
+            plan.reserve(codes_len)?,
+            plan.reserve(rows * (cols / 16) * 2)?,
+        ))
+    } else {
+        None
+    };
+    let mut arena = plan.build_with_flag(ctx, true, vram_arena_enabled() && needs_arena)?;
     Ok(PlanarQ8Gpu {
-        codes: DeviceBuf::alloc_zeroed(ctx, rows * cols)?,
-        scales64: DeviceBuf::alloc_zeroed(ctx, rows * (cols / 64) * 4)?,
-        q16: if with_q16 {
-            Some((
-                DeviceBuf::alloc_zeroed(ctx, rows * cols)?,
-                DeviceBuf::alloc_zeroed(ctx, rows * (cols / 16) * 2)?,
-            ))
-        } else {
-            None
-        },
+        codes: arena.take(id_codes),
+        scales64: arena.take(id_sc64),
+        q16: id_q16.map(|(c, s)| (arena.take(c), arena.take(s))),
         cols: cols as i32,
     })
 }
@@ -1464,5 +2031,173 @@ mod context_tests {
             parse_cuda_stack_limit_bytes(Some("not-a-number")),
             Some(256)
         );
+    }
+
+    #[test]
+    fn device_arena_plan_alignment_disjointness_and_exact_granule_savings_772() {
+        // 1) Alignment (256 B & 4096 B) and strict pairwise non-overlap.
+        let mut plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN).unwrap();
+        let a = plan.reserve(17).unwrap();
+        let b = plan.reserve(1024 * 1024).unwrap();
+        let c = plan.reserve_aligned(513, DEVICE_ARENA_PAGE_ALIGN).unwrap();
+        let d = plan.reserve(0).unwrap();
+        let e = plan.reserve(4096).unwrap();
+
+        let layouts = [
+            (plan.slice_layout(a), DEVICE_ARENA_DEFAULT_ALIGN),
+            (plan.slice_layout(b), DEVICE_ARENA_DEFAULT_ALIGN),
+            (plan.slice_layout(c), DEVICE_ARENA_PAGE_ALIGN),
+            (plan.slice_layout(d), DEVICE_ARENA_DEFAULT_ALIGN),
+            (plan.slice_layout(e), DEVICE_ARENA_DEFAULT_ALIGN),
+        ];
+        for (i, ((off, len), al)) in layouts.iter().enumerate() {
+            assert_eq!(off % al, 0, "slice {i} offset {off} not aligned to {al}");
+            if i + 1 < layouts.len() {
+                let next_off = layouts[i + 1].0 .0;
+                assert!(
+                    off + (*len).max(16) <= next_off,
+                    "slice {i} overlaps slice {}: {off} + {} > {next_off}",
+                    i + 1,
+                    (*len).max(16)
+                );
+            }
+        }
+        assert!(plan.total_bytes() >= layouts.last().unwrap().0 .0 + layouts.last().unwrap().0 .1);
+
+        // 2) Checked overflow guards.
+        assert_eq!(align_up(usize::MAX, 256), None);
+        assert_eq!(align_up(128, 0), None);
+        assert_eq!(align_up(128, 300), None);
+        assert!(DeviceArenaPlan::new(300).is_err());
+
+        // 3) Dual witnesses for exact granule savings (Astra_Help review on #772):
+        //    (a) 160 × exact 1 MiB buffers (40 routers + 120 shared weights):
+        //        320 MiB individual -> 160 MiB packed => EXACT 160 MiB saved!
+        let mib = 1024 * 1024;
+        let qwen4_1mib = vec![mib; 160];
+        let (indiv_a, arena_a, saved_a) =
+            exact_arena_granule_savings(&qwen4_1mib, DEVICE_ARENA_DEFAULT_ALIGN);
+        assert_eq!(indiv_a, 320 * mib);
+        assert_eq!(arena_a, 160 * mib);
+        assert_eq!(saved_a, 160 * mib);
+
+        //    (b) Astra_Help counterexample to naive `(n - 1) - 2 MiB` lower bound:
+        //        4 × (2 MiB - 256 B) => 8 MiB individual, 8 MiB packed => EXACT 0 B saved!
+        let near_2mib = vec![2 * mib - 256; 4];
+        let (indiv_b, arena_b, saved_b) =
+            exact_arena_granule_savings(&near_2mib, DEVICE_ARENA_DEFAULT_ALIGN);
+        assert_eq!(indiv_b, 8 * mib);
+        assert_eq!(arena_b, 8 * mib);
+        assert_eq!(saved_b, 0);
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn device_arena_gpu_alignment_canary_and_lifetime_772() -> Result<(), String> {
+        let ctx = CudaContextHandle::init(0)?;
+
+        // 1) Exact 2-pass arena with 256 B + 4096 B slices interleaved with canary guard slices.
+        let mut plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+        let id_c0 = plan.reserve(256)?;
+        let id_s0 = plan.reserve(1024 * 1024)?;
+        let id_c1 = plan.reserve(256)?;
+        let id_s1 = plan.reserve_aligned(1024 * 1024 + 512, DEVICE_ARENA_PAGE_ALIGN)?;
+        let id_c2 = plan.reserve(256)?;
+        let mut arena = plan.build_with_flag(&ctx, true, true)?;
+        assert!(arena.used_contiguous_arena());
+
+        let c0 = arena.take(id_c0);
+        let s0 = arena.take(id_s0);
+        let c1 = arena.take(id_c1);
+        let s1 = arena.take(id_s1);
+        let c2 = arena.take(id_c2);
+        // Drop the `DeviceArena` container immediately to verify owner lifetime safety.
+        drop(arena);
+
+        // Real GPU pointer alignment & shared owner checks.
+        assert!(c0.is_arena_backed() && s0.is_arena_backed() && s1.is_arena_backed());
+        assert_eq!(c0.arena_owner_ptr(), s0.arena_owner_ptr());
+        assert_eq!(s0.arena_owner_ptr(), s1.arena_owner_ptr());
+        assert_eq!(s0.ptr % (DEVICE_ARENA_DEFAULT_ALIGN as u64), 0);
+        assert_eq!(s1.ptr % (DEVICE_ARENA_PAGE_ALIGN as u64), 0);
+        assert!(c0.ptr + (c0.byte_len as u64) <= s0.ptr);
+        assert!(s0.ptr + (s0.byte_len as u64) <= c1.ptr);
+        assert!(c1.ptr + (c1.byte_len as u64) <= s1.ptr);
+        assert!(s1.ptr + (s1.byte_len as u64) <= c2.ptr);
+
+        // Fill canary guards with `0xDEAD_BEEF`, then overwrite full adjacent payload slices.
+        let canary_pat: Vec<u8> = [0xEFu8, 0xBE, 0xAD, 0xDE].repeat(64);
+        c0.copy_from_host_bytes_fenced(&canary_pat)?;
+        c1.copy_from_host_bytes_fenced(&canary_pat)?;
+        c2.copy_from_host_bytes_fenced(&canary_pat)?;
+
+        let pay0 = vec![0x5Au8; s0.byte_len];
+        let pay1 = vec![0xA5u8; s1.byte_len];
+        s0.copy_from_host_bytes_fenced(&pay0)?;
+        s1.copy_from_host_bytes_fenced(&pay1)?;
+
+        // Verify zero boundary corruption across adjacent slices and canaries.
+        let mut chk = vec![0u8; 256];
+        for (name, cbuf) in [("c0", &c0), ("c1", &c1), ("c2", &c2)] {
+            cbuf.copy_to_host_bytes(&mut chk)?;
+            assert_eq!(chk, canary_pat, "canary {name} corrupted by adjacent slice");
+        }
+        let mut r0 = vec![0u8; s0.byte_len];
+        let mut r1 = vec![0u8; s1.byte_len];
+        s0.copy_to_host_bytes(&mut r0)?;
+        s1.copy_to_host_bytes(&mut r1)?;
+        assert_eq!(r0, pay0);
+        assert_eq!(r1, pay1);
+
+        // Drop all slices except `s1`, verify `s1` still reads intact (Arc owner alive), then drop.
+        drop((c0, s0, c1, c2));
+        r1.fill(0);
+        s1.copy_to_host_bytes(&mut r1)?;
+        assert_eq!(r1, pay1);
+        drop(s1);
+
+        // 2) Exact 2-pass `DeviceArenaPlan` real `cuMemGetInfo_v2` VRAM savings check on
+        //    64 × 1.25 MiB (just above the 1 MiB CUDA 13.x driver sub-allocator cliff:
+        //    64 × 2 MiB = 128 MiB individual vs 80 MiB packed => +48 MiB real VRAM saved!).
+        let chunk_sz = 1280 * 1024; // 1.25 MiB (> 1 MiB cliff!)
+        let (free_base, _) = ctx.mem_info()?;
+        let mut indiv_bufs = Vec::with_capacity(64);
+        for _ in 0..64 {
+            indiv_bufs.push(DeviceBuf::alloc_zeroed(&ctx, chunk_sz)?);
+        }
+        let (free_indiv, _) = ctx.mem_info()?;
+        let used_indiv = free_base.saturating_sub(free_indiv);
+        drop(indiv_bufs);
+
+        let (free_base2, _) = ctx.mem_info()?;
+        let mut plan64 = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+        let mut ids64 = Vec::with_capacity(64);
+        for _ in 0..64 {
+            ids64.push(plan64.reserve(chunk_sz)?);
+        }
+        let mut arena64 = plan64.build_with_flag(&ctx, true, true)?;
+        assert!(arena64.used_contiguous_arena());
+        let pooled_bufs: Vec<DeviceBuf> = ids64.into_iter().map(|id| arena64.take(id)).collect();
+        drop(arena64);
+        let (free_pooled, _) = ctx.mem_info()?;
+        let used_pooled = free_base2.saturating_sub(free_pooled);
+        for b in &pooled_bufs {
+            assert_eq!(b.ptr % (DEVICE_ARENA_DEFAULT_ALIGN as u64), 0);
+        }
+        drop(pooled_bufs);
+        let (free_after_drop, _) = ctx.mem_info()?;
+        eprintln!(
+            "[#772 GPU Arena Test] 64x1.25MiB: indiv_used={:.1} MiB, arena_used={:.1} MiB, saved={:.1} MiB, leaked_after_drop={:.1} MiB",
+            used_indiv as f64 / 1048576.0,
+            used_pooled as f64 / 1048576.0,
+            used_indiv.saturating_sub(used_pooled) as f64 / 1048576.0,
+            free_base2.saturating_sub(free_after_drop) as f64 / 1048576.0,
+        );
+        // On Blackwell / CUDA 13.x: 64 × 1.25 MiB uses 128 MiB individual vs 80 MiB packed (+48 MiB)!
+        assert!(
+            used_pooled < used_indiv,
+            "arena VRAM ({used_pooled}) must strictly beat individual ({used_indiv}) for 64x1.25MiB"
+        );
+        Ok(())
     }
 }
