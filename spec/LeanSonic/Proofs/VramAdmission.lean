@@ -820,4 +820,205 @@ theorem rtx5070ti_16gb_dflash2_admission_703 :
     flist3bpwMoeMib + denseQ8Fp8HcMib + lmHeadQ8Mib + dflash2Mib + kvAndScratchMib ≤ free5070TiMib := by
   decide
 
+/-! ## Theorem 19–21: Contiguous `DeviceArena` Alignment, Non-Overlap & Exact 2 MiB CUDA Granule Conservation (#772) -/
+
+/-- NVIDIA CUDA 13.x / Blackwell physical VRAM allocation granule (`2 MiB = 2,097,152 B`). -/
+def cudaGranule2MiB : Nat := 2097152
+
+/-- Alignment rounding `⌈n / align⌉ * align` for any positive alignment `align`. -/
+def alignUp (n align : Nat) : Nat :=
+  if align = 0 then n else ((n + align - 1) / align) * align
+
+/-- Physical VRAM footprint of a single `cuMemAlloc_v2(bytes)` call under `2 MiB` granules. -/
+def cudaGranuleBytes (bytes : Nat) : Nat :=
+  if bytes = 0 then 0 else ((bytes + cudaGranule2MiB - 1) / cudaGranule2MiB) * cudaGranule2MiB
+
+/-- Sequential bump-allocator end cursor after placing `sizes` at `align`-byte boundaries. -/
+def arenaBumpEnd (cursor align : Nat) : List Nat → Nat
+  | [] => cursor
+  | sz :: rest => arenaBumpEnd (alignUp cursor align + sz) align rest
+
+/-- Sum of individual `2 MiB`-rounded physical allocations for `sizes`. -/
+def individualGranuleSum : List Nat → Nat
+  | [] => 0
+  | sz :: rest => cudaGranuleBytes sz + individualGranuleSum rest
+
+private theorem le_alignUp (n align : Nat) (ha : 0 < align) : n ≤ alignUp n align := by
+  unfold alignUp
+  have hne : align ≠ 0 := Nat.ne_of_gt ha
+  simp only [hne, ite_false]
+  have hMod : (n + align - 1) % align < align := Nat.mod_lt _ ha
+  have hDiv := Nat.div_add_mod (n + align - 1) align
+  rw [Nat.mul_comm] at hDiv
+  omega
+
+private theorem alignUp_dvd (n align : Nat) (ha : 0 < align) : align ∣ alignUp n align := by
+  unfold alignUp
+  have hne : align ≠ 0 := Nat.ne_of_gt ha
+  simp only [hne, ite_false]
+  exact Nat.dvd_mul_left align ((n + align - 1) / align)
+
+private theorem alignUp_le_of_dvd (n m align : Nat) (ha : 0 < align)
+    (hle : n ≤ m) (hdvd : align ∣ m) : alignUp n align ≤ m := by
+  unfold alignUp
+  have hne : align ≠ 0 := Nat.ne_of_gt ha
+  simp only [hne, ite_false]
+  rcases hdvd with ⟨k, rfl⟩
+  have hDiv : (n + align - 1) / align ≤ k := by
+    by_cases hn : n = 0
+    · subst hn
+      rw [Nat.zero_add]
+      have : (align - 1) / align = 0 := Nat.div_eq_of_lt (by omega)
+      omega
+    · have h1 : n + align - 1 < align * (k + 1) := by
+        rw [Nat.mul_add, Nat.mul_one]
+        omega
+      have h2 : (n + align - 1) / align < k + 1 := by
+        rw [Nat.div_lt_iff_lt_mul ha, Nat.mul_comm]
+        exact h1
+      omega
+  have hMul : ((n + align - 1) / align) * align ≤ k * align :=
+    Nat.mul_le_mul_right align hDiv
+  rw [Nat.mul_comm k align] at hMul
+  exact hMul
+
+private theorem le_cudaGranuleBytes (n : Nat) : n ≤ cudaGranuleBytes n := by
+  unfold cudaGranuleBytes
+  split
+  · next h => omega
+  · have ha : 0 < cudaGranule2MiB := by decide
+    have hMod : (n + cudaGranule2MiB - 1) % cudaGranule2MiB < cudaGranule2MiB := Nat.mod_lt _ ha
+    have hDiv := Nat.div_add_mod (n + cudaGranule2MiB - 1) cudaGranule2MiB
+    rw [Nat.mul_comm] at hDiv
+    omega
+
+private theorem cudaGranule2MiB_dvd_cudaGranuleBytes (n : Nat) :
+    cudaGranule2MiB ∣ cudaGranuleBytes n := by
+  unfold cudaGranuleBytes
+  split
+  · exact Nat.dvd_zero _
+  · exact Nat.dvd_mul_left cudaGranule2MiB _
+
+private theorem cudaGranuleBytes_le_of_dvd (n m : Nat)
+    (hle : n ≤ m) (hdvd : cudaGranule2MiB ∣ m) : cudaGranuleBytes n ≤ m := by
+  unfold cudaGranuleBytes
+  split
+  · exact Nat.zero_le m
+  · have ha : 0 < cudaGranule2MiB := by decide
+    have h := alignUp_le_of_dvd n m cudaGranule2MiB ha hle hdvd
+    unfold alignUp at h
+    have hne : cudaGranule2MiB ≠ 0 := by decide
+    simp only [hne, ite_false] at h
+    exact h
+
+private theorem cudaGranuleBytes_add_le (a b : Nat) :
+    cudaGranuleBytes (a + b) ≤ cudaGranuleBytes a + cudaGranuleBytes b := by
+  apply cudaGranuleBytes_le_of_dvd
+  · exact Nat.add_le_add (le_cudaGranuleBytes a) (le_cudaGranuleBytes b)
+  · exact Nat.dvd_add (cudaGranule2MiB_dvd_cudaGranuleBytes a)
+      (cudaGranule2MiB_dvd_cudaGranuleBytes b)
+
+/-- **Theorem 19 (`device_arena_bump_aligned_and_disjoint_772`, Issue #772)**:
+    For any positive alignment `align` (such as `256 B` or `4096 B`) and any cursor `c`,
+    two consecutive bump-allocated slices at `off0 = alignUp c align` (length `sz0`) and
+    `off1 = alignUp (off0 + sz0) align` are both `align`-aligned and strictly non-overlapping
+    (`off0 + sz0 ≤ off1`). -/
+theorem device_arena_bump_aligned_and_disjoint_772 (c sz0 align : Nat) (ha : 0 < align) :
+    let off0 := alignUp c align
+    let off1 := alignUp (off0 + sz0) align
+    align ∣ off0 ∧ align ∣ off1 ∧ off0 + sz0 ≤ off1 := by
+  dsimp only
+  exact ⟨alignUp_dvd c align ha, alignUp_dvd (alignUp c align + sz0) align ha,
+    le_alignUp (alignUp c align + sz0) align ha⟩
+
+private theorem arenaBumpEnd_granule_le_aux (align : Nat) (ha : 0 < align)
+    (hdvd : align ∣ cudaGranule2MiB) :
+    ∀ (sizes : List Nat) (cursor : Nat),
+      cudaGranuleBytes (arenaBumpEnd cursor align sizes) ≤
+        cudaGranuleBytes cursor + individualGranuleSum sizes
+  | [], cursor => by
+      simp [arenaBumpEnd, individualGranuleSum]
+  | sz :: rest, cursor => by
+      simp only [arenaBumpEnd, individualGranuleSum]
+      have hIH := arenaBumpEnd_granule_le_aux align ha hdvd rest (alignUp cursor align + sz)
+      have hSub := cudaGranuleBytes_add_le (alignUp cursor align) sz
+      have hAlignLe : alignUp cursor align ≤ cudaGranuleBytes cursor :=
+        alignUp_le_of_dvd cursor (cudaGranuleBytes cursor) align ha
+          (le_cudaGranuleBytes cursor)
+          (Nat.dvd_trans hdvd (cudaGranule2MiB_dvd_cudaGranuleBytes cursor))
+      have hAlignGran : cudaGranuleBytes (alignUp cursor align) ≤ cudaGranuleBytes cursor :=
+        cudaGranuleBytes_le_of_dvd (alignUp cursor align) (cudaGranuleBytes cursor)
+          hAlignLe (cudaGranule2MiB_dvd_cudaGranuleBytes cursor)
+      omega
+
+/-- **Theorem 20 (`device_arena_granule_subadditive_772`, Issue #772)**:
+    For ANY sequence of tensor byte sizes `sizes : List Nat` and ANY alignment `align > 0`
+    dividing `2 MiB` (specifically both `256 B` and `4096 B`), packing all tensors into one
+    contiguous `DeviceArena` NEVER exceeds the sum of individual `2 MiB`-rounded CUDA
+    allocations: `cudaGranuleBytes (arenaBumpEnd 0 align sizes) ≤ individualGranuleSum sizes`. -/
+theorem device_arena_granule_subadditive_772 (align : Nat) (ha : 0 < align)
+    (hdvd : align ∣ cudaGranule2MiB) (sizes : List Nat) :
+    cudaGranuleBytes (arenaBumpEnd 0 align sizes) ≤ individualGranuleSum sizes := by
+  have h := arenaBumpEnd_granule_le_aux align ha hdvd sizes 0
+  have h0 : cudaGranuleBytes 0 = 0 := by decide
+  rw [h0, Nat.zero_add] at h
+  exact h
+
+private theorem individualGranuleSum_replicate (n sz : Nat) :
+    individualGranuleSum (List.replicate n sz) = n * cudaGranuleBytes sz := by
+  induction n with
+  | zero => simp [individualGranuleSum]
+  | succ k ih =>
+    simp only [List.replicate_succ, individualGranuleSum, ih, Nat.succ_mul]
+    omega
+
+private theorem alignUp_of_dvd (n align : Nat) (ha : 0 < align) (hdvd : align ∣ n) :
+    alignUp n align = n :=
+  Nat.le_antisymm (alignUp_le_of_dvd n n align ha (Nat.le_refl n) hdvd) (le_alignUp n align ha)
+
+private theorem arenaBumpEnd_replicate_dvd (align sz : Nat) (ha : 0 < align) (hsz : align ∣ sz) :
+    ∀ (n cursor : Nat), align ∣ cursor →
+      arenaBumpEnd cursor align (List.replicate n sz) = cursor + n * sz
+  | 0, cursor, _ => by simp [arenaBumpEnd]
+  | n + 1, cursor, hcur => by
+    simp only [List.replicate_succ, arenaBumpEnd]
+    rw [alignUp_of_dvd cursor align ha hcur]
+    have hNext := arenaBumpEnd_replicate_dvd align sz ha hsz n (cursor + sz) (Nat.dvd_add hcur hsz)
+    rw [hNext, Nat.succ_mul]
+    omega
+
+/-- **Theorem 21 (`device_arena_exact_savings_dual_witnesses_772`, Issue #772)**:
+    Exact granule savings dual witnesses (incorporating review feedback on exact size lists
+    rather than count-only lower bounds):
+    1. `160 × 1 MiB` (`Qwen4` `40` routers + `120` shared expert projections): `320 MiB → 160 MiB`
+       (**exact `160 MiB` reclaimed**).
+    2. Counterexample to naive count-only lower bounds: `4 × (2 MiB - 256 B)` (`2,096,896 B` each):
+       `8 MiB → 8 MiB` (**exact `0 B` saved**, strictly non-negative).
+    3. Both `256 B` and `4096 B` divide `2 MiB`, instantiating Theorem 20 directly. -/
+theorem device_arena_exact_savings_dual_witnesses_772 :
+    individualGranuleSum (List.replicate 160 1048576) = 335544320 ∧
+    cudaGranuleBytes (arenaBumpEnd 0 256 (List.replicate 160 1048576)) = 167772160 ∧
+    individualGranuleSum (List.replicate 160 1048576) -
+      cudaGranuleBytes (arenaBumpEnd 0 256 (List.replicate 160 1048576)) = 167772160 ∧
+    individualGranuleSum (List.replicate 4 2096896) = 8388608 ∧
+    cudaGranuleBytes (arenaBumpEnd 0 256 (List.replicate 4 2096896)) = 8388608 ∧
+    individualGranuleSum (List.replicate 4 2096896) -
+      cudaGranuleBytes (arenaBumpEnd 0 256 (List.replicate 4 2096896)) = 0 ∧
+    256 ∣ cudaGranule2MiB ∧ 4096 ∣ cudaGranule2MiB := by
+  have hInd160 : individualGranuleSum (List.replicate 160 1048576) = 335544320 := by
+    rw [individualGranuleSum_replicate]; decide
+  have hEnd160 : arenaBumpEnd 0 256 (List.replicate 160 1048576) = 167772160 := by
+    rw [arenaBumpEnd_replicate_dvd 256 1048576 (by decide) (by decide) 160 0 (by decide)]
+  have hGran160 : cudaGranuleBytes (arenaBumpEnd 0 256 (List.replicate 160 1048576)) = 167772160 := by
+    rw [hEnd160]; decide
+  have hInd4 : individualGranuleSum (List.replicate 4 2096896) = 8388608 := by
+    rw [individualGranuleSum_replicate]; decide
+  have hEnd4 : arenaBumpEnd 0 256 (List.replicate 4 2096896) = 8387584 := by
+    rw [arenaBumpEnd_replicate_dvd 256 2096896 (by decide) (by decide) 4 0 (by decide)]
+  have hGran4 : cudaGranuleBytes (arenaBumpEnd 0 256 (List.replicate 4 2096896)) = 8388608 := by
+    rw [hEnd4]; decide
+  refine ⟨hInd160, hGran160, ?_, hInd4, hGran4, ?_, by decide, by decide⟩
+  · omega
+  · omega
+
 end LeanSonic.Proofs.VramAdmission

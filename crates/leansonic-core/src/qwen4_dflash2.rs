@@ -25,10 +25,10 @@ use std::sync::Arc;
 
 use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUevent, CUfunction, CUmodule, CUstream,
-    CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf, CU_EVENT_DISABLE_TIMING,
-    CU_STREAM_NON_BLOCKING,
+    CapturedGraphExec, CudaContextHandle, DeviceArenaPlan, DeviceArenaPool, DeviceBuf,
+    PinnedHostBuf, CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING, DEVICE_ARENA_DEFAULT_ALIGN,
 };
-use crate::cuda_ffi::{launch_pdl_3d, repack_bf16_to_planar_q8_64, PlanarQ8Gpu};
+use crate::cuda_ffi::{launch_pdl_3d, repack_bf16_to_planar_q8_64_in_pool, PlanarQ8Gpu};
 use crate::qwen4_gpu::cert_head::Q4CertHeadGpu;
 use crate::safetensors::MappedSafeTensors;
 
@@ -354,31 +354,51 @@ struct Q4Df2Scratch {
 
 impl Q4Df2Scratch {
     fn alloc(ctx: &Arc<CudaContextHandle>, shared_cert_head: bool) -> Result<Self, String> {
-        let f = |n: usize| DeviceBuf::alloc_zeroed(ctx, n * 4);
         let rows = Q4_DF2_BLOCK;
-        Ok(Self {
-            x: f(rows * Q4_DF2_D)?,
-            xn: f(rows * Q4_DF2_D)?,
-            dynp: f(SK_CONV * rows * Q4_DF2_DYN)?,
-            q: f(rows * Q4_DF2_Q)?,
-            skp: f((SK_FC * Q4_DF2_D)
+        let mut plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+        let id_x = plan.reserve(rows * Q4_DF2_D * 4)?;
+        let id_xn = plan.reserve(rows * Q4_DF2_D * 4)?;
+        let id_dynp = plan.reserve(SK_CONV * rows * Q4_DF2_DYN * 4)?;
+        let id_q = plan.reserve(rows * Q4_DF2_Q * 4)?;
+        let id_skp = plan.reserve(
+            (SK_FC * Q4_DF2_D)
                 .max(SK_GU * 2 * Q4_DF2_FF)
                 .max(SK_QKV * Q4_DF2_LAYERS * 2 * Q4_DF2_KV)
                 .max(SK_WO.max(SK_DOWN) * Q4_DF2_D)
-                * rows)?,
-            mask_row: f(Q4_DF2_D)?,
-            logits: f(if shared_cert_head {
+                * rows
+                * 4,
+        )?;
+        let id_mask_row = plan.reserve(Q4_DF2_D * 4)?;
+        let id_logits = plan.reserve(
+            if shared_cert_head {
                 16
             } else {
                 rows * Q4_DF2_VOCAB
-            })?,
-            g: f(SK_SEL * rows * Q4_DF2_RANK)?,
-            part: f(rows * Q4_DF2_CHUNKS * 34)?,
-            cand: f(rows * 32)?,
-            tail: f(rows * 2)?,
-            attn_split: f(16 * rows * 16 * 130)?,
-            xq: DeviceBuf::alloc_zeroed(ctx, rows * Q4_DF2_TAPS * Q4_DF2_D)?,
-            xs: f(rows * Q4_DF2_TAPS * Q4_DF2_D / 64)?,
+            } * 4,
+        )?;
+        let id_g = plan.reserve(SK_SEL * rows * Q4_DF2_RANK * 4)?;
+        let id_part = plan.reserve(rows * Q4_DF2_CHUNKS * 34 * 4)?;
+        let id_cand = plan.reserve(rows * 32 * 4)?;
+        let id_tail = plan.reserve(rows * 2 * 4)?;
+        let id_attn_split = plan.reserve(16 * rows * 16 * 130 * 4)?;
+        let id_xq = plan.reserve(rows * Q4_DF2_TAPS * Q4_DF2_D)?;
+        let id_xs = plan.reserve(rows * Q4_DF2_TAPS * Q4_DF2_D / 64 * 4)?;
+        let mut arena = plan.build_zeroed(ctx)?;
+        Ok(Self {
+            x: arena.take(id_x),
+            xn: arena.take(id_xn),
+            dynp: arena.take(id_dynp),
+            q: arena.take(id_q),
+            skp: arena.take(id_skp),
+            mask_row: arena.take(id_mask_row),
+            logits: arena.take(id_logits),
+            g: arena.take(id_g),
+            part: arena.take(id_part),
+            cand: arena.take(id_cand),
+            tail: arena.take(id_tail),
+            attn_split: arena.take(id_attn_split),
+            xq: arena.take(id_xq),
+            xs: arena.take(id_xs),
         })
     }
 }
@@ -487,31 +507,49 @@ unsafe impl Sync for Q4Df2BatchScratch {}
 
 impl Q4Df2BatchScratch {
     fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
-        let f = |n: usize| DeviceBuf::alloc_zeroed(ctx, n * 4);
         let max_c = 32usize;
         let rows = max_c * Q4_DF2_BLOCK; // 256
         let max_xq_cols = Q4_DF2_FF.max(Q4_DF2_TAPS * Q4_DF2_D); // 10,240
-        Ok(Self {
-            x: f(rows * Q4_DF2_D)?,
-            xn: f(rows * Q4_DF2_D)?,
-            dynp: f(SK_CONV * rows * Q4_DF2_DYN)?,
-            q: f(rows * Q4_DF2_Q)?,
-            skp: f((SK_GU * 2 * Q4_DF2_FF)
+        let mut plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+        let id_x = plan.reserve(rows * Q4_DF2_D * 4)?;
+        let id_xn = plan.reserve(rows * Q4_DF2_D * 4)?;
+        let id_dynp = plan.reserve(SK_CONV * rows * Q4_DF2_DYN * 4)?;
+        let id_q = plan.reserve(rows * Q4_DF2_Q * 4)?;
+        let id_skp = plan.reserve(
+            (SK_GU * 2 * Q4_DF2_FF)
                 .max(SK_QKV * Q4_DF2_QKV)
                 .max(SK_QKV * Q4_DF2_LAYERS * 2 * Q4_DF2_KV)
                 .max(SK_FC * Q4_DF2_D)
                 .max(SK_WO.max(SK_DOWN) * Q4_DF2_D)
-                * rows)?,
-            g: f(SK_SEL * rows * Q4_DF2_RANK)?,
-            part: f(rows * Q4_DF2_CHUNKS * 34)?,
-            cand: f(rows * 32)?,
-            tail: f(rows * 2)?,
-            xq: DeviceBuf::alloc_zeroed(ctx, rows * max_xq_cols)?,
-            xs: f(rows * (max_xq_cols / 64))?,
-            d_anchors: DeviceBuf::alloc_zeroed(ctx, max_c * 4)?,
-            d_slot_metas: DeviceBuf::alloc_zeroed(ctx, max_c * 4 * 4)?,
+                * rows
+                * 4,
+        )?;
+        let id_g = plan.reserve(SK_SEL * rows * Q4_DF2_RANK * 4)?;
+        let id_part = plan.reserve(rows * Q4_DF2_CHUNKS * 34 * 4)?;
+        let id_cand = plan.reserve(rows * 32 * 4)?;
+        let id_tail = plan.reserve(rows * 2 * 4)?;
+        let id_xq = plan.reserve(rows * max_xq_cols)?;
+        let id_xs = plan.reserve(rows * (max_xq_cols / 64) * 4)?;
+        let id_anchors = plan.reserve(max_c * 4)?;
+        let id_slot_metas = plan.reserve(max_c * 4 * 4)?;
+        let id_commit_metas = plan.reserve(max_c * 4 * 4)?;
+        let mut arena = plan.build_zeroed(ctx)?;
+        Ok(Self {
+            x: arena.take(id_x),
+            xn: arena.take(id_xn),
+            dynp: arena.take(id_dynp),
+            q: arena.take(id_q),
+            skp: arena.take(id_skp),
+            g: arena.take(id_g),
+            part: arena.take(id_part),
+            cand: arena.take(id_cand),
+            tail: arena.take(id_tail),
+            xq: arena.take(id_xq),
+            xs: arena.take(id_xs),
+            d_anchors: arena.take(id_anchors),
+            d_slot_metas: arena.take(id_slot_metas),
             h_meta: PinnedHostBuf::alloc_zeroed(ctx, (max_c + max_c * 4) * 4)?,
-            d_commit_metas: DeviceBuf::alloc_zeroed(ctx, max_c * 4 * 4)?,
+            d_commit_metas: arena.take(id_commit_metas),
             h_commit_metas: PinnedHostBuf::alloc_zeroed(ctx, max_c * 4 * 4)?,
             graphs: std::collections::HashMap::new(),
             commit_graphs: std::collections::HashMap::new(),
@@ -606,16 +644,16 @@ fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
-fn f32_buf(ctx: &Arc<CudaContextHandle>, src: &[u16]) -> Result<DeviceBuf, String> {
+fn f32_buf(pool: &mut DeviceArenaPool, src: &[u16]) -> Result<DeviceBuf, String> {
     let mut bytes = Vec::with_capacity(src.len() * 4);
     for &u in src {
         bytes.extend_from_slice(&bf16_to_f32(u).to_le_bytes());
     }
-    DeviceBuf::from_host_bytes(ctx, &bytes)
+    pool.from_host_bytes(&bytes)
 }
 
 fn q8(
-    ctx: &Arc<CudaContextHandle>,
+    pool: &mut DeviceArenaPool,
     st: &MappedSafeTensors,
     names: &[&str],
     rows: &[usize],
@@ -626,7 +664,7 @@ fn q8(
     for (name, &r) in names.iter().zip(rows) {
         bytes.extend_from_slice(st.require(name, "BF16", &[r, cols]).data);
     }
-    repack_bf16_to_planar_q8_64(ctx, &bytes, total, cols)
+    repack_bf16_to_planar_q8_64_in_pool(pool, &bytes, total, cols)
 }
 
 /// Auto-discovers a `Qwen4-35B-A3B-Dflash2` safetensors file from an explicit `--drafter` path,
@@ -670,12 +708,7 @@ impl Qwen4DFlash2Drafter {
         let fns = Q4Df2Kernels::compile(ctx)?;
         let st =
             MappedSafeTensors::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let vec_f32 = |name: &str, n: usize| -> Result<DeviceBuf, String> {
-            f32_buf(ctx, st.require(name, "BF16", &[n]).as_u16_slice())
-        };
-        let raw = |name: &str, shape: &[usize]| -> Result<DeviceBuf, String> {
-            DeviceBuf::from_host_bytes(ctx, st.require(name, "BF16", shape).data)
-        };
+        let mut df2_pool = DeviceArenaPool::new(ctx);
         let (free_before, _total_vram) = ctx.mem_info()?;
         let wo_q4 = false;
         let use_q4_mlp = false;
@@ -695,35 +728,46 @@ impl Qwen4DFlash2Drafter {
                     .data,
             );
             layers.push(Q4Df2Layer {
-                attn_norm: vec_f32(&p("input_layernorm.weight"), Q4_DF2_D)?,
-                post_norm: vec_f32(&p("post_attention_layernorm.weight"), Q4_DF2_D)?,
-                q_norm: raw(&p("self_attn.q_norm.weight"), &[128])?,
+                attn_norm: f32_buf(
+                    &mut df2_pool,
+                    st.require(&p("input_layernorm.weight"), "BF16", &[Q4_DF2_D])
+                        .as_u16_slice(),
+                )?,
+                post_norm: f32_buf(
+                    &mut df2_pool,
+                    st.require(&p("post_attention_layernorm.weight"), "BF16", &[Q4_DF2_D])
+                        .as_u16_slice(),
+                )?,
+                q_norm: df2_pool.from_host_bytes(
+                    st.require(&p("self_attn.q_norm.weight"), "BF16", &[128])
+                        .data,
+                )?,
                 base_a: f32_buf(
-                    ctx,
+                    &mut df2_pool,
                     st.require(&p("attention_conv.base_kernel"), "BF16", &[2, 2, Q4_DF2_D])
                         .as_u16_slice(),
                 )?,
                 base_f: f32_buf(
-                    ctx,
+                    &mut df2_pool,
                     st.require(&p("mlp_conv.base_kernel"), "BF16", &[2, 2, Q4_DF2_D])
                         .as_u16_slice(),
                 )?,
                 conv_a: q8(
-                    ctx,
+                    &mut df2_pool,
                     &st,
                     &[&p("attention_conv.kernel_projection.weight")],
                     &[Q4_DF2_DYN],
                     Q4_DF2_D,
                 )?,
                 conv_f: q8(
-                    ctx,
+                    &mut df2_pool,
                     &st,
                     &[&p("mlp_conv.kernel_projection.weight")],
                     &[Q4_DF2_DYN],
                     Q4_DF2_D,
                 )?,
                 wo: Self::weight_bf16(
-                    ctx,
+                    &mut df2_pool,
                     &st,
                     wo_q4,
                     &[&p("self_attn.o_proj.weight")],
@@ -731,7 +775,7 @@ impl Qwen4DFlash2Drafter {
                     Q4_DF2_Q,
                 )?,
                 gu: Self::weight_bf16(
-                    ctx,
+                    &mut df2_pool,
                     &st,
                     use_q4_mlp,
                     &[&p("mlp.gate_proj.weight"), &p("mlp.up_proj.weight")],
@@ -739,7 +783,7 @@ impl Qwen4DFlash2Drafter {
                     Q4_DF2_D,
                 )?,
                 down: Self::weight_bf16(
-                    ctx,
+                    &mut df2_pool,
                     &st,
                     use_q4_mlp,
                     &[&p("mlp.down_proj.weight")],
@@ -752,7 +796,7 @@ impl Qwen4DFlash2Drafter {
         let qkv_rows: Vec<usize> = (0..Q4_DF2_LAYERS)
             .flat_map(|_| [Q4_DF2_Q, Q4_DF2_KV, Q4_DF2_KV])
             .collect();
-        let wqkv_all = q8(ctx, &st, &qkv_refs, &qkv_rows, Q4_DF2_D)?;
+        let wqkv_total_rows: usize = qkv_rows.iter().sum();
 
         // `rope_theta = 10,000,000.0` (`head_dim = 128`)
         let mut inv_freq = Vec::with_capacity(64 * 4);
@@ -765,31 +809,82 @@ impl Qwen4DFlash2Drafter {
         let elem_bytes = if kv_bf16 { 2 } else { 4 };
         let ring_bytes = n_seqs * Q4_DF2_LAYERS * Q4_DF2_RING * Q4_DF2_KV * elem_bytes;
         let fc = Self::weight_bf16(
-            ctx,
+            &mut df2_pool,
             &st,
             false,
             &["fc.weight"],
             &[Q4_DF2_D],
             Q4_DF2_TAPS * Q4_DF2_D,
         )?;
-        let hidden_norm = vec_f32("hidden_norm.weight", Q4_DF2_D)?;
-        let norm = vec_f32("norm.weight", Q4_DF2_D)?;
+        let hidden_norm = f32_buf(
+            &mut df2_pool,
+            st.require("hidden_norm.weight", "BF16", &[Q4_DF2_D])
+                .as_u16_slice(),
+        )?;
+        let norm = f32_buf(
+            &mut df2_pool,
+            st.require("norm.weight", "BF16", &[Q4_DF2_D])
+                .as_u16_slice(),
+        )?;
         let sel_h = q8(
-            ctx,
+            &mut df2_pool,
             &st,
             &["candidate_selector.hidden_projection.weight"],
             &[Q4_DF2_RANK],
             Q4_DF2_D,
         )?;
-        let pred = raw(
-            "candidate_selector.predecessor_codebook",
-            &[Q4_DF2_VOCAB, Q4_DF2_RANK],
-        )?;
-        let succ = raw(
-            "candidate_selector.successor_codebook",
-            &[Q4_DF2_VOCAB, Q4_DF2_RANK],
-        )?;
-        let inv_freq = DeviceBuf::from_host_bytes(ctx, &inv_freq)?;
+        let inv_freq = df2_pool.from_host_bytes(&inv_freq)?;
+        let k_norm_all = df2_pool.from_host_bytes(&k_norms)?;
+        drop(df2_pool);
+
+        // Pack all large non-2MiB-aligned DFlash 2 buffers (`wqkv_all` 25.0 MiB + scales,
+        // `pred` 60.625 MiB, `succ` 60.625 MiB, `taps_buf`, `k_ring_all`, `v_ring_all`) into
+        // ONE exact 2-pass `DeviceArenaPlan` with 0 B slab tail slack (`#772`).
+        let pred_src = st
+            .require(
+                "candidate_selector.predecessor_codebook",
+                "BF16",
+                &[Q4_DF2_VOCAB, Q4_DF2_RANK],
+            )
+            .data;
+        let succ_src = st
+            .require(
+                "candidate_selector.successor_codebook",
+                "BF16",
+                &[Q4_DF2_VOCAB, Q4_DF2_RANK],
+            )
+            .data;
+        let tap_cap = Q4_DF2_WINDOW;
+        let mut big_plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+        let id_wqkv_c = big_plan.reserve(wqkv_total_rows * Q4_DF2_D)?;
+        let id_wqkv_s = big_plan.reserve(wqkv_total_rows * (Q4_DF2_D / 64) * 4)?;
+        let id_pred = big_plan.reserve(pred_src.len())?;
+        let id_succ = big_plan.reserve(succ_src.len())?;
+        let id_taps = big_plan.reserve(Q4_DF2_TAPS * tap_cap * Q4_DF2_D * 4)?;
+        let id_kring = big_plan.reserve(ring_bytes)?;
+        let id_vring = big_plan.reserve(ring_bytes)?;
+        let mut big_arena = big_plan.build_zeroed(ctx)?;
+        let wqkv_all = {
+            let mut bytes = Vec::with_capacity(wqkv_total_rows * Q4_DF2_D * 2);
+            for (name, &r) in qkv_refs.iter().zip(&qkv_rows) {
+                bytes.extend_from_slice(st.require(name, "BF16", &[r, Q4_DF2_D]).data);
+            }
+            let pq = PlanarQ8Gpu {
+                codes: big_arena.take(id_wqkv_c),
+                scales64: big_arena.take(id_wqkv_s),
+                q16: None,
+                cols: Q4_DF2_D as i32,
+            };
+            crate::cuda_ffi::upload_bf16_rows(&pq, &bytes, 0, wqkv_total_rows, Q4_DF2_D)?;
+            pq
+        };
+        let pred = big_arena.take(id_pred);
+        pred.copy_from_host_bytes(pred_src)?;
+        let succ = big_arena.take(id_succ);
+        succ.copy_from_host_bytes(succ_src)?;
+        let taps_buf = big_arena.take(id_taps);
+        let k_ring_all = big_arena.take(id_kring);
+        let v_ring_all = big_arena.take(id_vring);
         let (free_now, _) = ctx.mem_info()?;
         let _ = free_before;
         // Issue #595 Track 3 / Issue #732: Default to the `65,536`-row L2-resident Q4_64 FR-Spec
@@ -818,11 +913,6 @@ impl Qwen4DFlash2Drafter {
                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false));
         let scr = Q4Df2Scratch::alloc(ctx, has_cert_head && !use_compact)?;
-        let tap_cap = Q4_DF2_WINDOW;
-        let taps_buf = DeviceBuf::alloc_zeroed(ctx, Q4_DF2_TAPS * tap_cap * Q4_DF2_D * 4)?;
-        let k_norm_all = DeviceBuf::from_host_bytes(ctx, &k_norms)?;
-        let k_ring_all = DeviceBuf::alloc_zeroed(ctx, ring_bytes)?;
-        let v_ring_all = DeviceBuf::alloc_zeroed(ctx, ring_bytes)?;
         let pinned_out = PinnedHostBuf::alloc_zeroed(ctx, n_seqs * 2048)?;
 
         // When `Q4CertHeadGpu` is active (`has_cert_head`) and compact FR-Spec is disabled, share its
@@ -1050,8 +1140,12 @@ impl Qwen4DFlash2Drafter {
         target_head: Q4TargetHeadRef,
     ) -> Result<(DeviceBuf, DeviceBuf), String> {
         let rows16 = Q4_DF2_VOCAB.div_ceil(16) * 16;
-        let codes = DeviceBuf::alloc_zeroed(ctx, rows16 * Q4_DF2_D / 2)?;
-        let scales = DeviceBuf::alloc_zeroed(ctx, rows16 * (Q4_DF2_D / 64) * 4)?;
+        let mut plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+        let id_c = plan.reserve(rows16 * Q4_DF2_D / 2)?;
+        let id_s = plan.reserve(rows16 * (Q4_DF2_D / 64) * 4)?;
+        let mut arena = plan.build_zeroed(ctx)?;
+        let codes = arena.take(id_c);
+        let scales = arena.take(id_s);
         Self::quant_head_rows(
             ctx,
             fns,
@@ -1101,8 +1195,22 @@ impl Qwen4DFlash2Drafter {
             unsafe { core::slice::from_raw_parts(host_ids.as_ptr().cast::<u8>(), cap * 4) };
         let ids = DeviceBuf::from_host_bytes(ctx, ids_bytes)?;
         let row_bytes = if use_q8 { Q4_DF2_D } else { Q4_DF2_D / 2 };
-        let codes = DeviceBuf::alloc_zeroed(ctx, cap * row_bytes)?;
-        let scales = DeviceBuf::alloc_zeroed(ctx, cap * (Q4_DF2_D / 64) * 4)?;
+        let codes_bytes = cap * row_bytes;
+        let scales_bytes = cap * (Q4_DF2_D / 64) * 4;
+        let needs_arena = (codes_bytes > crate::cuda_ffi::CUDA_DRIVER_SUBALLOC_MAX_BYTES
+            && !codes_bytes.is_multiple_of(crate::cuda_ffi::CUDA_PHYS_GRANULE_BYTES))
+            || (scales_bytes > crate::cuda_ffi::CUDA_DRIVER_SUBALLOC_MAX_BYTES
+                && !scales_bytes.is_multiple_of(crate::cuda_ffi::CUDA_PHYS_GRANULE_BYTES));
+        let mut plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+        let id_codes = plan.reserve(codes_bytes)?;
+        let id_scales = plan.reserve(scales_bytes)?;
+        let mut arena = plan.build_with_flag(
+            ctx,
+            true,
+            crate::cuda_ffi::vram_arena_enabled() && needs_arena,
+        )?;
+        let codes = arena.take(id_codes);
+        let scales = arena.take(id_scales);
         Self::quant_head_rows(
             ctx,
             fns,
@@ -1249,7 +1357,7 @@ impl Qwen4DFlash2Drafter {
     }
 
     fn weight_bf16(
-        ctx: &Arc<CudaContextHandle>,
+        pool: &mut DeviceArenaPool,
         st: &MappedSafeTensors,
         use_q4: bool,
         names: &[&str],
@@ -1259,7 +1367,7 @@ impl Qwen4DFlash2Drafter {
         let total_rows: usize = rows_per.iter().sum();
         if !use_q4 {
             return Ok(Df2Weight::Q8(
-                q8(ctx, st, names, rows_per, cols)?,
+                q8(pool, st, names, rows_per, cols)?,
                 total_rows,
             ));
         }
@@ -1292,8 +1400,8 @@ impl Qwen4DFlash2Drafter {
             }
         }
         Ok(Df2Weight::Q4(Q4Mat {
-            codes: DeviceBuf::from_host_bytes(ctx, &codes)?,
-            scales: DeviceBuf::from_host_bytes(ctx, &scales)?,
+            codes: pool.from_host_bytes(&codes)?,
+            scales: pool.from_host_bytes(&scales)?,
             rows: total_rows,
             cols,
         }))

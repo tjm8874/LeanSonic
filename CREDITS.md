@@ -734,6 +734,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Reusing repeated ordinary-text pieces (`4..=128 B`) within a single `encode_plain` / `encode_segments` call (`>= 4 KiB`) via a per-call lock-free direct-mapped table storing `(piece_slice, out_start, out_end)` and copying via `Vec::extend_from_within` after full-byte equality verification.
 - **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/qwen_bpe.rs` (`BpePieceCache`, `encode_ordinary_with_state`, `encode_segments`) and formally verified in `spec/LeanSonic/Proofs/ServingAndPrompt.lean` (`bpe_piece_cache_slice_reuse_exact_792`); zero external code copied.
 
+### Contiguous `DeviceArena` / `DeviceArenaPool` VRAM Sub-Allocator (`#772`)
+
+- **Project:** `Niko1221/Strata` (`MIT License`, `PR #9395`)
+- **Ideas we learned from:**
+  - Quantitative diagnosis of NVIDIA CUDA 13.x / Blackwell `2 MiB` physical granule rounding waste on `>= 1 MiB` individual `cuMemAlloc_v2` allocations (`548+ MiB` fragmentation) and grouping same-lifetime weight/scratch tensors into contiguous aligned VRAM arenas.
+- **Clean-room implementation:** Implemented independently for LeanSonic in `crates/leansonic-core/src/cuda_ffi.rs` (`DeviceBuf::subslice`, `DeviceArenaPlan`, `DeviceArena`, `DeviceArenaPool`), `crates/leansonic-core/src/qwen4_gpu/{mod,weights,dense_quant}.rs`, `crates/leansonic-core/src/qwen4_mtp.rs`, `crates/leansonic-core/src/qwen4_dflash2.rs`, and formally verified in `spec/LeanSonic/Proofs/VramAdmission.lean` (`device_arena_bump_aligned_and_disjoint_772`, `device_arena_granule_subadditive_772`, `device_arena_exact_savings_dual_witnesses_772`); zero external code copied.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
