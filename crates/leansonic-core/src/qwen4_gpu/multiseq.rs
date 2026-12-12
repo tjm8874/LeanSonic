@@ -2570,21 +2570,15 @@ impl Qwen4GpuEngine {
                 {
                     let append_d2h =
                         |dst: &mut Vec<u8>, ptr: CUdeviceptr, len: usize| -> Result<(), String> {
-                            if len == 0 {
-                                return Ok(());
-                            }
-                            let st = dst.len();
-                            dst.resize(st + len, 0);
-                            unsafe {
+                            append_uninit_exact_with(dst, len, |out_ptr, n| unsafe {
+                                // CUDA Driver API guarantee: `cuMemcpyDtoH_v2` to pageable host
+                                // memory is synchronous and writes all `n` bytes before returning
+                                // `CUDA_SUCCESS`.
                                 check_cu(
-                                    (self.ctx.api.cuMemcpyDtoH_v2)(
-                                        dst[st..].as_mut_ptr().cast(),
-                                        ptr,
-                                        len,
-                                    ),
+                                    (self.ctx.api.cuMemcpyDtoH_v2)(out_ptr.cast(), ptr, n),
                                     "cuMemcpyDtoH(q4_park_kv)",
                                 )
-                            }
+                            })
                         };
                     append_d2h(&mut kv_bytes, k_cache.ptr, kv_slice_bytes)?;
                     append_d2h(&mut kv_bytes, v_cache.ptr, kv_slice_bytes)?;
@@ -2829,5 +2823,121 @@ impl Qwen4GpuEngine {
             let _ = df2.select_seq(0);
         }
         Some(st)
+    }
+}
+
+/// Appends `len` bytes into `dst`'s pre-reserved spare capacity by invoking `write_fn` directly on
+/// the uninitialized tail pointer, advancing `dst.len()` via `set_len` **only** after `write_fn`
+/// returns `Ok(())` (Issue `#746`).
+///
+/// Safety / fail-closed invariants:
+/// - `len == 0`: skips without mutating `dst` or calling `write_fn`.
+/// - Checked `dst.len().checked_add(len)` guards against `usize` overflow.
+/// - Requires `dst.spare_capacity_mut().len() >= len` (no hidden reallocation).
+/// - Never creates `&mut [u8]` over uninitialized bytes; passes raw `*mut u8` from `MaybeUninit<u8>`.
+/// - On error (including partial writes before `write_fn` returns `Err`), `dst.len()` and existing
+///   bytes `dst[..st]` remain unchanged and no uninitialized/partial tail is exposed.
+pub(crate) fn append_uninit_exact_with<F>(
+    dst: &mut Vec<u8>,
+    len: usize,
+    write_fn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(*mut u8, usize) -> Result<(), String>,
+{
+    if len == 0 {
+        return Ok(());
+    }
+    let st = dst.len();
+    let new_len = st
+        .checked_add(len)
+        .ok_or_else(|| format!("Q4KVPK01 append length overflow ({st} + {len})"))?;
+    let spare = dst.spare_capacity_mut();
+    if spare.len() < len {
+        return Err(format!(
+            "Q4KVPK01 insufficient reserved capacity: need {len} B, spare {} B (len={st}, cap={})",
+            spare.len(),
+            dst.capacity()
+        ));
+    }
+    let out_ptr = spare.as_mut_ptr().cast::<u8>();
+    write_fn(out_ptr, len)?;
+    // SAFETY: `spare.len() >= len`, `new_len == st + len <= dst.capacity()`, and `write_fn`
+    // returned `Ok(())` after synchronously initializing all `len` bytes starting at `out_ptr`.
+    unsafe {
+        dst.set_len(new_len);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod park_d2h_uninit_tests_746 {
+    use super::append_uninit_exact_with;
+
+    #[test]
+    fn append_uninit_exact_edge_cases_and_fail_closed_746() {
+        // 1. Zero-length append is a no-op and never invokes `write_fn`.
+        let mut buf = Vec::with_capacity(8);
+        buf.extend_from_slice(b"HEAD");
+        let cap0 = buf.capacity();
+        let mut called = false;
+        append_uninit_exact_with(&mut buf, 0, |_, _| {
+            called = true;
+            Ok(())
+        })
+        .expect("zero-length append must succeed");
+        assert!(!called);
+        assert_eq!(buf.as_slice(), b"HEAD");
+        assert_eq!(buf.capacity(), cap0);
+
+        // 2. Checked addition overflow fails closed without mutating `buf`.
+        let err_ovf = append_uninit_exact_with(&mut buf, usize::MAX, |_, _| Ok(()))
+            .expect_err("overflow must fail");
+        assert!(err_ovf.contains("overflow"), "unexpected err: {err_ovf}");
+        assert_eq!(buf.as_slice(), b"HEAD");
+        assert_eq!(buf.capacity(), cap0);
+
+        // 3. Insufficient spare capacity fails closed without reallocating or invoking `write_fn`.
+        let mut called_cap = false;
+        let err_cap = append_uninit_exact_with(&mut buf, 5, |_, _| {
+            called_cap = true;
+            Ok(())
+        })
+        .expect_err("insufficient spare capacity must fail");
+        assert!(!called_cap);
+        assert!(
+            err_cap.contains("insufficient reserved capacity"),
+            "unexpected err: {err_cap}"
+        );
+        assert_eq!(buf.as_slice(), b"HEAD");
+        assert_eq!(buf.capacity(), cap0);
+
+        // 4. Simulated partial write + D2H error preserves old len & existing bytes (never exposes partial tail).
+        let err_d2h = append_uninit_exact_with(&mut buf, 4, |ptr, n| {
+            assert_eq!(n, 4);
+            // Simulate partial write of first 2 bytes before CUDA returns an error.
+            unsafe {
+                ptr.write(0xAA);
+                ptr.add(1).write(0xBB);
+            }
+            Err("simulated cuMemcpyDtoH error".to_string())
+        })
+        .expect_err("simulated D2H error must propagate");
+        assert!(err_d2h.contains("simulated cuMemcpyDtoH error"));
+        assert_eq!(buf.len(), 4);
+        assert_eq!(buf.as_slice(), b"HEAD");
+        assert_eq!(buf.capacity(), cap0);
+
+        // 5. Full write succeeds, exposes exact bytes, and performs zero reallocations.
+        append_uninit_exact_with(&mut buf, 4, |ptr, n| {
+            assert_eq!(n, 4);
+            unsafe {
+                std::ptr::copy_nonoverlapping(b"TAIL".as_ptr(), ptr, n);
+            }
+            Ok(())
+        })
+        .expect("exact-fit append must succeed");
+        assert_eq!(buf.as_slice(), b"HEADTAIL");
+        assert_eq!(buf.capacity(), cap0);
     }
 }
