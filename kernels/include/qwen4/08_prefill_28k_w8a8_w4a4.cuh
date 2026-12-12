@@ -1146,8 +1146,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_router_top8_shgat
     const int warp = e >> 5;
     const int lane = e & 31;
 
-    __shared__ float s_shg[8], s_wm[8], s_ws[8], s_cand_v[64];
-    __shared__ int s_cand_i[64];
+    __shared__ float s_shg[8], s_wm[8], s_ws[8], s_p[256];
 
     if (x_f32 != nullptr && x_is_bf16 == 0 && xq_out_opt != nullptr && xsc_out_opt != nullptr) {
         const float* xr = x_f32 + static_cast<size_t>(t) * kQ4D;
@@ -1193,7 +1192,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_router_top8_shgat
     }
 
     const float v = logits[static_cast<size_t>(t) * 256u + e];
-    float wm = warp_max(v);
+    float wm = q4_warp_max_redux(v);
     if (lane == 0) s_wm[warp] = wm;
     __syncthreads();
     if (do_shg && e == 0) {
@@ -1213,65 +1212,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_router_top8_shgat
     float sum = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) sum += s_ws[i];
-    p *= ptx_rcp_nr(sum);
-
-    // Issue #757 Lever 10B: 3-barrier hierarchical warp-local Top-8 (`20 -> 3` `__syncthreads()`!).
-    // Each warp extracts its exact Top-8 locally (`0` barriers), then Warp 0 merges 64 -> Top-8 (`0` barriers),
-    // preserving exact `(ov > cv || (ov == cv && oi < ci))` tie-breaking and `k=0..7` wsum order (`100% 0-ULP`!).
-    bool picked = false;
-    #pragma unroll
-    for (int k = 0; k < kQ4TopK; ++k) {
-        float cv = picked ? -1.0f : p;
-        int ci = e;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, cv, off);
-            const int oi = __shfl_xor_sync(0xffffffffu, ci, off);
-            if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
-        }
-        if (e == ci) picked = true;
-        if (lane == 0) {
-            s_cand_v[warp * kQ4TopK + k] = cv;
-            s_cand_i[warp * kQ4TopK + k] = ci;
-        }
-    }
+    s_p[e] = p * ptx_rcp_nr(sum);
     __syncthreads();
 
-    if (warp == 0) {
-        float v0 = s_cand_v[lane];
-        int i0 = s_cand_i[lane];
-        float v1 = s_cand_v[lane + 32];
-        int i1 = s_cand_i[lane + 32];
-        float topw[kQ4TopK];
-        #pragma unroll
-        for (int k = 0; k < kQ4TopK; ++k) {
-            const bool take1 = (v1 > v0 || (v1 == v0 && i1 < i0));
-            float cv = take1 ? v1 : v0;
-            int ci = take1 ? i1 : i0;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, cv, off);
-                const int oi = __shfl_xor_sync(0xffffffffu, ci, off);
-                if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
-            }
-            if (ci == i0) v0 = -1.0f;
-            else if (ci == i1) v1 = -1.0f;
-            if (lane == 0) {
-                top8_ids[t * kQ4TopK + k] = ci;
-                topw[k] = cv;
-            }
-        }
-        if (lane == 0) {
-            float wsum = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < kQ4TopK; ++k) wsum += topw[k];
-            const float inv = (wsum > 0.0f) ? ptx_rcp_nr(wsum) : 1.0f;
-            #pragma unroll
-            for (int k = 0; k < kQ4TopK; ++k) {
-                top8_weights[t * kQ4TopK + k] = topw[k] * inv;
-            }
-        }
-    }
+    if (warp != 0) return;
+
+    // Issue #751 Track 1: 3-barrier 19-CAS 8-element sort + `redux.sync.max.u32` Top-8 pop (`0-ULP`).
+    q4_router_warp0_top8_bitonic_redux(s_p, top8_ids + t * kQ4TopK, top8_weights + t * kQ4TopK, lane);
     q4_pdl_trigger();
 }
 
