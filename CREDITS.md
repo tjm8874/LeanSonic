@@ -675,6 +675,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 - **Operational insight:** JSON Schema union constructs (`anyOf`, `oneOf`, `"type": [...]`) without a scalar string `"type"` silently fell back to `"object"` (`AnyJsonObject`) in both `response_format` and XML tool-call parameter grammars.
 - **Clean-room implementation:** Implemented independently for LeanSonic via `JsonSchema::Union(Vec<JsonSchema>)`, continuation-preserving `Frame::Union(Vec<GrammarState>)`, bitwise-OR `allowed_bytes()`, safe Jump-Forward disambiguation, and Lean 4 proofs (`union_allowed_byte_iff_exists_branch`, `union_jump_forward_sound`, `union_prune_draft_sound`) in `crates/leansonic-core/src/grammar.rs`, `crates/leansonic-core/src/serving/tests.rs`, and `spec/LeanSonic/Proofs/GrammarBitset.lean`; zero external code copied.
 
+### Bit-Exact `BitVec` Kernel Packing, Framing & IEEE-754 Total-Order Proofs (`#759`)
+
+- **Research & Open-Source References (Clean-Room Inspiration):**
+  - `LARK: Lean-Assisted Reasoning for LLM-Generated GPU Kernels` (`arXiv:2611.02028`): two-layer reference-specification vs. GPU-kernel equivalence methodology.
+  - `Lean-MLIR` (`opencompl/lean-mlir`, `Apache-2.0 License`, `arXiv:2407.03685`): bitvector shift/mask peephole rewrite soundness methodology.
+  - `FloatLib` (`lean-dojo/FloatLib`, `MIT License`): bit-level low-precision floating-point modeling insights.
+- **Clean-room implementation:** Implemented independently in pure kernel-checked Lean 4 `BitVec` (`0 sorry`, `0 native_decide`, `0 _native.bv_decide` / `Lean.ofReduceBool`, `0` custom axioms) in `spec/LeanSonic/Proofs/BitExactKernelEquiv.lean` and anchored Rust helpers + exhaustive/mutation parity tests in `crates/leansonic-core/src/bitexact.rs`; zero external code or dependencies added.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
