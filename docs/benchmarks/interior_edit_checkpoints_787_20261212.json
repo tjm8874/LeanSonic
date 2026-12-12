@@ -1,0 +1,43 @@
+{
+  "issue": 787,
+  "date": "2026-12-12",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B",
+  "kv_mode": "nvfp4",
+  "abba_rounds": 5,
+  "lean_theorem_count": 2883,
+  "lean_module_count": 42,
+  "workloads": {
+    "interior_edit_mid_ttft": {
+      "prompt_tokens": 21235,
+      "checkpoint_pos": 4096,
+      "med_a_ms": 850.24,
+      "med_b_ms": 645.39,
+      "ttft_reduction_pct": 24.09,
+      "wins": "5/5",
+      "a_vals_ms": [839.64, 848.91, 850.24, 854.19, 855.37],
+      "b_vals_ms": [635.73, 639.40, 645.39, 645.88, 647.73],
+      "parity_0ulp": true,
+      "verdict": "KEEP"
+    },
+    "interior_edit_tail_ttft": {
+      "prompt_tokens": 20571,
+      "checkpoint_pos": 20480,
+      "med_a_ms": 832.92,
+      "med_b_ms": 45.60,
+      "ttft_reduction_pct": 94.53,
+      "speedup_x": 18.27,
+      "wins": "5/5",
+      "a_vals_ms": [822.65, 829.93, 832.92, 833.87, 835.96],
+      "b_vals_ms": [45.28, 45.39, 45.90, 45.64, 45.60],
+      "verdict": "KEEP"
+    },
+    "multiturn_think_strip_steady_state_ms": {
+      "enable_thinking_false_per_turn": [433.41, 436.63, 526.08, 176.89, 169.37],
+      "enable_thinking_true_per_turn": [484.67, 486.18, 525.13, 167.89, 168.84],
+      "parity_0ulp": true
+    }
+  }
+}

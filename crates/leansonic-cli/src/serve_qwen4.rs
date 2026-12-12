@@ -29,8 +29,9 @@ use leansonic_core::serving::{
     DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 use leansonic_core::sticky_slot::{
-    prompt_park_exceeds_total_budget, resolve_prompt_park_budget_bytes, GdnPromptEndStore,
-    GdnRestQuantMode, PromptParkKey, PromptParkPool, StickySlotTable, TokenByteDecoder,
+    prompt_park_exceeds_total_budget, resolve_prompt_park_budget_bytes, EditBoundaryTracker,
+    GdnPromptEndStore, GdnRestQuantMode, PromptParkKey, PromptParkPool, StickySlotTable,
+    TokenByteDecoder, EDIT_DEFAULT_CHUNK_ALIGN,
 };
 
 use crate::multiseq::f32_slice_sha256;
@@ -92,11 +93,13 @@ pub(crate) struct Q4SlotCacheManager {
     pub slots: StickySlotTable,
     pub park_pool: PromptParkPool,
     pub gdn_store: GdnPromptEndStore,
+    pub edit_tracker: EditBoundaryTracker,
     pub gdn_mode: GdnRestQuantMode,
     pub model_key: String,
     pub quant_mode: String,
     pub last_loop_passes: u32,
     pub ckpt_restores: u64,
+    pub interior_ckpts_saved: u64,
     pub park_restores: u64,
     pub respell_hits: u64,
     pub park_pre_rejected: u64,
@@ -116,11 +119,13 @@ impl Q4SlotCacheManager {
             slots: StickySlotTable::new(n_slots),
             park_pool: PromptParkPool::new(park_budget_bytes),
             gdn_store: GdnPromptEndStore::new(max_ckpt_entries),
+            edit_tracker: EditBoundaryTracker::default(),
             gdn_mode,
             model_key: "qwen4-35b-a3b".to_string(),
             quant_mode: kv_label.to_string(),
             last_loop_passes: 1,
             ckpt_restores: 0,
+            interior_ckpts_saved: 0,
             park_restores: 0,
             respell_hits: 0,
             park_pre_rejected: 0,
@@ -169,6 +174,13 @@ impl Q4SlotCacheManager {
         // WITHOUT evicting yet. Try checkpoint recovery only if no full-slot strict hit exists.
         let has_strict_hit = self.slots.has_strict_prefix_hit_respelled(prompt, dec);
         if !has_strict_hit {
+            // Issue #787: Observe recurring interior edits before any slot eviction occurs.
+            // Append-only strict-prefix requests never enter this branch (`0%` overhead).
+            let _ = self.slots.observe_interior_edit(
+                prompt,
+                &mut self.edit_tracker,
+                EDIT_DEFAULT_CHUNK_ALIGN,
+            );
             let ckpt_restore = if let Some((slot_id, ckpt, eff)) = self
                 .slots
                 .find_and_acquire_checkpoint_slot_respelled(prompt, &mut self.gdn_store, dec)
@@ -302,6 +314,31 @@ impl Q4SlotCacheManager {
         }
     }
 
+    /// Issue #787: Returns a confirmed recurring interior-edit checkpoint position
+    /// (`reuse_len < ckpt_pos < prompt.len()`) if `EditBoundaryTracker` has learned one.
+    pub fn recommended_interior_ckpt(&self, prompt: &[u32], reuse_len: usize) -> Option<usize> {
+        self.edit_tracker.recommended_ckpt(prompt, reuse_len)
+    }
+
+    /// Issue #787: Captures an interior prefix checkpoint at `prefix.len() == gpu.slot_pos(slot)`
+    /// into the existing bounded `GdnPromptEndStore` (disjoint bucket namespace so prompt-end
+    /// capture in the same 512-token bucket never overwrites it).
+    pub fn save_interior_checkpoint(
+        &mut self,
+        gpu: &mut Qwen4GpuEngine,
+        slot: usize,
+        prefix: &[u32],
+    ) {
+        if prefix.len() >= Self::PROMPT_END_MIN_TOKENS
+            && gpu.slot_pos(slot) == prefix.len()
+            && gpu
+                .save_slot_interior_checkpoint(slot, prefix, self.gdn_mode, &mut self.gdn_store)
+                .is_ok()
+        {
+            self.interior_ckpts_saved += 1;
+        }
+    }
+
     pub fn release_completed(&mut self, gpu: &Qwen4GpuEngine, slot: usize, hist: Vec<u32>) {
         if !hist.is_empty() && gpu.slot_pos(slot) == hist.len() {
             self.slots.release_cached(slot, hist);
@@ -322,6 +359,7 @@ struct Q4PendingPrefill {
     prompt: Vec<u32>,
     cursor: usize,
     completed_chunks: usize,
+    interior_ckpt_pos: Option<usize>,
     wait_rounds: usize,
     max_new: usize,
     starts_in_thinking: bool,
@@ -521,11 +559,13 @@ fn qwen4_scheduler(
                         }
                         None => job.prompt,
                     };
+                    let interior_ckpt_pos = cache.recommended_interior_ckpt(&eff_prompt, reuse_len);
                     pending.push(Q4PendingPrefill {
                         slot,
                         prompt: eff_prompt,
                         cursor: reuse_len,
                         completed_chunks: reuse_len / chunk_size,
+                        interior_ckpt_pos,
                         wait_rounds: 0,
                         max_new: job_max_new,
                         starts_in_thinking: job.starts_in_thinking,
@@ -695,7 +735,11 @@ fn qwen4_scheduler(
             p.wait_rounds = 0;
             let step_len =
                 next_prefill_slice_len(active.len(), p.prompt.len(), p.cursor, yield_cfg);
-            let end = (p.cursor + step_len).min(p.prompt.len());
+            let raw_end = (p.cursor + step_len).min(p.prompt.len());
+            let end = match p.interior_ckpt_pos {
+                Some(cp) if p.cursor < cp && cp < p.prompt.len() => raw_end.min(cp),
+                _ => raw_end,
+            };
             let is_last = end >= p.prompt.len();
             let slice = &p.prompt[p.cursor..end];
             let was_monolithic = p.cursor == 0 && is_last;
@@ -703,6 +747,12 @@ fn qwen4_scheduler(
                 Ok(tok) => {
                     p.cursor = end;
                     p.completed_chunks = p.cursor / chunk_size;
+                    if let Some(cp) = p.interior_ckpt_pos {
+                        if p.cursor == cp && !is_last {
+                            cache.save_interior_checkpoint(&mut gpu, p.slot, &p.prompt[..cp]);
+                            p.interior_ckpt_pos = None;
+                        }
+                    }
                     if let Ok(mut st) = yield_stats.lock() {
                         st.chunks_executed += 1;
                         if was_monolithic {
@@ -2626,5 +2676,77 @@ mod qwen4_668_tests {
             split_hash, ref_hash,
             "logits SHA-256 mismatch (must be 0-ULP!) at pos={pos_len}"
         );
+    }
+
+    #[test]
+    fn qwen4_slot_cache_manager_interior_edit_checkpoint_0ulp_plan_787() {
+        let mut mgr = Q4SlotCacheManager::new(2, 0, true, "nvfp4");
+        let make_p = |tag: u32| -> Vec<u32> {
+            let mut v: Vec<u32> = (10u32..12_346u32).collect();
+            for x in &mut v[4808..4840] {
+                *x = x.wrapping_add(tag * 50_000);
+            }
+            v
+        };
+        let p0 = make_p(0);
+        let p1 = make_p(1);
+        let p2 = make_p(2);
+        let p3 = make_p(3);
+
+        // Turn 1 cached with prompt-end checkpoint only (12,336)
+        let s0 = mgr.slots.acquire(&p0).unwrap().slot_id;
+        mgr.gdn_store.save_for_slot(
+            s0,
+            p0.len() / 512,
+            leansonic_core::sticky_slot::prefix_token_hash(&p0),
+            p0.len(),
+            mgr.gdn_mode,
+            vec![0u8; 16],
+            vec![0.0; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        mgr.slots.release_cached(s0, p0);
+
+        // Turn 2: first interior edit -> no interior checkpoint yet (`cached = 0`)
+        assert!(mgr
+            .slots
+            .observe_interior_edit(&p1, &mut mgr.edit_tracker, EDIT_DEFAULT_CHUNK_ALIGN)
+            .is_none());
+        assert!(mgr.recommended_interior_ckpt(&p1, 0).is_none());
+
+        // Turn 3: recurring interior edit -> recommends 4,096
+        assert_eq!(
+            mgr.slots
+                .observe_interior_edit(&p2, &mut mgr.edit_tracker, EDIT_DEFAULT_CHUNK_ALIGN),
+            Some(4096)
+        );
+        assert_eq!(mgr.recommended_interior_ckpt(&p2, 0), Some(4096));
+
+        // Simulate interior checkpoint capture at 4,096 on slot s2
+        let s2 = mgr.slots.acquire(&p2).unwrap().slot_id;
+        mgr.gdn_store.save_for_slot(
+            s2,
+            4096 / 512,
+            leansonic_core::sticky_slot::prefix_token_hash(&p2[..4096]),
+            4096,
+            mgr.gdn_mode,
+            vec![1u8; 16],
+            vec![1.0; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        mgr.slots.release_cached(s2, p2);
+
+        // Turn 4: checkpoint recovery hits 4,096 cleanly with respelling fallback compatibility
+        let (hit_slot, ckpt, eff) = mgr
+            .slots
+            .find_and_acquire_checkpoint_slot_respelled(&p3, &mut mgr.gdn_store, None)
+            .expect("Turn 4 interior edit must recover checkpoint at 4,096");
+        assert_eq!(hit_slot, s2);
+        assert_eq!(ckpt.prompt_end_pos, 4096);
+        assert!(eff.is_none());
     }
 }
