@@ -1,0 +1,89 @@
+{
+  "issue": 788,
+  "date": "2026-12-12",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B",
+  "kv_mode": "nvfp4",
+  "abba_rounds": 5,
+  "lean_theorem_count": 2873,
+  "lean_module_count": 42,
+  "solo_edit_tokens_sha256_prefix": "b27c7673e99901ef",
+  "workloads": {
+    "edit_df2_w8": {
+      "unit": "tok/s",
+      "med_a": 973.70,
+      "med_b": 1085.15,
+      "delta_pct": 11.45,
+      "wins": "5/5",
+      "suffix_win_a": [0, 0, 0, 0, 0],
+      "suffix_win_b": [17, 17, 17, 17, 17],
+      "a_vals": [973.70, 973.20, 973.50, 974.10, 973.95],
+      "b_vals": [1085.45, 1085.20, 1084.70, 1085.15, 1085.15],
+      "parity_0ulp": true,
+      "verdict": "KEEP"
+    },
+    "edit_nodraft_w8": {
+      "unit": "tok/s",
+      "med_a": 972.70,
+      "med_b": 1083.75,
+      "delta_pct": 11.42,
+      "wins": "5/5",
+      "suffix_win_a": [0, 0, 0, 0, 0],
+      "suffix_win_b": [17, 17, 17, 17, 17],
+      "a_vals": [972.25, 972.35, 972.75, 972.80, 972.70],
+      "b_vals": [1083.60, 1084.75, 1083.90, 1083.75, 1083.60],
+      "parity_0ulp": true,
+      "verdict": "KEEP"
+    },
+    "c4_edit_df2_w8": {
+      "unit": "tok/s/slot",
+      "med_a": 410.20,
+      "med_b": 477.70,
+      "delta_pct": 16.46,
+      "wins": "5/5",
+      "a_vals": [410.20, 410.30, 410.30, 410.10, 410.10],
+      "b_vals": [477.70, 477.70, 477.70, 477.50, 477.80],
+      "parity_0ulp": true,
+      "verdict": "KEEP"
+    },
+    "edit_df2_w16": {
+      "unit": "tok/s",
+      "med_a": 1148.50,
+      "med_b": 1147.80,
+      "delta_pct": -0.06,
+      "wins": "2/5",
+      "suffix_win_a": [9, 9, 9, 9, 9],
+      "suffix_win_b": [9, 9, 9, 9, 9],
+      "a_vals": [1148.70, 1148.50, 1148.75, 1147.40, 1147.05],
+      "b_vals": [1148.60, 1147.00, 1147.60, 1148.05, 1147.80],
+      "parity_0ulp": true,
+      "verdict": "CONTROL_OK"
+    },
+    "ctrl_struct_w8": {
+      "unit": "tok/s",
+      "med_a": 463.60,
+      "med_b": 463.50,
+      "delta_pct": -0.02,
+      "wins": "3/5",
+      "suffix_win_a": [0, 0, 0, 0, 0],
+      "suffix_win_b": [0, 0, 0, 0, 0],
+      "a_vals": [463.70, 463.75, 463.45, 463.60, 463.45],
+      "b_vals": [463.85, 463.50, 463.50, 463.50, 463.80],
+      "parity_0ulp": true,
+      "verdict": "CONTROL_OK"
+    },
+    "c4_mixed_ctrl_w8": {
+      "unit": "tok/s/slot",
+      "med_a": 128.30,
+      "med_b": 128.30,
+      "delta_pct": 0.0,
+      "wins": "0/5",
+      "a_vals": [128.30, 128.30, 128.30, 128.30, 128.30],
+      "b_vals": [128.30, 128.30, 128.20, 128.30, 128.30],
+      "parity_0ulp": true,
+      "verdict": "CONTROL_OK"
+    }
+  }
+}

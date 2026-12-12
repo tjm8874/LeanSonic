@@ -5567,50 +5567,14 @@ impl Qwen4GpuEngine {
         // 0. High-Confidence Exact Context-Copy Fast-Path (`min_match >= 16` across full `16K–128K` context!):
         //    Skips GPU drafting (`0.002 ms` vs `~0.68 ms`!) and verifies up to `cap <= 15` (`B <= 16`) in 1 shot
         //    ONLY on genuine multi-token verbatim spans (`0` false-trigger `B=16` rollbacks on non-looping code!).
-        let exact_copy = if self.dflash2.is_some() {
-            if self.pos >= crate::qwen4_dflash2::Q4_DF2_WINDOW {
-                // Adaptive long-context SuffixDrafter (`#704`): once `pos >= Q4_DF2_WINDOW (2048)`,
-                // distant prompt spans fall outside DFlash 2's local KV ring. Full-history
-                // `copy_consensus(min_match = 10)` scans `0..pos` in ~0.002 ms and drafts up to
-                // `cap <= 15` verbatim tokens in 1 shot without touching short `pos < 2048` prompts.
-                let c = SuffixDrafter::copy_consensus(history, cur_tok, 10, cap, cap);
-                if c.len() >= 4 {
-                    c
-                } else {
-                    Vec::new()
-                }
-            } else {
-                let c = SuffixDrafter::copy_run(history, cur_tok, 64, cap);
-                if c.len() >= 8 {
-                    c
-                } else {
-                    Vec::new()
-                }
-            }
-        } else if let Some(mtp) = &self.mtp {
-            if mtp.ema_acc >= 2.15 && self.pos < 2048 {
-                let c = SuffixDrafter::copy_consensus(history, cur_tok, 4, cap.min(5), cap);
-                if c.len() >= 3 {
-                    c
-                } else {
-                    Vec::new()
-                }
-            } else {
-                let c = SuffixDrafter::copy_consensus(history, cur_tok, 8, cap.min(7), cap);
-                if c.len() >= 4 {
-                    c
-                } else {
-                    Vec::new()
-                }
-            }
-        } else {
-            let c = SuffixDrafter::copy_run(history, cur_tok, 16, cap);
-            if c.len() >= 8 {
-                c
-            } else {
-                Vec::new()
-            }
-        };
+        let exact_copy = select_exact_copy_draft(
+            history,
+            cur_tok,
+            self.pos,
+            cap,
+            self.dflash2.is_some(),
+            self.mtp.as_ref().map(|m| m.ema_acc),
+        );
         if !exact_copy.is_empty() {
             let d = exact_copy.len();
             let (emitted, acc) = {
@@ -6215,5 +6179,179 @@ impl Qwen4GpuEngine {
             let _ = df2.select_seq(0);
         }
         res
+    }
+}
+
+/// Window-consistent `SuffixDrafter` bypass threshold (`Issue #788`, proved in
+/// `SpecVerify.lean::suffix_fill_threshold_reachable_788`):
+/// for verify window `W = 1 + cap`, requires `min(cap, 8)` verbatim proposals to replace a
+/// GPU drafter launch (`W = 8 / cap = 7 => 7`, `W >= 9 => 8`, `1 <= cap <= 7 => cap`).
+#[inline]
+pub const fn suffix_fill_threshold(cap: usize) -> usize {
+    if cap < 8 {
+        cap
+    } else {
+        8
+    }
+}
+
+/// Pure exact-copy `SuffixDrafter` pre-draft selector (`Issue #788`), factored out of
+/// `spec_decode_step` for deterministic CPU verification.
+pub(crate) fn select_exact_copy_draft(
+    history: &[u32],
+    cur_tok: u32,
+    pos: usize,
+    cap: usize,
+    has_dflash2: bool,
+    mtp_ema_acc: Option<f32>,
+) -> Vec<u32> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    if has_dflash2 {
+        if pos >= crate::qwen4_dflash2::Q4_DF2_WINDOW {
+            let c = SuffixDrafter::copy_consensus(history, cur_tok, 10, cap, cap);
+            if c.len() >= 4 {
+                c
+            } else {
+                Vec::new()
+            }
+        } else {
+            let c = SuffixDrafter::copy_run(history, cur_tok, 64, cap);
+            if c.len() >= suffix_fill_threshold(cap) {
+                c
+            } else {
+                Vec::new()
+            }
+        }
+    } else if let Some(ema_acc) = mtp_ema_acc {
+        if ema_acc >= 2.15 && pos < 2048 {
+            let c = SuffixDrafter::copy_consensus(history, cur_tok, 4, cap.min(5), cap);
+            if c.len() >= 3 {
+                c
+            } else {
+                Vec::new()
+            }
+        } else {
+            let c = SuffixDrafter::copy_consensus(history, cur_tok, 8, cap.min(7), cap);
+            if c.len() >= 4 {
+                c
+            } else {
+                Vec::new()
+            }
+        }
+    } else {
+        let c = SuffixDrafter::copy_run(history, cur_tok, 16, cap);
+        if c.len() >= suffix_fill_threshold(cap) {
+            c
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Multi-slot high-confidence `SuffixDrafter` bypass (`Issue #788`):
+/// returns `Some(per_slot_drafts)` only when EVERY active slot in the batch satisfies
+/// `copy_run(min_match = 64, k)` with `len >= suffix_fill_threshold(k)` (for `pos < 2048`)
+/// or `copy_consensus(min_match = 10, k, k)` with `len >= 4.min(k)` (for `pos >= 2048`).
+/// Fails closed (`None`) on the very first non-matching slot so normal prompts pay ~0 overhead.
+pub(crate) fn try_batch_suffix_drafts(
+    histories: &[&[u32]],
+    cur_toks: &[u32],
+    slot_positions: &[usize],
+    k: usize,
+) -> Option<Vec<Vec<u32>>> {
+    if k == 0
+        || histories.is_empty()
+        || histories.len() != cur_toks.len()
+        || histories.len() != slot_positions.len()
+    {
+        return None;
+    }
+    let thresh = suffix_fill_threshold(k);
+    let long_thresh = 4usize.min(k);
+    let mut out = Vec::with_capacity(histories.len());
+    for i in 0..histories.len() {
+        let c = if slot_positions[i] >= crate::qwen4_dflash2::Q4_DF2_WINDOW {
+            let v = SuffixDrafter::copy_consensus(histories[i], cur_toks[i], 10, k, k);
+            if v.len() >= long_thresh {
+                v
+            } else {
+                return None;
+            }
+        } else {
+            let v = SuffixDrafter::copy_run(histories[i], cur_toks[i], 64, k);
+            if v.len() >= thresh {
+                v
+            } else {
+                return None;
+            }
+        };
+        out.push(c);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests_788 {
+    use super::*;
+
+    fn make_verbatim_repeat(span_len: usize, tail_len: usize) -> (Vec<u32>, u32, Vec<u32>) {
+        // Unique ascending block of `span_len + tail_len` tokens, followed by a separator,
+        // then a second copy of the first `span_len` tokens whose final token is `cur_tok`.
+        let block: Vec<u32> = (1000u32..(1000 + (span_len + tail_len) as u32)).collect();
+        let mut hist = Vec::with_capacity(block.len() + 1 + span_len);
+        hist.extend_from_slice(&block);
+        hist.push(999_999);
+        hist.extend_from_slice(&block[..span_len - 1]);
+        let cur_tok = block[span_len - 1];
+        let expected_tail = block[span_len..span_len + tail_len].to_vec();
+        (hist, cur_tok, expected_tail)
+    }
+
+    #[test]
+    fn suffix_fill_threshold_w8_triggers_on_64_token_verbatim_run_788() {
+        assert_eq!(suffix_fill_threshold(7), 7);
+        assert_eq!(suffix_fill_threshold(8), 8);
+        assert_eq!(suffix_fill_threshold(15), 8);
+        assert_eq!(suffix_fill_threshold(4), 4);
+
+        let (hist, cur_tok, expected) = make_verbatim_repeat(64, 15);
+        // W = 8 (spec_k = 7, cap = 7) with DFlash2 active and pos < 2048:
+        // Pre-fix `c.len() >= 8` returned empty (RED); post-fix `>= suffix_fill_threshold(7)`
+        // returns all 7 verbatim proposals (GREEN).
+        let got_w8 = select_exact_copy_draft(&hist, cur_tok, 256, 7, true, None);
+        assert_eq!(
+            got_w8,
+            expected[..7].to_vec(),
+            "W=8 (cap=7) must trigger SuffixDrafter bypass on 64-tok verbatim run"
+        );
+
+        // W = 16 (cap = 15) still triggers with all 15 proposals:
+        let got_w16 = select_exact_copy_draft(&hist, cur_tok, 256, 15, true, None);
+        assert_eq!(got_w16, expected);
+
+        // No-drafter fallback (`min_match = 16`, `cap = 7`) also triggers at W = 8:
+        let (hist16, cur16, exp16) = make_verbatim_repeat(16, 7);
+        let got_nodraft = select_exact_copy_draft(&hist16, cur16, 128, 7, false, None);
+        assert_eq!(got_nodraft, exp16);
+
+        // Non-repeating normal prose/conv has 0 false triggers:
+        let normal: Vec<u32> = (10u32..300u32).collect();
+        assert!(select_exact_copy_draft(&normal, 300, 290, 7, true, None).is_empty());
+
+        // Multi-slot batch bypass fires when all slots match, and fails closed if any slot misses:
+        let hists_all = [hist.as_slice(), hist.as_slice()];
+        let curs_all = [cur_tok, cur_tok];
+        let pos_all = [256usize, 512usize];
+        let batch_ok = try_batch_suffix_drafts(&hists_all, &curs_all, &pos_all, 7)
+            .expect("all-matching batch must bypass DFlash2");
+        assert_eq!(batch_ok.len(), 2);
+        assert_eq!(batch_ok[0], expected[..7].to_vec());
+        assert_eq!(batch_ok[1], expected[..7].to_vec());
+
+        let hists_mixed = [hist.as_slice(), normal.as_slice()];
+        let curs_mixed = [cur_tok, 300];
+        assert!(try_batch_suffix_drafts(&hists_mixed, &curs_mixed, &pos_all, 7).is_none());
     }
 }

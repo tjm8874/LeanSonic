@@ -841,8 +841,10 @@ fn qwen4_scheduler(
             }
             let slot_ids: Vec<usize> = active.iter().map(|a| a.slot).collect();
             let toks: Vec<u32> = active.iter().map(|a| a.cur).collect();
+            let hists: Vec<&[u32]> = active.iter().map(|a| a.hist.as_slice()).collect();
             if gpu.can_verify_batch_slots(&slot_ids, 8) {
-                match gpu.spec_decode_batch_slots(&slot_ids, &toks, 7) {
+                match gpu.spec_decode_batch_slots_with_histories(&slot_ids, &toks, Some(&hists), 7)
+                {
                     Ok(batch_res) => {
                         let mut still = Vec::with_capacity(active.len());
                         for (mut a, (emitted_toks, _, _)) in active.drain(..).zip(batch_res) {
