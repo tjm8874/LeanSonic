@@ -22,11 +22,11 @@ use leansonic_core::qwen_bpe::{
     QWEN_TOK_THINK_OPEN,
 };
 use leansonic_core::serving::{
-    can_fold_short_within_budget, next_prefill_slice_len, short_fold_round_budget,
-    should_fold_short_prompt, should_prioritize_long_prefill, FinishReason, GenerationOutput,
-    GenerationRequest, OpenAiUsage, PrefillYieldConfig, PrefillYieldStats, ReasoningBudgetGuard,
-    ServingBackend, StreamDelta, DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS,
-    SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
+    can_fold_short_within_budget, next_prefill_slice_len, select_next_pending_prefill,
+    short_fold_round_budget, should_fold_short_prompt, yielded_reinsert_index, FinishReason,
+    GenerationOutput, GenerationRequest, OpenAiUsage, PendingPrefillMeta, PrefillYieldConfig,
+    PrefillYieldStats, ReasoningBudgetGuard, ServingBackend, StreamDelta,
+    DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 use leansonic_core::sticky_slot::{
     prompt_park_exceeds_total_budget, resolve_prompt_park_budget_bytes, GdnPromptEndStore,
@@ -322,6 +322,7 @@ struct Q4PendingPrefill {
     prompt: Vec<u32>,
     cursor: usize,
     completed_chunks: usize,
+    wait_rounds: usize,
     max_new: usize,
     starts_in_thinking: bool,
     reasoning_budget_tokens: Option<usize>,
@@ -475,7 +476,6 @@ fn qwen4_scheduler(
     let mut active: Vec<Q4Active> = Vec::new();
     let mut pending: Vec<Q4PendingPrefill> = Vec::new();
     let mut spec_mode = BatchSpecMode::Shared;
-    let mut long_wait_rounds: usize = 0;
     let chunk_size = yield_cfg.chunk_rows.max(1);
 
     loop {
@@ -526,6 +526,7 @@ fn qwen4_scheduler(
                         prompt: eff_prompt,
                         cursor: reuse_len,
                         completed_chunks: reuse_len / chunk_size,
+                        wait_rounds: 0,
                         max_new: job_max_new,
                         starts_in_thinking: job.starts_in_thinking,
                         reasoning_budget_tokens: job.reasoning_budget_tokens,
@@ -587,21 +588,28 @@ fn qwen4_scheduler(
             }
         }
 
-        // Issue #651 Track 2 + #681 (Bounded Short-Prompt Folding & Long-Prompt Fairness):
+        // Issue #651 Track 2 + #681 + #773 (Bounded Short-Prompt Folding, Lone 65,536-row
+        // Preemption, & Per-Prompt Half-Length Pass Anti-Starvation):
         // - Short-only initial burst (`active.is_empty() && !has_long_pending`): drain all queued
         //   short prompts (`<= 512` tokens) so `C = 16 / 32` waves immediately reach full occupancy.
         // - Mixed workload (`!active.is_empty() || has_long_pending`): cap short-prompt folding to
         //   `DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS` (`2048`) tokens per round to bound decode ITL,
-        //   and force the oldest pending long prompt ahead of short prompts whenever
-        //   `long_wait_rounds >= 3` so no long prompt can starve under continuous short arrival.
+        //   and track per-prompt `wait_rounds` so any non-short prompt hitting
+        //   `SHORT_FOLD_MAX_LONG_WAIT_ROUNDS` (`3`) is forced ahead of short/medium arrivals.
         let has_long_pending = pending
             .iter()
             .any(|p| !should_fold_short_prompt(p.prompt.len(), p.cursor));
-        let force_long = should_prioritize_long_prefill(
-            has_long_pending,
-            long_wait_rounds,
-            SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
-        );
+        let pre_fold_metas: Vec<PendingPrefillMeta> = pending
+            .iter()
+            .map(|p| PendingPrefillMeta {
+                orig_len: p.prompt.len(),
+                cursor: p.cursor,
+                wait_rounds: p.wait_rounds,
+            })
+            .collect();
+        let force_long =
+            select_next_pending_prefill(&pre_fold_metas, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS)
+                .is_some_and(|(_, forced)| forced);
         let fold_budget = short_fold_round_budget(
             active.len(),
             has_long_pending,
@@ -656,20 +664,35 @@ fn qwen4_scheduler(
             }
         }
 
-        // Execute one conditional prefill slice (`next_prefill_slice_len` returns the full
-        // remaining prompt when solo or short `<= 2 * chunk_rows`, or `chunk_rows` when other
-        // slots are actively decoding and `prompt.len() > 2 * chunk_rows`).
+        // Execute one conditional prefill slice (`#596` + `#773`):
+        // - `select_next_pending_prefill` enforces the per-prompt starvation ceiling (`wait_rounds >= 3`)
+        //   and the Half-Length Pass Rule (`2 * len(R) < len(A)`) for yielded long prompts.
+        // - `next_prefill_slice_len` runs `<= 81,920` lone prompts monolithically (`0%` overhead),
+        //   splits lone `> 81,920` prompts at `65,536`-row boundaries (`min_tail >= 16,384`) to poll
+        //   new arrivals, and uses `8,192`-row interleaved chunks whenever decode slots are active.
         if !folded_any_short && !pending.is_empty() {
-            let pick_idx = if force_long {
-                pending
-                    .iter()
-                    .position(|p| !should_fold_short_prompt(p.prompt.len(), p.cursor))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+            let metas: Vec<PendingPrefillMeta> = pending
+                .iter()
+                .map(|p| PendingPrefillMeta {
+                    orig_len: p.prompt.len(),
+                    cursor: p.cursor,
+                    wait_rounds: p.wait_rounds,
+                })
+                .collect();
+            let pick_idx = select_next_pending_prefill(&metas, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
             let mut p = pending.remove(pick_idx);
-            long_wait_rounds = 0;
+            // Increment `wait_rounds` for every remaining non-short prompt that was bypassed
+            // (either ahead of `pick_idx` or already yielded) so re-insertion never starves it.
+            for (idx, waiting) in pending.iter_mut().enumerate() {
+                if !should_fold_short_prompt(waiting.prompt.len(), waiting.cursor)
+                    && (idx < pick_idx || waiting.cursor > 0)
+                {
+                    waiting.wait_rounds = waiting.wait_rounds.saturating_add(1);
+                }
+            }
+            p.wait_rounds = 0;
             let step_len =
                 next_prefill_slice_len(active.len(), p.prompt.len(), p.cursor, yield_cfg);
             let end = (p.cursor + step_len).min(p.prompt.len());
@@ -709,8 +732,18 @@ fn qwen4_scheduler(
                             cache.release_completed(&gpu, p.slot, a.hist);
                         }
                     } else {
-                        // Yield GPU to active decode slots before executing next 8192-row chunk!
-                        pending.insert(0, p);
+                        // Re-insert yielded prompt ahead of unstarted prompts (shortest yielded first)
+                        // while preserving other yielded prompts' accumulated `wait_rounds`.
+                        let rem_metas: Vec<PendingPrefillMeta> = pending
+                            .iter()
+                            .map(|w| PendingPrefillMeta {
+                                orig_len: w.prompt.len(),
+                                cursor: w.cursor,
+                                wait_rounds: w.wait_rounds,
+                            })
+                            .collect();
+                        let ins_idx = yielded_reinsert_index(&rem_metas, p.prompt.len());
+                        pending.insert(ins_idx, p);
                     }
                 }
                 Err(e) => {
@@ -733,9 +766,11 @@ fn qwen4_scheduler(
                 }
             }
         } else if folded_any_short && has_long_pending {
-            long_wait_rounds = long_wait_rounds.saturating_add(1);
-        } else if !has_long_pending {
-            long_wait_rounds = 0;
+            for waiting in &mut pending {
+                if !should_fold_short_prompt(waiting.prompt.len(), waiting.cursor) {
+                    waiting.wait_rounds = waiting.wait_rounds.saturating_add(1);
+                }
+            }
         }
 
         if active.is_empty() {
@@ -1226,6 +1261,7 @@ pub fn cmd_bench_prefill_yield(args: &[String]) -> Result<(), String> {
         chunk_rows: yield_chunk,
         min_prompt_chunks: 2,
         decode_windows_per_yield: decode_windows.max(1),
+        ..PrefillYieldConfig::default()
     };
     let pf_slot = decode_slots;
     eng.reset_slot(pf_slot)?;
@@ -2423,6 +2459,170 @@ mod qwen4_668_tests {
         println!(
             "[736 GPU PARK] pos={pos_len} df2={with_df2} kv_len={kv_len} kv_cap={kv_cap} rec_len={rec_len} rec_cap={rec_cap} kv_hash={kv_hash} rec_hash={rec_hash} med_ms={med:.2} p95_ms={p95:.2} vm_hwm_mib={:.1} runs={times_ms:.2?}",
             hwm_kib as f64 / 1024.0
+        );
+    }
+
+    #[test]
+    fn serve_qwen4_lone_long_preempt_and_two_long_cancel_ordering_773() {
+        use leansonic_core::serving::{
+            can_pass_yielded_long, next_prefill_slice_len, select_next_pending_prefill,
+            yielded_reinsert_index, PendingPrefillMeta, PrefillYieldConfig,
+            SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
+        };
+
+        let cfg = PrefillYieldConfig::default();
+
+        // Scenario 1: Lone 256K prompt yields at 65,536; short/medium 2K request arrives and passes A.
+        let s0 = next_prefill_slice_len(0, 262_144, 0, cfg);
+        assert_eq!(s0, 65_536, "lone 256K must preempt at 65,536 rows");
+        let queue1 = vec![
+            PendingPrefillMeta {
+                orig_len: 262_144,
+                cursor: s0,
+                wait_rounds: 0,
+            },
+            PendingPrefillMeta {
+                orig_len: 2_048,
+                cursor: 0,
+                wait_rounds: 0,
+            },
+        ];
+        assert!(can_pass_yielded_long(2_048, 262_144));
+        assert_eq!(
+            select_next_pending_prefill(&queue1, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS),
+            Some((1, false)),
+            "arriving 2K chat must pass yielded 256K prompt immediately"
+        );
+
+        // Scenario 2: Two long prompts A (200K, yielded) + B (180K, waiting) + short S (1K) cancelled.
+        // Even when B has accumulated wait_rounds >= 3, B must NOT overtake yielded A; A completes first.
+        let mut queue2 = vec![
+            (
+                "A",
+                PendingPrefillMeta {
+                    orig_len: 200_000,
+                    cursor: 65_536,
+                    wait_rounds: 0,
+                },
+            ),
+            (
+                "B",
+                PendingPrefillMeta {
+                    orig_len: 180_000,
+                    cursor: 0,
+                    wait_rounds: 4,
+                },
+            ),
+            (
+                "S_cancel",
+                PendingPrefillMeta {
+                    orig_len: 1_024,
+                    cursor: 0,
+                    wait_rounds: 0,
+                },
+            ),
+        ];
+        // Cancel S_cancel before dispatch
+        queue2.retain(|(id, _)| *id != "S_cancel");
+        let metas: Vec<PendingPrefillMeta> = queue2.iter().map(|(_, m)| *m).collect();
+        let (pick_idx, forced) =
+            select_next_pending_prefill(&metas, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS).unwrap();
+        assert_eq!(
+            queue2[pick_idx].0, "A",
+            "A must run before B even if B waited >= 3 rounds"
+        );
+        assert!(!forced);
+        // Re-inserting yielded A keeps A strictly ahead of unstarted B
+        let a_meta = queue2.remove(0).1;
+        let rem_metas: Vec<PendingPrefillMeta> = queue2.iter().map(|(_, m)| *m).collect();
+        let ins = yielded_reinsert_index(&rem_metas, a_meta.orig_len);
+        assert_eq!(ins, 0, "yielded A must stay strictly ahead of unstarted B");
+    }
+
+    #[test]
+    #[ignore]
+    fn gpu_qwen4_lone_prefill_chunk_and_interrupt_0ulp_773() {
+        use leansonic_core::serving::{next_prefill_slice_len, PrefillYieldConfig};
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        let pos_len: usize = std::env::var("Q4_TEST_POS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(131_072);
+        let cfg = PrefillYieldConfig::default();
+
+        let mut gpu = Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), pos_len + 1024)
+            .expect("load qwen4");
+        gpu.init_slots(2).expect("init 2 slots");
+
+        let long_prompt: Vec<u32> = (0..pos_len).map(|i| 300 + (i as u32 % 8000)).collect();
+        let short_prompt: Vec<u32> = (0..2048).map(|i| 1500 + (i as u32 % 4000)).collect();
+
+        // 1. Monolithic reference on slot 0 (token + full-vocab logits SHA-256 + 8 decode steps)
+        let ref_tok = gpu.prefill_slot_chunk(0, &long_prompt, true).unwrap();
+        let ref_logits = gpu.read_logits().unwrap();
+        let ref_hash = f32_slice_sha256(&ref_logits);
+        let mut ref_seq = vec![ref_tok];
+        let mut cur = ref_tok;
+        for _ in 0..8 {
+            cur = gpu.forward_batch_decode_slots(&[0], &[cur]).unwrap()[0];
+            ref_seq.push(cur);
+        }
+
+        // 2. Lone 65,536-row preemption + mid-flight 2K arrival on slot 1 + 8192-row interleaved finish
+        gpu.reset_slot(0).unwrap();
+        gpu.reset_slot(1).unwrap();
+        let mut cursor = 0usize;
+        let mut active_slots: Vec<usize> = Vec::new();
+        let mut active_toks: Vec<u32> = Vec::new();
+        let mut chunks = Vec::new();
+        let mut interrupted = false;
+        let mut split_tok = 0u32;
+        while cursor < long_prompt.len() {
+            let step = next_prefill_slice_len(active_slots.len(), long_prompt.len(), cursor, cfg);
+            let end = (cursor + step).min(long_prompt.len());
+            let is_last = end >= long_prompt.len();
+            let t = gpu
+                .prefill_slot_chunk(0, &long_prompt[cursor..end], is_last)
+                .unwrap();
+            chunks.push(end - cursor);
+            cursor = end;
+            if is_last {
+                split_tok = t;
+            } else if !interrupted {
+                // Short 2K prompt arrives right at the 65,536-row preemption boundary!
+                interrupted = true;
+                let st = gpu.prefill_slot_chunk(1, &short_prompt, true).unwrap();
+                active_slots.push(1);
+                active_toks.push(st);
+            } else {
+                // Run 1 decode step for active slot 1 between 8,192-row chunks
+                active_toks = gpu
+                    .forward_batch_decode_slots(&active_slots, &active_toks)
+                    .unwrap();
+            }
+        }
+        let split_logits = gpu.read_logits().unwrap();
+        let split_hash = f32_slice_sha256(&split_logits);
+        let mut split_seq = vec![split_tok];
+        let mut cur_s = split_tok;
+        for _ in 0..8 {
+            cur_s = gpu.forward_batch_decode_slots(&[0], &[cur_s]).unwrap()[0];
+            split_seq.push(cur_s);
+        }
+        println!(
+            "[773 0-ULP] pos={pos_len} kv={} chunks={chunks:?} ref_hash={ref_hash} split_hash={split_hash} ref_seq={ref_seq:?} split_seq={split_seq:?}",
+            gpu.kv_mode_label()
+        );
+        assert_eq!(split_tok, ref_tok, "first token mismatch at pos={pos_len}");
+        assert_eq!(
+            split_seq, ref_seq,
+            "greedy decode sequence mismatch at pos={pos_len}"
+        );
+        assert_eq!(
+            split_hash, ref_hash,
+            "logits SHA-256 mismatch (must be 0-ULP!) at pos={pos_len}"
         );
     }
 }

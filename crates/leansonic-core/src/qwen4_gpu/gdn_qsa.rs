@@ -1029,7 +1029,7 @@ impl Qwen4GpuEngine {
                             (&mut sm_null as *mut CUdeviceptr).cast(),
                             (&mut snap_null as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch_pdl(self.fns.pf_gdn_conv_commit, 32, 1, 256, &mut a_cm)?;
+                        self.launch(self.fns.pf_gdn_conv_commit, 32, 1, 256, &mut a_cm)?;
                     }
                     let mut a_scan: [*mut c_void; 10] = [
                         (&mut wy_u as *mut CUdeviceptr).cast(),
@@ -1566,7 +1566,7 @@ impl Qwen4GpuEngine {
                             (&mut sp as *mut i32).cast(),
                             (&mut bb as *mut i32).cast(),
                         ];
-                        self.launch_pdl(self.fns.pf_qsa_idx_ring_commit, 1, 1, 128, &mut ca)?;
+                        self.launch(self.fns.pf_qsa_idx_ring_commit, 1, 1, 128, &mut ca)?;
                     }
                     let max_n_blocks = ((start_pos as usize + b) >> 2).max(1);
                     if max_n_blocks > 512 {

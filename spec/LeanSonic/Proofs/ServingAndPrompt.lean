@@ -1206,4 +1206,164 @@ theorem prepared_prompt_ids_single_encode_and_ctx_bound_752
   intro hOver
   simp [Nat.not_le.mpr hOver]
 
+/-! ## 24. Lone 65,536-Row Prefill Preemption & Half-Length Pass Anti-Starvation (#773) -/
+
+/-- Exact lone-prompt preemption slice (`Issue #773`, `basalt#2331` clean-room design):
+    executes monolithically when `rem ≤ aloneChunk + minTail` (e.g. `≤ 81,920`, `0%` overhead
+    for `<= 64K`), and otherwise yields after `aloneChunk` (`65,536`) rows leaving a tail
+    strictly `> minTail` (`>= 16,385`). -/
+def alonePrefillSliceLen (rem aloneChunk minTail : Nat) : Nat :=
+  if rem ≤ aloneChunk + minTail then rem else aloneChunk
+
+/-- Recursive chunk list emitted by lone long-prompt preemption (`Issue #773`). -/
+def alonePrefillChunks (rem aloneChunk minTail : Nat) : List Nat :=
+  if _h0 : rem = 0 then []
+  else if _hLe : rem ≤ aloneChunk + minTail then [rem]
+  else if _hPos : 0 < aloneChunk then
+    aloneChunk :: alonePrefillChunks (rem - aloneChunk) aloneChunk minTail
+  else [rem]
+termination_by rem
+decreasing_by
+  omega
+
+/-- Helper: sum of `alonePrefillChunks` always equals `rem`. -/
+theorem alonePrefillChunks_sum (rem aloneChunk minTail : Nat) :
+    (alonePrefillChunks rem aloneChunk minTail).sum = rem := by
+  induction rem using Nat.strongRecOn with
+  | ind n ih =>
+    unfold alonePrefillChunks
+    split
+    · subst_vars; rfl
+    · split
+      · simp
+      · split
+        · simp only [List.sum_cons]
+          have hSub : n - aloneChunk < n := by omega
+          rw [ih (n - aloneChunk) hSub]
+          omega
+        · simp
+
+/-- Helper: every chunk in `alonePrefillChunks` is `≥ minTail` whenever `rem ≥ minTail`
+    and `aloneChunk ≥ minTail`. -/
+theorem alonePrefillChunks_ge_min_tail (rem aloneChunk minTail : Nat)
+    (hGe : minTail ≤ rem) (hChunk : minTail ≤ aloneChunk) (hPos : 0 < aloneChunk) :
+    ∀ c ∈ alonePrefillChunks rem aloneChunk minTail, minTail ≤ c := by
+  induction rem using Nat.strongRecOn with
+  | ind n ih =>
+    unfold alonePrefillChunks
+    split
+    · intro c hc; cases hc
+    · split
+      · intro c hc
+        simp only [List.mem_singleton] at hc
+        omega
+      · simp only [List.mem_cons]
+        intro c hc
+        cases hc with
+        | inl hEq => omega
+        | inr hMem =>
+          have hSub : n - aloneChunk < n := by omega
+          have hRemGe : minTail ≤ n - aloneChunk := by omega
+          exact ih (n - aloneChunk) hSub hRemGe c hMem
+
+/-- **Theorem (`alone_chunk_preserves_min_tail`, Issue #773)**:
+    For every prompt of length `promptLen ≥ minTail` with `0 < minTail ≤ aloneChunk`:
+    1. Exact token conservation: `(alonePrefillChunks promptLen aloneChunk minTail).sum = promptLen`.
+    2. Every chunk in the split satisfies `c ≥ minTail` (eliminating small-tail kernel divergence).
+    3. Prompts `≤ aloneChunk + minTail` (e.g. `≤ 81,920`, covering `64K` Cold Prefill) run as a
+       single monolithic chunk `[promptLen]` (`0%` split overhead). -/
+theorem alone_chunk_preserves_min_tail
+    (promptLen aloneChunk minTail : Nat)
+    (hMinPos : 0 < minTail) (hChunkGe : minTail ≤ aloneChunk) (hLenGe : minTail ≤ promptLen) :
+    (alonePrefillChunks promptLen aloneChunk minTail).sum = promptLen ∧
+    (∀ c ∈ alonePrefillChunks promptLen aloneChunk minTail, minTail ≤ c) ∧
+    (promptLen ≤ aloneChunk + minTail →
+      alonePrefillChunks promptLen aloneChunk minTail = [promptLen]) := by
+  have hChunkPos : 0 < aloneChunk := by omega
+  refine ⟨alonePrefillChunks_sum promptLen aloneChunk minTail,
+          alonePrefillChunks_ge_min_tail promptLen aloneChunk minTail hLenGe hChunkGe hChunkPos,
+          ?_⟩
+  intro hLe
+  have hNe : promptLen ≠ 0 := by omega
+  unfold alonePrefillChunks
+  simp [hNe, hLe]
+
+/-- Half-Length Pass predicate (`Issue #773`, `basalt#2330` clean-room design):
+    a candidate prompt of original length `lenR` may pass a yielded prompt of original length
+    `lenA` iff `0 < lenR` and `2 * lenR < lenA`. -/
+def canPassYieldedLong (lenR lenA : Nat) : Bool :=
+  decide (0 < lenR ∧ 2 * lenR < lenA)
+
+/-- One scheduler processing opportunity for a tracked finite-length pending prompt `A`
+    (`rem` tokens left, `waitRounds` consecutive bypasses, `maxWait` starvation ceiling,
+    `step` tokens processed when selected, `bypassed` whether a short/half-length request
+    ran instead when `waitRounds < maxWait`). -/
+def stepTrackedLongPrompt (rem waitRounds maxWait step : Nat) (bypassed : Bool) : Nat × Nat :=
+  if rem = 0 then (0, 0)
+  else if waitRounds ≥ maxWait || !bypassed then (rem - min step rem, 0)
+  else (rem, waitRounds + 1)
+
+/-- Potential function `(maxWait + 1) * rem + (maxWait - waitRounds)` that strictly decreases
+    on EVERY scheduler opportunity while `rem > 0`, proving finite termination under arbitrary
+    continuous short/medium arrivals and cancellations (`Issue #773`). -/
+def trackedLongPotential (rem waitRounds maxWait : Nat) : Nat :=
+  (maxWait + 1) * rem + (maxWait - waitRounds)
+
+/-- **Theorem (`yielded_pass_acyclic_progress`, Issue #773)**:
+    Under finite prompt length `rem > 0`, positive slice progress `step > 0` per execution
+    opportunity, and bounded bypass limit `waitRounds ≤ maxWait` (`maxWait = 3`):
+    1. **Strict Acyclicity (DAG)**: `canPassYieldedLong lenR lenA = true` implies `lenR < lenA`
+       and `canPassYieldedLong lenA lenR = false` (no 2-cycle or general cycle is possible).
+    2. **Bounded Wait Invariant**: after every scheduler opportunity, `waitRounds' ≤ maxWait`, and
+       whenever `waitRounds = maxWait`, `A` is forced to advance (`rem' < rem`, `waitRounds' = 0`).
+    3. **Strict Potential Decrease (Finite Completion / Anti-Starvation)**: regardless of whether
+       `bypassed` is `true` or `false` (even under infinite short/medium arrivals),
+       `trackedLongPotential rem' waitRounds' maxWait < trackedLongPotential rem waitRounds maxWait`,
+       guaranteeing completion in at most `(maxWait + 1) * rem + (maxWait - waitRounds)` rounds. -/
+theorem yielded_pass_acyclic_progress
+    (lenR lenA rem waitRounds maxWait step : Nat)
+    (hRem : 0 < rem) (hStep : 0 < step) (hWait : waitRounds ≤ maxWait) (bypassed : Bool) :
+    (canPassYieldedLong lenR lenA = true → lenR < lenA ∧ canPassYieldedLong lenA lenR = false) ∧
+    (let st := stepTrackedLongPrompt rem waitRounds maxWait step bypassed
+     st.2 ≤ maxWait ∧
+     (waitRounds = maxWait → st.1 < rem ∧ st.2 = 0) ∧
+     trackedLongPotential st.1 st.2 maxWait < trackedLongPotential rem waitRounds maxWait) := by
+  refine ⟨?_, ?_⟩
+  · intro hPass
+    unfold canPassYieldedLong at hPass ⊢
+    simp only [decide_eq_true_eq, decide_eq_false_iff_not] at hPass ⊢
+    omega
+  · unfold stepTrackedLongPrompt trackedLongPotential
+    have hNe : rem ≠ 0 := by omega
+    simp only [hNe, ↓reduceIte]
+    cases bypassed with
+    | false =>
+      simp only [Bool.not_false, Bool.or_true, ↓reduceIte]
+      have hDec : rem - min step rem < rem := by omega
+      refine ⟨by omega, fun _ => ⟨hDec, trivial⟩, ?_⟩
+      have hMul : (maxWait + 1) * (rem - min step rem) + (maxWait + 1) ≤ (maxWait + 1) * rem := by
+        have hLe : (rem - min step rem) + 1 ≤ rem := by omega
+        calc (maxWait + 1) * (rem - min step rem) + (maxWait + 1)
+            = (maxWait + 1) * ((rem - min step rem) + 1) := by rw [Nat.mul_add, Nat.mul_one]
+          _ ≤ (maxWait + 1) * rem := Nat.mul_le_mul_left (maxWait + 1) hLe
+      omega
+    | true =>
+      by_cases hFull : maxWait ≤ waitRounds
+      · have hEq : waitRounds = maxWait := by omega
+        simp only [hFull, decide_true, Bool.true_or, ↓reduceIte]
+        have hDec : rem - min step rem < rem := by omega
+        refine ⟨by omega, fun _ => ⟨hDec, trivial⟩, ?_⟩
+        have hMul : (maxWait + 1) * (rem - min step rem) + (maxWait + 1) ≤ (maxWait + 1) * rem := by
+          have hLe : (rem - min step rem) + 1 ≤ rem := by omega
+          calc (maxWait + 1) * (rem - min step rem) + (maxWait + 1)
+              = (maxWait + 1) * ((rem - min step rem) + 1) := by rw [Nat.mul_add, Nat.mul_one]
+            _ ≤ (maxWait + 1) * rem := Nat.mul_le_mul_left (maxWait + 1) hLe
+        omega
+      · have hLt : waitRounds < maxWait := by omega
+        have hCond : (decide (maxWait ≤ waitRounds) || !true) = false := by
+          simp [hFull]
+        simp only [hCond, Bool.false_eq_true, ↓reduceIte]
+        refine ⟨by omega, fun hEq => by omega, ?_⟩
+        omega
+
 end LeanSonic.Proofs

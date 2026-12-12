@@ -171,6 +171,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `griddepcontrol.wait`, cutting `q4_vf_bq_gemm_tc_m16` `small_m` barriers in half via 2-stage
     `sr.m8` (`15,360 B` SMEM, `4 CTAs/SM` in `64 KiB` L1), and routing `pf64_ctas < 64` L2-hot
     matrices to `q4_vf_bq_gemm_tc_m16` (`100% 0-ULP`, `STACK: 0`); zero external code copied.
+  - Lone long-prompt `65,536`-row preemption splitting (`min_tail = 16,384` preservation) and
+    acyclic half-length pass rule (`2 * len(R) < len(A)`) with per-prompt starvation ceiling for
+    yielded long prompts (`jesdga95/basalt` `PR #2330` / `PR #2331`, MIT License — Issue `#773`):
+    clean-room scheduler adaptation backed by Lean 4 proofs (`alone_chunk_preserves_min_tail`,
+    `yielded_pass_acyclic_progress`) preserving `0%` `<= 64K` Cold Prefill overhead and `100% 0-ULP`
+    parity; zero external code copied.
   - **HiDraft** (*HiDraft: Long Context Speculative Decoding with Hierarchical Drafter KV*,
     Po-Shen Chen et al., `arXiv:2612.14420`, `2026-12-09` — Issue `#696`): clean-room adaptation
     reusing Qwen4's native Layer-39 QSA Top-512 4-token block selections to asynchronously prefetch
