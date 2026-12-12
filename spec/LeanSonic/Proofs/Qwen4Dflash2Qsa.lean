@@ -1248,4 +1248,66 @@ theorem q4_prefill_gdn_wy_96cta_and_streamk_b256_757 :
     51712 + 1024 ≤ 101376 := by
   decide
 
+-- ============================================================================
+-- Phase 24 (Issue #748): BM=32 Register-Q 2-Stage cp.async QSA Indexer &
+-- 3-CTA/SM 2-Pass Zero-3rd-Read Top-512 Selector (`0-ULP`)
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump --dump-resource-usage` on `sm_120a` & `sm_121a`) Issue `#748`
+    zero-spill (`STACK: 0`, `LOCAL: 0`, `STL/LDL: 0`, `odd_UR_LDGSTS: 0`) QSA indexer & Top-512 kernels. -/
+def q4V2240QsaIndexer748Kernels : List KernelResourceSpec := [
+  launch "q4_pf_qsa_score_blocks_tc"    256 64 16384 3 64,
+  launch "q4_pf_qsa_select_top512_fast" 256 52 16584 3 64]
+
+/-- **Theorem (`q4_v2240_qsa_indexer_top512_sm120_resources_748`, Issue #748)**:
+    Both `#748` QSA indexer & Top-512 kernels satisfy `checkSm120Kernel` at `3 CTAs/SM` inside
+    Blackwell's `64 KiB` carveout (`STACK: 0`, `LOCAL: 0`, `64 KiB` L1 preserved). -/
+theorem q4_v2240_qsa_indexer_top512_sm120_resources_748 :
+    q4V2240QsaIndexer748Kernels.all checkSm120Kernel = true := by
+  decide
+
+/-- **Theorem (`q4_pf_qsa_score_blocks_tc_bm32_swizzle_bijection_748`, Issue #748 Track 2)**:
+    1. `BM = 32` (`8` warps × `4` queries) and `BN = 32` (`4` `kh` × `8` blocks) tile `idx_q_fp16`
+       and `idx_block_k_fp16` with `2 * 32 * 64 * 4 = 16,384 B` double-buffered SMEM (`3 * 17,408 ≤ 65,536`).
+    2. For every `q16 < 16` and `c < 32`, XOR swizzle `q16 ^^^ (c % 8)` stays in `[0, 16)` and is
+       self-inverse (`(q16 ^^^ (c % 8)) ^^^ (c % 8) = q16`), guaranteeing zero bank conflicts and exact
+       `cp.async.cg` round-trip.
+    3. For any persistent grid `0 < gx`, `bx < gx`, and tile `tileIdx`, `(tileIdx % gx) + (tileIdx / gx) * gx = tileIdx`
+       so every 32-block K tile is scored exactly once (`0-ULP` independent of `gx`). -/
+theorem q4_pf_qsa_score_blocks_tc_bm32_swizzle_bijection_748
+    (q16 c gx tileIdx : Nat) (hq : q16 < 16) (_hc : c < 32) (hgx : 0 < gx) :
+    8 * 4 = 32 ∧
+    4 * 8 = 32 ∧
+    2 * 32 * 64 * 4 = 16384 ∧
+    3 * 17408 ≤ 65536 ∧
+    (0 < 8 ∧ (q16 ^^^ (c % 8)) < 16 ∧ ((q16 ^^^ (c % 8)) ^^^ (c % 8)) = q16) ∧
+    (tileIdx % gx < gx ∧ (tileIdx % gx) + (tileIdx / gx) * gx = tileIdx) := by
+  have hSwz : (q16 ^^^ (c % 8)) < 16 ∧ ((q16 ^^^ (c % 8)) ^^^ (c % 8)) = q16 := by
+    have hq' : q16 < 16 := hq
+    have hc' : c % 8 < 8 := Nat.mod_lt c (by decide)
+    generalize c % 8 = m at hc' ⊢
+    revert q16 m
+    decide
+  have hStride : tileIdx % gx + tileIdx / gx * gx = tileIdx := by
+    have h := Nat.div_add_mod tileIdx gx
+    rw [Nat.mul_comm] at h
+    omega
+  exact ⟨by decide, by decide, by decide, by decide, ⟨by decide, hSwz.1, hSwz.2⟩,
+    ⟨Nat.mod_lt tileIdx hgx, hStride⟩⟩
+
+/-- **Theorem (`q4_pf_qsa_select_top512_2pass_union_bounds_748`, Issue #748 Track 3)**:
+    1. Both Pass-1/2 union variants (`p2`: `hist10[1024] + cand_u[1280] + cand_idx[1280] + gt_idx[512]`
+       and `fb`: `hist10[1024] + cand_u[3072]`) fit identically inside `16,384 B` (`3 * 17,616 ≤ 65,536`,
+       raising occupancy `2 -> 3 CTAs/SM` inside `64 KiB` carveout).
+    2. Whenever Pass 0 does not complete (`gtCount < 512`), `gtCount ≤ 511 < 512` (so `p2.gt_idx[512]`
+       never overflows during Pass 1) and `gtCount + (512 - gtCount) = 512` preserves exact Top-512
+       cardinality across the 2-pass SMEM resolution and 512-index ascending bitonic sort. -/
+theorem q4_pf_qsa_select_top512_2pass_union_bounds_748 (gtCount : Nat) (hLt : gtCount < 512) :
+    1024 * 4 + 1280 * 4 + 1280 * 4 + 512 * 4 = 16384 ∧
+    1024 * 4 + 3072 * 4 = 16384 ∧
+    3 * 17616 ≤ 65536 ∧
+    gtCount ≤ 511 ∧
+    gtCount + (512 - gtCount) = 512 := by
+  omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

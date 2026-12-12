@@ -2775,91 +2775,154 @@ __device__ __forceinline__ void q4_radix_pick_bin_warp0(
     }
 }
 
-// Q4. Batched FP16 Tensor Core `m16n8k16` QSA Block Scorer (`BM = 16` queries x `BN = 32` blocks -> `4x` fewer `idx_block_k` reads!).
-// Grid: `(ceil(max_blocks / 32), ceil(B / 16))`, Block: `256` (`8` warps = `4` Q-groups of `4` x `2` K-groups of `16`).
-extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_score_blocks_tc(
+__device__ __forceinline__ void q4_cp_async16_cg_pred(void* smem_dst, const void* gmem_src, bool valid) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    const int sz = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(gmem_src), "r"(sz) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_dst) = valid ? *reinterpret_cast<const uint4*>(gmem_src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+
+// Q4. Issue #748 Track 2: 4-CTA/SM (`16.0 KiB` SMEM) Register-Q + 2-Stage `cp.async.cg` Persistent
+// `BM = 32` x `BN = 32` FP16 Tensor Core `m16n8k16` QSA Block Scorer (`0-ULP` bit-exact!).
+// - Eliminates `sA[4][16][68]` (`17.4 KiB -> 0 B` SMEM) by holding each warp's 4 queries directly
+//   in 32 `uint32_t` registers across the entire persistent `blk_base += gridDim.x * 32` loop
+//   (`16x-28x` fewer `idx_q_fp16` loads!).
+// - Doubles `BM` (`16 -> 32`, `8` warps = `8` Q-groups of `4` queries) -> `2x` fewer `idx_block_k_fp16` loads!
+// - XOR-swizzled `sB[2][32][64]` (`16,384 B` exact, 0 bank conflicts) -> `4 CTAs/SM` inside `64 KiB` carveout!
+// Grid: `(gx, ceil(B / 32))`, Block: `256`.
+extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_qsa_score_blocks_tc(
     const uint16_t* __restrict__ idx_q_fp16,      // [B, 4, 128] FP16
     const uint16_t* __restrict__ idx_block_k_fp16,// [max_blocks, 128] FP16
     int start_pos,
     int B,
     int mask_stride,
     float* __restrict__ block_scores_batch) {     // [B, mask_stride]
-    const int q_cta = static_cast<int>(blockIdx.y) * 16;
-    const int blk_base = static_cast<int>(blockIdx.x) * 32;
-    const int max_q_pos = start_pos + ((q_cta + 15 < B) ? (q_cta + 15) : (B - 1));
-    const int max_n_blocks = (max_q_pos + 1) >> 2;
-    if (max_n_blocks <= 512 || blk_base >= max_n_blocks) { q4_pdl_wait(); q4_pdl_trigger(); return; }
+    const int q_cta = static_cast<int>(blockIdx.y) * 32;
+    const int blk_start = static_cast<int>(blockIdx.x) * 32;
+    const int last_q = (q_cta + 31 < B) ? (q_cta + 31) : (B - 1);
+    const int max_n_blocks = (last_q >= q_cta) ? ((start_pos + last_q + 1) >> 2) : 0;
+    if (max_n_blocks <= 512 || blk_start >= max_n_blocks) { q4_pdl_wait(); q4_pdl_trigger(); return; }
 
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;   // 0..7
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;                    // 0..7 (`8` Q-groups of `4` queries = `32` queries!)
     const int lane = tid & 31;
-    const int qw = warp >> 1;    // 0..3 (`4` groups of `4` queries = `16` queries!)
-    const int kw = warp & 1;     // 0..1 (`2` groups of `16` blocks = `32` blocks!)
-    __shared__ uint32_t sA[4][16][68];            // 17,408 B
-    __shared__ uint32_t sB[32][68];               //  8,704 B (`25.5 KiB` SMEM -> `2 CTAs/SM` inside `64 KiB` carveout!)
+    const int ar = lane >> 2;                     // 0..7
+    const int kp_off = lane & 3;                  // 0..3
+    const int q_local = ar & 3;                   // 0..3
+    const int ih0 = ar >> 2;                      // 0 (lane < 16) or 1 (lane >= 16)
+    const int ih1 = ih0 + 2;                      // 2 (lane < 16) or 3 (lane >= 16)
+    const int qt = q_cta + warp * 4 + q_local;
+    const bool q_valid = (qt < B);
+    const int nb_q = q_valid ? ((start_pos + qt + 1) >> 2) : 0;
+
+    __shared__ alignas(16) uint32_t sB[2][32][64]; // 16,384 B exact -> `4 CTAs/SM` inside `64 KiB` carveout!
 
     q4_pdl_wait();
-    #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        const int idx = tid + s * 256;            // 0..1023 (`64` rows x `16` uint4 = `16 KiB` vectorized!)
-        const int qg = idx >> 8;                  // 0..3
-        const int r = (idx >> 4) & 15;            // 0..15
-        const int q16 = idx & 15;                 // 0..15 (`uint4` = `8` FP16s)
-        const int q_local = r & 3;
-        const int ih = ((r >> 3) << 1) | ((r >> 2) & 1);
-        const int qt = q_cta + qg * 4 + q_local;
-        const uint4 v = (qt < B)
-            ? reinterpret_cast<const uint4*>(idx_q_fp16 + (static_cast<size_t>(qt) * 4u + ih) * 128u)[q16]
-            : make_uint4(0u, 0u, 0u, 0u);
-        sA[qg][r][q16 * 4 + 0] = v.x;
-        sA[qg][r][q16 * 4 + 1] = v.y;
-        sA[qg][r][q16 * 4 + 2] = v.z;
-        sA[qg][r][q16 * 4 + 3] = v.w;
-    }
-    #pragma unroll
-    for (int s = 0; s < 2; ++s) {
-        const int idx = tid + s * 256;            // 0..511 (`32` blocks x `16` uint4 = `8 KiB` vectorized!)
-        const int c = idx >> 4;                   // 0..31
-        const int q16 = idx & 15;                 // 0..15
-        const int blk = blk_base + c;
-        const uint4 v = (blk < max_n_blocks)
-            ? reinterpret_cast<const uint4*>(idx_block_k_fp16 + static_cast<size_t>(blk) * 128u)[q16]
-            : make_uint4(0u, 0u, 0u, 0u);
-        sB[c][q16 * 4 + 0] = v.x;
-        sB[c][q16 * 4 + 1] = v.y;
-        sB[c][q16 * 4 + 2] = v.z;
-        sB[c][q16 * 4 + 3] = v.w;
-    }
-    __syncthreads();
 
-    const int ar = lane >> 2;
-    const int kp_off = lane & 3;
-    const int qt = q_cta + qw * 4 + (lane >> 2);
-    #pragma unroll
-    for (int kh = 0; kh < 2; ++kh) {
-        const int br = (kw * 2 + kh) * 8 + (lane >> 2);
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // Load warp's 4 queries ONCE into 32 `uint32_t` registers (`0 B` SMEM, reused across all K-tiles!).
+    uint32_t qa0[8], qa1[8], qa2[8], qa3[8];
+    if (q_valid) {
+        const uint32_t* qp0 = reinterpret_cast<const uint32_t*>(
+            idx_q_fp16 + (static_cast<size_t>(qt) * 4u + ih0) * 128u);
+        const uint32_t* qp1 = reinterpret_cast<const uint32_t*>(
+            idx_q_fp16 + (static_cast<size_t>(qt) * 4u + ih1) * 128u);
         #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             const int k0 = ks * 8 + kp_off;
-            q4_mma_m16n8k16_f16(
-                acc[0], acc[1], acc[2], acc[3],
-                sA[qw][ar][k0], sA[qw][ar + 8][k0], sA[qw][ar][k0 + 4], sA[qw][ar + 8][k0 + 4],
-                sB[br][k0], sB[br][k0 + 4]);
+            qa0[ks] = qp0[k0];
+            qa1[ks] = qp1[k0];
+            qa2[ks] = qp0[k0 + 4];
+            qa3[ks] = qp1[k0 + 4];
         }
-        float s0 = fmaxf(acc[0], 0.0f) + fmaxf(acc[2], 0.0f);
-        float s1 = fmaxf(acc[1], 0.0f) + fmaxf(acc[3], 0.0f);
-        s0 += __shfl_xor_sync(0xffffffffu, s0, 16);
-        s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
-        if (lane < 16 && qt < B) {
-            const int nb_q = (start_pos + qt + 1) >> 2;
-            if (nb_q > 512) {
-                const int b0 = blk_base + (kw * 2 + kh) * 8 + (lane & 3) * 2;
-                float* dst = block_scores_batch + static_cast<size_t>(qt) * static_cast<size_t>(mask_stride);
-                if (b0 < nb_q) dst[b0] = s0 * 0.08838834764831845f;
-                if (b0 + 1 < nb_q) dst[b0 + 1] = s1 * 0.08838834764831845f;
+    } else {
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            qa0[ks] = 0u; qa1[ks] = 0u; qa2[ks] = 0u; qa3[ks] = 0u;
+        }
+    }
+
+    const int c0 = tid >> 4;                      // 0..15 (`s=0`)
+    const int c1 = c0 + 16;                       // 16..31 (`s=1`)
+    const int q16 = tid & 15;                     // 0..15 (`uint4` = `8` FP16s)
+    const int sq16_0 = q16 ^ (c0 & 7);
+    const int sq16_1 = q16 ^ (c1 & 7);
+    const int blk_step = static_cast<int>(gridDim.x) * 32;
+
+    // Prologue: prefetch first 32-block K tile into stage 0 via `cp.async.cg`.
+    {
+        const int b0 = blk_start + c0;
+        const int b1 = blk_start + c1;
+        const bool v0 = (b0 < max_n_blocks);
+        const bool v1 = (b1 < max_n_blocks);
+        q4_cp_async16_cg_pred(
+            &sB[0][c0][sq16_0 * 4],
+            reinterpret_cast<const uint4*>(idx_block_k_fp16 + static_cast<size_t>(v0 ? b0 : 0) * 128u) + q16,
+            v0);
+        q4_cp_async16_cg_pred(
+            &sB[0][c1][sq16_1 * 4],
+            reinterpret_cast<const uint4*>(idx_block_k_fp16 + static_cast<size_t>(v1 ? b1 : 0) * 128u) + q16,
+            v1);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+
+    float* dst = q_valid
+        ? (block_scores_batch + static_cast<size_t>(qt) * static_cast<size_t>(mask_stride))
+        : nullptr;
+    const int br_swz = ar;                        // `ar = lane >> 2` in `0..7` == `(kh * 8 + ar) & 7`!
+
+    int stage = 0;
+    for (int blk_base = blk_start; blk_base < max_n_blocks; blk_base += blk_step) {
+        const int next_blk = blk_base + blk_step;
+        const bool has_next = (next_blk < max_n_blocks);
+        if (has_next) {
+            const int nstg = stage ^ 1;
+            const int b0 = next_blk + c0;
+            const int b1 = next_blk + c1;
+            const bool v0 = (b0 < max_n_blocks);
+            const bool v1 = (b1 < max_n_blocks);
+            q4_cp_async16_cg_pred(
+                &sB[nstg][c0][sq16_0 * 4],
+                reinterpret_cast<const uint4*>(idx_block_k_fp16 + static_cast<size_t>(v0 ? b0 : 0) * 128u) + q16,
+                v0);
+            q4_cp_async16_cg_pred(
+                &sB[nstg][c1][sq16_1 * 4],
+                reinterpret_cast<const uint4*>(idx_block_k_fp16 + static_cast<size_t>(v1 ? b1 : 0) * 128u) + q16,
+                v1);
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kh = 0; kh < 4; ++kh) {
+            const int br = kh * 8 + ar;
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const uint32_t b0 = sB[stage][br][((ks * 2 + 0) ^ br_swz) * 4 + kp_off];
+                const uint32_t b1 = sB[stage][br][((ks * 2 + 1) ^ br_swz) * 4 + kp_off];
+                q4_mma_m16n8k16_f16(
+                    acc[0], acc[1], acc[2], acc[3],
+                    qa0[ks], qa1[ks], qa2[ks], qa3[ks],
+                    b0, b1);
+            }
+            float s0 = fmaxf(acc[0], 0.0f) + fmaxf(acc[2], 0.0f);
+            float s1 = fmaxf(acc[1], 0.0f) + fmaxf(acc[3], 0.0f);
+            s0 += __shfl_xor_sync(0xffffffffu, s0, 16);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+            if (lane < 16 && nb_q > 512) {
+                const int out_b0 = blk_base + kh * 8 + kp_off * 2;
+                if (out_b0 < nb_q) dst[out_b0] = s0 * 0.08838834764831845f;
+                if (out_b0 + 1 < nb_q) dst[out_b0 + 1] = s1 * 0.08838834764831845f;
             }
         }
+        if (has_next) __syncthreads();
+        stage ^= 1;
     }
     q4_pdl_trigger();
 }

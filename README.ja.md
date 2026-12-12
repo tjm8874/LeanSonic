@@ -8,7 +8,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ## 最新 Blackwell 実測ベンチマーク（`v2.24.0`, `sm_120a`）
 
-`compute-sanitizer --padding 65536`（`0 errors`）・`2,883` 本の Lean 4 定理（`0 sorry`・独自公理 `0`）・**`0-ULP` 貪欲一致**（`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`）および同一実機直接対決レシート（`Basalt v0.7.3 fc721dec25` 対比 [`#720`→`#757`](./docs/benchmarks/rival_basalt_073_qwen4_20261211.md)、`2026-12-11`）で検証済みです。
+`compute-sanitizer --padding 65536`（`0 errors`）・`2,888` 本の Lean 4 定理（`0 sorry`・独自公理 `0`）・**`0-ULP` 貪欲一致**（`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`）および同一実機直接対決レシート（`Basalt v0.7.3 fc721dec25` 対比 [`#720`→`#757`](./docs/benchmarks/rival_basalt_073_qwen4_20261211.md)、`2026-12-11`）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **MTP**＝ネイティブ 1 層複数トークン予測ヘッド · **Engram SSD**＝N-gram 埋め込みの `O_DIRECT` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
@@ -22,7 +22,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432 tok/s` (`MTP`) | — | `256K+`（`NVFP4` KV） |
 
 - **補足・公平比較注記（`#720`→`#757`・`RTX PRO 5000 72 GB`・`Qwen4-35B-A3B NVFP4` vs `Basalt v0.7.3 fc721dec25`）**:
-  - **LeanSonic 優位項目**: **Cold Prefill（`#731`＋`#757`, `100% 0-ULP`）**（`16K NVFP4` 既定 `0-ULP` **`27,812.7`** [`+4.6%` vs Basalt `26,596`] / `auto` **`29,899.0`** [コールド `30,242.1`, **`+12.4%`**、`v2.21.0` `25,892.1` から向上]、`64K NVFP4` **`28,148.1`** [コールド `28,416.9`, **`+10.9%`** vs `25,388`]、`16K INT8` 既定 `0-ULP` **`27,078.6`** [コールド `27,442.7`] vs `27,160`、`64K INT8` `25,600.2` vs `24,728` [`+3.5%`]）、`C=1` `Solo`（`276.9 / 276.2 / 276.6` `INT8`・`277.1 / 276.4 / 277.3` `NVFP4`、**`+5.4%〜6.8%`**）、`C=16`/`C=32` 並列 `DFlash2` vs `Basalt pc=0`（`C=16` **`4,261.4`** `INT8` / **`4,410.1`** `NVFP4` [`+44.1%〜60.8%`]、`C=32` **`5,578.1`** `INT8` / **`5,802.1`** `NVFP4` [`v2.21.0` `3,940.3` から `+47.3%`] vs `3,576.7 / 3,367.8` [**`+56.0%〜72.3%`**]、`100% 0-ULP`）、**長文脈 `DFlash2` Recall（`#704`, `0-ULP`）**（`16K` `732.2`・`64K` `319.0`・`128K` `250.8`・`64K` Non-Recall `555.0`）、VRAM/Host RAM 効率（空き VRAM `+122–144 MiB`・OS キャッシュ `-24.6 GiB`・`--ple-quant iq4_nl` `13.46 GiB` / `--engram-ssd` `0.25 GiB`）、および **`2,883` 本の Lean 4 定理（`42` モジュール）**（`leanchecker` + `con-ron --verified`）。
+  - **LeanSonic 優位項目**: **Cold Prefill（`#731`＋`#757`, `100% 0-ULP`）**（`16K NVFP4` 既定 `0-ULP` **`27,812.7`** [`+4.6%` vs Basalt `26,596`] / `auto` **`29,899.0`** [コールド `30,242.1`, **`+12.4%`**、`v2.21.0` `25,892.1` から向上]、`64K NVFP4` **`28,148.1`** [コールド `28,416.9`, **`+10.9%`** vs `25,388`]、`16K INT8` 既定 `0-ULP` **`27,078.6`** [コールド `27,442.7`] vs `27,160`、`64K INT8` `25,600.2` vs `24,728` [`+3.5%`]）、`C=1` `Solo`（`276.9 / 276.2 / 276.6` `INT8`・`277.1 / 276.4 / 277.3` `NVFP4`、**`+5.4%〜6.8%`**）、`C=16`/`C=32` 並列 `DFlash2` vs `Basalt pc=0`（`C=16` **`4,261.4`** `INT8` / **`4,410.1`** `NVFP4` [`+44.1%〜60.8%`]、`C=32` **`5,578.1`** `INT8` / **`5,802.1`** `NVFP4` [`v2.21.0` `3,940.3` から `+47.3%`] vs `3,576.7 / 3,367.8` [**`+56.0%〜72.3%`**]、`100% 0-ULP`）、**長文脈 `DFlash2` Recall（`#704`, `0-ULP`）**（`16K` `732.2`・`64K` `319.0`・`128K` `250.8`・`64K` Non-Recall `555.0`）、VRAM/Host RAM 効率（空き VRAM `+122–144 MiB`・OS キャッシュ `-24.6 GiB`・`--ple-quant iq4_nl` `13.46 GiB` / `--engram-ssd` `0.25 GiB`）、および **`2,888` 本の Lean 4 定理（`42` モジュール）**（`leanchecker` + `con-ron --verified`）。
   - **`Basalt v0.7.3` 優位項目**: 短文 `C=1` `DFlash2` の `conv`（`473.7–490.2` vs `289.3–339.6`）・`prose`（`362.7–372.9` vs `299.2–319.0`；`struct NVFP4` は `1,004.3` [最高 `1,015.7`] vs `1,003.7` で互角）、および `pc=6` キャッシュ有の並列 `DFlash2`（`C=16` `5,455–5,618`、`C=32` `6,308–6,511`）。
 - **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**直接対決 vs `Basalt v0.7.3`（`#720`→`#757`）**](./docs/benchmarks/rival_basalt_073_qwen4_20261211.md) · [**`30K+` Cold Prefill（`#757`）**](./docs/benchmarks/prefill_30k_757_20261211.md) · [**高並列 `C=16/32`（`#730`）**](./docs/benchmarks/multiseq_dflash2_730_20261211.md) · [**適応 Suffix `DFlash2`（`#704`）**](./docs/benchmarks/adaptive_suffix_704_20261210.md) · [**16 GB 公式 `NVFP4` `2.6–3.7×`（`#703`）**](./docs/benchmarks/rtx5070ti_16gb_int8_dflash2_20261210.md)。
 
@@ -49,7 +49,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ## なぜ `LeanSonic` なのか？
 
-1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`2,883` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
+1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`2,888` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
 2. **人間レビュー不要の自律改善ループ（Immutable Trust Core）**: 凍結信頼コア（`Gate 0`: `Axioms.lean`・`ci/`・`.github/`・`CODEOWNERS`）を物理分離し、AI エージェントによるテスト改ざん（Reward Hacking）やモデル間干渉（`ChangeImpactAndNonInterference.lean`）を機械的にブロックしたまま **`Issue → PR → 5 段階ゲート → マージ → Release`** を自律運用します。
 3. **サードパーティ依存ゼロの純 Rust 構成**: `leansonic-core`・`leansonic-tuner`・`leansonic-cli` はすべて Rust 標準ライブラリのみで実装されており、高速ビルドとゼロオーバーヘッド NVTX v3 計装（`--features nvtx`）を備えます。
 
@@ -143,7 +143,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 第1層: Lean 4 形式仕様・不変条件証明・定数コード生成 (`spec/`)               │
-│  • 42 モジュール計 2,883 定理（`0 sorry`・独自公理 `0`）                     │
+│  • 42 モジュール計 2,888 定理（`0 sorry`・独自公理 `0`）                     │
 │  • SM120 Carveout・BasinKV・StateTier・O_DIRECT 整列・`0-ULP` 非干渉証明     │
 │  • `lake exe leansonic-gen ..` により `generated_*.rs`・`.cuh`・設計書を生成 │
 └──────────────────────────────────────┬───────────────────────────────────────┘
@@ -177,7 +177,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
-| **`v2.24.0`** | `2026-12-11` | **`30K+` Cold Prefill ＆ 既定 `0-ULP` `Basalt v0.7.3` 逆転（`#731`, `#757`）＋ `C=32` `5,802 tok/s`（`#730`）＋ 16 GB `FLIST 3.0 bpw` `11,497 tok/s` `5.17×`（`#716`/`#719`）＋ サービング＆`v0.8.0`/`v0.9.0` ゲート同期（`#707`〜`#757`）**: `PRO 5000` `16K NVFP4` 既定 `0-ULP` `27,813` / `auto` `29,899`（コールド `30,242`）、`64K` `28,148`（コールド `28,417`）、`C=32` `5,802`（`pc=0` 比 `+72.3%`）、`2,883` Lean 4 定理（`42` モジュール）、`memcheck 0 errors` | [JA](./docs/releases/v2.24.0_report.ja.md) / [EN](./docs/releases/v2.24.0_report.md) |
+| **`v2.24.0`** | `2026-12-11` | **`30K+` Cold Prefill ＆ 既定 `0-ULP` `Basalt v0.7.3` 逆転（`#731`, `#757`）＋ `C=32` `5,802 tok/s`（`#730`）＋ 16 GB `FLIST 3.0 bpw` `11,497 tok/s` `5.17×`（`#716`/`#719`）＋ サービング＆`v0.8.0`/`v0.9.0` ゲート同期（`#707`〜`#757`）**: `PRO 5000` `16K NVFP4` 既定 `0-ULP` `27,813` / `auto` `29,899`（コールド `30,242`）、`64K` `28,148`（コールド `28,417`）、`C=32` `5,802`（`pc=0` 比 `+72.3%`）、`2,888` Lean 4 定理（`42` モジュール）、`memcheck 0 errors` | [JA](./docs/releases/v2.24.0_report.ja.md) / [EN](./docs/releases/v2.24.0_report.md) |
 | **`v2.23.0`** | `2026-12-10` | **16 GB 公式 `NVFP4` `2.61×〜3.74×`（`#703`）＋長文 Recall `+39〜51%`（`#704`）＋ PTX Lean 4 安全性ゲート（`#698`）＋ `AuthorityKV`（`#697`）＋ Zero-Copy `PromptParkPool`（`#701`）**: 実機 `RTX 5070 Ti 16 GB` 公式 `NVFP4` Solo `155.5〜163.6 tok/s`・`DFlash2` `184.9`（`struct`）/`110.3〜131.1`（`conv`/`prose`・`0` OOM）、`PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s`（`0-ULP`）、`memcheck 0 errors` | [JA](./docs/releases/v2.23.0_report.ja.md) / [EN](./docs/releases/v2.23.0_report.md) |
 | **`v2.22.0`** | `2026-12-10` | **Sparse QSA Verify（`#693`）＋ GDN 持続状態融合（`#694`）＋ DFlash2 BasinKV（`#696`）**: `C=16 4K` Sparse QSA Verify `+8.39%`、`C=1 64K` `+3.09%`、`C=1 32K` ドラフター BasinKV `+4.2%`、`C=32` 並列 `DFlash2` `5,036 tok/s`（`0-ULP`）、`memcheck 0 errors` | [JA](./docs/releases/v2.22.0_report.ja.md) / [EN](./docs/releases/v2.22.0_report.md) |
 | **`v2.21.0`** | `2026-12-08` | **`RTX PRO 5000 72 GB` × `cuda_next.py` v0.5.0 2 トラック最適化（`#578`）**: `cvt.rn.f16x2.e2m1x2` NVFP4 QSA TC Prefill（`16K` `22,974 tok/s` `2.77×`・`64K` `21,460` `2.73×`・追加 SMEM `0 B`）、`16×`/`8×` CTA 粗粒化 GDN、`M=64` `0-ULP` Proxy LM Head（`C=32` `4,002 tok/s` `+6.97%`・`5/5` ABBA 全勝）、`CALL.REL.NOINC: 0` | [JA](./docs/releases/v2.21.0_report.ja.md) / [EN](./docs/releases/v2.21.0_report.md) |
