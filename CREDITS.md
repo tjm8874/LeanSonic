@@ -683,6 +683,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - `FloatLib` (`lean-dojo/FloatLib`, `MIT License`): bit-level low-precision floating-point modeling insights.
 - **Clean-room implementation:** Implemented independently in pure kernel-checked Lean 4 `BitVec` (`0 sorry`, `0 native_decide`, `0 _native.bv_decide` / `Lean.ofReduceBool`, `0` custom axioms) in `spec/LeanSonic/Proofs/BitExactKernelEquiv.lean` and anchored Rust helpers + exhaustive/mutation parity tests in `crates/leansonic-core/src/bitexact.rs`; zero external code or dependencies added.
 
+### Long Unsplit-Piece Round-Batched Neighbor-Update Heap BPE (`#783`)
+
+- **Research & Open-Source References (Clean-Room Inspiration):**
+  - `Niko1221/Strata`, `jesdga95/basalt#714`, and `openai/tiktoken` (`MIT License`): short-piece vs. long-piece BPE dispatch pattern.
+  - `Formalizing BPE Tokenization` (`arXiv:2309.08715`): rule-order and batch-merge vs. greedy semantics distinction.
+- **Clean-room implementation:** Implemented independently in `crates/leansonic-core/src/qwen_bpe.rs` via array-backed doubly-linked lists + min-heap `(rank, pos)` with round-end deferred neighbor re-evaluation (`BPE_LONG_PIECE_THRESHOLD_BYTES = 65`, `BPE_LONG_PIECE_MAX_BYTES = 512 KiB`, unique-rank fail-closed guard, reusable lazy `BpeLongScratch`), preserving 100% exact left-to-right batch-merge token-ID parity; zero external code or crates added.
+
 ## Clean-room and formal-verification scope
 
 - **Clean-room code.** All code was written independently for LeanSonic. The projects
