@@ -1,0 +1,78 @@
+{
+  "issue": 746,
+  "date": "2026-12-12",
+  "baseline_commit": "b9b3732",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "serving_config": "Qwen4-35B-A3B NVFP4, FP16 KV (with NVFP4/INT8 parity controls), DFlash 2 ring on/off, 4 GiB PromptParkPool, greedy",
+  "capture_abba_100_per_arm": {
+    "64k_fp16_df2": {
+      "kv_bytes": 1384120344,
+      "rec_bytes": 77517032,
+      "samples_per_arm": 100,
+      "baseline_med_ms": 298.88,
+      "baseline_resize_ms": 206.50,
+      "baseline_d2h_ms": 72.25,
+      "candidate_med_ms": 280.49,
+      "candidate_d2h_ms": 260.16,
+      "minflt_per_cap_a": 356847,
+      "minflt_per_cap_b": 356847,
+      "gain_pct": 6.15,
+      "wins": "5/5",
+      "byte_parity_exact": true,
+      "zero_ulp_restore": true
+    },
+    "64k_fp16_no_df2": {
+      "kv_bytes": 1384120344,
+      "rec_bytes": 67031232,
+      "samples_per_arm": 100,
+      "baseline_med_ms": 290.05,
+      "baseline_resize_ms": 207.85,
+      "baseline_d2h_ms": 73.18,
+      "candidate_med_ms": 272.43,
+      "candidate_d2h_ms": 262.61,
+      "minflt_per_cap_a": 337921,
+      "minflt_per_cap_b": 337921,
+      "gain_pct": 6.07,
+      "wins": "5/5",
+      "byte_parity_exact": true,
+      "zero_ulp_restore": true
+    },
+    "4k_fp16_df2_control": {
+      "kv_bytes": 86507544,
+      "rec_bytes": 77517032,
+      "samples_per_arm": 100,
+      "baseline_med_ms": 37.53,
+      "candidate_med_ms": 37.93,
+      "gain_pct": -1.07,
+      "wins": "0/5",
+      "byte_parity_exact": true,
+      "zero_ulp_restore": true
+    }
+  },
+  "http_serving_abba": {
+    "alternating_64k_resume": {
+      "samples_per_arm": 50,
+      "baseline_med_ms": 3123.00,
+      "candidate_med_ms": 3094.08,
+      "gain_med_pct": 0.93,
+      "wins_med": "4/5",
+      "baseline_p95_ms": 3144.00,
+      "candidate_p95_ms": 3116.56,
+      "gain_p95_pct": 0.87,
+      "wins_p95": "4/5",
+      "parity_exact": true
+    },
+    "concurrent_c4_3streams_plus_64k_evict": {
+      "rounds": 3,
+      "baseline_itl_p95_ms": 17.29,
+      "candidate_itl_p95_ms": 17.23,
+      "gain_itl_p95_pct": 0.38,
+      "baseline_evict_ttft_med_ms": 313.22,
+      "candidate_evict_ttft_med_ms": 285.47,
+      "gain_evict_ttft_pct": 8.86
+    }
+  },
+  "gpu_vram_delta_bytes": 0,
+  "memcheck_padding_65536_errors": 0,
+  "decision": "KEEP"
+}
