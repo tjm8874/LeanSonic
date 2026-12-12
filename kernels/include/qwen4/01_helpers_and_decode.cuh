@@ -286,6 +286,93 @@ __device__ __forceinline__ uint32_t q4_float_to_ord_u32(float f) {
     return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
 }
 
+__device__ __forceinline__ float q4_ord_u32_to_float(uint32_t ord) {
+    const uint32_t u = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : (~ord);
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ uint32_t q4_redux_max_u32(uint32_t v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t r;
+    asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v));
+    return r;
+#else
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint32_t o = __shfl_xor_sync(0xffffffffu, v, off);
+        if (o > v) v = o;
+    }
+    return v;
+#endif
+}
+
+// 1-instruction Blackwell warp max via `redux.sync.max.u32` (`0-ULP` exact for non-NaN `f32`, `#751`).
+__device__ __forceinline__ float q4_warp_max_redux(float v) {
+    return q4_ord_u32_to_float(q4_redux_max_u32(q4_float_to_ord_u32(v)));
+}
+
+// Issue #751 Track 1: 0-ULP 1-time 19-CAS 8-element descending sort + `redux.sync.max.u32` Top-8 pop.
+// Mirrors Lean 4 `floatBitsToOrderedU32_bijection`, `floatBitsToOrderedU32_non_nan_order`, and
+// `router_tiebreak_key_order`: lane `L` owns experts `[8*L .. 8*L+7]`, so ties break strictly in
+// favor of the smallest `expert_idx` (smallest `lane` via `__ffs(__ballot_sync)` and smallest sub-id).
+__device__ __forceinline__ void q4_router_warp0_top8_bitonic_redux(
+    const float* __restrict__ s_p,
+    int* __restrict__ top8_ids,
+    float* __restrict__ top8_weights,
+    int lane) {
+    uint32_t o[8];
+    uint32_t id[8];
+    const int base = lane * 8;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        o[j] = q4_float_to_ord_u32(s_p[base + j]);
+        id[j] = static_cast<uint32_t>(base + j);
+    }
+    auto cas_desc = [&](int a, int b) __attribute__((always_inline)) {
+        const uint32_t oa = o[a], ob = o[b];
+        const uint32_t ia = id[a], ib = id[b];
+        const bool sw = (ob > oa) || (ob == oa && ib < ia);
+        o[a]  = sw ? ob : oa; o[b]  = sw ? oa : ob;
+        id[a] = sw ? ib : ia; id[b] = sw ? ia : ib;
+    };
+    // Exact 19-CAS optimal 8-element sorting network (Zero-One Principle verified 256/256).
+    cas_desc(0, 1); cas_desc(2, 3); cas_desc(4, 5); cas_desc(6, 7);
+    cas_desc(0, 2); cas_desc(1, 3); cas_desc(4, 6); cas_desc(5, 7);
+    cas_desc(1, 2); cas_desc(5, 6); cas_desc(0, 4); cas_desc(3, 7);
+    cas_desc(1, 5); cas_desc(2, 6); cas_desc(1, 4); cas_desc(3, 6);
+    cas_desc(2, 4); cas_desc(3, 5); cas_desc(3, 4);
+
+    float top_v = 0.0f;
+    float wsum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < kQ4TopK; ++k) {
+        const uint32_t max_o = q4_redux_max_u32(o[0]);
+        const uint32_t tied = __ballot_sync(0xffffffffu, o[0] == max_o);
+        const int win_lane = __ffs(tied) - 1;
+        const int win_id = static_cast<int>(__shfl_sync(0xffffffffu, id[0], win_lane));
+        const float win_v = q4_ord_u32_to_float(max_o);
+        if (lane == win_lane) {
+            o[0] = o[1]; id[0] = id[1];
+            o[1] = o[2]; id[1] = id[2];
+            o[2] = o[3]; id[2] = id[3];
+            o[3] = o[4]; id[3] = id[4];
+            o[4] = o[5]; id[4] = id[5];
+            o[5] = o[6]; id[5] = id[6];
+            o[6] = o[7]; id[6] = id[7];
+            o[7] = 0u;   id[7] = 255u;
+        }
+        if (lane == k) {
+            top8_ids[k] = win_id;
+            top_v = win_v;
+        }
+        wsum += win_v;
+    }
+    if (lane < kQ4TopK) {
+        const float inv = (wsum > 0.0f) ? ptx_rcp_nr(wsum) : 1.0f;
+        top8_weights[lane] = top_v * inv;
+    }
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -2793,8 +2880,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_router_top8(
     __shared__ float s_wm[8], s_ws[8];
     __shared__ float s_p[256];
 
-    // Parallel max
-    float wm = warp_max(v);
+    // Parallel max via 1-instruction `redux.sync.max.u32` (`#751` Track 1)
+    float wm = q4_warp_max_redux(v);
     if (lane == 0) s_wm[warp] = wm;
     __syncthreads();
     float mx = s_wm[0];
@@ -2814,47 +2901,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_router_top8(
 
     if (warp != 0) return;
 
-    float r0 = s_p[lane * 8 + 0], r1 = s_p[lane * 8 + 1], r2 = s_p[lane * 8 + 2], r3 = s_p[lane * 8 + 3];
-    float r4 = s_p[lane * 8 + 4], r5 = s_p[lane * 8 + 5], r6 = s_p[lane * 8 + 6], r7 = s_p[lane * 8 + 7];
-    float top_v = 0.0f;
-    float wsum = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < kQ4TopK; ++k) {
-        float cv = r0; int ci = lane * 8 + 0;
-        if (r1 > cv) { cv = r1; ci = lane * 8 + 1; }
-        if (r2 > cv) { cv = r2; ci = lane * 8 + 2; }
-        if (r3 > cv) { cv = r3; ci = lane * 8 + 3; }
-        if (r4 > cv) { cv = r4; ci = lane * 8 + 4; }
-        if (r5 > cv) { cv = r5; ci = lane * 8 + 5; }
-        if (r6 > cv) { cv = r6; ci = lane * 8 + 6; }
-        if (r7 > cv) { cv = r7; ci = lane * 8 + 7; }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, cv, off);
-            const int oi = __shfl_xor_sync(0xffffffffu, ci, off);
-            if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
-        }
-        if ((ci >> 3) == lane) {
-            const int sub = ci & 7;
-            if (sub == 0) r0 = -1.0f;
-            if (sub == 1) r1 = -1.0f;
-            if (sub == 2) r2 = -1.0f;
-            if (sub == 3) r3 = -1.0f;
-            if (sub == 4) r4 = -1.0f;
-            if (sub == 5) r5 = -1.0f;
-            if (sub == 6) r6 = -1.0f;
-            if (sub == 7) r7 = -1.0f;
-        }
-        if (lane == k) {
-            top8_ids[k] = ci;
-            top_v = cv;
-        }
-        wsum += cv;
-    }
-    if (lane < kQ4TopK) {
-        const float inv = (wsum > 0.0f) ? ptx_rcp_nr(wsum) : 1.0f;
-        top8_weights[lane] = top_v * inv;
-    }
+    q4_router_warp0_top8_bitonic_redux(s_p, top8_ids, top8_weights, lane);
     q4_pdl_trigger();
 }
 

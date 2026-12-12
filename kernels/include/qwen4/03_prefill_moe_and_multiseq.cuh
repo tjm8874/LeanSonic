@@ -21,10 +21,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_router_top8(
     }
     const float v = logits[static_cast<size_t>(t) * 256 + e];
 
-    __shared__ float s_wm[8], s_ws[8], s_bv[8], s_topw[kQ4TopK];
-    __shared__ int s_bi[8];
+    __shared__ float s_wm[8], s_ws[8], s_p[256];
 
-    float wm = warp_max(v);
+    float wm = q4_warp_max_redux(v);
     if (lane == 0) s_wm[warp] = wm;
     __syncthreads();
     float mx = s_wm[0];
@@ -38,41 +37,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_moe_router_top8(
     float sum = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) sum += s_ws[i];
-    p *= ptx_rcp_nr(sum);
+    s_p[e] = p * ptx_rcp_nr(sum);
+    __syncthreads();
 
-    bool picked = false;
-    #pragma unroll
-    for (int k = 0; k < kQ4TopK; ++k) {
-        float cv = picked ? -1.0f : p;
-        int ci = e;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, cv, off);
-            const int oi = __shfl_xor_sync(0xffffffffu, ci, off);
-            if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
-        }
-        if (lane == 0) { s_bv[warp] = cv; s_bi[warp] = ci; }
-        __syncthreads();
-        float bv = s_bv[0];
-        int bi = s_bi[0];
-        #pragma unroll
-        for (int w = 1; w < 8; ++w) {
-            if (s_bv[w] > bv || (s_bv[w] == bv && s_bi[w] < bi)) { bv = s_bv[w]; bi = s_bi[w]; }
-        }
-        if (e == bi) picked = true;
-        if (e == 0) {
-            top8_ids[t * kQ4TopK + k] = bi;
-            s_topw[k] = bv;
-        }
-        __syncthreads();
-    }
-    if (e < kQ4TopK) {
-        float wsum = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < kQ4TopK; ++k) wsum += s_topw[k];
-        const float inv = (wsum > 0.0f) ? ptx_rcp_nr(wsum) : 1.0f;
-        top8_weights[t * kQ4TopK + e] = s_topw[e] * inv;
-    }
+    if (warp != 0) return;
+
+    // Issue #751 Track 1: 3-barrier (18 -> 3) 19-CAS 8-elem sort + `redux.sync.max.u32` Top-8 pop (`0-ULP`).
+    q4_router_warp0_top8_bitonic_redux(s_p, top8_ids + t * kQ4TopK, top8_weights + t * kQ4TopK, lane);
     q4_pdl_trigger();
 }
 
