@@ -802,3 +802,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `Qwen3.8` (`16K`) and auto-reverted per Gate-4 ABBA discipline because LeanSonic's existing
     `96`-CTA (`1`-wave) Chunk-64 WY Tensor Core kernels avoid `2.67x–4.0x` L2 chunk-matrix
     read amplification and beat `REC_V = 16` by `+0.5%–+3.5%`.
+
+## Local JSON Schema `$ref` / `$defs` Pointer Resolution (`#817`)
+
+- **Self-audit trigger (clean-room):** Peer trouble-report audit referencing
+  `Niko1221/Strata#9599` (`MIT License`, URI-encoded local JSON Pointer resolution).
+  RFC 6901 local pointer parsing (URI percent-decoding, `~1`/`~0` single-pass unescaping,
+  strict array-index traversal, DAG reuse, cycle & depth fail-closed rejection) in
+  `crates/leansonic-core/src/grammar.rs` and Lean 4 termination / fail-closed proofs in
+  `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for
+  LeanSonic; zero external code was copied.

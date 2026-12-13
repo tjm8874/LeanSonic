@@ -260,4 +260,93 @@ theorem union_prune_draft_sound (branches : List (Nat → Bool)) (draft : List N
   have hAllow : unionAllowed branches t = true := prune_draft_all_valid (unionAllowed branches) draft t ht
   exact (union_allowed_byte_iff_exists_branch branches t).1 hAllow
 
+-- ============================================================================
+-- 6. Local JSON Schema `$ref` / `$defs` RFC 6901 Pointer Resolution (#817)
+-- ============================================================================
+
+/-- Fail-closed error taxonomy for local JSON Pointer (`#/...`) resolution (`Issue #817`). -/
+inductive JsonRefError where
+  | externalUri
+  | invalidPointer
+  | invalidArrayIndex
+  | unresolved
+  | cycleDetected
+  | depthExceeded
+  deriving DecidableEq, Repr
+
+/-- Single-pass RFC 6901 reference-token unescaping (`~1` -> `/`, `~0` -> `~`,
+    failing closed on malformed `~x` or trailing `~`). -/
+def unescapeRfc6901 : List Char → Option (List Char)
+  | [] => some []
+  | '~' :: '0' :: rest => (unescapeRfc6901 rest).map ('~' :: ·)
+  | '~' :: '1' :: rest => (unescapeRfc6901 rest).map ('/' :: ·)
+  | '~' :: _ => none
+  | c :: rest => (unescapeRfc6901 rest).map (c :: ·)
+
+/-- Bounded-fuel cycle-checked local `$ref` dereferencing.
+    `lookup ptr` returns `none` if unresolved, `some (.inl nextPtr)` for a chained `$ref`,
+    or `some (.inr leafId)` for a concrete compiled schema target. -/
+def resolveRefBounded
+    (lookup : List String → Option (Sum (List String) Nat))
+    (active : List (List String))
+    (ptr : List String) : Nat → Except JsonRefError Nat
+  | 0 => .error .depthExceeded
+  | fuel + 1 =>
+    if ptr ∈ active then
+      .error .cycleDetected
+    else
+      match lookup ptr with
+      | none => .error .unresolved
+      | some (.inr leafId) => .ok leafId
+      | some (.inl nextPtr) => resolveRefBounded lookup (ptr :: active) nextPtr fuel
+
+/-- Theorem 6a (`resolve_ref_terminates_bounded_817`):
+    Every local `$ref` lookup under finite `fuel` terminates deterministically with either
+    a resolved target `.ok leaf` or an explicit fail-closed `.error err`. -/
+theorem resolve_ref_terminates_bounded_817
+    (lookup : List String → Option (Sum (List String) Nat))
+    (active : List (List String))
+    (ptr : List String)
+    (fuel : Nat) :
+    (∃ leaf, resolveRefBounded lookup active ptr fuel = .ok leaf) ∨
+      (∃ err, resolveRefBounded lookup active ptr fuel = .error err) := by
+  cases h : resolveRefBounded lookup active ptr fuel with
+  | ok leaf => left; exact ⟨leaf, rfl⟩
+  | error err => right; exact ⟨err, rfl⟩
+
+/-- Theorem 6b (`resolve_ref_cycle_fails_closed_817`):
+    Re-entering any pointer already on the active `$ref` stack deterministically fails closed
+    with `.error .cycleDetected` (never infinite recursion or silent fallback). -/
+theorem resolve_ref_cycle_fails_closed_817
+    (lookup : List String → Option (Sum (List String) Nat))
+    (active : List (List String))
+    (ptr : List String)
+    (fuel : Nat)
+    (hMem : ptr ∈ active) :
+    resolveRefBounded lookup active ptr (fuel + 1) = .error .cycleDetected := by
+  simp [resolveRefBounded, hMem]
+
+/-- Theorem 6c (`resolve_ref_missing_fails_closed_817`):
+    Any unresolved local pointer (missing object key or out-of-bounds array index) fails closed
+    with `.error .unresolved` instead of silently degrading to `AnyJsonObject`. -/
+theorem resolve_ref_missing_fails_closed_817
+    (lookup : List String → Option (Sum (List String) Nat))
+    (active : List (List String))
+    (ptr : List String)
+    (fuel : Nat)
+    (hNotMem : ptr ∉ active)
+    (hMissing : lookup ptr = none) :
+    resolveRefBounded lookup active ptr (fuel + 1) = .error .unresolved := by
+  simp [resolveRefBounded, hNotMem, hMissing]
+
+/-- Theorem 6d (`unescape_rfc6901_order_and_fail_closed_817`):
+    Verifies RFC 6901 Section 4 non-re-escaping (`~01` -> `~1`, NOT `/`), combined `~1`/`~0`
+    unescaping, and fail-closed rejection of invalid `~2` / trailing `~`. -/
+theorem unescape_rfc6901_order_and_fail_closed_817 :
+    unescapeRfc6901 ['a', '~', '0', '1', 'b'] = some ['a', '~', '1', 'b'] ∧
+      unescapeRfc6901 ['a', '~', '1', 'b', '~', '0', 'c'] = some ['a', '/', 'b', '~', 'c'] ∧
+      unescapeRfc6901 ['a', '~', '2', 'b'] = none ∧
+      unescapeRfc6901 ['a', '~'] = none := by
+  decide
+
 end LeanSonic.Proofs.GrammarBitset

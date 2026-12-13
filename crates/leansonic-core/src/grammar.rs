@@ -431,6 +431,134 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+const MAX_JSON_SCHEMA_REF_DEPTH: usize = 32;
+
+/// Decode RFC 3986 percent-encoding (`%XX`) in a URI fragment identifier, failing closed on
+/// truncated escapes, non-hex digits, or invalid UTF-8 sequences (`Issue #817`).
+fn percent_decode_uri_fragment(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(format!(
+                    "truncated percent-encoding in `$ref` fragment `{raw}`"
+                ));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or_else(|| {
+                format!("invalid percent-encoding hex in `$ref` fragment `{raw}`")
+            })?;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or_else(|| {
+                format!("invalid percent-encoding hex in `$ref` fragment `{raw}`")
+            })?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| format!("non-UTF-8 percent-encoded bytes in `$ref` fragment `{raw}`"))
+}
+
+/// Unescape a single RFC 6901 JSON Pointer reference token (`~1` -> `/`, `~0` -> `~`),
+/// failing closed on malformed `~` escapes (`~2`, trailing `~`).
+fn unescape_rfc6901_segment(seg: &str) -> Result<String, String> {
+    if !seg.contains('~') {
+        return Ok(seg.to_string());
+    }
+    let mut out = String::with_capacity(seg.len());
+    let mut chars = seg.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' {
+            match chars.next() {
+                Some('0') => out.push('~'),
+                Some('1') => out.push('/'),
+                Some(other) => {
+                    return Err(format!(
+                        "invalid RFC 6901 escape `~{other}` in `$ref` segment `{seg}`"
+                    ));
+                }
+                None => {
+                    return Err(format!("trailing `~` in RFC 6901 `$ref` segment `{seg}`"));
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a local JSON Pointer URI fragment (`#` or `#/...`) per RFC 6901 Section 6.
+/// External URIs (not starting with `#`), malformed percent-encoding, or invalid `~` escapes
+/// fail closed with `Err`.
+fn parse_local_json_pointer(ref_str: &str) -> Result<Vec<String>, String> {
+    let Some(frag_raw) = ref_str.strip_prefix('#') else {
+        return Err(format!(
+            "unsupported external JSON Schema `$ref` `{ref_str}` (only local `#/...` pointers are allowed)"
+        ));
+    };
+    if frag_raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let decoded = percent_decode_uri_fragment(frag_raw)?;
+    let Some(rest) = decoded.strip_prefix('/') else {
+        return Err(format!(
+            "invalid local JSON Pointer `$ref` `{ref_str}` (fragment must be `#` or start with `#/`)"
+        ));
+    };
+    rest.split('/').map(unescape_rfc6901_segment).collect()
+}
+
+/// Parse a strict RFC 6901 array index (`"0"` or `[1-9][0-9]*`). Rejects leading zeros (`"01"`),
+/// `"-"` (append sentinel), signs, and non-digit tokens.
+fn parse_rfc6901_array_index(seg: &str) -> Result<usize, String> {
+    if seg == "0" {
+        return Ok(0);
+    }
+    let bytes = seg.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid RFC 6901 array index `{seg}` in `$ref`"));
+    }
+    seg.parse::<usize>()
+        .map_err(|_| format!("array index `{seg}` overflows usize in `$ref`"))
+}
+
+/// Traverse a parsed JSON document using decoded RFC 6901 pointer segments across both objects
+/// and arrays, failing closed on missing keys, out-of-bounds indices, or primitive nodes.
+fn resolve_json_pointer<'a>(root: &'a JVal, segments: &[String]) -> Result<&'a JVal, String> {
+    let mut cur = root;
+    for seg in segments {
+        match cur {
+            JVal::Obj(kvs) => {
+                cur = kvs
+                    .iter()
+                    .find(|(k, _)| k == seg)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| format!("unresolved JSON Schema `$ref` object key `{seg}`"))?;
+            }
+            JVal::Arr(elems) => {
+                let idx = parse_rfc6901_array_index(seg)?;
+                cur = elems.get(idx).ok_or_else(|| {
+                    format!(
+                        "JSON Schema `$ref` array index {idx} out of bounds (len {})",
+                        elems.len()
+                    )
+                })?;
+            }
+            _ => {
+                return Err(format!(
+                    "cannot traverse JSON Schema `$ref` segment `{seg}` into primitive value"
+                ));
+            }
+        }
+    }
+    Ok(cur)
+}
+
 impl JsonSchema {
     /// Parse a JSON Schema document into a deterministic `JsonSchema` AST.
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
@@ -447,6 +575,36 @@ impl JsonSchema {
     /// When `"additionalProperties"` is omitted: non-strict schemas default to open (`true`)
     /// to avoid infinite tool-call retries, while `strict: true` closes objects (`false`).
     fn from_jval_with_strict(val: &JVal, strict_mode: bool) -> Result<Self, String> {
+        let mut active_refs = vec![Vec::new()];
+        Self::from_jval_in_root(val, val, strict_mode, &mut active_refs, 0)
+    }
+
+    fn from_jval_in_root(
+        val: &JVal,
+        root: &JVal,
+        strict_mode: bool,
+        active_refs: &mut Vec<Vec<String>>,
+        depth: usize,
+    ) -> Result<Self, String> {
+        if let Some(ref_val) = val.get("$ref") {
+            let ref_str = ref_val
+                .as_str()
+                .ok_or_else(|| "JSON Schema `$ref` must be a string".to_string())?;
+            if depth >= MAX_JSON_SCHEMA_REF_DEPTH {
+                return Err(format!(
+                    "JSON Schema `$ref` resolution exceeded max depth ({MAX_JSON_SCHEMA_REF_DEPTH}) at `{ref_str}`"
+                ));
+            }
+            let segments = parse_local_json_pointer(ref_str)?;
+            if active_refs.iter().any(|seen| seen == &segments) {
+                return Err(format!("cyclic JSON Schema `$ref` detected at `{ref_str}`"));
+            }
+            let target = resolve_json_pointer(root, &segments)?;
+            active_refs.push(segments);
+            let res = Self::from_jval_in_root(target, root, strict_mode, active_refs, depth + 1);
+            active_refs.pop();
+            return res;
+        }
         if let Some(c) = val.get("const") {
             return Ok(JsonSchema::Const(c.to_canonical_json()));
         }
@@ -466,7 +624,7 @@ impl JsonSchema {
             }
             let mut branches = Vec::with_capacity(branches_raw.len());
             for br in branches_raw {
-                let compiled = Self::from_jval_with_strict(br, strict_mode)?;
+                let compiled = Self::from_jval_in_root(br, root, strict_mode, active_refs, depth)?;
                 match compiled {
                     JsonSchema::Union(inner) => {
                         for sub in inner {
@@ -497,7 +655,8 @@ impl JsonSchema {
                 let ty_name = tv.as_str().ok_or_else(|| {
                     "JSON Schema `type` array entries must be strings".to_string()
                 })?;
-                let compiled = Self::from_typed_jval(ty_name, val, strict_mode)?;
+                let compiled =
+                    Self::from_typed_jval(ty_name, val, root, strict_mode, active_refs, depth)?;
                 if !branches.contains(&compiled) {
                     branches.push(compiled);
                 }
@@ -509,10 +668,17 @@ impl JsonSchema {
             });
         }
         let ty = val.get("type").and_then(JVal::as_str).unwrap_or("object");
-        Self::from_typed_jval(ty, val, strict_mode)
+        Self::from_typed_jval(ty, val, root, strict_mode, active_refs, depth)
     }
 
-    fn from_typed_jval(ty: &str, val: &JVal, strict_mode: bool) -> Result<Self, String> {
+    fn from_typed_jval(
+        ty: &str,
+        val: &JVal,
+        root: &JVal,
+        strict_mode: bool,
+        active_refs: &mut Vec<Vec<String>>,
+        depth: usize,
+    ) -> Result<Self, String> {
         match ty {
             "object" => {
                 let mut required_names: Vec<String> = Vec::new();
@@ -529,7 +695,7 @@ impl JsonSchema {
                         let is_req = required_names.iter().any(|r| r == k);
                         props.push((
                             k.clone(),
-                            Self::from_jval_with_strict(pv, strict_mode)?,
+                            Self::from_jval_in_root(pv, root, strict_mode, active_refs, depth)?,
                             is_req,
                         ));
                     }
@@ -550,7 +716,7 @@ impl JsonSchema {
             }
             "array" => {
                 let item_schema = match val.get("items") {
-                    Some(iv) => Self::from_jval_with_strict(iv, strict_mode)?,
+                    Some(iv) => Self::from_jval_in_root(iv, root, strict_mode, active_refs, depth)?,
                     None => JsonSchema::String,
                 };
                 Ok(JsonSchema::Array {
@@ -2143,5 +2309,191 @@ mod tests {
         assert_eq!(std::str::from_utf8(&jf_bytes).unwrap(), "ull");
         assert!(cg.is_accepting());
         assert!(cg.allow_bitset().is_allowed(eos as usize));
+    }
+
+    #[test]
+    fn json_schema_local_ref_defs_pointer_red_to_green_817() {
+        let accepts_schema = |s: &JsonSchema, payload: &str| -> bool {
+            let mut st = GrammarState::from_json_schema(s.clone());
+            for b in payload.bytes() {
+                let Some(nxt) = st.advance_byte(b) else {
+                    return false;
+                };
+                st = nxt;
+            }
+            st.is_accepting()
+        };
+
+        // 1. Real Red->Green #1: `#/$defs/Payload` inside OpenAI `response_format` (`strict: true`).
+        // Before #817, `$ref` silently degraded to `AnyJsonObject`, wrongly accepting `{"wrong": 1}`!
+        let rf_defs = r##"{
+            "type": "json_schema",
+            "json_schema": {
+                "name": "payload_ref",
+                "strict": true,
+                "schema": {
+                    "$defs": {
+                        "Payload": {
+                            "type": "object",
+                            "properties": {
+                                "ok": {"type": "boolean"}
+                            },
+                            "required": ["ok"]
+                        }
+                    },
+                    "$ref": "#/$defs/Payload"
+                }
+            }
+        }"##;
+        let ResponseFormat::JsonSchema { schema, .. } =
+            parse_response_format_str(rf_defs).expect("parse #/$defs/Payload response_format")
+        else {
+            panic!("expected JsonSchema");
+        };
+        assert!(
+            accepts_schema(&schema, r#"{"ok": true}"#),
+            "#/$defs/Payload must accept valid {{\"ok\": true}}"
+        );
+        assert!(
+            !accepts_schema(&schema, r#"{"wrong": 1}"#),
+            "#/$defs/Payload must NOT silently degrade to AnyJsonObject and accept {{\"wrong\": 1}}"
+        );
+        assert!(
+            !accepts_schema(&schema, r#"{"ok": "yes"}"#),
+            "#/$defs/Payload must reject wrong field type"
+        );
+
+        // 2. Array-index JSON Pointer (`#/$defs/result/oneOf/0`) + URI percent-decoding
+        //    (`#/$defs/My%20Type`) + RFC 6901 `~0`/`~1` unescaping (`#/$defs/a~1b~0c`) + DAG reuse.
+        let complex_ref = r##"{
+            "$defs": {
+                "result": {
+                    "oneOf": [
+                        {"type": "integer"},
+                        {"type": "string", "enum": ["done", "fail"]}
+                    ]
+                },
+                "My Type": {
+                    "type": "string",
+                    "enum": ["alpha", "beta"]
+                },
+                "a/b~c": {
+                    "type": "boolean"
+                }
+            },
+            "type": "object",
+            "properties": {
+                "code": {"$ref": "#/$defs/result/oneOf/0"},
+                "status": {"$ref": "#/$defs/result/oneOf/1"},
+                "kind1": {"$ref": "#/$defs/My%20Type"},
+                "kind2": {"$ref": "#/$defs/My%20Type"},
+                "flag": {"$ref": "#/$defs/a~1b~0c"}
+            },
+            "required": ["code", "status", "kind1", "kind2", "flag"],
+            "additionalProperties": false
+        }"##;
+        let complex = JsonSchema::from_json_str(complex_ref).expect("parse complex $ref schema");
+        assert!(accepts_schema(
+            &complex,
+            r#"{"code": 42, "status": "done", "kind1": "alpha", "kind2": "beta", "flag": true}"#
+        ));
+        assert!(
+            !accepts_schema(
+                &complex,
+                r#"{"code": "42", "status": "done", "kind1": "alpha", "kind2": "beta", "flag": true}"#
+            ),
+            "array-indexed #/$defs/result/oneOf/0 must enforce integer"
+        );
+        assert!(
+            !accepts_schema(
+                &complex,
+                r#"{"code": 42, "status": "done", "kind1": "gamma", "kind2": "beta", "flag": true}"#
+            ),
+            "URI-decoded #/$defs/My%20Type must enforce enum"
+        );
+        assert!(
+            !accepts_schema(
+                &complex,
+                r#"{"code": 42, "status": "done", "kind1": "alpha", "kind2": "beta", "flag": 1}"#
+            ),
+            "RFC 6901 ~1/~0 unescaped #/$defs/a~1b~0c must enforce boolean"
+        );
+
+        // 3. Fail-closed errors (must return `Err`, NEVER silently degrade to `AnyJsonObject`):
+        // 3a. Out-of-bounds array index
+        let oob_arr = r##"{
+            "$defs": {"result": {"oneOf": [{"type": "integer"}]}},
+            "$ref": "#/$defs/result/oneOf/99"
+        }"##;
+        assert!(JsonSchema::from_json_str(oob_arr).is_err());
+
+        // 3b. Leading-zero array index (`01`) is invalid per RFC 6901
+        let leading_zero = r##"{
+            "$defs": {"result": {"oneOf": [{"type": "integer"}, {"type": "string"}]}},
+            "$ref": "#/$defs/result/oneOf/01"
+        }"##;
+        assert!(JsonSchema::from_json_str(leading_zero).is_err());
+
+        // 3c. Missing definition
+        let missing_def = r##"{"$defs": {}, "$ref": "#/$defs/DoesNotExist"}"##;
+        assert!(JsonSchema::from_json_str(missing_def).is_err());
+
+        // 3d. Direct & indirect cyclic `$ref` (including percent-encoded alias cycle)
+        let direct_cycle = r##"{
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {"next": {"$ref": "#/$defs/Node"}},
+                    "required": ["next"]
+                }
+            },
+            "$ref": "#/$defs/Node"
+        }"##;
+        assert!(JsonSchema::from_json_str(direct_cycle).is_err());
+
+        let indirect_cycle = r##"{
+            "$defs": {
+                "A": {"$ref": "#/$defs/B"},
+                "B": {"$ref": "#/$defs/%41"}
+            },
+            "$ref": "#/$defs/A"
+        }"##;
+        assert!(JsonSchema::from_json_str(indirect_cycle).is_err());
+
+        // 3e. Root self-reference `"#"`
+        let root_cycle = r##"{"$ref": "#"}"##;
+        assert!(JsonSchema::from_json_str(root_cycle).is_err());
+
+        // 3f. External URI `$ref`
+        let ext_uri = r##"{"$ref": "https://example.com/schema.json#/$defs/Foo"}"##;
+        assert!(JsonSchema::from_json_str(ext_uri).is_err());
+
+        // 3g. Malformed percent-encoding & invalid RFC 6901 `~2` escape
+        let bad_pct = r##"{"$defs": {"x": {"type": "string"}}, "$ref": "#/$defs/%2"}"##;
+        assert!(JsonSchema::from_json_str(bad_pct).is_err());
+        let bad_tilde = r##"{"$defs": {"x": {"type": "string"}}, "$ref": "#/$defs/a~2b"}"##;
+        assert!(JsonSchema::from_json_str(bad_tilde).is_err());
+
+        // 3h. Non-string `$ref`
+        let non_str_ref = r##"{"$ref": 123}"##;
+        assert!(JsonSchema::from_json_str(non_str_ref).is_err());
+
+        // 4. OpenAI HTTP Structured Output E2E (`parse_openai_generation_request`):
+        //    valid local `$ref` compiles cleanly; unresolved / cyclic `$ref` rejects (HTTP 400).
+        let ok_http = format!(
+            r#"{{"model":"qwen4-35b-a3b","messages":[{{"role":"user","content":"hi"}}],"response_format":{rf_defs}}}"#
+        );
+        let parsed = crate::serving::parse_openai_generation_request(&ok_http, "qwen4-35b-a3b")
+            .expect("valid $ref response_format must succeed");
+        assert!(matches!(
+            parsed.response_format,
+            Some(ResponseFormat::JsonSchema { .. })
+        ));
+
+        let bad_http = r##"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"bad","strict":true,"schema":{"$defs":{"A":{"$ref":"#/$defs/A"}},"$ref":"#/$defs/A"}}}}"##;
+        assert!(
+            crate::serving::parse_openai_generation_request(bad_http, "qwen4-35b-a3b").is_err(),
+            "cyclic $ref in HTTP response_format must fail closed (HTTP 400)"
+        );
     }
 }
