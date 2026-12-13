@@ -2,35 +2,35 @@
 
 LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine for NVIDIA Blackwell GPUs (`sm_120a` / `sm_121a`). It pairs formal hardware proofs with an autonomous optimization pipeline to run next-generation hybrid MoE and looped LLMs — **`Qwen4-35B-A3B`**, **`Inkling-2-Mini`**, and **`Qwen3.8-Flash-Next`** — at bit-exact (`0-ULP`) parity.
 
-[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v2.24.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.24.0)** | **[Release Archive (`v0.1.0`–`v2.24.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v2.25.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.25.0)** | **[Release Archive (`v0.1.0`–`v2.25.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
-## Latest Blackwell Benchmarks (`v2.24.0`, `sm_120a`)
+## Latest Blackwell Benchmarks (`v2.25.0`, `sm_120a`)
 
-Verified with `compute-sanitizer --padding 65536` (`0 errors`), `3,057` Lean 4 theorems (`0 sorry`, `0` custom axioms), **`0-ULP` greedy parity** (`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`), and same-hardware head-to-head receipts against `Basalt v0.7.3 (fc721dec25)` ([`#720`→`#757`](./docs/benchmarks/rival_basalt_073_qwen4_20261211.md), `2026-12-11`).
+Verified with `compute-sanitizer --padding 65536` (`0 errors`), `3,057` Lean 4 theorems (`0 sorry`, `0` custom axioms), **`0-ULP` greedy/Top-K parity** (`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`), and same-hardware head-to-head receipts against `Basalt v0.7.3 (fc721dec25)` on BOTH `RTX PRO 5000 72 GB` and physical `RTX 5070 Ti 16 GB` ([`v2.25.0` Showdown](./docs/benchmarks/rival_basalt_073_qwen4_20261213.md), `2026-12-13`).
 *Glossary:* **NVFP4** = 4-bit Blackwell FP4 weights/KV · **DFlash2** = 5-layer block-diffusion speculative drafter · **MTP** = native 1-layer multi-token prediction head · **Engram SSD** = `O_DIRECT` NVMe offload for N-gram embeddings · **0-ULP** = bit-exact output match vs solo decode.
 
 ### 1. Workstation Tier (`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell)
 
-![RTX PRO 5000 72GB v2.23.0 Benchmark Infographic](./docs/benchmarks/rtx_pro5000_72gb_v2230.svg)
+![RTX PRO 5000 72GB v2.25.0 Benchmark Infographic](./docs/benchmarks/rtx_pro5000_72gb_v2250.svg)
 
 | Model & Profile | Resident VRAM | `16K` Prefill | Solo (`B=1`) | Speculative (`C=1`) | Peak Parallel (`C=32`, `gen 256`) | Max Context |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B NVFP4` ★** | **`20.1 GiB`** | **`27,813 tok/s`** (`NVFP4` `0-ULP`; **`29,899`** / cold `30,242` `auto`) | **`277.0 tok/s`** | **`1,004 tok/s`** (`DFlash2` `struct`) | **`5,802 tok/s`** (`NVFP4` KV / **`5,578`** `INT8`, `0-ULP`) | **`1M`** (`28.6 GiB` VRAM) |
+| **`Qwen4-35B-A3B NVFP4` ★** | **`20.1 GiB`** | **`27,565 tok/s`** (`NVFP4` `0-ULP`; **`29,889`** / cold `30,102` `auto`) | **`298.8 tok/s`** | **`1,067.8 tok/s`** (`DFlash2` `struct`) | **`5,834 tok/s`** (`NVFP4` KV / **`5,764`** `INT8`, `0-ULP`) | **`1M`** (`28.6 GiB` VRAM) |
 | **`Inkling-2-Mini NVFP4`** | **`18.4 GiB`** | **`15,881 tok/s`** | `194.2 tok/s` | `713 tok/s` (`DFlash2`) | — | `512K` (`BasinKV`) |
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432 tok/s` (`MTP`) | — | `256K+` (`NVFP4` KV) |
 
-- **Secondary points & fair-comparison notes (`#720`→`#757`, `RTX PRO 5000 72 GB`, `Qwen4-35B-A3B NVFP4` vs `Basalt v0.7.3 fc721dec25`)**:
-  - **Where LeanSonic leads**: **Cold Prefill (`#731`+`#757`, `100% 0-ULP`)** (`16K NVFP4` **`27,812.7`** default `0-ULP` [`+4.6%` vs Basalt `26,596`] / **`29,899.0`** [`30,242.1` cold, **`+12.4%`**, up from `25,892.1` in `v2.21.0`] opt-in; `64K NVFP4` **`28,148.1`** [`28,416.9` cold, **`+10.9%`** vs `25,388`]; `16K INT8` **`27,078.6`** med / **`27,442.7`** cold `0-ULP` vs `27,160`; `64K INT8` `25,600.2` vs `24,728` [`+3.5%`]), `C=1` `Solo` (`276.9 / 276.2 / 276.6` `INT8` & `277.1 / 276.4 / 277.3` `NVFP4`, **`+5.4%–6.8%`**), `C=16`/`C=32` Batched `DFlash2` vs `Basalt pc=0` (`C=16` **`4,261.4`** `INT8` / **`4,410.1`** `NVFP4` [`+44.1%–60.8%`]; `C=32` **`5,578.1`** `INT8` / **`5,802.1`** `NVFP4` [up from `3,940.3` in `v2.21.0`] vs `3,576.7 / 3,367.8` [**`+56.0%–72.3%`**], `100% 0-ULP`), **Long-Context `DFlash2` Recall (`#704`, `0-ULP`)** (`16K` `732.2`, `64K` `319.0`, `128K` `250.8`, `64K` Non-Recall `555.0`), Host RAM & VRAM efficiency (`+122–144 MiB` free VRAM, `-24.6 GiB` OS cache, `--ple-quant iq4_nl` `13.46 GiB` / `--engram-ssd` `0.25 GiB`), and **`3,057` Lean 4 theorems across `42` modules** (`leanchecker` + `con-ron --verified`).
-  - **Where `Basalt v0.7.3` leads**: Short-prompt `C=1` `DFlash2` `conv` (`473.7–490.2` vs `289.3–339.6`) & `prose` (`362.7–372.9` vs `299.2–319.0`; `struct NVFP4` is a tie `1,004.3` [peak `1,015.7`] vs `1,003.7`), and `pc=6` prefix-cached Batched `DFlash2` (`C=16` `5,455–5,618`, `C=32` `6,308–6,511`).
-- **Reproduce & Full Receipts**: **[1-Command Repro (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**Head-to-Head vs `Basalt v0.7.3` (`#720`→`#757`)**](./docs/benchmarks/rival_basalt_073_qwen4_20261211.md) · [**`30K+` Cold Prefill (`#757`)**](./docs/benchmarks/prefill_30k_757_20261211.md) · [**Multi-Slot `C=16/32` (`#730`)**](./docs/benchmarks/multiseq_dflash2_730_20261211.md) · [**Adaptive Suffix `DFlash2` (`#704`)**](./docs/benchmarks/adaptive_suffix_704_20261210.md) · [**16 GB `Official NVFP4` `2.6–3.7×` (`#703`)**](./docs/benchmarks/rtx5070ti_16gb_int8_dflash2_20261210.md).
+- **Fair head-to-head notes (`2026-12-13`, `Qwen4-35B-A3B NVFP4` vs `Basalt v0.7.3 fc721dec25`)**:
+  - **Where LeanSonic leads (`RTX PRO 5000 72 GB`)**: **Cold Prefill (`100% 0-ULP`)** (`16K NVFP4` **`27,565`** default `0-ULP` [`+3.6%`] / **`29,889`** [`30,102` cold, **`+12.4%`**]; `64K NVFP4` **`26,183`** default `0-ULP` [`+3.1%` reversal] / **`28,124`** [`28,344` cold, **`+10.8%`**]; `16K INT8` **`29,089`** [`+7.1%`]; `64K INT8` **`27,683`** [`+12.0%`]), **`C=1` Solo (`#765`)** (`297.7 / 297.0 / 298.8` `INT8` & `297.6 / 297.0 / 298.1` `NVFP4`, **`+13.2%–15.4%`**), **`C=1` `DFlash2` (`#767`)** `struct` (**`1,067.8`** `NVFP4` `+6.4%` / **`1,038.4`** `INT8` `+4.0%` reversal) & `prose NVFP4` (**`372.7`** `+2.8%` reversal), **`C=16/32` Batched `DFlash2` vs `Basalt pc=0`** (`C=16` **`4,617`** `INT8` / **`4,644`** `NVFP4` [`+56.2%–69.4%`]; `C=32` **`5,764`** `INT8` / **`5,834`** `NVFP4` [**`+61.2%–73.2%`**], `100% 0-ULP`), **`0-ULP` Certified Top-K (`#816`, LM Head `2.20×`, Solo `+12.7%`)**, **Cached-Prefix Ragged Fold (`#801`, TTFT `-78%`)**, Long-Context Recall (`#704`), and **`3,057` Lean 4 theorems (`42` modules)**.
+  - **Where `Basalt v0.7.3` leads**: Short-prompt `C=1` `DFlash2` `conv` (`473.7–490.2` vs `357.8–417.4`) & `prose INT8` (`372.9` vs `358.8`), `pc=6` prefix-cached Batched `DFlash2` (`C=16` `5,455–5,618`, `C=32` `6,308–6,511`), and 16 GB `16K` Prefill (`20,149` eng / `17,088` wall) & 16 GB `DFlash2` (`750` `struct`).
+- **Reproduce & Full Receipts**: **[1-Command Repro (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**Head-to-Head vs `Basalt v0.7.3` (`PRO 5000` + `5070 Ti 16 GB`)**](./docs/benchmarks/rival_basalt_073_qwen4_20261213.md) ([Chart](./docs/benchmarks/rival_basalt_073_qwen4_20261213.svg)) · [**16 GB `#768` Overhaul**](./docs/benchmarks/rtx5070ti_16gb_comprehensive_768_20261213.md) · [**`0-ULP` Top-K `#816`**](./docs/benchmarks/cert_head_topk_816_20261213.md) · [**Ragged Fold `#801`**](./docs/benchmarks/cached_prefix_ragged_fold_801_20261213.md).
 
-### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.23.0`)
+### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v2.25.0`)
 
-Two verified modes on physical `RTX 5070 Ti 16 GB` (`100% 0-ULP`, `memcheck 0 errors`): **Max-Accuracy & Ultra-Long Context Mode (`Official NVFP4` `KLD 0.0015` — `#703` auto-profile: `Q8 lm_head` `-509 MiB` + `BevyRunaheadCache` for Solo & `DFlash2` → Solo `155.5–163.6 tok/s` `2.61×–2.75×`, `DFlash2` `struct` `184.9 tok/s` `2.11×` / `conv` `110.3` `3.05×` / `prose` `131.1` `3.74×`, `0` OOM, + In-Place NVFP4 BasinKV `5,760 B/tok` + `ExactFp32` Resting GDN default [`#570`](./docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.md) + `--engram-ssd` `O_DIRECT` freeing `20.3–38.1 GiB` RAM)** and **Zero-Spill Speed Mode (`FLIST 3.0 bpw`, `40/40 VRAM` Zero-Spill — `11,497 tok/s` `16K` Cold Prefill `5.17×` [`#719`](./docs/benchmarks/rtx5070ti_flist_prefill16k_719_20261210.md), `162.6`/`169.0 tok/s` Solo, `448.0 tok/s` `C=4`)**:
+Two verified modes on physical `RTX 5070 Ti 16 GB` (`100% 0-ULP`, `0 OOM`, `memcheck 0 errors`, `#768`): **Max-Accuracy & Ultra-Long Context (`Official NVFP4` `KLD 0.0015` — `432 MiB` async bulk stager + Prefix CUDA Graph + `59`-slot Bevy → `16K` Cold Prefill `12,025` `0-ULP` `2.80×` / `12,262` `auto`, Solo `192.5 tok/s` beating physical 16 GB `Basalt v0.7.3` `180–183` by `+5.2%–+6.9%`, `DFlash2` `222.4` `struct` / `186.6` `prose` / `171.8` `conv`, `C=4` `380.4` `2.26×`, + BasinKV `5,760 B/tok` + `--engram-ssd`)** and **Zero-Spill Speed (`FLIST 3.0 bpw`, `40/40 VRAM` Zero-Spill — `DFlash2` unlocked at `450.0 tok/s` `struct` / `247.7` `prose` / `220.4` `conv`, `C=4` `477.2 tok/s`, Solo `179.5`, `16K` Cold Prefill `11,770 tok/s`)**:
 
-![RTX 5070 Ti 16GB v2.23.0 Benchmark Infographic](./docs/benchmarks/rtx5070ti_16gb_v2230.svg)
+![RTX 5070 Ti 16GB v2.25.0 Benchmark Infographic](./docs/benchmarks/rtx5070ti_16gb_v2250.svg)
 
 | Host RAM | Engram in Host RAM | Engram on NVMe SSD (`--engram-ssd`) | Recommended Multi-Slot Parallel (`512K` / `1M`) |
 | :---: | :---: | :---: | :--- |
@@ -39,11 +39,11 @@ Two verified modes on physical `RTX 5070 Ti 16 GB` (`100% 0-ULP`, `memcheck 0 er
 | **96 GB** | `62.2 GiB` KV → `~11.1M` tok | **`82.5 GiB` KV → `~14.6M` tok** | **`1M × 10 = 10M`** (RAM) / **`1M × 14`** (SSD) |
 | **128 GB** | `94.2 GiB` KV → `~16.8M` tok | **`114.5 GiB` KV → `~20.3M` tok** | **`1M × 16 = 16M`** (RAM) / **`1M × 20`** (SSD) |
 
-| Real `RTX 5070 Ti` Speed (`FLIST 3.0 bpw`, `#719`) | **`11,497 tok/s`** (`16K` Cold Prefill, `5.17×`) | **`169.0 tok/s`** Code Decode | **`448.0 tok/s`** `C=4` Code |
+| Real `RTX 5070 Ti` Speed (`FLIST 3.0 bpw`, `#768`) | **`11,770 tok/s`** (`16K` Cold Prefill) | **`450.0 tok/s`** `DFlash2` `struct` (Zero-Spill) | **`477.2 tok/s`** `C=4` (`119.3/slot`) |
 | :--- | :---: | :---: | :---: |
-| Real `RTX 5070 Ti` Speed (`Official NVFP4`, `#703`) | **`163.6 tok/s`** Solo (`2.75×`, `0-ULP`) | **`184.9 tok/s`** `DFlash2` `struct` (`2.11×`) | **`219.5 tok/s`** `C=8` (`0` OOM) |
+| Real `RTX 5070 Ti` Speed (`Official NVFP4`, `#768`) | **`12,262 tok/s`** (`16K` `auto` / `12,025` `0-ULP`) | **`192.5 tok/s`** Solo (`+5.8%` vs Basalt) | **`380.4 tok/s`** `C=4` (`2.26×`, `0 OOM`) |
 
-*(Note: Context columns reflect `Official NVFP4` Bevy Spill + BasinKV, now accelerated `2.61×–3.74×` by `#703` (`155.5–163.6 tok/s` Solo, `110.3–184.9 tok/s` `DFlash2`, `5/5` ABBA wins, `0-ULP` — [receipt](./docs/benchmarks/rtx5070ti_16gb_int8_dflash2_20261210.md)); `FLIST 3.0 bpw` runs `40/40 VRAM` Zero-Spill with even more Host RAM free.)*
+*(Note: Context columns reflect `Official NVFP4` Bevy Spill + BasinKV + `--engram-ssd`; see full `#768` & rival 16 GB receipts in [`rtx5070ti_16gb_comprehensive_768_20261213.md`](./docs/benchmarks/rtx5070ti_16gb_comprehensive_768_20261213.md) and [`rival_basalt_073_qwen4_20261213.md`](./docs/benchmarks/rival_basalt_073_qwen4_20261213.md). `FLIST 3.0 bpw` runs `40/40 VRAM` Zero-Spill with even more Host RAM free.)*
 
 ---
 
@@ -173,15 +173,15 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 
 ## Latest Releases (Top 5)
 
-Full engineering archive (`v0.1.0` – `v2.24.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full engineering archive (`v0.1.0` – `v2.25.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
-| **`v2.24.0`** | `2026-12-11` | **`30K+` Cold Prefill & Default `0-ULP` Basalt `v0.7.3` Reversal (`#731`, `#757`) + `C=32` `5,802 tok/s` (`#730`) + 16 GB `FLIST 3.0 bpw` `11,497 tok/s` `5.17×` (`#716`/`#719`) + Serving & `v0.8.0`/`v0.9.0` Gate Sync (`#707`–`#757`)**: `PRO 5000` `16K NVFP4` `27,813` default `0-ULP` / `29,899` (`30,242` cold) `auto`, `64K` `28,148` (`28,417` cold), `C=32` `5,802` (`+72.3%` vs `pc=0`), `3,057` Lean 4 theorems (`42` modules), `memcheck 0 errors` | [EN](./docs/releases/v2.24.0_report.md) / [JA](./docs/releases/v2.24.0_report.ja.md) |
+| **`v2.25.0`** | `2026-12-13` | **`PRO 5000` Solo `298.8` (`+15.4%`) & `DFlash2` Reversal (`#765`/`#767`) + `C=32` `5,834` (`+73.2%`) + Physical 16 GB Overhaul (`#768`: Official `NVFP4` `2.80×` Prefill `12,262` & Solo `192.5` `+5.8%` vs Basalt; Zero-Spill FLIST `DFlash2` `450.0` / `C=4` `477.2`) + `0-ULP` Top-K (`#816`) & Ragged Fold (`-78%` TTFT, `#801`)**: `30` PRs (`#741`–`#816`), Certunda/BitVec/PTX barrier audit, `3,057` Lean 4 theorems (`42` modules), `memcheck 0 errors` | [EN](./docs/releases/v2.25.0_report.md) / [JA](./docs/releases/v2.25.0_report.ja.md) |
+| **`v2.24.0`** | `2026-12-11` | **`30K+` Cold Prefill & Default `0-ULP` Basalt `v0.7.3` Reversal (`#731`, `#757`) + `C=32` `5,802 tok/s` (`#730`) + 16 GB `FLIST 3.0 bpw` `11,497 tok/s` `5.17×` (`#716`/`#719`)**: `PRO 5000` `16K NVFP4` `27,813` default `0-ULP` / `29,899` (`30,242` cold) `auto`, `64K` `28,148`, `C=32` `5,802`, `v0.8.0`/`v0.9.0` Gate Sync, `memcheck 0 errors` | [EN](./docs/releases/v2.24.0_report.md) / [JA](./docs/releases/v2.24.0_report.ja.md) |
 | **`v2.23.0`** | `2026-12-10` | **16 GB `Official NVFP4` `2.61×–3.74×` (`#703`) + Long-Context Recall `+39–51%` (`#704`) + PTX Lean 4 Safety Gate (`#698`) + `AuthorityKV` (`#697`) + Zero-Copy `PromptParkPool` (`#701`)**: Physical `RTX 5070 Ti 16 GB` `Official NVFP4` Solo `155.5–163.6 tok/s`, `DFlash2` `184.9` (`struct`) / `110.3–131.1` (`conv`/`prose`, `0` OOM); `PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s` (`0-ULP`), `memcheck 0 errors` | [EN](./docs/releases/v2.23.0_report.md) / [JA](./docs/releases/v2.23.0_report.ja.md) |
 | **`v2.22.0`** | `2026-12-10` | **Sparse QSA Verify (`#693`) + GDN Persistent-State Fusion (`#694`) + DFlash2 BasinKV (`#696`)**: `C=16 4K` Sparse QSA Verify `+8.39%`, `C=1 64K` `+3.09%`, `C=1 32K` drafter BasinKV `+4.2%`, `C=32` Batched `DFlash2` `5,036 tok/s` (`0-ULP`), `memcheck 0 errors` | [EN](./docs/releases/v2.22.0_report.md) / [JA](./docs/releases/v2.22.0_report.ja.md) |
 | **`v2.21.0`** | `2026-12-08` | **`RTX PRO 5000 72 GB` × `cuda_next.py` v0.5.0 2-Track Loop (`#578`)**: Hardware `cvt.rn.f16x2.e2m1x2` NVFP4 QSA TC Prefill (`16K` `22,974 tok/s` `2.77×`, `64K` `21,460` `2.73×`, `0 B` SMEM), `16×`/`8×` CTA-coarsened GDN, `M=64` `0-ULP` proxy LM head (`C=32` `4,002 tok/s` `+6.97%`, `5/5` ABBA wins), `CALL.REL.NOINC: 0` | [EN](./docs/releases/v2.21.0_report.md) / [JA](./docs/releases/v2.21.0_report.ja.md) |
-| **`v2.20.0`** | `2026-12-08` | **2-Config `cuda_next.py` v0.3.0 Audit (`#576`)**: Fixed FLIST L0 VRAM over-estimate (`40/40 VRAM` Zero-Spill on real 16 GB `RTX 5070 Ti`: Solo `162.6`/`169.0 tok/s` `7.4×`, `16K` `2,225 tok/s`, `C=4` `439.5`, `0-ULP`) + FLIST MoE PDL (`5/5` ABBA wins) | [EN](./docs/releases/v2.20.0_report.md) / [JA](./docs/releases/v2.20.0_report.ja.md) |
 
 ---
 

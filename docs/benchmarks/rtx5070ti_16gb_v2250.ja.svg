@@ -1,0 +1,258 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1060" viewBox="0 0 1600 1060">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1324"/>
+    </linearGradient>
+    <linearGradient id="goldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fde047"/>
+    </linearGradient>
+    <linearGradient id="cyanBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="emeraldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="purpleBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="slateBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans JP", -apple-system, sans-serif; }
+      .mono { font-family: "SF Mono", "Menlo", "Monaco", monospace; }
+      .title { font-size: 25px; font-weight: 800; fill: #f8fafc; letter-spacing: -0.3px; }
+      .sub { font-size: 13px; fill: #94a3b8; }
+      .badge { font-size: 12px; font-weight: 800; fill: #0b1020; }
+      .secTitle { font-size: 16.5px; font-weight: 800; fill: #f1f5f9; }
+      .secSub { font-size: 12px; fill: #94a3b8; }
+      .kpiLabel { font-size: 12px; font-weight: 700; fill: #94a3b8; }
+      .kpiVal { font-size: 26px; font-weight: 800; fill: #f8fafc; }
+      .kpiSub { font-size: 11.5px; fill: #cbd5e1; }
+      .rowLabel { font-size: 13px; font-weight: 700; fill: #e2e8f0; }
+      .rowSub { font-size: 11px; fill: #94a3b8; }
+      .valText { font-size: 12.5px; font-weight: 800; fill: #f8fafc; }
+      .small { font-size: 11.5px; fill: #cbd5e1; }
+      .tiny { font-size: 10.5px; fill: #94a3b8; }
+      .tierTitle { font-size: 17px; font-weight: 800; fill: #f8fafc; }
+      .tierBig { font-size: 21px; font-weight: 800; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="1060" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <rect x="28" y="22" width="1544" height="82" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.5"/>
+  <rect x="44" y="34" width="298" height="24" rx="12" fill="url(#goldBar)"/>
+  <text x="193" y="50" text-anchor="middle" class="sans badge">RTX 5070 Ti 16GB 実機計測 • v2.25.0</text>
+  <text x="358" y="52" class="sans title">16GB Blackwell 全面高速化（#768）— 公式 NVFP4 2.80× ＆ FLIST Zero-Spill DFlash 2 解禁</text>
+  <text x="46" y="84" class="sans sub">実機 NVIDIA GeForce RTX 5070 Ti 16GB (sm_120a, 70 SMs, 300 W) • Qwen4-35B-A3B • N=5 往復 ABBA 全 5/5 勝 • 100% 0-ULP • OOM 0 • memcheck 0 errors</text>
+
+  <!-- 4 Top KPI Cards -->
+  <rect x="28" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#10b981" stroke-width="1.4"/>
+  <text x="46" y="142" class="sans kpiLabel">公式 NVFP4 16K Cold Prefill (#768)</text>
+  <text x="46" y="178" class="sans kpiVal" fill="#34d399">12,025 <tspan font-size="13" fill="#cbd5e1">0-ULP</tspan> <tspan font-size="16" fill="#fde047">2.80×</tspan></text>
+  <text x="46" y="205" class="sans kpiSub">4,293→12,025 (auto 12,262) • バルク DMA で PCIe -66.7%</text>
+
+  <rect x="418" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="436" y="142" class="sans kpiLabel">公式 NVFP4 Solo ＆ DFlash 2 (#768)</text>
+  <text x="436" y="178" class="sans kpiVal" fill="#fde047">192.5 <tspan font-size="13" fill="#cbd5e1">Solo</tspan> / 222.4 <tspan font-size="13" fill="#cbd5e1">DF2</tspan></text>
+  <text x="436" y="205" class="sans kpiSub">Solo は Basalt v0.7.3 (182) を +5.2%〜6.9% 上回る ★</text>
+
+  <rect x="808" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="826" y="142" class="sans kpiLabel">FLIST 3.0 bpw Zero-Spill DFlash 2 解禁</text>
+  <text x="826" y="178" class="sans kpiVal" fill="#38bdf8">450.0 <tspan font-size="13" fill="#cbd5e1">DF2</tspan> / 477.2 <tspan font-size="13" fill="#cbd5e1">C=4</tspan></text>
+  <text x="826" y="205" class="sans kpiSub">40/40 VRAM Zero-Spill • Solo 179.5 • 16K 11,770 • OOM 0</text>
+
+  <rect x="1198" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="1216" y="142" class="sans kpiLabel">BasinKV + --engram-ssd 並列上限</text>
+  <text x="1216" y="178" class="sans kpiVal" fill="#c084fc">2M 〜 20M <tspan font-size="14" fill="#cbd5e1">トークン</tspan></text>
+  <text x="1216" y="205" class="sans kpiSub">RAM -20.3〜38.1 GiB 解放 • 公式 C=4 380.4 (2.26×)</text>
+
+  <!-- LEFT PANEL: Official NVFP4 #768 Breakthrough -->
+  <rect x="28" y="240" width="764" height="476" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="270" class="sans secTitle">1. 公式 NVFP4 16GB 全面高速化（#768, N=5 ABBA 全勝）</text>
+  <text x="48" y="290" class="sans secSub">432 MiB 非同期バルク Stager + Prefix CUDA Graph + FR-Spec 65K 自動解放 • KLD 0.0015 • 100% 0-ULP</text>
+
+  <rect x="590" y="258" width="14" height="10" rx="2" fill="url(#slateBar)"/>
+  <text x="610" y="267" class="sans tiny">v2.24.0</text>
+  <rect x="674" y="258" width="14" height="10" rx="2" fill="url(#emeraldBar)"/>
+  <text x="694" y="267" class="sans tiny">v2.25.0 (#768)</text>
+
+  <!-- Bar 1: 16K Cold Prefill -->
+  <text x="48" y="324" class="sans rowLabel">16K Cold Prefill</text>
+  <text x="48" y="340" class="sans rowSub">0-ULP 既定 / auto</text>
+  <rect x="220" y="310" width="552" height="15" rx="4" fill="#1e293b"/>
+  <rect x="220" y="310" width="186" height="15" rx="4" fill="url(#slateBar)"/>
+  <text x="414" y="322" class="sans tiny" fill="#cbd5e1">4,293.0 tok/s (v2.24.0)</text>
+  <rect x="220" y="329" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="329" width="530" height="21" rx="5" fill="url(#emeraldBar)"/>
+  <text x="232" y="344" class="sans valText" fill="#06281e">12,025.4 (0-ULP, 2.80×) • auto: 12,261.9 (5/5 勝)</text>
+
+  <!-- Bar 2: Solo prose -->
+  <text x="48" y="378" class="sans rowLabel">Solo Decode (prose)</text>
+  <text x="48" y="394" class="sans rowSub">Bevy 59 スロット ★</text>
+  <rect x="220" y="364" width="552" height="15" rx="4" fill="#1e293b"/>
+  <rect x="220" y="364" width="380" height="15" rx="4" fill="url(#slateBar)"/>
+  <text x="608" y="376" class="sans tiny" fill="#cbd5e1">161.7 (v2.24) / Basalt 182</text>
+  <rect x="220" y="383" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="383" width="460" height="21" rx="5" fill="url(#emeraldBar)"/>
+  <text x="232" y="398" class="sans valText" fill="#06281e">192.5 tok/s (+19.0%, Basalt 比 +5.8% 勝利 ★)</text>
+
+  <!-- Bar 3: DFlash2 struct -->
+  <text x="48" y="432" class="sans rowLabel">DFlash 2 (struct)</text>
+  <text x="48" y="448" class="sans rowSub">受理率 82.8% • OOM 0</text>
+  <rect x="220" y="418" width="552" height="15" rx="4" fill="#1e293b"/>
+  <rect x="220" y="418" width="320" height="15" rx="4" fill="url(#slateBar)"/>
+  <text x="548" y="430" class="sans tiny" fill="#cbd5e1">151.1 tok/s (v2.24.0)</text>
+  <rect x="220" y="437" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="437" width="470" height="21" rx="5" fill="url(#goldBar)"/>
+  <text x="232" y="452" class="sans valText" fill="#0b1020">222.4 tok/s • 1.47× (+47.2%, 5/5, 0-ULP)</text>
+
+  <!-- Bar 4: DFlash2 prose / conv -->
+  <text x="48" y="486" class="sans rowLabel">DFlash 2 (prose / conv)</text>
+  <text x="48" y="502" class="sans rowSub">Bevy 32〜36 スロット</text>
+  <rect x="220" y="472" width="552" height="15" rx="4" fill="#1e293b"/>
+  <rect x="220" y="472" width="220" height="15" rx="4" fill="url(#slateBar)"/>
+  <text x="448" y="484" class="sans tiny" fill="#cbd5e1">102.9 prose / 151.4 conv (v2.24)</text>
+  <rect x="220" y="491" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="491" width="400" height="21" rx="5" fill="url(#goldBar)"/>
+  <text x="232" y="506" class="sans valText" fill="#0b1020">186.6 prose (+81.3%) / 171.8 conv (+13.5%)</text>
+
+  <!-- Bar 5: C=4 MultiSeq -->
+  <text x="48" y="540" class="sans rowLabel">並列 C=4 MultiSeq</text>
+  <text x="48" y="556" class="sans rowSub">H2D 転送 -79.8% 削減</text>
+  <rect x="220" y="526" width="552" height="15" rx="4" fill="#1e293b"/>
+  <rect x="220" y="526" width="210" height="15" rx="4" fill="url(#slateBar)"/>
+  <text x="438" y="538" class="sans tiny" fill="#cbd5e1">168.2 tok/s (v2.24.0)</text>
+  <rect x="220" y="545" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="545" width="474" height="21" rx="5" fill="url(#purpleBar)"/>
+  <text x="232" y="560" class="sans valText" fill="#ffffff">380.4 tok/s (95.1/slot) • 2.26× (+126.2%, 0-ULP)</text>
+
+  <!-- Bar 6: 16K -> Decode -->
+  <text x="48" y="594" class="sans rowLabel">16K → Decode (64 tok)</text>
+  <text x="48" y="610" class="sans rowSub">空き VRAM 210 MiB</text>
+  <rect x="220" y="580" width="552" height="15" rx="4" fill="#1e293b"/>
+  <rect x="220" y="580" width="330" height="15" rx="4" fill="url(#slateBar)"/>
+  <text x="558" y="592" class="sans tiny" fill="#cbd5e1">128.1 tok/s (v2.24.0)</text>
+  <rect x="220" y="599" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="599" width="376" height="21" rx="5" fill="url(#cyanBar)"/>
+  <text x="232" y="614" class="sans valText" fill="#082032">145.2 tok/s (+13.3%, 5/5, OOM ゼロ)</text>
+
+  <!-- Callout inside Left Panel -->
+  <rect x="46" y="636" width="728" height="62" rx="10" fill="#17233d" stroke="#10b981" stroke-width="1"/>
+  <text x="62" y="658" class="sans rowLabel" fill="#34d399">#768 のブレイクスルー: 非同期 432 MiB Stager ＋ Prefix CUDA Graph ＋ スクラッチ即時解放</text>
+  <text x="62" y="681" class="sans small">16K Prefill を b=2048(9波)→5504(3波) へ拡大（PCIe -66.7%: 54.4→18.1 GiB）、Decode 時は Bevy を 59 枠へ拡張。</text>
+
+  <!-- RIGHT PANEL: FLIST 3.0 bpw Zero-Spill & DFlash 2 Unlock -->
+  <rect x="808" y="240" width="764" height="476" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="828" y="270" class="sans secTitle">2. FLIST 3.0 bpw（40/40 VRAM Zero-Spill）— DFlash 2 遂に解禁！</text>
+  <text x="828" y="290" class="sans secSub">Prefill スクラッチ最適化 (405→48 MiB) により 16GB 全層常駐＋DFlash 2 が OOM ゼロで動作 • 100% 0-ULP</text>
+
+  <!-- Bar 1: FLIST DFlash2 struct -->
+  <text x="828" y="330" class="sans rowLabel">FLIST DFlash 2 (struct)</text>
+  <text x="828" y="346" class="sans rowSub">40/40 VRAM • 旧 OOM → 解禁</text>
+  <rect x="1044" y="320" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="320" width="474" height="24" rx="6" fill="url(#goldBar)"/>
+  <text x="1281" y="337" text-anchor="middle" class="sans valText" fill="#0b1020">450.0 tok/s (cold 411.5) • Solo 比 2.51× • OOM 0 ★</text>
+
+  <!-- Bar 2: FLIST DFlash2 prose / conv -->
+  <text x="828" y="382" class="sans rowLabel">FLIST DFlash 2 (prose/conv)</text>
+  <text x="828" y="398" class="sans rowSub">16K→DF2: 188.5 tok/s</text>
+  <rect x="1044" y="372" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="372" width="330" height="24" rx="6" fill="url(#cyanBar)"/>
+  <text x="1056" y="389" class="sans valText" fill="#082032">247.7 prose / 220.4 conv (0-ULP, OOM 0)</text>
+
+  <!-- Bar 3: FLIST C=4 -->
+  <text x="828" y="434" class="sans rowLabel">FLIST 並列 C=4</text>
+  <text x="828" y="450" class="sans rowSub">119.3 tok/s / slot • 0-ULP</text>
+  <rect x="1044" y="424" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="424" width="500" height="24" rx="6" fill="url(#purpleBar)"/>
+  <text x="1294" y="441" text-anchor="middle" class="sans valText" fill="#ffffff">477.2 tok/s 合計（119.3 tok/s/slot, 5/5 勝）</text>
+
+  <!-- Bar 4: FLIST Solo & 16K Prefill -->
+  <text x="828" y="486" class="sans rowLabel">FLIST Solo / 16K Prefill</text>
+  <text x="828" y="502" class="sans rowSub">4-lane 協調 DP4A (#768)</text>
+  <rect x="1044" y="476" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="476" width="460" height="24" rx="6" fill="url(#emeraldBar)"/>
+  <text x="1056" y="493" class="sans valText" fill="#06281e">Solo 179.5 (+9.7%) • 16K Dec 164.6 • 16K PF 11,770</text>
+
+  <!-- Mode Comparison Box -->
+  <rect x="826" y="524" width="728" height="174" rx="10" fill="#142038" stroke="#38bdf8" stroke-width="1.1"/>
+  <text x="844" y="548" class="sans rowLabel" fill="#38bdf8">★ 16GB での使い分けガイド（v2.25.0 — 両モード 100% 0-ULP ＆ memcheck 0 errors）</text>
+  <line x1="842" y1="560" x2="1538" y2="560" stroke="#253553" stroke-width="1"/>
+  <text x="844" y="582" class="sans rowLabel" fill="#34d399">1. 公式 NVFP4 + 432 MiB Stager + Bevy（最高精度 ＆ Solo 最速）</text>
+  <text x="844" y="602" class="sans small">• BF16 級 <tspan font-weight="800" fill="#fde047">KLD 0.0015</tspan> • Solo <tspan font-weight="800" fill="#34d399">192.5</tspan>（Basalt 比 +5.8%）• 16K PF <tspan font-weight="800" fill="#38bdf8">12,262</tspan> • C=4 <tspan font-weight="800" fill="#c084fc">380.4</tspan></text>
+  <text x="844" y="622" class="sans tiny">• 精度重視の汎用対話・長文解析・最大 2M〜20M 超長文脈マルチスロット運用に最適。</text>
+  <text x="844" y="648" class="sans rowLabel" fill="#fde047">2. FLIST 3.0 bpw（40/40 VRAM Zero-Spill — 16GB DFlash 2 ＆ C=4 並列最速）</text>
+  <text x="844" y="668" class="sans small">• Zero-Spill DFlash 2 <tspan font-weight="800" fill="#fde047">450.0</tspan> (struct) / <tspan font-weight="800" fill="#38bdf8">247.7</tspan> (prose) • C=4 <tspan font-weight="800" fill="#c084fc">477.2 tok/s</tspan> • 16K PF <tspan font-weight="800" fill="#34d399">11,770</tspan></text>
+  <text x="844" y="688" class="sans tiny">• PCIe 転送完全ゼロで 16GB ローカル高速コーディング・C=4 並列開発に最適。</text>
+
+  <!-- BOTTOM FULL-WIDTH PANEL: Host RAM Tier Matrix -->
+  <rect x="28" y="732" width="1544" height="296" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="762" class="sans secTitle">3. 主メモリ 32 / 64 / 96 / 128 GB 別 — 並列コンテキスト上限マトリクス（RTX 5070 Ti 16GB）</text>
+  <text x="48" y="782" class="sans secSub">Engram NVMe SSD O_DIRECT（#800 検証並列化済）で RAM 20.3〜38.1 GiB 解放 • --kv nvfp4 時の待機 GDN は ExactFp32 既定（0-ULP 復元）</text>
+
+  <!-- 32 GB -->
+  <rect x="46" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#f59e0b" stroke-width="1.4"/>
+  <rect x="46" y="798" width="364" height="36" rx="12" fill="#2a2215"/>
+  <text x="64" y="822" class="sans tierTitle" fill="#fde047">主メモリ 32 GB</text>
+  <text x="394" y="821" text-anchor="end" class="sans small" fill="#fde047">SSD 必須ゾーン</text>
+  <text x="64" y="856" class="sans tiny" fill="#fca5a5">RAM 常駐: ✕ OOM / Swap（基礎 33.2 &gt; 32 GB）</text>
+  <text x="64" y="886" class="sans tierBig" fill="#34d399">最大 ~3.2M tok <tspan font-size="12" fill="#cbd5e1">(KV 18.5G)</tspan></text>
+  <rect x="64" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="78" y="920" class="sans rowLabel" fill="#38bdf8">推奨並列構成（スワップゼロ）</text>
+  <text x="78" y="940" class="sans valText" fill="#fde047">512K × 4 = 合計 2M（KV 11.25 GiB）</text>
+  <text x="64" y="974" class="sans small">• 単一 1M コンテキスト（5.63 GiB）も余裕収容</text>
+  <text x="64" y="994" class="sans tiny" fill="#fde047">• --engram-ssd --engram-ssd-cache-mib 256 推奨</text>
+
+  <!-- 64 GB -->
+  <rect x="426" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#10b981" stroke-width="1.4"/>
+  <rect x="426" y="798" width="364" height="36" rx="12" fill="#0f2922"/>
+  <text x="444" y="822" class="sans tierTitle" fill="#34d399">主メモリ 64 GB</text>
+  <text x="774" y="821" text-anchor="end" class="sans small" fill="#34d399">コスパ最強 ★</text>
+  <text x="444" y="856" class="sans tiny" fill="#7dd3fc">RAM 常駐: ○ 最大 ~5.4M tok（KV 30.2 GiB）</text>
+  <text x="444" y="886" class="sans tierBig" fill="#34d399">最大 ~9.0M tok <tspan font-size="12" fill="#cbd5e1">(KV 50.5G)</tspan></text>
+  <rect x="444" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="458" y="920" class="sans rowLabel" fill="#38bdf8">推奨並列構成（大規模エージェント）</text>
+  <text x="458" y="940" class="sans valText" fill="#34d399">1M × 8 または 512K × 16 = 合計 8M</text>
+  <text x="444" y="974" class="sans small">• SSD 配置で KV 容量 +67% 増（30.2→50.5 GiB）</text>
+  <text x="444" y="994" class="sans tiny" fill="#34d399">• 実機 C=4 380.4 / C=8 219.5 tok/s（OOM 0）</text>
+
+  <!-- 96 GB -->
+  <rect x="806" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#38bdf8" stroke-width="1.4"/>
+  <rect x="806" y="798" width="364" height="36" rx="12" fill="#0f2338"/>
+  <text x="824" y="822" class="sans tierTitle" fill="#38bdf8">主メモリ 96 GB</text>
+  <text x="1154" y="821" text-anchor="end" class="sans small" fill="#38bdf8">RAM / SSD 両立</text>
+  <text x="824" y="856" class="sans tiny" fill="#7dd3fc">RAM 常駐: ○ 最大 ~11.1M tok（KV 62.2 GiB）</text>
+  <text x="824" y="886" class="sans tierBig" fill="#38bdf8">最大 ~14.6M tok <tspan font-size="12" fill="#cbd5e1">(KV 82.5G)</tspan></text>
+  <rect x="824" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="838" y="920" class="sans rowLabel" fill="#38bdf8">推奨並列構成</text>
+  <text x="838" y="940" class="sans valText" fill="#38bdf8">1M × 10 (RAM) / 1M × 14 (SSD)</text>
+  <text x="824" y="974" class="sans small">• SSD なしで 10M トークンを純 RAM 収容</text>
+  <text x="824" y="994" class="sans tiny" fill="#38bdf8">• VRAM Hot Basin はわずか 11.25 MiB/slot</text>
+
+  <!-- 128 GB -->
+  <rect x="1186" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#a855f7" stroke-width="1.4"/>
+  <rect x="1186" y="798" width="364" height="36" rx="12" fill="#23143d"/>
+  <text x="1204" y="822" class="sans tierTitle" fill="#c084fc">主メモリ 128 GB</text>
+  <text x="1534" y="821" text-anchor="end" class="sans small" fill="#c084fc">最大収容ゾーン</text>
+  <text x="1204" y="856" class="sans tiny" fill="#d8b4fe">RAM 常駐: ○ 最大 ~16.8M tok（KV 94.2 GiB）</text>
+  <text x="1204" y="886" class="sans tierBig" fill="#c084fc">最大 ~20.3M tok <tspan font-size="12" fill="#cbd5e1">(KV 114.5G)</tspan></text>
+  <rect x="1204" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="1218" y="920" class="sans rowLabel" fill="#c084fc">推奨並列構成</text>
+  <text x="1218" y="940" class="sans valText" fill="#c084fc">1M × 16 (RAM) / 1M × 20 (SSD)</text>
+  <text x="1204" y="974" class="sans small">• 単一 16GB GPU で 20M 超の並列コンテキスト収容</text>
+  <text x="1204" y="994" class="sans tiny" fill="#c084fc">• #812 Park バッファ再利用で交互退避ゼロ再確保</text>
+
+  <!-- Footer -->
+  <text x="28" y="1048" class="sans tiny">LeanSonic v2.25.0 (2026-12-13) • レシート: docs/benchmarks/{rtx5070ti_16gb_comprehensive_768_20261213,rival_basalt_073_qwen4_20261213}.md • MIT License</text>
+  <text x="1572" y="1048" text-anchor="end" class="sans tiny">実機計測: NVIDIA GeForce RTX 5070 Ti 16GB (Driver 595.99.02, sm_120a)</text>
+</svg>
