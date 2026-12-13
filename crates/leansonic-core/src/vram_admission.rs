@@ -14,6 +14,7 @@
 use crate::generated_sku_portability::MemoryTopology;
 use crate::generated_spec::{
     VRAM_ADMISSION_DEFAULT_RESERVE_MIB, VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB,
+    VRAM_ADMISSION_VMM_GRANULE_BYTES,
 };
 
 /// Canonical minimum VRAM reserve in bytes for Qwen3.8 FLIST scratch (`2560 MiB`, Lean-verified).
@@ -401,6 +402,36 @@ impl VramBudgetLedger {
     pub fn release(&mut self, bytes: usize) {
         self.committed_bytes = self.committed_bytes.saturating_sub(bytes);
     }
+
+    /// Reconcile a set of VMM physical granule `(handle, size_bytes)` mappings across slots
+    /// (`#808`), deduplicating shared `CUmemGenericAllocationHandle`s so each physical granule
+    /// is counted ONCE in `(unique_physical_bytes, logical_mapped_bytes)` and verifying the
+    /// deduplicated total does not exceed `budget_bytes`.
+    pub fn audit_vmm_physical_handles(
+        &self,
+        handles_and_sizes: &[(u64, usize)],
+    ) -> Result<(usize, usize), String> {
+        let mut seen = std::collections::HashMap::<u64, usize>::new();
+        let mut logical_bytes = 0usize;
+        for &(h, sz) in handles_and_sizes {
+            if sz == 0 || !sz.is_multiple_of(VRAM_ADMISSION_VMM_GRANULE_BYTES) {
+                return Err(format!(
+                    "VramBudgetLedger VMM handle {h:#x} has unaligned granule size {sz} (expected multiple of {} B)",
+                    VRAM_ADMISSION_VMM_GRANULE_BYTES
+                ));
+            }
+            logical_bytes = logical_bytes.saturating_add(sz);
+            seen.entry(h).or_insert(sz);
+        }
+        let unique_bytes: usize = seen.values().copied().sum();
+        if self.committed_bytes.saturating_add(unique_bytes) > self.budget_bytes {
+            return Err(format!(
+                "VramBudgetLedger VMM audit exceeded budget: committed {} + unique_vmm {} > budget {}",
+                self.committed_bytes, unique_bytes, self.budget_bytes
+            ));
+        }
+        Ok((unique_bytes, logical_bytes))
+    }
 }
 
 #[cfg(test)]
@@ -594,6 +625,22 @@ mod tests {
         ledger.release(2 * GIB);
         ledger.try_reserve("dense_kv_chunk", 5 * GIB).unwrap();
         assert_eq!(ledger.remaining_bytes(), GIB);
+    }
+
+    #[test]
+    fn vram_budget_ledger_deduplicates_shared_vmm_handles_808() {
+        let mut ledger = VramBudgetLedger::new(400 * MIB);
+        ledger.try_reserve("weights", 200 * MIB).unwrap();
+        let mut handles = Vec::new();
+        for slot in 0u64..4 {
+            for g in 0u64..80 {
+                handles.push((1000 + g, 2 * MIB));
+            }
+            handles.push((5000 + slot, 2 * MIB));
+        }
+        let (unique, logical) = ledger.audit_vmm_physical_handles(&handles).unwrap();
+        assert_eq!(unique, 168 * MIB);
+        assert_eq!(logical, 648 * MIB);
     }
 
     #[test]

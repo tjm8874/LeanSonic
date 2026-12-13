@@ -1291,6 +1291,10 @@ impl Qwen4GpuEngine {
             tokens_concat.extend_from_slice(toks);
             self.observe_tok_slice(toks);
         }
+        // Issue #808: Ensure VMM CoW QSA KV pages for `[pos0, pos0 + len)` are backed RW per slot.
+        for &(slot, len, pos0) in &segs {
+            self.ensure_slot_kv_rw(slot, pos0, pos0 + len)?;
+        }
         let plan = build_ragged_prefill_plan(&segs)?;
 
         // 1. Gather per-slot PLE embeddings + concatenated token IDs into `pf_scratch` pinned buffers.

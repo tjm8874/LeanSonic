@@ -98,6 +98,7 @@ def emitRustSpec : String :=
     , ""
     , "pub const VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB: usize = " ++ toString flistQ38VramReserveMiB ++ ";"
     , "pub const VRAM_ADMISSION_DEFAULT_RESERVE_MIB: usize = " ++ toString defaultVramReserveMiB ++ ";"
+    , "pub const VRAM_ADMISSION_VMM_GRANULE_BYTES: usize = " ++ toString vmmCowGranuleBytes ++ ";"
     , ""
     , "/// Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, Issue `#497`)."
     , "pub const CUDA_MAX_GRID_YZ: u32 = " ++ toString cudaMaxGridYZ ++ ";"

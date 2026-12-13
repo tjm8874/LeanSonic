@@ -234,6 +234,10 @@ impl Qwen4GpuEngine {
         self.ensure_ms_verify_snap()?;
         // Order next verify's H2D & graph launch after any previous window's async GDN/PLE commit.
         self.wait_pending_gdn_commit()?;
+        for &sl in slots {
+            let sp = self.slot_pos(sl);
+            self.ensure_slot_kv_rw(sl, sp, sp + m_per)?;
+        }
         let b_i32 = b as i32;
         let m_i32 = m_per as i32;
 

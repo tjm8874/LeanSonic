@@ -494,6 +494,7 @@ impl Qwen4GpuEngine {
         }
         self.ctx.bind_current()?;
         self.wait_pending_gdn_commit()?;
+        self.ensure_active_slot_kv_rw(base_pos, base_pos + b)?;
         if self.pf_scratch.is_none() {
             self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
                 &self.ctx,

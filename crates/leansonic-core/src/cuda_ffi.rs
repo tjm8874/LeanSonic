@@ -24,6 +24,8 @@ pub type CUstream = *mut c_void;
 pub type CUevent = *mut c_void;
 pub type CUgraph = *mut c_void;
 pub type CUgraphExec = *mut c_void;
+/// CUDA Virtual Memory Management (VMM) physical allocation handle (`#808`).
+pub type CUmemGenericAllocationHandle = u64;
 
 pub const CUDA_SUCCESS: CUresult = 0;
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
@@ -40,6 +42,47 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
 pub const CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR: c_int = 82;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
+/// CUDA Driver API `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED` (`102`, `#808`).
+pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
+pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
+pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
+pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
+pub const CU_MEM_ACCESS_FLAGS_PROT_NONE: c_int = 0;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READ: c_int = 1;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CUmemLocation {
+    pub loc_type: c_int,
+    pub id: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CUmemAllocFlags {
+    pub compression_type: u8,
+    pub gpu_direct_rdma_capable: u8,
+    pub usage: u16,
+    pub reserved: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CUmemAllocationProp {
+    pub alloc_type: c_int,
+    pub requested_handle_types: c_int,
+    pub location: CUmemLocation,
+    pub win32_handle_meta_data: *mut c_void,
+    pub alloc_flags: CUmemAllocFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CUmemAccessDesc {
+    pub location: CUmemLocation,
+    pub flags: c_int,
+}
 /// CUDA Driver API `CUlimit::CU_LIMIT_STACK_SIZE` (`0x00`, per-thread ABI call stack size).
 pub const CU_LIMIT_STACK_SIZE: c_int = 0x00;
 /// Default per-thread CUDA ABI stack limit (`256 B`, safe because all LeanSonic kernels enforce
@@ -279,6 +322,33 @@ pub struct CudaApi {
     pub cuGraphDestroy: unsafe extern "C" fn(CUgraph) -> CUresult,
     pub cuCtxSetLimit: Option<unsafe extern "C" fn(c_int, usize) -> CUresult>,
     pub cuCtxGetLimit: Option<unsafe extern "C" fn(*mut usize, c_int) -> CUresult>,
+    // CUDA VMM API (`#808`, optional for CPU/macOS builds; present on Blackwell CUDA 13.x).
+    pub cuMemGetAllocationGranularity:
+        Option<unsafe extern "C" fn(*mut usize, *const CUmemAllocationProp, c_int) -> CUresult>,
+    pub cuMemAddressReserve:
+        Option<unsafe extern "C" fn(*mut CUdeviceptr, usize, usize, CUdeviceptr, u64) -> CUresult>,
+    pub cuMemAddressFree: Option<unsafe extern "C" fn(CUdeviceptr, usize) -> CUresult>,
+    pub cuMemCreate: Option<
+        unsafe extern "C" fn(
+            *mut CUmemGenericAllocationHandle,
+            usize,
+            *const CUmemAllocationProp,
+            u64,
+        ) -> CUresult,
+    >,
+    pub cuMemRelease: Option<unsafe extern "C" fn(CUmemGenericAllocationHandle) -> CUresult>,
+    pub cuMemMap: Option<
+        unsafe extern "C" fn(
+            CUdeviceptr,
+            usize,
+            usize,
+            CUmemGenericAllocationHandle,
+            u64,
+        ) -> CUresult,
+    >,
+    pub cuMemUnmap: Option<unsafe extern "C" fn(CUdeviceptr, usize) -> CUresult>,
+    pub cuMemSetAccess:
+        Option<unsafe extern "C" fn(CUdeviceptr, usize, *const CUmemAccessDesc, usize) -> CUresult>,
 }
 
 unsafe impl Send for CudaApi {}
@@ -362,6 +432,14 @@ impl CudaContextHandle {
                 cuGraphDestroy: load_sym(lib, "cuGraphDestroy")?,
                 cuCtxSetLimit: load_sym(lib, "cuCtxSetLimit").ok(),
                 cuCtxGetLimit: load_sym(lib, "cuCtxGetLimit").ok(),
+                cuMemGetAllocationGranularity: load_sym(lib, "cuMemGetAllocationGranularity").ok(),
+                cuMemAddressReserve: load_sym(lib, "cuMemAddressReserve").ok(),
+                cuMemAddressFree: load_sym(lib, "cuMemAddressFree").ok(),
+                cuMemCreate: load_sym(lib, "cuMemCreate").ok(),
+                cuMemRelease: load_sym(lib, "cuMemRelease").ok(),
+                cuMemMap: load_sym(lib, "cuMemMap").ok(),
+                cuMemUnmap: load_sym(lib, "cuMemUnmap").ok(),
+                cuMemSetAccess: load_sym(lib, "cuMemSetAccess").ok(),
             })
         };
 
@@ -537,6 +615,626 @@ impl CudaContextHandle {
             )
         }
     }
+
+    /// Returns the minimum CUDA VMM physical allocation granule size in bytes (typically `2 MiB`
+    /// on Blackwell / CUDA 13.x), or `None` when VMM is unsupported on this device/driver (`#808`).
+    pub fn vmm_granule_bytes(&self) -> Option<usize> {
+        let attr_fn = self.api.cuDeviceGetAttribute?;
+        let gran_fn = self.api.cuMemGetAllocationGranularity?;
+        self.api.cuMemAddressReserve?;
+        self.api.cuMemAddressFree?;
+        self.api.cuMemCreate?;
+        self.api.cuMemRelease?;
+        self.api.cuMemMap?;
+        self.api.cuMemUnmap?;
+        self.api.cuMemSetAccess?;
+        let mut supported: c_int = 0;
+        let rc = unsafe {
+            attr_fn(
+                &mut supported,
+                CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+                self.device,
+            )
+        };
+        if rc != CUDA_SUCCESS || supported == 0 {
+            return None;
+        }
+        let prop = self.vmm_alloc_prop();
+        let mut gran: usize = 0;
+        let grc = unsafe { gran_fn(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) };
+        if grc == CUDA_SUCCESS && gran > 0 && gran.is_power_of_two() {
+            Some(gran)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn vmm_alloc_prop(&self) -> CUmemAllocationProp {
+        CUmemAllocationProp {
+            alloc_type: CU_MEM_ALLOCATION_TYPE_PINNED,
+            requested_handle_types: 0,
+            location: CUmemLocation {
+                loc_type: CU_MEM_LOCATION_TYPE_DEVICE,
+                id: self.device,
+            },
+            win32_handle_meta_data: core::ptr::null_mut(),
+            alloc_flags: CUmemAllocFlags {
+                compression_type: 0,
+                gpu_direct_rdma_capable: 0,
+                usage: 0,
+                reserved: [0; 4],
+            },
+        }
+    }
+}
+
+/// Reference-counted CUDA VMM physical allocation granule (`#808`).
+/// Releases the underlying `CUmemGenericAllocationHandle` via `cuMemRelease` when the final
+/// `Arc<VmmGranule>` across all sharing slots is dropped.
+pub struct VmmGranule {
+    ctx: Arc<CudaContextHandle>,
+    handle: CUmemGenericAllocationHandle,
+    size: usize,
+}
+
+impl VmmGranule {
+    pub fn alloc(ctx: &Arc<CudaContextHandle>, size: usize) -> Result<Arc<Self>, String> {
+        let create_fn = ctx
+            .api
+            .cuMemCreate
+            .ok_or_else(|| "CUDA VMM cuMemCreate unavailable".to_string())?;
+        let prop = ctx.vmm_alloc_prop();
+        let mut handle: CUmemGenericAllocationHandle = 0;
+        unsafe {
+            check_cu(create_fn(&mut handle, size, &prop, 0), "cuMemCreate")?;
+        }
+        Ok(Arc::new(Self {
+            ctx: Arc::clone(ctx),
+            handle,
+            size,
+        }))
+    }
+
+    #[inline]
+    pub fn handle(&self) -> CUmemGenericAllocationHandle {
+        self.handle
+    }
+
+    #[inline]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
+impl Drop for VmmGranule {
+    fn drop(&mut self) {
+        if let Some(rel_fn) = self.ctx.api.cuMemRelease {
+            unsafe {
+                let _ = rel_fn(self.handle);
+            }
+        }
+    }
+}
+
+struct VmmMappedGranule {
+    granule: Arc<VmmGranule>,
+    read_only: bool,
+}
+
+/// Virtual-address-stable CUDA VMM Copy-on-Write buffer (`#808`).
+///
+/// Reserves a fixed contiguous device virtual address range `[ptr, ptr + reserved_bytes)` once via
+/// `cuMemAddressReserve` and lazily backs individual `granule_size` (`2 MiB`) slots with
+/// reference-counted [`VmmGranule`] physical handles. Leading immutable prefix granules are
+/// multi-mapped `PROT_READ` across concurrent slots with `0 B` physical VRAM duplication.
+pub struct VmmBuffer {
+    ctx: Arc<CudaContextHandle>,
+    pub ptr: CUdeviceptr,
+    pub byte_len: usize,
+    pub reserved_bytes: usize,
+    pub granule_size: usize,
+    slots: Vec<Option<VmmMappedGranule>>,
+}
+
+impl VmmBuffer {
+    /// Reserves a contiguous VMM virtual address range for `byte_len` bytes with `0 B` initial
+    /// physical VRAM committed (`demand-backed` granules).
+    pub fn reserve(ctx: &Arc<CudaContextHandle>, byte_len: usize) -> Result<Self, String> {
+        let granule_size = ctx
+            .vmm_granule_bytes()
+            .ok_or_else(|| "CUDA VMM unsupported on active device".to_string())?;
+        let reserve_fn = ctx
+            .api
+            .cuMemAddressReserve
+            .ok_or_else(|| "cuMemAddressReserve unavailable".to_string())?;
+        let n_granules = byte_len.max(1).div_ceil(granule_size);
+        let reserved_bytes = n_granules
+            .checked_mul(granule_size)
+            .ok_or_else(|| "VmmBuffer reserved_bytes overflow".to_string())?;
+        let mut ptr: CUdeviceptr = 0;
+        unsafe {
+            check_cu(
+                reserve_fn(&mut ptr, reserved_bytes, granule_size, 0, 0),
+                "cuMemAddressReserve",
+            )?;
+        }
+        let mut slots = Vec::with_capacity(n_granules);
+        slots.resize_with(n_granules, || None);
+        Ok(Self {
+            ctx: Arc::clone(ctx),
+            ptr,
+            byte_len,
+            reserved_bytes,
+            granule_size,
+            slots,
+        })
+    }
+
+    fn set_access_range(
+        &self,
+        start_granule: usize,
+        count: usize,
+        flags: c_int,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        let set_fn = self
+            .ctx
+            .api
+            .cuMemSetAccess
+            .ok_or_else(|| "cuMemSetAccess unavailable".to_string())?;
+        let desc = CUmemAccessDesc {
+            location: CUmemLocation {
+                loc_type: CU_MEM_LOCATION_TYPE_DEVICE,
+                id: self.ctx.device,
+            },
+            flags,
+        };
+        let va = self.ptr + (start_granule * self.granule_size) as u64;
+        let len = count * self.granule_size;
+        unsafe { check_cu(set_fn(va, len, &desc, 1), "cuMemSetAccess") }
+    }
+
+    fn unmap_granule(&mut self, g: usize) -> Result<(), String> {
+        if self.slots[g].is_none() {
+            return Ok(());
+        }
+        let unmap_fn = self
+            .ctx
+            .api
+            .cuMemUnmap
+            .ok_or_else(|| "cuMemUnmap unavailable".to_string())?;
+        let va = self.ptr + (g * self.granule_size) as u64;
+        unsafe {
+            check_cu(unmap_fn(va, self.granule_size), "cuMemUnmap")?;
+        }
+        self.slots[g] = None;
+        Ok(())
+    }
+
+    fn map_new_rw_zeroed(&mut self, g: usize) -> Result<(), String> {
+        let map_fn = self
+            .ctx
+            .api
+            .cuMemMap
+            .ok_or_else(|| "cuMemMap unavailable".to_string())?;
+        let granule = VmmGranule::alloc(&self.ctx, self.granule_size)?;
+        let va = self.ptr + (g * self.granule_size) as u64;
+        unsafe {
+            check_cu(
+                map_fn(va, self.granule_size, 0, granule.handle(), 0),
+                "cuMemMap(rw)",
+            )?;
+        }
+        self.set_access_range(g, 1, CU_MEM_ACCESS_FLAGS_PROT_READWRITE)?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemsetD8_v2)(va, 0, self.granule_size),
+                "cuMemsetD8_v2(vmm_new)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                "cuStreamSynchronize(vmm_new)",
+            )?;
+        }
+        self.slots[g] = Some(VmmMappedGranule {
+            granule,
+            read_only: false,
+        });
+        Ok(())
+    }
+
+    fn privatize_single_granule(
+        &mut self,
+        g: usize,
+        preserve_prefix_bytes: usize,
+    ) -> Result<bool, String> {
+        let stream = self.ctx.compute_stream;
+        let Some(ref mut entry) = self.slots[g] else {
+            return Ok(false);
+        };
+        if !entry.read_only {
+            return Ok(false);
+        }
+        // Zero-copy fast path (`#808` Theorem 25): sole remaining owner promotes RO -> RW in place!
+        if Arc::strong_count(&entry.granule) == 1 {
+            self.set_access_range(g, 1, CU_MEM_ACCESS_FLAGS_PROT_READWRITE)?;
+            if let Some(ref mut e) = self.slots[g] {
+                e.read_only = false;
+            }
+            return Ok(true);
+        }
+        // Shared granule CoW: allocate fresh physical granule, copy `[0, preserve_prefix_bytes)`
+        // via temporary 1-granule scratch VA, then atomically re-map `self.ptr + g * G` as RW.
+        let reserve_fn = self
+            .ctx
+            .api
+            .cuMemAddressReserve
+            .ok_or_else(|| "cuMemAddressReserve unavailable".to_string())?;
+        let free_fn = self
+            .ctx
+            .api
+            .cuMemAddressFree
+            .ok_or_else(|| "cuMemAddressFree unavailable".to_string())?;
+        let map_fn = self
+            .ctx
+            .api
+            .cuMemMap
+            .ok_or_else(|| "cuMemMap unavailable".to_string())?;
+        let unmap_fn = self
+            .ctx
+            .api
+            .cuMemUnmap
+            .ok_or_else(|| "cuMemUnmap unavailable".to_string())?;
+        let set_fn = self
+            .ctx
+            .api
+            .cuMemSetAccess
+            .ok_or_else(|| "cuMemSetAccess unavailable".to_string())?;
+
+        let new_granule = VmmGranule::alloc(&self.ctx, self.granule_size)?;
+        let va = self.ptr + (g * self.granule_size) as u64;
+        let copy_len = preserve_prefix_bytes.min(self.granule_size);
+
+        let mut scratch_va: CUdeviceptr = 0;
+        unsafe {
+            check_cu(
+                reserve_fn(&mut scratch_va, self.granule_size, self.granule_size, 0, 0),
+                "cuMemAddressReserve(cow_scratch)",
+            )?;
+        }
+        let copy_res = (|| -> Result<(), String> {
+            let desc_rw = CUmemAccessDesc {
+                location: CUmemLocation {
+                    loc_type: CU_MEM_LOCATION_TYPE_DEVICE,
+                    id: self.ctx.device,
+                },
+                flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+            };
+            unsafe {
+                check_cu(
+                    map_fn(scratch_va, self.granule_size, 0, new_granule.handle(), 0),
+                    "cuMemMap(cow_scratch)",
+                )?;
+                check_cu(
+                    set_fn(scratch_va, self.granule_size, &desc_rw, 1),
+                    "cuMemSetAccess(cow_scratch)",
+                )?;
+                if copy_len < self.granule_size {
+                    check_cu(
+                        (self.ctx.api.cuMemsetD8_v2)(
+                            scratch_va + copy_len as u64,
+                            0,
+                            self.granule_size - copy_len,
+                        ),
+                        "cuMemsetD8_v2(cow_tail)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                        "cuStreamSynchronize(cow_tail)",
+                    )?;
+                }
+                if copy_len > 0 {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(scratch_va, va, copy_len, stream),
+                        "cuMemcpyDtoDAsync(cow_preserve)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuStreamSynchronize)(stream),
+                        "cuStreamSynchronize(cow_preserve)",
+                    )?;
+                }
+                check_cu(
+                    unmap_fn(scratch_va, self.granule_size),
+                    "cuMemUnmap(cow_scratch)",
+                )?;
+            }
+            Ok(())
+        })();
+        unsafe {
+            let _ = free_fn(scratch_va, self.granule_size);
+        }
+        copy_res?;
+
+        self.unmap_granule(g)?;
+        unsafe {
+            check_cu(
+                map_fn(va, self.granule_size, 0, new_granule.handle(), 0),
+                "cuMemMap(cow_new)",
+            )?;
+        }
+        self.set_access_range(g, 1, CU_MEM_ACCESS_FLAGS_PROT_READWRITE)?;
+        self.slots[g] = Some(VmmMappedGranule {
+            granule: new_granule,
+            read_only: false,
+        });
+        Ok(true)
+    }
+
+    /// Ensures every granule overlapping `[start_byte, end_byte)` is mapped private RW.
+    /// O(1) zero-CUDA-call fast path when the range is already backed RW.
+    pub fn ensure_rw_range(&mut self, start_byte: usize, end_byte: usize) -> Result<(), String> {
+        let clamped_end = end_byte.min(self.byte_len);
+        if start_byte >= clamped_end {
+            return Ok(());
+        }
+        let g0 = start_byte / self.granule_size;
+        let g1 = (clamped_end - 1) / self.granule_size;
+        // Fast path: check if all granules in `[g0..=g1]` are already RW without touching CUDA.
+        let mut all_rw = true;
+        for g in g0..=g1 {
+            if self.slots[g].as_ref().is_none_or(|m| m.read_only) {
+                all_rw = false;
+                break;
+            }
+        }
+        if all_rw {
+            return Ok(());
+        }
+        for g in g0..=g1 {
+            match &self.slots[g] {
+                Some(m) if !m.read_only => {}
+                Some(_) => {
+                    let preserve = if g == g0 {
+                        start_byte % self.granule_size
+                    } else {
+                        0
+                    };
+                    self.privatize_single_granule(g, preserve)?;
+                }
+                None => {
+                    self.map_new_rw_zeroed(g)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Multi-maps leading completely-immutable granules `0..floor(prefix_bytes / G)` from `src`
+    /// onto `self` with `CU_MEM_ACCESS_FLAGS_PROT_READ` (`0 B` duplicated VRAM, `0 B` D2D copy),
+    /// copies only the partial boundary granule tail `prefix_bytes % G` into a private RW granule,
+    /// and unmaps unused tail granules beyond the prefix (`#808`).
+    pub fn share_prefix_from(
+        &mut self,
+        src: &mut VmmBuffer,
+        prefix_bytes: usize,
+    ) -> Result<usize, String> {
+        let stream = self.ctx.compute_stream;
+        if self.granule_size != src.granule_size {
+            return Err("VmmBuffer::share_prefix_from granule_size mismatch".into());
+        }
+        let clamped = prefix_bytes.min(self.byte_len).min(src.byte_len);
+        let n_ro = clamped / self.granule_size;
+        let rem = clamped % self.granule_size;
+        let map_fn = self
+            .ctx
+            .api
+            .cuMemMap
+            .ok_or_else(|| "cuMemMap unavailable".to_string())?;
+
+        // 1. Ensure `src` has granules `0..n_ro` backed and mark them `PROT_READ` in one batch.
+        let mut need_src_ro = false;
+        for g in 0..n_ro {
+            if src.slots[g].is_none() {
+                src.map_new_rw_zeroed(g)?;
+            }
+            if src.slots[g].as_ref().is_some_and(|m| !m.read_only) {
+                need_src_ro = true;
+            }
+        }
+        if need_src_ro {
+            src.set_access_range(0, n_ro, CU_MEM_ACCESS_FLAGS_PROT_READ)?;
+            for g in 0..n_ro {
+                if let Some(ref mut m) = src.slots[g] {
+                    m.read_only = true;
+                }
+            }
+        }
+
+        // 2. Unmap any existing granules on `self` in `0..n_ro` and multi-map `src`'s handles.
+        for g in 0..n_ro {
+            self.unmap_granule(g)?;
+            let shared_gran = Arc::clone(&src.slots[g].as_ref().unwrap().granule);
+            let va = self.ptr + (g * self.granule_size) as u64;
+            unsafe {
+                check_cu(
+                    map_fn(va, self.granule_size, 0, shared_gran.handle(), 0),
+                    "cuMemMap(share_ro)",
+                )?;
+            }
+            self.slots[g] = Some(VmmMappedGranule {
+                granule: shared_gran,
+                read_only: true,
+            });
+        }
+        if n_ro > 0 {
+            self.set_access_range(0, n_ro, CU_MEM_ACCESS_FLAGS_PROT_READ)?;
+        }
+
+        // 3. Copy partial boundary granule `[n_ro * G .. n_ro * G + rem)` into private RW.
+        let tail_start = if rem > 0 {
+            let g_b = n_ro;
+            if src.slots[g_b].is_none() {
+                src.map_new_rw_zeroed(g_b)?;
+            }
+            match &self.slots[g_b] {
+                Some(m) if !m.read_only => {}
+                Some(_) => {
+                    self.unmap_granule(g_b)?;
+                    self.map_new_rw_zeroed(g_b)?;
+                }
+                None => {
+                    self.map_new_rw_zeroed(g_b)?;
+                }
+            }
+            let off = (g_b * self.granule_size) as u64;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(self.ptr + off, src.ptr + off, rem, stream),
+                    "cuMemcpyDtoDAsync(vmm_boundary)",
+                )?;
+            }
+            n_ro + 1
+        } else {
+            n_ro
+        };
+
+        // 4. Unmap any stale granules beyond `tail_start` to keep physical VRAM strictly minimal.
+        for g in tail_start..self.slots.len() {
+            self.unmap_granule(g)?;
+        }
+        Ok(n_ro)
+    }
+
+    /// Copy-on-Write privatization for writes starting at `offset_bytes` (e.g. rewind/edit):
+    /// preserves `[0, offset_bytes)` bit-identically and promotes sole-owner (`strong_count == 1`)
+    /// granules with zero copies (`#808`).
+    pub fn privatize_from(&mut self, offset_bytes: usize) -> Result<usize, String> {
+        if offset_bytes >= self.byte_len {
+            return Ok(0);
+        }
+        let g_start = offset_bytes / self.granule_size;
+        let mut count = 0usize;
+        for g in g_start..self.slots.len() {
+            let preserve = if g == g_start {
+                offset_bytes % self.granule_size
+            } else {
+                0
+            };
+            if self.privatize_single_granule(g, preserve)? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Releases all shared read-only mappings on `pos = 0` reset without triggering CoW copies (`#808`).
+    pub fn drop_shared(&mut self) -> Result<usize, String> {
+        let mut dropped = 0usize;
+        for g in 0..self.slots.len() {
+            if self.slots[g].as_ref().is_some_and(|m| m.read_only) {
+                self.unmap_granule(g)?;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// Unmaps and releases all physical granules (shared RO and private RW) while keeping the VA
+    /// reservation intact (`#808`: returns idle extra-slot physical VRAM to the GPU immediately).
+    pub fn release_all(&mut self) -> Result<usize, String> {
+        let mut dropped = 0usize;
+        for g in 0..self.slots.len() {
+            if self.slots[g].is_some() {
+                self.unmap_granule(g)?;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// Zeroes only the currently mapped RW sub-ranges intersecting `[start_byte, end_byte)`
+    /// (never faults on unmapped or `PROT_READ` granules).
+    pub fn zero_mapped_rw_range(&self, start_byte: usize, end_byte: usize) -> Result<(), String> {
+        let clamped_end = end_byte.min(self.byte_len);
+        if start_byte >= clamped_end {
+            return Ok(());
+        }
+        let g0 = start_byte / self.granule_size;
+        let g1 = (clamped_end - 1) / self.granule_size;
+        let mut zeroed_any = false;
+        for g in g0..=g1 {
+            if self.slots[g].as_ref().is_some_and(|m| !m.read_only) {
+                let g_lo = g * self.granule_size;
+                let g_hi = g_lo + self.granule_size;
+                let lo = start_byte.max(g_lo);
+                let hi = clamped_end.min(g_hi);
+                if hi > lo {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemsetD8_v2)(self.ptr + lo as u64, 0, hi - lo),
+                            "cuMemsetD8_v2(vmm_rw_zero)",
+                        )?;
+                    }
+                    zeroed_any = true;
+                }
+            }
+        }
+        if zeroed_any {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                    "cuStreamSynchronize(vmm_rw_zero)",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends `(CUmemGenericAllocationHandle, granule_size)` for every mapped granule in `self`.
+    pub fn collect_handles(&self, out: &mut Vec<(u64, usize)>) {
+        for m in self.slots.iter().flatten() {
+            out.push((m.granule.handle(), m.granule.size()));
+        }
+    }
+
+    /// Returns `(mapped_granules, ro_granules)`.
+    pub fn stats(&self) -> (usize, usize) {
+        let mut mapped = 0usize;
+        let mut ro = 0usize;
+        for m in self.slots.iter().flatten() {
+            mapped += 1;
+            if m.read_only {
+                ro += 1;
+            }
+        }
+        (mapped, ro)
+    }
+}
+
+impl Drop for VmmBuffer {
+    fn drop(&mut self) {
+        if let Some(unmap_fn) = self.ctx.api.cuMemUnmap {
+            for g in 0..self.slots.len() {
+                if self.slots[g].is_some() {
+                    let va = self.ptr + (g * self.granule_size) as u64;
+                    unsafe {
+                        let _ = unmap_fn(va, self.granule_size);
+                    }
+                    self.slots[g] = None;
+                }
+            }
+        }
+        if let Some(free_fn) = self.ctx.api.cuMemAddressFree {
+            if self.ptr != 0 {
+                unsafe {
+                    let _ = free_fn(self.ptr, self.reserved_bytes);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for CudaContextHandle {
@@ -546,15 +1244,18 @@ impl Drop for CudaContextHandle {
     }
 }
 
+enum DeviceBufBacking {
+    ArenaSlice(Arc<DeviceBuf>),
+    VmmCow(Box<VmmBuffer>),
+}
+
 pub struct DeviceBuf {
     ctx: Arc<CudaContextHandle>,
     pub ptr: CUdeviceptr,
     pub byte_len: usize,
-    /// Optional backing slab when this `DeviceBuf` is a sub-slice carved from a contiguous
-    /// [`DeviceArena`] or [`DeviceArenaPool`] (`#772`). `Drop` only calls `cuMemFree_v2` on
-    /// root allocations (`arena_owner.is_none()`), so the backing slab lives strictly as long
-    /// as at least one sub-slice references it.
-    arena_owner: Option<Arc<DeviceBuf>>,
+    /// Optional arena slab or CUDA VMM CoW backing (`#772`, `#808`). Boxed behind `Option`
+    /// so `sizeof(DeviceBuf)` remains `32 B` (`0 B` growth for non-VMM buffers).
+    backing: Option<Box<DeviceBufBacking>>,
 }
 
 impl DeviceBuf {
@@ -573,8 +1274,134 @@ impl DeviceBuf {
             ctx: Arc::clone(ctx),
             ptr,
             byte_len,
-            arena_owner: None,
+            backing: None,
         })
+    }
+
+    /// Allocates a demand-backed CUDA VMM Copy-on-Write buffer (`#808`) when VMM is supported
+    /// and `byte_len >= granule_size` (`2 MiB` on Blackwell), reserving fixed VA with `0 B`
+    /// upfront physical VRAM. Falls back cleanly to [`Self::alloc_zeroed`] for sub-granule buffers
+    /// or non-VMM drivers.
+    pub fn alloc_vmm_cow_reserved(
+        ctx: &Arc<CudaContextHandle>,
+        byte_len: usize,
+    ) -> Result<Self, String> {
+        if let Some(gran) = ctx.vmm_granule_bytes() {
+            if byte_len >= gran {
+                let vmm = VmmBuffer::reserve(ctx, byte_len)?;
+                let ptr = vmm.ptr;
+                return Ok(Self {
+                    ctx: Arc::clone(ctx),
+                    ptr,
+                    byte_len,
+                    backing: Some(Box::new(DeviceBufBacking::VmmCow(Box::new(vmm)))),
+                });
+            }
+        }
+        Self::alloc_zeroed(ctx, byte_len)
+    }
+
+    #[inline]
+    fn vmm_ref(&self) -> Option<&VmmBuffer> {
+        match self.backing.as_deref() {
+            Some(DeviceBufBacking::VmmCow(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn vmm_mut(&mut self) -> Option<&mut VmmBuffer> {
+        match self.backing.as_deref_mut() {
+            Some(DeviceBufBacking::VmmCow(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_vmm_cow(&self) -> bool {
+        self.vmm_ref().is_some()
+    }
+
+    /// Ensures `[start_byte, end_byte)` is backed RW on a VMM CoW buffer (no-op for regular `DeviceBuf`).
+    #[inline]
+    pub fn vmm_ensure_rw_range(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Result<(), String> {
+        if let Some(vmm) = self.vmm_mut() {
+            vmm.ensure_rw_range(start_byte, end_byte)?;
+        }
+        Ok(())
+    }
+
+    /// Shares immutable prefix `[0, prefix_bytes)` from `src` into `self` via read-only VMM
+    /// multi-mapping (`#808`). Returns `Ok(Some(n_ro_granules))` when both are VMM-backed, or
+    /// `Ok(None)` if either buffer is non-VMM (caller falls back to `cuMemcpyDtoDAsync_v2`).
+    pub fn vmm_share_prefix_from(
+        &mut self,
+        src: &mut DeviceBuf,
+        prefix_bytes: usize,
+    ) -> Result<Option<usize>, String> {
+        match (self.vmm_mut(), src.vmm_mut()) {
+            (Some(dst_vmm), Some(src_vmm)) => {
+                Ok(Some(dst_vmm.share_prefix_from(src_vmm, prefix_bytes)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Copy-on-Write privatization from `offset_bytes` onward (`#808`, no-op for non-VMM).
+    pub fn vmm_privatize_from(&mut self, offset_bytes: usize) -> Result<usize, String> {
+        if let Some(vmm) = self.vmm_mut() {
+            return vmm.privatize_from(offset_bytes);
+        }
+        Ok(0)
+    }
+
+    /// Unmaps shared read-only granules on `pos = 0` reset (`#808`, zero CoW copies).
+    pub fn vmm_drop_shared(&mut self) -> Result<usize, String> {
+        if let Some(vmm) = self.vmm_mut() {
+            return vmm.drop_shared();
+        }
+        Ok(0)
+    }
+
+    /// Unmaps all physical granules on idle extra-slot `pos = 0` reset (`#808`).
+    pub fn vmm_release_all(&mut self) -> Result<usize, String> {
+        if let Some(vmm) = self.vmm_mut() {
+            return vmm.release_all();
+        }
+        Ok(0)
+    }
+
+    /// Zeroes mapped RW sub-ranges within `[start_byte, end_byte)` for VMM buffers, or performs
+    /// standard `cuMemsetD8_v2` for regular `DeviceBuf`.
+    pub fn zero_rw_range(&self, start_byte: usize, end_byte: usize) -> Result<(), String> {
+        if let Some(vmm) = self.vmm_ref() {
+            return vmm.zero_mapped_rw_range(start_byte, end_byte);
+        }
+        let clamped_end = end_byte.min(self.byte_len);
+        if start_byte >= clamped_end {
+            return Ok(());
+        }
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemsetD8_v2)(
+                    self.ptr + start_byte as u64,
+                    0,
+                    clamped_end - start_byte,
+                ),
+                "cuMemsetD8_v2(zero_rw_range)",
+            )
+        }
+    }
+
+    /// Appends `(handle, granule_size)` for all physically mapped VMM granules (`#808`).
+    pub fn vmm_collect_handles(&self, out: &mut Vec<(u64, usize)>) {
+        if let Some(vmm) = self.vmm_ref() {
+            vmm.collect_handles(out);
+        }
     }
 
     /// Carve a bounds-checked, lifetime-safe sub-slice `[offset..offset + byte_len)` out of an
@@ -601,20 +1428,26 @@ impl DeviceBuf {
             ctx: Arc::clone(&owner.ctx),
             ptr,
             byte_len,
-            arena_owner: Some(Arc::clone(owner)),
+            backing: Some(Box::new(DeviceBufBacking::ArenaSlice(Arc::clone(owner)))),
         })
     }
 
     /// Returns `true` when this buffer is backed by a contiguous [`DeviceArena`] slab.
     #[inline]
     pub fn is_arena_backed(&self) -> bool {
-        self.arena_owner.is_some()
+        matches!(
+            self.backing.as_deref(),
+            Some(DeviceBufBacking::ArenaSlice(_))
+        )
     }
 
     /// Returns the base device address of the backing arena slab, if arena-backed.
     #[inline]
     pub fn arena_owner_ptr(&self) -> Option<CUdeviceptr> {
-        self.arena_owner.as_ref().map(|o| o.ptr)
+        match self.backing.as_deref() {
+            Some(DeviceBufBacking::ArenaSlice(o)) => Some(o.ptr),
+            _ => None,
+        }
     }
 
     pub fn alloc_zeroed(ctx: &Arc<CudaContextHandle>, byte_len: usize) -> Result<Self, String> {
@@ -705,7 +1538,7 @@ impl DeviceBuf {
 
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
-        if self.arena_owner.is_none() && self.ptr != 0 {
+        if self.backing.is_none() && self.ptr != 0 {
             unsafe {
                 let _ = (self.ctx.api.cuMemFree_v2)(self.ptr);
             }
@@ -717,7 +1550,7 @@ impl Drop for DeviceBuf {
 /// Empirically verified via `cuMemGetInfo_v2` on Driver `595.99.02` (`RTX PRO 5000` & `RTX 5070 Ti`):
 /// - `bytes <= 1 MiB` (`1,048,576 B`): sub-allocated internally by the CUDA driver (`0 B` rounding waste).
 /// - `bytes > 1 MiB`: rounded up to multiples of `2 MiB` (`⌈bytes / 2 MiB⌉ × 2 MiB`).
-pub const CUDA_PHYS_GRANULE_BYTES: usize = 2 * 1024 * 1024;
+pub const CUDA_PHYS_GRANULE_BYTES: usize = crate::generated_spec::VRAM_ADMISSION_VMM_GRANULE_BYTES;
 /// Empirical CUDA 13.x driver internal sub-allocator threshold (`1 MiB = 1,048,576 B`).
 /// Allocations `<= 1 MiB` already pack with `0 B` rounding waste in the driver; pooling only
 /// `> 1 MiB` non-2MiB-multiple allocations avoids introducing fixed-slab tail slack.
@@ -2200,6 +3033,120 @@ mod context_tests {
         assert!(
             used_pooled < used_indiv,
             "arena VRAM ({used_pooled}) must strictly beat individual ({used_indiv}) for 64x1.25MiB"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vmm_cow_abi_and_granule_math_808() {
+        assert_eq!(core::mem::size_of::<CUmemGenericAllocationHandle>(), 8);
+        assert_eq!(core::mem::size_of::<CUmemLocation>(), 8);
+        assert_eq!(core::mem::size_of::<CUmemAllocFlags>(), 8);
+        assert_eq!(core::mem::size_of::<CUmemAllocationProp>(), 32);
+        assert_eq!(core::mem::size_of::<CUmemAccessDesc>(), 12);
+    }
+
+    #[test]
+    #[ignore = "requires Blackwell Linux GPU with CUDA VMM support"]
+    fn vmm_cow_gpu_share_privatize_drop_and_vram_savings_808() -> Result<(), String> {
+        let ctx = CudaContextHandle::init(0)?;
+        let gran = ctx
+            .vmm_granule_bytes()
+            .ok_or("active GPU does not support CUDA VMM")?;
+        assert!(gran >= 2 * 1024 * 1024);
+        let buf_bytes = 5 * gran; // 10 MiB (5 granules)
+        let prefix_bytes = 3 * gran + 4096; // 3 full RO granules + 4 KiB boundary tail
+
+        let (free_0, _) = ctx.mem_info()?;
+        let mut src = DeviceBuf::alloc_vmm_cow_reserved(&ctx, buf_bytes)?;
+        let mut dst = DeviceBuf::alloc_vmm_cow_reserved(&ctx, buf_bytes)?;
+        // Demand-backed reserve commits 0 physical VRAM upfront!
+        let (free_reserved, _) = ctx.mem_info()?;
+        assert_eq!(
+            free_0.saturating_sub(free_reserved),
+            0,
+            "VMM reserve must commit 0 physical bytes upfront"
+        );
+
+        // Populate `src` `[0, prefix_bytes)` with deterministic pattern.
+        src.vmm_ensure_rw_range(0, prefix_bytes)?;
+        let pattern: Vec<u8> = (0..prefix_bytes)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 8) ^ 0xA5) & 0xFF) as u8)
+            .collect();
+        src.copy_from_host_bytes_fenced(&pattern)?;
+
+        // Share prefix from `src` -> `dst`: 3 full granules RO + 4 KiB copied into private granule 3.
+        let n_ro = dst.vmm_share_prefix_from(&mut src, prefix_bytes)?.unwrap();
+        assert_eq!(n_ro, 3);
+        ctx.sync_compute()?;
+
+        // Verify bit-exact parity of `[0, prefix_bytes)` in `dst`.
+        let mut readback = vec![0u8; prefix_bytes];
+        dst.copy_to_host_bytes(&mut readback)?;
+        assert_eq!(
+            readback, pattern,
+            "dst shared prefix + boundary must be bit-exact"
+        );
+
+        // Verify deduplicated physical handle accounting: 3 shared + 2 private boundary = 5 granules (not 8!).
+        let mut handles = Vec::new();
+        src.vmm_collect_handles(&mut handles);
+        dst.vmm_collect_handles(&mut handles);
+        let mut uniq = std::collections::HashSet::new();
+        for &(h, _) in &handles {
+            uniq.insert(h);
+        }
+        assert_eq!(
+            uniq.len(),
+            5,
+            "3 shared + 2 private boundary = 5 unique granules"
+        );
+        assert_eq!(
+            handles.len(),
+            8,
+            "4 mapped on src + 4 mapped on dst = 8 logical"
+        );
+
+        // Boundary CoW rewind on `dst` at `1 * gran + 1234`: preserves `[0, 1*gran + 1234)` on `dst`
+        // AND leaves `src` completely untouched!
+        let rewind_off = gran + 1234;
+        let priv_cnt = dst.vmm_privatize_from(rewind_off)?;
+        assert_eq!(priv_cnt, 2, "granules 1 and 2 privatized on dst");
+        let overwrite = vec![0x5Au8; 256];
+        dst.copy_from_host_at(rewind_off, &overwrite)?;
+        ctx.sync_compute()?;
+
+        // Check `dst` preserved `[0, rewind_off)` and wrote `[rewind_off, rewind_off+256)`.
+        let mut dst_check = vec![0u8; rewind_off + 256];
+        dst.copy_to_host_bytes(&mut dst_check)?;
+        assert_eq!(&dst_check[..rewind_off], &pattern[..rewind_off]);
+        assert_eq!(&dst_check[rewind_off..], &overwrite[..]);
+
+        // Check `src` remained 100% bit-exact untouched!
+        let mut src_check = vec![0u8; prefix_bytes];
+        src.copy_to_host_bytes(&mut src_check)?;
+        assert_eq!(src_check, pattern, "src must be untouched after dst CoW");
+
+        // `drop_shared` on `dst` releases granule 0 -> `src` granule 0 now has `strong_count == 1`
+        // -> `src.vmm_privatize_from(0)` promotes ALL granules with ZERO physical VRAM growth!
+        assert_eq!(dst.vmm_drop_shared()?, 1);
+        let (free_before_promo, _) = ctx.mem_info()?;
+        let promoted = src.vmm_privatize_from(0)?;
+        assert!(promoted >= 1);
+        let (free_after_promo, _) = ctx.mem_info()?;
+        assert_eq!(
+            free_before_promo.saturating_sub(free_after_promo),
+            0,
+            "strong_count==1 promotion must allocate 0 extra physical VRAM"
+        );
+
+        drop(dst);
+        drop(src);
+        let (free_end, _) = ctx.mem_info()?;
+        assert_eq!(
+            free_0.saturating_sub(free_end),
+            0,
+            "all VMM physical VRAM must be released cleanly with 0 leak"
         );
         Ok(())
     }

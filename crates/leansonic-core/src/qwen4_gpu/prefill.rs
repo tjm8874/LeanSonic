@@ -63,6 +63,7 @@ impl Qwen4GpuEngine {
                 return Ok(vec![next]);
             }
             self.ensure_canonical_ssm_parity()?;
+            self.ensure_active_slot_kv_rw(self.pos, self.pos + tokens.len())?;
             self.observe_tok_slice(tokens);
         }
 

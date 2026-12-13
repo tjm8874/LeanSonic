@@ -1644,6 +1644,7 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
     let mut check_parity = false;
     let mut test_cancel = false;
     let mut stagger_after_first = false;
+    let mut test_cow_rewind = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1689,6 +1690,7 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
             "--check" => check_parity = true,
             "--test-cancel" => test_cancel = true,
             "--stagger-active" => stagger_after_first = true,
+            "--test-cow-rewind" => test_cow_rewind = true,
             other => return Err(format!("unrecognized bench-single-flight flag `{other}`")),
         }
         i += 1;
@@ -1737,7 +1739,163 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
     // Optional solo C=1 0-ULP reference for every slot.
     let mut ref_outputs: Vec<Vec<u32>> = Vec::new();
     let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+    let (vram_free_before_slots, _) = gpu.ctx.mem_info().unwrap_or((0, 0));
     gpu.init_slots(n_slots.max(1))?;
+    let (vram_free_after_slots, _) = gpu.ctx.mem_info().unwrap_or((0, 0));
+
+    // Issue #808: End-to-end GPU VMM CoW verification mode (`16K shared prefix x C=4 + mid-prefix
+    // 8K CoW Rewind + pos=0 reset + continuation turn`, verifying 100% 0-ULP & physical VRAM savings).
+    if test_cow_rewind {
+        let mid_pos = (prefix_len / 2).max(512);
+        let mut store = GdnPromptEndStore::new(n_slots * 4);
+        let mut mgr_mode = GdnRestQuantMode::ExactFp32;
+        if let Ok(v) = std::env::var("LEANSONIC_GDN_REST_QUANT") {
+            mgr_mode = GdnRestQuantMode::resolve_for_kv(Some(&v), gpu.kv_is_nvfp4());
+        }
+        // Build prompts: slot 0..C share `prefix_len`; rewind branch shares `mid_pos` + alt suffix.
+        let mut rewind_prompt = shared_prefix[..mid_pos].to_vec();
+        for k in 0..suffix_len {
+            rewind_prompt.push(9000 + ((k * 17) as u32 % 20_000));
+        }
+        // 1. Cold references on Slot 0 (`0-ULP` oracle with identical chunk boundaries).
+        let run_cold_chunked = |eng: &mut Qwen4GpuEngine,
+                                p: &[u32],
+                                splits: &[usize]|
+         -> Result<(Vec<u32>, String), String> {
+            eng.reset_slot(0)?;
+            let mut off = 0usize;
+            for &sp in splits {
+                let _ = eng.prefill_slot_chunk(0, &p[off..sp], false)?;
+                off = sp;
+            }
+            let mut cur = eng.prefill_slot_chunk(0, &p[off..], true)?;
+            let mut out = vec![cur];
+            for _ in 1..gen_tokens {
+                cur = eng.forward_batch_decode_slots(&[0], &[cur])?[0];
+                out.push(cur);
+            }
+            let sha = f32_slice_sha256(&eng.read_logits()?);
+            Ok((out, sha))
+        };
+        let mut refs_all = Vec::with_capacity(n_slots);
+        for p in &prompts {
+            refs_all.push(run_cold_chunked(&mut gpu, p, &[mid_pos, prefix_len])?);
+        }
+        let ref_rewind = run_cold_chunked(&mut gpu, &rewind_prompt, &[mid_pos])?;
+        for s in 0..n_slots {
+            gpu.reset_slot(s)?;
+        }
+
+        // 2. Leader Slot 0 prefills [0..mid_pos) -> saves mid checkpoint -> prefills [mid_pos..prefix_len)
+        //    -> saves full prefix checkpoint.
+        let (free_before_prefix, _) = gpu.ctx.mem_info().unwrap_or((0, 0));
+        let _ = gpu.prefill_slot_chunk(0, &shared_prefix[..mid_pos], false)?;
+        gpu.save_slot_interior_checkpoint(0, &shared_prefix[..mid_pos], mgr_mode, &mut store)?;
+        let _ = gpu.prefill_slot_chunk(0, &shared_prefix[mid_pos..], false)?;
+        gpu.save_slot_prompt_end_checkpoint(0, &shared_prefix, mgr_mode, &mut store)?;
+
+        // 3. Clone shared prefix into slots 1..C using VMM CoW (`PROT_READ` multi-map!).
+        let ckpt_full = store
+            .get_for_slot(0, &prompts[1], prefix_len)
+            .ok_or("missing full prefix checkpoint")?
+            .clone();
+        for s in 1..n_slots {
+            let restored = gpu.clone_slot_prefix_from_checkpoint(0, s, &ckpt_full)?;
+            if restored != prefix_len {
+                return Err(format!(
+                    "slot {s} clone pos mismatch: {restored} != {prefix_len}"
+                ));
+            }
+        }
+        let (vmm_uniq, vmm_logical, vmm_saved) = gpu.vmm_cow_kv_stats();
+        let (free_after_share, _) = gpu.ctx.mem_info().unwrap_or((0, 0));
+
+        // 4. Prefill distinct suffixes + decode on all `C` slots; verify 0-ULP!
+        let mut cur_toks = Vec::with_capacity(n_slots);
+        for (s, p) in prompts.iter().enumerate() {
+            cur_toks.push(gpu.prefill_slot_chunk(s, &p[prefix_len..], true)?);
+        }
+        let mut got_all: Vec<Vec<u32>> = cur_toks.iter().map(|&t| vec![t]).collect();
+        for _ in 1..gen_tokens {
+            let nexts = gpu.forward_batch_decode(&cur_toks)?;
+            for (s, &t) in nexts.iter().enumerate() {
+                got_all[s].push(t);
+            }
+            cur_toks = nexts;
+        }
+        let mut share_ok = true;
+        for s in 0..n_slots {
+            if got_all[s] != refs_all[s].0 {
+                share_ok = false;
+                eprintln!(
+                    "[cow-rewind DIAG] shared slot {s} mismatch got={:?} ref={:?}",
+                    &got_all[s][..got_all[s].len().min(6)],
+                    &refs_all[s].0[..refs_all[s].0.len().min(6)]
+                );
+            }
+        }
+        let peer1_last_tok = cur_toks[1];
+
+        // 5. Mid-prefix CoW Rewind on Slot 0 (while slots 1..C STILL hold shared RO pages!)
+        //    to `mid_pos`, prefill alt suffix, decode -> verify 0-ULP AND peer slot 1 intact!
+        let ckpt_mid = store
+            .get_for_slot(0, &rewind_prompt, mid_pos)
+            .ok_or("missing mid_pos checkpoint")?
+            .clone();
+        let rw_pos = gpu.restore_slot_prompt_end_checkpoint(0, &ckpt_mid)?;
+        if rw_pos != mid_pos {
+            return Err(format!("rewind pos mismatch {rw_pos} != {mid_pos}"));
+        }
+        let mut rw_cur = gpu.prefill_slot_chunk(0, &rewind_prompt[mid_pos..], true)?;
+        let mut rw_got = vec![rw_cur];
+        for _ in 1..gen_tokens {
+            rw_cur = gpu.forward_batch_decode_slots(&[0], &[rw_cur])?[0];
+            rw_got.push(rw_cur);
+        }
+        let rw_sha = f32_slice_sha256(&gpu.read_logits()?);
+        let rewind_ok = rw_got == ref_rewind.0 && rw_sha == ref_rewind.1;
+
+        // Verify Peer Slot 1's shared RO prefix pages were untouched by Slot 0's CoW rewind!
+        let peer1_post_next = gpu.forward_batch_decode_slots(&[1], &[peer1_last_tok])?[0];
+        let peer1_post_sha = f32_slice_sha256(&gpu.read_logits()?);
+        // Compute cold oracle for slot 1 + 1 extra token:
+        let (peer1_ref_next, peer1_ref_sha) = {
+            gpu.reset_slot(0)?;
+            let _ = gpu.prefill_slot_chunk(0, &prompts[1][..mid_pos], false)?;
+            let _ = gpu.prefill_slot_chunk(0, &prompts[1][mid_pos..prefix_len], false)?;
+            let mut c = gpu.prefill_slot_chunk(0, &prompts[1][prefix_len..], true)?;
+            for _ in 1..gen_tokens {
+                c = gpu.forward_batch_decode_slots(&[0], &[c])?[0];
+            }
+            let extra = gpu.forward_batch_decode_slots(&[0], &[c])?[0];
+            (extra, f32_slice_sha256(&gpu.read_logits()?))
+        };
+        let peer_intact_ok = peer1_post_next == peer1_ref_next && peer1_post_sha == peer1_ref_sha;
+
+        // 6. `pos = 0` reset (`drop_shared` on slot 0, `release_all` on idle extra slots) +
+        //    fresh continuation turn -> verify 0-ULP!
+        for s in 0..n_slots {
+            gpu.reset_slot(s)?;
+        }
+        let (vmm_uniq_after_reset, _, _) = gpu.vmm_cow_kv_stats();
+        let cont_got = run_cold_chunked(&mut gpu, &rewind_prompt, &[mid_pos])?;
+        let reset_cont_ok = cont_got == ref_rewind;
+
+        println!(
+            "[bench-vmm-cow] C={n_slots} prefix={prefix_len} mid={mid_pos} kv={} | init_slots_delta={:.1}MiB share_vram_delta={:.1}MiB vmm_uniq={:.1}MiB vmm_logical={:.1}MiB vmm_saved={:.1}MiB post_reset_uniq={:.1}MiB | share_0ulp={share_ok} rewind_0ulp={rewind_ok} peer_intact_0ulp={peer_intact_ok} reset_cont_0ulp={reset_cont_ok}",
+            gpu.kv_mode_label(),
+            vram_free_before_slots.saturating_sub(vram_free_after_slots) as f64 / 1048576.0,
+            free_before_prefix.saturating_sub(free_after_share) as f64 / 1048576.0,
+            vmm_uniq as f64 / 1048576.0,
+            vmm_logical as f64 / 1048576.0,
+            vmm_saved as f64 / 1048576.0,
+            vmm_uniq_after_reset as f64 / 1048576.0,
+        );
+        if !(share_ok && rewind_ok && peer_intact_ok && reset_cont_ok) {
+            return Err("bench-vmm-cow 0-ULP parity FAIL".into());
+        }
+        return Ok(());
+    }
     if check_parity {
         for p in &prompts {
             gpu.reset_slot(0)?;

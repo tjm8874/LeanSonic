@@ -47,6 +47,7 @@ pub const CERT_HEAD_MAX_SUSPECT_ROWS: usize = 16384;
 
 pub const VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB: usize = 2560;
 pub const VRAM_ADMISSION_DEFAULT_RESERVE_MIB: usize = 512;
+pub const VRAM_ADMISSION_VMM_GRANULE_BYTES: usize = 2097152;
 
 /// Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, Issue `#497`).
 pub const CUDA_MAX_GRID_YZ: u32 = 65535;

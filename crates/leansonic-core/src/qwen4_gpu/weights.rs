@@ -319,11 +319,21 @@ impl Qwen4GpuEngine {
         let mut qsa_idx_ids = Vec::with_capacity(Q4_LAYERS / 4);
         let mut qsa_idx_proj_ids: [Option<crate::cuda_ffi::ArenaSliceId>; Q4_LAYERS] =
             [None; Q4_LAYERS];
+        let use_vmm_cow = std::env::var("LEANSONIC_VMM_COW_KV").ok().as_deref() != Some("0")
+            && ctx.vmm_granule_bytes().is_some();
+        let vmm_gran = if use_vmm_cow {
+            ctx.vmm_granule_bytes()
+        } else {
+            None
+        };
+        let vmm_idx_block_k = vmm_gran.is_some_and(|g| idx_block_k_bytes >= g);
         for (l, proj_slot) in qsa_idx_proj_ids.iter_mut().enumerate() {
             if l % 4 != 3 {
                 continue;
             }
-            qsa_idx_ids.push(qsa_idx_plan.reserve(idx_block_k_bytes)?);
+            if !vmm_idx_block_k {
+                qsa_idx_ids.push(qsa_idx_plan.reserve(idx_block_k_bytes)?);
+            }
             let idx_proj_name =
                 format!("model.language_model.layers.{l}.self_attn.indexer.index_qk_proj.weight");
             if let Some(q) = bq_cache.get(&idx_proj_name) {
@@ -685,14 +695,22 @@ impl Qwen4GpuEngine {
                     1 => max_ctx * 2 * 256,
                     _ => max_ctx * 2 * 256 * 2,
                 };
+                let alloc_qsa_kv =
+                    |pool: &mut DeviceArenaPool, bytes: usize| -> Result<DeviceBuf, String> {
+                        if use_vmm_cow && vmm_gran.is_some_and(|g| bytes >= g) {
+                            DeviceBuf::alloc_vmm_cow_reserved(&ctx, bytes)
+                        } else {
+                            pool.alloc_zeroed(bytes)
+                        }
+                    };
                 let (k_scales, v_scales) = match kv_mode {
                     2 => (
-                        Some(static_pool.alloc_zeroed(max_ctx * 2 * 8 * 2)?),
-                        Some(static_pool.alloc_zeroed(max_ctx * 2 * 8 * 2)?),
+                        Some(alloc_qsa_kv(&mut static_pool, max_ctx * 2 * 8 * 2)?),
+                        Some(alloc_qsa_kv(&mut static_pool, max_ctx * 2 * 8 * 2)?),
                     ),
                     1 => (
-                        Some(static_pool.alloc_zeroed(max_ctx * 2 * 2)?),
-                        Some(static_pool.alloc_zeroed(max_ctx * 2 * 2)?),
+                        Some(alloc_qsa_kv(&mut static_pool, max_ctx * 2 * 2)?),
+                        Some(alloc_qsa_kv(&mut static_pool, max_ctx * 2 * 2)?),
                     ),
                     _ => (None, None),
                 };
@@ -797,15 +815,19 @@ impl Qwen4GpuEngine {
                         use_q8_dense,
                         &bq_cache,
                     )?,
-                    k_cache: static_pool.alloc_zeroed(kv_bytes)?,
-                    v_cache: static_pool.alloc_zeroed(kv_bytes)?,
+                    k_cache: alloc_qsa_kv(&mut static_pool, kv_bytes)?,
+                    v_cache: alloc_qsa_kv(&mut static_pool, kv_bytes)?,
                     k_scales,
                     v_scales,
                     index_qk_proj,
                     idx_q_norm,
                     idx_k_norm,
                     idx_raw_k_ring: static_pool.alloc_zeroed(4 * 128 * 4)?,
-                    idx_block_k: qsa_idx_arena.take(qsa_idx_iter.next().expect("10 QSA layers")),
+                    idx_block_k: if vmm_idx_block_k {
+                        DeviceBuf::alloc_vmm_cow_reserved(&ctx, idx_block_k_bytes)?
+                    } else {
+                        qsa_idx_arena.take(qsa_idx_iter.next().expect("10 QSA layers"))
+                    },
                 });
             }
 
