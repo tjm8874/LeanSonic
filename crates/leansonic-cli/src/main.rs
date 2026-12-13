@@ -3844,6 +3844,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("bench-single-flight") => match serve_qwen4::cmd_bench_single_flight(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("quantize-flist") => match cmd_quantize_flist(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

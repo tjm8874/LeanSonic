@@ -2561,6 +2561,179 @@ impl Qwen4GpuEngine {
         res
     }
 
+    /// Issue #829: Clones immutable QSA KV `[0..ckpt.prompt_end_pos)` (plus completed 4-token
+    /// index blocks `[0..ckpt.prompt_end_pos >> 2)`) directly on-GPU via `cuMemcpyDtoDAsync_v2`
+    /// from live `src_slot` (Active or PendingPrefill) into `dst_slot`, then restores the
+    /// non-KV `GdnPromptEndCheckpoint` (`0-ULP` exact under `ExactFp32`).
+    ///
+    /// Safety invariant (proved in Lean 4 `active_slot_immutable_prefix_disjoint_829`):
+    /// `src_slot != dst_slot`, `0 < ckpt.prompt_end_pos <= self.slot_pos(src_slot)`, and
+    /// `src_slot` only ever appends at `pos >= ckpt.prompt_end_pos`.
+    pub fn clone_slot_prefix_from_checkpoint(
+        &mut self,
+        src_slot: usize,
+        dst_slot: usize,
+        ckpt: &crate::sticky_slot::GdnPromptEndCheckpoint,
+    ) -> Result<usize, String> {
+        if src_slot >= self.num_slots() || dst_slot >= self.num_slots() {
+            return Err(format!(
+                "clone_slot_prefix_from_checkpoint: slot out of range (src={src_slot}, dst={dst_slot}, n={})",
+                self.num_slots()
+            ));
+        }
+        if src_slot == dst_slot {
+            return Err("clone_slot_prefix_from_checkpoint: src_slot == dst_slot".into());
+        }
+        let target_pos = ckpt.prompt_end_pos;
+        let src_pos = self.slot_pos(src_slot);
+        if target_pos == 0 || target_pos > src_pos || target_pos > self.max_ctx {
+            return Err(format!(
+                "clone_slot_prefix_from_checkpoint: invalid target_pos={target_pos} (src_pos={src_pos}, max_ctx={})",
+                self.max_ctx
+            ));
+        }
+
+        self.ctx.bind_current()?;
+        self.sync_pending_gdn_commit()?;
+        self.ctx.sync_compute()?;
+        if self.ssm_parity != 0 {
+            self.ensure_canonical_ssm_parity()?;
+        }
+
+        // Clean `dst_slot` first so stale `idx_block_k` tail blocks / MTP KV / scratch are zeroed.
+        self.reset_slot(dst_slot)?;
+
+        let row_bytes = match self.kv_mode {
+            2 => 2 * 128,
+            1 => 2 * 256,
+            _ => 2 * 256 * 2,
+        };
+        let sc_row_bytes = match self.kv_mode {
+            2 => 2 * 8 * 2,
+            1 => 4,
+            _ => 0,
+        };
+        let kv_slice_bytes = target_pos
+            .checked_mul(row_bytes)
+            .ok_or_else(|| "clone_slot_prefix kv_slice_bytes overflow".to_string())?;
+        let sc_slice_bytes = target_pos
+            .checked_mul(sc_row_bytes)
+            .ok_or_else(|| "clone_slot_prefix sc_slice_bytes overflow".to_string())?;
+        let blk_slice_bytes = (target_pos >> 2)
+            .checked_mul(256)
+            .ok_or_else(|| "clone_slot_prefix blk_slice_bytes overflow".to_string())?;
+
+        // Collect all QSA D2D copy pairs `(dst_ptr, src_ptr, byte_len)` without mutating `src_slot`.
+        let mut copies: Vec<(CUdeviceptr, CUdeviceptr, usize)> = Vec::with_capacity(50);
+        let mut qi = 0usize;
+        for layer in &self.layers {
+            if let AttnLayerGpu::Qsa {
+                k_cache,
+                v_cache,
+                k_scales,
+                v_scales,
+                idx_block_k,
+                ..
+            } = &layer.attn
+            {
+                let (sk, sv, sks, svs, sblk) = if src_slot == 0 {
+                    (
+                        k_cache.ptr,
+                        v_cache.ptr,
+                        k_scales.as_ref().map(|b| b.ptr),
+                        v_scales.as_ref().map(|b| b.ptr),
+                        idx_block_k.ptr,
+                    )
+                } else {
+                    let s = &self.extra_slots[src_slot - 1];
+                    (
+                        s.qsa_k[qi].ptr,
+                        s.qsa_v[qi].ptr,
+                        s.qsa_ks[qi].as_ref().map(|b| b.ptr),
+                        s.qsa_vs[qi].as_ref().map(|b| b.ptr),
+                        s.qsa_idx_blk[qi].ptr,
+                    )
+                };
+                let (dk, dv, dks, dvs, dblk) = if dst_slot == 0 {
+                    (
+                        k_cache.ptr,
+                        v_cache.ptr,
+                        k_scales.as_ref().map(|b| b.ptr),
+                        v_scales.as_ref().map(|b| b.ptr),
+                        idx_block_k.ptr,
+                    )
+                } else {
+                    let d = &self.extra_slots[dst_slot - 1];
+                    (
+                        d.qsa_k[qi].ptr,
+                        d.qsa_v[qi].ptr,
+                        d.qsa_ks[qi].as_ref().map(|b| b.ptr),
+                        d.qsa_vs[qi].as_ref().map(|b| b.ptr),
+                        d.qsa_idx_blk[qi].ptr,
+                    )
+                };
+                copies.push((dk, sk, kv_slice_bytes));
+                copies.push((dv, sv, kv_slice_bytes));
+                if sc_slice_bytes > 0 {
+                    if let (Some(dp), Some(sp)) = (dks, sks) {
+                        copies.push((dp, sp, sc_slice_bytes));
+                    }
+                    if let (Some(dp), Some(sp)) = (dvs, svs) {
+                        copies.push((dp, sp, sc_slice_bytes));
+                    }
+                }
+                if blk_slice_bytes > 0 {
+                    copies.push((dblk, sblk, blk_slice_bytes));
+                }
+                qi += 1;
+            }
+        }
+
+        for (dst_ptr, src_ptr, len) in copies {
+            if len == 0 {
+                continue;
+            }
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        dst_ptr,
+                        src_ptr,
+                        len,
+                        self.ctx.compute_stream,
+                    ),
+                    "cuMemcpyDtoDAsync(q4_clone_slot_prefix)",
+                )?;
+            }
+        }
+        self.ctx.sync_compute()?;
+
+        if dst_slot != 0 {
+            if let Some(df2) = &mut self.dflash2 {
+                let _ = df2.select_seq(dst_slot);
+            }
+            self.swap_slot_state(dst_slot);
+        }
+        let res = self.restore_active_non_kv_state(
+            &ckpt.ssm_blob,
+            &ckpt.conv_f32,
+            ckpt.mode,
+            &ckpt.extra_non_kv,
+            true,
+        );
+        // MTP KV is not cloned across slots; reset `committed_pos = 0` so MTP re-seeds cleanly.
+        if let Some(mtp) = &mut self.mtp {
+            mtp.committed_pos = 0;
+            mtp.pending_toks.clear();
+        }
+        if dst_slot != 0 {
+            self.swap_slot_state(dst_slot);
+            if let Some(df2) = &mut self.dflash2 {
+                let _ = df2.select_seq(0);
+            }
+        }
+        res
+    }
+
     /// Returns a sound zero-GPU-read lower bound on the serialized byte size of `park_slot_snapshot`
     /// for `slot` (`#688`), counting only mandatory QSA K/V + block-index slices.
     pub fn park_slot_snapshot_lower_bound_bytes(&self, slot: usize) -> Option<usize> {

@@ -265,6 +265,34 @@ pub struct EvictedSlot {
     pub should_park: bool,
 }
 
+/// Minimum shared prefix length (tokens) required before a cold incoming request coalesces
+/// behind an in-flight leader (`#829`, mirrors Lean 4 `coldPrefixShareMinTokens829`).
+pub const COLD_PREFIX_SHARE_MIN_TOKENS: usize = 512;
+
+/// Pure predicate deciding whether a cold request (`reuse_len == 0`) should coalesce into
+/// `waiting_followers` behind an in-flight leader sharing `leader_lcp` leading tokens (`#829`).
+/// Mirrors Lean 4 `shouldCoalesceColdFollower829` in `ServingAndPrompt.lean`.
+#[inline]
+pub fn should_coalesce_cold_follower(
+    prompt_len: usize,
+    reuse_len: usize,
+    leader_lcp: usize,
+    min_tokens: usize,
+) -> bool {
+    reuse_len == 0
+        && prompt_len >= min_tokens
+        && leader_lcp >= min_tokens
+        && leader_lcp < prompt_len
+}
+
+/// Published immutable prefix metadata for an `Active` slot whose `[0..immutable_prefix_len)`
+/// QSA KV pages and checkpoint are strictly read-only while the slot decodes (`#829`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveImmutablePrefix {
+    pub tokens: Vec<u32>,
+    pub immutable_prefix_len: usize,
+}
+
 /// Zero-copy in-place sticky-slot table (`Free | Active | IdleCached`) with cost-aware
 /// long-context protection and starvation-free eviction (Issue #334, #438).
 ///
@@ -275,6 +303,7 @@ pub struct EvictedSlot {
 #[derive(Debug, Clone)]
 pub struct StickySlotTable {
     slots: Vec<StickySlotState>,
+    active_prefixes: Vec<Option<ActiveImmutablePrefix>>,
     tick: u64,
     policy: EvictionPolicy,
     pub total_acquisitions: u64,
@@ -291,6 +320,7 @@ impl StickySlotTable {
     pub fn with_policy(n_slots: usize, policy: EvictionPolicy) -> Self {
         Self {
             slots: vec![StickySlotState::Free; n_slots],
+            active_prefixes: vec![None; n_slots],
             tick: 0,
             policy,
             total_acquisitions: 0,
@@ -427,6 +457,7 @@ impl StickySlotTable {
                     _ => unreachable!(),
                 };
                 self.slots[slot_id] = StickySlotState::Active;
+                self.active_prefixes[slot_id] = None;
                 self.total_acquisitions += 1;
                 self.cache_hits += 1;
                 self.reused_tokens += reuse_len as u64;
@@ -469,6 +500,7 @@ impl StickySlotTable {
 
         if let Some((slot_id, reuse_len)) = best_hit {
             self.slots[slot_id] = StickySlotState::Active;
+            self.active_prefixes[slot_id] = None;
             self.total_acquisitions += 1;
             self.cache_hits += 1;
             self.reused_tokens += reuse_len as u64;
@@ -481,6 +513,7 @@ impl StickySlotTable {
             .position(|s| matches!(s, StickySlotState::Free))
         {
             self.slots[slot_id] = StickySlotState::Active;
+            self.active_prefixes[slot_id] = None;
             self.total_acquisitions += 1;
             return Some((
                 SlotAcquisition {
@@ -506,6 +539,7 @@ impl StickySlotTable {
 
         if let Some((slot_id, _)) = victim {
             let prev = std::mem::replace(&mut self.slots[slot_id], StickySlotState::Active);
+            self.active_prefixes[slot_id] = None;
             self.total_acquisitions += 1;
             let evicted = match prev {
                 StickySlotState::IdleCached { tokens, last_used } => {
@@ -606,6 +640,7 @@ impl StickySlotTable {
         if let Some((slot_id, target_pos)) = best_exact {
             let ckpt = store.get_for_slot(slot_id, prompt, target_pos)?;
             self.slots[slot_id] = StickySlotState::Active;
+            self.active_prefixes[slot_id] = None;
             self.total_acquisitions += 1;
             self.cache_hits += 1;
             self.reused_tokens += ckpt.prompt_end_pos as u64;
@@ -648,10 +683,199 @@ impl StickySlotTable {
         };
         let ckpt = store.get_for_slot_by_hash(slot_id, hash, target_pos)?;
         self.slots[slot_id] = StickySlotState::Active;
+        self.active_prefixes[slot_id] = None;
         self.total_acquisitions += 1;
         self.cache_hits += 1;
         self.reused_tokens += ckpt.prompt_end_pos as u64;
         Some((slot_id, ckpt, Some(eff)))
+    }
+
+    /// Publishes an immutable prefix `[0..prefix_tokens.len())` for an `Active` slot (`#829`).
+    /// Subsequent decode writes only touch `pos >= immutable_prefix_len`, so other slots can safely
+    /// clone `[0..pos)` QSA KV + checkpoint from `slot_id` with `0-ULP` parity.
+    pub fn register_active_immutable_prefix(&mut self, slot_id: usize, prefix_tokens: Vec<u32>) {
+        if slot_id >= self.slots.len()
+            || !matches!(self.slots[slot_id], StickySlotState::Active)
+            || prefix_tokens.is_empty()
+        {
+            return;
+        }
+        let len = prefix_tokens.len();
+        if let Some(existing) = &self.active_prefixes[slot_id] {
+            if existing.immutable_prefix_len >= len && existing.tokens[..len] == prefix_tokens[..] {
+                return;
+            }
+        }
+        self.active_prefixes[slot_id] = Some(ActiveImmutablePrefix {
+            tokens: prefix_tokens,
+            immutable_prefix_len: len,
+        });
+    }
+
+    /// Returns the currently published immutable prefix length for `slot_id` (`0` if none/inactive).
+    #[inline]
+    pub fn active_immutable_prefix_len(&self, slot_id: usize) -> usize {
+        if slot_id < self.slots.len() && matches!(self.slots[slot_id], StickySlotState::Active) {
+            self.active_prefixes[slot_id]
+                .as_ref()
+                .map_or(0, |p| p.immutable_prefix_len)
+        } else {
+            0
+        }
+    }
+
+    /// Scans `Active` slots with published immutable prefixes (`#829`) for the longest strict-prefix
+    /// `GdnPromptEndCheckpoint` (`0 < pos <= immutable_prefix_len` and `pos < prompt.len()`)
+    /// matching `prompt[..pos]`. Does NOT acquire or modify the source slot.
+    pub fn find_active_checkpoint_source(
+        &self,
+        prompt: &[u32],
+        store: &GdnPromptEndStore,
+    ) -> Option<(usize, usize)> {
+        if prompt.len() <= 1 {
+            return None;
+        }
+        let max_strict = prompt.len() - 1;
+        let mut best: Option<(usize, usize)> = None;
+        for (id, st) in self.slots.iter().enumerate() {
+            if !matches!(st, StickySlotState::Active) {
+                continue;
+            }
+            let Some(ap) = &self.active_prefixes[id] else {
+                continue;
+            };
+            let imm = ap.immutable_prefix_len.min(ap.tokens.len());
+            if imm == 0 {
+                continue;
+            }
+            let lcp = Self::common_prefix_len(&ap.tokens[..imm], prompt).min(max_strict);
+            if lcp == 0 {
+                continue;
+            }
+            if let Some(pos) = store.peek_longest_pos_for_slot(id, prompt, lcp) {
+                if pos <= imm && best.is_none_or(|(_, best_pos)| pos > best_pos) {
+                    best = Some((id, pos));
+                }
+            }
+        }
+        best
+    }
+
+    /// Acquires a `Free` slot or cost-aware-evicted `IdleCached` slot as a fresh destination slot
+    /// (never selects an `Active` slot — used for `#829` active-prefix cloning where `dst != src`).
+    pub fn acquire_destination_slot_for_clone(
+        &mut self,
+        reused_tokens_from_clone: usize,
+    ) -> Option<(usize, Option<EvictedSlot>)> {
+        if let Some(slot_id) = self
+            .slots
+            .iter()
+            .position(|s| matches!(s, StickySlotState::Free))
+        {
+            self.slots[slot_id] = StickySlotState::Active;
+            self.active_prefixes[slot_id] = None;
+            self.total_acquisitions += 1;
+            if reused_tokens_from_clone > 0 {
+                self.cache_hits += 1;
+                self.reused_tokens += reused_tokens_from_clone as u64;
+            }
+            return Some((slot_id, None));
+        }
+
+        let victim = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(id, st)| match st {
+                StickySlotState::IdleCached { tokens, last_used } => {
+                    Some((id, self.eviction_key(id, tokens.len(), *last_used)))
+                }
+                _ => None,
+            })
+            .min_by_key(|&(_, key)| key);
+
+        if let Some((slot_id, _)) = victim {
+            let prev = std::mem::replace(&mut self.slots[slot_id], StickySlotState::Active);
+            self.active_prefixes[slot_id] = None;
+            self.total_acquisitions += 1;
+            if reused_tokens_from_clone > 0 {
+                self.cache_hits += 1;
+                self.reused_tokens += reused_tokens_from_clone as u64;
+            }
+            let evicted = match prev {
+                StickySlotState::IdleCached { tokens, last_used } => {
+                    let should_park = tokens.len() >= self.policy.min_park_tokens;
+                    Some(EvictedSlot {
+                        slot_id,
+                        tokens,
+                        last_used,
+                        should_park,
+                    })
+                }
+                _ => None,
+            };
+            return Some((slot_id, evicted));
+        }
+        None
+    }
+
+    /// Read-only peek returning the longest `IdleCached` strict-prefix reuse length (exact or
+    /// respelled) without mutating slot state (`#829`).
+    pub fn peek_idle_strict_reuse_len(
+        &self,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> usize {
+        let mut best = 0usize;
+        for st in &self.slots {
+            if let StickySlotState::IdleCached { tokens, .. } = st {
+                let n = tokens.len();
+                if n > best && n < prompt.len() && prompt[..n] == tokens[..] {
+                    best = n;
+                }
+            }
+        }
+        if best > 0 {
+            return best;
+        }
+        if let Some(dec) = dec {
+            for st in &self.slots {
+                if let StickySlotState::IdleCached { tokens, .. } = st {
+                    if tokens.is_empty() {
+                        continue;
+                    }
+                    let m = reconcile_respelled_prefix(tokens, prompt, dec);
+                    if m.held_end == tokens.len() && m.prompt_end < prompt.len() {
+                        best = best.max(tokens.len());
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Read-only peek returning the longest `IdleCached` checkpoint reuse length (`#829`).
+    pub fn peek_idle_checkpoint_reuse_len(
+        &self,
+        prompt: &[u32],
+        store: &GdnPromptEndStore,
+    ) -> usize {
+        if prompt.len() <= 1 {
+            return 0;
+        }
+        let max_strict = prompt.len() - 1;
+        let mut best = 0usize;
+        for (id, st) in self.slots.iter().enumerate() {
+            if let StickySlotState::IdleCached { tokens, .. } = st {
+                let lcp = Self::common_prefix_len(tokens, prompt).min(max_strict);
+                if lcp > best {
+                    if let Some(pos) = store.peek_longest_pos_for_slot(id, prompt, lcp) {
+                        best = best.max(pos);
+                    }
+                }
+            }
+        }
+        best
     }
 
     /// Longest common prefix length between two token slices (`#668`).
@@ -696,6 +920,7 @@ impl StickySlotTable {
     /// Releases `slot_id` into `IdleCached` retaining its exact committed token history.
     pub fn release_cached(&mut self, slot_id: usize, committed_tokens: Vec<u32>) {
         debug_assert!(slot_id < self.slots.len());
+        self.active_prefixes[slot_id] = None;
         self.tick = self.tick.saturating_add(1);
         if committed_tokens.is_empty() {
             self.slots[slot_id] = StickySlotState::Free;
@@ -710,6 +935,7 @@ impl StickySlotTable {
     /// Releases `slot_id` as `Free` (e.g. after an error or explicit reset).
     pub fn release_free(&mut self, slot_id: usize) {
         debug_assert!(slot_id < self.slots.len());
+        self.active_prefixes[slot_id] = None;
         self.slots[slot_id] = StickySlotState::Free;
     }
 
@@ -1033,6 +1259,87 @@ mod tests {
         assert_eq!(restored.key.token_len, 16_384);
         assert_eq!(restored.snapshot.kv_bytes, ref_kv);
         assert_eq!(restored.snapshot.recurrent_bytes, ref_rec);
+    }
+
+    #[test]
+    fn single_flight_cold_follower_threshold_and_active_prefix_sharing_829() {
+        // 1. Threshold predicate matches Lean 4 `shouldCoalesceColdFollower829`:
+        assert!(!should_coalesce_cold_follower(
+            256,
+            0,
+            255,
+            COLD_PREFIX_SHARE_MIN_TOKENS
+        ));
+        assert!(!should_coalesce_cold_follower(
+            4096,
+            512,
+            2048,
+            COLD_PREFIX_SHARE_MIN_TOKENS
+        ));
+        assert!(!should_coalesce_cold_follower(
+            4096,
+            0,
+            511,
+            COLD_PREFIX_SHARE_MIN_TOKENS
+        ));
+        assert!(!should_coalesce_cold_follower(
+            4096,
+            0,
+            4096,
+            COLD_PREFIX_SHARE_MIN_TOKENS
+        ));
+        assert!(should_coalesce_cold_follower(
+            4096,
+            0,
+            512,
+            COLD_PREFIX_SHARE_MIN_TOKENS
+        ));
+        assert!(should_coalesce_cold_follower(
+            32_128,
+            0,
+            32_000,
+            COLD_PREFIX_SHARE_MIN_TOKENS
+        ));
+
+        // 2. Active-slot immutable prefix registration + checkpoint discovery + destination slot:
+        let mut tbl = StickySlotTable::new(4);
+        let mut store = GdnPromptEndStore::new(8);
+        let shared: Vec<u32> = (1..=1024).collect();
+        let mut p0 = shared.clone();
+        p0.extend(2000..2032);
+        let mut p1 = shared.clone();
+        p1.extend(3000..3032);
+
+        // Slot 0 becomes Active and publishes its immutable prefix [0..1024).
+        let acq0 = tbl.acquire(&p0).unwrap();
+        assert_eq!(acq0.slot_id, 0);
+        assert_eq!(tbl.active_immutable_prefix_len(0), 0);
+        tbl.register_active_immutable_prefix(0, shared.clone());
+        assert_eq!(tbl.active_immutable_prefix_len(0), 1024);
+        store.save_for_slot(
+            0,
+            2,
+            prefix_token_hash(&shared),
+            shared.len(),
+            GdnRestQuantMode::ExactFp32,
+            vec![1, 2, 3],
+            vec![0.5],
+            1,
+            1,
+            vec![],
+        );
+
+        // While Slot 0 is STILL Active, Follower p1 discovers (src=0, pos=1024) and acquires dst != 0.
+        let found = tbl.find_active_checkpoint_source(&p1, &store);
+        assert_eq!(found, Some((0, 1024)));
+        let (dst, evicted) = tbl.acquire_destination_slot_for_clone(1024).unwrap();
+        assert_ne!(dst, 0);
+        assert!(evicted.is_none());
+
+        // Releasing Slot 0 clears its Active immutable prefix entry.
+        tbl.release_cached(0, p0);
+        assert_eq!(tbl.active_immutable_prefix_len(0), 0);
+        assert_eq!(tbl.find_active_checkpoint_source(&p1, &store), None);
     }
 
     #[test]

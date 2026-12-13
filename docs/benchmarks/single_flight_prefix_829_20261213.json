@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "issue": 829,
+  "date": "2026-12-13",
+  "verdict": "KEEP_DEFAULT_ON",
+  "toggle_env": "LEANSONIC_SINGLE_FLIGHT_PREFIX",
+  "hardware": [
+    {
+      "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "arch": "sm_120a",
+      "driver": "595.99.02"
+    },
+    {
+      "gpu": "NVIDIA GeForce RTX 5070 Ti",
+      "vram_gb": 16,
+      "arch": "sm_120a",
+      "driver": "595.99.02"
+    }
+  ],
+  "model": "Qwen4-35B-A3B-NVFP4",
+  "kv_mode": "nvfp4",
+  "abba_pro5000_n5": {
+    "c8_32k_plus_128": {
+      "off_ttft_p50_ms": [6378.86, 6339.78, 6362.54, 6338.14, 6365.00],
+      "on_ttft_p50_ms": [1388.79, 1389.08, 1394.37, 1387.39, 1393.24],
+      "off_ttft_p95_ms": [10290.73, 10231.29, 10268.89, 10230.40, 10272.30],
+      "on_ttft_p95_ms": [1388.81, 1389.08, 1394.39, 1387.40, 1393.26],
+      "off_total_ms": [10421.55, 10336.22, 10373.22, 10334.81, 10377.17],
+      "on_total_ms": [1653.26, 1657.23, 1662.75, 1652.08, 1659.55],
+      "median_ttft_p50_speedup": 4.58,
+      "median_ttft_p95_speedup": 7.39,
+      "median_total_speedup": 6.26,
+      "abba_wins": "5/5",
+      "sha256_exact": true
+    },
+    "c16_32k_plus_128": {
+      "off_ttft_p50_ms": [11754.28, 11546.20, 11642.05, 11559.23, 11658.04],
+      "on_ttft_p50_ms": [1573.07, 1566.62, 1577.27, 1568.21, 1577.70],
+      "off_ttft_p95_ms": [21627.03, 20705.49, 20865.34, 20726.64, 20894.85],
+      "on_ttft_p95_ms": [1573.12, 1566.66, 1577.31, 1568.25, 1577.75],
+      "off_total_ms": [21732.04, 20807.66, 20967.30, 20828.74, 20996.50],
+      "on_total_ms": [2011.01, 2007.85, 2017.03, 2009.23, 2015.28],
+      "median_ttft_p50_speedup": 7.40,
+      "median_ttft_p95_speedup": 13.26,
+      "median_total_speedup": 10.43,
+      "abba_wins": "5/5",
+      "sha256_exact": true
+    },
+    "non_regression": {
+      "c1_solo_32k_off_median_ms": 1185.17,
+      "c1_solo_32k_on_median_ms": 1183.99,
+      "c4_pc0_4k_off_median_ms": 528.27,
+      "c4_pc0_4k_on_median_ms": 527.55
+    }
+  },
+  "rtx5070ti_16gb_zero_oom": {
+    "c4_16k_plus_128_on": { "ttft_p50_ms": 2747.23, "ttft_p95_ms": 2747.24, "total_ms": 3103.31, "oom": false },
+    "c8_16k_plus_128_on": { "ttft_p50_ms": 18561.68, "ttft_p95_ms": 18561.71, "total_ms": 19410.42, "oom": false },
+    "c4_32k_plus_128_on": { "ttft_p50_ms": 36729.15, "ttft_p95_ms": 36729.16, "total_ms": 37278.43, "oom": false }
+  },
+  "verification": {
+    "lean4_theorems": 3080,
+    "lean4_sorry": 0,
+    "parity_0ulp_16k_c4": true,
+    "parity_0ulp_32k_c8": true,
+    "parity_0ulp_64k_c4": true,
+    "parity_0ulp_stagger_active_16k_c8": true,
+    "stagger_active_follower_ttft_p50_ms": 169.71,
+    "parity_0ulp_cancel_promote_16k_c8": true,
+    "compute_sanitizer_memcheck_errors": 0,
+    "compute_sanitizer_synccheck_errors": 0
+  }
+}

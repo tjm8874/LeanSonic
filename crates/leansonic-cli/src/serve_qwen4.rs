@@ -29,9 +29,10 @@ use leansonic_core::serving::{
     DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 use leansonic_core::sticky_slot::{
-    prompt_park_exceeds_total_budget, resolve_prompt_park_budget_bytes, EditBoundaryTracker,
-    GdnPromptEndStore, GdnRestQuantMode, PromptParkKey, PromptParkPool, StickySlotTable,
-    TokenByteDecoder, EDIT_DEFAULT_CHUNK_ALIGN,
+    prompt_park_exceeds_total_budget, resolve_prompt_park_budget_bytes,
+    should_coalesce_cold_follower, EditBoundaryTracker, EvictedSlot, GdnPromptEndStore,
+    GdnRestQuantMode, PromptParkKey, PromptParkPool, StickySlotTable, TokenByteDecoder,
+    COLD_PREFIX_SHARE_MIN_TOKENS, EDIT_DEFAULT_CHUNK_ALIGN,
 };
 
 use crate::multiseq::f32_slice_sha256;
@@ -98,9 +99,11 @@ pub(crate) struct Q4SlotCacheManager {
     pub last_loop_passes: u32,
     pub ckpt_restores: u64,
     pub interior_ckpts_saved: u64,
+    pub active_prefix_clones: u64,
     pub park_restores: u64,
     pub respell_hits: u64,
     pub park_pre_rejected: u64,
+    pub single_flight_enabled: bool,
     #[cfg(test)]
     pub enable_spare_kv_reuse: bool,
 }
@@ -115,6 +118,10 @@ impl Q4SlotCacheManager {
         let env_val = std::env::var("LEANSONIC_GDN_REST_QUANT").ok();
         let gdn_mode = GdnRestQuantMode::resolve_for_kv(env_val.as_deref(), kv_is_nvfp4);
         let max_ckpt_entries = n_slots.saturating_mul(4).max(8);
+        let single_flight_enabled = std::env::var("LEANSONIC_SINGLE_FLIGHT_PREFIX")
+            .ok()
+            .as_deref()
+            != Some("0");
         Self {
             slots: StickySlotTable::new(n_slots),
             park_pool: PromptParkPool::new(park_budget_bytes),
@@ -126,11 +133,78 @@ impl Q4SlotCacheManager {
             last_loop_passes: 1,
             ckpt_restores: 0,
             interior_ckpts_saved: 0,
+            active_prefix_clones: 0,
             park_restores: 0,
             respell_hits: 0,
             park_pre_rejected: 0,
+            single_flight_enabled,
             #[cfg(test)]
             enable_spare_kv_reuse: true,
+        }
+    }
+
+    /// Read-only peek returning the longest immediately reusable prefix across `IdleCached`
+    /// slots, `IdleCached` checkpoints, and (when enabled) live `Active` immutable prefixes (`#829`).
+    pub fn peek_best_reuse_len(&self, prompt: &[u32], dec: Option<&dyn TokenByteDecoder>) -> usize {
+        let mut best = self.slots.peek_idle_strict_reuse_len(prompt, dec);
+        best = best.max(
+            self.slots
+                .peek_idle_checkpoint_reuse_len(prompt, &self.gdn_store),
+        );
+        if self.single_flight_enabled {
+            if let Some((_, pos)) = self
+                .slots
+                .find_active_checkpoint_source(prompt, &self.gdn_store)
+            {
+                best = best.max(pos);
+            }
+        }
+        best
+    }
+
+    fn handle_evicted_slot(
+        &mut self,
+        gpu: &mut Qwen4GpuEngine,
+        slot: usize,
+        evicted: Option<EvictedSlot>,
+        cur_loops: u32,
+    ) {
+        if let Some(ev) = evicted {
+            self.gdn_store.purge_slot(ev.slot_id);
+            if ev.should_park
+                && self.park_pool.budget_bytes() > 0
+                && gpu.slot_pos(ev.slot_id) == ev.tokens.len()
+            {
+                let lb = gpu.park_slot_snapshot_lower_bound_bytes(ev.slot_id);
+                if prompt_park_exceeds_total_budget(lb, self.park_pool.budget_bytes()) {
+                    self.park_pre_rejected += 1;
+                } else {
+                    #[cfg(test)]
+                    let spare_kv_buf = if self.enable_spare_kv_reuse {
+                        self.park_pool.take_spare_kv_buf()
+                    } else {
+                        None
+                    };
+                    #[cfg(not(test))]
+                    let spare_kv_buf = self.park_pool.take_spare_kv_buf();
+                    if let Ok(snap) =
+                        gpu.park_slot_snapshot_with_buf(ev.slot_id, self.gdn_mode, spare_kv_buf)
+                    {
+                        let key = PromptParkKey::from_tokens_with_loop(
+                            &self.model_key,
+                            &self.quant_mode,
+                            &ev.tokens,
+                            "",
+                            cur_loops,
+                        );
+                        if self.park_pool.park(key, ev.tokens, snap) {
+                            self.slots.auto_parked_evictions += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            self.gdn_store.purge_slot(slot);
         }
     }
 
@@ -210,6 +284,38 @@ impl Q4SlotCacheManager {
                     }
                 }
             }
+            // Issue #829: Active-slot immutable prefix sharing — when an `Active` or leader slot
+            // has published an immutable prefix checkpoint `[0..target_pos)` in `GdnPromptEndStore`,
+            // acquire a distinct destination slot and clone QSA KV via on-GPU `cuMemcpyDtoDAsync_v2`
+            // + restore the non-KV checkpoint (`0-ULP` exact, zero impact on the live `src_slot`).
+            if self.single_flight_enabled {
+                if let Some((src_slot, target_pos)) = self
+                    .slots
+                    .find_active_checkpoint_source(prompt, &self.gdn_store)
+                {
+                    if let Some((dst_slot, evicted)) =
+                        self.slots.acquire_destination_slot_for_clone(target_pos)
+                    {
+                        self.handle_evicted_slot(gpu, dst_slot, evicted, cur_loops);
+                        let clone_res = self
+                            .gdn_store
+                            .get_for_slot(src_slot, prompt, target_pos)
+                            .map(|ckpt| {
+                                gpu.clone_slot_prefix_from_checkpoint(src_slot, dst_slot, ckpt)
+                            });
+                        if let Some(Ok(restored_pos)) = clone_res {
+                            if restored_pos == target_pos {
+                                self.active_prefix_clones += 1;
+                                return Ok((dst_slot, restored_pos, None));
+                            }
+                        }
+                        // Fail-closed: reset destination slot if clone failed.
+                        self.gdn_store.purge_slot(dst_slot);
+                        gpu.reset_slot(dst_slot)?;
+                        return Ok((dst_slot, 0, None));
+                    }
+                }
+            }
         }
 
         let (acq, evicted, eff_sticky) = self
@@ -251,46 +357,7 @@ impl Q4SlotCacheManager {
 
         // Step 2 — Evicted GPU capture & park (Track 3 `Tessera #2007`: purge checkpoints bound to
         // the evicted/reused slot immediately).
-        if let Some(ev) = evicted {
-            self.gdn_store.purge_slot(ev.slot_id);
-            if ev.should_park
-                && self.park_pool.budget_bytes() > 0
-                && gpu.slot_pos(ev.slot_id) == ev.tokens.len()
-            {
-                // Issue #688: Sound zero-GPU-read lower-bound check against TOTAL pool budget
-                // before initiating synchronous GPU D2H capture; preserves LRU eviction for
-                // entries <= total budget while eliminating guaranteed-discarded D2H transfers.
-                let lb = gpu.park_slot_snapshot_lower_bound_bytes(ev.slot_id);
-                if prompt_park_exceeds_total_budget(lb, self.park_pool.budget_bytes()) {
-                    self.park_pre_rejected += 1;
-                } else {
-                    #[cfg(test)]
-                    let spare_kv_buf = if self.enable_spare_kv_reuse {
-                        self.park_pool.take_spare_kv_buf()
-                    } else {
-                        None
-                    };
-                    #[cfg(not(test))]
-                    let spare_kv_buf = self.park_pool.take_spare_kv_buf();
-                    if let Ok(snap) =
-                        gpu.park_slot_snapshot_with_buf(ev.slot_id, self.gdn_mode, spare_kv_buf)
-                    {
-                        let key = PromptParkKey::from_tokens_with_loop(
-                            &self.model_key,
-                            &self.quant_mode,
-                            &ev.tokens,
-                            "",
-                            cur_loops,
-                        );
-                        if self.park_pool.park(key, ev.tokens, snap) {
-                            self.slots.auto_parked_evictions += 1;
-                        }
-                    }
-                }
-            }
-        } else {
-            self.gdn_store.purge_slot(slot);
-        }
+        self.handle_evicted_slot(gpu, slot, evicted, cur_loops);
 
         // Step 3 — Synchronous H2D restore of the popped incoming snapshot; on success recycle
         // its cleared pageable `kv_bytes` buffer (<= min(2 GiB, budget/2, free)) for the next
@@ -328,13 +395,14 @@ impl Q4SlotCacheManager {
     pub const PROMPT_END_MIN_TOKENS: usize = 512;
 
     pub fn save_prompt_end(&mut self, gpu: &mut Qwen4GpuEngine, slot: usize, prompt: &[u32]) {
-        if prompt.len() >= Self::PROMPT_END_MIN_TOKENS && gpu.slot_pos(slot) == prompt.len() {
-            let _ = gpu.save_slot_prompt_end_checkpoint(
-                slot,
-                prompt,
-                self.gdn_mode,
-                &mut self.gdn_store,
-            );
+        if prompt.len() >= Self::PROMPT_END_MIN_TOKENS
+            && gpu.slot_pos(slot) == prompt.len()
+            && gpu
+                .save_slot_prompt_end_checkpoint(slot, prompt, self.gdn_mode, &mut self.gdn_store)
+                .is_ok()
+        {
+            self.slots
+                .register_active_immutable_prefix(slot, prompt.to_vec());
         }
     }
 
@@ -344,9 +412,10 @@ impl Q4SlotCacheManager {
         self.edit_tracker.recommended_ckpt(prompt, reuse_len)
     }
 
-    /// Issue #787: Captures an interior prefix checkpoint at `prefix.len() == gpu.slot_pos(slot)`
+    /// Issue #787 + #829: Captures an interior prefix checkpoint at `prefix.len() == gpu.slot_pos(slot)`
     /// into the existing bounded `GdnPromptEndStore` (disjoint bucket namespace so prompt-end
-    /// capture in the same 512-token bucket never overwrites it).
+    /// capture in the same 512-token bucket never overwrites it) and registers the slot's
+    /// immutable prefix for live `Active`-slot sharing.
     pub fn save_interior_checkpoint(
         &mut self,
         gpu: &mut Qwen4GpuEngine,
@@ -360,6 +429,8 @@ impl Q4SlotCacheManager {
                 .is_ok()
         {
             self.interior_ckpts_saved += 1;
+            self.slots
+                .register_active_immutable_prefix(slot, prefix.to_vec());
         }
     }
 
@@ -385,12 +456,25 @@ struct Q4PendingPrefill {
     has_yielded: bool,
     completed_chunks: usize,
     interior_ckpt_pos: Option<usize>,
+    share_ckpt_pos: Option<usize>,
     wait_rounds: usize,
     max_new: usize,
     starts_in_thinking: bool,
     reasoning_budget_tokens: Option<usize>,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
+}
+
+impl Q4PendingPrefill {
+    #[inline]
+    fn next_ckpt_pos(&self) -> Option<usize> {
+        match (self.interior_ckpt_pos, self.share_ckpt_pos) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Explicit continuous-batch speculative execution mode (`#669` Track 1, `kindlingai/tessera#2784`).
@@ -538,26 +622,113 @@ fn qwen4_scheduler(
     );
     let mut active: Vec<Q4Active> = Vec::new();
     let mut pending: Vec<Q4PendingPrefill> = Vec::new();
+    let mut waiting_followers: Vec<Q4Job> = Vec::new();
     let mut spec_mode = BatchSpecMode::Shared;
     let chunk_size = yield_cfg.chunk_rows.max(1);
 
     loop {
-        // Admit incoming requests into sticky/checkpoint/free slots (block only when completely idle).
-        loop {
-            let job = if active.is_empty() && pending.is_empty() {
-                match rx.recv() {
-                    Ok(j) => j,
-                    Err(_) => return,
-                }
-            } else if cache.slots.has_available() {
-                match rx.try_recv() {
-                    Ok(j) => j,
-                    Err(_) => break,
+        // Issue #714 + #829: Purge cancelled pending/active slots and disconnected pre-slot
+        // followers BEFORE admission so a cancelled leader is immediately replaced on the same tick.
+        waiting_followers.retain(|j| !j.cancel.load(Ordering::Relaxed));
+
+        let mut live_pending = Vec::with_capacity(pending.len());
+        for p in pending.drain(..) {
+            if p.cancel.load(Ordering::Relaxed) {
+                if p.cursor > 0 && gpu.slot_pos(p.slot) == p.cursor {
+                    cache
+                        .slots
+                        .release_cached(p.slot, p.prompt[..p.cursor].to_vec());
+                } else if p.completed_chunks > 0
+                    && gpu.slot_pos(p.slot)
+                        == p.completed_chunks
+                            .saturating_mul(chunk_size)
+                            .min(p.prompt.len())
+                {
+                    cache.slots.release_cancelled_prefix_checkpoint(
+                        p.slot,
+                        &p.prompt,
+                        p.completed_chunks,
+                        chunk_size,
+                    );
+                } else {
+                    cache.release_error(p.slot);
                 }
             } else {
-                break;
-            };
+                live_pending.push(p);
+            }
+        }
+        pending = live_pending;
+
+        let mut live_active = Vec::with_capacity(active.len());
+        for a in active.drain(..) {
+            if a.cancel.load(Ordering::Relaxed) {
+                let _ = spec_mode.demote_to_shared(&mut gpu);
+                cache.release_completed(&gpu, a.slot, a.hist);
+            } else {
+                live_active.push(a);
+            }
+        }
+        active = live_active;
+
+        // Collect queued incoming requests (block only when completely idle).
+        let mut incoming: Vec<Q4Job> = Vec::new();
+        if active.is_empty() && pending.is_empty() && waiting_followers.is_empty() {
+            match rx.recv() {
+                Ok(j) => incoming.push(j),
+                Err(_) => return,
+            }
+        }
+        while incoming.len() < 256 {
+            match rx.try_recv() {
+                Ok(j) => incoming.push(j),
+                Err(_) => break,
+            }
+        }
+
+        // Issue #829 (Single-Flight Cold-Prefix Coalescing & Pre-Slot Follower Queue):
+        // Re-evaluate `waiting_followers` first (for immediate wakeup/promotion), then `incoming`.
+        let mut candidates: Vec<Q4Job> =
+            Vec::with_capacity(waiting_followers.len() + incoming.len());
+        candidates.append(&mut waiting_followers);
+        candidates.append(&mut incoming);
+
+        for job in candidates {
             if job.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            if cache.single_flight_enabled && job.prompt.len() >= COLD_PREFIX_SHARE_MIN_TOKENS {
+                let existing_reuse = cache.peek_best_reuse_len(&job.prompt, Some(tok.as_ref()));
+                if existing_reuse == 0 {
+                    let mut best_leader: Option<(usize, usize)> = None;
+                    for (idx, leader) in pending.iter().enumerate() {
+                        let max_strict = leader
+                            .prompt
+                            .len()
+                            .saturating_sub(1)
+                            .min(job.prompt.len().saturating_sub(1));
+                        let lcp = StickySlotTable::common_prefix_len(&leader.prompt, &job.prompt)
+                            .min(max_strict);
+                        if should_coalesce_cold_follower(
+                            job.prompt.len(),
+                            existing_reuse,
+                            lcp,
+                            COLD_PREFIX_SHARE_MIN_TOKENS,
+                        ) && leader.cursor < lcp
+                            && best_leader.is_none_or(|(_, best_l)| lcp > best_l)
+                        {
+                            best_leader = Some((idx, lcp));
+                        }
+                    }
+                    if let Some((leader_idx, lcp)) = best_leader {
+                        let lp = &mut pending[leader_idx];
+                        lp.share_ckpt_pos = Some(lp.share_ckpt_pos.map_or(lcp, |old| old.min(lcp)));
+                        waiting_followers.push(job);
+                        continue;
+                    }
+                }
+            }
+            if !cache.slots.has_available() {
+                waiting_followers.push(job);
                 continue;
             }
             match cache.acquire_and_prepare_respelled(&mut gpu, &job.prompt, Some(tok.as_ref())) {
@@ -592,6 +763,7 @@ fn qwen4_scheduler(
                         has_yielded: false,
                         completed_chunks: reuse_len / chunk_size,
                         interior_ckpt_pos,
+                        share_ckpt_pos: None,
                         wait_rounds: 0,
                         max_new: job_max_new,
                         starts_in_thinking: job.starts_in_thinking,
@@ -605,43 +777,6 @@ fn qwen4_scheduler(
                 }
             }
         }
-
-        // Issue #714 (`basalt#2219` cancel propagation): immediately purge cancelled pending
-        // prefills and active decode slots before launching any GPU work.
-        let mut live_pending = Vec::with_capacity(pending.len());
-        for p in pending.drain(..) {
-            if p.cancel.load(Ordering::Relaxed) {
-                if p.completed_chunks > 0
-                    && gpu.slot_pos(p.slot)
-                        == p.completed_chunks
-                            .saturating_mul(chunk_size)
-                            .min(p.prompt.len())
-                {
-                    cache.slots.release_cancelled_prefix_checkpoint(
-                        p.slot,
-                        &p.prompt,
-                        p.completed_chunks,
-                        chunk_size,
-                    );
-                } else {
-                    cache.release_error(p.slot);
-                }
-            } else {
-                live_pending.push(p);
-            }
-        }
-        pending = live_pending;
-
-        let mut live_active = Vec::with_capacity(active.len());
-        for a in active.drain(..) {
-            if a.cancel.load(Ordering::Relaxed) {
-                let _ = spec_mode.demote_to_shared(&mut gpu);
-                cache.release_completed(&gpu, a.slot, a.hist);
-            } else {
-                live_active.push(a);
-            }
-        }
-        active = live_active;
 
         // Issue #669 Track 1 (`tessera#2784` guard): any incoming/pending prefill or resume while
         // in `Solo(_)` MUST pass through `demote_to_shared` before touching shared GPU scratch.
@@ -663,7 +798,7 @@ fn qwen4_scheduler(
         //   and track per-prompt `wait_rounds` so any non-short prompt hitting
         //   `SHORT_FOLD_MAX_LONG_WAIT_ROUNDS` (`3`) is forced ahead of short/medium arrivals.
         let has_long_pending = pending.iter().any(|p| {
-            !can_fold_prefill_delta(p.prompt.len(), p.cursor, p.has_yielded, p.interior_ckpt_pos)
+            !can_fold_prefill_delta(p.prompt.len(), p.cursor, p.has_yielded, p.next_ckpt_pos())
         });
         let pre_fold_metas: Vec<PendingPrefillMeta> = pending
             .iter()
@@ -687,7 +822,7 @@ fn qwen4_scheduler(
         if !force_long {
             let mut folded_batch = Vec::new();
             while let Some(idx) = pending.iter().position(|p| {
-                can_fold_prefill_delta(p.prompt.len(), p.cursor, p.has_yielded, p.interior_ckpt_pos)
+                can_fold_prefill_delta(p.prompt.len(), p.cursor, p.has_yielded, p.next_ckpt_pos())
                     && can_fold_short_within_budget(
                         folded_tokens,
                         p.prompt.len().saturating_sub(p.cursor),
@@ -804,7 +939,7 @@ fn qwen4_scheduler(
                     waiting.prompt.len(),
                     waiting.cursor,
                     waiting.has_yielded,
-                    waiting.interior_ckpt_pos,
+                    waiting.next_ckpt_pos(),
                 ) && (idx < pick_idx || waiting.has_yielded)
                 {
                     waiting.wait_rounds = waiting.wait_rounds.saturating_add(1);
@@ -814,7 +949,8 @@ fn qwen4_scheduler(
             let step_len =
                 next_prefill_slice_len(active.len(), p.prompt.len(), p.cursor, yield_cfg);
             let raw_end = (p.cursor + step_len).min(p.prompt.len());
-            let end = match p.interior_ckpt_pos {
+            let next_ckpt = p.next_ckpt_pos();
+            let end = match next_ckpt {
                 Some(cp) if p.cursor < cp && cp < p.prompt.len() => raw_end.min(cp),
                 _ => raw_end,
             };
@@ -825,10 +961,17 @@ fn qwen4_scheduler(
                 Ok(tok) => {
                     p.cursor = end;
                     p.completed_chunks = p.cursor / chunk_size;
-                    if let Some(cp) = p.interior_ckpt_pos {
+                    let mut paused_for_share = false;
+                    if let Some(cp) = next_ckpt {
                         if p.cursor == cp && !is_last {
                             cache.save_interior_checkpoint(&mut gpu, p.slot, &p.prompt[..cp]);
-                            p.interior_ckpt_pos = None;
+                            if p.interior_ckpt_pos == Some(cp) {
+                                p.interior_ckpt_pos = None;
+                            }
+                            if p.share_ckpt_pos == Some(cp) {
+                                p.share_ckpt_pos = None;
+                                paused_for_share = true;
+                            }
                         }
                     }
                     if let Ok(mut st) = yield_stats.lock() {
@@ -862,7 +1005,12 @@ fn qwen4_scheduler(
                     } else {
                         // Re-insert yielded prompt ahead of unyielded prompts (shortest yielded
                         // first) while preserving other yielded prompts' accumulated `wait_rounds`.
-                        p.has_yielded = true;
+                        // When paused solely to publish a `#829` single-flight checkpoint while
+                        // `active.is_empty()`, keep `has_yielded = false` so leader + followers
+                        // fold their short suffixes together into one ragged wave!
+                        if !(paused_for_share && active.is_empty()) {
+                            p.has_yielded = true;
+                        }
                         let rem_metas: Vec<PendingPrefillMeta> = pending
                             .iter()
                             .map(|w| PendingPrefillMeta {
@@ -901,7 +1049,7 @@ fn qwen4_scheduler(
                     waiting.prompt.len(),
                     waiting.cursor,
                     waiting.has_yielded,
-                    waiting.interior_ckpt_pos,
+                    waiting.next_ckpt_pos(),
                 ) {
                     waiting.wait_rounds = waiting.wait_rounds.saturating_add(1);
                 }
@@ -1480,6 +1628,304 @@ pub fn cmd_bench_prefill_yield(args: &[String]) -> Result<(), String> {
     println!(
         "[bench-prefill-yield] C={decode_slots} long_tokens={long_tokens} yield_chunk={yield_chunk} windows={decode_windows} pf_chunks={pf_chunks} | pf_ms={pf_total_ms:.2} ({pf_tok_s:.1} tok/s) | ITL mean={mean_itl:.2}ms p95={p95_itl:.2}ms p99={p99_itl:.2}ms max={max_itl:.2}ms | parity_0ulp={parity_ok} sha256={cand_sha}"
     );
+    Ok(())
+}
+
+/// Issue #829: Real-scheduler cold-burst single-flight & active-slot prefix sharing benchmark +
+/// `0-ULP` parity + mid-flight leader/follower cancellation harness (`leansonic bench-single-flight`).
+pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
+    let mut weights_dir: Option<String> = None;
+    let mut n_slots: usize = 8;
+    let mut prefix_len: usize = 32_768;
+    let mut suffix_len: usize = 128;
+    let mut gen_tokens: usize = 16;
+    let mut single_flight = true;
+    let mut non_shared = false;
+    let mut check_parity = false;
+    let mut test_cancel = false;
+    let mut stagger_after_first = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-w" | "--weights" => {
+                i += 1;
+                weights_dir = Some(args.get(i).cloned().ok_or("missing --weights")?);
+            }
+            "--slots" | "--seqs" => {
+                i += 1;
+                n_slots = args
+                    .get(i)
+                    .ok_or("missing --slots")?
+                    .parse()
+                    .map_err(|_| "invalid --slots")?;
+            }
+            "--prefix-len" => {
+                i += 1;
+                prefix_len = args
+                    .get(i)
+                    .ok_or("missing --prefix-len")?
+                    .parse()
+                    .map_err(|_| "invalid --prefix-len")?;
+            }
+            "--suffix-len" => {
+                i += 1;
+                suffix_len = args
+                    .get(i)
+                    .ok_or("missing --suffix-len")?
+                    .parse()
+                    .map_err(|_| "invalid --suffix-len")?;
+            }
+            "--gen" => {
+                i += 1;
+                gen_tokens = args
+                    .get(i)
+                    .ok_or("missing --gen")?
+                    .parse()
+                    .map_err(|_| "invalid --gen")?;
+            }
+            "--no-single-flight" => single_flight = false,
+            "--non-shared" => non_shared = true,
+            "--check" => check_parity = true,
+            "--test-cancel" => test_cancel = true,
+            "--stagger-active" => stagger_after_first = true,
+            other => return Err(format!("unrecognized bench-single-flight flag `{other}`")),
+        }
+        i += 1;
+    }
+
+    let dir_str = weights_dir.ok_or("bench-single-flight requires --weights <dir>")?;
+    let dir = Path::new(&dir_str);
+    let tok_path = if dir.join("tokenizer.json").exists() {
+        dir.join("tokenizer.json")
+    } else {
+        dir.join("tokenizer-compat").join("tokenizer.json")
+    };
+    let tok = Arc::new(
+        QwenBpeTokenizer::load_from_file(&tok_path)
+            .map_err(|e| format!("load tokenizer {}: {e}", tok_path.display()))?,
+    );
+    let max_ctx = (prefix_len + suffix_len + gen_tokens + 256).max(8192);
+
+    // Deterministic synthetic token prompts (`C` slots).
+    let base_seq: [u32; 16] = [
+        151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 151645, 198, 151644, 872, 198, 3838,
+        374,
+    ];
+    let shared_prefix: Vec<u32> = (0..prefix_len)
+        .map(|k| base_seq[k % base_seq.len()] + ((k / 16) as u32 % 7))
+        .collect();
+    let prompts: Vec<Vec<u32>> = (0..n_slots)
+        .map(|s| {
+            let mut v = Vec::with_capacity(prefix_len + suffix_len);
+            if non_shared {
+                for k in 0..prefix_len {
+                    v.push(1000 + ((k + s * 997) as u32 % 40_000));
+                }
+            } else {
+                v.extend_from_slice(&shared_prefix);
+            }
+            if !(stagger_after_first && s == 0) {
+                for k in 0..suffix_len {
+                    v.push(5000 + ((s * 257 + k * 13) as u32 % 30_000));
+                }
+            }
+            v
+        })
+        .collect();
+
+    // Optional solo C=1 0-ULP reference for every slot.
+    let mut ref_outputs: Vec<Vec<u32>> = Vec::new();
+    let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+    gpu.init_slots(n_slots.max(1))?;
+    if check_parity {
+        for p in &prompts {
+            gpu.reset_slot(0)?;
+            let mut cur = gpu.prefill_slot_chunk(0, p, true)?;
+            let mut out = Vec::with_capacity(gen_tokens);
+            let mut in_think = false;
+            for _ in 0..gen_tokens {
+                if should_stop_qwen4_chat_token(cur, in_think) {
+                    break;
+                }
+                if cur == QWEN_TOK_THINK_OPEN {
+                    in_think = true;
+                } else if cur == QWEN_TOK_THINK_CLOSE {
+                    in_think = false;
+                }
+                out.push(cur);
+                if out.len() >= gen_tokens {
+                    break;
+                }
+                cur = gpu.forward_batch_decode_slots(&[0], &[cur])?[0];
+            }
+            ref_outputs.push(out);
+        }
+        // Reset ALL slots completely cold before launching the real scheduler!
+        for s in 0..n_slots {
+            gpu.reset_slot(s)?;
+        }
+    }
+
+    std::env::set_var(
+        "LEANSONIC_SINGLE_FLIGHT_PREFIX",
+        if single_flight { "1" } else { "0" },
+    );
+
+    let (tx, rx) = mpsc::channel::<Q4Job>();
+    let yield_stats = Arc::new(Mutex::new(PrefillYieldStats::default()));
+    let yield_cfg = PrefillYieldConfig::default();
+    let stats_bg = Arc::clone(&yield_stats);
+    let tok_bg = Arc::clone(&tok);
+    let sched_handle = thread::spawn(move || {
+        qwen4_scheduler(gpu, tok_bg, rx, n_slots, yield_cfg, 0, stats_bg);
+    });
+
+    let t_burst = Instant::now();
+    let mut rxs: Vec<Option<Receiver<Q4Event>>> = Vec::with_capacity(n_slots);
+    let mut cancels: Vec<Arc<AtomicBool>> = Vec::with_capacity(n_slots);
+    let mut launch_times: Vec<Instant> = Vec::with_capacity(n_slots);
+
+    for (s, prompt) in prompts.iter().enumerate() {
+        if stagger_after_first && s == 1 {
+            // Wait until slot 0 emits its first token (enters Active decode) so followers 1..C-1
+            // specifically exercise live Active-slot immutable prefix cloning!
+            if let Some(rx0) = rxs[0].as_ref() {
+                let first = rx0
+                    .recv()
+                    .map_err(|_| "slot 0 channel closed".to_string())?;
+                if let Q4Event::Error(e) = first {
+                    return Err(format!("slot 0 error: {e}"));
+                }
+            }
+        }
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        launch_times.push(Instant::now());
+        tx.send(Q4Job {
+            prompt: prompt.clone(),
+            max_new: gen_tokens,
+            starts_in_thinking: false,
+            reasoning_budget_tokens: None,
+            cancel: Arc::clone(&cancel),
+            events: ev_tx,
+        })
+        .map_err(|_| "scheduler channel closed".to_string())?;
+        rxs.push(Some(ev_rx));
+        cancels.push(cancel);
+    }
+
+    if test_cancel && n_slots >= 3 {
+        // Cancel Follower 1 immediately (before slot acquisition) and Leader 0 after 15ms
+        // (mid-prefill) to verify zero-slot follower drop + immediate live leader promotion!
+        cancels[1].store(true, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(15));
+        cancels[0].store(true, Ordering::Relaxed);
+    }
+
+    let mut ttfts_ms: Vec<f64> = Vec::new();
+    let mut outputs: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
+    let mut parity_ok = true;
+    let mut first_mismatch: Option<usize> = None;
+
+    // Collect every slot's token stream in parallel threads so TTFT timestamps are exact!
+    let mut collectors = Vec::new();
+    for (s, rx_opt) in rxs.into_iter().enumerate() {
+        let Some(ev_rx) = rx_opt else { continue };
+        let t0 = launch_times[s];
+        let is_cancelled = test_cancel && n_slots >= 3 && (s == 0 || s == 1);
+        let skip_first_already_read = stagger_after_first && s == 0;
+        collectors.push(thread::spawn(
+            move || -> Result<(usize, f64, Vec<u32>), String> {
+                let mut toks = Vec::new();
+                let mut ttft: Option<f64> = None;
+                while let Ok(ev) = ev_rx.recv() {
+                    match ev {
+                        Q4Event::Token(t) => {
+                            if ttft.is_none() {
+                                ttft = Some(t0.elapsed().as_secs_f64() * 1e3);
+                            }
+                            toks.push(t);
+                        }
+                        Q4Event::Done(_) => break,
+                        Q4Event::Error(e) => return Err(format!("slot {s} error: {e}")),
+                    }
+                }
+                if is_cancelled || skip_first_already_read {
+                    Ok((s, ttft.unwrap_or(0.0), toks))
+                } else {
+                    Ok((s, ttft.unwrap_or(t0.elapsed().as_secs_f64() * 1e3), toks))
+                }
+            },
+        ));
+    }
+
+    for h in collectors {
+        let (s, ttft, toks) = h.join().map_err(|_| "collector thread panicked")??;
+        let is_cancelled = test_cancel && n_slots >= 3 && (s == 0 || s == 1);
+        if !(is_cancelled || (stagger_after_first && s == 0)) {
+            ttfts_ms.push(ttft);
+        }
+        outputs[s] = toks;
+    }
+
+    let total_ms = t_burst.elapsed().as_secs_f64() * 1e3;
+    drop(tx);
+    let _ = sched_handle.join();
+
+    if check_parity {
+        for s in 0..n_slots {
+            if (test_cancel && n_slots >= 3 && (s == 0 || s == 1))
+                || (stagger_after_first && s == 0)
+            {
+                continue;
+            }
+            if outputs[s] != ref_outputs[s] {
+                parity_ok = false;
+                let diff_pos = outputs[s]
+                    .iter()
+                    .zip(ref_outputs[s].iter())
+                    .position(|(a, b)| a != b);
+                eprintln!(
+                    "[bench-single-flight DIAG] slot={s} diff_pos={diff_pos:?} got_len={} ref_len={} got={:?} ref={:?}",
+                    outputs[s].len(),
+                    ref_outputs[s].len(),
+                    &outputs[s][..outputs[s].len().min(6)],
+                    &ref_outputs[s][..ref_outputs[s].len().min(6)],
+                );
+                if first_mismatch.is_none() {
+                    first_mismatch = Some(s);
+                }
+            }
+        }
+    }
+
+    ttfts_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p50 = ttfts_ms.get(ttfts_ms.len() / 2).copied().unwrap_or(0.0);
+    let p95 = ttfts_ms
+        .get(((ttfts_ms.len() * 95) / 100).min(ttfts_ms.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(0.0);
+    let mut flat_bytes = Vec::new();
+    for (s, out) in outputs.iter().enumerate() {
+        if test_cancel && n_slots >= 3 && (s == 0 || s == 1) {
+            continue;
+        }
+        for &t in out {
+            flat_bytes.extend_from_slice(&t.to_le_bytes());
+        }
+    }
+    let sha = leansonic_core::sha256::sha256_hex(&flat_bytes);
+
+    println!(
+        "[bench-single-flight] sf={single_flight} non_shared={non_shared} stagger_active={stagger_after_first} test_cancel={test_cancel} C={n_slots} prefix={prefix_len} suffix={suffix_len} gen={gen_tokens} | ttft_p50={p50:.2}ms ttft_p95={p95:.2}ms total={total_ms:.2}ms | parity_0ulp={parity_ok} mismatch={first_mismatch:?} sha256={sha}"
+    );
+    if check_parity && !parity_ok {
+        return Err(format!(
+            "bench-single-flight 0-ULP parity FAIL on slot {:?}",
+            first_mismatch
+        ));
+    }
     Ok(())
 }
 

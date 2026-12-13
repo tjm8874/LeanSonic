@@ -913,3 +913,18 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `cached_prefix_ragged_fold_and_yielded_sep_801` in
   `spec/LeanSonic/Proofs/ServingAndPrompt.lean` were authored completely from scratch for
   LeanSonic; zero external code was copied.
+
+## Concurrent Cold-Prefix Single-Flight Leader Election & Active-Slot Prefix Sharing (`#829`)
+
+- **Clean-room inspiration:** `jesdga95/basalt` (`PR #2553`, MIT License — *serve, core: share
+  session prefixes across concurrent requests*) — electing a single in-flight prefill leader for
+  concurrent cold requests sharing a common prefix while parking followers without consuming GPU
+  slots, and sharing immutable prefixes from live `Active` slots. `StickySlotTable` active
+  immutable prefix registration (`crates/leansonic-core/src/sticky_slot.rs`), on-GPU
+  `cuMemcpyDtoDAsync_v2` prefix cloning (`Qwen4GpuEngine::clone_slot_prefix_from_checkpoint` in
+  `crates/leansonic-core/src/qwen4_gpu/multiseq.rs`), cancel-safe single-flight follower queue
+  in `crates/leansonic-cli/src/serve_qwen4.rs`, and
+  `single_flight_cold_prefix_threshold_no_overhead_829` /
+  `single_flight_follower_liveness_no_deadlock_829` /
+  `active_slot_immutable_prefix_disjoint_829` in `spec/LeanSonic/Proofs/ServingAndPrompt.lean`
+  were authored completely from scratch for LeanSonic; zero external code was copied.
