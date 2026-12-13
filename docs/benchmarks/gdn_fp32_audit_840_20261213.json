@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "issue": 840,
+  "date": "2026-12-13",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "model": "Qwen4-35B-A3B-NVFP4",
+  "verdict": "KEEP_STRICT_FP32_ACTIVE_GDN_STATE",
+  "lean_theorems_total": 3126,
+  "lean_theorem_added": "gdn_fp32_strict_active_bandwidth_ceiling_and_zero_drift_840",
+  "memcheck_padding_65536_errors": 0,
+  "static_audit": {
+    "qwen4_gdn_layers": 30,
+    "qwen38_gdn_layers": 36,
+    "active_gdn_fp32_bytes_qwen4": 62914560,
+    "active_gdn_fp32_bytes_qwen38": 113246208,
+    "active_sub_fp32_kernels_found": 0,
+    "resting_default_under_nvfp4_kv": "ExactFp32"
+  },
+  "cross_concurrency_abba": {
+    "rounds": 5,
+    "gen_tokens": 32,
+    "preset_b_q6q8": [
+      {
+        "seed": 0,
+        "c1_vs_c8_gdn_sha_exact_layers": 30,
+        "c1_vs_c32_gdn_sha_exact_layers": 30,
+        "logits_sha_exact": true,
+        "max_abs_logit_diff": 0.0,
+        "tokens_exact": true,
+        "median_tps_c1": 233.0,
+        "median_tps_c8": 1376.3,
+        "median_tps_c32": 2558.5
+      },
+      {
+        "seed": 1,
+        "c1_vs_c8_gdn_sha_exact_layers": 30,
+        "c1_vs_c32_gdn_sha_exact_layers": 30,
+        "logits_sha_exact": true,
+        "max_abs_logit_diff": 0.0,
+        "tokens_exact": true,
+        "median_tps_c1": 233.0,
+        "median_tps_c8": 1376.9,
+        "median_tps_c32": 2559.7
+      },
+      {
+        "seed": 2,
+        "c1_vs_c8_gdn_sha_exact_layers": 30,
+        "c1_vs_c32_gdn_sha_exact_layers": 30,
+        "logits_sha_exact": true,
+        "max_abs_logit_diff": 0.0,
+        "tokens_exact": true,
+        "median_tps_c1": 233.0,
+        "median_tps_c8": 1375.9,
+        "median_tps_c32": 2552.8
+      }
+    ],
+    "bf16_dense": [
+      {
+        "seed": 0,
+        "c1_vs_c8_gdn_sha_exact_layers": 30,
+        "c1_vs_c32_gdn_sha_exact_layers": 30,
+        "logits_sha_exact": true,
+        "max_abs_logit_diff": 0.0,
+        "tokens_exact": true,
+        "median_tps_c1": 173.9,
+        "median_tps_c8": 862.9,
+        "median_tps_c32": 1343.3
+      },
+      {
+        "seed": 1,
+        "c1_vs_c8_gdn_sha_exact_layers": 30,
+        "c1_vs_c32_gdn_sha_exact_layers": 30,
+        "logits_sha_exact": true,
+        "max_abs_logit_diff": 0.0,
+        "tokens_exact": true,
+        "median_tps_c1": 173.9,
+        "median_tps_c8": 862.1,
+        "median_tps_c32": 1340.4
+      },
+      {
+        "seed": 2,
+        "c1_vs_c8_gdn_sha_exact_layers": 30,
+        "c1_vs_c32_gdn_sha_exact_layers": 30,
+        "logits_sha_exact": true,
+        "max_abs_logit_diff": 0.0,
+        "tokens_exact": true,
+        "median_tps_c1": 173.6,
+        "median_tps_c8": 859.6,
+        "median_tps_c32": 1331.3
+      }
+    ]
+  },
+  "experimental_bf16_drift": [
+    {
+      "ctx_len": 16384,
+      "gen_tokens": 128,
+      "kl_mean": 0.001210,
+      "kl_max": 0.080332,
+      "top1_agree_count": 127,
+      "top1_agree_pct": 99.2,
+      "free_run_match_count": 76,
+      "free_run_match_pct": 59.4,
+      "first_divergence_step": 61,
+      "max_state_rel_l2": 0.001864,
+      "fp32_decode_tps": 207.6,
+      "bf16_bw_ceiling_pct": 1.9
+    },
+    {
+      "ctx_len": 65536,
+      "gen_tokens": 128,
+      "kl_mean": 0.001129,
+      "kl_max": 0.079728,
+      "top1_agree_count": 128,
+      "top1_agree_pct": 100.0,
+      "free_run_match_count": 128,
+      "free_run_match_pct": 100.0,
+      "first_divergence_step": null,
+      "max_state_rel_l2": 0.001867,
+      "fp32_decode_tps": 199.3,
+      "bf16_bw_ceiling_pct": 1.9
+    }
+  ]
+}

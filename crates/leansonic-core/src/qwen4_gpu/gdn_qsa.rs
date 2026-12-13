@@ -2745,4 +2745,95 @@ impl Qwen4GpuEngine {
             }
         }
     }
+
+    /// Issue `#840`: Computes per-layer SHA-256 digests of all 30 GDN layers' exact FP32
+    /// `ssm_state` (`[32, 128, 128] f32` = `2 MiB/layer`) on `slot` (`0..num_slots()`).
+    /// Zero overhead during normal inference (read-only audit helper).
+    pub fn gdn_ssm_layer_sha256s(&mut self, slot: usize) -> Result<Vec<String>, String> {
+        if slot >= self.num_slots() {
+            return Err(format!("gdn_ssm_layer_sha256s: slot {slot} out of range"));
+        }
+        self.ctx.bind_current()?;
+        self.sync_pending_gdn_commit()?;
+        self.ctx.sync_compute()?;
+        if self.ssm_parity != 0 {
+            self.ensure_canonical_ssm_parity()?;
+        }
+        let mut host_buf = vec![0u8; 32 * 128 * 128 * 4];
+        let mut hashes = Vec::with_capacity(30);
+        if slot == 0 {
+            for layer in &self.layers {
+                if let AttnLayerGpu::Gdn { ssm_state, .. } = &layer.attn {
+                    if ssm_state.byte_len != host_buf.len() {
+                        return Err(format!(
+                            "unexpected GDN ssm_state byte_len {} != {}",
+                            ssm_state.byte_len,
+                            host_buf.len()
+                        ));
+                    }
+                    ssm_state.copy_to_host_bytes(&mut host_buf)?;
+                    hashes.push(crate::sha256::sha256_hex(&host_buf));
+                }
+            }
+        } else {
+            let es = &self.extra_slots[slot - 1];
+            for ssm_state in &es.gdn_ssm {
+                if ssm_state.byte_len != host_buf.len() {
+                    return Err(format!(
+                        "unexpected extra_slot GDN ssm_state byte_len {} != {}",
+                        ssm_state.byte_len,
+                        host_buf.len()
+                    ));
+                }
+                ssm_state.copy_to_host_bytes(&mut host_buf)?;
+                hashes.push(crate::sha256::sha256_hex(&host_buf));
+            }
+        }
+        Ok(hashes)
+    }
+
+    /// Issue `#840` experimental-only helper: rounds active Slot 0's 30 FP32 GDN `ssm_state`
+    /// buffers in-place via IEEE-754 BF16 round-to-nearest-even (`f32 -> bf16 -> f32`) to
+    /// quantify long-context (`16K / 64K`) drift vs Exact FP32. NEVER called in production paths.
+    pub fn quantize_active_gdn_ssm_bf16_for_840_exp(&mut self) -> Result<f64, String> {
+        self.ctx.bind_current()?;
+        self.sync_pending_gdn_commit()?;
+        self.ctx.sync_compute()?;
+        if self.ssm_parity != 0 {
+            self.ensure_canonical_ssm_parity()?;
+        }
+        let mut vals = vec![0.0f32; 32 * 128 * 128];
+        let mut max_rel_l2 = 0.0f64;
+        for layer in &self.layers {
+            if let AttnLayerGpu::Gdn { ssm_state, .. } = &layer.attn {
+                ssm_state.copy_to_host_f32(&mut vals)?;
+                let mut err_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                for v in &mut vals {
+                    let orig = *v;
+                    let bits = orig.to_bits();
+                    let lsb = (bits >> 16) & 1;
+                    let rounded = bits.wrapping_add(0x7fff + lsb) & 0xffff_0000;
+                    let q = f32::from_bits(rounded);
+                    let d = (orig as f64) - (q as f64);
+                    err_sq += d * d;
+                    ref_sq += (orig as f64) * (orig as f64);
+                    *v = q;
+                }
+                let rel_l2 = if ref_sq > 0.0 {
+                    (err_sq / ref_sq).sqrt()
+                } else {
+                    0.0
+                };
+                if rel_l2 > max_rel_l2 {
+                    max_rel_l2 = rel_l2;
+                }
+                let raw = unsafe {
+                    core::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), vals.len() * 4)
+                };
+                ssm_state.copy_from_host_bytes_fenced(raw)?;
+            }
+        }
+        Ok(max_rel_l2)
+    }
 }
