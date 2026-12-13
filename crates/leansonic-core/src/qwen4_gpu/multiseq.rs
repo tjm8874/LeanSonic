@@ -1323,6 +1323,19 @@ impl Qwen4GpuEngine {
                     }
                 }
             }
+            let sh_overlap_c = self.use_sh_overlap
+                && c < 32
+                && !self.use_mxf4_moe_decode
+                && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { gate_up, .. } if gate_up.is_vram())
+                && matches!(
+                    (&layer.shared_gate_proj, &layer.shared_up_proj, &layer.shared_down_proj),
+                    (
+                        DenseWeight::BlockQuant(gb),
+                        DenseWeight::BlockQuant(ub),
+                        DenseWeight::BlockQuant(_),
+                    ) if gb.fmt == ub.fmt
+                );
+            let mut sh_forked = false;
             match (&layer.shared_gate_proj, &layer.shared_up_proj) {
                 (DenseWeight::Bf16(gb), DenseWeight::Bf16(ub)) => {
                     let mut wg = gb.ptr;
@@ -1383,7 +1396,15 @@ impl Qwen4GpuEngine {
                         (&mut bb as *mut i32).cast(),
                         (&mut fmt as *mut i32).cast(),
                     ];
-                    self.launch(
+                    let sh_exec_stream = if sh_overlap_c {
+                        self.sh_fork()?;
+                        sh_forked = true;
+                        self.sh_stream
+                    } else {
+                        self.ctx.compute_stream
+                    };
+                    self.launch_pdl_on_stream(
+                        sh_exec_stream,
                         self.fns.bq_shared_gate_up_swiglu_b8,
                         (Q4_MOE_FF / 2) as u32,
                         (c as u32).div_ceil(8),
@@ -1433,15 +1454,55 @@ impl Qwen4GpuEngine {
                 pf_ref.x_q8_src.set(0);
                 pf_ref.x_quant_fmt.set(-1);
             }
-            self.gemv_dense_b8(
-                &layer.shared_down_proj,
-                pf_sh_mid,
-                pf_sh_out,
-                Q4_D as i32,
-                Q4_MOE_FF as i32,
-                c_i32,
-                0,
-            )?;
+            if sh_forked {
+                if let DenseWeight::BlockQuant(bq) = &layer.shared_down_proj {
+                    let mut wm = bq.main.ptr;
+                    let mut wa = bq.aux.as_ref().map_or(0, |buf| buf.ptr);
+                    let mut ws = bq.scales_f16.ptr;
+                    let mut xf = pf_sh_mid;
+                    let mut xq_null: CUdeviceptr = 0;
+                    let mut xs_null: CUdeviceptr = 0;
+                    let mut yo = pf_sh_out;
+                    let mut r = Q4_D as i32;
+                    let mut cols_i = Q4_MOE_FF as i32;
+                    let mut bb = c_i32;
+                    let mut fmt = bq.fmt.as_kernel_fmt().unwrap_or(0);
+                    let mut po = 0i32;
+                    let mut args: [*mut c_void; 12] = [
+                        (&mut wm as *mut CUdeviceptr).cast(),
+                        (&mut wa as *mut CUdeviceptr).cast(),
+                        (&mut ws as *mut CUdeviceptr).cast(),
+                        (&mut xf as *mut CUdeviceptr).cast(),
+                        (&mut xq_null as *mut CUdeviceptr).cast(),
+                        (&mut xs_null as *mut CUdeviceptr).cast(),
+                        (&mut yo as *mut CUdeviceptr).cast(),
+                        (&mut r as *mut i32).cast(),
+                        (&mut cols_i as *mut i32).cast(),
+                        (&mut bb as *mut i32).cast(),
+                        (&mut fmt as *mut i32).cast(),
+                        (&mut po as *mut i32).cast(),
+                    ];
+                    self.launch_pdl_on_stream(
+                        self.sh_stream,
+                        self.fns.bq_gemv_1r_b8,
+                        (Q4_D as u32).div_ceil(8),
+                        (c as u32).div_ceil(8),
+                        256,
+                        &mut args,
+                    )?;
+                    self.sh_record_join()?;
+                }
+            } else {
+                self.gemv_dense_b8(
+                    &layer.shared_down_proj,
+                    pf_sh_mid,
+                    pf_sh_out,
+                    Q4_D as i32,
+                    Q4_MOE_FF as i32,
+                    c_i32,
+                    0,
+                )?;
+            }
             if let Some(pf_ref) = self.pf_scratch.as_ref() {
                 pf_ref.x_q8_src.set(0);
                 pf_ref.x_quant_fmt.set(-1);
@@ -1649,6 +1710,9 @@ impl Qwen4GpuEngine {
                                 (&mut sg as *mut CUdeviceptr).cast(),
                                 (&mut bo as *mut CUdeviceptr).cast(),
                             ];
+                            if sh_forked {
+                                self.sh_wait_join()?;
+                            }
                             self.launch_pdl(
                                 self.fns.moe_nvfp4_down_reduce,
                                 (Q4_D / 16) as u32,
@@ -1742,6 +1806,9 @@ impl Qwen4GpuEngine {
                                 (&mut sg as *mut CUdeviceptr).cast(),
                                 (&mut bo as *mut CUdeviceptr).cast(),
                             ];
+                            if sh_forked {
+                                self.sh_wait_join()?;
+                            }
                             self.launch_pdl(
                                 self.fns.vf_moe_reduce8_shared,
                                 (Q4_D / 256) as u32,

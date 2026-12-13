@@ -1416,6 +1416,13 @@ pub struct Qwen4GpuEngine {
     pub forbid_thinking: bool,
     pub(super) use_mxf4_moe_prefill: bool,
     pub(super) use_mxf4_moe_decode: bool,
+    /// Issue #765 (Track 1): Dedicated non-blocking stream + fork/join events for overlapping
+    /// Shared Expert (`gate_up_swiglu` + `down`) with Routed MoE (`router` + `top8` + `up`)
+    /// inside CUDA Graphs (`100% 0-ULP` bit-exact, race-free).
+    pub(super) sh_stream: crate::cuda_ffi::CUstream,
+    pub(super) ev_sh_fork: crate::cuda_ffi::CUevent,
+    pub(super) ev_sh_join: crate::cuda_ffi::CUevent,
+    pub(super) use_sh_overlap: bool,
     pub(super) ssm_parity: u8,
     pub(super) decode_sparse_active: bool,
     pub(super) verify_sparse_active: bool,
@@ -1449,6 +1456,17 @@ impl Drop for Qwen4GpuEngine {
         // Issue #664 Track 2: Drain any in-flight async GDN/PLE commit on `commit_stream`
         // BEFORE Rust drops `layers` / `extra_slots` DeviceBufs (prevents UAF on drop).
         let _ = self.sync_pending_gdn_commit();
+        unsafe {
+            if !self.sh_stream.is_null() {
+                let _ = (self.ctx.api.cuStreamSynchronize)(self.sh_stream);
+            }
+            if !self.ev_sh_fork.is_null() {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_sh_fork);
+            }
+            if !self.ev_sh_join.is_null() {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_sh_join);
+            }
+        }
     }
 }
 

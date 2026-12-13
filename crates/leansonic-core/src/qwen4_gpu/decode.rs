@@ -6,6 +6,252 @@ use crate::cuda_ffi::{check_cu, CUdeviceptr};
 use super::*;
 
 impl Qwen4GpuEngine {
+    #[track_caller]
+    pub(crate) fn launch_on_stream(
+        &self,
+        stream: crate::cuda_ffi::CUstream,
+        func: CUfunction,
+        gx: u32,
+        gy: u32,
+        bx: u32,
+        args: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        let loc = core::panic::Location::caller();
+        let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
+        if gy > max_yz {
+            return Err(format!(
+                "CUDA grid.y ceiling exceeded at {}:{} (gx={gx}, gy={gy}, max_yz={max_yz})",
+                loc.file(),
+                loc.line()
+            ));
+        }
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuLaunchKernel)(
+                    func,
+                    gx,
+                    gy,
+                    1,
+                    bx,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                &format!(
+                    "cuLaunchKernel(qwen4_stream @ {}:{}, gx={gx}, gy={gy}, bx={bx})",
+                    loc.file(),
+                    loc.line()
+                ),
+            )
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn launch_pdl_on_stream(
+        &self,
+        stream: crate::cuda_ffi::CUstream,
+        func: CUfunction,
+        gx: u32,
+        gy: u32,
+        bx: u32,
+        args: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        if self.ctx.api.cuLaunchKernelEx.is_some() {
+            let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
+            if gy > max_yz {
+                let loc = core::panic::Location::caller();
+                return Err(format!(
+                    "CUDA grid.y ceiling exceeded at {}:{} (gx={gx}, gy={gy}, max_yz={max_yz})",
+                    loc.file(),
+                    loc.line()
+                ));
+            }
+            return crate::cuda_ffi::launch_pdl_3d(
+                &self.ctx,
+                stream,
+                func,
+                (gx, gy, 1),
+                bx,
+                0,
+                args,
+            );
+        }
+        self.launch_on_stream(stream, func, gx, gy, bx, args)
+    }
+
+    /// Issue #765 (Track 1): Record `ev_sh_fork` on `compute_stream` and wait on `sh_stream`
+    /// (CUDA Graph capture-safe fork for parallel Shared Expert execution).
+    #[inline]
+    pub(crate) fn sh_fork(&self) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_sh_fork, self.ctx.compute_stream),
+                "cuEventRecord(ev_sh_fork)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(self.sh_stream, self.ev_sh_fork, 0),
+                "cuStreamWaitEvent(sh_stream, ev_sh_fork)",
+            )
+        }
+    }
+
+    /// Issue #765 (Track 1): Record `ev_sh_join` on `sh_stream` after `shared_down_proj`.
+    #[inline]
+    pub(crate) fn sh_record_join(&self) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_sh_join, self.sh_stream),
+                "cuEventRecord(ev_sh_join)",
+            )
+        }
+    }
+
+    /// Issue #765 (Track 1): Join `sh_stream` back onto `compute_stream` before MoE down epilogue.
+    #[inline]
+    pub(crate) fn sh_wait_join(&self) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, self.ev_sh_join, 0),
+                "cuStreamWaitEvent(compute_stream, ev_sh_join)",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_dense_on_stream(
+        &self,
+        stream: crate::cuda_ffi::CUstream,
+        w: &DenseWeight,
+        x: CUdeviceptr,
+        y: CUdeviceptr,
+        rows: i32,
+        cols: i32,
+        post_op: i32,
+    ) -> Result<(), String> {
+        match w {
+            DenseWeight::Bf16(buf) => {
+                let mut w_ptr = buf.ptr;
+                let mut x = x;
+                let mut y = y;
+                let mut r = rows;
+                let mut c = cols;
+                let mut po = post_op;
+                let mut args: [*mut c_void; 6] = [
+                    (&mut w_ptr as *mut CUdeviceptr).cast(),
+                    (&mut x as *mut CUdeviceptr).cast(),
+                    (&mut y as *mut CUdeviceptr).cast(),
+                    (&mut r as *mut i32).cast(),
+                    (&mut c as *mut i32).cast(),
+                    (&mut po as *mut i32).cast(),
+                ];
+                if rows <= 512 && cols >= 2048 {
+                    self.launch_on_stream(
+                        stream,
+                        self.fns.bf16_gemv_small,
+                        rows as u32,
+                        1,
+                        256,
+                        &mut args,
+                    )
+                } else {
+                    self.launch_on_stream(
+                        stream,
+                        self.fns.bf16_gemv,
+                        (rows as u32).div_ceil(8),
+                        1,
+                        256,
+                        &mut args,
+                    )
+                }
+            }
+            DenseWeight::Q8 { data, scales } => {
+                let mut w_ptr = data.ptr;
+                let mut sc_ptr = scales.ptr;
+                let mut x = x;
+                let mut y = y;
+                let mut r = rows;
+                let mut c = cols;
+                let mut po = post_op;
+                let mut args: [*mut c_void; 7] = [
+                    (&mut w_ptr as *mut CUdeviceptr).cast(),
+                    (&mut sc_ptr as *mut CUdeviceptr).cast(),
+                    (&mut x as *mut CUdeviceptr).cast(),
+                    (&mut y as *mut CUdeviceptr).cast(),
+                    (&mut r as *mut i32).cast(),
+                    (&mut c as *mut i32).cast(),
+                    (&mut po as *mut i32).cast(),
+                ];
+                self.launch_on_stream(
+                    stream,
+                    self.fns.q8_gemv,
+                    (rows as u32).div_ceil(8),
+                    1,
+                    256,
+                    &mut args,
+                )
+            }
+            DenseWeight::BlockQuant(bq) => {
+                let mut wm = bq.main.ptr;
+                let mut wa = bq.aux.as_ref().map_or(0, |buf| buf.ptr);
+                let mut ws = bq.scales_f16.ptr;
+                let mut xf = x;
+                let mut xq = 0u64;
+                let mut xs = 0u64;
+                let mut yo = y;
+                let mut r = rows;
+                let mut c = cols;
+                let mut bb = 1i32;
+                let mut fmt = bq.fmt.as_kernel_fmt().unwrap_or(0);
+                let mut po = post_op;
+                let mut args: [*mut c_void; 12] = [
+                    (&mut wm as *mut CUdeviceptr).cast(),
+                    (&mut wa as *mut CUdeviceptr).cast(),
+                    (&mut ws as *mut CUdeviceptr).cast(),
+                    (&mut xf as *mut CUdeviceptr).cast(),
+                    (&mut xq as *mut CUdeviceptr).cast(),
+                    (&mut xs as *mut CUdeviceptr).cast(),
+                    (&mut yo as *mut CUdeviceptr).cast(),
+                    (&mut r as *mut i32).cast(),
+                    (&mut c as *mut i32).cast(),
+                    (&mut bb as *mut i32).cast(),
+                    (&mut fmt as *mut i32).cast(),
+                    (&mut po as *mut i32).cast(),
+                ];
+                if rows <= 640 && cols >= 2048 {
+                    self.launch_pdl_on_stream(
+                        stream,
+                        self.fns.bq_gemv_small_b8,
+                        (rows as u32).div_ceil(2),
+                        1,
+                        256,
+                        &mut args,
+                    )
+                } else if rows <= 4096 && cols <= 4096 {
+                    self.launch_pdl_on_stream(
+                        stream,
+                        self.fns.bq_gemv_1r_b8,
+                        (rows as u32).div_ceil(8),
+                        1,
+                        256,
+                        &mut args,
+                    )
+                } else {
+                    self.launch_pdl_on_stream(
+                        stream,
+                        self.fns.bq_gemv_b8,
+                        (rows as u32).div_ceil(16),
+                        1,
+                        256,
+                        &mut args,
+                    )
+                }
+            }
+        }
+    }
+
     pub(super) fn record_forward_token(&self, compute_logits: bool) -> Result<(), String> {
         let mut meta = self.d_step_meta.ptr;
 
@@ -143,7 +389,8 @@ impl Qwen4GpuEngine {
                 }
             }
 
-            // Shared expert + Router Top-8 (fused router+shared_gate & gate+up+swiglu, -120 launches/tok)
+            // Shared expert + Router Top-8 (Issue #765 Track 1: dual-stream Shared-Expert overlap
+            // with Routed MoE `router` + `top8` + `up`, joined before `down_reduce` epilogue, `0-ULP`).
             let layer = &self.layers[l];
             let moe_tier = if layer.moe.is_resident() {
                 "Resident"
@@ -151,28 +398,41 @@ impl Qwen4GpuEngine {
                 "Spilled"
             };
             let _nvtx_moe = crate::nvtx_range!("Qwen4::Decode::L{:02}::MoE::{}", l, moe_tier);
-            self.gemv_small_pair(
-                layer.router_gate.ptr,
-                layer.shared_gate.ptr,
-                self.d_x.ptr,
-                self.d_router_logits.ptr,
-                self.d_sh_gate.ptr,
-                Q4_EXP as i32,
-                1,
-                Q4_D as i32,
-                0,
-                0,
-            )?;
-            {
-                let mut rl = self.d_router_logits.ptr;
-                let mut ids = self.d_top8_ids.ptr;
-                let mut ws = self.d_top8_w.ptr;
-                let mut args: [*mut c_void; 3] = [
-                    (&mut rl as *mut CUdeviceptr).cast(),
-                    (&mut ids as *mut CUdeviceptr).cast(),
-                    (&mut ws as *mut CUdeviceptr).cast(),
-                ];
-                self.launch_pdl(self.fns.moe_router_top8, 1, 1, 256, &mut args)?;
+            let sh_overlap = self.use_sh_overlap
+                && layer.moe.is_resident()
+                && !matches!(&layer.moe, MoeWeightsGpu::Flist { .. })
+                && !self.use_mxf4_moe_decode
+                && self.moe_calib_capture.borrow().is_none();
+            let sh_exec_stream = if sh_overlap {
+                self.sh_fork()?;
+                self.sh_stream
+            } else {
+                self.ctx.compute_stream
+            };
+            if !sh_overlap {
+                self.gemv_small_pair(
+                    layer.router_gate.ptr,
+                    layer.shared_gate.ptr,
+                    self.d_x.ptr,
+                    self.d_router_logits.ptr,
+                    self.d_sh_gate.ptr,
+                    Q4_EXP as i32,
+                    1,
+                    Q4_D as i32,
+                    0,
+                    0,
+                )?;
+                {
+                    let mut rl = self.d_router_logits.ptr;
+                    let mut ids = self.d_top8_ids.ptr;
+                    let mut ws = self.d_top8_w.ptr;
+                    let mut args: [*mut c_void; 3] = [
+                        (&mut rl as *mut CUdeviceptr).cast(),
+                        (&mut ids as *mut CUdeviceptr).cast(),
+                        (&mut ws as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch_pdl(self.fns.moe_router_top8, 1, 1, 256, &mut args)?;
+                }
             }
             match (&layer.shared_gate_proj, &layer.shared_up_proj) {
                 (DenseWeight::Bf16(gb), DenseWeight::Bf16(ub)) => {
@@ -190,7 +450,8 @@ impl Qwen4GpuEngine {
                         (&mut rows as *mut i32).cast(),
                         (&mut cols as *mut i32).cast(),
                     ];
-                    self.launch(
+                    self.launch_on_stream(
+                        sh_exec_stream,
                         self.fns.shared_gate_up_swiglu,
                         Q4_MOE_FF as u32,
                         1,
@@ -229,7 +490,8 @@ impl Qwen4GpuEngine {
                         (&mut bb as *mut i32).cast(),
                         (&mut fmt as *mut i32).cast(),
                     ];
-                    self.launch(
+                    self.launch_on_stream(
+                        sh_exec_stream,
                         self.fns.bq_shared_gate_up_swiglu_b8,
                         (Q4_MOE_FF / 2) as u32,
                         1,
@@ -238,7 +500,8 @@ impl Qwen4GpuEngine {
                     )?;
                 }
                 _ => {
-                    self.gemv_dense(
+                    self.gemv_dense_on_stream(
+                        sh_exec_stream,
                         &layer.shared_gate_proj,
                         self.d_x.ptr,
                         self.d_sh_g.ptr,
@@ -246,7 +509,8 @@ impl Qwen4GpuEngine {
                         Q4_D as i32,
                         0,
                     )?;
-                    self.gemv_dense(
+                    self.gemv_dense_on_stream(
+                        sh_exec_stream,
                         &layer.shared_up_proj,
                         self.d_x.ptr,
                         self.d_sh_u.ptr,
@@ -262,7 +526,8 @@ impl Qwen4GpuEngine {
                         (&mut u as *mut CUdeviceptr).cast(),
                         (&mut o as *mut CUdeviceptr).cast(),
                     ];
-                    self.launch(
+                    self.launch_on_stream(
+                        sh_exec_stream,
                         self.fns.shared_swiglu,
                         (Q4_MOE_FF / 256) as u32,
                         1,
@@ -271,7 +536,8 @@ impl Qwen4GpuEngine {
                     )?;
                 }
             }
-            self.gemv_dense(
+            self.gemv_dense_on_stream(
+                sh_exec_stream,
                 &layer.shared_down_proj,
                 self.d_sh_mid.ptr,
                 self.d_sh_out.ptr,
@@ -279,6 +545,32 @@ impl Qwen4GpuEngine {
                 Q4_MOE_FF as i32,
                 0,
             )?;
+            if sh_overlap {
+                self.sh_record_join()?;
+                self.gemv_small_pair(
+                    layer.router_gate.ptr,
+                    layer.shared_gate.ptr,
+                    self.d_x.ptr,
+                    self.d_router_logits.ptr,
+                    self.d_sh_gate.ptr,
+                    Q4_EXP as i32,
+                    1,
+                    Q4_D as i32,
+                    0,
+                    0,
+                )?;
+                {
+                    let mut rl = self.d_router_logits.ptr;
+                    let mut ids = self.d_top8_ids.ptr;
+                    let mut ws = self.d_top8_w.ptr;
+                    let mut args: [*mut c_void; 3] = [
+                        (&mut rl as *mut CUdeviceptr).cast(),
+                        (&mut ids as *mut CUdeviceptr).cast(),
+                        (&mut ws as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch_pdl(self.fns.moe_router_top8, 1, 1, 256, &mut args)?;
+                }
+            }
 
             // Top-8 MoE (BF16 or FLIST v2)
             match &layer.moe {
@@ -314,6 +606,9 @@ impl Qwen4GpuEngine {
                         (&mut sg as *mut CUdeviceptr).cast(),
                         (&mut out as *mut CUdeviceptr).cast(),
                     ];
+                    if sh_overlap {
+                        self.sh_wait_join()?;
+                    }
                     self.launch(
                         self.fns.moe_bf16_down_reduce,
                         (Q4_D / 8) as u32,
@@ -363,6 +658,9 @@ impl Qwen4GpuEngine {
                         (&mut sg as *mut CUdeviceptr).cast(),
                         (&mut out as *mut CUdeviceptr).cast(),
                     ];
+                    if sh_overlap {
+                        self.sh_wait_join()?;
+                    }
                     self.launch(
                         self.fns.moe_fp8_down_reduce,
                         (Q4_D / 8) as u32,
@@ -460,6 +758,9 @@ impl Qwen4GpuEngine {
                             (&mut sg as *mut CUdeviceptr).cast(),
                             (&mut out as *mut CUdeviceptr).cast(),
                         ];
+                        if sh_overlap {
+                            self.sh_wait_join()?;
+                        }
                         self.launch_pdl(
                             self.fns.moe_nvfp4_down_reduce,
                             (Q4_D / 16) as u32,
@@ -582,6 +883,9 @@ impl Qwen4GpuEngine {
                             (&mut sg as *mut CUdeviceptr).cast(),
                             (&mut out as *mut CUdeviceptr).cast(),
                         ];
+                        if sh_overlap {
+                            self.sh_wait_join()?;
+                        }
                         self.launch_pdl(
                             self.fns.moe_flist_down_reduce,
                             (Q4_D / 8) as u32,

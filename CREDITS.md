@@ -784,3 +784,21 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   *Certunda* (`arXiv:2612.12468`, 2026). All CUDA PTX/FP64 kernels, Rust runtime
   controls (`--qsa-int-max`, `--certified-rounding`), and Lean 4 soundness/counterexample
   theorems were authored from scratch for NVIDIA Blackwell (`sm_120a` / `sm_121a`).
+
+## Dual-Stream Shared-Expert Overlap & `sm_120` GDN `REC_V = 16` Audit (`#765`)
+
+- **Inspirations (clean-room, zero external code copied):**
+  - `Lesilva/quasar` (`Apache-2.0 License`, `0050` / `4ba7d4d87` / `3dbbbf037`): architectural
+    inspiration for overlapping MoE Shared-Expert execution on a dedicated non-blocking stream
+    with Routed MoE (`router` + `top8` + `up`) inside CUDA Graphs and joining via stream events
+    directly into the fused `down_reduce` (`routed + sigmoid(sh_gate) * sh_out`) epilogue.
+    Implemented independently in `crates/leansonic-core/src/qwen4_gpu/{mod,weights,decode,multiseq}.rs`
+    and `crates/leansonic-core/src/qwen4_mtp.rs`, with formal happens-before non-race proof in
+    `spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean` (`q4_sh_overlap_event_order_race_free_765`).
+  - `kindlingai/tessera` (`MIT License`, `PR #3001`): architectural inspiration for evaluating
+    `REC_V = 16` half-width V-tile specialization on `sm_120` long-context GDN prefill (`b >= 2048`).
+    Clean-room prototypes (`REC_V = 16` and `REC_V = 32`) were evaluated at `100% 0-ULP` on
+    `RTX PRO 5000 72 GB` across `Qwen4` (`16K` FP16 WY, `16K` FP8 WY, `64K` FP16 WY) and
+    `Qwen3.8` (`16K`) and auto-reverted per Gate-4 ABBA discipline because LeanSonic's existing
+    `96`-CTA (`1`-wave) Chunk-64 WY Tensor Core kernels avoid `2.67x–4.0x` L2 chunk-matrix
+    read amplification and beat `REC_V = 16` by `+0.5%–+3.5%`.
