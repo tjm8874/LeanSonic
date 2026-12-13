@@ -432,28 +432,154 @@ impl Qwen4GpuEngine {
                     *slot = fp8_e4m3_to_f32(b as u8) * ngram_scale;
                 }
                 let ssd_cfg = crate::engram_ssd::EngramSsdConfig::from_env();
+                if ssd_cfg.source_dir.is_some() && !ssd_cfg.enabled {
+                    return Err(
+                        "LEANSONIC_ENGRAM_SSD_SOURCE / --engram-ssd-source requires --engram-ssd"
+                            .to_string(),
+                    );
+                }
                 let ssd_store = if ssd_cfg.enabled {
                     let mut specs = Vec::with_capacity(shard_keys.len());
-                    for k in &shard_keys {
-                        let (path, off, len, dtype) = sharded
-                            .tensor_file_location(k)
-                            .ok_or_else(|| format!("missing Engram shard location for {k}"))?;
-                        let is_fp8 = dtype == "F8_E4M3";
-                        specs.push(crate::engram_ssd::EngramShardSpec {
-                            path,
-                            tensor_file_offset: off,
-                            tensor_byte_len: len,
-                            row_bytes: if is_fp8 { 128 } else { 256 },
-                            is_fp8,
-                        });
+                    let external_source = ssd_cfg.source_dir.is_some();
+                    if let Some(ref src_dir) = ssd_cfg.source_dir {
+                        // Fail-closed metadata parity check against main model when metadata keys
+                        // exist in the external Engram source directory (#838).
+                        let check_i64_meta = |meta_key: &str,
+                                              expected: &[i64]|
+                         -> Result<(), String> {
+                            if let Some((dtype, shape, raw)) =
+                                crate::safetensors::read_small_tensor_from_dir(src_dir, meta_key)
+                                    .map_err(|e| {
+                                        format!(
+                                            "failed reading `{meta_key}` from --engram-ssd-source {}: {e}",
+                                            src_dir.display()
+                                        )
+                                    })?
+                            {
+                                if dtype != "I64" || shape != [expected.len()] || raw.len() != expected.len() * 8 {
+                                    return Err(format!(
+                                        "--engram-ssd-source `{meta_key}` shape/dtype mismatch: got ({dtype}, {shape:?}), expected (I64, [{}])",
+                                        expected.len()
+                                    ));
+                                }
+                                let actual: Vec<i64> = raw
+                                    .chunks_exact(8)
+                                    .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                                    .collect();
+                                if actual.as_slice() != expected {
+                                    return Err(format!(
+                                        "--engram-ssd-source `{meta_key}` values differ from main weights"
+                                    ));
+                                }
+                            }
+                            Ok(())
+                        };
+                        check_i64_meta(
+                            &format!("{pp}.ple_embedding.layer_multipliers"),
+                            &multipliers,
+                        )?;
+                        check_i64_meta(
+                            &format!("{pp}.ple_embedding.ngram_heads_vocab_sizes"),
+                            &head_sizes,
+                        )?;
+                        check_i64_meta(
+                            &format!("{pp}.ple_embedding.ngram_heads_offsets"),
+                            &head_offsets,
+                        )?;
+
+                        let locs = crate::safetensors::resolve_tensor_locations_from_dir(
+                            src_dir,
+                            &shard_keys,
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "failed resolving Engram shards in --engram-ssd-source {}: {e}",
+                                src_dir.display()
+                            )
+                        })?;
+                        for (idx, loc) in locs.into_iter().enumerate() {
+                            let is_fp8 = match loc.dtype.as_str() {
+                                "F8_E4M3" => true,
+                                "BF16" => false,
+                                other => {
+                                    return Err(format!(
+                                        "--engram-ssd-source shard {idx} unsupported dtype `{other}` (expected BF16 or F8_E4M3)"
+                                    ));
+                                }
+                            };
+                            if loc.shape != [Q4_PLE_SHARD_ROWS as usize, 128] {
+                                return Err(format!(
+                                    "--engram-ssd-source shard {idx} shape {:?} != [{}, 128]",
+                                    loc.shape, Q4_PLE_SHARD_ROWS
+                                ));
+                            }
+                            specs.push(crate::engram_ssd::EngramShardSpec {
+                                path: loc.path,
+                                tensor_file_offset: loc.file_offset,
+                                tensor_byte_len: loc.byte_len,
+                                row_bytes: if is_fp8 { 128 } else { 256 },
+                                is_fp8,
+                            });
+                        }
+                        crate::engram_ssd::validate_engram_shard_specs(
+                            &specs,
+                            Q4_PLE_SHARDS,
+                            Q4_PLE_SHARD_ROWS as usize,
+                        )?;
+                        // If the external source itself is FP8 with its own `weight_scale`, refresh `fp8_lut`.
+                        if specs[0].is_fp8 {
+                            if let Some((dtype, _shape, raw)) =
+                                crate::safetensors::read_small_tensor_from_dir(
+                                    src_dir,
+                                    &format!("{pp}.ple_embedding.ngram_embedding.weight_scale"),
+                                )
+                                .map_err(|e| format!("read external weight_scale: {e}"))?
+                            {
+                                let ext_scale = match dtype.as_str() {
+                                    "BF16" if raw.len() >= 2 => {
+                                        let bits = u16::from_le_bytes([raw[0], raw[1]]);
+                                        f32::from_bits((bits as u32) << 16)
+                                    }
+                                    "F32" if raw.len() >= 4 => {
+                                        f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                                    }
+                                    _ => ngram_scale,
+                                };
+                                for (b, slot) in fp8_lut.iter_mut().enumerate() {
+                                    *slot = fp8_e4m3_to_f32(b as u8) * ext_scale;
+                                }
+                            }
+                        }
+                    } else {
+                        for k in &shard_keys {
+                            let (path, off, len, dtype) = sharded
+                                .tensor_file_location(k)
+                                .ok_or_else(|| format!("missing Engram shard location for {k}"))?;
+                            let is_fp8 = dtype == "F8_E4M3";
+                            specs.push(crate::engram_ssd::EngramShardSpec {
+                                path,
+                                tensor_file_offset: off,
+                                tensor_byte_len: len,
+                                row_bytes: if is_fp8 { 128 } else { 256 },
+                                is_fp8,
+                            });
+                        }
+                        crate::engram_ssd::validate_engram_shard_specs(
+                            &specs,
+                            Q4_PLE_SHARDS,
+                            Q4_PLE_SHARD_ROWS as usize,
+                        )?;
                     }
+                    let dtype_label = if specs[0].is_fp8 { "F8_E4M3" } else { "BF16" };
                     let store = crate::engram_ssd::EngramSsdStore::open(specs, ssd_cfg.cache_mib)?;
                     eprintln!(
-                        "[Qwen4EngramSSD] Enabled --engram-ssd (O_DIRECT={}, cache_mib={} MiB, row_bytes={} B, shards={})",
+                        "[Qwen4EngramSSD] Enabled --engram-ssd (O_DIRECT={}, cache_mib={} MiB, row_bytes={} B, dtype={}, shards={}, external_source={})",
                         store.any_odirect_active(),
                         ssd_cfg.cache_mib,
                         store.row_bytes(),
-                        shard_keys.len()
+                        dtype_label,
+                        shard_keys.len(),
+                        external_source
                     );
                     Some(store)
                 } else {

@@ -60,12 +60,14 @@ pub struct VerifyGatherWindowStats {
     pub gather_ns: u64,
 }
 
-/// Configuration for `--engram-ssd` / `LEANSONIC_ENGRAM_SSD`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Configuration for `--engram-ssd` / `LEANSONIC_ENGRAM_SSD` and optional external
+/// `--engram-ssd-source <dir>` / `LEANSONIC_ENGRAM_SSD_SOURCE` (`#563`, `#838`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngramSsdConfig {
     pub enabled: bool,
     pub cache_mib: usize,
     pub io_threads: usize,
+    pub source_dir: Option<PathBuf>,
 }
 
 impl EngramSsdConfig {
@@ -79,12 +81,65 @@ impl EngramSsdConfig {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_ENGRAM_SSD_CACHE_MIB)
             .clamp(1, 16_384);
+        let source_dir = std::env::var("LEANSONIC_ENGRAM_SSD_SOURCE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         Self {
             enabled,
             cache_mib,
             io_threads: 8,
+            source_dir,
         }
     }
+}
+
+/// Fail-closed validation of Engram SSD shard descriptors (`#838`, mirrored in
+/// `EngramPrefetch.lean::engram_external_source_shape_match_fail_closed_838`).
+///
+/// Guarantees:
+/// - Exact shard count (`specs.len() == expected_shards`, `> 0`)
+/// - Each shard has valid `(is_fp8, row_bytes)` (`(true, 128)` for FP8 E4M3 or `(false, 256)` for BF16)
+/// - Uniform `row_bytes` and `is_fp8` across all shards
+/// - Exact byte length `tensor_byte_len == expected_rows_per_shard * row_bytes` (zero truncation/OOB)
+pub fn validate_engram_shard_specs(
+    specs: &[EngramShardSpec],
+    expected_shards: usize,
+    expected_rows_per_shard: usize,
+) -> Result<(), String> {
+    if expected_shards == 0 || specs.len() != expected_shards {
+        return Err(format!(
+            "Engram SSD shard count mismatch: got {}, expected {}",
+            specs.len(),
+            expected_shards
+        ));
+    }
+    let first_fp8 = specs[0].is_fp8;
+    let first_rb = specs[0].row_bytes;
+    for (idx, sp) in specs.iter().enumerate() {
+        let expected_rb = if sp.is_fp8 { 128usize } else { 256usize };
+        if sp.row_bytes != expected_rb {
+            return Err(format!(
+                "Engram SSD shard {idx} invalid row_bytes={} for is_fp8={} (expected {})",
+                sp.row_bytes, sp.is_fp8, expected_rb
+            ));
+        }
+        if sp.is_fp8 != first_fp8 || sp.row_bytes != first_rb {
+            return Err(format!(
+                "Engram SSD shard {idx} mixed format (is_fp8={}, row_bytes={}) != shard 0 (is_fp8={}, row_bytes={})",
+                sp.is_fp8, sp.row_bytes, first_fp8, first_rb
+            ));
+        }
+        let expected_bytes = (expected_rows_per_shard as u64).saturating_mul(sp.row_bytes as u64);
+        if sp.tensor_byte_len != expected_bytes {
+            return Err(format!(
+                "Engram SSD shard {idx} byte length {} != expected {} ({} rows * {} B)",
+                sp.tensor_byte_len, expected_bytes, expected_rows_per_shard, sp.row_bytes
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Pure 4 KiB alignment helper mirroring `EngramPrefetch.oDirectAlignDown4K` & `oDirectAlignLen4K`.
@@ -1360,5 +1415,39 @@ mod tests {
         let _ = std::fs::remove_file(&fpath_fp8);
         let _ = std::fs::remove_file(&fpath_bf16);
         let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn engram_ssd_bf16_external_source_validation_and_sector_alignment_838() {
+        let mk = |is_fp8: bool, rb: usize, len: u64| EngramShardSpec {
+            path: PathBuf::from("shard.safetensors"),
+            tensor_file_offset: 4096,
+            tensor_byte_len: len,
+            row_bytes: rb,
+            is_fp8,
+        };
+        // Valid 2-shard BF16 (256 B/row) & FP8 (128 B/row)
+        let bf16_ok = vec![mk(false, 256, 100 * 256), mk(false, 256, 100 * 256)];
+        assert!(validate_engram_shard_specs(&bf16_ok, 2, 100).is_ok());
+        let fp8_ok = vec![mk(true, 128, 100 * 128), mk(true, 128, 100 * 128)];
+        assert!(validate_engram_shard_specs(&fp8_ok, 2, 100).is_ok());
+
+        // Fail-closed: wrong shard count, mixed dtype, mismatched row_bytes, truncated len
+        assert!(validate_engram_shard_specs(&bf16_ok, 3, 100).is_err());
+        let mixed = vec![mk(false, 256, 100 * 256), mk(true, 128, 100 * 128)];
+        assert!(validate_engram_shard_specs(&mixed, 2, 100).is_err());
+        let bad_rb = vec![mk(false, 128, 100 * 128), mk(false, 128, 100 * 128)];
+        assert!(validate_engram_shard_specs(&bad_rb, 2, 100).is_err());
+        let truncated = vec![mk(false, 256, 99 * 256), mk(false, 256, 100 * 256)];
+        assert!(validate_engram_shard_specs(&truncated, 2, 100).is_err());
+
+        // 256-byte-aligned BF16 row offset always lands inside a single 4 KiB O_DIRECT sector
+        for row in 0u64..32 {
+            let off = 4096 + row * 256;
+            let (aoff, alen, delta) = align_4k_range(off, 256);
+            assert_eq!(aoff % 4096, 0);
+            assert_eq!(alen, 4096);
+            assert!(delta + 256 <= 4096);
+        }
     }
 }

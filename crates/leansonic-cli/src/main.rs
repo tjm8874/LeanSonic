@@ -3655,6 +3655,18 @@ fn main() -> ExitCode {
             }
         } else if let Some(v) = a.strip_prefix("--engram-ssd-cache-mib=") {
             env::set_var("LEANSONIC_ENGRAM_SSD_CACHE_MIB", v);
+        } else if a == "--engram-ssd-source" {
+            if let Some(v) = raw_args.get(i + 1) {
+                env::set_var("LEANSONIC_ENGRAM_SSD", "1");
+                env::set_var("LEANSONIC_ENGRAM_SSD_SOURCE", v);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing directory path after `--engram-ssd-source`");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--engram-ssd-source=") {
+            env::set_var("LEANSONIC_ENGRAM_SSD", "1");
+            env::set_var("LEANSONIC_ENGRAM_SSD_SOURCE", v);
         } else if a == "--ple-quant" {
             if let Some(v) = raw_args.get(i + 1) {
                 if let Err(e) = leansonic_core::ple_quant::PleQuantMode::parse(v) {
