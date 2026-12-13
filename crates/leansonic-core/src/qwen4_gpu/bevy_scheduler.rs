@@ -57,6 +57,7 @@ pub struct BevyLayerCache {
     pub slot_of_expert: [i16; Q4_NUM_EXPERTS],
     pub expert_in_slot: Vec<i16>,
     pub slot_last_tick: Vec<u64>,
+    pub slot_hits: Vec<u16>,
     pub tick: u64,
 }
 
@@ -74,6 +75,7 @@ impl BevyLayerCache {
             slot_of_expert: [-1i16; Q4_NUM_EXPERTS],
             expert_in_slot: vec![-1i16; cap],
             slot_last_tick: vec![0u64; cap],
+            slot_hits: vec![0u16; cap],
             tick: 0,
         })
     }
@@ -121,12 +123,19 @@ impl BevyLayerCache {
             ));
         }
 
+        if cur_tick.is_multiple_of(256) {
+            for h in &mut self.slot_hits {
+                *h >>= 1;
+            }
+        }
         let mut hits = 0usize;
         let mut missing: Vec<usize> = Vec::new();
         for &eu in &unique_needed {
             let sl = self.slot_of_expert[eu];
             if sl >= 0 {
-                self.slot_last_tick[sl as usize] = cur_tick;
+                let su = sl as usize;
+                self.slot_last_tick[su] = cur_tick;
+                self.slot_hits[su] = self.slot_hits[su].saturating_add(1).min(32);
                 hits += 1;
             } else {
                 missing.push(eu);
@@ -135,18 +144,22 @@ impl BevyLayerCache {
 
         let mut to_dma: Vec<(usize, usize)> = Vec::with_capacity(missing.len());
         for &eu in &missing {
-            // Find an empty or LRU unpinned slot (guaranteed to exist since `unique_needed.len() <= cap_slots`).
+            // Find an empty or frequency-biased LRU unpinned slot (guaranteed to exist since `unique_needed.len() <= cap_slots`).
             let mut best_slot = None;
-            let mut best_tick = u64::MAX;
+            let mut best_score = u64::MAX;
             for sl in 0..self.cap_slots {
                 let occ = self.expert_in_slot[sl];
                 if occ < 0 {
                     best_slot = Some(sl);
                     break;
                 }
-                if !pinned[occ as usize] && self.slot_last_tick[sl] < best_tick {
-                    best_tick = self.slot_last_tick[sl];
-                    best_slot = Some(sl);
+                if !pinned[occ as usize] {
+                    let score =
+                        self.slot_last_tick[sl].saturating_add((self.slot_hits[sl] as u64) * 2);
+                    if score < best_score {
+                        best_score = score;
+                        best_slot = Some(sl);
+                    }
                 }
             }
             let sl = best_slot.ok_or("Bevy LRU eviction failed (no unpinned slot)")?;
@@ -157,6 +170,7 @@ impl BevyLayerCache {
             self.expert_in_slot[sl] = eu as i16;
             self.slot_of_expert[eu] = sl as i16;
             self.slot_last_tick[sl] = cur_tick;
+            self.slot_hits[sl] = 1;
             to_dma.push((eu, sl));
         }
 
@@ -242,16 +256,22 @@ pub struct BevyExpertCache {
     pub shared_stage: Option<BevyLayerCache>,
     pub shared_last_layer: Option<usize>,
     pub h_top8_ids: PinnedHostBuf,
+    pub h_remapped_ids: PinnedHostBuf,
     pub d_remapped_ids: DeviceBuf,
-    pub h2d_done_ev: CUevent,
+    pub ev_router_dtoh: CUevent,
+    pub ev_gu_done: CUevent,
+    pub ev_dn_done: CUevent,
+    pub router_prefetched_layer: Option<(usize, usize)>,
     pub stats: BevyStats,
     ctx: Arc<CudaContextHandle>,
 }
 
 impl Drop for BevyExpertCache {
     fn drop(&mut self) {
-        if !self.h2d_done_ev.is_null() {
-            let _ = unsafe { (self.ctx.api.cuEventDestroy_v2)(self.h2d_done_ev) };
+        for ev in [self.ev_router_dtoh, self.ev_gu_done, self.ev_dn_done] {
+            if !ev.is_null() {
+                let _ = unsafe { (self.ctx.api.cuEventDestroy_v2)(ev) };
+            }
         }
     }
 }
@@ -325,14 +345,21 @@ impl BevyExpertCache {
         };
 
         let h_top8_ids = PinnedHostBuf::alloc_zeroed(ctx, 32 * Q4_TOP_K * 4)?;
+        let h_remapped_ids = PinnedHostBuf::alloc_zeroed(ctx, 32 * Q4_TOP_K * 4)?;
         let d_remapped_ids = DeviceBuf::alloc_zeroed(ctx, 32 * Q4_TOP_K * 4)?;
-        let mut ev: CUevent = core::ptr::null_mut();
-        unsafe {
-            check_cu(
-                (ctx.api.cuEventCreate)(&mut ev, 0x02 /* CU_EVENT_DISABLE_TIMING */),
-                "cuEventCreate(bevy_h2d_done)",
-            )?;
-        }
+        let make_ev = |tag: &str| -> Result<CUevent, String> {
+            let mut ev: CUevent = core::ptr::null_mut();
+            unsafe {
+                check_cu(
+                    (ctx.api.cuEventCreate)(&mut ev, 0x02 /* CU_EVENT_DISABLE_TIMING */),
+                    tag,
+                )?;
+            }
+            Ok(ev)
+        };
+        let ev_router_dtoh = make_ev("cuEventCreate(bevy_router_dtoh)")?;
+        let ev_gu_done = make_ev("cuEventCreate(bevy_gu_done)")?;
+        let ev_dn_done = make_ev("cuEventCreate(bevy_dn_done)")?;
 
         eprintln!("[BevyRunaheadCache] Allocated {mode_desc} (0-ULP == Spilled)");
 
@@ -341,8 +368,12 @@ impl BevyExpertCache {
             shared_stage,
             shared_last_layer: None,
             h_top8_ids,
+            h_remapped_ids,
             d_remapped_ids,
-            h2d_done_ev: ev,
+            ev_router_dtoh,
+            ev_gu_done,
+            ev_dn_done,
+            router_prefetched_layer: None,
             stats: BevyStats::default(),
             ctx: Arc::clone(ctx),
         }))
@@ -350,9 +381,52 @@ impl BevyExpertCache {
 }
 
 impl Qwen4GpuEngine {
-    /// Executes a spilled `HostPinned` `Nvfp4` MoE layer for `c >= 2` concurrent sequences using
-    /// `BevyRunaheadCache` (per-layer VRAM expert cache + ready-first wave scheduling + bulk
-    /// `ctx.h2d_stream` PCIe 5.0 DMA overlap, **`100% 0-ULP` identical to 72 GB Resident**).
+    /// Issue `#768` Track 2: Enqueues an async DtoH copy of `pf_top8_ids` on `compute_stream`
+    /// right after `moe_router_top8` (BEFORE Shared Expert runs!) and records `ev_router_dtoh`,
+    /// allowing `run_spilled_nvfp4_moe_bevy` to overlap CPU scheduling + `h2d_stream` DMA
+    /// with Shared Expert compute (`100% 0-ULP`).
+    pub(crate) fn prefetch_bevy_router_async(
+        &self,
+        li: usize,
+        pf_top8_ids: CUdeviceptr,
+        c: usize,
+    ) -> Result<(), String> {
+        if !self.bevy_enabled || c == 0 || c > 32 {
+            return Ok(());
+        }
+        let mut bc_guard = self.bevy_cache.borrow_mut();
+        if bc_guard.is_none() && self.spilled_layers > 0 {
+            *bc_guard =
+                BevyExpertCache::alloc_for_engine(&self.ctx, &self.layers, self.spilled_layers)?;
+        }
+        if let Some(bc) = bc_guard.as_mut() {
+            let has_layer_cache =
+                bc.shared_stage.is_some() || bc.layers.get(li).is_some_and(Option::is_some);
+            if has_layer_cache {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoHAsync_v2)(
+                            bc.h_top8_ids.host_ptr.cast(),
+                            pf_top8_ids,
+                            c * Q4_TOP_K * 4,
+                            self.ctx.compute_stream,
+                        ),
+                        "DtoHAsync(bevy_top8_ids)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(bc.ev_router_dtoh, self.ctx.compute_stream),
+                        "cuEventRecord(bevy_router_dtoh)",
+                    )?;
+                }
+                bc.router_prefetched_layer = Some((li, c));
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes a spilled `HostPinned` `Nvfp4` MoE layer for `c >= 1` concurrent sequences using
+    /// `BevyRunaheadCache` (per-layer VRAM expert cache + ready-first wave scheduling + split
+    /// `gate_up`/`down` `ctx.h2d_stream` PCIe DMA overlap, **`100% 0-ULP` identical to 72 GB Resident**).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_spilled_nvfp4_moe_bevy(
         &self,
@@ -374,6 +448,7 @@ impl Qwen4GpuEngine {
         if !self.bevy_enabled || c == 0 {
             return Ok(false);
         }
+        let was_prefetched;
         {
             let mut bc_guard = self.bevy_cache.borrow_mut();
             if bc_guard.is_none() && self.spilled_layers > 0 {
@@ -390,15 +465,19 @@ impl Qwen4GpuEngine {
                 return Ok(false);
             }
             if let Some(bc) = bc_guard.as_mut() {
+                was_prefetched = bc.router_prefetched_layer.take() == Some((li, c));
                 if bc.shared_stage.is_some() && bc.shared_last_layer != Some(li) {
                     if let Some(st) = bc.shared_stage.as_mut() {
                         st.slot_of_expert.fill(-1);
                         st.expert_in_slot.fill(-1);
                         st.slot_last_tick.fill(0);
+                        st.slot_hits.fill(0);
                         st.tick = 0;
                     }
                     bc.shared_last_layer = Some(li);
                 }
+            } else {
+                was_prefetched = false;
             }
         }
 
@@ -422,19 +501,32 @@ impl Qwen4GpuEngine {
             _ => return Ok(false),
         };
 
-        // 1. Sync compute stream and download `pf_top8_ids` (`c * 8 * 4 B`) to pinned host buffer.
-        self.ctx.sync_compute()?;
-        let h_ids_ptr = self
-            .bevy_cache
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .h_top8_ids
-            .host_ptr as *mut i32;
+        // 1. Wait ONLY for async router DtoH event (overlapping Shared Expert compute on GPU!),
+        //    or issue async DtoH on `compute_stream` if caller didn't prefetch.
+        let (h_ids_ptr, ev_router) = {
+            let bc_ref = self.bevy_cache.borrow();
+            let bc = bc_ref.as_ref().unwrap();
+            (bc.h_top8_ids.host_ptr as *mut i32, bc.ev_router_dtoh)
+        };
         unsafe {
+            if !was_prefetched {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoHAsync_v2)(
+                        h_ids_ptr.cast(),
+                        pf_top8_ids,
+                        c * Q4_TOP_K * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoHAsync(bevy_top8_ids_fallback)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuEventRecord)(ev_router, self.ctx.compute_stream),
+                    "cuEventRecord(bevy_router_dtoh_fallback)",
+                )?;
+            }
             check_cu(
-                (self.ctx.api.cuMemcpyDtoH_v2)(h_ids_ptr.cast(), pf_top8_ids, c * Q4_TOP_K * 4),
-                "DtoH(bevy_top8_ids)",
+                (self.ctx.api.cuEventSynchronize)(ev_router),
+                "cuEventSynchronize(bevy_router_dtoh)",
             )?;
         }
 
@@ -443,7 +535,19 @@ impl Qwen4GpuEngine {
             unsafe { core::slice::from_raw_parts(h_ids_ptr, c * Q4_TOP_K).to_vec() };
 
         // 2. Plan ready-first micro-waves (`missing == 0` waves execute BEFORE stalled waves!).
-        let (waves, d_remapped, h2d_ev, c_gu, c_gusc, c_gusc2, c_dn, c_dnsc, c_dnsc2) = {
+        let (
+            waves,
+            h_remapped_ptr,
+            d_remapped,
+            ev_gu,
+            ev_dn,
+            c_gu,
+            c_gusc,
+            c_gusc2,
+            c_dn,
+            c_dnsc,
+            c_dnsc2,
+        ) = {
             let bc_ref = self.bevy_cache.borrow();
             let bc = bc_ref.as_ref().unwrap();
             let lc = bc
@@ -452,8 +556,10 @@ impl Qwen4GpuEngine {
                 .unwrap_or_else(|| bc.layers[li].as_ref().unwrap());
             (
                 plan_ready_first_waves(lc, &top8_host, c),
+                bc.h_remapped_ids.host_ptr as *mut i32,
                 bc.d_remapped_ids.ptr,
-                bc.h2d_done_ev,
+                bc.ev_gu_done,
+                bc.ev_dn_done,
                 lc.gate_up.ptr,
                 lc.gate_up_sc.ptr,
                 lc.gate_up_sc2.ptr,
@@ -464,8 +570,9 @@ impl Qwen4GpuEngine {
         };
         let sched_ns = t_sched.elapsed().as_nanos() as u64;
 
-        // 3. Execute ready-first waves, overlapping missing-expert bulk PCIe 5.0 H2D DMA on
-        //    `ctx.h2d_stream` with VRAM-resident MoE compute on `ctx.compute_stream`!
+        // 3. Execute ready-first waves with split `gate_up` / `down` bulk PCIe H2D DMA on
+        //    `ctx.h2d_stream`: `moe_nvfp4_up_swiglu` begins as soon as `gu` lands, overlapping
+        //    100% with `down + down_sc + down_sc2` PCIe DMA!
         let mut layer_hits = 0usize;
         let mut layer_misses = 0usize;
         let mut layer_ready_waves = 0usize;
@@ -483,7 +590,8 @@ impl Qwen4GpuEngine {
             };
             layer_hits += hits;
             layer_misses += misses;
-            if to_dma.is_empty() {
+            let has_dma = !to_dma.is_empty();
+            if !has_dma {
                 layer_ready_waves += 1;
             } else {
                 unsafe {
@@ -515,6 +623,12 @@ impl Qwen4GpuEngine {
                             ),
                             "HtoDAsync(bevy_gusc2)",
                         )?;
+                    }
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(ev_gu, self.ctx.h2d_stream),
+                        "cuEventRecord(bevy_gu_done)",
+                    )?;
+                    for &(eu, sl) in &to_dma {
                         check_cu(
                             (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                                 c_dn + (sl * Q4_NVFP4_DN_STRIDE) as u64,
@@ -544,30 +658,19 @@ impl Qwen4GpuEngine {
                         )?;
                     }
                     check_cu(
-                        (self.ctx.api.cuEventRecord)(h2d_ev, self.ctx.h2d_stream),
-                        "cuEventRecord(bevy_h2d_done)",
-                    )?;
-                    check_cu(
-                        (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, h2d_ev, 0),
-                        "cuStreamWaitEvent(bevy_h2d_done)",
+                        (self.ctx.api.cuEventRecord)(ev_dn, self.ctx.h2d_stream),
+                        "cuEventRecord(bevy_dn_done)",
                     )?;
                 }
             }
 
-            // Upload remapped `cache_slot_ids` for this wave and execute directly out of VRAM!
+            // Upload remapped `cache_slot_ids` for this wave using disjoint pinned buffer!
             unsafe {
-                let dst_h = self
-                    .bevy_cache
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .h_top8_ids
-                    .host_ptr as *mut i32;
-                core::ptr::copy_nonoverlapping(remapped.as_ptr(), dst_h, remapped.len());
+                core::ptr::copy_nonoverlapping(remapped.as_ptr(), h_remapped_ptr, remapped.len());
                 check_cu(
                     (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                         d_remapped,
-                        dst_h.cast(),
+                        h_remapped_ptr.cast(),
                         remapped.len() * 4,
                         self.ctx.compute_stream,
                     ),
@@ -579,6 +682,14 @@ impl Qwen4GpuEngine {
             let off_k = (w.start * Q4_TOP_K * 4) as u64;
             let off_s = (w.start * 4) as u64;
             if !self.use_mxf4_moe_decode && w.len <= 8 {
+                if has_dma {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, ev_gu, 0),
+                            "cuStreamWaitEvent(bevy_gu_done)",
+                        )?;
+                    }
+                }
                 let mut gu = c_gu;
                 let mut gus = c_gusc;
                 let mut gus2 = c_gusc2;
@@ -600,6 +711,14 @@ impl Qwen4GpuEngine {
                     256,
                     &mut a1,
                 )?;
+                if has_dma {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, ev_dn, 0),
+                            "cuStreamWaitEvent(bevy_dn_done)",
+                        )?;
+                    }
+                }
                 let mut dn = c_dn;
                 let mut dns = c_dnsc;
                 let mut dns2 = c_dnsc2;
@@ -628,6 +747,14 @@ impl Qwen4GpuEngine {
                     &mut a2,
                 )?;
             } else {
+                if has_dma {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, ev_dn, 0),
+                            "cuStreamWaitEvent(bevy_dn_done_mxf4)",
+                        )?;
+                    }
+                }
                 self.run_nvfp4_moe_mxf4_n8(
                     c_gu,
                     c_gusc,

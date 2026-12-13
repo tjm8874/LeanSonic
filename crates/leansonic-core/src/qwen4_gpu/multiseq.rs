@@ -208,7 +208,11 @@ impl Qwen4GpuEngine {
         }
         if n_slots > 1 {
             if self.pf_scratch.is_none() {
-                self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
+                self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
+                    &self.ctx,
+                    self.spilled_layers,
+                    n_slots.max(32),
+                )?);
             }
             let need_logits_bytes = n_slots.max(16) * Q4_VOCAB * 4;
             if self
@@ -1843,7 +1847,7 @@ impl Qwen4GpuEngine {
                             (&mut es as *mut CUdeviceptr).cast(),
                             (&mut pairs as *mut i32).cast(),
                         ];
-                        self.launch(self.fns.pf_moe_group_sort, 1, 1, 256, &mut ags)?;
+                        self.launch_pdl(self.fns.pf_moe_group_sort, 1, 1, 256, &mut ags)?;
                     }
                     {
                         let mut x = pf_x;
@@ -1856,7 +1860,7 @@ impl Qwen4GpuEngine {
                             (&mut xsc as *mut CUdeviceptr).cast(),
                             (&mut cols as *mut i32).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.pf_flist_quant_act,
                             (Q4_D / 128) as u32,
                             c as u32,
@@ -1891,7 +1895,7 @@ impl Qwen4GpuEngine {
                             (&mut es as *mut CUdeviceptr).cast(),
                             (&mut mid as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.vf_moe_flist_up_grouped,
                             (Q4_MOE_FF / 16) as u32,
                             max_tile_slots,
@@ -1910,7 +1914,7 @@ impl Qwen4GpuEngine {
                             (&mut msc as *mut CUdeviceptr).cast(),
                             (&mut cols as *mut i32).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.pf_flist_quant_act,
                             (Q4_MOE_FF / 128) as u32,
                             (c * Q4_TOP_K) as u32,
@@ -1945,7 +1949,7 @@ impl Qwen4GpuEngine {
                             (&mut es as *mut CUdeviceptr).cast(),
                             (&mut bp as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.vf_moe_flist_down_grouped,
                             (Q4_D / 64) as u32,
                             max_tile_slots,

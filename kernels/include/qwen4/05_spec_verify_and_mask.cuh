@@ -1023,9 +1023,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_up_mix4_b8(
     }
 }
 
-// V8a. Active-Expert-Grouped `0-ULP` Verify MoE Up+SwiGLU — FLIST v2 (`0-ULP == q4_moe_flist_up_swiglu`).
-// Register-direct 16-row x 16-group (`256` threads = 100% active even at `cnt == 1`!) + bank-conflict-free
-// `s_lut4[64][32]` (`8 KiB` SMEM -> `4 CTAs/SM`, `64 KiB` L1 intact, zero inner barriers, zero bank conflicts!).
+// V8a. Active-Expert-Grouped `0-ULP` Verify MoE Up+SwiGLU — FLIST v2 (Zero-Barrier + `cnt==1` + PDL, #768).
+// Register-direct 16-row x 16-group (`256` threads, zero inner barriers!), `s_lut4[64][32]` preloaded before
+// `q4_pdl_wait()`, and `cnt == 1` specialization to `q4_flist_dp4a_group128_t<1>` (halves dp4a + xq loads on C=4/DF2!).
 // Grid: `(32, tile_slots)`, Block: `256`.
 extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_up_grouped(
     const uint32_t* __restrict__ w13_codes,
@@ -1040,22 +1040,22 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_up_grouped(
     const int* __restrict__ exp_tok_idx,
     const int* __restrict__ exp_slot_idx,
     float* __restrict__ mid_out) {           // [B, 8, 512]
-    const int total_tiles = exp_offsets[257];
-    const int chunk = (total_tiles + static_cast<int>(gridDim.y) - 1) / static_cast<int>(gridDim.y);
-    const int ti_beg = static_cast<int>(blockIdx.y) * chunk;
-    const int ti_end = (ti_beg + chunk < total_tiles) ? (ti_beg + chunk) : total_tiles;
+    __shared__ uint32_t s_lut4[64][32];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
-    const int row_in_cta = tid >> 4;         // 0..15
-    const int g = tid & 15;                  // 0..15
-    const int r = static_cast<int>(blockIdx.x) * 16 + row_in_cta;
-    if (ti_beg >= ti_end || r >= kQ4MoeFf) return;
-
-    __shared__ uint32_t s_lut4[64][32];
     #pragma unroll
     for (int kl = (tid >> 5); kl < 64; kl += 8) {
         s_lut4[kl][lane] = reinterpret_cast<const uint32_t*>(lut256)[kl];
     }
+    q4_pdl_wait();
+    const int total_tiles = exp_offsets[257];
+    const int chunk = (total_tiles + static_cast<int>(gridDim.y) - 1) / static_cast<int>(gridDim.y);
+    const int ti_beg = static_cast<int>(blockIdx.y) * chunk;
+    const int ti_end = (ti_beg + chunk < total_tiles) ? (ti_beg + chunk) : total_tiles;
+    const int row_in_cta = tid >> 4;         // 0..15
+    const int g = tid & 15;                  // 0..15
+    const int r = static_cast<int>(blockIdx.x) * 16 + row_in_cta;
+    if (ti_beg >= ti_end || r >= kQ4MoeFf) { q4_pdl_trigger(); return; }
     __syncthreads();
 
     const int rg = r;
@@ -1082,8 +1082,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_up_grouped(
         const int beg = exp_offsets[exp] + mt * 64;
         const int end_all = exp_offsets[exp + 1];
         const int end = (end_all - beg < 64) ? end_all : (beg + 64);
-        const int total = end - beg;
-        if (total <= 0) continue;
+        if (end <= beg) continue;
 
         const int half_bpw = static_cast<int>(q4_ld_u8(half_bpws, static_cast<size_t>(exp)));
         const size_t exp_word_base = static_cast<size_t>(w13_offsets[exp]) >> 2;
@@ -1100,21 +1099,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_up_grouped(
         for (int p0 = beg; p0 < end; p0 += 2) {
             const int cnt = (end - p0 < 2) ? (end - p0) : 2;
             const int tok0 = exp_tok_idx[p0];
-            const int tok1 = (cnt > 1) ? exp_tok_idx[p0 + 1] : tok0;
             const uint4* xq0 = reinterpret_cast<const uint4*>(x_q_i32 + static_cast<size_t>(tok0) * 512 + g * 32);
-            const uint4* xq1 = reinterpret_cast<const uint4*>(x_q_i32 + static_cast<size_t>(tok1) * 512 + g * 32);
             int32_t dg0, dg1, du0, du1, t2, t3;
-            q4_flist_dp4a_group128_t<2>(cg, xq0, xq1, xq0, xq0, s_lut4, lane, half_bpw, dg0, dg1, t2, t3);
-            q4_flist_dp4a_group128_t<2>(cu, xq0, xq1, xq0, xq0, s_lut4, lane, half_bpw, du0, du1, t2, t3);
-            finish_pair(dg0, du0, qg, qu, rsc_g, rsc_u, tok0, exp_slot_idx[p0]);
-            if (cnt > 1) finish_pair(dg1, du1, qg, qu, rsc_g, rsc_u, tok1, exp_slot_idx[p0 + 1]);
+            if (cnt == 1) {
+                q4_flist_dp4a_group128_t<1>(cg, xq0, xq0, xq0, xq0, s_lut4, lane, half_bpw, dg0, dg1, t2, t3);
+                q4_flist_dp4a_group128_t<1>(cu, xq0, xq0, xq0, xq0, s_lut4, lane, half_bpw, du0, du1, t2, t3);
+                finish_pair(dg0, du0, qg, qu, rsc_g, rsc_u, tok0, exp_slot_idx[p0]);
+            } else {
+                const int tok1 = exp_tok_idx[p0 + 1];
+                const uint4* xq1 = reinterpret_cast<const uint4*>(x_q_i32 + static_cast<size_t>(tok1) * 512 + g * 32);
+                q4_flist_dp4a_group128_t<2>(cg, xq0, xq1, xq0, xq0, s_lut4, lane, half_bpw, dg0, dg1, t2, t3);
+                q4_flist_dp4a_group128_t<2>(cu, xq0, xq1, xq0, xq0, s_lut4, lane, half_bpw, du0, du1, t2, t3);
+                finish_pair(dg0, du0, qg, qu, rsc_g, rsc_u, tok0, exp_slot_idx[p0]);
+                finish_pair(dg1, du1, qg, qu, rsc_g, rsc_u, tok1, exp_slot_idx[p0 + 1]);
+            }
         }
     }
+    q4_pdl_trigger();
 }
 
-// V8b. Active-Expert-Grouped `0-ULP` Verify MoE Down — FLIST v2 (`0-ULP == q4_moe_flist_down_reduce`).
-// Register-direct 64-row x 4-group (`256` threads = 100% active even at `cnt == 1`!) + bank-conflict-free
-// `s_lut4[64][32]` (`8 KiB` SMEM -> `4 CTAs/SM`, `64 KiB` L1 intact, zero inner barriers, zero bank conflicts!).
+// V8b. Active-Expert-Grouped `0-ULP` Verify MoE Down — FLIST v2 (Zero-Barrier + `cnt==1` + PDL, #768).
+// Register-direct 64-row x 4-group (`256` threads, zero inner barriers!), `s_lut4[64][32]` preloaded before
+// `q4_pdl_wait()`, and `cnt == 1` specialization to `q4_flist_dp4a_group128_t<1>`.
 // Grid: `(32, tile_slots)`, Block: `256`.
 extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_down_grouped(
     const uint32_t* __restrict__ w2_codes,
@@ -1129,22 +1135,22 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_down_groupe
     const int* __restrict__ exp_tok_idx,
     const int* __restrict__ exp_slot_idx,
     float* __restrict__ branch_part) {       // [B, 8, 2048]
-    const int total_tiles = exp_offsets[257];
-    const int chunk = (total_tiles + static_cast<int>(gridDim.y) - 1) / static_cast<int>(gridDim.y);
-    const int ti_beg = static_cast<int>(blockIdx.y) * chunk;
-    const int ti_end = (ti_beg + chunk < total_tiles) ? (ti_beg + chunk) : total_tiles;
+    __shared__ uint32_t s_lut4[64][32];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
-    const int row_in_cta = tid >> 2;         // 0..63
-    const int g = tid & 3;                   // 0..3
-    const int r = static_cast<int>(blockIdx.x) * 64 + row_in_cta;
-    if (ti_beg >= ti_end || r >= kQ4D) return;
-
-    __shared__ uint32_t s_lut4[64][32];
     #pragma unroll
     for (int kl = (tid >> 5); kl < 64; kl += 8) {
         s_lut4[kl][lane] = reinterpret_cast<const uint32_t*>(lut256)[kl];
     }
+    q4_pdl_wait();
+    const int total_tiles = exp_offsets[257];
+    const int chunk = (total_tiles + static_cast<int>(gridDim.y) - 1) / static_cast<int>(gridDim.y);
+    const int ti_beg = static_cast<int>(blockIdx.y) * chunk;
+    const int ti_end = (ti_beg + chunk < total_tiles) ? (ti_beg + chunk) : total_tiles;
+    const int row_in_cta = tid >> 2;         // 0..63
+    const int g = tid & 3;                   // 0..3
+    const int r = static_cast<int>(blockIdx.x) * 64 + row_in_cta;
+    if (ti_beg >= ti_end || r >= kQ4D) { q4_pdl_trigger(); return; }
     __syncthreads();
 
     auto finish_down = [&](int32_t dot, float q8, float rsc, size_t pair_idx) {
@@ -1164,8 +1170,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_down_groupe
         const int beg = exp_offsets[exp] + mt * 64;
         const int end_all = exp_offsets[exp + 1];
         const int end = (end_all - beg < 64) ? end_all : (beg + 64);
-        const int total = end - beg;
-        if (total <= 0) continue;
+        if (end <= beg) continue;
 
         const int half_bpw = static_cast<int>(q4_ld_u8(half_bpws, static_cast<size_t>(exp)));
         const size_t exp_word_base = static_cast<size_t>(w2_offsets[exp]) >> 2;
@@ -1178,15 +1183,21 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_down_groupe
         for (int p0 = beg; p0 < end; p0 += 2) {
             const int cnt = (end - p0 < 2) ? (end - p0) : 2;
             const size_t p0_idx = static_cast<size_t>(exp_tok_idx[p0]) * kQ4TopK + exp_slot_idx[p0];
-            const size_t p1_idx = (cnt > 1) ? (static_cast<size_t>(exp_tok_idx[p0 + 1]) * kQ4TopK + exp_slot_idx[p0 + 1]) : p0_idx;
             const uint4* mq0 = reinterpret_cast<const uint4*>(mid_q_i32 + p0_idx * 128 + g * 32);
-            const uint4* mq1 = reinterpret_cast<const uint4*>(mid_q_i32 + p1_idx * 128 + g * 32);
             int32_t d0, d1, t2, t3;
-            q4_flist_dp4a_group128_t<2>(cw, mq0, mq1, mq0, mq0, s_lut4, lane, half_bpw, d0, d1, t2, t3);
-            finish_down(d0, q8, rsc, p0_idx);
-            if (cnt > 1) finish_down(d1, q8, rsc, p1_idx);
+            if (cnt == 1) {
+                q4_flist_dp4a_group128_t<1>(cw, mq0, mq0, mq0, mq0, s_lut4, lane, half_bpw, d0, d1, t2, t3);
+                finish_down(d0, q8, rsc, p0_idx);
+            } else {
+                const size_t p1_idx = static_cast<size_t>(exp_tok_idx[p0 + 1]) * kQ4TopK + exp_slot_idx[p0 + 1];
+                const uint4* mq1 = reinterpret_cast<const uint4*>(mid_q_i32 + p1_idx * 128 + g * 32);
+                q4_flist_dp4a_group128_t<2>(cw, mq0, mq1, mq0, mq0, s_lut4, lane, half_bpw, d0, d1, t2, t3);
+                finish_down(d0, q8, rsc, p0_idx);
+                finish_down(d1, q8, rsc, p1_idx);
+            }
         }
     }
+    q4_pdl_trigger();
 }
 
 // V9. Deterministic `k = 0..7` FMA MoE Branch Reducer (`0-ULP == q4_moe_{fp8,nvfp4,flist}_down_reduce`).

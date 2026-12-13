@@ -234,6 +234,8 @@ pub struct CudaApi {
     pub cuMemcpyDtoH_v2: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
     pub cuMemcpyHtoDAsync_v2:
         unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
+    pub cuMemcpyDtoHAsync_v2:
+        unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
     pub cuMemcpyDtoDAsync_v2:
         unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult,
     pub cuModuleLoadData: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
@@ -338,6 +340,7 @@ impl CudaContextHandle {
                 cuMemcpyHtoD_v2: load_sym(lib, "cuMemcpyHtoD_v2")?,
                 cuMemcpyDtoH_v2: load_sym(lib, "cuMemcpyDtoH_v2")?,
                 cuMemcpyHtoDAsync_v2: load_sym(lib, "cuMemcpyHtoDAsync_v2")?,
+                cuMemcpyDtoHAsync_v2: load_sym(lib, "cuMemcpyDtoHAsync_v2")?,
                 cuMemcpyDtoDAsync_v2: load_sym(lib, "cuMemcpyDtoDAsync_v2")?,
                 cuModuleLoadData: load_sym(lib, "cuModuleLoadData")?,
                 cuModuleGetFunction: load_sym(lib, "cuModuleGetFunction")?,

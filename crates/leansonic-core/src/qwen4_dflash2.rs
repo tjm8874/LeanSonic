@@ -903,7 +903,10 @@ impl Qwen4DFlash2Drafter {
                 .ok()
                 .filter(|&n| (4096..Q4_DF2_VOCAB).contains(&n)),
             Err(_) => {
-                if free_now >= (2usize << 30) {
+                // Issue `#768`: Unlock `64 MiB` L2-resident FR-Spec `65,536`-row Q4 head whenever
+                // `>= 384 MiB` VRAM is free (saves `+204 MiB` vs full `268 MiB` Q4 head on 16 GB
+                // Official NVFP4 and enables `4×` faster drafting on 16 GB FLIST 3.0 bpw).
+                if free_now >= (384usize << 20) {
                     Some(65_536)
                 } else {
                     None
