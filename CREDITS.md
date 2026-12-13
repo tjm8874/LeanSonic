@@ -240,6 +240,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     safetensors weights after GPU upload (`Strata#9093`, `MIT License`, clean-room adapted from MIT
     `PcificLtd/perence` — Issue `#655`): reclaims `15–26+ GiB` of Host OS page cache in `< 2 ms`
     without touching boundary pages shared with Host-resident/spilled tensors.
+  - Lossless `0-ULP` Top-`K` (`1 <= K <= 64`) two-stage Cauchy-Schwarz certified proxy LM head
+    pruning (`Strata#9624` by `@chenwainuo`, `MIT License` — Issue `#816`): conceptual inspiration
+    for Pigeonhole-principle `K`-th exact seed lower-bound cutoff and suspect compaction for
+    sampling and speculative verification, clean-room reimplemented on LeanSonic's `NVFP4`
+    (`mxf4nvf4`) proxy and formally verified in `spec/LeanSonic/Proofs/CertifiedHead.lean`; zero
+    external code copied.
 
 ## TensorFold (`ashhart/TensorFold`)
 

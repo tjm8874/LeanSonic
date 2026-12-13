@@ -55,6 +55,8 @@ Every parameter node in `config.json` uses the canonical 4-field Self-Documented
 | `speculative.mtp_vocab` | Qwen3.8 MTP draft vocabulary size (0 = auto, 32768 = compact, 248320 = full) | `0 \| 32768 \| 248320` | `0` | `--mtp-vocab` | `LEANSONIC_Q38_MTP_VOCAB` |
 | `speculative.spec_copy` | Enable zero-weight SuffixDrafter context-copy speculative proposals | `true \| false` | `true` | `--spec-copy` | `LEANSONIC_SPEC_COPY` |
 | `speculative.certified_head` | Enable outward-rounded Cauchy-Schwarz certified proxy greedy LM head (0-ULP) | `true \| false` | `true` | `--cert-head` | `LEANSONIC_CERT_HEAD` |
+| `speculative.certified_head_topk` | Enable lossless 0-ULP Top-K (1 <= K <= 64) Cauchy-Schwarz certified proxy LM head for sampling | `true \| false` | `false` | `--cert-head-topk` | `LEANSONIC_CERT_HEAD_TOPK` |
+| `speculative.sampling_top_k` | Sampling Top-K cutoff for lossless 0-ULP certified LM head and top-k/top-p shortlist | `1 to 64` | `64` | `--top-k` | `LEANSONIC_TOP_K` |
 | `speculative.replay_ssm` | Enable RecoverSSM/ReplaySSM read-only GDN speculative verify (0 B state snapshot, 0-ULP) | `true \| false` | `false` | `--replay-ssm` | `LEANSONIC_REPLAY_SSM` |
 | `serving.host` | Bind address for OpenAI-compatible HTTP/SSE server | `non-empty IP or hostname` | `"127.0.0.1"` | `--host` | — |
 | `serving.port` | TCP listen port for OpenAI-compatible HTTP/SSE server | `1 to 65535` | `8080` | `--port` | — |

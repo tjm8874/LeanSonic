@@ -139,8 +139,8 @@ def featureCatalog : List FeatureContract :=
     , configKeys := []
     , description := "Blackwell Programmatic Dependent Launch griddepcontrol (0-ULP)" }
   , { id := .certifiedHeadGreedy, name := "CertifiedHeadGreedy", effectClass := .zeroUlpInvariant
-    , configKeys := ["speculative.certified_head"]
-    , description := "Outward-rounded Cauchy-Schwarz certified greedy LM head (0-ULP)" }
+    , configKeys := ["speculative.certified_head", "speculative.certified_head_topk"]
+    , description := "Outward-rounded Cauchy-Schwarz certified greedy & Top-K (1<=K<=64) LM head (0-ULP)" }
   , { id := .curveKSpecControl, name := "CurveKSpecControl", effectClass := .zeroUlpInvariant
     , configKeys := []
     , description := "CurveK (arXiv:2612.05252) position-specific throughput-curve dynamic k* control (0-ULP)" }
@@ -219,6 +219,7 @@ def infraConfigKeys : List String :=
   , "serving.cpu_governor"
   , "serving.cpu_moe_threads"
   , "serving.pool_warm"
+  , "speculative.sampling_top_k"
   ]
 
 /-- All config keys covered by `featureCatalog`. -/

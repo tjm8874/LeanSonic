@@ -20,6 +20,8 @@ use super::{Q4_D, Q4_VOCAB};
 const Q4_CH_MAX_M: usize = 16;
 const Q4_CH_MAX_M_WIDE: usize = 64;
 const Q4_CH_MAX_SUSPECTS: usize = 16_384;
+pub(crate) const Q4_CH_TOPK_MAX: usize = 64;
+const Q4_CH_TOPK_VERIFY_CTAS: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Q4CertHeadFns {
@@ -34,6 +36,9 @@ pub(crate) struct Q4CertHeadFns {
     pub seed_cutoff_masked: CUfunction,
     pub prune_ballot_masked: CUfunction,
     pub exact_verify_masked: CUfunction,
+    pub topk_seed_cutoff: CUfunction,
+    pub prune_ballot_topk: CUfunction,
+    pub exact_verify_topk: CUfunction,
 }
 
 impl Q4CertHeadFns {
@@ -62,6 +67,9 @@ impl Q4CertHeadFns {
             seed_cutoff_masked: get("q4_cert_head_seed_cutoff_masked")?,
             prune_ballot_masked: get("q4_cert_head_prune_ballot_masked")?,
             exact_verify_masked: get("q4_cert_head_exact_verify_masked")?,
+            topk_seed_cutoff: get("q4_cert_head_topk_seed_cutoff")?,
+            prune_ballot_topk: get("q4_cert_head_prune_ballot_topk")?,
+            exact_verify_topk: get("q4_cert_head_exact_verify_topk")?,
         })
     }
 }
@@ -86,6 +94,7 @@ pub(crate) struct Q4CertHeadGpu {
     d_suspect_rows: DeviceBuf,
     d_suspect_count: DeviceBuf,
     d_retired_ctas: DeviceBuf,
+    d_topk_cta: DeviceBuf,
     max_m: usize,
 }
 
@@ -102,7 +111,8 @@ impl Q4CertHeadGpu {
         let proxy_sc_bytes = v_tiles16 * n64 * 16 * 4;
         let row_meta_bytes = Q4_VOCAB * 4 + Q4_VOCAB * 8 + Q4_D * 8;
         let scratch_bytes = max_m * (2 * nb16 * 8 + n64 * 8 + 4 + 8 + Q4_VOCAB * 4 + 32)
-            + max_m * Q4_CH_MAX_SUSPECTS * 4;
+            + max_m * Q4_CH_MAX_SUSPECTS * 4
+            + max_m * Q4_CH_TOPK_VERIFY_CTAS * Q4_CH_TOPK_MAX * 8;
         proxy_w_bytes + proxy_sc_bytes + row_meta_bytes + scratch_bytes
     }
 
@@ -195,6 +205,8 @@ impl Q4CertHeadGpu {
         let d_suspect_rows = DeviceBuf::alloc_zeroed(ctx, max_m * Q4_CH_MAX_SUSPECTS * 4)?;
         let d_suspect_count = DeviceBuf::alloc_zeroed(ctx, max_m * 4)?;
         let d_retired_ctas = DeviceBuf::alloc_zeroed(ctx, max_m * 4)?;
+        let d_topk_cta =
+            DeviceBuf::alloc_zeroed(ctx, max_m * Q4_CH_TOPK_VERIFY_CTAS * Q4_CH_TOPK_MAX * 8)?;
 
         let mut w_p = w_bf16_ptr;
         let mut cs_p = d_chan_scale.ptr;
@@ -244,6 +256,7 @@ impl Q4CertHeadGpu {
             d_suspect_rows,
             d_suspect_count,
             d_retired_ctas,
+            d_topk_cta,
             max_m,
         }))
     }
@@ -255,6 +268,16 @@ impl Q4CertHeadGpu {
     #[allow(dead_code)]
     pub fn d_proxy_best_ptr(&self) -> CUdeviceptr {
         self.d_proxy_best.ptr
+    }
+
+    #[cfg(test)]
+    pub fn d_tau_ptr(&self) -> CUdeviceptr {
+        self.d_tau.ptr
+    }
+
+    #[cfg(test)]
+    pub fn d_nu_delta_ptr(&self) -> CUdeviceptr {
+        self.d_nu_delta.ptr
     }
 
     /// Runs ONLY Stage 0 (`prep_act`) + Stage 1 (`mxf4nvf4.m16n8k64` Tensor Core `proxy_scan`),
@@ -787,6 +810,236 @@ impl Q4CertHeadGpu {
             256,
             &mut a4,
             "q4_cert_head_exact_verify_masked",
+        )
+    }
+
+    /// Issue `#816`: Lossless `0-ULP` Top-`K` (`1 <= K <= 64`) Cauchy-Schwarz Certified Proxy LM
+    /// Head (`Strata#9624` clean-room adaptation). Reuses `0 B` additional weight VRAM and emits
+    /// descending exact `(id, logit)` pairs matching full-vocab `q4_bf16_gemv` + exact Top-`K`
+    /// bit-for-bit (including lowest-index tie-breaking and Graph-safe overflow fallback).
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub fn enqueue_topk(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        w_bf16_ptr: CUdeviceptr,
+        x_f32_ptr: CUdeviceptr,
+        m_rows: usize,
+        top_k: usize,
+        extra_ids_ptr: CUdeviceptr,
+        out_ids_ptr: CUdeviceptr,
+        out_logits_ptr: CUdeviceptr,
+        out_stride: usize,
+        forbid_id: i32,
+    ) -> Result<(), String> {
+        self.enqueue_topk_with_fault(
+            ctx,
+            stream,
+            true,
+            w_bf16_ptr,
+            x_f32_ptr,
+            m_rows,
+            top_k,
+            extra_ids_ptr,
+            out_ids_ptr,
+            out_logits_ptr,
+            out_stride,
+            forbid_id,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub fn enqueue_topk_with_fault(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        mut w_ptr: CUdeviceptr,
+        mut x_ptr: CUdeviceptr,
+        m_rows: usize,
+        top_k: usize,
+        mut extra_ids_ptr: CUdeviceptr,
+        mut out_ids_ptr: CUdeviceptr,
+        mut out_logits_ptr: CUdeviceptr,
+        out_stride: usize,
+        mut forbid_id: i32,
+        mut fault_mode: i32,
+    ) -> Result<(), String> {
+        if m_rows == 0 || m_rows > self.max_m {
+            return Err(format!(
+                "Q4CertHeadGpu::enqueue_topk: invalid m_rows={m_rows} (max {})",
+                self.max_m
+            ));
+        }
+        if top_k == 0 || top_k > Q4_CH_TOPK_MAX {
+            return Err(format!(
+                "Q4CertHeadGpu::enqueue_topk: invalid top_k={top_k} (expected 1..={Q4_CH_TOPK_MAX})"
+            ));
+        }
+        if out_stride < top_k {
+            return Err(format!(
+                "Q4CertHeadGpu::enqueue_topk: out_stride={out_stride} < top_k={top_k}"
+            ));
+        }
+        let m_u32 = m_rows as u32;
+        let mut m_i32 = m_rows as i32;
+        let mut k_i32 = top_k as i32;
+        let mut stride_i32 = out_stride as i32;
+
+        let mut ics_p = self.d_inv_chan_scale.ptr;
+        let mut xc_p = self.d_x_codes.ptr;
+        let mut xsc_p = self.d_x_sc.ptr;
+        let mut xgs_p = self.d_x_gs.ptr;
+        let mut nd_p = self.d_nu_delta.ptr;
+        let mut pb_p = self.d_proxy_best.ptr;
+        let mut scnt_p = self.d_suspect_count.ptr;
+        let mut ret_p = self.d_retired_ctas.ptr;
+
+        // Stage 0: 2-term NVFP4 activation quantization + outward `(nu, delta)` + counter reset
+        let mut a0: [*mut c_void; 11] = [
+            (&mut x_ptr as *mut CUdeviceptr).cast(),
+            (&mut ics_p as *mut CUdeviceptr).cast(),
+            (&mut xc_p as *mut CUdeviceptr).cast(),
+            (&mut xsc_p as *mut CUdeviceptr).cast(),
+            (&mut xgs_p as *mut CUdeviceptr).cast(),
+            (&mut nd_p as *mut CUdeviceptr).cast(),
+            (&mut pb_p as *mut CUdeviceptr).cast(),
+            (&mut scnt_p as *mut CUdeviceptr).cast(),
+            (&mut ret_p as *mut CUdeviceptr).cast(),
+            (&mut m_i32 as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.prep_act,
+            (m_u32, 1),
+            256,
+            &mut a0,
+            "q4_cert_head_prep_act_nvfp4",
+        )?;
+
+        // Stage 1: `mxf4nvf4.m16n8k64` Tensor Core proxy scan
+        let mut pw_p = self.d_proxy_w.ptr;
+        let mut psc_p = self.d_proxy_sc.ptr;
+        let mut rs_p = self.d_row_scale.ptr;
+        let mut hd_p = self.d_hat_d.ptr;
+        let scan_grid_x = ((Q4_VOCAB / 16) / 8) as u32; // 1940
+        let mut a1: [*mut c_void; 11] = [
+            (&mut pw_p as *mut CUdeviceptr).cast(),
+            (&mut psc_p as *mut CUdeviceptr).cast(),
+            (&mut rs_p as *mut CUdeviceptr).cast(),
+            (&mut xc_p as *mut CUdeviceptr).cast(),
+            (&mut xsc_p as *mut CUdeviceptr).cast(),
+            (&mut xgs_p as *mut CUdeviceptr).cast(),
+            (&mut hd_p as *mut CUdeviceptr).cast(),
+            (&mut pb_p as *mut CUdeviceptr).cast(),
+            (&mut m_i32 as *mut i32).cast(),
+            (&mut forbid_id as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            if m_rows > Q4_CH_MAX_M {
+                self.fns.proxy_scan_m64
+            } else {
+                self.fns.proxy_scan
+            },
+            (scan_grid_x, 1),
+            256,
+            &mut a1,
+            "q4_cert_head_proxy_scan_mxf4",
+        )?;
+
+        // Stage 1.5: Fused exact Top-64 proxy extraction + exact BF16 64-seed -> K-th lower bound `tau`
+        let mut cta_p = self.d_topk_cta.ptr;
+        let mut tau_p = self.d_tau.ptr;
+        let mut a2: [*mut c_void; 9] = [
+            (&mut w_ptr as *mut CUdeviceptr).cast(),
+            (&mut x_ptr as *mut CUdeviceptr).cast(),
+            (&mut hd_p as *mut CUdeviceptr).cast(),
+            (&mut cta_p as *mut CUdeviceptr).cast(),
+            (&mut ret_p as *mut CUdeviceptr).cast(),
+            (&mut tau_p as *mut CUdeviceptr).cast(),
+            (&mut k_i32 as *mut i32).cast(),
+            (&mut forbid_id as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.topk_seed_cutoff,
+            (Q4_CH_TOPK_VERIFY_CTAS as u32, m_u32),
+            256,
+            &mut a2,
+            "q4_cert_head_topk_seed_cutoff",
+        )?;
+
+        // Stage 2: Outward-rounded Cauchy-Schwarz ballot prune (`!(U < tau)`)
+        let mut bd_p = self.d_bounds.ptr;
+        let mut srows_p = self.d_suspect_rows.ptr;
+        let prune_grid_x = Q4_VOCAB.div_ceil(1024) as u32; // 243
+        let mut a3: [*mut c_void; 8] = [
+            (&mut hd_p as *mut CUdeviceptr).cast(),
+            (&mut bd_p as *mut CUdeviceptr).cast(),
+            (&mut nd_p as *mut CUdeviceptr).cast(),
+            (&mut tau_p as *mut CUdeviceptr).cast(),
+            (&mut srows_p as *mut CUdeviceptr).cast(),
+            (&mut scnt_p as *mut CUdeviceptr).cast(),
+            (&mut forbid_id as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.prune_ballot_topk,
+            (prune_grid_x, m_u32),
+            256,
+            &mut a3,
+            "q4_cert_head_prune_ballot_topk",
+        )?;
+
+        // Stage 3: Exact suspect Top-K verification + Graph-safe full-vocab overflow fallback.
+        // Scale `verify_ctas` up to 128 at low M without exceeding `max_m * 16` CTA staging slots!
+        let max_cta_slots = self.max_m * Q4_CH_TOPK_VERIFY_CTAS;
+        let mut verify_ctas = Q4_CH_TOPK_VERIFY_CTAS;
+        while verify_ctas < 128 && m_rows * (verify_ctas * 2) <= max_cta_slots {
+            verify_ctas *= 2;
+        }
+        let mut a4: [*mut c_void; 17] = [
+            (&mut w_ptr as *mut CUdeviceptr).cast(),
+            (&mut x_ptr as *mut CUdeviceptr).cast(),
+            (&mut hd_p as *mut CUdeviceptr).cast(),
+            (&mut bd_p as *mut CUdeviceptr).cast(),
+            (&mut nd_p as *mut CUdeviceptr).cast(),
+            (&mut tau_p as *mut CUdeviceptr).cast(),
+            (&mut srows_p as *mut CUdeviceptr).cast(),
+            (&mut scnt_p as *mut CUdeviceptr).cast(),
+            (&mut cta_p as *mut CUdeviceptr).cast(),
+            (&mut ret_p as *mut CUdeviceptr).cast(),
+            (&mut extra_ids_ptr as *mut CUdeviceptr).cast(),
+            (&mut out_ids_ptr as *mut CUdeviceptr).cast(),
+            (&mut out_logits_ptr as *mut CUdeviceptr).cast(),
+            (&mut k_i32 as *mut i32).cast(),
+            (&mut stride_i32 as *mut i32).cast(),
+            (&mut forbid_id as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.exact_verify_topk,
+            (verify_ctas as u32, m_u32),
+            256,
+            &mut a4,
+            "q4_cert_head_exact_verify_topk",
         )
     }
 

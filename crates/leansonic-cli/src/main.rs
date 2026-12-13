@@ -410,6 +410,9 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             "--certified-rounding" => {
                 env::set_var("LEANSONIC_CERTIFIED_ROUNDING", "1");
             }
+            "--cert-head-topk" => {
+                env::set_var("LEANSONIC_CERT_HEAD_TOPK", "1");
+            }
             "-n" | "--max-tokens" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --max-tokens")?;
@@ -1257,6 +1260,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             "--certified-rounding" => {
                 env::set_var("LEANSONIC_CERTIFIED_ROUNDING", "1");
+            }
+            "--cert-head-topk" => {
+                env::set_var("LEANSONIC_CERT_HEAD_TOPK", "1");
             }
             "--no-graph" => {
                 use_graph = false;
@@ -2812,6 +2818,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--certified-rounding" => {
                 env::set_var("LEANSONIC_CERTIFIED_ROUNDING", "1");
             }
+            "--cert-head-topk" => {
+                env::set_var("LEANSONIC_CERT_HEAD_TOPK", "1");
+            }
             "--spec" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --spec")?;
@@ -3600,6 +3609,8 @@ fn main() -> ExitCode {
             env::set_var("LEANSONIC_QSA_INT_MAX", "1");
         } else if a == "--certified-rounding" {
             env::set_var("LEANSONIC_CERTIFIED_ROUNDING", "1");
+        } else if a == "--cert-head-topk" {
+            env::set_var("LEANSONIC_CERT_HEAD_TOPK", "1");
         } else if a == "--prefill-dense-nvfp4" {
             if let Some(v) = raw_args.get(i + 1) {
                 match v.to_ascii_lowercase().as_str() {

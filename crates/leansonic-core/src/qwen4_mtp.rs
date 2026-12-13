@@ -3646,7 +3646,16 @@ impl Qwen4GpuEngine {
             }
         }
         let use_graph =
-            self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed;
+            self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed && {
+                #[cfg(test)]
+                {
+                    !self.exact_cpu_topk_ref
+                }
+                #[cfg(not(test))]
+                {
+                    true
+                }
+            };
         let use_prefix_graph = !use_graph
             && self.active_slot == 0
             && self.spilled_layers > 0

@@ -190,6 +190,16 @@ def configCatalog : List ParamSpec :=
     , rangeDesc := "true | false"
     , domain := .boolVal, defaultVal := .vBool true
     , cliFlag := "--cert-head", legacyEnvVar := "LEANSONIC_CERT_HEAD" }
+  , { group := "speculative", name := "certified_head_topk"
+    , description := "Enable lossless 0-ULP Top-K (1 <= K <= 64) Cauchy-Schwarz certified proxy LM head for sampling"
+    , rangeDesc := "true | false"
+    , domain := .boolVal, defaultVal := .vBool false
+    , cliFlag := "--cert-head-topk", legacyEnvVar := "LEANSONIC_CERT_HEAD_TOPK" }
+  , { group := "speculative", name := "sampling_top_k"
+    , description := "Sampling Top-K cutoff for lossless 0-ULP certified LM head and top-k/top-p shortlist"
+    , rangeDesc := "1 to 64"
+    , domain := .natRange 1 64, defaultVal := .vNat 64
+    , cliFlag := "--top-k", legacyEnvVar := "LEANSONIC_TOP_K" }
   , { group := "speculative", name := "replay_ssm"
     , description := "Enable RecoverSSM/ReplaySSM read-only GDN speculative verify (0 B state snapshot, 0-ULP)"
     , rangeDesc := "true | false"

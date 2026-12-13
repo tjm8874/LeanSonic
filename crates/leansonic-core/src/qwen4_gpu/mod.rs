@@ -42,6 +42,8 @@ pub use bevy_scheduler::BevyStats;
 pub use cert_rounding::{Q4CertRoundingStats, Q4_KV_FLAG_INT_BASE2_MAX};
 pub use weaver_tree::WeaverTreePlan;
 #[cfg(test)]
+mod cert_head_topk_816_tests;
+#[cfg(test)]
 mod engram_ssd_800_tests;
 mod prefill;
 mod spilled;
@@ -1219,6 +1221,12 @@ pub struct Qwen4GpuEngine {
     pub(super) verify_sparse_active: bool,
     pub(super) sampling_temp: f32,
     pub(super) sampling_top_p: f32,
+    pub(super) sampling_top_k: usize,
+    pub(super) cert_head_topk: bool,
+    #[cfg(test)]
+    pub(super) force_dense_sample: bool,
+    #[cfg(test)]
+    pub(super) exact_cpu_topk_ref: bool,
     pub(super) sampling_seed: u64,
     pub(super) d_sample_part: DeviceBuf,
     pub(super) h_sample_out: PinnedHostBuf,
@@ -1748,6 +1756,31 @@ impl Qwen4GpuEngine {
         }
     }
 
+    /// Configure sampling `top_k` (`1..=64`, Issue `#816`). Clears cached decode/verify CUDA Graphs
+    /// when `K` changes so greedy and `(M, K)` Top-K graphs remain strictly isolated.
+    pub fn set_sampling_top_k(&mut self, top_k: usize) {
+        let eff_k = top_k.clamp(1, cert_head::Q4_CH_TOPK_MAX);
+        if self.sampling_top_k != eff_k {
+            self.sampling_top_k = eff_k;
+            self.decode_graph_logits = [None, None];
+            if let Some(snap) = &mut self.verify_snap {
+                snap.clear_graphs();
+            }
+        }
+    }
+
+    /// Enable or disable lossless `0-ULP` Top-K Cauchy-Schwarz Certified LM Head (`Issue #816`).
+    /// Clears cached decode/verify CUDA Graphs whenever toggled.
+    pub fn set_cert_head_topk(&mut self, enabled: bool) {
+        if self.cert_head_topk != enabled {
+            self.cert_head_topk = enabled;
+            self.decode_graph_logits = [None, None];
+            if let Some(snap) = &mut self.verify_snap {
+                snap.clear_graphs();
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn splitmix64_u01(seed: u64, salt: u64) -> f32 {
         let mut z = seed.wrapping_add(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -1770,11 +1803,114 @@ impl Qwen4GpuEngine {
         } else {
             -1
         };
+        #[cfg(test)]
+        if self.exact_cpu_topk_ref {
+            if !logits_ready {
+                self.lm_head_launch(x_ptr, logits_buf_ptr, b as i32)?;
+            }
+            self.ctx.sync_compute()?;
+            let mut lgs = vec![0.0f32; b * Q4_VOCAB];
+            let mut extra_h = vec![-1i32; b];
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        lgs.as_mut_ptr().cast(),
+                        logits_buf_ptr,
+                        b * Q4_VOCAB * 4,
+                    ),
+                    "DtoH(exact_cpu_topk_ref)",
+                )?;
+                if extra_ids_ptr != 0 {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoH_v2)(
+                            extra_h.as_mut_ptr().cast(),
+                            extra_ids_ptr,
+                            b * 4,
+                        ),
+                        "DtoH(extra_ids_ref)",
+                    )?;
+                }
+            }
+            let eff_k = self.sampling_top_k.clamp(1, 64);
+            unsafe {
+                let ids_base = self.h_sample_out.host_ptr as *mut i32;
+                let lg_base = self.h_sample_out.host_ptr.add(16 * 65 * 4).cast::<f32>();
+                for r in 0..b {
+                    let row_ref = &lgs[r * Q4_VOCAB..(r + 1) * Q4_VOCAB];
+                    let mut best: Vec<(f32, i32)> = Vec::with_capacity(eff_k + 1);
+                    for (idx, &v) in row_ref.iter().enumerate() {
+                        let id = idx as i32;
+                        if id == forbid_id || !v.is_finite() {
+                            continue;
+                        }
+                        let val = if v == 0.0 { 0.0f32 } else { v };
+                        if best.len() < eff_k
+                            || val > best[eff_k - 1].0
+                            || (val == best[eff_k - 1].0 && id < best[eff_k - 1].1)
+                        {
+                            best.push((val, id));
+                            best.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                            if best.len() > eff_k {
+                                best.truncate(eff_k);
+                            }
+                        }
+                    }
+                    for j in 0..64 {
+                        let (id, v) = if j < best.len() {
+                            (best[j].1, best[j].0)
+                        } else {
+                            (-1, -1.0e30f32)
+                        };
+                        core::ptr::write_volatile(ids_base.add(r * 65 + j), id);
+                        core::ptr::write_volatile(lg_base.add(r * 65 + j), v);
+                    }
+                    let ex = extra_h[r];
+                    let ex_lg = if ex >= 0 && (ex as usize) < Q4_VOCAB && ex != forbid_id {
+                        row_ref[ex as usize]
+                    } else {
+                        -1.0e30f32
+                    };
+                    core::ptr::write_volatile(ids_base.add(r * 65 + 64), ex);
+                    core::ptr::write_volatile(lg_base.add(r * 65 + 64), ex_lg);
+                }
+            }
+            return Ok(());
+        }
+        if !logits_ready && self.cert_head_topk && !self.certified_rounding {
+            if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                let eff_k = self.sampling_top_k.clamp(1, cert_head::Q4_CH_TOPK_MAX);
+                if b > 0 && b <= ch.max_m() {
+                    return ch.enqueue_topk(
+                        &self.ctx,
+                        self.ctx.compute_stream,
+                        w_buf.ptr,
+                        x_ptr,
+                        b,
+                        eff_k,
+                        extra_ids_ptr,
+                        self.h_sample_out.dev_ptr,
+                        self.h_sample_out.dev_ptr + (16 * 65 * 4) as u64,
+                        65,
+                        forbid_id,
+                    );
+                }
+            }
+        }
         let (scan_lg_ptr, w_bf16_ptr, exact_lg_ptr) = if logits_ready {
             (logits_buf_ptr, 0u64, logits_buf_ptr)
-        } else if let (false, Some(ch), DenseWeight::Bf16(w_buf)) =
-            (self.certified_rounding, &self.cert_head, &self.lm_head)
+        } else if {
+            #[cfg(test)]
+            let forced_dense = self.force_dense_sample;
+            #[cfg(not(test))]
+            let forced_dense = false;
+            !forced_dense && !self.certified_rounding
+        } && self.cert_head.is_some()
+            && matches!(self.lm_head, DenseWeight::Bf16(_))
         {
+            let ch = self.cert_head.as_ref().unwrap();
+            let DenseWeight::Bf16(w_buf) = &self.lm_head else {
+                unreachable!()
+            };
             ch.enqueue_proxy_logits(
                 &self.ctx,
                 self.ctx.compute_stream,
@@ -1831,7 +1967,7 @@ impl Qwen4GpuEngine {
                 .add(16 * 65 * 4)
                 .cast::<f32>()
                 .add(row * 65);
-            for k in 0..64 {
+            for k in 0..self.sampling_top_k.clamp(1, 64) {
                 let id = core::ptr::read_volatile(ids_base.add(k));
                 let lg = core::ptr::read_volatile(lg_base.add(k));
                 if (0..Q4_VOCAB as i32).contains(&id) && lg > -1.0e29 {

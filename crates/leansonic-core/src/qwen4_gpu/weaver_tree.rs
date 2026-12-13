@@ -668,7 +668,16 @@ impl Qwen4GpuEngine {
             self.verify_sparse_active = need_sparse;
         }
         let use_verify_graph =
-            self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed;
+            self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed && {
+                #[cfg(test)]
+                {
+                    !self.exact_cpu_topk_ref
+                }
+                #[cfg(not(test))]
+                {
+                    true
+                }
+            };
         if use_verify_graph {
             let par = self.ssm_parity as usize;
             let has_g = self

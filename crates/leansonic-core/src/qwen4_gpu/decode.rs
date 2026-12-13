@@ -1153,7 +1153,17 @@ impl Qwen4GpuEngine {
         }
         let use_graph = self.active_slot == 0
             && !self.graph_capture_failed
-            && !(self.spilled_layers > 0 && self.bevy_enabled);
+            && !(self.spilled_layers > 0 && self.bevy_enabled)
+            && {
+                #[cfg(test)]
+                {
+                    !self.exact_cpu_topk_ref
+                }
+                #[cfg(not(test))]
+                {
+                    true
+                }
+            };
         let use_prefix_graph = !use_graph
             && self.active_slot == 0
             && !self.graph_capture_failed

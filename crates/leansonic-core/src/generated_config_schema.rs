@@ -276,6 +276,28 @@ pub const CONFIG_SCHEMA: &[ConfigParamMeta] = &[
     },
     ConfigParamMeta {
         group: "speculative",
+        name: "certified_head_topk",
+        description:
+            "Enable lossless 0-ULP Top-K (1 <= K <= 64) Cauchy-Schwarz certified proxy LM head for sampling",
+        range_desc: "true | false",
+        domain: ConfigDomain::Bool,
+        default_val: ConfigDefault::Bool(false),
+        cli_flag: "--cert-head-topk",
+        legacy_env_var: "LEANSONIC_CERT_HEAD_TOPK",
+    },
+    ConfigParamMeta {
+        group: "speculative",
+        name: "sampling_top_k",
+        description:
+            "Sampling Top-K cutoff for lossless 0-ULP certified LM head and top-k/top-p shortlist",
+        range_desc: "1 to 64",
+        domain: ConfigDomain::NatRange(1, 64),
+        default_val: ConfigDefault::Nat(64),
+        cli_flag: "--top-k",
+        legacy_env_var: "LEANSONIC_TOP_K",
+    },
+    ConfigParamMeta {
+        group: "speculative",
         name: "replay_ssm",
         description:
             "Enable RecoverSSM/ReplaySSM read-only GDN speculative verify (0 B state snapshot, 0-ULP)",

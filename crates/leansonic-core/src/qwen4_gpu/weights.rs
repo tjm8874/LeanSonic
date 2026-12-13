@@ -2128,6 +2128,20 @@ impl Qwen4GpuEngine {
             verify_sparse_active: false,
             sampling_temp: 0.0,
             sampling_top_p: 1.0,
+            sampling_top_k: std::env::var("LEANSONIC_TOP_K")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map_or(64, |k| k.clamp(1, cert_head::Q4_CH_TOPK_MAX)),
+            cert_head_topk: std::env::var("LEANSONIC_CERT_HEAD_TOPK")
+                .ok()
+                .is_some_and(|v| {
+                    let s = v.trim();
+                    s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+                }),
+            #[cfg(test)]
+            force_dense_sample: false,
+            #[cfg(test)]
+            exact_cpu_topk_ref: false,
             sampling_seed: 42,
             d_sample_part: dec_arena.take(id_d_sample_part),
             h_sample_out: PinnedHostBuf::alloc_zeroed(&ctx, 16 * 65 * 8)?,
