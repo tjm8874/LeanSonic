@@ -928,3 +928,18 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `single_flight_follower_liveness_no_deadlock_829` /
   `active_slot_immutable_prefix_disjoint_829` in `spec/LeanSonic/Proofs/ServingAndPrompt.lean`
   were authored completely from scratch for LeanSonic; zero external code was copied.
+
+## Copy-on-Write CUDA VMM Physical KV Prefix Sharing (`#808`)
+
+- **Clean-room inspiration:** `jesdga95/basalt` (`PR #2511`, MIT License — *core, qwen4exp: share
+  immutable physical KV prefix pages copy-on-write across slots*) — multi-mapping completely
+  immutable leading CUDA VMM physical granules (`2 MiB`) as `CU_MEM_ACCESS_FLAGS_PROT_READ`
+  across concurrent slots with `Arc`-based zero-copy `strong_count == 1` promotion, boundary
+  granule CoW privatization, and zero-copy `drop_shared` on reset. `VmmGranule` / `VmmBuffer`
+  in `crates/leansonic-core/src/cuda_ffi.rs`, VMM-backed QSA KV slot management in
+  `crates/leansonic-core/src/qwen4_gpu/multiseq.rs` & `weights.rs`, deduplicated handle
+  accounting in `crates/leansonic-core/src/vram_admission.rs`, and
+  `vmm_cow_share_prefix_granule_bound_808` /
+  `vmm_cow_privatize_preserves_prefix_and_strong1_zero_copy_808` /
+  `vmm_cow_dedup_physical_vram_conservation_808` in `spec/LeanSonic/Proofs/VramAdmission.lean`
+  were authored completely from scratch for LeanSonic; zero external code was copied.

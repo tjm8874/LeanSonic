@@ -1098,6 +1098,7 @@ impl Qwen4GpuEngine {
                 self.pos, self.max_ctx
             ));
         }
+        self.ensure_active_slot_kv_rw(self.pos, self.pos + 1)?;
         self.observe_tok_slice(&[tok]);
         let need_eager_mtp = if let Some(mtp) = &self.mtp {
             self.pos >= 1 && mtp.committed_pos + mtp.pending_toks.len() < self.pos

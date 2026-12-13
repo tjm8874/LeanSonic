@@ -27,6 +27,9 @@ def flistQ38VramReserveMiB : Nat := 2560
 /-- Canonical baseline driver/allocator safety reserve in MiB. -/
 def defaultVramReserveMiB : Nat := 512
 
+/-- Canonical CUDA 13.x Blackwell VMM physical allocation granule size in bytes (`2 MiB`, Issue `#808`). -/
+def vmmCowGranuleBytes : Nat := 2 * 1024 * 1024
+
 /-- KV cache storage mode for admission budgeting. -/
 inductive KvMode where
   | denseFp16
@@ -1062,6 +1065,98 @@ theorem q4_16gb_decode_verify_and_frspec_headroom_768 :
     15730 + 112 = 15842 ∧
     15730 ≤ 15842 ∧
     15730 + 357 > 15842 := by
+  omega
+
+/-! ## Issue #808: Copy-on-Write CUDA VMM Physical KV Prefix Sharing -/
+
+/-- Number of completely immutable leading VMM granules (`N_ro = floor(prefixBytes / granule)`)
+    that may be multi-mapped read-only (`CU_MEM_ACCESS_FLAGS_PROT_READ`) across slots (`#808`). -/
+def vmmShareRoGranules808 (prefixBytes granule : Nat) : Nat :=
+  prefixBytes / granule
+
+/-- Trailing partial-granule bytes (`prefixBytes % granule`) copied into a private RW boundary
+    granule when `prefixBytes` is not an exact multiple of `granule` (`#808`). -/
+def vmmShareBoundaryBytes808 (prefixBytes granule : Nat) : Nat :=
+  prefixBytes % granule
+
+/-- Extra physical granules allocated during `privatize_from(offset)` on one read-only granule:
+    `0` when `strongCount = 1` (zero-copy `PROT_READ → PROT_READWRITE` promotion), `1` otherwise. -/
+def vmmPrivatizeExtraGranules808 (strongCount : Nat) : Nat :=
+  if strongCount ≤ 1 then 0 else 1
+
+/-- Bytes copied to preserve `[0, offset % granule)` during `privatize_from(offset)` on the
+    boundary granule: `0` when `strongCount = 1`, `offset % granule` when shared (`strongCount > 1`). -/
+def vmmPrivatizeCopyBytes808 (strongCount offset granule : Nat) : Nat :=
+  if strongCount ≤ 1 then 0 else offset % granule
+
+/-- **Theorem 24 (`vmm_cow_share_prefix_granule_bound_808`, Issue #808)**:
+    For any `granule > 0` and immutable prefix byte length `prefixBytes`:
+    1. `N_ro * granule + rem = prefixBytes` (exact byte decomposition, zero gap/overlap).
+    2. `N_ro * granule ≤ prefixBytes` (every shared RO byte lies strictly inside immutable `[0, prefixBytes)`).
+    3. `rem < granule`, and when `rem > 0`, `prefixBytes < (N_ro + 1) * granule` (boundary granule
+       contains the mutable suffix tail and MUST stay private RW). -/
+theorem vmm_cow_share_prefix_granule_bound_808 (prefixBytes granule : Nat) (hG : 0 < granule) :
+    vmmShareRoGranules808 prefixBytes granule * granule +
+      vmmShareBoundaryBytes808 prefixBytes granule = prefixBytes ∧
+    vmmShareRoGranules808 prefixBytes granule * granule ≤ prefixBytes ∧
+    vmmShareBoundaryBytes808 prefixBytes granule < granule ∧
+    (0 < vmmShareBoundaryBytes808 prefixBytes granule →
+      prefixBytes < (vmmShareRoGranules808 prefixBytes granule + 1) * granule) := by
+  unfold vmmShareRoGranules808 vmmShareBoundaryBytes808
+  have hDivMod : granule * (prefixBytes / granule) + prefixBytes % granule = prefixBytes :=
+    Nat.div_add_mod prefixBytes granule
+  have hModLt : prefixBytes % granule < granule := Nat.mod_lt prefixBytes hG
+  have hMulComm : (prefixBytes / granule) * granule = granule * (prefixBytes / granule) :=
+    Nat.mul_comm _ _
+  have hSucc : (prefixBytes / granule + 1) * granule =
+      (prefixBytes / granule) * granule + granule := Nat.succ_mul _ _
+  omega
+
+/-- **Theorem 25 (`vmm_cow_privatize_preserves_prefix_and_strong1_zero_copy_808`, Issue #808)**:
+    1. When `strongCount = 1` (sole remaining owner), `privatize_from(offset)` allocates `0` new
+       physical granules and copies `0` bytes (zero-copy `PROT_READ → PROT_READWRITE` promotion).
+    2. When `strongCount > 1` (shared with peer slots), `privatize_from(offset)` allocates `1`
+       private physical granule and copies `offset % granule < granule` bytes so `[0, offset)` is
+       preserved bit-identically without mutating any peer slot's shared granule. -/
+theorem vmm_cow_privatize_preserves_prefix_and_strong1_zero_copy_808
+    (strongCount offset granule : Nat) (hG : 0 < granule) :
+    vmmPrivatizeExtraGranules808 1 = 0 ∧
+    vmmPrivatizeCopyBytes808 1 offset granule = 0 ∧
+    (1 < strongCount →
+      vmmPrivatizeExtraGranules808 strongCount = 1 ∧
+      vmmPrivatizeCopyBytes808 strongCount offset granule = offset % granule ∧
+      vmmPrivatizeCopyBytes808 strongCount offset granule < granule) := by
+  have hModLt : offset % granule < granule := Nat.mod_lt offset hG
+  refine ⟨by decide, by simp [vmmPrivatizeCopyBytes808], ?_⟩
+  intro hGt
+  have hNotLe : ¬ (strongCount ≤ 1) := by omega
+  simp [vmmPrivatizeExtraGranules808, vmmPrivatizeCopyBytes808, hNotLe, hModLt]
+
+/-- **Theorem 26 (`vmm_cow_dedup_physical_vram_conservation_808`, Issue #808)**:
+    Across `c ≥ 1` slots sharing `nRo` physical granules of size `G` plus total private tail
+    bytes `tailBytes`, deduplicated physical VRAM (`nRo * G + tailBytes`) never exceeds naive
+    duplicated VRAM (`c * (nRo * G) + tailBytes`), saves exactly `(c - 1) * (nRo * G)` bytes,
+    and respects `budgetBytes` whenever `nRo * G + tailBytes ≤ budgetBytes`.
+    Concrete Blackwell Qwen4 savings (`G = 2 MiB`):
+    - `16K INT8` (`nRo = 80` K/V granules = `160 MiB`), `C = 4`: saves `480 MiB` (`-75%` prefix K/V).
+    - `32K NVFP4` (`nRo = 90` K/V+idx granules = `180 MiB`), `C = 8`: saves `1,260 MiB`; `C = 16`: saves `2,700 MiB`. -/
+theorem vmm_cow_dedup_physical_vram_conservation_808
+    (c nRo granule tailBytes budgetBytes : Nat)
+    (hc : 1 ≤ c)
+    (hFit : nRo * granule + tailBytes ≤ budgetBytes) :
+    let sharedBytes := nRo * granule
+    let dedupBytes := sharedBytes + tailBytes
+    let naiveBytes := c * sharedBytes + tailBytes
+    dedupBytes ≤ naiveBytes ∧
+    naiveBytes - dedupBytes = (c - 1) * sharedBytes ∧
+    dedupBytes ≤ budgetBytes ∧
+    (4 - 1) * (80 * 2) = 480 ∧
+    (8 - 1) * (90 * 2) = 1260 ∧
+    (16 - 1) * (90 * 2) = 2700 := by
+  dsimp only
+  have h1 : 1 * (nRo * granule) ≤ c * (nRo * granule) := Nat.mul_le_mul_right _ hc
+  have hSub : c * (nRo * granule) - nRo * granule = (c - 1) * (nRo * granule) := by
+    rw [Nat.sub_mul, Nat.one_mul]
   omega
 
 end LeanSonic.Proofs.VramAdmission

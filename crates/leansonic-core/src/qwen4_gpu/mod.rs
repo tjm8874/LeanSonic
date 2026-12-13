@@ -1357,6 +1357,11 @@ impl Qwen4GpuEngine {
                 df2.reset_cur_seq();
             }
         }
+        // Issue #808: Drop shared read-only VMM prefix mappings BEFORE clearing `idx_block_k`
+        // so `pos = 0` reset incurs zero CoW copies and never writes to a `PROT_READ` granule.
+        // For idle extra slots (`active_slot != 0`), also release private RW granules so unused
+        // multi-slot physical VRAM returns immediately to the GPU (critical on 16 GB cards).
+        self.reset_vmm_kv_on_active_slot(self.active_slot != 0)?;
         for layer in &mut self.layers {
             if let Some(ple) = &mut layer.ple {
                 unsafe {
@@ -1405,12 +1410,9 @@ impl Qwen4GpuEngine {
                         ),
                         "zero idx_raw_k_ring",
                     )?;
-                    if clear_blk_bytes > 0 {
-                        check_cu(
-                            (self.ctx.api.cuMemsetD8_v2)(idx_block_k.ptr, 0, clear_blk_bytes),
-                            "zero idx_block_k",
-                        )?;
-                    }
+                }
+                if clear_blk_bytes > 0 {
+                    idx_block_k.zero_rw_range(0, clear_blk_bytes)?;
                 }
             }
         }

@@ -3470,6 +3470,7 @@ impl Qwen4GpuEngine {
             let t = self.forward_token(cur_tok, true)?;
             return Ok((vec![t], 0, false));
         }
+        self.ensure_active_slot_kv_rw(self.pos, self.pos + b)?;
         let is_tree = self.sampling_temp == 0.0
             && !self.allow_bitset_active
             && self.active_slot == 0

@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 3080,
+  "theorem_count": 3088,
   "module_count": 42,
   "emit_kernel_theorem_count": 47,
   "locked_theorem_count": 121,
@@ -88,6 +88,7 @@
     "CERT_HEAD_MAX_SUSPECT_ROWS",
     "VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB",
     "VRAM_ADMISSION_DEFAULT_RESERVE_MIB",
+    "VRAM_ADMISSION_VMM_GRANULE_BYTES",
     "CUDA_MAX_GRID_YZ",
     "QWEN4_CONTROL_TOKEN_IDS",
     "INKLING2_CONTROL_TOKEN_IDS",

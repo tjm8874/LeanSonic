@@ -155,6 +155,15 @@ impl Qwen4GpuEngine {
                 _ => 0,
             };
             let max_idx_blocks = (self.max_ctx >> 2) + 16;
+            let use_vmm_cow = std::env::var("LEANSONIC_VMM_COW_KV").ok().as_deref() != Some("0")
+                && self.ctx.vmm_granule_bytes().is_some();
+            let alloc_kv = |bytes: usize| -> Result<DeviceBuf, String> {
+                if use_vmm_cow {
+                    DeviceBuf::alloc_vmm_cow_reserved(&self.ctx, bytes)
+                } else {
+                    DeviceBuf::alloc_zeroed(&self.ctx, bytes)
+                }
+            };
             for layer in &self.layers {
                 match &layer.attn {
                     AttnLayerGpu::Gdn { .. } => {
@@ -162,16 +171,13 @@ impl Qwen4GpuEngine {
                         gdn_ssm.push(DeviceBuf::alloc_zeroed(&self.ctx, 32 * 128 * 128 * 4)?);
                     }
                     AttnLayerGpu::Qsa { .. } => {
-                        qsa_k.push(DeviceBuf::alloc_zeroed(&self.ctx, kv_bytes)?);
-                        qsa_v.push(DeviceBuf::alloc_zeroed(&self.ctx, kv_bytes)?);
+                        qsa_k.push(alloc_kv(kv_bytes)?);
+                        qsa_v.push(alloc_kv(kv_bytes)?);
                         qsa_idx_ring.push(DeviceBuf::alloc_zeroed(&self.ctx, 4 * 128 * 4)?);
-                        qsa_idx_blk.push(DeviceBuf::alloc_zeroed(
-                            &self.ctx,
-                            max_idx_blocks * 128 * 2,
-                        )?);
+                        qsa_idx_blk.push(alloc_kv(max_idx_blocks * 128 * 2)?);
                         if kv_scale_bytes > 0 {
-                            qsa_ks.push(Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?));
-                            qsa_vs.push(Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?));
+                            qsa_ks.push(Some(alloc_kv(kv_scale_bytes)?));
+                            qsa_vs.push(Some(alloc_kv(kv_scale_bytes)?));
                         } else {
                             qsa_ks.push(None);
                             qsa_vs.push(None);
@@ -482,6 +488,10 @@ impl Qwen4GpuEngine {
             ));
         }
         let c_i32 = c as i32;
+        for &sl in slots {
+            let sp = self.slot_pos(sl);
+            self.ensure_slot_kv_rw(sl, sp, sp + 1)?;
+        }
 
         // 1. Update per-slot PLE state & upload [C, 2048] PLE embeddings + packed [C] tok_ids + [C, 2] step_meta
         let (m, head_sizes, head_offsets, fp8_lut) = {
@@ -2401,16 +2411,7 @@ impl Qwen4GpuEngine {
                     if end_blk > start_blk {
                         let byte_off = start_blk * 256;
                         let byte_len = (end_blk - start_blk) * 256;
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuMemsetD8_v2)(
-                                    idx_block_k.ptr + byte_off as u64,
-                                    0,
-                                    byte_len,
-                                ),
-                                "zero q4_ckpt idx_block_k tail",
-                            )?;
-                        }
+                        idx_block_k.zero_rw_range(byte_off, byte_off + byte_len)?;
                     }
                 }
                 cur += len;
@@ -2545,13 +2546,18 @@ impl Qwen4GpuEngine {
             }
             self.swap_slot_state(slot);
         }
-        let res = self.restore_active_non_kv_state(
-            &ckpt.ssm_blob,
-            &ckpt.conv_f32,
-            ckpt.mode,
-            &ckpt.extra_non_kv,
-            false,
-        );
+        // Issue #808: CoW-privatize any shared RO VMM prefix granules at or beyond `ckpt.prompt_end_pos`
+        // BEFORE zeroing `idx_block_k` tail or resuming writes from `target_pos`.
+        let priv_res = self.privatize_active_slot_kv_from(ckpt.prompt_end_pos);
+        let res = priv_res.and_then(|_| {
+            self.restore_active_non_kv_state(
+                &ckpt.ssm_blob,
+                &ckpt.conv_f32,
+                ckpt.mode,
+                &ckpt.extra_non_kv,
+                false,
+            )
+        });
         if slot != 0 {
             self.swap_slot_state(slot);
             if let Some(df2) = &mut self.dflash2 {
@@ -2559,6 +2565,210 @@ impl Qwen4GpuEngine {
             }
         }
         res
+    }
+
+    #[inline]
+    fn kv_slice_byte_bounds(
+        &self,
+        start_pos: usize,
+        end_pos: usize,
+    ) -> (usize, usize, usize, usize, usize, usize) {
+        let kv_row = match self.kv_mode {
+            2 => 2 * 128,
+            1 => 2 * 256,
+            _ => 2 * 256 * 2,
+        };
+        let sc_row = match self.kv_mode {
+            2 => 2 * 8 * 2,
+            1 => 4,
+            _ => 0,
+        };
+        (
+            start_pos.saturating_mul(kv_row),
+            end_pos.saturating_mul(kv_row),
+            start_pos.saturating_mul(sc_row),
+            end_pos.saturating_mul(sc_row),
+            (start_pos >> 2).saturating_mul(256),
+            ((end_pos >> 2).saturating_add(2)).saturating_mul(256),
+        )
+    }
+
+    /// Issue #808: Ensures VMM CoW QSA KV granules covering `[start_pos, end_pos)` on the
+    /// currently swapped-in active slot are mapped RW (O(1) fast path when already backed RW).
+    pub(crate) fn ensure_active_slot_kv_rw(
+        &mut self,
+        start_pos: usize,
+        end_pos: usize,
+    ) -> Result<(), String> {
+        let (ks0, ks1, ss0, ss1, bs0, bs1) = self.kv_slice_byte_bounds(start_pos, end_pos);
+        for layer in &mut self.layers {
+            if let AttnLayerGpu::Qsa {
+                k_cache,
+                v_cache,
+                k_scales,
+                v_scales,
+                idx_block_k,
+                ..
+            } = &mut layer.attn
+            {
+                k_cache.vmm_ensure_rw_range(ks0, ks1)?;
+                v_cache.vmm_ensure_rw_range(ks0, ks1)?;
+                if ss1 > ss0 {
+                    if let Some(ks) = k_scales {
+                        ks.vmm_ensure_rw_range(ss0, ss1)?;
+                    }
+                    if let Some(vs) = v_scales {
+                        vs.vmm_ensure_rw_range(ss0, ss1)?;
+                    }
+                }
+                idx_block_k.vmm_ensure_rw_range(bs0, bs1)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Issue #808: Ensures VMM CoW QSA KV granules covering `[start_pos, end_pos)` on `slot`
+    /// (`0..num_slots()`) are mapped RW without swapping slot state.
+    pub(super) fn ensure_slot_kv_rw(
+        &mut self,
+        slot: usize,
+        start_pos: usize,
+        end_pos: usize,
+    ) -> Result<(), String> {
+        if slot == 0 {
+            return self.ensure_active_slot_kv_rw(start_pos, end_pos);
+        }
+        let (ks0, ks1, ss0, ss1, bs0, bs1) = self.kv_slice_byte_bounds(start_pos, end_pos);
+        let es = &mut self.extra_slots[slot - 1];
+        for qi in 0..es.qsa_k.len() {
+            es.qsa_k[qi].vmm_ensure_rw_range(ks0, ks1)?;
+            es.qsa_v[qi].vmm_ensure_rw_range(ks0, ks1)?;
+            if ss1 > ss0 {
+                if let Some(ks) = &mut es.qsa_ks[qi] {
+                    ks.vmm_ensure_rw_range(ss0, ss1)?;
+                }
+                if let Some(vs) = &mut es.qsa_vs[qi] {
+                    vs.vmm_ensure_rw_range(ss0, ss1)?;
+                }
+            }
+            es.qsa_idx_blk[qi].vmm_ensure_rw_range(bs0, bs1)?;
+        }
+        Ok(())
+    }
+
+    /// Issue #808: CoW-privatizes any shared RO VMM QSA KV granules at or after `pos` on the
+    /// currently swapped-in active slot (preserving `[0, pos)` bit-identically).
+    pub(super) fn privatize_active_slot_kv_from(&mut self, pos: usize) -> Result<usize, String> {
+        let (ks0, _, ss0, _, bs0, _) = self.kv_slice_byte_bounds(pos, pos);
+        let mut total = 0usize;
+        for layer in &mut self.layers {
+            if let AttnLayerGpu::Qsa {
+                k_cache,
+                v_cache,
+                k_scales,
+                v_scales,
+                idx_block_k,
+                ..
+            } = &mut layer.attn
+            {
+                total += k_cache.vmm_privatize_from(ks0)?;
+                total += v_cache.vmm_privatize_from(ks0)?;
+                if let Some(ks) = k_scales {
+                    total += ks.vmm_privatize_from(ss0)?;
+                }
+                if let Some(vs) = v_scales {
+                    total += vs.vmm_privatize_from(ss0)?;
+                }
+                total += idx_block_k.vmm_privatize_from(bs0)?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Issue #808: Releases shared RO VMM QSA KV granules on `pos = 0` reset (zero CoW copies),
+    /// and when `release_private` is true (idle extra slots) also returns private RW granules.
+    pub(super) fn reset_vmm_kv_on_active_slot(
+        &mut self,
+        release_private: bool,
+    ) -> Result<usize, String> {
+        let mut total = 0usize;
+        for layer in &mut self.layers {
+            if let AttnLayerGpu::Qsa {
+                k_cache,
+                v_cache,
+                k_scales,
+                v_scales,
+                idx_block_k,
+                ..
+            } = &mut layer.attn
+            {
+                let drop_buf = |b: &mut DeviceBuf| -> Result<usize, String> {
+                    if release_private {
+                        b.vmm_release_all()
+                    } else {
+                        b.vmm_drop_shared()
+                    }
+                };
+                total += drop_buf(k_cache)?;
+                total += drop_buf(v_cache)?;
+                if let Some(ks) = k_scales {
+                    total += drop_buf(ks)?;
+                }
+                if let Some(vs) = v_scales {
+                    total += drop_buf(vs)?;
+                }
+                total += drop_buf(idx_block_k)?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Issue #808: Returns deduplicated physical VMM KV VRAM usage across all slots:
+    /// `(unique_physical_bytes, logical_mapped_bytes, saved_bytes)`.
+    pub fn vmm_cow_kv_stats(&self) -> (usize, usize, usize) {
+        let mut handles: Vec<(u64, usize)> = Vec::new();
+        for layer in &self.layers {
+            if let AttnLayerGpu::Qsa {
+                k_cache,
+                v_cache,
+                k_scales,
+                v_scales,
+                idx_block_k,
+                ..
+            } = &layer.attn
+            {
+                k_cache.vmm_collect_handles(&mut handles);
+                v_cache.vmm_collect_handles(&mut handles);
+                if let Some(ks) = k_scales {
+                    ks.vmm_collect_handles(&mut handles);
+                }
+                if let Some(vs) = v_scales {
+                    vs.vmm_collect_handles(&mut handles);
+                }
+                idx_block_k.vmm_collect_handles(&mut handles);
+            }
+        }
+        for es in &self.extra_slots {
+            for qi in 0..es.qsa_k.len() {
+                es.qsa_k[qi].vmm_collect_handles(&mut handles);
+                es.qsa_v[qi].vmm_collect_handles(&mut handles);
+                if let Some(ks) = &es.qsa_ks[qi] {
+                    ks.vmm_collect_handles(&mut handles);
+                }
+                if let Some(vs) = &es.qsa_vs[qi] {
+                    vs.vmm_collect_handles(&mut handles);
+                }
+                es.qsa_idx_blk[qi].vmm_collect_handles(&mut handles);
+            }
+        }
+        let mut uniq = std::collections::HashMap::<u64, usize>::new();
+        let mut logical = 0usize;
+        for (h, sz) in handles {
+            logical = logical.saturating_add(sz);
+            uniq.entry(h).or_insert(sz);
+        }
+        let unique: usize = uniq.values().copied().sum();
+        (unique, logical, logical.saturating_sub(unique))
     }
 
     /// Issue #829: Clones immutable QSA KV `[0..ckpt.prompt_end_pos)` (plus completed 4-token
@@ -2623,10 +2833,23 @@ impl Qwen4GpuEngine {
             .checked_mul(256)
             .ok_or_else(|| "clone_slot_prefix blk_slice_bytes overflow".to_string())?;
 
-        // Collect all QSA D2D copy pairs `(dst_ptr, src_ptr, byte_len)` without mutating `src_slot`.
-        let mut copies: Vec<(CUdeviceptr, CUdeviceptr, usize)> = Vec::with_capacity(50);
+        // Issue #808 + #829: Share completely immutable leading VMM granules (`0..floor(bytes/G)`)
+        // via zero-copy `PROT_READ` multi-mapping; fall back to `cuMemcpyDtoDAsync_v2` for sub-granule
+        // buffers or when `LEANSONIC_VMM_COW_KV=0`.
+        let mut d2d_fallbacks: Vec<(CUdeviceptr, CUdeviceptr, usize)> = Vec::new();
+        let mut share_or_queue =
+            |dst: &mut DeviceBuf, src: &mut DeviceBuf, bytes: usize| -> Result<(), String> {
+                if bytes == 0 {
+                    return Ok(());
+                }
+                if dst.vmm_share_prefix_from(src, bytes)?.is_none() {
+                    d2d_fallbacks.push((dst.ptr, src.ptr, bytes));
+                }
+                Ok(())
+            };
+
         let mut qi = 0usize;
-        for layer in &self.layers {
+        for layer in &mut self.layers {
             if let AttnLayerGpu::Qsa {
                 k_cache,
                 v_cache,
@@ -2634,62 +2857,68 @@ impl Qwen4GpuEngine {
                 v_scales,
                 idx_block_k,
                 ..
-            } = &layer.attn
+            } = &mut layer.attn
             {
-                let (sk, sv, sks, svs, sblk) = if src_slot == 0 {
-                    (
-                        k_cache.ptr,
-                        v_cache.ptr,
-                        k_scales.as_ref().map(|b| b.ptr),
-                        v_scales.as_ref().map(|b| b.ptr),
-                        idx_block_k.ptr,
-                    )
-                } else {
-                    let s = &self.extra_slots[src_slot - 1];
-                    (
-                        s.qsa_k[qi].ptr,
-                        s.qsa_v[qi].ptr,
-                        s.qsa_ks[qi].as_ref().map(|b| b.ptr),
-                        s.qsa_vs[qi].as_ref().map(|b| b.ptr),
-                        s.qsa_idx_blk[qi].ptr,
-                    )
-                };
-                let (dk, dv, dks, dvs, dblk) = if dst_slot == 0 {
-                    (
-                        k_cache.ptr,
-                        v_cache.ptr,
-                        k_scales.as_ref().map(|b| b.ptr),
-                        v_scales.as_ref().map(|b| b.ptr),
-                        idx_block_k.ptr,
-                    )
-                } else {
-                    let d = &self.extra_slots[dst_slot - 1];
-                    (
-                        d.qsa_k[qi].ptr,
-                        d.qsa_v[qi].ptr,
-                        d.qsa_ks[qi].as_ref().map(|b| b.ptr),
-                        d.qsa_vs[qi].as_ref().map(|b| b.ptr),
-                        d.qsa_idx_blk[qi].ptr,
-                    )
-                };
-                copies.push((dk, sk, kv_slice_bytes));
-                copies.push((dv, sv, kv_slice_bytes));
-                if sc_slice_bytes > 0 {
-                    if let (Some(dp), Some(sp)) = (dks, sks) {
-                        copies.push((dp, sp, sc_slice_bytes));
+                if src_slot == 0 {
+                    let d = &mut self.extra_slots[dst_slot - 1];
+                    share_or_queue(&mut d.qsa_k[qi], k_cache, kv_slice_bytes)?;
+                    share_or_queue(&mut d.qsa_v[qi], v_cache, kv_slice_bytes)?;
+                    if sc_slice_bytes > 0 {
+                        if let (Some(db), Some(sb)) = (&mut d.qsa_ks[qi], k_scales) {
+                            share_or_queue(db, sb, sc_slice_bytes)?;
+                        }
+                        if let (Some(db), Some(sb)) = (&mut d.qsa_vs[qi], v_scales) {
+                            share_or_queue(db, sb, sc_slice_bytes)?;
+                        }
                     }
-                    if let (Some(dp), Some(sp)) = (dvs, svs) {
-                        copies.push((dp, sp, sc_slice_bytes));
+                    share_or_queue(&mut d.qsa_idx_blk[qi], idx_block_k, blk_slice_bytes)?;
+                } else if dst_slot == 0 {
+                    let s = &mut self.extra_slots[src_slot - 1];
+                    share_or_queue(k_cache, &mut s.qsa_k[qi], kv_slice_bytes)?;
+                    share_or_queue(v_cache, &mut s.qsa_v[qi], kv_slice_bytes)?;
+                    if sc_slice_bytes > 0 {
+                        if let (Some(db), Some(sb)) = (k_scales, &mut s.qsa_ks[qi]) {
+                            share_or_queue(db, sb, sc_slice_bytes)?;
+                        }
+                        if let (Some(db), Some(sb)) = (v_scales, &mut s.qsa_vs[qi]) {
+                            share_or_queue(db, sb, sc_slice_bytes)?;
+                        }
                     }
-                }
-                if blk_slice_bytes > 0 {
-                    copies.push((dblk, sblk, blk_slice_bytes));
+                    share_or_queue(idx_block_k, &mut s.qsa_idx_blk[qi], blk_slice_bytes)?;
+                } else {
+                    let (si, di) = (src_slot - 1, dst_slot - 1);
+                    let (s_slot, d_slot) = if si < di {
+                        let (left, right) = self.extra_slots.split_at_mut(di);
+                        (&mut left[si], &mut right[0])
+                    } else {
+                        let (left, right) = self.extra_slots.split_at_mut(si);
+                        (&mut right[0], &mut left[di])
+                    };
+                    share_or_queue(&mut d_slot.qsa_k[qi], &mut s_slot.qsa_k[qi], kv_slice_bytes)?;
+                    share_or_queue(&mut d_slot.qsa_v[qi], &mut s_slot.qsa_v[qi], kv_slice_bytes)?;
+                    if sc_slice_bytes > 0 {
+                        if let (Some(db), Some(sb)) =
+                            (&mut d_slot.qsa_ks[qi], &mut s_slot.qsa_ks[qi])
+                        {
+                            share_or_queue(db, sb, sc_slice_bytes)?;
+                        }
+                        if let (Some(db), Some(sb)) =
+                            (&mut d_slot.qsa_vs[qi], &mut s_slot.qsa_vs[qi])
+                        {
+                            share_or_queue(db, sb, sc_slice_bytes)?;
+                        }
+                    }
+                    share_or_queue(
+                        &mut d_slot.qsa_idx_blk[qi],
+                        &mut s_slot.qsa_idx_blk[qi],
+                        blk_slice_bytes,
+                    )?;
                 }
                 qi += 1;
             }
         }
 
-        for (dst_ptr, src_ptr, len) in copies {
+        for (dst_ptr, src_ptr, len) in d2d_fallbacks {
             if len == 0 {
                 continue;
             }
@@ -3001,6 +3230,7 @@ impl Qwen4GpuEngine {
             let kv_slice_bytes = pos * row_bytes;
             let sc_slice_bytes = pos * sc_row_bytes;
             let blk_slice_bytes = (pos >> 2) * 256;
+            self.ensure_active_slot_kv_rw(0, pos)?;
             let mut cur = 24usize;
             let mut seen_qsa = 0usize;
             for layer in &self.layers {
