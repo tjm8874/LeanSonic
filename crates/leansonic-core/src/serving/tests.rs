@@ -353,6 +353,7 @@ fn single_prompt_minus_p_and_openai_serve_http_sse_are_0ulp_identical() {
             model: "inkling-2-mini".to_string(),
             prompt: prompt_text.to_string(),
             messages: Vec::new(),
+            message_tool_calls: Vec::new(),
             max_tokens: 6,
             stream: false,
             reasoning_effort: None,
@@ -380,6 +381,7 @@ fn single_prompt_minus_p_and_openai_serve_http_sse_are_0ulp_identical() {
             model: "inkling-2-mini".to_string(),
             prompt: prompt_text.to_string(),
             messages: Vec::new(),
+            message_tool_calls: Vec::new(),
             max_tokens: 6,
             stream: false,
             reasoning_effort: None,
@@ -1035,6 +1037,90 @@ fn http_chat_completions_union_response_format_e2e_754() {
     assert!(
         resp.starts_with("HTTP/1.1 200 OK"),
         "expected HTTP 200 for union response_format, got: {}",
+        &resp[..resp.len().min(200)]
+    );
+}
+
+#[test]
+fn red_green_802_openai_tool_calls_content_null_and_malformed_args_preserved() {
+    // Real Red->Green regression test (#802):
+    // Pre-fix `parse_openai_generation_request` silently drops assistant turns whose `content` is
+    // `null` even when `tool_calls` is non-empty, and does not survive malformed `{...` arguments.
+    let body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Read two files"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"b.rs\",}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok-a"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "parse error: trailing comma"}
+        ],
+        "max_tokens": 16
+    }"#;
+    let req = parse_openai_generation_request(body, "qwen4-35b-a3b")
+        .expect("assistant tool_calls with content:null and malformed {.. arguments must parse");
+    assert_eq!(
+        req.messages.len(),
+        4,
+        "assistant tool_calls turn with content:null MUST NOT be silently dropped"
+    );
+    assert_eq!(req.messages[1].0, "assistant");
+    assert_eq!(req.message_tool_calls.len(), 4);
+    assert_eq!(req.message_tool_calls[1].len(), 2);
+    assert_eq!(req.message_tool_calls[1][0].name, "read_file");
+    assert!(!req.message_tool_calls[1][0].recovered_malformed);
+    assert_eq!(
+        req.message_tool_calls[1][0].parsed_params,
+        vec![("path".to_string(), "a.rs".to_string())]
+    );
+    assert_eq!(req.message_tool_calls[1][1].name, "read_file");
+    assert!(
+        req.message_tool_calls[1][1].recovered_malformed,
+        "malformed trailing-comma {{... arguments MUST trigger fail-safe recovery"
+    );
+    assert_eq!(
+        req.message_tool_calls[1][1].parsed_params,
+        vec![("_raw".to_string(), "{\"path\":\"b.rs\",}".to_string())]
+    );
+
+    // Non-object JSON arguments (e.g. JSON array `[1,2]`) MUST be rejected cleanly.
+    let bad_array_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "fn", "arguments": "[1,2,3]"}}]}
+        ]
+    }"#;
+    assert!(parse_openai_generation_request(bad_array_body, "qwen4-35b-a3b").is_err());
+
+    // Live ephemeral HTTP E2E check: POST /v1/chat/completions with content:null + parallel
+    // tool_calls + malformed `{...` arguments MUST succeed with HTTP 200 OK!
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_bg = Arc::clone(&shutdown);
+    let server_handle = thread::spawn(move || {
+        let _ = serve_openai_http_with_listener(listener, "qwen4-35b-a3b".into(), shutdown_bg);
+    });
+    let raw_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client.write_all(raw_req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).unwrap();
+    shutdown.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = server_handle.join();
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "expected HTTP 200 for content:null + malformed tool_calls replay, got: {}",
         &resp[..resp.len().min(200)]
     );
 }

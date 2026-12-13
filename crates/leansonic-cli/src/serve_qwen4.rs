@@ -35,9 +35,7 @@ use leansonic_core::sticky_slot::{
 };
 
 use crate::multiseq::f32_slice_sha256;
-use crate::{
-    is_qwen_thinking_disabled_effort, request_chat_turns, write_utf8_prefix, QwenChannelDecoder,
-};
+use crate::{is_qwen_thinking_disabled_effort, write_utf8_prefix, QwenChannelDecoder};
 
 enum Q4Event {
     Token(u32),
@@ -1022,7 +1020,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
         };
         let prompt_ids = self
             .tok
-            .encode_qwen4_chat_turns(&request_chat_turns(req), effort);
+            .encode_qwen4_chat_turns_structured(&req.structured_turns(), effort);
         let max_new = req.max_tokens.clamp(1, 32768);
         if prompt_ids.len() + max_new > self.max_ctx {
             return Err(
@@ -1097,7 +1095,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
             Some(ids) => ids,
             None => self
                 .tok
-                .encode_qwen4_chat_turns(&request_chat_turns(req), effort),
+                .encode_qwen4_chat_turns_structured(&req.structured_turns(), effort),
         };
         let prompt_len = prompt_ids.len();
         let max_new = req.max_tokens.clamp(1, 32768);
