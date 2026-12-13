@@ -1,0 +1,95 @@
+{
+  "issue": 765,
+  "date": "2026-12-12",
+  "scope": "NVIDIA Blackwell sm_120a / sm_121a (Qwen4-35B-A3B & Qwen3.8-Flash-Next)",
+  "track1_shared_expert_dual_stream_overlap": {
+    "decision": "KEEP",
+    "inspiration": "Lesilva/quasar (Apache-2.0, 0050 / 4ba7d4d87 / 3dbbbf037)",
+    "rtx_pro_5000_72gb_abba_n5": {
+      "solo_nvfp4_g256": {
+        "baseline_median_tok_s": 279.5,
+        "overlap_median_tok_s": 295.3,
+        "delta_pct": 5.65,
+        "abba_wins": "5/5",
+        "zero_ulp": true,
+        "tokens_sha256": "85b786fc397736cd8be1b6b5efd8d772e148180863ba30f7dda4ca9a43443c73",
+        "final_logits_sha256": "1eab2b4e4d424ae803e0bd0723da5057af20fff398f04826e4f605a7d2bded6e"
+      },
+      "dflash2_struct_spec15_g256": {
+        "baseline_median_tok_s": 657.2,
+        "overlap_median_tok_s": 660.3,
+        "delta_pct": 0.47,
+        "abba_wins": "5/5",
+        "accepted": "202/306",
+        "zero_ulp": true,
+        "tokens_sha256_g128": "bc792457a2b71f315b40ac9c7f7483272f805b2f5d67563f6ba0070c1c26cdfa"
+      },
+      "multiseq_c16_g64": {
+        "baseline_median_tok_s": 1221.1,
+        "overlap_median_tok_s": 1221.9,
+        "delta_pct": 0.07,
+        "abba_wins": "3/5",
+        "slots_zero_ulp": "16/16"
+      }
+    },
+    "rtx_5070_ti_16gb_abba_n5": {
+      "solo_nvfp4_g128": {
+        "vram_gib": 13.63,
+        "vram_total_gib": 15.47,
+        "moe_placement": "26/40 VRAM + 14/40 HostPinned Bevy",
+        "oom_count": 0,
+        "baseline_median_tok_s": 171.25,
+        "overlap_median_tok_s": 172.30,
+        "delta_pct": 0.61,
+        "abba_wins": "5/5",
+        "zero_ulp": true,
+        "tokens_sha256": "91d340659392ec1c03175eba46810be43a5698723461f2475628d68f449fc941",
+        "final_logits_sha256": "2954ea0c515ee6c7e2f6a70b3f2eac9d66d61b0226358798c11f021f2e0719b7"
+      }
+    }
+  },
+  "track2_gdn_recv16_audit": {
+    "decision": "REVERT",
+    "inspiration": "kindlingai/tessera (MIT, PR #3001)",
+    "rtx_pro_5000_72gb": {
+      "qwen4_nvfp4_16k_fp16_wy": {
+        "baseline_recv48_ms": 579.70,
+        "recv32_ms": 583.05,
+        "recv16_ms": 600.88,
+        "recv16_delta_pct": -3.52,
+        "zero_ulp": true
+      },
+      "qwen4_flist_16k_fp8_wy": {
+        "baseline_recv48_ms": 984.39,
+        "recv32_ms": 987.59,
+        "recv16_ms": 989.31,
+        "recv16_delta_pct": -0.50,
+        "zero_ulp": true
+      },
+      "qwen4_nvfp4_64k_fp16_wy": {
+        "baseline_recv48_ms": 2482.03,
+        "recv32_ms": 2479.32,
+        "recv16_ms": 2547.50,
+        "recv16_delta_pct": -2.57,
+        "zero_ulp": true
+      },
+      "qwen38_flist_16k": {
+        "baseline_recv64_ms": 2080.60,
+        "recv32_ms": 2089.93,
+        "recv16_ms": 2104.61,
+        "recv16_delta_pct": -1.15,
+        "zero_ulp": true
+      }
+    }
+  },
+  "gates": {
+    "lean4_theorems": 2970,
+    "lean4_modules": 42,
+    "lean4_sorry": 0,
+    "lean4_custom_axioms": 0,
+    "independent_kernels": "leanchecker + con-ron --verified PASS",
+    "sass_audit": "sm_120a & sm_121a PASS",
+    "compute_sanitizer_memcheck_padding_65536": "0 errors (Solo + DFlash2)",
+    "compute_sanitizer_synccheck": "0 errors (Solo CUDA Graph)"
+  }
+}

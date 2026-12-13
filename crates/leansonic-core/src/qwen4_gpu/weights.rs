@@ -2023,6 +2023,18 @@ impl Qwen4GpuEngine {
                 t_evict.elapsed().as_secs_f64() * 1000.0,
             );
         }
+        let mut sh_stream: crate::cuda_ffi::CUstream = core::ptr::null_mut();
+        let mut ev_sh_fork: crate::cuda_ffi::CUevent = core::ptr::null_mut();
+        let mut ev_sh_join: crate::cuda_ffi::CUevent = core::ptr::null_mut();
+        unsafe {
+            let _ = (ctx.api.cuStreamCreate)(&mut sh_stream, 1); // CU_STREAM_NON_BLOCKING
+            let _ = (ctx.api.cuEventCreate)(&mut ev_sh_fork, 2); // CU_EVENT_DISABLE_TIMING
+            let _ = (ctx.api.cuEventCreate)(&mut ev_sh_join, 2); // CU_EVENT_DISABLE_TIMING
+        }
+        let use_sh_overlap = !sh_stream.is_null()
+            && !ev_sh_fork.is_null()
+            && !ev_sh_join.is_null()
+            && std::env::var("LEANSONIC_Q4_SH_OVERLAP").ok().as_deref() != Some("0");
         Ok(Self {
             d_hc: dec_arena.take(id_d_hc),
             d_hc_norm: dec_arena.take(id_d_hc_norm),
@@ -2104,6 +2116,10 @@ impl Qwen4GpuEngine {
                 && std::env::var("LEANSONIC_Q4_TC_MOE")
                     .ok()
                     .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            sh_stream,
+            ev_sh_fork,
+            ev_sh_join,
+            use_sh_overlap,
             ssm_parity: 0,
             decode_sparse_active: false,
             verify_sparse_active: false,
