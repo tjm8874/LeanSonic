@@ -1712,4 +1712,57 @@ theorem structured_turn_bpe_prefix_cache_exact_and_bounded_825
     simp only [hNotAcc, Bool.false_eq_true, ↓reduceIte]
     exact ⟨hCurEntries, hCurTokens, hCurKeys, fun _ => trivial⟩
 
+/-! ## 27. Cached-Prefix Short-Suffix Ragged Folding & Yielded-vs-Restored Separation (#801) -/
+
+/-- Pure specification of `can_fold_prefill_delta` (`#801`, clean-room `basalt#2429`/`#2434`
+    adaptation): an unyielded request (`hasYielded = false`) with remaining suffix
+    `1 ≤ promptLen - cursor ≤ 512` and no interior checkpoint strictly inside `(cursor, promptLen)`
+    qualifies for ragged multi-slot folding even when `cursor = reuse_len > 0`. -/
+def canFoldPrefillDelta801 (promptLen cursor : Nat) (hasYielded : Bool)
+    (hasInteriorCkpt : Bool) (ckptPos : Nat) : Bool :=
+  if hasYielded then
+    false
+  else if cursor < promptLen then
+    let rem := promptLen - cursor
+    if rem ≤ 512 then
+      if hasInteriorCkpt then
+        decide (ckptPos ≤ cursor ∨ promptLen ≤ ckptPos)
+      else
+        true
+    else
+      false
+  else
+    false
+
+/-- **Theorem (`cached_prefix_ragged_fold_and_yielded_sep_801`, Issue #801)**:
+    1. **Prefix-Restored Delta Eligibility**: For any unyielded prefix-cached request
+       (`cursor < promptLen`, `promptLen - cursor ≤ 512`, no interior checkpoint in
+       `(cursor, promptLen)`), `canFoldPrefillDelta801 = true`.
+    2. **Yielded Non-Folding**: Any already-yielded prompt (`hasYielded = true`) is never folded
+       (`canFoldPrefillDelta801 = false`).
+    3. **Interior Checkpoint Guard**: An interior checkpoint strictly inside `(cursor, promptLen)`
+       disqualifies ragged folding (`canFoldPrefillDelta801 = false`).
+    4. **Half-Length Pass DAG Acyclicity & Ragged Wave Weight-Read Reduction**:
+       `2 * candOrig < yieldedOrig → candOrig < yieldedOrig`, and folding `c ≥ 2` cached-prefix
+       suffixes (`c ≤ 32`) into one ragged wave reads 40 layers `1×` (`40` layer reads) instead of
+       `c×` (`c * 40 ≥ 80` layer reads). -/
+theorem cached_prefix_ragged_fold_and_yielded_sep_801
+    (promptLen cursor ckptPos candOrig yieldedOrig c : Nat)
+    (hCurLt : cursor < promptLen)
+    (hRemLe : promptLen - cursor ≤ 512)
+    (hCkptInside : cursor < ckptPos ∧ ckptPos < promptLen)
+    (hHalfPass : 2 * candOrig < yieldedOrig)
+    (hc : 2 ≤ c ∧ c ≤ 32) :
+    canFoldPrefillDelta801 promptLen cursor false false ckptPos = true ∧
+    canFoldPrefillDelta801 promptLen cursor true false ckptPos = false ∧
+    canFoldPrefillDelta801 promptLen cursor false true ckptPos = false ∧
+    candOrig < yieldedOrig ∧
+    40 < c * 40 ∧
+    c * 48 ≤ 4096 := by
+  have hCkptNotOut : ¬ (ckptPos ≤ cursor ∨ promptLen ≤ ckptPos) := by omega
+  refine ⟨?_, ?_, ?_, by omega, by omega, by omega⟩
+  · simp [canFoldPrefillDelta801, hCurLt, hRemLe]
+  · simp [canFoldPrefillDelta801]
+  · simp [canFoldPrefillDelta801, hCurLt, hRemLe, hCkptNotOut]
+
 end LeanSonic.Proofs

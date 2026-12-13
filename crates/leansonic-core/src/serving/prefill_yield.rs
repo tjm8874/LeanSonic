@@ -196,29 +196,35 @@ pub const fn can_pass_yielded_long(cand_orig_len: usize, yielded_orig_len: usize
         && cand_orig_len < yielded_orig_len - cand_orig_len
 }
 
-/// Lightweight scheduler metadata for a pending prefill entry (`Issue #773`).
+/// Lightweight scheduler metadata for a pending prefill entry (`Issue #773`, `#801`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingPrefillMeta {
     /// Original total prompt length (`prompt.len()`), fixed for the lifetime of the request.
     pub orig_len: usize,
-    /// Current prefill cursor (`0` if unstarted, `> 0` if yielded mid-prefill).
+    /// Current prefill cursor (`0` if unstarted, `reuse_len > 0` if prefix-restored, or yielded pos).
     pub cursor: usize,
+    /// `true` iff this prompt has already executed at least one prefill chunk and yielded
+    /// (`Issue #801`). Strictly separated from `cursor > 0` so prefix-cache-restored short
+    /// suffixes (`cursor = reuse_len > 0, has_yielded = false`) are never misclassified as
+    /// yielded long prompts.
+    pub has_yielded: bool,
     /// Number of consecutive scheduler rounds this non-short prompt was bypassed while waiting.
     pub wait_rounds: usize,
 }
 
-/// Selects the next pending prefill entry to execute (`Issue #773`), returning
+/// Selects the next pending prefill entry to execute (`Issue #773`, `#801`), returning
 /// `Some((index, forced_starvation_guard))`:
 ///
 /// 1. **Starvation Guard (`max_long_wait_rounds = 3`)**: if any non-short pending prompt has
 ///    reached `wait_rounds >= max_long_wait_rounds`, selects the most-waited starving prompt
-///    (breaking ties by yielded `cursor > 0` first, then earliest queue index) so its `cursor`
-///    is guaranteed to advance within `<= max_long_wait_rounds + 1` rounds even under infinite
-///    short/medium arrivals or cancellations.
-/// 2. **Half-Length Pass Rule**: if `pending[0]` is a yielded prompt (`cursor > 0`), allows the
-///    earliest subsequent candidate `R` with `can_pass_yielded_long(R.orig_len, pending[0].orig_len)`
-///    to pass `pending[0]`; same-scale or longer prompts (`2 * len(R) >= len(A)`) wait for `A`
-///    to finish first (no ping-pong or priority inversion).
+///    (breaking ties by yielded `has_yielded == true` first, then earliest queue index) so its
+///    `cursor` is guaranteed to advance within `<= max_long_wait_rounds + 1` rounds even under
+///    infinite short/medium arrivals or cancellations.
+/// 2. **Half-Length Pass Rule**: if `pending[0]` is a yielded prompt (`has_yielded == true`),
+///    allows the earliest subsequent candidate `R` with
+///    `can_pass_yielded_long(R.orig_len, pending[0].orig_len)` to pass `pending[0]`; same-scale
+///    or longer prompts (`2 * len(R) >= len(A)`) wait for `A` to finish first (no ping-pong or
+///    priority inversion).
 /// 3. Otherwise picks `pending[0]` (FIFO).
 pub fn select_next_pending_prefill(
     pending: &[PendingPrefillMeta],
@@ -228,13 +234,13 @@ pub fn select_next_pending_prefill(
         return None;
     }
     let head = pending[0];
-    if head.cursor > 0 {
-        // 1a. Head is a yielded prompt (`cursor > 0`): enforce starvation ceiling ONLY among
-        //     yielded prompts (`cursor > 0`), so an unstarted same-scale prompt `B` (`cursor == 0`,
+    if head.has_yielded {
+        // 1a. Head is a yielded prompt (`has_yielded == true`): enforce starvation ceiling ONLY
+        //     among yielded prompts, so an unstarted same-scale prompt `B` (`!has_yielded`,
         //     `2 * len(B) >= len(A)`) can NEVER jump ahead of an in-progress yielded prompt `A`.
         let mut best_yielded: Option<(usize, usize)> = None; // (idx, wait_rounds)
         for (idx, p) in pending.iter().enumerate() {
-            if p.cursor > 0
+            if p.has_yielded
                 && p.wait_rounds >= max_long_wait_rounds
                 && best_yielded.is_none_or(|(_, bw)| p.wait_rounds > bw)
             {
@@ -255,11 +261,11 @@ pub fn select_next_pending_prefill(
         return Some((0, false));
     }
 
-    // 1b. No yielded prompts at head (`head.cursor == 0`): force any starving unstarted non-short
+    // 1b. No yielded prompts at head (`!head.has_yielded`): force any starving unstarted non-short
     //     prompt that hit `max_long_wait_rounds` ahead of short-prompt folding.
     let mut best_starving: Option<(usize, usize)> = None;
     for (idx, p) in pending.iter().enumerate() {
-        if !should_fold_short_prompt(p.orig_len, p.cursor)
+        if !can_fold_prefill_delta(p.orig_len, p.cursor, p.has_yielded, None)
             && p.wait_rounds >= max_long_wait_rounds
             && best_starving.is_none_or(|(_, bw)| p.wait_rounds > bw)
         {
@@ -273,13 +279,14 @@ pub fn select_next_pending_prefill(
     Some((0, false))
 }
 
-/// Computes the canonical re-insertion index for a yielded prompt (`cursor > 0`) into `pending`
-/// so all yielded prompts stay strictly ahead of unstarted prompts (`cursor == 0`) and ordered
-/// shortest-original-length-first among yielded prompts (`Issue #773`).
+/// Computes the canonical re-insertion index for a yielded prompt (`has_yielded == true`) into
+/// `pending` so all yielded prompts stay strictly ahead of unyielded prompts (including
+/// prefix-cache-restored prompts with `cursor > 0 && !has_yielded`) and ordered
+/// shortest-original-length-first among yielded prompts (`Issue #773`, `#801`).
 pub fn yielded_reinsert_index(pending: &[PendingPrefillMeta], yielded_orig_len: usize) -> usize {
     pending
         .iter()
-        .position(|p| p.cursor == 0 || p.orig_len >= yielded_orig_len)
+        .position(|p| !p.has_yielded || p.orig_len >= yielded_orig_len)
         .unwrap_or(pending.len())
 }
 
@@ -303,6 +310,31 @@ pub const SHORT_FOLD_MAX_LONG_WAIT_ROUNDS: usize = 3;
 #[inline]
 pub const fn should_fold_short_prompt(prompt_len: usize, cursor: usize) -> bool {
     cursor == 0 && prompt_len > 0 && prompt_len <= SHORT_PROMPT_FOLD_MAX_TOKS
+}
+
+/// Returns `true` iff an unyielded pending prefill (fresh `cursor == 0` OR prefix-cache restored
+/// `cursor = reuse_len > 0`) has a short remaining suffix `1 <= rem <= SHORT_PROMPT_FOLD_MAX_TOKS`
+/// (`512`) and no interior checkpoint strictly inside `(cursor, prompt_len)` (`Issue #801`,
+/// clean-room `basalt#2429`/`#2434` adaptation, proved in
+/// `ServingAndPrompt.lean::cached_prefix_ragged_fold_and_yielded_sep_801`).
+#[inline]
+pub const fn can_fold_prefill_delta(
+    prompt_len: usize,
+    cursor: usize,
+    has_yielded: bool,
+    interior_ckpt_pos: Option<usize>,
+) -> bool {
+    if has_yielded || cursor >= prompt_len {
+        return false;
+    }
+    let rem = prompt_len - cursor;
+    if rem == 0 || rem > SHORT_PROMPT_FOLD_MAX_TOKS {
+        return false;
+    }
+    match interior_ckpt_pos {
+        Some(cp) => cp <= cursor || cp >= prompt_len,
+        None => true,
+    }
 }
 
 /// Returns `true` iff the scheduler must prioritize the oldest pending long prompt ahead of
@@ -578,6 +610,7 @@ mod tests {
             id: &'static str,
             orig_len: usize,
             cursor: usize,
+            has_yielded: bool,
             wait_rounds: usize,
         }
         let cfg = PrefillYieldConfig::default();
@@ -585,6 +618,7 @@ mod tests {
             id: "A",
             orig_len: 200_000,
             cursor: 0,
+            has_yielded: false,
             wait_rounds: 0,
         }];
         let mut active_slots = 0usize;
@@ -597,6 +631,7 @@ mod tests {
         let step0 = next_prefill_slice_len(active_slots, queue[0].orig_len, queue[0].cursor, cfg);
         assert_eq!(step0, 65_536);
         queue[0].cursor += step0;
+        queue[0].has_yielded = true;
         a_cursor_hist.push(queue[0].cursor);
 
         // Now same-scale B (180K) arrives, plus continuous 2K medium arrivals + cancels!
@@ -604,6 +639,7 @@ mod tests {
             id: "B",
             orig_len: 180_000,
             cursor: 0,
+            has_yielded: false,
             wait_rounds: 0,
         });
         let medium_names = ["M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9"];
@@ -615,6 +651,7 @@ mod tests {
                     id: medium_names[next_m],
                     orig_len: 2_048,
                     cursor: 0,
+                    has_yielded: false,
                     wait_rounds: 0,
                 });
                 next_m += 1;
@@ -631,6 +668,7 @@ mod tests {
                 .map(|e| PendingPrefillMeta {
                     orig_len: e.orig_len,
                     cursor: e.cursor,
+                    has_yielded: e.has_yielded,
                     wait_rounds: e.wait_rounds,
                 })
                 .collect();
@@ -640,8 +678,8 @@ mod tests {
 
             // Any non-short entry bypassed (ahead of pick_idx or already yielded) increments wait_rounds!
             for (idx, e) in queue.iter_mut().enumerate() {
-                if !should_fold_short_prompt(e.orig_len, e.cursor)
-                    && (idx < pick_idx || e.cursor > 0)
+                if !can_fold_prefill_delta(e.orig_len, e.cursor, e.has_yielded, None)
+                    && (idx < pick_idx || e.has_yielded)
                 {
                     e.wait_rounds += 1;
                 }
@@ -668,11 +706,13 @@ mod tests {
                 }
                 active_slots = active_slots.saturating_add(1).min(4);
             } else {
+                picked.has_yielded = true;
                 let rem_metas: Vec<PendingPrefillMeta> = queue
                     .iter()
                     .map(|e| PendingPrefillMeta {
                         orig_len: e.orig_len,
                         cursor: e.cursor,
+                        has_yielded: e.has_yielded,
                         wait_rounds: e.wait_rounds,
                     })
                     .collect();
@@ -701,5 +741,97 @@ mod tests {
         // A's cursor strictly increased on every advance and reached 200,000
         assert!(a_cursor_hist.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(*a_cursor_hist.last().unwrap(), 200_000);
+    }
+
+    #[test]
+    fn cached_prefix_short_suffix_folding_and_yielded_cursor_separation_801() {
+        // 1. Fresh short prompts still fold identically.
+        assert!(can_fold_prefill_delta(48, 0, false, None));
+        assert!(can_fold_prefill_delta(
+            SHORT_PROMPT_FOLD_MAX_TOKS,
+            0,
+            false,
+            None
+        ));
+        assert!(!can_fold_prefill_delta(
+            SHORT_PROMPT_FOLD_MAX_TOKS + 1,
+            0,
+            false,
+            None
+        ));
+        assert!(!can_fold_prefill_delta(0, 0, false, None));
+
+        // 2. Prefix-cache restored short suffixes (`cursor = reuse_len > 0, has_yielded = false`)
+        //    NOW fold cleanly into a single ragged wave (`#801`, basalt#2429/#2434).
+        assert!(can_fold_prefill_delta(4096 + 48, 4096, false, None));
+        assert!(can_fold_prefill_delta(4096 + 512, 4096, false, None));
+        assert!(!can_fold_prefill_delta(4096 + 513, 4096, false, None));
+        assert!(!can_fold_prefill_delta(4096, 4096, false, None)); // rem == 0
+
+        // 3. Interior checkpoint boundary guard: checkpoint strictly inside `(cursor, prompt_len)`
+        //    disqualifies ragged folding; checkpoints `<= cursor` or `>= prompt_len` allow it.
+        assert!(!can_fold_prefill_delta(
+            4096 + 256,
+            4096,
+            false,
+            Some(4096 + 128)
+        ));
+        assert!(can_fold_prefill_delta(4096 + 256, 4096, false, Some(4096)));
+        assert!(can_fold_prefill_delta(
+            4096 + 256,
+            4096,
+            false,
+            Some(4096 + 256)
+        ));
+
+        // 4. Yielded prompts (`has_yielded == true`) NEVER fold even if remaining tail <= 512!
+        assert!(!can_fold_prefill_delta(16_384, 16_000, true, None));
+        assert!(!can_fold_prefill_delta(128, 64, true, None));
+
+        // 5. `select_next_pending_prefill` & `yielded_reinsert_index` strictly distinguish
+        //    prefix-restored (`cursor > 0, has_yielded = false`) from yielded (`has_yielded = true`).
+        let q_restored_head = vec![
+            PendingPrefillMeta {
+                orig_len: 4_144,
+                cursor: 4_096,
+                has_yielded: false,
+                wait_rounds: 0,
+            },
+            PendingPrefillMeta {
+                orig_len: 20_000,
+                cursor: 0,
+                has_yielded: false,
+                wait_rounds: SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
+            },
+        ];
+        // Restored head is NOT yielded, so starving long prompt at index 1 is forced!
+        assert_eq!(
+            select_next_pending_prefill(&q_restored_head, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS),
+            Some((1, true))
+        );
+
+        // Yielded prompt re-inserts strictly ahead of prefix-restored unyielded prompts (`ins == 0`)!
+        assert_eq!(yielded_reinsert_index(&q_restored_head, 200_000), 0);
+
+        // Yielded head at index 0 blocks same-scale prefix-restored prompt (`2 * 180K >= 200K`)
+        // even if the restored prompt has `cursor > 0` and `wait_rounds >= 3`.
+        let q_yielded_head = vec![
+            PendingPrefillMeta {
+                orig_len: 200_000,
+                cursor: 65_536,
+                has_yielded: true,
+                wait_rounds: 0,
+            },
+            PendingPrefillMeta {
+                orig_len: 180_000,
+                cursor: 4_096,
+                has_yielded: false,
+                wait_rounds: 5,
+            },
+        ];
+        assert_eq!(
+            select_next_pending_prefill(&q_yielded_head, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS),
+            Some((0, false))
+        );
     }
 }

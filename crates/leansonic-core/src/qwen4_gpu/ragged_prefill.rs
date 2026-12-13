@@ -678,7 +678,7 @@ impl Q4PrefillScratch {
         } else if use_nvfp4_compact {
             (b.div_ceil(64) * 64 * 38 * 1024).max(256 * Q4_TOP_K * Q4_D * 4)
         } else {
-            b * Q4_TOP_K * Q4_D * 4
+            (b * Q4_TOP_K * Q4_D * 4).max(64 * Q4_TOP_K * Q4_D * 4)
         };
         let mut p = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
         let (
