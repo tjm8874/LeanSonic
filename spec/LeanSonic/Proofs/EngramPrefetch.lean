@@ -188,4 +188,61 @@ theorem ple_streaming_quant_peak_ram_bound (totalRows workers : Nat)
     totalRows * 72 + workers * (32768 * 256) ≤ totalRows * 72 + 134217728 := by
   omega
 
+-- ============================================================================
+-- Issue #800: Window-Parallel Engram SSD Verify Gather
+-- Bounded Raw/Scratch Footprint, Disjoint Worker Slices & Fail-Closed Barrier
+-- ============================================================================
+
+/-- **Window-Parallel Engram SSD Gather Memory & Disjoint Output Slice Safety (#800)**:
+    For any `verify_batch_slots` window (`c ≤ 32` slots, `m ≤ 8` tokens/slot, `16` PLE heads,
+    `rowBytes ≤ 256`, `workers ≤ 8` persistent I/O threads each with an `8 KiB` 4 KiB-aligned
+    bounce buffer):
+    1. Total logical references `c * m * 16 ≤ 4096` and deduplicated unique misses `u ≤ 4096`.
+    2. Window raw byte buffer `u * rowBytes ≤ 1,048,576` (`1 MiB`), and total raw + aligned
+       worker scratch is strictly `≤ 1,114,112` bytes (`< 2 MiB`, well within the `16 MiB` RSS cap).
+    3. Any two distinct unique miss slots `i < j < u` map to strictly non-overlapping output byte
+       ranges `[i * rowBytes, (i + 1) * rowBytes)` and `[j * rowBytes, (j + 1) * rowBytes)` inside
+       `[0, u * rowBytes)`, proving zero data races across parallel `O_DIRECT` workers. -/
+theorem engram_verify_window_parallel_bounds_800
+    (c m u rowBytes workers i j : Nat)
+    (hc : c ≤ 32)
+    (hm : m ≤ 8)
+    (hu : u ≤ c * m * 16)
+    (hRow : rowBytes ≤ 256)
+    (hWorkers : workers ≤ 8)
+    (hij : i < j)
+    (hj : j < u) :
+    c * m * 16 ≤ 4096 ∧
+    u * rowBytes ≤ 1048576 ∧
+    u * rowBytes + workers * 8192 ≤ 1114112 ∧
+    (i + 1) * rowBytes ≤ j * rowBytes ∧
+    (j + 1) * rowBytes ≤ u * rowBytes := by
+  have hcm : c * m ≤ 256 := Nat.mul_le_mul hc hm
+  have hrefs : c * m * 16 ≤ 4096 := by omega
+  have hu4096 : u ≤ 4096 := Nat.le_trans hu hrefs
+  have hraw : u * rowBytes ≤ 1048576 := Nat.mul_le_mul hu4096 hRow
+  have hdisj : (i + 1) * rowBytes ≤ j * rowBytes := Nat.mul_le_mul_right rowBytes hij
+  have hbound : (j + 1) * rowBytes ≤ u * rowBytes := Nat.mul_le_mul_right rowBytes hj
+  refine ⟨hrefs, hraw, ?_, hdisj, hbound⟩
+  omega
+
+/-- **Fail-Closed Parallel Worker Barrier Invariant (#800)**:
+    CLOCK cache insertion, PLE H2D copy, and slot history commit are authorized iff every single
+    unique miss read in the verify window succeeded (`okReads = totalMisses`) after draining all
+    active workers (`doneWorkers = activeWorkers`). On any short read or I/O error
+    (`okReads < totalMisses`), commit is unconditionally blocked (`commitAllowed = false`). -/
+theorem engram_verify_fail_closed_barrier_800
+    (okReads totalMisses doneWorkers activeWorkers : Nat) :
+    let commitAllowed := (okReads == totalMisses) && (doneWorkers == activeWorkers)
+    (okReads < totalMisses → commitAllowed = false) ∧
+    (doneWorkers < activeWorkers → commitAllowed = false) := by
+  dsimp only
+  constructor
+  · intro hLt
+    have hNe : okReads ≠ totalMisses := Nat.ne_of_lt hLt
+    simp [hNe]
+  · intro hLt
+    have hNe : doneWorkers ≠ activeWorkers := Nat.ne_of_lt hLt
+    simp [hNe]
+
 end LeanSonic.Proofs

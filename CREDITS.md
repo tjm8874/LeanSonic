@@ -860,3 +860,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `host_park_spare_kv_buf_budget_and_non_eviction_812` in
   `spec/LeanSonic/Proofs/HadamardKvStickySlot.lean` were authored completely from scratch for
   LeanSonic; zero external code was copied.
+
+## Window-Parallel Engram SSD Verify Gather (`#800`)
+
+- **Public-paper & clean-room references:** Informed conceptually by *Engram* (`arXiv:2601.07372`,
+  §2 deterministic n-gram index pre-computation), permissive OSS bulk-fetch and bounded-depth
+  buffer-reuse architectures (`Niko1221/Strata` MIT `hy4_engram.h`, `jesdga95/basalt` MIT
+  `file_reads.cpp`), and public PLE cold/warm batch-read observations (`vllm-project/vllm#66467`,
+  `sgl-project/sglang#51385`). The persistent `SsdWorkerPool` with reusable `AlignedBuf4K` bounce
+  buffers, single-pass deduplicated `gather_verify_window_f32` direct scatter in
+  `crates/leansonic-core/src/engram_ssd.rs`, `verify_batch_slots` fail-closed integration in
+  `crates/leansonic-core/src/qwen4_gpu/multiseq_verify.rs`, and
+  `engram_verify_window_parallel_bounds_800` / `engram_verify_fail_closed_barrier_800` in
+  `spec/LeanSonic/Proofs/EngramPrefetch.lean` were authored completely from scratch for LeanSonic;
+  zero external code was copied.

@@ -200,6 +200,14 @@ impl Qwen4GpuEngine {
         res
     }
 
+    /// Returns the active `--engram-ssd` store (if enabled on L1 PLE).
+    pub fn engram_ssd_store(&self) -> Option<&crate::engram_ssd::EngramSsdStore> {
+        self.layers
+            .get(1)
+            .and_then(|l| l.ple.as_ref())
+            .and_then(|p| p.ssd_store.as_ref())
+    }
+
     /// Multi-Slot (`C in 2..=32`) Wide-Batch (`B = C * M <= 256`, `M in 2..=8`) `0-ULP` Speculative
     /// Verify & 1-Launch Batched GDN/PLE Commit (Issue `#531`).
     ///
@@ -267,62 +275,114 @@ impl Qwen4GpuEngine {
             } else {
                 None
             };
-        for (si, &sl) in slots.iter().enumerate() {
-            let (mut p1, mut p2, pos0) = if sl == 0 {
-                (self.ple_prev1, self.ple_prev2, self.pos)
-            } else {
-                let st = &self.extra_slots[sl - 1];
-                (st.ple_prev1, st.ple_prev2, st.pos)
-            };
-            if pos0 + m_per > self.max_ctx {
-                return Err(format!(
-                    "slot {sl} pos {pos0}+{m_per} > max_ctx {}",
-                    self.max_ctx
-                ));
+        let ssd_direct = if ple_ref.quant_table.is_none() {
+            ple_ref.ssd_store.as_ref()
+        } else {
+            None
+        };
+        if let Some(ssd_store) = ssd_direct {
+            let mut ssd_reqs = [(0usize, 0usize); crate::engram_ssd::MAX_VERIFY_WINDOW_REFS];
+            for (si, &sl) in slots.iter().enumerate() {
+                let (mut p1, mut p2, pos0) = if sl == 0 {
+                    (self.ple_prev1, self.ple_prev2, self.pos)
+                } else {
+                    let st = &self.extra_slots[sl - 1];
+                    (st.ple_prev1, st.ple_prev2, st.pos)
+                };
+                if pos0 + m_per > self.max_ctx {
+                    return Err(format!(
+                        "slot {sl} pos {pos0}+{m_per} > max_ctx {}",
+                        self.max_ctx
+                    ));
+                }
+                slot_pos0_arr[si] = pos0 as i32;
+                for t in 0..m_per {
+                    let row = si * m_per + t;
+                    let tok = slot_tokens[si][t];
+                    let s0 = tok as i64;
+                    let s1 = p1;
+                    let s2 = p2;
+                    p2 = p1;
+                    p1 = s0;
+                    ple_hist_after[si][t] = (p1, p2);
+                    h_tok_meta[row] = tok as i32;
+                    h_tok_meta[256 + row * 2] = tok as i32;
+                    h_tok_meta[256 + row * 2 + 1] = (pos0 + t) as i32;
+                    for h in 0..16usize {
+                        let mixed = if h < 8 {
+                            s0.wrapping_mul(ple_m[0]) ^ s1.wrapping_mul(ple_m[1])
+                        } else {
+                            s0.wrapping_mul(ple_m[0])
+                                ^ s1.wrapping_mul(ple_m[1])
+                                ^ s2.wrapping_mul(ple_m[2])
+                        };
+                        let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
+                        let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
+                        let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
+                        ssd_reqs[row * 16 + h] = (shard_idx, row_idx);
+                    }
+                }
             }
-            slot_pos0_arr[si] = pos0 as i32;
-            for t in 0..m_per {
-                let row = si * m_per + t;
-                let tok = slot_tokens[si][t];
-                let s0 = tok as i64;
-                let s1 = p1;
-                let s2 = p2;
-                p2 = p1;
-                p1 = s0;
-                ple_hist_after[si][t] = (p1, p2);
-                h_tok_meta[row] = tok as i32;
-                h_tok_meta[256 + row * 2] = tok as i32;
-                h_tok_meta[256 + row * 2 + 1] = (pos0 + t) as i32;
-                let dst = &mut ple_host[row * Q4_D..(row + 1) * Q4_D];
-                for h in 0..16usize {
-                    let mixed = if h < 8 {
-                        s0.wrapping_mul(ple_m[0]) ^ s1.wrapping_mul(ple_m[1])
-                    } else {
-                        s0.wrapping_mul(ple_m[0])
-                            ^ s1.wrapping_mul(ple_m[1])
-                            ^ s2.wrapping_mul(ple_m[2])
-                    };
-                    let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
-                    let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
-                    let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
-                    let out_h = &mut dst[h * 128..(h + 1) * 128];
-                    if let Some(ref shards) = ple_ram_shards {
-                        let (data, is_fp8) = shards[shard_idx];
-                        if is_fp8 {
-                            let row_u8 = &data[row_idx * 128..(row_idx + 1) * 128];
-                            for j in 0..128 {
-                                out_h[j] = fp8_lut[row_u8[j] as usize];
+            // Fail-closed: returns Err BEFORE any H2D, GPU graph launch, or slot history commit.
+            ssd_store.gather_verify_window_f32(&ssd_reqs[..b * 16], &fp8_lut, ple_host)?;
+        } else {
+            for (si, &sl) in slots.iter().enumerate() {
+                let (mut p1, mut p2, pos0) = if sl == 0 {
+                    (self.ple_prev1, self.ple_prev2, self.pos)
+                } else {
+                    let st = &self.extra_slots[sl - 1];
+                    (st.ple_prev1, st.ple_prev2, st.pos)
+                };
+                if pos0 + m_per > self.max_ctx {
+                    return Err(format!(
+                        "slot {sl} pos {pos0}+{m_per} > max_ctx {}",
+                        self.max_ctx
+                    ));
+                }
+                slot_pos0_arr[si] = pos0 as i32;
+                for t in 0..m_per {
+                    let row = si * m_per + t;
+                    let tok = slot_tokens[si][t];
+                    let s0 = tok as i64;
+                    let s1 = p1;
+                    let s2 = p2;
+                    p2 = p1;
+                    p1 = s0;
+                    ple_hist_after[si][t] = (p1, p2);
+                    h_tok_meta[row] = tok as i32;
+                    h_tok_meta[256 + row * 2] = tok as i32;
+                    h_tok_meta[256 + row * 2 + 1] = (pos0 + t) as i32;
+                    let dst = &mut ple_host[row * Q4_D..(row + 1) * Q4_D];
+                    for h in 0..16usize {
+                        let mixed = if h < 8 {
+                            s0.wrapping_mul(ple_m[0]) ^ s1.wrapping_mul(ple_m[1])
+                        } else {
+                            s0.wrapping_mul(ple_m[0])
+                                ^ s1.wrapping_mul(ple_m[1])
+                                ^ s2.wrapping_mul(ple_m[2])
+                        };
+                        let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
+                        let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
+                        let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
+                        let out_h = &mut dst[h * 128..(h + 1) * 128];
+                        if let Some(ref shards) = ple_ram_shards {
+                            let (data, is_fp8) = shards[shard_idx];
+                            if is_fp8 {
+                                let row_u8 = &data[row_idx * 128..(row_idx + 1) * 128];
+                                for j in 0..128 {
+                                    out_h[j] = fp8_lut[row_u8[j] as usize];
+                                }
+                            } else {
+                                let off = row_idx * 256;
+                                let row_b = &data[off..off + 256];
+                                for j in 0..128 {
+                                    let u = u16::from_le_bytes([row_b[j * 2], row_b[j * 2 + 1]]);
+                                    out_h[j] = f32::from_bits((u as u32) << 16);
+                                }
                             }
                         } else {
-                            let off = row_idx * 256;
-                            let row_b = &data[off..off + 256];
-                            for j in 0..128 {
-                                let u = u16::from_le_bytes([row_b[j * 2], row_b[j * 2 + 1]]);
-                                out_h[j] = f32::from_bits((u as u32) << 16);
-                            }
+                            ple_ref.read_row_f32(&self.sharded, shard_idx, row_idx, out_h)?;
                         }
-                    } else {
-                        ple_ref.read_row_f32(&self.sharded, shard_idx, row_idx, out_h)?;
                     }
                 }
             }

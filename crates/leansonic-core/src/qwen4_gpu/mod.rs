@@ -41,6 +41,8 @@ mod weaver_tree;
 pub use bevy_scheduler::BevyStats;
 pub use cert_rounding::{Q4CertRoundingStats, Q4_KV_FLAG_INT_BASE2_MAX};
 pub use weaver_tree::WeaverTreePlan;
+#[cfg(test)]
+mod engram_ssd_800_tests;
 mod prefill;
 mod spilled;
 #[cfg(test)]
