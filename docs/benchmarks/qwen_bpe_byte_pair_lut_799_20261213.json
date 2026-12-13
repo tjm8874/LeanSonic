@@ -1,0 +1,36 @@
+{
+  "issue": 799,
+  "date": "2026-12-13",
+  "decision": "KEEP_ARM_C",
+  "abba_n": 5,
+  "lut_entries": 65536,
+  "lut_bytes_per_tokenizer": 524288,
+  "active_byte_pairs_qwen4": 4203,
+  "extra_gpu_bytes": 0,
+  "per_request_heap_allocs": 0,
+  "qwen4_real_vocab": [
+    {"corpus": "random_idents_24kB", "bytes": 22000, "tokens": 10888, "arm_a_us": 959.1, "arm_b_us": 815.4, "arm_b_delta_pct": -14.7, "arm_c_us": 625.4, "arm_c_delta_pct": -34.8, "wins_c": "5/5", "exact_match": true},
+    {"corpus": "ident_json_68kB", "bytes": 70890, "tokens": 36996, "arm_a_us": 1208.7, "arm_b_us": 974.8, "arm_b_delta_pct": -19.1, "arm_c_us": 825.3, "arm_c_delta_pct": -31.7, "wins_c": "5/5", "exact_match": true},
+    {"corpus": "real_code_130kB", "bytes": 133237, "tokens": 33657, "arm_a_us": 539.1, "arm_b_us": 403.4, "arm_b_delta_pct": -25.1, "arm_c_us": 389.3, "arm_c_delta_pct": -27.8, "wins_c": "5/5", "exact_match": true},
+    {"corpus": "tool_history_120kB", "bytes": 137102, "tokens": 51481, "arm_a_us": 524.3, "arm_b_us": 383.7, "arm_b_delta_pct": -26.8, "arm_c_us": 377.1, "arm_c_delta_pct": -28.1, "wins_c": "5/5", "exact_match": true},
+    {"corpus": "short_48tok", "bytes": 133, "tokens": 30, "arm_a_us": 3.2, "arm_b_us": 2.5, "arm_b_delta_pct": -20.9, "arm_c_us": 2.0, "arm_c_delta_pct": -35.6, "wins_c": "5/5", "exact_match": true},
+    {"corpus": "unseg_cjk_18kB", "bytes": 18864, "tokens": 4176, "arm_a_us": 774.6, "arm_b_us": 775.0, "arm_b_delta_pct": 0.0, "arm_c_us": 774.8, "arm_c_delta_pct": 0.0, "wins_c": "2/5", "exact_match": true}
+  ],
+  "qwen38_real_vocab": [
+    {"corpus": "random_idents_24kB", "arm_a_us": 981.7, "arm_b_delta_pct": -14.5, "arm_c_us": 639.1, "arm_c_delta_pct": -34.9, "wins_c": "5/5", "exact_match": true},
+    {"corpus": "ident_json_68kB", "arm_a_us": 1215.3, "arm_b_delta_pct": -18.9, "arm_c_us": 825.1, "arm_c_delta_pct": -32.1, "wins_c": "5/5", "exact_match": true},
+    {"corpus": "real_code_130kB", "arm_a_us": 536.0, "arm_b_delta_pct": -25.4, "arm_c_us": 384.5, "arm_c_delta_pct": -28.3, "wins_c": "5/5", "exact_match": true},
+    {"corpus": "tool_history_120kB", "arm_a_us": 523.4, "arm_b_delta_pct": -26.5, "arm_c_us": 376.2, "arm_c_delta_pct": -28.1, "wins_c": "5/5", "exact_match": true},
+    {"corpus": "short_48tok", "arm_a_us": 3.2, "arm_b_delta_pct": -21.6, "arm_c_us": 2.1, "arm_c_delta_pct": -33.0, "wins_c": "5/5", "exact_match": true},
+    {"corpus": "unseg_cjk_18kB", "arm_a_us": 783.6, "arm_b_delta_pct": -0.1, "arm_c_us": 783.4, "arm_c_delta_pct": 0.0, "wins_c": "3/5", "exact_match": true}
+  ],
+  "live_http_rtx_pro_5000_72gb": {
+    "boot_a_s": 15.23,
+    "boot_c_s": 15.02,
+    "vram_a_gib": 22.23,
+    "vram_c_gib": 22.23,
+    "http_400_exact": true,
+    "output_sha256_exact": true
+  },
+  "lean_theorems_total": 3027
+}

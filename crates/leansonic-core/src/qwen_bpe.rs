@@ -294,6 +294,10 @@ pub struct QwenBpeTokenizer {
     internal_to_vocab: Vec<Option<u32>>,
     /// Maps packed `(left_sym_id << 32) | right_sym_id` -> `(rank, merged_sym_id)`.
     merges: HashMap<u64, (u32, u32)>,
+    /// Direct `65,536`-entry lookup table `(rank, merged_sym_id)` for single-byte internal symbol
+    /// pairs `(a < 256, b < 256)` (`512 KiB` contiguous heap buffer, `u32::MAX` sentinel for
+    /// absent pairs; fail-closed `None` if `byte_sym_ids[b] != b as u32` for any byte `b`, `#799`).
+    byte_pair_merges: Option<Box<[(u32, u32); 65_536]>>,
     /// True iff all active merge pairs have strictly unique ranks and non-self-looping outputs
     /// (`#783`: fails closed back to full scan if rank uniqueness cannot be guaranteed).
     long_piece_heap_safe: bool,
@@ -546,6 +550,8 @@ impl QwenBpeTokenizer {
             merges.insert(key, (rank, ab));
         }
 
+        let byte_pair_merges = Self::build_byte_pair_merges(&byte_sym_ids, &merges);
+
         let mut long_piece_heap_safe = non_empty_non_looping;
         if long_piece_heap_safe {
             let mut seen_ranks: HashSet<u32> = HashSet::with_capacity(merges.len());
@@ -562,9 +568,40 @@ impl QwenBpeTokenizer {
             byte_sym_ids,
             internal_to_vocab,
             merges,
+            byte_pair_merges,
             long_piece_heap_safe,
             added_special,
         })
+    }
+
+    fn build_byte_pair_merges(
+        byte_sym_ids: &[u32; 256],
+        merges: &HashMap<u64, (u32, u32)>,
+    ) -> Option<Box<[(u32, u32); 65_536]>> {
+        let byte_ids_identity = byte_sym_ids
+            .iter()
+            .enumerate()
+            .all(|(b, &sid)| sid == b as u32);
+        if !byte_ids_identity {
+            return None;
+        }
+        let mut tbl: Box<[(u32, u32); 65_536]> = vec![(u32::MAX, 0u32); 65_536]
+            .into_boxed_slice()
+            .try_into()
+            .expect("65536-entry byte_pair_merges table");
+        for (&key, &(rank, merged_id)) in merges {
+            let a = (key >> 32) as u32;
+            let b = key as u32;
+            if a < 256 && b < 256 {
+                tbl[((a as usize) << 8) | (b as usize)] = (rank, merged_id);
+            }
+        }
+        Some(tbl)
+    }
+
+    #[cfg(test)]
+    fn rebuild_byte_pair_merges(&mut self) {
+        self.byte_pair_merges = Self::build_byte_pair_merges(&self.byte_sym_ids, &self.merges);
     }
 
     pub fn decode_token_bytes(&self, id: u32) -> &[u8] {
@@ -1034,14 +1071,39 @@ impl QwenBpeTokenizer {
 
     /// Reference full-scan batch-merge BPE path (zero-allocation stack path for `<= 64` B;
     /// also serves as fail-closed fallback when rank uniqueness or memory cap is not met).
+    /// Uses the `65,536`-entry direct byte-pair lookup table (`#799`) whenever `piece_bytes.len() <= 64`
+    /// and `byte_pair_merges` is available.
     fn encode_piece_scan(&self, piece_bytes: &[u8], out: &mut Vec<u32>) {
+        self.encode_piece_scan_with_lut_mode(piece_bytes, out, 2);
+    }
+
+    /// `lut_mode`: `0` = HashMap only (Arm A), `1` = first round LUT only (Arm B),
+    /// `2` = all rounds `(a | b) < 256` LUT with direct first round (Arm C).
+    #[inline]
+    fn encode_piece_scan_with_lut_mode(
+        &self,
+        piece_bytes: &[u8],
+        out: &mut Vec<u32>,
+        lut_mode: u8,
+    ) {
         // Stack-allocated scratch for `<= 64`-byte pieces (99.9% of BPE pieces: 0 heap allocations!),
         // falling back to `Vec<u32>` only for unusually long unsplit pieces (`> 64` bytes).
         let mut stack_buf = [0u32; 64];
         let mut heap_buf: Vec<u32>;
+        let use_lut = if lut_mode > 0 && piece_bytes.len() <= 64 {
+            self.byte_pair_merges.as_deref()
+        } else {
+            None
+        };
         let syms: &mut [u32] = if piece_bytes.len() <= 64 {
-            for (dst, &b) in stack_buf.iter_mut().zip(piece_bytes.iter()) {
-                *dst = self.byte_sym_ids[b as usize];
+            if use_lut.is_some() {
+                for (dst, &b) in stack_buf.iter_mut().zip(piece_bytes.iter()) {
+                    *dst = b as u32;
+                }
+            } else {
+                for (dst, &b) in stack_buf.iter_mut().zip(piece_bytes.iter()) {
+                    *dst = self.byte_sym_ids[b as usize];
+                }
             }
             &mut stack_buf[..piece_bytes.len()]
         } else {
@@ -1053,6 +1115,104 @@ impl QwenBpeTokenizer {
         };
 
         let mut len = syms.len();
+        if let Some(lut) = use_lut {
+            // Round 0: every symbol is guaranteed to be a raw byte `< 256`, so all adjacent pairs
+            // hit the direct `65,536`-entry table with 0 HashMap lookups.
+            if len > 1 {
+                let mut best_rank = u32::MAX;
+                let mut best_idx = usize::MAX;
+                let mut best_merged = 0u32;
+                for idx in 0..len - 1 {
+                    let (r, merged_id) =
+                        lut[((syms[idx] as usize) << 8) | (syms[idx + 1] as usize)];
+                    if r < best_rank {
+                        best_rank = r;
+                        best_idx = idx;
+                        best_merged = merged_id;
+                    }
+                }
+                if best_idx == usize::MAX {
+                    for &sid in &syms[..len] {
+                        if let Some(id) = self.internal_to_vocab[sid as usize] {
+                            out.push(id);
+                        }
+                    }
+                    return;
+                }
+                let target_a = syms[best_idx];
+                let target_b = syms[best_idx + 1];
+                let mut read = 0usize;
+                let mut write = 0usize;
+                while read < len {
+                    if read + 1 < len && syms[read] == target_a && syms[read + 1] == target_b {
+                        syms[write] = best_merged;
+                        write += 1;
+                        read += 2;
+                    } else {
+                        syms[write] = syms[read];
+                        write += 1;
+                        read += 1;
+                    }
+                }
+                len = write;
+            }
+
+            if lut_mode == 2 {
+                // Arm C: continue direct LUT for any surviving single-byte pair `(a | b) < 256`.
+                while len > 1 {
+                    let mut best_rank = u32::MAX;
+                    let mut best_idx = usize::MAX;
+                    let mut best_merged = 0u32;
+                    for idx in 0..len - 1 {
+                        let a = syms[idx];
+                        let b = syms[idx + 1];
+                        if (a | b) < 256 {
+                            let (r, merged_id) = lut[((a as usize) << 8) | (b as usize)];
+                            if r < best_rank {
+                                best_rank = r;
+                                best_idx = idx;
+                                best_merged = merged_id;
+                            }
+                        } else {
+                            let key = ((a as u64) << 32) | (b as u64);
+                            if let Some(&(r, merged_id)) = self.merges.get(&key) {
+                                if r < best_rank {
+                                    best_rank = r;
+                                    best_idx = idx;
+                                    best_merged = merged_id;
+                                }
+                            }
+                        }
+                    }
+                    if best_idx == usize::MAX {
+                        break;
+                    }
+                    let target_a = syms[best_idx];
+                    let target_b = syms[best_idx + 1];
+                    let mut read = 0usize;
+                    let mut write = 0usize;
+                    while read < len {
+                        if read + 1 < len && syms[read] == target_a && syms[read + 1] == target_b {
+                            syms[write] = best_merged;
+                            write += 1;
+                            read += 2;
+                        } else {
+                            syms[write] = syms[read];
+                            write += 1;
+                            read += 1;
+                        }
+                    }
+                    len = write;
+                }
+                for &sid in &syms[..len] {
+                    if let Some(id) = self.internal_to_vocab[sid as usize] {
+                        out.push(id);
+                    }
+                }
+                return;
+            }
+        }
+
         while len > 1 {
             let mut best_rank = u32::MAX;
             let mut best_idx = usize::MAX;
@@ -2257,6 +2417,7 @@ mod tests {
                 for (rank, &(key, ab)) in all_rules.iter().take(take).enumerate() {
                     base_tok.merges.insert(key, (rank as u32, ab));
                 }
+                base_tok.rebuild_byte_pair_merges();
                 base_tok.long_piece_heap_safe = true;
             }
             let len = 2 + ((next_u64() as usize) % 48);
@@ -3110,6 +3271,303 @@ mod tests {
                 "[797-ABBA] {name:18} ({:7} B, {:6} tok): split A={msa:8.1}us B={msb:8.1}us ({sp:+6.1}%) | encode A={mea:8.1}us B={meb:8.1}us ({ep:+6.1}%, wins={wins_e}/5)",
                 text.len(),
                 ref_ids.len()
+            );
+        }
+    }
+
+    #[test]
+    fn byte_pair_lut_799_exhaustive_65536_and_edge_cases() {
+        // 1. Memory bound: exactly 512 KiB per tokenizer (<= 1 MiB).
+        assert_eq!(std::mem::size_of::<[(u32, u32); 65_536]>(), 512 * 1024);
+
+        // 2. Synthetic tokenizer with duplicate merge overrides, intermediate-only symbols
+        //    (e.g. "ab" absent from vocab but merged into "abc" which IS in vocab), missing vocab
+        //    byte ('Z'), and tie/overlapping pairs.
+        let json = r#"{
+            "added_tokens": [{"id": 248045, "content": "<|im_start|>"}, {"id": 248046, "content": "<|im_end|>"}],
+            "model": {
+                "vocab": {
+                    "a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6,
+                    "abc": 20, "bc": 21, "de": 22, "def": 23, "aa": 24, "aaaa": 25
+                },
+                "merges": [
+                    "a b",
+                    "b c",
+                    "a b",
+                    "ab c",
+                    "d e",
+                    "de f",
+                    "a a",
+                    "aa aa"
+                ]
+            }
+        }"#;
+        let tok = QwenBpeTokenizer::from_tokenizer_json(json).expect("synthetic tok");
+        let lut = tok
+            .byte_pair_merges
+            .as_deref()
+            .expect("identity byte_sym_ids must build byte_pair_merges");
+
+        // Verify ALL 65,536 byte pairs match `tok.merges` identically!
+        for a in 0u32..256 {
+            for b in 0u32..256 {
+                let key = ((a as u64) << 32) | (b as u64);
+                let got = lut[((a as usize) << 8) | (b as usize)];
+                match tok.merges.get(&key) {
+                    Some(&(r, m)) => assert_eq!(got, (r, m), "pair ({a},{b}) mismatch"),
+                    None => assert_eq!(got.0, u32::MAX, "absent pair ({a},{b}) must be u32::MAX"),
+                }
+            }
+        }
+
+        // Verify Arm A (0), Arm B (1), Arm C (2) exact parity on 1/2/64/65 B, repeats,
+        // intermediate-only, missing vocab, JA/EN/emoji, special strings.
+        let cases = [
+            "a".to_string(),
+            "ab".to_string(),
+            "abc".to_string(),
+            "abcd".to_string(),
+            "def".to_string(),
+            "ZZZZ".to_string(),
+            "a".repeat(64),
+            "a".repeat(65),
+            "abcdef".repeat(10),
+            "日本語🚀 e\u{0301} <|im_start|>abc<|im_end|>".to_string(),
+        ];
+        for s in &cases {
+            let mut a_out = Vec::new();
+            let mut b_out = Vec::new();
+            let mut c_out = Vec::new();
+            tok.encode_piece_scan_with_lut_mode(s.as_bytes(), &mut a_out, 0);
+            tok.encode_piece_scan_with_lut_mode(s.as_bytes(), &mut b_out, 1);
+            tok.encode_piece_scan_with_lut_mode(s.as_bytes(), &mut c_out, 2);
+            assert_eq!(b_out, a_out, "Arm B mismatch on {s:?}");
+            assert_eq!(c_out, a_out, "Arm C mismatch on {s:?}");
+        }
+
+        // Verify fail-closed behavior when `byte_pair_merges` is `None`.
+        let mut no_lut_tok = QwenBpeTokenizer::from_tokenizer_json(json).expect("synthetic tok 2");
+        no_lut_tok.byte_pair_merges = None;
+        for s in &cases {
+            assert_eq!(no_lut_tok.encode_plain(s), tok.encode_plain(s));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires real Qwen4/Qwen3.8 tokenizer.json via Q4_TEST_TOKENIZER_JSON"]
+    fn byte_pair_lut_799_real_vocab_abba() {
+        let tok_path = std::env::var("Q4_TEST_TOKENIZER_JSON").unwrap_or_else(|_| {
+            "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207/tokenizer-compat/tokenizer.json"
+                .to_string()
+        });
+        let raw = std::fs::read_to_string(Path::new(&tok_path)).expect("read real tokenizer.json");
+        let t_load0 = std::time::Instant::now();
+        let tok = QwenBpeTokenizer::from_tokenizer_json(&raw).expect("parse real tokenizer.json");
+        let load_ms = t_load0.elapsed().as_secs_f64() * 1e3;
+
+        let lut = tok
+            .byte_pair_merges
+            .as_deref()
+            .expect("real tokenizer must satisfy byte_sym_ids[b] == b");
+        let mut active_pairs = 0usize;
+        for a in 0u32..256 {
+            for b in 0u32..256 {
+                let key = ((a as u64) << 32) | (b as u64);
+                let got = lut[((a as usize) << 8) | (b as usize)];
+                match tok.merges.get(&key) {
+                    Some(&(r, m)) => {
+                        assert_eq!(got, (r, m), "real pair ({a},{b}) mismatch");
+                        active_pairs += 1;
+                    }
+                    None => assert_eq!(got.0, u32::MAX, "real absent pair ({a},{b})"),
+                }
+            }
+        }
+        eprintln!(
+            "[799-LOAD] load={load_ms:.1}ms, 65536/65536 pairs EXACT ({active_pairs} active, 512 KiB)"
+        );
+
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let real_code = std::fs::read_to_string(manifest.join("src/qwen4_gpu/gdn_qsa.rs"))
+            .expect("read gdn_qsa.rs");
+
+        let mut tool_hist = String::with_capacity(140_000);
+        for i in 0..420usize {
+            let file = match i % 5 {
+                0 => "crates/leansonic-core/src/qwen4_gpu/prefill.rs",
+                1 => "crates/leansonic-core/src/qwen4_gpu/ragged_prefill.rs",
+                2 => "crates/leansonic-core/src/qwen4_gpu/weights.rs",
+                3 => "crates/leansonic-core/src/sticky_slot.rs",
+                _ => "crates/leansonic-cli/src/serve_qwen4.rs",
+            };
+            tool_hist.push_str(&format!(
+                "{{\"role\":\"assistant\",\"tool_calls\":[{{\"id\":\"call_{i:04}\",\"type\":\"function\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"{file}\\\",\\\"start_line\\\":{},\\\"end_line\\\":{}}}\"}}}}]}}\n{{\"role\":\"tool\",\"tool_call_id\":\"call_{i:04}\",\"content\":\"status=ok bytes={} checksum={:08x} latency_us={}\"}}\n",
+                i * 17 + 1,
+                i * 17 + 65,
+                1024 + (i * 37) % 8192,
+                (i as u32).wrapping_mul(0x9E37_79B9),
+                45 + (i * 13) % 900
+            ));
+        }
+
+        let short_48 = "Explain how NVIDIA Blackwell sm_120a shared memory carveout boundaries affect occupancy and L1 cache capacity in 3 concise sentences.";
+
+        let mut rand_idents = String::with_capacity(28_000);
+        for i in 0..2000u32 {
+            let mut x = i.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A;
+            for _ in 0..10 {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                rand_idents.push((b'a' + (x % 26) as u8) as char);
+            }
+            rand_idents.push(' ');
+        }
+
+        // Unused realistic JSON log with unique snake_case/camelCase/hex identifiers (~68 KB)
+        let mut ident_json = String::with_capacity(72_000);
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for i in 0..500usize {
+            let mut sym = String::with_capacity(14);
+            let mut svc = String::with_capacity(10);
+            for _ in 0..12 {
+                let v = (next_u64() % 26) as u8;
+                sym.push((b'a' + v) as char);
+            }
+            for _ in 0..9 {
+                let v = (next_u64() % 26) as u8;
+                svc.push((b'a' + v) as char);
+            }
+            let h1 = next_u64() & 0xFFFF_FFFF;
+            let h2 = next_u64() & 0xFFFF_FFFF;
+            ident_json.push_str(&format!(
+                "{{\"seq\":{i},\"trace\":\"tr_{sym}_{h1:08x}\",\"service\":\"svc_{svc}\",\"span\":\"sp_{sym}x{h2:08x}\",\"err\":\"err_{svc}_{sym}\"}}\n"
+            ));
+        }
+
+        let unseg_cjk = "量子計算機における誤り訂正符号と表面符号の閾値定理および超伝導量子ビット制御回路の低温配線最適化問題について現代物理学と計算機科学の両面から網羅的かつ定量的に検討を進め並列推論基盤の記憶帯域制約下での動的量子化圧縮手法と形式検証技術の統合設計指針を詳細に議論する".repeat(48);
+
+        let corpora: &[(&str, &str, usize)] = &[
+            ("random_idents_24kB", &rand_idents, 40),
+            ("ident_json_68kB", &ident_json, 25),
+            ("real_code_130kB", &real_code, 30),
+            ("tool_history_120kB", &tool_hist, 30),
+            ("unseg_cjk_18kB", &unseg_cjk, 30),
+            ("short_48tok", short_48, 200),
+        ];
+
+        let encode_mode = |text: &str, mode: u8, out: &mut Vec<u32>| {
+            let mut scratch = BpeLongScratch::default();
+            let mut cache = if text.len() >= BPE_PIECE_CACHE_MIN_TEXT_BYTES {
+                Some(BpePieceCache::new(choose_bpe_piece_cache_slots(text.len())))
+            } else {
+                None
+            };
+            for piece in QwenPretokenizeIter::new(text) {
+                let bytes = piece.as_bytes();
+                let cache_slot = if bytes.len() >= BPE_PIECE_CACHE_MIN_PIECE_BYTES
+                    && bytes.len() <= BPE_PIECE_CACHE_MAX_PIECE_BYTES
+                {
+                    if let Some(c) = cache.as_mut() {
+                        if c.disabled {
+                            None
+                        } else {
+                            match c.try_copy_cached(bytes, out) {
+                                None => continue,
+                                Some(idx) => Some(idx),
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let start = out.len();
+                if bytes.is_empty() {
+                    continue;
+                }
+                if bytes.len() == 1 {
+                    let sid = tok.byte_sym_ids[bytes[0] as usize];
+                    if let Some(id) = tok.internal_to_vocab[sid as usize] {
+                        out.push(id);
+                    }
+                } else if tok.long_piece_heap_safe
+                    && bytes.len() >= BPE_LONG_PIECE_THRESHOLD_BYTES
+                    && bytes.len() <= BPE_LONG_PIECE_MAX_BYTES
+                {
+                    tok.encode_piece_neighbor_heap_with_scratch(bytes, out, &mut scratch);
+                } else {
+                    tok.encode_piece_scan_with_lut_mode(bytes, out, mode);
+                }
+                if let (Some(idx), Some(c)) = (cache_slot, cache.as_mut()) {
+                    c.record(idx, bytes, start, out.len());
+                }
+            }
+        };
+
+        for &(name, text, iters) in corpora {
+            let mut ref_a = Vec::new();
+            let mut ref_b = Vec::new();
+            let mut ref_c = Vec::new();
+            encode_mode(text, 0, &mut ref_a);
+            encode_mode(text, 1, &mut ref_b);
+            encode_mode(text, 2, &mut ref_c);
+            assert_eq!(ref_b, ref_a, "Arm B parity mismatch on {name}");
+            assert_eq!(ref_c, ref_a, "Arm C parity mismatch on {name}");
+
+            let bench_one = |mode: u8| -> f64 {
+                let mut v = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    let t0 = std::time::Instant::now();
+                    let mut out = Vec::with_capacity(ref_a.len());
+                    encode_mode(text, mode, &mut out);
+                    std::hint::black_box(&out);
+                    v.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+
+            let run_abba = |cand_mode: u8| -> (f64, f64, f64, usize) {
+                let _ = bench_one(0);
+                let _ = bench_one(cand_mode);
+                let mut ta = Vec::new();
+                let mut tc = Vec::new();
+                let mut wins = 0usize;
+                for r in 0..5 {
+                    let (a, c) = if r % 2 == 0 {
+                        (bench_one(0), bench_one(cand_mode))
+                    } else {
+                        let c = bench_one(cand_mode);
+                        let a = bench_one(0);
+                        (a, c)
+                    };
+                    if c < a {
+                        wins += 1;
+                    }
+                    ta.push(a);
+                    tc.push(c);
+                }
+                ta.sort_by(|a, b| a.total_cmp(b));
+                tc.sort_by(|a, b| a.total_cmp(b));
+                let ma = ta[2];
+                let mc = tc[2];
+                (ma, mc, (mc - ma) / ma * 100.0, wins)
+            };
+
+            let (ma_b, mb, pb, wb) = run_abba(1);
+            let (ma_c, mc, pc, wc) = run_abba(2);
+            eprintln!(
+                "[799-ABBA] {name:18} ({:6} B, {:5} tok): A/B {ma_b:7.1}->{mb:7.1}us ({pb:+6.1}%, {wb}/5) | A/C {ma_c:7.1}->{mc:7.1}us ({pc:+6.1}%, {wc}/5)",
+                text.len(),
+                ref_a.len()
             );
         }
     }

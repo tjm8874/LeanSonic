@@ -835,3 +835,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `crates/leansonic-core/src/qwen_bpe.rs` and `streaming_pretokenize_partition_exact_797` in
   `spec/LeanSonic/Proofs/ServingAndPrompt.lean` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## Direct Single-Byte BPE Pair Lookup Table (`#799`)
+
+- **Public-paper & clean-room references:** Formal BPE merge semantics grounded in *Formalizing BPE
+  Tokenization* (`arXiv:2309.08715`) and *A Formal Perspective on Byte-Pair Encoding* (Findings of
+  ACL 2023), alongside permissive-licensed integer pair lookup comparisons (`Niko1221/Strata#8505`,
+  `jesdga95/basalt#714`, `vllm-project/vllm#51027`, `sgl-project/sglang#45459`). The `512 KiB`
+  `65,536`-entry `byte_pair_merges` direct table (`(a | b) < 256` fast path preserving batch-merge
+  semantics and fail-closed identity validation) in `crates/leansonic-core/src/qwen_bpe.rs` and
+  `byte_pair_lut_lookup_exact_799` in `spec/LeanSonic/Proofs/ServingAndPrompt.lean` were authored
+  completely from scratch for LeanSonic; zero external code was copied.
