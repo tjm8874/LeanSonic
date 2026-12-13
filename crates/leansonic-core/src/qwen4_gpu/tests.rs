@@ -3790,6 +3790,179 @@ fn bench_ragged_prefill_abba_755() {
 }
 
 #[test]
+#[ignore = "requires Blackwell GPU and Qwen4 weights via Q4_TEST_WEIGHTS_DIR"]
+fn bench_park_kv_reuse_812() {
+    #[cfg(unix)]
+    fn get_minflt() -> i64 {
+        #[repr(C)]
+        struct Timeval {
+            tv_sec: i64,
+            tv_usec: i64,
+        }
+        #[repr(C)]
+        struct Rusage {
+            ru_utime: Timeval,
+            ru_stime: Timeval,
+            ru_maxrss: i64,
+            ru_ixrss: i64,
+            ru_idrss: i64,
+            ru_isrss: i64,
+            ru_minflt: i64,
+            ru_majflt: i64,
+            ru_nswap: i64,
+            ru_inblock: i64,
+            ru_oublock: i64,
+            ru_msgsnd: i64,
+            ru_msgrcv: i64,
+            ru_nsignals: i64,
+            ru_nvcsw: i64,
+            ru_nivcsw: i64,
+        }
+        extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        let mut ru = std::mem::MaybeUninit::<Rusage>::zeroed();
+        unsafe {
+            assert_eq!(getrusage(0, ru.as_mut_ptr()), 0);
+            ru.assume_init().ru_minflt
+        }
+    }
+    #[cfg(not(unix))]
+    fn get_minflt() -> i64 {
+        0
+    }
+
+    let model_dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("set Q4_TEST_WEIGHTS_DIR");
+    let ctx_len: usize = std::env::var("Q4_TEST_CTX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(65_536);
+    let mut eng = Qwen4GpuEngine::load_from_dir(&model_dir, ctx_len).expect("load Qwen4GpuEngine");
+    if let Ok(df2_dir) = std::env::var("Q4_TEST_DFLASH2_DIR") {
+        let _ = eng.load_dflash2(Some(std::path::Path::new(&df2_dir)));
+    }
+    let prompt_len: usize = std::env::var("Q4_TEST_PROMPT_LEN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(65_536.min(ctx_len));
+    let base_seq: [u32; 16] = [
+        151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 151645, 198, 151644, 872, 198, 3838,
+        374,
+    ];
+    let toks: Vec<u32> = (0..prompt_len)
+        .map(|k| base_seq[k % base_seq.len()])
+        .collect();
+    // Prefill in 8192-token chunks so pos reaches `prompt_len` cleanly
+    eng.reset_slot(0).unwrap();
+    for chunk in toks.chunks(8192) {
+        let _ = eng.prefill_slot_chunk(0, chunk, false).unwrap();
+    }
+    assert_eq!(eng.slot_pos(0), prompt_len);
+
+    // Reference capture (Arm A: fresh Vec) vs Reused capture (Arm B: recycled Vec) bit-exact check
+    let ref_snap = eng
+        .park_slot_snapshot_with_buf(0, crate::sticky_slot::GdnRestQuantMode::ExactFp32, None)
+        .expect("ref capture");
+    let reused_snap = eng
+        .park_slot_snapshot_with_buf(
+            0,
+            crate::sticky_slot::GdnRestQuantMode::ExactFp32,
+            Some(ref_snap.kv_bytes.clone()),
+        )
+        .expect("reused capture");
+    assert_eq!(
+        reused_snap.kv_bytes, ref_snap.kv_bytes,
+        "kv_bytes bit mismatch between fresh and reused capture"
+    );
+    assert_eq!(
+        reused_snap.recurrent_bytes, ref_snap.recurrent_bytes,
+        "recurrent_bytes bit mismatch"
+    );
+    let kv_len = ref_snap.kv_bytes.len();
+    drop(reused_snap);
+
+    // N=5 interleaved ABBA, 10 captures per arm per round (50 captures/arm)
+    // Test BOTH fixed-size reuse AND +128-tok growth reuse!
+    let mut spare = Some(ref_snap.kv_bytes);
+    let mut run_arm = |reuse: bool, n_caps: usize| -> (f64, i64) {
+        let mut times = Vec::with_capacity(n_caps);
+        let mut flts = Vec::with_capacity(n_caps);
+        for _ in 0..n_caps {
+            let f0 = get_minflt();
+            let t0 = std::time::Instant::now();
+            let buf = if reuse { spare.take() } else { None };
+            let snap = eng
+                .park_slot_snapshot_with_buf(
+                    0,
+                    crate::sticky_slot::GdnRestQuantMode::ExactFp32,
+                    buf,
+                )
+                .expect("capture");
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let df = get_minflt() - f0;
+            assert_eq!(snap.kv_bytes.len(), kv_len);
+            if reuse {
+                spare = Some(snap.kv_bytes);
+            }
+            times.push(ms);
+            flts.push(df);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        flts.sort();
+        (times[times.len() / 2], flts[flts.len() / 2])
+    };
+
+    // Warmup
+    let _ = run_arm(false, 2);
+    let _ = run_arm(true, 2);
+
+    let mut ta = Vec::new();
+    let mut tb = Vec::new();
+    let mut fa = Vec::new();
+    let mut fb = Vec::new();
+    let mut wins = 0usize;
+    for r in 0..5 {
+        let ((ma, mfa), (mb, mfb)) = if r % 2 == 0 {
+            let a = run_arm(false, 10);
+            let b = run_arm(true, 10);
+            (a, b)
+        } else {
+            let b = run_arm(true, 10);
+            let a = run_arm(false, 10);
+            (a, b)
+        };
+        if mb < ma {
+            wins += 1;
+        }
+        ta.push(ma);
+        tb.push(mb);
+        fa.push(mfa);
+        fb.push(mfb);
+        println!(
+            "[812 R{}] A={ma:.2}ms ({mfa} flts) | B={mb:.2}ms ({mfb} flts)",
+            r + 1
+        );
+    }
+    ta.sort_by(|a, b| a.total_cmp(b));
+    tb.sort_by(|a, b| a.total_cmp(b));
+    fa.sort();
+    fb.sort();
+    let med_a = ta[2];
+    let med_b = tb[2];
+    let flt_a = fa[2];
+    let flt_b = fb[2];
+    let t_pct = (med_b - med_a) / med_a * 100.0;
+    let f_pct = if flt_a > 0 {
+        (flt_b as f64 - flt_a as f64) / flt_a as f64 * 100.0
+    } else {
+        0.0
+    };
+    println!(
+        "[812-ABBA pos={prompt_len} kv={kv_len}B] capture A={med_a:.2}ms -> B={med_b:.2}ms ({t_pct:+.2}%, wins={wins}/5) | minflt A={flt_a} -> B={flt_b} ({f_pct:+.2}%)"
+    );
+}
+
+#[test]
 #[ignore = "requires Blackwell GPU and Qwen4 weights"]
 fn q4_device_arena_vram_and_0ulp_parity_772() {
     let dir = std::env::var("Q4_TEST_MODEL_DIR").expect("set Q4_TEST_MODEL_DIR");

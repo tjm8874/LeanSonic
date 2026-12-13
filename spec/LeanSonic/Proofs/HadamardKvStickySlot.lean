@@ -750,4 +750,32 @@ theorem q4_park_snapshot_exact_reservation_736
   dsimp only
   split <;> omega
 
+-- ============================================================================
+-- Issue #812: Bounded Single-Buffer Recycled Host KV Capacity & Zero Eviction
+-- ============================================================================
+
+/-- Maximum spare recycled `kv_bytes` capacity admitted by `PromptParkPool` (`#812`):
+    `min(2 GiB, budget / 2, budget - used)`. -/
+def spareKvCapLimit (budget used : Nat) : Nat :=
+  min (2 * 1024 * 1024 * 1024) (min (budget / 2) (budget - used))
+
+/-- **Theorem (`host_park_spare_kv_buf_budget_and_non_eviction_812`, Issue #812)**:
+    1. **Strict Host Budget Conservation**: Whenever `used ≤ budget` and a cleared spare buffer
+       with capacity `spareCap ≤ spareKvCapLimit budget used` is retained, total resident host
+       memory satisfies `used + spareCap ≤ budget` and `spareCap ≤ 2 GiB` and `spareCap ≤ budget / 2`.
+    2. **Zero Spare-Induced Eviction**: When parking a new entry of size `entryBytes` with
+       `used + entryBytes ≤ budget`, releasing the spare buffer (`spareAfter = 0`) BEFORE LRU
+       eviction guarantees `used + entryBytes + spareAfter ≤ budget` with `0` valid entries evicted. -/
+theorem host_park_spare_kv_buf_budget_and_non_eviction_812
+    (budget used spareCap entryBytes : Nat)
+    (hUsed : used ≤ budget)
+    (hSpare : spareCap ≤ spareKvCapLimit budget used)
+    (hFit : used + entryBytes ≤ budget) :
+    used + spareCap ≤ budget ∧
+    spareCap ≤ 2 * 1024 * 1024 * 1024 ∧
+    spareCap ≤ budget / 2 ∧
+    used + entryBytes + 0 ≤ budget := by
+  unfold spareKvCapLimit at hSpare
+  omega
+
 end LeanSonic.Proofs

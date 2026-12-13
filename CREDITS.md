@@ -846,3 +846,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   semantics and fail-closed identity validation) in `crates/leansonic-core/src/qwen_bpe.rs` and
   `byte_pair_lut_lookup_exact_799` in `spec/LeanSonic/Proofs/ServingAndPrompt.lean` were authored
   completely from scratch for LeanSonic; zero external code was copied.
+
+## Recycled Host KV Buffer Reuse for Alternating Long-Context Sessions (`#812`)
+
+- **Public-paper & clean-room references:** Informed conceptually by host-memory pool recycling and
+  release-before-evict policies in permissive OSS projects (`Niko1221/Strata#6465`,
+  `jesdga95/basalt#2165`, `vLLM` CPU offload, `SGLang` HostKVCache) and public systems papers
+  (*LMCache* `arXiv:2510.09665`, *PagedAttention* `arXiv:2309.06180`). Bounded single-buffer
+  `spare_kv_buf` (`<= min(2 GiB, budget/2, free)`, release-before-evict, `resident_bytes` capacity
+  accounting) in `crates/leansonic-core/src/sticky_slot.rs`, `prepare_reusable_kv_buf` /
+  `park_slot_snapshot_with_buf` in `crates/leansonic-core/src/qwen4_gpu/multiseq.rs`, post-H2D
+  recycling in `crates/leansonic-cli/src/serve_qwen4.rs`, and
+  `host_park_spare_kv_buf_budget_and_non_eviction_812` in
+  `spec/LeanSonic/Proofs/HadamardKvStickySlot.lean` were authored completely from scratch for
+  LeanSonic; zero external code was copied.
