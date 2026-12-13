@@ -3170,14 +3170,7 @@ impl Qwen4GpuEngine {
                     }
                 }
                 let last_x_ptr = pf_x + (((b - 1) * Q4_D * 4) as u64);
-                self.gemv_dense(
-                    &self.lm_head,
-                    last_x_ptr,
-                    self.d_logits.ptr,
-                    Q4_VOCAB as i32,
-                    Q4_D as i32,
-                    0,
-                )?;
+                self.lm_head_launch(last_x_ptr, self.d_logits.ptr, 1)?;
                 self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
                 self.logits_dirty.set(false);
                 self.logits_dirty_forbid.set(false);

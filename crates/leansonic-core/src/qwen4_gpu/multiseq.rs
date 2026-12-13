@@ -1207,7 +1207,7 @@ impl Qwen4GpuEngine {
                         let mut so = ms_scr.d_split_out.ptr;
                         let mut sml = ms_scr.d_split_ml.ptr;
                         let mut sm = d_metas_base;
-                        let mut ki8 = self.kv_mode;
+                        let mut ki8 = self.qsa_kv_flags();
                         let mut a2: [*mut c_void; 10] = [
                             (&mut qo as *mut CUdeviceptr).cast(),
                             (&mut kc_ptrs as *mut CUdeviceptr).cast(),
@@ -1232,13 +1232,15 @@ impl Qwen4GpuEngine {
                         let mut out = pf_attn_out;
                         let mut oq = if fuse_qsa_i8 { pf_flist_xq } else { 0 };
                         let mut osc = if fuse_qsa_i8 { pf_flist_xsc } else { 0 };
-                        let mut a3: [*mut c_void; 6] = [
+                        let mut r_flags = self.qsa_reduce_flags(32);
+                        let mut a3: [*mut c_void; 7] = [
                             (&mut so as *mut CUdeviceptr).cast(),
                             (&mut sml as *mut CUdeviceptr).cast(),
                             (&mut qg as *mut CUdeviceptr).cast(),
                             (&mut out as *mut CUdeviceptr).cast(),
                             (&mut oq as *mut CUdeviceptr).cast(),
                             (&mut osc as *mut CUdeviceptr).cast(),
+                            (&mut r_flags as *mut i32).cast(),
                         ];
                         self.launch_pdl(self.fns.qsa_attn_reduce, 16, c as u32, 256, &mut a3)?;
                     }
@@ -1965,7 +1967,7 @@ impl Qwen4GpuEngine {
         // 3. Final HC + Certified `NVFP4` Proxy / Weight-sharing LM Head + Batched Argmax + DFlash2 per-slot tap commit!
         run_hc_c4(&self.final_hc, true)?;
         let mut used_cert_c = false;
-        if !self.allow_bitset_active {
+        if !self.allow_bitset_active && !self.certified_rounding {
             if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
                 let forbid_id = if self.forbid_thinking {
                     crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
@@ -1988,15 +1990,7 @@ impl Qwen4GpuEngine {
             }
         }
         if !used_cert_c {
-            self.gemv_dense_b8(
-                &self.lm_head,
-                pf_x,
-                logits_c4,
-                Q4_VOCAB as i32,
-                Q4_D as i32,
-                c_i32,
-                0,
-            )?;
+            self.lm_head_launch(pf_x, logits_c4, c_i32)?;
             self.mask_think_open_if_forbidden(logits_c4, c)?;
             let mut lg = logits_c4;
             let mut out = argmax_c4;

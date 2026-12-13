@@ -615,6 +615,7 @@ impl Qwen4GpuEngine {
                 }
                 let mut so = self.d_qsa_split_out.ptr;
                 let mut sml = self.d_qsa_split_ml.ptr;
+                let mut ki8_attn = self.qsa_kv_flags();
                 let mut a2: [*mut c_void; 10] = [
                     (&mut qo as *mut CUdeviceptr).cast(),
                     (&mut kc as *mut CUdeviceptr).cast(),
@@ -624,7 +625,7 @@ impl Qwen4GpuEngine {
                     (&mut so as *mut CUdeviceptr).cast(),
                     (&mut sml as *mut CUdeviceptr).cast(),
                     (&mut sm as *mut CUdeviceptr).cast(),
-                    (&mut ki8 as *mut i32).cast(),
+                    (&mut ki8_attn as *mut i32).cast(),
                     (&mut sel_ptr as *mut CUdeviceptr).cast(),
                 ];
                 self.launch(self.fns.qsa_attn_decode, 2, 32, 256, &mut a2)?;
@@ -640,13 +641,15 @@ impl Qwen4GpuEngine {
                 let mut out = self.d_attn_out.ptr;
                 let mut oq = if fuse_o_i8 { self.d_flist_xq.ptr } else { 0 };
                 let mut osc = if fuse_o_i8 { self.d_flist_xsc.ptr } else { 0 };
-                let mut a3: [*mut c_void; 6] = [
+                let mut r_flags = self.qsa_reduce_flags(32);
+                let mut a3: [*mut c_void; 7] = [
                     (&mut so as *mut CUdeviceptr).cast(),
                     (&mut sml as *mut CUdeviceptr).cast(),
                     (&mut qg as *mut CUdeviceptr).cast(),
                     (&mut out as *mut CUdeviceptr).cast(),
                     (&mut oq as *mut CUdeviceptr).cast(),
                     (&mut osc as *mut CUdeviceptr).cast(),
+                    (&mut r_flags as *mut i32).cast(),
                 ];
                 self.launch(self.fns.qsa_attn_reduce, 16, 1, 256, &mut a3)?;
                 if let DenseWeight::BlockQuant(bq_o) = o_proj {
@@ -1689,6 +1692,7 @@ impl Qwen4GpuEngine {
                     let mut kn = k_norm.ptr;
                     let mut ifr = self.inv_freq32.ptr;
                     let mut ki8 = self.kv_mode;
+                    let mut ki8_attn = self.qsa_kv_flags();
                     let mut zc = self.zero_centered;
                     for (s, sm) in rw.plan.slot_meta.iter().enumerate() {
                         let row0 = sm.row0 as usize;
@@ -1835,7 +1839,7 @@ impl Qwen4GpuEngine {
                                 (&mut aob as *mut CUdeviceptr).cast(),
                                 (&mut s_pos as *mut i32).cast(),
                                 (&mut sb_i32 as *mut i32).cast(),
-                                (&mut ki8 as *mut i32).cast(),
+                                (&mut ki8_attn as *mut i32).cast(),
                                 (&mut sel_slot_ptr as *mut CUdeviceptr).cast(),
                             ];
                             if self.kv_mode == 2 {
@@ -1900,7 +1904,7 @@ impl Qwen4GpuEngine {
                                     (&mut qf as *mut i32).cast(),
                                     (&mut s_pos as *mut i32).cast(),
                                     (&mut sb_i32 as *mut i32).cast(),
-                                    (&mut ki8 as *mut i32).cast(),
+                                    (&mut ki8_attn as *mut i32).cast(),
                                     (&mut sel_slot_ptr as *mut CUdeviceptr).cast(),
                                 ];
                                 if use_fp4_tc {
@@ -1942,7 +1946,7 @@ impl Qwen4GpuEngine {
                                         (&mut qf as *mut i32).cast(),
                                         (&mut s_pos as *mut i32).cast(),
                                         (&mut bb_d as *mut i32).cast(),
-                                        (&mut ki8 as *mut i32).cast(),
+                                        (&mut ki8_attn as *mut i32).cast(),
                                         (&mut sel_null as *mut CUdeviceptr).cast(),
                                     ];
                                     if use_fp4_tc {
@@ -1999,7 +2003,7 @@ impl Qwen4GpuEngine {
                                         (&mut qf as *mut i32).cast(),
                                         (&mut sp_s as *mut i32).cast(),
                                         (&mut bb_s as *mut i32).cast(),
-                                        (&mut ki8 as *mut i32).cast(),
+                                        (&mut ki8_attn as *mut i32).cast(),
                                         (&mut sel_s as *mut CUdeviceptr).cast(),
                                     ];
                                     self.launch_pdl(
@@ -2031,7 +2035,7 @@ impl Qwen4GpuEngine {
                                 (&mut aob_null as *mut CUdeviceptr).cast(),
                                 (&mut s_pos as *mut i32).cast(),
                                 (&mut sb_i32 as *mut i32).cast(),
-                                (&mut ki8 as *mut i32).cast(),
+                                (&mut ki8_attn as *mut i32).cast(),
                                 (&mut sel_slot_ptr as *mut CUdeviceptr).cast(),
                             ];
                             if self.kv_mode == 2 {
@@ -2206,6 +2210,7 @@ impl Qwen4GpuEngine {
                 let mut sp = start_pos;
                 let mut bb = b_i32;
                 let mut ki8 = self.kv_mode;
+                let mut ki8_attn = self.qsa_kv_flags();
                 let mut zc = self.zero_centered;
                 let mut args: [*mut c_void; 15] = [
                     (&mut qp as *mut CUdeviceptr).cast(),
@@ -2362,7 +2367,7 @@ impl Qwen4GpuEngine {
                             (&mut aob as *mut CUdeviceptr).cast(),
                             (&mut sp as *mut i32).cast(),
                             (&mut bb as *mut i32).cast(),
-                            (&mut ki8 as *mut i32).cast(),
+                            (&mut ki8_attn as *mut i32).cast(),
                             (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                         ];
                         if self.kv_mode == 2 {
@@ -2484,7 +2489,7 @@ impl Qwen4GpuEngine {
                                     (&mut qf as *mut i32).cast(),
                                     (&mut sp as *mut i32).cast(),
                                     (&mut bb as *mut i32).cast(),
-                                    (&mut ki8 as *mut i32).cast(),
+                                    (&mut ki8_attn as *mut i32).cast(),
                                     (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                                 ];
                                 if use_fp4_tc {
@@ -2525,7 +2530,7 @@ impl Qwen4GpuEngine {
                                         (&mut qf as *mut i32).cast(),
                                         (&mut sp as *mut i32).cast(),
                                         (&mut bb_d as *mut i32).cast(),
-                                        (&mut ki8 as *mut i32).cast(),
+                                        (&mut ki8_attn as *mut i32).cast(),
                                         (&mut sel_null as *mut CUdeviceptr).cast(),
                                     ];
                                     if use_fp4_tc {
@@ -2582,7 +2587,7 @@ impl Qwen4GpuEngine {
                                         (&mut qf as *mut i32).cast(),
                                         (&mut sp_s as *mut i32).cast(),
                                         (&mut bb_s as *mut i32).cast(),
-                                        (&mut ki8 as *mut i32).cast(),
+                                        (&mut ki8_attn as *mut i32).cast(),
                                         (&mut sel_s as *mut CUdeviceptr).cast(),
                                     ];
                                     self.launch_pdl(
@@ -2683,7 +2688,7 @@ impl Qwen4GpuEngine {
                             (&mut aob_null as *mut CUdeviceptr).cast(),
                             (&mut sp as *mut i32).cast(),
                             (&mut bb as *mut i32).cast(),
-                            (&mut ki8 as *mut i32).cast(),
+                            (&mut ki8_attn as *mut i32).cast(),
                             (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                         ];
                         if self.kv_mode == 2 {

@@ -677,7 +677,7 @@ impl Qwen4GpuEngine {
             }
             return self.enqueue_sample_rows(self.d_x.ptr, self.d_logits.ptr, 0, 1, false);
         }
-        if !self.allow_bitset_active {
+        if !self.allow_bitset_active && !self.certified_rounding {
             if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
                 unsafe {
                     check_cu(
@@ -706,14 +706,7 @@ impl Qwen4GpuEngine {
                 );
             }
         }
-        self.gemv_dense(
-            &self.lm_head,
-            self.d_x.ptr,
-            self.d_logits.ptr,
-            Q4_VOCAB as i32,
-            Q4_D as i32,
-            0,
-        )?;
+        self.lm_head_launch(self.d_x.ptr, self.d_logits.ptr, 1)?;
         self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
         {
             let mut lg = self.d_logits.ptr;
@@ -856,6 +849,7 @@ impl Qwen4GpuEngine {
         }
 
         let used_cert_head = !self.allow_bitset_active
+            && !self.certified_rounding
             && (self.sampling_temp > 0.0
                 || (self.cert_head.is_some() && matches!(self.lm_head, DenseWeight::Bf16(_))));
         self.logits_dirty.set(used_cert_head);

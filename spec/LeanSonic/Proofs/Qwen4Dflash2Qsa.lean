@@ -1372,4 +1372,118 @@ theorem ragged_prefill_slot_state_equiv_755
     32 * 64 = 2048 := by
   omega
 
+-- ============================================================================
+-- Phase 26 (Issue #758): Certunda — Integer Base-2 Online Softmax Max (Track 1)
+-- & Opt-In Two-Pass Certified Rounding on `lm_head` (Track 2)
+-- ============================================================================
+
+/-- Hardware-measured (`nvcc -Xptxas=-v` / `audit_sass.py` on `sm_120a` & `sm_121a`) Issue `#758`
+    zero-spill (`STACK: 0`, `LOCAL: 0`, `STL/LDL: 0`, `odd_UR_LDGSTS: 0`) Track 2 certified
+    `lm_head` kernels (`BF16` and `Q8`). -/
+def q4V2250Certunda758Kernels : List KernelResourceSpec := [
+  launch "q4_lm_head_certified_bf16" 256 48 0 4 120,
+  launch "q4_lm_head_certified_q8"   256 51 0 4 120]
+
+/-- **Theorem (`q4_v2250_certunda_sm120_resources_758`, Issue #758)**:
+    Both Track 2 certified `lm_head` kernels satisfy `checkSm120Kernel` with zero spills. -/
+theorem q4_v2250_certunda_sm120_resources_758 :
+    q4V2250Certunda758Kernels.all checkSm120Kernel = true := by
+  decide
+
+/-- Model of exact IEEE-754 binary32 normal power-of-2 rescaling `(exp, mant) * 2^(-k)`.
+    When `k < exp` (result stays in normal binary32 range `exp - k ≥ 1`), the exponent
+    decrements by `k` and the 23-bit mantissa is bit-identically preserved (`0` rounding). -/
+def pow2RescaleNormalB32 (exp mant k : Nat) : Nat × Nat :=
+  if k < exp then (exp - k, mant) else (0, 0)
+
+/-- **Theorem (`certunda_int_base2_pow2_rescale_exact_758`, Issue #758 Track 1)**:
+    For any normal IEEE-754 binary32 number `(exp, mant)` (`1 ≤ exp ≤ 254`, `mant < 2^23`)
+    and non-negative integer base-2 exponent shifts `k1, k2` keeping the result normal
+    (`k1 + k2 < exp`):
+    1. Exact mantissa preservation (`0` mantissa bits modified, `0` rounding error).
+    2. Exact exponent shift (`exp' + k1 = exp`).
+    3. Exact composability across chunk/split boundaries: rescaling by `2^(-k1)` then
+       `2^(-k2)` yields the bit-exact same `(exp, mant)` as a single rescale by `2^(-(k1+k2))`. -/
+theorem certunda_int_base2_pow2_rescale_exact_758
+    (exp mant k1 k2 : Nat)
+    (_hExpLo : 1 ≤ exp) (_hExpHi : exp ≤ 254) (_hMant : mant < 2 ^ 23)
+    (hNorm : k1 + k2 < exp) :
+    let r1 := pow2RescaleNormalB32 exp mant k1
+    let r12 := pow2RescaleNormalB32 r1.1 r1.2 k2
+    let rTot := pow2RescaleNormalB32 exp mant (k1 + k2)
+    r1.2 = mant ∧
+    r1.1 + k1 = exp ∧
+    r12 = rTot := by
+  dsimp only [pow2RescaleNormalB32]
+  have h1 : k1 < exp := by omega
+  have h2 : k2 < exp - k1 := by omega
+  simp only [h1, h2, hNorm, ite_true]
+  exact ⟨trivial, by omega, Prod.ext (by omega) rfl⟩
+
+/-- Universal round-to-nearest-ties-to-even on a uniform integer grid of step `2 * h` (`h > 0`),
+    modeling fixed-exponent BF16 RNE rounding (exact midpoint `q * 2h + h` rounds to even `q`). -/
+def rneGrid (h : Nat) (x : Int) : Int :=
+  let step : Int := 2 * (h : Int)
+  let q := x / step
+  let r := x % step
+  if r < (h : Int) then q
+  else if r > (h : Int) then q + 1
+  else if q % 2 == 0 then q else q + 1
+
+/-- **Theorem (`certunda_certified_rounding_interval_sound_758`, Issue #758 Track 2)**:
+    Universal soundness of Certunda Track 2's Pass 1 outward-rounded interval certificate:
+    For ANY monotone rounding function `round : Int → Int`, ANY exact real-grid dot product
+    `y_exact : Int`, and ANY sound outward-rounded bounds `lo ≤ y_exact ≤ hi`,
+    if `round lo = round hi`, then `round y_exact = round lo` (zero false certifications). -/
+theorem certunda_certified_rounding_interval_sound_758
+    (round : Int → Int)
+    (hMono : ∀ a b : Int, a ≤ b → round a ≤ round b)
+    (lo y_exact hi : Int)
+    (hLo : lo ≤ y_exact) (hHi : y_exact ≤ hi)
+    (hEq : round lo = round hi) :
+    round y_exact = round lo := by
+  have h1 : round lo ≤ round y_exact := hMono lo y_exact hLo
+  have h2 : round y_exact ≤ round hi := hMono y_exact hi hHi
+  omega
+
+/-- **Theorem (`certunda_rne_grid_monotone_758`, Issue #758 Track 2)**:
+    Concrete round-to-nearest-ties-to-even (`rneGrid h`) is monotone for every positive
+    half-ULP `h > 0`, instantiating `certunda_certified_rounding_interval_sound_758` for BF16. -/
+theorem certunda_rne_grid_monotone_758
+    (h : Nat) (hh : 0 < h) (a b : Int) (hab : a ≤ b) :
+    rneGrid h a ≤ rneGrid h b := by
+  unfold rneGrid
+  dsimp only
+  have hs : (0 : Int) < 2 * (h : Int) := by omega
+  have hsne : (2 * (h : Int)) ≠ 0 := by omega
+  have hqa : (2 * (h : Int)) * (a / (2 * (h : Int))) + a % (2 * (h : Int)) = a :=
+    Int.mul_ediv_add_emod a (2 * (h : Int))
+  have hqb : (2 * (h : Int)) * (b / (2 * (h : Int))) + b % (2 * (h : Int)) = b :=
+    Int.mul_ediv_add_emod b (2 * (h : Int))
+  have hra_lo : 0 ≤ a % (2 * (h : Int)) := Int.emod_nonneg a hsne
+  have hra_hi : a % (2 * (h : Int)) < 2 * (h : Int) := Int.emod_lt_of_pos a hs
+  have hrb_lo : 0 ≤ b % (2 * (h : Int)) := Int.emod_nonneg b hsne
+  have hrb_hi : b % (2 * (h : Int)) < 2 * (h : Int) := Int.emod_lt_of_pos b hs
+  have hqle : a / (2 * (h : Int)) ≤ b / (2 * (h : Int)) := Int.ediv_le_ediv hs hab
+  by_cases heq : a / (2 * (h : Int)) = b / (2 * (h : Int))
+  · have hrem : a % (2 * (h : Int)) ≤ b % (2 * (h : Int)) := by
+      have : (2 * (h : Int)) * (a / (2 * (h : Int))) = (2 * (h : Int)) * (b / (2 * (h : Int))) :=
+        congrArg ((2 * (h : Int)) * ·) heq
+      omega
+    rw [heq]
+    split <;> (try split) <;> (try split) <;> (try split) <;> omega
+  · have hqlt : a / (2 * (h : Int)) + 1 ≤ b / (2 * (h : Int)) := by omega
+    split <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+/-- **Theorem (`certunda_fp32_sum_order_counterexample_758`, Issue #758 Track 1 Caveat)**:
+    Explicit formal witness of floating-point summation non-associativity even with exact
+    power-of-2 rescaling: at binary32 ULP `2` (around `2^24 = 16,777,216`, half-ULP `h = 1`),
+    `rneGrid 1 (2^24 + 1) * 2 - 2^24 = 0`, whereas `2^24 + (1 - 2^24) = 1 ≠ 0`. -/
+theorem certunda_fp32_sum_order_counterexample_758 :
+    let big : Int := 16777216
+    let lhs := rneGrid 1 (big + 1) * 2 - big
+    let rhs := big + (1 - big)
+    lhs = 0 ∧ rhs = 1 ∧ lhs ≠ rhs := by
+  decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

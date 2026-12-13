@@ -27,6 +27,7 @@ use crate::safetensors::ShardedSafeTensors;
 
 mod bevy_scheduler;
 pub(crate) mod cert_head;
+pub mod cert_rounding;
 mod decode;
 pub mod dense_quant;
 mod gdn_qsa;
@@ -38,6 +39,7 @@ mod ragged_prefill;
 pub(crate) use ragged_prefill::*;
 mod weaver_tree;
 pub use bevy_scheduler::BevyStats;
+pub use cert_rounding::{Q4CertRoundingStats, Q4_KV_FLAG_INT_BASE2_MAX};
 pub use weaver_tree::WeaverTreePlan;
 mod prefill;
 mod spilled;
@@ -134,6 +136,8 @@ struct Q4Kernels {
     qsa_attn_decode: CUfunction,
     qsa_attn_verify_dense_2q: CUfunction,
     qsa_attn_reduce: CUfunction,
+    lm_head_certified_bf16: CUfunction,
+    lm_head_certified_q8: CUfunction,
     moe_router_top8: CUfunction,
     moe_bf16_up_swiglu: CUfunction,
     moe_bf16_down_reduce: CUfunction,
@@ -369,6 +373,8 @@ impl Q4Kernels {
             qsa_attn_decode: load("q4_qsa_attn_decode")?,
             qsa_attn_verify_dense_2q: load("q4_qsa_attn_verify_dense_2q")?,
             qsa_attn_reduce: load("q4_qsa_attn_reduce")?,
+            lm_head_certified_bf16: load("q4_lm_head_certified_bf16")?,
+            lm_head_certified_q8: load("q4_lm_head_certified_q8")?,
             moe_router_top8: load("q4_moe_router_top8")?,
             moe_bf16_up_swiglu: load("q4_moe_bf16_up_swiglu")?,
             moe_bf16_down_reduce: load("q4_moe_bf16_down_reduce")?,
@@ -1373,6 +1379,9 @@ pub struct Qwen4GpuEngine {
     logits_dirty: core::cell::Cell<bool>,
     logits_dirty_forbid: core::cell::Cell<bool>,
     cert_head: Option<cert_head::Q4CertHeadGpu>,
+    qsa_int_base2_max: bool,
+    certified_rounding: bool,
+    d_cert_round_stats: DeviceBuf,
     d_argmax: DeviceBuf,        // I32 [1]
     d_step_meta: DeviceBuf,     // I32 [2]: [tok_id, pos] for CUDA Graph decode
     h_ple_emb: PinnedHostBuf,   // Pinned host staging for PLE embedding [2048] f32
@@ -1952,7 +1961,9 @@ impl Qwen4GpuEngine {
         };
         let (scan_lg_ptr, w_bf16_ptr, exact_lg_ptr) = if logits_ready {
             (logits_buf_ptr, 0u64, logits_buf_ptr)
-        } else if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+        } else if let (false, Some(ch), DenseWeight::Bf16(w_buf)) =
+            (self.certified_rounding, &self.cert_head, &self.lm_head)
+        {
             ch.enqueue_proxy_logits(
                 &self.ctx,
                 self.ctx.compute_stream,
@@ -1963,15 +1974,7 @@ impl Qwen4GpuEngine {
             )?;
             (ch.d_hat_d_ptr(), w_buf.ptr, 0u64)
         } else {
-            self.gemv_dense_b8(
-                &self.lm_head,
-                x_ptr,
-                logits_buf_ptr,
-                Q4_VOCAB as i32,
-                Q4_D as i32,
-                b as i32,
-                0,
-            )?;
+            self.lm_head_launch(x_ptr, logits_buf_ptr, b as i32)?;
             (logits_buf_ptr, 0u64, logits_buf_ptr)
         };
         let mut lg = scan_lg_ptr;
@@ -3499,14 +3502,7 @@ impl Qwen4GpuEngine {
     /// bypassed dense `lm_head` evaluation during intermediate greedy decode/verify steps (`#506`).
     pub fn read_logits(&self) -> Result<Vec<f32>, String> {
         if self.logits_dirty.get() {
-            self.gemv_dense(
-                &self.lm_head,
-                self.d_last_logits_x.ptr,
-                self.d_logits.ptr,
-                Q4_VOCAB as i32,
-                Q4_D as i32,
-                0,
-            )?;
+            self.lm_head_launch(self.d_last_logits_x.ptr, self.d_logits.ptr, 1)?;
             if self.logits_dirty_forbid.get() {
                 let neg_inf_src = unsafe { self.h_step_meta.host_ptr.add(8).cast() };
                 let dst = self.d_logits.ptr

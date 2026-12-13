@@ -765,3 +765,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `leansonic canary`.
   CUDA kernels are not modelled in Lean beyond their `KernelResourceSpec` resource
   bounds.
+
+## Certunda — Integer Base-2 Online Softmax & Certified Rounding (`#758`)
+
+- **Inspiration (public paper, clean-room).** Track 1 (integer base-2 running maximum
+  `ceil(score * log2(e))` with exact power-of-2 bit-shift rescaling) and Track 2
+  (two-pass Higham error-bound interval check + 106-bit FP64 TwoSum double-double
+  recomputation for exact single-rounded BF16 logits) are clean-room adaptations of
+  *Certunda* (`arXiv:2612.12468`, 2026). All CUDA PTX/FP64 kernels, Rust runtime
+  controls (`--qsa-int-max`, `--certified-rounding`), and Lean 4 soundness/counterexample
+  theorems were authored from scratch for NVIDIA Blackwell (`sm_120a` / `sm_121a`).

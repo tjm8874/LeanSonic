@@ -3668,7 +3668,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
     int B,
     int kv_int8,
     const int32_t* __restrict__ sel_blocks_batch) {
-    (void)kv_int8;
+    const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
     q4_pdl_wait();
     const int hkv = static_cast<int>(blockIdx.x);
     // Issue #757 Lever 13b: Reverse causal CTA order (`heavy 512-block CTAs first`) eliminates
@@ -3997,10 +3997,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
             const float ks_c1 = f16_to_f32(static_cast<uint16_t>(s_ks_u32[st][c0 + 1] >> sc_shift));
             const uint32_t m_c0 = s_kv_msk[st][c0 + 0];
             const uint32_t m_c1 = s_kv_msk[st][c0 + 1];
-            sp[0] = ((m_c0 & 1u) != 0u) ? (static_cast<float>(isp[0]) * (q_sc0 * ks_c0)) : -1e30f;
-            sp[1] = ((m_c1 & 1u) != 0u) ? (static_cast<float>(isp[1]) * (q_sc0 * ks_c1)) : -1e30f;
-            sp[2] = ((m_c0 & 2u) != 0u) ? (static_cast<float>(isp[2]) * (q_sc1 * ks_c0)) : -1e30f;
-            sp[3] = ((m_c1 & 2u) != 0u) ? (static_cast<float>(isp[3]) * (q_sc1 * ks_c1)) : -1e30f;
+            const float s_mul = int_base2_max ? kQ4Log2E : 1.0f;
+            sp[0] = ((m_c0 & 1u) != 0u) ? (static_cast<float>(isp[0]) * (q_sc0 * ks_c0 * s_mul)) : -1e30f;
+            sp[1] = ((m_c1 & 1u) != 0u) ? (static_cast<float>(isp[1]) * (q_sc0 * ks_c1 * s_mul)) : -1e30f;
+            sp[2] = ((m_c0 & 2u) != 0u) ? (static_cast<float>(isp[2]) * (q_sc1 * ks_c0 * s_mul)) : -1e30f;
+            sp[3] = ((m_c1 & 2u) != 0u) ? (static_cast<float>(isp[3]) * (q_sc1 * ks_c1 * s_mul)) : -1e30f;
 
             float rm0 = fmaxf(sp[0], sp[1]);
             float rm1 = fmaxf(sp[2], sp[3]);
@@ -4024,11 +4025,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                                     fmaxf(s_wmax[2][gid], s_wmax[3][gid]));
             const float tm1 = fmaxf(fmaxf(s_wmax[0][gid + 8], s_wmax[1][gid + 8]),
                                     fmaxf(s_wmax[2][gid + 8], s_wmax[3][gid + 8]));
-            const float mn0 = fmaxf(m0, tm0);
-            const float mn1 = fmaxf(m1, tm1);
+            const float mn0 = int_base2_max ? fmaxf(m0, q4_int_base2_ceil(tm0)) : fmaxf(m0, tm0);
+            const float mn1 = int_base2_max ? fmaxf(m1, q4_int_base2_ceil(tm1)) : fmaxf(m1, tm1);
             float eo0 = 1.0f, eo1 = 1.0f;
             if (mn0 > m0) {
-                eo0 = (m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0);
+                eo0 = int_base2_max ? q4_int_base2_rescale(m0, mn0) : ((m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0));
                 #pragma unroll
                 for (int id = 0; id < 8; ++id) {
                     o_acc[id][0] *= eo0;
@@ -4036,17 +4037,17 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                 }
             }
             if (mn1 > m1) {
-                eo1 = (m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1);
+                eo1 = int_base2_max ? q4_int_base2_rescale(m1, mn1) : ((m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1));
                 #pragma unroll
                 for (int id = 0; id < 8; ++id) {
                     o_acc[id][2] *= eo1;
                     o_acc[id][3] *= eo1;
                 }
             }
-            const float p0 = (sp[0] <= -1e29f) ? 0.0f : ptx_exp(sp[0] - mn0);
-            const float p1 = (sp[1] <= -1e29f) ? 0.0f : ptx_exp(sp[1] - mn0);
-            const float p2 = (sp[2] <= -1e29f) ? 0.0f : ptx_exp(sp[2] - mn1);
-            const float p3 = (sp[3] <= -1e29f) ? 0.0f : ptx_exp(sp[3] - mn1);
+            const float p0 = (sp[0] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[0] - mn0) : ptx_exp(sp[0] - mn0));
+            const float p1 = (sp[1] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[1] - mn0) : ptx_exp(sp[1] - mn0));
+            const float p2 = (sp[2] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[2] - mn1) : ptx_exp(sp[2] - mn1));
+            const float p3 = (sp[3] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[3] - mn1) : ptx_exp(sp[3] - mn1));
             // Issue #662: Absorb `v_scale` into `P` (`32` multiplies instead of `8,192`) so `sV_raw`
             // stays packed 8-bit (`8 KiB`) and feeds `ldmatrix.x4.trans` + register unpack directly!
             const int c0_v = warp * 8 + tid4 * 2;
@@ -4322,7 +4323,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
     int B,
     int kv_int8,
     const int32_t* __restrict__ sel_blocks_batch) {
-    (void)kv_int8;
+    const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
     q4_pdl_wait();
     const int hkv = static_cast<int>(blockIdx.x);
     // Issue #757 Lever 13b: Reverse causal CTA order (`heavy 512-block CTAs first`) eliminates
@@ -4664,10 +4665,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
             }
             const uint32_t m_c0 = s_kv_msk[st][c0 + 0];
             const uint32_t m_c1 = s_kv_msk[st][c0 + 1];
-            sp[0] = ((m_c0 & 1u) != 0u) ? (sp[0] * q_sc0) : -1e30f;
-            sp[1] = ((m_c1 & 1u) != 0u) ? (sp[1] * q_sc0) : -1e30f;
-            sp[2] = ((m_c0 & 2u) != 0u) ? (sp[2] * q_sc1) : -1e30f;
-            sp[3] = ((m_c1 & 2u) != 0u) ? (sp[3] * q_sc1) : -1e30f;
+            const float s_mul = int_base2_max ? kQ4Log2E : 1.0f;
+            sp[0] = ((m_c0 & 1u) != 0u) ? (sp[0] * (q_sc0 * s_mul)) : -1e30f;
+            sp[1] = ((m_c1 & 1u) != 0u) ? (sp[1] * (q_sc0 * s_mul)) : -1e30f;
+            sp[2] = ((m_c0 & 2u) != 0u) ? (sp[2] * (q_sc1 * s_mul)) : -1e30f;
+            sp[3] = ((m_c1 & 2u) != 0u) ? (sp[3] * (q_sc1 * s_mul)) : -1e30f;
 
             float rm0 = fmaxf(sp[0], sp[1]);
             float rm1 = fmaxf(sp[2], sp[3]);
@@ -4691,11 +4693,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                                     fmaxf(s_wmax[2][gid], s_wmax[3][gid]));
             const float tm1 = fmaxf(fmaxf(s_wmax[0][gid + 8], s_wmax[1][gid + 8]),
                                     fmaxf(s_wmax[2][gid + 8], s_wmax[3][gid + 8]));
-            const float mn0 = fmaxf(m0, tm0);
-            const float mn1 = fmaxf(m1, tm1);
+            const float mn0 = int_base2_max ? fmaxf(m0, q4_int_base2_ceil(tm0)) : fmaxf(m0, tm0);
+            const float mn1 = int_base2_max ? fmaxf(m1, q4_int_base2_ceil(tm1)) : fmaxf(m1, tm1);
             float eo0 = 1.0f, eo1 = 1.0f;
             if (mn0 > m0) {
-                eo0 = (m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0);
+                eo0 = int_base2_max ? q4_int_base2_rescale(m0, mn0) : ((m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0));
                 #pragma unroll
                 for (int id = 0; id < 8; ++id) {
                     o_acc[id][0] *= eo0;
@@ -4703,17 +4705,17 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                 }
             }
             if (mn1 > m1) {
-                eo1 = (m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1);
+                eo1 = int_base2_max ? q4_int_base2_rescale(m1, mn1) : ((m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1));
                 #pragma unroll
                 for (int id = 0; id < 8; ++id) {
                     o_acc[id][2] *= eo1;
                     o_acc[id][3] *= eo1;
                 }
             }
-            const float p0 = (sp[0] <= -1e29f) ? 0.0f : ptx_exp(sp[0] - mn0);
-            const float p1 = (sp[1] <= -1e29f) ? 0.0f : ptx_exp(sp[1] - mn0);
-            const float p2 = (sp[2] <= -1e29f) ? 0.0f : ptx_exp(sp[2] - mn1);
-            const float p3 = (sp[3] <= -1e29f) ? 0.0f : ptx_exp(sp[3] - mn1);
+            const float p0 = (sp[0] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[0] - mn0) : ptx_exp(sp[0] - mn0));
+            const float p1 = (sp[1] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[1] - mn0) : ptx_exp(sp[1] - mn0));
+            const float p2 = (sp[2] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[2] - mn1) : ptx_exp(sp[2] - mn1));
+            const float p3 = (sp[3] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[3] - mn1) : ptx_exp(sp[3] - mn1));
             sP[gid][warp * 4 + tid4]     = q4_pack_f16x2(p0, p1);
             sP[gid + 8][warp * 4 + tid4] = q4_pack_f16x2(p2, p3);
 
@@ -4979,6 +4981,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
     int B,
     int kv_int8,
     const int32_t* __restrict__ sel_blocks_batch) {
+    const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
+    kv_int8 &= 0xFF;
     q4_pdl_wait();
     const int hkv = static_cast<int>(blockIdx.x);
     const int qt0 = static_cast<int>(blockIdx.y) * 2;
@@ -5476,10 +5480,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
             }
             const uint32_t m_c0 = s_kv_msk[st][c0 + 0];
             const uint32_t m_c1 = s_kv_msk[st][c0 + 1];
-            sp[0] = ((m_c0 & 1u) != 0u) ? sp[0] : -1e30f;
-            sp[1] = ((m_c1 & 1u) != 0u) ? sp[1] : -1e30f;
-            sp[2] = ((m_c0 & 2u) != 0u) ? sp[2] : -1e30f;
-            sp[3] = ((m_c1 & 2u) != 0u) ? sp[3] : -1e30f;
+            const float s_mul = int_base2_max ? kQ4Log2E : 1.0f;
+            sp[0] = ((m_c0 & 1u) != 0u) ? (sp[0] * s_mul) : -1e30f;
+            sp[1] = ((m_c1 & 1u) != 0u) ? (sp[1] * s_mul) : -1e30f;
+            sp[2] = ((m_c0 & 2u) != 0u) ? (sp[2] * s_mul) : -1e30f;
+            sp[3] = ((m_c1 & 2u) != 0u) ? (sp[3] * s_mul) : -1e30f;
 
             float rm0 = fmaxf(sp[0], sp[1]);
             float rm1 = fmaxf(sp[2], sp[3]);
@@ -5497,11 +5502,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
         {
             const float tm0 = fmaxf(s_wmax[0][gid], s_wmax[1][gid]);
             const float tm1 = fmaxf(s_wmax[0][gid + 8], s_wmax[1][gid + 8]);
-            const float mn0 = fmaxf(m0, tm0);
-            const float mn1 = fmaxf(m1, tm1);
+            const float mn0 = int_base2_max ? fmaxf(m0, q4_int_base2_ceil(tm0)) : fmaxf(m0, tm0);
+            const float mn1 = int_base2_max ? fmaxf(m1, q4_int_base2_ceil(tm1)) : fmaxf(m1, tm1);
             float eo0 = 1.0f, eo1 = 1.0f;
             if (mn0 > m0) {
-                eo0 = (m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0);
+                eo0 = int_base2_max ? q4_int_base2_rescale(m0, mn0) : ((m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0));
                 #pragma unroll
                 for (int id = 0; id < 8; ++id) {
                     o_acc[id][0] *= eo0;
@@ -5509,7 +5514,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                 }
             }
             if (mn1 > m1) {
-                eo1 = (m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1);
+                eo1 = int_base2_max ? q4_int_base2_rescale(m1, mn1) : ((m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1));
                 #pragma unroll
                 for (int id = 0; id < 8; ++id) {
                     o_acc[id][2] *= eo1;
@@ -5517,10 +5522,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q_spa
                 }
             }
             if (dw_k == 0) {
-                const float p0 = (sp[0] <= -1e29f) ? 0.0f : ptx_exp(sp[0] - mn0);
-                const float p1 = (sp[1] <= -1e29f) ? 0.0f : ptx_exp(sp[1] - mn0);
-                const float p2 = (sp[2] <= -1e29f) ? 0.0f : ptx_exp(sp[2] - mn1);
-                const float p3 = (sp[3] <= -1e29f) ? 0.0f : ptx_exp(sp[3] - mn1);
+                const float p0 = (sp[0] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[0] - mn0) : ptx_exp(sp[0] - mn0));
+                const float p1 = (sp[1] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[1] - mn0) : ptx_exp(sp[1] - mn0));
+                const float p2 = (sp[2] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[2] - mn1) : ptx_exp(sp[2] - mn1));
+                const float p3 = (sp[3] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[3] - mn1) : ptx_exp(sp[3] - mn1));
                 sP[gid][dw_n * 4 + tid4]     = q4_pack_f16x2(p0, p1);
                 sP[gid + 8][dw_n * 4 + tid4] = q4_pack_f16x2(p2, p3);
 
@@ -5774,6 +5779,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
     int B,
     int kv_int8,
     const int32_t* __restrict__ sel_blocks_batch) {
+    const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
+    kv_int8 &= 0xFF;
     q4_pdl_wait();
     const int hkv = static_cast<int>(blockIdx.x);
     // Issue #757 Lever 13: Reverse causal CTA order (`heavy 2048-tok CTAs first`) eliminates
@@ -6301,10 +6308,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
             const int m_shift = qp * 2;
             const uint32_t m_c0 = (s_kv_msk[st][dw * 8 + tid4 * 2 + 0] >> m_shift) & 3u;
             const uint32_t m_c1 = (s_kv_msk[st][dw * 8 + tid4 * 2 + 1] >> m_shift) & 3u;
-            sp[0] = ((m_c0 & 1u) != 0u) ? sp[0] : -1e30f;
-            sp[1] = ((m_c1 & 1u) != 0u) ? sp[1] : -1e30f;
-            sp[2] = ((m_c0 & 2u) != 0u) ? sp[2] : -1e30f;
-            sp[3] = ((m_c1 & 2u) != 0u) ? sp[3] : -1e30f;
+            const float s_mul = int_base2_max ? kQ4Log2E : 1.0f;
+            sp[0] = ((m_c0 & 1u) != 0u) ? (sp[0] * s_mul) : -1e30f;
+            sp[1] = ((m_c1 & 1u) != 0u) ? (sp[1] * s_mul) : -1e30f;
+            sp[2] = ((m_c0 & 2u) != 0u) ? (sp[2] * s_mul) : -1e30f;
+            sp[3] = ((m_c1 & 2u) != 0u) ? (sp[3] * s_mul) : -1e30f;
 
             float rm0 = fmaxf(sp[0], sp[1]);
             float rm1 = fmaxf(sp[2], sp[3]);
@@ -6338,10 +6346,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
                                     fmaxf(s_wmax[qp][2][gid], s_wmax[qp][3][gid]));
             const float tm1 = fmaxf(fmaxf(s_wmax[qp][0][gid + 8], s_wmax[qp][1][gid + 8]),
                                     fmaxf(s_wmax[qp][2][gid + 8], s_wmax[qp][3][gid + 8]));
-            mn0 = fmaxf(m0, tm0);
-            mn1 = fmaxf(m1, tm1);
+            mn0 = int_base2_max ? fmaxf(m0, q4_int_base2_ceil(tm0)) : fmaxf(m0, tm0);
+            mn1 = int_base2_max ? fmaxf(m1, q4_int_base2_ceil(tm1)) : fmaxf(m1, tm1);
             if (mn0 > m0) {
-                eo0 = (m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0);
+                eo0 = int_base2_max ? q4_int_base2_rescale(m0, mn0) : ((m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0));
                 #pragma unroll
                 for (int id = 0; id < 8; ++id) {
                     o_acc[id][0] *= eo0;
@@ -6349,7 +6357,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
                 }
             }
             if (mn1 > m1) {
-                eo1 = (m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1);
+                eo1 = int_base2_max ? q4_int_base2_rescale(m1, mn1) : ((m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1));
                 #pragma unroll
                 for (int id = 0; id < 8; ++id) {
                     o_acc[id][2] *= eo1;
@@ -6357,10 +6365,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
                 }
             }
 
-            const float p0 = (sp[0] <= -1e29f) ? 0.0f : ptx_exp(sp[0] - mn0);
-            const float p1 = (sp[1] <= -1e29f) ? 0.0f : ptx_exp(sp[1] - mn0);
-            const float p2 = (sp[2] <= -1e29f) ? 0.0f : ptx_exp(sp[2] - mn1);
-            const float p3 = (sp[3] <= -1e29f) ? 0.0f : ptx_exp(sp[3] - mn1);
+            const float p0 = (sp[0] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[0] - mn0) : ptx_exp(sp[0] - mn0));
+            const float p1 = (sp[1] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[1] - mn0) : ptx_exp(sp[1] - mn0));
+            const float p2 = (sp[2] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[2] - mn1) : ptx_exp(sp[2] - mn1));
+            const float p3 = (sp[3] <= -1e29f) ? 0.0f : (int_base2_max ? ptx_exp2(sp[3] - mn1) : ptx_exp(sp[3] - mn1));
             sP[qp][gid][dw * 4 + tid4]     = q4_pack_f16x2(p0, p1);
             sP[qp][gid + 8][dw * 4 + tid4] = q4_pack_f16x2(p2, p3);
 
