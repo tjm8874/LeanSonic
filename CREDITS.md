@@ -183,6 +183,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     distant `DFlash 2` KV pages from bounded host DRAM into a `<= 5.0 MiB` VRAM far-page staging
     buffer with `0-ULP` short-context bypass and `100% 0-ULP` target verify invariance; zero
     external code copied.
+  - Linux `glibc` `[heap]` RSS reclamation via threshold-gated `malloc_trim(0)` after large
+    `PromptParkPool` / `GdnPromptEndStore` evictions (`jesdga95/basalt#2568`, MIT License) and
+    in-flight queued-write / open-read disk-budget accounting (`jesdga95/basalt#2581`, MIT License
+    — Issue `#830`): clean-room self-audit preserving `#812` zero-trim recycling and verified in
+    `HadamardKvStickySlot.lean`; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
@@ -246,6 +251,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     sampling and speculative verification, clean-room reimplemented on LeanSonic's `NVFP4`
     (`mxf4nvf4`) proxy and formally verified in `spec/LeanSonic/Proofs/CertifiedHead.lean`; zero
     external code copied.
+  - Non-blocking RAM admission drain-gate contract for future asynchronous NVMe snapshot writers
+    (`Niko1221/Strata#9664` / `PR #9668`, `MIT License` — Issue `#830`): clean-room self-audit
+    accounting for pending async writer release bytes before rejecting snapshots on host RAM
+    pressure, verified in `HadamardKvStickySlot.lean`; zero external code copied.
 
 ## TensorFold (`ashhart/TensorFold`)
 

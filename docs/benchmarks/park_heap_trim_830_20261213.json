@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0",
+  "issue": 830,
+  "date_utc": "2026-12-13",
+  "hardware": "NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, Linux x86_64 glibc)",
+  "lean4_theorems": 3061,
+  "lean4_modules": 42,
+  "heap_trim_min_destroyed_bytes": 8388608,
+  "glibc_smaps_heap_reclamation_60mib": {
+    "peak_heap_rss_kib": 81928,
+    "post_free_no_trim_kib": 81928,
+    "post_malloc_trim_kib": 20492,
+    "reclaimed_mib": 60.0,
+    "trim_latency_ms_samples": [1.051, 0.837, 0.849, 0.838],
+    "trim_latency_ms_median": 0.844,
+    "surviving_buffer_exact": true
+  },
+  "abba_812_64k_ping_pong_n5": {
+    "pos": 65536,
+    "kv_bytes": 1384120344,
+    "capture_a_median_ms": 260.66,
+    "capture_b_median_ms": 87.95,
+    "delta_pct": -66.26,
+    "wins": "5/5",
+    "minflt_a": 354287,
+    "minflt_b": 16366,
+    "minflt_delta_pct": -95.38,
+    "ping_pong_heap_trims": 0
+  }
+}
