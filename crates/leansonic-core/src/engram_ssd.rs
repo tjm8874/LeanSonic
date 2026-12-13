@@ -18,14 +18,47 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 /// Canonical 4 KiB NVMe / Linux `O_DIRECT` sector alignment.
 pub const O_DIRECT_ALIGN: usize = 4096;
 
 /// Default bounded hot-row cache budget in MiB (`--engram-ssd-cache-mib`, default `256 MiB`).
 pub const DEFAULT_ENGRAM_SSD_CACHE_MIB: usize = 256;
+
+/// Default persistent worker count for window-parallel verify gather (`#800`).
+pub const DEFAULT_VERIFY_PARALLEL_WORKERS: usize = 8;
+
+/// Default minimum unique misses in a verify window before dispatching to the persistent worker
+/// pool (`#800`); smaller miss counts stay synchronous on a reusable 4 KiB-aligned bounce buffer.
+pub const DEFAULT_VERIFY_PARALLEL_THRESHOLD: usize = 8;
+
+/// Maximum logical PLE row references in a single `verify_batch_slots` window (`32 * 8 * 16`).
+pub const MAX_VERIFY_WINDOW_REFS: usize = 4096;
+
+/// Execution mode for `verify_batch_slots` Engram SSD gather (`#800` A/B/C evaluation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsdVerifyGatherMode {
+    /// Arm A: legacy per-row serial `read_row_bytes`.
+    Serial,
+    /// Arm B: legacy `prewarm_batch_parallel` followed by per-row `read_row_bytes`.
+    PrewarmParallel,
+    /// Arm C: single-pass window-parallel gather with persistent workers & direct destination scatter.
+    WindowParallel,
+}
+
+/// Per-window telemetry snapshot for `#800` empirical profiling & ABBA evaluation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifyGatherWindowStats {
+    pub logical_refs: usize,
+    pub hits: usize,
+    pub unique_misses: usize,
+    pub io_ops: usize,
+    pub io_bytes: u64,
+    pub gather_ns: u64,
+}
 
 /// Configuration for `--engram-ssd` / `LEANSONIC_ENGRAM_SSD`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,11 +116,6 @@ impl AlignedBuf4K {
             ));
         }
         Ok(Self { ptr, layout })
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
     }
 
     #[inline]
@@ -251,13 +279,329 @@ impl CacheStripe {
 }
 
 /// Bounded NVMe SSD `O_DIRECT` + 16-stripe CLOCK hot-row cache store for Engram (PLE) tables.
-pub struct EngramSsdStore {
+struct SsdIoContext {
     files: Vec<OpenShardFile>,
     shard_to_file: Vec<usize>,
     shards: Vec<EngramShardSpec>,
     row_bytes: usize,
+}
+
+impl SsdIoContext {
+    /// Reads one `(shard_idx, row_idx)` into `dst` using reusable `aligned_buf` when `O_DIRECT`
+    /// is active. Returns the actual number of I/O bytes read from disk.
+    fn read_row_into(
+        &self,
+        shard_idx: usize,
+        row_idx: usize,
+        dst: &mut [u8],
+        aligned_buf: Option<&mut AlignedBuf4K>,
+    ) -> Result<usize, String> {
+        let sp = self
+            .shards
+            .get(shard_idx)
+            .ok_or_else(|| format!("Engram SSD shard_idx {shard_idx} out of bounds"))?;
+        let rel_off = (row_idx as u64)
+            .checked_mul(self.row_bytes as u64)
+            .ok_or("Engram SSD row offset overflow")?;
+        if rel_off
+            .checked_add(self.row_bytes as u64)
+            .is_none_or(|end| end > sp.tensor_byte_len)
+        {
+            return Err(format!(
+                "Engram SSD row {row_idx} out of bounds for shard {shard_idx}"
+            ));
+        }
+        let abs_off = sp.tensor_file_offset + rel_off;
+        let f = &self.files[self.shard_to_file[shard_idx]];
+
+        if f.odirect {
+            let (aligned_off, aligned_len, delta) = align_4k_range(abs_off, self.row_bytes);
+            let mut owned_fallback: Option<AlignedBuf4K>;
+            let buf_slice: &mut [u8] = match aligned_buf {
+                Some(b) if b.layout.size() >= aligned_len => &mut b.as_mut_slice()[..aligned_len],
+                _ => {
+                    owned_fallback = Some(
+                        AlignedBuf4K::new(aligned_len).map_err(|e| format!("AlignedBuf4K: {e}"))?,
+                    );
+                    &mut owned_fallback.as_mut().unwrap().as_mut_slice()[..aligned_len]
+                }
+            };
+            let n = f.file.read_at(buf_slice, aligned_off).map_err(|e| {
+                format!("O_DIRECT pread(off={aligned_off}, len={aligned_len}): {e}")
+            })?;
+            if n < delta + self.row_bytes {
+                return Err(format!(
+                    "short O_DIRECT pread: got {n}, need {}",
+                    delta + self.row_bytes
+                ));
+            }
+            dst.copy_from_slice(&buf_slice[delta..delta + self.row_bytes]);
+            Ok(aligned_len)
+        } else {
+            f.file
+                .read_exact_at(dst, abs_off)
+                .map_err(|e| format!("pread(off={abs_off}): {e}"))?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                const POSIX_FADV_DONTNEED: i32 = 4;
+                let (aligned_off, aligned_len, _) = align_4k_range(abs_off, self.row_bytes);
+                let end = (aligned_off + aligned_len as u64).min(f.file_len);
+                let adv_len = end.saturating_sub(aligned_off) as i64;
+                if adv_len > 0 {
+                    unsafe {
+                        let _ = posix_fadvise(
+                            f.file.as_raw_fd(),
+                            aligned_off as i64,
+                            adv_len,
+                            POSIX_FADV_DONTNEED,
+                        );
+                    }
+                }
+            }
+            Ok(self.row_bytes)
+        }
+    }
+}
+
+struct PoolBatchState {
+    generation: u64,
+    shutdown: bool,
+    jobs_ptr: usize,
+    order_ptr: usize,
+    out_ptr: usize,
+    n_jobs: usize,
+    active_workers: usize,
+    done_workers: usize,
+    first_err: Option<String>,
+    io_bytes_total: u64,
+}
+
+struct PoolShared {
+    io: Arc<SsdIoContext>,
+    mu: Mutex<PoolBatchState>,
+    cv_start: Condvar,
+    cv_done: Condvar,
+    next_idx: AtomicUsize,
+    abort: AtomicBool,
+}
+
+/// Persistent NVMe `O_DIRECT` `pread` worker pool (`#800`): each worker retains one reusable
+/// 8 KiB 4 KiB-aligned bounce buffer (`0` per-miss `posix_memalign`/`free` and `0` per-window
+/// `thread::spawn`).
+struct SsdWorkerPool {
+    shared: Arc<PoolShared>,
+    threads: Vec<JoinHandle<()>>,
+    n_workers: usize,
+}
+
+impl SsdWorkerPool {
+    fn new(io: Arc<SsdIoContext>, n_workers: usize) -> Result<Self, String> {
+        let n_workers = n_workers.clamp(1, 8);
+        let shared = Arc::new(PoolShared {
+            io,
+            mu: Mutex::new(PoolBatchState {
+                generation: 0,
+                shutdown: false,
+                jobs_ptr: 0,
+                order_ptr: 0,
+                out_ptr: 0,
+                n_jobs: 0,
+                active_workers: 0,
+                done_workers: 0,
+                first_err: None,
+                io_bytes_total: 0,
+            }),
+            cv_start: Condvar::new(),
+            cv_done: Condvar::new(),
+            next_idx: AtomicUsize::new(0),
+            abort: AtomicBool::new(false),
+        });
+
+        let mut threads = Vec::with_capacity(n_workers);
+        for wid in 0..n_workers {
+            let sh = Arc::clone(&shared);
+            let h = thread::Builder::new()
+                .name(format!("engram-ssd-io-{wid}"))
+                .spawn(move || {
+                    let mut aligned_buf = AlignedBuf4K::new(O_DIRECT_ALIGN * 2).ok();
+                    let row_bytes = sh.io.row_bytes;
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let (jobs_ptr, order_ptr, out_ptr, n_jobs) = {
+                            let mut st = sh.mu.lock().unwrap();
+                            while !st.shutdown && st.generation == seen_gen {
+                                st = sh.cv_start.wait(st).unwrap();
+                            }
+                            if st.shutdown {
+                                break;
+                            }
+                            seen_gen = st.generation;
+                            if wid >= st.active_workers {
+                                continue;
+                            }
+                            (st.jobs_ptr, st.order_ptr, st.out_ptr, st.n_jobs)
+                        };
+
+                        let mut local_bytes = 0u64;
+                        let mut local_err: Option<String> = None;
+                        // SAFETY: Caller keeps `jobs`, `order`, and `out` pinned until
+                        // `done_workers == active_workers`. Each worker fetches a unique `k`,
+                        // `order` is a permutation of `0..n_jobs`, so `miss_idx` slices in `out`
+                        // are strictly pairwise disjoint (`engram_verify_window_parallel_bounds_800`).
+                        let jobs = unsafe {
+                            std::slice::from_raw_parts(jobs_ptr as *const (usize, usize), n_jobs)
+                        };
+                        let order = unsafe {
+                            std::slice::from_raw_parts(order_ptr as *const usize, n_jobs)
+                        };
+                        loop {
+                            if sh.abort.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let k = sh.next_idx.fetch_add(1, Ordering::Relaxed);
+                            if k >= n_jobs {
+                                break;
+                            }
+                            let miss_idx = order[k];
+                            let (shard_idx, row_idx) = jobs[miss_idx];
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (out_ptr as *mut u8).add(miss_idx * row_bytes),
+                                    row_bytes,
+                                )
+                            };
+                            match sh
+                                .io
+                                .read_row_into(shard_idx, row_idx, dst, aligned_buf.as_mut())
+                            {
+                                Ok(nb) => local_bytes += nb as u64,
+                                Err(e) => {
+                                    sh.abort.store(true, Ordering::Relaxed);
+                                    local_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+
+                        let mut st = sh.mu.lock().unwrap();
+                        st.io_bytes_total += local_bytes;
+                        if let Some(e) = local_err {
+                            if st.first_err.is_none() {
+                                st.first_err = Some(e);
+                            }
+                        }
+                        st.done_workers += 1;
+                        if st.done_workers == st.active_workers {
+                            sh.cv_done.notify_one();
+                        }
+                    }
+                })
+                .map_err(|e| format!("spawn engram-ssd worker {wid}: {e}"))?;
+            threads.push(h);
+        }
+
+        Ok(Self {
+            shared,
+            threads,
+            n_workers,
+        })
+    }
+
+    fn execute(
+        &self,
+        jobs: &[(usize, usize)],
+        order: &[usize],
+        out: &mut [u8],
+    ) -> Result<u64, String> {
+        let n_jobs = jobs.len();
+        if n_jobs == 0 {
+            return Ok(0);
+        }
+        debug_assert_eq!(order.len(), n_jobs);
+        debug_assert_eq!(out.len(), n_jobs * self.shared.io.row_bytes);
+
+        let active = self.n_workers.min(n_jobs);
+        self.shared.next_idx.store(0, Ordering::Relaxed);
+        self.shared.abort.store(false, Ordering::Relaxed);
+
+        let mut st = self.shared.mu.lock().unwrap();
+        st.generation = st.generation.wrapping_add(1);
+        st.jobs_ptr = jobs.as_ptr() as usize;
+        st.order_ptr = order.as_ptr() as usize;
+        st.out_ptr = out.as_mut_ptr() as usize;
+        st.n_jobs = n_jobs;
+        st.active_workers = active;
+        st.done_workers = 0;
+        st.first_err = None;
+        st.io_bytes_total = 0;
+        self.shared.cv_start.notify_all();
+
+        // Always drain all active workers before returning Ok or Err (fail-closed barrier).
+        while st.done_workers < st.active_workers {
+            st = self.shared.cv_done.wait(st).unwrap();
+        }
+        st.jobs_ptr = 0;
+        st.order_ptr = 0;
+        st.out_ptr = 0;
+        st.n_jobs = 0;
+        let bytes = st.io_bytes_total;
+        if let Some(err) = st.first_err.take() {
+            return Err(err);
+        }
+        Ok(bytes)
+    }
+}
+
+impl Drop for SsdWorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.mu.lock().unwrap();
+            st.shutdown = true;
+            self.shared.cv_start.notify_all();
+        }
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Reusable host scratch for window-parallel verify gather (`<= ~1.2 MiB` bounded, zero growth).
+struct VerifyGatherScratch {
+    raw_buf: Vec<u8>,
+    unique_misses: Vec<(usize, usize)>,
+    io_order: Vec<usize>,
+    miss_head: Vec<u16>,
+    dest_next: Vec<u16>,
+    miss_map: HashMap<u64, u16>,
+    sync_buf: Option<AlignedBuf4K>,
+}
+
+// SAFETY: `sync_buf` is exclusively owned inside `Mutex<VerifyGatherScratch>` and never aliased.
+unsafe impl Send for VerifyGatherScratch {}
+
+impl VerifyGatherScratch {
+    fn new() -> Self {
+        Self {
+            raw_buf: Vec::new(),
+            unique_misses: Vec::new(),
+            io_order: Vec::new(),
+            miss_head: Vec::new(),
+            dest_next: Vec::new(),
+            miss_map: HashMap::new(),
+            sync_buf: AlignedBuf4K::new(O_DIRECT_ALIGN * 2).ok(),
+        }
+    }
+}
+
+pub struct EngramSsdStore {
+    io: Arc<SsdIoContext>,
     stripes: Vec<Mutex<CacheStripe>>,
     cache_budget_bytes: usize,
+    pool: Mutex<Option<SsdWorkerPool>>,
+    verify_scratch: Mutex<VerifyGatherScratch>,
+    verify_mode: Mutex<(SsdVerifyGatherMode, usize, usize)>,
+    verify_telemetry: Mutex<Option<Vec<VerifyGatherWindowStats>>>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
 }
@@ -302,13 +646,25 @@ impl EngramSsdStore {
             .map(|_| Mutex::new(CacheStripe::new(per_stripe, row_bytes)))
             .collect();
 
-        Ok(Self {
+        let io = Arc::new(SsdIoContext {
             files,
             shard_to_file,
             shards,
             row_bytes,
+        });
+
+        Ok(Self {
+            io,
             stripes,
             cache_budget_bytes,
+            pool: Mutex::new(None),
+            verify_scratch: Mutex::new(VerifyGatherScratch::new()),
+            verify_mode: Mutex::new((
+                SsdVerifyGatherMode::WindowParallel,
+                DEFAULT_VERIFY_PARALLEL_WORKERS,
+                DEFAULT_VERIFY_PARALLEL_THRESHOLD,
+            )),
+            verify_telemetry: Mutex::new(None),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         })
@@ -316,12 +672,12 @@ impl EngramSsdStore {
 
     #[inline]
     pub fn any_odirect_active(&self) -> bool {
-        self.files.iter().any(|f| f.odirect)
+        self.io.files.iter().any(|f| f.odirect)
     }
 
     #[inline]
     pub fn row_bytes(&self) -> usize {
-        self.row_bytes
+        self.io.row_bytes
     }
 
     #[inline]
@@ -331,7 +687,65 @@ impl EngramSsdStore {
 
     #[inline]
     pub fn is_fp8(&self, shard_idx: usize) -> bool {
-        self.shards[shard_idx].is_fp8
+        self.io.shards[shard_idx].is_fp8
+    }
+
+    /// Configures verify gather mode, persistent worker count (`1..=8`), and parallel threshold
+    /// (for `#800` A/B/C evaluation and tuning).
+    pub fn set_verify_gather_config(
+        &self,
+        mode: SsdVerifyGatherMode,
+        workers: usize,
+        threshold: usize,
+    ) {
+        let w = workers.clamp(1, 8);
+        let mut cfg = self.verify_mode.lock().unwrap();
+        let workers_changed = cfg.1 != w;
+        *cfg = (mode, w, threshold.max(1));
+        drop(cfg);
+        if workers_changed {
+            // Recreate worker pool lazily with the requested worker count.
+            *self.pool.lock().unwrap() = None;
+        }
+    }
+
+    /// Resets the CLOCK hot-row cache and hit/miss counters (used to match initial cache state
+    /// across interleaved ABBA trials).
+    pub fn clear_cache(&self) {
+        for s in &self.stripes {
+            let mut st = s.lock().unwrap();
+            st.map.clear();
+            st.keys.clear();
+            st.data.clear();
+            st.ref_bits.clear();
+            st.hand = 0;
+        }
+        self.hits.store(0, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
+    }
+
+    /// Enables or disables per-window verify gather telemetry recording (`None` = 0 overhead).
+    pub fn set_verify_telemetry(&self, enabled: bool) {
+        let mut t = self.verify_telemetry.lock().unwrap();
+        *t = if enabled { Some(Vec::new()) } else { None };
+    }
+
+    /// Drains all recorded per-window verify gather telemetry snapshots.
+    pub fn take_verify_telemetry(&self) -> Vec<VerifyGatherWindowStats> {
+        let mut t = self.verify_telemetry.lock().unwrap();
+        match t.as_mut() {
+            Some(v) => std::mem::take(v),
+            None => Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn record_verify_stats(&self, st: VerifyGatherWindowStats) -> VerifyGatherWindowStats {
+        let mut guard = self.verify_telemetry.lock().unwrap();
+        if let Some(v) = guard.as_mut() {
+            v.push(st);
+        }
+        st
     }
 
     pub fn resident_cache_bytes(&self) -> usize {
@@ -368,58 +782,7 @@ impl EngramSsdStore {
         row_idx: usize,
         dst: &mut [u8],
     ) -> Result<(), String> {
-        let sp = &self.shards[shard_idx];
-        let rel_off = (row_idx as u64)
-            .checked_mul(self.row_bytes as u64)
-            .ok_or("Engram SSD row offset overflow")?;
-        if rel_off + (self.row_bytes as u64) > sp.tensor_byte_len {
-            return Err(format!(
-                "Engram SSD row {row_idx} out of bounds for shard {shard_idx}"
-            ));
-        }
-        let abs_off = sp.tensor_file_offset + rel_off;
-        let f = &self.files[self.shard_to_file[shard_idx]];
-
-        if f.odirect {
-            let (aligned_off, aligned_len, delta) = align_4k_range(abs_off, self.row_bytes);
-            let mut buf =
-                AlignedBuf4K::new(aligned_len).map_err(|e| format!("AlignedBuf4K: {e}"))?;
-            let n = f
-                .file
-                .read_at(buf.as_mut_slice(), aligned_off)
-                .map_err(|e| {
-                    format!("O_DIRECT pread(off={aligned_off}, len={aligned_len}): {e}")
-                })?;
-            if n < delta + self.row_bytes {
-                return Err(format!(
-                    "short O_DIRECT pread: got {n}, need {}",
-                    delta + self.row_bytes
-                ));
-            }
-            dst.copy_from_slice(&buf.as_slice()[delta..delta + self.row_bytes]);
-        } else {
-            f.file
-                .read_exact_at(dst, abs_off)
-                .map_err(|e| format!("pread(off={abs_off}): {e}"))?;
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::io::AsRawFd;
-                const POSIX_FADV_DONTNEED: i32 = 4;
-                let (aligned_off, aligned_len, _) = align_4k_range(abs_off, self.row_bytes);
-                let end = (aligned_off + aligned_len as u64).min(f.file_len);
-                let adv_len = end.saturating_sub(aligned_off) as i64;
-                if adv_len > 0 {
-                    unsafe {
-                        let _ = posix_fadvise(
-                            f.file.as_raw_fd(),
-                            aligned_off as i64,
-                            adv_len,
-                            POSIX_FADV_DONTNEED,
-                        );
-                    }
-                }
-            }
-        }
+        self.io.read_row_into(shard_idx, row_idx, dst, None)?;
         Ok(())
     }
 
@@ -431,7 +794,7 @@ impl EngramSsdStore {
         row_idx: usize,
         dst: &mut [u8],
     ) -> Result<(), String> {
-        debug_assert_eq!(dst.len(), self.row_bytes);
+        debug_assert_eq!(dst.len(), self.io.row_bytes);
         let key = Self::cache_key(shard_idx, row_idx);
         let sidx = Self::stripe_idx(key);
         if self.stripes[sidx].lock().unwrap().get_into(key, dst) {
@@ -442,6 +805,281 @@ impl EngramSsdStore {
         self.read_row_from_disk(shard_idx, row_idx, dst)?;
         self.stripes[sidx].lock().unwrap().insert(key, dst);
         Ok(())
+    }
+
+    #[inline]
+    fn decode_raw_to_f32(
+        &self,
+        shard_idx: usize,
+        raw: &[u8],
+        fp8_lut: &[f32; 256],
+        dst: &mut [f32],
+    ) {
+        if self.io.shards[shard_idx].is_fp8 {
+            for j in 0..128 {
+                dst[j] = fp8_lut[raw[j] as usize];
+            }
+        } else {
+            for j in 0..128 {
+                let u = u16::from_le_bytes([raw[j * 2], raw[j * 2 + 1]]);
+                dst[j] = f32::from_bits((u as u32) << 16);
+            }
+        }
+    }
+
+    /// Window-parallel Engram SSD gather for `verify_batch_slots` (`#800`, `reqs.len() <= 4096`).
+    ///
+    /// - Resolves cache hits immediately into `ple_host[ref_id * 128 .. (ref_id + 1) * 128]`.
+    /// - Deduplicates misses by `(shard_idx, row_idx)` while tracking all destination `ref_id`s.
+    /// - Issues `O_DIRECT` `pread`s without holding any stripe lock (synchronous reusable buffer
+    ///   below `threshold`, persistent worker pool at/above `threshold`, offset-sorted for NVMe).
+    /// - Fail-closed: if ANY read fails, drains all workers and returns `Err` BEFORE mutating
+    ///   CLOCK or scattering missed rows.
+    /// - On full success, updates CLOCK in original discovery order and decodes each unique miss
+    ///   row once via `fp8_lut`/BF16 shift into every destination (`0-ULP` identical to serial).
+    pub fn gather_verify_window_f32(
+        &self,
+        reqs: &[(usize, usize)],
+        fp8_lut: &[f32; 256],
+        ple_host: &mut [f32],
+    ) -> Result<VerifyGatherWindowStats, String> {
+        let n_refs = reqs.len();
+        if n_refs > MAX_VERIFY_WINDOW_REFS {
+            return Err(format!(
+                "gather_verify_window_f32: n_refs={n_refs} > MAX_VERIFY_WINDOW_REFS ({MAX_VERIFY_WINDOW_REFS})"
+            ));
+        }
+        if ple_host.len() < n_refs * 128 {
+            return Err(format!(
+                "gather_verify_window_f32: ple_host len {} < {}",
+                ple_host.len(),
+                n_refs * 128
+            ));
+        }
+
+        let t0 = std::time::Instant::now();
+        let (mode, workers, threshold) = *self.verify_mode.lock().unwrap();
+        let rb = self.io.row_bytes;
+
+        match mode {
+            SsdVerifyGatherMode::Serial => {
+                let mut raw = [0u8; 256];
+                let mut hits = 0usize;
+                let mut misses = 0usize;
+                let mut io_bytes = 0u64;
+                for (ref_id, &(shard_idx, row_idx)) in reqs.iter().enumerate() {
+                    let key = Self::cache_key(shard_idx, row_idx);
+                    let sidx = Self::stripe_idx(key);
+                    if self.stripes[sidx]
+                        .lock()
+                        .unwrap()
+                        .get_into(key, &mut raw[..rb])
+                    {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        hits += 1;
+                    } else {
+                        self.misses.fetch_add(1, Ordering::Relaxed);
+                        misses += 1;
+                        let nb = self
+                            .io
+                            .read_row_into(shard_idx, row_idx, &mut raw[..rb], None)?;
+                        io_bytes += nb as u64;
+                        self.stripes[sidx].lock().unwrap().insert(key, &raw[..rb]);
+                    }
+                    self.decode_raw_to_f32(
+                        shard_idx,
+                        &raw[..rb],
+                        fp8_lut,
+                        &mut ple_host[ref_id * 128..(ref_id + 1) * 128],
+                    );
+                }
+                return Ok(self.record_verify_stats(VerifyGatherWindowStats {
+                    logical_refs: n_refs,
+                    hits,
+                    unique_misses: misses,
+                    io_ops: misses,
+                    io_bytes,
+                    gather_ns: t0.elapsed().as_nanos() as u64,
+                }));
+            }
+            SsdVerifyGatherMode::PrewarmParallel => {
+                let before_misses = self.misses.load(Ordering::Relaxed);
+                self.prewarm_batch_parallel(reqs, workers)?;
+                let prewarm_misses = (self.misses.load(Ordering::Relaxed) - before_misses) as usize;
+                let mut raw = [0u8; 256];
+                let mut late_misses = 0usize;
+                for (ref_id, &(shard_idx, row_idx)) in reqs.iter().enumerate() {
+                    let key = Self::cache_key(shard_idx, row_idx);
+                    let sidx = Self::stripe_idx(key);
+                    if self.stripes[sidx]
+                        .lock()
+                        .unwrap()
+                        .get_into(key, &mut raw[..rb])
+                    {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.misses.fetch_add(1, Ordering::Relaxed);
+                        late_misses += 1;
+                        self.io
+                            .read_row_into(shard_idx, row_idx, &mut raw[..rb], None)?;
+                        self.stripes[sidx].lock().unwrap().insert(key, &raw[..rb]);
+                    }
+                    self.decode_raw_to_f32(
+                        shard_idx,
+                        &raw[..rb],
+                        fp8_lut,
+                        &mut ple_host[ref_id * 128..(ref_id + 1) * 128],
+                    );
+                }
+                let total_io = prewarm_misses + late_misses;
+                return Ok(self.record_verify_stats(VerifyGatherWindowStats {
+                    logical_refs: n_refs,
+                    hits: n_refs.saturating_sub(total_io),
+                    unique_misses: total_io,
+                    io_ops: total_io,
+                    io_bytes: (total_io as u64) * (O_DIRECT_ALIGN as u64),
+                    gather_ns: t0.elapsed().as_nanos() as u64,
+                }));
+            }
+            SsdVerifyGatherMode::WindowParallel => {}
+        }
+
+        // Arm C: Single-pass window-parallel gather with reusable scratch & persistent worker pool.
+        let mut sc = self.verify_scratch.lock().unwrap();
+        sc.unique_misses.clear();
+        sc.miss_head.clear();
+        sc.miss_map.clear();
+        sc.dest_next.resize(n_refs, u16::MAX);
+
+        let mut raw_hit = [0u8; 256];
+        let mut immediate_hits = 0usize;
+        let mut dup_miss_refs = 0usize;
+
+        for (ref_id, &(shard_idx, row_idx)) in reqs.iter().enumerate() {
+            if shard_idx >= self.io.shards.len() {
+                return Err(format!("Engram SSD shard_idx {shard_idx} out of bounds"));
+            }
+            let key = Self::cache_key(shard_idx, row_idx);
+            if let Some(&m_idx) = sc.miss_map.get(&key) {
+                let mi = m_idx as usize;
+                sc.dest_next[ref_id] = sc.miss_head[mi];
+                sc.miss_head[mi] = ref_id as u16;
+                dup_miss_refs += 1;
+                continue;
+            }
+            let sidx = Self::stripe_idx(key);
+            if self.stripes[sidx]
+                .lock()
+                .unwrap()
+                .get_into(key, &mut raw_hit[..rb])
+            {
+                immediate_hits += 1;
+                self.decode_raw_to_f32(
+                    shard_idx,
+                    &raw_hit[..rb],
+                    fp8_lut,
+                    &mut ple_host[ref_id * 128..(ref_id + 1) * 128],
+                );
+            } else {
+                let mi = sc.unique_misses.len() as u16;
+                sc.unique_misses.push((shard_idx, row_idx));
+                sc.miss_head.push(ref_id as u16);
+                sc.dest_next[ref_id] = u16::MAX;
+                sc.miss_map.insert(key, mi);
+            }
+        }
+
+        let n_misses = sc.unique_misses.len();
+        if n_misses == 0 {
+            self.hits
+                .fetch_add(immediate_hits as u64, Ordering::Relaxed);
+            return Ok(self.record_verify_stats(VerifyGatherWindowStats {
+                logical_refs: n_refs,
+                hits: immediate_hits,
+                unique_misses: 0,
+                io_ops: 0,
+                io_bytes: 0,
+                gather_ns: t0.elapsed().as_nanos() as u64,
+            }));
+        }
+
+        let need_raw = n_misses * rb;
+        if sc.raw_buf.len() < need_raw {
+            sc.raw_buf.resize(need_raw, 0);
+        }
+
+        // Split mutable borrows cleanly so no stripe lock is held during NVMe I/O.
+        let VerifyGatherScratch {
+            raw_buf,
+            unique_misses,
+            io_order,
+            miss_head,
+            dest_next,
+            sync_buf,
+            ..
+        } = &mut *sc;
+
+        let io_bytes: u64 = if n_misses < threshold || workers <= 1 {
+            let mut tot = 0u64;
+            for (mi, &(shard_idx, row_idx)) in unique_misses.iter().enumerate() {
+                let dst = &mut raw_buf[mi * rb..(mi + 1) * rb];
+                tot += self
+                    .io
+                    .read_row_into(shard_idx, row_idx, dst, sync_buf.as_mut())?
+                    as u64;
+            }
+            tot
+        } else {
+            io_order.clear();
+            io_order.extend(0..n_misses);
+            let io_ref = &self.io;
+            io_order.sort_unstable_by_key(|&mi| {
+                let (s, r) = unique_misses[mi];
+                let fidx = io_ref.shard_to_file[s];
+                let off = io_ref.shards[s].tensor_file_offset + (r as u64) * (rb as u64);
+                (fidx, off)
+            });
+
+            let mut pool_guard = self.pool.lock().unwrap();
+            if pool_guard.is_none() {
+                *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), workers)?);
+            }
+            pool_guard.as_ref().unwrap().execute(
+                unique_misses,
+                io_order,
+                &mut raw_buf[..need_raw],
+            )?
+        };
+
+        // All disk reads succeeded: commit to CLOCK in exact original discovery order and scatter.
+        self.hits
+            .fetch_add((immediate_hits + dup_miss_refs) as u64, Ordering::Relaxed);
+        self.misses.fetch_add(n_misses as u64, Ordering::Relaxed);
+
+        let mut decoded = [0.0f32; 128];
+        for (mi, &(shard_idx, row_idx)) in unique_misses.iter().enumerate() {
+            let raw_slice = &raw_buf[mi * rb..(mi + 1) * rb];
+            let key = Self::cache_key(shard_idx, row_idx);
+            let sidx = Self::stripe_idx(key);
+            self.stripes[sidx].lock().unwrap().insert(key, raw_slice);
+
+            self.decode_raw_to_f32(shard_idx, raw_slice, fp8_lut, &mut decoded);
+            let mut cur = miss_head[mi];
+            while cur != u16::MAX {
+                let ref_id = cur as usize;
+                ple_host[ref_id * 128..(ref_id + 1) * 128].copy_from_slice(&decoded);
+                cur = dest_next[ref_id];
+            }
+        }
+
+        Ok(self.record_verify_stats(VerifyGatherWindowStats {
+            logical_refs: n_refs,
+            hits: immediate_hits + dup_miss_refs,
+            unique_misses: n_misses,
+            io_ops: n_misses,
+            io_bytes,
+            gather_ns: t0.elapsed().as_nanos() as u64,
+        }))
     }
 
     /// Deduplicates, sorts by `(file_id, file_offset)`, and pre-warms a batch of `(shard_idx, row_idx)`
@@ -460,9 +1098,9 @@ impl EngramSsdStore {
             let key = Self::cache_key(shard_idx, row_idx);
             let sidx = Self::stripe_idx(key);
             if !self.stripes[sidx].lock().unwrap().map.contains_key(&key) {
-                let fidx = self.shard_to_file[shard_idx];
-                let abs_off = self.shards[shard_idx].tensor_file_offset
-                    + (row_idx as u64) * (self.row_bytes as u64);
+                let fidx = self.io.shard_to_file[shard_idx];
+                let abs_off = self.io.shards[shard_idx].tensor_file_offset
+                    + (row_idx as u64) * (self.io.row_bytes as u64);
                 misses.push((fidx, abs_off, shard_idx, row_idx));
             }
         }
@@ -479,13 +1117,17 @@ impl EngramSsdStore {
         std::thread::scope(|s| {
             for chunk in misses.chunks(chunk_sz) {
                 s.spawn(move || {
-                    let mut tmp = vec![0u8; self.row_bytes];
+                    let mut tmp = vec![0u8; self.io.row_bytes];
+                    let mut abuf = AlignedBuf4K::new(O_DIRECT_ALIGN * 2).ok();
                     for &(_, _, shard_idx, row_idx) in chunk {
                         if err_ref.lock().unwrap().is_some() {
                             return;
                         }
-                        match self.read_row_from_disk(shard_idx, row_idx, &mut tmp) {
-                            Ok(()) => {
+                        match self
+                            .io
+                            .read_row_into(shard_idx, row_idx, &mut tmp, abuf.as_mut())
+                        {
+                            Ok(_) => {
                                 let key = Self::cache_key(shard_idx, row_idx);
                                 let sidx = Self::stripe_idx(key);
                                 self.stripes[sidx].lock().unwrap().insert(key, &tmp);
@@ -582,6 +1224,141 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&fpath);
+        let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn verify_window_parallel_gather_0ulp_dups_cross4k_evict_and_fail_closed_800() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "leansonic_engram_ssd_800_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let fpath_fp8 = tmp_dir.join("mock_engram_fp8.bin");
+        let fpath_bf16 = tmp_dir.join("mock_engram_bf16.bin");
+
+        // Header offset 4032 guarantees rows straddle 4 KiB O_DIRECT sector boundaries!
+        let header_off = 4032u64;
+        let n_rows = 2048usize;
+        let mut lut = [0.0f32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = ((i as f32) - 128.0) * 0.03125;
+        }
+
+        // 1. FP8 shard (128 B/row) & BF16 shard (256 B/row)
+        let write_mock = |path: &PathBuf, row_bytes: usize, seed: usize| {
+            let total_len = ((header_off as usize + n_rows * row_bytes).div_ceil(4096)) * 4096;
+            let mut raw = vec![0u8; total_len];
+            for r in 0..n_rows {
+                let base = header_off as usize + r * row_bytes;
+                for j in 0..row_bytes {
+                    raw[base + j] = ((r * 37 + j * 13 + seed) & 0xFF) as u8;
+                }
+            }
+            let mut f = File::create(path).unwrap();
+            f.write_all(&raw).unwrap();
+            f.sync_all().unwrap();
+        };
+        write_mock(&fpath_fp8, 128, 7);
+        write_mock(&fpath_bf16, 256, 19);
+
+        for (fpath, row_bytes, is_fp8) in [(&fpath_fp8, 128usize, true), (&fpath_bf16, 256, false)]
+        {
+            let spec = EngramShardSpec {
+                path: fpath.clone(),
+                tensor_file_offset: header_off,
+                tensor_byte_len: (n_rows * row_bytes) as u64,
+                row_bytes,
+                is_fp8,
+            };
+            let store = EngramSsdStore::open(vec![spec], 1).unwrap();
+
+            // Window with heavy duplicates, cross-4K rows (row 0 straddles 4096!), and > threshold misses
+            let mut reqs: Vec<(usize, usize)> = Vec::with_capacity(1024);
+            for i in 0..1024usize {
+                let r = match i % 5 {
+                    0 => 0,             // straddles 4 KiB sector boundary
+                    1 => (i * 7) % 512, // repeated misses
+                    2 => 31,            // cross-4K boundary for 128B & 256B
+                    _ => (i * 19 + 3) % n_rows,
+                };
+                reqs.push((0, r));
+            }
+
+            let mut out_a = vec![f32::NAN; reqs.len() * 128];
+            let mut out_b = vec![f32::NAN; reqs.len() * 128];
+            let mut out_c = vec![f32::NAN; reqs.len() * 128];
+
+            // Arm A: Serial
+            store.clear_cache();
+            store.set_verify_gather_config(SsdVerifyGatherMode::Serial, 4, 8);
+            let st_a = store
+                .gather_verify_window_f32(&reqs, &lut, &mut out_a)
+                .unwrap();
+
+            // Arm B: PrewarmParallel
+            store.clear_cache();
+            store.set_verify_gather_config(SsdVerifyGatherMode::PrewarmParallel, 4, 8);
+            let _ = store
+                .gather_verify_window_f32(&reqs, &lut, &mut out_b)
+                .unwrap();
+
+            // Arm C: WindowParallel (cold all-miss + duplicates)
+            store.clear_cache();
+            store.set_verify_gather_config(SsdVerifyGatherMode::WindowParallel, 4, 8);
+            let st_c = store
+                .gather_verify_window_f32(&reqs, &lut, &mut out_c)
+                .unwrap();
+
+            assert_eq!(st_a.unique_misses, st_c.unique_misses);
+            assert_eq!(
+                out_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Arm B 0-ULP mismatch"
+            );
+            assert_eq!(
+                out_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out_c.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Arm C cold 0-ULP mismatch"
+            );
+
+            // Second call on identical reqs: 100% warm hit fast path!
+            let mut out_hit = vec![f32::NAN; reqs.len() * 128];
+            let st_hit = store
+                .gather_verify_window_f32(&reqs, &lut, &mut out_hit)
+                .unwrap();
+            assert_eq!(st_hit.unique_misses, 0);
+            assert_eq!(st_hit.io_ops, 0);
+            assert_eq!(st_hit.hits, reqs.len());
+            assert_eq!(
+                out_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out_hit.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Arm C warm-hit 0-ULP mismatch"
+            );
+
+            // Fail-closed test: inject one out-of-bounds row in a cold parallel batch -> MUST fail
+            // cleanly after draining workers, with 0 cache inserts and untouched sentinel miss slots!
+            store.clear_cache();
+            let mut bad_reqs: Vec<(usize, usize)> = (0..32).map(|r| (0, r)).collect();
+            bad_reqs[17] = (0, n_rows + 5); // out of bounds
+            let mut out_bad = vec![-999.0f32; bad_reqs.len() * 128];
+            let err = store.gather_verify_window_f32(&bad_reqs, &lut, &mut out_bad);
+            assert!(err.is_err(), "OOB row must fail closed");
+            assert_eq!(
+                store.resident_cache_bytes(),
+                0,
+                "failed parallel batch must NOT mutate CLOCK cache"
+            );
+            assert!(
+                out_bad
+                    .iter()
+                    .all(|&v| v.to_bits() == (-999.0f32).to_bits()),
+                "failed cold batch must NOT scatter partial miss rows"
+            );
+        }
+
+        let _ = std::fs::remove_file(&fpath_fp8);
+        let _ = std::fs::remove_file(&fpath_bf16);
         let _ = std::fs::remove_dir(&tmp_dir);
     }
 }
