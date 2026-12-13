@@ -1992,12 +1992,30 @@ impl Qwen4GpuEngine {
         let embed_ptr = self.embed_tokens.dev_ptr();
         let mut all_toks: Vec<[u32; 8]> = vec![[0u32; 8]; c];
         let mut max_drafted = 1usize;
-        let suffix_batch = histories.and_then(|hists| {
-            let positions: Vec<usize> = slots.iter().map(|&sl| self.slot_pos(sl)).collect();
-            super::mtp::try_batch_suffix_drafts(hists, cur_toks, &positions, k)
-        });
-        if let Some(batch_toks) = suffix_batch {
-            for (si, toks) in batch_toks.into_iter().enumerate() {
+        let suffix_burst_on = std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0");
+        let suffix_batch_max_c: usize = std::env::var("LEANSONIC_SUFFIX_BATCH_MAX_C")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(32);
+        let (all_suffix_hit, suffix_overlay) = if suffix_burst_on {
+            if let Some(hists) = histories {
+                super::mtp::try_batch_suffix_overlay_841(hists, cur_toks, k, suffix_batch_max_c)
+            } else {
+                (false, Vec::new())
+            }
+        } else {
+            let legacy = histories.and_then(|hists| {
+                let positions: Vec<usize> = slots.iter().map(|&sl| self.slot_pos(sl)).collect();
+                super::mtp::try_batch_suffix_drafts(hists, cur_toks, &positions, k)
+            });
+            match legacy {
+                Some(v) => (true, v.into_iter().map(Some).collect()),
+                None => (false, Vec::new()),
+            }
+        };
+        if all_suffix_hit {
+            for (si, toks_opt) in suffix_overlay.into_iter().enumerate() {
+                let toks = toks_opt.unwrap_or_default();
                 max_drafted = max_drafted.max(toks.len());
                 all_toks[si][0] = cur_toks[si];
                 for j in 0..k {
@@ -2009,10 +2027,14 @@ impl Qwen4GpuEngine {
             if let Some(cert_ref) = self.cert_head.as_ref() {
                 let batch_toks = df2.draft_tokens_batch(embed_ptr, cert_ref, slots, cur_toks, k)?;
                 for (si, toks) in batch_toks.into_iter().enumerate() {
-                    max_drafted = max_drafted.max(toks.len());
+                    let chosen = suffix_overlay
+                        .get(si)
+                        .and_then(|o| o.as_deref())
+                        .unwrap_or(toks.as_slice());
+                    max_drafted = max_drafted.max(chosen.len());
                     all_toks[si][0] = cur_toks[si];
                     for j in 0..k {
-                        all_toks[si][1 + j] = toks.get(j).copied().unwrap_or(cur_toks[si]);
+                        all_toks[si][1 + j] = chosen.get(j).copied().unwrap_or(cur_toks[si]);
                     }
                 }
             } else {
@@ -2032,10 +2054,14 @@ impl Qwen4GpuEngine {
                 for (si, &sl) in slots.iter().enumerate() {
                     df2.select_seq(sl)?;
                     let (toks, _, _, _) = df2.read_draft_out_after_sync(ns[si]);
-                    max_drafted = max_drafted.max(toks.len());
+                    let chosen = suffix_overlay
+                        .get(si)
+                        .and_then(|o| o.as_deref())
+                        .unwrap_or(toks.as_slice());
+                    max_drafted = max_drafted.max(chosen.len());
                     all_toks[si][0] = cur_toks[si];
                     for j in 0..k {
-                        all_toks[si][1 + j] = toks.get(j).copied().unwrap_or(cur_toks[si]);
+                        all_toks[si][1 + j] = chosen.get(j).copied().unwrap_or(cur_toks[si]);
                     }
                 }
                 df2.select_seq(0)?;

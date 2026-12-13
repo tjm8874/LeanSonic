@@ -1210,4 +1210,83 @@ theorem df2_auto_tree_budget_and_struct_zero_overhead_767
     simp only [df2AutoTreeMaxB, hlow, ↓reduceIte, Nat.min_def]
     split <;> omega
 
+-- ============================================================================
+-- Issue #841: Adaptive Copy-Paste (Suffix) Drafter (TensorFold / SuffixDecoding)
+-- Match-Length Adaptive Burst Width, Concurrency Gate & Structural 0-ULP Proof
+-- ============================================================================
+
+/-- Pure raw burst width before capping (`Issue #841`). -/
+def adaptiveSuffixRaw841 (matchLen : Nat) : Nat :=
+  if matchLen ≥ 16 then 15
+  else if matchLen ≥ 12 then 12
+  else if matchLen ≥ 8 then 8
+  else 7
+
+/-- Pure match-length-adaptive suffix draft width with concurrency gate (`Issue #841`):
+    - Returns `0` when `matchLen < minMatch` (zero mis-trigger overhead on novel prose/chat)
+      or when `cSlots > maxC` (high-concurrency MoE verify column gate).
+    - Scales monotonically with `matchLen` (`6..7 → 7`, `8..11 → 8`, `12..15 → 12`, `≥ 16 → 15`)
+      clamped by `min(maxBurstK, 15)` so `1 + burstK ≤ Q4_VERIFY_MAX_B (= 16)`. -/
+def adaptiveSuffixBurstK841 (matchLen minMatch maxBurstK cSlots maxC : Nat) : Nat :=
+  if matchLen < minMatch || cSlots > maxC then
+    0
+  else
+    Nat.min (adaptiveSuffixRaw841 matchLen) (Nat.min maxBurstK 15)
+
+/-- **Theorem (`suffix_copy_burst_bounds_monotonic_and_0ulp_841`, Issue #841)**:
+    1. Fail-closed zero overhead: `matchLen < minMatch ∨ cSlots > maxC → burstK = 0`.
+    2. Verify window bound: `burstK ≤ maxBurstK` and `1 + burstK ≤ 16` (`Q4_VERIFY_MAX_B`).
+    3. Monotonicity in match length: `m1 ≤ m2 → burstK m1 ≤ burstK m2`.
+    4. Structural `0-ULP` losslessness: exact verification of any suffix/hybrid draft list `d`
+       emits the exact prefix of `soloGreedy`. -/
+theorem suffix_copy_burst_bounds_monotonic_and_0ulp_841
+    (f : List Nat → Nat) (h d : List Nat)
+    (m1 m2 minMatch maxBurstK cSlots maxC : Nat)
+    (hm : m1 ≤ m2) :
+    (m1 < minMatch ∨ cSlots > maxC →
+      adaptiveSuffixBurstK841 m1 minMatch maxBurstK cSlots maxC = 0) ∧
+    adaptiveSuffixBurstK841 m1 minMatch maxBurstK cSlots maxC ≤ maxBurstK ∧
+    1 + adaptiveSuffixBurstK841 m1 minMatch maxBurstK cSlots maxC ≤ 16 ∧
+    adaptiveSuffixBurstK841 m1 minMatch maxBurstK cSlots maxC ≤
+      adaptiveSuffixBurstK841 m2 minMatch maxBurstK cSlots maxC ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨?_, ?_, ?_, ?_, verifyEmit_eq_soloGreedy f h d⟩
+  · intro hGate
+    unfold adaptiveSuffixBurstK841
+    rcases hGate with hLt | hGt
+    · have : (m1 < minMatch || cSlots > maxC) = true := by simp [hLt]
+      simp [this]
+    · have : (m1 < minMatch || cSlots > maxC) = true := by simp [hGt]
+      simp [this]
+  · unfold adaptiveSuffixBurstK841
+    split
+    · omega
+    · exact Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
+  · unfold adaptiveSuffixBurstK841
+    split
+    · omega
+    · have h15 : Nat.min (adaptiveSuffixRaw841 m1) (Nat.min maxBurstK 15) ≤ 15 :=
+        Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _)
+      omega
+  · unfold adaptiveSuffixBurstK841
+    by_cases hC : cSlots > maxC
+    · simp [hC]
+    · by_cases h1 : m1 < minMatch
+      · simp [h1, hC]
+      · have h2 : ¬ (m2 < minMatch) := by omega
+        have hb1 : (m1 < minMatch || cSlots > maxC) = false := by simp [h1, hC]
+        have hb2 : (m2 < minMatch || cSlots > maxC) = false := by simp [h2, hC]
+        rw [hb1, hb2]
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        have hraw : adaptiveSuffixRaw841 m1 ≤ adaptiveSuffixRaw841 m2 := by
+          unfold adaptiveSuffixRaw841
+          by_cases a16 : m1 ≥ 16 <;> by_cases a12 : m1 ≥ 12 <;> by_cases a8 : m1 ≥ 8 <;>
+          by_cases b16 : m2 ≥ 16 <;> by_cases b12 : m2 ≥ 12 <;> by_cases b8 : m2 ≥ 8 <;>
+          simp only [a16, a12, a8, b16, b12, b8, ↓reduceIte] <;> omega
+        generalize Nat.min maxBurstK 15 = cap
+        generalize adaptiveSuffixRaw841 m1 = r1 at hraw ⊢
+        generalize adaptiveSuffixRaw841 m2 = r2 at hraw ⊢
+        simp only [Nat.min_def]
+        split <;> split <;> omega
+
 end LeanSonic.Proofs

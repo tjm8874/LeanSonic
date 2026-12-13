@@ -1239,6 +1239,8 @@ pub struct Qwen4GpuEngine {
     pub spec_windows: usize,
     pub mtp_tree_fires: usize,
     pub mtp_tree_rescues: usize,
+    pub suffix_copy_streak: u8,
+    pub suffix_copy_cooldown: u8,
     pub weaver_rb_free_hits: usize,
     pub weaver_rb_total: usize,
     pub bevy_enabled: bool,
@@ -1342,6 +1344,8 @@ impl Qwen4GpuEngine {
         self.spec_windows = 0;
         self.mtp_tree_fires = 0;
         self.mtp_tree_rescues = 0;
+        self.suffix_copy_streak = 0;
+        self.suffix_copy_cooldown = 0;
         let prev_pos = self.pos;
         self.pos = 0;
         self.ple_prev1 = Q4_PLE_EOS_ID;
