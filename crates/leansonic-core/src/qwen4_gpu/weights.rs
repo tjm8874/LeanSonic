@@ -2079,6 +2079,7 @@ impl Qwen4GpuEngine {
             d_last_logits_x: dec_arena.take(id_d_last_logits_x),
             logits_dirty: core::cell::Cell::new(false),
             logits_dirty_forbid: core::cell::Cell::new(false),
+            logits_dirty_allow_bitset: core::cell::Cell::new(false),
             cert_head,
             d_argmax: dec_arena.take(id_d_argmax),
             d_step_meta: dec_arena.take(id_d_step_meta),
@@ -2101,6 +2102,7 @@ impl Qwen4GpuEngine {
             verify_snap: None,
             loop_adapter,
             d_allow_bitset: None,
+            d_logits_dirty_allow_bitset: None,
             allow_bitset_active: false,
             use_mxf4_moe_prefill: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)
                 && std::env::var("LEANSONIC_Q4_NVFP4_PREFILL").ok().as_deref() != Some("bf16"),

@@ -1609,6 +1609,22 @@ __device__ __forceinline__ float eval_exact_row_warp(
     return warp_sum(acc);
 }
 
+// Issue #806: Eligibility predicate (`allow[v] && v != forbid_id`) & `-inf`-safe lex key
+// matching `q4_argmax_vocab` (`v > -inf` strictly required to beat initial `(-inf, 0)`).
+__device__ __forceinline__ bool is_eligible_tok(
+    int32_t v,
+    const uint32_t* __restrict__ allow_bitset,
+    int32_t forbid_id) {
+    if (v == forbid_id) return false;
+    const uint32_t word = __ldg(allow_bitset + (static_cast<uint32_t>(v) >> 5));
+    return ((word >> (static_cast<uint32_t>(v) & 31u)) & 1u) != 0u;
+}
+
+__device__ __forceinline__ uint64_t pack_lex_key_gt_neginf(float score, int32_t id) {
+    if (!(score > neg_inf())) return 0ULL;
+    return pack_lex_key(score, id);
+}
+
 } // namespace q4_cert_head
 
 // CH1. Load-Time GPU Calibration (`[248320, 2048]` BF16 -> pre-swizzled NVFP4 + outward `(B_v, P_v)`).
@@ -2491,6 +2507,453 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_exact_verify(
                 if (v != forbid_id) {
                     const float sc = eval_exact_row_warp(w_bf16, v, sm_x4, lane);
                     const uint64_t key = pack_lex_key(sc, v);
+                    if (key > warp_best) warp_best = key;
+                }
+            }
+        }
+    }
+
+    if (lane == 0) sm_warp_best[warp_id] = warp_best;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t cta_best = 0ULL;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (sm_warp_best[w] > cta_best) cta_best = sm_warp_best[w];
+        }
+        if (cta_best != 0ULL) {
+            atomicMax(reinterpret_cast<unsigned long long*>(&final_best_u64[m]),
+                      static_cast<unsigned long long>(cta_best));
+        }
+        __threadfence();
+        const int prev = atomicAdd(&retired_ctas[m], 1);
+        if (prev == static_cast<int>(gridDim.x) - 1) {
+            const uint64_t win_key = static_cast<uint64_t>(
+                atomicAdd(reinterpret_cast<unsigned long long*>(&final_best_u64[m]), 0ULL));
+            out_tokens[m] = unpack_lex_id(win_key);
+        }
+    }
+}
+
+// ============================================================================
+// CH3m..CH6m (`#806`): AllowBitset-Aware Certified NVFP4 Proxy Greedy LM Head.
+// Filter-off kernels above remain byte-for-byte untouched; these masked kernels
+// propagate `eligible(v) = allow[v] && v != forbid_id` across all 4 stages so
+// disallowed tokens never enter proxy winner, seed cutoff `tau`, suspect ballot,
+// or overflow fallback, preserving `100% 0-ULP` equivalence to dense `lm_head`
+// + `q4_mask_logits_allow_bitset` + `forbid_id` + `q4_argmax_vocab`.
+// ============================================================================
+
+// CH3m. Stage 1 (Masked): `mxf4nvf4.m16n8k64` Proxy Scan with CTA/Warp empty-tile skip.
+// Grid: `(1940, 1)`, Block: `256` (`8` warps = `128` rows/CTA).
+extern "C" __global__ void __launch_bounds__(256, 5) q4_cert_head_proxy_scan_mxf4_masked(
+    const uint4* __restrict__ proxy_w_u128,
+    const uint32_t* __restrict__ proxy_sc_u32,
+    const float* __restrict__ row_scale,
+    const uint2* x_codes_u64,
+    const uint2* x_sc_u64,
+    const float* x_gs,
+    float* __restrict__ out_hat_d,
+    uint64_t* proxy_best_u64,
+    const uint32_t* __restrict__ allow_bitset,
+    int32_t M,
+    int32_t forbid_id,
+    int32_t fault_mode) {
+    using namespace q4_cert_head;
+    __shared__ uint32_t sm_x_codes[8][16][16];
+    __shared__ uint2 sm_x_sc[8][16];
+    __shared__ float sm_x_gs[16];
+    __shared__ uint64_t sm_best[16][8];
+
+    x_codes_u64 = pdl_in(x_codes_u64);
+    x_sc_u64 = pdl_in(x_sc_u64);
+    x_gs = pdl_in(x_gs);
+    proxy_best_u64 = pdl_in_mut(proxy_best_u64);
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int sfa_row = ((lane & 1) << 3) | g;
+    const int blk_x = static_cast<int>(blockIdx.x);
+    const int tile16 = blk_x * 8 + warp_id;
+    constexpr int x_row_u128 = kQ4ChN64 * 4;
+
+    if (fault_mode == 3 && blockIdx.x == 0) {
+        if (tid == 0) out_hat_d[16ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
+        return;
+    }
+
+    // CTA-uniform empty-block skip: 128 consecutive rows = 4 uint32 words in `allow_bitset`.
+    const uint32_t cw0 = __ldg(allow_bitset + blk_x * 4 + 0);
+    const uint32_t cw1 = __ldg(allow_bitset + blk_x * 4 + 1);
+    const uint32_t cw2 = __ldg(allow_bitset + blk_x * 4 + 2);
+    const uint32_t cw3 = __ldg(allow_bitset + blk_x * 4 + 3);
+    if ((cw0 | cw1 | cw2 | cw3) == 0u) return;
+
+    // Warp-uniform 16-row eligibility mask (includes `v != forbid_id`).
+    uint32_t tile_mask = 0u;
+    if (tile16 < kQ4ChVTiles16) {
+        const uint32_t w_half = __ldg(allow_bitset + (tile16 >> 1));
+        tile_mask = (w_half >> ((tile16 & 1) * 16)) & 0xFFFFu;
+        const int base_v16 = tile16 * 16;
+        if (forbid_id >= base_v16 && forbid_id < base_v16 + 16) {
+            tile_mask &= ~(1u << (forbid_id - base_v16));
+        }
+    }
+
+    if (tid < 16) sm_x_gs[tid] = (tid < M) ? x_gs[tid] : 0.0f;
+    for (int idx = tid; idx < 16 * 8; idx += 256) sm_best[idx >> 3][idx & 7] = 0ULL;
+    __syncthreads();
+
+    float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    const bool warp_active = (tile16 < kQ4ChVTiles16) && (tile_mask != 0u);
+    const uint4* w_tile = warp_active
+        ? (proxy_w_u128 + static_cast<size_t>(tile16) * kQ4ChN64 * 32u)
+        : nullptr;
+    const uint32_t* sc_tile = warp_active
+        ? (proxy_sc_u32 + static_cast<size_t>(tile16) * kQ4ChN64 * 16u)
+        : nullptr;
+    const uint4* x_codes_u128 = reinterpret_cast<const uint4*>(x_codes_u64);
+
+    for (int ks_base = 0; ks_base < kQ4ChN64; ks_base += 8) {
+        for (int idx = tid; idx < 8 * 16 * 4; idx += 256) {
+            const int st = idx >> 6;
+            const int tok = (idx >> 2) & 15;
+            const int q4 = idx & 3;
+            uint4 val = make_uint4(0u, 0u, 0u, 0u);
+            if (tok < M) {
+                val = x_codes_u128[static_cast<size_t>(tok) * x_row_u128 + (ks_base + st) * 4 + q4];
+            }
+            *reinterpret_cast<uint4*>(&sm_x_codes[st][tok][q4 * 4]) = val;
+        }
+        if (tid < 8 * 16) {
+            const int st = tid >> 4;
+            const int tok = tid & 15;
+            sm_x_sc[st][tok] = (tok < M)
+                ? x_sc_u64[static_cast<size_t>(tok) * kQ4ChN64 + ks_base + st]
+                : make_uint2(0u, 0u);
+        }
+        __syncthreads();
+
+        if (warp_active) {
+            uint4 wa_cur = w_tile[ks_base * 32 + lane];
+            uint32_t raw_sc_cur = (lane < 16) ? sc_tile[ks_base * 16 + lane] : 0u;
+            uint32_t wsfa_cur = __shfl_sync(0xFFFFFFFFu, raw_sc_cur, sfa_row);
+
+            #pragma unroll
+            for (int st = 0; st < 8; ++st) {
+                uint4 wa_nxt = make_uint4(0u, 0u, 0u, 0u);
+                uint32_t wsfa_nxt = 0u;
+                if (st + 1 < 8) {
+                    const int ks_nxt = ks_base + st + 1;
+                    wa_nxt = w_tile[ks_nxt * 32 + lane];
+                    const uint32_t raw_sc_nxt = (lane < 16) ? sc_tile[ks_nxt * 16 + lane] : 0u;
+                    wsfa_nxt = __shfl_sync(0xFFFFFFFFu, raw_sc_nxt, sfa_row);
+                }
+
+                {
+                    const int tok_row = g;
+                    const uint2 xsc2 = sm_x_sc[st][tok_row];
+                    #pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        const uint32_t b0 = sm_x_codes[st][tok_row][u * 8 + t];
+                        const uint32_t b1 = sm_x_codes[st][tok_row][u * 8 + 4 + t];
+                        const uint32_t sfb = (u == 0) ? xsc2.x : xsc2.y;
+                        mma_nvfp4_m16n8k64(
+                            acc[0], wa_cur, b0, b1, wsfa_cur, sfb,
+                            &sm_x_codes[st][0][0], &sm_x_sc[st][0], 0, u, lane);
+                    }
+                }
+                if (M > 8) {
+                    const int tok_row = 8 + g;
+                    const uint2 xsc2 = sm_x_sc[st][tok_row];
+                    #pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        const uint32_t b0 = sm_x_codes[st][tok_row][u * 8 + t];
+                        const uint32_t b1 = sm_x_codes[st][tok_row][u * 8 + 4 + t];
+                        const uint32_t sfb = (u == 0) ? xsc2.x : xsc2.y;
+                        mma_nvfp4_m16n8k64(
+                            acc[1], wa_cur, b0, b1, wsfa_cur, sfb,
+                            &sm_x_codes[st][0][0], &sm_x_sc[st][0], 1, u, lane);
+                    }
+                }
+
+                wa_cur = wa_nxt;
+                wsfa_cur = wsfa_nxt;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp_active) {
+        const int v0 = tile16 * 16 + g;
+        const int v1 = v0 + 8;
+        const bool elig0 = ((tile_mask >> g) & 1u) != 0u;
+        const bool elig1 = ((tile_mask >> (g + 8)) & 1u) != 0u;
+        const float rs0 = elig0 ? row_scale[v0] : 0.0f;
+        const float rs1 = elig1 ? row_scale[v1] : 0.0f;
+
+        const int nt_lim = (M > 8) ? 2 : 1;
+        for (int nt = 0; nt < nt_lim; ++nt) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int tok = nt * 8 + 2 * t + c;
+                uint64_t lane_key = 0ULL;
+                if (tok < M) {
+                    const float xgs = sm_x_gs[tok];
+                    float* dst_row = out_hat_d + static_cast<size_t>(tok) * kQ4Vocab;
+                    if (elig0) {
+                        const float d0 = acc[nt][c] * (rs0 * xgs);
+                        dst_row[v0] = d0;
+                        const uint64_t k0 = pack_lex_key_gt_neginf(d0, v0);
+                        if (k0 > lane_key) lane_key = k0;
+                    }
+                    if (elig1) {
+                        const float d1 = acc[nt][2 + c] * (rs1 * xgs);
+                        dst_row[v1] = d1;
+                        const uint64_t k1 = pack_lex_key_gt_neginf(d1, v1);
+                        if (k1 > lane_key) lane_key = k1;
+                    }
+                }
+                #pragma unroll
+                for (int mask = 16; mask >= 4; mask >>= 1) {
+                    const uint64_t other = shfl_xor_u64(lane_key, mask);
+                    if (other > lane_key) lane_key = other;
+                }
+                if (g == 0 && tok < M) sm_best[tok][warp_id] = lane_key;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp_id == 0 && lane < M) {
+        uint64_t best = 0ULL;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint64_t k = sm_best[lane][w];
+            if (k > best) best = k;
+        }
+        if (best != 0ULL) {
+            atomicMax(reinterpret_cast<unsigned long long*>(&proxy_best_u64[lane]),
+                      static_cast<unsigned long long>(best));
+        }
+    }
+}
+
+// CH4m. Stage 2 (Masked): Exact Eligible Seed Evaluation (`<= 8` rows around `hat_v`, NO fixed ID 0/1!).
+// Grid: `(1, M)`, Block: `256`.
+extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_seed_cutoff_masked(
+    const uint16_t* __restrict__ w_bf16,
+    const float* x_f32,
+    const uint64_t* proxy_best_u64,
+    int32_t* __restrict__ out_seed_base,
+    float* __restrict__ out_tau,
+    uint64_t* __restrict__ out_final_best_u64,
+    const uint32_t* __restrict__ allow_bitset,
+    int32_t forbid_id,
+    int32_t fault_mode) {
+    using namespace q4_cert_head;
+    __shared__ float4 sm_x4[kQ4D >> 2]; // 8,192 B
+    __shared__ uint64_t sm_keys[8];
+
+    x_f32 = pdl_in(x_f32);
+    proxy_best_u64 = pdl_in(proxy_best_u64);
+
+    const int m = static_cast<int>(blockIdx.y);
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    if (fault_mode == 4 && m == 0) {
+        if (tid == 0) out_tau[16384] = 0.0f;
+        return;
+    }
+
+    const uint64_t pb = proxy_best_u64[m];
+    if (pb == 0ULL) {
+        // Empty eligible set or non-finite proxy scores: no rows evaluated in Stage 2;
+        // `tau = -inf` forces Stage 3/4 to verify every remaining eligible row safely.
+        if (tid == 0) {
+            out_seed_base[m] = -8;
+            out_final_best_u64[m] = 0ULL;
+            out_tau[m] = neg_inf();
+        }
+        return;
+    }
+
+    const float4* src_x4 = reinterpret_cast<const float4*>(x_f32) + static_cast<size_t>(m) * (kQ4D >> 2);
+    sm_x4[tid] = src_x4[tid];
+    sm_x4[tid + 256] = src_x4[tid + 256];
+    __syncthreads();
+
+    const int32_t hat_v_raw = unpack_lex_id(pb);
+    const int32_t hat_v = (hat_v_raw < 0) ? 0 : ((hat_v_raw >= kQ4Vocab) ? (kQ4Vocab - 1) : hat_v_raw);
+    int32_t seed_base = hat_v & ~7;
+    if (seed_base + 8 > kQ4Vocab) seed_base = kQ4Vocab - 8;
+
+    const int32_t cand_v = seed_base + warp_id;
+    uint64_t cand_key = 0ULL;
+    if (cand_v < kQ4Vocab && is_eligible_tok(cand_v, allow_bitset, forbid_id)) {
+        const float sc = eval_exact_row_warp(w_bf16, cand_v, sm_x4, lane);
+        cand_key = pack_lex_key_gt_neginf(sc, cand_v);
+    }
+    if (lane == 0) sm_keys[warp_id] = cand_key;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t best_key = 0ULL;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (sm_keys[i] > best_key) best_key = sm_keys[i];
+        }
+        out_seed_base[m] = seed_base;
+        out_final_best_u64[m] = best_key;
+        if (best_key == 0ULL) {
+            out_tau[m] = neg_inf();
+        } else {
+            const float s_star = ord_u32_to_float(static_cast<uint32_t>(best_key >> 32));
+            out_tau[m] = (!(s_star == s_star) || s_star <= -1.0e29f) ? neg_inf() : s_star;
+        }
+    }
+}
+
+// CH5m. Stage 3 (Masked): Outward-Rounded Cauchy-Schwarz Ballot Prune over eligible rows only.
+// Grid: `(243, M)`, Block: `256`.
+extern "C" __global__ void __launch_bounds__(256, 6) q4_cert_head_prune_ballot_masked(
+    const float* hat_d_buf,
+    const float2* __restrict__ bounds,
+    const float2* nu_delta,
+    const float* tau_buf,
+    const int32_t* seed_base,
+    int32_t* __restrict__ suspect_rows,
+    int32_t* suspect_count,
+    const uint32_t* __restrict__ allow_bitset,
+    int32_t forbid_id,
+    int32_t fault_mode) {
+    using namespace q4_cert_head;
+    hat_d_buf = pdl_in(hat_d_buf);
+    nu_delta = pdl_in(nu_delta);
+    tau_buf = pdl_in(tau_buf);
+    seed_base = pdl_in(seed_base);
+    suspect_count = pdl_in_mut(suspect_count);
+
+    const int m = static_cast<int>(blockIdx.y);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+
+    if (fault_mode == 5 && blockIdx.x == 0 && m == 0) {
+        if (tid == 0) suspect_count[16384] = 1;
+        return;
+    }
+
+    const float2 nd = nu_delta[m];
+    const float nu_m = nd.x;
+    const float dl_m = nd.y;
+    const float tau = tau_buf[m];
+    const int32_t sb = seed_base[m];
+    const float* hat_row = hat_d_buf + static_cast<size_t>(m) * kQ4Vocab;
+    int32_t* sus_dst = suspect_rows + static_cast<size_t>(m) * kQ4ChMaxSuspects;
+    const int base_v = static_cast<int>(blockIdx.x) * 1024 + tid;
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v = base_v + 256 * k;
+        bool keep = false;
+        if (v < kQ4Vocab) {
+            // Warp-uniform word load (`v >> 5` is identical across all 32 lanes of a warp).
+            const uint32_t word = __ldg(allow_bitset + (static_cast<uint32_t>(v) >> 5));
+            if (word != 0u) {
+                const bool elig =
+                    (((word >> (static_cast<uint32_t>(v) & 31u)) & 1u) != 0u) && (v != forbid_id);
+                if (elig && !(v >= sb && v < sb + 8)) {
+                    const float hat_d = hat_row[v];
+                    const float2 bp = bounds[v];
+                    const float err = add_ru(fma_ru(nu_m, bp.x, mul_ru(dl_m, bp.y)), 1.0e-5f);
+                    const float U = add_ru(hat_d, err);
+                    keep = !(U < tau);
+                }
+            }
+        }
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
+        if (mask != 0u) {
+            const int leader = __ffs(mask) - 1;
+            int out_base = 0;
+            if (lane == leader) {
+                out_base = atomicAdd(&suspect_count[m], __popc(mask));
+            }
+            out_base = __shfl_sync(0xFFFFFFFFu, out_base, leader);
+            if (keep) {
+                const int slot = out_base + __popc(mask & ((1u << lane) - 1u));
+                if (slot < static_cast<int>(kQ4ChMaxSuspects)) {
+                    sus_dst[slot] = v;
+                }
+            }
+        }
+    }
+}
+
+// CH6m. Stage 4 (Masked): Exact Eligible Suspect Verification + Masked Overflow Fallback.
+// Grid: `(32, M)`, Block: `256` (`256` warps/token).
+extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_exact_verify_masked(
+    const uint16_t* __restrict__ w_bf16,
+    const float* x_f32,
+    const int32_t* suspect_rows,
+    const int32_t* suspect_count,
+    uint64_t* final_best_u64,
+    int32_t* retired_ctas,
+    int32_t* __restrict__ out_tokens,
+    const uint32_t* __restrict__ allow_bitset,
+    int32_t forbid_id,
+    int32_t fault_mode) {
+    using namespace q4_cert_head;
+    __shared__ float4 sm_x4[kQ4D >> 2]; // 8,192 B
+    __shared__ uint64_t sm_warp_best[8];
+
+    x_f32 = pdl_in(x_f32);
+    suspect_rows = pdl_in(suspect_rows);
+    suspect_count = pdl_in(suspect_count);
+    final_best_u64 = pdl_in_mut(final_best_u64);
+    retired_ctas = pdl_in_mut(retired_ctas);
+
+    const int m = static_cast<int>(blockIdx.y);
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int total_warps = static_cast<int>(gridDim.x) * 8;
+    const int global_warp = static_cast<int>(blockIdx.x) * 8 + warp_id;
+
+    if (fault_mode == 6 && blockIdx.x == 0 && m == 0) {
+        if (tid == 0) out_tokens[16384] = 0;
+        return;
+    }
+
+    const int32_t cnt = suspect_count[m];
+    uint64_t warp_best = 0ULL;
+
+    if (cnt > 0) {
+        const float4* src_x4 = reinterpret_cast<const float4*>(x_f32) + static_cast<size_t>(m) * (kQ4D >> 2);
+        sm_x4[tid] = src_x4[tid];
+        sm_x4[tid + 256] = src_x4[tid + 256];
+        __syncthreads();
+
+        if (cnt <= static_cast<int32_t>(kQ4ChMaxSuspects)) {
+            const int32_t* sus = suspect_rows + static_cast<size_t>(m) * kQ4ChMaxSuspects;
+            for (int idx = global_warp; idx < cnt; idx += total_warps) {
+                const int32_t v = sus[idx];
+                if (v >= 0 && v < kQ4Vocab && is_eligible_tok(v, allow_bitset, forbid_id)) {
+                    const float sc = eval_exact_row_warp(w_bf16, v, sm_x4, lane);
+                    const uint64_t key = pack_lex_key_gt_neginf(sc, v);
+                    if (key > warp_best) warp_best = key;
+                }
+            }
+        } else {
+            for (int32_t v = global_warp; v < kQ4Vocab; v += total_warps) {
+                if (is_eligible_tok(v, allow_bitset, forbid_id)) {
+                    const float sc = eval_exact_row_warp(w_bf16, v, sm_x4, lane);
+                    const uint64_t key = pack_lex_key_gt_neginf(sc, v);
                     if (key > warp_best) warp_best = key;
                 }
             }

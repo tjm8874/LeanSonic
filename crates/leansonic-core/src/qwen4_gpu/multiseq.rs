@@ -2426,6 +2426,7 @@ impl Qwen4GpuEngine {
         self.ple_prev2 = ple_prev2;
         self.logits_dirty.set(false);
         self.logits_dirty_forbid.set(false);
+        self.logits_dirty_allow_bitset.set(false);
         if let Some(df2) = &mut self.dflash2 {
             if allow_gt_pos {
                 // Full-slot restore from PromptParkPool does not copy DFlash2 ring KV, so clamp lo=target_pos.

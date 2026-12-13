@@ -431,6 +431,10 @@ fn inline_qwen4_cuda_expands_all_headers_cleanly() {
     assert!(inlined.contains("q4_vf_qsa_score_blocks"));
     assert!(inlined.contains("q4_mask_logits_allow_bitset"));
     assert!(inlined.contains("q4_cert_head_proxy_scan_mxf4"));
+    assert!(inlined.contains("q4_cert_head_proxy_scan_mxf4_masked"));
+    assert!(inlined.contains("q4_cert_head_seed_cutoff_masked"));
+    assert!(inlined.contains("q4_cert_head_prune_ballot_masked"));
+    assert!(inlined.contains("q4_cert_head_exact_verify_masked"));
     assert!(inlined.contains("q4_pf_bq_gemm_tc_128x128"));
 }
 
@@ -1547,6 +1551,436 @@ fn q4_cert_head_exact_0ulp_forbid_and_sanitizer() {
         }
     }
     eprintln!("[PASS] q4_cert_head_exact_0ulp_forbid_and_sanitizer: M=10, tie-break & forbid_id 0-ULP exact");
+}
+
+#[test]
+#[ignore = "requires physical Blackwell GPU (sm_120/sm_121) for masked CertHead #806 verification"]
+fn q4_cert_head_masked_0ulp_edge_cases_806() {
+    use crate::grammar::AllowBitset;
+
+    let ctx = Arc::new(CudaContextHandle::init(0).expect("CUDA init"));
+    let fns = Q4Kernels::compile(&ctx).expect("compile Q4Kernels");
+
+    let mut rng = 0x8060_CAFE_BABE_1234u64;
+    let mut h_w = vec![0u16; Q4_VOCAB * Q4_D];
+    for r in 0..Q4_VOCAB {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let base_s = (((rng >> 32) as i32) % 64) as f32 * 0.004;
+        for c in (0..Q4_D).step_by(8) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            for k in 0..8 {
+                let v = ((((rng >> (k * 8)) & 0xFF) as i32 - 128) as f32) * 0.002 + base_s * 0.05;
+                h_w[r * Q4_D + c + k] = crate::cuda_ffi::f32_to_bf16_rn_scalar(v);
+            }
+        }
+    }
+    // Plant huge positive weights in rows `0` and `1` so any buggy fixed fallback seed `0`/`1`
+    // would immediately beat legitimate rows when `0` and `1` are disallowed!
+    for r in [0usize, 1usize] {
+        for c in 0..Q4_D {
+            h_w[r * Q4_D + c] = crate::cuda_ffi::f32_to_bf16_rn_scalar(0.75);
+        }
+    }
+    // Exact tie pair: copy row `12345` into `67890`.
+    let (left, right) = h_w.split_at_mut(67890 * Q4_D);
+    right[..Q4_D].copy_from_slice(&left[12345 * Q4_D..12346 * Q4_D]);
+
+    let d_w = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(h_w.as_ptr().cast(), h_w.len() * 2)
+    })
+    .expect("upload d_w");
+    let h_gamma = vec![crate::cuda_ffi::f32_to_bf16_rn_scalar(1.0); 4 * Q4_D];
+    let d_gamma = DeviceBuf::from_host_bytes(&ctx, unsafe {
+        core::slice::from_raw_parts(h_gamma.as_ptr().cast(), h_gamma.len() * 2)
+    })
+    .expect("upload d_gamma");
+
+    let ch =
+        super::cert_head::Q4CertHeadGpu::try_new(&ctx, fns._module, d_w.ptr, d_gamma.ptr, 0, 0)
+            .expect("calibrate Q4CertHeadGpu")
+            .expect("Q4CertHeadGpu active");
+
+    let think_id = crate::qwen_bpe::QWEN_TOK_THINK_OPEN as usize;
+    let make_x_for_row = |target_r: usize, scale: f32| -> Vec<f32> {
+        let mut x = vec![0.0f32; Q4_D];
+        for c in 0..Q4_D {
+            let w_val = f32::from_bits((h_w[target_r * Q4_D + c] as u32) << 16);
+            x[c] = w_val * scale;
+        }
+        x
+    };
+
+    let d_logits = DeviceBuf::alloc_zeroed(&ctx, Q4_VOCAB * 4).expect("alloc d_logits");
+    let d_out_ref = DeviceBuf::alloc_zeroed(&ctx, 4).expect("alloc d_out_ref");
+    let d_out_ch = DeviceBuf::alloc_zeroed(&ctx, 4).expect("alloc d_out_ch");
+
+    let run_case = |label: &str, h_x: &[f32], bitset: &AllowBitset, forbid: i32| -> (i32, i32) {
+        let d_x = DeviceBuf::from_host_bytes(&ctx, crate::certified_head::f32_slice_bytes(h_x))
+            .expect("upload d_x");
+        let d_bs = DeviceBuf::from_host_bytes(&ctx, unsafe {
+            core::slice::from_raw_parts(bitset.as_u32_slice().as_ptr().cast(), bitset.byte_len())
+        })
+        .expect("upload bitset");
+
+        // Reference: dense BF16 GEMV + `q4_mask_logits_allow_bitset` + optional `forbid` + `q4_argmax_vocab`
+        let mut wp = d_w.ptr;
+        let mut xp = d_x.ptr;
+        let mut yp = d_logits.ptr;
+        let mut rows = Q4_VOCAB as i32;
+        let mut cols = Q4_D as i32;
+        let mut bb = 1i32;
+        let mut po = 0i32;
+        let mut a: [*mut c_void; 7] = [
+            (&mut wp as *mut CUdeviceptr).cast(),
+            (&mut xp as *mut CUdeviceptr).cast(),
+            (&mut yp as *mut CUdeviceptr).cast(),
+            (&mut rows as *mut i32).cast(),
+            (&mut cols as *mut i32).cast(),
+            (&mut bb as *mut i32).cast(),
+            (&mut po as *mut i32).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.bf16_gemv_b8,
+                    (Q4_VOCAB as u32).div_ceil(16),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    a.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "ref gemv_b8",
+            )
+            .unwrap();
+        }
+        let mut lg = d_logits.ptr;
+        let mut aw = d_bs.ptr;
+        let mut am: [*mut c_void; 2] = [
+            (&mut lg as *mut CUdeviceptr).cast(),
+            (&mut aw as *mut CUdeviceptr).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.mask_logits_allow_bitset,
+                    (Q4_VOCAB / 256) as u32,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    am.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "ref mask_allow_bitset",
+            )
+            .unwrap();
+        }
+        if forbid >= 0 {
+            ctx.sync_compute().unwrap();
+            let neg_inf = f32::NEG_INFINITY.to_bits();
+            let dst = d_logits.ptr + (forbid as usize * 4) as u64;
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyHtoD_v2)(dst, (&neg_inf as *const u32).cast(), 4),
+                    "ref mask forbid",
+                )
+                .unwrap();
+            }
+        }
+        let mut out = d_out_ref.ptr;
+        let mut aa: [*mut c_void; 2] = [
+            (&mut lg as *mut CUdeviceptr).cast(),
+            (&mut out as *mut CUdeviceptr).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.argmax_vocab,
+                    1,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    aa.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "ref argmax",
+            )
+            .unwrap();
+        }
+
+        // Masked CertHead (`#806`)
+        ch.enqueue_greedy_masked(
+            &ctx,
+            ctx.compute_stream,
+            d_w.ptr,
+            d_x.ptr,
+            1,
+            d_out_ch.ptr,
+            d_bs.ptr,
+            forbid,
+        )
+        .expect("masked cert_head enqueue");
+        ctx.sync_compute().unwrap();
+
+        let mut ref_id = -1i32;
+        let mut got_id = -1i32;
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)((&mut ref_id as *mut i32).cast(), d_out_ref.ptr, 4),
+                "DtoH ref",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)((&mut got_id as *mut i32).cast(), d_out_ch.ptr, 4),
+                "DtoH got",
+            )
+            .unwrap();
+        }
+        let sus_cnt = ch.read_last_suspect_counts(&ctx, 1).unwrap()[0];
+        assert_eq!(
+            got_id, ref_id,
+            "[{label}] 0-ULP mismatch: masked_cert_head={got_id} vs dense_ref={ref_id} (suspects={sus_cnt})"
+        );
+        (got_id, sus_cnt)
+    };
+
+    // Case 1: Global max (row 0 & row 1 & row 1000) disallowed -> must pick best eligible row
+    {
+        let mut bs = AllowBitset::new_empty(Q4_VOCAB);
+        for v in 2..Q4_VOCAB {
+            if v != 1000 {
+                bs.allow(v);
+            }
+        }
+        let x_pos = vec![1.0f32; Q4_D]; // strongly favors planted rows 0 and 1!
+        let (got, _) = run_case("id_0_1_disallowed_huge_weights", &x_pos, &bs, -1);
+        assert!(got >= 2 && got != 1000, "picked disallowed token {got}");
+
+        let x_1000 = make_x_for_row(1000, 10.0);
+        let (got2, _) = run_case("global_max_1000_disallowed", &x_1000, &bs, -1);
+        assert!(got2 >= 2 && got2 != 1000, "picked disallowed max {got2}");
+    }
+
+    // Case 2: Exact ties (`12345` vs `67890`): both allowed -> `12345`; `12345` disallowed -> `67890`
+    {
+        let x_tie = make_x_for_row(12345, 8.0);
+        let mut bs_both = AllowBitset::new_empty(Q4_VOCAB);
+        for v in 2..Q4_VOCAB {
+            bs_both.allow(v);
+        }
+        let (g1, _) = run_case("tie_both_allowed", &x_tie, &bs_both, -1);
+        assert_eq!(g1, 12345);
+
+        let mut bs_only_hi = AllowBitset::new_empty(Q4_VOCAB);
+        for v in 2..Q4_VOCAB {
+            if v != 12345 {
+                bs_only_hi.allow(v);
+            }
+        }
+        let (g2, _) = run_case("tie_lower_disallowed", &x_tie, &bs_only_hi, -1);
+        assert_eq!(g2, 67890);
+    }
+
+    // Case 3: Exactly 1 eligible token (far from 0/1)
+    {
+        let mut bs = AllowBitset::new_empty(Q4_VOCAB);
+        bs.allow(123457);
+        let x = make_x_for_row(5000, 8.0);
+        let (g, _) = run_case("single_eligible_123457", &x, &bs, -1);
+        assert_eq!(g, 123457);
+    }
+
+    // Case 4: Empty eligible set (all-zero bitset AND single bit equal to `forbid_id`)
+    {
+        let bs_empty = AllowBitset::new_empty(Q4_VOCAB);
+        let x = make_x_for_row(5000, 8.0);
+        let (g0, _) = run_case("empty_allow_bitset", &x, &bs_empty, -1);
+        assert_eq!(g0, 0);
+
+        let mut bs_only_forbid = AllowBitset::new_empty(Q4_VOCAB);
+        bs_only_forbid.allow(think_id);
+        let (g1, _) = run_case(
+            "only_forbid_id_allowed",
+            &x,
+            &bs_only_forbid,
+            think_id as i32,
+        );
+        assert_eq!(g1, 0);
+    }
+
+    // Case 5: `forbid_id` allowed in bitset but excluded by `forbid_id`
+    {
+        let mut bs = AllowBitset::new_empty(Q4_VOCAB);
+        for v in 2..Q4_VOCAB {
+            bs.allow(v);
+        }
+        let x_think = make_x_for_row(think_id, 12.0);
+        let (g_allow, _) = run_case("think_allowed", &x_think, &bs, -1);
+        assert_eq!(g_allow, think_id as i32);
+        let (g_forbid, _) = run_case("think_forbidden", &x_think, &bs, think_id as i32);
+        assert_ne!(g_forbid, think_id as i32);
+        assert!(g_forbid >= 2);
+    }
+
+    // Case 6: Suspect-buffer overflow (`cnt > 16384`): `x = 0` forces ALL eligible rows to tie at `0.0`!
+    // Disallow `0..=500` so Stage 4 overflow fallback MUST exclude `0..=500` and return `501`!
+    {
+        let mut bs = AllowBitset::new_empty(Q4_VOCAB);
+        for v in 501..Q4_VOCAB {
+            bs.allow(v);
+        }
+        let x_zero = vec![0.0f32; Q4_D];
+        let (g_ovf, sus_cnt) = run_case("suspect_overflow_full_fallback", &x_zero, &bs, -1);
+        assert!(
+            sus_cnt > 16_384,
+            "expected suspect overflow > 16384, got {sus_cnt}"
+        );
+        assert_eq!(
+            g_ovf, 501,
+            "overflow fallback must pick smallest eligible ID 501"
+        );
+    }
+
+    eprintln!("[PASS] q4_cert_head_masked_0ulp_edge_cases_806: all 6 masked CertHead edge cases 0-ULP exact");
+}
+
+#[test]
+#[ignore = "requires physical Blackwell GPU + Q4_TEST_WEIGHTS_DIR for lazy read_logits & Graph replay #806"]
+fn q4_cert_head_masked_lazy_read_logits_and_graph_806() {
+    use crate::grammar::AllowBitset;
+    use crate::qwen_bpe::QwenBpeTokenizer;
+    use crate::serving::pipeline::build_japanese_script_allow_bitset;
+
+    let model_dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("set Q4_TEST_WEIGHTS_DIR");
+    let path = std::path::Path::new(&model_dir);
+    let tok_path = if path.join("tokenizer.json").exists() {
+        path.join("tokenizer.json")
+    } else {
+        path.join("tokenizer-compat").join("tokenizer.json")
+    };
+    let tok = QwenBpeTokenizer::load_from_file(&tok_path).expect("load tokenizer");
+    let (ja_bs, dis_cnt) = build_japanese_script_allow_bitset(
+        Q4_VOCAB,
+        |id| tok.is_special_token(id),
+        |id| tok.decode_token_bytes(id),
+    );
+    assert!(
+        dis_cnt > 50_000,
+        "expected >50k disallowed JA tokens, got {dis_cnt}"
+    );
+
+    let mut alt_bs = AllowBitset::new_empty(Q4_VOCAB);
+    for v in (0..Q4_VOCAB).step_by(3) {
+        alt_bs.allow(v);
+    }
+
+    let prompt = "日本の量子コンピュータ研究と半導体技術の最新動向について簡潔に説明してください。";
+    let prompt_ids = tok.encode(prompt);
+
+    // Load two engines: `eng_masked` (CertHead ON) vs `eng_ref` (CertHead OFF, dense BF16 lm_head).
+    // Note: run sequentially so VRAM fits comfortably even on 32 GB cards.
+    let run_sequence = |disable_cert_head: bool| -> (Vec<u32>, Vec<Vec<f32>>, Vec<u32>, Vec<f32>) {
+        if disable_cert_head {
+            std::env::set_var("LEANSONIC_CERT_HEAD", "0");
+        } else {
+            std::env::remove_var("LEANSONIC_CERT_HEAD");
+        }
+        let mut eng = Qwen4GpuEngine::load_from_dir(path, 2048).expect("load engine");
+        eng.forbid_thinking = true;
+        eng.set_allow_bitset(&ja_bs).expect("set ja_bs");
+
+        // Request 1: prefill -> 4 masked Graph-replayed steps, verifying lazy `read_logits()`
+        // after subsequent `set_allow_bitset(&alt_bs)` and `clear_allow_bitset()`, plus toggle off/on!
+        let mut cur = eng.prefill_slot(0, &prompt_ids).expect("prefill");
+        let mut seq1 = vec![cur];
+        let mut snaps: Vec<Vec<f32>> = Vec::new();
+
+        // Step 0 (captures masked Graph) -> overwrite mask to `alt_bs` -> lazy `read_logits()` MUST reflect `ja_bs`!
+        cur = eng.forward_token(cur, true).expect("step 0");
+        seq1.push(cur);
+        eng.set_allow_bitset(&alt_bs).expect("overwrite alt_bs");
+        snaps.push(eng.read_logits().expect("lazy read_logits after overwrite"));
+
+        // Step 1 (replays masked Graph with `alt_bs`!) -> `clear_allow_bitset()` -> lazy `read_logits()` MUST reflect `alt_bs`!
+        cur = eng.forward_token(cur, true).expect("step 1");
+        seq1.push(cur);
+        eng.clear_allow_bitset();
+        snaps.push(eng.read_logits().expect("lazy read_logits after clear"));
+
+        // Step 2 (code-fence unlocked / unmasked Graph!) -> re-enable `ja_bs` -> lazy `read_logits()` MUST reflect UNMASKED!
+        cur = eng.forward_token(cur, true).expect("step 2");
+        seq1.push(cur);
+        eng.set_allow_bitset(&ja_bs).expect("re-enable ja_bs");
+        snaps.push(eng.read_logits().expect("lazy read_logits after re-enable"));
+
+        // Steps 3..12 (re-entered `ja_bs` masked Graph replay for 10 steps)
+        for s in 3..13 {
+            cur = eng
+                .forward_token(cur, true)
+                .unwrap_or_else(|e| panic!("step {s}: {e}"));
+            seq1.push(cur);
+        }
+        snaps.push(
+            eng.read_logits()
+                .expect("lazy read_logits after 10 ja steps"),
+        );
+
+        // Request 2 (sequential request after `reset()`): verify clean state & mask replay!
+        eng.reset().expect("reset");
+        eng.set_allow_bitset(&ja_bs).expect("set ja_bs req2");
+        let mut cur2 = eng.prefill_slot(0, &prompt_ids).expect("prefill req2");
+        let mut seq2 = vec![cur2];
+        for s in 0..8 {
+            cur2 = eng
+                .forward_token(cur2, true)
+                .unwrap_or_else(|e| panic!("req2 step {s}: {e}"));
+            seq2.push(cur2);
+        }
+        let snap2 = eng.read_logits().expect("req2 read_logits");
+        (seq1, snaps, seq2, snap2)
+    };
+
+    let (got_seq1, got_snaps, got_seq2, got_snap2) = run_sequence(false);
+    let (ref_seq1, ref_snaps, ref_seq2, ref_snap2) = run_sequence(true);
+    std::env::remove_var("LEANSONIC_CERT_HEAD");
+
+    assert_eq!(got_seq1, ref_seq1, "Request 1 generated token IDs diverged");
+    assert_eq!(got_seq2, ref_seq2, "Request 2 generated token IDs diverged");
+    for (i, (g, r)) in got_snaps.iter().zip(ref_snaps.iter()).enumerate() {
+        assert_eq!(g.len(), r.len());
+        let mismatches = g
+            .iter()
+            .zip(r.iter())
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            mismatches, 0,
+            "Lazy read_logits snapshot #{i} had {mismatches} ULP mismatches!"
+        );
+    }
+    let m2 = got_snap2
+        .iter()
+        .zip(ref_snap2.iter())
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(m2, 0, "Request 2 lazy read_logits had {m2} ULP mismatches!");
+    eprintln!(
+        "[PASS] q4_cert_head_masked_lazy_read_logits_and_graph_806: 100% 0-ULP across mask overwrite, clear, toggle, Graph replay, and sequential reset"
+    );
 }
 
 #[test]

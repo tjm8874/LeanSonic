@@ -1,0 +1,146 @@
+{
+  "schema": "leansonic.certhead_allow_bitset_receipt.v1",
+  "date_utc": "2026-12-13",
+  "issue": 806,
+  "hardware": {
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "arch": "sm_120a",
+    "driver": "595.99.02"
+  },
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "quant": "Official NVFP4",
+    "lm_head": "BF16",
+    "cert_head": "resident",
+    "kv_mode": "nvfp4",
+    "spec_k": 0,
+    "concurrency": 1,
+    "moe_residency": "40/40 VRAM + 0/40 HostPinned"
+  },
+  "vram": {
+    "arm_a_gib": 22.21,
+    "arm_b_gib": 22.21,
+    "extra_device_buffer_bytes": 31040,
+    "extra_device_buffer_budget_bytes": 65536,
+    "peak_delta_mib": 0.03,
+    "peak_delta_budget_mib": 2.0,
+    "oom": 0,
+    "extra_spill_layers": 0
+  },
+  "nsys_head_breakdown_511_steps": {
+    "arm_a_decode_head_ms": 435.751,
+    "arm_a_decode_head_us_per_step": 852.74,
+    "arm_b_decode_head_ms": 144.914,
+    "arm_b_decode_head_us_per_step_mean": 283.59,
+    "arm_b_decode_head_us_per_step_median": 262.80,
+    "mean_reduction_pct": -66.74,
+    "median_reduction_pct": -69.18,
+    "arm_b_components_ms": {
+      "q4_cert_head_prep_act_nvfp4": 1.484,
+      "q4_cert_head_proxy_scan_mxf4_masked": 125.328,
+      "q4_cert_head_seed_cutoff_masked": 1.800,
+      "q4_cert_head_prune_ballot_masked": 2.784,
+      "q4_cert_head_exact_verify_masked": 12.593,
+      "dtod_snapshot_x_and_bitset": 0.925
+    }
+  },
+  "abba_results": [
+    {
+      "name": "ja_prose_512",
+      "script_filter": "ja",
+      "effort": "none",
+      "prompt_tokens": 499,
+      "completion_tokens": 512,
+      "mask_active_pct": 100.0,
+      "n": 5,
+      "arm_a_samples_tok_s": [244.78, 244.65, 244.25, 244.65, 244.64],
+      "arm_b_samples_tok_s": [284.72, 284.78, 284.82, 284.10, 284.10],
+      "arm_a_median_tok_s": 244.65,
+      "arm_b_median_tok_s": 284.72,
+      "delta_pct": 16.38,
+      "wins": 5,
+      "sha256_prefix": "ff9cb01fce669a30",
+      "zero_ulp_exact": true
+    },
+    {
+      "name": "ja_prose_4k",
+      "script_filter": "ja",
+      "effort": "none",
+      "prompt_tokens": 4902,
+      "completion_tokens": 512,
+      "mask_active_pct": 100.0,
+      "n": 5,
+      "arm_a_samples_tok_s": [225.65, 225.91, 225.83, 225.70, 225.48],
+      "arm_b_samples_tok_s": [257.90, 258.49, 258.21, 257.74, 258.07],
+      "arm_a_median_tok_s": 225.70,
+      "arm_b_median_tok_s": 258.07,
+      "delta_pct": 14.34,
+      "wins": 5,
+      "sha256_prefix": "5110227af164e5e6",
+      "zero_ulp_exact": true
+    },
+    {
+      "name": "filter_off_512",
+      "script_filter": "off",
+      "effort": "none",
+      "prompt_tokens": 499,
+      "completion_tokens": 512,
+      "mask_active_pct": 0.0,
+      "n": 5,
+      "arm_a_samples_tok_s": [284.48, 284.55, 284.42, 284.01, 283.88],
+      "arm_b_samples_tok_s": [284.16, 284.50, 283.79, 284.45, 283.92],
+      "arm_a_median_tok_s": 284.42,
+      "arm_b_median_tok_s": 284.16,
+      "delta_pct": -0.09,
+      "wins": 2,
+      "sha256_prefix": "ff9cb01fce669a30",
+      "zero_ulp_exact": true
+    },
+    {
+      "name": "rust_quicksort_ja",
+      "script_filter": "ja",
+      "effort": "none",
+      "prompt_tokens": 66,
+      "completion_tokens": 512,
+      "code_fence_unlock_verified": true,
+      "n": 5,
+      "arm_a_samples_tok_s": [290.11, 290.05, 289.92, 290.16, 290.13],
+      "arm_b_samples_tok_s": [292.88, 292.32, 292.78, 292.36, 292.64],
+      "arm_a_median_tok_s": 290.11,
+      "arm_b_median_tok_s": 292.64,
+      "delta_pct": 0.87,
+      "wins": 5,
+      "sha256_prefix": "d57a199a68620936",
+      "zero_ulp_exact": true
+    },
+    {
+      "name": "mixed_ja_en_inline_think_on",
+      "script_filter": "ja",
+      "effort": "low",
+      "prompt_tokens": 74,
+      "completion_tokens": 512,
+      "n": 3,
+      "arm_a_samples_tok_s": [255.45, 255.83, 255.89],
+      "arm_b_samples_tok_s": [288.39, 288.20, 288.26],
+      "arm_a_median_tok_s": 255.83,
+      "arm_b_median_tok_s": 288.26,
+      "delta_pct": 12.68,
+      "wins": 3,
+      "sha256_prefix": "8f6027cc4626f00a",
+      "zero_ulp_exact": true
+    }
+  ],
+  "sanitizers_and_tests": {
+    "edge_cases_memcheck_padding_65536_errors": 0,
+    "edge_cases_synccheck_errors": 0,
+    "cli_ja_memcheck_padding_65536_errors": 0,
+    "lazy_read_logits_and_graph_0ulp_pass": true,
+    "cubin_sm_120a_clean": true,
+    "cubin_sm_121a_clean": true
+  },
+  "lean_theorems_added": [
+    "LeanSonic.Proofs.CertifiedHead.masked_cert_head_preserves_eligible_argmax_806",
+    "LeanSonic.Proofs.CertifiedHead.masked_cert_head_fixed_seed_zero_unsound_806",
+    "LeanSonic.Proofs.CertifiedHead.masked_cert_head_snapshot_vram_budget_806"
+  ]
+}
