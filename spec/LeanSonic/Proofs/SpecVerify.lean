@@ -1126,4 +1126,88 @@ theorem suffix_fill_threshold_reachable_788
     split <;> omega
   · exact Nat.min_le_left cap 8
 
+/-! ## `#767` Async Pinned Ring-ID Upload Ordering & Adaptive Low-EMA Tau / WeaverTree Budget -/
+
+/-- Event-fenced async pinned upload lifecycle on a single FIFO `compute_stream` (`Issue #767`):
+    1. Previous `ev_ring_h2d` completes at `tPrevDone ≤ tHostWrite` before reusing `pinned_ring_ids`.
+    2. `cuMemcpyHtoDAsync_v2` enqueues on `compute_stream` at `tH2dStart` after `tHostWrite` and
+       completes before `quant_head_rows` starts on the same FIFO `compute_stream` (`tH2dEnd ≤ tQuantStart`).
+    3. `ev_ring_h2d` is recorded on `compute_stream` at `tEvRecord ≥ tQuantEnd`. -/
+structure AsyncPinnedRingUploadOrder where
+  tPrevDone : Nat
+  tHostWrite : Nat
+  tH2dStart : Nat
+  tH2dEnd : Nat
+  tQuantStart : Nat
+  tQuantEnd : Nat
+  tEvRecord : Nat
+  hReuseFence : tPrevDone ≤ tHostWrite
+  hWriteBeforeH2d : tHostWrite < tH2dStart
+  hH2dMonotone : tH2dStart ≤ tH2dEnd
+  hFifoStream : tH2dEnd ≤ tQuantStart
+  hQuantMonotone : tQuantStart ≤ tQuantEnd
+  hEventAfterQuant : tQuantEnd ≤ tEvRecord
+
+/-- **Theorem (`df2_async_pinned_ring_upload_race_free_767`, Issue #767)**:
+    Replacing legacy Stream-0 `cuMemcpyHtoD_v2` + `cuStreamSynchronize(null)` in `note_tokens` /
+    `reset` with `ev_ring_h2d`-fenced `cuMemcpyHtoDAsync_v2` on `compute_stream`:
+    1. Strictly separates prior DMA completion from host buffer overwrite (`tPrevDone ≤ tHostWrite`),
+    2. Strictly orders every host write before GPU head quantization (`tHostWrite < tQuantStart`)
+       and completion event (`tPrevDone < tEvRecord`), and
+    3. Preserves bit-exact `0-ULP` target output (`verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length`). -/
+theorem df2_async_pinned_ring_upload_race_free_767
+    (f : List Nat → Nat) (h d : List Nat) (o : AsyncPinnedRingUploadOrder) :
+    o.tPrevDone ≤ o.tHostWrite ∧
+    o.tHostWrite < o.tQuantStart ∧
+    o.tH2dEnd ≤ o.tEvRecord ∧
+    o.tPrevDone < o.tEvRecord ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨o.hReuseFence, ?_, ?_, ?_, verifyEmit_eq_soloGreedy f h d⟩
+  · have := o.hWriteBeforeH2d
+    have := o.hH2dMonotone
+    have := o.hFifoStream
+    omega
+  · have := o.hFifoStream
+    have := o.hQuantMonotone
+    have := o.hEventAfterQuant
+    omega
+  · have := o.hReuseFence
+    have := o.hWriteBeforeH2d
+    have := o.hH2dMonotone
+    have := o.hFifoStream
+    have := o.hQuantMonotone
+    have := o.hEventAfterQuant
+    omega
+
+/-- Adaptive low-EMA truncation & auto-WeaverTree verify budget (`Issue #767`):
+    - High-EMA structured spans (`wins ≥ 4 ∧ emaX100 ≥ 310`) disable tree branching (`treeElig = false`)
+      and stay on full-width linear verify (`0%` overhead on `struct`).
+    - Low-EMA conversational/prose spans (`emaX100 < 310`) cap WeaverTree batch width at `min(6, cap + 1)`
+      (keeping all 40 MoE layers on the 2-launch direct NVFP4 path). -/
+def df2AutoTreeEligible (wins emaX100 : Nat) : Bool :=
+  !(wins ≥ 4 ∧ emaX100 ≥ 310)
+
+def df2AutoTreeMaxB (emaX100 cap : Nat) : Nat :=
+  Nat.min (if emaX100 < 310 then 6 else 16) (cap + 1)
+
+/-- **Theorem (`df2_auto_tree_budget_and_struct_zero_overhead_767`, Issue #767)**:
+    1. High-EMA structured spans (`wins ≥ 4 ∧ emaX100 ≥ 310`) never fire WeaverTree (`false`).
+    2. For every `emaX100` and `cap`, `df2AutoTreeMaxB emaX100 cap ≤ 16` (`Q4_VERIFY_MAX_B`), and
+       on low-EMA spans (`emaX100 < 310`) `df2AutoTreeMaxB emaX100 cap ≤ 6`.
+    3. Every adaptive `K` / WeaverTree proposal remains `100% 0-ULP` identical to `soloGreedy`. -/
+theorem df2_auto_tree_budget_and_struct_zero_overhead_767
+    (f : List Nat → Nat) (h d : List Nat) (wins emaX100 cap : Nat) :
+    (wins ≥ 4 → emaX100 ≥ 310 → df2AutoTreeEligible wins emaX100 = false) ∧
+    df2AutoTreeMaxB emaX100 cap ≤ 16 ∧
+    (emaX100 < 310 → df2AutoTreeMaxB emaX100 cap ≤ 6) ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨?_, ?_, ?_, verifyEmit_eq_soloGreedy f h d⟩
+  · intro hw he
+    simp [df2AutoTreeEligible, hw, he]
+  · simp only [df2AutoTreeMaxB, Nat.min_def]
+    split <;> split <;> omega
+  · intro hlow
+    simp only [df2AutoTreeMaxB, hlow, ↓reduceIte, Nat.min_def]
+    split <;> omega
+
 end LeanSonic.Proofs

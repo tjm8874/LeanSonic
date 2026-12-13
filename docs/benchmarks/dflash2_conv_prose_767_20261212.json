@@ -1,0 +1,136 @@
+{
+  "schema_version": "1.0",
+  "issue": 767,
+  "date_utc": "2026-12-12",
+  "base_sha": "1ad8ee0",
+  "model": "Qwen4-35B-A3B Official NVFP4 (PresetB-Q6Q8 + DFlash 2 + optional MTP)",
+  "hardware": {
+    "flagship": {
+      "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "arch": "sm_120a",
+      "sms": 110,
+      "l2_mib": 96,
+      "driver": "595.99.02"
+    },
+    "consumer_16gb": {
+      "gpu": "NVIDIA GeForce RTX 5070 Ti 16GB",
+      "arch": "sm_120a",
+      "sms": 70,
+      "vram_used_gib": 13.63,
+      "vram_total_gib": 15.47,
+      "driver": "595.99.02"
+    }
+  },
+  "pro5000_abba_n5_gen256": {
+    "conv_int8": {
+      "zero_ulp": true,
+      "cold_a_tok_s": 361.9,
+      "cold_b_tok_s": 384.7,
+      "cold_delta_pct": 6.30,
+      "cold_wins": "5/5",
+      "warm_a_tok_s": 375.9,
+      "warm_b_tok_s": 400.2,
+      "warm_delta_pct": 6.46,
+      "warm_wins": "5/5",
+      "tok_per_win_a": 1.96,
+      "tok_per_win_b": 2.20,
+      "accept_pct_a": 47.2,
+      "accept_pct_b": 50.7
+    },
+    "conv_nvfp4": {
+      "zero_ulp": true,
+      "cold_a_tok_s": 404.5,
+      "cold_b_tok_s": 416.9,
+      "cold_delta_pct": 3.07,
+      "cold_wins": "5/5",
+      "warm_a_tok_s": 423.0,
+      "warm_b_tok_s": 435.5,
+      "warm_delta_pct": 2.96,
+      "warm_wins": "5/5",
+      "tok_per_win_a": 2.30,
+      "tok_per_win_b": 2.41,
+      "accept_pct_a": 51.4,
+      "accept_pct_b": 54.8
+    },
+    "prose_nvfp4": {
+      "zero_ulp": true,
+      "cold_a_tok_s": 353.9,
+      "cold_b_tok_s": 361.1,
+      "cold_delta_pct": 2.03,
+      "cold_wins": "5/5",
+      "warm_a_tok_s": 366.3,
+      "warm_b_tok_s": 373.2,
+      "warm_delta_pct": 1.88,
+      "warm_wins": "5/5",
+      "tok_per_win_a": 1.89,
+      "tok_per_win_b": 1.99,
+      "accept_pct_a": 45.8,
+      "accept_pct_b": 46.9
+    },
+    "prose_int8": {
+      "zero_ulp": true,
+      "cold_a_tok_s": 346.8,
+      "cold_b_tok_s": 348.2,
+      "cold_delta_pct": 0.40,
+      "cold_wins": "5/5",
+      "warm_a_tok_s": 358.1,
+      "warm_b_tok_s": 359.0,
+      "warm_delta_pct": 0.25,
+      "warm_wins": "5/5",
+      "tok_per_win_a": 1.83,
+      "tok_per_win_b": 1.90,
+      "accept_pct_a": 44.1,
+      "accept_pct_b": 45.2
+    },
+    "struct_nvfp4": {
+      "zero_ulp": true,
+      "cold_a_tok_s": 1042.3,
+      "cold_b_tok_s": 1044.5,
+      "cold_delta_pct": 0.21,
+      "cold_wins": "5/5",
+      "warm_a_tok_s": 1070.5,
+      "warm_b_tok_s": 1071.5,
+      "warm_delta_pct": 0.09,
+      "warm_wins": "5/5",
+      "tok_per_win_a": 7.73,
+      "tok_per_win_b": 7.73,
+      "accept_pct_a": 97.8,
+      "accept_pct_b": 97.8
+    },
+    "struct_int8": {
+      "zero_ulp": true,
+      "cold_a_tok_s": 1005.9,
+      "cold_b_tok_s": 1009.1,
+      "cold_delta_pct": 0.32,
+      "cold_wins": "5/5",
+      "warm_a_tok_s": 1038.8,
+      "warm_b_tok_s": 1038.5,
+      "warm_delta_pct": -0.03,
+      "warm_wins": "1/5",
+      "tok_per_win_a": 7.50,
+      "tok_per_win_b": 7.50,
+      "accept_pct_a": 95.3,
+      "accept_pct_b": 95.3
+    }
+  },
+  "pro5000_gen1024": {
+    "conv_nvfp4": { "zero_ulp": true, "cold_a_tok_s": 455.3, "cold_b_tok_s": 463.1, "warm_a_tok_s": 465.5, "warm_b_tok_s": 473.6, "accept_pct_a": 56.4, "accept_pct_b": 60.0 },
+    "conv_int8": { "zero_ulp": true, "cold_a_tok_s": 399.3, "cold_b_tok_s": 407.0, "warm_a_tok_s": 407.2, "warm_b_tok_s": 415.1, "accept_pct_a": 52.0, "accept_pct_b": 54.6 },
+    "prose_nvfp4": { "zero_ulp": true, "cold_a_tok_s": 360.2, "cold_b_tok_s": 360.8, "warm_a_tok_s": 366.6, "warm_b_tok_s": 367.5, "accept_pct_a": 48.9, "accept_pct_b": 49.1 },
+    "prose_int8": { "zero_ulp": true, "cold_a_tok_s": 343.1, "cold_b_tok_s": 348.3, "warm_a_tok_s": 348.5, "warm_b_tok_s": 354.1, "accept_pct_a": 47.9, "accept_pct_b": 47.8 }
+  },
+  "rtx5070ti_16gb_abba_n3_gen128": {
+    "conv_nvfp4": { "zero_ulp": true, "oom": 0, "cold_a_tok_s": 162.1, "cold_b_tok_s": 169.2, "cold_delta_pct": 4.38, "warm_a_tok_s": 199.8, "warm_b_tok_s": 206.1, "warm_delta_pct": 3.15, "wins": "3/3" },
+    "prose_nvfp4": { "zero_ulp": true, "oom": 0, "cold_a_tok_s": 95.0, "cold_b_tok_s": 104.7, "cold_delta_pct": 10.21, "warm_a_tok_s": 96.2, "warm_b_tok_s": 106.0, "warm_delta_pct": 10.19, "wins": "3/3" }
+  },
+  "gates": {
+    "lean4_theorems": 2992,
+    "lean4_modules": 42,
+    "lean4_sorry": 0,
+    "lean4_custom_axioms": 0,
+    "independent_kernels": "leanchecker + con-ron --verified PASS",
+    "sass_sm120a_sm121a": "PASS (STACK: 0)",
+    "memcheck_padding_65536_errors": 0,
+    "synccheck_errors": 0
+  }
+}

@@ -349,13 +349,13 @@ extern "C" __global__ void q4_df2_block_init(
     float* __restrict__ x,                // [8, 2048]
     const int32_t* __restrict__ step_meta) { // optional [anchor, pos0, lo, hi]
     pdl_wait();
-    pdl_trigger();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;          // 0..255 (`256 * 8 = 2048` BF16s!)
     float* out = x + static_cast<size_t>(t) * kD;
     if (t > 0 && use_cache) {
         reinterpret_cast<float4*>(out)[tid]          = reinterpret_cast<const float4*>(mask_row)[tid];
         reinterpret_cast<float4*>(out)[tid + 256]    = reinterpret_cast<const float4*>(mask_row)[tid + 256];
+        pdl_trigger();
         return;
     }
     const int eff_anchor = (step_meta != nullptr) ? step_meta[0] : anchor;
@@ -377,6 +377,7 @@ extern "C" __global__ void q4_df2_block_init(
         reinterpret_cast<float4*>(mask_row)[tid * 2 + 0] = a;
         reinterpret_cast<float4*>(mask_row)[tid * 2 + 1] = b;
     }
+    pdl_trigger();
 }
 
 // 2. `xn = rms_norm(x) * nw` (FP32 + Q8_64) for all 8 block rows (`8 * 32 = 256` groups -> Grid `32`, Block `256`).
@@ -387,7 +388,6 @@ extern "C" __global__ void q4_df2_norm_quant8(
     uint32_t* __restrict__ xq,            // [8, 512]
     float* __restrict__ xs) {             // [8, 32]
     pdl_wait();
-    pdl_trigger();
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * 8 + (threadIdx.x >> 5); // 0..255
     const int t = gw >> 5;                              // 0..7 (`kD / 64 = 32`)
@@ -406,6 +406,7 @@ extern "C" __global__ void q4_df2_norm_quant8(
     const float v0 = xv.x * inv * wv.x, v1 = xv.y * inv * wv.y;
     *reinterpret_cast<float2*>(xn + static_cast<size_t>(t) * kD + c) = make_float2(v0, v1);
     df2_quant_group(v0, v1, lane, xq + static_cast<size_t>(t) * (kD / 4), xs + t * (kD / 64), c64);
+    pdl_trigger();
 }
 
 // 3. `rms_norm(sum_s x_s[r]) * w` -> Q8_64 (+ optional FP32 `xn_out`) for `rows` rows. Grid `rows`, Block `256`.
@@ -464,7 +465,6 @@ extern "C" __global__ void q4_df2_conv2_quant(
     uint32_t* __restrict__ xq,            // [8, 512]
     float* __restrict__ xs) {             // [8, 32]
     pdl_wait();
-    pdl_trigger();
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int t = gw >> 5;
@@ -488,6 +488,7 @@ extern "C" __global__ void q4_df2_conv2_quant(
         v1 += (b1.y + d1) * z1.y;
     }
     df2_quant_group(v0, v1, lane, xq + static_cast<size_t>(t) * (kD / 4), xs + t * (kD / 64), c64);
+    pdl_trigger();
 }
 
 // 5. Dynamic 2-tap group-16 causal post-conv residual. Grid `(8, 8)`, Block `256`.
@@ -499,7 +500,6 @@ extern "C" __global__ void q4_df2_conv2_post(
     const float* __restrict__ base,       // [4, 2048]
     float* __restrict__ x) {              // [8, 2048]
     pdl_wait();
-    pdl_trigger();
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int t = blockIdx.y;
     const int g = c >> 4;
@@ -518,6 +518,7 @@ extern "C" __global__ void q4_df2_conv2_post(
     float a = (base[2 * kD + c] + d2) * z0;
     if (t > 0) a += (base[3 * kD + c] + d3) * z1;
     x[static_cast<size_t>(t) * kD + c] += a;
+    pdl_trigger();
 }
 
 // 6. INT8 Tensor Core (`mma.sync.m16n8k32.s8`) Split-K Planar Q8_64 GEMM (`slice16 <= 64`, multiple of 4).
@@ -557,7 +558,6 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_gemm_sk(
     const int prow_base = (row_base / seg) * seg_stride + seg_off + (row_base % seg);
 
     pdl_wait();
-    pdl_trigger();
     for (int idx = tid; idx < 8 * slice16; idx += 128) {
         const int t = idx / slice16;
         const int j16 = idx - t * slice16;
@@ -620,6 +620,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_gemm_sk(
         __syncwarp();
     }
 
+    pdl_trigger();
     float* dst = part + static_cast<size_t>(blockIdx.y) * 8 * rows;
     dst[static_cast<size_t>(t0) * rows + row_base + gid] = acc0;
     dst[static_cast<size_t>(t1) * rows + row_base + gid] = acc1;
@@ -648,7 +649,6 @@ extern "C" __global__ void q4_df2_qk_prep(
     int32_t kv_bf16,
     const int32_t* __restrict__ step_meta) {  // optional [anchor, pos0, lo, hi]
     pdl_wait();
-    pdl_trigger();
     __shared__ float smem_hd[128];
     const int hh = blockIdx.x;
     const int r = blockIdx.y;
@@ -686,6 +686,7 @@ extern "C" __global__ void q4_df2_qk_prep(
         q_out[static_cast<size_t>(r) * kDf2Q + col] =
             head_norm_neox_rope128(sum(col), qn_bf16_p, inv_freq64, pos, smem_hd);
     }
+    pdl_trigger();
 }
 
 // 8a. Single-Launch Window Block Attention (`hi - lo <= 1024`, `16` Q heads over `2` KV heads, GQA `8:1`).
@@ -703,7 +704,6 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_attn_q8(
     int32_t is_causal,
     const int32_t* __restrict__ step_meta) {
     pdl_wait();
-    pdl_trigger();
     const int32_t lo = (step_meta != nullptr) ? step_meta[2] : lo_arg;
     const int32_t hi = (step_meta != nullptr) ? step_meta[3] : hi_arg;
     constexpr int kW = 8;
@@ -779,6 +779,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_attn_q8(
         df2_quant_group(smem_out[warp * 64 + lane * 2], smem_out[warp * 64 + lane * 2 + 1], lane,
                         xq + static_cast<size_t>(t) * (kDf2Q / 4), xs + t * (kDf2Q / 64), h * 2 + warp);
     }
+    pdl_trigger();
 }
 
 // 8b. GQA 8x4 Fused Window Attention (`16` fixed KV splits, `32` queries per KV sweep!):
@@ -963,7 +964,6 @@ extern "C" __global__ void q4_df2_silu_quant(
     uint32_t* __restrict__ xq,         // [8, ff / 4]
     float* __restrict__ xs) {          // [8, ff / 64]
     pdl_wait();
-    pdl_trigger();
     const int lane = threadIdx.x & 31;
     const int groups = ff >> 6;
     const int gw = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -983,6 +983,7 @@ extern "C" __global__ void q4_df2_silu_quant(
     }
     df2_quant_group((g.x * ptx_sigmoid(g.x)) * u.x, (g.y * ptx_sigmoid(g.y)) * u.y, lane,
                     xq + static_cast<size_t>(t) * (ff >> 2), xs + static_cast<size_t>(t) * groups, c64);
+    pdl_trigger();
 }
 
 // 10. Gathers 5 target taps `[5, tap_cap, 2048]` rows `row0 .. row0 + rows` into Q8_64 rows of `5 * 2048 = 10240` cols!
@@ -2212,7 +2213,6 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_gemm_sk_q4(
     const int row_base = (blockIdx.x * 4 + warp) * 16;
 
     pdl_wait();
-    pdl_trigger();
     for (int idx = tid; idx < 8 * slice16; idx += 128) {
         const int t = idx / slice16;
         const int j16 = idx - t * slice16;
@@ -2272,6 +2272,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_gemm_sk_q4(
         __syncwarp();
     }
 
+    pdl_trigger();
     float* dst = part + static_cast<size_t>(blockIdx.y) * 8 * rows;
     dst[static_cast<size_t>(t0) * rows + row_base + gid] = acc0;
     dst[static_cast<size_t>(t1) * rows + row_base + gid] = acc1;
