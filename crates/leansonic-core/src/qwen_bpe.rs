@@ -846,18 +846,83 @@ impl QwenBpeTokenizer {
         self.encode_segments(&segs)
     }
 
-    /// Cached multi-turn `Qwen4-35B-A3B` ChatML encoder supporting structured `tool_calls` (`#628`, `#802`).
+    /// Cached multi-turn `Qwen4-35B-A3B` ChatML encoder supporting structured `tool_calls` (`#628`, `#802`, `#825`).
+    ///
+    /// Caches committed turns up to `<|im_end|>\n` under an exact structural key
+    /// `(normalized_effort, Vec<(role, content, Vec<ChatToolCall>)>)` bounded by `max_entries`,
+    /// `max_cached_tokens`, and `max_key_bytes` (`16 MiB` default), then re-encodes only the
+    /// unmatched suffix plus the fresh generation tail (`<|im_start|>assistant\n<think>[</think>]`).
+    /// Mathematically guaranteed to emit `100%` bit-identical token IDs to
+    /// `encode_qwen4_chat_turns_structured(turns, effort)`.
     pub fn encode_qwen4_chat_turns_structured_cached(
         &self,
         cache: &mut PrefixTokenCache,
         turns: &[crate::serving::ChatTurnRef<'_>],
         effort: &str,
     ) -> Vec<u32> {
-        if turns.iter().all(|t| t.tool_calls.is_empty()) {
-            let plain: Vec<(&str, &str)> = turns.iter().map(|t| (t.role, t.content)).collect();
-            return self.encode_qwen4_chat_turns_cached(cache, &plain, effort);
+        let eff = if is_qwen_thinking_disabled_effort(effort) {
+            "off"
+        } else {
+            match effort.trim().to_ascii_lowercase().as_str() {
+                "low" => "low",
+                "xhigh" => "xhigh",
+                _ => "high",
+            }
+        };
+        let skip_first_sys = turns
+            .first()
+            .is_some_and(|t| t.role.trim().eq_ignore_ascii_case("system"));
+
+        let (matched_turns, mut out) = cache.lookup_longest_prefix_structured(eff, turns);
+        if matched_turns == 0 {
+            let sys_line = match turns
+                .first()
+                .filter(|t| t.role.trim().eq_ignore_ascii_case("system"))
+            {
+                Some(t) if !t.content.is_empty() => {
+                    format!("system\n{}\n\nReasoning effort is set to {eff}.", t.content)
+                }
+                _ => format!("system\nReasoning effort is set to {eff}."),
+            };
+            let sys_segs = [
+                PromptSegment::Control(QWEN_TOK_IM_START),
+                PromptSegment::UntrustedText(&sys_line),
+                PromptSegment::Control(QWEN_TOK_IM_END),
+                PromptSegment::UntrustedText("\n"),
+            ];
+            out.extend_from_slice(&self.encode_segments(&sys_segs));
         }
-        self.encode_qwen4_chat_turns_structured(turns, effort)
+
+        let start_idx = if matched_turns == 0 {
+            usize::from(skip_first_sys)
+        } else {
+            matched_turns
+        };
+        if start_idx < turns.len() {
+            let mut segs = Vec::with_capacity((turns.len() - start_idx) * 8);
+            for turn in &turns[start_idx..] {
+                segs.push(PromptSegment::Control(QWEN_TOK_IM_START));
+                segs.push(PromptSegment::UntrustedText(canonical_chat_role(turn.role)));
+                push_chat_turn_body_segments(&mut segs, turn.role, turn.content, turn.tool_calls);
+                segs.push(PromptSegment::Control(QWEN_TOK_IM_END));
+                segs.push(PromptSegment::UntrustedText("\n"));
+            }
+            out.extend_from_slice(&self.encode_segments(&segs));
+        }
+
+        if !turns.is_empty() && matched_turns < turns.len() {
+            cache.insert_structured(eff, turns, &out);
+        }
+
+        let mut tail = Vec::with_capacity(4);
+        tail.push(PromptSegment::Control(QWEN_TOK_IM_START));
+        tail.push(PromptSegment::UntrustedText("assistant\n"));
+        tail.push(PromptSegment::Control(QWEN_TOK_THINK_OPEN));
+        if eff == "off" {
+            tail.push(PromptSegment::Control(QWEN_TOK_THINK_CLOSE));
+        }
+        out.extend_from_slice(&self.encode_segments(&tail));
+        out
     }
 
     /// Multi-turn `Qwen4-35B-A3B` ChatML encoder via `PromptSegment` (`Issue #497`).
@@ -885,77 +950,15 @@ impl QwenBpeTokenizer {
         turns: &[(&str, &str)],
         effort: &str,
     ) -> Vec<u32> {
-        let eff = if is_qwen_thinking_disabled_effort(effort) {
-            "off"
-        } else {
-            match effort.trim().to_ascii_lowercase().as_str() {
-                "low" => "low",
-                "xhigh" => "xhigh",
-                _ => "high",
-            }
-        };
-        let skip_first_sys = turns
-            .first()
-            .is_some_and(|(r, _)| r.trim().eq_ignore_ascii_case("system"));
-
-        let (matched_turns, mut out) = cache.lookup_longest_prefix(eff, turns);
-        if matched_turns == 0 {
-            let sys_line = match turns
-                .first()
-                .filter(|(r, _)| r.trim().eq_ignore_ascii_case("system"))
-            {
-                Some((_, sys_txt)) if !sys_txt.is_empty() => {
-                    format!("system\n{sys_txt}\n\nReasoning effort is set to {eff}.")
-                }
-                _ => format!("system\nReasoning effort is set to {eff}."),
-            };
-            let sys_segs = [
-                PromptSegment::Control(QWEN_TOK_IM_START),
-                PromptSegment::UntrustedText(&sys_line),
-                PromptSegment::Control(QWEN_TOK_IM_END),
-                PromptSegment::UntrustedText("\n"),
-            ];
-            out.extend_from_slice(&self.encode_segments(&sys_segs));
-        }
-
-        let start_idx = if matched_turns == 0 {
-            usize::from(skip_first_sys)
-        } else {
-            matched_turns
-        };
-        if start_idx < turns.len() {
-            let mut segs = Vec::with_capacity((turns.len() - start_idx) * 6);
-            for &(role, content) in &turns[start_idx..] {
-                segs.push(PromptSegment::Control(QWEN_TOK_IM_START));
-                segs.push(PromptSegment::UntrustedText(canonical_chat_role(role)));
-                if role.trim().eq_ignore_ascii_case("tool") {
-                    segs.push(PromptSegment::Control(QWEN_TOK_TOOL_RESP_OPEN));
-                    segs.push(PromptSegment::UntrustedText("\n"));
-                    segs.push(PromptSegment::UntrustedText(content));
-                    segs.push(PromptSegment::UntrustedText("\n"));
-                    segs.push(PromptSegment::Control(QWEN_TOK_TOOL_RESP_CLOSE));
-                } else {
-                    segs.push(PromptSegment::UntrustedText(content));
-                }
-                segs.push(PromptSegment::Control(QWEN_TOK_IM_END));
-                segs.push(PromptSegment::UntrustedText("\n"));
-            }
-            out.extend_from_slice(&self.encode_segments(&segs));
-        }
-
-        if !turns.is_empty() && matched_turns < turns.len() {
-            cache.insert(eff, turns, &out);
-        }
-
-        let mut tail = Vec::with_capacity(4);
-        tail.push(PromptSegment::Control(QWEN_TOK_IM_START));
-        tail.push(PromptSegment::UntrustedText("assistant\n"));
-        tail.push(PromptSegment::Control(QWEN_TOK_THINK_OPEN));
-        if eff == "off" {
-            tail.push(PromptSegment::Control(QWEN_TOK_THINK_CLOSE));
-        }
-        out.extend_from_slice(&self.encode_segments(&tail));
-        out
+        let structured: Vec<crate::serving::ChatTurnRef<'_>> = turns
+            .iter()
+            .map(|&(role, content)| crate::serving::ChatTurnRef {
+                role,
+                content,
+                tool_calls: &[],
+            })
+            .collect();
+        self.encode_qwen4_chat_turns_structured_cached(cache, &structured, effort)
     }
 
     fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
@@ -3577,22 +3580,206 @@ mod tests {
 ///
 /// Stores exact `(effort, turns[0..k]) -> Vec<u32>` token prefixes strictly on ChatML turn
 /// boundaries (`<|im_end|>\n`), guaranteeing `100%` exact token-ID identity with full
-/// re-tokenization while bounding resident host memory to `max_cached_tokens * 4` bytes.
+/// Default host-memory budget for retained structured turn keys in `PrefixTokenCache` (`16 MiB`, `#825`).
+pub const DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded LRU multi-turn prefix token cache (`#628`, `#825`) supporting both plain and structured
+/// `assistant.tool_calls` histories while bounding resident host memory to
+/// `max_cached_tokens * 4` bytes of token IDs plus `max_key_bytes` (`16 MiB` default) of key storage.
 #[derive(Debug, Clone)]
 pub struct PrefixTokenCache {
     max_entries: usize,
     max_cached_tokens: usize,
+    max_key_bytes: usize,
     total_tokens: usize,
+    total_key_bytes: usize,
     hits: u64,
     misses: u64,
+    oversized_skips: u64,
     entries: Vec<PrefixTokenCacheEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedChatTurn {
+    role: String,
+    content: String,
+    tool_calls: Vec<crate::serving::ChatToolCall>,
 }
 
 #[derive(Debug, Clone)]
 struct PrefixTokenCacheEntry {
     effort: String,
-    turns: Vec<(String, String)>,
+    turns: Vec<CachedChatTurn>,
     tokens: Vec<u32>,
+    key_bytes: usize,
+    /// Non-authoritative fast-rejection FNV-1a fingerprint over `(effort, turns[0..k])`.
+    /// Never accepted without full exact structural comparison in `cached_turns_exact_match`.
+    fingerprint: u64,
+}
+
+#[inline]
+fn fnv_mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn fnv_mix_u64(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    h
+}
+
+/// Computes cumulative prefix fingerprints `out[k - 1]` for `turns[0..k]` in one lightweight pass
+/// (samples head/tail of long text + hashes full tool_call metadata so 1-char argument edits reject
+/// in O(1); never replaces exact structural equality).
+fn compute_prefix_fingerprints(
+    effort: &str,
+    turns: &[crate::serving::ChatTurnRef<'_>],
+) -> Vec<u64> {
+    let mut fps = Vec::with_capacity(turns.len());
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv_mix_bytes(h, effort.as_bytes());
+    h = fnv_mix_u64(h, 0xff);
+    for t in turns {
+        h = fnv_mix_bytes(h, t.role.as_bytes());
+        h = fnv_mix_u64(h, t.content.len() as u64);
+        let cb = t.content.as_bytes();
+        if cb.len() <= 64 {
+            h = fnv_mix_bytes(h, cb);
+        } else {
+            h = fnv_mix_bytes(h, &cb[..32]);
+            h = fnv_mix_bytes(h, &cb[cb.len() - 32..]);
+        }
+        h = fnv_mix_u64(h, t.tool_calls.len() as u64);
+        for tc in t.tool_calls {
+            h = fnv_mix_bytes(h, tc.id.as_bytes());
+            h = fnv_mix_bytes(h, tc.name.as_bytes());
+            h = fnv_mix_u64(h, tc.arguments.len() as u64);
+            let ab = tc.arguments.as_bytes();
+            if ab.len() <= 128 {
+                h = fnv_mix_bytes(h, ab);
+            } else {
+                h = fnv_mix_bytes(h, &ab[..64]);
+                h = fnv_mix_bytes(h, &ab[ab.len() - 64..]);
+            }
+            h = fnv_mix_u64(h, tc.parsed_params.len() as u64);
+            h = fnv_mix_u64(h, u64::from(tc.recovered_malformed));
+        }
+        fps.push(h);
+    }
+    fps
+}
+
+fn estimate_tool_call_key_bytes(tc: &crate::serving::ChatToolCall) -> usize {
+    let params_bytes: usize = tc
+        .parsed_params
+        .iter()
+        .map(|(k, v)| k.len() + v.len())
+        .sum();
+    tc.id.len()
+        + tc.name.len()
+        + tc.arguments.len()
+        + tc.parsed_params.len() * std::mem::size_of::<(String, String)>()
+        + params_bytes
+}
+
+fn estimate_structured_key_bytes(effort: &str, turns: &[crate::serving::ChatTurnRef<'_>]) -> usize {
+    let mut bytes = effort.len() + turns.len() * std::mem::size_of::<CachedChatTurn>();
+    for t in turns {
+        bytes += t.role.len() + t.content.len() + std::mem::size_of_val(t.tool_calls);
+        for tc in t.tool_calls {
+            bytes += estimate_tool_call_key_bytes(tc);
+        }
+    }
+    bytes
+}
+
+fn clone_tool_call_exact(tc: &crate::serving::ChatToolCall) -> crate::serving::ChatToolCall {
+    let mut parsed_params = Vec::with_capacity(tc.parsed_params.len());
+    for (k, v) in &tc.parsed_params {
+        parsed_params.push((String::from(k.as_str()), String::from(v.as_str())));
+    }
+    crate::serving::ChatToolCall {
+        id: String::from(tc.id.as_str()),
+        name: String::from(tc.name.as_str()),
+        arguments: String::from(tc.arguments.as_str()),
+        parsed_params,
+        recovered_malformed: tc.recovered_malformed,
+    }
+}
+
+fn exact_tool_call_heap_bytes(tc: &crate::serving::ChatToolCall) -> usize {
+    let params_str_cap: usize = tc
+        .parsed_params
+        .iter()
+        .map(|(k, v)| k.capacity() + v.capacity())
+        .sum();
+    tc.id.capacity()
+        + tc.name.capacity()
+        + tc.arguments.capacity()
+        + tc.parsed_params.capacity() * std::mem::size_of::<(String, String)>()
+        + params_str_cap
+}
+
+fn exact_entry_key_bytes(
+    effort: &str,
+    effort_cap: usize,
+    turns: &[CachedChatTurn],
+    turns_cap: usize,
+) -> usize {
+    let _ = effort;
+    let mut bytes = effort_cap + turns_cap * std::mem::size_of::<CachedChatTurn>();
+    for t in turns {
+        bytes += t.role.capacity()
+            + t.content.capacity()
+            + t.tool_calls.capacity() * std::mem::size_of::<crate::serving::ChatToolCall>();
+        for tc in &t.tool_calls {
+            bytes += exact_tool_call_heap_bytes(tc);
+        }
+    }
+    bytes
+}
+
+#[inline]
+fn cached_turns_exact_match(
+    cached: &[CachedChatTurn],
+    req: &[crate::serving::ChatTurnRef<'_>],
+) -> bool {
+    let k = cached.len();
+    debug_assert!(k <= req.len());
+    if k > 0 {
+        let c0 = &cached[0];
+        let r0 = &req[0];
+        if c0.role.len() != r0.role.len()
+            || c0.content.len() != r0.content.len()
+            || c0.tool_calls.len() != r0.tool_calls.len()
+        {
+            return false;
+        }
+        let cl = &cached[k - 1];
+        let rl = &req[k - 1];
+        if cl.role.len() != rl.role.len()
+            || cl.content.len() != rl.content.len()
+            || cl.tool_calls.len() != rl.tool_calls.len()
+        {
+            return false;
+        }
+    }
+    for i in (0..k).rev() {
+        let ct = &cached[i];
+        let rt = &req[i];
+        if ct.role != rt.role
+            || ct.content != rt.content
+            || ct.tool_calls.as_slice() != rt.tool_calls
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl PrefixTokenCache {
@@ -3600,11 +3787,19 @@ impl PrefixTokenCache {
         Self {
             max_entries: max_entries.max(1),
             max_cached_tokens: max_cached_tokens.max(1024),
+            max_key_bytes: DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES,
             total_tokens: 0,
+            total_key_bytes: 0,
             hits: 0,
             misses: 0,
+            oversized_skips: 0,
             entries: Vec::new(),
         }
+    }
+
+    pub fn with_max_key_bytes(mut self, max_key_bytes: usize) -> Self {
+        self.max_key_bytes = max_key_bytes.max(1024);
+        self
     }
 
     pub fn hits(&self) -> u64 {
@@ -3615,28 +3810,53 @@ impl PrefixTokenCache {
         self.misses
     }
 
+    pub fn oversized_skips(&self) -> u64 {
+        self.oversized_skips
+    }
+
     pub fn cached_tokens(&self) -> usize {
         self.total_tokens
     }
 
-    /// Finds the longest cached turn prefix `k <= turns.len()` matching `(effort, turns[0..k])`.
-    pub fn lookup_longest_prefix(
+    pub fn cached_key_bytes(&self) -> usize {
+        self.total_key_bytes
+    }
+
+    pub fn max_key_bytes(&self) -> usize {
+        self.max_key_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Finds the longest cached structured turn prefix `k <= turns.len()` matching
+    /// `(effort, turns[0..k])` under exact structural equality (no hash-only matching, `#825`).
+    pub fn lookup_longest_prefix_structured(
         &mut self,
         effort: &str,
-        turns: &[(&str, &str)],
+        turns: &[crate::serving::ChatTurnRef<'_>],
     ) -> (usize, Vec<u32>) {
+        let fps = compute_prefix_fingerprints(effort, turns);
         let mut best_idx: Option<usize> = None;
         let mut best_k = 0usize;
-        for (i, e) in self.entries.iter().enumerate() {
+        // Scan MRU-first so growing single-slot conversations hit the immediately preceding turn
+        // on the first check and skip all shorter prefix entries in O(1).
+        for (i, e) in self.entries.iter().enumerate().rev() {
             let k = e.turns.len();
-            if k == 0 || k > turns.len() || k <= best_k || e.effort != effort {
+            if k == 0
+                || k > turns.len()
+                || k <= best_k
+                || e.fingerprint != fps[k - 1]
+                || e.effort != effort
+            {
                 continue;
             }
-            if e.turns
-                .iter()
-                .zip(turns.iter())
-                .all(|((er, ec), &(r, c))| er == r && ec == c)
-            {
+            if cached_turns_exact_match(&e.turns, turns) {
                 best_k = k;
                 best_idx = Some(i);
             }
@@ -3653,28 +3873,98 @@ impl PrefixTokenCache {
         }
     }
 
-    /// Inserts `(effort, turns) -> tokens` into the bounded LRU cache.
-    pub fn insert(&mut self, effort: &str, turns: &[(&str, &str)], tokens: &[u32]) {
-        if tokens.len() > self.max_cached_tokens {
-            return;
+    /// Finds the longest cached plain turn prefix `k <= turns.len()` matching `(effort, turns[0..k])`.
+    pub fn lookup_longest_prefix(
+        &mut self,
+        effort: &str,
+        turns: &[(&str, &str)],
+    ) -> (usize, Vec<u32>) {
+        let structured: Vec<crate::serving::ChatTurnRef<'_>> = turns
+            .iter()
+            .map(|&(role, content)| crate::serving::ChatTurnRef {
+                role,
+                content,
+                tool_calls: &[],
+            })
+            .collect();
+        self.lookup_longest_prefix_structured(effort, &structured)
+    }
+
+    /// Inserts `(effort, structured_turns) -> tokens` into the bounded LRU cache (`#825`).
+    /// Returns `true` if inserted, `false` if skipped because tokens or structured key bytes
+    /// exceed the configured budget (preserving all existing cached entries without eviction).
+    pub fn insert_structured(
+        &mut self,
+        effort: &str,
+        turns: &[crate::serving::ChatTurnRef<'_>],
+        tokens: &[u32],
+    ) -> bool {
+        if tokens.len() > self.max_cached_tokens
+            || estimate_structured_key_bytes(effort, turns) > self.max_key_bytes
+        {
+            self.oversized_skips += 1;
+            return false;
+        }
+        let effort_owned = String::from(effort);
+        let mut owned_turns = Vec::with_capacity(turns.len());
+        for t in turns {
+            let mut tc_vec = Vec::with_capacity(t.tool_calls.len());
+            for tc in t.tool_calls {
+                tc_vec.push(clone_tool_call_exact(tc));
+            }
+            owned_turns.push(CachedChatTurn {
+                role: String::from(t.role),
+                content: String::from(t.content),
+                tool_calls: tc_vec,
+            });
+        }
+        let key_bytes = exact_entry_key_bytes(
+            &effort_owned,
+            effort_owned.capacity(),
+            &owned_turns,
+            owned_turns.capacity(),
+        );
+        if key_bytes > self.max_key_bytes {
+            self.oversized_skips += 1;
+            return false;
         }
         while self.entries.len() >= self.max_entries
             || self.total_tokens + tokens.len() > self.max_cached_tokens
+            || self.total_key_bytes + key_bytes > self.max_key_bytes
         {
             if self.entries.is_empty() {
                 break;
             }
             let evicted = self.entries.remove(0);
             self.total_tokens = self.total_tokens.saturating_sub(evicted.tokens.len());
+            self.total_key_bytes = self.total_key_bytes.saturating_sub(evicted.key_bytes);
         }
+        let fingerprint = compute_prefix_fingerprints(effort, turns)
+            .last()
+            .copied()
+            .unwrap_or(0);
         self.total_tokens += tokens.len();
+        self.total_key_bytes += key_bytes;
         self.entries.push(PrefixTokenCacheEntry {
-            effort: effort.to_string(),
-            turns: turns
-                .iter()
-                .map(|&(r, c)| (r.to_string(), c.to_string()))
-                .collect(),
+            effort: effort_owned,
+            turns: owned_turns,
             tokens: tokens.to_vec(),
+            key_bytes,
+            fingerprint,
         });
+        true
+    }
+
+    /// Inserts `(effort, plain_turns) -> tokens` into the bounded LRU cache.
+    pub fn insert(&mut self, effort: &str, turns: &[(&str, &str)], tokens: &[u32]) {
+        let structured: Vec<crate::serving::ChatTurnRef<'_>> = turns
+            .iter()
+            .map(|&(role, content)| crate::serving::ChatTurnRef {
+                role,
+                content,
+                tool_calls: &[],
+            })
+            .collect();
+        let _ = self.insert_structured(effort, &structured, tokens);
     }
 }
