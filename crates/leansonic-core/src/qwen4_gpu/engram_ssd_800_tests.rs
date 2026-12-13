@@ -1070,3 +1070,429 @@ fn bench_suffix_drafter_841_abba() {
         }
     }
 }
+
+/// Issue `#840` Part A — Permanent Gate 3 Static & Runtime Audit of Exact FP32 GDN State Precision
+/// across ALL `Qwen4` (`30` GDN layers) and `Qwen3.8` (`36` GDN layers) CUDA kernels & host paths.
+#[test]
+fn gdn_fp32_state_strict_precision_audit_840() {
+    use crate::sticky_slot::{GdnRestQuantMode, ParkedPromptSnapshot};
+    use std::path::PathBuf;
+
+    // 1. Default resting policy under `--kv nvfp4` MUST be ExactFp32 (`0-ULP`) and bit-exact roundtrip.
+    assert_eq!(
+        GdnRestQuantMode::resolve_for_kv(None, true),
+        GdnRestQuantMode::ExactFp32
+    );
+    let sample_f32: Vec<f32> = (0..512)
+        .map(|i| ((i as f32) - 255.5) * 0.00390625 + (i as f32) * 1e-6)
+        .collect();
+    let snap = ParkedPromptSnapshot::from_gdn_fp32(
+        vec![0u8; 4],
+        &sample_f32,
+        128,
+        GdnRestQuantMode::ExactFp32,
+    );
+    let restored = snap
+        .restore_gdn_fp32(4, 128, GdnRestQuantMode::ExactFp32)
+        .expect("ExactFp32 restore");
+    assert_eq!(
+        sample_f32.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        restored.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        "ExactFp32 GDN snapshot roundtrip must be 0-ULP bit-exact"
+    );
+
+    // 2. Scan ALL Qwen4 & Qwen3.8 active GDN CUDA kernels: every `ssm_state` / `state_f32`
+    //    parameter in active decode / prefill / verify / commit kernels MUST be `float*` (FP32),
+    //    NEVER `__nv_bfloat16*`, `__half*`, `uint16_t*`, or `int8_t*`!
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let active_kernel_files = [
+        "kernels/include/qwen4/01_helpers_and_decode.cuh",
+        "kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh",
+        "kernels/include/qwen4/03_prefill_moe_and_multiseq.cuh",
+        "kernels/include/qwen4/05_spec_verify_and_mask.cuh",
+        "kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh",
+        "kernels/qwen38_gdn_wy_sm120.cu",
+        "kernels/qwen38_sm120.cu",
+    ];
+    let mut audited_fp32_sites = 0usize;
+    let forbidden_types = ["__nv_bfloat16", "__half", "uint16_t", "int8_t", "uint8_t"];
+
+    for rel in active_kernel_files {
+        let p = repo_root.join(rel);
+        let src = std::fs::read_to_string(&p)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", p.display()));
+        for (ln, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            // Skip comments and the explicit resting-only StateTier INT8 kernels (`q4_gdn_rest_*`).
+            if trimmed.starts_with("//") || trimmed.contains("q4_gdn_rest_") {
+                continue;
+            }
+            if (trimmed.contains("ssm_state") || trimmed.contains("state_f32"))
+                && (trimmed.contains("float*") || trimmed.contains("float *"))
+            {
+                audited_fp32_sites += 1;
+            }
+            // Fail closed if any active kernel declares `ssm_state` or `state_f32` with a sub-FP32 pointer type!
+            if (trimmed.contains("ssm_state") || trimmed.contains("state_f32"))
+                && trimmed.contains('*')
+                && !trimmed.contains("reinterpret_cast<float")
+            {
+                for bad in forbidden_types {
+                    assert!(
+                        !trimmed.contains(&format!("{bad}*"))
+                            && !trimmed.contains(&format!("{bad} *")),
+                        "GDN FP32 audit violation at {rel}:{}: sub-FP32 pointer `{bad}*` in `{trimmed}`",
+                        ln + 1
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        audited_fp32_sites >= 20,
+        "expected >= 20 audited FP32 GDN state kernel sites across Qwen4 & Qwen3.8, found {audited_fp32_sites}"
+    );
+}
+
+/// Issue `#840` Part B — Blackwell GPU Verification:
+/// 1. Cross-concurrency (`C = 1 / 8 / 32`) per-layer 30/30 GDN `ssm_state` SHA-256 + final logits
+///    SHA-256 bit-exact paired `N=5` Interleaved `ABBA` across multiple seeds.
+/// 2. Long-context (`16K` and `64K` tokens) FP32 vs experimental BF16 GDN state drift quantification
+///    (KL divergence, Top-1 agreement, token match rate, Layer-30 L2 drift, and `tok/s` delta).
+#[test]
+#[ignore = "requires Blackwell GPU and Qwen4-35B-A3B NVFP4 weights via Q4_TEST_WEIGHTS_DIR"]
+fn bench_gdn_fp32_cross_c_and_bf16_drift_840() {
+    use super::*;
+    use crate::qwen_bpe::QwenBpeTokenizer;
+    use std::path::Path;
+    use std::time::Instant;
+
+    let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+        .expect("set Q4_TEST_WEIGHTS_DIR to Qwen4-35B-A3B NVFP4 weights dir");
+    let mode = std::env::var("Q4_840_MODE").unwrap_or_else(|_| "cross_c".to_string());
+    let rounds: usize = std::env::var("Q4_840_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+
+    let tok_path = {
+        let direct = Path::new(&dir).join("tokenizer.json");
+        if direct.exists() {
+            direct
+        } else {
+            Path::new(&dir).join("tokenizer-compat/tokenizer.json")
+        }
+    };
+    let tokenizer = QwenBpeTokenizer::load_from_file(&tok_path).expect("load tokenizer.json");
+
+    let logits_sha = |logits: &[f32]| -> String {
+        let raw =
+            unsafe { core::slice::from_raw_parts(logits.as_ptr().cast::<u8>(), logits.len() * 4) };
+        crate::sha256::sha256_hex(raw)
+    };
+
+    if mode == "cross_c" {
+        let max_ctx = 2048usize;
+        let gen_toks: usize = std::env::var("Q4_840_GEN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(32);
+        let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Qwen4");
+        eng.init_slots(32).expect("init_slots(32)");
+
+        let seed_prompts = [
+            "<|im_start|>user\nDerive the discrete-time state-space recurrence for Gated DeltaNet and explain why FP32 accumulator precision prevents long-horizon drift.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+            "<|im_start|>user\nWrite a Rust function that verifies 4096-byte O_DIRECT sector containment and proves zero out-of-bounds reads.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+            "<|im_start|>user\n日本語でNVIDIA Blackwell SM120の共有メモリ境界とL1キャッシュカーブアウトの関係を簡潔に解説してください。<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+        ];
+
+        for (seed_idx, ptext) in seed_prompts.iter().enumerate() {
+            let prompt = tokenizer.encode(ptext);
+            let run_at_c = |eng: &mut Qwen4GpuEngine,
+                            c: usize|
+             -> (Vec<u32>, Vec<String>, String, Vec<f32>, f64) {
+                let slots: Vec<usize> = (0..c).collect();
+                let mut cur = vec![0u32; c];
+                for (si, &sl) in slots.iter().enumerate() {
+                    eng.reset_slot(sl).unwrap();
+                    cur[si] = eng.prefill_slot_chunk(sl, &prompt, true).unwrap();
+                }
+                let mut s0_out = vec![cur[0]];
+                let t0 = Instant::now();
+                for _ in 1..gen_toks {
+                    cur = eng.forward_batch_decode_slots(&slots, &cur).unwrap();
+                    s0_out.push(cur[0]);
+                }
+                eng.ctx.sync_compute().unwrap();
+                let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let gdn_shas = eng.gdn_ssm_layer_sha256s(0).unwrap();
+                assert_eq!(gdn_shas.len(), 30, "Qwen4 must have 30 GDN layers");
+                // Also verify last slot (`c-1`) matches slot 0 bit-for-bit on all 30 GDN layers!
+                if c > 1 {
+                    let last_shas = eng.gdn_ssm_layer_sha256s(c - 1).unwrap();
+                    assert_eq!(
+                        gdn_shas,
+                        last_shas,
+                        "seed={seed_idx} C={c}: slot 0 vs slot {} GDN state mismatch!",
+                        c - 1
+                    );
+                }
+                let logits_vec = if c == 1 {
+                    eng.read_logits().unwrap()
+                } else {
+                    let pf_x = eng.pf_scratch.as_ref().unwrap().x.ptr;
+                    eng.lm_head_launch(pf_x, eng.d_logits.ptr, 1).unwrap();
+                    eng.ctx.sync_compute().unwrap();
+                    let mut out = vec![0.0f32; Q4_VOCAB];
+                    eng.d_logits.copy_to_host_f32(&mut out).unwrap();
+                    out
+                };
+                let l_sha = logits_sha(&logits_vec);
+                (s0_out, gdn_shas, l_sha, logits_vec, dt_ms)
+            };
+
+            let mut exact_layers_c8 = 0usize;
+            let mut exact_layers_c32 = 0usize;
+            let mut logits_match_c8 = true;
+            let mut logits_match_c32 = true;
+            let mut toks_match_c8 = true;
+            let mut toks_match_c32 = true;
+            let mut max_diff_c8 = 0.0f32;
+            let mut max_diff_c32 = 0.0f32;
+            let mut tps_c1 = Vec::with_capacity(rounds);
+            let mut tps_c8 = Vec::with_capacity(rounds);
+            let mut tps_c32 = Vec::with_capacity(rounds);
+
+            for r in 0..rounds {
+                let (r1, r8, r32) = if r % 2 == 0 {
+                    let a = run_at_c(&mut eng, 1);
+                    let b = run_at_c(&mut eng, 8);
+                    let d = run_at_c(&mut eng, 32);
+                    (a, b, d)
+                } else {
+                    let d = run_at_c(&mut eng, 32);
+                    let b = run_at_c(&mut eng, 8);
+                    let a = run_at_c(&mut eng, 1);
+                    (a, b, d)
+                };
+                exact_layers_c8 = r1.1.iter().zip(r8.1.iter()).filter(|(x, y)| x == y).count();
+                exact_layers_c32 =
+                    r1.1.iter()
+                        .zip(r32.1.iter())
+                        .filter(|(x, y)| x == y)
+                        .count();
+                toks_match_c8 &= r1.0 == r8.0;
+                toks_match_c32 &= r1.0 == r32.0;
+                logits_match_c8 &= r1.2 == r8.2;
+                logits_match_c32 &= r1.2 == r32.2;
+                for (&a, &b) in r1.3.iter().zip(r8.3.iter()) {
+                    max_diff_c8 = max_diff_c8.max((a - b).abs());
+                }
+                for (&a, &b) in r1.3.iter().zip(r32.3.iter()) {
+                    max_diff_c32 = max_diff_c32.max((a - b).abs());
+                }
+                tps_c1.push(((gen_toks - 1) as f64) / (r1.4 / 1000.0));
+                tps_c8.push((8.0 * (gen_toks - 1) as f64) / (r8.4 / 1000.0));
+                tps_c32.push((32.0 * (gen_toks - 1) as f64) / (r32.4 / 1000.0));
+            }
+            tps_c1.sort_by(|a, b| a.total_cmp(b));
+            tps_c8.sort_by(|a, b| a.total_cmp(b));
+            tps_c32.sort_by(|a, b| a.total_cmp(b));
+            let med = |v: &[f64]| v[v.len() / 2];
+            println!(
+                "[840-CROSS-C seed={seed_idx} rounds={rounds} gen={gen_toks}] \
+                 C=1 vs C=8: gdn_sha={exact_layers_c8}/30 logits_sha_eq={logits_match_c8} (max_abs={max_diff_c8:.3e}) toks_eq={toks_match_c8} | \
+                 C=1 vs C=32: gdn_sha={exact_layers_c32}/30 logits_sha_eq={logits_match_c32} (max_abs={max_diff_c32:.3e}) toks_eq={toks_match_c32} | \
+                 med_tps C1={:.1} C8={:.1} C32={:.1}",
+                med(&tps_c1),
+                med(&tps_c8),
+                med(&tps_c32),
+            );
+            assert_eq!(
+                exact_layers_c8, 30,
+                "seed={seed_idx} C=1 vs C=8 GDN SHA-256 mismatch!"
+            );
+            assert_eq!(
+                exact_layers_c32, 30,
+                "seed={seed_idx} C=1 vs C=32 GDN SHA-256 mismatch!"
+            );
+            assert!(
+                logits_match_c8 && logits_match_c32,
+                "seed={seed_idx} logits SHA-256 mismatch!"
+            );
+            assert!(
+                toks_match_c8 && toks_match_c32,
+                "seed={seed_idx} token mismatch!"
+            );
+        }
+        return;
+    }
+
+    // Mode "drift": 16K and 64K long-context FP32 vs experimental BF16 GDN state drift quantification!
+    let ctx_lens: Vec<usize> = std::env::var("Q4_840_CTX_LENS")
+        .unwrap_or_else(|_| "16384,65536".to_string())
+        .split(',')
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .collect();
+    let max_ctx = ctx_lens.iter().copied().max().unwrap_or(16384) + 256;
+    let gen_toks: usize = std::env::var("Q4_840_DRIFT_GEN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Qwen4");
+
+    let kl_div = |p_logits: &[f32], q_logits: &[f32]| -> (f64, bool) {
+        let p_max = p_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let q_max = q_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let mut p_top = 0usize;
+        let mut q_top = 0usize;
+        let mut p_best = f32::NEG_INFINITY;
+        let mut q_best = f32::NEG_INFINITY;
+        let mut sum_ep = 0.0f64;
+        let mut sum_eq = 0.0f64;
+        for (i, (&pl, &ql)) in p_logits.iter().zip(q_logits.iter()).enumerate() {
+            if pl > p_best {
+                p_best = pl;
+                p_top = i;
+            }
+            if ql > q_best {
+                q_best = ql;
+                q_top = i;
+            }
+            sum_ep += ((pl as f64) - p_max).exp();
+            sum_eq += ((ql as f64) - q_max).exp();
+        }
+        let log_zp = p_max + sum_ep.ln();
+        let log_zq = q_max + sum_eq.ln();
+        let mut kl = 0.0f64;
+        for (&pl, &ql) in p_logits.iter().zip(q_logits.iter()) {
+            let log_p = (pl as f64) - log_zp;
+            let p = log_p.exp();
+            if p > 1e-12 {
+                let log_q = (ql as f64) - log_zq;
+                kl += p * (log_p - log_q);
+            }
+        }
+        (kl.max(0.0), p_top == q_top)
+    };
+
+    // Realistic repeating technical corpus extended to max context length.
+    let base_text = "In Blackwell SM120 recurrent state-space architectures, Gated DeltaNet updates a [32, 128, 128] FP32 associative memory matrix per layer using exponential decay and outer-product key-value projections. Sub-FP32 rounding introduces cumulative quantization noise across long contexts. ";
+    let base_ids = tokenizer.encode(base_text);
+
+    for ctx_len in ctx_lens {
+        let mut prompt = Vec::with_capacity(ctx_len);
+        let mut rep = 0usize;
+        while prompt.len() < ctx_len {
+            let tag = tokenizer.encode(&format!("[Block {rep}] "));
+            prompt.extend_from_slice(&tag);
+            prompt.extend_from_slice(&base_ids);
+            rep += 1;
+        }
+        prompt.truncate(ctx_len);
+
+        // Arm A: Exact FP32 (chunked at 2048 so both arms share identical chunking!)
+        eng.reset_slot(0).unwrap();
+        let mut off = 0usize;
+        while off + 2048 < prompt.len() {
+            let _ = eng
+                .prefill_slot_chunk(0, &prompt[off..off + 2048], false)
+                .unwrap();
+            off += 2048;
+        }
+        let mut cur_a = eng.prefill_slot_chunk(0, &prompt[off..], true).unwrap();
+        let mut fp32_toks = vec![cur_a];
+        let mut fp32_logits_seq = vec![eng.read_logits().unwrap()];
+        let t_a = Instant::now();
+        for _ in 1..gen_toks {
+            cur_a = eng.forward_token(cur_a, true).unwrap();
+            fp32_toks.push(cur_a);
+            fp32_logits_seq.push(eng.read_logits().unwrap());
+        }
+        eng.ctx.sync_compute().unwrap();
+        let fp32_tps = ((gen_toks - 1) as f64) / t_a.elapsed().as_secs_f64();
+
+        // Arm B: Experimental BF16-rounded GDN state (quantized after every 2048-tok prefill chunk
+        //        and after every decode step — teacher-forced for exact KL, plus free-running match!)
+        eng.reset_slot(0).unwrap();
+        let mut off = 0usize;
+        let mut max_state_rel_l2 = 0.0f64;
+        while off + 2048 < prompt.len() {
+            let _ = eng
+                .prefill_slot_chunk(0, &prompt[off..off + 2048], false)
+                .unwrap();
+            max_state_rel_l2 =
+                max_state_rel_l2.max(eng.quantize_active_gdn_ssm_bf16_for_840_exp().unwrap());
+            off += 2048;
+        }
+        let _ = eng.prefill_slot_chunk(0, &prompt[off..], true).unwrap();
+        max_state_rel_l2 =
+            max_state_rel_l2.max(eng.quantize_active_gdn_ssm_bf16_for_840_exp().unwrap());
+
+        // Teacher-forced KL & Top-1 agreement at every decode step
+        let mut kl_sum = 0.0f64;
+        let mut kl_max = 0.0f64;
+        let mut top1_hits = 0usize;
+        let (k0, h0) = kl_div(&fp32_logits_seq[0], &eng.read_logits().unwrap());
+        kl_sum += k0;
+        kl_max = kl_max.max(k0);
+        if h0 {
+            top1_hits += 1;
+        }
+        for step in 1..gen_toks {
+            let _ = eng.forward_token(fp32_toks[step - 1], true).unwrap();
+            max_state_rel_l2 =
+                max_state_rel_l2.max(eng.quantize_active_gdn_ssm_bf16_for_840_exp().unwrap());
+            let (ks, hs) = kl_div(&fp32_logits_seq[step], &eng.read_logits().unwrap());
+            kl_sum += ks;
+            kl_max = kl_max.max(ks);
+            if hs {
+                top1_hits += 1;
+            }
+        }
+
+        // Free-running autoregressive token match rate vs Exact FP32
+        eng.reset_slot(0).unwrap();
+        let mut off = 0usize;
+        while off + 2048 < prompt.len() {
+            let _ = eng
+                .prefill_slot_chunk(0, &prompt[off..off + 2048], false)
+                .unwrap();
+            let _ = eng.quantize_active_gdn_ssm_bf16_for_840_exp().unwrap();
+            off += 2048;
+        }
+        let mut cur_b = eng.prefill_slot_chunk(0, &prompt[off..], true).unwrap();
+        let _ = eng.quantize_active_gdn_ssm_bf16_for_840_exp().unwrap();
+        let mut bf16_toks = vec![cur_b];
+        for _ in 1..gen_toks {
+            cur_b = eng.forward_token(cur_b, true).unwrap();
+            let _ = eng.quantize_active_gdn_ssm_bf16_for_840_exp().unwrap();
+            bf16_toks.push(cur_b);
+        }
+        let first_div = fp32_toks
+            .iter()
+            .zip(bf16_toks.iter())
+            .position(|(a, b)| a != b);
+        let tok_matches = fp32_toks
+            .iter()
+            .zip(bf16_toks.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+
+        println!(
+            "[840-BF16-DRIFT ctx={ctx_len} gen={gen_toks}] \
+             kl_mean={:.6} kl_max={:.6} | top1_agree={top1_hits}/{gen_toks} ({:.1}%) | \
+             free_run_match={tok_matches}/{gen_toks} ({:.1}%) first_div={first_div:?} | \
+             max_state_rel_l2={max_state_rel_l2:.6} | fp32_decode={fp32_tps:.1} tok/s (bf16_bw_ceiling<+1.9%)",
+            kl_sum / (gen_toks as f64),
+            kl_max,
+            (top1_hits as f64) / (gen_toks as f64) * 100.0,
+            (tok_matches as f64) / (gen_toks as f64) * 100.0,
+        );
+    }
+}
