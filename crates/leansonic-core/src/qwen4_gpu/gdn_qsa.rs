@@ -728,7 +728,16 @@ impl Qwen4GpuEngine {
                 conv_state,
                 ssm_state,
             } => {
-                let want_gdn_bf16 = b >= 64
+                let wy_chunk_bytes: usize = if self.use_wy_fp8_prefill {
+                    1_441_920
+                } else {
+                    2_359_424
+                };
+                let can_wy_gdn = b >= 32
+                    && self.pf_scratch.as_ref().is_some_and(|pf| {
+                        b.div_ceil(64).saturating_mul(wy_chunk_bytes) <= pf.moe_down_out.byte_len
+                    });
+                let want_gdn_bf16 = (ragged.is_some() || can_wy_gdn)
                     && pass_idx == 0
                     && self.loop_adapter.is_none()
                     && !matches!(out_proj, DenseWeight::Bf16(_))
@@ -1068,7 +1077,7 @@ impl Qwen4GpuEngine {
                             &mut a_rec,
                         )?;
                     }
-                } else if b >= 64 {
+                } else if can_wy_gdn {
                     // Zero-Copy Chunkwise-64 WY GDN (`#530` Pillar 5):
                     // 1) `pf_gdn_conv_norm` runs `32` Q/K blocks ONLY (`-50%` CTAs & `-4.0 GB` V DRAM round-trip!)
                     // 2) `pf_gdn_wy_prep_vconv_chunk64` fuses 4-tap V-conv + SiLU from `pf_qkv` + pre-commit `conv_state`
@@ -1650,13 +1659,14 @@ impl Qwen4GpuEngine {
                             DenseWeight::Bf16(_) => -1i32,
                         }
                     };
+                    let nvfp4_ragged_use_tc = rw.plan.slot_meta.iter().all(|sm| sm.len >= 512);
                     let (can_fuse_o_q, oq_base, osc_base) = if is_bf16_o {
                         (false, 0, 0)
                     } else {
                         self.pf_scratch
                             .as_ref()
                             .filter(|pf_ref| {
-                                (self.kv_mode != 2 || b >= 512)
+                                (self.kv_mode != 2 || nvfp4_ragged_use_tc)
                                     && o_qfmt >= 0
                                     && b >= 32
                                     && b * 4096 <= pf_ref.flist_xq.byte_len
@@ -1672,7 +1682,7 @@ impl Qwen4GpuEngine {
                     let use_o_nv = !is_bf16_o
                         && pf_o_nv.is_some()
                         && self.pf_scratch.as_ref().is_some_and(|pf_ref| {
-                            (self.kv_mode != 2 || b >= 512)
+                            (self.kv_mode != 2 || nvfp4_ragged_use_tc)
                                 && b >= 32
                                 && b * 4096 * 2 <= pf_ref.x_bf16.byte_len
                         });

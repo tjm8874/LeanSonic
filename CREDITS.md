@@ -886,3 +886,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `structured_turn_bpe_prefix_cache_exact_and_bounded_825` in
   `spec/LeanSonic/Proofs/ServingAndPrompt.lean` were authored completely from scratch for
   LeanSonic; zero external code was copied.
+
+## Cached-Prefix Short-Suffix Ragged Folding & Yielded-vs-Restored Separation (`#801`)
+
+- **Clean-room inspiration:** `jesdga95/basalt` (`#2429`, `PR #2434`, MIT License) — observing
+  that gating short-prompt batching on `cursor == 0` disables ragged prefill whenever shared
+  prefix caches restore `cursor = reuse_len > 0`, falling back to `C×` serial weight reads.
+  `PendingPrefillMeta::has_yielded` separation, `can_fold_prefill_delta` residual-delta folding
+  in `crates/leansonic-core/src/serving/prefill_yield.rs`, scheduler integration in
+  `crates/leansonic-cli/src/serve_qwen4.rs`, and
+  `cached_prefix_ragged_fold_and_yielded_sep_801` in
+  `spec/LeanSonic/Proofs/ServingAndPrompt.lean` were authored completely from scratch for
+  LeanSonic; zero external code was copied.

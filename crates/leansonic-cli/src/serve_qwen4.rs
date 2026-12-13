@@ -22,8 +22,8 @@ use leansonic_core::qwen_bpe::{
     QWEN_TOK_THINK_OPEN,
 };
 use leansonic_core::serving::{
-    can_fold_short_within_budget, next_prefill_slice_len, select_next_pending_prefill,
-    short_fold_round_budget, should_fold_short_prompt, yielded_reinsert_index, FinishReason,
+    can_fold_prefill_delta, can_fold_short_within_budget, next_prefill_slice_len,
+    select_next_pending_prefill, short_fold_round_budget, yielded_reinsert_index, FinishReason,
     GenerationOutput, GenerationRequest, OpenAiUsage, PendingPrefillMeta, PrefillYieldConfig,
     PrefillYieldStats, ReasoningBudgetGuard, ServingBackend, StreamDelta,
     DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
@@ -382,6 +382,7 @@ struct Q4PendingPrefill {
     slot: usize,
     prompt: Vec<u32>,
     cursor: usize,
+    has_yielded: bool,
     completed_chunks: usize,
     interior_ckpt_pos: Option<usize>,
     wait_rounds: usize,
@@ -588,6 +589,7 @@ fn qwen4_scheduler(
                         slot,
                         prompt: eff_prompt,
                         cursor: reuse_len,
+                        has_yielded: false,
                         completed_chunks: reuse_len / chunk_size,
                         interior_ckpt_pos,
                         wait_rounds: 0,
@@ -660,14 +662,15 @@ fn qwen4_scheduler(
         //   `DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS` (`2048`) tokens per round to bound decode ITL,
         //   and track per-prompt `wait_rounds` so any non-short prompt hitting
         //   `SHORT_FOLD_MAX_LONG_WAIT_ROUNDS` (`3`) is forced ahead of short/medium arrivals.
-        let has_long_pending = pending
-            .iter()
-            .any(|p| !should_fold_short_prompt(p.prompt.len(), p.cursor));
+        let has_long_pending = pending.iter().any(|p| {
+            !can_fold_prefill_delta(p.prompt.len(), p.cursor, p.has_yielded, p.interior_ckpt_pos)
+        });
         let pre_fold_metas: Vec<PendingPrefillMeta> = pending
             .iter()
             .map(|p| PendingPrefillMeta {
                 orig_len: p.prompt.len(),
                 cursor: p.cursor,
+                has_yielded: p.has_yielded,
                 wait_rounds: p.wait_rounds,
             })
             .collect();
@@ -684,7 +687,7 @@ fn qwen4_scheduler(
         if !force_long {
             let mut folded_batch = Vec::new();
             while let Some(idx) = pending.iter().position(|p| {
-                should_fold_short_prompt(p.prompt.len(), p.cursor)
+                can_fold_prefill_delta(p.prompt.len(), p.cursor, p.has_yielded, p.interior_ckpt_pos)
                     && can_fold_short_within_budget(
                         folded_tokens,
                         p.prompt.len().saturating_sub(p.cursor),
@@ -713,9 +716,11 @@ fn qwen4_scheduler(
                     st.chunks_executed += folded_batch.len() as u64;
                     st.unchunked_prefills += folded_batch.len() as u64;
                 }
+                // Issue #672 + #801: Pass 1 delivers the first SSE token to ALL `C` folded
+                // clients BEFORE any synchronous `save_prompt_end` D2H runs, so client `C - 1`'s
+                // TTFT never waits behind `(C - 1)` sequential prompt-end checkpoints!
+                let active_start = active.len();
                 for (p, tok) in folded_batch.into_iter().zip(toks) {
-                    // Issue #672: Deliver the first SSE token to the client BEFORE synchronous
-                    // `save_prompt_end` D2H, and skip saving if the client disconnected or finished.
                     let mut a = Q4Active {
                         slot: p.slot,
                         cur: tok,
@@ -728,11 +733,13 @@ fn qwen4_scheduler(
                         hist: p.prompt,
                     };
                     if emit_q4(&mut a) {
-                        cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
                         active.push(a);
                     } else {
                         cache.release_completed(&gpu, p.slot, a.hist);
                     }
+                }
+                for a in &active[active_start..] {
+                    cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
                 }
             } else {
                 for p in folded_batch {
@@ -782,6 +789,7 @@ fn qwen4_scheduler(
                 .map(|p| PendingPrefillMeta {
                     orig_len: p.prompt.len(),
                     cursor: p.cursor,
+                    has_yielded: p.has_yielded,
                     wait_rounds: p.wait_rounds,
                 })
                 .collect();
@@ -792,8 +800,12 @@ fn qwen4_scheduler(
             // Increment `wait_rounds` for every remaining non-short prompt that was bypassed
             // (either ahead of `pick_idx` or already yielded) so re-insertion never starves it.
             for (idx, waiting) in pending.iter_mut().enumerate() {
-                if !should_fold_short_prompt(waiting.prompt.len(), waiting.cursor)
-                    && (idx < pick_idx || waiting.cursor > 0)
+                if !can_fold_prefill_delta(
+                    waiting.prompt.len(),
+                    waiting.cursor,
+                    waiting.has_yielded,
+                    waiting.interior_ckpt_pos,
+                ) && (idx < pick_idx || waiting.has_yielded)
                 {
                     waiting.wait_rounds = waiting.wait_rounds.saturating_add(1);
                 }
@@ -848,13 +860,15 @@ fn qwen4_scheduler(
                             cache.release_completed(&gpu, p.slot, a.hist);
                         }
                     } else {
-                        // Re-insert yielded prompt ahead of unstarted prompts (shortest yielded first)
-                        // while preserving other yielded prompts' accumulated `wait_rounds`.
+                        // Re-insert yielded prompt ahead of unyielded prompts (shortest yielded
+                        // first) while preserving other yielded prompts' accumulated `wait_rounds`.
+                        p.has_yielded = true;
                         let rem_metas: Vec<PendingPrefillMeta> = pending
                             .iter()
                             .map(|w| PendingPrefillMeta {
                                 orig_len: w.prompt.len(),
                                 cursor: w.cursor,
+                                has_yielded: w.has_yielded,
                                 wait_rounds: w.wait_rounds,
                             })
                             .collect();
@@ -883,7 +897,12 @@ fn qwen4_scheduler(
             }
         } else if folded_any_short && has_long_pending {
             for waiting in &mut pending {
-                if !should_fold_short_prompt(waiting.prompt.len(), waiting.cursor) {
+                if !can_fold_prefill_delta(
+                    waiting.prompt.len(),
+                    waiting.cursor,
+                    waiting.has_yielded,
+                    waiting.interior_ckpt_pos,
+                ) {
                     waiting.wait_rounds = waiting.wait_rounds.saturating_add(1);
                 }
             }
@@ -2605,11 +2624,13 @@ mod qwen4_668_tests {
             PendingPrefillMeta {
                 orig_len: 262_144,
                 cursor: s0,
+                has_yielded: true,
                 wait_rounds: 0,
             },
             PendingPrefillMeta {
                 orig_len: 2_048,
                 cursor: 0,
+                has_yielded: false,
                 wait_rounds: 0,
             },
         ];
@@ -2628,6 +2649,7 @@ mod qwen4_668_tests {
                 PendingPrefillMeta {
                     orig_len: 200_000,
                     cursor: 65_536,
+                    has_yielded: true,
                     wait_rounds: 0,
                 },
             ),
@@ -2636,6 +2658,7 @@ mod qwen4_668_tests {
                 PendingPrefillMeta {
                     orig_len: 180_000,
                     cursor: 0,
+                    has_yielded: false,
                     wait_rounds: 4,
                 },
             ),
@@ -2644,6 +2667,7 @@ mod qwen4_668_tests {
                 PendingPrefillMeta {
                     orig_len: 1_024,
                     cursor: 0,
+                    has_yielded: false,
                     wait_rounds: 0,
                 },
             ),
@@ -3203,6 +3227,232 @@ mod qwen4_668_tests {
             (mb_acq - ma_acq) / ma_acq * 100.0,
             (mb_ttft - ma_ttft) / ma_ttft * 100.0,
             (mb_st - ma_st) / ma_st * 100.0,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Blackwell GPU and Qwen4 weights via Q4_TEST_WEIGHTS_DIR"]
+    fn bench_cached_prefix_ragged_fold_801() {
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-dflash2".to_string());
+        let c: usize = std::env::var("Q4_801_C")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(32);
+        let reuse_len: usize = std::env::var("Q4_801_REUSE_LEN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096);
+        let rounds: usize = std::env::var("Q4_801_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let max_ctx = (reuse_len + 512).max(4096).div_ceil(256) * 256;
+
+        let mut gpu =
+            Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), max_ctx).expect("load qwen4");
+        gpu.init_slots(c).expect("init_slots");
+        if !df2_dir.is_empty() {
+            let _ = gpu
+                .load_dflash2(Some(std::path::Path::new(&df2_dir)))
+                .expect("load dflash2");
+        }
+        let kv_label = gpu.kv_mode_label().to_string();
+        let gdn_mode = GdnRestQuantMode::ExactFp32;
+
+        // Shared system prefix (`reuse_len` tokens, e.g. 256 dense or 4096 sparse QSA)
+        let prefix: Vec<u32> = (0..reuse_len)
+            .map(|i| 500 + ((i.wrapping_mul(131) + 17) % 16_000) as u32)
+            .collect();
+        // Heterogeneous short suffixes (32..128 tokens) across C slots -> all satisfy
+        // `can_fold_prefill_delta(reuse_len + suf.len(), reuse_len, false, None) == true`!
+        let min_suf: usize = std::env::var("Q4_801_MIN_SUF")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(32);
+        let suffixes: Vec<Vec<u32>> = (0..c)
+            .map(|s| {
+                let len = min_suf + ((s * 19) % 97); // min_suf..=min_suf+96 tokens
+                assert!(can_fold_prefill_delta(
+                    reuse_len + len,
+                    reuse_len,
+                    false,
+                    None
+                ));
+                (0..len)
+                    .map(|j| 20_000 + ((s * 257 + j * 37 + 11) % 30_000) as u32)
+                    .collect()
+            })
+            .collect();
+        let total_suf_toks: usize = suffixes.iter().map(Vec::len).sum();
+
+        // Prefill shared prefix once on slot 0 and capture ExactFp32 snapshot to seed all C slots.
+        gpu.reset_slot(0).expect("reset slot 0");
+        let _ = gpu
+            .prefill_slot_chunk(0, &prefix, true)
+            .expect("prefill prefix");
+        let prefix_snap = gpu
+            .park_slot_snapshot(0, gdn_mode)
+            .expect("capture shared prefix snapshot");
+
+        let seed_all_slots = |gpu: &mut Qwen4GpuEngine| {
+            for sl in 0..c {
+                let pos = gpu
+                    .restore_slot_snapshot(sl, &prefix_snap, gdn_mode)
+                    .expect("restore shared prefix snapshot");
+                assert_eq!(pos, reuse_len);
+            }
+            gpu.ctx.sync_compute().expect("sync after seed");
+        };
+
+        // Arm A: legacy sequential `prefill_slot_chunk` (`C` x 40-layer weight reads)
+        let run_arm_a =
+            |gpu: &mut Qwen4GpuEngine, check_logits: bool| -> (f64, f64, Vec<u32>, Vec<String>) {
+                seed_all_slots(gpu);
+                let mut toks = Vec::with_capacity(c);
+                let mut shas = Vec::with_capacity(c);
+                let mut ttfts_ms = Vec::with_capacity(c);
+                let t0 = Instant::now();
+                for (sl, suf) in suffixes.iter().enumerate() {
+                    let tok = gpu
+                        .prefill_slot_chunk(sl, suf, true)
+                        .expect("seq prefill_slot_chunk");
+                    gpu.ctx.sync_compute().expect("sync slot");
+                    ttfts_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                    toks.push(tok);
+                    if check_logits {
+                        shas.push(f32_slice_sha256(&gpu.read_logits().expect("read_logits")));
+                    }
+                }
+                let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let mean_ttft = ttfts_ms.iter().sum::<f64>() / (c as f64);
+                (wall_ms, mean_ttft, toks, shas)
+            };
+
+        // Arm B: #801 folded `prefill_ragged_slots` (`1` x 40-layer weight read)
+        let run_arm_b =
+            |gpu: &mut Qwen4GpuEngine, check_logits: bool| -> (f64, f64, Vec<u32>, Vec<String>) {
+                seed_all_slots(gpu);
+                let reqs: Vec<(usize, &[u32], bool)> = (0..c)
+                    .map(|sl| (sl, suffixes[sl].as_slice(), true))
+                    .collect();
+                let t0 = Instant::now();
+                let toks = gpu
+                    .prefill_ragged_slots(&reqs)
+                    .expect("folded prefill_ragged_slots");
+                gpu.ctx.sync_compute().expect("sync ragged");
+                let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let mut shas = Vec::with_capacity(c);
+                if check_logits {
+                    // Verify each slot's post-prefill state via 1-step greedy decode parity!
+                    for (sl, &tok) in toks.iter().enumerate() {
+                        let next_tok = gpu
+                            .prefill_slot_chunk(sl, &[tok], true)
+                            .expect("verify post-ragged slot state");
+                        let sha = f32_slice_sha256(&gpu.read_logits().expect("read_logits"));
+                        shas.push(format!("{next_tok}:{sha}"));
+                    }
+                }
+                (wall_ms, wall_ms, toks, shas)
+            };
+
+        // 1. Differential 0-ULP parity pass: exact first token + exact post-prefill decode token & logits SHA-256!
+        let (_, _, toks_a, _) = run_arm_a(&mut gpu, false);
+        let mut post_a = Vec::with_capacity(c);
+        let mut logits_a = Vec::with_capacity(c);
+        for (sl, &tok) in toks_a.iter().enumerate() {
+            let nt = gpu
+                .prefill_slot_chunk(sl, &[tok], true)
+                .expect("verify post-seq slot state");
+            let lg = gpu.read_logits().expect("read_logits");
+            let sha = f32_slice_sha256(&lg);
+            post_a.push(format!("{nt}:{sha}"));
+            logits_a.push(lg);
+        }
+        let (_, _, toks_b, post_b) = run_arm_b(&mut gpu, true);
+        if toks_a != toks_b || post_a != post_b {
+            for sl in 0..c {
+                let len = suffixes[sl].len();
+                let same_first = toks_a[sl] == toks_b[sl];
+                let same_post = post_a[sl] == post_b[sl];
+                if !same_first || !same_post {
+                    let lg_a = &logits_a[sl];
+                    let max_a = lg_a.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    eprintln!(
+                        "[801-DIFF] sl={sl} len={len} first={}/{} post_tok={}/{} post_sha_eq={} max_a={max_a:.3}",
+                        toks_a[sl],
+                        toks_b[sl],
+                        post_a[sl].split(':').next().unwrap_or(""),
+                        post_b[sl].split(':').next().unwrap_or(""),
+                        same_post,
+                    );
+                }
+            }
+        }
+        assert_eq!(toks_a, toks_b, "801 first-token 0-ULP mismatch!");
+        assert_eq!(
+            post_a, post_b,
+            "801 post-prefill next-token & logits SHA-256 0-ULP mismatch!"
+        );
+
+        // 2. Interleaved N=rounds ABBA timed pass (untainted by logits D2H!)
+        let mut a_walls = Vec::with_capacity(rounds);
+        let mut b_walls = Vec::with_capacity(rounds);
+        let mut a_ttfts = Vec::with_capacity(rounds);
+        let mut b_ttfts = Vec::with_capacity(rounds);
+        let mut wins_wall = 0usize;
+        let mut wins_ttft = 0usize;
+        for r in 0..rounds {
+            let ((wa, ta, tka, _), (wb, tb, tkb, _)) = if r % 2 == 0 {
+                (run_arm_a(&mut gpu, false), run_arm_b(&mut gpu, false))
+            } else {
+                let b = run_arm_b(&mut gpu, false);
+                let a = run_arm_a(&mut gpu, false);
+                (a, b)
+            };
+            assert_eq!(tka, tkb, "round {r} token mismatch");
+            if wb < wa {
+                wins_wall += 1;
+            }
+            if tb < ta {
+                wins_ttft += 1;
+            }
+            println!(
+                "[801-ABBA r={r}] kv={kv_label} C={c} reuse={reuse_len} suf_toks={total_suf_toks} | \
+                 wall: A={wa:.2}ms B={wb:.2}ms ({:+.2}%, {:.2}x) | \
+                 mean_ttft: A={ta:.2}ms B={tb:.2}ms ({:+.2}%, {:.2}x) | 0-ULP=PASS",
+                (wb - wa) / wa * 100.0,
+                wa / wb,
+                (tb - ta) / ta * 100.0,
+                ta / tb,
+            );
+            a_walls.push(wa);
+            b_walls.push(wb);
+            a_ttfts.push(ta);
+            b_ttfts.push(tb);
+        }
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            v[v.len() / 2]
+        };
+        let ma_w = med(&mut a_walls);
+        let mb_w = med(&mut b_walls);
+        let ma_t = med(&mut a_ttfts);
+        let mb_t = med(&mut b_ttfts);
+        let a_tps = (total_suf_toks as f64) / (ma_w / 1e3);
+        let b_tps = (total_suf_toks as f64) / (mb_w / 1e3);
+        println!(
+            "[801-SUMMARY] kv={kv_label} C={c} reuse={reuse_len} suf_toks={total_suf_toks} | \
+             wall: {ma_w:.2} -> {mb_w:.2} ms ({:+.2}%, {:.2}x, {wins_wall}/{rounds}) | \
+             mean_ttft: {ma_t:.2} -> {mb_t:.2} ms ({:+.2}%, {:.2}x, {wins_ttft}/{rounds}) | \
+             agg_suf_tok/s: {a_tps:.1} -> {b_tps:.1} ({:.2}x) | 0-ULP=100% PASS",
+            (mb_w - ma_w) / ma_w * 100.0,
+            ma_w / mb_w,
+            (mb_t - ma_t) / ma_t * 100.0,
+            ma_t / mb_t,
+            b_tps / a_tps,
         );
     }
 }
