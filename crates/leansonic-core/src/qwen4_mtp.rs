@@ -81,6 +81,7 @@ pub(super) struct Q4VerifySnap {
     d_idx_scores_b: DeviceBuf,            // `[16, max_blocks]` F32
     d_sel_blocks_b: DeviceBuf,            // `[16, 512]` I32 (`32 KiB`)
     pub(crate) verify_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-bucket `b in 2..=16` captured verify graphs (slot 0)
+    pub(crate) verify_prefix_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-bucket resident prefix graphs (`0..resident_layers`) for spilled 16 GB tier (`#768`)
     pub(crate) rollback_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-`k_keep in 1..=15` captured GDN/QSA/PLE rollback graphs (slot 0)
 }
 
@@ -88,6 +89,9 @@ impl Q4VerifySnap {
     pub(crate) fn clear_graphs(&mut self) {
         for p in 0..2 {
             for g in &mut self.verify_graphs[p] {
+                *g = None;
+            }
+            for g in &mut self.verify_prefix_graphs[p] {
                 *g = None;
             }
             for g in &mut self.rollback_graphs[p] {
@@ -227,6 +231,13 @@ impl Q4VerifySnap {
             }
             v
         });
+        let verify_prefix_graphs = core::array::from_fn(|_| {
+            let mut v = Vec::with_capacity(Q4_VERIFY_MAX_B + 1);
+            for _ in 0..=Q4_VERIFY_MAX_B {
+                v.push(None);
+            }
+            v
+        });
         let rollback_graphs = core::array::from_fn(|_| {
             let mut v = Vec::with_capacity(Q4_VERIFY_MAX_B);
             for _ in 0..Q4_VERIFY_MAX_B {
@@ -256,6 +267,7 @@ impl Q4VerifySnap {
             d_idx_scores_b,
             d_sel_blocks_b,
             verify_graphs,
+            verify_prefix_graphs,
             rollback_graphs,
         })
     }
@@ -393,6 +405,7 @@ impl Qwen4GpuEngine {
         // Invalidate any pre-existing CUDA Graph so `record_forward_token` captures `q4_df2_tap_extract`!
         self.decode_graph_logits = [None, None];
         self.decode_graph_nologits = [None, None];
+        self.decode_prefix_graph = [None, None];
         if let Some(vs) = &mut self.verify_snap {
             vs.clear_graphs();
         }
@@ -440,7 +453,11 @@ impl Qwen4GpuEngine {
             return Ok(Vec::new());
         }
         if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc_with_mode(&self.ctx, compact_16gb)?);
+            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
+                &self.ctx,
+                self.spilled_layers,
+                upper.max(32),
+            )?);
         }
         let need_logits_bytes = Q4_VERIFY_MAX_B * Q4_VOCAB * 4;
         if self
@@ -997,7 +1014,11 @@ impl Qwen4GpuEngine {
             ));
         }
         if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
+            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
+                &self.ctx,
+                self.spilled_layers,
+                32,
+            )?);
         }
         let base_pos = self.pos - 1;
         if base_pos + k_mtp >= self.max_ctx || self.mtp.as_ref().unwrap().step_graph_failed {
@@ -1206,7 +1227,11 @@ impl Qwen4GpuEngine {
         }
         if self.mtp.as_ref().unwrap().pending_toks.len() + toks.len() > MTP_COMMIT_CHUNK {
             if self.pf_scratch.is_none() {
-                self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
+                self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
+                    &self.ctx,
+                    self.spilled_layers,
+                    MTP_COMMIT_CHUNK,
+                )?);
             }
             self.flush_mtp_pending()?;
         }
@@ -1233,7 +1258,11 @@ impl Qwen4GpuEngine {
             cur_src += (take * Q4_HC_D * 4) as u64;
             if !rem.is_empty() {
                 if self.pf_scratch.is_none() {
-                    self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
+                    self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
+                        &self.ctx,
+                        self.spilled_layers,
+                        MTP_COMMIT_CHUNK,
+                    )?);
                 }
                 self.flush_mtp_pending()?;
                 return self.enqueue_mtp_pending(cur_src, rem);
@@ -1615,7 +1644,11 @@ impl Qwen4GpuEngine {
             return Ok(());
         }
         if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
+            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
+                &self.ctx,
+                self.spilled_layers,
+                MTP_COMMIT_CHUNK,
+            )?);
         }
         let n_tot = next_toks.len().min(self.max_ctx.saturating_sub(start_pos));
         let (pending_hc_ptr, h_host_ptr, h_dev_ptr, can_graph_commit) = {
@@ -2721,7 +2754,11 @@ impl Qwen4GpuEngine {
             return Ok(Vec::new());
         }
         if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
+            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
+                &self.ctx,
+                self.spilled_layers,
+                32,
+            )?);
         }
         self.flush_mtp_pending()?;
         let mut drafts = Vec::with_capacity(k);
@@ -3441,7 +3478,11 @@ impl Qwen4GpuEngine {
         let eff_parent = if is_tree { split_parent } else { 0 };
         let eff_split_m = if is_tree { split_m } else { b };
         if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc(&self.ctx)?);
+            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
+                &self.ctx,
+                self.spilled_layers,
+                b.max(32),
+            )?);
         }
         let need_logits_bytes = Q4_VERIFY_MAX_B * Q4_VOCAB * 4;
         if self
@@ -3606,7 +3647,36 @@ impl Qwen4GpuEngine {
         }
         let use_graph =
             self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed;
+        let use_prefix_graph = !use_graph
+            && self.active_slot == 0
+            && self.spilled_layers > 0
+            && self.bevy_enabled
+            && self.resident_layers > 0
+            && !self.graph_capture_failed;
         let par = self.ssm_parity as usize;
+        if use_prefix_graph {
+            let has_pg = self
+                .verify_snap
+                .as_ref()
+                .and_then(|vs| vs.verify_prefix_graphs[par].get(b).and_then(|g| g.as_ref()))
+                .is_some();
+            if !has_pg {
+                self.ctx.sync_compute()?;
+                match CapturedGraphExec::capture(&self.ctx, |_| {
+                    self.record_verify_forward_range(b, 0, self.resident_layers, true, false)
+                }) {
+                    Ok(g) => {
+                        self.verify_snap.as_mut().unwrap().verify_prefix_graphs[par][b] = Some(g);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[Qwen4GpuEngine] Verify Prefix CUDA Graph capture disabled for b={b} ({e})"
+                        );
+                        self.graph_capture_failed = true;
+                    }
+                }
+            }
+        }
         if use_graph {
             let has_g = self
                 .verify_snap
@@ -3628,7 +3698,18 @@ impl Qwen4GpuEngine {
                 }
             }
         }
-        if use_graph {
+        if use_prefix_graph {
+            if let Some(g) = self
+                .verify_snap
+                .as_ref()
+                .and_then(|vs| vs.verify_prefix_graphs[par].get(b).and_then(|x| x.as_ref()))
+            {
+                g.replay()?;
+                self.record_verify_forward_range(b, self.resident_layers, Q4_LAYERS, false, true)?;
+            } else {
+                self.record_verify_forward(b)?;
+            }
+        } else if use_graph {
             if let Some(g) = self
                 .verify_snap
                 .as_ref()
@@ -4131,6 +4212,17 @@ impl Qwen4GpuEngine {
     /// Position-independent 40-layer speculative forward verification pass (`b` tokens),
     /// safe for per-bucket CUDA Graph capture (`b in {2, 3, 5, 8, ...}`).
     pub(crate) fn record_verify_forward(&self, b: usize) -> Result<(), String> {
+        self.record_verify_forward_range(b, 0, Q4_LAYERS, true, true)
+    }
+
+    pub(crate) fn record_verify_forward_range(
+        &self,
+        b: usize,
+        l_start: usize,
+        l_end: usize,
+        include_embed: bool,
+        include_tail: bool,
+    ) -> Result<(), String> {
         let pf = self.pf_scratch.as_ref().unwrap();
         pf.x_q8_src.set(0);
         let pf_tok_ids = pf.tok_ids.ptr;
@@ -4172,7 +4264,9 @@ impl Qwen4GpuEngine {
         let d_metas_base = self.verify_snap.as_ref().unwrap().d_metas_packed.ptr;
         let b_i32 = b as i32;
 
-        self.launch_pf_embed_hc4_rows(pf_tok_ids, pf_hc, b)?;
+        if include_embed {
+            self.launch_pf_embed_hc4_rows(pf_tok_ids, pf_hc, b)?;
+        }
 
         let run_hc_b = |hc: &HyperConnGpu, fold: bool| -> Result<(), String> {
             let (fuse_q, is_fp8) = match &hc.mix_down {
@@ -4277,11 +4371,15 @@ impl Qwen4GpuEngine {
 
         let vsnap = self.verify_snap.as_ref().unwrap();
         let max_tile_slots = (b * Q4_TOP_K).min(Q4_EXP) as u32;
-        let mut gi = 0usize;
-        let mut qi = 0usize;
+        let mut gi = (0..l_start)
+            .filter(|&i| matches!(self.layers[i].attn, AttnLayerGpu::Gdn { .. }))
+            .count();
+        let mut qi = (0..l_start)
+            .filter(|&i| matches!(self.layers[i].attn, AttnLayerGpu::Qsa { .. }))
+            .count();
         let mut df2_aux_forked = false;
 
-        for l in 0..Q4_LAYERS {
+        for l in l_start..l_end {
             run_hc_b(&self.layers[l].attn_hc, l > 0)?;
             if let Some(df2) = &self.dflash2 {
                 df2.maybe_record_layer_tap(l, false, pf_hc, pf_hc_norm, pf_x, 0, b)?;
@@ -4906,6 +5004,9 @@ impl Qwen4GpuEngine {
                         pf_ref.x_quant_fmt.set(0);
                     }
                 }
+                if !layer.moe.is_resident() && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. }) {
+                    self.prefetch_bevy_router_async(l, pf_top8_ids, b)?;
+                }
             }
             let sh_overlap_b8 = self.use_sh_overlap
                 && b <= 16
@@ -5422,7 +5523,7 @@ impl Qwen4GpuEngine {
                             (&mut es as *mut CUdeviceptr).cast(),
                             (&mut pairs as *mut i32).cast(),
                         ];
-                        self.launch(self.fns.pf_moe_group_sort, 1, 1, 256, &mut ags)?;
+                        self.launch_pdl(self.fns.pf_moe_group_sort, 1, 1, 256, &mut ags)?;
                     }
                     {
                         let mut x = pf_x;
@@ -5435,7 +5536,7 @@ impl Qwen4GpuEngine {
                             (&mut xsc as *mut CUdeviceptr).cast(),
                             (&mut cols as *mut i32).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.pf_flist_quant_act,
                             (Q4_D / 128) as u32,
                             b as u32,
@@ -5470,7 +5571,7 @@ impl Qwen4GpuEngine {
                             (&mut es as *mut CUdeviceptr).cast(),
                             (&mut mid as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.vf_moe_flist_up_grouped,
                             (Q4_MOE_FF / 16) as u32,
                             max_tile_slots,
@@ -5489,7 +5590,7 @@ impl Qwen4GpuEngine {
                             (&mut msc as *mut CUdeviceptr).cast(),
                             (&mut cols as *mut i32).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.pf_flist_quant_act,
                             (Q4_MOE_FF / 128) as u32,
                             (b * Q4_TOP_K) as u32,
@@ -5524,7 +5625,7 @@ impl Qwen4GpuEngine {
                             (&mut es as *mut CUdeviceptr).cast(),
                             (&mut bp as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(
+                        self.launch_pdl(
                             self.fns.vf_moe_flist_down_grouped,
                             (Q4_D / 64) as u32,
                             max_tile_slots,
@@ -5603,6 +5704,9 @@ impl Qwen4GpuEngine {
             }
         }
 
+        if !include_tail {
+            return Ok(());
+        }
         // Final HC + Certified `NVFP4` Proxy / Weight-Sharing LM Head + Argmax / Sampling -> Mapped Pinned Host (`0` DtoH!)
         run_hc_b(&self.final_hc, true)?;
         let finish_aux = || -> Result<(), String> {

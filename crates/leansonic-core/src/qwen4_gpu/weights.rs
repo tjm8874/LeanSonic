@@ -2086,6 +2086,7 @@ impl Qwen4GpuEngine {
             h_step_meta,
             decode_graph_logits: [None, None],
             decode_graph_nologits: [None, None],
+            decode_prefix_graph: [None, None],
             graph_capture_failed: false,
             pf_scratch,
             extra_slots: Vec::new(),

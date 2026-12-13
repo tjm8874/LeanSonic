@@ -253,10 +253,21 @@ impl Qwen4GpuEngine {
     }
 
     pub(super) fn record_forward_token(&self, compute_logits: bool) -> Result<(), String> {
+        self.record_forward_token_range(0, Q4_LAYERS, true, true, compute_logits)
+    }
+
+    pub(super) fn record_forward_token_range(
+        &self,
+        l_start: usize,
+        l_end: usize,
+        include_embed: bool,
+        include_tail: bool,
+        compute_logits: bool,
+    ) -> Result<(), String> {
         let mut meta = self.d_step_meta.ptr;
 
         // 1. Embed -> hc[4, 2048]
-        {
+        if include_embed {
             let mut emb = self.embed_tokens.dev_ptr();
             let mut out = self.d_hc.ptr;
             let mut args: [*mut c_void; 3] = [
@@ -267,7 +278,7 @@ impl Qwen4GpuEngine {
             self.launch(self.fns.embed_hc4, (Q4_D / 256) as u32, 1, 256, &mut args)?;
         }
 
-        let mut has_prev_branch = false;
+        let mut has_prev_branch = !include_embed;
         let loop_on = self.loop_active();
         let schedule = crate::qwen4_loop::build_q4_loop_schedule(if loop_on {
             self.active_loop_passes()
@@ -277,6 +288,9 @@ impl Qwen4GpuEngine {
 
         for step in &schedule {
             let l = step.physical_layer;
+            if !loop_on && (l < l_start || l >= l_end) {
+                continue;
+            }
             let p = step.pass_idx;
             if loop_on && p >= 1 && l == crate::qwen4_loop::Q4_LOOP_CORE_START {
                 let ds = &self.loop_adapter.as_ref().unwrap().decode_scratch;
@@ -400,7 +414,6 @@ impl Qwen4GpuEngine {
             let _nvtx_moe = crate::nvtx_range!("Qwen4::Decode::L{:02}::MoE::{}", l, moe_tier);
             let sh_overlap = self.use_sh_overlap
                 && layer.moe.is_resident()
-                && !matches!(&layer.moe, MoeWeightsGpu::Flist { .. })
                 && !self.use_mxf4_moe_decode
                 && self.moe_calib_capture.borrow().is_none();
             let sh_exec_stream = if sh_overlap {
@@ -432,6 +445,11 @@ impl Qwen4GpuEngine {
                         (&mut ws as *mut CUdeviceptr).cast(),
                     ];
                     self.launch_pdl(self.fns.moe_router_top8, 1, 1, 256, &mut args)?;
+                }
+                // Issue `#768` Track 2: For spilled NVFP4 layers, overlap async router DtoH
+                // with Shared Expert compute so `BevyRunaheadCache` begins PCIe H2D early!
+                if !layer.moe.is_resident() && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. }) {
+                    self.prefetch_bevy_router_async(l, self.d_top8_ids.ptr, 1)?;
                 }
             }
             match (&layer.shared_gate_proj, &layer.shared_up_proj) {
@@ -569,6 +587,11 @@ impl Qwen4GpuEngine {
                         (&mut ws as *mut CUdeviceptr).cast(),
                     ];
                     self.launch_pdl(self.fns.moe_router_top8, 1, 1, 256, &mut args)?;
+                }
+                // Issue `#768` Track 2: For spilled NVFP4 layers, overlap async router DtoH
+                // with Shared Expert compute so `BevyRunaheadCache` begins PCIe H2D early!
+                if !layer.moe.is_resident() && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. }) {
+                    self.prefetch_bevy_router_async(l, self.d_top8_ids.ptr, 1)?;
                 }
             }
 
@@ -827,7 +850,7 @@ impl Qwen4GpuEngine {
                         ];
                         self.launch_pdl(
                             self.fns.moe_flist_up_swiglu,
-                            (Q4_MOE_FF / 16) as u32,
+                            (Q4_MOE_FF / 4) as u32,
                             Q4_TOP_K as u32,
                             256,
                             &mut au,
@@ -888,7 +911,7 @@ impl Qwen4GpuEngine {
                         }
                         self.launch_pdl(
                             self.fns.moe_flist_down_reduce,
-                            (Q4_D / 8) as u32,
+                            (Q4_D / 2) as u32,
                             1,
                             256,
                             &mut ad,
@@ -959,6 +982,9 @@ impl Qwen4GpuEngine {
             }
         }
 
+        if !include_tail {
+            return Ok(());
+        }
         // Final HC fold + mix -> d_x[2048]
         self.run_hc_norm(&self.final_hc, self.d_branch.ptr, self.d_hc_inj.ptr)?;
         self.run_hc_mix(&self.final_hc)?;
@@ -1085,11 +1111,33 @@ impl Qwen4GpuEngine {
             self.decode_sparse_active = want_sparse;
             self.decode_graph_logits = [None, None];
             self.decode_graph_nologits = [None, None];
+            self.decode_prefix_graph = [None, None];
         }
         let use_graph = self.active_slot == 0
             && !self.graph_capture_failed
             && !(self.spilled_layers > 0 && self.bevy_enabled);
+        let use_prefix_graph = !use_graph
+            && self.active_slot == 0
+            && !self.graph_capture_failed
+            && self.spilled_layers > 0
+            && self.bevy_enabled
+            && self.resident_layers > 0
+            && !self.loop_active();
         let par = self.ssm_parity as usize;
+        if use_prefix_graph && self.decode_prefix_graph[par].is_none() {
+            self.ctx.sync_compute()?;
+            match CapturedGraphExec::capture(&self.ctx, |_| {
+                self.record_forward_token_range(0, self.resident_layers, true, false, false)
+            }) {
+                Ok(graph) => {
+                    self.decode_prefix_graph[par] = Some(graph);
+                }
+                Err(e) => {
+                    eprintln!("[Qwen4GpuEngine] Prefix CUDA Graph capture disabled ({e})");
+                    self.graph_capture_failed = true;
+                }
+            }
+        }
         let need_capture = use_graph
             && if compute_logits {
                 self.decode_graph_logits[par].is_none()
@@ -1114,7 +1162,21 @@ impl Qwen4GpuEngine {
                 }
             }
         }
-        if compute_logits {
+        if use_prefix_graph {
+            if let Some(graph) = &self.decode_prefix_graph[par] {
+                let _nvtx_gr = crate::nvtx_range!("Qwen4::Decode::ResidentPrefixGraphReplay");
+                graph.replay()?;
+                self.record_forward_token_range(
+                    self.resident_layers,
+                    Q4_LAYERS,
+                    false,
+                    true,
+                    compute_logits,
+                )?;
+            } else {
+                self.record_forward_token(compute_logits)?;
+            }
+        } else if compute_logits {
             if use_graph {
                 if let Some(graph) = &self.decode_graph_logits[par] {
                     let _nvtx_gr = crate::nvtx_range!("Qwen4::Decode::CudaGraphReplay");

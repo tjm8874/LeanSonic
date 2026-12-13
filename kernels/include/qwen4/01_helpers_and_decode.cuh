@@ -1269,6 +1269,151 @@ __device__ __forceinline__ void q4_flist_dp4a_group128_t(
     }
 }
 
+// Issue #768 (Track 4, 100% 0-ULP): 4-lane cooperative coalesced FLIST 128-element group decoder
+// + `dp4a` dot product (`kCnt` in `{1, 2}`). Four consecutive lanes `q = lane & 3` load each 48 B
+// `3.0 bpw` group ONCE via 3 coalesced `ld.global.cs.v4.u32` + 4 `__shfl_sync`, unpack 32 weights
+// per lane (`4×` less serial LFSR latency, `100%` 32B sector utilization), and sum the exact
+// `int32_t` partial dots with 2 warp shuffles under the 4-lane `qmask` (`100%` warp-safe even when
+// adjacent half-warps hold different `half_bpw` experts).
+template <int kCnt>
+__device__ __forceinline__ void q4_flist_dp4a_group128_qtr_t(
+    const uint32_t* __restrict__ grp_codes,
+    const uint4* __restrict__ xq0,
+    const uint4* __restrict__ xq1,
+    const uint32_t (* __restrict__ s_lut4)[32],
+    int lane,
+    int q,
+    int32_t half_bpw,
+    int32_t& d0,
+    int32_t& d1) {
+    d0 = 0;
+    d1 = 0;
+    const uint32_t qmask = 0xFu << (lane & ~3);
+    auto lut_byte = [&](uint32_t state) -> uint32_t {
+        const uint32_t idx = (state * kWeylMult) >> 24;
+        return __byte_perm(s_lut4[idx >> 2][lane], 0u, 0x4440u | (idx & 3u));
+    };
+    auto step4 = [&](int c, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+        const uint4 x0 = xq0[c];
+        d0 = __dp4a(static_cast<int32_t>(w0), static_cast<int32_t>(x0.x), d0);
+        d0 = __dp4a(static_cast<int32_t>(w1), static_cast<int32_t>(x0.y), d0);
+        d0 = __dp4a(static_cast<int32_t>(w2), static_cast<int32_t>(x0.z), d0);
+        d0 = __dp4a(static_cast<int32_t>(w3), static_cast<int32_t>(x0.w), d0);
+        if constexpr (kCnt >= 2) {
+            const uint4 x1 = xq1[c];
+            d1 = __dp4a(static_cast<int32_t>(w0), static_cast<int32_t>(x1.x), d1);
+            d1 = __dp4a(static_cast<int32_t>(w1), static_cast<int32_t>(x1.y), d1);
+            d1 = __dp4a(static_cast<int32_t>(w2), static_cast<int32_t>(x1.z), d1);
+            d1 = __dp4a(static_cast<int32_t>(w3), static_cast<int32_t>(x1.w), d1);
+        }
+    };
+
+    if (half_bpw == 6) {
+        const uint4* p4 = reinterpret_cast<const uint4*>(grp_codes);
+        uint4 v = {0u, 0u, 0u, 0u};
+        if (q < 3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(p4 + q));
+#else
+            v = p4[q];
+#endif
+        }
+        const int base = lane & ~3;
+        const int prev_lane = base + ((q > 0) ? (q - 1) : 0);
+        const uint32_t pvx = __shfl_sync(qmask, v.x, prev_lane);
+        const uint32_t pvy = __shfl_sync(qmask, v.y, prev_lane);
+        const uint32_t pvz = __shfl_sync(qmask, v.z, prev_lane);
+        const uint32_t pvw = __shfl_sync(qmask, v.w, prev_lane);
+        const uint32_t c0 = (q == 0) ? v.x : ((q == 1) ? pvw : ((q == 2) ? pvz : pvy));
+        const uint32_t c1 = (q == 0) ? v.y : ((q == 1) ? v.x : ((q == 2) ? pvw : pvz));
+        const uint32_t c2 = (q == 0) ? v.z : ((q == 1) ? v.y : ((q == 2) ? v.x : pvw));
+        const uint32_t warm_w = (q == 1) ? pvz : ((q == 2) ? pvy : pvx);
+        const uint32_t warm = (q == 0) ? 0u : (warm_w >> 14);
+        uint32_t state = 0u;
+        #pragma unroll
+        for (int p = 0; p < 6; ++p) {
+            state = ((state << 3) | ((warm >> (p * 3)) & 7u)) & 0xFFFFu;
+        }
+        const uint32_t cw[3] = {c0, c1, c2};
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            uint32_t w[4];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int j = c * 4 + u;
+                uint32_t w4 = 0u;
+                #pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int bit_pos = (j * 4 + sub) * 3;
+                    const int wi = bit_pos >> 5;
+                    const int bi = bit_pos & 31;
+                    uint32_t word = cw[wi] >> bi;
+                    if (bi > 29) word |= cw[wi + 1] << (32 - bi);
+                    state = ((state << 3) | (word & 7u)) & 0xFFFFu;
+                    w4 |= (lut_byte(state) << (sub * 8));
+                }
+                w[u] = w4;
+            }
+            step4(q * 2 + c, w[0], w[1], w[2], w[3]);
+        }
+    } else if (half_bpw == 16) {
+        const uint4* q4 = reinterpret_cast<const uint4*>(grp_codes) + q * 2;
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const uint4 v = q4[c];
+            step4(q * 2 + c, v.x, v.y, v.z, v.w);
+        }
+    } else {
+        const int k_even = half_bpw >> 1;
+        const int k_odd  = half_bpw - k_even;
+        const uint32_t m_even = (1u << k_even) - 1u;
+        const uint32_t m_odd  = (1u << k_odd) - 1u;
+        uint32_t state = 0u;
+        const int sym0 = q * 32;
+        const int seed_start = (q > 0) ? (sym0 - 16) : 0;
+        int bit_pos = (seed_start / 2) * half_bpw;
+        for (int p = seed_start; p < sym0; ++p) {
+            const int k = ((p & 1) == 0) ? k_even : k_odd;
+            const uint32_t mask = ((p & 1) == 0) ? m_even : m_odd;
+            const int wi = bit_pos >> 5;
+            const int bi = bit_pos & 31;
+            uint32_t word = grp_codes[wi] >> bi;
+            if (bi + k > 32) word |= grp_codes[wi + 1] << (32 - bi);
+            state = ((state << k) | (word & mask)) & 0xFFFFu;
+            bit_pos += k;
+        }
+        for (int c = 0; c < 2; ++c) {
+            uint32_t w[4];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                uint32_t w4 = 0u;
+                #pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int k = ((sub & 1) == 0) ? k_even : k_odd;
+                    const uint32_t mask = ((sub & 1) == 0) ? m_even : m_odd;
+                    const int wi = bit_pos >> 5;
+                    const int bi = bit_pos & 31;
+                    uint32_t word = grp_codes[wi] >> bi;
+                    if (bi + k > 32) word |= grp_codes[wi + 1] << (32 - bi);
+                    state = ((state << k) | (word & mask)) & 0xFFFFu;
+                    w4 |= (lut_byte(state) << (sub * 8));
+                    bit_pos += k;
+                }
+                w[u] = w4;
+            }
+            step4(q * 2 + c, w[0], w[1], w[2], w[3]);
+        }
+    }
+    d0 += __shfl_xor_sync(qmask, d0, 1);
+    d0 += __shfl_xor_sync(qmask, d0, 2);
+    if constexpr (kCnt >= 2) {
+        d1 += __shfl_xor_sync(qmask, d1, 1);
+        d1 += __shfl_xor_sync(qmask, d1, 2);
+    }
+}
+
 __device__ __forceinline__ uint4 q4_ld_stream_u4(const uint4* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint4 out;
@@ -3204,10 +3349,8 @@ extern "C" __global__ void q4_flist_quant_act_fwht128(
     if (lane == 0) x_scale_out[b * (cols >> 7) + g] = sc;
 }
 
-// 11b. Native FLIST v2 (`8.0 / 5.0 / 3.5 bpw`, VRAM or HostPinned) Top-8 MoE Up+Gate+SwiGLU.
-// Grid: `(64, 8)` (512 rows × 8 experts), Block: `256` (1 thread per output row × 8? No: 8 rows/CTA, 32 threads/row).
-// Actually 1 thread per output row? Even better: 16 groups (`2048/128`) → 16 threads per row (16 rows/CTA = 256 threads),
-// Grid: `(32, 8)`! Each thread decodes 1 group (128 weights) with zero register pressure!
+// 11b. Native FLIST v2 (`8.0 / 5.0 / 3.0 bpw`) Top-8 MoE Up+Gate+SwiGLU (4-Lane Cooperative, `0-ULP`).
+// Grid: `(128, 8)` (4 rows/CTA x 16 groups x 4 quarter-lanes = 256 threads), Block: `256`.
 extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_flist_up_swiglu(
     const uint32_t* __restrict__ w13_codes,
     const uint8_t* __restrict__ w13_u8_scales,
@@ -3222,6 +3365,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_flist_up_swiglu(
     __shared__ uint32_t s_lut4[64][32];
     __shared__ int32_t sx_q[16 * 32];
     __shared__ float sx_sc[16];
+    __shared__ float s_ag[4][16];
+    __shared__ float s_au[4][16];
     const int lane = threadIdx.x & 31;
     #pragma unroll
     for (int kl = (threadIdx.x >> 5); kl < 64; kl += 8) {
@@ -3239,40 +3384,50 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_flist_up_swiglu(
     const size_t exp_word_base = static_cast<size_t>(w13_offsets[exp]) >> 2;
     const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
 
-    const int row_in_cta = threadIdx.x >> 4; // 0..15
-    const int g = threadIdx.x & 15;          // 0..15 (16 groups = 2048 cols)
-    const int r = blockIdx.x * 16 + row_in_cta;
-    if (r >= kQ4MoeFf) return;
-
-    const int rg = r;
-    const int ru = kQ4MoeFf + r;
-    const uint32_t* cg = w13_codes + exp_word_base + (static_cast<size_t>(rg) * 16u + g) * grp_words;
-    const uint32_t* cu = w13_codes + exp_word_base + (static_cast<size_t>(ru) * 16u + g) * grp_words;
-    const uint4* xq4 = reinterpret_cast<const uint4*>(sx_q + g * 32);
-    int32_t dg = 0, du = 0, tmp1 = 0, tmp2 = 0, tmp3 = 0;
-    q4_flist_dp4a_group128_t<1>(cg, xq4, xq4, xq4, xq4, s_lut4, lane, half_bpw, dg, tmp1, tmp2, tmp3);
-    q4_flist_dp4a_group128_t<1>(cu, xq4, xq4, xq4, xq4, s_lut4, lane, half_bpw, du, tmp1, tmp2, tmp3);
-
-    const float qg = static_cast<float>(q4_ld_u8(w13_u8_scales, (static_cast<size_t>(exp) * (2 * kQ4MoeFf) + rg) * 16u + g));
-    const float qu = static_cast<float>(q4_ld_u8(w13_u8_scales, (static_cast<size_t>(exp) * (2 * kQ4MoeFf) + ru) * 16u + g));
-    float ag = static_cast<float>(dg) * qg * sx_sc[g];
-    float au = static_cast<float>(du) * qu * sx_sc[g];
-    #pragma unroll
-    for (int off = 8; off > 0; off >>= 1) {
-        ag += __shfl_xor_sync(0xffffffffu, ag, off);
-        au += __shfl_xor_sync(0xffffffffu, au, off);
+    const int row_in_cta = threadIdx.x >> 6;     // 0..3
+    const int g = (threadIdx.x >> 2) & 15;       // 0..15 (16 groups = 2048 cols)
+    const int q = threadIdx.x & 3;               // 0..3 (4 cooperative quarter-lanes!)
+    const int r = blockIdx.x * 4 + row_in_cta;
+    if (r < kQ4MoeFf) {
+        const int rg = r;
+        const int ru = kQ4MoeFf + r;
+        const uint32_t* cg = w13_codes + exp_word_base + (static_cast<size_t>(rg) * 16u + g) * grp_words;
+        const uint32_t* cu = w13_codes + exp_word_base + (static_cast<size_t>(ru) * 16u + g) * grp_words;
+        const uint4* xq4 = reinterpret_cast<const uint4*>(sx_q + g * 32);
+        int32_t dg = 0, du = 0, tmp = 0;
+        q4_flist_dp4a_group128_qtr_t<1>(cg, xq4, xq4, s_lut4, lane, q, half_bpw, dg, tmp);
+        q4_flist_dp4a_group128_qtr_t<1>(cu, xq4, xq4, s_lut4, lane, q, half_bpw, du, tmp);
+        if (q == 0) {
+            const float qg = static_cast<float>(q4_ld_u8(w13_u8_scales, (static_cast<size_t>(exp) * (2 * kQ4MoeFf) + rg) * 16u + g));
+            const float qu = static_cast<float>(q4_ld_u8(w13_u8_scales, (static_cast<size_t>(exp) * (2 * kQ4MoeFf) + ru) * 16u + g));
+            s_ag[row_in_cta][g] = static_cast<float>(dg) * qg * sx_sc[g];
+            s_au[row_in_cta][g] = static_cast<float>(du) * qu * sx_sc[g];
+        }
     }
-    if (g == 0) {
-        ag *= w13_row_scales[static_cast<size_t>(exp) * (2 * kQ4MoeFf) + rg];
-        au *= w13_row_scales[static_cast<size_t>(exp) * (2 * kQ4MoeFf) + ru];
-        mid_8x512[k * kQ4MoeFf + r] = silu_f32(ag) * au;
+    __syncthreads();
+    if (threadIdx.x < 64) {
+        const int rr = threadIdx.x >> 4;         // 0..3
+        const int gg = threadIdx.x & 15;         // 0..15
+        const int r_out = blockIdx.x * 4 + rr;
+        float ag = (r_out < kQ4MoeFf) ? s_ag[rr][gg] : 0.0f;
+        float au = (r_out < kQ4MoeFf) ? s_au[rr][gg] : 0.0f;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            ag += __shfl_xor_sync(0xffffffffu, ag, off);
+            au += __shfl_xor_sync(0xffffffffu, au, off);
+        }
+        if (gg == 0 && r_out < kQ4MoeFf) {
+            ag *= w13_row_scales[static_cast<size_t>(exp) * (2 * kQ4MoeFf) + r_out];
+            au *= w13_row_scales[static_cast<size_t>(exp) * (2 * kQ4MoeFf) + kQ4MoeFf + r_out];
+            mid_8x512[k * kQ4MoeFf + r_out] = silu_f32(ag) * au;
+        }
     }
     q4_pdl_trigger();
 }
 
-// 11c. Native FLIST v2 Top-8 MoE Down + Reduce + Shared (8-Expert Parallel Warp, 0-ULP Exact).
-// Each warp (`32` lanes = `8` experts `k=0..7` x `4` groups `g=0..3`) computes 1 output row in parallel!
-// Grid: `(256, 1)` (256 CTAs x 8 warps = 2048 rows, 8x higher CTA parallelism!), Block: `256`.
+// 11c. Native FLIST v2 Top-8 MoE Down + Reduce + Shared (4-Lane Cooperative Half-Warp, `0-ULP` Exact).
+// Each half-warp (16 lanes = 4 groups x 4 quarter-lanes) reads 192 contiguous bytes of 1 expert row!
+// Grid: `(1024, 1)` (2 rows/CTA x 8 experts x 4 groups x 4 quarter-lanes = 256 threads), Block: `256`.
 extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_flist_down_reduce(
     const uint32_t* __restrict__ w2_codes,
     const uint8_t* __restrict__ w2_u8_scales,
@@ -3290,6 +3445,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_flist_down_reduce(
     __shared__ uint32_t s_lut4[64][32];
     __shared__ int32_t sx_q[8 * 4 * 32];
     __shared__ float sx_sc[8 * 4];
+    __shared__ float s_ak[2][8];
     const int warp = threadIdx.x >> 5;       // 0..7
     const int lane = threadIdx.x & 31;       // 0..31
     #pragma unroll
@@ -3302,35 +3458,41 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_flist_down_reduce(
     if (threadIdx.x < 32) sx_sc[threadIdx.x] = mid_sc[threadIdx.x];
     __syncthreads();
 
-    const int r = blockIdx.x * 8 + warp;     // 0..2047
-    if (r >= kQ4D) return;
-
-    const int k = lane >> 2;                 // 0..7 (all 8 experts in parallel!)
-    const int g = lane & 3;                  // 0..3 (all 4 groups in parallel!)
-    const int exp = top8_ids[k];
-    const int half_bpw = static_cast<int>(q4_ld_u8(half_bpws, static_cast<size_t>(exp)));
-    const size_t exp_word_base = static_cast<size_t>(w2_offsets[exp]) >> 2;
-    const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
-    const uint32_t* cw = w2_codes + exp_word_base + (static_cast<size_t>(r) * 4u + g) * grp_words;
-    const uint4* mq4 = reinterpret_cast<const uint4*>(sx_q + (k * 4 + g) * 32);
-    int32_t dot = 0, tmp1 = 0, tmp2 = 0, tmp3 = 0;
-    q4_flist_dp4a_group128_t<1>(cw, mq4, mq4, mq4, mq4, s_lut4, lane, half_bpw, dot, tmp1, tmp2, tmp3);
-    const float q8 = static_cast<float>(q4_ld_u8(w2_u8_scales, (static_cast<size_t>(exp) * kQ4D + r) * 4u + g));
-    float a = static_cast<float>(dot) * q8 * sx_sc[k * 4 + g];
-    a += __shfl_xor_sync(0xffffffffu, a, 2);
-    a += __shfl_xor_sync(0xffffffffu, a, 1);
-    a *= w2_row_scales[static_cast<size_t>(exp) * kQ4D + r];
-
-    // Fold k = 0..7 in exact sequential order on lane 0 (0-ULP identical!)
-    float total = 0.0f;
-    #pragma unroll
-    for (int kk = 0; kk < kQ4TopK; ++kk) {
-        const float ak = __shfl_sync(0xffffffffu, a, kk * 4);
-        if (lane == 0) total = fmaf(top8_weights[kk], ak, total);
+    const int row_in_cta = threadIdx.x >> 7;     // 0..1
+    const int r = blockIdx.x * 2 + row_in_cta;   // 0..2047
+    const int k = (threadIdx.x >> 4) & 7;        // 0..7 (1 half-warp per expert!)
+    const int g = (threadIdx.x >> 2) & 3;        // 0..3
+    const int q = threadIdx.x & 3;               // 0..3 (4 cooperative quarter-lanes!)
+    if (r < kQ4D) {
+        const int exp = top8_ids[k];
+        const int half_bpw = static_cast<int>(q4_ld_u8(half_bpws, static_cast<size_t>(exp)));
+        const size_t exp_word_base = static_cast<size_t>(w2_offsets[exp]) >> 2;
+        const size_t grp_words = static_cast<size_t>(half_bpw) * 2u;
+        const uint32_t* cw = w2_codes + exp_word_base + (static_cast<size_t>(r) * 4u + g) * grp_words;
+        const uint4* mq4 = reinterpret_cast<const uint4*>(sx_q + (k * 4 + g) * 32);
+        int32_t dot = 0, tmp = 0;
+        q4_flist_dp4a_group128_qtr_t<1>(cw, mq4, mq4, s_lut4, lane, q, half_bpw, dot, tmp);
+        const float q8 = static_cast<float>(q4_ld_u8(w2_u8_scales, (static_cast<size_t>(exp) * kQ4D + r) * 4u + g));
+        float a = (q == 0) ? (static_cast<float>(dot) * q8 * sx_sc[k * 4 + g]) : 0.0f;
+        const uint32_t hmask = (lane < 16) ? 0x0000FFFFu : 0xFFFF0000u;
+        a += __shfl_xor_sync(hmask, a, 8);
+        a += __shfl_xor_sync(hmask, a, 4);
+        if (g == 0 && q == 0) {
+            s_ak[row_in_cta][k] = a * w2_row_scales[static_cast<size_t>(exp) * kQ4D + r];
+        }
     }
-    if (lane == 0) {
-        const float sg = sigmoid_f32(shared_gate_1[0]);
-        out_2048[r] = fmaf(sg, shared_out_2048[r], total);
+    __syncthreads();
+    if (threadIdx.x < 2) {
+        const int r_out = blockIdx.x * 2 + threadIdx.x;
+        if (r_out < kQ4D) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < kQ4TopK; ++kk) {
+                total = fmaf(top8_weights[kk], s_ak[threadIdx.x][kk], total);
+            }
+            const float sg = sigmoid_f32(shared_gate_1[0]);
+            out_2048[r_out] = fmaf(sg, shared_out_2048[r_out], total);
+        }
     }
     q4_pdl_trigger();
 }

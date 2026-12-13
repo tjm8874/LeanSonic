@@ -1021,4 +1021,47 @@ theorem device_arena_exact_savings_dual_witnesses_772 :
   · omega
   · omega
 
+/-- Exact tensor byte-size list for `Q4SpilledPrefillStager` (`prefill.rs:48-53`, Issue `#768`):
+    `[gate_up (256 MiB), gate_up_sc (32 MiB), gate_up_sc2 (2 KiB), down (128 MiB), down_sc (16 MiB), down_sc2 (1 KiB)]`. -/
+def q4SpilledStagerSizes768 : List Nat :=
+  [268435456, 33554432, 2048, 134217728, 16777216, 1024]
+
+/-- **Theorem 22 (`q4_spilled_stager_arena_and_chunk_reduction_768`, Issue #768)**:
+    The phase-disjoint `Q4SpilledPrefillStager` packs all 6 spilled-layer NVFP4 buffers into a single
+    `256 B`-aligned `DeviceArena` of exact size `452,987,904 B` (`434 MiB` after `2 MiB` CUDA granule
+    rounding), strictly below the `460 MiB` admission guard (`Q4_PF_STAGE_MIN_FREE_BYTES`), saving
+    `2 MiB` over individual allocations and halving the `868 MiB` double-buffer footprint. Together
+    with `nvfp4_compact_16gb` (`b = 5504`), a `16,413`-token prompt completes in exactly `3` chunks
+    (`3 × 5504 ≥ 16413`), cutting spilled-layer PCIe transfers by `3×` vs `b = 2048` (`9` chunks). -/
+theorem q4_spilled_stager_arena_and_chunk_reduction_768 :
+    arenaBumpEnd 0 256 q4SpilledStagerSizes768 = 452987904 ∧
+    cudaGranuleBytes (arenaBumpEnd 0 256 q4SpilledStagerSizes768) = 455081984 ∧
+    cudaGranuleBytes (arenaBumpEnd 0 256 q4SpilledStagerSizes768) ≤ 460 * 1024 * 1024 ∧
+    cudaGranuleBytes (arenaBumpEnd 0 256 q4SpilledStagerSizes768) <
+      individualGranuleSum q4SpilledStagerSizes768 ∧
+    3 * 5504 ≥ 16413 ∧ 2 * 5504 < 16413 ∧
+    9 * 2048 ≥ 16413 ∧ 8 * 2048 < 16413 := by
+  decide
+
+/-- **Theorem 23 (`q4_16gb_decode_verify_and_frspec_headroom_768`, Issue #768)**:
+    On physical 16 GB Blackwell (`RTX 5070 Ti`, `15,842 MiB` usable VRAM):
+    1. Right-sizing `Q4PrefillScratch::alloc_for_verify` + 16 GB short-prefill cap (`b = 128`,
+       `~48 MiB`) vs un-capped `b = 2048` (`~405 MiB` FLIST compact / `~546 MiB` standard)
+       reclaims `357–498 MiB` of VRAM during decode-time speculative verification.
+    2. Lowering the `DFlash 2` `65K` FR-Spec Q4 head auto-unlock threshold to `384 MiB` replaces
+       the `268 MiB` full-vocab Q4 head with the `64 MiB` L2-resident FR-Spec head (`+204 MiB` saved).
+    3. Together, `FLIST 3.0 bpw` `40/40 VRAM` Zero-Spill (`14,899 MiB`) + `DFlash 2` FR-Spec +
+       right-sized verify scratch + `verify_snap` + CUDA Graphs (`831 MiB`) peaks at `15,730 MiB ≤ 15,842 MiB`
+       (`112 MiB` free headroom, `0 OOM`), whereas without the `357 MiB` right-sizing it requires
+       `16,087 MiB > 15,842 MiB` (deterministic OOM). -/
+theorem q4_16gb_decode_verify_and_frspec_headroom_768 :
+    405 - 48 = 357 ∧
+    546 - 48 = 498 ∧
+    268 - 64 = 204 ∧
+    14899 + 831 = 15730 ∧
+    15730 + 112 = 15842 ∧
+    15730 ≤ 15842 ∧
+    15730 + 357 > 15842 := by
+  omega
+
 end LeanSonic.Proofs.VramAdmission

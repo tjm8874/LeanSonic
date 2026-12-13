@@ -1,10 +1,13 @@
 //! `Qwen4-35B-A3B` VRAM Resident vs HostPinned Spilled Tier Management (`#482`, `#505`).
 use std::sync::Arc;
 
-use crate::cuda_ffi::{CUdeviceptr, CudaContextHandle, DeviceBuf, PinnedHostBuf};
+use crate::cuda_ffi::{
+    check_cu, CUdeviceptr, CUevent, CudaContextHandle, DeviceArenaPlan, DeviceBuf, PinnedHostBuf,
+    DEVICE_ARENA_DEFAULT_ALIGN,
+};
 use crate::vram_admission::{self, AdmissionResult, KvMode, ModelFootprint};
 
-use super::{MoeWeightsGpu, Q4_LAYERS};
+use super::{MoeWeightsGpu, Q4_D, Q4_EXP, Q4_LAYERS, Q4_MOE_FF};
 
 pub(super) enum TierBuf {
     Vram(DeviceBuf),
@@ -89,5 +92,256 @@ pub(super) fn solve_qwen4_moe_residency(
     ) {
         AdmissionResult::Admitted(p) => p.resident_layers,
         AdmissionResult::Rejected { .. } | AdmissionResult::UnsupportedKvMode(_) => 0,
+    }
+}
+
+/// Issue `#768` Track 1: Phase-disjoint async PCIe bulk DMA layer stager for spilled `NVFP4` MoE
+/// layers during prefill (`432.003 MiB` = `288 MiB` `gate_up` + `144 MiB` `down`, 100% `0-ULP`).
+/// Overlaps `L(l+1).gate_up` H2D on `ctx.h2d_stream` behind `MoE Down(l) + Dense/GDN/QSA(l+1)` and
+/// `L(l+1).down` H2D behind `Dense/GDN/QSA(l+1) + MoE Up(l+1)` using a strict acyclic 2-slot event
+/// DAG (`ev_gu_ready/free`, `ev_dn_ready/free`), then drops at prefill exit (`0 B` decode VRAM).
+pub(super) struct Q4SpilledPrefillStager {
+    ctx: Arc<CudaContextHandle>,
+    pub(super) gu: DeviceBuf,
+    pub(super) gu_sc: DeviceBuf,
+    pub(super) gu_sc2: DeviceBuf,
+    pub(super) dn: DeviceBuf,
+    pub(super) dn_sc: DeviceBuf,
+    pub(super) dn_sc2: DeviceBuf,
+    ev_gu_ready: [CUevent; 2],
+    ev_gu_free: [CUevent; 2],
+    ev_dn_ready: [CUevent; 2],
+    ev_dn_free: [CUevent; 2],
+    last_gu_slot: Option<usize>,
+    last_dn_slot: Option<usize>,
+}
+
+pub(super) const Q4_NVFP4_LAYER_GU_BYTES: usize = Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 2); // 256 MiB
+pub(super) const Q4_NVFP4_LAYER_GUSC_BYTES: usize = Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 16); // 32 MiB
+pub(super) const Q4_NVFP4_LAYER_GUSC2_BYTES: usize = Q4_EXP * 2 * 4; // 2 KiB
+pub(super) const Q4_NVFP4_LAYER_DN_BYTES: usize = Q4_EXP * Q4_D * (Q4_MOE_FF / 2); // 128 MiB
+pub(super) const Q4_NVFP4_LAYER_DNSC_BYTES: usize = Q4_EXP * Q4_D * (Q4_MOE_FF / 16); // 16 MiB
+pub(super) const Q4_NVFP4_LAYER_DNSC2_BYTES: usize = Q4_EXP * 4; // 1 KiB
+pub(super) const Q4_PF_STAGE_MIN_FREE_BYTES: usize = 460 * 1024 * 1024;
+
+impl Drop for Q4SpilledPrefillStager {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.ctx.api.cuStreamSynchronize)(self.ctx.h2d_stream);
+            let _ = (self.ctx.api.cuStreamSynchronize)(self.ctx.compute_stream);
+            for ev in self
+                .ev_gu_ready
+                .into_iter()
+                .chain(self.ev_gu_free)
+                .chain(self.ev_dn_ready)
+                .chain(self.ev_dn_free)
+            {
+                if !ev.is_null() {
+                    let _ = (self.ctx.api.cuEventDestroy_v2)(ev);
+                }
+            }
+        }
+    }
+}
+
+impl Q4SpilledPrefillStager {
+    pub(super) fn try_alloc(ctx: &Arc<CudaContextHandle>) -> Result<Option<Self>, String> {
+        if std::env::var("LEANSONIC_Q4_PF_STAGE").ok().as_deref() == Some("0") {
+            return Ok(None);
+        }
+        let (raw_free, raw_total) = ctx.mem_info().unwrap_or((0, 0));
+        let budget_bytes = std::env::var("LEANSONIC_VRAM_BUDGET_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mib| mib.saturating_mul(1024 * 1024));
+        let already_used = raw_total.saturating_sub(raw_free);
+        let free_vram =
+            budget_bytes.map_or(raw_free, |b| raw_free.min(b.saturating_sub(already_used)));
+        if free_vram < Q4_PF_STAGE_MIN_FREE_BYTES {
+            return Ok(None);
+        }
+        let mut plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+        let id_gu = plan.reserve(Q4_NVFP4_LAYER_GU_BYTES)?;
+        let id_gusc = plan.reserve(Q4_NVFP4_LAYER_GUSC_BYTES)?;
+        let id_gusc2 = plan.reserve(Q4_NVFP4_LAYER_GUSC2_BYTES)?;
+        let id_dn = plan.reserve(Q4_NVFP4_LAYER_DN_BYTES)?;
+        let id_dnsc = plan.reserve(Q4_NVFP4_LAYER_DNSC_BYTES)?;
+        let id_dnsc2 = plan.reserve(Q4_NVFP4_LAYER_DNSC2_BYTES)?;
+        let mut arena = plan.build_uninit(ctx)?;
+        let make_ev = || -> Result<CUevent, String> {
+            let mut ev: CUevent = core::ptr::null_mut();
+            unsafe {
+                check_cu(
+                    (ctx.api.cuEventCreate)(&mut ev, 0x02 /* CU_EVENT_DISABLE_TIMING */),
+                    "cuEventCreate(pf_stage)",
+                )?;
+            }
+            Ok(ev)
+        };
+        Ok(Some(Self {
+            ctx: Arc::clone(ctx),
+            gu: arena.take(id_gu),
+            gu_sc: arena.take(id_gusc),
+            gu_sc2: arena.take(id_gusc2),
+            dn: arena.take(id_dn),
+            dn_sc: arena.take(id_dnsc),
+            dn_sc2: arena.take(id_dnsc2),
+            ev_gu_ready: [make_ev()?, make_ev()?],
+            ev_gu_free: [make_ev()?, make_ev()?],
+            ev_dn_ready: [make_ev()?, make_ev()?],
+            ev_dn_free: [make_ev()?, make_ev()?],
+            last_gu_slot: None,
+            last_dn_slot: None,
+        }))
+    }
+
+    pub(super) fn enqueue_gu(&mut self, moe: &MoeWeightsGpu, slot: usize) -> Result<(), String> {
+        let (h_gu, h_gusc, h_gusc2) = match moe {
+            MoeWeightsGpu::Nvfp4 {
+                gate_up: TierBuf::HostPinned(gu),
+                gate_up_sc: TierBuf::HostPinned(gusc),
+                gate_up_sc2: TierBuf::HostPinned(gusc2),
+                ..
+            } => (gu.host_ptr, gusc.host_ptr, gusc2.host_ptr),
+            _ => return Ok(()),
+        };
+        unsafe {
+            if let Some(prev) = self.last_gu_slot {
+                check_cu(
+                    (self.ctx.api.cuStreamWaitEvent)(self.ctx.h2d_stream, self.ev_gu_free[prev], 0),
+                    "cuStreamWaitEvent(h2d, ev_gu_free)",
+                )?;
+            }
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.gu.ptr,
+                    h_gu.cast(),
+                    Q4_NVFP4_LAYER_GU_BYTES,
+                    self.ctx.h2d_stream,
+                ),
+                "HtoDAsync(pf_stage_gu)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.gu_sc.ptr,
+                    h_gusc.cast(),
+                    Q4_NVFP4_LAYER_GUSC_BYTES,
+                    self.ctx.h2d_stream,
+                ),
+                "HtoDAsync(pf_stage_gu_sc)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.gu_sc2.ptr,
+                    h_gusc2.cast(),
+                    Q4_NVFP4_LAYER_GUSC2_BYTES,
+                    self.ctx.h2d_stream,
+                ),
+                "HtoDAsync(pf_stage_gu_sc2)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_gu_ready[slot], self.ctx.h2d_stream),
+                "cuEventRecord(ev_gu_ready)",
+            )?;
+        }
+        self.last_gu_slot = Some(slot);
+        Ok(())
+    }
+
+    pub(super) fn enqueue_dn(&mut self, moe: &MoeWeightsGpu, slot: usize) -> Result<(), String> {
+        let (h_dn, h_dnsc, h_dnsc2) = match moe {
+            MoeWeightsGpu::Nvfp4 {
+                down: TierBuf::HostPinned(dn),
+                down_sc: TierBuf::HostPinned(dnsc),
+                down_sc2: TierBuf::HostPinned(dnsc2),
+                ..
+            } => (dn.host_ptr, dnsc.host_ptr, dnsc2.host_ptr),
+            _ => return Ok(()),
+        };
+        unsafe {
+            if let Some(prev) = self.last_dn_slot {
+                check_cu(
+                    (self.ctx.api.cuStreamWaitEvent)(self.ctx.h2d_stream, self.ev_dn_free[prev], 0),
+                    "cuStreamWaitEvent(h2d, ev_dn_free)",
+                )?;
+            }
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.dn.ptr,
+                    h_dn.cast(),
+                    Q4_NVFP4_LAYER_DN_BYTES,
+                    self.ctx.h2d_stream,
+                ),
+                "HtoDAsync(pf_stage_dn)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.dn_sc.ptr,
+                    h_dnsc.cast(),
+                    Q4_NVFP4_LAYER_DNSC_BYTES,
+                    self.ctx.h2d_stream,
+                ),
+                "HtoDAsync(pf_stage_dn_sc)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.dn_sc2.ptr,
+                    h_dnsc2.cast(),
+                    Q4_NVFP4_LAYER_DNSC2_BYTES,
+                    self.ctx.h2d_stream,
+                ),
+                "HtoDAsync(pf_stage_dn_sc2)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_dn_ready[slot], self.ctx.h2d_stream),
+                "cuEventRecord(ev_dn_ready)",
+            )?;
+        }
+        self.last_dn_slot = Some(slot);
+        Ok(())
+    }
+
+    pub(super) fn wait_gu_ready(&self, slot: usize) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(
+                    self.ctx.compute_stream,
+                    self.ev_gu_ready[slot],
+                    0,
+                ),
+                "cuStreamWaitEvent(compute, ev_gu_ready)",
+            )
+        }
+    }
+
+    pub(super) fn record_gu_free(&self, slot: usize) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_gu_free[slot], self.ctx.compute_stream),
+                "cuEventRecord(ev_gu_free)",
+            )
+        }
+    }
+
+    pub(super) fn wait_dn_ready(&self, slot: usize) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(
+                    self.ctx.compute_stream,
+                    self.ev_dn_ready[slot],
+                    0,
+                ),
+                "cuStreamWaitEvent(compute, ev_dn_ready)",
+            )
+        }
+    }
+
+    pub(super) fn record_dn_free(&self, slot: usize) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_dn_free[slot], self.ctx.compute_stream),
+                "cuEventRecord(ev_dn_free)",
+            )
+        }
     }
 }

@@ -202,6 +202,7 @@ struct Q4Kernels {
     pf_gdn_conv_commit: CUfunction,
     pf_quant_act_fp8_blk128: CUfunction,
     pf_moe_flist_up_grouped_tc: CUfunction,
+    pf_moe_flist_up_grouped_tc_2m: CUfunction,
     pf_moe_flist_down_grouped_tc: CUfunction,
     // QSA Sparse Indexer (`indexer_budget = 2048` / Top-512 4-token blocks <= 100 KiB SMEM)
     qsa_idx_prep_decode: CUfunction,
@@ -450,6 +451,7 @@ impl Q4Kernels {
             pf_gdn_conv_commit: load("q4_pf_gdn_conv_commit")?,
             pf_quant_act_fp8_blk128: load("q4_pf_quant_act_fp8_blk128")?,
             pf_moe_flist_up_grouped_tc: load("q4_pf_moe_flist_up_grouped_tc")?,
+            pf_moe_flist_up_grouped_tc_2m: load("q4_pf_moe_flist_up_grouped_tc_2m")?,
             pf_moe_flist_down_grouped_tc: load("q4_pf_moe_flist_down_grouped_tc")?,
             qsa_idx_prep_decode: load("q4_qsa_idx_prep_decode")?,
             pf_qsa_idx_prep: load("q4_pf_qsa_idx_prep")?,
@@ -937,6 +939,8 @@ struct ArenaSlice {
 struct Q4PrefillScratch {
     max_b: usize,
     is_compact: bool,
+    is_nvfp4_compact: bool,
+    compact_wy_fp8: bool,
     _phase_arena: DeviceBuf, // 96 KiB/tok shared across disjoint HC / PLE / QSA / GDN / MoE phases
     tok_ids: DeviceBuf,      // I32 [B]
     hc: DeviceBuf,           // F32 [B, 8192] (or BF16 [B, 8192] in compact_16gb mode)
@@ -1003,224 +1007,6 @@ impl Drop for Q4PrefillScratch {
                 }
             }
         }
-    }
-}
-
-impl Q4PrefillScratch {
-    fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
-        Self::alloc_with_mode(ctx, false)
-    }
-
-    fn alloc_with_mode(ctx: &Arc<CudaContextHandle>, compact_16gb: bool) -> Result<Self, String> {
-        let (raw_free, raw_total) = ctx.mem_info().unwrap_or((0, 0));
-        let budget_bytes = std::env::var("LEANSONIC_VRAM_BUDGET_MIB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|mib| mib.saturating_mul(1024 * 1024));
-        let total_vram = budget_bytes.map_or(raw_total, |b| raw_total.min(b));
-        let already_used = raw_total.saturating_sub(raw_free);
-        let free_vram =
-            budget_bytes.map_or(raw_free, |b| raw_free.min(b.saturating_sub(already_used)));
-        let gib = 1024usize * 1024 * 1024;
-        let mib = 1024usize * 1024;
-        let use_compact = compact_16gb && total_vram < 20 * gib;
-        // Issue `#716` / `#719`: With the 96 KiB/tok phase-disjoint arena:
-        // - Standard mode: `~26 MiB + 260 KiB/tok` (`~546 MiB` at `b=2048`)
-        // - `compact_16gb` (FLIST + BF16 HC + FP8 moe_down_out): `~26 MiB + 185 KiB/tok`
-        //   (`~627 MiB` at `b=3328` -> `16K = 5` balanced chunks with `151 MiB` headroom on 16 GB!).
-        let max_allowed_b = if total_vram < 20 * gib {
-            if use_compact {
-                if free_vram >= 920 * mib {
-                    4096
-                } else if free_vram >= 720 * mib {
-                    3328
-                } else if free_vram >= 520 * mib {
-                    2048
-                } else if free_vram >= 300 * mib {
-                    1024
-                } else {
-                    512
-                }
-            } else if free_vram >= 640 * mib {
-                2048
-            } else if free_vram >= 380 * mib {
-                1024
-            } else if free_vram >= 240 * mib {
-                512
-            } else {
-                256
-            }
-        } else if free_vram >= 32 * gib {
-            Q4_PF_MAX_B_72G
-        } else if free_vram >= 28 * gib {
-            Q4_PF_MAX_B
-        } else if free_vram >= 16 * gib {
-            8192
-        } else if free_vram >= 10 * gib {
-            4096
-        } else if free_vram >= 6 * gib {
-            2048
-        } else {
-            1024
-        };
-        let default_b = max_allowed_b;
-        let b = std::env::var("LEANSONIC_Q4_MAX_PF_BATCH")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map_or(default_b, |v| v.clamp(16, max_allowed_b));
-        let phase_arena = DeviceBuf::alloc_zeroed(ctx, b * 96 * 1024)?;
-        let arena_base = phase_arena.ptr;
-        let off = |kib_per_tok: usize| ArenaSlice {
-            ptr: arena_base + (b * kib_per_tok * 1024) as u64,
-        };
-        let hc_bytes = if use_compact {
-            (b * Q4_HC_D * 2).max(256 * Q4_HC_D * 4)
-        } else {
-            b * Q4_HC_D * 4
-        };
-        let x_bf16_bytes = if use_compact {
-            b * Q4_D * 2
-        } else {
-            b * Q4_HC_D * 2
-        };
-        let sh_out_bytes = b * Q4_D * 4;
-        // In `compact_16gb` mode, `moe_down_out` holds FP8 block-32 MoE down (`17 KiB/tok`) AND
-        // GDN Chunk-64 FP8 WY workspace (`8 + 4 + 4 + 4 + 2 + 0.06 = 22.06 KiB/tok` -> `23 KiB/tok`).
-        let moe_down_bytes = if use_compact {
-            (b.div_ceil(64) * 64 * 23 * 1024).max(256 * Q4_TOP_K * Q4_D * 4)
-        } else {
-            b * Q4_TOP_K * Q4_D * 4
-        };
-        let mut p = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
-        let (
-            i0,
-            i1,
-            i2,
-            i3,
-            i4,
-            i5,
-            i6,
-            i7,
-            i8,
-            i9,
-            i10,
-            i11,
-            i12,
-            i13,
-            i14,
-            i15,
-            i16,
-            i17,
-            i18,
-            i19,
-            i20,
-            i21,
-            i22,
-            i23,
-            i24,
-            i25,
-            i26,
-        ) = (
-            p.reserve(b * 4)?,
-            p.reserve(hc_bytes)?,
-            p.reserve(b.max(64) * (8 * Q4_HC_LOW + 16) * 4)?,
-            p.reserve(32 * Q4_HC_D * 4)?,
-            p.reserve(b * 4 * 4)?,
-            p.reserve(b * 4 * 4)?,
-            p.reserve(b * Q4_D * 4)?,
-            p.reserve(x_bf16_bytes)?,
-            p.reserve(b * Q4_D)?,
-            p.reserve(b * (Q4_D / 128) * 4)?,
-            p.reserve(12288 * Q4_D)?,
-            p.reserve(12288 * 32 * 2)?,
-            p.reserve(b * Q4_D * 4)?,
-            p.reserve(b * Q4_D * 4)?,
-            p.reserve(b * 32 * 4)?,
-            p.reserve(b * 32 * 4)?,
-            p.reserve(b * 512 * 4)?,
-            p.reserve(b * 512 * 4)?,
-            p.reserve(b * Q4_EXP * 4)?,
-            p.reserve(b * Q4_TOP_K * 4)?,
-            p.reserve(b * Q4_TOP_K * 4)?,
-            p.reserve(16384 * 4)?,
-            p.reserve(b * Q4_TOP_K * 4)?,
-            p.reserve(b * Q4_TOP_K * 4)?,
-            p.reserve(moe_down_bytes)?,
-            p.reserve(b * Q4_HC_D.max(Q4_TOP_K * 128 * 4))?,
-            p.reserve(b * (Q4_HC_D / 128).max(Q4_TOP_K * 4) * 4)?,
-        );
-        let (i27, i28) = (p.reserve(sh_out_bytes)?, p.reserve(b * 4)?);
-        let mut a = p.build_zeroed(ctx)?;
-        Ok(Self {
-            max_b: b,
-            is_compact: use_compact,
-            _phase_arena: phase_arena,
-            tok_ids: a.take(i0),
-            hc: a.take(i1),
-            hc_norm: off(0),
-            hc_low: a.take(i2),
-            hc_up: a.take(i3),
-            hc_inj: a.take(i4),
-            hc_inj_tmp: a.take(i5),
-            x: a.take(i6),
-            x_bf16: a.take(i7),
-            x_q8: a.take(i8),
-            x_sc: a.take(i9),
-            unpack_w_i8: a.take(i10),
-            unpack_w_sc: a.take(i11),
-            branch: a.take(i12),
-            ple_emb: a.take(i13),
-            ple_key: off(32),
-            ple_val: off(64),
-            qkv: off(0),
-            qkv_norm: off(32),
-            z: off(64),
-            a: a.take(i14),
-            b: a.take(i15),
-            attn_raw: off(80),
-            attn_out: off(0),
-            q_rot: off(48),
-            q_gate: off(80),
-            k_tmp: a.take(i16),
-            v_tmp: a.take(i17),
-            router_logits: a.take(i18),
-            top8_ids: a.take(i19),
-            top8_w: a.take(i20),
-            exp_offsets: a.take(i21),
-            exp_tok_idx: a.take(i22),
-            exp_slot_idx: a.take(i23),
-            moe_mid: off(64),
-            moe_down_out: a.take(i24),
-            flist_xq: a.take(i25),
-            flist_xsc: a.take(i26),
-            sh_g: off(16),
-            sh_u: off(18),
-            sh_mid: off(20),
-            sh_out: a.take(i27),
-            sh_gate: a.take(i28),
-            h_ple_emb: [
-                PinnedHostBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
-                PinnedHostBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
-            ],
-            h_tok_ids: [
-                PinnedHostBuf::alloc_zeroed(ctx, b * 4)?,
-                PinnedHostBuf::alloc_zeroed(ctx, b * 4)?,
-            ],
-            h2d_done: {
-                let mut ev0: CUevent = core::ptr::null_mut();
-                let mut ev1: CUevent = core::ptr::null_mut();
-                unsafe {
-                    check_cu((ctx.api.cuEventCreate)(&mut ev0, 2), "cuEventCreate(pf0)")?;
-                    check_cu((ctx.api.cuEventCreate)(&mut ev1, 2), "cuEventCreate(pf1)")?;
-                }
-                [ev0, ev1]
-            },
-            ctx_ref: Arc::clone(ctx),
-            x_bf16_src: core::cell::Cell::new(0),
-            x_q8_src: core::cell::Cell::new(0),
-            x_quant_fmt: core::cell::Cell::new(-1),
-            pf_x_q8_fmt: core::cell::Cell::new(-1),
-        })
     }
 }
 
@@ -1388,6 +1174,7 @@ pub struct Qwen4GpuEngine {
     h_step_meta: PinnedHostBuf, // Pinned host staging for [tok_id, pos]
     decode_graph_logits: [Option<CapturedGraphExec>; 2],
     decode_graph_nologits: [Option<CapturedGraphExec>; 2],
+    decode_prefix_graph: [Option<CapturedGraphExec>; 2],
     graph_capture_failed: bool,
     pf_scratch: Option<Q4PrefillScratch>,
     extra_slots: Vec<Q4SlotState>,
@@ -1747,6 +1534,7 @@ impl Qwen4GpuEngine {
             ad.active_passes = passes;
             self.decode_graph_logits = [None, None];
             self.decode_graph_nologits = [None, None];
+            self.decode_prefix_graph = [None, None];
         }
         Ok(())
     }
@@ -2134,6 +1922,7 @@ impl Qwen4GpuEngine {
         if !use_graph {
             self.decode_graph_logits = [None, None];
             self.decode_graph_nologits = [None, None];
+            self.decode_prefix_graph = [None, None];
             if let Some(snap) = &mut self.verify_snap {
                 snap.clear_graphs();
             }
