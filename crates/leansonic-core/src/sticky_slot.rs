@@ -1602,7 +1602,21 @@ impl ParkedPromptSnapshot {
             .len()
             .saturating_add(self.recurrent_bytes.len())
     }
+
+    /// Resident host memory footprint including any slack capacity in a reused `kv_bytes` buffer
+    /// (`#812`). Identical to [`Self::byte_len`] for exact-reserved buffers (`capacity == len`).
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        self.kv_bytes
+            .capacity()
+            .max(self.kv_bytes.len())
+            .saturating_add(self.recurrent_bytes.len())
+    }
 }
+
+/// Hard upper cap (`2 GiB`) on a single recycled pageable `kv_bytes` buffer held in
+/// [`PromptParkPool`] for alternating-conversation reuse (`#812`).
+pub const PROMPT_PARK_MAX_SPARE_KV_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// One LRU-tracked entry in `PromptParkPool`.
 #[derive(Debug, Clone)]
@@ -1625,9 +1639,16 @@ pub struct PromptParkPool {
     used_bytes: usize,
     tick: u64,
     entries: Vec<ParkedPromptEntry>,
+    /// At most one cleared pageable `kv_bytes` buffer retained after a successful synchronous H2D
+    /// restore (`#812`) to eliminate 64K first-touch minor page faults on the next alternating
+    /// eviction. Strictly bounded by `min(2 GiB, budget/2, budget - used_bytes)` and always
+    /// released before evicting any valid entry.
+    spare_kv_buf: Option<Vec<u8>>,
     pub parks: u64,
     pub restores: u64,
     pub evictions: u64,
+    pub spare_kv_recycles: u64,
+    pub spare_kv_reuses: u64,
 }
 
 impl PromptParkPool {
@@ -1637,9 +1658,12 @@ impl PromptParkPool {
             used_bytes: 0,
             tick: 0,
             entries: Vec::new(),
+            spare_kv_buf: None,
             parks: 0,
             restores: 0,
             evictions: 0,
+            spare_kv_recycles: 0,
+            spare_kv_reuses: 0,
         }
     }
 
@@ -1651,6 +1675,53 @@ impl PromptParkPool {
     #[inline]
     pub fn used_bytes(&self) -> usize {
         self.used_bytes
+    }
+
+    /// Capacity in bytes of the currently held spare recycled `kv_bytes` buffer (`0` if none, `#812`).
+    #[inline]
+    pub fn spare_kv_bytes(&self) -> usize {
+        self.spare_kv_buf.as_ref().map_or(0, Vec::capacity)
+    }
+
+    /// Maximum allowed spare `kv_bytes` capacity under `#812` budget conservation:
+    /// `min(2 GiB, budget / 2, budget - used_bytes)`.
+    #[inline]
+    pub fn spare_kv_cap_limit(&self) -> usize {
+        PROMPT_PARK_MAX_SPARE_KV_BYTES
+            .min(self.budget_bytes / 2)
+            .min(self.budget_bytes.saturating_sub(self.used_bytes))
+    }
+
+    /// Takes ownership of the recycled spare `kv_bytes` buffer (if any) for the next D2H capture (`#812`).
+    pub fn take_spare_kv_buf(&mut self) -> Option<Vec<u8>> {
+        let buf = self.spare_kv_buf.take();
+        if buf.is_some() {
+            self.spare_kv_reuses = self.spare_kv_reuses.saturating_add(1);
+        }
+        buf
+    }
+
+    /// Clears and retains a restored `kv_bytes` buffer for reuse on the next alternating eviction
+    /// (`#812`) iff `0 < cap <= min(2 GiB, budget / 2, budget - used_bytes)`. Returns `true` if
+    /// retained, `false` if dropped due to budget or size bounds.
+    pub fn recycle_kv_buf(&mut self, mut buf: Vec<u8>) -> bool {
+        buf.clear();
+        let cap = buf.capacity();
+        if cap == 0 || cap > self.spare_kv_cap_limit() {
+            // Also re-validate any existing spare against current free budget.
+            if self.spare_kv_bytes() > self.spare_kv_cap_limit() {
+                self.spare_kv_buf = None;
+            }
+            return false;
+        }
+        self.spare_kv_buf = Some(buf);
+        self.spare_kv_recycles = self.spare_kv_recycles.saturating_add(1);
+        true
+    }
+
+    /// Explicitly releases the retained spare `kv_bytes` buffer (e.g., on memory pressure or invalidation).
+    pub fn release_spare_kv_buf(&mut self) {
+        self.spare_kv_buf = None;
     }
 
     #[inline]
@@ -1666,17 +1737,19 @@ impl PromptParkPool {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.used_bytes = 0;
+        self.spare_kv_buf = None;
     }
 
-    /// Parks `(key, tokens, snapshot)` into the bounded LRU pool, evicting oldest entries first
-    /// to preserve `used_bytes <= budget_bytes`. Returns `false` if `snapshot.byte_len() > budget_bytes`.
+    /// Parks `(key, tokens, snapshot)` into the bounded LRU pool, releasing any spare recycled
+    /// buffer BEFORE evicting oldest entries to preserve `used_bytes + spare_kv_bytes <= budget_bytes`.
+    /// Returns `false` if `snapshot.resident_bytes() > budget_bytes`.
     pub fn park(
         &mut self,
         key: PromptParkKey,
         tokens: Vec<u32>,
         snapshot: ParkedPromptSnapshot,
     ) -> bool {
-        let entry_bytes = snapshot.byte_len();
+        let entry_bytes = snapshot.resident_bytes();
         if entry_bytes == 0 || entry_bytes > self.budget_bytes {
             return false;
         }
@@ -1686,8 +1759,17 @@ impl PromptParkPool {
             .iter()
             .position(|e| e.key == key && e.tokens == tokens)
         {
-            let old_bytes = self.entries.swap_remove(pos).snapshot.byte_len();
+            let old_bytes = self.entries.swap_remove(pos).snapshot.resident_bytes();
             self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
+        }
+        // Issue #812: Always drop any spare buffer BEFORE evicting a valid entry.
+        if self
+            .used_bytes
+            .saturating_add(entry_bytes)
+            .saturating_add(self.spare_kv_bytes())
+            > self.budget_bytes
+        {
+            self.spare_kv_buf = None;
         }
         while self.used_bytes.saturating_add(entry_bytes) > self.budget_bytes {
             let Some((lru_idx, _)) = self
@@ -1699,7 +1781,9 @@ impl PromptParkPool {
                 break;
             };
             let evicted = self.entries.swap_remove(lru_idx);
-            self.used_bytes = self.used_bytes.saturating_sub(evicted.snapshot.byte_len());
+            self.used_bytes = self
+                .used_bytes
+                .saturating_sub(evicted.snapshot.resident_bytes());
             self.evictions += 1;
         }
         self.tick = self.tick.saturating_add(1);
@@ -1710,6 +1794,9 @@ impl PromptParkPool {
             snapshot,
             last_used: self.tick,
         });
+        if self.spare_kv_bytes() > self.spare_kv_cap_limit() {
+            self.spare_kv_buf = None;
+        }
         self.parks += 1;
         true
     }
@@ -1844,7 +1931,9 @@ impl PromptParkPool {
         }
         if let Some((idx, _)) = best_exact {
             let entry = self.entries.swap_remove(idx);
-            self.used_bytes = self.used_bytes.saturating_sub(entry.snapshot.byte_len());
+            self.used_bytes = self
+                .used_bytes
+                .saturating_sub(entry.snapshot.resident_bytes());
             self.restores += 1;
             return Some((entry, None));
         }
@@ -1866,7 +1955,9 @@ impl PromptParkPool {
         }
         let (idx, _, prompt_end) = best_respell?;
         let entry = self.entries.swap_remove(idx);
-        self.used_bytes = self.used_bytes.saturating_sub(entry.snapshot.byte_len());
+        self.used_bytes = self
+            .used_bytes
+            .saturating_sub(entry.snapshot.resident_bytes());
         self.restores += 1;
         let mut eff = Vec::with_capacity(entry.tokens.len() + (prompt.len() - prompt_end));
         eff.extend_from_slice(&entry.tokens);
@@ -3374,5 +3465,72 @@ mod statetier_nvfp4_tests {
             m_other.held_end, 3,
             "non-tool_call boundary must remain strict"
         );
+    }
+
+    #[test]
+    fn prompt_park_spare_kv_buf_budget_non_eviction_and_clear_812() {
+        use super::{ParkedPromptSnapshot, PromptParkKey, PromptParkPool};
+        let budget = 4096usize;
+        let mut pool = PromptParkPool::new(budget);
+        // 1. Cap limit is `min(2 GiB, budget/2, free)` = 2048 when empty.
+        assert_eq!(pool.spare_kv_cap_limit(), 2048);
+
+        // Oversized spare (> budget/2 = 2048) is rejected and dropped.
+        let big = Vec::with_capacity(2049);
+        assert!(!pool.recycle_kv_buf(big));
+        assert_eq!(pool.spare_kv_bytes(), 0);
+
+        // Eligible spare (1536 <= 2048) is cleared & retained.
+        let mut eligible = Vec::with_capacity(1536);
+        eligible.extend_from_slice(&[0xAB; 512]);
+        assert!(pool.recycle_kv_buf(eligible));
+        assert_eq!(pool.spare_kv_bytes(), 1536);
+        assert_eq!(pool.spare_kv_recycles, 1);
+
+        // 2. Parking two valid entries (1600 + 1600 = 3200 <= 4096) MUST release spare BEFORE
+        //    evicting any valid entry (`0` extra evictions!).
+        let mk = |id: u32, sz: usize| {
+            let toks = vec![id, id + 1, id + 2];
+            let key = PromptParkKey::from_tokens("m", "q", &toks);
+            let snap = ParkedPromptSnapshot {
+                kv_bytes: vec![id as u8; sz],
+                recurrent_bytes: Vec::new(),
+            };
+            (key, toks, snap)
+        };
+        let (k1, t1, s1) = mk(1, 1600);
+        assert!(pool.park(k1, t1, s1));
+        assert_eq!(pool.evictions, 0);
+        assert!(pool.used_bytes() + pool.spare_kv_bytes() <= budget);
+
+        let (k2, t2, s2) = mk(2, 1600);
+        assert!(pool.park(k2, t2, s2));
+        // Spare was released instead of evicting entry 1!
+        assert_eq!(pool.evictions, 0);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.spare_kv_bytes(), 0);
+        assert_eq!(pool.used_bytes(), 3200);
+
+        // 3. After popping entry 1 (free = 2496, budget/2 = 2048), recycling a 1600 B buffer
+        //    succeeds, and `take_spare_kv_buf` hands out a cleared (`len == 0`) buffer with cap 1600.
+        let (popped, _) = pool
+            .take_longest_prefix_respelled("m", "q", &[1, 2, 3, 4], None)
+            .expect("entry 1 must hit");
+        assert!(pool.recycle_kv_buf(popped.snapshot.kv_bytes));
+        assert_eq!(pool.spare_kv_bytes(), 1600);
+        let taken = pool
+            .take_spare_kv_buf()
+            .expect("spare buf must be handed out");
+        assert_eq!(taken.len(), 0);
+        assert_eq!(taken.capacity(), 1600);
+        assert_eq!(pool.spare_kv_bytes(), 0);
+        assert_eq!(pool.spare_kv_reuses, 1);
+
+        // 4. `clear()` drops both valid entries and any retained spare buffer.
+        assert!(pool.recycle_kv_buf(taken));
+        assert_eq!(pool.spare_kv_bytes(), 1600);
+        pool.clear();
+        assert_eq!(pool.used_bytes(), 0);
+        assert_eq!(pool.spare_kv_bytes(), 0);
     }
 }

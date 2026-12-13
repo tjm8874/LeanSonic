@@ -2580,6 +2580,54 @@ impl Qwen4GpuEngine {
         slot: usize,
         mode: crate::sticky_slot::GdnRestQuantMode,
     ) -> Result<crate::sticky_slot::ParkedPromptSnapshot, String> {
+        self.park_slot_snapshot_with_buf(slot, mode, None)
+    }
+
+    /// Prepares a cleared pageable host `kv_bytes` buffer for exact-sized D2H capture (`#812`).
+    /// Reuses `spare` directly when `exact_bytes <= cap <= exact_bytes + max(exact_bytes/8, 16 MiB)`
+    /// (`0` faults) or via `try_reserve_exact(exact_bytes)` on slight growth (`cap < exact_bytes`
+    /// with `exact_bytes - cap <= max(cap/4, 16 MiB)`, keeping mapped pages via `mremap` on Linux).
+    /// Drops `spare` and falls back to fresh `Vec::new() + try_reserve_exact` on size mismatch.
+    pub(crate) fn prepare_reusable_kv_buf(
+        spare: Option<Vec<u8>>,
+        exact_bytes: usize,
+    ) -> Result<(Vec<u8>, bool), String> {
+        const MIN_SLACK_BYTES: usize = 16 * 1024 * 1024;
+        if let Some(mut buf) = spare {
+            buf.clear();
+            let cap = buf.capacity();
+            if cap >= exact_bytes {
+                let max_cap = exact_bytes.saturating_add((exact_bytes / 8).max(MIN_SLACK_BYTES));
+                if cap <= max_cap {
+                    return Ok((buf, true));
+                }
+            } else if cap > 0 {
+                let max_grow = (cap / 4).max(MIN_SLACK_BYTES);
+                if exact_bytes - cap <= max_grow {
+                    buf.try_reserve_exact(exact_bytes).map_err(|e| {
+                        format!("Q4KVPK01 host buffer grow failed ({exact_bytes} B): {e}")
+                    })?;
+                    return Ok((buf, true));
+                }
+            }
+            drop(buf);
+        }
+        let mut kv_bytes = Vec::new();
+        kv_bytes
+            .try_reserve_exact(exact_bytes)
+            .map_err(|e| format!("Q4KVPK01 host allocation failed ({exact_bytes} B): {e}"))?;
+        Ok((kv_bytes, false))
+    }
+
+    /// Parks an evicted slot's full `[0..pos)` QSA KV + non-KV state into a Host-RAM
+    /// `ParkedPromptSnapshot`, optionally reusing a cleared pageable `kv_bytes` buffer from
+    /// `PromptParkPool` (`#812`).
+    pub fn park_slot_snapshot_with_buf(
+        &mut self,
+        slot: usize,
+        mode: crate::sticky_slot::GdnRestQuantMode,
+        spare_kv_buf: Option<Vec<u8>>,
+    ) -> Result<crate::sticky_slot::ParkedPromptSnapshot, String> {
         if slot >= self.num_slots() {
             return Err(format!("slot {slot} out of range"));
         }
@@ -2634,8 +2682,9 @@ impl Qwen4GpuEngine {
                     }
                 }
             }
-            // Issue #736: Exact 24 B header + checked payload reservation eliminates tail Vec
-            // reallocation (up to ~2x virtual/physical growth on 64K FP16 KV) with identical wire bytes.
+            // Issue #736 / #812: Exact 24 B header + checked payload reservation, reusing a
+            // cleared previously-restored `kv_bytes` buffer when size-compatible to eliminate
+            // 64K first-touch minor page faults while keeping identical wire bytes.
             let kv_exact_bytes = crate::sticky_slot::qwen4_park_kv_exact_bytes(
                 pos,
                 qsa_layers,
@@ -2643,10 +2692,8 @@ impl Qwen4GpuEngine {
                 self.kv_mode as u32,
             )
             .ok_or_else(|| "Q4KVPK01 snapshot byte size overflow".to_string())?;
-            let mut kv_bytes = Vec::new();
-            kv_bytes.try_reserve_exact(kv_exact_bytes).map_err(|e| {
-                format!("Q4KVPK01 host allocation failed ({kv_exact_bytes} B): {e}")
-            })?;
+            let (mut kv_bytes, _reused) =
+                Self::prepare_reusable_kv_buf(spare_kv_buf, kv_exact_bytes)?;
             kv_bytes.extend_from_slice(b"Q4KVPK01");
             kv_bytes.extend_from_slice(&(pos as u64).to_le_bytes());
             kv_bytes.extend_from_slice(&(self.kv_mode as u32).to_le_bytes());
@@ -3032,5 +3079,41 @@ mod park_d2h_uninit_tests_746 {
         .expect("exact-fit append must succeed");
         assert_eq!(buf.as_slice(), b"HEADTAIL");
         assert_eq!(buf.capacity(), cap0);
+    }
+
+    #[test]
+    fn prepare_reusable_kv_buf_exact_grow_shrink_and_mismatch_812() {
+        use super::Qwen4GpuEngine;
+        // 1. Exact fit reuses same allocation (0 realloc, cleared len == 0).
+        let mut b0 = Vec::with_capacity(64 * 1024);
+        b0.extend_from_slice(&[0x55; 1024]);
+        let ptr0 = b0.as_ptr();
+        let (out0, reused0) =
+            Qwen4GpuEngine::prepare_reusable_kv_buf(Some(b0), 64 * 1024).expect("exact reuse");
+        assert!(reused0);
+        assert_eq!(out0.len(), 0);
+        assert_eq!(out0.as_ptr(), ptr0);
+
+        // 2. Slight growth within cap/4 (or 16 MiB) reuses & reserves exact target capacity.
+        let b1 = Vec::with_capacity(64 * 1024);
+        let (out1, reused1) = Qwen4GpuEngine::prepare_reusable_kv_buf(Some(b1), 64 * 1024 + 4096)
+            .expect("slight grow reuse");
+        assert!(reused1);
+        assert_eq!(out1.len(), 0);
+        assert!(out1.capacity() >= 64 * 1024 + 4096);
+
+        // 3. Large mismatch (e.g. 64 MiB spare for 1 KiB snapshot) rejects reuse & allocates fresh.
+        let b2 = Vec::with_capacity(64 * 1024 * 1024);
+        let (out2, reused2) =
+            Qwen4GpuEngine::prepare_reusable_kv_buf(Some(b2), 1024).expect("mismatch fresh");
+        assert!(!reused2);
+        assert_eq!(out2.len(), 0);
+        assert_eq!(out2.capacity(), 1024);
+
+        // 4. First capture (`None`) allocates fresh exact capacity.
+        let (out3, reused3) =
+            Qwen4GpuEngine::prepare_reusable_kv_buf(None, 2048).expect("none fresh");
+        assert!(!reused3);
+        assert_eq!(out3.capacity(), 2048);
     }
 }
