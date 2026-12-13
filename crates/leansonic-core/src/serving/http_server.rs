@@ -20,6 +20,92 @@ fn unix_timestamp_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Non-mutating peer disconnect probe (`Issue #809`): uses `MSG_PEEK | MSG_DONTWAIT` on Unix
+/// so `O_NONBLOCK` on the underlying `TcpStream` is NEVER mutated while the HTTP handler thread
+/// writes SSE chunks. Returns `true` on clean peer FIN (`recv == 0`) or fatal socket error
+/// (`ECONNRESET` / `EPIPE` / `ENOTCONN`), and `false` on `WouldBlock` / `Interrupted` / readable.
+#[cfg(unix)]
+fn is_tcp_peer_disconnected(stream: &TcpStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    const MSG_PEEK: i32 = 0x02;
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
+    const MSG_DONTWAIT: i32 = 0x80;
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd")))]
+    const MSG_DONTWAIT: i32 = 0x40;
+
+    extern "C" {
+        fn recv(
+            sockfd: core::ffi::c_int,
+            buf: *mut core::ffi::c_void,
+            len: usize,
+            flags: core::ffi::c_int,
+        ) -> isize;
+    }
+
+    let mut byte = 0u8;
+    let rc = unsafe {
+        recv(
+            stream.as_raw_fd(),
+            (&mut byte as *mut u8).cast(),
+            1,
+            MSG_PEEK | MSG_DONTWAIT,
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+    if rc < 0 {
+        let kind = std::io::Error::last_os_error().kind();
+        return !matches!(
+            kind,
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        );
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn is_tcp_peer_disconnected(_stream: &TcpStream) -> bool {
+    false
+}
+
+/// RAII background disconnect watcher (`Issue #809`): polls `is_tcp_peer_disconnected` every
+/// `100 ms` on a cloned socket handle during both `stream: true` (early Prefill) and
+/// `stream: false` generation, setting `cancel = true` immediately on client disconnect while
+/// keeping zero syscalls on the GPU scheduler thread.
+struct DisconnectMonitor {
+    done: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl DisconnectMonitor {
+    fn start(stream: &TcpStream, cancel: Arc<AtomicBool>) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let handle = stream.try_clone().ok().map(|cloned| {
+            let done_bg = Arc::clone(&done);
+            thread::spawn(move || {
+                while !done_bg.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                    if is_tcp_peer_disconnected(&cloned) {
+                        cancel.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            })
+        });
+        Self { done, handle }
+    }
+}
+
+impl Drop for DisconnectMonitor {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Coalesces the terminal SSE frames (`FinishChunk` + optional `UsageChunk` + `data: [DONE]\n\n`)
 /// into a single contiguous buffer (`#654`) so the server emits 1 `write_all` + `flush` instead of
 /// 2–3 small writes while preserving the exact `SseProtocolGuard` transition sequence.
@@ -430,6 +516,8 @@ fn handle_http_connection(
 
                 let mut write_failed = false;
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let _disconnect_watch =
+                    DisconnectMonitor::start(&stream, std::sync::Arc::clone(&cancel));
                 let cancel_cb = std::sync::Arc::clone(&cancel);
                 let prompt_tokens_est = prepared_prompt_ids
                     .as_ref()
@@ -539,15 +627,26 @@ fn handle_http_connection(
                     _ => {}
                 }
             } else {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let _disconnect_watch =
+                    DisconnectMonitor::start(&stream, std::sync::Arc::clone(&cancel));
                 let out = match backend.generate_prepared_stream_cancellable(
                     &req,
                     lease.slot_id,
-                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    std::sync::Arc::clone(&cancel),
                     prepared_prompt_ids,
                     &mut |_| {},
                 ) {
-                    Ok(o) => o,
+                    Ok(o) => {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        o
+                    }
                     Err(err_msg) => {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
                         let status = if err_msg.contains("exceed") || err_msg.contains("empty") {
                             "400 Bad Request"
                         } else {
@@ -1490,6 +1589,111 @@ mod salt_http_tests {
             2,
             "rejected request must not generate"
         );
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn http_disconnect_monitor_cancels_stream_and_nonstream_early_809() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct SlowCancelBackend {
+            cancelled_seen: Arc<AtomicUsize>,
+        }
+        impl ServingBackend for SlowCancelBackend {
+            fn backend_label(&self) -> String {
+                "slow-cancel-809".to_string()
+            }
+            fn model_ids(&self) -> Vec<String> {
+                vec!["qwen4-35b-a3b".to_string()]
+            }
+            fn generate(
+                &self,
+                _req: &GenerationRequest,
+                _slot_id: usize,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<GenerationOutput, String> {
+                unreachable!()
+            }
+            fn generate_prepared_stream_cancellable(
+                &self,
+                _req: &GenerationRequest,
+                _slot_id: usize,
+                cancel: Arc<AtomicBool>,
+                _prepared_prompt_ids: Option<Vec<u32>>,
+                _on_event: &mut dyn FnMut(StreamDelta<'_>),
+            ) -> Result<GenerationOutput, String> {
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_secs(5) {
+                    if cancel.load(Ordering::Relaxed) {
+                        self.cancelled_seen.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(GenerationOutput {
+                    model: "qwen4-35b-a3b".to_string(),
+                    text: "ok".to_string(),
+                    reasoning_content: String::new(),
+                    token_ids: vec![1],
+                    step_logit_bits: Vec::new(),
+                    prefill_chunks_executed: 1,
+                    finish_reason: FinishReason::Length,
+                    usage: OpenAiUsage::new(1, 1),
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let addr = listener.local_addr().unwrap();
+        let cancelled_seen = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(SlowCancelBackend {
+            cancelled_seen: Arc::clone(&cancelled_seen),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sh_srv = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_openai_http_with_listener_and_backend(
+                listener,
+                "qwen4-35b-a3b".to_string(),
+                backend,
+                sh_srv,
+            );
+        });
+
+        // 1. `stream: true` early disconnect during prefill MUST set `cancel` well before 10s keepalive!
+        // 2. `stream: false` client disconnect MUST also set `cancel` promptly!
+        for (idx, stream_flag) in [true, false].into_iter().enumerate() {
+            let body = format!(
+                "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[{{\"role\":\"user\",\"content\":\"long prompt\"}}],\"max_tokens\":8,\"stream\":{stream_flag}}}"
+            );
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut client = TcpStream::connect(addr).expect("connect");
+            client.write_all(req.as_bytes()).expect("write req");
+            client.flush().expect("flush");
+            std::thread::sleep(Duration::from_millis(80));
+            drop(client); // Simulate abrupt client disconnect!
+
+            let wait_t0 = Instant::now();
+            while cancelled_seen.load(Ordering::Relaxed) < idx + 1
+                && wait_t0.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert_eq!(
+                cancelled_seen.load(Ordering::Relaxed),
+                idx + 1,
+                "disconnect monitor failed to cancel stream={stream_flag} within 2s (#809)"
+            );
+        }
 
         shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);

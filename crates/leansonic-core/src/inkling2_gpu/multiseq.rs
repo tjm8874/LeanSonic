@@ -43,7 +43,20 @@ impl Inkling2GpuEngine {
                 "DtoH(spec_tokens_out)",
             )?;
         }
-        Ok(out_i32.into_iter().map(|v| v as u32).collect())
+        let mut out_toks: Vec<u32> = out_i32.into_iter().map(|v| v as u32).collect();
+        if self
+            .seq_forbid_thinking
+            .get(self.cur_seq)
+            .copied()
+            .unwrap_or(false)
+        {
+            for (row_idx, tok) in out_toks.iter_mut().enumerate() {
+                if *tok == crate::tiktoken::TOK_CONTENT_THINKING {
+                    *tok = self.resample_forbid_thinking_row(Some(row_idx))?;
+                }
+            }
+        }
+        Ok(out_toks)
     }
 
     /// Tensor Core batch paths (>= 32 rows) are off in multi-sequence rounds, whose rows must
@@ -54,6 +67,95 @@ impl Inkling2GpuEngine {
     /// Decode / verify-style rows: `<= MAX_SPEC_TOKENS`, or any multi-sequence round.
     pub(super) fn small_rows(&self, b_len: usize) -> bool {
         b_len <= MAX_SPEC_TOKENS || self.ms_rows.get() != 0
+    }
+
+    /// Issue `#809`: Configure per-slot `<|content_thinking|>` (`200_008`) suppression
+    /// independently for sequence `seq` without affecting any other active slot in the batch.
+    pub fn set_seq_forbid_thinking(&mut self, seq: usize, forbid: bool) {
+        if let Some(slot) = self.seq_forbid_thinking.get_mut(seq) {
+            *slot = forbid;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn seq_forbid_thinking(&self, seq: usize) -> bool {
+        self.seq_forbid_thinking.get(seq).copied().unwrap_or(false)
+    }
+
+    /// Lazy `0-ULP` exact runner-up argmax when a `forbid_thinking` slot produces
+    /// `TOK_CONTENT_THINKING` (`200_008`): recomputes exact dense Q8 unembed logits for that
+    /// single row, masks `logits[TOK_CONTENT_THINKING] = -inf`, and runs `argmax_b`.
+    pub(super) fn resample_forbid_thinking_row(
+        &self,
+        batch_row: Option<usize>,
+    ) -> Result<u32, String> {
+        let stream = self.ctx.compute_stream;
+        if let Some(row) = batch_row {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_act_q8_64.ptr,
+                        self.prefill.d_b_act_codes.ptr + (row * D) as u64,
+                        D,
+                        stream,
+                    ),
+                    "DtoD(forbid_think_act_q8)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_act_sc_64.ptr,
+                        self.prefill.d_b_act_scales.ptr + (row * (D / 64) * 4) as u64,
+                        (D / 64) * 4,
+                        stream,
+                    ),
+                    "DtoD(forbid_think_act_sc)",
+                )?;
+            }
+        }
+        self.enqueue_q8_gemv_ptrs(
+            stream,
+            self.unembed_q8.codes_ptr(),
+            self.unembed_q8.scales64_ptr(),
+            self.unembed_q8.cols(),
+            0,
+            VOCAB as i32,
+            0,
+            self.d_logits.ptr,
+            30.0,
+        )?;
+        self.ctx.sync_compute()?;
+        let neg_inf = f32::NEG_INFINITY.to_bits();
+        let think_idx = crate::tiktoken::TOK_CONTENT_THINKING as usize;
+        if think_idx < VOCAB {
+            let dst = self.d_logits.ptr + (think_idx * 4) as u64;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoD_v2)(dst, (&neg_inf as *const u32).cast(), 4),
+                    "HtoD(mask_inkling_content_thinking)",
+                )?;
+            }
+        }
+        let mut pl = self.d_logits.ptr;
+        let mut pt = self.d_token_out.ptr;
+        let mut am_args: [*mut c_void; 2] = [
+            (&mut pl as *mut _) as *mut c_void,
+            (&mut pt as *mut _) as *mut c_void,
+        ];
+        self.launch(stream, self.fns.argmax_b, (1, 1), 256, &mut am_args)?;
+        self.ctx.sync_compute()?;
+        let mut out_tok = 0i32;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(
+                    (&mut out_tok as *mut i32).cast(),
+                    self.d_token_out.ptr,
+                    4,
+                ),
+                "DtoH(forbid_think_token_out)",
+            )?;
+        }
+        self.logits_dirty.set(false);
+        Ok(out_tok as u32)
     }
 
     /// One decode step for up to `MAX_SPEC_TOKENS` independent sequences in a single batched
@@ -212,7 +314,15 @@ impl Inkling2GpuEngine {
                 "DtoH(ms_tokens_out)",
             )?;
         }
-        Ok(out_i32.into_iter().map(|v| v as u32).collect())
+        let mut out_toks: Vec<u32> = out_i32.into_iter().map(|v| v as u32).collect();
+        for (row_idx, (&s, tok)) in seqs.iter().zip(out_toks.iter_mut()).enumerate() {
+            if self.seq_forbid_thinking.get(s).copied().unwrap_or(false)
+                && *tok == crate::tiktoken::TOK_CONTENT_THINKING
+            {
+                *tok = self.resample_forbid_thinking_row(Some(row_idx))?;
+            }
+        }
+        Ok(out_toks)
     }
 
     /// Speculative verify round over several sequences (#107 stage 3). `runs[r] = (seq, tokens)`
@@ -336,13 +446,17 @@ impl Inkling2GpuEngine {
         self.ms_verify_runs = runs.iter().map(|r| (r.0, r.1.len())).collect();
         let mut out = Vec::with_capacity(runs.len());
         let mut b = 0;
-        for &(_, toks) in runs {
-            out.push(
-                out_i32[b..b + toks.len()]
-                    .iter()
-                    .map(|&v| v as u32)
-                    .collect(),
-            );
+        for &(s, toks) in runs {
+            let forbid_s = self.seq_forbid_thinking.get(s).copied().unwrap_or(false);
+            let mut row_preds = Vec::with_capacity(toks.len());
+            for (j, &raw_v) in out_i32[b..b + toks.len()].iter().enumerate() {
+                let mut v = raw_v as u32;
+                if forbid_s && v == crate::tiktoken::TOK_CONTENT_THINKING {
+                    v = self.resample_forbid_thinking_row(Some(b + j))?;
+                }
+                row_preds.push(v);
+            }
+            out.push(row_preds);
             b += toks.len();
         }
         Ok(out)
