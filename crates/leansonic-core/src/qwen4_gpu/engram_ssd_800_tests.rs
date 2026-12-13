@@ -115,6 +115,8 @@ fn bench_engram_ssd_verify_800() {
     let build_prompt = |slot_idx: usize| -> Vec<u32> {
         let topic = if workload == "warm" {
             topics[0]
+        } else if workload == "diverse_alt" {
+            topics[(slot_idx * 7 + 5) % topics.len()]
         } else {
             topics[slot_idx % topics.len()]
         };
@@ -125,6 +127,11 @@ fn bench_engram_ssd_verify_800() {
             if workload == "warm" {
                 text.push_str(&format!(
                     "Section {rep}: Analyze architecture, bottlenecks, memory layout, and edge cases for: {topic}\n"
+                ));
+            } else if workload == "diverse_alt" {
+                let aux = topics[(slot_idx * 5 + rep * 11 + 3) % topics.len()];
+                text.push_str(&format!(
+                    "Audit #{slot_idx}-{rep}: Design a fault-tolerant production benchmark contrasting ({topic}) with ({aux}) covering latency percentiles, memory bounds, and failure recovery.\n"
                 ));
             } else {
                 let aux = topics[(slot_idx + rep * 3 + 1) % topics.len()];
@@ -283,7 +290,7 @@ fn bench_engram_ssd_verify_800() {
             eng.ctx.sync_compute().expect("sync after decode");
             let decode_sum_ms = t_all.elapsed().as_secs_f64() * 1e3;
 
-            // Fold post-accept PLE history into parity hash!
+            // Fold post-accept PLE history and final target logits (0-ULP) into parity hash!
             for &sl in &slots {
                 let (p1, p2) = if sl == 0 {
                     (eng.ple_prev1, eng.ple_prev2)
@@ -293,6 +300,12 @@ fn bench_engram_ssd_verify_800() {
                 };
                 parity_hash ^= (p1 as u64) ^ ((p2 as u64).rotate_left(17));
                 parity_hash = parity_hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            if let Ok(logits) = eng.read_logits() {
+                for &v in &logits {
+                    parity_hash ^= v.to_bits() as u64;
+                    parity_hash = parity_hash.wrapping_mul(0x0100_0000_01b3);
+                }
             }
 
             let stats = eng
@@ -405,6 +418,192 @@ fn bench_engram_ssd_verify_800() {
                 r.rss_mib - rss0_mib,
             );
         }
+        return;
+    }
+
+    if mode_cmd == "sweep834" {
+        let configs = [
+            (
+                "ArmA-pread-w8",
+                SsdVerifyGatherMode::WindowParallel,
+                8,
+                thresh,
+            ),
+            (
+                "ArmB-pread-w16",
+                SsdVerifyGatherMode::WindowParallel,
+                16,
+                thresh,
+            ),
+            ("ArmC-uring-qd8", SsdVerifyGatherMode::IoUring, 8, thresh),
+            ("ArmC-uring-qd16", SsdVerifyGatherMode::IoUring, 16, thresh),
+            ("ArmC-uring-qd32", SsdVerifyGatherMode::IoUring, 32, thresh),
+            ("ArmC-uring-qd64", SsdVerifyGatherMode::IoUring, 64, thresh),
+        ];
+        let mut base_hash: Option<u64> = None;
+        for (label, m, w, th) in configs {
+            let r = run_trial(&mut eng, m, w, th);
+            if let Some(bh) = base_hash {
+                assert_eq!(bh, r.parity_hash, "{label} 0-ULP parity mismatch!");
+            } else {
+                base_hash = Some(r.parity_hash);
+            }
+            println!(
+                "[834-SWEEP {label:<16}] tok/s={:.1} eff_M={:.2} acc={:.2} | win p50={:.2}ms p95={:.2}ms itl_p95={:.2}ms | \
+                 gather p50={:.2}ms p95={:.2}ms sum={:.1}ms/{:.1}ms ({:.1}%) | refs={} hits={} uniq_miss={} io_ops={} io_mib={:.2} | \
+                 vram={:.1}MiB (d={:+.2}) rss={:.1}MiB (d={:+.1}) | 0-ULP=PASS",
+                r.tok_s,
+                r.avg_eff_m,
+                r.avg_acc,
+                r.win_p50_ms,
+                r.win_p95_ms,
+                r.itl_p95_ms,
+                r.gather_p50_ms,
+                r.gather_p95_ms,
+                r.gather_sum_ms,
+                r.decode_sum_ms,
+                r.gather_sum_ms / r.decode_sum_ms * 100.0,
+                r.total_refs,
+                r.total_hits,
+                r.total_unique_misses,
+                r.total_io_ops,
+                r.total_io_bytes as f64 / 1048576.0,
+                r.vram_used_mib,
+                r.vram_used_mib - vram_used0_mib,
+                r.rss_mib,
+                r.rss_mib - rss0_mib,
+            );
+        }
+        return;
+    }
+
+    if mode_cmd == "abba834" {
+        let base_w: usize = std::env::var("Q4_834_BASE_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let cand_mode = if cand_arm.eq_ignore_ascii_case("B") {
+            SsdVerifyGatherMode::WindowParallel
+        } else {
+            SsdVerifyGatherMode::IoUring
+        };
+        let mut a_toks = Vec::with_capacity(rounds);
+        let mut b_toks = Vec::with_capacity(rounds);
+        let mut a_gp95 = Vec::with_capacity(rounds);
+        let mut b_gp95 = Vec::with_capacity(rounds);
+        let mut a_gsum = Vec::with_capacity(rounds);
+        let mut b_gsum = Vec::with_capacity(rounds);
+        let mut a_itl95 = Vec::with_capacity(rounds);
+        let mut b_itl95 = Vec::with_capacity(rounds);
+        let mut wins_tok = 0usize;
+        let mut wins_gp95 = 0usize;
+        let mut ref_hash: Option<u64> = None;
+
+        for r in 0..rounds {
+            let (arm_a, arm_b) = if r % 2 == 0 {
+                let a = run_trial(
+                    &mut eng,
+                    SsdVerifyGatherMode::WindowParallel,
+                    base_w,
+                    thresh,
+                );
+                let b = run_trial(&mut eng, cand_mode, workers, thresh);
+                (a, b)
+            } else {
+                let b = run_trial(&mut eng, cand_mode, workers, thresh);
+                let a = run_trial(
+                    &mut eng,
+                    SsdVerifyGatherMode::WindowParallel,
+                    base_w,
+                    thresh,
+                );
+                (a, b)
+            };
+            assert_eq!(
+                arm_a.parity_hash, arm_b.parity_hash,
+                "round {r} 0-ULP mismatch!"
+            );
+            if let Some(rh) = ref_hash {
+                assert_eq!(rh, arm_a.parity_hash, "cross-round determinism drift!");
+            } else {
+                ref_hash = Some(arm_a.parity_hash);
+            }
+            if arm_b.tok_s > arm_a.tok_s {
+                wins_tok += 1;
+            }
+            if arm_b.gather_p95_ms < arm_a.gather_p95_ms {
+                wins_gp95 += 1;
+            }
+            let tok_pct = (arm_b.tok_s - arm_a.tok_s) / arm_a.tok_s * 100.0;
+            let gp95_pct = if arm_a.gather_p95_ms > 0.0 {
+                (arm_b.gather_p95_ms - arm_a.gather_p95_ms) / arm_a.gather_p95_ms * 100.0
+            } else {
+                0.0
+            };
+            let gsum_pct = if arm_a.gather_sum_ms > 0.0 {
+                (arm_b.gather_sum_ms - arm_a.gather_sum_ms) / arm_a.gather_sum_ms * 100.0
+            } else {
+                0.0
+            };
+            let itl_pct = (arm_b.itl_p95_ms - arm_a.itl_p95_ms) / arm_a.itl_p95_ms * 100.0;
+            println!(
+                "[834-ABBA r={r}] tok/s: A={:.1} {cand_arm}={:.1} ({:+.2}%) | gather_sum: A={:.1}ms {cand_arm}={:.1}ms ({:+.2}%) | \
+                 gather_p95: A={:.2}ms {cand_arm}={:.2}ms ({:+.2}%) | itl_p95: A={:.2}ms {cand_arm}={:.2}ms ({:+.2}%) | \
+                 miss={} vram_d={:+.2}MiB rss_d={:+.1}MiB | 0-ULP=PASS",
+                arm_a.tok_s, arm_b.tok_s, tok_pct,
+                arm_a.gather_sum_ms, arm_b.gather_sum_ms, gsum_pct,
+                arm_a.gather_p95_ms, arm_b.gather_p95_ms, gp95_pct,
+                arm_a.itl_p95_ms, arm_b.itl_p95_ms, itl_pct,
+                arm_b.total_unique_misses,
+                arm_b.vram_used_mib - vram_used0_mib,
+                arm_b.rss_mib - rss0_mib,
+            );
+            a_toks.push(arm_a.tok_s);
+            b_toks.push(arm_b.tok_s);
+            a_gp95.push(arm_a.gather_p95_ms);
+            b_gp95.push(arm_b.gather_p95_ms);
+            a_gsum.push(arm_a.gather_sum_ms);
+            b_gsum.push(arm_b.gather_sum_ms);
+            a_itl95.push(arm_a.itl_p95_ms);
+            b_itl95.push(arm_b.itl_p95_ms);
+        }
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            v[v.len() / 2]
+        };
+        let ma_tok = med(&mut a_toks);
+        let mb_tok = med(&mut b_toks);
+        let ma_gp95 = med(&mut a_gp95);
+        let mb_gp95 = med(&mut b_gp95);
+        let ma_gsum = med(&mut a_gsum);
+        let mb_gsum = med(&mut b_gsum);
+        let ma_itl = med(&mut a_itl95);
+        let mb_itl = med(&mut b_itl95);
+        println!(
+            "[834-ABBA SUMMARY] C={c} gen={gen_toks} base=w{base_w} cand={cand_arm}({workers}) rounds={rounds} | \
+             tok/s med: A={ma_tok:.1} {cand_arm}={mb_tok:.1} ({:+.2}%, wins={wins_tok}/{rounds}) | \
+             gather_sum med: A={ma_gsum:.1}ms {cand_arm}={mb_gsum:.1}ms ({:+.2}%) | \
+             gather_p95 med: A={ma_gp95:.2}ms {cand_arm}={mb_gp95:.2}ms ({:+.2}%, wins={wins_gp95}/{rounds}) | \
+             itl_p95 med: A={ma_itl:.2}ms {cand_arm}={mb_itl:.2}ms ({:+.2}%) | 0-ULP=PASS",
+            (mb_tok - ma_tok) / ma_tok * 100.0,
+            if ma_gsum > 0.0 { (mb_gsum - ma_gsum) / ma_gsum * 100.0 } else { 0.0 },
+            if ma_gp95 > 0.0 { (mb_gp95 - ma_gp95) / ma_gp95 * 100.0 } else { 0.0 },
+            (mb_itl - ma_itl) / ma_itl * 100.0,
+        );
+        return;
+    }
+
+    if mode_cmd == "memcheck834" {
+        let a = run_trial(&mut eng, SsdVerifyGatherMode::WindowParallel, 8, thresh);
+        let c_res = run_trial(&mut eng, SsdVerifyGatherMode::IoUring, workers, thresh);
+        assert_eq!(
+            a.parity_hash, c_res.parity_hash,
+            "memcheck834 0-ULP mismatch"
+        );
+        println!(
+            "[834-MEMCHECK PASS] C={c} gen={gen_toks} A(w8)={:.1} tok/s C(uring qd={workers})={:.1} tok/s miss={} 0-ULP=PASS",
+            a.tok_s, c_res.tok_s, c_res.total_unique_misses
+        );
         return;
     }
 

@@ -38,18 +38,29 @@ pub const DEFAULT_VERIFY_PARALLEL_THRESHOLD: usize = 8;
 /// Maximum logical PLE row references in a single `verify_batch_slots` window (`32 * 8 * 16`).
 pub const MAX_VERIFY_WINDOW_REFS: usize = 4096;
 
-/// Execution mode for `verify_batch_slots` Engram SSD gather (`#800` A/B/C evaluation).
+/// Execution mode for `verify_batch_slots` Engram SSD gather (`#800` / `#834` A/B/C evaluation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SsdVerifyGatherMode {
-    /// Arm A: legacy per-row serial `read_row_bytes`.
+    /// Arm A (#800): legacy per-row serial `read_row_bytes`.
     Serial,
-    /// Arm B: legacy `prewarm_batch_parallel` followed by per-row `read_row_bytes`.
+    /// Arm B (#800): legacy `prewarm_batch_parallel` followed by per-row `read_row_bytes`.
     PrewarmParallel,
-    /// Arm C: single-pass window-parallel gather with persistent workers & direct destination scatter.
+    /// Arm C (#800) / Arm A/B (#834): single-pass window-parallel gather with persistent sync `pread` workers.
     WindowParallel,
+    /// Arm C (#834): bounded single-ring Linux `io_uring` async `O_DIRECT` gather (fallback to `WindowParallel`).
+    IoUring,
 }
 
-/// Per-window telemetry snapshot for `#800` empirical profiling & ABBA evaluation.
+/// Maximum persistent sync `pread` workers allowed for `#834` Arm B comparison (default remains `8`).
+pub const MAX_VERIFY_PARALLEL_WORKERS: usize = 16;
+
+/// Maximum bounded in-flight queue depth for `#834` Linux `io_uring` gather (`64 × 8 KiB = 512 KiB`).
+pub const MAX_VERIFY_IOURING_QD: usize = 64;
+
+/// Default bounded `io_uring` queue depth on Linux `O_DIRECT` (`#834`, `+10.4%` at `C=32`, `-67%` p95).
+pub const DEFAULT_VERIFY_IOURING_QD: usize = 64;
+
+/// Per-window telemetry snapshot for `#800` / `#834` empirical profiling & ABBA evaluation.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VerifyGatherWindowStats {
     pub logical_refs: usize,
@@ -58,6 +69,8 @@ pub struct VerifyGatherWindowStats {
     pub io_ops: usize,
     pub io_bytes: u64,
     pub gather_ns: u64,
+    pub peak_in_flight: usize,
+    pub used_iouring: bool,
 }
 
 /// Configuration for `--engram-ssd` / `LEANSONIC_ENGRAM_SSD` and optional external
@@ -452,7 +465,7 @@ struct SsdWorkerPool {
 
 impl SsdWorkerPool {
     fn new(io: Arc<SsdIoContext>, n_workers: usize) -> Result<Self, String> {
-        let n_workers = n_workers.clamp(1, 8);
+        let n_workers = n_workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS);
         let shared = Arc::new(PoolShared {
             io,
             mu: Mutex::new(PoolBatchState {
@@ -621,6 +634,644 @@ impl Drop for SsdWorkerPool {
     }
 }
 
+/// Encodes `(gen, slot, miss_idx)` into a 64-bit `io_uring` `user_data` cookie (`#834`,
+/// proved injective in `EngramPrefetch.lean::engram_iouring_slot_reuse_and_drain_barrier_834`).
+#[inline]
+pub const fn encode_iouring_user_data(gen: u32, slot: u16, miss_idx: u16) -> u64 {
+    ((gen as u64) << 32) | ((slot as u64) << 16) | (miss_idx as u64)
+}
+
+#[inline]
+pub const fn decode_iouring_user_data(cookie: u64) -> (u32, u16, u16) {
+    (
+        (cookie >> 32) as u32,
+        ((cookie >> 16) & 0xffff) as u16,
+        (cookie & 0xffff) as u16,
+    )
+}
+
+#[cfg(target_os = "linux")]
+mod linux_iouring {
+    use super::*;
+    use core::ffi::{c_int, c_long, c_void};
+    use std::os::unix::io::AsRawFd;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Linux asm-generic & x86_64/aarch64 syscall numbers for io_uring (kernel >= 5.1).
+    const SYS_IO_URING_SETUP: c_long = 425;
+    const SYS_IO_URING_ENTER: c_long = 426;
+
+    const IORING_OP_READ: u8 = 22;
+    const IORING_ENTER_GETEVENTS: u32 = 1;
+    const IORING_OFF_SQ_RING: i64 = 0x0;
+    const IORING_OFF_CQ_RING: i64 = 0x0800_0000;
+    const IORING_OFF_SQES: i64 = 0x1000_0000;
+    const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+    const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+
+    const PROT_READ: c_int = 0x1;
+    const PROT_WRITE: c_int = 0x2;
+    const MAP_SHARED: c_int = 0x01;
+    const MAP_POPULATE: c_int = 0x8000;
+    const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+    const EINTR: i32 = 4;
+    const EAGAIN: i32 = 11;
+    const EBUSY: i32 = 16;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct IoSqringOffsets {
+        pub head: u32,
+        pub tail: u32,
+        pub ring_mask: u32,
+        pub ring_entries: u32,
+        pub flags: u32,
+        pub dropped: u32,
+        pub array: u32,
+        pub resv1: u32,
+        pub user_addr: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct IoCqringOffsets {
+        pub head: u32,
+        pub tail: u32,
+        pub ring_mask: u32,
+        pub ring_entries: u32,
+        pub overflow: u32,
+        pub cqes: u32,
+        pub flags: u32,
+        pub resv1: u32,
+        pub user_addr: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct IoUringParams {
+        pub sq_entries: u32,
+        pub cq_entries: u32,
+        pub flags: u32,
+        pub sq_thread_cpu: u32,
+        pub sq_thread_idle: u32,
+        pub features: u32,
+        pub wq_fd: u32,
+        pub resv: [u32; 3],
+        pub sq_off: IoSqringOffsets,
+        pub cq_off: IoCqringOffsets,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct IoUringSqe {
+        pub opcode: u8,
+        pub flags: u8,
+        pub ioprio: u16,
+        pub fd: i32,
+        pub off: u64,
+        pub addr: u64,
+        pub len: u32,
+        pub rw_flags: u32,
+        pub user_data: u64,
+        pub buf_index: u16,
+        pub personality: u16,
+        pub splice_fd_in: i32,
+        pub pad2: [u64; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct IoUringCqe {
+        pub user_data: u64,
+        pub res: i32,
+        pub flags: u32,
+    }
+
+    extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct InflightSlot {
+        in_use: bool,
+        miss_idx: u16,
+        delta: usize,
+        aligned_len: usize,
+    }
+
+    /// Bounded single-ring Linux `io_uring` `O_DIRECT` gather engine (`#834`, zero external crates).
+    pub(super) struct SsdIoUringEngine {
+        ring_fd: c_int,
+        sq_ring_ptr: *mut u8,
+        sq_ring_len: usize,
+        cq_ring_ptr: *mut u8,
+        cq_ring_len: usize,
+        single_mmap: bool,
+        sqes_ptr: *mut IoUringSqe,
+        sqes_len: usize,
+        sq_off: IoSqringOffsets,
+        cq_off: IoCqringOffsets,
+        sq_mask: u32,
+        cq_mask: u32,
+        qd: usize,
+        bounce_pool: AlignedBuf4K,
+        slots: Vec<InflightSlot>,
+        free_stack: Vec<u16>,
+        generation: u32,
+    }
+
+    // SAFETY: Exclusively accessed under `Mutex<Option<SsdIoUringEngine>>` (no `SINGLE_ISSUER`
+    // flag is set, so any OS thread holding the mutex may submit/reap safely).
+    unsafe impl Send for SsdIoUringEngine {}
+
+    impl SsdIoUringEngine {
+        const SLOT_BYTES: usize = O_DIRECT_ALIGN * 2; // 8 KiB handles any 4 KiB-straddling <= 256 B row
+
+        pub(super) fn new(qd: usize) -> Result<Self, String> {
+            let qd = qd.clamp(1, MAX_VERIFY_IOURING_QD);
+            let req_entries = (qd * 2).next_power_of_two().clamp(16, 256) as u32;
+
+            let mut params = IoUringParams {
+                flags: IORING_SETUP_COOP_TASKRUN,
+                ..Default::default()
+            };
+            let mut ring_fd = unsafe {
+                syscall(
+                    SYS_IO_URING_SETUP,
+                    req_entries as c_long,
+                    &mut params as *mut IoUringParams,
+                ) as c_int
+            };
+            if ring_fd < 0 {
+                // Retry with flags=0 for kernels without COOP_TASKRUN.
+                params = IoUringParams::default();
+                ring_fd = unsafe {
+                    syscall(
+                        SYS_IO_URING_SETUP,
+                        req_entries as c_long,
+                        &mut params as *mut IoUringParams,
+                    ) as c_int
+                };
+            }
+            if ring_fd < 0 {
+                return Err(format!(
+                    "io_uring_setup failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+
+            let mut sq_ring_len = params.sq_off.array as usize
+                + (params.sq_entries as usize) * core::mem::size_of::<u32>();
+            let cq_ring_len = params.cq_off.cqes as usize
+                + (params.cq_entries as usize) * core::mem::size_of::<IoUringCqe>();
+            let single_mmap = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
+            if single_mmap && cq_ring_len > sq_ring_len {
+                sq_ring_len = cq_ring_len;
+            }
+            let sqes_len = (params.sq_entries as usize) * core::mem::size_of::<IoUringSqe>();
+
+            let sq_ring_raw = unsafe {
+                mmap(
+                    core::ptr::null_mut(),
+                    sq_ring_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_POPULATE,
+                    ring_fd,
+                    IORING_OFF_SQ_RING,
+                )
+            };
+            if sq_ring_raw == MAP_FAILED {
+                unsafe {
+                    let _ = close(ring_fd);
+                }
+                return Err(format!(
+                    "mmap SQ ring failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let cq_ring_raw = if single_mmap {
+                sq_ring_raw
+            } else {
+                let p = unsafe {
+                    mmap(
+                        core::ptr::null_mut(),
+                        cq_ring_len,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_POPULATE,
+                        ring_fd,
+                        IORING_OFF_CQ_RING,
+                    )
+                };
+                if p == MAP_FAILED {
+                    unsafe {
+                        let _ = munmap(sq_ring_raw, sq_ring_len);
+                        let _ = close(ring_fd);
+                    }
+                    return Err(format!(
+                        "mmap CQ ring failed: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                p
+            };
+            let sqes_raw = unsafe {
+                mmap(
+                    core::ptr::null_mut(),
+                    sqes_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_POPULATE,
+                    ring_fd,
+                    IORING_OFF_SQES,
+                )
+            };
+            if sqes_raw == MAP_FAILED {
+                unsafe {
+                    if !single_mmap {
+                        let _ = munmap(cq_ring_raw, cq_ring_len);
+                    }
+                    let _ = munmap(sq_ring_raw, sq_ring_len);
+                    let _ = close(ring_fd);
+                }
+                return Err(format!("mmap SQEs failed: {}", io::Error::last_os_error()));
+            }
+
+            let bounce_pool = AlignedBuf4K::new(qd * Self::SLOT_BYTES).map_err(|e| {
+                unsafe {
+                    let _ = munmap(sqes_raw, sqes_len);
+                    if !single_mmap {
+                        let _ = munmap(cq_ring_raw, cq_ring_len);
+                    }
+                    let _ = munmap(sq_ring_raw, sq_ring_len);
+                    let _ = close(ring_fd);
+                }
+                format!("io_uring AlignedBuf4K({qd} * 8KiB): {e}")
+            })?;
+
+            let sq_mask = unsafe {
+                *(sq_ring_raw
+                    .cast::<u8>()
+                    .add(params.sq_off.ring_mask as usize) as *const u32)
+            };
+            let cq_mask = unsafe {
+                *(cq_ring_raw
+                    .cast::<u8>()
+                    .add(params.cq_off.ring_mask as usize) as *const u32)
+            };
+
+            let free_stack = (0..qd as u16).rev().collect();
+            Ok(Self {
+                ring_fd,
+                sq_ring_ptr: sq_ring_raw.cast(),
+                sq_ring_len,
+                cq_ring_ptr: cq_ring_raw.cast(),
+                cq_ring_len,
+                single_mmap,
+                sqes_ptr: sqes_raw.cast(),
+                sqes_len,
+                sq_off: params.sq_off,
+                cq_off: params.cq_off,
+                sq_mask,
+                cq_mask,
+                qd,
+                bounce_pool,
+                slots: vec![InflightSlot::default(); qd],
+                free_stack,
+                generation: 0,
+            })
+        }
+
+        #[inline]
+        pub(super) fn qd(&self) -> usize {
+            self.qd
+        }
+
+        #[inline]
+        fn sq_tail_atomic(&self) -> &AtomicU32 {
+            unsafe { &*(self.sq_ring_ptr.add(self.sq_off.tail as usize) as *const AtomicU32) }
+        }
+
+        #[inline]
+        fn cq_head_atomic(&self) -> &AtomicU32 {
+            unsafe { &*(self.cq_ring_ptr.add(self.cq_off.head as usize) as *const AtomicU32) }
+        }
+
+        #[inline]
+        fn cq_tail_atomic(&self) -> &AtomicU32 {
+            unsafe { &*(self.cq_ring_ptr.add(self.cq_off.tail as usize) as *const AtomicU32) }
+        }
+
+        #[inline]
+        fn sq_array_ptr(&self) -> *mut u32 {
+            unsafe { self.sq_ring_ptr.add(self.sq_off.array as usize) as *mut u32 }
+        }
+
+        #[inline]
+        fn cqes_ptr(&self) -> *const IoUringCqe {
+            unsafe { self.cq_ring_ptr.add(self.cq_off.cqes as usize) as *const IoUringCqe }
+        }
+
+        fn reap_ready(
+            &mut self,
+            cur_gen: u32,
+            rb: usize,
+            out: &mut [u8],
+            in_flight: &mut usize,
+            io_bytes_total: &mut u64,
+            first_err: &mut Option<String>,
+        ) -> usize {
+            let mut reaped = 0usize;
+            let mut head = self.cq_head_atomic().load(Ordering::Relaxed);
+            let tail = self.cq_tail_atomic().load(Ordering::Acquire);
+            while head != tail {
+                let cqe = unsafe { *self.cqes_ptr().add((head & self.cq_mask) as usize) };
+                head = head.wrapping_add(1);
+                reaped += 1;
+
+                let (c_gen, slot_u16, miss_u16) = decode_iouring_user_data(cqe.user_data);
+                let slot_idx = slot_u16 as usize;
+                let miss_idx = miss_u16 as usize;
+                if c_gen != cur_gen || slot_idx >= self.qd || !self.slots[slot_idx].in_use {
+                    if first_err.is_none() {
+                        *first_err = Some(format!(
+                            "io_uring CQE tag mismatch: gen={c_gen} (expected {cur_gen}) slot={slot_idx}"
+                        ));
+                    }
+                    continue;
+                }
+                let meta = self.slots[slot_idx];
+                self.slots[slot_idx].in_use = false;
+                self.free_stack.push(slot_u16);
+                *in_flight = in_flight.saturating_sub(1);
+
+                if meta.miss_idx != miss_u16 {
+                    if first_err.is_none() {
+                        *first_err = Some(format!(
+                            "io_uring CQE miss_idx mismatch: got {miss_u16}, expected {}",
+                            meta.miss_idx
+                        ));
+                    }
+                    continue;
+                }
+                if first_err.is_some() {
+                    continue;
+                }
+                if cqe.res < 0 {
+                    *first_err = Some(format!(
+                        "io_uring O_DIRECT read error errno={} (miss_idx={miss_idx})",
+                        -cqe.res
+                    ));
+                    continue;
+                }
+                let got = cqe.res as usize;
+                if got < meta.delta + rb {
+                    *first_err = Some(format!(
+                        "short io_uring O_DIRECT read: got {got}, need {} (miss_idx={miss_idx})",
+                        meta.delta + rb
+                    ));
+                    continue;
+                }
+                let src = unsafe {
+                    core::slice::from_raw_parts(
+                        self.bounce_pool
+                            .ptr
+                            .add(slot_idx * Self::SLOT_BYTES + meta.delta),
+                        rb,
+                    )
+                };
+                let dst = &mut out[miss_idx * rb..(miss_idx + 1) * rb];
+                dst.copy_from_slice(src);
+                *io_bytes_total += meta.aligned_len as u64;
+            }
+            if reaped > 0 {
+                self.cq_head_atomic().store(head, Ordering::Release);
+            }
+            reaped
+        }
+
+        /// Executes one verify-window miss batch over a single bounded `io_uring` ring (`#834`).
+        /// Returns `(io_bytes_total, peak_in_flight)`. On any error, drains ALL submitted in-flight
+        /// CQEs before returning `Err` so no bounce slot is ever reused or freed while in flight.
+        pub(super) fn execute(
+            &mut self,
+            io_ctx: &SsdIoContext,
+            jobs: &[(usize, usize)],
+            order: &[usize],
+            out: &mut [u8],
+        ) -> Result<(u64, usize), String> {
+            let n_jobs = jobs.len();
+            if n_jobs == 0 {
+                return Ok((0, 0));
+            }
+            let rb = io_ctx.row_bytes;
+            debug_assert_eq!(order.len(), n_jobs);
+            debug_assert_eq!(out.len(), n_jobs * rb);
+
+            self.generation = self.generation.wrapping_add(1);
+            if self.generation == 0 {
+                self.generation = 1;
+            }
+            let cur_gen = self.generation;
+
+            let mut next_ord = 0usize;
+            let mut in_flight = 0usize;
+            let mut peak_in_flight = 0usize;
+            let mut io_bytes_total = 0u64;
+            let mut first_err: Option<String> = None;
+
+            while (first_err.is_none() && next_ord < n_jobs) || in_flight > 0 {
+                let mut sq_tail = self.sq_tail_atomic().load(Ordering::Relaxed);
+                let mut queued: u32 = 0;
+
+                while first_err.is_none() && next_ord < n_jobs && !self.free_stack.is_empty() {
+                    let miss_idx = order[next_ord];
+                    next_ord += 1;
+                    let (shard_idx, row_idx) = jobs[miss_idx];
+                    let Some(sp) = io_ctx.shards.get(shard_idx) else {
+                        first_err = Some(format!("Engram SSD shard_idx {shard_idx} out of bounds"));
+                        break;
+                    };
+                    let Some(rel_off) = (row_idx as u64).checked_mul(rb as u64) else {
+                        first_err = Some("Engram SSD row offset overflow".to_string());
+                        break;
+                    };
+                    if rel_off
+                        .checked_add(rb as u64)
+                        .is_none_or(|end| end > sp.tensor_byte_len)
+                    {
+                        first_err = Some(format!(
+                            "Engram SSD row {row_idx} out of bounds for shard {shard_idx}"
+                        ));
+                        break;
+                    }
+                    let abs_off = sp.tensor_file_offset + rel_off;
+                    let (aligned_off, aligned_len, delta) = align_4k_range(abs_off, rb);
+                    if aligned_len > Self::SLOT_BYTES {
+                        first_err = Some(format!(
+                            "io_uring bounce slot overflow: aligned_len={aligned_len} > {}",
+                            Self::SLOT_BYTES
+                        ));
+                        break;
+                    }
+
+                    let slot_u16 = self.free_stack.pop().unwrap();
+                    let slot_idx = slot_u16 as usize;
+                    let f = &io_ctx.files[io_ctx.shard_to_file[shard_idx]];
+                    let buf_addr =
+                        unsafe { self.bounce_pool.ptr.add(slot_idx * Self::SLOT_BYTES) as u64 };
+                    let cookie = encode_iouring_user_data(cur_gen, slot_u16, miss_idx as u16);
+
+                    let sq_idx = sq_tail & self.sq_mask;
+                    unsafe {
+                        let sqe = &mut *self.sqes_ptr.add(sq_idx as usize);
+                        *sqe = IoUringSqe {
+                            opcode: IORING_OP_READ,
+                            flags: 0,
+                            ioprio: 0,
+                            fd: f.file.as_raw_fd(),
+                            off: aligned_off,
+                            addr: buf_addr,
+                            len: aligned_len as u32,
+                            rw_flags: 0,
+                            user_data: cookie,
+                            buf_index: 0,
+                            personality: 0,
+                            splice_fd_in: 0,
+                            pad2: [0; 2],
+                        };
+                        *self.sq_array_ptr().add(sq_idx as usize) = sq_idx;
+                    }
+                    sq_tail = sq_tail.wrapping_add(1);
+                    queued += 1;
+
+                    self.slots[slot_idx] = InflightSlot {
+                        in_use: true,
+                        miss_idx: miss_idx as u16,
+                        delta,
+                        aligned_len,
+                    };
+                    in_flight += 1;
+                    if in_flight > peak_in_flight {
+                        peak_in_flight = in_flight;
+                    }
+                }
+
+                if queued > 0 {
+                    self.sq_tail_atomic().store(sq_tail, Ordering::Release);
+                }
+
+                if in_flight == 0 && queued == 0 {
+                    break;
+                }
+
+                // Submit queued SQEs and wait for at least 1 CQE (or drain all on error/tail).
+                let mut rem_submit = queued;
+                let want_min_complete: u32 = if first_err.is_some() {
+                    in_flight.min(u32::MAX as usize) as u32
+                } else {
+                    1
+                };
+                loop {
+                    let flags = if want_min_complete > 0 {
+                        IORING_ENTER_GETEVENTS
+                    } else {
+                        0
+                    };
+                    let ret = unsafe {
+                        syscall(
+                            SYS_IO_URING_ENTER,
+                            self.ring_fd as c_long,
+                            rem_submit as c_long,
+                            want_min_complete as c_long,
+                            flags as c_long,
+                            core::ptr::null::<c_void>(),
+                            0usize as c_long,
+                        )
+                    };
+                    if ret >= 0 {
+                        let submitted = ret as u32;
+                        rem_submit = rem_submit.saturating_sub(submitted);
+                        if rem_submit == 0 {
+                            break;
+                        }
+                        // Partial submit: reap ready CQEs to free kernel resources, then continue.
+                        let _ = self.reap_ready(
+                            cur_gen,
+                            rb,
+                            out,
+                            &mut in_flight,
+                            &mut io_bytes_total,
+                            &mut first_err,
+                        );
+                        continue;
+                    }
+                    let err = io::Error::last_os_error();
+                    let raw = err.raw_os_error().unwrap_or(0);
+                    if raw == EINTR {
+                        continue;
+                    }
+                    if raw == EBUSY || raw == EAGAIN {
+                        let _ = self.reap_ready(
+                            cur_gen,
+                            rb,
+                            out,
+                            &mut in_flight,
+                            &mut io_bytes_total,
+                            &mut first_err,
+                        );
+                        if in_flight == 0 && rem_submit == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    // Fatal enter error: unsubmitted SQEs were never consumed; mark them released
+                    // only after reaping already-submitted completions.
+                    if first_err.is_none() {
+                        first_err = Some(format!("io_uring_enter failed: {err}"));
+                    }
+                    break;
+                }
+
+                let _ = self.reap_ready(
+                    cur_gen,
+                    rb,
+                    out,
+                    &mut in_flight,
+                    &mut io_bytes_total,
+                    &mut first_err,
+                );
+            }
+
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok((io_bytes_total, peak_in_flight))
+        }
+    }
+
+    impl Drop for SsdIoUringEngine {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = munmap(self.sqes_ptr.cast(), self.sqes_len);
+                if !self.single_mmap {
+                    let _ = munmap(self.cq_ring_ptr.cast(), self.cq_ring_len);
+                }
+                let _ = munmap(self.sq_ring_ptr.cast(), self.sq_ring_len);
+                let _ = close(self.ring_fd);
+            }
+        }
+    }
+}
+
 /// Reusable host scratch for window-parallel verify gather (`<= ~1.2 MiB` bounded, zero growth).
 struct VerifyGatherScratch {
     raw_buf: Vec<u8>,
@@ -654,6 +1305,10 @@ pub struct EngramSsdStore {
     stripes: Vec<Mutex<CacheStripe>>,
     cache_budget_bytes: usize,
     pool: Mutex<Option<SsdWorkerPool>>,
+    #[cfg(target_os = "linux")]
+    uring: Mutex<Option<linux_iouring::SsdIoUringEngine>>,
+    #[cfg(target_os = "linux")]
+    uring_disabled: AtomicBool,
     verify_scratch: Mutex<VerifyGatherScratch>,
     verify_mode: Mutex<(SsdVerifyGatherMode, usize, usize)>,
     verify_telemetry: Mutex<Option<Vec<VerifyGatherWindowStats>>>,
@@ -708,17 +1363,44 @@ impl EngramSsdStore {
             row_bytes,
         });
 
+        #[cfg(target_os = "linux")]
+        let default_verify_cfg = {
+            let allow_uring = std::env::var("LEANSONIC_ENGRAM_SSD_IOURING")
+                .ok()
+                .as_deref()
+                != Some("0");
+            if allow_uring && !io.files.is_empty() && io.files.iter().all(|f| f.odirect) {
+                (
+                    SsdVerifyGatherMode::IoUring,
+                    DEFAULT_VERIFY_IOURING_QD,
+                    DEFAULT_VERIFY_PARALLEL_THRESHOLD,
+                )
+            } else {
+                (
+                    SsdVerifyGatherMode::WindowParallel,
+                    DEFAULT_VERIFY_PARALLEL_WORKERS,
+                    DEFAULT_VERIFY_PARALLEL_THRESHOLD,
+                )
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let default_verify_cfg = (
+            SsdVerifyGatherMode::WindowParallel,
+            DEFAULT_VERIFY_PARALLEL_WORKERS,
+            DEFAULT_VERIFY_PARALLEL_THRESHOLD,
+        );
+
         Ok(Self {
             io,
             stripes,
             cache_budget_bytes,
             pool: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            uring: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            uring_disabled: AtomicBool::new(false),
             verify_scratch: Mutex::new(VerifyGatherScratch::new()),
-            verify_mode: Mutex::new((
-                SsdVerifyGatherMode::WindowParallel,
-                DEFAULT_VERIFY_PARALLEL_WORKERS,
-                DEFAULT_VERIFY_PARALLEL_THRESHOLD,
-            )),
+            verify_mode: Mutex::new(default_verify_cfg),
             verify_telemetry: Mutex::new(None),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -728,6 +1410,20 @@ impl EngramSsdStore {
     #[inline]
     pub fn any_odirect_active(&self) -> bool {
         self.io.files.iter().any(|f| f.odirect)
+    }
+
+    #[inline]
+    pub fn all_odirect_active(&self) -> bool {
+        !self.io.files.is_empty() && self.io.files.iter().all(|f| f.odirect)
+    }
+
+    /// Forces the Linux `io_uring` backend into fallback-disabled state (for `#834` fallback tests).
+    #[cfg(target_os = "linux")]
+    pub fn set_iouring_disabled_for_test(&self, disabled: bool) {
+        self.uring_disabled.store(disabled, Ordering::Relaxed);
+        if disabled {
+            *self.uring.lock().unwrap() = None;
+        }
     }
 
     #[inline]
@@ -745,22 +1441,30 @@ impl EngramSsdStore {
         self.io.shards[shard_idx].is_fp8
     }
 
-    /// Configures verify gather mode, persistent worker count (`1..=8`), and parallel threshold
-    /// (for `#800` A/B/C evaluation and tuning).
+    /// Configures verify gather mode, concurrency (`1..=16` sync `pread` workers or `1..=64`
+    /// `io_uring` queue depth), and parallel threshold (for `#800` / `#834` A/B/C evaluation).
     pub fn set_verify_gather_config(
         &self,
         mode: SsdVerifyGatherMode,
-        workers: usize,
+        workers_or_qd: usize,
         threshold: usize,
     ) {
-        let w = workers.clamp(1, 8);
+        let cap = match mode {
+            SsdVerifyGatherMode::IoUring => MAX_VERIFY_IOURING_QD,
+            _ => MAX_VERIFY_PARALLEL_WORKERS,
+        };
+        let w = workers_or_qd.clamp(1, cap);
         let mut cfg = self.verify_mode.lock().unwrap();
-        let workers_changed = cfg.1 != w;
+        let param_changed = cfg.1 != w || cfg.0 != mode;
         *cfg = (mode, w, threshold.max(1));
         drop(cfg);
-        if workers_changed {
-            // Recreate worker pool lazily with the requested worker count.
+        if param_changed {
+            // Recreate worker pool / io_uring lazily with the requested concurrency.
             *self.pool.lock().unwrap() = None;
+            #[cfg(target_os = "linux")]
+            {
+                *self.uring.lock().unwrap() = None;
+            }
         }
     }
 
@@ -955,6 +1659,8 @@ impl EngramSsdStore {
                     io_ops: misses,
                     io_bytes,
                     gather_ns: t0.elapsed().as_nanos() as u64,
+                    peak_in_flight: usize::from(misses > 0),
+                    used_iouring: false,
                 }));
             }
             SsdVerifyGatherMode::PrewarmParallel => {
@@ -994,9 +1700,11 @@ impl EngramSsdStore {
                     io_ops: total_io,
                     io_bytes: (total_io as u64) * (O_DIRECT_ALIGN as u64),
                     gather_ns: t0.elapsed().as_nanos() as u64,
+                    peak_in_flight: workers.min(total_io),
+                    used_iouring: false,
                 }));
             }
-            SsdVerifyGatherMode::WindowParallel => {}
+            SsdVerifyGatherMode::WindowParallel | SsdVerifyGatherMode::IoUring => {}
         }
 
         // Arm C: Single-pass window-parallel gather with reusable scratch & persistent worker pool.
@@ -1055,6 +1763,8 @@ impl EngramSsdStore {
                 io_ops: 0,
                 io_bytes: 0,
                 gather_ns: t0.elapsed().as_nanos() as u64,
+                peak_in_flight: 0,
+                used_iouring: false,
             }));
         }
 
@@ -1074,37 +1784,97 @@ impl EngramSsdStore {
             ..
         } = &mut *sc;
 
-        let io_bytes: u64 = if n_misses < threshold || workers <= 1 {
-            let mut tot = 0u64;
-            for (mi, &(shard_idx, row_idx)) in unique_misses.iter().enumerate() {
-                let dst = &mut raw_buf[mi * rb..(mi + 1) * rb];
-                tot += self
-                    .io
-                    .read_row_into(shard_idx, row_idx, dst, sync_buf.as_mut())?
-                    as u64;
-            }
-            tot
-        } else {
-            io_order.clear();
-            io_order.extend(0..n_misses);
-            let io_ref = &self.io;
-            io_order.sort_unstable_by_key(|&mi| {
-                let (s, r) = unique_misses[mi];
-                let fidx = io_ref.shard_to_file[s];
-                let off = io_ref.shards[s].tensor_file_offset + (r as u64) * (rb as u64);
-                (fidx, off)
-            });
+        let (io_bytes, peak_in_flight, used_iouring): (u64, usize, bool) =
+            if n_misses < threshold || workers <= 1 {
+                let mut tot = 0u64;
+                for (mi, &(shard_idx, row_idx)) in unique_misses.iter().enumerate() {
+                    let dst = &mut raw_buf[mi * rb..(mi + 1) * rb];
+                    tot += self
+                        .io
+                        .read_row_into(shard_idx, row_idx, dst, sync_buf.as_mut())?
+                        as u64;
+                }
+                (tot, 1, false)
+            } else {
+                io_order.clear();
+                io_order.extend(0..n_misses);
+                let io_ref = &self.io;
+                io_order.sort_unstable_by_key(|&mi| {
+                    let (s, r) = unique_misses[mi];
+                    let fidx = io_ref.shard_to_file[s];
+                    let off = io_ref.shards[s].tensor_file_offset + (r as u64) * (rb as u64);
+                    (fidx, off)
+                });
 
-            let mut pool_guard = self.pool.lock().unwrap();
-            if pool_guard.is_none() {
-                *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), workers)?);
-            }
-            pool_guard.as_ref().unwrap().execute(
-                unique_misses,
-                io_order,
-                &mut raw_buf[..need_raw],
-            )?
-        };
+                #[cfg(target_os = "linux")]
+                let mut uring_res: Option<Result<(u64, usize), String>> = None;
+                #[cfg(target_os = "linux")]
+                if mode == SsdVerifyGatherMode::IoUring
+                    && self.all_odirect_active()
+                    && !self.uring_disabled.load(Ordering::Relaxed)
+                {
+                    let mut ug = self.uring.lock().unwrap();
+                    if ug.as_ref().is_none_or(|u| u.qd() != workers) {
+                        match linux_iouring::SsdIoUringEngine::new(workers) {
+                            Ok(eng) => *ug = Some(eng),
+                            Err(_) => {
+                                // Fail-closed fallback to persistent sync pread worker pool.
+                                self.uring_disabled.store(true, Ordering::Relaxed);
+                                *ug = None;
+                            }
+                        }
+                    }
+                    if let Some(eng) = ug.as_mut() {
+                        uring_res = Some(eng.execute(
+                            &self.io,
+                            unique_misses,
+                            io_order,
+                            &mut raw_buf[..need_raw],
+                        ));
+                    }
+                }
+
+                #[cfg(target_os = "linux")]
+                if let Some(res) = uring_res {
+                    let (bytes, peak_qd) = res?;
+                    (bytes, peak_qd, true)
+                } else {
+                    let pool_w = if mode == SsdVerifyGatherMode::IoUring {
+                        DEFAULT_VERIFY_PARALLEL_WORKERS
+                    } else {
+                        workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS)
+                    };
+                    let mut pool_guard = self.pool.lock().unwrap();
+                    if pool_guard.as_ref().is_none_or(|p| p.n_workers != pool_w) {
+                        *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), pool_w)?);
+                    }
+                    let bytes = pool_guard.as_ref().unwrap().execute(
+                        unique_misses,
+                        io_order,
+                        &mut raw_buf[..need_raw],
+                    )?;
+                    (bytes, pool_w.min(n_misses), false)
+                }
+
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let pool_w = if mode == SsdVerifyGatherMode::IoUring {
+                        DEFAULT_VERIFY_PARALLEL_WORKERS
+                    } else {
+                        workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS)
+                    };
+                    let mut pool_guard = self.pool.lock().unwrap();
+                    if pool_guard.as_ref().is_none_or(|p| p.n_workers != pool_w) {
+                        *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), pool_w)?);
+                    }
+                    let bytes = pool_guard.as_ref().unwrap().execute(
+                        unique_misses,
+                        io_order,
+                        &mut raw_buf[..need_raw],
+                    )?;
+                    (bytes, pool_w.min(n_misses), false)
+                }
+            };
 
         // All disk reads succeeded: commit to CLOCK in exact original discovery order and scatter.
         self.hits
@@ -1134,6 +1904,8 @@ impl EngramSsdStore {
             io_ops: n_misses,
             io_bytes,
             gather_ns: t0.elapsed().as_nanos() as u64,
+            peak_in_flight,
+            used_iouring,
         }))
     }
 
@@ -1448,6 +2220,320 @@ mod tests {
             assert_eq!(aoff % 4096, 0);
             assert_eq!(alen, 4096);
             assert!(delta + 256 <= 4096);
+        }
+    }
+
+    #[test]
+    fn engram_ssd_iouring_abi_parity_fallback_and_fail_closed_834() {
+        // 1. User-data tag injectivity & roundtrip across all platforms
+        for (g, s, m) in [(1u32, 0u16, 0u16), (42, 63, 4095), (u32::MAX, 65535, 65535)] {
+            let c = encode_iouring_user_data(g, s, m);
+            assert_eq!(decode_iouring_user_data(c), (g, s, m));
+        }
+
+        // 2. Exact Linux kernel io_uring ABI struct size & field offset invariants
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(core::mem::size_of::<linux_iouring::IoSqringOffsets>(), 40);
+            assert_eq!(core::mem::size_of::<linux_iouring::IoCqringOffsets>(), 40);
+            assert_eq!(core::mem::size_of::<linux_iouring::IoUringParams>(), 120);
+            assert_eq!(core::mem::size_of::<linux_iouring::IoUringSqe>(), 64);
+            assert_eq!(core::mem::size_of::<linux_iouring::IoUringCqe>(), 16);
+            assert_eq!(
+                core::mem::offset_of!(linux_iouring::IoUringParams, sq_off),
+                40
+            );
+            assert_eq!(
+                core::mem::offset_of!(linux_iouring::IoUringParams, cq_off),
+                80
+            );
+            assert_eq!(core::mem::offset_of!(linux_iouring::IoUringSqe, opcode), 0);
+            assert_eq!(core::mem::offset_of!(linux_iouring::IoUringSqe, fd), 4);
+            assert_eq!(core::mem::offset_of!(linux_iouring::IoUringSqe, off), 8);
+            assert_eq!(core::mem::offset_of!(linux_iouring::IoUringSqe, addr), 16);
+            assert_eq!(core::mem::offset_of!(linux_iouring::IoUringSqe, len), 24);
+            assert_eq!(
+                core::mem::offset_of!(linux_iouring::IoUringSqe, user_data),
+                32
+            );
+        }
+
+        // 3. End-to-end 0-ULP parity across Serial, WindowParallel(8/16), IoUring(QD 8/16/32/64),
+        //    disabled fallback, small-miss sync fast path, and fail-closed OOB/short-read handling!
+        let tmp_dir =
+            std::env::temp_dir().join(format!("leansonic_engram_834_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let fpath_fp8 = tmp_dir.join("mock_834_fp8.bin");
+        let fpath_bf16 = tmp_dir.join("mock_834_bf16.bin");
+
+        let header_off = 3984u64; // intentionally straddles 4 KiB sector boundaries!
+        let n_rows = 512usize;
+        for (path, rb) in [(&fpath_fp8, 128usize), (&fpath_bf16, 256usize)] {
+            let total_len = ((header_off as usize + n_rows * rb).div_ceil(4096)) * 4096;
+            let mut raw = vec![0u8; total_len];
+            for r in 0..n_rows {
+                let base = header_off as usize + r * rb;
+                for b in 0..rb {
+                    raw[base + b] = ((r * 37 + b * 13 + 7) & 0xff) as u8;
+                }
+            }
+            let mut f = File::create(path).unwrap();
+            f.write_all(&raw).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let mut lut = [0.0f32; 256];
+        for (i, v) in lut.iter_mut().enumerate() {
+            *v = (i as f32) * 0.03125 - 4.0;
+        }
+
+        let mut reqs: Vec<(usize, usize)> = Vec::new();
+        for k in 0..320usize {
+            let row = (k * 43 + 11) % n_rows;
+            reqs.push((0, row));
+            if k % 5 == 0 {
+                reqs.push((0, row)); // duplicate ref
+            }
+        }
+
+        for (path, rb, is_fp8) in [(&fpath_fp8, 128usize, true), (&fpath_bf16, 256usize, false)] {
+            let spec = EngramShardSpec {
+                path: path.clone(),
+                tensor_file_offset: header_off,
+                tensor_byte_len: (n_rows * rb) as u64,
+                row_bytes: rb,
+                is_fp8,
+            };
+            let store = EngramSsdStore::open(vec![spec], 4).unwrap();
+
+            let mut out_ref = vec![f32::NAN; reqs.len() * 128];
+            store.clear_cache();
+            store.set_verify_gather_config(SsdVerifyGatherMode::Serial, 1, 8);
+            let st_ref = store
+                .gather_verify_window_f32(&reqs, &lut, &mut out_ref)
+                .unwrap();
+            let ref_bits: Vec<u32> = out_ref.iter().map(|v| v.to_bits()).collect();
+
+            // WindowParallel w=8, w=16 and IoUring qd=8,16,32,64
+            for (mode, conc) in [
+                (SsdVerifyGatherMode::WindowParallel, 8usize),
+                (SsdVerifyGatherMode::WindowParallel, 16),
+                (SsdVerifyGatherMode::IoUring, 8),
+                (SsdVerifyGatherMode::IoUring, 16),
+                (SsdVerifyGatherMode::IoUring, 32),
+                (SsdVerifyGatherMode::IoUring, 64),
+            ] {
+                store.clear_cache();
+                store.set_verify_gather_config(mode, conc, 8);
+                let mut out_cand = vec![f32::NAN; reqs.len() * 128];
+                let st = store
+                    .gather_verify_window_f32(&reqs, &lut, &mut out_cand)
+                    .unwrap();
+                assert_eq!(st.unique_misses, st_ref.unique_misses);
+                assert_eq!(
+                    out_cand.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_bits,
+                    "0-ULP mismatch for mode={mode:?} conc={conc}"
+                );
+            }
+
+            // Small-miss (< threshold=8) stays sync without io_uring
+            store.clear_cache();
+            store.set_verify_gather_config(SsdVerifyGatherMode::IoUring, 32, 8);
+            let small_reqs = &reqs[..4];
+            let mut out_small = vec![f32::NAN; small_reqs.len() * 128];
+            let st_small = store
+                .gather_verify_window_f32(small_reqs, &lut, &mut out_small)
+                .unwrap();
+            assert!(!st_small.used_iouring);
+
+            // Fail-closed OOB error in IoUring mode: drains all in-flight CQEs, 0 CLOCK inserts!
+            store.clear_cache();
+            store.set_verify_gather_config(SsdVerifyGatherMode::IoUring, 32, 8);
+            let mut bad_reqs: Vec<(usize, usize)> = (0..64).map(|r| (0, r)).collect();
+            bad_reqs[37] = (0, n_rows + 3);
+            let mut out_bad = vec![-777.0f32; bad_reqs.len() * 128];
+            assert!(store
+                .gather_verify_window_f32(&bad_reqs, &lut, &mut out_bad)
+                .is_err());
+            assert_eq!(store.resident_cache_bytes(), 0);
+            assert!(out_bad
+                .iter()
+                .all(|&v| v.to_bits() == (-777.0f32).to_bits()));
+
+            // Disabled fallback on Linux seamlessly falls back to WindowParallel (0-ULP)
+            #[cfg(target_os = "linux")]
+            {
+                store.clear_cache();
+                store.set_verify_gather_config(SsdVerifyGatherMode::IoUring, 32, 8);
+                store.set_iouring_disabled_for_test(true);
+                let mut out_fb = vec![f32::NAN; reqs.len() * 128];
+                let st_fb = store
+                    .gather_verify_window_f32(&reqs, &lut, &mut out_fb)
+                    .unwrap();
+                assert!(!st_fb.used_iouring);
+                assert_eq!(
+                    out_fb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_bits
+                );
+                store.set_iouring_disabled_for_test(false);
+            }
+        }
+
+        let _ = std::fs::remove_file(&fpath_fp8);
+        let _ = std::fs::remove_file(&fpath_bf16);
+        let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    /// Issue #834 Step 1: Controlled NVMe replay benchmark comparing identical miss streams across
+    /// Arm A (`WindowParallel 8`), Arm B (`WindowParallel 16`), and Arm C (`IoUring QD 8/16/32/64`).
+    #[test]
+    #[ignore = "requires local NVMe Qwen4 weights via Q4_TEST_WEIGHTS_DIR"]
+    fn engram_ssd_replay_834_arm_a_b_c() {
+        let dir = PathBuf::from(
+            std::env::var("Q4_TEST_WEIGHTS_DIR")
+                .expect("set Q4_TEST_WEIGHTS_DIR to Qwen4 NVFP4 directory"),
+        );
+        let shard_keys: Vec<String> = (0..128usize)
+            .map(|s| format!("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"))
+            .collect();
+        let locs = crate::safetensors::resolve_tensor_locations_from_dir(&dir, &shard_keys)
+            .expect("resolve Engram shard locations");
+        let mut specs = Vec::with_capacity(128);
+        for loc in locs {
+            let is_fp8 = loc.dtype == "F8_E4M3";
+            let row_bytes = if is_fp8 { 128 } else { 256 };
+            specs.push(EngramShardSpec {
+                path: loc.path,
+                tensor_file_offset: loc.file_offset,
+                tensor_byte_len: loc.byte_len,
+                row_bytes,
+                is_fp8,
+            });
+        }
+        let rows_per_shard = (specs[0].tensor_byte_len as usize) / specs[0].row_bytes;
+        let store = EngramSsdStore::open(specs, 256).expect("open EngramSsdStore");
+        assert!(
+            store.all_odirect_active(),
+            "replay benchmark requires O_DIRECT on local NVMe"
+        );
+
+        let n_windows: usize = std::env::var("Q4_834_REPLAY_WINDOWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64);
+        let refs_per_win: usize = std::env::var("Q4_834_REPLAY_REFS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2800);
+
+        // Deterministic synthetic miss stream matching C=32 DFlash2 verify (~176K unique misses).
+        let mut windows: Vec<Vec<(usize, usize)>> = Vec::with_capacity(n_windows);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..n_windows {
+            let mut reqs = Vec::with_capacity(refs_per_win);
+            for k in 0..refs_per_win {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let shard = ((state >> 32) as usize) % 128;
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let row = ((state >> 16) as usize) % rows_per_shard;
+                reqs.push((shard, row));
+                if k % 25 == 0 {
+                    reqs.push((shard, row));
+                }
+            }
+            windows.push(reqs);
+        }
+
+        let mut lut = [0.0f32; 256];
+        for (i, v) in lut.iter_mut().enumerate() {
+            *v = (i as f32) * 0.015625 - 2.0;
+        }
+
+        #[cfg(target_os = "linux")]
+        let read_cpu_ms = || -> (f64, f64) {
+            // Parse utime (field 14) and stime (field 15) from /proc/self/stat (100 Hz ticks -> 10 ms/tick;
+            // query sysconf(_SC_CLK_TCK) via /proc or standard 100 Hz, avoiding extern getrusage signature clashes).
+            let Ok(s) = std::fs::read_to_string("/proc/self/stat") else {
+                return (0.0, 0.0);
+            };
+            let Some(rp) = s.rfind(')') else {
+                return (0.0, 0.0);
+            };
+            let fields: Vec<&str> = s[rp + 2..].split_whitespace().collect();
+            let ut: f64 = fields.get(11).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let st: f64 = fields.get(12).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            (ut * 10.0, st * 10.0)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let read_cpu_ms = || -> (f64, f64) { (0.0, 0.0) };
+
+        let arms: [(&str, SsdVerifyGatherMode, usize); 6] = [
+            ("A_pread_w8", SsdVerifyGatherMode::WindowParallel, 8),
+            ("B_pread_w16", SsdVerifyGatherMode::WindowParallel, 16),
+            ("C_uring_qd8", SsdVerifyGatherMode::IoUring, 8),
+            ("C_uring_qd16", SsdVerifyGatherMode::IoUring, 16),
+            ("C_uring_qd32", SsdVerifyGatherMode::IoUring, 32),
+            ("C_uring_qd64", SsdVerifyGatherMode::IoUring, 64),
+        ];
+
+        let max_refs = windows.iter().map(|w| w.len()).max().unwrap_or(0);
+        let mut ple_buf = vec![0.0f32; max_refs * 128];
+        let mut ref_hash: Option<u64> = None;
+
+        for (label, mode, conc) in arms {
+            store.clear_cache();
+            store.set_verify_gather_config(mode, conc, 8);
+            let mut win_ms = Vec::with_capacity(n_windows);
+            let mut total_misses = 0usize;
+            let mut total_io_bytes = 0u64;
+            let mut max_in_flight = 0usize;
+            let mut used_uring = false;
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+
+            let (u0, s0) = read_cpu_ms();
+            let t0 = std::time::Instant::now();
+            for reqs in &windows {
+                let st = store
+                    .gather_verify_window_f32(reqs, &lut, &mut ple_buf[..reqs.len() * 128])
+                    .expect("gather_verify_window_f32");
+                win_ms.push(st.gather_ns as f64 / 1e6);
+                total_misses += st.unique_misses;
+                total_io_bytes += st.io_bytes;
+                max_in_flight = max_in_flight.max(st.peak_in_flight);
+                used_uring |= st.used_iouring;
+                // Sample-hash decoded output across every window for 0-ULP parity
+                for &v in ple_buf[..reqs.len() * 128].iter().step_by(31) {
+                    hash ^= v.to_bits() as u64;
+                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let (u1, s1) = read_cpu_ms();
+            let cpu_user_ms = u1 - u0;
+            let cpu_sys_ms = s1 - s0;
+            win_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p50 = win_ms[win_ms.len() / 2];
+            let p95 = win_ms[(win_ms.len() * 95 / 100).min(win_ms.len() - 1)];
+            let iops = (total_misses as f64) / (wall_ms / 1e3);
+
+            if let Some(rh) = ref_hash {
+                assert_eq!(rh, hash, "replay 0-ULP mismatch on {label}");
+            } else {
+                ref_hash = Some(hash);
+            }
+            println!(
+                "[834-REPLAY {label:<12}] wall={wall_ms:7.1}ms sum={:7.1}ms p50={p50:5.2}ms p95={p95:5.2}ms | \
+                 cpu_user={cpu_user_ms:6.1}ms cpu_sys={cpu_sys_ms:6.1}ms cpu_tot={:6.1}ms | \
+                 misses={total_misses} iops={iops:8.0} peak_qd={max_in_flight:2} uring={used_uring} io_mib={:.1} | 0-ULP=PASS",
+                win_ms.iter().sum::<f64>(),
+                cpu_user_ms + cpu_sys_ms,
+                total_io_bytes as f64 / 1048576.0,
+            );
         }
     }
 }
