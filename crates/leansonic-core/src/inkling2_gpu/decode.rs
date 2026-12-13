@@ -2098,6 +2098,15 @@ impl Inkling2GpuEngine {
                     )?;
                 }
                 next_tok = out_tok as u32;
+                if self
+                    .seq_forbid_thinking
+                    .get(self.cur_seq)
+                    .copied()
+                    .unwrap_or(false)
+                    && next_tok == crate::tiktoken::TOK_CONTENT_THINKING
+                {
+                    next_tok = self.resample_forbid_thinking_row(None)?;
+                }
                 if self.basin_kv.is_some() {
                     self.basin_kv_compact_for_decode()?;
                 }

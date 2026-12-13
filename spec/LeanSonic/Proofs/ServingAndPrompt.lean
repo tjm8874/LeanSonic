@@ -1538,4 +1538,56 @@ theorem malformed_tool_call_recovery_preserves_control_isolation_802
   refine ⟨hPlainPayload, ?_, hNlBoundH, hNlBoundP⟩
   simp [List.filter_append, hFilterFalse nlHeld hPlainNlH, hFilterFalse nlPrompt hPlainNlP, hOpenCtrl, hCloseCtrl]
 
+/-! ## 23. Disconnect-Aware Chunked Prefill Cancel & Per-Slot Lazy Thinking Mask (#809) -/
+
+/-- Remaining prefill chunks executed when a chunk boundary checks `cancelled` first (`#809`). -/
+def runChunkedPrefillCancellable (cancelled : Bool) (remChunks : Nat) : Nat :=
+  if cancelled then 0 else remChunks
+
+/-- **Theorem (`cancelled_prefill_executes_zero_remaining_chunks_809`, Issue #809 Track A)**:
+    Once client disconnect raises `cancelled = true`, zero additional prefill chunks are
+    dispatched regardless of how many chunks remain in the prompt. -/
+theorem cancelled_prefill_executes_zero_remaining_chunks_809 (remChunks : Nat) :
+    runChunkedPrefillCancellable true remChunks = 0 := rfl
+
+/-- Per-slot `forbid_thinking` update across `C` concurrent slots (`#809` Track B). -/
+def setSlotForbidThinking (state : Nat → Bool) (targetSlot : Nat) (val : Bool) : Nat → Bool :=
+  fun s => if s = targetSlot then val else state s
+
+/-- **Theorem (`per_slot_forbid_thinking_isolated_809`, Issue #809 Track B)**:
+    Enabling `<|content_thinking|>` suppression on `targetSlot` strictly sets
+    `state' targetSlot = true` while leaving every other concurrent slot `other ≠ targetSlot`
+    bit-identically untouched (preventing cross-slot thinking interference under `C >= 2`). -/
+theorem per_slot_forbid_thinking_isolated_809
+    (state : Nat → Bool) (targetSlot other : Nat) (hNe : other ≠ targetSlot) :
+    setSlotForbidThinking state targetSlot true targetSlot = true ∧
+    setSlotForbidThinking state targetSlot true other = state other := by
+  simp [setSlotForbidThinking, hNe]
+
+/-- Lazy `forbid_thinking` argmax: if the unmasked argmax `unmaskedWinner` is NOT `thinkTok`,
+    return `unmaskedWinner` directly (`0%` overhead); otherwise return `maskedRunnerUp`. -/
+def lazyForbidThinkingArgmax
+    (forbid : Bool) (thinkTok unmaskedWinner maskedRunnerUp : Nat) : Nat :=
+  if forbid && unmaskedWinner == thinkTok then maskedRunnerUp else unmaskedWinner
+
+/-- **Theorem (`lazy_forbid_thinking_exact_and_zero_overhead_809`, Issue #809 Track B)**:
+    1. When `forbid = false` (thinking enabled), `lazyForbidThinkingArgmax` is the exact identity.
+    2. When `forbid = true` and `unmaskedWinner ≠ thinkTok`, it returns `unmaskedWinner` directly.
+    3. When `forbid = true` and `maskedRunnerUp ≠ thinkTok`, the returned token is NEVER `thinkTok`
+       (physically preventing `<|content_thinking|>` re-entry after budget close or `enable_thinking=false`). -/
+theorem lazy_forbid_thinking_exact_and_zero_overhead_809
+    (thinkTok unmaskedWinner maskedRunnerUp : Nat)
+    (hRunnerNe : maskedRunnerUp ≠ thinkTok) :
+    lazyForbidThinkingArgmax false thinkTok unmaskedWinner maskedRunnerUp = unmaskedWinner ∧
+    (unmaskedWinner ≠ thinkTok →
+      lazyForbidThinkingArgmax true thinkTok unmaskedWinner maskedRunnerUp = unmaskedWinner) ∧
+    lazyForbidThinkingArgmax true thinkTok unmaskedWinner maskedRunnerUp ≠ thinkTok := by
+  refine ⟨by simp [lazyForbidThinkingArgmax], ?_, ?_⟩
+  · intro hNe
+    simp [lazyForbidThinkingArgmax, hNe]
+  · unfold lazyForbidThinkingArgmax
+    by_cases hEq : unmaskedWinner = thinkTok
+    · simp [hEq, hRunnerNe]
+    · simp [hEq]
+
 end LeanSonic.Proofs

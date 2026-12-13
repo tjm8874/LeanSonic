@@ -1128,20 +1128,28 @@ impl ServingBackend for Qwen4BatchServingBackend {
         let mut think_cursor = 0usize;
         let mut generated = Vec::with_capacity(max_new);
         let mut hit_stop = false;
+        let poll_interval = Duration::from_millis(200);
         let keepalive_interval = Duration::from_secs(10);
+        let mut last_keepalive = Instant::now();
 
         loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let ev = match ev_rx.recv_timeout(keepalive_interval) {
+            let ev = match ev_rx.recv_timeout(poll_interval) {
                 Ok(ev) => ev,
                 Err(RecvTimeoutError::Timeout) => {
-                    // Issue #747: Emit periodic SSE keepalive during long prefill / thinking stalls
-                    // so clients never time out at 0 bytes and disconnects cancel immediately.
-                    on_event(StreamDelta::Keepalive);
                     if cancel.load(Ordering::Relaxed) {
                         break;
+                    }
+                    if last_keepalive.elapsed() >= keepalive_interval {
+                        last_keepalive = Instant::now();
+                        // Issue #747: Emit periodic SSE keepalive during long prefill / thinking stalls
+                        // so clients never time out at 0 bytes and disconnects cancel immediately.
+                        on_event(StreamDelta::Keepalive);
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
                     }
                     continue;
                 }

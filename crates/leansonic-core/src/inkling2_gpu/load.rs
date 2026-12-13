@@ -1297,6 +1297,7 @@ impl Inkling2GpuEngine {
                 None
             },
             draft_sel: vec![DraftSel::default(); n_seqs],
+            seq_forbid_thinking: vec![false; n_seqs],
             spec_k,
             spec_drafted_total: 0,
             spec_accepted_total: 0,

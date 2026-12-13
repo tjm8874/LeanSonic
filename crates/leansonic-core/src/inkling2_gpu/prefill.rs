@@ -696,6 +696,9 @@ impl Inkling2GpuEngine {
             bkv.borrow_mut().reset_seq(self.cur_seq);
         }
         self.draft_sel[self.cur_seq] = DraftSel::default();
+        if let Some(slot) = self.seq_forbid_thinking.get_mut(self.cur_seq) {
+            *slot = false;
+        }
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemsetD8_v2)(self.d_pos.ptr, 0, 4),

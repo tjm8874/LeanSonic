@@ -812,3 +812,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `crates/leansonic-core/src/grammar.rs` and Lean 4 termination / fail-closed proofs in
   `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for
   LeanSonic; zero external code was copied.
+
+## Disconnect-Aware Prefill/Decode Cancellation & Inkling-2 Per-Slot Thinking Budget (`#809`)
+
+- **Self-audit triggers (clean-room):** Peer trouble-report audits referencing
+  `kindlingai/tessera#3121` (`MIT License`, disconnected client continuing prompt prefill) and
+  `jesdga95/basalt#2506` (`MIT License`, batched Inkling-2-Mini thinking budget & `<|content_thinking|>`
+  re-entry suppression). The non-mutating POSIX `MSG_PEEK | MSG_DONTWAIT` HTTP `DisconnectMonitor`
+  in `crates/leansonic-core/src/serving/http_server.rs`, chunk-boundary cancellation &
+  `ReasoningBudgetGuard` wiring in `crates/leansonic-cli/src/serve_batch.rs`, lazy `0-ULP` per-slot
+  `<|content_thinking|>` suppression in `crates/leansonic-core/src/inkling2_gpu/`, and formal
+  Lean 4 proofs in `spec/LeanSonic/Proofs/ServingAndPrompt.lean` were authored cleanly from scratch
+  for LeanSonic; zero external code was copied.

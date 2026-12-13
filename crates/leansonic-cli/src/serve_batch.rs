@@ -20,12 +20,18 @@ use std::time::{Duration, Instant};
 use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, MAX_MS_ROWS};
 use leansonic_core::inkling2_mtp::{spec_copy_match, ContextCopyIndex};
 use leansonic_core::serving::{
-    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend, StreamDelta,
+    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ReasoningBudgetGuard,
+    ServingBackend, StreamDelta,
 };
 use leansonic_core::sticky_slot::StickySlotTable;
-use leansonic_core::tiktoken::{TiktokenBpe, TOK_END_SAMPLING};
+use leansonic_core::tiktoken::{
+    TiktokenBpe, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_SAMPLING,
+};
 
-use crate::{write_utf8_prefix, InklingChannelDecoder, PREFILL_CHUNK_TOKENS};
+use crate::{
+    is_qwen_thinking_disabled_effort, write_utf8_prefix, InklingChannelDecoder,
+    PREFILL_CHUNK_TOKENS,
+};
 
 enum Event {
     Token(u32),
@@ -38,6 +44,9 @@ struct Job {
     prompt: Vec<u32>,
     max_new: usize,
     events: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+    reasoning_budget_tokens: Option<usize>,
+    forbid_thinking: bool,
 }
 
 struct PendingPrefill {
@@ -47,6 +56,9 @@ struct PendingPrefill {
     completed_chunks: usize,
     max_new: usize,
     events: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+    reasoning_budget_tokens: Option<usize>,
+    forbid_thinking: bool,
 }
 
 struct Active {
@@ -55,11 +67,17 @@ struct Active {
     emitted: usize,
     max_new: usize,
     events: Sender<Event>,
+    cancel: Arc<AtomicBool>,
     /// Prompt and the tokens before `cur`, for the context copy (#177).
     hist: Vec<u32>,
     copy: ContextCopyIndex,
     /// Online EMA of speculative acceptance rate for MoE Coupon-Collector `choose_batch_k` (#347).
     accept_ema: f32,
+    /// Issue `#809`: Per-slot thinking-channel tracker, exact `ReasoningBudgetGuard`, and
+    /// `<|content_thinking|>` (`200_008`) forbid flag (independent across concurrent slots).
+    in_thinking: bool,
+    budget_guard: ReasoningBudgetGuard,
+    forbid_thinking: bool,
 }
 
 impl Active {
@@ -229,20 +247,100 @@ impl InklingBatchServingBackend {
 }
 
 /// Advance `a` past its current token the way `generate_greedy_tokens` (spec 0) does: stop
-/// before a stop token, emit the token, and finish once `max_new` tokens were emitted.
-/// Returns `true` while the sequence still needs a decode step.
+/// before a stop token, enforce per-slot `ReasoningBudgetGuard` & `forbid_thinking` (`#809`),
+/// stop immediately on client cancellation or dropped receiver, and finish once `max_new`
+/// tokens were emitted. Returns `true` while the sequence still needs a decode step.
 fn emit(a: &mut Active) -> bool {
+    if a.cancel.load(Ordering::Relaxed) {
+        return false;
+    }
     if a.cur == TOK_END_SAMPLING {
         let _ = a.events.send(Event::Done(true));
         return false;
     }
-    let _ = a.events.send(Event::Token(a.cur));
+    if a.cur == TOK_CONTENT_THINKING {
+        if a.forbid_thinking || a.budget_guard.is_closed() {
+            // Defense-in-depth alongside GPU `-inf` masking (`#809`): never enter thinking.
+            a.forbid_thinking = true;
+            a.in_thinking = false;
+        } else {
+            a.in_thinking = true;
+        }
+    } else if a.cur == TOK_CONTENT_TEXT {
+        a.in_thinking = false;
+    } else if a.in_thinking {
+        let (take, close_now) = a.budget_guard.accept_thinking_batch(1);
+        if close_now {
+            if take == 1 {
+                if a.events.send(Event::Token(a.cur)).is_err() {
+                    return false;
+                }
+                a.emitted += 1;
+                if a.emitted >= a.max_new {
+                    let _ = a.events.send(Event::Done(false));
+                    return false;
+                }
+                a.hist.push(a.cur);
+            }
+            a.cur = TOK_CONTENT_TEXT;
+            a.in_thinking = false;
+            a.forbid_thinking = true;
+        }
+    }
+    if a.events.send(Event::Token(a.cur)).is_err() {
+        return false;
+    }
     a.emitted += 1;
     if a.emitted >= a.max_new {
         let _ = a.events.send(Event::Done(false));
         return false;
     }
     true
+}
+
+/// Immediately release any cancelled pending prefill without executing another GPU chunk (`#809`).
+fn drain_cancelled_pending(
+    pending: &mut Vec<PendingPrefill>,
+    slots: &mut StickySlotTable,
+    chunk_len: usize,
+) -> usize {
+    let mut released = 0usize;
+    let mut kept = Vec::with_capacity(pending.len());
+    for p in pending.drain(..) {
+        if p.cancel.load(Ordering::Relaxed) {
+            if p.completed_chunks > 0 {
+                slots.release_cancelled_prefix_checkpoint(
+                    p.seq,
+                    &p.prompt,
+                    p.completed_chunks,
+                    chunk_len,
+                );
+            } else {
+                slots.release_free(p.seq);
+            }
+            released += 1;
+        } else {
+            kept.push(p);
+        }
+    }
+    *pending = kept;
+    released
+}
+
+/// Immediately release any cancelled active decode slot before the next GPU round (`#809`).
+fn drain_cancelled_active(active: &mut Vec<Active>, slots: &mut StickySlotTable) -> usize {
+    let mut released = 0usize;
+    let mut kept = Vec::with_capacity(active.len());
+    for a in active.drain(..) {
+        if a.cancel.load(Ordering::Relaxed) {
+            slots.release_cached(a.seq, a.hist);
+            released += 1;
+        } else {
+            kept.push(a);
+        }
+    }
+    *active = kept;
+    released
 }
 
 fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
@@ -269,6 +367,9 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             } else {
                 break;
             };
+            if job.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
             let acq = slots.acquire(&job.prompt).expect("available slot");
             let seq = acq.slot_id;
             let init_res = if acq.reuse_len > 0 {
@@ -279,6 +380,7 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             };
             match init_res {
                 Ok(()) => {
+                    gpu.set_seq_forbid_thinking(seq, job.forbid_thinking);
                     pending.push(PendingPrefill {
                         seq,
                         prompt: job.prompt,
@@ -286,6 +388,9 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                         completed_chunks: acq.reuse_len / chunk_len,
                         max_new: job.max_new,
                         events: job.events,
+                        cancel: job.cancel,
+                        reasoning_budget_tokens: job.reasoning_budget_tokens,
+                        forbid_thinking: job.forbid_thinking,
                     });
                 }
                 Err(e) => {
@@ -295,48 +400,78 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             }
         }
 
+        // Issue #809: Reclaim any disconnected pending/active slots BEFORE launching GPU work.
+        let _ = drain_cancelled_pending(&mut pending, &mut slots, chunk_len);
+        let _ = drain_cancelled_active(&mut active, &mut slots);
+
         // Issue #326: Execute at most ONE prefill chunk (`PREFILL_CHUNK_TOKENS`) then YIELD
         // to active Decode/Verify slots so streaming clients never suffer multi-second ITL freezes!
         if !pending.is_empty() {
             let mut p = pending.remove(0);
-            let end = (p.cursor + chunk_len).min(p.prompt.len());
-            let slice = &p.prompt[p.cursor..end];
-            let step = gpu
-                .select_seq(p.seq)
-                .and_then(|_| gpu.prefill_tokens(slice).map(|(t, _)| t));
-            match step {
-                Ok(t) => {
-                    p.cursor = end;
-                    p.completed_chunks += 1;
-                    if p.cursor >= p.prompt.len() {
-                        let mut a = Active {
-                            seq: p.seq,
-                            cur: t,
-                            emitted: 0,
-                            max_new: p.max_new,
-                            events: p.events,
-                            hist: p.prompt,
-                            copy: ContextCopyIndex::new(copy_match),
-                            accept_ema: 0.65,
-                        };
-                        if emit(&mut a) {
-                            active.push(a);
-                        } else {
-                            slots.release_cached(p.seq, a.hist);
-                        }
-                    } else {
-                        // More chunks remain -> re-queue at front and yield GPU to `active`!
-                        pending.insert(0, p);
-                    }
-                }
-                Err(e) => {
-                    let _ = p.events.send(Event::Error(e));
+            if p.cancel.load(Ordering::Relaxed) {
+                if p.completed_chunks > 0 {
                     slots.release_cancelled_prefix_checkpoint(
                         p.seq,
                         &p.prompt,
                         p.completed_chunks,
                         chunk_len,
                     );
+                } else {
+                    slots.release_free(p.seq);
+                }
+            } else {
+                let end = (p.cursor + chunk_len).min(p.prompt.len());
+                let slice = &p.prompt[p.cursor..end];
+                gpu.set_seq_forbid_thinking(p.seq, p.forbid_thinking);
+                let step = gpu
+                    .select_seq(p.seq)
+                    .and_then(|_| gpu.prefill_tokens(slice).map(|(t, _)| t));
+                match step {
+                    Ok(t) => {
+                        p.cursor = end;
+                        p.completed_chunks += 1;
+                        if p.cancel.load(Ordering::Relaxed) {
+                            slots.release_cancelled_prefix_checkpoint(
+                                p.seq,
+                                &p.prompt,
+                                p.completed_chunks,
+                                chunk_len,
+                            );
+                        } else if p.cursor >= p.prompt.len() {
+                            let mut a = Active {
+                                seq: p.seq,
+                                cur: t,
+                                emitted: 0,
+                                max_new: p.max_new,
+                                events: p.events,
+                                cancel: p.cancel,
+                                hist: p.prompt,
+                                copy: ContextCopyIndex::new(copy_match),
+                                accept_ema: 0.65,
+                                in_thinking: false,
+                                budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
+                                forbid_thinking: p.forbid_thinking,
+                            };
+                            if emit(&mut a) {
+                                gpu.set_seq_forbid_thinking(a.seq, a.forbid_thinking);
+                                active.push(a);
+                            } else {
+                                slots.release_cached(p.seq, a.hist);
+                            }
+                        } else {
+                            // More chunks remain -> re-queue at front and yield GPU to `active`!
+                            pending.insert(0, p);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = p.events.send(Event::Error(e));
+                        slots.release_cancelled_prefix_checkpoint(
+                            p.seq,
+                            &p.prompt,
+                            p.completed_chunks,
+                            chunk_len,
+                        );
+                    }
                 }
             }
         }
@@ -379,6 +514,7 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
         for (mut a, n) in active.drain(..).zip(next_all) {
             a.advance(n);
             if emit(&mut a) {
+                gpu.set_seq_forbid_thinking(a.seq, a.forbid_thinking);
                 still.push(a);
             } else {
                 slots.release_cached(a.seq, a.hist);
@@ -471,13 +607,23 @@ fn spec_round(
             active[i].accept_ema = 0.75 * active[i].accept_ema + 0.25 * rate;
         }
         keep.push(acc + 1);
+        let mut closed_now = false;
         for &t in &p[..=acc] {
+            let prev_forbid = active[i].forbid_thinking;
             active[i].advance(t);
             if !emit(&mut active[i]) {
                 done[i] = true;
                 break;
             }
+            if !prev_forbid && active[i].forbid_thinking {
+                // Budget forced close injected `TOK_CONTENT_TEXT`: stop consuming speculative
+                // drafts past the boundary and enable GPU `<|content_thinking|>` masking!
+                gpu.set_seq_forbid_thinking(active[i].seq, true);
+                closed_now = true;
+                break;
+            }
         }
+        let _ = closed_now;
     }
     gpu.commit_verify_round(&keep)?;
     let mut still = Vec::with_capacity(active.len());
@@ -611,6 +757,7 @@ impl ServingBackend for InklingBatchServingBackend {
                 self.max_ctx
             ));
         }
+        let forbid_thinking = req.thinking_disabled() || is_qwen_thinking_disabled_effort(effort);
         let (etx, erx) = mpsc::channel();
         self.jobs
             .lock()
@@ -619,6 +766,9 @@ impl ServingBackend for InklingBatchServingBackend {
                 prompt: prompt_ids,
                 max_new,
                 events: etx,
+                cancel: Arc::clone(&cancel),
+                reasoning_budget_tokens: req.reasoning_budget_tokens,
+                forbid_thinking,
             })
             .map_err(|_| "scheduler stopped".to_string())?;
 
@@ -626,17 +776,25 @@ impl ServingBackend for InklingBatchServingBackend {
         let mut vis_cursor = 0usize;
         let mut think_cursor = 0usize;
         let mut generated: Vec<u32> = Vec::new();
+        let poll_interval = Duration::from_millis(200);
         let keepalive_interval = Duration::from_secs(10);
+        let mut last_keepalive = Instant::now();
         let hit_stop = loop {
             if cancel.load(Ordering::Relaxed) {
                 break false;
             }
-            let ev = match erx.recv_timeout(keepalive_interval) {
+            let ev = match erx.recv_timeout(poll_interval) {
                 Ok(ev) => ev,
                 Err(RecvTimeoutError::Timeout) => {
-                    on_event(StreamDelta::Keepalive);
                     if cancel.load(Ordering::Relaxed) {
                         break false;
+                    }
+                    if last_keepalive.elapsed() >= keepalive_interval {
+                        last_keepalive = Instant::now();
+                        on_event(StreamDelta::Keepalive);
+                        if cancel.load(Ordering::Relaxed) {
+                            break false;
+                        }
                     }
                     continue;
                 }
@@ -759,5 +917,149 @@ mod tests {
         let ks_full = choose_batch_k(&full_emas, &full_rems, 7, MAX_MS_ROWS);
         assert!(ks_full.iter().all(|&k| k == 0));
         assert_eq!(ks_full.len(), MAX_MS_ROWS);
+    }
+
+    #[test]
+    fn red_to_green_809_emit_stops_on_disconnected_receiver() {
+        let (etx, erx) = mpsc::channel();
+        drop(erx); // Client disconnected & dropped event receiver
+        let mut a = Active {
+            seq: 0,
+            cur: 42,
+            emitted: 0,
+            max_new: 16,
+            events: etx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            hist: vec![1, 2, 3],
+            copy: ContextCopyIndex::new(3),
+            accept_ema: 0.65,
+            in_thinking: false,
+            budget_guard: ReasoningBudgetGuard::new(None),
+            forbid_thinking: false,
+        };
+        assert!(
+            !emit(&mut a),
+            "emit() MUST return false immediately when client receiver is dropped (#809)"
+        );
+    }
+
+    #[test]
+    fn cancel_stops_pending_prefill_before_next_chunk_and_releases_slot_809() {
+        let mut slots = StickySlotTable::new(2);
+        let prompt_a: Vec<u32> = (10..500).collect();
+        let prompt_b: Vec<u32> = (1000..1500).collect();
+        let acq_a = slots.acquire(&prompt_a).expect("acquire slot A");
+        let acq_b = slots.acquire(&prompt_b).expect("acquire slot B");
+        assert!(!slots.has_available(), "all 2 slots busy");
+
+        let cancel_a = Arc::new(AtomicBool::new(true));
+        let cancel_b = Arc::new(AtomicBool::new(true));
+        let (tx_a, _rx_a) = mpsc::channel();
+        let (tx_b, _rx_b) = mpsc::channel();
+        let mut pending = vec![
+            PendingPrefill {
+                seq: acq_a.slot_id,
+                prompt: prompt_a,
+                cursor: 0,
+                completed_chunks: 0,
+                max_new: 16,
+                events: tx_a,
+                cancel: cancel_a,
+                reasoning_budget_tokens: None,
+                forbid_thinking: false,
+            },
+            PendingPrefill {
+                seq: acq_b.slot_id,
+                prompt: prompt_b,
+                cursor: 256,
+                completed_chunks: 1,
+                max_new: 16,
+                events: tx_b,
+                cancel: cancel_b,
+                reasoning_budget_tokens: None,
+                forbid_thinking: false,
+            },
+        ];
+
+        let released = drain_cancelled_pending(&mut pending, &mut slots, 256);
+        assert_eq!(released, 2);
+        assert!(pending.is_empty(), "zero remaining chunks may execute");
+        assert!(
+            slots.has_available(),
+            "cancelled slots must be released immediately"
+        );
+    }
+
+    #[test]
+    fn mixed_batch_thinking_budget_and_forbid_slot_isolation_809() {
+        let (tx0, rx0) = mpsc::channel();
+        let (tx1, rx1) = mpsc::channel();
+        // Slot 0 has reasoning_budget_tokens = Some(2); Slot 1 has unbounded thinking.
+        let mut s0 = Active {
+            seq: 0,
+            cur: TOK_CONTENT_THINKING,
+            emitted: 0,
+            max_new: 16,
+            events: tx0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            hist: vec![1, 2],
+            copy: ContextCopyIndex::new(3),
+            accept_ema: 0.65,
+            in_thinking: false,
+            budget_guard: ReasoningBudgetGuard::new(Some(2)),
+            forbid_thinking: false,
+        };
+        let mut s1 = Active {
+            seq: 1,
+            cur: TOK_CONTENT_THINKING,
+            emitted: 0,
+            max_new: 16,
+            events: tx1,
+            cancel: Arc::new(AtomicBool::new(false)),
+            hist: vec![3, 4],
+            copy: ContextCopyIndex::new(3),
+            accept_ema: 0.65,
+            in_thinking: false,
+            budget_guard: ReasoningBudgetGuard::new(None),
+            forbid_thinking: false,
+        };
+
+        // Both enter thinking
+        assert!(emit(&mut s0));
+        assert!(emit(&mut s1));
+        assert!(s0.in_thinking && s1.in_thinking);
+
+        // Step 1: 1st thinking token
+        s0.advance(100);
+        s1.advance(200);
+        assert!(emit(&mut s0));
+        assert!(emit(&mut s1));
+        assert!(s0.in_thinking && !s0.forbid_thinking);
+
+        // Step 2: 2nd thinking token hits budget=2 on slot 0 -> injects TOK_CONTENT_TEXT & forbids re-entry!
+        s0.advance(101);
+        s1.advance(201);
+        assert!(emit(&mut s0));
+        assert!(emit(&mut s1));
+        assert!(!s0.in_thinking && s0.forbid_thinking && s0.budget_guard.is_closed());
+        assert_eq!(s0.cur, TOK_CONTENT_TEXT);
+        // Slot 1 MUST remain completely unaffected in thinking mode!
+        assert!(s1.in_thinking && !s1.forbid_thinking);
+
+        // Even if TOK_CONTENT_THINKING were fed to slot 0, it MUST NOT re-enter thinking!
+        s0.advance(TOK_CONTENT_THINKING);
+        assert!(emit(&mut s0));
+        assert!(!s0.in_thinking && s0.forbid_thinking);
+
+        let mut emitted0 = Vec::new();
+        while let Ok(Event::Token(t)) = rx0.try_recv() {
+            emitted0.push(t);
+        }
+        assert!(emitted0.contains(&TOK_CONTENT_TEXT));
+        let mut emitted1 = Vec::new();
+        while let Ok(Event::Token(t)) = rx1.try_recv() {
+            emitted1.push(t);
+        }
+        assert!(!emitted1.contains(&TOK_CONTENT_TEXT));
     }
 }

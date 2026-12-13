@@ -1602,6 +1602,10 @@ pub struct Inkling2GpuEngine {
     pub flist_rt: Option<FlistRuntime>,
     /// Per-sequence drafter choice when both drafters are loaded (multi-sequence engines).
     draft_sel: Vec<DraftSel>,
+    /// Issue `#809`: Per-slot `<|content_thinking|>` (`200_008`) forbid flag for heterogeneous
+    /// continuous-batch serving (`enable_thinking=false` or closed `ReasoningBudgetGuard`).
+    /// `0%` overhead / `0-ULP` no-op when `false` or when greedy argmax != `TOK_CONTENT_THINKING`.
+    seq_forbid_thinking: Vec<bool>,
     pub spec_k: usize,
     pub spec_drafted_total: usize,
     pub spec_accepted_total: usize,
