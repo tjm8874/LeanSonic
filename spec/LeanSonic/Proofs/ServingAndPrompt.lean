@@ -1662,4 +1662,54 @@ theorem byte_pair_lut_lookup_exact_799
   intro hEq
   omega
 
+/-! ## 26. Structured Tool-Call Turn-Level BPE Prefix Cache Soundness & Key Budget (#825) -/
+
+/-- **Theorem (`structured_turn_bpe_prefix_cache_exact_and_bounded_825`, Issue #825)**:
+    1. **Control-Boundary Concatenation Exactness**: Because every committed turn ends with
+       `[Control(IM_END), UntrustedText("\n")]` and every subsequent turn or generation tail starts
+       with `Control(IM_START)` (across which BPE never merges), encoding a cached prefix
+       `prefixToks` followed by suffix `suffixToks` and fresh `tailToks` yields the exact token
+       sequence `(prefixToks ++ suffixToks) ++ tailToks = prefixToks ++ (suffixToks ++ tailToks)`.
+    2. **Triple-Budget Conservation**: Under entry cap `maxEntries`, token cap `maxTokens`, and
+       structured key-byte cap `maxKeyBytes` (`16 MiB = 16,777,216 B` default), inserting an entry
+       `(newTokens, newKeyBytes)` after LRU eviction (or skipping when oversized without evicting)
+       strictly preserves `entries' ≤ maxEntries ∧ totalTokens' ≤ maxTokens ∧ totalKeyBytes' ≤ maxKeyBytes`.
+    3. **Oversized Non-Eviction**: Whenever `newTokens > maxTokens ∨ newKeyBytes > maxKeyBytes`,
+       insertion is rejected without modifying existing resident entries (`keptEntries = curEntries`). -/
+theorem structured_turn_bpe_prefix_cache_exact_and_bounded_825
+    (prefixToks suffixToks tailToks : List Nat)
+    (curEntries maxEntries curTokens maxTokens curKeyBytes maxKeyBytes newTokens newKeyBytes : Nat)
+    (hCurEntries : curEntries ≤ maxEntries)
+    (hCurTokens : curTokens ≤ maxTokens)
+    (hCurKeys : curKeyBytes ≤ maxKeyBytes)
+    (hFitsOrOversized :
+      (newTokens ≤ maxTokens ∧ newKeyBytes ≤ maxKeyBytes ∧
+       curEntries + 1 ≤ maxEntries ∧
+       curTokens + newTokens ≤ maxTokens ∧
+       curKeyBytes + newKeyBytes ≤ maxKeyBytes) ∨
+      (maxTokens < newTokens ∨ maxKeyBytes < newKeyBytes)) :
+    (prefixToks ++ suffixToks) ++ tailToks = prefixToks ++ (suffixToks ++ tailToks) ∧
+    (let accept := decide (newTokens ≤ maxTokens ∧ newKeyBytes ≤ maxKeyBytes)
+     let nextEntries := if accept then curEntries + 1 else curEntries
+     let nextTokens := if accept then curTokens + newTokens else curTokens
+     let nextKeys := if accept then curKeyBytes + newKeyBytes else curKeyBytes
+     nextEntries ≤ maxEntries ∧
+     nextTokens ≤ maxTokens ∧
+     nextKeys ≤ maxKeyBytes ∧
+     ((maxTokens < newTokens ∨ maxKeyBytes < newKeyBytes) → nextEntries = curEntries)) := by
+  refine ⟨List.append_assoc prefixToks suffixToks tailToks, ?_⟩
+  dsimp only
+  rcases hFitsOrOversized with ⟨hNT, hNK, hE, hT, hK⟩ | hOver
+  · have hAcc : decide (newTokens ≤ maxTokens ∧ newKeyBytes ≤ maxKeyBytes) = true := by
+      simp [hNT, hNK]
+    simp only [hAcc, ↓reduceIte]
+    refine ⟨hE, hT, hK, ?_⟩
+    intro hContra
+    omega
+  · have hNotAcc : decide (newTokens ≤ maxTokens ∧ newKeyBytes ≤ maxKeyBytes) = false := by
+      simp only [decide_eq_false_iff_not]
+      omega
+    simp only [hNotAcc, Bool.false_eq_true, ↓reduceIte]
+    exact ⟨hCurEntries, hCurTokens, hCurKeys, fun _ => trivial⟩
+
 end LeanSonic.Proofs

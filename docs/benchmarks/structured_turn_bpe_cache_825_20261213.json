@@ -1,0 +1,40 @@
+{
+  "issue": 825,
+  "date": "2026-12-13",
+  "decision": "KEEP",
+  "hardware": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "model": "Qwen4-35B-A3B",
+  "abba_n": 5,
+  "extra_gpu_bytes": 0,
+  "max_key_bytes_budget": 16777216,
+  "lean_theorems_total": 3037,
+  "cpu_abba": [
+    {"name": "repro_64k_ascii_32x4", "reqs": 128, "enc_p50_a_us": 4024.7, "enc_p50_b_us": 50.6, "enc_p50_delta_pct": -98.74, "enc_wins": "5/5", "prep_p95_a_us": 4759.2, "prep_p95_b_us": 312.1, "prep_p95_delta_pct": -93.44, "prep_wins": "5/5", "hits_a": 0, "hits_b": 124, "key_mib_b": 5.38, "exact_parity": true},
+    {"name": "nonrep_64k_p1_32x4", "reqs": 128, "enc_p50_a_us": 978.3, "enc_p50_b_us": 60.3, "enc_p50_delta_pct": -93.84, "enc_wins": "5/5", "prep_p95_a_us": 1858.8, "prep_p95_b_us": 836.7, "prep_p95_delta_pct": -54.99, "prep_wins": "5/5", "hits_a": 0, "hits_b": 124, "key_mib_b": 5.17, "exact_parity": true},
+    {"name": "nonrep_64k_p2_32x4", "reqs": 128, "enc_p50_a_us": 1072.5, "enc_p50_b_us": 107.1, "enc_p50_delta_pct": -90.01, "enc_wins": "5/5", "prep_p95_a_us": 2194.9, "prep_p95_b_us": 1084.3, "prep_p95_delta_pct": -50.60, "prep_wins": "5/5", "hits_a": 0, "hits_b": 124, "key_mib_b": 5.06, "exact_parity": true},
+    {"name": "nonrep_64k_p8_32x4", "reqs": 128, "enc_p50_a_us": 1525.0, "enc_p50_b_us": 203.0, "enc_p50_delta_pct": -86.69, "enc_wins": "5/5", "prep_p95_a_us": 3894.8, "prep_p95_b_us": 2122.7, "prep_p95_delta_pct": -45.50, "prep_wins": "5/5", "hits_a": 0, "hits_b": 124, "key_mib_b": 5.37, "exact_parity": true},
+    {"name": "nonrep_16k_p1_32x4", "reqs": 128, "enc_p50_a_us": 309.6, "enc_p50_b_us": 36.5, "enc_p50_delta_pct": -88.22, "enc_wins": "5/5", "prep_p95_a_us": 713.0, "prep_p95_b_us": 362.0, "prep_p95_delta_pct": -49.23, "prep_wins": "5/5", "hits_a": 0, "hits_b": 124, "key_mib_b": 5.05, "exact_parity": true},
+    {"name": "ctrl_plain_64k_32x4", "reqs": 128, "enc_p50_a_us": 54.8, "enc_p50_b_us": 54.9, "enc_p50_delta_pct": 0.33, "enc_wins": "3/5", "prep_p95_a_us": 799.1, "prep_p95_b_us": 796.8, "prep_p95_delta_pct": -0.28, "prep_wins": "2/5", "hits_a": 124, "hits_b": 124, "key_mib_b": 5.09, "exact_parity": true},
+    {"name": "ctrl_all_miss_16k_100", "reqs": 100, "enc_p50_a_us": 246.4, "enc_p50_b_us": 252.0, "enc_p50_delta_pct": 2.30, "enc_wins": "0/5", "prep_p95_a_us": 423.9, "prep_p95_b_us": 431.9, "prep_p95_delta_pct": 1.89, "prep_wins": "2/5", "hits_a": 0, "hits_b": 0, "key_mib_b": 3.75, "exact_parity": true},
+    {"name": "ctrl_edit_1char_16k_100", "reqs": 100, "enc_p50_a_us": 247.0, "enc_p50_b_us": 253.1, "enc_p50_delta_pct": 2.46, "enc_wins": "0/5", "prep_p95_a_us": 426.4, "prep_p95_b_us": 430.4, "prep_p95_delta_pct": 0.94, "prep_wins": "0/5", "hits_a": 0, "hits_b": 0, "key_mib_b": 3.83, "exact_parity": true}
+  ],
+  "live_http_rtx_pro_5000_72gb": {
+    "seqs": 1,
+    "ctx": 81920,
+    "prompt_tokens_range": [64365, 69406],
+    "turns_per_arm": 100,
+    "warm_ttft_p50_a_ms": 2761.49,
+    "warm_ttft_p50_b_ms": 2757.81,
+    "warm_ttft_p50_delta_pct": -0.13,
+    "warm_ttft_p95_a_ms": 2857.81,
+    "warm_ttft_p95_b_ms": 2858.45,
+    "warm_ttft_p95_delta_pct": 0.02,
+    "decode_tps_a": 275.4,
+    "decode_tps_b": 275.3,
+    "decode_tps_delta_pct": -0.05,
+    "vram_a_gib": 22.70,
+    "vram_b_gib": 22.70,
+    "http_400_exact": true,
+    "zero_ulp_exact": true
+  }
+}

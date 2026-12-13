@@ -874,3 +874,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `engram_verify_window_parallel_bounds_800` / `engram_verify_fail_closed_barrier_800` in
   `spec/LeanSonic/Proofs/EngramPrefetch.lean` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## Structured Tool-Call Turn-Level BPE Prefix Cache (`#825`)
+
+- **Public-paper & clean-room references:** Informed conceptually by turn-boundary prefix caching
+  and incremental BPE encoding discussions (`SGLang#41149`, `vLLM#47583` / `#63361`,
+  `Niko1221/Strata#9566`, `jesdga95/basalt#2471`, and *Incremental BPE Tokenization*
+  `arXiv:2605.30813`). The unified structured `PrefixTokenCache` key (`effort`, `role`, `content`,
+  ordered `Vec<ChatToolCall>` with exact structural comparison and `16 MiB` capacity-tracked key
+  budget) in `crates/leansonic-core/src/qwen_bpe.rs` and
+  `structured_turn_bpe_prefix_cache_exact_and_bounded_825` in
+  `spec/LeanSonic/Proofs/ServingAndPrompt.lean` were authored completely from scratch for
+  LeanSonic; zero external code was copied.
