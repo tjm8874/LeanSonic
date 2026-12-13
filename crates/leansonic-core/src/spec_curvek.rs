@@ -702,6 +702,41 @@ impl SuffixDrafter {
         out
     }
 
+    /// Pure match-length-adaptive suffix burst width (`#841`, mirrors Lean 4
+    /// `SpecVerify.lean::adaptiveSuffixBurstK841`, bounded by Lean SSOT `SPEC_VERIFY_WINDOW - 1`).
+    #[inline]
+    pub const fn adaptive_burst_k(
+        match_len: usize,
+        min_match: usize,
+        max_burst_k: usize,
+        c_slots: usize,
+        max_c: usize,
+    ) -> usize {
+        let max_verify_drafts = crate::generated_spec::SPEC_VERIFY_WINDOW - 1;
+        if match_len < min_match || c_slots > max_c || max_burst_k == 0 {
+            return 0;
+        }
+        let raw = if match_len >= crate::generated_spec::SPEC_VERIFY_WINDOW {
+            max_verify_drafts
+        } else if match_len >= 12 {
+            12
+        } else if match_len >= 8 {
+            8
+        } else {
+            7
+        };
+        let cap = if max_burst_k < max_verify_drafts {
+            max_burst_k
+        } else {
+            max_verify_drafts
+        };
+        if raw < cap {
+            raw
+        } else {
+            cap
+        }
+    }
+
     /// Zero-allocation long-context N-gram suffix drafter (`[8, 6, 4]` full history + `[3, 2]` trailing `4096`).
     pub fn draft_long_context(history: &[u32], next_tok: u32, max_k: usize) -> Vec<u32> {
         let n = history.len() + 1;

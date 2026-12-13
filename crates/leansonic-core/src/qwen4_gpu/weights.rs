@@ -2327,6 +2327,8 @@ impl Qwen4GpuEngine {
             spec_windows: 0,
             mtp_tree_fires: 0,
             mtp_tree_rescues: 0,
+            suffix_copy_streak: 0,
+            suffix_copy_cooldown: 0,
             weaver_rb_free_hits: 0,
             weaver_rb_total: 0,
             bevy_enabled: true,

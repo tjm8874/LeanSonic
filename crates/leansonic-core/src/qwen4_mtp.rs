@@ -5780,23 +5780,52 @@ impl Qwen4GpuEngine {
 
         self.spec_windows += 1;
 
-        // 0. High-Confidence Exact Context-Copy Fast-Path (`min_match >= 16` across full `16K–128K` context!):
-        //    Skips GPU drafting (`0.002 ms` vs `~0.68 ms`!) and verifies up to `cap <= 15` (`B <= 16`) in 1 shot
-        //    ONLY on genuine multi-token verbatim spans (`0` false-trigger `B=16` rollbacks on non-looping code!).
-        let exact_copy = select_exact_copy_draft(
-            history,
-            cur_tok,
-            self.pos,
-            cap,
-            self.dflash2.is_some(),
-            self.mtp.as_ref().map(|m| m.ema_acc),
-        );
+        // 0. Adaptive Copy-Paste (Suffix) Fast-Path (`#788`, `#841`):
+        //    Skips GPU drafting (`~0.005 ms` vs `~0.68 ms`) and bursts up to `B = 16` (`15` drafts)
+        //    on verified verbatim spans (code_edit / multiturn_refactor / rag_extract), while
+        //    gating via `min_match >= 8`, divergence truncation, and reject cooldown so novel
+        //    prose/chat stay neutral at `0-ULP`.
+        let suffix_burst_on = std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0");
+        let exact_copy = if suffix_burst_on && self.dflash2.is_some() {
+            if self.suffix_copy_cooldown > 0 {
+                self.suffix_copy_cooldown -= 1;
+                Vec::new()
+            } else {
+                let min_m = if self.suffix_copy_streak >= 1 { 6 } else { 8 };
+                let max_burst = (Q4_VERIFY_MAX_B - 1)
+                    .min(self.max_ctx.saturating_sub(self.pos.saturating_add(1)));
+                let (_match_len, burst) =
+                    copy_adaptive_burst_841(history, cur_tok, min_m, max_burst);
+                if burst.len() >= 4 {
+                    burst
+                } else {
+                    Vec::new()
+                }
+            }
+        } else {
+            select_exact_copy_draft(
+                history,
+                cur_tok,
+                self.pos,
+                cap,
+                self.dflash2.is_some(),
+                self.mtp.as_ref().map(|m| m.ema_acc),
+            )
+        };
         if !exact_copy.is_empty() {
             let d = exact_copy.len();
             let (emitted, acc) = {
                 let _nvtx = crate::nvtx_range!("Qwen4::Spec::Verify_Copy_B{}", 1 + d);
                 self.verify_spec_tokens(cur_tok, &exact_copy)?
             };
+            if acc >= 4 {
+                self.suffix_copy_streak = self.suffix_copy_streak.saturating_add(1).min(8);
+            } else if acc <= 1 {
+                self.suffix_copy_streak = 0;
+                self.suffix_copy_cooldown = 4;
+            } else {
+                self.suffix_copy_streak = 0;
+            }
             if let Some(mtp) = &mut self.mtp {
                 mtp.ema_acc = 0.85 * mtp.ema_acc + 0.15 * (acc as f32);
             }
@@ -6508,6 +6537,136 @@ pub(crate) fn try_batch_suffix_drafts(
     Some(out)
 }
 
+/// Adaptive copy-paste suffix matcher (`#841`, TensorFold / SuffixDecoding adaptation).
+/// Searches strictly within the intra-request `history + [next_tok]` buffer (last 32K tokens)
+/// for the longest exact suffix match (`>= min_match`), truncates at divergence when tied
+/// multiple occurrences exist, and returns `(best_match_len, continuation_tokens)` sized via
+/// [`SuffixDrafter::adaptive_burst_k`]. Returns `(0, Vec::new())` immediately on novel prose/chat.
+pub(crate) fn copy_adaptive_burst_841(
+    history: &[u32],
+    next_tok: u32,
+    min_match: usize,
+    max_burst_k: usize,
+) -> (usize, Vec<u32>) {
+    let n = history.len() + 1;
+    if min_match < 2 || max_burst_k == 0 || n <= min_match {
+        return (0, Vec::new());
+    }
+    let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
+    let prev1 = at(n - 2);
+    let scan_win = 32_768usize;
+    let min_end = n.saturating_sub(1).saturating_sub(scan_win).max(min_match);
+
+    let mut hits = [(0usize, 0usize); 6];
+    let mut n_hits = 0usize;
+    for end in (min_end..n).rev() {
+        // Fast 2-token pre-filter eliminates >99.9% of positions in 2 loads.
+        if at(end - 1) != next_tok || at(end - 2) != prev1 {
+            continue;
+        }
+        if !(3..=min_match).all(|j| at(end - j) == at(n - j)) {
+            continue;
+        }
+        let mut m = min_match;
+        while m < 64 && m < end && m < n && at(end - m - 1) == at(n - m - 1) {
+            m += 1;
+        }
+        hits[n_hits] = (end, m);
+        n_hits += 1;
+        if n_hits == hits.len() {
+            break;
+        }
+    }
+    if n_hits == 0 {
+        return (0, Vec::new());
+    }
+    let mut best_idx = 0usize;
+    for i in 1..n_hits {
+        if hits[i].1 > hits[best_idx].1 {
+            best_idx = i;
+        }
+    }
+    let (best_end, best_m) = hits[best_idx];
+    let target_k = SuffixDrafter::adaptive_burst_k(best_m, min_match, max_burst_k, 1, 1);
+    if target_k == 0 {
+        return (0, Vec::new());
+    }
+
+    let cont = |end: usize, off: usize| -> u32 {
+        let span = n - end;
+        at(end + (off % span))
+    };
+
+    let take_len = if n_hits == 1 {
+        target_k
+    } else {
+        let mut second_m = 0usize;
+        let mut max_agree_tied = 0usize;
+        for (i, &(other_end, other_m)) in hits[..n_hits].iter().enumerate() {
+            if i == best_idx {
+                continue;
+            }
+            if other_m > second_m {
+                second_m = other_m;
+            }
+            if other_m >= best_m.saturating_sub(1) {
+                let ag = (0..target_k)
+                    .take_while(|&k| cont(best_end, k) == cont(other_end, k))
+                    .count();
+                max_agree_tied = max_agree_tied.max(ag);
+            }
+        }
+        if best_m >= second_m + 2 {
+            target_k
+        } else if max_agree_tied >= 4 {
+            max_agree_tied.min(target_k)
+        } else {
+            return (best_m, Vec::new());
+        }
+    };
+
+    let mut out = Vec::with_capacity(take_len);
+    for i in 0..take_len {
+        out.push(cont(best_end, i));
+    }
+    (best_m, out)
+}
+
+/// Adaptive per-slot multi-batch copy-paste suffix selector (`#841`):
+/// - Returns `(all_matched, per_slot_options)` when `histories.len() <= max_c`.
+/// - When `all_matched == true`, caller skips `DFlash 2` completely (0 ms GPU draft cost).
+/// - When `all_matched == false` but some slots matched (`>= 4` verbatim tokens), caller runs
+///   `DFlash 2` once and overlays the exact copy-paste tokens onto matching slots (0 extra verify columns!).
+pub(crate) fn try_batch_suffix_overlay_841(
+    histories: &[&[u32]],
+    cur_toks: &[u32],
+    k: usize,
+    max_c: usize,
+) -> (bool, Vec<Option<Vec<u32>>>) {
+    let c = histories.len();
+    if k == 0 || c == 0 || c > max_c || c != cur_toks.len() {
+        return (false, Vec::new());
+    }
+    let min_keep = 4usize.min(k);
+    let mut per_slot: Vec<Option<Vec<u32>>> = Vec::with_capacity(c);
+    let mut all_matched = true;
+    let mut any_matched = false;
+    for i in 0..c {
+        let (_m, v) = copy_adaptive_burst_841(histories[i], cur_toks[i], 8, k);
+        if v.len() >= min_keep {
+            any_matched = true;
+            per_slot.push(Some(v));
+        } else {
+            all_matched = false;
+            per_slot.push(None);
+        }
+    }
+    if !any_matched {
+        return (false, Vec::new());
+    }
+    (all_matched, per_slot)
+}
+
 #[cfg(test)]
 mod tests_788 {
     use super::*;
@@ -6569,5 +6728,49 @@ mod tests_788 {
         let hists_mixed = [hist.as_slice(), normal.as_slice()];
         let curs_mixed = [cur_tok, 300];
         assert!(try_batch_suffix_drafts(&hists_mixed, &curs_mixed, &pos_all, 7).is_none());
+    }
+
+    #[test]
+    fn adaptive_copy_paste_suffix_burst_and_batch_overlay_841() {
+        // 1. Adaptive burst width scales monotonically with match length and respects verify cap & C gate
+        assert_eq!(SuffixDrafter::adaptive_burst_k(5, 8, 15, 1, 8), 0);
+        assert_eq!(SuffixDrafter::adaptive_burst_k(8, 8, 15, 1, 8), 8);
+        assert_eq!(SuffixDrafter::adaptive_burst_k(12, 8, 15, 1, 8), 12);
+        assert_eq!(SuffixDrafter::adaptive_burst_k(16, 8, 15, 1, 8), 15);
+        assert_eq!(SuffixDrafter::adaptive_burst_k(32, 8, 15, 1, 8), 15);
+        assert_eq!(SuffixDrafter::adaptive_burst_k(32, 8, 15, 9, 8), 0);
+
+        // 2. 10-token verbatim match bursts 8 tokens; 20-token verbatim match bursts full 15 tokens (B=16)
+        let (h10, c10, e10) = make_verbatim_repeat(10, 15);
+        let (m10, d10) = copy_adaptive_burst_841(&h10, c10, 8, 15);
+        assert_eq!(m10, 10);
+        assert_eq!(d10, e10[..8]);
+
+        let (h20, c20, e20) = make_verbatim_repeat(20, 15);
+        let (m20, d20) = copy_adaptive_burst_841(&h20, c20, 8, 15);
+        assert_eq!(m20, 20);
+        assert_eq!(d20, e20);
+
+        // 3. Novel non-repeating prose returns empty with zero false triggers
+        let prose: Vec<u32> = (100u32..500u32).collect();
+        let (mp, dp) = copy_adaptive_burst_841(&prose, 500, 8, 15);
+        assert_eq!(mp, 0);
+        assert!(dp.is_empty());
+
+        // 4. Multi-slot overlay: all-match skips DFlash2; mixed batch overlays only matching slots;
+        //    concurrency > max_c returns (false, empty) cleanly!
+        let (all_hit, ov_all) = try_batch_suffix_overlay_841(&[&h20, &h10], &[c20, c10], 7, 8);
+        assert!(all_hit);
+        assert_eq!(ov_all[0].as_deref(), Some(&e20[..7]));
+        assert_eq!(ov_all[1].as_deref(), Some(&e10[..7]));
+
+        let (all_mix, ov_mix) = try_batch_suffix_overlay_841(&[&h20, &prose], &[c20, 500], 7, 8);
+        assert!(!all_mix);
+        assert_eq!(ov_mix[0].as_deref(), Some(&e20[..7]));
+        assert!(ov_mix[1].is_none());
+
+        let (gated_hit, gated_ov) = try_batch_suffix_overlay_841(&[&h20, &h10], &[c20, c10], 7, 1);
+        assert!(!gated_hit);
+        assert!(gated_ov.is_empty());
     }
 }

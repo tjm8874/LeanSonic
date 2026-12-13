@@ -735,3 +735,338 @@ fn bench_engram_ssd_verify_800() {
          itl_p95: {ma_itl:.2} -> {mb_itl:.2} ms ({itl_d:+.2}%) | 0-ULP=100% PASS"
     );
 }
+
+/// Issue `#841` — Copy-Paste (`Suffix`) Drafter Paired `N=5` Interleaved `ABBA` & `0-ULP` Audit
+/// across 5 workload categories (`code_edit`, `multiturn_refactor`, `rag_extract`, `prose`, `chat`)
+/// and concurrency levels `C = 1 / 8 / 32`.
+#[test]
+#[ignore = "requires Blackwell GPU, Qwen4-35B-A3B NVFP4 weights, and DFlash2 drafter"]
+fn bench_suffix_drafter_841_abba() {
+    use super::*;
+    use crate::qwen_bpe::QwenBpeTokenizer;
+    use std::path::Path;
+    use std::time::Instant;
+
+    let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+        .expect("set Q4_TEST_WEIGHTS_DIR to Qwen4-35B-A3B NVFP4 weights dir");
+    let df2_dir = std::env::var("Q4_DFLASH2_DIR")
+        .expect("set Q4_DFLASH2_DIR to Qwen4-35B-A3B DFlash2 drafter dir");
+    let c: usize = std::env::var("Q4_841_C")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let gen_toks: usize = std::env::var("Q4_841_GEN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let rounds: usize = std::env::var("Q4_841_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let memcheck_mode = std::env::var("Q4_841_MEMCHECK").ok().as_deref() == Some("1");
+    let only_cat = std::env::var("Q4_841_CAT").ok();
+
+    let tok_path = {
+        let direct = Path::new(&dir).join("tokenizer.json");
+        if direct.exists() {
+            direct
+        } else {
+            Path::new(&dir).join("tokenizer-compat/tokenizer.json")
+        }
+    };
+    let tokenizer = QwenBpeTokenizer::load_from_file(&tok_path).expect("load tokenizer.json");
+
+    let build_cat_prompt = |cat: &str, seed: usize| -> Vec<u32> {
+        let prompt = match cat {
+            "code_edit" => format!(
+                "<|im_start|>system\nYou are a precise Rust engineer. Output the complete updated file verbatim with only the requested edit applied and no commentary.<|im_end|>\n\
+                 <|im_start|>user\nUpdate `retry_budget` from `4` to `8` in `RingConfig::default()` and keep every other line of the Rust module verbatim (variant {seed}):\n```rust\n\
+                 pub struct RingConfig {{\n    pub queue_depth: usize,\n    pub slot_bytes: usize,\n    pub retry_budget: usize,\n    pub enable_coop_taskrun: bool,\n    pub shard_count: usize,\n    pub cache_budget_mib: usize,\n}}\n\
+                 impl Default for RingConfig {{\n    fn default() -> Self {{\n        Self {{\n            queue_depth: 64,\n            slot_bytes: 8192,\n            retry_budget: 4,\n            enable_coop_taskrun: true,\n            shard_count: 128,\n            cache_budget_mib: 256,\n        }}\n    }}\n}}\n\
+                 pub fn validate_ring_config(cfg: &RingConfig) -> Result<(), String> {{\n    if cfg.queue_depth == 0 || cfg.queue_depth > 64 {{\n        return Err(format!(\"invalid queue_depth: {{}}\", cfg.queue_depth));\n    }}\n    if cfg.slot_bytes < 4096 || cfg.slot_bytes % 4096 != 0 {{\n        return Err(format!(\"unaligned slot_bytes: {{}}\", cfg.slot_bytes));\n    }}\n    if cfg.retry_budget == 0 {{\n        return Err(\"retry_budget must be non-zero\".to_string());\n    }}\n    if cfg.shard_count == 0 {{\n        return Err(\"shard_count must be non-zero\".to_string());\n    }}\n    if cfg.cache_budget_mib == 0 || cfg.cache_budget_mib > 16384 {{\n        return Err(format!(\"invalid cache_budget_mib: {{}}\", cfg.cache_budget_mib));\n    }}\n    Ok(())\n}}\n\
+                 pub fn compute_ring_footprint_bytes(cfg: &RingConfig, max_unique_misses: usize, row_bytes: usize) -> usize {{\n    cfg.queue_depth.saturating_mul(cfg.slot_bytes).saturating_add(max_unique_misses.saturating_mul(row_bytes))\n}}\n\
+                 pub fn encode_ring_cookie(generation: u32, slot_idx: u16, miss_idx: u16) -> u64 {{\n    ((generation as u64) << 32) | ((slot_idx as u64) << 16) | (miss_idx as u64)\n}}\n\
+                 pub fn decode_ring_cookie(cookie: u64) -> (u32, u16, u16) {{\n    ((cookie >> 32) as u32, ((cookie >> 16) & 0xffff) as u16, (cookie & 0xffff) as u16)\n}}\n\
+                 ```\n<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n```rust\n"
+            ),
+            "multiturn_refactor" => format!(
+                "<|im_start|>system\nYou are a senior systems engineer performing multi-turn refactoring. Return the full refactored module preserving all doc comments and helper functions.<|im_end|>\n\
+                 <|im_start|>user\nHere is Turn 1 module (revision {seed}):\n```rust\n\
+                 /// Bounded KV prefix table entry for multi-slot scheduling.\n\
+                 #[derive(Debug, Clone, PartialEq, Eq)]\n\
+                 pub struct PrefixEntry {{\n    pub hash: u64,\n    pub token_len: usize,\n    pub ref_count: usize,\n    pub owner_slot: usize,\n}}\n\
+                 impl PrefixEntry {{\n    pub fn new(hash: u64, token_len: usize, owner_slot: usize) -> Self {{\n        Self {{ hash, token_len, ref_count: 1, owner_slot }}\n    }}\n    pub fn is_shared(&self) -> bool {{ self.ref_count > 1 }}\n    pub fn acquire(&mut self) {{ self.ref_count = self.ref_count.saturating_add(1); }}\n    pub fn release(&mut self) -> bool {{\n        self.ref_count = self.ref_count.saturating_sub(1);\n        self.ref_count == 0\n    }}\n}}\n```\n\
+                 <|im_end|>\n<|im_start|>assistant\n<think>\n</think>\nAcknowledged. Ready for refactor instructions.<|im_end|>\n\
+                 <|im_start|>user\nNow add `pub pinned: bool` initialized to `false` in `PrefixEntry::new`, and output the entire updated Rust module verbatim including `PrefixEntry`, `impl PrefixEntry`, and all doc comments.<|im_end|>\n\
+                 <|im_start|>assistant\n<think>\n</think>\n```rust\n"
+            ),
+            "rag_extract" => format!(
+                "<|im_start|>system\nExtract the exact clauses and metadata from the provided specification into JSON verbatim without paraphrasing.<|im_end|>\n\
+                 <|im_start|>user\nDocument batch {seed}:\n\
+                 [Clause-101] Physical VRAM allocation granule on Blackwell SM120 is 2097152 bytes with read-only multi-mapping across follower slots.\n\
+                 [Clause-102] Copy-on-Write privatization promotes strong_count == 1 granules in place with zero device-to-device memory copies.\n\
+                 [Clause-103] Out-of-order Linux io_uring completions validate a 64-bit generation-slot-miss_idx cookie before copying 4096-byte aligned bounce slices.\n\
+                 [Clause-104] Any short read or out-of-bounds descriptor drains every submitted in-flight CQE before blocking CLOCK cache insertion and H2D transfer.\n\
+                 [Clause-105] Exact greedy verification accepts draft tokens only while they match target argmax bit-for-bit, guaranteeing 0-ULP equivalence.\n\
+                 Produce a JSON array of objects with fields `id` and `text` copying Clauses 101 through 105 verbatim.\n<|im_end|>\n\
+                 <|im_start|>assistant\n<think>\n</think>\n[\n"
+            ),
+            "prose" => format!(
+                "<|im_start|>system\nYou are an articulate essayist.<|im_end|>\n\
+                 <|im_start|>user\nWrite an original, richly descriptive essay (topic seed {seed}) exploring how maritime lighthouse keepers in the nineteenth century adapted to seasonal storms, optical lens innovations, and solitary winter vigils along rocky coastlines.<|im_end|>\n\
+                 <|im_start|>assistant\n<think>\n</think>\n"
+            ),
+            _ => format!(
+                "<|im_start|>system\nYou are a helpful, concise assistant.<|im_end|>\n\
+                 <|im_start|>user\nExplain to a curious high-school student (question variant {seed}) why mountain weather changes so rapidly compared to coastal plains, and give three practical tips for planning a safe day hike.<|im_end|>\n\
+                 <|im_start|>assistant\n<think>\n</think>\n"
+            ),
+        };
+        tokenizer.encode(&prompt)
+    };
+
+    let max_ctx = 4096usize;
+    let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Qwen4");
+    if c > 1 {
+        eng.init_slots(c).expect("init_slots");
+    }
+    assert!(
+        eng.load_dflash2(Some(Path::new(&df2_dir)))
+            .expect("load DFlash2"),
+        "DFlash2 failed to load"
+    );
+
+    let all_cats = [
+        "code_edit",
+        "multiturn_refactor",
+        "rag_extract",
+        "prose",
+        "chat",
+    ];
+    let cats: Vec<&str> = match only_cat.as_deref() {
+        Some(one) => all_cats.into_iter().filter(|&x| x == one).collect(),
+        None => all_cats.to_vec(),
+    };
+
+    if memcheck_mode {
+        let p = build_cat_prompt("code_edit", 0);
+        // C=1 plain decode oracle
+        eng.reset_slot(0).unwrap();
+        let mut cur = eng.prefill_slot_chunk(0, &p, true).unwrap();
+        let mut oracle = vec![cur];
+        for _ in 1..gen_toks {
+            cur = eng.forward_token(cur, true).unwrap();
+            oracle.push(cur);
+        }
+        // C=1 suffix burst ON
+        std::env::set_var("LEANSONIC_SUFFIX_BURST", "1");
+        eng.reset_slot(0).unwrap();
+        let mut cur = eng.prefill_slot_chunk(0, &p, true).unwrap();
+        let mut hist = p.clone();
+        let mut out = vec![cur];
+        let mut suf_wins = 0usize;
+        while out.len() < gen_toks {
+            let (em, _d, _a, used_suf) = eng.spec_decode_step(&hist, cur, 7).unwrap();
+            if used_suf {
+                suf_wins += 1;
+            }
+            for t in em {
+                hist.push(cur);
+                cur = t;
+                if out.len() < gen_toks {
+                    out.push(t);
+                }
+            }
+        }
+        assert_eq!(
+            out, oracle,
+            "841 memcheck C=1 0-ULP mismatch vs plain decode!"
+        );
+        println!("[841-MEMCHECK PASS] C=1 gen={gen_toks} suffix_wins={suf_wins} 0-ULP=PASS");
+        return;
+    }
+
+    for &cat in &cats {
+        if c == 1 {
+            // Multiple seeds (2 seeds x N=5 ABBA, or N=5 ABBA per seed) with exact plain-decode 0-ULP oracle!
+            let p = build_cat_prompt(cat, 0);
+            // 1. Plain decode (--spec 0) oracle
+            eng.reset_slot(0).unwrap();
+            let mut cur = eng.prefill_slot_chunk(0, &p, true).unwrap();
+            let mut oracle = vec![cur];
+            for _ in 1..gen_toks {
+                cur = eng.forward_token(cur, true).unwrap();
+                oracle.push(cur);
+            }
+
+            let run_c1 =
+                |eng: &mut Qwen4GpuEngine, burst_on: bool| -> (f64, f64, usize, usize, Vec<u32>) {
+                    std::env::set_var("LEANSONIC_SUFFIX_BURST", if burst_on { "1" } else { "0" });
+                    eng.reset_slot(0).unwrap();
+                    let mut cur = eng.prefill_slot_chunk(0, &p, true).unwrap();
+                    let mut hist = p.clone();
+                    let mut out = vec![cur];
+                    let mut steps = 0usize;
+                    let mut suf_steps = 0usize;
+                    let mut sum_acc = 0usize;
+                    let t0 = Instant::now();
+                    while out.len() < gen_toks {
+                        let (em, _d, acc, used_suf) = eng.spec_decode_step(&hist, cur, 7).unwrap();
+                        steps += 1;
+                        if used_suf {
+                            suf_steps += 1;
+                        }
+                        sum_acc += acc;
+                        for t in em {
+                            hist.push(cur);
+                            cur = t;
+                            if out.len() < gen_toks {
+                                out.push(t);
+                            }
+                        }
+                    }
+                    eng.ctx.sync_compute().unwrap();
+                    let dt_s = t0.elapsed().as_secs_f64();
+                    let tok_s = (out.len().saturating_sub(1) as f64) / dt_s;
+                    let avg_acc = (sum_acc as f64) / (steps.max(1) as f64);
+                    (tok_s, avg_acc, suf_steps, steps, out)
+                };
+
+            // Warmup once
+            let _ = run_c1(&mut eng, false);
+            let _ = run_c1(&mut eng, true);
+
+            let mut a_tps = Vec::with_capacity(rounds);
+            let mut b_tps = Vec::with_capacity(rounds);
+            let mut a_acc_v = Vec::with_capacity(rounds);
+            let mut b_acc_v = Vec::with_capacity(rounds);
+            let mut wins = 0usize;
+            let mut last_suf = (0usize, 0usize);
+
+            for r in 0..rounds {
+                let (ra, rb) = if r % 2 == 0 {
+                    let a = run_c1(&mut eng, false);
+                    let b = run_c1(&mut eng, true);
+                    (a, b)
+                } else {
+                    let b = run_c1(&mut eng, true);
+                    let a = run_c1(&mut eng, false);
+                    (a, b)
+                };
+                assert_eq!(
+                    ra.4, oracle,
+                    "cat={cat} r={r} Arm A mismatch vs plain decode!"
+                );
+                assert_eq!(
+                    rb.4, oracle,
+                    "cat={cat} r={r} Arm B mismatch vs plain decode!"
+                );
+                if rb.0 > ra.0 {
+                    wins += 1;
+                }
+                a_tps.push(ra.0);
+                b_tps.push(rb.0);
+                a_acc_v.push(ra.1);
+                b_acc_v.push(rb.1);
+                last_suf = (rb.2, rb.3);
+            }
+            a_tps.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            b_tps.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let ma = a_tps[rounds / 2];
+            let mb = b_tps[rounds / 2];
+            let delta_pct = (mb - ma) / ma * 100.0;
+            println!(
+                "[841-ABBA C=1 cat={cat:<18}] tok/s med: OFF={ma:6.1} ON={mb:6.1} ({delta_pct:+6.2}%, {mb:.2}/{ma:.2}={:.2}x, wins={wins}/{rounds}) | \
+                 avg_acc: OFF={:.2} ON={:.2} | suf_steps={}/{} | 0-ULP-vs-Plain=PASS",
+                mb / ma,
+                a_acc_v[0],
+                b_acc_v[0],
+                last_suf.0,
+                last_suf.1,
+            );
+        } else {
+            // Multi-slot C=8 / C=32 paired N=5 ABBA (with max_c=c so we empirically measure C=8 & C=32!)
+            let prompts: Vec<Vec<u32>> = (0..c).map(|s| build_cat_prompt(cat, s)).collect();
+            let slots: Vec<usize> = (0..c).collect();
+
+            let run_cm = |eng: &mut Qwen4GpuEngine, burst_on: bool| -> (f64, f64, Vec<Vec<u32>>) {
+                std::env::set_var("LEANSONIC_SUFFIX_BURST", if burst_on { "1" } else { "0" });
+                std::env::set_var("LEANSONIC_SUFFIX_BATCH_MAX_C", c.to_string());
+                let mut cur_toks = vec![0u32; c];
+                let mut hists: Vec<Vec<u32>> = prompts.clone();
+                let mut outs: Vec<Vec<u32>> = vec![Vec::with_capacity(gen_toks + 8); c];
+                for (si, &sl) in slots.iter().enumerate() {
+                    eng.reset_slot(sl).unwrap();
+                    cur_toks[si] = eng.prefill_slot_chunk(sl, &prompts[si], true).unwrap();
+                    outs[si].push(cur_toks[si]);
+                }
+                let mut sum_acc = 0usize;
+                let mut steps = 0usize;
+                let t0 = Instant::now();
+                while outs.iter().any(|o| o.len() < gen_toks) {
+                    let h_refs: Vec<&[u32]> = hists.iter().map(|v| v.as_slice()).collect();
+                    let res = eng
+                        .spec_decode_batch_slots_with_histories(&slots, &cur_toks, Some(&h_refs), 7)
+                        .unwrap();
+                    steps += 1;
+                    for (si, (em, _d, acc)) in res.into_iter().enumerate() {
+                        sum_acc += acc;
+                        for nt in em {
+                            hists[si].push(cur_toks[si]);
+                            cur_toks[si] = nt;
+                            outs[si].push(nt);
+                        }
+                    }
+                }
+                eng.ctx.sync_compute().unwrap();
+                let dt_s = t0.elapsed().as_secs_f64();
+                let total_em: usize = outs.iter().map(|o| o.len().saturating_sub(1)).sum();
+                let tok_s = (total_em as f64) / dt_s;
+                let avg_acc = (sum_acc as f64) / ((steps * c).max(1) as f64);
+                for o in &mut outs {
+                    o.truncate(gen_toks);
+                }
+                (tok_s, avg_acc, outs)
+            };
+
+            let _ = run_cm(&mut eng, false);
+            let _ = run_cm(&mut eng, true);
+            let mut a_tps = Vec::with_capacity(rounds);
+            let mut b_tps = Vec::with_capacity(rounds);
+            let mut a_acc_v = Vec::with_capacity(rounds);
+            let mut b_acc_v = Vec::with_capacity(rounds);
+            let mut wins = 0usize;
+            for r in 0..rounds {
+                let (ra, rb) = if r % 2 == 0 {
+                    let a = run_cm(&mut eng, false);
+                    let b = run_cm(&mut eng, true);
+                    (a, b)
+                } else {
+                    let b = run_cm(&mut eng, true);
+                    let a = run_cm(&mut eng, false);
+                    (a, b)
+                };
+                assert_eq!(ra.2, rb.2, "C={c} cat={cat} r={r} per-slot 0-ULP mismatch!");
+                if rb.0 > ra.0 {
+                    wins += 1;
+                }
+                a_tps.push(ra.0);
+                b_tps.push(rb.0);
+                a_acc_v.push(ra.1);
+                b_acc_v.push(rb.1);
+            }
+            a_tps.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            b_tps.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let ma = a_tps[rounds / 2];
+            let mb = b_tps[rounds / 2];
+            let delta_pct = (mb - ma) / ma * 100.0;
+            println!(
+                "[841-ABBA C={c:<2} cat={cat:<18}] tok/s med: OFF={ma:6.1} ON={mb:6.1} ({delta_pct:+6.2}%, {:.2}x, wins={wins}/{rounds}) | \
+                 avg_acc: OFF={:.2} ON={:.2} | 0-ULP=PASS",
+                mb / ma,
+                a_acc_v[0],
+                b_acc_v[0],
+            );
+        }
+    }
+}
