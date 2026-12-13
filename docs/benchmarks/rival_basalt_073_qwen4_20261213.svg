@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="960" viewBox="0 0 1600 960">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1324"/>
+    </linearGradient>
+    <linearGradient id="lsBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="lsOptBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="lsPurp" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="bsBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="bsPc6" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#b45309"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SF Mono", "Menlo", "Monaco", monospace; }
+      .title { font-size: 25px; font-weight: 800; fill: #f8fafc; }
+      .sub { font-size: 13px; fill: #94a3b8; }
+      .badge { font-size: 12px; font-weight: 800; fill: #0b1020; }
+      .secTitle { font-size: 16.5px; font-weight: 800; fill: #38bdf8; }
+      .rowLabel { font-size: 13px; font-weight: 700; fill: #e2e8f0; }
+      .valWin { font-size: 12px; font-weight: 800; fill: #6ee7b7; }
+      .valLs { font-size: 12px; font-weight: 700; fill: #e2e8f0; }
+      .valBs { font-size: 12px; font-weight: 700; fill: #fed7aa; }
+      .small { font-size: 12px; fill: #cbd5e1; }
+      .tiny { font-size: 11px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="960" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <rect x="28" y="20" width="1544" height="86" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.5"/>
+  <rect x="44" y="32" width="248" height="24" rx="12" fill="url(#lsOptBar)"/>
+  <text x="168" y="48" text-anchor="middle" class="sans badge">RIVAL SHOWDOWN • v2.25.0</text>
+  <text x="308" y="51" class="sans title">LeanSonic v2.25.0 vs Basalt v0.7.3 — RTX PRO 5000 72GB &amp; RTX 5070 Ti 16GB</text>
+  <text x="46" y="86" class="sans sub">Measured 2026-12-13 UTC • Model: Qwen4-35B-A3B NVFP4 (+ DFlash 2) • LeanSonic: 100% 0-ULP / 3,057 Lean 4 Theorems (0 sorry) / memcheck 0 errors • Basalt: v0.7.3 (fc721dec25)</text>
+
+  <!-- Legend -->
+  <rect x="34" y="118" width="16" height="12" rx="3" fill="url(#lsBar)"/>
+  <text x="56" y="128" class="sans small" font-weight="700">LeanSonic v2.25.0 (Default 0-ULP)</text>
+  <rect x="295" y="118" width="16" height="12" rx="3" fill="url(#lsOptBar)"/>
+  <text x="317" y="128" class="sans small" font-weight="700" fill="#6ee7b7">LeanSonic Opt (--prefill-dense-nvfp4 auto)</text>
+  <rect x="615" y="118" width="16" height="12" rx="3" fill="url(#lsPurp)"/>
+  <text x="637" y="128" class="sans small" font-weight="700" fill="#d8b4fe">LeanSonic FLIST 3.0 bpw (16GB Zero-Spill)</text>
+  <rect x="945" y="118" width="16" height="12" rx="3" fill="url(#bsBar)"/>
+  <text x="967" y="128" class="sans small" font-weight="700" fill="#fed7aa">Basalt v0.7.3 (C=1 / pc=0)</text>
+  <rect x="1175" y="118" width="16" height="12" rx="3" fill="url(#bsPc6)"/>
+  <text x="1197" y="128" class="sans small" font-weight="700" fill="#fde68a">Basalt v0.7.3 (pc=6 prefix cache)</text>
+
+  <!-- CARD 1: PRO 5000 Cold Prefill -->
+  <rect x="28" y="142" width="762" height="360" rx="14" fill="#131e36" stroke="#253553" stroke-width="1.4"/>
+  <text x="48" y="172" class="sans secTitle">1. RTX PRO 5000 72GB — Cold Prefill (tok/s, higher is better, N=5 median)</text>
+
+  <text x="48" y="202" class="sans rowLabel">16K NVFP4 KV (16,676 tok) — Default 0-ULP &amp; auto BOTH WIN ★</text>
+  <rect x="48" y="210" width="420" height="14" rx="4" fill="url(#lsBar)"/>
+  <text x="476" y="221" class="sans valWin">27,565 (Default 0-ULP, +3.6% ★)</text>
+  <rect x="48" y="228" width="456" height="14" rx="4" fill="url(#lsOptBar)"/>
+  <text x="512" y="239" class="sans valWin">29,889 (cold 30,102, +12.4% ★)</text>
+  <rect x="48" y="246" width="406" height="14" rx="4" fill="url(#bsBar)"/>
+  <text x="462" y="257" class="sans valBs">26,596 (Basalt v0.7.3)</text>
+
+  <text x="48" y="286" class="sans rowLabel">64K NVFP4 KV (65,828 tok) — Default 0-ULP REVERSAL WIN ★</text>
+  <rect x="48" y="294" width="399" height="14" rx="4" fill="url(#lsBar)"/>
+  <text x="455" y="305" class="sans valWin">26,183 (cold 26,416, Default +3.1% ★)</text>
+  <rect x="48" y="312" width="429" height="14" rx="4" fill="url(#lsOptBar)"/>
+  <text x="485" y="323" class="sans valWin">28,124 (cold 28,344, +10.8% ★)</text>
+  <rect x="48" y="330" width="387" height="14" rx="4" fill="url(#bsBar)"/>
+  <text x="443" y="341" class="sans valBs">25,388 (Basalt v0.7.3)</text>
+
+  <text x="48" y="370" class="sans rowLabel">16K INT8 KV (16,676 tok) — auto +7.1% WIN ★</text>
+  <rect x="48" y="378" width="444" height="14" rx="4" fill="url(#lsOptBar)"/>
+  <text x="500" y="389" class="sans valWin">29,089 (cold 29,292, +7.1% ★ / def 26,777)</text>
+  <rect x="48" y="396" width="414" height="14" rx="4" fill="url(#bsBar)"/>
+  <text x="470" y="407" class="sans valBs">27,160 (Basalt v0.7.3)</text>
+
+  <text x="48" y="436" class="sans rowLabel">64K INT8 KV (65,828 tok) — LeanSonic +12.0% WIN ★</text>
+  <rect x="48" y="444" width="422" height="14" rx="4" fill="url(#lsOptBar)"/>
+  <text x="478" y="455" class="sans valWin">27,683 (cold 27,884, +12.0% ★)</text>
+  <rect x="48" y="462" width="377" height="14" rx="4" fill="url(#bsBar)"/>
+  <text x="433" y="473" class="sans valBs">24,728 (Basalt v0.7.3)</text>
+
+  <!-- CARD 2: PRO 5000 C=1 Decode -->
+  <rect x="810" y="142" width="762" height="360" rx="14" fill="#131e36" stroke="#253553" stroke-width="1.4"/>
+  <text x="830" y="172" class="sans secTitle">2. RTX PRO 5000 72GB — C=1 Solo &amp; DFlash 2 Decode (tok/s, 0-ULP)</text>
+
+  <text x="830" y="202" class="sans rowLabel">Solo INT8 KV (conv / struct / prose) — #765 Overlap +15.4% WIN ★</text>
+  <rect x="830" y="210" width="160" height="15" rx="4" fill="url(#lsBar)"/>
+  <text x="998" y="222" class="sans valWin">297.7 / 297.0 / 298.8 (+14.5%..+15.4% ★)</text>
+  <rect x="830" y="229" width="139" height="15" rx="4" fill="url(#bsBar)"/>
+  <text x="977" y="241" class="sans valBs">260 / 259 / 259 (Basalt v0.7.3)</text>
+
+  <text x="830" y="268" class="sans rowLabel">Solo NVFP4 KV (conv / struct / prose) — +13.8% WIN ★</text>
+  <rect x="830" y="276" width="160" height="15" rx="4" fill="url(#lsBar)"/>
+  <text x="998" y="288" class="sans valWin">297.6 / 297.0 / 298.1 (+13.2%..+13.8% ★)</text>
+  <rect x="830" y="295" width="141" height="15" rx="4" fill="url(#bsBar)"/>
+  <text x="979" y="307" class="sans valBs">263 / 261 / 262 (Basalt v0.7.3)</text>
+
+  <text x="830" y="334" class="sans rowLabel">DFlash 2 struct (NVFP4 / INT8 KV) — BOTH KV WIN ★</text>
+  <rect x="830" y="342" width="356" height="15" rx="4" fill="url(#lsOptBar)"/>
+  <text x="1194" y="354" class="sans valWin">1,067.8 NVFP4 (+6.4% ★) / 1,038.4 INT8 (+4.0% ★)</text>
+  <rect x="830" y="361" width="335" height="15" rx="4" fill="url(#bsBar)"/>
+  <text x="1173" y="373" class="sans valBs">1,003.7 NVFP4 / 998.5 INT8 (Basalt v0.7.3)</text>
+
+  <text x="830" y="400" class="sans rowLabel">DFlash 2 prose (NVFP4 / INT8 KV) — NVFP4 REVERSAL WIN ★</text>
+  <rect x="830" y="408" width="162" height="14" rx="4" fill="url(#lsOptBar)"/>
+  <text x="1000" y="419" class="sans valWin">372.7 NVFP4 (+2.8% REVERSAL ★) / 358.8 INT8</text>
+  <rect x="830" y="426" width="158" height="14" rx="4" fill="url(#bsBar)"/>
+  <text x="996" y="437" class="sans valBs">362.7 NVFP4 / 372.9 INT8 (Basalt v0.7.3)</text>
+
+  <text x="830" y="460" class="sans rowLabel">DFlash 2 conv (NVFP4 / INT8 KV) — +23% Surge vs v2.23</text>
+  <rect x="830" y="468" width="181" height="14" rx="4" fill="url(#lsBar)"/>
+  <text x="1019" y="479" class="sans valLs">417.4 NVFP4 / 357.8 INT8  vs  <tspan fill="#fed7aa" font-weight="800">Basalt 473.7 / 490.2</tspan></text>
+
+  <!-- CARD 3: PRO 5000 C=16/C=32 Batched DFlash 2 -->
+  <rect x="28" y="518" width="762" height="390" rx="14" fill="#131e36" stroke="#253553" stroke-width="1.4"/>
+  <text x="48" y="548" class="sans secTitle">3. RTX PRO 5000 72GB — High-Concurrency Batched DFlash 2 (C=16 / C=32)</text>
+
+  <text x="48" y="578" class="sans rowLabel">C = 16 (NVFP4 KV) — LeanSonic pc=0 Beats Basalt pc=0 by +69.4% ★</text>
+  <rect x="48" y="586" width="356" height="15" rx="4" fill="url(#lsOptBar)"/>
+  <text x="412" y="598" class="sans valWin">4,643.6 (LS pc=0, 96.5% acc, 0-ULP ★)</text>
+  <rect x="48" y="605" width="210" height="15" rx="4" fill="url(#bsBar)"/>
+  <text x="266" y="617" class="sans valBs">2,741.8 (Basalt pc=0)</text>
+  <rect x="48" y="624" width="419" height="15" rx="4" fill="url(#bsPc6)"/>
+  <text x="475" y="636" class="sans valBs" fill="#fde68a">5,455.2 (Basalt pc=6 prefix cache)</text>
+
+  <text x="48" y="666" class="sans rowLabel">C = 32 (INT8 KV) — LeanSonic pc=0 Beats Basalt pc=0 by +61.2% ★</text>
+  <rect x="48" y="674" width="443" height="15" rx="4" fill="url(#lsBar)"/>
+  <text x="499" y="686" class="sans valWin">5,764.0 (LS pc=0, 93.2% acc, 0-ULP ★)</text>
+  <rect x="48" y="693" width="275" height="15" rx="4" fill="url(#bsBar)"/>
+  <text x="331" y="705" class="sans valBs">3,576.7 (Basalt pc=0)</text>
+  <rect x="48" y="712" width="500" height="15" rx="4" fill="url(#bsPc6)"/>
+  <text x="556" y="724" class="sans valBs" fill="#fde68a">6,511.0 (Basalt pc=6)</text>
+
+  <text x="48" y="754" class="sans rowLabel">C = 32 (NVFP4 KV) — LeanSonic pc=0 +73.2% Record (5,834 tok/s) ★</text>
+  <rect x="48" y="762" width="448" height="15" rx="4" fill="url(#lsOptBar)"/>
+  <text x="504" y="774" class="sans valWin">5,833.5 (LS pc=0, 96.5% acc, 0-ULP ★)</text>
+  <rect x="48" y="781" width="259" height="15" rx="4" fill="url(#bsBar)"/>
+  <text x="315" y="793" class="sans valBs">3,367.8 (Basalt pc=0)</text>
+  <rect x="48" y="800" width="484" height="15" rx="4" fill="url(#bsPc6)"/>
+  <text x="540" y="812" class="sans valBs" fill="#fde68a">6,307.9 (Basalt pc=6)</text>
+
+  <!-- Highlight box inside Card 3 -->
+  <rect x="48" y="832" width="722" height="60" rx="10" fill="#0f172a" stroke="#10b981" stroke-width="1"/>
+  <text x="64" y="855" class="sans small" font-weight="700" fill="#6ee7b7">★ New v2.25.0 Capabilities (LeanSonic Exclusive)</text>
+  <text x="64" y="877" class="sans tiny" fill="#cbd5e1">• #816 0-ULP Top-K (K=20): Solo +12.7% (281.3) / DF2 +7.6% (475.1)  • #801 Ragged Fold TTFT -78% (4.53×)</text>
+
+  <!-- CARD 4: RTX 5070 Ti 16GB Direct Head-to-Head -->
+  <rect x="810" y="518" width="762" height="390" rx="14" fill="#131e36" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="830" y="548" class="sans secTitle" fill="#fde047">4. Physical RTX 5070 Ti 16GB Showdown — LeanSonic v2.25.0 vs Basalt v0.7.3</text>
+
+  <text x="830" y="578" class="sans rowLabel">C = 1 Solo Decode — LeanSonic Official NVFP4 WINS +5.2%..+6.9% ★</text>
+  <rect x="830" y="586" width="320" height="15" rx="4" fill="url(#lsOptBar)"/>
+  <text x="1158" y="598" class="sans valWin">192.5 (LS Official NVFP4, 59-slot Bevy, 0-ULP ★)</text>
+  <rect x="830" y="605" width="298" height="15" rx="4" fill="url(#lsPurp)"/>
+  <text x="1136" y="617" class="sans valLs" fill="#d8b4fe">179.5 (LS FLIST 3.0 bpw, 40/40 VRAM Zero-Spill)</text>
+  <rect x="830" y="624" width="303" height="15" rx="4" fill="url(#bsBar)"/>
+  <text x="1141" y="636" class="sans valBs">182 / 183 / 180 (Basalt v0.7.3 NVFP4 KV)</text>
+
+  <text x="830" y="666" class="sans rowLabel">16K Cold Prefill (16,676 tok) — LeanSonic 2.80× Surge / Basalt Leads</text>
+  <rect x="830" y="674" width="256" height="15" rx="4" fill="url(#lsBar)"/>
+  <text x="1094" y="686" class="sans valLs">12,025 (0-ULP) / 12,262 (auto) • FLIST 11,770</text>
+  <rect x="830" y="693" width="420" height="15" rx="4" fill="url(#bsBar)"/>
+  <text x="1258" y="705" class="sans valBs">20,149 eng / 17,088 wall (Basalt v0.7.3 leads)</text>
+
+  <text x="830" y="735" class="sans rowLabel">C = 1 DFlash 2 (struct / prose / conv) — FLIST Zero-Spill UNLOCKED (#768)</text>
+  <rect x="830" y="743" width="252" height="15" rx="4" fill="url(#lsPurp)"/>
+  <text x="1090" y="755" class="sans valLs" fill="#d8b4fe">450.0 struct / 247.7 prose / 220.4 conv (LS FLIST, 0 OOM)</text>
+  <rect x="830" y="762" width="124" height="15" rx="4" fill="url(#lsBar)"/>
+  <text x="962" y="774" class="sans valLs">222.4 / 186.6 / 171.8 (LS Official NVFP4, +47..81%)</text>
+  <rect x="830" y="781" width="420" height="15" rx="4" fill="url(#bsBar)"/>
+  <text x="1258" y="793" class="sans valBs">750 / 278 / 331 (Basalt v0.7.3 16GB leads)</text>
+
+  <!-- 16GB Unique Box -->
+  <rect x="830" y="814" width="722" height="78" rx="10" fill="#0f172a" stroke="#f59e0b" stroke-width="1"/>
+  <text x="846" y="837" class="sans small" font-weight="700" fill="#fde047">★ Fair 16GB Division of Strengths &amp; Next Target</text>
+  <text x="846" y="859" class="sans tiny" fill="#cbd5e1">• LeanSonic leads: Solo 192.5 (+5.8%), C=4 477.2 / C=8 219.5, BasinKV+SSD 2M–20M ctx, 3,057 Lean 4 theorems.</text>
+  <text x="846" y="879" class="sans tiny" fill="#fed7aa">• Basalt leads: 16GB 16K Prefill (20.1K) &amp; 16GB DFlash 2 (750) — next target via higher 16GB resident weight packing.</text>
+
+  <!-- Footer -->
+  <text x="28" y="938" class="sans tiny">LeanSonic v2.25.0 (4c23899, MIT) vs Basalt v0.7.3 (fc721dec25, MIT) • Receipts: docs/benchmarks/rival_basalt_073_qwen4_20261213.{md,json}</text>
+  <text x="1572" y="938" text-anchor="end" class="sans tiny">NVIDIA RTX PRO 5000 72GB &amp; GeForce RTX 5070 Ti 16GB (Driver 595.99.02, sm_120a)</text>
+</svg>

@@ -353,10 +353,50 @@ def check_release_docs_sync(
                     f"docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.json: missing `{key}` (#570)"
                 )
 
+    rival_v225_json = root / "docs" / "benchmarks" / "rival_basalt_073_qwen4_20261213.json"
     rival_json = root / "docs" / "benchmarks" / "rival_basalt_qwen4_20261209.json"
+    rival_source_name = "docs/benchmarks/rival_basalt_qwen4_20261209.json"
     receipt_theorems: int | None = None
     required_headline_tokens: list[tuple[str, str]] = []
-    if rival_json.is_file():
+    if rival_v225_json.is_file():
+        rival_source_name = "docs/benchmarks/rival_basalt_073_qwen4_20261213.json"
+        rdata = json.loads(rival_v225_json.read_text(encoding="utf-8"))
+        ls_meta = rdata.get("leansonic", {})
+        if isinstance(ls_meta.get("lean4_theorems"), int):
+            receipt_theorems = ls_meta["lean4_theorems"]
+        p5 = rdata.get("pro5000_n5_median_tok_s", {})
+        pf16 = p5.get("prefill_16k_nvfp4", {})
+        if "ls_auto" in pf16:
+            required_headline_tokens.append(
+                (f"{pf16['ls_auto']:,.0f}", "PRO 5000 16K NVFP4 Prefill auto")
+            )
+        solo_p = p5.get("c1_solo_int8", {}).get("prose", {})
+        if "ls" in solo_p:
+            required_headline_tokens.append(
+                (f"{solo_p['ls']:,.1f}", "PRO 5000 C=1 Solo INT8 prose")
+            )
+        df2s = p5.get("c1_dflash2_nvfp4", {}).get("struct", {})
+        if "ls" in df2s:
+            required_headline_tokens.append(
+                (f"{df2s['ls']:,.1f}", "PRO 5000 C=1 DFlash2 struct NVFP4")
+            )
+        c32 = p5.get("batched_dflash2_struct_gen256", {}).get("c32_nvfp4", {})
+        if "ls_pc0" in c32:
+            required_headline_tokens.append(
+                (f"{c32['ls_pc0']:,.0f}", "PRO 5000 C=32 DFlash2 NVFP4")
+            )
+        g16 = rdata.get("rtx5070ti_16gb_head_to_head_tok_s", {})
+        off16 = g16.get("leansonic_official_nvfp4", {})
+        if "solo_prose" in off16:
+            required_headline_tokens.append(
+                (f"{off16['solo_prose']:,.1f}", "RTX 5070 Ti 16GB Official NVFP4 Solo")
+            )
+        fl16 = g16.get("leansonic_flist_3bpw_zero_spill", {})
+        if "dflash2_struct" in fl16:
+            required_headline_tokens.append(
+                (f"{fl16['dflash2_struct']:,.1f}", "RTX 5070 Ti 16GB FLIST 3.0 bpw DFlash2")
+            )
+    elif rival_json.is_file():
         rdata = json.loads(rival_json.read_text(encoding="utf-8"))
         ls_meta = rdata.get("leansonic", {})
         if isinstance(ls_meta.get("lean4_theorems"), int):
@@ -404,7 +444,7 @@ def check_release_docs_sync(
             if token not in text:
                 errors.append(
                     f"{fname}: missing latest receipt headline `{token}` ({label}) from "
-                    "docs/benchmarks/rival_basalt_qwen4_20261208_v2210.json (#621)"
+                    f"{rival_source_name} (#621)"
                 )
         counts = {
             int((m.group(1) or m.group(2)).replace(",", ""))
