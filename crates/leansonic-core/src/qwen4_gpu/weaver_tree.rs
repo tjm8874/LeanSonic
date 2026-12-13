@@ -782,6 +782,7 @@ impl Qwen4GpuEngine {
 
         let pf_x = self.pf_scratch.as_ref().unwrap().x.ptr;
         let used_cert_head = !self.allow_bitset_active
+            && !self.certified_rounding
             && (self.sampling_temp > 0.0
                 || (self.cert_head.is_some() && matches!(self.lm_head, DenseWeight::Bf16(_))));
         unsafe {

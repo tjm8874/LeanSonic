@@ -257,15 +257,7 @@ impl Qwen4GpuEngine {
                 .as_ref()
                 .ok_or("d_argmax_c4 not initialized")?
                 .ptr;
-            self.gemv_dense_b8(
-                &self.lm_head,
-                x_last_out,
-                logits_c,
-                Q4_VOCAB as i32,
-                Q4_D as i32,
-                c as i32,
-                0,
-            )?;
+            self.lm_head_launch(x_last_out, logits_c, c as i32)?;
             self.mask_think_open_if_forbidden(logits_c, c)?;
             self.logits_dirty.set(false);
             self.logits_dirty_forbid.set(false);

@@ -2114,6 +2114,7 @@ impl Qwen4GpuEngine {
             h_sample_out: PinnedHostBuf::alloc_zeroed(&ctx, 16 * 65 * 8)?,
             last_mtp_q_pmfs: Vec::new(),
             has_multilingual_tok: core::cell::Cell::new(false),
+            d_cert_round_stats: DeviceBuf::alloc_zeroed(&ctx, 24)?,
             ctx,
             fns,
             sharded,
@@ -2132,6 +2133,12 @@ impl Qwen4GpuEngine {
             is_flist,
             dense_quant_profile,
             forbid_thinking: false,
+            qsa_int_base2_max: std::env::var("LEANSONIC_QSA_INT_MAX")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            certified_rounding: std::env::var("LEANSONIC_CERTIFIED_ROUNDING")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             tree_spec_enabled: false,
             weaver_tree_enabled: true,
             taps_budget_max: None,

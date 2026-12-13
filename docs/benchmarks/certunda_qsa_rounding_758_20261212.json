@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "issue": 758,
+  "date": "2026-12-12",
+  "paper_inspiration": "Certunda (arXiv:2612.12468)",
+  "clean_room": true,
+  "hardware": {
+    "primary_gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs)",
+    "secondary_gpu": "NVIDIA GeForce RTX 5070 Ti 16GB (sm_120a, 70 SMs)",
+    "driver": "595.99.02"
+  },
+  "gates": {
+    "lean4_theorems": 2952,
+    "lean4_modules": 42,
+    "lean4_sorry": 0,
+    "lean4_custom_axioms": 0,
+    "independent_kernels": ["leanchecker", "con-ron --verified"],
+    "sass_audit_sm120a": "PASS",
+    "sass_audit_sm121a": "PASS",
+    "memcheck_padding_65536_errors": 0,
+    "kernels": {
+      "q4_lm_head_certified_bf16": { "regs": 48, "smem_bytes": 0, "stack_bytes": 0, "spills": 0 },
+      "q4_lm_head_certified_q8": { "regs": 51, "smem_bytes": 0, "stack_bytes": 0, "spills": 0 }
+    }
+  },
+  "track1_int_base2_max": {
+    "abba_n": 5,
+    "prefill_16k_nvfp4_kv": { "off_tok_s": 27929.0, "on_tok_s": 27960.9, "delta_pct": 0.11 },
+    "prefill_16k_fp16_kv": { "off_tok_s": 25467.7, "on_tok_s": 25495.1, "delta_pct": 0.11 },
+    "prefill_16k_bf16_dense_fp16_kv": { "off_tok_s": 21883.3, "on_tok_s": 21847.3, "delta_pct": -0.16 },
+    "decode_c1_nvfp4_kv": { "off_tok_s": 279.91, "on_tok_s": 278.17, "delta_pct": -0.62, "greedy_match": "128/128" },
+    "decode_c1_fp16_kv": { "off_tok_s": 280.88, "on_tok_s": 278.16, "delta_pct": -0.97, "greedy_match": "128/128" },
+    "decode_c1_bf16_dense_fp16_kv": { "off_tok_s": 197.78, "on_tok_s": 196.71, "delta_pct": -0.54 },
+    "single_kernel_max_abs": {
+      "q4_qsa_attn_decode_s1": 8.196e-8,
+      "q4_pf_qsa_flash_attn": 2.564e-5,
+      "q4_pf_qsa_flash_attn_2q_pdl": 2.564e-5
+    },
+    "cross_split_s1_vs_s32_max_abs": {
+      "fp32_max": 6.333e-8,
+      "int_base2_max": 5.215e-8,
+      "reduction_pct": -17.6
+    },
+    "eval_kld_bf16_dense_fp16_kv": {
+      "off_mean_kld": 1.0041087668766733,
+      "on_mean_kld": 1.0041076352365037,
+      "delta_kld": -1.1316401696e-6,
+      "top1_agreement_off": 0.75,
+      "top1_agreement_on": 0.75
+    }
+  },
+  "track2_certified_rounding": {
+    "abba_n": 5,
+    "off_overhead_pct": 0.0,
+    "oracle_parity": {
+      "bf16_mismatches": 0,
+      "bf16_batch_m1_vs_m16_diffs": 0,
+      "bf16_hash_pro5000": "67dddae56462a3d3",
+      "bf16_hash_rtx5070ti": "67dddae56462a3d3",
+      "bf16_cross_sku_bit_exact": true,
+      "q8_mismatches": 0,
+      "q8_batch_m1_vs_m16_diffs": 0,
+      "q8_hash_pro5000": "449c25e8008ddfeb",
+      "q8_hash_rtx5070ti": "449c25e8008ddfeb",
+      "q8_cross_sku_bit_exact": true
+    },
+    "real_vocab_248320_decode_128tok": {
+      "preset_b_nvfp4_kv_q8_head": {
+        "off_tok_s": 279.92,
+        "on_tok_s": 168.22,
+        "speed_ratio": 0.601,
+        "recomputed": 7815142,
+        "total": 32033280,
+        "recompute_pct": 24.40,
+        "undecided_ties": 0,
+        "greedy_match": "128/128",
+        "kld": 3.404e-5
+      },
+      "preset_b_fp16_kv_q8_head": {
+        "off_tok_s": 280.91,
+        "on_tok_s": 164.04,
+        "speed_ratio": 0.584,
+        "recomputed": 8264561,
+        "total": 32033280,
+        "recompute_pct": 25.80,
+        "undecided_ties": 0,
+        "greedy_match": "128/128",
+        "kld": 3.871e-5
+      },
+      "bf16_dense_fp16_kv_bf16_head": {
+        "off_tok_s": 197.78,
+        "on_tok_s": 135.75,
+        "speed_ratio": 0.686,
+        "recomputed": 7652634,
+        "total": 32033280,
+        "recompute_pct": 23.89,
+        "undecided_ties": 0,
+        "greedy_match": "128/128",
+        "kld": 3.150e-5
+      }
+    }
+  }
+}

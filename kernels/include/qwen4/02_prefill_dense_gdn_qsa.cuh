@@ -3023,6 +3023,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn(
     int B,
     int kv_int8,
     const int32_t* __restrict__ sel_blocks_batch) { // nullptr or [B, 512]
+    const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
+    kv_int8 &= 0xFF;
     const int hkv = blockIdx.x;                  // 0..1
     const int q_base = blockIdx.y * 4;           // 4 query tokens per CTA!
     const int tid = threadIdx.x;                 // 0..255
@@ -3346,10 +3348,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn(
                                 fmaxf(s_wmax[qp][2][gid], s_wmax[qp][3][gid]));
         const float tm1 = fmaxf(fmaxf(s_wmax[qp][0][gid + 8], s_wmax[qp][1][gid + 8]),
                                 fmaxf(s_wmax[qp][2][gid + 8], s_wmax[qp][3][gid + 8]));
-        const float mn0 = fmaxf(m0, tm0);
-        const float mn1 = fmaxf(m1, tm1);
-        const float eo0 = (m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0);
-        const float eo1 = (m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1);
+        float mn0, mn1, eo0, eo1, p0, p1, p2, p3;
+        if (!int_base2_max) {
+            mn0 = fmaxf(m0, tm0);
+            mn1 = fmaxf(m1, tm1);
+            eo0 = (m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0);
+            eo1 = (m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1);
+            p0 = (sp[0] <= -1e29f) ? 0.0f : ptx_exp(sp[0] - mn0);
+            p1 = (sp[1] <= -1e29f) ? 0.0f : ptx_exp(sp[1] - mn0);
+            p2 = (sp[2] <= -1e29f) ? 0.0f : ptx_exp(sp[2] - mn1);
+            p3 = (sp[3] <= -1e29f) ? 0.0f : ptx_exp(sp[3] - mn1);
+        } else {
+            const float t0c = q4_int_base2_ceil(tm0 * kQ4Log2E);
+            const float t1c = q4_int_base2_ceil(tm1 * kQ4Log2E);
+            mn0 = fmaxf(m0, t0c);
+            mn1 = fmaxf(m1, t1c);
+            eo0 = q4_int_base2_rescale(m0, mn0);
+            eo1 = q4_int_base2_rescale(m1, mn1);
+            p0 = (sp[0] <= -1e29f) ? 0.0f : ptx_exp2(sp[0] * kQ4Log2E - mn0);
+            p1 = (sp[1] <= -1e29f) ? 0.0f : ptx_exp2(sp[1] * kQ4Log2E - mn0);
+            p2 = (sp[2] <= -1e29f) ? 0.0f : ptx_exp2(sp[2] * kQ4Log2E - mn1);
+            p3 = (sp[3] <= -1e29f) ? 0.0f : ptx_exp2(sp[3] * kQ4Log2E - mn1);
+        }
         #pragma unroll
         for (int id = 0; id < 8; ++id) {
             o_acc[id][0] *= eo0;
@@ -3357,11 +3377,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn(
             o_acc[id][2] *= eo1;
             o_acc[id][3] *= eo1;
         }
-
-        const float p0 = (sp[0] <= -1e29f) ? 0.0f : ptx_exp(sp[0] - mn0);
-        const float p1 = (sp[1] <= -1e29f) ? 0.0f : ptx_exp(sp[1] - mn0);
-        const float p2 = (sp[2] <= -1e29f) ? 0.0f : ptx_exp(sp[2] - mn1);
-        const float p3 = (sp[3] <= -1e29f) ? 0.0f : ptx_exp(sp[3] - mn1);
         sP[qp][gid][dw * 4 + tid4]     = q4_pack_f16x2(p0, p1);
         sP[qp][gid + 8][dw * 4 + tid4] = q4_pack_f16x2(p2, p3);
 
@@ -3490,6 +3505,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q(
     int B,
     int kv_int8,
     const int32_t* __restrict__ sel_blocks_batch) {
+    const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
+    kv_int8 &= 0xFF;
     const int hkv = blockIdx.x;
     const int q_base = blockIdx.y * 2;
     const int tid = threadIdx.x;       // 0..127
@@ -3791,10 +3808,28 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q(
                                 fmaxf(s_wmax[2][gid], s_wmax[3][gid]));
         const float tm1 = fmaxf(fmaxf(s_wmax[0][gid + 8], s_wmax[1][gid + 8]),
                                 fmaxf(s_wmax[2][gid + 8], s_wmax[3][gid + 8]));
-        const float mn0 = fmaxf(m0, tm0);
-        const float mn1 = fmaxf(m1, tm1);
-        const float eo0 = (m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0);
-        const float eo1 = (m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1);
+        float mn0, mn1, eo0, eo1, p0, p1, p2, p3;
+        if (!int_base2_max) {
+            mn0 = fmaxf(m0, tm0);
+            mn1 = fmaxf(m1, tm1);
+            eo0 = (m0 <= -1e29f) ? 0.0f : ptx_exp(m0 - mn0);
+            eo1 = (m1 <= -1e29f) ? 0.0f : ptx_exp(m1 - mn1);
+            p0 = (sp[0] <= -1e29f) ? 0.0f : ptx_exp(sp[0] - mn0);
+            p1 = (sp[1] <= -1e29f) ? 0.0f : ptx_exp(sp[1] - mn0);
+            p2 = (sp[2] <= -1e29f) ? 0.0f : ptx_exp(sp[2] - mn1);
+            p3 = (sp[3] <= -1e29f) ? 0.0f : ptx_exp(sp[3] - mn1);
+        } else {
+            const float t0c = q4_int_base2_ceil(tm0 * kQ4Log2E);
+            const float t1c = q4_int_base2_ceil(tm1 * kQ4Log2E);
+            mn0 = fmaxf(m0, t0c);
+            mn1 = fmaxf(m1, t1c);
+            eo0 = q4_int_base2_rescale(m0, mn0);
+            eo1 = q4_int_base2_rescale(m1, mn1);
+            p0 = (sp[0] <= -1e29f) ? 0.0f : ptx_exp2(sp[0] * kQ4Log2E - mn0);
+            p1 = (sp[1] <= -1e29f) ? 0.0f : ptx_exp2(sp[1] * kQ4Log2E - mn0);
+            p2 = (sp[2] <= -1e29f) ? 0.0f : ptx_exp2(sp[2] * kQ4Log2E - mn1);
+            p3 = (sp[3] <= -1e29f) ? 0.0f : ptx_exp2(sp[3] * kQ4Log2E - mn1);
+        }
         #pragma unroll
         for (int id = 0; id < 8; ++id) {
             o_acc[id][0] *= eo0;
@@ -3802,11 +3837,6 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_flash_attn_2q(
             o_acc[id][2] *= eo1;
             o_acc[id][3] *= eo1;
         }
-
-        const float p0 = (sp[0] <= -1e29f) ? 0.0f : ptx_exp(sp[0] - mn0);
-        const float p1 = (sp[1] <= -1e29f) ? 0.0f : ptx_exp(sp[1] - mn0);
-        const float p2 = (sp[2] <= -1e29f) ? 0.0f : ptx_exp(sp[2] - mn1);
-        const float p3 = (sp[3] <= -1e29f) ? 0.0f : ptx_exp(sp[3] - mn1);
         sP[gid][dw * 4 + tid4]     = q4_pack_f16x2(p0, p1);
         sP[gid + 8][dw * 4 + tid4] = q4_pack_f16x2(p2, p3);
 
@@ -3954,9 +3984,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_qsa_flash_attn_nvfp4(
     uint16_t* __restrict__ out_bf16,        // [B, 16, 256] BF16 (or nullptr)
     int start_pos,
     int B,
-    int /*kv_int8*/,
+    int kv_int8,
     const int32_t* __restrict__ sel_blocks) // [B, 512] or nullptr
 {
+    const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
     const int hkv = static_cast<int>(blockIdx.x); // 0..1
     const int qt = static_cast<int>(blockIdx.y);  // 0..B-1
     if (qt >= B) return;
@@ -3980,7 +4011,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_qsa_flash_attn_nvfp4(
         acc[i] = 0.0f;
     }
 
-    float m = -__int_as_float(0x7f800000);
+    float m = -1e30f;
     float l = 0.0f;
     const float scale = 0.0625f;
 
@@ -4003,9 +4034,20 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_qsa_flash_attn_nvfp4(
         }
 
         const float score = warp_sum(dot_raw * ks) * scale;
-        const float m_new = fmaxf(m, score);
-        const float exp_old = ptx_exp(m - m_new);
-        const float exp_cur = ptx_exp(score - m_new);
+        float exp_old, exp_cur;
+        if (!int_base2_max) {
+            const float m_new = fmaxf(m, score);
+            exp_old = (m <= -1e29f) ? 0.0f : ptx_exp(m - m_new);
+            exp_cur = ptx_exp(score - m_new);
+            m = m_new;
+        } else {
+            const float s2 = score * kQ4Log2E;
+            const float c = q4_int_base2_ceil(s2);
+            const float m_new = fmaxf(m, c);
+            exp_old = q4_int_base2_rescale(m, m_new);
+            exp_cur = ptx_exp2(s2 - m_new);
+            m = m_new;
+        }
         const float wv = exp_cur * vs;
 
         q4_e2m1x8_to_f32x8(vw, vf);
@@ -4014,7 +4056,6 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_qsa_flash_attn_nvfp4(
             acc[i] = fmaf(acc[i], exp_old, wv * vf[i]);
         }
         l = fmaf(l, exp_old, exp_cur);
-        m = m_new;
     }
 
     const float inv_l = (l > 0.0f) ? ptx_rcp_nr(l) : 0.0f;

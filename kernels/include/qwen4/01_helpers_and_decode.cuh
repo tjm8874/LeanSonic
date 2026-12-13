@@ -198,10 +198,118 @@ __device__ __forceinline__ void fp8x4_e4m3_to_f32x4(
 #endif
 }
 
+constexpr int kQ4KvFlagIntBase2Max = 0x100;
+constexpr float kQ4Log2E = 1.44269504088896340736f;
+
 __device__ __forceinline__ float ptx_exp(float x) {
     float y;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x * 1.4426950408889634f));
     return y;
+}
+
+__device__ __forceinline__ float ptx_exp2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+// Certunda Track 1 (#758): quantize base-2 score `u = score * log2(e)` to an integer ceiling
+// `ceil(u)` in `[-1e6, 1e6]`, preserving all-masked sentinel (`<= -1e29f`).
+__device__ __forceinline__ float q4_int_base2_ceil(float u) {
+    if (u <= -1e29f) return -1e30f;
+    float c = ceilf(u);
+    if (c < -1048576.0f) c = -1048576.0f;
+    if (c > 1048576.0f)  c = 1048576.0f;
+    return c;
+}
+
+// Certunda Track 1 (#758): exact IEEE-754 power-of-2 rescaling factor `2^(m_old - m_new)`
+// for integer `m_old <= m_new` (0 mantissa rounding error in normal binary32 range, 0 SFU ops).
+__device__ __forceinline__ float q4_int_base2_rescale(float m_old, float m_new) {
+    if (m_old <= -1e29f || m_new <= -1e29f) return 0.0f;
+    const int delta = __float2int_rn(m_old - m_new);
+    if (delta >= 0) return 1.0f;
+    if (delta < -126) return 0.0f;
+    return __int_as_float((127 + delta) << 23);
+}
+
+// Certunda Track 2 (#758): IEEE-754 FP32 -> BF16 Round-to-Nearest-Even.
+__device__ __forceinline__ uint16_t q4_f32_to_bf16_rn(float x) {
+    uint16_t b;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(b) : "f"(x));
+#else
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    b = static_cast<uint16_t>(u >> 16);
+#endif
+    return b;
+}
+
+// Error-free TwoSum in IEEE-754 FP64: `s + e == a + b` exactly.
+__device__ __forceinline__ void q4_two_sum_f64(double a, double b, double& s, double& e) {
+    s = a + b;
+    const double bb = s - a;
+    e = (a - (s - bb)) + (b - bb);
+}
+
+// Single-rounding exact conversion from 106-bit double-double `(hi, lo)` (`|lo| <= 0.5 ulp(hi)`)
+// to IEEE-754 BF16 Round-to-Nearest-Even (eliminates double-rounding on exact midpoints!).
+__device__ __forceinline__ uint16_t q4_f64_dd_to_bf16_rn(double hi, double lo) {
+    // Re-normalize `(hi, lo)` via TwoSum so `|lo| <= 0.5 ulp(hi)`.
+    double s, e;
+    q4_two_sum_f64(hi, lo, s, e);
+    hi = s;
+    lo = e;
+    if (hi == 0.0) {
+        if (lo == 0.0) {
+            return static_cast<uint16_t>((static_cast<uint64_t>(__double_as_longlong(hi)) >> 48) & 0x8000u);
+        }
+        hi = lo;
+        lo = 0.0;
+    }
+    const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(hi));
+    const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
+    const int exp64 = static_cast<int>((bits >> 52) & 0x7FFu);
+    const uint64_t m52 = bits & 0x000FFFFFFFFFFFFFULL;
+    if (exp64 == 0x7FF) {
+        return (m52 != 0ULL) ? static_cast<uint16_t>(sign | 0x7FC0u) : static_cast<uint16_t>(sign | 0x7F80u);
+    }
+    const int lo_dir = (lo == 0.0) ? 0 : (((hi > 0.0) == (lo > 0.0)) ? 1 : -1);
+    int exp_b = exp64 - 1023 + 127;
+    if (exp_b >= 255) return static_cast<uint16_t>(sign | 0x7F80u);
+    if (exp_b >= 1) {
+        uint32_t m7 = static_cast<uint32_t>(m52 >> 45);
+        const uint64_t rem = m52 & ((1ULL << 45) - 1ULL);
+        constexpr uint64_t half = 1ULL << 44;
+        const bool round_up = (rem > half)
+            || (rem == half && (lo_dir > 0 || (lo_dir == 0 && (m7 & 1u) != 0u)));
+        if (round_up) {
+            m7 += 1u;
+            if (m7 == 128u) {
+                m7 = 0u;
+                exp_b += 1;
+                if (exp_b >= 255) return static_cast<uint16_t>(sign | 0x7F80u);
+            }
+        }
+        return static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp_b) << 7) | static_cast<uint16_t>(m7));
+    }
+    // Subnormal BF16 range: `exp_b <= 0` (`1 - exp_b` in `1..8`).
+    if (exp_b < -7) return sign;
+    const int shift = 45 + (1 - exp_b); // 46..53
+    const uint64_t full = (1ULL << 52) | m52;
+    uint32_t m7 = (shift < 64) ? static_cast<uint32_t>(full >> shift) : 0u;
+    const uint64_t rem = full & ((1ULL << shift) - 1ULL);
+    const uint64_t half = 1ULL << (shift - 1);
+    const bool round_up = (rem > half)
+        || (rem == half && (lo_dir > 0 || (lo_dir == 0 && (m7 & 1u) != 0u)));
+    if (round_up) {
+        m7 += 1u;
+        if (m7 == 128u) return static_cast<uint16_t>(sign | (1u << 7));
+    }
+    return static_cast<uint16_t>(sign | static_cast<uint16_t>(m7));
 }
 
 __device__ __forceinline__ float ptx_ln(float x) {
@@ -2296,17 +2404,20 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
     uint32_t anc_lo = 0u,
     uint32_t anc_hi = 0u) {
     const int hkv = blockIdx.x;              // 0..1
-    const int sp = blockIdx.y;               // 0..31
+    const int sp = blockIdx.y;               // 0..n_splits-1
+    const int n_splits = static_cast<int>(gridDim.y);
     const int tid = threadIdx.x;
     const int warp = tid >> 5;               // 0..7 -> Q-head within KV group
     const int lane = tid & 31;               // 0..31 -> 8 dims/lane (32*8 = 256)
     const int hq = hkv * 8 + warp;
+    const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
+    kv_int8 &= 0xFF;
 
     const int n_blocks = seq_len >> 2;
     const bool use_sparse = (sel_blocks != nullptr) && (n_blocks > 512);
     const int eff_len = use_sparse ? (2048 + (seq_len & 3)) : seq_len;
 
-    const int chunk = (eff_len + 31) >> 5;
+    const int chunk = (eff_len + n_splits - 1) / n_splits;
     const int i_beg = sp * chunk;
     const int i_end = (i_beg + chunk < eff_len) ? (i_beg + chunk) : eff_len;
 
@@ -2359,9 +2470,17 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             dot = fmaf(qv[7], f16_to_f32(ku4.w >> 16),     dot);
 
             const float score = warp_sum(dot) * scale;
-            const float m_new = fmaxf(m, score);
-            const float exp_old = ptx_exp(m - m_new);
-            const float exp_cur = ptx_exp(score - m_new);
+            float m_new, exp_old, exp_cur;
+            if (int_base2_max) {
+                const float u = score * kQ4Log2E;
+                m_new = fmaxf(m, q4_int_base2_ceil(u));
+                exp_old = q4_int_base2_rescale(m, m_new);
+                exp_cur = ptx_exp2(u - m_new);
+            } else {
+                m_new = fmaxf(m, score);
+                exp_old = ptx_exp(m - m_new);
+                exp_cur = ptx_exp(score - m_new);
+            }
 
             acc[0] = fmaf(acc[0], exp_old, exp_cur * f16_to_f32(vu4.x & 0xFFFFu));
             acc[1] = fmaf(acc[1], exp_old, exp_cur * f16_to_f32(vu4.x >> 16));
@@ -2403,9 +2522,17 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             }
 
             const float score = warp_sum(dot_raw * ks) * scale;
-            const float m_new = fmaxf(m, score);
-            const float exp_old = ptx_exp(m - m_new);
-            const float exp_cur = ptx_exp(score - m_new);
+            float m_new, exp_old, exp_cur;
+            if (int_base2_max) {
+                const float u = score * kQ4Log2E;
+                m_new = fmaxf(m, q4_int_base2_ceil(u));
+                exp_old = q4_int_base2_rescale(m, m_new);
+                exp_cur = ptx_exp2(u - m_new);
+            } else {
+                m_new = fmaxf(m, score);
+                exp_old = ptx_exp(m - m_new);
+                exp_cur = ptx_exp(score - m_new);
+            }
             const float wv = exp_cur * vs;
 
             q4_e2m1x8_to_f32x8(vw, vf);
@@ -2444,9 +2571,17 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             dot = fmaf(qv[7], static_cast<float>(static_cast<int8_t>((kw2.y >> 24) & 0xFFu)) * ks, dot);
 
             const float score = warp_sum(dot) * scale;
-            const float m_new = fmaxf(m, score);
-            const float exp_old = ptx_exp(m - m_new);
-            const float exp_cur = ptx_exp(score - m_new);
+            float m_new, exp_old, exp_cur;
+            if (int_base2_max) {
+                const float u = score * kQ4Log2E;
+                m_new = fmaxf(m, q4_int_base2_ceil(u));
+                exp_old = q4_int_base2_rescale(m, m_new);
+                exp_cur = ptx_exp2(u - m_new);
+            } else {
+                m_new = fmaxf(m, score);
+                exp_old = ptx_exp(m - m_new);
+                exp_cur = ptx_exp(score - m_new);
+            }
 
             acc[0] = fmaf(acc[0], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>(vw2.x & 0xFFu)) * vs));
             acc[1] = fmaf(acc[1], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.x >> 8) & 0xFFu)) * vs));
@@ -2573,6 +2708,8 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
     float m0 = -__int_as_float(0x7f800000), l0 = 0.0f;
     float m1 = -__int_as_float(0x7f800000), l1 = 0.0f;
     const float scale = 0.0625f;
+    const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
+    kv_int8 &= 0xFF;
 
     if (kv_int8 == 0) {
         for (int t = i_beg; t < i_end1; ++t) {
@@ -2596,9 +2733,17 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) dot0 = fmaf(qv0[i], kf[i], dot0);
                 const float s0 = warp_sum(dot0) * scale;
-                const float mn0 = fmaxf(m0, s0);
-                const float eo0 = ptx_exp(m0 - mn0);
-                const float ec0 = ptx_exp(s0 - mn0);
+                float mn0, eo0, ec0;
+                if (int_base2_max) {
+                    const float u0 = s0 * kQ4Log2E;
+                    mn0 = fmaxf(m0, q4_int_base2_ceil(u0));
+                    eo0 = q4_int_base2_rescale(m0, mn0);
+                    ec0 = ptx_exp2(u0 - mn0);
+                } else {
+                    mn0 = fmaxf(m0, s0);
+                    eo0 = ptx_exp(m0 - mn0);
+                    ec0 = ptx_exp(s0 - mn0);
+                }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc0[i] = fmaf(acc0[i], eo0, ec0 * vf[i]);
                 l0 = fmaf(l0, eo0, ec0);
@@ -2608,9 +2753,17 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
             #pragma unroll
             for (int i = 0; i < 8; ++i) dot1 = fmaf(qv1[i], kf[i], dot1);
             const float s1 = warp_sum(dot1) * scale;
-            const float mn1 = fmaxf(m1, s1);
-            const float eo1 = ptx_exp(m1 - mn1);
-            const float ec1 = ptx_exp(s1 - mn1);
+            float mn1, eo1, ec1;
+            if (int_base2_max) {
+                const float u1 = s1 * kQ4Log2E;
+                mn1 = fmaxf(m1, q4_int_base2_ceil(u1));
+                eo1 = q4_int_base2_rescale(m1, mn1);
+                ec1 = ptx_exp2(u1 - mn1);
+            } else {
+                mn1 = fmaxf(m1, s1);
+                eo1 = ptx_exp(m1 - mn1);
+                ec1 = ptx_exp(s1 - mn1);
+            }
             #pragma unroll
             for (int i = 0; i < 8; ++i) acc1[i] = fmaf(acc1[i], eo1, ec1 * vf[i]);
             l1 = fmaf(l1, eo1, ec1);
@@ -2632,9 +2785,17 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) dot0 = fmaf(qv0[i], kf[i], dot0);
                 const float s0 = warp_sum(dot0 * ks) * scale;
-                const float mn0 = fmaxf(m0, s0);
-                const float eo0 = ptx_exp(m0 - mn0);
-                const float ec0 = ptx_exp(s0 - mn0);
+                float mn0, eo0, ec0;
+                if (int_base2_max) {
+                    const float u0 = s0 * kQ4Log2E;
+                    mn0 = fmaxf(m0, q4_int_base2_ceil(u0));
+                    eo0 = q4_int_base2_rescale(m0, mn0);
+                    ec0 = ptx_exp2(u0 - mn0);
+                } else {
+                    mn0 = fmaxf(m0, s0);
+                    eo0 = ptx_exp(m0 - mn0);
+                    ec0 = ptx_exp(s0 - mn0);
+                }
                 const float wv0 = ec0 * vs;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc0[i] = fmaf(acc0[i], eo0, wv0 * vf[i]);
@@ -2645,9 +2806,17 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
             #pragma unroll
             for (int i = 0; i < 8; ++i) dot1 = fmaf(qv1[i], kf[i], dot1);
             const float s1 = warp_sum(dot1 * ks) * scale;
-            const float mn1 = fmaxf(m1, s1);
-            const float eo1 = ptx_exp(m1 - mn1);
-            const float ec1 = ptx_exp(s1 - mn1);
+            float mn1, eo1, ec1;
+            if (int_base2_max) {
+                const float u1 = s1 * kQ4Log2E;
+                mn1 = fmaxf(m1, q4_int_base2_ceil(u1));
+                eo1 = q4_int_base2_rescale(m1, mn1);
+                ec1 = ptx_exp2(u1 - mn1);
+            } else {
+                mn1 = fmaxf(m1, s1);
+                eo1 = ptx_exp(m1 - mn1);
+                ec1 = ptx_exp(s1 - mn1);
+            }
             const float wv1 = ec1 * vs;
             #pragma unroll
             for (int i = 0; i < 8; ++i) acc1[i] = fmaf(acc1[i], eo1, wv1 * vf[i]);
@@ -2686,9 +2855,17 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) dot0 = fmaf(qv0[i], kf[i], dot0);
                 const float s0 = warp_sum(dot0) * scale;
-                const float mn0 = fmaxf(m0, s0);
-                const float eo0 = ptx_exp(m0 - mn0);
-                const float ec0 = ptx_exp(s0 - mn0);
+                float mn0, eo0, ec0;
+                if (int_base2_max) {
+                    const float u0 = s0 * kQ4Log2E;
+                    mn0 = fmaxf(m0, q4_int_base2_ceil(u0));
+                    eo0 = q4_int_base2_rescale(m0, mn0);
+                    ec0 = ptx_exp2(u0 - mn0);
+                } else {
+                    mn0 = fmaxf(m0, s0);
+                    eo0 = ptx_exp(m0 - mn0);
+                    ec0 = ptx_exp(s0 - mn0);
+                }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc0[i] = fmaf(acc0[i], eo0, ec0 * vf[i]);
                 l0 = fmaf(l0, eo0, ec0);
@@ -2698,9 +2875,17 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
             #pragma unroll
             for (int i = 0; i < 8; ++i) dot1 = fmaf(qv1[i], kf[i], dot1);
             const float s1 = warp_sum(dot1) * scale;
-            const float mn1 = fmaxf(m1, s1);
-            const float eo1 = ptx_exp(m1 - mn1);
-            const float ec1 = ptx_exp(s1 - mn1);
+            float mn1, eo1, ec1;
+            if (int_base2_max) {
+                const float u1 = s1 * kQ4Log2E;
+                mn1 = fmaxf(m1, q4_int_base2_ceil(u1));
+                eo1 = q4_int_base2_rescale(m1, mn1);
+                ec1 = ptx_exp2(u1 - mn1);
+            } else {
+                mn1 = fmaxf(m1, s1);
+                eo1 = ptx_exp(m1 - mn1);
+                ec1 = ptx_exp(s1 - mn1);
+            }
             #pragma unroll
             for (int i = 0; i < 8; ++i) acc1[i] = fmaf(acc1[i], eo1, ec1 * vf[i]);
             l1 = fmaf(l1, eo1, ec1);
@@ -2807,13 +2992,15 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_attn_decode(
 }
 
 // 8b. Flash-Decoding Split-KV Merge + Q-Gate Multiply. Grid: `(16, B)`, Block: `256`.
+// `flags`: bit 0 = Certunda Integer Base-2 rescale (`#758`), bits [15:8] = split count (`0` -> 32).
 extern "C" __global__ void __launch_bounds__(256, 4) q4_qsa_attn_reduce(
     const float* split_out,                  // [B, 32, 16, 256]
     const float* split_ml,                   // [B, 32, 16, 2]
     const float* q_gate_4096,                // [B, 16, 256]
     float* __restrict__ out_4096,            // [B, 16, 256]
     int32_t* __restrict__ out_xq,            // [B, 1024] optional fused INT8 block-128 quant
-    float* __restrict__ out_xsc) {           // [B, 32] optional fused block-128 scale
+    float* __restrict__ out_xsc,             // [B, 32] optional fused block-128 scale
+    int flags) {
     q4_pdl_wait();
     const size_t bt = blockIdx.y;
     split_out   += bt * (kQ4QsaSplits * kQ4QsaNQ * 256u);
@@ -2822,18 +3009,20 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_qsa_attn_reduce(
     out_4096    += bt * 4096u;
     const int hq = blockIdx.x;
     const int d = threadIdx.x;
+    const bool int_base2_max = (flags & 1) != 0;
+    const int n_splits_cfg = (flags >> 8) & 0xFF;
+    const int n_splits = (n_splits_cfg > 0 && n_splits_cfg <= kQ4QsaSplits) ? n_splits_cfg : kQ4QsaSplits;
     float m_max = -__int_as_float(0x7f800000);
-    #pragma unroll
-    for (int sp = 0; sp < kQ4QsaSplits; ++sp) {
+    for (int sp = 0; sp < n_splits; ++sp) {
         const float l = split_ml[(sp * kQ4QsaNQ + hq) * 2 + 1];
         if (l > 0.0f) m_max = fmaxf(m_max, split_ml[(sp * kQ4QsaNQ + hq) * 2 + 0]);
     }
     float acc = 0.0f, l_tot = 0.0f;
-    #pragma unroll
-    for (int sp = 0; sp < kQ4QsaSplits; ++sp) {
+    for (int sp = 0; sp < n_splits; ++sp) {
         const float l = split_ml[(sp * kQ4QsaNQ + hq) * 2 + 1];
         if (l > 0.0f) {
-            const float w = ptx_exp(split_ml[(sp * kQ4QsaNQ + hq) * 2 + 0] - m_max);
+            const float m_sp = split_ml[(sp * kQ4QsaNQ + hq) * 2 + 0];
+            const float w = int_base2_max ? q4_int_base2_rescale(m_sp, m_max) : ptx_exp(m_sp - m_max);
             acc = fmaf(w, split_out[(static_cast<size_t>(sp) * kQ4QsaNQ + hq) * 256 + d], acc);
             l_tot = fmaf(w, l, l_tot);
         }
@@ -3237,6 +3426,223 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_q8_gemv(
         if (post_op == 1) acc = silu_f32(acc * 0.25f);
         else if (post_op == 2) acc = sigmoid_f32(acc);
         y[r] = acc;
+    }
+}
+
+// 14b. Certunda Track 2 (#758): Certified-Rounding BF16 LM Head (`Grid: (ceil(rows/8), M)`, `Block: 256`).
+// Pass 1 computes fast FP32 dot product `y_fast` + running absolute sum `S_abs = sum |w_k||x_k|`.
+// Using Higham's sound dot-product error bound `eps = kCertEpsFactor * S_abs` (`1.25e-4 > gamma_2048/(1-gamma_2048)`),
+// outward-rounded endpoints `[lo, hi] = [fl_rd(y_fast - eps), fl_ru(y_fast + eps)]` certify ~92-98%
+// of rows immediately when `round_bf16(lo) == round_bf16(hi)`. Only the ~2-8% boundary/cancellation
+// rows execute Pass 2 warp-cooperative 106-bit FP64 TwoSum double-double recomputation + single BF16 rounding.
+// `stats[0]` = recomputed rows, `stats[1]` = undecided exact-tie rows, `stats[2]` = total rows.
+extern "C" __global__ void __launch_bounds__(256, 4) q4_lm_head_certified_bf16(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,             // [M, cols]
+    float* __restrict__ y,                   // [M, rows] (exact BF16-rounded values stored as F32)
+    int rows,
+    int cols,
+    unsigned long long* __restrict__ stats) { // optional [3] telemetry: [recomputed, undecided_ties, total]
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = static_cast<int>(blockIdx.x) * 8 + warp;
+    const size_t m_idx = static_cast<size_t>(blockIdx.y);
+    if (r >= rows) return;
+
+    const uint4* w4 = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(r) * cols);
+    const float4* x4 = reinterpret_cast<const float4*>(x + m_idx * static_cast<size_t>(cols));
+    const int n8 = cols >> 3;
+    float acc = 0.0f;
+    float abs_acc = 0.0f;
+    for (int i = lane; i < n8; i += 32) {
+        const uint4 wv = q4_ld_stream_u4(w4 + i);
+        const float4 xv0 = x4[i * 2 + 0];
+        const float4 xv1 = x4[i * 2 + 1];
+        const float w0 = bf16_to_f32(wv.x & 0xFFFFu), w1 = bf16_to_f32(wv.x >> 16);
+        const float w2 = bf16_to_f32(wv.y & 0xFFFFu), w3 = bf16_to_f32(wv.y >> 16);
+        const float w4v = bf16_to_f32(wv.z & 0xFFFFu), w5 = bf16_to_f32(wv.z >> 16);
+        const float w6 = bf16_to_f32(wv.w & 0xFFFFu), w7 = bf16_to_f32(wv.w >> 16);
+        acc = fmaf(w0, xv0.x, acc); abs_acc = fmaf(fabsf(w0), fabsf(xv0.x), abs_acc);
+        acc = fmaf(w1, xv0.y, acc); abs_acc = fmaf(fabsf(w1), fabsf(xv0.y), abs_acc);
+        acc = fmaf(w2, xv0.z, acc); abs_acc = fmaf(fabsf(w2), fabsf(xv0.z), abs_acc);
+        acc = fmaf(w3, xv0.w, acc); abs_acc = fmaf(fabsf(w3), fabsf(xv0.w), abs_acc);
+        acc = fmaf(w4v, xv1.x, acc); abs_acc = fmaf(fabsf(w4v), fabsf(xv1.x), abs_acc);
+        acc = fmaf(w5, xv1.y, acc); abs_acc = fmaf(fabsf(w5), fabsf(xv1.y), abs_acc);
+        acc = fmaf(w6, xv1.z, acc); abs_acc = fmaf(fabsf(w6), fabsf(xv1.z), abs_acc);
+        acc = fmaf(w7, xv1.w, acc); abs_acc = fmaf(fabsf(w7), fabsf(xv1.w), abs_acc);
+    }
+    const float y_fast = warp_sum(acc);
+    const float s_abs = warp_sum(abs_acc);
+
+    // Sound Higham bound for warp-parallel depth `cols/32 + 5` (`64 + 5 = 69` for `cols = 2048`):
+    // `gamma_69 / (1 - gamma_69) = 4.113e-6`, scaled by >2.4x safety factor (`1.0e-5f`).
+    const float scale_k = (cols <= 2048) ? 1.0e-5f : (static_cast<float>((cols >> 5) + 6) * 1.45e-7f);
+    const float eps = fmaf(scale_k, s_abs, 1e-35f);
+    const float lo = __fsub_rd(y_fast, eps);
+    const float hi = __fadd_ru(y_fast, eps);
+    const uint16_t b_lo = q4_f32_to_bf16_rn(lo);
+    const uint16_t b_hi = q4_f32_to_bf16_rn(hi);
+    int needs_recomp = (b_lo != b_hi) || !(lo == lo) || !(hi == hi) ? 1 : 0;
+    needs_recomp = __shfl_sync(0xFFFFFFFFu, needs_recomp, 0);
+
+    if (!needs_recomp) {
+        if (lane == 0) {
+            y[m_idx * static_cast<size_t>(rows) + static_cast<size_t>(r)] = bf16_to_f32(b_lo);
+            if (stats != nullptr) atomicAdd(&stats[2], 1ull);
+        }
+        return;
+    }
+
+    // Pass 2 (~2-8% boundary/cancellation rows): 106-bit FP64 TwoSum double-double recomputation.
+    double dd_hi = 0.0;
+    double dd_lo = 0.0;
+    for (int i = lane; i < n8; i += 32) {
+        const uint4 wv = w4[i];
+        const float4 xv0 = x4[i * 2 + 0];
+        const float4 xv1 = x4[i * 2 + 1];
+        const double terms[8] = {
+            static_cast<double>(bf16_to_f32(wv.x & 0xFFFFu)) * static_cast<double>(xv0.x),
+            static_cast<double>(bf16_to_f32(wv.x >> 16))     * static_cast<double>(xv0.y),
+            static_cast<double>(bf16_to_f32(wv.y & 0xFFFFu)) * static_cast<double>(xv0.z),
+            static_cast<double>(bf16_to_f32(wv.y >> 16))     * static_cast<double>(xv0.w),
+            static_cast<double>(bf16_to_f32(wv.z & 0xFFFFu)) * static_cast<double>(xv1.x),
+            static_cast<double>(bf16_to_f32(wv.z >> 16))     * static_cast<double>(xv1.y),
+            static_cast<double>(bf16_to_f32(wv.w & 0xFFFFu)) * static_cast<double>(xv1.z),
+            static_cast<double>(bf16_to_f32(wv.w >> 16))     * static_cast<double>(xv1.w)
+        };
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            double s, e;
+            q4_two_sum_f64(dd_hi, terms[k], s, e);
+            dd_hi = s;
+            dd_lo += e;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const double o_hi = __shfl_down_sync(0xFFFFFFFFu, dd_hi, off);
+        const double o_lo = __shfl_down_sync(0xFFFFFFFFu, dd_lo, off);
+        double s, e;
+        q4_two_sum_f64(dd_hi, o_hi, s, e);
+        dd_hi = s;
+        dd_lo = (dd_lo + o_lo) + e;
+    }
+    if (lane == 0) {
+        const uint16_t b_exact = q4_f64_dd_to_bf16_rn(dd_hi, dd_lo);
+        y[m_idx * static_cast<size_t>(rows) + static_cast<size_t>(r)] = bf16_to_f32(b_exact);
+        if (stats != nullptr) {
+            atomicAdd(&stats[0], 1ull);
+            atomicAdd(&stats[2], 1ull);
+            const double dd_eps = static_cast<double>(s_abs) * 1e-26;
+            const uint16_t c_lo = q4_f64_dd_to_bf16_rn(dd_hi, __dsub_rd(dd_lo, dd_eps));
+            const uint16_t c_hi = q4_f64_dd_to_bf16_rn(dd_hi, __dadd_ru(dd_lo, dd_eps));
+            if (c_lo != c_hi) atomicAdd(&stats[1], 1ull);
+        }
+    }
+}
+
+// 14c. Certunda Track 2 (#758): Certified-Rounding Q8 LM Head (`Grid: (ceil(rows/8), M)`, `Block: 256`).
+// Matches `DenseWeight::Q8` (`w_i8 * row_scales[r]`) for 16 GB consumer GPUs (`RTX 5070 Ti`).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_lm_head_certified_q8(
+    const int8_t* __restrict__ w_i8,
+    const float* __restrict__ row_scales,
+    const float* __restrict__ x,             // [M, cols]
+    float* __restrict__ y,                   // [M, rows]
+    int rows,
+    int cols,
+    unsigned long long* __restrict__ stats) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = static_cast<int>(blockIdx.x) * 8 + warp;
+    const size_t m_idx = static_cast<size_t>(blockIdx.y);
+    if (r >= rows) return;
+
+    const float rsc = row_scales[r];
+    const uint4* w4 = reinterpret_cast<const uint4*>(w_i8 + static_cast<size_t>(r) * cols);
+    const float4* x4 = reinterpret_cast<const float4*>(x + m_idx * static_cast<size_t>(cols));
+    const int n16 = cols >> 4;
+    float acc = 0.0f;
+    float abs_acc = 0.0f;
+    for (int i = lane; i < n16; i += 32) {
+        const uint4 wv = q4_ld_stream_u4(w4 + i);
+        const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4 xv = x4[i * 4 + g];
+            const uint32_t uw = words[g];
+            const float w0 = static_cast<float>(static_cast<int8_t>(uw & 0xFFu));
+            const float w1 = static_cast<float>(static_cast<int8_t>((uw >> 8) & 0xFFu));
+            const float w2 = static_cast<float>(static_cast<int8_t>((uw >> 16) & 0xFFu));
+            const float w3 = static_cast<float>(static_cast<int8_t>((uw >> 24) & 0xFFu));
+            acc = fmaf(w0, xv.x, acc); abs_acc = fmaf(fabsf(w0), fabsf(xv.x), abs_acc);
+            acc = fmaf(w1, xv.y, acc); abs_acc = fmaf(fabsf(w1), fabsf(xv.y), abs_acc);
+            acc = fmaf(w2, xv.z, acc); abs_acc = fmaf(fabsf(w2), fabsf(xv.z), abs_acc);
+            acc = fmaf(w3, xv.w, acc); abs_acc = fmaf(fabsf(w3), fabsf(xv.w), abs_acc);
+        }
+    }
+    const float y_fast = warp_sum(acc) * rsc;
+    const float s_abs = warp_sum(abs_acc) * fabsf(rsc);
+
+    // Sound Higham bound for warp-parallel depth `cols/32 + 6` (`64 + 6 = 70` for `cols = 2048`):
+    // `gamma_70 / (1 - gamma_70) = 4.172e-6`, scaled by >2.39x safety factor (`1.0e-5f`).
+    const float scale_k = (cols <= 2048) ? 1.0e-5f : (static_cast<float>((cols >> 5) + 7) * 1.45e-7f);
+    const float eps = fmaf(scale_k, s_abs, 1e-35f);
+    const float lo = __fsub_rd(y_fast, eps);
+    const float hi = __fadd_ru(y_fast, eps);
+    const uint16_t b_lo = q4_f32_to_bf16_rn(lo);
+    const uint16_t b_hi = q4_f32_to_bf16_rn(hi);
+    int needs_recomp = (b_lo != b_hi) || !(lo == lo) || !(hi == hi) ? 1 : 0;
+    needs_recomp = __shfl_sync(0xFFFFFFFFu, needs_recomp, 0);
+
+    if (!needs_recomp) {
+        if (lane == 0) {
+            y[m_idx * static_cast<size_t>(rows) + static_cast<size_t>(r)] = bf16_to_f32(b_lo);
+            if (stats != nullptr) atomicAdd(&stats[2], 1ull);
+        }
+        return;
+    }
+
+    double dd_hi = 0.0;
+    double dd_lo = 0.0;
+    const double dsc = static_cast<double>(rsc);
+    for (int i = lane; i < n16; i += 32) {
+        const uint4 wv = w4[i];
+        const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4 xv = x4[i * 4 + g];
+            const uint32_t uw = words[g];
+            const double t0 = static_cast<double>(static_cast<int8_t>(uw & 0xFFu)) * dsc * static_cast<double>(xv.x);
+            const double t1 = static_cast<double>(static_cast<int8_t>((uw >> 8) & 0xFFu)) * dsc * static_cast<double>(xv.y);
+            const double t2 = static_cast<double>(static_cast<int8_t>((uw >> 16) & 0xFFu)) * dsc * static_cast<double>(xv.z);
+            const double t3 = static_cast<double>(static_cast<int8_t>((uw >> 24) & 0xFFu)) * dsc * static_cast<double>(xv.w);
+            double s, e;
+            q4_two_sum_f64(dd_hi, t0, s, e); dd_hi = s; dd_lo += e;
+            q4_two_sum_f64(dd_hi, t1, s, e); dd_hi = s; dd_lo += e;
+            q4_two_sum_f64(dd_hi, t2, s, e); dd_hi = s; dd_lo += e;
+            q4_two_sum_f64(dd_hi, t3, s, e); dd_hi = s; dd_lo += e;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const double o_hi = __shfl_down_sync(0xFFFFFFFFu, dd_hi, off);
+        const double o_lo = __shfl_down_sync(0xFFFFFFFFu, dd_lo, off);
+        double s, e;
+        q4_two_sum_f64(dd_hi, o_hi, s, e);
+        dd_hi = s;
+        dd_lo = (dd_lo + o_lo) + e;
+    }
+    if (lane == 0) {
+        const uint16_t b_exact = q4_f64_dd_to_bf16_rn(dd_hi, dd_lo);
+        y[m_idx * static_cast<size_t>(rows) + static_cast<size_t>(r)] = bf16_to_f32(b_exact);
+        if (stats != nullptr) {
+            atomicAdd(&stats[0], 1ull);
+            atomicAdd(&stats[2], 1ull);
+            const double dd_eps = static_cast<double>(s_abs) * 1e-26;
+            const uint16_t c_lo = q4_f64_dd_to_bf16_rn(dd_hi, __dsub_rd(dd_lo, dd_eps));
+            const uint16_t c_hi = q4_f64_dd_to_bf16_rn(dd_hi, __dadd_ru(dd_lo, dd_eps));
+            if (c_lo != c_hi) atomicAdd(&stats[1], 1ull);
+        }
     }
 }
 
