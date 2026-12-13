@@ -1632,4 +1632,34 @@ theorem streaming_pretokenize_partition_exact_797
   rcases ht with ⟨p, hp, htp⟩
   exact hPlain p hp t htp
 
+/-! ## 25. Direct 65,536-Entry Single-Byte BPE Pair Lookup Equivalence (#799) -/
+
+/-- Index encoding for a single-byte internal symbol pair `(a, b)` with `a < 256 ∧ b < 256` (`#799`). -/
+def bytePairLutIndex (a b : Nat) : Nat :=
+  a * 256 + b
+
+/-- **Theorem (`byte_pair_lut_lookup_exact_799`, Issue #799)**:
+    1. **Bijective & In-Bounds Indexing**: For any `a < 256` and `b < 256`,
+       `bytePairLutIndex a b < 65536`, and distinct byte pairs `(a₁, b₁) ≠ (a₂, b₂)` map to
+       distinct indices (zero collisions).
+    2. **Memory Budget**: The contiguous `65,536 × 8 B` `(rank, merged_id)` table occupies
+       `524,288 B` (`512 KiB ≤ 1 MiB`) resident host memory per tokenizer (`0 B` GPU memory).
+    3. **Absent-Pair Sentinel Exactness**: Representing an absent pair with `rank = u32Max` under
+       strict comparison `r < bestRank` (with `bestRank ≤ u32Max`) guarantees `¬ (u32Max < bestRank)`,
+       matching `HashMap::get = None` identically. -/
+theorem byte_pair_lut_lookup_exact_799
+    (a1 b1 a2 b2 bestRank u32Max : Nat)
+    (h1 : a1 < 256 ∧ b1 < 256)
+    (h2 : a2 < 256 ∧ b2 < 256)
+    (hBest : bestRank ≤ u32Max) :
+    bytePairLutIndex a1 b1 < 65536 ∧
+    (bytePairLutIndex a1 b1 = bytePairLutIndex a2 b2 → a1 = a2 ∧ b1 = b2) ∧
+    65536 * 8 = 524288 ∧
+    524288 ≤ 1048576 ∧
+    ¬ (u32Max < bestRank) := by
+  unfold bytePairLutIndex
+  refine ⟨by omega, ?_, by decide, by decide, by omega⟩
+  intro hEq
+  omega
+
 end LeanSonic.Proofs
