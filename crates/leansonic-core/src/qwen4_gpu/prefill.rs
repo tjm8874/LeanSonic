@@ -2777,6 +2777,7 @@ impl Qwen4GpuEngine {
                 self.mask_think_open_if_forbidden(self.d_logits.ptr, 1)?;
                 self.logits_dirty.set(false);
                 self.logits_dirty_forbid.set(false);
+                self.logits_dirty_allow_bitset.set(false);
                 if self.sampling_temp > 0.0 && !self.allow_bitset_active {
                     self.enqueue_sample_rows(last_x_ptr, self.d_logits.ptr, 0, 1, true)?;
                     self.ctx.sync_compute()?;

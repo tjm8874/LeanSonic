@@ -1164,6 +1164,7 @@ pub struct Qwen4GpuEngine {
     d_last_logits_x: DeviceBuf, // F32 [2048] lazy `read_logits()` hidden state (#506)
     logits_dirty: core::cell::Cell<bool>,
     logits_dirty_forbid: core::cell::Cell<bool>,
+    logits_dirty_allow_bitset: core::cell::Cell<bool>,
     cert_head: Option<cert_head::Q4CertHeadGpu>,
     qsa_int_base2_max: bool,
     certified_rounding: bool,
@@ -1189,6 +1190,7 @@ pub struct Qwen4GpuEngine {
     verify_snap: Option<mtp::Q4VerifySnap>,
     pub(super) loop_adapter: Option<crate::qwen4_loop::Qwen4LoopAdapterGpu>,
     d_allow_bitset: Option<DeviceBuf>,
+    d_logits_dirty_allow_bitset: Option<DeviceBuf>,
     allow_bitset_active: bool,
     // Runtime state
     zero_centered: i32,
@@ -1325,6 +1327,7 @@ impl Qwen4GpuEngine {
         self.ctx.sync_compute()?;
         self.logits_dirty.set(false);
         self.logits_dirty_forbid.set(false);
+        self.logits_dirty_allow_bitset.set(false);
         self.has_multilingual_tok.set(false);
         self.spec_windows = 0;
         self.mtp_tree_fires = 0;
@@ -1942,6 +1945,9 @@ impl Qwen4GpuEngine {
         let byte_len = bitset.byte_len();
         if self.d_allow_bitset.is_none() {
             self.d_allow_bitset = Some(DeviceBuf::alloc_zeroed(&self.ctx, byte_len)?);
+        }
+        if self.d_logits_dirty_allow_bitset.is_none() {
+            self.d_logits_dirty_allow_bitset = Some(DeviceBuf::alloc_zeroed(&self.ctx, byte_len)?);
         }
         let dst = self.d_allow_bitset.as_ref().unwrap().ptr;
         unsafe {
@@ -3310,6 +3316,23 @@ impl Qwen4GpuEngine {
     pub fn read_logits(&self) -> Result<Vec<f32>, String> {
         if self.logits_dirty.get() {
             self.lm_head_launch(self.d_last_logits_x.ptr, self.d_logits.ptr, 1)?;
+            if self.logits_dirty_allow_bitset.get() {
+                if let Some(ref db_snap) = self.d_logits_dirty_allow_bitset {
+                    let mut lg = self.d_logits.ptr;
+                    let mut aw = db_snap.ptr;
+                    let mut args: [*mut c_void; 2] = [
+                        (&mut lg as *mut CUdeviceptr).cast(),
+                        (&mut aw as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(
+                        self.fns.mask_logits_allow_bitset,
+                        (Q4_VOCAB / 256) as u32,
+                        1,
+                        256,
+                        &mut args,
+                    )?;
+                }
+            }
             if self.logits_dirty_forbid.get() {
                 let neg_inf_src = unsafe { self.h_step_meta.host_ptr.add(8).cast() };
                 let dst = self.d_logits.ptr
@@ -3327,6 +3350,8 @@ impl Qwen4GpuEngine {
                 }
             }
             self.logits_dirty.set(false);
+            self.logits_dirty_forbid.set(false);
+            self.logits_dirty_allow_bitset.set(false);
         }
         let mut out = vec![0.0f32; Q4_VOCAB];
         self.ctx.sync_compute()?;

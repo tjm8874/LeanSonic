@@ -1070,6 +1070,7 @@ impl Qwen4GpuEngine {
             self.mask_think_open_if_forbidden(logits_c, c)?;
             self.logits_dirty.set(false);
             self.logits_dirty_forbid.set(false);
+            self.logits_dirty_allow_bitset.set(false);
             if self.sampling_temp > 0.0 && !self.allow_bitset_active {
                 for off in (0..c).step_by(16) {
                     let sub = (c - off).min(16);

@@ -30,6 +30,10 @@ pub(crate) struct Q4CertHeadFns {
     pub seed_cutoff: CUfunction,
     pub prune_ballot: CUfunction,
     pub exact_verify: CUfunction,
+    pub proxy_scan_masked: CUfunction,
+    pub seed_cutoff_masked: CUfunction,
+    pub prune_ballot_masked: CUfunction,
+    pub exact_verify_masked: CUfunction,
 }
 
 impl Q4CertHeadFns {
@@ -54,6 +58,10 @@ impl Q4CertHeadFns {
             seed_cutoff: get("q4_cert_head_seed_cutoff")?,
             prune_ballot: get("q4_cert_head_prune_ballot")?,
             exact_verify: get("q4_cert_head_exact_verify")?,
+            proxy_scan_masked: get("q4_cert_head_proxy_scan_mxf4_masked")?,
+            seed_cutoff_masked: get("q4_cert_head_seed_cutoff_masked")?,
+            prune_ballot_masked: get("q4_cert_head_prune_ballot_masked")?,
+            exact_verify_masked: get("q4_cert_head_exact_verify_masked")?,
         })
     }
 }
@@ -586,6 +594,221 @@ impl Q4CertHeadGpu {
             &mut a4,
             "q4_cert_head_exact_verify",
         )
+    }
+
+    /// Issue `#806`: `AllowBitset`-aware greedy `CertHead` (`0-ULP` exact to dense BF16 `lm_head`
+    /// + `q4_mask_logits_allow_bitset` + `forbid_id` + `q4_argmax_vocab`).
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub fn enqueue_greedy_masked(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        w_bf16_ptr: CUdeviceptr,
+        x_f32_ptr: CUdeviceptr,
+        m_rows: usize,
+        out_tokens_ptr: CUdeviceptr,
+        allow_bitset_ptr: CUdeviceptr,
+        forbid_id: i32,
+    ) -> Result<(), String> {
+        self.enqueue_greedy_masked_with_fault(
+            ctx,
+            stream,
+            true,
+            w_bf16_ptr,
+            x_f32_ptr,
+            m_rows,
+            out_tokens_ptr,
+            allow_bitset_ptr,
+            forbid_id,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub fn enqueue_greedy_masked_with_fault(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        mut w_ptr: CUdeviceptr,
+        mut x_ptr: CUdeviceptr,
+        m_rows: usize,
+        mut out_tokens_ptr: CUdeviceptr,
+        mut allow_bitset_ptr: CUdeviceptr,
+        mut forbid_id: i32,
+        mut fault_mode: i32,
+    ) -> Result<(), String> {
+        if m_rows == 0 || m_rows > Q4_CH_MAX_M.min(self.max_m) {
+            return Err(format!(
+                "Q4CertHeadGpu::enqueue_greedy_masked: invalid m_rows={m_rows} (max {})",
+                Q4_CH_MAX_M.min(self.max_m)
+            ));
+        }
+        let m_u32 = m_rows as u32;
+        let mut m_i32 = m_rows as i32;
+
+        let mut ics_p = self.d_inv_chan_scale.ptr;
+        let mut xc_p = self.d_x_codes.ptr;
+        let mut xsc_p = self.d_x_sc.ptr;
+        let mut xgs_p = self.d_x_gs.ptr;
+        let mut nd_p = self.d_nu_delta.ptr;
+        let mut pb_p = self.d_proxy_best.ptr;
+        let mut scnt_p = self.d_suspect_count.ptr;
+        let mut ret_p = self.d_retired_ctas.ptr;
+
+        // Stage 0: 2-term NVFP4 activation quantization + outward `(nu, delta)` + counter reset
+        let mut a0: [*mut c_void; 11] = [
+            (&mut x_ptr as *mut CUdeviceptr).cast(),
+            (&mut ics_p as *mut CUdeviceptr).cast(),
+            (&mut xc_p as *mut CUdeviceptr).cast(),
+            (&mut xsc_p as *mut CUdeviceptr).cast(),
+            (&mut xgs_p as *mut CUdeviceptr).cast(),
+            (&mut nd_p as *mut CUdeviceptr).cast(),
+            (&mut pb_p as *mut CUdeviceptr).cast(),
+            (&mut scnt_p as *mut CUdeviceptr).cast(),
+            (&mut ret_p as *mut CUdeviceptr).cast(),
+            (&mut m_i32 as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.prep_act,
+            (m_u32, 1),
+            256,
+            &mut a0,
+            "q4_cert_head_prep_act_nvfp4",
+        )?;
+
+        // Stage 1 (Masked): `mxf4nvf4.m16n8k64` proxy scan over eligible rows with empty-tile skip
+        let mut pw_p = self.d_proxy_w.ptr;
+        let mut psc_p = self.d_proxy_sc.ptr;
+        let mut rs_p = self.d_row_scale.ptr;
+        let mut hd_p = self.d_hat_d.ptr;
+        let scan_grid_x = ((Q4_VOCAB / 16) / 8) as u32; // 1940
+        let mut a1: [*mut c_void; 12] = [
+            (&mut pw_p as *mut CUdeviceptr).cast(),
+            (&mut psc_p as *mut CUdeviceptr).cast(),
+            (&mut rs_p as *mut CUdeviceptr).cast(),
+            (&mut xc_p as *mut CUdeviceptr).cast(),
+            (&mut xsc_p as *mut CUdeviceptr).cast(),
+            (&mut xgs_p as *mut CUdeviceptr).cast(),
+            (&mut hd_p as *mut CUdeviceptr).cast(),
+            (&mut pb_p as *mut CUdeviceptr).cast(),
+            (&mut allow_bitset_ptr as *mut CUdeviceptr).cast(),
+            (&mut m_i32 as *mut i32).cast(),
+            (&mut forbid_id as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.proxy_scan_masked,
+            (scan_grid_x, 1),
+            256,
+            &mut a1,
+            "q4_cert_head_proxy_scan_mxf4_masked",
+        )?;
+
+        // Stage 2 (Masked): Exact eligible seed evaluation + cutoff `tau` (no fixed ID 0/1)
+        let mut sb_p = self.d_seed_base.ptr;
+        let mut tau_p = self.d_tau.ptr;
+        let mut fb_p = self.d_final_best.ptr;
+        let mut a2: [*mut c_void; 9] = [
+            (&mut w_ptr as *mut CUdeviceptr).cast(),
+            (&mut x_ptr as *mut CUdeviceptr).cast(),
+            (&mut pb_p as *mut CUdeviceptr).cast(),
+            (&mut sb_p as *mut CUdeviceptr).cast(),
+            (&mut tau_p as *mut CUdeviceptr).cast(),
+            (&mut fb_p as *mut CUdeviceptr).cast(),
+            (&mut allow_bitset_ptr as *mut CUdeviceptr).cast(),
+            (&mut forbid_id as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.seed_cutoff_masked,
+            (1, m_u32),
+            256,
+            &mut a2,
+            "q4_cert_head_seed_cutoff_masked",
+        )?;
+
+        // Stage 3 (Masked): Outward-rounded Cauchy-Schwarz ballot prune over eligible rows
+        let mut bd_p = self.d_bounds.ptr;
+        let mut srows_p = self.d_suspect_rows.ptr;
+        let prune_grid_x = Q4_VOCAB.div_ceil(1024) as u32; // 243
+        let mut a3: [*mut c_void; 10] = [
+            (&mut hd_p as *mut CUdeviceptr).cast(),
+            (&mut bd_p as *mut CUdeviceptr).cast(),
+            (&mut nd_p as *mut CUdeviceptr).cast(),
+            (&mut tau_p as *mut CUdeviceptr).cast(),
+            (&mut sb_p as *mut CUdeviceptr).cast(),
+            (&mut srows_p as *mut CUdeviceptr).cast(),
+            (&mut scnt_p as *mut CUdeviceptr).cast(),
+            (&mut allow_bitset_ptr as *mut CUdeviceptr).cast(),
+            (&mut forbid_id as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.prune_ballot_masked,
+            (prune_grid_x, m_u32),
+            256,
+            &mut a3,
+            "q4_cert_head_prune_ballot_masked",
+        )?;
+
+        // Stage 4 (Masked): Exact eligible suspect verification + masked overflow fallback
+        let mut a4: [*mut c_void; 10] = [
+            (&mut w_ptr as *mut CUdeviceptr).cast(),
+            (&mut x_ptr as *mut CUdeviceptr).cast(),
+            (&mut srows_p as *mut CUdeviceptr).cast(),
+            (&mut scnt_p as *mut CUdeviceptr).cast(),
+            (&mut fb_p as *mut CUdeviceptr).cast(),
+            (&mut ret_p as *mut CUdeviceptr).cast(),
+            (&mut out_tokens_ptr as *mut CUdeviceptr).cast(),
+            (&mut allow_bitset_ptr as *mut CUdeviceptr).cast(),
+            (&mut forbid_id as *mut i32).cast(),
+            (&mut fault_mode as *mut i32).cast(),
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.exact_verify_masked,
+            (32, m_u32),
+            256,
+            &mut a4,
+            "q4_cert_head_exact_verify_masked",
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn read_last_suspect_counts(
+        &self,
+        ctx: &CudaContextHandle,
+        m_rows: usize,
+    ) -> Result<Vec<i32>, String> {
+        let mut out = vec![0i32; m_rows];
+        ctx.sync_compute()?;
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(
+                    out.as_mut_ptr().cast(),
+                    self.d_suspect_count.ptr,
+                    m_rows * 4,
+                ),
+                "DtoH(q4_cert_head_suspect_count)",
+            )?;
+        }
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]

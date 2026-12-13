@@ -1007,33 +1007,71 @@ impl Qwen4GpuEngine {
             }
             return self.enqueue_sample_rows(self.d_x.ptr, self.d_logits.ptr, 0, 1, false);
         }
-        if !self.allow_bitset_active && !self.certified_rounding {
+        if !self.certified_rounding && self.sampling_temp <= 0.0 {
             if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                            self.d_last_logits_x.ptr,
-                            self.d_x.ptr,
-                            Q4_D * 4,
-                            self.ctx.compute_stream,
-                        ),
-                        "DtoD(last_logits_x)",
-                    )?;
-                }
                 let forbid_id = if self.forbid_thinking {
                     crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
                 } else {
                     -1
                 };
-                return ch.enqueue_greedy(
-                    &self.ctx,
-                    self.ctx.compute_stream,
-                    w_buf.ptr,
-                    self.d_x.ptr,
-                    1,
-                    self.d_argmax.ptr,
-                    forbid_id,
-                );
+                if !self.allow_bitset_active {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                self.d_last_logits_x.ptr,
+                                self.d_x.ptr,
+                                Q4_D * 4,
+                                self.ctx.compute_stream,
+                            ),
+                            "DtoD(last_logits_x)",
+                        )?;
+                    }
+                    return ch.enqueue_greedy(
+                        &self.ctx,
+                        self.ctx.compute_stream,
+                        w_buf.ptr,
+                        self.d_x.ptr,
+                        1,
+                        self.d_argmax.ptr,
+                        forbid_id,
+                    );
+                } else if let (Some(db), Some(db_snap)) =
+                    (&self.d_allow_bitset, &self.d_logits_dirty_allow_bitset)
+                {
+                    // Issue #806: snapshot `d_allow_bitset` alongside `d_last_logits_x` inside
+                    // CUDA Graph replay so lazy `read_logits()` always restores the exact mask
+                    // active at generation time even after later mask updates/clears.
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                self.d_last_logits_x.ptr,
+                                self.d_x.ptr,
+                                Q4_D * 4,
+                                self.ctx.compute_stream,
+                            ),
+                            "DtoD(last_logits_x)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                db_snap.ptr,
+                                db.ptr,
+                                Q4_VOCAB / 8,
+                                self.ctx.compute_stream,
+                            ),
+                            "DtoD(logits_dirty_allow_bitset)",
+                        )?;
+                    }
+                    return ch.enqueue_greedy_masked(
+                        &self.ctx,
+                        self.ctx.compute_stream,
+                        w_buf.ptr,
+                        self.d_x.ptr,
+                        1,
+                        self.d_argmax.ptr,
+                        db.ptr,
+                        forbid_id,
+                    );
+                }
             }
         }
         self.lm_head_launch(self.d_x.ptr, self.d_logits.ptr, 1)?;
@@ -1214,13 +1252,22 @@ impl Qwen4GpuEngine {
             return Ok(0);
         }
 
-        let used_cert_head = !self.allow_bitset_active
+        let used_masked_cert_head = self.allow_bitset_active
             && !self.certified_rounding
-            && (self.sampling_temp > 0.0
-                || (self.cert_head.is_some() && matches!(self.lm_head, DenseWeight::Bf16(_))));
+            && self.sampling_temp <= 0.0
+            && self.cert_head.is_some()
+            && matches!(self.lm_head, DenseWeight::Bf16(_))
+            && self.d_allow_bitset.is_some()
+            && self.d_logits_dirty_allow_bitset.is_some();
+        let used_cert_head = used_masked_cert_head
+            || (!self.allow_bitset_active
+                && !self.certified_rounding
+                && (self.sampling_temp > 0.0
+                    || (self.cert_head.is_some() && matches!(self.lm_head, DenseWeight::Bf16(_)))));
         self.logits_dirty.set(used_cert_head);
         self.logits_dirty_forbid
             .set(used_cert_head && self.forbid_thinking);
+        self.logits_dirty_allow_bitset.set(used_masked_cert_head);
 
         if self.sampling_temp > 0.0 && !self.allow_bitset_active {
             self.ctx.sync_compute()?;

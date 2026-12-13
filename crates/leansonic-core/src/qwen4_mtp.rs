@@ -3953,6 +3953,7 @@ impl Qwen4GpuEngine {
         self.logits_dirty.set(used_cert_head);
         self.logits_dirty_forbid
             .set(used_cert_head && self.forbid_thinking);
+        self.logits_dirty_allow_bitset.set(false);
 
         // Zero-Copy Dual-Parity Verify State Commit/Rollback (`0 B` SSM DtoD on BOTH full & partial accept!):
         // - `record_verify_forward` keeps `ssm_state` untouched (`P_par`) and writes speculative post-`b` SSM state into `gdn_ssm0` (`P_{1-par}`).

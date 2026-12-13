@@ -706,4 +706,82 @@ theorem tiered_exact_verify_0ulp_equiv
   · rw [hEqSeed]
     exact foldBest_congr_on_list evalPinned vramEval (vramEval vStar) fullVocab hBitEq
 
+-- ============================================================================
+-- 7. Issue `#806`: `AllowBitset`-Aware Masked `CertHead` Soundness & Budget
+-- ============================================================================
+
+/-- Eligible vocabulary subset (`allow[v] && v != forbid_id`). -/
+def eligibleVocab (fullVocab : List Nat) (eligible : Nat → Bool) : List Nat :=
+  fullVocab.filter eligible
+
+/--
+  Theorem 7A (Masked `CertHead` Eligible-Set Exact `0-ULP` Argmax Preservation, Issue `#806`):
+  Suppose:
+  1. `vStar` is an eligible seed (`vStar ∈ fullVocab ∧ eligible vStar = true`) — NEVER an
+     unconditional disallowed fallback ID `0`/`1`.
+  2. Every suspect row in `suspects` is in `fullVocab` and eligible (`eligible v = true`).
+  3. `upperBound v` is a sound upper bound for every eligible row (`(evalRow v).score ≤ upperBound v`).
+  4. Stage 3 keeps every eligible row satisfying `upperBound v ≥ (evalRow vStar).score`
+     (retaining exact ties `U == tau`).
+  Then `stage4Execute` over `(eligibleVocab fullVocab eligible)` (both normal suspect verification
+  and masked overflow full-vocab fallback) returns the **EXACT SAME `ScoredToken` (`score` AND
+  lowest-ID `0-ULP` tie-break)** as full dense evaluation over `eligibleVocab fullVocab eligible`!
+-/
+theorem masked_cert_head_preserves_eligible_argmax_806
+    (evalRow : Nat → ScoredToken)
+    (upperBound : Nat → Int)
+    (eligible : Nat → Bool)
+    (fullVocab suspects : List Nat)
+    (vStar maxSuspectCap : Nat)
+    (hSeedMem : vStar ∈ fullVocab)
+    (hSeedElig : eligible vStar = true)
+    (hSusSub : ∀ v ∈ suspects, v ∈ fullVocab)
+    (hSusElig : ∀ v ∈ suspects, eligible v = true)
+    (hUpperSound : ∀ v ∈ fullVocab, eligible v = true → (evalRow v).score ≤ upperBound v)
+    (hPruneKeep :
+      ∀ v ∈ fullVocab, eligible v = true → upperBound v ≥ (evalRow vStar).score → v ∈ suspects) :
+    stage4Execute evalRow (evalRow vStar) (eligibleVocab fullVocab eligible) suspects maxSuspectCap =
+      foldBest evalRow (evalRow vStar) (eligibleVocab fullVocab eligible) := by
+  have hSeedInElig : vStar ∈ eligibleVocab fullVocab eligible :=
+    List.mem_filter.mpr ⟨hSeedMem, hSeedElig⟩
+  have hSusInElig : ∀ v ∈ suspects, v ∈ eligibleVocab fullVocab eligible := by
+    intro v hv
+    exact List.mem_filter.mpr ⟨hSusSub v hv, hSusElig v hv⟩
+  have hSoundKeep :
+      ∀ v ∈ eligibleVocab fullVocab eligible,
+        (evalRow v).score ≥ (evalRow vStar).score → v ∈ suspects := by
+    intro v hv hScoreGe
+    rcases List.mem_filter.mp hv with ⟨hvFull, hvElig⟩
+    have hUb := hUpperSound v hvFull hvElig
+    have hUbGe : upperBound v ≥ (evalRow vStar).score := by omega
+    exact hPruneKeep v hvFull hvElig hUbGe
+  unfold stage4Execute
+  split
+  · exact certified_lex_argmax_eq_full_exact evalRow
+      (eligibleVocab fullVocab eligible) suspects vStar hSeedInElig hSusInElig hSoundKeep
+  · rfl
+
+/--
+  Theorem 7B (Why Unconditional Fixed Fallback Seed ID `0` Is Unsound Under `AllowBitset`):
+  If token `0` is disallowed (`eligible 0 = false`) with higher score (`100`) than the true
+  eligible winner `1` (`10`), seeding Stage 2 with row `0` raises `tau` to `100`, pruning row `1`
+  and returning disallowed token `0` instead of eligible winner `1`.
+-/
+theorem masked_cert_head_fixed_seed_zero_unsound_806 :
+    let evalRow : Nat → ScoredToken := fun v =>
+      if v == 0 then { score := 100, id := 0 } else { score := 10, id := v }
+    let eligible : Nat → Bool := fun v => v != 0
+    let eligVocab := eligibleVocab [0, 1] eligible
+    foldBest evalRow (evalRow 0) [] ≠ foldBest evalRow (evalRow 1) eligVocab := by
+  decide
+
+/--
+  Theorem 7C (Lazy `read_logits()` Mask Snapshot Device Buffer Budget `<= 64 KiB`, Issue `#806`):
+  For Qwen4's `248,320`-token vocabulary, `d_logits_dirty_allow_bitset` occupies `31,040 B`
+  (`30.3125 KiB`), strictly below the `64 KiB` (`65,536 B`) additional VRAM budget.
+-/
+theorem masked_cert_head_snapshot_vram_budget_806 :
+    (248320 / 8) = 31040 ∧ (248320 / 8) ≤ 65536 := by
+  decide
+
 end LeanSonic.Proofs.CertifiedHead

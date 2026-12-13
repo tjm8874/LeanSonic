@@ -824,6 +824,7 @@ impl Qwen4GpuEngine {
         self.logits_dirty.set(used_cert_head);
         self.logits_dirty_forbid
             .set(used_cert_head && self.forbid_thinking);
+        self.logits_dirty_allow_bitset.set(false);
 
         // Upload `last_row` at `[35]` and `win_path[0..16]` at `[85..101]` (`64 B` async HtoD).
         unsafe {
