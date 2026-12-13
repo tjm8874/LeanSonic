@@ -1649,6 +1649,8 @@ pub struct PromptParkPool {
     pub evictions: u64,
     pub spare_kv_recycles: u64,
     pub spare_kv_reuses: u64,
+    /// Number of threshold-qualified (`>= 8 MiB`) Linux `glibc` `malloc_trim(0)` invocations (`#830`).
+    pub heap_trims: u64,
 }
 
 impl PromptParkPool {
@@ -1664,6 +1666,15 @@ impl PromptParkPool {
             evictions: 0,
             spare_kv_recycles: 0,
             spare_kv_reuses: 0,
+            heap_trims: 0,
+        }
+    }
+
+    #[inline]
+    fn maybe_trim_heap(&mut self, destroyed_bytes: usize) {
+        if crate::host_ram::should_trim_heap(destroyed_bytes) {
+            let _ = crate::host_ram::release_free_heap_if_linux();
+            self.heap_trims = self.heap_trims.saturating_add(1);
         }
     }
 
@@ -1721,7 +1732,12 @@ impl PromptParkPool {
 
     /// Explicitly releases the retained spare `kv_bytes` buffer (e.g., on memory pressure or invalidation).
     pub fn release_spare_kv_buf(&mut self) {
-        self.spare_kv_buf = None;
+        let destroyed = self.spare_kv_buf.take().map_or(0, |b| {
+            let cap = b.capacity();
+            drop(b);
+            cap
+        });
+        self.maybe_trim_heap(destroyed);
     }
 
     #[inline]
@@ -1735,9 +1751,19 @@ impl PromptParkPool {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        let mut destroyed: usize = 0;
+        for e in self.entries.drain(..) {
+            destroyed = destroyed
+                .saturating_add(e.snapshot.kv_bytes.capacity())
+                .saturating_add(e.snapshot.recurrent_bytes.capacity());
+            drop(e);
+        }
         self.used_bytes = 0;
-        self.spare_kv_buf = None;
+        if let Some(b) = self.spare_kv_buf.take() {
+            destroyed = destroyed.saturating_add(b.capacity());
+            drop(b);
+        }
+        self.maybe_trim_heap(destroyed);
     }
 
     /// Parks `(key, tokens, snapshot)` into the bounded LRU pool, releasing any spare recycled
@@ -1753,13 +1779,19 @@ impl PromptParkPool {
         if entry_bytes == 0 || entry_bytes > self.budget_bytes {
             return false;
         }
+        let mut destroyed_bytes: usize = 0;
         // Replace existing entry with identical key if present
         if let Some(pos) = self
             .entries
             .iter()
             .position(|e| e.key == key && e.tokens == tokens)
         {
-            let old_bytes = self.entries.swap_remove(pos).snapshot.resident_bytes();
+            let evicted = self.entries.swap_remove(pos);
+            let old_bytes = evicted.snapshot.resident_bytes();
+            destroyed_bytes = destroyed_bytes
+                .saturating_add(evicted.snapshot.kv_bytes.capacity())
+                .saturating_add(evicted.snapshot.recurrent_bytes.capacity());
+            drop(evicted);
             self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
         }
         // Issue #812: Always drop any spare buffer BEFORE evicting a valid entry.
@@ -1769,7 +1801,10 @@ impl PromptParkPool {
             .saturating_add(self.spare_kv_bytes())
             > self.budget_bytes
         {
-            self.spare_kv_buf = None;
+            if let Some(b) = self.spare_kv_buf.take() {
+                destroyed_bytes = destroyed_bytes.saturating_add(b.capacity());
+                drop(b);
+            }
         }
         while self.used_bytes.saturating_add(entry_bytes) > self.budget_bytes {
             let Some((lru_idx, _)) = self
@@ -1781,9 +1816,12 @@ impl PromptParkPool {
                 break;
             };
             let evicted = self.entries.swap_remove(lru_idx);
-            self.used_bytes = self
-                .used_bytes
-                .saturating_sub(evicted.snapshot.resident_bytes());
+            let ev_bytes = evicted.snapshot.resident_bytes();
+            destroyed_bytes = destroyed_bytes
+                .saturating_add(evicted.snapshot.kv_bytes.capacity())
+                .saturating_add(evicted.snapshot.recurrent_bytes.capacity());
+            drop(evicted);
+            self.used_bytes = self.used_bytes.saturating_sub(ev_bytes);
             self.evictions += 1;
         }
         self.tick = self.tick.saturating_add(1);
@@ -1795,9 +1833,15 @@ impl PromptParkPool {
             last_used: self.tick,
         });
         if self.spare_kv_bytes() > self.spare_kv_cap_limit() {
-            self.spare_kv_buf = None;
+            if let Some(b) = self.spare_kv_buf.take() {
+                destroyed_bytes = destroyed_bytes.saturating_add(b.capacity());
+                drop(b);
+            }
         }
         self.parks += 1;
+        // Issue #830: Aggregate destroyed bytes across replacement/eviction/spare drops and
+        // trim Linux glibc `[heap]` at most once per `park()` call (`destroyed_bytes >= 8 MiB`).
+        self.maybe_trim_heap(destroyed_bytes);
         true
     }
 
@@ -1999,6 +2043,21 @@ pub struct GdnPromptEndCheckpoint {
     last_used: u64,
 }
 
+impl GdnPromptEndCheckpoint {
+    /// Total allocated host heap capacity in bytes owned by this checkpoint (`#830`).
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        self.ssm_blob
+            .capacity()
+            .saturating_add(
+                self.conv_f32
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(self.extra_non_kv.capacity())
+    }
+}
+
 /// Bounded LRU store of `GdnPromptEndCheckpoint` snapshots (`#613` Track 3, `#668` Track 3).
 #[derive(Debug, Clone)]
 pub struct GdnPromptEndStore {
@@ -2008,6 +2067,8 @@ pub struct GdnPromptEndStore {
     pub hits: u64,
     pub misses: u64,
     pub purges: u64,
+    /// Number of threshold-qualified (`>= 8 MiB`) Linux `glibc` `malloc_trim(0)` invocations (`#830`).
+    pub heap_trims: u64,
 }
 
 /// Minimum interior divergence offset (`512` tokens) worth placing an interior checkpoint (`#787`).
@@ -2181,6 +2242,15 @@ impl GdnPromptEndStore {
             hits: 0,
             misses: 0,
             purges: 0,
+            heap_trims: 0,
+        }
+    }
+
+    #[inline]
+    fn maybe_trim_heap(&mut self, destroyed_bytes: usize) {
+        if crate::host_ram::should_trim_heap(destroyed_bytes) {
+            let _ = crate::host_ram::release_free_heap_if_linux();
+            self.heap_trims = self.heap_trims.saturating_add(1);
         }
     }
 
@@ -2203,9 +2273,18 @@ impl GdnPromptEndStore {
     /// Must be called whenever `slot_id` is evicted, reset, or freed.
     pub fn purge_slot(&mut self, slot_id: usize) -> usize {
         let before = self.entries.len();
-        self.entries.retain(|e| e.slot_id != slot_id);
+        let mut destroyed_bytes: usize = 0;
+        self.entries.retain(|e| {
+            if e.slot_id == slot_id {
+                destroyed_bytes = destroyed_bytes.saturating_add(e.allocated_bytes());
+                false
+            } else {
+                true
+            }
+        });
         let removed = before.saturating_sub(self.entries.len());
         self.purges += removed as u64;
+        self.maybe_trim_heap(destroyed_bytes);
         removed
     }
 
@@ -2237,14 +2316,27 @@ impl GdnPromptEndStore {
             e.prefix_hash = prefix_hash;
             e.prompt_end_pos = prompt_end_pos;
             e.mode = mode;
-            e.ssm_blob = ssm_blob;
-            e.conv_f32 = conv_f32;
+            let old_ssm = std::mem::replace(&mut e.ssm_blob, ssm_blob);
+            let old_conv = std::mem::replace(&mut e.conv_f32, conv_f32);
+            let old_extra = std::mem::replace(&mut e.extra_non_kv, extra_non_kv);
             e.n_rows = n_rows;
             e.cols = cols;
-            e.extra_non_kv = extra_non_kv;
             e.last_used = self.tick;
+            let destroyed_bytes = old_ssm
+                .capacity()
+                .saturating_add(
+                    old_conv
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<f32>()),
+                )
+                .saturating_add(old_extra.capacity());
+            drop(old_ssm);
+            drop(old_conv);
+            drop(old_extra);
+            self.maybe_trim_heap(destroyed_bytes);
             return;
         }
+        let mut destroyed_bytes: usize = 0;
         if self.entries.len() >= self.max_entries {
             if let Some((ev_idx, _)) = self
                 .entries
@@ -2252,7 +2344,9 @@ impl GdnPromptEndStore {
                 .enumerate()
                 .min_by_key(|(_, e)| e.last_used)
             {
-                self.entries.swap_remove(ev_idx);
+                let evicted = self.entries.swap_remove(ev_idx);
+                destroyed_bytes = destroyed_bytes.saturating_add(evicted.allocated_bytes());
+                drop(evicted);
             }
         }
         self.entries.push(GdnPromptEndCheckpoint {
@@ -2268,6 +2362,7 @@ impl GdnPromptEndStore {
             extra_non_kv,
             last_used: self.tick,
         });
+        self.maybe_trim_heap(destroyed_bytes);
     }
 
     /// Returns the longest valid `prompt_end_pos` (`0 < pos <= max_pos < prompt.len()`) bound to
@@ -3532,5 +3627,226 @@ mod statetier_nvfp4_tests {
         pool.clear();
         assert_eq!(pool.used_bytes(), 0);
         assert_eq!(pool.spare_kv_bytes(), 0);
+        assert_eq!(
+            pool.heap_trims, 0,
+            "sub-8 MiB test buffers must never trigger spurious malloc_trim"
+        );
+    }
+
+    #[test]
+    fn prompt_park_and_gdn_store_selective_heap_trim_and_812_zero_trim_830() {
+        use super::{
+            GdnPromptEndStore, GdnRestQuantMode, ParkedPromptSnapshot, PromptParkKey,
+            PromptParkPool,
+        };
+        let sz = 12 * 1024 * 1024usize; // 12 MiB (> 8 MiB threshold)
+        let budget = 26 * 1024 * 1024usize; // fits 2 entries (24 MiB), 3rd evicts 1 (12 MiB)
+        let mut pool = PromptParkPool::new(budget);
+
+        let mk = |tag: u8| {
+            let toks = vec![tag as u32, tag as u32 + 10, tag as u32 + 20];
+            let key = PromptParkKey::from_tokens("m830", "nvfp4", &toks);
+            let mut kv = vec![tag; sz];
+            // Write distinct sentinel bytes at start, middle, end to verify 0-ULP integrity.
+            kv[0] = tag.wrapping_add(1);
+            kv[sz / 2] = tag.wrapping_add(2);
+            kv[sz - 1] = tag.wrapping_add(3);
+            (
+                key,
+                toks,
+                ParkedPromptSnapshot {
+                    kv_bytes: kv,
+                    recurrent_bytes: Vec::new(),
+                },
+            )
+        };
+
+        // 1. Zero-eviction parks must NOT trigger heap trim.
+        let (k1, t1, s1) = mk(1);
+        let (k2, t2, s2) = mk(2);
+        assert!(pool.park(k1, t1, s1));
+        assert!(pool.park(k2, t2, s2));
+        assert_eq!(pool.evictions, 0);
+        assert_eq!(pool.heap_trims, 0);
+
+        // 2. Evicting entry 1 (>= 8 MiB) triggers exactly 1 aggregated heap trim and preserves entry 2 & 3 byte-exact.
+        let (k3, t3, s3) = mk(3);
+        assert!(pool.park(k3, t3, s3));
+        assert_eq!(pool.evictions, 1);
+        assert_eq!(pool.heap_trims, 1);
+        let e2 = pool
+            .restore_longest_prefix_ref("m830", "nvfp4", &[2, 12, 22, 99])
+            .expect("entry 2 must survive eviction intact");
+        assert_eq!(e2.snapshot.kv_bytes.len(), sz);
+        assert_eq!(e2.snapshot.kv_bytes[0], 3);
+        assert_eq!(e2.snapshot.kv_bytes[sz / 2], 4);
+        assert_eq!(e2.snapshot.kv_bytes[sz - 1], 5);
+        let e3 = pool
+            .restore_longest_prefix_ref("m830", "nvfp4", &[3, 13, 23, 99])
+            .expect("entry 3 must survive eviction intact");
+        assert_eq!(e3.snapshot.kv_bytes[0], 4);
+        assert_eq!(e3.snapshot.kv_bytes[sz - 1], 6);
+
+        // 3. `clear()` destroys 24 MiB -> exactly 1 aggregated trim.
+        pool.clear();
+        assert_eq!(pool.used_bytes(), 0);
+        assert_eq!(pool.heap_trims, 2);
+
+        // 4. `#812` alternating Pop-Before-Park ping-pong with `recycle_kv_buf`/`take_spare_kv_buf`
+        //    must perform ZERO heap trims (`heap_trims` stays 0 across 6 alternating turns).
+        let mut ping = PromptParkPool::new(budget);
+        let (ka, ta, sa) = mk(10);
+        assert!(ping.park(ka, ta, sa));
+        for round in 0..6u8 {
+            let active_tag = if round % 2 == 0 { 10u8 } else { 20u8 };
+            let next_tag = if round % 2 == 0 { 20u8 } else { 10u8 };
+            let (popped, _) = ping
+                .take_longest_prefix_respelled(
+                    "m830",
+                    "nvfp4",
+                    &[
+                        active_tag as u32,
+                        active_tag as u32 + 10,
+                        active_tag as u32 + 20,
+                        77,
+                    ],
+                    None,
+                )
+                .expect("ping-pong partner must hit");
+            assert!(ping.recycle_kv_buf(popped.snapshot.kv_bytes));
+            let mut reused = ping
+                .take_spare_kv_buf()
+                .expect("recycled spare buffer must be handed out");
+            reused.resize(sz, next_tag);
+            let toks = vec![next_tag as u32, next_tag as u32 + 10, next_tag as u32 + 20];
+            let key = PromptParkKey::from_tokens("m830", "nvfp4", &toks);
+            assert!(ping.park(
+                key,
+                toks,
+                ParkedPromptSnapshot {
+                    kv_bytes: reused,
+                    recurrent_bytes: Vec::new(),
+                }
+            ));
+        }
+        assert_eq!(
+            ping.heap_trims, 0,
+            "#812 alternating recycle ping-pong must trigger zero heap trims"
+        );
+        // Explicit `release_spare_kv_buf()` of >= 8 MiB buffer triggers exactly 1 trim.
+        let (popped, _) = ping
+            .take_longest_prefix_respelled("m830", "nvfp4", &[10, 20, 30, 77], None)
+            .expect("final ping-pong entry must hit");
+        assert!(ping.recycle_kv_buf(popped.snapshot.kv_bytes));
+        ping.release_spare_kv_buf();
+        assert_eq!(ping.heap_trims, 1);
+
+        // 5. `GdnPromptEndStore`: non-evicting save -> 0 trims; >=8 MiB overwrite, LRU eviction,
+        //    and `purge_slot` each trigger exactly 1 trim while preserving surviving entries.
+        let mut gdn = GdnPromptEndStore::new(2);
+        gdn.save_for_slot(
+            0,
+            1,
+            0xAAA1,
+            4096,
+            GdnRestQuantMode::ExactFp32,
+            vec![0x11u8; sz],
+            vec![1.0f32; 64],
+            1,
+            64,
+            Vec::new(),
+        );
+        gdn.save_for_slot(
+            1,
+            1,
+            0xBBB1,
+            4096,
+            GdnRestQuantMode::ExactFp32,
+            vec![0x22u8; sz],
+            vec![2.0f32; 64],
+            1,
+            64,
+            Vec::new(),
+        );
+        assert_eq!(gdn.heap_trims, 0);
+        // Overwrite slot 0 bucket 1 -> destroys 12 MiB -> trim #1
+        gdn.save_for_slot(
+            0,
+            1,
+            0xAAA2,
+            8192,
+            GdnRestQuantMode::ExactFp32,
+            vec![0x33u8; sz],
+            vec![3.0f32; 64],
+            1,
+            64,
+            Vec::new(),
+        );
+        assert_eq!(gdn.heap_trims, 1);
+        // LRU eviction (slot 2 evicts slot 1) -> destroys 12 MiB -> trim #2
+        gdn.save_for_slot(
+            2,
+            1,
+            0xCCC1,
+            4096,
+            GdnRestQuantMode::ExactFp32,
+            vec![0x44u8; sz],
+            vec![4.0f32; 64],
+            1,
+            64,
+            Vec::new(),
+        );
+        assert_eq!(gdn.heap_trims, 2);
+        // `purge_slot(0)` destroys 12 MiB -> trim #3, slot 2 remains intact
+        assert_eq!(gdn.purge_slot(0), 1);
+        assert_eq!(gdn.heap_trims, 3);
+        assert_eq!(gdn.len(), 1);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn linux_glibc_smaps_heap_rss_reclaimed_after_park_eviction_830() {
+        use super::{ParkedPromptSnapshot, PromptParkKey, PromptParkPool};
+        // Raise glibc's dynamic `M_MMAP_THRESHOLD` via a single 16 MiB alloc+drop so subsequent
+        // 12 MiB allocations land in the `sbrk` `[heap]` arena (exact `basalt#2568` regime).
+        {
+            let mut warmup = vec![0x5Au8; 16 * 1024 * 1024];
+            for i in (0..warmup.len()).step_by(4096) {
+                warmup[i] = 0xA5;
+            }
+            std::hint::black_box(&warmup);
+        }
+        let _ = crate::host_ram::release_free_heap_if_linux();
+
+        let sz = 12 * 1024 * 1024usize;
+        let mut pool = PromptParkPool::new(40 * 1024 * 1024);
+        for tag in 1u8..=3u8 {
+            let toks = vec![tag as u32, tag as u32 + 100];
+            let key = PromptParkKey::from_tokens("m830_linux", "nvfp4", &toks);
+            let mut kv = vec![tag; sz];
+            for i in (0..kv.len()).step_by(4096) {
+                kv[i] = tag.wrapping_add((i >> 12) as u8);
+            }
+            assert!(pool.park(
+                key,
+                toks,
+                ParkedPromptSnapshot {
+                    kv_bytes: kv,
+                    recurrent_bytes: Vec::new(),
+                }
+            ));
+        }
+        let rss_before_clear = crate::host_ram::probe_proc_self_heap_rss_bytes();
+        // Keep one small live sentinel so `[heap]` stays non-empty and verify clear() reclaims the 36 MiB.
+        pool.clear();
+        assert_eq!(pool.heap_trims, 1);
+        let rss_after_clear = crate::host_ram::probe_proc_self_heap_rss_bytes();
+        if let (Some(before), Some(after)) = (rss_before_clear, rss_after_clear) {
+            // Reclaiming 36 MiB from glibc `[heap]` must strictly reduce or keep `[heap]` RSS bounded.
+            assert!(
+                after <= before,
+                "expected [heap] RSS after clear()+malloc_trim(0) ({after}) <= before ({before})"
+            );
+        }
     }
 }

@@ -265,6 +265,51 @@ pub struct RestoredPrefix {
     pub recurrent_bytes: Vec<u8>,
 }
 
+/// Future async NVMe writer/reader disk-budget accounting contract (`#830`, clean-room
+/// specification inspired by `jesdga95/basalt#2581` & `Niko1221/Strata#9664`, MIT License).
+///
+/// Enforces the Lean 4 invariant (`HadamardKvStickySlot.lean::async_nvme_budget_and_ram_drain_gate_830`):
+/// `total_disk_bytes + queued_write_bytes + open_read_retained_bytes + new_write <= disk_budget_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsyncDiskBudgetState {
+    pub total_disk_bytes: usize,
+    pub queued_write_bytes: usize,
+    pub open_read_retained_bytes: usize,
+    pub disk_budget_bytes: usize,
+}
+
+impl AsyncDiskBudgetState {
+    /// Total accounted disk footprint including committed segments, queued async writes,
+    /// and unlinked-but-still-open read handles (`basalt#2581`).
+    #[inline]
+    pub const fn accounted_bytes(&self) -> usize {
+        self.total_disk_bytes
+            .saturating_add(self.queued_write_bytes)
+            .saturating_add(self.open_read_retained_bytes)
+    }
+
+    /// Returns `true` iff admitting a new write of `new_write_bytes` keeps the full
+    /// accounted disk footprint within `disk_budget_bytes` (`basalt#2581`).
+    #[inline]
+    pub const fn can_admit_new_write(&self, new_write_bytes: usize) -> bool {
+        self.accounted_bytes().saturating_add(new_write_bytes) <= self.disk_budget_bytes
+    }
+}
+
+/// RAM admission gate helper for future asynchronous SSD eviction (`Strata#9664`, `#830`).
+///
+/// Before rejecting a snapshot on host RAM pressure, callers with an in-flight async SSD
+/// writer must account for (or drain until completion) `pending_writer_release_bytes`
+/// scheduled to be freed once queued writes finish.
+#[inline]
+pub const fn ram_gate_admits_after_writer_drain(
+    avail_ram_bytes: usize,
+    pending_writer_release_bytes: usize,
+    required_bytes: usize,
+) -> bool {
+    avail_ram_bytes.saturating_add(pending_writer_release_bytes) >= required_bytes
+}
+
 /// Content-addressed NVMe persistent prefix cache with 1 MiB deduplicated segments,
 /// `O(L / B)` block-hash chain longest-prefix matching, reference-counted LRU GC,
 /// and SHA-256 corruption detection with safe plain-prefill fallback.
@@ -350,6 +395,21 @@ impl NvmePrefixCache {
     #[inline]
     pub fn total_disk_bytes(&self) -> usize {
         self.total_disk_bytes
+    }
+
+    /// Snapshot current disk usage combined with future async writer/reader reservations (`#830`).
+    #[inline]
+    pub fn async_budget_state(
+        &self,
+        queued_write_bytes: usize,
+        open_read_retained_bytes: usize,
+    ) -> AsyncDiskBudgetState {
+        AsyncDiskBudgetState {
+            total_disk_bytes: self.total_disk_bytes,
+            queued_write_bytes,
+            open_read_retained_bytes,
+            disk_budget_bytes: self.disk_budget_bytes,
+        }
     }
 
     #[inline]
@@ -1236,5 +1296,26 @@ mod streaming_evict_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn async_nvme_budget_and_ram_drain_gate_invariants_830() {
+        let state = AsyncDiskBudgetState {
+            total_disk_bytes: 600,
+            queued_write_bytes: 250,
+            open_read_retained_bytes: 100,
+            disk_budget_bytes: 1000,
+        };
+        assert_eq!(state.accounted_bytes(), 950);
+        // 50 B fits (`600 + 250 + 100 + 50 = 1000 <= 1000`), whereas 51 B is blocked even though
+        // `total_disk_bytes + 51 = 651 <= 1000` (prevents `basalt#2581` overshoot).
+        assert!(state.can_admit_new_write(50));
+        assert!(!state.can_admit_new_write(51));
+
+        // `Strata#9664` RAM drain gate: immediate `avail = 400 < 500`, but draining `150`
+        // pending async-writer release bytes raises available RAM to `550 >= 500` (admitted).
+        assert!(!ram_gate_admits_after_writer_drain(400, 0, 500));
+        assert!(ram_gate_admits_after_writer_drain(400, 150, 500));
+        assert!(!ram_gate_admits_after_writer_drain(400, 99, 500));
     }
 }

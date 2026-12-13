@@ -118,3 +118,103 @@ pub fn probe_available_host_ram_bytes() -> Option<usize> {
 pub fn available_host_ram_bytes() -> usize {
     probe_available_host_ram_bytes().unwrap_or(0)
 }
+
+/// Minimum destroyed host buffer size (`8 MiB`) required before invoking Linux `glibc`
+/// `malloc_trim(0)` (`#830`, mirrored in `HadamardKvStickySlot.lean::heapTrimMinDestroyedBytes`).
+pub const HEAP_TRIM_MIN_DESTROYED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Pure threshold predicate deciding whether a single aggregated eviction/drop destroyed
+/// enough host memory (`>= 8 MiB`) to warrant trimming the Linux `glibc` heap (`#830`).
+///
+/// Guarantees `should_trim_heap(0) == false`, preserving `#812` zero-overhead recycling.
+#[inline]
+pub const fn should_trim_heap(destroyed_bytes: usize) -> bool {
+    destroyed_bytes >= HEAP_TRIM_MIN_DESTROYED_BYTES
+}
+
+/// Reclaim freed arena pages from Linux `glibc` `[heap]` back to the OS (`#830`).
+///
+/// Uses a zero-dependency `extern "C"` binding to `glibc`'s `malloc_trim(0)` on
+/// `target_os = "linux", target_env = "gnu"`. Returns `true` if `malloc_trim(0)`
+/// actually released pages back to the OS, and `false` on non-glibc / non-Linux
+/// platforms (safe no-op).
+#[inline]
+pub fn release_free_heap_if_linux() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc heap maintenance call that only
+        // returns unused top/arena pages to the OS without invalidating any live allocation.
+        unsafe { malloc_trim(0) != 0 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
+}
+
+/// Parse `/proc/self/smaps` text and sum `Rss:` bytes across all `[heap]` mappings (`#830`).
+pub fn parse_proc_smaps_heap_rss_bytes(smaps_txt: &str) -> Option<usize> {
+    let mut in_heap = false;
+    let mut saw_heap = false;
+    let mut total_bytes: usize = 0;
+    for line in smaps_txt.lines() {
+        let first_tok = line.split_whitespace().next().unwrap_or("");
+        if !first_tok.ends_with(':') {
+            in_heap = line.trim_end().ends_with("[heap]");
+            if in_heap {
+                saw_heap = true;
+            }
+        } else if in_heap {
+            if let Some(rest) = line.strip_prefix("Rss:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<usize>() {
+                        total_bytes = total_bytes.saturating_add(kb.saturating_mul(1024));
+                    }
+                }
+            }
+        }
+    }
+    if saw_heap {
+        Some(total_bytes)
+    } else {
+        None
+    }
+}
+
+/// Probe the current process `[heap]` RSS in bytes via `/proc/self/smaps` on Linux (`#830`).
+/// Returns `None` on non-Linux hosts or if `/proc/self/smaps` is unavailable.
+pub fn probe_proc_self_heap_rss_bytes() -> Option<usize> {
+    let txt = std::fs::read_to_string("/proc/self/smaps").ok()?;
+    parse_proc_smaps_heap_rss_bytes(&txt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_trim_threshold_and_smaps_parser_830() {
+        assert!(!should_trim_heap(0));
+        assert!(!should_trim_heap(HEAP_TRIM_MIN_DESTROYED_BYTES - 1));
+        assert!(should_trim_heap(HEAP_TRIM_MIN_DESTROYED_BYTES));
+        assert!(should_trim_heap(32 * 1024 * 1024));
+
+        let mock_smaps = "\
+555555600000-555555700000 rw-p 00000000 00:00 0                          [heap]
+Size:               1024 kB
+Rss:                 512 kB
+Pss:                 512 kB
+7f0000000000-7f0000100000 rw-p 00000000 00:00 0
+Size:               1024 kB
+Rss:                1024 kB
+";
+        assert_eq!(
+            parse_proc_smaps_heap_rss_bytes(mock_smaps),
+            Some(512 * 1024)
+        );
+        assert_eq!(parse_proc_smaps_heap_rss_bytes(""), None);
+    }
+}

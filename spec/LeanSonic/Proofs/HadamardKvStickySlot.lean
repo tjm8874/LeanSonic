@@ -778,4 +778,56 @@ theorem host_park_spare_kv_buf_budget_and_non_eviction_812
   unfold spareKvCapLimit at hSpare
   omega
 
+-- ============================================================================
+-- Issue #830: Selective Linux glibc Heap Trim & Async NVMe Budget Invariants
+-- ============================================================================
+
+/-- Minimum destroyed host bytes (`8 MiB`) required to invoke Linux `glibc` `malloc_trim(0)`
+    (`#830`, mirrored in `crates/leansonic-core/src/host_ram.rs::HEAP_TRIM_MIN_DESTROYED_BYTES`). -/
+def heapTrimMinDestroyedBytes : Nat := 8 * 1024 * 1024
+
+/-- Threshold predicate for selective aggregated heap trimming (`#830`). -/
+def shouldTrimHeap (destroyedBytes : Nat) : Bool :=
+  decide (heapTrimMinDestroyedBytes ≤ destroyedBytes)
+
+/-- **Selective Heap Trim Non-Interference & `#812` Zero-Overhead Theorem (`#830`)**:
+    1. Trimming freed OS arena pages leaves live `used` and `spareCap` unchanged, preserving
+       both `used ≤ budget`, `used + spareCap ≤ budget`, and `spareCap ≤ spareKvCapLimit budget used`.
+    2. On `#812` alternating recycle ping-pong (`destroyedBytes = 0`), `shouldTrimHeap 0 = false`,
+       so zero spurious `malloc_trim` calls occur on the warm reuse path.
+    3. Any eviction/clear destroying `destroyedBytes ≥ 8 MiB` triggers `shouldTrimHeap = true`. -/
+theorem host_park_selective_heap_trim_invariants_830
+    (budget used spareCap destroyedBytes : Nat)
+    (hUsed : used ≤ budget)
+    (hSpare : spareCap ≤ spareKvCapLimit budget used)
+    (hTrim : heapTrimMinDestroyedBytes ≤ destroyedBytes) :
+    used ≤ budget ∧
+    used + spareCap ≤ budget ∧
+    spareCap ≤ spareKvCapLimit budget used ∧
+    shouldTrimHeap 0 = false ∧
+    shouldTrimHeap destroyedBytes = true := by
+  unfold spareKvCapLimit at hSpare ⊢
+  unfold shouldTrimHeap
+  unfold heapTrimMinDestroyedBytes at hTrim ⊢
+  refine ⟨hUsed, ?_, hSpare, by decide, ?_⟩
+  · omega
+  · exact decide_eq_true hTrim
+
+/-- **Async NVMe Disk-Budget Accounting & RAM Drain-Gate Theorem (`#830`)**:
+    Formalizes the clean-room invariants audited from `basalt#2581` and `Strata#9664`:
+    1. If `totalDisk + queuedWrite + openRead + newBytes ≤ diskBudget`, enqueuing `newBytes`
+       keeps total accounted disk usage `totalDisk + (queuedWrite + newBytes) + openRead ≤ diskBudget`
+       and committed-plus-new `totalDisk + newBytes ≤ diskBudget`.
+    2. When immediate host RAM `availRam < required` only because `pendingRelease` bytes are
+       still held by in-flight async SSD writes (`required ≤ availRam + pendingRelease`), waiting
+       for the writer drain restores `required ≤ availRam + pendingRelease` without false rejection. -/
+theorem async_nvme_budget_and_ram_drain_gate_830
+    (totalDisk queuedWrite openRead newBytes diskBudget availRam pendingRelease required : Nat)
+    (hDisk : totalDisk + queuedWrite + openRead + newBytes ≤ diskBudget)
+    (hDrain : required ≤ availRam + pendingRelease) :
+    totalDisk + (queuedWrite + newBytes) + openRead ≤ diskBudget ∧
+    totalDisk + newBytes ≤ diskBudget ∧
+    required ≤ availRam + pendingRelease := by
+  omega
+
 end LeanSonic.Proofs
