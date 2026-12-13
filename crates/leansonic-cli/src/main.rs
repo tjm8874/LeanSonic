@@ -1381,13 +1381,20 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             if !loaded_df2 {
                 let _ = gpu.load_mtp()?;
             } else {
-                let want_tree = tree_spec_opt.unwrap_or(false);
+                // Issue #767: Auto-enable rollback-free WeaverTree on `--spec auto` (gated by
+                // `!(df2_wins >= 4 && df2_ema >= 3.10)` inside `qwen4_mtp.rs` so high-EMA
+                // structured spans have `0.0%` tree overhead). Load optional 1-layer MTP only when
+                // `>= 2.5 GiB` VRAM is free; 16 GB cards still get zero-VRAM `alt_step0` rescues.
+                let want_tree = tree_spec_opt.unwrap_or(spec_auto);
                 let vram_ok = gpu.spilled_layers == 0
                     && gpu
                         .ctx
                         .mem_info()
                         .is_ok_and(|(free, _)| free >= 2_500_000_000);
-                gpu.tree_spec_enabled = want_tree && vram_ok && gpu.load_mtp().unwrap_or(false);
+                if want_tree && vram_ok {
+                    let _ = gpu.load_mtp();
+                }
+                gpu.tree_spec_enabled = want_tree;
                 gpu.weaver_tree_enabled = !tree_spec_legacy;
                 gpu.taps_budget_max = taps_budget_opt;
                 gpu.tree_spec_tau = tree_tau_opt;

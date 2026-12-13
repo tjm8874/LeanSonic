@@ -124,7 +124,10 @@ impl Clock2Ring {
 }
 
 struct Df2CompactVocab {
-    ids: DeviceBuf, // I32 [cap] (`-1` for unused dynamic context slots)
+    ids: DeviceBuf,                 // I32 [cap] (`-1` for unused dynamic context slots)
+    pinned_ring_ids: PinnedHostBuf, // Host-pinned I32 [extra_cap] staging for async H2D on `compute_stream` (`#767`)
+    ev_ring_h2d: CUevent, // Signals completion of prior async ring-ID H2D before reusing `pinned_ring_ids`
+    ring_h2d_pending: bool,
     ring: Clock2Ring,
     tok_to_slot: Vec<u16>, // [Q4_DF2_VOCAB]: `u16::MAX` if not in dynamic ring, else `0..extra_cap`
     cap: usize,
@@ -1224,11 +1227,22 @@ impl Qwen4DFlash2Drafter {
         ctx.sync_compute()?;
         let base_seen = seen.clone();
         let extra_cap = cap - valid_base;
+        let pinned_ring_ids = PinnedHostBuf::alloc_zeroed(ctx, extra_cap.max(1) * 4)?;
+        let mut ev_ring_h2d: CUevent = core::ptr::null_mut();
+        unsafe {
+            check_cu(
+                (ctx.api.cuEventCreate)(&mut ev_ring_h2d, CU_EVENT_DISABLE_TIMING),
+                "cuEventCreate(df2_ev_ring_h2d)",
+            )?;
+        }
         Ok((
             codes,
             scales,
             Df2CompactVocab {
                 ids,
+                pinned_ring_ids,
+                ev_ring_h2d,
+                ring_h2d_pending: false,
                 ring: Clock2Ring::new(extra_cap),
                 tok_to_slot: vec![u16::MAX; Q4_DF2_VOCAB],
                 cap,
@@ -1308,7 +1322,22 @@ impl Qwen4DFlash2Drafter {
         } else {
             Q4_DF2_D / 2
         };
-        // Upload contiguous dirty slot spans in batched H2D + GPU quantization calls.
+        // Issue #767: Stage dirty CLOCK-2 ring IDs into host-pinned memory and upload via
+        // `cuMemcpyHtoDAsync_v2` on `compute_stream` (ZERO legacy Stream-0 transfer or
+        // `cuStreamSynchronize(null)` stall!). Synchronize `ev_ring_h2d` before overwriting
+        // `pinned_ring_ids` only if a prior async upload might still be in flight.
+        if cv.ring_h2d_pending {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuEventSynchronize)(cv.ev_ring_h2d),
+                    "cuEventSynchronize(df2_ev_ring_h2d)",
+                )?;
+            }
+            cv.ring_h2d_pending = false;
+        }
+        let pinned_ids_mut = unsafe {
+            core::slice::from_raw_parts_mut(cv.pinned_ring_ids.host_ptr.cast::<i32>(), extra_cap)
+        };
         let mut i = 0usize;
         while i < dirty_slots.len() {
             let start = dirty_slots[i];
@@ -1320,22 +1349,16 @@ impl Qwen4DFlash2Drafter {
             let chunk_len = end - start;
             let dst_row = cv.base + start;
             let ids_off = cv.ids.ptr + (dst_row * 4) as u64;
+            pinned_ids_mut[start..end].copy_from_slice(&cv.ring.slots[start..end]);
             unsafe {
                 check_cu(
-                    (self.ctx.api.cuMemcpyHtoD_v2)(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                         ids_off,
-                        cv.ring.slots[start..end].as_ptr().cast(),
+                        pinned_ids_mut[start..end].as_ptr().cast(),
                         chunk_len * 4,
+                        self.ctx.compute_stream,
                     ),
-                    "cuMemcpyHtoD(df2_compact_ids_clock2)",
-                )?;
-                // Issue #732: `cuMemcpyHtoD_v2` runs on legacy stream 0 and returns early via
-                // driver host staging for small transfers (`<= 64 KiB`, e.g. 1-token `4 B` ring
-                // inserts). Synchronize stream 0 before launching `quant_head_rows` on the
-                // `CU_STREAM_NON_BLOCKING` `compute_stream` so it never reads stale `-1` IDs.
-                check_cu(
-                    (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
-                    "cuStreamSynchronize(legacy after df2_compact_ids_clock2)",
+                    "cuMemcpyHtoDAsync(df2_compact_ids_clock2)",
                 )?;
             }
             let codes_off = codes.ptr + (dst_row * row_bytes) as u64;
@@ -1353,6 +1376,13 @@ impl Qwen4DFlash2Drafter {
             cv.n = cv.n.max(dst_row + chunk_len);
             i += 1;
         }
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(cv.ev_ring_h2d, self.ctx.compute_stream),
+                "cuEventRecord(df2_ev_ring_h2d)",
+            )?;
+        }
+        cv.ring_h2d_pending = true;
         Ok(())
     }
 
@@ -1418,13 +1448,31 @@ impl Qwen4DFlash2Drafter {
         if let Some(cv) = &mut self.compact_vocab {
             if cv.n > cv.base || cv.ring.cursor != 0 {
                 let clear_cnt = cv.cap - cv.base;
-                unsafe {
-                    let _ = (self.ctx.api.cuMemsetD8_v2)(
-                        cv.ids.ptr + (cv.base * 4) as u64,
-                        0xFF,
-                        clear_cnt * 4,
-                    );
-                    let _ = (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut());
+                if cv.ring_h2d_pending {
+                    unsafe {
+                        let _ = (self.ctx.api.cuEventSynchronize)(cv.ev_ring_h2d);
+                    }
+                    cv.ring_h2d_pending = false;
+                }
+                if clear_cnt > 0 {
+                    let pinned_ids_mut = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            cv.pinned_ring_ids.host_ptr.cast::<i32>(),
+                            clear_cnt,
+                        )
+                    };
+                    pinned_ids_mut.fill(-1i32);
+                    unsafe {
+                        let _ = (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            cv.ids.ptr + (cv.base * 4) as u64,
+                            pinned_ids_mut.as_ptr().cast(),
+                            clear_cnt * 4,
+                            self.ctx.compute_stream,
+                        );
+                        let _ =
+                            (self.ctx.api.cuEventRecord)(cv.ev_ring_h2d, self.ctx.compute_stream);
+                    }
+                    cv.ring_h2d_pending = true;
                 }
                 for &old_id in &cv.ring.slots {
                     if old_id >= 0 {
@@ -1571,16 +1619,13 @@ impl Qwen4DFlash2Drafter {
             let nbytes = rows * row_bytes;
             unsafe {
                 check_cu(
-                    (self.ctx.api.cuMemcpyHtoD_v2)(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                         base_ptr + (slot_off * row_bytes) as u64,
                         src[*c..*c + nbytes].as_ptr().cast(),
                         nbytes,
+                        self.ctx.compute_stream,
                     ),
-                    "cuMemcpyHtoD(df2_restore_ring)",
-                )?;
-                check_cu(
-                    (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
-                    "cuStreamSynchronize(legacy after df2_restore_ring)",
+                    "cuMemcpyHtoDAsync(df2_restore_ring)",
                 )?;
             }
             *c += nbytes;
@@ -2759,7 +2804,7 @@ impl Qwen4DFlash2Drafter {
                 let (mut pxq, mut pxs, mut kb) = (s.xq.ptr, s.xs.ptr, self.kv_bf16 as i32);
                 let mut ic = self.is_causal as i32;
                 let mut psm = step_meta_ptr;
-                if hi.saturating_sub(lo) > 192 {
+                if hi.saturating_sub(lo) > 512 {
                     let mut psp = s.attn_split.ptr;
                     let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp, psm, ic];
                     self.launch(stream, self.fns.attn_gqa8x8_split, (2, 16, 2), 512, &mut a1)?;
@@ -2959,7 +3004,7 @@ impl Qwen4DFlash2Drafter {
         if can_graph {
             let gkey = 1u32
                 | ((use_shortlist as u32) << 1)
-                | (((hi.saturating_sub(lo) > 192) as u32) << 2);
+                | (((hi.saturating_sub(lo) > 512) as u32) << 2);
             if self.draft_graph_key[self.cur][n] != gkey {
                 self.draft_graphs[self.cur][n] = None;
             }
@@ -3028,28 +3073,6 @@ impl Qwen4DFlash2Drafter {
         if n == 0 {
             return (Vec::new(), None, None, None);
         }
-        let (eff_step0_tau, eff_tail_tau, eff_tau) = if self.fixed_k {
-            (0.0f32, 0.0f32, 0.0f32)
-        } else if self.has_env_tau {
-            (self.step_tau, self.step_tau, self.tau)
-        } else if self.sampling_temp > 0.0 {
-            if self.gate.ema_acc >= 3.1 {
-                (0.08f32, 0.08f32, 0.02f32)
-            } else if self.gate.ema_acc >= 1.5 {
-                (0.24f32, 0.36f32, 0.16f32)
-            } else {
-                (0.28f32, 0.44f32, 0.24f32)
-            }
-        } else if self.gate.ema_acc >= 5.0 {
-            (0.05f32, 0.05f32, 0.01f32)
-        } else if self.gate.ema_acc >= 3.1 {
-            (0.12f32, 0.26f32, 0.14f32)
-        } else if self.gate.ema_acc >= 1.5 {
-            (0.16f32, 0.34f32, 0.20f32)
-        } else {
-            (0.20f32, 0.40f32, 0.26f32)
-        };
-
         let mut out = Vec::with_capacity(n);
         let mut raw_step0: Option<(u32, f32)> = None;
         let mut alt_step0: Option<(u32, f32)> = None;
@@ -3063,6 +3086,29 @@ impl Qwen4DFlash2Drafter {
             let q_base = base.add(128).cast::<i32>();
             let id0 = core::ptr::read_volatile(ids_ptr);
             let cf0 = core::ptr::read_volatile(conf_ptr);
+            let (eff_step0_tau, eff_tail_tau, eff_tau) = if self.fixed_k {
+                (0.0f32, 0.0f32, 0.0f32)
+            } else if self.has_env_tau {
+                (self.step_tau, self.step_tau, self.tau)
+            } else if self.sampling_temp > 0.0 {
+                if self.gate.ema_acc >= 3.1 {
+                    (0.08f32, 0.08f32, 0.02f32)
+                } else if self.gate.ema_acc >= 1.5 {
+                    (0.24f32, 0.36f32, 0.16f32)
+                } else {
+                    (0.28f32, 0.44f32, 0.24f32)
+                }
+            } else if self.gate.ema_acc >= 5.0 {
+                (0.05f32, 0.05f32, 0.01f32)
+            } else if self.gate.ema_acc >= 3.1 && cf0 >= 0.80 {
+                (0.12f32, 0.26f32, 0.14f32)
+            } else {
+                // Issue #767: Tighten draft truncation on low-EMA (`ema < 3.1`) or low-confidence
+                // cold-start windows (`ema < 5.0 && cf0 < 0.80`) with `step0_tau = 0.50` so
+                // sub-50% DFlash2 windows trigger teacher-forced MTP + WeaverTree rescue while
+                // high-confidence structured spans stay full-width (`0.0%` tree fires).
+                (0.50f32, 0.50f32, 0.30f32)
+            };
             if (0..Q4_DF2_VOCAB as i32).contains(&id0) {
                 raw_step0 = Some((id0 as u32, cf0));
             }
@@ -3813,37 +3859,38 @@ mod df2_ring_park_tests_694 {
 
     #[test]
     fn df2_stream0_uploads_sync_before_nonblocking_compute_732() {
-        // Real Red->Green regression (#732): `note_tokens`, `reset`, and `restore_cur_seq_ring`
-        // write `cv.ids` / `cv.ring_ids` via legacy Stream-0 `cuMemcpyHtoD_v2` / `cuMemsetD8_v2`.
-        // Because `compute_stream` is `CU_STREAM_NON_BLOCKING`, every legacy Stream-0 upload MUST
-        // synchronize Stream 0 before returning or launching `quant_head_rows` on `compute_stream`!
+        // Real Red->Green regression (#732 -> #767): `note_tokens`, `reset`, and
+        // `restore_cur_seq_ring` MUST upload exclusively via `cuMemcpyHtoDAsync_v2` on
+        // `self.ctx.compute_stream` (ZERO legacy Stream-0 `cuMemcpyHtoD_v2` / `cuMemsetD8_v2`
+        // or `cuStreamSynchronize(null)` stalls!) and synchronize `ev_ring_h2d` before reusing
+        // host-pinned `pinned_ring_ids`.
         let src = include_str!("qwen4_dflash2.rs");
-        for (sig, expected_call) in [
-            ("pub fn note_tokens(", "cuMemcpyHtoD_v2"),
-            (
-                "pub fn reset(&mut self) {\n        self.ctx_end = 0;",
-                "cuMemsetD8_v2",
-            ),
-            ("pub fn restore_cur_seq_ring(", "cuMemcpyHtoD_v2"),
+        for sig in [
+            "pub fn note_tokens(",
+            "pub fn reset(&mut self) {\n        self.ctx_end = 0;",
+            "pub fn restore_cur_seq_ring(",
         ] {
             let start = src
                 .find(sig)
                 .unwrap_or_else(|| panic!("missing method {sig}"));
-            let body = &src[start..(start + 3500).min(src.len())];
-            let upload_pos = body
-                .find(expected_call)
-                .unwrap_or_else(|| panic!("{sig} missing {expected_call}"));
-            let sync_pos = body[upload_pos..]
-                .find("cuStreamSynchronize)(core::ptr::null_mut())")
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{sig} missing legacy Stream-0 cuStreamSynchronize(null) after {expected_call} (#732)"
-                    )
-                });
+            let body = &src[start..(start + 5000).min(src.len())];
             assert!(
-                sync_pos < 1200,
-                "{sig} Stream-0 sync too far from {expected_call}"
+                body.contains("cuMemcpyHtoDAsync_v2") && body.contains("self.ctx.compute_stream"),
+                "{sig} must upload asynchronously on self.ctx.compute_stream (#767)"
+            );
+            assert!(
+                !body.contains("cuMemcpyHtoD_v2")
+                    && !body.contains("cuMemsetD8_v2")
+                    && !body.contains("cuStreamSynchronize)(core::ptr::null_mut())"),
+                "{sig} must not invoke legacy Stream-0 copy/memset/sync (#767)"
             );
         }
+        let nt_start = src.find("pub fn note_tokens(").unwrap();
+        let nt_body = &src[nt_start..(nt_start + 5000).min(src.len())];
+        assert!(
+            nt_body.contains("cuEventSynchronize)(cv.ev_ring_h2d)")
+                && nt_body.contains("cuEventRecord)(cv.ev_ring_h2d, self.ctx.compute_stream)"),
+            "note_tokens must guard pinned_ring_ids reuse with ev_ring_h2d (#767)"
+        );
     }
 }
