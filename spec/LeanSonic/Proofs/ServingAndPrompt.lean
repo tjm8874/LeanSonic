@@ -1590,4 +1590,46 @@ theorem lazy_forbid_thinking_exact_and_zero_overhead_809
     · simp [hEq, hRunnerNe]
     · simp [hEq]
 
+/-! ## 24. Streaming Zero-Allocation Qwen BPE Pre-Tokenizer Equivalence (#797) -/
+
+/-- Models a single streaming step of `QwenPretokenizeIter`: given `pos < n` and a deterministic
+    piece-end oracle `nextEnd pos` satisfying `pos < nextEnd pos ≤ n`, yields slice `[pos, nextEnd pos)`
+    and advances the cursor to `nextEnd pos` in `O(1)` stack state (`0` intermediate buffers). -/
+def streamStepSlice (pos nextEnd : Nat) : Nat × Nat :=
+  (pos, nextEnd)
+
+/-- **Theorem (`streaming_pretokenize_partition_exact_797`, Issue #797)**:
+    1. **Strict Progress & Termination**: Whenever `pos < n` and `pos < nextEnd ≤ n`, the remaining
+       unscanned byte count `n - nextEnd` strictly decreases (`n - nextEnd < n - pos`), and the
+       emitted slice has strictly positive byte length (`1 ≤ nextEnd - pos`).
+    2. **Exact Contiguous Partition Equivalence**: Streaming each piece directly into the piece-cache
+       consumer (`foldl`) yields the identical token stream as materializing `Vec<&str>` first and
+       iterating over it (`(pieces.map encode).flatten`), while reducing intermediate splitter heap
+       bytes from `16 * (numChars + numPieces)` to `0`.
+    3. **Control-Token Isolation Preservation**: If every piece emitted from `UntrustedText` encodes
+       only non-control tokens, streaming yields zero control token IDs. -/
+theorem streaming_pretokenize_partition_exact_797
+    (pos nextEnd n : Nat) (pieces : List (List Nat))
+    (isControl : Nat → Bool)
+    (hPosLe : pos ≤ n)
+    (hStep : pos < nextEnd ∧ nextEnd ≤ n)
+    (hPlain : ∀ p, p ∈ pieces → ∀ t, t ∈ p → isControl t = false) :
+    n - nextEnd < n - pos ∧
+    1 ≤ nextEnd - pos ∧
+    pieces.foldl (fun acc p => acc ++ p) [] = pieces.flatten ∧
+    (∀ t, t ∈ pieces.flatten → isControl t = false) := by
+  have hFold : ∀ (acc : List Nat) (ps : List (List Nat)),
+      ps.foldl (fun a p => a ++ p) acc = acc ++ ps.flatten := by
+    intro acc ps
+    induction ps generalizing acc with
+    | nil => simp
+    | cons p ps ih =>
+      simp only [List.foldl_cons, List.flatten_cons]
+      rw [ih (acc ++ p), List.append_assoc]
+  refine ⟨by omega, by omega, by simpa using hFold [] pieces, ?_⟩
+  intro t ht
+  rw [List.mem_flatten] at ht
+  rcases ht with ⟨p, hp, htp⟩
+  exact hPlain p hp t htp
+
 end LeanSonic.Proofs

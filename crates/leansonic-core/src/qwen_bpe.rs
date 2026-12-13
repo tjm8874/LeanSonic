@@ -938,7 +938,7 @@ impl QwenBpeTokenizer {
         scratch: &mut BpeLongScratch,
         mut cache: Option<&mut BpePieceCache<'a>>,
     ) {
-        for piece in split_qwen_pretokenize(text) {
+        for piece in QwenPretokenizeIter::new(text) {
             let bytes = piece.as_bytes();
             let cache_slot = if bytes.len() >= BPE_PIECE_CACHE_MIN_PIECE_BYTES
                 && bytes.len() <= BPE_PIECE_CACHE_MAX_PIECE_BYTES
@@ -1245,8 +1245,197 @@ impl QwenBpeTokenizer {
     }
 }
 
-/// Qwen/GPT-4 style pre-tokenizer: splits digits individually (`\p{N}` single-digit in Qwen!),
-/// optional leading space + letters, optional leading space + punctuation, and newline/space runs.
+/// Zero-allocation streaming Qwen/GPT-4 pre-tokenizer (`Issue #797`).
+///
+/// Yields the exact same `&'a str` slices as the reference [`split_qwen_pretokenize`] without
+/// allocating intermediate `Vec<(usize, char)>` or `Vec<&str>` buffers (`size_of == 24 B`,
+/// `0` heap allocations). Uses an inline ASCII fast-path (`b < 0x80`) and falls back to exact
+/// Unicode `char::is_numeric` / `is_alphabetic` / `is_whitespace` classification for multi-byte
+/// UTF-8 code points (preserving dual-property code points such as `Ⅻ` U+216B).
+struct QwenPretokenizeIter<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+#[inline(always)]
+fn is_ascii_unicode_whitespace(b: u8) -> bool {
+    // Matches `char::is_whitespace` identically for all `0u8..=127u8` (including VT `0x0B`).
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+impl<'a> QwenPretokenizeIter<'a> {
+    #[inline]
+    fn new(text: &'a str) -> Self {
+        Self { text, pos: 0 }
+    }
+
+    #[inline]
+    fn advance_alpha_run(&self, mut p: usize) -> usize {
+        let bytes = self.text.as_bytes();
+        let len = bytes.len();
+        while p < len {
+            let b = bytes[p];
+            if b < 0x80 {
+                if b.is_ascii_alphabetic() {
+                    p += 1;
+                } else {
+                    break;
+                }
+            } else if let Some(ch) = self.text[p..].chars().next() {
+                if ch.is_alphabetic() {
+                    p += ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        p
+    }
+
+    #[inline]
+    fn advance_punct_run(&self, mut p: usize) -> usize {
+        let bytes = self.text.as_bytes();
+        let len = bytes.len();
+        while p < len {
+            let b = bytes[p];
+            if b < 0x80 {
+                if !is_ascii_unicode_whitespace(b)
+                    && !b.is_ascii_alphabetic()
+                    && !b.is_ascii_digit()
+                {
+                    p += 1;
+                } else {
+                    break;
+                }
+            } else if let Some(ch) = self.text[p..].chars().next() {
+                if !ch.is_whitespace() && !ch.is_alphabetic() && !ch.is_numeric() {
+                    p += ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        p
+    }
+
+    #[inline]
+    fn advance_whitespace_run(&self, mut p: usize) -> usize {
+        let bytes = self.text.as_bytes();
+        let len = bytes.len();
+        while p < len {
+            let b = bytes[p];
+            if b < 0x80 {
+                if !is_ascii_unicode_whitespace(b) || b == b'\r' || b == b'\n' {
+                    break;
+                }
+                // Leave trailing single space if followed by letter/punct so ` word` attaches.
+                if b == b' ' && p + 1 < len {
+                    let b1 = bytes[p + 1];
+                    if b1 < 0x80 {
+                        if !is_ascii_unicode_whitespace(b1) && !b1.is_ascii_digit() {
+                            break;
+                        }
+                    } else if let Some(c1) = self.text[p + 1..].chars().next() {
+                        if !c1.is_whitespace() && !c1.is_numeric() {
+                            break;
+                        }
+                    }
+                }
+                p += 1;
+            } else if let Some(ch) = self.text[p..].chars().next() {
+                if !ch.is_whitespace() {
+                    break;
+                }
+                p += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        p
+    }
+}
+
+impl<'a> Iterator for QwenPretokenizeIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        let bytes = self.text.as_bytes();
+        let len = bytes.len();
+        let start = self.pos;
+        if start >= len {
+            return None;
+        }
+        let b0 = bytes[start];
+        let p = if b0 < 0x80 {
+            if b0 == b'\r' || b0 == b'\n' {
+                let mut q = start + 1;
+                while q < len && (bytes[q] == b'\r' || bytes[q] == b'\n') {
+                    q += 1;
+                }
+                q
+            } else if b0.is_ascii_digit() {
+                // Qwen split_digits = individual digits.
+                start + 1
+            } else if b0.is_ascii_alphabetic() {
+                self.advance_alpha_run(start + 1)
+            } else if b0 == b' ' {
+                if start + 1 < len {
+                    let b1 = bytes[start + 1];
+                    if b1 < 0x80 {
+                        if b1.is_ascii_alphabetic() {
+                            self.advance_alpha_run(start + 2)
+                        } else if !is_ascii_unicode_whitespace(b1) && !b1.is_ascii_digit() {
+                            self.advance_punct_run(start + 2)
+                        } else {
+                            self.advance_whitespace_run(start + 1)
+                        }
+                    } else if let Some(c1) = self.text[start + 1..].chars().next() {
+                        let l1 = c1.len_utf8();
+                        if c1.is_alphabetic() {
+                            self.advance_alpha_run(start + 1 + l1)
+                        } else if !c1.is_whitespace() && !c1.is_numeric() {
+                            self.advance_punct_run(start + 1 + l1)
+                        } else {
+                            self.advance_whitespace_run(start + 1)
+                        }
+                    } else {
+                        start + 1
+                    }
+                } else {
+                    start + 1
+                }
+            } else if is_ascii_unicode_whitespace(b0) {
+                self.advance_whitespace_run(start + 1)
+            } else {
+                self.advance_punct_run(start + 1)
+            }
+        } else {
+            let ch = self.text[start..].chars().next()?;
+            let next_pos = start + ch.len_utf8();
+            if ch.is_numeric() {
+                next_pos
+            } else if ch.is_alphabetic() {
+                self.advance_alpha_run(next_pos)
+            } else if ch.is_whitespace() {
+                self.advance_whitespace_run(next_pos)
+            } else {
+                self.advance_punct_run(next_pos)
+            }
+        };
+
+        self.pos = p;
+        Some(&self.text[start..p])
+    }
+}
+
+/// Reference Qwen/GPT-4 pre-tokenizer (retained under `#[cfg(test)]` as differential oracle
+/// for [`QwenPretokenizeIter`], `Issue #797`).
+#[cfg(test)]
 fn split_qwen_pretokenize(text: &str) -> Vec<&str> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut pieces = Vec::new();
@@ -2512,6 +2701,415 @@ mod tests {
                 ref_ids.len(),
                 h1 + m1,
                 h4 + m4
+            );
+        }
+    }
+
+    #[test]
+    fn stream_pretokenize_797_exhaustive_and_edge_cases() {
+        // 1. Constant O(1) stack footprint (24 B on 64-bit: `&str` + `usize`, 0 heap allocs).
+        assert_eq!(
+            std::mem::size_of::<QwenPretokenizeIter<'_>>(),
+            std::mem::size_of::<&str>() + std::mem::size_of::<usize>()
+        );
+
+        // 2. Exact ASCII 0..=127 predicate equivalence with `char::is_*`.
+        for b in 0u8..=127u8 {
+            let ch = b as char;
+            assert_eq!(
+                is_ascii_unicode_whitespace(b),
+                ch.is_whitespace(),
+                "ASCII whitespace mismatch at 0x{b:02X}"
+            );
+            assert_eq!(
+                b.is_ascii_alphabetic(),
+                ch.is_alphabetic(),
+                "ASCII alpha mismatch at 0x{b:02X}"
+            );
+            assert_eq!(
+                b.is_ascii_digit(),
+                ch.is_numeric(),
+                "ASCII numeric mismatch at 0x{b:02X}"
+            );
+        }
+
+        let assert_exact_ranges = |s: &str, label: &str| {
+            let base = s.as_ptr() as usize;
+            let ref_pieces = split_qwen_pretokenize(s);
+            let got_pieces: Vec<&str> = QwenPretokenizeIter::new(s).collect();
+            assert_eq!(
+                got_pieces.len(),
+                ref_pieces.len(),
+                "{label}: piece count mismatch"
+            );
+            let mut covered = 0usize;
+            for (idx, (g, r)) in got_pieces.iter().zip(ref_pieces.iter()).enumerate() {
+                let g_start = g.as_ptr() as usize - base;
+                let r_start = r.as_ptr() as usize - base;
+                assert_eq!(
+                    (g_start, g.len()),
+                    (r_start, r.len()),
+                    "{label}: range mismatch at piece {idx}: got={g:?} ref={r:?}"
+                );
+                assert_eq!(g_start, covered, "{label}: non-contiguous piece at {idx}");
+                covered += g.len();
+            }
+            assert_eq!(covered, s.len(), "{label}: incomplete coverage");
+        };
+
+        // 3. Exhaustive check over all 299,593 sequences of length 0..=6 from the 8-char alphabet
+        //    covering dual-property `Ⅻ` (numeric & alphabetic), ASCII letter/digit/punct/space/tab/CR/LF.
+        const ALPHA: [char; 8] = ['a', '3', 'Ⅻ', '!', ' ', '\t', '\r', '\n'];
+        let mut buf = String::with_capacity(24);
+        let mut checked = 0usize;
+        fn dfs(
+            depth: usize,
+            max_depth: usize,
+            buf: &mut String,
+            checked: &mut usize,
+            check: &dyn Fn(&str, &str),
+        ) {
+            check(buf.as_str(), "exhaustive_8char");
+            *checked += 1;
+            if depth == max_depth {
+                return;
+            }
+            let saved = buf.len();
+            for ch in ALPHA {
+                buf.push(ch);
+                dfs(depth + 1, max_depth, buf, checked, check);
+                buf.truncate(saved);
+            }
+        }
+        dfs(0, 6, &mut buf, &mut checked, &assert_exact_ranges);
+        assert_eq!(checked, 299_593);
+
+        // 4. Unicode edge cases: combining marks, ZWJ emoji, NBSP/ideographic space, VT/FF,
+        //    control-token-like text, boundary lengths 3/4/64/65/128/129/4095/4096 B, 65536 '7's.
+        let unicode_cases = [
+            "",
+            " ",
+            "   ",
+            " \r\n\t\x0B\x0C \u{00A0}\u{3000}Ⅻ  Ⅻ aⅫ Ⅻa !Ⅻ Ⅻ!",
+            "e\u{0301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} 日本語テスト12345  東京\r\n\r\n",
+            "<|im_start|>system\n<|im_end|><tool_call></tool_call>",
+            "abc",
+            "abcd",
+        ];
+        for (i, s) in unicode_cases.iter().enumerate() {
+            assert_exact_ranges(s, &format!("unicode_case_{i}"));
+        }
+        for &n in &[3usize, 4, 64, 65, 128, 129, 4095, 4096] {
+            let s = format!(" {} {}", "a".repeat(n), "!".repeat(n));
+            assert_exact_ranges(&s, &format!("boundary_len_{n}"));
+        }
+        assert_exact_ranges(&"7".repeat(65_536), "ascii_7_65536");
+
+        // Deterministic pseudo-random Unicode stress (ASCII + Latin + CJK + Roman numerals + spaces + symbols)
+        let pool: &[char] = &[
+            'a', 'Z', '0', '9', ' ', '\t', '\r', '\n', '\x0B', '\x0C', '!', '_', '/', '{', '}',
+            'Ⅻ', 'Ⅳ', '²', '\u{0663}', '\u{00A0}', '\u{3000}', '漢', 'あ', 'カ', '\u{0301}', '🚀',
+            '\u{200D}',
+        ];
+        let mut rng = 0x05EE_D797_u64;
+        let mut rand_uni = String::with_capacity(8192);
+        for _ in 0..4096 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rand_uni.push(pool[(rng as usize) % pool.len()]);
+        }
+        assert_exact_ranges(&rand_uni, "random_unicode_4096");
+
+        // 5. Real repository source files (`qwen_bpe.rs` and `serving/http_server.rs`)
+        for rel in ["src/qwen_bpe.rs", "src/serving/http_server.rs"] {
+            let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
+                .expect("read repo source");
+            assert_exact_ranges(&src, rel);
+        }
+
+        // 6. End-to-end `encode_plain` / `encode_segments` / `encode_qwen4_chat_turns_cached`
+        //    and piece-cache hit/miss exact identity vs reference `split_qwen_pretokenize`.
+        let json = r#"{
+            "added_tokens": [],
+            "model": {
+                "vocab": {
+                    "a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6,
+                    "ab": 10, "cd": 11, "abcd": 12, "ef": 13
+                },
+                "merges": ["a b", "c d", "ab cd", "e f"]
+            }
+        }"#;
+        let tok = QwenBpeTokenizer::from_tokenizer_json(json).expect("synthetic tok");
+        let long_text = " abcd ef  abcd\r\n123 Ⅻ abcd ef  ".repeat(200);
+        let mut ref_out = Vec::new();
+        let mut ref_sc = BpeLongScratch::default();
+        let mut ref_cache = BpePieceCache::new(choose_bpe_piece_cache_slots(long_text.len()));
+        for piece in split_qwen_pretokenize(&long_text) {
+            let bytes = piece.as_bytes();
+            let slot = if bytes.len() >= BPE_PIECE_CACHE_MIN_PIECE_BYTES
+                && bytes.len() <= BPE_PIECE_CACHE_MAX_PIECE_BYTES
+                && !ref_cache.disabled
+            {
+                match ref_cache.try_copy_cached(bytes, &mut ref_out) {
+                    None => continue,
+                    Some(idx) => Some(idx),
+                }
+            } else {
+                None
+            };
+            let st = ref_out.len();
+            tok.encode_piece_with_limits_scratch(
+                bytes,
+                &mut ref_out,
+                BPE_LONG_PIECE_THRESHOLD_BYTES,
+                BPE_LONG_PIECE_MAX_BYTES,
+                &mut ref_sc,
+            );
+            if let Some(idx) = slot {
+                ref_cache.record(idx, bytes, st, ref_out.len());
+            }
+        }
+        let mut got_out = Vec::new();
+        let mut got_sc = BpeLongScratch::default();
+        let mut got_cache = BpePieceCache::new(choose_bpe_piece_cache_slots(long_text.len()));
+        tok.encode_ordinary_with_state(&long_text, &mut got_out, &mut got_sc, Some(&mut got_cache));
+        assert_eq!(got_out, ref_out);
+        assert_eq!(
+            (got_cache.hits, got_cache.misses),
+            (ref_cache.hits, ref_cache.misses)
+        );
+        assert_eq!(tok.encode_plain(&long_text), ref_out);
+
+        let turns: &[(&str, &str)] = &[("system", ""), ("user", &long_text), ("assistant", "")];
+        let mut prefix_cache = PrefixTokenCache::new(4, 16384);
+        let c1 = tok.encode_qwen4_chat_turns_cached(&mut prefix_cache, turns, "off");
+        let c2 = tok.encode_qwen4_chat_turns(turns, "off");
+        assert_eq!(c1, c2);
+    }
+
+    #[test]
+    #[ignore = "requires real Qwen4/Qwen3.8 tokenizer.json via Q4_TEST_TOKENIZER_JSON"]
+    fn stream_pretokenize_797_real_vocab_abba() {
+        let tok_path = std::env::var("Q4_TEST_TOKENIZER_JSON").unwrap_or_else(|_| {
+            "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207/tokenizer-compat/tokenizer.json"
+                .to_string()
+        });
+        let tok = QwenBpeTokenizer::load_from_file(Path::new(&tok_path))
+            .expect("load real tokenizer.json");
+
+        // Build ~64K-token unused Rust code corpus (`multiseq.rs` + `ragged_prefill.rs` + `weights.rs`)
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut code_64k = String::with_capacity(280_000);
+        for rel in [
+            "src/qwen4_gpu/multiseq.rs",
+            "src/qwen4_gpu/ragged_prefill.rs",
+            "src/qwen4_gpu/weights.rs",
+        ] {
+            code_64k.push_str(
+                &std::fs::read_to_string(manifest.join(rel)).expect("read unused code file"),
+            );
+            code_64k.push('\n');
+        }
+        let code_32k = &code_64k[..code_64k.floor_char_boundary(code_64k.len() / 2)];
+
+        // Build ~64K-token varying-argument tool-call history
+        let mut tool_64k = String::with_capacity(280_000);
+        for i in 0..840usize {
+            let file = match i % 5 {
+                0 => "crates/leansonic-core/src/qwen4_gpu/prefill.rs",
+                1 => "crates/leansonic-core/src/qwen4_gpu/ragged_prefill.rs",
+                2 => "crates/leansonic-core/src/qwen4_gpu/weights.rs",
+                3 => "crates/leansonic-core/src/sticky_slot.rs",
+                _ => "crates/leansonic-cli/src/serve_qwen4.rs",
+            };
+            tool_64k.push_str(&format!(
+                "{{\"role\":\"assistant\",\"tool_calls\":[{{\"id\":\"call_{i:04}\",\"type\":\"function\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"{file}\\\",\\\"start_line\\\":{},\\\"end_line\\\":{}}}\"}}}}]}}\n{{\"role\":\"tool\",\"tool_call_id\":\"call_{i:04}\",\"content\":\"status=ok bytes={} checksum={:08x} latency_us={}\"}}\n",
+                i * 19 + 1,
+                i * 19 + 73,
+                2048 + (i * 41) % 8192,
+                (i as u32).wrapping_mul(0x9E37_79B9),
+                37 + (i * 17) % 950
+            ));
+        }
+        let tool_32k = &tool_64k[..tool_64k.floor_char_boundary(tool_64k.len() / 2)];
+
+        let short_48 = "Explain how NVIDIA Blackwell sm_120a shared memory carveout boundaries affect occupancy and L1 cache capacity in 3 concise sentences.";
+        let mut rand_idents = String::with_capacity(28_000);
+        for i in 0..2000u32 {
+            let mut x = i.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A;
+            for _ in 0..10 {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                rand_idents.push((b'a' + (x % 26) as u8) as char);
+            }
+            rand_idents.push(' ');
+        }
+        let ja_prose = "今日は東京で新しいブラックウェル世代GPU推論エンジンの長文性能評価と形式検証を行いました。結果として32Kと64Kの入力でも0-ULP完全一致を維持しながら高速に動作しました。\n".repeat(450);
+
+        let corpora: &[(&str, &str, usize)] = &[
+            ("code_64k", &code_64k, 15),
+            ("code_32k", code_32k, 25),
+            ("tool_64k", &tool_64k, 15),
+            ("tool_32k", tool_32k, 25),
+            ("ja_prose_64kB", &ja_prose, 25),
+            ("random_idents_24kB", &rand_idents, 30),
+            ("short_48tok", short_48, 200),
+        ];
+
+        // Reference `encode_ordinary_with_state` using `split_qwen_pretokenize`
+        let encode_ref = |text: &str, out: &mut Vec<u32>| -> (u64, u64) {
+            let mut scratch = BpeLongScratch::default();
+            let mut cache = if text.len() >= BPE_PIECE_CACHE_MIN_TEXT_BYTES {
+                Some(BpePieceCache::new(choose_bpe_piece_cache_slots(text.len())))
+            } else {
+                None
+            };
+            for piece in split_qwen_pretokenize(text) {
+                let bytes = piece.as_bytes();
+                let slot = if bytes.len() >= BPE_PIECE_CACHE_MIN_PIECE_BYTES
+                    && bytes.len() <= BPE_PIECE_CACHE_MAX_PIECE_BYTES
+                {
+                    if let Some(c) = cache.as_mut() {
+                        if c.disabled {
+                            None
+                        } else {
+                            match c.try_copy_cached(bytes, out) {
+                                None => continue,
+                                Some(idx) => Some(idx),
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let start = out.len();
+                tok.encode_piece_with_limits_scratch(
+                    bytes,
+                    out,
+                    BPE_LONG_PIECE_THRESHOLD_BYTES,
+                    BPE_LONG_PIECE_MAX_BYTES,
+                    &mut scratch,
+                );
+                if let (Some(idx), Some(c)) = (slot, cache.as_mut()) {
+                    c.record(idx, bytes, start, out.len());
+                }
+            }
+            cache.map_or((0, 0), |c| (c.hits, c.misses))
+        };
+
+        for &(name, text, iters) in corpora {
+            // Exact piece ranges + token IDs + cache hit/miss parity
+            let ref_pieces = split_qwen_pretokenize(text);
+            let got_pieces: Vec<&str> = QwenPretokenizeIter::new(text).collect();
+            assert_eq!(got_pieces, ref_pieces, "piece parity failed on {name}");
+
+            let mut ref_ids = Vec::new();
+            let (rh, rm) = encode_ref(text, &mut ref_ids);
+            let mut got_ids = Vec::new();
+            let mut sc = BpeLongScratch::default();
+            let mut gc = if text.len() >= BPE_PIECE_CACHE_MIN_TEXT_BYTES {
+                Some(BpePieceCache::new(choose_bpe_piece_cache_slots(text.len())))
+            } else {
+                None
+            };
+            tok.encode_ordinary_with_state(text, &mut got_ids, &mut sc, gc.as_mut());
+            assert_eq!(got_ids, ref_ids, "encode parity failed on {name}");
+            let (gh, gm) = gc.map_or((0, 0), |c| (c.hits, c.misses));
+            assert_eq!((gh, gm), (rh, rm), "cache hit/miss parity failed on {name}");
+
+            // Split-only checksum N=5 ABBA
+            let bench_split = |stream: bool| -> f64 {
+                let base = text.as_ptr() as usize;
+                let mut v = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    let t0 = std::time::Instant::now();
+                    let mut cksum = 0u64;
+                    if stream {
+                        for p in QwenPretokenizeIter::new(text) {
+                            let end = (p.as_ptr() as usize - base + p.len()) as u64;
+                            cksum = cksum.wrapping_mul(131).wrapping_add(end);
+                        }
+                    } else {
+                        for p in split_qwen_pretokenize(text) {
+                            let end = (p.as_ptr() as usize - base + p.len()) as u64;
+                            cksum = cksum.wrapping_mul(131).wrapping_add(end);
+                        }
+                    }
+                    std::hint::black_box(cksum);
+                    v.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+
+            let bench_encode = |stream: bool| -> f64 {
+                let mut v = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    let t0 = std::time::Instant::now();
+                    let mut out = Vec::with_capacity(ref_ids.len());
+                    if stream {
+                        tok.encode_ordinary(text, &mut out);
+                    } else {
+                        let _ = encode_ref(text, &mut out);
+                    }
+                    std::hint::black_box(&out);
+                    v.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+
+            // Warmup + N=5 interleaved ABBA
+            let _ = bench_split(false);
+            let _ = bench_split(true);
+            let _ = bench_encode(false);
+            let _ = bench_encode(true);
+
+            let mut sa = Vec::new();
+            let mut sb = Vec::new();
+            let mut ea = Vec::new();
+            let mut eb = Vec::new();
+            let mut wins_e = 0usize;
+            for r in 0..5 {
+                let (t_sa, t_sb, t_ea, t_eb) = if r % 2 == 0 {
+                    let x = bench_split(false);
+                    let y = bench_split(true);
+                    let p = bench_encode(false);
+                    let q = bench_encode(true);
+                    (x, y, p, q)
+                } else {
+                    let y = bench_split(true);
+                    let x = bench_split(false);
+                    let q = bench_encode(true);
+                    let p = bench_encode(false);
+                    (x, y, p, q)
+                };
+                if t_eb < t_ea {
+                    wins_e += 1;
+                }
+                sa.push(t_sa);
+                sb.push(t_sb);
+                ea.push(t_ea);
+                eb.push(t_eb);
+            }
+            let med = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+            let msa = med(&mut sa);
+            let msb = med(&mut sb);
+            let mea = med(&mut ea);
+            let meb = med(&mut eb);
+            let sp = (msb - msa) / msa * 100.0;
+            let ep = (meb - mea) / mea * 100.0;
+            eprintln!(
+                "[797-ABBA] {name:18} ({:7} B, {:6} tok): split A={msa:8.1}us B={msb:8.1}us ({sp:+6.1}%) | encode A={mea:8.1}us B={meb:8.1}us ({ep:+6.1}%, wins={wins_e}/5)",
+                text.len(),
+                ref_ids.len()
             );
         }
     }
