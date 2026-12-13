@@ -84,6 +84,51 @@ pub fn reconcile_respelled_prefix<D: TokenByteDecoder + ?Sized>(
                 continue;
             }
             if dec.is_special_token(held[i]) || dec.is_special_token(prompt[j]) {
+                // Issue #802 (`Strata#9566`): Parallel `</tool_call>` -> `<tool_call>` boundary
+                // protection. Live models may emit 0..=2 newlines (`\n` / `\n\n`) between adjacent
+                // special `</tool_call>` and `<tool_call>` control tokens while template re-render
+                // emits a fixed separator. Reconcile ONLY pure-newline non-special tokens strictly
+                // framed by verified special `</tool_call>` (previous) and `<tool_call>` (next),
+                // preserving 0-ULP held slot KV/GDN history and control-token isolation.
+                let prev_is_tc_close = i > 0
+                    && j > 0
+                    && held[i - 1] == prompt[j - 1]
+                    && dec.is_special_token(held[i - 1])
+                    && dec.token_bytes(held[i - 1]) == b"</tool_call>";
+                if prev_is_tc_close {
+                    let scan_nl = |seq: &[u32], start: usize| -> usize {
+                        let mut k = start;
+                        let mut total_bytes = 0usize;
+                        while k < seq.len() && k - start < 4 && !dec.is_special_token(seq[k]) {
+                            let tb = dec.token_bytes(seq[k]);
+                            if tb.is_empty()
+                                || total_bytes + tb.len() > 4
+                                || !tb.iter().all(|&b| b == b'\n' || b == b'\r')
+                            {
+                                break;
+                            }
+                            total_bytes += tb.len();
+                            k += 1;
+                        }
+                        k
+                    };
+                    let i_nl = scan_nl(held, i);
+                    let j_nl = scan_nl(prompt, j);
+                    if i_nl < held.len()
+                        && j_nl < prompt.len()
+                        && held[i_nl] == prompt[j_nl]
+                        && dec.is_special_token(held[i_nl])
+                        && dec.token_bytes(held[i_nl]) == b"<tool_call>"
+                    {
+                        i = i_nl + 1;
+                        j = j_nl + 1;
+                        if j <= max_strict {
+                            best_held = i;
+                            best_prompt = j;
+                        }
+                        continue;
+                    }
+                }
                 break;
             }
         } else {
@@ -3265,5 +3310,69 @@ mod statetier_nvfp4_tests {
             let _ = tracker.observe_divergence(&pr, 4808, EDIT_DEFAULT_CHUNK_ALIGN);
             assert!(tracker.len() <= EDIT_TRACKER_MAX_ENTRIES);
         }
+    }
+
+    #[test]
+    fn red_green_802_parallel_tool_call_newline_boundary_preserves_prefix_reuse() {
+        use super::{reconcile_respelled_prefix, RespelledPrefixMatch, TokenByteDecoder};
+        // Real Red->Green regression test (#802, Strata#9566):
+        // Live model emits `</tool_call>\n<tool_call>` (token 198 between special tokens), while
+        // re-rendered template emits `</tool_call><tool_call>` (or vice versa). Prefix reuse
+        // MUST NOT break at the second `<tool_call>` boundary!
+        struct TcDec;
+        impl TokenByteDecoder for TcDec {
+            fn token_bytes(&self, id: u32) -> &[u8] {
+                match id {
+                    1 => b"call1",
+                    2 => b"call2",
+                    3 => b"tool_resp",
+                    198 => b"\n",
+                    271 => b"\n\n",
+                    248_045 => b"<|im_start|>",
+                    248_046 => b"<|im_end|>",
+                    248_058 => b"<tool_call>",
+                    248_059 => b"</tool_call>",
+                    _ => b"?",
+                }
+            }
+            fn is_special_token(&self, id: u32) -> bool {
+                matches!(id, 248_045 | 248_046 | 248_058 | 248_059)
+            }
+        }
+        let dec = TcDec;
+        let held = vec![
+            248_045, 248_058, 1, 248_059, 198, 248_058, 2, 248_059, 248_046,
+        ];
+        let prompt = vec![
+            248_045, 248_058, 1, 248_059, 248_058, 2, 248_059, 248_046, 3,
+        ];
+        let m = reconcile_respelled_prefix(&held, &prompt, &dec);
+        assert_eq!(
+            m,
+            RespelledPrefixMatch {
+                held_end: held.len(),
+                prompt_end: prompt.len() - 1
+            },
+            "parallel </tool_call>\\n<tool_call> vs </tool_call><tool_call> MUST preserve full held prefix reuse"
+        );
+        let held_tight = vec![248_045, 248_058, 1, 248_059, 248_058, 2, 248_059, 248_046];
+        let prompt_nl2 = vec![
+            248_045, 248_058, 1, 248_059, 271, 248_058, 2, 248_059, 248_046, 3,
+        ];
+        let m2 = reconcile_respelled_prefix(&held_tight, &prompt_nl2, &dec);
+        assert_eq!(
+            m2,
+            RespelledPrefixMatch {
+                held_end: held_tight.len(),
+                prompt_end: prompt_nl2.len() - 1
+            }
+        );
+        let held_other = vec![248_045, 1, 248_046, 198, 248_045, 2];
+        let prompt_other = vec![248_045, 1, 248_046, 248_045, 2, 3];
+        let m_other = reconcile_respelled_prefix(&held_other, &prompt_other, &dec);
+        assert_eq!(
+            m_other.held_end, 3,
+            "non-tool_call boundary must remain strict"
+        );
     }
 }

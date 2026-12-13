@@ -766,6 +766,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   CUDA kernels are not modelled in Lean beyond their `KernelResourceSpec` resource
   bounds.
 
+## OpenAI `tool_calls` Preservation, Parallel Boundary Prefix Reuse & Malformed JSON Recovery (`#802`)
+
+- **Self-audit triggers (clean-room).** Peer trouble-report audits referencing
+  `Niko1221/Strata#9566` (MIT, parallel `</tool_call>\n<tool_call>` prefix reuse break) and
+  `kindlingai/tessera#3102` (MIT, fail-safe recovery of replayed malformed `{...` JSON object
+  tool arguments). All JSON parsing, `PromptSegment` rendering, `reconcile_respelled_prefix`
+  boundary handling, and Lean 4 proofs (`spec/LeanSonic/Proofs/ServingAndPrompt.lean`) were
+  implemented cleanly from scratch for LeanSonic; zero external code was copied.
+
 ## Certunda — Integer Base-2 Online Softmax & Certified Rounding (`#758`)
 
 - **Inspiration (public paper, clean-room).** Track 1 (integer base-2 running maximum

@@ -1024,6 +1024,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         model,
         prompt: prompt_text,
         messages: Vec::new(),
+        message_tool_calls: Vec::new(),
         max_tokens: if max_tokens == 0 {
             SERVE_DEFAULT_MAX_NEW_TOKENS
         } else {
@@ -1939,6 +1940,35 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn request_chat_turns_rendered_for_inkling(req: &GenerationRequest) -> Vec<(String, String)> {
+    req.structured_turns()
+        .into_iter()
+        .map(|t| {
+            if t.tool_calls.is_empty() {
+                (t.role.to_string(), t.content.to_string())
+            } else {
+                let mut body = t.content.to_string();
+                for tc in t.tool_calls {
+                    if !body.is_empty() {
+                        body.push('\n');
+                    }
+                    body.push_str(&format!(
+                        "<tool_call>\n{{\"name\":\"{}\",\"arguments\":{}}}\n</tool_call>",
+                        leansonic_core::serving::json_escape(&tc.name),
+                        if tc.arguments.trim().is_empty() {
+                            "{}"
+                        } else {
+                            tc.arguments.trim()
+                        }
+                    ));
+                }
+                (t.role.to_string(), body)
+            }
+        })
+        .collect()
+}
+
+#[allow(dead_code)]
 fn request_chat_turns(req: &GenerationRequest) -> Vec<(&str, &str)> {
     if req.messages.is_empty() {
         vec![("user", req.prompt.as_str())]
@@ -2003,9 +2033,14 @@ impl ServingBackend for InklingGpuServingBackend {
                 .as_deref()
                 .unwrap_or(&self.default_effort)
         };
+        let ink_turns_owned = request_chat_turns_rendered_for_inkling(req);
+        let ink_turns: Vec<(&str, &str)> = ink_turns_owned
+            .iter()
+            .map(|(r, c)| (r.as_str(), c.as_str()))
+            .collect();
         let (prompt_ids, role_spans) = self
             .tok
-            .encode_inkling2_chat_turns_with_role_spans(&request_chat_turns(req), effort);
+            .encode_inkling2_chat_turns_with_role_spans(&ink_turns, effort);
         let max_new = req.max_tokens.clamp(1, 8192);
 
         let mut gpu = self
@@ -2159,7 +2194,7 @@ impl ServingBackend for QwenGpuServingBackend {
         let thinking_off = is_qwen_thinking_disabled_effort(effort);
         let (prompt_ids, role_spans) = self
             .tok
-            .encode_qwen38_chat_turns_with_role_spans(&request_chat_turns(req), effort);
+            .encode_qwen38_chat_turns_structured_with_role_spans(&req.structured_turns(), effort);
         let max_new = req.max_tokens.clamp(1, 32768);
 
         let mut guard = self
@@ -2408,12 +2443,12 @@ impl ServingBackend for Qwen4GpuServingBackend {
                 .as_deref()
                 .unwrap_or(&self.default_effort)
         };
-        let turns = request_chat_turns(req);
+        let turns = req.structured_turns();
         let prompt_ids = match self.prefix_token_cache.lock() {
             Ok(mut cache) => self
                 .tok
-                .encode_qwen4_chat_turns_cached(&mut cache, &turns, effort),
-            Err(_) => self.tok.encode_qwen4_chat_turns(&turns, effort),
+                .encode_qwen4_chat_turns_structured_cached(&mut cache, &turns, effort),
+            Err(_) => self.tok.encode_qwen4_chat_turns_structured(&turns, effort),
         };
         let max_new = req.max_tokens.clamp(1, 32768);
         if let Ok(gpu) = self.gpu.lock() {
@@ -2485,12 +2520,12 @@ impl ServingBackend for Qwen4GpuServingBackend {
         let prompt_ids = match prepared_prompt_ids {
             Some(ids) => ids,
             None => {
-                let turns = request_chat_turns(req);
+                let turns = req.structured_turns();
                 match self.prefix_token_cache.lock() {
                     Ok(mut cache) => self
                         .tok
-                        .encode_qwen4_chat_turns_cached(&mut cache, &turns, effort),
-                    Err(_) => self.tok.encode_qwen4_chat_turns(&turns, effort),
+                        .encode_qwen4_chat_turns_structured_cached(&mut cache, &turns, effort),
+                    Err(_) => self.tok.encode_qwen4_chat_turns_structured(&turns, effort),
                 }
             }
         };
@@ -3141,6 +3176,7 @@ fn verify_prompt_vs_serve_parity() -> Result<(), String> {
         model: "inkling-2-mini".into(),
         prompt: "Verify -p vs OpenAI serve 0-ULP invariance".into(),
         messages: Vec::new(),
+        message_tool_calls: Vec::new(),
         max_tokens: 8,
         stream: false,
         reasoning_effort: None,

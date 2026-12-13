@@ -499,6 +499,28 @@ pub fn render_qwen38_multiturn_bytes(
     out.into_bytes()
 }
 
+/// Structured OpenAI assistant `tool_calls[]` entry extracted from `"messages"` (`#802`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatToolCall {
+    pub id: String,
+    pub name: String,
+    /// Original raw JSON string from `function.arguments`.
+    pub arguments: String,
+    /// Ordered `(key, value_text)` pairs parsed from `arguments` (or `[("_raw", raw)]`
+    /// when a `{`-prefixed malformed JSON object is fail-safe recovered per `Tessera#3102`).
+    pub parsed_params: Vec<(String, String)>,
+    /// `true` iff `arguments` began with `{` but had syntax errors and was fail-safe recovered.
+    pub recovered_malformed: bool,
+}
+
+/// Borrowed multi-turn chat entry carrying optional structured `tool_calls` (`#802`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatTurnRef<'a> {
+    pub role: &'a str,
+    pub content: &'a str,
+    pub tool_calls: &'a [ChatToolCall],
+}
+
 #[derive(Debug, Clone)]
 pub struct GenerationRequest {
     pub model: String,
@@ -507,6 +529,9 @@ pub struct GenerationRequest {
     /// Tokenizers render each turn through `PromptSegment::UntrustedText` so untrusted content
     /// can never forge ChatML / Inkling control tokens.
     pub messages: Vec<(String, String)>,
+    /// Parallel per-message structured OpenAI `tool_calls` arrays (`#802`).
+    /// When non-empty, `message_tool_calls.len() == messages.len()`.
+    pub message_tool_calls: Vec<Vec<ChatToolCall>>,
     pub max_tokens: usize,
     pub stream: bool,
     pub reasoning_effort: Option<String>,
@@ -530,6 +555,33 @@ impl GenerationRequest {
         self.reasoning_effort
             .as_deref()
             .is_some_and(crate::qwen_bpe::is_qwen_thinking_disabled_effort)
+    }
+
+    /// Returns structured chat turns preserving assistant `tool_calls` even when `content: null` (`#802`).
+    pub fn structured_turns(&self) -> Vec<ChatTurnRef<'_>> {
+        if self.messages.is_empty() {
+            return vec![ChatTurnRef {
+                role: "user",
+                content: self.prompt.as_str(),
+                tool_calls: &[],
+            }];
+        }
+        self.messages
+            .iter()
+            .enumerate()
+            .map(|(idx, (role, content))| {
+                let tc = self
+                    .message_tool_calls
+                    .get(idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                ChatTurnRef {
+                    role: role.as_str(),
+                    content: content.as_str(),
+                    tool_calls: tc,
+                }
+            })
+            .collect()
     }
 }
 
@@ -1067,6 +1119,222 @@ pub fn extract_json_bool(body: &str, key: &str) -> Option<bool> {
     }
 }
 
+/// Extract a balanced `[ ... ]` JSON array slice starting at `start` (respecting quoted strings).
+fn extract_balanced_json_array(s: &str, start: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes[start..].iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[start..=start + i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strictly parses a flat/nested JSON object string into ordered `(key, value_text)` pairs.
+/// Returns `Err(())` on any RFC 8259 syntax violation (trailing comma, unclosed brace,
+/// unquoted key, etc.) so `#802` fail-safe recovery can preserve `{...` malformed arguments.
+fn parse_json_object_kv_pairs(raw: &str) -> Result<Vec<(String, String)>, ()> {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while *p < bytes.len() && bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    };
+    skip_ws(&mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return Err(());
+    }
+    pos += 1;
+    skip_ws(&mut pos);
+    let mut out = Vec::new();
+    if bytes.get(pos) == Some(&b'}') {
+        pos += 1;
+        skip_ws(&mut pos);
+        return if pos == bytes.len() { Ok(out) } else { Err(()) };
+    }
+    loop {
+        skip_ws(&mut pos);
+        if bytes.get(pos) != Some(&b'"') {
+            return Err(());
+        }
+        let (key, next_pos) = parse_json_quoted_at(raw, pos).ok_or(())?;
+        if key.is_empty() {
+            return Err(());
+        }
+        pos = next_pos;
+        skip_ws(&mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return Err(());
+        }
+        pos += 1;
+        skip_ws(&mut pos);
+        if pos >= bytes.len() {
+            return Err(());
+        }
+        let val_str = match bytes[pos] {
+            b'"' => {
+                let (s, end) = parse_json_quoted_at(raw, pos).ok_or(())?;
+                pos = end;
+                s
+            }
+            b'{' => {
+                let obj = extract_balanced_json_object(raw, pos).ok_or(())?;
+                pos += obj.len();
+                obj.to_string()
+            }
+            b'[' => {
+                let arr = extract_balanced_json_array(raw, pos).ok_or(())?;
+                pos += arr.len();
+                arr.to_string()
+            }
+            _ => {
+                let start = pos;
+                while pos < bytes.len()
+                    && !matches!(bytes[pos], b',' | b'}')
+                    && !bytes[pos].is_ascii_whitespace()
+                {
+                    pos += 1;
+                }
+                let tok = &raw[start..pos];
+                let valid_scalar = matches!(tok, "true" | "false" | "null")
+                    || (!tok.is_empty() && tok.parse::<f64>().is_ok());
+                if !valid_scalar {
+                    return Err(());
+                }
+                tok.to_string()
+            }
+        };
+        out.push((key, val_str));
+        skip_ws(&mut pos);
+        match bytes.get(pos) {
+            Some(&b',') => {
+                pos += 1;
+            }
+            Some(&b'}') => {
+                pos += 1;
+                skip_ws(&mut pos);
+                return if pos == bytes.len() { Ok(out) } else { Err(()) };
+            }
+            _ => return Err(()),
+        }
+    }
+}
+
+/// Extract structured OpenAI `tool_calls: [...]` from a single message JSON object (`#802`).
+///
+/// Malformed `{`-prefixed `function.arguments` strings (e.g., trailing commas, extra braces,
+/// unquoted keys) are fail-safe recovered (`recovered_malformed = true`, `("_raw", raw)`) per
+/// `Tessera#3102` so multi-turn agent error-recovery sessions stay alive. Explicit non-object
+/// JSON arguments (e.g., `[1,2]` or primitive values) are rejected cleanly.
+fn parse_message_tool_calls(msg_obj: &str) -> Result<Vec<ChatToolCall>, &'static str> {
+    let Some(arr_start) = find_json_key_value_start(msg_obj, "tool_calls") else {
+        return Ok(Vec::new());
+    };
+    let rest = msg_obj[arr_start..].trim_start();
+    if rest.starts_with("null") {
+        return Ok(Vec::new());
+    }
+    let arr_offset = msg_obj.len() - rest.len();
+    let arr_slice = extract_balanced_json_array(msg_obj, arr_offset)
+        .ok_or("malformed `tool_calls` array in message")?;
+    let mut cursor = 1usize;
+    let mut calls = Vec::new();
+    while cursor < arr_slice.len() {
+        let rem = &arr_slice[cursor..];
+        let trimmed = rem.trim_start();
+        cursor += rem.len() - trimmed.len();
+        if cursor >= arr_slice.len() || arr_slice.as_bytes()[cursor] == b']' {
+            break;
+        }
+        if arr_slice.as_bytes()[cursor] == b'{' {
+            let tc_obj = extract_balanced_json_object(arr_slice, cursor)
+                .ok_or("malformed object inside `tool_calls`")?;
+            let id = extract_json_string(tc_obj, "id").unwrap_or_default();
+            let fn_start = find_json_key_value_start(tc_obj, "function")
+                .ok_or("missing `function` object in `tool_calls` entry")?;
+            let fn_rest = tc_obj[fn_start..].trim_start();
+            let fn_offset = tc_obj.len() - fn_rest.len();
+            let fn_obj = extract_balanced_json_object(tc_obj, fn_offset)
+                .ok_or("malformed `function` object in `tool_calls` entry")?;
+            let name = extract_json_string(fn_obj, "name")
+                .ok_or("missing `function.name` in `tool_calls` entry")?;
+            let trimmed_name = name.trim();
+            if trimmed_name.is_empty() {
+                return Err("empty `function.name` in `tool_calls` entry");
+            }
+            let raw_args = if let Some(arg_start) = find_json_key_value_start(fn_obj, "arguments") {
+                let arg_rest = fn_obj[arg_start..].trim_start();
+                if arg_rest.starts_with("null") {
+                    String::new()
+                } else if arg_rest.starts_with('"') {
+                    let q_idx = fn_obj.len() - arg_rest.len();
+                    let (s, _) = parse_json_quoted_at(fn_obj, q_idx)
+                        .ok_or("malformed string in `tool_calls.function.arguments`")?;
+                    s
+                } else if arg_rest.starts_with('{') {
+                    let o_idx = fn_obj.len() - arg_rest.len();
+                    extract_balanced_json_object(fn_obj, o_idx)
+                        .ok_or("malformed object in `tool_calls.function.arguments`")?
+                        .to_string()
+                } else {
+                    return Err(
+                        "invalid `tool_calls.function.arguments` (expected JSON string or object)",
+                    );
+                }
+            } else {
+                String::new()
+            };
+            let trimmed_args = raw_args.trim();
+            let (parsed_params, recovered_malformed) = if trimmed_args.is_empty() {
+                (Vec::new(), false)
+            } else if trimmed_args.starts_with('{') {
+                match parse_json_object_kv_pairs(trimmed_args) {
+                    Ok(pairs) => (pairs, false),
+                    Err(()) => (vec![("_raw".to_string(), trimmed_args.to_string())], true),
+                }
+            } else {
+                return Err("`tool_calls.function.arguments` must be a JSON object");
+            };
+            calls.push(ChatToolCall {
+                id,
+                name: trimmed_name.to_string(),
+                arguments: raw_args,
+                parsed_params,
+                recovered_malformed,
+            });
+            cursor += tc_obj.len();
+            continue;
+        }
+        cursor += 1;
+    }
+    Ok(calls)
+}
+
 /// Extract a balanced `{ ... }` JSON object slice starting at `start` (respecting quoted strings).
 fn extract_balanced_json_object(s: &str, start: usize) -> Option<&str> {
     let bytes = s.as_bytes();
@@ -1208,6 +1476,7 @@ pub fn parse_openai_generation_request(
             model,
             prompt: raw_prompt,
             messages: Vec::new(),
+            message_tool_calls: Vec::new(),
             max_tokens,
             stream,
             reasoning_effort,
@@ -1223,13 +1492,15 @@ pub fn parse_openai_generation_request(
         });
     }
 
-    // Extract structured `(role, content)` objects inside `"messages": [...]` (`Issue #497`)
+    // Extract structured `(role, content, tool_calls)` objects inside `"messages": [...]` (`#497`, `#802`)
     let msgs_pos = find_json_key_value_start(body, "messages")
         .ok_or("missing `messages` or `prompt` in OpenAI JSON request")?;
     let msgs_slice = &body[msgs_pos..];
     let mut cursor = 0usize;
     let mut parts = Vec::new();
     let mut messages = Vec::new();
+    let mut message_tool_calls = Vec::new();
+    let mut any_tool_calls = false;
     while cursor < msgs_slice.len() {
         let rest = &msgs_slice[cursor..];
         let trimmed = rest.trim_start();
@@ -1245,9 +1516,27 @@ pub fn parse_openai_generation_request(
         if b0 == b'{' {
             if let Some(obj) = extract_balanced_json_object(msgs_slice, cursor) {
                 let role = extract_json_string(obj, "role").unwrap_or_else(|| "user".to_string());
-                if let Some(content) = extract_json_string(obj, "content") {
-                    parts.push(content.clone());
+                let content_opt = extract_json_string(obj, "content");
+                let tool_calls = parse_message_tool_calls(obj)?;
+                if content_opt.is_some() || !tool_calls.is_empty() {
+                    let content = content_opt.unwrap_or_default();
+                    if !content.is_empty() {
+                        parts.push(content.clone());
+                    } else if !tool_calls.is_empty() {
+                        let summary = tool_calls
+                            .iter()
+                            .map(|tc| format!("{}({})", tc.name, tc.arguments))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        parts.push(summary);
+                    } else {
+                        parts.push(String::new());
+                    }
+                    if !tool_calls.is_empty() {
+                        any_tool_calls = true;
+                    }
                     messages.push((role, content));
+                    message_tool_calls.push(tool_calls);
                 }
                 cursor += obj.len();
                 continue;
@@ -1256,14 +1545,18 @@ pub fn parse_openai_generation_request(
         cursor += 1;
     }
 
-    if parts.is_empty() {
-        return Err("no string `content` entries found in `messages`");
+    if messages.is_empty() {
+        return Err("no string `content` or `tool_calls` entries found in `messages`");
+    }
+    if !any_tool_calls {
+        message_tool_calls.clear();
     }
 
     Ok(GenerationRequest {
         model,
         prompt: parts.join("\n"),
         messages,
+        message_tool_calls,
         max_tokens,
         stream,
         reasoning_effort,

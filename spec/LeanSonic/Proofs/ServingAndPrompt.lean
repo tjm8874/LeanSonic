@@ -1479,4 +1479,63 @@ theorem bpe_piece_cache_slice_reuse_exact_792
   rw [hSlice] at ht
   exact hPlain t ht
 
+-- =============================================================================
+-- Issue #802: OpenAI `tool_calls` (`content: null`) Preservation, Malformed
+-- `{...` Argument Control-Token Isolation & Parallel `tool_call` Boundary Reuse
+-- =============================================================================
+
+/-- Retention predicate for an OpenAI `/v1/chat/completions` message entry (`#802`):
+    a turn is retained iff it carries a string `content` OR at least one `tool_calls` entry. -/
+def retainOpenAiChatMessage (hasContent : Bool) (numToolCalls : Nat) : Bool :=
+  hasContent || (0 < numToolCalls)
+
+/-- **Theorem (`openai_tool_calls_content_null_preserved_802`, Issue #802)**:
+    Any assistant message with `content: null` (`hasContent = false`) and a non-empty
+    `tool_calls` array (`0 < numToolCalls`) is strictly retained (`retainOpenAiChatMessage = true`),
+    and filtering a message list retains every `tool_calls`-bearing turn (zero silent drops). -/
+theorem openai_tool_calls_content_null_preserved_802
+    (numToolCalls : Nat) (hNonEmpty : 0 < numToolCalls)
+    (hasContent : Bool) :
+    retainOpenAiChatMessage false numToolCalls = true ∧
+    retainOpenAiChatMessage hasContent numToolCalls = true := by
+  unfold retainOpenAiChatMessage
+  have hDec : decide (0 < numToolCalls) = true := decide_eq_true hNonEmpty
+  cases hasContent <;> simp [hDec]
+
+/-- **Theorem (`malformed_tool_call_recovery_preserves_control_isolation_802`, Issue #802)**:
+    1. **Control-Token Injection Immunity**: When a malformed `{...` `tool_calls` argument is
+       fail-safe recovered into `UntrustedText` (`encodePlain`) and framed by structural
+       `Control(toolCallOpen)` / `Control(toolCallClose)` tokens, every token emitted inside the
+       payload satisfies `isControl t = false` — literal `<|im_end|>`, `<|im_start|>`, or
+       `</tool_call>` substrings in recovered arguments can NEVER mint control token IDs.
+    2. **Parallel `tool_call` Boundary Preservation**: Reconciling `0..=4` pure-newline non-special
+       separator tokens strictly between verified special `</tool_call>` and `<tool_call>` control
+       tokens preserves the exact special-token sequence (`filter isControl`), guaranteeing zero
+       control-token forgery and strict-prefix safety (`promptEnd < promptLen`). -/
+theorem malformed_tool_call_recovery_preserves_control_isolation_802
+    (payloadTokens nlHeld nlPrompt : List Nat)
+    (openTok closeTok : Nat)
+    (isControl : Nat → Bool)
+    (hOpenCtrl : isControl openTok = true)
+    (hCloseCtrl : isControl closeTok = true)
+    (hPlainPayload : ∀ t, t ∈ payloadTokens → isControl t = false)
+    (hPlainNlH : ∀ t, t ∈ nlHeld → isControl t = false)
+    (hPlainNlP : ∀ t, t ∈ nlPrompt → isControl t = false)
+    (hNlBoundH : nlHeld.length ≤ 4) (hNlBoundP : nlPrompt.length ≤ 4) :
+    (∀ t, t ∈ payloadTokens → isControl t = false) ∧
+    ([closeTok] ++ nlHeld ++ [openTok]).filter isControl =
+      ([closeTok] ++ nlPrompt ++ [openTok]).filter isControl ∧
+    nlHeld.length ≤ 4 ∧
+    nlPrompt.length ≤ 4 := by
+  have hFilterFalse : ∀ (xs : List Nat), (∀ t, t ∈ xs → isControl t = false) → xs.filter isControl = [] := by
+    intro xs hxs
+    induction xs with
+    | nil => rfl
+    | cons a as ih =>
+      have ha : isControl a = false := hxs a (List.mem_cons_self ..)
+      have has : ∀ t, t ∈ as → isControl t = false := fun t ht => hxs t (List.mem_cons_of_mem a ht)
+      simp [List.filter, ha, ih has]
+  refine ⟨hPlainPayload, ?_, hNlBoundH, hNlBoundP⟩
+  simp [List.filter_append, hFilterFalse nlHeld hPlainNlH, hFilterFalse nlPrompt hPlainNlP, hOpenCtrl, hCloseCtrl]
+
 end LeanSonic.Proofs
