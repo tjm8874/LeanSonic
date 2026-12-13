@@ -824,3 +824,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `<|content_thinking|>` suppression in `crates/leansonic-core/src/inkling2_gpu/`, and formal
   Lean 4 proofs in `spec/LeanSonic/Proofs/ServingAndPrompt.lean` were authored cleanly from scratch
   for LeanSonic; zero external code was copied.
+
+## Zero-Allocation Streaming Qwen BPE Pre-Tokenizer (`#797`)
+
+- **Public-paper & clean-room references:** Informed conceptually by *Peek2* (`arXiv:2601.05833`)
+  and *Online Tokenization with Optimal Delay* (`arXiv:2610.19139`) for eliminating intermediate
+  `Vec<(usize, char)>` and `Vec<&str>` materialization prior to piece-cache lookup, alongside
+  permissive-licensed pre-tokenization architecture comparisons (`Niko1221/Strata`, `jesdga95/basalt`,
+  `vllm-project/vllm#51027`, `sgl-project/sglang#45459`). `QwenPretokenizeIter<'a>` in
+  `crates/leansonic-core/src/qwen_bpe.rs` and `streaming_pretokenize_partition_exact_797` in
+  `spec/LeanSonic/Proofs/ServingAndPrompt.lean` were authored completely from scratch for LeanSonic;
+  zero external code was copied.
