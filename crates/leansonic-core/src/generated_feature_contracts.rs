@@ -96,8 +96,8 @@ pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
     FeatureContractMeta {
         name: "CertifiedHeadGreedy",
         effect_class: FeatureEffectClass::ZeroUlpInvariant,
-        config_keys: &["speculative.certified_head"],
-        description: "Outward-rounded Cauchy-Schwarz certified greedy LM head (0-ULP)",
+        config_keys: &["speculative.certified_head", "speculative.certified_head_topk"],
+        description: "Outward-rounded Cauchy-Schwarz certified greedy & Top-K (1<=K<=64) LM head (0-ULP)",
     },
     FeatureContractMeta {
         name: "CurveKSpecControl",
@@ -185,4 +185,5 @@ pub const FEATURE_INFRA_CONFIG_KEYS: &[&str] = &[
     "serving.cpu_governor",
     "serving.cpu_moe_threads",
     "serving.pool_warm",
+    "speculative.sampling_top_k",
 ];

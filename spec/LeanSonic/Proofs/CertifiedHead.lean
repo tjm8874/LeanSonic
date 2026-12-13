@@ -784,4 +784,140 @@ theorem masked_cert_head_snapshot_vram_budget_806 :
     (248320 / 8) = 31040 ∧ (248320 / 8) ≤ 65536 := by
   decide
 
+-- ============================================================================
+-- 8. Issue `#816`: Lossless `0-ULP` Top-K (`1 <= K <= 64`) Pigeonhole Soundness
+-- ============================================================================
+
+/-- Maximum supported lossless Top-K shortlist width (`1 <= K <= 64`). -/
+def certHeadTopKMax : Nat := 64
+
+/-- Number of elements in `vs` that strictly beat `target` under `lexBeats`. -/
+def countLexBeating (evalRow : Nat → ScoredToken) (target : ScoredToken) : List Nat → Nat
+  | [] => 0
+  | u :: us => (if lexBeats (evalRow u) target then 1 else 0) + countLexBeating evalRow target us
+
+/-- A token `v ∈ fullVocab` belongs to the exact Top-`k` iff fewer than `k` rows beat it. -/
+def inTrueTopK (evalRow : Nat → ScoredToken) (fullVocab : List Nat) (k : Nat) (v : Nat) : Prop :=
+  v ∈ fullVocab ∧ countLexBeating evalRow (evalRow v) fullVocab < k
+
+private theorem countLexBeating_erase_ge
+    (evalRow : Nat → ScoredToken) (target : ScoredToken) (s : Nat) (vs : List Nat)
+    (hs : s ∈ vs) (hBeat : lexBeats (evalRow s) target = true) :
+    countLexBeating evalRow target vs ≥
+      1 + countLexBeating evalRow target (vs.erase s) := by
+  induction vs with
+  | nil => contradiction
+  | cons u us ih =>
+    simp only [List.erase_cons]
+    by_cases heq : u == s
+    · have hUs : u = s := eq_of_beq heq
+      subst hUs
+      simp only [beq_self_eq_true, ↓reduceIte, countLexBeating, hBeat]
+      omega
+    · have hNe : u ≠ s := fun h => heq (by subst h; simp)
+      simp only [heq, Bool.false_eq_true, ↓reduceIte, countLexBeating]
+      have hInTail : s ∈ us := by
+        cases List.mem_cons.mp hs with
+        | inl h => exact absurd h.symm hNe
+        | inr h => exact h
+      have hRec := ih hInTail
+      omega
+
+private theorem countLexBeating_ge_of_nodup_subset
+    (evalRow : Nat → ScoredToken) (target : ScoredToken) :
+    ∀ (seeds fullVocab : List Nat),
+      seeds.Nodup →
+      (∀ s ∈ seeds, s ∈ fullVocab) →
+      (∀ s ∈ seeds, lexBeats (evalRow s) target = true) →
+      countLexBeating evalRow target fullVocab ≥ seeds.length
+  | [], _, _, _, _ => by simp
+  | s :: rest, fullVocab, hNodup, hSub, hAllBeat => by
+    have hNodupCons := List.nodup_cons.mp hNodup
+    have hNotMem : s ∉ rest := hNodupCons.1
+    have hRestNodup : rest.Nodup := hNodupCons.2
+    have hSinFull : s ∈ fullVocab := hSub s (List.Mem.head rest)
+    have hSBeat : lexBeats (evalRow s) target = true := hAllBeat s (List.Mem.head rest)
+    have hEraseStep := countLexBeating_erase_ge evalRow target s fullVocab hSinFull hSBeat
+    have hRestSub : ∀ r ∈ rest, r ∈ fullVocab.erase s := by
+      intro r hr
+      have hrFull : r ∈ fullVocab := hSub r (List.Mem.tail s hr)
+      have hNe : r ≠ s := fun h => hNotMem (h ▸ hr)
+      exact (List.mem_erase_of_ne hNe).mpr hrFull
+    have hRestBeat : ∀ r ∈ rest, lexBeats (evalRow r) target = true :=
+      fun r hr => hAllBeat r (List.Mem.tail s hr)
+    have ih :=
+      countLexBeating_ge_of_nodup_subset evalRow target rest (fullVocab.erase s)
+        hRestNodup hRestSub hRestBeat
+    simp only [List.length_cons]
+    omega
+
+/--
+  Theorem 8A (Pigeonhole Principle Top-K Threshold Soundness, Issue `#816`):
+  Suppose `seeds ⊆ fullVocab` are `Nodup` (mutually distinct) with `seeds.length ≥ k` and every
+  seed `s ∈ seeds` has exact score `≥ tau` (e.g. `tau` is the `k`-th highest exact score among
+  `M_seed ≥ k` distinct seed evaluations). Suppose `upperBound v ≥ (evalRow v).score` for all
+  `v ∈ fullVocab` (outward-rounded Cauchy-Schwarz upper bound).
+  Then EVERY true Top-`k` element `v` (`inTrueTopK evalRow fullVocab k v`) MUST satisfy
+  `upperBound v ≥ tau` and therefore survives Stage 2 pruning (`!(U < tau)`)!
+-/
+theorem pigeonhole_topk_threshold_sound_816
+    (evalRow : Nat → ScoredToken)
+    (upperBound : Nat → Int)
+    (seeds fullVocab : List Nat)
+    (k : Nat)
+    (tau : Int)
+    (hDistinct : seeds.Nodup)
+    (hLenGe : seeds.length ≥ k)
+    (hSeedsSub : ∀ s ∈ seeds, s ∈ fullVocab)
+    (hSeedsGeTau : ∀ s ∈ seeds, (evalRow s).score ≥ tau)
+    (hUpperSound : ∀ v ∈ fullVocab, (evalRow v).score ≤ upperBound v)
+    (v : Nat)
+    (hTopK : inTrueTopK evalRow fullVocab k v) :
+    upperBound v ≥ tau := by
+  rcases hTopK with ⟨hvFull, hvLtK⟩
+  have hvUb := hUpperSound v hvFull
+  by_cases hScoreGe : (evalRow v).score ≥ tau
+  · omega
+  · exfalso
+    have hAllBeat : ∀ s ∈ seeds, lexBeats (evalRow s) (evalRow v) = true := by
+      intro s hs
+      have hsGe := hSeedsGeTau s hs
+      have hGt : (evalRow s).score > (evalRow v).score := by omega
+      unfold lexBeats
+      simp [hGt]
+    have hGe :=
+      countLexBeating_ge_of_nodup_subset evalRow (evalRow v) seeds fullVocab
+        hDistinct hSeedsSub hAllBeat
+    omega
+
+/--
+  Theorem 8B (Top-K Lowest-Index Tie-Break Preservation Under Non-Strict Cutoff, Issue `#816`):
+  If candidate `v` ties the `k`-th seed score (`(evalRow v).score = tau`), then regardless of
+  whether `v.id < seed_k.id` (which beats `seed_k` under `lexBeats`), the outward-rounded
+  upper bound satisfies `upperBound v ≥ tau`, so strict pruning (`U < tau`) NEVER drops `v`.
+-/
+theorem topk_lex_tiebreak_preserved_by_non_strict_cutoff_816
+    (evalRow : Nat → ScoredToken)
+    (upperBound : Nat → Int)
+    (v : Nat)
+    (tau : Int)
+    (hTie : (evalRow v).score = tau)
+    (hUpper : (evalRow v).score ≤ upperBound v) :
+    ¬ (upperBound v < tau) := by
+  omega
+
+/--
+  Theorem 8C (Top-K Certified LM Head Bounds & Scratch VRAM Budget, Issue `#816`):
+  With `1 ≤ K ≤ 64` and `16` base CTA slots per token (`d_topk_cta [maxM, 16, 64] uint64_t`,
+  reused across fused Stage 1.5 seed cutoff and adaptive `16..128`-CTA Stage 3 exact verification),
+  total extra scratch is `128 KiB` (`M = 16`) or `512 KiB` (`M = 64`) with `0 B` additional
+  weight VRAM.
+-/
+theorem topk_cert_head_scratch_budget_816 :
+    certHeadTopKMax = 64 ∧
+      (16 * 16 * certHeadTopKMax * 8 = 131072) ∧
+      (64 * 16 * certHeadTopKMax * 8 = 524288) ∧
+      (131072 ≤ 532480) ∧ (524288 ≤ 532480) := by
+  decide
+
 end LeanSonic.Proofs.CertifiedHead

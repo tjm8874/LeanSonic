@@ -1,0 +1,45 @@
+{
+  "issue": 816,
+  "date": "2026-12-13",
+  "verdict": "KEEP",
+  "model": "Qwen4-35B-A3B-NVFP4",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": ["sm_120a", "sm_121a"],
+  "default_enabled": false,
+  "opt_in_flag": "--cert-head-topk",
+  "opt_in_env": "LEANSONIC_CERT_HEAD_TOPK=1",
+  "extra_weight_vram_bytes": 0,
+  "extra_scratch_vram_bytes": {
+    "m16": 131072,
+    "m64": 524288
+  },
+  "lean_theorems_total": 3057,
+  "lean_sorry": 0,
+  "lean_custom_axioms": 0,
+  "sass_audit": {
+    "q4_cert_head_topk_seed_cutoff": {"reg": 64, "stack": 0, "shared": 13328, "local": 0, "ldl_stl": 0, "call_rel_noinc": 0, "odd_ur_ldgsts": 0},
+    "q4_cert_head_prune_ballot_topk": {"reg": 24, "stack": 0, "shared": 1024, "local": 0, "ldl_stl": 0, "call_rel_noinc": 0, "odd_ur_ldgsts": 0},
+    "q4_cert_head_exact_verify_topk": {"reg": 74, "stack": 0, "shared": 13328, "local": 0, "ldl_stl": 0, "call_rel_noinc": 0, "odd_ur_ldgsts": 0}
+  },
+  "memcheck": {
+    "padding_bytes": 65536,
+    "errors": 0,
+    "red_controls": {
+      "fault_mode_7": 77,
+      "fault_mode_8": 77,
+      "fault_mode_9": 77
+    }
+  },
+  "micro_abba_n5_k20": [
+    {"m": 1, "dense_bf16_us": 836.7, "cert_topk_us": 382.2, "delta_pct": -54.32, "speedup": 2.19, "wins": 5, "rounds": 5, "avg_suspects": 5921.0, "suspect_pct": 2.3844},
+    {"m": 4, "dense_bf16_us": 838.7, "cert_topk_us": 452.3, "delta_pct": -46.07, "speedup": 1.85, "wins": 5, "rounds": 5, "avg_suspects": 6893.8, "suspect_pct": 2.7762},
+    {"m": 8, "dense_bf16_us": 845.7, "cert_topk_us": 518.5, "delta_pct": -38.69, "speedup": 1.63, "wins": 5, "rounds": 5, "avg_suspects": 5817.8, "suspect_pct": 2.3428},
+    {"m": 16, "dense_bf16_us": 1670.5, "cert_topk_us": 758.6, "delta_pct": -54.59, "speedup": 2.20, "wins": 5, "rounds": 5, "avg_suspects": 7667.5, "suspect_pct": 3.0877}
+  ],
+  "e2e_abba_n5_temp1_topp095_topk20_gen128": [
+    {"label": "Solo_C1_code", "dense_bf16_tok_s": 249.7, "cert_topk_tok_s": 278.1, "delta_pct": 11.39, "speedup": 1.11, "wins": 5, "rounds": 5, "zero_ulp_exact": true},
+    {"label": "DFlash2_K7_C1_code", "dense_bf16_tok_s": 441.6, "cert_topk_tok_s": 475.1, "delta_pct": 7.58, "speedup": 1.08, "wins": 5, "rounds": 5, "zero_ulp_exact": true},
+    {"label": "Solo_C1_prose", "dense_bf16_tok_s": 249.6, "cert_topk_tok_s": 281.3, "delta_pct": 12.70, "speedup": 1.13, "wins": 5, "rounds": 5, "zero_ulp_exact": true},
+    {"label": "DFlash2_K7_C1_prose", "dense_bf16_tok_s": 386.6, "cert_topk_tok_s": 414.2, "delta_pct": 7.14, "speedup": 1.07, "wins": 5, "rounds": 5, "zero_ulp_exact": true}
+  ]
+}

@@ -53,6 +53,8 @@ leansonic dump-config --config leansonic.json
 | `LEANSONIC_Q38_MTP_VOCAB` | `--mtp-vocab` | `speculative.mtp_vocab` | Qwen3.8 MTP draft vocabulary size (0 = auto, 32768 = compact, 248320 = full) |
 | `LEANSONIC_SPEC_COPY` | `--spec-copy` | `speculative.spec_copy` | Enable zero-weight SuffixDrafter context-copy speculative proposals |
 | `LEANSONIC_CERT_HEAD` | `--cert-head` | `speculative.certified_head` | Enable outward-rounded Cauchy-Schwarz certified proxy greedy LM head (0-ULP) |
+| `LEANSONIC_CERT_HEAD_TOPK` | `--cert-head-topk` | `speculative.certified_head_topk` | Enable lossless 0-ULP Top-K (1 <= K <= 64) Cauchy-Schwarz certified proxy LM head for sampling |
+| `LEANSONIC_TOP_K` | `--top-k` | `speculative.sampling_top_k` | Sampling Top-K cutoff for lossless 0-ULP certified LM head and top-k/top-p shortlist |
 | `LEANSONIC_REPLAY_SSM` | `--replay-ssm` | `speculative.replay_ssm` | Enable RecoverSSM/ReplaySSM read-only GDN speculative verify (0 B state snapshot, 0-ULP) |
 | — | `--host` | `serving.host` | Bind address for OpenAI-compatible HTTP/SSE server |
 | — | `--port` | `serving.port` | TCP listen port for OpenAI-compatible HTTP/SSE server |

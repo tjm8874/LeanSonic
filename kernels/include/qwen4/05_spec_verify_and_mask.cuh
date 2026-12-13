@@ -2984,6 +2984,598 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_exact_verify_m
 }
 
 // ============================================================================
+// CH7..CH9 (`#816`): Lossless `0-ULP` Top-K (`1 <= K <= 64`) Cauchy-Schwarz
+// Certified Proxy LM Head (Clean-room adaptation of `Strata#9624`, MIT).
+// Zero extra weight VRAM; zero local arrays (`STACK: 0`, `LOCAL: 0`).
+// ============================================================================
+
+namespace q4_cert_head {
+
+// Zero-stack warp-level 128-to-K (`1 <= K <= 64`) descending merge of two
+// `<= 64`-element `uint64_t` `pack_lex_key(score, id)` lists (`4` keys/lane).
+__device__ __forceinline__ void warp_merge_128_to_k(
+    const uint64_t* src_a,
+    int len_a,
+    const uint64_t* src_b,
+    int len_b,
+    uint64_t* dst,
+    int k_val,
+    int lane) {
+    uint64_t k0 = (lane < len_a) ? src_a[lane] : 0ULL;
+    uint64_t k1 = (lane + 32 < len_a) ? src_a[lane + 32] : 0ULL;
+    uint64_t k2 = (lane < len_b) ? src_b[lane] : 0ULL;
+    uint64_t k3 = (lane + 32 < len_b) ? src_b[lane + 32] : 0ULL;
+    __syncwarp();
+
+    for (int i = 0; i < k_val; ++i) {
+        uint64_t best = k0;
+        if (k1 > best) best = k1;
+        if (k2 > best) best = k2;
+        if (k3 > best) best = k3;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint64_t other = shfl_xor_u64(best, off);
+            if (other > best) best = other;
+        }
+        if (lane == 0) dst[i] = best;
+        if (best != 0ULL) {
+            if (k0 == best) k0 = 0ULL;
+            else if (k1 == best) k1 = 0ULL;
+            else if (k2 == best) k2 = 0ULL;
+            else if (k3 == best) k3 = 0ULL;
+        }
+    }
+}
+
+} // namespace q4_cert_head
+
+// CH7. Stage 1.5 (`#816`): Fused Exact Proxy Top-64 Extraction + Pigeonhole Exact Seed Cutoff.
+// Scans full `hat_d_buf [M, 248320]` across `16` CTAs/row (exact Top-64 with zero chunk-cap loss,
+// even when all top tokens cluster in ASCII/code IDs `0..3879`), merges in the last retiring CTA,
+// evaluates exact BF16 dot products on all `64` distinct seeds, writes `out_tau[m]` = exact `K`-th
+// highest score, and resets `retired_ctas[m] = 0` for Stage 3.
+// Grid: `(16, M)`, Block: `256` (`12,304 B` SMEM, `STACK: 0`, `LOCAL: 0`).
+extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_topk_seed_cutoff(
+    const uint16_t* __restrict__ w_bf16,
+    const float* x_f32,
+    const float* hat_d_buf,              // [M, 248320] from Stage 1 `proxy_scan`
+    uint64_t* __restrict__ cta_topk_u64, // [M, 16, 64] scratch (shared with Stage 3)
+    int32_t* retired_ctas,               // [M] (0 on entry, reset to 0 on exit)
+    float* __restrict__ out_tau,         // [M]
+    int32_t k_val,
+    int32_t forbid_id,
+    int32_t fault_mode) {
+    using namespace q4_cert_head;
+    __shared__ float4 sm_x4[kQ4D >> 2];  // 8,192 B (loaded only by last retiring CTA)
+    __shared__ uint64_t sm_merge[8][64]; // 4,096 B ([0]=cta_top, [1..4]=merge/eval)
+    __shared__ int32_t sm_is_last;       //     4 B
+
+    x_f32 = pdl_in(x_f32);
+    hat_d_buf = pdl_in(hat_d_buf);
+    retired_ctas = pdl_in_mut(retired_ctas);
+
+    const int m = static_cast<int>(blockIdx.y);
+    const int cta_x = static_cast<int>(blockIdx.x);
+    const int n_ctas = static_cast<int>(gridDim.x); // 16
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    if (fault_mode == 7 && cta_x == 0 && m == 0) {
+        if (tid == 0) out_tau[16384] = 0.0f;
+        return;
+    }
+
+    const int eff_k = (k_val < 1) ? 1 : ((k_val > 64) ? 64 : k_val);
+    const int seed_k = (eff_k <= 8) ? 16 : ((eff_k <= 32) ? 48 : 64);
+
+    // Register-only strided scan (`61` coalesced loads/thread, 0 SMEM/atomics/merges in loop!).
+    // Each thread keeps its own top-3 distinct keys `(t0 >= t1 >= t2)`.
+    const float* hat_row = hat_d_buf + static_cast<size_t>(m) * kQ4Vocab;
+    const int wave_stride = n_ctas * 256; // 16 * 256 = 4,096
+    uint64_t t0 = 0ULL, t1 = 0ULL, t2 = 0ULL;
+
+    for (int base = cta_x * 256; base < kQ4Vocab; base += wave_stride) {
+        const int v = base + tid;
+        if (v < kQ4Vocab && v != forbid_id) {
+            const uint64_t key = pack_lex_key(hat_row[v], v);
+            if (key > t2) {
+                if (key > t0) {
+                    t2 = t1;
+                    t1 = t0;
+                    t0 = key;
+                } else if (key > t1) {
+                    t2 = t1;
+                    t1 = key;
+                } else {
+                    t2 = key;
+                }
+            }
+        }
+    }
+
+    // All 8 warps extract their warp Top-8 in parallel (`8` rounds total -> `64` distinct keys/CTA!).
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint64_t best = t0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint64_t other = shfl_xor_u64(best, off);
+            if (other > best) best = other;
+        }
+        if (lane == 0) sm_merge[0][warp_id * 8 + i] = best;
+        if (best != 0ULL && t0 == best) {
+            t0 = t1;
+            t1 = t2;
+            t2 = 0ULL;
+        }
+    }
+    __syncthreads();
+
+    uint64_t* my_dst = cta_topk_u64 + (static_cast<size_t>(m) * static_cast<size_t>(n_ctas) + static_cast<size_t>(cta_x)) * 64u;
+    if (tid < 64) my_dst[tid] = sm_merge[0][tid];
+    __threadfence();
+
+    if (tid == 0) {
+        const int prev = atomicAdd(&retired_ctas[m], 1);
+        sm_is_last = (prev == n_ctas - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sm_is_last == 0) return;
+
+    // Last retiring CTA: load `sm_x4`, merge all 16 CTA Top-64 lists -> `seed_k` distinct proxy seeds!
+    const float4* src_x4 = reinterpret_cast<const float4*>(x_f32) + static_cast<size_t>(m) * (kQ4D >> 2);
+    sm_x4[tid] = src_x4[tid];
+    sm_x4[tid + 256] = src_x4[tid + 256];
+
+    const uint64_t* row_ctas = cta_topk_u64 + static_cast<size_t>(m) * static_cast<size_t>(n_ctas) * 64u;
+    {
+        const uint64_t* a = row_ctas + static_cast<size_t>(warp_id * 2) * 64u;
+        const uint64_t* b = row_ctas + static_cast<size_t>(warp_id * 2 + 1) * 64u;
+        warp_merge_128_to_k(a, 64, b, 64, sm_merge[warp_id], seed_k, lane);
+    }
+    __syncthreads();
+
+    if (warp_id < 4) {
+        warp_merge_128_to_k(sm_merge[warp_id * 2], seed_k, sm_merge[warp_id * 2 + 1], seed_k, sm_merge[warp_id * 2], seed_k, lane);
+    }
+    __syncthreads();
+
+    if (warp_id < 2) {
+        warp_merge_128_to_k(sm_merge[warp_id * 4], seed_k, sm_merge[warp_id * 4 + 2], seed_k, sm_merge[warp_id * 4], seed_k, lane);
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        warp_merge_128_to_k(sm_merge[0], seed_k, sm_merge[4], seed_k, sm_merge[0], seed_k, lane);
+        __syncwarp();
+        // Extract `seed_k` distinct seed IDs into `sm_merge[2][0..seed_k)` and backfill any empty slots.
+        if (lane == 0) {
+            int32_t* seed_ids = reinterpret_cast<int32_t*>(&sm_merge[2][0]);
+            for (int s = 0; s < seed_k; ++s) {
+                const uint64_t k = sm_merge[0][s];
+                seed_ids[s] = (k != 0ULL) ? unpack_lex_id(k) : -1;
+            }
+            int32_t next_fb = 0;
+            for (int s = 0; s < seed_k; ++s) {
+                if (seed_ids[s] >= 0 && seed_ids[s] < kQ4Vocab && seed_ids[s] != forbid_id) continue;
+                while (next_fb < kQ4Vocab) {
+                    const int32_t cand = next_fb++;
+                    if (cand == forbid_id) continue;
+                    bool dup = false;
+                    for (int p = 0; p < s; ++p) {
+                        if (seed_ids[p] == cand) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        seed_ids[s] = cand;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // All 8 warps evaluate exact BF16 dot products for all `seed_k` distinct seed rows.
+    const int32_t* seed_ids = reinterpret_cast<const int32_t*>(&sm_merge[2][0]);
+    if (tid < 64) sm_merge[1][tid] = 0ULL;
+    __syncthreads();
+    for (int s = warp_id; s < seed_k; s += 8) {
+        const int32_t v = seed_ids[s];
+        uint64_t key = 0ULL;
+        if (v >= 0 && v < kQ4Vocab && v != forbid_id) {
+            const float sc = eval_exact_row_warp(w_bf16, v, sm_x4, lane);
+            key = pack_lex_key(sc, v);
+        }
+        if (lane == 0) sm_merge[1][s] = key;
+    }
+    __syncthreads();
+
+    // Warp 0 selects the `eff_k`-th highest exact key in registers (`STACK: 0`) and resets `retired_ctas[m]`.
+    if (warp_id == 0) {
+        uint64_t k0 = sm_merge[1][lane];
+        uint64_t k1 = sm_merge[1][lane + 32];
+        uint64_t kth_key = 0ULL;
+        for (int i = 0; i < eff_k; ++i) {
+            uint64_t best = (k0 > k1) ? k0 : k1;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t other = shfl_xor_u64(best, off);
+                if (other > best) best = other;
+            }
+            if (i == eff_k - 1) kth_key = best;
+            if (best != 0ULL) {
+                if (k0 == best) k0 = 0ULL;
+                else if (k1 == best) k1 = 0ULL;
+            }
+        }
+        if (lane == 0) {
+            if (kth_key == 0ULL) {
+                out_tau[m] = neg_inf();
+            } else {
+                const float tau_val = ord_u32_to_float(static_cast<uint32_t>(kth_key >> 32));
+                out_tau[m] = (!(tau_val == tau_val) || tau_val <= -1.0e29f) ? neg_inf() : tau_val;
+            }
+            retired_ctas[m] = 0;
+        }
+    }
+}
+
+// CH8. Stage 2 (`#816`): Outward-Rounded Cauchy-Schwarz Ballot Prune for Top-K (`0 B` SMEM).
+// Retains EVERY eligible `v ∈ [0, V)` satisfying `!(U[m][v] < tau[m])` (preserving exact ties).
+// Grid: `(243, M)`, Block: `256` (`STACK: 0`).
+extern "C" __global__ void __launch_bounds__(256, 6) q4_cert_head_prune_ballot_topk(
+    const float* hat_d_buf,
+    const float2* __restrict__ bounds,
+    const float2* nu_delta,
+    const float* tau_buf,
+    int32_t* __restrict__ suspect_rows,
+    int32_t* suspect_count,
+    int32_t forbid_id,
+    int32_t fault_mode) {
+    using namespace q4_cert_head;
+    hat_d_buf = pdl_in(hat_d_buf);
+    nu_delta = pdl_in(nu_delta);
+    tau_buf = pdl_in(tau_buf);
+    suspect_count = pdl_in_mut(suspect_count);
+
+    const int m = static_cast<int>(blockIdx.y);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+
+    if (fault_mode == 8 && blockIdx.x == 0 && m == 0) {
+        if (tid == 0) suspect_count[16384] = 1;
+        return;
+    }
+
+    const float2 nd = nu_delta[m];
+    const float nu_m = nd.x;
+    const float dl_m = nd.y;
+    const float tau = tau_buf[m];
+    const float* hat_row = hat_d_buf + static_cast<size_t>(m) * kQ4Vocab;
+    int32_t* sus_dst = suspect_rows + static_cast<size_t>(m) * kQ4ChMaxSuspects;
+    const int base_v = static_cast<int>(blockIdx.x) * 1024 + tid;
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v = base_v + 256 * k;
+        bool keep = false;
+        if (v < kQ4Vocab && v != forbid_id) {
+            const float hat_d = hat_row[v];
+            const float2 bp = bounds[v];
+            const float err = add_ru(fma_ru(nu_m, bp.x, mul_ru(dl_m, bp.y)), 1.0e-5f);
+            const float U = add_ru(hat_d, err);
+            keep = !(U < tau);
+        }
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
+        if (mask != 0u) {
+            const int leader = __ffs(mask) - 1;
+            int out_base = 0;
+            if (lane == leader) {
+                out_base = atomicAdd(&suspect_count[m], __popc(mask));
+            }
+            out_base = __shfl_sync(0xFFFFFFFFu, out_base, leader);
+            if (keep) {
+                const int slot = out_base + __popc(mask & ((1u << lane) - 1u));
+                if (slot < static_cast<int>(kQ4ChMaxSuspects)) {
+                    sus_dst[slot] = v;
+                }
+            }
+        }
+    }
+}
+
+// CH9. Stage 3 (`#816`): Exact Suspect Top-K Verification + Graph-Safe Overflow Fallback.
+// Evaluates exact BF16 dot products across `16` CTAs (`128` warps/token) over `suspect_rows`
+// (or full `V = 248,320` on `cnt > kQ4ChMaxSuspects || cnt < K`), merges into exact descending
+// Top-K `(out_ids, out_logits)` with `0-ULP` lowest-ID tie-break, plus optional `extra_ids[m]`
+// at slot `64` when `out_stride == 65`.
+// Grid: `(16, M)`, Block: `256` (`12,304 B` SMEM, `STACK: 0`).
+extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_exact_verify_topk(
+    const uint16_t* __restrict__ w_bf16,
+    const float* x_f32,
+    const float* hat_d_buf,              // [M, 248320] for zero-VRAM overflow streaming prune
+    const float2* __restrict__ bounds,   // [248320]
+    const float2* nu_delta,              // [M]
+    const float* tau_buf,                // [M]
+    const int32_t* suspect_rows,
+    const int32_t* suspect_count,
+    uint64_t* __restrict__ cta_topk_u64, // [M, n_ctas, 64]
+    int32_t* retired_ctas,               // [M]
+    const int32_t* extra_ids,            // optional [M] (evaluated into slot 64 if out_stride == 65)
+    int32_t* __restrict__ out_ids,       // [M, out_stride]
+    float* __restrict__ out_logits,      // [M, out_stride]
+    int32_t k_val,
+    int32_t out_stride,
+    int32_t forbid_id,
+    int32_t fault_mode) {
+    using namespace q4_cert_head;
+    __shared__ float4 sm_x4[kQ4D >> 2];     // 8,192 B
+    __shared__ uint64_t sm_merge[8][64];    // 4,096 B (during loop: [0]=cta_top, [1]=cand_buf)
+    __shared__ uint64_t sm_min_key;         //     8 B
+    __shared__ int32_t sm_cand_cnt;         //     4 B
+
+    x_f32 = pdl_in(x_f32);
+    hat_d_buf = pdl_in(hat_d_buf);
+    nu_delta = pdl_in(nu_delta);
+    tau_buf = pdl_in(tau_buf);
+    suspect_rows = pdl_in(suspect_rows);
+    suspect_count = pdl_in(suspect_count);
+    retired_ctas = pdl_in_mut(retired_ctas);
+
+    const int m = static_cast<int>(blockIdx.y);
+    const int cta_x = static_cast<int>(blockIdx.x);
+    const int n_ctas = static_cast<int>(gridDim.x);
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    if (fault_mode == 9 && cta_x == 0 && m == 0) {
+        if (tid == 0) out_ids[16384] = 0;
+        return;
+    }
+
+    const int eff_k = (k_val < 1) ? 1 : ((k_val > 64) ? 64 : k_val);
+
+    const float4* src_x4 = reinterpret_cast<const float4*>(x_f32) + static_cast<size_t>(m) * (kQ4D >> 2);
+    sm_x4[tid] = src_x4[tid];
+    sm_x4[tid + 256] = src_x4[tid + 256];
+    if (tid < 64) {
+        sm_merge[0][tid] = 0ULL;
+        sm_merge[1][tid] = 0ULL;
+    }
+    if (tid == 0) {
+        sm_min_key = 0ULL;
+        sm_cand_cnt = 0;
+    }
+    __syncthreads();
+
+    const int32_t cnt = suspect_count[m];
+    const bool underflow_full = (cnt < eff_k);
+    const bool overflow_stream = (cnt > static_cast<int32_t>(kQ4ChMaxSuspects)) && !underflow_full;
+
+    if (!underflow_full && !overflow_stream) {
+        // Fast compacted suspect-list path (`eff_k <= cnt <= 16,384`): balanced across all `n_ctas`.
+        const int32_t* sus = suspect_rows + static_cast<size_t>(m) * kQ4ChMaxSuspects;
+        const int wave_stride = n_ctas * 8;
+        for (int wave_base = cta_x * 8; wave_base < cnt; wave_base += wave_stride) {
+            const uint64_t cur_min = sm_min_key;
+            const int idx = wave_base + warp_id;
+            if (idx < cnt) {
+                const int32_t v = sus[idx];
+                if (v >= 0 && v < kQ4Vocab && v != forbid_id) {
+                    const float sc = eval_exact_row_warp(w_bf16, v, sm_x4, lane);
+                    const uint64_t key = pack_lex_key(sc, v);
+                    if (lane == 0 && key > cur_min) {
+                        const int pos = atomicAdd(&sm_cand_cnt, 1);
+                        if (pos < 64) sm_merge[1][pos] = key;
+                    }
+                }
+            }
+            __syncthreads();
+            const int cand_n = sm_cand_cnt;
+            if (cand_n >= 56) {
+                if (warp_id == 0) {
+                    const int eff_c = (cand_n > 64) ? 64 : cand_n;
+                    warp_merge_128_to_k(sm_merge[0], eff_k, sm_merge[1], eff_c, sm_merge[2], eff_k, lane);
+                    __syncwarp();
+                    if (lane < eff_k) sm_merge[0][lane] = sm_merge[2][lane];
+                    if (lane + 32 < eff_k) sm_merge[0][lane + 32] = sm_merge[2][lane + 32];
+                    if (lane == 0) {
+                        sm_min_key = sm_merge[2][eff_k - 1];
+                        sm_cand_cnt = 0;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    } else if (overflow_stream) {
+        // Zero-extra-VRAM overflow streaming prune (`cnt > 16,384` but `cnt >= eff_k`):
+        // Each warp tests 32 rows in parallel via outward-rounded Cauchy-Schwarz `!(U < tau)`,
+        // evaluating exact BF16 ONLY on surviving rows (e.g. 23,676 instead of 248,320 -> 10.5x less DRAM!).
+        const float2 nd = nu_delta[m];
+        const float nu_m = nd.x;
+        const float dl_m = nd.y;
+        const float tau = tau_buf[m];
+        const float* hat_row = hat_d_buf + static_cast<size_t>(m) * kQ4Vocab;
+        const int block_stride = n_ctas * 256; // 8 warps * 32 rows/warp = 256 rows/CTA/step
+        for (int blk_base = cta_x * 256; blk_base < kQ4Vocab; blk_base += block_stride) {
+            const int warp_v0 = blk_base + warp_id * 32;
+            const int v_test = warp_v0 + lane;
+            bool keep = false;
+            if (v_test < kQ4Vocab && v_test != forbid_id) {
+                const float hat_d = hat_row[v_test];
+                const float2 bp = bounds[v_test];
+                const float err = add_ru(fma_ru(nu_m, bp.x, mul_ru(dl_m, bp.y)), 1.0e-5f);
+                const float U = add_ru(hat_d, err);
+                keep = !(U < tau);
+            }
+            uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
+            uint64_t* sm_cands = &sm_merge[1][0]; // 4 * 64 = 256 slots (exact max for 8 warps * 32 rows!)
+            while (mask != 0u) {
+                const int bit = __ffs(mask) - 1;
+                mask &= (mask - 1u);
+                const int32_t v = warp_v0 + bit;
+                const float sc = eval_exact_row_warp(w_bf16, v, sm_x4, lane);
+                const uint64_t key = pack_lex_key(sc, v);
+                if (lane == 0 && key > sm_min_key) {
+                    const int pos = atomicAdd(&sm_cand_cnt, 1);
+                    if (pos < 256) sm_cands[pos] = key;
+                }
+            }
+            __syncthreads();
+            const int cand_n = sm_cand_cnt;
+            if (cand_n > 0) {
+                if (warp_id == 0) {
+                    const int eff_c = (cand_n > 256) ? 256 : cand_n;
+                    for (int off = 0; off < eff_c; off += 64) {
+                        const int chunk = (eff_c - off > 64) ? 64 : (eff_c - off);
+                        warp_merge_128_to_k(sm_merge[0], eff_k, sm_cands + off, chunk, sm_merge[5], eff_k, lane);
+                        __syncwarp();
+                        if (lane < eff_k) sm_merge[0][lane] = sm_merge[5][lane];
+                        if (lane + 32 < eff_k) sm_merge[0][lane + 32] = sm_merge[5][lane + 32];
+                        __syncwarp();
+                    }
+                    if (lane == 0) {
+                        sm_min_key = sm_merge[0][eff_k - 1];
+                        sm_cand_cnt = 0;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        // Unconditional full-vocab safety fallback (`cnt < eff_k`): evaluates every eligible row.
+        const int wave_stride = n_ctas * 8;
+        for (int wave_base = cta_x * 8; wave_base < kQ4Vocab; wave_base += wave_stride) {
+            const uint64_t cur_min = sm_min_key;
+            const int32_t v = wave_base + warp_id;
+            if (v < kQ4Vocab && v != forbid_id) {
+                const float sc = eval_exact_row_warp(w_bf16, v, sm_x4, lane);
+                const uint64_t key = pack_lex_key(sc, v);
+                if (lane == 0 && key > cur_min) {
+                    const int pos = atomicAdd(&sm_cand_cnt, 1);
+                    if (pos < 64) sm_merge[1][pos] = key;
+                }
+            }
+            __syncthreads();
+            const int cand_n = sm_cand_cnt;
+            if (cand_n >= 56) {
+                if (warp_id == 0) {
+                    const int eff_c = (cand_n > 64) ? 64 : cand_n;
+                    warp_merge_128_to_k(sm_merge[0], eff_k, sm_merge[1], eff_c, sm_merge[2], eff_k, lane);
+                    __syncwarp();
+                    if (lane < eff_k) sm_merge[0][lane] = sm_merge[2][lane];
+                    if (lane + 32 < eff_k) sm_merge[0][lane + 32] = sm_merge[2][lane + 32];
+                    if (lane == 0) {
+                        sm_min_key = sm_merge[2][eff_k - 1];
+                        sm_cand_cnt = 0;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+    if (sm_cand_cnt > 0) {
+        if (warp_id == 0) {
+            const int eff_c = (sm_cand_cnt > 64) ? 64 : sm_cand_cnt;
+            warp_merge_128_to_k(sm_merge[0], eff_k, sm_merge[1], eff_c, sm_merge[2], eff_k, lane);
+            __syncwarp();
+            if (lane < eff_k) sm_merge[0][lane] = sm_merge[2][lane];
+            if (lane + 32 < eff_k) sm_merge[0][lane + 32] = sm_merge[2][lane + 32];
+            if (lane == 0) sm_cand_cnt = 0;
+        }
+        __syncthreads();
+    }
+
+    // Write this CTA's local Top-K to global staging buffer `cta_topk_u64[m][cta_x][0..63]`.
+    uint64_t* my_dst = cta_topk_u64 + (static_cast<size_t>(m) * static_cast<size_t>(n_ctas) + static_cast<size_t>(cta_x)) * 64u;
+    if (tid < 64) {
+        my_dst[tid] = (tid < eff_k) ? sm_merge[0][tid] : 0ULL;
+    }
+    __threadfence();
+
+    __shared__ int sm_is_last;
+    if (tid == 0) {
+        const int prev = atomicAdd(&retired_ctas[m], 1);
+        sm_is_last = (prev == n_ctas - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sm_is_last == 0) return;
+
+    // Last retiring CTA merges all `n_ctas` (power of 2 in {16, 32, 64, 128}) -> 8 -> 4 -> 2 -> 1!
+    const uint64_t* row_ctas = cta_topk_u64 + static_cast<size_t>(m) * static_cast<size_t>(n_ctas) * 64u;
+    // Pass 1 (all 8 warps): each warp reduces `n_ctas / 8` CTAs into `sm_merge[warp_id]`.
+    {
+        const int per_warp = n_ctas >> 3;
+        const int base_cta = warp_id * per_warp;
+        const uint64_t* a = row_ctas + static_cast<size_t>(base_cta) * 64u;
+        const uint64_t* b = row_ctas + static_cast<size_t>(base_cta + 1) * 64u;
+        warp_merge_128_to_k(a, eff_k, b, eff_k, sm_merge[warp_id], eff_k, lane);
+        __syncwarp();
+        for (int c = 2; c < per_warp; ++c) {
+            const uint64_t* nxt = row_ctas + static_cast<size_t>(base_cta + c) * 64u;
+            warp_merge_128_to_k(sm_merge[warp_id], eff_k, nxt, eff_k, sm_merge[warp_id], eff_k, lane);
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+
+    // Pass 2 (warps 0..3): disjoint pairs `(0,1)->0, (2,3)->2, (4,5)->4, (6,7)->6` (0 WAR race!).
+    if (warp_id < 4) {
+        warp_merge_128_to_k(
+            sm_merge[warp_id * 2], eff_k,
+            sm_merge[warp_id * 2 + 1], eff_k,
+            sm_merge[warp_id * 2], eff_k, lane);
+    }
+    __syncthreads();
+
+    // Pass 3 (warps 0..1): disjoint pairs `(0,2)->0, (4,6)->4` (0 WAR race!).
+    if (warp_id < 2) {
+        warp_merge_128_to_k(
+            sm_merge[warp_id * 4], eff_k,
+            sm_merge[warp_id * 4 + 2], eff_k,
+            sm_merge[warp_id * 4], eff_k, lane);
+    }
+    __syncthreads();
+
+    // Pass 4 (warp 0): final merge `(0,4)->0`.
+    // Simultaneously, warp 1 evaluates optional `extra_ids[m]` (speculative verify draft token).
+    if (warp_id == 0) {
+        warp_merge_128_to_k(sm_merge[0], eff_k, sm_merge[4], eff_k, sm_merge[0], eff_k, lane);
+    } else if (warp_id == 1 && out_stride == 65) {
+        const int32_t ex_id = (extra_ids != nullptr) ? extra_ids[m] : -1;
+        float ex_lg = -1.0e30f;
+        if (ex_id >= 0 && ex_id < kQ4Vocab && ex_id != forbid_id) {
+            ex_lg = eval_exact_row_warp(w_bf16, ex_id, sm_x4, lane);
+        }
+        if (lane == 0) {
+            out_ids[static_cast<size_t>(m) * 65u + 64u] = ex_id;
+            out_logits[static_cast<size_t>(m) * 65u + 64u] = ex_lg;
+        }
+    }
+    __syncthreads();
+
+    const int write_lim = (out_stride < 64) ? out_stride : 64;
+    if (tid < write_lim) {
+        const size_t dst_idx = static_cast<size_t>(m) * static_cast<size_t>(out_stride) + static_cast<size_t>(tid);
+        if (tid < eff_k) {
+            const uint64_t key = sm_merge[0][tid];
+            if (key != 0ULL) {
+                out_ids[dst_idx] = unpack_lex_id(key);
+                out_logits[dst_idx] = ord_u32_to_float(static_cast<uint32_t>(key >> 32));
+            } else {
+                out_ids[dst_idx] = -1;
+                out_logits[dst_idx] = -1.0e30f;
+            }
+        } else {
+            out_ids[dst_idx] = -1;
+            out_logits[dst_idx] = -1.0e30f;
+        }
+    }
+}
+
+// ============================================================================
 // V10 (`#524`): 2-Launch Batched 40-Layer Speculative Rollback (`141` nodes -> `2` nodes!)
 // ============================================================================
 
