@@ -215,6 +215,16 @@ pub const CONFIG_SCHEMA: &[ConfigParamMeta] = &[
     },
     ConfigParamMeta {
         group: "memory",
+        name: "engram_ssd_source",
+        description: "External directory providing BF16/FP8 Engram shards for --engram-ssd",
+        range_desc: "non-empty filesystem path | null",
+        domain: ConfigDomain::OptPath,
+        default_val: ConfigDefault::Null,
+        cli_flag: "--engram-ssd-source",
+        legacy_env_var: "LEANSONIC_ENGRAM_SSD_SOURCE",
+    },
+    ConfigParamMeta {
+        group: "memory",
         name: "prompt_park_gib",
         description:
             "Host-RAM budget in GiB for 0-ULP PromptParkPool long-context snapshot parking",

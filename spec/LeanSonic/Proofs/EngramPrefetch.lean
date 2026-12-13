@@ -245,4 +245,43 @@ theorem engram_verify_fail_closed_barrier_800
     have hNe : doneWorkers ≠ activeWorkers := Nat.ne_of_lt hLt
     simp [hNe]
 
+-- ============================================================================
+-- Issue #838: Original BF16 Engram (256 B/row) over --engram-ssd O_DIRECT
+-- Single-Sector 4 KiB Containment, Cache Scaling & Fail-Closed Shape Validation
+-- ============================================================================
+
+/-- **BF16 Row Single-Sector O_DIRECT Containment & Cache Capacity Scaling (#838)**:
+    1. For any `256`-byte-aligned offset (`off % 256 = 0`), a `256 B` BF16 Engram row NEVER
+       crosses a `4,096 B` (`4 KiB`) `O_DIRECT` sector boundary (`oDirectAlignLen4K off 256 = 4096`),
+       matching the exact single-sector NVMe I/O count of a `128 B` FP8 row.
+    2. For any `cacheBudgetBytes`, the maximum cached BF16 rows `cacheBudgetBytes / 256` satisfies
+       `(cacheBudgetBytes / 256) * 256 ≤ cacheBudgetBytes` and `2 * (cacheBudgetBytes / 256) ≤ cacheBudgetBytes / 128`. -/
+theorem engram_bf16_row_odirect_sector_and_cache_bound_838
+    (off cacheBudgetBytes : Nat)
+    (hAlign256 : off % 256 = 0) :
+    oDirectAlignLen4K off 256 = sectorBytes4K ∧
+    (cacheBudgetBytes / 256) * 256 ≤ cacheBudgetBytes ∧
+    2 * (cacheBudgetBytes / 256) ≤ cacheBudgetBytes / 128 := by
+  unfold oDirectAlignLen4K oDirectAlignDown4K sectorBytes4K
+  dsimp only
+  refine ⟨?_, ?_, ?_⟩
+  · omega
+  · omega
+  · omega
+
+/-- **External BF16/FP8 Engram Source Fail-Closed Shape & Byte Conservation (#838)**:
+    When `validate_engram_shard_specs` accepts an external Engram shard (`rowBytes = 128` for FP8
+    or `rowBytes = 256` for BF16, `byteLen = expectedRows * rowBytes`), every valid row index
+    `row < expectedRows` strictly satisfies `(row + 1) * rowBytes ≤ byteLen` (zero OOB reads). -/
+theorem engram_external_source_shape_match_fail_closed_838
+    (row expectedRows rowBytes byteLen : Nat)
+    (hRowBytes : rowBytes = 128 ∨ rowBytes = 256)
+    (hLen : byteLen = expectedRows * rowBytes)
+    (hRow : row < expectedRows) :
+    (row + 1) * rowBytes ≤ byteLen ∧ rowBytes ≤ sectorBytes4K := by
+  unfold sectorBytes4K
+  rcases hRowBytes with rfl | rfl
+  · constructor <;> omega
+  · constructor <;> omega
+
 end LeanSonic.Proofs

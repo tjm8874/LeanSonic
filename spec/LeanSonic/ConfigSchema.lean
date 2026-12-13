@@ -158,6 +158,11 @@ def configCatalog : List ParamSpec :=
     , rangeDesc := "0 to 128"
     , domain := .natRange 0 128, defaultVal := .vNat 8
     , cliFlag := "--engram-headroom-gib", legacyEnvVar := "LEANSONIC_Q38_ENGRAM_HEADROOM_GIB" }
+  , { group := "memory", name := "engram_ssd_source"
+    , description := "External directory providing BF16/FP8 Engram shards for --engram-ssd"
+    , rangeDesc := "non-empty filesystem path | null"
+    , domain := .optPath, defaultVal := .vNull
+    , cliFlag := "--engram-ssd-source", legacyEnvVar := "LEANSONIC_ENGRAM_SSD_SOURCE" }
   , { group := "memory", name := "prompt_park_gib"
     , description := "Host-RAM budget in GiB for 0-ULP PromptParkPool long-context snapshot parking"
     , rangeDesc := "0 to 256"

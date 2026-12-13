@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "issue": 838,
+  "date": "2026-12-13",
+  "verdict": "KEEP_OPT_IN",
+  "feature_flag": "--engram-ssd-source",
+  "env_var": "LEANSONIC_ENGRAM_SSD_SOURCE",
+  "config_key": "memory.engram_ssd_source",
+  "hardware": {
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "arch": "sm_120a",
+    "driver": "595.99.02",
+    "storage": "NVMe SSD (O_DIRECT 4096 B aligned)"
+  },
+  "model": {
+    "target": "Qwen4-35B-A3B-NVFP4",
+    "engram_source": "Qwen4-35B-A3B-BF16",
+    "drafter": "Qwen4-35B-A3B-Dflash2",
+    "kv_mode": "nvfp4"
+  },
+  "accuracy_eval_kld_4590_pos": {
+    "pure_bf16_body_fp8_engram": {
+      "ja_mean_kld": 0.031835,
+      "ja_top1_pct": 90.65,
+      "en_mean_kld": 0.022474,
+      "en_top1_pct": 93.14,
+      "code_mean_kld": 0.015653,
+      "code_top1_pct": 95.88,
+      "three_domain_mean_kld": 0.023321
+    },
+    "nvfp4_presetb_fp16kv": {
+      "iq4_nl_ram": {
+        "ja_mean_kld": 0.15944,
+        "en_mean_kld": 0.12684,
+        "code_mean_kld": 0.11763,
+        "three_domain_mean_kld": 0.13464
+      },
+      "fp8_ssd_256mib": {
+        "ja_mean_kld": 0.14943,
+        "ja_top1_pct": 80.78,
+        "en_mean_kld": 0.12067,
+        "en_max_kld": 3.68,
+        "code_mean_kld": 0.10057,
+        "code_ppl": 9.697,
+        "three_domain_mean_kld": 0.12356
+      },
+      "bf16_ssd_256mib": {
+        "ja_mean_kld": 0.14633,
+        "ja_top1_pct": 82.03,
+        "en_mean_kld": 0.11334,
+        "en_max_kld": 2.88,
+        "code_mean_kld": 0.10366,
+        "code_ppl": 9.564,
+        "three_domain_mean_kld": 0.12111,
+        "delta_vs_iq4_nl_pct": -10.05,
+        "delta_vs_fp8_pct": -1.98
+      }
+    }
+  },
+  "performance_nvfp4_kv": {
+    "prefill_16k_abba_n5": {
+      "tokens": 16676,
+      "cold_fp8_ssd256_median_tok_s": 13120.0,
+      "cold_bf16_ssd256_median_tok_s": 13586.2,
+      "cold_delta_pct": 3.55,
+      "cold_abba_wins": "5/5",
+      "warm_fp8_ssd256_median_tok_s": 26715.5,
+      "warm_bf16_ssd256_median_tok_s": 27192.0,
+      "warm_delta_pct": 1.78,
+      "warm_abba_wins": "5/5"
+    },
+    "c1_solo_gen256": {
+      "cold_fp8_ssd256_tok_s": { "prose": 190.7, "struct": 243.9, "conv": 188.2 },
+      "cold_bf16_ssd256_tok_s": { "prose": 198.1, "struct": 247.4, "conv": 197.3 },
+      "warm_fp8_ssd256_tok_s": { "prose": 298.9, "struct": 296.9, "conv": 297.8 },
+      "warm_bf16_ssd256_tok_s": { "prose": 298.8, "struct": 297.7, "conv": 297.9 }
+    },
+    "c1_dflash2_gen256": {
+      "prose_warm_fp8_tok_s": 373.7,
+      "prose_warm_bf16_tok_s": 380.6,
+      "struct_warm_fp8_ms_per_win": 7.24,
+      "struct_warm_bf16_ms_per_win": 7.20,
+      "conv_warm_fp8_ms_per_win": 5.42,
+      "conv_warm_bf16_ms_per_win": 5.43,
+      "conv_cold_fp8_tok_s": 193.9,
+      "conv_cold_bf16_tok_s": 199.3
+    },
+    "c32_dflash2_mixed_gen256_spec7": {
+      "fp8_ssd256_cold_prefill_tok_s": 2661.1,
+      "bf16_ssd256_cold_prefill_tok_s": 2676.2,
+      "fp8_ssd256_warm_prefill_tok_s": 2852.9,
+      "bf16_ssd256_warm_prefill_tok_s": 2846.5,
+      "fp8_ssd256_warm_decode_tok_s": 2243.3,
+      "bf16_ssd256_warm_decode_tok_s": 2050.1,
+      "vram_leak_bytes": 0,
+      "rss_delta_bytes": 0
+    }
+  },
+  "verification": {
+    "lean4_theorems": 3070,
+    "lean4_sorry": 0,
+    "compute_sanitizer_memcheck_padding_65536_errors": 0,
+    "zero_ulp_cache_256_vs_1mib": true,
+    "zero_ulp_solo_vs_dflash2": true,
+    "zero_ulp_flist_internal_vs_external_bf16": true
+  }
+}

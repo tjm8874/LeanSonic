@@ -496,7 +496,158 @@ impl ShardedSafeTensors {
             format!("no safetensors index or shard found in {}", dir.display()),
         ))
     }
+}
 
+/// Read ONLY the 8-byte header length and JSON tensor metadata table from a safetensors file
+/// without calling `mmap` (`#838`, zero OS page-cache pollution on external BF16 Engram shards).
+fn read_safetensors_header_only(path: &Path) -> io::Result<(usize, HashMap<String, TensorInfo>)> {
+    use std::io::Read;
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len() as usize;
+    if file_len < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("safetensors file too small: {}", path.display()),
+        ));
+    }
+    let mut len_buf = [0u8; 8];
+    f.read_exact(&mut len_buf)?;
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    let data_base = 8usize.saturating_add(header_len);
+    if data_base > file_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("safetensors header exceeds file length: {}", path.display()),
+        ));
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    f.read_exact(&mut header_bytes)?;
+    let header_str = std::str::from_utf8(&header_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let tensors = parse_safetensors_header(header_str, file_len - data_base)?;
+    Ok((data_base, tensors))
+}
+
+enum SafetensorsDirLayout {
+    Indexed(HashMap<String, String>),
+    SingleFile(std::path::PathBuf),
+}
+
+/// Raw `(dtype, shape, bytes)` returned by [`read_small_tensor_from_dir`] (`#838`).
+pub type SmallTensorBytes = (String, Vec<usize>, Vec<u8>);
+
+/// Resolve file paths for a safetensors directory (`model.safetensors.index.json` or single-file
+/// fallback) without mapping tensor payloads into host RAM (`#838`).
+fn resolve_index_or_single_file(dir: &Path) -> io::Result<SafetensorsDirLayout> {
+    let idx_path = dir.join("model.safetensors.index.json");
+    if idx_path.exists() {
+        let text = std::fs::read_to_string(&idx_path)?;
+        let raw_map = parse_index_weight_map(&text)?;
+        return Ok(SafetensorsDirLayout::Indexed(raw_map));
+    }
+    for candidate in ["model.safetensors", "model-00001-of-00001.safetensors"] {
+        let p = dir.join(candidate);
+        if p.exists() {
+            return Ok(SafetensorsDirLayout::SingleFile(p));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no safetensors index or shard found in {}", dir.display()),
+    ))
+}
+
+/// Header-only tensor location metadata returned by [`resolve_tensor_locations_from_dir`] (`#838`).
+#[derive(Debug, Clone)]
+pub struct TensorFileLocation {
+    pub path: std::path::PathBuf,
+    pub file_offset: u64,
+    pub byte_len: u64,
+    pub dtype: String,
+    pub shape: Vec<usize>,
+}
+
+/// Resolve `(path, file_offset, byte_len, dtype, shape)` for `keys` in `dir` by reading ONLY
+/// the safetensors JSON headers of the referenced shard files (zero `mmap`, zero payload page
+/// faults — ideal for `--engram-ssd-source <bf16_dir>`, `#838`).
+pub fn resolve_tensor_locations_from_dir(
+    dir: &Path,
+    keys: &[String],
+) -> io::Result<Vec<TensorFileLocation>> {
+    let layout = resolve_index_or_single_file(dir)?;
+    let mut parsed_headers: HashMap<std::path::PathBuf, (usize, HashMap<String, TensorInfo>)> =
+        HashMap::new();
+    let mut out = Vec::with_capacity(keys.len());
+
+    for k in keys {
+        let shard_path = match &layout {
+            SafetensorsDirLayout::Indexed(map) => {
+                let fname = map.get(k).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("tensor `{k}` missing from index in {}", dir.display()),
+                    )
+                })?;
+                dir.join(fname)
+            }
+            SafetensorsDirLayout::SingleFile(p) => p.clone(),
+        };
+        if !parsed_headers.contains_key(&shard_path) {
+            let hdr = read_safetensors_header_only(&shard_path)?;
+            parsed_headers.insert(shard_path.clone(), hdr);
+        }
+        let (data_base, tensors) = parsed_headers.get(&shard_path).unwrap();
+        let info = tensors.get(k).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("tensor `{k}` missing from header {}", shard_path.display()),
+            )
+        })?;
+        out.push(TensorFileLocation {
+            path: shard_path,
+            file_offset: (*data_base + info.data_start) as u64,
+            byte_len: (info.data_end - info.data_start) as u64,
+            dtype: info.dtype.clone(),
+            shape: info.shape.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Read a small metadata tensor (e.g. `I64` table bounds or scalar `weight_scale`, `<= 1 MiB`)
+/// from a safetensors directory without `mmap`ing any shard (`#838`).
+/// Returns `Ok(None)` if `key` is absent from the directory.
+pub fn read_small_tensor_from_dir(dir: &Path, key: &str) -> io::Result<Option<SmallTensorBytes>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let layout = resolve_index_or_single_file(dir)?;
+    let shard_path = match &layout {
+        SafetensorsDirLayout::Indexed(map) => {
+            let Some(fname) = map.get(key) else {
+                return Ok(None);
+            };
+            dir.join(fname)
+        }
+        SafetensorsDirLayout::SingleFile(p) => p.clone(),
+    };
+    let (data_base, tensors) = read_safetensors_header_only(&shard_path)?;
+    let Some(info) = tensors.get(key) else {
+        return Ok(None);
+    };
+    let byte_len = info.data_end.saturating_sub(info.data_start);
+    if byte_len > 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("metadata tensor `{key}` too large ({byte_len} B)"),
+        ));
+    }
+    let mut f = File::open(&shard_path)?;
+    f.seek(SeekFrom::Start((data_base + info.data_start) as u64))?;
+    let mut data = vec![0u8; byte_len];
+    f.read_exact(&mut data)?;
+    Ok(Some((info.dtype.clone(), info.shape.clone(), data)))
+}
+
+impl ShardedSafeTensors {
     pub fn get(&self, name: &str) -> Option<TensorView<'_>> {
         let &sidx = self.weight_map.get(name)?;
         self.shards[sidx].get(name)

@@ -49,6 +49,7 @@ Every parameter node in `config.json` uses the canonical 4-field Self-Documented
 | `memory.prefill_chunk` | Chunked prefill slice size in tokens (64-aligned) | `64 \| 128 \| 256 \| 512 \| 1024` | `512` | `--prefill-chunk` | `LEANSONIC_PREFILL_CHUNK` |
 | `memory.engram_policy` | Qwen3.8 Engram / PLE table placement policy across VRAM and Host RAM | `"auto" \| "vram" \| "host" \| "thp" \| "off"` | `"auto"` | `--engram` | `LEANSONIC_Q38_ENGRAM` |
 | `memory.engram_headroom_gib` | VRAM headroom in GiB reserved before pinning Engram rows on GPU | `0 to 128` | `8` | `--engram-headroom-gib` | `LEANSONIC_Q38_ENGRAM_HEADROOM_GIB` |
+| `memory.engram_ssd_source` | External directory providing BF16/FP8 Engram shards for --engram-ssd | `non-empty filesystem path \| null` | `null` | `--engram-ssd-source` | `LEANSONIC_ENGRAM_SSD_SOURCE` |
 | `memory.prompt_park_gib` | Host-RAM budget in GiB for 0-ULP PromptParkPool long-context snapshot parking | `0 to 256` | `4` | `--prompt-park-gib` | `LEANSONIC_PROMPT_PARK_GIB` |
 | `memory.vram_reserve_mib` | Safety VRAM reserve in MiB kept free for CUDA driver and allocator headroom | `0 to 65536` | `512` | `--vram-reserve-mib` | `LEANSONIC_VRAM_RESERVE_MIB` |
 | `speculative.spec_depth` | Speculative draft depth (0 = solo, 1..16, or "auto" adaptive DraftPolicy) | `0 to 16 \| "auto"` | `0` | `--spec` | `LEANSONIC_SPEC_K` |

@@ -213,6 +213,7 @@ def infraConfigKeys : List String :=
   , "memory.kv_cache"
   , "memory.prefill_dense_nvfp4"
   , "memory.prefill_chunk"
+  , "memory.engram_ssd_source"
   , "memory.vram_reserve_mib"
   , "serving.host"
   , "serving.port"
