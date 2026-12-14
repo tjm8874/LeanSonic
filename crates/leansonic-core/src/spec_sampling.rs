@@ -252,9 +252,9 @@ pub fn clzll_gumbel_f32(k: u64) -> f32 {
 pub struct ShortlistOutsideSummary {
     /// Exact target logits `z_r(v)` for the up to `K_sup = 16` shortlist tokens (`-inf` if unused).
     pub support_logits: [f32; SHORTLIST_K_SUP],
-    /// Online Log-Sum-Exp maximum `m_out` over `z_r(v) / T` for `v ∉ S_r`.
+    /// Online Log-Sum-Exp raw-logit maximum `m_out` over `z_r(v)` for `v ∉ S_r` (`#900` SSOT).
     pub m_out: f32,
-    /// Online Log-Sum-Exp sum `s_out = ∑_{v ∉ S_r} exp(z_r(v) / T - m_out)`.
+    /// Online Log-Sum-Exp sum `s_out = ∑_{v ∉ S_r} exp((z_r(v) - m_out) / T)`.
     pub s_out: f32,
     /// Best outside Gumbel-Max key (or raw logit when greedy) for `v ∉ S_r`.
     pub best_key: f32,
@@ -266,6 +266,7 @@ pub struct ShortlistOutsideSummary {
 ///
 /// Records exact logits for `v ∈ support_ids`, and reduces all `v ∉ support_ids` into
 /// `(m_out, s_out, best_key, best_tok)` in one streaming pass (`0 B` intermediate logit buffer).
+/// Uses Lean-generated common-reference normalization (`#900`, `SpecVerify.lean::shortlist_common_ref_shift_invariant_900`).
 pub fn shortlist_single_pass_scan(
     logits: &[f32],
     support_ids: &[u32],
@@ -274,46 +275,35 @@ pub fn shortlist_single_pass_scan(
     step: u64,
     row: u32,
 ) -> ShortlistOutsideSummary {
-    let k_sup = support_ids.len().min(SHORTLIST_K_SUP);
+    use crate::generated_spec::{
+        shortlist_common_ref_scaled_delta_ssot, shortlist_find_support_slot_ssot,
+        shortlist_scan_outside_lse_step_ssot, SHORTLIST_NORM_K_SUP_SSOT,
+    };
+
+    let k_sup = support_ids.len().min(SHORTLIST_NORM_K_SUP_SSOT);
     let mut support_logits = [f32::NEG_INFINITY; SHORTLIST_K_SUP];
     let greedy = !temperature.is_finite() || temperature <= 0.0;
-    let inv_t = if greedy { 1.0f32 } else { 1.0f32 / temperature };
 
     let mut m_out = f32::NEG_INFINITY;
-    let mut s_out = 0.0f32;
-    let mut best_key = f32::NEG_INFINITY;
+    let mut s_out = 0.0f64;
+    let mut best_key_f64 = f64::NEG_INFINITY;
     let mut best_tok = u32::MAX;
 
     for (vid_usize, &z) in logits.iter().enumerate() {
         let vid = vid_usize as u32;
-        let mut sup_slot = None;
-        for (j, &sid) in support_ids[..k_sup].iter().enumerate() {
-            if sid == vid {
-                sup_slot = Some(j);
-                break;
-            }
-        }
-        if let Some(j) = sup_slot {
+        if let Some(j) = shortlist_find_support_slot_ssot(support_ids, k_sup, vid) {
             support_logits[j] = z;
         } else {
-            let scaled = z * inv_t;
-            if scaled > m_out {
-                s_out = if m_out.is_finite() {
-                    s_out * (m_out - scaled).exp() + 1.0
-                } else {
-                    1.0
-                };
-                m_out = scaled;
-            } else if m_out.is_finite() {
-                s_out += (scaled - m_out).exp();
-            }
-            let key = if greedy {
-                z
+            (m_out, s_out) =
+                shortlist_scan_outside_lse_step_ssot(z, m_out, s_out, temperature, greedy);
+            let key_f64 = if greedy {
+                z as f64
             } else {
-                scaled + clzll_gumbel_f32(splitmix64_counter(seed, step, row, vid))
+                shortlist_common_ref_scaled_delta_ssot(z, 0.0, temperature)
+                    + (clzll_gumbel_f32(splitmix64_counter(seed, step, row, vid)) as f64)
             };
-            if key > best_key || (key == best_key && vid < best_tok) {
-                best_key = key;
+            if key_f64 > best_key_f64 || (key_f64 == best_key_f64 && vid < best_tok) {
+                best_key_f64 = key_f64;
                 best_tok = vid;
             }
         }
@@ -322,8 +312,8 @@ pub fn shortlist_single_pass_scan(
     ShortlistOutsideSummary {
         support_logits,
         m_out,
-        s_out,
-        best_key,
+        s_out: s_out as f32,
+        best_key: best_key_f64 as f32,
         best_tok,
     }
 }
@@ -333,10 +323,11 @@ pub fn shortlist_single_pass_scan(
 /// Uses only the 16 shortlist logits + `(m_out, s_out, best_tok)` (zero `[M, V]` logit DRAM):
 /// - When `temperature <= 0.0`, performs `0-ULP` exact greedy argmax across the 16 shortlist
 ///   tokens and the outside winner `best_tok`, matching Solo Greedy `100%`.
-/// - When `temperature > 0.0`, computes exact `Z_r`, accepts `draft_tok` iff `u_accept * q_d < p_d`,
-///   and on rejection resamples from the exact 17-way residual distribution (`16` shortlist tokens
-///   plus collapsed outside representative `best_tok`, backed by
-///   `SpecVerify.lean::shortlist_single_pass_residual_mass_eq_full`).
+/// - When `temperature > 0.0`, normalizes both inside and outside weights against the common
+///   raw-logit maximum `m_all` via Lean-generated `shortlist_common_ref_scaled_delta_ssot` (`#900`),
+///   computes exact `Z_r`, accepts `draft_tok` iff `u_accept * q_d < p_d`, and on rejection
+///   resamples from the exact 17-way residual distribution (`16` shortlist tokens plus collapsed
+///   outside representative `best_tok`, backed by `SpecVerify.lean::shortlist_single_pass_residual_mass_eq_full`).
 pub fn shortlist_leviathan_verify(
     summary: &ShortlistOutsideSummary,
     support_ids: &[u32],
@@ -346,7 +337,14 @@ pub fn shortlist_leviathan_verify(
     u_accept: f64,
     u_resample: f64,
 ) -> (bool, u32) {
-    let k_sup = support_ids.len().min(support_q.len()).min(SHORTLIST_K_SUP);
+    use crate::generated_spec::{
+        shortlist_common_ref_scaled_delta_ssot, SHORTLIST_NORM_K_SUP_SSOT,
+    };
+
+    let k_sup = support_ids
+        .len()
+        .min(support_q.len())
+        .min(SHORTLIST_NORM_K_SUP_SSOT);
     let greedy = !temperature.is_finite() || temperature <= 0.0;
     if greedy {
         let mut best_v = summary.best_key;
@@ -362,16 +360,15 @@ pub fn shortlist_leviathan_verify(
         return (best_id == draft_tok, best_id);
     }
 
-    let inv_t = 1.0 / (temperature as f64);
-    let mut m_all = summary.m_out as f64;
+    let mut m_all = summary.m_out;
     for &z in summary.support_logits.iter().take(k_sup) {
-        let s = (z as f64) * inv_t;
-        if s > m_all {
-            m_all = s;
+        if z > m_all {
+            m_all = z;
         }
     }
     let out_w = if summary.m_out.is_finite() && summary.s_out > 0.0 {
-        (summary.s_out as f64) * ((summary.m_out as f64) - m_all).exp()
+        (summary.s_out as f64)
+            * shortlist_common_ref_scaled_delta_ssot(summary.m_out, m_all, temperature).exp()
     } else {
         0.0
     };
@@ -382,9 +379,8 @@ pub fn shortlist_leviathan_verify(
         .zip(summary.support_logits.iter())
         .take(k_sup)
     {
-        let s = (z as f64) * inv_t;
-        if s.is_finite() {
-            let w = (s - m_all).exp();
+        if z.is_finite() {
+            let w = shortlist_common_ref_scaled_delta_ssot(z, m_all, temperature).exp();
             *slot_w = w;
             z_total += w;
         }
@@ -910,6 +906,69 @@ mod tests {
         assert!(
             chi2 < 49.73,
             "Shortlist single-pass chi-square {chi2:.2} exceeded 99.9% critical value (49.73)"
+        );
+    }
+
+    #[test]
+    fn shortlist_tie_shift_invariance_matches_full_vocab_and_kills_f32_inv_t_mutant_900() {
+        use crate::generated_spec::SHORTLIST_TIE_DIFF_FIXTURES_900;
+
+        let temp = 1e-5f32;
+        let support_q = [1.0f64];
+        for &(z0, z1, sup_id, expected_accept) in &SHORTLIST_TIE_DIFF_FIXTURES_900 {
+            let logits = [z0, z1];
+            let support_ids = [sup_id];
+            let summary = shortlist_single_pass_scan(&logits, &support_ids, temp, 0, 0, 0);
+            let mut accepts = 0usize;
+            for i in 0..10_000usize {
+                let u_accept = (i as f64 + 0.5) / 10_000.0;
+                let (acc, _tok) = shortlist_leviathan_verify(
+                    &summary,
+                    &support_ids,
+                    &support_q,
+                    0,
+                    temp,
+                    u_accept,
+                    0.4,
+                );
+                if acc {
+                    accepts += 1;
+                }
+            }
+            assert_eq!(
+                accepts, expected_accept,
+                "tied logits [{z0}, {z1}] support=[{sup_id}] must accept {expected_accept}/10000, got {accepts}"
+            );
+            // Differential parity against full-vocabulary `truncated_distribution` (both 0.5 exactly)
+            let full = truncated_distribution(
+                &logits,
+                SamplingConfig {
+                    temperature: temp,
+                    top_k: 0,
+                    top_p: 1.0,
+                    seed: 0,
+                },
+            );
+            assert_eq!(full.len(), 2);
+            assert!((full[0].1 - 0.5).abs() < 1e-12);
+            assert!((full[1].1 - 0.5).abs() < 1e-12);
+        }
+
+        // Planted-mutant check: reverting ONLY the outside path to `f32` `z * (1.0f32 / T)`
+        // drifts `[100.0, 100.0]` acceptance far from `5000` (`5628` != `5000`) and MUST be caught.
+        let z_shift = 100.0f32;
+        let m_out_mutant = z_shift * (1.0f32 / temp);
+        let s_in_f64 = (z_shift as f64) * (1.0f64 / (temp as f64));
+        let m_all_mut = (m_out_mutant as f64).max(s_in_f64);
+        let w_out_mut = ((m_out_mutant as f64) - m_all_mut).exp();
+        let w_in_mut = (s_in_f64 - m_all_mut).exp();
+        let p_in_mut = w_in_mut / (w_in_mut + w_out_mut);
+        let mutant_accepts = (0..10_000usize)
+            .filter(|&i| ((i as f64 + 0.5) / 10_000.0) < p_in_mut)
+            .count();
+        assert_ne!(
+            mutant_accepts, 5_000,
+            "one-sided f32 inv_t mutant must be detected (got {mutant_accepts})"
         );
     }
 
