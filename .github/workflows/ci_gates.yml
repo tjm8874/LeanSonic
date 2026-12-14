@@ -88,13 +88,28 @@ jobs:
       - name: "Gate 2: CUDA/PTX Static Audit & Rust Clippy (-D warnings)"
         run: |
           python3 ci/check_lean_spec_faithfulness.py --self-test
-          python3 ci/check_lean_spec_faithfulness.py spec
+          python3 ci/check_lean_spec_faithfulness.py spec --env-check --spec-mutation --locks spec/theorem_locks.json
           python3 ci/verify_independent_kernels.py --isolation-only
+          python3 ci/test_scope_drift.py
           python3 ci/measure_lean_coverage.py . --config ci/lean_coverage.toml --baseline ci/lean_coverage_baseline.json --ratchet
+          python3 ci/pr_verification_summary.py --self-test
+          python3 ci/test_pr_verification_summary.py
           python3 ci/audit_sass.py --self-test
           python3 ci/abba_stat_gate.py --self-test
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: "PR Verification Summary (Display-Only)"
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 ci/pr_verification_summary.py \
+            --base-ref "$PR_BASE" \
+            --head-ref "$PR_HEAD" \
+            --commit-sha "$PR_HEAD" \
+            --github-step-summary
 
       - name: "Gate 3: Workspace Tests & 48-Visit C=1 == C=64 0-ULP Parity Gate"
         run: |

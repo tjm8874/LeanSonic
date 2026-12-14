@@ -12,10 +12,10 @@
 namespace LeanSonic.Proofs
 
 /-- **Double-Buffer Staging Ownership Exclusivity**:
-    When GPU reads staging slot `r` (`r < 2`) and the host background prefetcher writes
-    next-chunk PLE rows into slot `(r + 1) % 2`, the two slots are strictly disjoint.
-    No host write can ever race with an in-flight GPU gather read. -/
-theorem engram_double_buffer_exclusive (r : Nat) (hr : r < 2) :
+    When GPU reads staging slot `r` and the host background prefetcher writes
+    next-chunk PLE rows into slot `(r + 1) % 2`, the two slots are strictly disjoint
+    for every `r : Nat`. No host write can ever race with an in-flight GPU gather read. -/
+theorem engram_double_buffer_exclusive (r : Nat) :
     (r + 1) % 2 ≠ r := by
   omega
 

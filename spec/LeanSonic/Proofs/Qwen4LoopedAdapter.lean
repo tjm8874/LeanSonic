@@ -141,7 +141,7 @@ theorem q4_physical_layer_in_bounds :
 
 /-- **Theorem 5 (`q4_t1_bypass_identity`)**: When `passes = 1`, the schedule has `40` steps
     and is the strict identity map on both physical layers and state slots (`0-ULP` bypass). -/
-theorem q4_t1_bypass_identity (s : Nat) (_hs : s < 40) :
+theorem q4_t1_bypass_identity (s : Nat) :
     q4LoopStepCount 1 = 40 ∧ q4LoopPhysicalLayer 1 s = s ∧ q4LoopStateSlot 1 s = s := by
   simp [q4LoopStepCount, q4LoopPhysicalLayer, q4LoopStateSlot]
 

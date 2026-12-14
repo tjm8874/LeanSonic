@@ -27,7 +27,6 @@ fi
 echo "==> [Gate 1] Lean 4 Formal Proofs, Codegen Sync, Locks & Independent Kernels"
 python3 ci/check_lean_axioms.py --self-test
 python3 ci/check_lean_spec_faithfulness.py --self-test
-python3 ci/check_lean_spec_faithfulness.py spec
 python3 ci/verify_independent_kernels.py --self-test
 python3 ci/verify_independent_kernels.py --isolation-only
 if command -v lake >/dev/null 2>&1; then
@@ -45,15 +44,20 @@ if command -v lake >/dev/null 2>&1; then
   GATE1_OUT="$(python3 ci/check_lean_axioms.py)"
   echo "$GATE1_OUT"
   EXPECTED_LEAN_THEOREMS="$(printf '%s\n' "$GATE1_OUT" | sed -n 's/.*Audited ALL \([0-9][0-9]*\) Lean 4 theorems.*/\1/p' | tail -n 1)"
+  python3 ci/check_lean_spec_faithfulness.py spec --env-check --spec-mutation --locks spec/theorem_locks.json
   if [[ "${SKIP_INDEPENDENT_KERNELS:-0}" != "1" ]]; then
     python3 ci/verify_independent_kernels.py
   fi
 else
+  python3 ci/check_lean_spec_faithfulness.py spec
   echo "[SKIP] Gate 1 kernel audit: \`lake\` not found on PATH (install Lean 4 via elan for full formal verification; continuing Gates 2–3)."
 fi
 
 echo "==> [Gate 2a] Public Hygiene, Release Link Rewriter, Lean Coverage Ratchet & Static SASS Template Audit"
+python3 ci/test_scope_drift.py
 python3 ci/measure_lean_coverage.py . --config ci/lean_coverage.toml --baseline ci/lean_coverage_baseline.json --ratchet
+python3 ci/pr_verification_summary.py --self-test
+python3 ci/test_pr_verification_summary.py
 python3 tools/check_hygiene.py --self-test
 if [[ -n "${EXPECTED_LEAN_THEOREMS:-}" ]]; then
   python3 tools/check_hygiene.py --all --expected-lean-theorems "$EXPECTED_LEAN_THEOREMS"

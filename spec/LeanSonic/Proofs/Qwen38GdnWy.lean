@@ -77,13 +77,14 @@ theorem q38_gdn_r32_bijects_16k_state (ty : Fin 4) (i : Fin 32) (dv : Fin 128) :
 theorem q38_moe_verify_active_bound (b : Nat) (hb1 : 1 ≤ b) (hb8 : b ≤ 8) :
     10 * b + 1 ≤ 81 ∧ 81 < 513 := by omega
 
-/-- Folded strictly lower-triangular `A [64, 64]` (`c < r`) maps `r >= 32` to `(r - 32, c)` and
-`r < 32` to `(31 - r, 63 - c)` within `smem_a_tri[32][65]` without collisions. -/
+/-- Folded strictly lower-triangular `A [64, 64]` (`c < r`) maps `r >= 32` to `(r - 32, c)`
+without underflow (`(r - 32) + 32 = r`) and `r < 32` to `(31 - r, 63 - c)` within
+`smem_a_tri[32][65]` without collisions. -/
 theorem q38_gdn_wy_folded_a_tri_disjoint
     (r1 c1 r2 c2 : Fin 64)
     (h1 : c1.val < r1.val) (h2 : c2.val < r2.val)
     (hr1 : 32 ≤ r1.val) (hr2 : r2.val < 32) :
-    ¬ (r1.val - 32 = 31 - r2.val ∧ c1.val = 63 - c2.val) := by
+    (r1.val - 32) + 32 = r1.val ∧ ¬ (r1.val - 32 = 31 - r2.val ∧ c1.val = 63 - c2.val) := by
   have := r1.isLt
   have := c1.isLt
   have := r2.isLt
