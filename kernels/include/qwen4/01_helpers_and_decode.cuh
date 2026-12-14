@@ -2532,6 +2532,7 @@ extern "C" __global__ void q4_ms_qsa_norm_rope_kv_write(
 // 8a. Flash-Decoding Split-KV QSA Decode (GQA 8Q:1KV warp-per-head, Dense or Sparse Top-512 Blocks!).
 // Grid: `(2, 32, B)` (2 KV heads x 32 KV splits x `B >= 1` tokens), Block: `256`.
 constexpr int kQ4QsaSplits = 32;
+template <bool USE_PREFIX = false>
 __device__ __forceinline__ void q4_qsa_attn_decode_body(
     const float* q_4096,
     const void* k_cache,
@@ -2547,7 +2548,12 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
     const int32_t* sel_blocks,
     int tree_base_pos = -1,
     uint32_t anc_lo = 0u,
-    uint32_t anc_hi = 0u) {
+    uint32_t anc_hi = 0u,
+    const void* pk_cache = nullptr,
+    const void* pv_cache = nullptr,
+    const uint16_t* pk_scales = nullptr,
+    const uint16_t* pv_scales = nullptr,
+    int prefix_len = 0) {
     const int hkv = blockIdx.x;              // 0..1
     const int sp = blockIdx.y;               // 0..n_splits-1
     const int n_splits = static_cast<int>(gridDim.y);
@@ -2601,8 +2607,10 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
                         : (anc_hi >> ((raw_t - tree_base_pos - 8) * 4))) & 0xFu))
                 : ((skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t);
             const size_t vec_idx = (static_cast<size_t>(t) * kQ4QsaNKV + hkv) * 32u + lane;
-            const uint4 ku4 = reinterpret_cast<const uint4*>(k_cache)[vec_idx];
-            const uint4 vu4 = reinterpret_cast<const uint4*>(v_cache)[vec_idx];
+            const void* kc_src = (USE_PREFIX && t < prefix_len) ? pk_cache : k_cache;
+            const void* vc_src = (USE_PREFIX && t < prefix_len) ? pv_cache : v_cache;
+            const uint4 ku4 = reinterpret_cast<const uint4*>(kc_src)[vec_idx];
+            const uint4 vu4 = reinterpret_cast<const uint4*>(vc_src)[vec_idx];
 
             float dot = 0.0f;
             dot = fmaf(qv[0], f16_to_f32(ku4.x & 0xFFFFu), dot);
@@ -2653,10 +2661,11 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
                         : (anc_hi >> ((raw_t - tree_base_pos - 8) * 4))) & 0xFu))
                 : ((skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t);
             const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
-            const float ks = f16_to_f32(k_scales[hs * 8u + grp]);
-            const float vs = f16_to_f32(v_scales[hs * 8u + grp]);
-            const uint32_t kw = reinterpret_cast<const uint32_t*>(k_cache)[hs * 32u + lane];
-            const uint32_t vw = reinterpret_cast<const uint32_t*>(v_cache)[hs * 32u + lane];
+            const bool from_pfx = USE_PREFIX && (t < prefix_len);
+            const float ks = f16_to_f32((from_pfx ? pk_scales : k_scales)[hs * 8u + grp]);
+            const float vs = f16_to_f32((from_pfx ? pv_scales : v_scales)[hs * 8u + grp]);
+            const uint32_t kw = reinterpret_cast<const uint32_t*>(from_pfx ? pk_cache : k_cache)[hs * 32u + lane];
+            const uint32_t vw = reinterpret_cast<const uint32_t*>(from_pfx ? pv_cache : v_cache)[hs * 32u + lane];
 
             float kf[8], vf[8];
             q4_e2m1x8_to_f32x8(kw, kf);
@@ -2700,10 +2709,11 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
                         : (anc_hi >> ((raw_t - tree_base_pos - 8) * 4))) & 0xFu))
                 : ((skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t);
             const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
-            const float ks = f16_to_f32(k_scales[hs]);
-            const float vs = f16_to_f32(v_scales[hs]);
-            const uint2 kw2 = reinterpret_cast<const uint2*>(k_cache)[hs * 32u + lane];
-            const uint2 vw2 = reinterpret_cast<const uint2*>(v_cache)[hs * 32u + lane];
+            const bool from_pfx = USE_PREFIX && (t < prefix_len);
+            const float ks = f16_to_f32((from_pfx ? pk_scales : k_scales)[hs]);
+            const float vs = f16_to_f32((from_pfx ? pv_scales : v_scales)[hs]);
+            const uint2 kw2 = reinterpret_cast<const uint2*>(from_pfx ? pk_cache : k_cache)[hs * 32u + lane];
+            const uint2 vw2 = reinterpret_cast<const uint2*>(from_pfx ? pv_cache : v_cache)[hs * 32u + lane];
 
             float dot = 0.0f;
             dot = fmaf(qv[0], static_cast<float>(static_cast<int8_t>(kw2.x & 0xFFu)) * ks,         dot);

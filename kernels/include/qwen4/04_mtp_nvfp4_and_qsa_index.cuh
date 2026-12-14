@@ -2516,6 +2516,83 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_m(
     q4_pdl_trigger();
 }
 
+// Prefix-aware Multi-Slot QSA Block Scorer (`#770`): blocks `blk < prefix_blocks` read from a
+// single shared Read-Only `prefix_ibk` (100% L2 hit across all C=16/32 slots); `blk >= prefix_blocks`
+// read from slot-private `ibk_ptrs[sl]` (`100% 0-ULP` bit-exact with `q4_ms_qsa_score_blocks_m`).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_score_blocks_prefix_m(
+    const float* __restrict__ idx_q_b,
+    const uint64_t* __restrict__ ibk_ptrs,
+    const int* __restrict__ step_metas,
+    int row0,
+    int m_per_slot,
+    int mask_stride,
+    float* __restrict__ block_scores_b,
+    const uint16_t* __restrict__ prefix_ibk,
+    int prefix_blocks) {
+    q4_pdl_wait();
+    const int q_groups = (m_per_slot + 7) >> 3;
+    const int sl_local = static_cast<int>(blockIdx.y) / q_groups;
+    const int qg = static_cast<int>(blockIdx.y) - sl_local * q_groups;
+    const int q_off = qg * 8;
+    const int q_cnt = (m_per_slot - q_off < 8) ? (m_per_slot - q_off) : 8;
+    const int local_row0 = sl_local * m_per_slot + q_off;
+    const int row_base = row0 + local_row0;
+
+    int n_blocks_q[8];
+    int max_n_blocks = 0;
+    #pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        if (q < q_cnt) {
+            const int nb = (step_metas[(row_base + q) * 2 + 1] + 1) >> 2;
+            n_blocks_q[q] = nb;
+            if (nb > max_n_blocks) max_n_blocks = nb;
+        } else {
+            n_blocks_q[q] = 0;
+        }
+    }
+    if (max_n_blocks <= 512) { q4_pdl_trigger(); return; }
+
+    const int sl = row_base / m_per_slot;
+    __shared__ float4 s_q[8][4][32];
+    const int total_f4 = q_cnt * 128;
+    for (int idx = threadIdx.x; idx < total_f4; idx += 256) {
+        const int q = idx >> 7;
+        const int rem = idx & 127;
+        s_q[q][rem >> 5][rem & 31] =
+            reinterpret_cast<const float4*>(idx_q_b + static_cast<size_t>(row_base + q) * 512u)[rem];
+    }
+    __syncthreads();
+
+    const uint16_t* slot_ibk = reinterpret_cast<const uint16_t*>(ibk_ptrs[sl]);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int blk_stride = static_cast<int>(gridDim.x) * 8;
+    for (int blk = static_cast<int>(blockIdx.x) * 8 + warp; blk < max_n_blocks; blk += blk_stride) {
+        const uint16_t* src_ibk = (blk < prefix_blocks && prefix_ibk != nullptr) ? prefix_ibk : slot_ibk;
+        const uint2 kv2 = reinterpret_cast<const uint2*>(src_ibk + static_cast<size_t>(blk) * 128u)[lane];
+        const float k0 = f16_to_f32(kv2.x & 0xFFFFu);
+        const float k1 = f16_to_f32(kv2.x >> 16);
+        const float k2 = f16_to_f32(kv2.y & 0xFFFFu);
+        const float k3 = f16_to_f32(kv2.y >> 16);
+        for (int q = 0; q < q_cnt; ++q) {
+            if (n_blocks_q[q] > 512 && blk < n_blocks_q[q]) {
+                float tot = 0.0f;
+                #pragma unroll
+                for (int ih = 0; ih < 4; ++ih) {
+                    const float4 qv = s_q[q][ih][lane];
+                    const float d = warp_sum(fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3))));
+                    tot += fmaxf(d, 0.0f);
+                }
+                if (lane == 0) {
+                    block_scores_b[static_cast<size_t>(local_row0 + q) * static_cast<size_t>(mask_stride) + blk] =
+                        tot * 0.08838834764831845f;
+                }
+            }
+        }
+    }
+    q4_pdl_trigger();
+}
+
 // Q3b. Batched Verify CUDA-Graph-Safe QSA Indexer Prep + Ring Commit + Block Scorer (`B <= 16`, `0-ULP` == `Q1`+`Q3` loop!).
 extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_qsa_idx_prep(
     const float* idx_proj_b,                  // [B, 640]

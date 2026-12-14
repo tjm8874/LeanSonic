@@ -144,6 +144,7 @@ fn run_qwen4(
     tool_choice_grammar: bool,
     cycles: usize,
     no_bevy: bool,
+    prefix_cache_slots: bool,
 ) -> Result<(), String> {
     if !(1..=32).contains(&seqs) {
         return Err(format!("Qwen4 multiseq supports C in 1..=32, got {seqs}"));
@@ -232,6 +233,7 @@ fn run_qwen4(
         let total_pf_toks: usize = prompts.iter().map(|p| p.len()).sum();
         let mut pf_ms = 0.0f64;
         let mut dec_ms = 0.0f64;
+        let mut shared_pfx_len = 0usize;
         let mut curvek = CurveKController::for_qwen4_dflash2(seqs, false);
         let (mut drafted, mut accepted, mut suf_steps, mut neural_steps, mut batch0_steps) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -243,10 +245,21 @@ fn run_qwen4(
             let mut cur: Vec<u32> = Vec::with_capacity(c_active);
             let mut batched: Vec<Vec<u32>> = Vec::with_capacity(c_active);
             let t_pf = Instant::now();
-            for (s, p) in req_chunk.iter().enumerate() {
-                let tok = eng.prefill_slot(s, p)?;
-                cur.push(tok);
-                batched.push(vec![tok]);
+            if prefix_cache_slots && c_active >= 2 {
+                let slot_ids: Vec<usize> = (0..c_active).collect();
+                let p_refs: Vec<&[u32]> = req_chunk.iter().map(|p| p.as_slice()).collect();
+                let (toks, pfx_len) = eng.prefill_slots_shared_prefix(&slot_ids, &p_refs)?;
+                shared_pfx_len = pfx_len;
+                for tok in toks {
+                    cur.push(tok);
+                    batched.push(vec![tok]);
+                }
+            } else {
+                for (s, p) in req_chunk.iter().enumerate() {
+                    let tok = eng.prefill_slot(s, p)?;
+                    cur.push(tok);
+                    batched.push(vec![tok]);
+                }
             }
             pf_ms += t_pf.elapsed().as_secs_f64() * 1e3;
 
@@ -413,10 +426,16 @@ fn run_qwen4(
 
         let total_dec_toks = prompts.len() * (gen - 1);
         let agg_tps = total_dec_toks as f64 / (dec_ms / 1e3);
+        let e2e_tps = total_dec_toks as f64 / ((pf_ms + dec_ms) / 1e3);
         let per_slot_tps = agg_tps / seqs as f64;
         if cyc == 1 || cyc == n_cycles {
+            let pfx_tag = if prefix_cache_slots {
+                format!(" shared_prefix={shared_pfx_len}")
+            } else {
+                String::new()
+            };
             println!(
-                "[Qwen4 Multi-Slot C={seqs} cyc={cyc}/{n_cycles}] prefill: {total_pf_toks} tok in {pf_ms:.1} ms ({:.1} tok/s)",
+                "[Qwen4 Multi-Slot C={seqs} cyc={cyc}/{n_cycles}{pfx_tag}] prefill: {total_pf_toks} tok in {pf_ms:.1} ms ({:.1} tok/s) | e2e={e2e_tps:.1} tok/s",
                 total_pf_toks as f64 / (pf_ms / 1e3)
             );
             if spec > 0 {
@@ -701,6 +720,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut cycles = 1usize;
     let mut workload_mode: Option<String> = None;
     let mut same_prompt = false;
+    let mut prefix_cache_slots = false;
     let mut ctx_override: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
@@ -765,6 +785,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
                 continue;
             }
+            "--prefix-cache-slots" | "--prefix-cache" => {
+                prefix_cache_slots = true;
+                i += 1;
+                continue;
+            }
             "--no-bevy" => {
                 no_bevy = true;
                 i += 1;
@@ -817,6 +842,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             tool_choice_grammar,
             cycles,
             no_bevy,
+            prefix_cache_slots,
         );
     }
     if is_q38 {

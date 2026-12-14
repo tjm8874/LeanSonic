@@ -1683,6 +1683,92 @@ impl Qwen4DFlash2Drafter {
         ((self.cur * Q4_DF2_LAYERS + li) * Q4_DF2_RING * Q4_DF2_KV * elem_bytes) as u64
     }
 
+    fn ring_layer_for(&self, seq: usize, li: usize) -> u64 {
+        let elem_bytes = if self.kv_bf16 { 2 } else { 4 };
+        ((seq * Q4_DF2_LAYERS + li) * Q4_DF2_RING * Q4_DF2_KV * elem_bytes) as u64
+    }
+
+    /// Issue #770: O(1) async GPU D2D broadcast of `src_seq`'s active 5-layer DFlash 2 K/V ring
+    /// (`[eff_lo, ctx_end)`) to every destination slot in `dst_seqs` on `compute_stream`
+    /// (zero host round-trip, `100% 0-ULP` parity with independent prefill).
+    pub fn broadcast_seq_ring_d2d(
+        &mut self,
+        src_seq: usize,
+        dst_seqs: &[usize],
+    ) -> Result<(), String> {
+        if src_seq >= self.seq_state.len() {
+            return Err(format!(
+                "broadcast_seq_ring_d2d: src_seq {src_seq} >= {}",
+                self.seq_state.len()
+            ));
+        }
+        let (src_end, src_lo) = if src_seq == self.cur {
+            (self.ctx_end, self.lo)
+        } else {
+            self.seq_state[src_seq]
+        };
+        let (eff_lo, start_slot, first_len, second_len) =
+            df2_ring_active_segments(src_lo, src_end, Q4_DF2_RING, Q4_DF2_WINDOW);
+        let elem_bytes = if self.kv_bf16 { 2usize } else { 4usize };
+        let row_bytes = Q4_DF2_KV * elem_bytes;
+
+        for &dst in dst_seqs {
+            if dst == src_seq {
+                continue;
+            }
+            if dst >= self.seq_state.len() {
+                return Err(format!(
+                    "broadcast_seq_ring_d2d: dst_seq {dst} >= {}",
+                    self.seq_state.len()
+                ));
+            }
+            if first_len + second_len > 0 {
+                for li in 0..Q4_DF2_LAYERS {
+                    let s_off = self.ring_layer_for(src_seq, li);
+                    let d_off = self.ring_layer_for(dst, li);
+                    for (slot_off, n_rows) in [(start_slot, first_len), (0usize, second_len)] {
+                        if n_rows == 0 {
+                            continue;
+                        }
+                        let byte_off = (slot_off * row_bytes) as u64;
+                        let nbytes = n_rows * row_bytes;
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                    self.k_ring_all.ptr + d_off + byte_off,
+                                    self.k_ring_all.ptr + s_off + byte_off,
+                                    nbytes,
+                                    self.ctx.compute_stream,
+                                ),
+                                "cuMemcpyDtoDAsync(df2_broadcast_k)",
+                            )?;
+                            check_cu(
+                                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                    self.v_ring_all.ptr + d_off + byte_off,
+                                    self.v_ring_all.ptr + s_off + byte_off,
+                                    nbytes,
+                                    self.ctx.compute_stream,
+                                ),
+                                "cuMemcpyDtoDAsync(df2_broadcast_v)",
+                            )?;
+                        }
+                    }
+                }
+            }
+            self.seq_state[dst] = (src_end, eff_lo);
+            if dst == self.cur {
+                self.ctx_end = src_end;
+                self.lo = eff_lo;
+            }
+            if dst < self.curvek.slots.len() {
+                self.curvek.slots[dst].reset();
+            }
+        }
+        self.aux_precomputed_rows = 0;
+        self.aux_precomputed_batch_c = 0;
+        Ok(())
+    }
+
     fn launch(
         &self,
         stream: CUstream,

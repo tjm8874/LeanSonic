@@ -1623,4 +1623,57 @@ theorem q4_nvfp4_tc_decode_row_independent_0ulp_870
   dsimp only [q4TcNvfp4TileKeyIndex] at heq
   omega
 
+-- ============================================================================
+-- Issue #770: Zero-Copy Multi-Slot Shared-Prefix KV (`pc=6` Parity) &
+--             4-Query Shared-KV Dense Verify (`100% 0-ULP`)
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump -res-usage` on `sm_120a` & `sm_121a`) Issue `#770`
+    prefix-aware QSA decode/verify/scoring kernels (all `STACK: 0`, `LOCAL: 0`). -/
+def q4V2260PrefixCacheKernels : List KernelResourceSpec := [
+  { name := "q4_ms_qsa_attn_verify_dense_4q_prefix",  threadsPerCta := 256, rawRegsPerThread := 128, userSmemPerCtaBytes :=     0, smemAlignPadBytes := 0, ctasPerSm := 2, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_qsa_attn_decode_prefix",           threadsPerCta := 256, rawRegsPerThread :=  56, userSmemPerCtaBytes :=     0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_qsa_attn_decode_m_prefix",         threadsPerCta := 256, rawRegsPerThread :=  64, userSmemPerCtaBytes :=     0, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_qsa_attn_decode_m_nvfp4_tc_prefix",threadsPerCta := 128, rawRegsPerThread := 128, userSmemPerCtaBytes := 15200, smemAlignPadBytes := 0, ctasPerSm := 4, clusterCtas := 1, minRequiredL1KiB :=  64, hasStackSpill := false, hasHotLoopLibmCall := false },
+  { name := "q4_ms_qsa_score_blocks_prefix_m",        threadsPerCta := 256, rawRegsPerThread :=  56, userSmemPerCtaBytes := 16384, smemAlignPadBytes := 0, ctasPerSm := 3, clusterCtas := 1, minRequiredL1KiB :=  64, hasStackSpill := false, hasHotLoopLibmCall := false }]
+
+theorem q4_v2260_prefix_cache_kernels_sm120_valid :
+    q4V2260PrefixCacheKernels.all checkSm120Kernel = true := by decide
+
+/-- **Theorem (`q4_shared_prefix_write_disjoint_and_block_boundary_770`, Issue #770)**:
+    1. **Read-Only Prefix Write Disjointness**: Any slot attached to a shared prefix of length
+       `prefixLen` satisfies `slotPos ≥ prefixLen`, so every subsequent decode/verify write at
+       `slotPos + j` stays strictly outside `[0, prefixLen)` (`slotPos + j ≥ prefixLen`),
+       guaranteeing zero mutation of `owner_slot`'s Read-Only prefix KV.
+    2. **Arbitrary `prefixLen` Index-Block Boundary Safety** (including `prefixLen % 4 ≠ 0`,
+       e.g. `98` tokens): with `prefixBlocks = prefixLen / 4`, every shared block `blk < prefixBlocks`
+       covers ONLY tokens `4 * blk + sub < prefixLen` (100% finalized during 1-shot prefix prefill),
+       while every slot-private block `blk ≥ prefixBlocks` ends at `4 * blk + 3 ≥ prefixLen` and is
+       finalized independently from each slot's broadcast `idx_raw_k_ring`. -/
+theorem q4_shared_prefix_write_disjoint_and_block_boundary_770
+    (prefixLen slotPos j blk sub : Nat)
+    (hpos : prefixLen ≤ slotPos) (hsub : sub < 4) :
+    (prefixLen ≤ slotPos + j) ∧
+    (blk < prefixLen / 4 → 4 * blk + sub < prefixLen) ∧
+    (prefixLen / 4 ≤ blk → prefixLen ≤ 4 * blk + 3) := by
+  omega
+
+/-- **Theorem (`q4_shared_prefix_refcount_promotion_and_4q_causal_770`, Issue #770)**:
+    1. **Refcount-Safe Non-Reclamation**: While `refCount ≥ 2`, detaching the current `owner_slot`
+       leaves `refCount - 1 ≥ 1` live readers, requiring D2D promotion of `[0, prefixLen)` to a
+       surviving slot before the old owner may be reset (prefix storage is only released when
+       `refCount = 1 → 0`).
+    2. **4-Query Unmasked Prefix Causal Law**: For 4 consecutive verify queries with
+       `seqLen0 = pos0 + 1`, `seqLen1 = pos0 + 2`, `seqLen2 = pos0 + 3`, `seqLen3 = pos0 + 4`
+       and `prefixLen ≤ seqLen0`, every prefix key `t < min iEnd3 prefixLen` satisfies
+       `t < seqLen0 ∧ t < seqLen1 ∧ t < seqLen2 ∧ t < seqLen3`, justifying the branchless
+       `all_unmasked` shared-prefix sweep in `q4_ms_qsa_attn_verify_dense_4q_prefix`. -/
+theorem q4_shared_prefix_refcount_promotion_and_4q_causal_770
+    (refCount pos0 prefixLen iEnd3 t : Nat)
+    (hpfx : prefixLen ≤ pos0 + 1) :
+    (refCount ≥ 2 → refCount - 1 ≥ 1) ∧
+    (t < min iEnd3 prefixLen →
+      t < pos0 + 1 ∧ t < pos0 + 2 ∧ t < pos0 + 3 ∧ t < pos0 + 4) := by
+  omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

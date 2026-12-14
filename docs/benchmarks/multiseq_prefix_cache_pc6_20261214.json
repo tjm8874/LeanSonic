@@ -1,0 +1,98 @@
+{
+  "issue": 770,
+  "date": "2026-12-14",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B",
+  "mode": "NVFP4 + PresetB-Q6Q8 + DFlash2 (spec=7)",
+  "verification": {
+    "lean_theorems": 3399,
+    "lean_sorry": 0,
+    "lean_custom_axioms": 0,
+    "sass_audit_sm120a": "PASS",
+    "sass_audit_sm121a": "PASS",
+    "memcheck_padding_65536_errors": 0,
+    "synccheck_errors": 0,
+    "zero_ulp_parity": "PASS (C=4 INT8/NVFP4/4K-sparse, C=16 INT8)",
+    "vram_leak_bytes": 0
+  },
+  "pre_770_main_fa62359": {
+    "C16_INT8_struct": { "pf_ms": 409.0, "dec_tps": 4611.6, "e2e_tps": 3153.7 },
+    "C32_INT8_struct": { "pf_ms": 815.3, "dec_tps": 5986.3, "e2e_tps": 3745.8 },
+    "C16_NVFP4_struct": { "pf_ms": 417.3, "dec_tps": 4553.7, "e2e_tps": 3106.7 },
+    "C32_NVFP4_struct": { "pf_ms": 832.4, "dec_tps": 5905.6, "e2e_tps": 3686.3 }
+  },
+  "abba_n5_pc0_vs_pc6": {
+    "C16_INT8_struct": {
+      "n": 5,
+      "a_pf_med_ms": 426.9,
+      "b_pf_med_ms": 30.6,
+      "pf_speedup": 13.95,
+      "a_dec_med_tps": 4935.6,
+      "b_dec_med_tps": 4950.8,
+      "dec_delta_pct": 0.31,
+      "a_e2e_med_tps": 3255.5,
+      "b_e2e_med_tps": 4773.9,
+      "e2e_delta_pct": 46.64,
+      "e2e_wins": "5/5",
+      "dec_wins": "5/5"
+    },
+    "C32_INT8_struct": {
+      "n": 5,
+      "a_pf_med_ms": 856.0,
+      "b_pf_med_ms": 36.4,
+      "pf_speedup": 23.52,
+      "a_dec_med_tps": 6375.9,
+      "b_dec_med_tps": 6379.5,
+      "dec_delta_pct": 0.06,
+      "a_e2e_med_tps": 3820.8,
+      "b_e2e_med_tps": 6203.1,
+      "e2e_delta_pct": 62.35,
+      "e2e_wins": "5/5",
+      "dec_wins": "4/5"
+    },
+    "C16_NVFP4_struct": {
+      "n": 5,
+      "a_pf_med_ms": 436.1,
+      "b_pf_med_ms": 31.4,
+      "pf_speedup": 13.89,
+      "a_dec_med_tps": 4852.3,
+      "b_dec_med_tps": 4860.6,
+      "dec_delta_pct": 0.17,
+      "a_e2e_med_tps": 3195.7,
+      "b_e2e_med_tps": 4685.8,
+      "e2e_delta_pct": 46.63,
+      "e2e_wins": "5/5",
+      "dec_wins": "5/5"
+    },
+    "C32_NVFP4_struct": {
+      "n": 5,
+      "a_pf_med_ms": 874.0,
+      "b_pf_med_ms": 37.1,
+      "pf_speedup": 23.56,
+      "a_dec_med_tps": 6282.2,
+      "b_dec_med_tps": 6282.2,
+      "dec_delta_pct": 0.0,
+      "a_e2e_med_tps": 3756.0,
+      "b_e2e_med_tps": 6108.3,
+      "e2e_delta_pct": 62.63,
+      "e2e_wins": "5/5",
+      "dec_wins": "1/5"
+    },
+    "C16_INT8_4K": {
+      "n": 5,
+      "a_pf_med_ms": 2679.8,
+      "b_pf_med_ms": 178.0,
+      "pf_speedup": 15.06,
+      "a_dec_med_tps": 932.3,
+      "b_dec_med_tps": 940.6,
+      "dec_delta_pct": 0.89,
+      "a_e2e_med_tps": 268.0,
+      "b_e2e_med_tps": 806.6,
+      "e2e_delta_pct": 200.97,
+      "e2e_wins": "5/5",
+      "dec_wins": "5/5"
+    }
+  }
+}
