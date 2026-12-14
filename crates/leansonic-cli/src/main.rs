@@ -3679,6 +3679,10 @@ fn main() -> ExitCode {
             env::set_var("LEANSONIC_ENGRAM_SSD_CACHE_MIB", v);
         } else if a == "--engram-ssd-source" {
             if let Some(v) = raw_args.get(i + 1) {
+                if let Err(e) = leansonic_core::engram_ssd::validate_engram_ssd_source_value(v) {
+                    eprintln!("[ERROR] {e}");
+                    return ExitCode::FAILURE;
+                }
                 env::set_var("LEANSONIC_ENGRAM_SSD", "1");
                 env::set_var("LEANSONIC_ENGRAM_SSD_SOURCE", v);
                 i += 1;
@@ -3687,6 +3691,10 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         } else if let Some(v) = a.strip_prefix("--engram-ssd-source=") {
+            if let Err(e) = leansonic_core::engram_ssd::validate_engram_ssd_source_value(v) {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
             env::set_var("LEANSONIC_ENGRAM_SSD", "1");
             env::set_var("LEANSONIC_ENGRAM_SSD_SOURCE", v);
         } else if a == "--ple-quant" {
@@ -3968,5 +3976,25 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::SUCCESS
         }
+    }
+}
+
+#[cfg(test)]
+mod engram_ssd_source_cli_tests_850 {
+    #[test]
+    fn cli_engram_ssd_source_validation_rejects_empty_and_preserves_valid_850() {
+        use leansonic_core::engram_ssd::validate_engram_ssd_source_value;
+        use std::path::PathBuf;
+
+        // Both `--engram-ssd-source=` and `--engram-ssd-source ""` pass `""` -> MUST fail closed!
+        assert!(validate_engram_ssd_source_value("").is_err());
+        assert_eq!(
+            validate_engram_ssd_source_value("sample").unwrap(),
+            PathBuf::from("sample")
+        );
+        assert_eq!(
+            validate_engram_ssd_source_value(" ").unwrap(),
+            PathBuf::from(" ")
+        );
     }
 }

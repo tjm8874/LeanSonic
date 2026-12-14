@@ -441,7 +441,7 @@ impl Qwen4GpuEngine {
                 for (b, slot) in fp8_lut.iter_mut().enumerate() {
                     *slot = fp8_e4m3_to_f32(b as u8) * ngram_scale;
                 }
-                let ssd_cfg = crate::engram_ssd::EngramSsdConfig::from_env();
+                let ssd_cfg = crate::engram_ssd::EngramSsdConfig::from_env_checked()?;
                 if ssd_cfg.source_dir.is_some() && !ssd_cfg.enabled {
                     return Err(
                         "LEANSONIC_ENGRAM_SSD_SOURCE / --engram-ssd-source requires --engram-ssd"
