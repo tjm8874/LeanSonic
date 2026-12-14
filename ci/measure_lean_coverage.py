@@ -41,6 +41,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -190,15 +191,178 @@ class DecisionRecord:
     matched_theorems: list[str] = field(default_factory=list)
 
 
-def _matches_any(rel_posix: str, globs: list[str]) -> bool:
+def _first_matching_glob(rel_posix: str, globs: list[str]) -> str | None:
     for pat in globs:
         if fnmatch.fnmatch(rel_posix, pat):
-            return True
+            return pat
         if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
-            return True
+            return pat
         if pat.endswith("/**") and (rel_posix == pat[:-3] or rel_posix.startswith(pat[:-2])):
-            return True
-    return False
+            return pat
+    return None
+
+
+def _matches_any(rel_posix: str, globs: list[str]) -> bool:
+    return _first_matching_glob(rel_posix, globs) is not None
+
+
+def _classify_candidate_file(
+    rel_posix: str,
+    header_generated: bool,
+    exclude_globs: list[str],
+    critical_globs: list[str],
+    generated_globs: list[str],
+) -> dict[str, Any]:
+    """Single deterministic classifier used for both scanning and scope-drift diffs."""
+    exclude_rule = _first_matching_glob(rel_posix, exclude_globs)
+    scanned = exclude_rule is None
+    critical_rule = _first_matching_glob(rel_posix, critical_globs) if (scanned and critical_globs) else None
+    generated_rule = _first_matching_glob(rel_posix, generated_globs) if scanned else None
+    is_generated = scanned and (generated_rule is not None or header_generated)
+    return {
+        "path": rel_posix,
+        "scanned": scanned,
+        "critical": scanned and critical_rule is not None,
+        "generated": is_generated,
+        "generated_by_header": bool(header_generated) if scanned else False,
+        "exclude_rule": exclude_rule,
+        "critical_rule": critical_rule,
+        "generated_rule": generated_rule,
+    }
+
+
+def compute_scope_drift(
+    current_manifest: list[dict[str, Any]],
+    current_config: dict[str, list[str]],
+    baseline_report: dict[str, Any],
+) -> dict[str, Any]:
+    """Detect scope shrinkage, exclusion additions, swaps, and reclassifications against a baseline."""
+    base_config = baseline_report.get("scope_config")
+    base_manifest = baseline_report.get("scope_manifest")
+
+    if not isinstance(base_config, dict) and not isinstance(base_manifest, list):
+        return {
+            "status": "UNCOMPARABLE",
+            "reason": "baseline report lacks scope_manifest and scope_config (legacy schema)",
+            "warnings": [],
+            "dropped_from_critical": [],
+            "added_to_critical": [],
+            "excluded_by_config": [],
+            "reclassified_to_generated": [],
+            "removed_files": [],
+            "added_files": [],
+            "equal_count_critical_swap": False,
+        }
+
+    base_by_path: dict[str, dict[str, Any]] = {}
+    if isinstance(base_manifest, list):
+        for entry in base_manifest:
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                base_by_path[entry["path"]] = entry
+
+    cur_by_path = {e["path"]: e for e in current_manifest}
+    removed_files = sorted(p for p in base_by_path if p not in cur_by_path)
+    added_files = sorted(p for p in cur_by_path if p not in base_by_path) if base_by_path else []
+
+    dropped_from_critical: list[dict[str, Any]] = []
+    added_to_critical: list[dict[str, Any]] = []
+    excluded_by_config: list[dict[str, Any]] = []
+    reclassified_to_generated: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    if isinstance(base_config, dict):
+        old_excl = list(base_config.get("exclude_globs") or [])
+        old_crit = list(base_config.get("critical_globs") or [])
+        old_gen = list(base_config.get("generated_globs") or [])
+        eval_pairs = [
+            (
+                _classify_candidate_file(
+                    cur["path"],
+                    bool(cur.get("generated_by_header", False)),
+                    old_excl,
+                    old_crit,
+                    old_gen,
+                ),
+                cur,
+            )
+            for cur in current_manifest
+        ]
+    else:
+        eval_pairs = [
+            (base_by_path[p], cur_by_path[p])
+            for p in sorted(cur_by_path)
+            if p in base_by_path
+        ]
+
+    for old_e, new_e in eval_pairs:
+        path = new_e["path"]
+        if old_e["scanned"] and not new_e["scanned"]:
+            item = {
+                "kind": "excluded_by_config",
+                "path": path,
+                "rule": new_e["exclude_rule"],
+                "detail": f"`{path}` excluded from scanning by exclude rule `{new_e['exclude_rule']}`",
+            }
+            excluded_by_config.append(item)
+            warnings.append(item)
+        if old_e["critical"] and not new_e["critical"]:
+            if not new_e["scanned"]:
+                reason = f"excluded from scanning by `{new_e['exclude_rule']}` (previously matched critical rule `{old_e['critical_rule']}`)"
+            else:
+                reason = f"no longer matches critical_globs (previously matched `{old_e['critical_rule']}`)"
+            item = {
+                "kind": "dropped_from_critical",
+                "path": path,
+                "previous_rule": old_e["critical_rule"],
+                "exclude_rule": new_e["exclude_rule"],
+                "detail": f"`{path}` dropped from critical scope: {reason}",
+            }
+            dropped_from_critical.append(item)
+            warnings.append(item)
+        elif (not old_e["critical"]) and new_e["critical"]:
+            added_to_critical.append({
+                "kind": "added_to_critical",
+                "path": path,
+                "rule": new_e["critical_rule"],
+                "detail": f"`{path}` added to critical scope by `{new_e['critical_rule']}`",
+            })
+        if old_e["scanned"] and new_e["scanned"] and (not old_e["generated"]) and new_e["generated"]:
+            rule_desc = new_e["generated_rule"] or "generated_header"
+            item = {
+                "kind": "reclassified_to_generated",
+                "path": path,
+                "rule": new_e["generated_rule"],
+                "detail": f"`{path}` reclassified from regular source to generated by `{rule_desc}`",
+            }
+            reclassified_to_generated.append(item)
+            warnings.append(item)
+
+    equal_swap = bool(
+        dropped_from_critical
+        and added_to_critical
+        and len(dropped_from_critical) == len(added_to_critical)
+    )
+    if equal_swap:
+        dropped_paths = ", ".join(x["path"] for x in dropped_from_critical)
+        added_paths = ", ".join(x["path"] for x in added_to_critical)
+        warnings.append({
+            "kind": "critical_scope_swap",
+            "path": dropped_paths,
+            "added_paths": [x["path"] for x in added_to_critical],
+            "detail": f"equal-count critical scope swap detected: dropped [{dropped_paths}] -> added [{added_paths}]",
+        })
+
+    return {
+        "status": "WARN" if warnings else "CLEAN",
+        "warnings": warnings,
+        "dropped_from_critical": dropped_from_critical,
+        "added_to_critical": added_to_critical,
+        "excluded_by_config": excluded_by_config,
+        "reclassified_to_generated": reclassified_to_generated,
+        "removed_files": removed_files,
+        "added_files": added_files,
+        "equal_count_critical_swap": equal_swap,
+    }
 
 
 def _is_generated_header(text: str) -> bool:
@@ -932,78 +1096,113 @@ def parse_go_files_batch(
     repo_root: Path,
     go_entries: list[tuple[str, Path, bool]],
     use_go_ast: bool = True,
-) -> tuple[dict[str, str], list[ConstRecord], list[FuncRecord], list[DecisionRecord]]:
-    """Parse all Go files using `go_ast_metrics.go` if `go` is installed, else Python fallback."""
+    require_go_ast: bool = False,
+) -> tuple[dict[str, str], list[ConstRecord], list[FuncRecord], list[DecisionRecord], str, str | None]:
+    """Parse all Go files using a compiled `go_ast_metrics.go` binary if `go` is installed, else Python fallback.
+
+    Compiles `go_ast_metrics.go` into a temporary binary once instead of passing target `.go`
+    files directly to `go run` (which fails across multi-package repositories — #13).
+    """
     pkg_by_file: dict[str, str] = {}
     all_consts: list[ConstRecord] = []
     all_funcs: list[FuncRecord] = []
     all_decisions: list[DecisionRecord] = []
 
     if not go_entries:
-        return pkg_by_file, all_consts, all_funcs, all_decisions
+        return pkg_by_file, all_consts, all_funcs, all_decisions, "none", None
 
     go_helper = SCRIPT_DIR / "go_ast_metrics.go"
     go_bin = shutil.which("go") if use_go_ast else None
+    go_ast_err: str | None = None
 
     if go_bin and go_helper.is_file():
         abs_paths = [str(p) for _, p, _ in go_entries]
         meta_by_abs = {str(p): (rel, is_gen) for rel, p, is_gen in go_entries}
-        proc = subprocess.run(
-            [go_bin, "run", str(go_helper), *abs_paths],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            payload = json.loads(proc.stdout)
-            for fm in payload:
-                if fm.get("error"):
-                    continue
-                rel, cfg_gen = meta_by_abs[fm["path"]]
-                is_gen = cfg_gen or bool(fm.get("is_generated", False))
-                pkg_by_file[rel] = fm.get("package", "")
-                for c in fm.get("constants", []):
-                    all_consts.append(
-                        ConstRecord(
-                            file=rel,
-                            lang="go",
-                            name=c["name"],
-                            line=c["line"],
-                            is_generated=is_gen,
-                            expr_idents=list(c.get("expr_idents") or []),
-                            doc=c.get("doc") or "",
-                        )
-                    )
-                for f in fm.get("functions", []):
-                    all_funcs.append(
-                        FuncRecord(
-                            file=rel,
-                            lang="go",
-                            name=f["name"],
-                            start_line=f["start_line"],
-                            end_line=f["end_line"],
-                            loc=f["loc"],
-                            is_generated=is_gen,
-                            body_idents=list(f.get("body_idents") or []),
-                            doc=f.get("doc") or "",
-                        )
-                    )
-                for d in fm.get("decisions", []):
-                    all_decisions.append(
-                        DecisionRecord(
-                            file=rel,
-                            lang="go",
-                            kind=d["kind"],
-                            category=d["category"],
-                            line=d["line"],
-                            enclosing_fn=d.get("enclosing_fn") or "",
-                            is_generated=is_gen,
-                            cond_idents=list(d.get("cond_idents") or []),
-                            magic_literals=list(d.get("magic_literals") or []),
-                            doc=d.get("doc") or "",
-                        )
-                    )
-            return pkg_by_file, all_consts, all_funcs, all_decisions
+        with tempfile.TemporaryDirectory(prefix="lean_cov_go_ast_") as tmpdir:
+            bin_name = "go_ast_metrics.exe" if os.name == "nt" else "go_ast_metrics"
+            helper_bin = Path(tmpdir) / bin_name
+            build_proc = subprocess.run(
+                [go_bin, "build", "-o", str(helper_bin), str(go_helper)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if build_proc.returncode != 0:
+                go_ast_err = f"go build failed (rc={build_proc.returncode}): {build_proc.stderr.strip()[:300]}"
+            else:
+                proc = subprocess.run(
+                    [str(helper_bin), *abs_paths],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    try:
+                        payload = json.loads(proc.stdout)
+                    except json.JSONDecodeError as exc:
+                        go_ast_err = f"go_ast_metrics invalid JSON output: {exc}"
+                        payload = None
+                    if payload is not None:
+                        for fm in payload:
+                            if fm.get("error"):
+                                continue
+                            rel, cfg_gen = meta_by_abs[fm["path"]]
+                            is_gen = cfg_gen or bool(fm.get("is_generated", False))
+                            pkg_by_file[rel] = fm.get("package", "")
+                            for c in fm.get("constants", []):
+                                all_consts.append(
+                                    ConstRecord(
+                                        file=rel,
+                                        lang="go",
+                                        name=c["name"],
+                                        line=c["line"],
+                                        is_generated=is_gen,
+                                        expr_idents=list(c.get("expr_idents") or []),
+                                        doc=c.get("doc") or "",
+                                    )
+                                )
+                            for f in fm.get("functions", []):
+                                all_funcs.append(
+                                    FuncRecord(
+                                        file=rel,
+                                        lang="go",
+                                        name=f["name"],
+                                        start_line=f["start_line"],
+                                        end_line=f["end_line"],
+                                        loc=f["loc"],
+                                        is_generated=is_gen,
+                                        body_idents=list(f.get("body_idents") or []),
+                                        doc=f.get("doc") or "",
+                                    )
+                                )
+                            for d in fm.get("decisions", []):
+                                all_decisions.append(
+                                    DecisionRecord(
+                                        file=rel,
+                                        lang="go",
+                                        kind=d["kind"],
+                                        category=d["category"],
+                                        line=d["line"],
+                                        enclosing_fn=d.get("enclosing_fn") or "",
+                                        is_generated=is_gen,
+                                        cond_idents=list(d.get("cond_idents") or []),
+                                        magic_literals=list(d.get("magic_literals") or []),
+                                        doc=d.get("doc") or "",
+                                    )
+                                )
+                        return pkg_by_file, all_consts, all_funcs, all_decisions, "go_ast", None
+                else:
+                    go_ast_err = f"go_ast_metrics failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}"
+    elif use_go_ast:
+        if not go_bin:
+            go_ast_err = "`go` binary not found on PATH"
+        elif not go_helper.is_file():
+            go_ast_err = f"Go AST helper missing: {go_helper}"
+    else:
+        go_ast_err = "go_ast explicitly disabled (--no-go-ast)"
+
+    if require_go_ast:
+        return pkg_by_file, all_consts, all_funcs, all_decisions, "failed", go_ast_err or "go_ast unavailable"
 
     # Fallback: pure-Python Go scanner
     for rel, path, cfg_gen in go_entries:
@@ -1014,7 +1213,7 @@ def parse_go_files_batch(
         all_consts.extend(cs)
         all_funcs.extend(fs)
         all_decisions.extend(ds)
-    return pkg_by_file, all_consts, all_funcs, all_decisions
+    return pkg_by_file, all_consts, all_funcs, all_decisions, "python_regex", go_ast_err
 
 
 # ---------------------------------------------------------------------------
@@ -1029,18 +1228,41 @@ SQL_CHECK_RE = re.compile(r"\bCHECK\s*\(", re.IGNORECASE)
 SQL_WHEN_RE = re.compile(r"\bWHEN\s+", re.IGNORECASE)
 
 
+# A marker is a whole SQL comment outside a string, a quoted identifier or a
+# block comment. The optional generator notice belongs on the opening line.
+_SQL_LEXEMES = re.compile(
+    r"""--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*(?:'|\Z)|"(?:""|[^"])*(?:"|\Z)"""
+    r"|`[^`]*(?:`|\Z)|\[[^\]]*(?:\]|\Z)",
+    re.DOTALL,
+)
+_SQL_REGION = re.compile(
+    r"-- (BEGIN|END) ((?:LEAN-)?GENERATED(?: [A-Z][A-Z0-9_-]*)*)( \(DO NOT EDIT(?:; .*)?\))?"
+)
+
+
 def _sql_generated_line_set(lines: list[str]) -> set[int]:
-    gen_lines: set[int] = set()
-    in_gen = False
-    for idx, line in enumerate(lines, start=1):
-        upper = line.upper()
-        if "BEGIN LEAN-GENERATED" in upper or "BEGIN GENERATED" in upper:
-            in_gen = True
-        if in_gen:
-            gen_lines.add(idx)
-        if "END LEAN-GENERATED" in upper or "END GENERATED" in upper:
-            in_gen = False
-    return gen_lines
+    text = "\n".join(lines)
+    offsets = _line_offsets(text)
+    opened: tuple[str, int] | None = None
+    result: set[int] = set()
+    for token in _SQL_LEXEMES.finditer(text):
+        match = _SQL_REGION.fullmatch(token.group().rstrip())
+        if not match or text[text.rfind("\n", 0, token.start()) + 1:token.start()].strip():
+            continue
+        line = _offset_to_line(offsets, token.start())
+        kind, label, note = match.groups()
+        if kind == "BEGIN":
+            if opened or result:
+                raise ValueError(f"duplicate SQL generation marker on line {line}")
+            opened = (label, line)
+        else:
+            if not opened or label != opened[0] or note:
+                raise ValueError(f"unmatched SQL generation marker on line {line}")
+            result.update(range(opened[1], line + 1))
+            opened = None
+    if opened:
+        raise ValueError(f"unterminated SQL generation marker on line {opened[1]}")
+    return result
 
 
 def _mask_sql_comments(text: str) -> str:
@@ -1073,7 +1295,10 @@ def parse_sql_file(
     rel_path: str, text: str, is_generated: bool
 ) -> tuple[list[ConstRecord], list[FuncRecord], list[DecisionRecord]]:
     raw_lines = text.splitlines()
-    gen_lines = _sql_generated_line_set(raw_lines)
+    try:
+        gen_lines = _sql_generated_line_set(raw_lines)
+    except ValueError as exc:
+        raise ValueError(f"{rel_path}: {exc}") from exc
     masked = _mask_sql_comments(text)
     offs = _line_offsets(masked)
 
@@ -1308,6 +1533,7 @@ def measure_repository(
     ratchet: bool = False,
     ratchet_tolerance: float = 0.0,
     use_go_ast: bool = True,
+    require_go_ast: bool = False,
     top_hotspots: int = 10,
 ) -> dict[str, Any]:
     repo_root = repo_root.resolve()
@@ -1331,32 +1557,40 @@ def measure_repository(
     all_consts: list[ConstRecord] = []
     all_funcs: list[FuncRecord] = []
     all_decisions: list[DecisionRecord] = []
+    scope_manifest: list[dict[str, Any]] = []
     files_scanned = 0
 
     for dirpath, dirnames, filenames in os.walk(repo_root):
-        rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
-        # Prune heavy directories early
+        # Prune only VCS / build-artifact directories; keep user exclude_globs visible for scope-drift detection (#14).
         dirnames[:] = [
             d
             for d in sorted(dirnames)
             if d not in (".git", ".lake", "target", "node_modules", "vendor", "dist", "__pycache__")
-            and not _matches_any((f"{rel_dir}/{d}" if rel_dir != "." else d) + "/x", excl)
         ]
         for fname in sorted(filenames):
             fp = Path(dirpath) / fname
             rel = fp.relative_to(repo_root).as_posix()
-            if _matches_any(rel, excl):
-                continue
             suf = fp.suffix.lower()
             if suf not in (".go", ".rs", ".cu", ".cuh", ".sql"):
                 continue
+            pre_cls = _classify_candidate_file(rel, False, excl, crit_globs, gen_globs)
+            if not pre_cls["scanned"]:
+                scope_manifest.append(pre_cls)
+                continue
             files_scanned += 1
-            cfg_gen = _matches_any(rel, gen_globs)
+            cfg_gen = pre_cls["generated_rule"] is not None
             if suf == ".go":
+                go_text = fp.read_text(encoding="utf-8", errors="replace")
+                hdr_gen = _is_generated_header(go_text)
+                scope_manifest.append(_classify_candidate_file(rel, hdr_gen, excl, crit_globs, gen_globs))
                 go_entries.append((rel, fp, cfg_gen))
             else:
                 text = fp.read_text(encoding="utf-8", errors="replace")
-                is_gen = cfg_gen or _is_generated_header(text)
+                # An inline SQL generator notice cannot classify an entire schema.
+                hdr_gen = suf != ".sql" and _is_generated_header(text)
+                cls = _classify_candidate_file(rel, hdr_gen, excl, crit_globs, gen_globs)
+                scope_manifest.append(cls)
+                is_gen = cls["generated"]
                 if suf == ".rs":
                     cs, fs, ds = parse_rust_file(rel, text, is_gen)
                 elif suf in (".cu", ".cuh"):
@@ -1367,7 +1601,16 @@ def measure_repository(
                 all_funcs.extend(fs)
                 all_decisions.extend(ds)
 
-    pkg_by_file, go_cs, go_fs, go_ds = parse_go_files_batch(repo_root, go_entries, use_go_ast=use_go_ast)
+    scope_manifest.sort(key=lambda e: e["path"])
+    scope_config = {
+        "exclude_globs": excl,
+        "critical_globs": crit_globs,
+        "generated_globs": gen_globs,
+    }
+
+    pkg_by_file, go_cs, go_fs, go_ds, go_parser, go_ast_err = parse_go_files_batch(
+        repo_root, go_entries, use_go_ast=use_go_ast, require_go_ast=require_go_ast
+    )
     all_consts.extend(go_cs)
     all_funcs.extend(go_fs)
     all_decisions.extend(go_ds)
@@ -1477,6 +1720,11 @@ def measure_repository(
 
     # Threshold & ratchet evaluation (fail-closed)
     violations: list[dict[str, Any]] = []
+    if require_go_ast and go_entries and go_parser != "go_ast":
+        violations.append({
+            "rule": "go_ast_required_failed",
+            "detail": go_ast_err or f"expected go_parser='go_ast', got '{go_parser}'",
+        })
     eval_scope_name = "critical_domain" if critical_summary is not None else "overall"
     eval_scope = critical_summary if critical_summary is not None else overall
 
@@ -1500,40 +1748,54 @@ def measure_repository(
                     "required": req,
                 })
 
-    if ratchet and baseline_path is not None:
+    scope_drift: dict[str, Any] | None = None
+    if baseline_path is not None:
         if not baseline_path.is_file():
-            violations.append({
-                "rule": "missing_baseline",
-                "detail": f"Ratchet baseline file not found: {baseline_path}",
-            })
+            if ratchet:
+                violations.append({
+                    "rule": "missing_baseline",
+                    "detail": f"Ratchet baseline file not found: {baseline_path}",
+                })
         else:
             base = json.loads(baseline_path.read_text(encoding="utf-8"))
-            base_scope = base.get(eval_scope_name) or base.get("overall")
-            if base_scope:
-                ratchet_pairs = [
-                    ("constants.ssot_pct", eval_scope["constants"]["ssot_pct"], base_scope["constants"]["ssot_pct"]),
-                    ("constants.verified_pct", eval_scope["constants"]["verified_pct"], base_scope["constants"]["verified_pct"]),
-                    ("functions.ssot_wired_pct", eval_scope["functions"]["ssot_wired_pct"], base_scope["functions"]["ssot_wired_pct"]),
-                    ("functions.verified_pct", eval_scope["functions"]["verified_pct"], base_scope["functions"]["verified_pct"]),
-                    ("decisions.lean_guarded_pct", eval_scope["decisions"]["lean_guarded_pct"], base_scope["decisions"]["lean_guarded_pct"]),
-                    ("decisions.verified_pct", eval_scope["decisions"]["verified_pct"], base_scope["decisions"]["verified_pct"]),
-                ]
-                for metric, actual, prev in ratchet_pairs:
-                    if actual + ratchet_tolerance < prev:
-                        violations.append({
-                            "rule": "coverage_ratchet_regression",
-                            "scope": eval_scope_name,
-                            "metric": metric,
-                            "actual": actual,
-                            "baseline": prev,
-                            "tolerance": ratchet_tolerance,
-                        })
+            scope_drift = compute_scope_drift(scope_manifest, scope_config, base)
+            if ratchet:
+                if scope_drift.get("status") != "CLEAN":
+                    violations.append({
+                        "rule": "coverage_scope_drift",
+                        "scope": eval_scope_name,
+                        "status": scope_drift.get("status"),
+                        "detail": scope_drift.get("reason")
+                        or "; ".join(w.get("detail", "") for w in scope_drift.get("warnings", [])),
+                        "warnings": scope_drift.get("warnings", []),
+                    })
+                base_scope = base.get(eval_scope_name) or base.get("overall")
+                if base_scope:
+                    ratchet_pairs = [
+                        ("constants.ssot_pct", eval_scope["constants"]["ssot_pct"], base_scope["constants"]["ssot_pct"]),
+                        ("constants.verified_pct", eval_scope["constants"]["verified_pct"], base_scope["constants"]["verified_pct"]),
+                        ("functions.ssot_wired_pct", eval_scope["functions"]["ssot_wired_pct"], base_scope["functions"]["ssot_wired_pct"]),
+                        ("functions.verified_pct", eval_scope["functions"]["verified_pct"], base_scope["functions"]["verified_pct"]),
+                        ("decisions.lean_guarded_pct", eval_scope["decisions"]["lean_guarded_pct"], base_scope["decisions"]["lean_guarded_pct"]),
+                        ("decisions.verified_pct", eval_scope["decisions"]["verified_pct"], base_scope["decisions"]["verified_pct"]),
+                    ]
+                    for metric, actual, prev in ratchet_pairs:
+                        if actual + ratchet_tolerance < prev:
+                            violations.append({
+                                "rule": "coverage_ratchet_regression",
+                                "scope": eval_scope_name,
+                                "metric": metric,
+                                "actual": actual,
+                                "baseline": prev,
+                                "tolerance": ratchet_tolerance,
+                            })
 
     return {
         "schema_version": 1,
         "status": "PASS" if not violations else "FAIL",
         "repo_name": repo_root.name,
         "files_scanned": files_scanned,
+        "go_parser": go_parser,
         "lean_spec": {
             "lean_files": lean_index.lean_files,
             "theorems_indexed": len(lean_index.short_theorems),
@@ -1545,6 +1807,9 @@ def measure_repository(
         "by_language": by_language,
         "top_unverified_hotspots": hotspots,
         "evaluated_scope": eval_scope_name,
+        "scope_config": scope_config,
+        "scope_manifest": scope_manifest,
+        "scope_drift": scope_drift,
         "violations": violations,
     }
 
@@ -1631,6 +1896,25 @@ def format_report_text(rep: dict[str, Any], markdown: bool = False) -> str:
                     f"decisions={h['unv_decisions']} (loops={h['unv_loops']}, magic={h['magic_literals']})"
                 )
 
+    sd = rep.get("scope_drift")
+    if isinstance(sd, dict):
+        if sd.get("status") == "UNCOMPARABLE":
+            lines.append(
+                f"\n### Scope Drift\n- UNCOMPARABLE: {sd.get('reason', 'baseline lacks scope data')}"
+                if markdown
+                else f"\n[Scope Drift]\n  UNCOMPARABLE: {sd.get('reason', 'baseline lacks scope data')}"
+            )
+        elif sd.get("warnings"):
+            lines.append("\n### Scope Drift Warnings" if markdown else "\n[Scope Drift Warnings]")
+            if markdown:
+                lines.append("| Kind | Path | Detail |")
+                lines.append("| :--- | :--- | :--- |")
+                for w in sd["warnings"]:
+                    lines.append(f"| `{w['kind']}` | `{w['path']}` | {w['detail']} |")
+            else:
+                for w in sd["warnings"]:
+                    lines.append(f"  - [{w['kind']}] {w['detail']}")
+
     if rep["violations"]:
         lines.append("\nViolations:")
         for v in rep["violations"]:
@@ -1649,6 +1933,7 @@ def main() -> int:
     ap.add_argument("--ratchet", action="store_true", help="Fail if any coverage metric regresses below --baseline")
     ap.add_argument("--ratchet-tolerance", type=float, default=0.0, help="Allowed percentage-point tolerance for ratchet")
     ap.add_argument("--no-go-ast", action="store_true", help="Force Python Go scanner instead of `go/ast` helper")
+    ap.add_argument("--require-go-ast", action="store_true", help="Fail closed if Go files exist and compiler-grade go/ast parsing fails")
     ap.add_argument("--json", action="store_true", help="Emit JSON report")
     ap.add_argument("--markdown", action="store_true", help="Emit Markdown tables")
     ap.add_argument("--write-json", default=None, help="Write JSON report to file path")
@@ -1685,19 +1970,24 @@ def main() -> int:
             extracted_functions = list(cov["extracted_functions"])
         thresholds = {k: float(v) for k, v in cfg.get("thresholds", {}).items()}
 
-    report = measure_repository(
-        repo_root=repo_root,
-        spec_dir=spec_dir,
-        exclude_globs=exclude_globs,
-        critical_globs=critical_globs or None,
-        generated_globs=generated_globs,
-        extracted_functions=extracted_functions,
-        thresholds=thresholds or None,
-        baseline_path=Path(args.baseline) if args.baseline else None,
-        ratchet=args.ratchet,
-        ratchet_tolerance=args.ratchet_tolerance,
-        use_go_ast=not args.no_go_ast,
-    )
+    try:
+        report = measure_repository(
+            repo_root=repo_root,
+            spec_dir=spec_dir,
+            exclude_globs=exclude_globs,
+            critical_globs=critical_globs or None,
+            generated_globs=generated_globs,
+            extracted_functions=extracted_functions,
+            thresholds=thresholds or None,
+            baseline_path=Path(args.baseline) if args.baseline else None,
+            ratchet=args.ratchet,
+            ratchet_tolerance=args.ratchet_tolerance,
+            use_go_ast=not args.no_go_ast,
+            require_go_ast=args.require_go_ast,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
 
     if args.write_json:
         Path(args.write_json).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Guard-Aware Junk-Value, Vacuous-Hypothesis & Shadowing Linter for Lean 4 (Gate 1/2).
+"""Guard-Aware Junk-Value, Vacuous-Hypothesis, Spec-Mutation & Proof-Modularity Linter for Lean 4 (Gate 1/2).
 
-Detects specification gaming that passes `lake build` with `0 sorry` and `0` unapproved axioms:
+Detects specification gaming and maintainability regressions that pass `lake build` with `0 sorry` and `0` unapproved axioms:
   1. Unguarded total-function "junk values" in theorem/lemma signatures:
      - `Nat` saturating subtraction (`a - b`, `Nat.sub`) without domain guard (`b <= a`, etc.)
      - Division / modulo (`a / d`, `a % d`, `Nat.div`, `Nat.mod`) without non-zero guard (`d != 0`, `0 < d`, or positive literal)
      - `Int.toNat x` without non-negativity guard (`0 <= x`, `x >= 0`, `0 < x`)
      (Suppressible per-line with explicit `-- allow-unguarded: <reason>`.)
   2. Vacuous hypotheses (contradictory assumptions that prove any conclusion from `False`):
-     - Contradictory arithmetic bounds on the same variable (e.g. `n < 1` and `2 < n`, `x = 0` and `x != 0`)
-     - Explicit `False` or trivial literal contradiction (`1 = 2`, `0 > 1`) in hypotheses
-  3. Optional `MetaM` environment AST inspection (`--env-check`) via `lake env lean --stdin`.
+     - Only applies integer interval `[lo, hi]` (±1 strict-bound) checks to variables explicitly typed `Nat` or `Int`
+       (never `Rat` / `Real` / `Float` or unknown types, fixing #11 false positives).
+     - Never collapses disjunctions (`∨`, `\\/`, `Or`), negations, or implications into a single conjunctive interval.
+     - Only matches standalone literal comparisons / simple variable bounds (never substrings inside `a + 1 = 2`).
+  3. MetaM `Expr` AST native inspection (`--env-check`) via `lake env lean --stdin` traversing `Expr.forallE` chains
+     with binder-type awareness (`Nat`/`Int` vs `Rat`/`Real`/`Float`), `Or` branch preservation, and dominating guard checks.
+  4. Spec Premise Mutation Testing (`--spec-mutation`) — removes one guard hypothesis at a time and flags dead/unused
+     premises (`SURVIVED`) whose removal still passes proof checking.
+  5. Proof Modularity & Bounded Repairability Linter (Gate 2) — flags monolithic tactic blocks (`> 80` lines),
+     unbounded `simp [*]`, and deep nesting.
 """
 from __future__ import annotations
 
@@ -19,40 +26,89 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+import shutil
+import tempfile
 
-def strip_lean_comments_lines(text: str) -> list[tuple[int, str]]:
-    """Strip Lean `--` line comments and nested `/- ... -/` block comments, preserving line numbers."""
+
+def strip_lean_comments(text: str, *, preserve_columns: bool = False) -> list[tuple[int, str]]:
+    """Strip `--` line comments and nested `/- ... -/` block comments while preserving line numbers."""
     out: list[tuple[int, str]] = []
     depth = 0
-    for lineno, line in enumerate(text.splitlines(), 1):
-        buf: list[str] = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
         i = 0
-        n = len(line)
+        n = len(raw)
+        buf: list[str] = []
         while i < n:
-            if depth > 0:
-                if i + 1 < n and line[i : i + 2] == "/-":
-                    depth += 1
-                    i += 2
-                elif i + 1 < n and line[i : i + 2] == "-/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            else:
-                if i + 1 < n and line[i : i + 2] == "/-":
-                    depth += 1
-                    i += 2
-                elif i + 1 < n and line[i : i + 2] == "--":
-                    break
-                else:
-                    buf.append(line[i])
-                    i += 1
+            if depth == 0 and raw[i : i + 2] == "--":
+                if preserve_columns:
+                    buf.append(" " * (n - i))
+                break
+            if raw[i : i + 2] == "/-":
+                if preserve_columns:
+                    buf.append("  ")
+                depth += 1
+                i += 2
+                continue
+            if depth > 0 and raw[i : i + 2] == "-/":
+                if preserve_columns:
+                    buf.append("  ")
+                depth -= 1
+                i += 2
+                continue
+            if depth == 0:
+                buf.append(raw[i])
+            elif preserve_columns:
+                buf.append(" ")
+            i += 1
         out.append((lineno, "".join(buf)))
     return out
 
+
+def lean_module_names(root: Path, modules: list[str]) -> dict[str, str]:
+    """Map selected module names to safe Lean identifiers for imports and name literals."""
+    if not modules:
+        modules = [
+            ".".join(fp.relative_to(root).with_suffix("").parts)
+            for fp in sorted(root.rglob("*.lean"))
+            if ".lake" not in fp.parts and fp.name != "lakefile.lean"
+        ]
+    names: dict[str, str] = {}
+    for mod in dict.fromkeys(modules):
+        if not mod.isprintable() or "«" in mod or "»" in mod or not all(mod.split(".")):
+            raise ValueError(f"Invalid Lean module name: {mod!r}")
+        names[mod] = ".".join(f"«{part}»" for part in mod.split("."))
+    return names
+
+
+def mutation_scope(root: Path, path: Path) -> set[str]:
+    """Load theorem names to scope `--spec-mutation` from v1 locks or LeanSonic flat lock maps."""
+    _ = root
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and "locks" in data and isinstance(data["locks"], list):
+        names = {e["theorem"] for e in data["locks"] if isinstance(e, dict) and isinstance(e.get("theorem"), str)}
+        if not names:
+            raise ValueError("Lock file contains zero theorem targets")
+        return names
+    if isinstance(data, dict) and "theorems" in data:
+        if len(data) != 1:
+            raise ValueError("Ambiguous mutation selector")
+        data = data["theorems"]
+    if isinstance(data, dict) and data and all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+        return set(data.keys())
+    if isinstance(data, list) and data:
+        out = {x["name"] if isinstance(x, dict) else x for x in data}
+        if all(isinstance(x, str) for x in out):
+            return out
+    raise ValueError(f"Unsupported or empty mutation selector in {path}")
+
 DECL_START_RE = re.compile(
-    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable)\s+)*(?:theorem|lemma)\s+([A-Za-z0-9_.']+)"
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable)\s+)*(?:theorem|lemma)\s+(«[^»\n]+»|[\w.']+)"
+)
+ANY_TOP_DECL_RE = re.compile(
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe|local|scoped)\s+)*"
+    r"(?:theorem|lemma|def|abbrev|structure|inductive|class|instance|axiom|opaque|example|namespace|section|end)\b"
 )
 ALLOW_UNGUARDED_RE = re.compile(r"--\s*allow-unguarded\s*:\s*\S+")
 
@@ -65,10 +121,38 @@ INT_TONAT_RE = re.compile(r"\bInt\.toNat\s+\(?([A-Za-z_][A-Za-z0-9_]*)\)?")
 ATOMIC_VAR_OP_NUM_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(<=|≤|>=|≥|<|>|=|!=|≠)\s*(-?\d+)$")
 ATOMIC_NUM_OP_VAR_RE = re.compile(r"^(-?\d+)\s*(<=|≤|>=|≥|<|>|=|!=|≠)\s*([A-Za-z_][A-Za-z0-9_]*)$")
 ATOMIC_LITERAL_CMP_RE = re.compile(r"^(-?\d+)\s*(=|<|>|<=|≤|>=|≥|!=|≠)\s*(-?\d+)$")
-NON_CONJ_CONNECTIVE_RE = re.compile(r"(?:∨|\\/|→|->|↔|<->|¬|\bOr\b|\bNot\b|∃|∀|\bExists\b)")
 
+# Non-conjunctive logical connectives that must NOT be flattened into a single interval conjunction
+NON_CONJ_CONNECTIVE_RE = re.compile(r"(?:∨|\\/|→|->|↔|<->|¬|\bOr\b|\bNot\b|∃|∀|\bExists\b)")
+UNBOUNDED_SIMP_STAR_RE = re.compile(r"\bsimp\s*\[\s*\*\s*\]")
+
+# MetaM Expr AST template for --env-check: traverses Expr.forallE chains structurally
 ENV_JUNK_LEAN_TEMPLATE = """import Lean
 {imports}
+
+open Lean in
+def isDiscreteIntType (t : Expr) : Bool :=
+  match t.getAppFn with
+  | .const n _ => n == `Nat || n == `Int
+  | _ => false
+
+open Lean in
+def isDenseNumType (t : Expr) : Bool :=
+  match t.getAppFn with
+  | .const n _ => n == `Rat || n == `Real || n == `Float
+  | _ => false
+
+open Lean in
+def isOrExpr (e : Expr) : Bool :=
+  match e.getAppFn with
+  | .const n _ => n == `Or
+  | _ => false
+
+open Lean in
+def isFalseExpr (e : Expr) : Bool :=
+  match e.getAppFn with
+  | .const n _ => n == `False
+  | _ => false
 
 open Lean in
 partial def exprHasConst (e : Expr) (targets : Array Name) : Array Name :=
@@ -85,17 +169,49 @@ partial def exprHasConst (e : Expr) (targets : Array Name) : Array Name :=
   go e #[]
 
 open Lean in
+def hasDominatingGuard (hyps : Array Expr) (target : Name) : Bool :=
+  hyps.any fun h =>
+    if isOrExpr h then false
+    else
+      let guardConsts : Array Name :=
+        if target == `Nat.sub then #[`LE.le, `LT.lt, `GE.ge, `GT.gt]
+        else if target == `Nat.div || target == `Nat.mod then #[`Ne, `NeZero, `LT.lt, `GT.gt, `LE.le, `GE.ge]
+        else #[`LE.le, `LT.lt, `GE.ge, `GT.gt]
+      !(exprHasConst h guardConsts).isEmpty
+
+open Lean in
+partial def inspectTheoremExpr (declName : Name) (ty : Expr) : MetaM Unit := do
+  let rec collectBinders (e : Expr) (hyps : Array Expr) (hasDense : Bool) : MetaM (Array Expr × Expr × Bool) := do
+    match e with
+    | .forallE _ dom body _ =>
+      let dense := hasDense || isDenseNumType dom
+      if isFalseExpr dom then
+        IO.println s!"ENV_VACUOUS:{{declName}}::direct_False_binder"
+      collectBinders body (hyps.push dom) dense
+    | _ => pure (hyps, e, hasDense)
+  let (hyps, concl, _hasDense) ← collectBinders ty #[] false
+  let targets : Array Name := #[`Nat.sub, `Nat.div, `Nat.mod, `Int.toNat]
+  let hits := exprHasConst concl targets
+  if !hits.isEmpty then
+    IO.println s!"ENV_JUNK_CANDIDATE:{{declName}}::{{hits}}"
+    for h in hits do
+      if !hasDominatingGuard hyps h then
+        IO.println s!"ENV_UNGUARDED:{{declName}}::{{h}}"
+
+open Lean in
 #eval show MetaM Unit from do
   let env ← getEnv
-  let targets : Array Name := #[`Nat.sub, `Nat.div, `Nat.mod, `Int.toNat]
-  for (declName, info) in env.constants.map₂.toList do
-    if declName.isInternal then continue
-    match info with
-    | .thmInfo ti =>
-      let hits := exprHasConst ti.type targets
-      if !hits.isEmpty then
-        IO.println s!"ENV_JUNK_CANDIDATE:{{declName}}::{{hits}}"
-    | _ => pure ()
+  -- The stdin environment's local map contains our helpers, not the imported theorems.
+  for mod in #[{module_names}] do
+    let some idx := env.getModuleIdx? mod | throwError "Missing module {{mod}}"
+    let decls := env.header.moduleData[idx.toNat]!.constants
+    let mut checked := 0
+    for info in decls do
+      if info.name.isInternal then continue
+      if let .thmInfo ti := info then
+        inspectTheoremExpr info.name ti.type
+        checked := checked + 1
+    IO.println s!"ENV_JUNK_MODULE:{{decls.size}}:{{checked}}:{{mod}}"
   IO.println "ENV_JUNK_SCAN_DONE"
 """
 
@@ -177,6 +293,7 @@ def _extract_top_level_binders(hyps: str) -> list[tuple[str, str]]:
                     depth -= 1
                 i += 1
             inner = hyps[start : i - 1].strip() if depth == 0 else hyps[start:].strip()
+            # Find top-level `:` inside the binder
             bdepth = 0
             colon_idx = -1
             for j, c in enumerate(inner):
@@ -188,7 +305,9 @@ def _extract_top_level_binders(hyps: str) -> list[tuple[str, str]]:
                     colon_idx = j
                     break
             if colon_idx != -1:
-                binders.append((inner[:colon_idx].strip(), inner[colon_idx + 1 :].strip()))
+                names = inner[:colon_idx].strip()
+                btype = inner[colon_idx + 1 :].strip()
+                binders.append((names, btype))
             elif inner:
                 binders.append(("", inner))
         else:
@@ -209,7 +328,6 @@ def _split_hypotheses_and_conclusion(sig: str) -> tuple[str, str]:
         elif ch in ")]}":
             depth = max(0, depth - 1)
         elif ch == ":" and depth == 0:
-            # Ignore `:=`
             if i + 1 < n and sig[i + 1] == "=":
                 i += 2
                 continue
@@ -217,7 +335,7 @@ def _split_hypotheses_and_conclusion(sig: str) -> tuple[str, str]:
         i += 1
     if last_top_colon == -1:
         return "", sig
-    return sig[:last_top_colon], sig[last_top_colon + 1:]
+    return sig[:last_top_colon], sig[last_top_colon + 1 :]
 
 
 def _extract_typed_vars(hyps: str) -> tuple[set[str], set[str]]:
@@ -266,7 +384,6 @@ def _has_sub_guard(lhs: str, rhs: str, context: str) -> bool:
     ]
     if any(re.search(p, context) for p in patterns):
         return True
-    # Also accept `a >= k` when rhs is a positive literal <= k
     if _is_int(rhs):
         rval = int(rhs)
         for m in re.finditer(rf"\b{a}\s*(>=|≥|>)\s*(\d+)\b", context):
@@ -290,7 +407,7 @@ def _has_nonneg_guard(var: str, context: str) -> bool:
 
 
 def _check_vacuous_hypotheses(hyps: str, nat_vars: set[str], int_vars: set[str] | None = None) -> list[str]:
-    """Detect trivially unsatisfiable hypothesis conjunctions without false positives on Or/Rat/arithmetic eqs (#745)."""
+    """Detect trivially unsatisfiable hypothesis conjunctions without false positives on Or/Rat/arithmetic eqs."""
     reasons: list[str] = []
     discrete_vars = set(nat_vars) | set(int_vars or set())
 
@@ -333,6 +450,7 @@ def _check_vacuous_hypotheses(hyps: str, nat_vars: set[str], int_vars: set[str] 
             if clause == "False":
                 reasons.append("hypothesis assumes `False` directly")
                 continue
+            # Standalone literal comparison (never matches substrings like `1 = 2` inside `a + 1 = 2`)
             lm = ATOMIC_LITERAL_CMP_RE.match(clause)
             if lm:
                 a, op, b = int(lm.group(1)), lm.group(2), int(lm.group(3))
@@ -350,6 +468,7 @@ def _check_vacuous_hypotheses(hyps: str, nat_vars: set[str], int_vars: set[str] 
                 if not ok:
                     reasons.append(f"contradictory literal comparison `{clause}`")
                 continue
+            # Standalone simple variable vs integer literal comparison (only for Nat/Int typed vars)
             vm = ATOMIC_VAR_OP_NUM_RE.match(clause)
             if vm:
                 _upd(vm.group(1), vm.group(2), int(vm.group(3)))
@@ -367,8 +486,100 @@ def _check_vacuous_hypotheses(hyps: str, nat_vars: set[str], int_vars: set[str] 
     return reasons
 
 
-def lint_lean_dir(root: Path) -> dict:
-    """Scan all `.lean` files under `root` for unguarded junk values and vacuous hypotheses."""
+def lint_proof_modularity(
+    root: Path,
+    max_proof_lines: int = 80,
+    max_indent_spaces: int = 16,
+) -> dict:
+    """Measure proof modularity & bounded repairability across `.lean` files (Gate 2)."""
+    findings: list[dict] = []
+    max_observed_lines = 0
+    theorems_measured = 0
+
+    for fp in sorted(root.rglob("*.lean")):
+        if ".lake" in fp.parts:
+            continue
+        rel = fp.relative_to(root).as_posix()
+        raw_lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        stripped = strip_lean_comments("\n".join(raw_lines))
+
+        # Locate theorem/lemma ranges
+        thm_starts: list[tuple[int, str]] = []
+        decl_boundaries: list[int] = []
+        for lineno, clean_line in stripped:
+            if ANY_TOP_DECL_RE.match(clean_line) and not clean_line.startswith(" "):
+                decl_boundaries.append(lineno)
+            m = DECL_START_RE.match(clean_line)
+            if m:
+                thm_starts.append((lineno, m.group(1)))
+
+        total_lines = len(stripped)
+        for idx, (start_ln, thm_name) in enumerate(thm_starts):
+            # End of this theorem is the next top-level declaration after start_ln
+            end_ln = total_lines + 1
+            for b in decl_boundaries:
+                if b > start_ln:
+                    end_ln = b
+                    break
+            block = stripped[start_ln - 1 : end_ln - 1]
+            # Trim trailing empty lines
+            while block and not block[-1][1].strip():
+                block.pop()
+            proof_lines = len(block)
+            theorems_measured += 1
+            max_observed_lines = max(max_observed_lines, proof_lines)
+
+            if proof_lines > max_proof_lines:
+                findings.append({
+                    "file": rel,
+                    "line": start_ln,
+                    "theorem": thm_name,
+                    "rule": "monolithic_proof",
+                    "detail": f"proof spans {proof_lines} lines (limit {max_proof_lines}); factor into `have` subgoals or helper lemmas",
+                })
+
+            max_indent = 0
+            simp_star_line = 0
+            for ln, txt in block:
+                if txt.strip():
+                    indent = len(txt) - len(txt.lstrip(" "))
+                    max_indent = max(max_indent, indent)
+                if not simp_star_line and UNBOUNDED_SIMP_STAR_RE.search(txt):
+                    simp_star_line = ln
+
+            if simp_star_line:
+                findings.append({
+                    "file": rel,
+                    "line": simp_star_line,
+                    "theorem": thm_name,
+                    "rule": "unbounded_simp_star",
+                    "detail": "unbounded `simp [*]` degrades repairability and stability; prefer `simp only [...]`",
+                })
+
+            if max_indent > max_indent_spaces:
+                findings.append({
+                    "file": rel,
+                    "line": start_ln,
+                    "theorem": thm_name,
+                    "rule": "deep_proof_nesting",
+                    "detail": f"max indentation {max_indent} spaces exceeds {max_indent_spaces}; decompose nested branches",
+                })
+
+    return {
+        "theorems_measured": theorems_measured,
+        "max_proof_lines": max_observed_lines,
+        "warnings": len(findings),
+        "findings": findings,
+    }
+
+
+def lint_lean_dir(
+    root: Path,
+    max_proof_lines: int = 80,
+    max_indent_spaces: int = 16,
+    strict_modularity: bool = False,
+) -> dict:
+    """Scan all `.lean` files under `root` for unguarded junk values, vacuous hypotheses, and proof modularity."""
     findings: list[dict] = []
     files_scanned = 0
     theorems_scanned = 0
@@ -379,9 +590,8 @@ def lint_lean_dir(root: Path) -> dict:
         files_scanned += 1
         rel = fp.relative_to(root).as_posix()
         raw_lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
-        stripped = strip_lean_comments_lines("\n".join(raw_lines))
+        stripped = strip_lean_comments("\n".join(raw_lines))
 
-        # Collect multi-line theorem/lemma declarations up to `:=`
         in_decl = False
         decl_name = ""
         decl_start_line = 0
@@ -406,15 +616,13 @@ def lint_lean_dir(root: Path) -> dict:
                 theorems_scanned += 1
                 full_decl = " ".join(decl_buf)
                 sig = full_decl.split(":=", 1)[0]
-                # Remove leading `theorem <name>`
                 sig_after_name = re.sub(
-                    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable)\s+)*(?:theorem|lemma)\s+[A-Za-z0-9_.']+\s*",
+                    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable)\s+)*(?:theorem|lemma)\s+[\w.']+\s*",
                     "",
                     sig,
                 )
                 hyps, concl = _split_hypotheses_and_conclusion(sig_after_name)
                 nat_vars, int_vars = _extract_typed_vars(hyps)
-                # Guard context includes hypotheses and explicit `→`/`->` antecedents ONLY (never the final conclusion!)
                 arrow_parts = re.split(r"(?:→|->)", concl)
                 antecedents = " ".join(arrow_parts[:-1]) if len(arrow_parts) > 1 else ""
                 guard_ctx = hyps + " " + antecedents
@@ -431,7 +639,6 @@ def lint_lean_dir(root: Path) -> dict:
 
                 # 2. Guard-aware junk-value checks (unless explicitly opted out with reason)
                 if not allow_unguarded:
-                    # 2a. Division / modulo
                     for dm in DIV_MOD_RE.finditer(sig_after_name):
                         divisor = dm.group(1) or dm.group(3)
                         if divisor and not _has_nonzero_guard(divisor, guard_ctx):
@@ -443,13 +650,11 @@ def lint_lean_dir(root: Path) -> dict:
                                 "detail": f"divisor `{divisor}` lacks non-zero guard (`{divisor} != 0` / `0 < {divisor}`)",
                             })
 
-                    # 2b. Nat saturating subtraction
                     for sm in NAT_SUB_RE.finditer(sig_after_name):
                         lhs = sm.group(1) or sm.group(3)
                         rhs = sm.group(2) or sm.group(4)
                         if not lhs or not rhs:
                             continue
-                        # Check if either operand is typed Nat (or explicit Nat.sub)
                         is_nat_sub = sm.group(1) is not None or lhs in nat_vars or rhs in nat_vars
                         if is_nat_sub and not _has_sub_guard(lhs, rhs, guard_ctx):
                             findings.append({
@@ -460,7 +665,6 @@ def lint_lean_dir(root: Path) -> dict:
                                 "detail": f"Nat subtraction `{lhs} - {rhs}` lacks domain guard (`{rhs} <= {lhs}`)",
                             })
 
-                    # 2c. Int.toNat
                     for im in INT_TONAT_RE.finditer(sig_after_name):
                         arg = im.group(1)
                         if not _has_nonneg_guard(arg, guard_ctx):
@@ -475,85 +679,352 @@ def lint_lean_dir(root: Path) -> dict:
                 in_decl = False
                 decl_buf = []
 
+    modularity = lint_proof_modularity(root, max_proof_lines=max_proof_lines, max_indent_spaces=max_indent_spaces)
+    if strict_modularity and modularity["findings"]:
+        findings.extend(modularity["findings"])
+
     return {
         "status": "PASS" if not findings else "FAIL",
         "files_scanned": files_scanned,
         "theorems_scanned": theorems_scanned,
         "violations": len(findings),
         "findings": findings,
+        "modularity": modularity,
     }
 
 
+def parse_env_scan_output(stdout: str) -> dict:
+    """Parse structured MetaM Expr AST output lines from ENV_JUNK_LEAN_TEMPLATE."""
+    candidates: list[str] = []
+    vacuous: list[dict] = []
+    unguarded: list[dict] = []
+    for ln in stdout.splitlines():
+        if ln.startswith("ENV_JUNK_CANDIDATE:"):
+            candidates.append(ln.split(":", 1)[1].strip())
+        elif ln.startswith("ENV_VACUOUS:"):
+            parts = ln.split(":", 1)[1].split("::", 1)
+            vacuous.append({"theorem": parts[0].strip(), "detail": parts[1].strip() if len(parts) > 1 else ""})
+        elif ln.startswith("ENV_UNGUARDED:"):
+            parts = ln.split(":", 1)[1].split("::", 1)
+            unguarded.append({"theorem": parts[0].strip(), "const": parts[1].strip() if len(parts) > 1 else ""})
+    return {
+        "env_candidates": candidates,
+        "env_vacuous": vacuous,
+        "env_unguarded": unguarded,
+    }
+
+
+def _scan_counts(stdout: str, names: list[str], root: Path) -> dict:
+    records = [s for s in stdout.splitlines() if s.startswith("ENV_")]
+    if not records or records[-1] != "ENV_JUNK_SCAN_DONE" or records.count("ENV_JUNK_SCAN_DONE") != 1:
+        raise ValueError("Expected one terminal ENV_JUNK_SCAN_DONE marker")
+    counts = {}
+    for line in records[:-1]:
+        if re.fullmatch(r"ENV_(JUNK_CANDIDATE|VACUOUS|UNGUARDED):.+::.+", line):
+            continue
+        match = re.fullmatch(r"ENV_JUNK_MODULE:([0-9]{1,12}):([0-9]{1,12}):(.+)", line)
+        if not match:
+            raise ValueError(f"Malformed scan record: {line[:120]}")
+        decls, checked = map(int, match.group(1, 2))
+        module = match.group(3)
+        if module in counts or checked > decls:
+            raise ValueError(f"Duplicate or inconsistent counts for {module}")
+        # A definitions-only module is legitimate. A stale/empty .olean for a
+        # file containing a theorem must not be mistaken for such a module.
+        source = root.joinpath(*module.split(".")).with_suffix(".lean")
+        if module in names and source.is_file():
+            lines = strip_lean_comments(source.read_text(encoding="utf-8"))
+            expected = sum(bool(DECL_START_RE.match(text)) for _, text in lines)
+            if checked < expected:
+                raise ValueError(f"{module}: checked {checked} theorems, expected at least {expected}")
+        counts[module] = {"declarations": decls, "theorems": checked}
+    if not any(c["declarations"] for c in counts.values()):
+        raise ValueError("No declarations found in the selected modules")
+    if list(counts) != names:
+        raise ValueError("Missing or unexpected module counts")
+    return counts
+
+
 def run_env_junk_scan(root: Path, modules: list[str]) -> dict:
-    """Optional MetaM Expr AST scan via `lake env lean --stdin`."""
-    if not modules:
+    """Check all selected compiled modules and verify that the scan actually ran."""
+    try:
+        names = lean_module_names(root, modules)
+        if not names:
+            raise ValueError("No Lean modules found")
+        script = ENV_JUNK_LEAN_TEMPLATE.format(
+            imports="\n".join(f"import {m}" for m in names.values()),
+            module_names=", ".join("`" + m for m in names.values()),
+        )
+        proc = subprocess.run(
+            ["lake", "env", "lean", "--stdin"], input=script, cwd=root,
+            capture_output=True, text=True, check=False, timeout=300,
+        )
+        if proc.returncode:
+            raise ValueError(f"Lean scan failed ({proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}")
+        counts = _scan_counts(proc.stdout, list(names), root)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return {"status": "FAIL", "detail": str(exc)}
+    parsed = parse_env_scan_output(proc.stdout)
+    return {
+        "status": "FAIL" if parsed["env_vacuous"] or parsed["env_unguarded"] else "PASS",
+        "modules_checked": len(counts),
+        "declarations_checked": sum(c["declarations"] for c in counts.values()),
+        "theorems_checked": sum(c["theorems"] for c in counts.values()),
+        "modules_without_theorems": [m for m, c in counts.items() if not c["theorems"]],
+        "module_counts": counts,
+        **parsed,
+        "stderr": proc.stderr[-400:],
+    }
+
+
+def _namespace_at_offset(clean: str, offset: int) -> str:
+    """Compute the active dot-separated Lean `namespace` prefix at character `offset`."""
+    stack: list[str] = []
+    for line in clean[:offset].splitlines():
+        s = line.strip()
+        m_ns = re.match(r"^namespace\s+([A-Za-z0-9_.']+)\b", s)
+        if m_ns:
+            stack.append(m_ns.group(1))
+            continue
+        m_end = re.match(r"^end(?:\s+([A-Za-z0-9_.']+))?\b", s)
+        if m_end and stack:
+            target = m_end.group(1)
+            if target is None or stack[-1] == target:
+                stack.pop()
+            elif target in stack:
+                while stack and stack[-1] != target:
+                    stack.pop()
+                if stack:
+                    stack.pop()
+    return ".".join(stack)
+
+
+def generate_premise_mutants(
+    lean_text: str, target_theorems: set[str] | None = None, *, selected: list[str] | None = None,
+) -> list[dict]:
+    """Generate premise-drop mutants by removing one proposition guard binder at a time from theorems."""
+    mutants: list[dict] = []
+    # Match single- or multi-line `theorem/lemma <name> <binders> : <concl> :=`
+    decl_re = re.compile(
+        r"(?m)^([ \t]*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable)\s+)*(?:theorem|lemma)\s+(«[^»\n]+»|[\w.']+)\s*)(.*?)(:=)",
+        re.DOTALL,
+    )
+    prop_guard_re = re.compile(r"(<=|≤|>=|≥|<|>|=|!=|≠|\bNeZero\b|\bFalse\b)")
+
+    # Keep original offsets so a mutation deletes only the selected binder.
+    clean = "\n".join(line for _, line in strip_lean_comments(lean_text, preserve_columns=True))
+    for m in decl_re.finditer(clean):
+        short_name = m.group(2)
+        ns = _namespace_at_offset(clean, m.start())
+        full_name = f"{ns}.{short_name}" if ns else short_name
+        matched_key = short_name
+        if target_theorems is not None:
+            if full_name in target_theorems:
+                matched_key = full_name
+            elif short_name in target_theorems:
+                matched_key = short_name
+            else:
+                continue
+        thm_name = matched_key
+        if selected is not None:
+            selected.append(thm_name)
+        sig = m.group(3)
+        hyps, _ = _split_hypotheses_and_conclusion(sig)
+        # Find parenthesized binders in `hyps` with spans
+        i = 0
+        n = len(hyps)
+        while i < n:
+            if hyps[i] == "(":
+                depth = 1
+                start = i
+                i += 1
+                while i < n and depth > 0:
+                    if hyps[i] == "(":
+                        depth += 1
+                    elif hyps[i] == ")":
+                        depth -= 1
+                    i += 1
+                binder_text = hyps[start:i]
+                if ":" in binder_text and prop_guard_re.search(binder_text.split(":", 1)[1]):
+                    pos = m.start(3)
+                    mutated_source = lean_text[:pos + start] + lean_text[pos + i:]
+                    mutants.append({
+                        "theorem": thm_name,
+                        "dropped_premise": binder_text.strip(),
+                        "mutated_source": mutated_source,
+                    })
+            else:
+                i += 1
+    return mutants
+
+
+def _lean_proves(source: str, cwd: Path) -> bool:
+    proc = subprocess.run(
+        ["lake", "env", "lean", "--stdin"], input=source, cwd=cwd, capture_output=True,
+        text=True, timeout=120, check=False,
+    )
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1 and re.search(r"^<stdin>:\d+:\d+: error", proc.stdout, re.MULTILINE):
+        return False
+    raise ValueError(f"Lean did not check the file: {(proc.stderr or proc.stdout)[-400:]}")
+
+
+def run_spec_premise_mutation(
+    root: Path,
+    locks_file: Path | None = None,
+    check_fn: Callable[[str, Path], bool] | None = None,
+) -> dict:
+    """Run each selected guard deletion, reporting missing targets and uncovered theorems."""
+    checker = check_fn or _lean_proves
+    selected: list[str] = []
+    results: list[dict] = []
+    eligible: set[str] = set()
+    error = ""
+    try:
+        targets = mutation_scope(root, locks_file) if locks_file is not None else None
         for fp in sorted(root.rglob("*.lean")):
             if ".lake" in fp.parts or fp.name == "lakefile.lean":
                 continue
-            modules.append(".".join(fp.relative_to(root).with_suffix("").parts))
-    if not modules:
-        return {"status": "FAIL", "detail": "No Lean modules found"}
-    script = ENV_JUNK_LEAN_TEMPLATE.format(imports="\n".join(f"import {m}" for m in modules))
-    try:
-        proc = subprocess.run(["lake", "env", "lean", "--stdin"], input=script, cwd=str(root), capture_output=True, text=True, timeout=300)
-    except FileNotFoundError:
-        return {"status": "FAIL", "detail": "`lake` binary not found on PATH"}
-    candidates = [ln.split(":", 1)[1].strip() for ln in proc.stdout.splitlines() if ln.startswith("ENV_JUNK_CANDIDATE:")]
+            rel = fp.relative_to(root).as_posix()
+            src = fp.read_text(encoding="utf-8")
+            mutations = generate_premise_mutants(src, targets, selected=selected)
+            if not mutations:
+                continue
+            if not checker(src, root):
+                raise ValueError(f"Unmodified file does not compile: {rel}")
+            for mut in mutations:
+                eligible.add(mut["theorem"])
+                survived = checker(mut["mutated_source"], root)
+                results.append({
+                    "file": rel, "theorem": mut["theorem"],
+                    "dropped_premise": mut["dropped_premise"],
+                    "outcome": "SURVIVED" if survived else "KILLED",
+                })
+        if targets is not None:
+            missing = targets.difference(selected)
+            if missing or len(selected) != len(targets):
+                raise ValueError(f"Unmatched or ambiguous lock targets: {sorted(missing)}")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        error = str(exc) or type(exc).__name__
+    survivors = sum(r["outcome"] == "SURVIVED" for r in results)
+    status = "FAIL" if error or survivors else ("PASS" if results else "NOT_APPLICABLE")
     return {
-        "status": "PASS" if proc.returncode == 0 else "FAIL",
-        "modules_checked": len(modules),
-        "env_candidates": candidates,
-        "stderr": proc.stderr[-400:] if proc.returncode != 0 else "",
+        "status": status, "detail": error or ("No supported guard binders" if not results else ""),
+        "theorems_selected": len(selected),
+        "without_supported_guard": sorted(set(selected) - eligible),
+        "total_mutants": len(results), "killed": len(results) - survivors,
+        "survived": survivors, "mutants": results,
     }
 
 
 def run_self_test() -> int:
-    """Real Red->Green regression tests for #745 vacuous-hypothesis logic."""
-    import tempfile
-
-    with tempfile.TemporaryDirectory(prefix="leansonic_faithfulness_selftest_") as td:
-        p = Path(td)
-        # Positive cases that MUST PASS (#745): disjunctions, dense Rat/Real open intervals, arithmetic eqs
-        (p / "Clean.lean").write_text(
-            "theorem disj_ok (n : Nat) (h : n = 0 ∨ n = 1) : True := by trivial\n"
+    """Self-tests covering #745 Or/Rat/Real, guarded/unguarded junk pairs, spec mutation, and PR #35 env scan."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 1. #745 Positive cases: Or/Rat/Real/arithmetic eqs + properly guarded Nat.sub/div/Int.toNat
+        (root / "Clean.lean").write_text(
             "theorem rat_open_ok (x : Rat) (h1 : 0 < x) (h2 : x < 1) : True := by trivial\n"
-            "theorem real_open_ok (y : Real) (h : 0 < y ∧ y < 1) : True := by trivial\n"
-            "theorem arith_ok (a : Nat) (h : a + 1 = 2) : True := by trivial\n"
-            "theorem lt_arith_ok (a : Nat) (h : a + 3 < 2 + 5) : True := by trivial\n",
+            "theorem real_open_ok (x : Real) (h1 : 0 < x) (h2 : x < 1) : True := by trivial\n"
+            "theorem or_branch_ok (n : Nat) (h : n < 1 ∨ 2 < n) : True := by trivial\n"
+            "theorem arith_eq_ok (a b : Nat) (h : a + 1 = 2) : True := by trivial\n"
+            "theorem guarded_ops_ok (a b d : Nat) (z : Int) (hSub : b ≤ a) (hDiv : 0 < d) (hZ : 0 ≤ z) : "
+            "a - b + a / d + Int.toNat z = a - b + a / d + Int.toNat z := rfl\n",
             encoding="utf-8",
         )
-        ok_res = lint_lean_dir(p)
-        assert ok_res["status"] == "PASS", f"Expected PASS on clean #745 fixtures, got {ok_res}"
+        ok_res = lint_lean_dir(root)
+        assert ok_res["status"] == "PASS" and ok_res["violations"] == 0, f"Clean #745 fixture failed: {ok_res}"
 
-        # Negative cases that MUST FAIL closed
-        neg_cases = [
-            ("direct_false", "theorem bad_false (h : False) : True := by trivial\n"),
-            ("nat_bounds", "theorem bad_nat (n : Nat) (h1 : n < 1) (h2 : 2 < n) : True := by trivial\n"),
-            ("nat_eq_conflict", "theorem bad_eq (n : Nat) (h1 : n = 0) (h2 : n = 1) : True := by trivial\n"),
-            ("int_bounds", "theorem bad_int (k : Int) (h : k < 0 ∧ k > 0) : True := by trivial\n"),
-            ("literal_cmp", "theorem bad_lit (h : 3 < 2) : True := by trivial\n"),
-        ]
-        for name, src in neg_cases:
-            sub = p / f"neg_{name}"
-            sub.mkdir()
-            (sub / "Bad.lean").write_text(src, encoding="utf-8")
-            bad_res = lint_lean_dir(sub)
-            assert bad_res["status"] == "FAIL", f"Expected FAIL on negative case {name}, got {bad_res}"
-    print("[PASS] Spec faithfulness self-test: 5 clean (#745 Or/Rat/Real/arith) + 5 vacuous negative cases verified.")
+        # 2. Negative vacuous & unguarded cases
+        neg_dir = root / "neg"
+        neg_dir.mkdir()
+        (neg_dir / "Bad.lean").write_text(
+            "theorem vac_nat (n : Nat) (h1 : n < 1) (h2 : 2 < n) : False := by omega\n"
+            "theorem vac_eq_neq (n : Nat) (h1 : n = 0) (h2 : n ≠ 0) : False := by omega\n"
+            "theorem vac_lit (h : 1 = 2) : False := by omega\n"
+            "theorem vac_false (h : False) : 1 = 2 := False.elim h\n"
+            "theorem vac_int (z : Int) (h1 : z > 5) (h2 : z < 2) : False := by omega\n"
+            "theorem unguarded_sub (a b : Nat) : a - b ≤ a := Nat.sub_le a b\n"
+            "theorem unguarded_div (a d : Nat) : a / d ≤ a := Nat.div_le_self a d\n"
+            "theorem unguarded_tonat (z : Int) : 0 ≤ Int.toNat z := Nat.zero_le _\n",
+            encoding="utf-8",
+        )
+        bad_res = lint_lean_dir(neg_dir)
+        assert bad_res["status"] == "FAIL", f"Negative fixture unexpectedly passed: {bad_res}"
+        rules = {f["theorem"]: f["rule"] for f in bad_res["findings"]}
+        for t in ("vac_nat", "vac_eq_neq", "vac_lit", "vac_false", "vac_int"):
+            assert rules.get(t) == "vacuous_hypothesis", f"Expected vacuous_hypothesis for {t}, got {rules}"
+        assert rules.get("unguarded_sub") == "unguarded_nat_sub", rules
+        assert rules.get("unguarded_div") == "unguarded_div_or_mod", rules
+        assert rules.get("unguarded_tonat") == "unguarded_int_tonat", rules
+
+        # 3. Spec premise mutation self-test (used guard -> KILLED/PASS; unused guard -> SURVIVED/FAIL; build err -> FAIL)
+        mut_dir = root / "mut"
+        mut_dir.mkdir()
+        (mut_dir / "Used.lean").write_text(
+            "theorem used_guard (a b : Nat) (h : b ≤ a) : a - b + b = a := by omega\n",
+            encoding="utf-8",
+        )
+        res_killed = run_spec_premise_mutation(mut_dir, check_fn=lambda src, _r: "(h : b ≤ a)" in src)
+        assert res_killed["status"] == "PASS" and res_killed["killed"] == 1 and res_killed["survived"] == 0, res_killed
+        res_surv = run_spec_premise_mutation(mut_dir, check_fn=lambda _src, _r: True)
+        assert res_surv["status"] == "FAIL" and res_surv["survived"] == 1, res_surv
+        res_bad_src = run_spec_premise_mutation(mut_dir, check_fn=lambda _src, _r: False)
+        assert res_bad_src["status"] == "FAIL" and "does not compile" in res_bad_src["detail"], res_bad_src
+
+        # 4. _scan_counts fail-closed check (missing DONE marker or 0 decls must fail closed)
+        for bad_out in ("ENV_JUNK_MODULE:1:1:Probe\n", "ENV_JUNK_MODULE:0:0:Probe\nENV_JUNK_SCAN_DONE\n"):
+            try:
+                _scan_counts(bad_out, ["Probe"], root)
+                raise AssertionError(f"Expected _scan_counts to reject {bad_out!r}")
+            except ValueError:
+                pass
+
+        # 5. Live Factory PR #35 Probe.lean check via `env.header.moduleData` (when `lake` is available)
+        env_probe_note = "lake skipped"
+        if shutil.which("lake"):
+            probe_dir = root / "probe35"
+            probe_dir.mkdir()
+            tc_src = Path(__file__).resolve().parent.parent / "spec" / "lean-toolchain"
+            tc = tc_src.read_text(encoding="utf-8").strip() if tc_src.is_file() else "leanprover/lean4:v4.36.0"
+            (probe_dir / "lean-toolchain").write_text(tc + "\n", encoding="utf-8")
+            (probe_dir / "lakefile.toml").write_text('name = "probe"\n[[lean_lib]]\nname = "Probe"\n', encoding="utf-8")
+            (probe_dir / "Probe.lean").write_text(
+                "theorem subProbe (n : Nat) : Nat.sub (n + 0) 1 ≤ n := Nat.sub_le n 1\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["lake", "build", "Probe"], cwd=probe_dir, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            env_res = run_env_junk_scan(probe_dir, ["Probe"])
+            assert env_res["modules_checked"] == 1 and env_res["theorems_checked"] >= 1, env_res
+            cands = env_res.get("env_candidates", [])
+            assert any("subProbe" in str(c) and "Nat.sub" in str(c) for c in cands), env_res
+            env_probe_note = "PR #35 Probe.lean moduleData scan verified"
+
+    print(
+        "[PASS] Spec faithfulness self-test: 5 clean (#745 Or/Rat/Real/arith/guarded) + "
+        f"8 negative (5 vacuous + 3 unguarded) + premise-mutation (kill/survive/compile-fail) + {env_probe_note}."
+    )
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Guard-Aware Junk-Value & Vacuous-Hypothesis Linter for Lean 4.")
-    parser.add_argument("spec_dir", nargs="?", default="spec", help="Root directory containing .lean files")
+    parser = argparse.ArgumentParser(description="Guard-Aware Junk-Value, Vacuous-Hypothesis, Spec-Mutation & Modularity Linter for Lean 4.")
+    parser.add_argument("spec_dir", nargs="?", default=None, help="Root directory containing .lean files")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in faithfulness, mutation & PR #35 self-tests")
     parser.add_argument("--env-check", action="store_true", help="Also run MetaM Expr AST scan via `lake env lean`")
     parser.add_argument("--module", action="append", default=[], help="Module(s) for --env-check")
-    parser.add_argument("--self-test", action="store_true", help="Run #745 positive + negative self-tests")
+    parser.add_argument("--spec-mutation", action="store_true", help="Run Spec Premise Mutation Testing via `lake env lean`")
+    parser.add_argument("--locks", default=None, help="Optional theorem_locks.json to scope --spec-mutation")
+    parser.add_argument("--max-proof-lines", type=int, default=80, help="Modularity threshold for max lines per theorem")
+    parser.add_argument("--max-indent-spaces", type=int, default=16, help="Modularity threshold for max indentation spaces")
+    parser.add_argument("--strict-modularity", action="store_true", help="Fail gate on proof modularity warnings")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     args = parser.parse_args()
 
     if args.self_test:
         return run_self_test()
+    if not args.spec_dir:
+        parser.error("spec_dir is required unless --self-test is passed")
 
     root = Path(args.spec_dir)
     if not root.is_dir():
@@ -561,18 +1032,47 @@ def main() -> int:
         print(json.dumps(err, indent=2) if args.json else f"SPEC FAITHFULNESS FAIL: {root} not found")
         return 1
 
-    res = lint_lean_dir(root)
+    res = lint_lean_dir(
+        root,
+        max_proof_lines=args.max_proof_lines,
+        max_indent_spaces=args.max_indent_spaces,
+        strict_modularity=args.strict_modularity,
+    )
     if args.env_check:
         env_res = run_env_junk_scan(root, list(args.module))
         res["env_check"] = env_res
         if env_res["status"] != "PASS":
             res["status"] = "FAIL"
+            res["violations"] += max(1, len(env_res.get("env_vacuous", [])) + len(env_res.get("env_unguarded", [])))
+    if args.spec_mutation:
+        mut_res = run_spec_premise_mutation(root, Path(args.locks) if args.locks else None)
+        res["spec_mutation"] = mut_res
+        if mut_res["status"] == "FAIL":
+            res["status"] = "FAIL"
+            res["violations"] += max(1, mut_res["survived"])
 
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
+        mod = res["modularity"]
+        if args.env_check:
+            print(f"ENV CHECK {env_res['status']}: {env_res.get('theorems_checked', 0)} theorems, "
+                  f"modules without theorems={env_res.get('modules_without_theorems', [])} {env_res.get('detail', '')}")
+            for key in ("env_vacuous", "env_unguarded"):
+                for finding in env_res.get(key, []):
+                    print(f"  [{key}] {finding['theorem']} {finding.get('detail', finding.get('const'))}")
+        if args.spec_mutation:
+            print(f"SPEC MUTATION {mut_res['status']}: selected={mut_res['theorems_selected']}, "
+                  f"tested={mut_res['total_mutants']}, killed={mut_res['killed']}, "
+                  f"survived={mut_res['survived']} {mut_res['detail']}")
+            for item in mut_res["mutants"]:
+                if item["outcome"] == "SURVIVED":
+                    print(f"  [SURVIVED] {item['file']} {item['theorem']} {item['dropped_premise']}")
         if res["status"] == "PASS":
-            print(f"SPEC FAITHFULNESS PASS ({res['theorems_scanned']} theorems in {res['files_scanned']} files, 0 violations)")
+            print(
+                f"SPEC FAITHFULNESS PASS ({res['theorems_scanned']} theorems in {res['files_scanned']} files, "
+                f"0 violations, modularity warnings={mod['warnings']}, max_proof_lines={mod['max_proof_lines']})"
+            )
         else:
             print(f"SPEC FAITHFULNESS FAIL ({res['violations']} violations in {res['theorems_scanned']} theorems):")
             for f in res["findings"]:

@@ -194,8 +194,8 @@ theorem q4_v290_step5_kernels_sm120_valid :
 
 /-- Zero-extra-VRAM proof (`#516`): 2-term `mxf4nvf4` activation scratch (`x_codes + x_sc + x_gs = 2,308 * b` B
 and `mid_codes + mid_sc + mid_gs = 4,640 * b` B) fits strictly inside dead `pf_qkv` and `pf_qkv_norm`
-(`8,192 * 4 * b = 32,768 * b` B each) for every batch chunk `b >= 1`. -/
-theorem q4_mxf4_scratch_fits_in_dead_qkv (b : Nat) (_hb : 1 ≤ b) :
+(`8,192 * 4 * b = 32,768 * b` B each) for every batch chunk size `b : Nat`. -/
+theorem q4_mxf4_scratch_fits_in_dead_qkv (b : Nat) :
     2308 * b ≤ 32768 * b ∧ 4640 * b ≤ 32768 * b := by omega
 
 /-- Block-128 `int8 × int8 -> int32` exact non-overflow theorem (`#510` Gate 1):

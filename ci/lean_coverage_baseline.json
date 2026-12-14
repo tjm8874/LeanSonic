@@ -2,203 +2,204 @@
   "schema_version": 1,
   "status": "PASS",
   "repo_name": "LeanSonic",
-  "files_scanned": 180,
+  "files_scanned": 187,
+  "go_parser": "none",
   "lean_spec": {
-    "lean_files": 41,
-    "theorems_indexed": 866,
-    "ssot_exported_symbols": 136,
+    "lean_files": 47,
+    "theorems_indexed": 1034,
+    "ssot_exported_symbols": 137,
     "extracted_model_defs": 22
   },
   "overall": {
     "constants": {
-      "total": 839,
-      "ssot_generated": 93,
-      "ssot_referenced": 4,
+      "total": 937,
+      "ssot_generated": 94,
+      "ssot_referenced": 5,
       "theorem_anchored": 4,
-      "unverified": 738,
-      "ssot_pct": 11.56,
-      "verified_pct": 12.04
+      "unverified": 834,
+      "ssot_pct": 10.57,
+      "verified_pct": 10.99
     },
     "functions": {
-      "total": 2732,
+      "total": 3126,
       "l1_generated_or_extracted": 49,
-      "l2_ssot_wired": 168,
-      "l3_theorem_anchored": 37,
-      "unverified": 2478,
-      "ssot_wired_pct": 7.94,
-      "verified_pct": 9.3,
-      "loc_total": 124664,
-      "ssot_wired_loc_pct": 18.24,
-      "verified_loc_pct": 18.92
+      "l2_ssot_wired": 182,
+      "l3_theorem_anchored": 68,
+      "unverified": 2827,
+      "ssot_wired_pct": 7.39,
+      "verified_pct": 9.56,
+      "loc_total": 140504,
+      "ssot_wired_loc_pct": 17.77,
+      "verified_loc_pct": 18.9
     },
     "decisions": {
-      "total": 10403,
-      "lean_guarded": 228,
-      "theorem_anchored": 97,
-      "unverified": 10078,
-      "lean_guarded_pct": 2.19,
-      "verified_pct": 3.12,
-      "unverified_magic_literals": 3195,
+      "total": 12038,
+      "lean_guarded": 235,
+      "theorem_anchored": 193,
+      "unverified": 11610,
+      "lean_guarded_pct": 1.95,
+      "verified_pct": 3.56,
+      "unverified_magic_literals": 3496,
       "branches": {
-        "total": 7690,
-        "lean_guarded": 178,
-        "theorem_anchored": 65,
-        "unverified": 7447,
-        "lean_guarded_pct": 2.31,
-        "verified_pct": 3.16
+        "total": 8942,
+        "lean_guarded": 184,
+        "theorem_anchored": 150,
+        "unverified": 8608,
+        "lean_guarded_pct": 2.06,
+        "verified_pct": 3.74
       },
       "loops": {
-        "total": 2713,
-        "lean_guarded": 50,
-        "theorem_anchored": 32,
-        "unverified": 2631,
-        "lean_guarded_pct": 1.84,
-        "verified_pct": 3.02
+        "total": 3096,
+        "lean_guarded": 51,
+        "theorem_anchored": 43,
+        "unverified": 3002,
+        "lean_guarded_pct": 1.65,
+        "verified_pct": 3.04
       }
     }
   },
   "critical_domain": {
     "constants": {
-      "total": 92,
-      "ssot_generated": 83,
+      "total": 93,
+      "ssot_generated": 84,
       "ssot_referenced": 2,
       "theorem_anchored": 0,
       "unverified": 7,
-      "ssot_pct": 92.39,
-      "verified_pct": 92.39
+      "ssot_pct": 92.47,
+      "verified_pct": 92.47
     },
     "functions": {
-      "total": 77,
+      "total": 79,
       "l1_generated_or_extracted": 5,
-      "l2_ssot_wired": 0,
+      "l2_ssot_wired": 2,
       "l3_theorem_anchored": 4,
       "unverified": 68,
-      "ssot_wired_pct": 6.49,
-      "verified_pct": 11.69,
-      "loc_total": 1517,
-      "ssot_wired_loc_pct": 2.7,
-      "verified_loc_pct": 12.72
+      "ssot_wired_pct": 8.86,
+      "verified_pct": 13.92,
+      "loc_total": 1573,
+      "ssot_wired_loc_pct": 6.17,
+      "verified_loc_pct": 15.83
     },
     "decisions": {
-      "total": 204,
-      "lean_guarded": 5,
+      "total": 213,
+      "lean_guarded": 7,
       "theorem_anchored": 25,
-      "unverified": 174,
-      "lean_guarded_pct": 2.45,
-      "verified_pct": 14.71,
-      "unverified_magic_literals": 20,
+      "unverified": 181,
+      "lean_guarded_pct": 3.29,
+      "verified_pct": 15.02,
+      "unverified_magic_literals": 22,
       "branches": {
-        "total": 150,
-        "lean_guarded": 5,
+        "total": 158,
+        "lean_guarded": 7,
         "theorem_anchored": 18,
-        "unverified": 127,
-        "lean_guarded_pct": 3.33,
-        "verified_pct": 15.33
+        "unverified": 133,
+        "lean_guarded_pct": 4.43,
+        "verified_pct": 15.82
       },
       "loops": {
-        "total": 54,
+        "total": 55,
         "lean_guarded": 0,
         "theorem_anchored": 7,
-        "unverified": 47,
+        "unverified": 48,
         "lean_guarded_pct": 0.0,
-        "verified_pct": 12.96
+        "verified_pct": 12.73
       }
     }
   },
   "by_language": {
     "cuda": {
       "constants": {
-        "total": 263,
+        "total": 267,
         "ssot_generated": 31,
         "ssot_referenced": 1,
         "theorem_anchored": 0,
-        "unverified": 231,
-        "ssot_pct": 12.17,
-        "verified_pct": 12.17
+        "unverified": 235,
+        "ssot_pct": 11.99,
+        "verified_pct": 11.99
       },
       "functions": {
-        "total": 504,
+        "total": 531,
         "l1_generated_or_extracted": 0,
         "l2_ssot_wired": 2,
-        "l3_theorem_anchored": 4,
-        "unverified": 498,
-        "ssot_wired_pct": 0.4,
-        "verified_pct": 1.19,
-        "loc_total": 17569,
-        "ssot_wired_loc_pct": 3.21,
-        "verified_loc_pct": 3.48
+        "l3_theorem_anchored": 5,
+        "unverified": 524,
+        "ssot_wired_pct": 0.38,
+        "verified_pct": 1.32,
+        "loc_total": 20057,
+        "ssot_wired_loc_pct": 2.81,
+        "verified_loc_pct": 3.33
       },
       "decisions": {
-        "total": 1754,
+        "total": 2047,
         "lean_guarded": 0,
-        "theorem_anchored": 9,
-        "unverified": 1745,
+        "theorem_anchored": 14,
+        "unverified": 2033,
         "lean_guarded_pct": 0.0,
-        "verified_pct": 0.51,
-        "unverified_magic_literals": 927,
+        "verified_pct": 0.68,
+        "unverified_magic_literals": 1077,
         "branches": {
-          "total": 996,
+          "total": 1158,
           "lean_guarded": 0,
-          "theorem_anchored": 7,
-          "unverified": 989,
+          "theorem_anchored": 10,
+          "unverified": 1148,
           "lean_guarded_pct": 0.0,
-          "verified_pct": 0.7
+          "verified_pct": 0.86
         },
         "loops": {
-          "total": 758,
+          "total": 889,
           "lean_guarded": 0,
-          "theorem_anchored": 2,
-          "unverified": 756,
+          "theorem_anchored": 4,
+          "unverified": 885,
           "lean_guarded_pct": 0.0,
-          "verified_pct": 0.26
+          "verified_pct": 0.45
         }
       }
     },
     "rust": {
       "constants": {
-        "total": 576,
-        "ssot_generated": 62,
-        "ssot_referenced": 3,
+        "total": 670,
+        "ssot_generated": 63,
+        "ssot_referenced": 4,
         "theorem_anchored": 4,
-        "unverified": 507,
-        "ssot_pct": 11.28,
-        "verified_pct": 11.98
+        "unverified": 599,
+        "ssot_pct": 10.0,
+        "verified_pct": 10.6
       },
       "functions": {
-        "total": 2228,
+        "total": 2595,
         "l1_generated_or_extracted": 49,
-        "l2_ssot_wired": 166,
-        "l3_theorem_anchored": 33,
-        "unverified": 1980,
-        "ssot_wired_pct": 9.65,
-        "verified_pct": 11.13,
-        "loc_total": 107095,
-        "ssot_wired_loc_pct": 20.71,
-        "verified_loc_pct": 21.46
+        "l2_ssot_wired": 180,
+        "l3_theorem_anchored": 63,
+        "unverified": 2303,
+        "ssot_wired_pct": 8.82,
+        "verified_pct": 11.25,
+        "loc_total": 120447,
+        "ssot_wired_loc_pct": 20.26,
+        "verified_loc_pct": 21.49
       },
       "decisions": {
-        "total": 8649,
-        "lean_guarded": 228,
-        "theorem_anchored": 88,
-        "unverified": 8333,
-        "lean_guarded_pct": 2.64,
-        "verified_pct": 3.65,
-        "unverified_magic_literals": 2268,
+        "total": 9991,
+        "lean_guarded": 235,
+        "theorem_anchored": 179,
+        "unverified": 9577,
+        "lean_guarded_pct": 2.35,
+        "verified_pct": 4.14,
+        "unverified_magic_literals": 2419,
         "branches": {
-          "total": 6694,
-          "lean_guarded": 178,
-          "theorem_anchored": 58,
-          "unverified": 6458,
-          "lean_guarded_pct": 2.66,
-          "verified_pct": 3.53
+          "total": 7784,
+          "lean_guarded": 184,
+          "theorem_anchored": 140,
+          "unverified": 7460,
+          "lean_guarded_pct": 2.36,
+          "verified_pct": 4.16
         },
         "loops": {
-          "total": 1955,
-          "lean_guarded": 50,
-          "theorem_anchored": 30,
-          "unverified": 1875,
-          "lean_guarded_pct": 2.56,
-          "verified_pct": 4.09
+          "total": 2207,
+          "lean_guarded": 51,
+          "theorem_anchored": 39,
+          "unverified": 2117,
+          "lean_guarded_pct": 2.31,
+          "verified_pct": 4.08
         }
       }
     }
@@ -207,18 +208,26 @@
     {
       "file": "crates/leansonic-core/src/qwen4_mtp.rs",
       "unv_consts": 3,
-      "unv_funcs": 34,
-      "unv_decisions": 481,
-      "unv_loops": 55,
-      "magic_literals": 72
+      "unv_funcs": 40,
+      "unv_decisions": 545,
+      "unv_loops": 64,
+      "magic_literals": 77
     },
     {
       "file": "crates/leansonic-cli/src/main.rs",
       "unv_consts": 0,
-      "unv_funcs": 29,
-      "unv_decisions": 354,
-      "unv_loops": 36,
-      "magic_literals": 72
+      "unv_funcs": 30,
+      "unv_decisions": 381,
+      "unv_loops": 37,
+      "magic_literals": 83
+    },
+    {
+      "file": "crates/leansonic-core/src/cuda_ffi.rs",
+      "unv_consts": 36,
+      "unv_funcs": 115,
+      "unv_decisions": 184,
+      "unv_loops": 40,
+      "magic_literals": 24
     },
     {
       "file": "crates/leansonic-core/src/qwen38_gpu/mod.rs",
@@ -237,6 +246,22 @@
       "magic_literals": 143
     },
     {
+      "file": "crates/leansonic-core/src/qwen_bpe.rs",
+      "unv_consts": 21,
+      "unv_funcs": 56,
+      "unv_decisions": 222,
+      "unv_loops": 63,
+      "magic_literals": 55
+    },
+    {
+      "file": "kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh",
+      "unv_consts": 10,
+      "unv_funcs": 21,
+      "unv_decisions": 277,
+      "unv_loops": 140,
+      "magic_literals": 148
+    },
+    {
       "file": "crates/leansonic-core/src/flist_quant.rs",
       "unv_consts": 9,
       "unv_funcs": 33,
@@ -248,43 +273,2674 @@
       "file": "crates/leansonic-core/src/qwen4_dflash2.rs",
       "unv_consts": 28,
       "unv_funcs": 70,
-      "unv_decisions": 175,
-      "unv_loops": 36,
+      "unv_decisions": 180,
+      "unv_loops": 38,
       "magic_literals": 29
     },
     {
-      "file": "crates/leansonic-core/src/qwen38_mtp.rs",
-      "unv_consts": 22,
-      "unv_funcs": 60,
-      "unv_decisions": 188,
-      "unv_loops": 33,
-      "magic_literals": 18
-    },
-    {
-      "file": "kernels/include/ink2/05_argmax_cert_and_grammar.cuh",
-      "unv_consts": 12,
-      "unv_funcs": 5,
-      "unv_decisions": 244,
-      "unv_loops": 124,
-      "magic_literals": 136
-    },
-    {
-      "file": "crates/leansonic-core/src/qwen4_gpu/mod.rs",
-      "unv_consts": 22,
-      "unv_funcs": 54,
-      "unv_decisions": 166,
-      "unv_loops": 20,
-      "magic_literals": 57
-    },
-    {
-      "file": "crates/leansonic-core/src/qwen4_gpu/multiseq.rs",
-      "unv_consts": 0,
-      "unv_funcs": 23,
-      "unv_decisions": 225,
-      "unv_loops": 26,
-      "magic_literals": 27
+      "file": "crates/leansonic-core/src/sticky_slot.rs",
+      "unv_consts": 15,
+      "unv_funcs": 96,
+      "unv_decisions": 179,
+      "unv_loops": 25,
+      "magic_literals": 12
     }
   ],
   "evaluated_scope": "critical_domain",
+  "scope_config": {
+    "exclude_globs": [
+      ".git/**",
+      ".lake/**",
+      "target/**",
+      "ci/**",
+      "tools/**",
+      "tests/**",
+      "benches/**",
+      "docs/**"
+    ],
+    "critical_globs": [
+      "crates/leansonic-core/src/generated_*.rs",
+      "crates/leansonic-core/src/vram_admission.rs",
+      "crates/leansonic-core/src/spec_*.rs",
+      "kernels/include/leansonic_verified.cuh"
+    ],
+    "generated_globs": [
+      "**/generated_*.rs",
+      "**/*_verified.cuh"
+    ]
+  },
+  "scope_manifest": [
+    {
+      "path": "crates/leansonic-cli/src/bench_matrix.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-cli/src/canary.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-cli/src/cmd_tools.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-cli/src/eval_kld.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-cli/src/eval_memt.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-cli/src/main.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-cli/src/multiseq.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-cli/src/serve_batch.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-cli/src/serve_qwen4.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_basalt_replay.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_chat_quality.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_fixed_decode.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_mxfp8_round.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_needle.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_pack_mxscale.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_pack_q8.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_refine_q8.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_scale_condition.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_scale_condition/cost.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/inkling_trim_context.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/examples/qwen38_prefill_abba.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/basin_kv.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/bitexact.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/bytecode.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/cascade_spec.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/cert_head_e2e_tests.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/certified_head.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/config.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/cpu_governor.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/cuda_ffi.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/elastic_slot_pool.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/engine.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/engram_ssd.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/flist_quant.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/flist_quant_gpu.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/generated_config_schema.rs",
+      "scanned": true,
+      "critical": true,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": "crates/leansonic-core/src/generated_*.rs",
+      "generated_rule": "**/generated_*.rs"
+    },
+    {
+      "path": "crates/leansonic-core/src/generated_feature_contracts.rs",
+      "scanned": true,
+      "critical": true,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": "crates/leansonic-core/src/generated_*.rs",
+      "generated_rule": "**/generated_*.rs"
+    },
+    {
+      "path": "crates/leansonic-core/src/generated_non_interference.rs",
+      "scanned": true,
+      "critical": true,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": "crates/leansonic-core/src/generated_*.rs",
+      "generated_rule": "**/generated_*.rs"
+    },
+    {
+      "path": "crates/leansonic-core/src/generated_sku_portability.rs",
+      "scanned": true,
+      "critical": true,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": "crates/leansonic-core/src/generated_*.rs",
+      "generated_rule": "**/generated_*.rs"
+    },
+    {
+      "path": "crates/leansonic-core/src/generated_spec.rs",
+      "scanned": true,
+      "critical": true,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": "crates/leansonic-core/src/generated_*.rs",
+      "generated_rule": "**/generated_*.rs"
+    },
+    {
+      "path": "crates/leansonic-core/src/grammar.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/host_ram.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_dflash2.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_flist.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_gpu/batch_step.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_gpu/batch_visit.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_gpu/decode.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_gpu/load.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_gpu/mod.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_gpu/multiseq.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_gpu/prefill.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_gpu/tests_gpu.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_gpu/tests_unit.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_memt.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling2_mtp.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_bf16_planes.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_bf16_planes/row_exponents.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_embedding.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_embedding/rank.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_mxfp8.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_mxfp8/mean_scales.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_mxfp8/mxscale.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_mxfp8/scale_context.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_mxfp8/scale_split.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_q8_scales.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/inkling_scales.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/json_string.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/kernels.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/lib.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/non_interference.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/nvme_prefix_cache.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/nvtx.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/offload.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/ple_quant.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_batch_parity.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_cpu_moe.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_dense_plane.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_engram.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_engram_tile.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_expert_parameter.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_expert_weight.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_gdn_wy.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_gdn_wy_exact.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_gpu/decode.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_gpu/direct_engram_tests.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_gpu/load.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_gpu/mod.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_gpu/moe_verify.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_gpu/prefill_impl.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_gpu/tests.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_hybrid_spilled.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_loop_adapter.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_mixed.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_mtp.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_norm.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_nvfp4_kv.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_pack.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_prefill.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_prefill_exact.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_qsa.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_qsa_exact.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen38_suffix_drafter.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_dflash2.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/bevy_scheduler.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/cert_head.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/cert_head_topk_816_tests.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/cert_rounding.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/decode.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/dense_quant.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/engram_ssd_800_tests.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/gdn_qsa.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/mod.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/multiseq.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/multiseq_verify.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/prefill.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/ragged_prefill.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/spilled.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/tests.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/weaver_tree.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/weights.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_loop.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_mtp.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen_bpe.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/safetensors.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/serving/http_server.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/serving/mod.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/serving/pipeline.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/serving/prefill_yield.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/serving/salt_admission.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/serving/tests.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/sha256.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/sku_portability.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/spec_curvek.rs",
+      "scanned": true,
+      "critical": true,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": "crates/leansonic-core/src/spec_*.rs",
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/spec_sampling.rs",
+      "scanned": true,
+      "critical": true,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": "crates/leansonic-core/src/spec_*.rs",
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/state_pool.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/sticky_slot.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/tiktoken.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/tiktoken/pieces.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/vram_admission.rs",
+      "scanned": true,
+      "critical": true,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": "crates/leansonic-core/src/vram_admission.rs",
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/weights.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/config_docs_coverage.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/feature_zero_ulp_contract.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/hygiene_gate.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/ja_adherence_gate.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/non_interference_gate.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/ptx_arch_guards.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/ptx_lean_gate.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/qwen38_z24_roundtrip.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/qwen4_looped_eval_gate.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/sku_portability_contract.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/streaming_bpe_fp4_equiv_832.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/structured_bpe_cache_825.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/tests/vram_admission_wiring.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-tuner/src/lib.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-codebooks/replay.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-committed-logits/audit.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-committed-logits/fixed-api.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-committed-logits/stop/stop.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-device-codebooks/lookup/check.cu",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-device-codebooks/parity.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-device-codebooks/replay.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-dspark-package/entropy/decode.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-dspark-package/entropy/spec7/bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-dspark-package/markov/decode.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-dspark-package/markov/row-exponents/decode.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-dspark-package/markov/row-exponents/probe.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-dspark-package/markov/row-exponents/spec7/bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-dspark-package/markov/spec7/bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-g1-parity/trace.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-gate-stage-cache/check_pack.cu",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-gate-stage-cache/parity.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-gate-stage-cache/replay.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-lossless-rank/column-groups/unpack.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-lossless-rank/decode.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-lossless-rank/pack.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-lossless-rank/speculative/generate.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-mixed-ternary-down/5060Ti/matched-revisions/g1/operator/attention.cu",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-mixed-ternary-down/5070Ti/native-iq1/trace.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-mixed-ternary-down/smoke.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-mxscale-codes/device-load/bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-mxscale-codes/device-load/hook.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-mxscale-codes/time.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/free/bypass/lean.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/free/depth/lean.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/free/lean.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/quartiles/cost-fit/verify_plane.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/quartiles/embedding/conditional/paired/full.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/quartiles/embedding/conditional/serial/full.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/quartiles/embedding/prefix/embed_prefix_trial.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/quartiles/embedding/prefix/full.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/quartiles/embedding/rans/full.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/quartiles/embedding/rans/probe.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-scale-split/four-banks/startup/bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-trim-context/parity.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-nvfp4-trim-context/prefix-lookup/decode.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-paired-embedding/bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-paired-embedding/smoke.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-sglang/4096/lean.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-sglang/profile.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-sglang/replay.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-single-gate/routes.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-single-gate/row-lanes/check_decode.cu",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-single-gate/row-lanes/profile.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-staged-scales/integrated/bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-down/direct-prefill/bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-down/down.cu",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-down/engine/bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-down/extract.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-down/gemv.cu",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-down/integrated/smoke.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-down/regression/seqs.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-down/regression/tiles.cu",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-gate-up/direct-prefill-check/smoke.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-gate-up/direct-prefill-check/tiles/tiles.cu",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-gate-up/four-bank-loader/smoke.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-gate-up/kernel/up.cu",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-gate-up/merged-main/smoke.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-ternary-gate-up/pair-select/smoke.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/inkling-text-load/load_bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/qwen38-dense-q8/mtp-requests.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/qwen38-dense-q8/profile.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/qwen38-engine-comparison/q38_stream.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/qwen38-gdn-parity/forced_replay.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/qwen38-gdn-parity/hc-width/forced-ops.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/qwen38-gdn-parity/requests.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/qwen38-pack/codec.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/qwen38-pack/row_bench.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "docs/benchmarks/qwen38-pack/teacher.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "docs/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/attn_blocklist_tc.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/flist_quant_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/certified_head_sm120.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/ink2/01_helpers_and_decode.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/ink2/02_batch_and_verify.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/ink2/03_moe_and_multiseq.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/ink2/04_prefill_tc_and_conv.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/ink2/05_argmax_cert_and_grammar.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/leansonic_verified.cuh",
+      "scanned": true,
+      "critical": true,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": "kernels/include/leansonic_verified.cuh",
+      "generated_rule": "**/*_verified.cuh"
+    },
+    {
+      "path": "kernels/include/qwen4/01_helpers_and_decode.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/qwen4/03_prefill_moe_and_multiseq.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/qwen4/05_spec_verify_and_mask.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/qwen4/06_dense_hc_quant.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/qwen4/07_loop_adapter.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/include/sm120_ptx.cuh",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/inkling2_dflash2_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/inkling2_flist_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/inkling2_memt_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/inkling2_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/loop_residual_blend.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/moe_dual_regime.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/qwen38_engram_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/qwen38_gdn_wy_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/qwen38_loop_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/qwen38_mtp_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/qwen38_prefill_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/qwen38_qsa_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/qwen38_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/qwen4_dflash2_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "kernels/qwen4_sm120.cu",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "tools/inkling_storage_probe/group_tables/materialize.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "tools/**",
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "tools/inkling_storage_probe/nvfp4_budget/encode.rs",
+      "scanned": false,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": "tools/**",
+      "critical_rule": null,
+      "generated_rule": null
+    }
+  ],
+  "scope_drift": null,
   "violations": []
 }
