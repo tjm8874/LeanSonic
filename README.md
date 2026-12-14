@@ -8,7 +8,7 @@ LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine f
 
 ## Latest Blackwell Benchmarks (`v2.25.0`, `sm_120a`)
 
-Verified with `compute-sanitizer --padding 65536` (`0 errors`), `3,390` Lean 4 theorems (`0 sorry`, `0` custom axioms), **`0-ULP` greedy/Top-K parity** (`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`), and same-hardware head-to-head receipts against `Basalt v0.7.3 (fc721dec25)` on BOTH `RTX PRO 5000 72 GB` and physical `RTX 5070 Ti 16 GB` ([`v2.25.0` Showdown](./docs/benchmarks/rival_basalt_073_qwen4_20261213.md), `2026-12-13`).
+Verified with `compute-sanitizer --padding 65536` (`0 errors`), `3,394` Lean 4 theorems (`0 sorry`, `0` custom axioms), **`0-ULP` greedy/Top-K parity** (`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`), and same-hardware head-to-head receipts against `Basalt v0.7.3 (fc721dec25)` on BOTH `RTX PRO 5000 72 GB` and physical `RTX 5070 Ti 16 GB` ([`v2.25.0` Showdown](./docs/benchmarks/rival_basalt_073_qwen4_20261213.md), `2026-12-13`).
 *Glossary:* **NVFP4** = 4-bit Blackwell FP4 weights/KV · **DFlash2** = 5-layer block-diffusion speculative drafter · **MTP** = native 1-layer multi-token prediction head · **Engram SSD** = `O_DIRECT` NVMe offload for N-gram embeddings · **0-ULP** = bit-exact output match vs solo decode.
 
 ### 1. Workstation Tier (`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell)
@@ -22,7 +22,7 @@ Verified with `compute-sanitizer --padding 65536` (`0 errors`), `3,390` Lean 4 t
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432 tok/s` (`MTP`) | — | `256K+` (`NVFP4` KV) |
 
 - **Fair head-to-head notes (`2026-12-13`, `Qwen4-35B-A3B NVFP4` vs `Basalt v0.7.3 fc721dec25`)**:
-  - **Where LeanSonic leads (`RTX PRO 5000 72 GB`)**: **Cold Prefill (`100% 0-ULP`)** (`16K NVFP4` **`27,565`** default `0-ULP` [`+3.6%`] / **`29,889`** [`30,102` cold, **`+12.4%`**]; `64K NVFP4` **`26,183`** default `0-ULP` [`+3.1%` reversal] / **`28,124`** [`28,344` cold, **`+10.8%`**]; `16K INT8` **`29,089`** [`+7.1%`]; `64K INT8` **`27,683`** [`+12.0%`]), **`C=1` Solo (`#765`)** (`297.7 / 297.0 / 298.8` `INT8` & `297.6 / 297.0 / 298.1` `NVFP4`, **`+13.2%–15.4%`**), **`C=1` `DFlash2` (`#767`)** `struct` (**`1,067.8`** `NVFP4` `+6.4%` / **`1,038.4`** `INT8` `+4.0%` reversal) & `prose NVFP4` (**`372.7`** `+2.8%` reversal), **`C=16/32` Batched `DFlash2` vs `Basalt pc=0`** (`C=16` **`4,617`** `INT8` / **`4,644`** `NVFP4` [`+56.2%–69.4%`]; `C=32` **`5,764`** `INT8` / **`5,834`** `NVFP4` [**`+61.2%–73.2%`**], `100% 0-ULP`), **`0-ULP` Certified Top-K (`#816`, LM Head `2.20×`, Solo `+12.7%`)**, **Cached-Prefix Ragged Fold (`#801`, TTFT `-78%`)**, Long-Context Recall (`#704`), and **`3,390` Lean 4 theorems (`47` modules)**.
+  - **Where LeanSonic leads (`RTX PRO 5000 72 GB`)**: **Cold Prefill (`100% 0-ULP`)** (`16K NVFP4` **`27,565`** default `0-ULP` [`+3.6%`] / **`29,889`** [`30,102` cold, **`+12.4%`**]; `64K NVFP4` **`26,183`** default `0-ULP` [`+3.1%` reversal] / **`28,124`** [`28,344` cold, **`+10.8%`**]; `16K INT8` **`29,089`** [`+7.1%`]; `64K INT8` **`27,683`** [`+12.0%`]), **`C=1` Solo (`#765`)** (`297.7 / 297.0 / 298.8` `INT8` & `297.6 / 297.0 / 298.1` `NVFP4`, **`+13.2%–15.4%`**), **`C=1` `DFlash2` (`#767`)** `struct` (**`1,067.8`** `NVFP4` `+6.4%` / **`1,038.4`** `INT8` `+4.0%` reversal) & `prose NVFP4` (**`372.7`** `+2.8%` reversal), **`C=16/32` Batched `DFlash2` vs `Basalt pc=0`** (`C=16` **`4,617`** `INT8` / **`4,644`** `NVFP4` [`+56.2%–69.4%`]; `C=32` **`5,764`** `INT8` / **`5,834`** `NVFP4` [**`+61.2%–73.2%`**], `100% 0-ULP`), **`0-ULP` Certified Top-K (`#816`, LM Head `2.20×`, Solo `+12.7%`)**, **Cached-Prefix Ragged Fold (`#801`, TTFT `-78%`)**, Long-Context Recall (`#704`), and **`3,394` Lean 4 theorems (`47` modules)**.
   - **Where `Basalt v0.7.3` leads**: Short-prompt `C=1` `DFlash2` `conv` (`473.7–490.2` vs `357.8–417.4`) & `prose INT8` (`372.9` vs `358.8`), `pc=6` prefix-cached Batched `DFlash2` (`C=16` `5,455–5,618`, `C=32` `6,308–6,511`), and 16 GB `16K` Prefill (`20,149` eng / `17,088` wall) & 16 GB `DFlash2` (`750` `struct`).
 - **Reproduce & Full Receipts**: **[1-Command Repro (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**Head-to-Head vs `Basalt v0.7.3` (`PRO 5000` + `5070 Ti 16 GB`)**](./docs/benchmarks/rival_basalt_073_qwen4_20261213.md) ([Chart](./docs/benchmarks/rival_basalt_073_qwen4_20261213.svg)) · [**16 GB `#768` Overhaul**](./docs/benchmarks/rtx5070ti_16gb_comprehensive_768_20261213.md) · [**`0-ULP` Top-K `#816`**](./docs/benchmarks/cert_head_topk_816_20261213.md) · [**Ragged Fold `#801`**](./docs/benchmarks/cached_prefix_ragged_fold_801_20261213.md).
 
@@ -49,7 +49,7 @@ Two verified modes on physical `RTX 5070 Ti 16 GB` (`100% 0-ULP`, `0 OOM`, `memc
 
 ## Why `LeanSonic`?
 
-1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`3,390` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
+1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`3,394` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
 2. **Zero-Human-Review Autonomous Optimization**: Locking human intent into an **Immutable Trust Core** (`Gate 0`: `Axioms.lean`, `ci/`, `.github/`, `CODEOWNERS`) allows AI agents to run an unattended **`Issue → PR → 5 Machine Gates → Merge → Release`** loop without reward hacking or cross-model regressions (`ChangeImpactAndNonInterference.lean`).
 3. **Zero Third-Party Rust Dependencies**: Pure Rust `std` workspace (`leansonic-core`, `leansonic-tuner`, `leansonic-cli`) with native CUDA Driver/NVRTC loading and opt-in zero-overhead NVTX v3 instrumentation (`--features nvtx`).
 
@@ -143,7 +143,7 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Layer 1: Lean 4 Formal Specification & Verified Codegen (`spec/`)            │
-│  • 3,390 theorems across 47 modules (`0 sorry`, `0` custom axioms)           │
+│  • 3,394 theorems across 47 modules (`0 sorry`, `0` custom axioms)           │
 │  • SM120 carveout, BasinKV, StateTier, O_DIRECT alignment, & 0-ULP proofs    │
 │  • `lake exe leansonic-gen ..` -> `generated_*.rs`, `.cuh`, & SSOT Markdown  │
 └──────────────────────────────────────┬───────────────────────────────────────┘

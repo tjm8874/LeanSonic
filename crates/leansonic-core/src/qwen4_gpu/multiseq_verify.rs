@@ -1215,7 +1215,16 @@ impl Qwen4GpuEngine {
                                     (&mut ki8 as *mut i32).cast(),
                                     (&mut sel_ptr as *mut CUdeviceptr).cast(),
                                 ];
-                                if !any_sparse && m_u >= 2 && m_u.is_multiple_of(2) {
+                                if any_sparse && self.use_qsa_nvfp4_tc_decode() {
+                                    self.launch_pdl_3d(
+                                        self.fns.ms_qsa_attn_decode_m_nvfp4_tc,
+                                        2,
+                                        32,
+                                        sub as u32,
+                                        128,
+                                        &mut a2,
+                                    )?;
+                                } else if !any_sparse && m_u >= 2 && m_u.is_multiple_of(2) {
                                     self.launch_pdl_3d(
                                         self.fns.ms_qsa_attn_verify_dense_2q,
                                         2,
@@ -1257,7 +1266,7 @@ impl Qwen4GpuEngine {
                                     (&mut r_flags as *mut i32).cast(),
                                 ];
                                 self.launch_pdl(
-                                    self.fns.qsa_attn_reduce,
+                                    self.qsa_reduce_s32_fn(fuse_qsa_i8),
                                     16,
                                     sub as u32,
                                     256,

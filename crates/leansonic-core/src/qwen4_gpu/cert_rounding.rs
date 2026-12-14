@@ -298,6 +298,42 @@ impl Qwen4GpuEngine {
         (if self.qsa_int_base2_max { 1 } else { 0 }) | ((n_splits & 0xFF) << 8)
     }
 
+    /// `#870`: Direct-Decode Tensor-Core NVFP4 QSA (`q4_qsa_attn_decode_nvfp4_tc`),
+    /// gated by `self.kv_mode == 2` and `LEANSONIC_Q4_NVFP4_TC_DECODE` (default enabled).
+    #[inline]
+    pub(crate) fn use_qsa_nvfp4_tc_decode(&self) -> bool {
+        if self.kv_mode != 2 {
+            return false;
+        }
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("LEANSONIC_Q4_NVFP4_TC_DECODE")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    /// `#870`: Template-specialized 32-split QSA reduce (`q4_qsa_attn_reduce_s32_{f32,i8}`),
+    /// gated by `LEANSONIC_Q4_REDUCE_SPEC` (default enabled).
+    #[inline]
+    pub(crate) fn qsa_reduce_s32_fn(&self, fuse_i8: bool) -> crate::cuda_ffi::CUfunction {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let spec = *ENABLED.get_or_init(|| {
+            std::env::var("LEANSONIC_Q4_REDUCE_SPEC")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        });
+        if spec {
+            if fuse_i8 {
+                self.fns.qsa_attn_reduce_s32_i8
+            } else {
+                self.fns.qsa_attn_reduce_s32_f32
+            }
+        } else {
+            self.fns.qsa_attn_reduce
+        }
+    }
+
     /// Resets the GPU `[recomputed, undecided_ties, total]` counters for `--certified-rounding`.
     pub fn reset_cert_rounding_stats(&self) -> Result<(), String> {
         self.ctx.sync_compute()?;
@@ -1469,5 +1505,74 @@ mod tests {
             "Track2 --certified-rounding top-1 must match"
         );
         assert!(t2_kld < 1e-3, "Track2 KLD too large: {t2_kld}");
+    }
+}
+
+/// Exact OCP FP8 E4M3fn (`1` sign, `4` exp bias=7, `3` mantissa, `0x7F`/`0xFF` NaN -> `0.0`) decode.
+#[inline]
+pub(crate) fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = (b >> 7) as u32;
+    let exp = ((b >> 3) & 0xF) as i32;
+    let mant = (b & 0x7) as u32;
+    if exp == 15 && mant == 7 {
+        return 0.0;
+    }
+    let val = if exp == 0 {
+        (mant as f32) * (1.0f32 / 512.0f32)
+    } else {
+        let f32_exp = ((exp - 7 + 127) as u32) << 23;
+        let f32_mant = mant << 20;
+        f32::from_bits(f32_exp | f32_mant)
+    };
+    if sign != 0 {
+        -val
+    } else {
+        val
+    }
+}
+
+pub(crate) fn check_gemv_bq_prequant_invariant(
+    b: i32,
+    fmt: i32,
+    xq_pre: CUdeviceptr,
+    xsc_pre: CUdeviceptr,
+) -> Result<(), String> {
+    if b > 1 && fmt != 3 && (xq_pre == 0 || xsc_pre == 0) {
+        return Err(format!(
+            "gemv_bq_launch invariant violated: b={b} > 1 with fmt={fmt} requires pre-quantized xq_pre/xsc_pre"
+        ));
+    }
+    Ok(())
+}
+
+/// Issue #725 (Drift-Audit, proved in `Qwen4Dflash2Qsa.lean::q4_compact_16gb_guard_safety_725`):
+/// `compact_16gb` shrinks `hc` (`16 KiB/tok`), `x_bf16` (`4 KiB/tok`), and `moe_down_out`
+/// (`23 KiB/tok`). It is ONLY safe when ALL 5 runtime invariants hold simultaneously; any
+/// documented opt-out (`LEANSONIC_Q4_PF_WY_FP8=0`, `LEANSONIC_EXACT_CROSS_SKU_PARITY=1`,
+/// `LEANSONIC_Q4_PF_HC_BF16=0`, or `loop_active`) fails closed to standard `32 / 64 KiB/tok` layout.
+#[inline]
+pub(crate) fn compact_16gb_allowed(
+    is_flist: bool,
+    all_hc_block_quant: bool,
+    use_wy_fp8_prefill: bool,
+    hc_bf16_env_allowed: bool,
+    loop_active: bool,
+) -> bool {
+    is_flist && all_hc_block_quant && use_wy_fp8_prefill && hc_bf16_env_allowed && !loop_active
+}
+
+#[cfg(test)]
+mod compact_16gb_guard_tests {
+    use super::compact_16gb_allowed;
+
+    #[test]
+    fn compact_16gb_fails_closed_on_every_documented_optout_725() {
+        assert!(compact_16gb_allowed(true, true, true, true, false));
+        // Any opt-out or loop_active MUST disable compact_16gb to prevent GPU buffer overflow!
+        assert!(!compact_16gb_allowed(false, true, true, true, false));
+        assert!(!compact_16gb_allowed(true, false, true, true, false));
+        assert!(!compact_16gb_allowed(true, true, false, true, false)); // LEANSONIC_Q4_PF_WY_FP8=0 / EXACT_CROSS_SKU_PARITY=1
+        assert!(!compact_16gb_allowed(true, true, true, false, false)); // LEANSONIC_Q4_PF_HC_BF16=0
+        assert!(!compact_16gb_allowed(true, true, true, true, true)); // loop_active()
     }
 }

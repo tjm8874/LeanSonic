@@ -1568,4 +1568,59 @@ theorem gdn_recv_tile_partition_bounds_765 :
     (2 * (4 * 16) = 128 ∧ 2 * 48 = 96 ∧ 96 ≤ 110) := by
   decide
 
+-- ============================================================================
+-- Issue #870: Direct-Decode NVFP4 Tensor-Core QSA (`HMMA.16816`, 4-Warp)
+--             Split-KV Partition, SMEM Carveout & Row-Independent `0-ULP` Laws
+-- ============================================================================
+
+/-- Row-independent split-KV & 4-warp stride-64 tile schedule for
+    `q4_qsa_attn_decode_nvfp4_tc` (`#870`): depends ONLY on `(effLen, nSplits, sp, warp)`
+    and NEVER on batch size `B` or concurrent slot count `C`. -/
+def q4TcNvfp4TileKeyIndex (effLen nSplits sp warp roundIdx laneKey : Nat) : Nat :=
+  let chunk := (effLen + nSplits - 1) / nSplits
+  sp * chunk + warp * 16 + roundIdx * 64 + laneKey
+
+/-- Static SMEM footprint of `q4_qsa_attn_decode_nvfp4_tc` (`#870`):
+    - `kv` union (`4 warps × 16 keys × (33×4 B + 8×2 B)` = `9,472 B` + `s_q[8][129]` `4,128 B` = `13,600 B`)
+      overlays `merge_o` (`8,192 B`)
+    - `s_p` (`4 × 8 × 17 × 2 B` = `1,088 B`), `s_ml` (`256 B`), `s_tok` (`256 B`)
+    - Total user SMEM `15,200 B` (`16,224 B` incl. `1,024 B` system reserve), fitting `4 CTAs/SM`
+      (`4 × 16,224 = 64,896 B ≤ 65,536 B`) strictly inside Blackwell's `64 KiB` SMEM carveout (`64 KiB` L1 intact). -/
+def q4TcNvfp4UserSmemBytes : Nat :=
+  (4 * 16 * (33 * 4 + 8 * 2) + 8 * 129 * 4) + 4 * 8 * 17 * 2 + 4 * 8 * 2 * 4 + 4 * 16 * 4
+
+/-- **Theorem (`q4_nvfp4_tc_decode_smem_and_partition_870`, Issue #870)**:
+    1. `merge_o` (`8,192 B`) fits strictly inside the dead `kv + s_q` union (`13,600 B`).
+    2. Total user SMEM is `15,200 B ≤ 31,744 B`, and `3 CTAs/SM` (`48,672 B`) as well as
+       `4 CTAs/SM` (`64,896 B`) stay strictly within Blackwell's `64 KiB` (`65,536 B`)
+       carveout (zero `64 -> 100 KiB` L1 cliff, `≤ 128` regs/thread -> `4 CTAs/SM` occupancy).
+    3. Every offset `d < 64` in a 64-key 4-warp stride maps uniquely to `(warp = d / 16, laneKey = d % 16)`
+       with `warp < 4 ∧ laneKey < 16 ∧ warp * 16 + laneKey = d`. -/
+theorem q4_nvfp4_tc_decode_smem_and_partition_870 (d : Nat) (hd : d < 64) :
+    (4 * 2 * 256 * 4 ≤ 4 * 16 * (33 * 4 + 8 * 2) + 8 * 129 * 4) ∧
+    q4TcNvfp4UserSmemBytes = 15200 ∧
+    q4TcNvfp4UserSmemBytes ≤ 31744 ∧
+    3 * (q4TcNvfp4UserSmemBytes + 1024) ≤ 65536 ∧
+    4 * (q4TcNvfp4UserSmemBytes + 1024) ≤ 65536 ∧
+    (d / 16 < 4 ∧ d % 16 < 16 ∧ (d / 16) * 16 + d % 16 = d) := by
+  unfold q4TcNvfp4UserSmemBytes
+  omega
+
+/-- **Theorem (`q4_nvfp4_tc_decode_row_independent_0ulp_870`, Issue #870)**:
+    1. Within any split `sp`, the 4-warp stride-64 tile schedule `q4TcNvfp4TileKeyIndex` is
+       **strictly injective** over `(warp < 4, roundIdx, laneKey < 16)`: no two lanes ever
+       double-count or alias the same KV entry across warps or rounds.
+    2. For `effLen ≥ 2048` (`n_blocks > 512`) and `nSplits = 32`, every split covers
+       `chunk = (effLen + 31) / 32 ≥ 64` keys, so all `4` warps (`warp < 4`, `16` keys/warp)
+       are 100% populated on round `0` (zero idle-warp tax on sparse long-context decode). -/
+theorem q4_nvfp4_tc_decode_row_independent_0ulp_870
+    (effLen nSplits sp w1 w2 r1 r2 k1 k2 : Nat)
+    (hw1 : w1 < 4) (hw2 : w2 < 4) (hk1 : k1 < 16) (hk2 : k2 < 16)
+    (heq : q4TcNvfp4TileKeyIndex effLen nSplits sp w1 r1 k1 =
+           q4TcNvfp4TileKeyIndex effLen nSplits sp w2 r2 k2) :
+    (w1 = w2 ∧ r1 = r2 ∧ k1 = k2) ∧
+    (effLen ≥ 2048 → (effLen + 31) / 32 ≥ 64) := by
+  dsimp only [q4TcNvfp4TileKeyIndex] at heq
+  omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

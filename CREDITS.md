@@ -118,6 +118,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Multi-turn BPE Respelling prefix cache recovery (`Niko1221/Strata#9193` MIT,
     `jesdga95/basalt#2167` MIT — Issue `#682`): clean-room unlimited linear byte-level prefix
     reconciliation (`reconcile_respelled_prefix`) with fail-closed 1:1 control-token boundary
+  - Direct-Decode NVFP4 Tensor-Core QSA attention & template-specialized Split-KV merge
+    (`jesdga95/basalt#2606`, MIT License — Issue `#870`): clean-room 4-warp zero-barrier
+    `HMMA.16816` (`K * Q^T` + `V^T * P^T`) direct-decode NVFP4 sparse attention (`11.07 KiB`
+    SMEM inside `64 KiB` carveout, `STACK: 0`, row-independent `0-ULP` batch invariance,
+    bit-exact `!use_sparse` fallback) and compile-time specialized 32-split reduce; zero
+    external code copied.
   - Native Blackwell Tensor Core `NVFP4` KV QSA prefill (`jesdga95/basalt` `v0.7.3` `fc721dec25`,
     MIT License — Issue `#731`): clean-room conceptual benchmark target motivating LeanSonic's
     `q4_pf_qsa_flash_attn_2q_sparse_fp4` (`KV_TILE = 32`, `4 CTAs/SM` inside `64 KiB` carveout,

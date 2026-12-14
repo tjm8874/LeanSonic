@@ -139,8 +139,11 @@ struct Q4Kernels {
     gdn_decode_step_sm121: CUfunction,
     qsa_norm_rope_kv_write: CUfunction,
     qsa_attn_decode: CUfunction,
+    qsa_attn_decode_nvfp4_tc: CUfunction,
     qsa_attn_verify_dense_2q: CUfunction,
     qsa_attn_reduce: CUfunction,
+    qsa_attn_reduce_s32_f32: CUfunction,
+    qsa_attn_reduce_s32_i8: CUfunction,
     lm_head_certified_bf16: CUfunction,
     lm_head_certified_q8: CUfunction,
     moe_router_top8: CUfunction,
@@ -282,6 +285,7 @@ struct Q4Kernels {
     ms_qsa_idx_prep_decode: CUfunction,
     ms_qsa_score_blocks_decode: CUfunction,
     ms_qsa_attn_decode: CUfunction,
+    ms_qsa_attn_decode_nvfp4_tc: CUfunction,
     // Phase 11 (v2.11.0 / Issue #522) Native Looped-Qwen4-35B-A3B (`T = 2, 3`) Kernels
     loop_fold_branch: CUfunction,
     loop_rmsnorm_entry: CUfunction,
@@ -326,6 +330,7 @@ struct Q4Kernels {
     ms_gdn_ssm_commit_all_persist: CUfunction,
     ms_qsa_norm_rope_kv_write_m: CUfunction,
     ms_qsa_attn_decode_m: CUfunction,
+    ms_qsa_attn_decode_m_nvfp4_tc: CUfunction,
     ms_qsa_attn_verify_dense_2q: CUfunction,
     ms_qsa_idx_prep_m: CUfunction,
     ms_qsa_idx_ring_commit_all: CUfunction,
@@ -377,8 +382,11 @@ impl Q4Kernels {
             gdn_decode_step_sm121: load("q4_gdn_decode_step_sm121")?,
             qsa_norm_rope_kv_write: load("q4_qsa_norm_rope_kv_write")?,
             qsa_attn_decode: load("q4_qsa_attn_decode")?,
+            qsa_attn_decode_nvfp4_tc: load("q4_qsa_attn_decode_nvfp4_tc")?,
             qsa_attn_verify_dense_2q: load("q4_qsa_attn_verify_dense_2q")?,
             qsa_attn_reduce: load("q4_qsa_attn_reduce")?,
+            qsa_attn_reduce_s32_f32: load("q4_qsa_attn_reduce_s32_f32")?,
+            qsa_attn_reduce_s32_i8: load("q4_qsa_attn_reduce_s32_i8")?,
             lm_head_certified_bf16: load("q4_lm_head_certified_bf16")?,
             lm_head_certified_q8: load("q4_lm_head_certified_q8")?,
             moe_router_top8: load("q4_moe_router_top8")?,
@@ -535,6 +543,7 @@ impl Q4Kernels {
             ms_qsa_idx_prep_decode: load("q4_ms_qsa_idx_prep_decode")?,
             ms_qsa_score_blocks_decode: load("q4_ms_qsa_score_blocks_decode")?,
             ms_qsa_attn_decode: load("q4_ms_qsa_attn_decode")?,
+            ms_qsa_attn_decode_nvfp4_tc: load("q4_ms_qsa_attn_decode_nvfp4_tc")?,
             loop_fold_branch: load("q4_loop_fold_branch_f32")?,
             loop_rmsnorm_entry: load("q4_loop_grouped_rmsnorm_entry_f32")?,
             loop_rmsnorm: load("q4_loop_grouped_rmsnorm_f32")?,
@@ -660,6 +669,7 @@ impl Q4Kernels {
             ms_gdn_ssm_commit_all_persist: load("q4_ms_gdn_ssm_commit_all_persist")?,
             ms_qsa_norm_rope_kv_write_m: load("q4_ms_qsa_norm_rope_kv_write_m")?,
             ms_qsa_attn_decode_m: load("q4_ms_qsa_attn_decode_m")?,
+            ms_qsa_attn_decode_m_nvfp4_tc: load("q4_ms_qsa_attn_decode_m_nvfp4_tc")?,
             ms_qsa_attn_verify_dense_2q: load("q4_ms_qsa_attn_verify_dense_2q")?,
             ms_qsa_idx_prep_m: load("q4_ms_qsa_idx_prep_m")?,
             ms_qsa_idx_ring_commit_all: load("q4_ms_qsa_idx_ring_commit_all")?,
@@ -3758,71 +3768,6 @@ impl Qwen4GpuEngine {
     }
 }
 
-/// Exact OCP FP8 E4M3fn (`1` sign, `4` exp bias=7, `3` mantissa, `0x7F`/`0xFF` NaN -> `0.0`) decode.
-#[inline]
-pub(super) fn fp8_e4m3_to_f32(b: u8) -> f32 {
-    let sign = (b >> 7) as u32;
-    let exp = ((b >> 3) & 0xF) as i32;
-    let mant = (b & 0x7) as u32;
-    if exp == 15 && mant == 7 {
-        return 0.0;
-    }
-    let val = if exp == 0 {
-        (mant as f32) * (1.0f32 / 512.0f32)
-    } else {
-        let f32_exp = ((exp - 7 + 127) as u32) << 23;
-        let f32_mant = mant << 20;
-        f32::from_bits(f32_exp | f32_mant)
-    };
-    if sign != 0 {
-        -val
-    } else {
-        val
-    }
-}
-
-pub(crate) fn check_gemv_bq_prequant_invariant(
-    b: i32,
-    fmt: i32,
-    xq_pre: CUdeviceptr,
-    xsc_pre: CUdeviceptr,
-) -> Result<(), String> {
-    if b > 1 && fmt != 3 && (xq_pre == 0 || xsc_pre == 0) {
-        return Err(format!(
-            "gemv_bq_launch invariant violated: b={b} > 1 with fmt={fmt} requires pre-quantized xq_pre/xsc_pre"
-        ));
-    }
-    Ok(())
-}
-
-/// Issue #725 (Drift-Audit, proved in `Qwen4Dflash2Qsa.lean::q4_compact_16gb_guard_safety_725`):
-/// `compact_16gb` shrinks `hc` (`16 KiB/tok`), `x_bf16` (`4 KiB/tok`), and `moe_down_out`
-/// (`23 KiB/tok`). It is ONLY safe when ALL 5 runtime invariants hold simultaneously; any
-/// documented opt-out (`LEANSONIC_Q4_PF_WY_FP8=0`, `LEANSONIC_EXACT_CROSS_SKU_PARITY=1`,
-/// `LEANSONIC_Q4_PF_HC_BF16=0`, or `loop_active`) fails closed to standard `32 / 64 KiB/tok` layout.
-#[inline]
-pub(crate) fn compact_16gb_allowed(
-    is_flist: bool,
-    all_hc_block_quant: bool,
-    use_wy_fp8_prefill: bool,
-    hc_bf16_env_allowed: bool,
-    loop_active: bool,
-) -> bool {
-    is_flist && all_hc_block_quant && use_wy_fp8_prefill && hc_bf16_env_allowed && !loop_active
-}
-
-#[cfg(test)]
-mod compact_16gb_guard_tests {
-    use super::compact_16gb_allowed;
-
-    #[test]
-    fn compact_16gb_fails_closed_on_every_documented_optout_725() {
-        assert!(compact_16gb_allowed(true, true, true, true, false));
-        // Any opt-out or loop_active MUST disable compact_16gb to prevent GPU buffer overflow!
-        assert!(!compact_16gb_allowed(false, true, true, true, false));
-        assert!(!compact_16gb_allowed(true, false, true, true, false));
-        assert!(!compact_16gb_allowed(true, true, false, true, false)); // LEANSONIC_Q4_PF_WY_FP8=0 / EXACT_CROSS_SKU_PARITY=1
-        assert!(!compact_16gb_allowed(true, true, true, false, false)); // LEANSONIC_Q4_PF_HC_BF16=0
-        assert!(!compact_16gb_allowed(true, true, true, true, true)); // loop_active()
-    }
-}
+pub(crate) use cert_rounding::{
+    check_gemv_bq_prequant_invariant, compact_16gb_allowed, fp8_e4m3_to_f32,
+};
