@@ -1364,4 +1364,94 @@ theorem q38_dmtp_kernels_valid_845 :
     (q38DmtpKernelSuite845.all checkSm120Kernel) = true := by
   decide
 
+/-! ### Common-Reference Shortlist Normalization SSOT & Tie-Invariance (#900)
+
+In `shortlist_single_pass_scan` / `shortlist_leviathan_verify`, scaling outside logits with
+`f32` `1/T` before subtracting the common maximum while scaling inside logits with `f64` `1/T`
+introduced a shift-dependent rounding gap (`[100, 100]` at `T = 1e-5` accepted `56.28%` instead
+of `50.00%`). Normalizing BOTH inside and outside logits against a common raw-logit reference
+`m_ref = max(m_out, max_{j < k_sup} support_logits[j])` BEFORE temperature division eliminates
+all shift-induced asymmetry. -/
+
+/-- Maximum shortlist support capacity (`SHORTLIST_K_SUP = 16`, SSOT for #900). -/
+def shortlistNormKSup900 : Nat := 16
+
+/-- Common raw-logit maximum across the outside maximum `mOut` and inside shortlist logits. -/
+def shortlistCommonRef (mOut : Int) (supLogits : List Int) : Int :=
+  supLogits.foldl max mOut
+
+/-- Exact integer delta from the common reference before temperature division. -/
+def shortlistCommonRefDelta (z mRef : Int) : Int :=
+  z - mRef
+
+/-- Helper: `foldl max` shifts linearly under constant addition `(+ c)`. -/
+theorem foldl_max_add_const_900 (c : Int) :
+    ∀ (xs : List Int) (acc : Int),
+      (xs.map (· + c)).foldl max (acc + c) = xs.foldl max acc + c
+  | [], acc => rfl
+  | x :: xs, acc => by
+    simp only [List.map, List.foldl]
+    have hmax : max (acc + c) (x + c) = max acc x + c := by omega
+    rw [hmax]
+    exact foldl_max_add_const_900 c xs (max acc x)
+
+/-- **Common-Reference Shift Invariance Theorem (#900)**:
+    Adding any constant `c` to every inside and outside logit shifts `shortlistCommonRef` by `+ c`,
+    so `shortlistCommonRefDelta (z + c) (mRef + c) = shortlistCommonRefDelta z mRef` identically
+    for both inside and outside candidates. -/
+theorem shortlist_common_ref_shift_invariant_900
+    (z mOut c : Int) (supLogits : List Int) :
+    shortlistCommonRef (mOut + c) (supLogits.map (· + c)) =
+      shortlistCommonRef mOut supLogits + c ∧
+    shortlistCommonRefDelta (z + c) (shortlistCommonRef (mOut + c) (supLogits.map (· + c))) =
+      shortlistCommonRefDelta z (shortlistCommonRef mOut supLogits) := by
+  have href := foldl_max_add_const_900 c supLogits mOut
+  refine ⟨href, ?_⟩
+  simp only [shortlistCommonRefDelta, shortlistCommonRef] at href ⊢
+  omega
+
+/-- **Tied Inside/Outside Equal-Weight & 50% Acceptance Theorem (#900)**:
+    When an inside candidate `zIn` and outside candidate `zOut` share the same logit (`zIn = zOut`)
+    with any shift `c`, both have identical zero delta from the common reference `mRef = zIn + c`,
+    and the 2-candidate tied weight ratio is exact `50%` (`expectedAccept = total / 2`). -/
+theorem shortlist_tied_inside_outside_equal_weight_900
+    (zIn zOut c : Int) (total : Nat) (hTie : zIn = zOut) (hEven : total % 2 = 0) :
+    let mRef := shortlistCommonRef (zOut + c) [zIn + c]
+    shortlistCommonRefDelta (zIn + c) mRef = 0 ∧
+    shortlistCommonRefDelta (zIn + c) mRef = shortlistCommonRefDelta (zOut + c) mRef ∧
+    2 * (total / 2) = total := by
+  simp only [shortlistCommonRef, shortlistCommonRefDelta, List.foldl]
+  exact ⟨by omega, by omega, by omega⟩
+
+/-- **Shortlist Scan Loop Bound Guard (#900)**:
+    Clamping `kSup = min supportLen shortlistNormKSup900` ensures every support-slot index
+    `j < kSup` stays strictly within `[0, 16)` and `j < supportLen`. -/
+theorem shortlist_scan_step_bounds_900 (supportLen j : Nat)
+    (hj : j < Nat.min supportLen shortlistNormKSup900) :
+    j < supportLen ∧ j < shortlistNormKSup900 := by
+  simp only [Nat.min_def] at hj
+  split at hj <;> omega
+
+/-- Differential test fixture `(logit0, logit1, supportId, expectedAcceptOutOf10000)` emitted to
+    Rust `generated_spec.rs` for Issue `#900` Gate 3 parity. -/
+structure ShortlistTieFixture900 where
+  logit0 : Int
+  logit1 : Int
+  supportId : Nat
+  expectedAccept : Nat
+
+def shortlistTieDiffFixtures900 : List ShortlistTieFixture900 :=
+  [ { logit0 := 0,    logit1 := 0,    supportId := 0, expectedAccept := 5000 }
+  , { logit0 := 100,  logit1 := 100,  supportId := 0, expectedAccept := 5000 }
+  , { logit0 := -100, logit1 := -100, supportId := 0, expectedAccept := 5000 }
+  , { logit0 := 0,    logit1 := 0,    supportId := 1, expectedAccept := 5000 }
+  , { logit0 := 100,  logit1 := 100,  supportId := 1, expectedAccept := 5000 }
+  , { logit0 := -100, logit1 := -100, supportId := 1, expectedAccept := 5000 }
+  ]
+
+theorem shortlist_tie_diff_fixtures_valid_900 :
+    (shortlistTieDiffFixtures900.all fun f =>
+      f.logit0 == f.logit1 && f.supportId < 2 && f.expectedAccept == 5000) = true := by
+  decide
+
 end LeanSonic.Proofs

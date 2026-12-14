@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 3631,
+  "theorem_count": 3648,
   "module_count": 47,
   "emit_kernel_theorem_count": 49,
   "locked_theorem_count": 140,
@@ -93,7 +93,9 @@
     "CUDA_MAX_GRID_YZ",
     "QWEN4_CONTROL_TOKEN_IDS",
     "INKLING2_CONTROL_TOKEN_IDS",
-    "E2M1_DOUBLED_INT8_LUT"
+    "E2M1_DOUBLED_INT8_LUT",
+    "SHORTLIST_NORM_K_SUP_SSOT",
+    "SHORTLIST_TIE_DIFF_FIXTURES_900"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",
