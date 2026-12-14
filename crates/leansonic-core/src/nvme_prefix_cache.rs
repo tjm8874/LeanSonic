@@ -2781,10 +2781,8 @@ mod streaming_evict_tests {
         }
 
         // 2. Boundary ±1 B, short tail, empty rec/kv across 1 vs 2 vs 4 threads
-        let base_dir = std::env::temp_dir().join(format!(
-            "leansonic_par_sha_878_{}",
-            std::process::id()
-        ));
+        let base_dir =
+            std::env::temp_dir().join(format!("leansonic_par_sha_878_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base_dir);
         let stride = 4096usize;
         let cases: &[(usize, usize)] = &[
@@ -2801,7 +2799,9 @@ mod streaming_evict_tests {
             let dir = base_dir.join(format!("c{ci}"));
             let mut ev = StreamingDiskEvictor::open(&dir, stride, 100).unwrap();
             let kv: Vec<u8> = (0..kv_len).map(|i| ((i * 37 + ci) % 251) as u8).collect();
-            let rec: Vec<u8> = (0..rec_len).map(|i| ((i * 53 + ci + 7) % 241) as u8).collect();
+            let rec: Vec<u8> = (0..rec_len)
+                .map(|i| ((i * 53 + ci + 7) % 241) as u8)
+                .collect();
             let mut merged = Vec::with_capacity(kv_len + rec_len);
             merged.extend_from_slice(&kv);
             merged.extend_from_slice(&rec);

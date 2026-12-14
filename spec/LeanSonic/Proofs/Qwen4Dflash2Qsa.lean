@@ -1886,4 +1886,74 @@ theorem q4_shared_prefix_refcount_promotion_and_4q_causal_770
       t < pos0 + 1 ∧ t < pos0 + 2 ∧ t < pos0 + 3 ∧ t < pos0 + 4) := by
   omega
 
+-- ============================================================================
+-- Issue #884: Fused Shared-Prefill Recurrent State Broadcast Cover & Owner Safety
+-- ============================================================================
+
+/-- Number of `uint4` (`16 B`) elements in recurrent broadcast region `reg ∈ [0, 72)` (`#884`):
+    - `0`: `d_hc` (`32,768 B = 2,048` u4)
+    - `1..31`: `ple_conv_hist4` + `30` `gdn_conv` (`131,072 B = 8,192` u4 each)
+    - `32..41`: `10` `qsa_idx_ring` (`2,048 B = 128` u4 each)
+    - `42..71`: `30` `gdn_ssm` (`2,097,152 B = 131,072` u4 each) -/
+def q4BcastRegionU4 (reg : Nat) : Nat :=
+  if reg = 0 then 2048
+  else if reg < 32 then 8192
+  else if reg < 42 then 128
+  else 131072
+
+/-- Tile size in `uint4` elements for small (`0..41`) vs SSM (`42..71`) fused kernels (`#884`). -/
+def q4BcastTileU4 (reg : Nat) : Nat :=
+  if reg < 42 then 1024 else 2048
+
+/-- Grid X tile count for small (`8`) vs SSM (`64`) fused kernels (`#884`). -/
+def q4BcastGridX (reg : Nat) : Nat :=
+  if reg < 42 then 8 else 64
+
+theorem q4_bcast_tile_u4_pos (reg : Nat) : 0 < q4BcastTileU4 reg := by
+  unfold q4BcastTileU4
+  split <;> omega
+
+/-- **Fused Shared-Prefill Broadcast Exact Cover, Owner Non-Write & Zero-VRAM-Alloc Theorem (`#884`)**:
+    1. **Zero Extra VRAM**: The `[72, 32]` pointer table (`72 × 32 × 8 = 18,432 B`) fits strictly inside
+       the existing `ms_decode_scratch.d_slot_ptrs` (`121 × 32 × 8 = 30,976 B`).
+    2. **Unique Destination Cover & Owner Read-Only**: For any `1 ≤ nDst ≤ 31` (`C = 2..32`) and
+       destination index `d < nDst`, group `grp = d / 4 < (nDst + 3) / 4` and lane `k = d % 4 < 4`
+       uniquely reconstruct `d = grp * 4 + k`, writing strictly to pointer-table column `1 + d ≥ 1`
+       (never column `0`, so `owner` is strictly read-only).
+    3. **Exact `uint4` Element Cover (All 72 Regions)**: For every `reg < 72`, `tileU4 = q4BcastTileU4 reg`
+       (`0 < tileU4`), and element `idx < q4BcastRegionU4 reg`, `tile = idx / tileU4 < gridX` and
+       `localIdx = idx % tileU4 < tileU4` uniquely cover `idx = tile * tileU4 + localIdx` with zero
+       gap and zero out-of-bounds write. -/
+theorem q4_shared_prefill_bcast_unique_cover_and_owner_readonly_884
+    (nDst d reg idx tileU4 : Nat)
+    (hnPos : 1 ≤ nDst)
+    (hnLe : nDst ≤ 31)
+    (hd : d < nDst)
+    (hReg : reg < 72)
+    (hIdx : idx < q4BcastRegionU4 reg)
+    (hTileEq : tileU4 = q4BcastTileU4 reg)
+    (hTilePos : 0 < tileU4) :
+    72 * 32 * 8 ≤ 121 * 32 * 8 ∧
+    d / 4 < (nDst + 3) / 4 ∧
+    d % 4 < 4 ∧
+    (d / 4) * 4 + d % 4 = d ∧
+    1 ≤ 1 + (d / 4) * 4 + d % 4 ∧
+    1 + (d / 4) * 4 + d % 4 < 32 ∧
+    idx / tileU4 < q4BcastGridX reg ∧
+    idx % tileU4 < tileU4 ∧
+    (idx / tileU4) * tileU4 + idx % tileU4 = idx := by
+  refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, ?_,
+    Nat.mod_lt idx hTilePos, Nat.div_add_mod' idx tileU4⟩
+  subst hTileEq
+  unfold q4BcastRegionU4 at hIdx
+  unfold q4BcastTileU4 q4BcastGridX
+  by_cases h0 : reg = 0
+  · simp [h0] at hIdx ⊢; omega
+  · by_cases h32 : reg < 32
+    · have h42 : reg < 42 := by omega
+      simp [h0, h32, h42] at hIdx ⊢; omega
+    · by_cases h42 : reg < 42
+      · simp [h0, h32, h42] at hIdx ⊢; omega
+      · simp [h0, h32, h42] at hIdx ⊢; omega
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

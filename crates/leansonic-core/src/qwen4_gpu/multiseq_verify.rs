@@ -468,123 +468,18 @@ impl Qwen4GpuEngine {
             owner_qsa_ring.extend(st.qsa_idx_ring.iter().map(|b| b.ptr));
         }
 
-        // 3. O(1) async GPU D2D broadcast of recurrent state ONLY (0 B QSA KV copy!).
-        let stream = self.ctx.compute_stream;
-        let d2d = self.ctx.api.cuMemcpyDtoDAsync_v2;
-        for &dst in &slots[1..] {
-            if dst == 0 {
-                self.pos = owner_pos;
-                self.ple_prev1 = owner_ple1;
-                self.ple_prev2 = owner_ple2;
-                let dst_hc = self.d_hc.ptr;
-                let dst_ple = self.layers[1]
-                    .ple
-                    .as_ref()
-                    .ok_or("missing L1 PLE")?
-                    .conv_hist4
-                    .ptr;
-                unsafe {
-                    check_cu(d2d(dst_hc, owner_hc, Q4_HC_D * 4, stream), "DtoD(pfx_hc)")?;
-                    check_cu(
-                        d2d(dst_ple, owner_ple_conv, 4 * Q4_HC_D * 4, stream),
-                        "DtoD(pfx_ple_conv)",
-                    )?;
-                }
-                let mut gi = 0usize;
-                let mut qi = 0usize;
-                for layer in &self.layers {
-                    match &layer.attn {
-                        AttnLayerGpu::Gdn {
-                            conv_state,
-                            ssm_state,
-                            ..
-                        } => {
-                            unsafe {
-                                check_cu(
-                                    d2d(conv_state.ptr, owner_gdn_conv[gi], 4 * 8192 * 4, stream),
-                                    "DtoD(pfx_gdn_conv)",
-                                )?;
-                                check_cu(
-                                    d2d(
-                                        ssm_state.ptr,
-                                        owner_gdn_ssm[gi],
-                                        32 * 128 * 128 * 4,
-                                        stream,
-                                    ),
-                                    "DtoD(pfx_gdn_ssm)",
-                                )?;
-                            }
-                            gi += 1;
-                        }
-                        AttnLayerGpu::Qsa { idx_raw_k_ring, .. } => {
-                            unsafe {
-                                check_cu(
-                                    d2d(
-                                        idx_raw_k_ring.ptr,
-                                        owner_qsa_ring[qi],
-                                        4 * 128 * 4,
-                                        stream,
-                                    ),
-                                    "DtoD(pfx_qsa_ring)",
-                                )?;
-                            }
-                            qi += 1;
-                        }
-                    }
-                }
-            } else {
-                let st = &mut self.extra_slots[dst - 1];
-                st.pos = owner_pos;
-                st.ple_prev1 = owner_ple1;
-                st.ple_prev2 = owner_ple2;
-                st.mtp_committed_pos = 0;
-                unsafe {
-                    check_cu(
-                        d2d(st.d_hc.ptr, owner_hc, Q4_HC_D * 4, stream),
-                        "DtoD(pfx_hc)",
-                    )?;
-                    check_cu(
-                        d2d(
-                            st.ple_conv_hist4.ptr,
-                            owner_ple_conv,
-                            4 * Q4_HC_D * 4,
-                            stream,
-                        ),
-                        "DtoD(pfx_ple_conv)",
-                    )?;
-                }
-                for gi in 0..owner_gdn_conv.len() {
-                    unsafe {
-                        check_cu(
-                            d2d(
-                                st.gdn_conv[gi].ptr,
-                                owner_gdn_conv[gi],
-                                4 * 8192 * 4,
-                                stream,
-                            ),
-                            "DtoD(pfx_gdn_conv)",
-                        )?;
-                        check_cu(
-                            d2d(
-                                st.gdn_ssm[gi].ptr,
-                                owner_gdn_ssm[gi],
-                                32 * 128 * 128 * 4,
-                                stream,
-                            ),
-                            "DtoD(pfx_gdn_ssm)",
-                        )?;
-                    }
-                }
-                for (qi, &src_ring) in owner_qsa_ring.iter().enumerate() {
-                    unsafe {
-                        check_cu(
-                            d2d(st.qsa_idx_ring[qi].ptr, src_ring, 4 * 128 * 4, stream),
-                            "DtoD(pfx_qsa_ring)",
-                        )?;
-                    }
-                }
-            }
-        }
+        // 3. O(1) async GPU broadcast of recurrent state ONLY (0 B QSA KV copy; #884 fused Arm C).
+        self.broadcast_shared_prefix_recurrent_884(
+            slots,
+            owner_pos,
+            owner_ple1,
+            owner_ple2,
+            owner_hc,
+            owner_ple_conv,
+            &owner_gdn_conv,
+            &owner_gdn_ssm,
+            &owner_qsa_ring,
+        )?;
         if let Some(df2) = &mut self.dflash2 {
             df2.broadcast_seq_ring_d2d(owner, &slots[1..])?;
         }

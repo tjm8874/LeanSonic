@@ -5456,7 +5456,11 @@ mod qwen4_668_tests {
 
         let _ = std::fs::remove_dir_all(&disk_dir);
         let max_ctx = (prompt_len + 1024).div_ceil(256) * 256;
-        let max_slots = if mode == "c4" || mode == "c4_878" { 4 } else { 1 };
+        let max_slots = if mode == "c4" || mode == "c4_878" {
+            4
+        } else {
+            1
+        };
         let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&weights_dir), max_ctx)
             .expect("load Qwen4GpuEngine for #862");
         gpu.init_slots(max_slots).expect("init_slots for #862");

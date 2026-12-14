@@ -25,6 +25,7 @@ use crate::cuda_ffi::{
 };
 use crate::safetensors::ShardedSafeTensors;
 
+mod bcast_884;
 mod bevy_scheduler;
 mod bounded_kv;
 pub(crate) mod cert_head;
@@ -353,6 +354,9 @@ struct Q4Kernels {
     ms_gdn_wy_ragged_rec: CUfunction,
     ms_gdn_wy_ragged_prep_fp8: CUfunction,
     ms_gdn_wy_ragged_rec_fp8: CUfunction,
+    // Issue #884: Fused Shared-Prefill Recurrent State Broadcast (`0 B` extra VRAM)
+    ms_bcast_small_regions_884: CUfunction,
+    ms_bcast_ssm_regions_884: CUfunction,
 }
 
 unsafe impl Send for Q4Kernels {}
@@ -708,6 +712,8 @@ impl Q4Kernels {
                 f
             },
             ms_gdn_wy_ragged_rec_fp8: load("q4_ms_gdn_wy_ragged_rec_fp8")?,
+            ms_bcast_small_regions_884: load("q4_ms_bcast_small_regions_884")?,
+            ms_bcast_ssm_regions_884: load("q4_ms_bcast_ssm_regions_884")?,
         })
     }
 }
