@@ -413,6 +413,17 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             "--cert-head-topk" => {
                 env::set_var("LEANSONIC_CERT_HEAD_TOPK", "1");
             }
+            "--top-k" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --top-k")?;
+                let k = leansonic_core::certified_head::parse_sampling_top_k(raw)?;
+                env::set_var("LEANSONIC_TOP_K", k.to_string());
+            }
+            other if other.starts_with("--top-k=") => {
+                let raw = &other["--top-k=".len()..];
+                let k = leansonic_core::certified_head::parse_sampling_top_k(raw)?;
+                env::set_var("LEANSONIC_TOP_K", k.to_string());
+            }
             "-n" | "--max-tokens" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --max-tokens")?;
@@ -496,6 +507,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    let _ = leansonic_core::certified_head::resolve_sampling_top_k_from_env()?;
 
     let prompt_text = prompt.ok_or("missing prompt string after `-p` / `--prompt`")?;
 
@@ -1286,6 +1298,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "--cert-head-topk" => {
                 env::set_var("LEANSONIC_CERT_HEAD_TOPK", "1");
             }
+            "--top-k" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --top-k")?;
+                let k = leansonic_core::certified_head::parse_sampling_top_k(raw)?;
+                env::set_var("LEANSONIC_TOP_K", k.to_string());
+            }
+            other if other.starts_with("--top-k=") => {
+                let raw = &other["--top-k=".len()..];
+                let k = leansonic_core::certified_head::parse_sampling_top_k(raw)?;
+                env::set_var("LEANSONIC_TOP_K", k.to_string());
+            }
             "--no-graph" => {
                 use_graph = false;
             }
@@ -1320,6 +1343,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    let _ = leansonic_core::certified_head::resolve_sampling_top_k_from_env()?;
 
     let dir = weights_dir.ok_or("missing --weights <model_dir>")?;
     let dir_path = Path::new(&dir);
@@ -2846,6 +2870,17 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--cert-head-topk" => {
                 env::set_var("LEANSONIC_CERT_HEAD_TOPK", "1");
             }
+            "--top-k" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --top-k")?;
+                let k = leansonic_core::certified_head::parse_sampling_top_k(raw)?;
+                env::set_var("LEANSONIC_TOP_K", k.to_string());
+            }
+            other if other.starts_with("--top-k=") => {
+                let raw = &other["--top-k=".len()..];
+                let k = leansonic_core::certified_head::parse_sampling_top_k(raw)?;
+                env::set_var("LEANSONIC_TOP_K", k.to_string());
+            }
             "--spec" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --spec")?;
@@ -2941,6 +2976,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    let _ = leansonic_core::certified_head::resolve_sampling_top_k_from_env()?;
 
     let park_budget_bytes =
         leansonic_core::sticky_slot::resolve_prompt_park_budget_bytes(prompt_park_gib);
@@ -3704,6 +3740,32 @@ fn main() -> ExitCode {
             env::set_var("LEANSONIC_CERTIFIED_ROUNDING", "1");
         } else if a == "--cert-head-topk" {
             env::set_var("LEANSONIC_CERT_HEAD_TOPK", "1");
+        } else if a == "--top-k" {
+            if let Some(v) = raw_args.get(i + 1) {
+                match leansonic_core::certified_head::parse_sampling_top_k(v) {
+                    Ok(k) => {
+                        env::set_var("LEANSONIC_TOP_K", k.to_string());
+                        i += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("[ERROR] {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                eprintln!("[ERROR] missing integer value (1..=64) after `--top-k`");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--top-k=") {
+            match leansonic_core::certified_head::parse_sampling_top_k(v) {
+                Ok(k) => {
+                    env::set_var("LEANSONIC_TOP_K", k.to_string());
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         } else if a == "--prefill-dense-nvfp4" {
             if let Some(v) = raw_args.get(i + 1) {
                 match v.to_ascii_lowercase().as_str() {
@@ -4094,6 +4156,133 @@ mod engram_ssd_source_cli_tests_850 {
             .unwrap_err();
             assert!(err.contains("tmpfs") || err.contains("ramfs") || err.contains("weights"));
             assert!(!std::path::Path::new(&probe).exists());
+        }
+    }
+
+    #[test]
+    fn cli_and_env_top_k_matches_config_schema_837() {
+        use leansonic_core::certified_head::{
+            parse_sampling_top_k, resolve_sampling_top_k_value, SAMPLING_TOP_K_DEFAULT,
+            SAMPLING_TOP_K_MAX, SAMPLING_TOP_K_MIN,
+        };
+        use leansonic_core::generated_config_schema::{ConfigDefault, ConfigDomain, CONFIG_SCHEMA};
+
+        // 1. Verify exact parity with Lean 4 SSOT CONFIG_SCHEMA (`speculative.sampling_top_k`)
+        let meta = CONFIG_SCHEMA
+            .iter()
+            .find(|p| p.group == "speculative" && p.name == "sampling_top_k")
+            .expect("speculative.sampling_top_k must exist in CONFIG_SCHEMA");
+        assert_eq!(meta.cli_flag, "--top-k");
+        assert_eq!(meta.legacy_env_var, "LEANSONIC_TOP_K");
+        assert_eq!(
+            meta.domain,
+            ConfigDomain::NatRange(SAMPLING_TOP_K_MIN as u64, SAMPLING_TOP_K_MAX as u64)
+        );
+        assert_eq!(
+            meta.default_val,
+            ConfigDefault::Nat(SAMPLING_TOP_K_DEFAULT as u64)
+        );
+
+        // 2. Unit parser & env validator boundaries
+        assert_eq!(parse_sampling_top_k("1").unwrap(), 1);
+        assert_eq!(parse_sampling_top_k("16").unwrap(), 16);
+        assert_eq!(parse_sampling_top_k("64").unwrap(), 64);
+        assert!(parse_sampling_top_k("0").is_err());
+        assert!(parse_sampling_top_k("65").is_err());
+        assert!(parse_sampling_top_k("-1").is_err());
+        assert!(parse_sampling_top_k("abc").is_err());
+        assert!(parse_sampling_top_k("").is_err());
+        assert_eq!(resolve_sampling_top_k_value(None).unwrap(), 64);
+        assert_eq!(resolve_sampling_top_k_value(Some("")).unwrap(), 64);
+        assert_eq!(resolve_sampling_top_k_value(Some("20")).unwrap(), 20);
+        assert!(resolve_sampling_top_k_value(Some("0")).is_err());
+        assert!(resolve_sampling_top_k_value(Some("65")).is_err());
+
+        // 3. Direct subcommand CLI parsing (`cmd_prompt`, `cmd_bench`, `cmd_serve`)
+        let prev_top_k = std::env::var("LEANSONIC_TOP_K").ok();
+        let prev_cert_topk = std::env::var("LEANSONIC_CERT_HEAD_TOPK").ok();
+        std::env::remove_var("LEANSONIC_TOP_K");
+        std::env::remove_var("LEANSONIC_CERT_HEAD_TOPK");
+
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+        // Out-of-range --top-k fails closed with range error (NOT unrecognized flag!)
+        for bad in ["0", "65", "nope"] {
+            let e_p = super::cmd_prompt(&s(&["--top-k", bad, "-p", "hi"])).unwrap_err();
+            assert!(
+                e_p.contains("--top-k"),
+                "cmd_prompt must validate --top-k={bad}, got: {e_p}"
+            );
+            assert!(!e_p.contains("unrecognized"), "got: {e_p}");
+
+            let e_b = super::cmd_bench(&s(&["--top-k", bad])).unwrap_err();
+            assert!(
+                e_b.contains("--top-k"),
+                "cmd_bench must validate --top-k={bad}, got: {e_b}"
+            );
+            assert!(!e_b.contains("unrecognized"), "got: {e_b}");
+
+            let e_s = super::cmd_serve(&s(&["--top-k", bad])).unwrap_err();
+            assert!(
+                e_s.contains("--top-k"),
+                "cmd_serve must validate --top-k={bad}, got: {e_s}"
+            );
+            assert!(!e_s.contains("unrecognized"), "got: {e_s}");
+        }
+        // Out-of-range LEANSONIC_TOP_K env fails closed before weights load
+        std::env::set_var("LEANSONIC_TOP_K", "0");
+        let env_err = super::cmd_prompt(&s(&["-w", "/nonexistent_weights_dir_837", "-p", "test"]))
+            .unwrap_err();
+        assert!(
+            env_err.contains("out-of-range --top-k / LEANSONIC_TOP_K"),
+            "invalid LEANSONIC_TOP_K env must fail closed, got: {env_err}"
+        );
+        std::env::remove_var("LEANSONIC_TOP_K");
+
+        // Valid --top-k=16 / --top-k 16 reaches weights check (never unrecognized flag!)
+        let ok_p = super::cmd_prompt(&s(&[
+            "--cert-head-topk",
+            "--top-k",
+            "16",
+            "-w",
+            "/nonexistent_weights_dir_837",
+            "-p",
+            "test",
+        ]))
+        .unwrap_err();
+        assert!(
+            !ok_p.contains("unrecognized") && !ok_p.contains("--top-k"),
+            "cmd_prompt should accept --top-k 16 and reach weights check, got: {ok_p}"
+        );
+        let ok_b = super::cmd_bench(&s(&[
+            "--cert-head-topk",
+            "--top-k=16",
+            "-w",
+            "/nonexistent_weights_dir_837",
+        ]))
+        .unwrap_err();
+        assert!(
+            !ok_b.contains("unrecognized") && !ok_b.contains("--top-k"),
+            "cmd_bench should accept --top-k=16 and reach tokens/weights check, got: {ok_b}"
+        );
+        let ok_s = super::cmd_serve(&s(&[
+            "--cert-head-topk",
+            "--top-k=16",
+            "-w",
+            "/nonexistent_weights_dir_837",
+        ]))
+        .unwrap_err();
+        assert!(
+            !ok_s.contains("unrecognized") && !ok_s.contains("--top-k"),
+            "cmd_serve should accept --top-k=16 and reach weights check, got: {ok_s}"
+        );
+
+        match prev_top_k {
+            Some(v) => std::env::set_var("LEANSONIC_TOP_K", v),
+            None => std::env::remove_var("LEANSONIC_TOP_K"),
+        }
+        match prev_cert_topk {
+            Some(v) => std::env::set_var("LEANSONIC_CERT_HEAD_TOPK", v),
+            None => std::env::remove_var("LEANSONIC_CERT_HEAD_TOPK"),
         }
     }
 }
