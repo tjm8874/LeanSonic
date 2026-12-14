@@ -1062,4 +1062,60 @@ theorem sha256_parallel_chunk_partition_exact_cover_878
   · unfold sha256EffectiveWorkers
     omega
 
+-- ============================================================================
+-- Issue #910: Pipelined 32 MiB Read + 3-Worker SHA-256 Exact Coverage & Order
+-- ============================================================================
+
+/-- Byte start offset of pipelined chunk `cidx` (`#910`). -/
+def pipeChunkStart910 (stride cidx : Nat) : Nat :=
+  cidx * stride
+
+/-- Exclusive byte end offset of pipelined chunk `cidx` clamped to `totalBytes` (`#910`). -/
+def pipeChunkEnd910 (totalBytes stride cidx : Nat) : Nat :=
+  min ((cidx + 1) * stride) totalBytes
+
+/-- **Theorem (`pipelined_disk_restore_unique_coverage_and_order_910`, Issue #910)**:
+    For any `stride > 0`, `totalBytes > 0`, and `totalChunks = (totalBytes + stride - 1) / stride`:
+    1. Every byte position `b < totalBytes` belongs to a UNIQUE chunk `cidx = b / stride < totalChunks`
+       with `pipeChunkStart910 stride cidx ≤ b < pipeChunkEnd910 totalBytes stride cidx`.
+    2. Distinct chunk indices `i ≠ j` map to strictly disjoint 64-byte footer slots
+       `[64 * i, 64 * (i + 1))` and `[64 * j, 64 * (j + 1))` within `[0, 64 * totalChunks)`,
+       guaranteeing out-of-order worker completion reproduces the exact sequential footer order. -/
+theorem pipelined_disk_restore_unique_coverage_and_order_910
+    (totalBytes stride b i j : Nat)
+    (hStride : 0 < stride)
+    (hb : b < totalBytes)
+    (hi : i < (totalBytes + stride - 1) / stride)
+    (hj : j < (totalBytes + stride - 1) / stride)
+    (hNe : i ≠ j) :
+    let totalChunks := (totalBytes + stride - 1) / stride
+    let c := b / stride
+    c < totalChunks ∧
+    pipeChunkStart910 stride c ≤ b ∧
+    b < pipeChunkEnd910 totalBytes stride c ∧
+    64 * (i + 1) ≤ 64 * totalChunks ∧
+    64 * (j + 1) ≤ 64 * totalChunks ∧
+    (64 * (i + 1) ≤ 64 * j ∨ 64 * (j + 1) ≤ 64 * i) := by
+  dsimp only
+  unfold pipeChunkStart910 pipeChunkEnd910
+  have hDivMod : (b / stride) * stride + b % stride = b := by
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod b stride
+  have hModLt : b % stride < stride := Nat.mod_lt b hStride
+  have hC : b / stride < (totalBytes + stride - 1) / stride := by
+    have hSub : (b / stride + 1) * stride ≤ totalBytes + stride - 1 := by
+      rw [Nat.add_mul, Nat.one_mul]
+      omega
+    have hLe : b / stride + 1 ≤ (totalBytes + stride - 1) / stride :=
+      (Nat.le_div_iff_mul_le hStride).2 hSub
+    omega
+  refine ⟨hC, ?_, ?_, ?_, ?_, ?_⟩
+  · omega
+  · have hSucc : (b / stride + 1) * stride = (b / stride) * stride + stride := by
+      rw [Nat.add_mul, Nat.one_mul]
+    omega
+  · omega
+  · omega
+  · omega
+
 end LeanSonic.Proofs

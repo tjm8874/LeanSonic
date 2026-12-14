@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "date_utc": "2026-12-14",
+  "issues": [910, 911],
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B NVFP4 PresetB-Q6Q8",
+  "issue_910": {
+    "verdict": "ADOPTED",
+    "default_mode": "PipelinedRead1Sha3",
+    "prompt_len": 65536,
+    "kv_mode": "fp16",
+    "rounds": 6,
+    "restores_per_round": 20,
+    "parity_0ulp": true,
+    "memcheck_padding_65536_errors": 0,
+    "a_vs_b_warm": {
+      "ttft_med_ms": [466.06, 344.81],
+      "ttft_delta_pct": -26.01,
+      "ttft_p95_delta_pct": -25.87,
+      "cpu_wall_ms": [350.60, 229.94],
+      "sha_tail_ms": [139.3, 12.3],
+      "queue_wait_ms": 0.0,
+      "cpu_ticks_delta_pct": 3.23,
+      "abba_wins": 6
+    },
+    "a_vs_b_cold": {
+      "ttft_med_ms": [651.57, 534.28],
+      "ttft_delta_pct": -18.00,
+      "ttft_p95_delta_pct": -17.69,
+      "cpu_wall_ms": [536.65, 418.86],
+      "sha_tail_ms": [139.5, 11.1],
+      "queue_wait_ms": 0.0,
+      "cpu_ticks_delta_pct": 3.61,
+      "abba_wins": 6
+    },
+    "c_vs_b_warm": {
+      "ttft_med_ms": [468.53, 349.24],
+      "ttft_delta_pct": -25.46,
+      "ttft_p95_delta_pct": -25.60,
+      "cpu_wall_ms": [352.76, 233.23],
+      "sha_tail_ms": [139.5, 12.3],
+      "cpu_ticks_delta_pct": 3.33,
+      "abba_wins": 6
+    },
+    "c_vs_b_cold": {
+      "ttft_med_ms": [652.54, 535.31],
+      "ttft_delta_pct": -17.96,
+      "ttft_p95_delta_pct": -17.56,
+      "cpu_wall_ms": [537.30, 419.81],
+      "sha_tail_ms": [139.5, 11.1],
+      "cpu_ticks_delta_pct": 3.45,
+      "abba_wins": 6
+    }
+  },
+  "issue_911": {
+    "verdict": "ADOPTED_ARM_C",
+    "default_mode": "DeferredCollect",
+    "c_slots": 32,
+    "prefix_len": 4096,
+    "ragged_sfx": 16,
+    "kv_mode": "int8",
+    "dflash2": true,
+    "rounds": 6,
+    "reps_per_round": 10,
+    "extra_buf_bytes": 262144,
+    "steady_vram_delta_bytes": 0,
+    "parity_0ulp": true,
+    "memcheck_padding_65536_errors": 0,
+    "a_vs_b": {"prefill_med_ms": [469.923, 402.120], "delta_pct": -14.43, "p95_delta_pct": -15.22, "abba_wins": 6},
+    "a_vs_c": {"prefill_med_ms": [483.766, 401.170], "delta_pct": -17.07, "p95_delta_pct": -17.27, "abba_wins": 6},
+    "b_vs_c": {"prefill_med_ms": [414.584, 406.317], "delta_pct": -1.99, "p95_delta_pct": -1.96, "abba_wins": 6}
+  }
+}

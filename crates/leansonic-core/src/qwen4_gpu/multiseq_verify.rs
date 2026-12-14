@@ -487,26 +487,113 @@ impl Qwen4GpuEngine {
 
         // 4. Advance any unique per-slot suffixes (`prompts[i].len() > prefix_len`) via batched
         //    prefix-aware decode steps (zero prefix KV copy, slot-private writes strictly at `pos >= prefix_len`).
+        //    Issue #911: when greedy, unmasked, BF16 LM head, `max_suffix > 1`, and every step has
+        //    `>= 2` participating slots (no solo tail), skip intermediate LM Head projections and
+        //    project only the final suffix rows (Arm B per-step or Arm C deferred single batch).
         let mut out_toks = vec![owner_tok; c];
         let max_suffix = prompts
             .iter()
             .map(|p| p.len() - prefix_len)
             .max()
             .unwrap_or(0);
-        for step in 0..max_suffix {
-            let mut step_indices = Vec::new();
-            let mut step_slots = Vec::new();
-            let mut step_toks = Vec::new();
+        let suffix_mode = self.shared_suffix_lm_head_mode_911();
+        let all_steps_ge2 = max_suffix > 1
+            && (0..max_suffix)
+                .all(|st| prompts.iter().filter(|p| prefix_len + st < p.len()).count() >= 2);
+        let eligible_911 = suffix_mode != 0
+            && all_steps_ge2
+            && self.sampling_temp == 0.0
+            && !self.any_slot_mask_active(slots)
+            && !self.certified_rounding
+            && matches!(self.lm_head, DenseWeight::Bf16(_));
+
+        if eligible_911 && suffix_mode == 2 {
+            // Arm C (`#911`): collect each non-empty slot's final FP32 row into `suffix_tail_buf_911`
+            // and project all non-empty slots in ONE final batched LM Head + D2H call.
+            let mut nonempty_orig_idx = Vec::with_capacity(c);
+            let mut nonempty_slots = Vec::with_capacity(c);
+            let mut orig_to_compact = [usize::MAX; 32];
             for (idx, (&sl, &p)) in slots.iter().zip(prompts).enumerate() {
-                if prefix_len + step < p.len() {
-                    step_indices.push(idx);
-                    step_slots.push(sl);
-                    step_toks.push(p[prefix_len + step]);
+                if p.len() > prefix_len {
+                    orig_to_compact[idx] = nonempty_slots.len();
+                    nonempty_orig_idx.push(idx);
+                    nonempty_slots.push(sl);
                 }
             }
-            let preds = self.forward_batch_decode_slots(&step_slots, &step_toks)?;
-            for (idx, pred) in step_indices.into_iter().zip(preds) {
-                out_toks[idx] = pred;
+            for step in 0..max_suffix {
+                let mut step_slots = Vec::new();
+                let mut step_toks = Vec::new();
+                let mut finishing = Vec::new();
+                for (idx, (&sl, &p)) in slots.iter().zip(prompts).enumerate() {
+                    if prefix_len + step < p.len() {
+                        let local_s = step_slots.len();
+                        step_slots.push(sl);
+                        step_toks.push(p[prefix_len + step]);
+                        if prefix_len + step + 1 == p.len() {
+                            finishing.push((local_s, orig_to_compact[idx]));
+                        }
+                    }
+                }
+                let _ = self.forward_batch_decode_slots_impl(
+                    &step_slots,
+                    &step_toks,
+                    slot_masks_897::SuffixLmHeadAction::DeferredCollect {
+                        finishing: &finishing,
+                    },
+                )?;
+            }
+            let preds = self.run_deferred_suffix_lm_head_911(&nonempty_slots)?;
+            for (orig_idx, pred) in nonempty_orig_idx.into_iter().zip(preds) {
+                out_toks[orig_idx] = pred;
+            }
+        } else if eligible_911 && suffix_mode == 1 {
+            // Arm B (`#911`): project ONLY rows finishing on each step (skip intermediate rows).
+            for step in 0..max_suffix {
+                let mut step_slots = Vec::new();
+                let mut step_toks = Vec::new();
+                let mut finishing = Vec::new();
+                let mut finishing_slots = Vec::new();
+                let mut finishing_orig = Vec::new();
+                for (idx, (&sl, &p)) in slots.iter().zip(prompts).enumerate() {
+                    if prefix_len + step < p.len() {
+                        let local_s = step_slots.len();
+                        step_slots.push(sl);
+                        step_toks.push(p[prefix_len + step]);
+                        if prefix_len + step + 1 == p.len() {
+                            finishing.push((local_s, 0));
+                            finishing_slots.push(sl);
+                            finishing_orig.push(idx);
+                        }
+                    }
+                }
+                let preds = self.forward_batch_decode_slots_impl(
+                    &step_slots,
+                    &step_toks,
+                    slot_masks_897::SuffixLmHeadAction::PerStepFinishing {
+                        finishing: &finishing,
+                        finishing_slots: &finishing_slots,
+                    },
+                )?;
+                for (orig_idx, pred) in finishing_orig.into_iter().zip(preds) {
+                    out_toks[orig_idx] = pred;
+                }
+            }
+        } else {
+            for step in 0..max_suffix {
+                let mut step_indices = Vec::new();
+                let mut step_slots = Vec::new();
+                let mut step_toks = Vec::new();
+                for (idx, (&sl, &p)) in slots.iter().zip(prompts).enumerate() {
+                    if prefix_len + step < p.len() {
+                        step_indices.push(idx);
+                        step_slots.push(sl);
+                        step_toks.push(p[prefix_len + step]);
+                    }
+                }
+                let preds = self.forward_batch_decode_slots(&step_slots, &step_toks)?;
+                for (idx, pred) in step_indices.into_iter().zip(preds) {
+                    out_toks[idx] = pred;
+                }
             }
         }
         Ok((out_toks, prefix_len))

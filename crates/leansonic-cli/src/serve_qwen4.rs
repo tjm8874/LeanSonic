@@ -6323,4 +6323,255 @@ mod qwen4_668_tests {
 
         let _ = std::fs::remove_dir_all(&disk_dir);
     }
+
+    /// Gate 3 + Gate 4 real Blackwell GPU + local ext4 NVMe benchmark for Issue `#910`:
+    /// Compares Arm A (`PostRead4T`), Arm C (`ChunkedPostRead4T`), and Arm B (`PipelinedRead1Sha3`)
+    /// on 64K FP16 KV alternating 2-conversation disk restores (`+128` suffix, `256 MiB` RAM,
+    /// `auto`, `SHA-NI`, warm & cold OS page cache, `6` rounds x `20` restores, `0-ULP` parity).
+    #[test]
+    #[ignore = "requires Blackwell GPU + local ext4 NVMe + Q4_TEST_WEIGHTS_DIR"]
+    fn bench_disk_restore_pipelined_sha256_910() {
+        use leansonic_core::nvme_prefix_cache::{DiskRestorePipelineMode, DiskRestoreStrategy};
+        use leansonic_core::sha256::Sha256Backend;
+        use leansonic_core::sticky_slot::{GdnRestQuantMode, PromptParkMode};
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let disk_dir = std::env::var("Q4_910_DISK_DIR")
+            .unwrap_or_else(|_| "/models/leansonic-work-522/tmp_disk_park_910".to_string());
+        let prompt_len: usize = std::env::var("Q4_910_LEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(65_536);
+        let rounds: usize = std::env::var("Q4_910_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let alt_restores: usize = std::env::var("Q4_910_RESTORES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20);
+        let _ = std::fs::remove_dir_all(&disk_dir);
+
+        let max_ctx = (prompt_len + 512).div_ceil(256) * 256;
+        let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Q4");
+        gpu.init_slots(1).expect("init_slots(1)");
+        let kv_is_nvfp4 = gpu.kv_is_nvfp4();
+        let kv_label = gpu.kv_mode_label().to_string();
+        let gdn_mode = GdnRestQuantMode::ExactFp32;
+
+        let p_a: Vec<u32> = (0..prompt_len)
+            .map(|i| 1000 + ((i * 37 + 11) % 30000) as u32)
+            .collect();
+        let p_b: Vec<u32> = (0..prompt_len)
+            .map(|i| 2000 + ((i * 53 + 29) % 30000) as u32)
+            .collect();
+        let suffix_128: Vec<u32> = (0..128).map(|i| 500 + i as u32).collect();
+        let mut p_a_ext = p_a.clone();
+        p_a_ext.extend_from_slice(&suffix_128);
+        let mut p_b_ext = p_b.clone();
+        p_b_ext.extend_from_slice(&suffix_128);
+
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &p_a, false).unwrap();
+        let seed_a = gpu.park_slot_snapshot(0, gdn_mode).unwrap();
+        let cold_a_tok0 = gpu.prefill_slot_chunk(0, &suffix_128, true).unwrap();
+
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &p_b, false).unwrap();
+        let seed_b = gpu.park_slot_snapshot(0, gdn_mode).unwrap();
+        let cold_b_tok0 = gpu.prefill_slot_chunk(0, &suffix_128, true).unwrap();
+
+        let mut mgr = Q4SlotCacheManager::new(1, 256 * 1024 * 1024, kv_is_nvfp4, &kv_label);
+        mgr.gdn_mode = gdn_mode;
+        mgr.park_mode = PromptParkMode::Auto;
+        mgr.attach_streaming_disk_park(&disk_dir, 16 * 1024 * 1024 * 1024, false)
+            .unwrap();
+
+        // Seed both A and B onto disk cleanly.
+        gpu.restore_slot_snapshot(0, &seed_a, gdn_mode).unwrap();
+        mgr.release_completed(&gpu, 0, p_a.clone());
+        let (s0, r0, _) = mgr
+            .acquire_and_prepare_respelled(&mut gpu, &p_b_ext, None)
+            .unwrap();
+        assert_eq!((s0, r0), (0, 0));
+        gpu.restore_slot_snapshot(0, &seed_b, gdn_mode).unwrap();
+        mgr.release_completed(&gpu, 0, p_b.clone());
+        let (s1, r1, _) = mgr
+            .acquire_and_prepare_respelled(&mut gpu, &p_a_ext, None)
+            .unwrap();
+        assert_eq!((s1, r1), (0, prompt_len));
+        gpu.restore_slot_snapshot(0, &seed_a, gdn_mode).unwrap();
+        mgr.release_completed(&gpu, 0, p_a.clone());
+
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            v[v.len() / 2]
+        };
+        let p95 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let idx = ((v.len() as f64) * 0.95).ceil() as usize;
+            v[idx.saturating_sub(1).min(v.len() - 1)]
+        };
+        let read_cpu_ticks = || -> u64 {
+            let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+            let after = s.rfind(')').map(|i| &s[i + 2..]).unwrap_or("");
+            let f: Vec<&str> = after.split_whitespace().collect();
+            let ut: u64 = f.get(11).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let st: u64 = f.get(12).and_then(|x| x.parse().ok()).unwrap_or(0);
+            ut + st
+        };
+
+        type RoundMetrics910 = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, u64);
+        let run_round = |mgr: &mut Q4SlotCacheManager,
+                         gpu: &mut Qwen4GpuEngine,
+                         pmode: DiskRestorePipelineMode,
+                         cold_cache: bool|
+         -> RoundMetrics910 {
+            if let Some(ref mut ds) = mgr.disk_park {
+                ds.set_restore_strategy(DiskRestoreStrategy::DirectSplitRead);
+                ds.set_sha256_backend(Sha256Backend::Auto);
+                ds.set_sha256_verify_threads(4);
+                ds.set_restore_pipeline_mode(pmode);
+            }
+            let mut ttft_v = Vec::with_capacity(alt_restores);
+            let mut cpu_wall_v = Vec::with_capacity(alt_restores);
+            let mut read_v = Vec::with_capacity(alt_restores);
+            let mut sha_v = Vec::with_capacity(alt_restores);
+            let mut qwait_v = Vec::with_capacity(alt_restores);
+            let ct0 = read_cpu_ticks();
+            for turn in 0..alt_restores {
+                let (prompt_ext, expected_tok0) = if turn % 2 == 0 {
+                    (&p_b_ext, cold_b_tok0)
+                } else {
+                    (&p_a_ext, cold_a_tok0)
+                };
+                mgr.slots.release_free(0);
+                if cold_cache {
+                    if let Some(ref ds) = mgr.disk_park {
+                        ds.drop_all_page_caches();
+                    }
+                }
+                let t0 = Instant::now();
+                let (slot, reuse_len, _) = mgr
+                    .acquire_and_prepare_respelled(gpu, prompt_ext, None)
+                    .unwrap();
+                assert_eq!((slot, reuse_len), (0, prompt_len));
+                let tm = mgr
+                    .disk_park
+                    .as_ref()
+                    .map(|d| d.last_restore_timings())
+                    .unwrap_or_default();
+                let tok0 = gpu.prefill_slot_chunk(0, &suffix_128, true).unwrap();
+                let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(tok0, expected_tok0, "0-ULP mismatch under {pmode:?}!");
+                ttft_v.push(ttft_ms);
+                cpu_wall_v.push(tm.total_ms);
+                read_v.push(tm.read_ms);
+                sha_v.push(tm.sha_ms);
+                qwait_v.push(tm.queue_wait_ms);
+            }
+            let ct1 = read_cpu_ticks();
+            (
+                ttft_v,
+                cpu_wall_v,
+                read_v,
+                sha_v,
+                qwait_v,
+                ct1.saturating_sub(ct0),
+            )
+        };
+
+        // Warmup 1 short pass
+        let _ = run_round(
+            &mut mgr,
+            &mut gpu,
+            DiskRestorePipelineMode::PostRead4T,
+            false,
+        );
+
+        for &(cmp_name, base_mode) in &[
+            ("A_vs_B", DiskRestorePipelineMode::PostRead4T),
+            ("C_vs_B", DiskRestorePipelineMode::ChunkedPostRead4T),
+        ] {
+            for &(cache_name, is_cold) in &[("warm", false), ("cold", true)] {
+                let (mut a_tt, mut b_tt) = (Vec::new(), Vec::new());
+                let (mut a_cw, mut b_cw) = (Vec::new(), Vec::new());
+                let (mut a_rd, mut b_rd) = (Vec::new(), Vec::new());
+                let (mut a_sh, mut b_sh) = (Vec::new(), Vec::new());
+                let (mut b_qw, mut a_ct, mut b_ct) = (Vec::new(), Vec::new(), Vec::new());
+                let mut wins_ttft = 0usize;
+                for r in 0..rounds {
+                    let (ra, rb) = if r % 2 == 0 {
+                        (
+                            run_round(&mut mgr, &mut gpu, base_mode, is_cold),
+                            run_round(
+                                &mut mgr,
+                                &mut gpu,
+                                DiskRestorePipelineMode::PipelinedRead1Sha3,
+                                is_cold,
+                            ),
+                        )
+                    } else {
+                        let rb = run_round(
+                            &mut mgr,
+                            &mut gpu,
+                            DiskRestorePipelineMode::PipelinedRead1Sha3,
+                            is_cold,
+                        );
+                        let ra = run_round(&mut mgr, &mut gpu, base_mode, is_cold);
+                        (ra, rb)
+                    };
+                    let mut at_s = ra.0.clone();
+                    let mut bt_s = rb.0.clone();
+                    if med(&mut bt_s) < med(&mut at_s) {
+                        wins_ttft += 1;
+                    }
+                    a_tt.extend(ra.0);
+                    b_tt.extend(rb.0);
+                    a_cw.extend(ra.1);
+                    b_cw.extend(rb.1);
+                    a_rd.extend(ra.2);
+                    b_rd.extend(rb.2);
+                    a_sh.extend(ra.3);
+                    b_sh.extend(rb.3);
+                    b_qw.extend(rb.4);
+                    a_ct.push(ra.5 as f64);
+                    b_ct.push(rb.5 as f64);
+                }
+                let mat = med(&mut a_tt);
+                let mbt = med(&mut b_tt);
+                let pat = p95(&mut a_tt);
+                let pbt = p95(&mut b_tt);
+                let mac = med(&mut a_cw);
+                let mbc = med(&mut b_cw);
+                let mact = med(&mut a_ct);
+                let mbct = med(&mut b_ct);
+                println!(
+                    "[910-ALT-2CONV {cmp_name} {cache_name} kv={kv_label} len={prompt_len} n={}] \
+                     ttft_med: {mat:.2} -> {mbt:.2} ms ({:+.2}%, {wins_ttft}/{rounds}) | \
+                     ttft_p95: {pat:.2} -> {pbt:.2} ms ({:+.2}%) | \
+                     cpu_wall: {mac:.2} -> {mbc:.2} ms ({:+.2}%) | \
+                     read={:.1}->{:.1}ms sha_tail={:.1}->{:.1}ms qwait={:.2}ms | \
+                     cpu_ticks={mact:.0}->{mbct:.0} ({:+.2}%)",
+                    rounds * alt_restores,
+                    (mbt - mat) / mat * 100.0,
+                    (pbt - pat) / pat * 100.0,
+                    (mbc - mac) / mac * 100.0,
+                    med(&mut a_rd),
+                    med(&mut b_rd),
+                    med(&mut a_sh),
+                    med(&mut b_sh),
+                    med(&mut b_qw),
+                    if mact > 0.0 {
+                        (mbct - mact) / mact * 100.0
+                    } else {
+                        0.0
+                    },
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&disk_dir);
+    }
 }
