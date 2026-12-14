@@ -83,6 +83,16 @@ impl Q4BoundedKvRuntime {
         phys_cap: usize,
         layers: &[super::Q4LayerGpu],
     ) -> Result<Self, String> {
+        frame.validate()?;
+        let min_phys = frame
+            .checked_phys_cap()
+            .ok_or_else(|| format!("Q4BoundedKvRuntime: frame {frame:?} phys_cap overflow"))?;
+        if phys_cap < min_phys || phys_cap > i32::MAX as usize {
+            return Err(format!(
+                "Q4BoundedKvRuntime: invalid phys_cap={phys_cap} (expected [{min_phys} ..= {}])",
+                i32::MAX
+            ));
+        }
         let mut layer_to_qsa = [None; super::Q4_LAYERS];
         let mut qsa_idx = 0usize;
         for (l, ly) in layers.iter().enumerate() {
@@ -93,20 +103,32 @@ impl Q4BoundedKvRuntime {
         }
         debug_assert_eq!(qsa_idx, Q4_LAYERS / 4);
 
-        let ones = vec![1.0f32; phys_cap * 2];
+        let meta_elems = phys_cap
+            .checked_mul(2)
+            .ok_or("Q4BoundedKvRuntime: meta_elems overflow")?;
+        let meta_bytes = BoundedMergeFrame::checked_alloc_bytes(phys_cap, 2, 1, 4)
+            .ok_or("Q4BoundedKvRuntime: meta_bytes overflow")?;
+        let sum_bytes = BoundedMergeFrame::checked_alloc_bytes(frame.summary_slots, 2, 256, 4)
+            .ok_or("Q4BoundedKvRuntime: d_sum_k_unit overflow")?;
+        let best_j_bytes = BoundedMergeFrame::checked_alloc_bytes(frame.headroom, 2, 1, 4)
+            .ok_or("Q4BoundedKvRuntime: d_best_j overflow")?;
+        let stage_bytes = BoundedMergeFrame::checked_alloc_bytes(frame.recent_window, 2, 256, 4)
+            .ok_or("Q4BoundedKvRuntime: d_stage overflow")?;
+
+        let ones = vec![1.0f32; meta_elems];
         let ones_bytes =
-            unsafe { core::slice::from_raw_parts(ones.as_ptr().cast::<u8>(), ones.len() * 4) };
+            unsafe { core::slice::from_raw_parts(ones.as_ptr().cast::<u8>(), meta_bytes) };
         let mut slot_weight = Vec::with_capacity(qsa_idx);
         let mut slot_bias = Vec::with_capacity(qsa_idx);
         for _ in 0..qsa_idx {
             slot_weight.push(DeviceBuf::from_host_bytes(ctx, ones_bytes)?);
-            slot_bias.push(DeviceBuf::alloc_zeroed(ctx, phys_cap * 2 * 4)?);
+            slot_bias.push(DeviceBuf::alloc_zeroed(ctx, meta_bytes)?);
         }
 
-        let d_sum_k_unit = DeviceBuf::alloc_zeroed(ctx, 2 * frame.summary_slots * 256 * 4)?;
-        let d_best_j = DeviceBuf::alloc_zeroed(ctx, 2 * frame.headroom * 4)?;
-        let d_stage_k = DeviceBuf::alloc_zeroed(ctx, 2 * frame.recent_window * 256 * 4)?;
-        let d_stage_v = DeviceBuf::alloc_zeroed(ctx, 2 * frame.recent_window * 256 * 4)?;
+        let d_sum_k_unit = DeviceBuf::alloc_zeroed(ctx, sum_bytes)?;
+        let d_best_j = DeviceBuf::alloc_zeroed(ctx, best_j_bytes)?;
+        let d_stage_k = DeviceBuf::alloc_zeroed(ctx, stage_bytes)?;
+        let d_stage_v = DeviceBuf::alloc_zeroed(ctx, stage_bytes)?;
         let d_qsa_step_meta = DeviceBuf::alloc_zeroed(ctx, 2 * 4)?;
 
         Ok(Self {
@@ -169,10 +191,15 @@ pub(super) fn resolve_qwen4_bounded_kv(
         return Ok(None);
     }
     let frame = BoundedMergeFrame::from_env()?;
-    if max_ctx <= frame.capacity() {
+    let cap = frame
+        .checked_capacity()
+        .ok_or_else(|| format!("invalid BoundedMergeFrame {frame:?}: capacity overflow"))?;
+    if max_ctx <= cap {
         return Ok(None);
     }
-    let phys_cap = frame.capacity() + 16;
+    let phys_cap = frame
+        .checked_phys_cap()
+        .ok_or_else(|| format!("invalid BoundedMergeFrame {frame:?}: phys_cap overflow"))?;
     Ok(Some((frame, phys_cap)))
 }
 
@@ -253,10 +280,18 @@ impl Qwen4GpuEngine {
             .ok_or("cubin lacks q4_bkv_* kernels required for --bounded-kv merge")?;
         let bkv = self.bounded_kv.as_ref().unwrap();
         let frame = bkv.frame;
-        let mut s_i32 = frame.sinks as i32;
-        let mut m_i32 = frame.summary_slots as i32;
-        let mut w_i32 = frame.recent_window as i32;
-        let mut h_i32 = frame.headroom as i32;
+        let mut s_i32 = i32::try_from(frame.sinks).map_err(|_| "bounded_kv sinks > i32::MAX")?;
+        let mut m_i32 = i32::try_from(frame.summary_slots)
+            .map_err(|_| "bounded_kv summary_slots > i32::MAX")?;
+        let mut w_i32 = i32::try_from(frame.recent_window)
+            .map_err(|_| "bounded_kv recent_window > i32::MAX")?;
+        let mut h_i32 =
+            i32::try_from(frame.headroom).map_err(|_| "bounded_kv headroom > i32::MAX")?;
+        let m_u32 = u32::try_from(frame.summary_slots)
+            .map_err(|_| "bounded_kv summary_slots > u32::MAX")?;
+        let w_u32 = u32::try_from(frame.recent_window)
+            .map_err(|_| "bounded_kv recent_window > u32::MAX")?;
+        let h_u32 = u32::try_from(frame.headroom).map_err(|_| "bounded_kv headroom > u32::MAX")?;
         let mut kv_mode = self.kv_mode;
         let mut sum_u = bkv.d_sum_k_unit.ptr;
         let mut best_j = bkv.d_best_j.ptr;
@@ -293,13 +328,7 @@ impl Qwen4GpuEngine {
                     (&mut m_i32 as *mut i32).cast(),
                     (&mut kv_mode as *mut i32).cast(),
                 ];
-                self.launch_pdl(
-                    fns.prep_summary_fp32,
-                    2,
-                    frame.summary_slots as u32,
-                    256,
-                    &mut a1,
-                )?;
+                self.launch_pdl(fns.prep_summary_fp32, 2, m_u32, 256, &mut a1)?;
             }
             // 2. Cosine argmax assignment for H evicted tokens
             {
@@ -313,13 +342,7 @@ impl Qwen4GpuEngine {
                     (&mut h_i32 as *mut i32).cast(),
                     (&mut kv_mode as *mut i32).cast(),
                 ];
-                self.launch_pdl(
-                    fns.assign_cosine,
-                    2,
-                    (frame.headroom as u32).div_ceil(8),
-                    256,
-                    &mut a2,
-                )?;
+                self.launch_pdl(fns.assign_cosine, 2, h_u32.div_ceil(8), 256, &mut a2)?;
             }
             // 3. Deterministic multiplicity-weighted merge + slot_bias = ln(w_j)
             {
@@ -336,7 +359,7 @@ impl Qwen4GpuEngine {
                     (&mut h_i32 as *mut i32).cast(),
                     (&mut kv_mode as *mut i32).cast(),
                 ];
-                self.launch_pdl(fns.apply_merge, 2, frame.summary_slots as u32, 256, &mut a3)?;
+                self.launch_pdl(fns.apply_merge, 2, m_u32, 256, &mut a3)?;
             }
             // 4A. Stage shifted recent window with Rotary-Only ReAttention (-H on d < 64)
             {
@@ -354,7 +377,7 @@ impl Qwen4GpuEngine {
                     (&mut h_i32 as *mut i32).cast(),
                     (&mut kv_mode as *mut i32).cast(),
                 ];
-                self.launch_pdl(fns.shift_stage, 2, frame.recent_window as u32, 256, &mut a4)?;
+                self.launch_pdl(fns.shift_stage, 2, w_u32, 256, &mut a4)?;
             }
             // 4B. Commit staged shifted window into [S+M .. S+M+W)
             {
@@ -372,13 +395,7 @@ impl Qwen4GpuEngine {
                     (&mut w_i32 as *mut i32).cast(),
                     (&mut kv_mode as *mut i32).cast(),
                 ];
-                self.launch_pdl(
-                    fns.shift_commit,
-                    2,
-                    frame.recent_window as u32,
-                    256,
-                    &mut a5,
-                )?;
+                self.launch_pdl(fns.shift_commit, 2, w_u32, 256, &mut a5)?;
             }
         }
         if let Some(ref mut bkv_mut) = self.bounded_kv {
@@ -737,8 +754,9 @@ mod gpu_tests {
         );
         ctx.sync_compute().unwrap();
 
-        // Run CPU reference compaction & verify exact multiplicity + NoPE bit-exactness!
-        cpu.compact_once(&inv_freq);
+        // CPU reference already auto-compacted on token `cap` (#887); verify exact multiplicity + NoPE!
+        assert_eq!(cpu.compactions, 1);
+        assert_eq!(cpu.eff_pos, frame.post_compact_occ());
         let mut gpu_sw = vec![0.0f32; cap * 2];
         let mut gpu_sb = vec![0.0f32; cap * 2];
         d_sw.copy_to_host_f32(&mut gpu_sw).unwrap();
@@ -925,5 +943,167 @@ mod gpu_tests {
         );
         assert!(dec_err < 1e-4, "decode_bias diff too large: {dec_err}");
         assert!(pf_err < 1e-4, "prefill_bias diff too large: {pf_err}");
+
+        // Gate 3 (#888): Qwen4 INT8 (`kv_mode = 1`) shared-scale requantization counterexample!
+        // Vector `K[0]=127, K[32]=127, K[64]=100`, `scale=1.0`, `delta_pos=-512`:
+        // 1. After `q4_bkv_shift_stage`, FP32 staged NoPE `stage_k[64]` is BIT-EXACT `100.0`.
+        // 2. After `q4_bkv_shift_commit` (`kv_mode = 1`), shared FP16 scale increases from `1.0`
+        //    to `~1.076171875` (`|k'[32]|/127`), so `K[64]` requantizes (`100 -> 93`) with
+        //    reconstructed error `|93 * new_scale - 100.0| <= 0.5 * new_scale` (half-LSB bound).
+        // 3. On head 1 (`K[0]=10, K[32]=10, K[64]=127`, `scale=1.0`), `kmax` is unchanged (`127.0`),
+        //    so `K[64]` remains bit-exact `127` with `new_scale == 1.0`.
+        {
+            let i8_frame = BoundedMergeFrame {
+                sinks: 2,
+                summary_slots: 2,
+                recent_window: 1,
+                headroom: 512,
+            };
+            let i8_cap = i8_frame.capacity(); // 517
+            let src_slot = i8_frame.sinks + i8_frame.summary_slots + i8_frame.headroom; // 516
+            let dst_slot = i8_frame.sinks + i8_frame.summary_slots; // 4
+
+            let mut k_i8 = vec![0i8; i8_cap * 2 * 256];
+            let v_i8 = vec![0i8; i8_cap * 2 * 256];
+            let mut k_sc = vec![f32_to_f16_bits(1.0); i8_cap * 2];
+            let v_sc = vec![f32_to_f16_bits(1.0); i8_cap * 2];
+
+            // Head 0: `#888` counterexample (`K[0]=127, K[32]=127, K[64]=100`, `scale=1.0`)
+            let h0_base = (src_slot * 2) * 256;
+            k_i8[h0_base] = 127;
+            k_i8[h0_base + 32] = 127;
+            k_i8[h0_base + 64] = 100;
+            // Head 1: unchanged-scale control (`K[0]=10, K[32]=10, K[64]=127`, `scale=1.0`)
+            let h1_base = (src_slot * 2 + 1) * 256;
+            k_i8[h1_base] = 10;
+            k_i8[h1_base + 32] = 10;
+            k_i8[h1_base + 64] = 127;
+            k_sc[src_slot * 2] = f32_to_f16_bits(1.0);
+            k_sc[src_slot * 2 + 1] = f32_to_f16_bits(1.0);
+
+            let d_ki8 = DeviceBuf::from_host_bytes(&ctx, unsafe {
+                core::slice::from_raw_parts(k_i8.as_ptr().cast::<u8>(), k_i8.len())
+            })
+            .unwrap();
+            let d_vi8 = DeviceBuf::from_host_bytes(&ctx, unsafe {
+                core::slice::from_raw_parts(v_i8.as_ptr().cast::<u8>(), v_i8.len())
+            })
+            .unwrap();
+            let d_ksc = DeviceBuf::from_host_bytes(&ctx, unsafe {
+                core::slice::from_raw_parts(k_sc.as_ptr().cast::<u8>(), k_sc.len() * 2)
+            })
+            .unwrap();
+            let d_vsc = DeviceBuf::from_host_bytes(&ctx, unsafe {
+                core::slice::from_raw_parts(v_sc.as_ptr().cast::<u8>(), v_sc.len() * 2)
+            })
+            .unwrap();
+            let d_sw8 = DeviceBuf::alloc_zeroed(&ctx, i8_cap * 2 * 4).unwrap();
+            let d_sb8 = DeviceBuf::alloc_zeroed(&ctx, i8_cap * 2 * 4).unwrap();
+            let d_sk8 = DeviceBuf::alloc_zeroed(&ctx, 2 * 256 * 4).unwrap();
+            let d_sv8 = DeviceBuf::alloc_zeroed(&ctx, 2 * 256 * 4).unwrap();
+
+            let mut kc8 = d_ki8.ptr;
+            let mut vc8 = d_vi8.ptr;
+            let mut ks8 = d_ksc.ptr;
+            let mut vs8 = d_vsc.ptr;
+            let mut sw8 = d_sw8.ptr;
+            let mut sb8 = d_sb8.ptr;
+            let mut sk8 = d_sk8.ptr;
+            let mut sv8 = d_sv8.ptr;
+            let mut s8 = i8_frame.sinks as i32;
+            let mut m8 = i8_frame.summary_slots as i32;
+            let mut w8 = i8_frame.recent_window as i32;
+            let mut h8 = i8_frame.headroom as i32;
+            let mut km8 = 1i32;
+
+            let mut stg_args: [*mut c_void; 12] = [
+                (&mut kc8 as *mut _) as *mut c_void,
+                (&mut vc8 as *mut _) as *mut c_void,
+                (&mut ks8 as *mut _) as *mut c_void,
+                (&mut vs8 as *mut _) as *mut c_void,
+                (&mut ifr as *mut _) as *mut c_void,
+                (&mut sk8 as *mut _) as *mut c_void,
+                (&mut sv8 as *mut _) as *mut c_void,
+                (&mut s8 as *mut _) as *mut c_void,
+                (&mut m8 as *mut _) as *mut c_void,
+                (&mut w8 as *mut _) as *mut c_void,
+                (&mut h8 as *mut _) as *mut c_void,
+                (&mut km8 as *mut _) as *mut c_void,
+            ];
+            launch(fns.shift_stage, 2, 1, 256, &mut stg_args);
+
+            let mut cmt_args: [*mut c_void; 12] = [
+                (&mut kc8 as *mut _) as *mut c_void,
+                (&mut vc8 as *mut _) as *mut c_void,
+                (&mut ks8 as *mut _) as *mut c_void,
+                (&mut vs8 as *mut _) as *mut c_void,
+                (&mut sw8 as *mut _) as *mut c_void,
+                (&mut sb8 as *mut _) as *mut c_void,
+                (&mut sk8 as *mut _) as *mut c_void,
+                (&mut sv8 as *mut _) as *mut c_void,
+                (&mut s8 as *mut _) as *mut c_void,
+                (&mut m8 as *mut _) as *mut c_void,
+                (&mut w8 as *mut _) as *mut c_void,
+                (&mut km8 as *mut _) as *mut c_void,
+            ];
+            launch(fns.shift_commit, 2, 1, 256, &mut cmt_args);
+            ctx.sync_compute().unwrap();
+
+            let mut stage_k_host = vec![0.0f32; 2 * 256];
+            d_sk8.copy_to_host_f32(&mut stage_k_host).unwrap();
+            // FP32 staged NoPE coord [64] is BIT-EXACT 100.0 after rotary-only shift!
+            assert_eq!(stage_k_host[64].to_bits(), 100.0f32.to_bits());
+            assert!(
+                stage_k_host[32].abs() > 136.0,
+                "expected rotated K[32] magnitude > 136, got {}",
+                stage_k_host[32]
+            );
+
+            let mut k_i8_after = vec![0i8; i8_cap * 2 * 256];
+            let mut k_sc_after = vec![0u16; i8_cap * 2];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(
+                        k_i8_after.as_mut_ptr().cast(),
+                        d_ki8.ptr,
+                        k_i8_after.len(),
+                    ),
+                    "DtoH(k_i8_after_888)",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(
+                        k_sc_after.as_mut_ptr().cast(),
+                        d_ksc.ptr,
+                        k_sc_after.len() * 2,
+                    ),
+                    "DtoH(k_sc_after_888)",
+                )
+                .unwrap();
+            }
+
+            // Head 0: shared FP16 scale increased, NoPE K[64] requantized within half-LSB!
+            let dst_h0 = (dst_slot * 2) * 256;
+            let new_scale_h0 = f16_bits_to_f32(k_sc_after[dst_slot * 2]);
+            let q_nope_h0 = k_i8_after[dst_h0 + 64];
+            let recon_h0 = (q_nope_h0 as f32) * new_scale_h0;
+            let abs_err_h0 = (recon_h0 - 100.0).abs();
+            println!(
+                "[#888 Gate 3 INT8] h0: new_scale={new_scale_h0:.9} q_nope={q_nope_h0} recon={recon_h0:.9} abs_err={abs_err_h0:.6} (half_lsb={:.6})",
+                0.5 * new_scale_h0
+            );
+            assert!(new_scale_h0 > 1.07 && new_scale_h0 < 1.08);
+            assert_eq!(q_nope_h0, 93);
+            assert!(
+                abs_err_h0 <= 0.5 * new_scale_h0,
+                "INT8 shared-scale NoPE requant error {abs_err_h0} exceeded half-LSB {}",
+                0.5 * new_scale_h0
+            );
+
+            // Head 1: kmax unchanged (127.0) -> exact bit-for-bit code + scale preservation!
+            let dst_h1 = (dst_slot * 2 + 1) * 256;
+            assert_eq!(k_sc_after[dst_slot * 2 + 1], f32_to_f16_bits(1.0));
+            assert_eq!(k_i8_after[dst_h1 + 64], 127);
+        }
     }
 }
