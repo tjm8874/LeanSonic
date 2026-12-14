@@ -194,7 +194,9 @@ impl AlignedBuf4K {
 
 impl Drop for AlignedBuf4K {
     fn drop(&mut self) {
-        unsafe { dealloc(self.ptr, self.layout) };
+        if !self.ptr.is_null() {
+            unsafe { dealloc(self.ptr, self.layout) };
+        }
     }
 }
 
@@ -788,6 +790,13 @@ mod linux_iouring {
         slots: Vec<InflightSlot>,
         free_stack: Vec<u16>,
         generation: u32,
+        /// Issue `#849`: Once a fatal non-retryable `io_uring_enter` failure leaves ring submission
+        /// state indeterminate, poison and retire the ring permanently so it is never reused.
+        poisoned: bool,
+        /// Number of accepted-in-flight SQEs that remained un-reaped if draining itself failed
+        /// fatally; if `> 0`, `Drop` intentionally keeps `bounce_pool` alive so kernel DMA never
+        /// touches freed memory.
+        unreaped_on_poison: usize,
     }
 
     // SAFETY: Exclusively accessed under `Mutex<Option<SsdIoUringEngine>>` (no `SINGLE_ISSUER`
@@ -947,12 +956,19 @@ mod linux_iouring {
                 slots: vec![InflightSlot::default(); qd],
                 free_stack,
                 generation: 0,
+                poisoned: false,
+                unreaped_on_poison: 0,
             })
         }
 
         #[inline]
         pub(super) fn qd(&self) -> usize {
             self.qd
+        }
+
+        #[inline]
+        pub(super) fn is_poisoned(&self) -> bool {
+            self.poisoned
         }
 
         #[inline]
@@ -1058,9 +1074,15 @@ mod linux_iouring {
             reaped
         }
 
-        /// Executes one verify-window miss batch over a single bounded `io_uring` ring (`#834`).
-        /// Returns `(io_bytes_total, peak_in_flight)`. On any error, drains ALL submitted in-flight
-        /// CQEs before returning `Err` so no bounce slot is ever reused or freed while in flight.
+        /// Executes one verify-window miss batch over a single bounded `io_uring` ring (`#834`, `#849`).
+        /// Returns `(io_bytes_total, peak_in_flight)`.
+        ///
+        /// Issue `#849` invariant (`engram_iouring_submit_failure_drain_termination_849`):
+        /// strictly separates `queued` (written to SQ ring, not yet accepted by kernel) from
+        /// `accepted_in_flight` (accepted by `io_uring_enter` and awaiting CQE). On any fatal
+        /// non-retryable `io_uring_enter` failure, unsubmitted SQEs are excluded from the CQE
+        /// wait count, ONLY `accepted_in_flight` completions are drained, and the ring is marked
+        /// `poisoned = true` so it is retired and never reused.
         pub(super) fn execute(
             &mut self,
             io_ctx: &SsdIoContext,
@@ -1068,6 +1090,9 @@ mod linux_iouring {
             order: &[usize],
             out: &mut [u8],
         ) -> Result<(u64, usize), String> {
+            if self.poisoned {
+                return Err("io_uring ring is poisoned and cannot be reused".to_string());
+            }
             let n_jobs = jobs.len();
             if n_jobs == 0 {
                 return Ok((0, 0));
@@ -1083,12 +1108,12 @@ mod linux_iouring {
             let cur_gen = self.generation;
 
             let mut next_ord = 0usize;
-            let mut in_flight = 0usize;
+            let mut accepted_in_flight = 0usize;
             let mut peak_in_flight = 0usize;
             let mut io_bytes_total = 0u64;
             let mut first_err: Option<String> = None;
 
-            while (first_err.is_none() && next_ord < n_jobs) || in_flight > 0 {
+            while (first_err.is_none() && next_ord < n_jobs) || accepted_in_flight > 0 {
                 let mut sq_tail = self.sq_tail_atomic().load(Ordering::Relaxed);
                 let mut queued: u32 = 0;
 
@@ -1159,28 +1184,30 @@ mod linux_iouring {
                         delta,
                         aligned_len,
                     };
-                    in_flight += 1;
-                    if in_flight > peak_in_flight {
-                        peak_in_flight = in_flight;
-                    }
                 }
 
                 if queued > 0 {
                     self.sq_tail_atomic().store(sq_tail, Ordering::Release);
                 }
 
-                if in_flight == 0 && queued == 0 {
+                if accepted_in_flight == 0 && queued == 0 {
                     break;
                 }
 
-                // Submit queued SQEs and wait for at least 1 CQE (or drain all on error/tail).
+                // Submit queued SQEs and reap ONLY accepted completions (`#849`).
                 let mut rem_submit = queued;
-                let want_min_complete: u32 = if first_err.is_some() {
-                    in_flight.min(u32::MAX as usize) as u32
-                } else {
-                    1
-                };
+                let mut fatal_enter_err = false;
                 loop {
+                    let want_min_complete: u32 = if first_err.is_some() {
+                        accepted_in_flight.min(u32::MAX as usize) as u32
+                    } else if rem_submit > 0 || accepted_in_flight > 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    if rem_submit == 0 && want_min_complete == 0 {
+                        break;
+                    }
                     let flags = if want_min_complete > 0 {
                         IORING_ENTER_GETEVENTS
                     } else {
@@ -1198,20 +1225,23 @@ mod linux_iouring {
                         )
                     };
                     if ret >= 0 {
-                        let submitted = ret as u32;
-                        rem_submit = rem_submit.saturating_sub(submitted);
-                        if rem_submit == 0 {
-                            break;
+                        let submitted = (ret as u32).min(rem_submit);
+                        rem_submit -= submitted;
+                        accepted_in_flight += submitted as usize;
+                        if accepted_in_flight > peak_in_flight {
+                            peak_in_flight = accepted_in_flight;
                         }
-                        // Partial submit: reap ready CQEs to free kernel resources, then continue.
                         let _ = self.reap_ready(
                             cur_gen,
                             rb,
                             out,
-                            &mut in_flight,
+                            &mut accepted_in_flight,
                             &mut io_bytes_total,
                             &mut first_err,
                         );
+                        if rem_submit == 0 {
+                            break;
+                        }
                         continue;
                     }
                     let err = io::Error::last_os_error();
@@ -1224,31 +1254,70 @@ mod linux_iouring {
                             cur_gen,
                             rb,
                             out,
-                            &mut in_flight,
+                            &mut accepted_in_flight,
                             &mut io_bytes_total,
                             &mut first_err,
                         );
-                        if in_flight == 0 && rem_submit == 0 {
+                        if accepted_in_flight == 0 && rem_submit == 0 {
                             break;
                         }
                         continue;
                     }
-                    // Fatal enter error: unsubmitted SQEs were never consumed; mark them released
-                    // only after reaping already-submitted completions.
+                    // Fatal non-retryable enter error (`#849`):
+                    // 1. Poison ring permanently (indeterminate SQ ring tail / unsubmitted slots).
+                    // 2. Exclude unsubmitted `rem_submit` from wait set (never produces CQEs).
+                    // 3. Reap ready CQEs and drain ONLY `accepted_in_flight` completions.
+                    self.poisoned = true;
                     if first_err.is_none() {
                         first_err = Some(format!("io_uring_enter failed: {err}"));
                     }
+                    let _ = self.reap_ready(
+                        cur_gen,
+                        rb,
+                        out,
+                        &mut accepted_in_flight,
+                        &mut io_bytes_total,
+                        &mut first_err,
+                    );
+                    fatal_enter_err = true;
                     break;
                 }
 
-                let _ = self.reap_ready(
-                    cur_gen,
-                    rb,
-                    out,
-                    &mut in_flight,
-                    &mut io_bytes_total,
-                    &mut first_err,
-                );
+                // If a fatal submit error occurred while `accepted_in_flight > 0`, perform a
+                // bounded drain-only pass (`to_submit = 0`) for ONLY the accepted completions.
+                if fatal_enter_err {
+                    while accepted_in_flight > 0 {
+                        let want = accepted_in_flight.min(u32::MAX as usize) as u32;
+                        let ret = unsafe {
+                            syscall(
+                                SYS_IO_URING_ENTER,
+                                self.ring_fd as c_long,
+                                0 as c_long,
+                                want as c_long,
+                                IORING_ENTER_GETEVENTS as c_long,
+                                core::ptr::null::<c_void>(),
+                                0usize as c_long,
+                            )
+                        };
+                        let _ = self.reap_ready(
+                            cur_gen,
+                            rb,
+                            out,
+                            &mut accepted_in_flight,
+                            &mut io_bytes_total,
+                            &mut first_err,
+                        );
+                        if ret < 0 {
+                            let raw = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                            if raw == EINTR || raw == EBUSY || raw == EAGAIN {
+                                continue;
+                            }
+                            self.unreaped_on_poison = accepted_in_flight;
+                            break;
+                        }
+                    }
+                    break;
+                }
             }
 
             if let Some(err) = first_err {
@@ -1260,6 +1329,11 @@ mod linux_iouring {
 
     impl Drop for SsdIoUringEngine {
         fn drop(&mut self) {
+            // If draining already-accepted kernel I/Os failed fatally, keep the bounce pool
+            // allocation alive rather than freeing memory the kernel could still write into.
+            if self.unreaped_on_poison > 0 {
+                self.bounce_pool.ptr = core::ptr::null_mut();
+            }
             unsafe {
                 let _ = munmap(self.sqes_ptr.cast(), self.sqes_len);
                 if !self.single_mmap {
@@ -1269,6 +1343,115 @@ mod linux_iouring {
                 let _ = close(self.ring_fd);
             }
         }
+    }
+}
+
+/// Platform-independent submit/drain outcome mirroring `SsdIoUringEngine::execute`
+/// (`#849`, proven in `EngramPrefetch.lean::engram_iouring_submit_failure_drain_termination_849`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IoUringSubmitDrainOutcome {
+    pub accepted_total: usize,
+    pub reaped_total: usize,
+    pub unsubmitted_total: usize,
+    pub ring_poisoned: bool,
+    pub commit_allowed: bool,
+    pub err: Option<String>,
+}
+
+/// Executes the exact `#849` `(queued, accepted_in_flight, reaped)` submit-and-drain state
+/// machine against injectable `enter_fn(to_submit, min_complete)` and `reap_fn()`.
+pub fn simulate_iouring_submit_drain<FEnter, FReap>(
+    queued: usize,
+    mut enter_fn: FEnter,
+    mut reap_fn: FReap,
+) -> IoUringSubmitDrainOutcome
+where
+    FEnter: FnMut(usize, usize) -> Result<usize, i32>,
+    FReap: FnMut() -> usize,
+{
+    let mut rem_submit = queued;
+    let mut accepted_total = 0usize;
+    let mut accepted_in_flight = 0usize;
+    let mut reaped_total = 0usize;
+    let mut ring_poisoned = false;
+    let mut first_err: Option<String> = None;
+
+    const SIM_EINTR: i32 = 4;
+    const SIM_EAGAIN: i32 = 11;
+    const SIM_EBUSY: i32 = 16;
+
+    loop {
+        let want_min_complete = if first_err.is_some() {
+            accepted_in_flight
+        } else if rem_submit > 0 || accepted_in_flight > 0 {
+            1
+        } else {
+            0
+        };
+        if rem_submit == 0 && want_min_complete == 0 {
+            break;
+        }
+        match enter_fn(rem_submit, want_min_complete) {
+            Ok(submitted_raw) => {
+                let submitted = submitted_raw.min(rem_submit);
+                rem_submit -= submitted;
+                accepted_total += submitted;
+                accepted_in_flight += submitted;
+                let r = reap_fn().min(accepted_in_flight);
+                accepted_in_flight -= r;
+                reaped_total += r;
+                if rem_submit == 0 && accepted_in_flight == 0 {
+                    break;
+                }
+            }
+            Err(errno) if errno == SIM_EINTR => continue,
+            Err(errno) if errno == SIM_EAGAIN || errno == SIM_EBUSY => {
+                let r = reap_fn().min(accepted_in_flight);
+                accepted_in_flight -= r;
+                reaped_total += r;
+                if rem_submit == 0 && accepted_in_flight == 0 {
+                    break;
+                }
+            }
+            Err(errno) => {
+                ring_poisoned = true;
+                first_err = Some(format!("io_uring_enter failed: errno={errno}"));
+                let r = reap_fn().min(accepted_in_flight);
+                accepted_in_flight -= r;
+                reaped_total += r;
+                break;
+            }
+        }
+    }
+
+    if ring_poisoned {
+        while accepted_in_flight > 0 {
+            match enter_fn(0, accepted_in_flight) {
+                Ok(_) => {
+                    let r = reap_fn().min(accepted_in_flight);
+                    accepted_in_flight -= r;
+                    reaped_total += r;
+                }
+                Err(errno) if errno == SIM_EINTR || errno == SIM_EAGAIN || errno == SIM_EBUSY => {
+                    let r = reap_fn().min(accepted_in_flight);
+                    accepted_in_flight -= r;
+                    reaped_total += r;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let unsubmitted_total = queued.saturating_sub(accepted_total);
+    let commit_allowed =
+        !ring_poisoned && first_err.is_none() && accepted_total == queued && reaped_total == queued;
+    IoUringSubmitDrainOutcome {
+        accepted_total,
+        reaped_total,
+        unsubmitted_total,
+        ring_poisoned,
+        commit_allowed,
+        err: first_err,
     }
 }
 
@@ -1784,97 +1967,101 @@ impl EngramSsdStore {
             ..
         } = &mut *sc;
 
-        let (io_bytes, peak_in_flight, used_iouring): (u64, usize, bool) =
-            if n_misses < threshold || workers <= 1 {
-                let mut tot = 0u64;
-                for (mi, &(shard_idx, row_idx)) in unique_misses.iter().enumerate() {
-                    let dst = &mut raw_buf[mi * rb..(mi + 1) * rb];
-                    tot += self
-                        .io
-                        .read_row_into(shard_idx, row_idx, dst, sync_buf.as_mut())?
-                        as u64;
-                }
-                (tot, 1, false)
-            } else {
-                io_order.clear();
-                io_order.extend(0..n_misses);
-                let io_ref = &self.io;
-                io_order.sort_unstable_by_key(|&mi| {
-                    let (s, r) = unique_misses[mi];
-                    let fidx = io_ref.shard_to_file[s];
-                    let off = io_ref.shards[s].tensor_file_offset + (r as u64) * (rb as u64);
-                    (fidx, off)
-                });
+        let (io_bytes, peak_in_flight, used_iouring): (u64, usize, bool) = if n_misses < threshold
+            || workers <= 1
+        {
+            let mut tot = 0u64;
+            for (mi, &(shard_idx, row_idx)) in unique_misses.iter().enumerate() {
+                let dst = &mut raw_buf[mi * rb..(mi + 1) * rb];
+                tot += self
+                    .io
+                    .read_row_into(shard_idx, row_idx, dst, sync_buf.as_mut())?
+                    as u64;
+            }
+            (tot, 1, false)
+        } else {
+            io_order.clear();
+            io_order.extend(0..n_misses);
+            let io_ref = &self.io;
+            io_order.sort_unstable_by_key(|&mi| {
+                let (s, r) = unique_misses[mi];
+                let fidx = io_ref.shard_to_file[s];
+                let off = io_ref.shards[s].tensor_file_offset + (r as u64) * (rb as u64);
+                (fidx, off)
+            });
 
-                #[cfg(target_os = "linux")]
-                let mut uring_res: Option<Result<(u64, usize), String>> = None;
-                #[cfg(target_os = "linux")]
-                if mode == SsdVerifyGatherMode::IoUring
-                    && self.all_odirect_active()
-                    && !self.uring_disabled.load(Ordering::Relaxed)
-                {
-                    let mut ug = self.uring.lock().unwrap();
-                    if ug.as_ref().is_none_or(|u| u.qd() != workers) {
-                        match linux_iouring::SsdIoUringEngine::new(workers) {
-                            Ok(eng) => *ug = Some(eng),
-                            Err(_) => {
-                                // Fail-closed fallback to persistent sync pread worker pool.
-                                self.uring_disabled.store(true, Ordering::Relaxed);
-                                *ug = None;
-                            }
+            #[cfg(target_os = "linux")]
+            let mut uring_res: Option<Result<(u64, usize), String>> = None;
+            #[cfg(target_os = "linux")]
+            if mode == SsdVerifyGatherMode::IoUring
+                && self.all_odirect_active()
+                && !self.uring_disabled.load(Ordering::Relaxed)
+            {
+                let mut ug = self.uring.lock().unwrap();
+                if ug.as_ref().is_none_or(|u| u.qd() != workers) {
+                    match linux_iouring::SsdIoUringEngine::new(workers) {
+                        Ok(eng) => *ug = Some(eng),
+                        Err(_) => {
+                            // Fail-closed fallback to persistent sync pread worker pool.
+                            self.uring_disabled.store(true, Ordering::Relaxed);
+                            *ug = None;
                         }
                     }
-                    if let Some(eng) = ug.as_mut() {
-                        uring_res = Some(eng.execute(
-                            &self.io,
-                            unique_misses,
-                            io_order,
-                            &mut raw_buf[..need_raw],
-                        ));
-                    }
                 }
+                if let Some(eng) = ug.as_mut() {
+                    let res =
+                        eng.execute(&self.io, unique_misses, io_order, &mut raw_buf[..need_raw]);
+                    if eng.is_poisoned() {
+                        // Issue `#849`: Never reuse a ring whose submission state became
+                        // indeterminate after a fatal `io_uring_enter` failure.
+                        *ug = None;
+                        self.uring_disabled.store(true, Ordering::Relaxed);
+                    }
+                    uring_res = Some(res);
+                }
+            }
 
-                #[cfg(target_os = "linux")]
-                if let Some(res) = uring_res {
-                    let (bytes, peak_qd) = res?;
-                    (bytes, peak_qd, true)
+            #[cfg(target_os = "linux")]
+            if let Some(res) = uring_res {
+                let (bytes, peak_qd) = res?;
+                (bytes, peak_qd, true)
+            } else {
+                let pool_w = if mode == SsdVerifyGatherMode::IoUring {
+                    DEFAULT_VERIFY_PARALLEL_WORKERS
                 } else {
-                    let pool_w = if mode == SsdVerifyGatherMode::IoUring {
-                        DEFAULT_VERIFY_PARALLEL_WORKERS
-                    } else {
-                        workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS)
-                    };
-                    let mut pool_guard = self.pool.lock().unwrap();
-                    if pool_guard.as_ref().is_none_or(|p| p.n_workers != pool_w) {
-                        *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), pool_w)?);
-                    }
-                    let bytes = pool_guard.as_ref().unwrap().execute(
-                        unique_misses,
-                        io_order,
-                        &mut raw_buf[..need_raw],
-                    )?;
-                    (bytes, pool_w.min(n_misses), false)
+                    workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS)
+                };
+                let mut pool_guard = self.pool.lock().unwrap();
+                if pool_guard.as_ref().is_none_or(|p| p.n_workers != pool_w) {
+                    *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), pool_w)?);
                 }
+                let bytes = pool_guard.as_ref().unwrap().execute(
+                    unique_misses,
+                    io_order,
+                    &mut raw_buf[..need_raw],
+                )?;
+                (bytes, pool_w.min(n_misses), false)
+            }
 
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let pool_w = if mode == SsdVerifyGatherMode::IoUring {
-                        DEFAULT_VERIFY_PARALLEL_WORKERS
-                    } else {
-                        workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS)
-                    };
-                    let mut pool_guard = self.pool.lock().unwrap();
-                    if pool_guard.as_ref().is_none_or(|p| p.n_workers != pool_w) {
-                        *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), pool_w)?);
-                    }
-                    let bytes = pool_guard.as_ref().unwrap().execute(
-                        unique_misses,
-                        io_order,
-                        &mut raw_buf[..need_raw],
-                    )?;
-                    (bytes, pool_w.min(n_misses), false)
+            #[cfg(not(target_os = "linux"))]
+            {
+                let pool_w = if mode == SsdVerifyGatherMode::IoUring {
+                    DEFAULT_VERIFY_PARALLEL_WORKERS
+                } else {
+                    workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS)
+                };
+                let mut pool_guard = self.pool.lock().unwrap();
+                if pool_guard.as_ref().is_none_or(|p| p.n_workers != pool_w) {
+                    *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), pool_w)?);
                 }
-            };
+                let bytes = pool_guard.as_ref().unwrap().execute(
+                    unique_misses,
+                    io_order,
+                    &mut raw_buf[..need_raw],
+                )?;
+                (bytes, pool_w.min(n_misses), false)
+            }
+        };
 
         // All disk reads succeeded: commit to CLOCK in exact original discovery order and scatter.
         self.hits
@@ -2187,6 +2374,111 @@ mod tests {
         let _ = std::fs::remove_file(&fpath_fp8);
         let _ = std::fs::remove_file(&fpath_bf16);
         let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    /// Issue `#849` Real Red->Green regression tests:
+    /// 1. First `io_uring_enter` fails fatally on all 8 queued SQEs (`0` accepted) -> must return
+    ///    `Err` immediately without waiting for unsubmitted CQEs, poison the ring, and forbid commit.
+    /// 2. Partial submit accepts `3` of `8` SQEs, then fails fatally on the remaining `5` -> must
+    ///    drain ONLY the `3` accepted completions (never waiting for the `5` unsubmitted SQEs),
+    ///    return `Err`, poison the ring, and forbid cache/history commit.
+    #[test]
+    fn engram_ssd_iouring_submit_failure_drain_termination_849() {
+        use std::cell::Cell;
+
+        // Case 1: All 8 queued SQEs fail on the first `io_uring_enter` (0 accepted, EIO=5).
+        let calls_case1 = Cell::new(0usize);
+        let ready_case1 = Cell::new(0usize);
+        let out1 = simulate_iouring_submit_drain(
+            8,
+            |to_submit, min_complete| {
+                let c = calls_case1.get() + 1;
+                calls_case1.set(c);
+                assert!(
+                    c <= 1,
+                    "must NOT re-enter wait loop after 0-accepted fatal failure!"
+                );
+                assert_eq!(to_submit, 8);
+                assert_eq!(min_complete, 1);
+                Err(5) // EIO
+            },
+            || ready_case1.replace(0),
+        );
+        assert!(out1.err.is_some());
+        assert_eq!(out1.accepted_total, 0);
+        assert_eq!(out1.reaped_total, 0);
+        assert_eq!(out1.unsubmitted_total, 8);
+        assert!(out1.ring_poisoned);
+        assert!(!out1.commit_allowed);
+        assert_eq!(calls_case1.get(), 1);
+
+        // Case 2: First `io_uring_enter` accepts 3 of 8 (1 CQE immediately ready), second fails
+        // fatally (ENOMEM=12) on the remaining 5. Drain loop MUST wait ONLY for the remaining 2
+        // accepted completions (`to_submit = 0, min_complete = 2`), NEVER 7 or 8!
+        let calls_case2 = Cell::new(0usize);
+        let ready_case2 = Cell::new(0usize);
+        let drain_wants = std::cell::RefCell::new(Vec::<(usize, usize)>::new());
+        let out2 = simulate_iouring_submit_drain(
+            8,
+            |to_submit, min_complete| {
+                let c = calls_case2.get() + 1;
+                calls_case2.set(c);
+                assert!(
+                    c <= 4,
+                    "bounded termination violated: too many enter calls ({c})"
+                );
+                match c {
+                    1 => {
+                        assert_eq!(to_submit, 8);
+                        assert_eq!(min_complete, 1);
+                        ready_case2.set(1); // 1 of the 3 accepted completes immediately
+                        Ok(3)
+                    }
+                    2 => {
+                        assert_eq!(to_submit, 5);
+                        assert_eq!(min_complete, 1);
+                        Err(12) // ENOMEM on remaining 5
+                    }
+                    3 => {
+                        // Drain-only pass: MUST request ONLY `to_submit=0, min_complete=2`!
+                        drain_wants.borrow_mut().push((to_submit, min_complete));
+                        assert_eq!(to_submit, 0);
+                        assert_eq!(
+                            min_complete, 2,
+                            "must drain ONLY remaining 2 accepted CQEs, NEVER unsubmitted 5!"
+                        );
+                        ready_case2.set(2);
+                        Ok(0)
+                    }
+                    _ => panic!("unexpected enter call #{c}"),
+                }
+            },
+            || ready_case2.replace(0),
+        );
+        assert!(out2.err.is_some());
+        assert_eq!(out2.accepted_total, 3);
+        assert_eq!(out2.reaped_total, 3);
+        assert_eq!(out2.unsubmitted_total, 5);
+        assert!(out2.ring_poisoned);
+        assert!(!out2.commit_allowed);
+        assert_eq!(&*drain_wants.borrow(), &[(0, 2)]);
+
+        // Case 3 (Control): Clean 8/8 submit & reap allows commit with zero poisoning.
+        let ready_case3 = Cell::new(0usize);
+        let out3 = simulate_iouring_submit_drain(
+            8,
+            |to_submit, _min_complete| {
+                ready_case3.set(to_submit);
+                Ok(to_submit)
+            },
+            || ready_case3.replace(0),
+        );
+        assert!(out3.err.is_none());
+        assert_eq!(out3.accepted_total, 8);
+        assert_eq!(out3.reaped_total, 8);
+        assert_eq!(out3.unsubmitted_total, 0);
+        assert!(!out3.ring_poisoned);
+        assert!(out3.commit_allowed);
     }
 
     #[test]
