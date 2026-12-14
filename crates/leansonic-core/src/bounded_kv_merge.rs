@@ -29,6 +29,10 @@ pub const DEFAULT_MERGE_SUMMARY: usize = 1024;
 pub const DEFAULT_MERGE_RECENT: usize = 512;
 /// Default Staging Headroom tokens `H` (also compaction batch size).
 pub const DEFAULT_MERGE_HEADROOM: usize = 512;
+/// Alignment/speculation headroom rows added to `frame.capacity()` for physical KV allocation.
+pub const BOUNDED_MERGE_PHYS_HEADROOM: usize = 16;
+/// Conservative upper-bound KV row byte stride used for overflow checks (`8 * 256 * 4 B`).
+const MAX_KV_ROW_BYTES_CHECK: usize = 8 * 256 * 4;
 /// Canonical total physical frame capacity `S + M + W + H = 2,112`.
 pub const DEFAULT_MERGE_FRAME_CAP: usize =
     DEFAULT_MERGE_SINKS + DEFAULT_MERGE_SUMMARY + DEFAULT_MERGE_RECENT + DEFAULT_MERGE_HEADROOM;
@@ -99,11 +103,74 @@ impl Default for BoundedMergeFrame {
 }
 
 impl BoundedMergeFrame {
-    /// Validate non-zero frame geometry (`summary_slots > 0`, `headroom > 0`).
+    /// Checked total physical KV slots `S + M + W + H` (`None` on `usize` overflow, `#887`).
+    #[inline]
+    pub const fn checked_capacity(self) -> Option<usize> {
+        let Some(a) = self.sinks.checked_add(self.summary_slots) else {
+            return None;
+        };
+        let Some(b) = a.checked_add(self.recent_window) else {
+            return None;
+        };
+        b.checked_add(self.headroom)
+    }
+
+    /// Checked physical KV row capacity `S + M + W + H + 16` (`None` on `usize` overflow, `#887`).
+    #[inline]
+    pub const fn checked_phys_cap(self) -> Option<usize> {
+        let Some(cap) = self.checked_capacity() else {
+            return None;
+        };
+        cap.checked_add(BOUNDED_MERGE_PHYS_HEADROOM)
+    }
+
+    /// Checked post-compaction occupancy `S + M + W` (`None` on `usize` overflow, `#887`).
+    #[inline]
+    pub const fn checked_post_compact_occ(self) -> Option<usize> {
+        let Some(a) = self.sinks.checked_add(self.summary_slots) else {
+            return None;
+        };
+        a.checked_add(self.recent_window)
+    }
+
+    /// Checked allocation byte count `rows * n_kv * head_dim * elem_bytes` (`#887`).
+    #[inline]
+    pub const fn checked_alloc_bytes(
+        rows: usize,
+        n_kv: usize,
+        head_dim: usize,
+        elem_bytes: usize,
+    ) -> Option<usize> {
+        let Some(a) = rows.checked_mul(n_kv) else {
+            return None;
+        };
+        let Some(b) = a.checked_mul(head_dim) else {
+            return None;
+        };
+        b.checked_mul(elem_bytes)
+    }
+
+    /// Validate non-zero, overflow-free, CUDA `i32`/`u32`-representable frame geometry (`#887`).
     pub fn validate(self) -> Result<Self, String> {
         if self.summary_slots == 0 || self.headroom == 0 || self.recent_window == 0 {
             return Err(format!(
                 "invalid BoundedMergeFrame {self:?}: summary_slots, recent_window, and headroom must be > 0"
+            ));
+        }
+        let phys_cap = self.checked_phys_cap().ok_or_else(|| {
+            format!(
+                "invalid BoundedMergeFrame {self:?}: S + M + W + H + {BOUNDED_MERGE_PHYS_HEADROOM} overflows usize"
+            )
+        })?;
+        if phys_cap > i32::MAX as usize {
+            return Err(format!(
+                "invalid BoundedMergeFrame {self:?}: physical capacity {phys_cap} exceeds i32::MAX ({})",
+                i32::MAX
+            ));
+        }
+        if phys_cap.checked_mul(MAX_KV_ROW_BYTES_CHECK).is_none() {
+            return Err(format!(
+                "invalid BoundedMergeFrame {self:?}: physical allocation size overflows usize"
             ));
         }
         Ok(self)
@@ -139,16 +206,18 @@ impl BoundedMergeFrame {
         f.validate()
     }
 
-    /// Total physical KV slots `S + M + W + H`.
+    /// Total physical KV slots `S + M + W + H` (checked against silent wraparound, `#887`).
     #[inline]
     pub const fn capacity(self) -> usize {
-        self.sinks + self.summary_slots + self.recent_window + self.headroom
+        self.checked_capacity()
+            .expect("BoundedMergeFrame capacity overflow (validate frame first)")
     }
 
     /// Physical occupancy immediately after compacting `H` tokens into `M`: `S + M + W`.
     #[inline]
     pub const fn post_compact_occ(self) -> usize {
-        self.sinks + self.summary_slots + self.recent_window
+        self.checked_post_compact_occ()
+            .expect("BoundedMergeFrame post_compact_occ overflow (validate frame first)")
     }
 
     /// Physical start index of the `M` summary pool (`S`).
@@ -160,13 +229,15 @@ impl BoundedMergeFrame {
     /// Physical start index of the `W` recent window (`S + M`).
     #[inline]
     pub const fn recent_start(self) -> usize {
-        self.sinks + self.summary_slots
+        self.sinks
+            .checked_add(self.summary_slots)
+            .expect("BoundedMergeFrame recent_start overflow (validate frame first)")
     }
 
     /// Physical start index of the `H` staging headroom (`S + M + W`).
     #[inline]
     pub const fn headroom_start(self) -> usize {
-        self.sinks + self.summary_slots + self.recent_window
+        self.post_compact_occ()
     }
 }
 
@@ -248,8 +319,9 @@ impl BoundedMergeCpuRef {
         slot * self.n_kv + hkv
     }
 
-    /// Append one token (`k`, `v` each `[n_kv * head_dim]`), compacting automatically if the
-    /// staging headroom `H` is already full (`eff_pos == frame.capacity()`).
+    /// Append one token (`k`, `v` each `[n_kv * head_dim]`) and compact immediately if the
+    /// staging headroom `H` reaches `frame.capacity()`, matching both Lean `boundedMergeStepOcc`
+    /// and GPU decode (`qwen4_gpu/decode.rs`, `inkling2_gpu/decode.rs`, `#887`).
     pub fn append_token(&mut self, k: &[f32], v: &[f32], inv_freq: &[f32]) {
         assert_eq!(k.len(), self.n_kv * self.head_dim);
         assert_eq!(v.len(), self.n_kv * self.head_dim);
@@ -267,6 +339,9 @@ impl BoundedMergeCpuRef {
         }
         self.eff_pos += 1;
         self.total_logical_tokens += 1;
+        if self.eff_pos >= self.frame.capacity() {
+            self.compact_once(inv_freq);
+        }
     }
 
     /// Compact the full `S + M + W + H` frame back to `S + M + W`:
@@ -641,5 +716,99 @@ mod tests {
             max_err < 1e-6,
             "log(w_j) biased attention must match unmerged exact softmax: max_err={max_err}"
         );
+    }
+
+    #[test]
+    fn frame_validate_rejects_overflow_and_i32_out_of_range_887() {
+        // Exact `#887` wraparound witness: `(usize::MAX, 1, 1, 1)` MUST be rejected (never wrap to 2).
+        let wrap_witness = BoundedMergeFrame {
+            sinks: usize::MAX,
+            summary_slots: 1,
+            recent_window: 1,
+            headroom: 1,
+        };
+        assert!(wrap_witness.checked_capacity().is_none());
+        assert!(wrap_witness.checked_phys_cap().is_none());
+        assert!(wrap_witness.validate().is_err());
+
+        // Headroom `+ 16` boundary overflow (`i32::MAX - 15` fits capacity, overflows `i32::MAX` after `+ 16`).
+        let near_i32 = BoundedMergeFrame {
+            sinks: i32::MAX as usize - 18,
+            summary_slots: 1,
+            recent_window: 1,
+            headroom: 1,
+        };
+        assert_eq!(near_i32.checked_capacity(), Some(i32::MAX as usize - 15));
+        assert_eq!(near_i32.checked_phys_cap(), Some(i32::MAX as usize + 1));
+        assert!(near_i32.validate().is_err());
+
+        // Exact `i32::MAX` physical capacity passes `validate()`.
+        let exact_i32 = BoundedMergeFrame {
+            sinks: i32::MAX as usize - 19,
+            summary_slots: 1,
+            recent_window: 1,
+            headroom: 1,
+        };
+        assert_eq!(exact_i32.checked_phys_cap(), Some(i32::MAX as usize));
+        assert!(exact_i32.validate().is_ok());
+
+        // Default canonical frame passes cleanly.
+        let def = BoundedMergeFrame::default();
+        assert!(def.validate().is_ok());
+        assert_eq!(def.checked_capacity(), Some(2112));
+        assert_eq!(def.checked_phys_cap(), Some(2128));
+    }
+
+    #[test]
+    fn cpu_ref_compaction_timing_matches_lean_step_occ_887() {
+        // Matches Lean `boundedMergeStepOcc defaultBoundedMergeFrame` at every single token:
+        // token 2111 -> eff_pos = 2111 (0 compactions)
+        // token 2112 -> eff_pos = 1600 (1 compaction, immediate post-append)
+        // token 2113 -> eff_pos = 1601 (1 compaction)
+        let frame = BoundedMergeFrame {
+            sinks: 8,
+            summary_slots: 16,
+            recent_window: 8,
+            headroom: 8,
+        };
+        assert_eq!(frame.capacity(), 40);
+        assert_eq!(frame.post_compact_occ(), 32);
+
+        let inv_freq = vec![1.0f32; 4];
+        let mut state = BoundedMergeCpuRef::new(frame, 1, 8, 8);
+        let k = vec![1.0f32; 8];
+        let v = vec![0.5f32; 8];
+
+        let mut lean_occ = 0usize;
+        for t in 1..=90usize {
+            state.append_token(&k, &v, &inv_freq);
+            lean_occ = if lean_occ + 1 < frame.capacity() {
+                lean_occ + 1
+            } else {
+                frame.post_compact_occ()
+            };
+            assert_eq!(
+                state.eff_pos, lean_occ,
+                "token {t}: Rust eff_pos={} != Lean boundedMergeStepOcc={lean_occ}",
+                state.eff_pos
+            );
+            assert!(state.eff_pos < frame.capacity());
+        }
+        // Check exact canonical `2111 -> 1600 -> 1601` boundary on `BoundedMergeFrame::default()`!
+        let def = BoundedMergeFrame::default();
+        let mut big = BoundedMergeCpuRef::new(def, 1, 2, 0);
+        let k2 = [1.0f32, 0.0f32];
+        let v2 = [0.0f32, 1.0f32];
+        for _ in 0..2111 {
+            big.append_token(&k2, &v2, &[]);
+        }
+        assert_eq!(big.eff_pos, 2111);
+        assert_eq!(big.compactions, 0);
+        big.append_token(&k2, &v2, &[]);
+        assert_eq!(big.eff_pos, 1600);
+        assert_eq!(big.compactions, 1);
+        big.append_token(&k2, &v2, &[]);
+        assert_eq!(big.eff_pos, 1601);
+        assert_eq!(big.compactions, 1);
     }
 }

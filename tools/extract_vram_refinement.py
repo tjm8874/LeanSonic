@@ -83,6 +83,19 @@ def extract_function_body(src: str, fn_name: str) -> str:
     raise ValueError(f"Unbalanced braces in `{fn_name}`")
 
 
+def _normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _require_clauses(fn_name: str, body: str, clauses: tuple[str, ...]) -> None:
+    norm = _normalize_ws(body)
+    for clause in clauses:
+        if clause not in norm:
+            raise ValueError(
+                f"Refinement violation in `{fn_name}`: missing required exact predicate/clause `{clause}`"
+            )
+
+
 def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
     """Extract and audit all target functions; return (bodies_map, combined_sha256)."""
     bodies: dict[str, str] = {}
@@ -98,9 +111,28 @@ def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
         if name == "effective_memory_budget":
             if body.count(".saturating_sub(") != 3:
                 raise ValueError("`effective_memory_budget` expected 3 `.saturating_sub(` calls")
+            _require_clauses(
+                name,
+                body,
+                (
+                    "if free_vram_bytes <= free_host_ram_bytes",
+                    "if vram_reserve_bytes >= host_ram_reserve_bytes",
+                ),
+            )
         elif name == "memory_plan_fits":
             if body.count(".saturating_add(") != 4:
                 raise ValueError("`memory_plan_fits` expected 4 `.saturating_add(` calls")
+            _require_clauses(
+                name,
+                body,
+                (
+                    "free_vram_bytes > vram_needed.saturating_add(vram_reserve_bytes)",
+                    "free_host_ram_bytes > host_needed.saturating_add(host_ram_reserve_bytes)",
+                    "if free_vram_bytes <= free_host_ram_bytes",
+                    "if vram_reserve_bytes >= host_ram_reserve_bytes",
+                    "shared_pool > vram_needed .saturating_add(host_needed) .saturating_add(single_reserve)",
+                ),
+            )
         elif name == "kv_footprint_bytes":
             sat_count = body.count(".saturating_mul(")
             if sat_count != 7:
@@ -115,15 +147,34 @@ def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
         elif name == "solve_vram_plan":
             if body.count(".saturating_add(") < 4:
                 raise ValueError("`solve_vram_plan` expected >= 4 `.saturating_add(` calls")
+            _require_clauses(
+                name,
+                body,
+                (
+                    "if full_vram_unembed <= free_vram_bytes",
+                    "if base <= free_vram_bytes",
+                ),
+            )
         elif name == "used_bytes":
             if body.count(".saturating_add(") != 2 or body.count(".saturating_mul(") != 2:
                 raise ValueError("`used_bytes` expected 2 `.saturating_add(` and 2 `.saturating_mul(` calls")
+        elif name == "within_budget":
+            _require_clauses(name, body, ("self.used_bytes() <= self.budget_bytes",))
         elif name == "ceil_div":
             if ".checked_add(" not in body or ".checked_div(" not in body or ".div_ceil(" not in body:
                 raise ValueError("`ceil_div` must use checked_add/checked_div/div_ceil overflow-safe lowering")
         elif name == "grow_kv_step":
             if body.count(".saturating_mul(") != 1 or body.count(".saturating_add(") != 4:
                 raise ValueError("`grow_kv_step` expected 1 `.saturating_mul(` and 4 `.saturating_add(` calls")
+            _require_clauses(
+                name,
+                body,
+                (
+                    "if s.used_bytes().saturating_add(delta_bytes) <= s.budget_bytes",
+                    "if s.bytes_per_expert_layer > 0 && need_demote <= s.resident_layers",
+                    "if next.used_bytes() <= s.budget_bytes",
+                ),
+            )
         elif name == "try_reserve":
             if ".saturating_add(" in body:
                 raise ValueError(
@@ -131,6 +182,7 @@ def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
                 )
             if ".checked_add(" not in body:
                 raise ValueError("`try_reserve` must use `.checked_add(` to reject overflow fail-closed")
+            _require_clauses(name, body, ("if next > self.budget_bytes",))
         elif name == "release":
             if body.count(".saturating_sub(") != 1:
                 raise ValueError("`release` expected 1 `.saturating_sub(` call")
@@ -390,9 +442,38 @@ def run_self_test(rust_src: str) -> int:
         print("[FAIL] Self-test missed planted `try_reserve` saturating_add regression!", file=sys.stderr)
         return 1
 
+    # 4. Negative tests (#875 Gate 1): relaxing ANY strict `>` in `memory_plan_fits` to `>=` MUST fail
+    for label, old_expr, new_expr in (
+        (
+            "host-only strict > -> >=",
+            "free_host_ram_bytes > host_needed.saturating_add(host_ram_reserve_bytes)",
+            "free_host_ram_bytes >= host_needed.saturating_add(host_ram_reserve_bytes)",
+        ),
+        (
+            "vram-only strict > -> >=",
+            "free_vram_bytes > vram_needed.saturating_add(vram_reserve_bytes)",
+            "free_vram_bytes >= vram_needed.saturating_add(vram_reserve_bytes)",
+        ),
+        (
+            "unified shared_pool strict > -> >=",
+            "shared_pool\n                > vram_needed",
+            "shared_pool\n                >= vram_needed",
+        ),
+    ):
+        mutated_cmp = rust_src.replace(old_expr, new_expr, 1)
+        assert mutated_cmp != rust_src, f"mutation `{label}` did not apply"
+        try:
+            validate_extracted_functions(mutated_cmp)
+        except ValueError as exc:
+            assert "memory_plan_fits" in str(exc)
+        else:
+            print(f"[FAIL] Self-test missed planted `{label}` relaxation!", file=sys.stderr)
+            return 1
+
     print(
         "[PASS] vram_admission refinement extractor self-test: "
-        "14 functions clean + planted `wrapping_mul` & `try_reserve` saturating_add negative cases verified."
+        "14 functions clean + planted `wrapping_mul`, `try_reserve` saturating_add, "
+        "and 3 `memory_plan_fits` strict-inequality relaxations rejected."
     )
     return 0
 

@@ -506,6 +506,41 @@ theorem bounded_merge_vram_savings_871 :
     defaultBoundedMergeFrame.capacity * 16384 * 31 < 65536 * 16384 := by
   decide
 
+/-- **Frame Representability & Exact Compaction Timing Theorem (`#887`)**:
+    When a `BoundedMergeFrame` satisfies `fitsI32AndBytes` (`headroom > 0`, `summarySlots > 0`,
+    `recentWindow > 0`, and `capacity + 16 ≤ 2147483647`), then:
+    1. All Rust `usize` sums (`S + M + W + H`, `capacity + 16`, and KV byte strides up to
+       `8192 B/row`) are strictly `< 2^64` (zero wraparound in debug or `--release`).
+    2. All kernel arguments (`S, M, W, H, eff_pos`) fit in non-negative `i32`/`u32`.
+    3. Stepping `defaultBoundedMergeFrame` (`S=64, M=1024, W=512, H=512`) across the `2112`
+       boundary yields `2111` (pre-compaction), `1600` (immediately upon token `2112`),
+       and `1601` (token `2113`), matching both Rust `BoundedMergeCpuRef` and GPU decode. -/
+def BoundedMergeFrame.fitsI32AndBytes (f : BoundedMergeFrame) : Prop :=
+  0 < f.summarySlots ∧ 0 < f.recentWindow ∧ 0 < f.headroom ∧
+  f.capacity + 16 ≤ 2147483647
+
+theorem bounded_merge_frame_representable_no_wrap_887 (f : BoundedMergeFrame)
+    (hFit : f.fitsI32AndBytes) :
+    f.capacity < 18446744073709551616 ∧
+    (f.capacity + 16) * 8192 < 18446744073709551616 ∧
+    f.postCompactOcc < f.capacity ∧
+    f.sinks ≤ 2147483647 ∧
+    f.summarySlots ≤ 2147483647 ∧
+    f.recentWindow ≤ 2147483647 ∧
+    f.headroom ≤ 2147483647 ∧
+    defaultBoundedMergeFrame.fitsI32AndBytes ∧
+    boundedMergeStepOcc defaultBoundedMergeFrame 2110 = 2111 ∧
+    boundedMergeStepOcc defaultBoundedMergeFrame 2111 = 1600 ∧
+    boundedMergeStepOcc defaultBoundedMergeFrame 1600 = 1601 := by
+  rcases hFit with ⟨hM, hW, hH, hCap⟩
+  dsimp only [BoundedMergeFrame.capacity, BoundedMergeFrame.postCompactOcc] at hCap ⊢
+  refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, ?_, ?_, ?_, ?_⟩
+  · unfold BoundedMergeFrame.fitsI32AndBytes defaultBoundedMergeFrame BoundedMergeFrame.capacity
+    decide
+  · decide
+  · decide
+  · decide
+
 /-- Add `addW` multiplicity to summary slot `j` in `ws` (functional model of cosine merge). -/
 def addWeightAt : List Nat → Nat → Nat → List Nat
   | [], _, _ => []
@@ -598,10 +633,13 @@ theorem merge_preserves_positive_multiplicity_871
             exact hPos w (List.mem_cons_self ..)
           · exact ih k (fun u hu => hPos u (List.mem_cons_of_mem x hu)) w hmem
 
-/-- **Rotary-Only ReAttention NoPE Non-Interference Theorem (`#871`)**:
-    Shifting a key vector `k` left by applying a rotary phase update `rotFn` strictly to
-    rotary coordinates `d < ropeDim` leaves EVERY NoPE coordinate `d ≥ ropeDim` bit-identical.
-    - For `Qwen4-35B-A3B` (`ropeDim = 64, headDim = 256`): all `192` NoPE dims `[64..256)` are invariant.
+/-- **Rotary-Only ReAttention NoPE Non-Interference Theorem (`#871`, scope clarified `#888`)**:
+    In FP32 staging (and FP16 KV storage), shifting a key vector `k` left by applying a rotary
+    phase update `rotFn` strictly to rotary coordinates `d < ropeDim` leaves EVERY NoPE coordinate
+    `d ≥ ropeDim` bit-identical.
+    - For `Qwen4-35B-A3B` (`ropeDim = 64, headDim = 256`): all `192` NoPE dims `[64..256)` are
+      bit-identical after rotation (`FP32` stage & `FP16` KV); under shared-scale `INT8` KV,
+      requantization error is bounded by half-LSB (`q4_int8_shared_scale_requant_nope_bound_888`).
     - For `Inkling-2-Mini` Global layers (`ropeDim = 0, headDim = 128`): ALL `128` dims are invariant. -/
 def rotaryOnlyReAttention (ropeDim : Nat) (rotFn : Nat → Int → Int) (k : Nat → Int) (d : Nat) : Int :=
   if d < ropeDim then rotFn d (k d) else k d
@@ -613,6 +651,100 @@ theorem rotary_only_reattention_nope_invariant_871
   unfold rotaryOnlyReAttention
   have hNotLt : ¬ (d < ropeDim) := Nat.not_lt.mpr hNope
   simp [hNotLt]
+
+/-- Nearest-integer rounding of `num / den` (`den > 0`) for symmetric INT8 requantization (`#888`). -/
+def int8RoundDiv (num den : Int) : Int :=
+  if 0 ≤ num then (2 * num + den) / (2 * den)
+  else -((2 * (-num) + den) / (2 * den))
+
+/-- **Qwen4 INT8 Shared-Scale Requantization NoPE Error Bound (`#888`)**:
+    In Qwen4's INT8 KV layout (`kv_mode = 1`), one shared FP16 per-token-head scale `s' = kmax' / 127`
+    spans all `256` dims (`[0..64)` rotary + `[64..256)` NoPE). When rotary shift increases
+    `kmax' > kmax` (e.g., `K[0]=127, K[32]=127, K[64]=100, scale=1, delta_pos=-512`), every NoPE
+    coordinate `x` (`|x| ≤ kmax'`) requantizes to `q' = int8RoundDiv (127 * x) kmax'` satisfying:
+    1. **Zero clipping**: `-127 ≤ q' ≤ 127`.
+    2. **Half-LSB reconstruction bound**: `|q' * (kmax' / 127) - x| ≤ (kmax' / 127) / 2`
+       (equivalently `2 * |q' * kmax' - 127 * x| ≤ kmax'` in exact integer arithmetic).
+    3. **Unchanged-scale code identity**: if `kmax' = 127 * s` and `x = q * s`, then `q' = q`. -/
+theorem q4_int8_shared_scale_requant_nope_bound_888
+    (x kmax' s q : Int) (hk : 0 < kmax') (hs : 0 < s)
+    (hBound : -kmax' ≤ x ∧ x ≤ kmax') :
+    let q' := int8RoundDiv (127 * x) kmax'
+    (-127 ≤ q' ∧ q' ≤ 127) ∧
+    (-(kmax') ≤ 2 * (q' * kmax' - 127 * x) ∧ 2 * (q' * kmax' - 127 * x) ≤ kmax') ∧
+    int8RoundDiv (127 * (q * s)) (127 * s) = q := by
+  dsimp only [int8RoundDiv]
+  refine ⟨?_, ?_, ?_⟩
+  · split
+    · have hden : 0 < 2 * kmax' := by omega
+      have hge0 : 0 ≤ (2 * (127 * x) + kmax') / (2 * kmax') :=
+        Int.ediv_nonneg (by omega) (by omega)
+      have hle : (2 * (127 * x) + kmax') / (2 * kmax') ≤ 127 := by
+        have hlt : 2 * (127 * x) + kmax' < 2 * kmax' * 128 := by omega
+        have hdiv := Int.ediv_lt_of_lt_mul hden (by omega : 2 * (127 * x) + kmax' < 128 * (2 * kmax'))
+        omega
+      omega
+    · have hden : 0 < 2 * kmax' := by omega
+      have hge0 : 0 ≤ (2 * -(127 * x) + kmax') / (2 * kmax') :=
+        Int.ediv_nonneg (by omega) (by omega)
+      have hle : (2 * -(127 * x) + kmax') / (2 * kmax') ≤ 127 := by
+        have hdiv := Int.ediv_lt_of_lt_mul hden (by omega : 2 * -(127 * x) + kmax' < 128 * (2 * kmax'))
+        omega
+      omega
+  · split
+    · have hden : 0 < 2 * kmax' := by omega
+      have hmod_ge : 0 ≤ (2 * (127 * x) + kmax') % (2 * kmax') := Int.emod_nonneg _ (by omega)
+      have hmod_lt : (2 * (127 * x) + kmax') % (2 * kmax') < 2 * kmax' := Int.emod_lt_of_pos _ hden
+      have hdecomp : 2 * kmax' * ((2 * (127 * x) + kmax') / (2 * kmax')) +
+          (2 * (127 * x) + kmax') % (2 * kmax') = 2 * (127 * x) + kmax' := by
+        have h := Int.emod_def (2 * (127 * x) + kmax') (2 * kmax')
+        omega
+      have hmul : 2 * (((2 * (127 * x) + kmax') / (2 * kmax')) * kmax') =
+          2 * kmax' * ((2 * (127 * x) + kmax') / (2 * kmax')) := by
+        rw [Int.mul_assoc, Int.mul_comm ((2 * (127 * x) + kmax') / (2 * kmax')) kmax', ← Int.mul_assoc]
+      omega
+    · have hden : 0 < 2 * kmax' := by omega
+      have hmod_ge : 0 ≤ (2 * -(127 * x) + kmax') % (2 * kmax') := Int.emod_nonneg _ (by omega)
+      have hmod_lt : (2 * -(127 * x) + kmax') % (2 * kmax') < 2 * kmax' := Int.emod_lt_of_pos _ hden
+      have hdecomp : 2 * kmax' * ((2 * -(127 * x) + kmax') / (2 * kmax')) +
+          (2 * -(127 * x) + kmax') % (2 * kmax') = 2 * -(127 * x) + kmax' := by
+        have h := Int.emod_def (2 * -(127 * x) + kmax') (2 * kmax')
+        omega
+      have hmul : 2 * (-((2 * -(127 * x) + kmax') / (2 * kmax')) * kmax') =
+          -(2 * kmax' * ((2 * -(127 * x) + kmax') / (2 * kmax'))) := by
+        rw [Int.neg_mul, Int.mul_neg, Int.mul_assoc,
+            Int.mul_comm ((2 * -(127 * x) + kmax') / (2 * kmax')) kmax', ← Int.mul_assoc]
+      omega
+  · split
+    · rename_i hge0
+      have hq0 : 0 ≤ q := by
+        by_cases h : 0 ≤ q
+        · exact h
+        · have hqs : q * s ≤ (-1) * s :=
+            Int.mul_le_mul_of_nonneg_right (by omega : q ≤ -1) (by omega : 0 ≤ s)
+          omega
+      have hnum : 2 * (127 * (q * s)) + 127 * s = 127 * s + q * (2 * (127 * s)) := by
+        have h1 : q * (2 * (127 * s)) = 2 * (127 * (q * s)) := by
+          rw [Int.mul_left_comm, Int.mul_left_comm q 127 s]
+        omega
+      rw [hnum, Int.add_mul_ediv_right _ _ (by omega : 2 * (127 * s) ≠ 0)]
+      have hz : (127 * s) / (2 * (127 * s)) = 0 :=
+        Int.ediv_eq_zero_of_lt (by omega) (by omega)
+      omega
+    · rename_i hnot
+      have hqneg : q < 0 := by
+        by_cases h : 0 ≤ q
+        · have hqs : 0 ≤ q * s := Int.mul_nonneg h (by omega : 0 ≤ s)
+          omega
+        · omega
+      have hnum : 2 * -(127 * (q * s)) + 127 * s = 127 * s + (-q) * (2 * (127 * s)) := by
+        have h1 : (-q) * (2 * (127 * s)) = 2 * -(127 * (q * s)) := by
+          rw [Int.neg_mul, Int.mul_neg, Int.mul_left_comm, Int.mul_left_comm q 127 s]
+        omega
+      rw [hnum, Int.add_mul_ediv_right _ _ (by omega : 2 * (127 * s) ≠ 0)]
+      have hz : (127 * s) / (2 * (127 * s)) = 0 :=
+        Int.ediv_eq_zero_of_lt (by omega) (by omega)
+      omega
 
 theorem ink2_global_pure_nope_invariant_871
     (rotFn : Nat → Int → Int) (k : Nat → Int) (d : Nat) :

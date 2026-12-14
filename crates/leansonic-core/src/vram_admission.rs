@@ -769,6 +769,62 @@ mod tests {
             100,
             MemoryTopology::DiscreteVram
         ));
+        // Isolated single-axis boundary checks (#875): VRAM strictly fits while host hits exact
+        // equality (and vice versa), ensuring neither comparison can silently relax to `>=`.
+        assert!(!memory_plan_fits(
+            200,
+            200,
+            80,
+            100,
+            20,
+            100,
+            MemoryTopology::DiscreteVram
+        ));
+        assert!(!memory_plan_fits(
+            2,
+            1,
+            1,
+            1,
+            0,
+            0,
+            MemoryTopology::DiscreteVram
+        ));
+        assert!(memory_plan_fits(
+            200,
+            201,
+            80,
+            100,
+            20,
+            100,
+            MemoryTopology::DiscreteVram
+        ));
+        assert!(!memory_plan_fits(
+            100,
+            300,
+            80,
+            100,
+            20,
+            100,
+            MemoryTopology::DiscreteVram
+        ));
+        assert!(!memory_plan_fits(
+            1,
+            2,
+            1,
+            1,
+            0,
+            0,
+            MemoryTopology::DiscreteVram
+        ));
+        assert!(memory_plan_fits(
+            101,
+            300,
+            80,
+            100,
+            20,
+            100,
+            MemoryTopology::DiscreteVram
+        ));
 
         // Unified single-pool: `min(free_vram, free_ram)` vs `vram + host + max(res_v, res_r)`
         assert_eq!(

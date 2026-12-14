@@ -1606,13 +1606,14 @@ theorem q4_nvfp4_tc_decode_smem_and_partition_870 (d : Nat) (hd : d < 64) :
   unfold q4TcNvfp4UserSmemBytes
   omega
 
-/-- **Theorem (`q4_nvfp4_tc_decode_row_independent_0ulp_870`, Issue #870)**:
-    1. Within any split `sp`, the 4-warp stride-64 tile schedule `q4TcNvfp4TileKeyIndex` is
+/-- **Theorem (`q4_nvfp4_tc_decode_row_independent_0ulp_870`, Issue #870, clarified #880)**:
+    1. Within any fixed split `sp`, the 4-warp stride-64 tile schedule `q4TcNvfp4TileKeyIndex` is
        **strictly injective** over `(warp < 4, roundIdx, laneKey < 16)`: no two lanes ever
        double-count or alias the same KV entry across warps or rounds.
-    2. For `effLen ≥ 2048` (`n_blocks > 512`) and `nSplits = 32`, every split covers
-       `chunk = (effLen + 31) / 32 ≥ 64` keys, so all `4` warps (`warp < 4`, `16` keys/warp)
-       are 100% populated on round `0` (zero idle-warp tax on sparse long-context decode). -/
+    2. For `effLen ≥ 2048` (`n_blocks > 512`) and `nSplits = 32`, the per-split chunk stride is
+       `chunk = (effLen + 31) / 32 ≥ 64` keys, so every non-tail split `sp < 31` populates all
+       `4` warps (`16` keys/warp) on round `0`, while tail split `sp = 31` is clamped to `effLen`
+       (e.g., `34` valid keys at `effLen = 2049`; see `q4_nvfp4_tc_decode_splits_partition_exact_880`). -/
 theorem q4_nvfp4_tc_decode_row_independent_0ulp_870
     (effLen nSplits sp w1 w2 r1 r2 k1 k2 : Nat)
     (hw1 : w1 < 4) (hw2 : w2 < 4) (hk1 : k1 < 16) (hk2 : k2 < 16)
@@ -1622,6 +1623,97 @@ theorem q4_nvfp4_tc_decode_row_independent_0ulp_870
     (effLen ≥ 2048 → (effLen + 31) / 32 ≥ 64) := by
   dsimp only [q4TcNvfp4TileKeyIndex] at heq
   omega
+
+/-- Clamped split-KV interval end `min ((sp + 1) * chunk) effLen` matching the CUDA
+    `q4_qsa_attn_decode_nvfp4_tc` loop bound `t_end = min(t_start + chunk, eff_len)` (`#880`). -/
+def q4TcNvfp4SplitHi (effLen nSplits sp : Nat) : Nat :=
+  let chunk := (effLen + nSplits - 1) / nSplits
+  Nat.min ((sp + 1) * chunk) effLen
+
+/-- **Theorem (`q4_nvfp4_tc_decode_splits_partition_exact_880`, Issue #880)**:
+    Cross-split exact partition and tail-length characterization of `q4TcNvfp4TileKeyIndex`:
+    1. **Cross-split global injectivity (disjointness)**: For any `effLen > 0`, `nSplits > 0`, and
+       any two in-split tile accesses (`w1*16 + r1*64 + k1 < chunk`, `w2*16 + r2*64 + k2 < chunk`),
+       equal `q4TcNvfp4TileKeyIndex` implies `sp1 = sp2 ∧ w1 = w2 ∧ r1 = r2 ∧ k1 = k2`.
+       (Directly depends on `sp * chunk`; mutating `sp * chunk` to `0 * chunk` fails typechecking.)
+    2. **Zero-gap surjectivity onto `[0, effLen)`**: Every key `k < effLen` is hit by the unique
+       split `sp = k / chunk < nSplits` and intra-split tile `(w, r, lane)` with
+       `q4TcNvfp4TileKeyIndex effLen nSplits sp w r lane = k`.
+    3. **Non-tail full-warp occupancy & exact tail split `sp = 31` (`nSplits = 32`)**:
+       For `effLen ≥ 2048`, every non-tail split `sp < 31` covers an unclamped chunk of size
+       `chunk ≥ 64` (`(sp + 1) * chunk ≤ effLen`), while at the `effLen = 2049` boundary split `31`
+       covers `[2015, 2049)` (`34` keys, strictly `< 64`). -/
+theorem q4_nvfp4_tc_decode_splits_partition_exact_880
+    (effLen nSplits sp1 sp2 w1 w2 r1 r2 k1 k2 key : Nat)
+    (heff : 0 < effLen) (hns : 0 < nSplits)
+    (hw1 : w1 < 4) (hw2 : w2 < 4) (hk1 : k1 < 16) (hk2 : k2 < 16)
+    (hoff1 : w1 * 16 + r1 * 64 + k1 < (effLen + nSplits - 1) / nSplits)
+    (hoff2 : w2 * 16 + r2 * 64 + k2 < (effLen + nSplits - 1) / nSplits)
+    (heq : q4TcNvfp4TileKeyIndex effLen nSplits sp1 w1 r1 k1 =
+           q4TcNvfp4TileKeyIndex effLen nSplits sp2 w2 r2 k2)
+    (hkey : key < effLen) :
+    (sp1 = sp2 ∧ w1 = w2 ∧ r1 = r2 ∧ k1 = k2) ∧
+    (let chunk := (effLen + nSplits - 1) / nSplits
+     let sp := key / chunk
+     let off := key % chunk
+     sp < nSplits ∧
+     off < chunk ∧
+     q4TcNvfp4TileKeyIndex effLen nSplits sp ((off % 64) / 16) (off / 64) (off % 16) = key) ∧
+    (∀ sp : Nat, 2048 ≤ effLen → sp < 31 →
+      q4TcNvfp4SplitHi effLen 32 sp = q4TcNvfp4TileKeyIndex effLen 32 sp 0 0 0 + (effLen + 31) / 32) ∧
+    (q4TcNvfp4TileKeyIndex 2048 32 31 0 0 0 = 1984 ∧ q4TcNvfp4SplitHi 2048 32 31 = 2048) ∧
+    (q4TcNvfp4TileKeyIndex 2049 32 31 0 0 0 = 2015 ∧ q4TcNvfp4SplitHi 2049 32 31 = 2049) := by
+  have hchunkPos : 0 < (effLen + nSplits - 1) / nSplits := by
+    have hge : nSplits ≤ effLen + nSplits - 1 := by omega
+    exact Nat.div_pos hge hns
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · dsimp only [q4TcNvfp4TileKeyIndex] at heq
+    generalize hchunkEq : (effLen + nSplits - 1) / nSplits = chunk at heq hoff1 hoff2 hchunkPos
+    have hsp : sp1 = sp2 := by
+      have h1 : chunk * sp1 + (w1 * 16 + r1 * 64 + k1) =
+                chunk * sp2 + (w2 * 16 + r2 * 64 + k2) := by
+        rw [Nat.mul_comm chunk sp1, Nat.mul_comm chunk sp2]
+        omega
+      have hdiv := congrArg (· / chunk) h1
+      rw [Nat.mul_add_div hchunkPos, Nat.mul_add_div hchunkPos] at hdiv
+      have hz1 : (w1 * 16 + r1 * 64 + k1) / chunk = 0 := Nat.div_eq_of_lt hoff1
+      have hz2 : (w2 * 16 + r2 * 64 + k2) / chunk = 0 := Nat.div_eq_of_lt hoff2
+      omega
+    subst hsp
+    omega
+  · dsimp only [q4TcNvfp4TileKeyIndex]
+    have hMulGe : effLen ≤ nSplits * ((effLen + nSplits - 1) / nSplits) := by
+      have hmod := Nat.div_add_mod (effLen + nSplits - 1) nSplits
+      have hrem : (effLen + nSplits - 1) % nSplits < nSplits := Nat.mod_lt _ hns
+      omega
+    generalize hchunkEq : (effLen + nSplits - 1) / nSplits = chunk at hchunkPos hMulGe ⊢
+    have hspLt : key / chunk < nSplits := by
+      rw [Nat.div_lt_iff_lt_mul hchunkPos]
+      have hcomm : nSplits * chunk = chunk * nSplits := Nat.mul_comm nSplits chunk
+      omega
+    have hoffLt : key % chunk < chunk := Nat.mod_lt key hchunkPos
+    have hdecomp : key / chunk * chunk + key % chunk = key := by
+      have := Nat.div_add_mod key chunk
+      have hcomm : chunk * (key / chunk) = key / chunk * chunk := Nat.mul_comm chunk (key / chunk)
+      omega
+    refine ⟨hspLt, hoffLt, ?_⟩
+    omega
+  · intro sp h2048 hsp31
+    dsimp only [q4TcNvfp4SplitHi, q4TcNvfp4TileKeyIndex]
+    have hle : (sp + 1) * ((effLen + 31) / 32) ≤ effLen := by
+      have hspLe : sp + 1 ≤ 31 := by omega
+      have h31 : 31 * ((effLen + 31) / 32) ≤ effLen := by omega
+      have hmono : (sp + 1) * ((effLen + 31) / 32) ≤ 31 * ((effLen + 31) / 32) :=
+        Nat.mul_le_mul_right ((effLen + 31) / 32) hspLe
+      omega
+    have h31eq : effLen + 32 - 1 = effLen + 31 := by omega
+    rw [h31eq]
+    simp only [Nat.min_def, hle, ↓reduceIte]
+    have hsucc : (sp + 1) * ((effLen + 31) / 32) =
+        sp * ((effLen + 31) / 32) + (effLen + 31) / 32 := Nat.succ_mul sp _
+    omega
+  · decide
+  · decide
 
 -- ============================================================================
 -- Issue #770: Zero-Copy Multi-Slot Shared-Prefix KV (`pc=6` Parity) &

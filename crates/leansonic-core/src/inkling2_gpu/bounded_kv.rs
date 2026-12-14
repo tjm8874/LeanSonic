@@ -78,6 +78,16 @@ impl Ink2BoundedKvRuntime {
         phys_cap: usize,
         slots: &[SlotStateGpu],
     ) -> Result<Self, String> {
+        frame.validate()?;
+        let min_phys = frame
+            .checked_phys_cap()
+            .ok_or_else(|| format!("Ink2BoundedKvRuntime: frame {frame:?} phys_cap overflow"))?;
+        if phys_cap < min_phys || phys_cap > i32::MAX as usize {
+            return Err(format!(
+                "Ink2BoundedKvRuntime: invalid phys_cap={phys_cap} (expected [{min_phys} ..= {}])",
+                i32::MAX
+            ));
+        }
         let mut slot_to_global = [None; N_SLOT];
         let mut g_idx = 0usize;
         for (s_idx, st) in slots.iter().enumerate() {
@@ -86,19 +96,31 @@ impl Ink2BoundedKvRuntime {
                 g_idx += 1;
             }
         }
-        let ones = vec![1.0f32; phys_cap * N_KV];
+        let meta_elems = phys_cap
+            .checked_mul(N_KV)
+            .ok_or("Ink2BoundedKvRuntime: meta_elems overflow")?;
+        let meta_bytes = BoundedMergeFrame::checked_alloc_bytes(phys_cap, N_KV, 1, 4)
+            .ok_or("Ink2BoundedKvRuntime: meta_bytes overflow")?;
+        let sum_bytes = BoundedMergeFrame::checked_alloc_bytes(frame.summary_slots, N_KV, 128, 4)
+            .ok_or("Ink2BoundedKvRuntime: d_sum_k_unit overflow")?;
+        let best_j_bytes = BoundedMergeFrame::checked_alloc_bytes(frame.headroom, N_KV, 1, 4)
+            .ok_or("Ink2BoundedKvRuntime: d_best_j overflow")?;
+        let stage_bytes = BoundedMergeFrame::checked_alloc_bytes(frame.recent_window, N_KV, 128, 4)
+            .ok_or("Ink2BoundedKvRuntime: d_stage overflow")?;
+
+        let ones = vec![1.0f32; meta_elems];
         let ones_bytes =
-            unsafe { core::slice::from_raw_parts(ones.as_ptr().cast::<u8>(), ones.len() * 4) };
+            unsafe { core::slice::from_raw_parts(ones.as_ptr().cast::<u8>(), meta_bytes) };
         let mut slot_weight = Vec::with_capacity(g_idx);
         let mut slot_bias = Vec::with_capacity(g_idx);
         for _ in 0..g_idx {
             slot_weight.push(DeviceBuf::from_host_bytes(ctx, ones_bytes)?);
-            slot_bias.push(DeviceBuf::alloc_zeroed(ctx, phys_cap * N_KV * 4)?);
+            slot_bias.push(DeviceBuf::alloc_zeroed(ctx, meta_bytes)?);
         }
-        let d_sum_k_unit = DeviceBuf::alloc_zeroed(ctx, N_KV * frame.summary_slots * 128 * 4)?;
-        let d_best_j = DeviceBuf::alloc_zeroed(ctx, N_KV * frame.headroom * 4)?;
-        let d_stage_k = DeviceBuf::alloc_zeroed(ctx, N_KV * frame.recent_window * 128 * 4)?;
-        let d_stage_v = DeviceBuf::alloc_zeroed(ctx, N_KV * frame.recent_window * 128 * 4)?;
+        let d_sum_k_unit = DeviceBuf::alloc_zeroed(ctx, sum_bytes)?;
+        let d_best_j = DeviceBuf::alloc_zeroed(ctx, best_j_bytes)?;
+        let d_stage_k = DeviceBuf::alloc_zeroed(ctx, stage_bytes)?;
+        let d_stage_v = DeviceBuf::alloc_zeroed(ctx, stage_bytes)?;
 
         Ok(Self {
             frame,
@@ -158,10 +180,16 @@ pub(super) fn resolve_ink2_bounded_kv(
         return Ok(None);
     }
     let frame = BoundedMergeFrame::from_env()?;
-    if max_ctx <= frame.capacity() {
+    let cap = frame
+        .checked_capacity()
+        .ok_or_else(|| format!("invalid BoundedMergeFrame {frame:?}: capacity overflow"))?;
+    if max_ctx <= cap {
         return Ok(None);
     }
-    Ok(Some((frame, frame.capacity() + 16)))
+    let phys_cap = frame
+        .checked_phys_cap()
+        .ok_or_else(|| format!("invalid BoundedMergeFrame {frame:?}: phys_cap overflow"))?;
+    Ok(Some((frame, phys_cap)))
 }
 
 impl Inkling2GpuEngine {
@@ -216,10 +244,13 @@ impl Inkling2GpuEngine {
                 b.slot_to_global,
             )
         };
-        let mut s_i32 = frame.sinks as i32;
-        let mut m_i32 = frame.summary_slots as i32;
-        let mut w_i32 = frame.recent_window as i32;
-        let mut h_i32 = frame.headroom as i32;
+        let mut s_i32 = i32::try_from(frame.sinks).map_err(|_| "bounded_kv sinks > i32::MAX")?;
+        let mut m_i32 = i32::try_from(frame.summary_slots)
+            .map_err(|_| "bounded_kv summary_slots > i32::MAX")?;
+        let mut w_i32 = i32::try_from(frame.recent_window)
+            .map_err(|_| "bounded_kv recent_window > i32::MAX")?;
+        let mut h_i32 =
+            i32::try_from(frame.headroom).map_err(|_| "bounded_kv headroom > i32::MAX")?;
         let mut sum_u = sum_u_ptr;
         let mut best_j = best_j_ptr;
         let mut stage_k = stage_k_ptr;
@@ -589,7 +620,8 @@ mod gpu_tests {
         );
         ctx.sync_compute().unwrap();
 
-        cpu.compact_once(&[]);
+        assert_eq!(cpu.compactions, 1);
+        assert_eq!(cpu.eff_pos, frame.post_compact_occ());
         let mut gpu_sw = vec![0.0f32; cap * 8];
         let mut gpu_sb = vec![0.0f32; cap * 8];
         d_sw.copy_to_host_f32(&mut gpu_sw).unwrap();
