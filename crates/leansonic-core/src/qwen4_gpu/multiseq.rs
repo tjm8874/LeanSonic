@@ -467,6 +467,19 @@ impl Qwen4GpuEngine {
         slots: &[usize],
         slot_toks: &[u32],
     ) -> Result<Vec<u32>, String> {
+        self.forward_batch_decode_slots_impl(
+            slots,
+            slot_toks,
+            slot_masks_897::SuffixLmHeadAction::FullAll,
+        )
+    }
+
+    pub(super) fn forward_batch_decode_slots_impl(
+        &mut self,
+        slots: &[usize],
+        slot_toks: &[u32],
+        lm_action: slot_masks_897::SuffixLmHeadAction<'_>,
+    ) -> Result<Vec<u32>, String> {
         self.wait_pending_gdn_commit()?;
         let c = slot_toks.len();
         if c == 0 {
@@ -2161,31 +2174,8 @@ impl Qwen4GpuEngine {
 
         // 3. Final HC + Certified `NVFP4` Proxy / Weight-sharing LM Head + Batched Argmax + DFlash2 per-slot tap commit!
         run_hc_c4(&self.final_hc, true)?;
-        let used_cert_c = self.enqueue_batch_slots_lm_head(slots, 1, pf_x, argmax_c4, 16, false)?;
-        if !used_cert_c {
-            self.lm_head_launch(pf_x, logits_c4, c_i32)?;
-            let mut lg = logits_c4;
-            let mut out = argmax_c4;
-            let mut a: [*mut c_void; 2] = [
-                (&mut lg as *mut CUdeviceptr).cast(),
-                (&mut out as *mut CUdeviceptr).cast(),
-            ];
-            self.launch(self.fns.argmax_vocab, 1, c as u32, 256, &mut a)?;
-            if c == 1 {
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                            self.d_logits.ptr,
-                            logits_c4,
-                            Q4_VOCAB * 4,
-                            self.ctx.compute_stream,
-                        ),
-                        "DtoD(c1_prefix_logits)",
-                    )?;
-                }
-                self.logits_dirty.set(false);
-            }
-        }
+        let readback_n =
+            self.dispatch_batch_decode_lm_head_911(slots, pf_x, logits_c4, argmax_c4, lm_action)?;
         if let Some(df2) = &mut self.dflash2 {
             for (s, &sl) in slots.iter().enumerate() {
                 df2.select_seq(sl)?;
@@ -2211,15 +2201,22 @@ impl Qwen4GpuEngine {
                 )?;
             }
         }
-        let mut next_toks = [0i32; 32];
         self.ctx.sync_compute()?;
+        if readback_n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut next_toks = [0i32; 32];
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemcpyDtoH_v2)(next_toks.as_mut_ptr().cast(), argmax_c4, c * 4),
+                (self.ctx.api.cuMemcpyDtoH_v2)(
+                    next_toks.as_mut_ptr().cast(),
+                    argmax_c4,
+                    readback_n * 4,
+                ),
                 "cuMemcpyDtoH(c4_argmax)",
             )?;
         }
-        Ok(next_toks[..c].iter().map(|&t| t as u32).collect())
+        Ok(next_toks[..readback_n].iter().map(|&t| t as u32).collect())
     }
 
     /// Current committed token position `pos` for physical slot `slot` (`0..num_slots()`).

@@ -707,4 +707,199 @@ mod bcast_884_tests {
         }
         set_shared_prefill_bcast_mode_884(2);
     }
+
+    /// Gate 3 + Gate 4 Blackwell GPU 3-arm (`A` baseline, `B` per-step finishing, `C` deferred
+    /// single batch) ABBA benchmark & `0-ULP` parity audit for Issue `#911` (`C=32`, `PFX_LEN=4096`,
+    /// `RAGGED_SFX=16`, `INT8 KV`, `DFlash 2`, `C_full` broadcast fixed).
+    #[test]
+    #[ignore = "requires Blackwell GPU + Qwen4 NVFP4 + DFlash2 via Q4_TEST_WEIGHTS_DIR & Q4_TEST_DFLASH2_DIR"]
+    fn q4_shared_suffix_deferred_lm_head_abba_911() {
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR").ok();
+        let c_slots: usize = std::env::var("Q4_911_C")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32);
+        let pfx_len: usize = std::env::var("Q4_911_PFX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let ragged_sfx: usize = std::env::var("Q4_911_SFX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let rounds: usize = std::env::var("Q4_911_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let reps: usize = std::env::var("Q4_911_REPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10);
+
+        let max_ctx = (pfx_len + ragged_sfx + 512).div_ceil(256) * 256;
+        let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Q4");
+        eng.init_slots(c_slots.max(4)).expect("init_slots");
+        let has_df2 = if let Some(ref d) = df2_dir {
+            eng.load_dflash2(Some(Path::new(d))).expect("load_dflash2")
+        } else {
+            false
+        };
+        let kv_lbl = eng.kv_mode_label().to_string();
+        set_shared_prefill_bcast_mode_884(2);
+        set_shared_prefill_bcast_event_timing_884(false);
+
+        let shared: Vec<u32> = (0..pfx_len)
+            .map(|i| 1000 + ((i * 29 + 7) % 30000) as u32)
+            .collect();
+        let prompts: Vec<Vec<u32>> = (0..c_slots)
+            .map(|s| {
+                let mut p = shared.clone();
+                let slen = 1 + (s % ragged_sfx);
+                for j in 0..slen {
+                    p.push(40000 + (s as u32) * 100 + (j as u32));
+                }
+                p
+            })
+            .collect();
+        let p_refs: Vec<&[u32]> = prompts.iter().map(|v| v.as_slice()).collect();
+        let all_slots: Vec<usize> = (0..c_slots).collect();
+
+        // 1. Correctness parity: non-zero owner (`owner=3`, `dst=0`, skipped slot) + full C=32
+        //    Arm A == Arm B == Arm C `0-ULP`, PLUS 32 follow-up DFlash2 decode steps `0-ULP`!
+        let perm_slots = [3usize, 0, 5, 1];
+        let perm_prompts: [&[u32]; 4] = [&prompts[0], &prompts[1], &prompts[2], &prompts[3]];
+        eng.set_shared_suffix_lm_head_mode_911(0);
+        let (toks_pa, pl_pa) = eng
+            .prefill_slots_shared_prefix(&perm_slots, &perm_prompts)
+            .unwrap();
+        for &(lbl, arm) in &[("B", 1u8), ("C", 2u8)] {
+            eng.set_shared_suffix_lm_head_mode_911(arm);
+            let (toks_px, pl_px) = eng
+                .prefill_slots_shared_prefix(&perm_slots, &perm_prompts)
+                .unwrap();
+            assert_eq!(pl_px, pl_pa);
+            assert_eq!(
+                toks_px, toks_pa,
+                "Arm {lbl} non-zero owner parity mismatch vs Arm A!"
+            );
+        }
+
+        // Full C=32 prefill + follow-up decode parity
+        let run_full_with_decode =
+            |eng: &mut Qwen4GpuEngine, arm: u8| -> (Vec<u32>, Vec<Vec<u32>>) {
+                eng.set_shared_suffix_lm_head_mode_911(arm);
+                let (mut cur, pl) = eng
+                    .prefill_slots_shared_prefix(&all_slots, &p_refs)
+                    .unwrap();
+                assert_eq!(pl, pfx_len);
+                let first = cur.clone();
+                let mut seqs: Vec<Vec<u32>> = cur.iter().map(|&t| vec![t]).collect();
+                for _ in 0..16 {
+                    let nxt = eng.forward_batch_decode_slots(&all_slots, &cur).unwrap();
+                    for (i, &t) in nxt.iter().enumerate() {
+                        seqs[i].push(t);
+                    }
+                    cur = nxt;
+                }
+                (first, seqs)
+            };
+        let (first_a, seqs_a) = run_full_with_decode(&mut eng, 0);
+        let (first_b, seqs_b) = run_full_with_decode(&mut eng, 1);
+        let (first_c, seqs_c) = run_full_with_decode(&mut eng, 2);
+        assert_eq!(first_b, first_a, "Arm B first tokens != Arm A (0-ULP)");
+        assert_eq!(first_c, first_a, "Arm C first tokens != Arm A (0-ULP)");
+        assert_eq!(seqs_b, seqs_a, "Arm B follow-up decode != Arm A (0-ULP)");
+        assert_eq!(seqs_c, seqs_a, "Arm C follow-up decode != Arm A (0-ULP)");
+
+        // Independent C=1 Solo parity for slot 0 and slot 15
+        for &check_i in &[0usize, 15.min(c_slots - 1)] {
+            eng.reset().unwrap();
+            let solo_tok0 = eng.forward_prefill(&prompts[check_i], true).unwrap();
+            assert_eq!(
+                first_c[check_i], solo_tok0,
+                "Arm C slot {check_i} != independent C=1 Solo (0-ULP)!"
+            );
+        }
+        println!(
+            "[911-PARITY PASS] C={c_slots} kv={kv_lbl} pfx={pfx_len} sfx={ragged_sfx} df2={has_df2} | A==B==C==Solo 0-ULP + follow-up decode PASS"
+        );
+
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            v[v.len() / 2]
+        };
+        let p95 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let idx = ((v.len() as f64) * 0.95).ceil() as usize;
+            v[idx.saturating_sub(1).min(v.len() - 1)]
+        };
+
+        // Warmup all 3 arms & record baseline VRAM
+        let vram_used = |e: &Qwen4GpuEngine| -> usize {
+            e.ctx
+                .mem_info()
+                .map(|(free, total)| total.saturating_sub(free))
+                .unwrap_or(0)
+        };
+        for arm in [0u8, 1u8, 2u8] {
+            eng.set_shared_suffix_lm_head_mode_911(arm);
+            let _ = eng
+                .prefill_slots_shared_prefix(&all_slots, &p_refs)
+                .unwrap();
+        }
+        eng.ctx.sync_compute().unwrap();
+        let vram_base = vram_used(&eng);
+
+        for &(cmp_name, arm_x, arm_y) in &[
+            ("A_vs_B", 0u8, 1u8),
+            ("A_vs_C", 0u8, 2u8),
+            ("B_vs_C", 1u8, 2u8),
+        ] {
+            let (mut x_all, mut y_all) = (Vec::new(), Vec::new());
+            let mut wins = 0usize;
+            for r in 0..rounds {
+                let mut run_arm = |arm: u8| -> Vec<f64> {
+                    eng.set_shared_suffix_lm_head_mode_911(arm);
+                    let mut out = Vec::with_capacity(reps);
+                    for _ in 0..reps {
+                        eng.ctx.sync_compute().unwrap();
+                        let t0 = Instant::now();
+                        let _ = eng
+                            .prefill_slots_shared_prefix(&all_slots, &p_refs)
+                            .unwrap();
+                        eng.ctx.sync_compute().unwrap();
+                        out.push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                    out
+                };
+                let (vx, vy) = if r % 2 == 0 {
+                    (run_arm(arm_x), run_arm(arm_y))
+                } else {
+                    let vy = run_arm(arm_y);
+                    let vx = run_arm(arm_x);
+                    (vx, vy)
+                };
+                let mut sx = vx.clone();
+                let mut sy = vy.clone();
+                if med(&mut sy) < med(&mut sx) {
+                    wins += 1;
+                }
+                x_all.extend(vx);
+                y_all.extend(vy);
+            }
+            let mx = med(&mut x_all);
+            let my = med(&mut y_all);
+            let px = p95(&mut x_all);
+            let py = p95(&mut y_all);
+            let vram_d = vram_used(&eng) as isize - vram_base as isize;
+            println!(
+                "[911-UNINST-PREFILL {cmp_name} C={c_slots} kv={kv_lbl} pfx={pfx_len} sfx={ragged_sfx} df2={has_df2}] \
+                 prefill_med: {mx:.3} -> {my:.3} ms ({:+.2}%, {wins}/{rounds}) | p95: {px:.3} -> {py:.3} ms ({:+.2}%) | vram_d={vram_d}B",
+                (my - mx) / mx * 100.0,
+                (py - px) / px * 100.0,
+            );
+        }
+        eng.set_shared_suffix_lm_head_mode_911(2);
+    }
 }

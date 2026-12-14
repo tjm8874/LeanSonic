@@ -30,6 +30,12 @@ pub(super) struct Q4SlotMaskBank {
     pub(super) forbid_thinking: [bool; MAX_MASK_SLOTS_897],
     pub(super) allow_active: [bool; MAX_MASK_SLOTS_897],
     pub(super) d_allow_bitsets: [Option<DeviceBuf>; MAX_MASK_SLOTS_897],
+    /// `#911`: Lazy `256 KiB` (`32 * Q4_D * 4 B`) buffer holding collected final-step FP32 hidden
+    /// rows across variable-length shared-prefix suffixes (allocated once on demand, 0 B unused).
+    pub(super) suffix_tail_buf_911: Option<DeviceBuf>,
+    /// `#911` arm selector: `0 = Arm A (baseline)`, `1 = Arm B (per-step finishing only)`,
+    /// `2 = Arm C (deferred single batched LM head, default if ABBA passes)`.
+    pub(super) suffix_lm_head_mode_911: u8,
 }
 
 impl Q4SlotMaskBank {
@@ -38,8 +44,24 @@ impl Q4SlotMaskBank {
             forbid_thinking: [false; MAX_MASK_SLOTS_897],
             allow_active: [false; MAX_MASK_SLOTS_897],
             d_allow_bitsets: core::array::from_fn(|_| None),
+            suffix_tail_buf_911: None,
+            suffix_lm_head_mode_911: 2,
         }
     }
+}
+
+/// Per-step LM head action for `forward_batch_decode_slots_impl` (`#911`).
+pub(super) enum SuffixLmHeadAction<'a> {
+    /// Arm A / normal autoregressive decode: project all `c` rows and read back `c` token IDs.
+    FullAll,
+    /// Arm B (`#911`): project only `finishing` rows on this step (0 launches/D2H if empty).
+    PerStepFinishing {
+        finishing: &'a [(usize, usize)],
+        finishing_slots: &'a [usize],
+    },
+    /// Arm C (`#911`): save `finishing` rows `(local_s, compact_out_idx)` to `suffix_tail_buf_911`
+    /// and defer LM Head + argmax D2H to one final batched launch after all suffix steps finish.
+    DeferredCollect { finishing: &'a [(usize, usize)] },
 }
 
 impl Qwen4GpuEngine {
@@ -363,6 +385,172 @@ impl Qwen4GpuEngine {
             self.logits_dirty.set(false);
         }
         Ok(true)
+    }
+
+    /// Selects `#911` shared-prefix suffix LM-head mode (`0=Arm A baseline`, `1=Arm B per-step`,
+    /// `2=Arm C deferred batched`).
+    pub fn set_shared_suffix_lm_head_mode_911(&mut self, mode: u8) {
+        self.slot_masks.suffix_lm_head_mode_911 = mode.min(2);
+    }
+
+    #[inline]
+    pub fn shared_suffix_lm_head_mode_911(&self) -> u8 {
+        self.slot_masks.suffix_lm_head_mode_911
+    }
+
+    /// Lazily allocates the `256 KiB` (`32 * Q4_D * 4 B`) FP32 tail-row staging buffer (`#911`).
+    pub(super) fn ensure_suffix_tail_buf_911(&mut self) -> Result<CUdeviceptr, String> {
+        if self.slot_masks.suffix_tail_buf_911.is_none() {
+            let bytes = MAX_MASK_SLOTS_897 * Q4_D * 4;
+            self.slot_masks.suffix_tail_buf_911 = Some(DeviceBuf::alloc_zeroed(&self.ctx, bytes)?);
+        }
+        Ok(self.slot_masks.suffix_tail_buf_911.as_ref().unwrap().ptr)
+    }
+
+    /// Copies each finishing row from `pf_x` into `suffix_tail_buf_911` (`#911`).
+    /// When `use_compact_dst == true` (Arm C), places row `local_s` at `dst_idx * Q4_D * 4`;
+    /// when `false` (Arm B), packs rows densely at `0..finishing.len()`.
+    pub(super) fn copy_finishing_rows_to_tail_buf_911(
+        &mut self,
+        pf_x: CUdeviceptr,
+        finishing: &[(usize, usize)],
+        use_compact_dst: bool,
+    ) -> Result<CUdeviceptr, String> {
+        let tail_ptr = self.ensure_suffix_tail_buf_911()?;
+        let row_bytes = (Q4_D * 4) as u64;
+        for (i, &(local_s, compact_idx)) in finishing.iter().enumerate() {
+            let dst_idx = if use_compact_dst { compact_idx } else { i };
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        tail_ptr + (dst_idx as u64) * row_bytes,
+                        pf_x + (local_s as u64) * row_bytes,
+                        row_bytes as usize,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(suffix_tail_911)",
+                )?;
+            }
+        }
+        Ok(tail_ptr)
+    }
+
+    /// Runs ONE batched LM Head + argmax + D2H over the `n_rows` collected final hidden rows
+    /// stored in `suffix_tail_buf_911` (`#911` Arm C).
+    pub(super) fn run_deferred_suffix_lm_head_911(
+        &mut self,
+        tail_slots: &[usize],
+    ) -> Result<Vec<u32>, String> {
+        let n = tail_slots.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let tail_ptr = self.ensure_suffix_tail_buf_911()?;
+        let (logits_c4, argmax_c4) = {
+            let l = self.d_logits_c4.as_ref().ok_or("missing d_logits_c4")?.ptr;
+            let a = self.d_argmax_c4.as_ref().ok_or("missing d_argmax_c4")?.ptr;
+            (l, a)
+        };
+        let used_cert =
+            self.enqueue_batch_slots_lm_head(tail_slots, 1, tail_ptr, argmax_c4, 16, true)?;
+        if !used_cert {
+            self.lm_head_launch(tail_ptr, logits_c4, n as i32)?;
+            let mut lg = logits_c4;
+            let mut out = argmax_c4;
+            let mut a: [*mut c_void; 2] = [
+                (&mut lg as *mut CUdeviceptr).cast(),
+                (&mut out as *mut CUdeviceptr).cast(),
+            ];
+            self.launch(self.fns.argmax_vocab, 1, n as u32, 256, &mut a)?;
+        }
+        let mut next_toks = [0i32; MAX_MASK_SLOTS_897];
+        self.ctx.sync_compute()?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(next_toks.as_mut_ptr().cast(), argmax_c4, n * 4),
+                "cuMemcpyDtoH(deferred_suffix_argmax_911)",
+            )?;
+        }
+        Ok(next_toks[..n].iter().map(|&t| t as u32).collect())
+    }
+
+    /// Dispatches the LM Head / tail-row collection stage of `forward_batch_decode_slots_impl`
+    /// (`#911`) and returns how many argmax token IDs to copy back from `argmax_c4`.
+    pub(super) fn dispatch_batch_decode_lm_head_911(
+        &mut self,
+        slots: &[usize],
+        pf_x: CUdeviceptr,
+        logits_c4: CUdeviceptr,
+        argmax_c4: CUdeviceptr,
+        lm_action: SuffixLmHeadAction<'_>,
+    ) -> Result<usize, String> {
+        let c = slots.len();
+        match lm_action {
+            SuffixLmHeadAction::FullAll => {
+                let used_cert_c =
+                    self.enqueue_batch_slots_lm_head(slots, 1, pf_x, argmax_c4, 16, false)?;
+                if !used_cert_c {
+                    self.lm_head_launch(pf_x, logits_c4, c as i32)?;
+                    let mut lg = logits_c4;
+                    let mut out = argmax_c4;
+                    let mut a: [*mut c_void; 2] = [
+                        (&mut lg as *mut CUdeviceptr).cast(),
+                        (&mut out as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(self.fns.argmax_vocab, 1, c as u32, 256, &mut a)?;
+                    if c == 1 {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                    self.d_logits.ptr,
+                                    logits_c4,
+                                    Q4_VOCAB * 4,
+                                    self.ctx.compute_stream,
+                                ),
+                                "DtoD(c1_prefix_logits)",
+                            )?;
+                        }
+                        self.logits_dirty.set(false);
+                    }
+                }
+                Ok(c)
+            }
+            SuffixLmHeadAction::PerStepFinishing {
+                finishing,
+                finishing_slots,
+            } => {
+                if finishing.is_empty() {
+                    return Ok(0);
+                }
+                let tail_ptr = self.copy_finishing_rows_to_tail_buf_911(pf_x, finishing, false)?;
+                let m = finishing_slots.len();
+                let used_cert_m = self.enqueue_batch_slots_lm_head(
+                    finishing_slots,
+                    1,
+                    tail_ptr,
+                    argmax_c4,
+                    16,
+                    true,
+                )?;
+                if !used_cert_m {
+                    self.lm_head_launch(tail_ptr, logits_c4, m as i32)?;
+                    let mut lg = logits_c4;
+                    let mut out = argmax_c4;
+                    let mut a: [*mut c_void; 2] = [
+                        (&mut lg as *mut CUdeviceptr).cast(),
+                        (&mut out as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(self.fns.argmax_vocab, 1, m as u32, 256, &mut a)?;
+                }
+                Ok(m)
+            }
+            SuffixLmHeadAction::DeferredCollect { finishing } => {
+                if !finishing.is_empty() {
+                    let _ = self.copy_finishing_rows_to_tail_buf_911(pf_x, finishing, true)?;
+                }
+                Ok(0)
+            }
+        }
     }
 }
 

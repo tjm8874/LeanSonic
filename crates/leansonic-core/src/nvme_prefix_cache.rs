@@ -987,14 +987,30 @@ pub struct StreamingEvictTimings {
     pub total_ms: f64,
 }
 
-/// Per-phase timing breakdown for a streaming disk restore (`#861`).
+/// Per-phase timing breakdown for a streaming disk restore (`#861`, `#910`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamingRestoreTimings {
     pub read_ms: f64,
     pub sha_ms: f64,
     pub copy_ms: f64,
+    pub queue_wait_ms: f64,
     pub total_ms: f64,
 }
+
+/// Pipelining strategy for `DirectSplitRead` chunk SHA-256 verification (`#910`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskRestorePipelineMode {
+    /// Arm A (`#878`): read full `kv_bytes` + `rec_bytes` + footer, then verify with up to 4 threads.
+    PostRead4T,
+    /// Arm C (`#910` control): read in `staging_bytes` (`32 MiB`) chunks first, then verify with up to 4 threads.
+    ChunkedPostRead4T,
+    /// Arm B (`#910`): overlap sequential `staging_bytes` chunk reads with 3 scoped SHA-256 workers
+    /// (bounded max-6 in-flight queue, 4-way tail drain after footer/EOF, zero extra buffer copies).
+    PipelinedRead1Sha3,
+}
+
+/// Maximum in-flight unhashed chunks queued between sequential reader and 3 SHA workers (`#910`).
+pub const MAX_PIPELINED_SHA256_IN_FLIGHT: usize = 6;
 
 /// Maximum extra worker threads allowed process-wide for parallel disk-restore SHA-256 (`#878`).
 /// Total threads including the caller is at most `1 + MAX_EXTRA_SHA256_VERIFY_WORKERS = 4`.
@@ -1078,6 +1094,7 @@ pub struct StreamingDiskEvictor {
     yield_interval_ms: u64,
     sha256_backend: Sha256Backend,
     sha256_verify_threads: usize,
+    pipeline_mode: DiskRestorePipelineMode,
     states: HashMap<u64, StreamingEvictState>,
     staging: Vec<u8>,
     last_evict_timings: StreamingEvictTimings,
@@ -1117,6 +1134,7 @@ impl StreamingDiskEvictor {
             yield_interval_ms: yield_interval_ms.max(1),
             sha256_backend: Sha256Backend::Auto,
             sha256_verify_threads: default_verify_threads,
+            pipeline_mode: DiskRestorePipelineMode::PipelinedRead1Sha3,
             states: HashMap::new(),
             staging: Vec::with_capacity(cap),
             last_evict_timings: StreamingEvictTimings::default(),
@@ -1142,6 +1160,16 @@ impl StreamingDiskEvictor {
     #[inline]
     pub fn sha256_verify_threads(&self) -> usize {
         self.sha256_verify_threads
+    }
+
+    #[inline]
+    pub fn set_restore_pipeline_mode(&mut self, mode: DiskRestorePipelineMode) {
+        self.pipeline_mode = mode;
+    }
+
+    #[inline]
+    pub fn restore_pipeline_mode(&self) -> DiskRestorePipelineMode {
+        self.pipeline_mode
     }
 
     #[inline]
@@ -1379,6 +1407,7 @@ impl StreamingDiskEvictor {
             read_ms,
             sha_ms,
             copy_ms,
+            queue_wait_ms: 0.0,
             total_ms: t_total.elapsed().as_secs_f64() * 1e3,
         });
         Ok(Some(out))
@@ -1582,11 +1611,270 @@ impl StreamingDiskEvictor {
         // Allocate ONLY the two final destination buffers after full header/length verification.
         let mut kv_bytes = vec![0u8; expected_kv_len];
         let mut rec_bytes = vec![0u8; expected_rec_len];
-        if file.read_exact(&mut kv_bytes).is_err() {
-            return Ok(None);
+        let chunk_stride = self.staging_bytes.max(1);
+        let total_chunks = expected_total.div_ceil(chunk_stride);
+        let mut hash_accum = vec![0u8; total_chunks.saturating_mul(64)];
+        let backend = self.sha256_backend;
+        let avail_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+
+        // Issue #910 (Arm B): overlap sequential `chunk_stride` (32 MiB) `read_exact` with 3
+        // scoped SHA-256 workers (plus 4-way tail drain after EOF) sharing the process-wide
+        // `Sha256WorkerPermit` (3 extra workers). Falls back to post-read path if `< 3` permits
+        // are available, `total_chunks < MIN_PARALLEL_SHA256_CHUNKS`, or `< 4` CPUs.
+        let try_pipeline = self.pipeline_mode == DiskRestorePipelineMode::PipelinedRead1Sha3
+            && self.sha256_verify_threads > MAX_EXTRA_SHA256_VERIFY_WORKERS
+            && avail_cpus > MAX_EXTRA_SHA256_VERIFY_WORKERS
+            && total_chunks >= MIN_PARALLEL_SHA256_CHUNKS;
+
+        if try_pipeline {
+            let permit = Sha256WorkerPermit::try_acquire(MAX_EXTRA_SHA256_VERIFY_WORKERS);
+            if permit.reserved == MAX_EXTRA_SHA256_VERIFY_WORKERS {
+                use std::collections::VecDeque;
+                use std::sync::{Condvar, Mutex};
+
+                // Pre-size `self.staging` for the at-most-1 boundary chunk straddling
+                // `expected_kv_len` BEFORE entering `std::thread::scope`.
+                let boundary_take = if expected_kv_len > 0 && expected_kv_len < expected_total {
+                    let idx = expected_kv_len / chunk_stride;
+                    let off = idx * chunk_stride;
+                    let end = (off + chunk_stride).min(expected_total);
+                    if off < expected_kv_len && end > expected_kv_len {
+                        end - off
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                if boundary_take > 0 {
+                    self.staging.resize(boundary_take, 0u8);
+                }
+
+                type HashJob<'a> = (&'a [u8], &'a mut [u8]);
+                let queue_pair: (Mutex<(VecDeque<HashJob<'_>>, bool)>, Condvar, Condvar) = (
+                    Mutex::new((
+                        VecDeque::with_capacity(MAX_PIPELINED_SHA256_IN_FLIGHT),
+                        false,
+                    )),
+                    Condvar::new(), // not_empty
+                    Condvar::new(), // not_full
+                );
+
+                let mut io_corrupt = false;
+                let mut spawn_err: Option<String> = None;
+                let mut join_err = false;
+                let mut stored_sha = [0u8; 64];
+                let mut read_ms = 0.0f64;
+                let mut sha_tail_ms = 0.0f64;
+                let mut queue_wait_ms = 0.0f64;
+
+                std::thread::scope(|scope| {
+                    let (q_lock, cv_nonempty, cv_nonfull) = &queue_pair;
+                    let mut handles = Vec::with_capacity(MAX_EXTRA_SHA256_VERIFY_WORKERS);
+                    for _ in 0..MAX_EXTRA_SHA256_VERIFY_WORKERS {
+                        match std::thread::Builder::new().spawn_scoped(scope, move || loop {
+                            let job = {
+                                let mut guard = q_lock.lock().unwrap();
+                                while guard.0.is_empty() && !guard.1 {
+                                    guard = cv_nonempty.wait(guard).unwrap();
+                                }
+                                let item = guard.0.pop_front();
+                                if item.is_some() {
+                                    cv_nonfull.notify_one();
+                                }
+                                item
+                            };
+                            match job {
+                                Some((chunk_ro, out_slot)) => {
+                                    let hex = sha256_ascii_hex_with_backend(chunk_ro, backend);
+                                    out_slot.copy_from_slice(&hex);
+                                }
+                                None => break,
+                            }
+                        }) {
+                            Ok(h) => handles.push(h),
+                            Err(e) => {
+                                spawn_err = Some(format!(
+                                    "pipelined disk SHA-256 worker spawn failed (not file corruption): {e}"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+
+                    if spawn_err.is_none() {
+                        let mut kv_rest: &mut [u8] = &mut kv_bytes;
+                        let mut rec_rest: &mut [u8] = &mut rec_bytes;
+                        let mut hash_rest: &mut [u8] = &mut hash_accum;
+                        let mut boundary_opt: Option<&mut [u8]> = if boundary_take > 0 {
+                            Some(&mut self.staging[..boundary_take])
+                        } else {
+                            None
+                        };
+
+                        for cidx in 0..total_chunks {
+                            let off = cidx * chunk_stride;
+                            let end = (off + chunk_stride).min(expected_total);
+                            let take = end - off;
+                            let (out_slot, h_tail) = hash_rest.split_at_mut(64);
+                            hash_rest = h_tail;
+
+                            let chunk_ro: &[u8] = if end <= expected_kv_len {
+                                let (chunk_mut, k_tail) = kv_rest.split_at_mut(take);
+                                kv_rest = k_tail;
+                                if file.read_exact(chunk_mut).is_err() {
+                                    io_corrupt = true;
+                                    break;
+                                }
+                                &*chunk_mut
+                            } else if off < expected_kv_len {
+                                let kv_part = expected_kv_len - off;
+                                let rec_part = end - expected_kv_len;
+                                let (k_chunk, k_tail) = kv_rest.split_at_mut(kv_part);
+                                kv_rest = k_tail;
+                                let (r_chunk, r_tail) = rec_rest.split_at_mut(rec_part);
+                                rec_rest = r_tail;
+                                if file.read_exact(k_chunk).is_err()
+                                    || file.read_exact(r_chunk).is_err()
+                                {
+                                    io_corrupt = true;
+                                    break;
+                                }
+                                let bbuf = boundary_opt.take().expect("at-most-1 boundary chunk");
+                                bbuf[..kv_part].copy_from_slice(k_chunk);
+                                bbuf[kv_part..take].copy_from_slice(r_chunk);
+                                &*bbuf
+                            } else {
+                                let (chunk_mut, r_tail) = rec_rest.split_at_mut(take);
+                                rec_rest = r_tail;
+                                if file.read_exact(chunk_mut).is_err() {
+                                    io_corrupt = true;
+                                    break;
+                                }
+                                &*chunk_mut
+                            };
+
+                            let mut guard = q_lock.lock().unwrap();
+                            if guard.0.len() >= MAX_PIPELINED_SHA256_IN_FLIGHT {
+                                let tw = std::time::Instant::now();
+                                while guard.0.len() >= MAX_PIPELINED_SHA256_IN_FLIGHT {
+                                    guard = cv_nonfull.wait(guard).unwrap();
+                                }
+                                queue_wait_ms += tw.elapsed().as_secs_f64() * 1e3;
+                            }
+                            guard.0.push_back((chunk_ro, out_slot));
+                            cv_nonempty.notify_one();
+                        }
+
+                        if !io_corrupt {
+                            if file.read_exact(&mut stored_sha).is_err() {
+                                io_corrupt = true;
+                            } else {
+                                let mut trailing = [0u8; 1];
+                                match file.read(&mut trailing) {
+                                    Ok(0) => {}
+                                    _ => io_corrupt = true,
+                                }
+                            }
+                        }
+                        read_ms = t_read.elapsed().as_secs_f64() * 1e3;
+
+                        // Close queue cleanly so workers drain remaining chunks and exit.
+                        {
+                            let mut guard = q_lock.lock().unwrap();
+                            if io_corrupt {
+                                guard.0.clear();
+                            }
+                            guard.1 = true;
+                            cv_nonempty.notify_all();
+                        }
+
+                        // 4-way tail drain: reader thread helps hash any remaining queued chunks!
+                        let t_tail = std::time::Instant::now();
+                        if !io_corrupt {
+                            loop {
+                                let job = {
+                                    let mut guard = q_lock.lock().unwrap();
+                                    guard.0.pop_front()
+                                };
+                                match job {
+                                    Some((chunk_ro, out_slot)) => {
+                                        let hex = sha256_ascii_hex_with_backend(chunk_ro, backend);
+                                        out_slot.copy_from_slice(&hex);
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                        for h in handles {
+                            if h.join().is_err() {
+                                join_err = true;
+                            }
+                        }
+                        sha_tail_ms = t_tail.elapsed().as_secs_f64() * 1e3;
+                    } else {
+                        {
+                            let mut guard = q_lock.lock().unwrap();
+                            guard.1 = true;
+                            cv_nonempty.notify_all();
+                        }
+                        for h in handles {
+                            let _ = h.join();
+                        }
+                    }
+                });
+                drop(permit);
+
+                if let Some(err) = spawn_err {
+                    return Err(err);
+                }
+                if join_err {
+                    return Err(
+                        "pipelined disk SHA-256 worker panicked (not file corruption)".to_string(),
+                    );
+                }
+                if io_corrupt {
+                    return Ok(None);
+                }
+                let t_final = std::time::Instant::now();
+                let computed = sha256_hex_with_backend(&hash_accum, backend);
+                let sha_ms = sha_tail_ms + t_final.elapsed().as_secs_f64() * 1e3;
+                if computed.as_bytes() != stored_sha {
+                    return Ok(None);
+                }
+                self.last_restore_timings.set(StreamingRestoreTimings {
+                    read_ms,
+                    sha_ms,
+                    copy_ms: 0.0,
+                    queue_wait_ms,
+                    total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+                });
+                return Ok(Some((kv_bytes, rec_bytes)));
+            }
+            drop(permit);
         }
-        if file.read_exact(&mut rec_bytes).is_err() {
-            return Ok(None);
+
+        // Post-read path: Arm A (`PostRead4T`) or Arm C (`ChunkedPostRead4T`, identical read granularity).
+        if self.pipeline_mode == DiskRestorePipelineMode::ChunkedPostRead4T {
+            for chunk in kv_bytes.chunks_mut(chunk_stride) {
+                if file.read_exact(chunk).is_err() {
+                    return Ok(None);
+                }
+            }
+            for chunk in rec_bytes.chunks_mut(chunk_stride) {
+                if file.read_exact(chunk).is_err() {
+                    return Ok(None);
+                }
+            }
+        } else {
+            if file.read_exact(&mut kv_bytes).is_err() {
+                return Ok(None);
+            }
+            if file.read_exact(&mut rec_bytes).is_err() {
+                return Ok(None);
+            }
         }
         let mut stored_sha = [0u8; 64];
         if file.read_exact(&mut stored_sha).is_err() {
@@ -1603,9 +1891,6 @@ impl StreamingDiskEvictor {
         // Verify independent chunk SHA-256 across `KV || recurrent` at exact `staging_bytes` chunks,
         // parallelizing across up to 4 CPU threads (caller + <= 3 scoped workers, `#878`) with
         // zero input duplication and deterministic index-order footer reconstruction.
-        let chunk_stride = self.staging_bytes.max(1);
-        let total_chunks = expected_total.div_ceil(chunk_stride);
-        let mut hash_accum = vec![0u8; total_chunks.saturating_mul(64)];
         let t_sha = std::time::Instant::now();
 
         // Pre-assemble the at-most-1 boundary chunk straddling `expected_kv_len` in `self.staging`
@@ -1633,7 +1918,6 @@ impl StreamingDiskEvictor {
             None => &[],
         };
         let boundary_idx_opt = boundary_chunk_idx.map(|(idx, _)| idx);
-        let backend = self.sha256_backend;
         let kv_ref: &[u8] = &kv_bytes;
         let rec_ref: &[u8] = &rec_bytes;
 
@@ -1653,9 +1937,6 @@ impl StreamingDiskEvictor {
             }
         };
 
-        let avail_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
         let want_total_threads = if self.sha256_verify_threads > 1
             && avail_cpus > 1
             && total_chunks >= MIN_PARALLEL_SHA256_CHUNKS
@@ -1733,6 +2014,7 @@ impl StreamingDiskEvictor {
             read_ms,
             sha_ms,
             copy_ms: 0.0,
+            queue_wait_ms: 0.0,
             total_ms: t_total.elapsed().as_secs_f64() * 1e3,
         });
         Ok(Some((kv_bytes, rec_bytes)))
@@ -1851,6 +2133,16 @@ impl StreamingDiskParkStore {
     #[inline]
     pub fn sha256_verify_threads(&self) -> usize {
         self.evictor.sha256_verify_threads()
+    }
+
+    #[inline]
+    pub fn set_restore_pipeline_mode(&mut self, mode: DiskRestorePipelineMode) {
+        self.evictor.set_restore_pipeline_mode(mode);
+    }
+
+    #[inline]
+    pub fn restore_pipeline_mode(&self) -> DiskRestorePipelineMode {
+        self.evictor.restore_pipeline_mode()
     }
 
     #[inline]
@@ -2842,6 +3134,119 @@ mod streaming_evict_tests {
                 );
             }
         }
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    /// Exhaustive CPU correctness test for Issue `#910` (`PipelinedRead1Sha3` & `ChunkedPostRead4T`):
+    /// Tests boundary `±1 B`, empty KV, empty rec, terminal short chunk, 1-bit flip corruption,
+    /// short read, trailing extra byte, and zero process-wide worker permit leak.
+    #[test]
+    fn pipelined_disk_restore_910_boundaries_corruption_short_read_and_zero_permit_leak() {
+        let base_dir =
+            std::env::temp_dir().join(format!("leansonic_pipelined_910_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        let stride = 8192usize;
+        let mut ev = StreamingDiskEvictor::open(&base_dir, stride, 50).unwrap();
+        ev.set_sha256_verify_threads(4);
+
+        // Cases: boundary -1, exact boundary, boundary +1, empty KV, empty rec, short terminal
+        let cases: &[(usize, usize)] = &[
+            (stride * 3 - 1, stride * 2 + 13),
+            (stride * 3, stride * 2 + 13),
+            (stride * 3 + 1, stride * 2 + 13),
+            (0, stride * 5 + 7),
+            (stride * 5 + 7, 0),
+            (stride * 7 + 3, 1),
+        ];
+        for (idx, &(kv_len, rec_len)) in cases.iter().enumerate() {
+            let sid = (idx + 1) as u64;
+            let total = kv_len + rec_len;
+            let raw: Vec<u8> = (0..total)
+                .map(|i| ((i * 131 + idx * 17) & 0xff) as u8)
+                .collect();
+            ev.evict_stream_bytes(
+                sid,
+                total,
+                |off, dst| {
+                    dst.copy_from_slice(&raw[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+
+            for mode in [
+                DiskRestorePipelineMode::PostRead4T,
+                DiskRestorePipelineMode::ChunkedPostRead4T,
+                DiskRestorePipelineMode::PipelinedRead1Sha3,
+            ] {
+                ev.set_restore_pipeline_mode(mode);
+                let (kv_out, rec_out) = ev
+                    .restore_stream_bytes_into_pair(sid, kv_len, rec_len)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("valid file must restore under mode={mode:?}"));
+                assert_eq!(kv_out, &raw[..kv_len]);
+                assert_eq!(rec_out, &raw[kv_len..]);
+                assert!(
+                    ACTIVE_SHA256_VERIFY_WORKERS.load(Ordering::Acquire)
+                        <= MAX_EXTRA_SHA256_VERIFY_WORKERS
+                );
+            }
+        }
+
+        // Fault injection on case 0: 1-bit flip, trailing extra byte, and short read (truncated).
+        // Repeat 4x each (> MAX_EXTRA_SHA256_VERIFY_WORKERS = 3) so any leaked permit would exhaust
+        // the process-wide pool!
+        let p = ev.final_path(1);
+        let orig = fs::read(&p).unwrap();
+        let (kv_len, rec_len) = cases[0];
+        ev.set_restore_pipeline_mode(DiskRestorePipelineMode::PipelinedRead1Sha3);
+
+        let mut flipped = orig.clone();
+        flipped[24 + stride + 5] ^= 0x01;
+        fs::write(&p, &flipped).unwrap();
+        for _ in 0..4 {
+            assert!(ev
+                .restore_stream_bytes_into_pair(1, kv_len, rec_len)
+                .unwrap()
+                .is_none());
+        }
+
+        let mut extra = orig.clone();
+        extra.push(0xAA);
+        fs::write(&p, &extra).unwrap();
+        for _ in 0..4 {
+            assert!(ev
+                .restore_stream_bytes_into_pair(1, kv_len, rec_len)
+                .unwrap()
+                .is_none());
+        }
+
+        fs::write(&p, &orig[..24 + stride * 2 + 10]).unwrap();
+        for _ in 0..4 {
+            assert!(ev
+                .restore_stream_bytes_into_pair(1, kv_len, rec_len)
+                .unwrap()
+                .is_none());
+        }
+
+        // Verify permits were never leaked (even if sibling unit tests run concurrently).
+        let mut acquired = false;
+        for _ in 0..50 {
+            let guard = Sha256WorkerPermit::try_acquire(MAX_EXTRA_SHA256_VERIFY_WORKERS);
+            if guard.reserved == MAX_EXTRA_SHA256_VERIFY_WORKERS {
+                acquired = true;
+                drop(guard);
+                break;
+            }
+            drop(guard);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            acquired,
+            "Sha256WorkerPermit leaked after repeated pipelined fault injections!"
+        );
+
         let _ = fs::remove_dir_all(&base_dir);
     }
 

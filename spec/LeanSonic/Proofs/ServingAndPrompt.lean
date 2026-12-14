@@ -1894,4 +1894,36 @@ theorem qwen4_inactive_slot_mask_zero_ulp
     qwen4SlotTokenAllowed897 m thinkOpenId tokId = true := by
   simp [qwen4SlotTokenAllowed897, hNoForbid, hNoAllow]
 
+-- ============================================================================
+-- Issue #911: Deferred Final-Row Suffix Collection Uniqueness & Buffer Bounds
+-- ============================================================================
+
+/-- Byte offset of compact output index `compactIdx` inside the `256 KiB` (`32 * 2048 * 4 B`)
+    deferred FP32 suffix-tail staging buffer (`#911`). -/
+def suffixTailRowByteOff911 (compactIdx : Nat) : Nat :=
+  compactIdx * (2048 * 4)
+
+/-- **Theorem (`shared_suffix_final_row_unique_and_order_preserved_911`, Issue #911)**:
+    1. For any non-empty per-slot suffix of length `len > 0` (`len ≤ maxSuffix`), there exists a
+       UNIQUE step `s = len - 1 < maxSuffix` where `s + 1 = len` (so the slot's final hidden row
+       is copied to `suffix_tail_buf_911` exactly once and never overwritten by later steps).
+    2. Distinct compact indices `c1 ≠ c2 < 32` occupy strictly disjoint `8,192 B` slices within
+       the `262,144 B` (`256 KiB`) staging buffer (`≤ 256 KiB` VRAM budget). -/
+theorem shared_suffix_final_row_unique_and_order_preserved_911
+    (len maxSuffix s1 s2 c1 c2 : Nat)
+    (hLenLe : len ≤ maxSuffix)
+    (hs1 : s1 + 1 = len)
+    (hs2 : s2 + 1 = len)
+    (hc1 : c1 < 32)
+    (hc2 : c2 < 32)
+    (hNe : c1 ≠ c2) :
+    s1 = s2 ∧
+    s1 < maxSuffix ∧
+    suffixTailRowByteOff911 (c1 + 1) ≤ 262144 ∧
+    suffixTailRowByteOff911 (c2 + 1) ≤ 262144 ∧
+    (suffixTailRowByteOff911 (c1 + 1) ≤ suffixTailRowByteOff911 c2 ∨
+     suffixTailRowByteOff911 (c2 + 1) ≤ suffixTailRowByteOff911 c1) := by
+  unfold suffixTailRowByteOff911
+  omega
+
 end LeanSonic.Proofs
