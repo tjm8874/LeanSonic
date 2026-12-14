@@ -970,6 +970,7 @@ impl Qwen38GpuEngine {
             decode_graph: None,
             prefill_graph: None,
             verify_graphs: core::array::from_fn(|_| None),
+            verify_graph_capture_gen: 0,
             flist_fns,
             d_flist_lut,
             flist_scratch: std::cell::RefCell::new(flist_scratch_init),

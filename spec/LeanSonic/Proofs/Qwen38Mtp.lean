@@ -63,4 +63,107 @@ theorem qwen38_mtp_kernels_valid :
     (qwen38MtpKernelSuite.all checkSm120Kernel) = true := by
   decide
 
+-- ============================================================================
+-- Issue #901: DMTP Tail-2048 Prefill Tap Capture Window Intersection & VRAM Cap
+-- ============================================================================
+
+/-- Tail tap window capacity clamped to `[16, 2048]` rows (`≤ 100 MiB` at `51,200 B/row`; `#901`). -/
+def dmtpTailTapCap901 (width : Nat) : Nat :=
+  max 16 (min width 2048)
+
+/-- Intersection start `first = min(chunkEnd, max(chunkStart, totalEnd - 2048))` (`#901`). -/
+def dmtpTailTapFirst901 (chunkStart chunkEnd totalEnd : Nat) : Nat :=
+  min chunkEnd (max chunkStart (totalEnd - 2048))
+
+/-- **DMTP Tail-2048 Prefill Tap Window Intersection, Bounds & 100 MiB Cap Theorem (`#901`)**:
+    For any prefill chunk `[chunkStart, chunkEnd)` with `chunkStart ≤ chunkEnd ≤ totalEnd` and
+    chunk length `chunkEnd - chunkStart ≤ width`:
+    1. `skip = first - chunkStart` and `take = chunkEnd - first` satisfy `skip + take = chunkEnd - chunkStart`
+       (never out-of-bounds of `bb.d_b_hc`).
+    2. `take ≤ 2048` and `take ≤ dmtpTailTapCap901 width` (never out-of-bounds of `hook.d_taps`).
+    3. Captured row buffer size `dmtpTailTapCap901 width * 51200 ≤ 104,857,600 B` (`100 MiB`),
+       saving `700 MiB` vs `16,384 × 51,200 = 838,860,800 B` (`800 MiB`).
+    4. Every captured absolute position `p ∈ [first, chunkEnd)` lies strictly inside
+       `[totalEnd - 2048, totalEnd)`. -/
+theorem dmtp_tail_tap_window_bounds_and_vram_cap_901
+    (width chunkStart chunkEnd totalEnd p : Nat)
+    (hChunkOrd : chunkStart ≤ chunkEnd)
+    (hEndLe : chunkEnd ≤ totalEnd)
+    (hChunkWidth : chunkEnd - chunkStart ≤ width) :
+    let first := dmtpTailTapFirst901 chunkStart chunkEnd totalEnd
+    let skip := first - chunkStart
+    let take := chunkEnd - first
+    skip + take = chunkEnd - chunkStart ∧
+    take ≤ 2048 ∧
+    take ≤ dmtpTailTapCap901 width ∧
+    dmtpTailTapCap901 width * (5 * 2560 * 4) ≤ 100 * 1024 * 1024 ∧
+    (first ≤ p ∧ p < chunkEnd → totalEnd - 2048 ≤ p ∧ p < totalEnd) := by
+  dsimp only
+  unfold dmtpTailTapFirst901 dmtpTailTapCap901
+  omega
+
+-- ============================================================================
+-- Issue #902: DMTP Adaptive Policy Capture-Exclusion EMA Separation
+-- ============================================================================
+
+/-- Observable counter/EMA state of `DmtpAdaptivePolicy::observe_with_capture` (`#902`). -/
+structure DmtpPolicyObsState902 where
+  totalCycles : Nat
+  dmtpCycles : Nat
+  validRateSamples : Nat
+  skippedCaptureObs : Nat
+  acceptedTotal : Nat
+  verifyEmaMilli : Nat
+  rateEmaMilli : Nat
+  deriving Repr, DecidableEq
+
+/-- Transition model of `DmtpAdaptivePolicy::observe_with_capture` (`#902`):
+    when `captured = true`, latency & throughput EMAs stay unchanged (`verifyEmaMilli`,
+    `rateEmaMilli`, `validRateSamples` frozen) while `totalCycles`, `dmtpCycles`,
+    `acceptedTotal`, and `skippedCaptureObs` still advance; when `captured = false`
+    (replay or Graph-OFF eager), EMAs and `validRateSamples` update normally. -/
+def dmtpPolicyObserveStep902
+    (s : DmtpPolicyObsState902)
+    (accepted newVerifyEmaMilli newRateEmaMilli : Nat)
+    (captured : Bool) : DmtpPolicyObsState902 :=
+  { totalCycles := s.totalCycles + 1
+    dmtpCycles := s.dmtpCycles + 1
+    validRateSamples := if captured then s.validRateSamples else s.validRateSamples + 1
+    skippedCaptureObs := if captured then s.skippedCaptureObs + 1 else s.skippedCaptureObs
+    acceptedTotal := s.acceptedTotal + accepted
+    verifyEmaMilli := if captured then s.verifyEmaMilli else newVerifyEmaMilli
+    rateEmaMilli := if captured then s.rateEmaMilli else newRateEmaMilli }
+
+/-- **DMTP Capture-Exclusion EMA Separation Theorem (`#902`)**:
+    1. On a capture step (`captured = true`), any arbitrary capture latency (`newVerifyEmaMilli`,
+       `newRateEmaMilli`) leaves `verifyEmaMilli`, `rateEmaMilli`, and `validRateSamples` strictly
+       unchanged, while `totalCycles`, `dmtpCycles`, `acceptedTotal`, and `skippedCaptureObs`
+       still record every execution and acceptance event.
+    2. On a non-capture step (`captured = false`, Graph replay or Graph-OFF eager), `verifyEmaMilli`
+       and `rateEmaMilli` update normally, `validRateSamples` increments by `1`, and
+       `skippedCaptureObs` is unchanged.
+    3. Conservation invariant: `validRateSamples + skippedCaptureObs` always increases by `1` per
+       observation regardless of `captured`. -/
+theorem dmtp_capture_obs_separates_ema_from_accept_902
+    (s : DmtpPolicyObsState902)
+    (accepted v1 r1 v2 r2 : Nat) :
+    let sc1 := dmtpPolicyObserveStep902 s accepted v1 r1 true
+    let sc2 := dmtpPolicyObserveStep902 s accepted v2 r2 true
+    let sr := dmtpPolicyObserveStep902 s accepted v1 r1 false
+    sc1.verifyEmaMilli = s.verifyEmaMilli ∧
+    sc1.rateEmaMilli = s.rateEmaMilli ∧
+    sc1.validRateSamples = s.validRateSamples ∧
+    sc1 = sc2 ∧
+    sc1.totalCycles = s.totalCycles + 1 ∧
+    sc1.acceptedTotal = s.acceptedTotal + accepted ∧
+    sc1.skippedCaptureObs = s.skippedCaptureObs + 1 ∧
+    sr.verifyEmaMilli = v1 ∧
+    sr.rateEmaMilli = r1 ∧
+    sr.validRateSamples = s.validRateSamples + 1 ∧
+    sr.skippedCaptureObs = s.skippedCaptureObs ∧
+    sc1.validRateSamples + sc1.skippedCaptureObs = s.validRateSamples + s.skippedCaptureObs + 1 ∧
+    sr.validRateSamples + sr.skippedCaptureObs = s.validRateSamples + s.skippedCaptureObs + 1 := by
+  simp [dmtpPolicyObserveStep902]
+  omega
+
 end LeanSonic.Proofs
