@@ -26,7 +26,7 @@
 - **CUDA `slot_bias` Kernel vs `f64` Oracle**:
   - `Qwen4-35B-A3B` (`q4_qsa_attn_decode_bias` + `q4_qsa_attn_reduce`): `max_abs_err = 1.490e-8` (`eff_len = 56`, non-uniform `log(w_j)`).
   - `Qwen4-35B-A3B` (`q4_pf_qsa_flash_attn_bias`): `max_abs_err = 1.676e-8`.
-  - `Qwen4-35B-A3B` Rotary-Only ReAttention (`-H`): NoPE dims `[64..256)` are bit-exact identical in FP32 staging & FP16 KV (`0` bit diffs), and under shared-scale INT8 KV (`kv_mode = 1`) requantization error on NoPE dims is bounded by half-LSB (`≤ 0.5 × new_scale`, verified on the `#888` counterexample `K[0]=127, K[32]=127, K[64]=100, scale=1, delta_pos=-512`: `abs_err = 0.0840 ≤ 0.5381`), with exact multiplicity conservation.
+  - `Qwen4-35B-A3B` Rotary-Only ReAttention (`-H`): NoPE dims `[64..256)` are bit-exact identical in FP32 staging & FP16 KV (`0` bit diffs), and under shared-scale INT8 KV (`kv_mode = 1`) post-FP16-scale reconstruction error obeys `≤ s_ideal / 2 + |q| × |s_saved − s_ideal|` (`#888`/`#893`, verified on `K[0]=127, K[32]=127, K[64]=100, K[65]=120, scale=1, delta_pos=-512`: `K[64]` `abs_err = 0.0840`, `K[65]` `abs_err = 0.5449 ≤ 0.5582`), with exact multiplicity conservation.
   - `Inkling-2-Mini` (`ink2_gqa_rel_sink_attn_bias_b`): `max_abs_err = 5.122e-9`; pure NoPE dims `[0..128)` bit-exact identical (`0` bit diffs).
 - **Default-OFF `0-ULP` Invariance (`--bounded-kv off` vs unset on Qwen4 `synth:512`, `gen=32`)**:
   - `prefill_logits_sha256`: `dd1a4033d3c82a0da577fc61b37c086c64ef69ce319506a8c553cc621a6c4933` (`IDENTICAL`)
