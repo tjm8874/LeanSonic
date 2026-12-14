@@ -194,6 +194,24 @@ def rustLedgerTryReserve (l : VramLedger) (bytes : Nat) : Option VramLedger :=
 def rustLedgerRelease (l : VramLedger) (bytes : Nat) : VramLedger :=
   { l with committedBytes := rustSaturatingSub l.committedBytes bytes }
 
+/-! ## Exact Rust `(file, owner_type, fn_name)` Bindings for Extracted L1 Coverage (`#876`) -/
+def extractedRustBindings : List (String × String × String) :=
+  [ ("crates/leansonic-core/src/vram_admission.rs", "", "effective_memory_budget")
+  , ("crates/leansonic-core/src/vram_admission.rs", "", "memory_plan_fits")
+  , ("crates/leansonic-core/src/vram_admission.rs", "ModelFootprint", "kv_mode_supported")
+  , ("crates/leansonic-core/src/vram_admission.rs", "ModelFootprint", "kv_footprint_bytes")
+  , ("crates/leansonic-core/src/vram_admission.rs", "ModelFootprint", "unembed_vram_bytes")
+  , ("crates/leansonic-core/src/vram_admission.rs", "ModelFootprint", "plan_bytes")
+  , ("crates/leansonic-core/src/vram_admission.rs", "", "max_fit_layers")
+  , ("crates/leansonic-core/src/vram_admission.rs", "", "solve_vram_plan")
+  , ("crates/leansonic-core/src/vram_admission.rs", "VramState", "used_bytes")
+  , ("crates/leansonic-core/src/vram_admission.rs", "VramState", "within_budget")
+  , ("crates/leansonic-core/src/vram_admission.rs", "", "ceil_div")
+  , ("crates/leansonic-core/src/vram_admission.rs", "", "grow_kv_step")
+  , ("crates/leansonic-core/src/vram_admission.rs", "VramBudgetLedger", "try_reserve")
+  , ("crates/leansonic-core/src/vram_admission.rs", "VramBudgetLedger", "release")
+  ]
+
 /-! ## Exact Rust Symbol Aliases for Extracted L1 Coverage Binding (`measure_lean_coverage.py`) -/
 abbrev effective_memory_budget := rustEffectiveMemoryBudget
 abbrev memory_plan_fits := rustMemoryPlanFits

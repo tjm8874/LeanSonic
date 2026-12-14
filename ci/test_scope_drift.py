@@ -183,6 +183,93 @@ def test_legacy_baseline_without_scope_fails_closed() -> None:
         assert any(v["rule"] == "coverage_scope_drift" for v in rep["violations"]), rep["violations"]
 
 
+def test_extracted_l1_qualified_by_file_and_type_876() -> None:
+    """Issue #876: L1 extracted matching MUST qualify by `(file, owner_type, fn_name)`.
+
+    - Same method name in a different file (`PromptParkPool::used_bytes`) MUST stay unverified.
+    - Same method name on a different type in the same file (`OtherState::used_bytes`) MUST stay unverified
+      (and its decisions MUST NOT inherit `lean_guarded`).
+    - Callers in unrelated files invoking `self.used_bytes()` MUST NOT be falsely marked `l2_ssot_wired`.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        (repo / "spec" / "LeanSonic" / "Generated").mkdir(parents=True)
+        (repo / "src").mkdir(parents=True)
+
+        (repo / "spec" / "LeanSonic" / "Generated" / "VramModel.lean").write_text(
+            'def extractedRustBindings : List (String × String × String) :=\n'
+            '  [ ("src/vram_admission.rs", "VramState", "used_bytes")\n'
+            '  , ("src/vram_admission.rs", "", "free_plan")\n'
+            '  ]\n'
+            'abbrev used_bytes := 0\n'
+            'abbrev free_plan := 0\n',
+            encoding="utf-8",
+        )
+        (repo / "src" / "vram_admission.rs").write_text(
+            "pub struct VramState;\n"
+            "impl VramState {\n"
+            "    pub fn used_bytes(&self) -> usize { if true { 1 } else { 0 } }\n"
+            "}\n"
+            "pub struct OtherState;\n"
+            "impl OtherState {\n"
+            "    pub fn used_bytes(&self) -> usize { if true { 2 } else { 0 } }\n"
+            "}\n"
+            "pub fn free_plan(x: usize) -> usize { x }\n",
+            encoding="utf-8",
+        )
+        (repo / "src" / "sticky_slot.rs").write_text(
+            "pub struct PromptParkPool;\n"
+            "impl PromptParkPool {\n"
+            "    pub fn used_bytes(&self) -> usize { 0 }\n"
+            "    pub fn caller(&self) -> usize { self.used_bytes() }\n"
+            "}\n"
+            "pub fn free_plan(x: usize) -> usize { x }\n",
+            encoding="utf-8",
+        )
+        cfg = repo / "lean_coverage.toml"
+        cfg.write_text(
+            '[coverage]\n'
+            'spec_dir = "spec"\n'
+            'critical_globs = ["src/vram_admission.rs"]\n'
+            'generated_globs = []\n'
+            'exclude_globs = ["target/**"]\n',
+            encoding="utf-8",
+        )
+
+        # Verify via measure_lean_coverage API directly AND CLI JSON output
+        sys.path.insert(0, str(ROOT / "ci"))
+        import measure_lean_coverage as mlc  # type: ignore
+
+        rc, rep = _run_measure(repo, "--config", str(cfg))
+        assert rc == 0 and rep["status"] == "PASS", rep
+        # Overall has 6 functions: ONLY VramState::used_bytes and vram_admission::free_plan are L1!
+        assert rep["overall"]["functions"]["total"] == 6, rep["overall"]["functions"]
+        assert rep["overall"]["functions"]["l1_generated_or_extracted"] == 2, rep["overall"]["functions"]
+        assert rep["overall"]["functions"]["l2_ssot_wired"] == 0, rep["overall"]["functions"]
+        assert rep["overall"]["functions"]["unverified"] == 4, rep["overall"]["functions"]
+        # Critical domain (vram_admission.rs) has 2 decisions (1 in VramState::used_bytes, 1 in OtherState::used_bytes):
+        # ONLY VramState::used_bytes's branch is lean_guarded; OtherState::used_bytes's branch MUST remain unverified!
+        assert rep["critical_domain"]["decisions"]["total"] == 2, rep["critical_domain"]["decisions"]
+        assert rep["critical_domain"]["decisions"]["lean_guarded"] == 1, rep["critical_domain"]["decisions"]
+        assert rep["critical_domain"]["decisions"]["unverified"] == 1, rep["critical_domain"]["decisions"]
+
+        # Verify exact per-function classification helper parity
+        _, fs_vram, _ = mlc.parse_rust_file("src/vram_admission.rs", (repo / "src" / "vram_admission.rs").read_text(), False)
+        _, fs_sticky, _ = mlc.parse_rust_file("src/sticky_slot.rs", (repo / "src" / "sticky_slot.rs").read_text(), False)
+        idx = mlc.index_lean_spec(repo, repo / "spec")
+        assert ("src/vram_admission.rs", "VramState", "used_bytes") in idx.extracted_bindings
+        assert "used_bytes" not in idx.extracted_fn_names
+        matched = [
+            (f.file, f.owner_type, f.name)
+            for f in (fs_vram + fs_sticky)
+            if mlc._is_l1_extracted_func(f, idx.extracted_bindings, idx.extracted_fn_names)
+        ]
+        assert matched == [
+            ("src/vram_admission.rs", "VramState", "used_bytes"),
+            ("src/vram_admission.rs", "", "free_plan"),
+        ], matched
+
+
 def main() -> int:
     test_clean_and_equivalent_glob_pass()
     test_narrow_critical_globs_fails_ratchet()
@@ -190,7 +277,8 @@ def main() -> int:
     test_reclassify_critical_to_generated_fails_ratchet()
     test_equal_count_critical_swap_fails_ratchet()
     test_legacy_baseline_without_scope_fails_closed()
-    print("[PASS] Scope-drift ratchet tests: 6/6 scenarios verified (clean, equiv-glob, narrow, exclude, reclassify, swap, legacy fail-closed).")
+    test_extracted_l1_qualified_by_file_and_type_876()
+    print("[PASS] Scope-drift & qualified-L1 tests: 7/7 scenarios verified (clean, equiv-glob, narrow, exclude, reclassify, swap, legacy fail-closed, #876 qualified L1).")
     return 0
 
 

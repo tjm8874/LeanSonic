@@ -47,6 +47,7 @@
   "LeanSonic.Generated.EmitKernel.emit_swa_window_tokens": "0280eb6fedc92e3f441d65e5afb9bd3da2581cf80f7e030fb07e92c6c07b9734",
   "LeanSonic.Generated.EmitKernel.emit_vram_admission_default_reserve_mib": "c34b9519d197d34bf201676f7e5d30878b1ddc85908581efe134290d136e0804",
   "LeanSonic.Generated.EmitKernel.emit_vram_admission_flist_q38_reserve_mib": "6df3771e0db16b20a2ed74d641f89058a5e0794d01379a4b1af36a13e06536cc",
+  "LeanSonic.Generated.EmitKernel.emit_vram_admission_vmm_granule_bytes": "d88303964099bfe6207da1721351d118d598125c87314b713b2d6a732bd83051",
   "LeanSonic.Proofs.BasinKv.active_gpu_tokens_bounded_o1": "76af4859c4107fa69d60a19375fa4fe09aad81a9c7c2791227e063213f9af5c2",
   "LeanSonic.Proofs.CertifiedHead.certified_lex_argmax_eq_full_exact": "11fddd28c9e83d26eaa95d3384a7309899e3d90982d6bcde9edaaaf861860e08",
   "LeanSonic.Proofs.CrossSkuPortability.arch_dispatch_covers_sm120a_and_sm121a": "87b2fbb0423cede597f2a89d56a7d04d8497286fe815fab45213693343eb97de",

@@ -13,7 +13,8 @@
 
 use crate::generated_sku_portability::MemoryTopology;
 use crate::generated_spec::{
-    BYTES_PER_MIB, VRAM_ADMISSION_DEFAULT_RESERVE_MIB, VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB,
+    audit_vmm_physical_handles_ssot, VmmAuditError, BYTES_PER_MIB,
+    VRAM_ADMISSION_DEFAULT_RESERVE_MIB, VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB,
     VRAM_ADMISSION_VMM_GRANULE_BYTES,
 };
 
@@ -413,47 +414,45 @@ impl VramBudgetLedger {
     }
 
     /// Reconcile a set of VMM physical granule `(handle, size_bytes)` mappings across slots
-    /// (`#808`), deduplicating shared `CUmemGenericAllocationHandle`s so each physical granule
-    /// is counted ONCE in `(unique_physical_bytes, logical_mapped_bytes)` and verifying the
-    /// deduplicated total does not exceed `budget_bytes`.
+    /// (`#808`, `#877`), delegating to Lean-generated `audit_vmm_physical_handles_ssot` so each
+    /// physical granule is counted ONCE, conflicting sizes for the same handle are rejected
+    /// fail-closed regardless of input order, and `committed + unique <= budget_bytes` holds.
     pub fn audit_vmm_physical_handles(
         &self,
         handles_and_sizes: &[(u64, usize)],
     ) -> Result<(usize, usize), String> {
-        let mut seen = std::collections::HashMap::<u64, usize>::new();
-        let mut logical_bytes = 0usize;
-        for &(h, sz) in handles_and_sizes {
-            if sz == 0 || !sz.is_multiple_of(VRAM_ADMISSION_VMM_GRANULE_BYTES) {
-                return Err(format!(
-                    "VramBudgetLedger VMM handle {h:#x} has unaligned granule size {sz} (expected multiple of {} B)",
-                    VRAM_ADMISSION_VMM_GRANULE_BYTES
-                ));
-            }
-            logical_bytes = logical_bytes.saturating_add(sz);
-            seen.entry(h).or_insert(sz);
-        }
-        let mut unique_bytes = 0usize;
-        for &sz in seen.values() {
-            unique_bytes = unique_bytes.checked_add(sz).ok_or_else(|| {
-                format!(
+        audit_vmm_physical_handles_ssot(self.committed_bytes, self.budget_bytes, handles_and_sizes)
+            .map_err(|err| match err {
+                VmmAuditError::UnalignedGranule { handle, size_bytes } => format!(
+                    "VramBudgetLedger VMM handle {handle:#x} has unaligned granule size {size_bytes} (expected multiple of {VRAM_ADMISSION_VMM_GRANULE_BYTES} B)"
+                ),
+                VmmAuditError::ConflictingHandleSize {
+                    handle,
+                    prev_size,
+                    new_size,
+                } => format!(
+                    "VramBudgetLedger VMM handle {handle:#x} has conflicting granule sizes: {prev_size} B vs {new_size} B"
+                ),
+                VmmAuditError::UniqueSumOverflow => format!(
                     "VramBudgetLedger VMM audit unique granule sum overflowed usize::MAX (budget {})",
                     self.budget_bytes
-                )
-            })?;
-        }
-        let Some(total) = self.committed_bytes.checked_add(unique_bytes) else {
-            return Err(format!(
-                "VramBudgetLedger VMM audit overflowed usize::MAX: committed {} + unique_vmm {} (budget {})",
-                self.committed_bytes, unique_bytes, self.budget_bytes
-            ));
-        };
-        if total > self.budget_bytes {
-            return Err(format!(
-                "VramBudgetLedger VMM audit exceeded budget: committed {} + unique_vmm {} > budget {}",
-                self.committed_bytes, unique_bytes, self.budget_bytes
-            ));
-        }
-        Ok((unique_bytes, logical_bytes))
+                ),
+                VmmAuditError::TotalOverflow {
+                    committed_bytes,
+                    unique_bytes,
+                } => format!(
+                    "VramBudgetLedger VMM audit overflowed usize::MAX: committed {committed_bytes} + unique_vmm {unique_bytes} (budget {})",
+                    self.budget_bytes
+                ),
+                VmmAuditError::BudgetExceeded {
+                    total_bytes,
+                    budget_bytes,
+                } => format!(
+                    "VramBudgetLedger VMM audit exceeded budget: committed {} + unique_vmm {} ({total_bytes}) > budget {budget_bytes}",
+                    self.committed_bytes,
+                    total_bytes.saturating_sub(self.committed_bytes)
+                ),
+            })
     }
 }
 
@@ -664,6 +663,147 @@ mod tests {
         let (unique, logical) = ledger.audit_vmm_physical_handles(&handles).unwrap();
         assert_eq!(unique, 168 * MIB);
         assert_eq!(logical, 648 * MIB);
+    }
+
+    #[test]
+    fn vram_budget_ledger_vmm_ssot_order_invariance_and_conflict_rejection_877() {
+        let g = VRAM_ADMISSION_VMM_GRANULE_BYTES; // 2 MiB
+        assert_eq!(g, 2 * MIB);
+        let ledger_2m = VramBudgetLedger::new(g);
+
+        // 1. Exact `#877` table + ALL permutations: conflicting duplicate handle MUST reject in EVERY order!
+        let conflict_cases: &[&[(u64, usize)]] = &[
+            &[(1, g), (1, 2 * g)],
+            &[(1, 2 * g), (1, g)],
+            &[(1, g), (2, g), (1, 2 * g)],
+            &[(1, 2 * g), (2, g), (1, g)],
+            &[(2, g), (1, g), (1, 2 * g)],
+            &[(2, g), (1, 2 * g), (1, g)],
+        ];
+        for &entries in conflict_cases {
+            let ssot = audit_vmm_physical_handles_ssot(0, g, entries);
+            assert!(
+                matches!(
+                    ssot,
+                    Err(VmmAuditError::ConflictingHandleSize { handle: 1, .. })
+                ),
+                "expected ConflictingHandleSize for {entries:?}, got {ssot:?}"
+            );
+            assert!(ledger_2m.audit_vmm_physical_handles(entries).is_err());
+        }
+
+        // 2. Consistent duplicate handles admit identically across permutations: (1, 2M), (1, 2M) -> Ok((2M, 4M)).
+        assert_eq!(
+            audit_vmm_physical_handles_ssot(0, g, &[(1, g), (1, g)]),
+            Ok((g, 2 * g))
+        );
+        assert_eq!(
+            ledger_2m
+                .audit_vmm_physical_handles(&[(1, g), (1, g)])
+                .unwrap(),
+            (g, 2 * g)
+        );
+        // 3-element permutation invariance with distinct handles + duplicates
+        let ledger_6m = VramBudgetLedger::new(3 * g);
+        let perms_ok: &[&[(u64, usize)]] = &[
+            &[(1, g), (2, 2 * g), (1, g)],
+            &[(1, g), (1, g), (2, 2 * g)],
+            &[(2, 2 * g), (1, g), (1, g)],
+        ];
+        for &entries in perms_ok {
+            assert_eq!(
+                audit_vmm_physical_handles_ssot(0, 3 * g, entries),
+                Ok((3 * g, 4 * g))
+            );
+            assert_eq!(
+                ledger_6m.audit_vmm_physical_handles(entries).unwrap(),
+                (3 * g, 4 * g)
+            );
+        }
+
+        // 3. Zero and unaligned sizes rejected fail-closed.
+        for &bad_sz in &[0usize, 1, g - 1, g + 1, 2 * g - 1] {
+            assert_eq!(
+                audit_vmm_physical_handles_ssot(0, 10 * g, &[(7, bad_sz)]),
+                Err(VmmAuditError::UnalignedGranule {
+                    handle: 7,
+                    size_bytes: bad_sz
+                })
+            );
+            assert!(ledger_6m
+                .audit_vmm_physical_handles(&[(7, bad_sz)])
+                .is_err());
+        }
+
+        // 4. Exact budget fit vs budget exceeded.
+        let mut ledger_exact = VramBudgetLedger::new(3 * g);
+        ledger_exact.try_reserve("base", g).unwrap();
+        assert_eq!(
+            ledger_exact
+                .audit_vmm_physical_handles(&[(1, 2 * g)])
+                .unwrap(),
+            (2 * g, 2 * g)
+        );
+        assert_eq!(
+            audit_vmm_physical_handles_ssot(g, 3 * g, &[(1, 2 * g), (2, g)]),
+            Err(VmmAuditError::BudgetExceeded {
+                total_bytes: 4 * g,
+                budget_bytes: 3 * g
+            })
+        );
+        assert!(ledger_exact
+            .audit_vmm_physical_handles(&[(1, 2 * g), (2, g)])
+            .is_err());
+
+        // 5. Unique sum overflow & committed + unique total overflow.
+        let max_aligned = (usize::MAX / g) * g;
+        assert_eq!(
+            audit_vmm_physical_handles_ssot(0, usize::MAX, &[(1, max_aligned), (2, g)]),
+            Err(VmmAuditError::UniqueSumOverflow)
+        );
+        assert_eq!(
+            audit_vmm_physical_handles_ssot(max_aligned, usize::MAX, &[(1, g)]),
+            Err(VmmAuditError::TotalOverflow {
+                committed_bytes: max_aligned,
+                unique_bytes: g
+            })
+        );
+
+        // 6. Logical sum saturation (`saturating_add` caps at `usize::MAX` while unique fits budget).
+        assert_eq!(
+            audit_vmm_physical_handles_ssot(0, max_aligned, &[(1, max_aligned), (1, max_aligned)]),
+            Ok((max_aligned, usize::MAX))
+        );
+
+        // 7. Gate 3 planted-fault mutation check: old `or_insert` (first-size-wins) mutant diverges
+        //    from Lean SSOT on `[(1, 2M), (1, 4M)]` and MUST be detected!
+        fn first_seen_or_insert_mutant(
+            budget: usize,
+            entries: &[(u64, usize)],
+        ) -> Result<(usize, usize), ()> {
+            let mut seen = std::collections::HashMap::<u64, usize>::new();
+            let mut logical = 0usize;
+            for &(h, sz) in entries {
+                if sz == 0 || !sz.is_multiple_of(VRAM_ADMISSION_VMM_GRANULE_BYTES) {
+                    return Err(());
+                }
+                logical = logical.saturating_add(sz);
+                seen.entry(h).or_insert(sz);
+            }
+            let unique: usize = seen.values().copied().sum();
+            if unique > budget {
+                return Err(());
+            }
+            Ok((unique, logical))
+        }
+        let witness = [(1u64, g), (1u64, 2 * g)];
+        let mutant_res = first_seen_or_insert_mutant(g, &witness);
+        let ssot_res = audit_vmm_physical_handles_ssot(0, g, &witness);
+        assert_eq!(mutant_res, Ok((g, 3 * g)));
+        assert!(
+            ssot_res.is_err(),
+            "SSOT must kill the first-seen or_insert mutant on conflicting handle sizes"
+        );
     }
 
     #[test]
