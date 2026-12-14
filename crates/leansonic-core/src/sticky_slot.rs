@@ -1775,6 +1775,66 @@ pub fn resolve_prompt_park_budget_bytes(cli_gib: Option<usize>) -> usize {
     budget
 }
 
+/// Minimum, maximum, and default disk parking budget in GiB matching Lean 4
+/// `ConfigSchema.lean` (`memory.prompt_park_disk_gib`, `domain := .natRange 0 1024`,
+/// `defaultVal := .vNat 32`; `#864`).
+pub const PROMPT_PARK_DISK_GIB_MIN: usize = 0;
+pub const PROMPT_PARK_DISK_GIB_MAX: usize = 1024;
+pub const PROMPT_PARK_DISK_GIB_DEFAULT: usize = 32;
+
+/// Fail-closed parser for `--prompt-park-disk-gib` / `LEANSONIC_PROMPT_PARK_DISK_GIB`
+/// matching Lean 4 `ConfigSchema.lean` (`0..=1024` GiB; `#864`).
+pub fn parse_prompt_park_disk_gib(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "invalid --prompt-park-disk-gib / LEANSONIC_PROMPT_PARK_DISK_GIB `{raw}` \
+             (expected integer in {PROMPT_PARK_DISK_GIB_MIN}..={PROMPT_PARK_DISK_GIB_MAX})"
+        ));
+    }
+    let gib = trimmed.parse::<usize>().map_err(|_| {
+        format!(
+            "invalid --prompt-park-disk-gib / LEANSONIC_PROMPT_PARK_DISK_GIB `{raw}` \
+             (expected integer in {PROMPT_PARK_DISK_GIB_MIN}..={PROMPT_PARK_DISK_GIB_MAX})"
+        )
+    })?;
+    if gib > PROMPT_PARK_DISK_GIB_MAX {
+        return Err(format!(
+            "out-of-range --prompt-park-disk-gib / LEANSONIC_PROMPT_PARK_DISK_GIB `{gib}` \
+             (expected integer in {PROMPT_PARK_DISK_GIB_MIN}..={PROMPT_PARK_DISK_GIB_MAX})"
+        ));
+    }
+    Ok(gib)
+}
+
+/// Resolves disk parking budget in GiB with CLI precedence over `LEANSONIC_PROMPT_PARK_DISK_GIB`,
+/// using the `32 GiB` default ONLY when both CLI and env are unset (`#864`).
+pub fn resolve_prompt_park_disk_gib(
+    cli_gib: Option<usize>,
+    env_raw: Option<&str>,
+) -> Result<usize, String> {
+    if let Some(gib) = cli_gib {
+        if gib > PROMPT_PARK_DISK_GIB_MAX {
+            return Err(format!(
+                "out-of-range --prompt-park-disk-gib `{gib}` \
+                 (expected integer in {PROMPT_PARK_DISK_GIB_MIN}..={PROMPT_PARK_DISK_GIB_MAX})"
+            ));
+        }
+        return Ok(gib);
+    }
+    match env_raw {
+        None => Ok(PROMPT_PARK_DISK_GIB_DEFAULT),
+        Some(raw) => parse_prompt_park_disk_gib(raw),
+    }
+}
+
+/// Resolves disk parking budget in GiB from optional CLI flag or `LEANSONIC_PROMPT_PARK_DISK_GIB`
+/// environment variable (`#864`).
+pub fn resolve_prompt_park_disk_gib_from_env(cli_gib: Option<usize>) -> Result<usize, String> {
+    let env_raw = std::env::var("LEANSONIC_PROMPT_PARK_DISK_GIB").ok();
+    resolve_prompt_park_disk_gib(cli_gib, env_raw.as_deref())
+}
+
 /// Composite key identifying an indivisible parked prompt + recurrent state snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptParkKey {
