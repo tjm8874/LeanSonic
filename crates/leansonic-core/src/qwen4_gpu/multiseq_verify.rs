@@ -72,6 +72,22 @@ impl Q4SharedPrefixState {
         self.prefix_len > 0 && !slots.is_empty() && slots.iter().all(|&s| self.is_attached(s))
     }
 
+    /// Returns `Some(owner_slot)` iff `reset_mask` covers EVERY currently attached slot
+    /// (`(self.attached_mask & !reset_mask) == 0`) including `owner_slot`, so detaching
+    /// non-owners before `owner_slot` releases the old prefix with zero QSA KV promotions (`#883`).
+    #[inline]
+    pub(super) fn full_replace_old_owner(&self, reset_mask: u64) -> Option<usize> {
+        if self.attached_mask != 0
+            && (self.attached_mask & !reset_mask) == 0
+            && self.owner_slot < 64
+            && (reset_mask & (1u64 << self.owner_slot)) != 0
+        {
+            Some(self.owner_slot)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn detach(&mut self, slot: usize) -> PrefixDetachAction {
         if !self.is_attached(slot) {
             return PrefixDetachAction::NotAttached;
@@ -376,8 +392,25 @@ impl Qwen4GpuEngine {
         }
 
         self.sync_pending_gdn_commit()?;
-        for &sl in slots {
-            self.detach_slot_shared_prefix(sl)?;
+        if let Some(old_owner) = self
+            .shared_prefix
+            .as_ref()
+            .and_then(|sp| sp.full_replace_old_owner(seen))
+        {
+            // Issue #883: Every attached participant of the old shared prefix is being replaced.
+            // Sync compute once so prior kernels finish reading the old owner's prefix KV, then
+            // detach all non-owners before `old_owner` -> 0 QSA KV owner promotions & 0 stalls.
+            self.ctx.sync_compute()?;
+            for &sl in slots {
+                if sl != old_owner {
+                    self.detach_slot_shared_prefix(sl)?;
+                }
+            }
+            self.detach_slot_shared_prefix(old_owner)?;
+        } else {
+            for &sl in slots {
+                self.detach_slot_shared_prefix(sl)?;
+            }
         }
 
         // 1. Run Batched Blackwell TC Prefill ONCE for `[0..prefix_len)` on `owner = slots[0]`.
@@ -3173,5 +3206,61 @@ mod prefix_state_tests {
         assert_eq!(st.detach(3), PrefixDetachAction::ReleasedAll);
         assert_eq!(st.ref_count, 0);
         assert_eq!(st.attached_mask, 0);
+    }
+
+    #[test]
+    fn shared_prefix_full_replace_detach_order_zero_promotions_883() {
+        // Test C=4, 16, 32 with owner=0, middle owner, and last owner across forward & reversed orders.
+        for &(c, owner) in &[
+            (4usize, 0usize),
+            (4, 2),
+            (16, 0),
+            (16, 9),
+            (32, 0),
+            (32, 31),
+        ] {
+            let slots: Vec<usize> = (0..c).collect();
+            let seen: u64 = slots.iter().fold(0u64, |acc, &s| acc | (1u64 << s));
+            let mut st = Q4SharedPrefixState::new(owner, 4096, &slots).expect("valid prefix state");
+            assert_eq!(st.full_replace_old_owner(seen), Some(owner));
+
+            let mut promotions = 0usize;
+            for &sl in &slots {
+                if sl != owner {
+                    match st.detach(sl) {
+                        PrefixDetachAction::DetachedKeepOwner => {}
+                        PrefixDetachAction::PromoteOwner { .. } => promotions += 1,
+                        other => panic!("unexpected non-owner detach action: {other:?}"),
+                    }
+                }
+            }
+            assert_eq!(st.detach(owner), PrefixDetachAction::ReleasedAll);
+            assert_eq!(promotions, 0, "full replace must incur 0 owner promotions");
+            assert_eq!(st.attached_mask, 0);
+            assert_eq!(st.ref_count, 0);
+        }
+
+        // Partial replacement MUST return None so survivors still receive owner promotion.
+        let mut partial = Q4SharedPrefixState::new(0, 4096, &[0, 1, 2, 3]).expect("valid");
+        let reset_partial = (1u64 << 0) | (1u64 << 1);
+        assert_eq!(partial.full_replace_old_owner(reset_partial), None);
+        assert_eq!(
+            partial.detach(0),
+            PrefixDetachAction::PromoteOwner {
+                old_owner: 0,
+                new_owner: 1,
+                prefix_len: 4096,
+            }
+        );
+        assert_eq!(
+            partial.detach(1),
+            PrefixDetachAction::PromoteOwner {
+                old_owner: 1,
+                new_owner: 2,
+                prefix_len: 4096,
+            }
+        );
+        assert_eq!(partial.owner_slot, 2);
+        assert!(partial.applies_to_slots(&[2, 3]));
     }
 }

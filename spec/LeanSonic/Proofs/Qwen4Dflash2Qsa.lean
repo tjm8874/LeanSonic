@@ -1750,6 +1750,124 @@ theorem q4_shared_prefix_write_disjoint_and_block_boundary_770
     (prefixLen / 4 ≤ blk → prefixLen ≤ 4 * blk + 3) := by
   omega
 
+/-- Functional model of one `Q4SharedPrefixState::detach` transition (`#770`, `#883`):
+    returns `(newOwner, remainingAttached, promotedOwner?)`. -/
+def sharedPrefixDetachStep (owner : Nat) (attached : List Nat) (slot : Nat) :
+    Nat × List Nat × Bool :=
+  if slot ∈ attached then
+    let rem := attached.filter (fun x => decide (x ≠ slot))
+    match rem with
+    | [] => (owner, [], false)
+    | next :: _ =>
+        if slot = owner then (next, rem, true)
+        else (owner, rem, false)
+  else
+    (owner, attached, false)
+
+/-- Sequential execution of `Q4SharedPrefixState::detach` over a detach order, counting total
+    QSA KV owner promotions (`#883`). -/
+def sharedPrefixDetachSeq (owner : Nat) (attached : List Nat) :
+    List Nat → Nat × List Nat × Nat
+  | [] => (owner, attached, 0)
+  | s :: rest =>
+      let r1 := sharedPrefixDetachStep owner attached s
+      let r2 := sharedPrefixDetachSeq r1.1 r1.2.1 rest
+      (r2.1, r2.2.1, r2.2.2 + (if r1.2.2 then 1 else 0))
+
+private theorem sharedPrefixDetachSeq_non_owners
+    (owner : Nat) (attached nonOwners : List Nat)
+    (hNoOwner : owner ∉ nonOwners) :
+    (sharedPrefixDetachSeq owner attached nonOwners).1 = owner ∧
+    (sharedPrefixDetachSeq owner attached nonOwners).2.1 =
+      attached.filter (fun x => decide (x ∉ nonOwners)) ∧
+    (sharedPrefixDetachSeq owner attached nonOwners).2.2 = 0 := by
+  induction nonOwners generalizing attached with
+  | nil =>
+      simp [sharedPrefixDetachSeq]
+      exact (List.filter_eq_self.mpr (fun _ _ => rfl)).symm
+  | cons s rest ih =>
+      have hsNe : s ≠ owner := fun h => hNoOwner (h ▸ List.mem_cons_self ..)
+      have hRestNoOwner : owner ∉ rest := fun h => hNoOwner (List.mem_cons_of_mem s h)
+      have hStep :
+          (sharedPrefixDetachStep owner attached s).1 = owner ∧
+          (sharedPrefixDetachStep owner attached s).2.1 =
+            attached.filter (fun x => decide (x ≠ s)) ∧
+          (sharedPrefixDetachStep owner attached s).2.2 = false := by
+        unfold sharedPrefixDetachStep
+        by_cases hMem : s ∈ attached
+        · simp only [hMem, ↓reduceIte]
+          cases hRem : attached.filter (fun x => decide (x ≠ s)) with
+          | nil => simp
+          | cons nxt tl => simp [hsNe]
+        · simp only [hMem, ↓reduceIte]
+          have hFilt : attached.filter (fun x => decide (x ≠ s)) = attached := by
+            apply List.filter_eq_self.mpr
+            intro x hx
+            exact decide_eq_true (fun hEq => hMem (hEq ▸ hx))
+          exact ⟨trivial, hFilt.symm, trivial⟩
+      simp only [sharedPrefixDetachSeq, hStep.1, hStep.2.1, hStep.2.2]
+      have hRec := ih (attached.filter (fun x => decide (x ≠ s))) hRestNoOwner
+      refine ⟨hRec.1, ?_, by simp only [hRec.2.2, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]⟩
+      rw [hRec.2.1, List.filter_filter]
+      congr 1
+      funext x
+      by_cases hxs : x = s <;> by_cases hxr : x ∈ rest <;> simp [hxs, hxr]
+
+/-- **Theorem (`q4_shared_prefix_full_replace_zero_promotions_883`, Issue #883)**:
+    Whenever a full-slot replacement covers EVERY currently attached participant
+    (`∀ s ∈ attached, s ∈ resetSlots`), detaching all non-owners first (`resetSlots.filter (· ≠ owner)`)
+    followed by `owner` last guarantees:
+    1. **Zero QSA KV owner promotions** (`promotions = 0`, eliminating `31` redundant QSA KV copies &
+       `31` `sync_compute()` stalls at `C=32`).
+    2. **Complete release** (`remainingAttached = []`). -/
+theorem q4_shared_prefix_full_replace_zero_promotions_883
+    (owner : Nat) (attached resetSlots : List Nat)
+    (hCover : ∀ s ∈ attached, s ∈ resetSlots) :
+    let nonOwners := resetSlots.filter (fun x => decide (x ≠ owner))
+    let rNon := sharedPrefixDetachSeq owner attached nonOwners
+    let rFinal := sharedPrefixDetachStep rNon.1 rNon.2.1 owner
+    rNon.2.2 = 0 ∧ rFinal.2.2 = false ∧ rFinal.2.1 = [] := by
+  dsimp only
+  have hNoOwner : owner ∉ resetSlots.filter (fun x => decide (x ≠ owner)) := by
+    intro hMem
+    rw [List.mem_filter] at hMem
+    exact of_decide_eq_true hMem.2 rfl
+  have hNon := sharedPrefixDetachSeq_non_owners owner attached
+    (resetSlots.filter (fun x => decide (x ≠ owner))) hNoOwner
+  have hOnlyOwner :
+      ∀ x ∈ attached.filter (fun x => decide (x ∉ resetSlots.filter (fun y => decide (y ≠ owner)))),
+        x = owner := by
+    intro x hx
+    rw [List.mem_filter] at hx
+    have hInReset : x ∈ resetSlots := hCover x hx.1
+    have hNotIn : x ∉ resetSlots.filter (fun y => decide (y ≠ owner)) := of_decide_eq_true hx.2
+    by_cases hEq : x = owner
+    · exact hEq
+    · exfalso
+      exact hNotIn (List.mem_filter.mpr ⟨hInReset, decide_eq_true hEq⟩)
+  rw [hNon.1, hNon.2.1]
+  generalize hRem : attached.filter
+      (fun x => decide (x ∉ resetSlots.filter (fun y => decide (y ≠ owner)))) = rem at hOnlyOwner ⊢
+  have hAfterOwner : rem.filter (fun x => decide (x ≠ owner)) = [] := by
+    rw [List.filter_eq_nil_iff]
+    intro x hx
+    simp [hOnlyOwner x hx]
+  refine ⟨hNon.2.2, ?_, ?_⟩
+  · unfold sharedPrefixDetachStep
+    by_cases hMem : owner ∈ rem
+    · simp only [hMem, ↓reduceIte, hAfterOwner]
+    · simp only [hMem, ↓reduceIte]
+  · unfold sharedPrefixDetachStep
+    by_cases hMem : owner ∈ rem
+    · simp only [hMem, ↓reduceIte, hAfterOwner]
+    · simp only [hMem, ↓reduceIte]
+      cases rem with
+      | nil => rfl
+      | cons hd tl =>
+          have hHdEq : hd = owner := hOnlyOwner hd (List.mem_cons_self ..)
+          exfalso
+          exact hMem (hHdEq ▸ List.mem_cons_self ..)
+
 /-- **Theorem (`q4_shared_prefix_refcount_promotion_and_4q_causal_770`, Issue #770)**:
     1. **Refcount-Safe Non-Reclamation**: While `refCount ≥ 2`, detaching the current `owner_slot`
        leaves `refCount - 1 ≥ 1` live readers, requiring D2D promotion of `[0, prefixLen)` to a
