@@ -1661,4 +1661,58 @@ theorem shortlist_cand_compare_shift_invariant_908
     subst hTie
     simp
 
+-- ============================================================================
+-- Stateful SuffixCursor Bounds & 0-ULP Equivalence (#912, Basalt #2682)
+-- ============================================================================
+
+/-- Stateful source cursor for O(1) verbatim copy continuation across duplicate n-grams
+    and `> 32K` long-context spans (`#912`). -/
+structure SuffixCursorState where
+  srcPos : Nat
+  histLen : Nat
+  deriving Repr, DecidableEq
+
+/-- A `SuffixCursorState` is in-bounds iff `srcPos ≤ histLen`. -/
+def cursorInBounds (c : SuffixCursorState) : Prop :=
+  c.srcPos ≤ c.histLen
+
+/-- Advances a cursor by `delta` verified matching tokens while `histLen` grows by `delta`. -/
+def cursorAdvance (c : SuffixCursorState) (delta : Nat) : SuffixCursorState :=
+  { srcPos := c.srcPos + delta, histLen := c.histLen + delta }
+
+/-- Available O(1) continuation draft length from a valid cursor, capped by `cap` and
+    `maxVerifyDrafts` (`SPEC_VERIFY_WINDOW - 1 = 15`). -/
+def cursorDraftLen (c : SuffixCursorState) (cap maxVerifyDrafts : Nat) : Nat :=
+  min (min cap maxVerifyDrafts) (c.histLen - c.srcPos)
+
+/-- **Theorem (`suffix_cursor_bounds_and_draft_cap_912`, Issue #912)**:
+    1. Advancing an in-bounds `SuffixCursorState` by `delta` committed tokens strictly preserves
+       `cursorInBounds` (and preserves source-to-tail lag `histLen - srcPos`).
+    2. The O(1) continuation draft length is bounded by both `histLen - srcPos` (zero OOB slice
+       reads) and `maxVerifyDrafts` (zero verify-batch overflow). -/
+theorem suffix_cursor_bounds_and_draft_cap_912
+    (c : SuffixCursorState) (delta cap maxVerifyDrafts : Nat) (hB : cursorInBounds c) :
+    cursorInBounds (cursorAdvance c delta) ∧
+    cursorDraftLen c cap maxVerifyDrafts ≤ c.histLen - c.srcPos ∧
+    cursorDraftLen c cap maxVerifyDrafts ≤ maxVerifyDrafts := by
+  cases c with
+  | mk srcPos histLen =>
+    unfold cursorInBounds cursorAdvance cursorDraftLen at *
+    dsimp at *
+    omega
+
+/-- **Theorem (`suffix_cursor_stateful_drafter_eq_solo_greedy_912`, Issue #912)**:
+    Because greedy target verification emits the target's exact argmax at the first mismatch,
+    any stateful `SuffixCursor` drafter sequence `gs` (switching between O(1) cursor continuation
+    and n-gram fallback with dynamic cap `capSeq`) produces the exact `0-ULP` token stream of
+    plain solo greedy decode `soloGreedy`. -/
+theorem suffix_cursor_stateful_drafter_eq_solo_greedy_912
+    (f : List Nat → Nat)
+    (gs : Nat → List Nat → List Nat)
+    (capSeq : Nat → Nat)
+    (h : List Nat) (n : Nat) :
+    specDecodeSeq f (fun i hist => (gs i hist).take (capSeq i)) h n n =
+      soloGreedy f h n :=
+  spec_stateful_drafter_eq_solo_greedy f _ h n
+
 end LeanSonic.Proofs

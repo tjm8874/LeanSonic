@@ -232,6 +232,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     parallel `gather_verify_window_with_anchor_f32` in `qwen4_mtp.rs::verify_spec_tree_tokens`,
     backed by Lean 4 ticket state-machine proofs (`EngramPrefetch.lean`); zero external code
     copied.
+  - Stateful `SuffixCursor` O(1) source-position continuation across duplicate n-grams and
+    `> 32K` long-context spans (`jesdga95/basalt#2682`, MIT License — Issue `#912`): clean-room
+    adaptation adding idempotent `peek` + commit-driven cursor advancement to
+    `qwen38_suffix_drafter::SuffixDrafter` and per-slot `Q4SlotSuffixBank` (`spec_curvek.rs` /
+    `qwen4_mtp.rs`), backed by Lean 4 bounds & `0-ULP` equivalence proofs (`SpecVerify.lean`);
+    zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
@@ -301,6 +307,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     pressure, verified in `HadamardKvStickySlot.lean`; zero external code copied.
 
 ## TensorFold (`ashhart/TensorFold`)
+
+- **Audit (`ashhart/TensorFold#8071`, Apache-2.0 License — Issue `#913`)**: clean-room self-audit
+  of `CapturedGraphExec::drop` (`cuda_ffi.rs`), adding pre-`cuGraphExecDestroy`
+  `cuStreamSynchronize(compute_stream)` (zero hot-path `replay()` overhead) backed by Lean 4
+  lifecycle proofs (`PtxKernelSafety.lean`) and `compute-sanitizer --tool memcheck --padding 65536`
+  stress testing; zero external code copied.
 
 - **Project:** TensorFold (`ashhart/TensorFold`)
 - **License:** Apache-2.0 License

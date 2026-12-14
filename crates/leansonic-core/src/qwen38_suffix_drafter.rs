@@ -38,7 +38,18 @@ pub struct SuffixProposal {
     pub match_len: usize,
 }
 
-/// Prompt + generated-token history with one `n-gram -> latest end` index per order.
+/// Stateful source cursor for O(1) verbatim copy continuation (`#912`, Basalt `#2682` clean-room):
+/// tracks the predicted next source index in `history` so copying an earlier block `A` never
+/// jumps to a duplicate n-gram later in block `B`, and skips re-hashing/scanning on every step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuffixCursor {
+    pub src_pos: usize,
+    pub match_len: usize,
+    pub anchored_hist_len: usize,
+}
+
+/// Prompt + generated-token history with one `n-gram -> latest end` index per order
+/// plus an optional stateful [`SuffixCursor`] (`#912`).
 ///
 /// An n-gram is indexed only once the token after it exists, so a lookup of the current suffix
 /// always returns an earlier occurrence that has a continuation.
@@ -46,6 +57,7 @@ pub struct SuffixProposal {
 pub struct SuffixDrafter {
     history: Vec<u32>,
     index: [HashMap<u64, u32>; 3],
+    cursor: Option<SuffixCursor>,
 }
 
 fn ngram_hash(tokens: &[u32]) -> u64 {
@@ -84,10 +96,45 @@ impl SuffixDrafter {
         for m in &mut self.index {
             m.clear();
         }
+        self.cursor = None;
+    }
+
+    /// Arms the stateful O(1) source cursor at `src_pos` for the current `history.len()` (`#912`).
+    pub fn arm_cursor(&mut self, src_pos: usize, match_len: usize) {
+        let len = self.history.len();
+        if src_pos < len {
+            self.cursor = Some(SuffixCursor {
+                src_pos,
+                match_len: match_len.min(MAX_MATCH),
+                anchored_hist_len: len,
+            });
+        } else {
+            self.cursor = None;
+        }
+    }
+
+    /// Resets the stateful source cursor (`#912`: called on mismatch, rollback, or slot reset).
+    pub fn reset_cursor(&mut self) {
+        self.cursor = None;
+    }
+
+    /// Returns the active stateful source cursor, if any (`#912`).
+    pub fn cursor(&self) -> Option<SuffixCursor> {
+        self.cursor
     }
 
     pub fn push(&mut self, tok: u32) {
         let t = self.history.len();
+        if let Some(mut c) = self.cursor {
+            if c.anchored_hist_len == t && c.src_pos < t && self.history[c.src_pos] == tok {
+                c.src_pos += 1;
+                c.match_len = (c.match_len + 1).min(MAX_MATCH);
+                c.anchored_hist_len = t + 1;
+                self.cursor = Some(c);
+            } else {
+                self.cursor = None;
+            }
+        }
         for (o, &n) in ORDERS.iter().enumerate() {
             if t >= n {
                 let key = ngram_hash(&self.history[t - n..t]);
@@ -103,17 +150,47 @@ impl SuffixDrafter {
         }
     }
 
-    /// Up to `max_len` tokens that followed the latest earlier occurrence of the longest
-    /// matching suffix (orders 8, 4, 3), or `None` when no suffix of length 3 recurs.
+    /// Up to `max_len` tokens that followed the active cursor or latest earlier occurrence of the
+    /// longest matching suffix (orders 8, 4, 3), or `None` when no suffix of length 3 recurs.
+    /// Pure read-only (`&self`), so repeated calls in the same round are strictly idempotent.
     pub fn propose(&self, max_len: usize) -> Option<SuffixProposal> {
         self.propose_after(&[], max_len)
     }
 
-    /// Like [`Self::propose`], for the context `history ++ extra` without recording `extra`
-    /// (the lookup chain of #306: continue an MTP draft `extra` with copied tokens). Matches and
-    /// continuations come from the recorded history only.
-    pub fn propose_after(&self, extra: &[u32], max_len: usize) -> Option<SuffixProposal> {
+    /// Like [`Self::propose`], also returning the source continuation offset `src_pos` so callers
+    /// can arm the stateful O(1) cursor via [`Self::arm_cursor`] (`#912`).
+    pub fn propose_with_anchor(
+        &self,
+        extra: &[u32],
+        max_len: usize,
+    ) -> Option<(SuffixProposal, usize)> {
         let len = self.history.len();
+        let max_len = max_len.min(MAX_SUFFIX_DRAFT);
+        if max_len == 0 {
+            return None;
+        }
+        // O(1) stateful cursor fast path (#912): if an active cursor matches `extra` verbatim and
+        // still has unread continuation inside `history`, stay locked onto the original source
+        // block without re-hashing or jumping to later duplicate n-grams.
+        if let Some(c) = self.cursor {
+            if c.anchored_hist_len == len
+                && c.src_pos.saturating_add(extra.len()) < len
+                && self.history[c.src_pos..c.src_pos + extra.len()] == *extra
+            {
+                let start = c.src_pos + extra.len();
+                let stop = (start + max_len).min(len);
+                if stop > start {
+                    return Some((
+                        SuffixProposal {
+                            tokens: self.history[start..stop].to_vec(),
+                            match_len: (c.match_len + extra.len()).min(MAX_MATCH),
+                        },
+                        c.src_pos,
+                    ));
+                }
+            }
+        }
+
         let total = len + extra.len();
         let at = |i: usize| -> u32 {
             if i < len {
@@ -122,10 +199,6 @@ impl SuffixDrafter {
                 extra[i - len]
             }
         };
-        let max_len = max_len.min(MAX_SUFFIX_DRAFT);
-        if max_len == 0 {
-            return None;
-        }
         let mut tail = [0u32; 8];
         for (o, &n) in ORDERS.iter().enumerate() {
             if total < n {
@@ -152,12 +225,24 @@ impl SuffixDrafter {
                 m += 1;
             }
             let stop = (end + max_len).min(len);
-            return Some(SuffixProposal {
-                tokens: self.history[end..stop].to_vec(),
-                match_len: m,
-            });
+            // Source cursor corresponding to `history.len()` (right before `extra`).
+            let anchor_pos = end.saturating_sub(extra.len());
+            return Some((
+                SuffixProposal {
+                    tokens: self.history[end..stop].to_vec(),
+                    match_len: m,
+                },
+                anchor_pos,
+            ));
         }
         None
+    }
+
+    /// Like [`Self::propose`], for the context `history ++ extra` without recording `extra`
+    /// (the lookup chain of #306: continue an MTP draft `extra` with copied tokens). Matches and
+    /// continuations come from the recorded history only.
+    pub fn propose_after(&self, extra: &[u32], max_len: usize) -> Option<SuffixProposal> {
+        self.propose_with_anchor(extra, max_len).map(|(p, _)| p)
     }
 }
 
@@ -1228,5 +1313,75 @@ mod tests {
             assert!(b.iter().all(|&x| x <= upper && x <= 256));
             assert!(b.windows(2).all(|w| w[0] < w[1]));
         }
+    }
+
+    /// Real Red->Green test for Issue `#912` (`Basalt #2682` clean-room):
+    /// Block A (`prefix_A + shared_8gram_X + cont_A`) appears earlier in history than Block B
+    /// (`prefix_B + shared_8gram_X + cont_B`). Because `index[8]` overwrites with the latest
+    /// occurrence (Block B), a stateless drafter jumps to `cont_B` (`0%` acceptance) as soon as
+    /// `shared_8gram_X` is emitted, whereas the stateful `SuffixCursor` stays locked onto Block A
+    /// (`100%` acceptance), remains idempotent under repeated `propose()`, and resets on mismatch.
+    #[test]
+    fn stateful_cursor_beats_duplicate_ngram_jump_and_is_idempotent_912() {
+        let prefix_a: Vec<u32> = (100..112).collect();
+        let shared_x: Vec<u32> = (500..508).collect();
+        let cont_a: Vec<u32> = (200..216).collect();
+        let prefix_b: Vec<u32> = (300..312).collect();
+        let cont_b: Vec<u32> = (400..416).collect();
+
+        let mut prompt = Vec::new();
+        prompt.extend_from_slice(&prefix_a);
+        prompt.extend_from_slice(&shared_x);
+        prompt.extend_from_slice(&cont_a);
+        prompt.push(999);
+        prompt.extend_from_slice(&prefix_b);
+        prompt.extend_from_slice(&shared_x);
+        prompt.extend_from_slice(&cont_b);
+        prompt.push(998);
+        // Generation starts copying `prefix_a`
+        prompt.extend_from_slice(&prefix_a);
+
+        let mut stateless = SuffixDrafter::with_history(&prompt);
+        let mut stateful = SuffixDrafter::with_history(&prompt);
+
+        // Anchor stateful cursor in Block A right after `prefix_a`.
+        let (p0, anchor0) = stateful
+            .propose_with_anchor(&[], 8)
+            .expect("initial anchor in A");
+        assert_eq!(p0.tokens, shared_x);
+        stateful.arm_cursor(anchor0, p0.match_len);
+        // Repeated read-only `propose` must be strictly idempotent (never double-advance cursor!).
+        let c_before = stateful.cursor();
+        assert_eq!(stateful.propose(8).unwrap().tokens, shared_x);
+        assert_eq!(stateful.propose(8).unwrap().tokens, shared_x);
+        assert_eq!(stateful.cursor(), c_before);
+
+        // Emit `shared_x` (verified accepted tokens).
+        stateless.extend(&shared_x);
+        stateful.extend(&shared_x);
+
+        // Red baseline (stateless): latest index for `shared_x` points to Block B -> 0/8 match vs `cont_a`!
+        let p_stateless = stateless.propose(8).expect("stateless proposal");
+        assert_eq!(
+            p_stateless.tokens,
+            cont_b[..8],
+            "stateless index must jump to later duplicate Block B"
+        );
+        assert_ne!(p_stateless.tokens[0], cont_a[0]);
+
+        // Green (`#912` stateful cursor): stays locked onto Block A -> 8/8 (`100%`) match vs `cont_a`!
+        let p_stateful = stateful.propose(8).expect("stateful proposal");
+        assert_eq!(
+            p_stateful.tokens,
+            cont_a[..8],
+            "stateful SuffixCursor must stay locked onto Block A across duplicate 8-gram"
+        );
+
+        // Mismatch immediately clears cursor and falls back cleanly.
+        stateful.push(777_777);
+        assert!(
+            stateful.cursor().is_none(),
+            "mismatch must reset cursor to None"
+        );
     }
 }

@@ -774,6 +774,122 @@ impl SuffixDrafter {
     }
 }
 
+/// Per-slot stateful O(1) source cursor for Qwen4 Solo & Multi-Slot speculative copy (`#912`,
+/// clean-room distillation of `jesdga95/basalt#2682`, MIT License).
+///
+/// Tracks `(src_pos, match_len, anchored_n)` where `anchored_n = history.len() + 1` at the round
+/// the cursor was anchored/advanced. On the next round, verifies in `O(delta)` (`delta <= 16`)
+/// that all newly committed tokens match `history[src_pos .. src_pos + delta]` verbatim; if so,
+/// continues drafting directly from `history[src_pos + delta..]` in `O(1)` without scanning
+/// history or jumping to later duplicate n-grams, even when `src_pos` lies > 32K tokens back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q4SlotSuffixCursor {
+    pub src_pos: usize,
+    pub match_len: usize,
+    pub anchored_n: usize,
+}
+
+/// Fixed-capacity (`32`-slot) stateful suffix cursor bank for `Qwen4GpuEngine` (`#912`).
+#[derive(Clone, Debug)]
+pub struct Q4SlotSuffixBank {
+    pub enabled: bool,
+    slots: [Option<Q4SlotSuffixCursor>; 32],
+}
+
+impl Default for Q4SlotSuffixBank {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Q4SlotSuffixBank {
+    pub const fn new() -> Self {
+        Self {
+            enabled: true,
+            slots: [None; 32],
+        }
+    }
+
+    #[inline]
+    pub fn clear_slot(&mut self, slot: usize) {
+        if slot < self.slots.len() {
+            self.slots[slot] = None;
+        }
+    }
+
+    #[inline]
+    pub fn clear_all(&mut self) {
+        self.slots = [None; 32];
+    }
+
+    #[inline]
+    pub fn swap_with_slot0(&mut self, slot: usize) {
+        if slot > 0 && slot < self.slots.len() {
+            self.slots.swap(0, slot);
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, slot: usize) -> Option<Q4SlotSuffixCursor> {
+        self.slots.get(slot).copied().flatten()
+    }
+
+    #[inline]
+    pub fn arm(&mut self, slot: usize, src_pos: usize, match_len: usize, anchored_n: usize) {
+        if !self.enabled || slot >= self.slots.len() || src_pos >= anchored_n {
+            return;
+        }
+        self.slots[slot] = Some(Q4SlotSuffixCursor {
+            src_pos,
+            match_len: match_len.min(64),
+            anchored_n,
+        });
+    }
+
+    /// Pure read-only O(1) continuation peek (`#912`, idempotent across repeated checks):
+    /// returns `Some((new_src_pos, new_match_len, draft_tokens))` iff the stored cursor for `slot`
+    /// matches every newly committed token since `anchored_n` and still has continuation tokens.
+    pub fn peek_continuation(
+        &self,
+        slot: usize,
+        history: &[u32],
+        cur_tok: u32,
+        max_k: usize,
+    ) -> Option<(usize, usize, Vec<u32>)> {
+        if !self.enabled || max_k == 0 || slot >= self.slots.len() {
+            return None;
+        }
+        let c = self.slots[slot]?;
+        let n = history.len() + 1;
+        if n <= c.anchored_n {
+            return None;
+        }
+        let delta = n - c.anchored_n;
+        // Sanity cap: only follow continuous decode progression (single verify window <= 32 tokens).
+        if delta > 32 {
+            return None;
+        }
+        let new_src = c.src_pos.checked_add(delta)?;
+        if new_src >= history.len() {
+            return None;
+        }
+        // Verify all `delta` newly committed tokens match `history[c.src_pos .. new_src]`.
+        let at = |i: usize| if i + 1 == n { cur_tok } else { history[i] };
+        for j in 0..delta {
+            if at(c.anchored_n + j) != history[c.src_pos + j] {
+                return None;
+            }
+        }
+        let new_m = c.match_len.saturating_add(delta).min(64);
+        let avail = history.len() - new_src;
+        let take = max_k.min(avail);
+        if take == 0 {
+            return None;
+        }
+        Some((new_src, new_m, history[new_src..new_src + take].to_vec()))
+    }
+}
+
 /// FORESPARK (`Issue #715`, `ashhart/TensorFold#7468` clean-room design):
 /// Zero-floor, CUDA-Graph bucket-aware joint per-slot draft-length allocator for continuous
 /// multi-slot batches (`C = 1..64`).

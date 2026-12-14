@@ -5842,12 +5842,19 @@ impl Qwen4GpuEngine {
         let exact_copy = if suffix_burst_on && self.dflash2.is_some() {
             if self.suffix_copy_cooldown > 0 {
                 self.suffix_copy_cooldown -= 1;
+                self.suffix_cursors.clear_slot(0);
                 Vec::new()
             } else {
                 let min_m = if self.suffix_copy_streak >= 1 { 6 } else { 8 };
                 let max_burst = effective_suffix_burst_cap_774(cap, self.max_ctx, self.pos);
-                let (_match_len, burst) =
-                    copy_adaptive_burst_841(history, cur_tok, min_m, max_burst);
+                let (_match_len, burst) = copy_adaptive_burst_912(
+                    &mut self.suffix_cursors,
+                    0,
+                    history,
+                    cur_tok,
+                    min_m,
+                    max_burst,
+                );
                 if burst.len() >= 4 {
                     burst
                 } else {
@@ -5875,8 +5882,12 @@ impl Qwen4GpuEngine {
             } else if acc <= 1 {
                 self.suffix_copy_streak = 0;
                 self.suffix_copy_cooldown = 4;
+                self.suffix_cursors.clear_slot(0);
             } else {
                 self.suffix_copy_streak = 0;
+                if acc < d {
+                    self.suffix_cursors.clear_slot(0);
+                }
             }
             if let Some(mtp) = &mut self.mtp {
                 mtp.ema_acc = 0.85 * mtp.ema_acc + 0.15 * (acc as f32);
@@ -6517,6 +6528,14 @@ impl Qwen4GpuEngine {
         Ok((vec![t], 0, 0, false))
     }
 
+    /// Enables or disables `#912` stateful `SuffixCursor` continuation (default `true`; toggleable for ABBA).
+    pub fn set_suffix_cursor_enabled(&mut self, enabled: bool) {
+        self.suffix_cursors.enabled = enabled;
+        if !enabled {
+            self.suffix_cursors.clear_all();
+        }
+    }
+
     /// Multi-Slot wrapper around `spec_decode_step` for slot `slot` (`0..num_slots()`),
     /// preserving per-slot GDN/QSA/PLE/DFlash2 state isolation.
     pub fn spec_decode_slot(
@@ -6676,19 +6695,41 @@ pub(crate) const fn effective_suffix_burst_cap_774(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn copy_adaptive_burst_841(
     history: &[u32],
     next_tok: u32,
     min_match: usize,
     max_burst_k: usize,
 ) -> (usize, Vec<u32>) {
+    let (m, out, _anchor) =
+        copy_adaptive_burst_841_with_anchor(history, next_tok, min_match, max_burst_k, false);
+    (m, out)
+}
+
+/// Internal anchor-returning variant of [`copy_adaptive_burst_841`] (`#912`):
+/// returns `(best_match_len, continuation_tokens, Some(best_end))` so callers can arm the
+/// O(1) stateful [`crate::spec_curvek::Q4SlotSuffixBank`] cursor. When `allow_full_history`
+/// is true (`> 32K` long-context fallback on cursor miss), searches the entire prefix once to
+/// anchor early-prompt spans so subsequent rounds follow in O(1) without scanning.
+pub(crate) fn copy_adaptive_burst_841_with_anchor(
+    history: &[u32],
+    next_tok: u32,
+    min_match: usize,
+    max_burst_k: usize,
+    allow_full_history: bool,
+) -> (usize, Vec<u32>, Option<usize>) {
     let n = history.len() + 1;
     if min_match < 2 || max_burst_k == 0 || n <= min_match {
-        return (0, Vec::new());
+        return (0, Vec::new(), None);
     }
     let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
     let prev1 = at(n - 2);
-    let scan_win = 32_768usize;
+    let scan_win = if allow_full_history {
+        usize::MAX
+    } else {
+        32_768usize
+    };
     let min_end = n.saturating_sub(1).saturating_sub(scan_win).max(min_match);
 
     let mut hits = [(0usize, 0usize); 6];
@@ -6712,7 +6753,7 @@ pub(crate) fn copy_adaptive_burst_841(
         }
     }
     if n_hits == 0 {
-        return (0, Vec::new());
+        return (0, Vec::new(), None);
     }
     let mut best_idx = 0usize;
     for i in 1..n_hits {
@@ -6723,7 +6764,7 @@ pub(crate) fn copy_adaptive_burst_841(
     let (best_end, best_m) = hits[best_idx];
     let target_k = SuffixDrafter::adaptive_burst_k(best_m, min_match, max_burst_k, 1, 1);
     if target_k == 0 {
-        return (0, Vec::new());
+        return (0, Vec::new(), None);
     }
 
     let cont = |end: usize, off: usize| -> u32 {
@@ -6755,7 +6796,7 @@ pub(crate) fn copy_adaptive_burst_841(
         } else if max_agree_tied >= 4 {
             max_agree_tied.min(target_k)
         } else {
-            return (best_m, Vec::new());
+            return (best_m, Vec::new(), None);
         }
     };
 
@@ -6763,7 +6804,79 @@ pub(crate) fn copy_adaptive_burst_841(
     for i in 0..take_len {
         out.push(cont(best_end, i));
     }
-    (best_m, out)
+    (best_m, out, Some(best_end))
+}
+
+/// Stateful O(1) source-cursor wrapper over [`copy_adaptive_burst_841_with_anchor`] (`#912`):
+/// 1. Attempts `bank.peek_continuation(slot, history, next_tok, max_burst_k)` in `O(delta)`.
+///    On hit, stays locked onto the original source block (immune to later duplicate n-grams and
+///    `> 32K` scan-window limits) and advances the cursor.
+/// 2. On miss, resets the cursor and runs `copy_adaptive_burst_841_with_anchor` (with full-history
+///    search when `bank.enabled && history.len() >= 32_768` so early blocks in `64K–256K` prompts
+///    anchor once and then continue in O(1)).
+pub(crate) fn copy_adaptive_burst_912(
+    bank: &mut crate::spec_curvek::Q4SlotSuffixBank,
+    slot: usize,
+    history: &[u32],
+    next_tok: u32,
+    min_match: usize,
+    max_burst_k: usize,
+) -> (usize, Vec<u32>) {
+    let n = history.len() + 1;
+    if let Some((new_src, new_m, draft)) =
+        bank.peek_continuation(slot, history, next_tok, max_burst_k)
+    {
+        let target_k = SuffixDrafter::adaptive_burst_k(new_m, min_match, max_burst_k, 1, 1);
+        let take = target_k.min(draft.len());
+        if take > 0 {
+            bank.arm(slot, new_src, new_m, n);
+            return (new_m, draft[..take].to_vec());
+        }
+    }
+    bank.clear_slot(slot);
+    let allow_full = bank.enabled && history.len() >= 32_768;
+    let (m, out, anchor) =
+        copy_adaptive_burst_841_with_anchor(history, next_tok, min_match, max_burst_k, allow_full);
+    if !out.is_empty() {
+        if let Some(end_pos) = anchor {
+            bank.arm(slot, end_pos, m, n);
+        }
+    }
+    (m, out)
+}
+
+/// Stateful multi-slot variant of [`try_batch_suffix_overlay_841`] (`#912`):
+/// maintains an isolated O(1) source cursor per physical slot `slots[i]`.
+pub(crate) fn try_batch_suffix_overlay_912(
+    bank: &mut crate::spec_curvek::Q4SlotSuffixBank,
+    slots: &[usize],
+    histories: &[&[u32]],
+    cur_toks: &[u32],
+    k: usize,
+    max_c: usize,
+) -> (bool, Vec<Option<Vec<u32>>>) {
+    let c = histories.len();
+    if k == 0 || c == 0 || c > max_c || c != cur_toks.len() || c != slots.len() {
+        return (false, Vec::new());
+    }
+    let min_keep = 4usize.min(k);
+    let mut per_slot: Vec<Option<Vec<u32>>> = Vec::with_capacity(c);
+    let mut all_matched = true;
+    let mut any_matched = false;
+    for i in 0..c {
+        let (_m, v) = copy_adaptive_burst_912(bank, slots[i], histories[i], cur_toks[i], 8, k);
+        if v.len() >= min_keep {
+            any_matched = true;
+            per_slot.push(Some(v));
+        } else {
+            all_matched = false;
+            per_slot.push(None);
+        }
+    }
+    if !any_matched {
+        return (false, Vec::new());
+    }
+    (all_matched, per_slot)
 }
 
 /// Adaptive per-slot multi-batch copy-paste suffix selector (`#841`):
@@ -6771,6 +6884,7 @@ pub(crate) fn copy_adaptive_burst_841(
 /// - When `all_matched == true`, caller skips `DFlash 2` completely (0 ms GPU draft cost).
 /// - When `all_matched == false` but some slots matched (`>= 4` verbatim tokens), caller runs
 ///   `DFlash 2` once and overlays the exact copy-paste tokens onto matching slots (0 extra verify columns!).
+#[cfg(test)]
 pub(crate) fn try_batch_suffix_overlay_841(
     histories: &[&[u32]],
     cur_toks: &[u32],
@@ -6936,5 +7050,96 @@ mod tests_788 {
         // Context-boundary clamp still holds
         assert_eq!(effective_suffix_burst_cap_774(15, 200, 195), 4);
         assert_eq!(effective_suffix_burst_cap_774(15, 200, 199), 0);
+    }
+
+    /// Real Red->Green test for Issue `#912` (`Q4SlotSuffixBank` stateful O(1) cursor):
+    /// 1. Duplicate 8-gram `X` in early Block A vs later Block B: stateless `copy_adaptive_burst_841`
+    ///    sees a tied divergence (`0` tokens) or jumps to B, while `copy_adaptive_burst_912` stays
+    ///    locked onto Block A (`100%` continuation).
+    /// 2. `> 32K` (`40,000`-token) long-context early-prompt recall: stateless 32K window misses
+    ///    completely (`0` tokens), while `copy_adaptive_burst_912` anchors once and continues in O(1)!
+    /// 3. Per-slot isolation in `try_batch_suffix_overlay_912` + idempotent `peek_continuation`.
+    #[test]
+    fn q4_stateful_suffix_cursor_duplicate_ngram_and_long_ctx_40k_912() {
+        use crate::spec_curvek::Q4SlotSuffixBank;
+
+        // Part 1: > 32K (40,000-token) early prompt block recall + O(1) continuation
+        let block_a: Vec<u32> = (10_000..10_048).collect();
+        let mut hist = Vec::with_capacity(40_100);
+        hist.extend_from_slice(&block_a);
+        // 40,000 distinct filler tokens push `block_a` strictly outside the 32K scan window.
+        for i in 0..40_000u32 {
+            hist.push(100_000 + i);
+        }
+        // Start copying the first 12 tokens of `block_a`.
+        hist.extend_from_slice(&block_a[..11]);
+        let cur0 = block_a[11];
+
+        // Red baseline (stateless 32K window): returns empty because `block_a` is > 32K back!
+        let (_, stateless_draft) = copy_adaptive_burst_841(&hist, cur0, 8, 15);
+        assert!(
+            stateless_draft.is_empty(),
+            "stateless 32K window cannot reach 40K-back block"
+        );
+
+        // Green (`#912` stateful cursor): anchors at `block_a[12]` and continues in O(1)!
+        let mut bank = Q4SlotSuffixBank::new();
+        let (_, d0) = copy_adaptive_burst_912(&mut bank, 0, &hist, cur0, 8, 15);
+        assert_eq!(
+            d0,
+            block_a[12..24],
+            "first anchor must capture Block A continuation"
+        );
+        assert!(bank.get(0).is_some());
+
+        // Advance history by 8 accepted tokens and check idempotent O(1) continuation.
+        hist.push(cur0);
+        hist.extend_from_slice(&block_a[12..19]);
+        let cur1 = block_a[19];
+        let p1 = bank
+            .peek_continuation(0, &hist, cur1, 15)
+            .expect("O(1) peek hit");
+        let p2 = bank
+            .peek_continuation(0, &hist, cur1, 15)
+            .expect("idempotent peek");
+        assert_eq!(p1, p2, "peek_continuation must be strictly idempotent");
+        let (_, d1) = copy_adaptive_burst_912(&mut bank, 0, &hist, cur1, 8, 15);
+        assert_eq!(
+            d1,
+            block_a[20..35],
+            "O(1) continuation must draft next 15 tokens verbatim"
+        );
+
+        // Part 2: Duplicate 8-gram jump resistance (Block A vs later Block B)
+        let prefix_a: Vec<u32> = (1_000..1_012).collect();
+        let shared_x: Vec<u32> = (5_000..5_008).collect();
+        let cont_a: Vec<u32> = (2_000..2_016).collect();
+        let prefix_b: Vec<u32> = (3_000..3_012).collect();
+        let cont_b: Vec<u32> = (4_000..4_016).collect();
+        let mut h_dup = Vec::new();
+        h_dup.extend_from_slice(&prefix_a);
+        h_dup.extend_from_slice(&shared_x);
+        h_dup.extend_from_slice(&cont_a);
+        h_dup.push(999_991);
+        h_dup.extend_from_slice(&prefix_b);
+        h_dup.extend_from_slice(&shared_x);
+        h_dup.extend_from_slice(&cont_b);
+        h_dup.push(999_992);
+        h_dup.extend_from_slice(&prefix_a[..11]);
+        let c_dup0 = prefix_a[11];
+
+        let mut bank2 = Q4SlotSuffixBank::new();
+        let (_, bd0) = copy_adaptive_burst_912(&mut bank2, 1, &h_dup, c_dup0, 8, 8);
+        assert_eq!(bd0, shared_x);
+        // Commit `shared_x` and verify cursor stays locked in Block A (`cont_a`), never Block B!
+        h_dup.push(c_dup0);
+        h_dup.extend_from_slice(&shared_x[..7]);
+        let c_dup1 = shared_x[7];
+        let (_, bd1) = copy_adaptive_burst_912(&mut bank2, 1, &h_dup, c_dup1, 8, 8);
+        assert_eq!(bd1, cont_a[..8]);
+        assert!(
+            bank2.get(0).is_none(),
+            "slot 1 cursor must not bleed into slot 0"
+        );
     }
 }

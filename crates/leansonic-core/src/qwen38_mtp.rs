@@ -2804,12 +2804,13 @@ pub fn spec_decode_tokens_auto(
             // Lookup chain: copied tokens that continue `.. cur, d1..dk`.
             let room = cap - drafts.mtp_confs.len();
             if room > 0 {
-                if let Some(prop) = suffix.propose_after(&seq[1..], room) {
+                if let Some((prop, anchor)) = suffix.propose_with_anchor(&seq[1..], room) {
                     let l = policy.chain_len(&prop, drafts.mtp_confs.len(), room, tokens, p_all);
                     if l > 0 {
                         seq.extend_from_slice(&prop.tokens[..l]);
                         drafts.suffix = Some((suffix_tier(prop.match_len), l));
                         stats.suffix_drafted += l;
+                        suffix.arm_cursor(anchor, prop.match_len);
                     }
                 }
             }
@@ -2863,8 +2864,14 @@ pub fn spec_decode_tokens_auto(
         suffix.push(next);
         let remaining = max_new_tokens - out.len();
         let next_cap = remaining.saturating_sub(1).min(window);
-        let proposal = suffix.propose(next_cap);
+        let proposal_with_anchor = suffix.propose_with_anchor(&[], next_cap);
+        let proposal = proposal_with_anchor.as_ref().map(|(p, _)| p.clone());
         let copy_len = policy.prefer_suffix(proposal.as_ref(), next_cap.max(1));
+        if copy_len.is_some() {
+            if let Some((ref p, anchor)) = proposal_with_anchor {
+                suffix.arm_cursor(anchor, p.match_len);
+            }
+        }
         // Draft extend: KV rows for the accepted positions; a full step at `a` only when the next
         // cycle drafts with MTP.
         if mtp_led {

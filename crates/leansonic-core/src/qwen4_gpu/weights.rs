@@ -2268,6 +2268,7 @@ impl Qwen4GpuEngine {
             d_logits_dirty_allow_bitset: None,
             allow_bitset_active: false,
             slot_masks: slot_masks_897::Q4SlotMaskBank::new(),
+            suffix_cursors: crate::spec_curvek::Q4SlotSuffixBank::new(),
             use_mxf4_moe_prefill: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)
                 && std::env::var("LEANSONIC_Q4_NVFP4_PREFILL").ok().as_deref() != Some("bf16"),
             use_w4a4_1term_prefill: ctx.compute_capability().is_some_and(|(maj, _)| maj == 12)

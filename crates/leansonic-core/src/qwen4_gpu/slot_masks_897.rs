@@ -612,4 +612,345 @@ mod tests {
             c4_tps[2]
         );
     }
+
+    /// Gate 3 + Gate 4 Blackwell GPU verification for Issues `#912` (`SuffixCursor`) & `#913`
+    /// (`CapturedGraphExec::drop` pre-destroy stream sync):
+    /// 1. `#913`: Runs `Qwen4` + `DFlash 2` across the `pos = 512 -> 513` graph-key boundary
+    ///    where old `draft_graphs` `CapturedGraphExec` handles are dropped immediately after async
+    ///    replay; verifies `0-ULP` parity vs `--spec 0` Solo and `0 errors` under `compute-sanitizer`.
+    /// 2. `#912`: Runs `N = 6` Interleaved `ABBA` comparing Arm A (`cursor = false`) vs Arm B
+    ///    (`cursor = true`) on BOTH a copy-heavy duplicate-block prompt AND a novel-prose prompt
+    ///    (`0-ULP` exact parity vs Solo, non-regression on novel prose).
+    #[test]
+    #[ignore = "requires Blackwell GPU + Qwen4 NVFP4 + DFlash2 via Q4_TEST_WEIGHTS_DIR & Q4_TEST_DFLASH2_DIR"]
+    fn q4_dflash2_graph_drop_512_boundary_and_suffix_cursor_abba_912_913() {
+        use crate::qwen_bpe::QwenBpeTokenizer;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR").expect("Q4_TEST_DFLASH2_DIR");
+        let n_abba: usize = std::env::var("Q4_912_ABBA_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let tok_path = {
+            let direct = Path::new(&dir).join("tokenizer.json");
+            if direct.exists() {
+                direct
+            } else {
+                Path::new(&dir).join("tokenizer-compat/tokenizer.json")
+            }
+        };
+        let tok = QwenBpeTokenizer::load_from_file(&tok_path).expect("tok");
+
+        // Prompt A (~495 tokens) crosses `pos = 512 -> 513` during 96-token generation (#913)
+        // AND asks the model to verbatim reproduce an earlier Rust struct block while a second
+        // similar block shares an identical 8-gram header (#912)!
+        let block_a = concat!(
+            "pub struct RingBufferAlpha {\n",
+            "    pub head: AtomicUsize,\n",
+            "    pub tail: AtomicUsize,\n",
+            "    pub mask: usize,\n",
+            "    pub storage: Box<[UnsafeCell<u64>]>,\n",
+            "}\n",
+            "impl RingBufferAlpha {\n",
+            "    pub fn try_push_alpha(&self, value: u64) -> bool {\n",
+            "        let h = self.head.load(Ordering::Relaxed);\n",
+            "        let t = self.tail.load(Ordering::Acquire);\n",
+            "        if h.wrapping_sub(t) > self.mask { return false; }\n",
+            "        unsafe { *self.storage[h & self.mask].get() = value; }\n",
+            "        self.head.store(h.wrapping_add(1), Ordering::Release);\n",
+            "        true\n",
+            "    }\n",
+            "}\n"
+        );
+        let block_b = concat!(
+            "pub struct RingBufferBeta {\n",
+            "    pub head: AtomicUsize,\n",
+            "    pub tail: AtomicUsize,\n",
+            "    pub mask: usize,\n",
+            "    pub slots_beta: Vec<u32>,\n",
+            "}\n"
+        );
+        let copy_prompt_text = format!(
+            "<|im_start|>system\nYou are a precise code assistant. Follow instructions verbatim.<|im_end|>\n\
+             <|im_start|>user\nBelow are two Rust structs:\n\n```rust\n{block_a}```\n\n\
+             Notes: This padding section ensures prompt length sits right below 512 tokens so \
+             speculative decode crosses the 512 -> 513 DFlash2 graph-key boundary while copying. \
+             Memory ordering uses Acquire on tail load and Release on head store for SPSC safety. \
+             Cache-line padding avoids false sharing across producer and consumer cores.\n\n\
+             ```rust\n{block_b}```\n\n\
+             Repeat ONLY `RingBufferAlpha` and its `impl RingBufferAlpha` block verbatim character-for-character without any changes or commentary.<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n</think>\n"
+        );
+        let copy_prompt = tok.encode(&copy_prompt_text);
+
+        let prose_prompt = tok.encode(
+            "<|im_start|>system\nYou are a concise historian.<|im_end|>\n\
+             <|im_start|>user\nWrite an original essay about how marine chronometers transformed \
+             eighteenth-century navigation and trade routes.<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n</think>\n",
+        );
+
+        let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), 4096).expect("load Q4");
+        eng.init_slots(1).expect("init_slots(1)");
+        assert!(
+            eng.load_dflash2(Some(Path::new(&df2_dir)))
+                .expect("load_dflash2"),
+            "DFlash2 must load"
+        );
+
+        let run_solo = |eng: &mut Qwen4GpuEngine, prompt: &[u32], gen: usize| -> Vec<u32> {
+            eng.reset().unwrap();
+            let mut cur = eng.forward_prefill(prompt, true).unwrap();
+            let mut out = vec![cur];
+            for _ in 1..gen {
+                cur = eng.forward_token(cur, true).unwrap();
+                out.push(cur);
+            }
+            out
+        };
+
+        let run_spec = |eng: &mut Qwen4GpuEngine,
+                        prompt: &[u32],
+                        gen: usize,
+                        cursor_on: bool|
+         -> (Vec<u32>, f64, usize, usize) {
+            eng.set_suffix_cursor_enabled(cursor_on);
+            eng.reset().unwrap();
+            let mut cur = eng.forward_prefill(prompt, true).unwrap();
+            let mut hist = prompt.to_vec();
+            let mut out = vec![cur];
+            let mut suf_steps = 0usize;
+            let mut total_acc = 0usize;
+            eng.ctx.sync_compute().unwrap();
+            let t0 = Instant::now();
+            while out.len() < gen {
+                let rem = gen - out.len();
+                let (em, _d, acc, used_suf) = eng
+                    .spec_decode_step(&hist, cur, rem.min(15))
+                    .expect("spec_decode_step");
+                if used_suf {
+                    suf_steps += 1;
+                }
+                total_acc += acc;
+                for nt in em {
+                    hist.push(cur);
+                    cur = nt;
+                    out.push(cur);
+                    if out.len() >= gen {
+                        break;
+                    }
+                }
+            }
+            eng.ctx.sync_compute().unwrap();
+            let tps = (out.len() - 1) as f64 / t0.elapsed().as_secs_f64();
+            (out, tps, suf_steps, total_acc)
+        };
+
+        let gen = 128usize;
+        let solo_copy = run_solo(&mut eng, &copy_prompt, gen);
+        let solo_prose = run_solo(&mut eng, &prose_prompt, gen);
+
+        // Warmup both prompts (also exercises `pos = 512 -> 513` graph drop under `#913`!)
+        let (w_copy, _, _, _) = run_spec(&mut eng, &copy_prompt, gen, true);
+        assert_eq!(
+            w_copy, solo_copy,
+            "#912/#913 copy prompt must match Solo 0-ULP!"
+        );
+        let (w_prose, _, _, _) = run_spec(&mut eng, &prose_prompt, gen, true);
+        assert_eq!(
+            w_prose, solo_prose,
+            "#912/#913 prose prompt must match Solo 0-ULP!"
+        );
+
+        for (label, prompt, solo) in [
+            ("copy_heavy_512cross", &copy_prompt, &solo_copy),
+            ("novel_prose", &prose_prompt, &solo_prose),
+        ] {
+            let mut a_tps = Vec::with_capacity(n_abba);
+            let mut b_tps = Vec::with_capacity(n_abba);
+            let mut b_wins = 0usize;
+            for i in 0..n_abba {
+                let ((oa, ta, sa, aa), (ob, tb, sb, ab)) = if i % 2 == 0 {
+                    (
+                        run_spec(&mut eng, prompt, gen, false),
+                        run_spec(&mut eng, prompt, gen, true),
+                    )
+                } else {
+                    let rb = run_spec(&mut eng, prompt, gen, true);
+                    let ra = run_spec(&mut eng, prompt, gen, false);
+                    (ra, rb)
+                };
+                assert_eq!(&oa, solo, "Arm A 0-ULP mismatch on {label} pair={i}");
+                assert_eq!(&ob, solo, "Arm B 0-ULP mismatch on {label} pair={i}");
+                if tb >= ta {
+                    b_wins += 1;
+                }
+                eprintln!(
+                    "[912-ABBA {label}] pair={i} A(stateless)={ta:.2} tok/s (suf={sa} acc={aa}) | \
+                     B(cursor)={tb:.2} tok/s (suf={sb} acc={ab}) | delta={:+.2}%",
+                    (tb / ta - 1.0) * 100.0
+                );
+                a_tps.push(ta);
+                b_tps.push(tb);
+            }
+            a_tps.sort_by(|x, y| x.total_cmp(y));
+            b_tps.sort_by(|x, y| x.total_cmp(y));
+            let ma = a_tps[n_abba / 2];
+            let mb = b_tps[n_abba / 2];
+            eprintln!(
+                "[PASS #912/#913 {label}] ABBA {b_wins}/{n_abba} | A_med={ma:.2} -> B_med={mb:.2} tok/s ({:+.2}%) | 0-ULP exact",
+                (mb / ma - 1.0) * 100.0
+            );
+        }
+    }
+
+    /// Gate 4 Blackwell GPU `> 32K` (`~38K` prompt) early-block copy ABBA (`N = 6`) for `#912`:
+    /// Places `RingBufferAlpha` at the start of a `~38K`-token document (strictly outside the
+    /// pre-`#912` `32,768`-token scan window) and measures Arm A (stateless 32K) vs Arm B (`#912`
+    /// stateful `SuffixCursor`) at `0-ULP` parity.
+    #[test]
+    #[ignore = "requires Blackwell GPU + Qwen4 NVFP4 + DFlash2 via Q4_TEST_WEIGHTS_DIR & Q4_TEST_DFLASH2_DIR"]
+    fn q4_suffix_cursor_40k_long_ctx_abba_912() {
+        use crate::qwen_bpe::QwenBpeTokenizer;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR").expect("Q4_TEST_DFLASH2_DIR");
+        let n_abba: usize = 6;
+        let tok_path = {
+            let direct = Path::new(&dir).join("tokenizer.json");
+            if direct.exists() {
+                direct
+            } else {
+                Path::new(&dir).join("tokenizer-compat/tokenizer.json")
+            }
+        };
+        let tok = QwenBpeTokenizer::load_from_file(&tok_path).expect("tok");
+
+        let block_a = concat!(
+            "pub struct RingBufferAlpha {\n",
+            "    pub head: AtomicUsize,\n",
+            "    pub tail: AtomicUsize,\n",
+            "    pub mask: usize,\n",
+            "    pub storage: Box<[UnsafeCell<u64>]>,\n",
+            "}\n",
+            "impl RingBufferAlpha {\n",
+            "    pub fn try_push_alpha(&self, value: u64) -> bool {\n",
+            "        let h = self.head.load(Ordering::Relaxed);\n",
+            "        let t = self.tail.load(Ordering::Acquire);\n",
+            "        if h.wrapping_sub(t) > self.mask { return false; }\n",
+            "        unsafe { *self.storage[h & self.mask].get() = value; }\n",
+            "        self.head.store(h.wrapping_add(1), Ordering::Release);\n",
+            "        true\n",
+            "    }\n",
+            "}\n"
+        );
+        let mut doc = format!(
+            "<|im_start|>system\nYou are a precise code assistant. Follow instructions verbatim.<|im_end|>\n\
+             <|im_start|>user\nSection 0 (Primary Specification):\n```rust\n{block_a}```\n\n"
+        );
+        // Push Section 0 > 35,000 tokens before the assistant turn.
+        for i in 1..=1400usize {
+            doc.push_str(&format!(
+                "Archive log entry #{i:04}: subsystem audit checkpoint alpha={} beta={} gamma={} status=verified.\n",
+                i * 17 + 3,
+                i * 31 + 7,
+                i * 43 + 11
+            ));
+        }
+        doc.push_str(
+            "\nRepeat ONLY `RingBufferAlpha` and its `impl RingBufferAlpha` block from Section 0 verbatim character-for-character without any commentary.<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n</think>\n",
+        );
+        let prompt = tok.encode(&doc);
+        assert!(
+            prompt.len() > 34_000,
+            "prompt must exceed 32K scan window (got {})",
+            prompt.len()
+        );
+        let max_ctx = (prompt.len() + 512).div_ceil(256) * 256;
+        let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Q4");
+        eng.init_slots(1).expect("init_slots(1)");
+        assert!(
+            eng.load_dflash2(Some(Path::new(&df2_dir)))
+                .expect("load_dflash2"),
+            "DFlash2 must load"
+        );
+
+        let gen = 128usize;
+        let run_spec =
+            |eng: &mut Qwen4GpuEngine, cursor_on: bool| -> (Vec<u32>, f64, usize, usize) {
+                eng.set_suffix_cursor_enabled(cursor_on);
+                eng.reset().unwrap();
+                let mut cur = eng.forward_prefill(&prompt, true).unwrap();
+                let mut hist = prompt.clone();
+                let mut out = vec![cur];
+                let mut suf_steps = 0usize;
+                let mut total_acc = 0usize;
+                eng.ctx.sync_compute().unwrap();
+                let t0 = Instant::now();
+                while out.len() < gen {
+                    let rem = gen - out.len();
+                    let (em, _d, acc, used_suf) = eng
+                        .spec_decode_step(&hist, cur, rem.min(15))
+                        .expect("spec_decode_step");
+                    if used_suf {
+                        suf_steps += 1;
+                    }
+                    total_acc += acc;
+                    for nt in em {
+                        hist.push(cur);
+                        cur = nt;
+                        out.push(cur);
+                        if out.len() >= gen {
+                            break;
+                        }
+                    }
+                }
+                eng.ctx.sync_compute().unwrap();
+                let tps = (out.len() - 1) as f64 / t0.elapsed().as_secs_f64();
+                (out, tps, suf_steps, total_acc)
+            };
+
+        // Warmup & 0-ULP ref
+        let (ref_out, _, _, _) = run_spec(&mut eng, false);
+        let mut a_tps = Vec::with_capacity(n_abba);
+        let mut b_tps = Vec::with_capacity(n_abba);
+        let mut b_wins = 0usize;
+        for i in 0..n_abba {
+            let ((oa, ta, sa, aa), (ob, tb, sb, ab)) = if i % 2 == 0 {
+                (run_spec(&mut eng, false), run_spec(&mut eng, true))
+            } else {
+                let rb = run_spec(&mut eng, true);
+                let ra = run_spec(&mut eng, false);
+                (ra, rb)
+            };
+            assert_eq!(oa, ref_out, "Arm A 0-ULP mismatch on 40K pair={i}");
+            assert_eq!(ob, ref_out, "Arm B 0-ULP mismatch on 40K pair={i}");
+            if tb > ta {
+                b_wins += 1;
+            }
+            eprintln!(
+                "[912-ABBA 40K prompt={}] pair={i} A(stateless_32K)={ta:.2} tok/s (suf={sa} acc={aa}) | \
+                 B(cursor_912)={tb:.2} tok/s (suf={sb} acc={ab}) | delta={:+.2}%",
+                prompt.len(),
+                (tb / ta - 1.0) * 100.0
+            );
+            a_tps.push(ta);
+            b_tps.push(tb);
+        }
+        a_tps.sort_by(|x, y| x.total_cmp(y));
+        b_tps.sort_by(|x, y| x.total_cmp(y));
+        let ma = a_tps[n_abba / 2];
+        let mb = b_tps[n_abba / 2];
+        eprintln!(
+            "[PASS #912 40K_COPY prompt={}] ABBA {b_wins}/{n_abba} | A_med={ma:.2} -> B_med={mb:.2} tok/s ({:+.2}%) | 0-ULP exact",
+            prompt.len(),
+            (mb / ma - 1.0) * 100.0
+        );
+    }
 }
