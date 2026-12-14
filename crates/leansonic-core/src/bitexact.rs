@@ -200,6 +200,256 @@ pub const fn is_aligned_64(addr: u64) -> bool {
     (addr & 63) == 0
 }
 
+/// Supported 4-bit FP4 tile quantization formats (`#832`, supporting `#805` FlipQuant).
+///
+/// Mirrors Lean 4 `LeanSonic.Proofs.Fp4FormatEquiv.Fp4Format`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fp4TileFormat {
+    /// Standard NVIDIA Blackwell NVFP4 (`E2M1`: `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`).
+    E2M1,
+    /// FlipQuant uniform 4-bit FP4 (`E0M3`: `{0, 6/7, 12/7, 18/7, 24/7, 30/7, 36/7, 6}`).
+    E0M3,
+}
+
+/// Exact `14×` scaled integer decode for `E2M1` (`BitVec 4`, `[-84, +84]`).
+///
+/// Mirrors Lean 4 `fp4_sign_flip_symmetry`, `fp4_signed_zero_unique`, and
+/// `fp4_shared_dynamic_range_x14`.
+#[inline]
+pub const fn decode_e2m1_x14(nibble: u8) -> i32 {
+    let mag: i32 = match nibble & 0x07 {
+        0 => 0,
+        1 => 7,
+        2 => 14,
+        3 => 21,
+        4 => 28,
+        5 => 42,
+        6 => 56,
+        _ => 84,
+    };
+    if (nibble & 0x08) != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// Exact `14×` scaled integer decode for uniform `E0M3` (`BitVec 4`, `[-84, +84]`, step `12`).
+///
+/// Mirrors Lean 4 `fp4_sign_flip_symmetry`, `fp4_e0m3_uniform_step_12`, and
+/// `fp4_shared_dynamic_range_x14`.
+#[inline]
+pub const fn decode_e0m3_x14(nibble: u8) -> i32 {
+    let mag: i32 = ((nibble & 0x07) as i32) * 12;
+    if (nibble & 0x08) != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// Unified `14×` scaled integer decode for `E2M1` and `E0M3`.
+///
+/// Mirrors Lean 4 `decodeFp4X14` and `fp4_pack_unpack_preserves_decoded_values`.
+#[inline]
+pub const fn decode_fp4_x14(fmt: Fp4TileFormat, nibble: u8) -> i32 {
+    match fmt {
+        Fp4TileFormat::E2M1 => decode_e2m1_x14(nibble),
+        Fp4TileFormat::E0M3 => decode_e0m3_x14(nibble),
+    }
+}
+
+/// Minimum squared quantization error `(x - q)^2` over all 16 codes of `fmt` on the `14×` grid.
+///
+/// Mirrors Lean 4 `bestCodeErr` and `fp4_bestCodeErr_zero_on_grid`.
+#[inline]
+pub fn best_fp4_code_and_sq_err_x14(fmt: Fp4TileFormat, x_x14: i32) -> (u8, u64) {
+    let mut best_code = 0u8;
+    let d0 = (x_x14 as i64) - (decode_fp4_x14(fmt, 0) as i64);
+    let mut best_err = (d0 * d0) as u64;
+    for code in 1u8..16 {
+        let d = (x_x14 as i64) - (decode_fp4_x14(fmt, code) as i64);
+        let err = (d * d) as u64;
+        if err < best_err {
+            best_err = err;
+            best_code = code;
+        }
+    }
+    (best_code, best_err)
+}
+
+/// Total squared quantization error across an MMA tile `xs_x14` under `fmt`.
+///
+/// Mirrors Lean 4 `tileErr`.
+#[inline]
+pub fn fp4_tile_err_x14(fmt: Fp4TileFormat, xs_x14: &[i32]) -> u64 {
+    xs_x14
+        .iter()
+        .map(|&x| best_fp4_code_and_sq_err_x14(fmt, x).1)
+        .sum()
+}
+
+/// Tile-level FlipQuant format selector (`E0M3` iff it strictly reduces tile error vs `E2M1`).
+///
+/// Mirrors Lean 4 `fp4_selectFormat_error_monotone_le_e2m1` and `fp4_selectFormat_globally_optimal`.
+#[inline]
+pub fn select_fp4_tile_format_x14(xs_x14: &[i32]) -> Fp4TileFormat {
+    if fp4_tile_err_x14(Fp4TileFormat::E0M3, xs_x14) < fp4_tile_err_x14(Fp4TileFormat::E2M1, xs_x14)
+    {
+        Fp4TileFormat::E0M3
+    } else {
+        Fp4TileFormat::E2M1
+    }
+}
+
+/// Flat 65,536-entry BPE pair-LUT index `(a << 8) | b`.
+///
+/// Mirrors Lean 4 `bpe_pair_key_in_bounds`, `bpe_pair_key_injective`, and
+/// `bpe_lut_lookup_obs_equiv_linear`.
+#[inline]
+pub const fn bpe_pair_lut_key(a: u8, b: u8) -> usize {
+    ((a as usize) << 8) | (b as usize)
+}
+
+/// Streaming UTF-8 incremental decoder cursor modeled as a pure state transition
+/// `(state, byte) -> (emitted_chars, next_state)`.
+///
+/// Mirrors Lean 4 `stream_chunks_obs_equiv_oneshot` and `stream_splitAt_obs_equiv`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamingUtf8Cursor {
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl StreamingUtf8Cursor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed an arbitrary byte chunk and emit all complete UTF-8 scalar values (preserving
+    /// partial multi-byte sequences across chunk boundaries with zero state loss).
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> String {
+        let mut out = String::new();
+        for &b in chunk {
+            self.push_byte(b, &mut out);
+        }
+        out
+    }
+
+    fn push_byte(&mut self, b: u8, out: &mut String) {
+        if self.pending_len == 0 {
+            if b < 0x80 {
+                out.push(b as char);
+                return;
+            }
+            let expected = utf8_lead_len(b);
+            if expected == 0 {
+                out.push('\u{FFFD}');
+                return;
+            }
+            self.pending[0] = b;
+            self.pending_len = 1;
+            return;
+        }
+        // Continuation byte?
+        if (b & 0xC0) == 0x80 {
+            self.pending[self.pending_len] = b;
+            self.pending_len += 1;
+            let expected = utf8_lead_len(self.pending[0]);
+            if self.pending_len == expected {
+                match core::str::from_utf8(&self.pending[..self.pending_len]) {
+                    Ok(s) => out.push_str(s),
+                    Err(_) => out.push('\u{FFFD}'),
+                }
+                self.pending_len = 0;
+            }
+        } else {
+            // Interrupted incomplete sequence -> emit replacement, then reprocess `b`!
+            out.push('\u{FFFD}');
+            self.pending_len = 0;
+            self.push_byte(b, out);
+        }
+    }
+
+    /// Flush any incomplete trailing sequence at EOF.
+    pub fn finish(&mut self) -> String {
+        if self.pending_len > 0 {
+            self.pending_len = 0;
+            "\u{FFFD}".to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending_len
+    }
+}
+
+#[inline]
+const fn utf8_lead_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if (b & 0xE0) == 0xC0 {
+        2
+    } else if (b & 0xF0) == 0xE0 {
+        3
+    } else if (b & 0xF8) == 0xF0 {
+        4
+    } else {
+        0
+    }
+}
+
+/// Separation guard for yielded-vs-restored streaming cursors (`#801` / `#831`).
+///
+/// Mirrors Lean 4 `cursor_separation_invariant_preserved`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorSeparation {
+    prompt_len: usize,
+    restored_cursor: usize,
+    yielded_cursor: usize,
+}
+
+impl CursorSeparation {
+    pub fn new(prompt_len: usize) -> Self {
+        Self {
+            prompt_len,
+            restored_cursor: 0,
+            yielded_cursor: 0,
+        }
+    }
+
+    pub fn advance_restored(&mut self, matched: usize) -> Result<(), String> {
+        if matched < self.restored_cursor || matched > self.prompt_len {
+            return Err(format!(
+                "invalid restored cursor {matched} (cur={}, prompt={})",
+                self.restored_cursor, self.prompt_len
+            ));
+        }
+        self.restored_cursor = matched;
+        Ok(())
+    }
+
+    pub fn advance_yielded(&mut self, delta: usize) {
+        self.yielded_cursor = self
+            .restored_cursor
+            .min(self.yielded_cursor.saturating_add(delta));
+    }
+
+    pub const fn invariant_holds(&self) -> bool {
+        self.yielded_cursor <= self.restored_cursor && self.restored_cursor <= self.prompt_len
+    }
+
+    pub const fn restored_cursor(&self) -> usize {
+        self.restored_cursor
+    }
+
+    pub const fn yielded_cursor(&self) -> usize {
+        self.yielded_cursor
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

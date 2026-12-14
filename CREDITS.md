@@ -954,3 +954,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `spec/LeanSonic/ConfigSchema.lean`, and `pctree_policy_non_interference_and_b_le_16_804` in
   `spec/LeanSonic/Proofs/FeatureZeroUlpContract.lean` were authored completely from scratch for
   LeanSonic; zero external code was copied.
+
+## Streaming BPE/LUT Observational Equivalence & E2M1/E0M3 BitVec4 Proofs (`#832`)
+
+- **Clean-room inspiration:**
+  - *Velvet* (`verse-lab/velvet`, Apache-2.0, CAV 2026) & *Loom* (`verse-lab/loom`, Apache-2.0) —
+    shallowly embedded Lean 4 `StateM` monadic verification of imperative loop invariants and
+    chunk-split observational equivalence.
+  - *ProofWright* (`arXiv:2511.12294`, public research paper) — kernel/contract separation and
+    verification feedback methodology.
+  `spec/LeanSonic/Proofs/Fp4FormatEquiv.lean`, `spec/LeanSonic/Proofs/StreamingLexerEquiv.lean`,
+  the Rust reference implementations in `crates/leansonic-core/src/bitexact.rs`, and the Gate 3/5
+  differential & mutant suite in `crates/leansonic-core/tests/streaming_bpe_fp4_equiv_832.rs`
+  were authored completely from scratch for LeanSonic; zero external code was copied.
