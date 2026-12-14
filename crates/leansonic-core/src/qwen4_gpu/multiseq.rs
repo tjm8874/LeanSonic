@@ -2144,7 +2144,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::type_complexity)]
-    fn capture_active_non_kv_state(
+    pub(super) fn capture_active_non_kv_state(
         &self,
         mode: crate::sticky_slot::GdnRestQuantMode,
     ) -> Result<(Vec<u8>, Vec<f32>, usize, usize, Vec<u8>), String> {
@@ -2156,111 +2156,7 @@ impl Qwen4GpuEngine {
             .count();
         let n_rows = gdn_layers * 32 * 128;
         let cols = 128usize;
-
-        let mut total_conv_f32 = 0usize;
-        for layer in &self.layers {
-            if let AttnLayerGpu::Gdn { conv_state, .. } = &layer.attn {
-                total_conv_f32 += conv_state.byte_len / 4;
-            }
-        }
-        let mut conv_f32 = vec![0.0f32; total_conv_f32];
-        let mut conv_off = 0usize;
-        for layer in &self.layers {
-            if let AttnLayerGpu::Gdn { conv_state, .. } = &layer.attn {
-                let n = conv_state.byte_len / 4;
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoH_v2)(
-                            conv_f32[conv_off..conv_off + n].as_mut_ptr().cast(),
-                            conv_state.ptr,
-                            conv_state.byte_len,
-                        ),
-                        "cuMemcpyDtoH(q4_ckpt_gdn_conv)",
-                    )?;
-                }
-                conv_off += n;
-            }
-        }
-
-        let (df2_ctx_end, df2_lo) = self
-            .dflash2
-            .as_ref()
-            .map_or((0usize, 0usize), |d| d.cur_seq_state());
-        let mtp_pos = self.mtp.as_ref().map_or(0usize, |m| m.committed_pos);
-
-        let mut extra = Vec::with_capacity(200 * 1024);
-        extra.extend_from_slice(b"Q4CKPT01");
-        extra.extend_from_slice(&(self.pos as u64).to_le_bytes());
-        extra.extend_from_slice(&self.ple_prev1.to_le_bytes());
-        extra.extend_from_slice(&self.ple_prev2.to_le_bytes());
-        extra.extend_from_slice(&(df2_ctx_end as u64).to_le_bytes());
-        extra.extend_from_slice(&(df2_lo as u64).to_le_bytes());
-        extra.extend_from_slice(&(mtp_pos as u64).to_le_bytes());
-
-        // d_hc
-        let hc_len = self.d_hc.byte_len;
-        extra.extend_from_slice(&(hc_len as u64).to_le_bytes());
-        let hc_start = extra.len();
-        extra.resize(hc_start + hc_len, 0);
-        unsafe {
-            check_cu(
-                (self.ctx.api.cuMemcpyDtoH_v2)(
-                    extra[hc_start..].as_mut_ptr().cast(),
-                    self.d_hc.ptr,
-                    hc_len,
-                ),
-                "cuMemcpyDtoH(q4_ckpt_d_hc)",
-            )?;
-        }
-
-        // ple conv_hist4 across layers
-        let ple_cnt = self.layers.iter().filter(|l| l.ple.is_some()).count() as u32;
-        extra.extend_from_slice(&ple_cnt.to_le_bytes());
-        for layer in &self.layers {
-            if let Some(ple) = &layer.ple {
-                let len = ple.conv_hist4.byte_len;
-                extra.extend_from_slice(&(len as u64).to_le_bytes());
-                let st = extra.len();
-                extra.resize(st + len, 0);
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoH_v2)(
-                            extra[st..].as_mut_ptr().cast(),
-                            ple.conv_hist4.ptr,
-                            len,
-                        ),
-                        "cuMemcpyDtoH(q4_ckpt_ple_hist)",
-                    )?;
-                }
-            }
-        }
-
-        // QSA idx_raw_k_ring across all QSA layers
-        let qsa_cnt = self
-            .layers
-            .iter()
-            .filter(|l| matches!(l.attn, AttnLayerGpu::Qsa { .. }))
-            .count() as u32;
-        extra.extend_from_slice(&qsa_cnt.to_le_bytes());
-        for layer in &self.layers {
-            if let AttnLayerGpu::Qsa { idx_raw_k_ring, .. } = &layer.attn {
-                let len = idx_raw_k_ring.byte_len;
-                extra.extend_from_slice(&(len as u64).to_le_bytes());
-                let st = extra.len();
-                extra.resize(st + len, 0);
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoH_v2)(
-                            extra[st..].as_mut_ptr().cast(),
-                            idx_raw_k_ring.ptr,
-                            len,
-                        ),
-                        "cuMemcpyDtoH(q4_ckpt_qsa_ring)",
-                    )?;
-                }
-            }
-        }
-
+        let (conv_f32, extra) = self.capture_active_conv_and_extra()?;
         Ok((ssm_blob, conv_f32, n_rows, cols, extra))
     }
 
@@ -3023,13 +2919,38 @@ impl Qwen4GpuEngine {
 
     /// Parks an evicted slot's full `[0..pos)` QSA KV + non-KV state into a Host-RAM
     /// `ParkedPromptSnapshot`, optionally reusing a cleared pageable `kv_bytes` buffer from
-    /// `PromptParkPool` (`#812`).
+    /// `PromptParkPool` (`#812`) and directly D2H-streaming ExactFp32 GDN SSM states into
+    /// `Q4RECP01` (`#843`).
     pub fn park_slot_snapshot_with_buf(
         &mut self,
         slot: usize,
         mode: crate::sticky_slot::GdnRestQuantMode,
         spare_kv_buf: Option<Vec<u8>>,
     ) -> Result<crate::sticky_slot::ParkedPromptSnapshot, String> {
+        self.park_slot_snapshot_with_buf_strategy(
+            slot,
+            mode,
+            spare_kv_buf,
+            super::gdn_qsa::Q4Recp01Fp32Strategy::DirectUninit,
+        )
+        .map(|(snap, _)| snap)
+    }
+
+    /// Strategy-parameterized entry point for `park_slot_snapshot_with_buf` returning separated
+    /// `Q4RECP01` capture timings (`#843` ABBA benchmarking and parity audits).
+    pub fn park_slot_snapshot_with_buf_strategy(
+        &mut self,
+        slot: usize,
+        mode: crate::sticky_slot::GdnRestQuantMode,
+        spare_kv_buf: Option<Vec<u8>>,
+        strategy: super::gdn_qsa::Q4Recp01Fp32Strategy,
+    ) -> Result<
+        (
+            crate::sticky_slot::ParkedPromptSnapshot,
+            super::gdn_qsa::Q4Recp01CaptureBreakdown,
+        ),
+        String,
+    > {
         if slot >= self.num_slots() {
             return Err(format!("slot {slot} out of range"));
         }
@@ -3045,7 +2966,13 @@ impl Qwen4GpuEngine {
             }
             self.swap_slot_state(slot);
         }
-        let res = (|| -> Result<crate::sticky_slot::ParkedPromptSnapshot, String> {
+        let res = (|| -> Result<
+            (
+                crate::sticky_slot::ParkedPromptSnapshot,
+                super::gdn_qsa::Q4Recp01CaptureBreakdown,
+            ),
+            String,
+        > {
             let pos = self.pos;
             let row_bytes = match self.kv_mode {
                 2 => 2 * 128,
@@ -3136,45 +3063,14 @@ impl Qwen4GpuEngine {
                 }
             }
             debug_assert_eq!(kv_bytes.len(), kv_exact_bytes);
-            let (ssm_blob, conv_f32, _nr, _cols, extra) = self.capture_active_non_kv_state(mode)?;
-            // Issue #694: Persist active DFlash 2 KV ring (`[eff_lo, pos)`, <= 2048 rows) so
-            // `PromptParkPool` restore resumes warm speculative drafting immediately (`0 B` if off).
-            let df2_ring_blob = if let Some(df2) = &self.dflash2 {
-                df2.snapshot_cur_seq_ring()?
-            } else {
-                Vec::new()
-            };
-            // Issue #736: Exact 32 B (no ring) / 40 B (non-empty ring) framing + checked payload
-            // reservation eliminates tail Vec reallocation when appending `df2_ring_blob`.
-            let rec_exact_bytes = crate::sticky_slot::qwen4_park_rec_exact_bytes(
-                ssm_blob.len(),
-                conv_f32.len(),
-                extra.len(),
-                df2_ring_blob.len(),
-            )
-            .ok_or_else(|| "Q4RECP01 snapshot byte size overflow".to_string())?;
-            let mut rec = Vec::new();
-            rec.try_reserve_exact(rec_exact_bytes).map_err(|e| {
-                format!("Q4RECP01 host allocation failed ({rec_exact_bytes} B): {e}")
-            })?;
-            rec.extend_from_slice(b"Q4RECP01");
-            rec.extend_from_slice(&(ssm_blob.len() as u64).to_le_bytes());
-            rec.extend_from_slice(&ssm_blob);
-            rec.extend_from_slice(&((conv_f32.len() * 4) as u64).to_le_bytes());
-            for &v in &conv_f32 {
-                rec.extend_from_slice(&v.to_le_bytes());
-            }
-            rec.extend_from_slice(&(extra.len() as u64).to_le_bytes());
-            rec.extend_from_slice(&extra);
-            if !df2_ring_blob.is_empty() {
-                rec.extend_from_slice(&(df2_ring_blob.len() as u64).to_le_bytes());
-                rec.extend_from_slice(&df2_ring_blob);
-            }
-            debug_assert_eq!(rec.len(), rec_exact_bytes);
-            Ok(crate::sticky_slot::ParkedPromptSnapshot {
-                kv_bytes,
-                recurrent_bytes: rec,
-            })
+            let (rec, bd) = self.capture_q4recp01_active_slot(mode, strategy)?;
+            Ok((
+                crate::sticky_slot::ParkedPromptSnapshot {
+                    kv_bytes,
+                    recurrent_bytes: rec,
+                },
+                bd,
+            ))
         })();
         if slot != 0 {
             self.swap_slot_state(slot);

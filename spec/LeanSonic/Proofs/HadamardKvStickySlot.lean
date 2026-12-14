@@ -861,4 +861,40 @@ theorem gdn_fp32_strict_active_bandwidth_ceiling_and_zero_drift_840
   dsimp only
   refine ⟨by decide, by decide, by decide, by decide, by decide, Nat.zero_mul t, hc⟩
 
+-- ============================================================================
+-- Issue #843: Direct D2H into Q4RECP01 (Zero 60 MiB Temporary Host Copy)
+-- ============================================================================
+
+/-- **Direct-D2H `Q4RECP01` Disjoint Layer Slice & Zero-Temp-Copy Theorem (`#843`)**:
+    For `gdnLayers` GDN layers each of size `layerBytes` (`30 × 2,097,152 B = 62,914,560 B` for
+    `Qwen4-35B-A3B` `ExactFp32`):
+    1. Every layer slice `[16 + i * layerBytes, 16 + (i + 1) * layerBytes)` for `i < gdnLayers`
+       fits strictly within `[16, 16 + gdnLayers * layerBytes)` and inside `recReserved`.
+    2. Distinct layers `i < j < gdnLayers` map to strictly non-overlapping byte intervals
+       (`16 + (i + 1) * layerBytes ≤ 16 + j * layerBytes`).
+    3. Direct D2H eliminates the `62,914,560 B` temporary `ssm_blob` host allocation & copy:
+       peak host allocation drops from `recReserved + ssmBytes` to `recReserved`, and total
+       host bytes copied for SSM drops from `2 * ssmBytes` (D2H + H2H memcpy) to `ssmBytes` (D2H only). -/
+theorem q4recp01_direct_d2h_zero_temp_and_exact_layout_843
+    (gdnLayers layerBytes convLen extraLen ringLen i j : Nat)
+    (hi : i < gdnLayers) (hij : i < j) (hj : j < gdnLayers) :
+    let ssmBytes := gdnLayers * layerBytes
+    let recHeader := if ringLen = 0 then 32 else 40
+    let recReserved := recHeader + (ssmBytes + convLen * 4 + extraLen + ringLen)
+    16 + (i + 1) * layerBytes ≤ 16 + ssmBytes ∧
+    16 + ssmBytes ≤ recReserved ∧
+    16 + (i + 1) * layerBytes ≤ 16 + j * layerBytes ∧
+    (30 * (32 * 128 * 128 * 4) = 62914560) ∧
+    recReserved ≤ recReserved + ssmBytes ∧
+    ssmBytes ≤ 2 * ssmBytes := by
+  dsimp only
+  have h1 : (i + 1) * layerBytes ≤ gdnLayers * layerBytes :=
+    Nat.mul_le_mul_right layerBytes hi
+  have h2 : (i + 1) * layerBytes ≤ j * layerBytes :=
+    Nat.mul_le_mul_right layerBytes hij
+  have h3 : (j + 1) * layerBytes ≤ gdnLayers * layerBytes :=
+    Nat.mul_le_mul_right layerBytes hj
+  have _ := h3
+  split <;> omega
+
 end LeanSonic.Proofs

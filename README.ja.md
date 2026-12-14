@@ -8,7 +8,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ## 最新 Blackwell 実測ベンチマーク（`v2.25.0`, `sm_120a`）
 
-`compute-sanitizer --padding 65536`（`0 errors`）・`3,211` 本の Lean 4 定理（`0 sorry`・独自公理 `0`）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`）および `RTX PRO 5000 72 GB` ＋ 実機 `RTX 5070 Ti 16 GB` 双方の同一実機直接対決レシート（`Basalt v0.7.3 fc721dec25` 対比 [`v2.25.0` 対決](./docs/benchmarks/rival_basalt_073_qwen4_20261213.md)、`2026-12-13`）で検証済みです。
+`compute-sanitizer --padding 65536`（`0 errors`）・`3,214` 本の Lean 4 定理（`0 sorry`・独自公理 `0`）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 == --engram-ssd`）および `RTX PRO 5000 72 GB` ＋ 実機 `RTX 5070 Ti 16 GB` 双方の同一実機直接対決レシート（`Basalt v0.7.3 fc721dec25` 対比 [`v2.25.0` 対決](./docs/benchmarks/rival_basalt_073_qwen4_20261213.md)、`2026-12-13`）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **MTP**＝ネイティブ 1 層複数トークン予測ヘッド · **Engram SSD**＝N-gram 埋め込みの `O_DIRECT` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
@@ -22,7 +22,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432 tok/s` (`MTP`) | — | `256K+`（`NVFP4` KV） |
 
 - **公平比較注記（`2026-12-13`・`Qwen4-35B-A3B NVFP4` vs `Basalt v0.7.3 fc721dec25`）**:
-  - **LeanSonic 優位項目（`RTX PRO 5000 72 GB`）**: **Cold Prefill（`100% 0-ULP`）**（`16K NVFP4` 既定 `0-ULP` **`27,565`** [`+3.6%`] / `auto` **`29,889`** [コールド `30,102`, **`+12.4%`**]、`64K NVFP4` 既定 `0-ULP` **`26,183`** [`+3.1%` 逆転] / `auto` **`28,124`** [コールド `28,344`, **`+10.8%`**]、`16K INT8` **`29,089`** [`+7.1%`]、`64K INT8` **`27,683`** [`+12.0%`]）、**`C=1` Solo（`#765`）**（`297.7 / 297.0 / 298.8` `INT8`・`297.6 / 297.0 / 298.1` `NVFP4`、**`+13.2%〜15.4%`**）、**`C=1` `DFlash2`（`#767`）** `struct`（**`1,067.8`** `NVFP4` `+6.4%` / **`1,038.4`** `INT8` `+4.0%` 逆転）＆ `prose NVFP4`（**`372.7`** `+2.8%` 逆転）、**`C=16/32` 並列 `DFlash2` vs `Basalt pc=0`**（`C=16` **`4,617`** `INT8` / **`4,644`** `NVFP4` [`+56.2%〜69.4%`]、`C=32` **`5,764`** `INT8` / **`5,834`** `NVFP4` [**`+61.2%〜73.2%`**]、`100% 0-ULP`）、**`0-ULP` 認証 Top-K（`#816`, LM Head `2.20×`, Solo `+12.7%`）**、**キャッシュ後短文フォールド（`#801`, TTFT `-78%`）**、長文 Recall（`#704`）、および **`3,211` 本の Lean 4 定理（`44` モジュール）**。
+  - **LeanSonic 優位項目（`RTX PRO 5000 72 GB`）**: **Cold Prefill（`100% 0-ULP`）**（`16K NVFP4` 既定 `0-ULP` **`27,565`** [`+3.6%`] / `auto` **`29,889`** [コールド `30,102`, **`+12.4%`**]、`64K NVFP4` 既定 `0-ULP` **`26,183`** [`+3.1%` 逆転] / `auto` **`28,124`** [コールド `28,344`, **`+10.8%`**]、`16K INT8` **`29,089`** [`+7.1%`]、`64K INT8` **`27,683`** [`+12.0%`]）、**`C=1` Solo（`#765`）**（`297.7 / 297.0 / 298.8` `INT8`・`297.6 / 297.0 / 298.1` `NVFP4`、**`+13.2%〜15.4%`**）、**`C=1` `DFlash2`（`#767`）** `struct`（**`1,067.8`** `NVFP4` `+6.4%` / **`1,038.4`** `INT8` `+4.0%` 逆転）＆ `prose NVFP4`（**`372.7`** `+2.8%` 逆転）、**`C=16/32` 並列 `DFlash2` vs `Basalt pc=0`**（`C=16` **`4,617`** `INT8` / **`4,644`** `NVFP4` [`+56.2%〜69.4%`]、`C=32` **`5,764`** `INT8` / **`5,834`** `NVFP4` [**`+61.2%〜73.2%`**]、`100% 0-ULP`）、**`0-ULP` 認証 Top-K（`#816`, LM Head `2.20×`, Solo `+12.7%`）**、**キャッシュ後短文フォールド（`#801`, TTFT `-78%`）**、長文 Recall（`#704`）、および **`3,214` 本の Lean 4 定理（`44` モジュール）**。
   - **`Basalt v0.7.3` 優位項目**: 短文 `C=1` `DFlash2` `conv`（`473.7–490.2` vs `357.8–417.4`）・`prose INT8`（`372.9` vs `358.8`）、`pc=6` キャッシュ有の並列 `DFlash2`（`C=16` `5,455–5,618`、`C=32` `6,308–6,511`）、および 16 GB `16K` Prefill（`20,149` eng / `17,088` wall）・16 GB `DFlash2`（`750` `struct`）。
 - **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**直接対決 vs `Basalt v0.7.3`（`PRO 5000`＋`5070 Ti 16 GB`）**](./docs/benchmarks/rival_basalt_073_qwen4_20261213.md)（[比較図](./docs/benchmarks/rival_basalt_073_qwen4_20261213.ja.svg)）· [**16 GB `#768` 全面高速化**](./docs/benchmarks/rtx5070ti_16gb_comprehensive_768_20261213.md) · [**`0-ULP` Top-K `#816`**](./docs/benchmarks/cert_head_topk_816_20261213.md) · [**短文フォールド `#801`**](./docs/benchmarks/cached_prefix_ragged_fold_801_20261213.md)。
 
@@ -49,7 +49,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ## なぜ `LeanSonic` なのか？
 
-1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`3,211` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
+1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`3,214` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
 2. **人間レビュー不要の自律改善ループ（Immutable Trust Core）**: 凍結信頼コア（`Gate 0`: `Axioms.lean`・`ci/`・`.github/`・`CODEOWNERS`）を物理分離し、AI エージェントによるテスト改ざん（Reward Hacking）やモデル間干渉（`ChangeImpactAndNonInterference.lean`）を機械的にブロックしたまま **`Issue → PR → 5 段階ゲート → マージ → Release`** を自律運用します。
 3. **サードパーティ依存ゼロの純 Rust 構成**: `leansonic-core`・`leansonic-tuner`・`leansonic-cli` はすべて Rust 標準ライブラリのみで実装されており、高速ビルドとゼロオーバーヘッド NVTX v3 計装（`--features nvtx`）を備えます。
 
@@ -143,7 +143,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 第1層: Lean 4 形式仕様・不変条件証明・定数コード生成 (`spec/`)               │
-│  • 44 モジュール計 3,211 定理（`0 sorry`・独自公理 `0`）                     │
+│  • 44 モジュール計 3,214 定理（`0 sorry`・独自公理 `0`）                     │
 │  • SM120 Carveout・BasinKV・StateTier・O_DIRECT 整列・`0-ULP` 非干渉証明     │
 │  • `lake exe leansonic-gen ..` により `generated_*.rs`・`.cuh`・設計書を生成 │
 └──────────────────────────────────────┬───────────────────────────────────────┘
@@ -177,7 +177,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
-| **`v2.25.0`** | `2026-12-13` | **`PRO 5000` Solo `298.8`（`+15.4%`）＆ `DFlash2` 逆転（`#765`/`#767`）＋ `C=32` `5,834`（`+73.2%`）＋ 実機 16 GB 全面高速化（`#768`：公式 `NVFP4` `2.80×` Prefill `12,262` ＆ Solo `192.5` Basalt 比 `+5.8%`、Zero-Spill FLIST `DFlash2` `450.0` / `C=4` `477.2`）＋ `0-ULP` Top-K（`#816`）＆ 短文フォールド（TTFT `-78%`, `#801`）**: `30` PRs（`#741`〜`#816`）・Certunda/BitVec/PTX バリア監査・`3,211` Lean 4 定理（`44` モジュール）・`memcheck 0 errors` | [JA](./docs/releases/v2.25.0_report.ja.md) / [EN](./docs/releases/v2.25.0_report.md) |
+| **`v2.25.0`** | `2026-12-13` | **`PRO 5000` Solo `298.8`（`+15.4%`）＆ `DFlash2` 逆転（`#765`/`#767`）＋ `C=32` `5,834`（`+73.2%`）＋ 実機 16 GB 全面高速化（`#768`：公式 `NVFP4` `2.80×` Prefill `12,262` ＆ Solo `192.5` Basalt 比 `+5.8%`、Zero-Spill FLIST `DFlash2` `450.0` / `C=4` `477.2`）＋ `0-ULP` Top-K（`#816`）＆ 短文フォールド（TTFT `-78%`, `#801`）**: `30` PRs（`#741`〜`#816`）・Certunda/BitVec/PTX バリア監査・`3,214` Lean 4 定理（`44` モジュール）・`memcheck 0 errors` | [JA](./docs/releases/v2.25.0_report.ja.md) / [EN](./docs/releases/v2.25.0_report.md) |
 | **`v2.24.0`** | `2026-12-11` | **`30K+` Cold Prefill ＆ 既定 `0-ULP` `Basalt v0.7.3` 逆転（`#731`, `#757`）＋ `C=32` `5,802 tok/s`（`#730`）＋ 16 GB `FLIST 3.0 bpw` `11,497 tok/s` `5.17×`（`#716`/`#719`）**: `PRO 5000` `16K NVFP4` 既定 `0-ULP` `27,813` / `auto` `29,899`（コールド `30,242`）、`64K` `28,148`、`C=32` `5,802`、`v0.8.0`/`v0.9.0` ゲート同期、`memcheck 0 errors` | [JA](./docs/releases/v2.24.0_report.ja.md) / [EN](./docs/releases/v2.24.0_report.md) |
 | **`v2.23.0`** | `2026-12-10` | **16 GB 公式 `NVFP4` `2.61×〜3.74×`（`#703`）＋長文 Recall `+39〜51%`（`#704`）＋ PTX Lean 4 安全性ゲート（`#698`）＋ `AuthorityKV`（`#697`）＋ Zero-Copy `PromptParkPool`（`#701`）**: 実機 `RTX 5070 Ti 16 GB` 公式 `NVFP4` Solo `155.5〜163.6 tok/s`・`DFlash2` `184.9`（`struct`）/`110.3〜131.1`（`conv`/`prose`・`0` OOM）、`PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s`（`0-ULP`）、`memcheck 0 errors` | [JA](./docs/releases/v2.23.0_report.ja.md) / [EN](./docs/releases/v2.23.0_report.md) |
 | **`v2.22.0`** | `2026-12-10` | **Sparse QSA Verify（`#693`）＋ GDN 持続状態融合（`#694`）＋ DFlash2 BasinKV（`#696`）**: `C=16 4K` Sparse QSA Verify `+8.39%`、`C=1 64K` `+3.09%`、`C=1 32K` ドラフター BasinKV `+4.2%`、`C=32` 並列 `DFlash2` `5,036 tok/s`（`0-ULP`）、`memcheck 0 errors` | [JA](./docs/releases/v2.22.0_report.ja.md) / [EN](./docs/releases/v2.22.0_report.md) |

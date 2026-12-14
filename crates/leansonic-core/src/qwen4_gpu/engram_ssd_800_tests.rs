@@ -1906,3 +1906,431 @@ fn bench_flipquant_ceilings_805() {
         (e0m3_tiles_after_4o6 as f64) / (total_tiles as f64) * 100.0,
     );
 }
+
+#[test]
+fn q4recp01_direct_d2h_bit_exact_and_fail_closed_843() {
+    use super::gdn_qsa::assemble_q4recp01_direct_with;
+    use crate::sticky_slot::qwen4_park_rec_exact_bytes;
+
+    let gdn_layers = 30usize;
+    let layer_bytes = 256usize;
+    let layer_data: Vec<Vec<u8>> = (0..gdn_layers)
+        .map(|i| {
+            (0..layer_bytes)
+                .map(|j| ((i * 37 + j * 13 + 7) & 0xff) as u8)
+                .collect()
+        })
+        .collect();
+    let conv_f32: Vec<f32> = (0..128).map(|i| (i as f32) * 0.25 - 16.0).collect();
+    let extra: Vec<u8> = b"Q4CKPT01_EXTRA_PAYLOAD_843".to_vec();
+
+    for ring in [Vec::new(), b"Q4DF2R01_RING_PAYLOAD_843".to_vec()] {
+        // Legacy reference serialization
+        let mut ssm_blob = Vec::with_capacity(gdn_layers * layer_bytes);
+        for ld in &layer_data {
+            ssm_blob.extend_from_slice(ld);
+        }
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"Q4RECP01");
+        expected.extend_from_slice(&(ssm_blob.len() as u64).to_le_bytes());
+        expected.extend_from_slice(&ssm_blob);
+        expected.extend_from_slice(&((conv_f32.len() * 4) as u64).to_le_bytes());
+        for &v in &conv_f32 {
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+        expected.extend_from_slice(&(extra.len() as u64).to_le_bytes());
+        expected.extend_from_slice(&extra);
+        if !ring.is_empty() {
+            expected.extend_from_slice(&(ring.len() as u64).to_le_bytes());
+            expected.extend_from_slice(&ring);
+        }
+        let exact =
+            qwen4_park_rec_exact_bytes(ssm_blob.len(), conv_f32.len(), extra.len(), ring.len())
+                .expect("exact size");
+        assert_eq!(expected.len(), exact);
+
+        for zero_init in [true, false] {
+            let (got, _bd) = assemble_q4recp01_direct_with(
+                gdn_layers,
+                layer_bytes,
+                &conv_f32,
+                &extra,
+                &ring,
+                zero_init,
+                |idx, dst, n| {
+                    assert_eq!(n, layer_bytes);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(layer_data[idx].as_ptr(), dst, n);
+                    }
+                    Ok(())
+                },
+            )
+            .expect("direct assemble must succeed");
+            assert_eq!(got, expected, "bit-exact mismatch (zero_init={zero_init})");
+            assert_eq!(
+                got.capacity(),
+                got.len(),
+                "must allocate exact capacity with zero growth (zero_init={zero_init})"
+            );
+        }
+
+        // Mid-transfer D2H failure at layer 0, mid, and last must fail closed.
+        for fail_idx in [0usize, 15, gdn_layers - 1] {
+            for zero_init in [true, false] {
+                let mut calls = 0usize;
+                let res = assemble_q4recp01_direct_with(
+                    gdn_layers,
+                    layer_bytes,
+                    &conv_f32,
+                    &extra,
+                    &ring,
+                    zero_init,
+                    |idx, dst, n| {
+                        calls += 1;
+                        if idx == fail_idx {
+                            return Err(format!("injected D2H failure at layer {idx}"));
+                        }
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(layer_data[idx].as_ptr(), dst, n);
+                        }
+                        Ok(())
+                    },
+                );
+                assert!(
+                    res.is_err(),
+                    "injected D2H error must fail closed (fail_idx={fail_idx}, zero_init={zero_init})"
+                );
+                assert_eq!(
+                    calls,
+                    fail_idx + 1,
+                    "must stop immediately on first D2H error"
+                );
+            }
+        }
+    }
+
+    // Overflow guard on gdn_layers * layer_bytes
+    assert!(assemble_q4recp01_direct_with(
+        usize::MAX,
+        2,
+        &conv_f32,
+        &extra,
+        &[],
+        false,
+        |_, _, _| Ok(())
+    )
+    .is_err());
+}
+
+#[test]
+#[ignore = "requires Blackwell GPU and Qwen4 weights via Q4_TEST_MODEL_DIR"]
+fn bench_park_direct_d2h_843() {
+    use super::gdn_qsa::Q4Recp01Fp32Strategy;
+    use crate::sha256::sha256_hex;
+    use crate::sticky_slot::GdnRestQuantMode;
+
+    #[cfg(unix)]
+    fn get_minflt() -> i64 {
+        #[repr(C)]
+        struct Timeval {
+            tv_sec: i64,
+            tv_usec: i64,
+        }
+        #[repr(C)]
+        struct Rusage {
+            ru_utime: Timeval,
+            ru_stime: Timeval,
+            ru_maxrss: i64,
+            ru_ixrss: i64,
+            ru_idrss: i64,
+            ru_isrss: i64,
+            ru_minflt: i64,
+            ru_majflt: i64,
+            ru_nswap: i64,
+            ru_inblock: i64,
+            ru_oublock: i64,
+            ru_msgsnd: i64,
+            ru_msgrcv: i64,
+            ru_nsignals: i64,
+            ru_nvcsw: i64,
+            ru_nivcsw: i64,
+        }
+        extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        let mut ru = std::mem::MaybeUninit::<Rusage>::zeroed();
+        unsafe {
+            assert_eq!(getrusage(0, ru.as_mut_ptr()), 0);
+            ru.assume_init().ru_minflt
+        }
+    }
+    #[cfg(not(unix))]
+    fn get_minflt() -> i64 {
+        0
+    }
+    fn f32_sha256(xs: &[f32]) -> String {
+        let bytes = unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), xs.len() * 4) };
+        sha256_hex(bytes)
+    }
+
+    let dir = std::env::var("Q4_TEST_MODEL_DIR")
+        .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+    let df2_dir = std::env::var("Q4_TEST_DF2_DIR").unwrap_or_default();
+    let prompt_len: usize = std::env::var("Q4_TEST_PROMPT_LEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(65_536);
+    let mode = match std::env::var("Q4_TEST_GDN_MODE").ok().as_deref() {
+        Some("int8") => GdnRestQuantMode::RestingInt8ValueAxis,
+        _ => GdnRestQuantMode::ExactFp32,
+    };
+    let max_ctx = (prompt_len + 256).max(4096).div_ceil(256) * 256;
+
+    let mut eng = Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), max_ctx).unwrap();
+    eng.init_slots(2)
+        .expect("init 2 slots for non-zero slot parity");
+    let df2_loaded = if !df2_dir.trim().is_empty() {
+        eng.load_dflash2(Some(std::path::Path::new(&df2_dir)))
+            .expect("load df2")
+    } else {
+        false
+    };
+
+    // 1. Correctness: slot 0 and non-zero slot 1 (ring empty/wrapped via pos > 2048 when df2 on)
+    let prompt0: Vec<u32> = (0..prompt_len)
+        .map(|i| 300 + ((i.wrapping_mul(131) + 7) % 12_000) as u32)
+        .collect();
+    let prompt1: Vec<u32> = (0..2560usize.min(prompt_len))
+        .map(|i| 15_000 + ((i.wrapping_mul(137) + 19) % 12_000) as u32)
+        .collect();
+
+    eng.reset_slot(0).unwrap();
+    let _ = eng.prefill_slot_chunk(0, &prompt0, true).unwrap();
+    eng.reset_slot(1).unwrap();
+    let _ = eng.prefill_slot_chunk(1, &prompt1, true).unwrap();
+
+    for slot in [0usize, 1usize] {
+        let (v0, _) = eng.ctx.mem_info().unwrap();
+        let (s_leg, _) = eng
+            .park_slot_snapshot_with_buf_strategy(
+                slot,
+                mode,
+                None,
+                Q4Recp01Fp32Strategy::LegacyTempCopy,
+            )
+            .expect("legacy park");
+        let (v1, _) = eng.ctx.mem_info().unwrap();
+        let (s_z, _) = eng
+            .park_slot_snapshot_with_buf_strategy(
+                slot,
+                mode,
+                None,
+                Q4Recp01Fp32Strategy::DirectZeroed,
+            )
+            .expect("zeroed park");
+        let (v2, _) = eng.ctx.mem_info().unwrap();
+        let (s_u, _) = eng
+            .park_slot_snapshot_with_buf_strategy(
+                slot,
+                mode,
+                None,
+                Q4Recp01Fp32Strategy::DirectUninit,
+            )
+            .expect("uninit park");
+        let (v3, _) = eng.ctx.mem_info().unwrap();
+        assert_eq!(v0, v1, "slot {slot} legacy park device alloc != 0");
+        assert_eq!(v1, v2, "slot {slot} zeroed park device alloc != 0");
+        assert_eq!(v2, v3, "slot {slot} uninit park device alloc != 0");
+
+        assert_eq!(
+            sha256_hex(&s_leg.kv_bytes),
+            sha256_hex(&s_z.kv_bytes),
+            "slot {slot} kv sha legacy vs zeroed"
+        );
+        assert_eq!(
+            sha256_hex(&s_leg.kv_bytes),
+            sha256_hex(&s_u.kv_bytes),
+            "slot {slot} kv sha legacy vs uninit"
+        );
+        assert_eq!(
+            sha256_hex(&s_leg.recurrent_bytes),
+            sha256_hex(&s_z.recurrent_bytes),
+            "slot {slot} rec sha legacy vs zeroed"
+        );
+        assert_eq!(
+            sha256_hex(&s_leg.recurrent_bytes),
+            sha256_hex(&s_u.recurrent_bytes),
+            "slot {slot} rec sha legacy vs uninit"
+        );
+        assert_eq!(s_z.recurrent_bytes.capacity(), s_z.recurrent_bytes.len());
+        assert_eq!(s_u.recurrent_bytes.capacity(), s_u.recurrent_bytes.len());
+
+        // Cross-restore 0-ULP full-vocab logits & next 8 greedy tokens
+        let mut ref_sha = String::new();
+        let mut ref_toks = Vec::new();
+        for (tag, snap) in [("legacy", &s_leg), ("zeroed", &s_z), ("uninit", &s_u)] {
+            eng.restore_slot_snapshot(slot, snap, mode)
+                .expect("restore");
+            let t0 = eng
+                .prefill_slot_chunk(slot, &[1234u32], true)
+                .expect("1-tok verify");
+            let sha = f32_sha256(&eng.read_logits().expect("read_logits"));
+            let mut toks = vec![t0];
+            let mut cur = t0;
+            for _ in 0..7 {
+                cur = eng.forward_batch_decode_slots(&[slot], &[cur]).unwrap()[0];
+                toks.push(cur);
+            }
+            if ref_sha.is_empty() {
+                ref_sha = sha;
+                ref_toks = toks;
+            } else {
+                assert_eq!(sha, ref_sha, "slot {slot} {tag} logits 0-ULP mismatch");
+                assert_eq!(toks, ref_toks, "slot {slot} {tag} greedy tokens mismatch");
+            }
+        }
+        // Re-restore slot back to clean prefill state
+        eng.restore_slot_snapshot(slot, &s_leg, mode)
+            .expect("re-restore");
+    }
+    println!(
+        "[843-PARITY kv={} df2={df2_loaded} mode={mode:?} pos0={prompt_len}] \
+         slot0+slot1 KV+RECP01 SHA-256 + 0-ULP logits + 8-tok greedy = 100% PASS | park_vram_delta=0 B",
+        eng.kv_mode_label()
+    );
+
+    // 2. N=5 Interleaved ABBA (50 captures per arm, #812 KV reuse ON for all arms)
+    let (seed_snap, _) = eng
+        .park_slot_snapshot_with_buf_strategy(0, mode, None, Q4Recp01Fp32Strategy::LegacyTempCopy)
+        .unwrap();
+    let kv_len = seed_snap.kv_bytes.len();
+    let rec_len = seed_snap.recurrent_bytes.len();
+    let mut spare = Some(seed_snap.kv_bytes);
+
+    #[derive(Clone, Copy)]
+    struct ArmStat {
+        tot_ms: f64,
+        alloc_ms: f64,
+        d2h_ms: f64,
+        pack_ms: f64,
+        minflt: i64,
+    }
+    let mut run_arm = |strat: Q4Recp01Fp32Strategy, n_caps: usize| -> ArmStat {
+        let mut tots = Vec::with_capacity(n_caps);
+        let mut allocs = Vec::with_capacity(n_caps);
+        let mut d2hs = Vec::with_capacity(n_caps);
+        let mut packs = Vec::with_capacity(n_caps);
+        let mut flts = Vec::with_capacity(n_caps);
+        for _ in 0..n_caps {
+            let f0 = get_minflt();
+            let t0 = std::time::Instant::now();
+            let (snap, bd) = eng
+                .park_slot_snapshot_with_buf_strategy(0, mode, spare.take(), strat)
+                .expect("park");
+            let tot = t0.elapsed().as_secs_f64() * 1000.0;
+            let df = get_minflt() - f0;
+            assert_eq!(snap.kv_bytes.len(), kv_len);
+            assert_eq!(snap.recurrent_bytes.len(), rec_len);
+            spare = Some(snap.kv_bytes);
+            drop(snap.recurrent_bytes);
+            tots.push(tot);
+            allocs.push(bd.alloc_ms);
+            d2hs.push(bd.d2h_ms);
+            packs.push(bd.host_pack_ms);
+            flts.push(df);
+        }
+        let med_f = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        flts.sort_unstable();
+        ArmStat {
+            tot_ms: med_f(&mut tots),
+            alloc_ms: med_f(&mut allocs),
+            d2h_ms: med_f(&mut d2hs),
+            pack_ms: med_f(&mut packs),
+            minflt: flts[flts.len() / 2],
+        }
+    };
+
+    // Warmup
+    let _ = run_arm(Q4Recp01Fp32Strategy::LegacyTempCopy, 2);
+    let _ = run_arm(Q4Recp01Fp32Strategy::DirectZeroed, 2);
+    let _ = run_arm(Q4Recp01Fp32Strategy::DirectUninit, 2);
+
+    let mut sa = Vec::new();
+    let mut sz = Vec::new();
+    let mut su = Vec::new();
+    let mut wins_z = 0usize;
+    let mut wins_u = 0usize;
+    for r in 0..5 {
+        let (a, z, u) = if r % 2 == 0 {
+            let a = run_arm(Q4Recp01Fp32Strategy::LegacyTempCopy, 10);
+            let z = run_arm(Q4Recp01Fp32Strategy::DirectZeroed, 10);
+            let u = run_arm(Q4Recp01Fp32Strategy::DirectUninit, 10);
+            (a, z, u)
+        } else {
+            let u = run_arm(Q4Recp01Fp32Strategy::DirectUninit, 10);
+            let z = run_arm(Q4Recp01Fp32Strategy::DirectZeroed, 10);
+            let a = run_arm(Q4Recp01Fp32Strategy::LegacyTempCopy, 10);
+            (a, z, u)
+        };
+        if z.tot_ms < a.tot_ms {
+            wins_z += 1;
+        }
+        if u.tot_ms < a.tot_ms {
+            wins_u += 1;
+        }
+        println!(
+            "[843-R{}] A(legacy)={:.2}ms (alloc={:.2} d2h={:.2} pack={:.2} flt={}) | \
+             Bz(zeroed)={:.2}ms ({:+.2}%, alloc={:.2} d2h={:.2} pack={:.2} flt={}) | \
+             Bu(uninit)={:.2}ms ({:+.2}%, alloc={:.2} d2h={:.2} pack={:.2} flt={})",
+            r + 1,
+            a.tot_ms,
+            a.alloc_ms,
+            a.d2h_ms,
+            a.pack_ms,
+            a.minflt,
+            z.tot_ms,
+            (z.tot_ms - a.tot_ms) / a.tot_ms * 100.0,
+            z.alloc_ms,
+            z.d2h_ms,
+            z.pack_ms,
+            z.minflt,
+            u.tot_ms,
+            (u.tot_ms - a.tot_ms) / a.tot_ms * 100.0,
+            u.alloc_ms,
+            u.d2h_ms,
+            u.pack_ms,
+            u.minflt,
+        );
+        sa.push(a);
+        sz.push(z);
+        su.push(u);
+    }
+    let med = |xs: &[ArmStat], f: fn(&ArmStat) -> f64| -> f64 {
+        let mut v: Vec<f64> = xs.iter().map(f).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let med_i = |xs: &[ArmStat]| -> i64 {
+        let mut v: Vec<i64> = xs.iter().map(|s| s.minflt).collect();
+        v.sort_unstable();
+        v[v.len() / 2]
+    };
+    let ma = med(&sa, |s| s.tot_ms);
+    let mz = med(&sz, |s| s.tot_ms);
+    let mu = med(&su, |s| s.tot_ms);
+    println!(
+        "[843-UNIT SUMMARY kv={} df2={df2_loaded} mode={mode:?} pos={prompt_len} kv={kv_len}B rec={rec_len}B]\n\
+         A (legacy) : {ma:.2}ms | alloc={:.2} d2h={:.2} pack={:.2} | minflt={}\n\
+         Bz (zeroed): {mz:.2}ms ({:+.2}%, wins={wins_z}/5) | alloc={:.2} d2h={:.2} pack={:.2} | minflt={}\n\
+         Bu (uninit): {mu:.2}ms ({:+.2}%, wins={wins_u}/5) | alloc={:.2} d2h={:.2} pack={:.2} | minflt={}",
+        eng.kv_mode_label(),
+        med(&sa, |s| s.alloc_ms), med(&sa, |s| s.d2h_ms), med(&sa, |s| s.pack_ms), med_i(&sa),
+        (mz - ma) / ma * 100.0,
+        med(&sz, |s| s.alloc_ms), med(&sz, |s| s.d2h_ms), med(&sz, |s| s.pack_ms), med_i(&sz),
+        (mu - ma) / ma * 100.0,
+        med(&su, |s| s.alloc_ms), med(&su, |s| s.d2h_ms), med(&su, |s| s.pack_ms), med_i(&su),
+    );
+}

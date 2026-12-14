@@ -40,6 +40,7 @@ pub(crate) use ragged_prefill::*;
 mod weaver_tree;
 pub use bevy_scheduler::BevyStats;
 pub use cert_rounding::{Q4CertRoundingStats, Q4_KV_FLAG_INT_BASE2_MAX};
+pub use gdn_qsa::{Q4Recp01CaptureBreakdown, Q4Recp01Fp32Strategy};
 pub use weaver_tree::WeaverTreePlan;
 #[cfg(test)]
 mod cert_head_topk_816_tests;

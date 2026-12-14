@@ -188,6 +188,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     in-flight queued-write / open-read disk-budget accounting (`jesdga95/basalt#2581`, MIT License
     — Issue `#830`): clean-room self-audit preserving `#812` zero-trim recycling and verified in
     `HadamardKvStickySlot.lean`; zero external code copied.
+  - Direct region-offset host checkpoint transfer (`jesdga95/basalt` `checkpoint_copy_out`, MIT
+    License; compared alongside `sgl-project/sglang#56591` and `vllm-project/vllm#70633`,
+    Apache-2.0 — Issue `#843`): clean-room direct synchronous `cuMemcpyDtoH_v2` streaming of all
+    30 `ExactFp32` GDN recurrent layers directly into reserved `Q4RECP01[16..16+60MiB]` spare
+    capacity (`append_uninit_exact_with`), eliminating the temporary `62,914,560 B` (`60 MiB`)
+    `ssm_blob` allocation and host-to-host copy with `100% 0-ULP` parity and Lean 4 disjoint
+    slice verification; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
