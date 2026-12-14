@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "issue": 805,
+  "date": "2026-12-13",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "cuda_toolkit": "13.0",
+  "arch": "sm_120a",
+  "model": "Qwen4-35B-A3B-NVFP4",
+  "scope": "40-layer dense trunk (in_proj_qkv[V], in_proj_z, out_proj, o_proj)",
+  "verdict": "REVERT_STANDALONE_HANDOFF_TO_660_FOUR_OVER_SIX",
+  "lean_proof_module": "spec/LeanSonic/Proofs/Fp4FormatEquiv.lean",
+  "sm120a_sass_audit": {
+    "nvfp4_e2m1_sass": "OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X",
+    "mxf4_e0m3_ptxas": "REJECTED (Unknown modifier '.e0m3')",
+    "int4_s4_sass": "2x IMMA.16832.S8.S8 (0.5x emulated)",
+    "e0m3_in_e2m3_sass": "QMMA.SF.16832.F32.E2M1.E2M3.E8 (0.5x throughput, UE8M0 32-elem scales)"
+  },
+  "real_weight_audit": {
+    "tiles_16x64_audited": 51200,
+    "blocks_16elem_audited": 3276800,
+    "standard_e2m1_ue4m3_16": {
+      "sqnr_db": 20.470,
+      "sse": 354.10
+    },
+    "four_over_six_660_ue4m3_16": {
+      "sqnr_db": 21.077,
+      "sse": 307.96,
+      "mse_delta_vs_e2m1_pct": -13.03,
+      "blocks_chose_4_scale_pct": 39.7
+    },
+    "flipquant_oracle_hypothetical_ue4m3_16": {
+      "sqnr_db": 20.648,
+      "sse": 339.92,
+      "mse_delta_vs_e2m1_pct": -4.00,
+      "e0m3_tiles_pct": 41.0
+    },
+    "flipquant_hw_real_sm120a_ue8m0_32": {
+      "sqnr_db": 20.518,
+      "sse": 350.22,
+      "mse_delta_vs_e2m1_pct": -1.10,
+      "e0m3_tiles_pct": 0.1
+    },
+    "combined_4o6_plus_flipquant_hypothetical": {
+      "sqnr_db": 21.101,
+      "sse": 306.25,
+      "mse_delta_vs_e2m1_pct": -13.51,
+      "mse_delta_vs_4o6_pct": -0.55,
+      "e0m3_tiles_pct": 6.9
+    }
+  }
+}

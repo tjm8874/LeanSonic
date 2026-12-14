@@ -967,3 +967,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   the Rust reference implementations in `crates/leansonic-core/src/bitexact.rs`, and the Gate 3/5
   differential & mutant suite in `crates/leansonic-core/tests/streaming_bpe_fp4_equiv_832.rs`
   were authored completely from scratch for LeanSonic; zero external code was copied.
+
+## FlipQuant `E2M1`/`E0M3` Tile-Selection Evaluation (`#805`)
+
+- **Clean-room reference:** *FlipQuant: Gradient-Guided Hardware-Native MixFP4* (`arXiv:2611.18769`)
+  and *Four Over Six* (`#660`) — evaluated from scratch across `51,200` real `16×64` dense trunk
+  tiles of `Qwen4-35B-A3B` and `sm_120a` SASS (`OMMA.SF.16864` vs `QMMA.SF.16832`) in
+  `bench_flipquant_ceilings_805` (`docs/benchmarks/flipquant_805_20261213.{md,json}`); zero
+  external code was copied.

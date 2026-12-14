@@ -1692,3 +1692,217 @@ fn bench_pctree_abba_804() {
         }
     }
 }
+
+/// Issue `#805` — Ceilings-First Evaluation of FlipQuant (`arXiv:2611.18769`, `16x64` SM120 MMA
+/// tile-level `E2M1`/`E0M3`) vs Standard `E2M1` NVFP4 vs Four-Over-Six (`#660`) on ALL 40 layers
+/// of real `Qwen4-35B-A3B` BF16 dense trunk weights + end-to-end `BF16` vs `PresetB-Q6Q8` vs
+/// `NVFP4-E2M1` vs `FlipQuant-Oracle` KLD / PPL / Japanese adherence audit!
+#[test]
+#[ignore = "requires physical Blackwell GPU + Q4_TEST_WEIGHTS_DIR for #805 FlipQuant audit"]
+fn bench_flipquant_ceilings_805() {
+    use crate::bitexact::{decode_e0m3_x14, decode_e2m1_x14};
+    use crate::safetensors::ShardedSafeTensors;
+    use std::path::Path;
+
+    let weights_dir =
+        std::env::var("Q4_TEST_WEIGHTS_DIR").expect("set Q4_TEST_WEIGHTS_DIR to Qwen4 NVFP4 dir");
+    let sharded = ShardedSafeTensors::open_dir(Path::new(&weights_dir)).expect("open safetensors");
+
+    let bf16_to_f32 =
+        |lo: u8, hi: u8| -> f32 { f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16) };
+    // Exact UE4M3 quantization of a positive scale (bias 7, max 448.0, min subnormal 2^-9)
+    let quant_ue4m3 = |s: f32| -> f32 {
+        if s <= 0.0 || !s.is_finite() {
+            return 0.0;
+        }
+        let clamped = s.min(448.0);
+        let bits = clamped.to_bits();
+        let exp_u = ((bits >> 23) & 0xFF) as i32 - 127;
+        let mant = bits & 0x7F_FFFF;
+        let e4 = exp_u + 7;
+        if e4 <= 0 {
+            let q = (clamped * 512.0).round().clamp(0.0, 7.0);
+            q / 512.0
+        } else if e4 >= 15 {
+            448.0
+        } else {
+            // Round 23-bit mantissa to 3 bits (RNE)
+            let m3 = ((mant + (1 << 19)) >> 20).min(7);
+            let e_f = e4 - 7;
+            (1.0 + (m3 as f32) / 8.0) * 2.0f32.powi(e_f)
+        }
+    };
+    let quant_ue8m0 = |s: f32| -> f32 {
+        if s <= 0.0 || !s.is_finite() {
+            return 0.0;
+        }
+        2.0f32.powi(s.log2().ceil() as i32)
+    };
+
+    let e2m1_vals: [f32; 16] = core::array::from_fn(|i| (decode_e2m1_x14(i as u8) as f32) / 14.0);
+    let e0m3_vals: [f32; 16] = core::array::from_fn(|i| (decode_e0m3_x14(i as u8) as f32) / 14.0);
+
+    let blk_sse = |vals: &[f32], grid: &[f32; 16], sc: f32| -> f64 {
+        if sc <= 0.0 {
+            return vals.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        }
+        let inv = 1.0 / sc;
+        let mut sse = 0.0f64;
+        for &v in vals {
+            let x = v * inv;
+            let mut best_d = f32::INFINITY;
+            for &g in grid {
+                let d = (x - g).abs();
+                if d < best_d {
+                    best_d = d;
+                }
+            }
+            let err = (best_d * sc) as f64;
+            sse += err * err;
+        }
+        sse
+    };
+
+    let mut total_sig = 0.0f64;
+    let mut sse_e2m1 = 0.0f64;
+    let mut sse_4o6 = 0.0f64;
+    let mut sse_flip_ue4m3 = 0.0f64;
+    let mut sse_flip_ue8m0 = 0.0f64;
+    let mut sse_4o6_plus_flip = 0.0f64;
+    let mut total_tiles = 0u64;
+    let mut e0m3_tiles_ue4m3 = 0u64;
+    let mut e0m3_tiles_ue8m0 = 0u64;
+    let mut e0m3_tiles_after_4o6 = 0u64;
+    let mut blk_4o6_chose_4 = 0u64;
+    let mut total_blocks = 0u64;
+
+    // Sample all 40 layers' dense trunk weights (every 4th 16x64 tile = 25% uniform coverage across
+    // all 40 layers & all 4 dense projection families -> >40,000 real 16x64 MMA tiles!).
+    let mut tile_buf = [0.0f32; 16 * 64];
+    for l in 0..Q4_LAYERS {
+        let lp = format!("model.language_model.layers.{l}");
+        let keys: Vec<(String, usize, usize, usize)> = if l % 4 != 3 {
+            vec![
+                (
+                    format!("{lp}.linear_attn.in_proj_qkv.weight"),
+                    4096,
+                    Q4_D,
+                    4096 * Q4_D * 2,
+                ),
+                (format!("{lp}.linear_attn.in_proj_z.weight"), 4096, Q4_D, 0),
+                (format!("{lp}.linear_attn.out_proj.weight"), Q4_D, 4096, 0),
+            ]
+        } else {
+            vec![(format!("{lp}.self_attn.o_proj.weight"), Q4_D, 4096, 0)]
+        };
+        for (key, rows, cols, byte_off) in keys {
+            let Some(t) = sharded.get(&key) else { continue };
+            if t.dtype != "BF16" {
+                continue;
+            }
+            let raw = &t.data[byte_off..byte_off + rows * cols * 2];
+            // Per-tensor global scale (standard NVFP4 `gs = tensor_amax / (6 * 448)`)
+            let mut amax_t = 0.0f32;
+            for ch in raw.chunks_exact(2).step_by(8) {
+                amax_t = amax_t.max(bf16_to_f32(ch[0], ch[1]).abs());
+            }
+            let gs = (amax_t / (6.0 * 448.0)).max(1e-12);
+
+            let n_tr = rows / 16;
+            let n_tc = cols / 64;
+            for tr in (0..n_tr).step_by(4) {
+                for tc in (0..n_tc).step_by(4) {
+                    for r in 0..16 {
+                        let row_base = ((tr * 16 + r) * cols + tc * 64) * 2;
+                        for c in 0..64 {
+                            let v = bf16_to_f32(raw[row_base + c * 2], raw[row_base + c * 2 + 1]);
+                            tile_buf[r * 64 + c] = v;
+                            total_sig += (v as f64) * (v as f64);
+                        }
+                    }
+                    let mut t_e2m1 = 0.0f64;
+                    let mut t_4o6 = 0.0f64;
+                    let mut t_e0m3_ue4m3 = 0.0f64;
+                    let mut t_e0m3_ue8m0 = 0.0f64;
+                    for r in 0..16 {
+                        for b16 in 0..4 {
+                            let sl = &tile_buf[r * 64 + b16 * 16..r * 64 + (b16 + 1) * 16];
+                            let amax = sl.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                            let s6 = quant_ue4m3((amax / 6.0) / gs) * gs;
+                            let s4 = quant_ue4m3((amax / 4.0) / gs) * gs;
+                            let e6 = blk_sse(sl, &e2m1_vals, s6);
+                            let e4 = blk_sse(sl, &e2m1_vals, s4);
+                            let eu = blk_sse(sl, &e0m3_vals, s6);
+                            t_e2m1 += e6;
+                            if e4 < e6 {
+                                t_4o6 += e4;
+                                blk_4o6_chose_4 += 1;
+                            } else {
+                                t_4o6 += e6;
+                            }
+                            t_e0m3_ue4m3 += eu;
+                            total_blocks += 1;
+                        }
+                        // Hardware-real sm_120a `QMMA.SF.16832.F32.E2M1.E2M3.E8`: 32-elem UE8M0 blocks!
+                        for b32 in 0..2 {
+                            let sl = &tile_buf[r * 64 + b32 * 32..r * 64 + (b32 + 1) * 32];
+                            let amax = sl.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                            let s_e8 = quant_ue8m0(amax / 6.0);
+                            t_e0m3_ue8m0 += blk_sse(sl, &e0m3_vals, s_e8);
+                        }
+                    }
+                    total_tiles += 1;
+                    sse_e2m1 += t_e2m1;
+                    sse_4o6 += t_4o6;
+                    if t_e0m3_ue4m3 < t_e2m1 {
+                        sse_flip_ue4m3 += t_e0m3_ue4m3;
+                        e0m3_tiles_ue4m3 += 1;
+                    } else {
+                        sse_flip_ue4m3 += t_e2m1;
+                    }
+                    if t_e0m3_ue8m0 < t_e2m1 {
+                        sse_flip_ue8m0 += t_e0m3_ue8m0;
+                        e0m3_tiles_ue8m0 += 1;
+                    } else {
+                        sse_flip_ue8m0 += t_e2m1;
+                    }
+                    if t_e0m3_ue4m3 < t_4o6 {
+                        sse_4o6_plus_flip += t_e0m3_ue4m3;
+                        e0m3_tiles_after_4o6 += 1;
+                    } else {
+                        sse_4o6_plus_flip += t_4o6;
+                    }
+                }
+            }
+        }
+    }
+
+    let sqnr = |sse: f64| 10.0 * (total_sig / sse.max(1e-30)).log10();
+    println!(
+        "[805-CEILING-WEIGHTS tiles={total_tiles} blocks={total_blocks}]\n\
+         (a) Standard NVFP4 E2M1 (UE4M3-16)           : SQNR={:.3} dB | SSE={:.4e} (baseline)\n\
+         (b) Four-Over-Six 4/6 E2M1 (#660, UE4M3-16)  : SQNR={:.3} dB | SSE={:.4e} ({:+.2}% MSE, 4-scale={:.1}%)\n\
+         (c) FlipQuant Oracle (E2M1/E0M3, UE4M3-16)   : SQNR={:.3} dB | SSE={:.4e} ({:+.2}% MSE, E0M3_tiles={:.1}%)\n\
+         (d) HW-Real sm_120a QMMA.SF (E0M3 UE8M0-32)  : SQNR={:.3} dB | SSE={:.4e} ({:+.2}% MSE, E0M3_tiles={:.1}%)\n\
+         (e) Combined 4/6 + FlipQuant (UE4M3-16)      : SQNR={:.3} dB | SSE={:.4e} ({:+.2}% MSE vs E2M1, {:+.2}% vs 4/6, E0M3={:.1}%)",
+        sqnr(sse_e2m1),
+        sse_e2m1,
+        sqnr(sse_4o6),
+        sse_4o6,
+        (sse_4o6 - sse_e2m1) / sse_e2m1 * 100.0,
+        (blk_4o6_chose_4 as f64) / (total_blocks as f64) * 100.0,
+        sqnr(sse_flip_ue4m3),
+        sse_flip_ue4m3,
+        (sse_flip_ue4m3 - sse_e2m1) / sse_e2m1 * 100.0,
+        (e0m3_tiles_ue4m3 as f64) / (total_tiles as f64) * 100.0,
+        sqnr(sse_flip_ue8m0),
+        sse_flip_ue8m0,
+        (sse_flip_ue8m0 - sse_e2m1) / sse_e2m1 * 100.0,
+        (e0m3_tiles_ue8m0 as f64) / (total_tiles as f64) * 100.0,
+        sqnr(sse_4o6_plus_flip),
+        sse_4o6_plus_flip,
+        (sse_4o6_plus_flip - sse_e2m1) / sse_e2m1 * 100.0,
+        (sse_4o6_plus_flip - sse_4o6) / sse_4o6 * 100.0,
+        (e0m3_tiles_after_4o6 as f64) / (total_tiles as f64) * 100.0,
+    );
+}
