@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "date_utc": "2026-12-14",
+  "issues": [897, 898],
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B NVFP4 PresetB-Q6Q8",
+  "drafter": "DFlash 2 (5-layer block-diffusion, k=7)",
+  "issue_897": {
+    "test": "q4_per_slot_mask_non_interference_and_cert_head_0ulp_897",
+    "mixed_decode_c2_0ulp": true,
+    "mixed_allow_bitset_cert_head_vs_dense_0ulp": true,
+    "mixed_verify_batch_slots_dflash2_0ulp": true,
+    "unmasked_extra_vram_bytes": 0,
+    "unmasked_c4_median_tok_s": 657.29,
+    "memcheck_padding_65536_errors": 0
+  },
+  "issue_898": {
+    "test": "engram_ssd_solo_anchor_prefetch_abba_0ulp_898",
+    "gen_tokens": 192,
+    "odirect": true,
+    "cache_mib": 256,
+    "ram_mmap_median_tok_s": 382.63,
+    "ram_mmap_win_p50_ms": 4.706,
+    "parity_hash_hex": "0x6ced067e8ca03212",
+    "parity_0ulp_exact_vs_ram": true,
+    "abba_n": 5,
+    "abba_wins_b_over_a": 5,
+    "arm_a_serial_no_prefetch_median_tok_s": 208.44,
+    "arm_a_gather_sum_median_ms": 342.57,
+    "arm_b_parallel_anchor_prefetch_median_tok_s": 323.22,
+    "arm_b_gather_sum_median_ms": 19.64,
+    "speedup_pct": 55.07,
+    "gather_speedup_x": 17.44,
+    "pairs": [
+      {"pair": 0, "a_tok_s": 206.09, "b_tok_s": 322.22, "a_gather_ms": 347.33, "b_gather_ms": 20.23, "delta_pct": 56.34},
+      {"pair": 1, "a_tok_s": 208.30, "b_tok_s": 322.73, "a_gather_ms": 343.17, "b_gather_ms": 19.79, "delta_pct": 54.94},
+      {"pair": 2, "a_tok_s": 208.44, "b_tok_s": 323.22, "a_gather_ms": 342.57, "b_gather_ms": 19.64, "delta_pct": 55.07},
+      {"pair": 3, "a_tok_s": 209.49, "b_tok_s": 323.40, "a_gather_ms": 339.17, "b_gather_ms": 19.45, "delta_pct": 54.38},
+      {"pair": 4, "a_tok_s": 210.56, "b_tok_s": 324.23, "a_gather_ms": 335.51, "b_gather_ms": 19.04, "delta_pct": 53.99}
+    ],
+    "memcheck_padding_65536_errors": 0
+  }
+}

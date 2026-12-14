@@ -305,6 +305,7 @@ impl Qwen4GpuEngine {
             let _ = self.ensure_canonical_ssm_parity();
         }
         self.active_slot = if self.active_slot == 0 { slot } else { 0 };
+        self.swap_slot_mask_state(slot);
         let s = &mut self.extra_slots[slot - 1];
         core::mem::swap(&mut self.pos, &mut s.pos);
         core::mem::swap(&mut self.ple_prev1, &mut s.ple_prev1);
@@ -2159,32 +2160,9 @@ impl Qwen4GpuEngine {
 
         // 3. Final HC + Certified `NVFP4` Proxy / Weight-sharing LM Head + Batched Argmax + DFlash2 per-slot tap commit!
         run_hc_c4(&self.final_hc, true)?;
-        let mut used_cert_c = false;
-        if c > 1 && !self.allow_bitset_active && !self.certified_rounding {
-            if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
-                let forbid_id = if self.forbid_thinking {
-                    crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
-                } else {
-                    -1
-                };
-                for off in (0..c).step_by(16) {
-                    let m_chunk = (c - off).min(16);
-                    ch.enqueue_greedy(
-                        &self.ctx,
-                        self.ctx.compute_stream,
-                        w_buf.ptr,
-                        pf_x + (off * Q4_D * 4) as u64,
-                        m_chunk,
-                        argmax_c4 + (off * 4) as u64,
-                        forbid_id,
-                    )?;
-                }
-                used_cert_c = true;
-            }
-        }
+        let used_cert_c = self.enqueue_batch_slots_lm_head(slots, 1, pf_x, argmax_c4, 16, false)?;
         if !used_cert_c {
             self.lm_head_launch(pf_x, logits_c4, c_i32)?;
-            self.mask_think_open_if_forbidden(logits_c4, c)?;
             let mut lg = logits_c4;
             let mut out = argmax_c4;
             let mut a: [*mut c_void; 2] = [

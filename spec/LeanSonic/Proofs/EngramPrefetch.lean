@@ -397,4 +397,60 @@ theorem engram_iouring_submit_failure_drain_termination_849
     intro hReapEq
     exact ⟨by omega, by omega⟩
 
+-- ============================================================================
+-- Issue #898: Solo DFlash2 Async PLE Anchor Prefetch Ticket State Machine
+-- ============================================================================
+
+/-- State of the 16-row PLE anchor async prefetch ticket during Solo `DFlash2` drafting (`#898`). -/
+inductive AnchorPrefetchState898 where
+  | idle
+  | inFlight (epoch : Nat)
+  | drained (epoch : Nat)
+  deriving DecidableEq, Repr
+
+/-- Ticket transition model (`#898`):
+    - `submit` moves `idle → inFlight (epoch + 1)` (always requires draining any previous ticket first).
+    - `drainAndConsume` ALWAYS drains `inFlight → drained → idle`, returning `reused = (keyMatch && ioOk)`.
+    - Every anchor head `h < 16` writes into disjoint `[h * 128, (h + 1) * 128)`, strictly disjoint
+      from the tail rows `t ≥ 1` (`[(t * 16 + h2) * 128, ...]`). -/
+def anchorPrefetchReuseAllowed898 (inFlight keyMatch ioOk : Bool) : Bool :=
+  inFlight && keyMatch && ioOk
+
+/-- **Solo DFlash2 Anchor Prefetch State-Machine & Disjoint-Offset Theorem (`#898` Gate 1)**:
+    1. A prefetched 16-row anchor is reused (`reused = true`) ONLY when a ticket was in flight,
+       all 16 anchor `(shard, row)` keys match `reqs[0..16]`, AND all async NVMe reads succeeded;
+       any key mismatch (e.g. Suffix bypass / context reset) or I/O error fails closed (`reused = false`).
+    2. For every anchor head `h1 < 16` and every subsequent draft token row `1 ≤ t` with head `h2 < 16`:
+       - Anchor slice `[h1 * 128, (h1 + 1) * 128)` lies strictly within `[0, 2048)` (`t = 0`).
+       - Tail slice `[(t * 16 + h2) * 128, (t * 16 + h2 + 1) * 128)` starts at `≥ 2048`, strictly
+         disjoint from all 16 anchor slices (`0` write overlap when reusing anchor + parallel tail!). -/
+theorem engram_anchor_prefetch_state_and_disjoint_offsets_898
+    (inFlight keyMatch ioOk : Bool)
+    (h1 h2 t b : Nat)
+    (hh1 : h1 < 16)
+    (hh2 : h2 < 16)
+    (ht1 : 1 ≤ t)
+    (htb : t < b) :
+    (keyMatch = false → anchorPrefetchReuseAllowed898 inFlight keyMatch ioOk = false) ∧
+    (ioOk = false → anchorPrefetchReuseAllowed898 inFlight keyMatch ioOk = false) ∧
+    (inFlight = false → anchorPrefetchReuseAllowed898 inFlight keyMatch ioOk = false) ∧
+    (h1 + 1) * 128 ≤ 16 * 128 ∧
+    16 * 128 ≤ (t * 16 + h2) * 128 ∧
+    (t * 16 + h2 + 1) * 128 ≤ b * (16 * 128) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h; simp [anchorPrefetchReuseAllowed898, h]
+  · intro h; simp [anchorPrefetchReuseAllowed898, h]
+  · intro h; simp [anchorPrefetchReuseAllowed898, h]
+  · omega
+  · have h16 : 16 ≤ t * 16 := by
+      have := Nat.mul_le_mul_right 16 ht1
+      simpa using this
+    omega
+  · have hBound : t * 16 + h2 + 1 ≤ b * 16 := by
+      have hStep : (t + 1) * 16 ≤ b * 16 := Nat.mul_le_mul_right 16 (by omega)
+      have hExp : (t + 1) * 16 = t * 16 + 16 := by rw [Nat.add_mul, Nat.one_mul]
+      omega
+    have hScaled := Nat.mul_le_mul_right 128 hBound
+    simpa [Nat.mul_assoc] using hScaled
+
 end LeanSonic.Proofs

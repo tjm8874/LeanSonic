@@ -672,6 +672,49 @@ impl SsdWorkerPool {
         }
         Ok(bytes)
     }
+
+    /// Launches a non-blocking worker-pool batch (`#898`). Caller MUST keep `jobs`, `order`, and
+    /// `out` pinned at stable addresses until [`Self::finish_async`] returns.
+    unsafe fn start_async(&self, jobs: &[(usize, usize)], order: &[usize], out: &mut [u8]) {
+        let n_jobs = jobs.len();
+        debug_assert!(n_jobs > 0);
+        debug_assert_eq!(order.len(), n_jobs);
+        debug_assert_eq!(out.len(), n_jobs * self.shared.io.row_bytes);
+
+        let active = self.n_workers.min(n_jobs);
+        self.shared.next_idx.store(0, Ordering::Relaxed);
+        self.shared.abort.store(false, Ordering::Relaxed);
+
+        let mut st = self.shared.mu.lock().unwrap();
+        st.generation = st.generation.wrapping_add(1);
+        st.jobs_ptr = jobs.as_ptr() as usize;
+        st.order_ptr = order.as_ptr() as usize;
+        st.out_ptr = out.as_mut_ptr() as usize;
+        st.n_jobs = n_jobs;
+        st.active_workers = active;
+        st.done_workers = 0;
+        st.first_err = None;
+        st.io_bytes_total = 0;
+        self.shared.cv_start.notify_all();
+    }
+
+    /// Fail-closed drain barrier matching [`Self::start_async`] (`#898`).
+    fn finish_async(&self) -> Result<u64, String> {
+        let mut st = self.shared.mu.lock().unwrap();
+        while st.done_workers < st.active_workers {
+            st = self.shared.cv_done.wait(st).unwrap();
+        }
+        st.jobs_ptr = 0;
+        st.order_ptr = 0;
+        st.out_ptr = 0;
+        st.n_jobs = 0;
+        st.active_workers = 0;
+        let bytes = st.io_bytes_total;
+        if let Some(err) = st.first_err.take() {
+            return Err(err);
+        }
+        Ok(bytes)
+    }
 }
 
 impl Drop for SsdWorkerPool {
@@ -1534,11 +1577,29 @@ impl VerifyGatherScratch {
     }
 }
 
+/// Heap-pinned async state for overlapping Solo `DFlash2` GPU drafting with the 16-row
+/// anchor (`t = 0`) NVMe `O_DIRECT` PLE gather (`#898`).
+struct AnchorPrefetchBuf {
+    _epoch: u64,
+    reqs: [(usize, usize); 16],
+    unique_misses: Vec<(usize, usize)>,
+    io_order: Vec<usize>,
+    miss_raw: Vec<u8>,
+    hit_raw: [[u8; 256]; 16],
+    hit_mask: u16,
+    miss_slot: [u8; 16],
+    in_flight: bool,
+}
+
 pub struct EngramSsdStore {
     io: Arc<SsdIoContext>,
     stripes: Vec<Mutex<CacheStripe>>,
     cache_budget_bytes: usize,
     pool: Mutex<Option<SsdWorkerPool>>,
+    anchor_pool: Mutex<Option<SsdWorkerPool>>,
+    anchor_prefetch: Mutex<Option<Box<AnchorPrefetchBuf>>>,
+    anchor_prefetch_enabled: AtomicBool,
+    anchor_epoch: AtomicU64,
     #[cfg(target_os = "linux")]
     uring: Mutex<Option<linux_iouring::SsdIoUringEngine>>,
     #[cfg(target_os = "linux")]
@@ -1629,6 +1690,10 @@ impl EngramSsdStore {
             stripes,
             cache_budget_bytes,
             pool: Mutex::new(None),
+            anchor_pool: Mutex::new(None),
+            anchor_prefetch: Mutex::new(None),
+            anchor_prefetch_enabled: AtomicBool::new(true),
+            anchor_epoch: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             uring: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -1677,6 +1742,10 @@ impl EngramSsdStore {
 
     /// Configures verify gather mode, concurrency (`1..=16` sync `pread` workers or `1..=64`
     /// `io_uring` queue depth), and parallel threshold (for `#800` / `#834` A/B/C evaluation).
+    pub fn verify_gather_config(&self) -> (SsdVerifyGatherMode, usize, usize) {
+        *self.verify_mode.lock().unwrap()
+    }
+
     pub fn set_verify_gather_config(
         &self,
         mode: SsdVerifyGatherMode,
@@ -2147,6 +2216,206 @@ impl EngramSsdStore {
         }))
     }
 
+    /// Enables or disables `#898` async PLE anchor prefetch (default `true`; toggleable for ABBA).
+    pub fn set_anchor_prefetch_enabled(&self, enabled: bool) {
+        self.anchor_prefetch_enabled
+            .store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.cancel_anchor_prefetch();
+        }
+    }
+
+    /// Launches a non-blocking 16-row PLE anchor (`t = 0`) prefetch on `anchor_pool` so NVMe
+    /// `O_DIRECT` reads overlap with Solo `DFlash2` GPU drafting (`#898`).
+    /// Always drains any stale previous ticket before submitting a new epoch (fail-closed).
+    pub fn begin_anchor_prefetch(&self, reqs: &[(usize, usize); 16]) -> Result<u64, String> {
+        self.cancel_anchor_prefetch();
+        if !self.anchor_prefetch_enabled.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let rb = self.io.row_bytes;
+        let epoch = self.anchor_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut buf = Box::new(AnchorPrefetchBuf {
+            _epoch: epoch,
+            reqs: *reqs,
+            unique_misses: Vec::with_capacity(16),
+            io_order: Vec::with_capacity(16),
+            miss_raw: Vec::new(),
+            hit_raw: [[0u8; 256]; 16],
+            hit_mask: 0,
+            miss_slot: [0u8; 16],
+            in_flight: false,
+        });
+
+        let mut seen_miss: [(u64, u8); 16] = [(0, 0); 16];
+        let mut n_seen = 0usize;
+        for (h, &(shard_idx, row_idx)) in reqs.iter().enumerate() {
+            if shard_idx >= self.io.shards.len() {
+                return Err(format!(
+                    "Engram SSD anchor shard_idx {shard_idx} out of bounds"
+                ));
+            }
+            let key = Self::cache_key(shard_idx, row_idx);
+            if let Some(&(_, mi)) = seen_miss[..n_seen].iter().find(|&&(k, _)| k == key) {
+                buf.miss_slot[h] = mi;
+                continue;
+            }
+            let sidx = Self::stripe_idx(key);
+            if self.stripes[sidx]
+                .lock()
+                .unwrap()
+                .get_into(key, &mut buf.hit_raw[h][..rb])
+            {
+                buf.hit_mask |= 1u16 << h;
+            } else {
+                let mi = buf.unique_misses.len() as u8;
+                buf.unique_misses.push((shard_idx, row_idx));
+                buf.miss_slot[h] = mi;
+                seen_miss[n_seen] = (key, mi);
+                n_seen += 1;
+            }
+        }
+
+        let n_misses = buf.unique_misses.len();
+        if n_misses > 0 {
+            buf.miss_raw.resize(n_misses * rb, 0);
+            buf.io_order.extend(0..n_misses);
+            let io_ref = &self.io;
+            let um_ref = &buf.unique_misses;
+            buf.io_order.sort_unstable_by_key(|&mi| {
+                let (s, r) = um_ref[mi];
+                let fidx = io_ref.shard_to_file[s];
+                let off = io_ref.shards[s].tensor_file_offset + (r as u64) * (rb as u64);
+                (fidx, off)
+            });
+            let mut ap = self.anchor_pool.lock().unwrap();
+            if ap.is_none() {
+                *ap = Some(SsdWorkerPool::new(Arc::clone(&self.io), 4)?);
+            }
+            let pool = ap.as_ref().unwrap();
+            // SAFETY: `buf` is heap-boxed and moved into `self.anchor_prefetch`, remaining pinned
+            // at its heap address until `finish_async()` drains all workers in
+            // `take_and_finish_anchor_prefetch` / `cancel_anchor_prefetch` / `Drop`.
+            unsafe {
+                pool.start_async(&buf.unique_misses, &buf.io_order, &mut buf.miss_raw);
+            }
+            buf.in_flight = true;
+        }
+        *self.anchor_prefetch.lock().unwrap() = Some(buf);
+        Ok(epoch)
+    }
+
+    /// Drains any pending async anchor prefetch ticket cleanly (called on cancel, reset, or Drop).
+    pub fn cancel_anchor_prefetch(&self) {
+        let mut slot = self.anchor_prefetch.lock().unwrap();
+        if let Some(mut buf) = slot.take() {
+            if buf.in_flight {
+                let ap = self.anchor_pool.lock().unwrap();
+                if let Some(pool) = ap.as_ref() {
+                    let _ = pool.finish_async();
+                }
+                buf.in_flight = false;
+            }
+        }
+    }
+
+    /// Consumes any pending anchor prefetch ticket (always draining workers first) and gathers
+    /// all `reqs` into `ple_host` (`#898`), reusing the prefetched 16-row `t = 0` anchor whenever
+    /// `reqs[..16]` matches bit-for-bit and running parallel `gather_verify_window_f32` on the tail.
+    pub fn gather_verify_window_with_anchor_f32(
+        &self,
+        reqs: &[(usize, usize)],
+        fp8_lut: &[f32; 256],
+        ple_host: &mut [f32],
+    ) -> Result<VerifyGatherWindowStats, String> {
+        let rb = self.io.row_bytes;
+        let finished: Option<(Box<AnchorPrefetchBuf>, Result<u64, String>)> = {
+            let mut slot = self.anchor_prefetch.lock().unwrap();
+            slot.take().map(|mut buf| {
+                let res = if buf.in_flight {
+                    let ap = self.anchor_pool.lock().unwrap();
+                    let r = match ap.as_ref() {
+                        Some(pool) => pool.finish_async(),
+                        None => Err("anchor_pool missing during finish_async".to_string()),
+                    };
+                    buf.in_flight = false;
+                    r
+                } else {
+                    Ok(0)
+                };
+                (buf, res)
+            })
+        };
+
+        if let Some((buf, Ok(anchor_io_bytes))) = finished {
+            // Commit prefetched anchor misses to CLOCK stripes regardless of match so work is preserved.
+            let n_misses = buf.unique_misses.len();
+            for (mi, &(shard_idx, row_idx)) in buf.unique_misses.iter().enumerate() {
+                let key = Self::cache_key(shard_idx, row_idx);
+                let sidx = Self::stripe_idx(key);
+                let raw_slice = &buf.miss_raw[mi * rb..(mi + 1) * rb];
+                self.stripes[sidx].lock().unwrap().insert(key, raw_slice);
+            }
+            let anchor_hits = 16usize.saturating_sub(n_misses);
+            self.hits.fetch_add(anchor_hits as u64, Ordering::Relaxed);
+            self.misses.fetch_add(n_misses as u64, Ordering::Relaxed);
+
+            if reqs.len() >= 16 && reqs[..16] == buf.reqs[..] && ple_host.len() >= reqs.len() * 128
+            {
+                let t0 = std::time::Instant::now();
+                for h in 0..16usize {
+                    let shard_idx = buf.reqs[h].0;
+                    let raw_slice = if (buf.hit_mask & (1u16 << h)) != 0 {
+                        &buf.hit_raw[h][..rb]
+                    } else {
+                        let mi = buf.miss_slot[h] as usize;
+                        &buf.miss_raw[mi * rb..(mi + 1) * rb]
+                    };
+                    self.decode_raw_to_f32(
+                        shard_idx,
+                        raw_slice,
+                        fp8_lut,
+                        &mut ple_host[h * 128..(h + 1) * 128],
+                    );
+                }
+                let anchor_ns = t0.elapsed().as_nanos() as u64;
+                if reqs.len() == 16 {
+                    return Ok(self.record_verify_stats(VerifyGatherWindowStats {
+                        logical_refs: 16,
+                        hits: anchor_hits,
+                        unique_misses: n_misses,
+                        io_ops: n_misses,
+                        io_bytes: anchor_io_bytes,
+                        gather_ns: anchor_ns,
+                        peak_in_flight: 4.min(n_misses),
+                        used_iouring: false,
+                    }));
+                }
+                let mut tail = self.gather_verify_window_f32(
+                    &reqs[16..],
+                    fp8_lut,
+                    &mut ple_host[16 * 128..reqs.len() * 128],
+                )?;
+                tail.logical_refs += 16;
+                tail.hits += anchor_hits;
+                tail.unique_misses += n_misses;
+                tail.io_ops += n_misses;
+                tail.io_bytes += anchor_io_bytes;
+                tail.gather_ns += anchor_ns;
+                return Ok(tail);
+            }
+        }
+        self.gather_verify_window_f32(reqs, fp8_lut, ple_host)
+    }
+}
+
+impl Drop for EngramSsdStore {
+    fn drop(&mut self) {
+        self.cancel_anchor_prefetch();
+    }
+}
+
+impl EngramSsdStore {
     /// Deduplicates, sorts by `(file_id, file_offset)`, and pre-warms a batch of `(shard_idx, row_idx)`
     /// requests in parallel using `O_DIRECT` `pread` so NVMe queue depth is saturated during Prefill!
     pub fn prewarm_batch_parallel(
@@ -2917,5 +3186,99 @@ mod tests {
                 total_io_bytes as f64 / 1048576.0,
             );
         }
+    }
+
+    #[test]
+    fn anchor_prefetch_async_overlap_0ulp_mismatch_and_cancel_898() {
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_engram_anchor_898_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard_path = dir.join("shard0.bin");
+        let row_bytes = 256usize; // 128 BF16 elements
+        let n_rows = 256usize;
+        let mut blob = vec![0u8; 4096 + n_rows * row_bytes];
+        for r in 0..n_rows {
+            for c in 0..128 {
+                let v = ((r * 131 + c * 17) as f32) * 0.00390625 - 2.0;
+                let bf16 = (v.to_bits() >> 16) as u16;
+                let off = 4096 + r * row_bytes + c * 2;
+                blob[off..off + 2].copy_from_slice(&bf16.to_le_bytes());
+            }
+        }
+        std::fs::write(&shard_path, &blob).unwrap();
+
+        let specs: Vec<EngramShardSpec> = (0..16)
+            .map(|_| EngramShardSpec {
+                path: shard_path.clone(),
+                tensor_file_offset: 4096,
+                tensor_byte_len: (n_rows * row_bytes) as u64,
+                row_bytes,
+                is_fp8: false,
+            })
+            .collect();
+        let store = EngramSsdStore::open(specs, 1).expect("open store");
+        let lut = [0.0f32; 256];
+
+        // 1. Matching anchor prefetch + 8-row verify window (128 refs) == serial reference 0-ULP!
+        let mut reqs = Vec::with_capacity(128);
+        for t in 0..8usize {
+            for h in 0..16usize {
+                reqs.push((h, (t * 19 + h * 7) % n_rows));
+            }
+        }
+        let mut ref_out = vec![0.0f32; 128 * 128];
+        let mut raw = [0u8; 256];
+        for (i, &(s, r)) in reqs.iter().enumerate() {
+            store.read_row_bytes(s, r, &mut raw).unwrap();
+            store.decode_raw_to_f32(s, &raw, &lut, &mut ref_out[i * 128..(i + 1) * 128]);
+        }
+
+        store.clear_cache();
+        let anchor: [(usize, usize); 16] = core::array::from_fn(|h| reqs[h]);
+        let ep1 = store.begin_anchor_prefetch(&anchor).unwrap();
+        assert_eq!(ep1, 1);
+        let mut got_out = vec![0.0f32; 128 * 128];
+        let st = store
+            .gather_verify_window_with_anchor_f32(&reqs, &lut, &mut got_out)
+            .unwrap();
+        assert_eq!(st.logical_refs, 128);
+        assert_eq!(
+            got_out, ref_out,
+            "#898 prefetched anchor + tail must be 0-ULP exact!"
+        );
+
+        // 2. Red->Green boundary: anchor prefetched for A, then window switches to different t=0
+        //    (e.g. Suffix bypass or context reset) -> MUST drain stale ticket & return exact B!
+        store.clear_cache();
+        let ep2 = store.begin_anchor_prefetch(&anchor).unwrap();
+        assert_eq!(ep2, 2);
+        let mut reqs_b = reqs.clone();
+        reqs_b[0] = (0, 200);
+        reqs_b[15] = (15, 201);
+        let mut ref_b = vec![0.0f32; 128 * 128];
+        for (i, &(s, r)) in reqs_b.iter().enumerate() {
+            store.read_row_bytes(s, r, &mut raw).unwrap();
+            store.decode_raw_to_f32(s, &raw, &lut, &mut ref_b[i * 128..(i + 1) * 128]);
+        }
+        store.clear_cache();
+        let _ = store.begin_anchor_prefetch(&anchor).unwrap();
+        let mut got_b = vec![0.0f32; 128 * 128];
+        let _ = store
+            .gather_verify_window_with_anchor_f32(&reqs_b, &lut, &mut got_b)
+            .unwrap();
+        assert_eq!(
+            got_b, ref_b,
+            "#898 mismatched anchor must fail closed to exact 0-ULP!"
+        );
+
+        // 3. Cancel / Drop drain while in-flight must never hang or leak.
+        store.clear_cache();
+        let _ = store.begin_anchor_prefetch(&anchor).unwrap();
+        store.cancel_anchor_prefetch();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

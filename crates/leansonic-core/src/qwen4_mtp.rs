@@ -3557,6 +3557,12 @@ impl Qwen4GpuEngine {
         let d_metas_base = self.verify_snap.as_ref().unwrap().d_metas_packed.ptr;
         let h_mt_slice =
             unsafe { core::slice::from_raw_parts_mut(h_mt_ptr, 128 + Q4_VERIFY_MAX_B + 4) };
+        let has_ssd = self.layers[1]
+            .ple
+            .as_ref()
+            .and_then(|p| p.ssd_store.as_ref())
+            .is_some();
+        let mut ssd_reqs = [(0usize, 0usize); Q4_VERIFY_MAX_B * 16];
         for t in 0..b {
             if is_tree && t == eff_split_m {
                 let (fp1, fp2) = ple_hist_states[eff_parent];
@@ -3579,22 +3585,50 @@ impl Qwen4GpuEngine {
             h_mt_slice[t * 2 + 1] = rope_pos as i32;
             h_mt_slice[128 + t] = toks[t] as i32;
 
-            let dst = &mut ple_host[t * Q4_D..(t + 1) * Q4_D];
-            for h in 0..16usize {
-                let mixed = if h < 8 {
-                    s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
-                } else {
-                    s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2])
-                };
-                let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
-                let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
-                let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
-                let _ = fp8_lut;
-                self.layers[1].ple.as_ref().unwrap().read_row_f32(
-                    &self.sharded,
-                    shard_idx,
-                    row_idx,
-                    &mut dst[h * 128..(h + 1) * 128],
+            if has_ssd {
+                for h in 0..16usize {
+                    let mixed = if h < 8 {
+                        s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
+                    } else {
+                        s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2])
+                    };
+                    let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
+                    ssd_reqs[t * 16 + h] = (
+                        (gid / Q4_PLE_SHARD_ROWS) as usize,
+                        (gid % Q4_PLE_SHARD_ROWS) as usize,
+                    );
+                }
+            } else {
+                let dst = &mut ple_host[t * Q4_D..(t + 1) * Q4_D];
+                for h in 0..16usize {
+                    let mixed = if h < 8 {
+                        s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
+                    } else {
+                        s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2])
+                    };
+                    let gid = mixed.rem_euclid(head_sizes[h]) + head_offsets[h];
+                    let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
+                    let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
+                    let _ = fp8_lut;
+                    self.layers[1].ple.as_ref().unwrap().read_row_f32(
+                        &self.sharded,
+                        shard_idx,
+                        row_idx,
+                        &mut dst[h * 128..(h + 1) * 128],
+                    )?;
+                }
+            }
+        }
+        if has_ssd {
+            if let Some(ssd) = self.layers[1]
+                .ple
+                .as_ref()
+                .and_then(|p| p.ssd_store.as_ref())
+            {
+                ssd.gather_verify_window_with_anchor_f32(
+                    &ssd_reqs[..b * 16],
+                    &fp8_lut,
+                    &mut ple_host[..b * Q4_D],
                 )?;
             }
         }
@@ -5902,6 +5936,31 @@ impl Qwen4GpuEngine {
                 && self.active_slot == 0
                 && (self.tree_spec_tau.is_some() || !(df2_wins >= 4 && df2_ema >= 3.10));
             let pipe_mtp = false;
+            // Issue #898: When `--engram-ssd` is active, launch async NVMe prefetch of the 16
+            // anchor (`t = 0`) PLE rows for `(cur_tok, ple_prev1, ple_prev2)` BEFORE GPU `DFlash2`
+            // drafting so anchor I/O overlaps with the `~0.68 ms` draft forward!
+            if let Some(ple) = self.layers[1].ple.as_ref() {
+                if let Some(ssd) = ple.ssd_store.as_ref() {
+                    let s0 = cur_tok as i64;
+                    let s1 = self.ple_prev1;
+                    let s2 = self.ple_prev2;
+                    let m = ple.multipliers;
+                    let mut anchor_reqs = [(0usize, 0usize); 16];
+                    for (h, slot_req) in anchor_reqs.iter_mut().enumerate() {
+                        let mixed = if h < 8 {
+                            s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
+                        } else {
+                            s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2])
+                        };
+                        let gid = mixed.rem_euclid(ple.head_sizes[h]) + ple.head_offsets[h];
+                        *slot_req = (
+                            (gid / Q4_PLE_SHARD_ROWS) as usize,
+                            (gid % Q4_PLE_SHARD_ROWS) as usize,
+                        );
+                    }
+                    let _ = ssd.begin_anchor_prefetch(&anchor_reqs);
+                }
+            }
             let ((df2_drafts, raw_step0, alt_step0, alt_step1), mut mtp_drafts) = if pipe_mtp {
                 self.mtp_tree_fires += 1;
                 self.draft_dflash2_and_mtp_pipelined(cur_tok, k_rec, cap.min(2))?

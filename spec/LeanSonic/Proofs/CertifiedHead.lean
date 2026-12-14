@@ -920,4 +920,34 @@ theorem topk_cert_head_scratch_budget_816 :
       (131072 ≤ 532480) ∧ (524288 ≤ 532480) := by
   decide
 
+/--
+  Theorem 9 (`qwen4_batch_cert_head_per_slot_mask_exact_897`, Issue `#897`):
+  In a shared batch of `c` slots with `mPer > 0` rows per slot (`row = si * mPer + t`),
+  each row `row` uniquely maps back to physical slot index `row / mPer = si` and local offset
+  `row % mPer = t`. Therefore applying slot `si`'s `(forbid_id, allow_bitset)` over contiguous
+  rows `[si * mPer, (si + 1) * mPer)` covers every row of slot `si` with zero cross-slot overlap.
+-/
+theorem qwen4_batch_cert_head_per_slot_mask_exact_897
+    (si sj mPer t u : Nat)
+    (hm : 0 < mPer)
+    (ht : t < mPer)
+    (hu : u < mPer) :
+    (si * mPer + t) / mPer = si ∧
+    (si * mPer + t) % mPer = t ∧
+    (si ≠ sj → si * mPer + t ≠ sj * mPer + u) := by
+  have hDiv : (si * mPer + t) / mPer = si := by
+    rw [Nat.mul_comm, Nat.mul_add_div hm, Nat.div_eq_of_lt ht, Nat.add_zero]
+  have hMod : (si * mPer + t) % mPer = t := by
+    rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt ht]
+  refine ⟨hDiv, hMod, ?_⟩
+  intro hNe hEq
+  have hDivJ : (sj * mPer + u) / mPer = sj := by
+    rw [Nat.mul_comm, Nat.mul_add_div hm, Nat.div_eq_of_lt hu, Nat.add_zero]
+  have hSame : si = sj := by
+    calc
+      si = (si * mPer + t) / mPer := hDiv.symm
+      _ = (sj * mPer + u) / mPer := by rw [hEq]
+      _ = sj := hDivJ
+  exact hNe hSame
+
 end LeanSonic.Proofs.CertifiedHead

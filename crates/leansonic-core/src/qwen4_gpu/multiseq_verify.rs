@@ -615,7 +615,7 @@ impl Qwen4GpuEngine {
         if !(2..=32).contains(&c) || !(2..=8).contains(&m_per_slot) || c * m_per_slot > 256 {
             return false;
         }
-        if self.dflash2.is_none() || self.allow_bitset_active {
+        if self.dflash2.is_none() {
             return false;
         }
         slots.iter().all(|&sl| {
@@ -1058,14 +1058,16 @@ impl Qwen4GpuEngine {
         }
 
         // 2. Bucketed CUDA Graph Replay or Capture for `(c, m_per, any_sparse, pfx_owner, pfx_len)` (`B = C * M <= 256`)
+        let any_masked = self.any_slot_mask_active(slots);
         let pfx_info = self.shared_prefix_for_slots(slots);
         let (pfx_owner, pfx_len) = pfx_info.unwrap_or((0, 0));
         let bucket_key = (c, m_per, any_sparse, pfx_owner, pfx_len);
-        let graph_hit = self
-            .ms_verify_snap
-            .as_ref()
-            .and_then(|v| v.verify_graphs.get(&bucket_key))
-            .is_some();
+        let graph_hit = !any_masked
+            && self
+                .ms_verify_snap
+                .as_ref()
+                .and_then(|v| v.verify_graphs.get(&bucket_key))
+                .is_some();
         if graph_hit {
             self.ms_verify_snap
                 .as_ref()
@@ -1075,10 +1077,11 @@ impl Qwen4GpuEngine {
                 .unwrap()
                 .replay()?;
         } else {
-            let can_cap = self
-                .ms_verify_snap
-                .as_ref()
-                .is_some_and(|v| !v.graph_failed && v.verify_graphs.len() < 16);
+            let can_cap = !any_masked
+                && self
+                    .ms_verify_snap
+                    .as_ref()
+                    .is_some_and(|v| !v.graph_failed && v.verify_graphs.len() < 16);
             let run_body = || -> Result<(), String> {
                 self.launch_pf_embed_hc4_rows(pf_tok_ids, pf_hc, b)?;
 
@@ -2264,38 +2267,16 @@ impl Qwen4GpuEngine {
                     }
                 }
 
-                // 3. Final HC + Certified `0-ULP` Greedy LM Head (chunked by 16 rows)
+                // 3. Final HC + Per-Slot Masked/Unmasked Certified `0-ULP` Greedy LM Head (`#897`)
                 run_hc_b(&self.final_hc, true)?;
-                let mut used_cert = false;
-                if let (false, Some(ch), DenseWeight::Bf16(w_buf)) =
-                    (self.certified_rounding, &self.cert_head, &self.lm_head)
-                {
-                    let forbid_id = if self.forbid_thinking {
-                        crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
-                    } else {
-                        -1
-                    };
-                    let chunk_lim = ch.max_m();
-                    for off in (0..b).step_by(chunk_lim) {
-                        let m_chunk = (b - off).min(chunk_lim);
-                        ch.enqueue_greedy(
-                            &self.ctx,
-                            self.ctx.compute_stream,
-                            w_buf.ptr,
-                            pf_x + (off * Q4_D * 4) as u64,
-                            m_chunk,
-                            argmax_c4 + (off * 4) as u64,
-                            forbid_id,
-                        )?;
-                    }
-                    used_cert = true;
-                }
+                let chunk_lim = self.cert_head.as_ref().map_or(16, |ch| ch.max_m());
+                let used_cert = self
+                    .enqueue_batch_slots_lm_head(slots, m_per, pf_x, argmax_c4, chunk_lim, true)?;
                 if !used_cert {
                     let logits_c4 = self.d_logits_c4.as_ref().ok_or("missing d_logits_c4")?.ptr;
                     for off in (0..b).step_by(32) {
                         let sub = (b - off).min(32);
                         self.lm_head_launch(pf_x + (off * Q4_D * 4) as u64, logits_c4, sub as i32)?;
-                        self.mask_think_open_if_forbidden(logits_c4, sub)?;
                         let mut lg = logits_c4;
                         let mut out = argmax_c4 + (off * 4) as u64;
                         let mut a: [*mut c_void; 2] = [

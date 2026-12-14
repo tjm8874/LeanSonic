@@ -219,6 +219,19 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     layout and explicitly scoping extracted ABI boundaries (`CUmemLocation`, `CUmemAllocationProp`,
     `CUmemAccessDesc` in `VramAdmission.lean` + `cuda_ffi.rs::vmm_cow_abi_and_granule_math_808`);
     zero external code copied.
+  - Per-slot logit mask isolation (`forbid_thinking`, `AllowBitset`, and masked `CertHead`
+    dispatch in shared Qwen4 decode/verify windows; `jesdga95/basalt#2671` / `#2670`, MIT License —
+    Issue `#897`): clean-room self-audit extending LeanSonic's `#806`/`#809` per-slot mask
+    isolation to `Qwen4GpuEngine` (`slot_masks_897.rs`), `multiseq.rs`, `multiseq_verify.rs`, and
+    `serve_qwen4.rs` with zero-overhead unmasked fast path (`0 B` extra VRAM, `0-ULP`) and Lean 4
+    non-interference proofs (`ServingAndPrompt.lean`, `CertifiedHead.lean`); zero external code
+    copied.
+  - Solo `DFlash2` PLE anchor async prefetch overlap & `SsdWorkerPool` parallel verify window
+    gather (`jesdga95/basalt#2655`, MIT License — Issue `#898`): clean-room adaptation pairing
+    non-blocking 16-row `EngramSsdStore` anchor prefetch during GPU `DFlash2` drafting with
+    parallel `gather_verify_window_with_anchor_f32` in `qwen4_mtp.rs::verify_spec_tree_tokens`,
+    backed by Lean 4 ticket state-machine proofs (`EngramPrefetch.lean`); zero external code
+    copied.
 
 ## Tessera (`kindlingai/tessera`)
 

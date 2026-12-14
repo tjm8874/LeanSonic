@@ -38,6 +38,7 @@ mod mtp;
 mod multiseq;
 mod multiseq_verify;
 mod ragged_prefill;
+mod slot_masks_897;
 pub(crate) use ragged_prefill::*;
 mod weaver_tree;
 pub use bevy_scheduler::BevyStats;
@@ -1232,6 +1233,7 @@ pub struct Qwen4GpuEngine {
     d_allow_bitset: Option<DeviceBuf>,
     d_logits_dirty_allow_bitset: Option<DeviceBuf>,
     allow_bitset_active: bool,
+    slot_masks: slot_masks_897::Q4SlotMaskBank,
     // Runtime state
     zero_centered: i32,
     /// QSA KV cache mode: `0` = FP16, `1` = INT8, `2` = NVFP4 (4-bit E2M1 + per-32 FP16 scale, #543).
@@ -1374,6 +1376,9 @@ impl Qwen4GpuEngine {
         self.ctx.bind_current()?;
         self.sync_pending_gdn_commit()?;
         self.ctx.sync_compute()?;
+        if let Some(st) = self.engram_ssd_store() {
+            st.cancel_anchor_prefetch();
+        }
         self.logits_dirty.set(false);
         self.logits_dirty_forbid.set(false);
         self.logits_dirty_allow_bitset.set(false);
@@ -2096,6 +2101,7 @@ impl Qwen4GpuEngine {
     /// Invalidates cached decode/verify CUDA Graphs whenever the mask state changes so `forbid == false`
     /// remains a 100% `0-ULP` zero-overhead no-op.
     pub fn set_forbid_thinking(&mut self, forbid: bool) {
+        self.slot_masks.forbid_thinking[0] = forbid;
         if self.forbid_thinking != forbid {
             self.forbid_thinking = forbid;
             self.decode_graph_logits = [None, None];
