@@ -213,6 +213,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `bench_nvenc_kv_ceilings_803` + `docs/benchmarks/nvenc_lossless_kv_803_20261214.{md,json}`);
     withdrawn per Ceilings-First `< 1.50×` rule after confirming `0.78×–0.93×` expansion on real
     `Qwen4-35B-A3B` FP16/BF16 KV; zero external code copied.
+  - **TYPEPULSE** (Hung-Mao Chen et al., `arXiv:2502.03271`, 2025) and **A Rust-to-Lean
+    Verification Pipeline with AI Provers** (Natalia Klaus et al., `arXiv:2605.30106`, 2026 —
+    Issue `#899`): clean-room conceptual reference distinguishing field alignment from field-offset
+    layout and explicitly scoping extracted ABI boundaries (`CUmemLocation`, `CUmemAllocationProp`,
+    `CUmemAccessDesc` in `VramAdmission.lean` + `cuda_ffi.rs::vmm_cow_abi_and_granule_math_808`);
+    zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 

@@ -1649,4 +1649,133 @@ theorem vmm_audit_table_and_boundaries_877 :
       .err (.totalOverflow m4 m2) := by
   decide
 
+/-! ## Issue #899: CUDA VMM Struct ABI Layout SSOT (`x86_64-unknown-linux-gnu`, System V AMD64 LP64, CUDA 13.0 `<cuda.h>`) -/
+
+/-- Explicit C ABI field descriptor `(name, offset, size, align)` (`#899`). -/
+structure AbiFieldLayout899 where
+  name : String
+  offset : Nat
+  size : Nat
+  align : Nat
+  deriving DecidableEq, Repr
+
+/-- Explicit C ABI struct layout descriptor `(name, size, align, fields)` (`#899`). -/
+structure AbiStructLayout899 where
+  name : String
+  size : Nat
+  align : Nat
+  fields : List AbiFieldLayout899
+  deriving DecidableEq, Repr
+
+/-- Non-overlap check for two half-open byte intervals `[a.offset, a.offset + a.size)` and
+    `[b.offset, b.offset + b.size)` (`#899`). -/
+def abiFieldsDisjoint899 (a b : AbiFieldLayout899) : Bool :=
+  decide (a.offset + a.size ≤ b.offset ∨ b.offset + b.size ≤ a.offset)
+
+/-- Pairwise non-overlap across an ordered list of fields (`#899`). -/
+def abiAllFieldsDisjoint899 : List AbiFieldLayout899 → Bool
+  | [] => true
+  | f :: rest => rest.all (abiFieldsDisjoint899 f) && abiAllFieldsDisjoint899 rest
+
+/-- Full C ABI layout soundness predicate: non-zero alignment, aligned struct size, every field
+    non-empty, aligned, bounded within `[0, struct.size]`, and pairwise non-overlapping (`#899`). -/
+def abiStructLayoutValid899 (s : AbiStructLayout899) : Bool :=
+  decide (0 < s.align) &&
+  decide (s.size % s.align = 0) &&
+  s.fields.all (fun f =>
+    decide (0 < f.size) &&
+    decide (0 < f.align) &&
+    decide (f.align ≤ s.align) &&
+    decide (f.offset % f.align = 0) &&
+    decide (f.offset + f.size ≤ s.size)) &&
+  abiAllFieldsDisjoint899 s.fields
+
+/-- Target ABI: `x86_64-unknown-linux-gnu` (System V AMD64 LP64), CUDA 13.0 `<cuda.h>`
+    `CUmemLocation` (`size = 8`, `align = 4`, `type @ 0`, `id @ 4`). -/
+def vmmMemLocationLayout899 : AbiStructLayout899 :=
+  { name := "CUmemLocation"
+    size := 8
+    align := 4
+    fields :=
+      [ { name := "loc_type", offset := 0, size := 4, align := 4 }
+      , { name := "id",       offset := 4, size := 4, align := 4 }
+      ] }
+
+/-- Target ABI: `x86_64-unknown-linux-gnu` (System V AMD64 LP64), CUDA 13.0 `<cuda.h>`
+    `CUmemAllocFlags` (`size = 8`, `align = 2`). -/
+def vmmMemAllocFlagsLayout899 : AbiStructLayout899 :=
+  { name := "CUmemAllocFlags"
+    size := 8
+    align := 2
+    fields :=
+      [ { name := "compression_type",        offset := 0, size := 1, align := 1 }
+      , { name := "gpu_direct_rdma_capable", offset := 1, size := 1, align := 1 }
+      , { name := "usage",                   offset := 2, size := 2, align := 2 }
+      , { name := "reserved",                offset := 4, size := 4, align := 1 }
+      ] }
+
+/-- Target ABI: `x86_64-unknown-linux-gnu` (System V AMD64 LP64), CUDA 13.0 `<cuda.h>`
+    `CUmemAllocationProp` (`size = 32`, `align = 8`). -/
+def vmmMemAllocationPropLayout899 : AbiStructLayout899 :=
+  { name := "CUmemAllocationProp"
+    size := 32
+    align := 8
+    fields :=
+      [ { name := "alloc_type",             offset := 0,  size := 4, align := 4 }
+      , { name := "requested_handle_types", offset := 4,  size := 4, align := 4 }
+      , { name := "location",               offset := 8,  size := 8, align := 4 }
+      , { name := "win32_handle_meta_data", offset := 16, size := 8, align := 8 }
+      , { name := "alloc_flags",            offset := 24, size := 8, align := 2 }
+      ] }
+
+/-- Target ABI: `x86_64-unknown-linux-gnu` (System V AMD64 LP64), CUDA 13.0 `<cuda.h>`
+    `CUmemAccessDesc` (`size = 12`, `align = 4`). -/
+def vmmMemAccessDescLayout899 : AbiStructLayout899 :=
+  { name := "CUmemAccessDesc"
+    size := 12
+    align := 4
+    fields :=
+      [ { name := "location", offset := 0, size := 8, align := 4 }
+      , { name := "flags",    offset := 8, size := 4, align := 4 }
+      ] }
+
+/-- Composed absolute byte offset of a nested child field `parentOff + childOff` (`#899`). -/
+def abiNestedOffset899 (parentOff childOff : Nat) : Nat :=
+  parentOff + childOff
+
+/-- Lookup a named field offset from a struct layout (`#899`). -/
+def abiFieldOffsetOrZero899 (s : AbiStructLayout899) (fieldName : String) : Nat :=
+  match s.fields.find? (fun f => f.name == fieldName) with
+  | some f => f.offset
+  | none => 0
+
+/-- **Theorem 30 (`vmm_abi_layouts_valid_and_nested_location_id_899`, Issue #899)**:
+    1. `CUmemLocation`, `CUmemAllocFlags`, `CUmemAllocationProp`, and `CUmemAccessDesc` all satisfy
+       full C ABI layout soundness (in-bounds, aligned, pairwise non-overlapping).
+    2. Nested `location.id` absolute offsets equal `parent.location.offset + CUmemLocation.id.offset`:
+       - `CUmemAllocationProp.location.id = 8 + 4 = 12` (`≠ location.loc_type = 8`).
+       - `CUmemAccessDesc.location.id = 0 + 4 = 4` (`≠ location.loc_type = 0`).
+    3. Swapping two distinct same-width fields `(0, 4) ↔ (4, 0)` preserves total size `8` and
+       alignment `4` while strictly violating expected per-field offsets (`0 ≠ 4`). -/
+theorem vmm_abi_layouts_valid_and_nested_location_id_899 :
+    abiStructLayoutValid899 vmmMemLocationLayout899 = true ∧
+    abiStructLayoutValid899 vmmMemAllocFlagsLayout899 = true ∧
+    abiStructLayoutValid899 vmmMemAllocationPropLayout899 = true ∧
+    abiStructLayoutValid899 vmmMemAccessDescLayout899 = true ∧
+    abiNestedOffset899
+      (abiFieldOffsetOrZero899 vmmMemAllocationPropLayout899 "location")
+      (abiFieldOffsetOrZero899 vmmMemLocationLayout899 "loc_type") = 8 ∧
+    abiNestedOffset899
+      (abiFieldOffsetOrZero899 vmmMemAllocationPropLayout899 "location")
+      (abiFieldOffsetOrZero899 vmmMemLocationLayout899 "id") = 12 ∧
+    abiNestedOffset899
+      (abiFieldOffsetOrZero899 vmmMemAccessDescLayout899 "location")
+      (abiFieldOffsetOrZero899 vmmMemLocationLayout899 "loc_type") = 0 ∧
+    abiNestedOffset899
+      (abiFieldOffsetOrZero899 vmmMemAccessDescLayout899 "location")
+      (abiFieldOffsetOrZero899 vmmMemLocationLayout899 "id") = 4 ∧
+    abiFieldOffsetOrZero899 vmmMemLocationLayout899 "loc_type" ≠
+      abiFieldOffsetOrZero899 vmmMemLocationLayout899 "id" := by
+  decide
+
 end LeanSonic.Proofs.VramAdmission

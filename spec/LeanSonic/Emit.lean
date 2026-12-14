@@ -263,6 +263,141 @@ def emitRustSpec : String :=
         ++ toString f.supportId ++ ", " ++ toString f.expectedAccept ++ "),")
     , "];"
     , ""
+    , "// --- Domain-Separated SplitMix64 Counter RNG SSOT (#907) ---"
+    , "pub const RNG_STEP_MUL_907: u64 = " ++ toString rngStepMul907 ++ ";"
+    , "pub const RNG_LANE_MUL_907: u64 = " ++ toString rngLaneMul907 ++ ";"
+    , "pub const RNG_MIX2_MUL_907: u64 = " ++ toString rngMix2Mul907 ++ ";"
+    , "pub const RNG_DOMAIN_GUMBEL_BIT_907: u64 = " ++ toString rngDomainGumbelBit907 ++ ";"
+    , "pub const RNG_MAX_ROWS_907: u64 = " ++ toString rngMaxRows907 ++ ";"
+    , ""
+    , "/// Domain-tagged scalar lane key (`bit 63 = 0`, `SpecVerify.lean::rng_domain_keys_disjoint_and_injective_907`)."
+    , "#[inline]"
+    , "pub const fn rng_domain_key_scalar_ssot(subkey: u64) -> u64 {"
+    , "    subkey & (RNG_DOMAIN_GUMBEL_BIT_907 - 1)"
+    , "}"
+    , ""
+    , "/// Domain-tagged Gumbel candidate lane key (`bit 63 = 1`, `SpecVerify.lean::rng_domain_keys_disjoint_and_injective_907`)."
+    , "#[inline]"
+    , "pub const fn rng_domain_key_gumbel_ssot(row: u32, vocab_id: u32) -> u64 {"
+    , "    RNG_DOMAIN_GUMBEL_BIT_907 | (((row as u64) & (RNG_MAX_ROWS_907 - 1)) << 32) | (vocab_id as u64)"
+    , "}"
+    , ""
+    , "/// SplitMix64 64-bit counter avalanche from a Lean-verified domain-separated `lane_key` (`#907`)."
+    , "#[inline]"
+    , "pub const fn splitmix64_from_lane_key_ssot(seed: u64, step: u64, lane_key: u64) -> u64 {"
+    , "    let mut z = seed"
+    , "        .wrapping_add(step.wrapping_mul(RNG_STEP_MUL_907))"
+    , "        .wrapping_add(lane_key.wrapping_mul(RNG_LANE_MUL_907));"
+    , "    z = (z ^ (z >> 30)).wrapping_mul(RNG_LANE_MUL_907);"
+    , "    z = (z ^ (z >> 27)).wrapping_mul(RNG_MIX2_MUL_907);"
+    , "    z ^ (z >> 31)"
+    , "}"
+    , ""
+    , "/// Lean-emitted RNG domain-key verification vectors `(is_gumbel, arg0, arg1, expected_key)` (`#907`)."
+    , "pub const RNG_DOMAIN_KEY_VECTORS_907: [(bool, u64, u64, u64); "
+      ++ toString rngDomainKeyVectors907.length ++ "] = ["
+    , String.intercalate "\n" (rngDomainKeyVectors907.map fun v =>
+        "    (" ++ (if v.isGumbel then "true" else "false") ++ ", "
+        ++ toString v.arg0 ++ ", " ++ toString v.arg1 ++ ", "
+        ++ toString v.expectedKey ++ "),")
+    , "];"
+    , ""
+    , "// --- Shift-Invariant Outside-Shortlist Candidate Comparison SSOT (#908) ---"
+    , "/// Compares outside candidate `(cand_logit, cand_gumbel, cand_id)` against current winner"
+    , "/// `(best_logit, best_gumbel, best_id)` using common-reference difference"
+    , "/// `(cand_logit - best_logit) / T + (cand_gumbel - best_gumbel)` (`SpecVerify.lean::shortlist_cand_compare_shift_invariant_908`)."
+    , "#[inline]"
+    , "#[allow(clippy::too_many_arguments)]"
+    , "pub fn shortlist_outside_candidate_beats_ssot("
+    , "    cand_logit: f32,"
+    , "    cand_gumbel: f64,"
+    , "    cand_id: u32,"
+    , "    best_logit: f32,"
+    , "    best_gumbel: f64,"
+    , "    best_id: u32,"
+    , "    temperature: f32,"
+    , "    greedy: bool,"
+    , ") -> bool {"
+    , "    if best_id == u32::MAX {"
+    , "        return true;"
+    , "    }"
+    , "    if greedy {"
+    , "        return cand_logit > best_logit || (cand_logit == best_logit && cand_id < best_id);"
+    , "    }"
+    , "    let diff = shortlist_common_ref_scaled_delta_ssot(cand_logit, best_logit, temperature)"
+    , "        + (cand_gumbel - best_gumbel);"
+    , "    diff > 0.0 || (diff == 0.0 && cand_id < best_id)"
+    , "}"
+    , ""
+    , "// --- CUDA VMM C ABI Layout Expectations SSOT (#899, x86_64-unknown-linux-gnu LP64 CUDA 13.0) ---"
+    , "pub const VMM_MEM_LOCATION_SIZE_899: usize = "
+      ++ toString LeanSonic.Proofs.VramAdmission.vmmMemLocationLayout899.size ++ ";"
+    , "pub const VMM_MEM_LOCATION_ALIGN_899: usize = "
+      ++ toString LeanSonic.Proofs.VramAdmission.vmmMemLocationLayout899.align ++ ";"
+    , "pub const VMM_MEM_LOCATION_LOC_TYPE_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+          LeanSonic.Proofs.VramAdmission.vmmMemLocationLayout899 "loc_type") ++ ";"
+    , "pub const VMM_MEM_LOCATION_ID_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+          LeanSonic.Proofs.VramAdmission.vmmMemLocationLayout899 "id") ++ ";"
+    , "pub const VMM_MEM_ALLOC_FLAGS_SIZE_899: usize = "
+      ++ toString LeanSonic.Proofs.VramAdmission.vmmMemAllocFlagsLayout899.size ++ ";"
+    , "pub const VMM_MEM_ALLOC_FLAGS_ALIGN_899: usize = "
+      ++ toString LeanSonic.Proofs.VramAdmission.vmmMemAllocFlagsLayout899.align ++ ";"
+    , "pub const VMM_MEM_ALLOC_PROP_SIZE_899: usize = "
+      ++ toString LeanSonic.Proofs.VramAdmission.vmmMemAllocationPropLayout899.size ++ ";"
+    , "pub const VMM_MEM_ALLOC_PROP_ALIGN_899: usize = "
+      ++ toString LeanSonic.Proofs.VramAdmission.vmmMemAllocationPropLayout899.align ++ ";"
+    , "pub const VMM_MEM_ALLOC_PROP_ALLOC_TYPE_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+          LeanSonic.Proofs.VramAdmission.vmmMemAllocationPropLayout899 "alloc_type") ++ ";"
+    , "pub const VMM_MEM_ALLOC_PROP_HANDLE_TYPES_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+          LeanSonic.Proofs.VramAdmission.vmmMemAllocationPropLayout899 "requested_handle_types") ++ ";"
+    , "pub const VMM_MEM_ALLOC_PROP_LOCATION_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+          LeanSonic.Proofs.VramAdmission.vmmMemAllocationPropLayout899 "location") ++ ";"
+    , "pub const VMM_MEM_ALLOC_PROP_LOCATION_LOC_TYPE_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiNestedOffset899
+          (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+            LeanSonic.Proofs.VramAdmission.vmmMemAllocationPropLayout899 "location")
+          (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+            LeanSonic.Proofs.VramAdmission.vmmMemLocationLayout899 "loc_type")) ++ ";"
+    , "pub const VMM_MEM_ALLOC_PROP_LOCATION_ID_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiNestedOffset899
+          (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+            LeanSonic.Proofs.VramAdmission.vmmMemAllocationPropLayout899 "location")
+          (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+            LeanSonic.Proofs.VramAdmission.vmmMemLocationLayout899 "id")) ++ ";"
+    , "pub const VMM_MEM_ALLOC_PROP_WIN32_META_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+          LeanSonic.Proofs.VramAdmission.vmmMemAllocationPropLayout899 "win32_handle_meta_data") ++ ";"
+    , "pub const VMM_MEM_ALLOC_PROP_ALLOC_FLAGS_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+          LeanSonic.Proofs.VramAdmission.vmmMemAllocationPropLayout899 "alloc_flags") ++ ";"
+    , "pub const VMM_MEM_ACCESS_DESC_SIZE_899: usize = "
+      ++ toString LeanSonic.Proofs.VramAdmission.vmmMemAccessDescLayout899.size ++ ";"
+    , "pub const VMM_MEM_ACCESS_DESC_ALIGN_899: usize = "
+      ++ toString LeanSonic.Proofs.VramAdmission.vmmMemAccessDescLayout899.align ++ ";"
+    , "pub const VMM_MEM_ACCESS_DESC_LOCATION_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+          LeanSonic.Proofs.VramAdmission.vmmMemAccessDescLayout899 "location") ++ ";"
+    , "pub const VMM_MEM_ACCESS_DESC_LOCATION_LOC_TYPE_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiNestedOffset899
+          (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+            LeanSonic.Proofs.VramAdmission.vmmMemAccessDescLayout899 "location")
+          (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+            LeanSonic.Proofs.VramAdmission.vmmMemLocationLayout899 "loc_type")) ++ ";"
+    , "pub const VMM_MEM_ACCESS_DESC_LOCATION_ID_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiNestedOffset899
+          (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+            LeanSonic.Proofs.VramAdmission.vmmMemAccessDescLayout899 "location")
+          (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+            LeanSonic.Proofs.VramAdmission.vmmMemLocationLayout899 "id")) ++ ";"
+    , "pub const VMM_MEM_ACCESS_DESC_FLAGS_OFFSET_899: usize = "
+      ++ toString (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
+          LeanSonic.Proofs.VramAdmission.vmmMemAccessDescLayout899 "flags") ++ ";"
+    , ""
     ]
 
 def emitCudaHeader : String :=
