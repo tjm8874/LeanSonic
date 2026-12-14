@@ -2334,3 +2334,223 @@ fn bench_park_direct_d2h_843() {
         med(&su, |s| s.alloc_ms), med(&su, |s| s.d2h_ms), med(&su, |s| s.pack_ms), med_i(&su),
     );
 }
+
+#[test]
+#[ignore = "requires Blackwell GPU and Qwen4 weights via Q4_TEST_MODEL_DIR"]
+fn bench_nvenc_kv_ceilings_803() {
+    use crate::sticky_slot::GdnRestQuantMode;
+
+    fn shannon_entropy_bits(bytes: &[u8]) -> f64 {
+        if bytes.is_empty() {
+            return 0.0;
+        }
+        let mut hist = [0u64; 256];
+        for &b in bytes {
+            hist[b as usize] += 1;
+        }
+        let n = bytes.len() as f64;
+        let mut h = 0.0f64;
+        for &c in &hist {
+            if c > 0 {
+                let p = (c as f64) / n;
+                h -= p * p.log2();
+            }
+        }
+        h
+    }
+    fn f16_to_f32(bits: u16) -> f32 {
+        let s = ((bits >> 15) & 1) as u32;
+        let e = ((bits >> 10) & 0x1f) as u32;
+        let m = (bits & 0x3ff) as u32;
+        let out = if e == 0 {
+            if m == 0 {
+                s << 31
+            } else {
+                let mut mm = m;
+                let mut ee = 127 - 14;
+                while (mm & 0x400) == 0 {
+                    mm <<= 1;
+                    ee -= 1;
+                }
+                (s << 31) | (ee << 23) | ((mm & 0x3ff) << 13)
+            }
+        } else if e == 31 {
+            (s << 31) | (0xff << 23) | (m << 13)
+        } else {
+            (s << 31) | ((e + 112) << 23) | (m << 13)
+        };
+        f32::from_bits(out)
+    }
+    fn f16_to_bf16_rne(bits: u16) -> u16 {
+        let f = f16_to_f32(bits).to_bits();
+        let lsb = (f >> 16) & 1;
+        ((f.wrapping_add(0x7fff + lsb)) >> 16) as u16
+    }
+
+    let dir = std::env::var("Q4_TEST_MODEL_DIR")
+        .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+    let prompt_file = std::env::var("Q4_TEST_PROMPT_IDS")
+        .unwrap_or_else(|_| "/models/rival-basalt-qwen4-518/results/prose.ids".to_string());
+    let prompt_len: usize = std::env::var("Q4_TEST_PROMPT_LEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16_384);
+    let dump_path = std::env::var("Q4_TEST_KV_DUMP_PATH").ok();
+
+    let mut prompt: Vec<u32> = std::fs::read_to_string(&prompt_file)
+        .ok()
+        .map(|s| {
+            s.split_whitespace()
+                .filter_map(|t| t.parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if prompt.is_empty() {
+        prompt = (0..prompt_len)
+            .map(|i| 400 + ((i.wrapping_mul(131) + 7) % 12_000) as u32)
+            .collect();
+    } else {
+        while prompt.len() < prompt_len {
+            let ext = prompt.clone();
+            prompt.extend_from_slice(&ext);
+        }
+        prompt.truncate(prompt_len);
+    }
+
+    let max_ctx = (prompt_len + 256).div_ceil(256) * 256;
+    let mut eng = Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), max_ctx).unwrap();
+    eng.init_slots(1).unwrap();
+    eng.reset_slot(0).unwrap();
+    let _ = eng.prefill_slot_chunk(0, &prompt, true).unwrap();
+    let snap = eng
+        .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+        .unwrap();
+    let kv = &snap.kv_bytes;
+    assert_eq!(&kv[..8], b"Q4KVPK01");
+    let pos = u64::from_le_bytes(kv[8..16].try_into().unwrap()) as usize;
+    let kv_mode = u32::from_le_bytes(kv[16..20].try_into().unwrap());
+    let qsa_layers = u32::from_le_bytes(kv[20..24].try_into().unwrap()) as usize;
+    assert_eq!(
+        kv_mode, 0,
+        "run with LEANSONIC_KV=fp16 for 16-bit KV ceiling audit"
+    );
+    let slice_bytes = pos * 2 * 256 * 2; // [pos, 512] FP16
+    let blk_bytes = (pos >> 2) * 256;
+
+    let mut cur = 24usize;
+    let mut dump_k_fp16 = Vec::new();
+    let mut dump_v_fp16 = Vec::new();
+    let mut dump_k_bf16 = Vec::new();
+    let mut dump_v_bf16 = Vec::new();
+    let (mut sum_h_fp16_hi, mut sum_h_fp16_lo) = (0.0f64, 0.0f64);
+    let (mut sum_h_fp16_dhi, mut sum_h_fp16_dlo) = (0.0f64, 0.0f64);
+    let (mut sum_h_bf16_hi, mut sum_h_bf16_lo) = (0.0f64, 0.0f64);
+    let (mut sum_h_bf16_dhi, mut sum_h_bf16_dlo) = (0.0f64, 0.0f64);
+
+    for li in 0..qsa_layers {
+        let k_raw = &kv[cur..cur + slice_bytes];
+        cur += slice_bytes;
+        let v_raw = &kv[cur..cur + slice_bytes];
+        cur += slice_bytes;
+        cur += blk_bytes;
+
+        for (tag, raw) in [("K", k_raw), ("V", v_raw)] {
+            let n_elem = raw.len() / 2;
+            let mut fp16_hi = Vec::with_capacity(n_elem);
+            let mut fp16_lo = Vec::with_capacity(n_elem);
+            let mut bf16_hi = Vec::with_capacity(n_elem);
+            let mut bf16_lo = Vec::with_capacity(n_elem);
+            for chunk in raw.chunks_exact(2) {
+                let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+                fp16_lo.push(chunk[0]);
+                fp16_hi.push(chunk[1]);
+                let b = f16_to_bf16_rne(u);
+                bf16_lo.push((b & 0xff) as u8);
+                bf16_hi.push((b >> 8) as u8);
+            }
+            // Token-axis delta along time dimension (stride = 512 elems/token)
+            let tok_delta = |plane: &[u8]| -> Vec<u8> {
+                let mut d = vec![0u8; plane.len()];
+                d[..512].copy_from_slice(&plane[..512]);
+                for i in 512..plane.len() {
+                    d[i] = plane[i].wrapping_sub(plane[i - 512]);
+                }
+                d
+            };
+            let h_f_hi = shannon_entropy_bits(&fp16_hi);
+            let h_f_lo = shannon_entropy_bits(&fp16_lo);
+            let h_f_dhi = shannon_entropy_bits(&tok_delta(&fp16_hi));
+            let h_f_dlo = shannon_entropy_bits(&tok_delta(&fp16_lo));
+            let h_b_hi = shannon_entropy_bits(&bf16_hi);
+            let h_b_lo = shannon_entropy_bits(&bf16_lo);
+            let h_b_dhi = shannon_entropy_bits(&tok_delta(&bf16_hi));
+            let h_b_dlo = shannon_entropy_bits(&tok_delta(&bf16_lo));
+            sum_h_fp16_hi += h_f_hi;
+            sum_h_fp16_lo += h_f_lo;
+            sum_h_fp16_dhi += h_f_dhi;
+            sum_h_fp16_dlo += h_f_dlo;
+            sum_h_bf16_hi += h_b_hi;
+            sum_h_bf16_lo += h_b_lo;
+            sum_h_bf16_dhi += h_b_dhi;
+            sum_h_bf16_dlo += h_b_dlo;
+            if li == 0 || li == 4 || li == 9 {
+                println!(
+                    "[803-ENTROPY QSA_L{li} {tag} pos={pos}] \
+                     FP16 H(hi,lo)=({h_f_hi:.3},{h_f_lo:.3}) ceil={:.3}x | tok_delta=({h_f_dhi:.3},{h_f_dlo:.3}) ceil={:.3}x || \
+                     BF16 H(hi,lo)=({h_b_hi:.3},{h_b_lo:.3}) ceil={:.3}x | tok_delta=({h_b_dhi:.3},{h_b_dlo:.3}) ceil={:.3}x",
+                    16.0 / (h_f_hi + h_f_lo),
+                    16.0 / (h_f_dhi + h_f_dlo),
+                    16.0 / (h_b_hi + h_b_lo),
+                    16.0 / (h_b_dhi + h_b_dlo),
+                );
+            }
+            if li == 4 {
+                if tag == "K" {
+                    dump_k_fp16 = raw.to_vec();
+                    dump_k_bf16 = bf16_lo
+                        .iter()
+                        .zip(bf16_hi.iter())
+                        .flat_map(|(&l, &h)| [l, h])
+                        .collect();
+                } else {
+                    dump_v_fp16 = raw.to_vec();
+                    dump_v_bf16 = bf16_lo
+                        .iter()
+                        .zip(bf16_hi.iter())
+                        .flat_map(|(&l, &h)| [l, h])
+                        .collect();
+                }
+            }
+        }
+    }
+    let denom = (qsa_layers * 2) as f64;
+    let mf_hi = sum_h_fp16_hi / denom;
+    let mf_lo = sum_h_fp16_lo / denom;
+    let mf_dhi = sum_h_fp16_dhi / denom;
+    let mf_dlo = sum_h_fp16_dlo / denom;
+    let mb_hi = sum_h_bf16_hi / denom;
+    let mb_lo = sum_h_bf16_lo / denom;
+    let mb_dhi = sum_h_bf16_dhi / denom;
+    let mb_dlo = sum_h_bf16_dlo / denom;
+    println!(
+        "[803-ENTROPY-MEAN 10-QSA-Layers K+V pos={pos}]\n\
+         FP16 raw       : H_hi={mf_hi:.3} b/B, H_lo={mf_lo:.3} b/B -> Shannon ceiling = {:.3}x\n\
+         FP16 tok-delta : H_hi={mf_dhi:.3} b/B, H_lo={mf_dlo:.3} b/B -> Shannon ceiling = {:.3}x\n\
+         BF16 raw       : H_hi={mb_hi:.3} b/B, H_lo={mb_lo:.3} b/B -> Shannon ceiling = {:.3}x\n\
+         BF16 tok-delta : H_hi={mb_dhi:.3} b/B, H_lo={mb_dlo:.3} b/B -> Shannon ceiling = {:.3}x",
+        16.0 / (mf_hi + mf_lo),
+        16.0 / (mf_dhi + mf_dlo),
+        16.0 / (mb_hi + mb_lo),
+        16.0 / (mb_dhi + mb_dlo),
+    );
+    if let Some(p) = dump_path {
+        std::fs::write(format!("{p}_k_fp16.bin"), &dump_k_fp16).unwrap();
+        std::fs::write(format!("{p}_v_fp16.bin"), &dump_v_fp16).unwrap();
+        std::fs::write(format!("{p}_k_bf16.bin"), &dump_k_bf16).unwrap();
+        std::fs::write(format!("{p}_v_bf16.bin"), &dump_v_bf16).unwrap();
+        println!(
+            "[803-DUMP] wrote 4x {} B real QSA L4 K/V FP16+BF16 tensors to {p}_*.bin",
+            dump_k_fp16.len()
+        );
+    }
+}

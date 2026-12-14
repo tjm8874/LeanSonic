@@ -1,0 +1,33 @@
+{
+  "issue": 803,
+  "date": "2026-12-14",
+  "decision": "REVERT_WITHDRAW",
+  "reason": "Real Blackwell 9th-gen NVENC 13.0 YUV444 HEVC lossless expands real Qwen4-35B-A3B 16K FP16/BF16 KV (0.781x-0.929x vs >=1.50x Keep bar); even theoretical Shannon ceiling is <1.50x (1.182x FP16, 1.495x BF16); encode/decode throughput 0.19-0.38 GB/s.",
+  "lean_module": "LeanSonic.Proofs.NvencKvBijection",
+  "nvenc_caps": {
+    "sdk_version": "13.0",
+    "support_lossless_encode": 1,
+    "support_yuv444_encode": 1,
+    "width_max": 8192,
+    "height_max": 8192,
+    "roundtrip_bit_exact": true,
+    "planted_1bit_flip_detected": true
+  },
+  "shannon_ceilings_qwen4_16k_10_qsa_layers": {
+    "fp16_raw": {"h_hi": 5.542, "h_lo": 7.998, "ceiling_x": 1.182},
+    "fp16_tok_delta": {"h_hi": 5.744, "h_lo": 8.000, "ceiling_x": 1.164},
+    "bf16_raw": {"h_hi": 2.743, "h_lo": 7.959, "ceiling_x": 1.495},
+    "bf16_tok_delta": {"h_hi": 2.924, "h_lo": 7.992, "ceiling_x": 1.466}
+  },
+  "blackwell_nvenc13_hevc_lossless_yuv444": {
+    "random_4mb_p4_2plane": {"ratio_x": 0.7443, "enc_gbs": 0.249, "dec_gbs": 0.072},
+    "q4_l4_k_fp16_p4_2plane": {"ratio_x": 0.8121, "enc_gbs": 0.321, "dec_gbs": 0.201, "zlib6_split_x": 1.1634},
+    "q4_l4_k_fp16_p1_2plane": {"ratio_x": 0.8615, "enc_gbs": 0.340, "dec_gbs": 0.197},
+    "q4_l4_k_fp16_p4_3plane": {"ratio_x": 0.8053, "enc_gbs": 0.325, "dec_gbs": 0.196},
+    "q4_l4_v_fp16_p4_2plane": {"ratio_x": 0.7814, "enc_gbs": 0.320, "dec_gbs": 0.189, "zlib6_split_x": 1.1629},
+    "q4_l4_k_bf16_p4_2plane": {"ratio_x": 0.9066, "enc_gbs": 0.361, "dec_gbs": 0.190, "zlib6_split_x": 1.4349},
+    "q4_l4_k_bf16_p1_2plane": {"ratio_x": 0.9285, "enc_gbs": 0.377, "dec_gbs": 0.211},
+    "q4_l4_k_bf16_p4_3plane": {"ratio_x": 0.8672, "enc_gbs": 0.355, "dec_gbs": 0.200},
+    "q4_l4_v_bf16_p4_2plane": {"ratio_x": 0.8190, "enc_gbs": 0.340, "dec_gbs": 0.195, "zlib6_split_x": 1.4179}
+  }
+}
