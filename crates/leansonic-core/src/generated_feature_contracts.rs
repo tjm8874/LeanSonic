@@ -36,14 +36,14 @@ pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
     FeatureContractMeta {
         name: "HostRamPromptPark",
         effect_class: FeatureEffectClass::ZeroUlpInvariant,
-        config_keys: &["memory.prompt_park_gib"],
+        config_keys: &["memory.prompt_park_gib", "memory.prompt_park_mode"],
         description: "Host-RAM long-context snapshot park & restore (0-ULP)",
     },
     FeatureContractMeta {
         name: "NvmeHashChainPrefix",
         effect_class: FeatureEffectClass::ZeroUlpInvariant,
-        config_keys: &[],
-        description: "Content-addressed prefix park/fork restore (0-ULP)",
+        config_keys: &["memory.prompt_park_disk_dir", "memory.prompt_park_disk_gib"],
+        description: "Content-addressed & streaming NVMe prefix park/fork restore (0-ULP)",
     },
     FeatureContractMeta {
         name: "StickySlotCostEviction",

@@ -51,6 +51,9 @@ Every parameter node in `config.json` uses the canonical 4-field Self-Documented
 | `memory.engram_headroom_gib` | VRAM headroom in GiB reserved before pinning Engram rows on GPU | `0 to 128` | `8` | `--engram-headroom-gib` | `LEANSONIC_Q38_ENGRAM_HEADROOM_GIB` |
 | `memory.engram_ssd_source` | External directory providing BF16/FP8 Engram shards for --engram-ssd | `non-empty filesystem path \| null` | `null` | `--engram-ssd-source` | `LEANSONIC_ENGRAM_SSD_SOURCE` |
 | `memory.prompt_park_gib` | Host-RAM budget in GiB for 0-ULP PromptParkPool long-context snapshot parking | `0 to 256` | `4` | `--prompt-park-gib` | `LEANSONIC_PROMPT_PARK_GIB` |
+| `memory.prompt_park_mode` | Prompt parking mode: auto (RAM then disk), stream (NVMe), or image (RAM) | `auto \| stream \| image` | `"auto"` | `--prompt-park-mode` | `LEANSONIC_PROMPT_PARK_MODE` |
+| `memory.prompt_park_disk_dir` | Non-volatile NVMe directory for StreamingDiskEvictor prompt parking | `non-empty filesystem path \| null` | `null` | `--prompt-park-disk-dir` | `LEANSONIC_PROMPT_PARK_DISK_DIR` |
+| `memory.prompt_park_disk_gib` | Disk budget in GiB for StreamingDiskEvictor prompt parking cache | `0 to 1024` | `32` | `--prompt-park-disk-gib` | `LEANSONIC_PROMPT_PARK_DISK_GIB` |
 | `memory.vram_reserve_mib` | Safety VRAM reserve in MiB kept free for CUDA driver and allocator headroom | `0 to 65536` | `512` | `--vram-reserve-mib` | `LEANSONIC_VRAM_RESERVE_MIB` |
 | `speculative.spec_depth` | Speculative draft depth (0 = solo, 1..16, or "auto" adaptive DraftPolicy) | `0 to 16 \| "auto"` | `0` | `--spec` | `LEANSONIC_SPEC_K` |
 | `speculative.mtp_vocab` | Qwen3.8 MTP draft vocabulary size (0 = auto, 32768 = compact, 248320 = full) | `0 \| 32768 \| 248320` | `0` | `--mtp-vocab` | `LEANSONIC_Q38_MTP_VOCAB` |

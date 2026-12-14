@@ -897,4 +897,106 @@ theorem q4recp01_direct_d2h_zero_temp_and_exact_layout_843
   have _ := h3
   split <;> omega
 
+-- ============================================================================
+-- Issue #846: StreamingDiskEvictor Serving Wiring & --prompt-park-mode Routing
+-- ============================================================================
+
+/-- Strict separation of `PromptParkPool` total-budget impossibility vs current free capacity (`#846`). -/
+inductive PromptParkFit where
+  | fitsNow
+  | fitsAfterEviction
+  | exceedsTotalBudget
+deriving DecidableEq, Repr
+
+/-- CLI / config `--prompt-park-mode` policy (`#846`). -/
+inductive PromptParkMode where
+  | auto
+  | stream
+  | image
+deriving DecidableEq, Repr
+
+/-- Resolved eviction routing target (`#846`). -/
+inductive PromptParkRoute where
+  | ramImage
+  | streamDisk
+  | drop
+deriving DecidableEq, Repr
+
+/-- Classifies whether `entryBytes` fits in `PromptParkPool` now, after LRU eviction,
+    or exceeds `budgetBytes` altogether (`#846`). -/
+def classifyPromptParkFit (entryBytes usedBytes budgetBytes : Nat) : PromptParkFit :=
+  if budgetBytes = 0 || budgetBytes < entryBytes then
+    .exceedsTotalBudget
+  else if entryBytes ≤ budgetBytes - usedBytes then
+    .fitsNow
+  else
+    .fitsAfterEviction
+
+/-- Deterministic routing between Host-RAM image parking, `StreamingDiskEvictor`, and drop (`#846`). -/
+def decidePromptParkRoute (mode : PromptParkMode) (fit : PromptParkFit) (hasDisk : Bool) :
+    PromptParkRoute :=
+  match mode with
+  | .image =>
+    match fit with
+    | .exceedsTotalBudget => .drop
+    | _ => .ramImage
+  | .stream =>
+    if hasDisk then .streamDisk
+    else match fit with
+      | .exceedsTotalBudget => .drop
+      | _ => .ramImage
+  | .auto =>
+    match fit with
+    | .exceedsTotalBudget => if hasDisk then .streamDisk else .drop
+    | _ => .ramImage
+
+/-- Bounded streaming staging buffer cap (`4 KiB ≤ cap ≤ 32 MiB`, matching `MAX_EVICT_STAGING_BYTES`). -/
+def streamingStagingCap (reqBytes : Nat) : Nat :=
+  min (max reqBytes 4096) (32 * 1024 * 1024)
+
+/-- **Streaming Disk Park Routing, Staging Cap & Disk Budget Theorem (`#846`)**:
+    1. **Typed Fit Separation**: `classifyPromptParkFit` returns `.exceedsTotalBudget` iff
+       `budget = 0 ∨ budget < entry`, separating total-budget impossibility from transient eviction.
+    2. **Mode Routing Conservation**:
+       - `.image` mode NEVER routes to `.streamDisk`.
+       - `.auto` mode rescues `.exceedsTotalBudget` snapshots via `.streamDisk` whenever `hasDisk = true`.
+       - `.stream` mode always routes to `.streamDisk` whenever `hasDisk = true`.
+       - Routing to `.ramImage` implies `fit ≠ .exceedsTotalBudget`; routing to `.streamDisk` implies `hasDisk = true`.
+    3. **Bounded Staging Cap**: `4 KiB ≤ streamingStagingCap reqBytes ≤ 32 MiB` for all `reqBytes`.
+    4. **Disk Budget Consistency (`#830`)**: Enqueuing `entryBytes` under
+       `totalDisk + queuedWrite + openRead + entryBytes ≤ diskBudget` preserves the `#830` budget invariant. -/
+theorem streaming_disk_park_routing_and_staging_cap_846
+    (entryBytes usedBytes budgetBytes reqBytes totalDisk queuedWrite openRead diskBudget : Nat)
+    (mode : PromptParkMode) (fit : PromptParkFit) (hasDisk : Bool)
+    (hDisk : totalDisk + queuedWrite + openRead + entryBytes ≤ diskBudget) :
+    (classifyPromptParkFit entryBytes usedBytes budgetBytes = .exceedsTotalBudget ↔
+      budgetBytes = 0 ∨ budgetBytes < entryBytes) ∧
+    (decidePromptParkRoute .image fit hasDisk ≠ .streamDisk) ∧
+    (decidePromptParkRoute .auto .exceedsTotalBudget true = .streamDisk) ∧
+    (decidePromptParkRoute .stream fit true = .streamDisk) ∧
+    (decidePromptParkRoute mode fit hasDisk = .ramImage → fit ≠ .exceedsTotalBudget) ∧
+    (decidePromptParkRoute mode fit hasDisk = .streamDisk → hasDisk = true) ∧
+    (4096 ≤ streamingStagingCap reqBytes ∧ streamingStagingCap reqBytes ≤ 32 * 1024 * 1024) ∧
+    (totalDisk + (queuedWrite + entryBytes) + openRead ≤ diskBudget) := by
+  refine ⟨?_, ?_, rfl, rfl, ?_, ?_, ?_, ?_⟩
+  · unfold classifyPromptParkFit
+    by_cases h0 : budgetBytes = 0 ∨ budgetBytes < entryBytes
+    · have hb : (budgetBytes = 0 || budgetBytes < entryBytes) = true := by
+        cases h0 with
+        | inl h => simp [h]
+        | inr h => simp [h]
+      simp [hb, h0]
+    · have hb : (budgetBytes = 0 || budgetBytes < entryBytes) = false := by
+        simp [Bool.or_eq_false_iff]; omega
+      simp only [hb, Bool.false_eq_true, ↓reduceIte]
+      split <;> simp [h0]
+  · cases fit <;> cases hasDisk <;> decide
+  · intro hRam
+    cases mode <;> cases fit <;> cases hasDisk <;> simp_all [decidePromptParkRoute]
+  · intro hStream
+    cases mode <;> cases fit <;> cases hasDisk <;> simp_all [decidePromptParkRoute]
+  · unfold streamingStagingCap
+    omega
+  · omega
+
 end LeanSonic.Proofs

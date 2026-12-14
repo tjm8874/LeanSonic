@@ -1,0 +1,67 @@
+{
+  "issue": 846,
+  "date": "2026-12-14",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "model": "Qwen4-35B-A3B NVFP4 PresetB-Q6Q8 (40/40 VRAM)",
+  "decision": "KEEP",
+  "lean_theorem": "LeanSonic.Proofs.streaming_disk_park_routing_and_staging_cap_846",
+  "lean_theorems_total": 3246,
+  "memcheck_padding_65536_errors": 0,
+  "parity_3way_0ulp": {
+    "nvfp4_131k": {
+      "tokens": 131072,
+      "snap_bytes": 905892056,
+      "tight_ram_budget_mib": 256,
+      "pre_rejected": 0,
+      "disk_evictions": 1,
+      "disk_restores": 1,
+      "yields": 26,
+      "rss_delta_kib": 0,
+      "zero_ulp_3way": true
+    },
+    "fp16_64k": {
+      "tokens": 65536,
+      "snap_bytes": 1451151576,
+      "tight_ram_budget_mib": 256,
+      "pre_rejected": 0,
+      "disk_evictions": 1,
+      "disk_restores": 1,
+      "yields": 43,
+      "rss_delta_kib": 128,
+      "zero_ulp_3way": true
+    }
+  },
+  "c4_abba6": {
+    "fp16_64k": {
+      "snap_bytes": 1451151576,
+      "max_stall_ram_ms": 286.21,
+      "max_stall_stream_ms": 117.04,
+      "max_stall_delta_pct": -59.11,
+      "max_stall_wins": "6/6",
+      "rss_peak_delta_ram_mib": 1383.9,
+      "rss_peak_delta_stream_mib": 0.0,
+      "rss_wins": "6/6",
+      "yields": 43,
+      "zero_ulp_fg_decode": true
+    },
+    "nvfp4_64k": {
+      "snap_bytes": 486461656,
+      "max_stall_ram_ms": 109.18,
+      "max_stall_stream_ms": 96.00,
+      "max_stall_delta_pct": -12.07,
+      "max_stall_wins": "6/6",
+      "rss_peak_delta_ram_mib": 463.9,
+      "rss_peak_delta_stream_mib": 0.0,
+      "rss_wins": "6/6",
+      "yields": 14,
+      "zero_ulp_fg_decode": true
+    }
+  },
+  "e2e_blackbox_cli": {
+    "invalid_mode_rejected": true,
+    "empty_disk_dir_rejected": true,
+    "linux_tmpfs_rejected": true,
+    "zero_dir_created_on_tmpfs": true
+  }
+}
