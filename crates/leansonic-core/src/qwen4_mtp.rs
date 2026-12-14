@@ -2419,7 +2419,11 @@ impl Qwen4GpuEngine {
                 (&mut ki8_attn as *mut i32).cast(),
                 (&mut sel_ptr as *mut CUdeviceptr).cast(),
             ];
-            self.launch_pdl(self.fns.qsa_attn_decode, 2, 32, 256, &mut a2)?;
+            if sel_ptr != 0 && self.use_qsa_nvfp4_tc_decode() {
+                self.launch_pdl(self.fns.qsa_attn_decode_nvfp4_tc, 2, 32, 128, &mut a2)?;
+            } else {
+                self.launch_pdl(self.fns.qsa_attn_decode, 2, 32, 256, &mut a2)?;
+            }
             let fuse_o_i8 = matches!(
                 o_proj,
                 DenseWeight::BlockQuant(dense_quant::BlockQuantGpu {
@@ -2442,7 +2446,7 @@ impl Qwen4GpuEngine {
                 (&mut osc as *mut CUdeviceptr).cast(),
                 (&mut r_flags as *mut i32).cast(),
             ];
-            self.launch_pdl(self.fns.qsa_attn_reduce, 16, 1, 256, &mut a3)?;
+            self.launch_pdl(self.qsa_reduce_s32_fn(fuse_o_i8), 16, 1, 256, &mut a3)?;
             if let DenseWeight::BlockQuant(bq_o) = o_proj {
                 let (xq_p, xs_p) = if fuse_o_i8 {
                     (self.d_flist_xq.ptr, self.d_flist_xsc.ptr)
@@ -4889,7 +4893,16 @@ impl Qwen4GpuEngine {
                             (&mut ki8 as *mut i32).cast(),
                             (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                         ];
-                        if !self.verify_sparse_active && b >= 2 && b.is_multiple_of(2) {
+                        if self.verify_sparse_active && self.use_qsa_nvfp4_tc_decode() {
+                            self.launch_pdl_3d(
+                                self.fns.qsa_attn_decode_nvfp4_tc,
+                                2,
+                                32,
+                                b as u32,
+                                128,
+                                &mut a2,
+                            )?;
+                        } else if !self.verify_sparse_active && b >= 2 && b.is_multiple_of(2) {
                             self.launch_pdl_3d(
                                 self.fns.qsa_attn_verify_dense_2q,
                                 2,
@@ -4933,7 +4946,13 @@ impl Qwen4GpuEngine {
                             (&mut osc as *mut CUdeviceptr).cast(),
                             (&mut r_flags as *mut i32).cast(),
                         ];
-                        self.launch_pdl(self.fns.qsa_attn_reduce, 16, b as u32, 256, &mut a3)?;
+                        self.launch_pdl(
+                            self.qsa_reduce_s32_fn(fuse_o_i8),
+                            16,
+                            b as u32,
+                            256,
+                            &mut a3,
+                        )?;
                         if let Some(pf_ref) = self.pf_scratch.as_ref() {
                             if fuse_o_i8 {
                                 pf_ref.x_q8_src.set(pf_attn_out);

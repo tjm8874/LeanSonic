@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "issue": 870,
+  "date_utc": "2026-12-14",
+  "model": "Qwen4-35B-A3B",
+  "kv_mode": "nvfp4",
+  "hardware": [
+    "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "NVIDIA GeForce RTX 5070 Ti"
+  ],
+  "pro5000_abba_n6": {
+    "16K_Solo_NVFP4": {
+      "base_tok_s": 258.10,
+      "tc_tok_s": 269.20,
+      "delta_pct": 4.30,
+      "wins": 6,
+      "trials": 6,
+      "a": [258.2, 258.1, 258.1, 258.1, 258.1, 258.0],
+      "b": [269.0, 269.1, 269.1, 269.4, 269.2, 269.4]
+    },
+    "16K_DF2_NVFP4": {
+      "base_tok_s": 663.77,
+      "tc_tok_s": 686.20,
+      "delta_pct": 3.38,
+      "wins": 6,
+      "trials": 6,
+      "a": [667.2, 663.1, 664.5, 664.1, 656.8, 666.9],
+      "b": [685.1, 691.6, 684.6, 688.0, 683.6, 684.3]
+    },
+    "C4_16K_Solo_NVFP4": {
+      "base_tok_s": 578.87,
+      "tc_tok_s": 611.13,
+      "delta_pct": 5.57,
+      "wins": 6,
+      "trials": 6,
+      "a": [578.9, 578.8, 578.9, 579.1, 578.8, 578.7],
+      "b": [611.0, 611.0, 611.4, 611.3, 611.2, 610.9]
+    },
+    "Short_Solo_NVFP4": {
+      "base_tok_s": 297.50,
+      "tc_tok_s": 297.90,
+      "delta_pct": 0.13,
+      "wins": 4,
+      "trials": 6,
+      "a": [297.1, 297.9, 297.4, 297.3, 297.3, 298.0],
+      "b": [297.8, 297.6, 298.3, 298.4, 297.6, 297.7]
+    }
+  },
+  "kernel_microbench_us": {
+    "pro5000_b1": {"simt": 25.93, "tc": 15.46, "speedup": 1.68, "reduce_old": 4.10, "reduce_s32_i8": 3.60},
+    "pro5000_b8": {"simt": 56.70, "tc": 29.15, "speedup": 1.95, "reduce_old": 4.30, "reduce_s32_i8": 4.06},
+    "rtx5070ti_b1": {"simt": 22.46, "tc": 13.22, "speedup": 1.70, "reduce_old": 3.53, "reduce_s32_i8": 3.11},
+    "rtx5070ti_b8": {"simt": 62.84, "tc": 29.94, "speedup": 2.10, "reduce_old": 3.77, "reduce_s32_i8": 3.60}
+  },
+  "eval_kld_4224_vs_fp16_kv": {
+    "rows": 2111,
+    "ref_ppl": 5.1367,
+    "nvfp4_simt": {"ppl": 5.1502, "mean_kld": 0.017901, "median_kld": 0.005081, "max_kld": 1.711270, "top1": 0.955471},
+    "nvfp4_tc": {"ppl": 5.1582, "mean_kld": 0.017709, "median_kld": 0.004869, "max_kld": 1.464121, "top1": 0.952629}
+  },
+  "gates": {
+    "lean_theorems": 3394,
+    "stack_bytes": 0,
+    "local_bytes": 0,
+    "regs_max": 128,
+    "smem_bytes": 16224,
+    "memcheck_errors": 0,
+    "parity_0ulp": true
+  }
+}

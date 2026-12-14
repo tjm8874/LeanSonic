@@ -1234,14 +1234,25 @@ impl Qwen4GpuEngine {
                             (&mut ki8 as *mut i32).cast(),
                             (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch_pdl_3d(
-                            self.fns.ms_qsa_attn_decode,
-                            2,
-                            32,
-                            c as u32,
-                            256,
-                            &mut a2,
-                        )?;
+                        if sel_batch_ptr != 0 && self.use_qsa_nvfp4_tc_decode() {
+                            self.launch_pdl_3d(
+                                self.fns.ms_qsa_attn_decode_nvfp4_tc,
+                                2,
+                                32,
+                                c as u32,
+                                128,
+                                &mut a2,
+                            )?;
+                        } else {
+                            self.launch_pdl_3d(
+                                self.fns.ms_qsa_attn_decode,
+                                2,
+                                32,
+                                c as u32,
+                                256,
+                                &mut a2,
+                            )?;
+                        }
                         let mut qg = pf_q_gate;
                         let mut out = pf_attn_out;
                         let mut oq = if fuse_qsa_i8 { pf_flist_xq } else { 0 };
@@ -1256,7 +1267,13 @@ impl Qwen4GpuEngine {
                             (&mut osc as *mut CUdeviceptr).cast(),
                             (&mut r_flags as *mut i32).cast(),
                         ];
-                        self.launch_pdl(self.fns.qsa_attn_reduce, 16, c as u32, 256, &mut a3)?;
+                        self.launch_pdl(
+                            self.qsa_reduce_s32_fn(fuse_qsa_i8),
+                            16,
+                            c as u32,
+                            256,
+                            &mut a3,
+                        )?;
                     }
                     if let Some(pf_ref) = self.pf_scratch.as_ref() {
                         if fuse_qsa_i8 {
