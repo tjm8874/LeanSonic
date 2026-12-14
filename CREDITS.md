@@ -1006,3 +1006,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `crates/leansonic-core/src/nvme_prefix_cache.rs`, and Lean 4 padding/length invariant proofs in
   `spec/LeanSonic/Proofs/Sha256BorrowedPadding.lean` were authored completely from scratch for
   LeanSonic with zero external crate dependencies; zero external code was copied.
+
+## Direct-Split NVMe Disk Restore Eliminating Full-Payload Host Copies (`#862`)
+
+- **Clean-room reference:** `vllm-project/vllm` PR `#53133` (Apache-2.0, direct read into caller
+  buffers with short-read detection), `sgl-project/sglang` PR `#55296` (Apache-2.0, fail-closed
+  incomplete-file handling), `jesdga95/basalt` PR `#1944` (MIT), `Niko1221/Strata` PR `#6034`
+  (MIT), *LMCache* (`arXiv:2610.21249`, warm/cold page-cache separation), and *Tutti*
+  (`arXiv:2605.03375`, CPU-mediated offload overhead). `StreamingDiskEvictor::restore_stream_bytes_into_pair`,
+  `DiskRestoreStrategy::DirectSplitRead` in `crates/leansonic-core/src/nvme_prefix_cache.rs`, and
+  the byte-level split/concat equivalence proofs in `spec/LeanSonic/Proofs/DiskRestoreSplitEquiv.lean`
+  were authored completely from scratch for LeanSonic; zero external code was copied.

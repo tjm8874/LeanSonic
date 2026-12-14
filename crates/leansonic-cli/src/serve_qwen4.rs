@@ -5420,4 +5420,697 @@ mod qwen4_668_tests {
         }
         let _ = std::fs::remove_dir_all(&disk_dir);
     }
+
+    #[test]
+    #[ignore = "requires Blackwell GPU + Qwen4 weights via Q4_BENCH_862_WEIGHTS"]
+    fn bench_disk_restore_direct_862() {
+        use leansonic_core::nvme_prefix_cache::{
+            DiskRestoreStrategy, StreamingDiskParkStore, MAX_EVICT_STAGING_BYTES,
+        };
+        use leansonic_core::qwen4_gpu::Qwen4GpuEngine;
+        use leansonic_core::sha256::Sha256Backend;
+        use leansonic_core::sticky_slot::{PromptParkKey, PromptParkMode};
+        use std::path::Path;
+        use std::time::Instant;
+
+        let weights_dir = match std::env::var("Q4_BENCH_862_WEIGHTS") {
+            Ok(v) if !v.is_empty() => v,
+            _ => panic!("set Q4_BENCH_862_WEIGHTS to Qwen4-35B-A3B NVFP4 directory"),
+        };
+        let disk_dir = std::env::var("Q4_BENCH_862_DISK_DIR")
+            .unwrap_or_else(|_| "/tmp/leansonic_bench_862_nvme".to_string());
+        let prompt_len: usize = std::env::var("Q4_BENCH_862_LEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(65_536);
+        let rounds: usize = std::env::var("Q4_BENCH_862_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let alt_restores: usize = std::env::var("Q4_BENCH_862_ALT_RESTORES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20);
+        let mode = std::env::var("Q4_BENCH_862_MODE").unwrap_or_else(|_| "primary".to_string());
+        let arm_only = std::env::var("Q4_BENCH_862_ARM").ok();
+
+        let _ = std::fs::remove_dir_all(&disk_dir);
+        let max_ctx = (prompt_len + 1024).div_ceil(256) * 256;
+        let max_slots = if mode == "c4" { 4 } else { 1 };
+        let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&weights_dir), max_ctx)
+            .expect("load Qwen4GpuEngine for #862");
+        gpu.init_slots(max_slots).expect("init_slots for #862");
+        let df2_loaded = if let Ok(df2_dir) = std::env::var("Q4_BENCH_862_DF2_DIR") {
+            if !df2_dir.is_empty() {
+                gpu.load_dflash2(Some(Path::new(&df2_dir)))
+                    .expect("load_dflash2 for #862")
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let gdn_mode = GdnRestQuantMode::ExactFp32;
+        let kv_label = gpu.kv_mode_label().to_string();
+        let kv_is_nvfp4 = gpu.kv_is_nvfp4();
+
+        // Safe Linux `/proc/self/*` telemetry helpers (zero unsafe FFI)
+        let read_vm_rss_kib = || -> u64 {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmRSS:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        };
+        // Returns (minflt, cpu_ticks_user_plus_sys)
+        let read_proc_stat = || -> (u64, u64) {
+            let Ok(s) = std::fs::read_to_string("/proc/self/stat") else {
+                return (0, 0);
+            };
+            let Some(rparen) = s.rfind(')') else {
+                return (0, 0);
+            };
+            let fields: Vec<&str> = s[rparen + 2..].split_whitespace().collect();
+            // After comm+space: index 0 is state (field 3), so field 10=minflt is idx 7,
+            // field 14=utime is idx 11, field 15=stime is idx 12.
+            let minflt = fields
+                .get(7)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let utime = fields
+                .get(11)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let stime = fields
+                .get(12)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            (minflt, utime + stime)
+        };
+        let read_proc_io_read_bytes = || -> u64 {
+            std::fs::read_to_string("/proc/self/io")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("read_bytes:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        };
+        let vram_used_bytes = |g: &Qwen4GpuEngine| -> usize {
+            g.vram_mem_info()
+                .map(|(free, total)| total.saturating_sub(free))
+                .unwrap_or(0)
+        };
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            v[v.len() / 2]
+        };
+        let p95 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let idx = ((v.len() as f64) * 0.95).ceil() as usize;
+            v[idx.saturating_sub(1).min(v.len() - 1)]
+        };
+
+        println!(
+            "[862-INIT] mode={mode} kv={kv_label} len={prompt_len} rounds={rounds} \
+             alt_restores={alt_restores} df2={df2_loaded} gdn={gdn_mode:?}"
+        );
+
+        let p_a: Vec<u32> = (0..prompt_len)
+            .map(|i| 500 + ((i.wrapping_mul(131) + 7) % 12_000) as u32)
+            .collect();
+        let p_b: Vec<u32> = (0..prompt_len)
+            .map(|i| 13_000 + ((i.wrapping_mul(137) + 19) % 12_000) as u32)
+            .collect();
+        let suffix_128: Vec<u32> = (0..128).map(|i| 28_000 + i as u32).collect();
+        let mut p_a_ext = p_a.clone();
+        p_a_ext.extend_from_slice(&suffix_128);
+        let mut p_b_ext = p_b.clone();
+        p_b_ext.extend_from_slice(&suffix_128);
+
+        // 1. Seed cold reference & verify 3-way 0-ULP parity (Cold == RAM == Disk(Legacy) == Disk(Direct))
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &p_a, false).unwrap();
+        let seed_a = gpu.park_slot_snapshot(0, gdn_mode).expect("seed_a");
+        let snap_bytes = seed_a.resident_bytes();
+        let cold_tok0 = gpu.prefill_slot_chunk(0, &suffix_128, true).unwrap();
+        let cold_sha = f32_slice_sha256(&gpu.read_logits().unwrap());
+        let mut cold_seq = vec![cold_tok0];
+        let mut cur = cold_tok0;
+        for _ in 0..7 {
+            cur = gpu.forward_batch_decode_slots(&[0], &[cur]).unwrap()[0];
+            cold_seq.push(cur);
+        }
+
+        let mut store = StreamingDiskParkStore::open_checked(
+            &disk_dir,
+            16 * 1024 * 1024 * 1024,
+            MAX_EVICT_STAGING_BYTES,
+            100,
+            false,
+        )
+        .unwrap();
+        let key_a = PromptParkKey::from_tokens_with_loop("qwen4", &kv_label, &p_a, "", 1);
+        gpu.restore_slot_snapshot(0, &seed_a, gdn_mode).unwrap();
+        let rcpt_a = gpu
+            .stream_park_slot_to_disk(0, gdn_mode, &mut store, key_a, p_a.clone(), |_| Ok(()))
+            .unwrap();
+
+        for (label, strat) in [
+            ("LegacyDoubleCopy", DiskRestoreStrategy::LegacyDoubleCopy),
+            ("DirectSplitRead", DiskRestoreStrategy::DirectSplitRead),
+        ] {
+            store.set_restore_strategy(strat);
+            let (reuse_len, snap_r, _) = store
+                .restore_longest_prefix_respelled_matching(
+                    "qwen4",
+                    &kv_label,
+                    &p_a_ext,
+                    "",
+                    1,
+                    None,
+                    |_| true,
+                )
+                .unwrap()
+                .expect("disk restore hit");
+            assert_eq!(reuse_len, prompt_len);
+            assert_eq!(
+                leansonic_core::sha256::sha256_hex(&snap_r.kv_bytes),
+                leansonic_core::sha256::sha256_hex(&seed_a.kv_bytes),
+                "{label} kv_bytes SHA mismatch"
+            );
+            assert_eq!(
+                leansonic_core::sha256::sha256_hex(&snap_r.recurrent_bytes),
+                leansonic_core::sha256::sha256_hex(&seed_a.recurrent_bytes),
+                "{label} recurrent_bytes SHA mismatch"
+            );
+            gpu.restore_slot_snapshot(0, &snap_r, gdn_mode).unwrap();
+            let d_tok0 = gpu.prefill_slot_chunk(0, &suffix_128, true).unwrap();
+            let d_sha = f32_slice_sha256(&gpu.read_logits().unwrap());
+            let mut d_seq = vec![d_tok0];
+            cur = d_tok0;
+            for _ in 0..7 {
+                cur = gpu.forward_batch_decode_slots(&[0], &[cur]).unwrap()[0];
+                d_seq.push(cur);
+            }
+            assert_eq!(d_sha, cold_sha, "{label} 0-ULP logits mismatch");
+            assert_eq!(d_seq, cold_seq, "{label} token IDs mismatch");
+        }
+        println!(
+            "[862-PARITY kv={kv_label} len={prompt_len} snap={snap_bytes}B kv={}B rec={}B] \
+             Cold == Disk(Legacy) == Disk(Direct): 100% 0-ULP PASS | footer={}",
+            seed_a.kv_bytes.len(),
+            seed_a.recurrent_bytes.len(),
+            rcpt_a.payload_sha256
+        );
+
+        if mode == "sanitizer" {
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            return;
+        }
+
+        // LD_PRELOAD trace-only mode: run N restores for a single arm so external allocator
+        // tracer measures exact large-malloc count and peak simultaneous live bytes!
+        if mode == "trace_only" {
+            let strat = if arm_only.as_deref() == Some("A") {
+                DiskRestoreStrategy::LegacyDoubleCopy
+            } else {
+                DiskRestoreStrategy::DirectSplitRead
+            };
+            store.set_restore_strategy(strat);
+            store.set_sha256_backend(Sha256Backend::Auto);
+            // Drop seed_a so trace reflects pure restore allocations
+            drop(seed_a);
+            println!("[862-TRACE-BEGIN arm={:?}]", strat);
+            for _ in 0..5 {
+                let (_, snap_r, _) = store
+                    .restore_longest_prefix_respelled_matching(
+                        "qwen4",
+                        &kv_label,
+                        &p_a_ext,
+                        "",
+                        1,
+                        None,
+                        |_| true,
+                    )
+                    .unwrap()
+                    .expect("disk hit");
+                assert_eq!(snap_r.resident_bytes(), snap_bytes);
+                drop(snap_r);
+            }
+            println!("[862-TRACE-END arm={:?}]", strat);
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            return;
+        }
+
+        // 2. Standalone Restore ABBA (2x2 matrix: #861 Legacy vs SHA-NI x #862 Legacy vs Direct, Warm & Cold)
+        struct RestoreSample {
+            read_ms: f64,
+            sha_ms: f64,
+            copy_ms: f64,
+            cpu_wall_ms: f64,
+            h2d_ms: f64,
+            ttft_ms: f64,
+            minflt: u64,
+            cpu_ticks: u64,
+            io_read_bytes: u64,
+            rss_delta_mib: f64,
+            vram_delta_bytes: isize,
+        }
+        let run_one_restore = |store: &mut StreamingDiskParkStore,
+                               gpu: &mut Qwen4GpuEngine,
+                               sha_backend: Sha256Backend,
+                               strat: DiskRestoreStrategy,
+                               cold_cache: bool|
+         -> RestoreSample {
+            store.set_sha256_backend(sha_backend);
+            store.set_restore_strategy(strat);
+            if cold_cache {
+                store.drop_all_page_caches();
+            }
+            let (mf0, ct0) = read_proc_stat();
+            let io0 = read_proc_io_read_bytes();
+            let rss0 = read_vm_rss_kib();
+            let vram0 = vram_used_bytes(gpu);
+            let t0 = Instant::now();
+            let (_, snap_r, _) = store
+                .restore_longest_prefix_respelled_matching(
+                    "qwen4",
+                    &kv_label,
+                    &p_a_ext,
+                    "",
+                    1,
+                    None,
+                    |_| true,
+                )
+                .unwrap()
+                .expect("disk hit");
+            let cpu_wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let rss_peak = read_vm_rss_kib().max(rss0);
+            let tm = store.last_restore_timings();
+            let t_h2d = Instant::now();
+            gpu.restore_slot_snapshot(0, &snap_r, gdn_mode).unwrap();
+            let h2d_ms = t_h2d.elapsed().as_secs_f64() * 1e3;
+            drop(snap_r);
+            let tok0 = gpu.prefill_slot_chunk(0, &suffix_128, true).unwrap();
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(tok0, cold_tok0);
+            let vram1 = vram_used_bytes(gpu);
+            let (mf1, ct1) = read_proc_stat();
+            let io1 = read_proc_io_read_bytes();
+            RestoreSample {
+                read_ms: tm.read_ms,
+                sha_ms: tm.sha_ms,
+                copy_ms: tm.copy_ms,
+                cpu_wall_ms,
+                h2d_ms,
+                ttft_ms,
+                minflt: mf1.saturating_sub(mf0),
+                cpu_ticks: ct1.saturating_sub(ct0),
+                io_read_bytes: io1.saturating_sub(io0),
+                rss_delta_mib: (rss_peak.saturating_sub(rss0) as f64) / 1024.0,
+                vram_delta_bytes: vram1 as isize - vram0 as isize,
+            }
+        };
+
+        if mode == "primary" || mode == "standalone" {
+            let sha_configs: &[(&str, Sha256Backend)] = if mode == "primary" {
+                &[
+                    ("sha_legacy", Sha256Backend::LegacyAllocScalar),
+                    ("sha_shani", Sha256Backend::Auto),
+                ]
+            } else {
+                &[("sha_shani", Sha256Backend::Auto)]
+            };
+
+            // Warmup
+            let _ = run_one_restore(
+                &mut store,
+                &mut gpu,
+                Sha256Backend::Auto,
+                DiskRestoreStrategy::DirectSplitRead,
+                false,
+            );
+
+            for &(sha_name, sha_backend) in sha_configs {
+                for &(cache_name, is_cold) in &[("warm", false), ("cold", true)] {
+                    let (mut cw0, mut cw1) = (Vec::new(), Vec::new());
+                    let (mut tt0, mut tt1) = (Vec::new(), Vec::new());
+                    let (mut rd0, mut rd1) = (Vec::new(), Vec::new());
+                    let (mut sh0, mut sh1) = (Vec::new(), Vec::new());
+                    let (mut cp0, mut cp1) = (Vec::new(), Vec::new());
+                    let (mut h20, mut h21) = (Vec::new(), Vec::new());
+                    let (mut mf0, mut mf1) = (Vec::new(), Vec::new());
+                    let (mut ct0, mut ct1) = (Vec::new(), Vec::new());
+                    let (mut io0, mut io1) = (Vec::new(), Vec::new());
+                    let (mut rss0, mut rss1) = (Vec::new(), Vec::new());
+                    let mut max_vram_delta: isize = 0;
+                    let mut wins_cpu = 0usize;
+                    let mut wins_ttft = 0usize;
+
+                    for r in 0..rounds {
+                        let (a, b) = if r % 2 == 0 {
+                            let a = run_one_restore(
+                                &mut store,
+                                &mut gpu,
+                                sha_backend,
+                                DiskRestoreStrategy::LegacyDoubleCopy,
+                                is_cold,
+                            );
+                            let b = run_one_restore(
+                                &mut store,
+                                &mut gpu,
+                                sha_backend,
+                                DiskRestoreStrategy::DirectSplitRead,
+                                is_cold,
+                            );
+                            (a, b)
+                        } else {
+                            let b = run_one_restore(
+                                &mut store,
+                                &mut gpu,
+                                sha_backend,
+                                DiskRestoreStrategy::DirectSplitRead,
+                                is_cold,
+                            );
+                            let a = run_one_restore(
+                                &mut store,
+                                &mut gpu,
+                                sha_backend,
+                                DiskRestoreStrategy::LegacyDoubleCopy,
+                                is_cold,
+                            );
+                            (a, b)
+                        };
+                        if b.cpu_wall_ms < a.cpu_wall_ms {
+                            wins_cpu += 1;
+                        }
+                        if b.ttft_ms < a.ttft_ms {
+                            wins_ttft += 1;
+                        }
+                        cw0.push(a.cpu_wall_ms);
+                        cw1.push(b.cpu_wall_ms);
+                        tt0.push(a.ttft_ms);
+                        tt1.push(b.ttft_ms);
+                        rd0.push(a.read_ms);
+                        rd1.push(b.read_ms);
+                        sh0.push(a.sha_ms);
+                        sh1.push(b.sha_ms);
+                        cp0.push(a.copy_ms);
+                        cp1.push(b.copy_ms);
+                        h20.push(a.h2d_ms);
+                        h21.push(b.h2d_ms);
+                        mf0.push(a.minflt as f64);
+                        mf1.push(b.minflt as f64);
+                        ct0.push(a.cpu_ticks as f64);
+                        ct1.push(b.cpu_ticks as f64);
+                        io0.push(a.io_read_bytes as f64 / (1024.0 * 1024.0));
+                        io1.push(b.io_read_bytes as f64 / (1024.0 * 1024.0));
+                        rss0.push(a.rss_delta_mib);
+                        rss1.push(b.rss_delta_mib);
+                        max_vram_delta = max_vram_delta.max(b.vram_delta_bytes);
+                    }
+                    let mcw0 = med(&mut cw0);
+                    let mcw1 = med(&mut cw1);
+                    let mtt0 = med(&mut tt0);
+                    let mtt1 = med(&mut tt1);
+                    let ptt0 = p95(&mut tt0);
+                    let ptt1 = p95(&mut tt1);
+                    println!(
+                    "[862-STANDALONE {sha_name} {cache_name} kv={kv_label} len={prompt_len} df2={df2_loaded}] \
+                     cpu_wall: {mcw0:.2} -> {mcw1:.2} ms ({:+.2}%, {wins_cpu}/{rounds}) | \
+                     ttft_med: {mtt0:.2} -> {mtt1:.2} ms ({:+.2}%, {wins_ttft}/{rounds}) | \
+                     ttft_p95: {ptt0:.2} -> {ptt1:.2} ms ({:+.2}%) | \
+                     read={:.1}->{:.1}ms sha={:.1}->{:.1}ms copy={:.1}->{:.1}ms h2d={:.1}->{:.1}ms | \
+                     minflt={:.0}->{:.0} cpu_ticks={:.0}->{:.0} io_read_mib={:.1}->{:.1} rss_d={:.1}->{:.1}MiB vram_d={max_vram_delta}B",
+                    (mcw1 - mcw0) / mcw0 * 100.0,
+                    (mtt1 - mtt0) / mtt0 * 100.0,
+                    (ptt1 - ptt0) / ptt0 * 100.0,
+                    med(&mut rd0),
+                    med(&mut rd1),
+                    med(&mut sh0),
+                    med(&mut sh1),
+                    med(&mut cp0),
+                    med(&mut cp1),
+                    med(&mut h20),
+                    med(&mut h21),
+                    med(&mut mf0),
+                    med(&mut mf1),
+                    med(&mut ct0),
+                    med(&mut ct1),
+                    med(&mut io0),
+                    med(&mut io1),
+                    med(&mut rss0),
+                    med(&mut rss1),
+                );
+                }
+            }
+        }
+
+        // 3. Alternating 2-Conversation Q4SlotCacheManager Primary (256 MiB RAM, auto, 20 restores x 6 ABBA)
+        if mode == "primary" || mode == "alt" {
+            let alt_dir = format!("{disk_dir}_alt");
+            let _ = std::fs::remove_dir_all(&alt_dir);
+            let mut mgr = Q4SlotCacheManager::new(1, 256 * 1024 * 1024, kv_is_nvfp4, &kv_label);
+            mgr.gdn_mode = GdnRestQuantMode::ExactFp32;
+            mgr.park_mode = PromptParkMode::Auto;
+            mgr.attach_streaming_disk_park(&alt_dir, 16 * 1024 * 1024 * 1024, false)
+                .unwrap();
+
+            // Prepare seed_b & cold_b_tok0 BEFORE populating Q4SlotCacheManager slot 0.
+            gpu.reset_slot(0).unwrap();
+            let _ = gpu.prefill_slot_chunk(0, &p_b, false).unwrap();
+            let seed_b = gpu.park_slot_snapshot(0, gdn_mode).unwrap();
+            let cold_b_tok0 = gpu.prefill_slot_chunk(0, &suffix_128, true).unwrap();
+
+            // Seed conversation A into slot 0, then acquire B -> auto streams A (>256 MiB) to disk.
+            gpu.restore_slot_snapshot(0, &seed_a, gdn_mode).unwrap();
+            mgr.release_completed(&gpu, 0, p_a.clone());
+            let (s0, r0, _) = mgr
+                .acquire_and_prepare_respelled(&mut gpu, &p_b_ext, None)
+                .unwrap();
+            assert_eq!((s0, r0), (0, 0));
+            // Seed conversation B into slot 0, then acquire A -> auto streams B to disk & restores A!
+            gpu.restore_slot_snapshot(0, &seed_b, gdn_mode).unwrap();
+            mgr.release_completed(&gpu, 0, p_b.clone());
+            let (s1, r1, _) = mgr
+                .acquire_and_prepare_respelled(&mut gpu, &p_a_ext, None)
+                .unwrap();
+            assert_eq!((s1, r1), (0, prompt_len));
+            assert!(mgr.disk_park_evictions >= 2);
+            assert!(mgr.disk_park_restores >= 1);
+            // Reset slot 0 to p_a prefix cleanly for alternating restores
+            gpu.restore_slot_snapshot(0, &seed_a, gdn_mode).unwrap();
+            mgr.release_completed(&gpu, 0, p_a.clone());
+
+            // Alternating restores between B and A reusing both committed disk files (`alt_restores` per round!)
+            let run_alt_round = |mgr: &mut Q4SlotCacheManager,
+                                 gpu: &mut Qwen4GpuEngine,
+                                 strat: DiskRestoreStrategy,
+                                 cold_cache: bool|
+             -> (Vec<f64>, Vec<f64>, u64) {
+                if let Some(ref mut ds) = mgr.disk_park {
+                    ds.set_restore_strategy(strat);
+                    ds.set_sha256_backend(Sha256Backend::Auto);
+                }
+                let mut cpu_ms_v = Vec::with_capacity(alt_restores);
+                let mut ttft_ms_v = Vec::with_capacity(alt_restores);
+                let (mf0, _) = read_proc_stat();
+                for turn in 0..alt_restores {
+                    let (prompt_ext, expected_tok0) = if turn % 2 == 0 {
+                        (&p_b_ext, cold_b_tok0)
+                    } else {
+                        (&p_a_ext, cold_tok0)
+                    };
+                    // Mark slot 0 idle with an unrelated short token so acquire must hit disk_park
+                    // without re-evicting the 64K conversation on every turn.
+                    mgr.slots.release_free(0);
+                    if cold_cache {
+                        if let Some(ref ds) = mgr.disk_park {
+                            ds.drop_all_page_caches();
+                        }
+                    }
+                    let t0 = Instant::now();
+                    let (slot, reuse_len, _) = mgr
+                        .acquire_and_prepare_respelled(gpu, prompt_ext, None)
+                        .unwrap();
+                    assert_eq!((slot, reuse_len), (0, prompt_len));
+                    let cpu_ms = mgr
+                        .disk_park
+                        .as_ref()
+                        .map(|d| d.last_restore_timings().total_ms)
+                        .unwrap_or(0.0);
+                    let tok0 = gpu.prefill_slot_chunk(0, &suffix_128, true).unwrap();
+                    let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    assert_eq!(tok0, expected_tok0);
+                    cpu_ms_v.push(cpu_ms);
+                    ttft_ms_v.push(ttft_ms);
+                }
+                let (mf1, _) = read_proc_stat();
+                (cpu_ms_v, ttft_ms_v, mf1.saturating_sub(mf0))
+            };
+
+            for &(cache_name, is_cold) in &[("warm", false), ("cold", true)] {
+                let (mut a_cpu_all, mut b_cpu_all) = (Vec::new(), Vec::new());
+                let (mut a_ttft_all, mut b_ttft_all) = (Vec::new(), Vec::new());
+                let (mut a_mf, mut b_mf) = (Vec::new(), Vec::new());
+                let mut wins_cpu = 0usize;
+                let mut wins_ttft = 0usize;
+                for r in 0..rounds {
+                    let ((ac, at, am), (bc, bt, bm)) = if r % 2 == 0 {
+                        let a = run_alt_round(
+                            &mut mgr,
+                            &mut gpu,
+                            DiskRestoreStrategy::LegacyDoubleCopy,
+                            is_cold,
+                        );
+                        let b = run_alt_round(
+                            &mut mgr,
+                            &mut gpu,
+                            DiskRestoreStrategy::DirectSplitRead,
+                            is_cold,
+                        );
+                        (a, b)
+                    } else {
+                        let b = run_alt_round(
+                            &mut mgr,
+                            &mut gpu,
+                            DiskRestoreStrategy::DirectSplitRead,
+                            is_cold,
+                        );
+                        let a = run_alt_round(
+                            &mut mgr,
+                            &mut gpu,
+                            DiskRestoreStrategy::LegacyDoubleCopy,
+                            is_cold,
+                        );
+                        (a, b)
+                    };
+                    let mut ac_s = ac.clone();
+                    let mut bc_s = bc.clone();
+                    let mut at_s = at.clone();
+                    let mut bt_s = bt.clone();
+                    if med(&mut bc_s) < med(&mut ac_s) {
+                        wins_cpu += 1;
+                    }
+                    if med(&mut bt_s) < med(&mut at_s) {
+                        wins_ttft += 1;
+                    }
+                    a_cpu_all.extend(ac);
+                    b_cpu_all.extend(bc);
+                    a_ttft_all.extend(at);
+                    b_ttft_all.extend(bt);
+                    a_mf.push(am as f64);
+                    b_mf.push(bm as f64);
+                }
+                let mac = med(&mut a_cpu_all);
+                let mbc = med(&mut b_cpu_all);
+                let mat = med(&mut a_ttft_all);
+                let mbt = med(&mut b_ttft_all);
+                let pat = p95(&mut a_ttft_all);
+                let pbt = p95(&mut b_ttft_all);
+                println!(
+                    "[862-ALT-2CONV {cache_name} kv={kv_label} len={prompt_len} n={}] \
+                     cpu_wall_med: {mac:.2} -> {mbc:.2} ms ({:+.2}%, {wins_cpu}/{rounds}) | \
+                     ttft_med: {mat:.2} -> {mbt:.2} ms ({:+.2}%, {wins_ttft}/{rounds}) | \
+                     ttft_p95: {pat:.2} -> {pbt:.2} ms ({:+.2}%) | minflt/round={:.0}->{:.0}",
+                    rounds * alt_restores,
+                    (mbc - mac) / mac * 100.0,
+                    (mbt - mat) / mat * 100.0,
+                    (pbt - pat) / pat * 100.0,
+                    med(&mut a_mf),
+                    med(&mut b_mf),
+                );
+            }
+
+            // Forced `stream` mode verification
+            mgr.park_mode = PromptParkMode::Stream;
+            mgr.slots.release_free(0);
+            let (_, stream_reuse, _) = mgr
+                .acquire_and_prepare_respelled(&mut gpu, &p_a_ext, None)
+                .unwrap();
+            assert_eq!(stream_reuse, prompt_len);
+            println!(
+                "[862-STREAM-MODE-CHECK] forced stream mode disk hit PASS | reuse_len={stream_reuse} total_disk_restores={}",
+                mgr.disk_park_restores
+            );
+            let _ = std::fs::remove_dir_all(&alt_dir);
+        }
+
+        // 4. C=4 foreground ITL control while slot 3 restores from disk
+        if mode == "c4" {
+            let fg_prompts: Vec<Vec<u32>> = (0..3)
+                .map(|si| (0..256).map(|i| (30_000 + si * 2000 + i) as u32).collect())
+                .collect();
+            let mut fg_init_toks = [0u32; 3];
+            for si in 0..3 {
+                gpu.reset_slot(si).unwrap();
+                fg_init_toks[si] = gpu.prefill_slot_chunk(si, &fg_prompts[si], true).unwrap();
+            }
+            let seed_fg: Vec<_> = (0..3)
+                .map(|si| gpu.park_slot_snapshot(si, gdn_mode).unwrap())
+                .collect();
+            let (mut a_itls, mut b_itls) = (Vec::new(), Vec::new());
+            let mut wins = 0usize;
+            for r in 0..rounds {
+                let mut run_c4 = |strat: DiskRestoreStrategy| -> f64 {
+                    store.set_restore_strategy(strat);
+                    store.set_sha256_backend(Sha256Backend::Auto);
+                    for (si, sf) in seed_fg.iter().enumerate().take(3) {
+                        gpu.restore_slot_snapshot(si, sf, gdn_mode).unwrap();
+                    }
+                    let mut cur_fg = fg_init_toks;
+                    let out0 = gpu.forward_batch_decode_slots(&[0, 1, 2], &cur_fg).unwrap();
+                    cur_fg.copy_from_slice(&out0);
+                    let t_prev = Instant::now();
+                    let (_, snap_r, _) = store
+                        .restore_longest_prefix_respelled_matching(
+                            "qwen4",
+                            &kv_label,
+                            &p_a_ext,
+                            "",
+                            1,
+                            None,
+                            |_| true,
+                        )
+                        .unwrap()
+                        .expect("disk hit");
+                    gpu.restore_slot_snapshot(3, &snap_r, gdn_mode).unwrap();
+                    drop(snap_r);
+                    let _ = gpu.forward_batch_decode_slots(&[0, 1, 2], &cur_fg).unwrap();
+                    t_prev.elapsed().as_secs_f64() * 1e3
+                };
+                let (a, b) = if r % 2 == 0 {
+                    (
+                        run_c4(DiskRestoreStrategy::LegacyDoubleCopy),
+                        run_c4(DiskRestoreStrategy::DirectSplitRead),
+                    )
+                } else {
+                    let b = run_c4(DiskRestoreStrategy::DirectSplitRead);
+                    let a = run_c4(DiskRestoreStrategy::LegacyDoubleCopy);
+                    (a, b)
+                };
+                if b < a {
+                    wins += 1;
+                }
+                a_itls.push(a);
+                b_itls.push(b);
+            }
+            let pa = p95(&mut a_itls);
+            let pb = p95(&mut b_itls);
+            println!(
+                "[862-C4-FG-ITL kv={kv_label} len={prompt_len} rounds={rounds}] \
+                 fg_itl_p95: {pa:.2} -> {pb:.2} ms ({:+.2}%, {wins}/{rounds})",
+                (pb - pa) / pa * 100.0
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&disk_dir);
+    }
 }
