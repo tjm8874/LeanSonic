@@ -48,4 +48,5 @@ import LeanSonic.Proofs.PtxKernelSafety
 import LeanSonic.Proofs.BitExactKernelEquiv
 import LeanSonic.Proofs.Fp4FormatEquiv
 import LeanSonic.Proofs.StreamingLexerEquiv
+import LeanSonic.Proofs.NvencKvBijection
 import LeanSonic.Proofs.ChangeImpactAndNonInterference

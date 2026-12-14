@@ -201,6 +201,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     free capacity, wiring bounded-RAM (`<= 32 MiB`) `StreamingDiskEvictor` directly into
     `Q4SlotCacheManager`, and adding `--prompt-park-mode auto|stream|image` with Lean 4 routing
     & staging-cap proofs; zero external code copied.
+  - **KVFetcher/KVCodec** (`arXiv:2602.09725`), **LLM.265/VcLLM** (`arXiv:2407.00467`), and
+    **SplitZip** (`arXiv:2605.01708`) (Issue `#803`): evaluated bit-exact `YUV444 + HEVC lossless`
+    resting KV swap-out on 9th-gen Blackwell NVENC 13.0 (`NvencKvBijection.lean` formal proofs +
+    `bench_nvenc_kv_ceilings_803` + `docs/benchmarks/nvenc_lossless_kv_803_20261214.{md,json}`);
+    withdrawn per Ceilings-First `< 1.50×` rule after confirming `0.78×–0.93×` expansion on real
+    `Qwen4-35B-A3B` FP16/BF16 KV; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
