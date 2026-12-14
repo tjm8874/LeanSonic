@@ -481,4 +481,46 @@ theorem mutation_divergent_syncthreads_rejected_769 :
   unfold uniformBarrierSafe ptxMaxCtaThreads ptxWarpSize ptxMaxNamedBarriers
   decide
 
+-- ============================================================================
+-- 8. CUDA Graph Exec Lifecycle & Pre-Destroy Stream Sync Safety (#913)
+-- ============================================================================
+
+/-- Execution lifecycle state of a captured `CUgraphExec` on `compute_stream` (#913). -/
+structure GraphExecLifecycleState where
+  alive : Bool
+  inFlight : Bool
+  deriving Repr, DecidableEq
+
+/-- Operations performed on a `CapturedGraphExec` handle (#913). -/
+inductive GraphExecOp where
+  | replayAsync
+  | streamSync
+  | execDestroy
+  deriving Repr, DecidableEq
+
+/-- A lifecycle transition is race-free iff `replayAsync` runs on an `alive` handle,
+    `streamSync` drains `inFlight` work, and `execDestroy` NEVER executes while `inFlight = true`. -/
+def graphOpSafe (s : GraphExecLifecycleState) : GraphExecOp → Prop
+  | .replayAsync => s.alive = true
+  | .streamSync => True
+  | .execDestroy => s.alive = true ∧ s.inFlight = false
+
+def graphOpStep (s : GraphExecLifecycleState) : GraphExecOp → GraphExecLifecycleState
+  | .replayAsync => { s with inFlight := true }
+  | .streamSync => { s with inFlight := false }
+  | .execDestroy => { alive := false, inFlight := false }
+
+/-- **Theorem (`cuda_graph_drop_after_sync_safe_913`, Issue #913)**:
+    1. Hot-path `replayAsync` requires zero prior `streamSync` (`inFlight` may be `true` or `false`).
+    2. `CapturedGraphExec::drop` executing `streamSync` before `execDestroy` is unconditionally
+       race-free from any `alive = true` state (whether `inFlight = true` or `false`).
+    3. Destroying an `inFlight = true` graph without prior `streamSync` (pre-`#913` bug) is
+       strictly rejected by `graphOpSafe`. -/
+theorem cuda_graph_drop_after_sync_safe_913 (inFl : Bool) :
+    let s0 : GraphExecLifecycleState := { alive := true, inFlight := inFl }
+    graphOpSafe s0 .replayAsync ∧
+    graphOpSafe (graphOpStep s0 .streamSync) .execDestroy ∧
+    ¬ graphOpSafe { alive := true, inFlight := true } .execDestroy := by
+  cases inFl <;> simp [graphOpSafe, graphOpStep]
+
 end LeanSonic.Proofs.PtxKernelSafety

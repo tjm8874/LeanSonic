@@ -1234,6 +1234,7 @@ pub struct Qwen4GpuEngine {
     d_logits_dirty_allow_bitset: Option<DeviceBuf>,
     allow_bitset_active: bool,
     slot_masks: slot_masks_897::Q4SlotMaskBank,
+    pub(crate) suffix_cursors: crate::spec_curvek::Q4SlotSuffixBank,
     // Runtime state
     zero_centered: i32,
     /// QSA KV cache mode: `0` = FP16, `1` = INT8, `2` = NVFP4 (4-bit E2M1 + per-32 FP16 scale, #543).
@@ -1388,6 +1389,7 @@ impl Qwen4GpuEngine {
         self.mtp_tree_rescues = 0;
         self.suffix_copy_streak = 0;
         self.suffix_copy_cooldown = 0;
+        self.suffix_cursors.clear_slot(self.active_slot);
         let prev_pos = self.pos;
         self.pos = 0;
         self.ple_prev1 = Q4_PLE_EOS_ID;

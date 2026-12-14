@@ -306,6 +306,7 @@ impl Qwen4GpuEngine {
         }
         self.active_slot = if self.active_slot == 0 { slot } else { 0 };
         self.swap_slot_mask_state(slot);
+        self.suffix_cursors.swap_with_slot0(slot);
         let s = &mut self.extra_slots[slot - 1];
         core::mem::swap(&mut self.pos, &mut s.pos);
         core::mem::swap(&mut self.ple_prev1, &mut s.ple_prev1);

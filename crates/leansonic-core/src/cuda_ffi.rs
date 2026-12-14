@@ -2800,6 +2800,10 @@ impl Drop for CapturedGraphExec {
     fn drop(&mut self) {
         unsafe {
             if !self.exec.is_null() {
+                // Issue #913 (TensorFold #8071 audit): drain `compute_stream` before
+                // `cuGraphExecDestroy` so an in-flight async `cuGraphLaunch` never races
+                // with destruction (0% overhead on hot-path `replay()`).
+                let _ = (self.ctx.api.cuStreamSynchronize)(self.ctx.compute_stream);
                 let _ = (self.ctx.api.cuGraphExecDestroy)(self.exec);
             }
             if !self.graph.is_null() {
@@ -2832,6 +2836,48 @@ mod context_tests {
         assert_eq!(current()?, inner_ctx);
         drop(buffer);
         assert_eq!(current()?, outer.ctx);
+        Ok(())
+    }
+
+    /// Gate 3 + Sanitizer stress test for Issue `#913` (`TensorFold #8071` audit):
+    /// Repeatedly captures a graph, issues async `replay()` WITHOUT any manual
+    /// `cuStreamSynchronize`, and immediately drops/replaces the `CapturedGraphExec`.
+    /// Must pass with `0 errors` under `compute-sanitizer --tool memcheck --padding 65536 --error-exitcode 77`.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn captured_graph_exec_async_replay_then_drop_race_913() -> Result<(), String> {
+        let ctx = CudaContextHandle::init(0)?;
+        let src = DeviceBuf::alloc_zeroed(&ctx, 1024 * 1024)?;
+        let dst = DeviceBuf::alloc_zeroed(&ctx, 1024 * 1024)?;
+        let mut graph_slot: Option<CapturedGraphExec> = None;
+        for iter in 0u32..64 {
+            let byte_val = (iter.wrapping_add(1) & 0xff) as u8;
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemsetD8_v2)(src.ptr, byte_val, 1024 * 1024),
+                    "cuMemsetD8_v2(graph_capture_913)",
+                )?;
+            }
+            let captured = CapturedGraphExec::capture(&ctx, |stream| unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyDtoDAsync_v2)(dst.ptr, src.ptr, 1024 * 1024, stream),
+                    "cuMemcpyDtoDAsync_v2(graph_capture_913)",
+                )
+            })?;
+            // Replace previous graph while its async replay may still be in flight!
+            graph_slot = Some(captured);
+            graph_slot.as_ref().unwrap().replay()?;
+        }
+        // Drop immediately after async replay without manual sync.
+        drop(graph_slot);
+        let mut head = [0u8; 4];
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(head.as_mut_ptr().cast(), dst.ptr, head.len()),
+                "cuMemcpyDtoH_v2(graph_capture_913)",
+            )?;
+        }
+        assert_eq!(head, [64u8, 64, 64, 64]);
         Ok(())
     }
 

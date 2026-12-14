@@ -2664,7 +2664,14 @@ impl Qwen4GpuEngine {
             .unwrap_or(32);
         let (all_suffix_hit, suffix_overlay) = if suffix_burst_on {
             if let Some(hists) = histories {
-                super::mtp::try_batch_suffix_overlay_841(hists, cur_toks, k, suffix_batch_max_c)
+                super::mtp::try_batch_suffix_overlay_912(
+                    &mut self.suffix_cursors,
+                    slots,
+                    hists,
+                    cur_toks,
+                    k,
+                    suffix_batch_max_c,
+                )
             } else {
                 (false, Vec::new())
             }

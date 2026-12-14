@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "date_utc": "2026-12-14",
+  "issues": [912, 913],
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B NVFP4 PresetB-Q6Q8",
+  "drafter": "DFlash 2 (5-layer block-diffusion)",
+  "issue_913": {
+    "async_replay_drop_stress_iters": 64,
+    "async_replay_drop_memcheck_errors": 0,
+    "dflash2_512_513_boundary_memcheck_errors": 0,
+    "dflash2_512_513_0ulp": true
+  },
+  "issue_912": {
+    "abba_n": 6,
+    "workloads": {
+      "long_ctx_40k_copy": {
+        "prompt_tokens": 52191,
+        "arm_a_median_tok_s": 535.28,
+        "arm_b_median_tok_s": 655.84,
+        "gain_pct": 22.52,
+        "abba_wins": 5,
+        "arm_a_suffix_steps": 0,
+        "arm_b_suffix_steps": 7,
+        "arm_a_accepted": 96,
+        "arm_b_accepted": 103,
+        "parity_0ulp": true
+      },
+      "copy_heavy_512cross": {
+        "arm_a_median_tok_s": 803.43,
+        "arm_b_median_tok_s": 803.55,
+        "gain_pct": 0.02,
+        "abba_wins": 4,
+        "parity_0ulp": true
+      },
+      "novel_prose": {
+        "arm_a_median_tok_s": 371.41,
+        "arm_b_median_tok_s": 371.49,
+        "gain_pct": 0.02,
+        "abba_wins": 5,
+        "parity_0ulp": true
+      }
+    }
+  }
+}
