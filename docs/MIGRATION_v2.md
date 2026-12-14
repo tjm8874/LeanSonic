@@ -43,6 +43,8 @@ leansonic dump-config --config leansonic.json
 | `LEANSONIC_MEMT_STATE` | `--memt-state` | `memory.memt_state` | Optional path to portable 12.58 MB MemT memory_state.safetensors file |
 | `LEANSONIC_SPARSE_KV_W` | `--sparse-kv-w` | `memory.sparse_kv_window` | GPU working-set window size W (tokens) when sparse_kv is enabled |
 | `LEANSONIC_SPARSE_KV_HOST_FORMAT` | `--sparse-kv-format` | `memory.sparse_kv_host_format` | Host-RAM KV compression format for BasinKV offload |
+| `LEANSONIC_BOUNDED_KV` | `--bounded-kv` | `memory.bounded_kv` | Opt-in fixed-frame (`S+M+W+H`) multiplicity-weighted Cosine KV Merging with `log(w_j)` logit bias (`off` preserves `0-ULP`) |
+| `LEANSONIC_RECALL_STORE` | `--recall-store` | `memory.recall_store` | Optional Cold-SSD directory for append-only session-isolated BM25/RRF episodic recall (`0 B` payload LRU) |
 | `LEANSONIC_GPU_SCALES` | `--gpu-scales` | `memory.gpu_scales` | Expert scale plane layout on GPU (packed saves ~398 MB VRAM on Inkling-2) |
 | `LEANSONIC_PREFILL_CHUNK` | `--prefill-chunk` | `memory.prefill_chunk` | Chunked prefill slice size in tokens (64-aligned) |
 | `LEANSONIC_Q38_ENGRAM` | `--engram` | `memory.engram_policy` | Qwen3.8 Engram / PLE table placement policy across VRAM and Host RAM |
@@ -93,7 +95,7 @@ For full transparency (enforced mechanically by `crates/leansonic-core/tests/con
 
 ### Qwen3.8 / Engram / GDN / QSA Kernel Overrides
 
-`LEANSONIC_ASYNC_GDN_COMMIT`, `LEANSONIC_BASIN_KV`, `LEANSONIC_CERTIFIED_ROUNDING`, `LEANSONIC_ENGRAM_SSD`, `LEANSONIC_ENGRAM_SSD_CACHE_MIB`, `LEANSONIC_GDN_COMMIT_CTAS`, `LEANSONIC_GDN_REST_QUANT`, `LEANSONIC_PLE_QUANT`, `LEANSONIC_NO_GDNOUT_I8`, `LEANSONIC_NO_GDN_WY`, `LEANSONIC_NO_HC_I8`, `LEANSONIC_NO_QSA_I8`, `LEANSONIC_NO_Z24`, `LEANSONIC_Q38_DEMOTE`, `LEANSONIC_Q38_ENGRAM_THP`, `LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB`, `LEANSONIC_Q38_FLIST_MSPLITS`, `LEANSONIC_Q38_KV`, `LEANSONIC_Q38_MAX_CTX`, `LEANSONIC_Q38_SERIAL_PREFILL`, `LEANSONIC_Q38_TC_B8_MIN_B`, `LEANSONIC_Q38_WIDE_MIN_ROWS`, `LEANSONIC_Q4_NVFP4_TC_DECODE`, `LEANSONIC_Q4_REDUCE_SPEC`, `LEANSONIC_QSA_FP4_TC`, `LEANSONIC_QSA_INT_MAX`
+`LEANSONIC_ASYNC_GDN_COMMIT`, `LEANSONIC_BASIN_KV`, `LEANSONIC_BOUNDED_KV_H`, `LEANSONIC_BOUNDED_KV_M`, `LEANSONIC_BOUNDED_KV_S`, `LEANSONIC_BOUNDED_KV_W`, `LEANSONIC_CERTIFIED_ROUNDING`, `LEANSONIC_ENGRAM_SSD`, `LEANSONIC_ENGRAM_SSD_CACHE_MIB`, `LEANSONIC_GDN_COMMIT_CTAS`, `LEANSONIC_GDN_REST_QUANT`, `LEANSONIC_PLE_QUANT`, `LEANSONIC_NO_GDNOUT_I8`, `LEANSONIC_NO_GDN_WY`, `LEANSONIC_NO_HC_I8`, `LEANSONIC_NO_QSA_I8`, `LEANSONIC_NO_Z24`, `LEANSONIC_Q38_DEMOTE`, `LEANSONIC_Q38_ENGRAM_THP`, `LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB`, `LEANSONIC_Q38_FLIST_MSPLITS`, `LEANSONIC_Q38_KV`, `LEANSONIC_Q38_MAX_CTX`, `LEANSONIC_Q38_SERIAL_PREFILL`, `LEANSONIC_Q38_TC_B8_MIN_B`, `LEANSONIC_Q38_WIDE_MIN_ROWS`, `LEANSONIC_Q4_NVFP4_TC_DECODE`, `LEANSONIC_Q4_REDUCE_SPEC`, `LEANSONIC_QSA_FP4_TC`, `LEANSONIC_QSA_INT_MAX`, `LEANSONIC_TEST_PLANTED_FAULT_871`
 
 ### Serving / Multi-Sequence / Scheduler / Miscellaneous Overrides
 

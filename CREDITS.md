@@ -1023,3 +1023,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `DiskRestoreStrategy::DirectSplitRead` in `crates/leansonic-core/src/nvme_prefix_cache.rs`, and
   the byte-level split/concat equivalence proofs in `spec/LeanSonic/Proofs/DiskRestoreSplitEquiv.lean`
   were authored completely from scratch for LeanSonic; zero external code was copied.
+
+## Opt-In Multiplicity-Weighted Cosine KV Merging (`log(w_j)`) & Cold-SSD Episodic Recall (`#871`)
+
+- **Clean-room reference:** `kindlingai/tessera` PR `#3206` (*feat: add opt-in bounded KV cache
+  with disk-backed recall*, MIT License). The fixed-frame `S + M + W + H` multiplicity-weighted
+  Cosine KV Merging + Rotary-Only ReAttention engine (`crates/leansonic-core/src/bounded_kv_merge.rs`),
+  Blackwell `sm_120a`/`sm_121a` CUDA compaction & `slot_bias` attention kernels
+  (`kernels/include/qwen4/09_bounded_kv_merge.cuh`, `kernels/include/ink2/06_bounded_kv_merge.cuh`),
+  zero-RAM-LRU session-isolated `pread` BM25/RRF Cold-SSD episodic recall store
+  (`crates/leansonic-core/src/episodic_recall.rs`), and Lean 4 conservation / non-interference
+  proofs (`spec/LeanSonic/Proofs/BasinKv.lean`) were authored completely from scratch for LeanSonic
+  with zero external crate dependencies; zero external code was copied.

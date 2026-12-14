@@ -138,6 +138,16 @@ def configCatalog : List ParamSpec :=
     , rangeDesc := "\"wht4\" | \"i8\""
     , domain := .enumStr ["wht4", "i8"], defaultVal := .vStr "wht4"
     , cliFlag := "--sparse-kv-format", legacyEnvVar := "LEANSONIC_SPARSE_KV_HOST_FORMAT" }
+  , { group := "memory", name := "bounded_kv"
+    , description := "Opt-in S+M+W+H Cosine KV Merging with log(w_j) bias (off=0-ULP)"
+    , rangeDesc := "\"off\" | \"merge\""
+    , domain := .enumStr ["off", "merge"], defaultVal := .vStr "off"
+    , cliFlag := "--bounded-kv", legacyEnvVar := "LEANSONIC_BOUNDED_KV" }
+  , { group := "memory", name := "recall_store"
+    , description := "Cold-SSD directory for session-isolated BM25/RRF episodic recall"
+    , rangeDesc := "non-empty filesystem path | null"
+    , domain := .optPath, defaultVal := .vNull
+    , cliFlag := "--recall-store", legacyEnvVar := "LEANSONIC_RECALL_STORE" }
   , { group := "memory", name := "gpu_scales"
     , description := "Expert scale plane layout on GPU (packed saves ~398 MB VRAM on Inkling-2)"
     , rangeDesc := "\"packed\" | \"raw\""

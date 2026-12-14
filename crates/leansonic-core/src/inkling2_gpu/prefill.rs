@@ -695,6 +695,9 @@ impl Inkling2GpuEngine {
         if let Some(ref bkv) = self.basin_kv {
             bkv.borrow_mut().reset_seq(self.cur_seq);
         }
+        if let Some(ref bkv) = self.bounded_kv {
+            bkv.borrow_mut().reset(&self.ctx)?;
+        }
         self.draft_sel[self.cur_seq] = DraftSel::default();
         if let Some(slot) = self.seq_forbid_thinking.get_mut(self.cur_seq) {
             *slot = false;

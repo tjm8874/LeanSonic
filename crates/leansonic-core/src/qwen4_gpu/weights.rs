@@ -313,13 +313,16 @@ impl Qwen4GpuEngine {
         // Pre-plan all 10 QSA `idx_block_k` (`1.004 MiB` at `16K` ctx) + any `> 1 MiB` non-2MiB
         // `index_qk_proj` (`1.25 MiB` Q8 / `2.50 MiB` BF16) in ONE exact 2-pass `DeviceArenaPlan`
         // (zero tail slack, #772).
-        let max_idx_blocks_qsa = (max_ctx >> 2) + 16;
+        let bkv_cfg = bounded_kv::resolve_qwen4_bounded_kv(max_ctx)?;
+        let qsa_kv_cap = bkv_cfg.map_or(max_ctx, |(_, cap)| cap);
+        let max_idx_blocks_qsa = (qsa_kv_cap >> 2) + 16;
         let idx_block_k_bytes = max_idx_blocks_qsa * 128 * 2;
         let mut qsa_idx_plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
         let mut qsa_idx_ids = Vec::with_capacity(Q4_LAYERS / 4);
         let mut qsa_idx_proj_ids: [Option<crate::cuda_ffi::ArenaSliceId>; Q4_LAYERS] =
             [None; Q4_LAYERS];
-        let use_vmm_cow = std::env::var("LEANSONIC_VMM_COW_KV").ok().as_deref() != Some("0")
+        let use_vmm_cow = bkv_cfg.is_none()
+            && std::env::var("LEANSONIC_VMM_COW_KV").ok().as_deref() != Some("0")
             && ctx.vmm_granule_bytes().is_some();
         let vmm_gran = if use_vmm_cow {
             ctx.vmm_granule_bytes()
@@ -691,9 +694,9 @@ impl Qwen4GpuEngine {
             } else {
                 let sp = format!("{lp}.self_attn");
                 let kv_bytes = match kv_mode {
-                    2 => max_ctx * 2 * 128,
-                    1 => max_ctx * 2 * 256,
-                    _ => max_ctx * 2 * 256 * 2,
+                    2 => qsa_kv_cap * 2 * 128,
+                    1 => qsa_kv_cap * 2 * 256,
+                    _ => qsa_kv_cap * 2 * 256 * 2,
                 };
                 let alloc_qsa_kv =
                     |pool: &mut DeviceArenaPool, bytes: usize| -> Result<DeviceBuf, String> {
@@ -705,12 +708,12 @@ impl Qwen4GpuEngine {
                     };
                 let (k_scales, v_scales) = match kv_mode {
                     2 => (
-                        Some(alloc_qsa_kv(&mut static_pool, max_ctx * 2 * 8 * 2)?),
-                        Some(alloc_qsa_kv(&mut static_pool, max_ctx * 2 * 8 * 2)?),
+                        Some(alloc_qsa_kv(&mut static_pool, qsa_kv_cap * 2 * 8 * 2)?),
+                        Some(alloc_qsa_kv(&mut static_pool, qsa_kv_cap * 2 * 8 * 2)?),
                     ),
                     1 => (
-                        Some(alloc_qsa_kv(&mut static_pool, max_ctx * 2 * 2)?),
-                        Some(alloc_qsa_kv(&mut static_pool, max_ctx * 2 * 2)?),
+                        Some(alloc_qsa_kv(&mut static_pool, qsa_kv_cap * 2 * 2)?),
+                        Some(alloc_qsa_kv(&mut static_pool, qsa_kv_cap * 2 * 2)?),
                     ),
                     _ => (None, None),
                 };
@@ -2250,6 +2253,17 @@ impl Qwen4GpuEngine {
             dflash2: None,
             verify_snap: None,
             loop_adapter,
+            bkv_fns: bounded_kv::Q4BoundedKvFns::try_load(&ctx, fns._module),
+            bounded_kv: if let Some((frame, phys_cap)) = bkv_cfg {
+                let rt = bounded_kv::Q4BoundedKvRuntime::alloc(&ctx, frame, phys_cap, &layers)?;
+                eprintln!(
+                    "[Qwen4BoundedKV] Opt-in Cosine KV Merge active (#871): frame={}+{}+{}+{}={} (phys_cap={}, logical max_ctx={})",
+                    frame.sinks, frame.summary_slots, frame.recent_window, frame.headroom, frame.capacity(), phys_cap, max_ctx
+                );
+                Some(rt)
+            } else {
+                None
+            },
             d_allow_bitset: None,
             d_logits_dirty_allow_bitset: None,
             allow_bitset_active: false,

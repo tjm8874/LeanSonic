@@ -6,6 +6,7 @@
 
 pub mod basin_kv;
 pub mod bitexact;
+pub mod bounded_kv_merge;
 pub mod bytecode;
 pub mod cascade_spec;
 #[cfg(test)]
@@ -17,6 +18,7 @@ pub mod cuda_ffi;
 pub mod elastic_slot_pool;
 pub mod engine;
 pub mod engram_ssd;
+pub mod episodic_recall;
 pub mod flist_quant;
 pub mod flist_quant_gpu;
 pub mod generated_config_schema;

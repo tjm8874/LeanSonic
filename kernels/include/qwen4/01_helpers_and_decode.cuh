@@ -2532,7 +2532,7 @@ extern "C" __global__ void q4_ms_qsa_norm_rope_kv_write(
 // 8a. Flash-Decoding Split-KV QSA Decode (GQA 8Q:1KV warp-per-head, Dense or Sparse Top-512 Blocks!).
 // Grid: `(2, 32, B)` (2 KV heads x 32 KV splits x `B >= 1` tokens), Block: `256`.
 constexpr int kQ4QsaSplits = 32;
-template <bool USE_PREFIX = false>
+template <bool USE_PREFIX = false, bool USE_SLOT_BIAS = false>
 __device__ __forceinline__ void q4_qsa_attn_decode_body(
     const float* q_4096,
     const void* k_cache,
@@ -2553,7 +2553,8 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
     const void* pv_cache = nullptr,
     const uint16_t* pk_scales = nullptr,
     const uint16_t* pv_scales = nullptr,
-    int prefix_len = 0) {
+    int prefix_len = 0,
+    const float* slot_bias = nullptr) {
     const int hkv = blockIdx.x;              // 0..1
     const int sp = blockIdx.y;               // 0..n_splits-1
     const int n_splits = static_cast<int>(gridDim.y);
@@ -2622,7 +2623,10 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             dot = fmaf(qv[6], f16_to_f32(ku4.w & 0xFFFFu), dot);
             dot = fmaf(qv[7], f16_to_f32(ku4.w >> 16),     dot);
 
-            const float score = warp_sum(dot) * scale;
+            float score = warp_sum(dot) * scale;
+            if constexpr (USE_SLOT_BIAS) {
+                score += __ldg(&slot_bias[static_cast<size_t>(t) * kQ4QsaNKV + hkv]);
+            }
             float m_new, exp_old, exp_cur;
             if (int_base2_max) {
                 const float u = score * kQ4Log2E;
@@ -2675,7 +2679,10 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
                 dot_raw = fmaf(qv[i], kf[i], dot_raw);
             }
 
-            const float score = warp_sum(dot_raw * ks) * scale;
+            float score = warp_sum(dot_raw * ks) * scale;
+            if constexpr (USE_SLOT_BIAS) {
+                score += __ldg(&slot_bias[static_cast<size_t>(t) * kQ4QsaNKV + hkv]);
+            }
             float m_new, exp_old, exp_cur;
             if (int_base2_max) {
                 const float u = score * kQ4Log2E;
@@ -2725,7 +2732,10 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             dot = fmaf(qv[6], static_cast<float>(static_cast<int8_t>((kw2.y >> 16) & 0xFFu)) * ks, dot);
             dot = fmaf(qv[7], static_cast<float>(static_cast<int8_t>((kw2.y >> 24) & 0xFFu)) * ks, dot);
 
-            const float score = warp_sum(dot) * scale;
+            float score = warp_sum(dot) * scale;
+            if constexpr (USE_SLOT_BIAS) {
+                score += __ldg(&slot_bias[static_cast<size_t>(t) * kQ4QsaNKV + hkv]);
+            }
             float m_new, exp_old, exp_cur;
             if (int_base2_max) {
                 const float u = score * kQ4Log2E;

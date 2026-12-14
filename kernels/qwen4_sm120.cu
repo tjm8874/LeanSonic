@@ -11,3 +11,4 @@
 #include "include/qwen4/06_dense_hc_quant.cuh"
 #include "include/qwen4/07_loop_adapter.cuh"
 #include "include/qwen4/08_prefill_28k_w8a8_w4a4.cuh"
+#include "include/qwen4/09_bounded_kv_merge.cuh"

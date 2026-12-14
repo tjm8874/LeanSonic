@@ -26,6 +26,7 @@ use crate::cuda_ffi::{
 use crate::safetensors::ShardedSafeTensors;
 
 mod bevy_scheduler;
+mod bounded_kv;
 pub(crate) mod cert_head;
 pub mod cert_rounding;
 mod decode;
@@ -83,6 +84,8 @@ const Q4_PART_06_SRC: &str =
 const Q4_PART_07_SRC: &str = include_str!("../../../../kernels/include/qwen4/07_loop_adapter.cuh");
 const Q4_PART_08_SRC: &str =
     include_str!("../../../../kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh");
+const Q4_PART_09_SRC: &str =
+    include_str!("../../../../kernels/include/qwen4/09_bounded_kv_merge.cuh");
 
 /// Inlines `include/qwen4/01..08_*.cuh` + `include/certified_head_sm120.cuh` with exact
 /// byte-for-byte SHA-256 identity against the monolithic `qwen4_sm120.cu` kernel suite (`#505`, `#510`, `#522`, `#530`).
@@ -103,6 +106,8 @@ pub fn inline_qwen4_cuda(source: &str) -> String {
         .replace("#include \"include/qwen4/07_loop_adapter.cuh\"", Q4_PART_07_SRC)
         .replace("#include \"include/qwen4/08_prefill_28k_w8a8_w4a4.cuh\"\n", Q4_PART_08_SRC)
         .replace("#include \"include/qwen4/08_prefill_28k_w8a8_w4a4.cuh\"", Q4_PART_08_SRC)
+        .replace("#include \"include/qwen4/09_bounded_kv_merge.cuh\"\n", Q4_PART_09_SRC)
+        .replace("#include \"include/qwen4/09_bounded_kv_merge.cuh\"", Q4_PART_09_SRC)
         .replace("#include \"include/leansonic_verified.cuh\"\n", "");
     crate::certified_head::inline_cuda(&stripped)
 }
@@ -1216,6 +1221,8 @@ pub struct Qwen4GpuEngine {
     dflash2: Option<crate::qwen4_dflash2::Qwen4DFlash2Drafter>,
     verify_snap: Option<mtp::Q4VerifySnap>,
     pub(super) loop_adapter: Option<crate::qwen4_loop::Qwen4LoopAdapterGpu>,
+    bkv_fns: Option<bounded_kv::Q4BoundedKvFns>,
+    bounded_kv: Option<bounded_kv::Q4BoundedKvRuntime>,
     d_allow_bitset: Option<DeviceBuf>,
     d_logits_dirty_allow_bitset: Option<DeviceBuf>,
     allow_bitset_active: bool,
@@ -1446,6 +1453,9 @@ impl Qwen4GpuEngine {
                     idx_block_k.zero_rw_range(0, clear_blk_bytes)?;
                 }
             }
+        }
+        if let Some(ref mut bkv) = self.bounded_kv {
+            bkv.reset(&self.ctx)?;
         }
         if let Some(mtp) = &mut self.mtp {
             mtp.committed_pos = 0;

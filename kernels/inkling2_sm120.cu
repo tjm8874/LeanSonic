@@ -8,3 +8,4 @@
 #include "include/ink2/03_moe_and_multiseq.cuh"
 #include "include/ink2/04_prefill_tc_and_conv.cuh"
 #include "include/ink2/05_argmax_cert_and_grammar.cuh"
+#include "include/ink2/06_bounded_kv_merge.cuh"

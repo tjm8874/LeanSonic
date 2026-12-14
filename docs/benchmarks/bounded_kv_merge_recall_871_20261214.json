@@ -1,0 +1,89 @@
+{
+  "issue": 871,
+  "date": "2026-12-14",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "frame": {
+    "sinks": 64,
+    "summary_slots": 1024,
+    "recent_window": 512,
+    "headroom": 512,
+    "capacity": 2112,
+    "phys_cap": 2128
+  },
+  "gate1_formal": {
+    "theorem_count": 3453,
+    "module_count": 47,
+    "sorry_count": 0,
+    "custom_axioms": 0
+  },
+  "gate2_static": {
+    "sass_audit_sm120a_qwen4": "PASS",
+    "sass_audit_sm121a_qwen4": "PASS",
+    "sass_audit_sm120a_ink2": "PASS",
+    "sass_audit_sm121a_ink2": "PASS",
+    "stack_bytes": 0,
+    "local_bytes": 0,
+    "external_crates_added": 0
+  },
+  "gate3_differential": {
+    "qwen4_decode_bias_max_err": 1.490e-8,
+    "qwen4_prefill_bias_max_err": 1.676e-8,
+    "ink2_attn_bias_max_err": 5.122e-9,
+    "qwen4_nope_64_256_bit_exact": true,
+    "ink2_pure_nope_0_128_bit_exact": true,
+    "default_off_0ulp_parity": true,
+    "default_off_tokens_sha256": "90b1d4b6d2861c1f6aad94dfca32ddb58414c1b80a79cefd9c8c417c9ce17501",
+    "default_off_final_logits_sha256": "6155956572fac34c2161336aa771701a9a8241b2cf49e2d5b4921ccf45b14f0f"
+  },
+  "gate4_abba_n6": {
+    "qwen4_128k_int8": {
+      "context_tokens": 131072,
+      "gen_tokens": 128,
+      "rounds": 6,
+      "baseline_mean_tok_s": 228.35,
+      "bounded_mean_tok_s": 268.97,
+      "decode_delta_pct": 17.79,
+      "wins": "6/6",
+      "baseline_max_ms_tok": 4.38,
+      "bounded_max_ms_tok": 3.72,
+      "baseline_peak_vram_mib": 29266,
+      "bounded_peak_vram_mib": 27870,
+      "vram_saved_mib": 1396,
+      "kv_vram_reduction_x": 54.1,
+      "needle_baseline": "2/2",
+      "needle_merge_only": "0/2",
+      "needle_merge_plus_recall": "2/2",
+      "recall_pread_us_range": [1.4, 4.0],
+      "recall_payload_lru_bytes": 0
+    },
+    "ink2_64k_int8": {
+      "context_tokens": 65536,
+      "gen_tokens": 128,
+      "rounds": 6,
+      "baseline_mean_tok_s": 166.95,
+      "bounded_mean_tok_s": 213.25,
+      "decode_delta_pct": 27.73,
+      "wins": "6/6",
+      "baseline_max_ms_tok": 6.00,
+      "bounded_max_ms_tok": 4.69,
+      "baseline_peak_vram_mib": 23478,
+      "bounded_peak_vram_mib": 22432,
+      "vram_saved_mib": 1046,
+      "kv_vram_reduction_x": 31.2,
+      "needle_baseline": "2/2",
+      "needle_merge_only": "0/2",
+      "needle_merge_plus_recall": "2/2",
+      "recall_pread_us_range": [1.5, 3.7],
+      "recall_payload_lru_bytes": 0
+    },
+    "multi_turn_50_callbacks": "10/10"
+  },
+  "gate5_sanitizer_and_isolation": {
+    "qwen4_memcheck_padding_65536_errors": 0,
+    "qwen4_planted_fault_red_control_exit_code": 77,
+    "ink2_memcheck_padding_65536_errors": 0,
+    "ink2_split_fused_q8_bias_memcheck_errors": 0,
+    "cross_session_leakage_bytes": 0,
+    "corrupt_crc_fail_closed": true
+  }
+}

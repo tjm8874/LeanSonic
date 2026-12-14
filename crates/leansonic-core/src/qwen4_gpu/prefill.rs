@@ -63,7 +63,9 @@ impl Qwen4GpuEngine {
                 return Ok(vec![next]);
             }
             self.ensure_canonical_ssm_parity()?;
-            self.ensure_active_slot_kv_rw(self.pos, self.pos + tokens.len())?;
+            if self.bounded_kv.is_none() {
+                self.ensure_active_slot_kv_rw(self.pos, self.pos + tokens.len())?;
+            }
             self.observe_tok_slice(tokens);
         }
 
@@ -199,6 +201,23 @@ impl Qwen4GpuEngine {
         }
         let chunks: Vec<&[u32]> = if ragged.is_some() {
             vec![tokens]
+        } else if let Some(ref bkv) = self.bounded_kv {
+            let mut out = Vec::new();
+            let mut rem = tokens;
+            let mut sim_eff = bkv.eff_pos;
+            let cap = bkv.frame.capacity();
+            let post = bkv.frame.post_compact_occ();
+            while !rem.is_empty() {
+                let avail = cap.saturating_sub(sim_eff).max(1);
+                let take = rem.len().min(max_b).min(avail);
+                out.push(&rem[..take]);
+                rem = &rem[take..];
+                sim_eff += take;
+                if sim_eff >= cap {
+                    sim_eff = post;
+                }
+            }
+            out
         } else {
             tokens.chunks(max_b).collect()
         };
@@ -2667,6 +2686,10 @@ impl Qwen4GpuEngine {
             }
             let chunk_start_pos = start_pos as usize;
             self.pos += b;
+            if let Some(ref mut bkv) = self.bounded_kv {
+                bkv.eff_pos += b;
+            }
+            self.compact_bounded_kv_if_full()?;
             chunk_tok_off += b;
             if let Some(df2) = &mut self.dflash2 {
                 if let Some((src_r0, cap_rows)) = df2_tail {

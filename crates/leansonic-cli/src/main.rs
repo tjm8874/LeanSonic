@@ -3686,6 +3686,42 @@ fn main() -> ExitCode {
         let a = &raw_args[i];
         if a == "--sparse-kv" {
             env::set_var("LEANSONIC_SPARSE_KV", "1");
+        } else if a == "--bounded-kv" {
+            if let Some(v) = raw_args.get(i + 1) {
+                if let Err(e) = leansonic_core::bounded_kv_merge::BoundedKvMode::parse(v) {
+                    eprintln!("[ERROR] {e}");
+                    return ExitCode::FAILURE;
+                }
+                env::set_var("LEANSONIC_BOUNDED_KV", v);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing mode after `--bounded-kv` (expected off|merge)");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--bounded-kv=") {
+            if let Err(e) = leansonic_core::bounded_kv_merge::BoundedKvMode::parse(v) {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+            env::set_var("LEANSONIC_BOUNDED_KV", v);
+        } else if a == "--recall-store" {
+            if let Some(p) = raw_args.get(i + 1) {
+                if p.trim().is_empty() {
+                    eprintln!("[ERROR] `--recall-store` path must be non-empty");
+                    return ExitCode::FAILURE;
+                }
+                env::set_var("LEANSONIC_RECALL_STORE", p);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing directory path after `--recall-store`");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(p) = a.strip_prefix("--recall-store=") {
+            if p.trim().is_empty() {
+                eprintln!("[ERROR] `--recall-store` path must be non-empty");
+                return ExitCode::FAILURE;
+            }
+            env::set_var("LEANSONIC_RECALL_STORE", p);
         } else if a == "--replay-ssm" {
             env::set_var("LEANSONIC_REPLAY_SSM", "1");
         } else if a == "--loop-adapter" || a == "--loop" {

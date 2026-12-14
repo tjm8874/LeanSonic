@@ -531,7 +531,11 @@ impl Qwen4GpuEngine {
                         _ => unreachable!("expected QSA loop state"),
                     }
                 };
-                let mut sm = self.d_step_meta.ptr;
+                let mut sm = if let Some(ref bkv) = self.bounded_kv {
+                    bkv.d_qsa_step_meta.ptr
+                } else {
+                    self.d_step_meta.ptr
+                };
                 let mut ki8 = self.kv_mode;
                 let mut zc = self.zero_centered;
                 let mut args: [*mut c_void; 15] = [
@@ -553,85 +557,91 @@ impl Qwen4GpuEngine {
                 ];
                 self.launch(self.fns.qsa_norm_rope_kv_write, 18, 1, 256, &mut args)?;
                 let mut sel_ptr: CUdeviceptr = 0;
-                if let (Some(idx_proj), Some(iqn), Some(ikn)) =
-                    (index_qk_proj, idx_q_norm, idx_k_norm)
-                {
-                    if !idx_already_computed {
-                        self.gemv_dense(
-                            idx_proj,
-                            self.d_x.ptr,
-                            self.d_idx_proj.ptr,
-                            640,
-                            Q4_D as i32,
-                            0,
-                        )?;
-                    }
-                    let mut ip = self.d_idx_proj.ptr;
-                    let mut qnw = iqn.ptr;
-                    let mut knw = ikn.ptr;
-                    let mut iqo = self.d_idx_q.ptr;
-                    let mut ia: [*mut c_void; 9] = [
-                        (&mut ip as *mut CUdeviceptr).cast(),
-                        (&mut qnw as *mut CUdeviceptr).cast(),
-                        (&mut knw as *mut CUdeviceptr).cast(),
-                        (&mut ifr as *mut CUdeviceptr).cast(),
-                        (&mut sm as *mut CUdeviceptr).cast(),
-                        (&mut zc as *mut i32).cast(),
-                        (&mut iqo as *mut CUdeviceptr).cast(),
-                        (&mut irk as *mut CUdeviceptr).cast(),
-                        (&mut ibk as *mut CUdeviceptr).cast(),
-                    ];
-                    self.launch(self.fns.qsa_idx_prep_decode, 5, 1, 128, &mut ia)?;
-                    if self.decode_sparse_active {
-                        let max_blocks = (self.max_ctx >> 2) + 16;
-                        let score_ctas = (max_blocks.div_ceil(8)).min(256) as u32;
-                        let mut isc = self.d_idx_scores.ptr;
-                        let mut sa: [*mut c_void; 4] = [
+                if self.bounded_kv.is_none() {
+                    if let (Some(idx_proj), Some(iqn), Some(ikn)) =
+                        (index_qk_proj, idx_q_norm, idx_k_norm)
+                    {
+                        if !idx_already_computed {
+                            self.gemv_dense(
+                                idx_proj,
+                                self.d_x.ptr,
+                                self.d_idx_proj.ptr,
+                                640,
+                                Q4_D as i32,
+                                0,
+                            )?;
+                        }
+                        let mut ip = self.d_idx_proj.ptr;
+                        let mut qnw = iqn.ptr;
+                        let mut knw = ikn.ptr;
+                        let mut iqo = self.d_idx_q.ptr;
+                        let mut ia: [*mut c_void; 9] = [
+                            (&mut ip as *mut CUdeviceptr).cast(),
+                            (&mut qnw as *mut CUdeviceptr).cast(),
+                            (&mut knw as *mut CUdeviceptr).cast(),
+                            (&mut ifr as *mut CUdeviceptr).cast(),
+                            (&mut sm as *mut CUdeviceptr).cast(),
+                            (&mut zc as *mut i32).cast(),
                             (&mut iqo as *mut CUdeviceptr).cast(),
+                            (&mut irk as *mut CUdeviceptr).cast(),
                             (&mut ibk as *mut CUdeviceptr).cast(),
-                            (&mut sm as *mut CUdeviceptr).cast(),
-                            (&mut isc as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(
-                            self.fns.qsa_score_blocks_decode,
-                            score_ctas,
-                            1,
-                            256,
-                            &mut sa,
-                        )?;
-                        let mut sp_zero = 0i32;
-                        let mut mstride = max_blocks as i32;
-                        let mut sb = self.d_sel_blocks.ptr;
-                        let mut ra: [*mut c_void; 5] = [
-                            (&mut isc as *mut CUdeviceptr).cast(),
-                            (&mut sp_zero as *mut i32).cast(),
-                            (&mut mstride as *mut i32).cast(),
-                            (&mut sb as *mut CUdeviceptr).cast(),
-                            (&mut sm as *mut CUdeviceptr).cast(),
-                        ];
-                        self.launch(self.fns.pf_qsa_select_top512_fast, 1, 1, 256, &mut ra)?;
-                        sel_ptr = self.d_sel_blocks.ptr;
+                        self.launch(self.fns.qsa_idx_prep_decode, 5, 1, 128, &mut ia)?;
+                        if self.decode_sparse_active {
+                            let max_blocks = (self.max_ctx >> 2) + 16;
+                            let score_ctas = (max_blocks.div_ceil(8)).min(256) as u32;
+                            let mut isc = self.d_idx_scores.ptr;
+                            let mut sa: [*mut c_void; 4] = [
+                                (&mut iqo as *mut CUdeviceptr).cast(),
+                                (&mut ibk as *mut CUdeviceptr).cast(),
+                                (&mut sm as *mut CUdeviceptr).cast(),
+                                (&mut isc as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.qsa_score_blocks_decode,
+                                score_ctas,
+                                1,
+                                256,
+                                &mut sa,
+                            )?;
+                            let mut sp_zero = 0i32;
+                            let mut mstride = max_blocks as i32;
+                            let mut sb = self.d_sel_blocks.ptr;
+                            let mut ra: [*mut c_void; 5] = [
+                                (&mut isc as *mut CUdeviceptr).cast(),
+                                (&mut sp_zero as *mut i32).cast(),
+                                (&mut mstride as *mut i32).cast(),
+                                (&mut sb as *mut CUdeviceptr).cast(),
+                                (&mut sm as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(self.fns.pf_qsa_select_top512_fast, 1, 1, 256, &mut ra)?;
+                            sel_ptr = self.d_sel_blocks.ptr;
+                        }
                     }
                 }
                 let mut so = self.d_qsa_split_out.ptr;
                 let mut sml = self.d_qsa_split_ml.ptr;
                 let mut ki8_attn = self.qsa_kv_flags();
-                let mut a2: [*mut c_void; 10] = [
-                    (&mut qo as *mut CUdeviceptr).cast(),
-                    (&mut kc as *mut CUdeviceptr).cast(),
-                    (&mut vc as *mut CUdeviceptr).cast(),
-                    (&mut ks as *mut CUdeviceptr).cast(),
-                    (&mut vs as *mut CUdeviceptr).cast(),
-                    (&mut so as *mut CUdeviceptr).cast(),
-                    (&mut sml as *mut CUdeviceptr).cast(),
-                    (&mut sm as *mut CUdeviceptr).cast(),
-                    (&mut ki8_attn as *mut i32).cast(),
-                    (&mut sel_ptr as *mut CUdeviceptr).cast(),
-                ];
-                if sel_ptr != 0 && self.use_qsa_nvfp4_tc_decode() {
-                    self.launch(self.fns.qsa_attn_decode_nvfp4_tc, 2, 32, 128, &mut a2)?;
-                } else {
-                    self.launch(self.fns.qsa_attn_decode, 2, 32, 256, &mut a2)?;
+                if !self
+                    .try_launch_bkv_qsa_decode_bias(l, qo, kc, vc, ks, vs, so, sml, sm, ki8_attn)?
+                {
+                    let mut a2: [*mut c_void; 10] = [
+                        (&mut qo as *mut CUdeviceptr).cast(),
+                        (&mut kc as *mut CUdeviceptr).cast(),
+                        (&mut vc as *mut CUdeviceptr).cast(),
+                        (&mut ks as *mut CUdeviceptr).cast(),
+                        (&mut vs as *mut CUdeviceptr).cast(),
+                        (&mut so as *mut CUdeviceptr).cast(),
+                        (&mut sml as *mut CUdeviceptr).cast(),
+                        (&mut sm as *mut CUdeviceptr).cast(),
+                        (&mut ki8_attn as *mut i32).cast(),
+                        (&mut sel_ptr as *mut CUdeviceptr).cast(),
+                    ];
+                    if sel_ptr != 0 && self.use_qsa_nvfp4_tc_decode() {
+                        self.launch(self.fns.qsa_attn_decode_nvfp4_tc, 2, 32, 128, &mut a2)?;
+                    } else {
+                        self.launch(self.fns.qsa_attn_decode, 2, 32, 256, &mut a2)?;
+                    }
                 }
                 let fuse_o_i8 = matches!(
                     o_proj,
@@ -2221,7 +2231,11 @@ impl Qwen4GpuEngine {
                         _ => unreachable!("expected QSA loop state"),
                     }
                 };
-                let mut sp = start_pos;
+                let mut sp = if let Some(ref bkv) = self.bounded_kv {
+                    bkv.eff_pos as i32
+                } else {
+                    start_pos
+                };
                 let mut bb = b_i32;
                 let mut ki8 = self.kv_mode;
                 let mut ki8_attn = self.qsa_kv_flags();
@@ -2250,6 +2264,31 @@ impl Qwen4GpuEngine {
                     256,
                     &mut args,
                 )?;
+                if self.try_launch_bkv_qsa_prefill_bias(
+                    l,
+                    qo,
+                    qg,
+                    kc,
+                    vc,
+                    ks,
+                    vs,
+                    pf_attn_out,
+                    sp,
+                    bb,
+                    ki8,
+                    b,
+                )? {
+                    self.pf_gemm_dense(
+                        o_proj,
+                        pf_attn_out,
+                        pf_branch,
+                        b_i32,
+                        Q4_D as i32,
+                        4096,
+                        0,
+                    )?;
+                    return Ok(false);
+                }
                 // Zero-extra-VRAM QSA Sparse Indexer (`pf_qkv_norm`, `pf_z`, `pf_moe_down_out` are dead here!)
                 let mut sel_batch_ptr: CUdeviceptr = 0;
                 if let (Some(idx_proj), Some(iqn), Some(ikn)) =
