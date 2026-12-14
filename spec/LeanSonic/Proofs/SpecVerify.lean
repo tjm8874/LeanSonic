@@ -1454,4 +1454,211 @@ theorem shortlist_tie_diff_fixtures_valid_900 :
       f.logit0 == f.logit1 && f.supportId < 2 && f.expectedAccept == 5000) = true := by
   decide
 
+/-! ### Domain-Separated SplitMix64 Counter RNG Keys SSOT (#907)
+
+`counter_uniform_f64(seed, step, subkey)` and `splitmix64_counter(seed, step, row, vocab_id)`
+previously mixed `subkey` and `(row << 32) | vocab_id` with the identical multiplier and zero
+domain separation, causing `subkey = 1` (`u_accept`) to collide bit-for-bit with
+`(row = 0, vocab_id = 1)` (`Gumbel` key for outside token `1`), skewing 3-way tied `[0,0,0]`
+sampling to `33% / 22% / 45%`.
+
+Assigning bit 63 as an explicit purpose tag (`0` for scalar subkeys `< 2^63`, `1` for
+`(row < 2^31, vocab_id < 2^32)` candidate keys) guarantees strict cross-purpose disjointness,
+within-purpose injectivity, and distinct pre-mix SplitMix64 states modulo `2^64`. -/
+
+/-- SplitMix64 additive step constant (`0x9E37_79B9_7F4A_7C15`, golden ratio). -/
+def rngStepMul907 : Nat := 11400714819323198485
+
+/-- SplitMix64 lane-key multiplier (`0xBF58_476D_1CE4_E5B9`, odd => invertible mod `2^64`). -/
+def rngLaneMul907 : Nat := 13787848793156543929
+
+/-- Exact modular inverse of `rngLaneMul907` modulo `2^64` (`0x96DE_1B17_3F11_9089`). -/
+def rngLaneMulInv907 : Nat := 10871156337175269513
+
+/-- SplitMix64 second avalanche multiplier (`0x94D0_49BB_1331_11EB`). -/
+def rngMix2Mul907 : Nat := 10723151780598845931
+
+/-- Bit-63 domain tag distinguishing scalar draws (`0`) from candidate Gumbel draws (`2^63`). -/
+def rngDomainGumbelBit907 : Nat := 9223372036854775808
+
+/-- `2^31` upper bound on row indices packed into bits `[32..62]`. -/
+def rngMaxRows907 : Nat := 2147483648
+
+/-- `2^32` upper bound on 32-bit vocabulary IDs packed into bits `[0..31]`. -/
+def rngMaxVocab907 : Nat := 4294967296
+
+/-- `2^64` word modulus for 64-bit counter arithmetic. -/
+def rngWordMod907 : Nat := 18446744073709551616
+
+/-- Domain-tagged 64-bit lane key for scalar draws (`counter_uniform_f64`, tag bit 63 = `0`). -/
+def rngLaneKeyScalar907 (subkey : Nat) : Nat :=
+  subkey % rngDomainGumbelBit907
+
+/-- Domain-tagged 64-bit lane key for candidate Gumbel draws (`splitmix64_counter`, tag bit 63 = `1`). -/
+def rngLaneKeyGumbel907 (row vocabId : Nat) : Nat :=
+  rngDomainGumbelBit907 + (row % rngMaxRows907) * rngMaxVocab907 + (vocabId % rngMaxVocab907)
+
+/-- Pre-avalanche SplitMix64 64-bit state word `(seed + step * C1 + laneKey * C2) mod 2^64`. -/
+def rngPremixState907 (seed step laneKey : Nat) : Nat :=
+  (seed + step * rngStepMul907 + laneKey * rngLaneMul907) % rngWordMod907
+
+/-- Exact modular inverse check: `(rngLaneMul907 * rngLaneMulInv907) % 2^64 = 1`. -/
+theorem rng_lane_mul_inv_mod_2p64_907 :
+    0 < rngWordMod907 ∧
+    (rngLaneMul907 * rngLaneMulInv907) % rngWordMod907 = 1 := by -- allow-unguarded: rngWordMod907 = 2^64 > 0
+  unfold rngLaneMul907 rngLaneMulInv907 rngWordMod907
+  refine ⟨by omega, ?_⟩
+  have hWitness : 13787848793156543929 * 10871156337175269513 =
+      18446744073709551616 * 8125545580553827436 + 1 := by omega
+  rw [hWitness, Nat.mul_add_mod]
+
+/-- **Cross-Purpose RNG Domain Disjointness & Injectivity Theorem (#907)**:
+    For every valid scalar subkey (`subkey < 2^63`) and every valid candidate key
+    (`row < 2^31`, `vocabId < 2^32`):
+    1. Scalar keys lie strictly in `[0, 2^63)` and Gumbel candidate keys lie strictly in `[2^63, 2^64)`.
+    2. Scalar and Gumbel lane keys NEVER collide (`rngLaneKeyScalar907 subkey ≠ rngLaneKeyGumbel907 row vocabId`).
+    3. Both encodings are strictly injective on their valid input domains. -/
+theorem rng_domain_keys_disjoint_and_injective_907
+    (s1 s2 r1 r2 v1 v2 : Nat)
+    (hs1 : s1 < rngDomainGumbelBit907)
+    (hs2 : s2 < rngDomainGumbelBit907)
+    (hr1 : r1 < rngMaxRows907)
+    (hr2 : r2 < rngMaxRows907)
+    (hv1 : v1 < rngMaxVocab907)
+    (hv2 : v2 < rngMaxVocab907) :
+    rngLaneKeyScalar907 s1 < rngDomainGumbelBit907 ∧
+    rngDomainGumbelBit907 ≤ rngLaneKeyGumbel907 r1 v1 ∧
+    rngLaneKeyGumbel907 r1 v1 < rngWordMod907 ∧
+    rngLaneKeyScalar907 s1 ≠ rngLaneKeyGumbel907 r1 v1 ∧
+    (rngLaneKeyScalar907 s1 = rngLaneKeyScalar907 s2 → s1 = s2) ∧
+    (rngLaneKeyGumbel907 r1 v1 = rngLaneKeyGumbel907 r2 v2 → r1 = r2 ∧ v1 = v2) := by
+  unfold rngLaneKeyScalar907 rngLaneKeyGumbel907
+  rw [Nat.mod_eq_of_lt hs1, Nat.mod_eq_of_lt hs2,
+      Nat.mod_eq_of_lt hr1, Nat.mod_eq_of_lt hr2,
+      Nat.mod_eq_of_lt hv1, Nat.mod_eq_of_lt hv2]
+  unfold rngDomainGumbelBit907 rngMaxRows907 rngMaxVocab907 rngWordMod907 at *
+  refine ⟨hs1, by omega, by omega, by omega, by omega, ?_⟩
+  intro hEq
+  omega
+
+/-- **Pre-Mix State Collision-Freedom Theorem (#907)**:
+    Because `rngLaneMul907` is invertible modulo `2^64`, distinct 64-bit lane keys `k1 ≠ k2`
+    (in particular ANY scalar key vs ANY candidate Gumbel key) ALWAYS yield strictly distinct
+    pre-avalanche SplitMix64 states at the same `(seed, step)`. -/
+theorem rng_premix_state_injective_in_lane_key_907
+    (seed step k1 k2 : Nat)
+    (hk1 : k1 < rngWordMod907)
+    (hk2 : k2 < rngWordMod907)
+    (hEq : rngPremixState907 seed step k1 = rngPremixState907 seed step k2) :
+    k1 = k2 := by
+  unfold rngPremixState907 at hEq
+  have hMpos : 0 < rngWordMod907 := rng_lane_mul_inv_mod_2p64_907.1
+  have hInv : (rngLaneMul907 * rngLaneMulInv907) % rngWordMod907 = 1 :=
+    rng_lane_mul_inv_mod_2p64_907.2
+  have hReduce : ∀ (b x : Nat),
+      ((b + x) % rngWordMod907 + (rngWordMod907 - b % rngWordMod907)) % rngWordMod907 =
+        x % rngWordMod907 := by
+    intro b x
+    have hBmod : b % rngWordMod907 < rngWordMod907 := Nat.mod_lt b hMpos
+    have hBaseEq : b = rngWordMod907 * (b / rngWordMod907) + b % rngWordMod907 :=
+      (Nat.div_add_mod b rngWordMod907).symm
+    have hSumEq : b + x + (rngWordMod907 - b % rngWordMod907) =
+        rngWordMod907 * (b / rngWordMod907 + 1) + x := by
+      rw [Nat.mul_add, Nat.mul_one]
+      omega
+    rw [Nat.mod_add_mod, hSumEq, Nat.mul_add_mod]
+  have hCancel : ∀ x : Nat, x < rngWordMod907 →
+      ((x * rngLaneMul907) % rngWordMod907 * rngLaneMulInv907) % rngWordMod907 = x := by
+    intro x hx
+    rw [Nat.mod_mul_mod, Nat.mul_assoc, Nat.mul_mod, hInv, Nat.mul_one,
+        Nat.mod_mod, Nat.mod_eq_of_lt hx]
+  have hSub :
+      ((seed + step * rngStepMul907 + k1 * rngLaneMul907) % rngWordMod907 +
+        (rngWordMod907 - (seed + step * rngStepMul907) % rngWordMod907)) % rngWordMod907 =
+      ((seed + step * rngStepMul907 + k2 * rngLaneMul907) % rngWordMod907 +
+        (rngWordMod907 - (seed + step * rngStepMul907) % rngWordMod907)) % rngWordMod907 := by
+    rw [hEq]
+  rw [hReduce (seed + step * rngStepMul907) (k1 * rngLaneMul907),
+      hReduce (seed + step * rngStepMul907) (k2 * rngLaneMul907)] at hSub
+  have hMul :
+      ((k1 * rngLaneMul907) % rngWordMod907 * rngLaneMulInv907) % rngWordMod907 =
+      ((k2 * rngLaneMul907) % rngWordMod907 * rngLaneMulInv907) % rngWordMod907 := by
+    rw [hSub]
+  rw [hCancel k1 hk1, hCancel k2 hk2] at hMul
+  exact hMul
+
+/-- Concrete cross-purpose RNG lane-key reference vectors emitted to Rust (`#907` Gate 3). -/
+structure RngDomainKeyVector907 where
+  isGumbel : Bool
+  arg0 : Nat
+  arg1 : Nat
+  expectedKey : Nat
+
+def rngDomainKeyVectors907 : List RngDomainKeyVector907 :=
+  [ { isGumbel := false, arg0 := 0, arg1 := 0, expectedKey := rngLaneKeyScalar907 0 }
+  , { isGumbel := false, arg0 := 1, arg1 := 0, expectedKey := rngLaneKeyScalar907 1 }
+  , { isGumbel := false, arg0 := 2, arg1 := 0, expectedKey := rngLaneKeyScalar907 2 }
+  , { isGumbel := true,  arg0 := 0, arg1 := 0, expectedKey := rngLaneKeyGumbel907 0 0 }
+  , { isGumbel := true,  arg0 := 0, arg1 := 1, expectedKey := rngLaneKeyGumbel907 0 1 }
+  , { isGumbel := true,  arg0 := 0, arg1 := 2, expectedKey := rngLaneKeyGumbel907 0 2 }
+  , { isGumbel := true,  arg0 := 1, arg1 := 1, expectedKey := rngLaneKeyGumbel907 1 1 }
+  ]
+
+theorem rng_domain_key_vectors_disjoint_907 :
+    rngLaneKeyScalar907 1 ≠ rngLaneKeyGumbel907 0 1 ∧
+    rngLaneKeyScalar907 2 ≠ rngLaneKeyGumbel907 0 2 ∧
+    rngLaneKeyGumbel907 0 1 ≠ rngLaneKeyGumbel907 1 1 := by
+  unfold rngLaneKeyScalar907 rngLaneKeyGumbel907 rngDomainGumbelBit907 rngMaxRows907 rngMaxVocab907
+  omega
+
+/-! ### Shift-Invariant Outside-Shortlist Candidate Comparison SSOT (#908)
+
+Comparing outside candidates via `z / T + g` adds a small `O(1)` Gumbel variate to an arbitrarily
+large `z / T` (`±1e17` at `z = ±100, T = 1e-15`), absorbing `g` in floating-point rounding and
+collapsing ties to the lowest token ID (`9,998 / 10,000`). Comparing candidate `(zCand, gCand)`
+against current winner `(zBest, gBest)` via common-reference difference
+`(zCand - zBest) / T + (gCand - gBest)` cancels any additive constant shift `(+ c)` identically
+BEFORE temperature division. -/
+
+/-- Exact integer-scaled difference score `(zCand - zBest) * invT + (gCand - gBest)` (`#908`). -/
+def shortlistCandDiffScore908 (zCand zBest invT gCand gBest : Int) : Int :=
+  shortlistCommonRefDelta zCand zBest * invT + (gCand - gBest)
+
+/-- Strict shift-invariant outside-candidate winner predicate with ascending-ID tie-break (`#908`). -/
+def shortlistCandBeats908
+    (zCand gCand : Int) (idCand : Nat)
+    (zBest gBest : Int) (idBest : Nat)
+    (invT : Int) : Bool :=
+  let d := shortlistCandDiffScore908 zCand zBest invT gCand gBest
+  decide (d > 0 ∨ (d = 0 ∧ idCand < idBest))
+
+/-- **Outside-Shortlist Candidate Comparison Shift Invariance & Tie Fairness Theorem (#908)**:
+    1. Adding any constant shift `c` to both logits leaves `shortlistCandDiffScore908` and
+       `shortlistCandBeats908` identically unchanged for every `invT`.
+    2. When two outside candidates share the same logit (`zCand = zBest`), ANY shift `c` and ANY
+       `invT` reduce the comparison strictly to the Gumbel difference `gCand - gBest` (breaking exact
+       Gumbel ties by smaller `id`), eliminating low-temperature absorption bias. -/
+theorem shortlist_cand_compare_shift_invariant_908
+    (zCand zBest c invT gCand gBest : Int) (idCand idBest : Nat) :
+    shortlistCandDiffScore908 (zCand + c) (zBest + c) invT gCand gBest =
+      shortlistCandDiffScore908 zCand zBest invT gCand gBest ∧
+    shortlistCandBeats908 (zCand + c) gCand idCand (zBest + c) gBest idBest invT =
+      shortlistCandBeats908 zCand gCand idCand zBest gBest idBest invT ∧
+    (zCand = zBest →
+      shortlistCandDiffScore908 (zCand + c) (zBest + c) invT gCand gBest = gCand - gBest) := by
+  have hDelta : shortlistCommonRefDelta (zCand + c) (zBest + c) =
+      shortlistCommonRefDelta zCand zBest := by
+    unfold shortlistCommonRefDelta; omega
+  have hScore : shortlistCandDiffScore908 (zCand + c) (zBest + c) invT gCand gBest =
+      shortlistCandDiffScore908 zCand zBest invT gCand gBest := by
+    unfold shortlistCandDiffScore908
+    rw [hDelta]
+  refine ⟨hScore, ?_, ?_⟩
+  · unfold shortlistCandBeats908
+    rw [hScore]
+  · intro hTie
+    unfold shortlistCandDiffScore908 shortlistCommonRefDelta
+    subst hTie
+    simp
+
 end LeanSonic.Proofs

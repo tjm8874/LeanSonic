@@ -45,16 +45,15 @@ impl SamplingConfig {
 
 /// Counter-based deterministic SplitMix64 uniform RNG in `(0, 1)`.
 ///
-/// Keyed exclusively by `(seed, step, subkey)` so draft/verify randomness is 100% reproducible
-/// and strictly independent of wall-clock timing or adaptive policy state.
+/// Keyed exclusively by `(seed, step, subkey)` through Lean-generated scalar domain key
+/// `rng_domain_key_scalar_ssot` (`bit 63 = 0`, `#907`), guaranteeing strict non-overlap with
+/// `splitmix64_counter` (`bit 63 = 1`).
 #[inline]
 pub fn counter_uniform_f64(seed: u64, step: u64, subkey: u64) -> f64 {
-    let mut z = seed
-        .wrapping_add(step.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        .wrapping_add(subkey.wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
+    use crate::generated_spec::{rng_domain_key_scalar_ssot, splitmix64_from_lane_key_ssot};
+
+    let lane_key = rng_domain_key_scalar_ssot(subkey);
+    let z = splitmix64_from_lane_key_ssot(seed, step, lane_key);
     // Map top 53 bits into open interval (0, 1) so `u * q(d) < p(d)` never hits exact 0.0 edge.
     let mantissa = (z >> 11) | 1;
     (mantissa as f64) * (1.0 / ((1u64 << 53) as f64))
@@ -206,15 +205,16 @@ pub fn leviathan_verify_step(
 /// Shortlist support size (`K_sup = 16`) for zero-buffer single-pass rejection sampling (#317).
 pub const SHORTLIST_K_SUP: usize = 16;
 
-/// Counter-based SplitMix64 64-bit hash for deterministic GPU/CPU Gumbel-Max sampling (#317).
+/// Counter-based SplitMix64 64-bit hash for deterministic GPU/CPU Gumbel-Max sampling (#317, #907).
+///
+/// Uses Lean-generated candidate domain key `rng_domain_key_gumbel_ssot` (`bit 63 = 1`) so
+/// `(row = 0, vocab_id = 1)` NEVER collides with `counter_uniform_f64(..., subkey = 1)`.
 #[inline]
 pub fn splitmix64_counter(seed: u64, step: u64, row: u32, vocab_id: u32) -> u64 {
-    let mut z = seed
-        .wrapping_add(step.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        .wrapping_add(((row as u64) << 32 | vocab_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+    use crate::generated_spec::{rng_domain_key_gumbel_ssot, splitmix64_from_lane_key_ssot};
+
+    let lane_key = rng_domain_key_gumbel_ssot(row, vocab_id);
+    splitmix64_from_lane_key_ssot(seed, step, lane_key)
 }
 
 /// Converts a 64-bit RNG word `k` into a strictly bounded tail-exact uniform `v ∈ (0, 1)`
@@ -277,7 +277,8 @@ pub fn shortlist_single_pass_scan(
 ) -> ShortlistOutsideSummary {
     use crate::generated_spec::{
         shortlist_common_ref_scaled_delta_ssot, shortlist_find_support_slot_ssot,
-        shortlist_scan_outside_lse_step_ssot, SHORTLIST_NORM_K_SUP_SSOT,
+        shortlist_outside_candidate_beats_ssot, shortlist_scan_outside_lse_step_ssot,
+        SHORTLIST_NORM_K_SUP_SSOT,
     };
 
     let k_sup = support_ids.len().min(SHORTLIST_NORM_K_SUP_SSOT);
@@ -286,7 +287,8 @@ pub fn shortlist_single_pass_scan(
 
     let mut m_out = f32::NEG_INFINITY;
     let mut s_out = 0.0f64;
-    let mut best_key_f64 = f64::NEG_INFINITY;
+    let mut best_logit = f32::NEG_INFINITY;
+    let mut best_gumbel = f64::NEG_INFINITY;
     let mut best_tok = u32::MAX;
 
     for (vid_usize, &z) in logits.iter().enumerate() {
@@ -296,24 +298,42 @@ pub fn shortlist_single_pass_scan(
         } else {
             (m_out, s_out) =
                 shortlist_scan_outside_lse_step_ssot(z, m_out, s_out, temperature, greedy);
-            let key_f64 = if greedy {
-                z as f64
+            let cand_gumbel = if greedy {
+                0.0
             } else {
-                shortlist_common_ref_scaled_delta_ssot(z, 0.0, temperature)
-                    + (clzll_gumbel_f32(splitmix64_counter(seed, step, row, vid)) as f64)
+                clzll_gumbel_f32(splitmix64_counter(seed, step, row, vid)) as f64
             };
-            if key_f64 > best_key_f64 || (key_f64 == best_key_f64 && vid < best_tok) {
-                best_key_f64 = key_f64;
+            if shortlist_outside_candidate_beats_ssot(
+                z,
+                cand_gumbel,
+                vid,
+                best_logit,
+                best_gumbel,
+                best_tok,
+                temperature,
+                greedy,
+            ) {
+                best_logit = z;
+                best_gumbel = cand_gumbel;
                 best_tok = vid;
             }
         }
     }
 
+    let best_key = if best_tok == u32::MAX {
+        f32::NEG_INFINITY
+    } else if greedy {
+        best_logit
+    } else {
+        (shortlist_common_ref_scaled_delta_ssot(best_logit, m_out, temperature) + best_gumbel)
+            as f32
+    };
+
     ShortlistOutsideSummary {
         support_logits,
         m_out,
         s_out: s_out as f32,
-        best_key: best_key_f64 as f32,
+        best_key,
         best_tok,
     }
 }
@@ -969,6 +989,164 @@ mod tests {
         assert_ne!(
             mutant_accepts, 5_000,
             "one-sided f32 inv_t mutant must be detected (got {mutant_accepts})"
+        );
+    }
+
+    #[test]
+    fn shortlist_rng_domain_separation_and_three_way_tie_907() {
+        use crate::generated_spec::{
+            rng_domain_key_gumbel_ssot, rng_domain_key_scalar_ssot, splitmix64_from_lane_key_ssot,
+            RNG_DOMAIN_KEY_VECTORS_907,
+        };
+
+        // 1. Exact Lean-emitted domain key vector parity & cross-purpose non-collision.
+        for &(is_gumbel, arg0, arg1, expected_key) in &RNG_DOMAIN_KEY_VECTORS_907 {
+            let got = if is_gumbel {
+                rng_domain_key_gumbel_ssot(arg0 as u32, arg1 as u32)
+            } else {
+                rng_domain_key_scalar_ssot(arg0)
+            };
+            assert_eq!(got, expected_key);
+        }
+        assert_ne!(
+            rng_domain_key_scalar_ssot(1),
+            rng_domain_key_gumbel_ssot(0, 1),
+            "subkey=1 must never collide with (row=0, vocab_id=1)"
+        );
+
+        // 2. Exact Issue #907 repro: `logits=[0,0,0]`, `support_ids=[0]`, `support_q=[1.0]`,
+        //    `T=1`, `seed=42`, `step=0..99,999`, `row=0` and `row=1` -> uniform 1/3 each.
+        let logits = [0.0f32, 0.0, 0.0];
+        let support_ids = [0u32];
+        let support_q = [1.0f64];
+        let seed = 42u64;
+        let n_steps = 100_000u64;
+        for row in [0u32, 1u32] {
+            let mut counts = [0usize; 3];
+            let mut hash_collisions = 0usize;
+            for step in 0..n_steps {
+                let u_accept = counter_uniform_f64(seed, step, 1);
+                let u_resample = counter_uniform_f64(seed, step, 2);
+                let gumbel_word_id1 = splitmix64_counter(seed, step, row, 1);
+                let u_from_id1 =
+                    (((gumbel_word_id1 >> 11) | 1) as f64) * (1.0 / ((1u64 << 53) as f64));
+                if u_from_id1.to_bits() == u_accept.to_bits() {
+                    hash_collisions += 1;
+                }
+                let summary =
+                    shortlist_single_pass_scan(&logits, &support_ids, 1.0, seed, step, row);
+                let (_acc, emit) = shortlist_leviathan_verify(
+                    &summary,
+                    &support_ids,
+                    &support_q,
+                    0,
+                    1.0,
+                    u_accept,
+                    u_resample,
+                );
+                counts[emit as usize] += 1;
+            }
+            assert_eq!(
+                hash_collisions, 0,
+                "row={row}: u_accept (subkey=1) collided with Gumbel(row, id=1) {hash_collisions} times"
+            );
+            for (id, &c) in counts.iter().enumerate() {
+                assert!(
+                    (32_500..=34_200).contains(&c),
+                    "row={row} id={id}: expected ~33,333/100,000, got {c} (counts={counts:?})"
+                );
+            }
+        }
+
+        // 3. Planted-mutant check: removing the bit-63 purpose tag causes 100% collision on
+        //    `(row=0, vocab_id=1)` vs `subkey=1`, reproducing the 33% / 22% / 45% skew.
+        let unseparated_scalar = splitmix64_from_lane_key_ssot(seed, 0, 1);
+        let unseparated_gumbel = splitmix64_from_lane_key_ssot(seed, 0, 1);
+        assert_eq!(unseparated_scalar, unseparated_gumbel);
+        let separated_scalar =
+            splitmix64_from_lane_key_ssot(seed, 0, rng_domain_key_scalar_ssot(1));
+        let separated_gumbel =
+            splitmix64_from_lane_key_ssot(seed, 0, rng_domain_key_gumbel_ssot(0, 1));
+        assert_ne!(separated_scalar, separated_gumbel);
+    }
+
+    #[test]
+    fn shortlist_outside_candidate_shift_invariance_low_temp_908() {
+        // Exact Issue #908 repro: `logits=[z,z,z]`, `support_ids=[0]`, `support_q=[1.0]`,
+        // `T=1e-15f32`, `seed=42`, `row=0`, `step=0..9,999`, `u_accept=0.9`, `u_resample=0.4`.
+        let temp = 1e-15f32;
+        let support_ids = [0u32];
+        let support_q = [1.0f64];
+        let seed = 42u64;
+        let n_steps = 10_000u64;
+
+        let run_shift = |z: f32| -> (Vec<u32>, usize, usize) {
+            let logits = [z, z, z];
+            let mut picks = Vec::with_capacity(n_steps as usize);
+            let (mut c1, mut c2) = (0usize, 0usize);
+            for step in 0..n_steps {
+                let summary =
+                    shortlist_single_pass_scan(&logits, &support_ids, temp, seed, step, 0);
+                let (acc, emit) = shortlist_leviathan_verify(
+                    &summary,
+                    &support_ids,
+                    &support_q,
+                    0,
+                    temp,
+                    0.9,
+                    0.4,
+                );
+                assert!(!acc, "u_accept=0.9 must reject 1/3 candidate");
+                match emit {
+                    1 => c1 += 1,
+                    2 => c2 += 1,
+                    other => panic!("unexpected outside candidate {other}"),
+                }
+                picks.push(emit);
+            }
+            (picks, c1, c2)
+        };
+
+        let (picks_0, c1_0, c2_0) = run_shift(0.0);
+        let (picks_pos, c1_pos, c2_pos) = run_shift(100.0);
+        let (picks_neg, c1_neg, c2_neg) = run_shift(-100.0);
+
+        // Exact shift invariance at EVERY `(seed, step)`!
+        assert_eq!(
+            picks_0, picks_pos,
+            "shift +100 changed outside candidate IDs"
+        );
+        assert_eq!(
+            picks_0, picks_neg,
+            "shift -100 changed outside candidate IDs"
+        );
+        // Fair 50/50 split (`c1 ≈ 5000`, `c2 ≈ 5000`) instead of `9998 / 2` bias!
+        for (label, c1, c2) in [
+            ("z=0", c1_0, c2_0),
+            ("z=+100", c1_pos, c2_pos),
+            ("z=-100", c1_neg, c2_neg),
+        ] {
+            assert_eq!(c1 + c2, n_steps as usize);
+            assert!(
+                (4_700..=5_300).contains(&c1),
+                "{label}: expected ~5000/5000 outside split, got {c1}/{c2}"
+            );
+        }
+
+        // Planted-mutant check: legacy `z / T + g` collapses `[100, 100, 100]` at `T=1e-15` to ID 1
+        // (`>= 9,900 / 10,000`) because `100 / 1e-15 = 1e17` absorbs `g` in f64 rounding.
+        let mut legacy_c1 = 0usize;
+        for step in 0..n_steps {
+            let scaled = (100.0f64) * (1.0f64 / (temp as f64));
+            let k1 = scaled + (clzll_gumbel_f32(splitmix64_counter(seed, step, 0, 1)) as f64);
+            let k2 = scaled + (clzll_gumbel_f32(splitmix64_counter(seed, step, 0, 2)) as f64);
+            if k2 <= k1 {
+                legacy_c1 += 1;
+            }
+        }
+        assert!(
+            legacy_c1 > 9_500,
+            "legacy z/T+g mutant must exhibit strong low-ID absorption bias (got {legacy_c1}/10000)"
         );
     }
 

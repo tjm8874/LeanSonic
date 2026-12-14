@@ -3039,11 +3039,117 @@ mod context_tests {
 
     #[test]
     fn vmm_cow_abi_and_granule_math_808() {
-        assert_eq!(core::mem::size_of::<CUmemGenericAllocationHandle>(), 8);
-        assert_eq!(core::mem::size_of::<CUmemLocation>(), 8);
-        assert_eq!(core::mem::size_of::<CUmemAllocFlags>(), 8);
-        assert_eq!(core::mem::size_of::<CUmemAllocationProp>(), 32);
-        assert_eq!(core::mem::size_of::<CUmemAccessDesc>(), 12);
+        use crate::generated_spec::{
+            VMM_MEM_ACCESS_DESC_ALIGN_899, VMM_MEM_ACCESS_DESC_FLAGS_OFFSET_899,
+            VMM_MEM_ACCESS_DESC_LOCATION_ID_OFFSET_899,
+            VMM_MEM_ACCESS_DESC_LOCATION_LOC_TYPE_OFFSET_899,
+            VMM_MEM_ACCESS_DESC_LOCATION_OFFSET_899, VMM_MEM_ACCESS_DESC_SIZE_899,
+            VMM_MEM_ALLOC_FLAGS_ALIGN_899, VMM_MEM_ALLOC_FLAGS_SIZE_899,
+            VMM_MEM_ALLOC_PROP_ALIGN_899, VMM_MEM_ALLOC_PROP_ALLOC_FLAGS_OFFSET_899,
+            VMM_MEM_ALLOC_PROP_ALLOC_TYPE_OFFSET_899, VMM_MEM_ALLOC_PROP_HANDLE_TYPES_OFFSET_899,
+            VMM_MEM_ALLOC_PROP_LOCATION_ID_OFFSET_899,
+            VMM_MEM_ALLOC_PROP_LOCATION_LOC_TYPE_OFFSET_899,
+            VMM_MEM_ALLOC_PROP_LOCATION_OFFSET_899, VMM_MEM_ALLOC_PROP_SIZE_899,
+            VMM_MEM_ALLOC_PROP_WIN32_META_OFFSET_899, VMM_MEM_LOCATION_ALIGN_899,
+            VMM_MEM_LOCATION_ID_OFFSET_899, VMM_MEM_LOCATION_LOC_TYPE_OFFSET_899,
+            VMM_MEM_LOCATION_SIZE_899,
+        };
+        use core::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(size_of::<CUmemGenericAllocationHandle>(), 8);
+        assert_eq!(size_of::<CUmemLocation>(), VMM_MEM_LOCATION_SIZE_899);
+        assert_eq!(align_of::<CUmemLocation>(), VMM_MEM_LOCATION_ALIGN_899);
+        assert_eq!(
+            offset_of!(CUmemLocation, loc_type),
+            VMM_MEM_LOCATION_LOC_TYPE_OFFSET_899
+        );
+        assert_eq!(
+            offset_of!(CUmemLocation, id),
+            VMM_MEM_LOCATION_ID_OFFSET_899
+        );
+
+        assert_eq!(size_of::<CUmemAllocFlags>(), VMM_MEM_ALLOC_FLAGS_SIZE_899);
+        assert_eq!(align_of::<CUmemAllocFlags>(), VMM_MEM_ALLOC_FLAGS_ALIGN_899);
+
+        assert_eq!(
+            size_of::<CUmemAllocationProp>(),
+            VMM_MEM_ALLOC_PROP_SIZE_899
+        );
+        assert_eq!(
+            align_of::<CUmemAllocationProp>(),
+            VMM_MEM_ALLOC_PROP_ALIGN_899
+        );
+        assert_eq!(
+            offset_of!(CUmemAllocationProp, alloc_type),
+            VMM_MEM_ALLOC_PROP_ALLOC_TYPE_OFFSET_899
+        );
+        assert_eq!(
+            offset_of!(CUmemAllocationProp, requested_handle_types),
+            VMM_MEM_ALLOC_PROP_HANDLE_TYPES_OFFSET_899
+        );
+        assert_eq!(
+            offset_of!(CUmemAllocationProp, location),
+            VMM_MEM_ALLOC_PROP_LOCATION_OFFSET_899
+        );
+        assert_eq!(
+            offset_of!(CUmemAllocationProp, location.loc_type),
+            VMM_MEM_ALLOC_PROP_LOCATION_LOC_TYPE_OFFSET_899
+        );
+        assert_eq!(
+            offset_of!(CUmemAllocationProp, location.id),
+            VMM_MEM_ALLOC_PROP_LOCATION_ID_OFFSET_899
+        );
+        assert_eq!(
+            offset_of!(CUmemAllocationProp, win32_handle_meta_data),
+            VMM_MEM_ALLOC_PROP_WIN32_META_OFFSET_899
+        );
+        assert_eq!(
+            offset_of!(CUmemAllocationProp, alloc_flags),
+            VMM_MEM_ALLOC_PROP_ALLOC_FLAGS_OFFSET_899
+        );
+
+        assert_eq!(size_of::<CUmemAccessDesc>(), VMM_MEM_ACCESS_DESC_SIZE_899);
+        assert_eq!(align_of::<CUmemAccessDesc>(), VMM_MEM_ACCESS_DESC_ALIGN_899);
+        assert_eq!(
+            offset_of!(CUmemAccessDesc, location),
+            VMM_MEM_ACCESS_DESC_LOCATION_OFFSET_899
+        );
+        assert_eq!(
+            offset_of!(CUmemAccessDesc, location.loc_type),
+            VMM_MEM_ACCESS_DESC_LOCATION_LOC_TYPE_OFFSET_899
+        );
+        assert_eq!(
+            offset_of!(CUmemAccessDesc, location.id),
+            VMM_MEM_ACCESS_DESC_LOCATION_ID_OFFSET_899
+        );
+        assert_eq!(
+            offset_of!(CUmemAccessDesc, flags),
+            VMM_MEM_ACCESS_DESC_FLAGS_OFFSET_899
+        );
+
+        // `#899` negative control: swapping two equal-width fields (`loc_type` <-> `id`) preserves
+        // total size (8 B) and alignment (4 B) yet MUST be caught by offset comparison.
+        #[repr(C)]
+        struct CUmemLocationSwapped899 {
+            id: c_int,
+            loc_type: c_int,
+        }
+        assert_eq!(
+            size_of::<CUmemLocationSwapped899>(),
+            VMM_MEM_LOCATION_SIZE_899
+        );
+        assert_eq!(
+            align_of::<CUmemLocationSwapped899>(),
+            VMM_MEM_LOCATION_ALIGN_899
+        );
+        assert_ne!(
+            offset_of!(CUmemLocationSwapped899, loc_type),
+            VMM_MEM_LOCATION_LOC_TYPE_OFFSET_899
+        );
+        assert_ne!(
+            offset_of!(CUmemLocationSwapped899, id),
+            VMM_MEM_LOCATION_ID_OFFSET_899
+        );
     }
 
     #[test]
