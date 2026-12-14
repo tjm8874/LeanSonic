@@ -4931,4 +4931,493 @@ mod qwen4_668_tests {
         );
         let _ = std::fs::remove_dir_all(&disk_dir);
     }
+
+    #[test]
+    #[ignore = "requires Blackwell GPU + Qwen4 weights via Q4_BENCH_861_WEIGHTS"]
+    fn bench_sha256_streaming_evict_861() {
+        use leansonic_core::nvme_prefix_cache::{StreamingDiskParkStore, MAX_EVICT_STAGING_BYTES};
+        use leansonic_core::qwen4_gpu::Qwen4GpuEngine;
+        use leansonic_core::sha256::{sha256_shani_available, Sha256Backend};
+        use leansonic_core::sticky_slot::PromptParkKey;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let weights_dir = match std::env::var("Q4_BENCH_861_WEIGHTS") {
+            Ok(v) if !v.is_empty() => v,
+            _ => panic!("set Q4_BENCH_861_WEIGHTS to Qwen4-35B-A3B NVFP4 directory"),
+        };
+        let disk_dir = std::env::var("Q4_BENCH_861_DISK_DIR")
+            .unwrap_or_else(|_| "/tmp/leansonic_bench_861_nvme".to_string());
+        let evict_len: usize = std::env::var("Q4_BENCH_861_LEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(65_536);
+        let rounds: usize = std::env::var("Q4_BENCH_861_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let reps: usize = std::env::var("Q4_BENCH_861_REPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10);
+        let mode = std::env::var("Q4_BENCH_861_MODE").unwrap_or_else(|_| "c4".to_string());
+
+        let _ = std::fs::remove_dir_all(&disk_dir);
+        let max_ctx = (evict_len + 1024).div_ceil(256) * 256;
+        let max_slots = if mode == "c4" || mode == "all" { 4 } else { 2 };
+        let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&weights_dir), max_ctx)
+            .expect("load Qwen4GpuEngine for #861");
+        gpu.init_slots(max_slots).expect("init_slots for #861");
+        let df2_loaded = if let Ok(df2_dir) = std::env::var("Q4_BENCH_861_DF2_DIR") {
+            if !df2_dir.is_empty() {
+                gpu.load_dflash2(Some(Path::new(&df2_dir)))
+                    .expect("load_dflash2 for #861")
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let gdn_mode = GdnRestQuantMode::ExactFp32;
+        let kv_label = gpu.kv_mode_label().to_string();
+
+        let read_vm_rss_kib = || -> u64 {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmRSS:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        };
+        let vram_used_bytes = |g: &Qwen4GpuEngine| -> usize {
+            g.vram_mem_info()
+                .map(|(free, total)| total.saturating_sub(free))
+                .unwrap_or(0)
+        };
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            v[v.len() / 2]
+        };
+        let p95 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let idx = ((v.len() as f64) * 0.95).ceil() as usize;
+            v[idx.saturating_sub(1).min(v.len() - 1)]
+        };
+
+        println!(
+            "[861-INIT] mode={mode} kv={kv_label} len={evict_len} rounds={rounds} reps={reps} \
+             sha_ni_available={} gdn={gdn_mode:?} df2={df2_loaded}",
+            sha256_shani_available()
+        );
+
+        let p_evict: Vec<u32> = (0..evict_len)
+            .map(|i| 500 + ((i.wrapping_mul(131) + 7) % 12_000) as u32)
+            .collect();
+        let suffix: Vec<u32> = vec![9001, 9002, 9003, 9004];
+
+        // 1. Always verify full-vocab 0-ULP + cross-backend parity + sanitizer path first
+        if mode == "sanitizer" || mode == "restore" || mode == "all" {
+            let mut p_ext = p_evict.clone();
+            p_ext.extend_from_slice(&suffix);
+            gpu.reset_slot(0).unwrap();
+            let _ = gpu.prefill_slot_chunk(0, &p_evict, false).unwrap();
+            let seed_snap = gpu.park_slot_snapshot(0, gdn_mode).expect("seed snap");
+            let cold_tok0 = gpu.prefill_slot_chunk(0, &suffix, true).unwrap();
+            let cold_sha = f32_slice_sha256(&gpu.read_logits().unwrap());
+            let mut cold_seq = vec![cold_tok0];
+            let mut cur = cold_tok0;
+            for _ in 0..7 {
+                cur = gpu.forward_batch_decode_slots(&[0], &[cur]).unwrap()[0];
+                cold_seq.push(cur);
+            }
+
+            let mut store = StreamingDiskParkStore::open_checked(
+                &disk_dir,
+                16 * 1024 * 1024 * 1024,
+                MAX_EVICT_STAGING_BYTES,
+                100,
+                false,
+            )
+            .unwrap();
+            let key = PromptParkKey::from_tokens_with_loop("qwen4", &kv_label, &p_evict, "", 1);
+            let mut footers = Vec::new();
+            let backends = [
+                ("A", Sha256Backend::LegacyAllocScalar),
+                ("B", Sha256Backend::BorrowedScalar),
+                ("C", Sha256Backend::Auto),
+            ];
+            for &(name, backend) in &backends {
+                store.set_sha256_backend(backend);
+                gpu.restore_slot_snapshot(0, &seed_snap, gdn_mode).unwrap();
+                let rcpt = gpu
+                    .stream_park_slot_to_disk(
+                        0,
+                        gdn_mode,
+                        &mut store,
+                        key.clone(),
+                        p_evict.clone(),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                footers.push(rcpt.payload_sha256.clone());
+                let (reuse_len, snap_restored, _) = store
+                    .restore_longest_prefix_respelled_matching(
+                        "qwen4",
+                        &kv_label,
+                        &p_ext,
+                        "",
+                        1,
+                        None,
+                        |_| true,
+                    )
+                    .unwrap()
+                    .expect("disk restore hit");
+                assert_eq!(reuse_len, evict_len);
+                gpu.restore_slot_snapshot(0, &snap_restored, gdn_mode)
+                    .unwrap();
+                let d_tok0 = gpu.prefill_slot_chunk(0, &suffix, true).unwrap();
+                let d_sha = f32_slice_sha256(&gpu.read_logits().unwrap());
+                let mut d_seq = vec![d_tok0];
+                cur = d_tok0;
+                for _ in 0..7 {
+                    cur = gpu.forward_batch_decode_slots(&[0], &[cur]).unwrap()[0];
+                    d_seq.push(cur);
+                }
+                assert_eq!(d_sha, cold_sha, "0-ULP logits mismatch on backend {name}");
+                assert_eq!(d_seq, cold_seq, "token mismatch on backend {name}");
+            }
+            assert_eq!(footers[0], footers[1]);
+            assert_eq!(footers[0], footers[2]);
+            println!(
+                "[861-PARITY kv={kv_label} len={evict_len} snap={}B] Cold == Disk(A/B/C): \
+                 100% 0-ULP PASS | footer={}",
+                seed_snap.resident_bytes(),
+                footers[2]
+            );
+            if mode == "sanitizer" {
+                let _ = std::fs::remove_dir_all(&disk_dir);
+                return;
+            }
+
+            // C=1 Restore TTFT ABBA (A vs B vs C) reusing the committed file on disk
+            let run_restore_arm = |store: &mut StreamingDiskParkStore,
+                                   gpu: &mut Qwen4GpuEngine,
+                                   backend: Sha256Backend|
+             -> (f64, f64, f64, f64, f64) {
+                store.set_sha256_backend(backend);
+                let t0 = Instant::now();
+                let (_, snap_r, _) = store
+                    .restore_longest_prefix_respelled_matching(
+                        "qwen4",
+                        &kv_label,
+                        &p_ext,
+                        "",
+                        1,
+                        None,
+                        |_| true,
+                    )
+                    .unwrap()
+                    .expect("disk hit");
+                let rt = store.last_restore_timings();
+                let t_h2d = Instant::now();
+                gpu.restore_slot_snapshot(0, &snap_r, gdn_mode).unwrap();
+                let h2d_ms = t_h2d.elapsed().as_secs_f64() * 1e3;
+                let tok0 = gpu.prefill_slot_chunk(0, &suffix, true).unwrap();
+                let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(tok0, cold_tok0);
+                (rt.read_ms, rt.sha_ms, rt.copy_ms, h2d_ms, ttft_ms)
+            };
+            // Warmup
+            let _ = run_restore_arm(&mut store, &mut gpu, Sha256Backend::Auto);
+            for (pair_name, b0, b1) in [
+                (
+                    "A_vs_B",
+                    Sha256Backend::LegacyAllocScalar,
+                    Sha256Backend::BorrowedScalar,
+                ),
+                ("B_vs_C", Sha256Backend::BorrowedScalar, Sha256Backend::Auto),
+                (
+                    "A_vs_C",
+                    Sha256Backend::LegacyAllocScalar,
+                    Sha256Backend::Auto,
+                ),
+            ] {
+                let (mut s0s, mut s1s, mut t0s, mut t1s) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let (mut r0s, mut h0s) = (Vec::new(), Vec::new());
+                let mut wins_t = 0usize;
+                for r in 0..rounds {
+                    let (res0, res1) = if r % 2 == 0 {
+                        let x0 = run_restore_arm(&mut store, &mut gpu, b0);
+                        let x1 = run_restore_arm(&mut store, &mut gpu, b1);
+                        (x0, x1)
+                    } else {
+                        let x1 = run_restore_arm(&mut store, &mut gpu, b1);
+                        let x0 = run_restore_arm(&mut store, &mut gpu, b0);
+                        (x0, x1)
+                    };
+                    if res1.4 < res0.4 {
+                        wins_t += 1;
+                    }
+                    r0s.push(res0.0);
+                    h0s.push(res0.3);
+                    s0s.push(res0.1);
+                    s1s.push(res1.1);
+                    t0s.push(res0.4);
+                    t1s.push(res1.4);
+                }
+                let ms0 = med(&mut s0s);
+                let ms1 = med(&mut s1s);
+                let mt0 = med(&mut t0s);
+                let mt1 = med(&mut t1s);
+                let mr = med(&mut r0s);
+                let mh = med(&mut h0s);
+                println!(
+                    "[861-RESTORE-C1 {pair_name} kv={kv_label} len={evict_len}] \
+                     sha: {ms0:.2} -> {ms1:.2} ms ({:+.2}%) | \
+                     ttft: {mt0:.2} -> {mt1:.2} ms ({:+.2}%, {wins_t}/{rounds}) | \
+                     read={mr:.2}ms h2d={mh:.2}ms",
+                    (ms1 - ms0) / ms0 * 100.0,
+                    (mt1 - mt0) / mt0 * 100.0,
+                );
+            }
+            if mode == "restore" {
+                let _ = std::fs::remove_dir_all(&disk_dir);
+                return;
+            }
+        }
+
+        // 2. RAM image control (verify <= 2% non-interference)
+        if mode == "ram" {
+            gpu.reset_slot(0).unwrap();
+            let _ = gpu.prefill_slot_chunk(0, &p_evict, true).unwrap();
+            let seed = gpu.park_slot_snapshot(0, gdn_mode).unwrap();
+            let (mut a_ms, mut c_ms) = (Vec::new(), Vec::new());
+            for r in 0..rounds {
+                for &arm_c in if r % 2 == 0 {
+                    &[false, true]
+                } else {
+                    &[true, false]
+                } {
+                    let t0 = Instant::now();
+                    gpu.restore_slot_snapshot(0, &seed, gdn_mode).unwrap();
+                    let snap = gpu.park_slot_snapshot(0, gdn_mode).unwrap();
+                    let dt = t0.elapsed().as_secs_f64() * 1e3;
+                    assert_eq!(snap.resident_bytes(), seed.resident_bytes());
+                    if arm_c {
+                        c_ms.push(dt);
+                    } else {
+                        a_ms.push(dt);
+                    }
+                }
+            }
+            let ma = med(&mut a_ms);
+            let mc = med(&mut c_ms);
+            println!(
+                "[861-RAM-CTRL kv={kv_label} len={evict_len} rounds={rounds}] \
+                 ram_park_restore: {ma:.2} -> {mc:.2} ms ({:+.2}%)",
+                (mc - ma) / ma * 100.0
+            );
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            return;
+        }
+
+        // 3. C=4 Primary & Control: 3 foreground slots continuously decoding while slot 3 stream-evicts
+        let fg_prompts: Vec<Vec<u32>> = (0..3)
+            .map(|si| (0..256).map(|i| (30_000 + si * 2000 + i) as u32).collect())
+            .collect();
+        gpu.reset_slot(3).unwrap();
+        let _ = gpu.prefill_slot_chunk(3, &p_evict, true).unwrap();
+        let seed_s3 = gpu.park_slot_snapshot(3, gdn_mode).expect("seed s3");
+        let s3_bytes = seed_s3.resident_bytes();
+        let mut fg_init_toks = [0u32; 3];
+        for si in 0..3 {
+            gpu.reset_slot(si).unwrap();
+            fg_init_toks[si] = gpu.prefill_slot_chunk(si, &fg_prompts[si], true).unwrap();
+        }
+        let seed_fg: Vec<_> = (0..3)
+            .map(|si| gpu.park_slot_snapshot(si, gdn_mode).unwrap())
+            .collect();
+
+        struct EvictSample {
+            d2h_ms: f64,
+            write_ms: f64,
+            sha_ms: f64,
+            sync_ms: f64,
+            wall_ms: f64,
+            fg_max_itl_ms: f64,
+            rss_delta_mib: f64,
+            vram_delta_bytes: isize,
+            footer: String,
+            fg_toks: [u32; 3],
+        }
+
+        let mut store = StreamingDiskParkStore::open_checked(
+            &disk_dir,
+            8 * 1024 * 1024 * 1024,
+            MAX_EVICT_STAGING_BYTES,
+            100,
+            false,
+        )
+        .unwrap();
+        let key = PromptParkKey::from_tokens_with_loop("qwen4", &kv_label, &p_evict, "", 1);
+
+        let mut run_one_evict = |backend: Sha256Backend| -> EvictSample {
+            store.set_sha256_backend(backend);
+            for (si, snap_fg) in seed_fg.iter().enumerate().take(3) {
+                gpu.restore_slot_snapshot(si, snap_fg, gdn_mode).unwrap();
+            }
+            gpu.restore_slot_snapshot(3, &seed_s3, gdn_mode).unwrap();
+            let mut cur_fg = fg_init_toks;
+            // Pre-eviction real foreground token emission (slots 0, 1, 2)
+            let out0 = gpu.forward_batch_decode_slots(&[0, 1, 2], &cur_fg).unwrap();
+            cur_fg.copy_from_slice(&out0);
+            let t_fg_prev = Instant::now();
+
+            let rss0 = read_vm_rss_kib();
+            let mut rss_max = rss0;
+            let vram0 = vram_used_bytes(&gpu);
+            let t_ev = Instant::now();
+            let rcpt = gpu
+                .stream_park_slot_to_disk(
+                    3,
+                    gdn_mode,
+                    &mut store,
+                    key.clone(),
+                    p_evict.clone(),
+                    |_| {
+                        rss_max = rss_max.max(read_vm_rss_kib());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let wall_ms = t_ev.elapsed().as_secs_f64() * 1e3;
+            rss_max = rss_max.max(read_vm_rss_kib());
+            let vram1 = vram_used_bytes(&gpu);
+
+            // Post-eviction real foreground token emission (actual client inter-token spacing!)
+            let out1 = gpu.forward_batch_decode_slots(&[0, 1, 2], &cur_fg).unwrap();
+            let fg_max_itl_ms = t_fg_prev.elapsed().as_secs_f64() * 1e3;
+            cur_fg.copy_from_slice(&out1);
+            let tm = store.last_evict_timings();
+            EvictSample {
+                d2h_ms: tm.d2h_read_ms,
+                write_ms: tm.write_ms,
+                sha_ms: tm.sha_ms,
+                sync_ms: tm.sync_rename_ms,
+                wall_ms,
+                fg_max_itl_ms,
+                rss_delta_mib: (rss_max.saturating_sub(rss0) as f64) / 1024.0,
+                vram_delta_bytes: vram1 as isize - vram0 as isize,
+                footer: rcpt.payload_sha256,
+                fg_toks: cur_fg,
+            }
+        };
+
+        // Warmup & parity
+        let w_a = run_one_evict(Sha256Backend::LegacyAllocScalar);
+        let w_b = run_one_evict(Sha256Backend::BorrowedScalar);
+        let w_c = run_one_evict(Sha256Backend::Auto);
+        assert_eq!(w_a.footer, w_b.footer);
+        assert_eq!(w_a.footer, w_c.footer);
+        assert_eq!(w_a.fg_toks, w_b.fg_toks);
+        assert_eq!(w_a.fg_toks, w_c.fg_toks);
+
+        let pairs_filter =
+            std::env::var("Q4_BENCH_861_PAIRS").unwrap_or_else(|_| "all".to_string());
+        for (pair_name, b0, b1) in [
+            (
+                "A_vs_B",
+                Sha256Backend::LegacyAllocScalar,
+                Sha256Backend::BorrowedScalar,
+            ),
+            ("B_vs_C", Sha256Backend::BorrowedScalar, Sha256Backend::Auto),
+            (
+                "A_vs_C",
+                Sha256Backend::LegacyAllocScalar,
+                Sha256Backend::Auto,
+            ),
+        ] {
+            if pairs_filter != "all" && pairs_filter != pair_name {
+                continue;
+            }
+            let (mut sha0, mut sha1) = (Vec::new(), Vec::new());
+            let (mut wall0, mut wall1) = (Vec::new(), Vec::new());
+            let (mut itl0, mut itl1) = (Vec::new(), Vec::new());
+            let (mut d2h_all, mut wr_all, mut sync_all) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut rss0_all, mut rss1_all) = (Vec::new(), Vec::new());
+            let mut max_vram_delta: isize = 0;
+            let mut wins_sha = 0usize;
+            let mut wins_wall = 0usize;
+
+            for r in 0..rounds {
+                let mut r_sha0 = Vec::new();
+                let mut r_sha1 = Vec::new();
+                let mut r_wall0 = Vec::new();
+                let mut r_wall1 = Vec::new();
+                for _ in 0..reps {
+                    let (s0, s1) = if r % 2 == 0 {
+                        let x0 = run_one_evict(b0);
+                        let x1 = run_one_evict(b1);
+                        (x0, x1)
+                    } else {
+                        let x1 = run_one_evict(b1);
+                        let x0 = run_one_evict(b0);
+                        (x0, x1)
+                    };
+                    assert_eq!(s0.footer, s1.footer);
+                    assert_eq!(s0.fg_toks, s1.fg_toks);
+                    r_sha0.push(s0.sha_ms);
+                    r_sha1.push(s1.sha_ms);
+                    r_wall0.push(s0.wall_ms);
+                    r_wall1.push(s1.wall_ms);
+                    sha0.push(s0.sha_ms);
+                    sha1.push(s1.sha_ms);
+                    wall0.push(s0.wall_ms);
+                    wall1.push(s1.wall_ms);
+                    itl0.push(s0.fg_max_itl_ms);
+                    itl1.push(s1.fg_max_itl_ms);
+                    d2h_all.push(s1.d2h_ms);
+                    wr_all.push(s1.write_ms);
+                    sync_all.push(s1.sync_ms);
+                    rss0_all.push(s0.rss_delta_mib);
+                    rss1_all.push(s1.rss_delta_mib);
+                    max_vram_delta = max_vram_delta.max(s1.vram_delta_bytes);
+                }
+                if med(&mut r_sha1) < med(&mut r_sha0) {
+                    wins_sha += 1;
+                }
+                if med(&mut r_wall1) < med(&mut r_wall0) {
+                    wins_wall += 1;
+                }
+            }
+            let m_sha0 = med(&mut sha0);
+            let m_sha1 = med(&mut sha1);
+            let m_wall0 = med(&mut wall0);
+            let m_wall1 = med(&mut wall1);
+            let p95_itl0 = p95(&mut itl0);
+            let p95_itl1 = p95(&mut itl1);
+            let m_d2h = med(&mut d2h_all);
+            let m_wr = med(&mut wr_all);
+            let m_sync = med(&mut sync_all);
+            let m_rss0 = med(&mut rss0_all);
+            let m_rss1 = med(&mut rss1_all);
+            println!(
+                "[861-C4 {pair_name} kv={kv_label} len={evict_len} snap={s3_bytes}B n={}] \
+                 sha: {m_sha0:.2} -> {m_sha1:.2} ms ({:+.2}%, {wins_sha}/{rounds}) | \
+                 wall: {m_wall0:.2} -> {m_wall1:.2} ms ({:+.2}%, {wins_wall}/{rounds}) | \
+                 fg_max_itl_p95: {p95_itl0:.2} -> {p95_itl1:.2} ms ({:+.2}%) | \
+                 d2h={m_d2h:.2}ms wr={m_wr:.2}ms sync={m_sync:.2}ms | \
+                 rss_delta: {m_rss0:.1} -> {m_rss1:.1} MiB | max_vram_delta={max_vram_delta}B",
+                rounds * reps,
+                (m_sha1 - m_sha0) / m_sha0 * 100.0,
+                (m_wall1 - m_wall0) / m_wall0 * 100.0,
+                (p95_itl1 - p95_itl0) / p95_itl0 * 100.0,
+            );
+        }
+        let _ = std::fs::remove_dir_all(&disk_dir);
+    }
 }

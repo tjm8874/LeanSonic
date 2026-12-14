@@ -49,4 +49,5 @@ import LeanSonic.Proofs.BitExactKernelEquiv
 import LeanSonic.Proofs.Fp4FormatEquiv
 import LeanSonic.Proofs.StreamingLexerEquiv
 import LeanSonic.Proofs.NvencKvBijection
+import LeanSonic.Proofs.Sha256BorrowedPadding
 import LeanSonic.Proofs.ChangeImpactAndNonInterference
