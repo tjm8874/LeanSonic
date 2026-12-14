@@ -15,7 +15,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::sha256::{
@@ -1426,6 +1426,134 @@ impl StreamingDiskEvictor {
         self.restore_session(session_id, self.staging_bytes)
     }
 
+    /// Drops Linux OS page-cache pages for a committed `.evict.bin` file (`POSIX_FADV_DONTNEED`)
+    /// so cold-cache NVMe read latency can be measured cleanly without root (`#862`).
+    pub fn drop_session_page_cache(&self, session_id: u64) {
+        if let Ok(file) = fs::File::open(self.final_path(session_id)) {
+            evict_fadvise_dontneed(&file, 0, 0);
+        }
+    }
+
+    /// Directly reads a committed `.evict.bin` session into its final `(kv_bytes, rec_bytes)`
+    /// buffers without allocating full-payload intermediate `Vec` copies (`#862`).
+    ///
+    /// Invariants (proven in `spec/LeanSonic/Proofs/DiskRestoreSplitEquiv.lean`):
+    /// - Validates `EVICT_MAGIC`, `session_id`, `header.total_bytes == expected_kv_len + expected_rec_len`,
+    ///   and exact file length `24 + total + 64` using checked arithmetic BEFORE allocating.
+    /// - Reads directly via `read_exact` (retries `EINTR`, fails closed on short read / EOF) and
+    ///   rejects trailing bytes after the 64-byte footer.
+    /// - Verifies chunk-chained SHA-256 over `KV || recurrent` at identical `staging_bytes`
+    ///   boundaries, borrowing the existing `<= 32 MiB` `self.staging` buffer for the at-most-one
+    ///   chunk that straddles `expected_kv_len`.
+    #[allow(clippy::type_complexity)]
+    pub fn restore_stream_bytes_into_pair(
+        &mut self,
+        session_id: u64,
+        expected_kv_len: usize,
+        expected_rec_len: usize,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+        if !self.can_restore(session_id) {
+            return Ok(None);
+        }
+        let Some(expected_total) = expected_kv_len.checked_add(expected_rec_len) else {
+            return Ok(None);
+        };
+        let Some(expected_file_len) = (expected_total as u64)
+            .checked_add(24)
+            .and_then(|v| v.checked_add(64))
+        else {
+            return Ok(None);
+        };
+
+        let t_total = std::time::Instant::now();
+        let fin = self.final_path(session_id);
+        let t_read = std::time::Instant::now();
+        let Ok(mut file) = fs::File::open(&fin) else {
+            return Ok(None);
+        };
+        let Ok(meta) = file.metadata() else {
+            return Ok(None);
+        };
+        if meta.len() != expected_file_len {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; 24];
+        if file.read_exact(&mut hdr).is_err() {
+            return Ok(None);
+        }
+        if &hdr[0..8] != EVICT_MAGIC {
+            return Ok(None);
+        }
+        let sid = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let hdr_total = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+        if sid != session_id || hdr_total != expected_total as u64 {
+            return Ok(None);
+        }
+
+        // Allocate ONLY the two final destination buffers after full header/length verification.
+        let mut kv_bytes = vec![0u8; expected_kv_len];
+        let mut rec_bytes = vec![0u8; expected_rec_len];
+        if file.read_exact(&mut kv_bytes).is_err() {
+            return Ok(None);
+        }
+        if file.read_exact(&mut rec_bytes).is_err() {
+            return Ok(None);
+        }
+        let mut stored_sha = [0u8; 64];
+        if file.read_exact(&mut stored_sha).is_err() {
+            return Ok(None);
+        }
+        // Fail closed on trailing extra bytes beyond the footer.
+        let mut trailing = [0u8; 1];
+        match file.read(&mut trailing) {
+            Ok(0) => {}
+            _ => return Ok(None),
+        }
+        let read_ms = t_read.elapsed().as_secs_f64() * 1e3;
+
+        // Verify chunk-chained SHA-256 across `KV || recurrent` at exact `staging_bytes` chunks.
+        let chunk_stride = self.staging_bytes.max(1);
+        let total_chunks_est = expected_total.div_ceil(chunk_stride);
+        let mut hash_accum = Vec::with_capacity(total_chunks_est.saturating_mul(64));
+        let t_sha = std::time::Instant::now();
+        let mut off = 0usize;
+        while off < expected_total {
+            let end = (off + chunk_stride).min(expected_total);
+            let chunk_hex = if end <= expected_kv_len {
+                sha256_ascii_hex_with_backend(&kv_bytes[off..end], self.sha256_backend)
+            } else if off >= expected_kv_len {
+                sha256_ascii_hex_with_backend(
+                    &rec_bytes[off - expected_kv_len..end - expected_kv_len],
+                    self.sha256_backend,
+                )
+            } else {
+                // At most ONE chunk straddles `expected_kv_len`; borrow existing `<= 32 MiB` staging.
+                let take = end - off;
+                let kv_part = expected_kv_len - off;
+                let rec_part = end - expected_kv_len;
+                self.staging.resize(take, 0u8);
+                self.staging[..kv_part].copy_from_slice(&kv_bytes[off..expected_kv_len]);
+                self.staging[kv_part..take].copy_from_slice(&rec_bytes[..rec_part]);
+                sha256_ascii_hex_with_backend(&self.staging[..take], self.sha256_backend)
+            };
+            hash_accum.extend_from_slice(&chunk_hex);
+            off = end;
+        }
+        let computed = sha256_hex_with_backend(&hash_accum, self.sha256_backend);
+        let sha_ms = t_sha.elapsed().as_secs_f64() * 1e3;
+        if computed.as_bytes() != stored_sha {
+            return Ok(None);
+        }
+
+        self.last_restore_timings.set(StreamingRestoreTimings {
+            read_ms,
+            sha_ms,
+            copy_ms: 0.0,
+            total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+        });
+        Ok(Some((kv_bytes, rec_bytes)))
+    }
+
     /// Removes a committed session's backing `.evict.bin` file and resets its state to `Idle`.
     pub fn remove_session(&mut self, session_id: u64) {
         let _ = fs::remove_file(self.final_path(session_id));
@@ -1447,6 +1575,15 @@ pub struct StreamedDiskParkEntry {
     pub last_used_tick: u64,
 }
 
+/// Host-buffer read strategy for `StreamingDiskParkStore` disk restore (`#862`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskRestoreStrategy {
+    /// Legacy two-copy path (`fs::read` -> `payload.to_vec()` -> `kv.to_vec()` + `rec.to_vec()`).
+    LegacyDoubleCopy,
+    /// Direct split read directly into final `kv_bytes` and `recurrent_bytes` `Vec`s (`#862`, default).
+    DirectSplitRead,
+}
+
 /// Serving-layer prefix-indexed NVMe prompt parking store backed by `StreamingDiskEvictor` (`#846`).
 ///
 /// Enforces:
@@ -1456,6 +1593,7 @@ pub struct StreamedDiskParkEntry {
 /// - `0-ULP` chunk-chained SHA-256 verification on restore with fail-closed cold fallback on corruption.
 pub struct StreamingDiskParkStore {
     evictor: StreamingDiskEvictor,
+    restore_strategy: DiskRestoreStrategy,
     budget: AsyncDiskBudgetState,
     next_session_id: u64,
     tick: u64,
@@ -1483,6 +1621,7 @@ impl StreamingDiskParkStore {
         )?;
         Ok(Self {
             evictor,
+            restore_strategy: DiskRestoreStrategy::DirectSplitRead,
             budget: AsyncDiskBudgetState {
                 total_disk_bytes: 0,
                 queued_write_bytes: 0,
@@ -1528,6 +1667,23 @@ impl StreamingDiskParkStore {
     #[inline]
     pub fn last_restore_timings(&self) -> StreamingRestoreTimings {
         self.evictor.last_restore_timings()
+    }
+
+    #[inline]
+    pub fn set_restore_strategy(&mut self, strategy: DiskRestoreStrategy) {
+        self.restore_strategy = strategy;
+    }
+
+    #[inline]
+    pub fn restore_strategy(&self) -> DiskRestoreStrategy {
+        self.restore_strategy
+    }
+
+    /// Drops Linux OS page-cache pages for all currently parked `.evict.bin` entries (`#862`).
+    pub fn drop_all_page_caches(&self) {
+        for e in &self.entries {
+            self.evictor.drop_session_page_cache(e.session_id);
+        }
     }
 
     #[inline]
@@ -1722,11 +1878,30 @@ impl StreamingDiskParkStore {
 
         self.budget.open_read_retained_bytes =
             self.budget.open_read_retained_bytes.saturating_add(tot);
-        let raw_opt = self.evictor.restore_stream_bytes(sid);
+        let pair_opt = match self.restore_strategy {
+            DiskRestoreStrategy::DirectSplitRead => self
+                .evictor
+                .restore_stream_bytes_into_pair(sid, kv_len, rec_len),
+            DiskRestoreStrategy::LegacyDoubleCopy => match self.evictor.restore_stream_bytes(sid) {
+                Ok(Some(raw)) if raw.len() == kv_len.saturating_add(rec_len) => {
+                    let t_split = std::time::Instant::now();
+                    let kv_bytes = raw[..kv_len].to_vec();
+                    let recurrent_bytes = raw[kv_len..].to_vec();
+                    let split_ms = t_split.elapsed().as_secs_f64() * 1e3;
+                    let mut tm = self.evictor.last_restore_timings();
+                    tm.copy_ms += split_ms;
+                    tm.total_ms += split_ms;
+                    self.evictor.last_restore_timings.set(tm);
+                    Ok(Some((kv_bytes, recurrent_bytes)))
+                }
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            },
+        };
         self.budget.open_read_retained_bytes =
             self.budget.open_read_retained_bytes.saturating_sub(tot);
 
-        let Some(raw) = raw_opt? else {
+        let Some((kv_bytes, recurrent_bytes)) = pair_opt? else {
             // Fail-closed: purge corrupted/missing entry so future requests fall back cleanly.
             let bad = self.entries.remove(idx);
             self.evictor.remove_session(bad.session_id);
@@ -1734,18 +1909,9 @@ impl StreamingDiskParkStore {
                 self.budget.total_disk_bytes.saturating_sub(bad.total_bytes);
             return Ok(None);
         };
-        if raw.len() != kv_len + rec_len {
-            let bad = self.entries.remove(idx);
-            self.evictor.remove_session(bad.session_id);
-            self.budget.total_disk_bytes =
-                self.budget.total_disk_bytes.saturating_sub(bad.total_bytes);
-            return Ok(None);
-        }
         self.tick = self.tick.saturating_add(1);
         self.entries[idx].last_used_tick = self.tick;
         self.restores = self.restores.saturating_add(1);
-        let kv_bytes = raw[..kv_len].to_vec();
-        let recurrent_bytes = raw[kv_len..].to_vec();
         Ok(Some((
             reuse_len,
             crate::sticky_slot::ParkedPromptSnapshot {
@@ -2150,6 +2316,256 @@ mod streaming_evict_tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_split_disk_restore_boundaries_corruption_eof_and_zero_leak_862() {
+        let dir =
+            std::env::temp_dir().join(format!("leansonic_direct_split_862_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Test exact boundary cases around chunk_stride = 32 KiB:
+        // - kv_len = 0 (all recurrent), rec_len = 0 (all kv)
+        // - kv_len = stride - 1, stride, stride + 1 (exact straddling & non-straddling boundaries)
+        // - unaligned odd lengths across multiple chunks
+        let stride = 32 * 1024usize;
+        let cases: &[(usize, usize)] = &[
+            (0, 129),
+            (129, 0),
+            (stride - 1, 1),
+            (stride - 1, 777),
+            (stride, 777),
+            (stride + 1, 777),
+            (2 * stride + 13, 2 * stride + 55),
+            (stride - 65, stride + 131),
+        ];
+
+        let mut store =
+            StreamingDiskParkStore::open_checked(&dir, 64 * 1024 * 1024, stride, 100, true)
+                .unwrap();
+
+        for (case_idx, &(kv_len, rec_len)) in cases.iter().enumerate() {
+            let kv_ref: Vec<u8> = (0..kv_len)
+                .map(|i| ((i * 131 + case_idx * 17 + 3) % 251) as u8)
+                .collect();
+            let rec_ref: Vec<u8> = (0..rec_len)
+                .map(|i| ((i * 73 + case_idx * 29 + 11) % 251) as u8)
+                .collect();
+            let tokens: Vec<u32> = (0..16).map(|t| (case_idx * 100 + t + 1) as u32).collect();
+            let mut prompt = tokens.clone();
+            prompt.push(9999);
+            let key = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "qwen4", "fp16", &tokens, "", 1,
+            );
+            let mut full = Vec::with_capacity(kv_len + rec_len);
+            full.extend_from_slice(&kv_ref);
+            full.extend_from_slice(&rec_ref);
+            store
+                .stream_park_byte_stream(
+                    key,
+                    tokens.clone(),
+                    kv_len,
+                    rec_len,
+                    |off, dst| {
+                        dst.copy_from_slice(&full[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+
+            // Compare LegacyDoubleCopy vs DirectSplitRead byte-for-byte
+            store.set_restore_strategy(DiskRestoreStrategy::LegacyDoubleCopy);
+            let (r_leg, snap_leg, _) = store
+                .restore_longest_prefix_respelled_matching(
+                    "qwen4",
+                    "fp16",
+                    &prompt,
+                    "",
+                    1,
+                    None,
+                    |_| true,
+                )
+                .unwrap()
+                .expect("legacy restore hit");
+            store.set_restore_strategy(DiskRestoreStrategy::DirectSplitRead);
+            let (r_dir, snap_dir, _) = store
+                .restore_longest_prefix_respelled_matching(
+                    "qwen4",
+                    "fp16",
+                    &prompt,
+                    "",
+                    1,
+                    None,
+                    |_| true,
+                )
+                .unwrap()
+                .expect("direct restore hit");
+
+            assert_eq!(r_leg, tokens.len());
+            assert_eq!(r_dir, tokens.len());
+            assert_eq!(snap_dir.kv_bytes, kv_ref, "kv mismatch case={case_idx}");
+            assert_eq!(
+                snap_dir.recurrent_bytes, rec_ref,
+                "rec mismatch case={case_idx}"
+            );
+            assert_eq!(snap_dir.kv_bytes, snap_leg.kv_bytes);
+            assert_eq!(snap_dir.recurrent_bytes, snap_leg.recurrent_bytes);
+            assert_eq!(store.budget_state().open_read_retained_bytes, 0);
+        }
+
+        // Fail-closed negative cases: 1-bit flip in KV, 1-bit flip in rec, 1-byte truncation,
+        // 1-byte trailing garbage, and header total mismatch — all must fail closed with
+        // open_read_retained_bytes == 0 and NO restores increment!
+        let fail_modes = [
+            "flip_kv",
+            "flip_rec",
+            "truncate",
+            "trailing_byte",
+            "bad_hdr",
+        ];
+        for (idx, &fm) in fail_modes.iter().enumerate() {
+            let kv_len = stride + 17;
+            let rec_len = stride + 29;
+            let full: Vec<u8> = (0..(kv_len + rec_len))
+                .map(|i| ((i * 53 + idx) % 251) as u8)
+                .collect();
+            let tokens: Vec<u32> = (0..16).map(|t| (50_000 + idx * 100 + t) as u32).collect();
+            let mut prompt = tokens.clone();
+            prompt.push(8888);
+            let key = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "qwen4", "fp16", &tokens, "", 1,
+            );
+            let rcpt = store
+                .stream_park_byte_stream(
+                    key,
+                    tokens.clone(),
+                    kv_len,
+                    rec_len,
+                    |off, dst| {
+                        dst.copy_from_slice(&full[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            let fin = dir.join(format!("sess_{:016x}.evict.bin", rcpt.session_id));
+            let mut raw = fs::read(&fin).unwrap();
+            match fm {
+                "flip_kv" => raw[24 + stride - 1] ^= 0x80,
+                "flip_rec" => raw[24 + kv_len + 5] ^= 0x01,
+                "truncate" => {
+                    raw.pop();
+                }
+                "trailing_byte" => raw.push(0x42),
+                "bad_hdr" => {
+                    let fake_len = (kv_len + rec_len + 1) as u64;
+                    raw[16..24].copy_from_slice(&fake_len.to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+            fs::write(&fin, &raw).unwrap();
+
+            let restores_before = store.restores;
+            let tick_before = store.tick;
+            store.set_restore_strategy(DiskRestoreStrategy::DirectSplitRead);
+            let res = store
+                .restore_longest_prefix_respelled_matching(
+                    "qwen4",
+                    "fp16",
+                    &prompt,
+                    "",
+                    1,
+                    None,
+                    |_| true,
+                )
+                .unwrap();
+            assert!(res.is_none(), "mode={fm} must fail closed to Ok(None)");
+            assert_eq!(
+                store.restores, restores_before,
+                "mode={fm} must not increment restores"
+            );
+            assert_eq!(
+                store.tick, tick_before,
+                "mode={fm} must not mutate LRU tick"
+            );
+            assert_eq!(
+                store.budget_state().open_read_retained_bytes,
+                0,
+                "mode={fm} must release open_read_retained_bytes"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "Pure-restore LD_PRELOAD peak-live-bytes harness for #862"]
+    fn bench_restore_alloc_peak_862() {
+        let dir = std::env::var("BENCH_862_ALLOC_DIR")
+            .unwrap_or_else(|_| "/tmp/leansonic_alloc_peak_862".to_string());
+        let arm = std::env::var("BENCH_862_ALLOC_ARM").unwrap_or_else(|_| "B".to_string());
+        let kv_len: usize = 1_384_120_344; // exact 64K FP16 Qwen4 KV size
+        let rec_len: usize = 67_031_232; // exact 64K FP16 Qwen4 ExactFp32 GDN size
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut store = StreamingDiskParkStore::open_checked(
+            &dir,
+            4 * 1024 * 1024 * 1024,
+            MAX_EVICT_STAGING_BYTES,
+            100,
+            true,
+        )
+        .unwrap();
+        let tokens: Vec<u32> = (0..64).map(|i| i + 1).collect();
+        let mut prompt = tokens.clone();
+        prompt.push(9999);
+        let key = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+            "qwen4", "fp16", &tokens, "", 1,
+        );
+        // Stream synthetic 64K FP16 payload to disk using ONLY <= 32 MiB staging (zero 1.45 GB alloc!)
+        store
+            .stream_park_byte_stream(
+                key,
+                tokens,
+                kv_len,
+                rec_len,
+                |off, dst| {
+                    for (i, b) in dst.iter_mut().enumerate() {
+                        *b = ((off + i) % 251) as u8;
+                    }
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+
+        let strat = if arm == "A" {
+            DiskRestoreStrategy::LegacyDoubleCopy
+        } else {
+            DiskRestoreStrategy::DirectSplitRead
+        };
+        store.set_restore_strategy(strat);
+        store.set_sha256_backend(Sha256Backend::Auto);
+
+        for _ in 0..5 {
+            let (_, snap, _) = store
+                .restore_longest_prefix_respelled_matching(
+                    "qwen4",
+                    "fp16",
+                    &prompt,
+                    "",
+                    1,
+                    None,
+                    |_| true,
+                )
+                .unwrap()
+                .expect("disk hit");
+            assert_eq!(snap.kv_bytes.len(), kv_len);
+            assert_eq!(snap.recurrent_bytes.len(), rec_len);
+            drop(snap);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
