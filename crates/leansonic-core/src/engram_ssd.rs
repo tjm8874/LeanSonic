@@ -83,22 +83,73 @@ pub struct EngramSsdConfig {
     pub source_dir: Option<PathBuf>,
 }
 
+/// Validates an explicit `--engram-ssd-source` / `LEANSONIC_ENGRAM_SSD_SOURCE` string against
+/// the Lean 4 `ConfigSchema.optPath` rule (`s.length > 0`, matching `config.rs::validate_domain`,
+/// Issue `#850`). Rejects empty strings fail-closed instead of silently falling back to base
+/// weights, and preserves non-empty strings verbatim (including whitespace) so schema and runtime
+/// handling are identical.
+pub fn validate_engram_ssd_source_value(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err(
+            "invalid empty path for `--engram-ssd-source` / `LEANSONIC_ENGRAM_SSD_SOURCE` (omit the option to use base model shards)"
+                .to_string(),
+        );
+    }
+    Ok(PathBuf::from(raw))
+}
+
 impl EngramSsdConfig {
-    pub fn from_env() -> Self {
-        let enabled = std::env::var("LEANSONIC_ENGRAM_SSD").ok().is_some_and(|v| {
+    /// Parses `EngramSsdConfig` from explicit optional env values with fail-closed validation on
+    /// an explicitly set empty `LEANSONIC_ENGRAM_SSD_SOURCE` (`#850`).
+    pub fn from_env_values(
+        enabled_env: Option<&str>,
+        cache_mib_env: Option<&str>,
+        source_env: Option<&str>,
+    ) -> Result<Self, String> {
+        let enabled = enabled_env.is_some_and(|v| {
             let s = v.trim();
             s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
         });
-        let cache_mib = std::env::var("LEANSONIC_ENGRAM_SSD_CACHE_MIB")
-            .ok()
+        let cache_mib = cache_mib_env
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_ENGRAM_SSD_CACHE_MIB)
             .clamp(1, 16_384);
-        let source_dir = std::env::var("LEANSONIC_ENGRAM_SSD_SOURCE")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        let source_dir = match source_env {
+            None => None,
+            Some(raw) => Some(validate_engram_ssd_source_value(raw)?),
+        };
+        Ok(Self {
+            enabled,
+            cache_mib,
+            io_threads: 8,
+            source_dir,
+        })
+    }
+
+    /// Fail-closed environment reader (`#850`): distinguishes unset `LEANSONIC_ENGRAM_SSD_SOURCE`
+    /// (`Ok(source_dir: None)`) from explicitly empty `""` (`Err(...)`) and preserves non-empty
+    /// strings verbatim to match `ConfigSchema.optPath`.
+    pub fn from_env_checked() -> Result<Self, String> {
+        let en = std::env::var("LEANSONIC_ENGRAM_SSD").ok();
+        let cm = std::env::var("LEANSONIC_ENGRAM_SSD_CACHE_MIB").ok();
+        let src = std::env::var("LEANSONIC_ENGRAM_SSD_SOURCE").ok();
+        Self::from_env_values(en.as_deref(), cm.as_deref(), src.as_deref())
+    }
+
+    pub fn from_env() -> Self {
+        let en = std::env::var("LEANSONIC_ENGRAM_SSD").ok();
+        let cm = std::env::var("LEANSONIC_ENGRAM_SSD_CACHE_MIB").ok();
+        let src = std::env::var("LEANSONIC_ENGRAM_SSD_SOURCE").ok();
+        let enabled = en.as_deref().is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+        });
+        let cache_mib = cm
+            .as_deref()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ENGRAM_SSD_CACHE_MIB)
+            .clamp(1, 16_384);
+        let source_dir = src.filter(|s| !s.is_empty()).map(PathBuf::from);
         Self {
             enabled,
             cache_mib,
@@ -2479,6 +2530,45 @@ mod tests {
         assert_eq!(out3.unsubmitted_total, 0);
         assert!(!out3.ring_poisoned);
         assert!(out3.commit_allowed);
+    }
+
+    /// Issue `#850` Real Red->Green regression test:
+    /// Explicitly passing an empty `--engram-ssd-source` / `LEANSONIC_ENGRAM_SSD_SOURCE` MUST
+    /// fail closed (NEVER silently drop to `source_dir = None` and load base weights), while
+    /// omitted remains `None` and non-empty strings (including `" "` and `"sample"`) match
+    /// `ConfigSchema.optPath` (`!s.is_empty()`).
+    #[test]
+    fn engram_ssd_source_empty_fails_closed_and_matches_schema_850() {
+        use crate::config::{validate_domain, ConfigVal};
+        use crate::generated_config_schema::ConfigDomain;
+
+        // 1. Omitted env var -> Ok(source_dir = None)
+        let omitted = EngramSsdConfig::from_env_values(Some("1"), None, None).unwrap();
+        assert!(omitted.enabled);
+        assert_eq!(omitted.source_dir, None);
+
+        // 2. Explicit empty string "" -> Err (matches ConfigDomain::OptPath rejecting "")
+        assert!(!validate_domain(
+            ConfigDomain::OptPath,
+            &ConfigVal::Str(String::new())
+        ));
+        let err_empty = EngramSsdConfig::from_env_values(Some("1"), None, Some(""))
+            .expect_err("empty LEANSONIC_ENGRAM_SSD_SOURCE must fail closed");
+        assert!(err_empty.contains("empty"));
+
+        // 3. Single whitespace " " -> NOT silently trimmed to None; matches ConfigSchema OptPath!
+        assert!(validate_domain(
+            ConfigDomain::OptPath,
+            &ConfigVal::Str(" ".to_string())
+        ));
+        let ws = EngramSsdConfig::from_env_values(Some("1"), None, Some(" ")).unwrap();
+        assert!(ws.enabled);
+        assert_eq!(ws.source_dir, Some(PathBuf::from(" ")));
+
+        // 4. Valid path "sample" -> Ok(Some("sample"))
+        let sample = EngramSsdConfig::from_env_values(Some("1"), None, Some("sample")).unwrap();
+        assert!(sample.enabled);
+        assert_eq!(sample.source_dir, Some(PathBuf::from("sample")));
     }
 
     #[test]
