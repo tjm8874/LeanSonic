@@ -2276,10 +2276,7 @@ impl Qwen4GpuEngine {
             verify_sparse_active: false,
             sampling_temp: 0.0,
             sampling_top_p: 1.0,
-            sampling_top_k: std::env::var("LEANSONIC_TOP_K")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .map_or(64, |k| k.clamp(1, cert_head::Q4_CH_TOPK_MAX)),
+            sampling_top_k: crate::certified_head::resolve_sampling_top_k_from_env()?,
             cert_head_topk: std::env::var("LEANSONIC_CERT_HEAD_TOPK")
                 .ok()
                 .is_some_and(|v| {

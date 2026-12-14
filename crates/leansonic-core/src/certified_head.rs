@@ -30,6 +30,45 @@ const CERT_HEAD_CUDA_SRC: &str = include_str!("../../../kernels/include/certifie
 /// Maximum token batch `M` supported by the static Graph-safe Certified Head workspace.
 pub const CERT_HEAD_MAX_M: usize = CERT_HEAD_TILE_M;
 
+/// Maximum lossless `0-ULP` certified Top-`K` shortlist cutoff matching Lean 4
+/// `ConfigSchema.lean` (`speculative.sampling_top_k`, `domain := .natRange 1 64`, `#837`).
+pub const SAMPLING_TOP_K_MIN: usize = 1;
+pub const SAMPLING_TOP_K_MAX: usize = 64;
+pub const SAMPLING_TOP_K_DEFAULT: usize = 64;
+
+/// Fail-closed parser for `--top-k` / `LEANSONIC_TOP_K` matching Lean 4 `ConfigSchema.lean`
+/// (`speculative.sampling_top_k`: integer in `1..=64`, `#837`).
+pub fn parse_sampling_top_k(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    let k = trimmed.parse::<usize>().map_err(|_| {
+        format!(
+            "invalid --top-k / LEANSONIC_TOP_K `{raw}` (expected integer in {SAMPLING_TOP_K_MIN}..={SAMPLING_TOP_K_MAX})"
+        )
+    })?;
+    if !(SAMPLING_TOP_K_MIN..=SAMPLING_TOP_K_MAX).contains(&k) {
+        return Err(format!(
+            "out-of-range --top-k / LEANSONIC_TOP_K `{k}` (expected integer in {SAMPLING_TOP_K_MIN}..={SAMPLING_TOP_K_MAX})"
+        ));
+    }
+    Ok(k)
+}
+
+/// Resolves `LEANSONIC_TOP_K` with fail-closed validation (`None`/empty -> `Ok(64)`,
+/// out-of-range or non-integer -> `Err`, `#837`).
+pub fn resolve_sampling_top_k_value(raw: Option<&str>) -> Result<usize, String> {
+    match raw {
+        None => Ok(SAMPLING_TOP_K_DEFAULT),
+        Some(v) if v.trim().is_empty() => Ok(SAMPLING_TOP_K_DEFAULT),
+        Some(v) => parse_sampling_top_k(v),
+    }
+}
+
+/// Resolves `LEANSONIC_TOP_K` from the process environment (`#837`).
+pub fn resolve_sampling_top_k_from_env() -> Result<usize, String> {
+    let env_val = std::env::var("LEANSONIC_TOP_K").ok();
+    resolve_sampling_top_k_value(env_val.as_deref())
+}
+
 /// Weight & activation layout selector matching `kernels/include/certified_head_sm120.cuh`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
