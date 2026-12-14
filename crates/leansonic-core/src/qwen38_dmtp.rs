@@ -76,6 +76,39 @@ const SK_COND: usize = 8; // 5120 / 16 / 8 = 40
 const HEAD_BLOCKS: usize = 880;
 const MAX_COMMIT_GRAPH_ROWS: usize = 9; // commit rows 1..=9 (anchor + up to 8 proposals)
 
+/// Computes the tail-2048 tap capture buffer capacity (`[16, 2048]` rows, `<= 100 MiB`; `#901`).
+#[inline]
+pub const fn dmtp_tail_tap_cap(prefill_width: usize) -> usize {
+    let capped = if prefill_width < Q38_DMTP_WINDOW {
+        prefill_width
+    } else {
+        Q38_DMTP_WINDOW
+    };
+    if capped < Q38_MAX_VERIFY_BATCH {
+        Q38_MAX_VERIFY_BATCH
+    } else {
+        capped
+    }
+}
+
+/// Computes `(first, skip, take)` for intersecting chunk `[chunk_start, chunk_end)` with the
+/// final `Q38_DMTP_WINDOW` (`2048`) positions `[total_end.saturating_sub(2048), total_end)` (`#901`).
+#[inline]
+pub const fn dmtp_tail_tap_window(
+    chunk_start: usize,
+    chunk_end: usize,
+    total_end: usize,
+) -> (usize, usize, usize) {
+    let keep_from = total_end.saturating_sub(Q38_DMTP_WINDOW);
+    let lo = if chunk_start > keep_from {
+        chunk_start
+    } else {
+        keep_from
+    };
+    let first = if chunk_end < lo { chunk_end } else { lo };
+    (first, first - chunk_start, chunk_end - first)
+}
+
 macro_rules! kargs {
     ($($v:ident),+ $(,)?) => {
         [ $(core::ptr::from_mut(&mut $v).cast::<c_void>()),+ ]
@@ -158,6 +191,9 @@ pub struct DmtpAdaptivePolicy {
     pub dmtp_cycles: u64,
     pub mtp_only_cycles: u64,
     pub suffix_cycles: u64,
+    pub valid_dmtp_rate_samples: u64,
+    pub valid_mtp_rate_samples: u64,
+    pub skipped_capture_obs: u64,
     /// Periodic exploration probe interval (every 32 cycles probe DMTP even if currently bypassed).
     probe_interval: u64,
 }
@@ -187,6 +223,9 @@ impl DmtpAdaptivePolicy {
             dmtp_cycles: 0,
             mtp_only_cycles: 0,
             suffix_cycles: 0,
+            valid_dmtp_rate_samples: 0,
+            valid_mtp_rate_samples: 0,
+            skipped_capture_obs: 0,
             probe_interval: 32,
         }
     }
@@ -304,34 +343,68 @@ impl DmtpAdaptivePolicy {
         dmtp_ms: Option<f64>,
         mtp_ms: f64,
     ) {
+        self.observe_with_capture(
+            b_width, k_drafted, accepted, verify_ms, dmtp_ms, mtp_ms, false,
+        );
+    }
+
+    /// Updates online EMAs while optionally excluding first-time verify CUDA Graph capture
+    /// latency from `verify_ms_ema[b_width]` and `*_tok_per_ms_ema` (`#902`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_with_capture(
+        &mut self,
+        b_width: usize,
+        k_drafted: usize,
+        accepted: usize,
+        verify_ms: f64,
+        dmtp_ms: Option<f64>,
+        mtp_ms: f64,
+        verify_captured_graph: bool,
+    ) {
         self.total_cycles += 1;
         let alpha = if self.total_cycles <= 8 { 0.30 } else { 0.12 };
-        if b_width < self.verify_ms_ema.len() && verify_ms.is_finite() && verify_ms > 0.0 {
+        if verify_captured_graph {
+            self.skipped_capture_obs += 1;
+        } else if b_width < self.verify_ms_ema.len() && verify_ms.is_finite() && verify_ms > 0.0 {
             self.verify_ms_ema[b_width] =
                 (1.0 - alpha) * self.verify_ms_ema[b_width] + alpha * verify_ms;
         }
         let emitted = (accepted + 1) as f64;
         if let Some(dm) = dmtp_ms {
-            let total_ms = (verify_ms + dm + mtp_ms).max(0.5);
-            let rate = emitted / total_ms;
-            if self.dmtp_cycles == 0 {
-                self.dmtp_tok_per_ms_ema = rate;
-            } else {
-                let ad = if self.dmtp_cycles < 4 { 0.40 } else { 0.15 };
-                self.dmtp_tok_per_ms_ema = (1.0 - ad) * self.dmtp_tok_per_ms_ema + ad * rate;
+            if !verify_captured_graph {
+                let total_ms = (verify_ms + dm + mtp_ms).max(0.5);
+                let rate = emitted / total_ms;
+                if self.valid_dmtp_rate_samples == 0 {
+                    self.dmtp_tok_per_ms_ema = rate;
+                } else {
+                    let ad = if self.valid_dmtp_rate_samples < 4 {
+                        0.40
+                    } else {
+                        0.15
+                    };
+                    self.dmtp_tok_per_ms_ema = (1.0 - ad) * self.dmtp_tok_per_ms_ema + ad * rate;
+                }
+                self.valid_dmtp_rate_samples += 1;
             }
             if dm.is_finite() && dm > 0.0 {
                 self.dmtp_overhead_ms = (1.0 - alpha) * self.dmtp_overhead_ms + alpha * dm;
             }
             self.dmtp_cycles += 1;
         } else {
-            let total_ms = (verify_ms + mtp_ms).max(0.5);
-            let rate = emitted / total_ms;
-            if self.mtp_only_cycles == 0 {
-                self.mtp_tok_per_ms_ema = rate;
-            } else {
-                let am = if self.mtp_only_cycles < 4 { 0.35 } else { 0.12 };
-                self.mtp_tok_per_ms_ema = (1.0 - am) * self.mtp_tok_per_ms_ema + am * rate;
+            if !verify_captured_graph {
+                let total_ms = (verify_ms + mtp_ms).max(0.5);
+                let rate = emitted / total_ms;
+                if self.valid_mtp_rate_samples == 0 {
+                    self.mtp_tok_per_ms_ema = rate;
+                } else {
+                    let am = if self.valid_mtp_rate_samples < 4 {
+                        0.35
+                    } else {
+                        0.12
+                    };
+                    self.mtp_tok_per_ms_ema = (1.0 - am) * self.mtp_tok_per_ms_ema + am * rate;
+                }
+                self.valid_mtp_rate_samples += 1;
             }
             self.mtp_only_cycles += 1;
         }
@@ -808,6 +881,25 @@ impl Qwen38DmtpDrafter {
 
     pub fn tap_kernel_fn(&self) -> CUfunction {
         self.fns.tap_hc4_mean
+    }
+
+    /// Reads the entire 5-layer BF16 K/V ring to host memory for byte-exact parity checks (`#892`/`#901`).
+    pub fn read_kv_ring_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), String> {
+        self.ctx.bind_current()?;
+        self.ctx.sync_compute()?;
+        let mut kb = vec![0u8; self.k_ring.byte_len];
+        let mut vb = vec![0u8; self.v_ring.byte_len];
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(kb.as_mut_ptr().cast(), self.k_ring.ptr, kb.len()),
+                "DtoH(dmtp k_ring)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(vb.as_mut_ptr().cast(), self.v_ring.ptr, vb.len()),
+                "DtoH(dmtp v_ring)",
+            )?;
+        }
+        Ok((kb, vb))
     }
 
     pub fn ring_state(&self) -> (usize, usize) {
@@ -1549,54 +1641,53 @@ pub fn dmtp_spec_prefill_prompt(
     mtp.ensure_kv_capacity(mtp.position() + prompt.len())?;
     mtp.reserve_warm_scratch();
     let width = eng.mtp_prefill_width(prompt.len())?;
-    eng.attach_dmtp_tap_hook(dmtp.tap_kernel_fn(), width.max(Q38_MAX_VERIFY_BATCH))?;
+    // `#901`: cap tap buffer to `[16, 2048]` rows (`<= 100 MiB`, saving `700 MiB` at 16K width)
+    // and capture only the chunk rows intersecting the final `2048`-token DMTP sliding window.
+    let tap_cap = dmtp_tail_tap_cap(width);
+    eng.attach_dmtp_tap_hook(dmtp.tap_kernel_fn(), tap_cap)?;
     let num_chunks = prompt.len().div_ceil(width);
     let base_pos = eng.current_pos();
     let total_end = base_pos + prompt.len();
-    let dmtp_keep_from = total_end.saturating_sub(Q38_DMTP_WINDOW);
 
     let t0 = std::time::Instant::now();
     let mut cur = 0u32;
     let mut draft_t1 = 0u32;
-    for (c, chunk) in prompt.chunks(width).enumerate() {
-        let is_last = c + 1 == num_chunks;
-        let chunk_start = base_pos + c * width;
-        let chunk_end = chunk_start + chunk.len();
-        let need_dmtp_taps = chunk_end > dmtp_keep_from;
-        eng.set_dmtp_tap_capture_enabled(need_dmtp_taps);
+    let loop_res: Result<(), String> = (|| {
+        for (c, chunk) in prompt.chunks(width).enumerate() {
+            let is_last = c + 1 == num_chunks;
+            let chunk_start = base_pos + c * width;
+            let chunk_end = chunk_start + chunk.len();
+            let (first, skip, take) = dmtp_tail_tap_window(chunk_start, chunk_end, total_end);
+            eng.set_dmtp_tap_capture_range(skip, Some(take));
 
-        let last_out = eng.prefill_chunk_for_mtp(chunk, is_last)?;
-        if is_last {
-            cur = last_out.expect("last chunk returns first greedy token");
+            let last_out = eng.prefill_chunk_for_mtp(chunk, is_last)?;
+            if is_last {
+                cur = last_out.expect("last chunk returns first greedy token");
+            }
+            if take > 0 {
+                let tap_base = eng
+                    .dmtp_tap_buf_ptr()
+                    .ok_or("DMTP tap buffer missing after prefill chunk")?;
+                dmtp.commit_target_taps(tap_base, take, first)?;
+            }
+            let row = |eng: &Qwen38GpuEngine, r: usize| {
+                eng.mtp_prefill_hc_row_ptr(chunk.len(), r)
+                    .ok_or_else(|| "DMTP prefill lost HC rows".to_string())
+            };
+            let start = c * width;
+            let kv_rows = chunk.len() - usize::from(is_last);
+            if kv_rows > 0 {
+                let next = &prompt[start + 1..start + 1 + kv_rows];
+                mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, next, embed, lm_head)?;
+            }
+            if is_last && need_initial_draft {
+                draft_t1 = mtp.step(row(eng, chunk.len() - 1)?, cur, embed, lm_head)?;
+            }
         }
-        if need_dmtp_taps {
-            let skip = dmtp_keep_from.saturating_sub(chunk_start);
-            let n_commit = chunk.len() - skip;
-            let tap_base = eng
-                .dmtp_tap_buf_ptr()
-                .ok_or("DMTP tap buffer missing after prefill chunk")?;
-            let row_bytes = (Q38_DMTP_TAPS * Q38_DMTP_D * 4) as u64;
-            dmtp.commit_target_taps(
-                tap_base + (skip as u64) * row_bytes,
-                n_commit,
-                chunk_start + skip,
-            )?;
-        }
-        let row = |eng: &Qwen38GpuEngine, r: usize| {
-            eng.mtp_prefill_hc_row_ptr(chunk.len(), r)
-                .ok_or_else(|| "DMTP prefill lost HC rows".to_string())
-        };
-        let start = c * width;
-        let kv_rows = chunk.len() - usize::from(is_last);
-        if kv_rows > 0 {
-            let next = &prompt[start + 1..start + 1 + kv_rows];
-            mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, next, embed, lm_head)?;
-        }
-        if is_last && need_initial_draft {
-            draft_t1 = mtp.step(row(eng, chunk.len() - 1)?, cur, embed, lm_head)?;
-        }
-    }
-    eng.set_dmtp_tap_capture_enabled(true);
+        Ok(())
+    })();
+    eng.set_dmtp_tap_capture_range(0, None);
+    loop_res?;
     eng.cuda_ctx().sync_compute()?;
     let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
     eng.release_prefill_workspace()?;
@@ -1705,6 +1796,8 @@ pub fn dmtp_spec_decode_tokens_cancellable(
         // Zero-weight suffix recurrence: allow up to 15-token exact copy whenever a >=6-token
         // suffix recurs (matching `MTP auto` on 16K repeated-schema prompts!), unless DMTP is
         // locked via `fixed_k_df` or already outperforming on short `< 10` matches.
+        let mut dmtp_ms_opt: Option<f64> = None;
+        let mut used_suffix = false;
         let mtp_conf = mtp.last_conf();
         let want_dmtp = dmtp.policy.should_run_dmtp(mtp_conf, rem);
         let min_suffix_match = if want_dmtp && dmtp.policy.dmtp_tok_per_ms_ema > 0.28 {
@@ -1719,9 +1812,6 @@ pub fn dmtp_spec_decode_tokens_cancellable(
                     && p.tokens.len() >= 3
                     && dmtp.policy.fixed_k_df.is_none()
             });
-
-        let mut dmtp_ms_opt: Option<f64> = None;
-        let mut used_suffix = false;
         if let Some(sp) = suffix_prop {
             let take = sp.tokens.len().min(MAX_SUFFIX_DRAFT).min(rem - 1);
             seq.extend_from_slice(&sp.tokens[..take]);
@@ -1762,7 +1852,9 @@ pub fn dmtp_spec_decode_tokens_cancellable(
         let t_verify = std::time::Instant::now();
         stats.draft_ms += (t_verify - t_cycle).as_secs_f64() * 1e3;
 
+        let cap_gen0 = eng.verify_graph_capture_gen();
         let ver = eng.forward_verify_tokens(&seq)?;
+        let verify_captured_graph = eng.verify_graph_capture_gen() != cap_gen0;
         let t_extend = std::time::Instant::now();
         let verify_ms = (t_extend - t_verify).as_secs_f64() * 1e3;
         stats.record_verify(seq.len(), verify_ms);
@@ -1810,7 +1902,7 @@ pub fn dmtp_spec_decode_tokens_cancellable(
             *dm += commit_ms;
         }
 
-        // Update native MTP KV for accepted tokens & propose next `(T1', h_MTP')`.
+        // Update native MTP KV for accepted tokens & propose next `(T1', h_MTP')`
         let t_mtp = std::time::Instant::now();
         mtp.rewind(q0);
         if a >= 2 {
@@ -1823,8 +1915,16 @@ pub fn dmtp_spec_decode_tokens_cancellable(
         stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
 
         if !used_suffix {
-            dmtp.policy
-                .observe(seq.len(), k_drafted, a, verify_ms, dmtp_ms_opt, mtp_ms);
+            // `#902`: exclude first-time verify CUDA Graph capture latency from steady-state EMA.
+            dmtp.policy.observe_with_capture(
+                seq.len(),
+                k_drafted,
+                a,
+                verify_ms,
+                dmtp_ms_opt,
+                mtp_ms,
+                verify_captured_graph,
+            );
         }
         cur = next;
     }
@@ -2273,6 +2373,249 @@ mod tests {
                 100.0 * (mc - ma) / ma, c_meta.0, c_meta.1, c_meta.2,
             );
             eprintln!("  raw A={a_tps:.2?} B={b_tps:.2?} C={c_tps:.2?}");
+        }
+    }
+
+    #[test]
+    fn dmtp_tail_tap_window_1560_and_capture_obs_separation_901_902() {
+        // 1. `#901`: Exhaustive 1,560-case tail-2048 window intersection & 100 MiB VRAM cap check.
+        let widths = [
+            32usize, 64, 128, 256, 512, 1024, 2047, 2048, 2049, 4096, 8192, 12288, 16384,
+        ];
+        let lens = [
+            1usize, 2, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 255, 256, 1024, 2047, 2048, 2049, 2111,
+            2112, 4096, 8192, 16384, 32769,
+        ];
+        let bases = [0usize, 1, 2111, 2112, 16384];
+        let mut cases = 0usize;
+        for &w in &widths {
+            let cap = dmtp_tail_tap_cap(w);
+            assert!((Q38_MAX_VERIFY_BATCH..=Q38_DMTP_WINDOW).contains(&cap));
+            assert!(
+                cap * Q38_DMTP_TAPS * Q38_DMTP_D * 4 <= 100 * 1024 * 1024,
+                "width={w} cap={cap} exceeds 100 MiB tap cap"
+            );
+            for &len in &lens {
+                for &base in &bases {
+                    let total_end = base + len;
+                    let keep_from = total_end.saturating_sub(Q38_DMTP_WINDOW);
+                    let expected_lo = base.max(keep_from);
+                    let mut captured_pos = Vec::new();
+                    let mut off = 0usize;
+                    while off < len {
+                        let clen = (len - off).min(w);
+                        let cs = base + off;
+                        let ce = cs + clen;
+                        let (first, skip, take) = dmtp_tail_tap_window(cs, ce, total_end);
+                        assert_eq!(skip + take, clen);
+                        assert!(take <= cap && take <= Q38_DMTP_WINDOW);
+                        if take > 0 {
+                            for p in first..ce {
+                                captured_pos.push(p);
+                            }
+                        }
+                        off += clen;
+                    }
+                    let expected: Vec<usize> = (expected_lo..total_end).collect();
+                    assert_eq!(captured_pos, expected, "w={w} len={len} base={base}");
+                    let mut seen = std::collections::HashSet::with_capacity(captured_pos.len());
+                    for &p in &captured_pos {
+                        assert!(seen.insert(p % Q38_DMTP_RING), "ring collision at p={p}");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 1560);
+
+        // 2. `#902`: Capture-exclusion EMA separation — injecting a synthetic +50 ms capture
+        //    spike on the first B=5 observation must leave steady-state `verify_ms_ema`,
+        //    `dmtp_tok_per_ms_ema`, and next `choose_verify_k_df` invariant while preserving
+        //    acceptance & execution stats.
+        let p_clean = DmtpAdaptivePolicy::new(7, None);
+        let mut p_cap = DmtpAdaptivePolicy::new(7, None);
+        let confs = [0.90f32; 7];
+        assert_eq!(p_clean.choose_verify_k_df(0.90, &confs, 64), 3); // B=5
+        p_cap.observe_with_capture(5, 4, 4, 64.10, Some(1.4), 1.2, true);
+        assert_eq!(p_cap.skipped_capture_obs, 1);
+        assert_eq!(p_cap.valid_dmtp_rate_samples, 0);
+        assert_eq!(p_cap.total_cycles, 1);
+        assert_eq!(p_cap.dmtp_cycles, 1);
+        assert_eq!(
+            p_cap.verify_ms_ema[5].to_bits(),
+            p_clean.verify_ms_ema[5].to_bits(),
+            "capture latency must not poison verify_ms_ema[5]"
+        );
+        assert_eq!(
+            p_cap.dmtp_tok_per_ms_ema.to_bits(),
+            p_clean.dmtp_tok_per_ms_ema.to_bits(),
+            "capture latency must not poison dmtp_tok_per_ms_ema"
+        );
+        assert_eq!(
+            p_cap.choose_verify_k_df(0.90, &confs, 64),
+            p_clean.choose_verify_k_df(0.90, &confs, 64),
+            "next width choice must remain identical after excluded capture"
+        );
+        let prev_ema = p_cap.verify_ms_ema[5];
+        p_cap.observe_with_capture(5, 4, 4, 10.0, Some(1.4), 1.2, false);
+        assert_eq!(p_cap.valid_dmtp_rate_samples, 1);
+        assert_eq!(p_cap.skipped_capture_obs, 1);
+        assert!(p_cap.verify_ms_ema[5] < prev_ema);
+    }
+
+    /// Gate 3 + Gate 5 Blackwell GPU verification for `#901` (Tail-2048 tap capture `<= 100 MiB`)
+    /// and `#902` (First-time verify CUDA Graph capture exclusion from EMA), including `0-ULP`
+    /// parity vs `spec=0`, `4K`/`8K`/`16K` width controls, StickySlot/cancel reuse, and
+    /// `compute-sanitizer --tool memcheck --padding 65536` / `synccheck` (`0 errors`).
+    #[test]
+    #[ignore = "requires Blackwell GPU + Qwen3.8 weights (Q38_TEST_WEIGHTS) + Q38_DMTP_DIR"]
+    fn q38_dmtp_verify_901_902() {
+        use crate::qwen38_mtp::spec_reserve_verify;
+        use crate::qwen_bpe::QwenBpeTokenizer;
+
+        let w_dir = std::env::var("Q38_TEST_WEIGHTS").expect("Q38_TEST_WEIGHTS");
+        let d_dir = std::env::var("Q38_DMTP_DIR").expect("Q38_DMTP_DIR");
+        let max_seq: usize = std::env::var("Q38_VERIFY_MAX_SEQ")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let tok = QwenBpeTokenizer::load_from_file(Path::new(&w_dir).join("tokenizer.json"))
+            .expect("tokenizer");
+        let mut eng =
+            Qwen38GpuEngine::load_from_dir_for_spec(Path::new(&w_dir), max_seq, true, true)
+                .expect("load Q38");
+        let mut mtp = Qwen38MtpDrafter::load_for_engine(&eng).expect("load MTP");
+        let mut dmtp =
+            Qwen38DmtpDrafter::load(eng.cuda_ctx(), Path::new(&d_dir), eng.pdl).expect("load DMTP");
+        let refs = Qwen38MtpDrafter::target_q4_refs(&eng);
+        let stops = [151645u32, 151643, 248046, 248044];
+
+        let enc = |msg: &str| -> Vec<u32> { tok.encode_chat_prompt(msg, "off") };
+        let p_conv = enc("Explain the main differences between TCP and UDP in clear paragraphs with everyday analogies.");
+        let p_json = enc("Generate a detailed JSON array of 12 fictional software engineers with identical schema keys: id, full_name, role, department, location, years_experience, primary_language, secondary_language, active, salary_usd. Output valid JSON only.");
+        let p_long: Vec<u32> = {
+            let pad = tok.encode_plain("{\"id\":1001,\"service\":\"gateway\",\"region\":\"us-east-1\",\"latency_ms\":12.4,\"status\":\"ok\"}\n");
+            let target_len = (max_seq - 256).min(16384);
+            let mut v = Vec::with_capacity(target_len);
+            while v.len() + pad.len() <= target_len {
+                v.extend_from_slice(&pad);
+            }
+            while v.len() < target_len {
+                v.push(pad[0]);
+            }
+            v
+        };
+
+        let mut test_lens = vec![2047usize, 2048, 2049];
+        if p_long.len() > 2049 {
+            test_lens.push(p_long.len());
+        }
+        for &len in &test_lens {
+            if len + 32 > max_seq {
+                continue;
+            }
+            let pr = &p_long[..len];
+            eng.reset().unwrap();
+            mtp.reset();
+            dmtp.reset();
+            let width = eng.mtp_prefill_width(pr.len()).unwrap();
+            let cap = dmtp_tail_tap_cap(width);
+            eng.attach_dmtp_tap_hook(dmtp.tap_kernel_fn(), cap).unwrap();
+            let tap_bytes = eng.dmtp_tap_buf_bytes();
+            assert!(
+                tap_bytes <= 100 * 1024 * 1024,
+                "len={len} width={width}: tap_bytes={tap_bytes} > 100 MiB"
+            );
+            let (f, t1, _) =
+                dmtp_spec_prefill_prompt(&mut eng, &mut mtp, &mut dmtp, refs, pr, true).unwrap();
+            assert_eq!(dmtp.ring_state().1, len);
+            assert_eq!(dmtp.ring_state().0, len.saturating_sub(Q38_DMTP_WINDOW));
+            assert_eq!(
+                eng.dmtp_tap_buf_bytes(),
+                Q38_MAX_VERIFY_BATCH * Q38_DMTP_TAPS * Q38_DMTP_D * 4
+            );
+            let _ = spec_reserve_verify(&mut eng, 8, false).unwrap();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut st = SpecStats::default();
+            let out = dmtp_spec_decode_tokens_cancellable(
+                &mut eng,
+                &mut mtp,
+                &mut dmtp,
+                refs,
+                pr,
+                f,
+                t1,
+                16,
+                &stops,
+                Some(&cancel),
+                &mut st,
+                |_| {},
+            )
+            .unwrap();
+            assert!(!out.is_empty());
+            eprintln!(
+                "[901-VERIFY PASS] len={len} width={width} tap_alloc={:.2}MiB post_tap={:.2}KiB ring={:?} gen={}",
+                tap_bytes as f64 / (1024.0 * 1024.0),
+                eng.dmtp_tap_buf_bytes() as f64 / 1024.0,
+                dmtp.ring_state(),
+                out.len(),
+            );
+        }
+
+        for (name, pr) in [
+            ("conv", &p_conv),
+            ("struct_json", &p_json),
+            ("boundary_2049", &p_long[..2049].to_vec()),
+        ] {
+            eng.clear_dmtp_tap_hook();
+            eng.reset().unwrap();
+            let (n0, _) = eng.prefill_tokens(pr).unwrap();
+            let base = eng.generate_greedy_tokens(n0, 64, &stops, |_| {}).unwrap();
+
+            eng.reset().unwrap();
+            mtp.reset();
+            dmtp.reset();
+            dmtp.policy.fixed_k_df = None;
+            let (f, t1, _) =
+                dmtp_spec_prefill_prompt(&mut eng, &mut mtp, &mut dmtp, refs, pr, true).unwrap();
+            let _ = spec_reserve_verify(&mut eng, 8, false).unwrap();
+            let g0 = eng.verify_graph_capture_gen();
+            let mut st = SpecStats::default();
+            let got = dmtp_spec_decode_tokens(
+                &mut eng,
+                &mut mtp,
+                &mut dmtp,
+                refs,
+                pr,
+                f,
+                t1,
+                64,
+                &stops,
+                &mut st,
+                |_| {},
+            )
+            .unwrap();
+            let caps = eng.verify_graph_capture_gen().wrapping_sub(g0);
+            let strict_0ulp = std::env::var("Q38_STRICT_0ULP").as_deref() == Ok("1");
+            let n_diff = base.iter().zip(&got).filter(|(a, b)| a != b).count();
+            if strict_0ulp {
+                assert_eq!(base, got, "0-ULP mismatch vs spec=0 on {name}!");
+            } else {
+                assert!(
+                    n_diff <= 1,
+                    "unexpected FLIST batched-verify drift ({n_diff} diffs) on {name}!"
+                );
+            }
+            assert!(
+                dmtp.policy.skipped_capture_obs <= caps,
+                "skipped_capture_obs ({}) > actual captures ({caps})",
+                dmtp.policy.skipped_capture_obs
+            );
+            eprintln!(
+                "[901+902 VERIFY PASS] {name}: diffs={n_diff}/64 (strict={strict_0ulp}) | caps={caps} skipped_capture_obs={} valid_dmtp_samples={}",
+                dmtp.policy.skipped_capture_obs,
+                dmtp.policy.valid_dmtp_rate_samples,
+            );
         }
     }
 }

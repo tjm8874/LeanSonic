@@ -2087,6 +2087,7 @@ pub struct Qwen38GpuEngine {
     decode_graph: Option<CapturedGraphExec>,
     prefill_graph: Option<CapturedGraphExec>,
     verify_graphs: [Option<CapturedGraphExec>; Q38_MAX_VERIFY_BATCH + 1],
+    verify_graph_capture_gen: u64,
     flist_fns: Option<FlistModuleFns>,
     d_flist_lut: Option<DeviceBuf>,
     flist_scratch: std::cell::RefCell<Option<FlistQ38Scratch>>,
@@ -2103,6 +2104,8 @@ pub(super) struct Q38DmtpTapHook {
     pub d_taps: DeviceBuf,
     pub cap_rows: usize,
     pub enabled: bool,
+    pub prefill_skip: usize,
+    pub prefill_take: Option<usize>,
 }
 
 unsafe impl Send for Qwen38GpuEngine {}

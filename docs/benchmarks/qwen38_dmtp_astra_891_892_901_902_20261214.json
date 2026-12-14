@@ -1,0 +1,82 @@
+{
+  "issues": [901, 902, 892, 891],
+  "date": "2026-12-14",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "target_models": [
+    "Qwen3.8-Flash-Next FLIST 3.5 bpw (48/48 VRAM, 27.6 GiB HostPinned Engram GPU gather)",
+    "Qwen3.8-Flash-Next Z24 Q4 (strict 0-ULP vs spec=0)"
+  ],
+  "drafter": "Qwen3.8-next-120b-dmtp (5L, D=2560, FF=7680, Planar Q8_64, ring=2112)",
+  "verdicts": {
+    "901": "KEEP",
+    "902": "KEEP",
+    "892": "REVERT",
+    "891": "REVERT"
+  },
+  "lean_module": "LeanSonic.Proofs.Qwen38Mtp",
+  "lean_theorems": [
+    "dmtp_tail_tap_window_bounds_and_vram_cap_901",
+    "dmtp_capture_obs_separates_ema_from_accept_902"
+  ],
+  "sanitizers": {
+    "memcheck_padding_65536_errors": 0,
+    "synccheck_errors": 0
+  },
+  "strict_0ulp_z24": {
+    "conv_64": "64/64",
+    "struct_json_64": "64/64",
+    "prefill_boundary_2049_64": "64/64",
+    "c1_to_16_multislot_reuse": "16/16",
+    "verify_901_902_conv": { "diffs": 0, "caps": 4, "skipped_capture_obs": 4, "valid_dmtp_samples": 3 },
+    "verify_901_902_struct_json": { "diffs": 0, "caps": 7, "skipped_capture_obs": 7, "valid_dmtp_samples": 5 },
+    "verify_901_902_boundary_2049": { "diffs": 0, "caps": 5, "skipped_capture_obs": 4, "valid_dmtp_samples": 0 }
+  },
+  "abba6_results": {
+    "issue_901_tail_tap": {
+      "decision": "KEEP",
+      "tap_alloc_16k_mib": [800.0, 100.0],
+      "tap_alloc_delta_mib": -700.0,
+      "tap_kernel_ms_16k": [3.662, 0.428],
+      "tap_kernel_delta_pct": -88.31,
+      "tap_kernel_wins": "6/6",
+      "ttft_16k_ms": [2195.90, 2191.81],
+      "ttft_16k_delta_pct": -0.19,
+      "ttft_16k_wins": "6/6",
+      "ttft_2049_ms": [441.28, 441.40],
+      "ttft_2049_delta_pct": 0.03,
+      "ring_parity_byte_exact": true
+    },
+    "issue_902_capture_ema_exclusion": {
+      "decision": "KEEP",
+      "extra_vram_bytes": 0,
+      "struct_json_256": { "tps": [288.83, 307.84], "delta_pct": 6.58, "wins": "6/6", "caps": [9, 7], "skipped_obs": 6, "width_changed": true },
+      "struct_json_64": { "tps": [230.06, 261.26], "delta_pct": 13.56, "wins": "5/6", "caps": [5, 6], "skipped_obs": 6, "width_changed": true },
+      "struct_code_256": { "tps": [248.57, 260.34], "delta_pct": 4.73, "wins": "6/6", "caps": [8, 6], "skipped_obs": 5, "width_changed": true },
+      "conv_256": { "tps": [184.71, 189.72], "delta_pct": 2.72, "wins": "5/6", "caps": [3, 3], "skipped_obs": 3, "width_changed": true },
+      "ctx16k_struct_256": { "tps": [261.74, 260.17], "delta_pct": -0.60, "wins": "3/6", "caps": [8, 6], "skipped_obs": 6, "width_changed": true }
+    },
+    "issue_892_wide_commit": {
+      "decision": "REVERT",
+      "reason": "2048 primary TTFT -0.90% missed -2% acceptance bar despite -35.48% commit kernel speedup",
+      "commit_gpu_ms_bs16": [11.380, 8.691],
+      "commit_gpu_ms_bs32": [11.378, 7.341],
+      "commit_gpu_delta_pct_bs32": -35.48,
+      "ttft_2048_ms": [429.57, 425.72],
+      "ttft_2048_delta_pct": -0.90,
+      "ttft_2048_wins": "5/6",
+      "ttft_16384_ms": [2351.96, 2348.87],
+      "ttft_16384_delta_pct": -0.13,
+      "ttft_16384_wins": "4/6",
+      "extra_vram_bytes": 0
+    },
+    "issue_891_skip_t1_suffix": {
+      "decision": "REVERT",
+      "reason": "eligible=0 skipped_t1=0 on primary ctx16k_struct (-0.17%, 2/6) and struct_code/conv; missed +3% bar",
+      "ctx16k_struct_256": { "tps": [267.09, 266.63], "delta_pct": -0.17, "wins": "2/6", "eligible": 0, "skipped_t1": 0 },
+      "struct_json_256": { "tps": [292.75, 297.03], "delta_pct": 1.46, "wins": "5/6", "eligible": 2, "skipped_t1": 2 },
+      "struct_code_256": { "tps": [253.56, 253.15], "delta_pct": -0.16, "wins": "3/6", "eligible": 0, "skipped_t1": 0 },
+      "conv_256": { "tps": [190.24, 187.36], "delta_pct": -1.52, "wins": "2/6", "eligible": 0, "skipped_t1": 0 }
+    }
+  }
+}

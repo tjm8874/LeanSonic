@@ -530,6 +530,8 @@ impl Qwen38GpuEngine {
         if let Some(ref mut hook) = self.dmtp_taps {
             if hook.cap_rows == cap_rows && hook.fn_tap == fn_tap {
                 hook.enabled = true;
+                hook.prefill_skip = 0;
+                hook.prefill_take = None;
                 return Ok(());
             }
         }
@@ -544,6 +546,8 @@ impl Qwen38GpuEngine {
             d_taps,
             cap_rows,
             enabled: true,
+            prefill_skip: 0,
+            prefill_take: None,
         });
         Ok(())
     }
@@ -551,7 +555,30 @@ impl Qwen38GpuEngine {
     pub fn set_dmtp_tap_capture_enabled(&mut self, enabled: bool) {
         if let Some(ref mut hook) = self.dmtp_taps {
             hook.enabled = enabled;
+            if enabled {
+                hook.prefill_skip = 0;
+                hook.prefill_take = None;
+            }
         }
+    }
+
+    /// Sets an explicit `[skip, skip + take)` row window for DMTP tap capture during prefill
+    /// (`#901`). Pass `(0, None)` to restore full `[0, b_count)` verify capture.
+    pub fn set_dmtp_tap_capture_range(&mut self, skip: usize, take: Option<usize>) {
+        if let Some(ref mut hook) = self.dmtp_taps {
+            hook.prefill_skip = skip;
+            hook.prefill_take = take;
+            hook.enabled = take.is_none_or(|t| t > 0);
+        }
+    }
+
+    pub fn dmtp_tap_buf_bytes(&self) -> usize {
+        self.dmtp_taps.as_ref().map_or(0, |h| h.d_taps.byte_len)
+    }
+
+    #[inline]
+    pub fn verify_graph_capture_gen(&self) -> u64 {
+        self.verify_graph_capture_gen
     }
 
     pub fn clear_dmtp_tap_hook(&mut self) {
@@ -1039,6 +1066,7 @@ impl Qwen38GpuEngine {
                     self.enqueue_verify_logits_tail(stream, bb, b)
                 })?;
                 self.verify_graphs[b] = Some(g);
+                self.verify_graph_capture_gen = self.verify_graph_capture_gen.wrapping_add(1);
             }
         }
         self.forward_batch_chunk(tokens, BatchLogitMode::AllVerifyLogits)
