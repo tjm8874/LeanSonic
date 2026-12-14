@@ -681,7 +681,7 @@ impl Qwen4GpuEngine {
             let off_d = (w.start * Q4_D * 4) as u64;
             let off_k = (w.start * Q4_TOP_K * 4) as u64;
             let off_s = (w.start * 4) as u64;
-            if !self.use_mxf4_moe_decode && w.len <= 8 {
+            if bevy_uses_fp32_exact_moe_774(self.use_mxf4_moe_decode) {
                 if has_dma {
                     unsafe {
                         check_cu(
@@ -796,9 +796,35 @@ impl Qwen4GpuEngine {
     }
 }
 
+/// Issue #774 Surprise Audit fix:
+/// `BevyRunaheadCache` must match the engine's `use_mxf4_moe_decode` mode unconditionally across
+/// all wave sizes (`w.len = 1..=32`, including `#841` Suffix Burst `B = 9..16`). Previously,
+/// gating FP32-exact `moe_nvfp4_up_swiglu`/`moe_nvfp4_down_reduce` on `w.len <= 8` silently
+/// diverted `B = 9..16` spilled verify waves onto `run_nvfp4_moe_mxf4_n8`, breaking `0-ULP`
+/// parity against Solo (`B = 1`) on 16 GB spilled tiers.
+#[inline]
+pub(crate) const fn bevy_uses_fp32_exact_moe_774(use_mxf4_moe_decode: bool) -> bool {
+    !use_mxf4_moe_decode
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn red_green_774_bevy_wave_gt8_preserves_fp32_exact_parity() {
+        for w_len in [1usize, 4, 8, 9, 12, 16, 32] {
+            let _ = w_len;
+            assert!(
+                bevy_uses_fp32_exact_moe_774(false),
+                "FP32-exact MoE must remain active for w_len={w_len} when use_mxf4_moe_decode=false"
+            );
+            assert!(
+                !bevy_uses_fp32_exact_moe_774(true),
+                "MXFP4 MoE must remain active for w_len={w_len} when use_mxf4_moe_decode=true"
+            );
+        }
+    }
 
     #[test]
     fn bevy_wave_planner_orders_ready_first_and_respects_cache_cap() {

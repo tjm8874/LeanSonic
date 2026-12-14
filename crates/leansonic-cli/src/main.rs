@@ -661,8 +661,15 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 }
                 if spec_k > 0 {
                     let rem = max_tokens - gen_ids.len();
+                    let burst_max = if gpu.has_dflash2()
+                        && std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0")
+                    {
+                        spec_k.max(15)
+                    } else {
+                        spec_k
+                    };
                     let (emitted, _, _, _) =
-                        gpu.spec_decode_step(&history, next, spec_k.min(rem))?;
+                        gpu.spec_decode_step(&history, next, burst_max.min(rem.saturating_sub(1)))?;
                     history.push(next);
                     for (ei, &etok) in emitted.iter().enumerate() {
                         if ei + 1 < emitted.len() {
@@ -1546,8 +1553,18 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     }
                     if spec_k > 0 {
                         let rem = n_gen - gen_ids.len();
-                        let (emitted, drafted, accepted, used_suf) =
-                            gpu.spec_decode_step(&history, next, spec_k.min(rem))?;
+                        let burst_max = if gpu.has_dflash2()
+                            && std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0")
+                        {
+                            spec_k.max(15)
+                        } else {
+                            spec_k
+                        };
+                        let (emitted, drafted, accepted, used_suf) = gpu.spec_decode_step(
+                            &history,
+                            next,
+                            burst_max.min(rem.saturating_sub(1)),
+                        )?;
                         spec_windows += 1;
                         spec_drafted += drafted;
                         spec_accepted += accepted;
@@ -2863,14 +2880,24 @@ impl ServingBackend for Qwen4GpuServingBackend {
             }
             if self.spec_k > 0 && !gpu.loop_active() {
                 let rem = max_new - generated.len();
-                let (emitted, _, _, _) =
-                    match gpu.spec_decode_step(&history, next, self.spec_k.min(rem)) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            cache.release_error(slot_id);
-                            return Err(e);
-                        }
-                    };
+                let burst_max = if gpu.has_dflash2()
+                    && std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0")
+                {
+                    self.spec_k.max(15)
+                } else {
+                    self.spec_k
+                };
+                let (emitted, _, _, _) = match gpu.spec_decode_step(
+                    &history,
+                    next,
+                    burst_max.min(rem.saturating_sub(1)),
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        cache.release_error(slot_id);
+                        return Err(e);
+                    }
+                };
                 history.push(next);
                 let mut stopped_early = false;
                 for (ei, &etok) in emitted.iter().enumerate() {

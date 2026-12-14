@@ -354,9 +354,16 @@ fn run_qwen4(
                     let mut zero_slots = Vec::new();
                     let mut zero_toks = Vec::new();
                     let mut spec_slots = Vec::new();
+                    let suffix_burst_on =
+                        std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0");
+                    let single_slot_max_draft = if has_df2 && suffix_burst_on {
+                        max_draft.max(15)
+                    } else {
+                        max_draft
+                    };
                     for &s in &active {
                         let rem = gen - batched[s].len();
-                        let cap_s = max_draft.min(rem.saturating_sub(1));
+                        let cap_s = single_slot_max_draft.min(rem.saturating_sub(1));
                         let k_s = if cap_s == 0 || active.len() >= 4 {
                             0
                         } else if use_curvek && !(seqs == 1 && has_df2) {

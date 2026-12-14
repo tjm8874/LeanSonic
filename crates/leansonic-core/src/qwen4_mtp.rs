@@ -5811,8 +5811,7 @@ impl Qwen4GpuEngine {
                 Vec::new()
             } else {
                 let min_m = if self.suffix_copy_streak >= 1 { 6 } else { 8 };
-                let max_burst = (Q4_VERIFY_MAX_B - 1)
-                    .min(self.max_ctx.saturating_sub(self.pos.saturating_add(1)));
+                let max_burst = effective_suffix_burst_cap_774(cap, self.max_ctx, self.pos);
                 let (_match_len, burst) =
                     copy_adaptive_burst_841(history, cur_tok, min_m, max_burst);
                 if burst.len() >= 4 {
@@ -6603,6 +6602,21 @@ pub(crate) fn try_batch_suffix_drafts(
 /// for the longest exact suffix match (`>= min_match`), truncates at divergence when tied
 /// multiple occurrences exist, and returns `(best_match_len, continuation_tokens)` sized via
 /// [`SuffixDrafter::adaptive_burst_k`]. Returns `(0, Vec::new())` immediately on novel prose/chat.
+pub(crate) const fn effective_suffix_burst_cap_774(
+    cap: usize,
+    max_ctx: usize,
+    pos: usize,
+) -> usize {
+    let ctx_rem = max_ctx.saturating_sub(pos.saturating_add(1));
+    let verify_cap = Q4_VERIFY_MAX_B - 1;
+    let bounded = if cap < verify_cap { cap } else { verify_cap };
+    if bounded < ctx_rem {
+        bounded
+    } else {
+        ctx_rem
+    }
+}
+
 pub(crate) fn copy_adaptive_burst_841(
     history: &[u32],
     next_tok: u32,
@@ -6833,5 +6847,35 @@ mod tests_788 {
         let (gated_hit, gated_ov) = try_batch_suffix_overlay_841(&[&h20, &h10], &[c20, c10], 7, 1);
         assert!(!gated_hit);
         assert!(gated_ov.is_empty());
+    }
+
+    #[test]
+    fn red_green_774_suffix_burst_respects_caller_cap_and_never_overshoots_rem() {
+        // Issue #774 Surprise Audit catch:
+        // Previously, `spec_decode_step` clamped `max_burst` only to `(Q4_VERIFY_MAX_B - 1)` and
+        // `max_ctx - pos - 1`, ignoring the caller's `max_k` (`rem - 1`). When `rem <= 15` on a
+        // repeating prompt, `copy_adaptive_burst_841` emitted up to 16 tokens, overshooting `gen`,
+        // advancing `gpu.pos` past the returned token slice, and failing `multiseq` 0-ULP logits parity.
+        let (h20, c20, e20) = make_verbatim_repeat(20, 15);
+        for rem in 1usize..=16 {
+            let max_k = rem - 1;
+            let burst_cap = effective_suffix_burst_cap_774(max_k, 8192, 188);
+            assert!(
+                burst_cap <= max_k,
+                "burst_cap ({burst_cap}) must never exceed caller max_k ({max_k}) for rem={rem}"
+            );
+            let (_m, draft) = copy_adaptive_burst_841(&h20, c20, 8, burst_cap);
+            assert!(
+                draft.len() <= max_k,
+                "suffix burst drafted {} tokens > max_k={max_k} (would overshoot rem={rem})",
+                draft.len()
+            );
+            if max_k >= 8 {
+                assert_eq!(draft, e20[..max_k.min(15)]);
+            }
+        }
+        // Context-boundary clamp still holds
+        assert_eq!(effective_suffix_burst_cap_774(15, 200, 195), 4);
+        assert_eq!(effective_suffix_burst_cap_774(15, 200, 199), 0);
     }
 }

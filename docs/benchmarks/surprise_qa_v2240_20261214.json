@@ -1,0 +1,303 @@
+{
+  "schema_version": 1,
+  "issue": 774,
+  "audit_date_utc": "2026-12-14",
+  "provenance": {
+    "v2_24_0_tag_sha": "74d7b0beb32f2fa636174341851ee7dc5c0a3d99",
+    "audited_main_sha": "d91c94f67e63e0a4914b1d07d1c580533773e1e9",
+    "post_fix_binary_sha256": "e4a5035035229b440df6728840b9c638fef7eda1719c748132e97a5d6aaae28c",
+    "driver_version": "595.99.02",
+    "gpus": [
+      {
+        "name": "NVIDIA RTX PRO 5000 72GB Blackwell",
+        "arch": "sm_120a",
+        "sms": 110,
+        "vram_gb": 72
+      },
+      {
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "arch": "sm_120a",
+        "sms": 70,
+        "vram_gb": 16
+      }
+    ]
+  },
+  "bugs_caught_and_fixed": [
+    {
+      "id": "bug_774_1_suffix_burst_rem_overshoot",
+      "severity": "high",
+      "files": [
+        "crates/leansonic-core/src/qwen4_mtp.rs",
+        "crates/leansonic-cli/src/main.rs",
+        "crates/leansonic-cli/src/multiseq.rs"
+      ],
+      "root_cause": "Adaptive copy-paste suffix burst (#841) clamped max_burst only to (Q4_VERIFY_MAX_B - 1) and (max_ctx - pos - 1), ignoring caller max_k (rem - 1), causing up to 16-token overshoot past gen/max_tokens and MULTISEQ CHECK FAIL (logits_0ulp=false) on both 72 GB and 16 GB GPUs.",
+      "regression_test": "qwen4_gpu::mtp::tests_788::red_green_774_suffix_burst_respects_caller_cap_and_never_overshoots_rem",
+      "status": "FIXED_AND_VERIFIED"
+    },
+    {
+      "id": "bug_774_2_bevy_wave_gt8_mxf4_diversion",
+      "severity": "high",
+      "files": [
+        "crates/leansonic-core/src/qwen4_gpu/bevy_scheduler.rs"
+      ],
+      "root_cause": "BevyRunaheadCache gated FP32-exact MoE kernels on (!use_mxf4_moe_decode && w.len <= 8), silently diverting B=9..16 suffix burst waves on spilled 16 GB layers onto quantized run_nvfp4_moe_mxf4_n8 and breaking 0-ULP parity against Solo (B=1).",
+      "regression_test": "qwen4_gpu::bevy_scheduler::tests::red_green_774_bevy_wave_gt8_preserves_fp32_exact_parity",
+      "status": "FIXED_AND_VERIFIED"
+    }
+  ],
+  "exercised_path_counters": {
+    "suffix_steps": {
+      "pro5000_c1_short_post_fix": 5,
+      "rtx5070ti_c1_short_post_fix": 2,
+      "rtx5070ti_c1_16k_post_fix": 8,
+      "combo1_16k": 8,
+      "combo2_c1": 4,
+      "combo2_c4": 2,
+      "combo2_32k_c4": 2
+    },
+    "max_burst_drafts_M": 15,
+    "spill_layers": {
+      "qwen4_nvfp4_16gb": 14,
+      "qwen4_flist_3bpw_16gb": 0,
+      "qwen4_nvfp4_72gb": 0,
+      "qwen4_nvfp4_72gb_sim_14800mib": 17,
+      "inkling2_16gb_short_fp16kv": 4,
+      "inkling2_16gb_16k_int8kv": 5,
+      "inkling2_72gb": 0,
+      "qwen38_flist_35bpw_72gb": 0
+    },
+    "prompt_park_restores": {
+      "gpu_test_bench_alternating_park_direct_d2h_843": {
+        "restores": 20,
+        "evict": 0,
+        "kv": "nvfp4",
+        "df2": true,
+        "base_tokens": 62464,
+        "acq_ms": 67.05,
+        "ttft_p50_ms": 98.81,
+        "ttft_p95_ms": 100.22,
+        "zero_ulp": true
+      },
+      "http_1slot_32k_alternating_note": "0 restores over HTTP chat/completions due to historical <think></think> stripping and stop-token inclusion in parked history; documented honestly as architectural follow-up while all 12/12 turns recalled accurately with 0 corruption."
+    }
+  },
+  "pillar_a": {
+    "a1_canary_niah_kv_nvfp4_sparse": {
+      "status": "PASS",
+      "passed": 12,
+      "total": 12,
+      "depths_pct": [9, 37, 64, 93],
+      "by_length": {
+        "160k": {
+          "tokens": 163840,
+          "hits": 4,
+          "trials": 4,
+          "prefill_tok_s_range": [24995.9, 25387.0],
+          "nonfinite_logits": 0,
+          "repeat_loops": 0
+        },
+        "256k": {
+          "tokens": 262144,
+          "hits": 4,
+          "trials": 4,
+          "prefill_tok_s_range": [22956.4, 23315.1],
+          "nonfinite_logits": 0,
+          "repeat_loops": 0
+        },
+        "320k": {
+          "tokens": 327680,
+          "hits": 4,
+          "trials": 4,
+          "prefill_tok_s_range": [21462.9, 21809.3],
+          "nonfinite_logits": 0,
+          "repeat_loops": 0
+        }
+      }
+    },
+    "a1_serve_multikey_authority_kv": {
+      "160k_neutral": {
+        "status": "PASS",
+        "hits": 4,
+        "total_keys": 4,
+        "authority_instruction_retained": true,
+        "elapsed_ms": 9269.44,
+        "mojibake": false,
+        "repeat_loop": false
+      },
+      "256k_and_320k_http": {
+        "status": "N/A",
+        "reason": "HTTP body exceeds Lean-verified SERVE_MAX_HTTP_BODY_BYTES (1 MiB) and cleanly returns 413 Payload Too Large."
+      }
+    },
+    "a2_benchmarks": {
+      "aime_effort_none": { "passed": 14, "total": 15 },
+      "aime_subset_effort_high": { "passed": 4, "total": 5, "reasoning_streamed": 5, "aime_10_fixed": true },
+      "humaneval_code_fix_en_ja": { "passed": 11, "total": 15, "truncation_length_stops": 1 },
+      "tool_call_json_en_ja_prompted_effort_high": { "passed": 10, "valid_json": 10, "total": 10, "reasoning_streamed": 10 },
+      "openai_top_level_tools_field": { "status": "NOT_SUPPORTED", "reason": "serving parses historical messages[].tool_calls (#802) but does not inject top-level tools schema or emit delta.tool_calls." },
+      "protocol_defects": {
+        "http_or_stream_errors": 0,
+        "invalid_sse_json_chunks": 0,
+        "think_leaks": 0,
+        "premature_248044_empty": 0,
+        "broken_fences_non_truncated": 0,
+        "mojibake": 0
+      }
+    },
+    "a3_japanese": {
+      "audit_ja_adherence": {
+        "greedy_think_off": { "cjk_pct": 16.0, "en_pct": 52.0, "any_pct": 62.0, "cjk_permille": 0.3608 },
+        "sampling_think_off": { "cjk_pct": 28.0, "en_pct": 68.0, "any_pct": 78.0, "cjk_permille": 0.6503 },
+        "greedy_think_on": { "cjk_pct": 24.0, "en_pct": 54.0, "any_pct": 60.0, "cjk_permille": 0.3996, "n_with_thinking": 50 },
+        "sampling_think_on": { "cjk_pct": 36.0, "en_pct": 54.0, "any_pct": 62.0, "cjk_permille": 0.9978, "n_with_thinking": 50 }
+      },
+      "alternating_32k_12turn_chat": { "turns": 12, "recall_passed": 12, "mojibake": 0, "repeat_loops": 0, "think_leaks": 0 },
+      "alternating_32k_12turn_completions": { "turns": 12, "recall_passed": 12, "mojibake": 0, "repeat_loops": 0 }
+    }
+  },
+  "pillar_b": {
+    "combo1_16k": {
+      "status": "PASS",
+      "prefill_tok_s": 27551.8,
+      "decode_tok_s": 928.8,
+      "accepted": "110/110",
+      "suffix_steps": 8,
+      "neural_steps": 1,
+      "logits_0ulp": true,
+      "tokens_sha256": "5c590c6720932103bb8a23c901504fe0c26843c81d5ac058fef809e258a3e05d",
+      "logits_sha256": "affb17c20a679b336dfb8f274b7f7cfaee254460b74002c6b541986d535b1043"
+    },
+    "combo1_64k": {
+      "status": "PASS",
+      "prefill_tok_s": 26559.4,
+      "decode_tok_s": 229.7,
+      "accepted": "18/23",
+      "suffix_steps": 0,
+      "neural_steps": 23,
+      "logits_0ulp": true,
+      "tokens_sha256": "e17176ebbe2e26db96dba22cfb3b9b6c99a9832148e5d58c436df3423d6add2c",
+      "logits_sha256": "ba0feeaabb575840217599a31cc8541fed7573b5d78030f2323fa6a1c044de5e"
+    },
+    "combo2_multiseq": {
+      "status": "PASS",
+      "c1": { "decode_tok_s": 514.3, "suffix_steps": 4, "logits_0ulp": true, "tokens_sha256": "7ef1ade66685ffe864deed0e47f78fc610bc115e38d23e99f0bb4244236d4e31" },
+      "c4": { "decode_tok_s": 710.6, "suffix_steps": 2, "logits_0ulp": true, "tokens_sha256": "4edd47d8e410429b7e427f0c4ffb18441ad3571f6bd99f2c28bdae562085333e", "logits_sha256": "68ce4d289221fbe2c56acbf3352213d6dd58fdba21aecf92ff4090cc8e3bda46" },
+      "c16": { "decode_tok_s": 967.5, "suffix_steps": 0, "logits_0ulp": true, "tokens_sha256": "4edd47d8e410429b7e427f0c4ffb18441ad3571f6bd99f2c28bdae562085333e", "logits_sha256": "68ce4d289221fbe2c56acbf3352213d6dd58fdba21aecf92ff4090cc8e3bda46" },
+      "c32": { "decode_tok_s": 1142.1, "suffix_steps": 0, "logits_0ulp": true, "tokens_sha256": "4edd47d8e410429b7e427f0c4ffb18441ad3571f6bd99f2c28bdae562085333e", "logits_sha256": "68ce4d289221fbe2c56acbf3352213d6dd58fdba21aecf92ff4090cc8e3bda46" },
+      "c4_32k_prefill": { "prefill_tok_s": 26499.2, "decode_tok_s": 949.1, "suffix_steps": 2, "logits_0ulp": true, "tokens_sha256": "c0a1a1e02494025f91e47316238acd7fe659293f4cb987120ea57ecf87bb6bdb" }
+    },
+    "combo3_serve_c8_50req_soak": {
+      "status": "PASS",
+      "concurrency": 8,
+      "total_requests": 50,
+      "completed_ok": 40,
+      "cancelled_ok": 10,
+      "errors": 0,
+      "invalid_json_chunks": 0,
+      "hangs": 0,
+      "wall_s": 9.84,
+      "yields": 1,
+      "post_active_slots": 0,
+      "vram_mib_pre_post": [29352, 30212],
+      "vm_hwm_kb_pre_post": [25271816, 25271816],
+      "vm_rss_kb_pre_post": [2061664, 6529200]
+    }
+  },
+  "pillar_c": {
+    "c1_qwen4_official_nvfp4": {
+      "rtx5070ti_16gb_q8_lm_head": {
+        "status": "PASS",
+        "spill_layers": 14,
+        "vram_gib": 13.6,
+        "engram_ssd_odirect": true,
+        "kv": "nvfp4",
+        "short_solo_eq_df2_0ulp": true,
+        "short_decode_tok_s": 182.8,
+        "short_tokens_sha256": "79f9bfeab68948aed962d8f95cb5fc1ab06795ce35292490ae6d2f0ee6f54f53",
+        "short_logits_sha256": "7bf87da560b12ce11054843e7ed32a34c3c7a4176304fb3bbfe8a53a745f0d9a",
+        "ctx16k_solo_eq_df2_0ulp": true,
+        "ctx16k_prefill_tok_s": 6695.1,
+        "ctx16k_decode_tok_s": 551.0,
+        "ctx16k_tokens_sha256": "94ae23bf9f6a90bc46862b42750f5c9f06c77906ea5d482647fd0427287eee65",
+        "ctx16k_logits_sha256": "480a9d4870c96e737b62ee05dd1f6ebaeabe438af90e7593ac414551c4d53c42",
+        "eval_kld_6x256": {
+          "mean_kld": 0.1307508126892304,
+          "median_kld": 0.04798295681082676,
+          "p99_kld": 1.081654535307204,
+          "max_kld": 2.827072365925272,
+          "top1_agreement": 0.8280839895013123,
+          "ppl": 13.458289286911173
+        }
+      },
+      "pro5000_72gb_bf16_lm_head": {
+        "status": "PASS",
+        "spill_layers": 0,
+        "vram_gib": 22.19,
+        "engram_ssd_odirect": true,
+        "kv": "nvfp4",
+        "short_solo_eq_df2_0ulp": true,
+        "short_decode_tok_s": 463.2,
+        "short_tokens_sha256": "85b786fc397736cd8be1b6b5efd8d772e148180863ba30f7dda4ca9a43443c73",
+        "short_logits_sha256": "a28e89554ffc6718438e693b31a4238b4412b126151b50803a2cefcd89b83167",
+        "eval_kld_6x256": {
+          "mean_kld": 0.13048993772235878,
+          "median_kld": 0.046996800910316786,
+          "p99_kld": 1.1010782345966457,
+          "max_kld": 2.869258353954594,
+          "top1_agreement": 0.8333333333333334,
+          "ppl": 13.432661418031026
+        }
+      }
+    },
+    "c2_qwen4_flist_3bpw_16gb": {
+      "status": "PASS",
+      "spill_layers": 0,
+      "vram_gib": 14.53,
+      "ctx16k_deterministic_5_of_5": true,
+      "ctx16k_prefill_cold_tok_s": 12335.7,
+      "ctx16k_prefill_warm_tok_s": 12583.7,
+      "ctx16k_decode_tok_s": 168.1,
+      "ctx16k_prefill_logits_sha256": "fee2f8869ca9a6668c93efd08a551f946c20f22b02f441c97162967e17f589bd",
+      "ctx16k_tokens_sha256": "2d5f72cd7eb41f6a79dc837db2cd963954821a377edaf06cd436a36af9bcb088",
+      "ctx16k_final_logits_sha256": "b8338916a5691687189878fb363693b2884bec346106c73c36905a88255678cd",
+      "c4_multiseq_check_pass": true,
+      "c4_total_tok_s": 463.9,
+      "c4_per_slot_tok_s": 116.0,
+      "c4_all_slots_logits_0ulp": true
+    },
+    "c3_inkling2_cross_sku": {
+      "status": "PASS",
+      "short_fp16_kv": {
+        "rtx5070ti_16gb": { "spill_layers": 4, "decode_tok_s": 107.2, "prefill_logits_sha256": "6c581db877a361d90ad4cee331700c6de7409515fdf17e85699a8bacea8b7c97", "tokens_sha256": "e0fbe0231115ceb1e4f316b0fc65d7e70f1f54cd2f4b02ccf01f07d6ecd002fd" },
+        "pro5000_72gb": { "spill_layers": 0, "decode_tok_s": 220.4, "prefill_logits_sha256": "6c581db877a361d90ad4cee331700c6de7409515fdf17e85699a8bacea8b7c97", "tokens_sha256": "e0fbe0231115ceb1e4f316b0fc65d7e70f1f54cd2f4b02ccf01f07d6ecd002fd" },
+        "cross_sku_prefill_bit_exact": true,
+        "cross_sku_tokens_exact": true
+      },
+      "ctx16k_int8_kv": {
+        "rtx5070ti_16gb": { "spill_layers": 5, "prefill_chunk": 1024, "prefill_tok_s": 7091.3, "decode_tok_s": 95.4, "tokens_sha256": "906bc881292a4d1a7a19f57afefc659410daa2d7196def11a330b361af16b991" },
+        "pro5000_72gb": { "spill_layers": 0, "prefill_chunk": "64..16384", "prefill_tok_s": 15424.7, "decode_tok_s": 203.7, "tokens_sha256": "05315950f5a91c825a61c66c7dfa93bc25afe74bd2a844ae5a3c31d2b3b8eb79" },
+        "note": "Prefill chunk size differs automatically (1024 on 16 GB vs 64..16384 on 72 GB)."
+      }
+    },
+    "c3_qwen38_flash_next": {
+      "pro5000_72gb": {
+        "status": "PASS",
+        "weights": "FLIST 3.5 bpw",
+        "spill_layers": 0,
+        "prefill_tok_s": 915.6,
+        "decode_tok_s": 172.9,
+        "tokens_sha256": "87e630d3d0aed0c6a11d8990262719577e0602d8b32d828e6bdbfa5e22049e9c"
+      },
+      "rtx5070ti_16gb": {
+        "status": "N/A",
+        "reason": "83 GiB 48-layer checkpoint exceeds 16 GB VRAM hardware tier."
+      }
+    },
+    "sanitizers_3_models_x_3_tools": {
+      "qwen4_35b_a3b": { "memcheck_padding_65536_errors": 0, "synccheck_errors": 0, "racecheck_hazards": 0 },
+      "inkling2_mini": { "memcheck_padding_65536_errors": 0, "synccheck_errors": 0, "racecheck_hazards": 0 },
+      "qwen38_flash_next": { "memcheck_padding_65536_errors": 0, "synccheck_errors": 0, "racecheck_hazards": 0 }
+    }
+  }
+}
