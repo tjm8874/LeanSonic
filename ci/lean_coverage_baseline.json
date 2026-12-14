@@ -6,103 +6,103 @@
   "go_parser": "none",
   "lean_spec": {
     "lean_files": 47,
-    "theorems_indexed": 1034,
-    "ssot_exported_symbols": 137,
-    "extracted_model_defs": 22
+    "theorems_indexed": 1051,
+    "ssot_exported_symbols": 152,
+    "extracted_model_defs": 56
   },
   "overall": {
     "constants": {
-      "total": 937,
-      "ssot_generated": 94,
+      "total": 938,
+      "ssot_generated": 95,
       "ssot_referenced": 5,
       "theorem_anchored": 4,
       "unverified": 834,
-      "ssot_pct": 10.57,
-      "verified_pct": 10.99
+      "ssot_pct": 10.66,
+      "verified_pct": 11.09
     },
     "functions": {
       "total": 3126,
-      "l1_generated_or_extracted": 49,
-      "l2_ssot_wired": 182,
-      "l3_theorem_anchored": 68,
-      "unverified": 2827,
-      "ssot_wired_pct": 7.39,
-      "verified_pct": 9.56,
-      "loc_total": 140504,
-      "ssot_wired_loc_pct": 17.77,
-      "verified_loc_pct": 18.9
+      "l1_generated_or_extracted": 64,
+      "l2_ssot_wired": 191,
+      "l3_theorem_anchored": 67,
+      "unverified": 2804,
+      "ssot_wired_pct": 8.16,
+      "verified_pct": 10.3,
+      "loc_total": 140523,
+      "ssot_wired_loc_pct": 18.39,
+      "verified_loc_pct": 19.48
     },
     "decisions": {
-      "total": 12038,
-      "lean_guarded": 235,
+      "total": 12039,
+      "lean_guarded": 264,
       "theorem_anchored": 193,
-      "unverified": 11610,
-      "lean_guarded_pct": 1.95,
-      "verified_pct": 3.56,
-      "unverified_magic_literals": 3496,
+      "unverified": 11582,
+      "lean_guarded_pct": 2.19,
+      "verified_pct": 3.8,
+      "unverified_magic_literals": 3495,
       "branches": {
         "total": 8942,
-        "lean_guarded": 184,
+        "lean_guarded": 212,
         "theorem_anchored": 150,
-        "unverified": 8608,
-        "lean_guarded_pct": 2.06,
-        "verified_pct": 3.74
+        "unverified": 8580,
+        "lean_guarded_pct": 2.37,
+        "verified_pct": 4.05
       },
       "loops": {
-        "total": 3096,
-        "lean_guarded": 51,
+        "total": 3097,
+        "lean_guarded": 52,
         "theorem_anchored": 43,
         "unverified": 3002,
-        "lean_guarded_pct": 1.65,
-        "verified_pct": 3.04
+        "lean_guarded_pct": 1.68,
+        "verified_pct": 3.07
       }
     }
   },
   "critical_domain": {
     "constants": {
-      "total": 93,
-      "ssot_generated": 84,
+      "total": 94,
+      "ssot_generated": 85,
       "ssot_referenced": 2,
       "theorem_anchored": 0,
       "unverified": 7,
-      "ssot_pct": 92.47,
-      "verified_pct": 92.47
+      "ssot_pct": 92.55,
+      "verified_pct": 92.55
     },
     "functions": {
       "total": 79,
-      "l1_generated_or_extracted": 5,
+      "l1_generated_or_extracted": 19,
       "l2_ssot_wired": 2,
       "l3_theorem_anchored": 4,
-      "unverified": 68,
-      "ssot_wired_pct": 8.86,
-      "verified_pct": 13.92,
-      "loc_total": 1573,
-      "ssot_wired_loc_pct": 6.17,
-      "verified_loc_pct": 15.83
+      "unverified": 54,
+      "ssot_wired_pct": 26.58,
+      "verified_pct": 31.65,
+      "loc_total": 1592,
+      "ssot_wired_loc_pct": 21.73,
+      "verified_loc_pct": 31.28
     },
     "decisions": {
-      "total": 213,
-      "lean_guarded": 7,
+      "total": 214,
+      "lean_guarded": 27,
       "theorem_anchored": 25,
-      "unverified": 181,
-      "lean_guarded_pct": 3.29,
-      "verified_pct": 15.02,
+      "unverified": 162,
+      "lean_guarded_pct": 12.62,
+      "verified_pct": 24.3,
       "unverified_magic_literals": 22,
       "branches": {
         "total": 158,
-        "lean_guarded": 7,
+        "lean_guarded": 27,
         "theorem_anchored": 18,
-        "unverified": 133,
-        "lean_guarded_pct": 4.43,
-        "verified_pct": 15.82
+        "unverified": 113,
+        "lean_guarded_pct": 17.09,
+        "verified_pct": 28.48
       },
       "loops": {
-        "total": 55,
+        "total": 56,
         "lean_guarded": 0,
         "theorem_anchored": 7,
-        "unverified": 48,
+        "unverified": 49,
         "lean_guarded_pct": 0.0,
-        "verified_pct": 12.73
+        "verified_pct": 12.5
       }
     }
   },
@@ -157,49 +157,49 @@
     },
     "rust": {
       "constants": {
-        "total": 670,
-        "ssot_generated": 63,
+        "total": 671,
+        "ssot_generated": 64,
         "ssot_referenced": 4,
         "theorem_anchored": 4,
         "unverified": 599,
-        "ssot_pct": 10.0,
-        "verified_pct": 10.6
+        "ssot_pct": 10.13,
+        "verified_pct": 10.73
       },
       "functions": {
         "total": 2595,
-        "l1_generated_or_extracted": 49,
-        "l2_ssot_wired": 180,
-        "l3_theorem_anchored": 63,
-        "unverified": 2303,
-        "ssot_wired_pct": 8.82,
-        "verified_pct": 11.25,
-        "loc_total": 120447,
-        "ssot_wired_loc_pct": 20.26,
-        "verified_loc_pct": 21.49
+        "l1_generated_or_extracted": 64,
+        "l2_ssot_wired": 189,
+        "l3_theorem_anchored": 62,
+        "unverified": 2280,
+        "ssot_wired_pct": 9.75,
+        "verified_pct": 12.14,
+        "loc_total": 120466,
+        "ssot_wired_loc_pct": 20.99,
+        "verified_loc_pct": 22.17
       },
       "decisions": {
-        "total": 9991,
-        "lean_guarded": 235,
+        "total": 9992,
+        "lean_guarded": 264,
         "theorem_anchored": 179,
-        "unverified": 9577,
-        "lean_guarded_pct": 2.35,
-        "verified_pct": 4.14,
-        "unverified_magic_literals": 2419,
+        "unverified": 9549,
+        "lean_guarded_pct": 2.64,
+        "verified_pct": 4.43,
+        "unverified_magic_literals": 2418,
         "branches": {
           "total": 7784,
-          "lean_guarded": 184,
+          "lean_guarded": 212,
           "theorem_anchored": 140,
-          "unverified": 7460,
-          "lean_guarded_pct": 2.36,
-          "verified_pct": 4.16
+          "unverified": 7432,
+          "lean_guarded_pct": 2.72,
+          "verified_pct": 4.52
         },
         "loops": {
-          "total": 2207,
-          "lean_guarded": 51,
+          "total": 2208,
+          "lean_guarded": 52,
           "theorem_anchored": 39,
           "unverified": 2117,
-          "lean_guarded_pct": 2.31,
-          "verified_pct": 4.08
+          "lean_guarded_pct": 2.36,
+          "verified_pct": 4.12
         }
       }
     }
@@ -278,12 +278,12 @@
       "magic_literals": 29
     },
     {
-      "file": "crates/leansonic-core/src/sticky_slot.rs",
+      "file": "kernels/include/qwen4/01_helpers_and_decode.cuh",
       "unv_consts": 15,
-      "unv_funcs": 96,
-      "unv_decisions": 179,
-      "unv_loops": 25,
-      "magic_literals": 12
+      "unv_funcs": 61,
+      "unv_decisions": 212,
+      "unv_loops": 93,
+      "magic_literals": 148
     }
   ],
   "evaluated_scope": "critical_domain",

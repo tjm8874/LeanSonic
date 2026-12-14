@@ -69,6 +69,20 @@ REQUIRED_THEOREMS = [
     "LeanSonic.Proofs.resident_eq_spilled_moe_0ulp",
     "LeanSonic.Proofs.qwen38_engram_51b_offload_valid",
     "LeanSonic.Proofs.scanTrigrams_append_exact",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_effective_memory_budget_exact",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_effective_memory_budget_unified_single_pool",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_memory_plan_fits_refines_nat",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_memory_plan_fits_fail_closed_no_oom",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_vram_state_used_bytes_eq_min",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_vram_state_within_budget_refines_nat",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_ceil_div_exact",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_grow_kv_step_preserves_budget_fail_closed",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_grow_kv_step_rejects_saturated_delta",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_grow_kv_step_refines_nat",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_ledger_try_reserve_exact_refines_nat",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_ledger_try_reserve_rejects_u64_max_overflow_counterexample",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_ledger_try_reserve_sound",
+    "LeanSonic.Proofs.VramAdmissionRefinement.rust_ledger_release_exact_and_preserves_budget",
 ]
 
 ASSUMED_UNPROVED_OPTIMIZATIONS = [
