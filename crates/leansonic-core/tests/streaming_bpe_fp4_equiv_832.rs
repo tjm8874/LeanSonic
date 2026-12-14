@@ -103,6 +103,82 @@ fn fp4_e2m1_and_e0m3_exhaustive_bitvec4_and_tile_monotonicity_832() {
 }
 
 #[test]
+fn fp4_tile_err_u128_no_overflow_matches_lean_nat_865() {
+    // Independent wide-integer (i128/u128) oracle matching Lean 4 `Nat` `tileErr` / `selectFormat`
+    let wide_tile_err = |fmt: Fp4TileFormat, xs: &[i32]| -> u128 {
+        xs.iter()
+            .map(|&x| {
+                (0u8..16)
+                    .map(|c| {
+                        let d = i128::from(x) - i128::from(decode_fp4_x14(fmt, c));
+                        (d * d) as u128
+                    })
+                    .min()
+                    .unwrap()
+            })
+            .sum()
+    };
+
+    // 1. Exact #865 counterexample where u64 accumulation wrapped E0M3 error to 24 and flipped selection
+    let ce = [
+        2_147_483_647i32,
+        2_147_483_647,
+        2_147_483_647,
+        2_147_483_647,
+        1_208_508,
+        620,
+        109,
+        90,
+        86,
+        85,
+        85,
+        7,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let e2m1 = fp4_tile_err_x14(Fp4TileFormat::E2M1, &ce);
+    let e0m3 = fp4_tile_err_x14(Fp4TileFormat::E0M3, &ce);
+    assert_eq!(e2m1, 18_446_744_073_709_551_615u128);
+    assert_eq!(e0m3, 18_446_744_073_709_551_640u128);
+    assert_eq!(e2m1, wide_tile_err(Fp4TileFormat::E2M1, &ce));
+    assert_eq!(e0m3, wide_tile_err(Fp4TileFormat::E0M3, &ce));
+    assert_eq!(select_fp4_tile_format_x14(&ce), Fp4TileFormat::E2M1);
+
+    // 2. Extreme i32::MIN / i32::MAX tiles & normalized [-84, 84] endpoints
+    let cases: [&[i32]; 6] = [
+        &[i32::MAX; 16],
+        &[i32::MIN; 16],
+        &[
+            i32::MIN,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX,
+        ],
+        &[-84; 16],
+        &[84; 16],
+        &[-72, 72, -60, 60, -48, 48, -36, 36],
+    ];
+    for tile in cases {
+        let ref_e2 = wide_tile_err(Fp4TileFormat::E2M1, tile);
+        let ref_e0 = wide_tile_err(Fp4TileFormat::E0M3, tile);
+        let ref_sel = if ref_e0 < ref_e2 {
+            Fp4TileFormat::E0M3
+        } else {
+            Fp4TileFormat::E2M1
+        };
+        assert_eq!(fp4_tile_err_x14(Fp4TileFormat::E2M1, tile), ref_e2);
+        assert_eq!(fp4_tile_err_x14(Fp4TileFormat::E0M3, tile), ref_e0);
+        assert_eq!(select_fp4_tile_format_x14(tile), ref_sel);
+    }
+}
+
+#[test]
 fn streaming_utf8_bpe_lut_and_cursor_obs_equivalence_832() {
     // 1. Streaming UTF-8 chunk-split observational equivalence over multilingual, emoji,
     //    empty chunks, 1-byte splits, invalid continuation bytes, and truncated EOF!
