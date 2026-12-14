@@ -1289,4 +1289,79 @@ theorem suffix_copy_burst_bounds_monotonic_and_0ulp_841
         simp only [Nat.min_def]
         split <;> split <;> omega
 
+/-! ### Qwen3.8-Flash-Next DMTP Block-Diffusion Drafter Invariants (#845)
+
+Clean-room formalization of the `W = 8` DMTP block-diffusion drafter (`arXiv:2611.37561`,
+`Piggy12/Qwen3.8-next-120b-dmtp`, Apache-2.0; `jesdga95/basalt#2583`, MIT):
+1. Sliding-window ring bounds (`window = 2048`, `ring = 2112`, `block = 8`): active window
+   `[max(lo, ctxEnd - 2048), ctxEnd)` plus `8` block slots never exceeds `2056 ≤ 2112` ring
+   slots, so block KV writes never alias unread context KV rows.
+2. Verify width & rollback bounds: `1` anchor + `1` MTP token `T1` + `kDf ≤ 7` DMTP tokens
+   satisfies `B = 2 + kDf ≤ 9 ≤ 16 = Q38_MAX_VERIFY_BATCH`, and greedy verification of any
+   combined `[T1, T2, ..., T_{1+kDf}]` proposal is `0-ULP` bit-identical to `soloGreedy`.
+3. Blackwell SM120 resource specs for the hot DMTP CUDA kernels (`q38_dmtp_gemm_sk`,
+   `q38_dmtp_attn_gqa4x8_split`, `q38_dmtp_lm_head_q4`, `q38_dmtp_select`) satisfy
+   `checkSm120Kernel` (`STACK: 0`, `≤ 27 KiB` SMEM). -/
+
+def q38DmtpEffLo (lo ctxEnd : Nat) : Nat :=
+  Nat.max lo (ctxEnd - 2048)
+
+/-- **DMTP Sliding-Window Ring Non-Aliasing Theorem (#845)**:
+    For any `lo ≤ ctxEnd`, `q38DmtpEffLo lo ctxEnd ≤ ctxEnd`, the active context slice
+    `[effLo, ctxEnd)` satisfies `ctxEnd ≤ effLo + 2048`, and appending a `W = 8` non-causal
+    draft block occupies strictly fewer than `2112` ring slots (`ctxEnd + 8 < effLo + 2112`),
+    proving zero ring overwrite aliasing during block attention. -/
+theorem q38_dmtp_ring_no_alias_845 (lo ctxEnd : Nat) (hLo : lo ≤ ctxEnd) :
+    q38DmtpEffLo lo ctxEnd ≤ ctxEnd ∧
+    ctxEnd ≤ q38DmtpEffLo lo ctxEnd + 2048 ∧
+    ctxEnd + 8 < q38DmtpEffLo lo ctxEnd + 2112 := by
+  simp only [q38DmtpEffLo, Nat.max_def]
+  split <;> omega
+
+/-- **DMTP Verify Batch Bound, Rollback & Greedy 0-ULP Theorem (#845)**:
+    For any DMTP draft count `kDf ≤ 7`, target verify batch size `2 + kDf ≤ 9 ≤ 16`,
+    accepted count `a ≤ 1 + kDf`, committed position `pos0 + a + 1 ≤ pos0 + 2 + kDf`,
+    and greedy verification of `[t1] ++ dmtpDrafts` equals `soloGreedy` at `0-ULP`. -/
+theorem q38_dmtp_verify_rollback_and_0ulp_845
+    (f : List Nat → Nat) (h : List Nat) (t1 : Nat) (dmtpDrafts : List Nat)
+    (pos0 a : Nat)
+    (hLen : dmtpDrafts.length ≤ 7)
+    (hAcc : a ≤ 1 + dmtpDrafts.length) :
+    2 + dmtpDrafts.length ≤ 16 ∧
+    pos0 + a + 1 ≤ pos0 + 2 + dmtpDrafts.length ∧
+    verifyEmit f h (t1 :: dmtpDrafts) =
+      soloGreedy f h (verifyEmit f h (t1 :: dmtpDrafts)).length := by
+  exact ⟨by omega, by omega, verifyEmit_eq_soloGreedy f h (t1 :: dmtpDrafts)⟩
+
+/-- `q38_dmtp_gemm_sk`: `Block: 128`, `REG: 67`, `STACK: 0`, `SHARED: 14080 B`. -/
+def kQ38DmtpGemmSk : KernelResourceSpec :=
+  { name := "q38_dmtp_gemm_sk", threadsPerCta := 128, rawRegsPerThread := 67,
+    userSmemPerCtaBytes := 14080, smemAlignPadBytes := 0, ctasPerSm := 4,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- `q38_dmtp_attn_gqa4x8_split`: `Block: 512`, `REG: 56`, `STACK: 0`, `SHARED: 9216 B`. -/
+def kQ38DmtpAttnGqa4x8Split : KernelResourceSpec :=
+  { name := "q38_dmtp_attn_gqa4x8_split", threadsPerCta := 512, rawRegsPerThread := 56,
+    userSmemPerCtaBytes := 9216, smemAlignPadBytes := 0, ctasPerSm := 2,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- `q38_dmtp_lm_head_q4`: `Block: 256`, `REG: 80`, `STACK: 0`, `SHARED: 26624 B`. -/
+def kQ38DmtpLmHeadQ4 : KernelResourceSpec :=
+  { name := "q38_dmtp_lm_head_q4", threadsPerCta := 256, rawRegsPerThread := 80,
+    userSmemPerCtaBytes := 26624, smemAlignPadBytes := 0, ctasPerSm := 2,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- `q38_dmtp_select`: `Block: 512`, `REG: 40`, `STACK: 0`, `SHARED: 8324 B`. -/
+def kQ38DmtpSelect : KernelResourceSpec :=
+  { name := "q38_dmtp_select", threadsPerCta := 512, rawRegsPerThread := 40,
+    userSmemPerCtaBytes := 8324, smemAlignPadBytes := 0, ctasPerSm := 2,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+def q38DmtpKernelSuite845 : List KernelResourceSpec :=
+  [kQ38DmtpGemmSk, kQ38DmtpAttnGqa4x8Split, kQ38DmtpLmHeadQ4, kQ38DmtpSelect]
+
+theorem q38_dmtp_kernels_valid_845 :
+    (q38DmtpKernelSuite845.all checkSm120Kernel) = true := by
+  decide
+
 end LeanSonic.Proofs

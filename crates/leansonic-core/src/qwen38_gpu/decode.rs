@@ -519,6 +519,53 @@ impl Qwen38GpuEngine {
         Ok(())
     }
 
+    /// Attaches or resizes the optional DMTP target-layer tap hook (`#845`), invalidating
+    /// `verify_graphs` whenever the tap device pointer changes so future captures include taps.
+    pub fn attach_dmtp_tap_hook(
+        &mut self,
+        fn_tap: CUfunction,
+        cap_rows: usize,
+    ) -> Result<(), String> {
+        let cap_rows = cap_rows.max(Q38_MAX_VERIFY_BATCH);
+        if let Some(ref mut hook) = self.dmtp_taps {
+            if hook.cap_rows == cap_rows && hook.fn_tap == fn_tap {
+                hook.enabled = true;
+                return Ok(());
+            }
+        }
+        self.ctx.bind_current()?;
+        self.ctx.sync_compute()?;
+        self.verify_graphs = core::array::from_fn(|_| None);
+        let bytes =
+            cap_rows * crate::qwen38_dmtp::Q38_DMTP_TAPS * crate::qwen38_dmtp::Q38_DMTP_D * 4;
+        let d_taps = DeviceBuf::alloc_zeroed(&self.ctx, bytes)?;
+        self.dmtp_taps = Some(Q38DmtpTapHook {
+            fn_tap,
+            d_taps,
+            cap_rows,
+            enabled: true,
+        });
+        Ok(())
+    }
+
+    pub fn set_dmtp_tap_capture_enabled(&mut self, enabled: bool) {
+        if let Some(ref mut hook) = self.dmtp_taps {
+            hook.enabled = enabled;
+        }
+    }
+
+    pub fn clear_dmtp_tap_hook(&mut self) {
+        if self.dmtp_taps.is_some() {
+            let _ = self.ctx.sync_compute();
+            self.verify_graphs = core::array::from_fn(|_| None);
+            self.dmtp_taps = None;
+        }
+    }
+
+    pub fn dmtp_tap_buf_ptr(&self) -> Option<CUdeviceptr> {
+        self.dmtp_taps.as_ref().map(|h| h.d_taps.ptr)
+    }
+
     pub(super) fn ensure_verify_row_ckpt(&mut self, needed_rows: usize) -> Result<(), String> {
         if needed_rows == 0 {
             return Ok(());

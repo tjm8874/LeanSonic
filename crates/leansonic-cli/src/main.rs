@@ -30,6 +30,11 @@ use leansonic_core::generated_spec::{
     SPILLED_LATE_WAIT_OVERLAP_OPS, SPILLED_PING_PONG_BUFFERS, SWA_RING_CAPACITY_TOKENS,
 };
 use leansonic_core::inkling2_gpu::Inkling2GpuEngine;
+use leansonic_core::qwen38_dmtp::{
+    dmtp_spec_decode_tokens as q38_dmtp_spec_decode_tokens,
+    dmtp_spec_decode_tokens_cancellable as q38_dmtp_spec_decode_tokens_cancellable,
+    dmtp_spec_prefill_prompt as q38_dmtp_spec_prefill_prompt, Qwen38DmtpDrafter,
+};
 use leansonic_core::qwen38_gpu::Qwen38GpuEngine;
 use leansonic_core::qwen38_mtp::{
     spec_decode_tokens as q38_spec_decode_tokens,
@@ -746,13 +751,30 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 })
                 .unwrap_or(0)
                 .min(8);
-            let mut gpu = Qwen38GpuEngine::load_from_dir_for_spec(dir, max_ctx, true, spec_k > 0)?;
+            let mut gpu = Qwen38GpuEngine::load_from_dir_for_spec(
+                dir,
+                max_ctx,
+                true,
+                spec_k > 0 || drafter_path.is_some(),
+            )?;
             gpu.set_loop_passes_for_thinking(!thinking_off)?;
+            let want_dmtp = drafter_path
+                .as_deref()
+                .map(Path::new)
+                .filter(|p| Qwen38DmtpDrafter::is_dmtp_dir(p));
+            if want_dmtp.is_some() && spec_k == 0 {
+                spec_k = 7;
+            }
             let mut mtp_opt = if spec_k > 0
                 && gpu.supports_batched_verify()
                 && Qwen38MtpDrafter::has_mtp_weights(&gpu)
             {
                 Some(Qwen38MtpDrafter::load_for_engine(&gpu)?)
+            } else {
+                None
+            };
+            let mut dmtp_opt = if let (Some(dp), true) = (want_dmtp, mtp_opt.is_some()) {
+                Some(Qwen38DmtpDrafter::load(gpu.cuda_ctx(), dp, gpu.pdl)?)
             } else {
                 None
             };
@@ -796,30 +818,42 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 }
             };
             let mut early_emitted_first = false;
-            let (next, first_draft, prefill_ms) = if let Some(mtp) = mtp_opt.as_mut() {
-                let r = q38_spec_prefill_prompt_with_early_token(
-                    &mut gpu,
-                    mtp,
-                    refs,
-                    &prompt_ids,
-                    max_tokens > 0,
-                    |tok1| {
-                        if max_tokens > 0 && !stops.contains(&tok1) {
-                            emit_tok(tok1);
-                            early_emitted_first = true;
-                        }
-                    },
-                )?;
-                // Verify checkpoints after the prompt; `auto` drafts as deep as they fit (#306).
-                let k_vram = q38_spec_reserve_verify(&mut gpu, spec_k, spec_auto)?;
-                if spec_auto {
-                    spec_k = k_vram;
-                }
-                r
-            } else {
-                let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
-                (n0, 0, p_ms)
-            };
+            let (next, first_draft, prefill_ms) =
+                if let (Some(mtp), Some(dmtp)) = (mtp_opt.as_mut(), dmtp_opt.as_mut()) {
+                    let r = q38_dmtp_spec_prefill_prompt(
+                        &mut gpu,
+                        mtp,
+                        dmtp,
+                        refs,
+                        &prompt_ids,
+                        max_tokens > 0,
+                    )?;
+                    let _ = q38_spec_reserve_verify(&mut gpu, 8, false)?;
+                    r
+                } else if let Some(mtp) = mtp_opt.as_mut() {
+                    let r = q38_spec_prefill_prompt_with_early_token(
+                        &mut gpu,
+                        mtp,
+                        refs,
+                        &prompt_ids,
+                        max_tokens > 0,
+                        |tok1| {
+                            if max_tokens > 0 && !stops.contains(&tok1) {
+                                emit_tok(tok1);
+                                early_emitted_first = true;
+                            }
+                        },
+                    )?;
+                    // Verify checkpoints after the prompt; `auto` drafts as deep as they fit (#306).
+                    let k_vram = q38_spec_reserve_verify(&mut gpu, spec_k, spec_auto)?;
+                    if spec_auto {
+                        spec_k = k_vram;
+                    }
+                    r
+                } else {
+                    let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
+                    (n0, 0, p_ms)
+                };
             let t_gen = Instant::now();
             let mut on_tok = |tok_id: u32| {
                 if early_emitted_first {
@@ -828,7 +862,21 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 }
                 emit_tok(tok_id);
             };
-            let generated = if let Some(mtp) = mtp_opt.as_mut() {
+            let generated = if let (Some(mtp), Some(dmtp)) = (mtp_opt.as_mut(), dmtp_opt.as_mut()) {
+                q38_dmtp_spec_decode_tokens(
+                    &mut gpu,
+                    mtp,
+                    dmtp,
+                    refs,
+                    &prompt_ids,
+                    next,
+                    first_draft,
+                    max_tokens,
+                    &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+                    &mut spec_stats,
+                    &mut on_tok,
+                )?
+            } else if let Some(mtp) = mtp_opt.as_mut() {
                 if spec_auto {
                     q38_spec_decode_tokens_auto(
                         &mut gpu,
@@ -1655,13 +1703,29 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             })
             .unwrap_or(0)
             .min(8);
-        let mut gpu =
-            Qwen38GpuEngine::load_from_dir_for_spec(dir_path, max_ctx, use_graph, spec_k > 0)?;
+        let want_dmtp = drafter_path
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| Qwen38DmtpDrafter::is_dmtp_dir(p));
+        if want_dmtp.is_some() && spec_k == 0 {
+            spec_k = 7;
+        }
+        let mut gpu = Qwen38GpuEngine::load_from_dir_for_spec(
+            dir_path,
+            max_ctx,
+            use_graph,
+            spec_k > 0 || want_dmtp.is_some(),
+        )?;
         let mut mtp_opt = if spec_k > 0
             && gpu.supports_batched_verify()
             && Qwen38MtpDrafter::has_mtp_weights(&gpu)
         {
             Some(Qwen38MtpDrafter::load_for_engine(&gpu)?)
+        } else {
+            None
+        };
+        let mut dmtp_opt = if let (Some(dp), true) = (want_dmtp, mtp_opt.is_some()) {
+            Some(Qwen38DmtpDrafter::load(gpu.cuda_ctx(), dp, gpu.pdl)?)
         } else {
             None
         };
@@ -1671,18 +1735,33 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             if let Some(mtp) = mtp_opt.as_mut() {
                 mtp.reset();
             }
-            let (next, first_draft, prefill_ms) = if let Some(mtp) = mtp_opt.as_mut() {
-                let r = q38_spec_prefill_prompt(&mut gpu, mtp, refs, &prompt_ids, n_gen > 0)?;
-                // Verify checkpoints after the prompt; `auto` drafts as deep as they fit (#306).
-                let k_vram = q38_spec_reserve_verify(&mut gpu, spec_k, spec_auto)?;
-                if spec_auto {
-                    spec_k = k_vram;
-                }
-                r
-            } else {
-                let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
-                (n0, 0, p_ms)
-            };
+            if let Some(dmtp) = dmtp_opt.as_mut() {
+                dmtp.reset();
+            }
+            let (next, first_draft, prefill_ms) =
+                if let (Some(mtp), Some(dmtp)) = (mtp_opt.as_mut(), dmtp_opt.as_mut()) {
+                    let r = q38_dmtp_spec_prefill_prompt(
+                        &mut gpu,
+                        mtp,
+                        dmtp,
+                        refs,
+                        &prompt_ids,
+                        n_gen > 0,
+                    )?;
+                    let _ = q38_spec_reserve_verify(&mut gpu, 8, false)?;
+                    r
+                } else if let Some(mtp) = mtp_opt.as_mut() {
+                    let r = q38_spec_prefill_prompt(&mut gpu, mtp, refs, &prompt_ids, n_gen > 0)?;
+                    // Verify checkpoints after the prompt; `auto` drafts as deep as they fit (#306).
+                    let k_vram = q38_spec_reserve_verify(&mut gpu, spec_k, spec_auto)?;
+                    if spec_auto {
+                        spec_k = k_vram;
+                    }
+                    r
+                } else {
+                    let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
+                    (n0, 0, p_ms)
+                };
             let prefill_tok_s = (prompt_ids.len() as f64) / (prefill_ms / 1000.0).max(1e-9);
             let logits = gpu.read_last_logits()?;
             let mut top_idx: Vec<usize> = (0..logits.len()).collect();
@@ -1745,7 +1824,22 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             if n_gen > 0 {
                 let t_dec = Instant::now();
                 let mut spec_stats = Q38SpecStats::default();
-                let out_ids = if let Some(mtp) = mtp_opt.as_mut() {
+                let out_ids = if let (Some(mtp), Some(dmtp)) = (mtp_opt.as_mut(), dmtp_opt.as_mut())
+                {
+                    q38_dmtp_spec_decode_tokens(
+                        &mut gpu,
+                        mtp,
+                        dmtp,
+                        refs,
+                        &prompt_ids,
+                        next,
+                        first_draft,
+                        n_gen,
+                        &[],
+                        &mut spec_stats,
+                        |_| {},
+                    )?
+                } else if let Some(mtp) = mtp_opt.as_mut() {
                     if spec_auto {
                         q38_spec_decode_tokens_auto(
                             &mut gpu,
@@ -1799,8 +1893,23 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         String::new()
                     };
                     let verify_note = format!(" | verify B:n@ms {}", spec_stats.verify_summary());
+                    let mode_tag = if dmtp_opt.is_some() {
+                        "DMTP".to_string()
+                    } else {
+                        format!("MTP spec={spec_label}")
+                    };
+                    let dmtp_note = if let Some(dmtp) = dmtp_opt.as_ref() {
+                        format!(
+                            " | dmtp_cycles={} mtp_only={} dmtp_ms={:.2}",
+                            dmtp.policy.dmtp_cycles,
+                            dmtp.policy.mtp_only_cycles,
+                            dmtp.policy.dmtp_overhead_ms
+                        )
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "[run {run_idx}] generated {} tokens (MTP spec={spec_label}): {:.2} ms ({:.2} ms/tok, {:.1} tok/s) | steps={} accepted={}/{} ({acc_pct:.1}%, {tok_per_win:.2} tok/win, hist={:?}){suffix_note}{verify_note}",
+                        "[run {run_idx}] generated {} tokens ({mode_tag}): {:.2} ms ({:.2} ms/tok, {:.1} tok/s) | steps={} accepted={}/{} ({acc_pct:.1}%, {tok_per_win:.2} tok/win, hist={:?}){suffix_note}{dmtp_note}{verify_note}",
                         out_ids.len(),
                         dec_ms,
                         dec_ms / (out_ids.len().max(1) as f64),
@@ -2190,6 +2299,7 @@ struct QwenGpuServingBackend {
     gpu: Mutex<(
         Qwen38GpuEngine,
         Option<Qwen38MtpDrafter>,
+        Option<Qwen38DmtpDrafter>,
         leansonic_core::sticky_slot::StickySlotTable,
     )>,
     tok: QwenBpeTokenizer,
@@ -2260,7 +2370,7 @@ impl ServingBackend for QwenGpuServingBackend {
             .gpu
             .lock()
             .map_err(|_| "GPU engine mutex poisoned".to_string())?;
-        let (gpu, mtp_opt, slots) = &mut *guard;
+        let (gpu, mtp_opt, dmtp_opt, slots) = &mut *guard;
         let prev_loop = gpu.loop_active();
         gpu.set_loop_passes_for_thinking(!thinking_off)?;
         let loop_changed = prev_loop != gpu.loop_active();
@@ -2274,16 +2384,23 @@ impl ServingBackend for QwenGpuServingBackend {
         let mtp_synced = mtp_opt
             .as_ref()
             .is_none_or(|m| m.position() == acq.reuse_len);
+        let dmtp_synced = dmtp_opt
+            .as_ref()
+            .is_none_or(|d| d.ring_state().1 == acq.reuse_len);
         let reuse_len = if !loop_changed
             && acq.reuse_len > 0
             && gpu.current_pos() == acq.reuse_len
             && mtp_synced
+            && dmtp_synced
         {
             acq.reuse_len
         } else {
             gpu.reset()?;
             if let Some(mtp) = mtp_opt.as_mut() {
                 mtp.reset();
+            }
+            if let Some(dmtp) = dmtp_opt.as_mut() {
+                dmtp.reset();
             }
             0
         };
@@ -2337,7 +2454,24 @@ impl ServingBackend for QwenGpuServingBackend {
             }
         };
         let mut early_emitted_first = false;
-        let (next, first_draft, _prefill_ms) = if let Some(mtp) = mtp_opt.as_mut() {
+        let (next, first_draft, _prefill_ms) = if let (Some(mtp), Some(dmtp)) =
+            (mtp_opt.as_mut(), dmtp_opt.as_mut())
+        {
+            let r =
+                match q38_dmtp_spec_prefill_prompt(gpu, mtp, dmtp, refs, delta_prompt, max_new > 0)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        slots.release_free(0);
+                        return Err(e);
+                    }
+                };
+            if let Err(e) = q38_spec_reserve_verify(gpu, 8, false) {
+                slots.release_free(0);
+                return Err(e);
+            }
+            r
+        } else if let Some(mtp) = mtp_opt.as_mut() {
             let r = match q38_spec_prefill_prompt_with_early_token(
                 gpu,
                 mtp,
@@ -2386,7 +2520,22 @@ impl ServingBackend for QwenGpuServingBackend {
             }
             emit_tok(tok_id);
         };
-        let generated = if let Some(mtp) = mtp_opt.as_mut() {
+        let generated = if let (Some(mtp), Some(dmtp)) = (mtp_opt.as_mut(), dmtp_opt.as_mut()) {
+            q38_dmtp_spec_decode_tokens_cancellable(
+                gpu,
+                mtp,
+                dmtp,
+                refs,
+                &prompt_ids,
+                next,
+                first_draft,
+                max_new,
+                &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+                Some(&_cancel),
+                &mut spec_stats,
+                &mut on_tok,
+            )?
+        } else if let Some(mtp) = mtp_opt.as_mut() {
             if self.spec_auto {
                 q38_spec_decode_tokens_auto(
                     gpu,
@@ -3174,12 +3323,31 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 })
                 .unwrap_or(0)
                 .min(7);
-            let gpu = Qwen38GpuEngine::load_from_dir_for_spec(dir, max_ctx, true, spec_k > 0)?;
+            let want_dmtp = drafter_path
+                .as_deref()
+                .map(Path::new)
+                .filter(|p| Qwen38DmtpDrafter::is_dmtp_dir(p));
+            let spec_k = if want_dmtp.is_some() && spec_k == 0 {
+                7
+            } else {
+                spec_k
+            };
+            let gpu = Qwen38GpuEngine::load_from_dir_for_spec(
+                dir,
+                max_ctx,
+                true,
+                spec_k > 0 || want_dmtp.is_some(),
+            )?;
             let mtp_opt = if spec_k > 0
                 && gpu.supports_batched_verify()
                 && Qwen38MtpDrafter::has_mtp_weights(&gpu)
             {
                 Some(Qwen38MtpDrafter::load_for_engine(&gpu)?)
+            } else {
+                None
+            };
+            let dmtp_opt = if let (Some(dp), true) = (want_dmtp, mtp_opt.is_some()) {
+                Some(Qwen38DmtpDrafter::load(gpu.cuda_ctx(), dp, gpu.pdl)?)
             } else {
                 None
             };
@@ -3189,6 +3357,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 gpu: Mutex::new((
                     gpu,
                     mtp_opt,
+                    dmtp_opt,
                     leansonic_core::sticky_slot::StickySlotTable::new(1),
                 )),
                 tok,

@@ -436,6 +436,16 @@ pub const KERNEL_FAMILY_CATALOG: &[KernelFamilySpec] = &[
         min_bench_cmd: "./target/release/leansonic bench --weights <QWEN38_DIR> --tokens synth:16384 --gen 1 --spec 0",
     },
     KernelFamilySpec {
+        prefix_pattern: "q38_dmtp_",
+        component: ComponentId::Qwen38Kernels,
+        stage: "Qwen38::Spec::DMTP (5-Layer Block-Diffusion Drafter Conditioned on Native MTP)",
+        cuda_unit: "kernels/qwen38_dmtp_sm120.cu",
+        rust_callers: "crates/leansonic-core/src/qwen38_dmtp.rs + qwen38_gpu/prefill_impl.rs",
+        lean_theorems: &["spec/LeanSonic/Proofs/SpecVerify.lean (LeanSonic.Proofs.q38_dmtp_ring_no_alias_845)", "spec/LeanSonic/Proofs/SpecVerify.lean (LeanSonic.Proofs.q38_dmtp_verify_rollback_and_0ulp_845)", "spec/LeanSonic/Proofs/SpecVerify.lean (LeanSonic.Proofs.q38_dmtp_kernels_valid_845)"],
+        min_test_cmd: "cargo test -p leansonic-core qwen38_dmtp",
+        min_bench_cmd: "./target/release/leansonic bench --weights <QWEN38_DIR> --drafter <QWEN38_DMTP_DIR> --tokens synth:4096 --gen 256",
+    },
+    KernelFamilySpec {
         prefix_pattern: "q38_mtp_",
         component: ComponentId::Qwen38Kernels,
         stage: "Qwen38::Spec::MTP (1-Layer QSA+MoE MTP Drafter)",
