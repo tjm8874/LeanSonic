@@ -34,21 +34,31 @@ import pathlib
 import re
 import sys
 
-TARGET_FUNCTIONS = (
-    "effective_memory_budget",
-    "memory_plan_fits",
-    "kv_mode_supported",
-    "kv_footprint_bytes",
-    "unembed_vram_bytes",
-    "plan_bytes",
-    "max_fit_layers",
-    "solve_vram_plan",
-    "used_bytes",
-    "within_budget",
-    "ceil_div",
-    "grow_kv_step",
-    "try_reserve",
-    "release",
+SOURCE_REL_PATH = "crates/leansonic-core/src/vram_admission.rs"
+
+# Exact `(source_file, owner_type, fn_name)` bindings for Gate 2 L1 coverage matching (#876).
+TARGET_FUNCTION_BINDINGS: tuple[tuple[str, str, str], ...] = (
+    (SOURCE_REL_PATH, "", "effective_memory_budget"),
+    (SOURCE_REL_PATH, "", "memory_plan_fits"),
+    (SOURCE_REL_PATH, "ModelFootprint", "kv_mode_supported"),
+    (SOURCE_REL_PATH, "ModelFootprint", "kv_footprint_bytes"),
+    (SOURCE_REL_PATH, "ModelFootprint", "unembed_vram_bytes"),
+    (SOURCE_REL_PATH, "ModelFootprint", "plan_bytes"),
+    (SOURCE_REL_PATH, "", "max_fit_layers"),
+    (SOURCE_REL_PATH, "", "solve_vram_plan"),
+    (SOURCE_REL_PATH, "VramState", "used_bytes"),
+    (SOURCE_REL_PATH, "VramState", "within_budget"),
+    (SOURCE_REL_PATH, "", "ceil_div"),
+    (SOURCE_REL_PATH, "", "grow_kv_step"),
+    (SOURCE_REL_PATH, "VramBudgetLedger", "try_reserve"),
+    (SOURCE_REL_PATH, "VramBudgetLedger", "release"),
+)
+
+TARGET_FUNCTIONS = tuple(fn for _, _, fn in TARGET_FUNCTION_BINDINGS)
+
+IMPL_BLOCK_RE = re.compile(
+    r"^\s*impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>{;]*>)?(?:\s*where\b[^{;]*)?\{",
+    re.MULTILINE,
 )
 
 FORBIDDEN_ARITH = re.compile(
@@ -56,31 +66,59 @@ FORBIDDEN_ARITH = re.compile(
 )
 
 
-def extract_function_body(src: str, fn_name: str) -> str:
-    """Extract the exact Rust source slice of `fn <fn_name>(...) { ... }`."""
+def _find_impl_spans(src: str) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    for m in IMPL_BLOCK_RE.finditer(src):
+        type_name = m.group(1)
+        brace_open = m.end() - 1
+        depth = 0
+        i = brace_open
+        while i < len(src):
+            ch = src[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    spans.append((brace_open, i, type_name))
+                    break
+            i += 1
+    return spans
+
+
+def extract_function_body(src: str, fn_name: str, expected_owner: str | None = None) -> str:
+    """Extract the exact Rust source slice of `fn <fn_name>(...) { ... }`, verifying enclosing `impl`."""
     pat = re.compile(
         rf"(?:pub\s+)?(?:const\s+)?fn\s+{re.escape(fn_name)}\s*\(",
         re.MULTILINE,
     )
-    m = pat.search(src)
-    if not m:
-        raise ValueError(f"Function `{fn_name}` not found in vram_admission.rs")
-    start = m.start()
-    brace_open = src.find("{", m.end())
-    if brace_open == -1:
-        raise ValueError(f"Opening brace not found for `{fn_name}`")
-    depth = 0
-    i = brace_open
-    while i < len(src):
-        ch = src[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start : i + 1]
-        i += 1
-    raise ValueError(f"Unbalanced braces in `{fn_name}`")
+    impl_spans = _find_impl_spans(src)
+    for m in pat.finditer(src):
+        start = m.start()
+        owner = ""
+        for sp_start, sp_end, tname in impl_spans:
+            if sp_start < start < sp_end:
+                owner = tname
+        if expected_owner is not None and owner != expected_owner:
+            continue
+        brace_open = src.find("{", m.end())
+        if brace_open == -1:
+            raise ValueError(f"Opening brace not found for `{fn_name}`")
+        depth = 0
+        i = brace_open
+        while i < len(src):
+            ch = src[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[start : i + 1]
+            i += 1
+        raise ValueError(f"Unbalanced braces in `{fn_name}`")
+    if expected_owner:
+        raise ValueError(f"Method `{expected_owner}::{fn_name}` not found in vram_admission.rs")
+    raise ValueError(f"Function `{fn_name}` not found in vram_admission.rs")
 
 
 def _normalize_ws(text: str) -> str:
@@ -100,8 +138,8 @@ def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
     """Extract and audit all target functions; return (bodies_map, combined_sha256)."""
     bodies: dict[str, str] = {}
     h = hashlib.sha256()
-    for name in TARGET_FUNCTIONS:
-        body = extract_function_body(src, name)
+    for _, owner_type, name in TARGET_FUNCTION_BINDINGS:
+        body = extract_function_body(src, name, expected_owner=owner_type)
         m_bad = FORBIDDEN_ARITH.search(body)
         if m_bad:
             raise ValueError(
@@ -195,6 +233,10 @@ def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
 
 
 def render_lean_model(source_sha256: str) -> str:
+    binding_lines = "\n".join(
+        f'  {("[" if i == 0 else ",")} ("{src_file}", "{owner_type}", "{fn_name}")'
+        for i, (src_file, owner_type, fn_name) in enumerate(TARGET_FUNCTION_BINDINGS)
+    )
     return f'''/-
   @generated by `tools/extract_vram_refinement.py` from `crates/leansonic-core/src/vram_admission.rs`
   (Issues #637 & #761 — Rust 64-bit `usize` Lowered Model for Lean 4 Refinement).
@@ -390,6 +432,11 @@ def rustLedgerTryReserve (l : VramLedger) (bytes : Nat) : Option VramLedger :=
 /-- Lowered Rust `VramBudgetLedger::release` (`saturating_sub`, #761). -/
 def rustLedgerRelease (l : VramLedger) (bytes : Nat) : VramLedger :=
   {{ l with committedBytes := rustSaturatingSub l.committedBytes bytes }}
+
+/-! ## Exact Rust `(file, owner_type, fn_name)` Bindings for Extracted L1 Coverage (`#876`) -/
+def extractedRustBindings : List (String × String × String) :=
+{binding_lines}
+  ]
 
 /-! ## Exact Rust Symbol Aliases for Extracted L1 Coverage Binding (`measure_lean_coverage.py`) -/
 abbrev effective_memory_budget := rustEffectiveMemoryBudget

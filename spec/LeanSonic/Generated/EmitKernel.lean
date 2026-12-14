@@ -59,6 +59,7 @@ theorem emit_cert_head_max_suspect_rows : certHeadMaxSuspectRows = 16384 := by d
 theorem emit_bytes_per_mib : bytesPerMiB = 1048576 := by decide
 theorem emit_vram_admission_flist_q38_reserve_mib : flistQ38VramReserveMiB = 2560 := by decide
 theorem emit_vram_admission_default_reserve_mib : defaultVramReserveMiB = 512 := by decide
+theorem emit_vram_admission_vmm_granule_bytes : vmmCowGranuleBytes = 2097152 := by decide
 theorem emit_cuda_max_grid_yz : cudaMaxGridYZ = 65535 := by decide
 theorem emit_qwen4_control_token_ids : qwen4ControlTokenIds = [248044, 248045, 248046, 248047, 248048, 248049, 248050, 248051, 248052, 248053, 248054, 248055, 248056, 248057, 248058, 248059, 248060, 248061, 248062, 248063, 248064, 248065, 248066, 248067, 248068, 248069, 248070, 248071, 248072, 248073, 248074, 248075, 248076] := by decide
 theorem emit_inkling2_control_token_ids : inkling2ControlTokenIds = [199999, 200000, 200001, 200002, 200003, 200004, 200006, 200008, 200010] := by decide

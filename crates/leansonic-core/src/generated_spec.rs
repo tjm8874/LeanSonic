@@ -66,3 +66,80 @@ pub const INKLING2_CONTROL_TOKEN_IDS: [u32; 9] =
 /// Exact doubled (`2x`) NVFP4 `E2M1` lookup table verified in Lean 4 over all 16 4-bit codes.
 pub const E2M1_DOUBLED_INT8_LUT: [i8; 16] =
     [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Failure variants from Lean-verified VMM physical handle audit (`Issue #877`).
+/// Exact 1-to-1 codegen of `LeanSonic.Proofs.VramAdmission.VmmAuditError`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmmAuditError {
+    UnalignedGranule {
+        handle: u64,
+        size_bytes: usize,
+    },
+    ConflictingHandleSize {
+        handle: u64,
+        prev_size: usize,
+        new_size: usize,
+    },
+    UniqueSumOverflow,
+    TotalOverflow {
+        committed_bytes: usize,
+        unique_bytes: usize,
+    },
+    BudgetExceeded {
+        total_bytes: usize,
+        budget_bytes: usize,
+    },
+}
+
+/// Lean-generated order-invariant two-pass VMM physical granule audit (`Issue #877`).
+/// Exact 1-to-1 codegen of `LeanSonic.Proofs.VramAdmission.auditVmmPhysicalHandlesSpec`:
+/// - Pass 1: rejects zero/unaligned sizes, rejects duplicate handles with conflicting sizes,
+///   and accumulates `usize::saturating_add` logical bytes.
+/// - Pass 2: checked-sums unique physical bytes and enforces `committed + unique <= budget`.
+pub fn audit_vmm_physical_handles_ssot(
+    committed_bytes: usize,
+    budget_bytes: usize,
+    handles_and_sizes: &[(u64, usize)],
+) -> Result<(usize, usize), VmmAuditError> {
+    let mut seen = std::collections::HashMap::<u64, usize>::new();
+    let mut logical_bytes = 0usize;
+    for &(h, sz) in handles_and_sizes {
+        if sz == 0 || !sz.is_multiple_of(VRAM_ADMISSION_VMM_GRANULE_BYTES) {
+            return Err(VmmAuditError::UnalignedGranule {
+                handle: h,
+                size_bytes: sz,
+            });
+        }
+        logical_bytes = logical_bytes.saturating_add(sz);
+        if let Some(&prev) = seen.get(&h) {
+            if prev != sz {
+                return Err(VmmAuditError::ConflictingHandleSize {
+                    handle: h,
+                    prev_size: prev,
+                    new_size: sz,
+                });
+            }
+        } else {
+            seen.insert(h, sz);
+        }
+    }
+    let mut unique_bytes = 0usize;
+    for &sz in seen.values() {
+        unique_bytes = unique_bytes
+            .checked_add(sz)
+            .ok_or(VmmAuditError::UniqueSumOverflow)?;
+    }
+    let Some(total_bytes) = committed_bytes.checked_add(unique_bytes) else {
+        return Err(VmmAuditError::TotalOverflow {
+            committed_bytes,
+            unique_bytes,
+        });
+    };
+    if total_bytes > budget_bytes {
+        return Err(VmmAuditError::BudgetExceeded {
+            total_bytes,
+            budget_bytes,
+        });
+    }
+    Ok((unique_bytes, logical_bytes))
+}

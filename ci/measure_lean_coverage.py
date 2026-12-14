@@ -142,6 +142,7 @@ class LeanSpecIndex:
     short_theorems: set[str] = field(default_factory=set)
     lean_defs: set[str] = field(default_factory=set)
     extracted_fn_names: set[str] = field(default_factory=set)
+    extracted_bindings: set[tuple[str, str, str]] = field(default_factory=set)
 
 
 @dataclass
@@ -169,6 +170,7 @@ class FuncRecord:
     is_generated: bool
     body_idents: list[str]
     doc: str
+    owner_type: str = ""
     classification: str = "unverified"
     matched_symbols: list[str] = field(default_factory=list)
     matched_theorems: list[str] = field(default_factory=list)
@@ -186,6 +188,7 @@ class DecisionRecord:
     cond_idents: list[str]
     magic_literals: list[str]
     doc: str
+    enclosing_owner_type: str = ""
     classification: str = "unverified"
     matched_symbols: list[str] = field(default_factory=list)
     matched_theorems: list[str] = field(default_factory=list)
@@ -370,6 +373,27 @@ def _is_generated_header(text: str) -> bool:
     return any(m in head for m in GENERATED_HEADER_MARKERS)
 
 
+EXTRACTED_BINDING_TUPLE_RE = re.compile(
+    r'\(\s*"([^"]+)"\s*,\s*"([^"]*)"\s*,\s*"([^"]+)"\s*\)'
+)
+
+
+def _parse_extracted_bindings_from_lean(text: str) -> list[tuple[str, str, str]]:
+    """Extract qualified `(file_posix, owner_type, fn_name)` L1 triples from `extractedRustBindings` (#876)."""
+    m = re.search(r"\bdef\s+extractedRustBindings\b.*?:=\s*\[(.*?)\]", text, re.DOTALL)
+    if not m:
+        return []
+    body = m.group(1)
+    out: list[tuple[str, str, str]] = []
+    for tm in EXTRACTED_BINDING_TUPLE_RE.finditer(body):
+        rel_file = tm.group(1).strip().replace("\\", "/")
+        owner_type = tm.group(2).strip()
+        fn_name = tm.group(3).strip()
+        if rel_file and fn_name:
+            out.append((rel_file, owner_type, fn_name))
+    return out
+
+
 def index_lean_spec(repo_root: Path, spec_dir: Path | None) -> LeanSpecIndex:
     """Index all real theorems/lemmas and generated-model defs under `spec_dir`."""
     idx = LeanSpecIndex(spec_dir=spec_dir)
@@ -386,6 +410,10 @@ def index_lean_spec(repo_root: Path, spec_dir: Path | None) -> LeanSpecIndex:
         is_gen_model = any(part in ("Gen", "Generated") for part in fp.parts) and fp.name != "EmitKernel.lean"
 
         text = fp.read_text(encoding="utf-8", errors="replace")
+        file_bindings = _parse_extracted_bindings_from_lean(text) if is_gen_model else []
+        for b in file_bindings:
+            idx.extracted_bindings.add(b)
+
         for _, line in strip_lean_comments(text):
             tm = LEAN_THEOREM_RE.match(line)
             if tm:
@@ -399,8 +427,9 @@ def index_lean_spec(repo_root: Path, spec_dir: Path | None) -> LeanSpecIndex:
             if dm:
                 dname = dm.group(1)
                 idx.lean_defs.add(dname)
-                if is_gen_model:
-                    # Handle both direct names (`solve_vram_plan`, `canTransition`) and `go2lean` prefixes
+                # When a generated model declares explicit `(file, type, fn)` bindings (#876),
+                # never fall back to unqualified bare-name matching for its defs.
+                if is_gen_model and not file_bindings:
                     bare = dname.split(".")[-1]
                     if len(bare) >= 4:
                         idx.extracted_fn_names.add(bare)
@@ -703,6 +732,34 @@ def _mask_rust_test_blocks(raw: str, masked: str) -> str:
     return "".join(out)
 
 
+RUST_IMPL_RE = re.compile(
+    r"(?:^|[;\n{}])[ \t]*(?:unsafe[ \t]+)?impl(?:[ \t]*<[^>\n]*>)?[ \t]+(?:[A-Za-z0-9_:<>]+[ \t]+for[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:<[^>\n{;]*>)?(?:[ \t]*where\b[^{;]*)?\{"
+)
+
+
+def _find_rust_impl_spans(masked: str) -> list[tuple[int, int, str]]:
+    """Find `(open_brace, close_brace, type_name)` spans for Rust `impl` blocks (#876)."""
+    spans: list[tuple[int, int, str]] = []
+    for m in RUST_IMPL_RE.finditer(masked):
+        type_name = m.group(1)
+        open_brace = m.end() - 1
+        close_brace = _find_matching_brace(masked, open_brace)
+        if close_brace > open_brace:
+            spans.append((open_brace, close_brace, type_name))
+    return spans
+
+
+def _enclosing_rust_impl_type(pos: int, impl_spans: list[tuple[int, int, str]]) -> str:
+    """Return the innermost enclosing `impl <Type>` name for byte offset `pos`, or `""`."""
+    best_type = ""
+    best_len = 1 << 60
+    for start, end, tname in impl_spans:
+        if start < pos < end and (end - start) < best_len:
+            best_len = end - start
+            best_type = tname
+    return best_type
+
+
 def parse_rust_file(
     rel_path: str, text: str, is_generated: bool
 ) -> tuple[list[ConstRecord], list[FuncRecord], list[DecisionRecord]]:
@@ -710,6 +767,7 @@ def parse_rust_file(
     masked = _mask_c_like(text, nested_block_comments=True, rust_mode=True)
     masked = _mask_rust_test_blocks(text, masked)
     offs = _line_offsets(masked)
+    impl_spans = _find_rust_impl_spans(masked)
 
     consts: list[ConstRecord] = []
     funcs: list[FuncRecord] = []
@@ -733,9 +791,10 @@ def parse_rust_file(
             )
         )
 
-    fn_spans: list[tuple[int, int, str]] = []
+    fn_spans: list[tuple[int, int, str, str]] = []
     for m in RUST_FN_RE.finditer(masked):
         name = m.group(1)
+        owner_type = _enclosing_rust_impl_type(m.start(1), impl_spans)
         open_paren = m.end() - 1
         close_paren = _find_matching_paren(masked, open_paren)
         # Scan forward past return type / where clause to `{` or `;`
@@ -769,12 +828,13 @@ def parse_rust_file(
                 is_generated=is_generated,
                 body_idents=_extract_idents(body),
                 doc=_nearby_doc(raw_lines, start_line),
+                owner_type=owner_type,
             )
         )
-        fn_spans.append((brace_idx, end_brace, name))
+        fn_spans.append((brace_idx, end_brace, name, owner_type))
 
     # Extract decisions inside function bodies
-    for body_start, body_end, fn_name in fn_spans:
+    for body_start, body_end, fn_name, owner_type in fn_spans:
         sub_masked = masked[body_start:body_end]
         for dm in RUST_DECISION_RE.finditer(sub_masked):
             kw = re.sub(r"\s+", "_", dm.group(1))
@@ -815,6 +875,7 @@ def parse_rust_file(
                     cond_idents=_extract_idents(cond_masked),
                     magic_literals=_extract_magic_literals(cond_raw),
                     doc=_nearby_doc(raw_lines, line, lookback=4),
+                    enclosing_owner_type=owner_type,
                 )
             )
 
@@ -1377,19 +1438,36 @@ def parse_sql_file(
 # ---------------------------------------------------------------------------
 
 
+def _is_l1_extracted_func(
+    f: FuncRecord,
+    extracted_bindings: set[tuple[str, str, str]],
+    extracted_bare: set[str],
+) -> bool:
+    """Single source of truth for L1 classification across both symbol-table build and fn audit (#876)."""
+    if f.is_generated:
+        return True
+    if (f.file, f.owner_type, f.name) in extracted_bindings:
+        return True
+    bare_fn = f.name.split(".")[-1]
+    return f.name in extracted_bare or bare_fn in extracted_bare or bare_fn.lower() in extracted_bare
+
+
 def _build_ssot_symbol_table(
     consts: list[ConstRecord],
     funcs: list[FuncRecord],
     pkg_by_file: dict[str, str],
-    extracted_set: set[str],
+    extracted_bindings: set[tuple[str, str, str]],
+    extracted_bare: set[str],
 ) -> tuple[set[str], set[str]]:
     """Collect qualified and safe-bare SSOT symbols exported by Lean-generated or L1-extracted files."""
     ssot_qualified: set[str] = set()
     ssot_bare: set[str] = set()
 
-    def _register(name: str, file_path: str, lang: str) -> None:
+    def _register(name: str, file_path: str, lang: str, owner_type: str = "") -> None:
         bare = name.split(".")[-1].split("::")[-1]
-        if len(bare) >= 4 and bare.lower() not in GENERIC_BARE_SYMBOL_STOPLIST:
+        # Avoid leaking generic Rust method names (`VramState::used_bytes`, `VramBudgetLedger::release`)
+        # into global bare-name matching across unrelated files/types (#876).
+        if not owner_type and len(bare) >= 4 and bare.lower() not in GENERIC_BARE_SYMBOL_STOPLIST:
             ssot_bare.add(bare)
         if lang == "go":
             pkg = pkg_by_file.get(file_path, "")
@@ -1398,6 +1476,8 @@ def _build_ssot_symbol_table(
         elif lang == "rust":
             stem = Path(file_path).stem
             ssot_qualified.add(f"{stem}::{bare}")
+            if owner_type:
+                ssot_qualified.add(f"{owner_type}::{bare}")
         elif lang == "cuda":
             ssot_qualified.add(f"verified::{bare}")
 
@@ -1405,10 +1485,8 @@ def _build_ssot_symbol_table(
         if c.is_generated and c.lang != "sql":
             _register(c.name, c.file, c.lang)
     for f in funcs:
-        bare_fn = f.name.split(".")[-1]
-        is_l1 = f.is_generated or f.name in extracted_set or bare_fn in extracted_set or bare_fn.lower() in extracted_set
-        if is_l1 and f.lang != "sql":
-            _register(f.name, f.file, f.lang)
+        if _is_l1_extracted_func(f, extracted_bindings, extracted_bare) and f.lang != "sql":
+            _register(f.name, f.file, f.lang, owner_type=f.owner_type)
 
     return ssot_qualified, ssot_bare
 
@@ -1548,10 +1626,17 @@ def measure_repository(
     crit_globs = list(critical_globs or [])
 
     lean_index = index_lean_spec(repo_root, spec_dir)
+    extracted_bindings = set(lean_index.extracted_bindings)
     extracted_set = set(lean_index.extracted_fn_names)
     for ef in extracted_functions or []:
-        extracted_set.add(ef)
-        extracted_set.add(ef.lower())
+        parts = ef.split("::")
+        if len(parts) == 3:
+            extracted_bindings.add((parts[0].strip().replace("\\", "/"), parts[1].strip(), parts[2].strip()))
+        elif len(parts) == 2 and "/" in parts[0]:
+            extracted_bindings.add((parts[0].strip().replace("\\", "/"), "", parts[1].strip()))
+        else:
+            extracted_set.add(ef)
+            extracted_set.add(ef.lower())
 
     go_entries: list[tuple[str, Path, bool]] = []
     all_consts: list[ConstRecord] = []
@@ -1615,7 +1700,9 @@ def measure_repository(
     all_funcs.extend(go_fs)
     all_decisions.extend(go_ds)
 
-    ssot_qualified, ssot_bare = _build_ssot_symbol_table(all_consts, all_funcs, pkg_by_file, extracted_set)
+    ssot_qualified, ssot_bare = _build_ssot_symbol_table(
+        all_consts, all_funcs, pkg_by_file, extracted_bindings, extracted_set
+    )
 
     # Classify constants
     for c in all_consts:
@@ -1632,13 +1719,12 @@ def measure_repository(
             c.classification = "theorem_anchored"
             c.matched_theorems = thm_hits
 
-    # Classify functions and build lookup for enclosing functions
-    fn_class_by_key: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    # Classify functions and build lookup for enclosing functions (keyed by file, owner_type, name; #876)
+    fn_class_by_key: dict[tuple[str, str, str], tuple[str, list[str]]] = {}
     for f in all_funcs:
-        bare_fn = f.name.split(".")[-1]
-        if f.is_generated or f.name in extracted_set or bare_fn in extracted_set or bare_fn.lower() in extracted_set:
+        if _is_l1_extracted_func(f, extracted_bindings, extracted_set):
             f.classification = "l1_generated_or_extracted"
-            fn_class_by_key[(f.file, f.name)] = (f.classification, [])
+            fn_class_by_key[(f.file, f.owner_type, f.name)] = (f.classification, [])
             continue
         sym_hits = _match_ssot_symbols(f.body_idents, ssot_qualified, ssot_bare)
         thm_hits = find_verified_theorems_in_doc(f.doc, lean_index)
@@ -1649,11 +1735,13 @@ def measure_repository(
         elif thm_hits:
             f.classification = "l3_theorem_anchored"
             f.matched_theorems = thm_hits
-        fn_class_by_key[(f.file, f.name)] = (f.classification, thm_hits)
+        fn_class_by_key[(f.file, f.owner_type, f.name)] = (f.classification, thm_hits)
 
     # Classify decisions & loops
     for d in all_decisions:
-        enclosing_cls, enclosing_thms = fn_class_by_key.get((d.file, d.enclosing_fn), ("unverified", []))
+        enclosing_cls, enclosing_thms = fn_class_by_key.get(
+            (d.file, d.enclosing_owner_type, d.enclosing_fn), ("unverified", [])
+        )
         if d.is_generated or enclosing_cls == "l1_generated_or_extracted":
             d.classification = "lean_guarded"
             continue
