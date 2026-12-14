@@ -313,8 +313,16 @@ impl Inkling2GpuEngine {
             && max_ctx > AUTO_INT8_KV_MIN_CTX;
         let basin_cfg = crate::basin_kv::BasinKvConfig::from_env_ink2();
         let use_basin_kv = basin_cfg.enabled && max_ctx > basin_cfg.working_set;
+        let bkv_merge_cfg = if use_basin_kv {
+            None
+        } else {
+            bounded_kv::resolve_ink2_bounded_kv(max_ctx)?
+        };
+        let use_bounded_kv = bkv_merge_cfg.is_some();
         let global_kv_cap = if use_basin_kv {
             basin_cfg.working_set + 2048
+        } else if let Some((_, cap)) = bkv_merge_cfg {
+            cap
         } else {
             max_ctx
         };
@@ -353,7 +361,7 @@ impl Inkling2GpuEngine {
         } else {
             560 * 1024 * 1024
         };
-        let admission_kv_mode = if use_basin_kv {
+        let admission_kv_mode = if use_basin_kv || use_bounded_kv {
             crate::vram_admission::KvMode::BasinKv
         } else if kv_int8 {
             crate::vram_admission::KvMode::DenseInt8
@@ -417,6 +425,8 @@ impl Inkling2GpuEngine {
             let kv_cap = if is_global {
                 if use_basin_kv {
                     basin_cfg.working_set + 2048
+                } else if let Some((_, cap)) = bkv_merge_cfg {
+                    cap
                 } else {
                     max_ctx
                 }
@@ -1222,6 +1232,17 @@ impl Inkling2GpuEngine {
         } else {
             None
         };
+        let bkv_fns = bounded_kv::Ink2BoundedKvFns::try_load(&ctx, fns._module);
+        let bounded_kv = if let Some((frame, phys_cap)) = bkv_merge_cfg {
+            let rt = bounded_kv::Ink2BoundedKvRuntime::alloc(&ctx, frame, phys_cap, &slots)?;
+            eprintln!(
+                "[Inkling2BoundedKV] Opt-in Cosine KV Merge active (#871): frame={}+{}+{}+{}={} (phys_cap={}, logical max_ctx={})",
+                frame.sinks, frame.summary_slots, frame.recent_window, frame.headroom, frame.capacity(), phys_cap, max_ctx
+            );
+            Some(std::cell::RefCell::new(rt))
+        } else {
+            None
+        };
         let mut eng = Self {
             d_token_in: DeviceBuf::alloc_zeroed(&ctx, 4)?,
             d_prefill_tokens: DeviceBuf::alloc_zeroed(&ctx, max_ctx * 4)?,
@@ -1229,6 +1250,8 @@ impl Inkling2GpuEngine {
             d_pos: DeviceBuf::alloc_zeroed(&ctx, 4)?,
             d_global_pos: DeviceBuf::alloc_zeroed(&ctx, 4)?,
             basin_kv,
+            bkv_fns,
+            bounded_kv,
             d_cur: DeviceBuf::alloc_zeroed(&ctx, D * 4)?,
             d_prelude_x: DeviceBuf::alloc_zeroed(&ctx, D * 4)?,
             d_blocks: DeviceBuf::alloc_zeroed(&ctx, 6 * D * 4)?,

@@ -53,6 +53,7 @@ inductive FeatureId where
   | loopedAdapter
   | memTSidecar
   | basinKvSparse
+  | boundedKvMergeRecall
   | grammarConstrained
   | toolChoiceRequired
   | thinkingOffMask
@@ -84,6 +85,7 @@ def effectClassOf : FeatureId → FeatureEffectClass
   | .loopedAdapter            => .zeroUlpWhenDisabled
   | .memTSidecar              => .zeroUlpWhenDisabled
   | .basinKvSparse            => .zeroUlpWhenDisabled
+  | .boundedKvMergeRecall     => .zeroUlpWhenDisabled
   | .grammarConstrained       => .zeroUlpWhenDisabled
   | .toolChoiceRequired       => .zeroUlpWhenDisabled
   | .thinkingOffMask          => .zeroUlpWhenDisabled
@@ -163,6 +165,9 @@ def featureCatalog : List FeatureContract :=
   , { id := .basinKvSparse, name := "BasinKvSparse", effectClass := .zeroUlpWhenDisabled
     , configKeys := ["memory.sparse_kv", "memory.sparse_kv_window", "memory.sparse_kv_host_format"]
     , description := "O(1) bounded-VRAM BasinKV sparse KV offload (off=0-ULP; on approximates long-ctx KV)" }
+  , { id := .boundedKvMergeRecall, name := "BoundedKvMergeRecall", effectClass := .zeroUlpWhenDisabled
+    , configKeys := ["memory.bounded_kv", "memory.recall_store"]
+    , description := "Opt-in S+M+W+H Cosine KV Merging with log(w_j) bias & Cold-SSD episodic recall (off=0-ULP)" }
   , { id := .grammarConstrained, name := "GrammarConstrained", effectClass := .zeroUlpWhenDisabled
     , configKeys := []
     , description := "JSON Schema / CFG constrained decoding mask (off=0-ULP)" }

@@ -41,6 +41,8 @@ const INK2_PART_04_SRC: &str =
     include_str!("../../../../kernels/include/ink2/04_prefill_tc_and_conv.cuh");
 const INK2_PART_05_SRC: &str =
     include_str!("../../../../kernels/include/ink2/05_argmax_cert_and_grammar.cuh");
+const INK2_PART_06_SRC: &str =
+    include_str!("../../../../kernels/include/ink2/06_bounded_kv_merge.cuh");
 
 /// Inlines `include/ink2/01..05.cuh` + `include/certified_head_sm120.cuh` for `Inkling-2` NVRTC (`#499`).
 pub fn inline_inkling2_cuda(source: &str) -> String {
@@ -64,6 +66,10 @@ pub fn inline_inkling2_cuda(source: &str) -> String {
         .replace(
             "#include \"include/ink2/05_argmax_cert_and_grammar.cuh\"",
             INK2_PART_05_SRC,
+        )
+        .replace(
+            "#include \"include/ink2/06_bounded_kv_merge.cuh\"",
+            INK2_PART_06_SRC,
         );
     crate::certified_head::inline_cuda(&ink2)
 }
@@ -1542,6 +1548,8 @@ pub struct Inkling2GpuEngine {
     d_pos: DeviceBuf,
     d_global_pos: DeviceBuf,
     basin_kv: Option<std::cell::RefCell<BasinKvRuntime>>,
+    bkv_fns: Option<bounded_kv::Ink2BoundedKvFns>,
+    bounded_kv: Option<std::cell::RefCell<bounded_kv::Ink2BoundedKvRuntime>>,
     d_cur: DeviceBuf,
     d_prelude_x: DeviceBuf,
     d_blocks: DeviceBuf,
@@ -2182,6 +2190,7 @@ fn mxfp8_mxscale_fits_u4_codebook(data: &[u8]) -> bool {
 
 mod batch_step;
 mod batch_visit;
+mod bounded_kv;
 mod decode;
 mod load;
 mod multiseq;

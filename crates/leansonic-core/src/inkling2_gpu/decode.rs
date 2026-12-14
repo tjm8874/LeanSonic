@@ -573,6 +573,93 @@ impl Inkling2GpuEngine {
         }
 
         // 7. GQA Relative-Bias + Sink Attention + In-Register `Q8_64` Epilogue!
+        let mut dec_attn_done = false;
+        if !memt_read_active && l.global {
+            if let (Some(ref bkv_cell), Some(ref bfns)) = (&self.bounded_kv, &self.bkv_fns) {
+                let g_idx = bkv_cell.borrow().slot_to_global[slot_idx].expect("Global slot index");
+                let mut sb_ptr = bkv_cell.borrow().slot_bias[g_idx].ptr;
+                let mut pqrgs = self.d_qrgs.ptr;
+                let mut qstride = SWA_ALL_ROWS as i32;
+                let mut prp = l.rel_proj.ptr;
+                let mut pkc = st.k_at(self.cur_seq);
+                let mut pvc = st.v_at(self.cur_seq);
+                let (mut pks, mut pvs) = st.kv_scale_ptrs_at(self.cur_seq);
+                let mut ppos = self.pos_ptr_for_slot(true);
+                let split_bias_fn = if use_attn_q8_16 {
+                    bfns.gqa_attn_split_fused_q8_16_2t_dec_bias
+                } else if pks != 0 {
+                    bfns.gqa_attn_split_fused_q8_dec_i8_bias
+                } else {
+                    bfns.gqa_attn_split_fused_q8_dec_bias
+                };
+                if let (true, Some(f_split)) = (self.attn_split_g_decode_global > 0, split_bias_fn)
+                {
+                    let mut cap = st.kv_cap as i32;
+                    let mut ig = 1i32;
+                    let mut pml = self.d_dec_part_ml.ptr;
+                    let mut po = self.d_dec_part_o.ptr;
+                    let mut pdone = self.d_sync_counters.ptr;
+                    let mut pq8 = self.d_act_q8_64.ptr;
+                    let mut psc = self.d_act_sc_64.ptr;
+                    let mut args: [*mut c_void; 16] = [
+                        (&mut pqrgs as *mut _) as *mut c_void,
+                        (&mut qstride as *mut _) as *mut c_void,
+                        (&mut prp as *mut _) as *mut c_void,
+                        (&mut pkc as *mut _) as *mut c_void,
+                        (&mut pvc as *mut _) as *mut c_void,
+                        (&mut pks as *mut _) as *mut c_void,
+                        (&mut pvs as *mut _) as *mut c_void,
+                        (&mut ppos as *mut _) as *mut c_void,
+                        (&mut cap as *mut _) as *mut c_void,
+                        (&mut ig as *mut _) as *mut c_void,
+                        (&mut pml as *mut _) as *mut c_void,
+                        (&mut po as *mut _) as *mut c_void,
+                        (&mut pdone as *mut _) as *mut c_void,
+                        (&mut pq8 as *mut _) as *mut c_void,
+                        (&mut psc as *mut _) as *mut c_void,
+                        (&mut sb_ptr as *mut _) as *mut c_void,
+                    ];
+                    let g_u32 = self.attn_split_g_decode_global.max(1) as u32;
+                    self.launch_pdl(stream, f_split, (8, g_u32), 256, &mut args)?;
+                } else {
+                    let mut bi = 1i32;
+                    let mut pout = self.d_attn_out.ptr;
+                    let mut args: [*mut c_void; 11] = [
+                        (&mut pqrgs as *mut _) as *mut c_void,
+                        (&mut qstride as *mut _) as *mut c_void,
+                        (&mut prp as *mut _) as *mut c_void,
+                        (&mut pkc as *mut _) as *mut c_void,
+                        (&mut pvc as *mut _) as *mut c_void,
+                        (&mut pks as *mut _) as *mut c_void,
+                        (&mut pvs as *mut _) as *mut c_void,
+                        (&mut sb_ptr as *mut _) as *mut c_void,
+                        (&mut ppos as *mut _) as *mut c_void,
+                        (&mut bi as *mut _) as *mut c_void,
+                        (&mut pout as *mut _) as *mut c_void,
+                    ];
+                    self.launch_pdl(
+                        stream,
+                        bfns.gqa_rel_sink_attn_bias_b,
+                        (24, 1),
+                        256,
+                        &mut args,
+                    )?;
+                    if use_attn_q8_16 {
+                        self.enqueue_quant_q8_16_2t_b(
+                            stream,
+                            self.d_attn_out.ptr,
+                            self.d_act_q8_64.ptr,
+                            self.d_act_sc_64.ptr,
+                            3072,
+                            1,
+                        )?;
+                    } else {
+                        self.enqueue_quant_q8_64(stream, self.d_attn_out.ptr, 3072)?;
+                    }
+                }
+                dec_attn_done = true;
+            }
+        }
         let g_dec = if force_short_attn {
             0
         } else if l.global {
@@ -580,7 +667,9 @@ impl Inkling2GpuEngine {
         } else {
             self.attn_split_g_decode
         };
-        if g_dec == 0 {
+        if dec_attn_done {
+            // Opt-in `--bounded-kv merge` slot_bias Global attention completed above.
+        } else if g_dec == 0 {
             let q8_opt = if memt_read_active {
                 None
             } else if use_attn_q8_16 {
@@ -1583,7 +1672,7 @@ impl Inkling2GpuEngine {
             let mut pp = self.d_pos.ptr;
             let mut args: [*mut c_void; 1] = [(&mut pp as *mut _) as *mut c_void];
             self.launch_pdl(stream, self.fns.inc_pos, (1, 1), 32, &mut args)?;
-            if self.basin_kv.is_some() {
+            if self.basin_kv.is_some() || self.bounded_kv.is_some() {
                 let mut pg = self.d_global_pos.ptr;
                 let mut g_args: [*mut c_void; 1] = [(&mut pg as *mut _) as *mut c_void];
                 self.launch_pdl(stream, self.fns.inc_pos, (1, 1), 32, &mut g_args)?;
@@ -1711,7 +1800,7 @@ impl Inkling2GpuEngine {
                 self.launch_pdl(stream, self.fns.argmax_and_inc_pos, (1, 1), 256, &mut args)?;
             }
         }
-        if self.basin_kv.is_some() {
+        if self.basin_kv.is_some() || self.bounded_kv.is_some() {
             let mut pg = self.d_global_pos.ptr;
             let mut g_args: [*mut c_void; 1] = [(&mut pg as *mut _) as *mut c_void];
             self.launch_pdl(stream, self.fns.inc_pos, (1, 1), 32, &mut g_args)?;
@@ -1777,7 +1866,12 @@ impl Inkling2GpuEngine {
                 "HtoD(token_in)",
             )?;
         }
-        let use_short = self.has_short_decode_regime() && self.host_pos < SHORT_UNSPLIT_CTX;
+        if self.bounded_kv.is_some() {
+            self.compact_bounded_kv_global_if_full(self.ctx.compute_stream)?;
+        }
+        let use_short = self.bounded_kv.is_none()
+            && self.has_short_decode_regime()
+            && self.host_pos < SHORT_UNSPLIT_CTX;
         if use_short {
             if let Some(ref sgraph) = self.decode_graph_short {
                 sgraph.replay()?;
@@ -1815,6 +1909,10 @@ impl Inkling2GpuEngine {
         if let Some(ref bkv) = self.basin_kv {
             bkv.borrow_mut().global_eff_pos[self.cur_seq] += 1;
         }
+        if let Some(ref bkv) = self.bounded_kv {
+            bkv.borrow_mut().eff_pos += 1;
+        }
+        self.compact_bounded_kv_global_if_full(self.ctx.compute_stream)?;
         Ok(out_tok as u32)
     }
 
@@ -2042,10 +2140,15 @@ impl Inkling2GpuEngine {
         let eff_cap = self.prefill.capacity.min(self.max_prefill_chunk);
         while offset < tokens.len() {
             let rem = tokens.len() - offset;
-            let chunk_len = if rem > 1 && rem <= eff_cap && rem % EXPERT_PAGE == 1 {
+            let bkv_avail = self.bounded_kv.as_ref().map(|cell| {
+                let b = cell.borrow();
+                b.frame.capacity().saturating_sub(b.eff_pos).max(1)
+            });
+            let eff_limit = bkv_avail.map_or(eff_cap, |a| eff_cap.min(a));
+            let chunk_len = if rem > 1 && rem <= eff_limit && rem % EXPERT_PAGE == 1 {
                 rem - 1
             } else {
-                rem.min(eff_cap)
+                rem.min(eff_limit)
             };
             let is_last = offset + chunk_len == tokens.len();
 
@@ -2076,6 +2179,7 @@ impl Inkling2GpuEngine {
                 head_mode,
                 false,
             )?;
+            self.compact_bounded_kv_global_if_full(self.ctx.compute_stream)?;
             let rem_after = tokens.len() - (offset + chunk_len);
             let df2_keep = crate::inkling2_dflash2::DF2_WINDOW
                 .saturating_sub(rem_after)

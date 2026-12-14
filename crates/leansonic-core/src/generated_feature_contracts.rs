@@ -136,6 +136,12 @@ pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
         description: "O(1) bounded-VRAM BasinKV sparse KV offload (off=0-ULP; on approximates long-ctx KV)",
     },
     FeatureContractMeta {
+        name: "BoundedKvMergeRecall",
+        effect_class: FeatureEffectClass::ZeroUlpWhenDisabled,
+        config_keys: &["memory.bounded_kv", "memory.recall_store"],
+        description: "Opt-in S+M+W+H Cosine KV Merging with log(w_j) bias & Cold-SSD episodic recall (off=0-ULP)",
+    },
+    FeatureContractMeta {
         name: "GrammarConstrained",
         effect_class: FeatureEffectClass::ZeroUlpWhenDisabled,
         config_keys: &[],

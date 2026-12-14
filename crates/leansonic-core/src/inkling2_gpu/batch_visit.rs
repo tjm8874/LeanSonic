@@ -739,7 +739,60 @@ impl Inkling2GpuEngine {
             self.basin_kv_prefill_append_slot(stream, slot_idx, st, b_len)?;
         }
         let mut attn_done = false;
-        if !memt_read_active && !record_seq && self.tc_attn && self.tc_rows(b_len) {
+        if !memt_read_active && !record_seq && self.ms_rows.get() == 0 && l.global {
+            if let (Some(ref bkv_cell), Some(ref bfns)) = (&self.bounded_kv, &self.bkv_fns) {
+                let g_idx = bkv_cell.borrow().slot_to_global[slot_idx].expect("Global slot index");
+                let mut sb_ptr = bkv_cell.borrow().slot_bias[g_idx].ptr;
+                let mut pqrgs = self.prefill.layer_workspace.qrgs;
+                let mut qstride = SWA_ALL_ROWS as i32;
+                let mut prp = l.rel_proj.ptr;
+                let mut pkc = st.k_at(self.cur_seq);
+                let mut pvc = st.v_at(self.cur_seq);
+                let (mut pks, mut pvs) = st.kv_scale_ptrs_at(self.cur_seq);
+                let mut ppos = self.pos_ptr_for_slot(true);
+                let mut bi = b_i32;
+                let mut pout = self.prefill.layer_workspace.attn_out;
+                let mut args: [*mut c_void; 11] = [
+                    (&mut pqrgs as *mut _) as *mut c_void,
+                    (&mut qstride as *mut _) as *mut c_void,
+                    (&mut prp as *mut _) as *mut c_void,
+                    (&mut pkc as *mut _) as *mut c_void,
+                    (&mut pvc as *mut _) as *mut c_void,
+                    (&mut pks as *mut _) as *mut c_void,
+                    (&mut pvs as *mut _) as *mut c_void,
+                    (&mut sb_ptr as *mut _) as *mut c_void,
+                    (&mut ppos as *mut _) as *mut c_void,
+                    (&mut bi as *mut _) as *mut c_void,
+                    (&mut pout as *mut _) as *mut c_void,
+                ];
+                self.launch(
+                    stream,
+                    bfns.gqa_rel_sink_attn_bias_b,
+                    (24, b_u32),
+                    256,
+                    &mut args,
+                )?;
+                if use_attn_q8_16 {
+                    self.enqueue_quant_q8_16_2t_b(
+                        stream,
+                        self.prefill.layer_workspace.attn_out,
+                        self.prefill.d_b_act_codes.ptr,
+                        self.prefill.d_b_act_scales.ptr,
+                        3072,
+                        b_len,
+                    )?;
+                } else {
+                    self.enqueue_quant_q8_64_b(
+                        stream,
+                        self.prefill.layer_workspace.attn_out,
+                        3072,
+                        b_len,
+                    )?;
+                }
+                attn_done = true;
+            }
+        }
+        if !attn_done && !memt_read_active && !record_seq && self.tc_attn && self.tc_rows(b_len) {
             let total_kv = if l.global {
                 if let Some(ref bkv) = self.basin_kv {
                     bkv.borrow().global_eff_pos[self.cur_seq] + b_len

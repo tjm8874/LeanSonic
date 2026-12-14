@@ -1816,7 +1816,7 @@ extern "C" __global__ void ink2_sc_save_depth_mix_inv(
 // Eliminates `48` `ink2_gqa_attn_combine_q8_dyn` launches/step across BOTH Solo Decode (`B=1`) and
 // Speculative Verify (`B<=8`, `0..128K`), keeps `G`-way KV parallelism (`<= 8` KV steps/warp at short ctx),
 // and fires `pdl_trigger()` at entry so `wo` (`288` CTAs) overlaps 100% with attention (`0-ULP` exact)!
-template <bool kInt8, bool kQ8_16_2t = false>
+template <bool kInt8, bool kQ8_16_2t = false, bool kUseSlotBias = false>
 __device__ __forceinline__ void gqa_attn_split_fused_q8_dec_impl(
     const float* __restrict__ qrgs_base,        // [B, qrgs_stride]
     int32_t qrgs_stride,
@@ -1832,7 +1832,8 @@ __device__ __forceinline__ void gqa_attn_split_fused_q8_dec_impl(
     float* part_o,                              // [B, 24, G, 128]
     uint32_t* done_cnt,                         // [B * 8] zeroed retirement counters
     uint32_t* __restrict__ out_q8_u32,          // [B, 768]
-    float* __restrict__ out_sc64) {             // [B, 48]
+    float* __restrict__ out_sc64,               // [B, 48]
+    const float* __restrict__ slot_bias = nullptr) {
     constexpr int kChunk = 64;
     __shared__ float smem_q[3][kHd];
     __shared__ float smem_r[3][kRel];
@@ -1923,6 +1924,11 @@ __device__ __forceinline__ void gqa_attn_split_fused_q8_dec_impl(
                     acc += smem_r[hh][i] * bf16_to_f32(static_cast<uint16_t>(hi ? (p >> 16) : (p & 0xFFFFu)));
                 }
             }
+            if constexpr (kUseSlotBias) {
+                if (j < n) {
+                    acc += __ldg(&slot_bias[static_cast<size_t>(j) * 8u + kvh]);
+                }
+            }
             sm_u.rel[hh][jj] = acc;
         }
         __syncthreads();
@@ -1966,7 +1972,7 @@ __device__ __forceinline__ void gqa_attn_split_fused_q8_dec_impl(
                 #pragma unroll
                 for (int hh = 0; hh < 3; ++hh) {
                     float dot = __fmul_rn(dots[hh], scale);
-                    if (pos - j < kExtent) dot = __fadd_rn(dot, sm_u.rel[hh][jj]);
+                    if (kUseSlotBias || pos - j < kExtent) dot = __fadd_rn(dot, sm_u.rel[hh][jj]);
                     const float m_new = (dot > m_w[hh]) ? dot : m_w[hh];
                     const float alpha = ptx_exp(m_w[hh] - m_new);
                     const float p = ptx_exp(dot - m_new);
@@ -2002,7 +2008,7 @@ __device__ __forceinline__ void gqa_attn_split_fused_q8_dec_impl(
                 #pragma unroll
                 for (int hh = 0; hh < 3; ++hh) {
                     float dot = __fmul_rn(dots[hh], scale);
-                    if (pos - j_u < kExtent) dot = __fadd_rn(dot, sm_u.rel[hh][jj_u]);
+                    if (kUseSlotBias || pos - j_u < kExtent) dot = __fadd_rn(dot, sm_u.rel[hh][jj_u]);
                     const float m_new = (dot > m_w[hh]) ? dot : m_w[hh];
                     const float alpha = ptx_exp(m_w[hh] - m_new);
                     const float p = ptx_exp(dot - m_new);

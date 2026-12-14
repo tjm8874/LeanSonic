@@ -43,6 +43,8 @@ leansonic dump-config --config leansonic.json
 | `LEANSONIC_MEMT_STATE` | `--memt-state` | `memory.memt_state` | Optional path to portable 12.58 MB MemT memory_state.safetensors file |
 | `LEANSONIC_SPARSE_KV_W` | `--sparse-kv-w` | `memory.sparse_kv_window` | GPU working-set window size W (tokens) when sparse_kv is enabled |
 | `LEANSONIC_SPARSE_KV_HOST_FORMAT` | `--sparse-kv-format` | `memory.sparse_kv_host_format` | Host-RAM KV compression format for BasinKV offload |
+| `LEANSONIC_BOUNDED_KV` | `--bounded-kv` | `memory.bounded_kv` | オプトイン固定長フレーム（`S+M+W+H`）多重度重み付き Cosine KV Merging（`log(w_j)` ロジットバイアス、`off` で `0-ULP` 非干渉） |
+| `LEANSONIC_RECALL_STORE` | `--recall-store` | `memory.recall_store` | Cold-SSD 追記専用セッション分離 BM25/RRF エピソード記憶検索ディレクトリ（`0 B` ペイロード LRU） |
 | `LEANSONIC_GPU_SCALES` | `--gpu-scales` | `memory.gpu_scales` | Expert scale plane layout on GPU (packed saves ~398 MB VRAM on Inkling-2) |
 | `LEANSONIC_PREFILL_CHUNK` | `--prefill-chunk` | `memory.prefill_chunk` | Chunked prefill slice size in tokens (64-aligned) |
 | `LEANSONIC_Q38_ENGRAM` | `--engram` | `memory.engram_policy` | Qwen3.8 Engram / PLE table placement policy across VRAM and Host RAM |

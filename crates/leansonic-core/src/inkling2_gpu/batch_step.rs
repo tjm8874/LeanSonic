@@ -622,21 +622,26 @@ impl Inkling2GpuEngine {
             (&mut delta as *mut _) as *mut c_void,
         ];
         self.launch(stream, self.fns.inc_pos_by, (1, 1), 32, &mut pos_args)?;
-        if let Some(ref bkv) = self.basin_kv {
+        if self.basin_kv.is_some() || self.bounded_kv.is_some() {
             let mut pg = self.d_global_pos.ptr;
             let mut g_args: [*mut c_void; 2] = [
                 (&mut pg as *mut _) as *mut c_void,
                 (&mut delta as *mut _) as *mut c_void,
             ];
             self.launch(stream, self.fns.inc_pos_by, (1, 1), 32, &mut g_args)?;
-            bkv.borrow_mut().global_eff_pos[self.cur_seq] += b_len;
+            if let Some(ref bkv) = self.basin_kv {
+                bkv.borrow_mut().global_eff_pos[self.cur_seq] += b_len;
+            }
+            if let Some(ref bkv) = self.bounded_kv {
+                bkv.borrow_mut().eff_pos += b_len;
+            }
         }
         Ok(())
     }
 
     #[inline]
     pub(super) fn pos_ptr_for_slot(&self, is_global: bool) -> CUdeviceptr {
-        if is_global && self.basin_kv.is_some() {
+        if is_global && (self.basin_kv.is_some() || self.bounded_kv.is_some()) {
             self.d_global_pos.ptr
         } else {
             self.d_pos.ptr

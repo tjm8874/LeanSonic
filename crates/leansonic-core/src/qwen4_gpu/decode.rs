@@ -1098,7 +1098,11 @@ impl Qwen4GpuEngine {
                 self.pos, self.max_ctx
             ));
         }
-        self.ensure_active_slot_kv_rw(self.pos, self.pos + 1)?;
+        if self.bounded_kv.is_none() {
+            self.ensure_active_slot_kv_rw(self.pos, self.pos + 1)?;
+        } else {
+            self.compact_bounded_kv_if_full()?;
+        }
         self.observe_tok_slice(&[tok]);
         let need_eager_mtp = if let Some(mtp) = &self.mtp {
             self.pos >= 1 && mtp.committed_pos + mtp.pending_toks.len() < self.pos
@@ -1145,7 +1149,8 @@ impl Qwen4GpuEngine {
             )?;
         }
 
-        let want_sparse = self.pos >= 2048;
+        self.sync_bkv_qsa_step_meta(tok)?;
+        let want_sparse = self.bounded_kv.is_none() && self.pos >= 2048;
         if self.decode_sparse_active != want_sparse {
             self.decode_sparse_active = want_sparse;
             self.decode_graph_logits = [None, None];
@@ -1248,6 +1253,10 @@ impl Qwen4GpuEngine {
         }
 
         self.pos += 1;
+        if let Some(ref mut bkv) = self.bounded_kv {
+            bkv.eff_pos += 1;
+        }
+        self.compact_bounded_kv_if_full()?;
         if mtp_prev_hc_ptr != 0 {
             self.commit_mtp_kv_batch(mtp_prev_hc_ptr, &[tok], self.pos - 2)?;
         }

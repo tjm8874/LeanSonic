@@ -70,9 +70,10 @@ fn build_qwen4_needle_prompt(
             "user\nRead the archive and report the verification code for the Juniper cabinet.\n",
         ),
     ]);
-    let marker = tok.encode_plain(&format!(
+    let marker_text = format!(
         "\nArchive entry (Juniper cabinet): the Juniper cabinet was inspected in the registry; the verification code was {code}.\n"
-    ));
+    );
+    let marker = tok.encode_plain(&marker_text);
     let suffix = tok.encode_segments(&[
         PromptSegment::UntrustedText(
             "\nQuestion: What is the verification code for the Juniper cabinet? Reply with the code only.",
@@ -101,6 +102,7 @@ fn build_qwen4_needle_prompt(
     ];
     let places = ["library", "registry", "museum", "office", "post room"];
     let mut filler = Vec::new();
+    let mut filler_texts = Vec::new();
     for i in 0.. {
         if filler.len() >= pre + post {
             break;
@@ -112,11 +114,57 @@ fn build_qwen4_needle_prompt(
             17 + i % 41
         );
         filler.extend(tok.encode_plain(&entry));
+        filler_texts.push(entry);
     }
+    let recall_inject = if let Some(rcfg) =
+        leansonic_core::episodic_recall::EpisodicRecallConfig::from_env()
+    {
+        use leansonic_core::episodic_recall::{EpisodicRecallStore, SessionId};
+        let mut store = EpisodicRecallStore::open(rcfg)?;
+        let sess =
+            SessionId::from_prompt_prefix(format!("qwen4-canary:{len}:{depth}:{code}").as_bytes());
+        let split_idx = (filler_texts.len() * depth) / 100;
+        let mut body = String::new();
+        for s in &filler_texts[..split_idx] {
+            body.push_str(s);
+        }
+        body.push_str(&marker_text);
+        for s in &filler_texts[split_idx..] {
+            body.push_str(s);
+        }
+        let n_chunks = store.append_text(
+            sess,
+            prefix.len() as u32,
+            (pre + post + marker.len()) as u32,
+            &body,
+        )?;
+        let recalled = store.recall(
+            sess,
+            "What is the verification code for the Juniper cabinet?",
+            2,
+        )?;
+        let pread_us: f64 = recalled.iter().map(|r| r.pread_us).sum();
+        eprintln!(
+            "[EpisodicRecall] qwen4 chunks={n_chunks} index_ram={}B payload_lru={}B recalled={} pread_us={pread_us:.1}",
+            store.index_ram_bytes(),
+            store.cached_payload_ram_bytes(),
+            recalled.len()
+        );
+        let mut rec_text = String::from("\n[Recalled Context]\n");
+        for r in &recalled {
+            rec_text.push_str(&r.text);
+            rec_text.push('\n');
+        }
+        tok.encode_plain(&rec_text)
+    } else {
+        Vec::new()
+    };
+    let post_keep = post.saturating_sub(recall_inject.len());
     let mut ids = prefix;
     ids.extend_from_slice(&filler[..pre]);
     ids.extend(marker);
-    ids.extend_from_slice(&filler[pre..pre + post]);
+    ids.extend_from_slice(&filler[pre..pre + post_keep]);
+    ids.extend(recall_inject);
     ids.extend(suffix);
     Ok(ids)
 }
@@ -650,9 +698,10 @@ fn build_needle_prompt(
     if ids.pop() != Some(TOK_END_MESSAGE) {
         return Err("unexpected chat framing".into());
     }
-    let marker = tok.encode_ordinary(&format!(
+    let marker_text = format!(
         "\nArchive entry (Juniper cabinet): the Juniper cabinet was inspected in the registry; the verification code was {code}.\n"
-    ));
+    );
+    let marker = tok.encode_ordinary(&marker_text);
     let mut suffix = tok.encode_ordinary(
         "\nQuestion: What is the verification code for the Juniper cabinet? Reply with the code only.\n",
     );
@@ -674,6 +723,7 @@ fn build_needle_prompt(
     ];
     let places = ["library", "registry", "museum", "office", "post room"];
     let mut filler = Vec::new();
+    let mut filler_texts = Vec::new();
     for i in 0.. {
         if filler.len() >= pre + post {
             break;
@@ -685,10 +735,56 @@ fn build_needle_prompt(
             17 + i % 41
         );
         filler.extend(tok.encode_ordinary(&entry));
+        filler_texts.push(entry);
     }
+    let recall_inject = if let Some(rcfg) =
+        leansonic_core::episodic_recall::EpisodicRecallConfig::from_env()
+    {
+        use leansonic_core::episodic_recall::{EpisodicRecallStore, SessionId};
+        let mut store = EpisodicRecallStore::open(rcfg)?;
+        let sess =
+            SessionId::from_prompt_prefix(format!("ink2-canary:{len}:{depth}:{code}").as_bytes());
+        let split_idx = (filler_texts.len() * depth) / 100;
+        let mut body = String::new();
+        for s in &filler_texts[..split_idx] {
+            body.push_str(s);
+        }
+        body.push_str(&marker_text);
+        for s in &filler_texts[split_idx..] {
+            body.push_str(s);
+        }
+        let n_chunks = store.append_text(
+            sess,
+            ids.len() as u32,
+            (pre + post + marker.len()) as u32,
+            &body,
+        )?;
+        let recalled = store.recall(
+            sess,
+            "What is the verification code for the Juniper cabinet?",
+            2,
+        )?;
+        let pread_us: f64 = recalled.iter().map(|r| r.pread_us).sum();
+        eprintln!(
+            "[EpisodicRecall] ink2 chunks={n_chunks} index_ram={}B payload_lru={}B recalled={} pread_us={pread_us:.1}",
+            store.index_ram_bytes(),
+            store.cached_payload_ram_bytes(),
+            recalled.len()
+        );
+        let mut rec_text = String::from("\n[Recalled Context]\n");
+        for r in &recalled {
+            rec_text.push_str(&r.text);
+            rec_text.push('\n');
+        }
+        tok.encode_ordinary(&rec_text)
+    } else {
+        Vec::new()
+    };
+    let post_keep = post.saturating_sub(recall_inject.len());
     ids.extend_from_slice(&filler[..pre]);
     ids.extend(marker);
-    ids.extend_from_slice(&filler[pre..pre + post]);
+    ids.extend_from_slice(&filler[pre..pre + post_keep]);
+    ids.extend(recall_inject);
     ids.extend(suffix);
     Ok(ids)
 }

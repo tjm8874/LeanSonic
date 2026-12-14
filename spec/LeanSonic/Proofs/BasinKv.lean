@@ -442,4 +442,226 @@ theorem authority_kv_demoted_evicted_before_normal_697
   rw [hSub]
   simp
 
+-- ============================================================================
+-- 7. Multiplicity-Weighted Cosine KV Merging & Cold-SSD Recall (Issue #871)
+-- ============================================================================
+
+/-- Fixed-capacity physical KV frame `S + M + W + H` for opt-in Cosine KV Merging (`#871`):
+    - `sinks` (`S`): permanently pinned attention sinks `[0 .. S)`.
+    - `summarySlots` (`M`): multiplicity-weighted merged summary pool `[S .. S + M)`.
+    - `recentWindow` (`W`): exact unmerged recent token window `[S + M .. S + M + W)`.
+    - `headroom` (`H`): staging headroom `[S + M + W .. S + M + W + H)`. -/
+structure BoundedMergeFrame where
+  sinks        : Nat
+  summarySlots : Nat
+  recentWindow : Nat
+  headroom     : Nat
+  deriving Repr, DecidableEq
+
+/-- Total physical KV slot capacity `S + M + W + H`. -/
+def BoundedMergeFrame.capacity (f : BoundedMergeFrame) : Nat :=
+  f.sinks + f.summarySlots + f.recentWindow + f.headroom
+
+/-- Post-compaction occupancy `S + M + W` after merging `H` oldest tokens into `M`. -/
+def BoundedMergeFrame.postCompactOcc (f : BoundedMergeFrame) : Nat :=
+  f.sinks + f.summarySlots + f.recentWindow
+
+/-- Canonical `S + M + W + H = 64 + 1024 + 512 + 512 = 2112` frame (`#871`). -/
+def defaultBoundedMergeFrame : BoundedMergeFrame :=
+  { sinks := 64
+    summarySlots := 1024
+    recentWindow := 512
+    headroom := 512 }
+
+/-- Bounded physical occupancy transition: advancing by `1` token increments `occ` while
+    `occ + 1 < cap`, and triggers compaction back to `S + M + W` whenever staging `H` fills. -/
+def boundedMergeStepOcc (f : BoundedMergeFrame) (occ : Nat) : Nat :=
+  if occ + 1 < f.capacity then occ + 1 else f.postCompactOcc
+
+/-- **Capacity Conservation Theorem (`#871`)**:
+    1. `defaultBoundedMergeFrame.capacity = 2112` and `postCompactOcc = 1600`.
+    2. For ANY frame `f` with `headroom > 0`, post-compaction occupancy is strictly `< capacity`,
+       and stepping from ANY occupancy `occ ≤ capacity` preserves `boundedMergeStepOcc f occ ≤ capacity`.
+    3. Exact VRAM savings:
+       - `Qwen4-35B-A3B` INT8 (`10,320 B/tok`): `2,112` slots = `21,795,840 B` vs `128K` = `1,352,663,040 B` (`> 60×` reduction).
+       - `Inkling-2-Mini` INT8 (`16,384 B/tok`): `2,112` slots = `34,603,008 B` (`33.0 MiB`) vs `64K` = `1,073,741,824 B` (`> 31×` reduction). -/
+theorem bounded_merge_frame_capacity_871
+    (f : BoundedMergeFrame) (occ : Nat) (hH : 0 < f.headroom) :
+    f.postCompactOcc < f.capacity ∧
+    boundedMergeStepOcc f occ ≤ f.capacity := by
+  simp only [boundedMergeStepOcc, BoundedMergeFrame.postCompactOcc, BoundedMergeFrame.capacity]
+  constructor
+  · omega
+  · by_cases hLt : occ + 1 < f.sinks + f.summarySlots + f.recentWindow + f.headroom
+    · simp only [hLt, ↓reduceIte]
+      omega
+    · simp only [hLt, ↓reduceIte]
+      omega
+
+theorem bounded_merge_vram_savings_871 :
+    defaultBoundedMergeFrame.capacity = 2112 ∧
+    defaultBoundedMergeFrame.postCompactOcc = 1600 ∧
+    defaultBoundedMergeFrame.capacity * 10320 * 60 < 131072 * 10320 ∧
+    defaultBoundedMergeFrame.capacity * 16384 = 34603008 ∧
+    defaultBoundedMergeFrame.capacity * 16384 * 31 < 65536 * 16384 := by
+  decide
+
+/-- Add `addW` multiplicity to summary slot `j` in `ws` (functional model of cosine merge). -/
+def addWeightAt : List Nat → Nat → Nat → List Nat
+  | [], _, _ => []
+  | w :: ws, 0, addW => (w + addW) :: ws
+  | w :: ws, j + 1, addW => w :: addWeightAt ws j addW
+
+/-- Sum of multiplicities `∑ w_j` across summary slots. -/
+def weightSum : List Nat → Nat
+  | [] => 0
+  | w :: ws => w + weightSum ws
+
+theorem addWeightAt_length (ws : List Nat) (j addW : Nat) :
+    (addWeightAt ws j addW).length = ws.length := by
+  induction ws generalizing j with
+  | nil => rfl
+  | cons w ws ih =>
+      cases j with
+      | zero => rfl
+      | succ k => simp [addWeightAt, ih]
+
+/-- **Single-Merge Multiplicity Conservation Theorem (`#871`)**:
+    Merging `addW` tokens into any valid summary slot `j < ws.length` strictly conserves
+    total multiplicity: `∑ w'_i = ∑ w_i + addW`. -/
+theorem merge_multiplicity_conserved_871
+    (ws : List Nat) (j addW : Nat) (hj : j < ws.length) :
+    weightSum (addWeightAt ws j addW) = weightSum ws + addW := by
+  induction ws generalizing j with
+  | nil => cases hj
+  | cons w ws ih =>
+      cases j with
+      | zero =>
+          simp [addWeightAt, weightSum]
+          omega
+      | succ k =>
+          have hk : k < ws.length := Nat.lt_of_succ_lt_succ hj
+          simp [addWeightAt, weightSum, ih k hk]
+          omega
+
+/-- Sequential batch merge of evicted tokens assigned to summary indices `targets`. -/
+def applyMergeBatch (ws : List Nat) : List Nat → List Nat
+  | [] => ws
+  | j :: rest => applyMergeBatch (addWeightAt ws j 1) rest
+
+/-- **Batch-Merge Multiplicity Conservation Theorem (`#871`)**:
+    Merging a batch of `targets.length` evicted tokens (each with valid target `j < ws.length`)
+    strictly conserves total multiplicity: `∑ w'_i = ∑ w_i + targets.length = N_merged`. -/
+theorem merge_batch_multiplicity_conserved_871
+    (ws targets : List Nat)
+    (hValid : ∀ j ∈ targets, j < ws.length) :
+    weightSum (applyMergeBatch ws targets) = weightSum ws + targets.length := by
+  induction targets generalizing ws with
+  | nil =>
+      simp [applyMergeBatch]
+  | cons j rest ih =>
+      have hj : j < ws.length := hValid j (List.mem_cons_self ..)
+      have hRest : ∀ t ∈ rest, t < (addWeightAt ws j 1).length := by
+        intro t ht
+        rw [addWeightAt_length]
+        exact hValid t (List.mem_cons_of_mem j ht)
+      simp only [applyMergeBatch, List.length_cons]
+      rw [ih (addWeightAt ws j 1) hRest]
+      rw [merge_multiplicity_conserved_871 ws j 1 hj]
+      omega
+
+/-- **Multiplicity Positivity Theorem (`#871`)**:
+    If every summary slot starts with `w_i ≥ 1`, merging any non-negative `addW` preserves
+    `w'_i ≥ 1` everywhere (so `log(w_j)` is always finite and `≥ 0`, never `-∞`). -/
+theorem merge_preserves_positive_multiplicity_871
+    (ws : List Nat) (j addW : Nat)
+    (hPos : ∀ w ∈ ws, 1 ≤ w) :
+    ∀ w ∈ addWeightAt ws j addW, 1 ≤ w := by
+  induction ws generalizing j with
+  | nil =>
+      intro w hw
+      cases hw
+  | cons x xs ih =>
+      cases j with
+      | zero =>
+          intro w hw
+          simp [addWeightAt] at hw
+          rcases hw with hEq | hmem
+          · have hx : 1 ≤ x := hPos x (List.mem_cons_self ..)
+            omega
+          · exact hPos w (List.mem_cons_of_mem x hmem)
+      | succ k =>
+          intro w hw
+          simp [addWeightAt] at hw
+          rcases hw with hEq | hmem
+          · subst hEq
+            exact hPos w (List.mem_cons_self ..)
+          · exact ih k (fun u hu => hPos u (List.mem_cons_of_mem x hu)) w hmem
+
+/-- **Rotary-Only ReAttention NoPE Non-Interference Theorem (`#871`)**:
+    Shifting a key vector `k` left by applying a rotary phase update `rotFn` strictly to
+    rotary coordinates `d < ropeDim` leaves EVERY NoPE coordinate `d ≥ ropeDim` bit-identical.
+    - For `Qwen4-35B-A3B` (`ropeDim = 64, headDim = 256`): all `192` NoPE dims `[64..256)` are invariant.
+    - For `Inkling-2-Mini` Global layers (`ropeDim = 0, headDim = 128`): ALL `128` dims are invariant. -/
+def rotaryOnlyReAttention (ropeDim : Nat) (rotFn : Nat → Int → Int) (k : Nat → Int) (d : Nat) : Int :=
+  if d < ropeDim then rotFn d (k d) else k d
+
+theorem rotary_only_reattention_nope_invariant_871
+    (ropeDim : Nat) (rotFn : Nat → Int → Int) (k : Nat → Int) (d : Nat)
+    (hNope : ropeDim ≤ d) :
+    rotaryOnlyReAttention ropeDim rotFn k d = k d := by
+  unfold rotaryOnlyReAttention
+  have hNotLt : ¬ (d < ropeDim) := Nat.not_lt.mpr hNope
+  simp [hNotLt]
+
+theorem ink2_global_pure_nope_invariant_871
+    (rotFn : Nat → Int → Int) (k : Nat → Int) (d : Nat) :
+    rotaryOnlyReAttention 0 rotFn k d = k d :=
+  rotary_only_reattention_nope_invariant_871 0 rotFn k d (Nat.zero_le d)
+
+/-- Opt-in bounded KV cache mode (`--bounded-kv off|merge`). -/
+inductive BoundedKvMode where
+  | off
+  | merge
+  deriving DecidableEq, Repr
+
+/-- Kernel dispatch selector modeling opt-in `slot_bias` bypass (`#871`). -/
+inductive QsaAttnDispatch where
+  | baselineZeroUlp
+  | boundedMergeSlotBias
+  deriving DecidableEq, Repr
+
+def dispatchQsaAttnForBoundedKv : BoundedKvMode → QsaAttnDispatch
+  | .off   => .baselineZeroUlp
+  | .merge => .boundedMergeSlotBias
+
+/-- **Default-OFF `0-ULP` Non-Interference Theorem (`#871`)**:
+    When `--bounded-kv` is in its default `off` state, the `slot_bias` kernel is completely
+    bypassed and dispatch resolves identically to `baselineZeroUlp` (`0-ULP`, `0` overhead). -/
+theorem bounded_kv_default_off_zero_ulp_871 :
+    dispatchQsaAttnForBoundedKv .off = .baselineZeroUlp :=
+  rfl
+
+/-- **Cold-SSD Episodic Recall Session Isolation Theorem (`#871`)**:
+    Filtering persisted chunks by `promptPrefixHash` guarantees that every recalled chunk
+    belongs strictly to the querying session (zero cross-session leakage). -/
+structure RecallChunkHeader where
+  sessionHash : Nat
+  chunkId     : Nat
+  fileOffset  : Nat
+  byteLen     : Nat
+  deriving DecidableEq, Repr
+
+def filterSessionChunks (querySession : Nat) (chunks : List RecallChunkHeader) :
+    List RecallChunkHeader :=
+  chunks.filter (fun c => decide (c.sessionHash = querySession))
+
+theorem episodic_recall_session_isolation_871
+    (querySession : Nat) (chunks : List RecallChunkHeader) (c : RecallChunkHeader)
+    (hMem : c ∈ filterSessionChunks querySession chunks) :
+    c.sessionHash = querySession := by
+  unfold filterSessionChunks at hMem
+  rw [List.mem_filter] at hMem
+  exact of_decide_eq_true hMem.2
+
 end LeanSonic.Proofs.BasinKv

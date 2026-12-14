@@ -45,6 +45,8 @@ Every parameter node in `config.json` uses the canonical 4-field Self-Documented
 | `memory.memt_state` | Optional path to portable 12.58 MB MemT memory_state.safetensors file | `non-empty filesystem path \| null` | `null` | `--memt-state` | `LEANSONIC_MEMT_STATE` |
 | `memory.sparse_kv_window` | GPU working-set window size W (tokens) when sparse_kv is enabled | `256 to 65536` | `2048` | `--sparse-kv-w` | `LEANSONIC_SPARSE_KV_W` |
 | `memory.sparse_kv_host_format` | Host-RAM KV compression format for BasinKV offload | `"wht4" \| "i8"` | `"wht4"` | `--sparse-kv-format` | `LEANSONIC_SPARSE_KV_HOST_FORMAT` |
+| `memory.bounded_kv` | Opt-in S+M+W+H Cosine KV Merging with log(w_j) bias (off=0-ULP) | `"off" \| "merge"` | `"off"` | `--bounded-kv` | `LEANSONIC_BOUNDED_KV` |
+| `memory.recall_store` | Cold-SSD directory for session-isolated BM25/RRF episodic recall | `non-empty filesystem path \| null` | `null` | `--recall-store` | `LEANSONIC_RECALL_STORE` |
 | `memory.gpu_scales` | Expert scale plane layout on GPU (packed saves ~398 MB VRAM on Inkling-2) | `"packed" \| "raw"` | `"packed"` | `--gpu-scales` | `LEANSONIC_GPU_SCALES` |
 | `memory.prefill_chunk` | Chunked prefill slice size in tokens (64-aligned) | `64 \| 128 \| 256 \| 512 \| 1024` | `512` | `--prefill-chunk` | `LEANSONIC_PREFILL_CHUNK` |
 | `memory.engram_policy` | Qwen3.8 Engram / PLE table placement policy across VRAM and Host RAM | `"auto" \| "vram" \| "host" \| "thp" \| "off"` | `"auto"` | `--engram` | `LEANSONIC_Q38_ENGRAM` |
