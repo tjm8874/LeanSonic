@@ -2943,8 +2943,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .ok_or("missing value after --prompt-park-disk-gib")?;
                 prompt_park_disk_gib = Some(
-                    raw.parse::<usize>()
-                        .map_err(|_| format!("invalid --prompt-park-disk-gib: {raw}"))?,
+                    leansonic_core::sticky_slot::parse_prompt_park_disk_gib(raw)?,
+                );
+            }
+            other if other.starts_with("--prompt-park-disk-gib=") => {
+                let raw = &other["--prompt-park-disk-gib=".len()..];
+                prompt_park_disk_gib = Some(
+                    leansonic_core::sticky_slot::parse_prompt_park_disk_gib(raw)?,
                 );
             }
             "--cpu-governor" => {
@@ -2989,13 +2994,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             .ok()
             .filter(|s| !s.is_empty())
     });
-    let park_disk_gib = prompt_park_disk_gib
-        .or_else(|| {
-            env::var("LEANSONIC_PROMPT_PARK_DISK_GIB")
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-        })
-        .unwrap_or(32);
+    let park_disk_gib =
+        leansonic_core::sticky_slot::resolve_prompt_park_disk_gib_from_env(prompt_park_disk_gib)?;
     let park_disk_budget_bytes = park_disk_gib.saturating_mul(1024 * 1024 * 1024);
     if let Some(ref d) = park_disk_dir {
         // Fail closed at startup on volatile tmpfs/ramfs mounts (#683, #846).
@@ -4143,6 +4143,115 @@ mod engram_ssd_source_cli_tests_850 {
         // Invalid --prompt-park-disk-gib fails closed immediately
         let err = super::cmd_serve(&s(&["--prompt-park-disk-gib", "abc"])).unwrap_err();
         assert!(err.contains("invalid --prompt-park-disk-gib"));
+
+        // #864: ConfigSchema SSOT parity (`memory.prompt_park_disk_gib`: NatRange(0, 1024), default 32)
+        {
+            use leansonic_core::generated_config_schema::{
+                ConfigDefault, ConfigDomain, CONFIG_SCHEMA,
+            };
+            use leansonic_core::sticky_slot::{
+                parse_prompt_park_disk_gib, resolve_prompt_park_disk_gib,
+                PROMPT_PARK_DISK_GIB_DEFAULT, PROMPT_PARK_DISK_GIB_MAX, PROMPT_PARK_DISK_GIB_MIN,
+            };
+            let meta = CONFIG_SCHEMA
+                .iter()
+                .find(|p| p.group == "memory" && p.name == "prompt_park_disk_gib")
+                .expect("memory.prompt_park_disk_gib must exist in CONFIG_SCHEMA");
+            assert_eq!(meta.cli_flag, "--prompt-park-disk-gib");
+            assert_eq!(meta.legacy_env_var, "LEANSONIC_PROMPT_PARK_DISK_GIB");
+            assert_eq!(
+                meta.domain,
+                ConfigDomain::NatRange(
+                    PROMPT_PARK_DISK_GIB_MIN as u64,
+                    PROMPT_PARK_DISK_GIB_MAX as u64
+                )
+            );
+            assert_eq!(
+                meta.default_val,
+                ConfigDefault::Nat(PROMPT_PARK_DISK_GIB_DEFAULT as u64)
+            );
+
+            // Both CLI and env accept 0 and 1024, unset defaults to 32, CLI overrides env
+            assert_eq!(parse_prompt_park_disk_gib("0").unwrap(), 0);
+            assert_eq!(parse_prompt_park_disk_gib("1024").unwrap(), 1024);
+            assert_eq!(resolve_prompt_park_disk_gib(None, None).unwrap(), 32);
+            assert_eq!(resolve_prompt_park_disk_gib(None, Some("0")).unwrap(), 0);
+            assert_eq!(
+                resolve_prompt_park_disk_gib(None, Some("1024")).unwrap(),
+                1024
+            );
+            assert_eq!(
+                resolve_prompt_park_disk_gib(Some(64), Some("1025")).unwrap(),
+                64
+            );
+            assert_eq!(
+                resolve_prompt_park_disk_gib(Some(0), Some("bad")).unwrap(),
+                0
+            );
+
+            // Both CLI and env reject 1025, huge values, negative, empty, non-numeric
+            for bad in [
+                "1025",
+                "18446744073709551615",
+                "99999999999999999999",
+                "-1",
+                "bad",
+                "",
+            ] {
+                assert!(
+                    parse_prompt_park_disk_gib(bad).is_err(),
+                    "parse must reject `{bad}`"
+                );
+                assert!(
+                    resolve_prompt_park_disk_gib(None, Some(bad)).is_err(),
+                    "env resolve must reject `{bad}`"
+                );
+                let cli_err = super::cmd_serve(&s(&["--prompt-park-disk-gib", bad])).unwrap_err();
+                assert!(
+                    cli_err.contains("--prompt-park-disk-gib"),
+                    "cmd_serve CLI must reject `{bad}`, got: {cli_err}"
+                );
+            }
+
+            // Live env path in cmd_serve rejects out-of-range & non-numeric before opening dir
+            let prev_env = std::env::var("LEANSONIC_PROMPT_PARK_DISK_GIB").ok();
+            let probe_dir = std::env::temp_dir().join(format!(
+                "leansonic_864_should_not_exist_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&probe_dir);
+            for bad in ["1025", "18446744073709551615", "bad", ""] {
+                std::env::set_var("LEANSONIC_PROMPT_PARK_DISK_GIB", bad);
+                let env_err =
+                    super::cmd_serve(&s(&["--prompt-park-disk-dir", probe_dir.to_str().unwrap()]))
+                        .unwrap_err();
+                assert!(
+                    env_err.contains("LEANSONIC_PROMPT_PARK_DISK_GIB"),
+                    "cmd_serve env must reject `{bad}`, got: {env_err}"
+                );
+                assert!(
+                    !probe_dir.exists(),
+                    "cmd_serve must reject `{bad}` BEFORE opening disk dir"
+                );
+            }
+            // Valid CLI overrides invalid env and reaches weights check
+            std::env::set_var("LEANSONIC_PROMPT_PARK_DISK_GIB", "bad");
+            let ok_override = super::cmd_serve(&s(&[
+                "--prompt-park-disk-gib=1024",
+                "-w",
+                "/nonexistent_weights_864",
+            ]))
+            .unwrap_err();
+            assert!(
+                !ok_override.contains("prompt-park-disk-gib")
+                    && !ok_override.contains("unrecognized"),
+                "valid CLI 1024 should override env and reach weights check, got: {ok_override}"
+            );
+            match prev_env {
+                Some(v) => std::env::set_var("LEANSONIC_PROMPT_PARK_DISK_GIB", v),
+                None => std::env::remove_var("LEANSONIC_PROMPT_PARK_DISK_GIB"),
+            }
+        }
         // On Linux with /dev/shm as tmpfs, `--prompt-park-disk-dir /dev/shm/...` fails closed BEFORE dir creation
         #[cfg(target_os = "linux")]
         {
