@@ -2080,6 +2080,11 @@ impl Qwen4GpuEngine {
             .collect())
     }
 
+    /// Queries `(free_vram_bytes, total_vram_bytes)` on this engine's CUDA context (`#861`).
+    pub fn vram_mem_info(&self) -> Result<(usize, usize), String> {
+        self.ctx.mem_info()
+    }
+
     /// Streams an evicted slot's full `[0..pos)` QSA KV + non-KV state directly from GPU to
     /// `StreamingDiskParkStore` in `<= 32 MiB` bounded staging chunks (`#846`), avoiding any
     /// multi-GiB Host-RAM snapshot materialization while emitting bit-exact `Q4KVPK01 || Q4RECP01`

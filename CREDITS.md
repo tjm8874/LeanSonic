@@ -994,3 +994,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   tiles of `Qwen4-35B-A3B` and `sm_120a` SASS (`OMMA.SF.16864` vs `QMMA.SF.16832`) in
   `bench_flipquant_ceilings_805` (`docs/benchmarks/flipquant_805_20261213.{md,json}`); zero
   external code was copied.
+
+## Borrowed-Slice & Runtime-Detected x86_64 SHA-NI Disk-Eviction Hashing (`#861`)
+
+- **Clean-room reference:** Intel SDM / *Intel SHA Extensions* (`_mm_sha256rnds2_epu32`,
+  `_mm_sha256msg1_epu32`, `_mm_sha256msg2_epu32`), `jesdga95/basalt` (MIT License, block-hash
+  storage integrity layout), `vllm-project/vllm` RFC `#54363` (Apache-2.0), and *Tutti*
+  (`arXiv:2605.03375`, SSD offload CPU-overhead methodology). The zero-copy borrowed-block
+  SHA-256 implementation (`crates/leansonic-core/src/sha256.rs`), runtime-detected `core::arch::x86_64`
+  SHA-NI path with portable scalar fallback, per-phase timing instrumentation in
+  `crates/leansonic-core/src/nvme_prefix_cache.rs`, and Lean 4 padding/length invariant proofs in
+  `spec/LeanSonic/Proofs/Sha256BorrowedPadding.lean` were authored completely from scratch for
+  LeanSonic with zero external crate dependencies; zero external code was copied.

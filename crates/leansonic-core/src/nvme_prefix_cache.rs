@@ -12,12 +12,15 @@
 //! `crate::sha256::sha256_hex`), inspired by `Niko1221/Strata` (MIT License, #7648 / #7659 / #7661)
 //! and `zellige-ai/basinkv` (Apache-2.0 License, `OKVP1`).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::sha256::sha256_hex;
+use crate::sha256::{
+    sha256_ascii_hex_with_backend, sha256_hex, sha256_hex_with_backend, Sha256Backend,
+};
 
 /// Default token block granularity (`B = 1024` tokens) for `O(L / B)` block-hash chain indexing.
 pub const DEFAULT_BLOCK_TOKENS: usize = 1024;
@@ -973,6 +976,25 @@ fn evict_fadvise_dontneed(file: &fs::File, offset: u64, len: usize) {
 #[cfg(not(target_os = "linux"))]
 fn evict_fadvise_dontneed(_file: &fs::File, _offset: u64, _len: usize) {}
 
+/// Per-phase timing breakdown for a completed streaming disk eviction (`#861`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamingEvictTimings {
+    pub d2h_read_ms: f64,
+    pub write_ms: f64,
+    pub sha_ms: f64,
+    pub sync_rename_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Per-phase timing breakdown for a streaming disk restore (`#861`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamingRestoreTimings {
+    pub read_ms: f64,
+    pub sha_ms: f64,
+    pub copy_ms: f64,
+    pub total_ms: f64,
+}
+
 /// Bounded-buffer streaming Disk-Tier evictor with `100 ms` cooperative decode yielding (`#615`).
 ///
 /// Streams KV pages + `StateTier` GDN states directly to NVMe in fixed `<= 32 MiB` chunks,
@@ -982,8 +1004,11 @@ pub struct StreamingDiskEvictor {
     dir: PathBuf,
     staging_bytes: usize,
     yield_interval_ms: u64,
+    sha256_backend: Sha256Backend,
     states: HashMap<u64, StreamingEvictState>,
     staging: Vec<u8>,
+    last_evict_timings: StreamingEvictTimings,
+    last_restore_timings: Cell<StreamingRestoreTimings>,
 }
 
 impl StreamingDiskEvictor {
@@ -1012,9 +1037,32 @@ impl StreamingDiskEvictor {
             dir,
             staging_bytes: cap,
             yield_interval_ms: yield_interval_ms.max(1),
+            sha256_backend: Sha256Backend::Auto,
             states: HashMap::new(),
             staging: Vec::with_capacity(cap),
+            last_evict_timings: StreamingEvictTimings::default(),
+            last_restore_timings: Cell::new(StreamingRestoreTimings::default()),
         })
+    }
+
+    #[inline]
+    pub fn set_sha256_backend(&mut self, backend: Sha256Backend) {
+        self.sha256_backend = backend;
+    }
+
+    #[inline]
+    pub fn sha256_backend(&self) -> Sha256Backend {
+        self.sha256_backend
+    }
+
+    #[inline]
+    pub fn last_evict_timings(&self) -> StreamingEvictTimings {
+        self.last_evict_timings
+    }
+
+    #[inline]
+    pub fn last_restore_timings(&self) -> StreamingRestoreTimings {
+        self.last_restore_timings.get()
     }
 
     #[inline]
@@ -1084,29 +1132,42 @@ impl StreamingDiskEvictor {
                 .map_err(|e| format!("write evict header: {e}"))?;
 
             let cells_per_chunk = (self.staging_bytes / cell_bytes).max(1);
+            let total_chunks_est = total_cells.div_ceil(cells_per_chunk);
             let mut file_off: u64 = 24;
             let mut cell_idx = 0usize;
             let mut bytes_written = 0usize;
             let mut chunks_written = 0usize;
             let mut yield_count = 0usize;
-            let mut hash_accum = Vec::new();
+            let mut hash_accum = Vec::with_capacity(total_chunks_est.saturating_mul(64));
             let mut last_yield = std::time::Instant::now();
+            let t_total = std::time::Instant::now();
+            let mut d2h_read_ms = 0.0f64;
+            let mut write_ms = 0.0f64;
+            let mut sha_ms = 0.0f64;
 
             while cell_idx < total_cells {
                 let take = (total_cells - cell_idx).min(cells_per_chunk);
                 let chunk_len = take * cell_bytes;
                 self.staging.resize(chunk_len, 0u8);
+                let t_r = std::time::Instant::now();
                 for k in 0..take {
                     read_cell(
                         cell_idx + k,
                         &mut self.staging[k * cell_bytes..(k + 1) * cell_bytes],
                     )?;
                 }
+                d2h_read_ms += t_r.elapsed().as_secs_f64() * 1e3;
+                let t_w = std::time::Instant::now();
                 file.write_all(&self.staging[..chunk_len])
                     .map_err(|e| format!("write evict chunk: {e}"))?;
                 evict_fadvise_dontneed(&file, file_off, chunk_len);
+                write_ms += t_w.elapsed().as_secs_f64() * 1e3;
                 // Chain per-chunk SHA-256 digests so memory stays O(chunks) instead of O(session).
-                hash_accum.extend_from_slice(sha256_hex(&self.staging[..chunk_len]).as_bytes());
+                let t_s = std::time::Instant::now();
+                let chunk_hex =
+                    sha256_ascii_hex_with_backend(&self.staging[..chunk_len], self.sha256_backend);
+                hash_accum.extend_from_slice(&chunk_hex);
+                sha_ms += t_s.elapsed().as_secs_f64() * 1e3;
                 file_off += chunk_len as u64;
                 bytes_written += chunk_len;
                 chunks_written += 1;
@@ -1135,13 +1196,24 @@ impl StreamingDiskEvictor {
                 }
             }
 
-            let payload_sha256 = sha256_hex(&hash_accum);
+            let t_s_fin = std::time::Instant::now();
+            let payload_sha256 = sha256_hex_with_backend(&hash_accum, self.sha256_backend);
+            sha_ms += t_s_fin.elapsed().as_secs_f64() * 1e3;
+            let t_sync = std::time::Instant::now();
             file.write_all(payload_sha256.as_bytes())
                 .map_err(|e| format!("write evict sha256 footer: {e}"))?;
             file.sync_data()
                 .map_err(|e| format!("sync evict tmp: {e}"))?;
             drop(file);
             fs::rename(&tmp, &fin).map_err(|e| format!("commit evict file: {e}"))?;
+            let sync_rename_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+            self.last_evict_timings = StreamingEvictTimings {
+                d2h_read_ms,
+                write_ms,
+                sha_ms,
+                sync_rename_ms,
+                total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+            };
 
             Ok(StreamingEvictReceipt {
                 session_id,
@@ -1177,10 +1249,13 @@ impl StreamingDiskEvictor {
         if !self.can_restore(session_id) {
             return Ok(None);
         }
+        let t_total = std::time::Instant::now();
         let fin = self.final_path(session_id);
+        let t_read = std::time::Instant::now();
         let Ok(raw) = fs::read(&fin) else {
             return Ok(None);
         };
+        let read_ms = t_read.elapsed().as_secs_f64() * 1e3;
         if raw.len() < 24 + 64 || &raw[0..8] != EVICT_MAGIC {
             return Ok(None);
         }
@@ -1193,18 +1268,31 @@ impl StreamingDiskEvictor {
         let stored_sha = &raw[24 + total_bytes..];
         let cells_per_chunk = (self.staging_bytes / cell_bytes.max(1)).max(1);
         let chunk_stride = cells_per_chunk * cell_bytes.max(1);
-        let mut hash_accum = Vec::new();
+        let total_chunks_est = payload.len().div_ceil(chunk_stride.max(1));
+        let mut hash_accum = Vec::with_capacity(total_chunks_est.saturating_mul(64));
+        let t_sha = std::time::Instant::now();
         let mut off = 0usize;
         while off < payload.len() {
             let end = (off + chunk_stride).min(payload.len());
-            hash_accum.extend_from_slice(sha256_hex(&payload[off..end]).as_bytes());
+            let chunk_hex = sha256_ascii_hex_with_backend(&payload[off..end], self.sha256_backend);
+            hash_accum.extend_from_slice(&chunk_hex);
             off = end;
         }
-        let computed = sha256_hex(&hash_accum);
+        let computed = sha256_hex_with_backend(&hash_accum, self.sha256_backend);
+        let sha_ms = t_sha.elapsed().as_secs_f64() * 1e3;
         if computed.as_bytes() != stored_sha {
             return Ok(None);
         }
-        Ok(Some(payload.to_vec()))
+        let t_copy = std::time::Instant::now();
+        let out = payload.to_vec();
+        let copy_ms = t_copy.elapsed().as_secs_f64() * 1e3;
+        self.last_restore_timings.set(StreamingRestoreTimings {
+            read_ms,
+            sha_ms,
+            copy_ms,
+            total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+        });
+        Ok(Some(out))
     }
 
     /// Streams an arbitrary-length byte payload (`total_bytes`) directly to NVMe in bounded
@@ -1245,17 +1333,29 @@ impl StreamingDiskEvictor {
             let mut off = 0usize;
             let mut chunks_written = 0usize;
             let mut yield_count = 0usize;
-            let mut hash_accum = Vec::new();
+            let mut hash_accum = Vec::with_capacity(total_chunks.saturating_mul(64));
             let mut last_yield = std::time::Instant::now();
+            let t_total = std::time::Instant::now();
+            let mut d2h_read_ms = 0.0f64;
+            let mut write_ms = 0.0f64;
+            let mut sha_ms = 0.0f64;
 
             while off < total_bytes {
                 let take = (total_bytes - off).min(chunk_cap);
                 self.staging.resize(take, 0u8);
+                let t_r = std::time::Instant::now();
                 read_chunk(off, &mut self.staging[..take])?;
+                d2h_read_ms += t_r.elapsed().as_secs_f64() * 1e3;
+                let t_w = std::time::Instant::now();
                 file.write_all(&self.staging[..take])
                     .map_err(|e| format!("write evict chunk: {e}"))?;
                 evict_fadvise_dontneed(&file, file_off, take);
-                hash_accum.extend_from_slice(sha256_hex(&self.staging[..take]).as_bytes());
+                write_ms += t_w.elapsed().as_secs_f64() * 1e3;
+                let t_s = std::time::Instant::now();
+                let chunk_hex =
+                    sha256_ascii_hex_with_backend(&self.staging[..take], self.sha256_backend);
+                hash_accum.extend_from_slice(&chunk_hex);
+                sha_ms += t_s.elapsed().as_secs_f64() * 1e3;
                 file_off += take as u64;
                 off += take;
                 chunks_written += 1;
@@ -1277,13 +1377,24 @@ impl StreamingDiskEvictor {
                 }
             }
 
-            let payload_sha256 = sha256_hex(&hash_accum);
+            let t_s_fin = std::time::Instant::now();
+            let payload_sha256 = sha256_hex_with_backend(&hash_accum, self.sha256_backend);
+            sha_ms += t_s_fin.elapsed().as_secs_f64() * 1e3;
+            let t_sync = std::time::Instant::now();
             file.write_all(payload_sha256.as_bytes())
                 .map_err(|e| format!("write evict sha256 footer: {e}"))?;
             file.sync_data()
                 .map_err(|e| format!("sync evict tmp: {e}"))?;
             drop(file);
             fs::rename(&tmp, &fin).map_err(|e| format!("commit evict file: {e}"))?;
+            let sync_rename_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+            self.last_evict_timings = StreamingEvictTimings {
+                d2h_read_ms,
+                write_ms,
+                sha_ms,
+                sync_rename_ms,
+                total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+            };
 
             Ok(StreamingEvictReceipt {
                 session_id,
@@ -1397,6 +1508,26 @@ impl StreamingDiskParkStore {
     #[inline]
     pub fn staging_bytes(&self) -> usize {
         self.evictor.staging_bytes()
+    }
+
+    #[inline]
+    pub fn set_sha256_backend(&mut self, backend: Sha256Backend) {
+        self.evictor.set_sha256_backend(backend);
+    }
+
+    #[inline]
+    pub fn sha256_backend(&self) -> Sha256Backend {
+        self.evictor.sha256_backend()
+    }
+
+    #[inline]
+    pub fn last_evict_timings(&self) -> StreamingEvictTimings {
+        self.evictor.last_evict_timings()
+    }
+
+    #[inline]
+    pub fn last_restore_timings(&self) -> StreamingRestoreTimings {
+        self.evictor.last_restore_timings()
     }
 
     #[inline]
@@ -1938,7 +2069,92 @@ mod streaming_evict_tests {
         assert_eq!(store.budget_state().total_disk_bytes, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
 
+    #[test]
+    fn streaming_evictor_sha256_backends_cross_read_byte_identical_861() {
+        let dir =
+            std::env::temp_dir().join(format!("leansonic_sha_cross_861_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let payload: Vec<u8> = (0..(130 * 1024 + 55))
+            .map(|i| ((i * 73 + 19) % 251) as u8)
+            .collect();
+
+        let backends = [
+            Sha256Backend::LegacyAllocScalar,
+            Sha256Backend::BorrowedScalar,
+            Sha256Backend::Auto,
+        ];
+        let mut raw_files: Vec<Vec<u8>> = Vec::new();
+        let mut footers: Vec<String> = Vec::new();
+
+        for (idx, &backend) in backends.iter().enumerate() {
+            let mut ev = StreamingDiskEvictor::open(&dir, 32 * 1024, 100).unwrap();
+            ev.set_sha256_backend(backend);
+            let sid = 1000u64;
+            let rcpt = ev
+                .evict_stream_bytes(
+                    sid,
+                    payload.len(),
+                    |off, dst| {
+                        dst.copy_from_slice(&payload[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            footers.push(rcpt.payload_sha256.clone());
+            let file_bytes = fs::read(dir.join(format!("sess_{sid:016x}.evict.bin"))).unwrap();
+            raw_files.push(file_bytes);
+
+            // Cross-read the file written by `backend` using EVERY other backend!
+            for &reader_backend in &backends {
+                ev.set_sha256_backend(reader_backend);
+                let restored = ev
+                    .restore_stream_bytes(sid)
+                    .unwrap()
+                    .expect("cross-backend restore must succeed");
+                assert_eq!(
+                    restored, payload,
+                    "cross-backend payload mismatch writer={backend:?} reader={reader_backend:?} idx={idx}"
+                );
+            }
+        }
+        // Files written by A, B, and C must be 100% byte-for-byte identical!
+        assert_eq!(footers[0], footers[1]);
+        assert_eq!(footers[0], footers[2]);
+        assert_eq!(raw_files[0], raw_files[1]);
+        assert_eq!(raw_files[0], raw_files[2]);
+
+        // Corruption & truncation fail closed across all backends
+        let fin = dir.join(format!("sess_{:016x}.evict.bin", 1000u64));
+        let mut bad = raw_files[0].clone();
+        bad[24 + 777] ^= 0x01;
+        fs::write(&fin, &bad).unwrap();
+        let mut ev = StreamingDiskEvictor::open(&dir, 32 * 1024, 100).unwrap();
+        ev.states.insert(1000, StreamingEvictState::Committed);
+        for &backend in &backends {
+            ev.set_sha256_backend(backend);
+            assert!(
+                ev.restore_stream_bytes(1000).unwrap().is_none(),
+                "1-bit corruption must fail closed on {backend:?}"
+            );
+        }
+        // Short-read / truncation
+        fs::write(&fin, &raw_files[0][..raw_files[0].len() - 1]).unwrap();
+        for &backend in &backends {
+            ev.set_sha256_backend(backend);
+            assert!(
+                ev.restore_stream_bytes(1000).unwrap().is_none(),
+                "1-byte truncation must fail closed on {backend:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_evictor_tmpfs_guard_regression_846() {
         // 6. On Linux, StreamingDiskParkStore::open_checked(..., false) must reject /dev/shm tmpfs
         #[cfg(target_os = "linux")]
         {
