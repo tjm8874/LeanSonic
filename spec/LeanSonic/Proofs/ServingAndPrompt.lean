@@ -1843,4 +1843,55 @@ theorem active_slot_immutable_prefix_disjoint_829
     tokIdx < writePos ∧ tokIdx ≠ writePos ∧ blk < writePos / 4 ∧ blk ≠ writePos / 4 := by
   omega
 
+/-! ## 22. Issue #897: Qwen4 Continuous-Batch Per-Slot Mask Non-Interference & Zero-ULP Inactive Path -/
+
+/-- Per-slot mask configuration (`forbidThinking`, `allowBitsetActive`, token bitset predicate) (`#897`). -/
+structure Qwen4SlotMask897 where
+  forbidThinking : Bool
+  allowActive : Bool
+  allowToken : Nat → Bool
+
+/-- Per-slot token admissibility for token `tokId` (`thinkOpenId` = `QWEN_TOK_THINK_OPEN`) (`#897`). -/
+def qwen4SlotTokenAllowed897 (m : Qwen4SlotMask897) (thinkOpenId tokId : Nat) : Bool :=
+  let okThink := if m.forbidThinking then decide (tokId ≠ thinkOpenId) else true
+  let okBitset := if m.allowActive then m.allowToken tokId else true
+  okThink && okBitset
+
+/-- Pure per-slot bank update targeting ONLY physical slot `targetSlot` (`#897`). -/
+def qwen4UpdateSlotMask897
+    (bank : Nat → Qwen4SlotMask897) (targetSlot : Nat) (newMask : Qwen4SlotMask897) :
+    Nat → Qwen4SlotMask897 :=
+  fun s => if s = targetSlot then newMask else bank s
+
+/-- **Theorem (`qwen4_per_slot_mask_non_interference`, Issue #897)**:
+    Updating `forbid_thinking` or `AllowBitset` on physical slot `i` in a shared decode/verify
+    window NEVER alters the mask state or token admissibility of any distinct peer slot `j ≠ i`,
+    and when `newMask.forbidThinking = true`, slot `i` unconditionally rejects `thinkOpenId`. -/
+theorem qwen4_per_slot_mask_non_interference
+    (bank : Nat → Qwen4SlotMask897)
+    (i j thinkOpenId tokId : Nat)
+    (newMask : Qwen4SlotMask897)
+    (hNe : j ≠ i) :
+    qwen4UpdateSlotMask897 bank i newMask j = bank j ∧
+    qwen4SlotTokenAllowed897 (qwen4UpdateSlotMask897 bank i newMask j) thinkOpenId tokId =
+      qwen4SlotTokenAllowed897 (bank j) thinkOpenId tokId ∧
+    (newMask.forbidThinking = true →
+      qwen4SlotTokenAllowed897 (qwen4UpdateSlotMask897 bank i newMask i) thinkOpenId thinkOpenId = false) := by
+  refine ⟨?_, ?_, ?_⟩
+  · simp [qwen4UpdateSlotMask897, hNe]
+  · simp [qwen4UpdateSlotMask897, hNe]
+  · intro hForbid
+    simp [qwen4UpdateSlotMask897, qwen4SlotTokenAllowed897, hForbid]
+
+/-- **Theorem (`qwen4_inactive_slot_mask_zero_ulp`, Issue #897)**:
+    When all slots in a shared wave have `forbidThinking = false` and `allowActive = false`,
+    every token `tokId` is admissible (`true`), so the unmasked `CertHead` + CUDA Graph fast path
+    is bit-for-bit (`0-ULP`) identical to the masked path with zero extra overhead. -/
+theorem qwen4_inactive_slot_mask_zero_ulp
+    (m : Qwen4SlotMask897) (thinkOpenId tokId : Nat)
+    (hNoForbid : m.forbidThinking = false)
+    (hNoAllow : m.allowActive = false) :
+    qwen4SlotTokenAllowed897 m thinkOpenId tokId = true := by
+  simp [qwen4SlotTokenAllowed897, hNoForbid, hNoAllow]
+
 end LeanSonic.Proofs

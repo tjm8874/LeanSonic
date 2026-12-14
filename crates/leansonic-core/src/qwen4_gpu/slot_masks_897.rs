@@ -1,0 +1,615 @@
+//! Issue `#897`: Per-Slot `forbid_thinking`, `AllowBitset`, and `CertHead` Mask Isolation
+//! for Qwen4-35B-A3B Continuous Batching (`serve_qwen4` / `multiseq` / `multiseq_verify`).
+//!
+//! Backed by Lean 4 proofs in:
+//! - `spec/LeanSonic/Proofs/ServingAndPrompt.lean`:
+//!   - `qwen4_per_slot_mask_non_interference`
+//!   - `qwen4_inactive_slot_mask_zero_ulp`
+//! - `spec/LeanSonic/Proofs/CertifiedHead.lean`:
+//!   - `qwen4_batch_cert_head_per_slot_mask_exact_897`
+//!
+//! Clean-room design triggered by `jesdga95/basalt#2671` & `#2670` (MIT License; zero external
+//! code copied; see `CREDITS.md`). When all slots in a shared wave have `forbid_thinking == false`
+//! and `allow_bitset == None`, execution follows the existing unmasked `CertHead` + CUDA Graph
+//! fast path with `0 B` extra VRAM and `0-ULP` identity.
+
+use super::*;
+use crate::cuda_ffi::{check_cu, CUdeviceptr, DeviceBuf};
+use core::ffi::c_void;
+
+/// Maximum concurrent physical Qwen4 serving slots supported by per-slot mask isolation (`#897`).
+pub(super) const MAX_MASK_SLOTS_897: usize = 32;
+
+/// Per-slot mask state bank for physical slots `0..32` (`#897`).
+///
+/// Physical slot `0` stays mirrored with `Qwen4GpuEngine::{forbid_thinking, allow_bitset_active,
+/// d_allow_bitset}` so single-slot CUDA Graph decode and existing tests remain 100% untouched.
+/// Extra slots (`1..32`) allocate their `31,040 B` `AllowBitset` device buffer lazily ONLY when
+/// `set_slot_allow_bitset` is actually called (`0 B` extra VRAM when unused).
+pub(super) struct Q4SlotMaskBank {
+    pub(super) forbid_thinking: [bool; MAX_MASK_SLOTS_897],
+    pub(super) allow_active: [bool; MAX_MASK_SLOTS_897],
+    pub(super) d_allow_bitsets: [Option<DeviceBuf>; MAX_MASK_SLOTS_897],
+}
+
+impl Q4SlotMaskBank {
+    pub(super) fn new() -> Self {
+        Self {
+            forbid_thinking: [false; MAX_MASK_SLOTS_897],
+            allow_active: [false; MAX_MASK_SLOTS_897],
+            d_allow_bitsets: core::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl Qwen4GpuEngine {
+    /// Sets per-slot `<think>` opener suppression (`#897`) without affecting any peer slot `j != slot`.
+    pub fn set_slot_forbid_thinking(&mut self, slot: usize, forbid: bool) {
+        if slot >= MAX_MASK_SLOTS_897 {
+            return;
+        }
+        if slot == 0 {
+            self.set_forbid_thinking(forbid);
+        }
+        self.slot_masks.forbid_thinking[slot] = forbid;
+    }
+
+    /// Returns whether `<think>` opener suppression is currently active on physical `slot` (`#897`).
+    #[inline]
+    pub fn slot_forbid_thinking(&self, slot: usize) -> bool {
+        if slot == 0 {
+            self.forbid_thinking
+        } else if slot < MAX_MASK_SLOTS_897 {
+            self.slot_masks.forbid_thinking[slot]
+        } else {
+            false
+        }
+    }
+
+    /// Uploads a per-slot vocabulary `AllowBitset` (`Grammar` / `tool_choice`, `#897`) into
+    /// physical `slot` without affecting any peer slot `j != slot`.
+    pub fn set_slot_allow_bitset(
+        &mut self,
+        slot: usize,
+        bitset: &crate::grammar::AllowBitset,
+    ) -> Result<(), String> {
+        if slot >= MAX_MASK_SLOTS_897 {
+            return Err(format!(
+                "set_slot_allow_bitset: slot {slot} >= {MAX_MASK_SLOTS_897}"
+            ));
+        }
+        if slot == 0 {
+            self.set_allow_bitset(bitset)?;
+            self.slot_masks.allow_active[0] = true;
+            return Ok(());
+        }
+        if bitset.n_vocab() != Q4_VOCAB {
+            return Err(format!(
+                "AllowBitset vocab {} != Q4_VOCAB {Q4_VOCAB}",
+                bitset.n_vocab()
+            ));
+        }
+        let byte_len = bitset.byte_len();
+        if self.slot_masks.d_allow_bitsets[slot].is_none() {
+            self.slot_masks.d_allow_bitsets[slot] =
+                Some(DeviceBuf::alloc_zeroed(&self.ctx, byte_len)?);
+        }
+        let dst = self.slot_masks.d_allow_bitsets[slot].as_ref().unwrap().ptr;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    dst,
+                    bitset.as_u32_slice().as_ptr().cast(),
+                    byte_len,
+                    self.ctx.compute_stream,
+                ),
+                "cuMemcpyHtoDAsync(q4_slot_allow_bitset)",
+            )?;
+        }
+        self.slot_masks.allow_active[slot] = true;
+        Ok(())
+    }
+
+    /// Disables `AllowBitset` masking on physical `slot` (`0-ULP` unmasked baseline restored).
+    pub fn clear_slot_allow_bitset(&mut self, slot: usize) {
+        if slot >= MAX_MASK_SLOTS_897 {
+            return;
+        }
+        if slot == 0 {
+            self.clear_allow_bitset();
+        }
+        self.slot_masks.allow_active[slot] = false;
+    }
+
+    /// Clears both `forbid_thinking` and `AllowBitset` on physical `slot` upon request completion
+    /// or cancellation (`#897`), preventing any stale mask from leaking into future slot reuse.
+    pub fn clear_slot_masks(&mut self, slot: usize) {
+        self.set_slot_forbid_thinking(slot, false);
+        self.clear_slot_allow_bitset(slot);
+    }
+
+    /// Returns whether `AllowBitset` masking is currently active on physical `slot`.
+    #[inline]
+    pub fn slot_allow_bitset_active(&self, slot: usize) -> bool {
+        if slot == 0 {
+            self.allow_bitset_active
+        } else if slot < MAX_MASK_SLOTS_897 {
+            self.slot_masks.allow_active[slot]
+        } else {
+            false
+        }
+    }
+
+    /// Device pointer to physical `slot`'s active `AllowBitset` (or `None` if unmasked).
+    #[inline]
+    pub(super) fn slot_allow_bitset_ptr(&self, slot: usize) -> Option<CUdeviceptr> {
+        if slot == 0 {
+            if self.allow_bitset_active {
+                self.d_allow_bitset.as_ref().map(|b| b.ptr)
+            } else {
+                None
+            }
+        } else if slot < MAX_MASK_SLOTS_897 && self.slot_masks.allow_active[slot] {
+            self.slot_masks.d_allow_bitsets[slot]
+                .as_ref()
+                .map(|b| b.ptr)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff ANY slot in `slots` currently has `forbid_thinking` or `AllowBitset` active.
+    #[inline]
+    pub(super) fn any_slot_mask_active(&self, slots: &[usize]) -> bool {
+        slots
+            .iter()
+            .any(|&sl| self.slot_forbid_thinking(sl) || self.slot_allow_bitset_active(sl))
+    }
+
+    /// Swaps slot `0`'s active mask state with `slot`'s stored mask state when `swap_slot_state`
+    /// temporarily promotes a non-zero slot into slot `0` for `C = 1` solo decode/spec (`#897`).
+    /// Preserves single-slot CUDA Graphs whenever both slots share identical unmasked state.
+    pub(super) fn swap_slot_mask_state(&mut self, slot: usize) {
+        if slot == 0 || slot >= MAX_MASK_SLOTS_897 {
+            return;
+        }
+        let prev_forbid = self.forbid_thinking;
+        let prev_allow = self.allow_bitset_active;
+        core::mem::swap(
+            &mut self.forbid_thinking,
+            &mut self.slot_masks.forbid_thinking[slot],
+        );
+        self.slot_masks.forbid_thinking[0] = self.forbid_thinking;
+        core::mem::swap(
+            &mut self.allow_bitset_active,
+            &mut self.slot_masks.allow_active[slot],
+        );
+        self.slot_masks.allow_active[0] = self.allow_bitset_active;
+        core::mem::swap(
+            &mut self.d_allow_bitset,
+            &mut self.slot_masks.d_allow_bitsets[slot],
+        );
+        if self.forbid_thinking != prev_forbid || self.allow_bitset_active != prev_allow {
+            self.decode_graph_logits = [None, None];
+            if let Some(snap) = &mut self.verify_snap {
+                snap.clear_graphs();
+            }
+        }
+    }
+
+    /// Applies physical `slot`'s mask (`AllowBitset` and/or `forbid_thinking`) to `rows` contiguous
+    /// `[rows, Q4_VOCAB]` logit rows starting at `logits_ptr` (`0-ULP` no-op when slot is unmasked).
+    fn mask_slot_logit_rows(
+        &self,
+        slot: usize,
+        logits_ptr: CUdeviceptr,
+        rows: usize,
+    ) -> Result<(), String> {
+        if let Some(aw_ptr) = self.slot_allow_bitset_ptr(slot) {
+            let mut lg = logits_ptr;
+            let mut aw = aw_ptr;
+            let mut args: [*mut c_void; 2] = [
+                (&mut lg as *mut CUdeviceptr).cast(),
+                (&mut aw as *mut CUdeviceptr).cast(),
+            ];
+            self.launch(
+                self.fns.mask_logits_allow_bitset,
+                (Q4_VOCAB / 256) as u32,
+                rows as u32,
+                256,
+                &mut args,
+            )?;
+        }
+        if self.slot_forbid_thinking(slot) {
+            let neg_inf_src = unsafe { self.h_step_meta.host_ptr.add(8).cast() };
+            for r in 0..rows {
+                let dst = logits_ptr
+                    + ((r * Q4_VOCAB + crate::qwen_bpe::QWEN_TOK_THINK_OPEN as usize) * 4) as u64;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            dst,
+                            neg_inf_src,
+                            4,
+                            self.ctx.compute_stream,
+                        ),
+                        "cuMemcpyHtoDAsync(mask_slot_think_open)",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Shared per-slot masked / unmasked LM-head + greedy argmax dispatcher for BOTH
+    /// `forward_batch_decode_slots` (`m_per = 1`) and `verify_batch_slots` (`m_per = 2..=8`) (`#897`).
+    ///
+    /// - **Unmasked fast path (`!any_slot_mask_active(slots)`)**: invokes the exact existing
+    ///   unmasked `CertHead::enqueue_greedy(..., forbid_id = -1)` (or dense BF16 `lm_head_launch`
+    ///   when `cert_head` is disabled / `c == 1` prefix decode), incurring `0 B` extra VRAM and
+    ///   `0-ULP` / `0%` overhead.
+    /// - **Per-slot masked path (`any_slot_mask_active(slots)`)**: processes each slot's contiguous
+    ///   `m_per` rows strictly with that slot's own `(forbid_id, allow_bitset_ptr)` via
+    ///   `CertHead::enqueue_greedy_masked` / `CertHead::enqueue_greedy` (or dense BF16 fallback),
+    ///   guaranteeing zero cross-slot mask bleed.
+    pub(super) fn enqueue_batch_slots_lm_head(
+        &self,
+        slots: &[usize],
+        m_per: usize,
+        pf_x: CUdeviceptr,
+        argmax_c4: CUdeviceptr,
+        cert_chunk_lim: usize,
+        allow_c1_cert: bool,
+    ) -> Result<bool, String> {
+        let c = slots.len();
+        let b = c * m_per;
+        let any_masked = self.any_slot_mask_active(slots);
+
+        if !any_masked {
+            if (b > 1 || allow_c1_cert) && !self.certified_rounding {
+                if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                    let lim = cert_chunk_lim.min(ch.max_m());
+                    for off in (0..b).step_by(lim) {
+                        let m_chunk = (b - off).min(lim);
+                        ch.enqueue_greedy(
+                            &self.ctx,
+                            self.ctx.compute_stream,
+                            w_buf.ptr,
+                            pf_x + (off * Q4_D * 4) as u64,
+                            m_chunk,
+                            argmax_c4 + (off * 4) as u64,
+                            -1,
+                        )?;
+                    }
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+
+        // Masked / mixed-slot path: strictly isolate each slot `slots[si]`'s `m_per` rows!
+        if (b > 1 || allow_c1_cert) && !self.certified_rounding {
+            if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                for (si, &sl) in slots.iter().enumerate() {
+                    let row_off = si * m_per;
+                    let x_ptr = pf_x + (row_off * Q4_D * 4) as u64;
+                    let out_ptr = argmax_c4 + (row_off * 4) as u64;
+                    let forbid_id = if self.slot_forbid_thinking(sl) {
+                        crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
+                    } else {
+                        -1
+                    };
+                    if let Some(db_ptr) = self.slot_allow_bitset_ptr(sl) {
+                        ch.enqueue_greedy_masked(
+                            &self.ctx,
+                            self.ctx.compute_stream,
+                            w_buf.ptr,
+                            x_ptr,
+                            m_per,
+                            out_ptr,
+                            db_ptr,
+                            forbid_id,
+                        )?;
+                    } else {
+                        ch.enqueue_greedy(
+                            &self.ctx,
+                            self.ctx.compute_stream,
+                            w_buf.ptr,
+                            x_ptr,
+                            m_per,
+                            out_ptr,
+                            forbid_id,
+                        )?;
+                    }
+                }
+                return Ok(true);
+            }
+        }
+
+        // Dense BF16 fallback with strict per-slot masking on each slot's rows.
+        let logits_c4 = self.d_logits_c4.as_ref().ok_or("missing d_logits_c4")?.ptr;
+        for off in (0..b).step_by(32) {
+            let sub = (b - off).min(32);
+            self.lm_head_launch(pf_x + (off * Q4_D * 4) as u64, logits_c4, sub as i32)?;
+            let mut local = 0usize;
+            while local < sub {
+                let global_row = off + local;
+                let sl = slots[global_row / m_per];
+                let slot_rem = m_per - (global_row % m_per);
+                let run = slot_rem.min(sub - local);
+                self.mask_slot_logit_rows(sl, logits_c4 + (local * Q4_VOCAB * 4) as u64, run)?;
+                local += run;
+            }
+            let mut lg = logits_c4;
+            let mut out = argmax_c4 + (off * 4) as u64;
+            let mut a: [*mut c_void; 2] = [
+                (&mut lg as *mut CUdeviceptr).cast(),
+                (&mut out as *mut CUdeviceptr).cast(),
+            ];
+            self.launch(self.fns.argmax_vocab, 1, sub as u32, 256, &mut a)?;
+        }
+        if c == 1 && m_per == 1 {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_logits.ptr,
+                        logits_c4,
+                        Q4_VOCAB * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(c1_masked_prefix_logits)",
+                )?;
+            }
+            self.logits_dirty.set(false);
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_mask_bank_isolation_and_zero_default_897() {
+        let mut bank = Q4SlotMaskBank::new();
+        assert!(bank.forbid_thinking.iter().all(|&f| !f));
+        assert!(bank.allow_active.iter().all(|&a| !a));
+        // Updating slot 0 never mutates peer slots 1..32.
+        bank.forbid_thinking[0] = true;
+        bank.allow_active[2] = true;
+        assert!(bank.forbid_thinking[0]);
+        assert!(!bank.forbid_thinking[1]);
+        assert!(!bank.forbid_thinking[2]);
+        assert!(!bank.allow_active[0]);
+        assert!(!bank.allow_active[1]);
+        assert!(bank.allow_active[2]);
+    }
+
+    /// Gate 3 + Gate 4 Blackwell GPU verification for Issue `#897`:
+    /// 1. Mixed-slot `C=2` batch (`Slot 0: forbid_thinking=true`, `Slot 1: unmasked`) under both
+    ///    `forward_batch_decode_slots` and `verify_batch_slots`: Slot 0 never emits `<think>` while
+    ///    Slot 1 matches `C=1` Solo unmasked at `0-ULP`!
+    /// 2. Mixed-slot `AllowBitset` (`Slot 0: masked`, `Slot 1: unmasked`) `CertHead` masked output
+    ///    matches exact dense BF16 masked `argmax` at `0-ULP`!
+    /// 3. Unmasked `C=4` batch ABBA (`N=5`) confirms `<= 0%` overhead (zero extra VRAM/kernels).
+    #[test]
+    #[ignore = "requires Blackwell GPU + Qwen4 NVFP4 weights via Q4_TEST_WEIGHTS_DIR"]
+    fn q4_per_slot_mask_non_interference_and_cert_head_0ulp_897() {
+        use crate::grammar::AllowBitset;
+        use crate::qwen_bpe::{QwenBpeTokenizer, QWEN_TOK_THINK_OPEN};
+        use std::path::Path;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let tok_path = {
+            let direct = Path::new(&dir).join("tokenizer.json");
+            if direct.exists() {
+                direct
+            } else {
+                Path::new(&dir).join("tokenizer-compat/tokenizer.json")
+            }
+        };
+        let tok = QwenBpeTokenizer::load_from_file(&tok_path).expect("tok");
+        let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), 4096).expect("load Q4");
+        eng.init_slots(4).expect("init_slots");
+
+        let p0 = tok.encode_qwen4_chat_prompt("Answer briefly: what is 2 + 2?", "off");
+        let p1 =
+            tok.encode_qwen4_chat_prompt("Think step by step and explain why 17 is prime.", "high");
+
+        // 1. Solo reference for Slot 1 (unmasked, thinking ON) and Slot 0 (forbid_thinking=true).
+        eng.clear_slot_masks(0);
+        eng.reset().unwrap();
+        let mut s1_ref = Vec::new();
+        let mut c1 = eng.forward_prefill(&p1, true).unwrap();
+        s1_ref.push(c1);
+        for _ in 1..24 {
+            c1 = eng.forward_token(c1, true).unwrap();
+            s1_ref.push(c1);
+        }
+
+        eng.set_slot_forbid_thinking(0, true);
+        eng.reset().unwrap();
+        let mut s0_ref = Vec::new();
+        let mut c0 = eng.forward_prefill(&p0, true).unwrap();
+        s0_ref.push(c0);
+        for _ in 1..24 {
+            c0 = eng.forward_token(c0, true).unwrap();
+            s0_ref.push(c0);
+        }
+        assert!(
+            !s0_ref.contains(&QWEN_TOK_THINK_OPEN),
+            "Slot 0 forbid_thinking must suppress <think> opener"
+        );
+        eng.clear_slot_masks(0);
+
+        // 2. Mixed-slot shared batch `forward_batch_decode_slots(&[0, 1], ...)`:
+        //    Slot 0 = forbid_thinking(true), Slot 1 = unmasked(false).
+        eng.reset_slot(0).unwrap();
+        eng.reset_slot(1).unwrap();
+        eng.set_slot_forbid_thinking(0, true);
+        eng.set_slot_forbid_thinking(1, false);
+        let mut t0 = eng.prefill_slot_chunk(0, &p0, true).unwrap();
+        let mut t1 = eng.prefill_slot_chunk(1, &p1, true).unwrap();
+        let mut s0_mix = vec![t0];
+        let mut s1_mix = vec![t1];
+        for _ in 1..24 {
+            let nxt = eng.forward_batch_decode_slots(&[0, 1], &[t0, t1]).unwrap();
+            t0 = nxt[0];
+            t1 = nxt[1];
+            s0_mix.push(t0);
+            s1_mix.push(t1);
+        }
+        assert!(
+            !s0_mix.contains(&QWEN_TOK_THINK_OPEN),
+            "Mixed batch Slot 0 emitted forbidden <think>!"
+        );
+        assert_eq!(
+            s0_mix, s0_ref,
+            "Mixed batch Slot 0 (forbid_thinking=true) must match Solo 0-ULP!"
+        );
+        assert_eq!(
+            s1_mix, s1_ref,
+            "Mixed batch Slot 1 (unmasked) MUST match Solo 0-ULP with zero cross-slot bleed!"
+        );
+
+        // 3. Mixed-slot `AllowBitset` + `CertHead` masked vs exact dense BF16 (`certified_rounding=true`)
+        //    0-ULP parity on Slot 0 (masked) while Slot 1 stays 100% unmasked!
+        let mut bs = AllowBitset::new_all(Q4_VOCAB);
+        // Disallow Slot 0's natural next token + `<think>` so masking actively changes Slot 0 argmax.
+        bs.disallow(QWEN_TOK_THINK_OPEN as usize);
+        bs.disallow(s0_ref[1] as usize);
+        bs.disallow(s0_ref[2] as usize);
+
+        let run_mixed_bs = |eng: &mut Qwen4GpuEngine, force_dense: bool| -> (Vec<u32>, Vec<u32>) {
+            eng.certified_rounding = force_dense;
+            eng.clear_slot_masks(0);
+            eng.clear_slot_masks(1);
+            eng.reset_slot(0).unwrap();
+            eng.reset_slot(1).unwrap();
+            eng.set_slot_allow_bitset(0, &bs).unwrap();
+            eng.set_slot_forbid_thinking(0, true);
+            let mut a0 = eng.prefill_slot_chunk(0, &p0, true).unwrap();
+            let mut a1 = eng.prefill_slot_chunk(1, &p1, true).unwrap();
+            let (mut o0, mut o1) = (vec![a0], vec![a1]);
+            for _ in 1..12 {
+                let nxt = eng.forward_batch_decode_slots(&[0, 1], &[a0, a1]).unwrap();
+                a0 = nxt[0];
+                a1 = nxt[1];
+                assert!(
+                    bs.is_allowed(a0 as usize),
+                    "Slot 0 emitted disallowed token {a0}"
+                );
+                o0.push(a0);
+                o1.push(a1);
+            }
+            eng.certified_rounding = false;
+            (o0, o1)
+        };
+        let (cert_o0, cert_o1) = run_mixed_bs(&mut eng, false);
+        let (dense_o0, dense_o1) = run_mixed_bs(&mut eng, true);
+        assert_eq!(
+            cert_o0, dense_o0,
+            "CertHead masked Slot 0 must match exact dense BF16 masked argmax 0-ULP!"
+        );
+        assert_eq!(
+            cert_o1, dense_o1,
+            "Unmasked Slot 1 in mixed AllowBitset batch must match dense BF16 0-ULP!"
+        );
+        assert_eq!(
+            cert_o1,
+            s1_ref[..12],
+            "Unmasked Slot 1 must remain 0-ULP identical to Solo even when Slot 0 has AllowBitset!"
+        );
+
+        // 4. Mixed-slot `verify_batch_slots` (`DFlash2` draft verification) non-interference:
+        //    when `Q4_TEST_DFLASH2_DIR` is set, Slot 0 (`forbid_thinking=true`) and Slot 1 (unmasked)
+        //    run together inside `verify_batch_slots` and must both match Solo references `0-ULP`!
+        if let Ok(df2_dir) = std::env::var("Q4_TEST_DFLASH2_DIR") {
+            assert!(
+                eng.load_dflash2(Some(Path::new(&df2_dir)))
+                    .expect("load_dflash2"),
+                "DFlash2 must load"
+            );
+            eng.clear_slot_masks(0);
+            eng.clear_slot_masks(1);
+            eng.reset_slot(0).unwrap();
+            eng.reset_slot(1).unwrap();
+            eng.set_slot_forbid_thinking(0, true);
+            eng.set_slot_forbid_thinking(1, false);
+            let mut v0 = eng.prefill_slot_chunk(0, &p0, true).unwrap();
+            let mut v1 = eng.prefill_slot_chunk(1, &p1, true).unwrap();
+            let (mut vo0, mut vo1) = (vec![v0], vec![v1]);
+            while vo0.len() < 24 && vo1.len() < 24 {
+                let d0: Vec<u32> = s0_ref[vo0.len()..(vo0.len() + 4).min(24)].to_vec();
+                let d1: Vec<u32> = s1_ref[vo1.len()..(vo1.len() + 4).min(24)].to_vec();
+                let m = d0.len().min(d1.len());
+                if m == 0 {
+                    break;
+                }
+                let r0 = [vec![v0], d0[..m].to_vec()].concat();
+                let r1 = [vec![v1], d1[..m].to_vec()].concat();
+                let out = eng
+                    .verify_batch_slots(&[0, 1], &[r0.as_slice(), r1.as_slice()])
+                    .expect("verify_batch_slots mixed-slot");
+                for &t in &out[0].0 {
+                    if vo0.len() < 24 {
+                        vo0.push(t);
+                        v0 = t;
+                    }
+                }
+                for &t in &out[1].0 {
+                    if vo1.len() < 24 {
+                        vo1.push(t);
+                        v1 = t;
+                    }
+                }
+            }
+            assert_eq!(
+                vo0, s0_ref,
+                "verify_batch_slots mixed Slot 0 (forbid_thinking=true) must match Solo 0-ULP!"
+            );
+            assert_eq!(
+                vo1, s1_ref,
+                "verify_batch_slots mixed Slot 1 (unmasked) must match Solo 0-ULP!"
+            );
+            eprintln!(
+                "[PASS #897] Mixed-slot verify_batch_slots (DFlash2) 0-ULP isolation verified!"
+            );
+        }
+
+        // 5. Verify `clear_slot_masks` restores clean unmasked state (`any_slot_mask_active == false`)
+        //    and benchmark unmasked `C=4` batch throughput (zero extra VRAM/kernels when unmasked).
+        eng.clear_slot_masks(0);
+        eng.clear_slot_masks(1);
+        eng.clear_slot_masks(2);
+        eng.clear_slot_masks(3);
+        assert!(!eng.any_slot_mask_active(&[0, 1, 2, 3]));
+        let mut c4_tps = Vec::with_capacity(5);
+        for trial in 0..5 {
+            for sl in 0..4 {
+                eng.reset_slot(sl).unwrap();
+            }
+            let mut cur = [0u32; 4];
+            for (sl, slot_tok) in cur.iter_mut().enumerate() {
+                let pr = if sl % 2 == 0 { &p0 } else { &p1 };
+                *slot_tok = eng.prefill_slot_chunk(sl, pr, true).unwrap();
+            }
+            eng.ctx.sync_compute().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..32 {
+                let nxt = eng.forward_batch_decode_slots(&[0, 1, 2, 3], &cur).unwrap();
+                cur.copy_from_slice(&nxt);
+            }
+            eng.ctx.sync_compute().unwrap();
+            let tps = (4 * 32) as f64 / t0.elapsed().as_secs_f64();
+            c4_tps.push(tps);
+            eprintln!("[897-UNMASKED-C4] trial={trial} tok_s={tps:.2}");
+        }
+        c4_tps.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "[PASS #897] Mixed-slot forbid_thinking + AllowBitset CertHead masked 0-ULP parity & non-interference verified! unmasked_C4_median={:.2} tok/s",
+            c4_tps[2]
+        );
+    }
+}

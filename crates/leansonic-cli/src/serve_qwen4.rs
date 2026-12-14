@@ -53,6 +53,8 @@ struct Q4Job {
     prompt: Vec<u32>,
     max_new: usize,
     starts_in_thinking: bool,
+    forbid_thinking: bool,
+    static_allow_bitset: Option<leansonic_core::grammar::AllowBitset>,
     reasoning_budget_tokens: Option<usize>,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
@@ -602,6 +604,8 @@ struct Q4PendingPrefill {
     wait_rounds: usize,
     max_new: usize,
     starts_in_thinking: bool,
+    forbid_thinking: bool,
+    static_allow_bitset: Option<leansonic_core::grammar::AllowBitset>,
     reasoning_budget_tokens: Option<usize>,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
@@ -644,6 +648,7 @@ struct Q4Active {
     emitted: usize,
     max_new: usize,
     in_thinking: bool,
+    forbid_thinking: bool,
     budget_guard: ReasoningBudgetGuard,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
@@ -680,6 +685,8 @@ fn emit_q4(a: &mut Q4Active) -> bool {
             }
             a.cur = QWEN_TOK_THINK_CLOSE;
             a.in_thinking = false;
+            // Issue #897: lock out `<think>` re-entry on this slot once its budget closes!
+            a.forbid_thinking = true;
         }
     }
     if a.events.send(Q4Event::Token(a.cur)).is_err() {
@@ -953,6 +960,8 @@ fn qwen4_scheduler(
                         wait_rounds: 0,
                         max_new: job_max_new,
                         starts_in_thinking: job.starts_in_thinking,
+                        forbid_thinking: job.forbid_thinking,
+                        static_allow_bitset: job.static_allow_bitset,
                         reasoning_budget_tokens: job.reasoning_budget_tokens,
                         cancel: job.cancel,
                         events: job.events,
@@ -1042,20 +1051,31 @@ fn qwen4_scheduler(
                 // TTFT never waits behind `(C - 1)` sequential prompt-end checkpoints!
                 let active_start = active.len();
                 for (p, tok) in folded_batch.into_iter().zip(toks) {
+                    gpu.set_slot_forbid_thinking(p.slot, p.forbid_thinking);
+                    if let Some(ref bs) = p.static_allow_bitset {
+                        let _ = gpu.set_slot_allow_bitset(p.slot, bs);
+                    } else {
+                        gpu.clear_slot_allow_bitset(p.slot);
+                    }
                     let mut a = Q4Active {
                         slot: p.slot,
                         cur: tok,
                         emitted: 0,
                         max_new: p.max_new,
                         in_thinking: p.starts_in_thinking,
+                        forbid_thinking: p.forbid_thinking,
                         budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                         cancel: p.cancel,
                         events: p.events,
                         hist: p.prompt,
                     };
                     if emit_q4(&mut a) {
+                        if a.forbid_thinking {
+                            gpu.set_slot_forbid_thinking(a.slot, true);
+                        }
                         active.push(a);
                     } else {
+                        gpu.clear_slot_masks(p.slot);
                         cache.release_completed(&gpu, p.slot, a.hist);
                     }
                 }
@@ -1071,26 +1091,38 @@ fn qwen4_scheduler(
                                 st.chunks_executed += 1;
                                 st.unchunked_prefills += 1;
                             }
+                            gpu.set_slot_forbid_thinking(p.slot, p.forbid_thinking);
+                            if let Some(ref bs) = p.static_allow_bitset {
+                                let _ = gpu.set_slot_allow_bitset(p.slot, bs);
+                            } else {
+                                gpu.clear_slot_allow_bitset(p.slot);
+                            }
                             let mut a = Q4Active {
                                 slot: p.slot,
                                 cur: tok,
                                 emitted: 0,
                                 max_new: p.max_new,
                                 in_thinking: p.starts_in_thinking,
+                                forbid_thinking: p.forbid_thinking,
                                 budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                                 cancel: p.cancel,
                                 events: p.events,
                                 hist: p.prompt,
                             };
                             if emit_q4(&mut a) {
+                                if a.forbid_thinking {
+                                    gpu.set_slot_forbid_thinking(a.slot, true);
+                                }
                                 cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
                                 active.push(a);
                             } else {
+                                gpu.clear_slot_masks(p.slot);
                                 cache.release_completed(&gpu, p.slot, a.hist);
                             }
                         }
                         Err(e) => {
                             let _ = p.events.send(Q4Event::Error(e));
+                            gpu.clear_slot_masks(p.slot);
                             cache.release_error(p.slot);
                         }
                     }
@@ -1171,21 +1203,32 @@ fn qwen4_scheduler(
                     }
                     if is_last {
                         // Issue #672: Deliver the first SSE token BEFORE `save_prompt_end` D2H.
+                        gpu.set_slot_forbid_thinking(p.slot, p.forbid_thinking);
+                        if let Some(ref bs) = p.static_allow_bitset {
+                            let _ = gpu.set_slot_allow_bitset(p.slot, bs);
+                        } else {
+                            gpu.clear_slot_allow_bitset(p.slot);
+                        }
                         let mut a = Q4Active {
                             slot: p.slot,
                             cur: tok,
                             emitted: 0,
                             max_new: p.max_new,
                             in_thinking: p.starts_in_thinking,
+                            forbid_thinking: p.forbid_thinking,
                             budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                             cancel: p.cancel,
                             events: p.events,
                             hist: p.prompt,
                         };
                         if emit_q4(&mut a) {
+                            if a.forbid_thinking {
+                                gpu.set_slot_forbid_thinking(a.slot, true);
+                            }
                             cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
                             active.push(a);
                         } else {
+                            gpu.clear_slot_masks(p.slot);
                             cache.release_completed(&gpu, p.slot, a.hist);
                         }
                     } else {
@@ -1284,15 +1327,20 @@ fn qwen4_scheduler(
                             }
                         }
                         if alive {
+                            if a.forbid_thinking && !gpu.slot_forbid_thinking(a.slot) {
+                                gpu.set_slot_forbid_thinking(a.slot, true);
+                            }
                             active.push(a);
                         } else {
                             let _ = spec_mode.demote_to_shared(&mut gpu);
+                            gpu.clear_slot_masks(a.slot);
                             cache.release_completed(&gpu, a.slot, a.hist);
                         }
                     }
                     Err(e) => {
                         let _ = spec_mode.demote_to_shared(&mut gpu);
                         let _ = a.events.send(Q4Event::Error(e));
+                        gpu.clear_slot_masks(a.slot);
                         cache.release_error(a.slot);
                         break;
                     }
@@ -1326,8 +1374,12 @@ fn qwen4_scheduler(
                                 }
                             }
                             if alive {
+                                if a.forbid_thinking && !gpu.slot_forbid_thinking(a.slot) {
+                                    gpu.set_slot_forbid_thinking(a.slot, true);
+                                }
                                 still.push(a);
                             } else {
+                                gpu.clear_slot_masks(a.slot);
                                 cache.release_completed(&gpu, a.slot, a.hist);
                             }
                         }
@@ -1336,6 +1388,7 @@ fn qwen4_scheduler(
                     Err(e) => {
                         for a in active.drain(..) {
                             let _ = a.events.send(Q4Event::Error(e.clone()));
+                            gpu.clear_slot_masks(a.slot);
                             cache.release_error(a.slot);
                         }
                         break;
@@ -1349,8 +1402,12 @@ fn qwen4_scheduler(
                             a.hist.push(a.cur);
                             a.cur = nt;
                             if emit_q4(&mut a) {
+                                if a.forbid_thinking && !gpu.slot_forbid_thinking(a.slot) {
+                                    gpu.set_slot_forbid_thinking(a.slot, true);
+                                }
                                 still.push(a);
                             } else {
+                                gpu.clear_slot_masks(a.slot);
                                 cache.release_completed(&gpu, a.slot, a.hist);
                             }
                         }
@@ -1359,6 +1416,7 @@ fn qwen4_scheduler(
                     Err(e) => {
                         for a in active.drain(..) {
                             let _ = a.events.send(Q4Event::Error(e.clone()));
+                            gpu.clear_slot_masks(a.slot);
                             cache.release_error(a.slot);
                         }
                         break;
@@ -1485,6 +1543,22 @@ impl ServingBackend for Qwen4BatchServingBackend {
             ));
         }
 
+        let static_allow_bitset = if matches!(
+            req.tool_choice,
+            Some(leansonic_core::serving::ToolChoice::None)
+        ) {
+            let mut bs =
+                leansonic_core::grammar::AllowBitset::new_all(leansonic_core::qwen4_gpu::Q4_VOCAB);
+            bs.disallow(leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN as usize);
+            bs.disallow(leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_CLOSE as usize);
+            if thinking_off {
+                bs.disallow(QWEN_TOK_THINK_OPEN as usize);
+            }
+            Some(bs)
+        } else {
+            None
+        };
+
         let (ev_tx, ev_rx) = mpsc::channel::<Q4Event>();
         {
             let tx = self
@@ -1495,6 +1569,8 @@ impl ServingBackend for Qwen4BatchServingBackend {
                 prompt: prompt_ids,
                 max_new,
                 starts_in_thinking: !thinking_off,
+                forbid_thinking: thinking_off,
+                static_allow_bitset,
                 reasoning_budget_tokens: req.reasoning_budget_tokens,
                 cancel: Arc::clone(&cancel),
                 events: ev_tx,
@@ -2160,6 +2236,8 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
             prompt: prompt.clone(),
             max_new: gen_tokens,
             starts_in_thinking: false,
+            forbid_thinking: false,
+            static_allow_bitset: None,
             reasoning_budget_tokens: None,
             cancel: Arc::clone(&cancel),
             events: ev_tx,
@@ -3169,6 +3247,7 @@ mod qwen4_668_tests {
             emitted: 0,
             max_new: 16,
             in_thinking: true,
+            forbid_thinking: false,
             budget_guard: ReasoningBudgetGuard::new(None),
             cancel: Arc::clone(&cancel),
             events: tx,
@@ -3201,6 +3280,7 @@ mod qwen4_668_tests {
             emitted: 0,
             max_new: 1000,
             in_thinking: true,
+            forbid_thinking: false,
             budget_guard: ReasoningBudgetGuard::new(None),
             cancel: Arc::clone(&cancel2),
             events: tx2,
@@ -3219,6 +3299,7 @@ mod qwen4_668_tests {
             emitted: 0,
             max_new: 16,
             in_thinking: true,
+            forbid_thinking: false,
             budget_guard: ReasoningBudgetGuard::new(Some(2)),
             cancel: Arc::new(AtomicBool::new(false)),
             events: tx3,
@@ -3226,9 +3307,18 @@ mod qwen4_668_tests {
         };
         assert!(emit_q4(&mut a3)); // 1st thinking token
         assert!(a3.in_thinking);
+        assert!(!a3.forbid_thinking);
         a3.cur = 301;
         assert!(emit_q4(&mut a3)); // 2nd thinking token -> emits 301 + injects `</think>`!
         assert!(!a3.in_thinking);
+        assert!(
+            a3.forbid_thinking,
+            "#897: closing ReasoningBudgetGuard must lock forbid_thinking=true on this slot"
+        );
+        assert!(
+            !a.forbid_thinking,
+            "#897: peer slot without budget close must keep forbid_thinking=false"
+        );
         assert_eq!(a3.cur, QWEN_TOK_THINK_CLOSE);
         let evs3: Vec<Q4Event> = rx3.try_iter().collect();
         assert!(matches!(evs3[0], Q4Event::Token(300)));

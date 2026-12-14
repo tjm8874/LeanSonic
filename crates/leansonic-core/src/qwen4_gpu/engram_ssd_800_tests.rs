@@ -2554,3 +2554,183 @@ fn bench_nvenc_kv_ceilings_803() {
         );
     }
 }
+
+/// Gate 3 + Gate 4 Blackwell GPU verification for Issue `#898`:
+/// Solo `C=1` `DFlash2` (`--engram-ssd` ON) Interleaved `ABBA` (`N = 5`) comparing:
+/// - Arm A (pre-`#898` baseline): `SsdVerifyGatherMode::Serial` + `anchor_prefetch = false`
+/// - Arm B (`#898` parallel + async anchor prefetch): default Linux `IoUring`/`WindowParallel` + `anchor_prefetch = true`
+///
+/// Also verifies `0-ULP` bit-exact token parity between Arm A, Arm B, and RAM `mmap` (`--engram-ssd` OFF).
+#[test]
+#[ignore = "requires Blackwell GPU + Qwen4 NVFP4 + DFlash2 + LEANSONIC_ENGRAM_SSD=1"]
+fn engram_ssd_solo_anchor_prefetch_abba_0ulp_898() {
+    use crate::engram_ssd::SsdVerifyGatherMode;
+    use crate::qwen_bpe::QwenBpeTokenizer;
+    use std::path::Path;
+    use std::time::Instant;
+
+    let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+    let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR").expect("Q4_TEST_DFLASH2_DIR");
+    let gen_toks: usize = std::env::var("Q4_898_GEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(192);
+    let n_abba: usize = std::env::var("Q4_898_ABBA_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
+
+    let tok_path = {
+        let direct = Path::new(&dir).join("tokenizer.json");
+        if direct.exists() {
+            direct
+        } else {
+            Path::new(&dir).join("tokenizer-compat/tokenizer.json")
+        }
+    };
+    let tok = QwenBpeTokenizer::load_from_file(&tok_path).expect("tok");
+    let prompt_text = concat!(
+        "<|im_start|>system\nYou are a concise, precise systems engineer.<|im_end|>\n",
+        "<|im_start|>user\nDesign a lock-free NVMe O_DIRECT ring buffer and explain the ",
+        "exact memory ordering, cache-line alignment, scatter-gather batching, and latency ",
+        "trade-offs in Rust with concrete code examples.<|im_end|>\n",
+        "<|im_start|>assistant\n<think>\n</think>\n"
+    );
+    let prompt = tok.encode(prompt_text);
+
+    let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), 4096).expect("load Q4");
+    eng.init_slots(1).expect("init_slots(1)");
+    assert!(
+        eng.load_dflash2(Some(Path::new(&df2_dir)))
+            .expect("load_dflash2"),
+        "DFlash2 must load"
+    );
+
+    let is_ssd = eng.engram_ssd_store().is_some();
+    let default_cfg = eng.engram_ssd_store().map(|st| st.verify_gather_config());
+
+    let run_once = |eng: &mut Qwen4GpuEngine, arm_b: bool| -> (f64, f64, f64, u64, usize) {
+        if let Some(st) = eng.engram_ssd_store() {
+            st.clear_cache();
+            if arm_b {
+                let (m, w, th) = default_cfg.unwrap();
+                st.set_verify_gather_config(m, w, th);
+                st.set_anchor_prefetch_enabled(true);
+            } else {
+                st.set_verify_gather_config(SsdVerifyGatherMode::Serial, 1, 8);
+                st.set_anchor_prefetch_enabled(false);
+            }
+            st.set_verify_telemetry(true);
+        }
+        eng.reset_slot(0).expect("reset_slot");
+        let mut cur = eng.prefill_slot_chunk(0, &prompt, true).expect("prefill");
+        if let Some(st) = eng.engram_ssd_store() {
+            let _ = st.take_verify_telemetry();
+        }
+        let mut hist = prompt.clone();
+        let mut emitted = 0usize;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut win_ms = Vec::new();
+        eng.ctx.sync_compute().unwrap();
+        let t_all = Instant::now();
+        while emitted < gen_toks {
+            let tw = Instant::now();
+            let em = eng
+                .spec_decode_slot_solo(0, &hist, cur, 7)
+                .expect("spec_decode");
+            win_ms.push(tw.elapsed().as_secs_f64() * 1e3);
+            for nt in em {
+                hist.push(cur);
+                cur = nt;
+                emitted += 1;
+                hash ^= (nt as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+                hash = hash.wrapping_mul(0x1000_0000_01b3);
+                if emitted >= gen_toks {
+                    break;
+                }
+            }
+        }
+        eng.ctx.sync_compute().unwrap();
+        let dt_s = t_all.elapsed().as_secs_f64();
+        let tok_s = emitted as f64 / dt_s;
+        win_ms.sort_by(|a, b| a.total_cmp(b));
+        let win_p50 = win_ms[win_ms.len() / 2];
+        let gather_sum_ms = eng
+            .engram_ssd_store()
+            .map(|st| {
+                st.take_verify_telemetry()
+                    .iter()
+                    .map(|x| x.gather_ns as f64 / 1e6)
+                    .sum::<f64>()
+            })
+            .unwrap_or(0.0);
+        (tok_s, win_p50, gather_sum_ms, hash, emitted)
+    };
+
+    // Warmup
+    let (_, _, _, ref_hash, ref_em) = run_once(&mut eng, true);
+    if !is_ssd {
+        // RAM mmap reference mode: run 3 trials and print parity hash + median tok/s.
+        let mut r_tps = Vec::new();
+        for i in 0..3 {
+            let (tps, wp50, _, h, em) = run_once(&mut eng, true);
+            assert_eq!(h, ref_hash, "RAM non-determinism on trial {i}");
+            assert_eq!(em, ref_em);
+            r_tps.push(tps);
+            eprintln!("[898-RAM] trial={i} tok_s={tps:.2} win_p50_ms={wp50:.3} hash={h:#018x}");
+        }
+        r_tps.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "[PASS #898-RAM] median_tok_s={:.2} parity_hash={ref_hash:#018x}",
+            r_tps[1]
+        );
+        return;
+    }
+
+    let mut a_tps = Vec::with_capacity(n_abba);
+    let mut b_tps = Vec::with_capacity(n_abba);
+    let mut a_gsum = Vec::with_capacity(n_abba);
+    let mut b_gsum = Vec::with_capacity(n_abba);
+    let mut b_wins = 0usize;
+    for i in 0..n_abba {
+        let ((ta, wa, ga, ha, ea), (tb, wb, gb, hb, eb)) = if i % 2 == 0 {
+            let ra = run_once(&mut eng, false);
+            let rb = run_once(&mut eng, true);
+            (ra, rb)
+        } else {
+            let rb = run_once(&mut eng, true);
+            let ra = run_once(&mut eng, false);
+            (ra, rb)
+        };
+        assert_eq!(ha, ref_hash, "Arm A parity mismatch on trial {i}!");
+        assert_eq!(hb, ref_hash, "Arm B parity mismatch on trial {i}!");
+        assert_eq!(ea, ref_em);
+        assert_eq!(eb, ref_em);
+        if tb > ta {
+            b_wins += 1;
+        }
+        eprintln!(
+            "[898-ABBA] pair={i} A(Serial/no-prefetch)={ta:.2} tok/s (win_p50={wa:.2}ms gather_sum={ga:.2}ms) | \
+             B(#898 Parallel+AnchorPrefetch)={tb:.2} tok/s (win_p50={wb:.2}ms gather_sum={gb:.2}ms) | \
+             delta={:+.2}% hash={hb:#018x}",
+            (tb / ta - 1.0) * 100.0
+        );
+        a_tps.push(ta);
+        b_tps.push(tb);
+        a_gsum.push(ga);
+        b_gsum.push(gb);
+    }
+    a_tps.sort_by(|x, y| x.total_cmp(y));
+    b_tps.sort_by(|x, y| x.total_cmp(y));
+    a_gsum.sort_by(|x, y| x.total_cmp(y));
+    b_gsum.sort_by(|x, y| x.total_cmp(y));
+    let med_a = a_tps[n_abba / 2];
+    let med_b = b_tps[n_abba / 2];
+    let med_ga = a_gsum[n_abba / 2];
+    let med_gb = b_gsum[n_abba / 2];
+    eprintln!(
+        "[PASS #898-SSD] ABBA {b_wins}/{n_abba} wins | A_med={med_a:.2} tok/s (gather={med_ga:.2}ms) -> \
+         B_med={med_b:.2} tok/s (gather={med_gb:.2}ms) | gain={:+.2}% | 0-ULP hash={ref_hash:#018x}",
+        (med_b / med_a - 1.0) * 100.0
+    );
+}
