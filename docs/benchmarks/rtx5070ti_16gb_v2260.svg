@@ -1,0 +1,249 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1060" viewBox="0 0 1600 1060">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1324"/>
+    </linearGradient>
+    <linearGradient id="goldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fde047"/>
+    </linearGradient>
+    <linearGradient id="cyanBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="emeraldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="purpleBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="slateBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SF Mono", "Menlo", "Monaco", monospace; }
+      .title { font-size: 25px; font-weight: 800; fill: #f8fafc; letter-spacing: -0.3px; }
+      .sub { font-size: 13px; fill: #94a3b8; }
+      .badge { font-size: 12px; font-weight: 800; fill: #0b1020; }
+      .secTitle { font-size: 16.5px; font-weight: 800; fill: #f1f5f9; }
+      .secSub { font-size: 12px; fill: #94a3b8; }
+      .kpiLabel { font-size: 12px; font-weight: 700; fill: #94a3b8; }
+      .kpiVal { font-size: 26px; font-weight: 800; fill: #f8fafc; }
+      .kpiSub { font-size: 11.5px; fill: #cbd5e1; }
+      .rowLabel { font-size: 13px; font-weight: 700; fill: #e2e8f0; }
+      .rowSub { font-size: 11px; fill: #94a3b8; }
+      .valText { font-size: 12.5px; font-weight: 800; fill: #f8fafc; }
+      .small { font-size: 11.5px; fill: #cbd5e1; }
+      .tiny { font-size: 10.5px; fill: #94a3b8; }
+      .tierTitle { font-size: 17px; font-weight: 800; fill: #f8fafc; }
+      .tierBig { font-size: 21px; font-weight: 800; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="1060" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <rect x="28" y="22" width="1544" height="82" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.5"/>
+  <rect x="44" y="34" width="298" height="24" rx="12" fill="url(#goldBar)"/>
+  <text x="193" y="50" text-anchor="middle" class="sans badge">RTX 5070 Ti 16GB REAL • v2.26.0</text>
+  <text x="358" y="52" class="sans title">16GB Blackwell Real-Hardware Benchmarks — Solo 195.6 (+7.5%), VMM CoW 9.56× &amp; TC QSA 2.10×</text>
+  <text x="46" y="84" class="sans sub">Physical NVIDIA GeForce RTX 5070 Ti 16GB (sm_120a, 70 SMs, 300 W) • Qwen4-35B-A3B • 100% 0-ULP • 0 OOM • memcheck 0 errors • 3,461 Lean 4 Theorems</text>
+
+  <!-- 4 Top KPI Cards -->
+  <rect x="28" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#10b981" stroke-width="1.4"/>
+  <text x="46" y="142" class="sans kpiLabel">Official NVFP4 Solo &amp; DFlash 2 (v2.26.0)</text>
+  <text x="46" y="178" class="sans kpiVal" fill="#34d399">195.6 <tspan font-size="13" fill="#cbd5e1">Solo</tspan> / 238.8 <tspan font-size="13" fill="#cbd5e1">DF2</tspan></text>
+  <text x="46" y="205" class="sans kpiSub">Solo beats Basalt (182) +7.5% ★ • DF2 +7.4%–7.6%</text>
+
+  <rect x="418" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="436" y="142" class="sans kpiLabel">16GB VMM CoW (#808) &amp; TC QSA (#870)</text>
+  <text x="436" y="178" class="sans kpiVal" fill="#fde047">9.56× <tspan font-size="13" fill="#cbd5e1">32K TTFT</tspan> / 2.10×</text>
+  <text x="436" y="205" class="sans kpiSub">C=4 32K TTFT 9.56× (0 OOM) • NVFP4 TC QSA 1.70–2.10×</text>
+
+  <rect x="808" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="826" y="142" class="sans kpiLabel">FLIST 3.0 bpw (40/40 VRAM Zero-Spill)</text>
+  <text x="826" y="178" class="sans kpiVal" fill="#38bdf8">450.0 <tspan font-size="13" fill="#cbd5e1">DF2</tspan> / 477.2 <tspan font-size="13" fill="#cbd5e1">C=4</tspan></text>
+  <text x="826" y="205" class="sans kpiSub">Zero-Spill Solo 179.5 • 16K 11,770 • 0 OOM • 0-ULP</text>
+
+  <rect x="1198" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="1216" y="142" class="sans kpiLabel">BF16 Engram SSD (#838) + io_uring (#834)</text>
+  <text x="1216" y="178" class="sans kpiVal" fill="#c084fc">2M – 20M <tspan font-size="14" fill="#cbd5e1">tokens</tspan></text>
+  <text x="1216" y="205" class="sans kpiSub">KLD -10.1% (BF16 SSD) • C=4 556.6 shared / 379.8 dist</text>
+
+  <!-- LEFT PANEL: Official NVFP4 v2.26.0 -->
+  <rect x="28" y="240" width="764" height="476" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="270" class="sans secTitle">1. Official NVFP4 on Physical RTX 5070 Ti 16GB (v2.26.0)</text>
+  <text x="48" y="290" class="sans secSub">432 MiB Async Stager + Prefix CUDA Graph + #870 NVFP4 TC QSA + #808 VMM CoW • 100% 0-ULP</text>
+
+  <rect x="590" y="258" width="14" height="10" rx="2" fill="url(#slateBar)"/>
+  <text x="610" y="267" class="sans tiny">v2.25.0</text>
+  <rect x="674" y="258" width="14" height="10" rx="2" fill="url(#emeraldBar)"/>
+  <text x="694" y="267" class="sans tiny">v2.26.0</text>
+
+  <!-- Bar 1: Solo prose -->
+  <text x="48" y="324" class="sans rowLabel">Solo Decode (prose)</text>
+  <text x="48" y="340" class="sans rowSub">Beats Basalt +7.5% ★</text>
+  <rect x="220" y="310" width="552" height="15" rx="4" fill="#1e293b"/>
+  <rect x="220" y="310" width="405" height="15" rx="4" fill="url(#slateBar)"/>
+  <text x="633" y="322" class="sans tiny" fill="#cbd5e1">192.5 (v2.25) / BS 182</text>
+  <rect x="220" y="329" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="329" width="490" height="21" rx="5" fill="url(#emeraldBar)"/>
+  <text x="232" y="344" class="sans valText" fill="#06281e">195.6 tok/s (+1.6% vs v2.25, +7.5% vs Basalt ★)</text>
+
+  <!-- Bar 2: DFlash2 struct -->
+  <text x="48" y="378" class="sans rowLabel">DFlash 2 (struct)</text>
+  <text x="48" y="394" class="sans rowSub">90.2% acc • 0 OOM</text>
+  <rect x="220" y="364" width="552" height="15" rx="4" fill="#1e293b"/>
+  <rect x="220" y="364" width="430" height="15" rx="4" fill="url(#slateBar)"/>
+  <text x="658" y="376" class="sans tiny" fill="#cbd5e1">222.4 tok/s (v2.25.0)</text>
+  <rect x="220" y="383" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="383" width="474" height="21" rx="5" fill="url(#goldBar)"/>
+  <text x="232" y="398" class="sans valText" fill="#0b1020">238.8 tok/s • +7.4% vs v2.25.0 (0-ULP)</text>
+
+  <!-- Bar 3: DFlash2 prose / conv -->
+  <text x="48" y="432" class="sans rowLabel">DFlash 2 (prose / conv)</text>
+  <text x="48" y="448" class="sans rowSub">59.6% prose acc</text>
+  <rect x="220" y="418" width="552" height="15" rx="4" fill="#1e293b"/>
+  <rect x="220" y="418" width="380" height="15" rx="4" fill="url(#slateBar)"/>
+  <text x="608" y="430" class="sans tiny" fill="#cbd5e1">186.6 prose / 171.8 conv</text>
+  <rect x="220" y="437" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="437" width="420" height="21" rx="5" fill="url(#goldBar)"/>
+  <text x="232" y="452" class="sans valText" fill="#0b1020">200.8 prose (+7.6%) / 171.8 conv (0-ULP)</text>
+
+  <!-- Bar 4: Batched C=4 -->
+  <text x="48" y="486" class="sans rowLabel">Batched C=4 MultiSeq</text>
+  <text x="48" y="502" class="sans rowSub">Shared / Distinct</text>
+  <rect x="220" y="472" width="552" height="15" rx="4" fill="#1e293b"/>
+  <rect x="220" y="472" width="350" height="15" rx="4" fill="url(#slateBar)"/>
+  <text x="578" y="484" class="sans tiny" fill="#cbd5e1">380.4 distinct (v2.25)</text>
+  <rect x="220" y="491" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="491" width="522" height="21" rx="5" fill="url(#purpleBar)"/>
+  <text x="232" y="506" class="sans valText" fill="#ffffff">556.6 shared (139.2/slot) • 379.8 distinct (0-ULP)</text>
+
+  <!-- Bar 5: 16K Cold Prefill -->
+  <text x="48" y="540" class="sans rowLabel">16K Cold Prefill</text>
+  <text x="48" y="556" class="sans rowSub">0-ULP Default / auto</text>
+  <rect x="220" y="526" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="526" width="530" height="21" rx="5" fill="url(#cyanBar)"/>
+  <text x="232" y="541" class="sans valText" fill="#082032">12,025.4 (0-ULP) • 12,261.9 (auto) • 16K Dec 145.2</text>
+
+  <!-- Bar 6: VMM CoW & TC QSA -->
+  <text x="48" y="586" class="sans rowLabel">VMM CoW &amp; TC QSA</text>
+  <text x="48" y="602" class="sans rowSub">#808 &amp; #870 (16GB)</text>
+  <rect x="220" y="576" width="552" height="21" rx="5" fill="#1e293b"/>
+  <rect x="220" y="576" width="540" height="21" rx="5" fill="url(#emeraldBar)"/>
+  <text x="232" y="591" class="sans valText" fill="#06281e">C=4 32K TTFT 9.56× / C=8 16K 7.11× • TC QSA 1.70–2.10×</text>
+
+  <!-- Callout inside Left Panel -->
+  <rect x="46" y="622" width="728" height="76" rx="10" fill="#17233d" stroke="#10b981" stroke-width="1"/>
+  <text x="62" y="644" class="sans rowLabel" fill="#34d399">v2.26.0 16GB Upgrades: #870 Direct-Decode TC QSA + #808 VMM CoW + #838 BF16 SSD</text>
+  <text x="62" y="666" class="sans small">• GeForce RTX 5070 Ti NVFP4 QSA microbench: 1.70× (b=1, 13.2 µs) / 2.10× (b=8, 29.9 µs) with 4 CTAs/SM.</text>
+  <text x="62" y="685" class="sans tiny">• #838 Original BF16 Engram on --engram-ssd cuts 3-domain KLD -10.05% at 0 B extra VRAM and 256 MiB RAM.</text>
+
+  <!-- RIGHT PANEL: FLIST 3.0 bpw Zero-Spill -->
+  <rect x="808" y="240" width="764" height="476" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="828" y="270" class="sans secTitle">2. FLIST 3.0 bpw (40/40 VRAM Zero-Spill) — 0 PCIe Expert Traffic</text>
+  <text x="828" y="290" class="sans secSub">40/40 layers resident on 16GB with DFlash 2 &amp; C=4 unlocked • 0 OOM • 100% 0-ULP</text>
+
+  <text x="828" y="330" class="sans rowLabel">FLIST DFlash 2 (struct)</text>
+  <text x="828" y="346" class="sans rowSub">40/40 VRAM Zero-Spill</text>
+  <rect x="1044" y="320" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="320" width="474" height="24" rx="6" fill="url(#goldBar)"/>
+  <text x="1281" y="337" text-anchor="middle" class="sans valText" fill="#0b1020">450.0 tok/s (cold 411.5) • 2.51× vs Solo • 0 OOM ★</text>
+
+  <text x="828" y="382" class="sans rowLabel">FLIST DFlash 2 (prose/conv)</text>
+  <text x="828" y="398" class="sans rowSub">16K→DF2: 188.5 tok/s</text>
+  <rect x="1044" y="372" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="372" width="330" height="24" rx="6" fill="url(#cyanBar)"/>
+  <text x="1056" y="389" class="sans valText" fill="#082032">247.7 prose / 220.4 conv (0-ULP, 0 OOM)</text>
+
+  <text x="828" y="434" class="sans rowLabel">FLIST Batched C=4</text>
+  <text x="828" y="450" class="sans rowSub">119.3 tok/s / slot • 0-ULP</text>
+  <rect x="1044" y="424" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="424" width="500" height="24" rx="6" fill="url(#purpleBar)"/>
+  <text x="1294" y="441" text-anchor="middle" class="sans valText" fill="#ffffff">477.2 tok/s aggregate (119.3 tok/s/slot, 5/5 wins)</text>
+
+  <text x="828" y="486" class="sans rowLabel">FLIST Solo / 16K Prefill</text>
+  <text x="828" y="502" class="sans rowSub">4-lane coop DP4A</text>
+  <rect x="1044" y="476" width="508" height="24" rx="6" fill="#1e293b"/>
+  <rect x="1044" y="476" width="460" height="24" rx="6" fill="url(#emeraldBar)"/>
+  <text x="1056" y="493" class="sans valText" fill="#06281e">Solo 179.5 • 16K Dec 164.6 • 16K PF 11,770</text>
+
+  <!-- Mode Comparison Box -->
+  <rect x="826" y="524" width="728" height="174" rx="10" fill="#142038" stroke="#38bdf8" stroke-width="1.1"/>
+  <text x="844" y="548" class="sans rowLabel" fill="#38bdf8">★ 16GB Mode Selection Guide (v2.26.0 — Both 100% 0-ULP &amp; memcheck 0 errors)</text>
+  <line x1="842" y1="560" x2="1538" y2="560" stroke="#253553" stroke-width="1"/>
+  <text x="844" y="582" class="sans rowLabel" fill="#34d399">1. Official NVFP4 + Bevy + VMM CoW + BF16 SSD (Best Fidelity &amp; Fastest Solo)</text>
+  <text x="844" y="602" class="sans small">• <tspan font-weight="800" fill="#fde047">KLD 0.0015</tspan> • Solo <tspan font-weight="800" fill="#34d399">195.6</tspan> (+7.5% vs Basalt) • DF2 <tspan font-weight="800" fill="#38bdf8">238.8 / 200.8</tspan> • C=4 <tspan font-weight="800" fill="#c084fc">556.6</tspan> shared</text>
+  <text x="844" y="622" class="sans tiny">• Add --engram-ssd --engram-ssd-source &lt;bf16&gt; for -10.1% KLD and 2M–20M parallel BasinKV serving.</text>
+  <text x="844" y="648" class="sans rowLabel" fill="#fde047">2. FLIST 3.0 bpw (40/40 VRAM Zero-Spill — Fastest 16GB DFlash 2 &amp; C=4)</text>
+  <text x="844" y="668" class="sans small">• Zero-Spill DFlash 2 <tspan font-weight="800" fill="#fde047">450.0</tspan> (struct) / <tspan font-weight="800" fill="#38bdf8">247.7</tspan> (prose) • C=4 <tspan font-weight="800" fill="#c084fc">477.2 tok/s</tspan> • 16K PF <tspan font-weight="800" fill="#34d399">11,770</tspan></text>
+  <text x="844" y="688" class="sans tiny">• Zero PCIe expert traffic; ideal for fast 16GB local coding and C=4 parallel dev loops.</text>
+
+  <!-- BOTTOM FULL-WIDTH PANEL: Host RAM Tier Matrix -->
+  <rect x="28" y="732" width="1544" height="296" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="762" class="sans secTitle">3. Parallel Context Ceiling Matrix by Host RAM Tier — 32 / 64 / 96 / 128 GB (RTX 5070 Ti 16GB)</text>
+  <text x="48" y="782" class="sans secSub">Engram NVMe SSD (#834 bounded io_uring + #838 BF16 source) frees 20.3–38.1 GiB RAM • #830 malloc_trim RSS guard + #861/#862 zero-copy NVMe park</text>
+
+  <!-- 32 GB -->
+  <rect x="46" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#f59e0b" stroke-width="1.4"/>
+  <rect x="46" y="798" width="364" height="36" rx="12" fill="#2a2215"/>
+  <text x="64" y="822" class="sans tierTitle" fill="#fde047">32 GB Host RAM</text>
+  <text x="394" y="821" text-anchor="end" class="sans small" fill="#fde047">SSD Required</text>
+  <text x="64" y="856" class="sans tiny" fill="#fca5a5">RAM Engram: ✕ OOM / Swap (33.2 &gt; 32 GB)</text>
+  <text x="64" y="886" class="sans tierBig" fill="#34d399">Up to ~3.2M tok <tspan font-size="12" fill="#cbd5e1">(18.5G KV)</tspan></text>
+  <rect x="64" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="78" y="920" class="sans rowLabel" fill="#38bdf8">Recommended Parallel (Zero Swap)</text>
+  <text x="78" y="940" class="sans valText" fill="#fde047">512K × 4 = 2M Total (11.25 GiB KV)</text>
+  <text x="64" y="974" class="sans small">• Single 1M context (5.63 GiB) fits cleanly</text>
+  <text x="64" y="994" class="sans tiny" fill="#fde047">• #834 io_uring SSD: 95.3% of RAM speed</text>
+
+  <!-- 64 GB -->
+  <rect x="426" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#10b981" stroke-width="1.4"/>
+  <rect x="426" y="798" width="364" height="36" rx="12" fill="#0f2922"/>
+  <text x="444" y="822" class="sans tierTitle" fill="#34d399">64 GB Host RAM</text>
+  <text x="774" y="821" text-anchor="end" class="sans small" fill="#34d399">Sweet Spot ★</text>
+  <text x="444" y="856" class="sans tiny" fill="#7dd3fc">RAM Engram: ○ ~5.4M tok (30.2 GiB KV)</text>
+  <text x="444" y="886" class="sans tierBig" fill="#34d399">Up to ~9.0M tok <tspan font-size="12" fill="#cbd5e1">(50.5G KV)</tspan></text>
+  <rect x="444" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="458" y="920" class="sans rowLabel" fill="#38bdf8">Recommended Parallel (Agent Swarm)</text>
+  <text x="458" y="940" class="sans valText" fill="#34d399">1M × 8 or 512K × 16 = 8M Total</text>
+  <text x="444" y="974" class="sans small">• SSD offload adds +67% KV (30.2→50.5 GiB)</text>
+  <text x="444" y="994" class="sans tiny" fill="#34d399">• #808 VMM CoW C=4 32K TTFT 9.56× (0 OOM)</text>
+
+  <!-- 96 GB -->
+  <rect x="806" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#38bdf8" stroke-width="1.4"/>
+  <rect x="806" y="798" width="364" height="36" rx="12" fill="#0f2338"/>
+  <text x="824" y="822" class="sans tierTitle" fill="#38bdf8">96 GB Host RAM</text>
+  <text x="1154" y="821" text-anchor="end" class="sans small" fill="#38bdf8">RAM / SSD Flex</text>
+  <text x="824" y="856" class="sans tiny" fill="#7dd3fc">RAM Engram: ○ ~11.1M tok (62.2 GiB KV)</text>
+  <text x="824" y="886" class="sans tierBig" fill="#38bdf8">Up to ~14.6M tok <tspan font-size="12" fill="#cbd5e1">(82.5G KV)</tspan></text>
+  <rect x="824" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="838" y="920" class="sans rowLabel" fill="#38bdf8">Recommended Parallel</text>
+  <text x="838" y="940" class="sans valText" fill="#38bdf8">1M × 10 (RAM) / 1M × 14 (SSD)</text>
+  <text x="824" y="974" class="sans small">• 10M tokens in pure RAM without SSD</text>
+  <text x="824" y="994" class="sans tiny" fill="#38bdf8">• Hot VRAM Basin is just 11.25 MiB/slot</text>
+
+  <!-- 128 GB -->
+  <rect x="1186" y="798" width="364" height="210" rx="12" fill="#141f38" stroke="#a855f7" stroke-width="1.4"/>
+  <rect x="1186" y="798" width="364" height="36" rx="12" fill="#23143d"/>
+  <text x="1204" y="822" class="sans tierTitle" fill="#c084fc">128 GB Host RAM</text>
+  <text x="1534" y="821" text-anchor="end" class="sans small" fill="#c084fc">Max Capacity</text>
+  <text x="1204" y="856" class="sans tiny" fill="#d8b4fe">RAM Engram: ○ ~16.8M tok (94.2 GiB KV)</text>
+  <text x="1204" y="886" class="sans tierBig" fill="#c084fc">Up to ~20.3M tok <tspan font-size="12" fill="#cbd5e1">(114.5G KV)</tspan></text>
+  <rect x="1204" y="900" width="328" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+  <text x="1218" y="920" class="sans rowLabel" fill="#c084fc">Recommended Parallel</text>
+  <text x="1218" y="940" class="sans valText" fill="#c084fc">1M × 16 (RAM) / 1M × 20 (SSD)</text>
+  <text x="1204" y="974" class="sans small">• 20M+ parallel context on one 16GB GPU</text>
+  <text x="1204" y="994" class="sans tiny" fill="#c084fc">• #846/#861/#862 SHA-NI streaming NVMe park</text>
+
+  <!-- Footer -->
+  <text x="28" y="1048" class="sans tiny">LeanSonic v2.26.0 (2026-12-14) • Receipts: docs/benchmarks/{rival_basalt_073_qwen4_20261214,vmm_cow_kv_808_20261213,nvfp4_tc_qsa_decode_870_20261214}.md • MIT License</text>
+  <text x="1572" y="1048" text-anchor="end" class="sans tiny">Real Hardware: NVIDIA GeForce RTX 5070 Ti 16GB (Driver 595.99.02, sm_120a)</text>
+</svg>

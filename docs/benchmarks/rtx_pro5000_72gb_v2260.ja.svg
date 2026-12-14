@@ -1,0 +1,213 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="980" viewBox="0 0 1600 980">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1324"/>
+    </linearGradient>
+    <linearGradient id="goldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fde047"/>
+    </linearGradient>
+    <linearGradient id="cyanBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="emeraldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="purpleBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="slateBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans JP", -apple-system, sans-serif; }
+      .mono { font-family: "SF Mono", "Menlo", "Monaco", monospace; }
+      .title { font-size: 22px; font-weight: 800; fill: #f8fafc; letter-spacing: -0.3px; }
+      .sub { font-size: 13px; fill: #94a3b8; }
+      .badge { font-size: 12px; font-weight: 800; fill: #0b1020; }
+      .secTitle { font-size: 16.5px; font-weight: 800; fill: #f1f5f9; }
+      .secSub { font-size: 12px; fill: #94a3b8; }
+      .kpiLabel { font-size: 12px; font-weight: 700; fill: #94a3b8; }
+      .kpiVal { font-size: 26px; font-weight: 800; fill: #f8fafc; }
+      .kpiSub { font-size: 11.5px; fill: #cbd5e1; }
+      .rowLabel { font-size: 13px; font-weight: 700; fill: #e2e8f0; }
+      .rowSub { font-size: 11px; fill: #94a3b8; }
+      .valText { font-size: 12.5px; font-weight: 800; fill: #f8fafc; }
+      .small { font-size: 11.5px; fill: #cbd5e1; }
+      .tiny { font-size: 10.5px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="980" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <rect x="28" y="22" width="1544" height="82" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.5"/>
+  <rect x="44" y="34" width="286" height="24" rx="12" fill="url(#cyanBar)"/>
+  <text x="187" y="50" text-anchor="middle" class="sans badge">RTX PRO 5000 72GB 実機計測 • v2.26.0</text>
+  <text x="344" y="52" class="sans title">ワークステーション Blackwell 実測 — #770 pc=6・#870 TC QSA・#871 KV 統合・#845 DMTP</text>
+  <text x="46" y="84" class="sans sub">NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs, 96 MiB L2, 300 W) • N=5 実機計測 • Lean 4 3,461 定理 (47 モジュール) • 0-ULP • memcheck 0 errors</text>
+
+  <!-- 4 Top KPI Cards -->
+  <rect x="28" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="46" y="142" class="sans kpiLabel">C=32 一括 DFlash 2（#770 pc=6 ★）</text>
+  <text x="46" y="178" class="sans kpiVal" fill="#c084fc">6,380 <tspan font-size="13" fill="#cbd5e1">dec</tspan> / 6,203 <tspan font-size="13" fill="#cbd5e1">E2E</tspan></text>
+  <text x="46" y="205" class="sans kpiSub">NVFP4 6,282 (BS pc=6 僅差 -0.4%) • pc=0 比 +85.9%</text>
+
+  <rect x="418" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#10b981" stroke-width="1.4"/>
+  <text x="436" y="142" class="sans kpiLabel">16K / 64K Cold Prefill (NVFP4 KV)</text>
+  <text x="436" y="178" class="sans kpiVal" fill="#34d399">29,937 <tspan font-size="13" fill="#cbd5e1">16K</tspan> / 28,389 <tspan font-size="13" fill="#cbd5e1">64K</tspan></text>
+  <text x="436" y="205" class="sans kpiSub">既定 0-ULP: 27,391 / 26,365 (Basalt 比 +3.0〜3.8% ★)</text>
+
+  <rect x="808" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="826" y="142" class="sans kpiLabel">長文 #870 TC QSA ＆ #871 KV 統合</text>
+  <text x="826" y="178" class="sans kpiVal" fill="#38bdf8">269.0 <tspan font-size="13" fill="#cbd5e1">128K</tspan> <tspan font-size="15" fill="#34d399">+17.8%</tspan></text>
+  <text x="826" y="205" class="sans kpiSub">Ink2 64K +27.7% • 16K Solo +4.3% / C=4 +5.6% (6/6)</text>
+
+  <rect x="1198" y="118" width="374" height="106" rx="12" fill="#131e36" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="1216" y="142" class="sans kpiLabel">Qwen3.8 DMTP (#845) ＆ 形式検証</text>
+  <text x="1216" y="178" class="sans kpiVal" fill="#fde047">3,461 <tspan font-size="13" fill="#cbd5e1">定理</tspan> / 336 <tspan font-size="13" fill="#cbd5e1">DMTP</tspan></text>
+  <text x="1216" y="205" class="sans kpiSub">47 モジュール (v2.25 比 +404) • 50/50 変異検出</text>
+
+  <!-- LEFT PANEL: v2.25 vs v2.26 Bar Chart -->
+  <rect x="28" y="240" width="800" height="536" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="270" class="sans secTitle">1. v2.25 → v2.26 実測進化（PRO 5000 72GB, 27 PRs）</text>
+  <text x="48" y="290" class="sans secSub">Qwen4-35B-A3B NVFP4 (20.1 GiB VRAM) ＋ Inkling-2-Mini ＋ Qwen3.8-Flash-Next • 既定 100% 0-ULP</text>
+
+  <rect x="652" y="258" width="14" height="10" rx="2" fill="url(#slateBar)"/>
+  <text x="672" y="267" class="sans tiny">v2.25.0</text>
+  <rect x="734" y="258" width="14" height="10" rx="2" fill="url(#emeraldBar)"/>
+  <text x="754" y="267" class="sans tiny">v2.26.0</text>
+
+  <!-- Group 1: C=32 Batched DFlash 2 (#770) -->
+  <text x="48" y="328" class="sans rowLabel">C=32 一括 DFlash 2</text>
+  <text x="48" y="344" class="sans rowSub">#770 pc=6 + 4Q 検証</text>
+  <rect x="236" y="314" width="564" height="16" rx="4" fill="#1e293b"/>
+  <rect x="236" y="314" width="330" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="574" y="326" class="sans tiny" fill="#cbd5e1">5,764 dec / 3,746 E2E (v2.25)</text>
+  <rect x="236" y="334" width="564" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="334" width="554" height="22" rx="5" fill="url(#purpleBar)"/>
+  <text x="248" y="350" class="sans valText" fill="#ffffff">6,380 INT8 / 6,282 NVFP4 dec • E2E 6,203 (+65.6% ★)</text>
+
+  <!-- Group 2: 64K Cold Prefill -->
+  <text x="48" y="394" class="sans rowLabel">64K / 16K Cold Prefill</text>
+  <text x="48" y="410" class="sans rowSub">NVFP4 KV (既定 / auto)</text>
+  <rect x="236" y="380" width="564" height="16" rx="4" fill="#1e293b"/>
+  <rect x="236" y="380" width="490" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="732" y="392" class="sans tiny" fill="#cbd5e1">26,183 (v2.25)</text>
+  <rect x="236" y="400" width="564" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="400" width="536" height="22" rx="5" fill="url(#emeraldBar)"/>
+  <text x="248" y="416" class="sans valText" fill="#06281e">64K: 26,365 既定 / 28,274 auto • 16K: 27,391 / 29,752</text>
+
+  <!-- Group 3: 128K Bounded KV Merge (#871) -->
+  <text x="48" y="460" class="sans rowLabel">128K / 64K 有界 KV 統合</text>
+  <text x="48" y="476" class="sans rowSub">#871 統合 + SSD 想起</text>
+  <rect x="236" y="446" width="564" height="16" rx="4" fill="#1e293b"/>
+  <rect x="236" y="446" width="350" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="594" y="458" class="sans tiny" fill="#cbd5e1">228.4 (Q4 128K) / 167.0 (Ink2 64K)</text>
+  <rect x="236" y="466" width="564" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="466" width="526" height="22" rx="5" fill="url(#cyanBar)"/>
+  <text x="248" y="482" class="sans valText" fill="#082032">Q4 128K: 269.0 (+17.8%, -1.4G) • Ink2 64K: 213.3 (+27.7%)</text>
+
+  <!-- Group 4: 16K NVFP4 TC QSA (#870) -->
+  <text x="48" y="526" class="sans rowLabel">16K 直接デコード QSA</text>
+  <text x="48" y="542" class="sans rowSub">#870 HMMA 4 CTAs/SM</text>
+  <rect x="236" y="512" width="564" height="16" rx="4" fill="#1e293b"/>
+  <rect x="236" y="512" width="415" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="658" y="524" class="sans tiny" fill="#cbd5e1">258.1 Solo / 578.9 C=4</text>
+  <rect x="236" y="532" width="564" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="532" width="510" height="22" rx="5" fill="url(#emeraldBar)"/>
+  <text x="248" y="548" class="sans valText" fill="#06281e">269.2 Solo (+4.3%) • 686.2 DF2 (+3.4%) • 611.1 C=4 (+5.6%)</text>
+
+  <!-- Group 5: Qwen3.8 DMTP (#845) -->
+  <text x="48" y="592" class="sans rowLabel">Qwen3.8-FN DMTP (#845)</text>
+  <text x="48" y="608" class="sans rowSub">追加頭 VRAM 0 B</text>
+  <rect x="236" y="578" width="564" height="16" rx="4" fill="#1e293b"/>
+  <rect x="236" y="578" width="360" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="604" y="590" class="sans tiny" fill="#cbd5e1">284.0 JSON / 242.4 Code (MTP)</text>
+  <rect x="236" y="598" width="564" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="598" width="512" height="22" rx="5" fill="url(#goldBar)"/>
+  <text x="248" y="614" class="sans valText" fill="#0b1020">336.0 JSON (+18.3%, 7.11 t/w) • 253.6 Code (+4.6%, 0-ULP)</text>
+
+  <!-- Group 6: SuffixDrafter & Engram SSD (#841/#834/#838) -->
+  <text x="48" y="654" class="sans rowLabel">コード編集 ＆ Engram SSD</text>
+  <text x="48" y="670" class="sans rowSub">#841 / #834 / #838</text>
+  <rect x="236" y="644" width="564" height="22" rx="5" fill="#1e293b"/>
+  <rect x="236" y="644" width="538" height="22" rx="5" fill="url(#cyanBar)"/>
+  <text x="248" y="660" class="sans valText" fill="#082032">Code-Edit 978.4 (+18.9%) • io_uring 1,408 (+10.4%) • BF16 KLD -10.1%</text>
+
+  <!-- Callout -->
+  <rect x="48" y="688" width="760" height="72" rx="10" fill="#17233d" stroke="#38bdf8" stroke-width="1"/>
+  <text x="64" y="710" class="sans rowLabel" fill="#38bdf8">Single-Flight ＆ VMM CoW 並列サービング（#829, #808, 全点 0-ULP）</text>
+  <text x="64" y="732" class="sans small">• PRO 5000 C=16 32K+128: <tspan font-weight="800" fill="#34d399">TTFT p95 13.26× / Total 10.43×</tspan> • VMM CoW C=8 32K: <tspan font-weight="800" fill="#c084fc">-1,260 MiB (-84.0%, 6.25× 重複排除)</tspan></text>
+  <text x="64" y="751" class="sans tiny">• C=1 Solo は 298.7 NVFP4 / 298.3 INT8（Basalt 比 +14.0〜15.1%）• DFlash 2 INT8 struct 1,040.6 / NVFP4 prose 374.0</text>
+
+  <!-- RIGHT PANEL: 4 v2.26.0 Engineering Pillars -->
+  <rect x="844" y="240" width="728" height="536" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="864" y="270" class="sans secTitle">2. v2.26.0（27 PRs）Blackwell カーネル・サービング ＆ 形式検証</text>
+  <text x="864" y="290" class="sans secSub">全カーネル sm_120a / sm_121a 検証済み • STACK: 0 • LOCAL: 0 • 100% 0-ULP</text>
+
+  <rect x="862" y="308" width="692" height="104" rx="10" fill="#142038" stroke="#a855f7" stroke-width="1.2"/>
+  <rect x="876" y="320" width="96" height="22" rx="6" fill="#3b0764"/>
+  <text x="924" y="335" text-anchor="middle" class="mono tiny" fill="#c084fc">#770 / #870</text>
+  <text x="984" y="336" class="sans rowLabel" fill="#c084fc">ゼロコピー共有プレフィックス pc=6 ＆ NVFP4 TC QSA 直接デコード</text>
+  <text x="876" y="362" class="sans small">• #770: 共有プレフィックス KV 複製 0 B＋4Q 検証＋2行 GDN で <tspan font-weight="800" fill="#c084fc">C=32 6,380 dec / 6,203 E2E</tspan>。</text>
+  <text x="876" y="382" class="sans small">• #870: SMEM 協調 Q＋HMMA.16816 (4 CTAs/SM) で <tspan font-weight="800" fill="#34d399">QSA 1.68×〜2.10×</tspan>・16K +4.3〜5.6%。</text>
+  <text x="876" y="400" class="sans tiny">• 参照カウント安全な所有者昇格・VMM CoW 巻き戻し・短文脈ゼロ退行スパースゲート完備。</text>
+
+  <rect x="862" y="424" width="692" height="104" rx="10" fill="#142038" stroke="#38bdf8" stroke-width="1.2"/>
+  <rect x="876" y="436" width="96" height="22" rx="6" fill="#0c4a6e"/>
+  <text x="924" y="451" text-anchor="middle" class="mono tiny" fill="#38bdf8">#871 / #845</text>
+  <text x="984" y="452" class="sans rowLabel" fill="#38bdf8">重複度重み付き Cosine KV 統合＋SSD 想起 ＆ Qwen3.8 DMTP</text>
+  <text x="876" y="478" class="sans small">• #871: log(w_j) KV 統合で <tspan font-weight="800" fill="#38bdf8">KV VRAM 54.1× 圧縮</tspan>、SSD 想起で 128K/64K Needle 2/2 PASS。</text>
+  <text x="876" y="498" class="sans small">• #845: 5層 Qwen3.8 DMTP は本体 Q4 lm_head 共用（<tspan font-weight="800" fill="#fde047">追加 VRAM 0 B</tspan>・1.33 ms ドラフト・+18.3%）。</text>
+  <text x="876" y="516" class="sans tiny">• いずれもオプトイン（--bounded-kv merge / --drafter）で既定 OFF 0-ULP 不変を Lean 証明済み。</text>
+
+  <rect x="862" y="540" width="692" height="104" rx="10" fill="#142038" stroke="#10b981" stroke-width="1.2"/>
+  <rect x="876" y="552" width="96" height="22" rx="6" fill="#064e3b"/>
+  <text x="924" y="567" text-anchor="middle" class="mono tiny" fill="#34d399">#838 / #834</text>
+  <text x="984" y="568" class="sans rowLabel" fill="#34d399">原版 BF16 Engram SSD・Linux io_uring ＆ VMM CoW サービング</text>
+  <text x="876" y="594" class="sans small">• #838: --engram-ssd-source BF16 で KLD <tspan font-weight="800" fill="#34d399">-10.05%</tspan>（日本語 Top-1 +1.24 pp）＆ 16K PF +3.55%。</text>
+  <text x="876" y="614" class="sans small">• #834: 有界 io_uring で C=32 SSD 検証 <tspan font-weight="800" fill="#34d399">+10.40%</tspan>（RAM の 95.3% 速度・スレッド 0 本）。</text>
+  <text x="876" y="632" class="sans tiny">• #829 Single-Flight・#808 VMM CoW・#841 SuffixDrafter (+18.9% code_edit)・#846/#861/#862 NVMe 退避。</text>
+
+  <rect x="862" y="656" width="692" height="104" rx="10" fill="#142038" stroke="#f59e0b" stroke-width="1.2"/>
+  <rect x="876" y="668" width="96" height="22" rx="6" fill="#451a03"/>
+  <text x="924" y="683" text-anchor="middle" class="mono tiny" fill="#fde047">#761 / #824</text>
+  <text x="984" y="684" class="sans rowLabel" fill="#fde047">形式検証 +404 定理拡張 ＆ Factory v0.11 機械ゲート同期</text>
+  <text x="876" y="710" class="sans small">• #761: 残存 8 関数の vram_admission 64-bit 精錬証明を完了＆ try_reserve 桁あふれ修正。</text>
+  <text x="876" y="730" class="sans small">• #824/#775/#776: MetaM 忠実度検査＆<tspan font-weight="800" fill="#fde047">変異 50/50 撃墜</tspan> • #832 Velvet/ProofWright • #840 FP32 GDN。</text>
+  <text x="876" y="748" class="sans tiny">• #804 PCTree 監査・#805 FlipQuant 51,200 タイル監査・#803 NVENC 無損失 KV・#830 malloc_trim RSS。</text>
+
+  <!-- BOTTOM FULL-WIDTH BAR -->
+  <rect x="28" y="792" width="1544" height="156" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="822" class="sans secTitle">3. 形式検証ゲート ＆ ワークステーション構成サマリー（v2.26.0 — 3,461 定理達成）</text>
+
+  <rect x="48" y="840" width="364" height="88" rx="10" fill="#142038" stroke="#334155" stroke-width="1"/>
+  <text x="64" y="864" class="sans rowLabel" fill="#38bdf8">VRAM 常駐 ＆ 超長文脈</text>
+  <text x="64" y="888" class="sans small">• VRAM 常駐量: <tspan font-weight="800" fill="#f8fafc">20.1 GiB</tspan>（40/40 全層常駐）</text>
+  <text x="64" y="910" class="sans small">• <tspan font-weight="800" fill="#34d399">1M 文脈</tspan> (28.6G) ＋ #871 O(1) 統合</text>
+
+  <rect x="428" y="840" width="364" height="88" rx="10" fill="#142038" stroke="#334155" stroke-width="1"/>
+  <text x="444" y="864" class="sans rowLabel" fill="#34d399">Gate 1: Lean 4 形式仕様</text>
+  <text x="444" y="888" class="sans small">• 47 モジュール計 <tspan font-weight="800" fill="#f8fafc">3,461 定理</tspan>（v2.25 比 +404）</text>
+  <text x="444" y="910" class="sans small">• 0 sorry • 独自公理 0 • 変異 50/50 撃墜</text>
+
+  <rect x="808" y="840" width="364" height="88" rx="10" fill="#142038" stroke="#334155" stroke-width="1"/>
+  <text x="824" y="864" class="sans rowLabel" fill="#c084fc">Gate 2: PTX ＆ SASS 監査</text>
+  <text x="824" y="888" class="sans small">• sm_120a / sm_121a: <tspan font-weight="800" fill="#34d399">STACK: 0 • LOCAL: 0</tspan></text>
+  <text x="824" y="910" class="sans small">• 奇数 UR LDGSTS: 0 • CALL.REL.NOINC: 0</text>
+
+  <rect x="1188" y="840" width="364" height="88" rx="10" fill="#142038" stroke="#334155" stroke-width="1"/>
+  <text x="1204" y="864" class="sans rowLabel" fill="#fde047">Gate 3: サニタイザ ＆ 厳密一致</text>
+  <text x="1204" y="888" class="sans small">• memcheck --padding 65536: <tspan font-weight="800" fill="#34d399">0 errors</tspan></text>
+  <text x="1204" y="910" class="sans small">• Solo == DF2 == pc=6 == DMTP: 0-ULP</text>
+
+  <text x="28" y="968" class="sans tiny">LeanSonic v2.26.0 (2026-12-14) • レシート: docs/benchmarks/rival_basalt_073_qwen4_20261214.{md,json} (#770/#870/#871/#845) • MIT License</text>
+  <text x="1572" y="968" text-anchor="end" class="sans tiny">実機計測: NVIDIA RTX PRO 5000 72GB Blackwell (Driver 595.99.02, sm_120a)</text>
+</svg>
