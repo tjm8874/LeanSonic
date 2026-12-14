@@ -992,7 +992,19 @@ impl StreamingDiskEvictor {
         staging_bytes: usize,
         yield_interval_ms: u64,
     ) -> Result<Self, String> {
+        Self::open_checked(dir, staging_bytes, yield_interval_ms, true)
+    }
+
+    /// Opens a `StreamingDiskEvictor` with `#683` fail-closed Linux `statfs` `TMPFS_MAGIC` /
+    /// `RAMFS_MAGIC` validation before creating any directory on disk (`#846`).
+    pub fn open_checked(
+        dir: impl AsRef<Path>,
+        staging_bytes: usize,
+        yield_interval_ms: u64,
+        allow_volatile_fs: bool,
+    ) -> Result<Self, String> {
         let dir = dir.as_ref().to_path_buf();
+        check_backing_fs_not_volatile(&dir, allow_volatile_fs)?;
         fs::create_dir_all(&dir)
             .map_err(|e| format!("create streaming evict dir {}: {e}", dir.display()))?;
         let cap = staging_bytes.clamp(4096, MAX_EVICT_STAGING_BYTES);
@@ -1194,6 +1206,424 @@ impl StreamingDiskEvictor {
         }
         Ok(Some(payload.to_vec()))
     }
+
+    /// Streams an arbitrary-length byte payload (`total_bytes`) directly to NVMe in bounded
+    /// `<= staging_bytes` (`<= 32 MiB`) chunks (`#846`), issuing `POSIX_FADV_DONTNEED`,
+    /// chained per-chunk SHA-256 integrity footer, cooperative `on_yield` every `<= yield_interval_ms`,
+    /// and atomic `.tmp -> .evict.bin` commit (removing `.tmp` and marking `Aborted` on any error).
+    pub fn evict_stream_bytes(
+        &mut self,
+        session_id: u64,
+        total_bytes: usize,
+        mut read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
+        mut on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) -> Result<StreamingEvictReceipt, String> {
+        if self.state(session_id) == StreamingEvictState::Evicting {
+            return Err(format!("session {session_id} is already evicting"));
+        }
+        if total_bytes == 0 {
+            return Err("streaming disk eviction refuses empty 0-byte payload".to_string());
+        }
+        self.states
+            .insert(session_id, StreamingEvictState::Evicting);
+        let tmp = self.tmp_path(session_id);
+        let fin = self.final_path(session_id);
+
+        let res = (|| -> Result<StreamingEvictReceipt, String> {
+            let mut file = fs::File::create(&tmp)
+                .map_err(|e| format!("create evict tmp {}: {e}", tmp.display()))?;
+            let mut hdr = [0u8; 24];
+            hdr[0..8].copy_from_slice(EVICT_MAGIC);
+            hdr[8..16].copy_from_slice(&session_id.to_le_bytes());
+            hdr[16..24].copy_from_slice(&(total_bytes as u64).to_le_bytes());
+            file.write_all(&hdr)
+                .map_err(|e| format!("write evict header: {e}"))?;
+
+            let chunk_cap = self.staging_bytes;
+            let total_chunks = total_bytes.div_ceil(chunk_cap);
+            let mut file_off: u64 = 24;
+            let mut off = 0usize;
+            let mut chunks_written = 0usize;
+            let mut yield_count = 0usize;
+            let mut hash_accum = Vec::new();
+            let mut last_yield = std::time::Instant::now();
+
+            while off < total_bytes {
+                let take = (total_bytes - off).min(chunk_cap);
+                self.staging.resize(take, 0u8);
+                read_chunk(off, &mut self.staging[..take])?;
+                file.write_all(&self.staging[..take])
+                    .map_err(|e| format!("write evict chunk: {e}"))?;
+                evict_fadvise_dontneed(&file, file_off, take);
+                hash_accum.extend_from_slice(sha256_hex(&self.staging[..take]).as_bytes());
+                file_off += take as u64;
+                off += take;
+                chunks_written += 1;
+
+                if off < total_bytes
+                    && (last_yield.elapsed().as_millis() as u64 >= self.yield_interval_ms
+                        || chunks_written > 0)
+                {
+                    yield_count += 1;
+                    on_yield(StreamingEvictProgress {
+                        session_id,
+                        chunks_written,
+                        bytes_written: off,
+                        total_bytes,
+                        cells_freed: chunks_written,
+                        total_cells: total_chunks,
+                    })?;
+                    last_yield = std::time::Instant::now();
+                }
+            }
+
+            let payload_sha256 = sha256_hex(&hash_accum);
+            file.write_all(payload_sha256.as_bytes())
+                .map_err(|e| format!("write evict sha256 footer: {e}"))?;
+            file.sync_data()
+                .map_err(|e| format!("sync evict tmp: {e}"))?;
+            drop(file);
+            fs::rename(&tmp, &fin).map_err(|e| format!("commit evict file: {e}"))?;
+
+            Ok(StreamingEvictReceipt {
+                session_id,
+                total_bytes,
+                total_cells: total_chunks,
+                chunks_written,
+                yield_count,
+                payload_sha256,
+            })
+        })();
+
+        match res {
+            Ok(receipt) => {
+                self.states
+                    .insert(session_id, StreamingEvictState::Committed);
+                Ok(receipt)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                self.states.insert(session_id, StreamingEvictState::Aborted);
+                Err(e)
+            }
+        }
+    }
+
+    /// Restores a byte-streamed committed session with full chunk-chained SHA-256 verification
+    /// (`0-ULP`, fail-closed `Ok(None)` on any corruption/truncation/missing file; `#846`).
+    pub fn restore_stream_bytes(&self, session_id: u64) -> Result<Option<Vec<u8>>, String> {
+        self.restore_session(session_id, self.staging_bytes)
+    }
+
+    /// Removes a committed session's backing `.evict.bin` file and resets its state to `Idle`.
+    pub fn remove_session(&mut self, session_id: u64) {
+        let _ = fs::remove_file(self.final_path(session_id));
+        let _ = fs::remove_file(self.tmp_path(session_id));
+        self.states.remove(&session_id);
+    }
+}
+
+/// Prefix-indexed metadata record for a session stored on NVMe by `StreamingDiskParkStore` (`#846`).
+#[derive(Debug, Clone)]
+pub struct StreamedDiskParkEntry {
+    pub session_id: u64,
+    pub key: crate::sticky_slot::PromptParkKey,
+    pub tokens: Vec<u32>,
+    pub kv_bytes_len: usize,
+    pub rec_bytes_len: usize,
+    pub total_bytes: usize,
+    pub payload_sha256: String,
+    pub last_used_tick: u64,
+}
+
+/// Serving-layer prefix-indexed NVMe prompt parking store backed by `StreamingDiskEvictor` (`#846`).
+///
+/// Enforces:
+/// - `#683` fail-closed Linux `statfs` `TMPFS_MAGIC` / `RAMFS_MAGIC` rejection.
+/// - `#615` bounded `<= 32 MiB` staging RAM + `POSIX_FADV_DONTNEED` + `100 ms` cooperative yield.
+/// - `#830` `AsyncDiskBudgetState` (`total_disk_bytes + queued_write_bytes + open_read_retained_bytes <= disk_budget_bytes`).
+/// - `0-ULP` chunk-chained SHA-256 verification on restore with fail-closed cold fallback on corruption.
+pub struct StreamingDiskParkStore {
+    evictor: StreamingDiskEvictor,
+    budget: AsyncDiskBudgetState,
+    next_session_id: u64,
+    tick: u64,
+    entries: Vec<StreamedDiskParkEntry>,
+    pub parks: u64,
+    pub restores: u64,
+    pub evictions: u64,
+    pub aborts: u64,
+    pub total_yields: u64,
+}
+
+impl StreamingDiskParkStore {
+    pub fn open_checked(
+        dir: impl AsRef<Path>,
+        disk_budget_bytes: usize,
+        staging_bytes: usize,
+        yield_interval_ms: u64,
+        allow_volatile_fs: bool,
+    ) -> Result<Self, String> {
+        let evictor = StreamingDiskEvictor::open_checked(
+            dir,
+            staging_bytes,
+            yield_interval_ms,
+            allow_volatile_fs,
+        )?;
+        Ok(Self {
+            evictor,
+            budget: AsyncDiskBudgetState {
+                total_disk_bytes: 0,
+                queued_write_bytes: 0,
+                open_read_retained_bytes: 0,
+                disk_budget_bytes,
+            },
+            next_session_id: 1,
+            tick: 0,
+            entries: Vec::new(),
+            parks: 0,
+            restores: 0,
+            evictions: 0,
+            aborts: 0,
+            total_yields: 0,
+        })
+    }
+
+    #[inline]
+    pub fn budget_state(&self) -> AsyncDiskBudgetState {
+        self.budget
+    }
+
+    #[inline]
+    pub fn staging_bytes(&self) -> usize {
+        self.evictor.staging_bytes()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Evicts oldest committed entries until `budget.can_admit_new_write(needed_bytes)` is satisfied.
+    fn evict_lru_for_write(&mut self, needed_bytes: usize) -> bool {
+        if self.budget.disk_budget_bytes == 0 || needed_bytes > self.budget.disk_budget_bytes {
+            return false;
+        }
+        while !self.budget.can_admit_new_write(needed_bytes) {
+            let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used_tick)
+            else {
+                return false;
+            };
+            let removed = self.entries.remove(lru_idx);
+            self.evictor.remove_session(removed.session_id);
+            self.budget.total_disk_bytes = self
+                .budget
+                .total_disk_bytes
+                .saturating_sub(removed.total_bytes);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+        self.budget.can_admit_new_write(needed_bytes)
+    }
+
+    /// Streams `(kv_bytes || rec_bytes)` directly to NVMe in `<= 32 MiB` bounded chunks under
+    /// `#830` budget accounting and `100 ms` cooperative yielding (`#846`).
+    pub fn stream_park_byte_stream(
+        &mut self,
+        key: crate::sticky_slot::PromptParkKey,
+        tokens: Vec<u32>,
+        kv_bytes_len: usize,
+        rec_bytes_len: usize,
+        read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
+        on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) -> Result<StreamingEvictReceipt, String> {
+        let total_bytes = kv_bytes_len
+            .checked_add(rec_bytes_len)
+            .ok_or_else(|| "streaming disk park total_bytes overflow".to_string())?;
+        if total_bytes == 0 {
+            return Err("streaming disk park refuses empty snapshot".to_string());
+        }
+        if !self.evict_lru_for_write(total_bytes) {
+            return Err(format!(
+                "streaming disk park budget exhausted: need {total_bytes} B, accounted {} / {} B",
+                self.budget.accounted_bytes(),
+                self.budget.disk_budget_bytes,
+            ));
+        }
+
+        // Remove any prior identical key+tokens entry before reserving new write.
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.key == key && e.tokens == tokens)
+        {
+            let old = self.entries.remove(pos);
+            self.evictor.remove_session(old.session_id);
+            self.budget.total_disk_bytes =
+                self.budget.total_disk_bytes.saturating_sub(old.total_bytes);
+        }
+
+        let sid = self.next_session_id;
+        self.next_session_id = self.next_session_id.saturating_add(1);
+        self.budget.queued_write_bytes = self.budget.queued_write_bytes.saturating_add(total_bytes);
+
+        let res = self
+            .evictor
+            .evict_stream_bytes(sid, total_bytes, read_chunk, on_yield);
+
+        // Always release queued write reservation regardless of success/abort.
+        self.budget.queued_write_bytes = self.budget.queued_write_bytes.saturating_sub(total_bytes);
+
+        match res {
+            Ok(receipt) => {
+                self.tick = self.tick.saturating_add(1);
+                self.budget.total_disk_bytes =
+                    self.budget.total_disk_bytes.saturating_add(total_bytes);
+                self.parks = self.parks.saturating_add(1);
+                self.total_yields = self.total_yields.saturating_add(receipt.yield_count as u64);
+                self.entries.push(StreamedDiskParkEntry {
+                    session_id: sid,
+                    key,
+                    tokens,
+                    kv_bytes_len,
+                    rec_bytes_len,
+                    total_bytes,
+                    payload_sha256: receipt.payload_sha256.clone(),
+                    last_used_tick: self.tick,
+                });
+                Ok(receipt)
+            }
+            Err(e) => {
+                self.aborts = self.aborts.saturating_add(1);
+                Err(e)
+            }
+        }
+    }
+
+    /// Peeks the longest matching prefix length stored in this streaming NVMe park store (`#846`).
+    pub fn peek_longest_prefix_len(
+        &self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+    ) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.key.model_sha == model_sha
+                    && e.key.quant_mode == quant_mode
+                    && e.key.loop_adapter_sha == loop_adapter_sha
+                    && e.key.loop_passes == loop_passes
+                    && e.tokens.len() < prompt.len()
+                    && prompt.starts_with(&e.tokens)
+            })
+            .map(|e| e.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Restores the longest matching prefix snapshot from NVMe with full chunk-chained SHA-256
+    /// verification (`0-ULP`). Returns `Ok(None)` on miss or any integrity/IO failure (fail-closed).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn restore_longest_prefix_respelled_matching(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+        dec: Option<&dyn crate::sticky_slot::TokenByteDecoder>,
+        mut filter: impl FnMut(&StreamedDiskParkEntry) -> bool,
+    ) -> Result<
+        Option<(
+            usize,
+            crate::sticky_slot::ParkedPromptSnapshot,
+            Option<Vec<u32>>,
+        )>,
+        String,
+    > {
+        let mut best: Option<(usize, usize, Option<Vec<u32>>)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.key.model_sha != model_sha
+                || e.key.quant_mode != quant_mode
+                || e.key.loop_adapter_sha != loop_adapter_sha
+                || e.key.loop_passes != loop_passes
+                || !filter(e)
+            {
+                continue;
+            }
+            if e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens) {
+                let len = e.tokens.len();
+                if best.as_ref().is_none_or(|b| len > b.1) {
+                    best = Some((idx, len, None));
+                }
+            } else if let Some(d) = dec {
+                let m = crate::sticky_slot::reconcile_respelled_prefix(&e.tokens, prompt, d);
+                if m.held_end == e.tokens.len() && m.prompt_end < prompt.len() {
+                    let mut eff =
+                        Vec::with_capacity(e.tokens.len() + (prompt.len() - m.prompt_end));
+                    eff.extend_from_slice(&e.tokens);
+                    eff.extend_from_slice(&prompt[m.prompt_end..]);
+                    let reuse_len = e.tokens.len();
+                    if best.as_ref().is_none_or(|b| reuse_len > b.1) {
+                        best = Some((idx, reuse_len, Some(eff)));
+                    }
+                }
+            }
+        }
+        let Some((idx, reuse_len, eff)) = best else {
+            return Ok(None);
+        };
+        let sid = self.entries[idx].session_id;
+        let kv_len = self.entries[idx].kv_bytes_len;
+        let rec_len = self.entries[idx].rec_bytes_len;
+        let tot = self.entries[idx].total_bytes;
+
+        self.budget.open_read_retained_bytes =
+            self.budget.open_read_retained_bytes.saturating_add(tot);
+        let raw_opt = self.evictor.restore_stream_bytes(sid);
+        self.budget.open_read_retained_bytes =
+            self.budget.open_read_retained_bytes.saturating_sub(tot);
+
+        let Some(raw) = raw_opt? else {
+            // Fail-closed: purge corrupted/missing entry so future requests fall back cleanly.
+            let bad = self.entries.remove(idx);
+            self.evictor.remove_session(bad.session_id);
+            self.budget.total_disk_bytes =
+                self.budget.total_disk_bytes.saturating_sub(bad.total_bytes);
+            return Ok(None);
+        };
+        if raw.len() != kv_len + rec_len {
+            let bad = self.entries.remove(idx);
+            self.evictor.remove_session(bad.session_id);
+            self.budget.total_disk_bytes =
+                self.budget.total_disk_bytes.saturating_sub(bad.total_bytes);
+            return Ok(None);
+        }
+        self.tick = self.tick.saturating_add(1);
+        self.entries[idx].last_used_tick = self.tick;
+        self.restores = self.restores.saturating_add(1);
+        let kv_bytes = raw[..kv_len].to_vec();
+        let recurrent_bytes = raw[kv_len..].to_vec();
+        Ok(Some((
+            reuse_len,
+            crate::sticky_slot::ParkedPromptSnapshot {
+                kv_bytes,
+                recurrent_bytes,
+            },
+            eff,
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -1317,5 +1747,218 @@ mod streaming_evict_tests {
         assert!(!ram_gate_admits_after_writer_drain(400, 0, 500));
         assert!(ram_gate_admits_after_writer_drain(400, 150, 500));
         assert!(!ram_gate_admits_after_writer_drain(400, 99, 500));
+    }
+
+    #[test]
+    fn streaming_disk_park_store_routing_budget_abort_corruption_and_tmpfs_846() {
+        use crate::sticky_slot::{
+            decide_prompt_park_route, PromptParkFit, PromptParkKey, PromptParkMode, PromptParkPool,
+            PromptParkRoute,
+        };
+
+        // 1. Typed PromptParkFit separation & routing truth table (mirrors Lean 4 #846)
+        let mut pool = PromptParkPool::new(1024);
+        assert!(pool.holds_total_budget(1024));
+        assert!(!pool.holds_total_budget(1025));
+        assert_eq!(pool.classify_fit(512), PromptParkFit::FitsNow);
+        assert_eq!(pool.classify_fit(1025), PromptParkFit::ExceedsTotalBudget);
+        let zero_pool = PromptParkPool::new(0);
+        assert_eq!(zero_pool.classify_fit(1), PromptParkFit::ExceedsTotalBudget);
+
+        // Occupy 700 B so 600 B fits total budget (<=1024) but requires LRU eviction (>324 free)
+        let k_fill = PromptParkKey::from_tokens("m", "nvfp4", &[1, 2, 3]);
+        assert!(pool.park(
+            k_fill,
+            vec![1, 2, 3],
+            crate::sticky_slot::ParkedPromptSnapshot {
+                kv_bytes: vec![0u8; 600],
+                recurrent_bytes: vec![0u8; 100],
+            }
+        ));
+        assert_eq!(pool.classify_fit(300), PromptParkFit::FitsNow);
+        assert_eq!(pool.classify_fit(600), PromptParkFit::FitsAfterEviction);
+        assert_eq!(pool.classify_fit(1200), PromptParkFit::ExceedsTotalBudget);
+
+        assert_eq!(
+            decide_prompt_park_route(
+                PromptParkMode::Auto,
+                PromptParkFit::ExceedsTotalBudget,
+                true
+            ),
+            PromptParkRoute::StreamDisk
+        );
+        assert_eq!(
+            decide_prompt_park_route(
+                PromptParkMode::Auto,
+                PromptParkFit::ExceedsTotalBudget,
+                false
+            ),
+            PromptParkRoute::Drop
+        );
+        assert_eq!(
+            decide_prompt_park_route(PromptParkMode::Auto, PromptParkFit::FitsAfterEviction, true),
+            PromptParkRoute::RamImage
+        );
+        assert_eq!(
+            decide_prompt_park_route(PromptParkMode::Stream, PromptParkFit::FitsNow, true),
+            PromptParkRoute::StreamDisk
+        );
+        assert_eq!(
+            decide_prompt_park_route(
+                PromptParkMode::Image,
+                PromptParkFit::ExceedsTotalBudget,
+                true
+            ),
+            PromptParkRoute::Drop
+        );
+        assert!(PromptParkMode::parse("auto").is_ok());
+        assert!(PromptParkMode::parse("stream").is_ok());
+        assert!(PromptParkMode::parse("image").is_ok());
+        assert!(PromptParkMode::parse("bogus").is_err());
+
+        // 2. StreamingDiskParkStore: bounded staging, 0-ULP roundtrip, LRU budget, abort, corruption
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_streaming_disk_park_846_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = StreamingDiskParkStore::open_checked(&dir, 40 * 1024, 8 * 1024, 1, true)
+            .expect("open store");
+        assert_eq!(store.staging_bytes(), 8 * 1024);
+
+        let kv1: Vec<u8> = (0..18 * 1024)
+            .map(|i| ((i * 17 + 3) & 0xff) as u8)
+            .collect();
+        let rec1: Vec<u8> = (0..6 * 1024)
+            .map(|i| ((i * 29 + 11) & 0xff) as u8)
+            .collect();
+        let mut combined1 = kv1.clone();
+        combined1.extend_from_slice(&rec1);
+        let toks1: Vec<u32> = (100..164).collect();
+        let k1 = PromptParkKey::from_tokens_with_loop("qwen4", "nvfp4", &toks1, "", 1);
+        let mut yield_hits = 0usize;
+        let rcpt = store
+            .stream_park_byte_stream(
+                k1.clone(),
+                toks1.clone(),
+                kv1.len(),
+                rec1.len(),
+                |off, dst| {
+                    dst.copy_from_slice(&combined1[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_prog| {
+                    yield_hits += 1;
+                    Ok(())
+                },
+            )
+            .expect("stream park 1");
+        assert!(
+            yield_hits >= 2,
+            "must yield across 8 KiB chunks of 24 KiB payload"
+        );
+        assert_eq!(rcpt.total_bytes, 24 * 1024);
+        assert_eq!(store.budget_state().total_disk_bytes, 24 * 1024);
+        assert_eq!(store.budget_state().queued_write_bytes, 0);
+
+        // 0-ULP prefix restore
+        let mut query1 = toks1.clone();
+        query1.push(999);
+        let (rlen, snap, eff) = store
+            .restore_longest_prefix_respelled_matching(
+                "qwen4",
+                "nvfp4",
+                &query1,
+                "",
+                1,
+                None,
+                |_| true,
+            )
+            .expect("restore ok")
+            .expect("must hit");
+        assert_eq!(rlen, toks1.len());
+        assert!(eff.is_none());
+        assert_eq!(snap.kv_bytes, kv1);
+        assert_eq!(snap.recurrent_bytes, rec1);
+        assert_eq!(store.budget_state().open_read_retained_bytes, 0);
+
+        // 3. Client disconnect / mid-eviction abort must clean `.tmp`, release budget, leave `len == 1`
+        let toks_abort: Vec<u32> = (500..564).collect();
+        let k_abort = PromptParkKey::from_tokens_with_loop("qwen4", "nvfp4", &toks_abort, "", 1);
+        let err = store
+            .stream_park_byte_stream(
+                k_abort,
+                toks_abort,
+                10 * 1024,
+                2 * 1024,
+                |_off, dst| {
+                    dst.fill(0xAB);
+                    Ok(())
+                },
+                |_prog| Err("client disconnected mid-eviction".to_string()),
+            )
+            .unwrap_err();
+        assert!(err.contains("disconnected"));
+        assert_eq!(store.aborts, 1);
+        assert_eq!(store.budget_state().queued_write_bytes, 0);
+        assert_eq!(store.len(), 1);
+
+        // 4. Disk budget exhaustion fails closed cleanly
+        let toks_huge: Vec<u32> = (700..764).collect();
+        let k_huge = PromptParkKey::from_tokens_with_loop("qwen4", "nvfp4", &toks_huge, "", 1);
+        assert!(store
+            .stream_park_byte_stream(
+                k_huge,
+                toks_huge,
+                50 * 1024,
+                1024,
+                |_, _| Ok(()),
+                |_| Ok(()),
+            )
+            .is_err());
+
+        // 5. Bit-flip corruption on disk must fail closed (Ok(None) + purge)
+        let fin_path = dir.join(format!("sess_{:016x}.evict.bin", 1u64));
+        let mut corrupt = fs::read(&fin_path).expect("read committed file");
+        corrupt[40] ^= 0x01;
+        fs::write(&fin_path, &corrupt).expect("write flipped byte");
+        let after_corrupt = store
+            .restore_longest_prefix_respelled_matching(
+                "qwen4",
+                "nvfp4",
+                &query1,
+                "",
+                1,
+                None,
+                |_| true,
+            )
+            .expect("corrupt restore fails closed to Ok(None)");
+        assert!(after_corrupt.is_none(), "1-bit flip must fail closed");
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.budget_state().total_disk_bytes, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+
+        // 6. On Linux, StreamingDiskParkStore::open_checked(..., false) must reject /dev/shm tmpfs
+        #[cfg(target_os = "linux")]
+        {
+            let shm_probe = Path::new("/dev/shm").join(format!(
+                "leansonic_stream_park_tmpfs_846_{}",
+                std::process::id()
+            ));
+            if probe_linux_statfs_type(Path::new("/dev/shm")) == Some(TMPFS_MAGIC) {
+                let err = StreamingDiskParkStore::open_checked(
+                    &shm_probe,
+                    1024 * 1024 * 1024,
+                    MAX_EVICT_STAGING_BYTES,
+                    100,
+                    false,
+                )
+                .err()
+                .expect("StreamingDiskParkStore must fail-closed on tmpfs");
+                assert!(err.contains("tmpfs"));
+                assert!(!shm_probe.exists());
+            }
+        }
     }
 }

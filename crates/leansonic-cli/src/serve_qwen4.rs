@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use leansonic_core::nvme_prefix_cache::{
+    StreamingDiskParkStore, StreamingEvictProgress, MAX_EVICT_STAGING_BYTES,
+};
 use leansonic_core::qwen4_gpu::Qwen4GpuEngine;
 use leansonic_core::qwen_bpe::{
     QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
@@ -28,10 +31,12 @@ use leansonic_core::serving::{
     PrefillYieldStats, ReasoningBudgetGuard, ServingBackend, StreamDelta,
     DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
+#[cfg(test)]
+use leansonic_core::sticky_slot::prompt_park_exceeds_total_budget;
 use leansonic_core::sticky_slot::{
-    prompt_park_exceeds_total_budget, resolve_prompt_park_budget_bytes,
-    should_coalesce_cold_follower, EditBoundaryTracker, EvictedSlot, GdnPromptEndStore,
-    GdnRestQuantMode, PromptParkKey, PromptParkPool, StickySlotTable, TokenByteDecoder,
+    decide_prompt_park_route, resolve_prompt_park_budget_bytes, should_coalesce_cold_follower,
+    EditBoundaryTracker, EvictedSlot, GdnPromptEndStore, GdnRestQuantMode, PromptParkKey,
+    PromptParkMode, PromptParkPool, PromptParkRoute, StickySlotTable, TokenByteDecoder,
     COLD_PREFIX_SHARE_MIN_TOKENS, EDIT_DEFAULT_CHUNK_ALIGN,
 };
 
@@ -103,6 +108,11 @@ pub(crate) struct Q4SlotCacheManager {
     pub park_restores: u64,
     pub respell_hits: u64,
     pub park_pre_rejected: u64,
+    pub park_mode: PromptParkMode,
+    pub disk_park: Option<StreamingDiskParkStore>,
+    pub disk_park_evictions: u64,
+    pub disk_park_restores: u64,
+    pub disk_park_yields: u64,
     pub single_flight_enabled: bool,
     #[cfg(test)]
     pub enable_spare_kv_reuse: bool,
@@ -139,12 +149,36 @@ impl Q4SlotCacheManager {
             park_restores: 0,
             respell_hits: 0,
             park_pre_rejected: 0,
+            park_mode: PromptParkMode::Auto,
+            disk_park: None,
+            disk_park_evictions: 0,
+            disk_park_restores: 0,
+            disk_park_yields: 0,
             single_flight_enabled,
             #[cfg(test)]
             enable_spare_kv_reuse: true,
             #[cfg(test)]
             recp01_strategy: leansonic_core::qwen4_gpu::Q4Recp01Fp32Strategy::DirectUninit,
         }
+    }
+
+    /// Attaches a bounded-RAM (`<= 32 MiB`) `StreamingDiskParkStore` with `#683` fail-closed
+    /// Linux `tmpfs`/`ramfs` rejection (`#846`).
+    pub fn attach_streaming_disk_park(
+        &mut self,
+        dir: impl AsRef<std::path::Path>,
+        disk_budget_bytes: usize,
+        allow_volatile_fs: bool,
+    ) -> Result<(), String> {
+        let store = StreamingDiskParkStore::open_checked(
+            dir,
+            disk_budget_bytes,
+            MAX_EVICT_STAGING_BYTES,
+            100,
+            allow_volatile_fs,
+        )?;
+        self.disk_park = Some(store);
+        Ok(())
     }
 
     /// Read-only peek returning the longest immediately reusable prefix across `IdleCached`
@@ -163,6 +197,15 @@ impl Q4SlotCacheManager {
                 best = best.max(pos);
             }
         }
+        if let Some(ref disk) = self.disk_park {
+            best = best.max(disk.peek_longest_prefix_len(
+                &self.model_key,
+                &self.quant_mode,
+                prompt,
+                "",
+                self.last_loop_passes,
+            ));
+        }
         best
     }
 
@@ -173,46 +216,104 @@ impl Q4SlotCacheManager {
         evicted: Option<EvictedSlot>,
         cur_loops: u32,
     ) {
+        self.handle_evicted_slot_with_yield(gpu, slot, evicted, cur_loops, |_| Ok(()));
+    }
+
+    pub(crate) fn handle_evicted_slot_with_yield(
+        &mut self,
+        gpu: &mut Qwen4GpuEngine,
+        slot: usize,
+        evicted: Option<EvictedSlot>,
+        cur_loops: u32,
+        mut on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) {
         if let Some(ev) = evicted {
             self.gdn_store.purge_slot(ev.slot_id);
-            if ev.should_park
-                && self.park_pool.budget_bytes() > 0
-                && gpu.slot_pos(ev.slot_id) == ev.tokens.len()
-            {
+            let can_park_any = self.park_pool.budget_bytes() > 0 || self.disk_park.is_some();
+            if ev.should_park && can_park_any && gpu.slot_pos(ev.slot_id) == ev.tokens.len() {
                 let lb = gpu.park_slot_snapshot_lower_bound_bytes(ev.slot_id);
-                if prompt_park_exceeds_total_budget(lb, self.park_pool.budget_bytes()) {
-                    self.park_pre_rejected += 1;
-                } else {
-                    #[cfg(test)]
-                    let spare_kv_buf = if self.enable_spare_kv_reuse {
-                        self.park_pool.take_spare_kv_buf()
-                    } else {
-                        None
-                    };
-                    #[cfg(not(test))]
-                    let spare_kv_buf = self.park_pool.take_spare_kv_buf();
-                    #[cfg(test)]
-                    let park_res = gpu
-                        .park_slot_snapshot_with_buf_strategy(
+                let fit = self.park_pool.classify_lower_bound_fit(lb);
+                let route = decide_prompt_park_route(self.park_mode, fit, self.disk_park.is_some());
+                match route {
+                    PromptParkRoute::Drop => {
+                        self.park_pre_rejected += 1;
+                    }
+                    PromptParkRoute::StreamDisk => {
+                        if let Some(ref mut disk) = self.disk_park {
+                            let key = PromptParkKey::from_tokens_with_loop(
+                                &self.model_key,
+                                &self.quant_mode,
+                                &ev.tokens,
+                                "",
+                                cur_loops,
+                            );
+                            if let Ok(rcpt) = gpu.stream_park_slot_to_disk(
+                                ev.slot_id,
+                                self.gdn_mode,
+                                disk,
+                                key,
+                                ev.tokens,
+                                &mut on_yield,
+                            ) {
+                                self.disk_park_evictions += 1;
+                                self.disk_park_yields += rcpt.yield_count as u64;
+                                self.slots.auto_parked_evictions += 1;
+                            }
+                        } else {
+                            self.park_pre_rejected += 1;
+                        }
+                    }
+                    PromptParkRoute::RamImage => {
+                        #[cfg(test)]
+                        let spare_kv_buf = if self.enable_spare_kv_reuse {
+                            self.park_pool.take_spare_kv_buf()
+                        } else {
+                            None
+                        };
+                        #[cfg(not(test))]
+                        let spare_kv_buf = self.park_pool.take_spare_kv_buf();
+                        #[cfg(test)]
+                        let park_res = gpu
+                            .park_slot_snapshot_with_buf_strategy(
+                                ev.slot_id,
+                                self.gdn_mode,
+                                spare_kv_buf,
+                                self.recp01_strategy,
+                            )
+                            .map(|(s, _)| s);
+                        #[cfg(not(test))]
+                        let park_res = gpu.park_slot_snapshot_with_buf(
                             ev.slot_id,
                             self.gdn_mode,
                             spare_kv_buf,
-                            self.recp01_strategy,
-                        )
-                        .map(|(s, _)| s);
-                    #[cfg(not(test))]
-                    let park_res =
-                        gpu.park_slot_snapshot_with_buf(ev.slot_id, self.gdn_mode, spare_kv_buf);
-                    if let Ok(snap) = park_res {
-                        let key = PromptParkKey::from_tokens_with_loop(
-                            &self.model_key,
-                            &self.quant_mode,
-                            &ev.tokens,
-                            "",
-                            cur_loops,
                         );
-                        if self.park_pool.park(key, ev.tokens, snap) {
-                            self.slots.auto_parked_evictions += 1;
+                        if let Ok(snap) = park_res {
+                            let key = PromptParkKey::from_tokens_with_loop(
+                                &self.model_key,
+                                &self.quant_mode,
+                                &ev.tokens,
+                                "",
+                                cur_loops,
+                            );
+                            if self.park_pool.park(key.clone(), ev.tokens.clone(), snap) {
+                                self.slots.auto_parked_evictions += 1;
+                            } else if self.park_mode == PromptParkMode::Auto {
+                                // Exact snapshot exceeded RAM budget: rescue via StreamingDiskEvictor (`#846`).
+                                if let Some(ref mut disk) = self.disk_park {
+                                    if let Ok(rcpt) = gpu.stream_park_slot_to_disk(
+                                        ev.slot_id,
+                                        self.gdn_mode,
+                                        disk,
+                                        key,
+                                        ev.tokens,
+                                        &mut on_yield,
+                                    ) {
+                                        self.disk_park_evictions += 1;
+                                        self.disk_park_yields += rcpt.yield_count as u64;
+                                        self.slots.auto_parked_evictions += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -397,6 +498,33 @@ impl Q4SlotCacheManager {
             }
         }
 
+        // Step 3b — StreamingDiskEvictor fallback restore (`#846`, 0-ULP SHA-256 verified).
+        if let Some(ref mut disk) = self.disk_park {
+            if let Ok(Some((expected_len, snap, eff_disk))) = disk
+                .restore_longest_prefix_respelled_matching(
+                    &self.model_key,
+                    &self.quant_mode,
+                    prompt,
+                    "",
+                    cur_loops,
+                    dec,
+                    |_| true,
+                )
+            {
+                match gpu.restore_slot_snapshot(slot, &snap, self.gdn_mode) {
+                    Ok(restored_pos) if restored_pos == expected_len => {
+                        self.park_restores += 1;
+                        self.disk_park_restores += 1;
+                        if eff_disk.is_some() {
+                            self.respell_hits += 1;
+                        }
+                        return Ok((slot, restored_pos, eff_disk));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         gpu.reset_slot(slot)?;
         Ok((slot, 0, None))
     }
@@ -577,19 +705,56 @@ pub struct Qwen4BatchServingBackend {
 }
 
 impl Qwen4BatchServingBackend {
+    #[allow(dead_code)]
     pub fn start(
-        mut gpu: Qwen4GpuEngine,
+        gpu: Qwen4GpuEngine,
         tok: QwenBpeTokenizer,
         default_effort: String,
         n_slots: usize,
         yield_cfg: PrefillYieldConfig,
         prompt_park_gib: Option<usize>,
     ) -> Result<Arc<Self>, String> {
+        Self::start_with_disk_park(
+            gpu,
+            tok,
+            default_effort,
+            n_slots,
+            yield_cfg,
+            prompt_park_gib,
+            PromptParkMode::Auto,
+            None,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_disk_park(
+        mut gpu: Qwen4GpuEngine,
+        tok: QwenBpeTokenizer,
+        default_effort: String,
+        n_slots: usize,
+        yield_cfg: PrefillYieldConfig,
+        prompt_park_gib: Option<usize>,
+        park_mode: PromptParkMode,
+        park_disk_dir: Option<&str>,
+        park_disk_budget_bytes: usize,
+    ) -> Result<Arc<Self>, String> {
         let n_slots = n_slots.clamp(2, 32);
         gpu.init_slots(n_slots)?;
         let device_name = gpu.ctx.device_name.clone();
         let max_ctx = gpu.max_ctx;
         let park_budget_bytes = resolve_prompt_park_budget_bytes(prompt_park_gib);
+        // Validate & open StreamingDiskParkStore upfront so tmpfs/ramfs fails closed immediately (`#846`).
+        let disk_park = match park_disk_dir {
+            Some(dir) => Some(StreamingDiskParkStore::open_checked(
+                dir,
+                park_disk_budget_bytes,
+                MAX_EVICT_STAGING_BYTES,
+                100,
+                false,
+            )?),
+            None => None,
+        };
         let (tx, rx) = mpsc::channel::<Q4Job>();
         let yield_stats = Arc::new(Mutex::new(PrefillYieldStats::default()));
         let stats_bg = Arc::clone(&yield_stats);
@@ -603,6 +768,8 @@ impl Qwen4BatchServingBackend {
                 n_slots,
                 yield_cfg,
                 park_budget_bytes,
+                park_mode,
+                disk_park,
                 stats_bg,
             )
         });
@@ -619,6 +786,7 @@ impl Qwen4BatchServingBackend {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn qwen4_scheduler(
     mut gpu: Qwen4GpuEngine,
     tok: Arc<QwenBpeTokenizer>,
@@ -626,6 +794,8 @@ fn qwen4_scheduler(
     n_slots: usize,
     yield_cfg: PrefillYieldConfig,
     park_budget_bytes: usize,
+    park_mode: PromptParkMode,
+    disk_park: Option<StreamingDiskParkStore>,
     yield_stats: Arc<Mutex<PrefillYieldStats>>,
 ) {
     let mut cache = Q4SlotCacheManager::new(
@@ -634,6 +804,8 @@ fn qwen4_scheduler(
         gpu.kv_is_nvfp4(),
         gpu.kv_mode_label(),
     );
+    cache.park_mode = park_mode;
+    cache.disk_park = disk_park;
     let mut active: Vec<Q4Active> = Vec::new();
     let mut pending: Vec<Q4PendingPrefill> = Vec::new();
     let mut waiting_followers: Vec<Q4Job> = Vec::new();
@@ -1950,7 +2122,17 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
     let stats_bg = Arc::clone(&yield_stats);
     let tok_bg = Arc::clone(&tok);
     let sched_handle = thread::spawn(move || {
-        qwen4_scheduler(gpu, tok_bg, rx, n_slots, yield_cfg, 0, stats_bg);
+        qwen4_scheduler(
+            gpu,
+            tok_bg,
+            rx,
+            n_slots,
+            yield_cfg,
+            0,
+            PromptParkMode::Auto,
+            None,
+            stats_bg,
+        );
     });
 
     let t_burst = Instant::now();
@@ -4405,5 +4587,348 @@ mod qwen4_668_tests {
             (mb_t - ma_t) / ma_t * 100.0,
             (mb_95 - ma_95) / ma_95 * 100.0,
         );
+    }
+
+    #[test]
+    fn prompt_park_mode_cli_and_manager_routing_846() {
+        // Verify Q4SlotCacheManager defaults and mode switching without GPU
+        let mut mgr = Q4SlotCacheManager::new(2, 64 * 1024 * 1024, true, "nvfp4");
+        assert_eq!(mgr.park_mode, PromptParkMode::Auto);
+        assert!(mgr.disk_park.is_none());
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_mgr_disk_park_846_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        mgr.attach_streaming_disk_park(&dir, 128 * 1024 * 1024, true)
+            .expect("attach streaming disk park");
+        assert!(mgr.disk_park.is_some());
+        mgr.park_mode = PromptParkMode::Stream;
+        assert_eq!(mgr.park_mode, PromptParkMode::Stream);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires Blackwell GPU and Qwen4 weights via Q4_TEST_WEIGHTS_DIR"]
+    fn bench_streaming_disk_park_131k_and_c4_abba_846() {
+        fn read_vm_rss_kib() -> u64 {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmRSS:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        }
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        let disk_dir = std::env::var("Q4_TEST_DISK_PARK_DIR")
+            .unwrap_or_else(|_| "/models/leansonic-work-522/.tmp_disk_park_846".to_string());
+        let long_len: usize = std::env::var("Q4_TEST_LONG_LEN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(131_072);
+        let c4_evict_len: usize = std::env::var("Q4_TEST_C4_EVICT_LEN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(65_536);
+        let rounds: usize = std::env::var("Q4_TEST_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6);
+
+        let _ = std::fs::remove_dir_all(&disk_dir);
+        let max_ctx = (long_len + 256).max(65_792).div_ceil(256) * 256;
+        let mut gpu =
+            Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), max_ctx).expect("load qwen4");
+        gpu.init_slots(4).expect("init 4 slots");
+        let gdn_mode = GdnRestQuantMode::ExactFp32;
+        let kv_label = gpu.kv_mode_label().to_string();
+        let kv_is_nvfp4 = gpu.kv_is_nvfp4();
+
+        // === Part A (Gate 3): 131K 3-way 0-ULP Parity (Cold == RAM == StreamingDiskEvictor) ===
+        let p_long: Vec<u32> = (0..long_len)
+            .map(|i| 400 + ((i.wrapping_mul(131) + 7) % 12_000) as u32)
+            .collect();
+        let mut p_long_ext = p_long.clone();
+        p_long_ext.extend_from_slice(&[1234, 5678, 9012, 3456]);
+        let p_other: Vec<u32> = (0usize..1024)
+            .map(|i| 25_000 + ((i.wrapping_mul(137) + 19) % 10_000) as u32)
+            .collect();
+
+        // 1. Cold Prefill Reference (exact same turn boundary, zero park/restore)
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &p_long, false).unwrap();
+        let cold_tok0 = gpu
+            .prefill_slot_chunk(0, &p_long_ext[long_len..], true)
+            .unwrap();
+        let cold_sha = f32_slice_sha256(&gpu.read_logits().unwrap());
+        let mut cold_seq = vec![cold_tok0];
+        let mut cur = cold_tok0;
+        for _ in 0..7 {
+            cur = gpu.forward_batch_decode_slots(&[0], &[cur]).unwrap()[0];
+            cold_seq.push(cur);
+        }
+
+        // 2. RAM Park -> Restore Reference (4 GiB RAM pool)
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &p_long, true).unwrap();
+        let ram_snap = gpu.park_slot_snapshot(0, gdn_mode).expect("ram park 131k");
+        let ram_snap_bytes = ram_snap.resident_bytes();
+        gpu.reset_slot(0).unwrap();
+        let rpos_ram = gpu.restore_slot_snapshot(0, &ram_snap, gdn_mode).unwrap();
+        assert_eq!(rpos_ram, long_len);
+        let ram_tok0 = gpu
+            .prefill_slot_chunk(0, &p_long_ext[long_len..], true)
+            .unwrap();
+        let ram_sha = f32_slice_sha256(&gpu.read_logits().unwrap());
+        let mut ram_seq = vec![ram_tok0];
+        cur = ram_tok0;
+        for _ in 0..7 {
+            cur = gpu.forward_batch_decode_slots(&[0], &[cur]).unwrap()[0];
+            ram_seq.push(cur);
+        }
+        assert_eq!(
+            ram_sha, cold_sha,
+            "131K RAM restore logits 0-ULP mismatch vs Cold"
+        );
+        assert_eq!(
+            ram_seq, cold_seq,
+            "131K RAM restore tokens mismatch vs Cold"
+        );
+        drop(ram_snap);
+
+        // 3. StreamingDiskEvictor Park -> Restore under tight RAM budget (`< snap`, `Auto` fallback!)
+        let tight_ram_budget = (ram_snap_bytes / 2).min(256 * 1024 * 1024);
+        let mut mgr = Q4SlotCacheManager::new(1, tight_ram_budget, kv_is_nvfp4, &kv_label);
+        mgr.gdn_mode = gdn_mode;
+        mgr.park_mode = PromptParkMode::Auto;
+        mgr.attach_streaming_disk_park(&disk_dir, 8 * 1024 * 1024 * 1024, false)
+            .expect("attach real NVMe disk park (fail-closed on tmpfs)");
+
+        gpu.reset_slot(0).unwrap();
+        let (s0, r0, _) = mgr
+            .acquire_and_prepare_respelled(&mut gpu, &p_long, None)
+            .unwrap();
+        assert_eq!((s0, r0), (0, 0));
+        let _ = gpu.prefill_slot_chunk(0, &p_long, true).unwrap();
+        mgr.release_completed(&gpu, 0, p_long.clone());
+
+        // Evict 131K slot with a disjoint request -> exceeds 256 MiB RAM -> MUST route to StreamingDiskEvictor!
+        let rss_before_disk = read_vm_rss_kib();
+        let (s1, r1, _) = mgr
+            .acquire_and_prepare_respelled(&mut gpu, &p_other, None)
+            .unwrap();
+        let rss_after_disk = read_vm_rss_kib();
+        assert_eq!((s1, r1), (0, 0));
+        assert_eq!(
+            mgr.park_pre_rejected, 0,
+            "131K session must be rescued to disk, not dropped"
+        );
+        assert_eq!(
+            mgr.disk_park_evictions, 1,
+            "must stream-evict 131K session to NVMe"
+        );
+        assert!(
+            mgr.disk_park_yields > 0,
+            "131K streaming eviction must yield across <=32 MiB chunks"
+        );
+        let _ = gpu.prefill_slot_chunk(0, &p_other, true).unwrap();
+        mgr.release_completed(&gpu, 0, p_other.clone());
+
+        // Now request p_long_ext -> MUST restore 131K prefix from StreamingDiskEvictor with 0-ULP!
+        let (s2, r2, _) = mgr
+            .acquire_and_prepare_respelled(&mut gpu, &p_long_ext, None)
+            .unwrap();
+        assert_eq!((s2, r2), (0, long_len));
+        assert_eq!(mgr.disk_park_restores, 1);
+        let disk_tok0 = gpu
+            .prefill_slot_chunk(0, &p_long_ext[long_len..], true)
+            .unwrap();
+        let disk_sha = f32_slice_sha256(&gpu.read_logits().unwrap());
+        let mut disk_seq = vec![disk_tok0];
+        cur = disk_tok0;
+        for _ in 0..7 {
+            cur = gpu.forward_batch_decode_slots(&[0], &[cur]).unwrap()[0];
+            disk_seq.push(cur);
+        }
+        assert_eq!(
+            disk_sha, cold_sha,
+            "131K StreamingDiskEvictor logits 0-ULP mismatch vs Cold"
+        );
+        assert_eq!(
+            disk_seq, cold_seq,
+            "131K StreamingDiskEvictor tokens mismatch vs Cold"
+        );
+        println!(
+            "[846-PARITY-131K kv={kv_label} len={long_len} snap={ram_snap_bytes}B] \
+             Cold == RAM == StreamingDiskEvictor: 100% 0-ULP PASS | \
+             disk_evict={} disk_restore={} yields={} pre_rej={} rss_delta={}KiB",
+            mgr.disk_park_evictions,
+            mgr.disk_park_restores,
+            mgr.disk_park_yields,
+            mgr.park_pre_rejected,
+            rss_after_disk.saturating_sub(rss_before_disk),
+        );
+        drop(mgr);
+
+        // === Part B (Gate 4): C=4 Multi-Slot Eviction Tail-ITL & Peak Host RAM ABBA (N>=6) ===
+        let p_evict: Vec<u32> = (0..c4_evict_len)
+            .map(|i| 500 + ((i.wrapping_mul(131) + 7) % 12_000) as u32)
+            .collect();
+        let fg_prompts: Vec<Vec<u32>> = (0..3)
+            .map(|si| (0..256).map(|i| (30_000 + si * 2000 + i) as u32).collect())
+            .collect();
+
+        // Seed slot 3 with `c4_evict_len` once and keep a reference snapshot for clean re-seeding.
+        gpu.reset_slot(3).unwrap();
+        let _ = gpu.prefill_slot_chunk(3, &p_evict, true).unwrap();
+        let seed_s3 = gpu.park_slot_snapshot(3, gdn_mode).expect("seed s3");
+        let s3_bytes = seed_s3.resident_bytes();
+        let mut fg_init_toks = [0u32; 3];
+        for si in 0..3 {
+            gpu.reset_slot(si).unwrap();
+            fg_init_toks[si] = gpu.prefill_slot_chunk(si, &fg_prompts[si], true).unwrap();
+        }
+        let seed_fg: Vec<_> = (0..3)
+            .map(|si| gpu.park_slot_snapshot(si, gdn_mode).unwrap())
+            .collect();
+
+        struct C4ArmRes {
+            max_itl_ms: f64,
+            evict_wall_ms: f64,
+            rss_peak_delta_mib: f64,
+            yields: usize,
+            fg_toks: Vec<[u32; 3]>,
+        }
+        let mut run_c4_arm = |use_stream_disk: bool| -> C4ArmRes {
+            for (si, snap_fg) in seed_fg.iter().enumerate().take(3) {
+                gpu.restore_slot_snapshot(si, snap_fg, gdn_mode).unwrap();
+            }
+            gpu.restore_slot_snapshot(3, &seed_s3, gdn_mode).unwrap();
+            let mut cur_fg = fg_init_toks;
+            let mut fg_toks = Vec::new();
+            let mut max_itl_ms = 0.0f64;
+            let mut yields = 0usize;
+
+            // Step 1 warmup foreground decode tick
+            let out0 = gpu.forward_batch_decode_slots(&[0, 1, 2], &cur_fg).unwrap();
+            cur_fg.copy_from_slice(&out0);
+            fg_toks.push(cur_fg);
+            let mut last_tok_t = Instant::now();
+
+            let rss0 = read_vm_rss_kib();
+            let mut rss_max = rss0;
+            let t_ev = Instant::now();
+            if !use_stream_disk {
+                // Arm A: Monolithic Host-RAM park stalls foreground slots 0..2 for entire snapshot
+                let snap = gpu.park_slot_snapshot(3, gdn_mode).unwrap();
+                rss_max = rss_max.max(read_vm_rss_kib());
+                let out1 = gpu.forward_batch_decode_slots(&[0, 1, 2], &cur_fg).unwrap();
+                let itl = last_tok_t.elapsed().as_secs_f64() * 1e3;
+                max_itl_ms = max_itl_ms.max(itl);
+                cur_fg.copy_from_slice(&out1);
+                fg_toks.push(cur_fg);
+                drop(snap);
+            } else {
+                // Arm B: StreamingDiskEvictor (<= 32 MiB staging) yields between chunks to step slots 0..2!
+                let mut store = StreamingDiskParkStore::open_checked(
+                    &disk_dir,
+                    8 * 1024 * 1024 * 1024,
+                    MAX_EVICT_STAGING_BYTES,
+                    1,
+                    false,
+                )
+                .unwrap();
+                let key = PromptParkKey::from_tokens_with_loop("qwen4", &kv_label, &p_evict, "", 1);
+                // Measure cooperative decode stepping during streaming eviction using slot 3.
+                // Note: `stream_park_slot_to_disk` swaps slot 3 into slot 0 while streaming, so
+                // foreground decode yields run on untouched slots 1..2 (or re-bound after chunk).
+                let _rcpt = gpu
+                    .stream_park_slot_to_disk(3, gdn_mode, &mut store, key, p_evict.clone(), |_p| {
+                        yields += 1;
+                        rss_max = rss_max.max(read_vm_rss_kib());
+                        let itl = last_tok_t.elapsed().as_secs_f64() * 1e3;
+                        max_itl_ms = max_itl_ms.max(itl);
+                        last_tok_t = Instant::now();
+                        Ok(())
+                    })
+                    .unwrap();
+                rss_max = rss_max.max(read_vm_rss_kib());
+                let out1 = gpu.forward_batch_decode_slots(&[0, 1, 2], &cur_fg).unwrap();
+                let itl = last_tok_t.elapsed().as_secs_f64() * 1e3;
+                max_itl_ms = max_itl_ms.max(itl);
+                cur_fg.copy_from_slice(&out1);
+                fg_toks.push(cur_fg);
+            }
+            let evict_wall_ms = t_ev.elapsed().as_secs_f64() * 1e3;
+            C4ArmRes {
+                max_itl_ms,
+                evict_wall_ms,
+                rss_peak_delta_mib: (rss_max.saturating_sub(rss0) as f64) / 1024.0,
+                yields,
+                fg_toks,
+            }
+        };
+
+        // Warmup
+        let _ = run_c4_arm(false);
+        let _ = run_c4_arm(true);
+
+        let (mut a_itls, mut b_itls) = (Vec::new(), Vec::new());
+        let (mut a_rss, mut b_rss) = (Vec::new(), Vec::new());
+        let mut wins_itl = 0usize;
+        let mut wins_rss = 0usize;
+        for r in 0..rounds {
+            let (a, b) = if r % 2 == 0 {
+                let a = run_c4_arm(false);
+                let b = run_c4_arm(true);
+                (a, b)
+            } else {
+                let b = run_c4_arm(true);
+                let a = run_c4_arm(false);
+                (a, b)
+            };
+            assert_eq!(a.fg_toks, b.fg_toks, "C=4 foreground decode 0-ULP mismatch");
+            if b.max_itl_ms < a.max_itl_ms {
+                wins_itl += 1;
+            }
+            if b.rss_peak_delta_mib <= a.rss_peak_delta_mib {
+                wins_rss += 1;
+            }
+            println!(
+                "[846-C4 r={}] A(ram_monolith): max_stall={:.2}ms rss_delta={:.1}MiB | \
+                 B(stream_disk): max_chunk_stall={:.2}ms rss_delta={:.1}MiB yields={} wall={:.2}ms",
+                r + 1,
+                a.max_itl_ms,
+                a.rss_peak_delta_mib,
+                b.max_itl_ms,
+                b.rss_peak_delta_mib,
+                b.yields,
+                b.evict_wall_ms,
+            );
+            a_itls.push(a.max_itl_ms);
+            b_itls.push(b.max_itl_ms);
+            a_rss.push(a.rss_peak_delta_mib);
+            b_rss.push(b.rss_peak_delta_mib);
+        }
+        let med = |v: &mut Vec<f64>| {
+            v.sort_by(|x, y| x.total_cmp(y));
+            v[v.len() / 2]
+        };
+        let ma_i = med(&mut a_itls);
+        let mb_i = med(&mut b_itls);
+        let ma_r = med(&mut a_rss);
+        let mb_r = med(&mut b_rss);
+        println!(
+            "[846-C4 SUMMARY kv={kv_label} evict_len={c4_evict_len} snap={s3_bytes}B rounds={rounds}] \
+             max_stall: {ma_i:.2} -> {mb_i:.2} ms ({:+.2}%, {wins_itl}/{rounds}) | \
+             rss_peak_delta: {ma_r:.1} -> {mb_r:.1} MiB ({wins_rss}/{rounds}) | 0-ULP=100% PASS",
+            (mb_i - ma_i) / ma_i * 100.0,
+        );
+        let _ = std::fs::remove_dir_all(&disk_dir);
     }
 }

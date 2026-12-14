@@ -1600,6 +1600,104 @@ pub const fn prompt_park_exceeds_total_budget(
     }
 }
 
+/// Typed separation between `PromptParkPool` total-budget impossibility vs current free capacity
+/// (`#846`, mirrors Lean 4 `PromptParkFit` / `classifyPromptParkFit` in `HadamardKvStickySlot.lean`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptParkFit {
+    /// Fits in currently free RAM (`entry_bytes <= budget_bytes - used_bytes`) without eviction.
+    FitsNow,
+    /// Fits within total RAM budget (`entry_bytes <= budget_bytes`), requiring LRU eviction of older entries.
+    FitsAfterEviction,
+    /// Impossible to hold in Host-RAM pool (`budget_bytes == 0 || entry_bytes > budget_bytes`).
+    ExceedsTotalBudget,
+}
+
+/// CLI / config `--prompt-park-mode` policy (`#846`, mirrors Lean 4 `PromptParkMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptParkMode {
+    /// Default: park in Host-RAM when it fits total budget; fall back to `StreamingDiskEvictor` when oversized.
+    #[default]
+    Auto,
+    /// Prefer direct bounded-RAM (`<= 32 MiB`) NVMe streaming eviction whenever disk cache is attached.
+    Stream,
+    /// Legacy Host-RAM-only image parking (never routes to streaming disk).
+    Image,
+}
+
+impl PromptParkMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "stream" => Ok(Self::Stream),
+            "image" => Ok(Self::Image),
+            other => Err(format!(
+                "invalid --prompt-park-mode `{other}` (expected `auto`, `stream`, or `image`)"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Stream => "stream",
+            Self::Image => "image",
+        }
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("LEANSONIC_PROMPT_PARK_MODE") {
+            Ok(v) if !v.trim().is_empty() => Self::parse(&v),
+            _ => Ok(Self::Auto),
+        }
+    }
+}
+
+/// Resolved eviction routing target (`#846`, mirrors Lean 4 `PromptParkRoute`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptParkRoute {
+    RamImage,
+    StreamDisk,
+    Drop,
+}
+
+/// Pure routing decision between Host-RAM image park, `StreamingDiskEvictor`, and drop (`#846`).
+/// Mirrors Lean 4 `decidePromptParkRoute` (`streaming_disk_park_routing_and_staging_cap_846`).
+#[inline]
+pub const fn decide_prompt_park_route(
+    mode: PromptParkMode,
+    fit: PromptParkFit,
+    has_disk_evictor: bool,
+) -> PromptParkRoute {
+    match mode {
+        PromptParkMode::Image => match fit {
+            PromptParkFit::ExceedsTotalBudget => PromptParkRoute::Drop,
+            PromptParkFit::FitsNow | PromptParkFit::FitsAfterEviction => PromptParkRoute::RamImage,
+        },
+        PromptParkMode::Stream => {
+            if has_disk_evictor {
+                PromptParkRoute::StreamDisk
+            } else {
+                match fit {
+                    PromptParkFit::ExceedsTotalBudget => PromptParkRoute::Drop,
+                    PromptParkFit::FitsNow | PromptParkFit::FitsAfterEviction => {
+                        PromptParkRoute::RamImage
+                    }
+                }
+            }
+        }
+        PromptParkMode::Auto => match fit {
+            PromptParkFit::ExceedsTotalBudget => {
+                if has_disk_evictor {
+                    PromptParkRoute::StreamDisk
+                } else {
+                    PromptParkRoute::Drop
+                }
+            }
+            PromptParkFit::FitsNow | PromptParkFit::FitsAfterEviction => PromptParkRoute::RamImage,
+        },
+    }
+}
+
 /// Safe Host-RAM ceiling for `PromptParkPool` derived from currently available Host/cgroup RAM
 /// (`avail_host_bytes / 2`, reserving >= 50% headroom to avoid Linux OOM-Kill; #683).
 /// Mirrors Lean 4 `safePromptParkHostCap` in `HadamardKvStickySlot.lean`.
@@ -1993,6 +2091,42 @@ impl PromptParkPool {
     #[inline]
     pub fn used_bytes(&self) -> usize {
         self.used_bytes
+    }
+
+    /// Returns `true` iff `entry_bytes` can fit inside the pool's total configured budget
+    /// (`budget_bytes > 0 && entry_bytes <= budget_bytes`), independent of current occupancy (`#846`).
+    #[inline]
+    pub fn holds_total_budget(&self, entry_bytes: usize) -> bool {
+        self.budget_bytes > 0 && entry_bytes <= self.budget_bytes
+    }
+
+    /// Returns `true` iff `entry_bytes` fits in currently free RAM without evicting any entry (`#846`).
+    #[inline]
+    pub fn has_free_capacity(&self, entry_bytes: usize) -> bool {
+        self.budget_bytes > 0 && entry_bytes <= self.budget_bytes.saturating_sub(self.used_bytes)
+    }
+
+    /// Classifies `entry_bytes` into `FitsNow` / `FitsAfterEviction` / `ExceedsTotalBudget` (`#846`).
+    /// Mirrors Lean 4 `classifyPromptParkFit` (`streaming_disk_park_routing_and_staging_cap_846`).
+    #[inline]
+    pub fn classify_fit(&self, entry_bytes: usize) -> PromptParkFit {
+        if !self.holds_total_budget(entry_bytes) {
+            PromptParkFit::ExceedsTotalBudget
+        } else if self.has_free_capacity(entry_bytes) {
+            PromptParkFit::FitsNow
+        } else {
+            PromptParkFit::FitsAfterEviction
+        }
+    }
+
+    /// Classifies an optional pre-D2H lower-bound byte estimate (`None` fails closed as
+    /// `ExceedsTotalBudget`, `#846`).
+    #[inline]
+    pub fn classify_lower_bound_fit(&self, lower_bound_bytes: Option<usize>) -> PromptParkFit {
+        match lower_bound_bytes {
+            Some(lb) => self.classify_fit(lb),
+            None => PromptParkFit::ExceedsTotalBudget,
+        }
     }
 
     /// Capacity in bytes of the currently held spare recycled `kv_bytes` buffer (`0` if none, `#812`).

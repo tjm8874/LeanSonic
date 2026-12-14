@@ -2786,6 +2786,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut spec_opt: Option<usize> = None;
     let mut spec_auto = false;
     let mut prompt_park_gib: Option<usize> = None;
+    let mut prompt_park_mode_opt: Option<leansonic_core::sticky_slot::PromptParkMode> = None;
+    let mut prompt_park_disk_dir: Option<String> = None;
+    let mut prompt_park_disk_gib: Option<usize> = None;
     let mut drafter_path: Option<String> = None;
     let mut script_filter = leansonic_core::serving::ScriptFilterMode::Off;
     let mut admission_policy = leansonic_core::serving::AdmissionPolicy::Off;
@@ -2879,6 +2882,36 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("invalid --prompt-park-gib: {raw}"))?,
                 );
             }
+            "--prompt-park-mode" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --prompt-park-mode")?;
+                prompt_park_mode_opt =
+                    Some(leansonic_core::sticky_slot::PromptParkMode::parse(raw)?);
+            }
+            "--prompt-park-disk-dir" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --prompt-park-disk-dir")?;
+                if raw.is_empty() {
+                    return Err(
+                        "invalid --prompt-park-disk-dir: path must be non-empty".to_string()
+                    );
+                }
+                prompt_park_disk_dir = Some(raw.clone());
+            }
+            "--prompt-park-disk-gib" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --prompt-park-disk-gib")?;
+                prompt_park_disk_gib = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| format!("invalid --prompt-park-disk-gib: {raw}"))?,
+                );
+            }
             "--cpu-governor" => {
                 env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
             }
@@ -2911,9 +2944,40 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 
     let park_budget_bytes =
         leansonic_core::sticky_slot::resolve_prompt_park_budget_bytes(prompt_park_gib);
-    if park_budget_bytes > 0 {
+    let park_mode = match prompt_park_mode_opt {
+        Some(m) => m,
+        None => leansonic_core::sticky_slot::PromptParkMode::from_env()?,
+    };
+    let park_disk_dir = prompt_park_disk_dir.or_else(|| {
+        env::var("LEANSONIC_PROMPT_PARK_DISK_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    let park_disk_gib = prompt_park_disk_gib
+        .or_else(|| {
+            env::var("LEANSONIC_PROMPT_PARK_DISK_GIB")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(32);
+    let park_disk_budget_bytes = park_disk_gib.saturating_mul(1024 * 1024 * 1024);
+    if let Some(ref d) = park_disk_dir {
+        // Fail closed at startup on volatile tmpfs/ramfs mounts (#683, #846).
+        let _probe = leansonic_core::nvme_prefix_cache::StreamingDiskParkStore::open_checked(
+            d,
+            park_disk_budget_bytes,
+            leansonic_core::nvme_prefix_cache::MAX_EVICT_STAGING_BYTES,
+            100,
+            false,
+        )?;
         eprintln!(
-            "[leansonic serve] Host-RAM Prompt/Recurrent State Parking enabled (budget={} GiB, min_tokens={})",
+            "[leansonic serve] StreamingDiskEvictor prompt parking enabled (mode={}, dir={d}, budget={park_disk_gib} GiB, staging<=32 MiB)",
+            park_mode.as_str(),
+        );
+    } else if park_budget_bytes > 0 {
+        eprintln!(
+            "[leansonic serve] Host-RAM Prompt/Recurrent State Parking enabled (mode={}, budget={} GiB, min_tokens={})",
+            park_mode.as_str(),
             park_budget_bytes / (1024 * 1024 * 1024),
             leansonic_core::sticky_slot::PROMPT_PARK_MIN_TOKENS,
         );
@@ -3009,23 +3073,30 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     n_seqs.clamp(2, 32),
                     yield_cfg.chunk_rows
                 );
-                serve_qwen4::Qwen4BatchServingBackend::start(
+                serve_qwen4::Qwen4BatchServingBackend::start_with_disk_park(
                     gpu,
                     tok,
                     effort,
                     n_seqs,
                     yield_cfg,
                     prompt_park_gib,
+                    park_mode,
+                    park_disk_dir.as_deref(),
+                    park_disk_budget_bytes,
                 )?
             } else {
                 let park_budget_bytes =
                     leansonic_core::sticky_slot::resolve_prompt_park_budget_bytes(prompt_park_gib);
-                let cache = serve_qwen4::Q4SlotCacheManager::new(
+                let mut cache = serve_qwen4::Q4SlotCacheManager::new(
                     1,
                     park_budget_bytes,
                     gpu.kv_is_nvfp4(),
                     gpu.kv_mode_label(),
                 );
+                cache.park_mode = park_mode;
+                if let Some(ref d) = park_disk_dir {
+                    cache.attach_streaming_disk_park(d, park_disk_budget_bytes, false)?;
+                }
                 Arc::new(Qwen4GpuServingBackend {
                     gpu: Mutex::new(gpu),
                     cache: Mutex::new(cache),
@@ -3996,5 +4067,33 @@ mod engram_ssd_source_cli_tests_850 {
             validate_engram_ssd_source_value(" ").unwrap(),
             PathBuf::from(" ")
         );
+    }
+
+    #[test]
+    fn serve_prompt_park_mode_and_disk_dir_fail_closed_846() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+        // Invalid --prompt-park-mode fails closed immediately
+        let err = super::cmd_serve(&s(&["--prompt-park-mode", "bogus"])).unwrap_err();
+        assert!(err.contains("invalid --prompt-park-mode"));
+        // Empty --prompt-park-disk-dir fails closed immediately
+        let err = super::cmd_serve(&s(&["--prompt-park-disk-dir", ""])).unwrap_err();
+        assert!(err.contains("non-empty"));
+        // Invalid --prompt-park-disk-gib fails closed immediately
+        let err = super::cmd_serve(&s(&["--prompt-park-disk-gib", "abc"])).unwrap_err();
+        assert!(err.contains("invalid --prompt-park-disk-gib"));
+        // On Linux with /dev/shm as tmpfs, `--prompt-park-disk-dir /dev/shm/...` fails closed BEFORE dir creation
+        #[cfg(target_os = "linux")]
+        {
+            let probe = format!("/dev/shm/leansonic_serve_tmpfs_846_{}", std::process::id());
+            let err = super::cmd_serve(&s(&[
+                "--prompt-park-mode",
+                "auto",
+                "--prompt-park-disk-dir",
+                &probe,
+            ]))
+            .unwrap_err();
+            assert!(err.contains("tmpfs") || err.contains("ramfs") || err.contains("weights"));
+            assert!(!std::path::Path::new(&probe).exists());
+        }
     }
 }

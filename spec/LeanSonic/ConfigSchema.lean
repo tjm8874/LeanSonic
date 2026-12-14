@@ -168,6 +168,21 @@ def configCatalog : List ParamSpec :=
     , rangeDesc := "0 to 256"
     , domain := .natRange 0 256, defaultVal := .vNat 4
     , cliFlag := "--prompt-park-gib", legacyEnvVar := "LEANSONIC_PROMPT_PARK_GIB" }
+  , { group := "memory", name := "prompt_park_mode"
+    , description := "Prompt parking mode: auto (RAM then disk), stream (NVMe), or image (RAM)"
+    , rangeDesc := "auto | stream | image"
+    , domain := .enumStr ["auto", "stream", "image"], defaultVal := .vStr "auto"
+    , cliFlag := "--prompt-park-mode", legacyEnvVar := "LEANSONIC_PROMPT_PARK_MODE" }
+  , { group := "memory", name := "prompt_park_disk_dir"
+    , description := "Non-volatile NVMe directory for StreamingDiskEvictor prompt parking"
+    , rangeDesc := "non-empty filesystem path | null"
+    , domain := .optPath, defaultVal := .vNull
+    , cliFlag := "--prompt-park-disk-dir", legacyEnvVar := "LEANSONIC_PROMPT_PARK_DISK_DIR" }
+  , { group := "memory", name := "prompt_park_disk_gib"
+    , description := "Disk budget in GiB for StreamingDiskEvictor prompt parking cache"
+    , rangeDesc := "0 to 1024"
+    , domain := .natRange 0 1024, defaultVal := .vNat 32
+    , cliFlag := "--prompt-park-disk-gib", legacyEnvVar := "LEANSONIC_PROMPT_PARK_DISK_GIB" }
   , { group := "memory", name := "vram_reserve_mib"
     , description := "Safety VRAM reserve in MiB kept free for CUDA driver and allocator headroom"
     , rangeDesc := "0 to 65536"
@@ -288,7 +303,8 @@ theorem config_unique_legacy_envs :
     ((configCatalog.map (fun p => p.legacyEnvVar)).filter (fun s => s != "")).Nodup := by
   decide
 
-set_option maxHeartbeats 800000 in
+set_option maxHeartbeats 1200000 in
+set_option maxRecDepth 2048 in
 /-- **Theorem 5 (`non_empty_docs`)**: Every parameter has non-empty `Description` and `Range`. -/
 theorem config_non_empty_docs :
     (configCatalog.all (fun p => p.description.length > 0 && p.rangeDesc.length > 0)) = true := by

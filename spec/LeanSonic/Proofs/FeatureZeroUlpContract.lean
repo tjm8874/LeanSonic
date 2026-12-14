@@ -111,11 +111,11 @@ def featureCatalog : List FeatureContract :=
     , configKeys := ["serving.enable_vram_endpoint"]
     , description := "Cooperative mid-decode pause and VRAM resize via /v1/vram (0-ULP)" }
   , { id := .hostRamPromptPark, name := "HostRamPromptPark", effectClass := .zeroUlpInvariant
-    , configKeys := ["memory.prompt_park_gib"]
+    , configKeys := ["memory.prompt_park_gib", "memory.prompt_park_mode"]
     , description := "Host-RAM long-context snapshot park & restore (0-ULP)" }
   , { id := .nvmeHashChainPrefix, name := "NvmeHashChainPrefix", effectClass := .zeroUlpInvariant
-    , configKeys := []
-    , description := "Content-addressed prefix park/fork restore (0-ULP)" }
+    , configKeys := ["memory.prompt_park_disk_dir", "memory.prompt_park_disk_gib"]
+    , description := "Content-addressed & streaming NVMe prefix park/fork restore (0-ULP)" }
   , { id := .stickySlotCostEviction, name := "StickySlotCostEviction", effectClass := .zeroUlpInvariant
     , configKeys := []
     , description := "Cost-weighted sticky slot eviction policy (0-ULP)" }

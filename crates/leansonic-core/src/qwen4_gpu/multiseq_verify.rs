@@ -2079,4 +2079,285 @@ impl Qwen4GpuEngine {
             })
             .collect())
     }
+
+    /// Streams an evicted slot's full `[0..pos)` QSA KV + non-KV state directly from GPU to
+    /// `StreamingDiskParkStore` in `<= 32 MiB` bounded staging chunks (`#846`), avoiding any
+    /// multi-GiB Host-RAM snapshot materialization while emitting bit-exact `Q4KVPK01 || Q4RECP01`
+    /// wire bytes (`0-ULP` identical to `park_slot_snapshot_with_buf`).
+    pub fn stream_park_slot_to_disk(
+        &mut self,
+        slot: usize,
+        mode: crate::sticky_slot::GdnRestQuantMode,
+        store: &mut crate::nvme_prefix_cache::StreamingDiskParkStore,
+        key: crate::sticky_slot::PromptParkKey,
+        tokens: Vec<u32>,
+        on_yield: impl FnMut(crate::nvme_prefix_cache::StreamingEvictProgress) -> Result<(), String>,
+    ) -> Result<crate::nvme_prefix_cache::StreamingEvictReceipt, String> {
+        if slot >= self.num_slots() {
+            return Err(format!("slot {slot} out of range"));
+        }
+        self.ctx.bind_current()?;
+        self.sync_pending_gdn_commit()?;
+        self.ctx.sync_compute()?;
+        if self.ssm_parity != 0 {
+            self.ensure_canonical_ssm_parity()?;
+        }
+        if slot != 0 {
+            if let Some(df2) = &mut self.dflash2 {
+                let _ = df2.select_seq(slot);
+            }
+            self.swap_slot_state(slot);
+        }
+
+        enum StreamSeg {
+            Host(Vec<u8>),
+            Device { ptr: CUdeviceptr, len: usize },
+        }
+        impl StreamSeg {
+            fn len(&self) -> usize {
+                match self {
+                    Self::Host(v) => v.len(),
+                    Self::Device { len, .. } => *len,
+                }
+            }
+        }
+
+        let res = (|| -> Result<crate::nvme_prefix_cache::StreamingEvictReceipt, String> {
+            let pos = self.pos;
+            let row_bytes = match self.kv_mode {
+                2 => 2 * 128,
+                1 => 2 * 256,
+                _ => 2 * 256 * 2,
+            };
+            let sc_row_bytes = match self.kv_mode {
+                2 => 2 * 8 * 2,
+                1 => 4,
+                _ => 0,
+            };
+            let kv_slice_bytes = pos
+                .checked_mul(row_bytes)
+                .ok_or_else(|| "Q4KVPK01 kv_slice_bytes overflow".to_string())?;
+            let sc_slice_bytes = pos
+                .checked_mul(sc_row_bytes)
+                .ok_or_else(|| "Q4KVPK01 sc_slice_bytes overflow".to_string())?;
+            let blk_slice_bytes = (pos >> 2)
+                .checked_mul(256)
+                .ok_or_else(|| "Q4KVPK01 blk_slice_bytes overflow".to_string())?;
+
+            let mut qsa_layers = 0usize;
+            let mut scale_slices = 0usize;
+            for layer in &self.layers {
+                if let AttnLayerGpu::Qsa {
+                    k_scales, v_scales, ..
+                } = &layer.attn
+                {
+                    qsa_layers += 1;
+                    if sc_slice_bytes > 0 {
+                        if k_scales.is_some() {
+                            scale_slices += 1;
+                        }
+                        if v_scales.is_some() {
+                            scale_slices += 1;
+                        }
+                    }
+                }
+            }
+            let kv_exact_bytes = crate::sticky_slot::qwen4_park_kv_exact_bytes(
+                pos,
+                qsa_layers,
+                scale_slices,
+                self.kv_mode as u32,
+            )
+            .ok_or_else(|| "Q4KVPK01 snapshot byte size overflow".to_string())?;
+
+            let mut segs: Vec<StreamSeg> = Vec::with_capacity(qsa_layers * 5 + 36);
+            let mut kv_hdr = Vec::with_capacity(24);
+            kv_hdr.extend_from_slice(b"Q4KVPK01");
+            kv_hdr.extend_from_slice(&(pos as u64).to_le_bytes());
+            kv_hdr.extend_from_slice(&(self.kv_mode as u32).to_le_bytes());
+            kv_hdr.extend_from_slice(&(qsa_layers as u32).to_le_bytes());
+            segs.push(StreamSeg::Host(kv_hdr));
+
+            for layer in &self.layers {
+                if let AttnLayerGpu::Qsa {
+                    k_cache,
+                    v_cache,
+                    k_scales,
+                    v_scales,
+                    idx_block_k,
+                    ..
+                } = &layer.attn
+                {
+                    if kv_slice_bytes > 0 {
+                        segs.push(StreamSeg::Device {
+                            ptr: k_cache.ptr,
+                            len: kv_slice_bytes,
+                        });
+                        segs.push(StreamSeg::Device {
+                            ptr: v_cache.ptr,
+                            len: kv_slice_bytes,
+                        });
+                    }
+                    if sc_slice_bytes > 0 {
+                        if let Some(ks) = k_scales {
+                            segs.push(StreamSeg::Device {
+                                ptr: ks.ptr,
+                                len: sc_slice_bytes,
+                            });
+                        }
+                        if let Some(vs) = v_scales {
+                            segs.push(StreamSeg::Device {
+                                ptr: vs.ptr,
+                                len: sc_slice_bytes,
+                            });
+                        }
+                    }
+                    if blk_slice_bytes > 0 {
+                        segs.push(StreamSeg::Device {
+                            ptr: idx_block_k.ptr,
+                            len: blk_slice_bytes,
+                        });
+                    }
+                }
+            }
+
+            // Build `Q4RECP01` segments without allocating the 60 MiB ExactFp32 `ssm_blob`!
+            let (conv_f32, extra) = self.capture_active_conv_and_extra()?;
+            let df2_ring_blob = if let Some(df2) = &self.dflash2 {
+                df2.snapshot_cur_seq_ring()?
+            } else {
+                Vec::new()
+            };
+            let rec_exact_bytes: usize;
+            if mode == crate::sticky_slot::GdnRestQuantMode::ExactFp32 {
+                let layer_bytes = mode.compressed_bytes(32 * 128, 128);
+                let gdn_ptrs: Vec<CUdeviceptr> = self
+                    .layers
+                    .iter()
+                    .filter_map(|l| match &l.attn {
+                        AttnLayerGpu::Gdn { ssm_state, .. } => Some(ssm_state.ptr),
+                        _ => None,
+                    })
+                    .collect();
+                let ssm_bytes = gdn_ptrs
+                    .len()
+                    .checked_mul(layer_bytes)
+                    .ok_or_else(|| "Q4RECP01 ssm_bytes overflow".to_string())?;
+                rec_exact_bytes = crate::sticky_slot::qwen4_park_rec_exact_bytes(
+                    ssm_bytes,
+                    conv_f32.len(),
+                    extra.len(),
+                    df2_ring_blob.len(),
+                )
+                .ok_or_else(|| "Q4RECP01 snapshot byte size overflow".to_string())?;
+                let mut rec_hdr = Vec::with_capacity(16);
+                rec_hdr.extend_from_slice(b"Q4RECP01");
+                rec_hdr.extend_from_slice(&(ssm_bytes as u64).to_le_bytes());
+                segs.push(StreamSeg::Host(rec_hdr));
+                for ptr in gdn_ptrs {
+                    segs.push(StreamSeg::Device {
+                        ptr,
+                        len: layer_bytes,
+                    });
+                }
+            } else {
+                let (ssm_blob, _) = self.park_gdn_states_resting(mode)?;
+                rec_exact_bytes = crate::sticky_slot::qwen4_park_rec_exact_bytes(
+                    ssm_blob.len(),
+                    conv_f32.len(),
+                    extra.len(),
+                    df2_ring_blob.len(),
+                )
+                .ok_or_else(|| "Q4RECP01 snapshot byte size overflow".to_string())?;
+                let mut rec_hdr = Vec::with_capacity(16);
+                rec_hdr.extend_from_slice(b"Q4RECP01");
+                rec_hdr.extend_from_slice(&(ssm_blob.len() as u64).to_le_bytes());
+                segs.push(StreamSeg::Host(rec_hdr));
+                segs.push(StreamSeg::Host(ssm_blob));
+            }
+
+            let tail_cap = 16
+                + conv_f32.len() * 4
+                + extra.len()
+                + if df2_ring_blob.is_empty() {
+                    0
+                } else {
+                    8 + df2_ring_blob.len()
+                };
+            let mut rec_tail = Vec::with_capacity(tail_cap);
+            rec_tail.extend_from_slice(&((conv_f32.len() * 4) as u64).to_le_bytes());
+            for &v in &conv_f32 {
+                rec_tail.extend_from_slice(&v.to_le_bytes());
+            }
+            rec_tail.extend_from_slice(&(extra.len() as u64).to_le_bytes());
+            rec_tail.extend_from_slice(&extra);
+            if !df2_ring_blob.is_empty() {
+                rec_tail.extend_from_slice(&(df2_ring_blob.len() as u64).to_le_bytes());
+                rec_tail.extend_from_slice(&df2_ring_blob);
+            }
+            segs.push(StreamSeg::Host(rec_tail));
+
+            // Precompute prefix offsets for O(log N) chunk-slice lookups across segments.
+            let mut seg_starts = Vec::with_capacity(segs.len());
+            let mut cursor = 0usize;
+            for seg in &segs {
+                seg_starts.push(cursor);
+                cursor = cursor
+                    .checked_add(seg.len())
+                    .ok_or_else(|| "stream_park_slot_to_disk byte offset overflow".to_string())?;
+            }
+            debug_assert_eq!(cursor, kv_exact_bytes + rec_exact_bytes);
+
+            let api_d2h = self.ctx.api.cuMemcpyDtoH_v2;
+            store.stream_park_byte_stream(
+                key,
+                tokens,
+                kv_exact_bytes,
+                rec_exact_bytes,
+                |mut stream_off, dst| {
+                    let mut dst_off = 0usize;
+                    let mut seg_idx = seg_starts
+                        .partition_point(|&s| s <= stream_off)
+                        .saturating_sub(1);
+                    while dst_off < dst.len() {
+                        let seg = &segs[seg_idx];
+                        let seg_off = stream_off - seg_starts[seg_idx];
+                        let avail = seg.len() - seg_off;
+                        let take = (dst.len() - dst_off).min(avail);
+                        match seg {
+                            StreamSeg::Host(buf) => {
+                                dst[dst_off..dst_off + take]
+                                    .copy_from_slice(&buf[seg_off..seg_off + take]);
+                            }
+                            StreamSeg::Device { ptr, .. } => unsafe {
+                                check_cu(
+                                    (api_d2h)(
+                                        dst[dst_off..dst_off + take].as_mut_ptr().cast(),
+                                        ptr + seg_off as u64,
+                                        take,
+                                    ),
+                                    "cuMemcpyDtoH(q4_stream_disk_park)",
+                                )?;
+                            },
+                        }
+                        dst_off += take;
+                        stream_off += take;
+                        if seg_off + take == seg.len() {
+                            seg_idx += 1;
+                        }
+                    }
+                    Ok(())
+                },
+                on_yield,
+            )
+        })();
+
+        if slot != 0 {
+            self.swap_slot_state(slot);
+            if let Some(df2) = &mut self.dflash2 {
+                let _ = df2.select_seq(0);
+            }
+        }
+        res
+    }
 }

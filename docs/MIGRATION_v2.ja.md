@@ -49,6 +49,9 @@ leansonic dump-config --config leansonic.json
 | `LEANSONIC_Q38_ENGRAM_HEADROOM_GIB` | `--engram-headroom-gib` | `memory.engram_headroom_gib` | VRAM headroom in GiB reserved before pinning Engram rows on GPU |
 | `LEANSONIC_ENGRAM_SSD_SOURCE` | `--engram-ssd-source` | `memory.engram_ssd_source` | `--engram-ssd` 時に原版 BF16/FP8 Engram シャードを読み込む外部 safetensors ディレクトリ |
 | `LEANSONIC_PROMPT_PARK_GIB` | `--prompt-park-gib` | `memory.prompt_park_gib` | Host-RAM budget in GiB for 0-ULP PromptParkPool long-context snapshot parking |
+| `LEANSONIC_PROMPT_PARK_MODE` | `--prompt-park-mode` | `memory.prompt_park_mode` | プロンプト退避ルーティングモード（`auto` / `stream` / `image`） |
+| `LEANSONIC_PROMPT_PARK_DISK_DIR` | `--prompt-park-disk-dir` | `memory.prompt_park_disk_dir` | `StreamingDiskEvictor` 用 NVMe ディレクトリ（`tmpfs`/`ramfs` はフェイルクローズ拒否） |
+| `LEANSONIC_PROMPT_PARK_DISK_GIB` | `--prompt-park-disk-gib` | `memory.prompt_park_disk_gib` | `StreamingDiskEvictor` ディスク予算（GiB、既定 `32`） |
 | `LEANSONIC_VRAM_RESERVE_MIB` | `--vram-reserve-mib` | `memory.vram_reserve_mib` | Safety VRAM reserve in MiB kept free for CUDA driver and allocator headroom |
 | `LEANSONIC_SPEC_K` | `--spec` | `speculative.spec_depth` | Speculative draft depth (0 = solo, 1..16, or "auto" adaptive DraftPolicy) |
 | `LEANSONIC_Q38_MTP_VOCAB` | `--mtp-vocab` | `speculative.mtp_vocab` | Qwen3.8 MTP draft vocabulary size (0 = auto, 32768 = compact, 248320 = full) |

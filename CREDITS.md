@@ -195,6 +195,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     capacity (`append_uninit_exact_with`), eliminating the temporary `62,914,560 B` (`60 MiB`)
     `ssm_blob` allocation and host-to-host copy with `100% 0-ULP` parity and Lean 4 disjoint
     slice verification; zero external code copied.
+  - Oversized conversation direct streaming disk eviction routing & park-mode policy
+    (`jesdga95/basalt` `PR #2580`, MIT License — Issue `#846`): clean-room conceptual inspiration
+    for separating `PromptParkPool` total-budget impossibility (`PromptParkFit`) from transient
+    free capacity, wiring bounded-RAM (`<= 32 MiB`) `StreamingDiskEvictor` directly into
+    `Q4SlotCacheManager`, and adding `--prompt-park-mode auto|stream|image` with Lean 4 routing
+    & staging-cap proofs; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
