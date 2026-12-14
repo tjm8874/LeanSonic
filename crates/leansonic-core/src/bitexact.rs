@@ -280,12 +280,13 @@ pub fn best_fp4_code_and_sq_err_x14(fmt: Fp4TileFormat, x_x14: i32) -> (u8, u64)
 
 /// Total squared quantization error across an MMA tile `xs_x14` under `fmt`.
 ///
-/// Mirrors Lean 4 `tileErr`.
+/// Accumulates in `u128` so arbitrary `&[i32]` slices can never overflow and always match
+/// Lean 4 `Nat`-valued `tileErr` (`#865`).
 #[inline]
-pub fn fp4_tile_err_x14(fmt: Fp4TileFormat, xs_x14: &[i32]) -> u64 {
+pub fn fp4_tile_err_x14(fmt: Fp4TileFormat, xs_x14: &[i32]) -> u128 {
     xs_x14
         .iter()
-        .map(|&x| best_fp4_code_and_sq_err_x14(fmt, x).1)
+        .map(|&x| u128::from(best_fp4_code_and_sq_err_x14(fmt, x).1))
         .sum()
 }
 
