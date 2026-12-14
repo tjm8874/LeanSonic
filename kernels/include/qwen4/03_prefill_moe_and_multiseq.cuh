@@ -4109,4 +4109,77 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_attn_decode_m_nvf
     q4_pdl_trigger();
 }
 
+// ============================================================================
+// #884 — Fused Shared-Prefill Recurrent State Broadcast (`0 B` extra VRAM)
+//
+// Pointer table `ptr_table[72][32]` (`18,432 B`, reusing `ms_decode_scratch.d_slot_ptrs`):
+//   row  0      : d_hc            ( 32,768 B =   2,048 uint4)
+//   row  1      : ple_conv_hist4  (131,072 B =   8,192 uint4)
+//   rows  2..31 : gdn_conv[0..29] (131,072 B =   8,192 uint4 each)
+//   rows 32..41 : qsa_idx_ring    (  2,048 B =     128 uint4 each)
+//   rows 42..71 : gdn_ssm[0..29]  (  2 MiB   = 131,072 uint4 each)
+// Column 0 is the read-only `owner` slot; columns `1..n_dst` are unique destinations.
+// Each CTA reads each 16-byte `uint4` ONCE from `owner` and broadcasts to up to 4 destinations.
+// ============================================================================
+
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_bcast_small_regions_884(
+    const uint64_t* __restrict__ ptr_table,
+    int n_dst) {
+    const int tile = static_cast<int>(blockIdx.x);   // 0..7
+    const int reg = static_cast<int>(blockIdx.y);    // 0..41
+    const int grp = static_cast<int>(blockIdx.z);    // 0..ceil(n_dst/4)-1
+    const int n_u4 = (reg == 0) ? 2048 : ((reg < 32) ? 8192 : 128);
+    const int base = tile * 1024;
+    if (base >= n_u4) return;
+    const int d0 = grp * 4;
+    if (d0 >= n_dst) return;
+
+    const uint64_t* row = ptr_table + static_cast<size_t>(reg) * 32u;
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(row[0]);
+    uint4* dst0 = reinterpret_cast<uint4*>(row[1 + d0]);
+    uint4* dst1 = (d0 + 1 < n_dst) ? reinterpret_cast<uint4*>(row[1 + d0 + 1]) : nullptr;
+    uint4* dst2 = (d0 + 2 < n_dst) ? reinterpret_cast<uint4*>(row[1 + d0 + 2]) : nullptr;
+    uint4* dst3 = (d0 + 3 < n_dst) ? reinterpret_cast<uint4*>(row[1 + d0 + 3]) : nullptr;
+
+    const int end_i = ((base + 1024) < n_u4) ? 1024 : (n_u4 - base);
+    #pragma unroll
+    for (int i = static_cast<int>(threadIdx.x); i < end_i; i += 256) {
+        const size_t idx = static_cast<size_t>(base + i);
+        const uint4 v = src[idx];
+        dst0[idx] = v;
+        if (dst1 != nullptr) dst1[idx] = v;
+        if (dst2 != nullptr) dst2[idx] = v;
+        if (dst3 != nullptr) dst3[idx] = v;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_bcast_ssm_regions_884(
+    const uint64_t* __restrict__ ptr_table,
+    int n_dst) {
+    const int tile = static_cast<int>(blockIdx.x);   // 0..63 (2048 uint4 = 32 KiB / tile)
+    const int reg = 42 + static_cast<int>(blockIdx.y); // 42..71 (30 GDN FP32 SSM layers)
+    const int grp = static_cast<int>(blockIdx.z);    // 0..ceil(n_dst/4)-1
+    const int d0 = grp * 4;
+    if (d0 >= n_dst) return;
+
+    const uint64_t* row = ptr_table + static_cast<size_t>(reg) * 32u;
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(row[0]);
+    uint4* dst0 = reinterpret_cast<uint4*>(row[1 + d0]);
+    uint4* dst1 = (d0 + 1 < n_dst) ? reinterpret_cast<uint4*>(row[1 + d0 + 1]) : nullptr;
+    uint4* dst2 = (d0 + 2 < n_dst) ? reinterpret_cast<uint4*>(row[1 + d0 + 2]) : nullptr;
+    uint4* dst3 = (d0 + 3 < n_dst) ? reinterpret_cast<uint4*>(row[1 + d0 + 3]) : nullptr;
+
+    const size_t base = static_cast<size_t>(tile) * 2048u;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const size_t idx = base + static_cast<size_t>(k * 256 + static_cast<int>(threadIdx.x));
+        const uint4 v = src[idx];
+        dst0[idx] = v;
+        if (dst1 != nullptr) dst1[idx] = v;
+        if (dst2 != nullptr) dst2[idx] = v;
+        if (dst3 != nullptr) dst3[idx] = v;
+    }
+}
+
+
 

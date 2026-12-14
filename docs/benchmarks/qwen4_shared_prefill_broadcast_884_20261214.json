@@ -1,0 +1,52 @@
+{
+  "issue": 884,
+  "date": "2026-12-14",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "model": "Qwen4-35B-A3B NVFP4 PresetB-Q6Q8 (40/40 VRAM, ExactFp32 GDN, DF2 spec=7)",
+  "decision": "KEEP_ARM_C",
+  "default_bcast_mode": 2,
+  "extra_vram_bytes": 0,
+  "lean_module": "LeanSonic.Proofs.Qwen4Dflash2Qsa",
+  "lean_theorems": [
+    "q4_bcast_tile_u4_pos",
+    "q4_shared_prefill_bcast_unique_cover_and_owner_readonly_884"
+  ],
+  "sass_audit": {
+    "sm_120a": { "pass": true, "ssm_regs": 26, "small_regs": 48, "stack_bytes": 0, "spills": 0 },
+    "sm_121a": { "pass": true, "ssm_regs": 26, "small_regs": 48, "stack_bytes": 0, "spills": 0 }
+  },
+  "sanitizers": {
+    "memcheck_padding_65536_errors": 0,
+    "synccheck_errors": 0,
+    "racecheck_hazards": 0
+  },
+  "abba6_matrix": {
+    "primary_c32_int8_pfx128_df2": {
+      "a_vs_b": { "bcast_ms": [5.038, 3.393], "bcast_delta_pct": -32.65, "prefill_ms": [29.757, 28.117], "prefill_delta_pct": -5.51, "wins": "6/6", "vram_delta_bytes": 0 },
+      "a_vs_c": { "bcast_ms": [5.038, 2.504], "bcast_delta_pct": -50.30, "prefill_ms": [29.759, 27.219], "prefill_delta_pct": -8.54, "wins": "6/6", "vram_delta_bytes": 0 },
+      "c_vs_b_prefill_delta_pct": -3.19
+    },
+    "c32_nvfp4_pfx128_df2": {
+      "a_vs_b": { "bcast_ms": [5.085, 3.409], "bcast_delta_pct": -32.96, "prefill_ms": [30.135, 28.465], "prefill_delta_pct": -5.54, "wins": "6/6", "vram_delta_bytes": 0 },
+      "a_vs_c": { "bcast_ms": [5.084, 2.501], "bcast_delta_pct": -50.81, "prefill_ms": [30.154, 27.562], "prefill_delta_pct": -8.60, "wins": "6/6", "vram_delta_bytes": 0 }
+    },
+    "c16_int8_pfx128_df2": {
+      "a_vs_b": { "bcast_ms": [2.443, 1.637], "bcast_delta_pct": -32.99, "prefill_ms": [27.073, 26.264], "prefill_delta_pct": -2.99, "wins": "6/6", "vram_delta_bytes": 0 },
+      "a_vs_c": { "bcast_ms": [2.441, 1.204], "bcast_delta_pct": -50.68, "prefill_ms": [27.074, 25.833], "prefill_delta_pct": -4.58, "wins": "6/6", "vram_delta_bytes": 0 }
+    },
+    "c32_int8_4k_ragged16_df2": {
+      "a_vs_c": { "bcast_ms": [5.061, 2.512], "bcast_delta_pct": -50.37, "prefill_ms": [491.749, 489.141], "prefill_delta_pct": -0.53, "wins": "6/6", "vram_delta_bytes": 0 }
+    },
+    "c4_int8_pfx128_df2": {
+      "a_vs_c": { "bcast_ms": [0.488, 0.226], "bcast_delta_pct": -53.69, "prefill_ms": [25.087, 24.825], "prefill_delta_pct": -1.04, "wins": "6/6", "vram_delta_bytes": 0 }
+    },
+    "c2_int8_pfx128_df2": {
+      "a_vs_c": { "bcast_ms": [0.159, 0.092], "bcast_delta_pct": -42.14, "prefill_ms": [24.718, 24.650], "prefill_delta_pct": -0.28, "wins": "6/6", "vram_delta_bytes": 0 }
+    }
+  },
+  "e2e_multiseq_c32_int8_pc6_gen256": {
+    "arm_a": { "cyc1_prefill_ms": 246.2, "cyc6_prefill_ms": 214.3, "cyc6_e2e_tps": 3046.5, "cyc6_decode_tps": 3311.4, "vram_free_bytes": 41782607872 },
+    "arm_c": { "cyc1_prefill_ms": 235.2, "cyc6_prefill_ms": 211.6, "cyc6_e2e_tps": 3032.9, "cyc6_decode_tps": 3291.7, "vram_free_bytes": 41782607872 }
+  }
+}

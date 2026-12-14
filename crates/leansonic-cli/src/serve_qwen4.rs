@@ -5456,7 +5456,11 @@ mod qwen4_668_tests {
 
         let _ = std::fs::remove_dir_all(&disk_dir);
         let max_ctx = (prompt_len + 1024).div_ceil(256) * 256;
-        let max_slots = if mode == "c4" { 4 } else { 1 };
+        let max_slots = if mode == "c4" || mode == "c4_878" {
+            4
+        } else {
+            1
+        };
         let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&weights_dir), max_ctx)
             .expect("load Qwen4GpuEngine for #862");
         gpu.init_slots(max_slots).expect("init_slots for #862");
@@ -5738,6 +5742,109 @@ mod qwen4_668_tests {
                 vram_delta_bytes: vram1 as isize - vram0 as isize,
             }
         };
+
+        if mode == "parallel_878" {
+            // Issue #878: 6-round Interleaved ABBA comparing 1-thread (A), 2-thread (B), 4-thread (C)
+            // on DirectSplitRead + SHA-NI for both Warm & Cold page cache!
+            store.set_sha256_backend(Sha256Backend::Auto);
+            store.set_restore_strategy(DiskRestoreStrategy::DirectSplitRead);
+            store.set_sha256_verify_threads(1);
+            let _ = run_one_restore(
+                &mut store,
+                &mut gpu,
+                Sha256Backend::Auto,
+                DiskRestoreStrategy::DirectSplitRead,
+                false,
+            );
+            for &(cand_label, cand_threads) in &[("B_2t", 2usize), ("C_4t", 4usize)] {
+                for &(cache_name, is_cold) in &[("warm", false), ("cold", true)] {
+                    let (mut sh0, mut sh1) = (Vec::new(), Vec::new());
+                    let (mut rd0, mut rd1) = (Vec::new(), Vec::new());
+                    let (mut h20, mut h21) = (Vec::new(), Vec::new());
+                    let (mut tt0, mut tt1) = (Vec::new(), Vec::new());
+                    let (mut ct0, mut ct1) = (Vec::new(), Vec::new());
+                    let (mut io0, mut io1) = (Vec::new(), Vec::new());
+                    let (mut rss0, mut rss1) = (Vec::new(), Vec::new());
+                    let mut max_vram_d: isize = 0;
+                    let mut wins_sha = 0usize;
+                    let mut wins_ttft = 0usize;
+
+                    for r in 0..rounds {
+                        let run_arm = |store: &mut StreamingDiskParkStore,
+                                       gpu: &mut Qwen4GpuEngine,
+                                       threads: usize| {
+                            store.set_sha256_verify_threads(threads);
+                            run_one_restore(
+                                store,
+                                gpu,
+                                Sha256Backend::Auto,
+                                DiskRestoreStrategy::DirectSplitRead,
+                                is_cold,
+                            )
+                        };
+                        let (a, b) = if r % 2 == 0 {
+                            let a = run_arm(&mut store, &mut gpu, 1);
+                            let b = run_arm(&mut store, &mut gpu, cand_threads);
+                            (a, b)
+                        } else {
+                            let b = run_arm(&mut store, &mut gpu, cand_threads);
+                            let a = run_arm(&mut store, &mut gpu, 1);
+                            (a, b)
+                        };
+                        if b.sha_ms < a.sha_ms {
+                            wins_sha += 1;
+                        }
+                        if b.ttft_ms < a.ttft_ms {
+                            wins_ttft += 1;
+                        }
+                        sh0.push(a.sha_ms);
+                        sh1.push(b.sha_ms);
+                        rd0.push(a.read_ms);
+                        rd1.push(b.read_ms);
+                        h20.push(a.h2d_ms);
+                        h21.push(b.h2d_ms);
+                        tt0.push(a.ttft_ms);
+                        tt1.push(b.ttft_ms);
+                        ct0.push(a.cpu_ticks as f64);
+                        ct1.push(b.cpu_ticks as f64);
+                        io0.push(a.io_read_bytes as f64 / (1024.0 * 1024.0));
+                        io1.push(b.io_read_bytes as f64 / (1024.0 * 1024.0));
+                        rss0.push(a.rss_delta_mib);
+                        rss1.push(b.rss_delta_mib);
+                        max_vram_d = max_vram_d.max(b.vram_delta_bytes);
+                    }
+                    let msh0 = med(&mut sh0);
+                    let msh1 = med(&mut sh1);
+                    let mtt0 = med(&mut tt0);
+                    let mtt1 = med(&mut tt1);
+                    let ptt0 = p95(&mut tt0);
+                    let ptt1 = p95(&mut tt1);
+                    println!(
+                        "[878-ABBA A_1t_vs_{cand_label} {cache_name} kv={kv_label} len={prompt_len} df2={df2_loaded}] \
+                         sha: {msh0:.2} -> {msh1:.2} ms ({:+.2}%, {wins_sha}/{rounds}) | \
+                         ttft_med: {mtt0:.2} -> {mtt1:.2} ms ({:+.2}%, {wins_ttft}/{rounds}) | \
+                         ttft_p95: {ptt0:.2} -> {ptt1:.2} ms ({:+.2}%) | \
+                         read={:.1}->{:.1}ms h2d={:.1}->{:.1}ms | \
+                         cpu_ticks={:.0}->{:.0} io_read_mib={:.1}->{:.1} rss_d={:.1}->{:.1}MiB vram_d={max_vram_d}B",
+                        (msh1 - msh0) / msh0 * 100.0,
+                        (mtt1 - mtt0) / mtt0 * 100.0,
+                        (ptt1 - ptt0) / ptt0 * 100.0,
+                        med(&mut rd0),
+                        med(&mut rd1),
+                        med(&mut h20),
+                        med(&mut h21),
+                        med(&mut ct0),
+                        med(&mut ct1),
+                        med(&mut io0),
+                        med(&mut io1),
+                        med(&mut rss0),
+                        med(&mut rss1),
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            return;
+        }
 
         if mode == "primary" || mode == "standalone" {
             let sha_configs: &[(&str, Sha256Backend)] = if mode == "primary" {
@@ -6044,7 +6151,7 @@ mod qwen4_668_tests {
         }
 
         // 4. C=4 foreground ITL control while slot 3 restores from disk
-        if mode == "c4" {
+        if mode == "c4" || mode == "c4_878" {
             let fg_prompts: Vec<Vec<u32>> = (0..3)
                 .map(|si| (0..256).map(|i| (30_000 + si * 2000 + i) as u32).collect())
                 .collect();
@@ -6059,9 +6166,10 @@ mod qwen4_668_tests {
             let (mut a_itls, mut b_itls) = (Vec::new(), Vec::new());
             let mut wins = 0usize;
             for r in 0..rounds {
-                let mut run_c4 = |strat: DiskRestoreStrategy| -> f64 {
+                let mut run_c4 = |strat: DiskRestoreStrategy, threads: usize| -> f64 {
                     store.set_restore_strategy(strat);
                     store.set_sha256_backend(Sha256Backend::Auto);
+                    store.set_sha256_verify_threads(threads);
                     for (si, sf) in seed_fg.iter().enumerate().take(3) {
                         gpu.restore_slot_snapshot(si, sf, gdn_mode).unwrap();
                     }
@@ -6086,14 +6194,26 @@ mod qwen4_668_tests {
                     let _ = gpu.forward_batch_decode_slots(&[0, 1, 2], &cur_fg).unwrap();
                     t_prev.elapsed().as_secs_f64() * 1e3
                 };
-                let (a, b) = if r % 2 == 0 {
+                let (strat_a, t_a, strat_b, t_b) = if mode == "c4_878" {
                     (
-                        run_c4(DiskRestoreStrategy::LegacyDoubleCopy),
-                        run_c4(DiskRestoreStrategy::DirectSplitRead),
+                        DiskRestoreStrategy::DirectSplitRead,
+                        1usize,
+                        DiskRestoreStrategy::DirectSplitRead,
+                        4usize,
                     )
                 } else {
-                    let b = run_c4(DiskRestoreStrategy::DirectSplitRead);
-                    let a = run_c4(DiskRestoreStrategy::LegacyDoubleCopy);
+                    (
+                        DiskRestoreStrategy::LegacyDoubleCopy,
+                        1usize,
+                        DiskRestoreStrategy::DirectSplitRead,
+                        1usize,
+                    )
+                };
+                let (a, b) = if r % 2 == 0 {
+                    (run_c4(strat_a, t_a), run_c4(strat_b, t_b))
+                } else {
+                    let b = run_c4(strat_b, t_b);
+                    let a = run_c4(strat_a, t_a);
                     (a, b)
                 };
                 if b < a {
@@ -6105,7 +6225,7 @@ mod qwen4_668_tests {
             let pa = p95(&mut a_itls);
             let pb = p95(&mut b_itls);
             println!(
-                "[862-C4-FG-ITL kv={kv_label} len={prompt_len} rounds={rounds}] \
+                "[862-C4-FG-ITL mode={mode} kv={kv_label} len={prompt_len} rounds={rounds}] \
                  fg_itl_p95: {pa:.2} -> {pb:.2} ms ({:+.2}%, {wins}/{rounds})",
                 (pb - pa) / pa * 100.0
             );
