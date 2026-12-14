@@ -977,6 +977,7 @@ impl Qwen38GpuEngine {
             replay_ssm: std::env::var("LEANSONIC_REPLAY_SSM")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
+            dmtp_taps: None,
         };
 
         if let Ok(adapter_path) = std::env::var("LEANSONIC_LOOP_ADAPTER") {

@@ -1,10 +1,10 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 3453,
+  "theorem_count": 3461,
   "module_count": 47,
   "emit_kernel_theorem_count": 48,
-  "locked_theorem_count": 136,
-  "theorem_locks_sha256": "fa022c260843d78adeba287a046afe2377dc2edb9e2406eb9566e73b631f8023",
+  "locked_theorem_count": 139,
+  "theorem_locks_sha256": "3b6dec678b60c2360aa13d1c45c9fede2a90d33d1226de26f317cf3ee69f64c4",
   "allowed_axioms": [
     "Classical.choice",
     "Quot.sound",

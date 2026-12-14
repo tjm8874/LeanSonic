@@ -2554,6 +2554,30 @@ impl Qwen38GpuEngine {
                 .filter(|nl| nl.ple.is_none())
                 .map(|nl| nl.attn_hc.hc_norm.ptr);
             hc_prepacked = self.launch_hc_post_batch(stream, bb, b_count, next_attn_gamma)?;
+            if !step.is_core_pass1 {
+                if let Some(ref hook) = self.dmtp_taps {
+                    if hook.enabled && b_count <= hook.cap_rows {
+                        if let Some(tap_slot) = crate::qwen38_dmtp::Q38_DMTP_TAP_LAYERS
+                            .iter()
+                            .position(|&tl| tl == l_idx)
+                        {
+                            let mut hc4 = bb.d_b_hc.ptr;
+                            let mut dst = hook.d_taps.ptr;
+                            let mut ts = tap_slot as i32;
+                            let mut rows = b_count as i32;
+                            let mut p_tap = kargs![hc4, dst, ts, rows];
+                            self.launch_kern(
+                                stream,
+                                hook.fn_tap,
+                                (10, b_count as u32),
+                                256,
+                                &mut p_tap,
+                                "q38_dmtp_tap_hc4_mean",
+                            )?;
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

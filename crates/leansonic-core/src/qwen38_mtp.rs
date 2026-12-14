@@ -1265,6 +1265,12 @@ impl Qwen38MtpDrafter {
         self.d_hc.ptr
     }
 
+    /// Post-mixer `[2560]` FP32 hidden state (`h_MTP`) that predicted the last full-`step` draft
+    /// token `T1` (`#845` DMTP `T1` residual conditioner input).
+    pub fn h_mtp_ptr(&self) -> CUdeviceptr {
+        self.d_mixed.ptr
+    }
+
     /// Top-1 softmax probability the drafter gave its last full-`step` draft (`NaN` if the
     /// MTP cubin predates `q38_mtp_argmax_conf`). It steers the draft length only (#306).
     pub fn last_conf(&self) -> f32 {
@@ -2392,7 +2398,7 @@ pub struct SpecStats {
 }
 
 impl SpecStats {
-    fn record_verify(&mut self, b: usize, ms: f64) {
+    pub(crate) fn record_verify(&mut self, b: usize, ms: f64) {
         let e = &mut self.verify_by_width[b.clamp(1, 8) - 1];
         e.0 += 1;
         e.1 += ms;

@@ -1035,3 +1035,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`crates/leansonic-core/src/episodic_recall.rs`), and Lean 4 conservation / non-interference
   proofs (`spec/LeanSonic/Proofs/BasinKv.lean`) were authored completely from scratch for LeanSonic
   with zero external crate dependencies; zero external code was copied.
+
+## Qwen3.8-Flash-Next DMTP Block-Diffusion Drafter Conditioned on Native MTP (`#845`)
+
+- **Clean-room reference:** *DMTP: A Better First Token for Block Drafting via MTP*
+  (`arXiv:2611.37561`, Shen & Huang, 2026), `Piggy12/Qwen3.8-next-120b-dmtp` (Apache-2.0 License,
+  weight format & conditioning specification), and `jesdga95/basalt` PR `#2583` (MIT License,
+  DMTP architecture & evaluation reference). The Blackwell `sm_120a`/`sm_121a` DMTP CUDA kernels
+  (`kernels/qwen38_dmtp_sm120.cu`), zero-extra-VRAM target `lm_head` integration, CUDA-Graph ring
+  engine + adaptive `DmtpAdaptivePolicy` (`crates/leansonic-core/src/qwen38_dmtp.rs`), target
+  HC-4 mean tap hook (`crates/leansonic-core/src/qwen38_gpu/`), and Lean 4 non-aliasing / `0-ULP`
+  verification proofs (`spec/LeanSonic/Proofs/SpecVerify.lean`) were authored completely from
+  scratch for LeanSonic with zero external crate dependencies; zero external code was copied.

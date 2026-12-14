@@ -2020,7 +2020,7 @@ impl Q38BasinKvRuntime {
 pub struct Qwen38GpuEngine {
     pub ctx: Arc<CudaContextHandle>,
     fns: Qwen38KernelFns,
-    pdl: bool,
+    pub pdl: bool,
     zero_centered: bool,
     all_layers_z24: bool,
     sharded_mmap: ShardedSafeTensors,
@@ -2094,6 +2094,15 @@ pub struct Qwen38GpuEngine {
     /// RecoverSSM / ReplaySSM read-only GDN speculative verify (`#449`, `LEANSONIC_REPLAY_SSM`).
     /// Eliminates `112.5 MiB`/slot `gdn_state_snap` allocation and pre/post snapshot DtoD traffic (`0-ULP`).
     pub replay_ssm: bool,
+    /// Optional DMTP block-diffusion target layer tap hook (`#845`, `None` when DMTP disabled -> 0-ULP).
+    pub(super) dmtp_taps: Option<Q38DmtpTapHook>,
+}
+
+pub(super) struct Q38DmtpTapHook {
+    pub fn_tap: CUfunction,
+    pub d_taps: DeviceBuf,
+    pub cap_rows: usize,
+    pub enabled: bool,
 }
 
 unsafe impl Send for Qwen38GpuEngine {}
