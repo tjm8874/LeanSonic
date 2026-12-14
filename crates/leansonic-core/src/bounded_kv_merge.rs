@@ -21,6 +21,8 @@
 //! - `rotary_only_reattention_nope_invariant_871`, `ink2_global_pure_nope_invariant_871`
 //! - `bounded_kv_default_off_zero_ulp_871`
 
+use crate::generated_spec::CUDA_MAX_GRID_YZ;
+
 /// Default permanently-pinned Attention Sink tokens `S`.
 pub const DEFAULT_MERGE_SINKS: usize = 64;
 /// Default Merged Summary Pool slots `M`.
@@ -150,11 +152,31 @@ impl BoundedMergeFrame {
         b.checked_mul(elem_bytes)
     }
 
-    /// Validate non-zero, overflow-free, CUDA `i32`/`u32`-representable frame geometry (`#887`).
+    /// Validate non-zero, overflow-free, CUDA `i32`/`u32` and `gridDim.y <= CUDA_MAX_GRID_YZ`
+    /// (`65,535`) frame geometry before GPU allocation (`#887`, `#894`).
     pub fn validate(self) -> Result<Self, String> {
         if self.summary_slots == 0 || self.headroom == 0 || self.recent_window == 0 {
             return Err(format!(
                 "invalid BoundedMergeFrame {self:?}: summary_slots, recent_window, and headroom must be > 0"
+            ));
+        }
+        let max_grid_y = CUDA_MAX_GRID_YZ as usize;
+        if self.summary_slots > max_grid_y {
+            return Err(format!(
+                "invalid BoundedMergeFrame {self:?}: summary_slots {} exceeds CUDA_MAX_GRID_YZ ({max_grid_y})",
+                self.summary_slots
+            ));
+        }
+        if self.recent_window > max_grid_y {
+            return Err(format!(
+                "invalid BoundedMergeFrame {self:?}: recent_window {} exceeds CUDA_MAX_GRID_YZ ({max_grid_y})",
+                self.recent_window
+            ));
+        }
+        if self.headroom.div_ceil(8) > max_grid_y {
+            return Err(format!(
+                "invalid BoundedMergeFrame {self:?}: ceil(headroom / 8) = {} exceeds CUDA_MAX_GRID_YZ ({max_grid_y})",
+                self.headroom.div_ceil(8)
             ));
         }
         let phys_cap = self.checked_phys_cap().ok_or_else(|| {
@@ -810,5 +832,130 @@ mod tests {
         big.append_token(&k2, &v2, &[]);
         assert_eq!(big.eff_pos, 1601);
         assert_eq!(big.compactions, 1);
+    }
+
+    #[test]
+    fn frame_validate_enforces_cuda_grid_y_envelope_894() {
+        let max_gy = CUDA_MAX_GRID_YZ as usize; // 65,535
+        assert_eq!(max_gy, 65_535);
+
+        // `summary_slots` (`M`) boundary: 65,535 passes, 65,536 rejected before allocation.
+        assert!(BoundedMergeFrame {
+            sinks: 64,
+            summary_slots: max_gy,
+            recent_window: 512,
+            headroom: 512,
+        }
+        .validate()
+        .is_ok());
+        assert!(BoundedMergeFrame {
+            sinks: 64,
+            summary_slots: max_gy + 1,
+            recent_window: 512,
+            headroom: 512,
+        }
+        .validate()
+        .is_err());
+
+        // `recent_window` (`W`) boundary (#894 witness): 65,535 passes, 65,536 rejected.
+        assert!(BoundedMergeFrame {
+            sinks: 64,
+            summary_slots: 1024,
+            recent_window: max_gy,
+            headroom: 512,
+        }
+        .validate()
+        .is_ok());
+        assert!(BoundedMergeFrame {
+            sinks: 64,
+            summary_slots: 1024,
+            recent_window: max_gy + 1,
+            headroom: 512,
+        }
+        .validate()
+        .is_err());
+
+        // `ceil(headroom / 8)` boundary: `65,535 * 8 = 524,280` passes, `524,281` rejected.
+        assert!(BoundedMergeFrame {
+            sinks: 64,
+            summary_slots: 1024,
+            recent_window: 512,
+            headroom: max_gy * 8,
+        }
+        .validate()
+        .is_ok());
+        assert!(BoundedMergeFrame {
+            sinks: 64,
+            summary_slots: 1024,
+            recent_window: 512,
+            headroom: max_gy * 8 + 1,
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn q4_int8_fp16_scale_requant_error_bound_cpu_893() {
+        // CPU regression test (runs in default CI!) verifying BOTH `#888`/`#893` coordinates:
+        // K[0]=127, K[32]=127, K[64]=100, K[65]=120, scale=1.0, delta_pos=-512.
+        fn f32_to_f16_rne(x: f32) -> f32 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32;
+            let frac = bits & 0x7F_FFFF;
+            let new_exp = exp - 127 + 15;
+            let rem = frac & 0x1FFF;
+            let mut mant = (frac >> 13) as u16;
+            if rem > 0x1000 || (rem == 0x1000 && (mant & 1) != 0) {
+                mant += 1;
+            }
+            let h = if mant >= 0x400 {
+                sign | (((new_exp + 1) as u16) << 10)
+            } else {
+                sign | ((new_exp as u16) << 10) | mant
+            };
+            let s = ((h & 0x8000) as u32) << 16;
+            let e = (((h >> 10) & 0x1F) as i32 - 15 + 127) as u32;
+            let f = (h & 0x03FF) as u32;
+            f32::from_bits(s | (e << 23) | (f << 13))
+        }
+
+        let inv_freq: Vec<f32> = (0..32)
+            .map(|i| 1.0f32 / 1_000_000.0f32.powf((2 * i) as f32 / 64.0))
+            .collect();
+        let mut k = vec![0.0f32; 256];
+        k[0] = 127.0;
+        k[32] = 127.0;
+        k[64] = 100.0;
+        k[65] = 120.0;
+        apply_rotary_only_reattention_f32(&mut k, 64, &inv_freq, -512.0);
+        // NoPE dims are bit-exact in FP32 staging
+        assert_eq!(k[64].to_bits(), 100.0f32.to_bits());
+        assert_eq!(k[65].to_bits(), 120.0f32.to_bits());
+
+        let kmax = k.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+        let s_ideal = kmax / 127.0;
+        let s_saved = f32_to_f16_rne(s_ideal);
+        let delta_s = (s_saved - s_ideal).abs();
+        assert_eq!(s_saved, 1102.0f32 / 1024.0); // exact FP16 1.076171875
+
+        let quant = |v: f32| -> i8 { (v * (127.0 / kmax)).clamp(-127.0, 127.0).round() as i8 };
+        let q64 = quant(k[64]);
+        let q65 = quant(k[65]);
+        assert_eq!(q64, 93);
+        assert_eq!(q65, 111);
+
+        let err64_saved = ((q64 as f32) * s_saved - 100.0).abs();
+        let err65_pre = ((q65 as f32) * s_ideal - 120.0).abs();
+        let err65_saved = ((q65 as f32) * s_saved - 120.0).abs();
+
+        // K[64]=100 stays within half-LSB of saved scale; K[65]=120 stays within half-LSB before
+        // FP16 scale rounding, EXCEEDS 0.5*s_saved after rounding, and strictly obeys the exact
+        // triangle bound `0.5 * s_ideal + |q| * |s_saved - s_ideal|` (#893).
+        assert!(err64_saved <= 0.5 * s_saved);
+        assert!(err65_pre <= 0.5 * s_ideal);
+        assert!(err65_saved > 0.5 * s_saved);
+        assert!(err64_saved <= 0.5 * s_ideal + (q64.unsigned_abs() as f32) * delta_s + 1e-6);
+        assert!(err65_saved <= 0.5 * s_ideal + (q65.unsigned_abs() as f32) * delta_s + 1e-6);
     }
 }

@@ -968,11 +968,12 @@ mod gpu_tests {
             let mut k_sc = vec![f32_to_f16_bits(1.0); i8_cap * 2];
             let v_sc = vec![f32_to_f16_bits(1.0); i8_cap * 2];
 
-            // Head 0: `#888` counterexample (`K[0]=127, K[32]=127, K[64]=100`, `scale=1.0`)
+            // Head 0: `#888`/`#893` counterexample (`K[0]=127, K[32]=127, K[64]=100, K[65]=120`, `scale=1.0`)
             let h0_base = (src_slot * 2) * 256;
             k_i8[h0_base] = 127;
             k_i8[h0_base + 32] = 127;
             k_i8[h0_base + 64] = 100;
+            k_i8[h0_base + 65] = 120;
             // Head 1: unchanged-scale control (`K[0]=10, K[32]=10, K[64]=127`, `scale=1.0`)
             let h1_base = (src_slot * 2 + 1) * 256;
             k_i8[h1_base] = 10;
@@ -1051,8 +1052,9 @@ mod gpu_tests {
 
             let mut stage_k_host = vec![0.0f32; 2 * 256];
             d_sk8.copy_to_host_f32(&mut stage_k_host).unwrap();
-            // FP32 staged NoPE coord [64] is BIT-EXACT 100.0 after rotary-only shift!
+            // FP32 staged NoPE coords [64], [65] are BIT-EXACT after rotary-only shift!
             assert_eq!(stage_k_host[64].to_bits(), 100.0f32.to_bits());
+            assert_eq!(stage_k_host[65].to_bits(), 120.0f32.to_bits());
             assert!(
                 stage_k_host[32].abs() > 136.0,
                 "expected rotated K[32] magnitude > 136, got {}",
@@ -1082,22 +1084,39 @@ mod gpu_tests {
                 .unwrap();
             }
 
-            // Head 0: shared FP16 scale increased, NoPE K[64] requantized within half-LSB!
+            // Head 0: shared FP16 scale increased; verify BOTH K[64]=100 and K[65]=120 against
+            // exact `#893` triangle bound `0.5 * s_ideal + |q| * |s_saved - s_ideal| + arith_eps`!
             let dst_h0 = (dst_slot * 2) * 256;
+            let kmax_h0 = stage_k_host[..256]
+                .iter()
+                .map(|v| v.abs())
+                .fold(1e-6f32, f32::max);
+            let s_ideal_h0 = kmax_h0 / 127.0;
             let new_scale_h0 = f16_bits_to_f32(k_sc_after[dst_slot * 2]);
-            let q_nope_h0 = k_i8_after[dst_h0 + 64];
-            let recon_h0 = (q_nope_h0 as f32) * new_scale_h0;
-            let abs_err_h0 = (recon_h0 - 100.0).abs();
+            let delta_s_h0 = (new_scale_h0 - s_ideal_h0).abs();
+
+            let q_nope_64 = k_i8_after[dst_h0 + 64];
+            let recon_64 = (q_nope_64 as f32) * new_scale_h0;
+            let abs_err_64 = (recon_64 - 100.0).abs();
+            let bound_64 = 0.5 * s_ideal_h0 + (q_nope_64.unsigned_abs() as f32) * delta_s_h0 + 1e-4;
+
+            let q_nope_65 = k_i8_after[dst_h0 + 65];
+            let recon_65 = (q_nope_65 as f32) * new_scale_h0;
+            let abs_err_65 = (recon_65 - 120.0).abs();
+            let bound_65 = 0.5 * s_ideal_h0 + (q_nope_65.unsigned_abs() as f32) * delta_s_h0 + 1e-4;
+
             println!(
-                "[#888 Gate 3 INT8] h0: new_scale={new_scale_h0:.9} q_nope={q_nope_h0} recon={recon_h0:.9} abs_err={abs_err_h0:.6} (half_lsb={:.6})",
+                "[#888/#893 Gate 3 INT8] h0: s_ideal={s_ideal_h0:.9} s_saved={new_scale_h0:.9} | K[64]: q={q_nope_64} recon={recon_64:.9} err={abs_err_64:.6} <= {bound_64:.6} | K[65]: q={q_nope_65} recon={recon_65:.9} err={abs_err_65:.6} > half_lsb={:.6}, <= {bound_65:.6}",
                 0.5 * new_scale_h0
             );
             assert!(new_scale_h0 > 1.07 && new_scale_h0 < 1.08);
-            assert_eq!(q_nope_h0, 93);
+            assert_eq!(q_nope_64, 93);
+            assert_eq!(q_nope_65, 111);
+            assert!(abs_err_64 <= 0.5 * new_scale_h0);
+            assert!(abs_err_65 > 0.5 * new_scale_h0);
             assert!(
-                abs_err_h0 <= 0.5 * new_scale_h0,
-                "INT8 shared-scale NoPE requant error {abs_err_h0} exceeded half-LSB {}",
-                0.5 * new_scale_h0
+                abs_err_64 <= bound_64 && abs_err_65 <= bound_65,
+                "INT8 FP16-scale NoPE requant error exceeded #893 bound"
             );
 
             // Head 1: kmax unchanged (127.0) -> exact bit-for-bit code + scale preservation!

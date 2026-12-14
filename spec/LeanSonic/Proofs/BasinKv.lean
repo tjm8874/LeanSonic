@@ -12,7 +12,11 @@
      `68 B/vec` @ `D = 128`, `136 B/blk` @ `D = 256`, strictly smaller than FP16).
 -/
 
+import LeanSonic.Proofs.ServingAndPrompt
+
 namespace LeanSonic.Proofs.BasinKv
+
+open LeanSonic.Proofs
 
 -- ============================================================================
 -- 1. O(1) Bounded GPU Working-Set Invariant
@@ -506,18 +510,22 @@ theorem bounded_merge_vram_savings_871 :
     defaultBoundedMergeFrame.capacity * 16384 * 31 < 65536 * 16384 := by
   decide
 
-/-- **Frame Representability & Exact Compaction Timing Theorem (`#887`)**:
-    When a `BoundedMergeFrame` satisfies `fitsI32AndBytes` (`headroom > 0`, `summarySlots > 0`,
-    `recentWindow > 0`, and `capacity + 16 ≤ 2147483647`), then:
+/-- **Frame Representability, CUDA `gridDim.y` Envelope & Compaction Timing Theorem (`#887`, `#894`)**:
+    When a `BoundedMergeFrame` satisfies `fitsI32AndBytes`:
     1. All Rust `usize` sums (`S + M + W + H`, `capacity + 16`, and KV byte strides up to
        `8192 B/row`) are strictly `< 2^64` (zero wraparound in debug or `--release`).
     2. All kernel arguments (`S, M, W, H, eff_pos`) fit in non-negative `i32`/`u32`.
-    3. Stepping `defaultBoundedMergeFrame` (`S=64, M=1024, W=512, H=512`) across the `2112`
+    3. Every compaction kernel `gridDim.y` (`M`, `W`, and `ceil(H / 8) = (H + 7) / 8`) fits
+       strictly within Blackwell hardware `cudaMaxGridYZ = 65,535` (`#894`).
+    4. Stepping `defaultBoundedMergeFrame` (`S=64, M=1024, W=512, H=512`) across the `2112`
        boundary yields `2111` (pre-compaction), `1600` (immediately upon token `2112`),
        and `1601` (token `2113`), matching both Rust `BoundedMergeCpuRef` and GPU decode. -/
 def BoundedMergeFrame.fitsI32AndBytes (f : BoundedMergeFrame) : Prop :=
   0 < f.summarySlots ∧ 0 < f.recentWindow ∧ 0 < f.headroom ∧
-  f.capacity + 16 ≤ 2147483647
+  f.capacity + 16 ≤ 2147483647 ∧
+  f.summarySlots ≤ cudaMaxGridYZ ∧
+  f.recentWindow ≤ cudaMaxGridYZ ∧
+  (f.headroom + 7) / 8 ≤ cudaMaxGridYZ
 
 theorem bounded_merge_frame_representable_no_wrap_887 (f : BoundedMergeFrame)
     (hFit : f.fitsI32AndBytes) :
@@ -532,14 +540,34 @@ theorem bounded_merge_frame_representable_no_wrap_887 (f : BoundedMergeFrame)
     boundedMergeStepOcc defaultBoundedMergeFrame 2110 = 2111 ∧
     boundedMergeStepOcc defaultBoundedMergeFrame 2111 = 1600 ∧
     boundedMergeStepOcc defaultBoundedMergeFrame 1600 = 1601 := by
-  rcases hFit with ⟨hM, hW, hH, hCap⟩
+  rcases hFit with ⟨hM, hW, hH, hCap, _, _, _⟩
   dsimp only [BoundedMergeFrame.capacity, BoundedMergeFrame.postCompactOcc] at hCap ⊢
   refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, ?_, ?_, ?_, ?_⟩
-  · unfold BoundedMergeFrame.fitsI32AndBytes defaultBoundedMergeFrame BoundedMergeFrame.capacity
+  · unfold BoundedMergeFrame.fitsI32AndBytes defaultBoundedMergeFrame BoundedMergeFrame.capacity cudaMaxGridYZ
     decide
   · decide
   · decide
   · decide
+
+/-- **Theorem (`bounded_merge_frame_cuda_grid_y_envelope_894`, Issue #894)**:
+    1. Any validated frame (`fitsI32AndBytes`) satisfies `M ≤ 65535`, `W ≤ 65535`, and
+       `ceil(H / 8) ≤ 65535` (guaranteeing zero `CUDA_ERROR_INVALID_VALUE` on compaction launch).
+    2. Exact boundary witnesses: `65,535` launch rows pass for `M`, `W`, and `ceil(H / 8)`
+       (`H = 65535 * 8 = 524,280`), while `65,536` (`M = 65536`, `W = 65536`, `H = 524,281`)
+       are strictly rejected before allocation. -/
+theorem bounded_merge_frame_cuda_grid_y_envelope_894 (f : BoundedMergeFrame)
+    (hFit : f.fitsI32AndBytes) :
+    (f.summarySlots ≤ cudaMaxGridYZ ∧
+     f.recentWindow ≤ cudaMaxGridYZ ∧
+     (f.headroom + 7) / 8 ≤ cudaMaxGridYZ) ∧
+    (BoundedMergeFrame.mk 64 65535 512 512).fitsI32AndBytes ∧
+    ¬ (BoundedMergeFrame.mk 64 65536 512 512).fitsI32AndBytes ∧
+    (BoundedMergeFrame.mk 64 1024 65535 512).fitsI32AndBytes ∧
+    ¬ (BoundedMergeFrame.mk 64 1024 65536 512).fitsI32AndBytes ∧
+    (BoundedMergeFrame.mk 64 1024 512 (65535 * 8)).fitsI32AndBytes ∧
+    ¬ (BoundedMergeFrame.mk 64 1024 512 (65535 * 8 + 1)).fitsI32AndBytes := by
+  refine ⟨⟨hFit.2.2.2.2.1, hFit.2.2.2.2.2.1, hFit.2.2.2.2.2.2⟩, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    (unfold BoundedMergeFrame.fitsI32AndBytes BoundedMergeFrame.capacity cudaMaxGridYZ; decide)
 
 /-- Add `addW` multiplicity to summary slot `j` in `ws` (functional model of cosine merge). -/
 def addWeightAt : List Nat → Nat → Nat → List Nat
@@ -745,6 +773,64 @@ theorem q4_int8_shared_scale_requant_nope_bound_888
       have hz : (127 * s) / (2 * (127 * s)) = 0 :=
         Int.ediv_eq_zero_of_lt (by omega) (by omega)
       omega
+
+/-- **Qwen4 INT8 Saved-FP16-Scale Reconstruction Error Bound (`#893`)**:
+    Distinguishes the ideal unrounded scale `s_ideal = kmax' / 127` from the stored FP16 scale
+    `s_saved = kmaxSaved / 127` and an optional arithmetic/approximation perturbation `epsArith ≥ 0`
+    (such as `ptx_rcp_nr`). If quantized code `qActual` (`-127 ≤ qActual ≤ 127`) satisfies the
+    pre-scale-rounding half-LSB+arith bound
+      `2 * |qActual * kmax' - 127 * x| ≤ kmax' + 2 * epsArith`
+    and `|kmaxSaved - kmax'| ≤ deltaKmax` (`deltaKmax = 127 * |s_saved - s_ideal|`), then the
+    total post-FP16-scale reconstruction error obeys the exact triangle-inequality bound:
+      `2 * |qActual * kmaxSaved - 127 * x| ≤ kmax' + 2 * |qActual| * deltaKmax + 2 * epsArith`
+    (equivalently `|qActual * s_saved - x| ≤ s_ideal / 2 + |qActual| * |s_saved - s_ideal| + eps_arith`).
+    Also checks the exact `#893` witness (`K[64]=100, q=93` vs `K[65]=120, q=111`,
+    `s_ideal=1.076351881`, `s_saved=1.076171875`, scaled by `10^9`). -/
+theorem q4_int8_fp16_scale_requant_error_bound_893
+    (x kmax' kmaxSaved qActual deltaKmax epsArith : Int)
+    (hDelta : -deltaKmax ≤ kmaxSaved - kmax' ∧ kmaxSaved - kmax' ≤ deltaKmax)
+    (hPre : -(kmax' + 2 * epsArith) ≤ 2 * (qActual * kmax' - 127 * x) ∧
+            2 * (qActual * kmax' - 127 * x) ≤ kmax' + 2 * epsArith) :
+    let absQ : Int := if 0 ≤ qActual then qActual else -qActual
+    let bound : Int := kmax' + 2 * (absQ * deltaKmax) + 2 * epsArith
+    (-bound ≤ 2 * (qActual * kmaxSaved - 127 * x) ∧
+     2 * (qActual * kmaxSaved - 127 * x) ≤ bound) ∧
+    (let sIdeal : Int := 1076351881
+     let sSaved : Int := 1076171875
+     let dS : Int := sIdeal - sSaved
+     let err64 : Int := 93 * sSaved - 100000000000
+     let err65 : Int := 120000000000 - 111 * sSaved
+     2 * err64 ≤ sSaved ∧
+     sSaved < 2 * err65 ∧
+     2 * err65 ≤ sIdeal + 2 * 111 * dS) := by
+  dsimp only
+  have hDiffEq : qActual * kmaxSaved - 127 * x =
+      (qActual * kmax' - 127 * x) + qActual * (kmaxSaved - kmax') := by
+    have hmul : qActual * (kmaxSaved - kmax') = qActual * kmaxSaved - qActual * kmax' :=
+      Int.mul_sub qActual kmaxSaved kmax'
+    omega
+  constructor
+  · by_cases hq : 0 ≤ qActual
+    · simp only [hq, ↓reduceIte]
+      have hHi : qActual * (kmaxSaved - kmax') ≤ qActual * deltaKmax :=
+        Int.mul_le_mul_of_nonneg_left hDelta.2 hq
+      have hLo : -(qActual * deltaKmax) ≤ qActual * (kmaxSaved - kmax') := by
+        have h := Int.mul_le_mul_of_nonneg_left hDelta.1 hq
+        rw [Int.mul_neg] at h
+        exact h
+      omega
+    · simp only [hq, ↓reduceIte]
+      have hnq : 0 ≤ -qActual := by omega
+      have hHi : (-qActual) * (kmaxSaved - kmax') ≤ (-qActual) * deltaKmax :=
+        Int.mul_le_mul_of_nonneg_left hDelta.2 hnq
+      have hLo : -((-qActual) * deltaKmax) ≤ (-qActual) * (kmaxSaved - kmax') := by
+        have h := Int.mul_le_mul_of_nonneg_left hDelta.1 hnq
+        rw [Int.mul_neg] at h
+        exact h
+      have hNegMul : (-qActual) * (kmaxSaved - kmax') = -(qActual * (kmaxSaved - kmax')) :=
+        Int.neg_mul qActual (kmaxSaved - kmax')
+      omega
+  · decide
 
 theorem ink2_global_pure_nope_invariant_871
     (rotFn : Nat → Int → Int) (k : Nat → Int) (d : Nat) :
