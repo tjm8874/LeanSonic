@@ -2836,4 +2836,304 @@ impl Qwen4GpuEngine {
         }
         Ok(max_rel_l2)
     }
+
+    /// Captures all non-SSM active recurrent metadata (`conv_f32` and `Q4CKPT01` extra blob)
+    /// for the currently active slot 0 without touching or allocating `ssm_state` (`#843`).
+    pub(super) fn capture_active_conv_and_extra(&self) -> Result<(Vec<f32>, Vec<u8>), String> {
+        let mut total_conv_f32 = 0usize;
+        for layer in &self.layers {
+            if let AttnLayerGpu::Gdn { conv_state, .. } = &layer.attn {
+                total_conv_f32 += conv_state.byte_len / 4;
+            }
+        }
+        let mut conv_f32 = vec![0.0f32; total_conv_f32];
+        let mut conv_off = 0usize;
+        for layer in &self.layers {
+            if let AttnLayerGpu::Gdn { conv_state, .. } = &layer.attn {
+                let n = conv_state.byte_len / 4;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoH_v2)(
+                            conv_f32[conv_off..conv_off + n].as_mut_ptr().cast(),
+                            conv_state.ptr,
+                            conv_state.byte_len,
+                        ),
+                        "cuMemcpyDtoH(q4_ckpt_gdn_conv)",
+                    )?;
+                }
+                conv_off += n;
+            }
+        }
+
+        let (df2_ctx_end, df2_lo) = self
+            .dflash2
+            .as_ref()
+            .map_or((0usize, 0usize), |d| d.cur_seq_state());
+        let mtp_pos = self.mtp.as_ref().map_or(0usize, |m| m.committed_pos);
+
+        let mut extra = Vec::with_capacity(200 * 1024);
+        extra.extend_from_slice(b"Q4CKPT01");
+        extra.extend_from_slice(&(self.pos as u64).to_le_bytes());
+        extra.extend_from_slice(&self.ple_prev1.to_le_bytes());
+        extra.extend_from_slice(&self.ple_prev2.to_le_bytes());
+        extra.extend_from_slice(&(df2_ctx_end as u64).to_le_bytes());
+        extra.extend_from_slice(&(df2_lo as u64).to_le_bytes());
+        extra.extend_from_slice(&(mtp_pos as u64).to_le_bytes());
+
+        let hc_len = self.d_hc.byte_len;
+        extra.extend_from_slice(&(hc_len as u64).to_le_bytes());
+        let hc_start = extra.len();
+        extra.resize(hc_start + hc_len, 0);
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(
+                    extra[hc_start..].as_mut_ptr().cast(),
+                    self.d_hc.ptr,
+                    hc_len,
+                ),
+                "cuMemcpyDtoH(q4_ckpt_d_hc)",
+            )?;
+        }
+
+        let ple_cnt = self.layers.iter().filter(|l| l.ple.is_some()).count() as u32;
+        extra.extend_from_slice(&ple_cnt.to_le_bytes());
+        for layer in &self.layers {
+            if let Some(ple) = &layer.ple {
+                let len = ple.conv_hist4.byte_len;
+                extra.extend_from_slice(&(len as u64).to_le_bytes());
+                let st = extra.len();
+                extra.resize(st + len, 0);
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoH_v2)(
+                            extra[st..].as_mut_ptr().cast(),
+                            ple.conv_hist4.ptr,
+                            len,
+                        ),
+                        "cuMemcpyDtoH(q4_ckpt_ple_hist)",
+                    )?;
+                }
+            }
+        }
+
+        let qsa_cnt = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.attn, AttnLayerGpu::Qsa { .. }))
+            .count() as u32;
+        extra.extend_from_slice(&qsa_cnt.to_le_bytes());
+        for layer in &self.layers {
+            if let AttnLayerGpu::Qsa { idx_raw_k_ring, .. } = &layer.attn {
+                let len = idx_raw_k_ring.byte_len;
+                extra.extend_from_slice(&(len as u64).to_le_bytes());
+                let st = extra.len();
+                extra.resize(st + len, 0);
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoH_v2)(
+                            extra[st..].as_mut_ptr().cast(),
+                            idx_raw_k_ring.ptr,
+                            len,
+                        ),
+                        "cuMemcpyDtoH(q4_ckpt_qsa_ring)",
+                    )?;
+                }
+            }
+        }
+        Ok((conv_f32, extra))
+    }
+
+    /// Assembles a `Q4RECP01` recurrent buffer for active slot 0 (`#843`).
+    ///
+    /// For `GdnRestQuantMode::ExactFp32`, `DirectZeroed` / `DirectUninit` stream each GDN layer's
+    /// FP32 `ssm_state` directly into `rec[16 + idx * layer_bytes .. 16 + (idx + 1) * layer_bytes]`
+    /// via synchronous `cuMemcpyDtoH_v2`, eliminating the temporary 60 MiB `ssm_blob` allocation
+    /// and host-to-host `memcpy` while preserving exact `Q4RECP01` wire bytes.
+    pub(super) fn capture_q4recp01_active_slot(
+        &self,
+        mode: crate::sticky_slot::GdnRestQuantMode,
+        strategy: Q4Recp01Fp32Strategy,
+    ) -> Result<(Vec<u8>, Q4Recp01CaptureBreakdown), String> {
+        let mut bd = Q4Recp01CaptureBreakdown::default();
+        if mode != crate::sticky_slot::GdnRestQuantMode::ExactFp32
+            || strategy == Q4Recp01Fp32Strategy::LegacyTempCopy
+        {
+            let t_cap = std::time::Instant::now();
+            let (ssm_blob, conv_f32, _nr, _cols, extra) = self.capture_active_non_kv_state(mode)?;
+            bd.d2h_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+            let df2_ring_blob = if let Some(df2) = &self.dflash2 {
+                df2.snapshot_cur_seq_ring()?
+            } else {
+                Vec::new()
+            };
+            let rec_exact_bytes = crate::sticky_slot::qwen4_park_rec_exact_bytes(
+                ssm_blob.len(),
+                conv_f32.len(),
+                extra.len(),
+                df2_ring_blob.len(),
+            )
+            .ok_or_else(|| "Q4RECP01 snapshot byte size overflow".to_string())?;
+            let t_alloc = std::time::Instant::now();
+            let mut rec = Vec::new();
+            rec.try_reserve_exact(rec_exact_bytes).map_err(|e| {
+                format!("Q4RECP01 host allocation failed ({rec_exact_bytes} B): {e}")
+            })?;
+            bd.alloc_ms = t_alloc.elapsed().as_secs_f64() * 1000.0;
+            let t_pack = std::time::Instant::now();
+            rec.extend_from_slice(b"Q4RECP01");
+            rec.extend_from_slice(&(ssm_blob.len() as u64).to_le_bytes());
+            rec.extend_from_slice(&ssm_blob);
+            rec.extend_from_slice(&((conv_f32.len() * 4) as u64).to_le_bytes());
+            for &v in &conv_f32 {
+                rec.extend_from_slice(&v.to_le_bytes());
+            }
+            rec.extend_from_slice(&(extra.len() as u64).to_le_bytes());
+            rec.extend_from_slice(&extra);
+            if !df2_ring_blob.is_empty() {
+                rec.extend_from_slice(&(df2_ring_blob.len() as u64).to_le_bytes());
+                rec.extend_from_slice(&df2_ring_blob);
+            }
+            bd.host_pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
+            debug_assert_eq!(rec.len(), rec_exact_bytes);
+            return Ok((rec, bd));
+        }
+
+        // ExactFp32 direct D2H into final `Q4RECP01` buffer (`#843`).
+        // Preserve exact sync order from `park_gdn_states_resting`.
+        self.sync_pending_gdn_commit()?;
+        self.ctx.sync_compute()?;
+
+        let n_rows_per_layer: usize = 32 * 128;
+        let cols: usize = 128;
+        let layer_bytes = mode.compressed_bytes(n_rows_per_layer, cols);
+        let gdn_ptrs: Vec<CUdeviceptr> = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.attn {
+                AttnLayerGpu::Gdn { ssm_state, .. } => Some(ssm_state.ptr),
+                _ => None,
+            })
+            .collect();
+        let (conv_f32, extra) = self.capture_active_conv_and_extra()?;
+        let df2_ring_blob = if let Some(df2) = &self.dflash2 {
+            df2.snapshot_cur_seq_ring()?
+        } else {
+            Vec::new()
+        };
+        let zero_init = strategy == Q4Recp01Fp32Strategy::DirectZeroed;
+        let (rec, inner_bd) = assemble_q4recp01_direct_with(
+            gdn_ptrs.len(),
+            layer_bytes,
+            &conv_f32,
+            &extra,
+            &df2_ring_blob,
+            zero_init,
+            |idx, dst_ptr, n| unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(dst_ptr.cast(), gdn_ptrs[idx], n),
+                    "cuMemcpyDtoH(gdn_rest_fp32_direct)",
+                )
+            },
+        )?;
+        Ok((rec, inner_bd))
+    }
+}
+
+/// Strategy for assembling the `ExactFp32` SSM payload inside `Q4RECP01` (`#843`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Q4Recp01Fp32Strategy {
+    /// Legacy path: allocate 60 MiB temporary `ssm_blob`, D2H into it, then `extend_from_slice`.
+    LegacyTempCopy,
+    /// Direct D2H into zero-initialized `rec[16..16+ssm_bytes]` (0 temporary 60 MiB Vec).
+    DirectZeroed,
+    /// Direct D2H into reserved uninitialized spare capacity via `append_uninit_exact_with`
+    /// (0 temporary 60 MiB Vec, 0 redundant 60 MiB `memset`, fail-closed `set_len` only on `Ok`).
+    DirectUninit,
+}
+
+/// Separated timing breakdown for `Q4RECP01` host capture (`#843`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Q4Recp01CaptureBreakdown {
+    pub alloc_ms: f64,
+    pub d2h_ms: f64,
+    pub host_pack_ms: f64,
+}
+
+/// Pure host-side `Q4RECP01` direct-write assembler (`#843`).
+///
+/// Reserves the exact checked byte length (`qwen4_park_rec_exact_bytes`), writes magic + SSM
+/// length, invokes `write_layer(idx, dst_ptr, layer_bytes)` directly into `rec[16..16+ssm_bytes]`
+/// for every GDN layer, and appends `conv_f32`, `extra`, and optional `df2_ring_blob`.
+/// On any layer error, returns `Err` without publishing uninitialized bytes.
+pub(crate) fn assemble_q4recp01_direct_with<F>(
+    gdn_layers: usize,
+    layer_bytes: usize,
+    conv_f32: &[f32],
+    extra: &[u8],
+    df2_ring_blob: &[u8],
+    zero_init: bool,
+    mut write_layer: F,
+) -> Result<(Vec<u8>, Q4Recp01CaptureBreakdown), String>
+where
+    F: FnMut(usize, *mut u8, usize) -> Result<(), String>,
+{
+    let mut bd = Q4Recp01CaptureBreakdown::default();
+    let ssm_bytes = gdn_layers
+        .checked_mul(layer_bytes)
+        .ok_or_else(|| "Q4RECP01 ssm_bytes overflow".to_string())?;
+    let rec_exact_bytes = crate::sticky_slot::qwen4_park_rec_exact_bytes(
+        ssm_bytes,
+        conv_f32.len(),
+        extra.len(),
+        df2_ring_blob.len(),
+    )
+    .ok_or_else(|| "Q4RECP01 snapshot byte size overflow".to_string())?;
+
+    let t_alloc = std::time::Instant::now();
+    let mut rec = Vec::new();
+    rec.try_reserve_exact(rec_exact_bytes)
+        .map_err(|e| format!("Q4RECP01 host allocation failed ({rec_exact_bytes} B): {e}"))?;
+    rec.extend_from_slice(b"Q4RECP01");
+    rec.extend_from_slice(&(ssm_bytes as u64).to_le_bytes());
+
+    if zero_init {
+        let ssm_start = rec.len();
+        rec.resize(ssm_start + ssm_bytes, 0u8);
+        bd.alloc_ms = t_alloc.elapsed().as_secs_f64() * 1000.0;
+        let t_d2h = std::time::Instant::now();
+        for idx in 0..gdn_layers {
+            let off = ssm_start + idx * layer_bytes;
+            write_layer(idx, rec[off..off + layer_bytes].as_mut_ptr(), layer_bytes)?;
+        }
+        bd.d2h_ms = t_d2h.elapsed().as_secs_f64() * 1000.0;
+    } else {
+        bd.alloc_ms = t_alloc.elapsed().as_secs_f64() * 1000.0;
+        let t_d2h = std::time::Instant::now();
+        super::multiseq::append_uninit_exact_with(&mut rec, ssm_bytes, |out_ptr, _| {
+            for idx in 0..gdn_layers {
+                // SAFETY: `append_uninit_exact_with` verified `spare.len() >= ssm_bytes` and
+                // `ssm_bytes == gdn_layers * layer_bytes`, so `out_ptr.add(idx * layer_bytes)`
+                // points to `layer_bytes` writable bytes within the reserved spare capacity.
+                let dst = unsafe { out_ptr.add(idx * layer_bytes) };
+                write_layer(idx, dst, layer_bytes)?;
+            }
+            Ok(())
+        })?;
+        bd.d2h_ms = t_d2h.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    let t_pack = std::time::Instant::now();
+    rec.extend_from_slice(&((conv_f32.len() * 4) as u64).to_le_bytes());
+    for &v in conv_f32 {
+        rec.extend_from_slice(&v.to_le_bytes());
+    }
+    rec.extend_from_slice(&(extra.len() as u64).to_le_bytes());
+    rec.extend_from_slice(extra);
+    if !df2_ring_blob.is_empty() {
+        rec.extend_from_slice(&(df2_ring_blob.len() as u64).to_le_bytes());
+        rec.extend_from_slice(df2_ring_blob);
+    }
+    bd.host_pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
+    debug_assert_eq!(rec.len(), rec_exact_bytes);
+    Ok((rec, bd))
 }

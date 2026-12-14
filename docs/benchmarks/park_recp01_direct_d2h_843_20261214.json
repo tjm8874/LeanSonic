@@ -1,0 +1,134 @@
+{
+  "issue": 843,
+  "date": "2026-12-14",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "model": "Qwen4-35B-A3B NVFP4 PresetB-Q6Q8 (40/40 VRAM)",
+  "decision": "KEEP",
+  "selected_strategy": "DirectUninit",
+  "zero_ulp_parity": true,
+  "extra_vram_bytes": 0,
+  "memcheck_padding_65536_errors": 0,
+  "alloc_trace_60mib_temp": {
+    "legacy_parks": 20,
+    "legacy_62914560b_allocs": 20,
+    "direct_uninit_parks": 22,
+    "direct_uninit_62914560b_allocs": 0,
+    "total_rec_77mb_allocs": 46
+  },
+  "lean_theorem": "LeanSonic.Proofs.q4recp01_direct_d2h_zero_temp_and_exact_layout_843",
+  "unit_abba5": {
+    "primary_64k_nvfp4_df2_fp32": {
+      "rec_bytes": 77517032,
+      "legacy_ms": 42.50,
+      "direct_zeroed_ms": 39.90,
+      "direct_zeroed_delta_pct": -6.12,
+      "direct_zeroed_wins": "5/5",
+      "direct_uninit_ms": 39.32,
+      "direct_uninit_delta_pct": -7.47,
+      "direct_uninit_wins": "5/5",
+      "minflt_legacy": 18926,
+      "minflt_uninit": 18926
+    },
+    "ctrl_4k_nvfp4_df2_fp32": {
+      "legacy_ms": 21.97,
+      "direct_zeroed_ms": 19.42,
+      "direct_zeroed_delta_pct": -11.60,
+      "direct_uninit_ms": 18.94,
+      "direct_uninit_delta_pct": -13.79,
+      "direct_uninit_wins": "5/5"
+    },
+    "ctrl_64k_fp16_df2_fp32": {
+      "legacy_ms": 90.19,
+      "direct_zeroed_ms": 87.68,
+      "direct_zeroed_delta_pct": -2.78,
+      "direct_uninit_ms": 86.98,
+      "direct_uninit_delta_pct": -3.55,
+      "direct_uninit_wins": "5/5"
+    },
+    "ctrl_64k_nvfp4_no_df2_fp32": {
+      "rec_bytes": 67031232,
+      "legacy_ms": 39.36,
+      "direct_zeroed_ms": 36.93,
+      "direct_zeroed_delta_pct": -6.18,
+      "direct_uninit_ms": 35.99,
+      "direct_uninit_delta_pct": -8.56,
+      "direct_uninit_wins": "5/5"
+    },
+    "ctrl_64k_nvfp4_df2_int8": {
+      "rec_bytes": 30822632,
+      "legacy_ms": 27.24,
+      "direct_zeroed_ms": 27.23,
+      "direct_uninit_ms": 27.27,
+      "direct_uninit_delta_pct": 0.10
+    }
+  },
+  "alternating_abba5": {
+    "primary_64k_nvfp4_df2_fp32_uninit": {
+      "pool_gib": 4,
+      "acq_legacy_ms": 69.64,
+      "acq_direct_ms": 66.72,
+      "acq_delta_pct": -4.19,
+      "acq_wins": "5/5",
+      "ttft_p50_legacy_ms": 101.35,
+      "ttft_p50_direct_ms": 98.35,
+      "ttft_p50_delta_pct": -2.96,
+      "ttft_p50_wins": "5/5",
+      "ttft_p95_legacy_ms": 102.71,
+      "ttft_p95_direct_ms": 99.77,
+      "ttft_p95_delta_pct": -2.86,
+      "restores": 20,
+      "evictions": 0,
+      "peak_pool_bytes": 892621080
+    },
+    "primary_64k_nvfp4_df2_fp32_zeroed": {
+      "pool_gib": 4,
+      "acq_legacy_ms": 69.66,
+      "acq_direct_ms": 67.48,
+      "acq_delta_pct": -3.12,
+      "acq_wins": "5/5",
+      "ttft_p50_legacy_ms": 101.35,
+      "ttft_p50_direct_ms": 99.18,
+      "ttft_p50_delta_pct": -2.14,
+      "ttft_p50_wins": "5/5",
+      "ttft_p95_legacy_ms": 102.75,
+      "ttft_p95_direct_ms": 100.59,
+      "ttft_p95_delta_pct": -2.10,
+      "restores": 20,
+      "evictions": 0
+    },
+    "ctrl_4k_nvfp4_df2_fp32_uninit": {
+      "ttft_p50_legacy_ms": 64.03,
+      "ttft_p50_direct_ms": 61.00,
+      "ttft_p50_delta_pct": -4.73,
+      "ttft_p50_wins": "5/5",
+      "ttft_p95_delta_pct": -4.47
+    },
+    "ctrl_64k_fp16_df2_fp32_uninit": {
+      "ttft_p50_legacy_ms": 186.54,
+      "ttft_p50_direct_ms": 183.21,
+      "ttft_p50_delta_pct": -1.78,
+      "ttft_p50_wins": "5/5",
+      "ttft_p95_delta_pct": -1.76
+    },
+    "ctrl_64k_nvfp4_no_df2_fp32_uninit": {
+      "ttft_p50_legacy_ms": 97.30,
+      "ttft_p50_direct_ms": 94.19,
+      "ttft_p50_delta_pct": -3.19,
+      "ttft_p50_wins": "5/5",
+      "ttft_p95_delta_pct": -2.99
+    },
+    "ctrl_64k_nvfp4_df2_int8_uninit": {
+      "ttft_p50_legacy_ms": 82.56,
+      "ttft_p50_direct_ms": 82.58,
+      "ttft_p50_delta_pct": 0.02,
+      "ttft_p95_delta_pct": 0.10
+    },
+    "ctrl_4k_nvfp4_df2_fp32_pool0": {
+      "ttft_p50_legacy_ms": 191.77,
+      "ttft_p50_direct_ms": 192.47,
+      "ttft_p50_delta_pct": 0.37,
+      "ttft_p95_delta_pct": 0.32
+    }
+  }
+}

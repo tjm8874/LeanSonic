@@ -106,6 +106,8 @@ pub(crate) struct Q4SlotCacheManager {
     pub single_flight_enabled: bool,
     #[cfg(test)]
     pub enable_spare_kv_reuse: bool,
+    #[cfg(test)]
+    pub recp01_strategy: leansonic_core::qwen4_gpu::Q4Recp01Fp32Strategy,
 }
 
 impl Q4SlotCacheManager {
@@ -140,6 +142,8 @@ impl Q4SlotCacheManager {
             single_flight_enabled,
             #[cfg(test)]
             enable_spare_kv_reuse: true,
+            #[cfg(test)]
+            recp01_strategy: leansonic_core::qwen4_gpu::Q4Recp01Fp32Strategy::DirectUninit,
         }
     }
 
@@ -187,9 +191,19 @@ impl Q4SlotCacheManager {
                     };
                     #[cfg(not(test))]
                     let spare_kv_buf = self.park_pool.take_spare_kv_buf();
-                    if let Ok(snap) =
-                        gpu.park_slot_snapshot_with_buf(ev.slot_id, self.gdn_mode, spare_kv_buf)
-                    {
+                    #[cfg(test)]
+                    let park_res = gpu
+                        .park_slot_snapshot_with_buf_strategy(
+                            ev.slot_id,
+                            self.gdn_mode,
+                            spare_kv_buf,
+                            self.recp01_strategy,
+                        )
+                        .map(|(s, _)| s);
+                    #[cfg(not(test))]
+                    let park_res =
+                        gpu.park_slot_snapshot_with_buf(ev.slot_id, self.gdn_mode, spare_kv_buf);
+                    if let Ok(snap) = park_res {
                         let key = PromptParkKey::from_tokens_with_loop(
                             &self.model_key,
                             &self.quant_mode,
@@ -4057,6 +4071,339 @@ mod qwen4_668_tests {
             (mb_t - ma_t) / ma_t * 100.0,
             ma_t / mb_t,
             b_tps / a_tps,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Blackwell GPU and Qwen4 weights via Q4_TEST_WEIGHTS_DIR"]
+    fn bench_alternating_park_direct_d2h_843() {
+        use leansonic_core::qwen4_gpu::Q4Recp01Fp32Strategy;
+
+        #[cfg(unix)]
+        fn get_minflt() -> i64 {
+            #[repr(C)]
+            struct Timeval {
+                tv_sec: i64,
+                tv_usec: i64,
+            }
+            #[repr(C)]
+            struct Rusage {
+                ru_utime: Timeval,
+                ru_stime: Timeval,
+                ru_maxrss: i64,
+                ru_ixrss: i64,
+                ru_idrss: i64,
+                ru_isrss: i64,
+                ru_minflt: i64,
+                ru_majflt: i64,
+                ru_nswap: i64,
+                ru_inblock: i64,
+                ru_oublock: i64,
+                ru_msgsnd: i64,
+                ru_msgrcv: i64,
+                ru_nsignals: i64,
+                ru_nvcsw: i64,
+                ru_nivcsw: i64,
+            }
+            extern "C" {
+                fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+            }
+            let mut ru = std::mem::MaybeUninit::<Rusage>::zeroed();
+            unsafe {
+                assert_eq!(getrusage(0, ru.as_mut_ptr()), 0);
+                ru.assume_init().ru_minflt
+            }
+        }
+        #[cfg(not(unix))]
+        fn get_minflt() -> i64 {
+            0
+        }
+        fn read_vm_hwm_kib() -> u64 {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmHWM:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        }
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-dflash2".to_string());
+        let base_len: usize = std::env::var("Q4_TEST_PROMPT_LEN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(62_464);
+        let delta_len: usize = std::env::var("Q4_TEST_DELTA_LEN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128);
+        let pairs: usize = std::env::var("Q4_TEST_PAIRS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10);
+        let rounds: usize = std::env::var("Q4_TEST_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let park_gib: usize = std::env::var("Q4_TEST_PARK_GIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let gdn_mode = match std::env::var("Q4_TEST_GDN_MODE").ok().as_deref() {
+            Some("int8") => GdnRestQuantMode::RestingInt8ValueAxis,
+            _ => GdnRestQuantMode::ExactFp32,
+        };
+        let arm_b_strat = match std::env::var("Q4_TEST_ARM_B").ok().as_deref() {
+            Some("zeroed") => Q4Recp01Fp32Strategy::DirectZeroed,
+            _ => Q4Recp01Fp32Strategy::DirectUninit,
+        };
+        let park_budget = park_gib.saturating_mul(1024 * 1024 * 1024);
+
+        let max_ctx = (base_len + (pairs + 2) * delta_len + 256)
+            .max(8192)
+            .div_ceil(256)
+            * 256;
+
+        let mut gpu =
+            Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), max_ctx).expect("load qwen4");
+        gpu.init_slots(1).expect("init 1 slot");
+        let df2_loaded = if df2_dir.is_empty() {
+            false
+        } else {
+            gpu.load_dflash2(Some(std::path::Path::new(&df2_dir)))
+                .expect("load dflash2")
+        };
+        let kv_label = gpu.kv_mode_label().to_string();
+        let kv_is_nvfp4 = gpu.kv_is_nvfp4();
+
+        let prompt_a_base: Vec<u32> = (0..base_len)
+            .map(|i| 400 + ((i.wrapping_mul(131) + 7) % 12_000) as u32)
+            .collect();
+        let prompt_b_base: Vec<u32> = (0..base_len)
+            .map(|i| 13_000 + ((i.wrapping_mul(137) + 19) % 12_000) as u32)
+            .collect();
+
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &prompt_a_base, true).unwrap();
+        let seed_a = gpu.park_slot_snapshot(0, gdn_mode).expect("seed_a park");
+
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &prompt_b_base, true).unwrap();
+        let seed_b = gpu.park_slot_snapshot(0, gdn_mode).expect("seed_b park");
+
+        struct ArmRun {
+            acq_ms_all: Vec<f64>,
+            ttft_ms_all: Vec<f64>,
+            minflt_delta: i64,
+            restores: u64,
+            evictions: u64,
+            max_resident_bytes: usize,
+            vm_hwm_kib: u64,
+            parity_tokens: Vec<u32>,
+            parity_shas: Vec<String>,
+        }
+
+        let run_arm = |gpu: &mut Qwen4GpuEngine, strat: Q4Recp01Fp32Strategy| -> ArmRun {
+            let mut mgr = Q4SlotCacheManager::new(1, park_budget, kv_is_nvfp4, &kv_label);
+            mgr.gdn_mode = gdn_mode;
+            mgr.enable_spare_kv_reuse = true; // #812 KV reuse ON for BOTH arms!
+            mgr.recp01_strategy = strat;
+
+            let rest_a = gpu
+                .restore_slot_snapshot(0, &seed_a, gdn_mode)
+                .expect("restore seed_a");
+            assert_eq!(rest_a, base_len);
+            let acq_a = mgr.slots.acquire(&prompt_a_base).expect("acquire slot 0");
+            assert_eq!(acq_a.slot_id, 0);
+            mgr.release_completed(gpu, 0, prompt_a_base.clone());
+
+            if park_budget >= seed_b.resident_bytes() {
+                let key_b = PromptParkKey::from_tokens_with_loop(
+                    &mgr.model_key,
+                    &mgr.quant_mode,
+                    &prompt_b_base,
+                    "",
+                    gpu.active_loop_passes(),
+                );
+                let cloned_b = leansonic_core::sticky_slot::ParkedPromptSnapshot {
+                    kv_bytes: seed_b.kv_bytes.clone(),
+                    recurrent_bytes: seed_b.recurrent_bytes.clone(),
+                };
+                assert!(mgr.park_pool.park(key_b, prompt_b_base.clone(), cloned_b));
+            }
+
+            let mut hist_a = prompt_a_base.clone();
+            let mut hist_b = prompt_b_base.clone();
+            let mut acq_ms_all = Vec::with_capacity(pairs * 2);
+            let mut ttft_ms_all = Vec::with_capacity(pairs * 2);
+            let mut parity_tokens = Vec::with_capacity(pairs * 2);
+            let mut parity_shas = Vec::with_capacity(pairs * 2);
+            let mut max_resident_bytes = 0usize;
+
+            let minflt0 = get_minflt();
+            for p in 0..pairs {
+                for is_a in [false, true] {
+                    let hist = if is_a { &mut hist_a } else { &mut hist_b };
+                    let tag = if is_a { 40_000u32 } else { 60_000u32 };
+                    hist.extend(
+                        (0..delta_len).map(|j| tag + ((p * delta_len + j) % 10_000) as u32),
+                    );
+                    let t0 = Instant::now();
+                    let (slot, reuse_len, eff) = mgr
+                        .acquire_and_prepare_respelled(gpu, hist, None)
+                        .expect("acquire_and_prepare_respelled");
+                    let acq_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    assert!(eff.is_none());
+                    assert_eq!(slot, 0);
+
+                    let t1 = Instant::now();
+                    let tok = gpu
+                        .prefill_slot_chunk(slot, &hist[reuse_len..], true)
+                        .expect("prefill delta");
+                    let delta_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+                    let sha = f32_slice_sha256(&gpu.read_logits().expect("read_logits"));
+                    mgr.release_completed(gpu, slot, hist.clone());
+
+                    let res_b = mgr
+                        .park_pool
+                        .used_bytes()
+                        .saturating_add(mgr.park_pool.spare_kv_bytes());
+                    assert!(res_b <= mgr.park_pool.budget_bytes());
+                    max_resident_bytes = max_resident_bytes.max(res_b);
+                    acq_ms_all.push(acq_ms);
+                    ttft_ms_all.push(acq_ms + delta_ms);
+                    parity_tokens.push(tok);
+                    parity_shas.push(sha);
+                }
+            }
+            ArmRun {
+                acq_ms_all,
+                ttft_ms_all,
+                minflt_delta: get_minflt() - minflt0,
+                restores: mgr.park_restores,
+                evictions: mgr.park_pool.evictions,
+                max_resident_bytes,
+                vm_hwm_kib: read_vm_hwm_kib(),
+                parity_tokens,
+                parity_shas,
+            }
+        };
+
+        // Warmup round (1 pair)
+        let _ = run_arm(&mut gpu, Q4Recp01Fp32Strategy::LegacyTempCopy);
+        let _ = run_arm(&mut gpu, arm_b_strat);
+
+        let pct = |vals: &[f64], q: f64| -> f64 {
+            let mut s = vals.to_vec();
+            s.sort_by(|x, y| x.total_cmp(y));
+            let idx = ((s.len() - 1) as f64 * q).round() as usize;
+            s[idx.min(s.len() - 1)]
+        };
+        let med_f = |vals: &[f64]| -> f64 {
+            let mut s = vals.to_vec();
+            s.sort_by(|x, y| x.total_cmp(y));
+            s[s.len() / 2]
+        };
+        let med_i = |vals: &[i64]| -> i64 {
+            let mut s = vals.to_vec();
+            s.sort_unstable();
+            s[s.len() / 2]
+        };
+
+        let (mut a_acqs, mut b_acqs) = (Vec::new(), Vec::new());
+        let (mut a_ttfts, mut b_ttfts) = (Vec::new(), Vec::new());
+        let (mut a_p95s, mut b_p95s) = (Vec::new(), Vec::new());
+        let (mut a_flts, mut b_flts) = (Vec::new(), Vec::new());
+        let (mut wins_acq, mut wins_ttft) = (0usize, 0usize);
+        let (mut restores_last, mut evictions_last, mut max_res_last, mut hwm_last) = (0, 0, 0, 0);
+
+        for r in 0..rounds {
+            let (arm_a, arm_b) = if r % 2 == 0 {
+                let a = run_arm(&mut gpu, Q4Recp01Fp32Strategy::LegacyTempCopy);
+                let b = run_arm(&mut gpu, arm_b_strat);
+                (a, b)
+            } else {
+                let b = run_arm(&mut gpu, arm_b_strat);
+                let a = run_arm(&mut gpu, Q4Recp01Fp32Strategy::LegacyTempCopy);
+                (a, b)
+            };
+            assert_eq!(
+                arm_a.parity_tokens, arm_b.parity_tokens,
+                "round {r} token mismatch"
+            );
+            assert_eq!(
+                arm_a.parity_shas, arm_b.parity_shas,
+                "round {r} 0-ULP mismatch"
+            );
+            assert_eq!(arm_a.restores, arm_b.restores, "restores mismatch");
+            assert_eq!(arm_a.evictions, arm_b.evictions, "evictions mismatch");
+            let aa = med_f(&arm_a.acq_ms_all);
+            let ba = med_f(&arm_b.acq_ms_all);
+            let at = med_f(&arm_a.ttft_ms_all);
+            let bt = med_f(&arm_b.ttft_ms_all);
+            let ap95 = pct(&arm_a.ttft_ms_all, 0.95);
+            let bp95 = pct(&arm_b.ttft_ms_all, 0.95);
+            if ba < aa {
+                wins_acq += 1;
+            }
+            if bt < at {
+                wins_ttft += 1;
+            }
+            println!(
+                "[843-ALT r={}] acq: A={aa:.2}ms B={ba:.2}ms ({:+.2}%) | \
+                 ttft_p50: A={at:.2}ms B={bt:.2}ms ({:+.2}%) | \
+                 ttft_p95: A={ap95:.2}ms B={bp95:.2}ms ({:+.2}%) | \
+                 minflt: A={} B={} | restores={} evict={} res_max={}B HWM={}KiB",
+                r + 1,
+                (ba - aa) / aa * 100.0,
+                (bt - at) / at * 100.0,
+                (bp95 - ap95) / ap95 * 100.0,
+                arm_a.minflt_delta,
+                arm_b.minflt_delta,
+                arm_b.restores,
+                arm_b.evictions,
+                arm_b.max_resident_bytes,
+                arm_b.vm_hwm_kib,
+            );
+            a_acqs.push(aa);
+            b_acqs.push(ba);
+            a_ttfts.push(at);
+            b_ttfts.push(bt);
+            a_p95s.push(ap95);
+            b_p95s.push(bp95);
+            a_flts.push(arm_a.minflt_delta);
+            b_flts.push(arm_b.minflt_delta);
+            restores_last = arm_b.restores;
+            evictions_last = arm_b.evictions;
+            max_res_last = arm_b.max_resident_bytes;
+            hwm_last = arm_b.vm_hwm_kib;
+        }
+        let (ma_a, mb_a) = (med_f(&a_acqs), med_f(&b_acqs));
+        let (ma_t, mb_t) = (med_f(&a_ttfts), med_f(&b_ttfts));
+        let (ma_95, mb_95) = (med_f(&a_p95s), med_f(&b_p95s));
+        let (ma_f, mb_f) = (med_i(&a_flts), med_i(&b_flts));
+        let flt_pct = if ma_f > 0 {
+            (mb_f - ma_f) as f64 / ma_f as f64 * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "[843-ALT SUMMARY kv={kv_label} df2={df2_loaded} mode={gdn_mode:?} B={arm_b_strat:?} \
+             base={base_len} park_gib={park_gib} rounds={rounds}] \
+             acq: {ma_a:.2} -> {mb_a:.2} ms ({:+.2}%, {wins_acq}/{rounds}) | \
+             ttft_p50: {ma_t:.2} -> {mb_t:.2} ms ({:+.2}%, {wins_ttft}/{rounds}) | \
+             ttft_p95: {ma_95:.2} -> {mb_95:.2} ms ({:+.2}%) | \
+             minflt: {ma_f} -> {mb_f} ({flt_pct:+.2}%) | \
+             restores={restores_last} evict={evictions_last} res_max={max_res_last}B HWM={hwm_last}KiB | 0-ULP=100% PASS",
+            (mb_a - ma_a) / ma_a * 100.0,
+            (mb_t - ma_t) / ma_t * 100.0,
+            (mb_95 - ma_95) / ma_95 * 100.0,
         );
     }
 }
