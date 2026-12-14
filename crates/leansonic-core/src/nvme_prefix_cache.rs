@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sha256::{
     sha256_ascii_hex_with_backend, sha256_hex, sha256_hex_with_backend, Sha256Backend,
@@ -995,6 +996,77 @@ pub struct StreamingRestoreTimings {
     pub total_ms: f64,
 }
 
+/// Maximum extra worker threads allowed process-wide for parallel disk-restore SHA-256 (`#878`).
+/// Total threads including the caller is at most `1 + MAX_EXTRA_SHA256_VERIFY_WORKERS = 4`.
+pub const MAX_EXTRA_SHA256_VERIFY_WORKERS: usize = 3;
+
+/// Minimum chunk count to spawn parallel SHA-256 verification workers (`#878`).
+pub const MIN_PARALLEL_SHA256_CHUNKS: usize = 4;
+
+static ACTIVE_SHA256_VERIFY_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII permit guard capping process-wide extra SHA-256 verify threads to `<= 3` (`#878`).
+struct Sha256WorkerPermit {
+    reserved: usize,
+}
+
+impl Sha256WorkerPermit {
+    fn try_acquire(wanted: usize) -> Self {
+        let cap = wanted.min(MAX_EXTRA_SHA256_VERIFY_WORKERS);
+        let mut got = 0usize;
+        for _ in 0..cap {
+            let res = ACTIVE_SHA256_VERIFY_WORKERS.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |cur| {
+                    if cur < MAX_EXTRA_SHA256_VERIFY_WORKERS {
+                        Some(cur + 1)
+                    } else {
+                        None
+                    }
+                },
+            );
+            if res.is_ok() {
+                got += 1;
+            } else {
+                break;
+            }
+        }
+        Self { reserved: got }
+    }
+}
+
+impl Drop for Sha256WorkerPermit {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            ACTIVE_SHA256_VERIFY_WORKERS.fetch_sub(self.reserved, Ordering::Release);
+        }
+    }
+}
+
+/// Static contiguous chunk-range partitioning (`#878`): divides `total_chunks` into `workers`
+/// non-empty contiguous `[lo, hi)` ranges covering `0..total_chunks` without overlap or gap.
+#[inline]
+pub(crate) fn partition_sha256_chunk_ranges_878(
+    total_chunks: usize,
+    workers: usize,
+) -> Vec<(usize, usize)> {
+    if total_chunks == 0 {
+        return Vec::new();
+    }
+    let w = workers.clamp(1, total_chunks);
+    let base = total_chunks / w;
+    let rem = total_chunks % w;
+    let mut out = Vec::with_capacity(w);
+    let mut cur = 0usize;
+    for i in 0..w {
+        let len = base + usize::from(i < rem);
+        out.push((cur, cur + len));
+        cur += len;
+    }
+    out
+}
+
 /// Bounded-buffer streaming Disk-Tier evictor with `100 ms` cooperative decode yielding (`#615`).
 ///
 /// Streams KV pages + `StateTier` GDN states directly to NVMe in fixed `<= 32 MiB` chunks,
@@ -1005,6 +1077,7 @@ pub struct StreamingDiskEvictor {
     staging_bytes: usize,
     yield_interval_ms: u64,
     sha256_backend: Sha256Backend,
+    sha256_verify_threads: usize,
     states: HashMap<u64, StreamingEvictState>,
     staging: Vec<u8>,
     last_evict_timings: StreamingEvictTimings,
@@ -1033,11 +1106,17 @@ impl StreamingDiskEvictor {
         fs::create_dir_all(&dir)
             .map_err(|e| format!("create streaming evict dir {}: {e}", dir.display()))?;
         let cap = staging_bytes.clamp(4096, MAX_EVICT_STAGING_BYTES);
+        let default_verify_threads = std::env::var("LEANSONIC_DISK_SHA256_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1 + MAX_EXTRA_SHA256_VERIFY_WORKERS)
+            .clamp(1, 1 + MAX_EXTRA_SHA256_VERIFY_WORKERS);
         Ok(Self {
             dir,
             staging_bytes: cap,
             yield_interval_ms: yield_interval_ms.max(1),
             sha256_backend: Sha256Backend::Auto,
+            sha256_verify_threads: default_verify_threads,
             states: HashMap::new(),
             staging: Vec::with_capacity(cap),
             last_evict_timings: StreamingEvictTimings::default(),
@@ -1053,6 +1132,16 @@ impl StreamingDiskEvictor {
     #[inline]
     pub fn sha256_backend(&self) -> Sha256Backend {
         self.sha256_backend
+    }
+
+    #[inline]
+    pub fn set_sha256_verify_threads(&mut self, threads: usize) {
+        self.sha256_verify_threads = threads.clamp(1, 1 + MAX_EXTRA_SHA256_VERIFY_WORKERS);
+    }
+
+    #[inline]
+    pub fn sha256_verify_threads(&self) -> usize {
+        self.sha256_verify_threads
     }
 
     #[inline]
@@ -1511,35 +1600,130 @@ impl StreamingDiskEvictor {
         }
         let read_ms = t_read.elapsed().as_secs_f64() * 1e3;
 
-        // Verify chunk-chained SHA-256 across `KV || recurrent` at exact `staging_bytes` chunks.
+        // Verify independent chunk SHA-256 across `KV || recurrent` at exact `staging_bytes` chunks,
+        // parallelizing across up to 4 CPU threads (caller + <= 3 scoped workers, `#878`) with
+        // zero input duplication and deterministic index-order footer reconstruction.
         let chunk_stride = self.staging_bytes.max(1);
-        let total_chunks_est = expected_total.div_ceil(chunk_stride);
-        let mut hash_accum = Vec::with_capacity(total_chunks_est.saturating_mul(64));
+        let total_chunks = expected_total.div_ceil(chunk_stride);
+        let mut hash_accum = vec![0u8; total_chunks.saturating_mul(64)];
         let t_sha = std::time::Instant::now();
-        let mut off = 0usize;
-        while off < expected_total {
+
+        // Pre-assemble the at-most-1 boundary chunk straddling `expected_kv_len` in `self.staging`
+        // BEFORE borrowing `&kv_bytes`, `&rec_bytes`, and `&self.staging` read-only across threads.
+        let boundary_chunk_idx = if expected_kv_len > 0 && expected_kv_len < expected_total {
+            let idx = expected_kv_len / chunk_stride;
+            let off = idx * chunk_stride;
             let end = (off + chunk_stride).min(expected_total);
-            let chunk_hex = if end <= expected_kv_len {
-                sha256_ascii_hex_with_backend(&kv_bytes[off..end], self.sha256_backend)
-            } else if off >= expected_kv_len {
-                sha256_ascii_hex_with_backend(
-                    &rec_bytes[off - expected_kv_len..end - expected_kv_len],
-                    self.sha256_backend,
-                )
-            } else {
-                // At most ONE chunk straddles `expected_kv_len`; borrow existing `<= 32 MiB` staging.
+            if off < expected_kv_len && end > expected_kv_len {
                 let take = end - off;
                 let kv_part = expected_kv_len - off;
                 let rec_part = end - expected_kv_len;
                 self.staging.resize(take, 0u8);
                 self.staging[..kv_part].copy_from_slice(&kv_bytes[off..expected_kv_len]);
                 self.staging[kv_part..take].copy_from_slice(&rec_bytes[..rec_part]);
-                sha256_ascii_hex_with_backend(&self.staging[..take], self.sha256_backend)
-            };
-            hash_accum.extend_from_slice(&chunk_hex);
-            off = end;
+                Some((idx, take))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let boundary_slice: &[u8] = match boundary_chunk_idx {
+            Some((_, take)) => &self.staging[..take],
+            None => &[],
+        };
+        let boundary_idx_opt = boundary_chunk_idx.map(|(idx, _)| idx);
+        let backend = self.sha256_backend;
+        let kv_ref: &[u8] = &kv_bytes;
+        let rec_ref: &[u8] = &rec_bytes;
+
+        let hash_range = |lo: usize, hi: usize, out_slot: &mut [u8]| {
+            for (local_i, cidx) in (lo..hi).enumerate() {
+                let off = cidx * chunk_stride;
+                let end = (off + chunk_stride).min(expected_total);
+                let chunk_slice: &[u8] = if Some(cidx) == boundary_idx_opt {
+                    boundary_slice
+                } else if end <= expected_kv_len {
+                    &kv_ref[off..end]
+                } else {
+                    &rec_ref[off - expected_kv_len..end - expected_kv_len]
+                };
+                let hex = sha256_ascii_hex_with_backend(chunk_slice, backend);
+                out_slot[local_i * 64..(local_i + 1) * 64].copy_from_slice(&hex);
+            }
+        };
+
+        let avail_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let want_total_threads = if self.sha256_verify_threads > 1
+            && avail_cpus > 1
+            && total_chunks >= MIN_PARALLEL_SHA256_CHUNKS
+        {
+            self.sha256_verify_threads
+                .min(avail_cpus)
+                .min(total_chunks / 2)
+                .max(1)
+        } else {
+            1
+        };
+        let permit = Sha256WorkerPermit::try_acquire(want_total_threads.saturating_sub(1));
+        let eff_threads = 1 + permit.reserved;
+
+        if eff_threads <= 1 {
+            hash_range(0, total_chunks, &mut hash_accum);
+        } else {
+            let ranges = partition_sha256_chunk_ranges_878(total_chunks, eff_threads);
+            let mut slice_pairs: Vec<(usize, usize, &mut [u8])> = Vec::with_capacity(ranges.len());
+            let mut rest = hash_accum.as_mut_slice();
+            for (lo, hi) in ranges {
+                let bytes = (hi - lo) * 64;
+                let (head, tail) = rest.split_at_mut(bytes);
+                slice_pairs.push((lo, hi, head));
+                rest = tail;
+            }
+            let mut spawn_err: Option<String> = None;
+            let mut join_err = false;
+            std::thread::scope(|scope| {
+                let mut iter = slice_pairs.into_iter();
+                let caller_part = iter.next();
+                let mut handles = Vec::with_capacity(eff_threads - 1);
+                for (lo, hi, out_slice) in iter {
+                    match std::thread::Builder::new().spawn_scoped(scope, move || {
+                        hash_range(lo, hi, out_slice);
+                    }) {
+                        Ok(h) => handles.push(h),
+                        Err(e) => {
+                            spawn_err = Some(format!(
+                                "parallel disk SHA-256 worker spawn failed (not file corruption): {e}"
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if spawn_err.is_none() {
+                    if let Some((lo, hi, out_slice)) = caller_part {
+                        hash_range(lo, hi, out_slice);
+                    }
+                }
+                for h in handles {
+                    if h.join().is_err() {
+                        join_err = true;
+                    }
+                }
+            });
+            if let Some(err) = spawn_err {
+                return Err(err);
+            }
+            if join_err {
+                return Err(
+                    "parallel disk SHA-256 worker panicked (not file corruption)".to_string(),
+                );
+            }
         }
-        let computed = sha256_hex_with_backend(&hash_accum, self.sha256_backend);
+        drop(permit);
+
+        let computed = sha256_hex_with_backend(&hash_accum, backend);
         let sha_ms = t_sha.elapsed().as_secs_f64() * 1e3;
         if computed.as_bytes() != stored_sha {
             return Ok(None);
@@ -1657,6 +1841,16 @@ impl StreamingDiskParkStore {
     #[inline]
     pub fn sha256_backend(&self) -> Sha256Backend {
         self.evictor.sha256_backend()
+    }
+
+    #[inline]
+    pub fn set_sha256_verify_threads(&mut self, threads: usize) {
+        self.evictor.set_sha256_verify_threads(threads);
+    }
+
+    #[inline]
+    pub fn sha256_verify_threads(&self) -> usize {
+        self.evictor.sha256_verify_threads()
     }
 
     #[inline]
@@ -2567,6 +2761,88 @@ mod streaming_evict_tests {
             drop(snap);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_sha256_disk_restore_byte_identical_and_fail_closed_878() {
+        // 1. Partition invariants across 1..=64 chunks x 1..=4 workers
+        for n in 1usize..=64 {
+            for w in 1usize..=4 {
+                let parts = partition_sha256_chunk_ranges_878(n, w);
+                assert_eq!(parts.len(), w.min(n));
+                let mut cur = 0usize;
+                for (lo, hi) in parts {
+                    assert_eq!(lo, cur);
+                    assert!(hi > lo);
+                    cur = hi;
+                }
+                assert_eq!(cur, n);
+            }
+        }
+
+        // 2. Boundary ±1 B, short tail, empty rec/kv across 1 vs 2 vs 4 threads
+        let base_dir = std::env::temp_dir().join(format!(
+            "leansonic_par_sha_878_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        let stride = 4096usize;
+        let cases: &[(usize, usize)] = &[
+            (stride * 8, stride * 2),
+            (stride * 8 - 1, stride * 2 + 1),
+            (stride * 8 + 1, stride * 2 - 1),
+            (stride * 9 + 17, 33),
+            (stride * 11, 0),
+            (0, stride * 11),
+            (1, stride * 10 + 5),
+            (stride * 10 + 5, 1),
+        ];
+        for (ci, &(kv_len, rec_len)) in cases.iter().enumerate() {
+            let dir = base_dir.join(format!("c{ci}"));
+            let mut ev = StreamingDiskEvictor::open(&dir, stride, 100).unwrap();
+            let kv: Vec<u8> = (0..kv_len).map(|i| ((i * 37 + ci) % 251) as u8).collect();
+            let rec: Vec<u8> = (0..rec_len).map(|i| ((i * 53 + ci + 7) % 241) as u8).collect();
+            let mut merged = Vec::with_capacity(kv_len + rec_len);
+            merged.extend_from_slice(&kv);
+            merged.extend_from_slice(&rec);
+            ev.evict_stream_bytes(
+                1,
+                merged.len(),
+                |off, dst| {
+                    dst.copy_from_slice(&merged[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+
+            for &t in &[1usize, 2, 4] {
+                ev.set_sha256_verify_threads(t);
+                let (rk, rr) = ev
+                    .restore_stream_bytes_into_pair(1, kv_len, rec_len)
+                    .unwrap()
+                    .expect("valid restore must succeed");
+                assert_eq!(rk, kv, "kv mismatch case={ci} threads={t}");
+                assert_eq!(rr, rec, "rec mismatch case={ci} threads={t}");
+            }
+
+            // 3. 1-bit flip must fail closed across all thread counts
+            let path = ev.final_path(1);
+            let mut raw = fs::read(&path).unwrap();
+            let mid = 24 + (kv_len + rec_len) / 2;
+            raw[mid] ^= 0x01;
+            fs::write(&path, &raw).unwrap();
+            for &t in &[1usize, 2, 4] {
+                ev.set_sha256_verify_threads(t);
+                assert!(
+                    ev.restore_stream_bytes_into_pair(1, kv_len, rec_len)
+                        .unwrap()
+                        .is_none(),
+                    "1-bit corruption must return None for threads={t}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&base_dir);
     }
 
     #[test]

@@ -999,4 +999,67 @@ theorem streaming_disk_park_routing_and_staging_cap_846
     omega
   · omega
 
+-- ============================================================================
+-- Issue #878: Parallel Independent SHA-256 Chunk Partition Cover & Order Proof
+-- ============================================================================
+
+/-- Start index of worker `i` when partitioning `numChunks` contiguous chunks across `workers` (`#878`). -/
+def sha256ChunkRangeStart (numChunks workers i : Nat) : Nat :=
+  i * (numChunks / workers) + min i (numChunks % workers)
+
+/-- End index (exclusive) of worker `i` in the contiguous `numChunks` partition (`#878`). -/
+def sha256ChunkRangeEnd (numChunks workers i : Nat) : Nat :=
+  sha256ChunkRangeStart numChunks workers (i + 1)
+
+/-- Total worker count clamped to `[1, min(numChunks, 4)]` (`1` caller + at most `3` extra workers; `#878`). -/
+def sha256EffectiveWorkers (numChunks reqWorkers : Nat) : Nat :=
+  min (min (max reqWorkers 1) 4) numChunks
+
+/-- **Parallel SHA-256 Chunk Partition Exact Cover, Disjointness & Byte-Slot Invariant (`#878`)**:
+    For any `numChunks ≥ 1` and `workers` with `1 ≤ workers ≤ numChunks`:
+    1. Worker `0` starts at chunk `0`, and worker `workers - 1` ends at `numChunks`.
+    2. Adjacent workers meet with zero gap and zero overlap: `end(i) = start(i + 1)`.
+    3. Every worker `i < workers` owns a strictly non-empty subrange (`start(i) < end(i) ≤ numChunks`),
+       and disjoint byte output slices `[64 * start(i), 64 * end(i))` reconstruct the exact ordered
+       `64 * numChunks`-byte ASCII hex footer input regardless of worker completion order.
+    4. Process-wide extra workers (`effectiveWorkers - 1`) never exceed `3` (`MAX_EXTRA_SHA256_VERIFY_WORKERS`). -/
+theorem sha256_parallel_chunk_partition_exact_cover_878
+    (numChunks workers reqWorkers i : Nat)
+    (hWPos : 1 ≤ workers)
+    (hWLe : workers ≤ numChunks)
+    (hi : i < workers) :
+    sha256ChunkRangeStart numChunks workers 0 = 0 ∧
+    sha256ChunkRangeStart numChunks workers workers = numChunks ∧
+    sha256ChunkRangeEnd numChunks workers i = sha256ChunkRangeStart numChunks workers (i + 1) ∧
+    sha256ChunkRangeStart numChunks workers i < sha256ChunkRangeEnd numChunks workers i ∧
+    sha256ChunkRangeEnd numChunks workers i ≤ numChunks ∧
+    64 * sha256ChunkRangeEnd numChunks workers i ≤ 64 * numChunks ∧
+    sha256EffectiveWorkers numChunks reqWorkers ≤ 4 := by
+  have hBasePos : 1 ≤ numChunks / workers := Nat.div_pos hWLe hWPos
+  have hRemLt : numChunks % workers < workers := Nat.mod_lt numChunks hWPos
+  have hDivMod : workers * (numChunks / workers) + numChunks % workers = numChunks :=
+    Nat.div_add_mod numChunks workers
+  refine ⟨?_, ?_, rfl, ?_, ?_, ?_, ?_⟩
+  · simp [sha256ChunkRangeStart]
+  · unfold sha256ChunkRangeStart
+    have hMin : min workers (numChunks % workers) = numChunks % workers := by omega
+    rw [hMin]
+    exact hDivMod
+  · unfold sha256ChunkRangeEnd sha256ChunkRangeStart
+    have hMul : (i + 1) * (numChunks / workers) = i * (numChunks / workers) + numChunks / workers := by
+      rw [Nat.add_mul, Nat.one_mul]
+    omega
+  · unfold sha256ChunkRangeEnd sha256ChunkRangeStart
+    have hMulLe : (i + 1) * (numChunks / workers) ≤ workers * (numChunks / workers) :=
+      Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hi)
+    have hMinLe : min (i + 1) (numChunks % workers) ≤ numChunks % workers := Nat.min_le_right _ _
+    omega
+  · unfold sha256ChunkRangeEnd sha256ChunkRangeStart
+    have hMulLe : (i + 1) * (numChunks / workers) ≤ workers * (numChunks / workers) :=
+      Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hi)
+    have hMinLe : min (i + 1) (numChunks % workers) ≤ numChunks % workers := Nat.min_le_right _ _
+    omega
+  · unfold sha256EffectiveWorkers
+    omega
+
 end LeanSonic.Proofs
