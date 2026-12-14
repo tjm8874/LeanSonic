@@ -45,6 +45,7 @@ pub const CERT_HEAD_TILE_K: usize = 64;
 pub const CERT_HEAD_SEED_ROWS: usize = 8;
 pub const CERT_HEAD_MAX_SUSPECT_ROWS: usize = 16384;
 
+pub const BYTES_PER_MIB: usize = 1048576;
 pub const VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB: usize = 2560;
 pub const VRAM_ADMISSION_DEFAULT_RESERVE_MIB: usize = 512;
 pub const VRAM_ADMISSION_VMM_GRANULE_BYTES: usize = 2097152;

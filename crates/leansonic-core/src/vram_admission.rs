@@ -13,15 +13,16 @@
 
 use crate::generated_sku_portability::MemoryTopology;
 use crate::generated_spec::{
-    VRAM_ADMISSION_DEFAULT_RESERVE_MIB, VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB,
+    BYTES_PER_MIB, VRAM_ADMISSION_DEFAULT_RESERVE_MIB, VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB,
     VRAM_ADMISSION_VMM_GRANULE_BYTES,
 };
 
 /// Canonical minimum VRAM reserve in bytes for Qwen3.8 FLIST scratch (`2560 MiB`, Lean-verified).
-pub const FLIST_Q38_VRAM_RESERVE_BYTES: usize = VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB * 1024 * 1024;
+pub const FLIST_Q38_VRAM_RESERVE_BYTES: usize =
+    VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB * BYTES_PER_MIB;
 
 /// Canonical baseline driver/allocator safety reserve in bytes (`512 MiB`, Lean-verified).
-pub const DEFAULT_VRAM_RESERVE_BYTES: usize = VRAM_ADMISSION_DEFAULT_RESERVE_MIB * 1024 * 1024;
+pub const DEFAULT_VRAM_RESERVE_BYTES: usize = VRAM_ADMISSION_DEFAULT_RESERVE_MIB * BYTES_PER_MIB;
 
 /// Issue `#707` Track 2.2: Single-pool reserve budget for Unified Memory (`sm_121a` GB10,
 /// `CU_DEVICE_ATTRIBUTE_INTEGRATED == 1`) vs separate-pool reserves for discrete GPUs (`sm_120a`).
@@ -386,8 +387,15 @@ impl VramBudgetLedger {
     }
 
     /// Reserve `bytes` for `tag`; fails closed with a deterministic error before any CUDA OOM.
+    /// Uses `checked_add` so `committed + bytes > usize::MAX` is rejected even when
+    /// `budget_bytes == usize::MAX` (proved exact by `rust_ledger_try_reserve_exact_refines_nat`, #761).
     pub fn try_reserve(&mut self, tag: &str, bytes: usize) -> Result<(), String> {
-        let next = self.committed_bytes.saturating_add(bytes);
+        let Some(next) = self.committed_bytes.checked_add(bytes) else {
+            return Err(format!(
+                "VramBudgetLedger rejected '{tag}' ({bytes} B): committed {} + {bytes} overflows usize::MAX (budget {} B)",
+                self.committed_bytes, self.budget_bytes
+            ));
+        };
         if next > self.budget_bytes {
             return Err(format!(
                 "VramBudgetLedger rejected '{tag}' ({bytes} B): committed {} + {bytes} > budget {} B",
@@ -399,6 +407,7 @@ impl VramBudgetLedger {
     }
 
     /// Release `bytes` back to the ledger (e.g., after elastic `Vram -> HostPinned` demotion).
+    /// Clamps at `0` on over-release (proved by `rust_ledger_release_exact_and_preserves_budget`, #761).
     pub fn release(&mut self, bytes: usize) {
         self.committed_bytes = self.committed_bytes.saturating_sub(bytes);
     }
@@ -423,8 +432,22 @@ impl VramBudgetLedger {
             logical_bytes = logical_bytes.saturating_add(sz);
             seen.entry(h).or_insert(sz);
         }
-        let unique_bytes: usize = seen.values().copied().sum();
-        if self.committed_bytes.saturating_add(unique_bytes) > self.budget_bytes {
+        let mut unique_bytes = 0usize;
+        for &sz in seen.values() {
+            unique_bytes = unique_bytes.checked_add(sz).ok_or_else(|| {
+                format!(
+                    "VramBudgetLedger VMM audit unique granule sum overflowed usize::MAX (budget {})",
+                    self.budget_bytes
+                )
+            })?;
+        }
+        let Some(total) = self.committed_bytes.checked_add(unique_bytes) else {
+            return Err(format!(
+                "VramBudgetLedger VMM audit overflowed usize::MAX: committed {} + unique_vmm {} (budget {})",
+                self.committed_bytes, unique_bytes, self.budget_bytes
+            ));
+        };
+        if total > self.budget_bytes {
             return Err(format!(
                 "VramBudgetLedger VMM audit exceeded budget: committed {} + unique_vmm {} > budget {}",
                 self.committed_bytes, unique_bytes, self.budget_bytes
@@ -438,7 +461,7 @@ impl VramBudgetLedger {
 mod tests {
     use super::*;
 
-    const MIB: usize = 1024 * 1024;
+    const MIB: usize = BYTES_PER_MIB;
     const GIB: usize = 1024 * MIB;
 
     fn ink2_flist16_footprint() -> ModelFootprint {
@@ -687,5 +710,201 @@ mod tests {
         );
         assert_eq!(d_vram, 68 * GIB);
         assert_eq!(d_ram, 112 * GIB);
+    }
+
+    #[test]
+    fn ledger_try_reserve_rejects_usize_max_overflow_and_preserves_boundaries_761() {
+        // Exact Astra_Help counterexample (#761): budget == usize::MAX, committed == 1,
+        // requesting usize::MAX MUST fail closed (whereas saturating_add erroneously admitted).
+        let mut max_ledger = VramBudgetLedger::new(usize::MAX);
+        assert!(max_ledger.try_reserve("seed_1b", 1).is_ok());
+        assert_eq!(max_ledger.committed_bytes(), 1);
+        assert!(
+            max_ledger.try_reserve("overflow_max", usize::MAX).is_err(),
+            "committed=1 + bytes=usize::MAX must fail closed even when budget=usize::MAX"
+        );
+        // Failure MUST leave ledger state completely unchanged.
+        assert_eq!(max_ledger.committed_bytes(), 1);
+        assert_eq!(max_ledger.remaining_bytes(), usize::MAX - 1);
+
+        // Exact boundary: budget - 1, exact budget, budget + 1
+        let budget = 1024usize;
+        let mut ledger = VramBudgetLedger::new(budget);
+        assert!(ledger.try_reserve("b_minus_1", budget - 1).is_ok());
+        assert_eq!(ledger.committed_bytes(), budget - 1);
+        assert!(ledger.try_reserve("plus_2_exceeds", 2).is_err());
+        assert_eq!(ledger.committed_bytes(), budget - 1);
+        assert!(ledger.try_reserve("exact_fit_1", 1).is_ok());
+        assert_eq!(ledger.committed_bytes(), budget);
+        assert_eq!(ledger.remaining_bytes(), 0);
+        assert!(ledger.try_reserve("b_plus_1", 1).is_err());
+        assert_eq!(ledger.committed_bytes(), budget);
+
+        // Over-release clamps cleanly to 0 and preserves budget.
+        ledger.release(usize::MAX);
+        assert_eq!(ledger.committed_bytes(), 0);
+        assert_eq!(ledger.remaining_bytes(), budget);
+        assert!(ledger.try_reserve("exact_budget", budget).is_ok());
+        assert_eq!(ledger.committed_bytes(), budget);
+    }
+
+    #[test]
+    fn topology_memory_plan_fits_strict_gt_and_u64_saturation_parity_761() {
+        // Strict `>` boundary (`free == needed + reserve` MUST be false, `needed + reserve + 1` true)
+        assert!(!memory_plan_fits(
+            100,
+            200,
+            80,
+            100,
+            20,
+            100,
+            MemoryTopology::DiscreteVram
+        ));
+        assert!(memory_plan_fits(
+            101,
+            201,
+            80,
+            100,
+            20,
+            100,
+            MemoryTopology::DiscreteVram
+        ));
+
+        // Unified single-pool: `min(free_vram, free_ram)` vs `vram + host + max(res_v, res_r)`
+        assert_eq!(
+            effective_memory_budget(100, 80, 30, 10, MemoryTopology::UnifiedMemory),
+            (50, 50)
+        );
+        assert_eq!(
+            effective_memory_budget(20, 80, 30, 10, MemoryTopology::UnifiedMemory),
+            (0, 0)
+        );
+        assert!(!memory_plan_fits(
+            100,
+            80,
+            30,
+            20,
+            30,
+            10,
+            MemoryTopology::UnifiedMemory
+        )); // 30 + 20 + 30 == 80 (strict > fails)
+        assert!(memory_plan_fits(
+            100,
+            81,
+            30,
+            20,
+            30,
+            10,
+            MemoryTopology::UnifiedMemory
+        )); // 30 + 20 + 30 < 81 (strict > passes)
+
+        // Saturation at usize::MAX must NEVER falsely admit (strict `>` matches u128 Nat spec).
+        for &(fv, fr, vn, hn, vr, hr) in &[
+            (usize::MAX, usize::MAX, usize::MAX, 0, 0, 0),
+            (usize::MAX, usize::MAX, usize::MAX, 0, 1, 0),
+            (usize::MAX, usize::MAX, usize::MAX - 1, 0, 0, 0),
+            (usize::MAX, usize::MAX, usize::MAX - 1, 1, 0, 0),
+            (
+                usize::MAX,
+                usize::MAX,
+                usize::MAX / 2,
+                usize::MAX / 2,
+                10,
+                5,
+            ),
+        ] {
+            for topo in [MemoryTopology::DiscreteVram, MemoryTopology::UnifiedMemory] {
+                let rust_ans = memory_plan_fits(fv, fr, vn, hn, vr, hr, topo);
+                let nat_ans = match topo {
+                    MemoryTopology::DiscreteVram => {
+                        (vn as u128) + (vr as u128) < (fv as u128)
+                            && (hn as u128) + (hr as u128) < (fr as u128)
+                    }
+                    MemoryTopology::UnifiedMemory => {
+                        (vn as u128) + (hn as u128) + (vr.max(hr) as u128) < (fv.min(fr) as u128)
+                    }
+                };
+                assert_eq!(
+                    rust_ans, nat_ans,
+                    "memory_plan_fits diverged from u128 Nat spec on ({fv},{fr},{vn},{hn},{vr},{hr},{topo:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grow_kv_step_all_branches_and_ceil_div_overflow_parity_761() {
+        // 1. `ceil_div` exact parity near `usize::MAX` (including `checked_add` overflow fallback)
+        for &(a, b) in &[
+            (0usize, 0usize),
+            (10, 0),
+            (0, 7),
+            (7, 7),
+            (8, 7),
+            (usize::MAX, 1),
+            (usize::MAX, 2),
+            (usize::MAX, usize::MAX),
+            (usize::MAX - 1, usize::MAX),
+            (usize::MAX, 3),
+        ] {
+            let rust_q = ceil_div(a, b);
+            let nat_q: u128 = if b == 0 {
+                0
+            } else {
+                (a as u128).div_ceil(b as u128)
+            };
+            assert_eq!(rust_q as u128, nat_q, "ceil_div({a}, {b}) diverged");
+        }
+
+        // 2. Zero-demote branch (`<=` exact boundary)
+        let s0 = VramState {
+            resident_layers: 1,
+            kv_cap_tokens: 10,
+            base_used_bytes: 100,
+            bytes_per_expert_layer: 50,
+            kv_bytes_per_token: 10,
+            budget_bytes: 300, // used = 100 + 50 + 100 = 250, headroom = 50
+        };
+        assert_eq!(s0.used_bytes(), 250);
+        assert!(s0.within_budget());
+        match grow_kv_step(s0, 5) {
+            GrowResult::Ok {
+                next,
+                demoted_layers,
+            } => {
+                assert_eq!(demoted_layers, 0);
+                assert_eq!(next.used_bytes(), 300);
+                assert!(next.within_budget());
+            }
+            other => panic!("expected 0-demote exact budget fit, got {other:?}"),
+        }
+
+        // 3. Last-1-layer demotion branch (resident_layers: 1 -> 0)
+        match grow_kv_step(s0, 10) {
+            GrowResult::Ok {
+                next,
+                demoted_layers,
+            } => {
+                assert_eq!(demoted_layers, 1);
+                assert_eq!(next.resident_layers, 0);
+                assert_eq!(next.kv_cap_tokens, 20);
+                assert_eq!(next.used_bytes(), 300);
+                assert!(next.within_budget());
+            }
+            other => panic!("expected last-1-layer demotion, got {other:?}"),
+        }
+
+        // 4. Cannot-demote branch (exceeds even demoting all resident layers)
+        assert_eq!(
+            grow_kv_step(s0, 11),
+            GrowResult::ContextLimitReached { max_safe_ctx: 10 }
+        );
+
+        // 5. Multiplication saturation (`delta * kv_bytes_per_token >= 2^64`) fails closed!
+        assert_eq!(
+            grow_kv_step(s0, usize::MAX),
+            GrowResult::ContextLimitReached { max_safe_ctx: 10 }
+        );
+        assert_eq!(BYTES_PER_MIB, 1_048_576);
     }
 }

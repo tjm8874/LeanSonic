@@ -21,6 +21,9 @@ import LeanSonic.Axioms
 
 namespace LeanSonic.Proofs.VramAdmission
 
+/-- Canonical bytes per mebibyte (`1 MiB = 1024 * 1024 = 1_048_576`, SSOT for Rust/Lean #761). -/
+def bytesPerMiB : Nat := 1024 * 1024
+
 /-- Canonical minimum VRAM reserve for Qwen3.8 FLIST scratch (`d_w_i8` 1.56 GiB + `d_sh_i32` 100 MiB + KV/working). -/
 def flistQ38VramReserveMiB : Nat := 2560
 
@@ -336,6 +339,23 @@ def growKvStep (s : VramState) (deltaTokens : Nat) : GrowResult :=
         .contextLimitReached s.kvCapTokens
     else
       .contextLimitReached s.kvCapTokens
+
+/-- Runtime checked VRAM byte ledger mathematical specification (`VramBudgetLedger`, #761). -/
+structure VramLedger where
+  budgetBytes    : Nat
+  committedBytes : Nat
+deriving DecidableEq, Repr
+
+/-- Mathematical `Nat` reservation transition: succeeds iff `committed + bytes ≤ budget`. -/
+def ledgerTryReserve (l : VramLedger) (bytes : Nat) : Option VramLedger :=
+  if l.committedBytes + bytes ≤ l.budgetBytes then
+    some { l with committedBytes := l.committedBytes + bytes }
+  else
+    none
+
+/-- Mathematical `Nat` release transition (clamps at `0` on over-release). -/
+def ledgerRelease (l : VramLedger) (bytes : Nat) : VramLedger :=
+  { l with committedBytes := l.committedBytes - bytes }
 
 /-- Execute a finite sequence of KV growth requests; stops cleanly on `contextLimitReached`. -/
 def growKvTrace : List Nat → VramState → VramState

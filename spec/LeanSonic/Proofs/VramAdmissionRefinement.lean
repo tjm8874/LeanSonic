@@ -17,11 +17,13 @@
 -/
 
 import LeanSonic.Proofs.VramAdmission
+import LeanSonic.Proofs.CrossSkuPortability
 import LeanSonic.Generated.VramAdmissionRustModel
 
 namespace LeanSonic.Proofs.VramAdmissionRefinement
 
 open LeanSonic.Proofs.VramAdmission
+open LeanSonic.Proofs.CrossSkuPortability
 open LeanSonic.Generated.VramAdmissionRustModel
 
 private theorem nat_min_eq_left_of_le {a b : Nat} (h : a ≤ b) : Nat.min a b = a := by
@@ -313,5 +315,429 @@ theorem rust_solve_vram_plan_refines_nat_no_overflow
           omega
         rw [hKPlan]
       · simp [hBase]
+
+-- ============================================================================
+-- Issue #761 — 64-bit Refinement & Fail-Closed Proofs for the Remaining 8 Functions
+--   (`effective_memory_budget`, `memory_plan_fits`, `VramState::used_bytes`,
+--    `VramState::within_budget`, `ceil_div`, `grow_kv_step`,
+--    `VramBudgetLedger::try_reserve`, `VramBudgetLedger::release`)
+-- ============================================================================
+
+/-- Mathematical `Nat` specification of `effective_memory_budget` (#707, #761):
+    Unified Memory uses a single shared pool `min(freeVram, freeRam) - max(vramRes, ramRes)`;
+    Discrete VRAM deducts each pool's reserve independently. -/
+def effectiveMemoryBudget
+    (freeVram freeRam vramRes ramRes : Nat) : MemoryTopology → Nat × Nat
+  | .discreteVram => (freeVram - vramRes, freeRam - ramRes)
+  | .unifiedMemory =>
+      let avail := Nat.min freeVram freeRam - unifiedSinglePoolReserve vramRes ramRes
+      (avail, avail)
+
+/-- Mathematical `Nat` specification of `memory_plan_fits` (strict `>` inequality, #707, #761). -/
+def memoryPlanFits
+    (freeVram freeRam vramNeeded hostNeeded vramRes ramRes : Nat) : MemoryTopology → Bool
+  | .discreteVram =>
+      decide (vramNeeded + vramRes < freeVram) &&
+      decide (hostNeeded + ramRes < freeRam)
+  | .unifiedMemory =>
+      decide (vramNeeded + hostNeeded + unifiedSinglePoolReserve vramRes ramRes < Nat.min freeVram freeRam)
+
+/-- **Theorem 10 (`rust_effective_memory_budget_exact`, #761)**:
+    Lowered Rust `effective_memory_budget` is unconditionally identical to `effectiveMemoryBudget`
+    for both `DiscreteVram` (separate pools) and `UnifiedMemory` (`min(free) - max(reserve)`). -/
+theorem rust_effective_memory_budget_exact
+    (freeVram freeRam vramRes ramRes : Nat) (topo : MemoryTopology) :
+    rustEffectiveMemoryBudget freeVram freeRam vramRes ramRes topo =
+      effectiveMemoryBudget freeVram freeRam vramRes ramRes topo := by
+  cases topo with
+  | discreteVram => rfl
+  | unifiedMemory =>
+    unfold rustEffectiveMemoryBudget effectiveMemoryBudget rustSaturatingSub unifiedSinglePoolReserve
+    dsimp only
+    have hPool : (if freeVram ≤ freeRam then freeVram else freeRam) = Nat.min freeVram freeRam := by
+      simp [Nat.min_def]
+    have hRes : (if vramRes ≥ ramRes then vramRes else ramRes) = Nat.max vramRes ramRes := by
+      simp only [Nat.max_def]
+      split <;> split <;> omega
+    rw [hPool, hRes]
+
+/-- **Theorem 11 (`rust_effective_memory_budget_unified_single_pool`, #761)**:
+    On `UnifiedMemory`, when the shared pool covers `max(vramRes, ramRes)`, both returned budgets
+    are equal and `avail + max(vramRes, ramRes) = min(freeVram, freeRam)` (single-pool conservation). -/
+theorem rust_effective_memory_budget_unified_single_pool
+    (freeVram freeRam vramRes ramRes : Nat)
+    (hPool : unifiedSinglePoolReserve vramRes ramRes ≤ Nat.min freeVram freeRam) :
+    let b := rustEffectiveMemoryBudget freeVram freeRam vramRes ramRes .unifiedMemory
+    b.1 = b.2 ∧ b.1 + unifiedSinglePoolReserve vramRes ramRes = Nat.min freeVram freeRam := by
+  rw [rust_effective_memory_budget_exact]
+  dsimp only [effectiveMemoryBudget]
+  exact ⟨rfl, Nat.sub_add_cancel hPool⟩
+
+private theorem sat_add_lt_decide (a b bound : Nat) (hB : bound ≤ u64MaxNat) :
+    decide (rustSaturatingAdd a b < bound) = decide (a + b < bound) := by
+  unfold rustSaturatingAdd
+  simp only [Nat.min_def]
+  by_cases h1 : a + b ≤ u64MaxNat
+  · simp [h1]
+  · have hlt1 : ¬ (u64MaxNat < bound) := by omega
+    have hlt2 : ¬ (a + b < bound) := by omega
+    simp [h1, hlt1, hlt2]
+
+/-- **Theorem 12 (`rust_memory_plan_fits_refines_nat`, #761)**:
+    Because `memory_plan_fits` uses strict `>`, for ALL 64-bit `usize` pool sizes
+    (`freeVram ≤ u64MaxNat`, `freeRam ≤ u64MaxNat`) — even when `vramNeeded + hostNeeded + reserve`
+    saturates to `usize::MAX` — lowered Rust `memory_plan_fits` equals `memoryPlanFits` identically. -/
+theorem rust_memory_plan_fits_refines_nat
+    (freeVram freeRam vramNeeded hostNeeded vramRes ramRes : Nat)
+    (topo : MemoryTopology)
+    (hVram : freeVram ≤ u64MaxNat)
+    (hRam : freeRam ≤ u64MaxNat) :
+    rustMemoryPlanFits freeVram freeRam vramNeeded hostNeeded vramRes ramRes topo =
+      memoryPlanFits freeVram freeRam vramNeeded hostNeeded vramRes ramRes topo := by
+  cases topo with
+  | discreteVram =>
+    unfold rustMemoryPlanFits memoryPlanFits
+    rw [sat_add_lt_decide vramNeeded vramRes freeVram hVram,
+        sat_add_lt_decide hostNeeded ramRes freeRam hRam]
+  | unifiedMemory =>
+    unfold rustMemoryPlanFits memoryPlanFits unifiedSinglePoolReserve
+    dsimp only
+    have hPoolEq : (if freeVram ≤ freeRam then freeVram else freeRam) = Nat.min freeVram freeRam := by
+      simp [Nat.min_def]
+    have hResEq : (if vramRes ≥ ramRes then vramRes else ramRes) = Nat.max vramRes ramRes := by
+      simp only [Nat.max_def]
+      split <;> split <;> omega
+    rw [hPoolEq, hResEq]
+    have hMinLe : Nat.min freeVram freeRam ≤ u64MaxNat := Nat.le_trans (Nat.min_le_left _ _) hVram
+    have hSatEq :
+        rustSaturatingAdd (rustSaturatingAdd vramNeeded hostNeeded) (Nat.max vramRes ramRes) =
+          rustSaturatingAdd (vramNeeded + hostNeeded) (Nat.max vramRes ramRes) := by
+      unfold rustSaturatingAdd
+      simp only [Nat.min_def]
+      repeat (first | split | omega)
+    rw [hSatEq, sat_add_lt_decide (vramNeeded + hostNeeded) (Nat.max vramRes ramRes) (Nat.min freeVram freeRam) hMinLe]
+
+/-- **Theorem 13 (`rust_memory_plan_fits_fail_closed_no_oom`, #761)**:
+    Whenever `rustMemoryPlanFits` returns `true` for 64-bit `usize` pools, the true mathematical
+    `Nat` demand + reserve is strictly below the available pool (never admitted on saturation). -/
+theorem rust_memory_plan_fits_fail_closed_no_oom
+    (freeVram freeRam vramNeeded hostNeeded vramRes ramRes : Nat)
+    (topo : MemoryTopology)
+    (hVram : freeVram ≤ u64MaxNat)
+    (hRam : freeRam ≤ u64MaxNat)
+    (hFits : rustMemoryPlanFits freeVram freeRam vramNeeded hostNeeded vramRes ramRes topo = true) :
+    match topo with
+    | .discreteVram => vramNeeded + vramRes < freeVram ∧ hostNeeded + ramRes < freeRam
+    | .unifiedMemory => vramNeeded + hostNeeded + unifiedSinglePoolReserve vramRes ramRes < Nat.min freeVram freeRam := by
+  rw [rust_memory_plan_fits_refines_nat freeVram freeRam vramNeeded hostNeeded vramRes ramRes topo hVram hRam] at hFits
+  cases topo with
+  | discreteVram =>
+    unfold memoryPlanFits at hFits
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hFits
+    exact hFits
+  | unifiedMemory =>
+    unfold memoryPlanFits at hFits
+    simp only [decide_eq_true_eq] at hFits
+    exact hFits
+
+/-- **Theorem 14 (`rust_vram_state_used_bytes_eq_min`, #761)**:
+    Lowered Rust `VramState::used_bytes` equals `min s.usedBytes u64MaxNat` for all inputs. -/
+theorem rust_vram_state_used_bytes_eq_min (s : VramState) :
+    rustVramStateUsedBytes s = Nat.min s.usedBytes u64MaxNat := by
+  unfold rustVramStateUsedBytes VramState.usedBytes rustSaturatingAdd rustSaturatingMul
+  simp only [Nat.min_def]
+  repeat (first | split | omega)
+
+/-- **Theorem 15 (`rust_vram_state_within_budget_refines_nat`, #761)**:
+    For every physical budget `s.budgetBytes < u64MaxNat`, lowered Rust `VramState::within_budget`
+    is equivalent to the mathematical `Nat` predicate `withinBudget s` (saturation always rejects). -/
+theorem rust_vram_state_within_budget_refines_nat
+    (s : VramState) (hPhys : s.budgetBytes < u64MaxNat) :
+    rustVramStateWithinBudget s = true ↔ withinBudget s := by
+  unfold rustVramStateWithinBudget withinBudget
+  rw [rust_vram_state_used_bytes_eq_min]
+  simp only [decide_eq_true_eq, Nat.min_def]
+  split <;> omega
+
+private theorem nat_div_ceil_eq_add_sub (a b : Nat) (hb : 0 < b) :
+    (a / b) + (if a % b = 0 then 0 else 1) = (a + b - 1) / b := by
+  have hModLt : a % b < b := Nat.mod_lt a hb
+  have hDivEq : b * (a / b) + a % b = a := Nat.div_add_mod a b
+  by_cases hRem : a % b = 0
+  · simp only [hRem, ↓reduceIte, Nat.add_zero]
+    have hNum : a + b - 1 = (b - 1) + b * (a / b) := by omega
+    rw [hNum, Nat.add_mul_div_left _ _ hb, Nat.div_eq_of_lt (by omega : b - 1 < b), Nat.zero_add]
+  · simp only [hRem, ↓reduceIte]
+    have hNum : a + b - 1 = (a % b - 1) + b * (a / b + 1) := by
+      have : b * (a / b + 1) = b * (a / b) + b := Nat.mul_succ b (a / b)
+      omega
+    rw [hNum, Nat.add_mul_div_left _ _ hb, Nat.div_eq_of_lt (by omega : a % b - 1 < b), Nat.zero_add]
+
+/-- **Theorem 16 (`rust_ceil_div_exact`, #761)**:
+    Lowered Rust `ceil_div` (including its `checked_add` overflow fallback to `div_ceil`) equals
+    the unbounded mathematical `Nat` `ceilDiv` identically for ALL `a b : Nat`. -/
+theorem rust_ceil_div_exact (a b : Nat) :
+    rustCeilDiv a b = ceilDiv a b := by
+  unfold rustCeilDiv ceilDiv rustCheckedAdd rustSaturatingSub
+  by_cases hb : b = 0
+  · subst hb
+    by_cases hOv : a ≤ u64MaxNat <;> simp [hOv]
+  · have hPos : 0 < b := Nat.pos_of_ne_zero hb
+    have hBeq : (b == 0) = false := beq_false_of_ne hb
+    have hSub : a + (b - 1) = a + b - 1 := by omega
+    rw [hSub]
+    by_cases hOv : a + b - 1 ≤ u64MaxNat
+    · simp only [hOv, ↓reduceIte, hBeq, Bool.false_eq_true]
+    · simp only [hOv, ↓reduceIte, hBeq, Bool.false_eq_true]
+      have hMod : (if (a % b == 0) = true then 0 else 1) = (if a % b = 0 then 0 else 1) := by
+        by_cases hm : a % b = 0 <;> simp [hm]
+      rw [hMod]
+      exact nat_div_ceil_eq_add_sub a b hPos
+
+/-- **Theorem 17 (`rust_grow_kv_step_preserves_budget_fail_closed`, #761)**:
+    For every physical budget `s.budgetBytes < u64MaxNat`, ANY successful 64-bit `rustGrowKvStep`
+    (zero-demote, elastic demotion, or last-layer demotion — even under token/byte saturation)
+    preserves the true mathematical `Nat` `withinBudget s'` and layer conservation. -/
+theorem rust_grow_kv_step_preserves_budget_fail_closed
+    (s s' : VramState) (delta demoted : Nat)
+    (hPhys : s.budgetBytes < u64MaxNat)
+    (hStep : rustGrowKvStep s delta = .ok s' demoted) :
+    withinBudget s' ∧ s'.residentLayers + demoted = s.residentLayers := by
+  unfold rustGrowKvStep at hStep
+  dsimp only at hStep
+  split at hStep
+  · rename_i hFit
+    injection hStep with hEq hDem
+    subst hEq; subst hDem
+    refine ⟨?_, by simp⟩
+    rw [rust_vram_state_used_bytes_eq_min] at hFit
+    unfold rustSaturatingAdd rustSaturatingMul at hFit
+    have hNatFit : s.usedBytes + delta * s.kvBytesPerToken ≤ s.budgetBytes := by
+      simp only [Nat.min_def] at hFit
+      repeat (first | split at hFit | omega)
+    unfold withinBudget VramState.usedBytes rustSaturatingAdd at *
+    dsimp only at *
+    have hTokLe : Nat.min (s.kvCapTokens + delta) u64MaxNat ≤ s.kvCapTokens + delta := Nat.min_le_left _ _
+    have hMulLe : Nat.min (s.kvCapTokens + delta) u64MaxNat * s.kvBytesPerToken ≤
+        (s.kvCapTokens + delta) * s.kvBytesPerToken := Nat.mul_le_mul_right _ hTokLe
+    have hDist : (s.kvCapTokens + delta) * s.kvBytesPerToken =
+        s.kvCapTokens * s.kvBytesPerToken + delta * s.kvBytesPerToken :=
+      Nat.add_mul s.kvCapTokens delta s.kvBytesPerToken
+    omega
+  · split at hStep
+    · rename_i _ hCond
+      split at hStep
+      · rename_i hNextLe
+        injection hStep with hEq hDem
+        subst hEq; subst hDem
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+        have hWithin : withinBudget
+            { s with
+              residentLayers := s.residentLayers - rustCeilDiv
+                (rustSaturatingSub
+                  (rustSaturatingAdd (rustVramStateUsedBytes s) (rustSaturatingMul delta s.kvBytesPerToken))
+                  s.budgetBytes)
+                s.bytesPerExpertLayer
+              kvCapTokens := rustSaturatingAdd s.kvCapTokens delta } := by
+          have hWB := rust_vram_state_within_budget_refines_nat
+            { s with
+              residentLayers := s.residentLayers - rustCeilDiv
+                (rustSaturatingSub
+                  (rustSaturatingAdd (rustVramStateUsedBytes s) (rustSaturatingMul delta s.kvBytesPerToken))
+                  s.budgetBytes)
+                s.bytesPerExpertLayer
+              kvCapTokens := rustSaturatingAdd s.kvCapTokens delta } hPhys
+          exact hWB.mp (by unfold rustVramStateWithinBudget; simpa using hNextLe)
+        exact ⟨hWithin, Nat.sub_add_cancel hCond.2⟩
+      · cases hStep
+    · cases hStep
+
+/-- **Theorem 18 (`rust_grow_kv_step_rejects_saturated_delta`, #761)**:
+    When `delta * kvBytesPerToken ≥ 2^64` (multiplication saturation) on any physical GPU
+    (`s.budgetBytes < u64MaxNat`), `rustGrowKvStep` ALWAYS fails closed with
+    `ContextLimitReached s.kvCapTokens` (never admits an overflowed KV allocation). -/
+theorem rust_grow_kv_step_rejects_saturated_delta
+    (s : VramState) (delta : Nat)
+    (hPhys : s.budgetBytes < u64MaxNat)
+    (hSat : u64Mod ≤ delta * s.kvBytesPerToken) :
+    rustGrowKvStep s delta = .contextLimitReached s.kvCapTokens := by
+  have hKvPos : 1 ≤ s.kvBytesPerToken := by
+    by_cases h0 : s.kvBytesPerToken = 0
+    · simp [h0, u64Mod] at hSat
+    · omega
+  have hDeltaMul : rustSaturatingMul delta s.kvBytesPerToken = u64MaxNat := by
+    unfold rustSaturatingMul u64Mod u64MaxNat at *
+    apply nat_min_eq_right_of_le
+    omega
+  have hAddSat : rustSaturatingAdd (rustVramStateUsedBytes s) u64MaxNat = u64MaxNat := by
+    unfold rustSaturatingAdd
+    apply nat_min_eq_right_of_le
+    omega
+  have hNotFit : ¬ (rustSaturatingAdd (rustVramStateUsedBytes s) (rustSaturatingMul delta s.kvBytesPerToken) ≤ s.budgetBytes) := by
+    rw [hDeltaMul, hAddSat]; omega
+  unfold rustGrowKvStep
+  dsimp only
+  simp only [hNotFit, ↓reduceIte]
+  split
+  · have hNextSat :
+        rustVramStateUsedBytes
+          { s with
+            residentLayers := s.residentLayers - rustCeilDiv
+              (rustSaturatingSub
+                (rustSaturatingAdd (rustVramStateUsedBytes s) (rustSaturatingMul delta s.kvBytesPerToken))
+                s.budgetBytes)
+              s.bytesPerExpertLayer
+            kvCapTokens := rustSaturatingAdd s.kvCapTokens delta } = u64MaxNat := by
+      rw [rust_vram_state_used_bytes_eq_min]
+      apply nat_min_eq_right_of_le
+      unfold VramState.usedBytes rustSaturatingAdd
+      dsimp only
+      have hTokMul : u64MaxNat ≤ Nat.min (s.kvCapTokens + delta) u64MaxNat * s.kvBytesPerToken := by
+        by_cases hCap : s.kvCapTokens + delta ≤ u64MaxNat
+        · rw [nat_min_eq_left_of_le hCap]
+          have hLe : delta * s.kvBytesPerToken ≤ (s.kvCapTokens + delta) * s.kvBytesPerToken :=
+            Nat.mul_le_mul_right _ (Nat.le_add_left delta s.kvCapTokens)
+          unfold u64Mod u64MaxNat at *
+          omega
+        · rw [nat_min_eq_right_of_le (Nat.le_of_lt (Nat.lt_of_not_le hCap))]
+          simpa using Nat.mul_le_mul_left u64MaxNat hKvPos
+      omega
+    have hNextFail :
+        ¬ (rustVramStateUsedBytes
+          { s with
+            residentLayers := s.residentLayers - rustCeilDiv
+              (rustSaturatingSub
+                (rustSaturatingAdd (rustVramStateUsedBytes s) (rustSaturatingMul delta s.kvBytesPerToken))
+                s.budgetBytes)
+              s.bytesPerExpertLayer
+            kvCapTokens := rustSaturatingAdd s.kvCapTokens delta } ≤ s.budgetBytes) := by
+      rw [hNextSat]; omega
+    simp [hNextFail]
+  · rfl
+
+/-- **Theorem 19 (`rust_grow_kv_step_refines_nat`, #761)**:
+    Whenever neither the token counter (`s.kvCapTokens + delta < 2^64`) nor the combined byte
+    footprint (`s.usedBytes + delta * kvBytesPerToken < 2^64`) overflows 64 bits, lowered Rust
+    `grow_kv_step` equals the unbounded `Nat` specification `VramAdmission.growKvStep` identically. -/
+theorem rust_grow_kv_step_refines_nat
+    (s : VramState) (delta : Nat)
+    (hTokNoOv : s.kvCapTokens + delta < u64Mod)
+    (hBytesNoOv : s.usedBytes + delta * s.kvBytesPerToken < u64Mod) :
+    rustGrowKvStep s delta = growKvStep s delta := by
+  have hUsedEq : rustVramStateUsedBytes s = s.usedBytes := by
+    rw [rust_vram_state_used_bytes_eq_min]
+    apply nat_min_eq_left_of_le
+    unfold u64Mod u64MaxNat at *
+    omega
+  have hDeltaEq : rustSaturatingMul delta s.kvBytesPerToken = delta * s.kvBytesPerToken := by
+    unfold rustSaturatingMul u64Mod u64MaxNat at *
+    apply nat_min_eq_left_of_le
+    omega
+  have hSumEq : rustSaturatingAdd (rustVramStateUsedBytes s) (rustSaturatingMul delta s.kvBytesPerToken) =
+      s.usedBytes + delta * s.kvBytesPerToken := by
+    rw [hUsedEq, hDeltaEq]
+    unfold rustSaturatingAdd u64Mod u64MaxNat at *
+    apply nat_min_eq_left_of_le
+    omega
+  have hTokEq : rustSaturatingAdd s.kvCapTokens delta = s.kvCapTokens + delta := by
+    unfold rustSaturatingAdd u64Mod u64MaxNat at *
+    apply nat_min_eq_left_of_le
+    omega
+  unfold rustGrowKvStep growKvStep
+  dsimp only
+  rw [hSumEq, hTokEq]
+  by_cases hFit : s.usedBytes + delta * s.kvBytesPerToken ≤ s.budgetBytes
+  · simp [hFit]
+  · simp only [hFit, ↓reduceIte, rustSaturatingSub, rust_ceil_div_exact]
+    by_cases hCan : (s.bytesPerExpertLayer > 0 &&
+        ceilDiv (s.usedBytes + delta * s.kvBytesPerToken - s.budgetBytes) s.bytesPerExpertLayer ≤ s.residentLayers) = true
+    · simp only [hCan, ↓reduceIte]
+      have hNextUsedLe :
+          ({ s with
+            residentLayers := s.residentLayers -
+              ceilDiv (s.usedBytes + delta * s.kvBytesPerToken - s.budgetBytes) s.bytesPerExpertLayer
+            kvCapTokens := s.kvCapTokens + delta } : VramState).usedBytes ≤
+          s.usedBytes + delta * s.kvBytesPerToken := by
+        generalize ceilDiv (s.usedBytes + delta * s.kvBytesPerToken - s.budgetBytes) s.bytesPerExpertLayer = kDem
+        unfold VramState.usedBytes
+        dsimp only
+        have hSubLe : (s.residentLayers - kDem) * s.bytesPerExpertLayer ≤ s.residentLayers * s.bytesPerExpertLayer :=
+          Nat.mul_le_mul_right _ (Nat.sub_le _ _)
+        have hDist : (s.kvCapTokens + delta) * s.kvBytesPerToken =
+            s.kvCapTokens * s.kvBytesPerToken + delta * s.kvBytesPerToken :=
+          Nat.add_mul s.kvCapTokens delta s.kvBytesPerToken
+        omega
+      have hNextEq :
+          rustVramStateUsedBytes
+            { s with
+              residentLayers := s.residentLayers -
+                ceilDiv (s.usedBytes + delta * s.kvBytesPerToken - s.budgetBytes) s.bytesPerExpertLayer
+              kvCapTokens := s.kvCapTokens + delta } =
+          ({ s with
+            residentLayers := s.residentLayers -
+              ceilDiv (s.usedBytes + delta * s.kvBytesPerToken - s.budgetBytes) s.bytesPerExpertLayer
+            kvCapTokens := s.kvCapTokens + delta } : VramState).usedBytes := by
+        rw [rust_vram_state_used_bytes_eq_min]
+        apply nat_min_eq_left_of_le
+        unfold u64Mod u64MaxNat at *
+        omega
+      rw [hNextEq]
+    · simp [hCan]
+
+/-- **Theorem 20 (`rust_ledger_try_reserve_exact_refines_nat`, #761)**:
+    Because `VramBudgetLedger::try_reserve` uses `checked_add`, for EVERY 64-bit `usize` budget
+    (`l.budgetBytes ≤ u64MaxNat` — INCLUDING `budget == usize::MAX`!), `rustLedgerTryReserve`
+    equals the unbounded mathematical `Nat` `ledgerTryReserve` with ZERO saturation over-reserve. -/
+theorem rust_ledger_try_reserve_exact_refines_nat
+    (l : VramLedger) (bytes : Nat)
+    (hBud : l.budgetBytes ≤ u64MaxNat) :
+    rustLedgerTryReserve l bytes = ledgerTryReserve l bytes := by
+  unfold rustLedgerTryReserve ledgerTryReserve rustCheckedAdd
+  by_cases hOv : l.committedBytes + bytes ≤ u64MaxNat
+  · simp only [hOv, ↓reduceIte]
+  · simp only [hOv, ↓reduceIte]
+    have hGt : ¬ (l.committedBytes + bytes ≤ l.budgetBytes) := by omega
+    simp [hGt]
+
+/-- **Theorem 21 (`rust_ledger_try_reserve_rejects_u64_max_overflow_counterexample`, #761)**:
+    Concrete regression proof for the `usize::MAX` saturating-add counterexample:
+    with `budget = usize::MAX` and `committed = 1`, requesting `bytes = usize::MAX` MUST fail
+    closed (`none`), whereas `saturating_add` erroneously admitted `1 + usize::MAX > usize::MAX`. -/
+theorem rust_ledger_try_reserve_rejects_u64_max_overflow_counterexample :
+    rustLedgerTryReserve { budgetBytes := u64MaxNat, committedBytes := 1 } u64MaxNat = none := by
+  decide
+
+/-- **Theorem 22 (`rust_ledger_try_reserve_sound`, #761)**:
+    Any accepted reservation advances `committedBytes` by exact mathematical `Nat` addition
+    without exceeding `budgetBytes` (even when `budgetBytes = u64MaxNat`). -/
+theorem rust_ledger_try_reserve_sound
+    (l l' : VramLedger) (bytes : Nat)
+    (hOk : rustLedgerTryReserve l bytes = some l') :
+    l'.budgetBytes = l.budgetBytes ∧
+    l'.committedBytes = l.committedBytes + bytes ∧
+    l'.committedBytes ≤ l'.budgetBytes := by
+  unfold rustLedgerTryReserve rustCheckedAdd at hOk
+  by_cases hOv : l.committedBytes + bytes ≤ u64MaxNat
+  · simp only [hOv, ↓reduceIte] at hOk
+    by_cases hLe : l.committedBytes + bytes ≤ l.budgetBytes
+    · simp only [hLe, ↓reduceIte, Option.some.injEq] at hOk
+      subst hOk
+      exact ⟨rfl, rfl, hLe⟩
+    · simp [hLe] at hOk
+  · simp [hOv] at hOk
+
+/-- **Theorem 23 (`rust_ledger_release_exact_and_preserves_budget`, #761)**:
+    Lowered Rust `VramBudgetLedger::release` (`saturating_sub`) equals `ledgerRelease` identically
+    for all inputs and never increases `committedBytes` above `l.committedBytes` (clamping to `0`
+    on over-release). -/
+theorem rust_ledger_release_exact_and_preserves_budget (l : VramLedger) (bytes : Nat) :
+    rustLedgerRelease l bytes = ledgerRelease l bytes ∧
+    (rustLedgerRelease l bytes).committedBytes ≤ l.committedBytes ∧
+    (l.committedBytes ≤ bytes → (rustLedgerRelease l bytes).committedBytes = 0) := by
+  refine ⟨rfl, Nat.sub_le _ _, ?_⟩
+  intro hOver
+  unfold rustLedgerRelease rustSaturatingSub
+  dsimp only
+  omega
 
 end LeanSonic.Proofs.VramAdmissionRefinement

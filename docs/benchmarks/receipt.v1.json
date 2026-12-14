@@ -1,10 +1,10 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 3303,
+  "theorem_count": 3390,
   "module_count": 47,
-  "emit_kernel_theorem_count": 47,
-  "locked_theorem_count": 121,
-  "theorem_locks_sha256": "369d9a307ac36775ab51afc0119df40e3e1ca1a3ba4e5db8003565abb8953ce7",
+  "emit_kernel_theorem_count": 48,
+  "locked_theorem_count": 136,
+  "theorem_locks_sha256": "fa022c260843d78adeba287a046afe2377dc2edb9e2406eb9566e73b631f8023",
   "allowed_axioms": [
     "Classical.choice",
     "Quot.sound",
@@ -86,6 +86,7 @@
     "CERT_HEAD_TILE_K",
     "CERT_HEAD_SEED_ROWS",
     "CERT_HEAD_MAX_SUSPECT_ROWS",
+    "BYTES_PER_MIB",
     "VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB",
     "VRAM_ADMISSION_DEFAULT_RESERVE_MIB",
     "VRAM_ADMISSION_VMM_GRANULE_BYTES",
