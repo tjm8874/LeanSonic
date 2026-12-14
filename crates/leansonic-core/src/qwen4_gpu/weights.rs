@@ -2322,6 +2322,7 @@ impl Qwen4GpuEngine {
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             tree_spec_enabled: false,
             weaver_tree_enabled: true,
+            pctree: weaver_tree::PcTreeConfig::from_env(),
             taps_budget_max: None,
             tree_spec_tau: None,
             spec_windows: 0,

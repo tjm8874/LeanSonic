@@ -943,3 +943,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `vmm_cow_privatize_preserves_prefix_and_strong1_zero_copy_808` /
   `vmm_cow_dedup_physical_vram_conservation_808` in `spec/LeanSonic/Proofs/VramAdmission.lean`
   were authored completely from scratch for LeanSonic; zero external code was copied.
+
+## PCTree Parent-Conditioned Draft Tree Allocation (`#804`)
+
+- **Clean-room inspiration:** *PCTree* (`arXiv:2608.02123`, public research paper) — allocating
+  per-node speculative draft tree width vs depth from parent-conditioned survival probabilities
+  `Q(u) = Q(parent(u)) * P_cond(u | parent(u))` without modifying target verification acceptance
+  rules (`0-ULP`). `PcTreeConfig` / `WeaverTreePlan::build_pctree` in
+  `crates/leansonic-core/src/qwen4_gpu/weaver_tree.rs`, SSOT parameters in
+  `spec/LeanSonic/ConfigSchema.lean`, and `pctree_policy_non_interference_and_b_le_16_804` in
+  `spec/LeanSonic/Proofs/FeatureZeroUlpContract.lean` were authored completely from scratch for
+  LeanSonic; zero external code was copied.

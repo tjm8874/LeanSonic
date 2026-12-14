@@ -603,6 +603,9 @@ pub struct Qwen4DFlash2Drafter {
     pub sampling_top_p: f32,
     pub sampling_seed: u64,
     pub last_q_pmfs: Vec<Vec<(u32, f32)>>,
+    /// Issue `#804`: Full per-step `(token_id, calibrated_cond_prob)` DFlash 2 marginals from the
+    /// latest draft step BEFORE confidence truncation (`0.000 ms`, read from already-pinned buffer).
+    pub last_raw_marginals: Vec<(u32, f32)>,
     pub gate: AdaptiveProseGate,
     pub curvek: crate::spec_curvek::CurveKController,
     pub use_curvek: bool,
@@ -990,6 +993,7 @@ impl Qwen4DFlash2Drafter {
             sampling_top_p: 1.0,
             sampling_seed: 42,
             last_q_pmfs: Vec::new(),
+            last_raw_marginals: Vec::new(),
             gate: AdaptiveProseGate::new(),
             curvek: crate::spec_curvek::CurveKController::for_qwen4_dflash2(n_seqs, false),
             use_curvek: false,
@@ -3081,6 +3085,7 @@ impl Qwen4DFlash2Drafter {
         let mut alt_step0: Option<(u32, f32)> = None;
         let mut alt_step1: Option<(u32, f32)> = None;
         self.last_q_pmfs.clear();
+        self.last_raw_marginals.clear();
         let mut cum = 1.0f32;
         unsafe {
             let base = self.pinned_out.host_ptr.add(self.cur * 2048);
@@ -3125,6 +3130,13 @@ impl Qwen4DFlash2Drafter {
                     if (0..Q4_DF2_VOCAB as i32).contains(&alt1_id) && alt1_cf > 0.0 {
                         alt_step1 = Some((alt1_id as u32, alt1_cf));
                     }
+                }
+            }
+            for i in 0..n {
+                let id = core::ptr::read_volatile(ids_ptr.add(i));
+                let cf = core::ptr::read_volatile(conf_ptr.add(i));
+                if (0..Q4_DF2_VOCAB as i32).contains(&id) {
+                    self.last_raw_marginals.push((id as u32, cf));
                 }
             }
             for i in 0..n {

@@ -318,6 +318,39 @@ pub const CONFIG_SCHEMA: &[ConfigParamMeta] = &[
         legacy_env_var: "LEANSONIC_REPLAY_SSM",
     },
     ConfigParamMeta {
+        group: "speculative",
+        name: "pctree",
+        description:
+            "Enable opt-in PCTree parent-conditioned draft tree allocation within B <= 16 (0-ULP)",
+        range_desc: "true | false",
+        domain: ConfigDomain::Bool,
+        default_val: ConfigDefault::Bool(false),
+        cli_flag: "--pctree",
+        legacy_env_var: "LEANSONIC_PCTREE",
+    },
+    ConfigParamMeta {
+        group: "speculative",
+        name: "pctree_branch_tau_pct",
+        description:
+            "PCTree parent confidence threshold in percent below which sibling width is allocated",
+        range_desc: "10 to 95",
+        domain: ConfigDomain::NatRange(10, 95),
+        default_val: ConfigDefault::Nat(55),
+        cli_flag: "--pctree-branch-tau-pct",
+        legacy_env_var: "LEANSONIC_PCTREE_BRANCH_TAU_PCT",
+    },
+    ConfigParamMeta {
+        group: "speculative",
+        name: "pctree_max_depth",
+        description:
+            "PCTree maximum speculative draft tree depth within single-tile B <= 16 budget",
+        range_desc: "2 to 15",
+        domain: ConfigDomain::NatRange(2, 15),
+        default_val: ConfigDefault::Nat(7),
+        cli_flag: "--pctree-max-depth",
+        legacy_env_var: "LEANSONIC_PCTREE_MAX_DEPTH",
+    },
+    ConfigParamMeta {
         group: "serving",
         name: "host",
         description: "Bind address for OpenAI-compatible HTTP/SSE server",

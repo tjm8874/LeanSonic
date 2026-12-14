@@ -5893,8 +5893,14 @@ impl Qwen4GpuEngine {
             };
             let d_df2 = df2_drafts.len();
             let p_d1 = raw_step0.map_or(0.0, |(_, cf)| cf);
-            let tree_tau = self.tree_spec_tau.unwrap_or(0.55f32);
-            let can_tree = tree_elig && p_d1 < tree_tau;
+            let tree_tau = if self.pctree.enabled {
+                self.tree_spec_tau
+                    .unwrap_or_else(|| self.pctree.branch_tau())
+            } else {
+                self.tree_spec_tau.unwrap_or(0.55f32)
+            };
+            let alt0_strong = self.pctree.enabled && alt_step0.is_some_and(|(_, cf)| cf >= 0.26);
+            let can_tree = tree_elig && (p_d1 < tree_tau || alt0_strong);
 
             // Fire teacher-forced MTP ONLY when DFlash2 step-0 confidence is ultra-low (`d_df2 == 0`
             // or `p_d1 < 0.22`); on `0.22 <= p_d1 < tree_tau` windows, graft DFlash2's FREE `0.000 ms`
@@ -5911,16 +5917,46 @@ impl Qwen4GpuEngine {
             if can_tree {
                 // Keep verify batch `b <= 6` on low/mid-EMA windows so all 40 MoE layers stay on the
                 // 2-launch direct PDL NVFP4 GEMV path (`b <= 6` vs 4-launch grouped MoE at `b >= 7`)!
-                let tree_max_b = if df2_ema < 3.10 {
+                let tree_max_b = if self.pctree.enabled {
+                    self.pctree.max_b_override.unwrap_or(if df2_ema < 3.10 {
+                        6
+                    } else {
+                        Q4_VERIFY_MAX_B
+                    })
+                } else if df2_ema < 3.10 {
                     6usize
                 } else {
                     Q4_VERIFY_MAX_B
                 }
                 .min(cap + 1);
 
-                // `#532` / `#533` Weaver Rollback-Free Multi-Branch Tree + TAPS Budget Pruning:
+                // `#532` / `#533` / `#804` Weaver Rollback-Free Multi-Branch Tree + TAPS / PCTree:
                 if self.weaver_tree_enabled {
-                    let built_plan = if let Some(taps_max_b) = self.taps_budget_max {
+                    let built_plan = if self.pctree.enabled {
+                        let t_pc = std::time::Instant::now();
+                        let raw_m: Vec<(u32, f32)> = self
+                            .dflash2
+                            .as_ref()
+                            .map(|d| d.last_raw_marginals.clone())
+                            .unwrap_or_default();
+                        let plan = crate::qwen4_gpu::WeaverTreePlan::build_pctree(
+                            cur_tok,
+                            &raw_m,
+                            alt_step0,
+                            alt_step1,
+                            &mtp_drafts,
+                            history,
+                            tree_max_b,
+                            cap,
+                            tree_tau,
+                            self.pctree.max_depth as usize,
+                        );
+                        self.pctree.build_us_sum += t_pc.elapsed().as_secs_f64() * 1e6;
+                        if plan.is_none() {
+                            self.pctree.fallback_windows += 1;
+                        }
+                        plan
+                    } else if let Some(taps_max_b) = self.taps_budget_max {
                         let cost = self
                             .dflash2
                             .as_ref()
@@ -5977,6 +6013,11 @@ impl Qwen4GpuEngine {
                             let _nvtx = crate::nvtx_range!("Qwen4::Spec::Weaver_Tree_B{}", b_ver);
                             self.verify_weaver_tree_tokens(&plan)?
                         };
+                        if self.pctree.enabled {
+                            self.pctree.windows += 1;
+                            self.pctree.tree_drafted += d_tot;
+                            self.pctree.tree_accepted += acc;
+                        }
                         if rescued_alt {
                             self.mtp_tree_rescues += 1;
                         }

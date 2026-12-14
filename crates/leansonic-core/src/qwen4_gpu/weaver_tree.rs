@@ -30,6 +30,92 @@ use super::*;
 /// Maximum distinct branch-point SSM fork slots supported in `q4_gdn_verify_8col` registers.
 pub const WEAVER_MAX_FORK_SLOTS: usize = 4;
 
+/// Opt-in PCTree (`#804`, `arXiv:2608.02123`) parent-conditioned draft tree policy configuration
+/// and runtime audit counters (host-only, `0` verification kernel changes, `0-ULP`).
+#[derive(Clone, Debug)]
+pub struct PcTreeConfig {
+    /// Opt-in flag (default `false`, SSOT: `ConfigSchema.speculative.pctree`).
+    pub enabled: bool,
+    /// Parent confidence threshold in percent (`10..=95`, default `65`).
+    pub branch_tau_pct: u32,
+    /// Maximum speculative tree depth (`2..=15`, default `7`).
+    pub max_depth: u32,
+    /// Optional verify budget override within `3..=16` (`LEANSONIC_PCTREE_MAX_B`).
+    pub max_b_override: Option<usize>,
+    /// Cumulative host tree-build time in microseconds.
+    pub build_us_sum: f64,
+    /// Number of PCTree multi-branch windows executed.
+    pub windows: usize,
+    /// Number of cold-start / linear fallback windows under PCTree.
+    pub fallback_windows: usize,
+    /// Total draft slots submitted across PCTree windows.
+    pub tree_drafted: usize,
+    /// Total draft tokens accepted across PCTree windows.
+    pub tree_accepted: usize,
+}
+
+impl Default for PcTreeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            branch_tau_pct: 55,
+            max_depth: 7,
+            max_b_override: None,
+            build_us_sum: 0.0,
+            windows: 0,
+            fallback_windows: 0,
+            tree_drafted: 0,
+            tree_accepted: 0,
+        }
+    }
+}
+
+impl PcTreeConfig {
+    pub fn from_env() -> Self {
+        let enabled = std::env::var("LEANSONIC_PCTREE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let branch_tau_pct = std::env::var("LEANSONIC_PCTREE_BRANCH_TAU_PCT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(55)
+            .clamp(10, 95);
+        let max_depth = std::env::var("LEANSONIC_PCTREE_MAX_DEPTH")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(7)
+            .clamp(2, 15);
+        let max_b_override = std::env::var("LEANSONIC_PCTREE_MAX_B")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|b| {
+                b.clamp(
+                    3,
+                    crate::generated_spec::SPEC_VERIFY_WINDOW.min(Q4_VERIFY_MAX_B),
+                )
+            });
+        Self {
+            enabled,
+            branch_tau_pct,
+            max_depth,
+            max_b_override,
+            ..Self::default()
+        }
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.build_us_sum = 0.0;
+        self.windows = 0;
+        self.fallback_windows = 0;
+        self.tree_drafted = 0;
+        self.tree_accepted = 0;
+    }
+
+    pub fn branch_tau(&self) -> f32 {
+        (self.branch_tau_pct.clamp(10, 95) as f32) * 0.01
+    }
+}
+
 /// Topologically ordered `B <= 16` multi-branch speculative verification tree plan.
 #[derive(Clone, Debug)]
 pub struct WeaverTreePlan {
@@ -469,6 +555,463 @@ impl WeaverTreePlan {
             cap,
         )?;
         Some((plan, dec.budget_bucket))
+    }
+
+    /// Packs ancestor chains (`anc_lo`/`anc_hi`) and `s_fork[0..3]` register save/load nibbles
+    /// for a validated rollback-free topological tree (`parent[0] = -1`, `0 <= parent[t] < t`,
+    /// `main_leaf == tokens.len() - 1`).
+    fn pack_plan(
+        tokens: Vec<u32>,
+        parent: [i32; Q4_VERIFY_MAX_B],
+        depth: [usize; Q4_VERIFY_MAX_B],
+        alt_nodes: usize,
+    ) -> Option<Self> {
+        let b = tokens.len();
+        if !(2..=Q4_VERIFY_MAX_B).contains(&b) {
+            return None;
+        }
+        let mut anc_lo = [0u32; Q4_VERIFY_MAX_B];
+        let mut anc_hi = [0u32; Q4_VERIFY_MAX_B];
+        for t in 0..b {
+            let mut chain = [0usize; Q4_VERIFY_MAX_B];
+            let mut d = depth[t];
+            let mut node = t;
+            loop {
+                chain[d] = node;
+                if d == 0 {
+                    break;
+                }
+                node = parent[node] as usize;
+                d -= 1;
+            }
+            let mut lo = 0u32;
+            let mut hi = 0u32;
+            for (j, &r) in chain.iter().enumerate().take(depth[t] + 1) {
+                if j < 8 {
+                    lo |= (r as u32 & 0xF) << (j * 4);
+                } else {
+                    hi |= (r as u32 & 0xF) << ((j - 8) * 4);
+                }
+            }
+            anc_lo[t] = lo;
+            anc_hi[t] = hi;
+        }
+        let mut node_fork_slot = [0xFu32; Q4_VERIFY_MAX_B];
+        let mut next_fork_slot = 0u32;
+        for (t, &par) in parent.iter().enumerate().take(b).skip(1) {
+            let p = par as usize;
+            if p != t - 1 && node_fork_slot[p] == 0xF {
+                if (next_fork_slot as usize) >= WEAVER_MAX_FORK_SLOTS {
+                    return None;
+                }
+                node_fork_slot[p] = next_fork_slot;
+                next_fork_slot += 1;
+            }
+        }
+        let mut fork_save_lo = 0xFFFF_FFFFu32;
+        let mut fork_save_hi = 0xFFFF_FFFFu32;
+        let mut fork_load_lo = 0xFFFF_FFFFu32;
+        let mut fork_load_hi = 0xFFFF_FFFFu32;
+        for t in 0..b {
+            let fs = node_fork_slot[t];
+            if fs < 4 {
+                if t < 8 {
+                    fork_save_lo = (fork_save_lo & !(0xFu32 << (t * 4))) | (fs << (t * 4));
+                } else {
+                    fork_save_hi =
+                        (fork_save_hi & !(0xFu32 << ((t - 8) * 4))) | (fs << ((t - 8) * 4));
+                }
+            }
+            if t > 0 {
+                let p = parent[t] as usize;
+                if p != t - 1 {
+                    let fl = node_fork_slot[p];
+                    if t < 8 {
+                        fork_load_lo = (fork_load_lo & !(0xFu32 << (t * 4))) | (fl << (t * 4));
+                    } else {
+                        fork_load_hi =
+                            (fork_load_hi & !(0xFu32 << ((t - 8) * 4))) | (fl << ((t - 8) * 4));
+                    }
+                }
+            }
+        }
+        Some(Self {
+            tokens,
+            parent,
+            depth,
+            anc_lo,
+            anc_hi,
+            fork_save_lo,
+            fork_save_hi,
+            fork_load_lo,
+            fork_load_hi,
+            alt_nodes,
+            main_leaf: b - 1,
+        })
+    }
+
+    /// Issue `#804` — Clean-room **PCTree (`arXiv:2608.02123`)** parent-conditioned draft tree
+    /// builder within single-tile `B <= 16` (`SPEC_VERIFY_MAX_B`), host-only (`0` SM cost,
+    /// `0` verification kernel changes, `0-ULP` exact parity).
+    ///
+    /// Allocates per-node branching width vs depth from parent-conditioned survival probabilities
+    /// `Q(u) = Q(parent(u)) * P_cond(u | parent(u))`:
+    /// - High-confidence parents stay deep & narrow along the main chain (or fall back to zero-cost
+    ///   linear verify when no sibling clears the pruning threshold).
+    /// - Low-confidence parents allocate shallow, wide sibling branches (`alt_step0` with its TRUE
+    ///   parent-conditioned child `alt0_child = P(tok_1 | alt_step0)` from DFlash2's bigram head,
+    ///   optional autoregressive MTP branch, and online context suffix bigrams when history >= 8).
+    /// - Highest-probability main chain is always emitted LAST in rollback-free DFS order
+    ///   (`main_leaf == B - 1`), preserving Weaver's `O(1)` rollback-free GDN swap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_pctree(
+        cur_tok: u32,
+        raw_marginals: &[(u32, f32)],
+        alt_step0: Option<(u32, f32)>,
+        alt0_child: Option<(u32, f32)>,
+        mtp_drafts: &[u32],
+        history: &[u32],
+        max_b: usize,
+        cap: usize,
+        branch_tau: f32,
+        max_depth: usize,
+    ) -> Option<Self> {
+        let b_limit = max_b
+            .min(crate::generated_spec::SPEC_VERIFY_WINDOW)
+            .min(Q4_VERIFY_MAX_B);
+        let d_limit = max_depth
+            .clamp(2, 15)
+            .min(cap)
+            .min(b_limit.saturating_sub(1));
+        if b_limit < 3 || d_limit < 1 || (raw_marginals.is_empty() && mtp_drafts.is_empty()) {
+            return None;
+        }
+
+        #[derive(Clone, Copy)]
+        struct CandNode {
+            parent: Option<usize>,
+            tok: u32,
+            q: f32,
+            depth: usize,
+            is_main: bool,
+        }
+
+        let mut cands: Vec<CandNode> = Vec::with_capacity(32);
+        cands.push(CandNode {
+            parent: None,
+            tok: cur_tok,
+            q: 1.0,
+            depth: 0,
+            is_main: true,
+        });
+
+        let has_raw = !raw_marginals.is_empty();
+        let p_d1 = raw_marginals.first().map_or(0.0, |&(_, cf)| cf);
+        let alt0_p = alt_step0.map_or(0.0, |(_, cf)| cf);
+        // High-confidence parent with weak runner-up -> keep deep narrow linear fast path (`0` overhead).
+        if has_raw && p_d1 >= branch_tau && alt0_p < 0.26 && mtp_drafts.is_empty() {
+            return None;
+        }
+
+        // Choose primary chain (placed LAST in DFS for Weaver O(1) rollback-free GDN swap):
+        // When DFlash2 step-0 confidence is below MTP's expected accuracy (`p_d1 < 0.45`) and MTP
+        // fired, promote MTP to primary so its full-accept path gets rollback-free O(1) swap,
+        // while keeping DFlash2's top-1 + alt0 -> alt0_child as parent-conditioned siblings!
+        let mtp_as_primary = !mtp_drafts.is_empty() && (!has_raw || p_d1 < 0.45);
+        let mut main_cands: Vec<usize> = Vec::with_capacity(d_limit);
+        if mtp_as_primary {
+            let mut q_run = 1.0f32;
+            let mut par = 0usize;
+            for (j, &tok) in mtp_drafts.iter().take(d_limit).enumerate() {
+                q_run *= if j == 0 { 0.62 } else { 0.50 };
+                let idx = cands.len();
+                cands.push(CandNode {
+                    parent: Some(par),
+                    tok,
+                    q: q_run,
+                    depth: j + 1,
+                    is_main: true,
+                });
+                main_cands.push(idx);
+                par = idx;
+            }
+        } else {
+            let mut q_run = 1.0f32;
+            let mut par = 0usize;
+            for (j, &(tok, cf)) in raw_marginals.iter().take(d_limit).enumerate() {
+                q_run *= cf.clamp(0.02, 0.999);
+                let idx = cands.len();
+                cands.push(CandNode {
+                    parent: Some(par),
+                    tok,
+                    q: q_run,
+                    depth: j + 1,
+                    is_main: true,
+                });
+                main_cands.push(idx);
+                par = idx;
+            }
+        }
+        if main_cands.is_empty() {
+            return None;
+        }
+        let main0_tok = cands[main_cands[0]].tok;
+        let mut root_seen: Vec<u32> = vec![main0_tok];
+
+        // 2. Secondary DFlash2 or MTP branch under root `0`:
+        if mtp_as_primary && has_raw {
+            // Graft DFlash2's top-1 chain as secondary branch under root `0`!
+            let (d0, cf0) = raw_marginals[0];
+            if !root_seen.contains(&d0) && cf0 >= 0.14 {
+                root_seen.push(d0);
+                let idx0 = cands.len();
+                cands.push(CandNode {
+                    parent: Some(0),
+                    tok: d0,
+                    q: cf0,
+                    depth: 1,
+                    is_main: false,
+                });
+                if d_limit >= 2 {
+                    if let Some(&(d1, cf1)) = raw_marginals.get(1) {
+                        if cf0 * cf1 >= 0.14 {
+                            cands.push(CandNode {
+                                parent: Some(idx0),
+                                tok: d1,
+                                q: cf0 * cf1,
+                                depth: 2,
+                                is_main: false,
+                            });
+                        }
+                    }
+                }
+            }
+        } else if !mtp_as_primary && !mtp_drafts.is_empty() {
+            let m0 = mtp_drafts[0];
+            if !root_seen.contains(&m0) {
+                root_seen.push(m0);
+                let q_m0 = (1.0 - p_d1).clamp(0.20, 0.85) * 0.68;
+                let idx0 = cands.len();
+                cands.push(CandNode {
+                    parent: Some(0),
+                    tok: m0,
+                    q: q_m0,
+                    depth: 1,
+                    is_main: false,
+                });
+                if mtp_drafts.len() >= 2 && d_limit >= 2 {
+                    cands.push(CandNode {
+                        parent: Some(idx0),
+                        tok: mtp_drafts[1],
+                        q: q_m0 * 0.48,
+                        depth: 2,
+                        is_main: false,
+                    });
+                }
+            }
+        }
+
+        // 3. TRUE parent-conditioned `alt_step0 -> alt0_child` subtree under root `0`:
+        //    `q4_df2_select` computes `alt0_child` via `pred[alt0] * sg * succ[cid1]`, i.e.,
+        //    `P(tok_1 | alt_step0)` — attaching it under `alt_step0` (its true parent!) enables
+        //    depth-2+ multi-token rescues whenever `alt_step0` beats `primary[0]`.
+        if let Some((a0, cf0)) = alt_step0 {
+            if cf0 >= 0.16 && !root_seen.contains(&a0) {
+                root_seen.push(a0);
+                let idx_a0 = cands.len();
+                cands.push(CandNode {
+                    parent: Some(0),
+                    tok: a0,
+                    q: cf0,
+                    depth: 1,
+                    is_main: false,
+                });
+                let mut a0_child_seen: Option<u32> = None;
+                if d_limit >= 2 {
+                    if let Some((c1, cf1)) = alt0_child {
+                        if cf0 * cf1 >= 0.14 {
+                            let idx_c1 = cands.len();
+                            cands.push(CandNode {
+                                parent: Some(idx_a0),
+                                tok: c1,
+                                q: cf0 * cf1,
+                                depth: 2,
+                                is_main: false,
+                            });
+                            a0_child_seen = Some(c1);
+                            if history.len() >= 8 && d_limit >= 3 {
+                                if let Some(suf2) = Self::suffix_bigram_next(history, a0, c1) {
+                                    cands.push(CandNode {
+                                        parent: Some(idx_c1),
+                                        tok: suf2,
+                                        q: cf0 * cf1 * 0.55,
+                                        depth: 3,
+                                        is_main: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // Context bigram continuation under `alt_step0` (fallback skipped when history < 8).
+                    if history.len() >= 8 {
+                        if let Some(suf1) = Self::suffix_bigram_next(history, cur_tok, a0) {
+                            if a0_child_seen != Some(suf1) {
+                                cands.push(CandNode {
+                                    parent: Some(idx_a0),
+                                    tok: suf1,
+                                    q: cf0 * 0.45,
+                                    depth: 2,
+                                    is_main: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Online context-suffix siblings (ONLY when sufficient history >= 8 exists; `#804` #4).
+        if history.len() >= 8 {
+            let prev_tok = history[history.len() - 2];
+            if let Some(suf_r) = Self::suffix_bigram_next(history, prev_tok, cur_tok) {
+                if !root_seen.contains(&suf_r) {
+                    root_seen.push(suf_r);
+                    cands.push(CandNode {
+                        parent: Some(0),
+                        tok: suf_r,
+                        q: (1.0 - p_d1).clamp(0.10, 0.50) * 0.42,
+                        depth: 1,
+                        is_main: false,
+                    });
+                }
+            }
+            if d_limit >= 2 && has_raw && !mtp_as_primary {
+                let p_d2 = raw_marginals.get(1).map_or(0.0, |&(_, cf)| cf);
+                let main1_tok = raw_marginals.get(1).map(|&(t, _)| t);
+                if p_d2 < branch_tau {
+                    if let Some(suf_p0) = Self::suffix_bigram_next(history, cur_tok, main0_tok) {
+                        if main1_tok != Some(suf_p0) {
+                            cands.push(CandNode {
+                                parent: Some(main_cands[0]),
+                                tok: suf_p0,
+                                q: p_d1 * (1.0 - p_d2).clamp(0.15, 0.65) * 0.48,
+                                depth: 2,
+                                is_main: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Greedy max-`Q(u)` budget allocation within `B <= b_limit` and `<= 4` fork slots.
+        //    Prunes dead low-probability tails (`Q < min_q = 0.18`) to cut wasted verify rows!
+        let n_cands = cands.len();
+        let mut selected = vec![false; n_cands];
+        let mut child_cnt = vec![0usize; n_cands];
+        selected[0] = true;
+        selected[main_cands[0]] = true;
+        child_cnt[0] = 1;
+        let mut sel_count = 2usize;
+        let mut fork_nodes = 0usize;
+        let min_q: f32 = std::env::var("LEANSONIC_PCTREE_MIN_Q")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.22);
+
+        while sel_count < b_limit {
+            let mut best_u: Option<usize> = None;
+            let mut best_q = min_q;
+            for (u, cn) in cands.iter().enumerate().skip(1) {
+                if selected[u] || cn.depth > d_limit {
+                    continue;
+                }
+                let Some(p) = cn.parent else { continue };
+                if !selected[p] {
+                    continue;
+                }
+                let adds_fork = child_cnt[p] == 1;
+                if adds_fork && fork_nodes >= WEAVER_MAX_FORK_SLOTS {
+                    continue;
+                }
+                if cn.q > best_q || (best_u.is_none() && cn.q >= best_q) {
+                    best_q = cn.q;
+                    best_u = Some(u);
+                }
+            }
+            let Some(u) = best_u else { break };
+            selected[u] = true;
+            sel_count += 1;
+            let p = cands[u].parent.unwrap();
+            if child_cnt[p] == 1 {
+                fork_nodes += 1;
+            }
+            child_cnt[p] += 1;
+        }
+
+        let alt_selected = (1..n_cands)
+            .filter(|&u| selected[u] && !cands[u].is_main)
+            .count();
+        if alt_selected == 0 {
+            return None;
+        }
+
+        // 6. Emit selected subtree in rollback-free DFS order (non-main children BEFORE main child)
+        //    so the primary chain's terminal leaf is ALWAYS row `B - 1` (`main_leaf == B - 1`)!
+        let mut tokens = Vec::with_capacity(sel_count);
+        let mut parent = [-1i32; Q4_VERIFY_MAX_B];
+        let mut depth = [0usize; Q4_VERIFY_MAX_B];
+        let mut alt_nodes = 0usize;
+
+        fn dfs_emit(
+            u: usize,
+            par_row: i32,
+            cands: &[CandNode],
+            selected: &[bool],
+            tokens: &mut Vec<u32>,
+            parent: &mut [i32; Q4_VERIFY_MAX_B],
+            depth: &mut [usize; Q4_VERIFY_MAX_B],
+            alt_nodes: &mut usize,
+        ) {
+            let row = tokens.len();
+            tokens.push(cands[u].tok);
+            parent[row] = par_row;
+            depth[row] = if par_row < 0 {
+                0
+            } else {
+                depth[par_row as usize] + 1
+            };
+            if u > 0 && !cands[u].is_main {
+                *alt_nodes += 1;
+            }
+            // Emit non-main children first so main chain always finishes LAST (`B - 1`).
+            for (v, cn) in cands.iter().enumerate() {
+                if selected[v] && cn.parent == Some(u) && !cn.is_main {
+                    dfs_emit(
+                        v, row as i32, cands, selected, tokens, parent, depth, alt_nodes,
+                    );
+                }
+            }
+            for (v, cn) in cands.iter().enumerate() {
+                if selected[v] && cn.parent == Some(u) && cn.is_main {
+                    dfs_emit(
+                        v, row as i32, cands, selected, tokens, parent, depth, alt_nodes,
+                    );
+                }
+            }
+        }
+
+        dfs_emit(
+            0,
+            -1,
+            &cands,
+            &selected,
+            &mut tokens,
+            &mut parent,
+            &mut depth,
+            &mut alt_nodes,
+        );
+        Self::pack_plan(tokens, parent, depth, alt_nodes)
     }
 }
 
@@ -969,5 +1512,71 @@ mod tests {
         let idx_99 = plan.tokens.iter().position(|&x| x == 99).unwrap();
         let idx_77 = plan.tokens.iter().position(|&x| x == 77).unwrap();
         assert_eq!(plan.parent[idx_77], idx_99 as i32);
+    }
+
+    #[test]
+    fn pctree_attaches_alt0_child_to_true_parent_and_respects_b_le_16_804() {
+        let history = [1u32, 2, 3, 4, 5, 6, 7, 10, 99, 88, 77];
+        // Low-confidence parent (p_d1 = 0.42 < 0.65) -> shallow & wide tree with alt0 -> alt0_child.
+        let raw_marginals = [(20u32, 0.42f32), (30, 0.70), (40, 0.60), (50, 0.25)];
+        let plan = WeaverTreePlan::build_pctree(
+            10,
+            &raw_marginals,
+            Some((99, 0.34)),
+            Some((88, 0.65)),
+            &[],
+            &history,
+            6,
+            7,
+            0.65,
+            7,
+        )
+        .expect("PCTree must build parent-conditioned multi-branch tree");
+
+        let b = plan.tokens.len();
+        assert!((3..=6).contains(&b) && b <= crate::generated_spec::SPEC_VERIFY_WINDOW);
+        assert_eq!(plan.main_leaf, b - 1);
+        assert_eq!(plan.tokens[0], 10);
+        // `alt0_child = 88` MUST be attached under its TRUE parent `alt_step0 = 99`, NOT `20`!
+        let idx_99 = plan
+            .tokens
+            .iter()
+            .position(|&x| x == 99)
+            .expect("alt_step0 present");
+        let idx_88 = plan
+            .tokens
+            .iter()
+            .position(|&x| x == 88)
+            .expect("alt0_child present");
+        assert_eq!(plan.parent[idx_99], 0);
+        assert_eq!(plan.parent[idx_88], idx_99 as i32);
+        for t in 1..b {
+            assert!(plan.parent[t] >= 0 && (plan.parent[t] as usize) < t);
+            assert_eq!(plan.depth[t], plan.depth[plan.parent[t] as usize] + 1);
+        }
+
+        // High-confidence parent (p_d1 = 0.92 >= 0.65, weak runner-up 0.04) -> linear fallback (`None`).
+        let high_conf = [(20u32, 0.92f32), (30, 0.88), (40, 0.85)];
+        assert!(
+            WeaverTreePlan::build_pctree(
+                10,
+                &high_conf,
+                Some((99, 0.04)),
+                Some((88, 0.50)),
+                &[],
+                &history,
+                6,
+                7,
+                0.65,
+                7,
+            )
+            .is_none(),
+            "High-confidence parent must fall back to zero-overhead linear chain"
+        );
+
+        // Cold-start / empty marginals & empty MTP -> safe fallback (`None`).
+        assert!(
+            WeaverTreePlan::build_pctree(10, &[], None, None, &[], &[], 6, 7, 0.65, 7).is_none()
+        );
     }
 }

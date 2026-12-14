@@ -1250,6 +1250,28 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "bad --tree-tau")?,
                 );
             }
+            "--pctree" => {
+                env::set_var("LEANSONIC_PCTREE", "1");
+                tree_spec_opt = Some(true);
+            }
+            "--pctree-branch-tau-pct" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("missing value after --pctree-branch-tau-pct")?;
+                let _: u32 = v
+                    .parse()
+                    .map_err(|_| "bad --pctree-branch-tau-pct (10..95)")?;
+                env::set_var("LEANSONIC_PCTREE_BRANCH_TAU_PCT", v);
+            }
+            "--pctree-max-depth" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("missing value after --pctree-max-depth")?;
+                let _: u32 = v.parse().map_err(|_| "bad --pctree-max-depth (2..15)")?;
+                env::set_var("LEANSONIC_PCTREE_MAX_DEPTH", v);
+            }
             "--kv" => {
                 i += 1;
                 let kv_mode = args.get(i).ok_or("missing value after --kv")?;

@@ -1234,6 +1234,7 @@ pub struct Qwen4GpuEngine {
     pub(super) has_multilingual_tok: core::cell::Cell<bool>,
     pub tree_spec_enabled: bool,
     pub weaver_tree_enabled: bool,
+    pub pctree: weaver_tree::PcTreeConfig,
     pub taps_budget_max: Option<usize>,
     pub tree_spec_tau: Option<f32>,
     pub spec_windows: usize,

@@ -59,6 +59,9 @@ Every parameter node in `config.json` uses the canonical 4-field Self-Documented
 | `speculative.certified_head_topk` | Enable lossless 0-ULP Top-K (1 <= K <= 64) Cauchy-Schwarz certified proxy LM head for sampling | `true \| false` | `false` | `--cert-head-topk` | `LEANSONIC_CERT_HEAD_TOPK` |
 | `speculative.sampling_top_k` | Sampling Top-K cutoff for lossless 0-ULP certified LM head and top-k/top-p shortlist | `1 to 64` | `64` | `--top-k` | `LEANSONIC_TOP_K` |
 | `speculative.replay_ssm` | Enable RecoverSSM/ReplaySSM read-only GDN speculative verify (0 B state snapshot, 0-ULP) | `true \| false` | `false` | `--replay-ssm` | `LEANSONIC_REPLAY_SSM` |
+| `speculative.pctree` | Enable opt-in PCTree parent-conditioned draft tree allocation within B <= 16 (0-ULP) | `true \| false` | `false` | `--pctree` | `LEANSONIC_PCTREE` |
+| `speculative.pctree_branch_tau_pct` | PCTree parent confidence threshold in percent below which sibling width is allocated | `10 to 95` | `55` | `--pctree-branch-tau-pct` | `LEANSONIC_PCTREE_BRANCH_TAU_PCT` |
+| `speculative.pctree_max_depth` | PCTree maximum speculative draft tree depth within single-tile B <= 16 budget | `2 to 15` | `7` | `--pctree-max-depth` | `LEANSONIC_PCTREE_MAX_DEPTH` |
 | `serving.host` | Bind address for OpenAI-compatible HTTP/SSE server | `non-empty IP or hostname` | `"127.0.0.1"` | `--host` | — |
 | `serving.port` | TCP listen port for OpenAI-compatible HTTP/SSE server | `1 to 65535` | `8080` | `--port` | — |
 | `serving.max_slots` | Maximum concurrent serving / multi-sequence slots C | `1 to 64` | `1` | `--slots` | `LEANSONIC_SEQS` |
