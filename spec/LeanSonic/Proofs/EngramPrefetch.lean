@@ -358,4 +358,43 @@ theorem engram_iouring_slot_reuse_and_drain_barrier_834
       have hNe : okReads ≠ totalMisses := Nat.ne_of_lt hLt
       simp [hNe]
 
+/-- **Submit-Failure Drain Termination & Unsubmitted Exclusion Theorem (`#849` Gate 1)**:
+    Separating `queued` (written to SQ ring), `accepted` (actually accepted by `io_uring_enter`),
+    and `reaped` (CQE completions drained) guarantees:
+    1. Only `pendingDrain = accepted - reaped` completions are waited for; unsubmitted SQEs
+       `unsubmitted = queued - accepted` are strictly excluded from the CQE wait count.
+    2. When the initial submission fails completely (`accepted = 0`), `pendingDrain = 0` so the
+       window terminates immediately without waiting for any CQE.
+    3. When a partial submission accepts `0 < accepted < queued` SQEs and then fails, draining
+       all `accepted` completions reaches `pendingDrain = 0` with `reaped = accepted < queued`,
+       retiring the ring (`ringPoisoned = true`) and forbidding cache/history commit
+       (`commitAllowed = false`). -/
+theorem engram_iouring_submit_failure_drain_termination_849
+    (queued accepted reaped totalMisses : Nat)
+    (hAccLeQueued : accepted ≤ queued)
+    (hReapLeAcc : reaped ≤ accepted)
+    (_hQueuedLeTotal : queued ≤ totalMisses) :
+    let unsubmitted := queued - accepted
+    let pendingDrain := accepted - reaped
+    let ringPoisoned := (accepted < queued)
+    let commitAllowed := (!ringPoisoned) && (reaped == totalMisses) && (accepted == totalMisses)
+    pendingDrain + reaped = accepted ∧
+    pendingDrain + unsubmitted = queued - reaped ∧
+    (accepted = 0 → pendingDrain = 0 ∧ (0 < queued → ringPoisoned = true ∧ commitAllowed = false)) ∧
+    (accepted < queued →
+      ringPoisoned = true ∧
+      commitAllowed = false ∧
+      (reaped = accepted → pendingDrain = 0 ∧ 0 < unsubmitted)) := by
+  dsimp only
+  refine ⟨by omega, by omega, ?_, ?_⟩
+  · intro hZero
+    refine ⟨by omega, ?_⟩
+    intro hPos
+    have hLt : accepted < queued := by omega
+    simp [hLt]
+  · intro hLt
+    refine ⟨by simp [hLt], by simp [hLt], ?_⟩
+    intro hReapEq
+    exact ⟨by omega, by omega⟩
+
 end LeanSonic.Proofs
