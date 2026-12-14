@@ -48,6 +48,7 @@ inductive FeatureId where
   | certifiedHeadGreedy
   | curveKSpecControl
   | mtpDflash2TreeVerify
+  | pcTreeDraftPolicy
   -- Class 2: `ZeroUlpWhenDisabled` (0-ULP when disabled; semantic change when enabled)
   | loopedAdapter
   | memTSidecar
@@ -79,6 +80,7 @@ def effectClassOf : FeatureId → FeatureEffectClass
   | .certifiedHeadGreedy      => .zeroUlpInvariant
   | .curveKSpecControl        => .zeroUlpInvariant
   | .mtpDflash2TreeVerify     => .zeroUlpInvariant
+  | .pcTreeDraftPolicy        => .zeroUlpInvariant
   | .loopedAdapter            => .zeroUlpWhenDisabled
   | .memTSidecar              => .zeroUlpWhenDisabled
   | .basinKvSparse            => .zeroUlpWhenDisabled
@@ -147,6 +149,9 @@ def featureCatalog : List FeatureContract :=
   , { id := .mtpDflash2TreeVerify, name := "MtpDflash2TreeVerify", effectClass := .zeroUlpInvariant
     , configKeys := []
     , description := "Confidence-adaptive zero-training MTP + DFlash2 B<=16 2-branch tree verification (0-ULP)" }
+  , { id := .pcTreeDraftPolicy, name := "PcTreeDraftPolicy", effectClass := .zeroUlpInvariant
+    , configKeys := ["speculative.pctree", "speculative.pctree_branch_tau_pct", "speculative.pctree_max_depth"]
+    , description := "Opt-in PCTree parent-conditioned draft tree shape policy within B<=16 (0-ULP)" }
 
   -- Class 2: ZeroUlpWhenDisabled
   , { id := .loopedAdapter, name := "LoopedAdapter", effectClass := .zeroUlpWhenDisabled
@@ -321,5 +326,31 @@ theorem disabled_semantic_feature_is_identity {I O : Type}
     (hOff : cfg sem = false) :
     S.eval (disableFeature sem cfg) x = S.eval cfg x :=
   S.disabledSemanticBypass sem cfg x hSem hOff
+
+/-- **Theorem 10 (`pctree_policy_non_interference_and_b_le_16_804`, `#804` Gate 1)**:
+    Enabling `.pcTreeDraftPolicy` (alone or composed with `.mtpDflash2TreeVerify` and
+    `.certifiedHeadGreedy`) does not interfere with the target greedy verification acceptance rule
+    (`0-ULP` bit-exact invariance), and every admitted PCTree verification batch `(nodes, maxDepth)`
+    under budget `maxB ≤ 16` obeys the single `mma.m16n8k32` Tensor Core tile invariant `1 ≤ nodes ≤ 16`
+    and `maxDepth ≤ 15`. -/
+theorem pctree_policy_non_interference_and_b_le_16_804 {I O : Type}
+    (S : ZeroUlpEvalSemantics I O)
+    (cfg : FeatureConfig) (x : I)
+    (maxB nodes maxDepth : Nat)
+    (hMaxB : maxB ≤ 16)
+    (hNodesLo : 1 ≤ nodes)
+    (hNodesHi : nodes ≤ maxB)
+    (hDepthLo : 2 ≤ maxDepth)
+    (hDepthHi : maxDepth ≤ 15) :
+    S.eval (enableFeature .pcTreeDraftPolicy cfg) x = S.eval cfg x ∧
+    S.eval (enableAll [.pcTreeDraftPolicy, .mtpDflash2TreeVerify, .certifiedHeadGreedy] cfg) x =
+      S.eval cfg x ∧
+    (1 ≤ nodes ∧ nodes ≤ 16) ∧
+    (2 ≤ maxDepth ∧ maxDepth ≤ 15) := by
+  refine ⟨?_, ?_, ⟨hNodesLo, by omega⟩, ⟨hDepthLo, hDepthHi⟩⟩
+  · exact zero_ulp_feature_preserves_output S .pcTreeDraftPolicy cfg x rfl
+  · exact compose_zero_ulp_features_invariant S
+      [.pcTreeDraftPolicy, .mtpDflash2TreeVerify, .certifiedHeadGreedy] cfg x
+      (by intro f hf; simp at hf; rcases hf with rfl | rfl | rfl <;> rfl)
 
 end LeanSonic.Proofs.FeatureZeroUlpContract

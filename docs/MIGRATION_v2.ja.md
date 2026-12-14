@@ -57,6 +57,9 @@ leansonic dump-config --config leansonic.json
 | `LEANSONIC_CERT_HEAD_TOPK` | `--cert-head-topk` | `speculative.certified_head_topk` | Enable lossless 0-ULP Top-K (1 <= K <= 64) Cauchy-Schwarz certified proxy LM head for sampling |
 | `LEANSONIC_TOP_K` | `--top-k` | `speculative.sampling_top_k` | Sampling Top-K cutoff for lossless 0-ULP certified LM head and top-k/top-p shortlist |
 | `LEANSONIC_REPLAY_SSM` | `--replay-ssm` | `speculative.replay_ssm` | Enable RecoverSSM/ReplaySSM read-only GDN speculative verify (0 B state snapshot, 0-ULP) |
+| `LEANSONIC_PCTREE` | `--pctree` | `speculative.pctree` | オプトイン PCTree 親条件付きドラフト木生成（`B <= 16`、`0-ULP`） |
+| `LEANSONIC_PCTREE_BRANCH_TAU_PCT` | `--pctree-branch-tau-pct` | `speculative.pctree_branch_tau_pct` | PCTree 親確信度分岐閾値（パーセント `10..95`、既定 `55`） |
+| `LEANSONIC_PCTREE_MAX_DEPTH` | `--pctree-max-depth` | `speculative.pctree_max_depth` | PCTree 最大ドラフト深さ（`2..15`、既定 `7`） |
 | — | `--host` | `serving.host` | Bind address for OpenAI-compatible HTTP/SSE server |
 | — | `--port` | `serving.port` | TCP listen port for OpenAI-compatible HTTP/SSE server |
 | `LEANSONIC_SEQS` | `--slots` | `serving.max_slots` | Maximum concurrent serving / multi-sequence slots C |

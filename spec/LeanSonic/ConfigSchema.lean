@@ -210,6 +210,21 @@ def configCatalog : List ParamSpec :=
     , rangeDesc := "true | false"
     , domain := .boolVal, defaultVal := .vBool false
     , cliFlag := "--replay-ssm", legacyEnvVar := "LEANSONIC_REPLAY_SSM" }
+  , { group := "speculative", name := "pctree"
+    , description := "Enable opt-in PCTree parent-conditioned draft tree allocation within B <= 16 (0-ULP)"
+    , rangeDesc := "true | false"
+    , domain := .boolVal, defaultVal := .vBool false
+    , cliFlag := "--pctree", legacyEnvVar := "LEANSONIC_PCTREE" }
+  , { group := "speculative", name := "pctree_branch_tau_pct"
+    , description := "PCTree parent confidence threshold in percent below which sibling width is allocated"
+    , rangeDesc := "10 to 95"
+    , domain := .natRange 10 95, defaultVal := .vNat 55
+    , cliFlag := "--pctree-branch-tau-pct", legacyEnvVar := "LEANSONIC_PCTREE_BRANCH_TAU_PCT" }
+  , { group := "speculative", name := "pctree_max_depth"
+    , description := "PCTree maximum speculative draft tree depth within single-tile B <= 16 budget"
+    , rangeDesc := "2 to 15"
+    , domain := .natRange 2 15, defaultVal := .vNat 7
+    , cliFlag := "--pctree-max-depth", legacyEnvVar := "LEANSONIC_PCTREE_MAX_DEPTH" }
 
   -- Group 4: `serving`
   , { group := "serving", name := "host"
@@ -273,6 +288,7 @@ theorem config_unique_legacy_envs :
     ((configCatalog.map (fun p => p.legacyEnvVar)).filter (fun s => s != "")).Nodup := by
   decide
 
+set_option maxHeartbeats 800000 in
 /-- **Theorem 5 (`non_empty_docs`)**: Every parameter has non-empty `Description` and `Range`. -/
 theorem config_non_empty_docs :
     (configCatalog.all (fun p => p.description.length > 0 && p.rangeDesc.length > 0)) = true := by

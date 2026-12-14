@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "issue": 804,
+  "date": "2026-12-13",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "model": "Qwen4-35B-A3B-NVFP4",
+  "drafter": "Qwen4-35B-A3B-DFlash2 + Native-MTP",
+  "kv_mode": "nvfp4",
+  "verdict": "KEEP_DEFAULT_FIXED_TREE_RETAIN_OPT_IN_PCTREE_FLAG",
+  "default_enabled": false,
+  "opt_in_cli_flag": "--pctree",
+  "opt_in_default_tau_pct": 55,
+  "opt_in_default_max_depth": 7,
+  "opt_in_default_min_q": 0.22,
+  "lean_theorems_total": 3129,
+  "lean_theorem_added": "pctree_policy_non_interference_and_b_le_16_804",
+  "triple_0ulp_parity_pass": true,
+  "memcheck_padding_65536_errors": 0,
+  "ceilings_first": {
+    "prose_baseline_waste_pct": 53.1,
+    "conv_baseline_waste_pct": 44.3,
+    "struct_baseline_waste_pct": 13.3,
+    "estimated_recoverable_ceiling_pct": [6.6, 13.0]
+  },
+  "abba_n6_tau55_minq22": {
+    "rounds": 6,
+    "gen_tokens": 256,
+    "prose": {
+      "mean_delta_pct": 1.31,
+      "total_wins": 18,
+      "total_rounds": 18,
+      "seeds": [
+        {"seed": 0, "fixed_tps": 372.1, "pctree_tps": 374.9, "delta_pct": 0.76, "wins": 6, "fixed_acc": 1.992, "pctree_acc": 2.040, "fixed_waste_pct": 53.1, "pctree_waste_pct": 54.8, "build_ms_per_win": 0.0004},
+        {"seed": 1, "fixed_tps": 354.9, "pctree_tps": 356.3, "delta_pct": 0.41, "wins": 6, "fixed_acc": 1.917, "pctree_acc": 1.947, "fixed_waste_pct": 55.6, "pctree_waste_pct": 56.7, "build_ms_per_win": 0.0004},
+        {"seed": 2, "fixed_tps": 356.6, "pctree_tps": 366.5, "delta_pct": 2.77, "wins": 6, "fixed_acc": 1.917, "pctree_acc": 1.992, "fixed_waste_pct": 54.1, "pctree_waste_pct": 53.1, "build_ms_per_win": 0.0004}
+      ]
+    },
+    "conv": {
+      "mean_delta_pct": -0.03,
+      "total_wins": 6,
+      "total_rounds": 18,
+      "seeds": [
+        {"seed": 0, "fixed_tps": 415.8, "pctree_tps": 422.1, "delta_pct": 1.53, "wins": 6, "fixed_acc": 2.257, "pctree_acc": 2.297, "fixed_waste_pct": 44.3, "pctree_waste_pct": 44.4, "build_ms_per_win": 0.0003},
+        {"seed": 1, "fixed_tps": 405.1, "pctree_tps": 399.9, "delta_pct": -1.30, "wins": 0, "fixed_acc": 2.217, "pctree_acc": 2.237, "fixed_waste_pct": 47.0, "pctree_waste_pct": 51.5, "build_ms_per_win": 0.0004},
+        {"seed": 2, "fixed_tps": 416.6, "pctree_tps": 415.3, "delta_pct": -0.33, "wins": 0, "fixed_acc": 2.318, "pctree_acc": 2.361, "fixed_waste_pct": 43.0, "pctree_waste_pct": 47.3, "build_ms_per_win": 0.0004}
+      ]
+    },
+    "struct": {
+      "mean_delta_pct": -0.07,
+      "total_wins": 6,
+      "total_rounds": 18,
+      "seeds": [
+        {"seed": 0, "fixed_tps": 949.8, "pctree_tps": 947.5, "delta_pct": -0.24, "wins": 0, "fixed_acc": 7.286, "pctree_acc": 7.286, "fixed_waste_pct": 13.3, "pctree_waste_pct": 13.7, "build_ms_per_win": 0.0},
+        {"seed": 1, "fixed_tps": 966.6, "pctree_tps": 966.6, "delta_pct": 0.00, "wins": 2, "fixed_acc": 7.500, "pctree_acc": 7.500, "fixed_waste_pct": 11.6, "pctree_waste_pct": 11.6, "build_ms_per_win": 0.0},
+        {"seed": 2, "fixed_tps": 966.8, "pctree_tps": 967.0, "delta_pct": 0.02, "wins": 4, "fixed_acc": 7.500, "pctree_acc": 7.500, "fixed_waste_pct": 12.3, "pctree_waste_pct": 12.3, "build_ms_per_win": 0.0}
+      ]
+    }
+  }
+}

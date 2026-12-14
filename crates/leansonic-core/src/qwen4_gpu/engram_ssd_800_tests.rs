@@ -1496,3 +1496,199 @@ fn bench_gdn_fp32_cross_c_and_bf16_drift_840() {
         );
     }
 }
+
+/// Issue `#804` — Multi-seed `N >= 6` Interleaved ABBA (`FixedTree` vs `PCTree`) + triple `0-ULP`
+/// parity (`PCTree == FixedTree == No-Spec Solo`) across `prose`, `conv`, and `struct` workloads.
+#[test]
+#[ignore = "requires physical Blackwell GPU + Q4_TEST_WEIGHTS_DIR + Q4_TEST_DFLASH2_DIR"]
+fn bench_pctree_abba_804() {
+    use std::path::Path;
+    use std::time::Instant;
+
+    let weights_dir =
+        std::env::var("Q4_TEST_WEIGHTS_DIR").expect("set Q4_TEST_WEIGHTS_DIR to Qwen4 NVFP4 dir");
+    let df2_dir =
+        std::env::var("Q4_TEST_DFLASH2_DIR").expect("set Q4_TEST_DFLASH2_DIR to DFlash2 dir");
+    let prompt_dir = std::env::var("Q4_804_PROMPTS_DIR")
+        .unwrap_or_else(|_| "/models/rival-basalt-qwen4-518/results".to_string());
+    let rounds: usize = std::env::var("Q4_804_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let gen_toks: usize = std::env::var("Q4_804_GEN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let tau_pct: u32 = std::env::var("Q4_804_TAU_PCT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(65);
+    let max_depth: u32 = std::env::var("Q4_804_MAX_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7);
+
+    let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&weights_dir), 4096).expect("load Qwen4");
+    eng.load_dflash2(Some(Path::new(&df2_dir)))
+        .expect("load DFlash2");
+    let _ = eng.load_mtp();
+    eng.tree_spec_enabled = true;
+    eng.weaver_tree_enabled = true;
+    eng.pctree.branch_tau_pct = tau_pct;
+    eng.pctree.max_depth = max_depth;
+
+    let parse_ids = |path: &str| -> Vec<u32> {
+        std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("read {path}: {e}"))
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect()
+    };
+
+    for wl in ["prose", "conv", "struct"] {
+        let base_prompt = parse_ids(&format!("{prompt_dir}/{wl}.ids"));
+        // 3 distinct prompt seeds per workload (`#522` paired multi-seed acceptance protocol):
+        //   seed 0: exact canonical prompt
+        //   seed 1: canonical prompt + first 64 greedy continuation tokens (mid-generation regime)
+        //   seed 2: canonical prompt + first 128 greedy continuation tokens (late-generation regime)
+        eng.reset().unwrap();
+        let mut solo_all = Vec::with_capacity(gen_toks + 128);
+        let mut cur = eng.forward_prefill(&base_prompt, true).unwrap();
+        solo_all.push(cur);
+        for _ in 1..(gen_toks + 128) {
+            cur = eng.forward_token(cur, true).unwrap();
+            solo_all.push(cur);
+        }
+        let seed_prompts: Vec<(Vec<u32>, Vec<u32>)> = [0usize, 64, 128]
+            .iter()
+            .map(|&off| {
+                let mut p = base_prompt.clone();
+                p.extend_from_slice(&solo_all[..off]);
+                // Generate exact per-seed Solo oracle via `forward_prefill(p)` + `forward_token`
+                // so prefill chunking matches both speculative arms bit-for-bit (`0-ULP`)!
+                eng.reset().unwrap();
+                let mut oc = eng.forward_prefill(&p, true).unwrap();
+                let mut oracle = Vec::with_capacity(gen_toks);
+                oracle.push(oc);
+                for _ in 1..gen_toks {
+                    oc = eng.forward_token(oc, true).unwrap();
+                    oracle.push(oc);
+                }
+                (p, oracle)
+            })
+            .collect();
+
+        for (seed_idx, (prompt, oracle)) in seed_prompts.iter().enumerate() {
+            let run_arm = |eng: &mut Qwen4GpuEngine,
+                           pctree_on: bool|
+             -> (f64, f64, f64, f64, usize, usize, Vec<u32>) {
+                eng.pctree.enabled = pctree_on;
+                eng.pctree.reset_stats();
+                eng.mtp_tree_fires = 0;
+                eng.mtp_tree_rescues = 0;
+                eng.reset().unwrap();
+                let mut cur = eng.forward_prefill(prompt, true).unwrap();
+                let mut hist = prompt.clone();
+                let mut out = vec![cur];
+                let mut wins = 0usize;
+                let mut d_sum = 0usize;
+                let mut acc_sum = 0usize;
+                let t0 = Instant::now();
+                while out.len() < gen_toks {
+                    let rem = gen_toks - out.len();
+                    let (em, d_tot, acc, _) = eng.spec_decode_step(&hist, cur, 7.min(rem)).unwrap();
+                    wins += 1;
+                    d_sum += d_tot;
+                    acc_sum += acc;
+                    for t in em {
+                        hist.push(cur);
+                        cur = t;
+                        if out.len() < gen_toks {
+                            out.push(t);
+                        }
+                    }
+                }
+                eng.ctx.sync_compute().unwrap();
+                let dt_s = t0.elapsed().as_secs_f64();
+                let tok_s = (out.len().saturating_sub(1) as f64) / dt_s;
+                let tok_per_win = (out.len().saturating_sub(1) as f64) / (wins.max(1) as f64);
+                let waste_pct = if d_sum > 0 {
+                    ((d_sum.saturating_sub(acc_sum)) as f64) / (d_sum as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let build_ms_per_win = if wins > 0 {
+                    (eng.pctree.build_us_sum / 1000.0) / (wins as f64)
+                } else {
+                    0.0
+                };
+                (
+                    tok_s,
+                    tok_per_win,
+                    waste_pct,
+                    build_ms_per_win,
+                    eng.mtp_tree_fires,
+                    eng.mtp_tree_rescues,
+                    out,
+                )
+            };
+
+            // Warmup graphs for both arms
+            let _ = run_arm(&mut eng, false);
+            let _ = run_arm(&mut eng, true);
+
+            let mut a_tps = Vec::with_capacity(rounds);
+            let mut b_tps = Vec::with_capacity(rounds);
+            let mut abba_wins = 0usize;
+            let mut last_a = (0.0, 0.0, 0usize, 0usize);
+            let mut last_b = (0.0, 0.0, 0.0, 0usize, 0usize);
+
+            for r in 0..rounds {
+                let (ra, rb) = if r % 2 == 0 {
+                    let a = run_arm(&mut eng, false);
+                    let b = run_arm(&mut eng, true);
+                    (a, b)
+                } else {
+                    let b = run_arm(&mut eng, true);
+                    let a = run_arm(&mut eng, false);
+                    (a, b)
+                };
+                assert_eq!(
+                    ra.6, *oracle,
+                    "wl={wl} seed={seed_idx} r={r} FixedTree != Solo!"
+                );
+                assert_eq!(
+                    rb.6, *oracle,
+                    "wl={wl} seed={seed_idx} r={r} PCTree != Solo!"
+                );
+                if rb.0 > ra.0 {
+                    abba_wins += 1;
+                }
+                a_tps.push(ra.0);
+                b_tps.push(rb.0);
+                last_a = (ra.1, ra.2, ra.4, ra.5);
+                last_b = (rb.1, rb.2, rb.3, rb.4, rb.5);
+            }
+            a_tps.sort_by(|x, y| x.total_cmp(y));
+            b_tps.sort_by(|x, y| x.total_cmp(y));
+            let ma = a_tps[rounds / 2];
+            let mb = b_tps[rounds / 2];
+            let delta = (mb - ma) / ma * 100.0;
+            println!(
+                "[804-ABBA wl={wl:<6} seed={seed_idx} N={rounds} gen={gen_toks}] \
+                 tok/s: Fixed={ma:6.1} PCTree={mb:6.1} ({delta:+6.2}%, wins={abba_wins}/{rounds}) | \
+                 acc_len: {:.3}->{:.3} | waste: {:.1}%->{:.1}% | fires/resc: {}/{} -> {}/{} | \
+                 build={:.4} ms/win | 0-ULP=PASS",
+                last_a.0,
+                last_b.0,
+                last_a.1,
+                last_b.1,
+                last_a.2,
+                last_a.3,
+                last_b.3,
+                last_b.4,
+                last_b.2,
+            );
+        }
+    }
+}

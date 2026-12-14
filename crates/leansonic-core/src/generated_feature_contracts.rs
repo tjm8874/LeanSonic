@@ -112,6 +112,12 @@ pub const FEATURE_ZERO_ULP_CONTRACTS: &[FeatureContractMeta] = &[
         description: "Confidence-adaptive zero-training MTP + DFlash2 B<=16 2-branch tree verification (0-ULP)",
     },
     FeatureContractMeta {
+        name: "PcTreeDraftPolicy",
+        effect_class: FeatureEffectClass::ZeroUlpInvariant,
+        config_keys: &["speculative.pctree", "speculative.pctree_branch_tau_pct", "speculative.pctree_max_depth"],
+        description: "Opt-in PCTree parent-conditioned draft tree shape policy within B<=16 (0-ULP)",
+    },
+    FeatureContractMeta {
         name: "LoopedAdapter",
         effect_class: FeatureEffectClass::ZeroUlpWhenDisabled,
         config_keys: &["model.loop_adapter", "model.loop_passes"],
