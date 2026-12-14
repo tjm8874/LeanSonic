@@ -2,7 +2,7 @@
 
 LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine for NVIDIA Blackwell GPUs (`sm_120a` / `sm_121a`). It pairs formal hardware proofs with an autonomous optimization pipeline to run next-generation hybrid MoE and looped LLMs — **`Qwen4-35B-A3B`**, **`Inkling-2-Mini`**, and **`Qwen3.8-Flash-Next`** — at bit-exact (`0-ULP`) parity.
 
-[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v2.26.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.26.0)** | **[Release Archive (`v0.1.0`–`v2.26.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v2.26.1`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.26.1)** | **[Release Archive (`v0.1.0`–`v2.26.1`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
@@ -173,15 +173,15 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 
 ## Latest Releases (Top 5)
 
-Full engineering archive (`v0.1.0` – `v2.26.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full engineering archive (`v0.1.0` – `v2.26.1`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
+| **`v2.26.1`** | `2026-12-14` | **Per-Slot Mask Isolation (`#897`, `0 B` unmasked VRAM, `0-ULP`) + Solo `DFlash 2` `--engram-ssd` Async PLE Anchor Prefetch (`#898`, `208.44 → 323.22 tok/s` `+55.07%`, `17.44×` gather) + CUDA VMM C ABI / RNG / Low-Temp SSOT (`#899`/`#900`/`#907`/`#908`) + DMTP `-700 MiB` (`#901`) & EMA Fix (`+6.58%`, `#902`) + Red-Team & Drift Audits (`#774`, `#875`–`#906`)**: `10` PRs, `3,752` Lean 4 theorems (`+291`, `47` modules, `50/50` mutations killed), `memcheck 0 errors` | [EN](./docs/releases/v2.26.1_report.md) / [JA](./docs/releases/v2.26.1_report.ja.md) |
 | **`v2.26.0`** | `2026-12-14` | **Zero-Copy `pc=6` (`C=32` `6,380` dec / `6,203` E2E, `25.2×` PF, `#770`) + NVFP4 TC QSA (`1.68×–2.10×`, `#870`) + Cosine KV Merge (`128K +17.8%` / `64K +27.7%`, `#871`) + `Qwen3.8` DMTP (`336.0`, `0 B` head VRAM, `#845`) + `BF16` Engram SSD (`-10.1%` KLD, `#838`) & `io_uring` (`+10.4%`, `#834`) + Single-Flight/VMM CoW (`13.3×` TTFT / `-84%` KV, `#829`/`#808`)**: `27` PRs, physical `RTX 5070 Ti` Solo `195.6` (`+7.5%` vs Basalt), `47` Lean 4 modules (`50/50` mutations killed), `memcheck 0 errors` | [EN](./docs/releases/v2.26.0_report.md) / [JA](./docs/releases/v2.26.0_report.ja.md) |
 | **`v2.25.0`** | `2026-12-13` | **`PRO 5000` Solo `298.8` (`+15.4%`) & `DFlash2` Reversal (`#765`/`#767`) + `C=32` `5,834` (`+73.2%`) + Physical 16 GB Overhaul (`#768`: Official `NVFP4` `2.80×` Prefill `12,262` & Solo `192.5` `+5.8%` vs Basalt; Zero-Spill FLIST `DFlash2` `450.0` / `C=4` `477.2`) + `0-ULP` Top-K (`#816`) & Ragged Fold (`-78%` TTFT, `#801`)**: `30` PRs (`#741`–`#816`), Certunda/BitVec/PTX barrier audit, `memcheck 0 errors` | [EN](./docs/releases/v2.25.0_report.md) / [JA](./docs/releases/v2.25.0_report.ja.md) |
 | **`v2.24.0`** | `2026-12-11` | **`30K+` Cold Prefill & Default `0-ULP` Basalt `v0.7.3` Reversal (`#731`, `#757`) + `C=32` `5,802 tok/s` (`#730`) + 16 GB `FLIST 3.0 bpw` `11,497 tok/s` `5.17×` (`#716`/`#719`)**: `PRO 5000` `16K NVFP4` `27,813` default `0-ULP` / `29,899` (`30,242` cold) `auto`, `64K` `28,148`, `C=32` `5,802`, `v0.8.0`/`v0.9.0` Gate Sync, `memcheck 0 errors` | [EN](./docs/releases/v2.24.0_report.md) / [JA](./docs/releases/v2.24.0_report.ja.md) |
 | **`v2.23.0`** | `2026-12-10` | **16 GB `Official NVFP4` `2.61×–3.74×` (`#703`) + Long-Context Recall `+39–51%` (`#704`) + PTX Lean 4 Safety Gate (`#698`) + `AuthorityKV` (`#697`) + Zero-Copy `PromptParkPool` (`#701`)**: Physical `RTX 5070 Ti 16 GB` `Official NVFP4` Solo `155.5–163.6 tok/s`, `DFlash2` `184.9` (`struct`) / `110.3–131.1` (`conv`/`prose`, `0` OOM); `PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s` (`0-ULP`), `memcheck 0 errors` | [EN](./docs/releases/v2.23.0_report.md) / [JA](./docs/releases/v2.23.0_report.ja.md) |
-| **`v2.22.0`** | `2026-12-10` | **Sparse QSA Verify (`#693`) + GDN Persistent-State Fusion (`#694`) + DFlash2 BasinKV (`#696`)**: `C=16 4K` Sparse QSA Verify `+8.39%`, `C=1 64K` `+3.09%`, `C=1 32K` drafter BasinKV `+4.2%`, `C=32` Batched `DFlash2` `5,036 tok/s` (`0-ULP`), `memcheck 0 errors` | [EN](./docs/releases/v2.22.0_report.md) / [JA](./docs/releases/v2.22.0_report.ja.md) |
 
 ---
 

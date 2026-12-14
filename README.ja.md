@@ -2,7 +2,7 @@
 
 LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代ハイブリッド MoE / Looped LLM（**`Qwen4-35B-A3B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**）をビット完全一致（`0-ULP`）のまま高速実行します。
 
-**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v2.26.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.26.0)** | **[全リリース履歴索引 (`v0.1.0`〜`v2.26.0`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v2.26.1`)](https://github.com/tjm8874/LeanSonic/releases/tag/v2.26.1)** | **[全リリース履歴索引 (`v0.1.0`〜`v2.26.1`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
@@ -173,15 +173,15 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 ## 最新リリース（直近 5 件）
 
-全リリース履歴（`v0.1.0`〜`v2.26.0`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+全リリース履歴（`v0.1.0`〜`v2.26.1`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
+| **`v2.26.1`** | `2026-12-14` | **スロット別マスク隔離（`#897`, 非マスク追加 VRAM `0 B`・`0-ULP`）＋ Solo `DFlash 2` `--engram-ssd` 非同期 PLE プリフェッチ（`#898`, `208.44 → 323.22 tok/s` `+55.07%`・取得 `17.44×`）＋ VMM C ABI / RNG / 低温比較 SSOT（`#899`/`#900`/`#907`/`#908`）＋ DMTP `-700 MiB`（`#901`）＆ EMA 改善（`+6.58%`, `#902`）＋ レッドチーム＆ドリフト監査解消（`#774`, `#875`〜`#906`）**: `10` PR、Lean 4 `3,752` 定理（`+291`, `47` モジュール、変異 `50/50` 撃墜）、`memcheck 0 errors` | [JA](./docs/releases/v2.26.1_report.ja.md) / [EN](./docs/releases/v2.26.1_report.md) |
 | **`v2.26.0`** | `2026-12-14` | **ゼロコピー `pc=6`（`C=32` `6,380` dec / `6,203` E2E・PF `25.2×`, `#770`）＋ NVFP4 TC QSA（`1.68×〜2.10×`, `#870`）＋ Cosine KV 統合（`128K +17.8%` / `64K +27.7%`, `#871`）＋ `Qwen3.8` DMTP（`336.0`・追加頭 VRAM `0 B`, `#845`）＋ 原版 `BF16` Engram SSD（`-10.1%` KLD, `#838`）＆ `io_uring`（`+10.4%`, `#834`）＋ Single-Flight/VMM CoW（TTFT `13.3×` / KV `-84%`, `#829`/`#808`）**: `27` PR、実機 `RTX 5070 Ti` Solo `195.6`（Basalt 比 `+7.5%`）、Lean 4 `47` モジュール（変異 `50/50` 撃墜）、`memcheck 0 errors` | [JA](./docs/releases/v2.26.0_report.ja.md) / [EN](./docs/releases/v2.26.0_report.md) |
 | **`v2.25.0`** | `2026-12-13` | **`PRO 5000` Solo `298.8`（`+15.4%`）＆ `DFlash2` 逆転（`#765`/`#767`）＋ `C=32` `5,834`（`+73.2%`）＋ 実機 16 GB 全面高速化（`#768`：公式 `NVFP4` `2.80×` Prefill `12,262` ＆ Solo `192.5` Basalt 比 `+5.8%`、Zero-Spill FLIST `DFlash2` `450.0` / `C=4` `477.2`）＋ `0-ULP` Top-K（`#816`）＆ 短文フォールド（TTFT `-78%`, `#801`）**: `30` PRs（`#741`〜`#816`）・Certunda/BitVec/PTX バリア監査・`memcheck 0 errors` | [JA](./docs/releases/v2.25.0_report.ja.md) / [EN](./docs/releases/v2.25.0_report.md) |
 | **`v2.24.0`** | `2026-12-11` | **`30K+` Cold Prefill ＆ 既定 `0-ULP` `Basalt v0.7.3` 逆転（`#731`, `#757`）＋ `C=32` `5,802 tok/s`（`#730`）＋ 16 GB `FLIST 3.0 bpw` `11,497 tok/s` `5.17×`（`#716`/`#719`）**: `PRO 5000` `16K NVFP4` 既定 `0-ULP` `27,813` / `auto` `29,899`（コールド `30,242`）、`64K` `28,148`、`C=32` `5,802`、`v0.8.0`/`v0.9.0` ゲート同期、`memcheck 0 errors` | [JA](./docs/releases/v2.24.0_report.ja.md) / [EN](./docs/releases/v2.24.0_report.md) |
 | **`v2.23.0`** | `2026-12-10` | **16 GB 公式 `NVFP4` `2.61×〜3.74×`（`#703`）＋長文 Recall `+39〜51%`（`#704`）＋ PTX Lean 4 安全性ゲート（`#698`）＋ `AuthorityKV`（`#697`）＋ Zero-Copy `PromptParkPool`（`#701`）**: 実機 `RTX 5070 Ti 16 GB` 公式 `NVFP4` Solo `155.5〜163.6 tok/s`・`DFlash2` `184.9`（`struct`）/`110.3〜131.1`（`conv`/`prose`・`0` OOM）、`PRO 5000` `16K/64K/128K` Recall `732.2/319.0/250.8 tok/s`（`0-ULP`）、`memcheck 0 errors` | [JA](./docs/releases/v2.23.0_report.ja.md) / [EN](./docs/releases/v2.23.0_report.md) |
-| **`v2.22.0`** | `2026-12-10` | **Sparse QSA Verify（`#693`）＋ GDN 持続状態融合（`#694`）＋ DFlash2 BasinKV（`#696`）**: `C=16 4K` Sparse QSA Verify `+8.39%`、`C=1 64K` `+3.09%`、`C=1 32K` ドラフター BasinKV `+4.2%`、`C=32` 並列 `DFlash2` `5,036 tok/s`（`0-ULP`）、`memcheck 0 errors` | [JA](./docs/releases/v2.22.0_report.ja.md) / [EN](./docs/releases/v2.22.0_report.md) |
 
 ---
 
