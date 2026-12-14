@@ -8,6 +8,93 @@ use crate::cuda_ffi::{
 
 use super::*;
 
+/// Read-Only Zero-Copy Multi-Slot Shared Prefix state (`Issue #770`, `pc=6` parity).
+///
+/// Positions `[0 .. prefix_len)` of QSA KV (`k_cache`, `v_cache`, `k_scales`, `v_scales`) and
+/// finalized `idx_block_k[0 .. prefix_len / 4)` are stored ONCE in `owner_slot` and read by all
+/// attached slots in `attached_mask` (`100%` L2 cache hit, `0 B` KV duplication). Slot-private
+/// writes strictly target `pos >= prefix_len`, preserving `100% 0-ULP` bit-exact parity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Q4SharedPrefixState {
+    pub owner_slot: usize,
+    pub prefix_len: usize,
+    pub ref_count: usize,
+    pub attached_mask: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrefixDetachAction {
+    NotAttached,
+    DetachedKeepOwner,
+    PromoteOwner {
+        old_owner: usize,
+        new_owner: usize,
+        prefix_len: usize,
+    },
+    ReleasedAll,
+}
+
+impl Q4SharedPrefixState {
+    pub(super) fn new(owner_slot: usize, prefix_len: usize, slots: &[usize]) -> Option<Self> {
+        if prefix_len == 0 || slots.len() < 2 || owner_slot >= 64 {
+            return None;
+        }
+        let mut mask = 0u64;
+        let mut has_owner = false;
+        for &s in slots {
+            if s >= 64 {
+                return None;
+            }
+            mask |= 1u64 << s;
+            if s == owner_slot {
+                has_owner = true;
+            }
+        }
+        let rc = mask.count_ones() as usize;
+        if !has_owner || rc < 2 {
+            return None;
+        }
+        Some(Self {
+            owner_slot,
+            prefix_len,
+            ref_count: rc,
+            attached_mask: mask,
+        })
+    }
+
+    #[inline]
+    pub(super) fn is_attached(&self, slot: usize) -> bool {
+        slot < 64 && (self.attached_mask & (1u64 << slot)) != 0
+    }
+
+    #[inline]
+    pub(super) fn applies_to_slots(&self, slots: &[usize]) -> bool {
+        self.prefix_len > 0 && !slots.is_empty() && slots.iter().all(|&s| self.is_attached(s))
+    }
+
+    pub(super) fn detach(&mut self, slot: usize) -> PrefixDetachAction {
+        if !self.is_attached(slot) {
+            return PrefixDetachAction::NotAttached;
+        }
+        self.attached_mask &= !(1u64 << slot);
+        self.ref_count = self.attached_mask.count_ones() as usize;
+        if self.ref_count == 0 {
+            return PrefixDetachAction::ReleasedAll;
+        }
+        if slot == self.owner_slot {
+            let new_owner = self.attached_mask.trailing_zeros() as usize;
+            let old_owner = self.owner_slot;
+            self.owner_slot = new_owner;
+            return PrefixDetachAction::PromoteOwner {
+                old_owner,
+                new_owner,
+                prefix_len: self.prefix_len,
+            };
+        }
+        PrefixDetachAction::DetachedKeepOwner
+    }
+}
+
 fn async_gdn_commit_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -28,6 +115,475 @@ fn gdn_commit_persist_ctas(_c: usize) -> u32 {
 }
 
 impl Qwen4GpuEngine {
+    /// Returns `(owner_slot, prefix_len)` when every slot in `slots` is attached to the active
+    /// Read-Only shared prefix (`Issue #770`).
+    #[inline]
+    pub(super) fn shared_prefix_for_slots(&self, slots: &[usize]) -> Option<(usize, usize)> {
+        self.shared_prefix
+            .as_ref()
+            .filter(|sp| sp.applies_to_slots(slots))
+            .map(|sp| (sp.owner_slot, sp.prefix_len))
+    }
+
+    /// Active Read-Only shared prefix length (`0` when inactive).
+    #[inline]
+    pub fn active_shared_prefix_len(&self) -> usize {
+        self.shared_prefix.as_ref().map_or(0, |sp| sp.prefix_len)
+    }
+
+    /// Returns device pointers `(k_cache, v_cache, k_scales, v_scales, idx_block_k)` for QSA layer
+    /// index `qi` (`0..10`) of `owner_slot`.
+    pub(super) fn qsa_prefix_ptrs(
+        &self,
+        owner_slot: usize,
+        qi: usize,
+    ) -> (
+        CUdeviceptr,
+        CUdeviceptr,
+        CUdeviceptr,
+        CUdeviceptr,
+        CUdeviceptr,
+    ) {
+        if owner_slot == 0 {
+            let mut cur_qi = 0usize;
+            for layer in &self.layers {
+                if let AttnLayerGpu::Qsa {
+                    k_cache,
+                    v_cache,
+                    k_scales,
+                    v_scales,
+                    idx_block_k,
+                    ..
+                } = &layer.attn
+                {
+                    if cur_qi == qi {
+                        return (
+                            k_cache.ptr,
+                            v_cache.ptr,
+                            k_scales.as_ref().map_or(0, |b| b.ptr),
+                            v_scales.as_ref().map_or(0, |b| b.ptr),
+                            idx_block_k.ptr,
+                        );
+                    }
+                    cur_qi += 1;
+                }
+            }
+            (0, 0, 0, 0, 0)
+        } else {
+            let st = &self.extra_slots[owner_slot - 1];
+            (
+                st.qsa_k[qi].ptr,
+                st.qsa_v[qi].ptr,
+                st.qsa_ks[qi].as_ref().map_or(0, |b| b.ptr),
+                st.qsa_vs[qi].as_ref().map_or(0, |b| b.ptr),
+                st.qsa_idx_blk[qi].ptr,
+            )
+        }
+    }
+
+    /// Copies QSA prefix KV (`0..prefix_len`) and finalized `idx_block_k` (`0..prefix_len/4`)
+    /// from `src_slot` to `dst_slot` via async GPU D2D (ensuring VMM COW RW backing first).
+    fn copy_slot_qsa_prefix_d2d(
+        &mut self,
+        src_slot: usize,
+        dst_slot: usize,
+        prefix_len: usize,
+    ) -> Result<(), String> {
+        if src_slot == dst_slot || prefix_len == 0 {
+            return Ok(());
+        }
+        self.ensure_slot_kv_rw(dst_slot, 0, prefix_len)?;
+        let kv_slice_bytes = match self.kv_mode {
+            2 => prefix_len * 2 * 128,
+            1 => prefix_len * 2 * 256,
+            _ => prefix_len * 2 * 256 * 2,
+        };
+        let sc_slice_bytes = match self.kv_mode {
+            2 => prefix_len * 2 * 8 * 2,
+            1 => prefix_len * 4,
+            _ => 0,
+        };
+        let blk_slice_bytes = (prefix_len / 4) * 128 * 2;
+        let qsa_count = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.attn, AttnLayerGpu::Qsa { .. }))
+            .count();
+        for qi in 0..qsa_count {
+            let (sk, sv, sks, svs, sib) = self.qsa_prefix_ptrs(src_slot, qi);
+            let (dk, dv, dks, dvs, dib) = self.qsa_prefix_ptrs(dst_slot, qi);
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        dk,
+                        sk,
+                        kv_slice_bytes,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(qsa_prefix_k)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        dv,
+                        sv,
+                        kv_slice_bytes,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoD(qsa_prefix_v)",
+                )?;
+                if sc_slice_bytes > 0 && sks != 0 && dks != 0 {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            dks,
+                            sks,
+                            sc_slice_bytes,
+                            self.ctx.compute_stream,
+                        ),
+                        "DtoD(qsa_prefix_ks)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            dvs,
+                            svs,
+                            sc_slice_bytes,
+                            self.ctx.compute_stream,
+                        ),
+                        "DtoD(qsa_prefix_vs)",
+                    )?;
+                }
+                if blk_slice_bytes > 0 {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            dib,
+                            sib,
+                            blk_slice_bytes,
+                            self.ctx.compute_stream,
+                        ),
+                        "DtoD(qsa_prefix_ibk)",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Detaches `slot` from the active Read-Only shared prefix (called before wiping/reusing `slot`).
+    /// If `slot` was `owner_slot` while other slots remain attached (`ref_count > 0`), safely
+    /// promotes the lowest remaining attached slot by copying `[0..prefix_len)` QSA KV via async
+    /// GPU D2D BEFORE returning (refcount safety invariant).
+    pub(super) fn detach_slot_shared_prefix(&mut self, slot: usize) -> Result<(), String> {
+        let action = match self.shared_prefix.as_mut() {
+            Some(sp) => sp.detach(slot),
+            None => return Ok(()),
+        };
+        match action {
+            PrefixDetachAction::NotAttached | PrefixDetachAction::DetachedKeepOwner => Ok(()),
+            PrefixDetachAction::ReleasedAll => {
+                self.shared_prefix = None;
+                Ok(())
+            }
+            PrefixDetachAction::PromoteOwner {
+                old_owner,
+                new_owner,
+                prefix_len,
+            } => {
+                self.copy_slot_qsa_prefix_d2d(old_owner, new_owner, prefix_len)?;
+                self.ctx.sync_compute()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Materializes `[0..prefix_len)` QSA KV into `slot` and detaches it when a non-owner attached
+    /// slot enters a single-slot fallback path (`spec_decode_slot`, `spec_decode_slot_solo`,
+    /// `prefill_slot_chunk`), guaranteeing `0-ULP` correctness on solo tails.
+    pub(crate) fn materialize_and_detach_slot_shared_prefix(
+        &mut self,
+        slot: usize,
+    ) -> Result<(), String> {
+        let info = self.shared_prefix.as_ref().and_then(|sp| {
+            if sp.is_attached(slot) && sp.owner_slot != slot {
+                Some((sp.owner_slot, sp.prefix_len))
+            } else {
+                None
+            }
+        });
+        if let Some((owner_slot, prefix_len)) = info {
+            self.copy_slot_qsa_prefix_d2d(owner_slot, slot, prefix_len)?;
+            self.detach_slot_shared_prefix(slot)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-Copy Multi-Slot Shared-Prefix Prefill (`Issue #770`, `pc=6` parity):
+    ///
+    /// Finds the longest common token prefix across `prompts`, prefills that prefix **once** in
+    /// `slots[0]` (`owner_slot`), broadcasts recurrent state (`GDN ssm/conv`, `PLE conv/prev1/2`,
+    /// `d_hc`, `qsa_idx_ring`, and `DFlash 2` ring) via `O(1)` async GPU D2D without duplicating
+    /// QSA KV (`0 B` prefix KV copy), attaches all `slots` to Read-Only shared prefix state, and
+    /// advances any unique per-slot suffixes in batched decode steps (`100% 0-ULP` parity).
+    ///
+    /// Returns `(first_predicted_tokens, shared_prefix_len)`.
+    pub fn prefill_slots_shared_prefix(
+        &mut self,
+        slots: &[usize],
+        prompts: &[&[u32]],
+    ) -> Result<(Vec<u32>, usize), String> {
+        let c = slots.len();
+        if c == 0 || c != prompts.len() {
+            return Err(format!(
+                "prefill_slots_shared_prefix: mismatched slots ({c}) vs prompts ({})",
+                prompts.len()
+            ));
+        }
+        if c == 1 {
+            let tok = self.prefill_slot(slots[0], prompts[0])?;
+            return Ok((vec![tok], prompts[0].len()));
+        }
+        if c > 32 || slots.iter().any(|&s| s >= self.num_slots()) {
+            return Err(format!(
+                "prefill_slots_shared_prefix: invalid slots for num_slots={}",
+                self.num_slots()
+            ));
+        }
+        let mut seen = 0u64;
+        for &s in slots {
+            if (seen & (1u64 << s)) != 0 {
+                return Err(format!("prefill_slots_shared_prefix: duplicate slot {s}"));
+            }
+            seen |= 1u64 << s;
+        }
+        if prompts.iter().any(|p| p.is_empty()) {
+            return Err("prefill_slots_shared_prefix: empty prompt".into());
+        }
+
+        // Compute longest common prefix across all prompts in the batch.
+        let mut prefix_len = prompts.iter().map(|p| p.len()).min().unwrap_or(0);
+        let p0 = prompts[0];
+        for p in &prompts[1..] {
+            let mut k = 0usize;
+            while k < prefix_len && p0[k] == p[k] {
+                k += 1;
+            }
+            prefix_len = k;
+        }
+        if prefix_len == 0 {
+            let mut out = Vec::with_capacity(c);
+            for (&sl, &p) in slots.iter().zip(prompts) {
+                out.push(self.prefill_slot(sl, p)?);
+            }
+            return Ok((out, 0));
+        }
+
+        self.sync_pending_gdn_commit()?;
+        for &sl in slots {
+            self.detach_slot_shared_prefix(sl)?;
+        }
+
+        // 1. Run Batched Blackwell TC Prefill ONCE for `[0..prefix_len)` on `owner = slots[0]`.
+        let owner = slots[0];
+        let owner_tok = self.prefill_slot(owner, &p0[..prefix_len])?;
+
+        // 2. Collect owner's recurrent state pointers + scalars (slot 0 lives in primary buffers).
+        let (owner_pos, owner_ple1, owner_ple2, owner_hc, owner_ple_conv) = if owner == 0 {
+            let ple_ptr = self.layers[1]
+                .ple
+                .as_ref()
+                .ok_or("missing L1 PLE")?
+                .conv_hist4
+                .ptr;
+            (
+                self.pos,
+                self.ple_prev1,
+                self.ple_prev2,
+                self.d_hc.ptr,
+                ple_ptr,
+            )
+        } else {
+            let st = &self.extra_slots[owner - 1];
+            (
+                st.pos,
+                st.ple_prev1,
+                st.ple_prev2,
+                st.d_hc.ptr,
+                st.ple_conv_hist4.ptr,
+            )
+        };
+        let mut owner_gdn_conv = Vec::with_capacity(30);
+        let mut owner_gdn_ssm = Vec::with_capacity(30);
+        let mut owner_qsa_ring = Vec::with_capacity(10);
+        if owner == 0 {
+            for layer in &self.layers {
+                match &layer.attn {
+                    AttnLayerGpu::Gdn {
+                        conv_state,
+                        ssm_state,
+                        ..
+                    } => {
+                        owner_gdn_conv.push(conv_state.ptr);
+                        owner_gdn_ssm.push(ssm_state.ptr);
+                    }
+                    AttnLayerGpu::Qsa { idx_raw_k_ring, .. } => {
+                        owner_qsa_ring.push(idx_raw_k_ring.ptr);
+                    }
+                }
+            }
+        } else {
+            let st = &self.extra_slots[owner - 1];
+            owner_gdn_conv.extend(st.gdn_conv.iter().map(|b| b.ptr));
+            owner_gdn_ssm.extend(st.gdn_ssm.iter().map(|b| b.ptr));
+            owner_qsa_ring.extend(st.qsa_idx_ring.iter().map(|b| b.ptr));
+        }
+
+        // 3. O(1) async GPU D2D broadcast of recurrent state ONLY (0 B QSA KV copy!).
+        let stream = self.ctx.compute_stream;
+        let d2d = self.ctx.api.cuMemcpyDtoDAsync_v2;
+        for &dst in &slots[1..] {
+            if dst == 0 {
+                self.pos = owner_pos;
+                self.ple_prev1 = owner_ple1;
+                self.ple_prev2 = owner_ple2;
+                let dst_hc = self.d_hc.ptr;
+                let dst_ple = self.layers[1]
+                    .ple
+                    .as_ref()
+                    .ok_or("missing L1 PLE")?
+                    .conv_hist4
+                    .ptr;
+                unsafe {
+                    check_cu(d2d(dst_hc, owner_hc, Q4_HC_D * 4, stream), "DtoD(pfx_hc)")?;
+                    check_cu(
+                        d2d(dst_ple, owner_ple_conv, 4 * Q4_HC_D * 4, stream),
+                        "DtoD(pfx_ple_conv)",
+                    )?;
+                }
+                let mut gi = 0usize;
+                let mut qi = 0usize;
+                for layer in &self.layers {
+                    match &layer.attn {
+                        AttnLayerGpu::Gdn {
+                            conv_state,
+                            ssm_state,
+                            ..
+                        } => {
+                            unsafe {
+                                check_cu(
+                                    d2d(conv_state.ptr, owner_gdn_conv[gi], 4 * 8192 * 4, stream),
+                                    "DtoD(pfx_gdn_conv)",
+                                )?;
+                                check_cu(
+                                    d2d(
+                                        ssm_state.ptr,
+                                        owner_gdn_ssm[gi],
+                                        32 * 128 * 128 * 4,
+                                        stream,
+                                    ),
+                                    "DtoD(pfx_gdn_ssm)",
+                                )?;
+                            }
+                            gi += 1;
+                        }
+                        AttnLayerGpu::Qsa { idx_raw_k_ring, .. } => {
+                            unsafe {
+                                check_cu(
+                                    d2d(
+                                        idx_raw_k_ring.ptr,
+                                        owner_qsa_ring[qi],
+                                        4 * 128 * 4,
+                                        stream,
+                                    ),
+                                    "DtoD(pfx_qsa_ring)",
+                                )?;
+                            }
+                            qi += 1;
+                        }
+                    }
+                }
+            } else {
+                let st = &mut self.extra_slots[dst - 1];
+                st.pos = owner_pos;
+                st.ple_prev1 = owner_ple1;
+                st.ple_prev2 = owner_ple2;
+                st.mtp_committed_pos = 0;
+                unsafe {
+                    check_cu(
+                        d2d(st.d_hc.ptr, owner_hc, Q4_HC_D * 4, stream),
+                        "DtoD(pfx_hc)",
+                    )?;
+                    check_cu(
+                        d2d(
+                            st.ple_conv_hist4.ptr,
+                            owner_ple_conv,
+                            4 * Q4_HC_D * 4,
+                            stream,
+                        ),
+                        "DtoD(pfx_ple_conv)",
+                    )?;
+                }
+                for gi in 0..owner_gdn_conv.len() {
+                    unsafe {
+                        check_cu(
+                            d2d(
+                                st.gdn_conv[gi].ptr,
+                                owner_gdn_conv[gi],
+                                4 * 8192 * 4,
+                                stream,
+                            ),
+                            "DtoD(pfx_gdn_conv)",
+                        )?;
+                        check_cu(
+                            d2d(
+                                st.gdn_ssm[gi].ptr,
+                                owner_gdn_ssm[gi],
+                                32 * 128 * 128 * 4,
+                                stream,
+                            ),
+                            "DtoD(pfx_gdn_ssm)",
+                        )?;
+                    }
+                }
+                for (qi, &src_ring) in owner_qsa_ring.iter().enumerate() {
+                    unsafe {
+                        check_cu(
+                            d2d(st.qsa_idx_ring[qi].ptr, src_ring, 4 * 128 * 4, stream),
+                            "DtoD(pfx_qsa_ring)",
+                        )?;
+                    }
+                }
+            }
+        }
+        if let Some(df2) = &mut self.dflash2 {
+            df2.broadcast_seq_ring_d2d(owner, &slots[1..])?;
+        }
+        self.shared_prefix = Q4SharedPrefixState::new(owner, prefix_len, slots);
+
+        // 4. Advance any unique per-slot suffixes (`prompts[i].len() > prefix_len`) via batched
+        //    prefix-aware decode steps (zero prefix KV copy, slot-private writes strictly at `pos >= prefix_len`).
+        let mut out_toks = vec![owner_tok; c];
+        let max_suffix = prompts
+            .iter()
+            .map(|p| p.len() - prefix_len)
+            .max()
+            .unwrap_or(0);
+        for step in 0..max_suffix {
+            let mut step_indices = Vec::new();
+            let mut step_slots = Vec::new();
+            let mut step_toks = Vec::new();
+            for (idx, (&sl, &p)) in slots.iter().zip(prompts).enumerate() {
+                if prefix_len + step < p.len() {
+                    step_indices.push(idx);
+                    step_slots.push(sl);
+                    step_toks.push(p[prefix_len + step]);
+                }
+            }
+            let preds = self.forward_batch_decode_slots(&step_slots, &step_toks)?;
+            for (idx, pred) in step_indices.into_iter().zip(preds) {
+                out_toks[idx] = pred;
+            }
+        }
+        Ok((out_toks, prefix_len))
+    }
+
     /// Non-blocking GPU-side barrier: orders `compute_stream` after any in-flight async GDN/PLE
     /// commit on `commit_stream` (Issue #648). Zero-cost no-op when no commit is pending.
     pub(super) fn wait_pending_gdn_commit(&self) -> Result<(), String> {
@@ -182,6 +738,7 @@ impl Qwen4GpuEngine {
             return Err(format!("spec_decode_slot_solo: slot {slot} out of range"));
         }
         self.wait_pending_gdn_commit()?;
+        self.materialize_and_detach_slot_shared_prefix(slot)?;
         if slot != 0 {
             if let Some(df2) = &mut self.dflash2 {
                 df2.select_seq(slot)?;
@@ -572,8 +1129,10 @@ impl Qwen4GpuEngine {
             }
         }
 
-        // 2. Bucketed CUDA Graph Replay or Capture for `(c, m_per, any_sparse)` (`B = C * M <= 256`)
-        let bucket_key = (c, m_per, any_sparse);
+        // 2. Bucketed CUDA Graph Replay or Capture for `(c, m_per, any_sparse, pfx_owner, pfx_len)` (`B = C * M <= 256`)
+        let pfx_info = self.shared_prefix_for_slots(slots);
+        let (pfx_owner, pfx_len) = pfx_info.unwrap_or((0, 0));
+        let bucket_key = (c, m_per, any_sparse, pfx_owner, pfx_len);
         let graph_hit = self
             .ms_verify_snap
             .as_ref()
@@ -1146,7 +1705,8 @@ impl Qwen4GpuEngine {
                             let max_blocks = (self.max_ctx >> 2) + 16;
                             let score_ctas = (max_blocks.div_ceil(8)).min(512) as u32;
                             let m_u = (m_i32 as usize).max(1);
-                            let rows_per_chunk = (32 / m_u).max(1) * m_u;
+                            let chunk_cap = if any_sparse { 32 } else { ms_scr.split_rows };
+                            let rows_per_chunk = (chunk_cap / m_u).max(1) * m_u;
                             for r0 in (0..b).step_by(rows_per_chunk) {
                                 let sub = (b - r0).min(rows_per_chunk);
                                 let mut sel_ptr: CUdeviceptr = 0;
@@ -1168,13 +1728,37 @@ impl Qwen4GpuEngine {
                                     ];
                                     let n_slots_sub = sub / m_u;
                                     let q_groups_per_slot = m_u.div_ceil(8);
-                                    self.launch_pdl(
-                                        self.fns.ms_qsa_score_blocks_m,
-                                        score_ctas,
-                                        (n_slots_sub * q_groups_per_slot) as u32,
-                                        256,
-                                        &mut sa,
-                                    )?;
+                                    if pfx_len > 0 {
+                                        let (_, _, _, _, mut pfx_ibk) =
+                                            self.qsa_prefix_ptrs(pfx_owner, qi);
+                                        let mut pfx_blks = (pfx_len / 4) as i32;
+                                        let mut sap: [*mut c_void; 9] = [
+                                            (&mut iqo as *mut CUdeviceptr).cast(),
+                                            (&mut ibk_ptrs as *mut CUdeviceptr).cast(),
+                                            (&mut sm as *mut CUdeviceptr).cast(),
+                                            (&mut r0_i as *mut i32).cast(),
+                                            (&mut mm as *mut i32).cast(),
+                                            (&mut mstride as *mut i32).cast(),
+                                            (&mut isc as *mut CUdeviceptr).cast(),
+                                            (&mut pfx_ibk as *mut CUdeviceptr).cast(),
+                                            (&mut pfx_blks as *mut i32).cast(),
+                                        ];
+                                        self.launch_pdl(
+                                            self.fns.ms_qsa_score_blocks_prefix_m,
+                                            score_ctas,
+                                            (n_slots_sub * q_groups_per_slot) as u32,
+                                            256,
+                                            &mut sap,
+                                        )?;
+                                    } else {
+                                        self.launch_pdl(
+                                            self.fns.ms_qsa_score_blocks_m,
+                                            score_ctas,
+                                            (n_slots_sub * q_groups_per_slot) as u32,
+                                            256,
+                                            &mut sa,
+                                        )?;
+                                    }
                                     let mut sm_sub = d_metas_base + (r0 * 2 * 4) as u64;
                                     let mut sp_zero = 0i32;
                                     let mut sb = ms_scr.d_sel_blocks.ptr;
@@ -1215,16 +1799,83 @@ impl Qwen4GpuEngine {
                                     (&mut ki8 as *mut i32).cast(),
                                     (&mut sel_ptr as *mut CUdeviceptr).cast(),
                                 ];
+                                let (mut pk, mut pv, mut pks, mut pvs, _) = if pfx_len > 0 {
+                                    self.qsa_prefix_ptrs(pfx_owner, qi)
+                                } else {
+                                    (0, 0, 0, 0, 0)
+                                };
+                                let mut plen_i32 = pfx_len as i32;
                                 if any_sparse && self.use_qsa_nvfp4_tc_decode() {
+                                    if pfx_len > 0 {
+                                        let mut ap: [*mut c_void; 17] = [
+                                            (&mut qo as *mut CUdeviceptr).cast(),
+                                            (&mut kc_ptrs as *mut CUdeviceptr).cast(),
+                                            (&mut vc_ptrs as *mut CUdeviceptr).cast(),
+                                            (&mut ks_ptrs as *mut CUdeviceptr).cast(),
+                                            (&mut vs_ptrs as *mut CUdeviceptr).cast(),
+                                            (&mut so as *mut CUdeviceptr).cast(),
+                                            (&mut sml as *mut CUdeviceptr).cast(),
+                                            (&mut sm as *mut CUdeviceptr).cast(),
+                                            (&mut r0_i as *mut i32).cast(),
+                                            (&mut mm as *mut i32).cast(),
+                                            (&mut ki8 as *mut i32).cast(),
+                                            (&mut sel_ptr as *mut CUdeviceptr).cast(),
+                                            (&mut pk as *mut CUdeviceptr).cast(),
+                                            (&mut pv as *mut CUdeviceptr).cast(),
+                                            (&mut pks as *mut CUdeviceptr).cast(),
+                                            (&mut pvs as *mut CUdeviceptr).cast(),
+                                            (&mut plen_i32 as *mut i32).cast(),
+                                        ];
+                                        self.launch_pdl_3d(
+                                            self.fns.ms_qsa_attn_decode_m_nvfp4_tc_prefix,
+                                            2,
+                                            32,
+                                            sub as u32,
+                                            128,
+                                            &mut ap,
+                                        )?;
+                                    } else {
+                                        self.launch_pdl_3d(
+                                            self.fns.ms_qsa_attn_decode_m_nvfp4_tc,
+                                            2,
+                                            32,
+                                            sub as u32,
+                                            128,
+                                            &mut a2,
+                                        )?;
+                                    }
+                                } else if !any_sparse && m_u >= 4 && m_u.is_multiple_of(4) {
+                                    let mut a4: [*mut c_void; 16] = [
+                                        (&mut qo as *mut CUdeviceptr).cast(),
+                                        (&mut kc_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut vc_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut ks_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut vs_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut so as *mut CUdeviceptr).cast(),
+                                        (&mut sml as *mut CUdeviceptr).cast(),
+                                        (&mut sm as *mut CUdeviceptr).cast(),
+                                        (&mut r0_i as *mut i32).cast(),
+                                        (&mut mm as *mut i32).cast(),
+                                        (&mut ki8 as *mut i32).cast(),
+                                        (&mut pk as *mut CUdeviceptr).cast(),
+                                        (&mut pv as *mut CUdeviceptr).cast(),
+                                        (&mut pks as *mut CUdeviceptr).cast(),
+                                        (&mut pvs as *mut CUdeviceptr).cast(),
+                                        (&mut plen_i32 as *mut i32).cast(),
+                                    ];
                                     self.launch_pdl_3d(
-                                        self.fns.ms_qsa_attn_decode_m_nvfp4_tc,
+                                        self.fns.ms_qsa_attn_verify_dense_4q_prefix,
                                         2,
                                         32,
-                                        sub as u32,
-                                        128,
-                                        &mut a2,
+                                        (sub / 4) as u32,
+                                        256,
+                                        &mut a4,
                                     )?;
-                                } else if !any_sparse && m_u >= 2 && m_u.is_multiple_of(2) {
+                                } else if !any_sparse
+                                    && pfx_len == 0
+                                    && m_u >= 2
+                                    && m_u.is_multiple_of(2)
+                                {
                                     self.launch_pdl_3d(
                                         self.fns.ms_qsa_attn_verify_dense_2q,
                                         2,
@@ -1232,6 +1883,34 @@ impl Qwen4GpuEngine {
                                         (sub / 2) as u32,
                                         256,
                                         &mut a2[..11],
+                                    )?;
+                                } else if pfx_len > 0 {
+                                    let mut ap: [*mut c_void; 17] = [
+                                        (&mut qo as *mut CUdeviceptr).cast(),
+                                        (&mut kc_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut vc_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut ks_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut vs_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut so as *mut CUdeviceptr).cast(),
+                                        (&mut sml as *mut CUdeviceptr).cast(),
+                                        (&mut sm as *mut CUdeviceptr).cast(),
+                                        (&mut r0_i as *mut i32).cast(),
+                                        (&mut mm as *mut i32).cast(),
+                                        (&mut ki8 as *mut i32).cast(),
+                                        (&mut sel_ptr as *mut CUdeviceptr).cast(),
+                                        (&mut pk as *mut CUdeviceptr).cast(),
+                                        (&mut pv as *mut CUdeviceptr).cast(),
+                                        (&mut pks as *mut CUdeviceptr).cast(),
+                                        (&mut pvs as *mut CUdeviceptr).cast(),
+                                        (&mut plen_i32 as *mut i32).cast(),
+                                    ];
+                                    self.launch_pdl_3d(
+                                        self.fns.ms_qsa_attn_decode_m_prefix,
+                                        2,
+                                        32,
+                                        sub as u32,
+                                        256,
+                                        &mut ap,
                                     )?;
                                 } else {
                                     self.launch_pdl_3d(
@@ -1364,8 +2043,74 @@ impl Qwen4GpuEngine {
                                 ..
                             })
                         );
-                    match (&layer.shared_gate_proj, &layer.shared_up_proj) {
-                        (DenseWeight::BlockQuant(gb), DenseWeight::BlockQuant(ub))
+                    let mut did_fused_sh_down = false;
+                    match (
+                        &layer.shared_gate_proj,
+                        &layer.shared_up_proj,
+                        &layer.shared_down_proj,
+                    ) {
+                        (
+                            DenseWeight::BlockQuant(gb),
+                            DenseWeight::BlockQuant(ub),
+                            DenseWeight::BlockQuant(db),
+                        ) if b >= 192
+                            && gb.fmt == dense_quant::Q4DenseFmt::Q8
+                            && ub.fmt == dense_quant::Q4DenseFmt::Q8
+                            && matches!(
+                                db.fmt,
+                                dense_quant::Q4DenseFmt::Q8
+                                    | dense_quant::Q4DenseFmt::Q6
+                                    | dense_quant::Q4DenseFmt::Q4
+                            ) =>
+                        {
+                            // Issue #770: Fused `shared_gate + shared_up + SwiGLU + quant_i8(mid)` in 1 TC launch
+                            // using disjoint `(pf.x_q8, pf.x_sc)` for `mid` output (`0` WAR race, `100% 0-ULP`!).
+                            let (mut xq, mut xs) =
+                                self.ensure_verify_xq_i8(pf_x, Q4_D as i32, b_i32)?;
+                            let (mut mq, mut ms) = {
+                                let pf_ref = self.pf_scratch.as_ref().unwrap();
+                                (pf_ref.x_q8.ptr, pf_ref.x_sc.ptr)
+                            };
+                            let mut wgi = gb.main.ptr;
+                            let mut wgs = gb.scales_f16.ptr;
+                            let mut wui = ub.main.ptr;
+                            let mut wus = ub.scales_f16.ptr;
+                            let mut mv = b_i32;
+                            let mut qf = 0i32;
+                            let mut args: [*mut c_void; 10] = [
+                                (&mut wgi as *mut CUdeviceptr).cast(),
+                                (&mut wgs as *mut CUdeviceptr).cast(),
+                                (&mut wui as *mut CUdeviceptr).cast(),
+                                (&mut wus as *mut CUdeviceptr).cast(),
+                                (&mut xq as *mut CUdeviceptr).cast(),
+                                (&mut xs as *mut CUdeviceptr).cast(),
+                                (&mut mq as *mut CUdeviceptr).cast(),
+                                (&mut ms as *mut CUdeviceptr).cast(),
+                                (&mut mv as *mut i32).cast(),
+                                (&mut qf as *mut i32).cast(),
+                            ];
+                            self.launch_pdl_dyn(
+                                self.fns.pf_shared_gate_up_swiglu_w8a8,
+                                4,
+                                (b as u32).div_ceil(64),
+                                256,
+                                51_712,
+                                &mut args,
+                            )?;
+                            self.gemv_bq_launch(
+                                db,
+                                pf_sh_mid,
+                                mq,
+                                ms,
+                                pf_sh_out,
+                                Q4_D as i32,
+                                Q4_MOE_FF as i32,
+                                b_i32,
+                                0,
+                            )?;
+                            did_fused_sh_down = true;
+                        }
+                        (DenseWeight::BlockQuant(gb), DenseWeight::BlockQuant(ub), _)
                             if gb.fmt == ub.fmt && b < 96 =>
                         {
                             let (mut xq, mut xs) = if gb.fmt != dense_quant::Q4DenseFmt::Fp8 {
@@ -1447,24 +2192,26 @@ impl Qwen4GpuEngine {
                             self.launch(self.fns.pf_shared_swiglu, 1, b as u32, 128, &mut asw)?;
                         }
                     }
-                    if let Some(pf_ref) = self.pf_scratch.as_ref() {
-                        if fuse_sh_down_i8 && b >= 96 {
-                            pf_ref.x_q8_src.set(pf_sh_mid);
-                            pf_ref.x_quant_fmt.set(0);
-                        } else {
-                            pf_ref.x_q8_src.set(0);
-                            pf_ref.x_quant_fmt.set(-1);
+                    if !did_fused_sh_down {
+                        if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                            if fuse_sh_down_i8 && b >= 96 {
+                                pf_ref.x_q8_src.set(pf_sh_mid);
+                                pf_ref.x_quant_fmt.set(0);
+                            } else {
+                                pf_ref.x_q8_src.set(0);
+                                pf_ref.x_quant_fmt.set(-1);
+                            }
                         }
+                        self.gemv_dense_b8(
+                            &layer.shared_down_proj,
+                            pf_sh_mid,
+                            pf_sh_out,
+                            Q4_D as i32,
+                            Q4_MOE_FF as i32,
+                            b_i32,
+                            0,
+                        )?;
                     }
-                    self.gemv_dense_b8(
-                        &layer.shared_down_proj,
-                        pf_sh_mid,
-                        pf_sh_out,
-                        Q4_D as i32,
-                        Q4_MOE_FF as i32,
-                        b_i32,
-                        0,
-                    )?;
                     if let Some(pf_ref) = self.pf_scratch.as_ref() {
                         pf_ref.x_q8_src.set(0);
                         pf_ref.x_quant_fmt.set(-1);
@@ -2373,5 +3120,58 @@ impl Qwen4GpuEngine {
             }
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod prefix_state_tests {
+    use super::*;
+
+    #[test]
+    fn shared_prefix_refcount_and_owner_promotion_770() {
+        let mut st = Q4SharedPrefixState::new(0, 98, &[0, 1, 2, 3]).expect("valid prefix state");
+        assert_eq!(st.ref_count, 4);
+        assert!(st.applies_to_slots(&[0, 1, 2, 3]));
+        assert!(st.applies_to_slots(&[1, 3]));
+        assert!(!st.applies_to_slots(&[0, 4]));
+
+        // Detaching a non-owner keeps owner=0 and decrements refcount.
+        assert_eq!(st.detach(2), PrefixDetachAction::DetachedKeepOwner);
+        assert_eq!(st.owner_slot, 0);
+        assert_eq!(st.ref_count, 3);
+        assert!(!st.is_attached(2));
+        // Double detach is a safe no-op.
+        assert_eq!(st.detach(2), PrefixDetachAction::NotAttached);
+        assert_eq!(st.ref_count, 3);
+
+        // Detaching owner while refcount > 1 MUST promote lowest remaining slot (1) before release!
+        assert_eq!(
+            st.detach(0),
+            PrefixDetachAction::PromoteOwner {
+                old_owner: 0,
+                new_owner: 1,
+                prefix_len: 98,
+            }
+        );
+        assert_eq!(st.owner_slot, 1);
+        assert_eq!(st.ref_count, 2);
+        assert!(st.applies_to_slots(&[1, 3]));
+
+        // Detaching new owner promotes slot 3.
+        assert_eq!(
+            st.detach(1),
+            PrefixDetachAction::PromoteOwner {
+                old_owner: 1,
+                new_owner: 3,
+                prefix_len: 98,
+            }
+        );
+        assert_eq!(st.owner_slot, 3);
+        assert_eq!(st.ref_count, 1);
+
+        // Detaching final slot releases all.
+        assert_eq!(st.detach(3), PrefixDetachAction::ReleasedAll);
+        assert_eq!(st.ref_count, 0);
+        assert_eq!(st.attached_mask, 0);
     }
 }

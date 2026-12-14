@@ -286,6 +286,7 @@ struct Q4Kernels {
     ms_qsa_score_blocks_decode: CUfunction,
     ms_qsa_attn_decode: CUfunction,
     ms_qsa_attn_decode_nvfp4_tc: CUfunction,
+    ms_qsa_attn_decode_prefix: CUfunction,
     // Phase 11 (v2.11.0 / Issue #522) Native Looped-Qwen4-35B-A3B (`T = 2, 3`) Kernels
     loop_fold_branch: CUfunction,
     loop_rmsnorm_entry: CUfunction,
@@ -331,10 +332,14 @@ struct Q4Kernels {
     ms_qsa_norm_rope_kv_write_m: CUfunction,
     ms_qsa_attn_decode_m: CUfunction,
     ms_qsa_attn_decode_m_nvfp4_tc: CUfunction,
+    ms_qsa_attn_decode_m_prefix: CUfunction,
+    ms_qsa_attn_decode_m_nvfp4_tc_prefix: CUfunction,
     ms_qsa_attn_verify_dense_2q: CUfunction,
+    ms_qsa_attn_verify_dense_4q_prefix: CUfunction,
     ms_qsa_idx_prep_m: CUfunction,
     ms_qsa_idx_ring_commit_all: CUfunction,
     ms_qsa_score_blocks_m: CUfunction,
+    ms_qsa_score_blocks_prefix_m: CUfunction,
     // Phase 14 (Issue #755): Ragged Multi-Slot (`C = 2..32`) Batched Prefill & Vectorized WY GDN
     ms_gdn_conv_norm_ragged: CUfunction,
     ms_gdn_conv_commit_ragged: CUfunction,
@@ -544,6 +549,7 @@ impl Q4Kernels {
             ms_qsa_score_blocks_decode: load("q4_ms_qsa_score_blocks_decode")?,
             ms_qsa_attn_decode: load("q4_ms_qsa_attn_decode")?,
             ms_qsa_attn_decode_nvfp4_tc: load("q4_ms_qsa_attn_decode_nvfp4_tc")?,
+            ms_qsa_attn_decode_prefix: load("q4_ms_qsa_attn_decode_prefix")?,
             loop_fold_branch: load("q4_loop_fold_branch_f32")?,
             loop_rmsnorm_entry: load("q4_loop_grouped_rmsnorm_entry_f32")?,
             loop_rmsnorm: load("q4_loop_grouped_rmsnorm_f32")?,
@@ -670,10 +676,14 @@ impl Q4Kernels {
             ms_qsa_norm_rope_kv_write_m: load("q4_ms_qsa_norm_rope_kv_write_m")?,
             ms_qsa_attn_decode_m: load("q4_ms_qsa_attn_decode_m")?,
             ms_qsa_attn_decode_m_nvfp4_tc: load("q4_ms_qsa_attn_decode_m_nvfp4_tc")?,
+            ms_qsa_attn_decode_m_prefix: load("q4_ms_qsa_attn_decode_m_prefix")?,
+            ms_qsa_attn_decode_m_nvfp4_tc_prefix: load("q4_ms_qsa_attn_decode_m_nvfp4_tc_prefix")?,
             ms_qsa_attn_verify_dense_2q: load("q4_ms_qsa_attn_verify_dense_2q")?,
+            ms_qsa_attn_verify_dense_4q_prefix: load("q4_ms_qsa_attn_verify_dense_4q_prefix")?,
             ms_qsa_idx_prep_m: load("q4_ms_qsa_idx_prep_m")?,
             ms_qsa_idx_ring_commit_all: load("q4_ms_qsa_idx_ring_commit_all")?,
             ms_qsa_score_blocks_m: load("q4_ms_qsa_score_blocks_m")?,
+            ms_qsa_score_blocks_prefix_m: load("q4_ms_qsa_score_blocks_prefix_m")?,
             ms_gdn_conv_norm_ragged: load("q4_ms_gdn_conv_norm_ragged")?,
             ms_gdn_conv_commit_ragged: load("q4_ms_gdn_conv_commit_ragged")?,
             ms_ragged_gather_tail: load("q4_ms_ragged_gather_tail")?,
@@ -1030,11 +1040,12 @@ struct Q4MsDecodeScratch {
     d_slot_ptrs: DeviceBuf,       // `[121, 32]` u64 (`30,976 B`)
     h_ragged_meta: PinnedHostBuf, // `32 KiB` packed ragged prefill metadata (Issue #755)
     d_ragged_meta: DeviceBuf,     // `32 KiB` packed ragged prefill metadata (Issue #755)
-    d_split_out: DeviceBuf,       // `[32, 32, 16, 256]` F32 (`16.0 MiB`)
-    d_split_ml: DeviceBuf,        // `[32, 32, 16, 2]` F32 (`128 KiB`)
-    d_idx_q: DeviceBuf,           // `[32, 4, 128]` F32 (`64 KiB`)
-    d_idx_scores: DeviceBuf,      // `[32, max_blocks]` F32
-    d_sel_blocks: DeviceBuf,      // `[32, 512]` I32 (`64 KiB`)
+    d_split_out: DeviceBuf,       // `[split_rows, 32, 16, 256]` F32 (`16` or `32 MiB`)
+    d_split_ml: DeviceBuf,        // `[split_rows, 32, 16, 2]` F32 (`128` or `256 KiB`)
+    split_rows: usize,
+    d_idx_q: DeviceBuf,      // `[32, 4, 128]` F32 (`64 KiB`)
+    d_idx_scores: DeviceBuf, // `[32, max_blocks]` F32
+    d_sel_blocks: DeviceBuf, // `[32, 512]` I32 (`64 KiB`)
 }
 
 unsafe impl Send for Q4MsDecodeScratch {}
@@ -1056,7 +1067,7 @@ struct Q4MsVerifySnap {
     ple_key_snap: DeviceBuf,    // [max_b, 8192] F32 (Issue #730: disjoint from pf_scratch arena)
     qsa_idx_k_snap: DeviceBuf,  // [10, max_b, 128] F32 (Issue #669 Track 2)
     qsa_idx_q_b: DeviceBuf,     // [max_b, 4, 128] F32 (Issue #669 Track 2)
-    verify_graphs: std::collections::HashMap<(usize, usize, bool), CapturedGraphExec>,
+    verify_graphs: std::collections::HashMap<(usize, usize, bool, usize, usize), CapturedGraphExec>,
     graph_failed: bool,
     // Issue #648: Auxiliary non-blocking stream & events for async GDN/PLE commit beside DFlash 2.
     commit_stream: crate::cuda_ffi::CUstream,
@@ -1199,6 +1210,7 @@ pub struct Qwen4GpuEngine {
     d_argmax_c4: Option<DeviceBuf>,
     ms_decode_scratch: Option<Q4MsDecodeScratch>,
     ms_verify_snap: Option<Q4MsVerifySnap>,
+    shared_prefix: Option<multiseq_verify::Q4SharedPrefixState>,
     model_dir: std::path::PathBuf,
     mtp: Option<mtp::Q4MtpDrafter>,
     dflash2: Option<crate::qwen4_dflash2::Qwen4DFlash2Drafter>,
@@ -1365,6 +1377,9 @@ impl Qwen4GpuEngine {
         if self.ssm_parity != 0 {
             self.swap_ssm_with_verify_snap();
             self.ssm_parity = 0;
+        }
+        if !slot_only {
+            self.shared_prefix = None;
         }
         if let Some(df2) = &mut self.dflash2 {
             if !slot_only && self.active_slot == 0 {
@@ -2505,7 +2520,7 @@ impl Qwen4GpuEngine {
         ];
         let pf64_ctas = (rows as u32 / 64).saturating_mul((b as u32).div_ceil(128));
         if b >= 96
-            && pf64_ctas >= 64
+            && pf64_ctas >= 32
             && fmt != 3
             && xq_pre != 0
             && post_op == 0

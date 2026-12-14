@@ -25,12 +25,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_bf16_gemv_b8(
     const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(b0) * cols) + lane * 2;
     const int s4 = cols >> 2;
     const int n8 = cols >> 3;
+    const bool reuse_w_l2 = (B > 8);
 
     float acc0[8] = {0,0,0,0,0,0,0,0};
     float acc1[8] = {0,0,0,0,0,0,0,0};
     for (int i = lane; i < n8; i += 32, xp += 64) {
-        const uint4 w0 = q4_ld_stream_u4(wp0 + i);
-        const uint4 w1 = q4_ld_stream_u4(wp1 + i);
+        const uint4 w0 = reuse_w_l2 ? __ldg(wp0 + i) : q4_ld_stream_u4(wp0 + i);
+        const uint4 w1 = reuse_w_l2 ? __ldg(wp1 + i) : q4_ld_stream_u4(wp1 + i);
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
             if (u < cnt) {
@@ -168,9 +169,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_bf16_gemv_small_pair_b8(
     const int total_rows = rows_a + rows_b;
 
     if (r4m16 && cols == 2048) {
-        // Issue #730: `4` output rows x `16` tokens (`4 x 4` sub-tiles) per CTA!
-        // Cuts `x` (`2 MiB`) L2 traffic `2x`, BF16 weight reads `2x`, and CTA launches `4x`
-        // while preserving the exact 256-thread FMA + `warp_sum` + `s_w[0..7]` tree (`100% 0-ULP`!).
+        // Issue #730 / #770: `4` output rows x `16` tokens (`4 x 4` sub-tiles) per CTA with L2-cached
+        // `__ldg` weight reuse across `grid.y` waves (eliminates `ld.global.cs` L2 bypass at `B >= 32`, `100% 0-ULP`!).
         const int b_base = static_cast<int>(blockIdx.y) * 16;
         const int cnt_tot = B - b_base;
         if (cnt_tot <= 0) {
@@ -201,6 +201,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_bf16_gemv_small_pair_b8(
             return;
         }
         const int tid = threadIdx.x;
+        const bool reuse_w_l2 = (B > 16);
         uint4 wv[4];
         #pragma unroll
         for (int r_i = 0; r_i < 4; ++r_i) {
@@ -209,7 +210,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_bf16_gemv_small_pair_b8(
                 const bool is_b = (idx >= rows_a);
                 const int r = is_b ? (idx - rows_a) : idx;
                 const uint4* wp = reinterpret_cast<const uint4*>((is_b ? wb_bf16 : wa_bf16) + static_cast<size_t>(r) * cols) + tid;
-                wv[r_i] = q4_ld_stream_u4(wp);
+                wv[r_i] = reuse_w_l2 ? __ldg(wp) : q4_ld_stream_u4(wp);
             } else {
                 wv[r_i] = make_uint4(0u, 0u, 0u, 0u);
             }

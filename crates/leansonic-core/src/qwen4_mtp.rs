@@ -6474,6 +6474,7 @@ impl Qwen4GpuEngine {
                 self.num_slots()
             ));
         }
+        self.materialize_and_detach_slot_shared_prefix(slot)?;
         if let Some(df2) = &mut self.dflash2 {
             let _ = df2.select_seq(slot);
         }
